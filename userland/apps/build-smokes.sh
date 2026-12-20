@@ -36,6 +36,7 @@ if ! command -v "$CC" >/dev/null 2>&1; then
 fi
 COMMON_FLAGS=(
     -nostdlib -ffreestanding -fno-stack-protector -mno-stack-arg-probe
+    -I"${SCRIPT_DIR}"
     -e mainCRTStartup -Wl,--subsystem,console -Wl,--entry,mainCRTStartup
 )
 

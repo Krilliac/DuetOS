@@ -11,7 +11,7 @@
  *   mode                display-mode query
  *   history             reads the hoisted history ring
  *   sleep               scheduler tick block
- *   shutdown            ACPI S5 + halt fallback
+ *   shutdown            storage flush + ACPI S5 + halt fallback (KernelHalt)
  *   color               ConsoleSetColours
  *   rand                kernel entropy pool
  *   uuid                UuidV4 / UuidFormat
@@ -31,7 +31,6 @@
 
 #include "shell/shell_internal.h"
 
-#include "acpi/acpi.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/cpu_info.h"
 #include "arch/x86_64/rtc.h"
@@ -47,8 +46,10 @@
 #include "log/klog.h"
 #include "log/klog_persist.h"
 #include "mm/frame_allocator.h"
+#include "power/reboot.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
+#include "util/compiler.h"
 #include "util/random.h"
 
 #include "shell/shell.h"
@@ -260,21 +261,12 @@ void CmdSleep(u32 argc, char** argv)
 
 [[noreturn]] void CmdShutdownNow()
 {
-    ConsoleWriteln("SHUTDOWN: evaluating AML \\_S5 + writing PM1a...");
+    ConsoleWriteln("SHUTDOWN: flushing storage, then evaluating AML \\_S5 + writing PM1a...");
     duetos::arch::SerialWrite("[shell] user invoked shutdown\n");
-    // Flush any last bytes by driving a dummy serial write
-    // before the PM1 write that may cut power mid-instruction.
-    if (duetos::acpi::AcpiShutdown())
-    {
-        // AcpiShutdown returns true only on never-reached paths;
-        // v0 implementation always returns after the write. Fall
-        // through.
-    }
-    // Firmware didn't honour S5 (most common on QEMU TCG unless
-    // -machine pc / q35 + the _PTS method runs, which we skip).
-    // Fall back to reboot, then halt if that also fails.
-    ConsoleWriteln("SHUTDOWN: S5 not honoured; falling back to halt.");
-    duetos::arch::Halt();
+    // KernelHalt flushes storage (power/shutdown.h) before the S5
+    // write, then falls back to the QEMU PM ports and finally parks
+    // the CPU if the firmware does not honour S5.
+    duetos::core::KernelHalt();
 }
 
 void CmdColor(u32 argc, char** argv)
@@ -431,6 +423,20 @@ void CmdUuid(u32 argc, char** argv)
     }
 }
 
+// FNV-1a 32-bit. Fast, no allocation, good enough for shell-level "did this
+// file change" sanity. The multiply wraps by design; only this helper is
+// exempt from the integer sanitizer, not CmdChecksum.
+DUETOS_NO_SANITIZE_UWRAP static u32 Fnv1a32(const char* data, u32 n)
+{
+    u32 h = 0x811C9DC5u;
+    for (u32 i = 0; i < n; ++i)
+    {
+        h ^= static_cast<u8>(data[i]);
+        h *= 0x01000193u;
+    }
+    return h;
+}
+
 void CmdChecksum(u32 argc, char** argv)
 {
     if (argc < 2)
@@ -446,14 +452,7 @@ void CmdChecksum(u32 argc, char** argv)
         ConsoleWriteln(argv[1]);
         return;
     }
-    // FNV-1a 32-bit. Fast, no allocation, good enough for
-    // shell-level "did this file change" sanity.
-    u32 h = 0x811C9DC5u;
-    for (u32 i = 0; i < n; ++i)
-    {
-        h ^= static_cast<u8>(scratch[i]);
-        h *= 0x01000193u;
-    }
+    const u32 h = Fnv1a32(scratch, n);
     ConsoleWrite("FNV1A32 ");
     WriteU64Hex(h, 8);
     ConsoleWriteChar(' ');
@@ -1037,17 +1036,23 @@ void CmdStats()
     ConsoleWriteChar('\n');
 }
 
+// man NAME: the long page /etc/man/NAME when one exists, else the command
+// table's usage row for NAME (so every dispatched command answers `man`).
+// $? = 2 with no name, 1 for a name that is neither a page nor a command.
+// NAME is a leaf: one holding '/' or a leading '.', or too long for the
+// path buffer, is refused instead of being cut short and read as some
+// other file.
 void CmdMan(u32 argc, char** argv)
 {
     if (argc < 2)
     {
+        ShellSetExit(2);
         ConsoleWriteln("MAN: MISSING COMMAND NAME");
-        ConsoleWriteln("MAN: TRY `help` FOR A COMMAND LIST");
+        ConsoleWriteln("MAN: TRY `help` FOR THE COMMAND GROUPS");
         return;
     }
     const char* name = argv[1];
 
-    // Build "/etc/man/<name>" in a scratch buffer and cat it.
     char path[64];
     const char prefix[] = "/etc/man/";
     u32 o = 0;
@@ -1055,30 +1060,54 @@ void CmdMan(u32 argc, char** argv)
     {
         path[o] = prefix[o];
     }
-    for (u32 i = 0; name[i] != '\0' && o + 1 < sizeof(path); ++i)
+    bool leaf_ok = name[0] != '\0' && name[0] != '.';
+    for (u32 i = 0; leaf_ok && name[i] != '\0'; ++i)
     {
+        if (name[i] == '/' || o + 1 >= sizeof(path))
+        {
+            leaf_ok = false;
+            break;
+        }
         path[o++] = name[i];
     }
     path[o] = '\0';
+    // "." is the one command whose name starts with a dot; it has no page.
+    const ShellCommandInfo* info = ShellCommandFind(name);
 
-    char scratch[duetos::fs::kTmpFsContentMax];
-    const u32 n = ReadFileToBuf(path, scratch, sizeof(scratch));
-    if (n == static_cast<u32>(-1))
+    if (leaf_ok)
+    {
+        char scratch[duetos::fs::kTmpFsContentMax];
+        const u32 n = ReadFileToBuf(path, scratch, sizeof(scratch));
+        if (n != static_cast<u32>(-1))
+        {
+            for (u32 i = 0; i < n; ++i)
+            {
+                ConsoleWriteChar(scratch[i]);
+            }
+            if (n == 0 || scratch[n - 1] != '\n')
+            {
+                ConsoleWriteChar('\n');
+            }
+            return;
+        }
+    }
+    if (info != nullptr)
+    {
+        ShellWriteCommandUsage(*info);
+        return;
+    }
+    ShellSetExit(1);
+    if (leaf_ok)
     {
         ConsoleWrite("MAN: NO PAGE FOR: ");
         ConsoleWriteln(name);
-        ConsoleWriteln("MAN: TRY `help` FOR A COMMAND LIST");
-        ConsoleWriteln("MAN: OR `ls /etc/man` TO SEE WHAT'S AVAILABLE");
-        return;
     }
-    for (u32 i = 0; i < n; ++i)
+    else
     {
-        ConsoleWriteChar(scratch[i]);
+        ConsoleWriteln("MAN: NOT A COMMAND NAME");
     }
-    if (n == 0 || scratch[n - 1] != '\n')
-    {
-        ConsoleWriteChar('\n');
-    }
+    ConsoleWriteln("MAN: TRY `help` FOR THE COMMAND GROUPS, `help -k WORD` TO SEARCH");
+    ConsoleWriteln("MAN: OR `ls /etc/man` FOR THE LONG PAGES");
 }
 
 } // namespace duetos::core::shell::internal

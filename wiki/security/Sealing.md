@@ -13,6 +13,13 @@
 
 ## Overview
 
+> The RAM-only store the kernel keeps before the sealed volume attaches is sealed under a per-boot CSPRNG key
+> (fails closed while the RNG is unseeded), never `kAuthDefaultBootSealKey`. That literal remains only as a
+> legacy read key: on a fresh boot it adopts a store written by an older image, and the adopted table is treated
+> as forgeable (admins must change their password at migration). A failed save of the account table is recorded
+> (`AuthLastSaveFailed`) and shown by `useradd`, `userdel` and `passwd`. Deleting the logged-in account runs the
+> session wipe hook (shell history, line buffers, console output rings), like a logout.
+
 Before this slice the account table was persisted under a key every
 DuetOS image knows (`kAuthDefaultBootSealKey`), so anyone with the disk
 could forge accounts. Sealing slice 4 moves it to `AUTH.DUE` on the
@@ -229,13 +236,17 @@ walks the root directory itself and keeps three answers apart: found,
 absent, and could-not-tell. Absent means the walk reached a real 0x00
 end-of-directory slot or a real on-disk end-of-chain marker. A failed
 cluster or FAT-sector read, a free, bad or out-of-range chain link, and a
-root chain longer than 64 clusters are all errors (locked or RAM-only),
-never "no key file" (which would provision over the real one) or "no store"
-(which would migrate the default accounts over an unbound store). The
-generic FAT32 walker (`WalkDirChain`) stops silently at its 64-cluster
-cap (and, before the FAT32 read-error fix, read a failed FAT read as the
-end of the directory), and `Fat32LookupPath` returns `false` for both a miss and a
-failed walk, so the seal lookup uses neither. This matters in practice: a
+root chain longer than 64 clusters (`kRootChainMaxClusters`, at most
+256 KiB at the 4 KiB maximum cluster size) are all errors (locked or
+RAM-only), never "no key file" (which would provision over the real one) or
+"no store" (which would migrate the default accounts over an unbound store).
+The generic FAT32 walker (`WalkDirChain`) is bounded at the 2 MiB FAT
+directory limit and fails past it (until 2026-12 it stopped silently at 64
+clusters, and before the FAT32 read-error fix it read a failed FAT read as
+the end of the directory), but its single `false` and `Fat32LookupPath`'s
+`false` both cover a miss and a failed walk alike. The seal lookup uses
+neither: it needs a separate Error / Absent answer, and it keeps the tighter
+64-cluster cap. This matters in practice: a
 small system volume has 1 sector (16 slots) per cluster, and the staged
 long names (`AUTH.DUE.tmp`) are recreated on every save, so the seal
 entries often sit past the first root cluster.
@@ -282,7 +293,8 @@ the flush and leave later keys to leak into the passphrase.
 Serial sentinels: `[seal] boot passphrase: `, `[seal] new boot
 passphrase: `, `[seal] repeat boot passphrase: `, `[seal] auth store
 unlocked and restored`, `[seal] auth store created from the current
-accounts`, `[seal] auth store locked: <reason>; accounts RAM-only this
+accounts`, `[seal] auth store locked: <reason>` (rollback-counter paths) and
+`[seal] auth/RBAC stores locked: <reason>; accounts and RBAC RAM-only this
 boot`.
 
 ## Known limits

@@ -108,6 +108,10 @@ linux_syscall_entry:
      * SIGSEGV or cancels the task and returns only with a canonical RIP;
      * the stack is aligned exactly as for the dispatcher call. */
 .Llinux_return_gate:
+    /* Global alias for va_ceiling_probe.S, the opt-in boot probe that
+     * enters here with an injected non-canonical frame->rip. */
+.global linux_syscall_return_gate
+linux_syscall_return_gate:
     mov     rax, [rsp + 136]            /* frame->rip: 15 GPRs + vector + error_code */
     shr     rax, 47
     jnz     .Llinux_return_bad_rip

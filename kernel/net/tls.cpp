@@ -3,6 +3,7 @@
 #include "arch/x86_64/serial.h"
 #include "crypto/asn1.h"
 #include "crypto/hmac.h"
+#include "crypto/p256.h"
 #include "crypto/rsa.h"
 #include "crypto/sha256.h"
 #include "crypto/sha384.h"
@@ -15,6 +16,11 @@ namespace duetos::net::tls
 
 namespace
 {
+
+static_assert(sizeof(DuetosTlsServerKeyExchangeView) == 88, "DuetosTlsServerKeyExchangeView ABI size mismatch");
+
+// ServerECDHParams are 4 + point_len bytes: 36 (x25519) or 69 (secp256r1).
+constexpr u32 kMaxSkeParamsBytes = 4u + kP256PointBytes;
 
 inline void StoreU16Be(u8 dst[2], u16 v)
 {
@@ -152,13 +158,14 @@ u32 TlsBuildClientHelloBodyWithSni(const u8 client_random[kClientRandomBytes], c
 
     // Extensions offered for TLS 1.2 ECDHE (RFC 4492 / RFC 5246 / RFC 8422):
     //   optional server_name (0x0000)
-    //   supported_groups     (0x000A): { x25519 (0x001D) }
+    //   supported_groups     (0x000A): kClientSupportedGroups = { x25519 (0x001D), secp256r1 (0x0017) }
     //   ec_point_formats     (0x000B): { uncompressed (0x00) }
     //   signature_algorithms (0x000D): { ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384,
     //                                    rsa_pss_rsae_sha256, rsa_pkcs1_sha256, rsa_pkcs1_sha384 }
     const u32 sni_ext_data_len = (host_len > 0) ? (2u + 1u + 2u + host_len) : 0u;
     const u32 sni_ext_wire_len = (host_len > 0) ? (4u + sni_ext_data_len) : 0u;
-    constexpr u32 kGroupsExtWireLen = 4u + 4u;
+    constexpr u32 kGroupsExtWireLen =
+        4u + 2u + 2u * (sizeof(kClientSupportedGroups) / sizeof(kClientSupportedGroups[0]));
     constexpr u32 kEcFormatsExtWireLen = 4u + 2u;
     constexpr u32 kSigAlgsExtWireLen = 4u + 2u + 10u;
     const u32 ext_block_len = sni_ext_wire_len + kGroupsExtWireLen + kEcFormatsExtWireLen + kSigAlgsExtWireLen;
@@ -210,15 +217,19 @@ u32 TlsBuildClientHelloBodyWithSni(const u8 client_random[kClientRandomBytes], c
             dst[off + i] = static_cast<u8>(hostname[i]);
         off += host_len;
     }
-    // supported_groups (0x000A): { x25519 = 0x001D }
+    // supported_groups (0x000A): kClientSupportedGroups = { x25519, secp256r1 }
+    constexpr u32 kGroupCount = sizeof(kClientSupportedGroups) / sizeof(kClientSupportedGroups[0]);
     StoreU16Be(dst + off, 0x000A);
     off += 2;
-    StoreU16Be(dst + off, 4);
+    StoreU16Be(dst + off, static_cast<u16>(2u + 2u * kGroupCount));
     off += 2;
-    StoreU16Be(dst + off, 2);
+    StoreU16Be(dst + off, static_cast<u16>(2u * kGroupCount));
     off += 2;
-    StoreU16Be(dst + off, 0x001D);
-    off += 2;
+    for (u32 g = 0; g < kGroupCount; ++g)
+    {
+        StoreU16Be(dst + off, kClientSupportedGroups[g]);
+        off += 2;
+    }
     // ec_point_formats (0x000B): { uncompressed = 0x00 }
     StoreU16Be(dst + off, 0x000B);
     off += 2;
@@ -355,7 +366,8 @@ bool TlsParseServerKeyExchange(const u8* body, u32 len, ServerKeyExchangeView* o
     out->sig_scheme = raw.sig_scheme;
     out->params_len = raw.params_len;
     out->sig_len = raw.sig_len;
-    for (u32 i = 0; i < kX25519KeyBytes; ++i)
+    out->point_len = raw.point_len;
+    for (u32 i = 0; i < kP256PointBytes; ++i)
         out->server_pubkey[i] = raw.server_pubkey[i];
     out->signature = raw.signature;
     return true;
@@ -397,6 +409,16 @@ u32 TlsBuildClientKeyExchangeEcdheBody(const u8 client_x25519_pub[kX25519KeyByte
     for (u32 i = 0; i < kX25519KeyBytes; ++i)
         dst[1 + i] = client_x25519_pub[i];
     return 1u + kX25519KeyBytes;
+}
+
+u32 TlsBuildClientKeyExchangeEcdheP256Body(const u8 client_p256_pub[kP256PointBytes], u8* dst, u32 cap)
+{
+    if (client_p256_pub == nullptr || dst == nullptr || cap < 1u + kP256PointBytes || client_p256_pub[0] != 0x04)
+        return 0;
+    dst[0] = static_cast<u8>(kP256PointBytes);
+    for (u32 i = 0; i < kP256PointBytes; ++i)
+        dst[1 + i] = client_p256_pub[i];
+    return 1u + kP256PointBytes;
 }
 
 // ---------------------------------------------------------------------------
@@ -507,6 +529,10 @@ void ConnectionReset(Connection* c, const u8 client_random[kClientRandomBytes], 
     c->server_key_exchange_seen = false;
     ZeroBytes(c->server_x25519_pub, kX25519KeyBytes);
     ZeroBytes(c->client_x25519_priv, kX25519KeyBytes);
+    c->server_group = kNamedGroupX25519;
+    ZeroBytes(c->server_p256_pub, kP256PointBytes);
+    ZeroBytes(c->client_p256_priv, kP256ScalarBytes);
+    c->client_p256_priv_set = false;
     c->client_x25519_priv_set = false;
     c->check_tls13_downgrade = false;
     c->cert_verify_cb = nullptr;
@@ -611,6 +637,15 @@ void ConnectionSetEcdheKey(Connection* c, const u8 x25519_private[kX25519KeyByte
     c->client_x25519_priv_set = true;
 }
 
+bool ConnectionSetP256Key(Connection* c, const u8 p256_private[kP256ScalarBytes])
+{
+    if (c == nullptr || p256_private == nullptr || !crypto::P256PrivateIsValid(p256_private))
+        return false;
+    CopyBytes(c->client_p256_priv, p256_private, kP256ScalarBytes);
+    c->client_p256_priv_set = true;
+    return true;
+}
+
 void ConnectionWipeSecrets(Connection* c)
 {
     if (c == nullptr)
@@ -624,6 +659,9 @@ void ConnectionWipeSecrets(Connection* c)
     crypto::VolatileZero(c->client_x25519_priv, sizeof(c->client_x25519_priv));
     c->client_x25519_priv_set = false;
     crypto::VolatileZero(c->server_x25519_pub, sizeof(c->server_x25519_pub));
+    crypto::VolatileZero(c->client_p256_priv, sizeof(c->client_p256_priv));
+    c->client_p256_priv_set = false;
+    crypto::VolatileZero(c->server_p256_pub, sizeof(c->server_p256_pub));
     // The reassembly buffer holds raw server handshake bytes (public), but
     // clear it so a stale flight cannot be replayed into a reused state.
     crypto::VolatileZero(c->hs_reasm, sizeof(c->hs_reasm));
@@ -813,10 +851,10 @@ bool VerifyServerKeyExchangeSignature(const Connection* c, const u8* ske_body, u
 {
     if (ske_body == nullptr || ske.signature == nullptr || ske.sig_len == 0)
         return false;
-    if (ske.params_len == 0 || ske.params_len > 64 || ske.params_len > ske_body_len)
+    if (ske.params_len == 0 || ske.params_len > kMaxSkeParamsBytes || ske.params_len > ske_body_len)
         return false;
 
-    u8 signed_msg[kClientRandomBytes + kServerRandomBytes + 64];
+    u8 signed_msg[kClientRandomBytes + kServerRandomBytes + kMaxSkeParamsBytes];
     u32 msg_len = 0;
     CopyBytes(signed_msg + msg_len, c->client_random, kClientRandomBytes);
     msg_len += kClientRandomBytes;
@@ -1118,7 +1156,34 @@ bool DispatchServerHandshake(Connection* c, const HandshakeView& hv)
             ConnectionFail(c, "ServerKeyExchange signature invalid");
             return false;
         }
-        CopyBytes(c->server_x25519_pub, ske.server_pubkey, kX25519KeyBytes);
+        if (ske.named_curve == kNamedGroupSecp256r1)
+        {
+            // The server picked a group we advertised and can compute. Validate the peer point up front so an
+            // invalid-curve point fails the handshake here instead of reaching the scalar multiplication.
+            if (!c->client_p256_priv_set)
+            {
+                ConnectionFail(c, "server selected secp256r1 but no P-256 ephemeral key was seeded");
+                return false;
+            }
+            if (ske.point_len != kP256PointBytes || !crypto::P256PointIsValid(ske.server_pubkey))
+            {
+                ConnectionFail(c, "invalid secp256r1 ServerKeyExchange point");
+                return false;
+            }
+            CopyBytes(c->server_p256_pub, ske.server_pubkey, kP256PointBytes);
+            c->server_group = kNamedGroupSecp256r1;
+            // The unused X25519 ephemeral is spent now rather than kept for the connection lifetime.
+            crypto::VolatileZero(c->client_x25519_priv, sizeof(c->client_x25519_priv));
+            c->client_x25519_priv_set = false;
+        }
+        else
+        {
+            CopyBytes(c->server_x25519_pub, ske.server_pubkey, kX25519KeyBytes);
+            c->server_group = kNamedGroupX25519;
+            // The unused P-256 ephemeral must not linger for the connection lifetime.
+            crypto::VolatileZero(c->client_p256_priv, sizeof(c->client_p256_priv));
+            c->client_p256_priv_set = false;
+        }
         c->server_key_exchange_seen = true;
         return true;
     }
@@ -1231,35 +1296,69 @@ u32 EmitClientKeyAndFinish(Connection* c, RandomByteFn random_nonzero_byte, u8* 
             ConnectionFail(c, "missing server cert or ServerKeyExchange before ECDHE CKE");
             return 0;
         }
-        if (!c->client_x25519_priv_set)
+        if (c->server_group == kNamedGroupSecp256r1)
         {
-            ConnectionFail(c, "no client X25519 private key seeded for ECDHE");
-            return 0;
-        }
-        u8 client_pub[kX25519KeyBytes];
-        u8 shared_pms[kX25519KeyBytes];
-        crypto::X25519Base(client_pub, c->client_x25519_priv);
-        crypto::X25519(shared_pms, c->client_x25519_priv, c->server_x25519_pub);
-        // Ephemeral private scalar is spent immediately after computing pub + shared.
-        crypto::VolatileZero(c->client_x25519_priv, sizeof(c->client_x25519_priv));
-        c->client_x25519_priv_set = false;
-        // RFC 7748 §6.1: reject all-zero shared secret (low-order peer public key).
-        if (IsAllZeroBytes(shared_pms, sizeof(shared_pms)))
-        {
+            // RFC 8422 §5.10: premaster = the 32-byte X coordinate of d_client * Q_server.
+            if (!c->client_p256_priv_set)
+            {
+                ConnectionFail(c, "no client P-256 private key seeded for ECDHE");
+                return 0;
+            }
+            u8 client_pub[kP256PointBytes];
+            u8 shared_pms[32];
+            const bool pub_ok = crypto::P256PublicKey(c->client_p256_priv, client_pub);
+            const bool ecdh_ok = pub_ok && crypto::P256Ecdh(c->client_p256_priv, c->server_p256_pub, shared_pms);
+            // Ephemeral private scalar is spent immediately after computing pub + shared.
+            crypto::VolatileZero(c->client_p256_priv, sizeof(c->client_p256_priv));
+            c->client_p256_priv_set = false;
+            if (!ecdh_ok)
+            {
+                crypto::VolatileZero(shared_pms, sizeof(shared_pms));
+                ConnectionFail(c, "P-256 ECDH failed");
+                return 0;
+            }
+            cke_body_len = TlsBuildClientKeyExchangeEcdheP256Body(client_pub, cke_body, sizeof(cke_body));
+            if (cke_body_len == 0)
+            {
+                crypto::VolatileZero(shared_pms, sizeof(shared_pms));
+                ConnectionFail(c, "ECDHE ClientKeyExchange build failed");
+                return 0;
+            }
+            TlsMasterSecretEx(shared_pms, sizeof(shared_pms), c->client_random, c->server_random, c->master_secret);
             crypto::VolatileZero(shared_pms, sizeof(shared_pms));
-            ConnectionFail(c, "all-zero X25519 shared secret");
-            return 0;
         }
-        cke_body_len = TlsBuildClientKeyExchangeEcdheBody(client_pub, cke_body, sizeof(cke_body));
-        if (cke_body_len == 0)
+        else
         {
+            if (!c->client_x25519_priv_set)
+            {
+                ConnectionFail(c, "no client X25519 private key seeded for ECDHE");
+                return 0;
+            }
+            u8 client_pub[kX25519KeyBytes];
+            u8 shared_pms[kX25519KeyBytes];
+            crypto::X25519Base(client_pub, c->client_x25519_priv);
+            crypto::X25519(shared_pms, c->client_x25519_priv, c->server_x25519_pub);
+            // Ephemeral private scalar is spent immediately after computing pub + shared.
+            crypto::VolatileZero(c->client_x25519_priv, sizeof(c->client_x25519_priv));
+            c->client_x25519_priv_set = false;
+            // RFC 7748 §6.1: reject all-zero shared secret (low-order peer public key).
+            if (IsAllZeroBytes(shared_pms, sizeof(shared_pms)))
+            {
+                crypto::VolatileZero(shared_pms, sizeof(shared_pms));
+                ConnectionFail(c, "all-zero X25519 shared secret");
+                return 0;
+            }
+            cke_body_len = TlsBuildClientKeyExchangeEcdheBody(client_pub, cke_body, sizeof(cke_body));
+            if (cke_body_len == 0)
+            {
+                crypto::VolatileZero(shared_pms, sizeof(shared_pms));
+                ConnectionFail(c, "ECDHE ClientKeyExchange build failed");
+                return 0;
+            }
+            // Derive master_secret from the 32-byte X25519 shared secret (RFC 8422 §5.10).
+            TlsMasterSecretEx(shared_pms, sizeof(shared_pms), c->client_random, c->server_random, c->master_secret);
             crypto::VolatileZero(shared_pms, sizeof(shared_pms));
-            ConnectionFail(c, "ECDHE ClientKeyExchange build failed");
-            return 0;
         }
-        // Derive master_secret from the 32-byte X25519 shared secret (RFC 8422 §5.10).
-        TlsMasterSecretEx(shared_pms, sizeof(shared_pms), c->client_random, c->server_random, c->master_secret);
-        crypto::VolatileZero(shared_pms, sizeof(shared_pms));
     }
     else
     {
@@ -2159,11 +2258,11 @@ void TlsSelfTest()
     // Test 4: ClientHello body has the right shape.
     //   2 (version) + 32 (random) + 1 (session-id len = 0) +
     //   2 (cipher-suites len = 6) + 6 (0xC02B, 0xC02F, 0x009C) +
-    //   2 (compression = {1, 0}) + 2 (ext_len = 30) +
-    //   8 (supported_groups) + 6 (ec_point_formats) + 16 (sig_algs) = 77 bytes.
+    //   2 (compression = {1, 0}) + 2 (ext_len = 32) +
+    //   10 (supported_groups: x25519 + secp256r1) + 6 (ec_point_formats) + 16 (sig_algs) = 79 bytes.
     u8 ch_body[128];
     const u32 ch_len = TlsBuildClientHelloBody(cr, ch_body, sizeof(ch_body));
-    if (ch_len != 77)
+    if (ch_len != 79)
     {
         SerialWrite("[tls] FAIL clienthello-len\n");
         return;

@@ -17,18 +17,8 @@
  * implementations that return NULL or the input unchanged are
  * caught by these spot-checks.
  */
-#include <windows.h>
+#include "smoke_common.h"
 #include <shlwapi.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
 
 static int StrEqA(const char* a, const char* b)
 {
@@ -56,22 +46,22 @@ static int StrEqW(const WCHAR* a, const WCHAR* b)
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[paths_smoke] starting\r\n");
+    SmokeOut("[paths_smoke] starting\r\n");
 
     /* Step 1: PathFindExtensionA. */
     {
         const char* p = "C:\\Users\\test\\file.exe";
         const char* got = PathFindExtensionA(p);
-        Out("[paths_smoke] PathFindExtensionA = ");
-        Out(got != NULL && StrEqA(got, ".exe") ? "PASS \".exe\"\r\n" : "FAIL\r\n");
+        SmokeOut("[paths_smoke] PathFindExtensionA = ");
+        SmokeExpect(got != NULL && StrEqA(got, ".exe"), "PASS \".exe\"\r\n", "FAIL\r\n");
     }
 
     /* Step 2: PathFindFileNameA. */
     {
         const char* p = "C:\\Users\\test\\file.exe";
         const char* got = PathFindFileNameA(p);
-        Out("[paths_smoke] PathFindFileNameA  = ");
-        Out(got != NULL && StrEqA(got, "file.exe") ? "PASS \"file.exe\"\r\n" : "FAIL\r\n");
+        SmokeOut("[paths_smoke] PathFindFileNameA  = ");
+        SmokeExpect(got != NULL && StrEqA(got, "file.exe"), "PASS \"file.exe\"\r\n", "FAIL\r\n");
     }
 
     /* Step 3: PathFindExtensionW. */
@@ -79,8 +69,8 @@ void __cdecl mainCRTStartup(void)
         WCHAR buf[] = L"C:\\Users\\test\\file.exe";
         WCHAR* got = PathFindExtensionW(buf);
         WCHAR want[] = L".exe";
-        Out("[paths_smoke] PathFindExtensionW = ");
-        Out(got != NULL && StrEqW(got, want) ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[paths_smoke] PathFindExtensionW = ");
+        SmokeExpect(got != NULL && StrEqW(got, want), "PASS\r\n", "FAIL\r\n");
     }
 
     /* Step 4: PathRemoveFileSpecW. */
@@ -88,8 +78,8 @@ void __cdecl mainCRTStartup(void)
         WCHAR buf[64] = L"C:\\Users\\test\\file.exe";
         BOOL ok = PathRemoveFileSpecW(buf);
         WCHAR want[] = L"C:\\Users\\test";
-        Out("[paths_smoke] PathRemoveFileSpecW= ");
-        Out(ok && StrEqW(buf, want) ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[paths_smoke] PathRemoveFileSpecW= ");
+        SmokeExpect(ok && StrEqW(buf, want), "PASS\r\n", "FAIL\r\n");
     }
 
     /* Step 5: PathAddBackslashW. */
@@ -97,8 +87,8 @@ void __cdecl mainCRTStartup(void)
         WCHAR buf[64] = L"C:\\Users\\test";
         WCHAR* got = PathAddBackslashW(buf);
         WCHAR want[] = L"C:\\Users\\test\\";
-        Out("[paths_smoke] PathAddBackslashW  = ");
-        Out(got != NULL && StrEqW(buf, want) ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[paths_smoke] PathAddBackslashW  = ");
+        SmokeExpect(got != NULL && StrEqW(buf, want), "PASS\r\n", "FAIL\r\n");
     }
 
     /* Step 6: PathAppendW. */
@@ -106,8 +96,8 @@ void __cdecl mainCRTStartup(void)
         WCHAR buf[64] = L"C:\\Users\\test";
         BOOL ok = PathAppendW(buf, L"file.exe");
         WCHAR want[] = L"C:\\Users\\test\\file.exe";
-        Out("[paths_smoke] PathAppendW        = ");
-        Out(ok && StrEqW(buf, want) ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[paths_smoke] PathAppendW        = ");
+        SmokeExpect(ok && StrEqW(buf, want), "PASS\r\n", "FAIL\r\n");
     }
 
     /* Step 7: PathCombineW. */
@@ -115,15 +105,15 @@ void __cdecl mainCRTStartup(void)
         WCHAR out_buf[64] = {0};
         WCHAR* got = PathCombineW(out_buf, L"C:\\Users\\test", L"file.exe");
         WCHAR want[] = L"C:\\Users\\test\\file.exe";
-        Out("[paths_smoke] PathCombineW       = ");
-        Out(got != NULL && StrEqW(out_buf, want) ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[paths_smoke] PathCombineW       = ");
+        SmokeExpect(got != NULL && StrEqW(out_buf, want), "PASS\r\n", "FAIL\r\n");
     }
 
     /* Step 8: PathFileExistsA — should be FALSE for nonexistent. */
     {
         BOOL exists = PathFileExistsA("C:\\does\\not\\exist.txt");
-        Out("[paths_smoke] PathFileExistsA(no)= ");
-        Out(!exists ? "PASS (not found, as expected)\r\n" : "FAIL (false positive)\r\n");
+        SmokeOut("[paths_smoke] PathFileExistsA(no)= ");
+        SmokeExpect(!exists, "PASS (not found, as expected)\r\n", "FAIL (false positive)\r\n");
     }
 
     /* Step 9: PathStripPathW. */
@@ -131,11 +121,10 @@ void __cdecl mainCRTStartup(void)
         WCHAR buf[64] = L"C:\\Users\\test\\file.exe";
         PathStripPathW(buf);
         WCHAR want[] = L"file.exe";
-        Out("[paths_smoke] PathStripPathW     = ");
-        Out(StrEqW(buf, want) ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[paths_smoke] PathStripPathW     = ");
+        SmokeExpect(StrEqW(buf, want), "PASS\r\n", "FAIL\r\n");
     }
 
-    Out("[paths_smoke] done\r\n");
-    Out("[ring3-paths-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[paths_smoke] done\r\n");
+    SmokeFinish("ring3-paths-smoke");
 }

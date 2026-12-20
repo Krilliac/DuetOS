@@ -9,6 +9,7 @@
 #include "mm/dma.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
+#include "sync/adaptive_mutex.h"
 #include "sync/spinlock.h"
 
 namespace duetos::drivers::virtio
@@ -50,6 +51,48 @@ struct ScsiState
 
 constinit ScsiState g_scsi = {};
 
+// Owner of the single request slot: descriptor chain 0, the req/resp header
+// area of the scratch page and the bounce page, for a command's whole life
+// (build -> publish -> wait -> copy-out), and of every teardown of them.
+// vq_lock stays the short IRQ-safe lock the IRQ handler shares; it cannot be
+// held across the completion wait. A standalone global (not a ScsiState
+// member) so QuiesceHeld's resets never touch it. Lock order: g_scsi_exec,
+// then vq_lock. Context: task context only (the holder may sleep).
+constinit sync::AdaptiveMutex g_scsi_exec{};
+
+// RAII owner of g_scsi_exec. Blocks while another command or a teardown runs;
+// the holder is bounded by the command poll budget, so waiters are too.
+class ScsiExecScope
+{
+  public:
+    ScsiExecScope() { sync::AdaptiveMutexLock(g_scsi_exec); }
+    ~ScsiExecScope() { sync::AdaptiveMutexUnlock(g_scsi_exec); }
+    ScsiExecScope(const ScsiExecScope&) = delete;
+    ScsiExecScope& operator=(const ScsiExecScope&) = delete;
+    ScsiExecScope(ScsiExecScope&&) = delete;
+    ScsiExecScope& operator=(ScsiExecScope&&) = delete;
+};
+
+// Try-owner of g_scsi_exec for callers that must not sleep (UI dispatch).
+class ScsiExecTryScope
+{
+  public:
+    ScsiExecTryScope() : m_owned(sync::AdaptiveMutexTryLock(g_scsi_exec)) {}
+    ~ScsiExecTryScope()
+    {
+        if (m_owned)
+            sync::AdaptiveMutexUnlock(g_scsi_exec);
+    }
+    ScsiExecTryScope(const ScsiExecTryScope&) = delete;
+    ScsiExecTryScope& operator=(const ScsiExecTryScope&) = delete;
+    ScsiExecTryScope(ScsiExecTryScope&&) = delete;
+    ScsiExecTryScope& operator=(ScsiExecTryScope&&) = delete;
+    bool Owned() const { return m_owned; }
+
+  private:
+    bool m_owned;
+};
+
 void PostEventSlotLocked(u16 slot)
 {
     if (!g_scsi.eventq.up || g_scsi.scratch_virt == nullptr || slot >= kEventSlots)
@@ -67,8 +110,14 @@ void DrainEventsLocked()
 {
     u32 head = 0u;
     u32 used_len = 0u;
-    while (VirtioQueueTryPop(&g_scsi.eventq, &head, &used_len))
+    // Each pop is reposted, which restores the outstanding count TryPop bounds
+    // the used index by: a device completing every repost on the notify write
+    // would spin this IRQ-context loop forever. Cap one drain at a ring's worth;
+    // the next interrupt or poll continues.
+    u32 budget = g_scsi.eventq.queue_size;
+    while (budget != 0u && VirtioQueueTryPop(&g_scsi.eventq, &head, &used_len))
     {
+        --budget;
         ++g_scsi.events_seen;
         if (head < kEventSlots)
             PostEventSlotLocked(static_cast<u16>(head));
@@ -222,7 +271,12 @@ bool VirtioScsiProbe(const VirtioPciLayout& L)
     return true;
 }
 
-void VirtioScsiQuiesce()
+namespace
+{
+
+// Stop the device and release its rings, pages, vector and DMA identity.
+// Caller owns g_scsi_exec, so no command is between publish and copy-out.
+void QuiesceHeld()
 {
     {
         auto flags = sync::SpinLockAcquire(g_scsi.vq_lock);
@@ -294,23 +348,65 @@ void VirtioScsiQuiesce()
     sync::SpinLockRelease(g_scsi.vq_lock, flags);
 }
 
-bool VirtioScsiDetach(pci::DeviceAddress addr)
+} // namespace
+
+// Quiesce and Detach own the exec gate before any teardown, so they never
+// free the rings or the bounce page under an in-flight VirtioScsiExecute.
+//
+// VirtioScsiQuiesce is the whole-module teardown (VirtioShutdown's
+// fault-domain path): task context, it waits for the gate (one command poll
+// budget at most) because the restart must not leave the adapter up.
+void VirtioScsiQuiesce()
 {
+    ScsiExecScope gate;
+    QuiesceHeld();
+}
+
+// Device Manager eject, called from UI dispatch: never sleeps on the gate.
+// While a command (or another teardown) owns it nothing is torn down; the
+// function's address is then compared under vq_lock, which every write of
+// `attached` and the layout reset take (the probe publishes the layout
+// before it sets `attached` under vq_lock).
+VirtioDetachResult VirtioScsiDetach(pci::DeviceAddress addr)
+{
+    ScsiExecTryScope gate;
+    if (!gate.Owned())
+    {
+        auto flags = sync::SpinLockAcquire(g_scsi.vq_lock);
+        const bool mine = g_scsi.attached && virtio_irq_contract::SameBdf(g_scsi.layout.addr, addr);
+        sync::SpinLockRelease(g_scsi.vq_lock, flags);
+        return mine ? VirtioDetachResult::Busy : VirtioDetachResult::NotMine;
+    }
     if (!g_scsi.attached || !virtio_irq_contract::SameBdf(g_scsi.layout.addr, addr))
-        return false;
-    VirtioScsiQuiesce();
-    return true;
+        return VirtioDetachResult::NotMine;
+    QuiesceHeld();
+    return VirtioDetachResult::Detached;
 }
 
 bool VirtioScsiPresent()
 {
+    // Under the gate: a concurrent quiesce zeroes the layout this probes.
+    // Never sleeps: with a command or a teardown in flight only `up` is
+    // reported (a teardown clears it first; a command checks removal itself).
+    ScsiExecTryScope gate;
+    if (!gate.Owned())
+    {
+        auto flags = sync::SpinLockAcquire(g_scsi.vq_lock);
+        const bool up = g_scsi.up;
+        sync::SpinLockRelease(g_scsi.vq_lock, flags);
+        return up;
+    }
     return g_scsi.up && !VirtioPciDeviceGone(&g_scsi.layout);
 }
 
-// GAP: every call reuses descriptor chain 0 and the one bounce page with no
-// caller serialisation, and a timed-out command stays in flight on them;
-// safe only for the single boot self-test caller — revisit (a sleeping
-// mutex plus quiesce-on-timeout) before a virtio-scsi block adapter lands.
+// One command at a time: g_scsi_exec owns chain 0, the header area and the
+// bounce page from build to copy-out (task context; may sleep while another
+// command is in flight). A command that does not complete leaves the slot
+// device-owned, so it is never reused: the adapter is quiesced before the
+// gate is released and later calls fail on !g_scsi.up.
+// GAP: no host-reset recovery after a timed-out command; the adapter stays
+// down until re-probed. Revisit with the virtio-scsi block adapter's error
+// handler.
 bool VirtioScsiExecute(u16 target, u16 lun, const u8* cdb, u8 cdb_len, void* data, u32 data_len,
                        contract::DataDirection dir, contract::CmdResp* out_resp)
 {
@@ -321,9 +417,15 @@ bool VirtioScsiExecute(u16 target, u16 lun, const u8* cdb, u8 cdb_len, void* dat
         return false;
     if (dir == contract::DataDirection::None && data_len != 0u)
         return false;
+
+    ScsiExecScope gate;
+    // A previous owner may have timed out and quiesced (layout zeroed, pages
+    // freed) while this caller waited: re-validate before touching the layout.
+    if (!g_scsi.up || !g_scsi.attached)
+        return false;
     if (VirtioPciDeviceGone(&g_scsi.layout))
     {
-        g_scsi.up = false;
+        QuiesceHeld();
         return false;
     }
 
@@ -387,7 +489,9 @@ bool VirtioScsiExecute(u16 target, u16 lun, const u8* cdb, u8 cdb_len, void* dat
             break;
         if ((spin & 0xFFu) == 0u && VirtioPciDeviceGone(&g_scsi.layout))
         {
-            g_scsi.up = false;
+            // The device may still own the slot: stop it before the gate
+            // is released.
+            QuiesceHeld();
             return false;
         }
         {
@@ -407,7 +511,11 @@ bool VirtioScsiExecute(u16 target, u16 lun, const u8* cdb, u8 cdb_len, void* dat
 
     if (__atomic_load_n(&g_scsi.req_done, __ATOMIC_ACQUIRE) == 0u)
     {
-        KLOG_WARN("drivers/virtio/scsi", "command completion timed out");
+        // The device still owns chain 0, the header area and the bounce page;
+        // stop it before the gate is released so a late completion can never
+        // land on the next command.
+        KLOG_WARN_V("drivers/virtio/scsi", "command timed out; quiescing adapter, tag", req.tag);
+        QuiesceHeld();
         return false;
     }
 

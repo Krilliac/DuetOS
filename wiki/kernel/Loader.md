@@ -216,7 +216,8 @@ hand the device. The loader exists to enforce three things:
   `DUETOS_FW_REQUIRE_SIGNATURE=0` build lets load comes back with
   `verified = false` and the hit line reads `(duetfw package, UNSIGNED:
   DUETOS_FW_REQUIRE_SIGNATURE=0)`; a signed one reads `(duetfw package,
-  signature verified)`. The SHA-256 digest alone proves only that the
+  signature verified)` (text from `HitProvenanceText`, pinned by
+  `test_fw_blob_provenance_w3s8`). The SHA-256 digest alone proves only that the
   envelope is self-consistent, so it never sets the flag
   (`tests/host/test_fw_blob_provenance_w3s8.cpp`). A raw (non-package)
   blob is **trusted by the image**: the loader refuses any runtime-created
@@ -264,6 +265,17 @@ The sidecar table is human-maintained, small, and reviewed alongside
 every new PE that needs an entry. Anything that grows to >32 rows is a
 sign the underlying ABI surface needs a real fix rather than another
 sidecar.
+
+The sidecar (`<program>.duetcompat` next to the PE) is one `key=value`
+per line. Keys and boolean values (`1`/`true`/`yes`/`on`,
+`0`/`false`/`no`/`off`) match ASCII case-insensitively and must match a
+whole key; LF and CRLF line endings both work. Blank, whitespace-only
+and `#` comment lines (indented or not) count as nothing; only a
+`key=value` line with an unknown key raises `keys-unknown` in the
+"sidecar applied" log line. A program name whose sidecar name
+(`<program>.duetcompat` + NUL) does not fit 96 bytes gets no sidecar.
+Host: `tests/host/test_compat_shim.cpp` (parser bounds, key matching,
+counting, `JoinSuffix`, `PackBits`, under ASan). Boot: `compat::SelfTest`.
 
 ## PE Exports Helper
 

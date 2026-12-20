@@ -8,6 +8,7 @@
 #include "arch/aarch64/hw/percpu.h"
 #include "arch/aarch64/hw/sched.h"
 #include "arch/aarch64/hw/timer.h"
+#include "arch/arch_serial.h"
 #include "mm/frame_allocator.h"
 
 /*
@@ -627,54 +628,57 @@ bool RngVirtqueueTest(const PlatformInfo& info, const FnBars& fb, const VirtioCa
         mm::FreeFrame(bufs.value());
     }
 
-    ConsoleWrite(ok ? "[virtio-pci] rng virtqueue PASS: " : "[virtio-pci] rng virtqueue FAIL: ");
-    ConsoleWriteDec(done);
-    ConsoleWrite(" x ");
-    ConsoleWriteDec(kRngBytes);
-    ConsoleWrite("-byte entropy requests completed by interrupt via ");
-    if (use_its)
     {
-        ConsoleWrite("MSI-X vector 0 (table of ");
-        ConsoleWriteDec(msix_table_size);
-        ConsoleWrite(") -> GICv3 ITS DeviceID ");
-        ConsoleWriteDec(its_device_id);
-        ConsoleWrite(" EventID 0 -> LPI ");
-        ConsoleWriteDec(intid);
-        ConsoleWrite(" (MAPD+MAPTI+INV+SYNC, collection ");
+        arch::SerialLineGuard line;
+        ConsoleWrite(ok ? "[virtio-pci] rng virtqueue PASS: " : "[virtio-pci] rng virtqueue FAIL: ");
+        ConsoleWriteDec(done);
+        ConsoleWrite(" x ");
+        ConsoleWriteDec(kRngBytes);
+        ConsoleWrite("-byte entropy requests completed by interrupt via ");
+        if (use_its)
+        {
+            ConsoleWrite("MSI-X vector 0 (table of ");
+            ConsoleWriteDec(msix_table_size);
+            ConsoleWrite(") -> GICv3 ITS DeviceID ");
+            ConsoleWriteDec(its_device_id);
+            ConsoleWrite(" EventID 0 -> LPI ");
+            ConsoleWriteDec(intid);
+            ConsoleWrite(" (MAPD+MAPTI+INV+SYNC, collection ");
+            ConsoleWriteDec(target);
+            ConsoleWrite(")");
+        }
+        else if (use_msix)
+        {
+            ConsoleWrite("MSI-X vector 0 (table of ");
+            ConsoleWriteDec(msix_table_size);
+            ConsoleWrite(") -> GICv2m SPI ");
+            ConsoleWriteDec(intid);
+            ConsoleWrite(" (edge, frame of ");
+            ConsoleWriteDec(v2m_spis);
+            ConsoleWrite(" SPIs)");
+        }
+        else
+        {
+            ConsoleWrite("INTx pin INT");
+            ConsolePutc(static_cast<char>('A' + pin - 1));
+            ConsoleWrite(" -> SPI ");
+            ConsoleWriteDec(intid);
+            ConsoleWrite(edge ? " (edge" : " (level");
+            ConsoleWrite(", PCIe interrupt-map");
+            ConsoleWrite(")");
+        }
+        ConsoleWrite(", routed to CPU ");
         ConsoleWriteDec(target);
-        ConsoleWrite(")");
+        ConsoleWrite(routed ? "" : " (routing FAILED)");
+        ConsoleWrite("; ");
+        ConsoleWriteDec(irqs);
+        ConsoleWrite(" IRQs on CPU mask ");
+        ConsoleWriteHex(__atomic_load_n(&g_rng_irq.cpu_mask, __ATOMIC_RELAXED));
+        ConsoleWrite(", buffers ");
+        ConsoleWrite(differ ? "differ" : "IDENTICAL");
+        ConsoleWrite(nonzero ? "" : ", a buffer came back short or all-zero");
+        ConsoleWrite("\n");
     }
-    else if (use_msix)
-    {
-        ConsoleWrite("MSI-X vector 0 (table of ");
-        ConsoleWriteDec(msix_table_size);
-        ConsoleWrite(") -> GICv2m SPI ");
-        ConsoleWriteDec(intid);
-        ConsoleWrite(" (edge, frame of ");
-        ConsoleWriteDec(v2m_spis);
-        ConsoleWrite(" SPIs)");
-    }
-    else
-    {
-        ConsoleWrite("INTx pin INT");
-        ConsolePutc(static_cast<char>('A' + pin - 1));
-        ConsoleWrite(" -> SPI ");
-        ConsoleWriteDec(intid);
-        ConsoleWrite(edge ? " (edge" : " (level");
-        ConsoleWrite(", PCIe interrupt-map");
-        ConsoleWrite(")");
-    }
-    ConsoleWrite(", routed to CPU ");
-    ConsoleWriteDec(target);
-    ConsoleWrite(routed ? "" : " (routing FAILED)");
-    ConsoleWrite("; ");
-    ConsoleWriteDec(irqs);
-    ConsoleWrite(" IRQs on CPU mask ");
-    ConsoleWriteHex(__atomic_load_n(&g_rng_irq.cpu_mask, __ATOMIC_RELAXED));
-    ConsoleWrite(", buffers ");
-    ConsoleWrite(differ ? "differ" : "IDENTICAL");
-    ConsoleWrite(nonzero ? "" : ", a buffer came back short or all-zero");
-    ConsoleWrite("\n");
     return ok;
 }
 
@@ -714,26 +718,29 @@ bool ProbeVirtioPci(const PlatformInfo& info, u32 bus, u32 dev, u32 fn, u16 devi
             cap = (w0 >> 8) & 0xFCu;
         }
     }
-    ConsoleWrite("[pci] ");
-    WriteBdf(bus, dev, fn);
-    ConsoleWrite(" virtio-pci ");
-    ConsoleWrite(VirtioName(device));
-    ConsoleWrite(" (1af4:");
-    WriteHex16(device);
-    ConsoleWrite("): caps");
-    for (u32 t = 1; t <= 4; ++t)
     {
-        if (caps[t].present)
+        arch::SerialLineGuard line;
+        ConsoleWrite("[pci] ");
+        WriteBdf(bus, dev, fn);
+        ConsoleWrite(" virtio-pci ");
+        ConsoleWrite(VirtioName(device));
+        ConsoleWrite(" (1af4:");
+        WriteHex16(device);
+        ConsoleWrite("): caps");
+        for (u32 t = 1; t <= 4; ++t)
         {
-            ConsoleWrite(" ");
-            ConsoleWrite(kCapName[t]);
-            ConsoleWrite("@BAR");
-            ConsoleWriteDec(caps[t].bar);
-            ConsoleWrite("+");
-            ConsoleWriteHex(caps[t].offset);
+            if (caps[t].present)
+            {
+                ConsoleWrite(" ");
+                ConsoleWrite(kCapName[t]);
+                ConsoleWrite("@BAR");
+                ConsoleWriteDec(caps[t].bar);
+                ConsoleWrite("+");
+                ConsoleWriteHex(caps[t].offset);
+            }
         }
+        ConsoleWrite("\n");
     }
-    ConsoleWrite("\n");
     const VirtioCap& common = caps[1];
     if (!common.present || common.bar > 5 || common.length < 0x16 || win->size == 0)
     {
@@ -864,19 +871,22 @@ PciReport PciProbe(const PlatformInfo& info, u32 virtio_mmio_devices)
             const u32 class_code = Cfg32(fva, kCfgClass) >> 8;
             const u32 header = (Cfg32(fva, kCfgHeader) >> 16) & 0xFFu;
             ++r.functions;
-            ConsoleWrite("[pci] ");
-            WriteBdf(bus, dev, fn);
-            ConsoleWrite(" ");
-            WriteHex16(vendor);
-            ConsoleWrite(":");
-            WriteHex16(device);
-            ConsoleWrite(" class ");
-            ConsoleWriteHex(class_code);
-            ConsoleWrite(" header ");
-            ConsoleWriteDec(header & 0x7Fu);
-            ConsoleWrite(" (");
-            ConsoleWrite(ClassName(class_code));
-            ConsoleWrite(")\n");
+            {
+                arch::SerialLineGuard line;
+                ConsoleWrite("[pci] ");
+                WriteBdf(bus, dev, fn);
+                ConsoleWrite(" ");
+                WriteHex16(vendor);
+                ConsoleWrite(":");
+                WriteHex16(device);
+                ConsoleWrite(" class ");
+                ConsoleWriteHex(class_code);
+                ConsoleWrite(" header ");
+                ConsoleWriteDec(header & 0x7Fu);
+                ConsoleWrite(" (");
+                ConsoleWrite(ClassName(class_code));
+                ConsoleWrite(")\n");
+            }
             if (vendor == kVendorVirtio && device >= kVirtioModernBase && device < kVirtioModernBase + 0x40)
             {
                 const bool ok = ProbeVirtioPci(info, bus, dev, fn, device, &win);
@@ -890,16 +900,19 @@ PciReport PciProbe(const PlatformInfo& info, u32 virtio_mmio_devices)
         }
     }
     r.virtio_ok = virtio_all_ok;
-    ConsoleWrite("[pci] bus ");
-    ConsoleWriteDec(bus);
-    ConsoleWrite(": ");
-    ConsoleWriteDec(r.functions);
-    ConsoleWrite(" function(s); ");
-    ConsoleWriteDec(r.virtio_pci);
-    ConsoleWrite(" virtio-pci device(s) up alongside ");
-    ConsoleWriteDec(virtio_mmio_devices);
-    ConsoleWrite(" virtio-mmio device(s)");
-    ConsoleWrite(r.virtio_pci != 0 && virtio_mmio_devices != 0 ? " - both transports live\n" : "\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite("[pci] bus ");
+        ConsoleWriteDec(bus);
+        ConsoleWrite(": ");
+        ConsoleWriteDec(r.functions);
+        ConsoleWrite(" function(s); ");
+        ConsoleWriteDec(r.virtio_pci);
+        ConsoleWrite(" virtio-pci device(s) up alongside ");
+        ConsoleWriteDec(virtio_mmio_devices);
+        ConsoleWrite(" virtio-mmio device(s)");
+        ConsoleWrite(r.virtio_pci != 0 && virtio_mmio_devices != 0 ? " - both transports live\n" : "\n");
+    }
     return r;
 }
 

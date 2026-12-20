@@ -24,4 +24,12 @@ bool ExportPlainPayload(u8* payload, u32 cap, u32* out_len);
 bool ImportPlainPayload(const u8* payload, u32 payload_len);
 void MarkInitialized();
 
+// True when the durable RBAC.DUE store is attached but unusable this boot
+// (RbacSealedAttach::Blocked: unreadable, rolled back, counter or I/O error).
+// The live table then lacks whatever rows RBAC.DUE still holds, and no save can
+// rewrite it. Not set by RbacSealedStoreUnavailable: that mode is always paired
+// with auth's, so nothing durable is written this boot. Takes g_persist_lock;
+// call with g_rbac_lock released.
+bool DurableStoreBlocked();
+
 } // namespace duetos::security::rbac_internal

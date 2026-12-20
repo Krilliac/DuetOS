@@ -14,8 +14,8 @@ use core::ffi::c_void;
 use crate::block_dev::BlockDevice;
 use crate::ffi::{
     duetfs_create_path, duetfs_create_path_mode, duetfs_create_symlink, duetfs_fsck, duetfs_link, duetfs_lookup,
-    duetfs_lookup_follow, duetfs_mkfs, duetfs_node_mode, duetfs_set_mode, duetfs_set_mode_path, DuetFsDevice,
-    DuetFsFsckReport, DuetFsLookupResult,
+    duetfs_lookup_follow, duetfs_mkfs, duetfs_node_mode, duetfs_set_mode, duetfs_set_mode_path,
+    duetfs_update_mode_path, DuetFsDevice, DuetFsFsckReport, DuetFsLookupResult,
 };
 use crate::format::{
     BLOCK_SIZE, NODES_PER_BLOCK, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_MODE_STORED, NODE_SIZE,
@@ -28,6 +28,7 @@ const STATUS_OK: u32 = 0;
 const STATUS_INVALID: u32 = 1;
 const STATUS_NOT_FOUND: u32 = 2;
 const STATUS_READ_ONLY: u32 = 11;
+const STATUS_SYMLINK_LOOP: u32 = 16;
 
 fn assert_fsck_clean(dev: &mut VecBlockDev) {
     let mut fs = Fs::open(dev).expect("open for fsck");
@@ -345,6 +346,80 @@ fn ffi_mode_roundtrip() {
         assert_eq!(mode, 0o751);
         assert_eq!(duetfs_set_mode(&desc, link_id, 0o700), STATUS_INVALID);
 
+        // Masked chmod (Win32 READONLY): clear every write bit, then set owner-write back.
+        assert_eq!(
+            duetfs_update_mode_path(&desc, plain.as_ptr(), plain.len(), 0o222, 0),
+            STATUS_OK
+        );
+        assert_eq!(duetfs_node_mode(&desc, plain_id, &mut mode), STATUS_OK);
+        assert_eq!(mode, 0o551);
+        assert_eq!(
+            duetfs_update_mode_path(&desc, plain.as_ptr(), plain.len(), 0, 0o200),
+            STATUS_OK
+        );
+        assert_eq!(duetfs_node_mode(&desc, plain_id, &mut mode), STATUS_OK);
+        assert_eq!(mode, 0o751);
+        // Setuid / sticky bits and overlapping masks are refused and change nothing.
+        assert_eq!(
+            duetfs_update_mode_path(&desc, plain.as_ptr(), plain.len(), 0, 0o4000),
+            STATUS_INVALID
+        );
+        assert_eq!(
+            duetfs_update_mode_path(&desc, plain.as_ptr(), plain.len(), 0o200, 0o200),
+            STATUS_INVALID
+        );
+        assert_eq!(
+            duetfs_update_mode_path(&desc, missing.as_ptr(), missing.len(), 0o222, 0),
+            STATUS_NOT_FOUND
+        );
+        assert_eq!(duetfs_node_mode(&desc, plain_id, &mut mode), STATUS_OK);
+        assert_eq!(mode, 0o751);
+
+        // The masked update follows no symlink: the caller expands symlinks
+        // inside its own root first, so a symlink here was swapped in later.
+        // A final symlink and a symlinked directory are both refused and
+        // neither the link nor what it points at changes.
+        assert_eq!(
+            duetfs_update_mode_path(&desc, link.as_ptr(), link.len(), 0o222, 0),
+            STATUS_SYMLINK_LOOP
+        );
+        assert_eq!(duetfs_node_mode(&desc, script_id, &mut mode), STATUS_OK);
+        assert_eq!(mode, 0o755);
+        assert_eq!(duetfs_node_mode(&desc, link_id, &mut mode), STATUS_OK);
+        assert_eq!(mode, 0o777);
+        let inner = c"/dir/inner".to_bytes_with_nul();
+        let via_dlink = c"/dlink/inner".to_bytes_with_nul();
+        let dlink = c"/dlink".to_bytes_with_nul();
+        let dlink_target = c"/dir".to_bytes();
+        let (mut inner_id, mut dlink_id) = (0u32, 0u32);
+        assert_eq!(
+            duetfs_create_path(&desc, inner.as_ptr(), inner.len(), NODE_KIND_FILE, &mut inner_id),
+            STATUS_OK
+        );
+        assert_eq!(
+            duetfs_create_symlink(
+                &desc,
+                dlink.as_ptr(),
+                dlink.len(),
+                dlink_target.as_ptr(),
+                dlink_target.len(),
+                &mut dlink_id
+            ),
+            STATUS_OK
+        );
+        assert_eq!(
+            duetfs_update_mode_path(&desc, via_dlink.as_ptr(), via_dlink.len(), 0o222, 0),
+            STATUS_SYMLINK_LOOP
+        );
+        assert_eq!(duetfs_node_mode(&desc, inner_id, &mut mode), STATUS_OK);
+        assert_eq!(mode, 0o644);
+        assert_eq!(
+            duetfs_update_mode_path(&desc, inner.as_ptr(), inner.len(), 0o222, 0),
+            STATUS_OK
+        );
+        assert_eq!(duetfs_node_mode(&desc, inner_id, &mut mode), STATUS_OK);
+        assert_eq!(mode, 0o444);
+
         let mut rep = DuetFsFsckReport::default();
         assert_eq!(duetfs_fsck(&desc, 0, &mut rep), STATUS_OK);
         assert_eq!(
@@ -357,6 +432,10 @@ fn ffi_mode_roundtrip() {
         assert_eq!(duetfs_set_mode(&desc, plain_id, 0o600), STATUS_READ_ONLY);
         assert_eq!(
             duetfs_set_mode_path(&desc, plain.as_ptr(), plain.len(), 0o600),
+            STATUS_READ_ONLY
+        );
+        assert_eq!(
+            duetfs_update_mode_path(&desc, plain.as_ptr(), plain.len(), 0o222, 0),
             STATUS_READ_ONLY
         );
         assert_eq!(duetfs_node_mode(&desc, plain_id, &mut mode), STATUS_OK);

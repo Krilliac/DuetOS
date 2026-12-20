@@ -1,6 +1,7 @@
 #include "apps/help.h"
 
 #include "apps/files_filter.h"
+#include "apps/shortcut_table.h"
 #include "arch/x86_64/serial.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
@@ -47,110 +48,12 @@ using duetos::drivers::video::app_widgets::Rect;
 constexpr u32 kRowH = 11;
 constexpr u32 kSectionGap = 6;
 
-// One row in the help table. `is_section` flips the formatter to
-// paint the line as a section header (banner-fg colour, no
-// indentation) instead of a normal binding row (indented + dim).
-struct Row
-{
-    const char* text;
-    bool is_section;
-};
-
-// Reference list. Must stay in lock-step with PrintShortcutHelp
-// in kernel/core/menu_dispatch.cpp — both surfaces document the
-// same bindings; if one drifts the other is wrong.
-constexpr Row kRows[] = {
-    {"GETTING STARTED", true},
-    {"  CLICK [START] OR PRESS CTRL+ESC TO LAUNCH APPS", false},
-    {"  CLICK A TASKBAR TAB TO RAISE THAT WINDOW", false},
-    {"  DRAG A TITLE BAR TO MOVE A WINDOW", false},
-    {"  [X] OR ALT+F4 TO CLOSE", false},
-    {"WINDOWS", true},
-    {"  ALT+TAB           CYCLE ACTIVE WINDOW", false},
-    {"  CTRL+ALT+UP       MAXIMISE / RESTORE", false},
-    {"  CTRL+ALT+DOWN     RESTORE / MINIMISE", false},
-    {"  CTRL+ALT+LEFT/R   SNAP HALF-SCREEN", false},
-    {"  CTRL+ALT+, / .    OPACITY DOWN / UP", false},
-    {"DESKTOP / SYSTEM", true},
-    {"  F1                THIS HELP", false},
-    {"  CTRL+ALT+T        TOGGLE DESKTOP / TTY", false},
-    {"  CTRL+ALT+L        LOCK / UNLOCK TASKBAR", false},
-    {"  CTRL+ALT+K        LOCK SCREEN", false},
-    {"  CTRL+ALT+Y        CYCLE THEME", false},
-    {"  CTRL+ALT+1..9     PICK THEME DIRECTLY", false},
-    {"  CTRL+ALT+P        SCREENSHOT TO SHOTNNNN.BMP", false},
-    {"  CTRL+ALT+M        TOGGLE MAGNIFIER", false},
-    {"  CTRL+C            INTERRUPT SHELL CMD", false},
-    {"  CTRL+SHIFT+V      ROTATE CLIP HISTORY", false},
-    {"NOTES", true},
-    {"  CTRL+C / CTRL+V   COPY / PASTE CLIPBOARD", false},
-    {"  CTRL+S / CTRL+O   SAVE / LOAD NOTES.TXT", false},
-    {"  CTRL+F            FIND (case-insensitive)", false},
-    {"  F3                FIND NEXT (wraps to start)", false},
-    {"  CTRL+H            FIND-AND-REPLACE (two prompts)", false},
-    {"  CTRL+A            SELECT ALL", false},
-    {"  CTRL+G            GO TO LINE", false},
-    {"  STATUS FOOTER     L:line C:col + word/char count", false},
-    {"  *MOD              UNSAVED CHANGES", false},
-    {"FILES", true},
-    {"  UP / DN           MOVE SELECTION", false},
-    {"  ENTER             OPEN (DESCEND / DISPATCH)", false},
-    {"  B                 UP ONE LEVEL (RAM MODE)", false},
-    {"  D / M / T         DISK / RAM / TRASH VIEW", false},
-    {"  R                 RESCAN (DISK) / RESTORE (TRASH)", false},
-    {"  S                 CYCLE SORT (NAME -> SIZE -> TYPE)", false},
-    {"  X THEN Y          DISK: TO TRASH; TRASH: PERM-DEL", false},
-    {"  E THEN Y          EMPTY TRASH (TRASH VIEW ONLY)", false},
-    {"IMAGE VIEWER", true},
-    {"  N / P / LEFT/RT   NEXT / PREV IMAGE", false},
-    {"  R                 RESCAN DISK FOR IMAGES", false},
-    {"  + / -             ZOOM IN / OUT (resize window)", false},
-    {"  CTRL+WHEEL        ZOOM IN / OUT (mouse)", false},
-    {"CALCULATOR", true},
-    {"  0..9 + - * / =    BASIC ARITHMETIC", false},
-    {"  C                 CLEAR", false},
-    {"  %                 PERCENT", false},
-    {"  N / _             SIGN TOGGLE", false},
-    {"  BACKSPACE         REMOVE LAST DIGIT", false},
-    {"  M / S             MEMORY RECALL / STORE", false},
-    {"  A / B             MEMORY ADD / SUBTRACT", false},
-    {"  L                 MEMORY CLEAR", false},
-    {"  Q / X / Y / R / ! SQRT / SQUARE / ABS / 1OVERN / FACTORIAL", false},
-    {"  & | ^             BITWISE AND / OR / XOR (binary)", false},
-    {"  < / >             SHIFT LEFT / RIGHT (binary)", false},
-    {"  ~                 BITWISE NOT (unary)", false},
-    {"  HEX / BIN / OCT   shown live below decimal display", false},
-    {"TASK MANAGER", true},
-    {"  TAB               CYCLE PROCESSES / PERFORMANCE", false},
-    {"  UP / DN PG/PG     MOVE SELECTION (PROCESSES TAB)", false},
-    {"  S                 CYCLE SORT (CPU/PID/NAME/STATE)", false},
-    {"  K / DEL           KILL SELECTED PROCESS (CONFIRM)", false},
-    {"  R                 FORCE SNAPSHOT REBUILD", false},
-    {"BROWSER", true},
-    {"  U / TAB           URL EDIT", false},
-    {"  ENTER             FETCH (in URL edit)", false},
-    {"  B / F             BACK / FORWARD", false},
-    {"  R                 RELOAD", false},
-    {"  H / L             HISTORY / BOOKMARKS LIST", false},
-    {"  M                 BOOKMARK CURRENT", false},
-    {"  S                 SAVE TO DLNNNN.HTM", false},
-    {"  J / K / UP / DN   SCROLL", false},
-    {"CALENDAR", true},
-    {"  [ ] LEFT/RT       PREV / NEXT MONTH", false},
-    {"  { } UP / DN       PREV / NEXT YEAR", false},
-    {"  T                 JUMP TO TODAY", false},
-    {"  SHIFT+LEFT/RT     STEP SELECTION 1 DAY", false},
-    {"  SHIFT+UP/DN       STEP SELECTION 7 DAYS", false},
-    {"  ENTER             ADD EVENT (selected date)", false},
-    {"  DEL               REMOVE EVENT (selected date)", false},
-    {"  CTRL+S / CTRL+O   SAVE / LOAD CALENDAR.TXT", false},
-    {"  *DOT*             cell carries an event", false},
-    {"SETTINGS", true},
-    {"  THEME / OPACITY / TZ / LOG OUT", false},
-    {"  REBOOT / SHUTDOWN", false},
-};
-
-constexpr u32 kRowCount = sizeof(kRows) / sizeof(kRows[0]);
+// The reference list is the shared table in apps/shortcut_table.h, the
+// same one PrintShortcutHelp (core/menu_dispatch.cpp) prints. Section rows
+// paint as headers (banner-fg colour, no indentation); the rest paint as
+// binding rows (indented + dim).
+constexpr const ShortcutRow* kRows = kShortcutRows;
+constexpr u32 kRowCount = kShortcutRowCount;
 
 struct State
 {

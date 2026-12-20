@@ -21,13 +21,13 @@ directly.
 |-------|------|-----------------|
 | PCI bus | `kernel/drivers/pci/` | PCIe enumeration |
 | VirtIO | `kernel/drivers/virtio/` | Shared transport + virtio-rng, virtio-blk, virtio-net (virtqueues + I/O) |
-| Storage | `kernel/drivers/storage/` | NVMe, AHCI, RAID, SDHCI (`sdhci_blk`) |
+| Storage | `kernel/drivers/storage/` | NVMe, AHCI, RAID, SDHCI (`sdhci_blk`; PCI 08h/05h binding in `sdhci_pci`) |
 | USB | `kernel/drivers/usb/` | xHCI host + HID/MSC/CDC-ECM/RNDIS/UAC/UVC/Printer/BTUSB + USB4 Connection Manager (`usb4_pci` NHI) |
 | Network | `kernel/drivers/net/` | AMD PCnet and exact-identity RTL8125 (wired); mt76 / iwlwifi / rtl88xx / bcm43xx / ath9k_htc (wireless shells) |
 | GPU | `kernel/drivers/gpu/` | virtio-gpu; Intel/AMD discovery + bring-up; NVIDIA discovery-only (GSP staging, no GPU register writes) |
 | Audio | `kernel/drivers/audio/` | Intel HDA |
 | Input | `kernel/drivers/input/` | PS/2 keyboard/mouse, HID keyboard/gamepad, Precision Touchpad (`touchpad_hid`), IME |
-| TTY | `kernel/drivers/tty/` | POSIX PTY master/slave pairs (`/dev/ptmx`, `/dev/pts/*` via `devpts`) |
+| TTY | `kernel/drivers/tty/` | POSIX PTY master/slave pairs (`/dev/ptmx`, `/dev/pts/*` via `devpts`); reached from the Linux ABI (`devpts_linux`) and from the native ABI (`devpts_native` file handles + `SYS_PTY_IOCTL`, see [Native-Apps](../tooling/Native-Apps.md)) |
 | Video | `kernel/drivers/video/` | Framebuffer, compositor primitives, theme, ConsoleMux, OSK |
 | Power | `kernel/drivers/power/` | Reboot / shutdown |
 | IOMMU | `kernel/drivers/iommu/` | Intel VT-d + AMD-Vi DMA remapping — see [IOMMU](IOMMU.md) |

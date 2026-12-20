@@ -244,3 +244,5 @@ _Generated from `abi/native_syscalls.json`; do not edit by hand._
 | 241 | `SYS_GDI_EXT` | dynamic | dynamic | graphics | mixed | `rdi` scalar; `rsi` handle; `rdx` user_pointer; `r10` size |
 | 242 | `SYS_FILE_READ_AT` | dynamic | dynamic | filesystem | mixed | `rdi` handle; `rsi` user_buffer; `rdx` size; `r10` scalar; `r8` scalar |
 | 243 | `SYS_FILE_WRITE_AT` | static: kCapFsWrite | dynamic | filesystem | mixed | `rdi` handle; `rsi` user_pointer; `rdx` size; `r10` scalar; `r8` scalar |
+| 244 | `SYS_PTY_IOCTL` | dynamic | dynamic | filesystem | mixed | `rdi` handle; `rsi` scalar; `rdx` user_pointer; `r10` size |
+| 245 | `SYS_FILE_SET_MODE` | static: kCapFsWrite | dynamic | filesystem | mixed | `rdi` user_pointer; `rsi` size; `rdx` flags; `r10` flags |

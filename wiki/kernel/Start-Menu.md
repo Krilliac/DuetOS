@@ -30,19 +30,20 @@ START
 ├── USER APPS ▸     /APPS/*.MNF shortcuts (≤ 12, disabled when empty)
 ├── ───
 ├── SCREENSHOT      Capture-to-FAT32 trigger (no hotkey required)
+├── ON-SCREEN KEYBOARD  Toggle the OSK (mouse / touch entry point; also Ctrl+Alt+O)
 └── POWER ▸         LOCK, LOG OUT, ───, REBOOT, SHUT DOWN
 ```
 
 ## Action ID allocation
 
 The dispatch handler is `DispatchMenuAction` in
-`kernel/core/main.cpp`; new bands extend the switch.
+`kernel/core/menu_dispatch.cpp`; new bands extend the switch.
 
 | Band      | Use                                              |
 |-----------|--------------------------------------------------|
 | `1..39`   | Misc commands (1=ABOUT, 2=CYCLE, 5=TTY, 6=HELP, 10/11=RAISE/CLOSE, 20-25=system menu, 30-33=Files context). |
 | `40..49`  | Power / session: 40=REBOOT (local admin), 41=SHUT DOWN (local admin), 42=LOCK, 43=LOG OUT. |
-| `50..59`  | System shortcuts: 50=SCREENSHOT.                 |
+| `50..59`  | System shortcuts: 50=SCREENSHOT, 51=ON-SCREEN KEYBOARD (`kMenuActionToggleOsk`). |
 | `60..69`  | Bespoke viewer windows (no ThemeRole today): 60=NETWORK STATUS, 61=DEVICE MANAGER, 62=FIREWALL. |
 | `100..199`| Open app by ThemeRole (id = 100 + role index).   |
 | `200..255`| `/APPS` shortcut slots resolved through `StartMenuAppsResolveLaunch`. |

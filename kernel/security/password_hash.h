@@ -12,15 +12,13 @@
  * codes and unreasonable iteration counts so a corrupt on-disk
  * record can never make the kernel spin or accept a bogus hash.
  *
- * Construction:
+ * Construction (V1 records, PBKDF2 arm):
  *   - Algorithm: PBKDF2-HMAC-SHA256.
  *   - Salt: 16 random bytes from the kernel entropy pool
  *           (`util/random.h::RandomFillBytes`).
  *   - Iterations: configurable per hash so future cost increases
- *     don't break previously-stored hashes. Default 100 000 — a
- *     reasonable v0 floor that's slow enough on commodity x86 to
- *     deter brute force while staying invisible at human-typing
- *     speed (~50 ms on a modern core).
+ *     don't break previously-stored hashes. Default 600 000
+ *     (`kPasswordDefaultIterations`, the OWASP 2023 floor).
  *   - Output: 32 bytes (full SHA-256 digest).
  *
  * The full record (salt + iterations + hash) is what gets stored
@@ -29,15 +27,9 @@
  * hash byte-for-byte using a CONSTANT-TIME comparison so that
  * timing attackers can't infer how many leading bytes matched.
  *
- * Why PBKDF2 and not Argon2 / scrypt:
- *   - PBKDF2 is the smallest reviewable construction that meets
- *     the v0 bar — a few hundred lines of plain C++ on top of
- *     primitives already in the tree.
- *   - Argon2 / scrypt are stronger but each is ~1500 LOC + their
- *     own KAT vectors. They're a future slice — `password_hash.h`
- *     will grow `Algorithm::Argon2id` alongside `Algorithm::Pbkdf2Sha256`
- *     and the stored record's `algorithm` field tells `Verify`
- *     which path to walk.
+ * V2 records default to Argon2id (RFC 9106, security/argon2id.{h,cpp});
+ * the PBKDF2 arm stays for verifying and lazily migrating older
+ * records. See the V2 section below.
  *
  * Why HMAC-SHA256 specifically:
  *   - HMAC has a clean security proof from the underlying hash.
@@ -73,20 +65,23 @@ inline constexpr u32 kPasswordHashBytes = 32;
 // affects newly-created hashes. Older records still verify with
 // whatever count they were created with.
 inline constexpr u32 kPasswordDefaultIterations = 600'000u;
-// Under TCG / KVM / any VMM, the kernel boots ~10× slower per
-// instruction and (in this build) without SIMD acceleration. With
-// the production iteration count, seeding `admin` + `guest` plus
-// the auth + brute-force self-tests fires ~10× PBKDF2(100 000)
-// during boot — which costs ~3-6 wall-seconds each on TCG without
-// SSE, summing to a multi-minute boot delay before the kernel
-// reaches its first interactive prompt. Using a much smaller
-// count under emulation keeps the algorithm exercised + the
-// self-tests valid (the produced hash is still PBKDF2-HMAC-SHA256
-// against the seeded salt) while shrinking the per-call cost
-// 100×. Bare metal stays on the full count — IsEmulator() is the
-// runtime gate.
+// Cheap PBKDF2 count used ONLY by the cheap KDF profile
+// (PasswordKdfCheapProfile(): a boot-self-test build running under a
+// VMM). A self-test boot under QEMU TCG seeds admin + guest and runs the
+// auth + brute-force self-tests, which with the production count costs
+// minutes of wall-clock before the first prompt. The cheap profile keeps
+// the algorithm exercised (the hash is still PBKDF2-HMAC-SHA256 over the
+// seeded salt) at 1/600 of the cost. It is NEVER used by a production
+// (non-self-test) image, on bare metal or inside a VM: a KVM / ESX /
+// Hyper-V / cloud install gets the full count.
 inline constexpr u32 kPasswordEmulatorIterations = 1'000u;
 u32 PasswordDefaultIterations();
+
+/// True iff the cheap KDF profile applies: a boot-self-test build
+/// (`core::kBootSelfTests`) under a hypervisor. Never true for a production
+/// image, whatever it runs on. The single gate for both
+/// `PasswordDefaultIterations()` and `PasswordArgon2idDefaults()`.
+bool PasswordKdfCheapProfile();
 
 enum class PasswordAlgorithm : u32
 {
@@ -220,15 +215,37 @@ bool PasswordHashVerifyV2(const char* password, u32 password_len, const Password
 /// fallback is logged at WARN.
 void PasswordHashCreateV2(const char* password, u32 password_len, PasswordHashRecordV2* out);
 
+/// The Argon2id cost triple `PasswordHashCreateV2` stamps on a new record on
+/// this machine (production 512 KiB / t=3 / p=1, or the cheap profile).
+Argon2idParams PasswordArgon2idDefaults();
+
+/// True iff `record` is weaker than what a new record would get now: not
+/// Argon2id, or Argon2id with memory or time below `PasswordArgon2idDefaults()`.
+/// Never true for a stronger-than-default record, so a re-hash is never a
+/// downgrade. Drives lazy migration (`PasswordHashVerifyAndMigrateV2` and
+/// auth.cpp `VerifyImpl`).
+bool PasswordHashBelowDefaults(const PasswordHashRecordV2& record);
+
+/// Fill `*out` with a decoy V2 record for constant-cost refusals: Argon2id
+/// with the cost parameters `PasswordHashCreateV2` gives a new record, a
+/// random salt and a random hash no password derives to. Verifying any
+/// password against it costs what a wrong-password verify against a fresh
+/// account costs. Never runs the KDF, so unlike `PasswordHashCreateV2` it
+/// cannot fall back to PBKDF2 under heap pressure.
+void PasswordHashCreateDecoyV2(PasswordHashRecordV2* out);
+
 /// Convert a legacy 56-byte V1 `PasswordHashRecord` into a 72-byte
 /// `PasswordHashRecordV2` (retaining algorithm/salt/hash/iterations with
 /// zeroed reserved fields) for verification and lazy migration.
 void PasswordHashWrapV1AsV2(const PasswordHashRecord& v1, PasswordHashRecordV2* out_v2);
 
 /// Verify `password` against `*record_inout`. On a successful verify of a
-/// legacy PBKDF2 record, re-hash the verified plaintext with `PasswordHashCreateV2`
-/// (Argon2id) in place and set `*upgraded_out = true` iff the resulting
-/// record uses `PasswordAlgorithm::Argon2id`. Failed verifies never mutate
+/// record below the current defaults (`PasswordHashBelowDefaults`: legacy
+/// PBKDF2, or Argon2id with memory / time below today's defaults), re-hash
+/// the verified plaintext into a temporary and replace the record only when
+/// the result meets the defaults, setting `*upgraded_out = true`. A PBKDF2
+/// fallback from `PasswordHashCreateV2` (heap pressure) never replaces an
+/// Argon2id record; the next verify retries. Failed verifies never mutate
 /// `*record_inout`.
 bool PasswordHashVerifyAndMigrateV2(const char* password, u32 password_len, PasswordHashRecordV2* record_inout,
                                     bool* upgraded_out);

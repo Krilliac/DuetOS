@@ -20,7 +20,7 @@ DuetOS storage stack today:
         |
 [ Block layer (light) ]                kernel/fs/block.{h,cpp}
         |
-[ Storage driver ]                     kernel/drivers/storage/{nvme,ahci}.cpp
+[ Storage driver ]                     kernel/drivers/storage/{nvme,ahci,sdhci_pci}.cpp
         |
 [ PCIe device ]
 ```
@@ -49,6 +49,43 @@ point, `NvmeReadSmartLog` included, enters the in-flight scope before it checks
 `online`, so no I/O was in flight when suspend prepared (GAP marker in
 `nvme.cpp`). `ResumeController` also assumes a single caller. Host test:
 `tests/host/test_storage_nvme_cid_timeout_deep.cpp`, which pins both orders.
+
+**Crash-dump writes on a live system (DP-11, B21).** A ring-3 crash minidump
+runs the NVMe panic writer in trap context with IRQs off while every other CPU
+keeps doing I/O, so the writer only try-locks the staging, queue and admin
+locks. The writer is owned by its CPU (`g_panic_write_apic`): only that CPU
+polls for completions and, inside a real kernel panic, bypasses the queue
+locks; other CPUs keep sleeping on the MSI-X completion and taking the locks.
+Suspend still refuses while any CPU is writing a dump (between chunks the
+in-flight counter is 0). When a dump write times out and `admin.lock` is held
+elsewhere, the writer cannot send the Abort, and it no longer quiesces a disk
+the rest of the system is using: the command stays outstanding as the I/O
+queue's orphan. Until it is gone no panic writer reuses the staging buffer it
+names (the persist reports the device busy); the next task-context I/O waits
+for its completion, then Aborts it, and only then quiesces; a late completion
+consumed while another command waits clears it as well. A later real kernel
+panic loses its disk persist the same way: its writer bypasses the locks but is
+still TryOnly, so an orphan nobody reclaimed makes it report "SKIPPED (NVMe
+busy)" (the debugcon copy is still emitted). Flush and DSM trim do not use
+the staging buffer and submit without reclaiming the orphan, so `PostSqe` skips
+the orphan's CID when the 16-bit counter wraps round to it: a new command never
+takes the orphan's late completion as its own. The AHCI panic writer is owned by
+its CPU too (`g_ahci_panic_write_apic`): other CPUs' slot-0 commands keep
+sleeping on MSI and taking `p.irq_lock`, also in the panic window before the
+NMI halt. Host tests: `tests/host/test_storage_nvme_cid_timeout_deep.cpp`,
+`tests/host/test_storage_ahci_slot0_recovery_deep.cpp`.
+
+**Normal shutdown notification (L03).** Before a reboot or power-off,
+`NvmeShutdownPrepare` (a `ControllerOff` shutdown hook, see
+[Power Management](Power-Management.md#shutdown-preparation-storage-flush))
+takes every controller offline, waits up to 2 s for in-flight I/O to
+drain, writes CC.SHN=01b and waits for CSTS.SHST=10b (shutdown processing
+complete) within `NvmeShutdownBudgetMs` (5 s floor; RTD3E is not cached
+yet, so the floor is what applies). `NvmeSuspendPrepare` sends the same
+notification before it clears CC.EN, and refuses the suspend (rolling
+back) if the controller never reports SHST=10b. Resume needs nothing new:
+`ResumeController` writes a fresh CC with SHN=00b. Bit helpers:
+`kernel/drivers/storage/nvme_shutdown.h`.
 
 `kernel/drivers/storage/nvme.cpp`.
 
@@ -117,6 +154,15 @@ needed for "files survive a power cut" — that bar is cleared.
   A failed write may have written its earlier chunks. Host test:
   `tests/host/test_storage_ahci_chunked_xfer_w3u_c1.cpp`.
 
+**Shutdown and suspend (L03).** `AhciShutdownPrepare` (a `ControllerOff`
+shutdown hook) takes each online port offline under its port lock (a 2 s
+try-lock, so a stuck owner cannot hang the reset), issues FLUSH CACHE EXT,
+then STANDBY IMMEDIATE (0xE0) on power-off only so the drive parks its
+heads before power drops, and stops the port engine. `AhciSuspendPrepare`
+flushes each port before it stops the engines and refuses the suspend if a
+flush fails. Both honour `no-disk-write`. GAP: STANDBY IMMEDIATE is proven
+only against QEMU's emulated disk.
+
 Pending: NCQ (slots 0..31 concurrent reads via FPDMA Queued),
 hotplug, port multipliers. None needed for read+write+flush
 correctness.
@@ -138,6 +184,52 @@ correctness.
   sleeping mutex) when MSI-X is unavailable. Boot self-test
   drives 3 concurrent patterned read/write lanes against `vblk0`
   and asserts the completions flowed through the ISR.
+
+## SDHCI (PCI SD host controllers)
+
+`kernel/drivers/storage/sdhci_pci.{h,cpp}` binds standard SD host
+controllers (PCI class 08h / subclass 05h, prog-if 00h or 01h) to the
+block layer; the controller and card state machine is the freestanding
+core in `sdhci.cpp` / `sdhci_blk.cpp`.
+
+- **Bring-up:** `SdhciPciInit` runs right after `AhciInit` and before the
+  GPT probe, so an SD card's partitions are probed and mounted like any
+  other disk. It decodes the Slot Information register (config 0x40),
+  maps each slot's 256-byte window (`MapMmioShared`), refuses a slot whose
+  Capabilities register lacks ADMA2 (sdhci_blk has no SDMA or PIO data
+  path), claims the function's DMA identity (`mm::DmaDeviceAttach`, tag
+  `sdhci`) before bus mastering, mounts the card and registers `sd0`,
+  `sd1`, ... One `[sdhci-pci] PASS|FAIL name=sdN lba0-read head=<hex>`
+  line per slot reads LBA 0 through the block layer into a buffer
+  poisoned with 0xA5.
+- **DMA model:** each slot owns one DMA-coherent window below 4 GiB in its
+  device's domain: a 32 KiB bounce buffer plus a shadow ADMA2 descriptor
+  page. `SdhciPciVirtToPhys` translates only bounce addresses; for the
+  device's embedded ADMA2 table it copies the freshly built table into the
+  shadow page and returns that address. Any other address (a caller
+  buffer, the `SdhciBlockDevice` struct, which holds kernel pointers) is
+  refused, so a misbehaving controller can only ever reach its window.
+  Caller data is copied through the bounce buffer in 64-sector chunks;
+  a per-slot sleeping mutex keeps one command in flight.
+- **CMD6:** the high-speed / UHS switch is a 64-byte PIO data command
+  (Buffer Data Port); the timing changes only when the switch status
+  reports that function group 1 took the requested function. (Sending
+  CMD6 without Data Present left QEMU's card in its sending-data state
+  and every later read failed.)
+- **Teardown** (`sdhci` fault domain): unregister, SRST_ALL each slot,
+  clear BME with readback, and free a window only once the reset
+  completed or BME reads clear; otherwise the window is kept on purpose
+  and the domain is destroyed fail-closed.
+- **IOMMU:** class 08h/05h is not on the legacy-identity allow-list, so
+  under `iommu=strict` the controller gets its own isolated domain.
+- **Proof:** `tests/host/test_sdhci_pci.cpp` (gates, translation, bounce
+  I/O over the synthetic controller with a fake ADMA2 engine) and
+  `tools/test/sdhci-pci-smoke.sh` (QEMU `sdhci-pci` + `sd-card`, stamped
+  LBA 0, plain and `iommu=strict`).
+- `// GAP:` polling completion only, with sdhci_blk's bounded register
+  polls (sized for QEMU, not for real cards at 400 kHz); no MSI, no
+  card-detect hot-plug sweep, no S3 quiesce/resume. Only QEMU's model has
+  run; vendor quirks (Ricoh, O2Micro, Realtek rtsx) are unverified.
 
 ## GPT v0
 

@@ -1,4 +1,5 @@
 #include "drivers/video/wallpaper_aurora.h"
+#include "util/compiler.h"
 
 #include "arch/x86_64/serial.h"
 #include "drivers/video/backdrop_blur.h"
@@ -224,6 +225,13 @@ void PaintGrid(u32 w, u32 h, const Palette& pal)
 // row rather than the design's 40: the 8x8 chrome font is 8 px wide
 // where JetBrains Mono at 12 px is ~7, and 40 bytes would run off a
 // 1024-px framebuffer.
+// One byte of the design's LCG. The multiply wraps mod 2^32 by design; only
+// this helper is exempt from the integer sanitizer, not PaintHexBand.
+DUETOS_NO_SANITIZE_UWRAP static u32 HexBandByte(u32 r, u32 c)
+{
+    return ((r * 40 + c) * 1103515245u + 12345u) & 0xFFu;
+}
+
 void PaintHexBand(u32 w, u32 h, const Palette& pal)
 {
     constexpr u32 kBytesPerRow = 24;
@@ -255,7 +263,7 @@ void PaintHexBand(u32 w, u32 h, const Palette& pal)
         line[o++] = ':';
         for (u32 c = 0; c < kBytesPerRow; ++c)
         {
-            const u32 v = ((r * 40 + c) * 1103515245u + 12345u) & 0xFFu;
+            const u32 v = HexBandByte(r, c);
             line[o++] = ' ';
             line[o++] = kHex[v >> 4];
             line[o++] = kHex[v & 0xF];

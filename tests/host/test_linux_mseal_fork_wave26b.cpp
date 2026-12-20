@@ -159,6 +159,14 @@ u64 ProcessTickBudgetSnapshot(const Process*)
 {
     return 1000;
 }
+// DoFork derives the child's budgets from the parent (proc/spawn_budget.h);
+// this fixture tests the mseal copy, so the derivation always succeeds.
+bool ProcessDeriveSpawnBudgets(Process*, u64 requested_frames, u64* frames_out, u64* ticks_out)
+{
+    *frames_out = requested_frames;
+    *ticks_out = 1000;
+    return true;
+}
 ScopedProcessRuntimeAccess::ScopedProcessRuntimeAccess(Process* p) : m_process(p) {}
 ScopedProcessRuntimeAccess::~ScopedProcessRuntimeAccess() {}
 Process* ProcessCreate(const char*, mm::AddressSpace*, CapSet, const fs::RamfsNode*, u64, u64, u64, CapSet)

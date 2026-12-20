@@ -126,6 +126,54 @@ pub struct Fs<'d, D: BlockDevice + ?Sized + 'd> {
     /// with Io while it is set (`refuse_if_meta_stale`); the next mount
     /// reloads from disk (each FFI call opens a fresh `Fs`).
     pub(crate) meta_stale: bool,
+    /// Node records that ride in the journal txn of the next directory
+    /// commit of `NodeFold::host_dir` (triage B6). Armed only by
+    /// `Fs::dir_update_with_fold` for the span of one directory update and
+    /// taken by the first commit of that directory's node, so it reaches
+    /// the disk in exactly that txn or not at all.
+    pub(crate) fold: Option<NodeFold>,
+}
+
+/// At most this many nodes ride in one directory commit (see `NodeFold`).
+pub(crate) const MAX_FOLD_NODES: usize = 2;
+
+/// Up to `MAX_FOLD_NODES` node records written in the same journal txn as a
+/// directory update of `host_dir` (triage B6). `link`, `unlink` and
+/// `rename` change a dirent and a separate inode; carrying the inode in the
+/// dirent's txn makes each such pair commit (or replay) together, so every
+/// commit boundary keeps `link_count` equal to the dirents naming the node.
+/// The records live on the heap (fallible reserve) so `Fs` stays small on
+/// the kernel stack; a fold never outlives one `Fs` call.
+pub(crate) struct NodeFold {
+    pub(crate) host_dir: u32,
+    nodes: Vec<(u32, Node)>,
+}
+
+impl NodeFold {
+    /// A fold of `records` (1..=MAX_FOLD_NODES of them) for `host_dir`.
+    /// Io when the record buffer cannot be allocated, Invalid for a count
+    /// outside that range.
+    pub(crate) fn new(host_dir: u32, records: &[(u32, Node)]) -> FsResult<Self> {
+        if records.is_empty() || records.len() > MAX_FOLD_NODES {
+            return Err(FsError::Invalid);
+        }
+        let mut nodes = Vec::new();
+        nodes.try_reserve_exact(records.len()).map_err(|_| FsError::Io)?;
+        nodes.extend_from_slice(records);
+        Ok(Self { host_dir, nodes })
+    }
+
+    pub(crate) fn nodes(&self) -> &[(u32, Node)] {
+        &self.nodes
+    }
+}
+
+/// Node-table blocks a fold adds to a txn besides the host directory's own
+/// node block (at most one per folded node).
+struct FoldBlocks {
+    lbas: [u32; MAX_FOLD_NODES],
+    bufs: [Option<BlockBuf>; MAX_FOLD_NODES],
+    count: usize,
 }
 
 pub(crate) fn extent_is_valid(extent: Extent, data_lba: u32, total_blocks: u32) -> bool {
@@ -326,7 +374,91 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             crc_table,
             next_txn_id,
             meta_stale: false,
+            fold: None,
         })
+    }
+
+    /// Number of nodes armed to ride in directory `dir_id`'s next commit.
+    pub(crate) fn fold_nodes_for(&self, dir_id: u32) -> usize {
+        match &self.fold {
+            Some(f) if f.host_dir == dir_id => f.nodes.len(),
+            _ => 0,
+        }
+    }
+
+    /// Take the fold armed for directory `dir_id`'s commit (if any). Taken,
+    /// not peeked, so it rides in exactly one txn: a commit that fails drops
+    /// it too (its nodes reach the disk only if that txn committed, and then
+    /// together with the dirent, through apply or replay).
+    fn take_fold_for(&mut self, dir_id: u32) -> Option<NodeFold> {
+        match &self.fold {
+            Some(f) if f.host_dir == dir_id => self.fold.take(),
+            _ => None,
+        }
+    }
+
+    /// Patch `fold`'s node records into the host directory's node-table
+    /// block (`host_block` at `host_lba`) or into separately read node-table
+    /// blocks, returned for the caller's txn. Refuses (Invalid) a record for
+    /// the host itself, a duplicate id, an out-of-range id, or a node that
+    /// fails validation, before anything is staged.
+    fn stage_fold(
+        &self,
+        fold: Option<&NodeFold>,
+        host_id: u32,
+        host_lba: u32,
+        host_block: &mut [u8; BLOCK_SIZE],
+    ) -> FsResult<FoldBlocks> {
+        let mut out = FoldBlocks {
+            lbas: [0; MAX_FOLD_NODES],
+            bufs: core::array::from_fn(|_| None),
+            count: 0,
+        };
+        let Some(fold) = fold else {
+            return Ok(out);
+        };
+        let nodes = fold.nodes();
+        for (i, &(id, node)) in nodes.iter().enumerate() {
+            if id == host_id || id >= self.sb.node_count || nodes[..i].iter().any(|&(prev, _)| prev == id) {
+                return Err(FsError::Invalid);
+            }
+            if !node_semantics_are_valid(
+                id,
+                &node,
+                self.sb.root_node,
+                self.sb.node_count,
+                self.sb.data_lba,
+                self.sb.total_blocks,
+            ) {
+                return Err(FsError::Invalid);
+            }
+        }
+        for (id, node) in nodes {
+            let id = *id;
+            let lba = self.sb.node_table_lba + id / (NODES_PER_BLOCK as u32);
+            let off = (id as usize % NODES_PER_BLOCK) * NODE_SIZE;
+            let bytes = unsafe { core::slice::from_raw_parts((node as *const Node) as *const u8, NODE_SIZE) };
+            if lba == host_lba {
+                host_block[off..off + NODE_SIZE].copy_from_slice(bytes);
+                continue;
+            }
+            let slot = match out.lbas[..out.count].iter().position(|&l| l == lba) {
+                Some(k) => k,
+                None => {
+                    let mut buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+                    self.dev.read_block(lba, &mut *buf).map_err(|_| FsError::Io)?;
+                    let k = out.count;
+                    out.lbas[k] = lba;
+                    out.bufs[k] = Some(buf);
+                    out.count += 1;
+                    k
+                }
+            };
+            if let Some(buf) = out.bufs[slot].as_mut() {
+                buf[off..off + NODE_SIZE].copy_from_slice(bytes);
+            }
+        }
+        Ok(out)
     }
 
     /// Io while `meta_stale` is set. Called first by every path that
@@ -491,9 +623,13 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     /// not-yet-referenced LBAs (never touching `BITMAP_LBA`, node-table LBAs,
     /// or any live block's CRC), a power loss before the final commit still
     /// leaves the pre-write filesystem 100% consistent and `fsck`-clean.
+    ///
+    /// A `NodeFold` armed for `id` rides in the final txn (its node-table
+    /// blocks take final slots, so fewer high CRC blocks stay in it).
     pub(crate) fn commit_node_and_bitmap(&mut self, id: u32, node: &Node) -> FsResult<()> {
+        let fold = self.take_fold_for(id);
         self.refuse_if_meta_stale()?;
-        let res = self.commit_node_and_bitmap_inner(id, node);
+        let res = self.commit_node_and_bitmap_inner(id, node, fold.as_ref());
         if res.is_err() {
             // Reload the on-disk bitmap and CRC table (after replaying a
             // committed txn) so a failed commit never leaves live `Fs` with
@@ -505,7 +641,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         res
     }
 
-    fn commit_node_and_bitmap_inner(&mut self, id: u32, node: &Node) -> FsResult<()> {
+    fn commit_node_and_bitmap_inner(&mut self, id: u32, node: &Node, fold: Option<&NodeFold>) -> FsResult<()> {
         if id >= self.sb.node_count {
             return Err(FsError::Invalid);
         }
@@ -527,8 +663,14 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             .map_err(|_| FsError::Io)?;
         node_block[off..off + NODE_SIZE]
             .copy_from_slice(unsafe { core::slice::from_raw_parts((node as *const Node) as *const u8, NODE_SIZE) });
+        let fold_blocks = self.stage_fold(fold, id, node_lba, &mut node_block)?;
 
         self.crc_table.set(node_lba, crc32(&*node_block));
+        for k in 0..fold_blocks.count {
+            if let Some(buf) = fold_blocks.bufs[k].as_ref() {
+                self.crc_table.set(fold_blocks.lbas[k], crc32(&**buf));
+            }
+        }
         self.crc_table.set(BITMAP_LBA, crc32(self.bitmap.as_bytes()));
 
         let dev = &mut *self.dev;
@@ -549,7 +691,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             (None, &all_dirty[..dirty_n])
         };
 
-        let max_final_high = MAX_JOURNAL_OPS - 2 - usize::from(crc0_op.is_some());
+        let max_final_high = MAX_JOURNAL_OPS - 2 - fold_blocks.count - usize::from(crc0_op.is_some());
         let tail_high = if high_ops.len() > max_final_high {
             let pre_len = high_ops.len() - max_final_high;
             let mut cursor = 0usize;
@@ -569,6 +711,12 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         final_ops[0] = (node_lba, &*node_block);
         final_ops[1] = (BITMAP_LBA, bitmap_bytes);
         let mut op_count = 2usize;
+        for k in 0..fold_blocks.count {
+            if let Some(buf) = fold_blocks.bufs[k].as_ref() {
+                final_ops[op_count] = (fold_blocks.lbas[k], &**buf);
+                op_count += 1;
+            }
+        }
         if let Some(op) = crc0_op {
             final_ops[op_count] = op;
             op_count += 1;
@@ -599,8 +747,9 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         node: &Node,
         data_writes: &[(u32, &[u8; BLOCK_SIZE])],
     ) -> FsResult<()> {
+        let fold = self.take_fold_for(id);
         self.refuse_if_meta_stale()?;
-        let res = self.commit_blocks_and_node_inner(id, node, data_writes);
+        let res = self.commit_blocks_and_node_inner(id, node, data_writes, fold.as_ref());
         if res.is_err() {
             self.resync_after_failed_commit(false);
         }
@@ -612,6 +761,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         id: u32,
         node: &Node,
         data_writes: &[(u32, &[u8; BLOCK_SIZE])],
+        fold: Option<&NodeFold>,
     ) -> FsResult<()> {
         if id >= self.sb.node_count || data_writes.len() > 2 {
             return Err(FsError::Invalid);
@@ -641,8 +791,14 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             .map_err(|_| FsError::Io)?;
         node_block[off..off + NODE_SIZE]
             .copy_from_slice(unsafe { core::slice::from_raw_parts((node as *const Node) as *const u8, NODE_SIZE) });
+        let fold_blocks = self.stage_fold(fold, id, node_lba, &mut node_block)?;
 
         self.crc_table.set(node_lba, crc32(&*node_block));
+        for k in 0..fold_blocks.count {
+            if let Some(buf) = fold_blocks.bufs[k].as_ref() {
+                self.crc_table.set(fold_blocks.lbas[k], crc32(&**buf));
+            }
+        }
         for &(lba, buf) in data_writes {
             self.crc_table.set(lba, crc32(buf.as_slice()));
         }
@@ -656,6 +812,16 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         }
         ops[op_count] = (node_lba, &*node_block);
         op_count += 1;
+        for k in 0..fold_blocks.count {
+            if let Some(buf) = fold_blocks.bufs[k].as_ref() {
+                ops[op_count] = (fold_blocks.lbas[k], &**buf);
+                op_count += 1;
+            }
+        }
+        // `None` = the dirty CRC blocks do not fit beside the data, node and
+        // fold blocks: refuse before the journal is touched (the caller's
+        // resync drops the staged CRCs). commit_dir_updates keeps a folded
+        // commit to sizes that fit, so this is a guard, not a path.
         let crc_ops = self
             .crc_table
             .materialise_dirty(&mut ops[op_count..])

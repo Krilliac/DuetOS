@@ -138,8 +138,7 @@ inline constexpr u32 RaidCrc32Ieee(const u8* data, u64 len)
         crc ^= static_cast<u32>(data[i]);
         for (u32 bit = 0u; bit < 8u; ++bit)
         {
-            const u32 mask = 0u - (crc & 1u);
-            crc = (crc >> 1u) ^ (0xEDB88320u & mask);
+            crc = (crc >> 1u) ^ ((crc & 1u) != 0u ? 0xEDB88320u : 0u);
         }
     }
     return crc ^ 0xFFFFFFFFu;

@@ -9,6 +9,7 @@
 #include "log/klog.h"
 #include "util/crc32.h"
 #include "util/random.h"
+#include "util/wrap_arith.h"
 #ifndef DUETOS_HOST_TEST
 #include "core/init.h"
 #include "sched/sched.h"
@@ -261,18 +262,19 @@ namespace
 
 // The strict root-directory walk behind SystemVolumeLookupRootFile.
 //
-// fat32::internal::WalkDirChain cannot be used here: it stops silently at
-// its 64-cluster cap with `true`, so a name stored past that point would
-// read as Absent. (Its link reads go through ReadFatLink, which reports a
-// failed FAT read or a bad link as an error, not end-of-chain.) This walk decodes slots exactly as
-// WalkDirChain does (same long-name rules), but only a real 0x00
+// fat32::internal::WalkDirChain is not used here because this walk must report a
+// distinct Error (not Absent) and runs under its own guard hold with the
+// volume scratch. It decodes slots exactly as WalkDirChain does (same
+// long-name rules), but only a real 0x00
 // end-of-directory slot or a real on-disk end-of-chain marker means
 // "the whole directory was read". All of it runs under Fat32VolumeGuard
 // and reuses the volume scratch: a cluster is scanned to the end before the
 // FAT sector for its link is read into the same buffer.
 
-// Same cap as WalkDirChain: a name past it is invisible to the FAT32 create,
-// delete and rename paths too, so a longer chain is Error, not Absent.
+// A conservative cap, tighter than WalkDirChain's 2 MiB bound at every
+// supported cluster size (64 clusters of at most 4 KiB is at most 256 KiB):
+// a root longer than this is Error, not Absent, even though Fat32LookupPath
+// can still resolve the same name (fails closed here).
 constexpr u32 kRootChainMaxClusters = 64;
 
 enum class RootLink : u8
@@ -912,7 +914,7 @@ namespace
 
 // Changes when a non-RAM block device registers, detaches or is replaced
 // (device generations), so the settle window restarts.
-u64 BlockRegistryFingerprint()
+DUETOS_NO_SANITIZE_UWRAP u64 BlockRegistryFingerprint()
 {
     const u32 count = drivers::storage::BlockDeviceCount();
     u64 fp = count;

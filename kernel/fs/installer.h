@@ -363,4 +363,16 @@ bool PersistSlotState(const fat32::Volume* vol, const boot_slot::State& state);
 bool PersistSlotStateWithRoot(const fat32::Volume* vol, const boot_slot::State& state,
                               const boot_slot::GrubRootConfig* root_cfg);
 
+/// Boot-time repair of a half-promoted boot-slot file: when a power cut (or a
+/// failed re-create) inside `WriteFileReplacing` left `/boot/duetos-slot.cfg`,
+/// `/boot/grub/grub.cfg` or `/boot/grub/grubenv` absent or cut short beside a
+/// complete `<name>.tmp`, promote that copy; drop a staging copy that holds
+/// nothing recoverable (it would block every later replace of the name) and an
+/// orphan slot-kernel staging copy for a slot the record does not use. Slot
+/// kernels are never promoted. Runs as a kernel system-file writer; a
+/// read-only volume is only inspected. Returns true when a valid record is on
+/// the volume afterwards, or when the volume holds no boot-slot layout.
+/// Task context (volume I/O).
+bool RecoverBootSlotFiles(const fat32::Volume* esp);
+
 } // namespace duetos::fs::installer

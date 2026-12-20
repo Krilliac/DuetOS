@@ -431,9 +431,11 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     }
 
     /// True if directory `dir_id` currently contains at least one dirent
-    /// referencing `target_id`. Used to keep `Node::parent_id` pointing at a
-    /// live parent directory after hard-link unlinks or cross-dir renames.
-    pub(crate) fn dir_contains_node(&self, dir_id: u32, target_id: u32) -> FsResult<bool> {
+    /// referencing `target_id` whose name is not `except` (pass `&[]` to
+    /// count every dirent: a stored name is never empty). Used to keep
+    /// `Node::parent_id` pointing at a live parent directory after hard-link
+    /// unlinks or cross-dir renames.
+    pub(crate) fn dir_contains_node(&self, dir_id: u32, target_id: u32, except: &[u8]) -> FsResult<bool> {
         let dir = self.read_node(dir_id)?;
         if dir.kind != NODE_KIND_DIR || dir.child_count == 0 {
             return Ok(false);
@@ -448,7 +450,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                 for i in 0..dir.child_count {
                     let off = (i as usize) * 4;
                     let id = u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
-                    if id == target_id {
+                    // A legacy entry is named by the child node itself.
+                    if id == target_id && (except.is_empty() || self.read_node(id)?.name_bytes() != except) {
                         return Ok(true);
                     }
                 }
@@ -464,7 +467,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                     let count = DirentBlock::parse_header(&block).ok_or(FsError::Corrupt)?;
                     for s in 0..(count as usize) {
                         let slot = DirentBlock::read_slot(&block, s);
-                        if slot.node_id == target_id {
+                        if slot.node_id == target_id && slot.name_bytes() != except {
                             return Ok(true);
                         }
                     }
@@ -474,10 +477,18 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         }
     }
 
-    /// Find any live directory node that still holds a dirent pointing to
-    /// `target_id`, checking `prefer_dir_id` first.
-    pub(crate) fn find_any_parent_dir_for(&self, target_id: u32, prefer_dir_id: u32) -> FsResult<Option<u32>> {
-        if self.dir_contains_node(prefer_dir_id, target_id)? {
+    /// Find any live directory node that will still hold a dirent pointing
+    /// to `target_id` once the dirent `(prefer_dir_id, removed)` is gone,
+    /// checking `prefer_dir_id` first (another name there keeps it). Asked
+    /// before the removal, because the count drop that needs the answer
+    /// rides in the removal's own txn (`NodeFold`, triage B6).
+    pub(crate) fn find_any_parent_dir_for(
+        &self,
+        target_id: u32,
+        prefer_dir_id: u32,
+        removed: &[u8],
+    ) -> FsResult<Option<u32>> {
+        if self.dir_contains_node(prefer_dir_id, target_id, removed)? {
             return Ok(Some(prefer_dir_id));
         }
         for id in 0..self.sb.node_count {
@@ -485,7 +496,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                 continue;
             }
             let node = self.read_node(id)?;
-            if node.kind == NODE_KIND_DIR && node.child_count > 0 && self.dir_contains_node(id, target_id)? {
+            if node.kind == NODE_KIND_DIR && node.child_count > 0 && self.dir_contains_node(id, target_id, &[])? {
                 return Ok(Some(id));
             }
         }
@@ -834,7 +845,15 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         updates: &[(u32, BlockBuf)],
     ) -> FsResult<()> {
         let old_total_blocks = total_blocks_of(old_exts)?;
-        let can_in_place = target_blocks == old_total_blocks && updates.len() <= 2 && !updates.is_empty();
+        // A folded node (`NodeFold`) can add a node-table block to the txn:
+        // data + dir node + fold blocks + CRC block 0 + one high CRC block
+        // per data block must fit MAX_JOURNAL_OPS, so in place takes at most
+        // 3 data-plus-fold records (the CoW path can pre-commit high CRCs).
+        let fold_nodes = self.fold_nodes_for(dir_id);
+        let can_in_place = target_blocks == old_total_blocks
+            && updates.len() <= 2
+            && !updates.is_empty()
+            && updates.len() + fold_nodes <= 3;
         if can_in_place {
             let mut any_pinned = false;
             let mut phys: [(u32, &[u8; BLOCK_SIZE]); 2] = [(0, &*updates[0].1), (0, &*updates[0].1)];

@@ -16,7 +16,7 @@ Core doctrine (from `CLAUDE.md`): **"it compiles" is never evidence a program wo
 not PASS, and the absence of a FAIL line is not proof of pass.
 
 **Not this skill:** launching QEMU, smoke profiles, serial-log capture → `duetos-boot-smoke-and-qemu`.
-Installing toolchains / WSL vs MSVC mechanics → `duetos-build-and-env`. Writing the body of an
+Installing toolchains / Linux vs MSVC mechanics → `duetos-build-and-env`. Writing the body of an
 in-kernel self-test (`DUETOS_BOOT_SELFTEST`, sentinel format, probes) → `duetos-kernel-conventions`.
 CI wiring → `duetos-ci-and-release`. Root-causing a failure you found → `duetos-debugging-playbook`.
 
@@ -24,12 +24,12 @@ CI wiring → `duetos-ci-and-release`. Root-causing a failure you found → `due
 
 | # | Tier | Where | Runner | Speed | Host |
 |---|------|-------|--------|-------|------|
-| 1 | C++ host unit tests (68 `test_*.cpp`) | `tests/host/` | CTest (standalone CMake project) | ms | Windows MSVC **or** WSL clang-18 (pin it — see tier 1) |
+| 1 | C++ host unit tests (`tests/host/test_*.cpp`) | `tests/host/` | CTest (standalone CMake project) | ms | Linux clang-18 (pin it — see tier 1); optional Windows MSVC loop |
 | 2 | Python static harnesses + audits | `tools/test/*.py`, `tools/build/test_*.py` | 10 wired into tier-1 ctest; rest standalone | s | any Python 3 |
-| 3 | Rust host tests (22 crates) | `tools/dev/cargo-host-test.sh` | `rustc --test` per crate (bypasses cargo) | s | WSL/Linux |
-| 4 | libFuzzer harnesses (37) | `tests/fuzz/` | `tools/test/fuzz-all.sh` / `make -C tests/fuzz` | min | WSL/Linux clang |
-| 5 | On-target boot self-tests | `DUETOS_BOOT_SELFTEST` in `kernel/core/boot_bringup.cpp` | boot under QEMU, grep sentinels | min | WSL + qemu |
-| 6 | On-target ctest smokes | root build: `duetos-boot-smoke`, `duetos-uefi-smoke`, `duetos-diff-boot-smoke` | CTest in root build dir | min–30 min | WSL + qemu |
+| 3 | Rust host tests (22 crates) | `tools/dev/cargo-host-test.sh` | `rustc --test` per crate (bypasses cargo) | s | Linux |
+| 4 | libFuzzer harnesses (`tests/fuzz/fuzz_*.cpp`) | `tests/fuzz/` | `tools/test/fuzz-all.sh` / `make -C tests/fuzz` | min | Linux clang |
+| 5 | On-target boot self-tests | `DUETOS_BOOT_SELFTEST` in `kernel/core/boot_bringup.cpp` | boot under QEMU, grep sentinels | min | Linux + qemu |
+| 6 | On-target ctest smokes | root build: `duetos-boot-smoke`, `duetos-uefi-smoke`, `duetos-diff-boot-smoke` | CTest in root build dir | min–30 min | Linux + qemu |
 
 Jargon: a **host test** runs as an ordinary process on the dev machine against kernel TUs compiled
 natively; an **on-target** test runs inside a booted DuetOS kernel. A **harness** is the driver
@@ -58,7 +58,7 @@ do **not** require one.
 Standalone CMake project — **not** part of the root build. From the repo root:
 
 ```bash
-# WSL/Linux: pin clang-18 — an unpinned configure resolves cc/c++ to GCC,
+# Linux: pin clang-18 — an unpinned configure resolves cc/c++ to GCC,
 # whose green run is NON-authoritative (see below). On Windows/MSVC the
 # vcvars invocation in duetos-build-and-env applies instead.
 cmake -S tests/host -B build/host-tests -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
@@ -68,8 +68,8 @@ ctest --test-dir build/host-tests --output-on-failure
 ctest --test-dir build/host-tests -R nic_ids --output-on-failure
 ```
 
-- Works on Windows with MSVC (fast loop, no WSL — vcvars mechanics in `duetos-build-and-env`)
-  and on WSL with **clang-18 pinned**. Warnings are errors both ways (`/W4 /WX`,
+- Works on Windows with MSVC (optional fast loop — vcvars mechanics in `duetos-build-and-env`)
+  and on Linux with **clang-18 pinned**. Warnings are errors both ways (`/W4 /WX`,
   `-Wall -Wextra -Wpedantic -Werror`). A GCC-built run is non-authoritative: GCC ignores unused
   `static inline` functions that clang's `-Wunused-function` + `-Werror` (the CI toolchain)
   makes fatal — pin rationale in `duetos-build-and-env`.
@@ -132,7 +132,7 @@ verify the harnesses themselves. **If you edit a harness, run its meta-test**:
 
 The workspace root `.cargo/config.toml` pins `target = x86_64-unknown-none` + build-std, and that
 config cannot be overridden from inside the tree — so plain `cargo test` does not work. The wrapper
-compiles each crate's `src/lib.rs` with `rustc --edition 2021 --test` directly (WSL/Linux):
+compiles each crate's `src/lib.rs` with `rustc --edition 2021 --test` directly (Linux):
 
 ```bash
 bash tools/dev/cargo-host-test.sh              # all 22 hosted crates
@@ -148,11 +148,11 @@ path to `HOST_TEST_CRATES`.
 
 ## Tier 4 — Fuzzing (`tests/fuzz/`)
 
-37 libFuzzer harnesses (`fuzz_*.cpp`) over every untrusted-input parser: PE/ELF loaders, GPT,
+libFuzzer harnesses (every `tests/fuzz/fuzz_*.cpp`; count with `ls tests/fuzz/fuzz_*.cpp | wc -l`) over every untrusted-input parser: PE/ELF loaders, GPT,
 FAT32/exFAT/NTFS/ext4, net, TLS, X.509/ASN.1, image decoders, EDID, USB class/HID, ACPI/AML,
 GPU/NIC firmware blobs. Kernel-only headers are stubbed by `tests/fuzz/host_shim/`. Clang-only
-(libFuzzer); needs the sanitizer runtime — `sudo apt-get install -y libclang-rt-18-dev` in WSL,
-or **all 37 harnesses fail at link** with a missing `libclang_rt.asan-x86_64.a`
+(libFuzzer); needs the sanitizer runtime — `sudo apt-get install -y libclang-rt-18-dev` on the Linux host,
+or **every harness fails at link** with a missing `libclang_rt.asan-x86_64.a`
 (`wiki/tooling/Dev-Host-Setup.md`).
 
 ```bash
@@ -235,9 +235,9 @@ repo's other branches but not in this worktree's branch history — `git show <s
 8. **Compile-clean ≠ link-clean ≠ runtime-clean.** `-fsyntax-only` misses the host_shim link-drift
    class entirely (tier 4 above); a successful link still says nothing about behaviour. Climb to
    the tier that observes the claim you are making.
-9. **`wsl.exe -- bash -lc '...'` fabricates exit codes** — use `wsl.exe -e bash -lc ...` or a
-   sentinel branch when reading a WSL exit status from the Windows side. Full write-up:
-   `duetos-build-and-env` "Trap zero".
+9. **Exit codes that cross a wrapper shell can be fabricated** (the WSL launcher is the known
+   offender) - use a sentinel branch when reading a status across a shell boundary. Full write-up:
+   `duetos-build-and-env` "Legacy: WSL hosts".
 10. **Renaming anything a smoke expectation matches breaks the smoke** (`541411a0`): renaming a
     NIC classifier tag desynced the `expected=(...)` family list in
     `tools/test/ctest-boot-smoke.sh`. Before renaming a sentinel, tag, or log prefix, run
@@ -280,7 +280,7 @@ Before saying "done" / committing, walk this list against what you actually chan
 ## Provenance and maintenance
 
 Authored 2026-08-13 against worktree branch `claude/fable-driver-wave-20260801`, HEAD `8a55872c`.
-Volatile counts (68 host tests, 22 Rust crates, 37 fuzz harnesses, 10 wired python rows) are
+Volatile counts (68 host tests, 22 Rust crates, fuzz harnesses (`ls tests/fuzz/fuzz_*.cpp | wc -l`), 10 wired python rows) are
 as-of that date. Re-verify with:
 
 ```bash

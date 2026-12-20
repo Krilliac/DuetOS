@@ -87,6 +87,9 @@ enum class CheckpointIoStatus : u32
     CrcMismatch = 15u,
     DecodeFailed = 16u,
     ConsistencyMismatch = 17u,
+    /// The requested operation is not implemented (for example capturing a
+    /// live process's state through `SYS_CHECKPOINT_OP`).
+    Unsupported = 18u,
 };
 
 enum class CheckpointSessionState : u32
@@ -95,6 +98,11 @@ enum class CheckpointSessionState : u32
     Created = 1u,
     Staging = 2u,
     Committed = 3u,
+    /// `RemoveSession` has invalidated the handle, but backing-file unlinks
+    /// (its own, or a still-running stage/commit/abort) are in flight. The
+    /// entry keeps its `base_path` reserved so `CreateSession` cannot hand the
+    /// same files to a new session; the last unpin turns it `Free`.
+    Removing = 4u,
 };
 
 struct CheckpointSessionHandle
@@ -133,7 +141,11 @@ struct CheckpointSessionEntry
     u32 committed_header_crc32 = 0u;
     u32 committed_payload_crc32 = 0u;
     u32 staged_pid = 0u;
-    u32 reserved2 = 0u;
+    /// Count of operations touching this entry's backing files outside the
+    /// registry lock (stage write/unlink, commit/abort/remove unlink). The
+    /// entry never becomes `Free` (and `base_path` never becomes reusable)
+    /// while this is non-zero. Guarded by the registry lock.
+    u32 io_pins = 0u;
     u64 staged_bytes = 0u;
     u32 staged_header_crc32 = 0u;
     u32 staged_payload_crc32 = 0u;
@@ -167,9 +179,15 @@ void CheckpointRegistryReset(CheckpointSessionRegistry* reg);
 bool CheckpointFormatSlotPath(const char* base_path, u8 slot_id, char* out_path, u32 out_limit);
 
 /// Allocate a bounded session entry for `pid` backed by `base_path`.
-/// Rejects null/empty/overlong/duplicate paths and full registries.
+/// Rejects null/empty/overlong/duplicate paths and full registries. A path
+/// still held by a `Removing` entry counts as a duplicate.
+///
+/// `max_sessions_for_pid` (0 = no per-PID limit) caps how many non-`Free`
+/// entries `pid` may hold; the count and the allocation happen under one
+/// registry lock hold, so concurrent creators cannot both pass the check.
+/// Exceeding it returns `RegistryFull`.
 CheckpointIoStatus CreateSession(CheckpointSessionRegistry* reg, u32 pid, const char* base_path,
-                                 CheckpointSessionHandle* out_handle);
+                                 CheckpointSessionHandle* out_handle, u32 max_sessions_for_pid = 0u);
 
 /// Snapshot metadata for a live generation-tagged session handle.
 CheckpointIoStatus GetSessionInfo(CheckpointSessionRegistry* reg, CheckpointSessionHandle handle,
@@ -180,7 +198,9 @@ CheckpointIoStatus GetSessionInfo(CheckpointSessionRegistry* reg, CheckpointSess
 /// validating header + payload CRC32 via `CheckpointValidate`.
 ///
 /// On any I/O or CRC failure, deletes the temp slot and rolls back cleanly
-/// without disturbing any previously committed active slot image.
+/// without disturbing any previously committed active slot image. Returns
+/// `BadState` while a commit/abort unlink of this session is still in flight
+/// (the new temp slot could be the file being unlinked).
 CheckpointIoStatus StageSession(CheckpointSessionRegistry* reg, CheckpointSessionHandle handle,
                                 const CheckpointIoOps* ops, const CheckpointSnapshot& snap, u8* work_buf,
                                 usize work_cap, CheckpointStatus* out_codec_status = nullptr);
@@ -214,9 +234,12 @@ CheckpointIoStatus RestoreSession(CheckpointSessionRegistry* reg, CheckpointSess
                                   CheckpointSnapshot* out_snap, const CheckpointSnapshot* expected_for_verify = nullptr,
                                   CheckpointDiff* out_diff = nullptr, CheckpointStatus* out_codec_status = nullptr);
 
-/// Generation-tagged session deletion: validates `handle.generation`, frees
-/// and tombstones the slot so stale handles are rejected, and removes backing
-/// slot files via `ops->remove` outside any lock.
+/// Generation-tagged session deletion: validates `handle.generation`, marks the
+/// entry `Removing` (the handle is dead from then on), removes backing slot
+/// files via `ops->remove` outside any lock, and frees + tombstones the slot
+/// once no out-of-lock file operation on it is left. Until then `base_path`
+/// stays reserved, so a recreated session can never lose its files to this
+/// remove.
 CheckpointIoStatus RemoveSession(CheckpointSessionRegistry* reg, CheckpointSessionHandle handle,
                                  const CheckpointIoOps* ops);
 

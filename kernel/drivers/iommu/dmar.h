@@ -84,6 +84,11 @@ struct DmarRmrrRange
 /// the end so the boot log records whether VT-d is reported.
 void DmarInit();
 
+/// True when a DMAR table exists in ACPI but could not be mapped or was
+/// refused by the parser (malformed, truncated, overflowed). The kernel then
+/// runs with no usable DMAR; DUETOS_IOMMU_REQUIRE builds must fail closed.
+bool DmarTableRejected();
+
 /// True when firmware reported a DMAR AND the parse succeeded.
 /// False on machines without VT-d (QEMU-default, VirtualBox), and
 /// on machines with a malformed table.

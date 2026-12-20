@@ -41,6 +41,7 @@
 #include "proc/process.h"
 #include "sched/sched.h"
 #include "subsystems/win32/apc_syscall.h"
+#include "util/wrap_arith.h"
 
 namespace duetos::subsystems::win32
 {
@@ -512,7 +513,7 @@ void IocpAdjustAssociationCount(ipc::IocpPort* port, i32 delta)
     }
     else
     {
-        const u32 sub = static_cast<u32>(0u - static_cast<u32>(delta));
+        const u32 sub = util::NegatedMagnitude32(delta);
         port->association_count = (port->association_count > sub) ? (port->association_count - sub) : 0;
     }
     sched::MutexUnlock(&port->inner);

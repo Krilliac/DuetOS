@@ -186,6 +186,15 @@ bool FileTimesForProcess(::duetos::core::Process* proc, u64 handle, file_times::
 /// backing without either row lock held. Always returns 0.
 u64 CloseForProcess(::duetos::core::Process* proc, u64 handle);
 
+/// SYS_PTY_IOCTL on a pseudo-terminal handle (kind DevPts, opened from
+/// `/dev/ptmx` or `/dev/pts/<N>`). `arg` is a kernel buffer of `arg_len`
+/// bytes holding the request's argument (see
+/// drivers/tty/devpts_native.h DevPtsNativeIoctlArgSize). Serialized with
+/// close for the slot. Returns 0 or a negative errno: -EBADF for a dead
+/// handle, -ENOTTY for a handle that is not a pseudo-terminal or a request
+/// the endpoint does not take, -EINVAL for a bad argument.
+i64 DevPtsIoctlForProcess(::duetos::core::Process* proc, u64 handle, u32 request, void* arg, u64 arg_len);
+
 /// Duplicate one inheritable Win32 file handle into an unpublished child.
 /// Parent row validation, snapshot, and pipe-end retain are atomic with
 /// respect to CloseForProcess; child publication uses the generation-checked
@@ -237,6 +246,26 @@ bool RmdirForProcess(::duetos::core::Process* proc, const char* path);
 /// Truncate/extend a regular file at `path` to `new_size` bytes. Routes
 /// visible RamVol (/run, /tmp) and FAT32 mounts. Returns true on success.
 bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new_size);
+
+/// Outcome of UpdateModeBitsForProcess.
+enum class ModeUpdateStatus : u8
+{
+    Ok,           ///< stored
+    NotFound,     ///< path does not exist (or is not visible)
+    NotSupported, ///< the path's backend stores no mode (everything but DuetFS)
+    Denied,       ///< read-only volume, or a canary / persistence wall
+    Invalid,      ///< a mask names bits outside 0777, or the masks overlap
+    IoError,      ///< the backend failed
+};
+
+/// Masked permission-bit update (SYS_FILE_SET_MODE): the stored mode of the
+/// file at `path` becomes `(mode & ~clear_bits) | set_bits`. DuetFS only: it
+/// applies the change in one locked read-modify-write (duetfs_update_mode_path),
+/// following symlinks, and publishes IN_ATTRIB. Every other backend returns
+/// NotSupported (NotFound when the path does not exist). Metadata only: the bits
+/// are not enforced. Context: process, may sleep on the DuetFS metadata lock.
+ModeUpdateStatus UpdateModeBitsForProcess(::duetos::core::Process* proc, const char* path, u32 clear_bits,
+                                          u32 set_bits);
 
 /// Create a symbolic link at `path` pointing at `target`. DuetFS-
 /// only in v0 — other backends return false. The target is stored

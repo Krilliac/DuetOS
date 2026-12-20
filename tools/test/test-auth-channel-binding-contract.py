@@ -614,7 +614,9 @@ class AuthChannelBindingContract(unittest.TestCase):
         snapshot = fn.index("const AuthSessionSnapshot session = AuthCurrentSession();")
         inactive = fn.index("if (!session.active)")
         no_session = fn.index("return DesktopLogoutResult::NoSession;", inactive)
-        local = fn.index("if (!AuthSnapshotOwnedByLine(session, AuthChannel::Local))")
+        local = fn.index(
+            "if (DesktopInputChannel() != AuthChannel::Local || !AuthSnapshotOwnedByLine(session, AuthChannel::Local))"
+        )
         not_local = fn.index("return DesktopLogoutResult::NotLocal;", local)
         end = fn.index("if (!AuthLogoutIfGeneration(session.generation, nullptr, 0))")
         changed = fn.index("return DesktopLogoutResult::SessionChanged;", end)
@@ -687,11 +689,13 @@ class AuthChannelBindingContract(unittest.TestCase):
             self.assertIn("NotifyKind::Warning", callers[name], name)
         # Switch-user re-opens in the mode of the gate it was pressed on.
         self.assertIn("LoginDesktopLogout(g_login.mode)", callers["LoginSwitchUser"])
-
         # Plain AuthLogout outside auth.cpp: only the secure attention chord
-        # (physical presence: ends any session) and the broker self-test (its
-        # own synthetic session, before any login surface). Nothing calls a
-        # LoginReopen any more.
+        # (physical presence: ends any session), the login channel self-test (its
+        # own throwaway session) and the broker self-tests (BrokerSelfTest,
+        # BrokerRateLimitSelfTest, BrokerSessionBindingSelfTest: their own
+        # synthetic sessions, before any login surface). Every broker.cpp call
+        # must sit inside a Broker*SelfTest body. Nothing calls a LoginReopen
+        # any more.
         sites = []
         for path in sorted(KERNEL_DIR.rglob("*.cpp")):
             rel = path.relative_to(KERNEL_DIR).as_posix()
@@ -700,14 +704,36 @@ class AuthChannelBindingContract(unittest.TestCase):
             src = path.read_text(encoding="utf-8", errors="replace")
             sites += [rel] * len(re.findall(r"\bAuthLogout\(\)", src))
             self.assertIsNone(re.search(r"\bLoginReopen\(\)", src), rel)
-        self.assertEqual(sorted(sites), ["core/boot_tasks.cpp", "security/broker.cpp"])
-        sas = BOOT_TASKS.index("if (ctrl && alt && (ev.code == 'k' || ev.code == 'K'))")
-        sas_body = BOOT_TASKS[sas : BOOT_TASKS.index("continue;", sas)]
+        self.assertEqual(sorted(set(sites)), ["core/boot_tasks.cpp", "security/broker.cpp", "security/login.cpp"])
+        # The login.cpp call is the channel self-test ending its own throwaway session.
+        selftest = body(LOGIN, "void LoginDesktopChannelSelfTest()")
+        self.assertEqual(selftest.count("AuthLogout();"), 1)
+        self.assertEqual(LOGIN.count("AuthLogout();"), 1)
+        self.assertEqual(sites.count("core/boot_tasks.cpp"), 1)
+        broker = (KERNEL_DIR / "security/broker.cpp").read_text(encoding="utf-8", errors="replace")
+        defs = [(m.start(), m.group(1)) for m in re.finditer(r"(?m)^(?:static\s+)?(?:void|bool|int)\s+(\w+)\s*\(", broker)]
+        for m in re.finditer(r"\bAuthLogout\(\)", broker):
+            owner = [name for pos, name in defs if pos < m.start()]
+            self.assertTrue(owner and re.fullmatch(r"Broker\w*SelfTest|BindPromptAnswerAfterSessionSwap", owner[-1]),
+                            f"broker.cpp AuthLogout() outside a Broker*SelfTest body or its prompt hook (in {owner[-1] if owner else '?'})")
+        # The lock body is one function with two callers: the Ctrl+Alt+K chord
+        # and "lock" on the Ctrl+Alt+Del secure screen.
+        sas = BOOT_TASKS.index("void LockScreenFromKeyboard()\n{")
+        sas_body = BOOT_TASKS[sas : BOOT_TASKS.index("\n}\n", sas)]
         self.assertIn("duetos::core::AuthLogout();", sas_body)
         self.assertIn("duetos::core::ShellHistorySecureWipe();", sas_body)
         self.assertLess(sas_body.index("duetos::core::AuthLogout();"),
                         sas_body.index("duetos::core::ShellHistorySecureWipe();"))
-        self.assertIn("secure attention sequence", BOOT_TASKS[sas - 800 : sas])
+        self.assertIn("secure attention sequence", BOOT_TASKS[sas - 1200 : sas])
+        chord = BOOT_TASKS.index("if (ctrl && alt && (ev.code == 'k' || ev.code == 'K'))")
+        # The first `continue;` is the Remote-input refusal branch (L07); the
+        # chord's own work (LockScreenFromKeyboard) ends at the second.
+        refusal_end = BOOT_TASKS.index("continue;", chord)
+        self.assertIn("SecureAttentionChordAllowed(ev.source)", BOOT_TASKS[chord:refusal_end])
+        self.assertNotIn("LockScreenFromKeyboard();", BOOT_TASKS[chord:refusal_end])
+        self.assertIn("LockScreenFromKeyboard();", BOOT_TASKS[refusal_end : BOOT_TASKS.index("continue;", refusal_end + 1)])
+        sak = BOOT_TASKS.index("if (ev.code == kKeySecureAttention)")
+        self.assertIn("LockScreenFromKeyboard();", BOOT_TASKS[sak : BOOT_TASKS.index("continue;", sak)])
         broker = (KERNEL_DIR / "security/broker.cpp").read_text(encoding="utf-8")
         tail = broker[broker.index("BrokerSetPromptHook(nullptr);") :]
         self.assertLess(tail.index("not the desktop logout rule"), tail.index("if (!had_session)"))
@@ -724,7 +750,10 @@ class AuthChannelBindingContract(unittest.TestCase):
         self.assertIn("req.origin, pw, sizeof(pw))", body(broker, "BrokerOutcome BrokerRequestElevation("))
         self.assertIn("StrCopyBounded(g_deferred.origin, origin", broker)
         self.assertIn("RunPrompt(reason_local, origin_local,", body(broker, "bool BrokerKbdReaderPumpDeferred()"))
-        self.assertIn('"FROM:"', body(broker, "bool DefaultPromptGui("))
+        # The GUI prompt paints through PaintGuiPrompt (normal panel and the
+        # Ctrl+Alt+Del secure screen share it); the origin reaches it in the view.
+        self.assertIn('"FROM:"', body(broker, "void PaintGuiPrompt("))
+        self.assertIn("view.origin = origin;", body(broker, "bool DefaultPromptGui("))
         self.assertIn('"[elevate] requested from "', body(broker, "bool DefaultPromptCli("))
 
     def test_guard_prompt_reads_one_snapshot(self) -> None:
@@ -762,7 +791,7 @@ class AuthChannelBindingContract(unittest.TestCase):
         # pointer, an address-of or a lambda that bypasses a gate is counted.
         code = strip_cpp_comments((KERNEL_DIR / "apps/devicemgr.cpp").read_text(encoding="utf-8"))
         bind = span(code, "void BindDevicemgrOnce()\n{")
-        rescan_body = span(code, "void RescanPciBus()\n{")
+        rescan_body = span(code, "bool RescanPciBus()\n{")
         click_rescan = span(code, "void ClickRescan()\n{")
         click_eject = span(code, "void ClickEject()\n{")
         selftest = span(code, "void DeviceMgrSelfTest()\n{")
@@ -795,8 +824,8 @@ class AuthChannelBindingContract(unittest.TestCase):
             r"void ClickRescan\(\)\n\{\s*if \(!duetos::core::AuthLocalConsoleIsAdmin\(\)\)\s*\{[^{}]*\breturn;\s*\}",
             rescan_src)
         self.assertIsNotNone(gate, "ClickRescan must open with a refusing local-admin gate")
-        self.assertEqual(rescan_src.count("RescanPciBus();"), 1)
-        self.assertGreater(rescan_src.index("RescanPciBus();"), gate.end())
+        self.assertEqual(rescan_src.count("RescanPciBus()"), 1)
+        self.assertGreater(rescan_src.index("RescanPciBus()"), gate.end())
         self.assertNotIn("PciTeardown", rescan_src)
         self.assertNotIn("PciEnumerate", rescan_src)
 
@@ -805,10 +834,10 @@ class AuthChannelBindingContract(unittest.TestCase):
         # never named any other way (no function pointer, no other caller).
         uses = sites(r"\bRescanPciBus\b")
         self.assertEqual(len(uses), 3, "RescanPciBus: definition plus exactly two calls")
-        self.assertEqual(uses[0], rescan_body[0] + len("void "))
+        self.assertEqual(uses[0], rescan_body[0] + len("bool "))
         calls = uses[1:]
         for pos in calls:
-            self.assertEqual(code[pos : pos + len("RescanPciBus();")], "RescanPciBus();")
+            self.assertEqual(code[pos : pos + len("RescanPciBus()")], "RescanPciBus()")
         self.assertEqual(sum(inside(p, click_rescan) for p in calls), 1)
         self.assertEqual(sum(inside(p, selftest) for p in calls), 1)
         anon_open = code.index("\nnamespace\n{")

@@ -252,7 +252,12 @@ class Win32ThreadTlsVmSafetyContractTests(unittest.TestCase):
         dispatch_code = code_only(SYSCALL_CPP)
         self.assertRegex(
             dispatch_code,
-            r"case\s+SYS_THREAD_CREATE\s*:\s*subsystems::win32::DoThreadCreate\s*\(\s*frame\s*,\s*frame->rdx\s*\)\s*;\s*return\s*;",
+            # The Exploit Guard CFG start check (L08) may refuse the create first; the
+            # dispatch still forwards the caller's dwStackSize (rdx) to DoThreadCreate.
+            r"case\s+SYS_THREAD_CREATE\s*:"
+            r"(?:\s*if\s*\(\s*ThreadCreateCfgDenied\s*\(\s*CurrentProcess\s*\(\s*\)\s*,\s*frame\s*\)\s*\)"
+            r"\s*\{\s*frame->rax\s*=\s*static_cast<u64>\(\s*-1\s*\)\s*;\s*return\s*;\s*\})?"
+            r"\s*subsystems::win32::DoThreadCreate\s*\(\s*frame\s*,\s*frame->rdx\s*\)\s*;\s*return\s*;",
         )
 
     def test_pe32_thread_create_uses_rx_stub_teb32_and_enter_user_mode32(self) -> None:

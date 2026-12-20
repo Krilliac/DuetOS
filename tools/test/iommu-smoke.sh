@@ -44,16 +44,52 @@
 #   IOMMU_EXPECT_DRIVERS — space-separated driver tags that must get a domain
 #                     (default "virtio-blk virtio-net virtio-rng virtio-balloon";
 #                     add ahci nvme e1000 hda once those drivers attach).
+#   IOMMU_EXTRA_DEVICES — "1" (with IOMMU_STRICT=1): also attach igb,
+#                     virtio-serial and virtio-keyboard and require a domain for
+#                     intel-wired, virtio-console and virtio-input. Not attached:
+#                     pcnet (netif slots exhausted, see the GAP below) and
+#                     vhost-vsock (needs the host /dev/vhost-vsock device).
 #   IOMMU_FAULT_PROBE — "1": also pass `iommu-fault-probe=1` and require
 #                     `[dma-fault-probe] PASS bdf=<b> addr=<X>` plus a
-#                     `[iommu] DMA fault ... addr=<X>` line with the same address.
+#                     `[iommu] DMA fault ... addr=<Y>` line with Y in X's 4 KiB
+#                     frame (QEMU 11.2's amd-iommu faults per 4-byte store and
+#                     the kernel prints only the first 4 per source).
 #                     GAP: amd on QEMU < 10.2.0 also accepts `[dma-fault-probe]
 #                     BLOCKED` (write stopped, frame unchanged, no fault event):
 #                     those QEMUs log no IO_PAGE_FAULT for an all-zero PTE
 #                     (hw/i386/amd_iommu.c amdvi_page_walk returns on `!pte`
 #                     before amdvi_page_fault; v10.2.0's fetch_pte walk logs
 #                     it). The event leg is checked again once CI's QEMU is
-#                     10.2.0 or newer.
+#                     10.2.0 or newer. On amd with PASS, also requires
+#                     `[amdvi] event irq delivered vector=` (the IOMMU's
+#                     MSI is routed) and `[amdvi] event irq drained fault
+#                     records=<n>` with n > 0 (an IO_PAGE_FAULT record was
+#                     drained by the interrupt handler, not the poll).
+#                     GAP: amd on QEMU 10.2.0 .. 11.1.x logs the event with the
+#                     address field zeroed: amdvi_setevent_bits(evt, addr, 64,
+#                     64) builds its mask with MAKE_64BIT_MASK(start=64, 64),
+#                     a 64-bit shift by 64 (fixed in v11.2.0, which uses the
+#                     in-word bit position). Every QEMU also puts the access
+#                     permissions (IOMMU_WO = 2 for a device write) into the
+#                     low flag bits (GN/NX) instead of RW, so the event reads
+#                     `addr=0x0000000000000000 reason=0a rw=r` for the
+#                     probe's write. The kernel decodes the record per the
+#                     AMD spec (address in qword 1), so the probe cannot match
+#                     the frame: there the smoke accepts `[dma-fault-probe]
+#                     BLOCKED` (frame unchanged) only together with an
+#                     `[iommu] DMA fault vendor=amd sid=<probe bdf> ...
+#                     addr=0x0..0 reason=0a` line and the event-irq sentinel.
+#                     The sentinel shows the IOMMU's MSI is routed, not that
+#                     this fault came through it: QEMU also raises that MSI
+#                     for every COMPLETION_WAIT with i=1 (the kernel sets i on
+#                     every flush wait), ignoring Control.ComWaitIntEn.
+#   (amd strict)    With IOMMU_STRICT=1 the amd-iommu is told to translate
+#                     emulated-device DMA: `dma-remap=on` where the property
+#                     exists (QEMU 10.2+, default off = passthrough), else
+#                     `pt=off` where `pt` exists (QEMU 9.2/10.0 put every
+#                     device in passthrough while pt is on). Without it the
+#                     emulator enforces nothing and the no-fault assertions
+#                     are vacuous.
 #   IOMMU_MODE      — "strict" (default with IOMMU_STRICT=1) or "passthrough":
 #                     the negative control. passthrough + IOMMU_FAULT_PROBE=1
 #                     requires `[dma-fault-probe] NOFAULT` (no fault AND the
@@ -63,6 +99,12 @@
 #   IOMMU_VIRTIO_PLATFORM — "1" (default) or "0": drop iommu_platform=on from
 #                     the virtio devices (negative control: the kernel must log
 #                     that ACCESS_PLATFORM was not offered).
+#   IOMMU_BRIDGE_ALIAS -- "1" (with IOMMU_STRICT=1): put virtio-rng on the
+#                     conventional bus of a pcie-pci-bridge, so its DMA reaches
+#                     the IOMMU with the bridge's alias requester id (secondary
+#                     bus, 00.0). Requires `[iommu] alias bdf=.. for bdf=..
+#                     driver=virtio-rng`, no alias refusal, and (as always in
+#                     strict mode) no DMA fault but the probe's.
 #
 # What this script proves:
 #   - DmarInit() actually decodes a real DMAR ACPI table (not just
@@ -100,30 +142,37 @@ STRICT="${IOMMU_STRICT:-0}"
 FAULT_PROBE="${IOMMU_FAULT_PROBE:-0}"
 MODE="${IOMMU_MODE:-strict}"
 VIRTIO_PLATFORM="${IOMMU_VIRTIO_PLATFORM:-1}"
+BRIDGE_ALIAS="${IOMMU_BRIDGE_ALIAS:-0}"
 EXPECT_DRIVERS="${IOMMU_EXPECT_DRIVERS:-virtio-blk virtio-net virtio-rng virtio-balloon}"
+EXTRA_DEVICES="${IOMMU_EXTRA_DEVICES:-0}"
 
 if [[ "${VENDOR}" == "intel-intremap" ]]; then
     VENDOR="intel"
     INTREMAP="1"
 fi
 
+# Sentinel patterns are not anchored at line start: COM1 is shared and a
+# writer that builds one line from several SerialWrite calls can leave a
+# fragment glued in front of a sentinel (CI job 156111096176). ${LOG} holds
+# only QEMU's serial/stderr output. The legacy-identity rows below stay
+# line-anchored on purpose: a row glued onto another line must fail there.
 EXTRA_EXPECT_LINES=()
 case "${VENDOR}" in
     intel)
         if [[ "${INTREMAP}" == "1" ]]; then
             IOMMU_DEVICE="intel-iommu,intremap=on"
             EXTRA_EXPECT_LINES=(
-                "^\[vtd\] intremap enabled irta="
-                "^\[iommu\] intremap active vendor=intel"
+                "\[vtd\] intremap enabled irta="
+                "\[iommu\] intremap active vendor=intel"
             )
         else
             IOMMU_DEVICE="intel-iommu,intremap=off"
         fi
-        EXPECT_LINE="^\[vtd\] iommu\[0\] base="
+        EXPECT_LINE="\[vtd\] iommu\[0\] base="
         ;;
     amd)
         IOMMU_DEVICE="amd-iommu"
-        EXPECT_LINE="^\[ivrs\] ivhd\[0\] type="
+        EXPECT_LINE="\[ivrs\] ivhd\[0\] type="
         if [[ "${INTREMAP}" == "1" ]]; then
             # intremap=on makes QEMU advertise IR and emit the IVHD special
             # device entry (type 0x48, variety IOAPIC, devid 00:14.0) for the
@@ -133,15 +182,15 @@ case "${VENDOR}" in
             # remapped IOAPIC path works.
             IOMMU_DEVICE="amd-iommu,intremap=on"
             EXTRA_EXPECT_LINES=(
-                "^\[amdvi\] intremap ioapic id=[0-9]+ devid="
-                "^\[amdvi\] intremap active: ioapics="
-                "^\[iommu\] intremap active vendor=amd"
+                "\[amdvi\] intremap ioapic id=[0-9]+ devid="
+                "\[amdvi\] intremap active: ioapics="
+                "\[iommu\] intremap active vendor=amd"
             )
         fi
         ;;
     none)
         IOMMU_DEVICE=""
-        EXPECT_LINE="^\[dmar\] |^\[ivrs\] |^\[iommu\] "
+        EXPECT_LINE="\[dmar\] |\[ivrs\] |\[iommu\] "
         ;;
     *)
         echo "iommu-smoke: unknown IOMMU_VENDOR='${VENDOR}' (use intel|amd|intel-intremap|none)" >&2
@@ -149,18 +198,31 @@ case "${VENDOR}" in
         ;;
 esac
 
+# Strict AMD legs: make QEMU's amd-iommu translate the emulated devices' DMA
+# (see the "(amd strict)" note in the header). Older QEMUs reject an unknown
+# device property, so ask the device which one it has.
+if [[ "${VENDOR}" == "amd" && "${STRICT}" == "1" ]]; then
+    AMD_IOMMU_PROPS="$(qemu-system-x86_64 -device amd-iommu,help 2>&1 || true)"
+    if grep -qE "^[[:space:]]*dma-remap=" <<< "${AMD_IOMMU_PROPS}"; then
+        IOMMU_DEVICE="${IOMMU_DEVICE},dma-remap=on"
+    elif grep -qE "^[[:space:]]*pt=" <<< "${AMD_IOMMU_PROPS}"; then
+        IOMMU_DEVICE="${IOMMU_DEVICE},pt=off"
+    fi
+    echo "iommu-smoke: amd strict leg uses -device ${IOMMU_DEVICE}"
+fi
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 BOOT_ISO="${BUILD_DIR}/duetos.iso"
 
 if [[ "${STRICT}" == "1" && "${VENDOR}" == "intel" && "${INTREMAP}" == "1" ]]; then
-    EXTRA_EXPECT_LINES+=("^\[vtd\] intremap ioapic id=[0-9]+ sid=")
+    EXTRA_EXPECT_LINES+=("\[vtd\] intremap ioapic id=[0-9]+ sid=")
 fi
 if [[ "${STRICT}" == "1" && "${VENDOR}" != "none" && "${MODE}" == "strict" ]]; then
     EXTRA_EXPECT_LINES+=(
-        "^\[iommu\] strict: default domain unity-only"
-        "^\[boot\] DMA layer: per-device IOMMU domains active"
+        "\[iommu\] strict: default domain unity-only"
+        "\[boot\] DMA layer: per-device IOMMU domains active"
     )
 fi
 NEED_CMDLINE=0
@@ -280,18 +342,37 @@ if [[ "${STRICT}" == "1" ]]; then
         -drive "file=${DISK_DIR}/vblk.img,if=none,id=vblkdisk,format=raw"
         -device "virtio-blk-pci,drive=vblkdisk${VPLAT}"
         -netdev "user,id=net1" -device "virtio-net-pci,netdev=net1${VPLAT}"
-        -device "virtio-rng-pci${VPLAT}"
         -device "virtio-balloon-pci${VPLAT}"
         # An unconverted class (xHCI 0C/03/30): exercises the legacy-identity
         # row + summary gate below with at least one real device.
         -device "qemu-xhci"
     )
+    if [[ "${EXTRA_DEVICES}" == "1" ]]; then
+        # GAP: pcnet is not attached. The stack has 4 interface slots; with
+        # e1000e and virtio-net already present a pcnet netif leaves none for
+        # the wireless data-plane self-test, which then panics the boot
+        # ("net/wireless/data: netif bind failed", measured 2026-12-19).
+        QEMU_DMA_ARGS+=(
+            -netdev "user,id=net2" -device "igb,netdev=net2"
+            -device "virtio-serial-pci${VPLAT}"
+            -device "virtio-keyboard-pci${VPLAT}"
+        )
+        EXPECT_DRIVERS="${EXPECT_DRIVERS} intel-wired virtio-console virtio-input"
+    fi
+    if [[ "${BRIDGE_ALIAS}" == "1" ]]; then
+        QEMU_DMA_ARGS+=(
+            -device "pcie-pci-bridge,id=aliasbr,bus=pcie.0,addr=0x1e"
+            -device "virtio-rng-pci,bus=aliasbr,addr=0x1${VPLAT}"
+        )
+    else
+        QEMU_DMA_ARGS+=(-device "virtio-rng-pci${VPLAT}")
+    fi
 fi
 # The exit status is captured, not discarded: with -no-shutdown the guest
 # never powers off, so `timeout` ending QEMU (124) is the expected outcome;
 # anything else but 0 means QEMU itself failed.
 set +e
-timeout "${TIMEOUT_SECS}" qemu-system-x86_64 \
+timeout -k 15 "${TIMEOUT_SECS}" qemu-system-x86_64 \
     -machine q35,accel=kvm:tcg,kernel-irqchip=split \
     -cpu max \
     -smp 4 \
@@ -358,18 +439,18 @@ fail_dp20() {
 }
 
 if [[ "${STRICT}" == "1" && "${VENDOR}" == "none" ]]; then
-    grep -qE "^\[iommu\] domain bdf=" "${LOG}" && fail_dp20 "no-IOMMU control printed an [iommu] domain line"
+    grep -qE "\[iommu\] domain bdf=" "${LOG}" && fail_dp20 "no-IOMMU control printed an [iommu] domain line"
     if [[ "${FAULT_PROBE}" == "1" ]]; then
-        grep -qE "^\[dma-fault-probe\] SKIP" "${LOG}" || fail_dp20 "no-IOMMU control: probe did not print SKIP"
+        grep -qE "\[dma-fault-probe\] SKIP" "${LOG}" || fail_dp20 "no-IOMMU control: probe did not print SKIP"
     fi
 elif [[ "${STRICT}" == "1" && "${MODE}" == "passthrough" ]]; then
-    grep -qE "^\[iommu\] domain bdf=" "${LOG}" && fail_dp20 "passthrough control printed an isolated [iommu] domain line"
+    grep -qE "\[iommu\] domain bdf=" "${LOG}" && fail_dp20 "passthrough control printed an isolated [iommu] domain line"
     if [[ "${FAULT_PROBE}" == "1" ]]; then
-        grep -qE "^\[dma-fault-probe\] NOFAULT" "${LOG}" || fail_dp20 "passthrough control: probe did not print NOFAULT"
+        grep -qE "\[dma-fault-probe\] NOFAULT" "${LOG}" || fail_dp20 "passthrough control: probe did not print NOFAULT"
     fi
 elif [[ "${STRICT}" == "1" ]]; then
     for tag in ${EXPECT_DRIVERS}; do
-        grep -qE "^\[iommu\] domain bdf=[0-9a-fA-F:.x]+ .*driver=${tag}( |$)" "${LOG}" ||
+        grep -qE "\[iommu\] domain bdf=[0-9a-fA-F:.x]+ .*driver=${tag}( |$)" "${LOG}" ||
             fail_dp20 "no '[iommu] domain bdf=.. driver=${tag}' line"
     done
     # Only the unconverted classes (USB 0C/03, display 03/xx, Wi-Fi 02/80) may
@@ -389,22 +470,49 @@ elif [[ "${STRICT}" == "1" ]]; then
     LEGACY_ROWS="$(grep -cE "^\[iommu\] legacy-identity bdf=" "${LOG}" || true)"
     [[ "${LEGACY_COUNT}" == "${LEGACY_ROWS}" ]] ||
         fail_dp20 "legacy-identity devices=${LEGACY_COUNT} but ${LEGACY_ROWS} line-anchored device rows"
+    # The strict profile routes MSI-X for its virtio devices, so the MSI-X
+    # table re-map self-test must have checked at least one table: tables=0
+    # (no routed function) would pass while checking nothing.
+    grep -qE "\[pci-msix-map-selftest\] PASS \(tables=0x0*[1-9a-f][0-9a-f]*\)" "${LOG}" ||
+        fail_dp20 "no '[pci-msix-map-selftest] PASS (tables=<n>)' line with at least one routed MSI-X table"
+    if [[ "${BRIDGE_ALIAS}" == "1" ]]; then
+        grep -qE "\[iommu\] alias bdf=[0-9a-fA-F:.x]+ for bdf=[0-9a-fA-F:.x]+ driver=virtio-rng( |$)" "${LOG}" ||
+            fail_dp20 "no '[iommu] alias bdf=.. for bdf=.. driver=virtio-rng' line (device behind the pcie-pci-bridge)"
+        if grep -qE "\[iommu\] (alias REFUSED|alias domain create FAILED|domain REFUSED)" "${LOG}"; then
+            fail_dp20 "a bridge alias attach was refused or failed"
+        fi
+    fi
+    # drivers-misc:amdvi-event-irq: an enabled AMD unit gets an event-log MSI;
+    # a non-AMD boot prints no AMD event-irq line.
+    if [[ "${VENDOR}" == "amd" ]]; then
+        # QEMU has one amd-iommu, described by IVHD 10h and 11h: exactly one
+        # unit (two would mean one register file programmed twice).
+        grep -qE "\[amdvi\] event irq armed vector=0x[0-9a-fA-F]+ units=1([^0-9]|$)" "${LOG}" ||
+            fail_dp20 "no '[amdvi] event irq armed vector=.. units=1' line (one amd-iommu, one unit)"
+    elif grep -qE "\[amdvi\] (event irq|EVENT .*drained at irq)" "${LOG}"; then
+        fail_dp20 "non-AMD boot printed an AMD event-irq line"
+    fi
     if [[ "${VIRTIO_PLATFORM}" == "0" ]]; then
         grep -qE "ACCESS_PLATFORM" "${LOG}" ||
             fail_dp20 "virtio without iommu_platform: kernel did not log the missing ACCESS_PLATFORM"
     fi
     PROBE_ADDR=""
+    PROBE_PAGE_RE=""
     if [[ "${FAULT_PROBE}" == "1" ]]; then
-        PROBE_LINE="$(grep -E "^\[dma-fault-probe\] " "${LOG}" | tail -1 || true)"
+        PROBE_LINE="$(grep -oE "\[dma-fault-probe\] .*" "${LOG}" | tail -1 || true)"
         PROBE_LINE="${PROBE_LINE%$'\r'}" # serial logs end lines with CR LF
         # QEMU's amd-iommu logs an IO_PAGE_FAULT for a not-present PTE only
         # from v10.2.0 (see the IOMMU_FAULT_PROBE note in the header).
         QEMU_VER="$(qemu-system-x86_64 --version | sed -nE '1s/.*version ([0-9]+)\.([0-9]+).*/\1 \2/p')"
         AMD_EVENT_GAP=0
+        AMD_EVENT_ADDR_GAP=0
         if [[ "${VENDOR}" == "amd" && -n "${QEMU_VER}" ]]; then
             read -r QEMU_MAJ QEMU_MIN <<< "${QEMU_VER}"
             if ((QEMU_MAJ < 10 || (QEMU_MAJ == 10 && QEMU_MIN < 2))); then
                 AMD_EVENT_GAP=1
+            elif ((QEMU_MAJ < 11 || (QEMU_MAJ == 11 && QEMU_MIN < 2))); then
+                # 10.2.0 .. 11.1.x: the event arrives, its address is zeroed.
+                AMD_EVENT_ADDR_GAP=1
             fi
         fi
         if [[ "${AMD_EVENT_GAP}" == "1" && "${PROBE_LINE}" == "[dma-fault-probe] BLOCKED "* ]]; then
@@ -412,21 +520,52 @@ elif [[ "${STRICT}" == "1" ]]; then
                 fail_dp20 "probe BLOCKED line has unexpected flags: '${PROBE_LINE}'"
             echo "iommu-smoke: GAP -- QEMU ${QEMU_VER/ /.} amd-iommu logs no IO_PAGE_FAULT for a not-present PTE;" \
                 "checked that the out-of-domain write was blocked (frame unchanged), not the fault event"
+        elif [[ "${AMD_EVENT_ADDR_GAP}" == "1" && "${PROBE_LINE}" == "[dma-fault-probe] BLOCKED "* ]]; then
+            grep -qE " isolated=1 fault=0 unchanged=1 issued=1 followup=1$" <<< "${PROBE_LINE}" ||
+                fail_dp20 "probe BLOCKED line has unexpected flags: '${PROBE_LINE}'"
+            PROBE_BDF="$(sed -nE 's/.* bdf=([0-9a-fA-F]+:[0-9a-fA-F]+\.[0-7]) .*/\1/p' <<< "${PROBE_LINE}")"
+            [[ -n "${PROBE_BDF}" ]] || fail_dp20 "probe BLOCKED line carries no bdf="
+            # QEMU's record for the probe's write: this function's id, address
+            # zeroed, flags = IOMMU_WO (2) in GN/NX | I (8) = 0a.
+            AMD_ZERO_ADDR_FAULT="\[iommu\] DMA fault vendor=amd sid=${PROBE_BDF//./\\.} .*addr=0x0+ reason=0a( |$)"
+            grep -qE "${AMD_ZERO_ADDR_FAULT}" "${LOG}" ||
+                fail_dp20 "QEMU ${QEMU_VER/ /.} amd-iommu: no zero-address IO_PAGE_FAULT line for the probe function ${PROBE_BDF}"
+            grep -qE "\[amdvi\] event irq delivered vector=0x[0-9a-fA-F]+" "${LOG}" ||
+                fail_dp20 "the probe's AMD IO_PAGE_FAULT raised no event-log interrupt"
+            grep -qE "\[amdvi\] event irq drained fault records=[1-9][0-9]*" "${LOG}" ||
+                fail_dp20 "no IO_PAGE_FAULT record was drained by the AMD event-log interrupt handler"
+            echo "iommu-smoke: GAP -- QEMU ${QEMU_VER/ /.} amd-iommu zeroes the IO_PAGE_FAULT address" \
+                "(MAKE_64BIT_MASK(64, 64), fixed in 11.2.0); checked the write was blocked and an" \
+                "IO_PAGE_FAULT came from ${PROBE_BDF}, not the address match"
         else
             [[ "${PROBE_LINE}" == "[dma-fault-probe] PASS "* ]] ||
                 fail_dp20 "probe line is '${PROBE_LINE:-absent}', want PASS"
-            PROBE_ADDR="$(sed -nE 's/.* addr=(0x[0-9A-Fa-f]+).*/\1/p' <<< "${PROBE_LINE}")"
+            PROBE_ADDR="$(sed -nE 's/.* addr=(0x[0-9A-Fa-f]{4,}).*/\1/p' <<< "${PROBE_LINE}")"
             [[ -n "${PROBE_ADDR}" ]] || fail_dp20 "probe PASS line carries no addr="
-            grep -qiE "^\[iommu\] DMA fault .*addr=${PROBE_ADDR}( |$)" "${LOG}" ||
-                fail_dp20 "no [iommu] DMA fault line with the probe address ${PROBE_ADDR}"
+            # Match the probe's 4 KiB frame, not the exact address: QEMU 11.2's
+            # amd-iommu logs one IO_PAGE_FAULT per 4-byte store, the kernel
+            # prints 4 per source, and the probe reports the last one.
+            PROBE_PAGE_RE="${PROBE_ADDR:0:${#PROBE_ADDR}-3}[0-9A-Fa-f]{3}"
+            grep -qiE "\[iommu\] DMA fault .*addr=${PROBE_PAGE_RE}( |$)" "${LOG}" ||
+                fail_dp20 "no [iommu] DMA fault line in the probe's frame (probe addr ${PROBE_ADDR})"
+            if [[ "${VENDOR}" == "amd" ]]; then
+                grep -qE "\[amdvi\] event irq delivered vector=0x[0-9a-fA-F]+" "${LOG}" ||
+                    fail_dp20 "the probe's AMD IO_PAGE_FAULT raised no event-log interrupt"
+                grep -qE "\[amdvi\] event irq drained fault records=[1-9][0-9]*" "${LOG}" ||
+                    fail_dp20 "no IO_PAGE_FAULT record was drained by the AMD event-log interrupt handler"
+            fi
         fi
     fi
     # Every DMA fault must be the probe's own.
     while IFS= read -r fline; do
-        if [[ -z "${PROBE_ADDR}" ]] || ! grep -qiE "addr=${PROBE_ADDR}( |$)" <<< "${fline}"; then
+        fline="${fline%$'\r'}"
+        if [[ -n "${AMD_ZERO_ADDR_FAULT:-}" ]] && grep -qE "${AMD_ZERO_ADDR_FAULT}" <<< "${fline}"; then
+            continue # the probe's own write, as QEMU < 11.2 encodes it (GAP above)
+        fi
+        if [[ -z "${PROBE_ADDR}" ]] || ! grep -qiE "addr=${PROBE_PAGE_RE}( |$)" <<< "${fline}"; then
             fail_dp20 "unexpected DMA fault: ${fline}"
         fi
-    done < <(grep -E "^\[iommu\] DMA fault vendor=" "${LOG}" || true)
+    done < <(grep -E "\[iommu\] DMA fault vendor=" "${LOG}" || true)
 fi
 
 if [[ "${INTREMAP}" == "1" || "${STRICT}" == "1" ]] && grep -qE "PANIC|DUETOS CRASH|triple fault" "${LOG}"; then

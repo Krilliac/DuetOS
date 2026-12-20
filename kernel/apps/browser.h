@@ -97,7 +97,7 @@ struct PrivOriginPolicy;
  *                 Esc / L          back to view
  *
  * Persistence:
- *   - Bookmarks live in `BOOKMARK.TXT` on the FAT32 root, one URL
+ *   - Bookmarks live per desktop user in `BOOKMARK/<8 hex>.TXT`, one URL
  *     per line. Loaded on first window-show, saved after every
  *     mutation. Plain ASCII `\n`-terminated so users can hand-edit.
  *   - The manual `S` save lands at the next free `DLNNNN.HTM` slot
@@ -326,5 +326,19 @@ TlsRevocationStatus BrowserTlsRevocation();
 /// entries to `session_generation`. Safe to call from any task context;
 /// never holds pool/cache locks while closing transports.
 void BrowserPurgeHttpState(duetos::u64 session_generation);
+
+/// Desktop handover scrub: close every tab but one start-page tab, drop the
+/// per-tab runtimes and the in-flight navigation, and wipe the live page,
+/// URL bar, history, in-RAM bookmarks, link table, image-cache URLs and
+/// assistant text (every byte). Bookmarks live per user on disk
+/// (BOOKMARK/<8 hex>.TXT). Caller holds the compositor lock.
+void BrowserResetForLogout();
+
+/// Boot self-test of the logout scrub: a navigation worker whose epoch was
+/// captured before BrowserResetForLogout publishes nothing afterwards (status,
+/// history, tab runtime, favicon), and the image cache, its arena and the
+/// queued image misses are empty after the reset. Emits
+/// `[browser-logout-selftest] PASS|FAIL`. Boot context, before any worker.
+void BrowserLogoutSelfTest();
 
 } // namespace duetos::apps::browser

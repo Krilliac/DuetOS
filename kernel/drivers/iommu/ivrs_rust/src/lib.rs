@@ -64,8 +64,8 @@ pub const IVRS_TYPE_IVMD_ALL: u8 = 0x20;
 pub const IVRS_TYPE_IVMD_SINGLE: u8 = 0x21;
 pub const IVRS_TYPE_IVMD_RANGE: u8 = 0x22;
 
-pub const IVRS_MAX_IVHDS: usize = 8;
-pub const IVRS_MAX_IVMDS: usize = 8;
+pub const IVRS_MAX_IVHDS: usize = 32;
+pub const IVRS_MAX_IVMDS: usize = 32;
 
 const IVRS_SDT_HEADER_BYTES: usize = 36;
 const IVRS_HEADER_AFTER_SDT_BYTES: usize = 12; // IVinfo + reserved
@@ -149,7 +149,28 @@ fn read_u64_le(buf: &[u8], off: usize) -> u64 {
     v
 }
 
+/// IVHD type preference when firmware repeats one IOMMU: 0x40 > 0x11 > 0x10.
+fn ivhd_rank(ty: u8) -> u8 {
+    match ty {
+        IVRS_TYPE_IVHD_FULL => 3,
+        IVRS_TYPE_IVHD_EXTENDED => 2,
+        _ => 1,
+    }
+}
+
+/// Parse an IVRS table. Fail closed: any malformed or incomplete table (bad
+/// block length, truncated tail, a known block shorter than its fixed part,
+/// more IVHD/IVMD than the fixed arrays hold, a walk that hits the iteration
+/// cap) returns `false` with `out` zeroed (`ok == 0`).
 pub fn parse_ivrs(buf: &[u8], out: &mut DuetosIvrs) -> bool {
+    let ok = parse_ivrs_walk(buf, out);
+    if !ok {
+        *out = DuetosIvrs::default();
+    }
+    ok
+}
+
+fn parse_ivrs_walk(buf: &[u8], out: &mut DuetosIvrs) -> bool {
     *out = DuetosIvrs::default();
     if buf.len() < IVRS_SDT_HEADER_BYTES + IVRS_HEADER_AFTER_SDT_BYTES {
         return false;
@@ -159,7 +180,8 @@ pub fn parse_ivrs(buf: &[u8], out: &mut DuetosIvrs) -> bool {
     }
 
     let table_len = read_u32_le(buf, 4);
-    if (table_len as usize) > buf.len() {
+    let min_len = IVRS_SDT_HEADER_BYTES + IVRS_HEADER_AFTER_SDT_BYTES;
+    if (table_len as usize) > buf.len() || (table_len as usize) < min_len {
         return false;
     }
     let walk_end = table_len as usize;
@@ -168,53 +190,93 @@ pub fn parse_ivrs(buf: &[u8], out: &mut DuetosIvrs) -> bool {
 
     let mut off = IVRS_SDT_HEADER_BYTES + IVRS_HEADER_AFTER_SDT_BYTES;
 
+    // The walk must end exactly at the table end. A bad block length, a
+    // stray tail shorter than a block header, a known block shorter than
+    // its fixed part, an IVHD/IVMD beyond the fixed arrays, or running out
+    // of iterations all mean a remapping unit or reserved region may have
+    // been dropped, so the whole table is refused.
     let mut iter_cap = 256usize;
-    while off + IVRS_BLOCK_COMMON_HEADER_BYTES <= walk_end && iter_cap > 0 {
+    while off < walk_end {
+        if iter_cap == 0 || off + IVRS_BLOCK_COMMON_HEADER_BYTES > walk_end {
+            return false;
+        }
         iter_cap -= 1;
 
         let ty = buf[off];
         let flags = buf[off + 1];
         let len = read_u16_le(buf, off + 2) as usize;
         if len < IVRS_BLOCK_COMMON_HEADER_BYTES || off + len > walk_end {
-            break;
+            return false;
         }
 
         match ty {
             IVRS_TYPE_IVHD_FIXED | IVRS_TYPE_IVHD_EXTENDED | IVRS_TYPE_IVHD_FULL => {
-                if len >= IVRS_IVHD_FIXED_BYTES && (out.n_ivhds as usize) < IVRS_MAX_IVHDS {
-                    let i = out.n_ivhds as usize;
-                    out.ivhds[i] = DuetosIvrsIvhd::default();
-                    out.ivhds[i].block_type = ty;
-                    out.ivhds[i].flags = flags;
-                    out.ivhds[i].device_id = read_u16_le(buf, off + 4);
-                    out.ivhds[i].capability_offset = read_u16_le(buf, off + 6);
-                    out.ivhds[i].iommu_base_address = read_u64_le(buf, off + 8);
-                    out.ivhds[i].pci_segment = read_u16_le(buf, off + 16);
-                    out.ivhds[i].iommu_info = read_u16_le(buf, off + 18);
-                    // Type 0x10 ends at +24 with feature_information at +20.
-                    // Type 0x11/0x40 has attributes at +20, EFR at +24,
-                    // reserved at +32, device entries at +40.
-                    if ty == IVRS_TYPE_IVHD_FIXED {
-                        out.ivhds[i].feature_information = read_u32_le(buf, off + 20);
-                    } else if len >= IVRS_IVHD_EXTENDED_BYTES {
-                        out.ivhds[i].feature_information = read_u32_le(buf, off + 20);
-                        out.ivhds[i].efr_register_image = read_u64_le(buf, off + 24);
+                let need = if ty == IVRS_TYPE_IVHD_FIXED {
+                    IVRS_IVHD_FIXED_BYTES
+                } else {
+                    IVRS_IVHD_EXTENDED_BYTES
+                };
+                if len < need {
+                    return false;
+                }
+                // Firmware lists one IOMMU several times (types 0x10, 0x11 and
+                // 0x40 for the same unit). Keep one entry per (segment, base),
+                // the highest type, as Linux does.
+                let seg = read_u16_le(buf, off + 16);
+                let base = read_u64_le(buf, off + 8);
+                let mut dup: Option<usize> = None;
+                if base != 0 {
+                    for j in 0..(out.n_ivhds as usize) {
+                        if out.ivhds[j].pci_segment == seg && out.ivhds[j].iommu_base_address == base {
+                            dup = Some(j);
+                            break;
+                        }
                     }
+                }
+                if let Some(j) = dup {
+                    if ivhd_rank(ty) <= ivhd_rank(out.ivhds[j].block_type) {
+                        off += len;
+                        continue;
+                    }
+                } else if (out.n_ivhds as usize) >= IVRS_MAX_IVHDS {
+                    return false;
+                }
+                let i = match dup {
+                    Some(j) => j,
+                    None => out.n_ivhds as usize,
+                };
+                out.ivhds[i] = DuetosIvrsIvhd::default();
+                out.ivhds[i].block_type = ty;
+                out.ivhds[i].flags = flags;
+                out.ivhds[i].device_id = read_u16_le(buf, off + 4);
+                out.ivhds[i].capability_offset = read_u16_le(buf, off + 6);
+                out.ivhds[i].iommu_base_address = read_u64_le(buf, off + 8);
+                out.ivhds[i].pci_segment = read_u16_le(buf, off + 16);
+                out.ivhds[i].iommu_info = read_u16_le(buf, off + 18);
+                // Type 0x10 ends at +24 with feature_information at +20.
+                // Type 0x11/0x40 has attributes at +20, EFR at +24,
+                // reserved at +32, device entries at +40.
+                out.ivhds[i].feature_information = read_u32_le(buf, off + 20);
+                if ty != IVRS_TYPE_IVHD_FIXED {
+                    out.ivhds[i].efr_register_image = read_u64_le(buf, off + 24);
+                }
+                if dup.is_none() {
                     out.n_ivhds += 1;
                 }
             }
             IVRS_TYPE_IVMD_ALL | IVRS_TYPE_IVMD_SINGLE | IVRS_TYPE_IVMD_RANGE => {
-                if len >= IVRS_IVMD_BYTES && (out.n_ivmds as usize) < IVRS_MAX_IVMDS {
-                    let i = out.n_ivmds as usize;
-                    out.ivmds[i] = DuetosIvrsIvmd::default();
-                    out.ivmds[i].block_type = ty;
-                    out.ivmds[i].flags = flags;
-                    out.ivmds[i].device_id_start = read_u16_le(buf, off + 4);
-                    out.ivmds[i].aux_data = read_u16_le(buf, off + 6);
-                    out.ivmds[i].start_address = read_u64_le(buf, off + 16);
-                    out.ivmds[i].memory_length = read_u64_le(buf, off + 24);
-                    out.n_ivmds += 1;
+                if len < IVRS_IVMD_BYTES || (out.n_ivmds as usize) >= IVRS_MAX_IVMDS {
+                    return false;
                 }
+                let i = out.n_ivmds as usize;
+                out.ivmds[i] = DuetosIvrsIvmd::default();
+                out.ivmds[i].block_type = ty;
+                out.ivmds[i].flags = flags;
+                out.ivmds[i].device_id_start = read_u16_le(buf, off + 4);
+                out.ivmds[i].aux_data = read_u16_le(buf, off + 6);
+                out.ivmds[i].start_address = read_u64_le(buf, off + 16);
+                out.ivmds[i].memory_length = read_u64_le(buf, off + 24);
+                out.n_ivmds += 1;
             }
             _ => {
                 // Unknown / device-specific block — skip without
@@ -381,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_length_block_terminates_loop() {
+    fn zero_length_block_rejected() {
         let mut buf = make_header();
         let start = buf.len();
         buf.resize(start + 8, 0);
@@ -389,8 +451,8 @@ mod tests {
         // length = 0 — would infinite-loop if we didn't break
         patch_len(&mut buf);
         let mut out = DuetosIvrs::default();
-        assert!(parse_ivrs(&buf, &mut out));
-        assert_eq!(out.n_ivhds, 0);
+        assert!(!parse_ivrs(&buf, &mut out));
+        assert_eq!((out.n_ivhds, out.ok), (0, 0));
     }
 
     #[test]
@@ -409,17 +471,141 @@ mod tests {
     }
 
     #[test]
-    fn ivhd_overflow_caps_at_max() {
+    fn ivhd_overflow_rejected() {
         let mut buf = make_header();
         for i in 0..(IVRS_MAX_IVHDS + 4) {
             push_ivhd_fixed(&mut buf, 0, 0xFEB80000 + (i as u64) * 0x1000, 0);
         }
         patch_len(&mut buf);
         let mut out = DuetosIvrs::default();
-        assert!(parse_ivrs(&buf, &mut out));
-        assert_eq!(out.n_ivhds as usize, IVRS_MAX_IVHDS);
+        assert!(!parse_ivrs(&buf, &mut out));
+        assert_eq!((out.n_ivhds, out.ok), (0, 0));
     }
 
+    #[test]
+    fn repeated_ivhd_types_dedupe_keep_highest() {
+        let mut buf = make_header();
+        push_ivhd_fixed(&mut buf, 0, 0xFEB80000, 0);
+        push_ivhd_extended(&mut buf, 0, 0xFEB80000, 0x1234);
+        push_ivhd_fixed(&mut buf, 0, 0xFEB80000, 0);
+        patch_len(&mut buf);
+        let mut out = DuetosIvrs::default();
+        assert!(parse_ivrs(&buf, &mut out));
+        assert_eq!(out.n_ivhds, 1);
+        assert_eq!(out.ivhds[0].block_type, IVRS_TYPE_IVHD_EXTENDED);
+        assert_eq!(out.ivhds[0].efr_register_image, 0x1234);
+    }
+
+    #[test]
+    fn many_iommus_listed_three_times_accepted() {
+        // 24 IOMMUs x (0x10 + 0x11 repeated) = 48 IVHD blocks, 24 distinct units.
+        let mut buf = make_header();
+        for i in 0..24u64 {
+            let base = 0xFEB0_0000 + i * 0x1_0000;
+            push_ivhd_fixed(&mut buf, 0, base, 0);
+            push_ivhd_extended(&mut buf, 0, base, i + 1);
+        }
+        patch_len(&mut buf);
+        let mut out = DuetosIvrs::default();
+        assert!(parse_ivrs(&buf, &mut out));
+        assert_eq!(out.n_ivhds, 24);
+        assert_eq!(out.ivhds[23].efr_register_image, 24);
+    }
+
+    fn assert_rejected(buf: &[u8]) {
+        let mut out = DuetosIvrs::default();
+        assert!(!parse_ivrs(buf, &mut out));
+        // Fail closed: nothing from the refused table may be usable.
+        assert_eq!(out.ok, 0);
+        assert_eq!(out.n_ivhds, 0);
+        assert_eq!(out.n_ivmds, 0);
+    }
+
+    #[test]
+    fn bad_block_length_rejected_not_truncated_ok() {
+        let mut buf = make_header();
+        push_ivhd_fixed(&mut buf, 0, 0xFEB80000, 0);
+        let start = buf.len();
+        buf.resize(start + 8, 0);
+        buf[start] = IVRS_TYPE_IVMD_ALL;
+        buf[start + 2..start + 4].copy_from_slice(&200u16.to_le_bytes());
+        patch_len(&mut buf);
+        assert_rejected(&buf);
+    }
+
+    #[test]
+    fn short_known_block_rejected() {
+        // IVHD below its fixed part, extended IVHD below 40 bytes, IVMD below 32.
+        for (ty, len) in [
+            (IVRS_TYPE_IVHD_FIXED, 8u16),
+            (IVRS_TYPE_IVHD_EXTENDED, 24),
+            (IVRS_TYPE_IVMD_ALL, 8),
+        ] {
+            let mut buf = make_header();
+            let start = buf.len();
+            buf.resize(start + len as usize, 0);
+            buf[start] = ty;
+            buf[start + 2..start + 4].copy_from_slice(&len.to_le_bytes());
+            patch_len(&mut buf);
+            assert_rejected(&buf);
+        }
+    }
+
+    #[test]
+    fn trailing_partial_header_rejected() {
+        let mut buf = make_header();
+        push_ivhd_fixed(&mut buf, 0, 0xFEB80000, 0);
+        buf.extend_from_slice(&[0x10, 0x00]);
+        patch_len(&mut buf);
+        assert_rejected(&buf);
+    }
+
+    #[test]
+    fn table_length_below_header_rejected() {
+        let mut buf = make_header();
+        buf[4..8].copy_from_slice(&8u32.to_le_bytes());
+        assert_rejected(&buf);
+    }
+
+    #[test]
+    fn ivmd_capacity_overflow_rejected() {
+        let mut buf = make_header();
+        for i in 0..(IVRS_MAX_IVMDS as u64 + 1) {
+            push_ivmd(&mut buf, 0xC0000 + i * 0x10000, 0x10000);
+        }
+        patch_len(&mut buf);
+        assert_rejected(&buf);
+    }
+
+    #[test]
+    fn exactly_max_blocks_accepted() {
+        let mut buf = make_header();
+        for i in 0..IVRS_MAX_IVHDS as u64 {
+            push_ivhd_fixed(&mut buf, 0, 0xFEB80000 + i * 0x1000, 0);
+        }
+        for i in 0..IVRS_MAX_IVMDS as u64 {
+            push_ivmd(&mut buf, 0xC0000 + i * 0x10000, 0x10000);
+        }
+        patch_len(&mut buf);
+        let mut out = DuetosIvrs::default();
+        assert!(parse_ivrs(&buf, &mut out));
+        assert_eq!(out.ok, 1);
+        assert_eq!(out.n_ivhds as usize, IVRS_MAX_IVHDS);
+        assert_eq!(out.n_ivmds as usize, IVRS_MAX_IVMDS);
+    }
+
+    #[test]
+    fn block_count_beyond_walk_cap_rejected() {
+        let mut buf = make_header();
+        for _ in 0..300 {
+            let start = buf.len();
+            buf.resize(start + 8, 0);
+            buf[start] = 0x55;
+            buf[start + 2..start + 4].copy_from_slice(&8u16.to_le_bytes());
+        }
+        patch_len(&mut buf);
+        assert_rejected(&buf);
+    }
     #[test]
     fn null_inputs_rejected() {
         let mut out = DuetosIvrs::default();

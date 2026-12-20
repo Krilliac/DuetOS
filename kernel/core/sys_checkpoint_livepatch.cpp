@@ -481,42 +481,6 @@ CheckpointSysContext MakeProdCheckpointContext() noexcept
     return ctx;
 }
 
-u32 CountLiveSessionsForPid(ckpt::CheckpointSessionRegistry* reg, u32 pid) noexcept
-{
-    if (reg == nullptr)
-    {
-        return 0u;
-    }
-    u32 count = 0u;
-#if defined(DUETOS_HOST_TEST)
-    std::atomic_ref<u32> w(reg->host_lock_word);
-    while (w.exchange(1u, std::memory_order_acquire) != 0u)
-    {
-    }
-    for (u32 i = 0u; i < ckpt::kMaxCheckpointSessions; ++i)
-    {
-        const ckpt::CheckpointSessionEntry& e = reg->entries[i];
-        if (e.state != ckpt::CheckpointSessionState::Free && e.pid == pid)
-        {
-            ++count;
-        }
-    }
-    w.store(0u, std::memory_order_release);
-#else
-    const auto flags = ::duetos::sync::SpinLockAcquire(reg->lock);
-    for (u32 i = 0u; i < ckpt::kMaxCheckpointSessions; ++i)
-    {
-        const ckpt::CheckpointSessionEntry& e = reg->entries[i];
-        if (e.state != ckpt::CheckpointSessionState::Free && e.pid == pid)
-        {
-            ++count;
-        }
-    }
-    ::duetos::sync::SpinLockRelease(reg->lock, flags);
-#endif
-    return count;
-}
-
 bool LookupSlotOnRegistry(ckpt::CheckpointSessionRegistry* reg, u32 slot_id, CheckpointSessionSlotView* out_view)
 {
     if (reg == nullptr || out_view == nullptr || slot_id >= ckpt::kMaxCheckpointSessions)
@@ -603,43 +567,55 @@ i64 MapCheckpointIoErrno(ckpt::CheckpointIoStatus st) noexcept
     case ckpt::CheckpointIoStatus::IoReadFailed:
     case ckpt::CheckpointIoStatus::IoSizeFailed:
         return kSysErrnoEIO;
+    case ckpt::CheckpointIoStatus::Unsupported:
+        return kSysErrnoENOSYS;
     }
     return kSysErrnoEINVAL;
+}
+
+// SYS_CHECKPOINT_OP stores a caller-supplied record (registers + an opaque
+// payload) in the DKCP format; it does not capture a live process. The image
+// therefore carries only what the caller passed: no fd table, no "frozen"
+// claim, and no VMAs beyond the one that frames the payload chunk (the codec
+// requires every memory chunk to sit inside a VMA). The payload address is a
+// fixed record convention, not a mapping of the target process.
+constexpr u64 kCheckpointSysRecordPayloadVaddr = 0x00007FFFFFFFE000ULL;
+constexpr u64 kCheckpointSysRecordPayloadVmaBytes = 0x1000ULL;
+static_assert(kCheckpointSysMaxPayloadBytes <= kCheckpointSysRecordPayloadVmaBytes,
+              "the record payload must fit its single framing VMA");
+
+// True when the request carries no register record, i.e. it asks the kernel
+// to capture the target's live state. That is not implemented.
+bool RequestHasNoRegisterRecord(const CheckpointOpRequest& req) noexcept
+{
+    return req.snap_rip == 0ULL && req.snap_rsp == 0ULL;
 }
 
 void BuildSnapshotFromRequest(ckpt::CheckpointSnapshot* out, u32 pid, const CheckpointOpRequest& req,
                               const u8* payload_ptr, u32 payload_len) noexcept
 {
     *out = ckpt::CheckpointSnapshot{};
-    out->header.flags =
-        ckpt::kCheckpointFlagFrozen | ((payload_len > 0u) ? ckpt::kCheckpointFlagHasMemory : ckpt::kCheckpointFlagNone);
+    out->header.flags = (payload_len > 0u) ? ckpt::kCheckpointFlagHasMemory : ckpt::kCheckpointFlagNone;
     out->header.pid = pid;
-    out->header.ppid = 1u;
+    out->header.ppid = 0u;
     out->header.uid = 0u;
     out->header.gid = 0u;
-    out->header.vma_count = 2u;
-    out->header.fd_count = 1u;
+    out->header.vma_count = (payload_len > 0u) ? 1u : 0u;
+    out->header.fd_count = 0u;
     out->header.mem_region_count = (payload_len > 0u) ? 1u : 0u;
 
-    const bool use_defaults = (req.snap_rip == 0ULL && req.snap_rsp == 0ULL);
-    out->regs.rip = use_defaults ? 0x0000000000401000ULL : req.snap_rip;
-    out->regs.rsp = use_defaults ? 0x00007FFFFFFFE000ULL : req.snap_rsp;
-    out->regs.rbp = use_defaults ? 0x00007FFFFFFFE080ULL : req.snap_rbp;
-    out->regs.rflags = (req.snap_rflags != 0ULL) ? req.snap_rflags : 0x202ULL;
+    out->regs.rip = req.snap_rip;
+    out->regs.rsp = req.snap_rsp;
+    out->regs.rbp = req.snap_rbp;
+    out->regs.rflags = req.snap_rflags;
     out->regs.rax = req.snap_rax;
     out->regs.rbx = req.snap_rbx;
 
-    out->vmas[0] = {0x0000000000400000ULL, 0x4000ULL, ckpt::kVmaProtRead | ckpt::kVmaProtExec, ckpt::kVmaFlagPrivate};
-    out->vmas[1] = {0x00007FFFFFFFC000ULL, 0x4000ULL, ckpt::kVmaProtRead | ckpt::kVmaProtWrite,
-                    ckpt::kVmaFlagPrivate | ckpt::kVmaFlagAnonymous | ckpt::kVmaFlagStack};
-
-    out->fds[0].fd = 0;
-    out->fds[0].kind = static_cast<u32>(ckpt::FdKind::Console);
-    CopyCStrBounded(out->fds[0].path, ckpt::kCheckpointFdPathCap, "/dev/tty0");
-
     if (payload_len > 0u)
     {
-        out->mem_chunks[0].vaddr = 0x00007FFFFFFFE000ULL;
+        out->vmas[0] = {kCheckpointSysRecordPayloadVaddr, kCheckpointSysRecordPayloadVmaBytes,
+                        ckpt::kVmaProtRead | ckpt::kVmaProtWrite, ckpt::kVmaFlagPrivate | ckpt::kVmaFlagAnonymous};
+        out->mem_chunks[0].vaddr = kCheckpointSysRecordPayloadVaddr;
         out->mem_chunks[0].length = payload_len;
         out->mem_chunks[0].flags = ckpt::kMemChunkFlagRaw;
         out->mem_chunks[0].data = payload_ptr;
@@ -768,16 +744,12 @@ i64 SysCheckpointOpExecuteWithContext(const CheckpointSysContext& ctx, Checkpoin
         }
 
         // Bound per-PID slot usage for unprivileged callers so a single PID
-        // cannot exhaust the global 8-slot checkpoint registry.
-        if (!auth->has_cap_service_control &&
-            CountLiveSessionsForPid(reg, effective_pid) >= kCheckpointMaxSessionsPerUnprivPid)
-        {
-            req->status = static_cast<u32>(ckpt::CheckpointIoStatus::RegistryFull);
-            return kSysErrnoENOMEM;
-        }
-
+        // cannot exhaust the global 8-slot checkpoint registry. CreateSession
+        // counts and allocates under one lock hold (RegistryFull -> -ENOMEM),
+        // so concurrent creates from one PID cannot both pass the check.
+        const u32 pid_quota = auth->has_cap_service_control ? 0u : kCheckpointMaxSessionsPerUnprivPid;
         ckpt::CheckpointSessionHandle handle{};
-        const ckpt::CheckpointIoStatus st = ckpt::CreateSession(reg, effective_pid, req->base_path, &handle);
+        const ckpt::CheckpointIoStatus st = ckpt::CreateSession(reg, effective_pid, req->base_path, &handle, pid_quota);
         req->status = static_cast<u32>(st);
         if (st != ckpt::CheckpointIoStatus::Ok)
         {
@@ -857,6 +829,15 @@ i64 SysCheckpointOpExecuteWithContext(const CheckpointSysContext& ctx, Checkpoin
         {
             req->status = static_cast<u32>(ckpt::CheckpointIoStatus::NotFound);
             return kSysErrnoENOENT;
+        }
+        // No register record means "capture the live process", which this
+        // syscall cannot do; refuse rather than store made-up process state.
+        // GAP: live process capture (registers, VMAs, fds, memory of a running
+        // target) - revisit with the Roadmap checkpoint freeze/rehydrate item.
+        if (RequestHasNoRegisterRecord(*req))
+        {
+            req->status = static_cast<u32>(ckpt::CheckpointIoStatus::Unsupported);
+            return kSysErrnoENOSYS;
         }
         if (ops == nullptr)
         {
@@ -1870,10 +1851,25 @@ DUETOS_SYS_CKPT_LP_NOINLINE const char* RunCheckpointSyscallSelfTest() noexcept
         return "ckpt-cross-oracle";
     }
 
-    // 3. Owner saves and commits snapshot with payload.
+    // 3. A save without a register record (live-process capture) is refused
+    //    with -ENOSYS instead of storing made-up process state; then the owner
+    //    saves and commits a register record with payload.
     req = CheckpointOpRequest{};
     req.slot = slot;
     req.generation = gen;
+    if (SysCheckpointOpExecuteWithContext(st_ctx, CheckpointOp::SaveAndCommitSnapshot, &owner_auth, &req,
+                                          &kDirectCopyOps) != kSysErrnoENOSYS ||
+        req.status != static_cast<u32>(ckpt::CheckpointIoStatus::Unsupported))
+    {
+        cleanup();
+        return "ckpt-save-no-regs";
+    }
+
+    req = CheckpointOpRequest{};
+    req.slot = slot;
+    req.generation = gen;
+    req.snap_rip = 0x0000000000401000ULL;
+    req.snap_rsp = 0x00007FFFFFFFE000ULL;
     req.snap_rax = 0xCAFEBABE12345678ULL;
     req.payload_user_ptr = reinterpret_cast<uptr>(g_st_payload_in);
     req.payload_len = static_cast<u32>(sizeof(g_st_payload_in));

@@ -141,3 +141,7 @@ Multiboot2 consumers keep working unchanged.
   configuration today's bootable ISO ships with.
 - `wiki/reference/Design-Decisions.md` — entry covering the
   Phase A / Phase B split (when Phase B lands).
+
+## Multiboot memory map truncation
+
+If the synthesised Multiboot mmap buffer fills before every UEFI descriptor is emitted, the loader stops, writes `[uefi-b3] WARN: multiboot mmap buffer full, memory map truncated` to COM1, and `mmap_total_bytes` is the sum of the usable bytes in the entries actually emitted (not the whole firmware map). Memory past the cut, including reserved and ACPI ranges, is not described to the kernel, and the boot info carries no truncation flag. See the Design-Decisions entry "Early memory-map fidelity".

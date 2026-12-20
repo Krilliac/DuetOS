@@ -108,8 +108,60 @@ ramfs, RamVol, DuetFS, NTFS, ext4 (`Ext4ListDir`), exFAT
 re-reads with twice the capacity while the backend fills the buffer, so a
 listing is always one complete pass. A directory with more than
 `kDirSnapshotEntryMax` (4096) entries fails the open with a WARN instead
-of ending early at a normal end-of-directory (`// GAP:` — there is no
-backend cursor to refill from).
+of ending early at a normal end-of-directory (`// GAP:` — those backends have
+no cursor to refill from).
+
+A FAT32 directory opened through `DirSnapshotOpen` (the `/disk/N/` route and a
+resolved FAT32 node) is **windowed** instead: the slot holds one window of up to
+256 entries plus a cursor (the raw 32-byte record ordinal that follows it, FAT
+never compacts a directory). `DirSnapshotPeek` / `DirSnapshotNext` refill a
+drained window through `Fat32ListDirWindowAtSlot` with no `win32_file_lock`
+held and install it only if the slot is the same incarnation (`epoch`, never
+reset), still holds the drained window and still waits at the same cursor
+(`DirSnapshotSlotInstallWindow`); `Rewind` restarts at record 0. Every window
+(the first one at open too) re-proves the directory by its slot identity inside
+the same FAT32 volume-lock hold as the walk, so an rmdir'ed directory is never
+listed from reused clusters. Entries created or deleted between windows
+may or may not appear (POSIX readdir permits it). The root directory has no slot,
+so its cursor carries the volume's `block_handle`, checked in that same hold: a
+refill after the volume was forgotten and the index reused fails.
+
+Linux dirfds (`OpenDirSnapshotFd`) open through `DirSnapshotOpenFull` instead:
+`getdents` / `getdents64` read `win32_dirs[slot].entries` directly with a `d_off`
+of `next_index + 1` and never refill, so they need the whole directory in one
+array. GAP: that path keeps the 4096-entry cap (a larger FAT32 directory fails
+the open), as does every `DirSnapshotCollectNode` caller; they no longer
+truncate silently at 64 clusters (ledger FL-66, Roadmap "FAT32 - directory
+listing caps").
+
+## Network Filesystem Backends (SMB2, NFSv3)
+
+`VfsBackend::Smb2` and `VfsBackend::Nfs3` dispatch to the VFS-facing
+helpers in `kernel/net/smb2.cpp` ([SMB2 Client](../networking/SMB2-Client.md))
+and `kernel/net/nfs.cpp`. Both follow the same rules:
+
+- Reads and writes go in 32 KiB chunks. A chunk that fails after earlier
+  chunks moved gives a short result (the bytes that moved); -1 only when
+  nothing moved. `VfsWriteNode` commits `offset + rc` to quota for any
+  `rc >= 0`.
+- NFS writes ask for `FILE_SYNC` and count a chunk only when the reply's
+  `committed` is `FILE_SYNC` (RFC 1813 3.3.7 requires it); an `UNSTABLE` or
+  `DATA_SYNC` reply ends the write there.
+- Directory streams page until the server's end marker (`STATUS_NO_MORE_FILES`,
+  READDIRPLUS `eof`). A reply that makes no progress, or 65536 pages
+  without an end, returns -1 instead of a truncated listing.
+- Each mount slot has a sleeping lock held across the whole call. A second
+  call on a busy mount waits; it fails only if the mount is gone or is
+  read-only for a mutation. Calls on different mounts run in parallel,
+  each with its own wire buffer. Task context only.
+- Mount handles are opaque and generation-tagged on both backends. NFS handles
+  are `(gen << 3) | (slot + 1)`, as SMB2 handles are, with a per-slot generation
+  above the slot bits. A handle kept past unmount, such as an open file's
+  `VfsNode`, fails closed after `mount -u` and a new mount reuse the slot: it
+  resolves to nothing rather than to the new mount.
+
+Host tests: `tests/host/test_smb2_vfs_io_lg.cpp`,
+`tests/host/test_nfs_vfs_io_lg.cpp`.
 
 ## File Handles
 
@@ -132,8 +184,13 @@ Win32 handle semantics in `file_route.cpp` (deep pass, 2026-12-13):
   live EOF refuse.** Sequential cursor writes after `SetFilePointerEx`
   past EOF zero-extend safely: NTFS lets `NtfsWriteFile` extend and
   zero-fill under the driver lock (no pre-truncate to the cursor from a
-  stale size); FAT32 re-reads the live size and zero-extends under one
-  hold of the volume lock. Positional writes (`SYS_FILE_WRITE_AT` /
+  stale size) and report the size it found there (`out_size_before`),
+  which decides the page-cache zero note for the old tail; FAT32 re-reads
+  the live size and zero-extends under one hold of the volume lock
+  (`Fat32WriteAtSlot` reports `size_before` the same way). `// GAP:` the
+  note runs after the backend lock drops, so a grow through another handle
+  landing in that window can be zeroed in the page cache (never on disk)
+  until the page cache gains a grow-only size note. Positional writes (`SYS_FILE_WRITE_AT` /
   `WriteAtForProcess`) whose start exceeds the live EOF are refused
   (no zero-filled holes; pinned by
   `tools/test/test-positional-file-io-contract.py`).
@@ -153,7 +210,9 @@ Win32 handle semantics in `file_route.cpp` (deep pass, 2026-12-13):
   `[fs/route-selftest] fat32 handle semantics` (four handles on
   `/disk/0/HELLO.TXT`; runs under emulation too, skipped only with
   `no-disk-write=1`), `[fs/route-duetfs-selftest]` (`SetEndOfFile` on
-  `/duetfs`), `[fs/route-ramvol-selftest]` and `[fs/route-ntfs-selftest]`.
+  `/duetfs`), `[fs/route-setmode-selftest]` (`SYS_FILE_SET_MODE` on a
+  `/duetfs` file: Ok + readback, a read-only mapping Denied),
+  `[fs/route-ramvol-selftest]` and `[fs/route-ntfs-selftest]`.
 
 ## Capability Surface
 

@@ -243,6 +243,13 @@ inline BootIommuMode BootIommuPolicy()
     return detail::g_boot_safety_policy.iommu_mode;
 }
 
+/// True iff IOMMU enable must be skipped for `cmdline`: the resolved policy
+/// (last `iommu=` token wins, `hw-safe=1` default) is Off.
+inline bool BootIommuEnableSkipped(const char* cmdline)
+{
+    return BootSafetyPolicyParse(cmdline).iommu_mode == BootIommuMode::Off;
+}
+
 /// True iff `iommu=intremap` was explicitly requested on the boot command line.
 inline bool BootIommuIntremapRequested()
 {

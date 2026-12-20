@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -83,10 +84,12 @@ def _parse_args(arg_blob: str) -> dict[str, str]:
 #   - a real implementation (e.g. `kOffExitProcess` calls into the
 #     kernel's process-exit path),
 #   - a generic noop (e.g. `kOffReturnZero`, `kOffCritSecNop`),
-#   - an explicit STUB tagged in the offset name (`*Stub`) or the
-#     last-resort catch-all (`kOffMissLogger`).
+#   - an explicit STUB tagged in the offset name (`*Stub`, or
+#     `*NotImpl*` for STATUS_NOT_IMPLEMENTED) or the last-resort
+#     catch-all (`kOffMissLogger`).
 # The classification below is the heuristic the wiki uses: anything
-# not on the explicit STUB list is treated as REAL even when the
+# not on the explicit STUB list (or named *NotImpl*, see _offset_status)
+# is treated as REAL even when the
 # implementation is "return a constant" — that constant IS the
 # documented behaviour for those calls.
 _NOOP_OFFSETS = {
@@ -127,20 +130,65 @@ def _load_thunks(repo_root: Path) -> list[tuple[str, str, str]]:
     return out
 
 
-def _classify_offset(off: str) -> str:
-    """REAL / STUB / NOOP — see _NOOP_OFFSETS / _EXPLICIT_STUB_OFFSETS."""
-    if off in _EXPLICIT_STUB_OFFSETS or off.endswith("Stub"):
+def _offset_status(off: str) -> str:
+    """Classify a thunk offset: STUB / NOOP / REAL.
+
+    STUB: the last-resort miss logger, any offset named `*Stub`, and any
+    offset that returns STATUS_NOT_IMPLEMENTED (`*NotImpl*`) -- the caller
+    sees a failure code, not the documented behaviour.
+    """
+    if off in _EXPLICIT_STUB_OFFSETS or off.endswith("Stub") or "NotImpl" in off:
         return "STUB"
     if off in _NOOP_OFFSETS:
         return "NOOP"
     return "REAL"
 
 
+# A dllexport definition or prototype: the attribute, then the return type /
+# calling convention (no parens, braces or semicolons), then the exported
+# identifier immediately followed by its parameter list.
+_DLLEXPORT_FN_RE = re.compile(r"__declspec\(dllexport\)[^;{()]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_DLL_EXPORTS_CACHE: dict[tuple[str, str], frozenset[str]] = {}
+
+
+def _dll_source_exports(repo_root: Path, dll: str) -> frozenset[str]:
+    """Names a freestanding userland DLL exports via __declspec(dllexport)."""
+    stem = dll.lower().removesuffix(".dll")
+    key = (str(repo_root), stem)
+    cached = _DLL_EXPORTS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    names: set[str] = set()
+    lib = repo_root / "userland" / "libs" / stem
+    if lib.is_dir():
+        for src in sorted(lib.glob("*.c")):
+            names.update(_DLLEXPORT_FN_RE.findall(src.read_text(encoding="utf-8", errors="replace")))
+    result = frozenset(names)
+    _DLL_EXPORTS_CACHE[key] = result
+    return result
+
+
+def _classify_row(dll: str, fn: str, off: str, repo_root: Path) -> tuple[str, str]:
+    """(status, routed_to) for one thunks_table.inc row.
+
+    A dllexport proves the name is present in the userland DLL, not that it
+    is correct, so such a row gets the neutral status `DLL`; the per-DLL
+    drilldown prose owns the REAL/STUB verdict. The kOff* offset is shown as
+    the fallback the thunks page provides. A row routed to a STUB offset
+    that the DLL does not export stays STUB.
+    """
+    status = _offset_status(off)
+    if status == "STUB" and fn in _dll_source_exports(repo_root, dll):
+        stem = dll.lower().removesuffix(".dll")
+        return "DLL", f"`{stem}.dll` export present (thunk fallback `{off}`)"
+    return status, f"`{off}`"
+
+
 def gen_thunks_by_dll(args: dict[str, str], repo_root: Path) -> str:
     """Render a markdown table of all thunks_table.inc rows for one DLL.
 
     Required arg: `DLL=<filename>` (case-insensitive). The output
-    table has one row per import: method, status (REAL / STUB /
+    table has one row per import: method, status (REAL / DLL / STUB /
     NOOP), routed offset. Methods are sorted alphabetically so the
     output stays stable across re-orderings of thunks_table.inc.
     """
@@ -148,7 +196,7 @@ def gen_thunks_by_dll(args: dict[str, str], repo_root: Path) -> str:
     if dll is None:
         return f"{_BANNER}\n\n_(error: thunks-by-dll requires `DLL=<name>`)_"
     rows = [
-        (fn, _classify_offset(off), off)
+        (fn, *_classify_row(rdll, fn, off, repo_root))
         for (rdll, fn, off) in _load_thunks(repo_root)
         if rdll.lower() == dll.lower()
     ]
@@ -159,18 +207,18 @@ def gen_thunks_by_dll(args: dict[str, str], repo_root: Path) -> str:
         )
     rows.sort(key=lambda r: r[0].lower())
     counts = defaultdict(int)
-    for _, status, _o in rows:
+    for _, status, _routed in rows:
         counts[status] += 1
     out: list[str] = [_BANNER, ""]
-    summary_parts = [f"{counts[k]} {k}" for k in ("REAL", "STUB", "NOOP") if counts[k]]
+    summary_parts = [f"{counts[k]} {k}" for k in ("REAL", "DLL", "STUB", "NOOP") if counts[k]]
     out.append(
         f"**`{dll}`** — {len(rows)} imports thunked: " + ", ".join(summary_parts) + "."
     )
     out.append("")
     out.append("| Method | Status | Routed to |")
     out.append("|--------|--------|-----------|")
-    for fn, status, off in rows:
-        out.append(f"| `{fn}` | {status} | `{off}` |")
+    for fn, status, routed in rows:
+        out.append(f"| `{fn}` | {status} | {routed} |")
     return "\n".join(out)
 
 
@@ -284,7 +332,69 @@ def gen_shell_commands(args: dict[str, str], repo_root: Path) -> str:
     return "\n".join(out)
 
 
+# ------------------------------------------------------------ STUB/GAP markers
+
+_MARKER_LINE_RE = re.compile(r"// (STUB|GAP):")
+_DEFAULT_MARKER_ROOTS = "userland/libs/,kernel/subsystems/win32/"
+
+
+def _iter_marker_hits(repo_root: Path, roots: list[str]):
+    """Yield (relpath, kind) per line matched by the documented git grep."""
+    try:
+        out = subprocess.run(
+            ["git", "grep", "-nE", "// (STUB|GAP):", "--", *roots],
+            cwd=repo_root,
+            capture_output=True,
+        )
+    except OSError as exc:
+        raise SystemExit(f"stub-gap-markers: cannot run git: {exc}")
+    if out.returncode not in (0, 1):
+        raise SystemExit("stub-gap-markers: git grep failed: " + out.stderr.decode("utf-8", errors="replace"))
+    for raw in out.stdout.decode("utf-8", errors="replace").split("\n"):
+        if not raw:
+            continue
+        rel, _, rest = raw.partition(":")
+        m = _MARKER_LINE_RE.search(rest)
+        if m:
+            yield rel.replace("\\", "/"), m.group(1)
+
+
+def gen_stub_gap_markers(args: dict[str, str], repo_root: Path) -> str:
+    """Body of AUTO:stub-gap-markers -- the live STUB/GAP inventory.
+
+    Userland markers group per DLL directory (userland/libs/<dll>); kernel
+    markers group per file, the useful audit unit there.
+    """
+    roots = [r for r in args.get("paths", _DEFAULT_MARKER_ROOTS).split(",") if r]
+    per_area: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    stub = 0
+    gap = 0
+    for rel, kind in _iter_marker_hits(repo_root, roots):
+        parts = rel.split("/")
+        area = "/".join(parts[: 3 if parts[0] == "userland" else 4])
+        if kind == "STUB":
+            per_area[area][0] += 1
+            stub += 1
+        else:
+            per_area[area][1] += 1
+            gap += 1
+    lines = [
+        _BANNER,
+        "",
+        f"**{stub + gap}** markers ({stub} `STUB`, {gap} `GAP`) under "
+        + ", ".join(f"`{r}`" for r in roots)
+        + ".",
+    ]
+    if per_area:
+        lines += ["", "| Area | STUB | GAP |", "|---|---:|---:|"]
+        for area in sorted(per_area):
+            st, gp = per_area[area]
+            lines.append(f"| `{area}` | {st} | {gp} |")
+    return "\n".join(lines)
+
+
 _GENERATORS = {
+    "stub-gap-markers": gen_stub_gap_markers,
     "thunks-by-dll": gen_thunks_by_dll,
     "journal-detectors": gen_journal_detectors,
     "shell-commands": gen_shell_commands,

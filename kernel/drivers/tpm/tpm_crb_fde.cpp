@@ -4,6 +4,7 @@
 #include "crypto/hmac.h"
 #include "crypto/wipe.h"
 #include "debug/probes.h"
+#include "util/wrap_arith.h"
 
 namespace duetos::drivers::tpm::crb
 {
@@ -80,7 +81,7 @@ void GfMul(u8 z_out[16], const u8 x_in[16], const u8 y_in[16])
         for (u32 bit_idx = 0u; bit_idx < 8u; ++bit_idx)
         {
             const u8 y_bit = static_cast<u8>((y_in[byte_idx] >> (7u - bit_idx)) & 1u);
-            const u8 y_mask = crypto::ConstTimeBarrierU8(static_cast<u8>(0u - y_bit));
+            const u8 y_mask = crypto::ConstTimeBarrierU8(util::MaskFromBit8(y_bit));
             for (u32 i = 0u; i < 16u; ++i)
             {
                 z_out[i] = static_cast<u8>(z_out[i] ^ static_cast<u8>(v_reg[i] & y_mask));
@@ -91,7 +92,7 @@ void GfMul(u8 z_out[16], const u8 x_in[16], const u8 y_in[16])
                 v_reg[i] = static_cast<u8>((v_reg[i] >> 1u) | static_cast<u8>((v_reg[i - 1u] & 1u) << 7u));
             }
             v_reg[0] = static_cast<u8>(v_reg[0] >> 1u);
-            const u8 r_mask = crypto::ConstTimeBarrierU8(static_cast<u8>(0u - v_lsb));
+            const u8 r_mask = crypto::ConstTimeBarrierU8(util::MaskFromBit8(v_lsb));
             v_reg[0] = static_cast<u8>(v_reg[0] ^ static_cast<u8>(0xE1u & r_mask));
         }
     }

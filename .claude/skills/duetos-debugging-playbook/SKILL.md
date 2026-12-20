@@ -14,8 +14,7 @@ index**; the chronological record of past incidents lives in
 `duetos-kernel-conventions`.
 
 **Shell context:** every `tools/...` command below is a bash script — run it
-inside WSL (builds/logs live in the WSL scratch tree; see
-`duetos-build-and-env`).
+on a Linux build host (see `duetos-build-and-env`).
 
 **Scope note (2026-08-13):** this worktree's branch was cut 2026-08-01. Several
 fixes and one tool cited below landed on `origin/main` on 2026-08-03
@@ -190,13 +189,13 @@ rules:
 
 ## False-signal traps — before you believe a pass OR a fail
 
-- **`wsl.exe -- bash -lc '...'` fabricates exit codes** — use
-  `wsl.exe -e bash -lc '...'` or a sentinel branch. Full write-up:
-  `duetos-build-and-env` "Trap zero".
-- **`ctest-boot-smoke.sh` without its binary-dir argument exits 2** with a
-  one-line usage message that scrolls past like a pass — exit 2 is
-  environment skip **or** usage error; always check which. Full exit
-  contract: `duetos-boot-smoke-and-qemu`.
+- **Exit codes that cross a wrapper shell can be fabricated** (the WSL launcher is the known
+  offender) - branch on a sentinel. Full write-up:
+  `duetos-build-and-env` "Legacy: WSL hosts".
+- **`ctest-boot-smoke.sh` without its binary-dir argument exits 1** with a
+  one-line usage message (a FAIL, not a skip). Exit 2 is an environment
+  skip only; always check the numeric rc. Full exit contract:
+  `duetos-boot-smoke-and-qemu`.
 - **SKIP != PASS.** Exit 2 / "SKIP" lines mean the check did not run. The
   absence of a FAIL line is not proof of pass — it can be proof the
   self-test was never called; verify the hook exists.

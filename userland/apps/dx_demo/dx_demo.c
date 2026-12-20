@@ -23,7 +23,7 @@
  * Plus probes for DXGI / D2D1 / DWrite / DInput / XInput.
  */
 
-#include <windows.h>
+#include "smoke_common.h"
 
 extern long D3D11CreateDeviceAndSwapChain(void* adapter, INT driver_type, void* sw, UINT flags, const void* fls,
                                           UINT nfls, UINT sdk, const void* desc, void** swap, void** dev,
@@ -48,14 +48,6 @@ typedef int (*PFN_D3D9PeekBackBuffer)(void*, void**, UINT*, UINT*);
 
 static HANDLE g_stdout;
 
-static void Out(const char* s)
-{
-    DWORD n = 0, len = 0;
-    while (s[len])
-        ++len;
-    WriteConsoleA(g_stdout, s, len, &n, 0);
-}
-
 static void OutHex32(DWORD v)
 {
     char buf[11] = "0x";
@@ -63,7 +55,7 @@ static void OutHex32(DWORD v)
     for (int i = 0; i < 8; ++i)
         buf[2 + i] = d[(v >> ((7 - i) * 4)) & 0xF];
     buf[10] = 0;
-    Out(buf);
+    SmokeOut(buf);
 }
 
 static void OutDec(unsigned v)
@@ -72,7 +64,7 @@ static void OutDec(unsigned v)
     int n = 0;
     if (v == 0)
     {
-        Out("0");
+        SmokeOut("0");
         return;
     }
     char tmp[12];
@@ -84,7 +76,7 @@ static void OutDec(unsigned v)
     for (int i = 0; i < n; ++i)
         buf[i] = tmp[n - 1 - i];
     buf[n] = 0;
-    Out(buf);
+    SmokeOut(buf);
 }
 
 /* ---------------------------------------------------------------- *
@@ -344,9 +336,9 @@ static char pixel_to_ascii(DWORD bgra)
 
 static void dump_pixels_ascii(const char* tag, const DWORD* pixels, UINT width, UINT height)
 {
-    Out("[dx_demo] ");
-    Out(tag);
-    Out(" ASCII render:\r\n");
+    SmokeOut("[dx_demo] ");
+    SmokeOut(tag);
+    SmokeOut(" ASCII render:\r\n");
     /* Reduce to 32x16 for a wider-than-tall printout (terminal chars
      * are ~2x taller than they are wide; sample every 2nd column +
      * every 4th row for a 64x64 buffer). */
@@ -365,8 +357,8 @@ static void dump_pixels_ascii(const char* tag, const DWORD* pixels, UINT width, 
         line[n++] = '\r';
         line[n++] = '\n';
         line[n] = 0;
-        Out("[dx_demo]   ");
-        Out(line);
+        SmokeOut("[dx_demo]   ");
+        SmokeOut(line);
     }
 }
 
@@ -401,23 +393,23 @@ static int verify_cube_render(const char* tag, const DWORD* pixels, UINT width, 
         dump_pixels_ascii(tag, pixels, width, height);
         dumped_once = 1;
     }
-    Out("[dx_demo] ");
-    Out(tag);
-    Out(" pixel-count: red=");
+    SmokeOut("[dx_demo] ");
+    SmokeOut(tag);
+    SmokeOut(" pixel-count: red=");
     OutDec((unsigned)rf);
-    Out(" green=");
+    SmokeOut(" green=");
     OutDec((unsigned)rb);
-    Out(" blue=");
+    SmokeOut(" blue=");
     OutDec((unsigned)rl);
-    Out(" yellow=");
+    SmokeOut(" yellow=");
     OutDec((unsigned)rr);
-    Out(" cyan=");
+    SmokeOut(" cyan=");
     OutDec((unsigned)rt);
-    Out(" magenta=");
+    SmokeOut(" magenta=");
     OutDec((unsigned)rbm);
-    Out(" → faces=");
+    SmokeOut(" → faces=");
     OutDec((unsigned)faces_visible);
-    Out("\r\n");
+    SmokeOut("\r\n");
     return faces_visible;
 }
 
@@ -429,12 +421,12 @@ static const GUID kIidIDXGIFactory = {0x7b7166ec, 0x21c7, 0x44ae, {0xb2, 0x1a, 0
 
 static int test_dxgi(void)
 {
-    Out("[dx_demo] --- DXGI ---\r\n");
+    SmokeOut("[dx_demo] --- DXGI ---\r\n");
     void* factory = NULL;
     long hr = CreateDXGIFactory(&kIidIDXGIFactory, &factory);
     if (hr != 0 || !factory)
     {
-        Out("[dx_demo] dxgi: CreateDXGIFactory FAIL\r\n");
+        SmokeFail("[dx_demo] dxgi: CreateDXGIFactory FAIL\r\n");
         return 0;
     }
     void** fac_vt = *(void***)factory;
@@ -444,7 +436,7 @@ static int test_dxgi(void)
     hr = ((PFN_Enum)fac_vt[7])(factory, 0, &adapter);
     if (hr != 0 || !adapter)
     {
-        Out("[dx_demo] dxgi: EnumAdapters FAIL\r\n");
+        SmokeFail("[dx_demo] dxgi: EnumAdapters FAIL\r\n");
         return 0;
     }
     void** ad_vt = *(void***)adapter;
@@ -454,11 +446,11 @@ static int test_dxgi(void)
     hr = ((PFN_GetDesc)ad_vt[8])(adapter, desc);
     if (hr == 0)
     {
-        Out("[dx_demo] dxgi: VendorId=");
+        SmokeOut("[dx_demo] dxgi: VendorId=");
         OutHex32(*(UINT*)(desc + 256));
-        Out(" DeviceId=");
+        SmokeOut(" DeviceId=");
         OutHex32(*(UINT*)(desc + 260));
-        Out("\r\n");
+        SmokeOut("\r\n");
     }
     /* slot 7 = EnumOutputs */
     void* output = NULL;
@@ -470,16 +462,16 @@ static int test_dxgi(void)
         UINT mode_count = 0;
         typedef long (*PFN_ModeList)(void*, UINT, UINT, UINT*, void*);
         ((PFN_ModeList)out_vt[8])(output, 87, 0, &mode_count, NULL);
-        Out("[dx_demo] dxgi: GetDisplayModeList count=");
+        SmokeOut("[dx_demo] dxgi: GetDisplayModeList count=");
         OutDec(mode_count);
-        Out("\r\n");
+        SmokeOut("\r\n");
         typedef ULONG (*PFN_Rel)(void*);
         ((PFN_Rel)out_vt[2])(output);
     }
     typedef ULONG (*PFN_Rel)(void*);
     ((PFN_Rel)ad_vt[2])(adapter);
     ((PFN_Rel)fac_vt[2])(factory);
-    Out("[dx_demo] dxgi: PASS\r\n");
+    SmokeOut("[dx_demo] dxgi: returned\r\n");
     return 1;
 }
 
@@ -509,7 +501,7 @@ typedef struct
 
 static int test_d3d11_cube(void)
 {
-    Out("[dx_demo] --- D3D11 3D cube ---\r\n");
+    SmokeOut("[dx_demo] --- D3D11 3D cube ---\r\n");
 
     ScDesc11 desc = {0};
     BYTE* pdesc = (BYTE*)&desc;
@@ -531,7 +523,7 @@ static int test_d3d11_cube(void)
     long hr = D3D11CreateDeviceAndSwapChain(NULL, 0, NULL, 0, NULL, 0, 0, &desc, &sc, &dev, &got_fl, &ctx);
     if (hr != 0 || !sc || !dev || !ctx)
     {
-        Out("[dx_demo] d3d11: CreateDeviceAndSwapChain FAIL\r\n");
+        SmokeFail("[dx_demo] d3d11: CreateDeviceAndSwapChain FAIL\r\n");
         return 0;
     }
     void** sc_vt = *(void***)sc;
@@ -665,22 +657,22 @@ static int test_d3d11_cube(void)
         BYTE m2[24] = {0};
         long mhr = ((PFN_Map)ctx_vt[14])(ctx, vb, 0, 5, 0, m2);
         UINT pt = peek_map(vb);
-        Out("[dx_demo] d3d11: Map(VB, NO_OVERWRITE) -> hr=");
+        SmokeOut("[dx_demo] d3d11: Map(VB, NO_OVERWRITE) -> hr=");
         OutHex32((DWORD)mhr);
-        Out(" peek=");
+        SmokeOut(" peek=");
         OutDec(pt);
-        Out((mhr == 0 && pt == 5) ? " PASS\r\n" : " FAIL\r\n");
+        SmokeExpect((mhr == 0 && pt == 5), " PASS\r\n", " FAIL\r\n");
         ((PFN_Unmap)ctx_vt[15])(ctx, vb, 0);
         UINT pt_unmapped = peek_map(vb);
-        Out("[dx_demo] d3d11: peek after Unmap = ");
+        SmokeOut("[dx_demo] d3d11: peek after Unmap = ");
         OutDec(pt_unmapped);
-        Out(pt_unmapped == 0 ? " PASS\r\n" : " FAIL\r\n");
+        SmokeExpect(pt_unmapped == 0, " PASS\r\n", " FAIL\r\n");
 
         BYTE m3[24] = {0};
         long thr = ((PFN_Map)ctx_vt[14])(ctx, tex, 0, 5, 0, m3);
-        Out("[dx_demo] d3d11: Map(TEX, NO_OVERWRITE) -> hr=");
+        SmokeOut("[dx_demo] d3d11: Map(TEX, NO_OVERWRITE) -> hr=");
         OutHex32((DWORD)thr);
-        Out(thr != 0 ? " PASS (rejected)\r\n" : " FAIL (should reject)\r\n");
+        SmokeExpect(thr != 0, " PASS (rejected)\r\n", " FAIL (should reject)\r\n");
     }
 
     /* Cleanup */
@@ -696,12 +688,12 @@ static int test_d3d11_cube(void)
 
     if (faces >= 1)
     {
-        Out("[dx_demo] d3d11: cube rasterized, ");
+        SmokeOut("[dx_demo] d3d11: cube rasterized, ");
         OutDec((unsigned)faces);
-        Out(" face(s) visible — PASS\r\n");
+        SmokeOut(" face(s) visible — PASS\r\n");
         return 1;
     }
-    Out("[dx_demo] d3d11: NO FACES rasterized — FAIL\r\n");
+    SmokeFail("[dx_demo] d3d11: NO FACES rasterized — FAIL\r\n");
     return 0;
 }
 
@@ -730,11 +722,11 @@ typedef struct
 
 static int test_d3d9_cube(void)
 {
-    Out("[dx_demo] --- D3D9 3D cube (FF transform) ---\r\n");
+    SmokeOut("[dx_demo] --- D3D9 3D cube (FF transform) ---\r\n");
     void* d3d = Direct3DCreate9(32);
     if (!d3d)
     {
-        Out("[dx_demo] d3d9: Direct3DCreate9 FAIL\r\n");
+        SmokeFail("[dx_demo] d3d9: Direct3DCreate9 FAIL\r\n");
         return 0;
     }
     void** d3d_vt = *(void***)d3d;
@@ -749,7 +741,7 @@ static int test_d3d9_cube(void)
     long hr = ((PFN_CD)d3d_vt[16])(d3d, 0, 1, NULL, 0x40, &pp, &dev);
     if (hr != 0 || !dev)
     {
-        Out("[dx_demo] d3d9: CreateDevice FAIL\r\n");
+        SmokeFail("[dx_demo] d3d9: CreateDevice FAIL\r\n");
         typedef ULONG (*PFN_Rel)(void*);
         ((PFN_Rel)d3d_vt[2])(d3d);
         return 0;
@@ -831,19 +823,19 @@ static int test_d3d9_cube(void)
     if (peek && peek(dev, &d9_pixels, &d9_w, &d9_h))
         d9_faces = verify_cube_render("d3d9", (const DWORD*)d9_pixels, d9_w, d9_h);
     else
-        Out("[dx_demo] d3d9: PeekBackBuffer unavailable\r\n");
+        SmokeOut("[dx_demo] d3d9: PeekBackBuffer unavailable\r\n");
 
     typedef ULONG (*PFN_Rel)(void*);
     ((PFN_Rel)dev_vt[2])(dev);
     ((PFN_Rel)d3d_vt[2])(d3d);
     if (d9_faces >= 1)
     {
-        Out("[dx_demo] d3d9: FF transform cube rasterized, ");
+        SmokeOut("[dx_demo] d3d9: FF transform cube rasterized, ");
         OutDec((unsigned)d9_faces);
-        Out(" face(s) visible — PASS\r\n");
+        SmokeOut(" face(s) visible — PASS\r\n");
         return 1;
     }
-    Out("[dx_demo] d3d9: NO FACES rasterized — FAIL\r\n");
+    SmokeFail("[dx_demo] d3d9: NO FACES rasterized — FAIL\r\n");
     return 0;
 }
 
@@ -865,24 +857,48 @@ typedef struct
 {
     UINT Type, CPUPageProperty, MemoryPoolPreference, CreationNodeMask, VisibleNodeMask;
 } D12HProps;
+/* D3D12_RESOURCE_DESC per d3d12.h on x64 (56 bytes): Dimension@0 (4-byte enum
+ * then pad), Alignment@8 (UINT64), Width@16 (UINT64), Height@24,
+ * DepthOrArraySize@28, MipLevels@30, Format@32, SampleDesc@36, Layout@44,
+ * Flags@48. Alignment must be 64-bit: with a 32-bit Alignment the DLL read
+ * Height|Depth|Mip as the 64-bit Width and rejected the resource. */
 typedef struct
 {
-    UINT Dimension, Alignment;
+    UINT Dimension;
+    UINT64 Alignment;
     UINT64 Width;
     UINT Height;
     WORD DepthOrArraySize, MipLevels;
     UINT Format;
-    UINT _rest[10];
+    UINT SampleCount, SampleQuality, Layout, Flags;
 } D12RDesc;
+_Static_assert(sizeof(D12RDesc) == 56, "D3D12_RESOURCE_DESC size");
+_Static_assert(__builtin_offsetof(D12RDesc, Width) == 16, "D3D12_RESOURCE_DESC::Width");
+_Static_assert(__builtin_offsetof(D12RDesc, Format) == 32, "D3D12_RESOURCE_DESC::Format");
+
+/* One D3D12 creation call: a negative HRESULT or a NULL object is a counted
+ * FAIL that names the call. The caller must stop, because every later step
+ * dereferences the object's vtable. */
+static int D12Created(const char* what, long hr, const void* obj)
+{
+    if (hr >= 0 && obj != NULL)
+        return 1;
+    SmokeOut("[dx_demo] d3d12: ");
+    SmokeOut(what);
+    SmokeOut(" hr=");
+    OutHex32((DWORD)hr);
+    SmokeFail(" FAIL\r\n");
+    return 0;
+}
 
 static int test_d3d12_cube(void)
 {
-    Out("[dx_demo] --- D3D12 3D cube ---\r\n");
+    SmokeOut("[dx_demo] --- D3D12 3D cube ---\r\n");
     void* dev = NULL;
     long hr = D3D12CreateDevice(NULL, 0xb000, &kIidD12Device, &dev);
     if (hr != 0 || !dev)
     {
-        Out("[dx_demo] d3d12: CreateDevice FAIL\r\n");
+        SmokeFail("[dx_demo] d3d12: CreateDevice FAIL\r\n");
         return 0;
     }
     void** dev_vt = *(void***)dev;
@@ -891,26 +907,34 @@ static int test_d3d12_cube(void)
     D12QDesc qd = {0, 0, 0, 0};
     void* queue = NULL;
     typedef long (*PFN_CQ)(void*, const void*, const GUID*, void**);
-    ((PFN_CQ)dev_vt[8])(dev, &qd, NULL, &queue);
+    hr = ((PFN_CQ)dev_vt[8])(dev, &qd, NULL, &queue);
+    if (!D12Created("CreateCommandQueue", hr, queue))
+        return 0;
     void* alloc = NULL;
     typedef long (*PFN_CA)(void*, UINT, const GUID*, void**);
-    ((PFN_CA)dev_vt[9])(dev, 0, NULL, &alloc);
+    hr = ((PFN_CA)dev_vt[9])(dev, 0, NULL, &alloc);
+    if (!D12Created("CreateCommandAllocator", hr, alloc))
+        return 0;
     void* list = NULL;
     typedef long (*PFN_CL)(void*, UINT, UINT, void*, void*, const GUID*, void**);
-    ((PFN_CL)dev_vt[12])(dev, 0, 0, alloc, NULL, NULL, &list);
+    hr = ((PFN_CL)dev_vt[12])(dev, 0, 0, alloc, NULL, NULL, &list);
+    if (!D12Created("CreateCommandList", hr, list))
+        return 0;
 
     /* RTV heap + back-buffer texture + RTV */
     D12HDesc hd = {2, 1, 0, 0};
     void* heap = NULL;
     typedef long (*PFN_CH)(void*, const void*, const GUID*, void**);
-    ((PFN_CH)dev_vt[14])(dev, &hd, NULL, &heap);
+    hr = ((PFN_CH)dev_vt[14])(dev, &hd, NULL, &heap);
+    if (!D12Created("CreateDescriptorHeap", hr, heap))
+        return 0;
     void** heap_vt = *(void***)heap;
     typedef SIZE_T (*PFN_GetCPU)(void*);
     SIZE_T cpu_h = ((PFN_GetCPU)heap_vt[9])(heap);
 
     D12HProps hp = {1, 0, 0, 0, 0};
     D12RDesc rd = {0};
-    rd.Dimension = 4; /* TEXTURE2D */
+    rd.Dimension = 3; /* D3D12_RESOURCE_DIMENSION_TEXTURE2D */
     rd.Width = BB_W;
     rd.Height = BB_H;
     rd.DepthOrArraySize = 1;
@@ -918,7 +942,9 @@ static int test_d3d12_cube(void)
     rd.Format = 87;
     void* rt = NULL;
     typedef long (*PFN_CR)(void*, const void*, UINT, const void*, UINT, const void*, const GUID*, void**);
-    ((PFN_CR)dev_vt[27])(dev, &hp, 0, &rd, 4, NULL, NULL, &rt);
+    hr = ((PFN_CR)dev_vt[27])(dev, &hp, 0, &rd, 4, NULL, NULL, &rt);
+    if (!D12Created("CreateCommittedResource", hr, rt))
+        return 0;
 
     typedef void (*PFN_CRTV)(void*, void*, const void*, SIZE_T);
     ((PFN_CRTV)dev_vt[20])(dev, rt, NULL, cpu_h);
@@ -949,7 +975,9 @@ static int test_d3d12_cube(void)
     bdesc.DepthOrArraySize = 1;
     bdesc.MipLevels = 1;
     void* vb = NULL;
-    ((PFN_CR)dev_vt[27])(dev, &hp, 0, &bdesc, 0, NULL, NULL, &vb);
+    hr = ((PFN_CR)dev_vt[27])(dev, &hp, 0, &bdesc, 0, NULL, NULL, &vb);
+    if (!D12Created("CreateCommittedResource", hr, vb))
+        return 0;
     void** vb_vt = *(void***)vb;
     typedef long (*PFN_Map)(void*, UINT, const void*, void**);
     void* vb_data = NULL;
@@ -973,7 +1001,9 @@ static int test_d3d12_cube(void)
     ibdesc.DepthOrArraySize = 1;
     ibdesc.MipLevels = 1;
     void* ib = NULL;
-    ((PFN_CR)dev_vt[27])(dev, &hp, 0, &ibdesc, 0, NULL, NULL, &ib);
+    hr = ((PFN_CR)dev_vt[27])(dev, &hp, 0, &ibdesc, 0, NULL, NULL, &ib);
+    if (!D12Created("CreateCommittedResource", hr, ib))
+        return 0;
     void** ib_vt = *(void***)ib;
     void* ib_data = NULL;
     ((PFN_Map)ib_vt[8])(ib, 0, NULL, &ib_data);
@@ -1002,7 +1032,9 @@ static int test_d3d12_cube(void)
     *(UINT*)(psodesc + 368) = 3; /* TRIANGLE */
     void* pso = NULL;
     typedef long (*PFN_GPSO)(void*, const void*, const GUID*, void**);
-    ((PFN_GPSO)dev_vt[10])(dev, psodesc, NULL, &pso);
+    hr = ((PFN_GPSO)dev_vt[10])(dev, psodesc, NULL, &pso);
+    if (!D12Created("CreateGraphicsPipelineState", hr, pso))
+        return 0;
 
     /* Record */
     void** list_vt = *(void***)list;
@@ -1054,9 +1086,9 @@ static int test_d3d12_cube(void)
     if (peek_state)
     {
         UINT s = peek_state(rt);
-        Out("[dx_demo] d3d12: ResourceBarrier RT->PRESENT, peek state=");
+        SmokeOut("[dx_demo] d3d12: ResourceBarrier RT->PRESENT, peek state=");
         OutHex32(s);
-        Out(s == 0 ? " PASS\r\n" : " FAIL\r\n");
+        SmokeExpect(s == 0, " PASS\r\n", " FAIL\r\n");
     }
 
     /* StateBefore validation probe: after the legitimate transition
@@ -1067,9 +1099,9 @@ static int test_d3d12_cube(void)
     if (peek_mismatch)
     {
         UINT clean = peek_mismatch(list);
-        Out("[dx_demo] d3d12: ResourceBarrier mismatch count after clean transition=");
+        SmokeOut("[dx_demo] d3d12: ResourceBarrier mismatch count after clean transition=");
         OutDec((unsigned)clean);
-        Out(clean == 0 ? " PASS\r\n" : " FAIL\r\n");
+        SmokeExpect(clean == 0, " PASS\r\n", " FAIL\r\n");
 
         BYTE bad[40] = {0};
         *(UINT*)(bad + 0) = 0; /* TRANSITION */
@@ -1080,9 +1112,9 @@ static int test_d3d12_cube(void)
         *(UINT*)(bad + 24) = 4;           /* StateAfter  = RENDER_TARGET */
         ((PFN_Barrier)list_vt[26])(list, 1, bad);
         UINT dirty = peek_mismatch(list);
-        Out("[dx_demo] d3d12: ResourceBarrier mismatch count after deliberate mismatch=");
+        SmokeOut("[dx_demo] d3d12: ResourceBarrier mismatch count after deliberate mismatch=");
         OutDec((unsigned)dirty);
-        Out(dirty == 1 ? " PASS\r\n" : " FAIL\r\n");
+        SmokeExpect(dirty == 1, " PASS\r\n", " FAIL\r\n");
     }
 
     typedef long (*PFN_Close)(void*);
@@ -1115,12 +1147,12 @@ static int test_d3d12_cube(void)
 
     if (faces >= 1)
     {
-        Out("[dx_demo] d3d12: cube rasterized, ");
+        SmokeOut("[dx_demo] d3d12: cube rasterized, ");
         OutDec((unsigned)faces);
-        Out(" face(s) visible — PASS\r\n");
+        SmokeOut(" face(s) visible — PASS\r\n");
         return 1;
     }
-    Out("[dx_demo] d3d12: NO FACES rasterized — FAIL\r\n");
+    SmokeFail("[dx_demo] d3d12: NO FACES rasterized — FAIL\r\n");
     return 0;
 }
 
@@ -1134,12 +1166,12 @@ static const GUID kIidIDirectInput8W = {0xbf798031, 0x483a, 0x4da2, {0xaa, 0x99,
 
 static int test_misc(void)
 {
-    Out("[dx_demo] --- D2D1 / DWrite / DInput8 / XInput ---\r\n");
+    SmokeOut("[dx_demo] --- D2D1 / DWrite / DInput8 / XInput ---\r\n");
     void* d2d = NULL;
     long hr = D2D1CreateFactory(0, &kIidID2D1Factory, NULL, &d2d);
     if (hr == 0 && d2d)
     {
-        Out("[dx_demo] d2d1: factory OK\r\n");
+        SmokeOut("[dx_demo] d2d1: factory OK\r\n");
         typedef ULONG (*PFN_Rel)(void*);
         ((PFN_Rel)((void**)(*(void***)d2d))[2])(d2d);
     }
@@ -1147,7 +1179,7 @@ static int test_misc(void)
     hr = DWriteCreateFactory(0, &kIidIDWriteFactory, &dw);
     if (hr == 0 && dw)
     {
-        Out("[dx_demo] dwrite: factory OK\r\n");
+        SmokeOut("[dx_demo] dwrite: factory OK\r\n");
         typedef ULONG (*PFN_Rel)(void*);
         ((PFN_Rel)((void**)(*(void***)dw))[2])(dw);
     }
@@ -1155,15 +1187,15 @@ static int test_misc(void)
     hr = DirectInput8Create(NULL, 0x0800, &kIidIDirectInput8W, &di, NULL);
     if (hr == 0 && di)
     {
-        Out("[dx_demo] dinput8: factory OK\r\n");
+        SmokeOut("[dx_demo] dinput8: factory OK\r\n");
         typedef ULONG (*PFN_Rel)(void*);
         ((PFN_Rel)((void**)(*(void***)di))[2])(di);
     }
     BYTE xstate[16] = {0};
     UINT xrc = XInputGetState(0, xstate);
-    Out("[dx_demo] xinput: GetState rc=");
+    SmokeOut("[dx_demo] xinput: GetState rc=");
     OutHex32(xrc);
-    Out("\r\n");
+    SmokeOut("\r\n");
     return 1;
 }
 
@@ -1176,7 +1208,7 @@ static int test_misc(void)
 
 static int test_d3d11_multistream(void)
 {
-    Out("[dx_demo] --- D3D11 multi-stream (pos slot 0 / color slot 1) ---\r\n");
+    SmokeOut("[dx_demo] --- D3D11 multi-stream (pos slot 0 / color slot 1) ---\r\n");
     ScDesc11 desc = {0};
     BYTE* pdesc = (BYTE*)&desc;
     for (UINT i = 0; i < sizeof(desc); ++i)
@@ -1197,7 +1229,7 @@ static int test_d3d11_multistream(void)
     long hr = D3D11CreateDeviceAndSwapChain(NULL, 0, NULL, 0, NULL, 0, 0, &desc, &sc, &dev, &got_fl, &ctx);
     if (hr != 0 || !sc || !dev || !ctx)
     {
-        Out("[dx_demo] d3d11 multi-stream: CreateDeviceAndSwapChain FAIL\r\n");
+        SmokeFail("[dx_demo] d3d11 multi-stream: CreateDeviceAndSwapChain FAIL\r\n");
         return 0;
     }
     void** sc_vt = *(void***)sc;
@@ -1209,7 +1241,9 @@ static int test_d3d11_multistream(void)
     ((PFN_GetBuf)sc_vt[9])(sc, 0, &kIidTex2D, &tex);
     void* rtv = NULL;
     typedef long (*PFN_CRTV)(void*, void*, const void*, void**);
-    ((PFN_CRTV)dev_vt[9])(dev, tex, NULL, &rtv);
+    hr = ((PFN_CRTV)dev_vt[9])(dev, tex, NULL, &rtv);
+    if (!D12Created("CreateRenderTargetView", hr, rtv))
+        return 0;
     void* rtvs[1] = {rtv};
     typedef void (*PFN_OMSet)(void*, UINT, void* const*, void*);
     ((PFN_OMSet)ctx_vt[33])(ctx, 1, rtvs, NULL);
@@ -1324,12 +1358,12 @@ static int test_d3d11_multistream(void)
 
     if (faces >= 1)
     {
-        Out("[dx_demo] d3d11 multi-stream: ");
+        SmokeOut("[dx_demo] d3d11 multi-stream: ");
         OutDec((unsigned)faces);
-        Out(" face(s) visible — PASS\r\n");
+        SmokeOut(" face(s) visible — PASS\r\n");
         return 1;
     }
-    Out("[dx_demo] d3d11 multi-stream: NO FACES — FAIL\r\n");
+    SmokeFail("[dx_demo] d3d11 multi-stream: NO FACES — FAIL\r\n");
     return 0;
 }
 
@@ -1342,37 +1376,45 @@ static int test_d3d11_multistream(void)
 
 static int test_d3d12_multistream(void)
 {
-    Out("[dx_demo] --- D3D12 multi-stream (pos slot 0 / color slot 3) ---\r\n");
+    SmokeOut("[dx_demo] --- D3D12 multi-stream (pos slot 0 / color slot 3) ---\r\n");
     void* dev = NULL;
     long hr = D3D12CreateDevice(NULL, 0xb000, &kIidD12Device, &dev);
     if (hr != 0 || !dev)
     {
-        Out("[dx_demo] d3d12 multi-stream: CreateDevice FAIL\r\n");
+        SmokeFail("[dx_demo] d3d12 multi-stream: CreateDevice FAIL\r\n");
         return 0;
     }
     void** dev_vt = *(void***)dev;
     D12QDesc qd = {0, 0, 0, 0};
     void* queue = NULL;
     typedef long (*PFN_CQ)(void*, const void*, const GUID*, void**);
-    ((PFN_CQ)dev_vt[8])(dev, &qd, NULL, &queue);
+    hr = ((PFN_CQ)dev_vt[8])(dev, &qd, NULL, &queue);
+    if (!D12Created("CreateCommandQueue", hr, queue))
+        return 0;
     void* alloc = NULL;
     typedef long (*PFN_CA)(void*, UINT, const GUID*, void**);
-    ((PFN_CA)dev_vt[9])(dev, 0, NULL, &alloc);
+    hr = ((PFN_CA)dev_vt[9])(dev, 0, NULL, &alloc);
+    if (!D12Created("CreateCommandAllocator", hr, alloc))
+        return 0;
     void* list = NULL;
     typedef long (*PFN_CL)(void*, UINT, UINT, void*, void*, const GUID*, void**);
-    ((PFN_CL)dev_vt[12])(dev, 0, 0, alloc, NULL, NULL, &list);
+    hr = ((PFN_CL)dev_vt[12])(dev, 0, 0, alloc, NULL, NULL, &list);
+    if (!D12Created("CreateCommandList", hr, list))
+        return 0;
 
     D12HDesc hd = {2, 1, 0, 0};
     void* heap = NULL;
     typedef long (*PFN_CH)(void*, const void*, const GUID*, void**);
-    ((PFN_CH)dev_vt[14])(dev, &hd, NULL, &heap);
+    hr = ((PFN_CH)dev_vt[14])(dev, &hd, NULL, &heap);
+    if (!D12Created("CreateDescriptorHeap", hr, heap))
+        return 0;
     void** heap_vt = *(void***)heap;
     typedef SIZE_T (*PFN_GetCPU)(void*);
     SIZE_T cpu_h = ((PFN_GetCPU)heap_vt[9])(heap);
 
     D12HProps hp = {1, 0, 0, 0, 0};
     D12RDesc rd = {0};
-    rd.Dimension = 4;
+    rd.Dimension = 3; /* TEXTURE2D */
     rd.Width = BB_W;
     rd.Height = BB_H;
     rd.DepthOrArraySize = 1;
@@ -1380,7 +1422,9 @@ static int test_d3d12_multistream(void)
     rd.Format = 87;
     void* rt = NULL;
     typedef long (*PFN_CR)(void*, const void*, UINT, const void*, UINT, const void*, const GUID*, void**);
-    ((PFN_CR)dev_vt[27])(dev, &hp, 0, &rd, 4, NULL, NULL, &rt);
+    hr = ((PFN_CR)dev_vt[27])(dev, &hp, 0, &rd, 4, NULL, NULL, &rt);
+    if (!D12Created("CreateCommittedResource", hr, rt))
+        return 0;
     typedef void (*PFN_CRTV)(void*, void*, const void*, SIZE_T);
     ((PFN_CRTV)dev_vt[20])(dev, rt, NULL, cpu_h);
 
@@ -1410,7 +1454,9 @@ static int test_d3d12_multistream(void)
     bdesc.MipLevels = 1;
     bdesc.Width = sizeof(pos_only);
     void* vb_pos = NULL;
-    ((PFN_CR)dev_vt[27])(dev, &hp, 0, &bdesc, 0, NULL, NULL, &vb_pos);
+    hr = ((PFN_CR)dev_vt[27])(dev, &hp, 0, &bdesc, 0, NULL, NULL, &vb_pos);
+    if (!D12Created("CreateCommittedResource", hr, vb_pos))
+        return 0;
     void** pos_vt = *(void***)vb_pos;
     void* pos_data = NULL;
     ((PFN_Map)pos_vt[8])(vb_pos, 0, NULL, &pos_data);
@@ -1425,7 +1471,9 @@ static int test_d3d12_multistream(void)
 
     bdesc.Width = sizeof(col_only);
     void* vb_col = NULL;
-    ((PFN_CR)dev_vt[27])(dev, &hp, 0, &bdesc, 0, NULL, NULL, &vb_col);
+    hr = ((PFN_CR)dev_vt[27])(dev, &hp, 0, &bdesc, 0, NULL, NULL, &vb_col);
+    if (!D12Created("CreateCommittedResource", hr, vb_col))
+        return 0;
     void** col_vt = *(void***)vb_col;
     void* col_data = NULL;
     ((PFN_Map)col_vt[8])(vb_col, 0, NULL, &col_data);
@@ -1441,7 +1489,9 @@ static int test_d3d12_multistream(void)
     /* Index buffer */
     bdesc.Width = sizeof(kCubeIndices);
     void* ib = NULL;
-    ((PFN_CR)dev_vt[27])(dev, &hp, 0, &bdesc, 0, NULL, NULL, &ib);
+    hr = ((PFN_CR)dev_vt[27])(dev, &hp, 0, &bdesc, 0, NULL, NULL, &ib);
+    if (!D12Created("CreateCommittedResource", hr, ib))
+        return 0;
     void** ib_vt = *(void***)ib;
     void* ib_data = NULL;
     ((PFN_Map)ib_vt[8])(ib, 0, NULL, &ib_data);
@@ -1472,7 +1522,9 @@ static int test_d3d12_multistream(void)
     *(UINT*)(psodesc + 368) = 3; /* TRIANGLE */
     void* pso = NULL;
     typedef long (*PFN_GPSO)(void*, const void*, const GUID*, void**);
-    ((PFN_GPSO)dev_vt[10])(dev, psodesc, NULL, &pso);
+    hr = ((PFN_GPSO)dev_vt[10])(dev, psodesc, NULL, &pso);
+    if (!D12Created("CreateGraphicsPipelineState", hr, pso))
+        return 0;
 
     /* Record */
     void** list_vt = *(void***)list;
@@ -1543,19 +1595,19 @@ static int test_d3d12_multistream(void)
 
     if (faces >= 1)
     {
-        Out("[dx_demo] d3d12 multi-stream: ");
+        SmokeOut("[dx_demo] d3d12 multi-stream: ");
         OutDec((unsigned)faces);
-        Out(" face(s) visible — PASS\r\n");
+        SmokeOut(" face(s) visible — PASS\r\n");
         return 1;
     }
-    Out("[dx_demo] d3d12 multi-stream: NO FACES — FAIL\r\n");
+    SmokeFail("[dx_demo] d3d12 multi-stream: NO FACES — FAIL\r\n");
     return 0;
 }
 
 void __cdecl mainCRTStartup(void)
 {
     g_stdout = GetStdHandle(STD_OUTPUT_HANDLE);
-    Out("[dx_demo] starting\r\n");
+    SmokeOut("[dx_demo] starting\r\n");
 
     int total = 0, pass = 0;
     total++;
@@ -1573,12 +1625,12 @@ void __cdecl mainCRTStartup(void)
     total++;
     pass += test_misc();
 
-    Out("[dx_demo] summary: ");
+    SmokeOut("[dx_demo] summary: ");
     OutDec((unsigned)pass);
-    Out("/");
+    SmokeOut("/");
     OutDec((unsigned)total);
-    Out(" sections passed\r\n");
-    Out("[dx_demo] done\r\n");
-    Out(pass == total ? "[ring3-dx-demo] PASS\r\n" : "[ring3-dx-demo] FAIL sections\r\n");
-    ExitProcess(pass == total ? 0 : 1);
+    SmokeOut(" sections passed\r\n");
+    SmokeOut("[dx_demo] done\r\n");
+    SmokeExpect(pass == total, "", "[pe-smoke-verdict] label=ring3-dx-demo condition-failed sections\r\n");
+    SmokeFinish("ring3-dx-demo");
 }

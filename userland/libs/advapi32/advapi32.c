@@ -28,10 +28,13 @@
  *     and returns a 16-bit integer handle that RegClose then
  *     accepts.
  *
- *   - RegSetValue*, RegCreateKey*, RegDeleteKey/Value — still
- *     pretend-success (read-only registry in v0); callers
- *     that write keys get told "yes it worked" but the value
- *     isn't stored.
+ *   - The Reg* family drives the kernel-owned registry over
+ *     SYS_REGISTRY (writes, creates and deletes are real and
+ *     persisted by the kernel), not a static tree.
+ *
+ *   - CryptoAPI hash, HMAC and key objects (MD5 / SHA-1 / SHA-256,
+ *     CALG_HMAC, AES-128/256 CBC) come from common/duet_capi_hash.h,
+ *     shared with advapi32_32.dll.
  *
  * Remaining non-registry entries (tokens, GetUserName) are
  * unchanged from the earlier stubs-only build. SystemFunction036 /
@@ -3200,27 +3203,6 @@ __declspec(dllexport) BOOL ControlService(HANDLE hService, DWORD dwControl, void
 
 /* --- CryptoAPI / Registry fail-closed helpers (UnityPlayer / Python) --- */
 
-__declspec(dllexport) BOOL CryptDecrypt(unsigned long long hKey, unsigned long long hHash, BOOL Final, DWORD dwFlags,
-                                        unsigned char* pbData, DWORD* pdwDataLen)
-{
-    (void)hKey;
-    (void)hHash;
-    (void)Final;
-    (void)dwFlags;
-    (void)pbData;
-    (void)pdwDataLen;
-    adv_set_last_error(ERROR_NOT_SUPPORTED);
-    return 0;
-}
-
-/* No export creates a key object (no CryptGenKey/DeriveKey/ImportKey), so
- * no key handle is ever valid. */
-__declspec(dllexport) BOOL CryptDestroyKey(unsigned long long hKey)
-{
-    adv_set_last_error(hKey == 0 ? DUET_CAPI_ERROR_INVALID_PARAMETER : DUET_CAPI_NTE_BAD_KEY);
-    return 0;
-}
-
 __declspec(dllexport) BOOL CryptEnumProvidersW(DWORD dwIndex, DWORD* pdwReserved, DWORD dwFlags, DWORD* pdwProvType,
                                                wchar_t16* pszProvName, DWORD* pcbProvName)
 {
@@ -3268,17 +3250,6 @@ __declspec(dllexport) BOOL CryptGetUserKey(unsigned long long hProv, DWORD dwKey
     (void)dwKeySpec;
     if (phUserKey)
         *phUserKey = 0;
-    adv_set_last_error(ERROR_NOT_SUPPORTED);
-    return 0;
-}
-
-__declspec(dllexport) BOOL CryptSetHashParam(unsigned long long hHash, DWORD dwParam, const unsigned char* pbData,
-                                             DWORD dwFlags)
-{
-    (void)hHash;
-    (void)dwParam;
-    (void)pbData;
-    (void)dwFlags;
     adv_set_last_error(ERROR_NOT_SUPPORTED);
     return 0;
 }
@@ -3382,6 +3353,103 @@ __declspec(dllexport) BOOL CryptGetHashParam(unsigned long long hHash, DWORD dwP
 __declspec(dllexport) BOOL CryptDestroyHash(unsigned long long hHash)
 {
     return adv_capi_result(duet_capi_destroy(hHash));
+}
+
+/* HMAC_INFO as the 64-bit CryptSetHashParam(HP_HMAC_INFO) receives it. */
+typedef struct AdvHmacInfo
+{
+    unsigned int HashAlgid;
+    const unsigned char* pbInnerString;
+    unsigned int cbInnerString;
+    const unsigned char* pbOuterString;
+    unsigned int cbOuterString;
+} AdvHmacInfo;
+_Static_assert(sizeof(AdvHmacInfo) == 40, "64-bit HMAC_INFO layout");
+
+__declspec(dllexport) BOOL CryptSetHashParam(unsigned long long hHash, DWORD dwParam, const unsigned char* pbData,
+                                             DWORD dwFlags)
+{
+    /* Read pbData as an HMAC_INFO only for HP_HMAC_INFO: any other parameter
+     * may carry a buffer shorter than the struct. */
+    const AdvHmacInfo* info = dwParam == 5u /* HP_HMAC_INFO */ ? (const AdvHmacInfo*)pbData : (const AdvHmacInfo*)0;
+    const int pads = info && (info->cbInnerString != 0 || info->cbOuterString != 0);
+    return adv_capi_result(duet_capi_set_param(hHash, (unsigned int)dwParam, pbData != 0, info ? info->HashAlgid : 0u,
+                                               pads, (unsigned int)dwFlags));
+}
+
+/* Symmetric keys: PLAINTEXTKEYBLOB import, AES-128 / AES-256 generate and
+ * derive, CBC encrypt / decrypt. RC2 / RC4 / DES keys import (for HMAC) but
+ * never encrypt. */
+__declspec(dllexport) BOOL CryptImportKey(unsigned long long hProv, const unsigned char* pbData, DWORD dwDataLen,
+                                          unsigned long long hPubKey, DWORD dwFlags, unsigned long long* phKey)
+{
+    if (phKey)
+        *phKey = 0;
+    if (phKey && hProv != DUET_CAPI_PROV_HANDLE)
+        return adv_capi_result(DUET_CAPI_ERROR_INVALID_HANDLE);
+    return adv_capi_result(
+        duet_capi_import_key(pbData, (unsigned int)dwDataLen, hPubKey, (unsigned int)dwFlags, phKey));
+}
+
+__declspec(dllexport) BOOL CryptGenKey(unsigned long long hProv, DWORD Algid, DWORD dwFlags, unsigned long long* phKey)
+{
+    if (phKey)
+        *phKey = 0;
+    if (phKey && hProv != DUET_CAPI_PROV_HANDLE)
+        return adv_capi_result(DUET_CAPI_ERROR_INVALID_HANDLE);
+    unsigned char rnd[32] = {0};
+    if (phKey && !adv_csprng_fill(rnd, 32u))
+        return adv_capi_result(0x80090020u /* NTE_FAIL: no CSPRNG, no key */);
+    const unsigned int err = duet_capi_gen_key((unsigned int)Algid, (unsigned int)dwFlags, rnd, 32u, phKey);
+    duet_capi_wipe(rnd, sizeof(rnd));
+    return adv_capi_result(err);
+}
+
+__declspec(dllexport) BOOL CryptDeriveKey(unsigned long long hProv, DWORD Algid, unsigned long long hBaseData,
+                                          DWORD dwFlags, unsigned long long* phKey)
+{
+    if (phKey)
+        *phKey = 0;
+    if (phKey && hProv != DUET_CAPI_PROV_HANDLE)
+        return adv_capi_result(DUET_CAPI_ERROR_INVALID_HANDLE);
+    return adv_capi_result(duet_capi_derive_key((unsigned int)Algid, hBaseData, (unsigned int)dwFlags, phKey));
+}
+
+__declspec(dllexport) BOOL CryptDestroyKey(unsigned long long hKey)
+{
+    if (hKey == 0)
+        return adv_capi_result(DUET_CAPI_ERROR_INVALID_PARAMETER);
+    return adv_capi_result(duet_capi_destroy_key(hKey));
+}
+
+__declspec(dllexport) BOOL CryptSetKeyParam(unsigned long long hKey, DWORD dwParam, const unsigned char* pbData,
+                                            DWORD dwFlags)
+{
+    if (hKey == 0)
+        return adv_capi_result(DUET_CAPI_ERROR_INVALID_PARAMETER);
+    return adv_capi_result(duet_capi_set_key_param(hKey, (unsigned int)dwParam, pbData, (unsigned int)dwFlags));
+}
+
+__declspec(dllexport) BOOL CryptEncrypt(unsigned long long hKey, unsigned long long hHash, BOOL Final, DWORD dwFlags,
+                                        unsigned char* pbData, DWORD* pdwDataLen, DWORD dwBufLen)
+{
+    unsigned int len = pdwDataLen ? (unsigned int)*pdwDataLen : 0u;
+    const unsigned int err = duet_capi_cipher(hKey, hHash, Final != 0, (unsigned int)dwFlags, 1, pbData,
+                                              pdwDataLen ? &len : 0, (unsigned int)dwBufLen);
+    if (pdwDataLen && (err == 0 || err == DUET_CAPI_ERROR_MORE_DATA))
+        *pdwDataLen = len;
+    return adv_capi_result(err);
+}
+
+__declspec(dllexport) BOOL CryptDecrypt(unsigned long long hKey, unsigned long long hHash, BOOL Final, DWORD dwFlags,
+                                        unsigned char* pbData, DWORD* pdwDataLen)
+{
+    unsigned int len = pdwDataLen ? (unsigned int)*pdwDataLen : 0u;
+    const unsigned int err =
+        duet_capi_cipher(hKey, hHash, Final != 0, (unsigned int)dwFlags, 0, pbData, pdwDataLen ? &len : 0, len);
+    if (pdwDataLen && err == 0)
+        *pdwDataLen = len;
+    return adv_capi_result(err);
 }
 
 __declspec(dllexport) BOOL GetCurrentHwProfileA(void* lpHwProfileInfo)

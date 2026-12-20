@@ -25,25 +25,15 @@
  * an overflowing size, and a DIB whose declared buffer is too small
  * for its header.
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 static int g_fail = 0;
 
 static void Check(const char* what, int ok)
 {
-    Out("[surface_smoke] ");
-    Out(what);
-    Out(ok ? " = PASS\r\n" : " = FAIL\r\n");
+    SmokeOut("[surface_smoke] ");
+    SmokeOut(what);
+    SmokeExpect(ok, " = PASS\r\n", " = FAIL\r\n");
     if (!ok)
         ++g_fail;
 }
@@ -97,15 +87,14 @@ void __cdecl mainCRTStartup(void)
     void* dib_bits = NULL;
     int i, x, y;
 
-    Out("[surface_smoke] starting\r\n");
+    SmokeOut("[surface_smoke] starting\r\n");
 
     mem_dc = CreateCompatibleDC(NULL);
     bmp = CreateCompatibleBitmap(NULL, SW, SH);
     if (mem_dc == NULL || bmp == NULL)
     {
         Check("memory DC + bitmap", 0);
-        Out("[ring3-surface-smoke] FAIL no-memory-dc\r\n");
-        ExitProcess(1);
+        SmokeAbort("ring3-surface-smoke", "no-memory-dc");
     }
     SelectObject(mem_dc, bmp);
 
@@ -298,9 +287,6 @@ void __cdecl mainCRTStartup(void)
 
     /* The one line the battery aggregator scans for. Label must match
      * this fixture's kPeCompatBattery row exactly. */
-    if (g_fail == 0)
-        Out("[ring3-surface-smoke] PASS\r\n");
-    else
-        Out("[ring3-surface-smoke] FAIL pixel-roundtrip\r\n");
-    ExitProcess(g_fail == 0 ? 0 : 1);
+    SmokeExpect(g_fail == 0, "", "[pe-smoke-verdict] label=ring3-surface-smoke step-failed pixel-roundtrip\r\n");
+    SmokeFinish("ring3-surface-smoke");
 }

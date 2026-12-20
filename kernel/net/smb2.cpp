@@ -5,6 +5,7 @@
 #include "crypto/sha512.h"
 #include "crypto/wipe.h"
 #include "debug/probes.h"
+#include "net/netfs_sleep_lock.h"
 #include "util/compiler.h"
 
 namespace duetos::net::smb2
@@ -31,13 +32,52 @@ using duetos::crypto::VolatileZero;
 constexpr u8 kSmb2Magic[4] = {0xFEu, 'S', 'M', 'B'};
 constexpr u8 kSmb2TransformMagic[4] = {0xFDu, 'S', 'M', 'B'};
 constexpr u32 kDefaultIoBufBytes = kSmb2MaxPacketBytes + kSmb2NetbiosHeaderBytes;
+// QUERY_DIRECTORY replies Smb2ListDirStream follows before it reports an
+// incomplete listing (-1). Each reply asks for at most 4 KiB, so the cap allows
+// about 256 MiB of directory data; it only bounds a server that never ends.
+constexpr u32 kSmb2MaxDirPages = 65536u;
 
-// Module-internal static wire buffer (zero heap, keeps all stack frames < 4 KiB).
+// Wire buffer for standalone clients that bring no `io_buf` (zero heap, keeps
+// all stack frames < 4 KiB). Leased exclusively per client by Smb2IoBufLease.
 u8 g_smb2_default_io_buf[kDefaultIoBufBytes] = {};
+constinit duetos::net::NetfsTaggedLock g_smb2_default_io_lock = {};
 
 // Bounded mount table (`kSmb2MaxMounts = 4`).
 Smb2MountInfo g_smb2_mounts[kSmb2MaxMounts] = {};
 u32 g_smb2_mount_count = 0u;
+
+// Per-mount wire buffers: a registered session always uses its own slot's
+// buffer, so calls on different mounts never alias one buffer (BS8).
+u8 g_smb2_mount_io_bufs[kSmb2MaxMounts][kDefaultIoBufBytes] = {};
+// Per-slot sleeping locks, held for a whole VFS-facing call (transport I/O
+// included) and by unregister, so same-mount calls are serialized and a
+// session is never wiped under an in-flight call (BS8). The registry lock
+// serializes register/unregister/reset. Lock order: registry, then slot.
+constinit duetos::net::NetfsSleepLock g_smb2_mount_locks[kSmb2MaxMounts] = {};
+constinit duetos::net::NetfsSleepLock g_smb2_registry_lock = {};
+
+// Generation-tagged mount handles: the low kSmb2HandleSlotBits bits hold
+// slot + 1 (so a handle is never kSmb2InvalidHandle), the rest a per-slot
+// generation bumped on every register. A handle kept past Smb2UnregisterMount
+// (an open fd's VfsNode) then never reaches a later mount that reuses the
+// slot. g_smb2_mount_handles[i] is the slot's live handle (0 = free); it is
+// written only under g_smb2_mount_locks[i].
+constexpr u32 kSmb2HandleSlotBits = 3u;
+static_assert(kSmb2MaxMounts < (1u << kSmb2HandleSlotBits), "slot + 1 must fit the handle's slot bits");
+u32 g_smb2_mount_handles[kSmb2MaxMounts] = {};
+u32 g_smb2_mount_gens[kSmb2MaxMounts] = {};
+
+/// Slot index named by `handle`'s slot bits (no liveness check).
+inline bool Smb2HandleSlot(u32 handle, u32* idx)
+{
+    const u32 slot = handle & ((1u << kSmb2HandleSlotBits) - 1u);
+    if (slot == 0u || slot > kSmb2MaxMounts)
+    {
+        return false;
+    }
+    *idx = slot - 1u;
+    return true;
+}
 
 inline u16 LoadLe16(const u8* p)
 {
@@ -176,22 +216,97 @@ inline bool StrIEq(const char* a, const char* b)
     return a[i] == b[i];
 }
 
-bool GetClientIoBuf(const Smb2Client* client, u8** out_buf, usize* out_cap)
+/// Scoped lease on a client's wire buffer. A client with its own `io_buf`
+/// (every registered mount) uses it directly. A standalone client gets the
+/// module fallback buffer exclusively: another client waits until the holder's
+/// outermost lease ends, while the holder may re-enter (session setup issues a
+/// best-effort LOGOFF inside its own lease). Task context only (may sleep).
+/// Owned by the calling stack frame; not copyable or movable.
+class Smb2IoBufLease
 {
-    if (client == nullptr || out_buf == nullptr || out_cap == nullptr)
+  public:
+    Smb2IoBufLease() = default;
+    ~Smb2IoBufLease()
     {
-        return false;
+        if (m_owns_fallback)
+        {
+            duetos::net::NetfsTaggedLockRelease(g_smb2_default_io_lock);
+        }
     }
-    if (client->io_buf != nullptr && client->io_buf_cap >= 4096u)
+
+    bool Acquire(const Smb2Client* client, u8** out_buf, usize* out_cap)
     {
-        *out_buf = client->io_buf;
-        *out_cap = client->io_buf_cap;
+        if (client == nullptr || out_buf == nullptr || out_cap == nullptr || m_owns_fallback)
+        {
+            return false;
+        }
+        if (client->io_buf != nullptr && client->io_buf_cap >= 4096u)
+        {
+            *out_buf = client->io_buf;
+            *out_cap = client->io_buf_cap;
+            return true;
+        }
+        duetos::net::NetfsTaggedLockAcquire(g_smb2_default_io_lock, client);
+        m_owns_fallback = true;
+        *out_buf = g_smb2_default_io_buf;
+        *out_cap = sizeof(g_smb2_default_io_buf);
         return true;
     }
-    *out_buf = g_smb2_default_io_buf;
-    *out_cap = sizeof(g_smb2_default_io_buf);
-    return true;
-}
+
+    Smb2IoBufLease(const Smb2IoBufLease&) = delete;
+    Smb2IoBufLease& operator=(const Smb2IoBufLease&) = delete;
+
+  private:
+    bool m_owns_fallback = false;
+};
+
+/// Scoped exclusive hold on one mount slot for a VFS-facing call. A second
+/// caller on the same slot sleeps until the first releases; a slot that is
+/// unmounted (also while waiting) or read-only for a mutation yields nullptr.
+/// The returned pointer is valid only while the lease is held. Task context
+/// only. Not re-entrant: one lease per slot per call chain.
+class Smb2MountLease
+{
+  public:
+    Smb2MountLease() = default;
+    ~Smb2MountLease() { Release(); }
+
+    Smb2MountInfo* Acquire(u32 handle, bool require_writable = false)
+    {
+        u32 idx = 0u;
+        if (m_active || !Smb2HandleSlot(handle, &idx))
+        {
+            return nullptr;
+        }
+        duetos::net::NetfsSleepLockAcquire(g_smb2_mount_locks[idx]);
+        Smb2MountInfo* m = &g_smb2_mounts[idx];
+        if (!m->in_use || g_smb2_mount_handles[idx] != handle || (require_writable && m->read_only))
+        {
+            duetos::net::NetfsSleepLockRelease(g_smb2_mount_locks[idx]);
+            return nullptr;
+        }
+        m_idx = idx;
+        m_active = true;
+        return m;
+    }
+
+    void Release()
+    {
+        if (!m_active)
+        {
+            return;
+        }
+        m_active = false;
+        duetos::net::NetfsSleepLockRelease(g_smb2_mount_locks[m_idx]);
+    }
+
+    Smb2MountLease(const Smb2MountLease&) = delete;
+    Smb2MountLease& operator=(const Smb2MountLease&) = delete;
+
+  private:
+    u32 m_idx = 0u;
+    bool m_active = false;
+};
 
 bool WriteAll(const Smb2Transport& tr, const u8* buf, usize len)
 {
@@ -1000,9 +1115,11 @@ bool Smb2Negotiate(Smb2Client* client, const u16* dialects, u16 dialect_count)
         }
     }
 
+    Smb2IoBufLease io_lease{};
+
     u8* io = nullptr;
     usize io_cap = 0u;
-    if (!GetClientIoBuf(client, &io, &io_cap) || io_cap < 2048u)
+    if (!io_lease.Acquire(client, &io, &io_cap) || io_cap < 2048u)
     {
         return false;
     }
@@ -1141,9 +1258,10 @@ namespace
 // reply is read to keep the stream in step and otherwise ignored.
 void BestEffortLogoff(Smb2Client* client, u64 session_id, Smb2SigningAlg alg, const u8* key)
 {
+    Smb2IoBufLease io_lease{};
     u8* io = nullptr;
     usize io_cap = 0u;
-    if (session_id != 0u && GetClientIoBuf(client, &io, &io_cap) && io_cap >= kSmb2HeaderBytes + 4u)
+    if (session_id != 0u && io_lease.Acquire(client, &io, &io_cap) && io_cap >= kSmb2HeaderBytes + 4u)
     {
         const bool saved_active = client->signing_active;
         client->signing_active = false; // sign manually below, verify nothing
@@ -1182,9 +1300,11 @@ SMB2_NOINLINE bool Smb2SessionSetupNtlmv2(Smb2Client* client, const Smb2Credenti
         return false;
     }
 
+    Smb2IoBufLease io_lease{};
+
     u8* io = nullptr;
     usize io_cap = 0u;
-    if (!GetClientIoBuf(client, &io, &io_cap) || io_cap < 8192u)
+    if (!io_lease.Acquire(client, &io, &io_cap) || io_cap < 8192u)
     {
         return false;
     }
@@ -1477,9 +1597,10 @@ bool ValidateNegotiate(Smb2Client* client)
     {
         return false;
     }
+    Smb2IoBufLease io_lease{};
     u8* io = nullptr;
     usize io_cap = 0u;
-    if (!GetClientIoBuf(client, &io, &io_cap) || io_cap < 1024u)
+    if (!io_lease.Acquire(client, &io, &io_cap) || io_cap < 1024u)
     {
         return false;
     }
@@ -1578,9 +1699,11 @@ bool Smb2TreeConnect(Smb2Client* client, const char* unc_path)
         return false;
     }
 
+    Smb2IoBufLease io_lease{};
+
     u8* io = nullptr;
     usize io_cap = 0u;
-    if (!GetClientIoBuf(client, &io, &io_cap) || io_cap < 1024u)
+    if (!io_lease.Acquire(client, &io, &io_cap) || io_cap < 1024u)
     {
         return false;
     }
@@ -1669,9 +1792,10 @@ bool Smb2TreeDisconnect(Smb2Client* client)
     {
         return false;
     }
+    Smb2IoBufLease io_lease{};
     u8* io = nullptr;
     usize io_cap = 0u;
-    if (!GetClientIoBuf(client, &io, &io_cap) || io_cap < kSmb2HeaderBytes + 4u)
+    if (!io_lease.Acquire(client, &io, &io_cap) || io_cap < kSmb2HeaderBytes + 4u)
     {
         return false;
     }
@@ -1715,9 +1839,10 @@ bool Smb2Logoff(Smb2Client* client)
     {
         return false;
     }
+    Smb2IoBufLease io_lease{};
     u8* io = nullptr;
     usize io_cap = 0u;
-    if (!GetClientIoBuf(client, &io, &io_cap) || io_cap < kSmb2HeaderBytes + 4u)
+    if (!io_lease.Acquire(client, &io, &io_cap) || io_cap < kSmb2HeaderBytes + 4u)
     {
         return false;
     }
@@ -1763,9 +1888,10 @@ bool Smb2Echo(Smb2Client* client)
     {
         return false;
     }
+    Smb2IoBufLease io_lease{};
     u8* io = nullptr;
     usize io_cap = 0u;
-    if (!GetClientIoBuf(client, &io, &io_cap) || io_cap < kSmb2HeaderBytes + 4u)
+    if (!io_lease.Acquire(client, &io, &io_cap) || io_cap < kSmb2HeaderBytes + 4u)
     {
         return false;
     }
@@ -1810,9 +1936,11 @@ bool Smb2Create(Smb2Client* client, const char* path_bs, u32 desired_access, u32
         return false;
     }
 
+    Smb2IoBufLease io_lease{};
+
     u8* io = nullptr;
     usize io_cap = 0u;
-    if (!GetClientIoBuf(client, &io, &io_cap) || io_cap < 1024u)
+    if (!io_lease.Acquire(client, &io, &io_cap) || io_cap < 1024u)
     {
         return false;
     }
@@ -1877,9 +2005,10 @@ bool Smb2Close(Smb2Client* client, const Smb2FileId& file_id)
     {
         return false;
     }
+    Smb2IoBufLease io_lease{};
     u8* io = nullptr;
     usize io_cap = 0u;
-    if (!GetClientIoBuf(client, &io, &io_cap) || io_cap < kSmb2HeaderBytes + 60u)
+    if (!io_lease.Acquire(client, &io, &io_cap) || io_cap < kSmb2HeaderBytes + 60u)
     {
         return false;
     }
@@ -1930,9 +2059,11 @@ bool Smb2Read(Smb2Client* client, const Smb2FileId& file_id, u64 offset, u8* out
         return true;
     }
 
+    Smb2IoBufLease io_lease{};
+
     u8* io = nullptr;
     usize io_cap = 0u;
-    if (!GetClientIoBuf(client, &io, &io_cap) || io_cap < kSmb2HeaderBytes + 64u)
+    if (!io_lease.Acquire(client, &io, &io_cap) || io_cap < kSmb2HeaderBytes + 64u)
     {
         return false;
     }
@@ -2026,9 +2157,11 @@ bool Smb2Write(Smb2Client* client, const Smb2FileId& file_id, u64 offset, const 
         return false;
     }
 
+    Smb2IoBufLease io_lease{};
+
     u8* io = nullptr;
     usize io_cap = 0u;
-    if (!GetClientIoBuf(client, &io, &io_cap) || io_cap < kSmb2HeaderBytes + 64u)
+    if (!io_lease.Acquire(client, &io, &io_cap) || io_cap < kSmb2HeaderBytes + 64u)
     {
         return false;
     }
@@ -2120,9 +2253,11 @@ bool Smb2QueryDirectory(Smb2Client* client, const Smb2FileId& dir_id, const char
         return false;
     }
 
+    Smb2IoBufLease io_lease{};
+
     u8* io = nullptr;
     usize io_cap = 0u;
-    if (!GetClientIoBuf(client, &io, &io_cap) || io_cap < 1024u)
+    if (!io_lease.Acquire(client, &io, &io_cap) || io_cap < 1024u)
     {
         return false;
     }
@@ -2199,9 +2334,11 @@ bool Smb2QueryStandardInfo(Smb2Client* client, const Smb2FileId& file_id, Smb2St
     }
     *out = Smb2StandardInfo{};
 
+    Smb2IoBufLease io_lease{};
+
     u8* io = nullptr;
     usize io_cap = 0u;
-    if (!GetClientIoBuf(client, &io, &io_cap) || io_cap < kSmb2HeaderBytes + 64u)
+    if (!io_lease.Acquire(client, &io, &io_cap) || io_cap < kSmb2HeaderBytes + 64u)
     {
         return false;
     }
@@ -2268,6 +2405,13 @@ u32 Smb2RegisterMount(const char* name, const char* mount_point, const char* ser
     {
         return kSmb2InvalidHandle;
     }
+    struct RegistryHold
+    {
+        RegistryHold() { duetos::net::NetfsSleepLockAcquire(g_smb2_registry_lock); }
+        ~RegistryHold() { duetos::net::NetfsSleepLockRelease(g_smb2_registry_lock); }
+        RegistryHold(const RegistryHold&) = delete;
+        RegistryHold& operator=(const RegistryHold&) = delete;
+    } registry_hold;
     for (u32 i = 0; i < kSmb2MaxMounts; ++i)
     {
         if (g_smb2_mounts[i].in_use &&
@@ -2280,6 +2424,7 @@ u32 Smb2RegisterMount(const char* name, const char* mount_point, const char* ser
     {
         if (!g_smb2_mounts[i].in_use)
         {
+            duetos::net::NetfsSleepLockAcquire(g_smb2_mount_locks[i]);
             g_smb2_mounts[i] = Smb2MountInfo{};
             g_smb2_mounts[i].in_use = true;
             g_smb2_mounts[i].read_only = read_only;
@@ -2288,6 +2433,10 @@ u32 Smb2RegisterMount(const char* name, const char* mount_point, const char* ser
             CopyStrCapped(g_smb2_mounts[i].server, sizeof(g_smb2_mounts[i].server), server);
             CopyStrCapped(g_smb2_mounts[i].share, sizeof(g_smb2_mounts[i].share), share);
             g_smb2_mounts[i].client = client;
+            // The slot owns its wire buffer; a caller-supplied io_buf may not
+            // outlive the registration, and no two mounts may share one.
+            g_smb2_mounts[i].client.io_buf = g_smb2_mount_io_bufs[i];
+            g_smb2_mounts[i].client.io_buf_cap = sizeof(g_smb2_mount_io_bufs[i]);
             // Move semantics: the mount slot now owns the session; retire the
             // caller's copy so no second live copy of the keys remains.
             Smb2ClientWipeKeys(&client);
@@ -2295,7 +2444,10 @@ u32 Smb2RegisterMount(const char* name, const char* mount_point, const char* ser
             client.tree_id = 0u;
             client.negotiated = false;
             ++g_smb2_mount_count;
-            return i + 1u;
+            const u32 handle = (++g_smb2_mount_gens[i] << kSmb2HandleSlotBits) | (i + 1u);
+            g_smb2_mount_handles[i] = handle;
+            duetos::net::NetfsSleepLockRelease(g_smb2_mount_locks[i]);
+            return handle;
         }
     }
     return kSmb2InvalidHandle;
@@ -2303,42 +2455,65 @@ u32 Smb2RegisterMount(const char* name, const char* mount_point, const char* ser
 
 bool Smb2UnregisterMount(u32 handle)
 {
-    if (handle == kSmb2InvalidHandle || handle > kSmb2MaxMounts)
+    u32 idx = 0u;
+    if (!Smb2HandleSlot(handle, &idx))
     {
         return false;
     }
-    const u32 idx = handle - 1u;
-    if (!g_smb2_mounts[idx].in_use)
+    // Waits for an in-flight call on the slot before wiping its session.
+    duetos::net::NetfsSleepLockAcquire(g_smb2_registry_lock);
+    duetos::net::NetfsSleepLockAcquire(g_smb2_mount_locks[idx]);
+    // A stale handle (an earlier generation of this slot) unregisters nothing.
+    const bool was_in_use = g_smb2_mounts[idx].in_use && g_smb2_mount_handles[idx] == handle;
+    if (was_in_use)
     {
-        return false;
+        Smb2ClientWipeKeys(&g_smb2_mounts[idx].client);
+        g_smb2_mounts[idx] = Smb2MountInfo{};
+        g_smb2_mount_handles[idx] = 0u;
+        if (g_smb2_mount_count > 0u)
+        {
+            --g_smb2_mount_count;
+        }
     }
-    Smb2ClientWipeKeys(&g_smb2_mounts[idx].client);
-    g_smb2_mounts[idx] = Smb2MountInfo{};
-    if (g_smb2_mount_count > 0u)
-    {
-        --g_smb2_mount_count;
-    }
-    return true;
+    duetos::net::NetfsSleepLockRelease(g_smb2_mount_locks[idx]);
+    duetos::net::NetfsSleepLockRelease(g_smb2_registry_lock);
+    return was_in_use;
 }
 
 const Smb2MountInfo* Smb2GetMount(u32 handle)
 {
-    if (handle == kSmb2InvalidHandle || handle > kSmb2MaxMounts)
+    u32 idx = 0u;
+    if (!Smb2HandleSlot(handle, &idx))
     {
         return nullptr;
     }
-    const u32 idx = handle - 1u;
-    return g_smb2_mounts[idx].in_use ? &g_smb2_mounts[idx] : nullptr;
+    return (g_smb2_mounts[idx].in_use && g_smb2_mount_handles[idx] == handle) ? &g_smb2_mounts[idx] : nullptr;
 }
 
 Smb2MountInfo* Smb2GetMountMut(u32 handle)
 {
-    if (handle == kSmb2InvalidHandle || handle > kSmb2MaxMounts)
+    u32 idx = 0u;
+    if (!Smb2HandleSlot(handle, &idx))
     {
         return nullptr;
     }
-    const u32 idx = handle - 1u;
-    return g_smb2_mounts[idx].in_use ? &g_smb2_mounts[idx] : nullptr;
+    return (g_smb2_mounts[idx].in_use && g_smb2_mount_handles[idx] == handle) ? &g_smb2_mounts[idx] : nullptr;
+}
+
+bool Smb2MountReadOnly(u32 handle, bool* out_read_only)
+{
+    if (out_read_only == nullptr)
+    {
+        return false;
+    }
+    Smb2MountLease lease;
+    const Smb2MountInfo* m = lease.Acquire(handle);
+    if (m == nullptr)
+    {
+        return false;
+    }
+    *out_read_only = m->read_only;
+    return true;
 }
 
 u32 Smb2MountCount()
@@ -2348,15 +2523,20 @@ u32 Smb2MountCount()
 
 void Smb2ResetMounts()
 {
+    duetos::net::NetfsSleepLockAcquire(g_smb2_registry_lock);
     for (u32 i = 0; i < kSmb2MaxMounts; ++i)
     {
+        duetos::net::NetfsSleepLockAcquire(g_smb2_mount_locks[i]);
         if (g_smb2_mounts[i].in_use)
         {
             Smb2ClientWipeKeys(&g_smb2_mounts[i].client);
             g_smb2_mounts[i] = Smb2MountInfo{};
         }
+        g_smb2_mount_handles[i] = 0u;
+        duetos::net::NetfsSleepLockRelease(g_smb2_mount_locks[i]);
     }
     g_smb2_mount_count = 0u;
+    duetos::net::NetfsSleepLockRelease(g_smb2_registry_lock);
 }
 
 bool Smb2StatPath(u32 handle, const char* subpath, Smb2DirEntry* out)
@@ -2366,7 +2546,8 @@ bool Smb2StatPath(u32 handle, const char* subpath, Smb2DirEntry* out)
         return false;
     }
     *out = Smb2DirEntry{};
-    Smb2MountInfo* m = Smb2GetMountMut(handle);
+    Smb2MountLease lease{};
+    Smb2MountInfo* m = lease.Acquire(handle);
     if (m == nullptr)
     {
         return false;
@@ -2407,8 +2588,13 @@ bool Smb2StatPath(u32 handle, const char* subpath, Smb2DirEntry* out)
 
 i64 Smb2ReadFile(u32 handle, const char* subpath, u64 offset, u8* out_buf, usize max_bytes)
 {
-    Smb2MountInfo* m = Smb2GetMountMut(handle);
-    if (m == nullptr || (max_bytes > 0u && out_buf == nullptr))
+    if (max_bytes > 0u && out_buf == nullptr)
+    {
+        return -1;
+    }
+    Smb2MountLease lease{};
+    Smb2MountInfo* m = lease.Acquire(handle);
+    if (m == nullptr)
     {
         return -1;
     }
@@ -2449,13 +2635,20 @@ i64 Smb2ReadFile(u32 handle, const char* subpath, u64 offset, u8* out_buf, usize
         total += got;
     }
     (void)Smb2Close(&m->client, cr.file_id);
-    return ok ? static_cast<i64>(total) : -1;
+    // A chunk that fails after earlier chunks arrived is a short read: report
+    // the bytes delivered; -1 only when nothing was read (BS7).
+    return (ok || total > 0u) ? static_cast<i64>(total) : -1;
 }
 
 i64 Smb2WriteFile(u32 handle, const char* subpath, u64 offset, const u8* data, usize len, bool create_if_missing)
 {
-    Smb2MountInfo* m = Smb2GetMountMut(handle);
-    if (m == nullptr || m->read_only || (len > 0u && data == nullptr))
+    if (len > 0u && data == nullptr)
+    {
+        return -1;
+    }
+    Smb2MountLease lease{};
+    Smb2MountInfo* m = lease.Acquire(handle, /*require_writable=*/true);
+    if (m == nullptr)
     {
         return -1;
     }
@@ -2493,12 +2686,16 @@ i64 Smb2WriteFile(u32 handle, const char* subpath, u64 offset, const u8* data, u
         total += written;
     }
     (void)Smb2Close(&m->client, cr.file_id);
-    return ok ? static_cast<i64>(total) : -1;
+    // Bytes the server acknowledged before a later chunk failed are in the
+    // file: report them so the VFS commits the real size; -1 only when
+    // nothing landed (BS7).
+    return (ok || total > 0u) ? static_cast<i64>(total) : -1;
 }
 
 i32 Smb2ListDirStream(u32 handle, const char* subpath, Smb2DirEntryCallback cb, void* cookie)
 {
-    Smb2MountInfo* m = Smb2GetMountMut(handle);
+    Smb2MountLease lease{};
+    Smb2MountInfo* m = lease.Acquire(handle);
     if (m == nullptr)
     {
         return -1;
@@ -2544,7 +2741,12 @@ i32 Smb2ListDirStream(u32 handle, const char* subpath, Smb2DirEntryCallback cb, 
     };
 
     bool ok = true;
-    for (u32 page = 0; page < 64u && !fctx.stopped; ++page)
+    bool complete = false;
+    // Page until STATUS_NO_MORE_FILES (BS27). A success reply with no entries
+    // makes no progress, and a server that never ends within
+    // kSmb2MaxDirPages is cut off; both report an incomplete listing (-1)
+    // instead of a silently truncated success count.
+    for (u32 page = 0; page < kSmb2MaxDirPages && !fctx.stopped; ++page)
     {
         u32 parsed = 0u;
         if (!Smb2QueryDirectory(&m->client, cr.file_id, "*", page == 0u, filter_cb, &fctx, &parsed))
@@ -2552,14 +2754,19 @@ i32 Smb2ListDirStream(u32 handle, const char* subpath, Smb2DirEntryCallback cb, 
             ok = false;
             break;
         }
-        if (parsed == 0u || m->client.last_status == kStatusNoMoreFiles)
+        if (m->client.last_status == kStatusNoMoreFiles)
+        {
+            complete = true;
+            break;
+        }
+        if (parsed == 0u)
         {
             break;
         }
     }
 
     (void)Smb2Close(&m->client, cr.file_id);
-    return ok ? static_cast<i32>(fctx.delivered) : -1;
+    return (ok && (complete || fctx.stopped)) ? static_cast<i32>(fctx.delivered) : -1;
 }
 
 i32 Smb2ListDir(u32 handle, const char* subpath, Smb2DirEntry* out_entries, u32 max_entries)

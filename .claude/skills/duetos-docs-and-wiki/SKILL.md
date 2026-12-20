@@ -67,7 +67,7 @@ block, take upstream, then regenerate. Never hand-resolve generated content.
 
 ## Command reference
 
-All commands run from the repo root, in bash (Git Bash or WSL — these are bash scripts).
+All commands run from the repo root, in bash (Git Bash or a Linux shell — these are bash scripts).
 
 | Command | What it does | Exit behaviour |
 |---------|--------------|----------------|
@@ -79,7 +79,7 @@ All commands run from the repo root, in bash (Git Bash or WSL — these are bash
 | `python3 tools/build/gen-wiki-auto.py wiki/reference/Win32-Surface-Status.md` | Limit regeneration to specific files | writes in place |
 | `bash tools/check-wiki-nav.sh` | Bidirectional sidebar check: every wiki page listed in `_Sidebar.md` and vice versa | exit 1 on issues |
 | `bash tools/check-wiki-quality.sh` | Stale hardcoded metrics in top-level pages, `_Template.md` presence, missing Audience/Execution-context/Maturity frontmatter blocks | exit 1 on issues; `--warn-only` to downgrade |
-| `bash tools/dev/check-local.sh` [inside WSL, scratch tree — see `duetos-build-and-env`] | Umbrella local gate; its wiki step runs nav + quality (skip with `--no-wiki`). It does NOT run sync-wiki.sh or gen-wiki-auto.py — run those yourself | per-step |
+| `bash tools/dev/check-local.sh` [Linux build host — see `duetos-build-and-env`] | Umbrella local gate; its wiki step runs nav + quality (skip with `--no-wiki`). It does NOT run sync-wiki.sh or gen-wiki-auto.py — run those yourself | per-step |
 
 **CI status (as of 2026-08-13):** none of these are wired into GitHub CI —
 `.github/workflows/build.yml` paths-ignores `docs/` and `wiki/`. Wiki hygiene is local
@@ -211,7 +211,7 @@ session touches one of these files, fix the rot in the same commit.
 ## Hazards
 
 - **NUL bytes silently disable the stale-reference check.** Historical incident
-  (`HANDOFF.md` ~line 105): `Design-Decisions.md` once held 3136 NUL bytes from a
+  (`docs/handoff-host-app-compat-2026-07-28.md` ~line 105): `Design-Decisions.md` once held 3136 NUL bytes from a
   concurrent append; `grep` classified it as binary and `sync-wiki.sh`'s stale-reference
   scan printed `Binary file ... matches` instead of working — masking a real stale path.
   If sync-wiki reports nothing for a huge file, verify first:
@@ -223,7 +223,7 @@ session touches one of these files, fix the rot in the same commit.
 
 - **Run `gen-wiki-auto.py` from bash, not a Windows shell.** It once corrupted the wiki
   when run on Windows (backslash paths and CRLF written into generated blocks —
-  `HANDOFF.md` ~line 102). The script now pins LF (`newline="\n"`) and POSIX paths
+  `docs/handoff-host-app-compat-2026-07-28.md` ~line 102). The script now pins LF (`newline="\n"`) and POSIX paths
   (`as_posix()`), so this is fixed at source — but the repo is LF-only, so keep doc
   tooling in Git Bash/WSL and check `git diff` for `^M` if a whole block shows as changed.
 - **`sync-wiki.sh check` still mutates nothing but `sync` writes 6 sections at once** —

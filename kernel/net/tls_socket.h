@@ -225,6 +225,16 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
                                 const u8 x25519_private[kTls13X25519Bytes],
                                 const u8 session_id[kTls13MaxSessionIdBytes]);
 
+/// As TlsSocketHandshakeWithKeys, additionally seeding the ephemeral secp256r1 scalar (32-byte big-endian, validated
+/// in [1, n-1]; nullptr = none). The scalar is used only if the server selects secp256r1 (TLS 1.2 ServerKeyExchange
+/// or a TLS 1.3 HelloRetryRequest); with none seeded such a selection fails the handshake closed. It is wiped once
+/// the protocol version is committed and the key is spent, whichever path is taken.
+bool TlsSocketHandshakeWithKeysP256(TlsSocketState* s, const TlsTransport& transport, const char* hostname,
+                                    const u8 client_random[kClientRandomBytes], const u8 pms[kPreMasterSecretBytes],
+                                    const u8 x25519_private[kTls13X25519Bytes],
+                                    const u8 session_id[kTls13MaxSessionIdBytes],
+                                    const u8* p256_private /* kP256ScalarBytes or nullptr */);
+
 /// Encrypt + transmit one application-data payload. Only valid after
 /// a successful handshake. Returns bytes of plaintext sent (== len)
 /// or <0 on error.

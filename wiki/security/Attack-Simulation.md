@@ -4,7 +4,7 @@
 >
 > **Execution context:** Kernel — boot-time probes + on-demand shell commands
 >
-> **Maturity:** v1 — 11 active attacks; deferred catalogue tracked
+> **Maturity:** v1 — 20 active attacks; deferred catalogue tracked
 
 ## Overview
 
@@ -84,7 +84,7 @@ process might attempt:
 | **Blue** | Detection | 256-entry security event ring (27 EventKinds) |
 | **Yellow** | Builder | Capability-gated syscall surface |
 | **Purple** | Coverage | Scorecard wrapping AttackSimRun with event-ring snapshot brackets |
-| **Green** | Hardening | W^X / SMEP / SMAP / NX / KASLR / CFI / FS write-rate guard |
+| **Green** | Hardening | W^X / SMEP / SMAP / NX / KASLR (UEFI-loader path only) / FS write-rate guard; CFI planned |
 | **Orange** | Education | Boot self-tests + IR runbook |
 | **White** | Policy | Default / Lab / Production / Forensic profiles compose Guard / Persistence / Blockguard modes atomically (`policy show / set / diff` shell command) |
 

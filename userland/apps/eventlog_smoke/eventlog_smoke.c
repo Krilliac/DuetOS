@@ -10,40 +10,29 @@
  * verifying that crash-reporting paths through event log
  * don't trap.
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[eventlog_smoke] starting\r\n");
+    SmokeOut("[eventlog_smoke] starting\r\n");
 
     HANDLE src = RegisterEventSourceW(NULL, L"DuetOSSmoke");
-    Out("[eventlog_smoke] RegisterEventSourceW = ");
-    Out(src != NULL ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[eventlog_smoke] RegisterEventSourceW = ");
+    SmokeExpect(src != NULL, "PASS\r\n", "FAIL\r\n");
 
     if (src != NULL)
     {
         const WCHAR* msg = L"smoke test";
         const WCHAR* msgs[1] = {msg};
         BOOL ok = ReportEventW(src, EVENTLOG_INFORMATION_TYPE, 0, 0, NULL, 1, 0, msgs, NULL);
-        Out("[eventlog_smoke] ReportEventW         = ");
-        Out(ok ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[eventlog_smoke] ReportEventW         = ");
+        SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
 
         BOOL d = DeregisterEventSource(src);
-        Out("[eventlog_smoke] DeregisterEventSource= ");
-        Out(d ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[eventlog_smoke] DeregisterEventSource= ");
+        SmokeExpect(d, "PASS\r\n", "FAIL\r\n");
     }
 
-    Out("[eventlog_smoke] done\r\n");
-    Out("[ring3-eventlog-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[eventlog_smoke] done\r\n");
+    SmokeFinish("ring3-eventlog-smoke");
 }

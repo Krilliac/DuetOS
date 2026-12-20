@@ -242,3 +242,5 @@ DUETOS_NATIVE_SYSCALL(SYS_WIN32_EXT_OP, 240, Dynamic, 0ULL, Dynamic, System, Mix
 DUETOS_NATIVE_SYSCALL(SYS_GDI_EXT, 241, Dynamic, 0ULL, Dynamic, Graphics, Mixed)
 DUETOS_NATIVE_SYSCALL(SYS_FILE_READ_AT, 242, Dynamic, 0ULL, Dynamic, Filesystem, Mixed)
 DUETOS_NATIVE_SYSCALL(SYS_FILE_WRITE_AT, 243, Static, (1ULL << ::duetos::core::kCapFsWrite), Dynamic, Filesystem, Mixed)
+DUETOS_NATIVE_SYSCALL(SYS_PTY_IOCTL, 244, Dynamic, 0ULL, Dynamic, Filesystem, Mixed)
+DUETOS_NATIVE_SYSCALL(SYS_FILE_SET_MODE, 245, Static, (1ULL << ::duetos::core::kCapFsWrite), Dynamic, Filesystem, Mixed)

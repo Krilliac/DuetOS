@@ -172,6 +172,12 @@ class MdnsResponder
     /// and returns true with `*out_reply_len > 0`. Returns false if malformed or no match.
     bool HandleQuery(const u8* query_pkt, usize query_len, u8* reply_buf, usize reply_cap, usize* out_reply_len) const;
 
+    /// Same as HandleQuery, but aware of the query source port. A source port other than
+    /// kMdnsPort is a legacy unicast query (RFC 6762 6.7): the reply echoes the query ID and
+    /// question section and caps every TTL at 10 seconds.
+    bool HandleQueryFrom(const u8* query_pkt, usize query_len, u16 src_port, u8* reply_buf, usize reply_cap,
+                         usize* out_reply_len) const;
+
     const char* Hostname() const { return m_hostname; }
     u32 ServiceCount() const;
 

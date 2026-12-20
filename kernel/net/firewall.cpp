@@ -21,6 +21,23 @@ constinit Action g_default_in = Action::Allow;
 constinit Action g_default_out = Action::Allow;
 constinit Stats g_stats = {};
 
+// Egress IPv4 first-fragment admissions. A non-first fragment carries no L4 header, so its "ports" would be
+// payload bytes the sender chooses; it is admitted only when the matching offset-0 fragment (same src, dst,
+// protocol and IP ID) was itself allowed by the rule walk recently. Guarded by g_firewall_lock.
+struct FragAdmit
+{
+    bool in_use;
+    u8 raw_proto;
+    u16 ident;
+    Ipv4Address src;
+    Ipv4Address dst;
+    u64 tick;
+};
+constexpr u32 kFragAdmitCap = 16;
+constexpr u64 kFragAdmitTtlTicks = 1000; // 10 s at 100 Hz: far beyond a sender's back-to-back fragment burst
+constinit FragAdmit g_frag_admit[kFragAdmitCap] = {};
+constinit u32 g_frag_admit_next = 0;
+
 // Recent-denial ring. `g_log_total` is the next sequence
 // number AND the count of denials ever recorded. Slot index
 // for sequence N is N % kFwLogCap. When `g_log_total >
@@ -195,6 +212,9 @@ void ConntrackResetLocked()
 {
     for (u32 i = 0; i < kConntrackCap; ++i)
         g_conntrack[i] = ConntrackEntry{};
+    for (u32 i = 0; i < kFragAdmitCap; ++i)
+        g_frag_admit[i] = FragAdmit{};
+    g_frag_admit_next = 0;
 }
 
 void ConntrackInsertOrRefreshLocked(Proto proto, Ipv4Address local_ip, u16 local_port, Ipv4Address peer_ip,
@@ -1128,6 +1148,57 @@ Action FwEvaluate(Direction dir, Proto proto, Ipv4Address src_ip, Ipv4Address ds
     return verdict;
 }
 
+Action FwEvaluateEgressIpv4Fragment(u8 raw_proto, Ipv4Address src_ip, Ipv4Address dst_ip, u16 ident,
+                                    bool first_fragment, Proto proto, u16 src_port, u16 dst_port, u8 tcp_flags,
+                                    u32* matched_index)
+{
+    if (first_fragment)
+    {
+        // Offset 0 carries the real L4 header: classify it normally, then remember the admission.
+        const Action verdict =
+            FwEvaluate(Direction::Egress, proto, src_ip, dst_ip, src_port, dst_port, tcp_flags, matched_index);
+        if (verdict == Action::Allow)
+        {
+            const u64 now = ::duetos::time::TickCount();
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_firewall_lock);
+            FragAdmit& slot = g_frag_admit[g_frag_admit_next % kFragAdmitCap];
+            g_frag_admit_next = (g_frag_admit_next + 1u) % kFragAdmitCap;
+            slot.in_use = true;
+            slot.raw_proto = raw_proto;
+            slot.ident = ident;
+            slot.src = src_ip;
+            slot.dst = dst_ip;
+            slot.tick = now;
+            sync::SpinLockRelease(g_firewall_lock, flags);
+        }
+        return verdict;
+    }
+
+    const u64 now = ::duetos::time::TickCount();
+    bool admitted = false;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_firewall_lock);
+    ++g_stats.egress_checked;
+    for (u32 i = 0; i < kFragAdmitCap; ++i)
+    {
+        const FragAdmit& e = g_frag_admit[i];
+        if (e.in_use && e.raw_proto == raw_proto && e.ident == ident && IpEq(e.src, src_ip) && IpEq(e.dst, dst_ip) &&
+            now - e.tick <= kFragAdmitTtlTicks)
+        {
+            admitted = true;
+            break;
+        }
+    }
+    if (!admitted)
+    {
+        ++g_stats.egress_denied;
+        (void)LogDenialLocked(Direction::Egress, proto, src_ip, dst_ip, 0, 0, kFwMaxRules, now);
+    }
+    sync::SpinLockRelease(g_firewall_lock, flags);
+    if (matched_index != nullptr)
+        *matched_index = kFwMaxRules;
+    return admitted ? Action::Allow : Action::Deny;
+}
+
 Action FwEvaluateV6(Direction dir, Proto proto, const Ipv6Address& src_ip, const Ipv6Address& dst_ip, u16 src_port,
                     u16 dst_port, u8 tcp_flags, u32* matched_index)
 {
@@ -1184,6 +1255,54 @@ Action FwEvaluateV6(Direction dir, Proto proto, const Ipv6Address& src_ip, const
             else
                 ++g_stats.egress_denied;
             (void)LogDenialV6Locked(dir, proto, src_ip, dst_ip, src_port, dst_port, kFwMaxRules, now);
+        }
+    }
+    sync::SpinLockRelease(g_firewall_lock, flags);
+
+    if (matched_index != nullptr)
+        *matched_index = matched;
+    return verdict;
+}
+
+Action FwEvaluateIcmpv6(Direction dir, const Ipv6Address& src_ip, const Ipv6Address& dst_ip, u8 icmp_type, u8 hop_limit,
+                        u32* matched_index)
+{
+    // RFC 4861 ND messages (RS 133, RA 134, NS 135, NA 136, Redirect 137) are only valid with hop limit 255.
+    const bool nd_message = hop_limit == 255u && icmp_type >= 133u && icmp_type <= 137u;
+    if (!nd_message)
+        return FwEvaluateV6(dir, Proto::Icmp, src_ip, dst_ip, 0, 0, 0, matched_index);
+
+    // NS/NA are the link's address resolution: no rule and no default policy may deny them, or an ICMP deny rule
+    // would cut IPv6 off from its neighbours. RS/RA/Redirect change host configuration, so explicit rules apply to
+    // them, but the default policy does not (default-deny must not break SLAAC unless the operator says so).
+    const bool always_allowed = icmp_type == 135u || icmp_type == 136u;
+    const u64 now = ::duetos::time::TickCount();
+    u32 matched = kFwMaxRules;
+    Action verdict = Action::Allow;
+
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_firewall_lock);
+    if (dir == Direction::Ingress)
+        ++g_stats.ingress_checked;
+    else
+        ++g_stats.egress_checked;
+    if (!always_allowed)
+    {
+        for (u32 i = 0; i < kFwMaxRules; ++i)
+        {
+            if (!RuleMatchesV6(g_rules[i], dir, Proto::Icmp, src_ip, dst_ip, 0, 0))
+                continue;
+            matched = i;
+            ++g_rules[i].hits;
+            verdict = g_rules[i].action;
+            if (verdict == Action::Deny)
+            {
+                if (dir == Direction::Ingress)
+                    ++g_stats.ingress_denied;
+                else
+                    ++g_stats.egress_denied;
+                (void)LogDenialV6Locked(dir, Proto::Icmp, src_ip, dst_ip, 0, 0, i, now);
+            }
+            break;
         }
     }
     sync::SpinLockRelease(g_firewall_lock, flags);

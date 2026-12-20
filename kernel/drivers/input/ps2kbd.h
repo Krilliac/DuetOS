@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/input/input_source.h"
 #include "util/result.h"
 #include "util/types.h"
 
@@ -150,6 +151,18 @@ enum KeyCode : u16
     kKeyF10,
     kKeyF11,
     kKeyF12,
+
+    // Secure Attention Key: Ctrl+Alt+Del on a local keyboard. Minted only by
+    // the SakFilter inside Ps2KeyboardReadEvent (secure_attention_key.h);
+    // the chord never reaches a consumer as kKeyDelete, and an injected event
+    // carrying this code is neutralised. Press edge only, never a release.
+    kKeySecureAttention = 0x1F0,
+
+    // Keypad '.' / Del as an injected key (HID usage 0x63). Not a key any
+    // consumer sees: the SakFilter turns it into the Delete of a Secure
+    // Attention chord (Ctrl+Alt held, local device) or into kKeyNone, the
+    // same rule the PS/2 decoder applies to its keypad Del scan code.
+    kKeyKeypadDelete = 0x1F1,
 };
 
 struct KeyEvent
@@ -157,8 +170,39 @@ struct KeyEvent
     u16 code;        // KeyCode value or printable-ASCII byte
     u8 modifiers;    // bitmask of KeyModifier
     bool is_release; // false = press (or auto-repeat), true = release
-    u8 _pad;
+    // Provenance: Local (0) for PS/2, USB-HID, BT-HID and virtio-input;
+    // Remote (kKeySourceRemote) for the drsh desktop channel, the RDP
+    // listener and the virtio-console RX worker (and an on-screen key a
+    // Remote pointer pressed); OnScreen for an on-screen key a Local pointer
+    // pressed; Internal for a kernel wake-up. Zero-initialised = Local.
+    InputSource source;
 };
+static_assert(sizeof(KeyEvent) == 6, "KeyEvent layout changed");
+
+/// KeyEvent::source values. Local (0) is the default for hardware input
+/// devices (PS/2, xHCI HID, virtio-input). Remote marks events pushed by a
+/// peer that is not a local keyboard (the drsh desktop channel, the
+/// virtio-console RX worker; any future injector such as an RDP listener MUST
+/// tag itself remote): owner-authority prompts refuse a password that any
+/// remote-tagged key helped to type (security/local_presence.h).
+/// Same values as InputSource (drivers/input/input_source.h); a Remote key
+/// is also dispatched on the Remote desktop line by the kbd reader task.
+///
+/// OnScreen marks keys typed on the on-screen keyboard from a Local pointer
+/// line (a key a Remote pointer pressed stays Remote: osk_key_event.h). The
+/// pointer drives it, so an on-screen key is never proof of a local
+/// keyboard: it cannot raise the Secure Attention Key, cannot form the
+/// Ctrl+Alt+K chord, and the secure screen ignores it
+/// (secure_attention_key.h). The kbd reader dispatches it on the Local line.
+///
+/// Internal marks an event the kernel made up to wake the keyboard reader
+/// (the broker's deferred-prompt wake-up). It carries no key and no modifier
+/// state, so nothing may read its empty modifier mask as "Ctrl and Alt are
+/// up": the Secure Attention filter ignores it, like every non-local event.
+inline constexpr InputSource kKeySourceLocal = InputSource::Local;
+inline constexpr InputSource kKeySourceRemote = InputSource::Remote;
+inline constexpr InputSource kKeySourceOnScreen = InputSource::OnScreen;
+inline constexpr InputSource kKeySourceInternal = InputSource::Internal;
 
 /// Block the calling task until the next keyboard edge (press or
 /// release) resolves to a KeyEvent. Modifier-only transitions update
@@ -183,7 +227,8 @@ Ps2Stats Ps2KeyboardStats();
 /// by the xHCI HID keyboard path, which produces KeyEvents
 /// directly (no scancodes). Thread-safe with respect to the PS/2
 /// IRQ: both paths append to a ring that Ps2KeyboardReadEvent
-/// drains first (before falling back to scancode decode).
+/// serves in turn with the PS/2 scan-code ring (one injected event,
+/// then one scan-code byte, while both hold data).
 ///
 /// Currently single-producer-per-caller; the HID polling task is
 /// the only external producer in v0. Overflow drops the oldest

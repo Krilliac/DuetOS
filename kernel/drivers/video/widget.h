@@ -209,6 +209,23 @@ WindowHandle WindowRegister(const WindowChrome& chrome, const char* title);
 /// active state without re-ordering).
 void WindowRaise(WindowHandle h);
 
+/// Undo WindowRegister's unconditional activation for a window whose creator
+/// was refused the foreground: make `h` the active window again (or none when
+/// `h` is not a valid window). Caller holds CompositorLock.
+void WindowRestoreActive(WindowHandle h);
+
+/// Bury a window whose creator/shower was refused the foreground: move it to
+/// the very bottom of z-order and exclude it from every kernel focus fallback
+/// (close/minimize/hide/workspace switch) until WindowRaise explicitly
+/// activates it. It cannot cover the user's window and cannot inherit the
+/// keyboard when the active window goes away. No-op for the active window.
+/// Caller holds CompositorLock.
+void WindowDemoteBelowActive(WindowHandle h);
+
+/// Make `h` visible without activating it; it is buried as by
+/// WindowDemoteBelowActive. Caller holds CompositorLock.
+void WindowShowNoActivateLocked(WindowHandle h);
+
 /// Currently active window handle, or `kWindowInvalid` if
 /// none. Active == focused for keyboard routing purposes and
 /// highlighted in title-bar chrome.
@@ -685,6 +702,12 @@ u32 WindowReapByOwner(u64 pid);
 void WindowMessageIdentitySelfTest();
 bool WindowMessageIdentitySelfTestPassed();
 
+/// Foreground-lock boot self-test: a window refused activation sits at the
+/// bottom of z-order and does not inherit the keyboard when the active window
+/// is closed or hidden; an explicit WindowRaise lifts the exclusion.
+void WindowForegroundLockSelfTest();
+bool WindowForegroundLockSelfTestPassed();
+
 enum class WindowMsgWaitResult : u8
 {
     Woken,
@@ -1019,7 +1042,26 @@ constexpr u32 kWindowClipboardHistoryDepth = 8;
 /// A null pointer clears the clipboard. The previous value is
 /// pushed onto the history ring (deduped — setting the same text
 /// twice in a row leaves the ring unchanged).
+/// The clipboard remembers which line wrote it: Local only when the caller
+/// is dispatching the local console's input (CurrentDesktopInputSource).
+/// Caller holds the compositor lock.
 void WindowClipboardSetText(const char* text);
+
+/// As WindowClipboardSetText for a writer that is not desktop input at all
+/// (the Win32 clipboard syscall: any ring-3 process). The text is recorded
+/// as not Local whatever line the calling task is on.
+void WindowClipboardSetTextUntrusted(const char* text);
+
+/// True when the active clipboard text was written, or chosen from the
+/// history ring (WindowClipboardHistoryRotate), by anything other than the
+/// local console. Such text must never reach the kernel shell with Local
+/// authority. Caller holds the compositor lock.
+bool WindowClipboardIsRemoteOrigin();
+
+/// Wipe the active clipboard and the whole history ring (every byte, not
+/// only the lengths). Desktop handover scrub; unlike SetText("") it pushes
+/// nothing onto the history. Caller holds the compositor lock.
+void WindowClipboardClear();
 
 /// Copy current clipboard text into `dst` (cap = buffer size
 /// including NUL). Returns the stored length (bytes without

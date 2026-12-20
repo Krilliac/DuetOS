@@ -8,7 +8,7 @@
 > **Maturity:** active — TLS 1.3 (RFC 8446, `TLS_AES_128_GCM_SHA256` + X25519)
 > and TLS 1.2 ECDHE-ECDSA (`0xC02B`) / ECDHE-RSA (`0xC02F`) over X25519 + RSA
 > (`0x009C`) fallback land end-to-end, with uncompressed & compressed P-256 /
-> P-384 EC point support; `wget https://` and the browser negotiate TLS 1.3
+> P-384 / P-521 EC point support; `wget https://` and the browser negotiate TLS 1.3
 > automatically via `TlsSocketConnect`
 
 ## Overview
@@ -156,11 +156,11 @@ documents the shipped client and its known limits.
   (512 bytes for the modulus, 32 for the exponent). Nothing is truncated;
   an over-long exponent used to be clamped to its leading 16 bytes, which
   made this parser accept a different key from the one the CA signed.
-- Embedded root store (`x509_verify.cpp:1063`–`1209`) — DigiCert, Amazon,
+- Embedded root store (`x509_verify.cpp`, the embedded anchor table) — DigiCert, Amazon,
   GlobalSign, GoDaddy/AffirmTrust, and ISRG (Let's Encrypt, incl. the
   RSA-4096 ISRG Root X1) roots, plus P-384 ECDSA roots (DigiCert Global
   Root G3, ISRG Root X2).
-- `net::ec` (`ec.cpp`) — ECDSA verify over NIST P-256 / P-384,
+- `net::ec` (`ec.cpp`) — ECDSA verify over NIST P-256 / P-384 / P-521,
   verify-only / fail-closed.
 
 ## Crypto primitives reused
@@ -173,7 +173,7 @@ documents the shipped client and its known limits.
 | RSA PKCS#1 v1.5 & RSASSA-PSS verify | `kernel/crypto/rsa.{h,cpp}` (SHA-256 / SHA-384 / SHA-512) |
 | BigInt (4096-bit) | `kernel/crypto/bigint.{h,cpp}` |
 | ASN.1 / X.509 DER | `kernel/crypto/asn1.{h,cpp}`, `x509.{h,cpp}` |
-| ECDSA P-256 / P-384 | `kernel/net/ec.{h,cpp}` |
+| ECDSA P-256 / P-384 / P-521 | `kernel/net/ec.{h,cpp}` |
 | Ed25519 (RFC 8032) | `kernel/crypto/ed25519.{h,cpp}` |
 | TCP socket | `SYS_SOCKET_OP` |
 
@@ -183,7 +183,7 @@ The untrusted byte-walkers — TLS 1.2 record/handshake/ServerHello/Certificate/
 parsers AND TLS 1.3 ServerHello/HRR, EncryptedExtensions, Certificate,
 CertificateVerify, and inner-plaintext padding-strip parsers (`duetos_tls13_*`) —
 are implemented in the `duetos_tls` Rust crate (`kernel/net/tls_rust/src/lib.rs`,
-`no_std`, FFI-walled, 80 hosted tests, fuzzed by `tests/fuzz/fuzz_tls.cpp`
+`no_std`, FFI-walled, 101 hosted tests, fuzzed by `tests/fuzz/fuzz_tls.cpp`
 selectors 0–9). They are **live**, not dead: `tls.cpp` and `tls13.cpp` delegate
 directly to `duetos_tls_*` / `duetos_tls13_*`. The C++ side owns the public API,
 the TLS 1.3/1.2 state machines, HKDF/X25519/AEAD/signature crypto, and the cert
@@ -203,7 +203,7 @@ Each layer pins a known-answer vector at boot (grep the serial transcript):
 - `[bigint] PASS` (incl. RSA-4096), `[asn1] PASS`, `[rsa] PASS`,
   `[x509] PASS`, `[aes-gcm] PASS`, `[sha512-selftest] PASS (fips180-4 kats + streaming)`,
   `[ed25519-selftest] PASS (rfc8032 kats + malleability-reject)`.
-- `[ec-selftest] PASS (P-256+P-384, 4 pos / 4 neg)`.
+- `[ec-selftest] PASS (P-256+P-384+P-521 ECDSA verify + SEC1 compressed 0x02/0x03 decompression)`.
 - `[x509-verify-selftest] PASS (… basicConstraints+keyUsage issuer gate;
   …)` — parses every embedded anchor and self-signature-verifies one
   representative per signature family (1 RSA + 1 ECDSA); a full
@@ -252,23 +252,24 @@ Sourced from live `// GAP:` markers — re-derive with
   with strict RFC 5280 inner TBS == outer `signatureAlgorithm` equality
   and RSA public-key sanity enforcement (odd modulus, odd `e >= 3`,
   `e < n`, RFC 8017 padding floors).
-  - `x509_verify.cpp` (`ParseEcSpki`) — P-521 (and other non-P-256/P-384
-    curves) not supported.
+  - `x509_verify.cpp` (`ParseEcSpki`) — curves other than NIST P-256 /
+    P-384 / P-521 are not supported.
   - `x509_verify.cpp` (`VerifySig` / `IssuerSigns`) — legacy SHA-1
     (`sha1WithRSA`, `ecdsa-with-SHA1`) intentionally refused; `Ed448`
     fails closed.
 - **Chain depth capped at `kMaxChainDepth = 4`** (`leaf` + up to 3
   intermediate CAs + root anchor), cycle-free and honoring
   `pathLenConstraint` at every hop.
-- **Only three extensions are decoded** — basicConstraints, keyUsage and
-  subjectAltName. Because an unrecognised *critical* extension now
-  rejects the certificate (RFC 5280 §6.1.4(k)), the practical limit is
-  that a chain marking name constraints, policy constraints or
-  extendedKeyUsage **critical** fails closed rather than connecting. That
-  is the safe direction, but it is a real interop limit: widen the set by
-  *implementing* an extension, never by ignoring it. Unknown
-  **non**-critical extensions (SKI, AKI, certificatePolicies, AIA, SCTs)
-  are ignored as §4.2 directs. Dump a failing chain's extensions with
+- **Eight extensions are decoded** — basicConstraints, keyUsage,
+  subjectAltName, extendedKeyUsage, nameConstraints and TLS Feature, plus
+  (non-critical only) authorityInfoAccess and cRLDistributionPoints. Because an
+  unrecognised *critical* extension rejects the certificate (RFC 5280
+  §6.1.4(k)), the practical limit is that a chain marking policy constraints or
+  inhibitAnyPolicy **critical** fails closed rather than connecting. That is
+  the safe direction, but it is a real interop limit: widen the set by
+  *implementing* an extension, never by ignoring it. Unknown **non**-critical
+  extensions (SKI, AKI, certificatePolicies, SCTs) are ignored as §4.2 directs.
+  Dump a failing chain's extensions with
   `tools/test/x509-embedded-extensions.py --der chain.pem`.
 - **Full subjectAltName `dNSName` traversal** — the first 16 entries
   are cached on `ParsedCert` and `HostMatches` walks the full validated
@@ -307,7 +308,7 @@ Sourced from live `// GAP:` markers — re-derive with
   and P-521 (`secp521r1`, Mersenne $p = 2^{521}-1$ arithmetic) with strict
   quadratic-residue and parity verification.
 - **No cert verifier installed by default for non-browser callers**
-  (`tls_socket.cpp:165`) — a caller that never calls
+  (`tls_socket.cpp`, the chain-verify step) — a caller that never calls
   `TlsSocketSetVerifier` fails closed (refuses the server chain). Browser /
   `wget` callers install `net::x509::Verify`; loopback self-tests install an
   explicit test verifier.
@@ -317,7 +318,7 @@ Sourced from live `// GAP:` markers — re-derive with
   (`CertificateRequest` → client `Certificate` + `CertificateVerify`),
   freestanding CRL & OCSP BasicResponse revocation + TLS 1.3 OCSP stapling,
   and constant-time crypto hygiene (`wipe.h` barriers + branchless `aes_gcm`)
-  are implemented and verified in `tls_rust` (96/96 tests), `fuzz_tls`, and
+  are implemented and verified in `tls_rust` (101/101 tests), `fuzz_tls`, and
   `tests/host/test_tls13.cpp` + `test_tls12_ecdhe.cpp` + `test_crypto_tls_wave12.cpp`.
 - **Record streaming is independent of TCP segmentation.** TLS 1.2
   `ConnectionFeed` reports a record split across reads as *incomplete*
@@ -351,11 +352,27 @@ Sourced from live `// GAP:` markers — re-derive with
 - **TLS 1.2 warning alerts other than `close_notify` are fatal**
   (`tls.cpp` `ConnectionDecryptApp` GAP), and so is a HelloRequest on an
   established connection.
-- **`supported_groups` = { x25519 } only** (`tls13.cpp` GAP). A strict
-  TLS 1.2 server whose ECDSA certificate sits on P-256/P-384 will not
-  select ECDHE-ECDSA (RFC 8422 §5.1). Advertising secp256r1 would let
-  servers pick an ECDHE group this client cannot compute, because there is
-  no constant-time P-256 ECDH. That is the change to make first.
+- **`supported_groups` = { x25519, secp256r1 }** (`kClientSupportedGroups` in
+  `tls.h`, written by every ClientHello builder: the TLS 1.2-only one in
+  `tls.cpp` and the TLS 1.3-capable ones in `tls13.cpp`). secp256r1 is
+  computed by the constant-time `kernel/crypto/p256.{h,cpp}` (RFC 5903 KATs
+  in `test_p256_ecdh`). It is used in two places only: a TLS 1.2 ECDHE
+  ServerKeyExchange with `named_curve` 0x0017 and a 65-byte uncompressed
+  point (the Rust walker, `duetos_tls_parse_server_key_exchange`, checks
+  the length and the 0x04 prefix; `tls.cpp` validates the point on the
+  curve before any scalar multiplication), and a TLS 1.3 HelloRetryRequest
+  that selects 0x0017 (ClientHello2 then carries exactly one 65-byte share;
+  the ServerHello share must be 65 bytes and the secret is the X
+  coordinate). The first-flight TLS 1.3 key_share stays a single x25519 share.
+  The ephemeral scalar is rejection-sampled in `tls_socket.cpp` (`tls.cpp`
+  / `tls13.cpp` stay RNG-free) and is wiped when x25519 is chosen, when the
+  premaster is derived, when TLS 1.3 is committed (TLS 1.2 copy) and when the
+  ServerHello is consumed (TLS 1.3 copy). GAP: no secp384r1 (no
+  constant-time P-384 ECDH, so it is never advertised) and no secp256r1
+  first-flight key_share (an HRR costs one extra round trip against servers
+  that prefer it). The groups list is kept to what the client can finish: a group
+  offered without the matching key-exchange path would let a server pick one the
+  handshake cannot complete.
 
 ## Troubleshooting
 
@@ -363,11 +380,11 @@ Sourced from live `// GAP:` markers — re-derive with
   the client doesn't implement (anything outside the RSA + ECDHE-ECDSA
   AES-128-GCM baseline). Check the server's offered suites.
 - **Chain verification fails on a site other browsers accept** — most
-  often a certificate outside the supported set in Known Limits (a P-521
-  SPKI in the chain, SHA-1, Ed448), a chain deeper than `kMaxChainDepth`,
+  often a certificate outside the supported set in Known Limits (SHA-1, Ed448, a curve
+  other than P-256 / P-384 / P-521), a chain deeper than `kMaxChainDepth`,
   or an unimplemented critical extension. These fail closed by design.
 - **HTTPS "connects" but trusts anything** — the caller never installed a
-  verifier (`tls_socket.cpp:174`). Call `TlsSocketSetVerifier`.
+  verifier (`tls_socket.cpp`, "no cert verifier installed"). Call `TlsSocketSetVerifier`.
 
 ## Related Pages
 

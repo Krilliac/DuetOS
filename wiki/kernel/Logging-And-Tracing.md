@@ -45,6 +45,14 @@ shell can adjust at runtime (`klog scope mm trace`, etc.).
   non-destructive.
 - **Window sink** — once the compositor is up, a Kernel Log window
   (rendered through `kernel/apps/`) tails the ring into a window.
+- **Text mirror** (`core::SetLogMirror`) — one optional hook, called from
+  `EmitTeeLine` with the same assembled record as the tee and the line
+  sink (no timestamp, no colour, trailing newline, at most 383 bytes),
+  after the runtime level/area filter and the serial write, with no level
+  floor of its own. It runs in whatever context logged (task, IRQ, NMI,
+  panic) with arbitrary locks held, so the callee may only copy into its
+  own bounded buffer. Today the virtio-console klog mirror is the only
+  user (see [Virtio](../drivers/Virtio.md)).
 
 ## Log Persistence
 
@@ -138,6 +146,17 @@ module list omitted: DLL ledger busy` and carries an empty module
 list. Each build owns its write cursor, so the buffer cannot be
 overrun even by a build that bypassed the claim.
 
+The shell `lastdump` reads the buffer back only through
+`ReadLastMinidump`, which copies the bytes under the same emit claim
+(IRQs off for the copy) and answers "busy" while a dump is being built
+or persisted; nothing outside `minidump.cpp` ever holds a pointer into
+the buffer. Every build, the boot self-tests included, clears the
+"last dump" length first, so `lastdump` never reports a self-test's
+synthetic bytes as a crash. A ring-3 dump only try-locks the disk
+(trap context, IRQs off): when the device is busy the persist line
+reads `[minidump] disk persist SKIPPED (NVMe busy)` (or AHCI), and the
+boot `disk-persist self-test` prints `SKIP (... busy)`, not FAIL.
+
 The event-trace (`tracer dump`) and PMU sample (`perf dump`) rings
 read every slot under a per-slot ticket sequence lock (odd while a
 writer fills it, even = that ticket published): a snapshot returns a
@@ -147,6 +166,21 @@ or rewritten mid-copy is skipped, never returned as a record stitched
 from two events. A writer that finds its slot mid-write by another
 writer a lap away drops its own record instead of waiting (it still
 counts in the ring total), since both writers can run in NMI context.
+
+A PMU sample is 80 bytes: RIP, tick, CPU, pid, caller count and up to
+6 frame-pointer return addresses captured in the NMI handler. The
+writer stores and the reader loads every field word by word with
+relaxed atomics between the two sequence checks, so a copy can never
+pair one sample's RIP with another sample's CPU, pid or callers.
+`perf dump` prints `cpu=` and `pid=` per sample and the first caller
+after `<-`.
+`tracer reset` / the event-trace domain restart (`EventTraceReset`) and
+the perf domain restart (`PerfReset`) are safe while writers run: the
+ticket counter never rewinds and no sequence value is reused. A reset
+moves a per-ring base up to the counter; counters and snapshots only
+see tickets claimed after it, so a writer that claimed a ticket before
+the reset and publishes after it is simply invisible, and the slot it
+used stays claimable.
 
 ## Code Path Coverage
 

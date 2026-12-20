@@ -23,16 +23,7 @@
  *
  * Exit code: 0 on full PASS, 1 on any FAIL.
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0, len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 /* .tls raw template. First 4 bytes are the sentinel 0xAABBCCDD
  * (little-endian) so a correct loader copy is observable. */
@@ -108,16 +99,16 @@ static DWORD WINAPI Worker(LPVOID arg)
 void __cdecl mainCRTStartup(void)
 {
     int fail = 0;
-    Out("[tls_pe] starting\r\n");
+    SmokeOut("[tls_pe] starting\r\n");
 
     /* 1. TLS callback ran before entry? */
     if (g_cb_ran == 0xC0DEu && g_cb_reason == DLL_PROCESS_ATTACH)
     {
-        Out("[tls_pe] tls-callback-before-entry: PASS\r\n");
+        SmokeOut("[tls_pe] tls-callback-before-entry: PASS\r\n");
     }
     else
     {
-        Out("[tls_pe] tls-callback-before-entry: FAIL\r\n");
+        SmokeFail("[tls_pe] tls-callback-before-entry: FAIL\r\n");
         fail = 1;
     }
 
@@ -126,7 +117,7 @@ void __cdecl mainCRTStartup(void)
     void** tls_array = (void**)__readgsqword(0x58);
     if (tls_array == 0)
     {
-        Out("[tls_pe] static-tls: FAIL (TEB+0x58 null)\r\n");
+        SmokeFail("[tls_pe] static-tls: FAIL (TEB+0x58 null)\r\n");
         fail = 1;
     }
     else
@@ -134,7 +125,7 @@ void __cdecl mainCRTStartup(void)
         unsigned char* block = (unsigned char*)tls_array[_tls_index];
         if (block == 0)
         {
-            Out("[tls_pe] static-tls: FAIL (slot null)\r\n");
+            SmokeFail("[tls_pe] static-tls: FAIL (slot null)\r\n");
             fail = 1;
         }
         else
@@ -143,11 +134,11 @@ void __cdecl mainCRTStartup(void)
                                ((unsigned int)block[3] << 24);
             if (got == 0xAABBCCDDu)
             {
-                Out("[tls_pe] static-tls-template-copied: PASS\r\n");
+                SmokeOut("[tls_pe] static-tls-template-copied: PASS\r\n");
             }
             else
             {
-                Out("[tls_pe] static-tls-template-copied: FAIL\r\n");
+                SmokeFail("[tls_pe] static-tls-template-copied: FAIL\r\n");
                 fail = 1;
             }
         }
@@ -164,7 +155,7 @@ void __cdecl mainCRTStartup(void)
         HANDLE th = CreateThread(0, 0, Worker, 0, 0, &tid);
         if (th == 0)
         {
-            Out("[tls_pe] per-thread-tls: FAIL (CreateThread)\r\n");
+            SmokeFail("[tls_pe] per-thread-tls: FAIL (CreateThread)\r\n");
             fail = 1;
         }
         else
@@ -172,35 +163,35 @@ void __cdecl mainCRTStartup(void)
             WaitForSingleObject(th, 0xFFFFFFFFu);
             if (!g_worker_ok)
             {
-                Out("[tls_pe] per-thread-tls-template: FAIL (worker block/template)\r\n");
+                SmokeFail("[tls_pe] per-thread-tls-template: FAIL (worker block/template)\r\n");
                 fail = 1;
             }
             else
             {
-                Out("[tls_pe] per-thread-tls-template: PASS\r\n");
+                SmokeOut("[tls_pe] per-thread-tls-template: PASS\r\n");
             }
             if (g_thread_attach >= 1u)
             {
-                Out("[tls_pe] dll-thread-attach: PASS\r\n");
+                SmokeOut("[tls_pe] dll-thread-attach: PASS\r\n");
             }
             else
             {
-                Out("[tls_pe] dll-thread-attach: FAIL\r\n");
+                SmokeFail("[tls_pe] dll-thread-attach: FAIL\r\n");
                 fail = 1;
             }
             if (mb != 0 && rd32(mb + 4) == 0x11111111u)
             {
-                Out("[tls_pe] per-thread-tls-independence: PASS\r\n");
+                SmokeOut("[tls_pe] per-thread-tls-independence: PASS\r\n");
             }
             else
             {
-                Out("[tls_pe] per-thread-tls-independence: FAIL\r\n");
+                SmokeFail("[tls_pe] per-thread-tls-independence: FAIL\r\n");
                 fail = 1;
             }
         }
     }
 
-    Out(fail ? "[tls_pe] RESULT FAIL\r\n" : "[tls_pe] RESULT PASS\r\n");
-    Out("[tls_pe] done\r\n");
-    ExitProcess(fail ? 1u : 0u);
+    SmokeExpect(!(fail), "[tls_pe] RESULT PASS\r\n", "[tls_pe] RESULT FAIL\r\n");
+    SmokeOut("[tls_pe] done\r\n");
+    SmokeExit();
 }

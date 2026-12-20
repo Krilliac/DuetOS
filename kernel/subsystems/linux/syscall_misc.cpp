@@ -741,7 +741,7 @@ i64 DoSysinfo(u64 user_info)
         u32 mem_unit;
         u8 pad2[4];
     } info;
-    info.uptime = static_cast<i64>(NowNs() / 1'000'000'000ull);
+    info.uptime = static_cast<i64>(BoottimeNowNs() / 1'000'000'000ull);
     info.loads[0] = 0;
     info.loads[1] = 0;
     info.loads[2] = 0;

@@ -13,17 +13,7 @@
  *   GlobalGetAtomNameA
  *   GlobalDeleteAtom
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 static int StrEqA(const char* a, const char* b)
 {
@@ -39,37 +29,37 @@ static int StrEqA(const char* a, const char* b)
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[atom_smoke] starting\r\n");
+    SmokeOut("[atom_smoke] starting\r\n");
 
     /* Global atom table. */
     {
         ATOM a = GlobalAddAtomA("DuetOSTestAtom");
-        Out("[atom_smoke] GlobalAddAtomA      = ");
-        Out(a != 0 ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[atom_smoke] GlobalAddAtomA      = ");
+        SmokeExpect(a != 0, "PASS\r\n", "FAIL\r\n");
 
         ATOM b = GlobalFindAtomA("DuetOSTestAtom");
-        Out("[atom_smoke] GlobalFindAtomA     = ");
-        Out(b == a && b != 0 ? "PASS (matches)\r\n" : "FAIL\r\n");
+        SmokeOut("[atom_smoke] GlobalFindAtomA     = ");
+        SmokeExpect(b == a && b != 0, "PASS (matches)\r\n", "FAIL\r\n");
 
         char buf[32] = {0};
         UINT n = GlobalGetAtomNameA(a, buf, 32);
-        Out("[atom_smoke] GlobalGetAtomNameA  = ");
-        Out(n > 0 && StrEqA(buf, "DuetOSTestAtom") ? "PASS (round-trip)\r\n" : "FAIL\r\n");
+        SmokeOut("[atom_smoke] GlobalGetAtomNameA  = ");
+        SmokeExpect(n > 0 && StrEqA(buf, "DuetOSTestAtom"), "PASS (round-trip)\r\n", "FAIL\r\n");
 
         ATOM dr = GlobalDeleteAtom(a);
-        Out("[atom_smoke] GlobalDeleteAtom    = ");
-        Out(dr == 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[atom_smoke] GlobalDeleteAtom    = ");
+        SmokeExpect(dr == 0, "PASS\r\n", "FAIL\r\n");
     }
 
     /* Local atom table (shares the same backing in many impls). */
     {
         ATOM a = AddAtomA("LocalTestAtom");
-        Out("[atom_smoke] AddAtomA            = ");
-        Out(a != 0 ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[atom_smoke] AddAtomA            = ");
+        SmokeExpect(a != 0, "PASS\r\n", "FAIL\r\n");
 
         ATOM b = FindAtomA("LocalTestAtom");
-        Out("[atom_smoke] FindAtomA           = ");
-        Out(b == a && b != 0 ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[atom_smoke] FindAtomA           = ");
+        SmokeExpect(b == a && b != 0, "PASS\r\n", "FAIL\r\n");
 
         DeleteAtom(a);
     }
@@ -77,11 +67,10 @@ void __cdecl mainCRTStartup(void)
     /* FindAtom on a non-existent atom → 0. */
     {
         ATOM a = GlobalFindAtomA("DuetOSDefinitelyMissing");
-        Out("[atom_smoke] GlobalFindAtomA(?)  = ");
-        Out(a == 0 ? "PASS (not found)\r\n" : "FAIL (false positive)\r\n");
+        SmokeOut("[atom_smoke] GlobalFindAtomA(?)  = ");
+        SmokeExpect(a == 0, "PASS (not found)\r\n", "FAIL (false positive)\r\n");
     }
 
-    Out("[atom_smoke] done\r\n");
-    Out("[ring3-atom-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[atom_smoke] done\r\n");
+    SmokeFinish("ring3-atom-smoke");
 }

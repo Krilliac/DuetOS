@@ -3,6 +3,8 @@
 #include "arch/x86_64/serial.h"
 #include "crypto/block_loop.h"
 #include "crypto/wipe.h"
+#include "debug/probes.h"
+#include "util/compiler.h"
 
 namespace duetos::crypto
 {
@@ -26,7 +28,7 @@ inline void Xor16(u8* dst, const u8* a, const u8* b)
 // Z ^= V; then advance V by one bit (right-shift across the
 // 16-byte big-endian word, XOR with R = 0xE100... when the
 // shifted-out bit was 1).
-void GfMul(u8 Z[16], const u8 X[16], const u8 Y[16])
+DUETOS_NO_SANITIZE_WRAP void GfMul(u8 Z[16], const u8 X[16], const u8 Y[16])
 {
     u8 V[16];
     ScopeWipe wipe_v{V, sizeof(V)};
@@ -236,36 +238,54 @@ bool AesGcm128Decrypt(const u8 key[kAes128KeyBytes], const u8 iv[kGcmIvBytes], c
 // Self-test (NIST SP 800-38D test vectors, AES-128-GCM)
 // ---------------------------------------------------------------------------
 
-void AesGcmSelfTest()
+const AesGcmSelfTestExpect kAesGcmSelfTestExpect = {
+    // NIST SP 800-38D vector 1 (empty PT / AAD, zero key + IV): tag.
+    {0x58, 0xE2, 0xFC, 0xCE, 0xFA, 0x7E, 0x30, 0x61, 0x36, 0x7F, 0x1D, 0x57, 0xA4, 0xE7, 0x45, 0x5A},
+    // Vector 2 (16 zero bytes PT): ciphertext.
+    {0x03, 0x88, 0xDA, 0xCE, 0x60, 0xB6, 0xA3, 0x92, 0xF3, 0x28, 0xC2, 0xB9, 0x71, 0xB2, 0xFE, 0x78},
+    // Vector 2: tag.
+    {0xAB, 0x6E, 0x47, 0xD4, 0x2C, 0xEC, 0x13, 0xBD, 0xF5, 0x3A, 0x67, 0xB2, 0x12, 0x57, 0xBD, 0xDF},
+};
+
+namespace
+{
+
+// Every failure path prints the grep-able line AND fires kBootSelftestFail
+// (the same verdict probe blake2s / chacha20-poly1305 use), so the boot
+// report counts it instead of relying on a bare FAIL line being scraped.
+void SelfTestFail(const char* line, u32 code)
+{
+    arch::SerialWrite(line);
+    KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, code);
+}
+
+} // namespace
+
+void AesGcmSelfTestWith(const AesGcmSelfTestExpect& want)
 {
     using arch::SerialWrite;
 
     // Vector 1: empty PT + empty AAD with the all-zero key/IV.
-    // Expected tag: 58e2fccefa7e3061367f1d57a4e7455a.
     {
         const u8 key[16] = {0};
         const u8 iv[12] = {0};
         u8 tag[16];
         if (!AesGcm128Encrypt(key, iv, nullptr, 0, nullptr, 0, nullptr, tag))
         {
-            SerialWrite("[aes-gcm] FAIL v1-encrypt\n");
+            SelfTestFail("[aes-gcm] FAIL v1-encrypt\n", 0x6C01u);
             return;
         }
-        const u8 want[16] = {0x58, 0xE2, 0xFC, 0xCE, 0xFA, 0x7E, 0x30, 0x61,
-                             0x36, 0x7F, 0x1D, 0x57, 0xA4, 0xE7, 0x45, 0x5A};
         for (u32 i = 0; i < 16; ++i)
         {
-            if (tag[i] != want[i])
+            if (tag[i] != want.v1_tag[i])
             {
-                SerialWrite("[aes-gcm] FAIL v1-tag\n");
+                SelfTestFail("[aes-gcm] FAIL v1-tag\n", 0x6C02u);
                 return;
             }
         }
     }
 
     // Vector 2: 16-byte all-zero PT, empty AAD, all-zero key/IV.
-    // Expected CT: 0388dace60b6a392f328c2b971b2fe78.
-    // Expected tag: ab6e47d42cec13bdf53a67b21257bddf.
     {
         const u8 key[16] = {0};
         const u8 iv[12] = {0};
@@ -274,23 +294,19 @@ void AesGcmSelfTest()
         u8 tag[16];
         if (!AesGcm128Encrypt(key, iv, nullptr, 0, pt, 16, ct, tag))
         {
-            SerialWrite("[aes-gcm] FAIL v2-encrypt\n");
+            SelfTestFail("[aes-gcm] FAIL v2-encrypt\n", 0x6C03u);
             return;
         }
-        const u8 want_ct[16] = {0x03, 0x88, 0xDA, 0xCE, 0x60, 0xB6, 0xA3, 0x92,
-                                0xF3, 0x28, 0xC2, 0xB9, 0x71, 0xB2, 0xFE, 0x78};
-        const u8 want_tag[16] = {0xAB, 0x6E, 0x47, 0xD4, 0x2C, 0xEC, 0x13, 0xBD,
-                                 0xF5, 0x3A, 0x67, 0xB2, 0x12, 0x57, 0xBD, 0xDF};
         for (u32 i = 0; i < 16; ++i)
         {
-            if (ct[i] != want_ct[i])
+            if (ct[i] != want.v2_ct[i])
             {
-                SerialWrite("[aes-gcm] FAIL v2-ct\n");
+                SelfTestFail("[aes-gcm] FAIL v2-ct\n", 0x6C04u);
                 return;
             }
-            if (tag[i] != want_tag[i])
+            if (tag[i] != want.v2_tag[i])
             {
-                SerialWrite("[aes-gcm] FAIL v2-tag\n");
+                SelfTestFail("[aes-gcm] FAIL v2-tag\n", 0x6C05u);
                 return;
             }
         }
@@ -299,14 +315,14 @@ void AesGcmSelfTest()
         u8 rt[16];
         if (!AesGcm128Decrypt(key, iv, nullptr, 0, ct, 16, tag, rt))
         {
-            SerialWrite("[aes-gcm] FAIL v2-decrypt\n");
+            SelfTestFail("[aes-gcm] FAIL v2-decrypt\n", 0x6C06u);
             return;
         }
         for (u32 i = 0; i < 16; ++i)
         {
             if (rt[i] != 0)
             {
-                SerialWrite("[aes-gcm] FAIL v2-rt\n");
+                SelfTestFail("[aes-gcm] FAIL v2-rt\n", 0x6C07u);
                 return;
             }
         }
@@ -317,12 +333,17 @@ void AesGcmSelfTest()
         bad_tag[0] ^= 0x80;
         if (AesGcm128Decrypt(key, iv, nullptr, 0, ct, 16, bad_tag, rt))
         {
-            SerialWrite("[aes-gcm] FAIL v2-tampered-tag-still-passed\n");
+            SelfTestFail("[aes-gcm] FAIL v2-tampered-tag-still-passed\n", 0x6C08u);
             return;
         }
     }
 
     SerialWrite("[aes-gcm] PASS (NIST KAT v1 + v2 + round-trip + tamper)\n");
+}
+
+void AesGcmSelfTest()
+{
+    AesGcmSelfTestWith(kAesGcmSelfTestExpect);
 }
 
 } // namespace duetos::crypto

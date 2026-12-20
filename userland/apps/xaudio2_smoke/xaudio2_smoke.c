@@ -10,25 +10,16 @@
  *   IXAudio2::StartEngine / StopEngine
  *   IXAudio2Voice::DestroyVoice
  */
-#include <windows.h>
+#include "smoke_common.h"
 
 extern long XAudio2Create(void** out, UINT flags, UINT processor);
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0, len = 0;
-    while (s[len])
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
 
 static int g_fails = 0;
 
 static void Check(const char* label, int ok)
 {
-    Out(label);
-    Out(ok ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut(label);
+    SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
     if (!ok)
         ++g_fails;
 }
@@ -40,15 +31,14 @@ static unsigned int ReadU32(const unsigned char* p)
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[xaudio2_smoke] starting\r\n");
+    SmokeOut("[xaudio2_smoke] starting\r\n");
 
     void* x2 = NULL;
     long hr = XAudio2Create(&x2, 0, 0);
     Check("[xaudio2_smoke] XAudio2Create        = ", hr == 0 && x2);
     if (!x2)
     {
-        Out("[ring3-xaudio2-smoke] FAIL create\r\n");
-        ExitProcess(1);
+        SmokeAbort("ring3-xaudio2-smoke", "create");
     }
 
     void** x2_vt = *(void***)x2;
@@ -116,7 +106,7 @@ void __cdecl mainCRTStartup(void)
         /* slot 18 = DestroyVoice */
         typedef void (*PFN_DV)(void*);
         ((PFN_DV)src_vt[18])(src);
-        Out("[xaudio2_smoke] Source::DestroyVoice = PASS (returned)\r\n");
+        SmokeOut("[xaudio2_smoke] Source::DestroyVoice = returned\r\n");
     }
 
     /* slot 8 = StartEngine, 9 = StopEngine */
@@ -125,16 +115,14 @@ void __cdecl mainCRTStartup(void)
     Check("[xaudio2_smoke] StartEngine          = ", hr == 0);
     typedef void (*PFN_StE)(void*);
     ((PFN_StE)x2_vt[9])(x2);
-    Out("[xaudio2_smoke] StopEngine           = PASS (returned)\r\n");
+    SmokeOut("[xaudio2_smoke] StopEngine           = returned\r\n");
 
     typedef unsigned long (*PFN_Rel)(void*);
     ((PFN_Rel)x2_vt[2])(x2);
-    Out("[xaudio2_smoke] done\r\n");
+    SmokeOut("[xaudio2_smoke] done\r\n");
     if (g_fails != 0)
     {
-        Out("[ring3-xaudio2-smoke] FAIL\r\n");
-        ExitProcess(1);
+        SmokeAbort("ring3-xaudio2-smoke", "");
     }
-    Out("[ring3-xaudio2-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeFinish("ring3-xaudio2-smoke");
 }

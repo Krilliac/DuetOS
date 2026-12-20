@@ -27,18 +27,18 @@ STEP 1 — Capture timings from both SHAs.
   # Old:
   git worktree add /tmp/duetos-old <was-passing-sha>
   cd /tmp/duetos-old
-  cmake --preset x86_64-debug && bash tools/test/wsl-bringup-smoke.sh bringup
+  cmake --preset x86_64-debug && cmake --build build/x86_64-debug && tools/test/profile-boot-smoke.sh bringup build/x86_64-debug
   # Note the timestamp on the [bringup-tail] post-metrics line.
 
   # New:
-  cd ~/source/DuetOS
-  bash tools/test/wsl-bringup-smoke.sh bringup
+  cd <your checkout>
+  tools/test/profile-boot-smoke.sh bringup build/x86_64-debug
   # Note the same timestamp.
 
   Compute the delta. Find which PHASES of boot consumed the extra time:
 
   awk '/\[bringup-tail\]/ || /\[t=/{ts=$1; sub(/\[t=/,"",ts); sub(/ms\].*/,"",ts); print ts, $0}' \
-    /mnt/c/Users/natew/AppData/Local/Temp/bringup-pass.log
+    "${DUETOS_LOG_DIR:-${TMPDIR:-/tmp}}/bringup-pass.log"
 
   Diff the two outputs side-by-side. The phases where the OLD and NEW
   timestamps diverge are where the regression landed.
@@ -90,8 +90,8 @@ STEP 3 — Bisect.
 
   git bisect start <bad-sha> <good-sha>
   git bisect run sh -c '
-    bash tools/build/wsl-kernel-build-debug.sh && \
-    out=$(bash tools/test/wsl-bringup-smoke.sh bringup 2>&1) && \
+    cmake --build build/x86_64-debug && \
+    out=$(tools/test/profile-boot-smoke.sh bringup build/x86_64-debug 2>&1) && \
     ts=$(echo "$out" | grep -oP "t=\K[\d.]+(?=ms.*post-metrics)" | head -1) && \
     [ -n "$ts" ] && python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) < 12000 else 1)" "$ts"
   '

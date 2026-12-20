@@ -649,6 +649,54 @@ void JsDomSelfTest()
             duetos::core::StrEqual(box->parent->tag, "body"));
     }
 
+    // 36. The listener table grows past the old 128 bound: a listener past slot 128 fires (the 150th of 200).
+    run(RunExpectConsole(doc, dom,
+                         "var box=document.getElementById('box'); var hit='';"
+                         "function h(e){ hit=hit+e.type; }"
+                         "for(var i=0;i<200;i++) box.addEventListener('t'+i,h);"
+                         "box.dispatchEvent('t149');"
+                         "console.log(hit);",
+                         "t149\n"));
+
+    // 37. Past kMaxListeners (512) live entries a registration is dropped and reported
+    // exactly once in the page console.
+    run(RunExpectConsole(doc, dom,
+                         "var t=document.getElementById('title'); var add=t.addEventListener;"
+                         "function h(){}"
+                         "for(var i=0;i<514;i++) add.call(t,'x'+i,h);"
+                         "console.log('done');",
+                         "[web] addEventListener dropped: listener table full\ndone\n"));
+
+    // 38. The 65th pending timer is dropped (undefined id) and reported once.
+    run(RunExpectConsole(doc, dom,
+                         "var a=0,b=0;"
+                         "for(var i=0;i<66;i++){ var id=setTimeout(function(){},100000);"
+                         " if(i==63) a=id; if(i==64) b=id; }"
+                         "console.log((a>0)+','+(b===undefined));",
+                         "[web] setTimeout dropped: timer table full\ntrue,true\n"));
+
+    // 39. The table grows DURING dispatch (a click handler registers 40 listeners on a
+    // 31-of-32 table): the `once` listener still fires exactly once.
+    run(RunExpectConsole(doc, dom,
+                         "var box2=document.getElementById('box'); var t2=document.getElementById('title'); var log='';"
+                         "function o(){ log=log+'O'; } function o2(){}"
+                         "function g(){ for(var k=0;k<40;k++) t2.addEventListener('z'+k,o2); }"
+                         "box2.addEventListener('click',o,{once:true}); box2.addEventListener('click',g);"
+                         "for(var i=0;i<29;i++) t2.addEventListener('y'+i,o2);"
+                         "box2.click(); box2.click();"
+                         "console.log(log);",
+                         "O\n"));
+
+    // 40. A listener registered inside a function call survives that call's arena scope.
+    run(RunExpectConsole(doc, dom,
+                         "var lg=''; var tgt=document.getElementById('box');"
+                         "function reg(el,n){ el.addEventListener('click',function(){ lg=lg+n; }); }"
+                         "for(var i=0;i<3;i++) reg(tgt,'r'+i);"
+                         "for(var k=0;k<300;k++){ [k].map(function(x){ return [x,'s'+x]; }); }"
+                         "tgt.click();"
+                         "console.log(lg);",
+                         "r0r1r2\n"));
+
     char numBuf[12];
     if (failIdx >= 0)
     {

@@ -123,6 +123,21 @@ void WarnPackageRefused(const FwLoadRequest& req, const FwPackageParsed& pkg)
     KLOG_DEBUG_V("core/fw-loader", "  trailer pubkey_id", pkg.signature_pubkey_id);
 }
 
+// Provenance suffix of the "[fw-loader] hit <path>" serial line. Pure, so a host
+// test can pin the exact text (it is the only boot-log evidence of whether a
+// loaded blob was signature-verified). Takes the blob itself so the call site
+// cannot swap the two bool arguments.
+const char* HitProvenanceText(const FwBlob& blob)
+{
+    const bool packaged = blob.packaged;
+    const bool verified = blob.verified;
+    if (packaged && verified)
+        return " (duetfw package, signature verified)";
+    if (packaged)
+        return " (duetfw package, UNSIGNED: DUETOS_FW_REQUIRE_SIGNATURE=0)";
+    return " (raw, trusted by image)";
+}
+
 // Trust basis (wiki/kernel/Loader.md "Firmware Loader"):
 //   - DUETFWPK package: SHA-256 digest always; FWSG signature against
 //     kFwTrustRoots, REQUIRED unless DUETOS_FW_REQUIRE_SIGNATURE=0 (Debug).
@@ -267,12 +282,7 @@ void FwLoaderInit()
             KLOG_INFO_S("core/fw-loader", "firmware HIT", "path", path);
             arch::SerialWrite("[fw-loader] hit ");
             arch::SerialWrite(path);
-            if (r.value().packaged && r.value().verified)
-                arch::SerialWrite(" (duetfw package, signature verified)");
-            else if (r.value().packaged)
-                arch::SerialWrite(" (duetfw package, UNSIGNED: DUETOS_FW_REQUIRE_SIGNATURE=0)");
-            else
-                arch::SerialWrite(" (raw, trusted by image)");
+            arch::SerialWrite(HitProvenanceText(r.value()));
             arch::SerialWrite("\n");
             return r;
         }

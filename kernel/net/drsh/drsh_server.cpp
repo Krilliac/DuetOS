@@ -3,6 +3,7 @@
 #include "net/drsh/drsh_internal.h"
 
 #include "arch/x86_64/serial.h"
+#include "crypto/wipe.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "net/socket.h"
@@ -64,19 +65,8 @@ constexpr u64 kAuthenticatedRecvTimeoutTicks = 50; // 500 ms idle poll.
 
 void ResetSessionKeys(DrshSession& sess)
 {
-    sess.authenticated = false;
-    for (u32 i = 0; i < sizeof(sess.aes_enc.round_keys) / sizeof(sess.aes_enc.round_keys[0]); ++i)
-        sess.aes_enc.round_keys[i] = 0;
-    for (u32 i = 0; i < kDrshMacKeyBytes; ++i)
-        sess.mac_key[i] = 0;
-    for (u32 i = 0; i < kDrshCtrBytes; ++i)
-        sess.ctr_s2c[i] = 0;
-    for (u32 i = 0; i < kDrshCtrBytes; ++i)
-        sess.ctr_c2s[i] = 0;
-    sess.frames_tx = 0;
-    sess.frames_rx = 0;
-    sess.bytes_tx = 0;
-    sess.bytes_rx = 0;
+    // Whole-struct wipe: a field added to DrshSession later cannot be missed.
+    crypto::VolatileZero(&sess, sizeof(sess));
 }
 
 // ----------------------------------------------------------------
@@ -473,6 +463,8 @@ void ServerTaskEntry(void* /*arg*/)
             duetos::sched::SchedSleepTicks(1);
             continue;
         }
+        // Interactive request/response: Nagle would park a keystroke echo behind the peer's delayed ACK.
+        duetos::net::SocketSetTcpNodelay(static_cast<u32>(accepted), true);
         if (!PasswordConfigured())
         {
             // Listener was running but the password got cleared
@@ -762,11 +754,54 @@ DrshStatus DrshServerStatus()
     return s;
 }
 
-void DrshSelfTest()
+namespace
 {
-    // Cheap, deterministic round-trip: derive a fixed pair of
-    // session keys, encrypt+MAC a frame, decrypt+verify on the
-    // same struct, ensure plaintext matches. No transport involved.
+
+// In-memory single-stream pipe for the self-tests: one SendFrame output
+// can be read back (round trip), re-read (replay) or read by the sender
+// (reflection).
+struct SelfPipe
+{
+    u8 buf[internal::kDrshFrameHdrBytes + kDrshMaxPayload + kDrshHmacTagBytes];
+    u32 len;
+    u32 read_off;
+};
+
+bool SelfPipeWrite(void* ctx, const u8* b, u32 n)
+{
+    auto* p = static_cast<SelfPipe*>(ctx);
+    if (p->len + n > sizeof(p->buf))
+        return false;
+    for (u32 i = 0; i < n; ++i)
+        p->buf[p->len + i] = b[i];
+    p->len += n;
+    return true;
+}
+
+bool SelfPipeRead(void* ctx, u8* b, u32 n)
+{
+    auto* p = static_cast<SelfPipe*>(ctx);
+    if (p->read_off + n > p->len)
+        return false;
+    for (u32 i = 0; i < n; ++i)
+        b[i] = p->buf[p->read_off + i];
+    p->read_off += n;
+    return true;
+}
+
+internal::DrshTransport MakeSelfTransport(SelfPipe* pipe)
+{
+    internal::DrshTransport t{};
+    t.ctx = pipe;
+    t.WriteAll = SelfPipeWrite;
+    t.ReadExact = SelfPipeRead;
+    t.Close = nullptr;
+    return t;
+}
+
+// Fixed key material; a real server and client derive from the handshake.
+void SelfTestMakePeers(internal::DrshSession& srv, internal::DrshSession& cli)
+{
     const u8 pmk[kDrshPmkBytes] = {
         0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
         0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20,
@@ -775,75 +810,29 @@ void DrshSelfTest()
                                          0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF};
     const u8 nonce_c[kDrshNonceBytes] = {0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7,
                                          0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF};
+    srv = internal::DrshSession{};
+    cli = internal::DrshSession{};
+    internal::DeriveSessionKeys(pmk, nonce_s, nonce_c, internal::DrshRole::Server, srv);
+    internal::DeriveSessionKeys(pmk, nonce_s, nonce_c, internal::DrshRole::Client, cli);
+    srv.authenticated = true;
+    cli.authenticated = true;
+}
 
+// Server -> client round trip, then a replay of the same bytes must fail.
+[[gnu::noinline]] bool RunRoundTripSelfTest()
+{
     internal::DrshSession tx{};
     internal::DrshSession rx{};
-    internal::DeriveSessionKeys(pmk, nonce_s, nonce_c, tx);
-    internal::DeriveSessionKeys(pmk, nonce_s, nonce_c, rx);
-    tx.authenticated = true;
-    rx.authenticated = true;
+    SelfTestMakePeers(tx, rx);
 
-    // DeriveSessionKeys produces a server-side session: SendFrame uses
-    // ctr_s2c, RecvFrame uses ctr_c2s. For the selftest's in-memory
-    // round-trip, tx acts as the server (sends on s2c) and rx must act
-    // as the client peer (receives s2c-encrypted bytes). Swap rx's
-    // counter slots so RecvFrame's ctr_c2s read decrypts with the
-    // counter tx used to encrypt. Production callers never need this
-    // swap — only the server runs in-tree today, and its SendFrame /
-    // RecvFrame pair is the natural s2c-out / c2s-in mapping.
-    {
-        u8 swap_tmp[kDrshCtrBytes];
-        for (u32 i = 0; i < kDrshCtrBytes; ++i)
-            swap_tmp[i] = rx.ctr_s2c[i];
-        for (u32 i = 0; i < kDrshCtrBytes; ++i)
-            rx.ctr_s2c[i] = rx.ctr_c2s[i];
-        for (u32 i = 0; i < kDrshCtrBytes; ++i)
-            rx.ctr_c2s[i] = swap_tmp[i];
-    }
-
-    // Build a synthetic transport over an in-memory pipe.
-    struct Pipe
-    {
-        u8 buf[internal::kDrshFrameHdrBytes + kDrshMaxPayload + kDrshHmacTagBytes];
-        u32 len;
-        u32 read_off;
-    };
-    Pipe pipe{};
-    pipe.len = 0;
-    pipe.read_off = 0;
-
-    auto pipe_write = [](void* ctx, const u8* b, u32 n) -> bool
-    {
-        auto* p = reinterpret_cast<Pipe*>(ctx);
-        if (p->len + n > sizeof(p->buf))
-            return false;
-        for (u32 i = 0; i < n; ++i)
-            p->buf[p->len + i] = b[i];
-        p->len += n;
-        return true;
-    };
-    auto pipe_read = [](void* ctx, u8* b, u32 n) -> bool
-    {
-        auto* p = reinterpret_cast<Pipe*>(ctx);
-        if (p->read_off + n > p->len)
-            return false;
-        for (u32 i = 0; i < n; ++i)
-            b[i] = p->buf[p->read_off + i];
-        p->read_off += n;
-        return true;
-    };
-
-    internal::DrshTransport sink{};
-    sink.ctx = &pipe;
-    sink.WriteAll = pipe_write;
-    sink.ReadExact = pipe_read;
-    sink.Close = nullptr;
+    SelfPipe pipe{};
+    internal::DrshTransport sink = MakeSelfTransport(&pipe);
 
     const u8 msg[] = "DRSH-SELFTEST";
     if (!internal::SendFrame(sink, tx, kDrshFrameChannelData, kDrshChannelShell, msg, sizeof(msg) - 1))
     {
         arch::SerialWrite("[net/drsh-selftest] FAIL (send)\n");
-        return;
+        return false;
     }
     u8 type = 0;
     u8 chan = 0;
@@ -852,29 +841,118 @@ void DrshSelfTest()
     if (!internal::RecvFrame(sink, rx, &type, &chan, got, &got_len))
     {
         arch::SerialWrite("[net/drsh-selftest] FAIL (recv)\n");
-        return;
+        return false;
     }
     if (type != kDrshFrameChannelData || chan != kDrshChannelShell || got_len != sizeof(msg) - 1)
     {
         arch::SerialWrite("[net/drsh-selftest] FAIL (shape)\n");
-        return;
+        return false;
     }
     for (u32 i = 0; i < got_len; ++i)
     {
         if (got[i] != msg[i])
         {
             arch::SerialWrite("[net/drsh-selftest] FAIL (mismatch)\n");
-            return;
+            return false;
         }
     }
+    // Replay: the same bytes again are a frame at the wrong sequence.
+    pipe.read_off = 0;
+    if (internal::RecvFrame(sink, rx, &type, &chan, got, &got_len))
+    {
+        arch::SerialWrite("[net/drsh-selftest] FAIL (replay)\n");
+        return false;
+    }
+    return true;
+}
 
+// Replay of a zero-length frame, reflection to the sender and a dropped
+// frame must all fail the MAC; in-order delivery in both directions works.
+[[gnu::noinline]] bool RunFrameIntegritySelfTest()
+{
+    internal::DrshSession srv{};
+    internal::DrshSession cli{};
+    u8 type = 0;
+    u8 chan = 0;
+    u8 got[kDrshMaxPayload];
+    u32 got_len = 0;
+
+    // Replayed zero-length ChannelClose (constant tag before the fix).
+    {
+        SelfTestMakePeers(srv, cli);
+        SelfPipe pipe{};
+        internal::DrshTransport t = MakeSelfTransport(&pipe);
+        if (!internal::SendFrame(t, cli, kDrshFrameChannelClose, kDrshChannelShell, nullptr, 0) ||
+            !internal::RecvFrame(t, srv, &type, &chan, got, &got_len))
+            return false;
+        pipe.read_off = 0;
+        if (internal::RecvFrame(t, srv, &type, &chan, got, &got_len))
+            return false;
+    }
+    // Reflection: a server frame bounced back at the server.
+    {
+        SelfTestMakePeers(srv, cli);
+        SelfPipe pipe{};
+        internal::DrshTransport t = MakeSelfTransport(&pipe);
+        if (!internal::SendFrame(t, srv, kDrshFramePing, kDrshChannelControl, nullptr, 0))
+            return false;
+        if (internal::RecvFrame(t, srv, &type, &chan, got, &got_len))
+            return false;
+    }
+    // Drop: the first of two frames never arrives.
+    {
+        SelfTestMakePeers(srv, cli);
+        SelfPipe pipe{};
+        internal::DrshTransport t = MakeSelfTransport(&pipe);
+        if (!internal::SendFrame(t, cli, kDrshFramePing, kDrshChannelControl, nullptr, 0))
+            return false;
+        const u32 first_end = pipe.len;
+        if (!internal::SendFrame(t, cli, kDrshFramePing, kDrshChannelControl, nullptr, 0))
+            return false;
+        pipe.read_off = first_end;
+        if (internal::RecvFrame(t, srv, &type, &chan, got, &got_len))
+            return false;
+    }
+    // In order, both directions.
+    {
+        SelfTestMakePeers(srv, cli);
+        SelfPipe pipe{};
+        internal::DrshTransport t = MakeSelfTransport(&pipe);
+        const u8 m[2] = {'o', 'k'};
+        if (!internal::SendFrame(t, cli, kDrshFramePing, kDrshChannelControl, nullptr, 0) ||
+            !internal::SendFrame(t, cli, kDrshFrameChannelData, kDrshChannelShell, m, sizeof(m)) ||
+            !internal::RecvFrame(t, srv, &type, &chan, got, &got_len) || type != kDrshFramePing ||
+            !internal::RecvFrame(t, srv, &type, &chan, got, &got_len) || got_len != sizeof(m) || got[0] != 'o')
+            return false;
+        SelfPipe back{};
+        internal::DrshTransport bt = MakeSelfTransport(&back);
+        if (!internal::SendFrame(bt, srv, kDrshFramePong, kDrshChannelControl, nullptr, 0) ||
+            !internal::RecvFrame(bt, cli, &type, &chan, got, &got_len) || type != kDrshFramePong)
+            return false;
+    }
+    return true;
+}
+
+} // namespace
+
+void DrshSelfTest()
+{
+    // Round trip, integrity and lockout run as separate noinline frames so
+    // their ~4 KiB buffers never nest on the boot self-test stack.
+    if (!RunRoundTripSelfTest())
+        return;
+    if (!RunFrameIntegritySelfTest())
+    {
+        arch::SerialWrite("[net/drsh-selftest] FAIL (frame integrity: replay/reflection/drop)\n");
+        return;
+    }
     if (!internal::RunLockoutSelfTest())
     {
         arch::SerialWrite("[net/drsh-selftest] FAIL (lockout)\n");
         return;
     }
 
-    arch::SerialWrite("[net/drsh-selftest] PASS (frame round-trip + lockout)\n");
+    arch::SerialWrite("[net/drsh-selftest] PASS (frame round-trip + integrity + lockout)\n");
 }
 
 } // namespace duetos::net::drsh

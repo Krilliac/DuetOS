@@ -12,6 +12,7 @@
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
+#include "i18n/live_ui_hooks.h"
 
 namespace duetos::apps::calculator
 {
@@ -428,23 +429,36 @@ void ApplyPending(i64 rhs)
         break;
     // Bitwise / shift ops are integer-only — operate on the truncated
     // integer parts and re-scale the integer result back to fixed-point.
+    // The re-scale is checked: an integer result past the fixed-point
+    // range (about 9.2e12) trips ERR instead of overflowing i64.
     case '&':
-        result = ((lhs / kScale) & (rhs / kScale)) * kScale;
+        ovf = __builtin_mul_overflow((lhs / kScale) & (rhs / kScale), kScale, &result);
         break;
     case '|':
-        result = ((lhs / kScale) | (rhs / kScale)) * kScale;
+        ovf = __builtin_mul_overflow((lhs / kScale) | (rhs / kScale), kScale, &result);
         break;
     case '^':
-        result = ((lhs / kScale) ^ (rhs / kScale)) * kScale;
+        ovf = __builtin_mul_overflow((lhs / kScale) ^ (rhs / kScale), kScale, &result);
         break;
-    case '<': // shift left (unsigned semantics to avoid sign-bit UB)
+    case '<': // shift left (unsigned shift to avoid sign-bit UB)
     {
         const i64 li = lhs / kScale;
         const i64 ri = rhs / kScale;
-        if (ri < 0 || ri >= 64)
+        if (ri < 0 || li == 0)
+        {
             result = 0;
+        }
+        else if (ri >= 64)
+        {
+            ovf = true; // every bit of a non-zero value is shifted out
+        }
         else
-            result = static_cast<i64>(static_cast<u64>(li) << ri) * kScale;
+        {
+            // Lossless iff shifting back recovers the operand (no value
+            // or sign bit fell off the top), then the checked re-scale.
+            const i64 shifted = static_cast<i64>(static_cast<u64>(li) << ri);
+            ovf = ((shifted >> ri) != li) || __builtin_mul_overflow(shifted, kScale, &result);
+        }
         break;
     }
     case '>': // shift right (arithmetic — keeps sign bit)
@@ -732,7 +746,13 @@ void HandleMemAdd()
     const i64 v = ReadDisplayAsFixed(&ovf);
     if (ovf)
         return;
-    g_state.memory += v;
+    i64 sum = 0;
+    if (__builtin_add_overflow(g_state.memory, v, &sum))
+    {
+        TripErr(); // memory keeps its value
+        return;
+    }
+    g_state.memory = sum;
     g_state.memory_set = true;
 }
 
@@ -744,7 +764,13 @@ void HandleMemSub()
     const i64 v = ReadDisplayAsFixed(&ovf);
     if (ovf)
         return;
-    g_state.memory -= v;
+    i64 diff = 0;
+    if (__builtin_sub_overflow(g_state.memory, v, &diff))
+    {
+        TripErr(); // memory keeps its value
+        return;
+    }
+    g_state.memory = diff;
     g_state.memory_set = true;
 }
 
@@ -756,8 +782,11 @@ i64 IntSqrt(i64 v)
         return -1;
     if (v < 2)
         return v;
+    // Start at a power of two above the root. floor(sqrt(2^63 - 1)) is
+    // below 2^32, so 2^32 is always a valid start; the compares divide
+    // instead of squaring so no step can overflow i64.
     i64 x = 1;
-    while (x * x <= v && x < (1ll << 31))
+    while (x < (1ll << 32) && x <= v / x)
         x <<= 1;
     for (u32 i = 0; i < 64; ++i)
     {
@@ -766,7 +795,7 @@ i64 IntSqrt(i64 v)
             break;
         x = nx;
     }
-    while (x * x > v)
+    while (x > v / x)
         --x;
     return x;
 }
@@ -915,7 +944,23 @@ void HandleReciprocal()
         RecordUnaryTape("1/", cur);
 }
 
-void DispatchKey(char k)
+// Accessible id of the display line inside the calculator window.
+constexpr u32 kCalcA11yWidgetDisplay = 1u;
+
+// Tell the screen reader what the display now shows. A no-op while
+// narrator output is off or before the window exists. Runs on the caller's
+// thread (the key loop or the mouse loop, both under CompositorLock); the
+// hook only takes leaf spinlocks and drains without blocking.
+void ReportDisplayToNarrator()
+{
+    if (g_state.handle == duetos::drivers::video::kWindowInvalid)
+        return;
+    (void)duetos::i18n::UiNotifyWidgetValueChanged(duetos::drivers::video::WindowPublicHandle(g_state.handle),
+                                                   kCalcA11yWidgetDisplay, duetos::accessibility::A11yRole::Label,
+                                                   "Display", g_state.display);
+}
+
+void DispatchKeyCore(char k)
 {
     if (k >= '0' && k <= '9')
         HandleDigit(k);
@@ -959,6 +1004,13 @@ void DispatchKey(char k)
         HandleFactorial();
     else if (k == 'r' || k == 'R')
         HandleReciprocal();
+}
+
+// Every key, typed or clicked, comes through here.
+void DispatchKey(char k)
+{
+    DispatchKeyCore(k);
+    ReportDisplayToNarrator();
 }
 
 // One free-function per on-screen button. AppButton::on_click is a
@@ -1974,6 +2026,24 @@ void CalculatorSelfTest()
         all_pass = false;
     HandleClear();
 
+    // Desktop handover scrub: memory register, pending expression and the
+    // tape line all go; the live memory register is restored afterwards.
+    const i64 saved_memory = g_state.memory;
+    const bool saved_memory_set = g_state.memory_set;
+    g_state.memory = 5 * kScale;
+    g_state.memory_set = true;
+    g_state.accumulator = 7 * kScale;
+    g_state.has_pending = true;
+    g_state.pending_op = '+';
+    BuildExpr();
+    CalculatorResetForLogout();
+    if (g_state.memory_set || g_state.memory != 0 || g_state.has_pending || g_state.accumulator != 0 ||
+        g_state.pending_op != 0 || g_state.expr[0] != '\0' || g_state.tape_expr[0] != '\0' ||
+        g_state.display[0] != '0' || g_state.display[1] != '\0')
+        all_pass = false;
+    g_state.memory = saved_memory;
+    g_state.memory_set = saved_memory_set;
+
     g_self_test_passed = all_pass;
     SerialWrite(all_pass ? "[calculator-selftest] PASS\n" : "[calculator-selftest] FAIL\n");
 }
@@ -1987,6 +2057,28 @@ i64 CalculatorMemoryValue()
 {
     return g_state.memory;
 }
+void CalculatorResetForLogout()
+{
+    HandleClear();
+    g_state.memory = 0;
+    g_state.memory_set = false;
+    // Volatile stores: the previous user's entry/expression text must not
+    // linger in the buffers HandleClear only terminates.
+    volatile char* display = g_state.display;
+    for (u32 i = 0; i < sizeof(g_state.display); ++i)
+        display[i] = '\0';
+    volatile char* view = g_state.display_view;
+    for (u32 i = 0; i < sizeof(g_state.display_view); ++i)
+        view[i] = '\0';
+    volatile char* expr = g_state.expr;
+    for (u32 i = 0; i < sizeof(g_state.expr); ++i)
+        expr[i] = '\0';
+    volatile char* tape = g_state.tape_expr;
+    for (u32 i = 0; i < sizeof(g_state.tape_expr); ++i)
+        tape[i] = '\0';
+    SetDisplayLiteral("0");
+}
+
 bool CalculatorMemorySet()
 {
     return g_state.memory_set;

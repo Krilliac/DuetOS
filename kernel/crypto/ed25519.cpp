@@ -100,7 +100,7 @@ inline void StoreLe64(u8* p, u64 v)
     p[7] = static_cast<u8>((v >> 56) & 0xFFu);
 }
 
-inline U128 Mul64(u64 a, u64 b)
+DUETOS_NO_SANITIZE_WRAP inline U128 Mul64(u64 a, u64 b)
 {
     const u64 a0 = a & 0xFFFFFFFFull;
     const u64 a1 = a >> 32;
@@ -261,7 +261,7 @@ inline void FeSqr(Fe& out, const Fe& a)
 }
 
 // Canonical reduction mod p = 2^255 - 19 into 32 little-endian bytes.
-void FeToBytes(u8 out[32], const Fe& f)
+DUETOS_NO_SANITIZE_UWRAP void FeToBytes(u8 out[32], const Fe& f)
 {
     Fe r = f;
     FeCarry(r);
@@ -302,7 +302,7 @@ void FeToBytes(u8 out[32], const Fe& f)
 
 // Decode a 255-bit little-endian y coordinate from a 32-byte compressed point
 // (ignoring bit 255, the x sign bit). Rejects non-canonical values y >= p.
-bool FeFromPointBytesCanonical(Fe& out, const u8 in[32])
+DUETOS_NO_SANITIZE_UWRAP bool FeFromPointBytesCanonical(Fe& out, const u8 in[32])
 {
     const u64 w0 = LoadLe64(in + 0);
     const u64 w1 = LoadLe64(in + 8);
@@ -604,7 +604,7 @@ DUETOS_NO_SANITIZE_WRAP inline void U256Sub(u64 a[4], const u64 b[4])
 
 // Reduce 512-bit little-endian hash `h[64]` modulo L into `out[32]`.
 // Since rem < L < 2^253, (rem << 1) | bit < 2^254 fits without overflow in 4 u64s.
-void ScalarReduceModL(u8 out[32], const u8 h[64])
+DUETOS_NO_SANITIZE_UWRAP void ScalarReduceModL(u8 out[32], const u8 h[64])
 {
     u64 rem[4] = {0, 0, 0, 0};
     ScopeWipe wipe_rem{rem, sizeof(rem)};

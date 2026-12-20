@@ -28,6 +28,10 @@ namespace duetos::core::shell::internal
 // either tmpfs (/tmp/<leaf>) or the read-only ramfs. Returns
 // the number of bytes copied (up to `cap`) or u32 max on miss.
 // Never dereferences a nullptr out buffer.
+//
+// A file longer than `cap` is clamped silently. A caller that must
+// not act on a truncated body (CmdCp) passes `cap = limit + 1` and
+// treats a return above `limit` as "too large".
 u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
 {
     if (path == nullptr || buf == nullptr || cap == 0)

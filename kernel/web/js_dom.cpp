@@ -1,13 +1,17 @@
 #include "web/js_dom.h"
+#include "web/js_dom_internal.h"
 
+#include "util/compiler.h"
 #include "util/string.h"
 #include "web/css.h"
+#include "web/display_list.h"
 #include "web/html.h"
 #include "web/js/builtins.h"
 #include "web/js/engine.h"
 #include "web/js/interp.h"
 #include "web/js/lexer.h"
 #include "web/js/object.h"
+#include "web/js/promise.h"
 #include "web/priv_binding.h"
 #include "web/stack_guard.h"
 
@@ -42,103 +46,10 @@ using duetos::web::js::JsString;
 using duetos::web::js::JsType;
 using duetos::web::js::JsValue;
 
-namespace
+using namespace js_dom_detail;
+
+namespace js_dom_detail
 {
-
-// ---------------------------------------------------------------------------
-// Binding context: ties the JS interpreter, the DOM arena (for
-// mutations), and a small Node→wrapper cache together for one eval.
-// ---------------------------------------------------------------------------
-
-struct NodeBind; // fwd
-
-// One addEventListener registration: a JS listener bound to a (Node,
-// type) pair. `type` is a JS-arena copy (no interning table — the cap is
-// small enough that a linear scan is fine). `fn` is the stored listener
-// (normally a JS closure; a native callback is accepted too).
-//
-// `capture` selects which phase the listener fires in (capture-phase,
-// outermost→target, vs the default bubble-phase, target→outermost) and is
-// part of the listener's identity per the DOM spec — (type, fn, capture)
-// is the key removeEventListener matches on. `once` removes the listener
-// the first time it fires (in either phase). `passive` suppresses
-// preventDefault() calls made while the listener is executing.
-struct Listener
-{
-    Node* node = nullptr;
-    const char* type = nullptr; // JS-arena copy, NUL-terminated
-    js::JsFunction* fn = nullptr;
-    bool live = false;    // false once removeEventListener clears the slot
-    bool capture = false; // true: fire in the capture phase, not the bubble phase
-    bool once = false;    // true: auto-remove after the first fire
-    bool passive = false; // true: ignore preventDefault() inside this listener
-};
-
-struct DomCtx
-{
-    Document* doc = nullptr;
-    js::Arena* js = nullptr; // JS scratch arena (wrappers, transient values)
-    Arena* dom = nullptr;    // DOM arena (new nodes/attrs/strings persist)
-
-    // Set true whenever a DOM-tree mutation lands (setAttribute /
-    // textContent / innerHTML / classList — classList routes through
-    // SetAttribute). The browser consumes+clears it after a click dispatch
-    // (JsDomContextConsumeDirty) to decide whether to re-lay-out the page so
-    // a handler's change reaches the screen. Read-and-cleared, not latched.
-    bool domMutated = false;
-
-    // Node -> wrapper identity map (D-S21), so `x === x` holds for every
-    // node a script touches, not just the first few hundred. Open-addressed
-    // with linear probing; each slot holds the wrapper JsObject* and the key
-    // is the Node* in its NodeBind. The table lives in the JS arena next to
-    // the wrappers it indexes and doubles at half load; an outgrown table is
-    // abandoned in the bump arena, so the waste is bounded by the live
-    // table's size. Single-threaded: owned by one context, touched only by
-    // that context's eval / dispatch / timer pump.
-    JsObject** wrapSlots = nullptr; // JS-arena array of wrapCap entries (null = empty)
-    u32 wrapCap = 0;                // 0 before the first wrap, else a power of two
-    u32 wrapCount = 0;
-
-    // Event-listener registry. A flat table is fine: dispatch walks the
-    // ancestor chain and scans this list per node, and the cap bounds a
-    // hostile script that registers in a loop. Removed and fired-`once`
-    // entries are tombstoned (live = false) and compacted away when the
-    // outermost dispatch starts and ends, or when a top-level registration
-    // finds the table full (CompactListeners); registrations past
-    // kMaxListeners LIVE entries are dropped (matching the parser's
-    // arena-exhaustion "stop growing rather than fault" discipline).
-    static constexpr u32 kMaxListeners = 128;
-    Listener listeners[kMaxListeners] = {};
-    u32 listenerCount = 0;
-    // FireNodePhase loops in progress (nested by re-entrant dispatch). Each
-    // loop walks listener slots by index, so compaction waits until it is 0.
-    u32 dispatchDepth = 0;
-
-    // Timers (setTimeout / setInterval). Callbacks are JS closures living in
-    // this context's JS arena, so they persist exactly like listeners. The
-    // browser's event loop pumps them through JsDomContextRunTimers with its
-    // monotonic millisecond clock; `clockMs` is the last time it reported, and
-    // a timer created now becomes due at clockMs + max(delay, 1) (the 1 ms
-    // floor means a callback that re-arms itself can never starve the loop).
-    struct Timer
-    {
-        js::JsFunction* fn = nullptr;
-        u64 dueMs = 0;
-        u32 intervalMs = 0; // 0 = one-shot (setTimeout), else setInterval period
-        u32 id = 0;
-        bool live = false;
-    };
-    static constexpr u32 kMaxTimers = 64;
-    Timer timers[kMaxTimers] = {};
-    u32 nextTimerId = 1;
-    u64 clockMs = 0;
-};
-
-struct NodeBind
-{
-    Node* node = nullptr;
-    DomCtx* ctx = nullptr;
-};
 
 // Pull the DomCtx out of a host method's nativeCtx.
 DomCtx* CtxOf(void* nativeCtx)
@@ -168,6 +79,13 @@ NodeBind* NodeOf(const JsValue& v, const void* nctx)
 NodeBind* ClassListOf(const JsValue& v, const void* nctx)
 {
     auto* nb = static_cast<NodeBind*>(js::JsValueHostData(v, js::JsHostKind::DomClassList));
+    return (nb && nb->ctx == nctx) ? nb : nullptr;
+}
+
+// The owner element's NodeBind behind an element.style / element.dataset facade.
+NodeBind* StyleOf(const JsValue& v, const void* nctx)
+{
+    auto* nb = static_cast<NodeBind*>(js::JsValueHostData(v, js::JsHostKind::DomStyle));
     return (nb && nb->ctx == nctx) ? nb : nullptr;
 }
 
@@ -222,6 +140,11 @@ char* ScratchChars(DomCtx& ctx, char* stackBuf, u32 stackCap, u32 need)
         return stackBuf;
     return static_cast<char*>(ctx.js->Alloc(need, 1));
 }
+
+} // namespace js_dom_detail
+
+namespace
+{
 
 // ASCII case-folded copy of `s[0..n)`, NUL-terminated, in `stackBuf` when it
 // fits else in the JS arena (so a long tag name is folded at full length).
@@ -402,6 +325,11 @@ template <typename Visit> void ForEachQueryMatch(Node* root, const char* sel, u3
     }
 }
 
+} // namespace
+
+namespace js_dom_detail
+{
+
 // Set or replace an attribute on an element (DOM-arena strings). Reuses
 // the existing Attr node and overwrites `a->value` in place when the new
 // value fits within the existing allocation, avoiding arena growth across
@@ -449,6 +377,12 @@ bool SetAttribute(DomCtx& ctx, Node* el, const char* name, u32 nameLen, const ch
     ctx.domMutated = true;
     return true;
 }
+
+} // namespace js_dom_detail
+
+namespace
+{
+
 
 // Remove an attribute by name. No-op if absent.
 void RemoveAttribute(Node* el, const char* name)
@@ -824,7 +758,7 @@ Result<bool> ElemHostSet(Interp& I, JsObject* self, const char* key, u32 keyLen,
 
 // Node pointer -> slot index. A 64-bit finalizer mix, because arena nodes
 // share their low (alignment) bits and their high bits.
-u32 WrapHash(const Node* node, u32 mask)
+DUETOS_NO_SANITIZE_WRAP u32 WrapHash(const Node* node, u32 mask)
 {
     u64 x = static_cast<u64>(reinterpret_cast<uptr>(node));
     x ^= x >> 33;
@@ -919,6 +853,11 @@ JsValue WrapNode(DomCtx& ctx, Node* node)
     return JsValue::Obj(o);
 }
 
+} // namespace
+
+namespace js_dom_detail
+{
+
 // Build a bound host-callback method value (nativeId == kNativeCallback).
 JsValue Method(DomCtx& ctx, js::JsNativeCall cb, const char* name)
 {
@@ -931,6 +870,12 @@ JsValue Method(DomCtx& ctx, js::JsNativeCall cb, const char* name)
     fn->nativeCtx = &ctx;
     return JsValue::Fn(fn);
 }
+
+} // namespace js_dom_detail
+
+namespace
+{
+
 
 // Snapshot node list (D-S20): wraps each node straight into a JS array as a
 // walk finds it, so a result is never capped by a fixed stack buffer. On
@@ -964,6 +909,11 @@ struct NodeListBuilder
     }
 };
 
+} // namespace
+
+namespace js_dom_detail
+{
+
 // Convenience: arg or undefined.
 JsValue ArgOr(const JsValue* a, u32 c, u32 i)
 {
@@ -980,6 +930,12 @@ Result<js::JsString*> ArgStr(Interp& I, const JsValue* args, u32 argc, u32 i)
 {
     return js::ToJsStringResult(I, ArgOr(args, argc, i));
 }
+
+} // namespace js_dom_detail
+
+namespace
+{
+
 
 // ---------------------------------------------------------------------------
 // Element methods (recv = the element host object).
@@ -1618,6 +1574,9 @@ Result<JsValue> ClassListHostGet(Interp&, JsObject* self, const char* key, u32 k
     return JsValue::Undefined();
 }
 
+// element.style / element.dataset / geometry / getComputedStyle live in
+// js_dom_cssom.cpp (declared in js_dom_internal.h).
+
 // ---------------------------------------------------------------------------
 // DOM event model — addEventListener / removeEventListener / dispatchEvent
 // / click(). Programmatic only: a script registers a listener, then
@@ -1789,6 +1748,51 @@ void CompactListeners(DomCtx& ctx)
     ctx.listenerCount = w;
 }
 
+constexpr u8 kWarnListenerCap = 1u << 0;
+constexpr u8 kWarnTimerCap = 1u << 1;
+
+// Report a dropped registration ONCE per context in the page console (the
+// user-visible channel). Deliberately not a klog line: a page exceeding a
+// documented bound is a legitimate outcome, not a kernel fault.
+void WarnCapOnce(DomCtx& ctx, Interp& I, u8 bit, const char* msg)
+{
+    if ((ctx.capWarned & bit) != 0)
+        return;
+    ctx.capWarned = static_cast<u8>(ctx.capWarned | bit);
+    I.console.PutZ(msg);
+    I.console.PutC('\n');
+    if (I.console.cap != 0)
+        I.console.data[I.console.len < I.console.cap ? I.console.len : I.console.cap - 1] = '\0';
+}
+
+// Claim the next listener slot, compacting tombstones and growing the
+// arena table as needed. nullptr = hard cap reached or arena exhausted.
+Listener* ReserveListenerSlot(DomCtx& ctx)
+{
+    if (ctx.listenerCount == ctx.listenerCap)
+        CompactListeners(ctx); // no-op while a dispatch walks the table
+    if (ctx.listenerCount == ctx.listenerCap)
+    {
+        if (ctx.listenerCap >= DomCtx::kMaxListeners)
+            return nullptr;
+        u32 newCap = (ctx.listenerCap == 0) ? DomCtx::kInitialListeners : ctx.listenerCap * 2;
+        if (newCap > DomCtx::kMaxListeners)
+            newCap = DomCtx::kMaxListeners;
+        Listener* grown = ctx.js->NewArray<Listener>(newCap);
+        if (grown == nullptr)
+            return nullptr;
+        for (u32 i = 0; i < ctx.listenerCount; ++i)
+            grown[i] = ctx.listeners[i];
+        ctx.listeners = grown;
+        ctx.listenerCap = newCap;
+    }
+    // DP-13: DomCtx (outside the arena) references the table, and the caller is
+    // about to store in-scope type / fn pointers into it; no enclosing call scope
+    // may rewind any of that.
+    ctx.js->Poison();
+    return &ctx.listeners[ctx.listenerCount++];
+}
+
 // Fire the matching listeners on a single node for one phase. `wantCapture`
 // selects capture-phase listeners (true) vs bubble/target-phase listeners
 // (false). Returns Ok unless an invoked listener errors; sets `*outStopped`
@@ -1873,8 +1877,9 @@ Result<void> DispatchEvent(Interp& I, DomCtx& ctx, Node* target, const char* typ
         ancestors[nAnc++] = cur;
 
     // Capture phase: outermost ancestor → toward the target (skips target).
-    for (u32 i = nAnc; i-- > 0;)
+    for (u32 remaining = nAnc; remaining > 0; --remaining)
     {
+        const u32 i = remaining - 1;
         JS_TRY(FireNodePhase(I, ctx, ancestors[i], type, /*wantCapture=*/true, eventVal, ev));
         if (ev->propagationStopped)
         {
@@ -1948,7 +1953,7 @@ u32 DelayMsOf(const JsValue& v)
 // Shared body of setTimeout / setInterval. Returns the timer id (a positive
 // integer), or undefined when the callback is not callable or the table is
 // full. Extra arguments after the delay are not forwarded to the callback.
-Result<JsValue> AddTimer(void* nativeCtx, const JsValue* args, u32 argc, bool repeat)
+Result<JsValue> AddTimer(Interp& I, void* nativeCtx, const JsValue* args, u32 argc, bool repeat)
 {
     DomCtx& ctx = *CtxOf(nativeCtx);
     JsValue fnArg = ArgOr(args, argc, 0);
@@ -1964,7 +1969,12 @@ Result<JsValue> AddTimer(void* nativeCtx, const JsValue* args, u32 argc, bool re
         }
     }
     if (slot == DomCtx::kMaxTimers)
-        return JsValue::Undefined(); // table full: drop (documented bound)
+    {
+        // GAP: at most kMaxTimers (64) pending timers; the first drop per context is
+        // reported in the page console, the call returns undefined.
+        WarnCapOnce(ctx, I, kWarnTimerCap, "[web] setTimeout dropped: timer table full");
+        return JsValue::Undefined();
+    }
     const u32 delay = DelayMsOf(ArgOr(args, argc, 1));
     const u32 effective = delay == 0 ? 1u : delay;
     DomCtx::Timer& t = ctx.timers[slot];
@@ -1976,14 +1986,14 @@ Result<JsValue> AddTimer(void* nativeCtx, const JsValue* args, u32 argc, bool re
     return JsValue::Int(static_cast<i64>(t.id));
 }
 
-Result<JsValue> MSetTimeout(Interp&, const JsValue&, const JsValue* args, u32 argc, void* nativeCtx)
+Result<JsValue> MSetTimeout(Interp& I, const JsValue&, const JsValue* args, u32 argc, void* nativeCtx)
 {
-    return AddTimer(nativeCtx, args, argc, false);
+    return AddTimer(I, nativeCtx, args, argc, false);
 }
 
-Result<JsValue> MSetInterval(Interp&, const JsValue&, const JsValue* args, u32 argc, void* nativeCtx)
+Result<JsValue> MSetInterval(Interp& I, const JsValue&, const JsValue* args, u32 argc, void* nativeCtx)
 {
-    return AddTimer(nativeCtx, args, argc, true);
+    return AddTimer(I, nativeCtx, args, argc, true);
 }
 
 // clearTimeout / clearInterval share one table, so either clears either kind.
@@ -2026,16 +2036,16 @@ Result<JsValue> MAddEventListener(Interp& I, const JsValue& recv, const JsValue*
     // duplicate that only changes once/passive is still ignored per spec.
     if (FindListener(ctx, nb->node, type, fnArg.as.fn, capture) >= 0)
         return JsValue::Undefined();
-    if (ctx.listenerCount >= DomCtx::kMaxListeners)
-        CompactListeners(ctx);
-    // GAP: the registration is dropped when more than kMaxListeners live
-    // listeners exist, or when live listeners plus the tombstones made
-    // during the current dispatch fill the table (slots cannot move while a
-    // dispatch walks them; the dispatch reclaims them when it ends) —
-    // revisit with an arena-grown listener table if real pages hit it.
-    if (ctx.listenerCount >= DomCtx::kMaxListeners)
+    // GAP: registrations past kMaxListeners (512) LIVE listeners (plus tombstones
+    // made during the current dispatch, which only the dispatch's end reclaims) are
+    // dropped; the first drop per context is reported in the page console.
+    Listener* slot = ReserveListenerSlot(ctx);
+    if (slot == nullptr)
+    {
+        WarnCapOnce(ctx, I, kWarnListenerCap, "[web] addEventListener dropped: listener table full");
         return JsValue::Undefined();
-    Listener& l = ctx.listeners[ctx.listenerCount++];
+    }
+    Listener& l = *slot;
     l.node = nb->node;
     l.type = type;
     l.fn = fnArg.as.fn;
@@ -2500,6 +2510,16 @@ Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyL
             return Method(ctx, MGetElementsByClassName, "getElementsByClassName");
         if (KeyIs(key, keyLen, "classList"))
             return MakeClassList(ctx, nb);
+        if (KeyIs(key, keyLen, "style"))
+            return MakeStyleFacade(ctx, nb);
+        if (KeyIs(key, keyLen, "getBoundingClientRect"))
+            return Method(ctx, MGetBoundingClientRect, "getBoundingClientRect");
+        if (KeyIs(key, keyLen, "offsetWidth") || KeyIs(key, keyLen, "clientWidth"))
+            return BoxExtent(I, ctx, node, true);
+        if (KeyIs(key, keyLen, "offsetHeight") || KeyIs(key, keyLen, "clientHeight"))
+            return BoxExtent(I, ctx, node, false);
+        if (KeyIs(key, keyLen, "dataset"))
+            return MakeDatasetFacade(ctx, nb);
     }
 
     // ---- event model (EventTarget surface — element + document) ----
@@ -2637,6 +2657,12 @@ void ResetContextSlot(JsDomContext& c, u8* arenaBuf, u32 arenaBytes)
     c.interp.returnValue = JsValue::Undefined();
     c.interp.pendingThrow = JsValue::Undefined();
     c.interp.hasPendingThrow = false;
+    c.interp.promiseProto = nullptr;
+    c.interp.mtHead = nullptr;
+    c.interp.mtTail = nullptr;
+    c.interp.mtFree = nullptr;
+    c.interp.mtCount = 0;
+    c.interp.mtDraining = false;
     c.doc = nullptr;
     c.tabId = kJsDomInvalidTabId;
     c.inUse = false;
@@ -2674,6 +2700,7 @@ Result<void> ContextInstall(JsDomContext& c, Document* doc, Arena& domArena)
     js::EnvDefine(I.global, c.jsArena, "setInterval", 11, Method(c.domCtx, MSetInterval, "setInterval"));
     js::EnvDefine(I.global, c.jsArena, "clearTimeout", 12, Method(c.domCtx, MClearTimer, "clearTimeout"));
     js::EnvDefine(I.global, c.jsArena, "clearInterval", 13, Method(c.domCtx, MClearTimer, "clearInterval"));
+    js::EnvDefine(I.global, c.jsArena, "getComputedStyle", 16, Method(c.domCtx, MGetComputedStyle, "getComputedStyle"));
 
     c.doc = doc;
     return {};
@@ -2852,6 +2879,19 @@ Result<void> JsDomContextRunScript(JsDomContext* ctx, const char* script, u32 le
     I.hasPendingThrow = false;
 
     Result<JsValue> r = js::EvalStmt(I, pr.program, I.global);
+    // Microtask checkpoint: the script finished, run its promise jobs. A drain
+    // fault (Timeout / OutOfMemory) is reported like a script fault.
+    bool drainFailed = false;
+    ErrorCode drainCode = ErrorCode::Unsupported;
+    if (r)
+    {
+        Result<u32> d = js::DrainMicrotasks(I);
+        if (!d)
+        {
+            drainFailed = true;
+            drainCode = d.error();
+        }
+    }
 
     // Mirror the (cumulative) console output into the caller's buffer.
     if (ctx->consoleOut && ctx->consoleOutCap)
@@ -2864,7 +2904,27 @@ Result<void> JsDomContextRunScript(JsDomContext* ctx, const char* script, u32 le
 
     if (!r)
         return Err{r.error()};
+    if (drainFailed)
+        return Err{drainCode};
     return {};
+}
+
+// Microtask checkpoint after a host event dispatch. Tops the step budget up to
+// the pump slice so a listener that spent the dispatch budget does not starve
+// its own then-callbacks; a faulting job is dropped (the rest stay queued).
+static void DrainAfterDispatch(Interp& I)
+{
+    if (I.stepBudget < kJsDomTimerPumpStepBudget)
+        I.stepBudget = kJsDomTimerPumpStepBudget;
+    I.depth = 0;
+    I.nativeDepth = 0;
+    I.pendingThrow = JsValue::Undefined();
+    I.hasPendingThrow = false;
+    if (!js::DrainMicrotasks(I))
+    {
+        I.pendingThrow = JsValue::Undefined();
+        I.hasPendingThrow = false;
+    }
 }
 
 bool JsDomContextDispatchEvent(JsDomContext* ctx, Node* target, const char* type)
@@ -2886,6 +2946,9 @@ bool JsDomContextDispatchEvent(JsDomContext* ctx, Node* target, const char* type
         return false;
     bool prevented = false;
     Result<void> r = DispatchEvent(I, ctx->domCtx, target, typeCopy, prevented);
+    // Microtask checkpoint after the listener walk; a faulting job is dropped
+    // like a throwing listener (its remaining jobs run at the next checkpoint).
+    DrainAfterDispatch(I);
     if (!r)
         return false;
     return prevented;
@@ -2911,6 +2974,7 @@ bool JsDomContextDispatchKey(JsDomContext* ctx, Node* target, const char* type, 
         return false;
     bool prevented = false;
     Result<void> r = DispatchEvent(I, ctx->domCtx, target, typeCopy, prevented, keyCopy, keyCode);
+    DrainAfterDispatch(I);
     if (!r)
         return false;
     return prevented;
@@ -2991,6 +3055,15 @@ u32 JsDomContextRunTimers(JsDomContext* ctx, u64 nowMs)
                 I.hasPendingThrow = false;
                 I.pendingThrow = JsValue::Undefined();
             }
+            // Microtask checkpoint after EVERY timer callback (HTML 8.1.7.3),
+            // sharing this pump's step budget. A fault (Timeout) stops the pump:
+            // the remaining jobs and due timers run on the next pump.
+            if (!js::DrainMicrotasks(I))
+            {
+                I.hasPendingThrow = false;
+                I.pendingThrow = JsValue::Undefined();
+                break;
+            }
         }
     }
     return fired;
@@ -3016,6 +3089,23 @@ bool JsDomContextNextTimerDue(JsDomContext* ctx, u64* dueMs)
     return any;
 }
 
+void JsDomContextSetLayout(JsDomContext* ctx, const DisplayList* dl, const StyleMap* styles, i32 scrollY)
+{
+    if (!ctx)
+        return;
+    DomCtx& d = ctx->domCtx;
+    d.layout = dl;
+    d.layoutStyles = (dl != nullptr && styles != nullptr) ? *styles : StyleMap{};
+    d.layoutScrollY = dl != nullptr ? scrollY : 0;
+}
+
+void JsDomContextSetScrollY(JsDomContext* ctx, i32 scrollY)
+{
+    if (!ctx || ctx->domCtx.layout == nullptr)
+        return;
+    ctx->domCtx.layoutScrollY = scrollY;
+}
+
 bool JsDomContextConsumeDirty(JsDomContext* ctx)
 {
     if (!ctx)
@@ -3023,6 +3113,16 @@ bool JsDomContextConsumeDirty(JsDomContext* ctx)
     const bool dirty = ctx->domCtx.domMutated;
     ctx->domCtx.domMutated = false;
     return dirty;
+}
+
+u32 JsDomContextPendingMicrotasks(const JsDomContext* ctx)
+{
+    if (!ctx)
+        return 0;
+    u32 n = 0;
+    for (const js::Microtask* m = ctx->interp.mtHead; m != nullptr && n <= js::kMaxPendingMicrotasks; m = m->next)
+        ++n;
+    return n;
 }
 
 bool JsDomContextInstallPrivBinding(JsDomContext* ctx, priv::PrivBind* bind)

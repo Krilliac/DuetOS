@@ -52,4 +52,9 @@ void NotifyCenterSelfTest();
 /// invocation ran every check and set the internal pass flag.
 bool NotifyCenterSelfTestPassed();
 
+/// Desktop handover scrub: empty the notification history and the live
+/// toast (every byte) and reset the list selection, scroll and hover.
+/// Caller holds the compositor lock.
+void NotifyCenterResetForLogout();
+
 } // namespace duetos::apps::notify_center

@@ -20,6 +20,7 @@
 #include "crypto/rsa.h"
 #include "crypto/sha256.h"
 #include "crypto/wipe.h"
+#include "crypto/p256.h"
 #include "crypto/x25519.h"
 #include "crypto/x509.h"
 #include "debug/probes.h"
@@ -610,11 +611,22 @@ bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const 
                         const u8 client_random[kClientRandomBytes], const u8 pms[kPreMasterSecretBytes])
 {
     u8 x25519_private[kTls13X25519Bytes];
+    u8 p256_private[kP256ScalarBytes];
     u8 session_id[kTls13MaxSessionIdBytes];
     FillRandomBytes(x25519_private, sizeof(x25519_private));
     FillRandomBytes(session_id, sizeof(session_id));
-    const bool ok = TlsSocketHandshakeWithKeys(s, transport, hostname, client_random, pms, x25519_private, session_id);
+    // Rejection-sample the P-256 scalar into [1, n-1] (the rejection probability is about 2^-32 per draw, so the
+    // bounded loop never realistically exhausts; if it did, fail closed rather than advertise a group we cannot do).
+    bool have_p256 = false;
+    for (u32 attempt = 0; attempt < 8 && !have_p256; ++attempt)
+    {
+        FillRandomBytes(p256_private, sizeof(p256_private));
+        have_p256 = crypto::P256PrivateIsValid(p256_private);
+    }
+    const bool ok = have_p256 && TlsSocketHandshakeWithKeysP256(s, transport, hostname, client_random, pms,
+                                                                x25519_private, session_id, p256_private);
     crypto::VolatileZero(x25519_private, sizeof(x25519_private));
+    crypto::VolatileZero(p256_private, sizeof(p256_private));
     return ok;
 }
 
@@ -622,6 +634,15 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
                                 const u8 client_random[kClientRandomBytes], const u8 pms[kPreMasterSecretBytes],
                                 const u8 x25519_private[kTls13X25519Bytes],
                                 const u8 session_id[kTls13MaxSessionIdBytes])
+{
+    return TlsSocketHandshakeWithKeysP256(s, transport, hostname, client_random, pms, x25519_private, session_id,
+                                          nullptr);
+}
+
+bool TlsSocketHandshakeWithKeysP256(TlsSocketState* s, const TlsTransport& transport, const char* hostname,
+                                    const u8 client_random[kClientRandomBytes], const u8 pms[kPreMasterSecretBytes],
+                                    const u8 x25519_private[kTls13X25519Bytes],
+                                    const u8 session_id[kTls13MaxSessionIdBytes], const u8* p256_private)
 {
     if (s == nullptr || transport.read == nullptr || transport.write == nullptr || client_random == nullptr ||
         pms == nullptr || x25519_private == nullptr || session_id == nullptr)
@@ -763,6 +784,13 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
         return HandshakeFail(s, "ClientHello record build failed");
     }
     ConnectionSetEcdheKey(&s->conn, x25519_private);
+    if (p256_private != nullptr)
+    {
+        // Both protocol machines get their own copy; whichever is not used is wiped as soon as the version is
+        // committed. A scalar outside [1, n-1] is rejected here instead of failing later.
+        if (!Tls13ClientSetP256Key(c13, p256_private) || !ConnectionSetP256Key(&s->conn, p256_private))
+            return HandshakeFail(s, "invalid P-256 ephemeral scalar");
+    }
     s->conn.cert_verify_cb = VerifyCertificateBody;
     s->conn.cert_verify_ctx = &verify_ctx;
     if (offer_status_request)
@@ -893,6 +921,10 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
 
     if (is_tls13)
     {
+        // Version committed: the TLS 1.2 machine's copy of the P-256 ephemeral is dead; the TLS 1.3 copy is kept only
+        // because a HelloRetryRequest may still select secp256r1 (it is wiped when the real ServerHello is consumed).
+        crypto::VolatileZero(s->conn.client_p256_priv, sizeof(s->conn.client_p256_priv));
+        s->conn.client_p256_priv_set = false;
         // ---- TLS 1.3 ----
         u32 rec_len = initial_in_len;
         bool established = false;
@@ -1069,6 +1101,10 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
     crypto::VolatileZero(s->conn.pre_master_secret, sizeof(s->conn.pre_master_secret));
     crypto::VolatileZero(s->conn.client_x25519_priv, sizeof(s->conn.client_x25519_priv));
     s->conn.client_x25519_priv_set = false;
+    crypto::VolatileZero(s->conn.client_p256_priv, sizeof(s->conn.client_p256_priv));
+    s->conn.client_p256_priv_set = false;
+    crypto::VolatileZero(c13->p256_private, sizeof(c13->p256_private));
+    c13->p256_set = false;
     // The handshake reassembly buffer becomes Recv12's pending-plaintext
     // buffer (see PendingPlaintext); start it empty.
     crypto::VolatileZero(s->conn.hs_reasm, sizeof(s->conn.hs_reasm));
@@ -1502,6 +1538,8 @@ i32 TlsSocketConnect(TlsSocketState* s, const char* host, u32 ip_be, u16 port)
     peer.octets[1] = static_cast<u8>((ip_be >> 8) & 0xFF);
     peer.octets[2] = static_cast<u8>((ip_be >> 16) & 0xFF);
     peer.octets[3] = static_cast<u8>((ip_be >> 24) & 0xFF);
+    // Small request/response flights: Nagle would park each tail behind the peer's delayed ACK (RFC 9293 3.7.4).
+    SocketSetTcpNodelay(static_cast<u32>(idx), true);
     if (!SocketConnect(static_cast<u32>(idx), peer, port))
     {
         KLOG_WARN("net/tls-sock", "connect: TCP connect failed");

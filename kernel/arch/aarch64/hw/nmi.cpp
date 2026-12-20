@@ -6,6 +6,7 @@
 #include "arch/aarch64/hw/percpu.h"
 #include "arch/aarch64/hw/sched.h"
 #include "arch/aarch64/hw/spinlock.h"
+#include "arch/arch_serial.h"
 
 /*
  * DuetOS - AArch64 pseudo-NMI self-test and counters (see nmi.h).
@@ -119,28 +120,31 @@ bool NmiSelfTest()
     const bool ok = hits == expected && masked_ok && g_t.pmr_at_nmi == kPmrIrqMasked &&
                     g_t.masked_entries >= expected && g_t.ticks_end == g_t.ticks_before &&
                     g_t.ticks_after > g_t.ticks_end;
-    ConsoleWrite(ok ? "[nmi] pseudo-NMI PASS: SGI " : "[nmi] pseudo-NMI FAIL: SGI ");
-    ConsoleWriteDec(kSgiNmiTest);
-    ConsoleWrite(" at priority ");
-    ConsoleWriteHex(kGicNmiPriority);
-    ConsoleWrite(" handled ");
-    ConsoleWriteDec(hits);
-    ConsoleWrite("/");
-    ConsoleWriteDec(expected);
-    ConsoleWrite(" time(s) on CPU ");
-    ConsoleWriteDec(g_t.cpu);
-    ConsoleWrite(" inside an IrqSpinLock section (ICC_PMR_EL1=");
-    ConsoleWriteHex(g_t.pmr_in_section);
-    ConsoleWrite(masked_ok ? ", PSTATE.I clear" : ", mask state WRONG");
-    ConsoleWrite("; handler saw PMR=");
-    ConsoleWriteHex(g_t.pmr_at_nmi);
-    ConsoleWrite("); timer ticks during the ");
-    ConsoleWriteDec(kHoldMs);
-    ConsoleWrite(" ms hold: ");
-    ConsoleWriteDec(g_t.ticks_end - g_t.ticks_before);
-    ConsoleWrite(", after it: ");
-    ConsoleWriteDec(g_t.ticks_after - g_t.ticks_end);
-    ConsoleWrite("; panic stop SGI 2 is NMI class\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(ok ? "[nmi] pseudo-NMI PASS: SGI " : "[nmi] pseudo-NMI FAIL: SGI ");
+        ConsoleWriteDec(kSgiNmiTest);
+        ConsoleWrite(" at priority ");
+        ConsoleWriteHex(kGicNmiPriority);
+        ConsoleWrite(" handled ");
+        ConsoleWriteDec(hits);
+        ConsoleWrite("/");
+        ConsoleWriteDec(expected);
+        ConsoleWrite(" time(s) on CPU ");
+        ConsoleWriteDec(g_t.cpu);
+        ConsoleWrite(" inside an IrqSpinLock section (ICC_PMR_EL1=");
+        ConsoleWriteHex(g_t.pmr_in_section);
+        ConsoleWrite(masked_ok ? ", PSTATE.I clear" : ", mask state WRONG");
+        ConsoleWrite("; handler saw PMR=");
+        ConsoleWriteHex(g_t.pmr_at_nmi);
+        ConsoleWrite("); timer ticks during the ");
+        ConsoleWriteDec(kHoldMs);
+        ConsoleWrite(" ms hold: ");
+        ConsoleWriteDec(g_t.ticks_end - g_t.ticks_before);
+        ConsoleWrite(", after it: ");
+        ConsoleWriteDec(g_t.ticks_after - g_t.ticks_end);
+        ConsoleWrite("; panic stop SGI 2 is NMI class\n");
+    }
     return ok;
 }
 

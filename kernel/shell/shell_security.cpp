@@ -11,6 +11,7 @@
 #include "shell/shell_internal.h"
 
 #include "core/session_restore.h"
+#include "drivers/tpm/tpm_measure.h"
 #include "security/auth.h"
 #include "security/login.h"
 #include "shell/shell.h"
@@ -20,10 +21,12 @@
 #include "security/attack_sim.h"
 #include "security/broker.h"
 #include "security/cap_audit.h"
+#include "net/drsh/drsh.h"
 #include "security/event_ring.h"
 #include "security/grace.h"
 #include "security/exception_id.h"
 #include "security/guard.h"
+#include "security/local_presence.h"
 #include "security/policy.h"
 #include "security/purple_team.h"
 #include "security/rbac.h"
@@ -33,13 +36,6 @@
 
 namespace duetos::core::shell::internal
 {
-
-namespace
-{
-
-using duetos::drivers::video::ConsoleWrite;
-using duetos::drivers::video::ConsoleWriteChar;
-using duetos::drivers::video::ConsoleWriteln;
 
 // Which console the running line came from. Kernel shell lines only ever
 // run on kernel tasks (a user process cannot dispatch one), and every
@@ -52,6 +48,21 @@ duetos::core::AuthChannel ShellLineChannel()
 {
     return duetos::core::AuthTaskChannelOr(sched::CurrentTaskId(), duetos::core::AuthChannel::Local);
 }
+
+bool ShellLineOwnsSession(duetos::core::AuthSessionSnapshot* out)
+{
+    const duetos::core::AuthSessionSnapshot s = duetos::core::AuthCurrentSession();
+    if (out != nullptr)
+        *out = s;
+    return s.active && duetos::core::AuthSnapshotOwnedByLine(s, ShellLineChannel());
+}
+
+namespace
+{
+
+using duetos::drivers::video::ConsoleWrite;
+using duetos::drivers::video::ConsoleWriteChar;
+using duetos::drivers::video::ConsoleWriteln;
 
 const char* RoleName(AuthRole r)
 {
@@ -304,6 +315,18 @@ bool RequireAdmin(const char* cmd)
 
 void CmdUsers()
 {
+    // Account roles, lock state, failure and login counters are on-demand
+    // enumeration data: only an admin line (one that owns an Admin session)
+    // may read them, like useradd / userdel / unlock (opus-sec-authz:5).
+    // Scope: COM1 stays a privileged observer through the serial mirror and
+    // klog, so this stops a non-owning or non-admin line querying on demand,
+    // it does not make account names secret from a COM1 observer.
+    if (!ShellLineIsAdmin())
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("USERS: PERMISSION DENIED (ADMIN ONLY)");
+        return;
+    }
     if (duetos::core::AuthPersistenceBlocked())
     {
         ConsoleWriteln("AUTH STORE UNREADABLE; CHANGES WILL NOT BE SAVED (ADMIN: UNLOCK --AUTH-STORE)");
@@ -381,6 +404,22 @@ void CmdUnlock(u32 argc, char** argv)
         case AuthReplaceResult::Replaced:
             ConsoleWriteln("UNLOCK: UNREADABLE AUTH STORE REPLACED; CHANGES ARE SAVED AGAIN");
             return;
+        case AuthReplaceResult::ReplacedRbacUnsaved:
+            ConsoleWriteln("UNLOCK: UNREADABLE AUTH STORE REPLACED; ACCOUNT CHANGES ARE SAVED AGAIN");
+            ConsoleWriteln("UNLOCK: RBAC NOT SAVED: this boot's ROLEADD / ROLEDEL / USERDEL role changes are in RAM");
+            ConsoleWriteln("  only; the RBAC store still holds the old roles, and a deleted name cannot be created");
+            ConsoleWriteln("  again until it is saved");
+            if (duetos::security::RbacPersistenceBlocked())
+            {
+                ConsoleWriteln("  The RBAC store is unusable this boot, so no account can be created either. After");
+                ConsoleWriteln("  the next boot, check ROLES and redo the role changes");
+            }
+            else
+            {
+                ConsoleWriteln("  The save failed and is retried on the next role change: run ROLEADD or ROLEDEL. If");
+                ConsoleWriteln("  it keeps failing, check the system volume, then ROLES after the next boot");
+            }
+            return;
         case AuthReplaceResult::WrongChannel:
             ConsoleWriteln("UNLOCK: REFUSED: RUN IT FROM THE CONSOLE THAT OWNS THE ADMIN SESSION");
             return;
@@ -412,6 +451,21 @@ void CmdUnlock(u32 argc, char** argv)
     ConsoleWriteln(argv[1]);
 }
 
+// The account mutators keep their RAM change when the durable save fails; say so instead of
+// reporting a plain success.
+namespace
+{
+void WarnIfAuthSaveFailed(const char* cmd)
+{
+    if (duetos::core::AuthLastSaveFailed())
+    {
+        ConsoleWrite(cmd);
+        ConsoleWriteln(": WARNING: NOT SAVED; THE CHANGE IS IN MEMORY ONLY AND WILL BE LOST AT REBOOT");
+    }
+}
+
+} // namespace
+
 void CmdUseradd(u32 argc, char** argv)
 {
     if (!ShellLineIsAdmin())
@@ -436,6 +490,7 @@ void CmdUseradd(u32 argc, char** argv)
     ConsoleWrite(" [");
     ConsoleWrite(RoleName(role));
     ConsoleWriteln("]");
+    WarnIfAuthSaveFailed("USERADD");
 }
 
 void CmdUserdel(u32 argc, char** argv)
@@ -457,6 +512,15 @@ void CmdUserdel(u32 argc, char** argv)
     }
     ConsoleWrite("USERDEL: REMOVED ");
     ConsoleWriteln(argv[1]);
+    if (duetos::core::AuthAccountTableBlocked())
+    {
+        // Neither the account table nor RBAC.DUE is written in this state.
+        ConsoleWriteln("USERDEL: NOT SAVED: AUTH STORE UNREADABLE; THIS BOOT ONLY (ADMIN: UNLOCK --AUTH-STORE)");
+    }
+    else
+    {
+        WarnIfAuthSaveFailed("USERDEL");
+    }
 }
 
 void CmdPasswd(u32 argc, char** argv)
@@ -472,12 +536,35 @@ void CmdPasswd(u32 argc, char** argv)
     }
     if (argc == 3)
     {
-        if (!AuthChangePassword(me, argv[1], argv[2]))
+        // Self-service acts on the session's own account, so the line must
+        // own that session (CmdLogout's rule): a COM1 or drsh line typed
+        // while a keyboard session is open may not drive that user's
+        // failure counter or change its password. Nothing runs and nothing
+        // is counted for a non-owning line (opus-sec-authz:5).
+        duetos::core::AuthSessionSnapshot session{};
+        if (!ShellLineOwnsSession(&session))
+        {
+            ShellSetExit(1);
+            ConsoleWriteln("PASSWD: DENIED (THIS CONSOLE DOES NOT OWN THE SESSION)");
+            return;
+        }
+        // Take the name by value, then confirm the session did not change
+        // between the ownership check and the name read.
+        char owner_name[duetos::core::kAuthNameMax] = {};
+        EnvCopy(owner_name, me, sizeof(owner_name));
+        if (duetos::core::AuthCurrentSession().generation != session.generation)
+        {
+            ShellSetExit(1);
+            ConsoleWriteln("PASSWD: DENIED (SESSION CHANGED)");
+            return;
+        }
+        if (!AuthChangePassword(owner_name, argv[1], argv[2]))
         {
             ConsoleWriteln("PASSWD: FAILED (WRONG OLD PASSWORD OR INVALID NEW PASSWORD)");
             return;
         }
         ConsoleWriteln("PASSWD: PASSWORD UPDATED");
+        WarnIfAuthSaveFailed("PASSWD");
         return;
     }
     if (argc == 4)
@@ -500,6 +587,7 @@ void CmdPasswd(u32 argc, char** argv)
         ConsoleWrite("PASSWD: PASSWORD FOR ");
         ConsoleWrite(argv[1]);
         ConsoleWriteln(" UPDATED");
+        WarnIfAuthSaveFailed("PASSWD");
         return;
     }
     ConsoleWriteln("PASSWD: USAGE:");
@@ -711,7 +799,7 @@ void CmdGuardExcept(u32 argc, char** argv)
 
     if (StrEq(argv[2], "add"))
     {
-        if (!RequireCap(duetos::core::kCapDebug, "GUARD EXCEPT ADD"))
+        if (!RequireAdmin("GUARD EXCEPT ADD"))
             return;
         if (argc < 4)
         {
@@ -732,7 +820,7 @@ void CmdGuardExcept(u32 argc, char** argv)
 
     if (StrEq(argv[2], "del"))
     {
-        if (!RequireCap(duetos::core::kCapDebug, "GUARD EXCEPT DEL"))
+        if (!RequireAdmin("GUARD EXCEPT DEL"))
             return;
         if (argc < 4)
         {
@@ -805,10 +893,10 @@ void CmdGuard(u32 argc, char** argv)
     // read above is harmless (just counters).
     if (StrEq(argv[1], "on") || StrEq(argv[1], "advisory"))
     {
-        // GUARD MODE flips kernel-wide security policy — bound it
-        // to kCapDebug so an unprivileged user can't quietly turn
+        // GUARD MODE flips kernel-wide security policy: admin only (a
+        // developer role holds kCapDebug), so nobody else can quietly turn
         // image-load protection off.
-        if (!RequireCap(duetos::core::kCapDebug, "GUARD MODE"))
+        if (!RequireAdmin("GUARD MODE"))
             return;
         sec::SetGuardMode(sec::Mode::Advisory);
         ConsoleWriteln("GUARD: ADVISORY (logs, never blocks)");
@@ -816,7 +904,7 @@ void CmdGuard(u32 argc, char** argv)
     }
     if (StrEq(argv[1], "enforce"))
     {
-        if (!RequireCap(duetos::core::kCapDebug, "GUARD MODE"))
+        if (!RequireAdmin("GUARD MODE"))
             return;
         sec::SetGuardMode(sec::Mode::Enforce);
         ConsoleWriteln("GUARD: ENFORCE (prompts on Warn/Deny, default-deny on timeout)");
@@ -824,7 +912,7 @@ void CmdGuard(u32 argc, char** argv)
     }
     if (StrEq(argv[1], "off"))
     {
-        if (!RequireCap(duetos::core::kCapDebug, "GUARD MODE"))
+        if (!RequireAdmin("GUARD MODE"))
             return;
         sec::SetGuardMode(sec::Mode::Off);
         ConsoleWriteln("GUARD: OFF (all images pass through)");
@@ -1195,7 +1283,10 @@ void CmdRoles(u32 argc, char** argv)
 {
     if (argc >= 2 && (StrEq(argv[1], "me") || StrEq(argv[1], "ME")))
     {
-        const char* who = AuthCurrentUserName();
+        // The session user's name and role memberships belong to the line
+        // that owns the session; any other line sees no session
+        // (opus-sec-authz:5).
+        const char* who = ShellLineOwnsSession(nullptr) ? AuthCurrentUserName() : "";
         ConsoleWrite("ROLES FOR ");
         ConsoleWrite((who != nullptr && who[0] != '\0') ? who : "(no session)");
         ConsoleWriteln(":");
@@ -1259,13 +1350,18 @@ void CmdRoleAdd(u32 argc, char** argv)
     }
     if (!duetos::security::RbacAddMembership(argv[1], rid))
     {
-        ConsoleWriteln("ROLEADD: FAILED (membership table full, or bad user)");
+        ConsoleWriteln("ROLEADD: FAILED (no such account, membership table full, or the account was replaced)");
         return;
     }
     ConsoleWrite("ROLEADD: ");
     ConsoleWrite(argv[1]);
     ConsoleWrite(" now a member of ");
     ConsoleWriteln(argv[2]);
+    if (duetos::core::AuthAccountTableBlocked())
+    {
+        // RbacSavePersisted refuses while the auth table is blocked.
+        ConsoleWriteln("ROLEADD: NOT SAVED: AUTH STORE UNREADABLE; THIS BOOT ONLY (ADMIN: UNLOCK --AUTH-STORE)");
+    }
 }
 
 void CmdRoleDel(u32 argc, char** argv)
@@ -1285,9 +1381,23 @@ void CmdRoleDel(u32 argc, char** argv)
         ConsoleWriteln("'");
         return;
     }
-    if (!duetos::security::RbacRemoveMembership(argv[1], rid))
+    const duetos::security::RbacRemoveResult removed = duetos::security::RbacRemoveMembership(argv[1], rid);
+    if (removed == duetos::security::RbacRemoveResult::NotMember)
     {
         ConsoleWriteln("ROLEDEL: not a member (or unknown user)");
+        return;
+    }
+    if (removed == duetos::security::RbacRemoveResult::PersistFailed && duetos::core::AuthAccountTableBlocked())
+    {
+        ConsoleWriteln("ROLEDEL: NOT SAVED: AUTH STORE UNREADABLE; the role is removed for this boot only. The");
+        ConsoleWriteln("  RBAC store still holds it and is rewritten once an admin runs UNLOCK --AUTH-STORE");
+        return;
+    }
+    if (removed == duetos::security::RbacRemoveResult::PersistFailed)
+    {
+        ConsoleWriteln("ROLEDEL: FAILED TO SAVE: the role is removed for this boot, but the RBAC store still");
+        ConsoleWriteln("  holds it and would restore it at the next boot (the save is retried on the next");
+        ConsoleWriteln("  RBAC change)");
         return;
     }
     ConsoleWrite("ROLEDEL: ");
@@ -1406,6 +1516,99 @@ void CmdCaplog(u32 argc, char** argv)
         WriteU64Dec(r.syscall_number);
         ConsoleWrite("  ");
         ConsoleWriteln(duetos::core::CapName(r.missing));
+    }
+}
+
+bool RequireLocalPresence(const char* cmd)
+{
+    namespace sec = ::duetos::security;
+    const bool line_local = ShellLineChannel() == ::duetos::core::AuthChannel::Local;
+    const bool desktop_open = ::duetos::net::drsh::DrshDesktopChannelOpen();
+    const sec::PresenceVerdict pre = sec::DecidePresence(line_local, desktop_open, false);
+    const char* why = nullptr;
+    if (pre == sec::PresenceVerdict::NotLocalChannel)
+        why = "needs the local console (physical presence), not COM1 or drsh";
+    else if (pre == sec::PresenceVerdict::RemoteDesktopOpen)
+        why = "refused while a drsh desktop channel is open (its keys are injected into the local keyboard)";
+    if (why == nullptr)
+    {
+        switch (sec::BrokerConfirmLocalAdminPassword(cmd))
+        {
+        case sec::LocalAdminResult::Confirmed:
+            return true;
+        case sec::LocalAdminResult::RemoteKeystroke:
+            // sec::DecidePresence(true, false, true) == RemoteKeystroke: this is that verdict.
+            why = "a key of the password prompt came from a remote injector (physical presence not proven)";
+            break;
+        case sec::LocalAdminResult::NoSession:
+            why = "no admin session";
+            break;
+        case sec::LocalAdminResult::Cancelled:
+            why = "password entry cancelled";
+            break;
+        case sec::LocalAdminResult::BadPassword:
+            why = "wrong admin password";
+            break;
+        }
+    }
+    ShellSetExit(1);
+    ConsoleWrite(cmd);
+    ConsoleWrite(": DENIED: ");
+    ConsoleWriteln(why);
+    ::duetos::arch::SerialWrite("[shell] denied (physical presence): ");
+    ::duetos::arch::SerialWrite(cmd);
+    ::duetos::arch::SerialWrite("\n");
+    return false;
+}
+
+// `tpm baseline reseal confirm`: owner-authorised re-provision of the sealed
+// measured-boot baseline (TpmReprovisionSealedBaseline). Authority: an admin
+// session on a LOCAL line plus RequireLocalPresence: the admin password is typed
+// again at command time on the hardware keyboard (a key injected by the drsh
+// desktop channel fails it), and no drsh desktop channel may be open; a COM1 or
+// drsh line is refused even when it carries an admin session. The literal `confirm` argument makes
+// the keypress deliberate: the command deletes TPMBASE.DAT and advances the
+// TPM NV epoch counter, so it is not undoable.
+void CmdTpm(u32 argc, char** argv)
+{
+    namespace tpm = ::duetos::drivers::tpm;
+    const bool is_reseal = argc >= 3 && StrEq(argv[1], "baseline") && StrEq(argv[2], "reseal");
+    if (!is_reseal)
+    {
+        ConsoleWriteln("TPM: USAGE: TPM BASELINE RESEAL CONFIRM   (admin session, local console only)");
+        return;
+    }
+    if (!RequireAdmin("TPM"))
+        return;
+    if (ShellLineChannel() != ::duetos::core::AuthChannel::Local)
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("TPM BASELINE RESEAL: DENIED: needs the local console (physical presence), not COM1 or drsh");
+        ::duetos::arch::SerialWrite("[shell] denied (non-local): tpm baseline reseal\n");
+        return;
+    }
+    if (argc < 4 || !StrEq(argv[3], "confirm"))
+    {
+        ConsoleWriteln("TPM BASELINE RESEAL: this deletes TPMBASE.DAT and re-seals the baseline to THIS boot's PCRs.");
+        ConsoleWriteln("TPM BASELINE RESEAL: re-run as `tpm baseline reseal confirm` to proceed");
+        return;
+    }
+    if (!RequireLocalPresence("TPM BASELINE RESEAL"))
+        return;
+    const auto r = tpm::TpmReprovisionSealedBaseline();
+    if (!r.has_value())
+    {
+        ShellSetExit(1);
+        ConsoleWrite("TPM BASELINE RESEAL: failed - ");
+        ConsoleWriteln(::duetos::core::ErrorCodeName(r.error()));
+        return;
+    }
+    ConsoleWrite("TPM BASELINE RESEAL: outcome=");
+    ConsoleWriteln(tpm::TpmSealedBaselineOutcomeName(r.value()));
+    if (r.value() != tpm::TpmSealedBaselineOutcome::Provisioned)
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("TPM BASELINE RESEAL: no baseline store exists now; the next boot reports store-missing");
     }
 }
 

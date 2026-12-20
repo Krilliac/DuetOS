@@ -121,18 +121,25 @@ migration (per-user Notes documents live under `NOTES/<fnv32>.TXT`). A
 failed `CookieJarSave` returns `false` and logs a warning from
 `ScrubDesktopState`.
 
-Known limit: the kernel input queues do not record where an event came
-from. The desktop's keyboard and mouse queues are fed by PS/2, USB and
-Bluetooth HID, the hypervisor's virtio-input and the drsh desktop
-channel's key and mouse injection, so "desktop input is local" holds only
-while no drsh desktop client is connected.
+Input provenance: every key event and mouse packet carries a source (Local
+for the machine's PS/2, USB, Bluetooth and virtio devices; Remote for the
+drsh desktop channel's injection), and the reader tasks dispatch a Remote
+event on the Remote line. The login gate drops every Remote key (and a Remote sign-in click): it never mints a Remote session and a Remote key leaves no mark a later local login could inherit; a Remote client cannot lock the screen either (`LoginLock` refuses). Contract:
+`tools/test/test-l07-desktop-input-wiring-contract.py`.
 
-Two paths keep a plain `AuthLogout` on purpose. The secure attention
-sequence **Ctrl+Alt+K** ends any session, COM1 and drsh included, so a
-person at the keyboard can reclaim an unlocked desktop. It is read from
-the same keyboard queue (so the drsh desktop channel and virtio-input can
-send it too; COM1 text and virtio-console cannot form the chord), and it
-is not reached while the gate is up: keys go to the gate first. With a
+Two paths keep a plain `AuthLogout` on purpose. The lock chord
+**Ctrl+Alt+K** (and the `L` choice on the Ctrl+Alt+Del secure screen, see
+[RBAC and Elevation](RBAC-and-Elevation.md#secure-attention-key-ctrlaltdel);
+both run `LockScreenFromKeyboard`) ends any session, COM1 and drsh
+included, so a person at the keyboard can reclaim an unlocked desktop. Only a
+Local-sourced chord counts: a drsh desktop client supplies its own modifier
+bits, so a Remote chord (`KeyEvent::source`, and the reader's
+`DesktopInputLine` channel) is refused with a "lock refused: remote input"
+notice and the session survives (`SecureAttentionChordAllowed`; COM1 text
+and virtio-console cannot form the chord). An on-screen-keyboard chord is
+tagged `InputSource::OnScreen` and is refused the same way: it is not a local
+keyboard. The secure-screen `L` choice acts on local keyboard keys only. It is
+not reached while the gate is up: keys go to the gate first. With a
 COM1 or drsh session open and the gate locked to that user, a person at
 the keyboard cannot reclaim the console (Ctrl+Alt+S is refused for a
 non-local session) without that user's password or a reboot. The broker
@@ -157,11 +164,19 @@ screenshot-theme.sh's own `set default=`, and screenshot.sh's
 `DUETOS_GRUB_ENTRY`. Contract:
 `tools/test/test-grub-default-entry-contract.py`.
 
-Known limit: the kernel honours `autologin=1` in every build flavour, and
-the menu still lists the autologin entries (GRUB has no password, so the
-cmdline is editable anyway). Restricting it to lab builds needs a build
-policy decision: release-flavour CI smoke and `wsl-gui-fuzz.sh` boot
-release kernels with `autologin=1`.
+Only lab kernels honour `autologin=1` (`duetos::core::kLabBuild`, CMake
+option `DUETOS_LAB_BUILD`: ON for Debug presets, OFF for every other build
+including the shipped `x86_64-release`; the `x86_64-release-lab` preset is
+the release-flavour lab tree for smoke / fuzz rigs). A shipped kernel logs
+`autologin=1 refused: kernel built without DUETOS_LAB_BUILD; login gate stays
+up`, prints the `[boot] login gate up` sentinel and shows the gate; the menu
+still lists the autologin entries, but they are inert there. Removable media
+is login-gated by default (`build-removable-media.sh --autologin` opts in for
+lab media). `tools/qemu/run.sh` exits 2 when `DUETOS_AUTOLOGIN=1` is asked of
+a build dir configured with `DUETOS_LAB_BUILD=OFF`. Proofs:
+`tools/test/test-autologin-lab-gate-contract.py` (source shape) and
+`tools/test/autologin-release-gate-smoke.sh` (boots the shipped tree; the
+`autologin-release-gate` CI job).
 
 Switching users (`su <name>`) requires the target account's password
 and replaces the current session. The grace cache (below) is dropped
@@ -271,18 +286,24 @@ v1$<salt_hex>$<digest_hex>
 v2$argon2id$m=<KiB>,t=<iters>,p=<lanes>$<salt_b64>$<digest_b64>
 ```
 
-On a successful login against a V1 record, the kernel **lazily
-upgrades** the on-disk hash to V2 — the user supplied the plaintext,
-the new V2 hash gets written before the session is handed off. That
-means an account is upgraded the first time the user logs in after V2
-ships; no operator action required.
+On a successful login against a record that is below the current KDF
+defaults (`PasswordHashBelowDefaults`: a V1 / PBKDF2 record, or Argon2id
+with memory or time cost below `PasswordArgon2idDefaults()`), the kernel
+**lazily re-hashes** it with the current defaults — the user supplied the
+plaintext, the new hash is installed before the session is handed off. A
+re-hash that fell back to PBKDF2 under heap pressure is never installed
+over an Argon2id record. An account is upgraded the first time the user
+logs in after the defaults rise; no operator action required.
 
-The bare-metal vs emulator iteration counts differ because PBKDF2 has
-no parameter that scales with memory — on QEMU, 600 k iters at the
-HPET cadence is slow enough to annoy the boot smoke profile. The
-runtime detects the hypervisor flag and picks the right count. V2
-Argon2id avoids the problem because its parameters are stored in the
-record itself.
+The cheap profile (64 KiB / t=2 Argon2id, 1000 PBKDF2 iterations) exists
+because 600 k PBKDF2 iterations at the HPET cadence are slow enough to
+annoy the boot smoke profile on QEMU. It is chosen only when
+`PasswordKdfCheapProfile()` is true: a boot-self-test build
+(`kBootSelfTests`) that is also running under a hypervisor
+(`IsEmulator()`). Every other image, bare metal or VM, creates production
+records; the hypervisor flag alone never lowers the cost. Argon2id
+parameters are stored in the record itself, so older records still
+verify.
 
 ## Account Table
 
@@ -404,6 +425,154 @@ login:
   Claim plus ledger registration, and untrack plus free, each run under a
   `ScopedTaskCancellationDeferral`, so a slot is never claimed while off
   the ledger.
+
+### Desktop input is attributed to its line
+
+Desktop input is Local (the machine's own PS/2, USB/BT-HID and virtio
+devices) except what the drsh desktop channel injects. `KeyEvent::source` and
+`MousePacket::source` (`drivers/input/input_source.h`) carry the provenance:
+zero is Local, and only `drsh_desktop.cpp` writes Remote (a USB keyboard also
+travels `KeyboardInjectEvent`, so "injected" does not mean remote). The kbd and
+mouse reader tasks wrap each event's dispatch in `DesktopInputLine`, which for
+a Remote event binds the task to the Remote line in the per-task channel ledger
+(before any lock is taken; a failed bind drops the event, fail closed) and
+unbinds on scope exit. Everything that asks which line the desktop input came
+from then sees it: `DesktopInputChannel()`, `AuthLocalConsoleIsAdmin`, the GUI
+login gate (Remote keys are dropped there, so a gate login is always Local and no Remote session is minted; Notes,
+Calendar and bookmark save/load stay with the Local session, and every Local-only desktop
+gate refuses it), and the desktop logout, which a drsh client cannot use to end
+the console's session (nor a Remote one a drsh shell opened). The elevation
+prompts ignore Remote keys. Coalescing of mouse packets never folds a Remote
+packet into a Local one.
+
+The gate refuses every Remote entry, not only keys: `LoginFeedKey` (keys and
+the sign-in click), `LoginFocusUsername` / `LoginFocusPassword` (a click that
+moved the focus to the clear-text username field would expose the rest of a
+password the local user is typing), `LoginSwitchUser` and `LoginLock` all
+return early unless `DesktopInputChannel()` is Local.
+
+**Button state is per line** (`drivers/input/pointer_line_guard.h`). The
+release half of a click runs the action (`AppButton` fires on MouseUp), and
+the pointer is shared, so one shared "button was down" bit let a Remote press
+be completed by the next Local packet with no buttons, on the Local line. The
+mouse reader now takes every packet through `AcquireArbitratedPacket`:
+
+- a press is released only on the line that made it. When the other line's
+  packet arrives while a press is held, a zero-button packet is dispatched on
+  the Remote line first (the lower authority), then the new packet;
+- the local console has priority: while it really holds a button, Remote
+  packets are dropped. After a Local packet ended a Remote press, the client's
+  still-held button is ignored until it reports no buttons;
+- the widget table and the per-app pointer handlers keep their own pressed
+  state and miss packets while a drag, an overlay or the gate has the pointer.
+  They are fed only through one guarded path with its own record
+  (`PointerLineArbiter::apps`), and the cancel packet reaches them even then
+  (not at the gate: the cancel then waits until the gate is down);
+- if the Remote bind for the cancel packet fails, the Local packet behind it
+  is dropped, never delivered against the press.
+
+Tests: `tests/host/test_pointer_line_guard.cpp` (a model of the reader loop
+over the real arbiter and coalescer) and the reader wiring contract.
+
+**Deferred callbacks keep their line.** Dialog results and drops are run
+after the compositor lock is released, by whichever reader drains them. A
+dialog a Remote line opened or fed (key, character, click), and a drag a
+Remote line began or dropped, is marked; the drivers refuse to drain a marked
+item on the Local line, and the readers bind the Remote line around the drain
+(`DrainResolvedDialogOnItsLine` / `DrainResolvedDropOnItsLine`).
+
+Only Local input stamps the idle auto-lock clock (`InputActivityStamp`).
+
+The kernel shell line has a Remote mark next to its serial mark
+(`g_line_from_remote`, `ShellRemoteEditScope` in `kernel/shell/shell.h`).
+`ShellFeedChar`, `ShellBackspace`, `ShellHistoryPrev` / `Next` and
+`ShellTabComplete` raise it themselves when the calling task is bound to a
+non-Local, non-Serial line, so every feed site is covered (keyboard reader
+fallback, Terminal, Quake shell, on-screen keyboard, paste, Quick Launcher
+run-command). `ShellSubmit` takes the mark in the same `g_history_lock` hold
+that snapshots the line and binds the Remote line around `Dispatch` when a
+Local Enter submits it. Such a line is never stored in history. A line with
+both a Serial and a Remote origin (either mark, the submitting task's own
+line, or a recalled Serial history entry) is refused, and so is a line whose
+bind fails. Ctrl+C and the history wipe drop the mark with the line; a console
+session switch parks it with the outgoing line.
+
+The on-screen keyboard does not feed the shell itself: its sink injects into
+the kernel keyboard queue, so the key is dispatched later by the keyboard
+reader, not inside the mouse reader's line binding. Each emitted key
+therefore carries its line in `KeyEvent::source`
+(`drivers/video/osk_key_event.h`): `OskHandleMouse` records the line of the
+pointer packet being dispatched, and a key is Remote when a Remote pointer
+pressed it or when any active sticky modifier / CapsLock was changed from a
+Remote line (`OskState::EmitSource`, `modifier_remote`; the mark clears once
+no modifier is active). A drsh client's OSK clicks therefore reach the shell,
+the owner password prompts and the secure attention chord as Remote keys.
+Host test `tests/host/test_osk_input_line.cpp`; contract K12 in
+`tools/test/test-l07-desktop-input-wiring-contract.py`.
+
+The Quick Launcher and the Aero start menu record every line that opened or
+fed them since they last opened (`OverlayLineTaint`,
+`drivers/input/input_source.h`). The readers run the activated action through
+`ExecuteQuickLaunchActionOnItsLine` / `ExecuteAeroStartActionOnItsLine`, which
+bind the Remote line when any of that input was not Local and drop the action
+when the bind fails.
+
+The classic popup menu (the classic Start menu, the desktop, window, taskbar
+and Files context menus, `drivers/video/menu.cpp`) keeps the same mark
+(`g_popup_line`). `MenuOpen` records the opening line, and every call that
+changes the panel stack or the highlighted row from a non-Local line raises
+it: keys (`MenuFeedKey`), a click on a submenu row (`MenuItemAt`), and a
+pointer move that changes the highlight (`MenuTrackHoverAt`). Both readers
+dispatch a fired row through `DispatchBootMenuActionOnItsLine`
+(`core/boot_tasks.cpp`), which binds the Remote line for a marked menu and
+drops the action when the bind fails. A drsh client can therefore open the
+Start menu and park the highlight on SHUT DOWN, LOG OUT or DEBUGGER, but the
+local user's next Enter fires it on the Remote line, where the admin and
+session checks refuse it. Side effect: if a drsh client moves the highlight
+of a menu the local user has open, the local user's pick also runs on the
+Remote line; close the menu and open it again. A `TrackPopupMenu` menu
+returns its pick to the ring-3 caller and carries no line authority; it is
+always completed (with cancel when the bind fails).
+
+The text clipboard records which line wrote it (`g_clipboard_remote` and one
+bit per history slot, `drivers/video/widget.cpp`). It is Local only when the
+writer was dispatching the local console's input. A drsh client's copy (Notes,
+Terminal, Character Map, the launcher's calculator result), the Win32
+clipboard syscall (`WindowClipboardSetTextUntrusted`: any ring-3 process) and
+a Ctrl+Shift+V history rotate done from a non-Local line all leave it marked.
+The Terminal PASTE menu item (`TerminalPasteClipboard`,
+`core/menu_dispatch.cpp`) feeds marked text on the Remote line, so the shell
+line gets the Remote mark above and a Local Enter runs it bound Remote; when
+the bind fails nothing is pasted. A paste never submits: only printable ASCII
+is fed, so a newline in the clipboard cannot run a command. Side effect: text
+copied in a Win32 program and pasted into the kernel Terminal runs without the
+console's admin authority; type the command instead.
+
+Known limits (GAP):
+
+- The clipboard mark is used only by the Terminal PASTE item. Notes pastes
+  the text as plain text, and the Win32 read syscall returns it to any
+  process with the input capability, whoever wrote it.
+- The Files copy / cut choice (which file a later PASTE moves) is not tracked
+  per line; it is a selection, covered by the next item.
+
+- Text fields and selections inside desktop apps other than the shell line,
+  the Quick Launcher, the Aero start menu and the popup menus (above) are
+  not tracked per line: what a drsh client typed or selected there is
+  committed on the line of whoever confirms it. This covers the staged
+  selection in Files, Settings, Task Manager and Device Manager.
+- Copying is not tracked back to its source: text a drsh client typed into
+  the Terminal or Notes and the local user then copies is stored as a Local
+  clipboard.
+- The top strip's dropdown menus fire only on a click at the clicked row, on
+  the clicker's line; who opened the dropdown is not recorded.
+- A dialog opened by a worker task (not by an input event) carries no line,
+  even when a Remote click started the work; the local user's confirmation
+  then counts as Local.
+- Keyboard modifier state for mouse gestures (`WindowSetModifierState`) and
+  the desktop icon double-click counter are shared between the lines.
+- The pointer position is shared: a drsh client can move it under a local
+  user's click.
 
 ### Admin authority is per line
 
@@ -637,6 +806,32 @@ The auth subsystem's boot self-test:
 
 A failure fires `kBootSelftestFail`.
 
+## Desktop handover scrub
+
+When the gate (or a shell `su` / `login` in the desktop Terminal) hands the
+desktop to another session, `ScrubDesktopState` drops the previous user's
+state: the cookie jar and browser HTTP state, then one row per desktop app in
+`kDesktopScrubHooks` (login.cpp): Notes, Files, Calendar, Terminal (cell grids
+and scrollback rings, byte-wise), Calculator (display, expression, memory),
+the notification history and toast, the clipboard and its history ring, and the
+Browser (all tabs but one start page, history, in-RAM bookmarks, links,
+image-cache URLs, assistant text, in-flight navigation). The scrubs use
+volatile stores. `LoginDesktopScrubSelfTest` pins the row names so a dropped
+hook fails the boot self-test.
+
+Calendar events and browser bookmarks are per user on the FAT volume:
+`CALENDAR/<8 hex>.TXT` and `BOOKMARK/<8 hex>.TXT` (FNV-1a 32 of the account
+name, the Notes scheme; `kernel/apps/user_scope.h`). They are loaded when the
+desktop is handed to a session and refuse to save without a Local session or
+after the session changed. The pre-per-user root `CALENDAR.TXT` and
+`BOOKMARK.TXT` are never read again (their owner is unknown) and stay on disk;
+an admin can rename one into the owner's hashed name by hand. The shell
+history, the edit line and the session-owned env / aliases are wiped at every
+handover (`ShellHistorySecureWipe`). GAP (`terminal.cpp`): the desktop
+Terminal's shell task keeps its cwd across a user switch, and a Terminal tab
+bound to a PTY or a usershell keeps that program attached, so its later output
+is drawn for the next user.
+
 ## Known Limits / GAPs
 
 - **Single-tier model.** No `sudo`-without-su; broker is the elevation
@@ -650,9 +845,9 @@ A failure fires `kBootSelftestFail`.
   granularity not modelled.
 - **Lockout duration is fixed.** Adaptive (exponential) backoff is a
   Roadmap entry.
-- **`autologin=1` is honoured in every build.** The default GRUB entry
-  requires login, but picking an autologin entry or editing the cmdline
-  skips the gate on release kernels too (see "Skipping the gate" above).
+- **`autologin=1` is a lab-build property.** Release kernels refuse it
+  (see "Skipping the gate" above); the `DUETOS_LAB_BUILD=ON` kernels that
+  honour it must never be shipped.
 
 ## Related Pages
 

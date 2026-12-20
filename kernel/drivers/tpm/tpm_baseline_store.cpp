@@ -118,6 +118,10 @@ TpmSealedBaselineOutcome Provision(const TpmBaselineBootOps& ops, TpmBaselineScr
     {
         return TpmSealedBaselineOutcome::Error;
     }
+    // (A failure after the increment leaves a written counter with no store: the
+    // next boot reports StoreMissing and a cmdline `seal` is refused, so
+    // recovery is the owner-authorised `tpm baseline reseal`. A failure before
+    // the increment leaves an unwritten counter, which still reads absent.)
     // Advance the rollback anchor before the store is written: the new store
     // carries the new value, so every copy sealed before it now reads as
     // rolled back. No anchor, no store (fail closed, nothing written). A
@@ -269,7 +273,7 @@ bool TpmDecodeBaselineStore(const u8* buf, u32 len, TpmSealedBaselineManifest* o
 
 TpmSealedBaselineOutcome TpmRunSealedBaselineCheck(const TpmBaselineBootOps& ops, bool provision_requested,
                                                    TpmBaselineScratch* scratch, TpmSealedBaselineReport* out_report,
-                                                   bool store_required)
+                                                   bool store_required, bool reprovision_authorised)
 {
     TpmSealedBaselineReport rep{};
     rep.verify_status = TpmBaselineVerifyStatus::InvalidArgument;
@@ -345,6 +349,20 @@ TpmSealedBaselineOutcome TpmRunSealedBaselineCheck(const TpmBaselineBootOps& ops
             // (verdict stays Unpinned, loud WARN), not Error. `epoch_error`
             // keeps the cause; `tpm.baseline=require` makes it StoreMissing.
             return finish(TpmSealedBaselineOutcome::NoStore);
+        }
+        // `seal` provisions only a machine the TPM shows was never
+        // provisioned (counter undefined or never written). A counter that
+        // exists outlives the deleted store it anchored: re-sealing now would
+        // rebind the baseline to whatever image is booting (a restored older
+        // one included). Re-provisioning over an existing counter needs the
+        // owner path (TpmReprovisionSealedBaseline: admin password + local
+        // console presence). Refused before anything is sealed, incremented
+        // or written. Unverifiable existence fails closed as Error (never
+        // "proven", never "absent": owner decision 2026-12-13).
+        if (!epoch_absent && !reprovision_authorised)
+        {
+            rep.reprovision_refused = true;
+            return finish(rep.anchor_proven ? TpmSealedBaselineOutcome::StoreMissing : TpmSealedBaselineOutcome::Error);
         }
         // Never seal a boot whose own firmware log contradicts its PCRs.
         if (rep.event_log == TpmEventLogCheck::Divergent)

@@ -272,7 +272,7 @@ void TestEnumerateGatesBarSizing()
     // C-B16: PciEnumerate's BAR log loop reads the EnumerationBars set and
     // never sizes a BAR itself.
     const std::string src = ReadKernelFile("drivers/pci/pci.cpp");
-    const size_t begin = src.find("\nvoid PciEnumerate()");
+    const size_t begin = src.find("\nvoid EnumerateHoldingCycle()");
     EXPECT_TRUE(begin != std::string::npos);
     if (begin == std::string::npos)
     {

@@ -121,10 +121,12 @@ def main() -> int:
         "exe_src.host_image = proc->exploit_guard_host;" in body,
         "side-by-side runtime load must carry the spawn-recorded Exploit Guard identity",
     )
-    lib_guard = "GuardAdmitDllImage(proc->exploit_guard_host, kpath, bytes, len)"
-    require(lib_guard in body, "/lib runtime load must ask the host's Exploit Guard rule")
+    lib_guard = re.search(
+        r"GuardAdmitDllImage\(\s*\{proc->exploit_guard_host,[^}]*\},\s*kpath,\s*bytes,\s*len\)", body
+    )
+    require(lib_guard is not None, "/lib runtime load must ask the host's Exploit Guard rule")
     require(
-        body.index(lib_guard) < body.index("DllLoadResult dl = DllLoad"),
+        lib_guard is not None and lib_guard.start() < body.index("DllLoadResult dl = DllLoad"),
         "/lib Exploit Guard check must precede the map",
     )
     for label_keyed in ("host_image = proc->name", "GuardAdmitDllImage(proc->name"):

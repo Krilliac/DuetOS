@@ -237,7 +237,6 @@ void HidMouseInjectN(const u8* report, u32 len);
 // `layout` is declared as `void*` so this header doesn't have to
 // pull `hid_descriptor.h` for every xhci TU.
 void HidMouseInjectWithLayout(const u8* report, u32 len, const void* layout);
-void HidDiffAndInject(const u8 prev[8], const u8 curr[8]);
 // Full keyboard report router: handles 8-byte boot reports, 9-byte
 // Report-ID-prefixed boot reports, and NKRO bitmap reports (>6 keys).
 struct HidEndpoint;

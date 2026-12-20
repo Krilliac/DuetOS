@@ -35,6 +35,7 @@
  */
 
 #include "subsystems/linux/fanotify.h"
+#include "subsystems/linux/fanotify_validate.h"
 #include "subsystems/linux/inotify.h"
 #include "subsystems/linux/syscall_internal.h"
 
@@ -499,11 +500,16 @@ i64 DoFanotifyInit(u64 flags, u64 event_f_flags)
     // v0 emits FAN_NOFD metadata, so event_f_flags has no file descriptor to
     // apply to yet. FAN_NONBLOCK controls the notification-group fd itself.
     (void)event_f_flags;
+    // Permission classes promise a blocking allow/deny loop v0 does not have:
+    // refuse them rather than hand back a group that can never gate anything.
+    if (!FanotifyInitClassSupported(flags))
+        return kEINVAL;
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEPERM;
     // Linux requires CAP_SYS_ADMIN for fanotify_init(2) because fanotify
     // observes global filesystem activity across the entire volume.
+    // debug-access: not-required (filesystem-event privilege; no foreign process involved)
     if (!core::ProcessHasCap(p, core::kCapDebug))
     {
         core::RecordSandboxDenial(core::kCapDebug);
@@ -553,11 +559,15 @@ i64 DoFanotifyMark(u64 fd, u64 flags, u64 mask, u64 dirfd, u64 user_path)
     core::Process* p = core::CurrentProcess();
     if (p == nullptr || fd >= 16)
         return kEBADF;
+    // debug-access: not-required (filesystem-event privilege; no foreign process involved)
     if (!core::ProcessHasCap(p, core::kCapDebug))
     {
         core::RecordSandboxDenial(core::kCapDebug);
         return kEPERM;
     }
+    // Permission-event bits in a mark would be accepted yet never enforced.
+    if (!FanotifyMarkMaskSupported(mask))
+        return kEINVAL;
     // Spectre v1 nospec — see syscall_io.cpp DoWrite for rationale.
     fd = util::MaskedIndex(fd, 16);
     core::LinuxFdAcquired acquired{};

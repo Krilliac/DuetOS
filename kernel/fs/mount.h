@@ -69,6 +69,13 @@ struct MountEntry
 /// kInvalidMountId on failure.
 MountId VfsMount(const char* mount_point, FsType fs_type, u32 block_handle);
 
+/// As `VfsMount`, with `MountEntry::read_only = true` whatever the backing
+/// volume allows: a read-only view of a volume that is writable through
+/// another mount point. Path mapping reports it as
+/// `VfsBackendTarget::read_only`.
+// GAP: no production caller (only fs::routing's SYS_FILE_SET_MODE boot self-test) and only SYS_FILE_SET_MODE and the Linux chmod path refuse a read-only DuetFS mapping - revisit with a `mount -o ro` front end and the other by-path DuetFS mutators.
+MountId VfsMountReadOnly(const char* mount_point, FsType fs_type, u32 block_handle);
+
 /// Explicit, opt-in, strictly READ-ONLY mount for a foreign FAT32
 /// block device (Windows ESP, Linux FAT, USB media). Probes the BPB
 /// through `fat32::Fat32MountForeignReadOnly` (running full
@@ -89,13 +96,13 @@ MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, 
 /// `kInvalidMountId` on any failure without leaking a volume slot.
 MountId VfsMountForeignExfatReadOnly(const char* mount_point, u32 block_handle, u32* out_volume_idx = nullptr);
 
-/// Mount a registered SMB2/SMB3 share handle (`1..net::smb2::kSmb2MaxMounts`)
+/// Mount a registered SMB2/SMB3 share handle (opaque, from `Smb2RegisterMount`)
 /// into the VFS mount registry at `mount_point` (e.g. `"/smb/public"`).
 /// Validates the mount point and verifies `smb2_handle` refers to an active
 /// SMB2 mount slot before binding. Returns `kInvalidMountId` on failure.
 MountId VfsMountSmb2Share(const char* mount_point, u32 smb2_handle, bool read_only = false);
 
-/// Mount a registered NFSv3 export handle (`1..net::nfs::kNfsMaxMounts`)
+/// Mount a registered NFSv3 export handle (opaque, generation-tagged)
 /// into the VFS mount registry at `mount_point` (e.g. `"/nfs/export"`).
 /// Validates the mount point and verifies `nfs_handle` refers to an active
 /// NFS mount slot before binding. Returns `kInvalidMountId` on failure.

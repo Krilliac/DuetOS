@@ -55,6 +55,15 @@ the elevation broker is the only controlled post-spawn grant bridge.
 A real process between these extremes uses `CapSetEmpty` plus
 selectively-granted bits. Caps are ABI: numbers never change.
 
+> **`kCapDebug` is not a total cap.** Cross-process debug access
+> (`SYS_PROCESS_OPEN`/`VM_*`/`SECTION_*`/`THREAD_*`, cross-process APCs,
+> Linux `pidfd_getfd` and cross-process signals) also requires
+> `core::ProcessMayDebug`: the target's effective caps and its ceiling
+> must each be a subset of the caller's, so a developer-role debugger
+> cannot write into a `CapSetTrusted` process and inherit its authority.
+> The rule is re-checked at every use, because caps change after a
+> handle is opened.
+
 > **User-launched binaries get least privilege.** The Files app and the
 > shell `peexec` command launch arbitrary user-chosen `.exe`/`.elf`
 > files — these are **untrusted** and now spawn with `CapSetEmpty` plus

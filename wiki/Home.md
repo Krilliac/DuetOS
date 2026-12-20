@@ -55,7 +55,7 @@ subsystem on its way to the desktop. Headline capabilities:
 - **Storage / FS**: NVMe + GPT + FAT32 + scoped NTFS/exFAT/ext4 writes (foreign NTFS/ext4 strictly read-only).
 - **Net**: e1000 wired NIC + USB CDC-ECM + USB RNDIS reach Google over real DNS + TCP; dual-stack IPv6 sockets + extension headers.
 - **Render**: virtio-gpu 2D scanout cycle as the kernel framebuffer.
-- **Security**: SMEP / SMAP / NX / W^X / UEFI 2 MiB KASLR / CFI all on.
+- **Security**: SMEP / SMAP / NX / W^X on; 2 MiB KASLR on the UEFI direct-loader path only (the GRUB/Multiboot2 ISO boots unslid); CFI planned (not enabled).
 
 See [Getting Started](getting-started/Getting-Started.md) for build + run
 instructions and [History](getting-started/History.md) for how the system
@@ -84,18 +84,18 @@ DuetOS is licensed under the terms in [`LICENSE`](../LICENSE).
 <!-- AUTO:stats -->
 | Metric | Count |
 |--------|-------|
-| Header files | 1029 |
-| Source files | 1357 |
-| Syscalls (numbered) | 240 |
+| Header files | 1048 |
+| Source files | 1363 |
+| Syscalls (numbered) | 241 |
 | Capability bits | 13 |
 | Kernel drivers | 16 |
 | Userland DLLs | 94 |
 | DLL exports (approx) | 5633 |
-| Test files | 701 |
-| STUB markers | 99 |
-| GAP markers | 321 |
+| Test files | 727 |
+| STUB markers | 28 |
+| GAP markers | 217 |
 | Wiki pages | 141 |
-| *Last synced* | *2026-12-15 10:49* |
+| *Last synced* | *2026-12-19 11:11* |
 <!-- /AUTO:stats -->
 
 _Run `docs/sync-wiki.sh sync` to refresh this block from the live tree._

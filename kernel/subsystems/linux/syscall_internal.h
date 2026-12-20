@@ -471,6 +471,13 @@ i64 DoFcntl(u64 fd, u64 cmd, u64 arg);
 //     semtimedop honors its relative timeout; removal and cancellation return
 //     -EIDRM and -EINTR without abandoning live dispatcher frames.
 i64 DoShmget(u64 key, u64 size, u64 shmflg);
+
+/// Boot self-tests for the per-ResourceDomain SysV/POSIX IPC namespaces
+/// (linux_ipc_scope.h). They drive the real pools with synthetic scopes and
+/// retire every object they create. Each prints `[linux-ipc-scope-selftest]
+/// <family> PASS` (or an explicit SKIP when the pool has no room).
+void LinuxIpcScopeSelfTestSysv();
+void LinuxIpcScopeSelfTestMq();
 i64 DoShmat(u64 shmid, u64 shmaddr, u64 shmflg);
 i64 DoShmdt(u64 shmaddr);
 i64 DoShmctl(u64 shmid, u64 cmd, u64 user_buf);
@@ -642,6 +649,8 @@ i64 DoRtSigtimedwait(u64 user_mask, u64 user_info, u64 user_ts, u64 sigsetsize);
 // clock currently bottoms out in (CLOCK_REALTIME ≈ boot in v0).
 // LinuxNowNs in the public wrapper layer forwards to it.
 u64 NowNs();
+// NowNs() + the S3 sleep total (CLOCK_BOOTTIME); sysinfo uptime and /proc/uptime.
+u64 BoottimeNowNs();
 i64 DoClockGetTime(u64 clk_id, u64 user_ts);
 i64 DoGettimeofday(u64 user_tv, u64 user_tz);
 i64 DoTime(u64 user_tloc);

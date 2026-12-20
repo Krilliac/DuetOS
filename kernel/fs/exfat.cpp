@@ -2508,6 +2508,21 @@ bool ExfatMountForeignReadOnly(u32 block_handle, u32* out_index)
     return true;
 }
 
+namespace
+{
+
+// Caller holds ExfatGuard and has checked that slot `i` is used.
+void ForgetUsedSlotLocked(u32 i)
+{
+    g_volume_used[i] = false;
+    StoreVolumeEpoch(i, 0);
+    ByteZero(&g_volumes[i], sizeof(g_volumes[i]));
+    ByteZero(&g_upcase_tables[i], sizeof(g_upcase_tables[i]));
+    RecomputeVolumeHighWater();
+}
+
+} // namespace
+
 bool ExfatForgetVolume(u32 block_handle)
 {
     ExfatGuard guard;
@@ -2515,15 +2530,23 @@ bool ExfatForgetVolume(u32 block_handle)
     {
         if (g_volume_used[i] && g_volumes[i].block_handle == block_handle)
         {
-            g_volume_used[i] = false;
-            StoreVolumeEpoch(i, 0);
-            ByteZero(&g_volumes[i], sizeof(g_volumes[i]));
-            ByteZero(&g_upcase_tables[i], sizeof(g_upcase_tables[i]));
-            RecomputeVolumeHighWater();
+            ForgetUsedSlotLocked(i);
             return true;
         }
     }
     return false;
+}
+
+bool ExfatForgetVolumeAt(u32 index)
+{
+    // Foreign mounts are read-only and never in slot 0 (see Fat32ForgetVolumeAt).
+    if (index == 0 || index >= kMaxVolumes)
+        return false;
+    ExfatGuard guard;
+    if (!g_volume_used[index] || !g_volumes[index].read_only)
+        return false;
+    ForgetUsedSlotLocked(index);
+    return true;
 }
 
 u32 ExfatVolumeCount()

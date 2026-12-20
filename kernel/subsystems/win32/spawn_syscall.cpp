@@ -48,6 +48,10 @@ namespace
 
 constexpr u64 kSpawnHeapMaxBytes = 64ULL * 1024 * 1024;
 
+// Default frame budget a Win32 spawn asks for; the child gets min(this, the
+// caller's own AS frame budget).
+constexpr u64 kWin32SpawnFrameRequest = 32768;
+
 // Resolve FAT32 origin `(volume, in-volume subpath)` when `path` addresses
 // `/disk/<idx>/<rest>` or the `/fat/<rest>` alias and the mount is visible
 // from `root`. Non-FAT32 paths leave `out_rest = nullptr`.
@@ -280,6 +284,47 @@ struct ProcessSpawnThreadOut
     u64 thread_id;
 };
 
+// Publishes the new primary thread to the caller's foreign-thread table and
+// copies {handle, tid} to `user_out`. If the copy-out faults the claimed row
+// is released again, so a bad OutThread pointer neither leaks a slot nor
+// leaves the caller holding a handle it was never told about.
+bool PublishSpawnThreadOut(::duetos::core::Process* caller, u64 primary_tid, u64 user_out)
+{
+    using ::duetos::core::Process;
+    ProcessSpawnThreadOut out_info{0, primary_tid};
+    u64 idx = Process::kWin32ForeignThreadCap;
+    if (primary_tid != 0)
+    {
+        const ::duetos::sync::IrqFlags lock_flags = ::duetos::sync::SpinLockAcquire(caller->win32_thread_lock);
+        for (u64 i = 0; i < Process::kWin32ForeignThreadCap; ++i)
+        {
+            if (!caller->win32_foreign_threads[i].in_use)
+            {
+                idx = i;
+                caller->win32_foreign_threads[idx].in_use = true;
+                caller->win32_foreign_threads[idx].tid = primary_tid;
+                break;
+            }
+        }
+        ::duetos::sync::SpinLockRelease(caller->win32_thread_lock, lock_flags);
+    }
+    if (idx < Process::kWin32ForeignThreadCap)
+        out_info.thread_handle = Process::kWin32ForeignThreadBase + idx;
+    if (::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_out), &out_info, sizeof(out_info)))
+        return true;
+    if (idx < Process::kWin32ForeignThreadCap)
+    {
+        const ::duetos::sync::IrqFlags lock_flags = ::duetos::sync::SpinLockAcquire(caller->win32_thread_lock);
+        if (caller->win32_foreign_threads[idx].in_use && caller->win32_foreign_threads[idx].tid == primary_tid)
+        {
+            caller->win32_foreign_threads[idx].in_use = false;
+            caller->win32_foreign_threads[idx].tid = 0;
+        }
+        ::duetos::sync::SpinLockRelease(caller->win32_thread_lock, lock_flags);
+    }
+    return false;
+}
+
 bool CopyOptionalCmdline(u64 flags, u64 user_cmdline, char (&cmdline)[384], const char** out_cmdline)
 {
     cmdline[0] = '\0';
@@ -322,8 +367,12 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
         return -1;
     }
     ApplyLeastPrivilegeIfRequested(flags, &child_caps, &child_ceiling);
-    const u64 child_tick_budget = core::ProcessTickBudgetSnapshot(caller);
-    if (child_tick_budget == 0)
+    // Children never exceed the caller: frames clamp to its AS budget, ticks are
+    // its remaining budget. Derived before any copy or handle pin so the
+    // parent's runtime access is never taken under a pin.
+    u64 child_frame_budget = 0;
+    u64 child_tick_budget = 0;
+    if (!core::ProcessDeriveSpawnBudgets(caller, kWin32SpawnFrameRequest, &child_frame_budget, &child_tick_budget))
         return -1;
     char path[256];
     if (!mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path)).ok())
@@ -339,7 +388,6 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
 
     char namebuf[32];
     const char* name = LeafName(path, namebuf);
-    constexpr u64 kFrameBudget = 32768;
 
     u64 file_len = 0;
     u8* bytes = ReadFileToHeap(caller->root, path, file_len);
@@ -355,7 +403,7 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
             return -1;
         }
         fmt = 1;
-        pid = core::SpawnPeFromFat32(name, origin_vol, origin_rest, child_caps, caller->root, kFrameBudget,
+        pid = core::SpawnPeFromFat32(name, origin_vol, origin_rest, child_caps, caller->root, child_frame_budget,
                                      child_tick_budget, child_ceiling, nullptr, nullptr, opt_cmdline, nullptr);
     }
     else
@@ -367,7 +415,7 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
             return -1;
         }
         pid = SpawnDetectedExecutable(name, path, bytes, file_len, fmt, flags, child_caps, child_ceiling, caller->root,
-                                      kFrameBudget, child_tick_budget, origin_vol, origin_rest, nullptr, nullptr,
+                                      child_frame_budget, child_tick_budget, origin_vol, origin_rest, nullptr, nullptr,
                                       opt_cmdline, nullptr);
         mm::KFree(bytes);
     }
@@ -474,7 +522,7 @@ bool AcquireParentStdioBundle(::duetos::core::Process* parent, const ::duetos::c
             }
             else if (kind == Process::FsBackingKind::Fat32 || kind == Process::FsBackingKind::Ramfs ||
                      kind == Process::FsBackingKind::DuetFs || kind == Process::FsBackingKind::Ntfs ||
-                     kind == Process::FsBackingKind::RamVol)
+                     kind == Process::FsBackingKind::RamVol || kind == Process::FsBackingKind::DevPts)
             {
                 out->file_handles[i] = candidates[i];
                 out->has_file_stream = true;
@@ -632,8 +680,13 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
         return -1;
     }
     ApplyLeastPrivilegeIfRequested(flags, &child_caps, &child_ceiling);
-    const u64 child_tick_budget = ::duetos::core::ProcessTickBudgetSnapshot(caller);
-    if (child_tick_budget == 0)
+    // Children never exceed the caller: frames clamp to its AS budget, ticks are
+    // its remaining budget. Derived before any copy or handle pin so the
+    // parent's runtime access is never taken under a pin.
+    u64 child_frame_budget = 0;
+    u64 child_tick_budget = 0;
+    if (!::duetos::core::ProcessDeriveSpawnBudgets(caller, kWin32SpawnFrameRequest, &child_frame_budget,
+                                                   &child_tick_budget))
         return -1;
 
     char path[256];
@@ -668,7 +721,6 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
 
     char namebuf[32];
     const char* name = LeafName(path, namebuf);
-    constexpr u64 kFrameBudget = 32768;
     const bool need_prepare = have_bundle || start_suspended || cwd[0] != '\0' || want_process_out;
     SpawnStdioPrepareContext prepare_context;
     prepare_context.parent = caller;
@@ -693,9 +745,9 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
             arch::SerialWrite("\"\n");
             return -1;
         }
-        pid = ::duetos::core::SpawnPeFromFat32(name, origin_vol, origin_rest, child_caps, caller->root, kFrameBudget,
-                                               child_tick_budget, child_ceiling, prepare, prepare_arg, opt_cmdline,
-                                               &primary_tid);
+        pid = ::duetos::core::SpawnPeFromFat32(name, origin_vol, origin_rest, child_caps, caller->root,
+                                               child_frame_budget, child_tick_budget, child_ceiling, prepare,
+                                               prepare_arg, opt_cmdline, &primary_tid);
     }
     else
     {
@@ -706,8 +758,8 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
             return -1;
         }
         pid = SpawnDetectedExecutable(name, path, bytes, file_len, fmt, flags, child_caps, child_ceiling, caller->root,
-                                      kFrameBudget, child_tick_budget, origin_vol, origin_rest, prepare, prepare_arg,
-                                      opt_cmdline, &primary_tid);
+                                      child_frame_budget, child_tick_budget, origin_vol, origin_rest, prepare,
+                                      prepare_arg, opt_cmdline, &primary_tid);
         ::duetos::mm::KFree(bytes);
     }
 
@@ -731,28 +783,8 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
     }
     else if (want_thread_out && user_out_thread != 0)
     {
-        ProcessSpawnThreadOut out_info{0, primary_tid};
-        if (primary_tid != 0)
-        {
-            u64 idx = Process::kWin32ForeignThreadCap;
-            {
-                const sync::IrqFlags lock_flags = sync::SpinLockAcquire(caller->win32_thread_lock);
-                for (u64 i = 0; i < Process::kWin32ForeignThreadCap; ++i)
-                {
-                    if (!caller->win32_foreign_threads[i].in_use)
-                    {
-                        idx = i;
-                        caller->win32_foreign_threads[idx].in_use = true;
-                        caller->win32_foreign_threads[idx].tid = primary_tid;
-                        break;
-                    }
-                }
-                sync::SpinLockRelease(caller->win32_thread_lock, lock_flags);
-            }
-            if (idx < Process::kWin32ForeignThreadCap)
-                out_info.thread_handle = Process::kWin32ForeignThreadBase + idx;
-        }
-        (void)::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_out_thread), &out_info, sizeof(out_info));
+        if (!PublishSpawnThreadOut(caller, primary_tid, user_out_thread))
+            return -1;
     }
 
     arch::SerialWrite("[win32/spawn-ex] ok pid=");

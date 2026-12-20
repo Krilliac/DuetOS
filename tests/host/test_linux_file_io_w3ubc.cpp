@@ -28,6 +28,7 @@
 #include "fs/duetfs/include/duetfs.h"
 #include "fs/fat32.h"
 #include "fs/file_route.h"
+#include "fs/fs_watch.h"
 #include "fs/mount.h"
 #include "fs/page_cache_identity.h"
 #include "fs/tmpfs.h"
@@ -38,6 +39,7 @@
 #include "security/canary.h"
 #include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/devpts_linux.h"
+#include "subsystems/linux/fs_modify_notify.h"
 #include "subsystems/linux/linux_append_section.h"
 #include "subsystems/linux/linux_file_mmap.h"
 #include "subsystems/linux/linux_tty_gate.h"
@@ -46,6 +48,7 @@
 
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -93,6 +96,14 @@ bool g_fs_write_cap = true; // ProcessHasCap(kCapFsWrite)
 // VfsMapPathForProcess result: the path's backend, volume handle, mount mode.
 bool g_map_ok = true;
 duetos::fs::VfsBackend g_map_backend = duetos::fs::VfsBackend::DuetFs;
+struct WatchEvent
+{
+    duetos::u32 backend;
+    duetos::u32 handle;
+    std::string path;
+    duetos::u32 mask;
+};
+std::vector<WatchEvent> g_watch_events;
 u32 g_map_handle = 3;
 bool g_map_read_only = false;
 duetos::u64 g_duet_generation = 0; // DuetFsNodeGeneration (the fd records 0)
@@ -300,6 +311,11 @@ const MountEntry* VfsMountResolve(const char*, const char**)
 {
     return nullptr;
 }
+// fs_watch publisher stub: records what the write path reports (IN_MODIFY).
+void FsWatchPublishOnVolume(FsWatchVolume volume, const char* path, u32 mask)
+{
+    g_watch_events.push_back(WatchEvent{volume.backend, volume.handle, path, mask});
+}
 bool VfsMapPathForProcess(const core::Process*, const char*, u64, VfsBackendTarget* out)
 {
     *out = VfsBackendTarget{};
@@ -433,7 +449,7 @@ i64 LinuxDevPtsWrite(const core::Process::LinuxFd&, u64, u64)
 {
     return 0;
 }
-i64 LinuxCgroupWriteKernel(const core::Process::LinuxFd&, const char*, usize)
+i64 LinuxCgroupWriteKernel(const core::Process*, const core::Process::LinuxFd&, const char*, usize)
 {
     return 0;
 }
@@ -716,6 +732,68 @@ void TestAppendRaceRamVol()
     OpenRamVol(5, kORdwr);
     EXPECT_EQ(DoWrite(5, Addr("Z"), 1), 1);
     EXPECT_EQ(g_append_locks, 0u);
+}
+
+// S16: a successful write publishes one kModify on the file's own volume, keyed
+// by the backend path inotify watches use; a failed (zero-byte) write publishes
+// nothing.
+void TestWritePublishesModify()
+{
+    Reset();
+    g_watch_events.clear();
+    OpenRamVol(3, kORdwr);
+    EXPECT_EQ(DoWrite(3, Addr("ab"), 2), 2);
+    EXPECT_EQ(g_watch_events.size(), static_cast<std::size_t>(1));
+    if (g_watch_events.size() == 1)
+    {
+        EXPECT_EQ(g_watch_events[0].backend, static_cast<duetos::u32>(fs::VfsBackend::RamVol));
+        EXPECT_STREQ(g_watch_events[0].path.c_str(), "/tmp/log");
+        EXPECT_EQ(g_watch_events[0].mask, fs::FsWatchMask::kModify);
+    }
+
+    Reset();
+    g_watch_events.clear();
+    g_map_backend = fs::VfsBackend::DuetFs;
+    g_map_handle = 3;
+    OpenDuetFs(3, kORdwr, 0);
+    EXPECT_EQ(DoWrite(3, Addr("cd"), 2), 2);
+    EXPECT_EQ(g_watch_events.size(), static_cast<std::size_t>(1));
+    if (g_watch_events.size() == 1)
+    {
+        EXPECT_EQ(g_watch_events[0].backend, static_cast<duetos::u32>(fs::VfsBackend::DuetFs));
+        EXPECT_EQ(g_watch_events[0].handle, 3u);
+        EXPECT_STREQ(g_watch_events[0].path.c_str(), "/f");
+    }
+
+    // FAT32 fds store the leaf without a leading '/'; inotify keys FAT32
+    // watches with the '/', so the publish must add it (root leaf and nested).
+    const char* const fat_leaves[] = {"F.TXT", "SUB/F.TXT"};
+    const char* const fat_keys[] = {"/F.TXT", "/SUB/F.TXT"};
+    for (int i = 0; i < 2; ++i)
+    {
+        Reset();
+        g_watch_events.clear();
+        core::Process::LinuxFd snap{};
+        snap.state = 2;
+        snap.vfs_backing = core::Process::kLinuxFdBackingFat32;
+        snap.vfs_volume = 2;
+        std::strncpy(snap.path, fat_leaves[i], sizeof(snap.path) - 1);
+        PublishLinuxFdModify(&g_proc, snap);
+        EXPECT_EQ(g_watch_events.size(), static_cast<std::size_t>(1));
+        if (g_watch_events.size() == 1)
+        {
+            EXPECT_EQ(g_watch_events[0].backend, static_cast<duetos::u32>(fs::VfsBackend::Fat32));
+            EXPECT_EQ(g_watch_events[0].handle, 2u);
+            EXPECT_STREQ(g_watch_events[0].path.c_str(), fat_keys[i]);
+        }
+    }
+
+    // A zero-length write changes nothing and publishes nothing.
+    Reset();
+    g_watch_events.clear();
+    OpenRamVol(3, kORdwr);
+    EXPECT_EQ(DoWrite(3, Addr(""), 0), 0);
+    EXPECT_EQ(g_watch_events.size(), static_cast<std::size_t>(0));
 }
 
 // B19 class: a DuetFS O_APPEND write goes to the live end, not this
@@ -1152,6 +1230,7 @@ void TestSendfileByKindNotNumber()
 
 int main()
 {
+    TestWritePublishesModify();
     TestAppendRaceRamVol();
     TestAppendDuetFsLiveEnd();
     TestDuetFsLiveSizeFallbacks();

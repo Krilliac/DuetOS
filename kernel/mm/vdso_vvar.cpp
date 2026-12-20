@@ -25,6 +25,9 @@ namespace
 constinit PhysAddr g_vvar_frame = kNullFrame;
 constinit sync::SpinLock g_vvar_lock = {};
 constinit bool g_vvar_enabled = false; // under g_vvar_lock
+// vvar MONOTONIC at the last S3 entry (VvarSuspendSample), consumed by
+// VvarResumeRebase; 0 = none. Under g_vvar_lock.
+constinit u64 g_vvar_suspend_mono_ns = 0;
 
 VvarData* VvarPage()
 {
@@ -140,6 +143,44 @@ void VvarSetRealtimeNow(u64 real_now_ns)
     next.mono_ns_base = vvar_detail::NsAt(next, tsc, /*realtime=*/false);
     next.real_ns_base = real_now_ns;
     next.tsc_base = tsc;
+    PublishLocked(page, next);
+}
+
+void VvarSuspendSample()
+{
+    VvarData* page = VvarPage();
+    if (page == nullptr)
+    {
+        return;
+    }
+    sync::SpinLockGuard guard(g_vvar_lock);
+    if (!g_vvar_enabled)
+    {
+        return;
+    }
+    g_vvar_suspend_mono_ns = vvar_detail::NsAt(SnapshotUnlocked(page), arch::TscRead(), /*realtime=*/false);
+}
+
+void VvarResumeRebase(u64 mono_now_ns, u64 slept_ns)
+{
+    VvarData* page = VvarPage();
+    if (page == nullptr)
+    {
+        return;
+    }
+    sync::SpinLockGuard guard(g_vvar_lock);
+    if (!g_vvar_enabled)
+    {
+        return;
+    }
+    // The vvar axis runs at its own calibrated rate, so at the suspend it
+    // may be ahead of the kernel clock by the accumulated ppm drift (ms to
+    // s over long uptimes): continue from the larger of the two readings so
+    // vDSO MONOTONIC never steps back across S3.
+    const u64 at_suspend = g_vvar_suspend_mono_ns;
+    g_vvar_suspend_mono_ns = 0;
+    const VvarData next =
+        vvar_detail::RebaseAfterResume(SnapshotUnlocked(page), arch::TscRead(), mono_now_ns, at_suspend, slept_ns);
     PublishLocked(page, next);
 }
 

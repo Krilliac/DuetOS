@@ -11,20 +11,10 @@
  * invocations (byte-window inequality across two calls).
  * NOT a cryptographic randomness audit.
  */
-#include <windows.h>
+#include "smoke_common.h"
 #include <bcrypt.h>
 
 extern BOOLEAN NTAPI SystemFunction036(PVOID buf, ULONG len);
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
 
 static int BytesEqual(const unsigned char* a, const unsigned char* b, int n)
 {
@@ -37,16 +27,16 @@ static int BytesEqual(const unsigned char* a, const unsigned char* b, int n)
 void __cdecl mainCRTStartup(void)
 {
     int all_ok = 1;
-    Out("[rng_smoke] starting\r\n");
+    SmokeOut("[rng_smoke] starting\r\n");
 
     /* BCryptGenRandom — sample twice, expect inequality. */
     {
         unsigned char a[16] = {0}, b[16] = {0};
         NTSTATUS s1 = BCryptGenRandom(NULL, a, sizeof(a), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
         NTSTATUS s2 = BCryptGenRandom(NULL, b, sizeof(b), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-        Out("[rng_smoke] BCryptGenRandom         = ");
+        SmokeOut("[rng_smoke] BCryptGenRandom         = ");
         int ok = s1 == 0 && s2 == 0 && !BytesEqual(a, b, 16);
-        Out(ok ? "PASS (varies)\r\n" : "FAIL/static\r\n");
+        SmokeExpect(ok, "PASS (varies)\r\n", "FAIL/static\r\n");
         all_ok &= ok;
     }
 
@@ -55,9 +45,9 @@ void __cdecl mainCRTStartup(void)
         unsigned char a[16] = {0}, b[16] = {0};
         BOOLEAN ok1 = SystemFunction036(a, sizeof(a));
         BOOLEAN ok2 = SystemFunction036(b, sizeof(b));
-        Out("[rng_smoke] SystemFunction036       = ");
+        SmokeOut("[rng_smoke] SystemFunction036       = ");
         int ok = ok1 && ok2 && !BytesEqual(a, b, 16);
-        Out(ok ? "PASS (varies)\r\n" : "FAIL/static\r\n");
+        SmokeExpect(ok, "PASS (varies)\r\n", "FAIL/static\r\n");
         all_ok &= ok;
     }
 
@@ -72,15 +62,15 @@ void __cdecl mainCRTStartup(void)
         for (int i = 0; i < 8; ++i)
             if (a[i] != 0 || b[i] != 0)
                 any_nz = 1;
-        Out("[rng_smoke] cross-source non-zero   = ");
+        SmokeOut("[rng_smoke] cross-source non-zero   = ");
         if (status != 0 || !filled)
         {
-            Out("FAIL (random source call failed)\r\n");
+            SmokeFail("FAIL (random source call failed)\r\n");
             all_ok = 0;
         }
         else
         {
-            Out(any_nz ? "PASS\r\n" : "FAIL (all zero)\r\n");
+            SmokeExpect(any_nz, "PASS\r\n", "FAIL (all zero)\r\n");
             all_ok &= any_nz;
         }
     }
@@ -90,7 +80,7 @@ void __cdecl mainCRTStartup(void)
     ProcessPrngFn prng = primitives ? (ProcessPrngFn)(void (*)(void))GetProcAddress(primitives, "ProcessPrng") : NULL;
     if (!prng)
     {
-        Out("[rng_smoke] FAIL bcryptprimitives!ProcessPrng lookup\r\n");
+        SmokeFail("[rng_smoke] FAIL bcryptprimitives!ProcessPrng lookup\r\n");
         all_ok = 0;
     }
     else
@@ -106,7 +96,7 @@ void __cdecl mainCRTStartup(void)
                 samples[i][j] = 0xA5;
         if (!prng(samples[0] + guard, 0) || prng(NULL, 16))
         {
-            Out("[rng_smoke] FAIL ProcessPrng length handling\r\n");
+            SmokeFail("[rng_smoke] FAIL ProcessPrng length handling\r\n");
             all_ok = 0;
         }
         int intact = 1;
@@ -120,19 +110,17 @@ void __cdecl mainCRTStartup(void)
         }
         if (!intact || BytesEqual(samples[0] + guard, samples[1] + guard, count))
         {
-            Out("[rng_smoke] FAIL ProcessPrng odd-length samples or canaries\r\n");
+            SmokeFail("[rng_smoke] FAIL ProcessPrng odd-length samples or canaries\r\n");
             all_ok = 0;
         }
     }
     if (primitives)
         FreeLibrary(primitives);
 
-    Out("[rng_smoke] done\r\n");
+    SmokeOut("[rng_smoke] done\r\n");
     if (!all_ok)
     {
-        Out("[ring3-rng-smoke] FAIL\r\n");
-        ExitProcess(1);
+        SmokeAbort("ring3-rng-smoke", "");
     }
-    Out("[ring3-rng-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeFinish("ring3-rng-smoke");
 }

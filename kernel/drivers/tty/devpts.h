@@ -175,7 +175,9 @@ i64 DevPtsWrite(DevPtsHandle handle, const u8* data, usize len);
 ///   - `kIoctlTiocgptn`   (master only, `u32` pts_id)
 ///   - `kIoctlTiocsptlck` (master only, `u32` lock bit: 0=unlock, nonzero=lock)
 ///   - `kIoctlTiocgwinsz` / `kIoctlTiocswinsz` (`DevPtsWinsize`, triggers SIGWINCH)
-///   - `kIoctlTcgets` / `kIoctlTcsets` (`PtyTermios`)
+///   - `kIoctlTcgets` / `kIoctlTcsets` / `kIoctlTcsetsw` (`PtyTermios`)
+///   - `kIoctlTcsetsf`    (`PtyTermios`; first discards all unread slave input
+///     via `PtyFlushInput`)
 ///   - `kIoctlFionread`   (`u32` readable byte count for this endpoint)
 /// Rejects stale handles (`kDevPtsErrBadf`), wrong handle kind or unknown
 /// request (`kDevPtsErrNotty`), and null/undersized/invalid args (`kDevPtsErrInval`).

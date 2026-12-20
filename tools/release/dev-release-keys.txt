@@ -1,0 +1,8 @@
+# DEV release keys: PUBLIC keys only, compiled into LAB builds (DUETOS_LAB_BUILD=ON,
+# i.e. Debug presets and x86_64-release-lab) and never into a release build.
+# The matching signing seed is derived from a published phrase (tools/release/
+# make-dupk.py --dev) and is NOT a secret: a lab kernel trusts anyone who runs
+# that tool. Real release keys come from gen-signing-key.sh via
+# -DDUETOS_RELEASE_KEYS_FILE=<file>; their seeds never enter the repo.
+update  4445562d55504431 4bfcc169da3aee4f1a4a3fb84daadb04456908d68ddaeee531ce646dcbc6fa1c
+package 4445562d504b4731 4bfcc169da3aee4f1a4a3fb84daadb04456908d68ddaeee531ce646dcbc6fa1c

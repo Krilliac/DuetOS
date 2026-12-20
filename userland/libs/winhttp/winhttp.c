@@ -29,6 +29,7 @@ typedef unsigned short wchar_t16;
 #define WHTTP_HEADERS_NUL_TERMINATED 0xFFFFFFFFu /* (DWORD)-1L header length */
 
 #define WHTTP_ERROR_INVALID_HANDLE 6u
+#define WHTTP_ERROR_INSUFFICIENT_BUFFER 122u
 #define WHTTP_ERROR_NAME_NOT_RESOLVED 12007u
 #define WHTTP_ERROR_INCORRECT_HANDLE_STATE 12019u
 #define WHTTP_ERROR_CANNOT_CONNECT 12029u
@@ -112,10 +113,10 @@ static void whttp_w2a(char* dst, unsigned long cap, const wchar_t16* src)
 /* Counted variant for caller header buffers: reads at most `count` wide
  * chars (or up to the NUL when count is (DWORD)-1L), never past either,
  * and never more than cap-1. */
-static void whttp_w2a_n(char* dst, unsigned long cap, const wchar_t16* src, DWORD count)
+static int whttp_w2a_n(char* dst, unsigned long cap, const wchar_t16* src, DWORD count)
 {
     if (!dst || cap == 0)
-        return;
+        return 0;
     unsigned long i = 0;
     if (src)
     {
@@ -124,6 +125,9 @@ static void whttp_w2a_n(char* dst, unsigned long cap, const wchar_t16* src, DWOR
             dst[i] = (char)(src[i] <= 0x7Fu ? src[i] : '?');
     }
     dst[i] = '\0';
+    /* 0 when dst filled up with source chars left over: a clipped header
+     * block can cut a Content-Length line short, so callers refuse it. */
+    return !(src && i == cap - 1 && (count == WHTTP_HEADERS_NUL_TERMINATED || i < count) && src[i] != 0);
 }
 
 /* Record a request failure: sticky on the slot and in the thread's last
@@ -203,23 +207,34 @@ static int whttp_parse_ipv4(const char* s, unsigned int* out_be)
     return 1;
 }
 
-static void whttp_append(char* dst, unsigned long cap, unsigned long* pos, const char* s)
+/* Returns 1 when all of s fit, 0 when it was clipped. */
+static int whttp_append(char* dst, unsigned long cap, unsigned long* pos, const char* s)
 {
     while (s && *s && *pos + 1 < cap)
         dst[(*pos)++] = *s++;
     if (*pos < cap)
         dst[*pos] = '\0';
+    return !(s && *s);
 }
 
 /* Append one caller header block and terminate it with CRLF, so blocks
- * from separate calls never run together into one header line. */
-static void whttp_append_header_block(char* dst, unsigned long cap, unsigned long* pos, const char* s)
+ * from separate calls never run together into one header line. The block
+ * is taken whole or not at all: returns 0 and leaves dst / *pos unchanged
+ * when it does not fit. */
+static int whttp_append_header_block(char* dst, unsigned long cap, unsigned long* pos, const char* s)
 {
     if (!s || !*s)
-        return;
+        return 1;
+    unsigned long n = 0;
+    while (s[n])
+        ++n;
+    const unsigned long need = n + (s[n - 1] != '\n' ? 2u : 0u);
+    if (*pos + need + 1 > cap)
+        return 0;
     whttp_append(dst, cap, pos, s);
-    if (*pos >= 1 && dst[*pos - 1] != '\n')
+    if (dst[*pos - 1] != '\n')
         whttp_append(dst, cap, pos, "\r\n");
+    return 1;
 }
 
 __declspec(dllexport) HANDLE WinHttpOpen(const wchar_t16* agent, DWORD accessType, const wchar_t16* proxy,
@@ -286,6 +301,22 @@ __declspec(dllexport) HANDLE WinHttpOpenRequest(HANDLE h, const wchar_t16* verb,
     return whttp_make_handle(WHTTP_KIND_REQUEST, s);
 }
 
+/* The kernel clamps each stream send (1500 bytes) and returns the count sent:
+ * loop until every byte is out; a zero or failed send is a failure. */
+static int whttp_send_all(long long sock, const void* buf, unsigned long long len)
+{
+    const char* p = (const char*)buf;
+    unsigned long long off = 0;
+    while (off < len)
+    {
+        long long n = winhttp_sock_op(6 /* kSockOpSendto */, sock, (long long)(p + off), (long long)(len - off), 0, 0);
+        if (n <= 0)
+            return 0;
+        off += (unsigned long long)n;
+    }
+    return 1;
+}
+
 __declspec(dllexport) BOOL WinHttpSendRequest(HANDLE h, const wchar_t16* hdrs, DWORD hlen, void* opt, DWORD ol,
                                               DWORD total, unsigned long long ctx)
 {
@@ -313,16 +344,45 @@ __declspec(dllexport) BOOL WinHttpSendRequest(HANDLE h, const wchar_t16* hdrs, D
     req->extra_headers[req->added_hdr_len] = '\0';
     if (hdrs && hlen != 0)
     {
-        char add[256];
-        whttp_w2a_n(add, sizeof(add), hdrs, hlen);
+        /* Caller headers are taken whole or the send is refused before any
+         * socket exists (not sticky): a clipped block can cut a
+         * Content-Length line short and the body would then be misframed. */
+        char add[sizeof(req->extra_headers)];
         unsigned long pos = req->added_hdr_len;
-        whttp_append_header_block(req->extra_headers, sizeof(req->extra_headers), &pos, add);
+        if (!whttp_w2a_n(add, sizeof(add), hdrs, hlen) ||
+            !whttp_append_header_block(req->extra_headers, sizeof(req->extra_headers), &pos, add))
+        {
+            req->extra_headers[req->added_hdr_len] = '\0';
+            req->sent = 0;
+            return whttp_fail((WinHttpSlot*)0, WHTTP_ERROR_INSUFFICIENT_BUFFER);
+        }
     }
 
     /* GAP: no userland TLS client - revisit when an SChannel/TLS provider
      * exists. Until then refuse rather than send plaintext. */
     if (req->secure)
         return whttp_fail(req, WHTTP_ERROR_SECURE_FAILURE);
+
+    /* verb, path, host and extra_headers are bounded by the slot sizes, so
+     * the block fits; a clipped block is still refused rather than sent with
+     * the body behind it. */
+    char wire[1536];
+    unsigned long pos = 0;
+    int fit = whttp_append(wire, sizeof(wire), &pos, req->verb);
+    fit &= whttp_append(wire, sizeof(wire), &pos, " ");
+    fit &= whttp_append(wire, sizeof(wire), &pos, req->path[0] == '/' ? req->path : "/");
+    fit &= whttp_append(wire, sizeof(wire), &pos, " HTTP/1.1\r\nHost: ");
+    fit &= whttp_append(wire, sizeof(wire), &pos, req->host);
+    fit &= whttp_append(wire, sizeof(wire), &pos, "\r\nConnection: close\r\nUser-Agent: DuetOS-WinHTTP/1.0\r\n");
+    if (req->extra_headers[0])
+    {
+        fit &= whttp_append(wire, sizeof(wire), &pos, req->extra_headers);
+        if (pos >= 1 && wire[pos - 1] != '\n')
+            fit &= whttp_append(wire, sizeof(wire), &pos, "\r\n");
+    }
+    fit &= whttp_append(wire, sizeof(wire), &pos, "\r\n");
+    if (!fit)
+        return whttp_fail(req, WHTTP_ERROR_INSUFFICIENT_BUFFER);
 
     unsigned int ip_be = 0;
     int resolved = whttp_parse_ipv4(req->host, &ip_be);
@@ -353,23 +413,7 @@ __declspec(dllexport) BOOL WinHttpSendRequest(HANDLE h, const wchar_t16* hdrs, D
     }
     req->sock = (SOCKET)sock;
 
-    char wire[1536];
-    unsigned long pos = 0;
-    whttp_append(wire, sizeof(wire), &pos, req->verb);
-    whttp_append(wire, sizeof(wire), &pos, " ");
-    whttp_append(wire, sizeof(wire), &pos, req->path[0] == '/' ? req->path : "/");
-    whttp_append(wire, sizeof(wire), &pos, " HTTP/1.1\r\nHost: ");
-    whttp_append(wire, sizeof(wire), &pos, req->host);
-    whttp_append(wire, sizeof(wire), &pos, "\r\nConnection: close\r\nUser-Agent: DuetOS-WinHTTP/1.0\r\n");
-    if (req->extra_headers[0])
-    {
-        whttp_append(wire, sizeof(wire), &pos, req->extra_headers);
-        if (pos >= 1 && wire[pos - 1] != '\n')
-            whttp_append(wire, sizeof(wire), &pos, "\r\n");
-    }
-    whttp_append(wire, sizeof(wire), &pos, "\r\n");
-    if (winhttp_sock_op(6 /* kSockOpSendto */, sock, (long long)wire, (long long)pos, 0, 0) < 0 ||
-        (opt && ol > 0 && winhttp_sock_op(6 /* kSockOpSendto */, sock, (long long)opt, (long long)ol, 0, 0) < 0))
+    if (!whttp_send_all(sock, wire, (unsigned long long)pos) || (opt && ol > 0 && !whttp_send_all(sock, opt, ol)))
     {
         winhttp_sock_op(9 /* kSockOpClose */, sock, 0, 0, 0, 0);
         req->sock = WHTTP_INVALID_SOCK;
@@ -574,12 +618,14 @@ __declspec(dllexport) BOOL WinHttpAddRequestHeaders(HANDLE h, const wchar_t16* h
     int s = whttp_decode_handle(h, WHTTP_KIND_REQUEST);
     if (s >= 0 && hdrs && len != 0)
     {
-        char add[256];
-        whttp_w2a_n(add, sizeof(add), hdrs, len);
         WinHttpSlot* req = &g_whttp_pool[s];
+        char add[sizeof(req->extra_headers)];
         unsigned long pos = req->added_hdr_len;
         req->extra_headers[pos] = '\0';
-        whttp_append_header_block(req->extra_headers, sizeof(req->extra_headers), &pos, add);
+        /* Taken whole or not at all; nothing is stored on failure. */
+        if (!whttp_w2a_n(add, sizeof(add), hdrs, len) ||
+            !whttp_append_header_block(req->extra_headers, sizeof(req->extra_headers), &pos, add))
+            return whttp_fail((WinHttpSlot*)0, WHTTP_ERROR_INSUFFICIENT_BUFFER);
         req->added_hdr_len = pos;
     }
     return 1;

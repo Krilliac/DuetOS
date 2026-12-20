@@ -24,7 +24,7 @@
  * tests/host/test_user_stack.cpp rather than here, because proving it
  * live means killing the task.
  */
-#include <windows.h>
+#include "smoke_common.h"
 
 /* Bytes of stack each recursion level consumes (buffer + saved regs +
  * return address). Kept well under a 4 KiB page on purpose. */
@@ -33,16 +33,6 @@
 /* 1024 levels x ~512 B is ~512 KiB — eight times the old fixed 64 KiB
  * stack, and comfortably inside the 1 MiB reservation. */
 #define kTargetDepth 1024
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
 
 static void OutDec(unsigned long long v)
 {
@@ -56,7 +46,7 @@ static void OutDec(unsigned long long v)
         buf[--i] = (char)('0' + (v % 10));
         v /= 10;
     }
-    Out(&buf[i]);
+    SmokeOut(&buf[i]);
 }
 
 /* Deepest stack address the recursion actually touched. Written by
@@ -95,7 +85,7 @@ void __cdecl mainCRTStartup(void)
     unsigned long long start_rsp = (unsigned long long)(unsigned long long*)&anchor[0];
     anchor[0] = 0;
 
-    Out("[stackgrow] starting\r\n");
+    SmokeOut("[stackgrow] starting\r\n");
 
     g_deepest_rsp = 0;
     g_deepest_level = 0;
@@ -103,23 +93,21 @@ void __cdecl mainCRTStartup(void)
 
     unsigned long long walked = start_rsp - g_deepest_rsp;
 
-    Out("[stackgrow] depth reached = ");
+    SmokeOut("[stackgrow] depth reached = ");
     OutDec(reached);
-    Out("\r\n[stackgrow] stack bytes walked = ");
+    SmokeOut("\r\n[stackgrow] stack bytes walked = ");
     OutDec(walked);
-    Out("\r\n");
+    SmokeOut("\r\n");
 
     /* The bar: more than 128 KiB actually touched. That is twice the
      * old fixed stack, so reaching it is only possible if the kernel
      * committed pages that were not mapped at spawn. */
     if (reached >= kTargetDepth && walked > 128u * 1024u)
     {
-        Out("[stackgrow] grew past the old fixed 64 KiB stack: PASS\r\n");
-        Out("[ring3-stackgrow-smoke] PASS\r\n");
-        ExitProcess(0);
+        SmokeOut("[stackgrow] grew past the old fixed 64 KiB stack: PASS\r\n");
+        SmokeFinish("ring3-stackgrow-smoke");
     }
 
-    Out("[stackgrow] did not walk far enough: FAIL\r\n");
-    Out("[ring3-stackgrow-smoke] FAIL\r\n");
-    ExitProcess(1);
+    SmokeFail("[stackgrow] did not walk far enough: FAIL\r\n");
+    SmokeAbort("ring3-stackgrow-smoke", "");
 }

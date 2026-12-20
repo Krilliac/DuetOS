@@ -289,4 +289,9 @@ NotifyKind NotifyHistoryGetKind(u32 idx);
 /// returns 0.
 void NotifyHistoryClear();
 
+/// Desktop handover scrub: drop the history ring AND the live toast, and
+/// zero every text byte (NotifyHistoryClear only empties the entries).
+/// Caller holds the compositor lock.
+void NotifyScrubAll();
+
 } // namespace duetos::drivers::video

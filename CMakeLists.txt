@@ -96,6 +96,28 @@ else()
     add_compile_definitions(DUETOS_BUILD_FLAVOR=2)
 endif()
 
+# ----------------------------------------------------------------------------
+# Lab build (util/build_config.h kLabBuild). Lab conveniences bypass operator
+# authority: `autologin=1` skips the login gate, `pkg demo-seed` self-signs.
+# ON by default for Debug only. Release smoke harnesses that cannot drive a
+# keyboard use the separate x86_64-release-lab preset; build/x86_64-release
+# (OFF) is the only tree a release artifact may come from.
+# ----------------------------------------------------------------------------
+if(_duetos_is_debug)
+    set(_duetos_lab_default ON)
+else()
+    set(_duetos_lab_default OFF)
+endif()
+option(DUETOS_LAB_BUILD "Honour lab-only conveniences (autologin=1, pkg demo-seed)" ${_duetos_lab_default})
+message(STATUS "DuetOS: lab build (autologin=1 / pkg demo-seed honoured) = ${DUETOS_LAB_BUILD}")
+
+# Update epoch of this kernel image (util/build_config.h kImageEpoch): the lower bound for the
+# `update floor-reset` seed. Set it to the release/bundle epoch being built.
+set(DUETOS_IMAGE_EPOCH "1" CACHE STRING "Update epoch compiled into the kernel image (decimal)")
+if(NOT DUETOS_IMAGE_EPOCH MATCHES "^[0-9]+$")
+    message(FATAL_ERROR "DUETOS_IMAGE_EPOCH must be a decimal number, got '${DUETOS_IMAGE_EPOCH}'")
+endif()
+
 # Signing roots + privileged-origin policy (DP-22). Both default to empty.
 #   DUETOS_FW_TRUST_ROOT_HEADER: header defining duetos::core::kFwProductionTrustRoot
 #     (public key only; contract in kernel/loader/firmware_package_trust.h). A
@@ -327,6 +349,20 @@ if(DUETOS_ASSERTS)
     add_compile_definitions(DUETOS_ASSERTS=1)
 endif()
 
+# peexec= / elfexec= boot runners (kernel/core/boot_exec_gate.h): spawn an
+# unauthenticated image named on the kernel cmdline off a FAT32 volume before
+# login. ON by default for Debug builds, which every harness boots (run-exe.sh,
+# run-elf.sh, linux-dyn-smoke.sh, CI tool-smokes); the kernel also requires a
+# Debug flavour, so ON in a Release build changes nothing. Published images
+# (.github/workflows/release.yml) build with -DDUETOS_BOOT_RUNNERS=OFF: a debug
+# ISO installed in any VM must not honour the runners.
+option(DUETOS_BOOT_RUNNERS
+    "Compile the peexec= / elfexec= boot runners in (Debug kernels only)"
+    ${_duetos_is_debug})
+if(DUETOS_BOOT_RUNNERS)
+    add_compile_definitions(DUETOS_BOOT_RUNNERS=1)
+endif()
+
 # Lock-order auditor. When ON, every spinlock/mutex acquire records the
 # (lock, owner_cpu) pair into a per-CPU stack; releases pop it. A
 # subsequent acquire that would create a back-edge in the lock-order
@@ -462,6 +498,7 @@ endif()
 message(STATUS "DuetOS build flavor    : ${CMAKE_BUILD_TYPE}")
 message(STATUS "  boot self-tests      : ${DUETOS_BOOT_SELFTESTS}")
 message(STATUS "  KASSERT              : ${DUETOS_ASSERTS}")
+message(STATUS "  boot runners         : ${DUETOS_BOOT_RUNNERS}")
 message(STATUS "  lock-order audit     : ${DUETOS_LOCK_ORDER_AUDIT}")
 message(STATUS "  cap-gate audit       : ${DUETOS_CAP_AUDIT}")
 message(STATUS "  klog default level   : ${DUETOS_KLOG_DEFAULT}")
@@ -542,6 +579,38 @@ set_tests_properties(duetos-boot-smoke PROPERTIES
     SKIP_RETURN_CODE 2
 )
 
+# PE-compat smoke verdict contract - static check that every mingw battery
+# smoke derives its "[ring3-<name>] PASS|FAIL" verdict from counted checks
+# (userland/apps/smoke_common.h) instead of printing PASS unconditionally,
+# and that the boot drivers forbid a failed battery row. Source scan only.
+add_test(NAME duetos-smoke-verdict-contract
+    COMMAND python3 "${CMAKE_SOURCE_DIR}/tools/test/test-smoke-verdict-contract.py" --strict "${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(duetos-smoke-verdict-contract PROPERTIES
+    LABELS "contract;smoke"
+    TIMEOUT 60
+)
+
+add_test(NAME duetos-boot-smoke-pe-compat-gate-contract
+    COMMAND python3 "${CMAKE_SOURCE_DIR}/tools/test/test-boot-smoke-pe-compat-gate-contract.py"
+)
+set_tests_properties(duetos-boot-smoke-pe-compat-gate-contract PROPERTIES
+    LABELS "contract;smoke"
+    TIMEOUT 60
+)
+
+# Exploit Guard boot self-test gate (lane L08): the private-table legs (hash-keyed rule
+# survives rename, CfgTargetTable) must print their PASS line and no
+# `[guard-mitigation-selftest] FAIL`. Exit 2 (no qemu / ISO) reports SKIP.
+add_test(NAME duetos-guard-exploit-selftest-smoke
+    COMMAND "${CMAKE_SOURCE_DIR}/tools/test/guard-exploit-selftest-smoke.sh" "${CMAKE_BINARY_DIR}"
+)
+set_tests_properties(duetos-guard-exploit-selftest-smoke PROPERTIES
+    LABELS "smoke;boot;security"
+    TIMEOUT 300
+    SKIP_RETURN_CODE 2
+)
+
 # Experimental direct-UEFI loader smoke — runs BOOTX64.EFI under
 # qemu+OVMF and verifies the Phase A..B.3 markers and the kernel's
 # entry_uefi handoff marker reach COM1. Sister of duetos-boot-smoke (which
@@ -597,6 +666,12 @@ set_tests_properties(duetos-diff-boot-smoke PROPERTIES
     SKIP_RETURN_CODE 3
 )
 
+# Every top-level kernel/arch/aarch64/*.S must be linked into the aarch64
+# kernel (the x86_64 assemble-verify target only assembles them).
+add_test(NAME duetos-aarch64-asm-wired
+    COMMAND bash "${CMAKE_SOURCE_DIR}/tools/test/test-aarch64-asm-wired.sh" "${CMAKE_SOURCE_DIR}")
+set_tests_properties(duetos-aarch64-asm-wired PROPERTIES LABELS "contract;aarch64" TIMEOUT 30)
+
 message(STATUS "")
 message(STATUS "DuetOS configured.")
 message(STATUS "  Build type : ${CMAKE_BUILD_TYPE}")
@@ -616,8 +691,9 @@ message(STATUS "")
 # without polluting the kernel's compiler flags.
 #
 # OFF by default — most kernel-only flows don't need duet-pkg, and the
-# ExternalProject pulls toml++ (and later libcurl + libsodium) via
-# FetchContent the first time it configures. Operators wanting the
+# ExternalProject pulls toml++ via FetchContent the first time it
+# configures and needs the libsodium + libcurl development packages
+# (pkg-config) on the host. Operators wanting the
 # package manager run: `cmake -DDUETOS_BUILD_TOOLS=ON ...`.
 # ----------------------------------------------------------------------------
 option(DUETOS_BUILD_TOOLS "Build host-side tools (duet-pkg, ...)" OFF)

@@ -19,6 +19,7 @@
 #include "fs/fat32_geometry.h"
 #include "fs/fat32_internal.h"
 #include "fs/fat32_write_bounds.h"
+#include "fs/fat32_write_internal.h"
 #include "log/klog.h"
 
 namespace duetos::fs::fat32
@@ -38,7 +39,10 @@ i64 Fat32ReadFile(const Volume* v, const DirEntry* e, void* out, u64 max)
         KLOG_WARN_A(::duetos::core::LogArea::FS, "fs/fat32", "ReadFile: invalid volume geometry");
         return -1;
     }
-    if (max == 0 || e->size_bytes == 0 || e->first_cluster < 2)
+    // An identified entry is judged on its LIVE record below (the snapshot may
+    // be stale: an empty-at-lookup file can have grown, a deleted one must
+    // fail); only an entry without a slot identity is trusted as given.
+    if (max == 0 || (e->slot_pos == 0 && (e->size_bytes == 0 || e->first_cluster < 2)))
         return 0;
 
     u64 failed_lba = 0;
@@ -48,6 +52,28 @@ i64 Fat32ReadFile(const Volume* v, const DirEntry* e, void* out, u64 max)
     {
         Fat32VolumeGuard guard(v);
         u8* const scratch = VolumeScratch(v);
+
+        // `*e` is a snapshot taken under an EARLIER guard hold. A delete plus
+        // a create between then and now can hand its clusters to another
+        // file. For an identified entry (slot_pos != 0) resolve the file
+        // incarnation (slot_pos, slot_gen) again under THIS hold and read its
+        // LIVE chain and size; an incarnation that is gone fails the read
+        // (same rule as Fat32WriteInPlace). An entry without a slot identity
+        // is trusted as given.
+        DirEntry live{};
+        if (e->slot_pos != 0)
+        {
+            internal_write::RecordLoc loc{0, 0, internal_write::kNoOrphan};
+            if (!internal_write::Fat32TrackResolve(*v, e->slot_pos, e->slot_gen, &loc) ||
+                !internal_write::Fat32RecordLoad(*v, loc, &live))
+            {
+                KLOG_WARN_A(::duetos::core::LogArea::FS, "fs/fat32", "ReadFile: stale entry identity");
+                return -1;
+            }
+            e = &live;
+            if (e->size_bytes == 0 || e->first_cluster < 2)
+                return 0;
+        }
 
         const u64 want = (e->size_bytes < max) ? u64(e->size_bytes) : max;
         const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
@@ -220,6 +246,7 @@ void Fat32InvalidateClusterCursorCache(const Volume* v)
 
 } // namespace internal
 
+// GAP: no slot-identity recheck here: the caller's snapshot first_cluster/size_bytes is trusted (stale after delete+reuse). Only Fat32ReadFile rechecks (triage-B S10 partial).
 i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 len)
 {
     if (v == nullptr || e == nullptr || out == nullptr)
@@ -366,6 +393,7 @@ i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
     return static_cast<i64>(written);
 }
 
+// GAP: no slot-identity recheck here either (see Fat32ReadAt); stale snapshot is trusted.
 bool Fat32ReadFileStream(const Volume* v, const DirEntry* e, ReadChunkCb cb, void* ctx)
 {
     if (v == nullptr || e == nullptr || cb == nullptr)

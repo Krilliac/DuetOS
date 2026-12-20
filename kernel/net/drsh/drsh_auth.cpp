@@ -126,23 +126,20 @@ bool RecvPlainFrame(DrshTransport& t, DrshSession& s, u8 expected_type, u8* out_
 } // namespace
 
 void DeriveSessionKeys(const u8 pmk[kDrshPmkBytes], const u8 nonce_s[kDrshNonceBytes],
-                       const u8 nonce_c[kDrshNonceBytes], DrshSession& out_session)
+                       const u8 nonce_c[kDrshNonceBytes], DrshRole role, DrshSession& out_session)
 {
-    // Each of the four key materials is HMAC(pmk, tag || ns || nc),
-    // truncated to the byte-length the field needs.
-    auto derive = [&](const char* tag9, u8* out, u32 out_len)
+    // Each key material is HMAC(pmk, tag || ns || nc), truncated to the
+    // byte-length the field needs. Every tag is exactly 8 bytes.
+    auto derive = [&](const char* tag8, u8* out, u32 out_len)
     {
         u8 digest[crypto::kSha256DigestBytes];
-        // tag9 is exactly 9 bytes: "DRSH-XYZw" — the four user-
-        // visible callers ("DRSH-ENC", "DRSH-MAC", "DRSH-IVS",
-        // "DRSH-IVC") are all 8 chars; we pass 8 and pin the
-        // count below.
         u8 tag_buf[8];
         for (u32 i = 0; i < 8; ++i)
-            tag_buf[i] = static_cast<u8>(tag9[i]);
+            tag_buf[i] = static_cast<u8>(tag8[i]);
         HmacConcat3(pmk, kDrshPmkBytes, tag_buf, 8, nonce_s, kDrshNonceBytes, nonce_c, kDrshNonceBytes, digest);
         for (u32 i = 0; i < out_len && i < crypto::kSha256DigestBytes; ++i)
             out[i] = digest[i];
+        VolatileZero(digest, sizeof(digest));
     };
 
     u8 enc_key[kDrshEncKeyBytes];
@@ -150,9 +147,35 @@ void DeriveSessionKeys(const u8 pmk[kDrshPmkBytes], const u8 nonce_s[kDrshNonceB
     crypto::AesKeyExpand128(out_session.aes_enc, enc_key);
     VolatileZero(enc_key, sizeof(enc_key));
 
-    derive("DRSH-MAC", out_session.mac_key, kDrshMacKeyBytes);
-    derive("DRSH-IVS", out_session.ctr_s2c, kDrshCtrBytes);
-    derive("DRSH-IVC", out_session.ctr_c2s, kDrshCtrBytes);
+    // Per-direction MAC keys and CTR counters. "s2c" material protects frames
+    // the server sends, "c2s" the ones the client sends; the role decides
+    // which is this end's tx and which its rx.
+    u8 mac_s2c[kDrshMacKeyBytes];
+    u8 mac_c2s[kDrshMacKeyBytes];
+    u8 ctr_s2c[kDrshCtrBytes];
+    u8 ctr_c2s[kDrshCtrBytes];
+    derive("DRSH-MSC", mac_s2c, kDrshMacKeyBytes);
+    derive("DRSH-MCS", mac_c2s, kDrshMacKeyBytes);
+    derive("DRSH-IVS", ctr_s2c, kDrshCtrBytes);
+    derive("DRSH-IVC", ctr_c2s, kDrshCtrBytes);
+    const bool server = (role == DrshRole::Server);
+    for (u32 i = 0; i < kDrshMacKeyBytes; ++i)
+    {
+        out_session.tx_mac_key[i] = server ? mac_s2c[i] : mac_c2s[i];
+        out_session.rx_mac_key[i] = server ? mac_c2s[i] : mac_s2c[i];
+    }
+    for (u32 i = 0; i < kDrshCtrBytes; ++i)
+    {
+        out_session.tx_ctr[i] = server ? ctr_s2c[i] : ctr_c2s[i];
+        out_session.rx_ctr[i] = server ? ctr_c2s[i] : ctr_s2c[i];
+    }
+    VolatileZero(mac_s2c, sizeof(mac_s2c));
+    VolatileZero(mac_c2s, sizeof(mac_c2s));
+    VolatileZero(ctr_s2c, sizeof(ctr_s2c));
+    VolatileZero(ctr_c2s, sizeof(ctr_c2s));
+    out_session.role = static_cast<u8>(role);
+    out_session.tx_seq = 0;
+    out_session.rx_seq = 0;
     out_session.frames_tx = 0;
     out_session.frames_rx = 0;
     out_session.bytes_tx = 0;
@@ -226,7 +249,7 @@ HandshakeOutcome ServerHandshake(DrshTransport& t, const u8* password, u32 passw
     }
 
     // ----------------------------- Promote to authenticated.
-    DeriveSessionKeys(pmk, nonce_s, nonce_c, out_session);
+    DeriveSessionKeys(pmk, nonce_s, nonce_c, DrshRole::Server, out_session);
     VolatileZero(pmk, sizeof(pmk));
     out_session.authenticated = true;
     if (!SendPlainFrame(t, out_session, kDrshFrameAuthOk, nullptr, 0))

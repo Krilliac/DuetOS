@@ -1089,8 +1089,9 @@ void KernelHeapSelfTest()
         {
             PanicHeap("self-test: expected fragmented freelist before bridge frees");
         }
-        for (u32 i = kFragCount; i-- > 0;)
+        for (u32 remaining = kFragCount; remaining > 0; --remaining)
         {
+            const u32 i = remaining - 1;
             if ((i & 1u) != 0)
             {
                 KFree(frag[i]);

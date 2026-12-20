@@ -44,6 +44,8 @@ namespace duetos::net::tls
 inline constexpr u16 kVersionTls13 = 0x0304;
 inline constexpr u16 kCipherTlsAes128GcmSha256 = 0x1301; // RFC 8446 Appendix B.4
 inline constexpr u16 kGroupX25519 = 0x001D;
+inline constexpr u16 kGroupSecp256r1 =
+    0x0017; // RFC 8446 §4.2.7; offered in supported_groups, key_share only after an HRR
 inline constexpr u16 kSigRsaPssRsaeSha256 = 0x0804;
 inline constexpr u16 kSigEcdsaSecp256r1Sha256 = 0x0403;
 inline constexpr u16 kSigEcdsaSecp384r1Sha384 = 0x0503;
@@ -289,7 +291,7 @@ struct Tls13ServerHello
     u16 selected_version; // 0x0304, or legacy_version for a TLS 1.2-style hello
     u16 cipher;
     u16 key_share_group;
-    u8 key_share[kTls13X25519Bytes];
+    u8 key_share[kP256PointBytes]; // 32 bytes used for x25519, 65 for secp256r1
     bool has_key_share;
     bool is_hrr;
     u8 session_id_len;
@@ -379,7 +381,7 @@ bool Tls13StripInnerPlaintext(const u8* pt, u32 len, u8* out_content_type, u32* 
 ///  TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 (0xC02F),
 ///  TLS_RSA_WITH_AES_128_GCM_SHA256 (0x009C)} so a TLS 1.2-only server can
 /// negotiate PFS ECDHE (or RSA fallback), with supported_versions {1.3, 1.2},
-/// supported_groups {x25519}, ec_point_formats {uncompressed}, key_share
+/// supported_groups {x25519, secp256r1}, ec_point_formats {uncompressed}, key_share
 /// {x25519}, signature_algorithms {rsa_pss_rsae_sha256, ecdsa_secp256r1_sha256,
 /// ecdsa_secp384r1_sha384, ecdsa_secp521r1_sha512, rsa_pkcs1_sha256,
 /// rsa_pkcs1_sha384} (the same list every builder here offers), and SNI when
@@ -542,6 +544,9 @@ struct Tls13Client
     u8 session_id[kTls13MaxSessionIdBytes];
     u32 session_id_len;
     u8 x25519_private[kTls13X25519Bytes];
+    u8 p256_private[kP256ScalarBytes]; // seeded by Tls13ClientSetP256Key; used only if an HRR selects secp256r1
+    bool p256_set;
+    u16 hrr_group; // group named by a HelloRetryRequest (0 = none / cookie-only)
     Transcript transcript;
     Tls13KeySchedule ks;
     Tls13TrafficKeys hs_read;  // server handshake traffic keys
@@ -587,6 +592,12 @@ void Tls13ClientSetOcspVerifier(Tls13Client* c, Tls13OcspVerifyFn fn, void* ctx,
 /// Configure optional client certificate authentication (mTLS) for responding
 /// to a server CertificateRequest (type 13). Pass nullptr to clear.
 void Tls13ClientSetClientAuth(Tls13Client* c, const Tls13ClientAuthConfig* cfg);
+
+/// Seed the client's ephemeral secp256r1 scalar (32-byte big-endian in [1, n-1]; this TU stays RNG-free). The key is
+/// consumed only if a HelloRetryRequest selects secp256r1 (0x0017): ClientHello2 then carries a single 65-byte share
+/// and the ServerHello share must be a valid 65-byte point. Without it such an HRR fails closed. Wiped when the
+/// ServerHello is consumed, on failure, and by Tls13ClientWipe. Returns false (storing nothing) for a bad scalar.
+bool Tls13ClientSetP256Key(Tls13Client* c, const u8 p256_private[kP256ScalarBytes]);
 
 /// Initialise `c` around an already-built ClientHello handshake message
 /// `ch_msg[0..ch_len)` (mixed into the transcript). `session_id` /

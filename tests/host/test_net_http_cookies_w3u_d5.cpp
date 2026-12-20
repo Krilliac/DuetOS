@@ -408,6 +408,99 @@ void TestPerHopCookies()
     CookieJarClear();
 }
 
+// L12 (net-core:http-cross-origin-redirect-cookies): with spec.cross_origin_cookies a provider survives a
+// cross-origin hop (re-keyed to the new origin), Set-Cookie lands under the origin that sent it, and the caller's
+// static Cookie / Authorization never cross. Without the flag (default) the provider and hook are dropped.
+struct XoLog
+{
+    std::string hosts;       // host the provider was called for, per hop
+    std::string set_targets; // host current when on_set_cookie fired, per Set-Cookie
+    const char* cur_host = nullptr;
+};
+
+u32 XoProvide(bool, const char* host, const char*, char* buf, u32 cap, void* ctx)
+{
+    XoLog* l = static_cast<XoLog*>(ctx);
+    l->cur_host = host;
+    l->hosts += host;
+    l->hosts += ' ';
+    const char* v = (std::strcmp(host, "other.test") == 0) ? "b=1" : "a=1";
+    const u32 n = static_cast<u32>(std::strlen(v));
+    if (n + 1 > cap)
+        return 0;
+    std::memcpy(buf, v, n + 1);
+    return n;
+}
+
+void XoSet(const char*, void* ctx)
+{
+    XoLog* l = static_cast<XoLog*>(ctx);
+    l->set_targets += l->cur_host;
+    l->set_targets += ' ';
+}
+
+void TestCrossOriginProviderOptIn()
+{
+    for (const bool opt_in : {true, false})
+    {
+        auto res = std::make_unique<HttpResult>();
+        Conn first;
+        first.resp = "HTTP/1.1 302 Found\r\nLocation: http://other.test/\r\nSet-Cookie: a=1\r\n"
+                     "Content-Length: 0\r\n\r\n";
+        Dialer d;
+        d.conns[0].resp = "HTTP/1.1 200 OK\r\nSet-Cookie: b=1\r\nContent-Length: 0\r\n\r\n";
+        HttpTransport tr = TransportOf(&first);
+        XoLog log;
+        HttpRequestSpec spec{};
+        Put(spec.url, "http://login.test/");
+        spec.on_connect = Dial;
+        spec.connect_ctx = &d;
+        spec.cookie_provider = XoProvide;
+        spec.on_set_cookie = XoSet;
+        spec.cookie_ctx = &log;
+        spec.authorization = "Bearer secret";
+        spec.cross_origin_cookies = opt_in;
+        EXPECT_TRUE(HttpRequest(spec, &tr, res.get()));
+        EXPECT_TRUE(res->status_code == 200 && res->redirect_count == 1);
+        // Hop 0 always carries login.test's cookie and the caller's Authorization.
+        EXPECT_TRUE(Contains(first.sent, "a=1"));
+        EXPECT_TRUE(Contains(first.sent, "Authorization: Bearer secret"));
+        // Authorization (origin-bound) never crosses, opt-in or not.
+        EXPECT_FALSE(Contains(d.conns[0].sent, "Authorization"));
+        if (opt_in)
+        {
+            EXPECT_TRUE(log.hosts == "login.test other.test ");
+            EXPECT_TRUE(Contains(d.conns[0].sent, "Cookie: b=1"));    // hop 1: the new origin's own cookie
+            EXPECT_FALSE(Contains(d.conns[0].sent, "a=1"));           // not the previous origin's
+            EXPECT_TRUE(log.set_targets == "login.test other.test "); // each Set-Cookie filed under its origin
+        }
+        else
+        {
+            EXPECT_TRUE(log.hosts == "login.test ");
+            EXPECT_FALSE(Contains(d.conns[0].sent, "Cookie:"));
+            EXPECT_TRUE(log.set_targets == "login.test "); // the cross-origin Set-Cookie is dropped
+        }
+    }
+
+    // on_set_cookie without a provider is dropped even when opted in: nothing re-keys it to the new origin.
+    auto res = std::make_unique<HttpResult>();
+    Conn first;
+    first.resp = "HTTP/1.1 302 Found\r\nLocation: http://other.test/\r\nContent-Length: 0\r\n\r\n";
+    Dialer d;
+    d.conns[0].resp = "HTTP/1.1 200 OK\r\nSet-Cookie: b=1\r\nContent-Length: 0\r\n\r\n";
+    HttpTransport tr = TransportOf(&first);
+    XoLog log;
+    HttpRequestSpec spec{};
+    Put(spec.url, "http://login.test/");
+    spec.on_connect = Dial;
+    spec.connect_ctx = &d;
+    spec.on_set_cookie = XoSet;
+    spec.cookie_ctx = &log;
+    spec.cross_origin_cookies = true;
+    EXPECT_TRUE(HttpRequest(spec, &tr, res.get()));
+    EXPECT_TRUE(log.set_targets.empty());
+}
+
 bool JarSends(const char* host, const char* path, const char* needle)
 {
     char out[1024] = {};
@@ -785,6 +878,10 @@ struct CookieCtx
     bool same_site;
     bool top_level_nav;
     u64 session_generation;
+    // Redirect-chain state added to browser.cpp's CookieCtx (BuildHopCookies).
+    bool have_hop = false;
+    bool hop_https = false;
+    char hop_host[256] = {};
 };
 #include "w3u_d5_browser_on_set_cookie.inc"
 #include "w3u_d5_browser_build_hop_cookies.inc"
@@ -851,6 +948,92 @@ void TestBrowserHopCookiesFollowSession()
     buf[0] = '\0';
     EXPECT_TRUE(browser_mirror::BuildHopCookies(false, "s.test", "/", buf, sizeof(buf), &cc) == 0);
     EXPECT_TRUE(buf[0] == '\0');
+    CookieJarClear();
+}
+
+// L12 item 3: the redirect-chain SameSite downgrade in browser.cpp BuildHopCookies (the real body, extracted). A
+// chain that crosses a site (or changes scheme) must stop sending Strict cookies for the rest of the chain, and Lax
+// cookies only ride a top-level navigation. Each case fails if the sticky "cc->same_site = false" line is removed.
+bool HopSends(browser_mirror::CookieCtx* cc, bool https, const char* host, const char* needle)
+{
+    char out[1024] = {};
+    browser_mirror::BuildHopCookies(https, host, "/", out, sizeof(out), cc);
+    return std::strstr(out, needle) != nullptr;
+}
+
+void SeedSameSiteJar()
+{
+    CookieJarClear();
+    // https so SameSite=None;Secure is storable too.
+    CookieSetFromHeader("a.test", "/", "strictc=1; Path=/; SameSite=Strict", kNow, true, true, true);
+    CookieSetFromHeader("a.test", "/", "laxc=1; Path=/; SameSite=Lax", kNow, true, true, true);
+    CookieSetFromHeader("a.test", "/", "nonec=1; Path=/; SameSite=None; Secure", kNow, true, true, true);
+}
+
+void TestBrowserRedirectChainSameSiteDowngrade()
+{
+    browser_mirror::core::g_session_generation = 1;
+
+    // a.test -> evil.test -> a.test, all https, subresource (not a top-level navigation).
+    SeedSameSiteJar();
+    {
+        browser_mirror::CookieCtx cc1{"a.test", "/", kNow, true, true, false, 1};
+        EXPECT_TRUE(HopSends(&cc1, true, "a.test", "laxc=1"));
+        EXPECT_TRUE(cc1.same_site);
+        EXPECT_FALSE(HopSends(&cc1, true, "evil.test", "strictc=1"));
+        EXPECT_FALSE(cc1.same_site);
+        // Back on a.test: the chain stays cross-site, so Strict and Lax are withheld; None;Secure still rides.
+        EXPECT_FALSE(HopSends(&cc1, true, "a.test", "strictc=1"));
+        EXPECT_FALSE(HopSends(&cc1, true, "a.test", "laxc=1"));
+        EXPECT_TRUE(HopSends(&cc1, true, "a.test", "nonec=1"));
+        EXPECT_FALSE(cc1.same_site);
+        // A cookie set on the late same-origin hop is judged in the cross-site context: Strict is refused.
+        browser_mirror::OnSetCookie("late=1; Path=/; SameSite=Strict", &cc1);
+        char probe[1024] = {};
+        net::CookieBuildHeader("a.test", "/", true, kNow, true, true, probe, sizeof(probe));
+        EXPECT_TRUE(std::strstr(probe, "late=1") == nullptr);
+    }
+
+    // Same chain as a top-level navigation: Lax rides after the cross, Strict still does not.
+    SeedSameSiteJar();
+    {
+        browser_mirror::CookieCtx cc{"a.test", "/", kNow, true, true, true, 1};
+        EXPECT_TRUE(HopSends(&cc, true, "a.test", "strictc=1"));
+        EXPECT_FALSE(HopSends(&cc, true, "evil.test", "strictc=1"));
+        EXPECT_FALSE(HopSends(&cc, true, "a.test", "strictc=1"));
+        EXPECT_TRUE(HopSends(&cc, true, "a.test", "laxc=1"));
+        EXPECT_TRUE(HopSends(&cc, true, "a.test", "nonec=1"));
+    }
+
+    // Schemeful: a.test over http redirecting to a.test over https is cross-site for the rest of the chain.
+    SeedSameSiteJar();
+    {
+        browser_mirror::CookieCtx cc{"a.test", "/", kNow, false, true, false, 1};
+        EXPECT_TRUE(HopSends(&cc, false, "a.test", "strictc=1")); // the first hop is same-site
+        EXPECT_TRUE(cc.same_site);
+        EXPECT_FALSE(HopSends(&cc, true, "a.test", "strictc=1")); // scheme changed -> cross-site -> Strict withheld
+        EXPECT_FALSE(cc.same_site);
+        EXPECT_FALSE(HopSends(&cc, true, "a.test", "laxc=1"));
+        EXPECT_TRUE(HopSends(&cc, true, "a.test", "nonec=1"));
+    }
+
+    // Control: an all-https same-site chain keeps sending Strict (the downgrade is not unconditional).
+    SeedSameSiteJar();
+    {
+        browser_mirror::CookieCtx cc{"a.test", "/", kNow, true, true, false, 1};
+        EXPECT_TRUE(HopSends(&cc, true, "a.test", "strictc=1"));
+        EXPECT_TRUE(HopSends(&cc, true, "a.test", "strictc=1"));
+        EXPECT_TRUE(cc.same_site);
+    }
+
+    // A cross-site subresource (same_site false from the start) sends only SameSite=None cookies.
+    SeedSameSiteJar();
+    {
+        browser_mirror::CookieCtx cc{"a.test", "/", kNow, true, false, false, 1};
+        EXPECT_FALSE(HopSends(&cc, true, "a.test", "strictc=1"));
+        EXPECT_FALSE(HopSends(&cc, true, "a.test", "laxc=1"));
+        EXPECT_TRUE(HopSends(&cc, true, "a.test", "nonec=1"));
+    }
     CookieJarClear();
 }
 
@@ -1015,12 +1198,14 @@ int main()
     TestHostHeaderPort();
     TestInterimResponses();
     TestPerHopCookies();
+    TestCrossOriginProviderOptIn();
     TestCookiePathAndMaxAge();
     TestJarSaveIsStaged();
     TestJarSaveAfterRecovery();
     TestJarWipeAfterRecoveryStates();
     TestValidatorNotForwardedAcrossRedirect();
     TestBrowserHopCookiesFollowSession();
+    TestBrowserRedirectChainSameSiteDowngrade();
     TestPoolStaleRetryIdempotentOnly();
     TestCacheVaryAndAge();
     TestCacheRedirectAnd304();

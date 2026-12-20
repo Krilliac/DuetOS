@@ -133,6 +133,8 @@
 #include "net/print_spooler.h"
 #include "net/net_adv_selftest.h"
 #include "net/ipv6_wire.h"
+#include "net/name_resolver.h"
+#include "net/rdp_listener.h"
 #include "net/nfs.h"
 #include "net/nfs_transport.h"
 #include "net/bluetooth/hci.h"
@@ -208,6 +210,7 @@
 #include "drivers/storage/block.h"
 #include "drivers/storage/nvme.h"
 #include "drivers/storage/raid.h"
+#include "drivers/storage/sdhci_pci.h"
 #include "fs/boot_slot.h"
 #include "fs/duetfs.h"
 #include "fs/exfat.h"
@@ -231,6 +234,7 @@
 #include "apps/browser/assistant_backend.h"
 #include "apps/browser/dock_surface.h"
 #include "apps/browser/omnibox.h"
+#include "security/mmio_restart_probe.h"
 #include "security/privilege/arm_state.h"
 #include "security/privilege/audit.h"
 #include "security/privilege/broker.h"
@@ -290,6 +294,8 @@
 #include "drivers/video/wallpaper.h"
 #include "generated_chrome_font.h"
 #include "generated_chrome_font_bold.h"
+#include "generated_fallback_font_cjk.h"
+#include "generated_fallback_font_latin.h"
 #include "drivers/video/calendar.h"
 #include "drivers/video/desktop_gadgets.h"
 #include "drivers/video/desktop_icons.h"
@@ -375,6 +381,7 @@
 #include "security/grace.h"
 #include "security/me_psp_guard.h"
 #include "security/rbac.h"
+#include "security/secure_attention.h"
 #include "security/kaslr.h"
 #include "security/stack_canary.h"
 #include "loader/firmware_loader.h"
@@ -384,9 +391,11 @@
 #include "log/klog.h"
 #include "log/klog_persist.h"
 #include "power/reboot.h"
+#include "power/shutdown.h"
 #include "power/suspend.h"
 #include "security/login.h"
 #include "core/boot_cmdline.h"
+#include "core/boot_exec_gate.h"
 #include "core/boot_safety_policy.h"
 #include "core/init.h"
 #include "core/livepatch.h"
@@ -421,6 +430,7 @@
 #include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/ring3_smoke.h"
 #include "subsystems/linux/syscall.h"
+#include "subsystems/linux/syscall_internal.h"
 #include "subsystems/win32/apc_selftest.h"
 #include "subsystems/win32/custom_selftest.h"
 #include "subsystems/win32/dir_syscall.h"
@@ -486,6 +496,11 @@ constinit duetos::drivers::video::TtfFont g_chrome_font_storage{};
 // lifetime. When ChromeTextDraw is called with ChromeTextWeight::Bold,
 // the TTF dispatch path picks this face up.
 constinit duetos::drivers::video::TtfFont g_chrome_bold_font_storage{};
+// Parsed handles of the two chrome fallback fonts (Noto subsets). Written
+// once by the chrome-font-fallback-load initcall; the TTF registry keeps
+// borrowed pointers to them for the life of the kernel.
+constinit duetos::drivers::video::TtfFont g_fallback_latin_font_storage{};
+constinit duetos::drivers::video::TtfFont g_fallback_cjk_font_storage{};
 
 // Expensive boot self-tests (heavy asymmetric crypto: RSA, RSA-4096 +
 // ECDSA P-256/P-384 X.509 chain verify, Argon2id password hashing, TLS
@@ -639,17 +654,20 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
             duetos::drivers::storage::NvmeSetNoDiskWrite(true);
             duetos::drivers::storage::AhciSetNoDiskWrite(true);
         }
-        SerialWrite("[boot] safety-policy safe=");
-        SerialWrite(policy.safe_mode ? "1" : "0");
-        SerialWrite(" nomodeset=");
-        SerialWrite(policy.nomodeset ? "1" : "0");
-        SerialWrite(" no_disk_write=");
-        SerialWrite(policy.no_disk_write ? "1" : "0");
-        SerialWrite(" hw_probe=");
-        SerialWrite(policy.hw_probe ? "1" : "0");
-        SerialWrite(" iommu=");
-        SerialWrite(duetos::core::BootIommuModeName(policy.iommu_mode));
-        SerialWrite("\n");
+        {
+            duetos::arch::SerialLineGuard line;
+            SerialWrite("[boot] safety-policy safe=");
+            SerialWrite(policy.safe_mode ? "1" : "0");
+            SerialWrite(" nomodeset=");
+            SerialWrite(policy.nomodeset ? "1" : "0");
+            SerialWrite(" no_disk_write=");
+            SerialWrite(policy.no_disk_write ? "1" : "0");
+            SerialWrite(" hw_probe=");
+            SerialWrite(policy.hw_probe ? "1" : "0");
+            SerialWrite(" iommu=");
+            SerialWrite(duetos::core::BootIommuModeName(policy.iommu_mode));
+            SerialWrite("\n");
+        }
     }
 
     // Parse the learned-autonomic-policy knobs from the same cmdline
@@ -675,48 +693,51 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     // when crash reports come in from different builds. The
     // sub-knobs match the ones declared in CMakeLists.txt and
     // surfaced by build_config.h.
-    SerialWrite("[boot] DuetOS build flavor: ");
-    SerialWrite(duetos::core::BuildFlavorName());
-    if constexpr (duetos::core::kAssertsEnabled)
     {
-        SerialWrite(" +asserts");
+        duetos::arch::SerialLineGuard line;
+        SerialWrite("[boot] DuetOS build flavor: ");
+        SerialWrite(duetos::core::BuildFlavorName());
+        if constexpr (duetos::core::kAssertsEnabled)
+        {
+            SerialWrite(" +asserts");
+        }
+        if constexpr (duetos::core::kBootSelfTests)
+        {
+            SerialWrite(" +selftests");
+        }
+        if constexpr (duetos::core::kLockOrderAudit)
+        {
+            SerialWrite(" +lockaudit");
+        }
+        if constexpr (duetos::core::kCapAuditMode == duetos::core::CapAuditMode::Full)
+        {
+            SerialWrite(" +capaudit=full");
+        }
+        else if constexpr (duetos::core::kCapAuditMode == duetos::core::CapAuditMode::Sample)
+        {
+            SerialWrite(" +capaudit=sample");
+        }
+        if constexpr (duetos::core::kUbsanRuntime)
+        {
+            SerialWrite(" +ubsan");
+        }
+        if constexpr (duetos::core::kKasanDiagnostics)
+        {
+            SerialWrite(" +kasan");
+        }
+        if constexpr (duetos::core::kKaslrEnabled)
+        {
+            SerialWrite(" +kaslr");
+        }
+        if constexpr (duetos::core::kKlogCompileFloor == 0)
+        {
+            // Trace-level call sites compiled in. Worth surfacing —
+            // operators looking at a forensic-release banner expect to
+            // see this so they know `loglevel t` will produce output.
+            SerialWrite(" +trace");
+        }
+        SerialWrite("\n");
     }
-    if constexpr (duetos::core::kBootSelfTests)
-    {
-        SerialWrite(" +selftests");
-    }
-    if constexpr (duetos::core::kLockOrderAudit)
-    {
-        SerialWrite(" +lockaudit");
-    }
-    if constexpr (duetos::core::kCapAuditMode == duetos::core::CapAuditMode::Full)
-    {
-        SerialWrite(" +capaudit=full");
-    }
-    else if constexpr (duetos::core::kCapAuditMode == duetos::core::CapAuditMode::Sample)
-    {
-        SerialWrite(" +capaudit=sample");
-    }
-    if constexpr (duetos::core::kUbsanRuntime)
-    {
-        SerialWrite(" +ubsan");
-    }
-    if constexpr (duetos::core::kKasanDiagnostics)
-    {
-        SerialWrite(" +kasan");
-    }
-    if constexpr (duetos::core::kKaslrEnabled)
-    {
-        SerialWrite(" +kaslr");
-    }
-    if constexpr (duetos::core::kKlogCompileFloor == 0)
-    {
-        // Trace-level call sites compiled in. Worth surfacing —
-        // operators looking at a forensic-release banner expect to
-        // see this so they know `loglevel t` will produce output.
-        SerialWrite(" +trace");
-    }
-    SerialWrite("\n");
 
     // KARL — Kernel Address Randomized Link. When ON, the kernel's
     // per-TU link order was randomized with the printed seed; a
@@ -727,6 +748,7 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     // the kernel ELF suffices.
     if constexpr (duetos::core::kKarlEnabled)
     {
+        duetos::arch::SerialLineGuard line;
         SerialWrite("[boot] karl=seed=");
         SerialWriteHex(duetos::core::kKarlBuildSeed);
         SerialWrite("\n");
@@ -1168,19 +1190,18 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     // PCIe slot) and wants the device table re-walked without
     // rebooting; downstream drivers (nvme / ahci / xhci /
     // e1000 / gpu) need their own restarts to pick up the new
-    // BAR / MSI-X assignments.
+    // BAR / MSI-X assignments. The init hook is the whole atomic
+    // cycle (PciRescan: teardown + enumerate under one PCI cycle
+    // ownership), so a restart never leaves readers an empty table
+    // between two hooks; the teardown hook is a deliberate no-op.
     duetos::security::RegisterDriverDomain(
         "pci",
         []() -> ::duetos::core::Result<void>
         {
-            duetos::drivers::pci::PciEnumerate();
+            duetos::drivers::pci::PciRescan();
             return {};
         },
-        []() -> ::duetos::core::Result<void>
-        {
-            duetos::drivers::pci::PciTeardown();
-            return {};
-        });
+        []() -> ::duetos::core::Result<void> { return {}; });
     // AHCI / SATA — the storage controller for every
     // pre-NVMe drive in the supported HW matrix. Restart
     // frees per-port DMA scratch buffers + re-walks PCI for
@@ -1745,9 +1766,16 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // `iommu=off` on the kernel cmdline is the boot-time escape hatch:
     // if VT-d enforcement is suspected in a real-hardware regression, an
     // operator disables it without rebuilding.
-    if (duetos::core::BootIommuPolicy() == duetos::core::BootIommuMode::Off || CmdlineContains(cmdline, "iommu=off"))
+    if (duetos::core::BootIommuEnableSkipped(cmdline))
     {
         SerialWrite("[boot] IOMMU enable skipped — iommu=off on cmdline\n");
+    }
+    else if (!duetos::drivers::iommu::IommuApplyFirmwareTableVerdict(duetos::drivers::iommu::IommuRequireEffective(),
+                                                                     duetos::drivers::iommu::DmarTableRejected(),
+                                                                     duetos::drivers::iommu::IvrsTableRejected())
+                  .has_value())
+    {
+        duetos::core::Panic("boot/iommu", "DUETOS_IOMMU_REQUIRE set but the DMAR/IVRS table was rejected");
     }
     else if (duetos::drivers::iommu::IommuEnableEffective())
     {
@@ -1783,6 +1811,12 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
 
     SerialWrite("[boot] Bringing up IOAPIC.\n");
     IoApicInit();
+
+    // AMD-Vi event-log MSI: needs the BSP APIC id and the IRQ vector pool.
+    // Faults are captured at IRQ time instead of waiting for the heartbeat
+    // poll, which stays the fallback (and the reporter). Silent when no AMD
+    // unit is enabled.
+    (void)duetos::drivers::iommu::AmdViArmEventIrq();
 
     SerialWrite("[boot] Bringing up HPET (if present).\n");
     HpetInit();
@@ -1995,6 +2029,22 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     SerialWrite("[boot] Bringing up periodic timer.\n");
     duetos::time::TimerInit();
 
+    // TimekeeperInit found no TSC rate on a box with no HPET and no PM timer:
+    // adopt the rate the timer bring-up just measured (PIT ch2 / PM / HPET),
+    // so MonotonicNs() stops reading 0. No-op when a clocksource exists.
+    {
+        const duetos::arch::TimerCalibrationResult& cal = duetos::arch::TimerCalibrationGet();
+        const bool sel_measured = duetos::arch::TimerCalibSourceIsMeasured(cal.tsc_source);
+        const u64 adopt_hz = sel_measured ? cal.tsc_hz : cal.measured_tsc_hz;
+        if (duetos::time::TimekeeperAdoptLateTscRate(adopt_hz, adopt_hz != 0ULL))
+        {
+            if constexpr (duetos::core::kBootSelfTests)
+            {
+                duetos::time::TimekeeperSelfTest();
+            }
+        }
+    }
+
     // Arm the NMI watchdog as soon as the timer IRQ is firing so
     // any subsequent driver-bring-up wedge (xHCI reset wait, audio
     // controller hang, stuck MMIO poll, IRQ-disabled spinlock
@@ -2104,6 +2154,20 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // load-bearing on the first slice to gate behind kBootSelfTests.
     duetos::time::CyclicInstall();
     duetos::time::CyclicSelfTest();
+
+    // Security self-tests that need a live lease clock and a scheduled boot
+    // task. The security block in BootBringupDesktop runs before HPET/timekeeper
+    // exist (MonotonicNs() == 0 there), so its lease legs fail closed instead of
+    // running; and AuthAddUser's mutex needs the scheduler (MutexLock panics
+    // before task installation). Re-run the grace cache test and the
+    // session-binding test here. The login gate is already armed by now (the
+    // input feeders that could drive it start later), so the binding test uses
+    // its own account with a random password and logs in and out itself.
+    // The binding test uses its own account, so it needs no admin credential.
+    DUETOS_BOOT_SELFTEST(duetos::security::GraceCacheSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::security::BrokerSessionBindingSelfTest());
+    // Remote desktop input is a Remote line (needs a task context: after SchedInit).
+    DUETOS_BOOT_SELFTEST(duetos::core::LoginDesktopChannelSelfTest());
 
     // Pre-stage the boot-time stress driver mode (no task spawn yet
     // — that happens later from kernel_main once the shell + ring3
@@ -2262,7 +2326,8 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
         // but for sampled RIPs. The sampling source is the NMI
         // watchdog's counter-0 overflow handler
         // (arch/x86_64/nmi_watchdog.cpp), which calls PerfRecord
-        // with the interrupted RIP at the watchdog's period.
+        // with the interrupted RIP, CPU, pid and a bounded caller
+        // chain at the watchdog's period.
         duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Sched, "perf-profile-selftest",
                                               []()
                                               {
@@ -2642,6 +2707,17 @@ void BootBringupDevices(bool force_net_smoke)
     // Linux's `mac80211_hwsim` for our stack.
     DUETOS_BOOT_SELFTEST(duetos::net::wireless::test::WirelessE2ESelfTest());
 
+    // System name-resolution policy: every NetDnsQueryA now routes through
+    // net/name_resolver (literal, .local via mDNS, DoH when the admin enabled
+    // it, else plain UDP). No listener: the mDNS responder stays off until
+    // `resolver mdns respond on`.
+    duetos::net::resolver::ResolverInit();
+
+    // RDP TCP listener: register the platform and the shell verbs. Nothing
+    // is bound; an admin opens it with `rdp listen start` (loopback only
+    // unless --external).
+    duetos::net::rdp::listener::ListenerInit();
+
     // DRSH remote-access service: initialise state structures but
     // do NOT start a listener. The admin opts in via `drshd passwd
     // ...` + `drshd start` once the service is wanted. Self-test
@@ -2904,6 +2980,27 @@ void BootBringupDevices(bool force_net_smoke)
     duetos::drivers::storage::AhciInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::storage::AhciSelfTest());
 
+    // SD host controllers (PCI 08h/05h). Before the GPT probe below so an SD
+    // card's partitions are probed and mounted like any other disk. The
+    // "sdhci" fault domain re-runs the bind after a teardown that resets
+    // each slot and frees its DMA window only once DMA is proven stopped.
+    // GAP: no S3 quiesce/resume for SD hosts (PowerSuspendRegister) -- revisit
+    // when S3 runs on a laptop with a card reader.
+    SerialWrite("[boot] Bringing up SD host controller(s).\n");
+    duetos::drivers::storage::sdhci::SdhciPciInit();
+    duetos::security::RegisterDriverDomain(
+        "sdhci",
+        []() -> ::duetos::core::Result<void>
+        {
+            duetos::drivers::storage::sdhci::SdhciPciInit();
+            return {};
+        },
+        []() -> ::duetos::core::Result<void>
+        {
+            duetos::drivers::storage::sdhci::SdhciPciTeardown();
+            return {};
+        });
+
     // Register S3 quiesce/resume callbacks for NVMe, AHCI, and NIC
     // backends. Each prepare hook refuses cleanly if I/O or a NIC
     // operation is in flight, otherwise quiesces hardware/BME; each
@@ -2915,6 +3012,12 @@ void BootBringupDevices(bool force_net_smoke)
                                         duetos::drivers::storage::AhciSuspendResume);
     duetos::power::PowerSuspendRegister("net", duetos::drivers::net::NetSuspendPrepare,
                                         duetos::drivers::net::NetSuspendResume);
+
+    // Orderly reboot / power-off (power/shutdown.h): KernelReboot and
+    // KernelHalt run these hooks before touching the chipset (session +
+    // klog persist, block-layer flush, NVMe CC.SHN, AHCI standby). Also
+    // installs the same flush ahead of S3 / S0ix driver prepare.
+    duetos::power::PowerShutdownInit();
 
     // Security event ring + IR runbook: stand up the structured
     // event surface BEFORE any wall TU starts publishing. Storage
@@ -2975,6 +3078,11 @@ void BootBringupDevices(bool force_net_smoke)
     // both long since up. Quiet no-op without a virtio-blk device
     // or in polling mode.
     DUETOS_BOOT_SELFTEST(duetos::drivers::virtio::VirtioBlkSelfTest());
+
+    // MSI-X table windows of every routed device must be reusable
+    // (mm::MapMmioShared). Runs once net, xHCI, NVMe and virtio have all
+    // bound, so it checks routed functions only and maps nothing new.
+    DUETOS_BOOT_SELFTEST(duetos::drivers::pci::PciMsixMapSelfTest());
 
     // Crash-dump disk-persist self-test runs HERE — after NvmeInit,
     // AhciInit, AND GptSelfTest. It needs all three: the NVMe/AHCI
@@ -3193,10 +3301,9 @@ void BootBringupDevices(bool force_net_smoke)
     // still toggle back with M (memory).
     duetos::apps::files::FilesPromoteToDisk();
 
-    // Restore the saved Calendar event table from CALENDAR.TXT if
-    // one exists. Silent no-op if the file isn't there — first-
-    // boot Calendar simply starts with an empty event store.
-    duetos::apps::calendar::CalendarLoad();
+    // The Calendar table is per user (CALENDAR/<8 hex>.TXT): there is no
+    // desktop session yet, so it is loaded when the login gate hands the
+    // desktop to a session (login.cpp HandDesktopTo), not here.
 
     if (!duetos::core::BootNoDiskWrite())
     {
@@ -3460,6 +3567,13 @@ void BootBringupDevices(bool force_net_smoke)
             duetos::core::Log(duetos::core::LogLevel::Warn, "core/klog", "/tmp/boot.log not present");
         }
     }
+
+    // `mmio-restart-probe=1` (QEMU smoke only): restart every BAR-owning
+    // driver domain and require a flat MMIO arena cursor. Last in device
+    // bring-up: every driver has run its first init, the framebuffer is
+    // up, and this thread is a scheduler task (the storage drivers take
+    // sleeping mutexes).
+    duetos::security::MmioRestartProbe();
 }
 
 // Deferred runner for the `peexec=<FATPATH>` test cmdline. Storage
@@ -3642,7 +3756,11 @@ void PeexecDeferredTask(void*)
     SerialWrite("\n");
     // Pass the on-disk origin so DLLs shipped beside the .exe resolve.
     const char* opt_cmdline = (g_peexec_cmdline[0] != '\0') ? g_peexec_cmdline : nullptr;
-    duetos::core::CapSet spawn_caps = duetos::core::CapSetTrusted();
+    // Unauthenticated volume content: the user-launch profile (caps AND grant
+    // ceiling) in the sandbox namespace, as the PEEXEC shell command and the
+    // Start menu launch it. NEVER CapSetTrusted() / RamfsTrustedRoot() here
+    // (tools/test/check-pe-compat-disk-row.sh). jit=1 adds only kCapJitCode.
+    duetos::core::CapSet spawn_caps = duetos::core::CapSetUserLaunch();
     duetos::core::SpawnPrepareCallback prepare_cb = nullptr;
     if (g_jit_enabled)
     {
@@ -3655,7 +3773,7 @@ void PeexecDeferredTask(void*)
     }
     const auto pid =
         duetos::core::SpawnPeFromFat32(g_peexec_path, peexec_volume, g_peexec_path, spawn_caps,
-                                       duetos::fs::RamfsTrustedRoot(), duetos::mm::kFrameBudgetTrusted,
+                                       duetos::fs::RamfsSandboxRoot(), duetos::mm::kFrameBudgetTrusted,
                                        duetos::core::kTickBudgetTrusted, spawn_caps, prepare_cb, nullptr, opt_cmdline);
     SerialWrite("[peexec] spawn pid=");
     SerialWriteHex(pid);
@@ -3780,7 +3898,8 @@ void ElfexecDeferredTask(void*)
         }
         if (rn <= 0)
         {
-            // Fall back to embedded ramfs if present (e.g. /bin/...).
+            // Fall back to embedded ramfs if present (e.g. /bin/...). This only
+            // reads compiled-in bytes; the spawn below stays least-privilege.
             const auto* rn_node =
                 duetos::fs::VfsLookup(duetos::fs::RamfsTrustedRoot(), g_elfexec_path, sizeof(g_elfexec_path));
             if (rn_node != nullptr && !duetos::fs::RamfsIsDir(rn_node))
@@ -3841,7 +3960,23 @@ void ElfexecDeferredTask(void*)
     const char* argv_ptrs[32]{};
     const duetos::u32 argc = SplitElfexecArgs(args_copy, exec_path, argv_ptrs, 32);
 
-    duetos::core::CapSet spawn_caps = duetos::core::CapSetTrusted();
+    // Unauthenticated volume content: the user-launch profile (caps AND grant
+    // ceiling), never CapSetTrusted() (tools/test/check-pe-compat-disk-row.sh).
+    // jit=1 adds only kCapJitCode.
+    // GAP: the namespace stays the boot one (RamfsTrustedRoot below), a
+    // deliberate trade-off. A dynamic ELF's PT_INTERP loader, its libraries and
+    // dlopen() plugins live on the staged /disk/0 tree, which the sandbox root
+    // does not graft (VfsMountVisibleFromRoot), and SpawnElfLinux reads
+    // PT_INTERP through the RamfsNode* root before the Process exists, so with
+    // RamfsSandboxRoot() every dynamic ELF fails to spawn ("PT_INTERP not
+    // found"; tools/test/linux-dyn-smoke.sh). Without kCapFsWrite the image can
+    // read that namespace but not change it, and the runner only runs in a
+    // debug kernel under an emulator (core/boot_exec_gate.h). Roadmap:
+    // "elfexec= boot runner - confined namespace for dynamic ELFs" (read-only
+    // loader/library graft or a per-runner namespace).
+    // Frame budget: kFrameBudgetTrusted, as the LINUXEXEC shell twin uses for
+    // dynamic ELFs; it is a resource limit, not authority.
+    duetos::core::CapSet spawn_caps = duetos::core::CapSetUserLaunch();
     duetos::core::SpawnPrepareCallback prepare_cb = nullptr;
     if (g_jit_enabled)
     {
@@ -3976,6 +4111,64 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
             }
             return duetos::core::Result<void>{};
         });
+    // Fallback fonts for what the chrome font cannot draw: Noto Sans
+    // (accented Latin, Greek, Cyrillic) and Noto Sans JP (kana, a small
+    // kanji set). Registered after the chrome fonts, in this order. A
+    // failure is not fatal: those code points keep drawing as before.
+    duetos::core::InitcallRegisterOrPanic(
+        duetos::core::Phase::Drivers, "chrome-font-fallback-load",
+        []()
+        {
+            namespace v = duetos::drivers::video;
+            const char* failed = nullptr;
+            auto latin = v::TtfLoad(v::generated::kBinFallbackFontLatinBytes,
+                                    static_cast<duetos::u32>(sizeof(v::generated::kBinFallbackFontLatinBytes)));
+            auto cjk = v::TtfLoad(v::generated::kBinFallbackFontCjkBytes,
+                                  static_cast<duetos::u32>(sizeof(v::generated::kBinFallbackFontCjkBytes)));
+            if (!latin.has_value())
+            {
+                failed = "latin-load";
+            }
+            else if (!cjk.has_value())
+            {
+                failed = "cjk-load";
+            }
+            else
+            {
+                g_fallback_latin_font_storage = latin.value();
+                g_fallback_cjk_font_storage = cjk.value();
+                if (!v::TtfChromeFallbackAdd(&g_fallback_latin_font_storage) ||
+                    !v::TtfChromeFallbackAdd(&g_fallback_cjk_font_storage))
+                {
+                    failed = "register";
+                }
+                // o-acute (composite in the chrome font), Greek alpha,
+                // hiragana A and the first kanji of the ja-JP "Settings".
+                else if (!v::TtfFontCanDraw(g_fallback_latin_font_storage, 0x00F3u) ||
+                         !v::TtfFontCanDraw(g_fallback_latin_font_storage, 0x03B1u) ||
+                         !v::TtfFontCanDraw(g_fallback_cjk_font_storage, 0x3042u) ||
+                         !v::TtfFontCanDraw(g_fallback_cjk_font_storage, 0x8A2Du))
+                {
+                    failed = "coverage";
+                }
+                else if (!v::TtfAnyFontCanDraw(0x00F3u) || !v::TtfAnyFontCanDraw(0x30ABu) ||
+                         v::TtfAnyFontCanDraw(0xE000u))
+                {
+                    failed = "chain";
+                }
+            }
+            if (failed == nullptr)
+            {
+                duetos::arch::SerialWrite("[chrome-fallback-selftest] PASS (latin+cjk fallback fonts registered)\n");
+            }
+            else
+            {
+                duetos::arch::SerialWrite("[chrome-fallback-selftest] FAIL (");
+                duetos::arch::SerialWrite(failed);
+                duetos::arch::SerialWrite(")\n");
+            }
+            return duetos::core::Result<void>{};
+        });
     // Parse the embedded wallpaper SVGs once into static SvgImage
     // instances. WallpaperPaint then layers them on the matching
     // theme paints (DuetMark + topo for Duet family; syscalls grid
@@ -4106,6 +4299,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // earliest primitives. Emits `[displaylist-selftest] PASS`.
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::WindowDisplayListSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::WindowMessageIdentitySelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::video::WindowForegroundLockSelfTest());
     // Pass D — app-widget framework. AppWidgetsSelfTest constructs
     // each concrete widget (button/listrow/label/panel), drives
     // synthetic mouse events, and verifies state-flag transitions
@@ -4515,6 +4709,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     duetos::apps::browser::BrowserInit(browser_handle);
     duetos::drivers::video::WindowSetVisible(browser_handle, false);
     DUETOS_BOOT_SELFTEST(duetos::apps::browser::BrowserSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::apps::browser::BrowserLogoutSelfTest());
     // DockSurface (browser shell redesign, Phase 1) — snap-dock state
     // machine + geometry for the Assistant/Library surfaces. Pure logic.
     DUETOS_BOOT_SELFTEST(duetos::apps::browser::DockSurfaceSelfTest());
@@ -4642,6 +4837,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     duetos::drivers::video::WindowSetVisible(calendar_handle, false);
     DUETOS_BOOT_SELFTEST(duetos::apps::calendar::CalendarSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::apps::calendar::CalendarPersistSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::core::LoginDesktopScrubSelfTest());
 
     // NOTIFICATION CENTER — windowed reader over the toast
     // history ring kept in drivers/video/notify.cpp. Same
@@ -4918,6 +5114,11 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::security::RbacSnapshotSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::GraceCacheSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::BrokerSelfTest());
+    // Per-pid prompt cooldown (Win32 token path). Needs the self-test
+    // credential window, so it must stay above AuthEndBootSelfTestWindow.
+    DUETOS_BOOT_SELFTEST(duetos::security::BrokerRateLimitSelfTest());
+    // Secure Attention Key: key filter + secure-screen key policy (pure; no credential).
+    DUETOS_BOOT_SELFTEST(duetos::security::SecureAttentionSelfTest());
     // BrokerSelfTest is the last user of the boot self-test credential.
     // Close the window here (debug builds rotate admin to a fresh one-time
     // password; release builds just latch it closed), before the autologin
@@ -4929,6 +5130,20 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // no-op backstops.
     duetos::core::AuthEndBootSelfTestWindow();
     DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::TokenAdjustSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::core::ProcessMayDebugSelfTest());
+    // The use-time lease leg needs a live clock (MonotonicNs() is 0 here), so it
+    // runs from a Userland-phase initcall, after the scheduler and timers are up.
+    if constexpr (duetos::core::kBootSelfTests)
+    {
+        duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "maydebug-lease-selftest",
+                                              []()
+                                              {
+                                                  duetos::core::ProcessMayDebugLeaseSelfTest();
+                                                  return duetos::core::Result<void>{};
+                                              });
+    }
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::linux::internal::LinuxIpcScopeSelfTestSysv());
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::linux::internal::LinuxIpcScopeSelfTestMq());
     DUETOS_BOOT_SELFTEST(duetos::security::session::MultiuserPkgRdpSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::fs::pkg::MultiuserPkgRdpSrvSelfTest());
     duetos::drivers::video::SplashAdvancePhase("auth ready");
@@ -4943,6 +5158,9 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::drivers::tty::DevPtsSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::subsystems::linux::DevPtsLinuxSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::core::ShellSelfTest());
+    // After /etc/profile and the shell self-test: from here on only a line
+    // that owns the session may change shell env / aliases (opus-sec-authz:1).
+    duetos::core::ShellConfigSealBootSeeds();
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::OskSelfTest());
     // Every boot desktop window must be visible to the screen reader: a
     // live window without an a11y root (or with a stale name) fails here.
@@ -4962,6 +5180,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     const char* cmdline = FindBootCmdline(multiboot_info);
     if (cmdline != nullptr)
     {
+        duetos::arch::SerialLineGuard line;
         SerialWrite("[boot] cmdline: \"");
         SerialWrite(cmdline);
         SerialWrite("\"\n");
@@ -5148,7 +5367,25 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
             }
             return nullptr;
         };
+        // Both runners spawn an image read off a volume (possibly removable
+        // media) before login: only in a Debug kernel built with the runners
+        // (DUETOS_BOOT_RUNNERS; folded out of Release and of published debug
+        // images at compile time), under an emulator, on the harnesses'
+        // desktop boot (no smoke=), never on bare metal (core/boot_exec_gate.h).
+        const duetos::core::BootExecRunContext boot_exec_ctx{
+            .debug_build = duetos::core::kIsDebugBuild,
+            .runners_built = duetos::core::kBootRunners,
+            .emulator = duetos::arch::IsEmulator(),
+            .profile_none = duetos::test::SmokeProfileGet() == duetos::test::SmokeProfile::None,
+        };
+        const bool boot_exec_allowed = duetos::core::BootExecRunnerEnabled(boot_exec_ctx);
         const char* hit = find_param("peexec=");
+        if (hit != nullptr && !boot_exec_allowed)
+        {
+            SerialWrite("[peexec] refused: boot runners run only in a debug kernel built with them, under an "
+                        "emulator with no smoke= profile (the image is unauthenticated volume content)\n");
+            hit = nullptr;
+        }
         if (hit != nullptr)
         {
             duetos::u32 n = 0;
@@ -5236,6 +5473,12 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
         // elfexec=<PATH> (+ optional elfexec_args=<ARGS>): deferred Linux ELF
         // boot runner used by tools/test/run-elf.sh. Mirrors peexec= above.
         const char* ehit = find_param("elfexec=");
+        if (ehit != nullptr && !boot_exec_allowed)
+        {
+            SerialWrite("[elfexec] refused: boot runners run only in a debug kernel built with them, under an "
+                        "emulator with no smoke= profile (the image is unauthenticated volume content)\n");
+            ehit = nullptr;
+        }
         if (ehit != nullptr)
         {
             duetos::u32 n = 0;
@@ -5320,12 +5563,21 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // — useful for headless screenshot captures + CI boot smoke
     // tests where the runner can't drive a keyboard. The default
     // remains "login required."
-    // GAP: honoured in every build flavour, release kernels included; only the
-    // ISO's default GRUB entry is login-gated — revisit when lab-only autologin
-    // gets a build flag (release CI smoke and gui-fuzz boot release kernels with it).
-    const bool autologin = CmdlineMatches(cmdline, "autologin", "1");
+    //
+    // Honoured ONLY by lab kernels (util/build_config.h kLabBuild: Debug
+    // by default, or the x86_64-release-lab preset). A shipped kernel keeps
+    // the gate up: picking an "(autologin)" GRUB entry or editing the boot
+    // line must never yield an unauthenticated desktop.
+    const bool autologin_requested = CmdlineMatches(cmdline, "autologin", "1");
+    const bool autologin = autologin_requested && ::duetos::core::kLabBuild;
+    if (autologin_requested && !autologin)
+    {
+        KLOG_WARN("core/boot", "autologin=1 refused: kernel built without DUETOS_LAB_BUILD; login gate stays up");
+    }
     if (!autologin)
     {
+        // Structural sentinel for tools/test/autologin-release-gate-smoke.sh.
+        SerialWrite("[boot] login gate up\n");
         const auto mode = want_tty ? duetos::core::LoginMode::Tty : duetos::core::LoginMode::Gui;
         if (mode == duetos::core::LoginMode::Gui)
         {

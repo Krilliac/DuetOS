@@ -85,6 +85,12 @@ enum class SmokeProfile : duetos::u8
     /// cancellation publication/unwind oracle. Requires at least two online
     /// CPUs and is verdict-bearing on both the 2-vCPU and 4-vCPU QEMU legs.
     CancellationSmp,
+    /// `smoke=domain-fault`: fault inside the extable-bound region of the
+    /// synthetic "selftest.inject" fault domain and require the heartbeat to
+    /// dump and restart it (kernel/test/inject_domain_fault.cpp). Needs a
+    /// kernel built with -DDUETOS_INJECT_DOMAIN_FAULT=ON; otherwise it
+    /// prints a FAIL line, which profile-boot-smoke.sh rejects.
+    DomainFault,
 };
 
 /// Targets a particular spawn site can ask about. Values mirror

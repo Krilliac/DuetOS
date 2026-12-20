@@ -7,45 +7,34 @@
  *   GetKeyboardLayout
  *   ToAscii / ToUnicode (skipped — needs key state)
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[key_smoke] starting\r\n");
+    SmokeOut("[key_smoke] starting\r\n");
 
     /* GetKeyState(VK_LBUTTON) — should not trap. */
     SHORT s = GetKeyState(VK_LBUTTON);
-    Out("[key_smoke] GetKeyState         = ");
-    Out("PASS (returned)\r\n");
+    SmokeOut("[key_smoke] GetKeyState         = ");
+    SmokeOut("returned\r\n");
     (void)s;
 
     /* GetAsyncKeyState. */
     SHORT a = GetAsyncKeyState(VK_LBUTTON);
-    Out("[key_smoke] GetAsyncKeyState    = ");
-    Out("PASS (returned)\r\n");
+    SmokeOut("[key_smoke] GetAsyncKeyState    = ");
+    SmokeOut("returned\r\n");
     (void)a;
 
     /* MapVirtualKeyW: VK_A → 'A'. */
     UINT m = MapVirtualKeyW('A', MAPVK_VK_TO_CHAR);
-    Out("[key_smoke] MapVirtualKeyW(A)   = ");
-    Out(m == 'A' || m != 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[key_smoke] MapVirtualKeyW(A)   = ");
+    SmokeExpect(m == 'A' || m != 0, "PASS\r\n", "FAIL\r\n");
 
     /* GetKeyboardLayout. */
     HKL k = GetKeyboardLayout(0);
-    Out("[key_smoke] GetKeyboardLayout   = ");
-    Out(k != NULL ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[key_smoke] GetKeyboardLayout   = ");
+    SmokeExpect(k != NULL, "PASS\r\n", "FAIL\r\n");
 
-    Out("[key_smoke] done\r\n");
-    Out("[ring3-key-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[key_smoke] done\r\n");
+    SmokeFinish("ring3-key-smoke");
 }

@@ -7,10 +7,11 @@
 // possible crash point and checks the invariant on the recovered volume
 // (a read-write `Fs::open` replays the journal first, as at boot).
 //
-//   - link / cross-directory rename (triage B6): at every crash point a
-//     node's link_count covers every dirent naming it, so unlinking one
-//     name can never free an inode another name still points at; fsck
-//     repair then clears any leftover over-count.
+//   - link / unlink / rename (triage B6): at every crash point and on
+//     every error path, a named node's link_count EQUALS the dirents
+//     naming it (the count rides in the dirent's own journal txn,
+//     `NodeFold`), so unlinking one name can never free an inode another
+//     name still points at, and no over-count is left for fsck to repair.
 //   - create_symlink (triage B39): at every crash point the name is
 //     either absent or a symlink holding the full target.
 //   - read-only open (triage B7): a bare read-only device with a
@@ -111,12 +112,14 @@ fn names_before(base: &VecBlockDev) -> Vec<u32> {
     names_per_node(&fs, "base")
 }
 
-/// The B6 invariant: no node is named by more dirents than its link_count,
+/// The B6 invariant: every named node's link_count equals the dirents
+/// naming it (fsck `link_count_mismatch` stays 0 over the named nodes),
 /// every node that had a name before the operation (per `before`) still has
-/// one unless it is listed in `may_lose` (the inode a rename replaces), and
-/// no node owns a block the bitmap calls free or shares a block with
-/// another node (fsck `missing_blocks` / `bad_extents`). A leak (an
-/// over-count, an unnamed node, a block nobody owns) is allowed.
+/// one unless it is listed in `may_lose` (the inode a rename or unlink
+/// drops), and no node owns a block the bitmap calls free or shares a block
+/// with another node (fsck `missing_blocks` / `bad_extents`). Only an
+/// unnamed node (the inode an interrupted free leaves) or a block nobody
+/// owns may leak.
 fn assert_link_counts_cover_names(img: &mut VecBlockDev, what: &str, n: usize, before: &[u32], may_lose: &[u32]) {
     let mut fs = Fs::open(img).expect("reopen after crash");
     let ctx = alloc::format!("{what}: crash after write {n}");
@@ -134,8 +137,8 @@ fn assert_link_counts_cover_names(img: &mut VecBlockDev, what: &str, n: usize, b
             continue;
         }
         let node = fs.read_node_raw(id as u32).expect("read node");
-        assert!(
-            named <= node.link_count,
+        assert_eq!(
+            named, node.link_count,
             "{what}: crash after write {n}: node {id} has {named} names but link_count {}",
             node.link_count
         );
@@ -217,6 +220,90 @@ fn b6_cross_dir_rename_keeps_link_count_covering_names_at_every_crash_point() {
     });
     check_every_crash_point(&base, "rename /d1/g -> /d2/old (replace)", &[old], |fs| {
         fs.rename(d1, b"g", d2, b"old").expect("rename replace");
+    });
+}
+
+/// `/d1/f` (also linked as `/d1/f2` and `/d2/f3`), `/d1/g`, `/d2/old` (also
+/// linked as `/d1/old2`): fixtures where the inode losing a name keeps
+/// another one, so its lowered count rides in the directory commit.
+fn multiply_linked_base() -> (VecBlockDev, u32, u32, u32, u32) {
+    let mut base = VecBlockDev::new(128);
+    crate::mkfs::format(&mut base).expect("mkfs");
+    let ids = {
+        let mut fs = Fs::open(&mut base).expect("open");
+        let d1 = fs.create_dir(ROOT_NODE_ID, b"d1").expect("mkdir d1");
+        let d2 = fs.create_dir(ROOT_NODE_ID, b"d2").expect("mkdir d2");
+        let f = fs.create_file(d1, b"f").expect("create f");
+        fs.write_at(f, 0, b"linked").expect("write f");
+        fs.link(f, d1, b"f2").expect("link f2");
+        fs.link(f, d2, b"f3").expect("link f3");
+        let g = fs.create_file(d1, b"g").expect("create g");
+        fs.write_at(g, 0, b"replacing").expect("write g");
+        let old = fs.create_file(d2, b"old").expect("create old");
+        fs.write_at(old, 0, b"replaced").expect("write old");
+        fs.link(old, d1, b"old2").expect("link old2");
+        (d1, d2, f, old)
+    };
+    (base, ids.0, ids.1, ids.2, ids.3)
+}
+
+#[test]
+fn b6_unlink_and_replacing_renames_keep_link_count_exact_at_every_crash_point() {
+    let (base, d1, d2, f, old) = multiply_linked_base();
+    // Same-dir and cross-dir names of a node with three links.
+    check_every_crash_point(&base, "unlink /d1/f2 (same-dir sibling stays)", &[], |fs| {
+        fs.unlink(d1, b"f2").expect("unlink f2");
+    });
+    check_every_crash_point(&base, "unlink /d2/f3 (parent moves off d2)", &[], |fs| {
+        fs.unlink(d2, b"f3").expect("unlink f3");
+    });
+    // The replaced inode keeps a name in the other directory: two nodes
+    // ride in the new-name txn.
+    check_every_crash_point(&base, "rename /d1/g -> /d2/old (old keeps /d1/old2)", &[], |fs| {
+        fs.rename(d1, b"g", d2, b"old").expect("rename replace");
+    });
+    check_every_crash_point(&base, "rename /d1/g -> /d1/old2 (old keeps /d2/old)", &[], |fs| {
+        fs.rename(d1, b"g", d1, b"old2").expect("same-dir replace");
+    });
+    // The moved inode itself has other names.
+    check_every_crash_point(&base, "rename /d1/f -> /d2/fm (f keeps two names)", &[], |fs| {
+        fs.rename(d1, b"f", d2, b"fm").expect("rename linked");
+    });
+    let _ = (f, old);
+}
+
+#[test]
+fn b6_unlink_and_replacing_renames_keep_link_count_exact_on_error_paths() {
+    let (base, d1, d2, _f, _old) = multiply_linked_base();
+    check_every_fault_window(&base, "unlink /d2/f3", &[], |fs| {
+        let _ = fs.unlink(d2, b"f3");
+    });
+    check_every_fault_window(&base, "rename /d1/g -> /d2/old (old keeps /d1/old2)", &[], |fs| {
+        let _ = fs.rename(d1, b"g", d2, b"old");
+    });
+}
+
+/// Directory updates that take the CoW path (a full block, so the add
+/// grows the directory) still carry the node in their final txn.
+#[test]
+fn b6_link_into_a_growing_directory_keeps_link_count_exact_at_every_crash_point() {
+    let mut base = VecBlockDev::new(128);
+    crate::mkfs::format(&mut base).expect("mkfs");
+    let (f, dir) = {
+        let mut fs = Fs::open(&mut base).expect("open");
+        let dir = fs.create_dir(ROOT_NODE_ID, b"full").expect("mkdir");
+        let f = fs.create_file(ROOT_NODE_ID, b"f").expect("create");
+        for i in 0..crate::format::DIRENT_SLOTS_PER_BLOCK {
+            let name = alloc::format!("e{i:02}");
+            fs.link(f, dir, name.as_bytes()).expect("fill block 0");
+        }
+        (f, dir)
+    };
+    check_every_crash_point(&base, "link /f -> /full/grow (CoW grow)", &[], |fs| {
+        fs.link(f, dir, b"grow").expect("link grow");
+    });
+    check_every_crash_point(&base, "unlink /full/e00 (tail swap)", &[], |fs| {
+        fs.unlink(dir, b"e00").expect("unlink e00");
     });
 }
 

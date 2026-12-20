@@ -35,14 +35,16 @@
  * LinuxTimerSignalDequeued and latches it for timer_getoverrun.
  *
  * Clock IDs: timer_create accepts CLOCK_REALTIME, CLOCK_MONOTONIC,
- * CLOCK_BOOTTIME (== MONOTONIC, there is no suspend) and the CPU-time
- * clocks (CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID and the
- * dynamic per-pid / per-thread ids of the caller's own process).
- * Wall/monotonic deadlines live on the MonotonicNs axis; a
- * TIMER_ABSTIME value on a CLOCK_REALTIME timer is converted from one
- * paired (realtime, monotonic) sample and its wall deadline is kept so
- * clock_settime / settimeofday re-map it (LinuxTimerClockWasSet), as
- * Linux does. A thread-CPU timer only advances while its thread runs,
+ * CLOCK_BOOTTIME and the CPU-time clocks (CLOCK_PROCESS_CPUTIME_ID,
+ * CLOCK_THREAD_CPUTIME_ID and the dynamic per-pid / per-thread ids of the
+ * caller's own process). Wall/monotonic/boottime deadlines live on the
+ * MonotonicNs axis; a TIMER_ABSTIME value on a CLOCK_REALTIME timer is
+ * converted from one paired (realtime, monotonic) sample and its wall
+ * deadline is kept so clock_settime / settimeofday re-map it
+ * (LinuxTimerClockWasSet), as Linux does. A TIMER_ABSTIME value on a
+ * CLOCK_BOOTTIME timer has the S3 sleep total subtracted
+ * (LinuxTimerAbsBoottimeToMono); a BOOTTIME timer pending across a sleep is
+ * not pulled earlier (GAP in signal_source_rules.h). A thread-CPU timer only advances while its thread runs,
  * so it is checked when that thread returns from a syscall.
  *
  * Notification: sigev_notify is validated like Linux good_sigevent().
@@ -189,8 +191,8 @@ struct TimerClock
     u64 cpu_tid;
 };
 
-// "Now" on the axis of a timer clock. Wall/monotonic timers share the
-// monotonic axis.
+// "Now" on the axis of a timer clock. Wall/monotonic/boottime timers share
+// the monotonic axis.
 bool TimerAxisNow(const Process* p, const TimerClock& c, u64 mono_now, u64* out)
 {
     switch (c.kind)
@@ -204,6 +206,19 @@ bool TimerAxisNow(const Process* p, const TimerClock& c, u64 mono_now, u64* out)
         *out = mono_now;
         return true;
     }
+}
+
+// Monotonic-axis deadline of a TIMER_ABSTIME arm of `value_ns` on a timer
+// whose stored clock is `kind`: CLOCK_REALTIME converts through the paired
+// wall sample, CLOCK_BOOTTIME subtracts the S3 sleep total `boot_offset_ns`,
+// MONOTONIC is already on the axis. Pure; the caller samples every input.
+u64 TimerAbsDeadlineToMono(u8 kind, u64 value_ns, u64 realtime_now, u64 boot_offset_ns, u64 mono_now)
+{
+    if (kind == Process::kLinuxTimerClockRealtime)
+        return LinuxTimerAbsRealtimeToMono(value_ns, realtime_now, mono_now);
+    if (kind == Process::kLinuxTimerClockBoottime)
+        return LinuxTimerAbsBoottimeToMono(value_ns, boot_offset_ns, mono_now);
+    return value_ns;
 }
 
 // One expired POSIX timer whose signal is queued after the lock drops.
@@ -663,6 +678,9 @@ i64 ResolveTimerClock(Process* p, const LinuxCpuClockId& clock, TimerClock* out)
     case LinuxClockKind::Monotonic:
         *out = TimerClock{Process::kLinuxTimerClockMonotonic, 0, 0};
         return 0;
+    case LinuxClockKind::Boottime:
+        *out = TimerClock{Process::kLinuxTimerClockBoottime, 0, 0};
+        return 0;
     case LinuxClockKind::ProcessCpu:
         if (clock.id != 0 && clock.id != p->pid)
             return kEINVAL;
@@ -802,9 +820,10 @@ i64 DoTimerSettime(u64 timerid, u64 flags, u64 user_new, u64 user_old)
     u64 axis_now = mono_now;
     if (!TimerAxisNow(p, clock, mono_now, &axis_now))
         return kEINVAL; // the thread behind a thread-CPU clock is gone
-    // Sampled before the lock (it reads the RTC); only consumed for an
-    // absolute CLOCK_REALTIME arm.
+    // Sampled before the lock (the wall clock reads the RTC); only consumed
+    // for an absolute CLOCK_REALTIME / CLOCK_BOOTTIME arm.
     const u64 realtime_now = LinuxRealtimeNowNs();
+    const u64 boot_offset = ::duetos::time::BoottimeOffsetNs();
     UserItimerspec old_val = {};
     Process::LinuxPosixTimer prev{};
     {
@@ -833,19 +852,14 @@ i64 DoTimerSettime(u64 timerid, u64 flags, u64 user_new, u64 user_old)
             constexpr u64 kTimerAbstime = 1;
             if ((flags & kTimerAbstime) != 0)
             {
-                // Absolute: wall-clock for CLOCK_REALTIME timers (kept so a
-                // clock_settime can re-map it); otherwise already on the
-                // timer's own axis. A value in the past fires at the next
+                // Absolute: moved onto the monotonic axis for REALTIME (the
+                // wall value is kept so a clock_settime can re-map it) and
+                // BOOTTIME (minus the S3 sleep total); otherwise already on
+                // the timer's own axis. A value in the past fires at the next
                 // check (0 is reserved for "disarmed").
+                t.deadline_ns = TimerAbsDeadlineToMono(t.clock_kind, new_value_ns, realtime_now, boot_offset, mono_now);
                 if (t.clock_kind == Process::kLinuxTimerClockRealtime)
-                {
-                    t.deadline_ns = LinuxTimerAbsRealtimeToMono(new_value_ns, realtime_now, mono_now);
                     t.abs_realtime_ns = new_value_ns;
-                }
-                else
-                {
-                    t.deadline_ns = new_value_ns;
-                }
             }
             else
             {
@@ -878,7 +892,9 @@ i64 DoTimerSettime(u64 timerid, u64 flags, u64 user_new, u64 user_old)
 }
 
 // timer_gettime(timerid, curr_value) -- read remaining + interval on the
-// timer's own clock axis.
+// timer's own clock axis. REALTIME / BOOTTIME deadlines were moved onto the
+// monotonic axis at arm time, so deadline - MonotonicNs is already the
+// remaining time on their own clock.
 i64 DoTimerGettime(u64 timerid, u64 user_curr)
 {
     auto* p = ::duetos::core::CurrentProcess();

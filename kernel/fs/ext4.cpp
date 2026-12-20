@@ -10,6 +10,7 @@
  */
 
 #include "fs/ext4.h"
+#include "util/compiler.h"
 
 #include "arch/x86_64/serial.h"
 #include "diag/log_names.h"
@@ -1044,7 +1045,7 @@ MapResult MapLogicalBlock(const Volume& v, const InodeInfo& inode, u32 logical, 
 // TEA — signed and unsigned char variants, matching Linux `fs/ext4/hash.c`).
 // ---------------------------------------------------------------------------
 
-inline u32 Rotl32(u32 x, u32 n)
+DUETOS_NO_SANITIZE_WRAP inline u32 Rotl32(u32 x, u32 n)
 {
     return (x << n) | (x >> (32u - n));
 }
@@ -1139,7 +1140,7 @@ void HalfMd4Transform(u32 buf[4], const u32 in[8])
     buf[3] += d;
 }
 
-void TeaTransform(u32 buf[4], const u32 in[4])
+DUETOS_NO_SANITIZE_WRAP void TeaTransform(u32 buf[4], const u32 in[4])
 {
     u32 b0 = buf[0];
     u32 b1 = buf[1];

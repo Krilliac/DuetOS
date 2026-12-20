@@ -20,6 +20,11 @@
 #   3. after `qmp.sh wakeup`, `[suspend] resumed from S3` appears
 #   4. the scheduler tick advances AFTER the resume    (still alive)
 #   5. no panic / triple fault / FAIL after the resume point
+#   6. (s3test=smp, storage participants registered) before the S3
+#      write, NVMe completed the CC.SHN normal-shutdown notification
+#      (`[nvme] suspend-notify ctrl=0 shst=2`) and AHCI flushed the
+#      write cache of every port it took offline
+#      (`[ahci] suspend-flush ports=N flushed=N`, N >= 1)
 #
 # Check 4 is the one that matters. A resume that prints its line and
 # then wedges would pass 1-3; only a tick that keeps moving proves the
@@ -112,6 +117,31 @@ wait_for() { # $1=pattern $2=timeout-secs $3=description
 # --- 1. suspend ----------------------------------------------------
 wait_for "[suspend] entering S3" "${BOOT_TIMEOUT}" "the guest to enter S3" || exit 1
 echo "[s3-smoke] guest reached the S3 entry sentinel"
+
+# --- 1b. storage was told before power went away (check 6) ----------
+# s3test=smp runs after the NVMe / AHCI participants register; the
+# early s3test=1 cycle runs before them, so it has nothing to check.
+if [[ "${S3_CMDLINE}" == "s3test=smp" ]]; then
+    line_of() { grep -nF -- "$1" "${LOG}" | head -n 1 | cut -d: -f1; }
+    S3_AT="$(line_of "[suspend] entering S3")"
+    NVME_AT="$(line_of "[nvme] suspend-notify ctrl=0 shst=2")"
+    if [[ -z "${NVME_AT}" ]] || (( NVME_AT > S3_AT )); then
+        echo "[s3-smoke] FAIL: expected '[nvme] suspend-notify ctrl=0 shst=2' before '[suspend] entering S3'" >&2
+        grep -nE '\[(nvme|ahci)\] suspend' "${LOG}" | head -5 >&2
+        exit 1
+    fi
+    AHCI_LINE="$(grep -nE '\[ahci\] suspend-flush ports=[0-9]+ flushed=[0-9]+' "${LOG}" | head -n 1)"
+    AHCI_AT="${AHCI_LINE%%:*}"
+    AHCI_PORTS="$(sed -nE 's/.*ports=([0-9]+) flushed=([0-9]+).*/\1/p' <<<"${AHCI_LINE}")"
+    AHCI_FLUSHED="$(sed -nE 's/.*ports=([0-9]+) flushed=([0-9]+).*/\2/p' <<<"${AHCI_LINE}")"
+    if [[ -z "${AHCI_LINE}" ]] || (( AHCI_AT > S3_AT )) || (( AHCI_PORTS < 1 )) ||
+        [[ "${AHCI_FLUSHED}" != "${AHCI_PORTS}" ]]; then
+        echo "[s3-smoke] FAIL: expected '[ahci] suspend-flush ports=N flushed=N' (N >= 1) before '[suspend] entering S3'" >&2
+        echo "[s3-smoke]       got: ${AHCI_LINE:-no line}" >&2
+        exit 1
+    fi
+    echo "[s3-smoke] storage notified before S3: nvme shst=2, ahci ports=${AHCI_PORTS} flushed=${AHCI_FLUSHED}"
+fi
 
 # Give QEMU a moment to actually park the VM after the SLP_TYP write.
 sleep 2

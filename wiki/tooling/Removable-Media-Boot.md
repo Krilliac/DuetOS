@@ -58,7 +58,8 @@ The image contains one GPT FAT32 EFI System Partition with:
 
 `BOOTX64.EFI` is a GRUB standalone image with an embedded configuration.  It
 searches for `/boot/duetos-kernel.elf` and starts it with the Multiboot2
-`boot=desktop autologin=1` command line. The same generated configuration is
+`boot=desktop` command line (login-gated; `--autologin` adds `autologin=1`
+for lab media, honoured only by `DUETOS_LAB_BUILD=ON` kernels). The same generated configuration is
 copied to `/boot/grub/grub.cfg` so an operator can audit the exact boot mode
 without unpacking the standalone EFI binary.
 
@@ -119,6 +120,10 @@ command-line parity. Override `DUETOS_STATIC_IP`, `DUETOS_STATIC_IFACE`,
 `DUETOS_GATEWAY`, or `DUETOS_DNS` for another fixture; set
 `DUETOS_STATIC_IP=` explicitly to exercise the empty/DHCP path. A successful
 QEMU exit without the completion marker is still a failure.
+
+CI runs this smoke in `build.yml`'s `tool-smokes` job against the debug
+artifact. The qemu invocation prefers KVM and falls back to TCG. The serial log
+is kept as `build/<preset>/smoke-removable-media.log`.
 
 ## Secure Boot limitation
 

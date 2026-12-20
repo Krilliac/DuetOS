@@ -125,7 +125,7 @@ missing unwind, unexpected linearization, leaked Process/KObject reference, or
 wrong online-CPU count. A passing run ends with the exact marker
 `[cancel-smp] PASS cpus=N cases=4` before the ordinary profile-complete marker.
 
-Run both supported SMP verdict legs from Git Bash or WSL:
+Run both supported SMP verdict legs from the Linux build host:
 
 ```bash
 DUETOS_EXPECTED_CPUS=2 DUETOS_SMP=2,sockets=1,cores=2,threads=1 \
@@ -134,6 +134,32 @@ DUETOS_EXPECTED_CPUS=2 DUETOS_SMP=2,sockets=1,cores=2,threads=1 \
 DUETOS_EXPECTED_CPUS=4 DUETOS_SMP=4,sockets=1,cores=2,threads=2 \
   tools/test/profile-boot-smoke.sh cancellation-smp build/x86_64-debug
 ```
+
+## Domain-fault profile
+
+`domain-fault` proves fault containment end to end: the synthetic
+`selftest.inject` driver domain takes a kernel #GP inside its
+extable-bound region, the trap dispatcher resumes it at the fixup label,
+and the heartbeat dumps and restarts the domain. It needs a kernel built
+with `-DDUETOS_INJECT_DOMAIN_FAULT=ON` in its own build dir; for this
+profile only, the script boots the image in the build dir it is given
+(other profiles keep `run.sh`'s `build/${DUETOS_PRESET}` default unless
+`DUETOS_BUILD_DIR` is set):
+
+```bash
+cmake --preset x86_64-debug -B build/x86_64-debug-inject -DDUETOS_INJECT_DOMAIN_FAULT=ON
+cmake --build build/x86_64-debug-inject --parallel "$(nproc)"
+DUETOS_EXPECTED_CPUS=4 tools/test/profile-boot-smoke.sh domain-fault build/x86_64-debug-inject
+```
+
+Required: `[extable] recovered kernel trap vec=`, `=== DUETOS DOMAIN DUMP
+BEGIN ===` and `[inject-domain] PASS (fixup + dump + heartbeat restart)`.
+On an unflagged kernel the profile prints `[inject-domain] FAIL (kernel
+built without DUETOS_INJECT_DOMAIN_FAULT)` and the smoke fails. The
+injected fault's Error-level `selftest.inject : internal-invariant` log
+line is expected; `[health] ESCALATE:` stays forbidden. Loop it with
+`DUETOS_PRESET=x86_64-debug-inject tools/test/smoke-repro-loop.sh --until fail domain-fault 10`. See
+[Kernel Modularization](../security/Kernel-Modularization.md).
 
 ## Emulator boot speed
 
@@ -270,8 +296,22 @@ pass/fail outcomes from in-kernel tests.
 
 ## Hosted Unit Tests
 
-`build/<preset>/ctest --output-on-failure` runs the hosted unit tests
-under `tests/`. These do not require QEMU.
+The hosted unit tests under `tests/host/` are a standalone CMake
+project: `ctest --test-dir build/host-tests --output-on-failure` after
+the configure in [Build System > Hosted Tests](Build-System.md#hosted-tests).
+These do not require QEMU. `ctest` in a preset tree runs the QEMU
+smokes on this page instead.
+
+## Gfx clean-frame smoke
+
+`tools/test/gfx-frames-clean-smoke.sh` boots the release kernel on an idle
+desktop under TCG, sends `gfx stats` over COM1 twice (8 s apart) and fails
+unless both `frames composed` and `frames clean` climb (exit 5; exit 4 if the
+counters never parse, exit 3 if `bringup-complete` never appears). CI runs it
+as the `gfx-clean-smoke` job in `build.yml` (needs `build-debug`: the smoke boots with autologin=1, which release kernels will not honour) and uploads
+`gfx-clean.serial.log` on failure. `gfx stats` is ungated because COM1 is never
+an admin line; bare `gfx` stays admin-only. Pinned by
+`tools/test/test-gfx-clean-smoke-contract.py`.
 
 ## Screenshot Capture
 
@@ -361,6 +401,10 @@ under QEMU CI the always-on rows still exercise the aggregator
 end-to-end. PEs with long screenshot-settle sleeps
 (`windowed_hello`, `dx_demo_window`) emit their verdict *before* the
 sleep so the watchdog does not stall on them.
+
+`tools/test/ctest-boot-smoke.sh` (the required CI gate) also requires the
+`[pe-compat-smoke] passed=` summary and fails on `failed>0`, so an Always
+row that hangs and never reports fails the gate.
 
 `tools/test/boot-log-analyze.sh` parses the summary and exits
 non-zero when `failed > 0`, listing the failing labels; an absent

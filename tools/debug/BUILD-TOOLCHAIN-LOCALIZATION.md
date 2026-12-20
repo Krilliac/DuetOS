@@ -111,7 +111,7 @@ STEP 5 — Per-preset divergence.
 STEP 6 — Fix at the right layer.
 
   Missing tool: edit .github/workflows/build.yml install line. ALSO
-    mirror to tools/build/wsl-kernel-build*.sh (the dev workflow).
+    mirror to tools/dev/doctor.sh (the dev workflow).
     Don't pick one — both must work.
 
   Linker missing symbol: add the .cpp to CMakeLists.txt's source list
@@ -126,10 +126,10 @@ STEP 6 — Fix at the right layer.
 ==========================================================================
 STEP 7 — Validate.
 
-  bash tools/build/wsl-kernel-build.sh         # release
-  bash tools/build/wsl-kernel-build-debug.sh   # debug
-  bash tools/build/wsl-build-isos.sh           # both ISOs as the
-                                               # end-to-end check
+  cmake --build build/x86_64-release           # release
+  cmake --build build/x86_64-debug             # debug
+  (build both ISOs: duetos.iso in each tree is the
+   end-to-end check)
 
   Then push to CI, watch the workflow run, expect all 6 build jobs
   green (build debug, build release, 4× flavor matrix).

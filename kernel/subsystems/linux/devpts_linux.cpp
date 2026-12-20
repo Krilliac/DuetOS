@@ -740,7 +740,9 @@ i64 LinuxDevPtsReadRaw(u8 subkind, DevPtsHandle handle, u8* out_buf, u64 count)
         }
         total += got;
         remaining -= static_cast<u64>(got);
-        if (static_cast<usize>(got) < want)
+        // A slave read is one line-discipline read: reading again could join
+        // two canonical lines or swallow a VEOF behind a full chunk.
+        if (subkind == kDevPtsSubkindSlave || static_cast<usize>(got) < want)
         {
             break;
         }
@@ -1134,6 +1136,7 @@ i64 LinuxDevPtsOpen(core::Process* p, const char* canon_path, u64 flags)
         return kDevPtsErrInval;
     }
 
+    // debug-access: not-required (pty administration privilege; no access to another process memory or registers)
     const bool privileged = core::ProcessHasCap(p, core::kCapServiceControl) || core::ProcessHasCap(p, core::kCapDebug);
 
     u8 subkind = 0u;
@@ -1277,7 +1280,9 @@ i64 LinuxDevPtsRead(const core::Process::LinuxFd& snap, u64 user_buf, u64 count)
         }
         total += got;
         remaining -= ugot;
-        if (static_cast<usize>(got) < want)
+        // A slave read is one line-discipline read: reading again could join
+        // two canonical lines or swallow a VEOF behind a full chunk.
+        if (snap.vfs_subkind == kDevPtsSubkindSlave || static_cast<usize>(got) < want)
         {
             break;
         }

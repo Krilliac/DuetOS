@@ -130,6 +130,11 @@ bool CalculatorMemorySet();
 /// coherent — the `M` indicator is driven off `set`.
 void CalculatorMemoryRestore(i64 value, bool set);
 
+/// Desktop handover scrub: clear the display, running expression, tape and
+/// the memory register (every byte of the text buffers). Caller holds the
+/// compositor lock.
+void CalculatorResetForLogout();
+
 /// Maximum character capacity (including NUL) for the expression tape line.
 inline constexpr duetos::u32 kExprTapeCap = 40U;
 

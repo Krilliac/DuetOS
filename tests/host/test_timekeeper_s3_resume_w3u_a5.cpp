@@ -182,6 +182,7 @@ CyclicId CyclicRegister(CyclicLevel, u64, CyclicFn fn, void*, const char*)
 #define TscRead W3uA5FakeTscRead
 #include "../../kernel/time/clocksource.cpp"
 #include "../../kernel/time/timekeeper.cpp"
+#include "../../kernel/time/realtime.cpp"
 #undef TscRead
 
 namespace
@@ -213,9 +214,7 @@ void SimulateS3Resume()
     // The machine slept; on wake the HPET counter (re-zeroed by
     // HpetResume) and the TSC restart at 0.
     g_reset_ns = SteadyNs();
-#if defined(DUETOS_TIMEKEEPER_S3_RESUME)
     time::TimekeeperResume();
-#endif
 }
 
 void TestMonotonicContinuesAcrossS3()
@@ -250,9 +249,7 @@ void TestMonotonicContinuesAcrossS3()
     EXPECT_TRUE(later - after < 1'000'000'000ULL);
 
     // A second resume with no counter reset (idempotence) never steps back.
-#if defined(DUETOS_TIMEKEEPER_S3_RESUME)
     time::TimekeeperResume();
-#endif
     const u64 again = time::MonotonicNs();
     EXPECT_TRUE(again >= later);
     EXPECT_TRUE(again - later < 1'000'000'000ULL);

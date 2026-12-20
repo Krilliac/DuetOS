@@ -18,6 +18,7 @@
 #include "boot_info.h"
 #include "efi_types.h"
 #include "elf_types.h"
+#include "mmap_synth.h"
 
 // Freestanding memset/memcpy shims so `-O2` can never link-fail on
 // compiler-emitted block ops. Volatile stores prevent self-recursion.
@@ -1397,7 +1398,7 @@ void WriteU64(UINT8* dst, UINT64 v)
 
 bool SynthesizeMultiboot2Info(UINT8* buf, UINTN cap, const MemoryMapBuffer& mm, const GopInfo& gop,
                               const AcpiRsdpInfo& acpi, UINT64 efi_st_phys, const char* cmdline, UINT64* out_size,
-                              UINT64* out_usable_bytes, UINT32* out_mmap_entries)
+                              UINT64* out_usable_bytes, UINT32* out_mmap_entries, bool* out_mmap_truncated)
 {
     if (cap < 64u || cap > kMaxSynthesizedMbInfoBytes)
     {
@@ -1444,55 +1445,12 @@ bool SynthesizeMultiboot2Info(UINT8* buf, UINTN cap, const MemoryMapBuffer& mm, 
     WriteU32(buf + mmap_tag_off + 12, 0u); // entry_version
     cursor = mmap_tag_off + 16u;
 
-    UINT32 entry_count = 0u;
-    UINT64 usable_bytes = 0ULL;
-    UINT64 prev_base = 0ULL;
-    UINT64 prev_len = 0ULL;
-    UINT32 prev_type = 0u;
-    bool has_prev = false;
-
-    for (UINTN off = 0u; off + mm.desc_size <= mm.map_size; off += mm.desc_size)
-    {
-        const auto* d = reinterpret_cast<const EFI_MEMORY_DESCRIPTOR*>(mm.data + off);
-        if (d->NumberOfPages == 0ULL)
-        {
-            continue;
-        }
-        const UINT64 base = d->PhysicalStart;
-        const UINT64 len = d->NumberOfPages * kPageSize;
-        if (len / kPageSize != d->NumberOfPages || len > (~0ULL - base))
-        {
-            continue;
-        }
-        const UINT32 mb_type = MapEfiMemTypeToMultiboot(d->Type);
-        if (mb_type == kMbMmapAvailable)
-        {
-            usable_bytes += len;
-        }
-
-        if (has_prev && prev_type == mb_type && prev_base + prev_len == base && len <= (~0ULL - prev_len))
-        {
-            prev_len += len;
-            // Patch the last emitted entry in place.
-            WriteU64(buf + (cursor - 24u) + 8u, prev_len);
-            continue;
-        }
-
-        if (cursor + 24u + kTailReserve > cap)
-        {
-            break;
-        }
-        WriteU64(buf + cursor, base);
-        WriteU64(buf + cursor + 8u, len);
-        WriteU32(buf + cursor + 16u, mb_type);
-        WriteU32(buf + cursor + 20u, 0u);
-        cursor += 24u;
-        ++entry_count;
-        prev_base = base;
-        prev_len = len;
-        prev_type = mb_type;
-        has_prev = true;
-    }
+    const MmapEmitResult emitted = EmitMultibootMmapEntries(buf, cap, cursor, kTailReserve, mm.data, mm.map_size,
+                                                            mm.desc_size, MapEfiMemTypeToMultiboot, kMbMmapAvailable);
+    cursor = emitted.cursor;
+    const UINT32 entry_count = emitted.entry_count;
+    const UINT64 usable_bytes = emitted.usable_bytes;
+    *out_mmap_truncated = emitted.truncated;
 
     if (entry_count == 0u)
     {
@@ -1897,9 +1855,10 @@ bool SynthesizeMultiboot2Info(UINT8* buf, UINTN cap, const MemoryMapBuffer& mm, 
         UINT64 mb_size = 0ULL;
         UINT64 usable_bytes = 0ULL;
         UINT32 mmap_entries = 0u;
+        bool mmap_truncated = false;
         if (!SynthesizeMultiboot2Info(reinterpret_cast<UINT8*>(mb_info_phys), kMaxSynthesizedMbInfoBytes, final_mm, gop,
                                       acpi, reinterpret_cast<UINT64>(st), active_cmdline, &mb_size, &usable_bytes,
-                                      &mmap_entries))
+                                      &mmap_entries, &mmap_truncated))
         {
             break;
         }
@@ -1940,6 +1899,13 @@ bool SynthesizeMultiboot2Info(UINT8* buf, UINTN cap, const MemoryMapBuffer& mm, 
         }
         bi->mmap_total_bytes = usable_bytes;
         bi->mmap_entry_count = mmap_entries;
+        if (mmap_truncated)
+        {
+            // GAP: truncation not surfaced in DuetosBootInfo flags, so the kernel cannot tell the map was cut
+            // - revisit with a kBootInfoFlag bit
+            // Memory past the cut is simply not offered to the kernel; mmap_total_bytes only counts what was emitted.
+            Com1Write("[uefi-b3] WARN: multiboot mmap buffer full, memory map truncated\r\n");
+        }
         bi->flags = (kaslr_slide != 0ULL ? kBootInfoFlagKaslrApplied : 0u) |
                     (gop.present ? kBootInfoFlagGopPresent : 0u) | (acpi.present ? kBootInfoFlagAcpiRsdpPresent : 0u) |
                     (rdrand_used ? kBootInfoFlagRdrandUsed : 0u) |

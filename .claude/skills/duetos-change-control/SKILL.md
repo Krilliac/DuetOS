@@ -8,8 +8,7 @@ description: How DuetOS changes are classified, gated, and landed — session-st
 Runbook for getting a change from "idea" to "landed on `main`" without colliding
 with the other sessions, worktrees, and fleets that work this repo concurrently.
 Shell context: **Git Bash on Windows** unless stated. All repo-root-relative
-paths assume `C:\Users\natew\DuetOS-fable-drivers-20260801` (or whichever
-DuetOS checkout you are in — most checkouts here are **worktrees**: `.git` is a
+paths assume your DuetOS checkout root (most checkouts here are **worktrees**: `.git` is a
 *file* pointing at the main repo's `.git/worktrees/<name>`, not a directory).
 
 **Jargon:** a *slice* is one coherent unit of work (feature, fix, audit) landed
@@ -131,12 +130,11 @@ name the caller, don't write it.
 2. **Run the pre-commit battery for your change class.** One-call preflight:
 
    ```bash
-   # check-local.sh assumes a Linux host — run it INSIDE WSL against the
-   # scratch tree (see duetos-build-and-env), not from Git Bash on /mnt/c.
+   # check-local.sh assumes a Linux build host (see duetos-build-and-env).
    tools/dev/check-local.sh                 # doctor + wiki checks + clang-format
                                             #   dry-run + Rust fmt/clippy + configure
    tools/dev/check-local.sh --build         # ...plus build the preset
-   tools/dev/check-local.sh --ctest         # ...plus hosted CTest (implies --build)
+   tools/dev/check-local.sh --ctest         # ...plus hosted tests/host CTest (build/host-tests)
    tools/dev/check-local.sh --smoke         # ...plus QEMU boot smoke (implies --build)
    tools/dev/check-local.sh --all           # build + ctest + smoke + static analyze
    # Other flags (verified): --preset <name> (default x86_64-debug), --analyze,
@@ -150,7 +148,7 @@ name the caller, don't write it.
 3. **Walk the Definition of Done checklist** (from CLAUDE.md — all in the SAME
    commit/slice, not follow-ups):
    - [ ] Re-scan every signal, not just the one you started on: build warnings,
-         `ctest --output-on-failure`, clang-format, boot log
+         `ctest --test-dir build/host-tests --output-on-failure`, clang-format, boot log
          (`tools/test/boot-log-analyze.sh <log>`), CI.
    - [ ] Landed a Roadmap item? **Delete its section** from
          `wiki/reference/Roadmap.md` in the same commit.
@@ -178,8 +176,9 @@ name the caller, don't write it.
 
    ```bash
    tools/parallel/release.sh <subsystem>            # flips claim to [DONE],
+                                                    # prunes [DONE] claims >30 days old,
                                                     # commits ONLY PARALLEL_WORK.md,
-                                                    # pushes branch --force-with-lease
+                                                    # pushes branch (no force)
    tools/parallel/release.sh <subsystem> --merge    # ...AND merges to main.
                                                     # ONLY with CI green + no
                                                     # in-flight cross-session deps.
@@ -187,8 +186,8 @@ name the caller, don't write it.
 
    `release.sh` deliberately stages only the coordinator file — your
    implementation commits must already exist (step 4). If the push is rejected
-   by `--force-with-lease`, someone else moved the branch: fetch, rebase,
-   retry. Never blind force-push.
+   (it is a plain, non-force push), someone else moved the branch: fetch,
+   rebase, retry. Never blind force-push.
 6. **Post-PR: poll CI and fix failures before moving on.** Use the GitHub MCP
    tools, not `gh` (per `wiki/tooling/Git-Workflow.md`). Every red check is a
    fix target. Full polling workflow → `duetos-ci-and-release`.
@@ -227,7 +226,7 @@ name the caller, don't write it.
 | `git commit --amend` right after `git checkout <sha> -- <path>` | `checkout <sha> -- <path>` **stages what it restores** — the amend silently absorbs the restored old content and guts the commit (observed 2026-08-11, sibling project). | Check `git diff --cached` before any commit after such a checkout. |
 | `git add -A` / `git add .` | Sweeps in other lanes' files, junk trees, and stray artifacts; the fleet protocol forbids it (`tools/test/include-tracked-audit.py` header). | Stage explicit paths; then check `git status` for untracked headers your code includes. |
 | Hand-edit `PARALLEL_WORK.md` | The awk parsers in `claim.sh`/`release.sh`/`status.sh` key on exact line shapes (`### [ACTIVE] <sub>`, `- **Status**: IN PROGRESS`); a hand edit breaks release matching. | Use the scripts. |
-| Trust `[ACTIVE]` claims or `HANDOFF.md` as current state | 73 of 394 claim blocks are stale-ACTIVE (2026-08-13 count). `HANDOFF.md` at repo root is dated **2026-07-28** for a *different* branch (`claude/host-app-compat`) — its gotchas are good background, its "not pushed"/state claims are stale. | `git log --format="%h %cd %s" --date=short -6 <branch>` for actual liveness; `origin/main` for actual state. |
+| Trust `[ACTIVE]` claims or any handoff note as current state | 73 of 394 claim blocks are stale-ACTIVE (2026-08-13 count). The repo root no longer holds a `HANDOFF.md`; the 2026-07-28 note for `claude/host-app-compat` is archived at `docs/handoff-host-app-compat-2026-07-28.md` with a SUPERSEDED banner — its gotchas are good background, its "not pushed"/state claims are stale. | `git log --format="%h %cd %s" --date=short -6 <branch>` for actual liveness; `origin/main` for actual state. |
 | Diagnose "main is broken" from a stale tree | The `load_plan.h` inversion above: a true 2026-08-01 claim was false by 2026-08-13. | Rebase (or inspect `origin/main` directly with `git show origin/main:<path>`) before diagnosing. |
 | `clang-format -i` on a `.S` file | Parses assembly as C++ and mangles it (CLAUDE.md, `wiki/tooling/Git-Workflow.md`). | Assembly stays hand-formatted. |
 | Windows drive path (`C:/...`) into a POSIX tool | In Git Bash/WSL, `C:` is a relative directory name — creates a junk `./C:/...` tree *inside the repo* (U+F03A colon) that `git add -A` then sweeps up (bit 2026-07-26, in DuetOS). | Write `/c/Users/...` or `cygpath -u`. Detect damage: `git status --short | grep -F 'C:'`. |
@@ -262,5 +261,5 @@ that date. Re-verification one-liners (Git Bash, repo root):
 - load_plan.h inversion still true?: `ls kernel/loader/load_plan.h; git cat-file -e origin/main:kernel/loader/load_plan.h && echo upstream-has-it`
 - Worktree count (stash hazard): `git worktree list | wc -l` (~45 incl. main checkout, 2026-08-13)
 - include_tracked gate: `grep -n include_tracked tests/host/CMakeLists.txt`
-- HANDOFF.md still stale?: `head -3 HANDOFF.md` (was dated 2026-07-28, branch claude/host-app-compat)
+- Loose handoff at the repo root?: `ls HANDOFF.md` (archived 2026-12 to `docs/handoff-host-app-compat-2026-07-28.md`)
 - Doctrine sources: CLAUDE.md ("Git Sync Workflow", "Definition of Done", "Fix Anything You Surface", "Pre-commit checks"), `CLAUDE_PARALLEL.md`, `wiki/tooling/Git-Workflow.md` (168 lines incl. MCP-not-gh rule at the Post-PR section)

@@ -17,16 +17,22 @@
  *     1       1      channel        (cleartext)
  *     2       2      length (BE)    (cleartext, == ciphertext bytes)
  *     4       length payload        (AES-CTR ciphertext)
- *     4+len   16     mac            (HMAC-SHA256(mac_key, type|channel|length|ciphertext)[:16])
+ *     4+len   16     mac            (HMAC-SHA256(mac_key_<dir>, dir|seq_be64|type|channel|length|ciphertext)[:16];
+ *                                    dir and seq are implicit, never on the wire -- see below)
  *
  * Total on-wire bytes = 4 + length + 16. Maximum = 4 + kDrshMaxPayload + 16.
  *
- * Two CTR counters per session — one for each direction — so a
- * passive observer can't replay or reorder frames. Each counter is
- * incremented by ceil(length / 16) AES-block units after every
- * transmit / receive so encryption keystreams never overlap. The
- * MAC key is not reused across directions because the keystreams
- * are; an attacker who flips header bytes still fails the MAC check.
+ * Per direction the session holds an AES-CTR counter, a MAC key and a
+ * u64 frame sequence number. Each CTR counter advances by
+ * ceil(length / 16) AES blocks per frame, so encryption keystreams never
+ * overlap. The MAC key is derived separately for each direction
+ * ("DRSH-MSC" server->client, "DRSH-MCS" client->server), and the MAC input
+ * starts with a direction label ('S' / 'C') and the 64-bit sequence number
+ * of the frame within its direction. The sequence advances on EVERY
+ * authenticated frame, zero-length ones included (their tag would
+ * otherwise be a per-session constant). A replayed, reflected, dropped or
+ * reordered frame therefore fails the MAC, RecvFrame returns false, and the
+ * caller tears the session down.
  */
 
 namespace duetos::net::drsh::internal
@@ -39,14 +45,27 @@ inline constexpr u32 kDrshFrameMaxBytes = kDrshFrameHdrBytes + kDrshMaxPayload +
 // Session key material — populated by drsh_auth.cpp after a
 // successful handshake. Stays alive for the duration of the
 // session; zeroed on disconnect.
+// Which end of the connection a DrshSession belongs to. Fixes which
+// derived key / counter is "tx" and which "rx", and the direction labels
+// bound into the frame MAC.
+enum class DrshRole : u8
+{
+    Server = 0,
+    Client = 1,
+};
+
 struct DrshSession
 {
     bool authenticated;
-    u8 _pad[3];
-    crypto::AesCtx aes_enc; // AES-128 expanded key, both directions share
-    u8 mac_key[kDrshMacKeyBytes];
-    u8 ctr_s2c[kDrshCtrBytes]; // current AES-CTR counter, server -> client
-    u8 ctr_c2s[kDrshCtrBytes]; // current AES-CTR counter, client -> server
+    u8 role; // DrshRole
+    u8 _pad[2];
+    crypto::AesCtx aes_enc;          // AES-128 expanded key, both directions share
+    u8 tx_mac_key[kDrshMacKeyBytes]; // MAC key for frames this end sends
+    u8 rx_mac_key[kDrshMacKeyBytes]; // MAC key for frames this end receives
+    u8 tx_ctr[kDrshCtrBytes];        // current AES-CTR counter, frames this end sends
+    u8 rx_ctr[kDrshCtrBytes];        // current AES-CTR counter, frames this end receives
+    u64 tx_seq;                      // sequence of the next authenticated frame sent
+    u64 rx_seq;                      // sequence expected on the next authenticated frame received
     u64 frames_tx;
     u64 frames_rx;
     u64 bytes_tx;
@@ -96,10 +115,15 @@ void BuildFrameHeader(u8 type, u8 channel, u16 payload_len, u8 out_hdr[kDrshFram
 // must be <= kDrshMaxPayload.
 void ApplyAesCtr(crypto::AesCtx& ctx, u8 ctr[kDrshCtrBytes], u8* buf, u32 len);
 
-// drsh_crypto.cpp — compute HMAC-SHA256(mac_key, hdr || ciphertext)[:tag_bytes]
+// Direction labels bound into the frame MAC: the sender's role.
+inline constexpr u8 kDrshDirServerToClient = 'S';
+inline constexpr u8 kDrshDirClientToServer = 'C';
+
+// drsh_crypto.cpp — compute
+// HMAC-SHA256(mac_key, direction || seq_be64 || hdr || ciphertext)[:tag_bytes]
 // into out_tag. tag_bytes <= 32; we always pass kDrshHmacTagBytes (16).
-void ComputeFrameMac(const u8 mac_key[kDrshMacKeyBytes], const u8 hdr[kDrshFrameHdrBytes], const u8* payload,
-                     u32 payload_len, u8* out_tag, u32 tag_bytes);
+void ComputeFrameMac(const u8 mac_key[kDrshMacKeyBytes], u8 direction, u64 seq, const u8 hdr[kDrshFrameHdrBytes],
+                     const u8* payload, u32 payload_len, u8* out_tag, u32 tag_bytes);
 
 // drsh_crypto.cpp — constant-time compare for two byte buffers.
 bool ConstantTimeEquals(const u8* a, const u8* b, u32 len);
@@ -133,12 +157,14 @@ enum class HandshakeOutcome : u8
 // the caller can refuse to count it against the lockout streak.
 HandshakeOutcome ServerHandshake(DrshTransport& t, const u8* password, u32 password_len, DrshSession& out_session);
 
-// drsh_auth.cpp — derive the four session keys (enc, mac, ctr_s2c,
-// ctr_c2s) into `out_session` from the negotiated nonces + the PMK
-// the handshake already computed. Visible to the unit test so a
-// host-side fuzzer can replay the KDF.
+// drsh_auth.cpp — derive the session key material (enc, one MAC key and one
+// CTR counter per direction) into `out_session` from the negotiated nonces
+// + the PMK the handshake already computed. `role` picks which direction is
+// tx and which rx and zeroes both sequence numbers. The server and client
+// derivations interoperate: server tx == client rx and vice versa. Visible
+// to the unit test so a host-side fuzzer can replay the KDF.
 void DeriveSessionKeys(const u8 pmk[kDrshPmkBytes], const u8 nonce_s[kDrshNonceBytes],
-                       const u8 nonce_c[kDrshNonceBytes], DrshSession& out_session);
+                       const u8 nonce_c[kDrshNonceBytes], DrshRole role, DrshSession& out_session);
 
 // drsh_shell.cpp — service the shell channel. Reads frames until
 // the channel is closed, stop_requested is raised, or the transport

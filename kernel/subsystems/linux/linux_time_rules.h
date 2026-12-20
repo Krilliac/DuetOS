@@ -31,7 +31,8 @@ enum class LinuxClockAxis : u8
 {
     Wall,       // REALTIME (0), REALTIME_COARSE (5): wall clock with the settimeofday offset
     Tai,        // TAI (11): wall clock + the adjtimex TAI offset
-    Monotonic,  // MONOTONIC (1), MONOTONIC_RAW (4), MONOTONIC_COARSE (6), BOOTTIME (7)
+    Monotonic,  // MONOTONIC (1), MONOTONIC_RAW (4), MONOTONIC_COARSE (6)
+    Boottime,   // BOOTTIME (7): MONOTONIC plus the time asleep in S3 (time::BoottimeOffsetNs)
     Alarm,      // REALTIME_ALARM (8), BOOTTIME_ALARM (9): need an RTC wake alarm
     ProcessCpu, // PROCESS_CPUTIME_ID (2) and the dynamic per-pid forms
     ThreadCpu,  // THREAD_CPUTIME_ID (3) and the dynamic per-thread forms
@@ -78,8 +79,9 @@ inline LinuxPosixClock LinuxClassifyPosixClock(u64 raw_clockid)
     case 11:
         return LinuxPosixClock{LinuxClockAxis::Tai, none, 0, 0, false};
     case 1:
-    case 7:
         return LinuxPosixClock{LinuxClockAxis::Monotonic, none, 0, 0, false};
+    case 7:
+        return LinuxPosixClock{LinuxClockAxis::Boottime, none, 0, 0, false};
     case 4:
     case 6:
         return LinuxPosixClock{LinuxClockAxis::Monotonic, none, 0, kEOPNOTSUPP, false};

@@ -982,4 +982,3 @@ the API surface without GPU hardware.
   state (D3D9/11/12).
 - [Compositor](../subsystems/Compositor.md) — window manager and
   display compositor.
-- [EDID](../drivers/EDID.md) — EDID parsing details.

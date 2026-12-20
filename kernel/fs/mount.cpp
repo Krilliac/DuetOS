@@ -161,8 +161,8 @@ MountId VfsMount(const char* mount_point, FsType fs_type, u32 block_handle)
             }
             else if (fs_type == FsType::Smb2)
             {
-                const net::smb2::Smb2MountInfo* m = net::smb2::Smb2GetMount(block_handle);
-                if (m != nullptr && m->read_only)
+                bool smb2_ro = false;
+                if (net::smb2::Smb2MountReadOnly(block_handle, &smb2_ro) && smb2_ro)
                 {
                     g_mounts[i].read_only = true;
                 }
@@ -181,6 +181,16 @@ MountId VfsMount(const char* mount_point, FsType fs_type, u32 block_handle)
         }
     }
     return kInvalidMountId;
+}
+
+MountId VfsMountReadOnly(const char* mount_point, FsType fs_type, u32 block_handle)
+{
+    const MountId id = VfsMount(mount_point, fs_type, block_handle);
+    if (id != kInvalidMountId)
+    {
+        g_mounts[id].read_only = true;
+    }
+    return id;
 }
 
 MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, u32* out_volume_idx)
@@ -213,7 +223,7 @@ MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, 
     {
         if (!already_mounted_ro)
         {
-            (void)fat32::Fat32ForgetVolume(block_handle);
+            (void)fat32::Fat32ForgetVolumeAt(vol_idx);
         }
         return kInvalidMountId;
     }
@@ -222,7 +232,7 @@ MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, 
     {
         if (!already_mounted_ro)
         {
-            (void)fat32::Fat32ForgetVolume(block_handle);
+            (void)fat32::Fat32ForgetVolumeAt(vol_idx);
         }
         return kInvalidMountId;
     }
@@ -264,7 +274,7 @@ MountId VfsMountForeignExfatReadOnly(const char* mount_point, u32 block_handle, 
     {
         if (!already_mounted_ro)
         {
-            (void)exfat::ExfatForgetVolume(block_handle);
+            (void)exfat::ExfatForgetVolumeAt(vol_idx);
         }
         return kInvalidMountId;
     }
@@ -273,7 +283,7 @@ MountId VfsMountForeignExfatReadOnly(const char* mount_point, u32 block_handle, 
     {
         if (!already_mounted_ro)
         {
-            (void)exfat::ExfatForgetVolume(block_handle);
+            (void)exfat::ExfatForgetVolumeAt(vol_idx);
         }
         return kInvalidMountId;
     }
@@ -295,8 +305,8 @@ MountId VfsMountSmb2Share(const char* mount_point, u32 smb2_handle, bool read_on
     {
         return kInvalidMountId;
     }
-    const net::smb2::Smb2MountInfo* m = net::smb2::Smb2GetMount(smb2_handle);
-    if (m == nullptr)
+    bool smb2_ro = false;
+    if (!net::smb2::Smb2MountReadOnly(smb2_handle, &smb2_ro))
     {
         return kInvalidMountId;
     }
@@ -305,7 +315,7 @@ MountId VfsMountSmb2Share(const char* mount_point, u32 smb2_handle, bool read_on
     {
         return kInvalidMountId;
     }
-    g_mounts[id].read_only = read_only || m->read_only;
+    g_mounts[id].read_only = read_only || smb2_ro;
     return id;
 }
 
@@ -515,28 +525,6 @@ bool CopyBoundedSubpath(const char* src, u64 max_len, char* dst, u64 dst_cap)
     return true;
 }
 
-bool AsciiNameIEqual(const char* a, const char* b)
-{
-    if (a == nullptr || b == nullptr)
-    {
-        return false;
-    }
-    u64 i = 0;
-    while (a[i] != '\0' && b[i] != '\0')
-    {
-        char ca = a[i];
-        char cb = b[i];
-        if (ca >= 'A' && ca <= 'Z')
-            ca = static_cast<char>(ca + ('a' - 'A'));
-        if (cb >= 'A' && cb <= 'Z')
-            cb = static_cast<char>(cb + ('a' - 'A'));
-        if (ca != cb)
-            return false;
-        ++i;
-    }
-    return a[i] == b[i];
-}
-
 bool Fat32Lookup(u32 block_handle, const char* subpath, void* out_node)
 {
     if (subpath == nullptr || out_node == nullptr)
@@ -628,23 +616,15 @@ bool Fat32LookupFromNode(const void* root_node_ptr, const char* rel_path, u64 re
     {
         return false;
     }
-    constexpr u32 kListCap = 64;
-    auto* entries = static_cast<fat32::DirEntry*>(mm::KMalloc(sizeof(fat32::DirEntry) * kListCap));
-    if (entries == nullptr)
-    {
-        return false;
-    }
     fat32::DirEntry cur = root->fat32_entry;
     const char* p = bounded;
-    bool ok = true;
     while (*p != '\0')
     {
         char comp[kVfsNameMax + 1];
         u32 ci = 0;
         if (!VfsExtractPathComponent(&p, comp, &ci))
         {
-            ok = false;
-            break;
+            return false;
         }
         if (ci == 0)
         {
@@ -656,30 +636,14 @@ bool Fat32LookupFromNode(const void* root_node_ptr, const char* rel_path, u64 re
         }
         if ((ci == 2 && comp[0] == '.' && comp[1] == '.') || (cur.attributes & 0x10) == 0)
         {
-            ok = false;
-            break;
+            return false;
         }
-        const u32 n = fat32::Fat32ListDirByCluster(v, cur.first_cluster, entries, kListCap);
-        bool matched = false;
-        for (u32 i = 0; i < n; ++i)
+        fat32::DirEntry child{};
+        if (!fat32::Fat32FindInDirByCluster(v, cur.first_cluster, comp, &child))
         {
-            if (AsciiNameIEqual(entries[i].name, comp))
-            {
-                cur = entries[i];
-                matched = true;
-                break;
-            }
+            return false;
         }
-        if (!matched)
-        {
-            ok = false;
-            break;
-        }
-    }
-    mm::KFree(entries);
-    if (!ok)
-    {
-        return false;
+        cur = child;
     }
     *out = VfsNode{};
     out->backend = VfsBackend::Fat32;
@@ -1482,8 +1446,8 @@ bool Smb2Lookup(u32 block_handle, const char* subpath, void* out_node)
     {
         return false;
     }
-    const net::smb2::Smb2MountInfo* m = net::smb2::Smb2GetMount(block_handle);
-    if (m == nullptr)
+    bool smb2_ro = false;
+    if (!net::smb2::Smb2MountReadOnly(block_handle, &smb2_ro))
     {
         return false;
     }
@@ -1498,7 +1462,7 @@ bool Smb2Lookup(u32 block_handle, const char* subpath, void* out_node)
     out->smb2_mount_handle = block_handle;
     out->smb2_size_bytes = entry.size_bytes;
     out->smb2_is_dir = entry.is_dir;
-    out->smb2_read_only = m->read_only;
+    out->smb2_read_only = smb2_ro;
     SetBackendPathCanonical(out, subpath);
     if (out->backend_path[0] != '/')
     {
@@ -1524,8 +1488,8 @@ bool Smb2LookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel
     {
         return false;
     }
-    const net::smb2::Smb2MountInfo* m = net::smb2::Smb2GetMount(root->smb2_mount_handle);
-    if (m == nullptr)
+    bool smb2_ro = false;
+    if (!net::smb2::Smb2MountReadOnly(root->smb2_mount_handle, &smb2_ro))
     {
         return false;
     }
@@ -1545,7 +1509,7 @@ bool Smb2LookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel
     out->smb2_mount_handle = root->smb2_mount_handle;
     out->smb2_size_bytes = entry.size_bytes;
     out->smb2_is_dir = entry.is_dir;
-    out->smb2_read_only = root->smb2_read_only || m->read_only;
+    out->smb2_read_only = root->smb2_read_only || smb2_ro;
     StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
     return true;
 }

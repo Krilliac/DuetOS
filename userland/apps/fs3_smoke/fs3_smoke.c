@@ -7,18 +7,8 @@
  *   GetFileTitleW
  *   PathCanonicalizeW (shlwapi)
  */
-#include <windows.h>
+#include "smoke_common.h"
 #include <shlwapi.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
 
 static int StrEqW(const WCHAR* a, const WCHAR* b)
 {
@@ -34,27 +24,26 @@ static int StrEqW(const WCHAR* a, const WCHAR* b)
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[fs3_smoke] starting\r\n");
+    SmokeOut("[fs3_smoke] starting\r\n");
 
     /* GetCurrentDirectoryW. */
     {
         WCHAR buf[260] = {0};
         DWORD n = GetCurrentDirectoryW(260, buf);
-        Out("[fs3_smoke] GetCurrentDirectoryW = ");
-        Out(n > 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[fs3_smoke] GetCurrentDirectoryW = ");
+        SmokeExpect(n > 0, "PASS\r\n", "FAIL\r\n");
     }
 
     /* PathCanonicalizeW: collapse "..". */
     {
         WCHAR out_buf[260] = {0};
         BOOL ok = PathCanonicalizeW(out_buf, L"C:\\a\\..\\b");
-        Out("[fs3_smoke] PathCanonicalizeW   = ");
-        Out(ok && StrEqW(out_buf, L"C:\\b") ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[fs3_smoke] PathCanonicalizeW   = ");
+        SmokeExpect(ok && StrEqW(out_buf, L"C:\\b"), "PASS\r\n", "FAIL\r\n");
     }
 
     /* (GetFileTitleW lives in comdlg32 — skipped in v0) */
 
-    Out("[fs3_smoke] done\r\n");
-    Out("[ring3-fs3-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[fs3_smoke] done\r\n");
+    SmokeFinish("ring3-fs3-smoke");
 }

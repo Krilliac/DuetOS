@@ -20,7 +20,7 @@ with a learned, fixed-point, online-adapting neural policy — without
 disturbing the actuators, which the kernel still owns.
 
 Full design + the 4-slice plan:
-[`docs/superpowers/specs/2026-06-10-autonomic-neural-policy-design.md`](../../docs/superpowers/specs/2026-06-10-autonomic-neural-policy-design.md).
+`docs/superpowers/specs/2026-06-10-autonomic-neural-policy-design.md` (not retained in tree; this page is the design summary).
 
 ```
 env-monitor tick → SenseInputs() → PolicyDecide(state, in, now) → AutonomicApply → Enqueue(feedback)
@@ -111,11 +111,29 @@ kselfthink tick → feedback::Tick() → classify outcome → NeuralPolicyReward
 The learner's mutable state (`g_net.w2/b2`, the decision-context ring, the
 breakers) is touched by **two** task-context kthreads: `env-monitor` runs the
 decide (writes the ctx ring, reads weights) and `kselfthink` runs the delayed
-reward (writes weights, reads the ctx ring). **No lock** — matching the
-lock-free best-effort contract of the feedback ring it is driven by. On
-x86_64 every shared field is naturally aligned ≤8 bytes, so reads/writes are
-word-atomic; the only cross-task hazard is a transiently stale weight for one
-decision, which the decay regularizer + repeated rewards absorb by design.
+reward (writes weights, reads the ctx ring); the shell's `autonomic weights
+reset` and snapshot views touch them too. **No lock**, matching the
+lock-free best-effort contract of the feedback ring it is driven by, but no
+plain shared accesses either (triage S17, fixed 2026-12-19):
+
+- Every field written after boot (`w2`/`b2`, the breaker counters, the ring
+  head) is read and written with word-sized relaxed atomics (`__atomic`
+  builtins; `std::atomic_ref` in MSVC host builds). `w1`/`b1` never change
+  after `constinit`, so the reset and snapshot copy only `w2`/`b2`.
+- Each decision-context slot is a single-writer seqlock. `env-monitor`
+  marks the slot's sequence odd, fills `tick` and `hidden[]`, then
+  release-stores the next even value. The reward copies the slot and keeps
+  the copy only if the sequence was even and unchanged across the copy.
+  The old code set `used = true` before filling `hidden[]`, and a recycled
+  slot already had `used` set, so a reward could pair a new tick with the
+  previous decision's activations. A slot recycled mid-copy is treated as
+  aged out.
+
+The only cross-task hazard left is a transiently stale weight for one
+decision (and one reward overwriting a concurrent reset), which the decay
+regularizer + repeated rewards absorb by design. Host coverage:
+`tests/host/test_neural_policy_concurrency.cpp` (four threads; the TSan
+lane reported races on `g_ctx`/`g_net` before the fix).
 
 ## Policy modes
 

@@ -1165,8 +1165,6 @@ inline constexpr MitigationParseStats ParseMitigationPolicyTable(const char* tex
 
 inline constexpr u32 kExploitGuardSha256Bytes = 32u;
 inline constexpr u32 kExploitGuardMaxPolicies = 64u;
-inline constexpr u32 kExploitGuardMaxCfgBitmapBytes = 512u; // 4096 targets @ 16B granularity
-inline constexpr u32 kExploitGuardMaxCfgGranularityShift = 12u;
 
 enum ExploitGuardViolation : u32
 {
@@ -1217,6 +1215,17 @@ struct ExploitGuardPolicy
     [[nodiscard]] static constexpr ExploitGuardPolicy Permissive() noexcept
     {
         ExploitGuardPolicy p{};
+        p.fail_closed = true;
+        return p;
+    }
+
+    /// The default for a kernel-embedded ("system") host image with no explicit rule: the
+    /// stack-pivot leg only. A default CFG rule would refuse every embedded image that has no
+    /// GuardCF metadata (MissingMetadata fails closed), so CFG stays opt-in per image.
+    [[nodiscard]] static constexpr ExploitGuardPolicy SystemImageDefault() noexcept
+    {
+        ExploitGuardPolicy p{};
+        p.stack_pivot_enforce = true;
         p.fail_closed = true;
         return p;
     }
@@ -1323,99 +1332,230 @@ namespace detail
     return true;
 }
 
-/// Bounded CFG (Control Flow Guard) indirect-call target bitmap for one image.
-struct CfgTargetBitmap
+/// Upper bound on GuardCF function-table entries the kernel will carry per
+/// process (4 bytes each once extracted; 1 Mi targets = 4 MiB).
+inline constexpr u32 kExploitGuardMaxCfgTargets = 1u << 20;
+
+/// Valid indirect-call targets of one image: the PE GuardCFFunctionTable RVAs,
+/// sorted strictly ascending. Replaces the old fixed 4096-slot bitmap, which
+/// could not describe a real image. Borrows `rvas` (owned by the caller, e.g.
+/// Process::eg_cfg_rvas); the table never writes to it.
+struct CfgTargetTable
 {
     u64 image_base = 0ULL;
     u64 image_size = 0ULL;
-    u32 granularity_shift = 4u; // 16-byte default slot granularity
-    u32 bit_count = 0u;
+    const u32* rvas = nullptr;
+    u32 count = 0u;
     bool initialized = false;
-    u8 bits[kExploitGuardMaxCfgBitmapBytes] = {};
 
-    constexpr void Reset() noexcept
+    /// Binds the table. Rejects a zero base/size, an image over 4 GiB or one
+    /// that wraps the address space, a null table with a non-zero count, a count
+    /// over kExploitGuardMaxCfgTargets, and a table that is not strictly
+    /// ascending or has an RVA at or past `size`. O(count).
+    constexpr bool Init(u64 base, u64 size, const u32* sorted_rvas, u32 n) noexcept
     {
         image_base = 0ULL;
         image_size = 0ULL;
-        granularity_shift = 4u;
-        bit_count = 0u;
+        rvas = nullptr;
+        count = 0u;
         initialized = false;
-        for (u32 i = 0u; i < kExploitGuardMaxCfgBitmapBytes; ++i)
-            bits[i] = 0u;
-    }
-
-    constexpr bool Init(u64 base, u64 size, u32 gran_shift = 4u) noexcept
-    {
-        Reset();
-        if (base == 0ULL || size == 0ULL || gran_shift > kExploitGuardMaxCfgGranularityShift)
+        if (base == 0ULL || size == 0ULL || size > 0xFFFFFFFFULL || base > (~0ULL - size))
             return false;
-        if (base > (~0ULL - size))
+        if ((sorted_rvas == nullptr && n != 0u) || n > kExploitGuardMaxCfgTargets)
             return false;
-
-        const u64 gran = 1ULL << gran_shift;
-        const u64 max_bits = static_cast<u64>(kExploitGuardMaxCfgBitmapBytes) * 8ULL;
-        const u64 slots = (size - 1ULL) / gran + 1ULL;
-        if (slots == 0ULL || slots > max_bits)
-            return false;
-
+        for (u32 i = 0u; i < n; ++i)
+        {
+            if (static_cast<u64>(sorted_rvas[i]) >= size)
+                return false;
+            if (i != 0u && sorted_rvas[i] <= sorted_rvas[i - 1u])
+                return false;
+        }
         image_base = base;
         image_size = size;
-        granularity_shift = gran_shift;
-        bit_count = static_cast<u32>(slots);
+        rvas = sorted_rvas;
+        count = n;
         initialized = true;
         return true;
     }
 
-    constexpr bool MarkValidTarget(u64 target_va) noexcept
+    /// True when `va` lies inside the image this table describes.
+    [[nodiscard]] constexpr bool Covers(u64 va) const noexcept
     {
-        if (!initialized || target_va < image_base)
-            return false;
-        const u64 rel = target_va - image_base;
-        if (rel >= image_size)
-            return false;
-        const u64 align_mask = (1ULL << granularity_shift) - 1ULL;
-        if ((rel & align_mask) != 0ULL)
-            return false;
-        const u32 slot = static_cast<u32>(rel >> granularity_shift);
-        if (slot >= bit_count)
-            return false;
-        bits[slot >> 3u] = static_cast<u8>(bits[slot >> 3u] | static_cast<u8>(1u << (slot & 7u)));
-        return true;
+        return initialized && va >= image_base && (va - image_base) < image_size;
     }
 
-    constexpr bool ClearValidTarget(u64 target_va) noexcept
+    /// True when `va` is the start of a listed target. Binary search.
+    [[nodiscard]] constexpr bool IsValidTarget(u64 va) const noexcept
     {
-        if (!initialized || target_va < image_base)
+        if (!Covers(va))
             return false;
-        const u64 rel = target_va - image_base;
-        if (rel >= image_size)
-            return false;
-        const u64 align_mask = (1ULL << granularity_shift) - 1ULL;
-        if ((rel & align_mask) != 0ULL)
-            return false;
-        const u32 slot = static_cast<u32>(rel >> granularity_shift);
-        if (slot >= bit_count)
-            return false;
-        bits[slot >> 3u] = static_cast<u8>(bits[slot >> 3u] & static_cast<u8>(~(1u << (slot & 7u))));
-        return true;
-    }
-
-    [[nodiscard]] constexpr bool IsValidTarget(u64 target_va) const noexcept
-    {
-        if (!initialized || target_va < image_base)
-            return false;
-        const u64 rel = target_va - image_base;
-        if (rel >= image_size)
-            return false;
-        const u64 align_mask = (1ULL << granularity_shift) - 1ULL;
-        if ((rel & align_mask) != 0ULL)
-            return false;
-        const u32 slot = static_cast<u32>(rel >> granularity_shift);
-        if (slot >= bit_count)
-            return false;
-        return (bits[slot >> 3u] & static_cast<u8>(1u << (slot & 7u))) != 0u;
+        const u32 rva = static_cast<u32>(va - image_base);
+        u32 lo = 0u;
+        u32 hi = count;
+        while (lo < hi)
+        {
+            const u32 mid = lo + (hi - lo) / 2u;
+            if (rvas[mid] == rva)
+                return true;
+            if (rvas[mid] < rva)
+                lo = mid + 1u;
+            else
+                hi = mid;
+        }
+        return false;
     }
 };
+
+/// Where a PE's GuardCFFunctionTable sits in the file.
+struct PeCfgTableInfo
+{
+    bool present = false;
+    u64 table_file_off = 0ULL; // file offset of the first entry
+    u32 count = 0u;            // entries (GuardCFFunctionCount)
+    u32 stride = 4u;           // bytes per entry: 4 + extra metadata bytes from GuardFlags
+};
+
+inline constexpr u32 kPeDataDirLoadConfig = 10u;
+
+/// Locate the GuardCFFunctionTable of a PE read through `rd(off, dst, len)`
+/// (returns false on a failed read) over a file of `total` bytes. `present` is
+/// false unless the load-config directory is large enough to hold the guard
+/// fields, the table VA maps into the file, and `count` entries of `stride`
+/// bytes fit in it. Every offset is bounded by `total` before `rd` is called;
+/// no allocation. The reader form lets a streamed image (only a header prefix
+/// in memory) be inspected without holding the whole file.
+template <typename Reader> [[nodiscard]] PeCfgTableInfo ExtractPeCfgTableInfoWith(Reader&& rd, u64 total) noexcept
+{
+    PeCfgTableInfo out{};
+    // Little-endian read of `n` (2, 4 or 8) bytes at `off`.
+    auto rdn = [&](u64 off, u32 n, u64* v) -> bool
+    {
+        u8 b[8] = {};
+        if (!detail::RangeInBounds(off, n, total) || !rd(off, b, static_cast<u64>(n)))
+            return false;
+        u64 x = 0ULL;
+        for (u32 i = 0u; i < n; ++i)
+            x |= static_cast<u64>(b[i]) << (8u * i);
+        *v = x;
+        return true;
+    };
+    u64 t = 0ULL;
+    if (!rdn(0ULL, 2u, &t) || t != kPeDosMagic || !rdn(0x3CULL, 4u, &t) || t < 4ULL)
+        return out;
+    const u64 nt_off = t;
+    if (!rdn(nt_off, 4u, &t) || t != kPeNtSignature)
+        return out;
+    const u64 coff_off = nt_off + 4ULL;
+    u64 num_sections = 0ULL;
+    u64 size_of_opt = 0ULL;
+    if (!rdn(coff_off + 2ULL, 2u, &num_sections) || !rdn(coff_off + 16ULL, 2u, &size_of_opt))
+        return out;
+    const u64 opt_off = coff_off + 20ULL;
+    u64 magic = 0ULL;
+    if (!detail::RangeInBounds(opt_off, size_of_opt, total) || !rdn(opt_off, 2u, &magic))
+        return out;
+    if (magic != kPeOptHdr32Magic && magic != kPeOptHdr64Magic)
+        return out;
+    const bool pe32_plus = (magic == kPeOptHdr64Magic);
+    const u32 num_dirs_off = pe32_plus ? 108u : 92u;
+    const u32 dirs_base_off = pe32_plus ? 112u : 96u;
+    if (size_of_opt < dirs_base_off)
+        return out;
+
+    u64 size_of_headers = 0ULL;
+    u64 image_base = 0ULL;
+    if (!rdn(opt_off + 60ULL, 4u, &size_of_headers) ||
+        !rdn(opt_off + (pe32_plus ? 24ULL : 28ULL), pe32_plus ? 8u : 4u, &image_base))
+        return out;
+    u64 num_rva_and_sizes = 0ULL;
+    if (!rdn(opt_off + num_dirs_off, 4u, &num_rva_and_sizes))
+        return out;
+    const u64 avail_dirs = (size_of_opt - dirs_base_off) / 8ULL;
+    if (num_rva_and_sizes > avail_dirs || num_rva_and_sizes <= kPeDataDirLoadConfig)
+        return out;
+    const u64 lc_dir = opt_off + dirs_base_off + static_cast<u64>(kPeDataDirLoadConfig) * 8ULL;
+    u64 lc_rva = 0ULL;
+    u64 lc_dir_size = 0ULL;
+    if (!rdn(lc_dir, 4u, &lc_rva) || !rdn(lc_dir + 4ULL, 4u, &lc_dir_size) || lc_rva == 0ULL)
+        return out;
+
+    // Section spans for RVA -> file offset.
+    detail::PeSectionSpan sections[kPeMaxSectionsWalked]{};
+    u32 walked = 0u;
+    const u64 sec_table_off = opt_off + size_of_opt;
+    const u32 max_sec = (num_sections < kPeMaxSectionsWalked) ? static_cast<u32>(num_sections) : kPeMaxSectionsWalked;
+    for (u32 i = 0u; i < max_sec; ++i)
+    {
+        const u64 sec_off = sec_table_off + static_cast<u64>(i) * 40ULL;
+        u64 v_size = 0ULL;
+        u64 v_addr = 0ULL;
+        u64 raw_size = 0ULL;
+        u64 raw_ptr = 0ULL;
+        if (!rdn(sec_off + 8ULL, 4u, &v_size) || !rdn(sec_off + 12ULL, 4u, &v_addr) ||
+            !rdn(sec_off + 16ULL, 4u, &raw_size) || !rdn(sec_off + 20ULL, 4u, &raw_ptr))
+            break;
+        sections[walked].virtual_address = static_cast<u32>(v_addr);
+        sections[walked].virtual_size = static_cast<u32>(v_size);
+        sections[walked].raw_ptr = static_cast<u32>(raw_ptr);
+        sections[walked].raw_size = static_cast<u32>(raw_size);
+        ++walked;
+    }
+    const u32 headers = static_cast<u32>(size_of_headers);
+
+    // IMAGE_LOAD_CONFIG_DIRECTORY: Size must cover GuardFlags, in the directory
+    // entry as well as in the structure's own Size field.
+    const u32 off_table = pe32_plus ? 0x80u : 0x50u;
+    const u32 off_count = pe32_plus ? 0x88u : 0x54u;
+    const u32 off_flags = pe32_plus ? 0x90u : 0x58u;
+    u64 lc_off = 0ULL;
+    u64 lc_size = 0ULL;
+    if (!detail::PeRvaToFileOffset(static_cast<u32>(lc_rva), off_flags + 4u, headers, sections, walked, total,
+                                   &lc_off) ||
+        !rdn(lc_off, 4u, &lc_size))
+        return out;
+    if (lc_size < off_flags + 4u || lc_dir_size < off_flags + 4u)
+        return out;
+    u64 table_va = 0ULL;
+    u64 count64 = 0ULL;
+    u64 flags = 0ULL;
+    if (!rdn(lc_off + off_table, pe32_plus ? 8u : 4u, &table_va) ||
+        !rdn(lc_off + off_count, pe32_plus ? 8u : 4u, &count64) || !rdn(lc_off + off_flags, 4u, &flags))
+        return out;
+    if (table_va == 0ULL || count64 == 0ULL || count64 > kExploitGuardMaxCfgTargets || table_va < image_base)
+        return out;
+    const u64 table_rva = table_va - image_base;
+    if (table_rva > 0xFFFFFFFFULL)
+        return out;
+    const u32 stride = 4u + (static_cast<u32>(flags >> 28u) & 0xFu);
+    const u32 count = static_cast<u32>(count64);
+    u64 table_off = 0ULL;
+    if (!detail::PeRvaToFileOffset(static_cast<u32>(table_rva), count * stride, headers, sections, walked, total,
+                                   &table_off))
+        return out;
+    out.present = true;
+    out.table_file_off = table_off;
+    out.count = count;
+    out.stride = stride;
+    return out;
+}
+
+/// Whole-buffer form of `ExtractPeCfgTableInfoWith` (`bytes` holds the file).
+[[nodiscard]] inline PeCfgTableInfo ExtractPeCfgTableInfo(const u8* bytes, u64 size) noexcept
+{
+    if (bytes == nullptr)
+        return PeCfgTableInfo{};
+    return ExtractPeCfgTableInfoWith(
+        [bytes, size](u64 off, void* dst, u64 len) -> bool
+        {
+            if (!detail::RangeInBounds(off, len, size))
+                return false;
+            auto* d = static_cast<u8*>(dst);
+            for (u64 i = 0ULL; i < len; ++i)
+                d[i] = bytes[off + i];
+            return true;
+        },
+        size);
+}
 
 /// Active thread stack window for stack-pivot detection.
 struct ThreadStackBounds
@@ -1484,6 +1624,30 @@ struct ExploitGuardImageQuery
     bool is_signed = false;
     bool requests_wx_or_dynamic_code = false;
     bool static_mitigations_ok = true;
+    // The image enforces CFG by rule but carries no GuardCFFunctionTable, so no
+    // indirect-call target can be validated. Set by the loader, never guessed.
+    bool cfg_metadata_missing = false;
+};
+
+/// The identity of the host (main) image a load-time check is keyed on: its
+/// basename (name rules) and/or the SHA-256 of the whole image file (digest
+/// rules, which outrank a name and survive rename or copy). Either may be
+/// null; both are borrowed.
+/// Whether the host image carries a GuardCFFunctionTable, when the loader
+/// looked (only done while the resolved policy enforces CFG). `Unknown` never
+/// flags a load.
+enum class CfgMetadata : u8
+{
+    Unknown,
+    Present,
+    Absent,
+};
+
+struct ExploitGuardHostId
+{
+    const char* name = nullptr;
+    const u8* sha256 = nullptr;
+    CfgMetadata cfg = CfgMetadata::Unknown;
 };
 
 struct ExploitGuardPolicyEntry
@@ -1523,6 +1687,79 @@ struct ExploitGuardTable
     [[nodiscard]] constexpr ExploitGuardPolicy DefaultPolicy() const noexcept { return default_policy; }
 
     [[nodiscard]] constexpr u32 Count() const noexcept { return count; }
+
+    /// True when any active rule is keyed by SHA-256. A load-time check must
+    /// then know the host digest, or it cannot tell whether that rule applies.
+    [[nodiscard]] bool AnyHashKeyed() const noexcept
+    {
+        for (u32 i = 0u; i < count; ++i)
+        {
+            if (entries[i].active && entries[i].has_sha256)
+                return true;
+        }
+        return false;
+    }
+
+    /// True when an active rule is keyed by exactly this digest.
+    [[nodiscard]] bool HasSha256Rule(const u8* image_sha256) const noexcept
+    {
+        if (image_sha256 == nullptr)
+            return false;
+        for (u32 i = 0u; i < count; ++i)
+        {
+            if (entries[i].active && entries[i].has_sha256 && detail::Sha256EqualCt(entries[i].sha256, image_sha256))
+                return true;
+        }
+        return false;
+    }
+
+    /// True when an active rule names this image: by digest, or by normalized basename.
+    /// False means `ResolvePolicy` falls back to `default_policy`.
+    [[nodiscard]] bool HasExplicitRule(const char* image_name, const u8* image_sha256) const noexcept
+    {
+        if (HasSha256Rule(image_sha256))
+            return true;
+        char norm[kMaxImagePolicyNameLen] = {};
+        if (image_name == nullptr || !NormalizeImageBasename(image_name, norm))
+            return false;
+        for (u32 i = 0u; i < count; ++i)
+        {
+            if (entries[i].active && entries[i].normalized_basename[0] != '\0' &&
+                detail::StrEqCi(entries[i].normalized_basename, norm))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Syscall-entry stack-pivot verdict for a kernel-embedded ("system") image that has no
+    /// explicit rule (owner decision 10: stack-pivot enforcement is on by default for system
+    /// images). Same bounds rule as `StackPivotPrecheckFor` with an enforcing policy, no shadow
+    /// leg, no counters (it reads no table state): RSP must lie in [stack_limit + guard_size,
+    /// stack_base); unusable bounds fail closed.
+    [[nodiscard]] static constexpr ExploitGuardQueryResult SystemImageStackPivotCheck(
+        u64 current_rsp, const ThreadStackBounds& bounds) noexcept
+    {
+        ExploitGuardQueryResult res{};
+        res.applied_policy = ExploitGuardPolicy::SystemImageDefault();
+        const bool valid_bounds = (bounds.stack_limit != 0ULL) && (bounds.stack_limit < bounds.stack_base) &&
+                                  (bounds.guard_size < (bounds.stack_base - bounds.stack_limit));
+        if (!valid_bounds)
+        {
+            res.violation_mask = kEgViolationStackPivot | kEgViolationMissingMetadata;
+        }
+        else
+        {
+            const u64 safe_low = bounds.stack_limit + bounds.guard_size;
+            const bool in_bounds = (current_rsp >= safe_low) && (current_rsp < bounds.stack_base);
+            const bool aligned_ok = !bounds.require_16b_alignment || ((current_rsp & 0xFULL) == 0ULL);
+            if (!in_bounds || !aligned_ok)
+                res.violation_mask = kEgViolationStackPivot;
+        }
+        res.allowed = (res.violation_mask == kEgViolationNone);
+        return res;
+    }
 
     [[nodiscard]] constexpr ExploitGuardAuditCounters AuditCounters() const noexcept { return counters; }
 
@@ -1695,6 +1932,11 @@ struct ExploitGuardTable
         {
             mask |= kEgViolationBaseMitigation;
         }
+        if (policy.cfg_bitmap_enforce && query.cfg_metadata_missing)
+        {
+            mask |= kEgViolationCfgInvalidTarget | kEgViolationMissingMetadata;
+            ++counters.cfg_blocks;
+        }
 
         res.violation_mask = mask;
         res.allowed = (mask == kEgViolationNone);
@@ -1705,9 +1947,9 @@ struct ExploitGuardTable
         return res;
     }
 
-    /// Fail-closed CFG indirect-call target validation against `bitmap`.
+    /// Fail-closed CFG indirect-call target validation against `table`.
     [[nodiscard]] ExploitGuardQueryResult ValidateIndirectCallTarget(const char* image_name, const u8* image_sha256,
-                                                                     const CfgTargetBitmap* bitmap,
+                                                                     const CfgTargetTable* table,
                                                                      u64 target_va) noexcept
     {
         ++counters.cfg_checks;
@@ -1721,7 +1963,7 @@ struct ExploitGuardTable
             return res;
         }
 
-        if (bitmap == nullptr || !bitmap->initialized)
+        if (table == nullptr || !table->initialized)
         {
             if (policy.fail_closed)
             {
@@ -1734,7 +1976,7 @@ struct ExploitGuardTable
             return res;
         }
 
-        if (!bitmap->IsValidTarget(target_va))
+        if (!table->IsValidTarget(target_va))
         {
             res.violation_mask = kEgViolationCfgInvalidTarget;
             res.allowed = false;
@@ -1753,7 +1995,8 @@ struct ExploitGuardTable
     /// releasing it (the hook is foreign code and may be slow or re-enter).
     [[nodiscard]] StackPivotPrecheck StackPivotPrecheckFor(const char* image_name, const u8* image_sha256,
                                                            u64 current_rsp, const ThreadStackBounds& bounds,
-                                                           const ShadowStackCheckState* shadow_state) noexcept
+                                                           const ShadowStackCheckState* shadow_state,
+                                                           bool check_shadow = true) noexcept
     {
         ++counters.stack_pivot_checks;
         const ExploitGuardPolicy policy = ResolvePolicy(image_name, image_sha256);
@@ -1787,7 +2030,9 @@ struct ExploitGuardTable
             }
         }
 
-        if (policy.rop_shadow_stack_enforce)
+        // `check_shadow` is false for the syscall-entry check, which has no CET / shadow
+        // stack source: with it, a Strict rule (fail_closed) would deny every syscall.
+        if (check_shadow && policy.rop_shadow_stack_enforce)
         {
             ++counters.rop_shadow_checks;
             if (shadow_state == nullptr)
@@ -1873,10 +2118,10 @@ struct ExploitGuardTable
 [[nodiscard]] inline ExploitGuardQueryResult GuardValidateIndirectCallTarget(ExploitGuardTable& table,
                                                                              const char* image_name,
                                                                              const u8* image_sha256,
-                                                                             const CfgTargetBitmap* bitmap,
+                                                                             const CfgTargetTable* cfg,
                                                                              u64 target_va) noexcept
 {
-    return table.ValidateIndirectCallTarget(image_name, image_sha256, bitmap, target_va);
+    return table.ValidateIndirectCallTarget(image_name, image_sha256, cfg, target_va);
 }
 
 [[nodiscard]] inline ExploitGuardQueryResult GuardCheckStackPivot(

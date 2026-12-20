@@ -14,7 +14,7 @@ description: >-
 
 Runbook for the three GitHub Actions workflows in `.github/workflows/`, the polling ritual after
 every push, and the rolling release channels. Facts verified against the workflow YAML at commit
-`8a55872c` (2026-08-13).
+`f2cd14315` (committed 2026-12-15; verified 2026-12-19).
 
 **Definitions.** "Gates" = the job fails the workflow run when it fails (no `continue-on-error`).
 "Advisory" = the job has `continue-on-error: true`; it can be red without blocking, but per
@@ -26,7 +26,7 @@ CLAUDE.md "Fix Anything You Surface" a red advisory signal is still a fix target
 
 | File | `name:` | Triggers |
 |---|---|---|
-| `build.yml` | `build` | push to `main` + `claude/**` (with `paths-ignore`), PRs to `main` |
+| `build.yml` | `build` | push: `main`, `claude/**`, `codex/**` (`paths-ignore` `**/*.md`, `docs/**`, `wiki/**`); pull_request: `main` (no `paths-ignore`) |
 | `release.yml` | `release-channels` | push to `main`, tags `v*`, `workflow_dispatch` |
 | `lifetime-downloads.yml` | `lifetime-downloads` | cron `*/30 * * * *`, `workflow_dispatch`, `workflow_call` |
 
@@ -44,22 +44,33 @@ Three trip-wires baked into the triggers:
 ## build.yml — jobs table
 
 All jobs run on `ubuntu-24.04`. Artifacts retained 7 days. Every "Local
-repro" command is a Linux command: on this Windows dev host, run
-kernel-build/smoke/fuzz repros **inside WSL in a WSL-native scratch tree**
-(never on `/mnt/c`) — setup and rationale in `duetos-build-and-env`.
+repro" command is a Linux command: run kernel-build/smoke/fuzz repros on a Linux
+build host (Ubuntu 24.04 baseline, `tools/dev/doctor.sh --live`) - setup in
+`duetos-build-and-env`.
 
 | Job id | Display name | Gates? | Artifact | Local repro |
 |---|---|---|---|---|
 | `check-format` | `clang-format` | yes | — | `find kernel userland \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' \) \| xargs clang-format-18 --dry-run --Werror` |
 | `check-rust` | `cargo fmt + clippy` | yes | — | `cargo fmt --check --all` then `cargo clippy --workspace --release --locked -- -D warnings` (toolchain auto-pinned by `/rust-toolchain.toml`) |
 | `build-debug` | `build debug` | yes | `duetos-kernel-debug` (ISO + ELF) | `cmake --preset x86_64-debug && cmake --build build/x86_64-debug --parallel $(nproc)` |
+| `build-debug-publish` | `build debug (publish, runners off)` | main-push only | `duetos-kernel-debug-publish` (the ISO + ELF `publish-rolling` ships as `latest-debug`) | `cmake --preset x86_64-debug -DDUETOS_BOOT_RUNNERS=OFF && cmake --build build/x86_64-debug --parallel $(nproc)` |
 | `build-release` | `build release` | yes | `duetos-kernel-release` | same, preset `x86_64-release` |
 | `fuzz` | `fuzz-all` | yes | `fuzz-crashes` (on failure) | `FUZZ_SECONDS=90 tools/test/fuzz-all.sh` (45-min job budget) |
+| `build-aarch64` | `aarch64 build + QEMU virt smoke` | yes | `aarch64-smoke-logs` (always) | `DUETOS_PRESET=aarch64-debug tools/test/qemu-aarch64-smoke.sh` |
 | `build-flavor-matrix` | `build+smoke flavor (<preset>)` | yes | `duetos-kernel-<preset>`; `flavor-smoke-log-<preset>` on failure | `cmake --preset <preset>` + build, then `DUETOS_PRESET=<preset> DUETOS_TIMEOUT=480 tools/test/profile-boot-smoke.sh bringup build/<preset>` |
-| `qemu-smoke` | `qemu smoke (<profile>)` | yes | `qemu-serial-log-<profile>` on failure | `DUETOS_TIMEOUT=480 tools/test/profile-boot-smoke.sh <profile> build/x86_64-debug` |
-| `diff-boot-smoke` | `diff-boot-smoke (bringup)` | ADVISORY | `diff-boot-smoke-logs` (always) | `DUETOS_TIMEOUT=480 tools/test/diff-boot-smoke.sh bringup build/x86_64-debug` |
+| `qemu-smoke` | `qemu smoke (<profile>, <cpus> vCPU)` | yes | `qemu-serial-log-<profile>` on failure | `DUETOS_TIMEOUT=480 tools/test/profile-boot-smoke.sh <profile> build/x86_64-debug` |
+| `qemu-smoke-domain-fault` | `qemu smoke (domain-fault, 4 vCPU)` | yes | — | `cmake --preset x86_64-debug -B build/x86_64-debug-inject -DDUETOS_INJECT_DOMAIN_FAULT=ON` + build, then `DUETOS_BUILD_DIR=$PWD/build/x86_64-debug-inject DUETOS_EXPECTED_CPUS=4 DUETOS_TIMEOUT=480 tools/test/profile-boot-smoke.sh domain-fault build/x86_64-debug-inject` (the inject flag is OFF in every preset) |
+| `autologin-release-gate` | `autologin refused on release kernel` | yes (not in `publish-rolling`) | — | `DUETOS_TIMEOUT=120 bash tools/test/autologin-release-gate-smoke.sh build/x86_64-release` (`needs: build-release`; boots the SHIPPED non-lab kernel with `autologin=1` and requires `autologin=1 refused` plus the login gate up) |
+| `gfx-clean-smoke` | `gfx clean-frame smoke` | yes (not in `publish-rolling`) | `gfx-clean-serial-log` (on failure) | `DUETOS_PRESET=x86_64-debug DUETOS_BOOT_TIMEOUT=480 tools/test/gfx-frames-clean-smoke.sh` (`needs: build-debug`; debug kernel because the smoke needs autologin=1) |
+| `diff-boot-smoke` | `diff-boot-smoke (bringup)` | yes (rows A-C; Bochs row D is advisory) | `diff-boot-smoke-logs` (always) | `DUETOS_TIMEOUT=480 tools/test/diff-boot-smoke.sh bringup build/x86_64-debug` |
 | `clang-tidy` | `clang-tidy (advisory)` | ADVISORY | — | `clang-tidy -p build/x86_64-debug <file.cpp>` (needs `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON` at configure) |
 | `host-tests` | `host tests` | yes | — | `cmake -S tests/host -B build/host-tests -G Ninja -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18` then build + `ctest --test-dir build/host-tests --output-on-failure --parallel $(nproc)` |
+| `ci-guards` | `ci guards` | yes | — | `python3 tools/test/test-ci-guard-wiring-contract.py`, `test-cargo-host-test-failclosed.py`, `check-smoke-line-atomicity.py --self-test` and `--gate --max-verdict <pin>`, `check-native-syscall-idl.py` (needs `python3-yaml`) |
+| `rust-host-tests` | `rust host tests` | yes | — | `tools/dev/cargo-host-test.sh --check-list` then `tools/dev/cargo-host-test.sh` (toolchain from `rust-toolchain.toml`) |
+| `pkg-host-tests` | `duet-pkg host tests` | yes | — | `cmake -S tools/pkg -B build/duet-pkg -G Ninja -DCMAKE_CXX_COMPILER=g++ && cmake --build build/duet-pkg && ctest --test-dir build/duet-pkg` (no skips allowed) |
+| `msvc-configure` | `msvc configure (tests/host)` | yes | — | `pwsh tools/build/ci-msvc-configure.ps1` on Windows with Visual Studio 2022 (configure only: cl + Ninja; fails on a configure error, any CMake warning, a non-cl compiler or fewer than `-MinTests` registered tests) |
+| `tool-smokes` | `tool smoke (<smoke>)` | no (not in `publish-rolling`) | `tool-smoke-logs-<n>` | `DUETOS_SMOKE_STRICT=1 tools/test/<smoke>-smoke.sh` against `build/x86_64-debug` (`needs: build-debug`; QEMU/OVMF/GRUB-EFI/parted/mtools/musl) |
+| `installer-uefi-smoke` | `installer UEFI boot smoke` | no (not in `publish-rolling`) | `installer-uefi-smoke-logs` | configure with `-DDUETOS_INSTALLER_KERNEL_EMBED=ON`, build `duetos-kernel`, then `tools/test/installer-uefi-boot-smoke.sh` |
 | `pre-publish-lifetime-snapshot` | `snapshot lifetime downloads` | main-push only | — | (calls `lifetime-downloads.yml`) |
 | `publish-rolling` | `publish rolling channels` | main-push only | GitHub Releases `latest-debug` / `latest-release` | — |
 
@@ -67,13 +78,14 @@ Flavor-matrix presets: `x86_64-release-asserts`, `x86_64-release-audit`, `x86_64
 `x86_64-debug-fast` (`fail-fast: false` — one red flavor does not cancel the others).
 
 qemu-smoke profiles (`fail-fast: false`, `needs: build-debug`): `bringup`, `ring3`, `pe-hello`,
-`pe-winapi`, `pe-threads`, `pe-winkill`, `linux`. The smoke script's exit contract is
+`pe-winapi`, `pe-threads`, `pe-winkill`, `linux`, `browser`, `cancellation-smp` at 4 vCPU; plus
+`bringup` and `cancellation-smp` at 2 vCPU. The smoke script's exit contract is
 `0 = pass, 1 = regression (incl. crash), 2 = env skip` — CI converts skip to a warning-pass.
 Smokes are **single-attempt by design**: the retry-on-flake tier was deliberately removed so a
 "passes on retry" run cannot hide a real boot-path crash. On PRs, each profile maintains a
 sticky PR comment with the last 40 serial-log lines on failure.
 
-Local repro mechanics for the smoke profiles (QEMU setup, WSL invocation, serial-log reading)
+Local repro mechanics for the smoke profiles (QEMU setup, serial-log reading)
 live in the sibling skill `duetos-boot-smoke-and-qemu`; hosted-test and fuzz mechanics live in
 `duetos-testing-and-validation`. This skill only maps CI job → repro entrypoint.
 
@@ -88,9 +100,11 @@ behaves differently from your local run.
 ### What actually gates the rolling publish
 
 `publish-rolling` runs only on push to `main` and `needs: [check-format, check-rust,
-build-debug, build-release, qemu-smoke, host-tests, pre-publish-lifetime-snapshot]`.
-Note what is NOT in that list: `fuzz` and `build-flavor-matrix` fail the workflow run but do
-not block the rolling publish chain, and the advisory jobs never block anything.
+build-debug, build-debug-publish, build-release, build-aarch64, build-flavor-matrix, fuzz, qemu-smoke, host-tests,
+ci-guards, rust-host-tests, msvc-configure, pkg-host-tests,
+pre-publish-lifetime-snapshot]`.
+Note what is NOT in that list: `gfx-clean-smoke` (not gated until it has green main runs), and
+the advisory jobs never block anything.
 
 ## The polling ritual (after every PR / push)
 
@@ -115,7 +129,7 @@ credentials, or a PAT file — the job-log endpoint needs auth even on public re
 ## CI red — first moves
 
 1. **Identify the job, not just the workflow.** Job display names above map 1:1 to check names
-   in the PR UI. `qemu smoke (pe-threads)` red and `qemu smoke (bringup)` green localises the
+   in the PR UI. `qemu smoke (pe-threads, 4 vCPU)` red and `qemu smoke (bringup, 4 vCPU)` green localises the
    failure to the pe-threads scenario, not the boot path.
 2. **A symptom cluster gets ONE investigation.** Several smoke profiles red at once usually
    share a root (a boot-path change, a hung subsystem upstream of all of them). Trace one to
@@ -133,17 +147,18 @@ credentials, or a PAT file — the job-log endpoint needs auth even on public re
    the ctest summary line, not just the job color.
 5. **Cancelled ≠ failed.** `cancel-in-progress: true` kills superseded runs; only investigate
    runs for the head commit.
-6. **Advisory jobs red?** `diff-boot-smoke` and `clang-tidy` cannot block, but their output is
-   still a fix target. `diff-boot-smoke` exit meanings: 0 converged, 1 a row failed,
-   2 rows passed but sentinel streams diverged (config-dependent behaviour — also a
-   regression), 3 env skip. Its per-row logs are always uploaded as `diff-boot-smoke-logs`.
+6. **diff-boot-smoke red?** It blocks (QEMU rows A-C; the Bochs row D is advisory and never
+   changes the exit code). Exit meanings: 0 converged, 1 a QEMU row failed, 2 rows passed but
+   sentinel streams diverged (config-dependent behaviour — also a regression; a new
+   config-dependent VALUE belongs in `filter_canonical`, a new/missing sentinel is a bug),
+   3 env skip (a failure in CI). Per-row logs are always uploaded as `diff-boot-smoke-logs`.
+   `clang-tidy` stays advisory.
 7. **Reproduce locally before pushing a guess.** Every gate has a one-command repro (table
    above). Pushing "maybe this fixes it" burns a full CI cycle (~30 min for the smoke matrix)
    per guess.
 8. **Format failures:** run the `clang-format-18` dry-run locally, then `clang-format -i` the
    listed files. Never pass `.S` files to clang-format — it mangles them as C++.
-   `tools/build/wsl-clang-format-check.sh` does the same sweep but hardcodes
-   `cd ~/source/DuetOS`, so it only works from the WSL clone at that path.
+   `tools/build/wsl-clang-format-check.sh` does the same sweep from any checkout.
 
 ## release.yml — release-channels
 
@@ -196,8 +211,8 @@ from a dev session; concurrent pushes are serialized by the workflow's own concu
 
 ## Provenance and maintenance
 
-Authored 2026-08-13 against worktree branch `claude/fable-driver-wave-20260801`, HEAD
-`8a55872c`. All job ids, display names, triggers, artifacts, and gate conditions were read
+Re-synced 2026-12-19 against origin/main, HEAD
+`f2cd14315`. All job ids, display names, triggers, artifacts, and gate conditions were read
 directly from the three workflow files. Re-verify with:
 
 ```bash
@@ -218,7 +233,7 @@ git log --oneline -1 83717fd0; git log --oneline -1 05121fe8
 sed -n '86,98p' wiki/tooling/Git-Workflow.md
 ```
 
-Volatile facts (re-check if stale): the advisory status of `diff-boot-smoke` and `clang-tidy`
-(both marked "until stabilised" in workflow comments — may be promoted to gates), the
+Volatile facts (re-check if stale): the advisory status of `clang-tidy`
+(marked "until stabilised" in its workflow comment — may be promoted to a gate), the
 `RELEASE_SMOKE_GATE` repo variable's value (not readable from the tree), fuzz's 90 s budget,
 and the 7-profile smoke matrix (grows as smoke profiles land in `kernel/test/smoke_profile.h`).

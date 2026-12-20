@@ -6,13 +6,15 @@
  *   - retransmits when rtx_deadline expired
  *   - the delayed-ACK timer
  *   - TIME_WAIT expiry → DropTcb
- *   - keepalive probes
+ *   - bounded keepalive (RFC 1122: probes, then RST + drop after kKeepAliveMaxProbes)
+ *   - the persist deadline, which doubles as the SWS override timeout
  *
  * Stays small — the heavy state-machine logic is in tcp_segment.cpp.
  */
 
 #include "net/tcp.h"
 #include "net/tcp_internal.h"
+#include "net/tcp_send_policy.h"
 
 #include "log/klog.h"
 #include "sched/sched.h"
@@ -188,15 +190,41 @@ void TimerTick()
             t.delack_deadline = 0;
         }
 
-        // Keepalive.
-        if (t.keepalive_on && t.state == State::Established && t.keepalive_deadline != 0 && now >= t.keepalive_deadline)
+        // Keepalive (RFC 1122 4.2.3.6): after kKeepAliveIdleMs without an acceptable segment from the peer, probe
+        // every kKeepAliveIntervalMs; kKeepAliveMaxProbes unanswered probes mean the peer is gone (half-open), so
+        // reset and free the TCB like a retransmit give-up. NoteKeepAliveActivity (tcp_segment.cpp) re-arms the
+        // deadline on every acceptable inbound segment.
+        const KeepAliveAction keepalive =
+            KeepAliveDecide(t.keepalive_on, t.state == State::Established || t.state == State::CloseWait,
+                            t.rtx_count == 0 && t.sndbuf_count == 0, now, t.keepalive_deadline, t.keepalive_unanswered);
+        if (keepalive == KeepAliveAction::Drop)
         {
-            // Probe: send an empty ACK with a stale sequence number
-            // (snd_una - 1). The peer's reply confirms the connection
-            // is alive.
+            ++g_stats.timeouts;
+            SendSegment(t, kFlagRst | kFlagAck, t.snd_nxt, t.rcv_nxt, nullptr, 0);
+            ++g_stats.rst_tx;
+            DropTcb(i);
+            continue;
+        }
+        if (keepalive == KeepAliveAction::Probe)
+        {
+            // Empty ACK at the stale sequence snd_una - 1: unacceptable to the peer, which MUST answer with an ACK
+            // (RFC 9293 3.10.7.4).
             SendSegment(t, kFlagAck, t.snd_una - 1, t.rcv_nxt, nullptr, 0);
             ++g_stats.keepalive_probes;
-            t.keepalive_deadline = now + MsToTicks(60'000);
+            ++t.keepalive_unanswered;
+            t.keepalive_deadline = now + MsToTicks(kKeepAliveIntervalMs);
+        }
+
+        // SWS override timeout (RFC 9293 3.8.6.2.1 (4)): DrainSendBuffer held a sub-threshold tail with nothing in
+        // flight and armed the persist deadline; the window is open, so release one segment.
+        if ((t.state == State::Established || t.state == State::CloseWait) && t.snd_wnd != 0 &&
+            t.persist_deadline != 0 && now >= t.persist_deadline)
+        {
+            t.persist_deadline = 0;
+            t.persist_backoff_ticks = 0;
+            t.sws_override = true;
+            DrainSendBuffer(t, 0);
+            t.sws_override = false;
         }
 
         // Zero-window persist probe (RFC 9293 §3.8.6.1 / RFC 1122

@@ -410,7 +410,19 @@ past the manifest row and refuses on an unreadable manifest.
 directory (dependent start order satisfied, Connect refused), then DORMANT to
 READY, a refused READY to DORMANT, and stop/exit retirement.
 `test_service_control_ingress` covers `MARK_DORMANT` validation, self-service
-authority, and the result's `ready`/`readiness`/`readiness_reason` fields.
+authority, and the result's `ready`/`readiness`/`readiness_reason` fields. Its
+racing-thread cases check that exactly one of eight concurrent platform
+installs wins, that `STOP` racing the install only ever sees `NOT_READY` or
+`OK` (and `OK` once the install has returned), and that four threads draining
+256 exit events deliver and acknowledge each exactly once. It is expected to
+pass under TSan.
+`test_service_endpoint_ingress` (`SYS_SERVICE_ENDPOINT_OP` ingress) also runs
+a racing-thread case: four servers, each on its own endpoint, push 400
+send/receive/reply round trips each through one shared ingress state while a
+reaper cancels sixteen other server processes mid-receipt. Every receipt token
+is distinct, each completes exactly once, a cancelled receipt never
+completes, and no row or cancelled cursor is left live. It is expected to pass
+under TSan as well as ASan.
 `test-service-dormant-readiness-contract.py` freezes which services declare
 what, the exhaustive switches, the reason-code mirror, the report format, the
 `svc` listing, and that the compatibility manager passes only clamped caps

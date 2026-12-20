@@ -80,8 +80,13 @@ void DrainTxAndEventsLocked()
     while (VirtioQueueTryPop(&g_vsock.txq, &head, &used_len))
         __atomic_store_n(&g_vsock.tx_done, 1u, __ATOMIC_RELEASE);
 
-    while (VirtioQueueTryPop(&g_vsock.eventq, &head, &used_len))
+    // Every event buffer is reposted below, so cap one drain at a ring's worth
+    // (see the S13 note in VirtioQueueTryPop): a device completing each repost
+    // synchronously must not hold this vq_lock/IRQ context forever.
+    u32 event_budget = g_vsock.eventq.queue_size;
+    while (event_budget != 0u && VirtioQueueTryPop(&g_vsock.eventq, &head, &used_len))
     {
+        --event_budget;
         if (used_len >= sizeof(contract::EventRecord) && g_vsock.tx_buf_virt != nullptr)
         {
             const auto* ev = reinterpret_cast<const contract::EventRecord*>(g_vsock.tx_buf_virt + kEventOffset);

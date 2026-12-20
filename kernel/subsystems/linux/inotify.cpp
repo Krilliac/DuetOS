@@ -295,15 +295,40 @@ i32 InotifyAlloc(u64 owner_pid)
 // reserved last slot, and events arriving while that marker is still
 // queued are dropped. Queued events are never discarded, so a reader
 // always learns that it lost events.
-void RingPushLocked(InotifyInstance& inst, i32 wd, u32 mask, const char* path, bool with_name)
+void RingPushLocked(InotifyInstance& inst, i32 wd, u32 mask, const char* path, bool with_name, u32 cookie)
 {
+    // Linux fsnotify merges an event identical to the newest unread one (same
+    // wd, mask, cookie and name). Without it a burst of IN_MODIFY writes would
+    // fill the ring and push every later IN_CREATE / IN_MOVED_* / IN_DELETE
+    // into overflow, hiding which file changed. The overflow marker has wd -1,
+    // so it never equals a real event.
+    if (inst.count > 0)
+    {
+        const InotifyEvent& last = inst.ring[(inst.head + kInotifyRingCap - 1) % kInotifyRingCap];
+        if (last.wd == wd && last.mask == mask && last.cookie == cookie)
+        {
+            const char* leaf = path;
+            for (const char* p = path; *p != '\0'; ++p)
+                if (*p == '/')
+                    leaf = p + 1;
+            if (!with_name)
+                leaf = "";
+            u32 i = 0;
+            while (i < kInotifyPathCap - 1 && leaf[i] != '\0' && leaf[i] == last.name[i])
+                ++i;
+            // Stored names are the leaf truncated to kInotifyPathCap - 1.
+            const bool same_name = (i == kInotifyPathCap - 1 || leaf[i] == '\0') && last.name[i] == '\0';
+            if (same_name)
+                return;
+        }
+    }
     if (inst.count >= kInotifyRingCap)
         return; // IN_Q_OVERFLOW already occupies the reserved slot.
     const bool overflow = inst.count == kInotifyRingCap - 1;
     InotifyEvent& e = inst.ring[inst.head];
     e.wd = overflow ? -1 : wd;
     e.mask = overflow ? kInQOverflow : mask;
-    e.cookie = 0;
+    e.cookie = overflow ? 0 : cookie;
     for (u32 j = 0; j < kInotifyPathCap; ++j)
         e.name[j] = '\0';
     e.name_len = 0;
@@ -365,6 +390,9 @@ void InotifyPublish(fs::FsWatchVolume volume, const char* path, u32 watch_mask)
     const u32 mask = FsWatchMaskToInotify(watch_mask);
     if (mask == 0)
         return;
+    // Only the two halves of a rename carry a cookie (inotify(7)); the volume
+    // field is 0 for every other event, but never trust it for them.
+    const u32 event_cookie = ((mask & (kInMovedFrom | kInMovedTo)) != 0) ? volume.cookie : 0;
     u32 wake_mask = 0;
     auto lock_flags = sync::SpinLockAcquire(g_inotify_lock);
     for (u32 i = 0; i < kInotifyPoolCap; ++i)
@@ -389,7 +417,7 @@ void InotifyPublish(fs::FsWatchVolume volume, const char* path, u32 watch_mask)
                 continue;
             if (PathEqual(watch.path, path))
             {
-                RingPushLocked(inst, watch.wd, mask, path, /*with_name=*/false);
+                RingPushLocked(inst, watch.wd, mask, path, /*with_name=*/false, event_cookie);
                 published = true;
                 continue;
             }
@@ -407,7 +435,7 @@ void InotifyPublish(fs::FsWatchVolume volume, const char* path, u32 watch_mask)
             {
                 if (watch.path[0] == '/' && watch.path[1] == '\0')
                 {
-                    RingPushLocked(inst, watch.wd, mask, path, /*with_name=*/true);
+                    RingPushLocked(inst, watch.wd, mask, path, /*with_name=*/true, event_cookie);
                     published = true;
                 }
                 continue;
@@ -427,7 +455,7 @@ void InotifyPublish(fs::FsWatchVolume volume, const char* path, u32 watch_mask)
             }
             if (match && watch.path[parent_len] == '\0')
             {
-                RingPushLocked(inst, watch.wd, mask, path, /*with_name=*/true);
+                RingPushLocked(inst, watch.wd, mask, path, /*with_name=*/true, event_cookie);
                 published = true;
             }
         }

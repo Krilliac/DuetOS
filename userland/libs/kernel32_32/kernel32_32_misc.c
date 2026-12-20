@@ -2316,8 +2316,12 @@ __declspec(dllexport) void* __stdcall GlobalLock(HANDLE hMem)
 
 __declspec(dllexport) BOOL __stdcall GlobalUnlock(HANDLE hMem)
 {
+    /* Lock counts are not tracked (handle == pointer), so the count is
+     * always 0 after an unlock: FALSE with GetLastError() == NO_ERROR,
+     * matching the 64-bit kernel32 (TRUE would mean "still locked"). */
     (void)hMem;
-    return 1;
+    SetLastError(0u /* NO_ERROR */);
+    return 0;
 }
 
 __declspec(dllexport) void __stdcall GlobalMemoryStatus(DWORD* lpBuffer)

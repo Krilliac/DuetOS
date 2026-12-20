@@ -60,6 +60,84 @@ def min_pe(machine=MACHINE_AMD64, opt_magic=OPT_MAGIC_PE32PLUS, nsec=1):
     return bytes(buf)
 
 
+# Section layout shared by the import / relocation / TLS seeds: headers
+# in the first 0x400 bytes, one RW section at RVA 0x1000 (raw 0x400).
+SEC_RVA = 0x1000
+SEC_RAW = 0x400
+SEC_SIZE = 0x1000
+IMAGE_BASE = 0x0040_0000
+
+
+def rich_pe(import_size=80, reloc=True, tls=True, delay=True, tail=0):
+    """PE32+ with a 3-descriptor import table, a delay-import table, a
+    DIR64 base-reloc block and a TLS directory (+ callback array).
+
+    `tail` is the image's last byte. fuzz_pe phase B derives the relocation
+    delta from it (0x10000 * (tail % 16)), so tail == 0 takes the
+    zero-delta path and never reaches the relocation write path."""
+    sec = bytearray(SEC_SIZE)
+    sec[SEC_SIZE - 1] = tail
+
+    def rva(off):
+        return SEC_RVA + off
+
+    def va(off):
+        return IMAGE_BASE + rva(off)
+
+    names = ["kernel32.dll", "api-ms-win-core-synch-l1-2-0.dll", "user32.dll"]
+    for i, n in enumerate(names):
+        off = 0x100 + 0x40 * i
+        sec[off:off + len(n) + 1] = n.encode() + b"\0"
+        # OriginalFirstThunk, TimeDateStamp, ForwarderChain, Name, FirstThunk
+        struct.pack_into("<IIIII", sec, 20 * i, rva(0x400), 0, 0, rva(off), rva(0x440))
+    # ILT/IAT entry -> hint/name "ExitProcess"
+    struct.pack_into("<QQ", sec, 0x400, rva(0x500), 0)
+    struct.pack_into("<QQ", sec, 0x440, rva(0x500), 0)
+    sec[0x500:0x500 + 14] = b"\0\0ExitProcess\0"
+    for i, n in enumerate(["advapi32.dll", "version.dll"]):
+        off = 0x300 + 0x20 * i
+        sec[off:off + len(n) + 1] = n.encode() + b"\0"
+        # Attributes(RVA form), DllNameRVA, ModuleHandleRVA, IAT, INT, ...
+        struct.pack_into("<IIIII", sec, 0x200 + 32 * i, 1, rva(off), rva(0x380), rva(0x440), rva(0x400))
+    # One DIR64 block for page 0x1000: two fixups + a pad entry.
+    struct.pack_into("<IIHHH", sec, 0x600, rva(0), 12, 0xA000 | 0x700, 0xA000 | 0x708, 0)
+    struct.pack_into("<QQ", sec, 0x700, va(0x800), va(0x900))
+    # TLS directory (PE32+): start, end, index, callbacks, zerofill, chars.
+    struct.pack_into("<QQQQII", sec, 0x800, va(0x900), va(0x920), va(0x940), va(0x950), 0x10, 0)
+    struct.pack_into("<QQ", sec, 0x950, va(0x100), 0)
+
+    buf = bytearray(0x40)
+    struct.pack_into("<H", buf, 0, DOS_MAGIC)
+    struct.pack_into("<I", buf, 0x3C, 0x40)
+    buf += struct.pack("<I", PE_SIG)
+    buf += struct.pack("<HHIIIHH", MACHINE_AMD64, 1, 0, 0, 0, 240, 0x22)
+    opt = bytearray(240)
+    struct.pack_into("<H", opt, 0, OPT_MAGIC_PE32PLUS)
+    struct.pack_into("<I", opt, 16, rva(0x100))
+    struct.pack_into("<Q", opt, 24, IMAGE_BASE)
+    struct.pack_into("<I", opt, 32, PAGE_ALIGN)
+    struct.pack_into("<I", opt, 36, 512)
+    struct.pack_into("<I", opt, 56, 0x2000)
+    struct.pack_into("<I", opt, 60, SEC_RAW)
+    struct.pack_into("<I", opt, 108, 16)
+    struct.pack_into("<II", opt, 112 + 1 * 8, rva(0), import_size)
+    if reloc:
+        struct.pack_into("<II", opt, 112 + 5 * 8, rva(0x600), 12)
+    if tls:
+        struct.pack_into("<II", opt, 112 + 9 * 8, rva(0x800), 40)
+    if delay:
+        struct.pack_into("<II", opt, 112 + 13 * 8, rva(0x200), 96)
+    buf += opt
+    sh = bytearray(40)
+    sh[0:6] = b".rdata"
+    struct.pack_into("<IIII", sh, 8, SEC_SIZE, SEC_RVA, SEC_SIZE, SEC_RAW)
+    struct.pack_into("<I", sh, 36, 0xC0000040)
+    buf += sh
+    buf += bytearray(SEC_RAW - len(buf))
+    buf += sec
+    return bytes(buf)
+
+
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else "corpus/pe"
     os.makedirs(out, exist_ok=True)
@@ -68,6 +146,19 @@ def main():
         "min_amd64.pe": min_pe(),
         "min_amd64_2sec.pe": min_pe(nsec=2),
         "min_i386.pe": min_pe(machine=MACHINE_I386, opt_magic=OPT_MAGIC_PE32),
+        # Import / delay-import / DIR64 reloc / TLS walkers (phase A and B).
+        "rich_imports_reloc_tls.pe": rich_pe(),
+        # Non-zero trailing byte: a non-zero relocation delta, so the DIR64
+        # fixups are actually written (ImageDirectWriteBytes / ReadLe).
+        "rich_imports_reloc_tls_delta3.pe": rich_pe(tail=3),
+        "rich_imports_reloc_tls_delta15.pe": rich_pe(tail=15),
+        "rich_reloc_only_delta1.pe": rich_pe(import_size=0, tls=False, delay=False, tail=1),
+        "rich_tls_only_delta2.pe": rich_pe(import_size=0, reloc=False, delay=False, tail=2),
+        "rich_imports_only.pe": rich_pe(reloc=False, tls=False, delay=False),
+        "rich_delay_only.pe": rich_pe(import_size=0, reloc=False, tls=False),
+        # Import directory size claiming bytes past EOF: the walker must
+        # stop at the size gate instead of reading the table.
+        "rich_import_size_past_eof.pe": rich_pe(import_size=0x7FFFFFF0),
     }
     for name, data in seeds.items():
         with open(os.path.join(out, name), "wb") as fh:

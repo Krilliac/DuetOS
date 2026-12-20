@@ -70,6 +70,15 @@ The split ring layout (`virtio_queue.cpp`) lays out descriptor / avail /
 used rings, computes notify offsets, and exposes `QueueSubmit()` /
 `QueueDrain()` helpers each device class reuses.
 
+`VirtioQueueTryPop` treats the used ring as untrusted (S13): it faults the
+queue (`VirtioQueue::faulted`, cleared by `VirtioQueueReprogram`) when
+`used->idx` runs ahead of the buffers the driver published or an id is
+outside the ring, and pops nothing afterwards. virtio-blk also only retires
+in-flight slot heads and fails waiters fast on a faulted queue. The fault is
+logged once; drains that repost every popped buffer (scsi events, console ctrl
+RX, vsock events) also cap one call at `queue_size` pops. See
+Design-Decisions "virtio: hostile used rings fault the queue".
+
 **DMA isolation (DP-20).** `VirtioPciProbe` gives every virtio function
 except virtio-gpu (still on the legacy display identity) its own IOMMU DMA
 identity (`mm::DmaDeviceAttach`, tagged with the class) before Bus Master
@@ -270,9 +279,27 @@ PORT_ADD / PORT_REMOVE, PORT_READY, CONSOLE_PORT, PORT_OPEN and PORT_NAME
 `VirtioConsolePortCount`, `VirtioConsolePortOpen`); port 0 keeps the
 single-port defaults above.
 
-GAP: no in-kernel consumer of the TX side (`VirtioConsoleWrite` has no
-caller outside the driver; RX feeds the keyboard). Routing klog or a
-`ConsoleMux` session to it is an open design choice.
+- **klog mirror (port 0)**: once a console attaches with its RX worker
+  running, the driver installs `core::SetLogMirror`. klog calls the hook
+  with every assembled line that passed the runtime level filter, from any
+  context. The hook only copies the line into a static 8 KiB FIFO
+  ([`virtio_console_mirror.h`](../../kernel/drivers/virtio/virtio_console_mirror.h)):
+  producers exclude each other with a try-flag and drop whole lines,
+  counted, when it is busy or full. The RX worker drains up to 4 x 256-byte
+  chunks per wakeup to port 0 with peek/commit, so a failed TX loses
+  nothing. A port that is not routable yet (multiport PORT_ADD still
+  pending) is neither a failure nor a consumption. Three TX failures in a
+  row uninstall the mirror (`klog mirror disabled after repeated TX
+  failures`). Drops are reported in-band as `[virtcon] klog mirror dropped
+  N lines`. On by default; `virtcon=off` on the cmdline keeps it off.
+  Install logs `klog mirror active on port 0`, which
+  `tools/test/virtio-console-klog-smoke.sh` expects in the host-side
+  chardev file (with a `virtcon=off` negative control). Quiesce unhooks klog
+  first. Lines queued before a detach are sent after the next attach.
+
+GAP: lines logged before the console attaches, and panic output (the
+worker never runs after a panic), are not mirrored; no `ConsoleMux` session
+is routed to the console yet (RX still feeds the keyboard).
 
 ### virtio-balloon — Memory Pressure
 
@@ -290,6 +317,11 @@ PCI class 5 (Balloon).
   `inflateq` / `deflateq`, automatically self-deflates if free frames
   drop below the reserve floor, and writes `actual` back to
   `device_cfg + 4`.
+- **Following the host (S27)**: probe starts one `virtio-balloon` worker
+  per attach that re-runs `VirtioBalloonReconcile` every 1 s, so a target
+  the host changes after boot is honoured. `VirtioBalloonQuiesce` waits
+  for an in-progress pass before freeing. A balloon stopped by an
+  unacknowledged batch stays stopped until reset.
 
 ### virtio-rng — Entropy
 
@@ -373,6 +405,26 @@ request queues) and exposes one synchronous command path,
 wire encoding and issues a live INQUIRY when a device is attached,
 printing `[virtio-scsi-selftest] FAIL (live INQUIRY)` (plus a
 `kBootSelftestFail` probe) when that command fails.
+The adapter has one request slot (descriptor chain 0, the req/resp header
+area of the scratch page and a 4 KiB bounce page). A sleeping mutex,
+`g_scsi_exec` (`sync::AdaptiveMutex`), owns that slot for a command's whole
+life, from build through publish and wait to copy-out. Concurrent callers
+queue on it, and `VirtioScsiQuiesce` / `VirtioScsiDetach` own it before any
+teardown, so they never free the pages under an in-flight command.
+`VirtioScsiQuiesce` (module shutdown, task context) waits for it.
+`VirtioScsiDetach` is the Device Manager eject and runs in UI dispatch, so
+it only tries: while a command is in flight it returns
+`VirtioDetachResult::Busy` and tears nothing down, `VirtioPciDetachDevice`
+passes that on (`NotMine` / `Busy` / `Detached`) and the Device Manager
+shows `EJECT BUSY <bdf>: DRIVER BUSY, RETRY`, like RSCN's BUSY.
+`VirtioScsiPresent` does not sleep either. A command that times
+out, or whose device vanishes mid-wait, quiesces the adapter before the
+mutex is released, so a late completion can never land on the next command.
+Every later call then fails closed on `!up` until the adapter is re-probed.
+A caller that waited while the owner quiesced re-checks `up`/`attached`
+under the mutex before it touches the layout. Host test:
+`tests/host/test_virtio_scsi_exec.cpp` (real `virtio_scsi.cpp`, fake
+transport, real threads).
 `virtio_vsock.cpp` attaches a virtio-vsock device (RX, TX and event queues),
 reads the guest CID and exposes `VirtioVsockSendPacket` /
 `VirtioVsockPollRx`; its self-test covers headers, credit math and the stream
@@ -396,6 +448,21 @@ Every device class follows the same dance, factored into the fabric:
 A probe failure rolls back its own allocations and logs a one-line
 explanation; it does not panic. The fabric keeps probing the next
 device.
+
+Host coverage of the rollback ladders: `tests/host/test_virtio_probe_unwind.cpp`
+runs the real `VirtioScsiProbe` and `VirtioVsockProbe` (and, as the separate
+target `test_virtio_console_probe_unwind`, `VirtioConsoleProbe` multiport and
+single-port) over a ledger-fake transport, in polling and MSI-X modes. Every
+`VirtioQueueSetup` and `VirtioDmaAllocPage` is failed in turn; after each
+failed probe (or after `Quiesce` when the driver tolerated the failure) no
+queue, page or MSI-X vector may stay live and nothing may be freed twice, and
+the first probe the sweep never reaches must succeed with the pinned
+allocation count (scsi 5, vsock 5, console 8 / 4). The unconfirmed-park leg
+(`VirtioPciParkUnclaimed` false) must keep every queue, page and the vector.
+The transport's own page accounting is covered by
+`test_dma_strict_audio_other`, the DMA domain lifetime by `test_dma_strict_*`.
+GAP: virtio-input, virtio-blk and virtio-gpu probe ladders and the HDA probe
+rollback (MMIO + scheduler) have source-contract coverage only.
 
 ## Threading and Locking
 
@@ -432,16 +499,17 @@ gate (`kCapFsRead` on `read()` against a virtio-blk-backed file,
   only the matched function's worker through its `DriverWorkerLease`.
   Shutdown parks
   and releases queues/frames for `input`, `console`, `balloon`, and
-  `rng`, and reuses cached BAR capability MMIO mappings on re-init while
+  `rng`, and reuses BAR capability MMIO mappings on re-init through
+  `mm::MapMmioShared` (the former private virtio cap cache is gone) while
   leaving live `vblk0` mounts and `"drivers/net"`-owned `virtio-net`
   undisturbed.
 - **scsi / vsock** have class drivers with a synchronous command / packet
   API only: no block-layer registration for virtio-scsi LUNs and no
-  `AF_VSOCK` socket family on top of virtio-vsock. A virtio-scsi block
-  adapter first needs `VirtioScsiExecute` to serialise callers and own its
-  in-flight request across a timeout (today every call reuses descriptor
-  chain 0 and the single bounce page, which is safe only for the one boot
-  self-test caller), plus a QEMU `virtio-scsi-pci` smoke device.
+  `AF_VSOCK` socket family on top of virtio-vsock. `VirtioScsiExecute` now
+  serialises callers and quiesces on timeout. A virtio-scsi block adapter
+  still needs an in-place host reset after a timed-out command (today the
+  adapter stays down until re-probed), plus a QEMU `virtio-scsi-pci` smoke
+  device.
 
 ## Related Pages
 

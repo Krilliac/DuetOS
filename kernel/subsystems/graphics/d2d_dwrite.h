@@ -1,6 +1,7 @@
 #pragma once
 
 #include "util/types.h"
+#include "util/wrap_arith.h"
 
 /*
  * DuetOS — Freestanding Direct2D 2D software rasterizer + DirectWrite text
@@ -36,7 +37,7 @@ inline constexpr Fx16_16 kFxMin = -2147483647;
 
 constexpr u64 AbsU64(i64 v) noexcept
 {
-    return (v < 0) ? (0ULL - static_cast<u64>(v)) : static_cast<u64>(v);
+    return (v < 0) ? util::NegatedMagnitude64(v) : static_cast<u64>(v);
 }
 
 constexpr i64 Abs64(i64 v) noexcept

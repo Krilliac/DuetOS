@@ -142,8 +142,8 @@ syscall table:
 
 | Family | Source | What it covers |
 |--------|--------|----------------|
-| inotify | [`inotify.cpp`](../../kernel/subsystems/linux/inotify.cpp) | `inotify_init1` / `add_watch` / `rm_watch` filesystem-event watches. A watch is resolved like the caller's `open()` (namespace root, cwd, symlinks; `IN_DONT_FOLLOW` honoured) and keyed on the backend volume plus backend path, so a jailed process never sees events from outside its jail and a watch on one volume never sees another volume's events. A missing path is `-ENOENT`. Every Linux and Win32 FS-mutation publisher (including `syscall_fs_mut.cpp` unlink / mkdir / rmdir / rename / symlink) sends its volume with the event, and FAT32 event paths carry their leading `/` like the watch keys. |
-| fanotify | [`fanotify.cpp`](../../kernel/subsystems/linux/fanotify.cpp) | `fanotify_init` / `fanotify_mark` access-notification surface. |
+| inotify | [`inotify.cpp`](../../kernel/subsystems/linux/inotify.cpp) | `inotify_init1` / `add_watch` / `rm_watch` filesystem-event watches. A watch is resolved like the caller's `open()` (namespace root, cwd, symlinks; `IN_DONT_FOLLOW` honoured) and keyed on the backend volume plus backend path, so a jailed process never sees events from outside its jail and a watch on one volume never sees another volume's events. A missing path is `-ENOENT`. Every Linux and Win32 FS-mutation publisher (including `syscall_fs_mut.cpp` unlink / mkdir / rmdir / rename / symlink) sends its volume with the event, and FAT32 event paths carry their leading `/` like the watch keys. `IN_MODIFY` fires for `write`/`pwrite`/`copy_file_range`/`fallocate`/`truncate`/`ftruncate` (not `O_TRUNC` opens or writable mmap); `IN_MOVED_FROM`/`IN_MOVED_TO` carry one shared non-zero pairing cookie; an event identical to the newest unread one is merged, as Linux does. |
+| fanotify | [`fanotify.cpp`](../../kernel/subsystems/linux/fanotify.cpp) | `fanotify_init` / `fanotify_mark` access-notification surface. Notification-only: permission classes and `FAN_*_PERM` masks fail with `EINVAL`. |
 | keyrings | [`keyrings.cpp`](../../kernel/subsystems/linux/keyrings.cpp) | `add_key` / `request_key` / `keyctl` key-management calls. |
 | SysV IPC | [`sysv_ipc.cpp`](../../kernel/subsystems/linux/sysv_ipc.cpp) | `shmget`/`shmat`, `semget`/`semop`, `msgget`/`msgsnd` System V IPC. |
 | POSIX mqueues | [`msg_queues.cpp`](../../kernel/subsystems/linux/msg_queues.cpp) | `mq_open` / `mq_timedsend` / `mq_timedreceive` message queues. |
@@ -180,8 +180,18 @@ descriptor is close-on-exec, matching `pidfd_getfd(2)`. States 2
 **SysV shm isolation.** An `IPC_PRIVATE` (`key == 0`) shared-memory segment
 carries no sharing token, so `shmat` refuses attach from any pid other than
 the creator — a co-resident ELF can no longer brute-force `shmid` 1..8 to map
-another process's private segment. **Keyed** segments stay shareable to any
-process that `shmget`s the same key (correct POSIX). `shmat` also now honors
+another process's private segment. **Keyed** segments are shareable to any
+process **in the same ResourceDomain** that `shmget`s the same key: SysV
+shm/sem/msg keys and POSIX mq names are per spawn-tree domain
+(`linux_ipc_scope.h`), so the same key in two domains names two objects. An
+id from another domain looks like a missing id (`-EINVAL`, counted as a
+sandbox denial) unless the caller holds `kCapDebug`, and then the object's
+other-class mode bits decide (`-EACCES` when they refuse); `IPC_SET` across
+domains is always `-EACCES`, so a debugger cannot widen the mode itself.
+Removing an object the caller did not create (`IPC_RMID`, `mq_unlink`)
+needs `kCapServiceControl` in any domain; `kCapDebug` is not enough. Each domain may hold
+4 of the 8 slots per family (`-ENOSPC`). Two independently kernel-started ELFs
+no longer rendezvous on a key; a parent and its forked or spawned children do `shmat` also now honors
 `SHM_RDONLY` (a read-only attach no longer gets a writable mapping).
 (Security audit ML-01, CWE-281, 2026-06-07.)
 
@@ -261,6 +271,26 @@ DT_HASH + DT_GNU_HASH, symbol version `LINUX_2.6`) built by
 `__kernel_rt_sigreturn`, `__vdso_clock_gettime`, `__vdso_gettimeofday`,
 `__vdso_time` and `__vdso_getcpu`.
 
+`__vdso_clock_gettime` answers CLOCK_REALTIME(_COARSE) and
+CLOCK_MONOTONIC(_RAW/_COARSE) from the vvar page; **CLOCK_BOOTTIME (7) is a
+real syscall** (mask `0x52`; GAP: no BOOTTIME fast path because the vvar
+page carries no S3 sleep offset). The syscall composes it as the coherent
+MONOTONIC read plus `time::BoottimeOffsetNs()` (the RTC-measured S3 sleep),
+so BOOTTIME is never behind MONOTONIC. The Linux `NowNs()` is
+`time::MonotonicNs()` (it read the raw HPET counter, which restarts at 0 on S3
+and reads 0 without an HPET), and `mm::VvarResumeRebase` re-anchors the vvar
+page after S3 so vDSO CLOCK_MONOTONIC continues (from the larger of the
+pre-sleep vvar reading, `mm::VvarSuspendSample`, and the kernel clock, so it
+never steps back) and CLOCK_REALTIME advances by the time asleep. POSIX timers
+on CLOCK_BOOTTIME keep their own kind (`kLinuxTimerClockBoottime`): their
+deadlines live on the monotonic axis and a `TIMER_ABSTIME` value (read from
+`clock_gettime(CLOCK_BOOTTIME)`) has `BoottimeOffsetNs()` subtracted
+(`LinuxTimerAbsBoottimeToMono`), so `clock_gettime(7) + X` fires X later.
+GAP: a BOOTTIME timer still pending across an S3 sleep is not pulled earlier
+by that sleep (relative arms, and absolute arms converted before it).
+`clock_nanosleep(CLOCK_BOOTTIME, TIMER_ABSTIME)` re-reads the BOOTTIME clock
+on every wake and is not affected.
+
 ## Key Difference from Win32 Path
 
 - **No DLL preload set.** Linux ELFs use `glibc` / `musl` statically
@@ -299,6 +329,7 @@ kernel honours `PT_INTERP` and maps the interpreter (see
 | `chmod` / `fchmod` / `fchmodat` / `fchmodat2`, `chown` / `fchown` / `lchown` / `fchownat` | Need `kCapFsWrite` and an existing target. RamVol stores the permission bits (`IN_ATTRIB`), and Linux `stat` / `fstat` report the stored RamVol mode. FAT32 / exFAT: silent no-op whatever the mode or owner (vfat `quiet`), `-EROFS` on a read-only volume or mount; exFAT is read-only through the Linux ABI, so today it answers `-EROFS`. Ext4 / NTFS are read-only tiers through the Linux ABI and always answer `-EROFS` (even for the reported mode or unchanged owner). The quiet rule needs the `stat` answer itself to come from FAT32 / exFAT (`StatIsFat32Node` checks st_dev / st_ino), so the virtual `/dev`, `/proc` and cgroup objects and `/proc/self/fd/N` links never take it. DuetFS stores the bits too (owner decision 2026-12-13): chmod writes `mode & 07777` (permission, setuid, setgid, sticky; the file type never changes) into the node, publishes `IN_ATTRIB`, and `stat` / `fstat` / `statx` report it; a read-only mount or device is `-EROFS`. The path form resolves and stores in one locked DuetFS call; the fd form addresses the node by id and refuses (`-EIO`) a node id the fd no longer owns (check and store are one call under the node-retirement lock); a directory fd is judged by the path it was opened with, and one whose directory was removed succeeds without effect, as Linux succeeds on the orphaned inode. The DuetFS arm needs the `stat` identity (st_dev 5, st_ino the node) to match, so virtual paths under a DuetFS root are never claimed. ramfs / virtual objects: only the mode `stat` reports succeeds, anything else is `-EPERM`; chown accepts only uid/gid 0 or -1 on every backend except FAT32 / exFAT (quiet) and ext4 / NTFS (`-EROFS`); DuetFS stores no owner. `fchmodat2(AT_SYMLINK_NOFOLLOW)` on a symlink is `-EOPNOTSUPP`. Mode bits are metadata only: nothing enforces them, authority stays capability-based. GAP: chmod through a `/proc/self/fd/N` link to a DuetFS file is judged by the reported mode. Host tests: `test_w3u_bd_fs_metadata`, `test_w3u_bd_ramvol_wiring`, DuetFS crate `mode_tests.rs`. |
 | `open(O_CREAT)` / `openat2` / `creat`, `mkdir`, `mknod` create modes | On DuetFS the new node carries the create mode from the start: `mode & 07777 & ~umask` for files and `mknod`, `mode & 01777 & ~umask` for `mkdir` (setuid / setgid dropped, as Linux does). `mknod` creates a regular file (type `S_IFREG` or 0) on DuetFS; FIFO, char, block and socket nodes and regular files on other backends stay `-EPERM` (GAP). RamVol and FAT32 ignore the create mode. On a read-only DuetFS mount or device the creates fail in Linux's order (`filename_create` / `lookup_open`): the parent walk's `-ENOENT` / `-ENOTDIR` / `-ELOOP` first, then `-EEXIST` for an existing name (`mkdir`, `mknod`; `open` leaves it to `O_EXCL`), then `-EROFS`; a `mkdir` whose parent is a file is `-ENOTDIR`. GAP: `umask(2)` reports a fixed 022 and does not store a new mask, so the create paths always apply 022. Boot probe: synfs `[duetfs-mode-selftest]` (create 0767 -> 0745, fchmod 0700, chmod 0755 then stat 0755, mkdir 0750 -> 0750, directory chmod 0711 then stat 0711, mknod `S_IFREG` 0640 -> 0640). Host tests: `test_w3u_bd_fs_metadata`, `test_w2j_rename_fswatch`. |
 | `utimensat` / `utimes` / `futimesat` / `utime` | Validated as Linux does before any lookup: flags other than `AT_SYMLINK_NOFOLLOW` / `AT_EMPTY_PATH` are `-EINVAL`, `tv_nsec` must be `UTIME_NOW`, `UTIME_OMIT` or in [0, 1e9) (timevals: `tv_usec` in [0, 1e6)), an unreadable array is `-EFAULT`, and futimens with `AT_SYMLINK_NOFOLLOW` is `-EINVAL`. GAP: Linux `stat` reports no timestamps, so a valid request changes nothing observable and returns 0; the route is the `fs::file_times` overlay once stat reads it. |
+| `/dev/ptmx` + `/dev/pts/<N>` `read` / `write` / `poll` / `TCSETSF` | The line discipline (`kernel/drivers/tty/pty.cpp`) keeps canonical input as records. A slave `read` returns one line (or up to the buffer size, the rest stays for the next read); a `VEOF` typed on an empty line reads as a 0-byte result in the position it was typed, and a `VEOF` after a partial line ends that read without a second empty one. `FIONREAD` counts data bytes only. Committed input is never dropped: when the 2048-byte slave ring cannot take the pending line plus its delimiter, a master `write` is short (or `-EAGAIN`) and master `POLLOUT` clears until the slave reads. With `ISIG`, one master `write` delivers at most 16 signals; it stops before the 17th signal character and the caller retries. `TCSETSF` discards all unread input (committed lines, queued `VEOF`s, the partial line) before it applies the termios. Leaving `ICANON` turns a queued `VEOF` into the literal byte, as Linux does; entering it makes bytes buffered in raw mode one record. `LinuxDevPtsRead` does one line-discipline read per slave `read`, so a raw slave `read` returns at most 512 bytes per call (a short read). GAP: no `VMIN`/`VTIME`, `VEOL`, `IEXTEN`/`VLNEXT`/`VWERASE`, `TCFLSH`, `TIOCPKT` or flow control (`IXON`); a canonical line longer than 511 bytes has its excess discarded (Linux keeps 4095). Host test `tests/host/test_pty_line_discipline_lg.cpp`. |
 | `sendfile` | Both descriptors are judged by what they are, not by number: a file `dup2`'d onto fd 0..2 works as input or output. With a NULL offset a seekable input is read at its file position and the position moves by the bytes the output accepted, so a short write to a full pipe loses nothing on the retry. |
 | `exit` / `exit_group` | `exit` ends only the calling thread; `exit_group` ends the whole process through the native process-wide kill (`sched::SchedKillByProcess`). The group exit status is write-once: the first group termination fixes it. |
 
@@ -326,7 +357,7 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   `tests/host/test_linux_cgroup_rt_wave22.cpp`) cleanly through the Linux
   FD layer. Full mount-table routing for arbitrary disk filesystems
   remains a follow-on.
-- **cgroup v2 controllers** — `pids.max` counts tasks: a `CLONE_THREAD` thread is admitted like a fork child (`LinuxCgroupReserveThreadCharge` before `SchedCreateUserPrepared`, the tid bound to its ledger row in the private-Task initializer, released by `LinuxSchedOnTaskExit`, rolled back by `LinuxCgroupCancelThreadCharge` when creation fails, refusals counted in `pids.events`). Process detach and `cgroup.procs` migration move the process together with every charged thread (`CgroupPidEntry::extra_tasks`). `getdents64` on a cgroup directory lists `memory.events`, `pids.events` and `io.max` alongside the 12 core control files. Still `GAP:`-marked: `cpu.max`/`cpu.weight` (no scheduler charge or throttle), `memory.max`/`memory.high` (no mm charge), `io.max` (no I/O path evaluates it), `cgroup.subtree_control` (read back only), threads that existed before a process's first `cgroup.procs` attach, `SCHED_FIFO`/`RR` priority ordering (one MLFQ band), and the per-process Linux signal mask (`process.h`).
+- **cgroup v2 controllers** — `pids.max` counts tasks: a `CLONE_THREAD` thread is admitted like a fork child (`LinuxCgroupReserveThreadCharge` before `SchedCreateUserPrepared`, the tid bound to its ledger row in the private-Task initializer, released by `LinuxSchedOnTaskExit`, rolled back by `LinuxCgroupCancelThreadCharge` when creation fails, refusals counted in `pids.events`). Process detach and `cgroup.procs` migration move the process together with every charged thread (`CgroupPidEntry::extra_tasks`). `getdents64` on a cgroup directory lists `memory.events`, `pids.events` and `io.max` alongside the 12 core control files. Still `GAP:`-marked: `cpu.max`/`cpu.weight` (no scheduler charge or throttle), `memory.max`/`memory.high` (no mm charge), `io.max` (no I/O path evaluates it), `cgroup.subtree_control` (read back only), threads that existed before a process's first `cgroup.procs` attach, `SCHED_FIFO`/`RR` priority ordering (one MLFQ band), and the per-process Linux signal mask (`process.h`). Write permission: `kCapServiceControl`, or `kCapDebug` narrowed by `ProcessMayDebug`: without `kCapServiceControl`, a `cgroup.procs` target and every process attached to the target cgroup's subtree (`cpu.weight`: the parent's subtree) must be ones the caller may debug, else `-EACCES` (also on the `sendfile`/`copy_file_range` path). For `cgroup.procs` the destination counts too: every process in the destination subtree and in the subtree of each ancestor that carries a limit must be debuggable, so a debugger cannot spend a budget shared with a stronger process. GAP: `mkdir`/`rmdir` are not narrowed that way, and a limit write on a cgroup with no live member is not gated.
 - **Dynamic linking** — the kernel honours `PT_INTERP`: spawn loads the
   interpreter from the guest filesystem and maps it with `AT_BASE` set
   (`kernel/proc/spawn.cpp`, `ElfLoadEx` in `kernel/loader/elf_loader.cpp`).
@@ -336,7 +367,7 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   `printf`, `malloc`, `pthread_create`/`join` and `dlopen`s
   `/usr/lib/libdynplugin.so`) and `tools/test/linux-dyn-smoke.sh` stages it with
   `DUETOS_STAGE_DIRS="=<tree>"`, boots with `elfexec=usr/bin/dyn_main` and greps
-  `[linux-dyn] RESULT PASS`. Before spawning, `ElfexecDeferredTask` and
+  `[linux-dyn] RESULT PASS` (run in CI by build.yml `tool-smokes`). Before spawning, `ElfexecDeferredTask` and
   `PeexecDeferredTask` in `kernel/core/boot_bringup.cpp` share one bounded wait
   (`WaitForBootExecMounts`). It waits until `BootBringupDevices` has finished
   its one-shot `/disk/N` mount loop (a release/acquire flag), FAT volume 0
@@ -346,7 +377,14 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   than stalling. The wait is bounded at about 180 s, which covers a debug TCG
   boot, and running out also logs a WARN naming the missing condition, then
   goes ahead. With the disk already probed, the spawn follows the mount loop
-  within one 100 ms poll. Licence and version notes for the staged musl:
+  within one 100 ms poll. Both runners arm only in a Debug-flavour kernel
+  built with them (`DUETOS_BOOT_RUNNERS`, off in the images `release.yml`
+  publishes), under an emulator, on a boot with no `smoke=` profile
+  (`kernel/core/boot_exec_gate.h`, else
+  `[elfexec] refused`), and spawn with `CapSetUserLaunch()` as caps and grant
+  ceiling, never `CapSetTrusted()`. `elfexec` keeps the boot namespace, since
+  the interpreter and libraries are read from `/disk/0`, which the sandbox
+  root does not graft. Licence and version notes for the staged musl:
   `third_party/musl/README.md`. glibc closures still load through
   `tools/test/run-elf.sh`. A missing interpreter fails the spawn. GAP: the
   tree is staged on the FAT32 root and found through the `/disk/0` fallback in

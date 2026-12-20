@@ -55,6 +55,115 @@ next to `usershell.elf`; `duet-pkg` from `boot_bringup.cpp` via
 `SpawnElfFile("/bin/duet-pkg", ...)`). The smoke harness can grep
 for any sentinel to detect a regression in the native-app pipeline.
 
+Two more native apps are the terminal pair (service-manager rows in
+`kernel/core/service.cpp`):
+
+| App | Source | Sentinel | Demonstrates |
+|-----|--------|----------|--------------|
+| `pty_probe` | `userland/native-apps/pty_probe/pty_probe.c` | `[pty-probe] PASS (open+ioctl+spawn-stdio+shell+grandchild+hangup)` | Autostart oneshot. Opens `/dev/ptmx` and its slave through `SYS_FILE_OPEN`, sets termios and window size with `SYS_PTY_IOCTL`, runs `/bin/usershell.elf` on the slave as stdio, and requires the banner, a builtin, a program started by that shell, and hangup + end of file when the shell exits. A `[pty-probe] FAIL (<step>)` line names the first step that did not hold. |
+| `duet-term` | `userland/native-apps/duet-term/duet-term.c` (+ `vt.h`, `font8x8_data.h`) | `[duet-term] ready cols=80 rows=25 pts=<N>` | The windowed terminal emulator. See the next section. Not started at boot: `svc start duet-term`. |
+
+## Terminal emulator (`duet-term`)
+
+`duet-term` is a ring-3 window that hosts a shell on a pseudo-terminal:
+
+```
+keyboard -> WM_KEYDOWN / WM_CHAR -> key encoding -> PTY master
+PTY master -> VT100/xterm interpreter (vt.h) -> cell grid
+cell grid -> BGRA pixel buffer -> one SYS_GDI_BITBLT per changed frame
+```
+
+- **Start it:** `svc start duet-term` from the kernel shell, in an
+  administrator session (`svc start` is admin-only; without one the shell
+  prints `[shell] denied (non-admin): SVC`). On the boot console the
+  keyboard first belongs to the console `usershell`, which has no `svc`
+  command: `exit` ends it and hands the keyboard to the kernel shell,
+  then `login admin <password>` and `svc start duet-term`. It opens an
+  80x25 window (8x12-pixel cells, the kernel's 8x8 font from the
+  generated `font8x8_data.h`), opens a PTY pair, and spawns
+  `/bin/usershell.elf` with the slave as stdin, stdout and stderr.
+  It exits when the shell exits or the window is closed.
+- **The PTY route (native ABI):** `SYS_FILE_OPEN` of `/dev/ptmx` or
+  `/dev/pts/<N>` returns an ordinary file handle of kind `DevPts`
+  (`kernel/drivers/tty/devpts_native.{h,cpp}`, routed from
+  `kernel/fs/file_route.cpp`). `SYS_FILE_READ` / `SYS_FILE_WRITE` on it
+  never block: a read returns the bytes, `0` at end of file (every
+  slave closed), or `u64(-1)` when nothing is waiting; a write returns
+  the bytes taken, `0` when the peer's ring is full, or `u64(-1)` after
+  hangup. `SYS_PTY_IOCTL` (244) carries the terminal requests (`TCGETS`,
+  `TCSETS*`, `TIOCGWINSZ`, `TIOCSWINSZ`, `TIOCGPTN`, `TIOCSPTLCK`,
+  `FIONREAD`) and the readiness query `0x80044450`. A `DevPts` handle
+  passed as stdio to `SYS_PROCESS_SPAWN_EX` is inherited by the child
+  like a pipe end. libc: `<duet/pty.h>` (`duet_pty_open_master`,
+  `duet_pty_open_slave`, `duet_pty_ioctl`, `duet_pty_poll`,
+  `duet_isatty`); `read()` / `write()` on inherited PTY stdio wait by
+  polling, so an unmodified program blocks on its terminal as expected.
+- **What the interpreter handles:** UTF-8; C0 controls; cursor movement,
+  erase, insert/delete of characters and lines; scroll regions, origin /
+  autowrap / insert modes; tab stops; SGR with 16, 256 and (mapped to the
+  256 palette) 24-bit colours; the alternate screen; cursor save/restore;
+  DEC special graphics (mapped to ASCII); cursor-position and
+  device-attribute replies; OSC 0/2 window title; bracketed paste; a
+  1000-line scrollback. Unknown sequences are consumed whole.
+- **Keys:** cursor / editing / function keys with xterm modifier
+  parameters, Ctrl and Alt characters, application cursor mode.
+  `Shift+PageUp` / `Shift+PageDown` scroll the scrollback, `Shift+Insert`
+  pastes the clipboard, `Ctrl+Shift+C` copies the visible screen.
+  `Ctrl+C` reaches the window like every other Ctrl chord (`WM_KEYDOWN`
+  `'C'` and `WM_CHAR` `'c'`, with `VK_CONTROL` down in
+  `SYS_WIN_GET_KEYSTATE`; serial marker `[ui] ^C -> ring-3 window`) and
+  is sent to the PTY as `0x03`. The same holds for any focused ring-3
+  window: the kernel shell is interrupted by `Ctrl+C` only while a
+  kernel-owned window, or none, has the focus.
+- **Shell children:** `userland/shell/shell.c` passes the stdio it
+  inherited on to the programs it starts, so their output appears in the
+  same terminal.
+- **Tests:** `tests/host/test_duet_term_vt_lg.cpp` (the shipped `vt.h`,
+  including a seeded random stream under the sanitizers),
+  `tests/host/test_duet_term_font_lg.cpp` (the generated glyph table
+  equals `Font8x8Lookup` for all 256 codes),
+  `tests/host/test_devpts_native_lg.cpp` (the handle route), and the boot
+  smoke's `[pty-probe] PASS` signature.
+- **Live proof (run by hand):** `tools/test/duet-term-live-smoke.sh
+  [BUILD_DIR] [OUT_DIR]` boots the desktop with autologin and drives the
+  emulated PS/2 keyboard over QMP: `exit`, `login admin <one-time> <new>`
+  (the one-time password the boot printed on serial), `svc start
+  duet-term`; then it requires `[duet-term] ready`, `first frame` and
+  `shell prompt on screen`, types `echo duet-term-live`, saves a
+  framebuffer capture, types `abc` with no Enter, presses `Ctrl+C`
+  (requires `[ui] ^C -> ring-3 window`), and types `exit`, which ends the
+  shell only if `Ctrl+C` cancelled the pending line (`[duet-term] exit
+  (shell exited)`). It is not part of `ctest-boot-smoke.sh`: that smoke
+  boots a profile with no keyboard input and no admin session, and this
+  one needs an autologin debug kernel, QMP and about two minutes of
+  typing. `tools/test/test-duet-term-live-smoke-contract.py` runs with
+  the contract tests and pins the markers the harness waits for and the
+  `Ctrl+C` chord's ring-3 path.
+
+Limits:
+
+- GAP: no blocking wait across "window message or PTY readable". The
+  client polls on a 10 ms sleep; libc `read()` / `write()` on a PTY poll
+  on a 1 ms sleep (two timer ticks in practice). Revisit when the kernel
+  has a multi-object wait for native processes.
+- GAP: no signals. Closing the window hangs up the PTY, so the shell
+  reads end of file and exits, but a program that ignores its terminal
+  keeps running. `Ctrl+C` is the byte `0x03` for the foreground program.
+- GAP: only code points `0x20..0xFF` have glyphs; anything else draws the
+  placeholder box. Double-width and combining characters are not laid out.
+- GAP: no mouse reporting and no text selection (copy takes the whole
+  visible screen). Resize clips and pads; it does not reflow wrapped lines.
+- GAP: `F1`, `F3` and several Ctrl chords are taken by the desktop's
+  global shortcut table before any window sees them.
+- GAP: no Start-menu or taskbar entry, and one instance (it is a service
+  row). Starting it takes an administrator kernel shell; the console
+  `usershell` cannot start it, because the programs it starts run with
+  the least-privilege profile (`DUET_SPAWN_FLAG_LEAST_PRIV`), which has
+  no `kCapInput`. The kernel's built-in `Terminal` app is unchanged and remains the
+  default terminal.
+- It runs with the trusted service profile, as every legacy manifest row
+  does; it needs `kCapInput` for modifier state and the clipboard.
+
 ## Adding a new portable app
 
 ```bash
@@ -102,6 +211,7 @@ Every app links against it via the `duetos_native_app()` helper.
 - `<stdio.h>` — `puts_str`, `puts_char`, `println`, `print_int`, `print_hex`, `print_fmt`
 - `<setjmp.h>` — `setjmp`, `longjmp`
 - `<duet/syscall.h>` — raw `int 0x80` numbers + `errno` constants for code that wants to bypass the wrappers
+- `<duet/pty.h>` — pseudo-terminals: `duet_pty_open_master`, `duet_pty_open_slave`, `duet_pty_ioctl`, `duet_pty_poll`, `duet_isatty`, `duet_file_open`, the termios / winsize structs and request codes
 
 `print_fmt`'s spec subset: `%s`, `%c`, `%d`, `%ld`, `%u`, `%lu`,
 `%x`, `%lx`, `%p`, `%%`. No width specifiers, no precision, no
@@ -202,7 +312,9 @@ Pascal-cased symbol convention: `<name>` → `<Name>` →
   Add when a workload depends on it.
 - No userland heap. `print_fmt` and friends use stack-bound
   buffers (`char buf[24]` etc.). A `malloc` lands when something
-  needs it — defer.
+  needs it — defer. The stack is one 4 KiB page and the image is
+  one R+X segment (no writable globals), so an app with real state
+  maps it with `SYS_VM_ALLOCATE` (`netd`, `duet-term`).
 - No SSE / FPU registers. `-mgeneral-regs-only` is enforced
   because the kernel's userland fpu init isn't on by default.
 - ELF loader is single-PT_LOAD only (the v0 contract). Multi-

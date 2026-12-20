@@ -421,28 +421,57 @@ __declspec(dllexport) INT shutdown(SOCKET s, INT how)
     }
     return 0;
 }
+/* Options the kernel maps (kSockOpSetOpt / kSockOpGetOpt, Winsock numbering): SO_KEEPALIVE, SO_REUSEADDR at
+ * SOL_SOCKET and TCP_NODELAY at IPPROTO_TCP. Anything else is accepted and ignored.
+ * GAP: SO_LINGER, SO_RCVTIMEO, SO_SNDTIMEO, SO_RCVBUF, SIO_KEEPALIVE_VALS and the rest are ignored. */
+static int ws2_opt_is_mapped(INT lvl, INT opt)
+{
+    if (lvl == (INT)0xFFFF)
+        return opt == 0x0008 || opt == 0x0004;
+    if (lvl == 6)
+        return opt == 0x0001;
+    return 0;
+}
 __declspec(dllexport) INT setsockopt(SOCKET s, INT lvl, INT opt, const void* v, INT vl)
 {
-    /* Accept-and-ignore: return success without issuing a syscall.
-     * GAP (DEFERRED): SYS_SOCKET_OP has no option op (ops 1-18 cover
-     * create/bind/connect/listen/accept/send/recv/shutdown/close/names/
-     * resolve/poll/event binding/IOCP), so SO_* / TCP_* values have
-     * nowhere to go; needs a kernel socket-option op. */
-    (void)s;
-    (void)lvl;
-    (void)opt;
-    (void)v;
-    (void)vl;
+    if (!ws2_opt_is_mapped(lvl, opt))
+        return 0;
+    if (v == 0 || vl < 1)
+    {
+        g_wsa_last_error = WSAEFAULT;
+        return SOCKET_ERROR;
+    }
+    /* Winsock passes BOOL (4 bytes) but some callers pass a single BOOLEAN byte. */
+    INT val = (vl >= (INT)sizeof(INT)) ? *(const INT*)v : (INT)(*(const unsigned char*)v);
+    long long rv = ws2_op(19 /* kSockOpSetOpt */, (long long)s, (long long)lvl, (long long)opt, (long long)val, 0);
+    if (rv < 0)
+    {
+        g_wsa_last_error = wsa_translate_errno(rv);
+        return SOCKET_ERROR;
+    }
     return 0;
 }
 __declspec(dllexport) INT getsockopt(SOCKET s, INT lvl, INT opt, void* v, INT* vl)
 {
-    (void)s;
-    (void)lvl;
-    (void)opt;
-    (void)v;
-    if (vl)
-        *vl = 0;
+    if (!ws2_opt_is_mapped(lvl, opt))
+    {
+        if (vl)
+            *vl = 0;
+        return 0;
+    }
+    if (v == 0 || vl == 0 || *vl < (INT)sizeof(INT))
+    {
+        g_wsa_last_error = WSAEFAULT;
+        return SOCKET_ERROR;
+    }
+    long long rv = ws2_op(20 /* kSockOpGetOpt */, (long long)s, (long long)lvl, (long long)opt, 0, 0);
+    if (rv < 0)
+    {
+        g_wsa_last_error = wsa_translate_errno(rv);
+        return SOCKET_ERROR;
+    }
+    *(INT*)v = (INT)rv;
+    *vl = (INT)sizeof(INT);
     return 0;
 }
 /* select: readiness multiplex over kSockOpPollEvents (the same producer

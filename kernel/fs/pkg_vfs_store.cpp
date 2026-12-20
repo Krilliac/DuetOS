@@ -87,10 +87,13 @@ constinit u8 g_db_io_scratch[kPkgDbMaxSerializedBytes] = {};
 // Global kernel ops bridge state in BSS (guarded by g_ops_lock).
 constinit PkgDatabase g_pkg_db{};
 constinit security::session::SessionManager g_ops_session_mgr{};
+// GAP: one global RDP session, so the TCP listener serves one client at a time and an admin must `rdp init` + `rdp bind` before a client can activate -- revisit with per-connection sessions
 constinit net::rdp::RdpServerSession g_rdp_session{};
 constinit PkgVfsStore g_pkg_vfs_store{};
 constinit PkgIndex g_ops_index_scratch{};
 constinit PkgInstallPlan g_ops_plan_scratch{};
+// GlobalPkgRemove's planned post-removal database (guarded by g_ops_lock).
+constinit PkgDatabase g_ops_remove_scratch{};
 constinit u32 g_rdp_bound_sid = security::session::kInvalidSessionId;
 constinit bool g_ops_initialized = false;
 
@@ -1787,6 +1790,8 @@ const char* PkgMgrStatusName(PkgMgrStatus st)
         return "ConflictInstalled";
     case PkgMgrStatus::DowngradeRejected:
         return "DowngradeRejected";
+    case PkgMgrStatus::LabOnly:
+        return "LabOnly";
     default:
         return "Unknown";
     }
@@ -1999,27 +2004,69 @@ PkgMgrStatus GlobalPkgSetPinned(const char* name, bool pinned)
     return PkgMgrStatus::Ok;
 }
 
-PkgMgrStatus GlobalPkgRemove(const char* name, bool force_cascade, u32* out_removed)
+PkgMgrStatus GlobalPkgRemove(const char* name, bool force_cascade, u32* out_removed, u32* out_orphaned_payloads)
 {
+    if (out_removed != nullptr)
+    {
+        *out_removed = 0u;
+    }
+    if (out_orphaned_payloads != nullptr)
+    {
+        *out_orphaned_payloads = 0u;
+    }
     OpsLockGuard lock;
     EnsureGlobalOpsInitLocked();
-    const PkgStoreOps ops = MakePkgStoreOps(&g_pkg_vfs_store);
-    const PkgMgrStatus st = RemovePackage(g_pkg_db, g_ops_session_mgr, name, force_cascade, &ops, out_removed);
+    // installed.db must never name an erased payload (triage B46). Erasing
+    // first and saving after left one behind whenever the cascade stopped at
+    // a failed erase (no save at all) or the save failed (the payloads were
+    // gone, the on-disk db still named them, memory already disagreed with
+    // disk). So: plan the removal on a copy (pins and dependents checked, no
+    // store), persist that copy, publish it, and only then erase payloads. A
+    // failed save changes nothing; a failed erase leaves a payload no db
+    // entry names (an orphan, counted for the caller, overwritten by a later
+    // install of that package), never a db entry without its payload.
+    g_ops_remove_scratch = g_pkg_db;
+    u32 removed = 0u;
+    const PkgMgrStatus st =
+        RemovePackage(g_ops_remove_scratch, g_ops_session_mgr, name, force_cascade, /*store=*/nullptr, &removed);
     if (st != PkgMgrStatus::Ok)
     {
         return st;
     }
-    if (SavePkgDatabase(g_pkg_db, g_pkg_vfs_store.backend, kPkgInstalledDbPath) != PkgDbIoStatus::Ok)
+    if (SavePkgDatabase(g_ops_remove_scratch, g_pkg_vfs_store.backend, kPkgInstalledDbPath) != PkgDbIoStatus::Ok)
     {
         return PkgMgrStatus::StoreCommitFailed;
+    }
+    // RemovePackage only zeroes slots (never compacts), so slot i names the
+    // same package in both copies.
+    const PkgStoreOps ops = MakePkgStoreOps(&g_pkg_vfs_store);
+    u32 orphaned = 0u;
+    for (u32 i = 0u; i < kMaxPkgEntries; ++i)
+    {
+        if (!g_pkg_db.entries[i].installed || g_ops_remove_scratch.entries[i].installed)
+        {
+            continue;
+        }
+        if (!ops.erase(g_pkg_db.entries[i].name, ops.ctx))
+        {
+            ++orphaned;
+        }
+    }
+    g_pkg_db = g_ops_remove_scratch;
+    if (out_removed != nullptr)
+    {
+        *out_removed = removed;
+    }
+    if (out_orphaned_payloads != nullptr)
+    {
+        *out_orphaned_payloads = orphaned;
     }
     return PkgMgrStatus::Ok;
 }
 
-PkgMgrStatus GlobalPkgInstallFromSignedIndex(const u8* index_data, u32 index_len, const u8* hmac_key, u32 hmac_key_len,
-                                             const u8 expected_hmac[crypto::kSha256DigestBytes],
-                                             const char* target_name, PkgPayloadProvider provider, void* provider_ctx,
-                                             u32* out_installed_count)
+PkgMgrStatus GlobalPkgInstallFromSignedIndex(const u8* index_data, u32 index_len, const u8 key_id[kPkgIndexKeyIdBytes],
+                                             const u8 sig[kPkgIndexSigBytes], const char* target_name,
+                                             PkgPayloadProvider provider, void* provider_ctx, u32* out_installed_count)
 {
     if (out_installed_count != nullptr)
     {
@@ -2033,8 +2080,9 @@ PkgMgrStatus GlobalPkgInstallFromSignedIndex(const u8* index_data, u32 index_len
         return PkgMgrStatus::CapDenied;
     }
 
-    if (ParseSignedPkgIndex(index_data, index_len, hmac_key, hmac_key_len, expected_hmac, &g_ops_index_scratch) !=
-        PkgParseStatus::Ok)
+    // The trust anchor is the kernel's compiled-in Package-domain release key table, never a
+    // caller-supplied key: whoever supplies the index cannot also supply the key that vouches for it.
+    if (ParseEd25519SignedPkgIndex(index_data, index_len, key_id, sig, &g_ops_index_scratch) != PkgParseStatus::Ok)
     {
         return PkgMgrStatus::IndexNotVerified;
     }
@@ -2061,6 +2109,10 @@ PkgMgrStatus GlobalPkgInstallFromSignedIndex(const u8* index_data, u32 index_len
     return PkgMgrStatus::Ok;
 }
 
+#if defined(DUETOS_LAB_BUILD) && DUETOS_LAB_BUILD
+// STUB: demo-seed self-signs with a kernel-embedded HMAC key; lab builds only. A release image
+// carries neither this key nor this path; real installs verify the Ed25519 Package key table
+// (GlobalPkgInstallFromSignedIndex).
 PkgMgrStatus GlobalPkgDemoSeed(u32* out_installed_count)
 {
     if (out_installed_count != nullptr)
@@ -2113,6 +2165,17 @@ PkgMgrStatus GlobalPkgDemoSeed(u32* out_installed_count)
     }
     return PkgMgrStatus::Ok;
 }
+#else
+PkgMgrStatus GlobalPkgDemoSeed(u32* out_installed_count)
+{
+    if (out_installed_count != nullptr)
+    {
+        *out_installed_count = 0u;
+    }
+    // Release image: no demo key, no self-signing path.
+    return PkgMgrStatus::LabOnly;
+}
+#endif
 
 PkgDbIoStatus GlobalPkgSaveDb()
 {
@@ -2237,6 +2300,52 @@ net::rdp::RdpServerStatus GlobalRdpCheckAccess()
     OpsLockGuard lock;
     EnsureGlobalOpsInitLocked();
     return g_rdp_session.CheckSessionAccess();
+}
+
+net::rdp::RdpServerStatus GlobalRdpProcessPdu(const u8* in_pdu, usize in_len, u8* out_resp, usize out_cap,
+                                              usize* out_len)
+{
+    OpsLockGuard lock;
+    EnsureGlobalOpsInitLocked();
+    return g_rdp_session.ProcessClientPdu(in_pdu, in_len, out_resp, out_cap, out_len);
+}
+
+net::rdp::RdpServerStatus GlobalRdpActivate()
+{
+    OpsLockGuard lock;
+    EnsureGlobalOpsInitLocked();
+    return g_rdp_session.Activate();
+}
+
+void GlobalRdpTransportBegin()
+{
+    OpsLockGuard lock;
+    EnsureGlobalOpsInitLocked();
+    g_rdp_session.SetPlainTransportOnly(true);
+    g_rdp_session.ResetTransport();
+}
+
+void GlobalRdpSetInputSink(net::rdp::RdpInputSink sink, void* ctx)
+{
+    OpsLockGuard lock;
+    EnsureGlobalOpsInitLocked();
+    g_rdp_session.SetInputSink(sink, ctx);
+}
+
+net::rdp::RdpServerState GlobalRdpState()
+{
+    OpsLockGuard lock;
+    EnsureGlobalOpsInitLocked();
+    return g_rdp_session.State();
+}
+
+net::rdp::RdpServerStatus GlobalRdpScanTiles(u8* prev_fb, const u8* curr_fb, u16 fb_w, u16 fb_h, u32 fb_stride_bytes,
+                                             net::rdp::RdpTileSink sink, void* sink_ctx)
+{
+    OpsLockGuard lock;
+    EnsureGlobalOpsInitLocked();
+    return g_rdp_session.ScanAndEncodeDirtyTiles(prev_fb, curr_fb, fb_w, fb_h, fb_stride_bytes,
+                                                 net::rdp::kRdpDefaultTileDim, /*use_rle=*/true, sink, sink_ctx);
 }
 
 void PkgRdpOpsSelfTest()

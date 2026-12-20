@@ -75,9 +75,10 @@ device DMA at boot. Operators opt in per build:
 | Flag | Effect | Accessor |
 |------|--------|----------|
 | `DUETOS_IOMMU_ENABLE` | Allows `IommuEnableAtBoot` to flip translation on (still requires a discovered IOMMU) | `VtdEnableRequested()` / `IommuEnableEffective()` |
-| `DUETOS_IOMMU_REQUIRE` | A failed `IommuEnableAtBoot` **panics** instead of silently leaving translation off — the deployment-safety gate release builds set so the kernel refuses to run without IOMMU protection. A Strict boot that refuses strict isolation (default domain not unity-only) counts as a failed enable. | `IommuRequireEffective()` |
+| `DUETOS_IOMMU_REQUIRE` | A failed `IommuEnableAtBoot` **panics** instead of silently leaving translation off — the deployment-safety gate release builds set so the kernel refuses to run without IOMMU protection. A Strict boot that refuses strict isolation (default domain not unity-only) counts as a failed enable. A DMAR/IVRS table that is present but was refused by the parser (malformed, truncated, overflowed; `DmarTableRejected()` / `IvrsTableRejected()`) also panics at the boot site (`IommuApplyFirmwareTableVerdict`): without a usable table there is no remapping unit to enable. | `IommuRequireEffective()` |
 
 `IommuEnableEffective()` = `VtdEnableRequested() && IommuDetectedVendor() != None`.
+`iommu=off` is decided by the resolved boot policy only (`BootIommuEnableSkipped`): the last `iommu=` token wins, so `iommu=off iommu=strict` boots Strict.
 The boot site, not the driver, is responsible for consulting these gates;
 `VtdProgramAndEnable()` does **not** check the build flag itself.
 
@@ -106,6 +107,8 @@ DRHD entries (`DmarDrhd`, each a distinct IOMMU MMIO base + segment), and RMRR
 entries (`DmarRmrr`, regions any page tables **must** identity-map — legacy USB,
 VGA hand-off).
 
+**Fail closed.** The Rust walkers refuse the whole table (`ok=0`, struct zeroed, `DmarPresent()` false) on a bad structure length, a stray tail shorter than a structure header, a DRHD/RMRR shorter than its fixed part, more than 32 DRHD or 32 RMRR (arrays are fixed), or a walk past 256 structures. Previously the walk stopped at the first bad record and still reported success, so a dropped DRHD left a unit unprogrammed or a dropped RMRR left a reserved region unmapped. An incomplete device-scope list inside an otherwise valid structure stays a per-structure `scope_incomplete` flag (handled by the RMRR/DRHD scope fallbacks).
+
 ### Intel VT-d register decode — `kernel/drivers/iommu/vtd.h`
 
 `VtdInit()` maps each DRHD's MMIO window via `mm::MapMmio` and decodes the
@@ -127,14 +130,29 @@ iova)` is a software walk that simulates the hardware translation for tests.
   advertises. 4-level (48-bit) is a future slice.
 - Memory cost: **12 KiB per IOMMU** (root + shared context + shared PDPT of
   512×1 GiB identity leaves). All 256 root entries share one context table.
+  The 1 GiB (level-3 PS) leaves need SLLPS 1 GiB support on every unit
+  (`VtdAllIommusSupport1G`); without it the base window is built from 2 MiB
+  leaves (one extra PD page per GiB, about 2 MiB of tables) and a unit with
+  neither leaf size fails the build with `Unsupported` (the 4 KiB alternative
+  would need about 1 GiB of tables).
 
 ### AMD IVRS parser — `kernel/drivers/iommu/ivrs.h`
 
 Mirror of the DMAR parser for AMD. `IvrsInit()` walks the ACPI IVRS table
 (Rust `duetos_ivrs` crate), surfacing `IvrsPresent()`, `IvrsInfo()` (the
-IVinfo bitfield), IVHD entries (each an AMD-Vi IOMMU, with a cached EFR image
+IVinfo bitfield), IVHD entries (one per IVHD block, with a cached EFR image
 for extended types 0x11/0x40), and IVMD entries (must-identity-map regions,
-AMD's analogue of RMRR).
+AMD's analogue of RMRR). Firmware describes one IOMMU with a block of every
+type it supports (QEMU: 0x10 and 0x11, same register base), so `AmdViInit`
+registers one unit per register base, the highest block type
+(`amdvi::AmdViSelectIvhdUnits`, as Linux's
+`get_highest_supported_ivhd_type`), and logs
+`[amdvi] ivhd blocks=<n> units=<m> (lower-type blocks for the same IOMMU ignored)`.
+Registering each block programmed one register file twice: the second
+CmdBase/EventBase write won, so the first unit's completion waits timed out
+and its event drain read a buffer the hardware no longer used.
+
+The walker is fail-closed like the DMAR one: a bad block length, stray tail, IVHD/IVMD shorter than its fixed part (40 bytes for types 0x11/0x40), more than 32 IVHD or 32 IVMD (duplicate IVHD blocks for the same (segment, base) are deduplicated rather than counted twice), or a walk past 256 blocks refuses the table (`ok=0`).
 
 ## Threading & Locking Model
 
@@ -270,14 +288,184 @@ Passthrough and Off are unchanged; with no IOMMU or translation inactive every
 - **Smoke:** `IOMMU_STRICT=1 [IOMMU_INTREMAP=1] [IOMMU_FAULT_PROBE=1]
   IOMMU_VENDOR=intel|amd|none tools/test/iommu-smoke.sh`, plus the
   `IOMMU_MODE=passthrough` and `IOMMU_VIRTIO_PLATFORM=0` negative controls.
+  CI runs the default (`IOMMU_VENDOR=intel`, no strict/intremap) as a
+  `build.yml` `tool-smokes` leg, plus two strict Intel legs:
+  `iommu-bridge-alias-smoke.sh` and `iommu-fault-probe-smoke.sh`
+  (`IOMMU_STRICT=1 IOMMU_FAULT_PROBE=1`). The intremap, AMD and
+  negative-control variants are run by hand. GAP: the AMD strict and AMD
+  fault-probe legs are not CI legs, because QEMU's amd-iommu enforces
+  translation only with `dma-remap=on` (10.2+); add them once the CI
+  runner's QEMU is that new.
+
+## AMD-Vi event-log interrupt
+
+`AmdViArmEventIrq` (boot, right after `IoApicInit`) gives every enabled
+segment-0 AMD-Vi unit with its event log on one shared pool vector: it sets
+Bus Master Enable on the IOMMU's own PCI function, programs its MSI
+capability (compatibility format, fixed, edge, BSP destination; clears a
+firmware-set per-vector mask) and sets Control.EventIntEn
+(`[amdvi] event irq armed vector=.. units=..`). It is silent when no unit
+is eligible (Intel, `iommu=off`, failed enable).
+
+- Every drain of a live unit, from `AmdViHandleEventIrq` on any CPU or from
+  `AmdViPollEvents`, goes through one per-unit busy/pending pair: a drainer
+  that finds the unit busy sets `pending` and leaves, and the holder drains
+  again after releasing (bounded passes). A record logged mid-drain is
+  neither lost nor replayed. The raw `AmdViDrainEventsOnMmio` is for
+  synthetic windows only.
+- The drain acknowledges EventLogInt/EventOverflow before reading the tail,
+  so an event logged after the snapshot signals again.
+- The IRQ path writes no serial. I/O page faults go to the fault ring;
+  other events are kept and printed by the next `AmdViPollEvents`
+  (`(drained at irq ...)`), together with a one-shot
+  `[amdvi] event irq delivered vector=..` sentinel and, once the handler
+  has drained a page fault record, a one-shot
+  `[amdvi] event irq drained fault records=<n>` line.
+- The IRQ captures into the fault ring (no hardware event-log overflow);
+  reporting stays at heartbeat cadence, same as VT-d, and ring-lap drops
+  stay counted.
+- `AmdViDisableOnMmio` clears EventIntEn with the other enables.
+- **Rate limit.** The MSI is pinned to the BSP and a device that keeps
+  faulting raises one interrupt per record. Each unit gets
+  `kAmdViEventIrqBurstPerPoll` (32) IRQ drains that take records per poll
+  interval; the next one clears that unit's Control.EventIntEn and the
+  handler stops draining the unit. `AmdViPollEvents` (heartbeat
+  `IommuFaultPoll`, 5 s) opens a new window, sets EventIntEn again (only if
+  it was set and the unit still has IommuEn and EventLogEn) and drains what
+  is left; it prints `[amdvi] event irq storm: interrupt masked until this
+  poll, re-armed (throttles=<n>)` for the first four. An IRQ that finds no
+  record does not count: QEMU raises the MSI per `COMPLETION_WAIT`. Every
+  read-modify-write of the Control register (enable, disable, arm, the IRQ
+  throttle, the poll re-arm) holds one IRQ-safe leaf lock.
+  `AmdViEventIrqThrottleCount` counts the masks.
+- The VT-d fault interrupt has the same limit
+  (`kVtdFaultIrqBurstPerPoll`): past the burst `VtdHandleFaultIrq` sets the
+  unit's FECTL.IM and stops draining it, and `VtdFaultPoll` unmasks and
+  drains (`[vtd] fault irq storm: ...`, `VtdFaultIrqThrottleCount`).
+  Host test: `tests/host/test_vtd_fault_irq_ratelimit.cpp`.
+- Proof: `tests/host/test_amdvi_event_irq.cpp` and
+  `IOMMU_VENDOR=amd IOMMU_STRICT=1 IOMMU_FAULT_PROBE=1 tools/test/iommu-smoke.sh`
+  (armed line, `units=1`, and `[amdvi] event irq delivered`). The
+  delivered sentinel proves the IOMMU's MSI is routed to the handler, not
+  that the probe's fault came through it: QEMU raises the same MSI for every
+  `COMPLETION_WAIT` with the i bit (the kernel sets it on every flush wait)
+  even with Control.ComWaitIntEn clear, so strict runs without any fault
+  print it too. The fault-specific proof is the second one-shot line,
+  `[amdvi] event irq drained fault records=<n>`: `AmdViEventIrqFaultCount`
+  counts IO_PAGE_FAULT records drained by the interrupt handler itself (a
+  poll-drained record does not count), and the AMD probe legs require
+  n > 0. The host test covers the same counter. The smoke passes
+  `dma-remap=on`
+  (QEMU 10.2+) or `pt=off` (QEMU 9.2/10.0) so the emulator really translates
+  the AHCI's DMA. On QEMU 10.2.0 .. 11.1.x the probe verdict is BLOCKED and
+  the smoke matches the fault by requester id, not address (GAP below).
+  QEMU 11.2.0 logs the real address, one IO_PAGE_FAULT per 4-byte store, so
+  the probe prints PASS and the smoke matches the fault lines by the probe's
+  4 KiB frame (a local QEMU 11.2.0 boot of the same image, 2026-12-20:
+  `[dma-fault-probe] PASS bdf=00:1f.2 addr=0x00000000101101fc ... fault=1
+  unchanged=1`, four `[iommu] DMA fault ... addr=0x0000000010110100..10C`
+  lines).
+
+## Requester-id aliasing
+
+A conventional PCI function behind a PCIe-to-PCI bridge reaches the IOMMU
+with the bridge's alias id (secondary bus, 00.0); behind a conventional
+PCI-to-PCI chain it carries the topmost bridge's own id; root and switch
+ports forward the id unchanged (`kernel/drivers/pci/pci_dma_alias.h`,
+resolved over the device table by `pci::PciDmaAlias`).
+
+- `DmaOpsAttach` claims every requester id a function can use: its own id
+  and, when aliased, the alias id. The alias id gets a second domain, and
+  every map and unmap on the handle is mirrored there (a failed alias map
+  rolls the own map back), so both ids translate exactly the driver's
+  buffers. Detach destroys both domains fail-closed.
+- A claim is refused, fail-closed, when either id is already claimed by
+  another function (as own id or as alias), was given identity by the
+  legacy walk, or already has a domain created outside the DMA ops.
+  Without that refusal `IommuCreateDeviceDomain` (idempotent per id) would
+  hand the second function the first one's domain.
+- The resolver trusts the bus-number registers only when they form one
+  well-nested tree: the parent of a bus must be the only type-1 function
+  claiming it, be a PCI-to-PCI bridge by class (06h/04h), and have its
+  [secondary, subordinate] window above its own bus and inside its own
+  parent's window. Anything else (a second claimant, an out-of-range claim,
+  a non-bridge class) is `Untrusted`: a hot-plugged or compromised function
+  could otherwise name its own id as a victim's alias and receive the
+  victim's mirrored buffers. `DmaOpsAttach` refuses an `Untrusted` topology
+  (`Corrupt`) and a device table that a rescan is rewriting (`Busy`), since
+  attaching the own id alone would leave the real alias id free for another
+  function: `[iommu] domain REFUSED (untrusted bridge topology|PCI rescan in flight)`.
+  A full device table (`kMaxDevices`) is `Untrusted` too: a claimant may
+  have been dropped. The walk reads one table generation: if a rescan starts
+  or completes during it, the answer is `Busy`, never a table mixed from two
+  enumerations.
+- The legacy-identity walk first collects every type-1 function of the
+  segment, then gives each unconverted function's alias identity too
+  (`[iommu] legacy-identity alias=.. for bdf=..`) and reserves both ids. On
+  an `Untrusted` topology the function keeps its own identity and its alias
+  gets none (`[iommu] legacy-identity alias REFUSED (untrusted bridge topology)`).
+- A detach that fails keeps the claim (ids reserved, re-attach `Busy`), so
+  a retried detach finds it and releases it once both domains are gone (a
+  domain already destroyed counts as gone). When the own domain was
+  destroyed and only the alias destroy failed, the claim stops answering to
+  the handle as a live DMA handle (the value is kept only for the retry):
+  the 16-bit domain-id cursor may hand that id to another function, whose
+  maps must not be mirrored into the leftover alias domain and whose detach
+  must release its own claim. The retry then destroys the alias domain only.
+- A fault on an alias id is reported under the owning function's driver tag,
+  and `IommuLastFaultFor(<own id>)` also finds a fault on the claimed alias
+  id (the AHCI DMA fault probe looks faults up by the HBA's own id).
+- Log lines: `[iommu] alias bdf=<alias> for bdf=<own> driver=<tag> id=<n>`
+  and `[iommu] domain REFUSED (requester id shared with another function)`.
+- Proof: `tests/host/test_pci_dma_alias.cpp` (resolver),
+  `tests/host/test_iommu_bridge_alias.cpp` (mirrored translation over the
+  real SLPT walker, both collision orders, legacy ids, map rollback, a
+  forged second claimant refused, rescan-in-flight refused, detach retry,
+  a reused domain id after a partial detach, including a destroy whose
+  post-detach flush failed: the unified slot is released with an error, so
+  the claim drops the id by slot state, not by result code),
+  and `tools/test/iommu-bridge-alias-smoke.sh` (`IOMMU_STRICT=1
+  IOMMU_BRIDGE_ALIAS=1 iommu-smoke.sh`, virtio-rng behind a
+  `pcie-pci-bridge`; a CI tool-smokes leg).
 
 ## Known Limits / GAPs / STUBs
 
 - **PCI segment 0 only** (`pci::DeviceAddress` has no segment).
-- **Requester-ID aliasing is not modelled:** a device behind a PCIe-to-PCI
-  bridge is blocked rather than aliased to the bridge's id.
-- **AMD event-log interrupt is not wired:** AMD faults surface at heartbeat
-  cadence.
+- **Requester-id aliases are shared, not grouped.** Two functions behind
+  one PCIe-to-PCI bridge reach the IOMMU with the same alias id and cannot
+  be isolated from each other: the second converted driver to attach is
+  refused (`[iommu] domain REFUSED ...`). There are no iommu groups.
+  Aliases come from the PCI topology only: no quirk table, and IVRS alias
+  entries (IVHD 0x42/0x43) are not consulted on AMD.
+- **Strict-mode posture change for an aliased bus.** Any function on the
+  same conventional bus emits the same alias id, including one that never
+  attaches (no driver, or a hostile card). Once a driver attaches with an
+  alias, such a function reaches every buffer that driver maps under
+  `iommu=strict`, because those maps are mirrored into the alias domain.
+  Before aliasing, its DMA was simply blocked (and the bound driver's DMA
+  faulted). This is the same exposure as a Linux iommu group. There is no
+  cmdline switch to refuse alias attaches yet.
+- **A full device table denies every strict bind.** At `kMaxDevices` (128)
+  cached functions `PciDmaAlias` answers `Untrusted` for every function,
+  because a dropped function may be a second claimant of a bus. Under
+  `iommu=strict` no DMA driver then binds, at boot or after a rescan. This
+  fails closed; it is logged once as `device table full (kMaxDevices
+  functions): requester-id aliases unprovable, ...`.
+- **Root-bus bridges are checked against their own bus only.** A type-1
+  function on a root bus can claim any higher bus number; the host-bridge
+  bus ranges (ACPI `_CRS`) are not recorded, so a lie there is caught only
+  when it collides with a real claimant. On a machine with a second root
+  bus, a hostile class 06h/04h function on one root bus that names the
+  other root bus as its secondary is that bus's only claimant and becomes
+  the alias parent of every function there. Config space alone cannot tell
+  this from a real bridge (a conventional bridge on bus 0 with cards behind
+  it looks the same); closing it needs the host bridges' `_BBN` / `_CRS`
+  bus ranges from the ACPI namespace, which the kernel does not walk yet.
+- **AMD event-log interrupt: segment 0, compatibility MSI only.** Units on
+  a non-zero PCI segment, XT-interrupt-only units and a BSP APIC id above
+  0xFF stay heartbeat-polled (`[amdvi] event irq unavailable ...`). The MSI
+  and EventIntEn are not re-armed after S3 (DuetOS has no AMD-Vi resume
+  path yet).
 - **AMD fault events are not observable under QEMU before 10.2.0.** QEMU's
   amd-iommu up to v10.1 (`hw/i386/amd_iommu.c`, `amdvi_page_walk`) returns
   without calling `amdvi_page_fault` when the walk reads an all-zero PTE, so a
@@ -291,6 +479,26 @@ Passthrough and Off are unchanged; with no IOMMU or translation inactive every
   QEMUs still require PASS with the matching `[iommu] DMA fault` line. The AMD
   fault path (event drain -> `IommuFaultPoll`) is covered by host tests only
   until CI runs QEMU 10.2.0 or newer.
+- **QEMU amd-iommu translates nothing by default from 10.2.0.** Its
+  `dma-remap` property (default off) keeps every emulated device in
+  passthrough; QEMU 9.2 and 10.0 did the same while the x86-iommu `pt`
+  property was on (its default). The strict AMD smoke legs pass `dma-remap=on`
+  or `pt=off`, whichever the device lists. AMD strict runs before that change
+  (2026-12-20) checked domain creation only; their no-fault assertions held
+  on an emulator that let every DMA through.
+- **QEMU 10.2.0 .. 11.1.x zero the IO_PAGE_FAULT address.**
+  `hw/i386/amd_iommu.c` `amdvi_setevent_bits(evt, addr, 64, 64)` builds its
+  mask as `MAKE_64BIT_MASK(64, 64)`, a shift by 64 (v11.2.0 uses the in-word
+  bit position). Every QEMU version also writes the access permissions
+  (`IOMMU_WO` = 2 for a device write) into the low flag bits (GN/NX) instead
+  of RW (bit 5), and reports the requester as `devfn` without the bus. The
+  kernel decodes the record per the AMD spec, so the probe's write reads
+  `[iommu] DMA fault vendor=amd sid=00:1f.2 driver=ahci
+  addr=0x0000000000000000 reason=0a rw=r`, the probe cannot match its frame
+  and prints `BLOCKED ... unchanged=1`. On those versions `iommu-smoke.sh`
+  accepts BLOCKED only with that zero-address line for the probe's own
+  requester id plus the event-irq sentinel, and prints a `GAP` line. The
+  kernel does not special-case the emulator.
 - **Strict refuses a default domain that is not unity-only.** If the
   vendor paging state does not confirm the default domain is unity-only after
   enable, the boot logs `[iommu] strict: default domain NOT unity-only ...
@@ -320,6 +528,7 @@ Passthrough and Off are unchanged; with no IOMMU or translation inactive every
 |---------|--------------------|
 | `[dmar] present=0` / `[ivrs] present=0` under QEMU | No IOMMU emulated. Launch with `-device intel-iommu` (Intel) to exercise the VT-d path. |
 | Device DMA breaks after enabling `DUETOS_IOMMU_ENABLE` | An RMRR/IVMD region the firmware requires wasn't identity-mapped, or the device needs a region outside the 0..512 GiB identity window. Check the `[vtd]`/`[dmar]` boot lines for the RMRR list. |
+| Boot panics in `boot/iommu` with "DMAR/IVRS table was rejected" | `DUETOS_IOMMU_REQUIRE` is set and firmware handed over a malformed or truncated DMAR/IVRS; the `[dmar] present=no (parse rejected the table)` line precedes it. Fix the firmware table (BIOS update) or boot a non-REQUIRE kernel. |
 | Boot panics in `boot/iommu` | `DUETOS_IOMMU_REQUIRE` is set but `IommuEnableAtBoot` failed — read the preceding `[iommu]`/`[vtd]` lines for the failing step (map failed, `RTPS`/`TES` timeout, paging not built). |
 | `VtdProgramAndEnable` returns `Timeout` | `GSTS.RTPS` or `GSTS.TES` didn't flip within the hardware bound — usually a wrong RTADDR or a register window mapped at the wrong offset. |
 

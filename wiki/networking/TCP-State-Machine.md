@@ -309,33 +309,51 @@ a time.
   IRQ-save spinlock with zero raw `arch::Cli`/`arch::Sti` calls
   (`tools/test/test-net-tcp-irqsave-contract.py`); per-bucket spinlocks
   remain a future contention optimization.
-- **No Nagle coalescing.** `DrainSendBuffer` sends a short tail at
-  once even with data in flight (RFC 9293 3.7.4 SHLD-7 not
-  implemented), so every connection behaves as `TCP_NODELAY`.
-  The socket option round-trips through `opt_tcp_nodelay`, but
-  `tcp::SetNoDelay` has no caller and `Tcb::nodelay` is never read.
-  Default-on Nagle waits until the in-kernel TLS / HTTP / DRSH
-  senders set NODELAY, so they cannot stall behind a peer's
-  delayed ACK.
-- **No sender-side silly-window avoidance.** The same loop clamps
-  each segment to the remaining send window with no minimum
-  (RFC 9293 3.8.6.2.1 MUST-38 not implemented), so a peer that
-  advertises a window of a few bytes receives one tiny full-header
-  segment per retransmit slot. It is bounded (at most
-  `kRtxQueueMax` segments in flight, each payload clamped to the
-  segment buffer), so it is a throughput / packet-amplification
-  weakness open to a remote peer, not a memory-safety or hang
-  issue. It lands with Nagle, which needs the same queued-tail
-  decision.
-- **Half-open recovery is RST-only.** When a connection's peer
-  vanishes mid-stream, the retransmit timer eventually times out
-  and we send RST. The keepalive timer exists (`tcp::SetKeepAlive`),
-  but no socket option reaches it yet (`SO_KEEPALIVE` is not
-  plumbed: Linux `setsockopt` accepts and drops it, and ws2_32
-  `setsockopt` ignores every option because `SYS_SOCKET_OP` has no
-  option op), so in practice no connection sends keepalives.
-  `sock_opt_smoke` reports `SO_KEEPALIVE` as `ACCEPTED-IGNORED`
-  rather than `PASS` for that reason.
+- **Keep-alive tunables are fixed.** `TCP_KEEPIDLE` / `TCP_KEEPINTVL` /
+  `TCP_KEEPCNT` (Linux, accepted and dropped) and Win32
+  `SIO_KEEPALIVE_VALS` do not exist; the RFC 1122 defaults below are
+  the only values. ws2_32 `setsockopt` / `getsockopt` reach the kernel for
+  `SO_KEEPALIVE`, `SO_REUSEADDR` and `TCP_NODELAY` through `SYS_SOCKET_OP`
+  sub-ops `kSockOpSetOpt` (19) / `kSockOpGetOpt` (20); other options are
+  accepted and ignored.
+
+## Sender policy (Nagle + silly-window avoidance)
+
+`DrainSendBuffer` gates every segment on `SenderMaySend`
+([`tcp_send_policy.h`](../../kernel/net/tcp_send_policy.h), pure and
+host-tested). With D = queued bytes, U = usable window, Fs = half of
+`Max(SND.WND)` the peer ever offered, a segment goes out when:
+
+1. `min(D, U)` fills a maximum-sized segment, or
+2. all of D fits in U and either nothing is in flight or `TCP_NODELAY`
+   (or a queued close) pushes it (Nagle, RFC 9293 3.7.4 SHLD-7), or
+3. `min(D, U) >= Fs` (MUST-38, RFC 9293 3.8.6.2.1), or
+4. the override timeout fired.
+
+Nagle is on by default for every stream socket (POSIX / Winsock
+parity); `TCP_NODELAY` lifts only condition 2's wait, never MUST-38.
+The in-kernel TLS, HTTP, wget, NFS, revocation-fetch and DRSH senders
+call `SocketSetTcpNodelay(idx, true)` so they never wait on the peer's
+delayed ACK. Switching NODELAY on pushes a tail Nagle was holding.
+
+A tail held by SWS avoidance with nothing in flight gets no ACK to
+re-enter the drain, so the persist deadline doubles as the override
+timeout (`kSwsOverrideMs` = 500 ms, bounded by the RTO): when it fires
+with the window open `TimerTick` releases one segment.
+
+## Keep-alive
+
+`SO_KEEPALIVE` (Linux `setsockopt`) is stored on the socket
+(`opt_keepalive`), forwarded to every TCB the socket commits (connect,
+and accept; a child inherits the listener's value), and applied by
+`tcp::SetKeepAlive`, which is idempotent. After 2 h
+(`kKeepAliveIdleMs`) without an acceptable segment from the peer the
+timer sends an empty ACK at `snd_una - 1` every 75 s; the 9th
+unanswered probe is followed by RST and the TCB is freed. Any segment
+that passes the RFC 9293 3.10.7.4 acceptability test re-arms the idle
+deadline and clears the unanswered count (`NoteKeepAliveActivity`,
+before the dup-ACK legs, so a probe reply counts). It never fires
+while data is outstanding: the retransmit timer owns liveness then.
 
 ## Reading the source
 

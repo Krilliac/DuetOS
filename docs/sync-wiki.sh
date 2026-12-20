@@ -180,11 +180,16 @@ collect_inventory() {
     # work tree (e.g. git missing from PATH, non-git directory, or MSYS path
     # conversion disabled). Exit code 0 = matches found, 1 = zero matches;
     # exit >= 2 is a fatal git-grep error.
+    # The marker scope is code only (prose that quotes the marker is not a
+    # gap). Kept byte-identical with tools/dev/invariant-check.sh; pinned by
+    # tools/test/test-wiki-marker-scope-contract.py.
+    MARKER_SCAN_DIRS=(kernel userland drivers subsystems)
     count_git_grep() {
         local git_cmd="$1" root="$2" pat="$3"
+        shift 3
         local out rc
         set +e
-        out=$("$git_cmd" -C "$root" grep -nE "$pat" 2>/dev/null)
+        out=$("$git_cmd" -C "$root" grep -nE "$pat" -- "$@" 2>/dev/null)
         rc=$?
         set -e
         if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
@@ -229,8 +234,18 @@ collect_inventory() {
         rm -f "$tmpfile"
         exit 1
     fi
-    if ! STUB_COUNT=$(count_git_grep "$marker_git" "$marker_root" "$stub_pattern") ||
-       ! GAP_COUNT=$(count_git_grep "$marker_git" "$marker_root" "$gap_pattern"); then
+    local marker_paths=() d
+    for d in "${MARKER_SCAN_DIRS[@]}"; do
+        [ -d "$PROJECT_ROOT/$d" ] && marker_paths+=("$d")
+    done
+    # An empty pathspec would silently widen git grep to the whole repo.
+    if [ ${#marker_paths[@]} -eq 0 ]; then
+        log_error "no marker scan dirs found under '$PROJECT_ROOT'" >&2
+        rm -f "$tmpfile"
+        exit 1
+    fi
+    if ! STUB_COUNT=$(count_git_grep "$marker_git" "$marker_root" "$stub_pattern" "${marker_paths[@]}") ||
+       ! GAP_COUNT=$(count_git_grep "$marker_git" "$marker_root" "$gap_pattern" "${marker_paths[@]}"); then
         log_error "cannot count STUB/GAP markers: $marker_git grep failed in '$marker_root' (refusing to write 0)" >&2
         rm -f "$tmpfile"
         exit 1

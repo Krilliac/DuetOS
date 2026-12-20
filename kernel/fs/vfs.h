@@ -192,14 +192,14 @@ struct VfsNode
     /// re-walk the FAT chain via `exfat::ExfatReadAt`.
     u32 exfat_volume_idx;
     exfat::DirEntry exfat_entry;
-    /// SMB2/SMB3-backed nodes — mount registry handle (`1..kSmb2MaxMounts`)
+    /// SMB2/SMB3-backed nodes — mount registry handle (opaque, generation-tagged)
     /// plus snapshotted size and directory flag. Canonical share-relative path
     /// lives in `backend_path`.
     u32 smb2_mount_handle;
     u64 smb2_size_bytes;
     bool smb2_is_dir;
     bool smb2_read_only;
-    /// NFSv3-backed nodes — mount registry handle (`1..kNfsMaxMounts`)
+    /// NFSv3-backed nodes — mount registry handle (opaque, generation-tagged)
     /// plus snapshotted size and directory flag. Canonical export-relative path
     /// lives in `backend_path`.
     u32 nfs_mount_handle;

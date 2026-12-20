@@ -8,26 +8,16 @@
  *   LookupAccountSidW (skipped)
  *   AdjustTokenPrivileges (skipped)
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[token_smoke] starting\r\n");
+    SmokeOut("[token_smoke] starting\r\n");
 
     HANDLE token = NULL;
     BOOL ok = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token);
-    Out("[token_smoke] OpenProcessToken     = ");
-    Out(ok ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[token_smoke] OpenProcessToken     = ");
+    SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
 
     if (ok && token != NULL)
     {
@@ -35,8 +25,8 @@ void __cdecl mainCRTStartup(void)
         char buf[256];
         DWORD got = 0;
         BOOL g = GetTokenInformation(token, TokenUser, buf, sizeof(buf), &got);
-        Out("[token_smoke] GetTokenInformation = ");
-        Out(g || got > 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[token_smoke] GetTokenInformation = ");
+        SmokeExpect(g || got > 0, "PASS\r\n", "FAIL\r\n");
 
         CloseHandle(token);
     }
@@ -46,11 +36,10 @@ void __cdecl mainCRTStartup(void)
         char buf[64] = {0};
         DWORD sz = 64;
         BOOL u = GetUserNameA(buf, &sz);
-        Out("[token_smoke] GetUserNameA        = ");
-        Out(u && sz > 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[token_smoke] GetUserNameA        = ");
+        SmokeExpect(u && sz > 0, "PASS\r\n", "FAIL\r\n");
     }
 
-    Out("[token_smoke] done\r\n");
-    Out("[ring3-token-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[token_smoke] done\r\n");
+    SmokeFinish("ring3-token-smoke");
 }

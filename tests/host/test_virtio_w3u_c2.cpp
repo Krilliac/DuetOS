@@ -80,6 +80,7 @@ bool WaitQueueBlockTimeout(WaitQueue*, u64)
         g_block_hook();
     return false;
 }
+void SchedYield() {}
 } // namespace duetos::sched
 
 namespace
@@ -294,6 +295,8 @@ struct BalloonState
     u32 held_count;
     u32 acked_count;
     bool reset_leak_warned;
+    u32 attach_gen;
+    volatile u32 reconcile_busy;
     mm::PhysAddr held_frames[kBalloonHeldFrames];
 };
 BalloonState g_balloon = {};
@@ -355,9 +358,10 @@ bool VirtioRngDetach(pci::DeviceAddress)
 {
     return false;
 }
-bool VirtioScsiDetach(pci::DeviceAddress)
+VirtioDetachResult VirtioScsiDetach(pci::DeviceAddress addr)
 {
-    return false;
+    // 00:07.0 is a virtio-scsi function in the middle of a command.
+    return addr.device == 7 ? VirtioDetachResult::Busy : VirtioDetachResult::NotMine;
 }
 bool VirtioVsockDetach(pci::DeviceAddress)
 {
@@ -568,7 +572,7 @@ void TestParkRequiresBmeOffAndResetAck()
         FunctionBody(ReadKernel("drivers/virtio/virtio_console.cpp"), "void VirtioConsoleQuiesce(");
     EXPECT_TRUE(Contains(console, "const bool quiescent = VirtioPciParkUnclaimed(&g_console.layout);"));
     EXPECT_TRUE(Contains(console, "if (!quiescent)"));
-    const std::string scsi = FunctionBody(ReadKernel("drivers/virtio/virtio_scsi.cpp"), "void VirtioScsiQuiesce(");
+    const std::string scsi = FunctionBody(ReadKernel("drivers/virtio/virtio_scsi.cpp"), "void QuiesceHeld(");
     EXPECT_TRUE(Contains(scsi, "quiescent = VirtioPciParkUnclaimed(&parked);"));
     EXPECT_FALSE(Contains(scsi, "(void)VirtioPciParkUnclaimed"));
     const std::string vsock = FunctionBody(ReadKernel("drivers/virtio/virtio_vsock.cpp"), "void VirtioVsockQuiesce(");
@@ -936,10 +940,15 @@ void TestSingleDetachKeepsModuleGeneration()
     __atomic_store_n(&g_module_generation, 5u, __ATOMIC_RELEASE);
     g_blk = DeviceState{}; // virtio-blk not attached
     const u32 before = VirtioModuleGeneration();
-    EXPECT_TRUE(VirtioPciDetachDevice(pci::DeviceAddress{0, 4, 0, 0}));
+    EXPECT_TRUE(VirtioPciDetachDevice(pci::DeviceAddress{0, 4, 0, 0}) == VirtioDetachResult::Detached);
     // A second virtio-input worker sampled `before`; it must keep running.
     EXPECT_EQ(VirtioModuleGeneration(), before);
-    EXPECT_FALSE(VirtioPciDetachDevice(pci::DeviceAddress{0, 9, 0, 0}));
+    EXPECT_TRUE(VirtioPciDetachDevice(pci::DeviceAddress{0, 9, 0, 0}) == VirtioDetachResult::NotMine);
+    EXPECT_EQ(VirtioModuleGeneration(), before);
+    // FL-l18-virtio-scsi-eject-blocks: a busy virtio-scsi function is
+    // reported as Busy, not as "no such function" (pre-fix the dispatcher
+    // had only attached / not attached).
+    EXPECT_TRUE(VirtioPciDetachDevice(pci::DeviceAddress{0, 7, 0, 0}) == VirtioDetachResult::Busy);
     EXPECT_EQ(VirtioModuleGeneration(), before);
 
     // Whole-module shutdown is the one exit signal.

@@ -1,5 +1,6 @@
 #include "drivers/video/dialog.h"
 
+#include "drivers/input/input_source.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/cursor.h"
@@ -41,6 +42,11 @@ struct State
     char input_buf[kDialogInputMax];
     u32 input_len;
     bool focus_cancel; // false = OK focused (default), true = Cancel focused
+    // A non-Local input line (drsh desktop client) opened this dialog or fed
+    // it a key, a character or a click. Its callback then never runs on the
+    // Local line (DialogDrainResolved): the commit-point checks in the
+    // callback (admin, session owner) must see the lower authority.
+    bool remote;
 };
 
 struct PendingDialog
@@ -52,6 +58,7 @@ struct PendingDialog
     DialogResultFn cb;
     void* user;
     char input_buf[kDialogInputMax];
+    bool remote; // State::remote at resolve time
 };
 
 constinit State g_state = {};
@@ -80,6 +87,19 @@ void ResetState()
     g_state.input_buf[0] = '\0';
     g_state.input_len = 0;
     g_state.focus_cancel = false;
+    g_state.remote = false;
+}
+
+bool CalledFromRemoteLine()
+{
+    return duetos::drivers::input::CurrentDesktopInputSource() != duetos::drivers::input::InputSource::Local;
+}
+
+// Called by every entry that feeds the open dialog.
+void NoteInputLine()
+{
+    if (CalledFromRemoteLine())
+        g_state.remote = true;
 }
 
 bool IsPendingOrFiring()
@@ -125,6 +145,7 @@ void Resolve(DialogResult r)
             g_pending.result = r;
             g_pending.cb = g_state.cb;
             g_pending.user = g_state.user;
+            g_pending.remote = g_state.remote;
             for (u32 i = 0; i < kDialogInputMax; ++i)
             {
                 g_pending.input_buf[i] = g_state.input_buf[i];
@@ -154,6 +175,7 @@ bool MessageBoxOpen(const char* title, const char* body, DialogResultFn cb, void
     g_state.input_buf[0] = '\0';
     g_state.input_len = 0;
     g_state.focus_cancel = false;
+    g_state.remote = CalledFromRemoteLine();
     StoreKind(DialogKind::Message);
     SoundCueChime();
     return true;
@@ -179,6 +201,7 @@ bool InputBoxOpen(const char* title, const char* prompt, const char* default_tex
         }
     }
     g_state.input_buf[g_state.input_len] = '\0';
+    g_state.remote = CalledFromRemoteLine();
     StoreKind(DialogKind::Input);
     SoundCueChime();
     return true;
@@ -189,12 +212,24 @@ bool DialogIsActive()
     return LoadKind() != DialogKind::None;
 }
 
+bool DialogPendingNeedsRemoteLine()
+{
+    sync::SpinLockGuard guard(g_pending_lock);
+    return g_pending.pending && g_pending.remote;
+}
+
 bool DialogDrainResolved()
 {
+    // Read before the lock: the probe takes the auth lock.
+    const bool on_remote_line = CalledFromRemoteLine();
     PendingDialog item{};
     {
         sync::SpinLockGuard guard(g_pending_lock);
         if (!g_pending.pending)
+            return false;
+        // Fail closed: a dialog a Remote line opened or fed is left pending
+        // until a caller bound to the Remote line drains it.
+        if (g_pending.remote && !on_remote_line)
             return false;
         item = g_pending;
         g_pending.pending = false;
@@ -220,6 +255,7 @@ bool DialogFeedKey(u16 keycode, bool is_release, u8 /*modifiers*/)
     const DialogKind kind = LoadKind();
     if (kind == DialogKind::None || is_release)
         return kind != DialogKind::None;
+    NoteInputLine();
     using namespace duetos::drivers::input;
     const bool eq_ok = (kind == DialogKind::Message && keycode == '=');
     if (keycode == kKeyEnter || keycode == 0x0A || keycode == 0x0D || eq_ok)
@@ -259,6 +295,7 @@ bool DialogFeedChar(char c)
     const DialogKind kind = LoadKind();
     if (kind == DialogKind::None)
         return false;
+    NoteInputLine();
     const u8 uc = static_cast<u8>(c);
     if (uc == 0x0A || uc == 0x0D)
     {
@@ -296,6 +333,7 @@ bool DialogOnPress(u32 cx, u32 cy)
 {
     if (LoadKind() == DialogKind::None)
         return false;
+    NoteInputLine();
     const DialogLayout lay = CurrentLayout();
     const u32 hit = DialogHitTestButton(lay, cx, cy);
     if (hit == 1u)

@@ -18,17 +18,7 @@
  * we know that branch works. Adds attribute / find / pointer
  * coverage on top.
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 static void OutDec(unsigned long long v)
 {
@@ -49,7 +39,7 @@ static void OutDec(unsigned long long v)
             buf[len++] = rev[r - 1 - j];
     }
     buf[len] = '\0';
-    Out(buf);
+    SmokeOut(buf);
 }
 
 static int CheckSeek(HANDLE f, const char* buf, DWORD got, LARGE_INTEGER size)
@@ -84,13 +74,13 @@ static int CheckMapping(HANDLE f, const char* bytes, DWORD count)
     if (mapping && !CloseHandle(mapping))
         ok = 0;
     if (!ok)
-        Out("[fs_smoke] FAIL read-only file mapping\r\n");
+        SmokeFail("[fs_smoke] FAIL read-only file mapping\r\n");
 
     HANDLE executable = CreateFileMappingW(f, NULL, PAGE_EXECUTE_READ, 0, 0, NULL);
     if (executable)
     {
         CloseHandle(executable);
-        Out("[fs_smoke] FAIL executable file mapping accepted\r\n");
+        SmokeFail("[fs_smoke] FAIL executable file mapping accepted\r\n");
         ok = 0;
     }
     return ok;
@@ -99,71 +89,70 @@ static int CheckMapping(HANDLE f, const char* bytes, DWORD count)
 void __cdecl mainCRTStartup(void)
 {
     int all_ok = 1;
-    Out("[fs_smoke] starting\r\n");
+    SmokeOut("[fs_smoke] starting\r\n");
 
     /* CreateFileW + GetFileSizeEx + ReadFile. */
     HANDLE f =
         CreateFileW(L"/etc/version", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    Out("[fs_smoke] CreateFileW(/etc/version)  = ");
+    SmokeOut("[fs_smoke] CreateFileW(/etc/version)  = ");
     if (f == INVALID_HANDLE_VALUE)
     {
-        Out("FAIL\r\n");
-        Out("[fs_smoke] done\r\n");
-        Out("[ring3-fs-smoke] FAIL createfile\r\n");
-        ExitProcess(1);
+        SmokeFail("FAIL\r\n");
+        SmokeOut("[fs_smoke] done\r\n");
+        SmokeAbort("ring3-fs-smoke", "createfile");
     }
-    Out("PASS\r\n");
+    SmokeOut("PASS\r\n");
 
     LARGE_INTEGER sz = {0};
     BOOL gz = GetFileSizeEx(f, &sz);
-    Out("[fs_smoke] GetFileSizeEx              = ");
+    SmokeOut("[fs_smoke] GetFileSizeEx              = ");
     if (gz)
     {
-        Out("PASS sz=");
+        SmokeOut("PASS sz=");
         OutDec((unsigned long long)sz.QuadPart);
-        Out("\r\n");
+        SmokeOut("\r\n");
     }
     else
     {
-        Out("FAIL\r\n");
+        SmokeFail("FAIL\r\n");
         all_ok = 0;
     }
 
     char buf[64] = {0};
     DWORD got = 0;
     BOOL rok = ReadFile(f, buf, sizeof(buf) - 1, &got, NULL);
-    Out("[fs_smoke] ReadFile                   = ");
+    SmokeOut("[fs_smoke] ReadFile                   = ");
     if (rok && got > 0 && got < sizeof(buf))
     {
-        Out("PASS got=");
+        SmokeOut("PASS got=");
         OutDec(got);
-        Out(" content=\"");
+        SmokeOut(" content=\"");
         /* Trim at first newline for readability. */
         DWORD end = 0;
         while (end < got && buf[end] != '\r' && buf[end] != '\n')
             ++end;
         char saved = buf[end];
         buf[end] = '\0';
-        Out(buf);
+        SmokeOut(buf);
         buf[end] = saved;
-        Out("\"\r\n");
+        SmokeOut("\"\r\n");
     }
     else
     {
-        Out("FAIL\r\n");
+        SmokeFail("FAIL\r\n");
         all_ok = 0;
         got = 0;
     }
 
     /* SetFilePointer back to start. */
     DWORD pos = SetFilePointer(f, 0, NULL, FILE_BEGIN);
-    Out("[fs_smoke] SetFilePointer(0,BEGIN)    = ");
-    Out(pos == 0 ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[fs_smoke] SetFilePointer(0,BEGIN)    = ");
+    SmokeExpect(pos == 0, "PASS\r\n", "FAIL\r\n");
     all_ok &= pos == 0;
 
     if (!CheckSeek(f, buf, got, sz))
     {
-        Out("[fs_smoke] FAIL non-zero file seek or readback\r\n");
+        SmokeFail("[fs_smoke] FAIL non-zero file seek or readback\r\n");
         all_ok = 0;
     }
     all_ok &= CheckMapping(f, buf, got);
@@ -173,50 +162,50 @@ void __cdecl mainCRTStartup(void)
     if (!DuplicateHandle(GetCurrentProcess(), f, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS) || !dup ||
         !CloseHandle(dup) || !GetFileSizeEx(f, &sz2) || sz2.QuadPart != sz.QuadPart)
     {
-        Out("[fs_smoke] FAIL duplicate close or original file size\r\n");
+        SmokeFail("[fs_smoke] FAIL duplicate close or original file size\r\n");
         all_ok = 0;
     }
     if (CloseHandle(f))
-        Out("[fs_smoke] CloseHandle                = PASS (returned)\r\n");
+        SmokeOut("[fs_smoke] CloseHandle                = returned\r\n");
     else
     {
-        Out("[fs_smoke] FAIL CloseHandle(file)\r\n");
+        SmokeFail("[fs_smoke] FAIL CloseHandle(file)\r\n");
         all_ok = 0;
     }
 
     /* GetFileAttributesW. */
     DWORD attr = GetFileAttributesW(L"/etc/version");
-    Out("[fs_smoke] GetFileAttributesW         = ");
+    SmokeOut("[fs_smoke] GetFileAttributesW         = ");
     if (attr == INVALID_FILE_ATTRIBUTES)
     {
-        Out("FAIL\r\n");
+        SmokeFail("FAIL\r\n");
         all_ok = 0;
     }
     else
     {
-        Out("PASS attr=0x");
+        SmokeOut("PASS attr=0x");
         char hex[12];
         const char* h = "0123456789abcdef";
         DWORD v = attr;
         for (int i = 7; i >= 0; --i)
             hex[7 - i] = h[(v >> (i * 4)) & 0xF];
         hex[8] = '\0';
-        Out(hex);
-        Out("\r\n");
+        SmokeOut(hex);
+        SmokeOut("\r\n");
     }
 
     WIN32_FILE_ATTRIBUTE_DATA data = {0};
     if (!GetFileAttributesExA("/etc/version", GetFileExInfoStandard, &data) || data.nFileSizeLow != sz.LowPart ||
         GetFileAttributesExA("/does/not/exist", GetFileExInfoStandard, &data))
     {
-        Out("[fs_smoke] FAIL GetFileAttributesExA\r\n");
+        SmokeFail("[fs_smoke] FAIL GetFileAttributesExA\r\n");
         all_ok = 0;
     }
     data.nFileSizeLow = ~sz.LowPart;
     if (!GetFileAttributesExW(L"/etc/version", GetFileExInfoStandard, &data) || data.nFileSizeLow != sz.LowPart ||
         GetFileAttributesExW(L"/does/not/exist", GetFileExInfoStandard, &data))
     {
-        Out("[fs_smoke] FAIL GetFileAttributesExW\r\n");
+        SmokeFail("[fs_smoke] FAIL GetFileAttributesExW\r\n");
         all_ok = 0;
     }
 
@@ -224,8 +213,8 @@ void __cdecl mainCRTStartup(void)
     {
         WCHAR dir[260] = {0};
         DWORD n = GetCurrentDirectoryW(260, dir);
-        Out("[fs_smoke] GetCurrentDirectoryW     = ");
-        Out(n > 0 ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[fs_smoke] GetCurrentDirectoryW     = ");
+        SmokeExpect(n > 0, "PASS\r\n", "FAIL\r\n");
         all_ok &= n > 0;
     }
 
@@ -238,7 +227,7 @@ void __cdecl mainCRTStartup(void)
         if (needed <= 1 || n < 7 || n >= MAX_PATH || needed != n + 1 || part != full + n - 7 ||
             lstrcmpA(part, "version") != 0)
         {
-            Out("[fs_smoke] FAIL GetFullPathNameA length or file part\r\n");
+            SmokeFail("[fs_smoke] FAIL GetFullPathNameA length or file part\r\n");
             all_ok = 0;
         }
     }
@@ -249,8 +238,8 @@ void __cdecl mainCRTStartup(void)
         DWORD n = GetFullPathNameW(L"/etc/version", MAX_PATH, full, &part);
         int ok = needed > 1 && n >= 7 && n < MAX_PATH && needed == n + 1 && part == full + n - 7 &&
                  lstrcmpW(part, L"version") == 0;
-        Out("[fs_smoke] GetFullPathNameW         = ");
-        Out(ok ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[fs_smoke] GetFullPathNameW         = ");
+        SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
         all_ok &= ok;
     }
 
@@ -258,10 +247,10 @@ void __cdecl mainCRTStartup(void)
     {
         WIN32_FIND_DATAW fd = {0};
         HANDLE h = FindFirstFileW(L"/etc/*", &fd);
-        Out("[fs_smoke] FindFirstFileW(/etc/*)   = ");
+        SmokeOut("[fs_smoke] FindFirstFileW(/etc/*)   = ");
         if (h == INVALID_HANDLE_VALUE)
         {
-            Out("FAIL\r\n");
+            SmokeFail("FAIL\r\n");
             all_ok = 0;
         }
         else
@@ -271,18 +260,16 @@ void __cdecl mainCRTStartup(void)
                 ++count;
             if (!FindClose(h))
                 all_ok = 0;
-            Out("PASS entries=");
+            SmokeOut("PASS entries=");
             OutDec((unsigned long long)count);
-            Out("\r\n");
+            SmokeOut("\r\n");
         }
     }
 
-    Out("[fs_smoke] done\r\n");
+    SmokeOut("[fs_smoke] done\r\n");
     if (!all_ok)
     {
-        Out("[ring3-fs-smoke] FAIL\r\n");
-        ExitProcess(1);
+        SmokeAbort("ring3-fs-smoke", "");
     }
-    Out("[ring3-fs-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeFinish("ring3-fs-smoke");
 }

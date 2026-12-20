@@ -484,15 +484,18 @@ void IntrospectSelfTest()
         seen_max = rows[i].kind;
     }
 
-    ::duetos::arch::SerialWrite("[smoke] introspect=ok prior_present=");
-    ::duetos::arch::SerialWriteHex(s.prior_present);
-    ::duetos::arch::SerialWrite(" new=");
-    ::duetos::arch::SerialWriteHex(s.new_count);
-    ::duetos::arch::SerialWrite(" persistent=");
-    ::duetos::arch::SerialWriteHex(s.persistent);
-    ::duetos::arch::SerialWrite(" resolved=");
-    ::duetos::arch::SerialWriteHex(s.resolved);
-    ::duetos::arch::SerialWrite("\n");
+    {
+        ::duetos::arch::SerialLineGuard line;
+        ::duetos::arch::SerialWrite("[smoke] introspect=ok prior_present=");
+        ::duetos::arch::SerialWriteHex(s.prior_present);
+        ::duetos::arch::SerialWrite(" new=");
+        ::duetos::arch::SerialWriteHex(s.new_count);
+        ::duetos::arch::SerialWrite(" persistent=");
+        ::duetos::arch::SerialWriteHex(s.persistent);
+        ::duetos::arch::SerialWrite(" resolved=");
+        ::duetos::arch::SerialWriteHex(s.resolved);
+        ::duetos::arch::SerialWrite("\n");
+    }
 }
 
 } // namespace duetos::diag::introspect

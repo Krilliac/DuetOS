@@ -104,6 +104,32 @@ void TestOneJobAtATime()
     EXPECT_FALSE(g_slot.Busy());
 }
 
+// L05: a paste job is started from stack buffers (the built source and
+// destination paths) that die when the caller returns; the slot must own
+// its own copy, so scribbling the caller's job cannot change Current().
+void TestJobCopiedByValue()
+{
+    SingleJobSlot<Job> slot;
+    {
+        Job j{};
+        j.id = 7;
+        for (u32 k = 0; k < 64; ++k)
+            j.payload[k] = 0xC0FFEEu + k;
+        EXPECT_TRUE(slot.TryStart(j));
+        j.id = 99;
+        for (u32 k = 0; k < 64; ++k)
+            j.payload[k] = 0;
+    }
+    const Job& cur = slot.Current();
+    EXPECT_EQ(cur.id, 7u);
+    bool same = true;
+    for (u32 k = 0; k < 64; ++k)
+        same = same && cur.payload[k] == 0xC0FFEEu + k;
+    EXPECT_TRUE(same);
+    slot.Finish();
+    EXPECT_FALSE(slot.Busy());
+}
+
 void TestAbortFreesSlot()
 {
     SingleJobSlot<Job> slot;
@@ -127,5 +153,6 @@ int main()
 {
     TestOneJobAtATime();
     TestAbortFreesSlot();
+    TestJobCopiedByValue();
     return ::duetos_host_test::finish_main("files_job_w2m");
 }

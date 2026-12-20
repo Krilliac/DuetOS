@@ -847,6 +847,8 @@ bool ParseStatusLine(const char* line, u32* code, char* reason, u32 reason_cap)
     return true;
 }
 
+bool IsTokenChar(u8 c); // defined below (RFC 9110 5.6.2 tchar)
+
 // Split "Name: value" into out. Fires the Set-Cookie hook here so we
 // don't have to retain duplicate headers; `final_response` is false for
 // an interim 1xx block, whose Set-Cookie is not honoured (only the final
@@ -858,10 +860,23 @@ bool ParseHeaderLine(const char* line, u32 line_len, const HttpRequestSpec& spec
     {
         return false; // reject embedded NUL bytes
     }
+    // GAP: obs-fold (RFC 9112 5.2) is refused, not unfolded. A response
+    // header line that starts with SP/HTAB hits the token check below at
+    // ci == 0 and fails the whole response closed. RFC 9112 5.2 says a
+    // user agent MUST replace obs-fold in a response with SP, so this is a
+    // known non-conformance (fail-closed, not a smuggling path); the RFC
+    // backing claimed here covers whitespace before the colon only.
     // Find the colon.
     u32 ci = 0;
     while (line[ci] != '\0' && line[ci] != ':')
     {
+        // RFC 9112 5.1: a field-name is a token; whitespace before the colon
+        // or any other delimiter is invalid and must fail closed (a stored
+        // "Transfer-Encoding " would hide a smuggled framing header).
+        if (!IsTokenChar(static_cast<u8>(line[ci])))
+        {
+            return false;
+        }
         ++ci;
     }
     if (line[ci] != ':' || ci == 0 || ci >= kMaxHeaderNameLen)
@@ -1486,15 +1501,21 @@ bool HttpRequest(const HttpRequestSpec& spec, HttpTransport* transport, HttpResu
             (prev_https == https) && (prev_port == port) && StrEqualCaseInsensitive(prev_host, host);
         if (!same_origin)
         {
-            // Never forward the previous origin's Cookie header or attribute
-            // the new origin's Set-Cookie headers back to the original origin.
-            // GAP: the cross-origin target's OWN cookies are not sent and its
-            // Set-Cookie is not stored either - revisit when the provider
-            // carries a SameSite-aware redirect-chain context.
+            // A caller-supplied Cookie / Authorization value was built for the
+            // previous origin: it never rides a cross-origin hop.
             hop_spec.cookie_header = nullptr;
             hop_spec.authorization = nullptr;
-            hop_spec.on_set_cookie = nullptr;
-            hop_spec.cookie_provider = nullptr;
+            // The per-hop provider re-keys itself (and on_set_cookie's target)
+            // to the new origin at the top of the next iteration, so it may
+            // follow the redirect - but only when the caller opted in, i.e. its
+            // provider derives the chain's SameSite context. on_set_cookie
+            // without a provider has nothing to re-key it and would file the new
+            // origin's Set-Cookie under the old one, so it is dropped with it.
+            if (!hop_spec.cross_origin_cookies || hop_spec.cookie_provider == nullptr)
+            {
+                hop_spec.on_set_cookie = nullptr;
+                hop_spec.cookie_provider = nullptr;
+            }
         }
         // A validator names one resource: the caller's If-None-Match is for
         // the URL it asked for, never for the redirect target, so a 304 from

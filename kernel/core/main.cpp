@@ -77,6 +77,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/timer.h"
+#include "arch/x86_64/va_ceiling_probe.h"
 #include "cpu/ipi_call.h"
 #include "cpu/percpu.h"
 #include "cpu/topology.h"
@@ -668,12 +669,17 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
             // closes, prints "extended\n" to stdout. Slot 12's
             // untested-at-the-time extend path gets a boot-time check.
             duetos::subsystems::linux::SpawnRing3LinuxExtendSmoke();
-            // Real-binary path: read /fat/LINUX.ELF off the mounted
-            // FAT32 volume and spawn it via SpawnElfLinux. Exercises
-            // the AHCI -> GPT -> partition-block -> FAT32 -> ElfLoad
-            // -> Linux-ABI chain end-to-end. Silent no-op when no FAT32
-            // volume is probed (e.g. when the self-test harness forgets
-            // to ship an image).
+        }
+        // Real-binary path: /fat/LINUX.ELF comes off whatever FAT32 volume
+        // enumerated first (possibly removable media), so it is
+        // unauthenticated. It runs only on an explicit smoke=linux boot
+        // under an emulator, never on a default or bare-metal boot
+        // (opus-sec-authz:2; same rule as PE-compat disk rows,
+        // proc/pe_compat_gate.h). Exercises the AHCI -> GPT ->
+        // partition-block -> FAT32 -> ElfLoad -> Linux-ABI chain
+        // end-to-end. Silent no-op when no FAT32 volume is probed.
+        if (duetos::test::SmokeProfileGet() == duetos::test::SmokeProfile::Linux && duetos::arch::IsEmulator())
+        {
             const auto* fat_vol = duetos::fs::fat32::Fat32Volume(0);
             if (fat_vol != nullptr)
             {
@@ -759,6 +765,21 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     if (CmdlineMatches(cmdline, "s3test", "smp"))
     {
         DUETOS_BOOT_SELFTEST(duetos::power::PowerSuspendSelfTest(true));
+    }
+
+    // Controllers whose driver has no S3 restore path (xHCI, HDA, display,
+    // virtio-blk, IOMMU) veto S3 from here on, so UI Sleep refuses and names
+    // them instead of waking a deaf, blank machine. Registered AFTER the
+    // boot-time live S3 self-tests above: those prove the suspend / resume
+    // mechanics and the storage + NIC participants on QEMU, whose default
+    // machine always has a display adapter. S0ix is unaffected.
+    duetos::power::PowerSuspendVetoUnmanagedDevices();
+
+    // `s3test=veto` (tools/test/s3-veto-smoke.sh): one S3 attempt with the
+    // vetoes above in place must refuse and name a vetoing controller.
+    if (CmdlineMatches(cmdline, "s3test", "veto"))
+    {
+        duetos::power::PowerSuspendVetoSelfTest();
     }
 
     // `stress=cpu|mem|mix|spin` arms the stress driver in
@@ -1007,6 +1028,12 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     // the profile completion sentinel authorize QEMU's isa-debug-exit.
     // Profile=None returns immediately and continues through the optional survey,
     // demo, and normal SchedExit tail below.
+    // Opt-in (`va_probe=top-page`) ring-3 probes of the user VA ceiling and
+    // the return-RIP gate. Synchronous and bounded, so every leg has finished
+    // before a smoke profile may print its completion sentinel. No-op by
+    // default; graded by tools/test/top-page-syscall-smoke.sh.
+    duetos::arch::VaCeilingProbeRunIfRequested();
+
     SerialWrite("[boot] >>> SmokeProfileSleepAndExit\n");
     duetos::test::SmokeProfileSleepAndExit();
     SerialWrite("[boot] <<< SmokeProfileSleepAndExit (returned, profile=None path)\n");

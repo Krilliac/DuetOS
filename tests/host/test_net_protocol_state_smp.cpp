@@ -68,7 +68,7 @@ bool Tx(void* raw, u32 iface_index, const void* frame, u64 frame_len)
     (void)Ipv6StatsRead();
     (void)UdpStatsRead();
     (void)DhcpLeaseRead(iface_index);
-    (void)NetDnsResultRead();
+    (void)NetDnsResultRead(kInvalidDnsQueryReceipt);
     (void)NetNtpResultRead();
     (void)firewall::FwStatsRead();
     (void)firewall::FwLogTotalCount();
@@ -198,7 +198,7 @@ void DispatchNtpResponse(const OutboundDatagram& request)
     response[1] = 2;
     for (u32 i = 0; i < 8; ++i)
         response[24 + i] = request.payload[40 + i];
-    constexpr u32 ntp_seconds = 2208988800u + 12345u;
+    constexpr u32 ntp_seconds = 2208988800u + 1800000000u; // after the release floor
     response[40] = static_cast<u8>(ntp_seconds >> 24);
     response[41] = static_cast<u8>(ntp_seconds >> 16);
     response[42] = static_cast<u8>(ntp_seconds >> 8);
@@ -368,7 +368,6 @@ int main()
     assert(binding_b.generation != binding_a.generation);
     ExpectNoArp(dns_server);
     DispatchDnsResponse(stale_dns);
-    assert(!NetDnsResultRead().resolved);
     assert(!NetDnsResultRead(stale_dns_receipt).resolved);
 
     // The fixed NTP port is likewise tied to the exact B transaction.
@@ -662,7 +661,7 @@ int main()
                 (void)Ipv6StatsRead();
                 (void)UdpStatsRead();
                 (void)DhcpLeaseRead(0);
-                (void)NetDnsResultRead();
+                (void)NetDnsResultRead(kInvalidDnsQueryReceipt);
                 (void)NetNtpResultRead();
                 assert(!NetDnsResultRead(stale_dns_receipt).resolved);
                 assert(!NetDnsResultRead(obsolete_dns_receipt).resolved);
@@ -699,7 +698,7 @@ int main()
             [ntp_receipt]
             {
                 const NtpResult result = NetNtpResultRead(ntp_receipt);
-                return result.synced && result.unix_secs == 12345 && result.stratum == 2;
+                return result.synced && result.unix_secs == 1800000000ull && result.stratum == 2;
             }));
 
         assert(DhcpStart(0));
@@ -765,7 +764,6 @@ int main()
     assert(NetStackUnbindInterface(binding_d, 0) == NetInterfaceUnbindResult::Unbound);
     ExpectNoArp(dns_server);
     assert(!DhcpLeaseRead(0).valid);
-    assert(!NetDnsResultRead().resolved);
     assert(!NetNtpResultRead().synced);
     assert(!NetDnsResultRead(stale_dns_receipt).resolved);
     assert(!NetDnsResultRead(obsolete_dns_receipt).resolved);

@@ -280,6 +280,180 @@ void TestCollectGrowsUntilComplete()
     }
 }
 
+
+// ---- Windowed (cursor-backed) listings ----
+
+constexpr u32 kFakeTotal = 5000;
+constexpr u32 kFakeWindow = 256;
+
+// A fake backend of kFakeTotal records: window(start) = records [start, start+256).
+// Returns a new[] buffer whose entries carry their record index in size_bytes.
+fat32::DirEntry* FakeWindow(duetos::u64 start, u32& count, duetos::u64& next, bool& more)
+{
+    auto* buf = new fat32::DirEntry[kFakeWindow]();
+    count = 0;
+    duetos::u64 i = start;
+    for (; i < kFakeTotal && count < kFakeWindow; ++i)
+    {
+        buf[count].name[0] = 'f';
+        buf[count].name[1] = '\0';
+        buf[count].size_bytes = static_cast<u32>(i);
+        ++count;
+    }
+    next = i;
+    more = i < kFakeTotal;
+    return buf;
+}
+
+// Drives Peek/refill/Install/CommitAdvance exactly as DirSnapshotPeek does,
+// minus the lock. Returns Peek's final result; `*refills` counts installs.
+duetos::i32 PeekWithRefill(fs::DirSnapshotSlot* slots, u32 slot, fs::DirSnapshotEntry* out, u32* idx, void** tok,
+                           u32* refills)
+{
+    for (u32 attempt = 0; attempt < 4; ++attempt)
+    {
+        const duetos::i32 rc = fs::DirSnapshotSlotPeek(slots, 2, slot, out, idx, tok);
+        if (rc != fs::kDirSnapshotPeekRefill)
+            return rc;
+        const fs::DirSnapshotSlot& dh = slots[slot];
+        u32 count = 0;
+        duetos::u64 next = 0;
+        bool more = false;
+        fat32::DirEntry* win = FakeWindow(dh.cursor_next, count, next, more);
+        bool installed = false;
+        void* old = fs::DirSnapshotSlotInstallWindow(slots, 2, slot, dh.epoch, dh.entries, dh.cursor_next, win, count,
+                                                     next, more, &installed);
+        delete[] static_cast<fat32::DirEntry*>(old);
+        if (installed)
+            ++*refills;
+        else
+            delete[] win;
+    }
+    return -1;
+}
+
+void TestWindowedListingSeesEverything()
+{
+    fs::DirSnapshotSlot slots[2] = {};
+    const duetos::i32 slot = fs::DirSnapshotSlotReserve(slots, 2);
+    EXPECT_EQ(slot, 0);
+    u32 count = 0;
+    duetos::u64 next = 0;
+    bool more = false;
+    fat32::DirEntry* first = FakeWindow(0, count, next, more);
+    EXPECT_TRUE(fs::DirSnapshotSlotPublishWindow(slots, 2, 0, first, count, "/big", 0, 7, 0, 0, next, more));
+
+    u32 refills = 0;
+    u32 seen = 0;
+    bool in_order = true;
+    for (;;)
+    {
+        fs::DirSnapshotEntry e{};
+        u32 idx = 0;
+        void* tok = nullptr;
+        const duetos::i32 rc = PeekWithRefill(slots, 0, &e, &idx, &tok, &refills);
+        if (rc != 1)
+        {
+            EXPECT_EQ(rc, 0);
+            break;
+        }
+        in_order = in_order && e.size_bytes == seen;
+        EXPECT_TRUE(fs::DirSnapshotSlotCommitAdvance(slots, 2, 0, idx, tok));
+        ++seen;
+    }
+    EXPECT_EQ(seen, kFakeTotal);
+    EXPECT_TRUE(in_order);
+    EXPECT_EQ(refills, (kFakeTotal + kFakeWindow - 1) / kFakeWindow - 1);
+    delete[] static_cast<fat32::DirEntry*>(fs::DirSnapshotSlotDetach(slots, 2, 0));
+}
+
+void TestWindowRewindRestartsAtRecordZero()
+{
+    fs::DirSnapshotSlot slots[2] = {};
+    EXPECT_EQ(fs::DirSnapshotSlotReserve(slots, 2), 0);
+    u32 count = 0;
+    duetos::u64 next = 0;
+    bool more = false;
+    fat32::DirEntry* first = FakeWindow(0, count, next, more);
+    EXPECT_TRUE(fs::DirSnapshotSlotPublishWindow(slots, 2, 0, first, count, "/big", 0, 7, 0, 0, next, more));
+    u32 refills = 0;
+    // Consume into window 3 (record 700).
+    for (u32 i = 0; i < 700; ++i)
+    {
+        fs::DirSnapshotEntry e{};
+        u32 idx = 0;
+        void* tok = nullptr;
+        EXPECT_EQ(PeekWithRefill(slots, 0, &e, &idx, &tok, &refills), 1);
+        EXPECT_EQ(e.size_bytes, i);
+        EXPECT_TRUE(fs::DirSnapshotSlotCommitAdvance(slots, 2, 0, idx, tok));
+    }
+    EXPECT_EQ(fs::DirSnapshotSlotRewind(slots, 2, 0), 0);
+    fs::DirSnapshotEntry e{};
+    u32 idx = 0;
+    void* tok = nullptr;
+    EXPECT_EQ(PeekWithRefill(slots, 0, &e, &idx, &tok, &refills), 1);
+    EXPECT_EQ(e.size_bytes, 0u);
+    // Rewind on the first window just resets the index.
+    EXPECT_EQ(fs::DirSnapshotSlotRewind(slots, 2, 0), 0);
+    EXPECT_EQ(PeekWithRefill(slots, 0, &e, &idx, &tok, &refills), 1);
+    EXPECT_EQ(e.size_bytes, 0u);
+    delete[] static_cast<fat32::DirEntry*>(fs::DirSnapshotSlotDetach(slots, 2, 0));
+}
+
+void TestStaleRefillNeverInstalls()
+{
+    fs::DirSnapshotSlot slots[2] = {};
+    EXPECT_EQ(fs::DirSnapshotSlotReserve(slots, 2), 0);
+    u32 count = 0;
+    duetos::u64 next = 0;
+    bool more = false;
+    fat32::DirEntry* first = FakeWindow(0, count, next, more);
+    EXPECT_TRUE(fs::DirSnapshotSlotPublishWindow(slots, 2, 0, first, count, "/a", 0, 7, 0, 0, next, more));
+    slots[0].next_index = slots[0].entry_count; // drained: a refill is due
+    const duetos::u64 epoch = slots[0].epoch;
+    void* const token = slots[0].entries;
+    const duetos::u64 start = slots[0].cursor_next;
+
+    // The refill was prepared against this incarnation; the handle is then
+    // closed and reopened (the allocator may hand back the same pointer, which
+    // the test forces by reusing the buffer).
+    delete[] static_cast<fat32::DirEntry*>(fs::DirSnapshotSlotDetach(slots, 2, 0));
+    EXPECT_EQ(fs::DirSnapshotSlotReserve(slots, 2), 0);
+    auto* reused = new fat32::DirEntry[kFakeWindow]();
+    EXPECT_TRUE(fs::DirSnapshotSlotPublishWindow(slots, 2, 0, reused, kFakeWindow, "/b", 0, 7, 0, 0, start, true));
+    slots[0].next_index = slots[0].entry_count;
+    slots[0].entries = token; // pointer-equal "reopen": only the epoch tells them apart
+    u32 c2 = 0;
+    duetos::u64 n2 = 0;
+    bool m2 = false;
+    fat32::DirEntry* win = FakeWindow(start, c2, n2, m2);
+    bool installed = true;
+    void* old = fs::DirSnapshotSlotInstallWindow(slots, 2, 0, epoch, token, start, win, c2, n2, m2, &installed);
+    EXPECT_FALSE(installed);
+    EXPECT_EQ(old, nullptr);
+    delete[] win;
+    slots[0].entries = reused;
+    delete[] static_cast<fat32::DirEntry*>(fs::DirSnapshotSlotDetach(slots, 2, 0));
+
+    // A wrong cursor (another refill got in first) is refused too.
+    EXPECT_EQ(fs::DirSnapshotSlotReserve(slots, 2), 0);
+    first = FakeWindow(0, count, next, more);
+    EXPECT_TRUE(fs::DirSnapshotSlotPublishWindow(slots, 2, 0, first, count, "/a", 0, 7, 0, 0, next, more));
+    slots[0].next_index = slots[0].entry_count;
+    win = FakeWindow(next, c2, n2, m2);
+    old = fs::DirSnapshotSlotInstallWindow(slots, 2, 0, slots[0].epoch, slots[0].entries, next + 1, win, c2, n2, m2,
+                                           &installed);
+    EXPECT_FALSE(installed);
+    delete[] win;
+    // Not drained: refused.
+    slots[0].next_index = 0;
+    win = FakeWindow(next, c2, n2, m2);
+    old = fs::DirSnapshotSlotInstallWindow(slots, 2, 0, slots[0].epoch, slots[0].entries, next, win, c2, n2, m2,
+                                           &installed);
+    EXPECT_FALSE(installed);
+    delete[] win;
+    delete[] static_cast<fat32::DirEntry*>(fs::DirSnapshotSlotDetach(slots, 2, 0));
+}
 } // namespace
 
 int main()
@@ -288,5 +462,8 @@ int main()
     TestRamfsResolveAndPopulate();
     TestSnapshotSlotLifecycle();
     TestCollectGrowsUntilComplete();
+    TestWindowedListingSeesEverything();
+    TestWindowRewindRestartsAtRecordZero();
+    TestStaleRefillNeverInstalls();
     return finish_main("dir_snapshot");
 }

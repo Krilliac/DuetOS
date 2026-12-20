@@ -9,28 +9,18 @@
  *   GetTempPathW / GetTempFileNameW
  *   CreateDirectoryW (skipped — read-only ramfs)
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[drive_smoke] starting\r\n");
+    SmokeOut("[drive_smoke] starting\r\n");
 
     /* GetTempPathW. */
     {
         WCHAR buf[260] = {0};
         DWORD n = GetTempPathW(260, buf);
-        Out("[drive_smoke] GetTempPathW         = ");
-        Out(n > 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[drive_smoke] GetTempPathW         = ");
+        SmokeExpect(n > 0, "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetTempFileNameW. */
@@ -39,18 +29,17 @@ void __cdecl mainCRTStartup(void)
         GetTempPathW(260, temp_dir);
         WCHAR name[260] = {0};
         UINT n = GetTempFileNameW(temp_dir, L"DSM", 0, name);
-        Out("[drive_smoke] GetTempFileNameW     = ");
-        Out(n != 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[drive_smoke] GetTempFileNameW     = ");
+        SmokeExpect(n != 0, "PASS\r\n", "FAIL\r\n");
     }
 
     /* DeleteFileW on a definitely-missing file — should return FALSE. */
     {
         BOOL r = DeleteFileW(L"C:\\does\\not\\exist.txt");
-        Out("[drive_smoke] DeleteFileW(missing) = ");
-        Out(!r ? "PASS (FALSE, as expected)\r\n" : "FAIL\r\n");
+        SmokeOut("[drive_smoke] DeleteFileW(missing) = ");
+        SmokeExpect(!r, "PASS (FALSE, as expected)\r\n", "FAIL\r\n");
     }
 
-    Out("[drive_smoke] done\r\n");
-    Out("[ring3-drive-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[drive_smoke] done\r\n");
+    SmokeFinish("ring3-drive-smoke");
 }

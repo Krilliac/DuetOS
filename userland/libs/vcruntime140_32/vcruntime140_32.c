@@ -7,6 +7,7 @@
  */
 
 #include "../common/duet32_syscall.h"
+#include "../common/duet_cxx_throw32.h"
 #include "../common/duet_seh32.h"
 
 typedef unsigned int size_t;
@@ -173,6 +174,11 @@ __declspec(dllexport) int _except_handler4_common(ULONG* cookie, void* check_fn,
                                              (DUET32_CONTEXT*)ctx, disp);
 }
 
+// GAP: no C++ catch matching or destructor unwinding for PE32 yet. Returning 1
+// (ExceptionContinueSearch) is the correct answer for "this frame has no
+// handler", but it is also returned for frames that do have catch blocks.
+// _CxxThrowException (common/duet_cxx_throw32.h) now delivers the throw to the
+// SEH chain, so __try/__except frames see it.
 __declspec(dllexport) int __CxxFrameHandler3(void* rec, void* frame, void* ctx, void* disp)
 {
     (void)rec;
@@ -184,9 +190,7 @@ __declspec(dllexport) int __CxxFrameHandler3(void* rec, void* frame, void* ctx, 
 
 __declspec(dllexport) void __stdcall _CxxThrowException(void* obj, const void* throw_info)
 {
-    (void)obj;
-    (void)throw_info;
-    duet_syscall1(0 /* SYS_EXIT */, 0xE06D7363u);
+    duet_cxx_throw32(obj, throw_info);
     __asm__ volatile("ud2" ::: "memory");
     __builtin_unreachable();
 }

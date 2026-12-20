@@ -503,6 +503,10 @@ u32 CalibrateLapicTimer()
     const TscDeadlineValidation tscdl =
         TimerValidateTscDeadline(CpuHas(kCpuFeatTscDeadline), ci.invariant_tsc, tsc_hz, kTickFrequencyHz);
 
+    const u64 measured_tsc_hz = (hpet_tsc_hz != 0ULL)    ? hpet_tsc_hz
+                                : (pmtmr_tsc_hz != 0ULL) ? pmtmr_tsc_hz
+                                                         : pit_tsc_hz;
+
     g_calibration = TimerCalibrationResult{
         .tsc_hz = tsc_hz,
         .lapic_ticks_per_10ms = lapic_ticks,
@@ -512,6 +516,7 @@ u32 CalibrateLapicTimer()
         .tsc_deadline_rate_valid = tscdl.usable,
         .cross_check_agreed = cross_agreed,
         ._pad = 0,
+        .measured_tsc_hz = measured_tsc_hz,
     };
 
     if (lapic_source == TimerCalibSource::FallbackSynthetic)

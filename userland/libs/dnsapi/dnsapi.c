@@ -22,12 +22,14 @@ typedef long DNS_STATUS;
 #define ERROR_NOT_ENOUGH_MEMORY 8L
 #define ERROR_MORE_DATA 234L
 #define DNS_ERROR_RCODE_NAME_ERROR 9003L
+#define DNS_INFO_NO_RECORDS 9501L
 
 #define DNS_TYPE_A 0x0001u
 #define DNS_CONFIG_DNS_SERVER_LIST 6u
 #define DNS_CONFIG_PRIMARY_DOMAIN_NAME_W 0u
 #define DNS_CONFIG_PRIMARY_DOMAIN_NAME_A 1u
 
+#ifndef DUETOS_DNSAPI_HOST_TEST
 static long long dns_sock_op(long long op, long long a1, long long a2)
 {
     long long rv;
@@ -69,6 +71,7 @@ static void dns_free(void* ptr)
                      : "memory");
     (void)rv;
 }
+#endif /* DUETOS_DNSAPI_HOST_TEST: tests supply dns_sock_op / dns_alloc / dns_free */
 
 /* Windows x64 DNS_RECORD layout (head + A-record payload):
  *   +0   DNS_RECORD* pNext
@@ -165,6 +168,13 @@ static DNS_STATUS dns_resolve_common(const char* host_a, int wide_name, WORD wTy
     if (!ok)
         return DNS_ERROR_RCODE_NAME_ERROR;
 
+    // GAP: no AAAA/MX/TXT/CNAME records, the resolver backend yields A only - revisit when the resolver returns other record types
+    /* The resolver backend yields A (IPv4) data only. Only an A query (or
+     * ANY / unspecified) may be answered with that payload; a record stamped
+     * AAAA/MX/TXT/... with a 4-byte A address is a lie to the caller. */
+    if (wType != 0 && wType != 255u && wType != DNS_TYPE_A)
+        return DNS_INFO_NO_RECORDS;
+
     unsigned long long nlen = 0;
     while (host_a[nlen] != '\0' && nlen < 255)
         ++nlen;
@@ -174,7 +184,7 @@ static DNS_STATUS dns_resolve_common(const char* host_a, int wide_name, WORD wTy
         return ERROR_NOT_ENOUGH_MEMORY;
     rec->pNext = (DNS_RECORD_A64*)0;
     rec->pName = (void*)(rec + 1);
-    rec->wType = (wType == 0 || wType == 255u) ? DNS_TYPE_A : wType;
+    rec->wType = DNS_TYPE_A;
     rec->wDataLength = 4u;
     rec->Flags = 0x00000009u; /* Section=Answer(1) | CharSet=Unicode/Ansi */
     rec->dwTtl = 300u;

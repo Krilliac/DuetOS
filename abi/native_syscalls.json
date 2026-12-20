@@ -9302,6 +9302,106 @@
       ],
       "returns": "bytes written on success, u64(-1) on failure (bad handle, pipe, offset past EOF, bad user pointer, I/O failure, missing cap)",
       "summary": "SYS_FILE_WRITE_AT: positional WriteFile for OVERLAPPED.Offset. rdi = handle, rsi = user source pointer, rdx = byte count, r10/r8 = offset low/high 32 bits. The offset may equal but not exceed the current size (no holes); the write may grow the file. The per-handle cursor is neither used nor moved. Requires kCapFsWrite. Returns bytes written or u64(-1)."
+    },
+    {
+      "number": 244,
+      "name": "SYS_PTY_IOCTL",
+      "status": "implemented",
+      "authorization": {
+        "mode": "dynamic",
+        "capabilities": [],
+        "owner": "kernel/drivers/tty/pty_syscall.cpp",
+        "rationale": "No capability beyond the handle: the caller already holds an open pseudo-terminal handle, which SYS_FILE_OPEN (kCapFsRead, per-PID PTY quota, slave owner check) or stdio inheritance granted."
+      },
+      "object_rights": {
+        "mode": "dynamic",
+        "rights": [],
+        "owner": "delegated handler",
+        "rationale": "fs::routing::DevPtsIoctlForProcess decodes the generation-tagged handle under the slot operation guard and accepts only a live DevPts row; master-only requests are refused on a slave end."
+      },
+      "trace": {
+        "category": "filesystem",
+        "sensitive": false
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "mixed"
+      },
+      "arguments": [
+        {
+          "register": "rdi",
+          "kind": "handle",
+          "description": "opaque file handle of a pseudo-terminal end (SYS_FILE_OPEN of /dev/ptmx or /dev/pts/<N>, or inherited stdio)"
+        },
+        {
+          "register": "rsi",
+          "kind": "scalar",
+          "description": "request code in the low 32 bits (TIOCGPTN, TIOCSPTLCK, TIOCGWINSZ, TIOCSWINSZ, TCGETS, TCSETS, TCSETSW, TCSETSF, FIONREAD, kIoctlDuetPtyPoll)"
+        },
+        {
+          "register": "rdx",
+          "kind": "user_pointer",
+          "description": "user pointer to the request argument (read for set requests, written for get requests)"
+        },
+        {
+          "register": "r10",
+          "kind": "size",
+          "description": "byte size of the argument; must equal the request's size (u32 = 4, winsize = 8, PtyTermios = 20)"
+        }
+      ],
+      "returns": "0 on success, or a negative errno: -EBADF (dead handle), -ENOTTY (not a pseudo-terminal or request not valid for this end), -EINVAL (bad size or value), -EFAULT (bad user pointer)",
+      "summary": "SYS_PTY_IOCTL: terminal control on a native pseudo-terminal handle. rdi = handle, rsi = request, rdx = user argument pointer, r10 = argument size. Carries the Linux TTY request codes devpts implements plus kIoctlDuetPtyPoll (0x80044450), a non-blocking readiness query (u32 mask: 0x1 readable, 0x4 writable, 0x8 error, 0x10 hangup). SYS_FILE_READ / SYS_FILE_WRITE on these handles never block, so callers wait with the readiness query."
+    },
+    {
+      "number": 245,
+      "name": "SYS_FILE_SET_MODE",
+      "status": "implemented",
+      "authorization": {
+        "mode": "static",
+        "capabilities": [
+          "kCapFsWrite"
+        ],
+        "owner": "kernel/syscall/cap_gate.cpp",
+        "rationale": "The generated pre-dispatch capability gate requires every listed capability."
+      },
+      "object_rights": {
+        "mode": "dynamic",
+        "rights": [],
+        "owner": "delegated handler",
+        "rationale": "fs::routing::UpdateModeBitsForProcess resolves the path through the caller's namespace root, applies the canary and persistence walls and refuses read-only volumes."
+      },
+      "trace": {
+        "category": "filesystem",
+        "sensitive": false
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "mixed"
+      },
+      "arguments": [
+        {
+          "register": "rdi",
+          "kind": "user_pointer",
+          "description": "user pointer to the NUL-terminated path"
+        },
+        {
+          "register": "rsi",
+          "kind": "size",
+          "description": "path length in bytes excluding the NUL (1 through 255)"
+        },
+        {
+          "register": "rdx",
+          "kind": "flags",
+          "description": "permission bits to clear (0777 only; setuid, setgid and sticky are refused)"
+        },
+        {
+          "register": "r10",
+          "kind": "flags",
+          "description": "permission bits to set (0777 only; must not overlap the clear mask)"
+        }
+      ],
+      "returns": "an NT status: 0 on success, STATUS_INVALID_PARAMETER, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_NOT_SUPPORTED (a backend that stores no mode), STATUS_ACCESS_DENIED (read-only volume or canary wall), STATUS_UNSUCCESSFUL",
+      "summary": "SYS_FILE_SET_MODE: masked permission-bit update used by SetFileAttributes(FILE_ATTRIBUTE_READONLY). rdi = path, rsi = path length, rdx = clear_bits, r10 = set_bits; the stored DuetFS mode becomes (mode & ~clear_bits) | set_bits in one locked read-modify-write. Only DuetFS stores a mode; every other backend returns STATUS_NOT_SUPPORTED. Metadata only: capability-based authority is unchanged. Requires kCapFsWrite."
     }
   ]
 }

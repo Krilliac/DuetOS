@@ -71,8 +71,8 @@ inline constexpr u32 kDelackMs = 200; ///< Delayed ACK timeout.
 inline constexpr u32 kMslMs = 2000;
 
 // -------------------------------------------------------------------
-// State enum. The full RFC-793 + TIME_WAIT lifecycle. No SACK-PERMITTED
-// or fast-open extensions; those are follow-up work.
+// State enum. The full RFC-793 + TIME_WAIT lifecycle. SACK (RFC 2018 /
+// RFC 6675) is negotiated and used; TCP Fast Open is not implemented.
 // -------------------------------------------------------------------
 
 enum class State : u8

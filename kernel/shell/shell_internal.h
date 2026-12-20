@@ -12,6 +12,10 @@
 // so the existing if/else dispatch chain keeps reading like the
 // in-TU layout the file used to have.
 
+#include "security/auth.h"
+#include "shell/shell_command_table.h"
+#include "shell/shell_config_table.h"
+#include "shell/shell_line_owner.h"
 #include "sync/spinlock.h"
 #include "util/string.h"
 #include "util/types.h"
@@ -48,9 +52,12 @@ inline constexpr u32 kEnvSlotCount = 8;
 inline constexpr u32 kEnvNameMax = 32;
 inline constexpr u32 kEnvValueMax = 128;
 
+// `owner` (shell_line_owner.h) records who wrote the slot; a line only sees
+// and changes the slots its own authority covers (opus-sec-authz:1).
 struct EnvSlot
 {
     bool in_use;
+    u64 owner;
     char name[kEnvNameMax];
     char value[kEnvValueMax];
 };
@@ -84,9 +91,68 @@ inline void EnvCopy(char* dst, const char* src, u32 cap)
     dst[i] = '\0';
 }
 
+// True when `name` may name an env variable or an alias: it holds no quote
+// character, blank or '|'. The secret masker (shell_secret_line.h) splits a
+// typed line on blanks and '|' and looks a word up with its quotes dropped,
+// while Dispatch resolves the raw first word (alias) or the token as the
+// tokenizer leaves it ("$'X'" -> $'X'). A name holding one of these bytes
+// would resolve in Dispatch under a spelling the masker never looks up, so a
+// password typed after it would echo in clear. EnvSet / AliasSet refuse such
+// names; `set`, `alias` and the script `for` header report it.
+inline bool ShellNameValid(const char* name)
+{
+    if (name == nullptr)
+        return false;
+    for (u32 i = 0; name[i] != '\0'; ++i)
+    {
+        const char c = name[i];
+        if (c == '\'' || c == '"' || c == ' ' || c == '\t' || c == '|')
+            return false;
+    }
+    return true;
+}
+
+// True when `name` may name an alias: ShellNameValid, and it does not start
+// with '$'. The masker reads a word whose first byte is '$' as a variable
+// reference only (ShellSecretLookup), while Dispatch expands the raw first
+// word as an alias, so an alias named `$x` or `$` (`alias '$x' login`) would
+// run under a word the masker resolves through the env table instead.
+// AliasSet refuses such names and `alias` reports it. A variable NAMED `$x`
+// is fine: `$$x` is looked up as the variable `$x` on both sides.
+inline bool ShellAliasNameValid(const char* name)
+{
+    return ShellNameValid(name) && name[0] != '$';
+}
+
+/// Which console the running line came from (Serial for the COM1 pump,
+/// Remote for drsh, Local otherwise). Defined in shell_security.cpp.
+duetos::core::AuthChannel ShellLineChannel();
+/// The running line owns the open session (one is open AND it was opened on
+/// this line's console). `out` (optional) receives the same snapshot.
+bool ShellLineOwnsSession(duetos::core::AuthSessionSnapshot* out);
+/// The running line as the env / alias filters see it (shell_state.cpp).
+ShellLineView ShellCurrentLineView();
+/// Close the boot window in which a Local line seeds the global env / alias
+/// entries (/etc/profile, boot self-tests). Idempotent; never reopens.
+void ShellConfigSealSeedWindow();
+/// Zero every session-owned env and alias slot (session end). Seeds stay.
+void ShellConfigWipeSessionScoped();
+
+/// Slots the running line may see. EnvSet / EnvUnset (and the alias pair)
+/// return false unless the line owns the session (or the boot seed window is
+/// open on a Local line); callers report the refusal. EnvSet also returns
+/// false when the table is full or !ShellNameValid(name).
 EnvSlot* EnvFind(const char* name);
 bool EnvSet(const char* name, const char* value);
 bool EnvUnset(const char* name);
+/// May the running line change shell configuration at all? Used by the
+/// commands to print DENIED instead of a misleading "table full".
+bool ShellConfigMayMutate();
+/// Masking-only lookups: any written slot, independent of the calling task.
+const EnvSlot* EnvFindAnyForMasking(const char* name);
+/// Listing paths (env, alias, completers) walk the arrays directly: they
+/// must skip slots the running line may not see.
+bool EnvSlotVisibleNow(const EnvSlot& s);
 
 // ---------------------------------------------------------------
 // String utility helpers. Inline so every sibling TU reaches them
@@ -134,6 +200,7 @@ inline constexpr u32 kAliasExpansionMax = 96;
 struct AliasSlot
 {
     bool in_use;
+    u64 owner;
     char name[kEnvNameMax];
     char expansion[kAliasExpansionMax];
 };
@@ -141,9 +208,13 @@ struct AliasSlot
 // NOLINTNEXTLINE(bugprone-dynamic-static-initializers) — see g_env note above
 extern constinit AliasSlot g_aliases[kAliasSlotCount];
 
+// AliasSet returns false when the table is full or
+// !ShellAliasNameValid(name).
 AliasSlot* AliasFind(const char* name);
 bool AliasSet(const char* name, const char* expansion);
 bool AliasUnset(const char* name);
+const AliasSlot* AliasFindAnyForMasking(const char* name);
+bool AliasSlotVisibleNow(const AliasSlot& s);
 
 // Alias expansion of a whole command line into a caller-owned
 // buffer. `line` is never written. If the first whitespace-
@@ -180,7 +251,9 @@ AliasExpandResult AliasExpandInto(const char* line, char* out, u32 out_cap);
 inline constexpr u32 kInputMax = 256;
 // Most argv entries one command takes (command word included). Dispatch
 // refuses a line with more tokens instead of running it with the rest
-// dropped; pipe stages refuse to append a path that would not fit.
+// dropped; pipe stages refuse to append a path that would not fit. The
+// free-text commands (echo / set / alias) tokenize up to kMaxLineTokens
+// (shell_tokenize.h) and fold their trailing words into one value first.
 inline constexpr u32 kMaxArgs = 8;
 inline constexpr u32 kHistoryCap = 8;
 
@@ -236,6 +309,11 @@ enum class ShellHoldPoint : u32
     SwitchRingSwapped,
     SwitchEditsRead,
     SwitchMarkRetaken,
+    // Inside a feeder edit (ShellFeedChar / ShellBackspace), after the edit
+    // has read the line length and before it changes the line
+    // (tests/host/test_lg_shell_input_lock.cpp).
+    FeedLenRead,
+    BackspaceLenRead,
 };
 #ifndef DUETOS_HOST_TEST
 #define DUETOS_SHELL_HOLD_POINT(point) ((void)0)
@@ -326,6 +404,16 @@ void ShellWriteMaskedLine(const char* line);
 extern constinit char g_input[kInputMax];
 extern constinit u32 g_len;
 extern constinit bool g_interrupt;
+// Leaf spinlock guarding every access to g_input / g_len. Several tasks edit
+// the live line (keyboard reader, which also carries on-screen-keyboard keys;
+// COM1 pump; Terminal app), so each edit and each step of a line take / drop /
+// swap runs under it. Lock order: g_history_lock -> g_input_lock; nothing is
+// taken under g_input_lock. Never hold it across ConsoleWrite*, KLOG_*,
+// SerialWrite, a DUETOS_SHELL_HOLD_POINT in a g_history_lock holder, or any
+// call that can block. Two lock-free g_len peeks remain, both harmless when
+// stale: ShellRedrawAfterLogLine (klog path, cosmetic) and ShellSubmit's
+// "text left behind?" re-check (can only over-mark the next line as Serial).
+extern constinit duetos::sync::SpinLock g_input_lock;
 // NOLINTEND(bugprone-dynamic-static-initializers)
 
 void ReplaceLine(const char* text);
@@ -353,7 +441,8 @@ void ShellSetExit(i32 code);
 // Top-level dispatcher (shell_dispatch.cpp). Splits a submitted
 // line into pipe stages, expands `!` history references and the
 // $VAR token-substitution, then walks the if/else chain that
-// matches the canonical command list against argv[0].
+// matches the canonical command list against argv[0]. Tokens follow
+// the quote rules in shell_tokenize.h.
 //
 // `line` may be any size (a 64-byte script line, kInputMax
 // g_input): Dispatch tokenises it in place but never writes past
@@ -376,14 +465,11 @@ void Prompt();
 // goes through this, never a raw ConsoleWrite(g_input).
 void ShellEchoInputMasked();
 
-// Canonical built-in command list. Single source of truth used
-// by the dispatcher (`which` matches against it) and the
-// tab-completer (CompleteCommandName uses it for prefix walk).
-// Definition lives in shell_dispatch.cpp.
-// NOLINTBEGIN(bugprone-dynamic-static-initializers) — see g_env note above
-extern constinit const char* const kCommandSet[];
-extern constinit const u32 kCommandCount;
-// NOLINTEND(bugprone-dynamic-static-initializers)
+// Canonical built-in command table (name, help group, synopsis, summary):
+// kCommandSet / kCommandCount / ShellCommandFind / kShellHelpGroups live in
+// shell_command_table.h (included above). `help`, the `man` fallback,
+// `which` / `type`, the tab-completer and the crash-trace check all read
+// it; use kCommandSet[i].name for the name.
 
 // ---------------------------------------------------------------
 // Pure path / parse helpers (shell_pathutil.cpp). Used across the
@@ -509,7 +595,9 @@ void CmdLs(u32 argc, char** argv);
 void CmdCat(u32 argc, char** argv);
 void CmdTouch(u32 argc, char** argv);
 void CmdRm(u32 argc, char** argv);
-void CmdEcho(u32 argc, char** argv);
+// `redirect_idx`: index of the unquoted `>` / `>>` token, or argc for none
+// (found by the dispatcher, which knows which tokens were quoted).
+void CmdEcho(u32 argc, char** argv, u32 redirect_idx);
 void CmdFatls(u32 argc, char** argv);
 void CmdFatcat(u32 argc, char** argv);
 void CmdFatwrite(u32 argc, char** argv);
@@ -526,6 +614,10 @@ void CmdFatrmdir(u32 argc, char** argv);
 void CmdSlotinfo();
 void CmdBootslot(u32 argc, char** argv);
 void CmdUpdate(u32 argc, char** argv);
+
+// `tpm baseline reseal confirm` (shell_security.cpp): owner-authorised TPM
+// sealed-baseline re-provision; admin session on the local console only.
+void CmdTpm(u32 argc, char** argv);
 
 // ---------------------------------------------------------------
 // Hardware introspection commands (shell_hardware.cpp). Direct
@@ -568,6 +660,7 @@ void CmdBrightness(u32 argc, char** argv);
 void CmdHw(u32 argc, char** argv);
 void CmdGpu();
 void CmdGfx(u32 argc, char** argv);
+void CmdGfxStats();
 void CmdVbe(u32 argc, char** argv);
 void CmdDpms(u32 argc, char** argv);
 void CmdMonitor(u32 argc, char** argv);
@@ -581,6 +674,7 @@ void CmdFbdump(u32 argc, char** argv);
 // usbnet) stay in shell.cpp until a follow-up slice extracts them.
 // ---------------------------------------------------------------
 void CmdPing(u32 argc, char** argv);
+void CmdWg(u32 argc, char** argv);
 void CmdHttp(u32 argc, char** argv);
 void CmdNtp(u32 argc, char** argv);
 void CmdNslookup(u32 argc, char** argv);
@@ -654,6 +748,14 @@ void CmdFaultInject(u32 argc, char** argv);
 // checks (e.g. `guard`). Definition lives in shell_security.cpp.
 // ---------------------------------------------------------------
 bool RequireAdmin(const char* cmd);
+
+/// Physical-presence gate for owner-authority commands (`tpm baseline reseal
+/// confirm`, `update floor-reset confirm`; shell_security.cpp). On top of an
+/// admin session it needs: a Local line (not COM1 / drsh shell), no open drsh
+/// desktop channel, and the session user's password typed at command time with
+/// no remote-injected key (security/local_presence.h, BrokerConfirmLocalAdminPassword).
+/// Prints the denial and sets the exit code on failure.
+bool RequireLocalPresence(const char* cmd);
 
 /// Silent admin predicate for the running shell line: one auth
 /// snapshot (security/auth.h AuthCurrentSession) holds an Admin
@@ -770,6 +872,10 @@ void CmdSeq(u32 argc, char** argv);
 void CmdDmesg(u32 argc, char** argv);
 void CmdStats();
 void CmdMan(u32 argc, char** argv);
+/// Prints one command-table row the way `help <cmd>` does: the synopsis and
+/// summary, then the extra usage lines. Defined in shell_dispatch.cpp; also
+/// the `man` fallback for commands without an /etc/man page.
+void ShellWriteCommandUsage(const ShellCommandInfo& info);
 
 // ---------------------------------------------------------------
 // Account management commands (shell_security.cpp). Thin wrappers
@@ -799,6 +905,9 @@ void CmdElevations();
 // (Fat* commands and CmdRead are queued for a follow-up slice.)
 // ---------------------------------------------------------------
 void CmdMount();
+// `mount -t ...` / `mount -u ...` (shell_netfs_mount.cpp): foreign FAT32 /
+// exFAT read-only and NFSv3 attach, detach of those mounts only.
+void CmdMountAttach(u32 argc, char** argv);
 void CmdLsblk();
 void CmdLsgpt();
 void CmdLsmod();
@@ -891,7 +1000,8 @@ void CmdBench(u32 argc, char** argv);
 //     (kScriptLineMax, kept fixed to bound CmdSource stack usage).
 //     Source files larger than that get a "TOO LONG" diagnostic.
 //   - No functions; aliases cover the common cases.
-//   - No quoting yet — for-words are whitespace-split.
+//   - Quoting follows Dispatch (shell_tokenize.h): '...' / "..." in plain
+//     lines, in for-word lists and around a ';' in if/while/for headers.
 //   - No here-docs, no command substitution, no backgrounding.
 //
 // Used by CmdSource. The tokeniser ScriptSplitLines() is exposed so

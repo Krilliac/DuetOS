@@ -12,17 +12,7 @@
  * Our DuetOS reports version 10.0 to match Windows 10's
  * GetVersionExW so most apps proceed without bailing.
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 static void OutHex(unsigned long long v)
 {
@@ -33,26 +23,26 @@ static void OutHex(unsigned long long v)
     for (int i = 0; i < 16; ++i)
         buf[2 + i] = hex[(v >> ((15 - i) * 4)) & 0xF];
     buf[18] = '\0';
-    Out(buf);
+    SmokeOut(buf);
 }
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[version_smoke] starting\r\n");
+    SmokeOut("[version_smoke] starting\r\n");
 
     /* Legacy GetVersion — packs major/minor/build into a DWORD. */
     {
         DWORD v = GetVersion();
-        Out("[version_smoke] GetVersion             = ");
+        SmokeOut("[version_smoke] GetVersion             = ");
         if (v != 0)
         {
-            Out("PASS v=");
+            SmokeOut("PASS v=");
             OutHex((unsigned long long)v);
-            Out("\r\n");
+            SmokeOut("\r\n");
         }
         else
         {
-            Out("FAIL\r\n");
+            SmokeFail("FAIL\r\n");
         }
     }
 
@@ -61,8 +51,8 @@ void __cdecl mainCRTStartup(void)
     {
         DWORD handle = 0;
         DWORD sz = GetFileVersionInfoSizeW(L"\\bin\\hello.exe", &handle);
-        Out("[version_smoke] GetFileVersionInfoSizeW = ");
-        Out(sz > 0 ? "PASS\r\n" : "FAIL/STUB (no resource)\r\n");
+        SmokeOut("[version_smoke] GetFileVersionInfoSizeW = ");
+        SmokeExpect(sz > 0, "PASS\r\n", "FAIL (no resource)\r\n");
     }
 
     /* VerifyVersionInfoW with VER_MAJORVERSION. */
@@ -73,11 +63,10 @@ void __cdecl mainCRTStartup(void)
         DWORDLONG mask = 0;
         VER_SET_CONDITION(mask, VER_MAJORVERSION, VER_GREATER_EQUAL);
         BOOL ok = VerifyVersionInfoW(&info, VER_MAJORVERSION, mask);
-        Out("[version_smoke] VerifyVersionInfo(maj>=6) = ");
-        Out(ok ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[version_smoke] VerifyVersionInfo(maj>=6) = ");
+        SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
     }
 
-    Out("[version_smoke] done\r\n");
-    Out("[ring3-version-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[version_smoke] done\r\n");
+    SmokeFinish("ring3-version-smoke");
 }

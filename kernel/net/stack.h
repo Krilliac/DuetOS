@@ -689,13 +689,9 @@ inline constexpr bool DnsQueryReceiptIsValid(DnsQueryReceipt receipt)
 /// labels, interface missing, or unresolved L2 destination
 /// after direct ARP + gateway fallback attempts.
 ///
-/// DEPRECATED: receipt-less; pair it only with the receipt-less
-/// NetDnsResultRead(), which may observe another caller's answer. Kept
-/// solely for kernel/apps/browser.cpp until it moves to the receipt API;
-/// every other caller uses the receipt overloads. (Not [[deprecated]]: the
-/// kernel builds with -Werror and the browser still calls it.)
-bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name);
-
+/// Only the receipt-bearing overloads exist: a caller that holds no receipt
+/// cannot tell its own answer from another caller's.
+///
 /// Receipt-bearing DNS query start on behalf of `owner` (a PID, or
 /// kDnsOwnerKernel). `*out_receipt` is invalidated first and receives the
 /// exact interface generation + transaction + owner only if the UDP binding
@@ -707,12 +703,27 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
 /// (owner = kDnsOwnerKernel).
 bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, DnsQueryReceipt* out_receipt);
 
-/// Snapshot of the latest DNS query state.
-///
-/// DEPRECATED: it observes whichever query is latest, so it can return the
-/// answer to someone else's query. Kept solely for kernel/apps/browser.cpp
-/// until it moves to NetDnsResultRead(receipt).
-DnsResult NetDnsResultRead();
+/// Where the system name-resolution policy sends one A lookup (net/name_resolver.h).
+enum class DnsRouteKind : u8
+{
+    Udp = 0,  ///< plain RFC 1035 query to the caller's resolver (the default with no hook)
+    Mdns,     ///< one-shot mDNS query to 224.0.0.251:5353 (RFC 6762 5.1); never to the unicast resolver
+    Answered, ///< `answer` is final: an address literal or a DoH answer
+    Refused,  ///< policy forbids the lookup (strict DoH failed, or a nested lookup during DoH)
+};
+
+struct DnsRoute
+{
+    DnsRouteKind kind = DnsRouteKind::Udp;
+    Ipv4Address answer{};
+};
+
+/// Called once per NetDnsQueryA, in the caller's task context, before any packet is built. May
+/// block (a DoH exchange). `owner` is the query's principal (a PID or kDnsOwnerKernel).
+using DnsRouteFn = DnsRoute (*)(const char* name, u64 owner);
+
+/// Install (or clear with nullptr) the route hook. With no hook every lookup is `Udp`.
+void NetDnsSetRouteHook(DnsRouteFn fn);
 
 /// Read only the result belonging to `receipt`. A stale interface generation,
 /// superseded transaction, foreign owner, pending query, or invalid receipt
@@ -814,6 +825,42 @@ bool NetUdpPortBoundByKernel(u16 local_port);
 /// interface isn't bound or the frame exceeds the wire MTU.
 bool NetUdpSend(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, u16 dst_port, Ipv4Address src_ip,
                 u16 src_port, const void* payload, u64 payload_len);
+
+/// Same as NetUdpSend but never offered to the tunnel egress hook. For the tunnel's own outer
+/// datagrams only: the carrier-bound packet must not be re-claimed by the tunnel it belongs to.
+/// The interface firewall gate still applies.
+bool NetUdpSendOuter(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, u16 dst_port, Ipv4Address src_ip,
+                     u16 src_port, const void* payload, u64 payload_len);
+
+/// Tunnel egress hooks. Installed as one static table (it must outlive the install).
+///   owns:  header-only decision, `ip` holds at least the 20-byte IPv4 header. True when the
+///          destination belongs to the tunnel; such traffic never leaves in cleartext.
+///   claim: takes a packet `owns` accepted (full packet, checksums set). Must not block, must
+///          not fail open: it returns true even when it has to drop the packet.
+/// The stack evaluates the egress firewall on the inner packet between the two, so a Deny
+/// drops the packet before the tunnel sees it. Called from the IPv4 output paths (UDP, ICMP
+/// echo, ICMP echo reply, TCP, UDP fragments) with no stack lock held. DHCP and ARP never enter
+/// the hooks. nullptr uninstalls.
+struct Ipv4EgressHooks
+{
+    bool (*owns)(const u8* ip, u64 len);
+    bool (*claim)(const u8* ip_packet, u64 len);
+};
+void NetStackSetIpv4EgressHook(const Ipv4EgressHooks* hooks);
+
+/// True when the installed hooks own the destination in the IPv4 header at `ip_header` (false
+/// when none). Used by paths that build packets in pieces (UDP fragments) and must fail closed.
+bool NetStackIpv4EgressOwns(const u8* ip_header, u64 len);
+
+/// Offer a fully built packet to the installed hooks: false when none owns it (transmit
+/// normally), true when it was consumed (queued to the tunnel or dropped by firewall/overflow).
+/// For stack-internal TX writers.
+bool NetStackIpv4EgressClaim(const u8* ip_packet, u64 len);
+
+/// Feed a decapsulated IPv4 packet into the IPv4 RX path as if it arrived on `iface_index`
+/// (firewall + ICMP/UDP/TCP demux apply; the carrier ARP cache is never written from it).
+/// Task context only. False on a malformed header or an unbound interface.
+bool NetStackInjectIpv4(u32 iface_index, const u8* ip_packet, u64 len);
 
 struct UdpStats
 {

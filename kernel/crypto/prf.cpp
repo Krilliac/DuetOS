@@ -150,32 +150,42 @@ void PrfSelfTest()
             KASSERT(a[i] == b[i], "crypto/prf", "PRF prefix invariant broken (counter ≠ 0 first block)");
     }
 
-    // 802.11i §F.9 Annex F (Test Vector for Pairwise Key
-    // Derivation, PRF-512). PMK / nonces / MACs from the spec:
-    //   PMK = 0x0DC0D6EB90555ED6...   (32 bytes)
-    //   AA  = 02:00:00:00:00:00     (Authenticator MAC = AP)
-    //   SPA = 02:00:00:00:00:01     (Supplicant MAC = client)
-    //   ANonce = 0x...               (32 bytes; canonical from spec)
-    //   SNonce = 0x...
-    //   Expected first 16 bytes of PTK (KCK) =
-    //     0xBF6A1037 1F8DF06A 5F7AB683 78B2F676  (per spec)
-    // We use the well-published full vector from hostapd's
-    // wpa_supplicant/tests/test-eapol.c with PMK = "ThisIsAPassword"-derived
-    // (validated by Pbkdf2SelfTest above).
+    // Fixed known-answer vectors. The expected bytes come from an
+    // independent implementation (Python hmac/hashlib), not from this code,
+    // so a regression in the counter, label/seed layout, or truncation trips
+    // here instead of agreeing with itself.
     //
-    // For now self-test only the algorithmic invariants. Full
-    // PRF KAT lives in the FourWay self-test where the PMK and
-    // nonce vectors are bound to a known handshake.
+    // PRF (802.11i HMAC-SHA1, 8-bit counter from 0, 0x00 after the label):
+    // 384 bits = three SHA-1 blocks, last one used in full.
     {
-        // Deterministic — same inputs twice produce same output.
         const u8 key[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
         const u8 seed[8] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02};
-        u8 a[48];
-        u8 b[48];
-        Prf(key, 16, "Pairwise key expansion", seed, 8, 384, a);
-        Prf(key, 16, "Pairwise key expansion", seed, 8, 384, b);
+        const u8 want[48] = {0x7b, 0x4a, 0x5a, 0x7e, 0xad, 0xdc, 0x02, 0xfa, 0x69, 0x8e, 0xd1, 0x1b,
+                             0xf9, 0x11, 0x53, 0x66, 0x75, 0xb1, 0xd8, 0xbe, 0x6c, 0xe7, 0x5a, 0xda,
+                             0xab, 0x7d, 0x6e, 0x7f, 0x5a, 0x62, 0x6b, 0xa3, 0xb1, 0x19, 0xa2, 0x16,
+                             0x99, 0x1d, 0x41, 0x95, 0x0c, 0xe3, 0x83, 0x28, 0x56, 0xe6, 0x8e, 0x59};
+        u8 got[48];
+        Prf(key, 16, "Pairwise key expansion", seed, 8, 384, got);
         for (u32 i = 0; i < 48; ++i)
-            KASSERT(a[i] == b[i], "crypto/prf", "PRF non-determinism");
+            KASSERT(got[i] == want[i], "crypto/prf", "PRF-384 known-answer mismatch");
+    }
+    // KDF-SHA256 (802.11-2020 12.7.1.7.5: 16-bit LE counter from 1, label,
+    // context, 16-bit LE out_bits): 384 bits = two blocks, second truncated.
+    {
+        u8 key[32];
+        for (u32 i = 0; i < 32; ++i)
+            key[i] = 0x0B;
+        u8 context[10];
+        for (u32 i = 0; i < 10; ++i)
+            context[i] = static_cast<u8>(i);
+        const u8 want[48] = {0x80, 0xe2, 0xd5, 0x40, 0xea, 0xfc, 0x7e, 0x13, 0xd2, 0x94, 0x55, 0x77,
+                             0xa7, 0x0e, 0xcd, 0xaf, 0x57, 0xb6, 0xf5, 0x26, 0x31, 0xd3, 0x49, 0xc2,
+                             0x8f, 0x7d, 0x3c, 0x8a, 0x2a, 0x0f, 0x2a, 0x58, 0xa1, 0xdf, 0x8e, 0xf7,
+                             0x7c, 0xc3, 0xb6, 0x53, 0x77, 0x1e, 0x28, 0x5d, 0xfd, 0x45, 0xc7, 0x35};
+        u8 got[48];
+        KdfSha256(key, 32, "SAE KCK and PMK", context, 10, 384, got);
+        for (u32 i = 0; i < 48; ++i)
+            KASSERT(got[i] == want[i], "crypto/prf", "KDF-SHA256-384 known-answer mismatch");
     }
 }
 

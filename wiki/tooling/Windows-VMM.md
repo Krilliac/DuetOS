@@ -101,9 +101,9 @@ cmake --build tools/vmm/build --config Debug
 ctest --test-dir tools/vmm/build -C Debug --output-on-failure
 ```
 
-The kernel ELF is produced by the **WSL clang preset build**
-(`cmake --preset x86_64-debug && cmake --build build/x86_64-debug`) —
-Visual Studio cannot build the freestanding kernel.
+Build the kernel ELF on a Linux host (`cmake --preset x86_64-debug && cmake --build build/x86_64-debug`)
+and pass it to `--kernel`; Visual Studio cannot build the freestanding kernel.
+`vs-start-vmm.ps1 -BuildKernel` still shells into WSL and only works where WSL exists.
 
 ## Usage
 
@@ -113,9 +113,6 @@ duetos-vmm.exe --kernel <duetos-kernel.elf>
                [--cmdline "<...>"]      (default "console=ttyS0")
                [--idle <secs>]          (0 = no watchdog; default)
                [--gdb <port>]           (host-side GDB stub; 0 = off)
-               [--res <WxH>]            (default 1280x720)
-               [--no-window]            (serial-only guest)
-               [--break]                (native-debugger startup stop)
                [--record <f> | --replay <f>]
                [--res WxH]              (default: primary monitor)
                [--no-window]            (headless; skips the FB entirely)
@@ -148,9 +145,9 @@ threads are suppressed; the kernel boots headless on a baked ramfs).
 ## Visual Studio one-F5 flow
 
 Attach-style debugging needs the VMM running and parked on `accept()`
-*before* VS connects, and the kernel ELF freshly built (WSL). The
+*before* VS connects, and the kernel ELF freshly built (on a Linux host). The
 committed starter [`tools/vmm/vs-start-vmm.ps1`](../../tools/vmm/vs-start-vmm.ps1)
-does all of it (configure/build the kernel via WSL → build VMM →
+does all of it (`-BuildKernel`: configure/build the kernel via WSL, where WSL exists → build VMM →
 reap only a verified prior instance from this repo/port → launch
 detached with `--gdb` → return once that process owns a LISTEN socket).
 The readiness check never connects, because the GDB stub accepts one

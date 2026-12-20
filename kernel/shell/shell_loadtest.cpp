@@ -26,6 +26,10 @@
  * any allocation fails. The handler reports what it actually
  * achieved instead of "I refused because the number was big."
  *
+ * One cpu/mix run at a time: the shell's `loadtest cpu|mix` and the
+ * boot stress driver (StressDriverCpu/Mix) share RunCpuLoad, and a
+ * second run that starts while one is in flight is refused.
+ *
  * Admin-gated. Sustained CPU saturation by an unprivileged user
  * is a soft DoS against every other task on a single-CPU box, and
  * deliberate OOM through the kernel heap could starve drivers
@@ -46,7 +50,6 @@
 #include "shell/shell.h"
 #include "shell/shell_internal.h"
 
-#include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "drivers/video/console.h"
 #include "log/klog.h"
@@ -81,43 +84,72 @@ constexpr u64 kCpuInnerLoop = 4096;
 constexpr u64 kMemChunkBytes = 64ULL * 1024;
 
 // ------------------------------------------------------------------
-// Worker bookkeeping. Single-CPU; protect the few mutating fields
-// with an interrupt-disabled bracket on the writer side.
+// Worker bookkeeping.
 //
-// The worker table is KMalloc'd at the start of each cpu/mix run
-// and freed once every worker has exited. The size is set by the
-// caller — the only ceiling is "what KMalloc can hand back."
+// Each cpu/mix run owns one CpuRun block: a header followed by
+// `count` CpuWorker records, KMalloc'd as a single allocation whose
+// size is set by the caller (the only ceiling is "what KMalloc can
+// hand back"). The block is reference-counted: the owning RunCpuLoad
+// call holds one reference and every spawned worker holds one until
+// it exits. Whoever drops the last reference frees the block, so a
+// worker that is still running when the owner's bounded cleanup wait
+// expires keeps its run alive and frees it itself on exit; the owner
+// never frees memory a worker can still touch (B4). A worker reaches
+// its run only through the pointer it was spawned with, never through
+// a global, so another run cannot redirect it (U6).
+//
+// Workers run on any CPU, so Cli/Sti on the owner's CPU is not mutual
+// exclusion: every field shared between the owner and a worker is
+// accessed with __atomic builtins. Field ownership:
+//   CpuRun::refs      atomic; owner + workers
+//   CpuRun::stop      atomic; written by the owner, polled by workers
+//   CpuRun::count / workers, CpuWorker::run   immutable after alloc
+//   CpuWorker::active atomic; owner sets it before spawn, the worker
+//                     clears it when it stops touching the record
+//   CpuWorker::iterations  atomic (relaxed); worker writes, owner reads
+//   CpuWorker::sink   worker-private
 // ------------------------------------------------------------------
+struct CpuRun;
+
 struct CpuWorker
 {
+    CpuRun* run;
     bool active;
-    bool stop;
     u64 iterations;
     u64 sink; // dependency sink so the optimiser cannot DCE the loop
 };
 
-CpuWorker* g_workers = nullptr;
-u32 g_workers_count = 0;
+struct CpuRun
+{
+    u32 refs;
+    u32 count;
+    bool stop;
+    CpuWorker* workers; // `count` records directly after this header
+};
+static_assert(sizeof(CpuRun) % alignof(CpuWorker) == 0, "CpuWorker array must start aligned after the header");
+
+// Live CPU workers across all runs (status display only). Atomic.
 u32 g_active_workers = 0;
+// True while a RunCpuLoad call owns the cpu/mix driver. Atomic.
+bool g_cpu_run_busy = false;
+// Bytes held by the mem/mix chunk tables (status display only). Atomic.
 u64 g_mem_held_bytes = 0;
 
-// Volatile so the worker doesn't hoist the load; we don't need a
-// full atomic on a single-CPU kernel — the timer IRQ is the only
-// concurrency vector.
-inline volatile bool* StopFlag(u32 i)
+// Drop one reference; the last holder frees the block.
+void CpuRunRelease(CpuRun* run)
 {
-    return reinterpret_cast<volatile bool*>(&g_workers[i].stop);
+    if (__atomic_sub_fetch(&run->refs, 1u, __ATOMIC_ACQ_REL) == 0)
+    {
+        duetos::mm::KFree(run);
+    }
 }
 
 DUETOS_NO_SANITIZE_WRAP void CpuBurnerEntry(void* arg)
 {
-    const u32 idx = static_cast<u32>(reinterpret_cast<uptr>(arg));
-    if (g_workers == nullptr || idx >= g_workers_count)
-    {
-        duetos::sched::SchedExit();
-    }
+    auto* self = static_cast<CpuWorker*>(arg);
+    CpuRun* run = self->run;
     u64 acc = 0xCAFEBABE12345678ULL;
-    while (!*StopFlag(idx))
+    while (!__atomic_load_n(&run->stop, __ATOMIC_ACQUIRE))
     {
         // Cheap mixing loop. xorshift + multiply keeps the ALU busy
         // and produces a value the compiler cannot fold away because
@@ -129,16 +161,14 @@ DUETOS_NO_SANITIZE_WRAP void CpuBurnerEntry(void* arg)
             acc ^= acc << 17;
             acc = acc * 6364136223846793005ULL + 1442695040888963407ULL;
         }
-        ++g_workers[idx].iterations;
-        g_workers[idx].sink ^= acc;
+        const u64 done = __atomic_load_n(&self->iterations, __ATOMIC_RELAXED) + 1;
+        __atomic_store_n(&self->iterations, done, __ATOMIC_RELAXED);
+        self->sink ^= acc;
     }
-    duetos::arch::Cli();
-    g_workers[idx].active = false;
-    if (g_active_workers > 0)
-    {
-        --g_active_workers;
-    }
-    duetos::arch::Sti();
+    __atomic_store_n(&self->active, false, __ATOMIC_RELEASE);
+    __atomic_sub_fetch(&g_active_workers, 1u, __ATOMIC_RELAXED);
+    // Last touch of the run: after this the block may already be gone.
+    CpuRunRelease(run);
     duetos::sched::SchedExit();
 }
 
@@ -173,52 +203,39 @@ u32 NormaliseSecs(u32 v)
 }
 
 // ------------------------------------------------------------------
-// Allocate the worker bookkeeping table. Size is whatever the
-// caller asked for; if KMalloc can't deliver, the test reports it
-// and gives up. Sets g_workers / g_workers_count on success.
+// Allocate one run block (header + `n` worker records). Size is
+// whatever the caller asked for; if KMalloc can't deliver, the test
+// reports it and gives up. The caller owns the single reference the
+// block starts with.
 // ------------------------------------------------------------------
-bool AllocWorkerTable(u32 n)
+CpuRun* AllocCpuRun(u32 n)
 {
     if (n == 0)
     {
-        return false;
+        return nullptr;
     }
-    const u64 bytes = static_cast<u64>(n) * sizeof(CpuWorker);
-    auto* table = static_cast<CpuWorker*>(duetos::mm::KMalloc(bytes));
-    if (table == nullptr)
+    // n <= 2^32-1 and sizeof(CpuWorker) is 32, so this cannot wrap u64.
+    const u64 bytes = sizeof(CpuRun) + static_cast<u64>(n) * sizeof(CpuWorker);
+    auto* run = static_cast<CpuRun*>(duetos::mm::KMalloc(bytes));
+    if (run == nullptr)
     {
         ConsoleWrite("LOADTEST: worker table KMalloc failed (need ");
         WriteU64Dec(bytes / 1024);
         ConsoleWriteln(" KiB) — try a smaller N");
-        return false;
+        return nullptr;
     }
+    run->refs = 1;
+    run->count = n;
+    run->stop = false;
+    run->workers = reinterpret_cast<CpuWorker*>(reinterpret_cast<u8*>(run) + sizeof(CpuRun));
     for (u32 i = 0; i < n; ++i)
     {
-        table[i].active = false;
-        table[i].stop = false;
-        table[i].iterations = 0;
-        table[i].sink = 0;
+        run->workers[i].run = run;
+        run->workers[i].active = false;
+        run->workers[i].iterations = 0;
+        run->workers[i].sink = 0;
     }
-    duetos::arch::Cli();
-    g_workers = table;
-    g_workers_count = n;
-    g_active_workers = 0;
-    duetos::arch::Sti();
-    return true;
-}
-
-void FreeWorkerTable()
-{
-    duetos::arch::Cli();
-    auto* p = g_workers;
-    g_workers = nullptr;
-    g_workers_count = 0;
-    g_active_workers = 0;
-    duetos::arch::Sti();
-    if (p != nullptr)
-    {
-        duetos::mm::KFree(p);
-    }
+    return run;
 }
 
 // ------------------------------------------------------------------
@@ -254,11 +271,27 @@ void** AllocChunkTable(u64 want_chunks)
 // Spawns up to `workers` CPU-burner workers (whatever the heap
 // can deliver — both the bookkeeping table and every kernel stack
 // the scheduler allocates). Waits `secs` seconds, polling ^C every
-// 100 ms so the operator can abort. Cleans up by setting the stop
-// flag on every worker; workers self-exit on their next loop
-// iteration.
+// 100 ms so the operator can abort. Cleans up by setting the run's
+// stop flag; workers self-exit on their next loop iteration.
+//
+// Refuses (returns at once) while another cpu/mix run is in flight.
 // ------------------------------------------------------------------
+void RunCpuLoadOwned(u32 secs, u32 workers, bool also_mem, u32 mib);
+
 void RunCpuLoad(u32 secs, u32 workers, bool also_mem, u32 mib)
+{
+    if (__atomic_exchange_n(&g_cpu_run_busy, true, __ATOMIC_ACQ_REL))
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("LOADTEST: a cpu/mix run is already in progress; wait for it to finish");
+        KLOG_WARN("loadtest", "cpu/mix run refused: another run is in progress");
+        return;
+    }
+    RunCpuLoadOwned(secs, workers, also_mem, mib);
+    __atomic_store_n(&g_cpu_run_busy, false, __ATOMIC_RELEASE);
+}
+
+void RunCpuLoadOwned(u32 secs, u32 workers, bool also_mem, u32 mib)
 {
     if (workers == 0)
     {
@@ -266,7 +299,8 @@ void RunCpuLoad(u32 secs, u32 workers, bool also_mem, u32 mib)
     }
     secs = NormaliseSecs(secs);
 
-    if (!AllocWorkerTable(workers))
+    CpuRun* run = AllocCpuRun(workers);
+    if (run == nullptr)
     {
         return;
     }
@@ -291,27 +325,26 @@ void RunCpuLoad(u32 secs, u32 workers, bool also_mem, u32 mib)
 
     // Spawn workers one by one. Each SchedCreate allocates a kernel
     // stack — at some N the kstack allocator returns null and we
-    // stop, recording how many actually launched. Set active=true
-    // only on success so the cleanup-wait loop doesn't hang on
-    // slots that never spawned.
+    // stop, recording how many actually launched. The worker's
+    // reference and active=true are taken before the spawn (the
+    // worker may run and exit before SchedCreate returns) and handed
+    // back if the spawn fails, so the cleanup-wait loop never waits on
+    // a slot that never spawned.
     u32 spawned = 0;
     for (u32 i = 0; i < workers; ++i)
     {
-        duetos::arch::Cli();
-        g_workers[i].active = true;
-        ++g_active_workers;
-        duetos::arch::Sti();
+        CpuWorker* w = &run->workers[i];
+        __atomic_add_fetch(&run->refs, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&w->active, true, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_active_workers, 1u, __ATOMIC_RELAXED);
         const duetos::sched::TaskCreateResult result =
-            duetos::sched::SchedCreate(CpuBurnerEntry, reinterpret_cast<void*>(static_cast<uptr>(i)), "loadtest-cpu");
+            duetos::sched::SchedCreate(CpuBurnerEntry, static_cast<void*>(w), "loadtest-cpu");
         if (!result.created)
         {
-            duetos::arch::Cli();
-            g_workers[i].active = false;
-            if (g_active_workers > 0)
-            {
-                --g_active_workers;
-            }
-            duetos::arch::Sti();
+            __atomic_store_n(&w->active, false, __ATOMIC_RELAXED);
+            __atomic_sub_fetch(&g_active_workers, 1u, __ATOMIC_RELAXED);
+            // Cannot reach 0: the owner still holds its reference.
+            __atomic_sub_fetch(&run->refs, 1u, __ATOMIC_RELAXED);
             ConsoleWrite("LOADTEST: SchedCreate failed at worker ");
             WriteU64Dec(i);
             ConsoleWriteln(" — kstack/heap exhausted");
@@ -358,9 +391,9 @@ void RunCpuLoad(u32 secs, u32 workers, bool also_mem, u32 mib)
                 }
                 mem_chunks[chunks_held++] = p;
             }
-            g_mem_held_bytes = chunks_held * kMemChunkBytes;
+            __atomic_store_n(&g_mem_held_bytes, chunks_held * kMemChunkBytes, __ATOMIC_RELAXED);
             ConsoleWrite("LOADTEST: holding ");
-            WriteU64Dec(g_mem_held_bytes / 1024);
+            WriteU64Dec(chunks_held * kMemChunkBytes / 1024);
             ConsoleWriteln(" KiB across the test window");
         }
     }
@@ -384,28 +417,26 @@ void RunCpuLoad(u32 secs, u32 workers, bool also_mem, u32 mib)
     }
 
     // Tear down CPU workers.
-    for (u32 i = 0; i < g_workers_count; ++i)
-    {
-        *StopFlag(i) = true;
-    }
+    __atomic_store_n(&run->stop, true, __ATOMIC_RELEASE);
     // Wait for every worker to flip active=false. Cap the wait at one
-    // extra second per spawned worker so a hung worker can't pin the
-    // shell forever — at that point we log it and return; the worker
-    // will eventually exit on its own when its next iteration sees
-    // the stop flag.
+    // extra second per spawned worker so a hung (or never-scheduled)
+    // worker can't pin the shell forever. A worker still running past
+    // the budget holds its own reference to the run, sees the stop
+    // flag on its next iteration and frees the run itself if it is the
+    // last holder.
     const u64 cleanup_budget = 100ULL + static_cast<u64>(spawned) * 10ULL;
-    for (u64 ticks = 0; ticks < cleanup_budget; ++ticks)
+    u32 still_active = 0;
+    for (u64 ticks = 0; ticks <= cleanup_budget; ++ticks)
     {
-        bool any = false;
-        for (u32 i = 0; i < g_workers_count; ++i)
+        still_active = 0;
+        for (u32 i = 0; i < run->count; ++i)
         {
-            if (g_workers[i].active)
+            if (__atomic_load_n(&run->workers[i].active, __ATOMIC_ACQUIRE))
             {
-                any = true;
-                break;
+                ++still_active;
             }
         }
-        if (!any)
+        if (still_active == 0 || ticks == cleanup_budget)
         {
             break;
         }
@@ -415,12 +446,12 @@ void RunCpuLoad(u32 secs, u32 workers, bool also_mem, u32 mib)
     const u64 t_end = duetos::sched::SchedNowTicks();
     const auto after = duetos::sched::SchedStatsRead();
 
-    // Summary while the worker table is still mapped (we read
-    // iterations + sink before freeing it).
+    // Summary while the owner still holds its reference (the run
+    // block stays mapped until CpuRunRelease below).
     u64 total_iters = 0;
-    for (u32 i = 0; i < g_workers_count; ++i)
+    for (u32 i = 0; i < run->count; ++i)
     {
-        total_iters += g_workers[i].iterations;
+        total_iters += __atomic_load_n(&run->workers[i].iterations, __ATOMIC_RELAXED);
     }
     // Atomic summary block — `boot-log-analyze.sh`'s STRESS section
     // greps each "workers spawned: N" / "iterations: N" / etc. line
@@ -452,6 +483,12 @@ void RunCpuLoad(u32 secs, u32 workers, bool also_mem, u32 mib)
             WriteU64Dec(chunks_held * kMemChunkBytes / 1024);
             ConsoleWriteln(" KiB");
         }
+        if (still_active != 0)
+        {
+            ConsoleWrite("  still stopping:  ");
+            WriteU64Dec(still_active);
+            ConsoleWriteln(" worker(s) past the cleanup budget; each frees its run on exit");
+        }
     }
 
     // Free held memory + the chunk table.
@@ -463,10 +500,16 @@ void RunCpuLoad(u32 secs, u32 workers, bool also_mem, u32 mib)
             mem_chunks[i] = nullptr;
         }
         duetos::mm::KFree(mem_chunks);
-        g_mem_held_bytes = 0;
+        __atomic_store_n(&g_mem_held_bytes, 0, __ATOMIC_RELAXED);
     }
 
-    FreeWorkerTable();
+    if (still_active != 0)
+    {
+        KLOG_WARN_V("loadtest", "workers still active past the cleanup budget", still_active);
+    }
+    // The owner's reference. Frees the run now unless a worker is
+    // still running, in which case the last worker to exit frees it.
+    CpuRunRelease(run);
     KLOG_INFO_V("loadtest", "cpu mode complete; spawned=", spawned);
 }
 
@@ -528,11 +571,11 @@ void RunMemLoad(u32 mib, u32 secs)
             break;
         }
     }
-    g_mem_held_bytes = chunks_held * kMemChunkBytes;
+    __atomic_store_n(&g_mem_held_bytes, chunks_held * kMemChunkBytes, __ATOMIC_RELAXED);
 
     const auto mid_heap = duetos::mm::KernelHeapStatsRead();
     ConsoleWrite("LOADTEST: held ");
-    WriteU64Dec(g_mem_held_bytes / 1024);
+    WriteU64Dec(chunks_held * kMemChunkBytes / 1024);
     ConsoleWrite(" KiB; heap used now ");
     WriteU64Dec(mid_heap.used_bytes / 1024);
     ConsoleWriteln(" KiB");
@@ -558,7 +601,7 @@ void RunMemLoad(u32 mib, u32 secs)
         mem_chunks[i - 1] = nullptr;
     }
     duetos::mm::KFree(mem_chunks);
-    g_mem_held_bytes = 0;
+    __atomic_store_n(&g_mem_held_bytes, 0, __ATOMIC_RELAXED);
 
     const auto post_heap = duetos::mm::KernelHeapStatsRead();
     const u64 free_frames_after = duetos::mm::FreeFramesCount();
@@ -630,10 +673,8 @@ DUETOS_NO_SANITIZE_WRAP void RunSpin(u32 secs)
 
 void PrintStatus()
 {
-    duetos::arch::Cli();
-    const u32 active = g_active_workers;
-    const u64 held = g_mem_held_bytes;
-    duetos::arch::Sti();
+    const u32 active = __atomic_load_n(&g_active_workers, __ATOMIC_RELAXED);
+    const u64 held = __atomic_load_n(&g_mem_held_bytes, __ATOMIC_RELAXED);
     ConsoleWrite("LOADTEST status:  workers=");
     WriteU64Dec(active);
     ConsoleWrite("  mem_held=");

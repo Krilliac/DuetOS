@@ -356,6 +356,14 @@ u64 RamfsNetdSize();
 // cross-process). Runs right after netd in the service manifest.
 const u8* RamfsNetdProbeBytes();
 u64 RamfsNetdProbeSize();
+// `/bin/pty_probe` -- oneshot service that drives a userland shell through
+// a native pseudo-terminal pair and prints `[pty-probe] PASS`.
+const u8* RamfsPtyProbeBytes();
+u64 RamfsPtyProbeSize();
+// `/bin/duet-term` -- the ring-3 VT100/xterm terminal emulator (a window
+// plus a PTY-attached shell). Started on demand: `svc start duet-term`.
+const u8* RamfsDuetTermBytes();
+u64 RamfsDuetTermSize();
 // `/bin/duet-pkg` — on-target package manager scaffold (slice A of
 // the self-sufficiency bundle). v0 ships a SHA-256 selftest + argv
 // parser; fetch / verify / install land in follow-on slices.

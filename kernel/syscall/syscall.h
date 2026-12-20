@@ -2562,6 +2562,44 @@ enum SyscallNumber : u64
     // file. The handle cursor is neither used nor moved; pipes fail.
     // Requires kCapFsWrite (cap_table.def), like SYS_FILE_WRITE.
     SYS_FILE_WRITE_AT = 243,
+
+    // SYS_PTY_IOCTL - terminal control on a pseudo-terminal handle.
+    //   rdi = opaque file handle from SYS_FILE_OPEN("/dev/ptmx") (master)
+    //         or SYS_FILE_OPEN("/dev/pts/<N>") (slave), or one inherited
+    //         as stdio through SYS_PROCESS_SPAWN_EX
+    //   rsi = request (low 32 bits): TIOCGPTN 0x80045430, TIOCSPTLCK
+    //         0x40045431, TIOCGWINSZ 0x5413, TIOCSWINSZ 0x5414, TCGETS
+    //         0x5401, TCSETS 0x5402, TCSETSW 0x5403, TCSETSF 0x5404,
+    //         FIONREAD 0x541B, and the DuetOS readiness query
+    //         kIoctlDuetPtyPoll 0x80044450 (u32 mask: 0x1 readable,
+    //         0x4 writable, 0x8 error, 0x10 hangup)
+    //   rdx = user pointer to the request's argument
+    //   r10 = byte size of the argument; must equal the request's size
+    //         (u32 = 4, winsize = 8, PtyTermios = 20)
+    // Returns 0, or a negative errno: -EBADF (dead handle), -ENOTTY (not
+    // a pseudo-terminal, or the request does not apply to this end),
+    // -EINVAL (bad size or value), -EFAULT (bad user pointer).
+    // Reads and writes on these handles never block: SYS_FILE_READ
+    // returns u64(-1) when nothing is readable and SYS_FILE_WRITE returns
+    // 0 when the peer ring is full; callers wait with kIoctlDuetPtyPoll.
+    SYS_PTY_IOCTL = 244,
+
+    // SYS_FILE_SET_MODE - masked permission-bit update (Win32 SetFileAttributes
+    // FILE_ATTRIBUTE_READONLY).
+    //   rdi = user path (NUL-terminated, as SYS_FILE_MKDIR), rsi = path length
+    //         excluding the NUL (1..255)
+    //   rdx = clear_bits, r10 = set_bits: the stored mode becomes
+    //         (mode & ~clear_bits) | set_bits. Only 0777 may be named; setuid /
+    //         setgid / sticky bits, or a bit in both masks, are refused.
+    // Only DuetFS stores a mode; every other backend fails with
+    // STATUS_NOT_SUPPORTED. The new mode is metadata only: authority stays
+    // capability-based, so a read-only mode does not make a later write fail.
+    // Requires kCapFsWrite (cap_table.def). Returns an NT status:
+    // STATUS_SUCCESS (0), STATUS_INVALID_PARAMETER (0xC000000D),
+    // STATUS_OBJECT_NAME_NOT_FOUND (0xC0000034), STATUS_NOT_SUPPORTED
+    // (0xC00000BB), STATUS_ACCESS_DENIED (0xC0000022; read-only volume or a
+    // canary / persistence wall), STATUS_UNSUCCESSFUL (0xC0000001).
+    SYS_FILE_SET_MODE = 245,
 };
 
 // Vulkan syscall op-codes. Used as the `rdi` value to SYS_VK_CALL
@@ -2823,6 +2861,12 @@ inline constexpr u64 kSockOpGetLease = 13;
 // `WSAWaitForMultipleEvents`: every Enum / Wait call probes here
 // and ORs the result into the per-binding pending mask.
 inline constexpr u64 kSockOpPollEvents = 14;
+// kSockOpSetOpt / kSockOpGetOpt: Winsock socket options. rsi = sock idx, rdx = level, r10 = option name (Winsock
+// numbering: SOL_SOCKET 0xFFFF, IPPROTO_TCP 6), r8 = i32 value (SetOpt only). Mapped options: SO_KEEPALIVE (0x0008),
+// SO_REUSEADDR (0x0004) at SOL_SOCKET and TCP_NODELAY (0x0001) at IPPROTO_TCP. SetOpt returns 0; GetOpt returns 0 or 1.
+// Unmapped options return 0 (accepted and ignored). Ops 15-18 are the sock_iocp ops, so these take 19 and 20.
+inline constexpr u64 kSockOpSetOpt = 19;
+inline constexpr u64 kSockOpGetOpt = 20;
 
 // Win32 CONTEXT — first 0x100 bytes (integer + control + the
 // segment / rflags slot). Field order and offsets match the

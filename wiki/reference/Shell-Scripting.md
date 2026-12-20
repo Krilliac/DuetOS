@@ -34,9 +34,9 @@ while cat /tmp/loop ; do
     rm /tmp/loop      # exits the loop next iteration
 done
 
-# For loop over a whitespace-split word list.
-for name in alice bob carol ; do
-    echo "hello, $name"
+# For loop over a word list. A quoted word keeps its blanks.
+for name in alice bob 'carol ann' ; do
+    echo hello, $name
 done
 
 # Exit codes.
@@ -63,7 +63,11 @@ echo $?       # prints 127
 - `set NAME VALUE` writes; `unset NAME` removes; `getenv NAME`
   reads. `env` lists every defined slot.
 - Whole-token `$NAME` substitution happens before dispatch. Empty /
-  undefined vars expand to the empty string.
+  undefined vars expand to the empty string. `"$NAME"` substitutes
+  too; `'$NAME'` does not. A `$NAME` inside a larger token
+  (`"hello, $NAME"`, `a$NAME`) is not substituted.
+- `set NAME VALUE..` stores the rest of the line joined by single
+  spaces; quote the value to keep other blanks (`set PS1 'duetos> '`).
 - `$?` is the exit code of the most recent dispatched command,
   decimal-formatted.
 - The env table has 8 slots, 32-byte names, 128-byte values. Beyond
@@ -113,10 +117,13 @@ for VAR in WORD1 WORD2 WORD3 ; do
 done
 ```
 
-- Iterates over the whitespace-split word list after `in`.
+- Iterates over the word list after `in` (at most 32 words).
 - Each iteration sets `$VAR` via the env table; the previous value
   is overwritten.
-- No quoting yet — words are split on every space / tab.
+- Words follow the shell's quote rules: `for x in 'a b' c` runs twice,
+  first with `a b`. Pass such a value on as `"$x"` or `$x`; both stay
+  one argument. An unterminated quote or more than 32 words stops the
+  script with `SCRIPT: BAD 'for' WORD LIST`.
 
 ## Exit codes
 
@@ -158,13 +165,19 @@ denial, parse error, file not found, no-match) are wired today —
 
 ## Limits (intentional v0)
 
+- **512 bytes per script file** (`source` reads that much and drops
+  the rest without a message).
 - **64 lines per script**, **64 bytes per line**. Files bigger than
   that get a `SOURCE: WARNING — script exceeded line cap` and the
   trailing lines are ignored.
 - **No functions.** Aliases (`alias name = cmd`) cover the common
   one-line cases; functions land when scripts genuinely need them.
-- **No quoting / escaping.** A word with whitespace can't be passed
-  as a single argument yet.
+- **Quoting without escapes.** `"..."` and `'...'` keep blanks, `|`
+  and `;` in one argument (rules: [Shell-Commands](Shell-Commands.md#quoting)),
+  and a `;` inside quotes does not end an `if` / `while` / `for`
+  header. There is no backslash escape, so one argument cannot hold
+  both quote kinds, and a line cut at the 63-byte cap inside a quote
+  is refused as unterminated.
 - **No here-docs**, no command substitution `$(...)`, no
   arithmetic expansion `$((expr))`. Use `expr` directly and assign
   the result to a variable: `set x $(expr 1 + 2)` will *not* do
@@ -193,7 +206,7 @@ rm /tmp/t.txt
 
 echo "== loops =="
 for n in one two three ; do
-    echo "  $n"
+    echo $n
 done
 
 # v0 has no $() substitution; use a tmpfs flag for while bodies
@@ -217,7 +230,7 @@ source /tmp/selftest.sh
 
 Items deferred from v0, in rough priority order:
 
-1. **Quoted strings** so `for x in "with space" ; do ...` works.
+1. **Backslash escapes** inside quoted strings.
 2. **Functions** with `name() { body; }` syntax.
 3. **Multi-line `then` / `do`** blocks.
 4. **Command substitution** `$(...)` and arithmetic `$((...))`.
@@ -226,6 +239,10 @@ Items deferred from v0, in rough priority order:
 7. **BAT (`cmd.exe`) interpreter** in the Win32 subsystem.
 
 Landed since v0:
+
+- **Quoted strings** — `for x in "with space" ; do ...` works, and a
+  quoted `;` no longer splits a block header. One tokenizer
+  (`kernel/shell/shell_tokenize.h`) serves the prompt and scripts.
 
 - **`exit N`** — short-circuit a script with a specific code.
   Implemented in `shell_script.cpp` via a sticky executor flag the
@@ -269,6 +286,26 @@ Two ways to run it:
   SELFTEST WHILE TICK
   SELFTEST EXIT-OK
   ```
+
+  The profile sources `/etc/selftest-quote.sh` first (the quote rules
+  as scripts see them), which prints these lines before `SELFTEST
+  BEGIN`:
+
+  ```
+  SELFTEST TAIL 1 2 3 4 5 6 7 8 9
+  x ; y
+  SELFTEST QUOTED-SEMI OK
+  SELFTEST QFOR a b END
+  SELFTEST QFOR c END
+  SELFTEST QUOTE-OK
+  ```
+
+  `TAIL` is an `echo` with more than 8 words, `QUOTED-SEMI` an `if`
+  whose condition holds a quoted `;`, and `QFOR` a `for` over a quoted
+  word passed on as `"$q"`. It is a second file because `source` reads
+  at most 512 bytes of a script (`kTmpFsContentMax`); anything past
+  that is cut without a message, so both files carry a compile-time
+  size check in `kernel/fs/ramfs.cpp`.
 
   A line containing `SELFTEST FAIL:` or absence of `SELFTEST
   EXIT-OK` is the regression signal.

@@ -30,6 +30,7 @@
 #include "acpi/acpi.h"
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/user_rflags.h"
+#include "core/panic.h"
 #include "cpu/percpu.h"
 #include "log/klog.h"
 #include "proc/process.h"
@@ -37,6 +38,7 @@
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "mm/uaccess_bounds.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "debug/dr.h"
@@ -111,6 +113,12 @@ BpEntry g_sw_table[kMaxSwSlots]{};
 BpEntry g_hw_table[kMaxHwSlots]{};
 u32 g_next_id = 1;
 bool g_inited = false;
+// Set by BpRetireSoftwareForSmp immediately before the first AP starts.
+// Once set, software breakpoints stay refused until reboot: an S3 park or a
+// CPU-offline dip that brings SmpCpusOnline() back to 1 must not reopen the
+// single-CPU patch window. Stored under g_lock; read with __atomic loads (the
+// retire hook's early-out reads it without the lock).
+bool g_sw_retired_for_smp = false;
 
 // Single-step reinsertion state. A SW BP hit restores the original byte,
 // sets RFLAGS.TF and records a slot here; the #DB that TF raises after the
@@ -179,13 +187,25 @@ bool IsInKernelText(u64 va)
 // Patch a single byte in kernel .text. Flips the containing 4 KiB
 // page writable, writes the byte, flips it back to R+X. Caller
 // MUST hold g_lock.
-// GAP: no cross-CPU TLB shootdown (SetPteFlags4K invlpg's only this CPU) and
-// no cross-modifying-code serialisation of the other CPUs — revisit with SMP
-// software breakpoints. BpInstallSoftware refuses installs with more than one
-// CPU online, but a BP installed before the APs start (the DUETOS_GDB_DEMO
-// stop) is still re-patched by its hit / step after they come up.
+//
+// Single-CPU only: SetPteFlags4K invlpg's this CPU alone and nothing
+// serialises other CPUs' instruction fetch. Software breakpoints therefore
+// exist only while no AP has ever run: BpRetireSoftwareForSmp restores every
+// original byte before the first AP's INIT IPI, and BpInstallSoftware refuses
+// afterwards (latched, so an S3 / offline dip back to one CPU stays closed).
+// A freshly started AP loads CR3 with no stale TLB entry for the page.
+// GAP: no software breakpoints on SMP (use hardware breakpoints, DR0-DR3);
+// revisit with an IPI rendezvous (park peers, patch, invlpg + serialise on
+// every CPU).
 void PokeByte(u64 va, u8 byte)
 {
+    if (arch::SmpCpusOnline() > 1)
+    {
+        // Unreachable while the retire-before-AP invariant holds. A
+        // cross-modifying write with peers running could leave a peer
+        // executing a stale int3 or caching a writable .text PTE: fail closed.
+        core::PanicWithValue("debug/bp", "PokeByte with peer CPUs online", va);
+    }
     const u64 page = va & ~0xFFFULL;
     mm::SetPteFlags4K(page, mm::kPagePresent | mm::kPageWritable);
     *reinterpret_cast<volatile u8*>(va) = byte;
@@ -740,7 +760,14 @@ BreakpointId BpInstallSoftware(u64 kernel_va, bool suspend_on_hit, BpError* err,
     {
         sync::SpinLockGuard g(g_lock);
         const bool allow_unsafe = (static_cast<u8>(flags) & static_cast<u8>(BpInstallFlags::AllowUnsafe)) != 0;
-        if (!allow_unsafe && InUnsafeRange(kernel_va))
+        if (__atomic_load_n(&g_sw_retired_for_smp, __ATOMIC_ACQUIRE))
+        {
+            // An AP has started since boot (see PokeByte): the single-CPU
+            // patch window is closed for good, even if only one CPU is
+            // online again after an S3 park or an offline dip.
+            outcome = BpError::SmpUnsupported;
+        }
+        else if (!allow_unsafe && InUnsafeRange(kernel_va))
         {
             unsafe_refused = true;
             outcome = BpError::UnsafeZone;
@@ -791,6 +818,39 @@ BreakpointId BpInstallSoftware(u64 kernel_va, bool suspend_on_hit, BpError* err,
     KLOG_INFO_2V("debug/bp", "SW BP installed", "addr", kernel_va, "id", installed_id);
     set_err(BpError::None);
     return {installed_id};
+}
+
+void BpRetireSoftwareForSmp()
+{
+    if (__atomic_load_n(&g_sw_retired_for_smp, __ATOMIC_ACQUIRE))
+        return; // already retired; nothing can have been installed since
+    u32 retired = 0;
+    {
+        sync::SpinLockGuard g(g_lock);
+        __atomic_store_n(&g_sw_retired_for_smp, true, __ATOMIC_RELEASE);
+        for (auto& e : g_sw_table)
+        {
+            if (e.id != 0)
+            {
+                // Still single-CPU: the caller runs before the AP's INIT
+                // IPI, so PokeByte's local invlpg is the whole shootdown.
+                // A pending reinsert for this address sees the entry gone
+                // and skips the 0xCC write.
+                DropSwEntry(e);
+                ++retired;
+            }
+        }
+    }
+    if (retired != 0)
+    {
+        KLOG_WARN_V("debug/bp", "software breakpoints retired before AP start; use hardware breakpoints on SMP",
+                    retired);
+    }
+}
+
+bool BpSoftwareRetiredForSmp()
+{
+    return __atomic_load_n(&g_sw_retired_for_smp, __ATOMIC_ACQUIRE);
 }
 
 BreakpointId BpInstallHardware(u64 va, BpKind kind, BpLen len, u64 owner_pid, bool suspend_on_hit, BpError* err,
@@ -1012,6 +1072,13 @@ BpError BpWriteRegs(BreakpointId id, const arch::TrapFrame* in)
     BpEntry* e = FindById(id.value);
     if (e == nullptr || e->stopped_frame == nullptr || e->stopped_task_id == 0)
         return BpError::NotInstalled;
+    // The edited frame is iretq'd to ring 3 (CS forced to the 64-bit user
+    // selector below), so RIP and RSP must lie in the canonical user half,
+    // the predicate every return stub's gate enforces (mm/uaccess_bounds.h).
+    // Refuse before touching the frame: a non-canonical RIP would otherwise
+    // reach the gate's slow path and cost the debuggee its life.
+    if (!mm::IsCanonicalUserReturnRip(in->rip) || !mm::IsCanonicalUserReturnRip(in->rsp))
+        return BpError::InvalidAddress;
     arch::TrapFrame* tf = e->stopped_frame;
 
     // GPRs transfer verbatim.

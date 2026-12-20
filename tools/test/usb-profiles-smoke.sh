@@ -38,6 +38,11 @@ Options:
   --no-qemu                      Static image-only verification (skip OVMF QEMU boot)
   --strict-recon                 Pass --strict to duetos-baremetal-recon.sh
   -h, --help                     Show this help
+
+Environment:
+  DUETOS_KEEP_WORK=1             Keep the private temporary directory (serial
+                                 log, recon output) on exit; CI sets it so the
+                                 logs upload as an artifact.
 USAGE
     exit 2
 }
@@ -289,7 +294,11 @@ cleanup()
     if [[ -n "${QMP_SOCK}" && -e "${QMP_SOCK}" ]]; then
         rm -f -- "${QMP_SOCK}" 2>/dev/null || true
     fi
-    rm -rf -- "${TMP_DIR}"
+    if [[ "${DUETOS_KEEP_WORK:-0}" == "1" ]]; then
+        echo "usb-profiles-smoke: work dir kept: ${TMP_DIR}" >&2
+    else
+        rm -rf -- "${TMP_DIR}"
+    fi
 }
 trap cleanup EXIT
 

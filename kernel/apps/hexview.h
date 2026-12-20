@@ -72,6 +72,14 @@ void HexViewOnWheel(duetos::i32 dz, duetos::u8 modifiers);
 /// for decode on the next paint.
 bool HexViewSelectByName(const char* name);
 
+/// Show bytes[0..len) already in memory (Files RAM / DuetFS / Trash views,
+/// FAT32 files with no extension handler). HexView keeps its own copy,
+/// capped at kHexViewMaxFileBytes; `label` heads the status line, which
+/// shows `total_size` and "(truncated)" when fewer bytes are held. N / P /
+/// R return to the FAT32 root list. False (view unchanged) on empty input
+/// or OOM. Caller holds the compositor lock.
+bool HexViewLoadBytes(const char* label, const duetos::u8* bytes, duetos::u32 len, duetos::u64 total_size);
+
 /// Boot self-test. Round-trips the offset-format helpers and
 /// the printable-byte filter; pure compute, runs unconditionally.
 /// Also drives a synthetic click through the Pass D toolbar's

@@ -615,4 +615,69 @@ const TtfFont* TtfChromeBoldGet()
     return g_chrome_bold_font;
 }
 
+namespace
+{
+constinit const TtfFont* g_chrome_fallback_fonts[kTtfMaxFallbackFonts] = {};
+constinit u32 g_chrome_fallback_count = 0;
+} // namespace
+
+bool TtfChromeFallbackAdd(const TtfFont* font)
+{
+    if (font == nullptr || g_chrome_fallback_count >= kTtfMaxFallbackFonts)
+        return false;
+    g_chrome_fallback_fonts[g_chrome_fallback_count] = font;
+    ++g_chrome_fallback_count;
+    return true;
+}
+
+u32 TtfChromeFallbackCount()
+{
+    return g_chrome_fallback_count;
+}
+
+const TtfFont* TtfChromeFallbackGet(u32 index)
+{
+    return (index < g_chrome_fallback_count) ? g_chrome_fallback_fonts[index] : nullptr;
+}
+
+void TtfChromeFallbackClear()
+{
+    g_chrome_fallback_count = 0;
+    for (u32 i = 0; i < kTtfMaxFallbackFonts; ++i)
+        g_chrome_fallback_fonts[i] = nullptr;
+}
+
+bool TtfFontCanDraw(const TtfFont& font, u32 codepoint)
+{
+    if (font.bytes == nullptr)
+        return false;
+    const u16 gid = TtfGlyphIndex(font, codepoint);
+    if (gid == 0)
+        return false; // .notdef: the font does not have this code point
+    u32 g_off = 0;
+    u32 g_len = 0;
+    if (!LocaLookup(font, gid, g_off, g_len))
+        return false;
+    if (g_len == 0)
+        return true; // empty glyph (a space): draws nothing, has an advance
+    if (g_len < 10)
+        return false;
+    // numberOfContours < 0 marks a composite glyph, which TtfDecodeGlyph
+    // refuses.
+    return ReadI16(font.bytes + g_off) >= 0;
+}
+
+const TtfFont& TtfResolveFace(const TtfFont& primary, u32 codepoint)
+{
+    if (g_chrome_fallback_count == 0 || TtfFontCanDraw(primary, codepoint))
+        return primary;
+    for (u32 i = 0; i < g_chrome_fallback_count; ++i)
+    {
+        const TtfFont* candidate = g_chrome_fallback_fonts[i];
+        if (candidate != nullptr && candidate != &primary && TtfFontCanDraw(*candidate, codepoint))
+            return *candidate;
+    }
+    return primary;
+}
+
 } // namespace duetos::drivers::video

@@ -20,8 +20,21 @@ Wall clock + monotonic + tick count
                 |
         kernel/time/clocksource.{h,cpp}  <-- pluggable monotonic backend
                 |
-        HPET (primary) | TSC (calibrated) | PIT (fallback)
+        HPET (primary) | TSC (calibrated) | tick (watchdog fallback)
 ```
+
+TSC rate fallback chain (`TimekeeperInit`): bounded HPET calibration, CPUID
+0x15/0x16, the VMware/KVM hypervisor leaf, the ACPI PM timer, and finally
+the **timer bring-up's measured rate** (late): on a box with no HPET, no PM
+timer and no CPUID/hypervisor rate, `TimekeeperInit` leaves no clocksource
+and `MonotonicNs()` reads 0 until `time::TimekeeperAdoptLateTscRate` runs
+right after `time::TimerInit` with the rate `arch::TimerInit` measured
+against PIT channel 2 (only a rate from a completed bounded HPET / PM / PIT
+window counts: `arch::TimerCalibSourceIsMeasured`). The clock starts at 0 ns
+there, so nothing could have observed a larger value. Before that call
+(the boot window up to the timer bring-up) `MonotonicNs()` is 0 and waits are
+bounded by `SpinDeadline`. A TSC read below its origin (a lagging AP, or an AP
+after S3) reads the base instead of wrapping.
 
 The clocksource layer abstracts the underlying hardware so the rest of the
 kernel never sees an HPET MMIO register or a `rdtsc`. The tick subsystem
@@ -103,7 +116,8 @@ every caller should touch:
 
 ```cpp
 u64 ns = timekeeper::MonotonicNs();        // nanoseconds since boot
-u64 ns = timekeeper::BoottimeNs();         // counts CLOCK_BOOTTIME-style
+u64 ns = timekeeper::BoottimeNs();         // MonotonicNs() + S3 sleep (CLOCK_BOOTTIME)
+u64 off = timekeeper::BoottimeOffsetNs();  // the S3 sleep total
 u64 ft = timekeeper::RealtimeFiletime();   // Windows FILETIME (1601 epoch)
 BrokenDown t = timekeeper::RealtimeBrokenDown();
 u64 tsc = timekeeper::ReadTsc();           // raw rdtsc (use TscToNanos to convert)
@@ -119,6 +133,18 @@ bool ok = timekeeper::TscCalibrated();     // was TSC promoted?
   klog's wall-clock prefix uses a once-at-boot RTC anchor plus elapsed time.
 - `RealtimeBrokenDown` is the same realtime in Y/M/D/H/M/S form for the UI
   (clock app, file modtime display).
+- `RealtimeUnixFloored` is the wall clock for TRUST decisions (x509 validity
+  windows in `BrowserCertVerify`, OCSP / CRL freshness in
+  `tls_revocation_net.cpp`): the RTC as Unix seconds, never earlier than
+  `kRealtimeFloorUnix` in [`time/realtime_floor.h`](../../kernel/time/realtime_floor.h)
+  (a rolled-back or unreadable RTC reads as the floor; a one-shot WARN marks
+  the clamp). The same header holds the pure helpers behind the SNTP policy:
+  `NtpSecondsToUnix` era-pivots the 32-bit NTP seconds on the floor (so the
+  2036 rollover converts and a forged "years ago" reply becomes a far-future
+  value), and `NtpStepAllowed` is the only gate between an SNTP reply and the
+  RTC (nothing below the floor; at most 48 h from a plausible RTC). Release
+  checklist: bump `kRealtimeFloorUnix` (never backwards, cut date minus about
+  90 days) and the `static_assert` in `tests/host/test_realtime_floor.cpp`.
 
 ## Wall Clock Baseline
 
@@ -202,10 +228,47 @@ within 10% of programmed HPET cadence).
 
 ## Known Limits / GAPs
 
-- **No CLOCK_REALTIME drift correction.** The CMOS baseline is read once
-  at boot and not adjusted for clock skew. Acceptable for v0 (no NTP yet);
+- **No CLOCK_REALTIME drift correction.** `RealtimeFiletime` samples the
+  CMOS RTC on every call, so wall time follows the RTC, but the kernel
+  applies no skew or NTP discipline. Acceptable for v0 (no NTP yet);
   revisit when networking gets a time client.
-- **S3 sleep time is not counted.** S3 restarts the HPET counter and the
+- **CLOCK_BOOTTIME counts S3 sleep at 1 s grain.** `BoottimeNs()` is
+  `MonotonicNs()` plus `BoottimeOffsetNs()`, the S3 sleep total.
+  `PowerSuspendToRam` calls `TimekeeperSuspend` (samples the RTC) before the
+  SLP_TYP write and `TimekeeperResume` adds the RTC delta once
+  (`BoottimeSleepDeltaNs`; the RTC set backwards while asleep adds 0).
+  GAP: the RTC counts whole seconds, so each cycle is accurate to +/- 1 s and
+  a DST or manual RTC step while asleep skews it. S0ix adds nothing: the
+  clocksources keep counting through it (unlike Linux s2idle). Pinned by
+  `test_timekeeper_boottime_l21a`.
+- **Win32 tick counts include S3 sleep; 64-bit QPC does not.** Windows
+  counts time asleep in GetTickCount* and in QueryPerformanceCounter
+  (Microsoft Learn, "Acquiring high-resolution time stamps"). `DoPerfCounter`
+  (`SYS_PERF_COUNTER`: GetTickCount, GetTickCount64, the 32-bit QPC shim,
+  NtQueryPerformanceCounter) returns the scheduler tick plus
+  `NsToTicks(BoottimeOffsetNs())`, saturating (pinned by
+  `test_win32_perf_counter_boottime_l21a`). GAP: 64-bit kernel32
+  `QueryPerformanceCounter` reads `SYS_NOW_NS` = `MonotonicNs`, which leaves S3
+  sleep out, unlike Windows; revisit by adding `BoottimeOffsetNs` to that path.
+  The KUSER_SHARED_DATA `TickCountQuad` and `InterruptTime` seeded at PE load
+  (`Win32KuserSharedDataPopulate`) include the S3 sleep total (pinned by
+  `test_win32_kusd_boottime_l21a`). Linux `sysinfo(2).uptime` and
+  `/proc/uptime` include it too (`BoottimeNowNs`, pinned by
+  `test_linux_time_sig_w3ubh`).
+- **CLOCK_BOOTTIME POSIX timers.** `timer_create(CLOCK_BOOTTIME)` keeps its
+  own kind (`kLinuxTimerClockBoottime`); deadlines live on the monotonic axis
+  and a `TIMER_ABSTIME` value has `BoottimeOffsetNs()` subtracted
+  (`LinuxTimerAbsBoottimeToMono`, pinned by `test_linux_time_sig_w3ubh`).
+  GAP: a BOOTTIME timer still pending across an S3 sleep is not pulled
+  earlier by that sleep, so it fires late by it.
+- **vDSO MONOTONIC across S3.** The vvar page converts the TSC at
+  `arch::TimerTscFrequencyHz()`, calibrated separately from the kernel
+  clocksource, so the two axes drift apart by their ppm difference over
+  uptime. `PowerSuspendToRam` records the last vvar MONOTONIC reading after
+  the `cli` (`mm::VvarSuspendSample`) and `VvarResumeRebase` continues from
+  the larger of it and `MonotonicNs()`, so vDSO `CLOCK_MONOTONIC` never steps
+  back across S3 (pinned by `test_vvar_resume_l21a`).
+- **S3 sleep time is not counted in MonotonicNs.** S3 restarts the HPET counter and the
   TSC; `arch::HpetResume` (from `ResumePlatform`) re-arms the counter and
   calls `time::TimekeeperResume`, which rebases the HPET and TSC
   clocksources to continue just above every value `MonotonicNs()` handed
@@ -213,9 +276,7 @@ within 10% of programmed HPET cadence).
   the watchdog's last sample) and re-primes the runtime HPET watchdog.
   Before that (deep-pass U15) the clock stepped back to ~0 on an HPET
   clocksource (and the watchdog then demoted the HPET to the tick clock)
-  or jumped ~584 years ahead on a TSC one. `BoottimeNs()` is still an
-  alias, so CLOCK_BOOTTIME excludes the sleep too (GAP in
-  `timekeeper.cpp`). Pinned by `test_timekeeper_s3_resume{,_tsc}_w3u_a5`
+  or jumped ~584 years ahead on a TSC one. Pinned by `test_timekeeper_s3_resume{,_tsc}_w3u_a5`
   and `test_s3_resume_mmio`; live by `tools/test/s3-cycle-smoke.sh`.
 - **Per-CPU TSC offsets** are not yet read from MSR_TSC_ADJUST. SMP TSC
   reads are HPET-routed until that calibration slice lands.

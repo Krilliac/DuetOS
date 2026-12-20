@@ -275,7 +275,7 @@ deny, client-tagged, real ISO-8601 timestamp) → **on a denied verdict, return
 without executing** → **symlink-TOCTOU re-check** (`CanonicalizeAndContain` on the
 canonical path immediately before the syscall, closing the validate→execute
 window) → execute on the re-validated path. Write payloads are bounded by a
-64 KiB binding-local bounce buffer (the broker independently rejects
+64 KiB binding-local bounce buffer: a larger write is denied with `E2BIG` (audited), never stored as a prefix, and `fs.read` of a file over 64 KiB returns `E2BIG` instead of a prefix (`web/priv_fs_limits.h`). The broker independently rejects
 `> kMaxPrivWriteBytes` = 16 MiB).
 
 ## Unspoofable armed chrome + kill switch

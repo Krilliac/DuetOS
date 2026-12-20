@@ -253,11 +253,11 @@ bool FixJournalPersistInstall()
     return true;
 }
 
-void FixJournalPersistFlush()
+bool FixJournalPersistFlush()
 {
     if (!g_installed)
     {
-        return;
+        return false;
     }
     namespace fat = fs::fat32;
     const fat::Volume* v = fat::Fat32Volume(0);
@@ -267,16 +267,18 @@ void FixJournalPersistFlush()
         // hammering a missing volume on every tick.
         g_installed = false;
         KLOG_WARN("diag/fix-journal-persist", "FAT32 volume gone — sink offline");
-        return;
+        return false;
     }
     FlushLockScope lock;
-    if (WriteRingSnapshot(v))
+    if (!WriteRingSnapshot(v))
     {
-        // An explicit flush that lands re-arms the periodic sink after a
-        // back-off (the contract FixJournalPersistPeriodicTick documents).
-        g_consecutive_failures = 0;
-        g_back_off_logged = false;
+        return false;
     }
+    // An explicit flush that lands re-arms the periodic sink after a
+    // back-off (the contract FixJournalPersistPeriodicTick documents).
+    g_consecutive_failures = 0;
+    g_back_off_logged = false;
+    return true;
 }
 
 void FixJournalPersistPeriodicTick()

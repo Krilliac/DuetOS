@@ -24,6 +24,7 @@
  *       break;
  */
 
+#include "util/compiler.h"
 #include "util/types.h"
 
 namespace duetos::arch
@@ -89,7 +90,7 @@ constexpr WaitAddrKey DeriveWaitAddrKey(bool present, bool is_borrowed, u64 phys
     return WaitAddrKey{false, as_id, user_va};
 }
 
-constexpr u32 WaitAddrBucketOf(const WaitAddrKey& key)
+DUETOS_NO_SANITIZE_WRAP constexpr u32 WaitAddrBucketOf(const WaitAddrKey& key)
 {
     u64 h = key.addr_or_phys ^ (key.space_id * 0x9E3779B97F4A7C15ULL) ^ (key.shared ? 0x517CC1B727220A95ULL : 0ULL);
     h ^= (h >> 30);

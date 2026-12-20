@@ -18,33 +18,30 @@ Everything here observes a **live boot**: launch QEMU, capture the COM1 serial
 transcript, and judge it by the sentinel contract. The serial log is the ground
 truth for every claim about runtime behaviour — "it compiled" proves nothing.
 
-**Shell context:** QEMU, GRUB, and every script below run **inside WSL** (Ubuntu).
-The build tree they consume is the **WSL-native scratch copy** from
-`duetos-build-and-env` (e.g. `/root/scratch/duetos-fable`) — the `/mnt/c/...`
-9p view of the Windows checkout cannot host a kernel build, and this
-checkout's tracked `build/x86_64-debug` is a stale `/mnt/c`-configured cache
-containing **no ELF and no ISO**. Before trusting any existing build dir, run
-`grep CMAKE_HOME_DIRECTORY <bin-dir>/CMakeCache.txt` — a `/mnt/c/` value means
-rebuild fresh in scratch. Git Bash is fine only for scripts that themselves
-shell into `wsl.exe`.
+**Shell context:** QEMU, GRUB, and every script below run on a Linux build host (Ubuntu 24.04 baseline).
+The build tree they consume is `build/<preset>/` in a Linux checkout, built per
+`duetos-build-and-env`. Before trusting any existing build dir, run
+`grep CMAKE_HOME_DIRECTORY <bin-dir>/CMakeCache.txt`: a value naming another
+checkout or a mounted Windows path means rebuild fresh. WSL hosts: see the
+`duetos-build-and-env` "Legacy: WSL hosts" section.
 
 ## The three exit-code traps (read before running anything)
 
-1. **`wsl.exe -- bash -lc '...'` FABRICATES exit codes** — use
-   `wsl.exe -e bash -lc '...'` or a sentinel branch
-   (`cmd && echo BOOT_OK || echo BOOT_FAIL`). Full write-up:
-   `duetos-build-and-env` "Trap zero".
+1. **Never read an exit code through a wrapper that re-expands `$?`.** Branch on a
+   sentinel (`cmd && echo BOOT_OK || echo BOOT_FAIL`) when the status crosses a
+   shell boundary. (the WSL launcher is the known offender; see `duetos-build-and-env`
+   "Legacy: WSL hosts".)
 2. **SKIP (exit 2) is NOT PASS.** `ctest-boot-smoke.sh` exits 2 for a missing
-   prerequisite — including *wrong usage*: called with no `<cmake-binary-dir>`
-   argument it prints a usage line and exits 2, which scrolls past looking like
-   a pass. Always echo and check the numeric rc.
+   prerequisite (qemu, ISO) or an environmental timeout. Wrong usage is not a
+   skip: called with no `<cmake-binary-dir>` argument it prints a usage line
+   and exits 1 (FAIL). Always echo and check the numeric rc.
 3. **Absence of a FAIL line is NOT proof of pass.** A self-test that never ran
    emits nothing. Judge a boot by the *presence* of completion sentinels and
    expected PASS lines, never by the absence of failures alone.
 
-Two more WSL environment traps:
+Two more environment traps:
 
-- **WSL wipes `/tmp` when the instance goes idle.** Logs written to `/tmp`
+- **`/tmp` may be wiped** (tmpfs hosts, idle WSL instances). Logs written to `/tmp`
   between invocations can vanish. `run-exe.sh` honours `DUETOS_LOGDIR` for a
   persistent path; for hand-run boots redirect the log somewhere under the repo
   or `~/`.
@@ -65,8 +62,7 @@ exists.
 
 ## Anatomy of one smoke run (walkthrough)
 
-All steps in WSL, from the **scratch-tree** root (`/root/scratch/duetos-fable`
-or wherever `sync-to-wsl-scratch.sh` put your copy — `duetos-build-and-env`
+All steps run on the Linux build host from the repo root (`duetos-build-and-env`
 owns that setup).
 
 ```bash
@@ -113,7 +109,7 @@ panic before it TestExits).
 (from `wiki/tooling/Dev-Host-Setup.md`):
 
 ```bash
-DUETOS_TIMEOUT=20 tools/qemu/run.sh          # WSL; full default boot, 20 s cap
+DUETOS_TIMEOUT=20 tools/qemu/run.sh          # full default boot, 20 s cap
 ```
 
 Load-bearing behaviour (all verified in the script):
@@ -189,10 +185,10 @@ via `tools/test/profile-boot-smoke.sh <p> <cmake-binary-dir>`.
 
 ## The harness family and ctest wiring
 
-| Script (all WSL, repo root) | Job | Exit contract |
+| Script (Linux host, repo root) | Job | Exit contract |
 |---|---|---|
 | `tools/test/profile-boot-smoke.sh <profile> <bin-dir>` | One profile, gated | 0 pass / 1 regression / 2 skip |
-| `tools/test/ctest-boot-smoke.sh <bin-dir>` | Full-boot signature battery (CI-mirrored list) | 0 / 1 / 2 skip — **arg REQUIRED, usage error also exits 2** |
+| `tools/test/ctest-boot-smoke.sh <bin-dir>` | Full-boot signature battery (CI-mirrored list) | 0 / 1 / 2 skip — **arg REQUIRED, usage error exits 1** |
 | `tools/test/diff-boot-smoke.sh <profile> <bin-dir>` | 4-row (engine,accel,cpu,firmware) matrix incl. Bochs; diffs sentinel streams | 0 pass / 1 row failed / **2 rows passed but diverged = real bug** / 3 skip |
 | `tools/test/uefi-smoke.sh` | Native BOOTX64.EFI Phase-A path | 0 pass / 1 fail / 2 skip |
 
@@ -216,7 +212,7 @@ Warn) and pins `DUETOS_PRESET` from the bin-dir basename.
 Canonical triage — run this first, always:
 
 ```bash
-tools/test/boot-log-analyze.sh [logfile]   # WSL; no arg = newest of
+tools/test/boot-log-analyze.sh [logfile]   # no arg = newest of
                                            # /tmp/duetos-*.log, build/*/stress-*.log, build/*/*.log
 ```
 
@@ -262,7 +258,7 @@ sentinel was reached).
 One run is not enough for a crash that didn't reproduce. Sweep:
 
 ```bash
-tools/test/boot-determinism-sweep.sh [runs] [per_boot_timeout_s]   # WSL; defaults 8 / 120
+tools/test/boot-determinism-sweep.sh [runs] [per_boot_timeout_s]   # defaults 8 / 120
 # Per-run logs: /tmp/sweep-<i>.log   Summary TSV: /tmp/sweep-summary.tsv
 ```
 
@@ -280,7 +276,7 @@ known-clean boots. Full incident narrative: `duetos-failure-archaeology`.
 
 QEMU exposes a QMP unix socket every run (disable with `DUETOS_QMP=0`) —
 orthogonal to COM1/COM2, so it never disturbs the serial log or GDB. Helpers
-(WSL; all honour `DUETOS_PRESET` / `DUETOS_QMP_SOCK`):
+(Linux; all honour `DUETOS_PRESET` / `DUETOS_QMP_SOCK`):
 
 ```bash
 tools/test/qmp-cmd.sh '{"execute":"query-status"}'   # generic client; owns the
@@ -300,7 +296,7 @@ base64 PPM over COM1; decode with
 `tools/test/run-exe.sh <host-exe> [SFN]` stages the .exe onto the FAT32 GPT
 image (`DUETOS_STAGE_FILES`), bakes `peexec=<SFN>` into the cmdline
 (`DUETOS_EXTRA_CMDLINE`), boots headless, and greps a load/run report. Set
-`DUETOS_LOGDIR` to a persistent path (WSL `/tmp` is volatile).
+`DUETOS_LOGDIR` to a persistent path (`/tmp` can be volatile).
 `tools/test/pe-corpus-run.sh` loops it over a corpus and grades each run
 (TIMEOUT / NOTFOUND / LOADFAIL / NOSPAWN / FASTFAIL / FAULT / EXIT-rc /
 CLEAN). Note TIMEOUT is graded separately: under TCG it usually means "ran
@@ -323,7 +319,7 @@ Authored 2026-08-13 against branch `claude/fable-driver-wave-20260801`
 flat 600 s inner timeout (replaced the /dev/kvm branch); `a0d56701` 3/6-boot
 lesson 2026-05-17 (narrative in `duetos-failure-archaeology`).
 
-Re-verify one-liners (WSL, repo root):
+Re-verify one-liners (Linux, repo root):
 
 ```bash
 # Launcher env surface + defaults (UEFI, display, timeout, profiles):

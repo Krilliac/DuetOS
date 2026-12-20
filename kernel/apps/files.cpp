@@ -1,8 +1,10 @@
 #include "apps/files.h"
 
+#include "apps/files_a11y.h"
 #include "apps/files_filter.h"
 #include "apps/files_job.h"
 #include "apps/files_path.h"
+#include "apps/hexview.h"
 #include "apps/imageview.h"
 #include "apps/notes.h"
 #include "apps/trash.h"
@@ -32,6 +34,7 @@
 #include "fs/duetfs.h"
 #include "fs/fat32.h"
 #include "fs/ramfs.h"
+#include "i18n/live_ui_hooks.h"
 #include "mm/address_space.h"
 #include "mm/kheap.h"
 #include "proc/process.h"
@@ -1583,6 +1586,61 @@ void ModeSelectionSet(u32 v)
         g_state.ramfs_selection = v;
 }
 
+// ---- Screen reader: speak the selected row ---------------------------
+//
+// Every input entry point (keys, characters, wheel, mouse, double-click)
+// opens an A11ySelectionScope. When the outermost one closes, the selected
+// row is reported to the narrator if its spoken line changed. A no-op while
+// narrator output is off. All of it runs on the caller's thread under
+// CompositorLock; the hook takes leaf spinlocks only and never blocks.
+
+// Accessible id of the list inside the Files window.
+constexpr u32 kFilesA11yWidgetList = 1u;
+constinit a11y::SelectionAnnouncer g_a11y_selection{};
+
+void AnnounceSelectionToNarrator()
+{
+    if (g_state.handle == duetos::drivers::video::kWindowInvalid)
+        return;
+    if (!duetos::i18n::UiNarratorOutputEnabled())
+    {
+        // Nothing was spoken, so the next enable starts from scratch.
+        g_a11y_selection.Forget();
+        return;
+    }
+    const u32 n = ModeCount();
+    const u32 sel = ModeSelection();
+    char scratch[65];
+    const char* name = (sel < n) ? RawModeEntryName(FilteredToRaw(sel), scratch) : nullptr;
+    char text[a11y::kSelectionTextCap];
+    a11y::FormatSelectionAnnouncement(name, sel, n, text, static_cast<u32>(sizeof(text)));
+    u32 depth = g_state.ramfs_depth;
+    if (g_state.mode == Mode::Fat32)
+        depth = g_state.fat_depth;
+    else if (g_state.mode == Mode::DuetFs)
+        depth = g_state.duet_depth;
+    else if (g_state.mode == Mode::Trash)
+        depth = 0;
+    const u32 view = (static_cast<u32>(g_state.mode) << 8) | (depth & 0xFFu);
+    if (!g_a11y_selection.ShouldSpeak(view, text))
+        return;
+    (void)duetos::i18n::UiNotifyWidgetValueChanged(duetos::drivers::video::WindowPublicHandle(g_state.handle),
+                                                   kFilesA11yWidgetList, duetos::accessibility::A11yRole::ListItem,
+                                                   "Files", text);
+}
+
+struct A11ySelectionScope
+{
+    A11ySelectionScope() { g_a11y_selection.Enter(); }
+    ~A11ySelectionScope()
+    {
+        if (g_a11y_selection.Leave())
+            AnnounceSelectionToNarrator();
+    }
+    A11ySelectionScope(const A11ySelectionScope&) = delete;
+    A11ySelectionScope& operator=(const A11ySelectionScope&) = delete;
+};
+
 bool EndsWithCi(const char* name, const char* ext)
 {
     auto up = [](char c) { return (c >= 'a' && c <= 'z') ? static_cast<char>(c - ('a' - 'A')) : c; };
@@ -2201,7 +2259,11 @@ void RefreshFooterText()
     // Pending prompts take priority.
     if (g_state.pending == Pending::DeleteToTrash && g_state.pending_idx < g_state.fat_count)
     {
-        FooterAppend(g_footer_text, sizeof(g_footer_text), &o, "TO TRASH: ");
+        // A folder is not trashed: it and everything in it are deleted for
+        // good, so the prompt says so before the Y.
+        const bool pending_dir = (g_state.fat_entries[g_state.pending_idx].attributes & 0x10) != 0;
+        FooterAppend(g_footer_text, sizeof(g_footer_text), &o,
+                     pending_dir ? "PERM-DELETE FOLDER+CONTENTS: " : "TO TRASH: ");
         FooterAppend(g_footer_text, sizeof(g_footer_text), &o, g_state.fat_entries[g_state.pending_idx].name);
         FooterAppend(g_footer_text, sizeof(g_footer_text), &o, " ? Y:CONFIRM ANY:CANCEL");
     }
@@ -3197,6 +3259,169 @@ bool MaybeLaunchFat32Entry(const duetos::fs::fat32::DirEntry& e)
     return true;
 }
 
+// Bytes staged to open a RAM / DuetFS / Trash / no-handler FAT32 file. Text
+// past the Notes buffer is dropped anyway; HexView shows the first 64 KiB.
+constexpr duetos::u32 kMemOpenStageCap = 64 * 1024;
+
+// Boot self-tests drive the real open paths with this set: no toasts, no
+// dialog, no window raise (the result is checked, not shown).
+constinit bool g_files_quiet = false;
+
+// What an open-by-content request did.
+enum class OpenOutcome : u8
+{
+    None,    // nothing opened (empty stage, read failure, refused)
+    Notes,   // text now in Notes, read-only
+    HexView, // bytes now in HexView
+    Asked,   // Notes has unsaved edits: its Discard / Cancel dialog decides
+};
+
+// Open a non-launchable file whose bytes the caller staged: text (by
+// content, not extension) replaces the Notes document READ-ONLY; anything
+// else loads into HexView. `staged` is the caller's copy, never a live
+// node; `total_size` is the source size when only a prefix was staged.
+// Caller holds CompositorLock.
+OpenOutcome OpenMemoryFile(const char* name, const duetos::u8* staged, duetos::u32 len, duetos::u64 total_size)
+{
+    namespace video = duetos::drivers::video;
+    const char* shown = (name != nullptr && name[0] != '\0') ? name : "(unnamed)";
+    const MemOpenTarget target = PickMemOpenTarget(staged, len);
+    if (target == MemOpenTarget::Refuse)
+    {
+        // An empty file and a copy that returned 0 bytes look the same here;
+        // neither may replace the (possibly unsaved) Notes document.
+        if (!g_files_quiet)
+            video::NotifyShow("empty file: nothing to open");
+        duetos::arch::SerialWrite("[files] open empty: ");
+        duetos::arch::SerialWrite(shown);
+        duetos::arch::SerialWrite("\n");
+        return OpenOutcome::None;
+    }
+    if (target == MemOpenTarget::Notes)
+    {
+        // Notes toasts the outcome itself (read-only notice, or its
+        // unsaved-changes dialog, whose confirm raises Notes).
+        if (!duetos::apps::notes::NotesLoadBytes(shown, staged, len, total_size, /*interactive=*/!g_files_quiet))
+            return OpenOutcome::Asked;
+        if (!g_files_quiet)
+        {
+            const video::WindowHandle nh = video::ThemeRoleWindow(video::ThemeRole::Notes);
+            if (nh != video::kWindowInvalid)
+                video::WindowRaise(nh);
+        }
+        duetos::arch::SerialWrite("[files] open -> Notes: ");
+        duetos::arch::SerialWrite(shown);
+        duetos::arch::SerialWrite("\n");
+        return OpenOutcome::Notes;
+    }
+    // GAP: images in the RAM / DuetFS / Trash views open in HexView, not
+    // ImageView - ImageView only decodes FAT32 paths; revisit when it gains a
+    // from-memory entry.
+    if (!duetos::apps::hexview::HexViewLoadBytes(shown, staged, len, total_size))
+    {
+        if (!g_files_quiet)
+            video::NotifyShowKind("hex viewer: out of memory", video::NotifyKind::Error);
+        return OpenOutcome::None;
+    }
+    if (!g_files_quiet)
+    {
+        const video::WindowHandle hv = video::ThemeRoleWindow(video::ThemeRole::HexView);
+        if (hv != video::kWindowInvalid)
+            video::WindowRaise(hv);
+        video::NotifyShow("opened in hex viewer");
+    }
+    duetos::arch::SerialWrite("[files] open -> HexView: ");
+    duetos::arch::SerialWrite(shown);
+    duetos::arch::SerialWrite("\n");
+    return OpenOutcome::HexView;
+}
+
+// Staging buffer for one open (KMalloc, kMemOpenStageCap bytes), or nullptr
+// after toasting the failure. Caller KFrees it.
+duetos::u8* AllocOpenStage()
+{
+    auto* staging = static_cast<duetos::u8*>(duetos::mm::KMalloc(kMemOpenStageCap));
+    if (staging == nullptr && !g_files_quiet)
+        duetos::drivers::video::NotifyShowKind("open: out of memory", duetos::drivers::video::NotifyKind::Error);
+    return staging;
+}
+
+// Open a trusted (constinit) or writable ramfs file: stage through the
+// lock-taking RamfsCopyFileBytes, never dereference a live node's bytes.
+OpenOutcome OpenRamfsFile(const duetos::fs::RamfsNode* node, const char* name)
+{
+    duetos::u8* staging = AllocOpenStage();
+    if (staging == nullptr)
+        return OpenOutcome::None;
+    const duetos::u64 got = duetos::fs::RamfsCopyFileBytes(node, 0, staging, kMemOpenStageCap);
+    // A source larger than the stage is reported one byte over, which is
+    // all "truncated" needs (a writable node's size is not read unlocked).
+    const OpenOutcome out =
+        OpenMemoryFile(name, staging, static_cast<duetos::u32>(got), got >= kMemOpenStageCap ? got + 1 : got);
+    duetos::mm::KFree(staging);
+    return out;
+}
+
+// Open the FAT32 file at exact volume path `path` by content. Lookup,
+// identity check (`expect`: the listed entry, so a file replaced since the
+// last rescan is refused instead of read through a stale cluster) and read
+// run under one short volume hold: the trash worker may own the volume, and
+// this runs under CompositorLock, so it never waits long.
+OpenOutcome OpenFat32PathByContent(const char* path, const char* label, const fs::fat32::DirEntry* expect)
+{
+    namespace fat = fs::fat32;
+    namespace video = duetos::drivers::video;
+    const fat::Volume* vol = fat::Fat32Volume(0);
+    if (vol == nullptr)
+    {
+        video::NotifyShow("no FAT32 volume");
+        return OpenOutcome::None;
+    }
+    duetos::u8* staging = AllocOpenStage();
+    if (staging == nullptr)
+        return OpenOutcome::None;
+    constexpr duetos::u64 kOpenLockTicks = 20; // 200 ms at 100 Hz
+    enum class Rd : u8
+    {
+        Busy,
+        Changed,
+        Failed,
+        Ok,
+    } rd = Rd::Busy;
+    duetos::i64 got = 0;
+    duetos::u64 total = 0;
+    if (fat::Fat32BeginBestEffortForVolume(vol, kOpenLockTicks))
+    {
+        fat::DirEntry cur;
+        if (!fat::Fat32LookupPath(vol, path, &cur) || (cur.attributes & 0x10) != 0 ||
+            (expect != nullptr && expect->slot_pos != 0 &&
+             (cur.slot_pos != expect->slot_pos || cur.slot_gen != expect->slot_gen)))
+        {
+            rd = Rd::Changed;
+        }
+        else
+        {
+            total = cur.size_bytes;
+            const duetos::u64 want = (total < kMemOpenStageCap) ? total : kMemOpenStageCap;
+            got = (want == 0) ? 0 : fat::Fat32ReadFile(vol, &cur, staging, want);
+            rd = (got < 0) ? Rd::Failed : Rd::Ok;
+        }
+        fat::Fat32EndBestEffortForVolume(vol);
+    }
+    // No serial / notify inside the hold (fat32.cpp rule).
+    OpenOutcome out = OpenOutcome::None;
+    if (rd == Rd::Busy)
+        video::NotifyShowKind("open: volume busy, try again", video::NotifyKind::Warning);
+    else if (rd == Rd::Changed)
+        video::NotifyShowKind("open: file changed on disk, refresh", video::NotifyKind::Warning);
+    else if (rd == Rd::Failed)
+        video::NotifyShowKind("open: read failed", video::NotifyKind::Error);
+    else
+        out = OpenMemoryFile(label, staging, static_cast<duetos::u32>(got), total);
+    duetos::mm::KFree(staging);
+    return out;
+}
+
 bool OpenFat32Raw(u32 raw_idx)
 {
     if (raw_idx >= g_state.fat_count)
@@ -3269,6 +3494,9 @@ bool OpenFat32Raw(u32 raw_idx)
     }
     if (open_txt)
     {
+        // NotesLoadFile toasts the outcome itself: Save there asks, then writes the file back,
+        // unsaved Notes edits are replaced only after a Discard confirm (the
+        // confirm raises Notes), and the replaced buffer stays one Ctrl+Z away.
         if (duetos::apps::notes::NotesLoadFile(open_path))
         {
             const duetos::drivers::video::WindowHandle nh =
@@ -3277,21 +3505,41 @@ bool OpenFat32Raw(u32 raw_idx)
             {
                 duetos::drivers::video::WindowRaise(nh);
             }
-            duetos::drivers::video::NotifyShow("opened in notes");
             duetos::arch::SerialWrite("[files] open TXT -> Notes: ");
             duetos::arch::SerialWrite(open_path);
             duetos::arch::SerialWrite("\n");
         }
-        else
-        {
-            duetos::drivers::video::NotifyShow("notes: load failed");
-        }
         return true;
     }
-    duetos::arch::SerialWrite("[files] open file (no handler): ");
-    duetos::arch::SerialWrite(e.name);
-    duetos::arch::SerialWrite("\n");
+    // No extension handler: open by content (text -> Notes, else HexView).
+    char fb_path[kFat32PathCap];
+    const fpath::PathStatus fst = BuildFat32EntryPath(e.name, fb_path, sizeof(fb_path));
+    if (fst != fpath::PathStatus::Ok)
+    {
+        duetos::drivers::video::NotifyShowKind(PathStatusMessage(fst, "open: path too long"),
+                                               duetos::drivers::video::NotifyKind::Error);
+        return true;
+    }
+    (void)OpenFat32PathByContent(fb_path, e.name, &e);
     return true;
+}
+
+// Trash OPEN: peek at TRASH/<name> without restoring it (read-only in
+// Notes, or HexView). Caller holds CompositorLock.
+void OpenTrashRaw(u32 raw_idx)
+{
+    if (raw_idx >= g_state.trash_count)
+        return;
+    const auto& e = g_state.trash_entries[raw_idx];
+    constexpr char kPrefix[] = "TRASH/";
+    char path[sizeof(kPrefix) + sizeof(e.name)];
+    u32 o = 0;
+    for (const char* p = kPrefix; *p != '\0'; ++p)
+        path[o++] = *p;
+    for (u32 i = 0; i < sizeof(e.name) && e.name[i] != '\0'; ++i)
+        path[o++] = e.name[i];
+    path[o] = '\0';
+    (void)OpenFat32PathByContent(path, path, &e);
 }
 
 bool OpenFat32Selected()
@@ -3312,18 +3560,23 @@ bool OpenFat32Selected()
 // g_trash_slot is driven under CompositorLock; while busy the worker
 // alone reads the job, without the lock (SingleJobSlot, files_job.h).
 // One job at a time: a second request while busy is refused with a
-// notify. Every trash entry point (Y-confirm, F4, context menu, the
-// Files drop target) goes through KickTrashJob.
+// notify, never queued. Every trash entry point (Y-confirm, F4, context
+// menu, the Files drop target), paste and folder delete goes through
+// KickTrashJob.
 enum class TrashJobKind : u8
 {
     Move,    // path = volume path of the listed file; expect = that entry
     Restore, // path = /TRASH entry name
+    Copy,    // paste of a copied file / folder: path -> dst; expect = the copied entry
+    MoveTo,  // paste of a cut file / folder, or a folder rename: path -> dst; expect = that entry
+    RmDir,   // path = volume path of the listed folder (removed with its contents); expect = that entry
 };
 
 struct TrashJob
 {
     TrashJobKind kind;
     char path[kFat32PathCap];
+    char dst[kFat32PathCap]; // Copy / MoveTo only
     fs::fat32::DirEntry expect;
 };
 
@@ -3335,43 +3588,254 @@ constinit SingleJobSlot<TrashJob> g_trash_slot;
 constinit fs::fat32::DirEntry g_drag_entry = {};
 constinit char g_drag_text[duetos::drivers::video::kDndPayloadMax + 1] = {};
 
+// One remembered disk-view file for paste (menu COPY / CUT, Ctrl+C / Ctrl+X).
+// Written and read under CompositorLock. Bound to the auth session that
+// made it: a paste after a session change is refused and clears it.
+struct FilesClip
+{
+    bool live;
+    bool cut;
+    u64 session_generation;
+    char path[kFat32PathCap];
+    fs::fat32::DirEntry entry;
+};
+constinit FilesClip g_clip = {};
+
+// A removed folder's cluster is free (and may be reused): no history entry
+// or path-stack frame may still point at it, or '[' / ']' would list a
+// stale cluster as a directory. Caller holds CompositorLock. Returns true
+// when the folder being browsed was (inside) the removed one and the view
+// fell back to the volume root; the caller rescans.
+bool ForgetRemovedFat32Dir(u32 cluster)
+{
+    for (u32 i = 0; i < g_state.fat_hist_len; ++i)
+    {
+        if (g_state.fat_hist[i].cluster == cluster)
+        {
+            g_state.fat_hist_len = 0;
+            g_state.fat_hist_pos = 0;
+            break;
+        }
+    }
+    for (u32 d = 0; d < g_state.fat_depth && d < kMaxDepth; ++d)
+    {
+        if (g_state.fat_path_clusters[d] == cluster)
+        {
+            g_state.fat_depth = 0;
+            g_state.fat_selection = 0;
+            g_state.fat_hist_len = 0;
+            g_state.fat_hist_pos = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+// A folder tree was moved or deleted: every folder in it has a freed
+// cluster, and the history does not say which entries were inside, so the
+// whole history goes. Same contract as ForgetRemovedFat32Dir otherwise.
+bool ForgetRemovedFat32Tree(u32 cluster)
+{
+    g_state.fat_hist_len = 0;
+    g_state.fat_hist_pos = 0;
+    return ForgetRemovedFat32Dir(cluster);
+}
+
+bool FatTargetProtected(const char* path);
+
+// trash::TreeScreenFn for the folder verbs: the rules a single file gets
+// (FatTargetProtected), applied to every entry inside the folder. A copy
+// only writes, so only the new path counts; a move or delete also takes
+// the old one away. Pure predicates: safe under the FAT32 volume hold.
+bool TreeScreenNewPath(const char* /*src*/, const char* dst, void* /*ctx*/)
+{
+    return dst != nullptr && FatTargetProtected(dst);
+}
+
+bool TreeScreenBothPaths(const char* src, const char* dst, void* /*ctx*/)
+{
+    return FatTargetProtected(src) || (dst != nullptr && FatTargetProtected(dst));
+}
+
+// True when volume paths `a` and `b` name entries of the same folder (a
+// folder MoveTo within one parent is a rename).
+bool SameParentPath(const char* a, const char* b)
+{
+    u32 last = 0;
+    u32 i = 0;
+    for (; a[i] != '\0' && a[i] == b[i]; ++i)
+    {
+        if (a[i] == '/')
+            last = i + 1;
+    }
+    for (u32 j = last; a[j] != '\0'; ++j)
+    {
+        if (a[j] == '/')
+            return false;
+    }
+    for (u32 j = last; b[j] != '\0'; ++j)
+    {
+        if (b[j] == '/')
+            return false;
+    }
+    return true;
+}
+
 void TrashJobWorker(void* /*arg*/)
 {
     namespace fat = fs::fat32;
     namespace trash = duetos::apps::trash;
     const TrashJob& job = g_trash_slot.Current();
     const fat::Volume* v = fat::Fat32Volume(0);
-    const bool is_move = job.kind == TrashJobKind::Move;
     trash::MoveResult rc = trash::MoveResult::Failed;
+    // A folder job carries the listed folder entry (ClipFat32Raw,
+    // TrashSelectedFat32, the rename dialog).
+    const bool dir = (job.expect.attributes & 0x10) != 0;
     if (v != nullptr)
     {
-        if (is_move)
+        switch (job.kind)
+        {
+        case TrashJobKind::Move:
             rc = trash::TrashMove(v, job.path, &job.expect);
-        else if (trash::TrashRestore(v, job.path))
-            rc = trash::MoveResult::Ok;
+            break;
+        case TrashJobKind::Restore:
+            // The target comes from the item's origin record, so it gets the
+            // rule a paste target gets (never a canary / protected path).
+            rc = trash::TrashRestoreScreened(v, job.path, TreeScreenNewPath);
+            break;
+        // A single file gets the folder verbs' rule again here: PasteFat32
+        // checked it under CompositorLock when the job was queued, and the
+        // persistence mode may have changed since.
+        // GAP: this second check runs before the volume hold, not under it
+        // as the folder verbs' does - revisit if trash::FileCopy / FileMove
+        // take a TreeScreenFn.
+        case TrashJobKind::Copy:
+            if (dir)
+                rc = trash::DirCopy(v, job.path, &job.expect, job.dst, TreeScreenNewPath);
+            else if (TreeScreenNewPath(job.path, job.dst, nullptr))
+                rc = trash::MoveResult::Blocked;
+            else
+                rc = trash::FileCopy(v, job.path, &job.expect, job.dst);
+            break;
+        case TrashJobKind::MoveTo:
+            if (dir)
+                rc = trash::DirMove(v, job.path, &job.expect, job.dst, TreeScreenBothPaths);
+            else if (TreeScreenBothPaths(job.path, job.dst, nullptr))
+                rc = trash::MoveResult::Blocked;
+            else
+                rc = trash::FileMove(v, job.path, &job.expect, job.dst);
+            break;
+        case TrashJobKind::RmDir:
+            rc = trash::DirRemoveTree(v, job.path, &job.expect, TreeScreenBothPaths);
+            break;
+        }
     }
+    // Indexed by TrashJobKind.
+    static constexpr const char* kOkMsg[] = {"moved to trash", "restored", "copied", "moved", "folder deleted"};
+    static constexpr const char* kCollisionMsg[] = {
+        "trash: name collision (empty first)", "restore failed", "paste: a file with that name is already here",
+        "paste: a file with that name is already here", "delete: folder delete failed"};
+    static constexpr const char* kFailMsg[] = {"trash: move failed", "restore failed", "paste: copy failed",
+                                               "paste: move failed", "delete: folder delete failed"};
+    const u32 k = static_cast<u32>(job.kind);
     const bool ok = rc == trash::MoveResult::Ok;
+    const bool dir_rename = dir && job.kind == TrashJobKind::MoveTo && SameParentPath(job.path, job.dst);
+    const char* ok_msg = kOkMsg[k];
+    if (dir && job.kind == TrashJobKind::Copy)
+        ok_msg = "folder copied";
+    else if (dir_rename)
+        ok_msg = "folder renamed";
+    else if (dir && job.kind == TrashJobKind::MoveTo)
+        ok_msg = "folder moved";
+    // A folder move / delete that stopped while removing the source
+    // (Partial) changed the disk as well: entries and subfolders are gone,
+    // and a move's copy is in place. It is listed again like a success.
+    const bool partial = rc == trash::MoveResult::Partial;
+    const bool changed = ok || partial;
     // Re-list both views outside the lock (FAT I/O), then publish.
-    if (ok)
+    if (changed)
         RefreshFat32OutsideLock(nullptr);
     fat::DirEntry staged[fat::kMaxDirEntries];
-    const u32 trash_n = ok ? StageTrashEntries(staged, fat::kMaxDirEntries) : 0;
+    const u32 trash_n = changed ? StageTrashEntries(staged, fat::kMaxDirEntries) : 0;
 
     duetos::drivers::video::CompositorLock();
-    if (ok)
+    if (changed)
     {
         CommitTrashEntries(staged, trash_n);
+        // The user may have walked into the folder while it was being
+        // removed: fall back to the root rather than list a freed cluster.
+        // After a partial remove the folder itself may remain, but any
+        // subfolder may be gone, so the same frames are dropped.
+        const bool tree_gone = job.kind == TrashJobKind::RmDir || (dir && job.kind == TrashJobKind::MoveTo);
+        if (tree_gone && ForgetRemovedFat32Tree(job.expect.first_cluster))
+            RescanFat32();
         ModeSelectionSet(ux::ClampSelection(ModeSelection(), ModeCount()));
-        duetos::drivers::video::NotifyShow(is_move ? "moved to trash" : "restored");
+        // A cut is pasted once (unless the user already clipped another
+        // file); after a partial move a second paste would only collide.
+        if (job.kind == TrashJobKind::MoveTo && g_clip.live && ux::StrEqCi(g_clip.path, job.path))
+            g_clip.live = false;
+    }
+    if (ok)
+    {
+        duetos::drivers::video::NotifyShow(ok_msg);
+    }
+    else if (partial)
+    {
+        const char* msg = "delete: stopped part-way - part of the folder is left";
+        if (dir_rename)
+            msg = "rename: the new folder is complete - the old one is partly left";
+        else if (job.kind == TrashJobKind::MoveTo)
+            msg = "move: the copy is complete - the old folder is partly left";
+        duetos::drivers::video::NotifyShowKind(msg, duetos::drivers::video::NotifyKind::Error);
+    }
+    else if (rc == trash::MoveResult::Blocked && job.kind == TrashJobKind::Restore)
+    {
+        duetos::drivers::video::NotifyShowKind("restore: blocked (its old place is protected); still in trash",
+                                               duetos::drivers::video::NotifyKind::Error);
+    }
+    else if (rc == trash::MoveResult::Blocked && !dir &&
+             (job.kind == TrashJobKind::Copy || job.kind == TrashJobKind::MoveTo))
+    {
+        duetos::drivers::video::NotifyShowKind("paste: blocked (protected or canary path)",
+                                               duetos::drivers::video::NotifyKind::Error);
+    }
+    else if (rc == trash::MoveResult::Blocked)
+    {
+        duetos::drivers::video::NotifyShowKind("folder: blocked (protected or canary file inside); nothing changed",
+                                               duetos::drivers::video::NotifyKind::Error);
+    }
+    else if (rc == trash::MoveResult::TooBig)
+    {
+        duetos::drivers::video::NotifyShowKind("folder: too deep or too many entries; nothing changed",
+                                               duetos::drivers::video::NotifyKind::Warning);
+    }
+    else if (rc == trash::MoveResult::IntoItself && dir_rename)
+    {
+        // Same parent, so the new name resolved to the folder itself: only
+        // the letter case differs (FAT32 names are case-insensitive).
+        // GAP: a folder cannot be renamed by letter case alone - the rename
+        // is a tree move, which needs a free destination name; revisit when
+        // fs/fat32 has an in-place directory-entry rename.
+        duetos::drivers::video::NotifyShowKind("rename: only the letter case differs; not supported for folders",
+                                               duetos::drivers::video::NotifyKind::Warning);
+    }
+    else if (rc == trash::MoveResult::IntoItself)
+    {
+        duetos::drivers::video::NotifyShowKind("paste: a folder cannot go inside itself",
+                                               duetos::drivers::video::NotifyKind::Warning);
+    }
+    else if (rc == trash::MoveResult::Collision && dir_rename)
+    {
+        duetos::drivers::video::NotifyShowKind("rename: that name is already here",
+                                               duetos::drivers::video::NotifyKind::Warning);
     }
     else if (rc == trash::MoveResult::Collision)
     {
-        duetos::drivers::video::NotifyShowKind("trash: name collision (empty first)",
-                                               duetos::drivers::video::NotifyKind::Warning);
+        duetos::drivers::video::NotifyShowKind(kCollisionMsg[k], duetos::drivers::video::NotifyKind::Warning);
     }
     else
     {
-        duetos::drivers::video::NotifyShowKind(is_move ? "trash: move failed" : "restore failed",
+        duetos::drivers::video::NotifyShowKind(dir_rename ? "rename failed" : kFailMsg[k],
                                                duetos::drivers::video::NotifyKind::Error);
     }
     g_trash_slot.Finish(); // `job` is not touched after this
@@ -3381,12 +3845,14 @@ void TrashJobWorker(void* /*arg*/)
     sched::SchedExit();
 }
 
-// Caller holds CompositorLock. Queue one trash move / restore on a worker
-// task. `expect` (Move only) is the listed entry; nullptr = no identity.
-// True when the job was handed to a worker.
-bool KickTrashJob(TrashJobKind kind, const char* path, const fs::fat32::DirEntry* expect)
+// Caller holds CompositorLock. Queue one trash move / restore, paste copy /
+// move or empty-folder delete on a worker task. `expect` is the listed
+// entry (nullptr = no identity); `dst` is the paste target (Copy / MoveTo
+// only). Both paths are copied into the job before return, so the caller's
+// buffers need not outlive the call. True when a worker took the job.
+bool KickTrashJob(TrashJobKind kind, const char* path, const fs::fat32::DirEntry* expect, const char* dst = nullptr)
 {
-    // Every caller (key, menu, drop) holds the compositor lock here.
+    // Every caller (key, menu, drop, paste) holds the compositor lock here.
     if (!FatMutationAllowed(true))
         return false;
     TrashJob job{};
@@ -3395,27 +3861,181 @@ bool KickTrashJob(TrashJobKind kind, const char* path, const fs::fat32::DirEntry
     {
         if (i + 1 >= sizeof(job.path))
         {
-            duetos::drivers::video::NotifyShowKind("trash: path too long", duetos::drivers::video::NotifyKind::Error);
+            duetos::drivers::video::NotifyShowKind("files: path too long", duetos::drivers::video::NotifyKind::Error);
             return false;
         }
         job.path[i] = path[i];
     }
     job.path[i] = '\0';
+    for (i = 0; dst != nullptr && dst[i] != '\0'; ++i)
+    {
+        if (i + 1 >= sizeof(job.dst))
+        {
+            duetos::drivers::video::NotifyShowKind("files: path too long", duetos::drivers::video::NotifyKind::Error);
+            return false;
+        }
+        job.dst[i] = dst[i];
+    }
     job.kind = kind;
     if (expect != nullptr)
         job.expect = *expect;
     if (!g_trash_slot.TryStart(job))
     {
-        duetos::drivers::video::NotifyShowKind("trash: busy, try again", duetos::drivers::video::NotifyKind::Warning);
+        duetos::drivers::video::NotifyShowKind("files: busy with another file job, try again",
+                                               duetos::drivers::video::NotifyKind::Warning);
         return false;
     }
     if (!sched::SchedCreate(TrashJobWorker, nullptr, "files-trash").created)
     {
         g_trash_slot.Abort();
-        duetos::drivers::video::NotifyShowKind("trash: cannot start worker", duetos::drivers::video::NotifyKind::Error);
+        duetos::drivers::video::NotifyShowKind("files: cannot start worker", duetos::drivers::video::NotifyKind::Error);
         return false;
     }
-    duetos::drivers::video::NotifyShow(kind == TrashJobKind::Move ? "moving to trash..." : "restoring...");
+    // Indexed by TrashJobKind.
+    static constexpr const char* kStartMsg[] = {"moving to trash...", "restoring...", "copying...", "moving...",
+                                                "deleting folder..."};
+    duetos::drivers::video::NotifyShow(kStartMsg[static_cast<u32>(kind)]);
+    return true;
+}
+
+// The canary tripwire and the persistence-path deny rule the rename flow
+// enforces (OnFat32RenameDialogResult), for one volume path: a cut must not
+// move a canary file away, and a paste must not drop a file into a
+// protected persistence path.
+//
+// The matchers compare text against entries anchored at the volume root
+// ("/canary/", "/etc/init.d/", "/init.cfg"), and callers spell a volume
+// path both ways: "/SUB/A.TXT" from the listing, bare "SUB/A.TXT" from a
+// trash origin record, the restore-to-root fallback and a root file opened
+// in Notes. Every spelling is judged as the '/'-led one, so a bare path
+// cannot slip past an anchored entry. A path too long to judge whole is
+// refused (the matchers would cut it and lose its leaf).
+bool FatTargetProtected(const char* path)
+{
+    if (path == nullptr || path[0] == '\0')
+        return false;
+    constexpr u32 kCanonCap = 1024; // the matchers' own normalise bound
+    char canon[kCanonCap];
+    u32 n = 0;
+    canon[n++] = '/';
+    const char* p = path;
+    while (*p == '/' || *p == '\\')
+        ++p;
+    for (; *p != '\0'; ++p)
+    {
+        if (n + 1 >= kCanonCap)
+            return true;
+        canon[n++] = *p;
+    }
+    canon[n] = '\0';
+    if (duetos::security::CanaryMatchesPath(canon) || duetos::security::CanaryMatchesSuspiciousExtension(canon))
+        return true;
+    return duetos::security::PersistenceModeRead() == duetos::security::PersistenceMode::Deny &&
+           duetos::security::PersistenceMatchesPath(canon);
+}
+
+// Caller holds CompositorLock. Remember disk-view entry `raw_idx` for a
+// later paste; nothing touches the disk until then.
+bool ClipFat32Raw(u32 raw_idx, bool cut)
+{
+    namespace video = duetos::drivers::video;
+    if (g_state.mode != Mode::Fat32)
+    {
+        video::NotifyShowKind("copy: only disk files can be copied", video::NotifyKind::Warning);
+        return true;
+    }
+    if (raw_idx >= g_state.fat_count)
+        return false;
+    const auto& e = g_state.fat_entries[raw_idx];
+    // A folder is clipped like a file; the worker copies / moves the whole
+    // tree (trash::DirCopy / DirMove) and screens every entry inside it.
+    char path[kFat32PathCap];
+    const fpath::PathStatus st = BuildFat32EntryPath(e.name, path, sizeof(path));
+    if (st != fpath::PathStatus::Ok)
+    {
+        video::NotifyShowKind(PathStatusMessage(st, "copy: path too long"), video::NotifyKind::Error);
+        return true;
+    }
+    if (cut && FatTargetProtected(path))
+    {
+        video::NotifyShowKind("cut: blocked (protected or canary file)", video::NotifyKind::Error);
+        return true;
+    }
+    u32 i = 0;
+    for (; path[i] != '\0' && i + 1 < sizeof(g_clip.path); ++i) // same cap: always fits
+        g_clip.path[i] = path[i];
+    g_clip.path[i] = '\0';
+    g_clip.entry = e;
+    g_clip.cut = cut;
+    g_clip.session_generation = duetos::core::AuthCurrentSession().generation;
+    g_clip.live = true;
+    video::NotifyShow(cut ? "cut: open a folder, right-click empty space, PASTE"
+                          : "copied: open a folder, right-click empty space, PASTE");
+    return true;
+}
+
+// Caller holds CompositorLock. Paste the remembered file into the folder
+// being browsed; the verified copy / move runs on the worker and never
+// overwrites.
+bool PasteFat32()
+{
+    namespace video = duetos::drivers::video;
+    if (g_clip.live && duetos::core::AuthCurrentSession().generation != g_clip.session_generation)
+    {
+        g_clip = FilesClip{}; // the previous user's selection is not this user's
+        video::NotifyShowKind("paste: clipboard was from another session", video::NotifyKind::Warning);
+        return true;
+    }
+    if (!g_clip.live)
+    {
+        video::NotifyShow("paste: nothing copied");
+        return true;
+    }
+    if (g_state.mode != Mode::Fat32)
+    {
+        video::NotifyShowKind("paste: open a disk folder first", video::NotifyKind::Warning);
+        return true;
+    }
+    const char* leaf = g_clip.path;
+    for (const char* p = g_clip.path; *p != '\0'; ++p)
+    {
+        if (*p == '/')
+            leaf = p + 1;
+    }
+    char dst[kFat32PathCap];
+    const fpath::PathStatus st = BuildFat32EntryPath(leaf, dst, sizeof(dst));
+    if (st != fpath::PathStatus::Ok)
+    {
+        video::NotifyShowKind(PathStatusMessage(st, "paste: path too long"), video::NotifyKind::Error);
+        return true;
+    }
+    if (ux::StrEqCi(dst, g_clip.path))
+    {
+        video::NotifyShowKind(g_clip.cut ? "paste: already in this folder"
+                                         : "paste: a file with that name is already here",
+                              video::NotifyKind::Warning);
+        return true;
+    }
+    if (FatTargetProtected(dst) || (g_clip.cut && FatTargetProtected(g_clip.path)))
+    {
+        video::NotifyShowKind("paste: blocked (protected or canary path)", video::NotifyKind::Error);
+        return true;
+    }
+    // A clipped folder cannot be pasted into itself or a folder inside it.
+    // The folder being browsed is on the path stack by cluster, so no name
+    // compare is needed (the worker checks again on the volume).
+    if ((g_clip.entry.attributes & 0x10) != 0)
+    {
+        for (u32 d = 0; d < g_state.fat_depth && d < kMaxDepth; ++d)
+        {
+            if (g_state.fat_path_clusters[d] == g_clip.entry.first_cluster)
+            {
+                video::NotifyShowKind("paste: a folder cannot go inside itself", video::NotifyKind::Warning);
+                return true;
+            }
+        }
+    }
+    KickTrashJob(g_clip.cut ? TrashJobKind::MoveTo : TrashJobKind::Copy, g_clip.path, &g_clip.entry, dst);
     return true;
 }
 
@@ -3434,7 +4054,20 @@ bool TrashSelectedFat32()
     const auto& e = g_state.fat_entries[raw_idx];
     if ((e.attributes & 0x10) != 0)
     {
-        duetos::drivers::video::NotifyShow("cannot trash directories");
+        // Folders never go to /TRASH (it holds regular files only): the
+        // folder and everything in it are deleted for good, which is what
+        // the Y-confirm prompt said. On the worker, like every other FAT32
+        // job; it refuses the whole delete when a protected or canary file
+        // is inside.
+        char dir_path[kFat32PathCap];
+        const fpath::PathStatus dst = BuildFat32EntryPath(e.name, dir_path, sizeof(dir_path));
+        if (dst != fpath::PathStatus::Ok)
+        {
+            duetos::drivers::video::NotifyShowKind(PathStatusMessage(dst, "delete: path too long"),
+                                                   duetos::drivers::video::NotifyKind::Error);
+            return true;
+        }
+        KickTrashJob(TrashJobKind::RmDir, dir_path, &e);
         return true;
     }
     const fat::Volume* v = fat::Fat32Volume(0);
@@ -4002,8 +4635,10 @@ void OnFat32RenameDialogResult(duetos::drivers::video::DialogResult r, const cha
             (duetos::security::PersistenceModeRead() == duetos::security::PersistenceMode::Deny) &&
             (duetos::security::PersistenceMatchesPath(src) || duetos::security::PersistenceMatchesPath(dst));
 
+        // A folder is renamed by the worker (below), so the validator's
+        // "folders cannot be renamed" rule is not asked for.
         const ux::RenameRejectReason pre_reason =
-            ux::ValidateRenameRequest(cur.name, text, siblings, g_state.fat_count, false, is_dir, canary_blocked,
+            ux::ValidateRenameRequest(cur.name, text, siblings, g_state.fat_count, false, false, canary_blocked,
                                       persist_deny, false, ux::kFilesNameMaxLen);
         if (pre_reason != ux::RenameRejectReason::Ok)
         {
@@ -4017,6 +4652,15 @@ void OnFat32RenameDialogResult(duetos::drivers::video::DialogResult r, const cha
             duetos::arch::SerialWrite("[files] rename rejected: ");
             duetos::arch::SerialWrite(ux::RenameRejectMessage(pre_reason));
             duetos::arch::SerialWrite("\n");
+            return;
+        }
+        if (is_dir)
+        {
+            // FAT32 has no in-place folder rename: the worker moves the tree
+            // to the new name (trash::DirMove), off this lock. KickTrashJob
+            // repeats the admin check, refuses when busy and toasts.
+            KickTrashJob(TrashJobKind::MoveTo, src, &cur, dst);
+            duetos::drivers::video::CompositorUnlock();
             return;
         }
         scan_cluster = Fat32CurrentCluster();
@@ -4142,13 +4786,6 @@ bool StartRenameForRawRow(u32 raw_idx)
     }
 
     const auto& e = g_state.fat_entries[raw_idx];
-    if ((e.attributes & 0x10) != 0)
-    {
-        duetos::drivers::video::NotifyShowKind(ux::RenameRejectMessage(ux::RenameRejectReason::IsDirectory),
-                                               duetos::drivers::video::NotifyKind::Warning);
-        duetos::drivers::video::SoundCueError();
-        return false;
-    }
 
     char src[256];
     const fpath::PathStatus src_st = BuildFat32EntryPath(e.name, src, sizeof(src));
@@ -4302,6 +4939,7 @@ void FilesOnWheel(duetos::i32 dz, duetos::u8 modifiers)
 {
     if (dz == 0)
         return;
+    const A11ySelectionScope a11y_scope;
     ClearPending();
     TypeaheadReset();
     const u32 n = ModeCount();
@@ -4526,6 +5164,7 @@ void FilesCloseQuickLook()
 
 bool FilesFeedKey(duetos::u16 code)
 {
+    const A11ySelectionScope a11y_scope;
     if (code == duetos::drivers::input::kKeyEsc)
     {
         if (FilesClearSearch())
@@ -4555,6 +5194,7 @@ bool FilesFeedKey(duetos::u16 code)
 
 bool FilesFeedChar(char c)
 {
+    const A11ySelectionScope a11y_scope;
     // Pending two-step prompts. 'Y' confirms whatever was armed,
     // anything else cancels. This branch comes first so a stale
     // arm followed by an unrelated key cleanly disarms. The
@@ -4724,12 +5364,9 @@ bool FilesFeedChar(char c)
                     if (copied > 0)
                         launched = MaybeLaunchRamfsBytes(entry.name, scratch_bytes, copied);
                 }
+                // Anything not launched opens by content, like every view.
                 if (!launched)
-                {
-                    duetos::arch::SerialWrite("[files] open file name=");
-                    duetos::arch::SerialWrite(entry.name[0] != '\0' ? entry.name : "(unnamed)");
-                    duetos::arch::SerialWrite("\n");
-                }
+                    (void)OpenRamfsFile(wsel, entry.name);
                 return true;
             }
             const duetos::fs::RamfsNode* sel = nullptr;
@@ -4760,15 +5397,10 @@ bool FilesFeedChar(char c)
                 // First chance: launchable PE / ELF — spawn it like
                 // a real installed app. MaybeLaunchRamfsExe handles
                 // .exe / .elf and reports the result; if it returns
-                // true we are done. Anything else falls through to
-                // the legacy "open file" log line so the user gets a
-                // breadcrumb even when no handler matches.
+                // true we are done. Anything else opens by content:
+                // text in Notes (read-only), other bytes in HexView.
                 if (!MaybeLaunchRamfsExe(sel))
-                {
-                    duetos::arch::SerialWrite("[files] open file name=");
-                    duetos::arch::SerialWrite(sel->name ? sel->name : "(unnamed)");
-                    duetos::arch::SerialWrite("\n");
-                }
+                    (void)OpenRamfsFile(sel, sel->name);
             }
             return true;
         }
@@ -4804,10 +5436,27 @@ bool FilesFeedChar(char c)
                 for (; k < nl; ++k)
                     nm[k] = static_cast<char>(e.name[k]);
                 nm[k] = '\0';
-                duetos::arch::SerialWrite("[files] open duetfs file name=");
-                duetos::arch::SerialWrite(nm);
-                duetos::arch::SerialWrite("\n");
-                duetos::drivers::video::NotifyShow(nm);
+                // GAP: open-by-content reads (up to 64 KiB) run under
+                // CompositorLock - move to a SingleJobSlot worker if large
+                // DuetFS files stall the UI.
+                duetos::u8* staging = AllocOpenStage();
+                if (staging != nullptr)
+                {
+                    namespace df = duetos::fs::duetfs;
+                    const df::Device dev = df::DeviceForMountHandle(df::BootHandle());
+                    duetos::usize got = 0;
+                    const duetos::usize want = (e.size_bytes < kMemOpenStageCap) ? e.size_bytes : kMemOpenStageCap;
+                    if (want != 0 && df::duetfs_read_file(&dev, e.node_id, 0U, staging, want, &got) != df::kStatusOk)
+                    {
+                        duetos::drivers::video::NotifyShowKind("duetfs: read failed",
+                                                               duetos::drivers::video::NotifyKind::Error);
+                    }
+                    else
+                    {
+                        (void)OpenMemoryFile(nm, staging, static_cast<u32>(got), e.size_bytes);
+                    }
+                    duetos::mm::KFree(staging);
+                }
             }
             return true;
         }
@@ -4882,6 +5531,191 @@ bool FilesFeedChar(char c)
     return false;
 }
 
+bool FilesFatMutationAllowed(bool locked)
+{
+    return FatMutationAllowed(locked);
+}
+
+bool FilesFatTargetProtected(const char* path)
+{
+    return FatTargetProtected(path);
+}
+
+bool FilesCopySelection(bool cut)
+{
+    if (g_state.mode != Mode::Fat32)
+        return false;
+    return ClipFat32Raw(FilteredToRaw(g_state.fat_selection), cut);
+}
+
+bool FilesPaste()
+{
+    if (g_state.mode != Mode::Fat32)
+        return false;
+    return PasteFat32();
+}
+
+void FilesResetForLogout()
+{
+    // The clip names a file the previous user picked. A paste from another
+    // session already refuses it (PasteFat32 compares the session); here
+    // the path itself is scrubbed (volatile stores, so the compiler cannot
+    // drop them as dead) instead of staying until that next paste.
+    volatile char* path = g_clip.path;
+    for (u32 i = 0; i < sizeof(g_clip.path); ++i)
+    {
+        path[i] = '\0';
+    }
+    g_clip.entry = fs::fat32::DirEntry{};
+    g_clip.session_generation = 0;
+    g_clip.cut = false;
+    g_clip.live = false;
+}
+
+namespace
+{
+
+enum class RamOpenProbe : u8
+{
+    Pass,
+    Skip,
+    Fail,
+};
+
+// Notes document cap (notes_internal.h detail::kBufCap).
+constexpr u32 kRamOpenProbeCap = 4096;
+
+// True when `n` is a non-launchable file whose bytes Notes shows exactly
+// (plain '\n' + printable ASCII, fits the buffer). `*staged_any` records
+// that at least one candidate could be staged at all.
+bool ProbeRamTextFile(const duetos::fs::RamfsNode* n, duetos::u8* buf, u32* len_out, u32* candidates, bool* staged_any)
+{
+    if (n == nullptr || n->type == duetos::fs::RamfsNodeType::kDir || n->name == nullptr)
+        return false;
+    if (EndsWithCi(n->name, ".exe") || EndsWithCi(n->name, ".elf"))
+        return false;
+    ++*candidates;
+    const u64 got = duetos::fs::RamfsCopyFileBytes(n, 0, buf, kRamOpenProbeCap + 1);
+    if (got != 0)
+        *staged_any = true;
+    if (got == 0 || got > kRamOpenProbeCap)
+        return false;
+    for (u64 i = 0; i < got; ++i)
+    {
+        if (buf[i] != '\n' && (buf[i] < 0x20 || buf[i] > 0x7E))
+            return false; // Notes would filter it; not a byte-exact probe
+    }
+    *len_out = static_cast<u32>(got);
+    return PickMemOpenTarget(buf, *len_out) == MemOpenTarget::Notes;
+}
+
+// Search the trusted root and one level below it (never the writable
+// /scratch dir) for a ProbeRamTextFile hit.
+bool FindRamTextFile(const duetos::fs::RamfsNode* root, const duetos::fs::RamfsNode** dir_out, u32* idx_out,
+                     duetos::u8* buf, u32* len_out, u32* candidates, bool* staged_any)
+{
+    const u32 root_n = CountChildren(root);
+    for (u32 pass = 0; pass < 2; ++pass)
+    {
+        for (u32 d = 0; d < (pass == 0 ? 1U : root_n); ++d)
+        {
+            const duetos::fs::RamfsNode* dir = (pass == 0) ? root : root->children[d];
+            if (dir == nullptr || dir->type != duetos::fs::RamfsNodeType::kDir || IsWritableRamfsDir(dir) ||
+                dir->children == nullptr)
+                continue;
+            const u32 n = CountChildren(dir);
+            for (u32 i = 0; i < n; ++i)
+            {
+                if (ProbeRamTextFile(dir->children[i], buf, len_out, candidates, staged_any))
+                {
+                    *dir_out = dir;
+                    *idx_out = i;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// RAM view: Enter on a plain-text file opens it read-only in Notes (it used
+// to only log to COM1). Drives the real key path quietly, then undoes the
+// load so the boot Notes document is back.
+RamOpenProbe RamOpenDispatchSelfTest()
+{
+    const duetos::fs::RamfsNode* root = duetos::fs::RamfsTrustedRoot();
+    static duetos::u8 probe[kRamOpenProbeCap + 1];
+    static char saved_doc[kRamOpenProbeCap];
+    static char got_doc[kRamOpenProbeCap];
+    const duetos::fs::RamfsNode* dir = nullptr;
+    u32 idx = 0;
+    u32 len = 0;
+    u32 candidates = 0;
+    bool staged_any = false;
+    if (root == nullptr)
+        return RamOpenProbe::Skip;
+    if (!FindRamTextFile(root, &dir, &idx, probe, &len, &candidates, &staged_any))
+    {
+        // Files exist but none could be staged: the open path is broken,
+        // not merely untestable.
+        return (candidates != 0 && !staged_any) ? RamOpenProbe::Fail : RamOpenProbe::Skip;
+    }
+
+    const u32 saved_doc_len = duetos::apps::notes::NotesCopyDocument(saved_doc, sizeof(saved_doc));
+    const bool saved_ro = duetos::apps::notes::NotesIsReadOnly();
+    const bool saved_dirty = duetos::apps::notes::NotesIsDirty();
+    const Mode saved_mode = g_state.mode;
+    const u32 saved_depth = g_state.ramfs_depth;
+    const u32 saved_sel = g_state.ramfs_selection;
+    const auto saved_filter = g_state.filter;
+    const duetos::fs::RamfsNode* saved_stack[kMaxDepth];
+    for (u32 i = 0; i < kMaxDepth; ++i)
+        saved_stack[i] = g_state.ramfs_stack[i];
+
+    g_state.mode = Mode::Ramfs;
+    g_state.filter.Clear();
+    g_state.ramfs_stack[0] = root;
+    g_state.ramfs_depth = 1;
+    if (dir != root)
+    {
+        g_state.ramfs_stack[1] = dir;
+        g_state.ramfs_depth = 2;
+    }
+    u32 vis = 0;
+    bool ok = RawToFiltered(idx, &vis);
+    if (ok)
+    {
+        g_state.ramfs_selection = vis;
+        g_files_quiet = true;
+        FilesFeedChar('\n'); // Enter -> open
+        g_files_quiet = false;
+        const u32 got_len = duetos::apps::notes::NotesCopyDocument(got_doc, sizeof(got_doc));
+        ok = (got_len == len) && duetos::apps::notes::NotesIsReadOnly();
+        for (u32 i = 0; ok && i < len; ++i)
+            ok = (got_doc[i] == static_cast<char>(probe[i]));
+        // The load pushed an undo frame: undo restores the document, its
+        // identity (not read-only) and its dirty bit.
+        if (ok)
+        {
+            ok = duetos::apps::notes::NotesUndo() && duetos::apps::notes::NotesIsReadOnly() == saved_ro &&
+                 duetos::apps::notes::NotesIsDirty() == saved_dirty &&
+                 duetos::apps::notes::NotesCopyDocument(got_doc, sizeof(got_doc)) == saved_doc_len;
+            for (u32 i = 0; ok && i < saved_doc_len; ++i)
+                ok = (got_doc[i] == saved_doc[i]);
+        }
+    }
+
+    for (u32 i = 0; i < kMaxDepth; ++i)
+        g_state.ramfs_stack[i] = saved_stack[i];
+    g_state.ramfs_depth = saved_depth;
+    g_state.ramfs_selection = saved_sel;
+    g_state.filter = saved_filter;
+    g_state.mode = saved_mode;
+    return ok ? RamOpenProbe::Pass : RamOpenProbe::Fail;
+}
+
+} // namespace
+
 void FilesSelfTest()
 {
     using duetos::arch::SerialWrite;
@@ -4904,6 +5738,30 @@ void FilesSelfTest()
     const u32 saved_sel = g_state.ramfs_selection;
     const Mode saved_mode = g_state.mode;
     const duetos::fs::RamfsNode* saved_top = RamfsCur();
+    // RAM view: Enter on a plain-text file must open it in Notes. SKIP when
+    // the trusted tree has no such file.
+    {
+        const RamOpenProbe ro = RamOpenDispatchSelfTest();
+        if (ro == RamOpenProbe::Fail)
+            pass = false;
+        SerialWrite(ro == RamOpenProbe::Pass
+                        ? "[files] ram-open self-test OK (text -> Notes read-only, undo restores)\n"
+                    : ro == RamOpenProbe::Skip ? "[files] ram-open self-test SKIP: no plain-text ramfs file\n"
+                                               : "[files] ram-open self-test FAILED\n");
+    }
+    // The protected-path rule gives one answer for both spellings of a
+    // volume path: a trash origin record and a root file opened in Notes
+    // carry no leading '/'. Canary entries only (they do not depend on the
+    // persistence mode). Pure matchers: no disk, no trip.
+    {
+        const bool spell_ok = FatTargetProtected("/canary/X.TXT") && FatTargetProtected("canary/X.TXT") &&
+                              FatTargetProtected("CANARY/SUB/X.TXT") && !FatTargetProtected("X.TXT") &&
+                              !FatTargetProtected("/SUB/X.TXT") && !FatTargetProtected("SUB/X.TXT");
+        if (!spell_ok)
+            pass = false;
+        SerialWrite(spell_ok ? "[files] protected-path self-test OK (bare and '/'-led spellings agree)\n"
+                             : "[files] protected-path self-test FAILED\n");
+    }
     if (pass)
     {
         for (u32 i = 0; i < root_n; ++i)
@@ -5461,6 +6319,7 @@ void FilesMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
     using duetos::drivers::input::kMouseButtonLeft;
     if (g_state.handle == duetos::drivers::video::kWindowInvalid)
         return;
+    const A11ySelectionScope a11y_scope;
     duetos::u32 client_x = 0, client_y = 0, client_w = 0, client_h = 0;
     if (!duetos::drivers::video::WindowGetClientRect(g_state.handle, &client_x, &client_y, &client_w, &client_h))
         return;
@@ -5578,11 +6437,24 @@ namespace
 //                   selected entry (removes writable nodes under
 //                   /scratch and refreshes selection; refuses
 //                   protected constinit system entries cleanly).
+//              48 - COPY (FAT32 row) / PASTE (FAT32 empty space,
+//                   ctx == kFilesNoRow). One id for both: the row
+//                   verb is meaningless without a row and vice versa.
+//              49 - CUT (FAT32 row). 48 / 49 exhaust the Files band.
 constinit duetos::drivers::video::MenuItem kFilesContextMenuItems[] = {
-    {"OPEN", 30, 0, nullptr, 0},       {"RENAME", 31, 0, nullptr, 0},        {"DELETE", 32, 0, nullptr, 0},
-    {"PROPERTIES", 33, 0, nullptr, 0}, {"NEW TEXT FILE", 35, 0, nullptr, 0}, {"NEW FOLDER", 36, 0, nullptr, 0},
+    {"OPEN", 30, 0, nullptr, 0},          {"RENAME", 31, 0, nullptr, 0},     {"DELETE", 32, 0, nullptr, 0},
+    {"COPY", 48, 0, nullptr, 0},          {"CUT", 49, 0, nullptr, 0},        {"PROPERTIES", 33, 0, nullptr, 0},
+    {"NEW TEXT FILE", 35, 0, nullptr, 0}, {"NEW FOLDER", 36, 0, nullptr, 0}, {"REFRESH", 34, 0, nullptr, 0},
+};
+// Disk view, right-click on empty space (opened with ctx == kFilesNoRow).
+constinit duetos::drivers::video::MenuItem kFilesBackgroundMenuItems[] = {
+    {"PASTE", 48, 0, nullptr, 0},
+    {"NEW TEXT FILE", 35, 0, nullptr, 0},
+    {"NEW FOLDER", 36, 0, nullptr, 0},
     {"REFRESH", 34, 0, nullptr, 0},
 };
+constexpr duetos::u32 kFilesBackgroundMenuItemsN =
+    sizeof(kFilesBackgroundMenuItems) / sizeof(kFilesBackgroundMenuItems[0]);
 // Sentinel ctx for a right-click on empty space (no row under the
 // cursor): row-specific actions (OPEN/RENAME/DELETE/PROPERTIES)
 // no-op on it; the create/refresh actions still work.
@@ -5751,6 +6623,7 @@ bool FilesOnDoubleClick(duetos::u32 sx, duetos::u32 sy)
     const duetos::i32 row = FilesRowAt(sx, sy);
     if (row < 0)
         return false;
+    const A11ySelectionScope a11y_scope;
     ModeSelectionSet(static_cast<duetos::u32>(row));
     FilesFeedChar('\n');
     duetos::arch::SerialWrite("[files] double-click open row=");
@@ -5806,7 +6679,10 @@ bool FilesOnRightClick(duetos::u32 sx, duetos::u32 sy)
     // everyday "right-click to create" gesture.
     const duetos::u32 raw_row = (row < 0) ? kFilesNoRow : FilteredToRaw(static_cast<duetos::u32>(row));
     const duetos::u32 ctx = (raw_row >= g_state.fat_count) ? kFilesNoRow : raw_row;
-    duetos::drivers::video::MenuOpen(kFilesContextMenuItems, kFilesContextMenuItemsN, sx, sy, ctx);
+    if (ctx == kFilesNoRow)
+        duetos::drivers::video::MenuOpen(kFilesBackgroundMenuItems, kFilesBackgroundMenuItemsN, sx, sy, ctx);
+    else
+        duetos::drivers::video::MenuOpen(kFilesContextMenuItems, kFilesContextMenuItemsN, sx, sy, ctx);
     duetos::arch::SerialWrite("[files] context menu opened row=");
     duetos::arch::SerialWriteHex(static_cast<duetos::u64>(row));
     duetos::arch::SerialWrite(" name=");
@@ -5837,17 +6713,12 @@ void FilesDispatchContextAction(duetos::u32 action, duetos::u32 ctx)
             g_state.trash_selection = vis_idx;
         if (action == 44) // OPEN — peek without restoring
         {
-            // The existing openers (ImageView / Notes) look up by
-            // name in the FAT32 root, not in /TRASH, so opening a
-            // trashed file in-place would silently miss. Honest
-            // v0 behaviour: tell the user to restore first. A
-            // future slice that teaches the openers to accept a
-            // path can route the trash entry's "TRASH/<name>"
-            // form through them.
-            duetos::drivers::video::NotifyShow("restore to open");
+            // Opens TRASH/<name> by exact path and content, read-only
+            // in Notes (or in HexView); the item stays in the trash.
             duetos::arch::SerialWrite("[files] trash OPEN ctx=");
             duetos::arch::SerialWriteHex(ctx);
-            duetos::arch::SerialWrite(" -> NotifyShow(restore to open)\n");
+            duetos::arch::SerialWrite("\n");
+            OpenTrashRaw(ctx);
             return;
         }
         if (action == 45) // RESTORE — move /TRASH/<name> back to /<name>
@@ -6002,6 +6873,20 @@ void FilesDispatchContextAction(duetos::u32 action, duetos::u32 ctx)
     case 30: // OPEN
     {
         OpenFat32Raw(ctx);
+        break;
+    }
+    case 48: // COPY on a row; PASTE on empty space. A stale ctx is a no-op.
+    {
+        if (ctx == kFilesNoRow)
+            (void)PasteFat32();
+        else if (ctx < g_state.fat_count)
+            (void)ClipFat32Raw(ctx, false);
+        break;
+    }
+    case 49: // CUT on a row.
+    {
+        if (ctx != kFilesNoRow && ctx < g_state.fat_count)
+            (void)ClipFat32Raw(ctx, true);
         break;
     }
     case 31: // RENAME — validated modal input prompt -> Fat32RenameAtPath

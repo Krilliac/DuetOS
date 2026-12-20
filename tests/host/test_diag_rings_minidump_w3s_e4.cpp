@@ -165,7 +165,10 @@ namespace
 PerfSample g_ring[kPerfRingCapacity] = {};
 u64 g_total = 0;
 [[maybe_unused]] u64 g_seq[kPerfRingCapacity] = {};
+[[maybe_unused]] u64 g_perf_base = 0; // production perf_profile.cpp: PerfReset base
 } // namespace
+#include "w3s_e4_perf_publish_slot.inc"
+#include "w3s_e4_perf_copy_slot.inc"
 #include "w3s_e4_perf_record.inc"
 #include "w3s_e4_perf_total.inc"
 #include "w3s_e4_perf_live.inc"
@@ -381,10 +384,21 @@ void TestEventTraceNoTornRecords()
     EXPECT_TRUE(rings->CpuTotalRecords(0u) == 400000u);
 }
 
+// L21b: every field of the widened (80-byte) sample is derived from the rip,
+// so a torn copy that pairs one sample's rip with another sample's tick, cpu,
+// pid or callers is detectable.
 void PerfRecordWithTick(u64 rip)
 {
     t_next_tick = ~rip;
-    diag::PerfRecord(rip);
+    const u64 callers[2] = {rip ^ 0xA5A5ULL, rip ^ 0x5A5AULL};
+    diag::PerfRecord(rip, static_cast<u32>(rip >> 32), static_cast<u32>(rip), callers, 2u);
+}
+
+bool PerfSampleIntact(const diag::PerfSample& s)
+{
+    return s.tick == ~s.rip && s.cpu_id == static_cast<u32>(s.rip >> 32) && s.pid == static_cast<u32>(s.rip) &&
+           s.caller_count == 2u && s.callers[0] == (s.rip ^ 0xA5A5ULL) && s.callers[1] == (s.rip ^ 0x5A5AULL) &&
+           s.callers[2] == 0u;
 }
 
 // S22, perf ring: same stale-slot shape. Both readers must skip the slot the
@@ -408,7 +422,7 @@ void TestPerfSkipsUnpublishedSlot()
     {
         if (out[i].rip == 1u)
             stale = true;
-        EXPECT_EQ(out[i].tick, ~out[i].rip);
+        EXPECT_TRUE(PerfSampleIntact(out[i]));
     }
     EXPECT_FALSE(stale);
     if (n > 0)
@@ -419,7 +433,7 @@ void TestPerfSkipsUnpublishedSlot()
 }
 
 // S22, perf stress: two "CPUs" record while a reader snapshots; no sample may
-// pair one record's rip with another's tick.
+// pair one record's rip with another's tick, cpu, pid or callers.
 void TestPerfNoTornSamples()
 {
     diag::PerfReset();
@@ -443,13 +457,13 @@ void TestPerfNoTornSamples()
                 u32 n = diag::PerfSnapshotSince(&cursor, out.data(), static_cast<u32>(out.size()));
                 for (u32 i = 0; i < n; ++i)
                 {
-                    if (out[i].tick != ~out[i].rip)
+                    if (!PerfSampleIntact(out[i]))
                         torn.fetch_add(1);
                 }
                 n = diag::PerfSnapshot(out.data(), 256u);
                 for (u32 i = 0; i < n; ++i)
                 {
-                    if (out[i].tick != ~out[i].rip)
+                    if (!PerfSampleIntact(out[i]))
                         torn.fetch_add(1);
                 }
             }

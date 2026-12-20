@@ -20,7 +20,7 @@ from typing import Callable, Optional, Tuple
 
 
 DRSH_MAGIC = 0x44525348
-DRSH_VERSION = 0x0001
+DRSH_VERSION = 0x0002
 DRSH_MAX_PAYLOAD = 4096
 DRSH_NONCE_BYTES = 16
 DRSH_CHALLENGE_BYTES = 32
@@ -31,6 +31,8 @@ DRSH_CTR_BYTES = 16
 DRSH_PBKDF_ITERS = 4096
 DRSH_PMK_BYTES = 32
 DRSH_FRAME_HDR = 4
+DIR_C2S = b"C"
+DIR_S2C = b"S"
 
 FRAME_HELLO_C = 1
 FRAME_HELLO_S = 2
@@ -120,13 +122,16 @@ def compute_auth_response(pmk: bytes, nonce_s: bytes, nonce_c: bytes, challenge:
     return hmac.new(pmk, b"DRSH-AUTH" + nonce_s + nonce_c + challenge, hashlib.sha256).digest()
 
 
-def derive_session_keys(pmk: bytes, nonce_s: bytes, nonce_c: bytes) -> Tuple[bytes, bytes, bytes, bytes]:
+def derive_session_keys(pmk: bytes, nonce_s: bytes, nonce_c: bytes) -> Tuple[bytes, bytes, bytes, bytes, bytes]:
+    """Return (enc_key, mac_s2c, mac_c2s, ctr_s2c, ctr_c2s) per DRSH v2."""
+
     def kdf(tag: bytes) -> bytes:
         return hmac.new(pmk, tag + nonce_s + nonce_c, hashlib.sha256).digest()
 
     return (
         kdf(b"DRSH-ENC")[:DRSH_ENC_KEY_BYTES],
-        kdf(b"DRSH-MAC")[:DRSH_MAC_KEY_BYTES],
+        kdf(b"DRSH-MSC")[:DRSH_MAC_KEY_BYTES],
+        kdf(b"DRSH-MCS")[:DRSH_MAC_KEY_BYTES],
         kdf(b"DRSH-IVS")[:DRSH_CTR_BYTES],
         kdf(b"DRSH-IVC")[:DRSH_CTR_BYTES],
     )
@@ -149,8 +154,12 @@ def aes_ctr_xor(key: bytes, counter: bytes, data: bytes) -> bytes:
     return cryptor.update(data) + cryptor.finalize()
 
 
-def compute_frame_mac(mac_key: bytes, header: bytes, ciphertext: bytes) -> bytes:
-    return hmac.new(mac_key, header + ciphertext, hashlib.sha256).digest()[:DRSH_HMAC_TAG_BYTES]
+def compute_frame_mac(mac_key: bytes, direction: bytes, seq: int, header: bytes, ciphertext: bytes) -> bytes:
+    """HMAC-SHA256(mac_key, dir || seq_be64 || hdr || ct)[:16] (DRSH v2)."""
+    if len(direction) != 1:
+        raise ValueError("direction label must be one byte")
+    message = direction + struct.pack(">Q", seq) + header + ciphertext
+    return hmac.new(mac_key, message, hashlib.sha256).digest()[:DRSH_HMAC_TAG_BYTES]
 
 
 @dataclass
@@ -159,9 +168,12 @@ class DrshSession:
 
     sock: socket.socket
     enc_key: bytes
-    mac_key: bytes
+    tx_mac_key: bytes
+    rx_mac_key: bytes
     ctr_s2c: bytes
     ctr_c2s: bytes
+    tx_seq: int = 0
+    rx_seq: int = 0
     active_channel: Optional[int] = None
     closed: bool = False
 
@@ -199,18 +211,19 @@ class DrshSession:
         auth = compute_auth_response(pmk, nonce_s, nonce_c, challenge)
         sock.sendall(build_frame(FRAME_AUTH, CH_CONTROL, auth))
 
-        enc_key, mac_key, ctr_s2c, ctr_c2s = derive_session_keys(pmk, nonce_s, nonce_c)
+        enc_key, mac_s2c, mac_c2s, ctr_s2c, ctr_c2s = derive_session_keys(pmk, nonce_s, nonce_c)
         frame_type, channel, ciphertext, mac, header = recv_frame(sock)
         if frame_type == FRAME_AUTH_FAIL:
             if channel != CH_CONTROL or ciphertext or mac != b"\x00" * DRSH_HMAC_TAG_BYTES:
                 raise DrshProtocolError("invalid AUTH_FAIL frame")
             raise DrshProtocolError("server rejected credentials")
-        expected_mac = compute_frame_mac(mac_key, header, ciphertext)
+        # AUTH_OK is the server's first authenticated frame: s2c sequence 0.
+        expected_mac = compute_frame_mac(mac_s2c, DIR_S2C, 0, header, ciphertext)
         if not hmac.compare_digest(mac, expected_mac):
             raise DrshProtocolError("authenticated AUTH_OK frame failed MAC validation")
         if frame_type != FRAME_AUTH_OK or channel != CH_CONTROL or ciphertext:
             raise DrshProtocolError("invalid authenticated AUTH_OK frame")
-        return cls(sock, enc_key, mac_key, ctr_s2c, ctr_c2s)
+        return cls(sock, enc_key, mac_c2s, mac_s2c, ctr_s2c, ctr_c2s, tx_seq=0, rx_seq=1)
 
     def _ensure_open(self) -> None:
         if self.closed:
@@ -222,20 +235,22 @@ class DrshSession:
             raise ValueError(f"payload exceeds DRSH maximum of {DRSH_MAX_PAYLOAD} bytes")
         header = struct.pack(">BBH", frame_type, channel, len(plaintext))
         ciphertext = aes_ctr_xor(self.enc_key, self.ctr_c2s, plaintext) if plaintext else b""
-        mac = compute_frame_mac(self.mac_key, header, ciphertext)
+        mac = compute_frame_mac(self.tx_mac_key, DIR_C2S, self.tx_seq, header, ciphertext)
         self.sock.sendall(header + ciphertext + mac)
+        self.tx_seq += 1
         self.ctr_c2s = increment_ctr(self.ctr_c2s, (len(plaintext) + 15) // 16)
 
     def recv_authenticated(self) -> Tuple[int, int, bytes]:
         self._ensure_open()
         frame_type, channel, ciphertext, mac, header = recv_frame(self.sock)
-        expected_mac = compute_frame_mac(self.mac_key, header, ciphertext)
+        expected_mac = compute_frame_mac(self.rx_mac_key, DIR_S2C, self.rx_seq, header, ciphertext)
         if not hmac.compare_digest(mac, expected_mac):
             self.closed = True
             try:
                 self.sock.close()
             finally:
                 raise DrshProtocolError("post-auth DRSH frame failed MAC validation")
+        self.rx_seq += 1
         plaintext = aes_ctr_xor(self.enc_key, self.ctr_s2c, ciphertext) if ciphertext else b""
         self.ctr_s2c = increment_ctr(self.ctr_s2c, (len(ciphertext) + 15) // 16)
         return frame_type, channel, plaintext

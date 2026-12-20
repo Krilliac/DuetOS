@@ -226,8 +226,13 @@ i64 DoFork(u64 clone_flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 t
         core::RecordSandboxDenial(core::kCapSpawnThread);
         return kEPERM;
     }
-    const u64 child_tick_budget = core::ProcessTickBudgetSnapshot(parent);
-    if (child_tick_budget == 0)
+    // The child's AS copies the parent's frame budget (AddressSpaceForkMutationLocked);
+    // its tick budget is the parent's REMAINING ticks so fork-then-exit cannot
+    // renew a CPU cap. Fails closed when nothing remains.
+    u64 child_frame_budget_unused = 0;
+    u64 child_tick_budget = 0;
+    if (!core::ProcessDeriveSpawnBudgets(parent, mm::kFrameBudgetTrusted, &child_frame_budget_unused,
+                                         &child_tick_budget))
         return kEPERM;
     // RLIMIT_NPROC and the fixed relation table are one atomic admission
     // decision at registration time. A sentinel soft limit means only the

@@ -17,6 +17,10 @@ toolchain. The build produces:
 - `kernel/smoke-pes/<app>/<app>.exe` — generated Win32 smoke fixtures (PE32+)
 - `duetos.iso` — supported hybrid ISO: GRUB + Multiboot2 on SeaBIOS or UEFI firmware
 
+## Supported build host
+
+Builds, smoke and fuzz run on a Linux host (Ubuntu 24.04 baseline: clang-18 and gcc, the set CI installs; `tools/dev/doctor.sh --live` checks it) and in GitHub CI. WSL is no longer a supported host; Visual Studio is used only for `tools/vmm` and the MSVC host-test loop.
+
 ## Presets
 
 ```bash
@@ -84,6 +88,14 @@ Dedicated single-axis presets mirror this:
 | `x86_64-debug-san`   | the **full suite**: `-fsanitize=integer` family on (`DUETOS_ENABLE_UBSAN_INTEGER`), KASAN, lock-order audit, full cap audit |
 | `x86_64-debug-conv`  | `DUETOS_ENABLE_CONVERSION_AUDIT=ON` — `-Wconversion`/`-Wsign-conversion` as **non-fatal** warnings (compile-time analogue of the integer sanitizer; see the conversion-audit note below) |
 | `x86_64-debug-redteam` | `DUETOS_ATTACK_SIM=ON` — runs the AttackSim red-team suite at end of `kernel_main`. Escalates the security guard to Enforce and the block write-guard to Deny, which poisons every subsequent image-load / sensitive-LBA write for the session — **not a normal-boot build**. |
+
+Every cache flag a preset sets is compiled by CI: `build-flavor-matrix` in
+`.github/workflows/build.yml` builds `ubsan-trap`, `san` and `release-karl`
+(each also bringup-smoked) plus `redteam` and `conv` (build only), and
+`tools/test/test-ci-preset-coverage-contract.py` fails `build-debug` if a new
+preset adds a flag no CI-built preset compiles. Adding a preset? Add it to the
+matrix in the same commit. CI pins `DUETOS_KARL_SEED` to the run id, so a red
+KARL run is reproducible.
 
 Knobs deliberately **not** in the default debug preset, because they
 make the build unbootable or unusable rather than more-checked:
@@ -271,11 +283,17 @@ end-to-end build + boot flow.
 ## Hosted Tests
 
 ```bash
-cd build/x86_64-debug && ctest --output-on-failure && cd -
+cmake -S tests/host -B build/host-tests -G Ninja -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
+cmake --build build/host-tests && ctest --test-dir build/host-tests --output-on-failure
+python3 tools/test/run-contract-tests.py
 ```
 
-Hosted unit tests live under `tests/`. The on-target self-tests run
-during the QEMU smoke boot.
+Hosted unit tests live under `tests/host/`, a standalone CMake project
+(the same configure the CI `host-tests` job runs). A preset tree such
+as `build/x86_64-debug` registers only the QEMU smokes
+(`duetos-boot-smoke`, `duetos-uefi-smoke`, `duetos-diff-boot-smoke`),
+so `ctest` there boots the kernel rather than running these tests. The
+on-target self-tests run during the QEMU smoke boot.
 
 `tests/host/CMakeLists.txt` also registers the compiler-free static
 gates from `tools/test/` and `tools/build/` as ctest entries, so
@@ -287,7 +305,17 @@ produces when it forgets a brand-new header. It compiles fine locally
 and breaks every clean checkout, so it is worth catching before the
 push, not in CI.
 
-When a build tree is not available — low-memory host, missing WSL
+`host_test_exit_contract` (`tools/test/test-host-test-exit-contract.py`) fails when a host test uses the counting `EXPECT_*` macros from `host_test_helper.h` but its `main()` never returns `duetos_host_test::finish_main()` (or reads `failure_count()`). Only `main()`'s own body counts; a helper function that returns `finish_main` does not reach the exit code unless `main()` returns its result. Those macros only increment a counter. The exit code, which is the only thing CTest reads, comes from `finish_main`, so a `main()` that ends in `return 0;` passes with failed expectations. Every helper-using test ends with `return ::duetos_host_test::finish_main("<name>");`. That call also prints the `PASS: <name>` line, so do not print an unconditional PASS of your own. `host_test_helper_selftest` (registered `WILL_FAIL`) pins the helper's contract with one deliberately failing expectation.
+
+The host-test project undefines `NDEBUG` for every target (`add_compile_options(-UNDEBUG)`, `/UNDEBUG` on MSVC). Several suites use bare `assert()` as their only check, and a `-DCMAKE_BUILD_TYPE=Release`/`RelWithDebInfo`/`MinSizeRel` configure would otherwise turn them into vacuous passes. `host_asserts_live` is built with `NDEBUG` explicitly defined and fails if the macro survives, so dropping or reordering the floor is caught in the default CI lane.
+
+Every `thread_local` in a host test is trivially destructible: char arrays, integers, bools and plain pointers, never `std::string`, `std::vector`, `std::function` or another RAII type. Each test pins its own with `static_assert(std::is_trivially_destructible_v<decltype(t_x)>, ...)`. A thread_local with a destructor registers a thread-exit callback, and under mingw-w64 (emutls + winpthreads) that made `test_shell_pipe_w2s` abort with `STATUS_HEAP_CORRUPTION` (0xc0000374) in 46 of 50 runs. Its `TestThreadChurnReleasesSlots` case (256 short-lived tasks) keeps the shape covered and checks that every dispatch-chain and capture slot is free once its task exits.
+
+`gap_scan_selftest` (`tools/build/test_gap_scan.py`), `gpt_image_lfn` (`tools/test/test-gpt-image-lfn.py`) and `vmm_parser_vectors` (`tools/test/vmm-parser-vectors.py`) are ctest-registered, so they run in both host-tests CI lanes.
+
+`tool_test_wiring` (`tools/test/test-tool-test-wiring.py`) fails when a tracked `tools/build/test_*.py`, `tools/test/test-*.py`, `tools/test/*-vectors.py` or `tools/test/*-smoke.sh` is named by no `CMakeLists.txt`, workflow, or non-test `tools/` script. Contract tests that merely read a script, whole-line `#` comments (a sibling smoke's "see also" note, a commented-out step), workflow or shell `case` arm labels and `matrix.<key> == '...'` comparisons (they select a leg, they do not run it), and wiki pages do not count. `run-contract-tests.py` (below) is a local runner that no CI job calls, so each `tools/test/test-*.py` needs its own `add_test`. To register a new one, add an `add_test` here or a step in `build.yml`; a wiki mention is not enough. Only a smoke that needs physical hardware may go in the script's `MANUAL_ONLY` table, with a reason naming a wiki page; the table is empty and `MANUAL_ONLY_CEILING` pins its size at 0, so adding an entry fails the gate. QEMU/OVMF smokes belong in `tool-smokes`. A runnable smoke that fails on main for a reason tracked in the Roadmap may sit in `PENDING_FIX` (pinned by `PENDING_FIX_CEILING`, today 0); the gate fails once a runner names an entry, so the change that wires the smoke deletes it.
+
+When a build tree is not available — low-memory host, missing Linux
 toolchain, or a `fleet-preflight` STOP — the `tools/test/test-*.py`
 contract gates still run standalone, because they are static source
 checks rather than compiled tests:
@@ -310,12 +338,100 @@ CI is wired in `.github/workflows/`:
 - `build.yml` runs format + debug/release builds and CI smoke checks. Its
   `publish-rolling` job is the **sole automatic publisher entered by a
   qualifying push to `main`** (documentation-only pushes are path-ignored).
-  Publication waits for format, Rust, debug, release, QEMU smoke, hosted tests,
+  Publication waits for format, Rust, debug, release, aarch64, the build-flavor
+  matrix, fuzz, QEMU smoke, hosted tests,
+  the CI guard jobs (`ci-guards`, `rust-host-tests`, `msvc-configure`,
+  `pkg-host-tests`),
   and the pre-publish lifetime-download snapshot before replacing
   `latest-debug` and `latest-release`.
+- `docs.yml` runs on every push and pull request with no path filter:
+  `tools/check-wiki-nav.sh`, `tools/check-wiki-links.py` (every relative
+  markdown link under `wiki/` must resolve), the link-checker fixture test and
+  the STUB/GAP marker-scope contract. `tools/dev/invariant-check.sh` GATE 5
+  runs the same link check locally.
+- Build caches: every `build.yml` job that runs `cmake --build` uses
+  `.github/actions/build-cache` (ccache through the
+  `CMAKE_<LANG>_COMPILER_LAUNCHER` env vars, plus a rustup/cargo cache). A
+  weekly `schedule` run sets `CCACHE_DISABLE=1` and skips both caches, so a
+  cold build catches stale-object bugs. `release.yml` stays cache-free so
+  release artifacts never consume cache entries.
+  `tools/test/ccache-equivalence.sh` (run by hand, needs ccache) checks that a
+  ccache-cold and a ccache-warm kernel are byte-identical to an uncached one
+  (run on Node1, `x86_64-release`: identical sha256 for all three, 2026-12-19;
+  it pins `SOURCE_DATE_EPOCH` because the configure-time build date otherwise
+  differs per build). The action takes `enabled` and `ccache` inputs; a job that
+  uses it must apt-install ccache or pass `ccache: 'false'`. Pinned by
+  `tools/test/test-ci-build-cache-contract.py`.
+- `diff-boot-smoke` (differential boot matrix) is a blocking gate (owner
+  decision 16). QEMU rows A-C must pass and produce the same canonical sentinel
+  set; `filter_canonical` in `tools/test/diff-boot-smoke.sh` normalises the
+  values that legitimately differ between configs (phase timing and units,
+  heap/frame metrics, the canary entropy source, the legacy-only long-mode
+  line, COM1 lines torn by another CPU). The Bochs row D is advisory inside the
+  script: its failure, skip or divergence never changes the exit code (rc 0 pass,
+  1 a QEMU row failed, 2 divergence, 3 skip, which CI treats as a failure). A
+  step summary lists each row's rc. `DUETOS_DIFF_PROFILE_SCRIPT` and
+  `DUETOS_DIFF_BOCHS_SCRIPT` replace the row runners so
+  `tools/test/test-diff-boot-smoke-rc.py` can drive the rc contract with stubs.
+  Pinned by `tools/test/test-diff-boot-gate-contract.py`.
+- `workflow-lint.yml` runs `tools/test/check-workflow-contexts.py` (self-test,
+  then every workflow: a job-level `env`/`if`/`runs-on`/`name` that uses a
+  step-scoped context such as `runner.*` or `hashFiles()` makes GitHub reject
+  the whole workflow as a 0-second `startup_failure`; bare job-level `if:`
+  strings are scanned too). It is a separate workflow, triggered by changes
+  under `.github/workflows/` and to the checker, because an error in
+  `build.yml` (or in `lifetime-downloads.yml`, which `build.yml` calls as a
+  reusable workflow) stops `build.yml` from starting, so a `build.yml` job
+  could not report it. Needs PyYAML (`python3-yaml`).
+- `build.yml`'s `ci-guards` job runs `tools/test/test-ci-guard-wiring-contract.py`,
+  which fails if a guard job (or `workflow-lint.yml`) or a publish gate is
+  dropped, if a `tools/test/*.py` is referenced by no workflow or CMake file and
+  is not in its `MANUAL` table, or if a directly run script lacks mode 100755.
+  The same job runs `check-native-syscall-idl.py` (drift gate for the generated
+  syscall `.def`/`.h` files) and the previously unwired `vmm-parser-vectors.py`,
+  `test-gpt-image-lfn.py` and `check-smoke-line-atomicity.py` (`--self-test`,
+  and `--gate --max-verdict N` as a ratchet on split PASS/FAIL verdict writes in
+  `userland/apps`; lower N as apps move to the single-write `OutVerdict`
+  pattern).
+- `build.yml`'s `rust-host-tests` job runs `tools/dev/cargo-host-test.sh`
+  (`rustc --test` per crate in `HOST_TEST_CRATES`, standalone `cargo test` for
+  crates with crates.io deps) with the toolchain pinned from
+  `rust-toolchain.toml`. The script fails closed: a stale list entry or zero
+  crates run is an error, and `--check-list` fails when a kernel crate with
+  `#[test]`s is missing from the list.
+- `build.yml`'s `msvc-configure` job (windows-2022) runs
+  `tools/build/ci-msvc-configure.ps1`, which configures `tests/host` with cl +
+  Ninja (configure only, no build). It fails on a cmake error, any CMake
+  warning, a non-cl compiler, or fewer than 400 registered tests (621 today),
+  so an unguarded reference to a Rust-parser or GNU-asm target under MSVC
+  (CMP0046) can no longer break the MSVC configure unnoticed.
+- `build.yml`'s `pkg-host-tests` job builds `tools/pkg` (duet-pkg) standalone
+  with g++ and runs its ctest suite (at least 9 tests registered). The job
+  fails on any skipped test not named in `ALLOWED_SKIPS` (empty), on any ctest
+  `DISABLED` property, and on fewer than 9 registered tests; the apt step
+  installs `python3` and `tar` so no exit-77 skip is expected.
+- The `fuzz` job also runs `tools/test/fuzz-rust-wifi80211.sh`: it builds the
+  four `duetos_wifi80211` cargo-fuzz targets from a scratch copy (the repo-root
+  `build-std` pin cannot be cleared by a nested cargo config), replays the
+  checked-in corpus and fuzzes each target for 30 s.
+- `build.yml`'s `tool-smokes` job runs the standalone QEMU/OVMF smokes
+  `removable-media-boot`, `linux-dyn`, `bootslot-early-charge`,
+  `bootslot-grubenv` (builds the `test_w2k_boot_slot_accounting` host binary
+  first), `seal-passphrase`, `env-powerbtn`, `usb-profiles`, `iommu` and
+  `s3-cycle` (`tools/test/<name>-smoke.sh`) against the debug artifact, with QEMU, OVMF, GRUB-EFI, parted, mtools and
+  musl installed. Each leg runs with `TMPDIR` under the runner temp dir and
+  `DUETOS_KEEP_WORK=1` and uploads its serial logs as `tool-smoke-logs-<n>`. The `installer-uefi-smoke` job
+  builds its own `DUETOS_INSTALLER_KERNEL_EMBED=ON` kernel and runs
+  `installer-uefi-boot-smoke.sh`. A skip (exit 2) fails either job; the tool-smokes run step sets `DUETOS_SMOKE_STRICT=1` so `env-powerbtn-smoke.sh` exits 2 on SKIP. Neither
+  gates `publish-rolling`.
 - `release.yml` is the intentional promotion path. It runs only for `v*` tag
   pushes or manual dispatch, builds and smoke-gates the release assets, and can
-  refresh `latest-debug`, `latest-release`, and `latest-flavors`. A push to
+  refresh `latest-debug`, `latest-release`, and `latest-flavors`. Every image it
+  publishes is configured with `-DDUETOS_BOOT_RUNNERS=OFF` (the `peexec=` /
+  `elfexec=` test runners, on by default in Debug builds, spawn unauthenticated
+  volume content); debug images are for debugging, not deployment. The rolling
+  `latest-debug` from `build.yml` is built by `build-debug-publish` with the
+  same flag (CI's own `build-debug` keeps the runners for `tool-smokes`). A push to
   `main` cannot enter this workflow, so it cannot race `build.yml`'s rolling
   publisher.
 - `lifetime-downloads.yml` maintains a cumulative download tally on
@@ -352,9 +468,9 @@ Effective speedups in current use:
 - **`-fuse-ld=lld`** as the linker; `lld` is ~2× `ld.bfd` on the
   full kernel link.
 - **Parallel build** with `--parallel $(nproc)`.
-- **clang-format**: `find kernel drivers subsystems userland \(
-  -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' \)
-  | xargs clang-format -i` for the bulk format pass; CI runs
+- **clang-format**: `find kernel userland \(
+  -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' \) -print0
+  | xargs -0 clang-format-18 -i` for the bulk format pass; CI runs
   `--dry-run --Werror` over the same set to enforce.
 
 ## Related Pages

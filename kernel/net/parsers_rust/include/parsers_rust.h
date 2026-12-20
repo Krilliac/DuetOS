@@ -4,7 +4,7 @@
 // Bindgen / cbindgen are forbidden — the contract is readable here
 // and verified at compile time on the C++ side.
 //
-// Both functions are pure: no allocation, no I/O, no global state.
+// Every function is pure: no allocation, no I/O, no global state.
 // Inputs are borrowed for the duration of the call; the Rust crate
 // never retains the buffer or out-pointers past the call.
 
@@ -40,39 +40,6 @@ extern "C"
     /// on any loop, forward/header pointer, OOB/truncation, or invalid label.
     bool duetos_parsers_dns_decode_name(const u8* buf, usize offset, usize len, u8* out, usize out_cap,
                                         usize* out_written, usize* out_next_offset);
-}
-
-/// One TCP option as decoded by the walker. `value_off` and
-/// `value_len` reference the value sub-slice of the original
-/// `opts` buffer (not the absolute TCP segment).
-struct DuetosTcpOption
-{
-    u8 kind;
-    u8 _pad;
-    u16 value_len;
-    u32 value_off;
-};
-
-/// Callback shape: returns `true` to continue iteration, `false`
-/// to stop. The Rust crate passes `cookie` back unchanged.
-using DuetosTcpOptionCallback = bool (*)(void* cookie, DuetosTcpOption opt);
-
-extern "C"
-{
-    /// Walk a TCP options stream (typically TCP-header bytes
-    /// `20..(data_offset × 4)`). For each option the crate calls
-    /// `cb(cookie, option)`. Iteration stops on:
-    ///   - the EOL (kind=0) short option,
-    ///   - a malformed TLV (length < 2 or length > remaining stream),
-    ///   - the callback returning `false`,
-    ///   - the 64-iteration guard cap.
-    ///
-    /// Returns the number of options visited. Currently NO C++
-    /// caller — the function is here for a future TCP slice that
-    /// honours MSS / window-scale / SACK / timestamps. Keeping
-    /// the parser ready avoids re-deriving the option-walk every
-    /// time a new option needs to be honoured.
-    u32 duetos_parsers_tcp_walk_options(const u8* opts, usize opts_len, DuetosTcpOptionCallback cb, void* cookie);
 }
 
 /// Bitmask flags for `DuetosTcpParsedOptions::accecn_fields` indicating

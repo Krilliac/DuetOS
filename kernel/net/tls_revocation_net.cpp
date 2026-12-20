@@ -33,18 +33,13 @@ namespace
 constexpr u64 kDnsPollTicks = 300;        // 3 s at the 100 Hz kernel tick
 constexpr u64 kRecvTimeoutTicks = 500;    // 5 s per blocking read
 constexpr u64 kFetchDeadlineTicks = 1000; // 10 s for the whole response
-constexpr u64 kFiletimePerSecond = 10000000ULL;
-constexpr u64 kFiletimeUnixOffset = 11644473600ULL;
 
+// Freshness checks run against the RTC but never before the release floor
+// (time/realtime_floor.h): a rolled-back clock must not make a stale OCSP /
+// CRL answer look current.
 u64 RevocationNowUnix()
 {
-    const u64 ft = time::RealtimeFiletime();
-    if (ft == 0)
-        return 0;
-    const u64 secs1601 = ft / kFiletimePerSecond;
-    if (secs1601 <= kFiletimeUnixOffset)
-        return 0;
-    return secs1601 - kFiletimeUnixOffset;
+    return time::RealtimeUnixFloored();
 }
 
 bool ParseDottedQuad(const char* s, Ipv4Address* out)
@@ -179,6 +174,8 @@ bool KernelHttpFetch(const char* url, const u8* post_body, u32 post_len, const c
         u32 idx;
         ~ReleaseSock() { SocketRelease(idx); }
     } release_sock{static_cast<u32>(sock)};
+    // Small request/response flights: Nagle would park each tail behind the peer's delayed ACK (RFC 9293 3.7.4).
+    SocketSetTcpNodelay(static_cast<u32>(sock), true);
     if (!SocketConnect(static_cast<u32>(sock), ip, port))
     {
         KLOG_WARN_S("net/tls-rev", "revocation fetch: connect failed", "host", spec->host);

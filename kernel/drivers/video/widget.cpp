@@ -39,6 +39,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
 #include "debug/probes.h"
+#include "drivers/input/input_source.h"
 #include "drivers/input/ps2mouse.h"
 #include "sched/sched.h"
 #include "sync/lockdep.h"
@@ -81,6 +82,7 @@
 #include "mm/kheap.h"
 #include "security/guard.h"
 #include "security/login.h"
+#include "security/secure_attention.h"
 
 namespace duetos::drivers::video
 {
@@ -564,6 +566,12 @@ struct RegisteredWindow
     // generation, whose consumers hold opaque HWNDs, is safe to reuse.
     bool ring3_generation;
     bool visible;
+    // Foreground lock: set when a ring-3 creator/shower was refused activation.
+    // Such a window sits at the bottom of z-order and is never promoted by the
+    // kernel focus fallbacks (close/minimize/hide/workspace switch). Cleared
+    // only by WindowRaise (explicit user or permitted activation).
+    // GAP: an older user window buried by a later refused ShowWindow also stays out of the fallback until raised.
+    bool no_focus_fallback;
     bool dirty;     // set by InvalidateRect; cleared by BeginPaint / WindowDrainPaints
     bool maximized; // true while WindowMaximize has been applied without a Restore
     bool snapped;   // true while WindowSnap* has been applied without Restore/Resize
@@ -1094,6 +1102,13 @@ constinit u64 g_caret_phase_start_ms = 0;
 // matches Win32 in that the clipboard is a system singleton.
 constinit char g_clipboard[kWindowClipboardMax] = {};
 constinit u32 g_clipboard_len = 0;
+// Which line wrote the active clipboard: true when the writer was not the
+// local console (a drsh desktop client, a ring-3 process through the Win32
+// syscall, or a Remote Ctrl+Shift+V that chose it from the history). Text
+// with this mark is pasted into the kernel shell on the Remote line
+// (core/menu_dispatch.cpp TerminalPasteClipboard), never with the console's
+// authority. Compositor-lock state, like the text.
+constinit bool g_clipboard_remote = false;
 
 // History ring for the clipboard. Each slot holds up to
 // kWindowClipboardMax bytes plus a null terminator. The ring is
@@ -1106,6 +1121,7 @@ struct ClipboardHistorySlot
     char text[kWindowClipboardMax];
     u32 len;
     bool used;
+    bool remote; // origin of this payload (g_clipboard_remote when it was active)
 };
 constinit ClipboardHistorySlot g_clipboard_hist[kWindowClipboardHistoryDepth] = {};
 
@@ -1765,6 +1781,7 @@ WindowHandle WindowRegister(const WindowChrome& chrome, const char* title)
     g_windows[h].parent = kWindowInvalid;
     g_windows[h].retired = false;
     g_windows[h].ring3_generation = false;
+    g_windows[h].no_focus_fallback = false;
     g_windows[h].prim_count = 0;
     g_windows[h].blit_pool_used = 0;
     g_windows[h].gdi_version = ++g_gdi_version_seq;
@@ -1831,6 +1848,7 @@ void WindowRaise(WindowHandle h)
     // expects WindowRaise to be the single "make it visible and
     // active" entry point.
     g_windows[h].visible = true;
+    g_windows[h].no_focus_fallback = false;
     // Activation tracks the raise even when the window is
     // already topmost — a click on the single-window desktop
     // still confirms focus.
@@ -1909,6 +1927,50 @@ void WindowRaise(WindowHandle h)
 WindowHandle WindowActive()
 {
     return g_active_window;
+}
+
+void WindowRestoreActive(WindowHandle h)
+{
+    g_active_window = (h == kWindowInvalid || WindowValid(h)) ? h : kWindowInvalid;
+}
+
+void WindowDemoteBelowActive(WindowHandle h)
+{
+    // Fail closed: a refused window goes to the very bottom of z-order and is
+    // excluded from every kernel focus fallback. Placing it just beneath the
+    // active window would make it the topmost fallback after the user closes or
+    // minimizes the window they are typing in.
+    if (!WindowValid(h) || h == g_active_window)
+        return;
+    g_windows[h].no_focus_fallback = true;
+    u32 idx_h = g_z_order_count;
+    for (u32 i = 0; i < g_z_order_count; ++i)
+    {
+        if (g_z_order[i] == h)
+        {
+            idx_h = i;
+            break;
+        }
+    }
+    // Index 0 = bottom. Already there (or not in z-order): done.
+    if (idx_h == g_z_order_count || idx_h == 0)
+        return;
+    for (u32 j = idx_h; j > 0; --j)
+        g_z_order[j] = g_z_order[j - 1];
+    g_z_order[0] = h;
+    if (FramebufferAvailable())
+    {
+        const auto info = FramebufferGet();
+        FramebufferInvalidateSnapshot(0, 0, info.width, info.height);
+    }
+}
+
+void WindowShowNoActivateLocked(WindowHandle h)
+{
+    if (!WindowValid(h))
+        return;
+    g_windows[h].visible = true;
+    WindowDemoteBelowActive(h);
 }
 
 void WindowCycleActive()
@@ -2470,7 +2532,7 @@ void WindowMinimize(WindowHandle h)
         for (u32 i = g_z_order_count; i > 0; --i)
         {
             const WindowHandle cand = g_z_order[i - 1];
-            if (cand != h && WindowValid(cand) && g_windows[cand].visible)
+            if (cand != h && WindowValid(cand) && g_windows[cand].visible && !g_windows[cand].no_focus_fallback)
             {
                 g_active_window = cand;
                 break;
@@ -2965,7 +3027,7 @@ void WindowClose(WindowHandle h)
         for (u32 i = g_z_order_count; i > 0; --i)
         {
             const WindowHandle candidate = g_z_order[i - 1];
-            if (candidate != h && WindowValid(candidate))
+            if (candidate != h && WindowValid(candidate) && !g_windows[candidate].no_focus_fallback)
             {
                 g_active_window = candidate;
                 break;
@@ -3486,6 +3548,15 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
         return;
     }
 
+    // Secure Attention screen (Ctrl+Alt+Del) owns the framebuffer while up:
+    // no window, taskbar or full-screen surface is composed over it. Repaint
+    // it from its owner's state instead (security/secure_attention.h).
+    if (duetos::security::SecureAttentionScreenActive())
+    {
+        duetos::security::SecureAttentionRepaint();
+        return;
+    }
+
     if (g_display_mode == DisplayMode::Tty)
     {
         // TTY mode: fullscreen console, no windows / cursor /
@@ -3682,6 +3753,16 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
     {
         const auto fb = FramebufferGet();
         (void)duetos::i18n::UiRenderCachedImeOverlay(fb.width, fb.height);
+        // Narrator caption strip: sits just above whatever is docked at the
+        // bottom edge - the OSK when it is up (an a11y user may have both),
+        // else the taskbar unless that is docked at the top.
+        u32 caption_reserve = (TaskbarGetDock() == TaskbarDock::Top) ? 0u : TaskbarHeight();
+        const OskRect osk_panel = OskPanelRect();
+        if (!osk_panel.IsEmpty() && osk_panel.y < fb.height && fb.height - osk_panel.y > caption_reserve)
+        {
+            caption_reserve = fb.height - osk_panel.y;
+        }
+        (void)duetos::i18n::UiRenderNarrationCaption(fb.width, fb.height, caption_reserve);
     }
     // Overlay the cursor sprite into the offscreen compose buffer
     // BEFORE EndCompose blits. The blit then publishes cursor pixels
@@ -4789,6 +4870,111 @@ bool WindowMessageIdentitySelfTestPassed()
     return s_window_message_identity_selftest_passed;
 }
 
+namespace
+{
+bool s_foreground_lock_selftest_passed = false;
+}
+
+void WindowForegroundLockSelfTest()
+{
+    using duetos::arch::SerialWrite;
+
+    s_foreground_lock_selftest_passed = false;
+    WindowChrome chrome{};
+    chrome.w = 64;
+    chrome.h = 64;
+    chrome.title_height = 18;
+
+    const WindowHandle saved_active = g_active_window;
+    // ring3_generation keeps closed scratch slots reusable (native-raw slots retire).
+    const WindowHandle legit = WindowRegister(chrome, "fg-selftest-legit");
+    const WindowHandle user = WindowRegister(chrome, "fg-selftest-user");
+    const WindowHandle refused = WindowRegister(chrome, "fg-selftest-refused");
+    const bool fixtures = legit != kWindowInvalid && user != kWindowInvalid && refused != kWindowInvalid;
+    const char* fail_message = nullptr;
+    u32 fail_code = 0;
+
+    if (!fixtures)
+    {
+        fail_code = 0x740;
+        fail_message = "[fg-selftest] FAIL fixture registration";
+    }
+    else
+    {
+        g_windows[legit].ring3_generation = true;
+        g_windows[user].ring3_generation = true;
+        g_windows[refused].ring3_generation = true;
+        // The refused creator never owned the foreground: undo WindowRegister's
+        // activation and bury the window, exactly as DoWinCreate does.
+        WindowRestoreActive(user);
+        WindowDemoteBelowActive(refused);
+        if (WindowActive() != user)
+        {
+            fail_code = 0x741;
+            fail_message = "[fg-selftest] FAIL refused create changed the active window";
+        }
+        else if (g_z_order_count == 0 || g_z_order[0] != refused)
+        {
+            fail_code = 0x742;
+            fail_message = "[fg-selftest] FAIL refused window not at bottom of z-order";
+        }
+        else
+        {
+            // User closes the window they type in: the legit window, not the
+            // refused one, must inherit the keyboard.
+            WindowClose(user);
+            if (WindowActive() == refused)
+            {
+                fail_code = 0x743;
+                fail_message = "[fg-selftest] FAIL refused window became active after Alt+F4";
+            }
+            else
+            {
+                // Hide the active window: still must not fall back to refused.
+                WindowSetVisible(legit, false);
+                if (WindowActive() == refused)
+                {
+                    fail_code = 0x744;
+                    fail_message = "[fg-selftest] FAIL refused window became active after hide";
+                }
+                else
+                {
+                    // An explicit raise (user Alt+Tab / click) lifts the restriction.
+                    WindowRaise(refused);
+                    if (WindowActive() != refused || g_windows[refused].no_focus_fallback)
+                    {
+                        fail_code = 0x745;
+                        fail_message = "[fg-selftest] FAIL explicit raise did not clear the fallback exclusion";
+                    }
+                }
+            }
+        }
+    }
+    if (fixtures)
+    {
+        if (WindowValid(user))
+            WindowClose(user);
+        WindowClose(legit);
+        WindowClose(refused);
+    }
+    g_active_window = saved_active;
+
+    if (fail_message != nullptr)
+    {
+        SerialWrite(fail_message);
+        SerialWrite("\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, fail_code);
+        return;
+    }
+    s_foreground_lock_selftest_passed = true;
+    SerialWrite("[fg-selftest] PASS\n");
+}
+
+bool WindowForegroundLockSelfTestPassed()
+{
+    return s_foreground_lock_selftest_passed;
+}
+
 bool WindowIsVisible(WindowHandle h)
 {
     return WindowValid(h) && g_windows[h].visible;
@@ -4825,7 +5011,7 @@ void WindowSetVisible(WindowHandle h, bool visible)
         {
             const WindowHandle candidate = g_z_order[i - 1];
             if (candidate != h && WindowValid(candidate) && g_windows[candidate].visible &&
-                BspWindowVisibleOnCurrentWorkspace(candidate))
+                !g_windows[candidate].no_focus_fallback && BspWindowVisibleOnCurrentWorkspace(candidate))
             {
                 g_active_window = candidate;
                 break;
@@ -5065,13 +5251,17 @@ bool ClipboardEqual(const char* a, u32 a_len, const char* b, u32 b_len)
 // ring. Dedupes against slot 0 — setting the same payload twice
 // leaves the ring unchanged. Caller must hold the compositor /
 // clipboard discipline (which today amounts to "called from the
-// keyboard reader thread").
-void ClipboardHistoryPushFront(const char* text, u32 len)
+// keyboard reader thread"). `remote` is the payload's origin; a deduped
+// entry keeps the lower trust of the two.
+void ClipboardHistoryPushFront(const char* text, u32 len, bool remote)
 {
     if (len == 0)
         return;
     if (g_clipboard_hist[0].used && ClipboardEqual(g_clipboard_hist[0].text, g_clipboard_hist[0].len, text, len))
+    {
+        g_clipboard_hist[0].remote = g_clipboard_hist[0].remote || remote;
         return;
+    }
     // Shift slots [0..N-2] down to [1..N-1]; oldest falls off.
     for (u32 i = kWindowClipboardHistoryDepth - 1; i > 0; --i)
     {
@@ -5080,14 +5270,15 @@ void ClipboardHistoryPushFront(const char* text, u32 len)
     auto& s = g_clipboard_hist[0];
     s.used = true;
     s.len = len;
+    s.remote = remote;
     for (u32 i = 0; i < len; ++i)
         s.text[i] = text[i];
     s.text[len] = '\0';
 }
 
-} // namespace
-
-void WindowClipboardSetText(const char* text)
+// Replace the active clipboard; `remote` is the writer's origin (see
+// g_clipboard_remote). Caller holds the compositor lock.
+void ClipboardStore(const char* text, bool remote)
 {
     // Capture the previous content first so we can promote it to
     // history before overwriting. An empty previous slot is not
@@ -5098,6 +5289,7 @@ void WindowClipboardSetText(const char* text)
         prev_len = kWindowClipboardMax - 1;
     for (u32 i = 0; i < prev_len; ++i)
         prev[i] = g_clipboard[i];
+    const bool prev_remote = g_clipboard_remote;
 
     u32 i = 0;
     if (text != nullptr)
@@ -5115,7 +5307,49 @@ void WindowClipboardSetText(const char* text)
     // that's just a no-op set, not a clipboard transition.
     if (!ClipboardEqual(prev, prev_len, g_clipboard, g_clipboard_len))
     {
-        ClipboardHistoryPushFront(prev, prev_len);
+        ClipboardHistoryPushFront(prev, prev_len, prev_remote);
+    }
+    g_clipboard_remote = remote;
+}
+
+} // namespace
+
+void WindowClipboardSetText(const char* text)
+{
+    // The writer is whoever's desktop input is being dispatched: a kernel
+    // app's copy runs inside the reader that delivered the key or click.
+    ClipboardStore(text, input::CurrentDesktopInputSource() != input::InputSource::Local);
+}
+
+void WindowClipboardSetTextUntrusted(const char* text)
+{
+    ClipboardStore(text, true);
+}
+
+bool WindowClipboardIsRemoteOrigin()
+{
+    return g_clipboard_remote;
+}
+
+void WindowClipboardClear()
+{
+    // Volatile byte stores: the active buffer and every history slot are
+    // wiped, not just their lengths, and the compiler may not drop the
+    // scrub as a dead store. SetText("") is not enough: it would push the
+    // old payload onto the history ring.
+    volatile char* clip = g_clipboard;
+    for (u32 i = 0; i < kWindowClipboardMax; ++i)
+        clip[i] = '\0';
+    g_clipboard_len = 0;
+    g_clipboard_remote = false;
+    for (u32 s = 0; s < kWindowClipboardHistoryDepth; ++s)
+    {
+        volatile char* text = g_clipboard_hist[s].text;
+        for (u32 i = 0; i < kWindowClipboardMax; ++i)
+            text[i] = '\0';
+        g_clipboard_hist[s].used = false;
+        g_clipboard_hist[s].len = 0;
+        g_clipboard_hist[s].remote = false;
     }
 }
 
@@ -5178,8 +5412,13 @@ bool WindowClipboardHistoryRotate()
     for (u32 i = 0; i < old_active_len; ++i)
         old_active[i] = g_clipboard[i];
     old_active[old_active_len] = '\0';
+    const bool old_active_remote = g_clipboard_remote;
 
-    // Promote ring[0] to active.
+    // Promote ring[0] to active. The promoted text keeps its origin, and a
+    // rotate from a non-Local line marks it too: which payload is active is
+    // then that line's choice, whoever wrote the text.
+    const bool remote_pick = input::CurrentDesktopInputSource() != input::InputSource::Local;
+    g_clipboard_remote = g_clipboard_hist[0].remote || remote_pick;
     const u32 nl = g_clipboard_hist[0].len;
     for (u32 i = 0; i < nl; ++i)
         g_clipboard[i] = g_clipboard_hist[0].text[i];
@@ -5194,13 +5433,14 @@ bool WindowClipboardHistoryRotate()
     auto& tail = g_clipboard_hist[kWindowClipboardHistoryDepth - 1];
     tail.used = false;
     tail.len = 0;
+    tail.remote = false;
     tail.text[0] = '\0';
 
     // The displaced active goes to the new ring front so the user
     // can rotate back to it.
     if (old_active_len > 0)
     {
-        ClipboardHistoryPushFront(old_active, old_active_len);
+        ClipboardHistoryPushFront(old_active, old_active_len, old_active_remote);
     }
     return true;
 }
@@ -5892,7 +6132,8 @@ void DesktopApplyBspTiling()
     {
         const WindowHandle h = g_z_order[i];
         const u32 raw = static_cast<u32>(h);
-        if (!WindowValid(h) || !g_windows[h].visible || !BspWindowVisibleOnCurrentWorkspace(h))
+        if (!WindowValid(h) || !g_windows[h].visible || g_windows[h].no_focus_fallback ||
+            !BspWindowVisibleOnCurrentWorkspace(h))
         {
             continue;
         }
@@ -5957,7 +6198,8 @@ void DesktopSetActiveWorkspace(u32 ws)
     for (u32 i = g_z_order_count; i > 0u; --i)
     {
         const WindowHandle h = g_z_order[i - 1u];
-        if (!WindowValid(h) || !g_windows[h].visible || !BspWindowVisibleOnCurrentWorkspace(h))
+        if (!WindowValid(h) || !g_windows[h].visible || g_windows[h].no_focus_fallback ||
+            !BspWindowVisibleOnCurrentWorkspace(h))
         {
             continue;
         }

@@ -290,6 +290,10 @@ struct Queue
     u32 cq_head;
     u32 expected_phase;
     u32 id;
+    // Mirror of the production DP-11 orphan fields (written by QueueInit and
+    // FreeControllerDmaResources, whose bodies this test compiles verbatim).
+    bool orphan;
+    u16 orphan_cid;
 };
 struct NvmeNsCookie
 {

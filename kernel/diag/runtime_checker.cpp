@@ -169,6 +169,13 @@ constexpr u64 kMaxBlockDevicesForHealth = 32;
 constinit u64 g_baseline_disk_hash[kMaxBlockDevicesForHealth][2] = {};
 constinit bool g_baseline_disk_valid[kMaxBlockDevicesForHealth][2] = {};
 constinit bool g_baseline_disk_attempted[kMaxBlockDevicesForHealth][2] = {};
+// Slot generation (BlockDeviceGeneration) the baseline above was taken
+// under. Block handles are slots: unregister + register/reattach reuses the
+// index for a different device with a bumped generation. A mismatch means
+// the baseline belongs to the previous occupant, so it is dropped and
+// re-captured (the block layer already dropped the old guard rules).
+// 0 = no baseline taken (live generations are never 0).
+constinit u32 g_baseline_disk_gen[kMaxBlockDevicesForHealth] = {};
 // DMA scratch buffer — kernel stack isn't in the direct map,
 // so BlockDeviceRead requires a direct-mapped destination. 4 KiB
 // covers 8 × 512-byte sectors; we only ever read 1 at a time.
@@ -838,13 +845,12 @@ bool CheckSyscallMsrs()
     return ok;
 }
 
-// FNV-1a over a 512-byte sector buffer. Same hash family as
-// the IDT/GDT/.text checkers so operators can cross-reference.
-u64 HashSector(const u8* p)
+// FNV-1a over a full native sector buffer (`sector_size` bytes, 512..4096).
+// Same hash family as the IDT/GDT/.text checkers so operators can cross-reference,
+// and shares InstallGrantHashBytes with 512-byte install-grant marks.
+u64 HashSector(const u8* p, u32 sector_size)
 {
-    // One definition shared with the install grant, which records the hash of
-    // the sector it authorized with the same function.
-    return drivers::storage::InstallGrantHashSector(p);
+    return drivers::storage::InstallGrantHashBytes(p, sector_size);
 }
 
 // Populate missing per-device boot-sector hashes AND arm the
@@ -866,36 +872,77 @@ void CaptureMissingDiskBaselines(bool ensure_advisory_mode)
         // mutate those sectors, so guarding/checking "LBA 0/1"
         // on partition handles would false-positive every healthy
         // boot. Baseline only whole-disk handles here.
-        if (drivers::storage::BlockDeviceIsPartition(i))
+        //
+        // RAM-backed devices are skipped too: they are volatile, so a
+        // bootkit has nothing to persist into, and boot self-tests (the
+        // exFAT "ramexfat" disk keeps its FAT at LBA 1) legitimately
+        // rewrite LBA 0/1 right after creating them. A scan landing in
+        // that window would otherwise report a phantom bootkit.
+        if (drivers::storage::BlockDeviceIsPartition(i) || drivers::storage::BlockDeviceIsRamBacked(i))
+            continue;
+        // A detached slot has no device to baseline; leave its state for the
+        // reuse check below to retire.
+        if (!drivers::storage::BlockDeviceIsAlive(i))
             continue;
         const u32 sector_size = drivers::storage::BlockDeviceSectorSize(i);
-        if (sector_size == 0 || sector_size > sizeof(g_health_scratch))
+        if (sector_size < 512u || sector_size > sizeof(g_health_scratch))
             continue;
+        const u32 gen = drivers::storage::BlockDeviceGeneration(i);
+        if (gen == 0u)
+            continue;
+        auto clear_slot = [&]()
+        {
+            for (u32 l = 0; l < 2; ++l)
+            {
+                g_baseline_disk_hash[i][l] = 0;
+                g_baseline_disk_valid[i][l] = false;
+                g_baseline_disk_attempted[i][l] = false;
+            }
+            g_baseline_disk_gen[i] = 0;
+        };
+        if (g_baseline_disk_gen[i] != gen)
+        {
+            // Slot reused by a different device: forget the old occupant's
+            // baseline so this device is baselined (and guarded) afresh.
+            clear_slot();
+            g_baseline_disk_gen[i] = gen;
+        }
         for (u32 lba = 0; lba < 2; ++lba)
         {
             if (g_baseline_disk_valid[i][lba] || g_baseline_disk_attempted[i][lba])
                 continue;
             g_baseline_disk_attempted[i][lba] = true;
             const i32 rc = drivers::storage::BlockDeviceRead(i, lba, 1, g_health_scratch);
+            if (!drivers::storage::BlockDeviceIsAlive(i) || drivers::storage::BlockDeviceGeneration(i) != gen)
+            {
+                // Detached or swapped mid-read (regardless of rc): drop both
+                // LBAs and reset gen to 0 so the next occupant is baselined afresh.
+                clear_slot();
+                break;
+            }
             if (rc == 0)
             {
-                g_baseline_disk_hash[i][lba] = HashSector(g_health_scratch);
+                const u64 h = HashSector(g_health_scratch, sector_size);
+                // Arm the write guard atomically against `gen`. Two rules per
+                // device — LBA 0 (MBR / protective MBR) and LBA 1 (GPT primary
+                // header). If the slot detached/rotated before we took the slot
+                // lock (or the rule table is full), clear the slot so we never
+                // record an unguarded baseline or leave a stale rule behind.
+                if (!drivers::storage::BlockWriteGuardAddRuleForGeneration(
+                        i, gen, lba, 1, (lba == 0) ? "MBR / protective MBR" : "GPT primary header"))
+                {
+                    clear_slot();
+                    break;
+                }
+                g_baseline_disk_hash[i][lba] = h;
                 g_baseline_disk_valid[i][lba] = true;
-                // Arm the write guard. Two rules per device — LBA 0
-                // (MBR / protective MBR) and LBA 1 (GPT primary header).
-                // A future enhancement adds the last two LBAs (GPT
-                // backup header + backup table) once we teach the block
-                // layer how to compute a device's trailing offsets.
-                drivers::storage::BlockWriteGuardAddRule(i, lba, 1,
-                                                         (lba == 0) ? "MBR / protective MBR" : "GPT primary header");
                 any_new = true;
             }
         }
     }
-    if ((ensure_advisory_mode || any_new) &&
-        drivers::storage::BlockWriteGuardMode() == drivers::storage::WriteGuardMode::Off)
+    if (ensure_advisory_mode || any_new)
     {
-        drivers::storage::BlockWriteGuardSetMode(drivers::storage::WriteGuardMode::Advisory);
+        (void)drivers::storage::BlockWriteGuardPromoteOffToAdvisory();
     }
 }
 
@@ -909,19 +956,46 @@ void CaptureDiskBaselines()
 // holds g_boot_sector_lock. Touches only `handle`'s LBA 0/1.
 void RebaselineInstallGrantSectorsLocked(u32 handle)
 {
+    auto clear_slot = [&]()
+    {
+        for (u32 l = 0; l < 2; ++l)
+        {
+            g_baseline_disk_hash[handle][l] = 0;
+            g_baseline_disk_valid[handle][l] = false;
+            g_baseline_disk_attempted[handle][l] = false;
+        }
+        g_baseline_disk_gen[handle] = 0;
+    };
     for (u32 lba = 0; lba < 2; ++lba)
     {
         u64 written = 0;
-        if (!drivers::storage::BlockInstallAuthorizedHashTake(handle, lba, &written))
+        u32 mark_gen = 0;
+        if (!drivers::storage::BlockInstallAuthorizedHashTake(handle, lba, &written, &mark_gen))
             continue; // no authorized write landed at this LBA
         // Rules (hence grant-waived writes) exist only for baselined handles,
         // which are all below the table cap; a mark beyond it has no slot.
         if (handle >= kMaxBlockDevicesForHealth)
             continue;
+        // Verify generation identity and 512-byte sector geometry before reading:
+        // an unplug/reattach race must never stamp the new occupant's generation
+        // onto the previous occupant's sibling LBA hash.
+        if (mark_gen == 0u || !drivers::storage::BlockDeviceIsAlive(handle) ||
+            drivers::storage::BlockDeviceSectorSize(handle) != 512u ||
+            drivers::storage::BlockDeviceGeneration(handle) != mark_gen)
+        {
+            clear_slot();
+            return;
+        }
         const i32 rc = drivers::storage::BlockDeviceRead(handle, lba, 1, g_health_scratch);
+        if (!drivers::storage::BlockDeviceIsAlive(handle) || drivers::storage::BlockDeviceSectorSize(handle) != 512u ||
+            drivers::storage::BlockDeviceGeneration(handle) != mark_gen)
+        {
+            clear_slot();
+            return;
+        }
         if (rc == 0)
         {
-            const u64 now = HashSector(g_health_scratch);
+            const u64 now = drivers::storage::InstallGrantHashSector(g_health_scratch);
             if (now != written)
             {
                 arch::SerialWrite("[health] boot sector differs from the install-grant write: dev=");
@@ -936,6 +1010,21 @@ void RebaselineInstallGrantSectorsLocked(u32 handle)
                 Report(HealthIssue::BootSectorModified);
                 continue;
             }
+        }
+        // Confirm the generation is still live and armed under g_slots_lock
+        // before committing the re-baselined hash (deduplicates existing rule).
+        if (!drivers::storage::BlockWriteGuardAddRuleForGeneration(
+                handle, mark_gen, lba, 1, (lba == 0) ? "MBR / protective MBR" : "GPT primary header"))
+        {
+            clear_slot();
+            return;
+        }
+        if (g_baseline_disk_gen[handle] != mark_gen)
+        {
+            // Clear both LBAs first so a single-LBA grant write can never pair
+            // mark_gen with an older occupant's sibling LBA hash.
+            clear_slot();
+            g_baseline_disk_gen[handle] = mark_gen;
         }
         g_baseline_disk_hash[handle][lba] = written;
         g_baseline_disk_valid[handle][lba] = true;
@@ -977,16 +1066,31 @@ bool CheckBootSectors()
     const u32 cap = (n < kMaxBlockDevicesForHealth) ? n : u32(kMaxBlockDevicesForHealth);
     for (u32 i = 0; i < cap; ++i)
     {
-        if (drivers::storage::BlockDeviceIsPartition(i))
+        // Same filter as CaptureMissingDiskBaselines: partition views and
+        // volatile RAM-backed disks carry no boot-sector baseline.
+        if (drivers::storage::BlockDeviceIsPartition(i) || drivers::storage::BlockDeviceIsRamBacked(i))
+            continue;
+        // A detached slot, or one reused by another device since its
+        // baseline was taken, is not comparable: CaptureMissingDiskBaselines
+        // re-baselines the new occupant.
+        if (!drivers::storage::BlockDeviceIsAlive(i))
+            continue;
+        const u32 sector_size = drivers::storage::BlockDeviceSectorSize(i);
+        if (sector_size < 512u || sector_size > sizeof(g_health_scratch))
+            continue;
+        const u32 gen = drivers::storage::BlockDeviceGeneration(i);
+        if (gen == 0u || g_baseline_disk_gen[i] != gen)
             continue;
         for (u32 lba = 0; lba < 2; ++lba)
         {
             if (!g_baseline_disk_valid[i][lba])
                 continue;
             const i32 rc = drivers::storage::BlockDeviceRead(i, lba, 1, g_health_scratch);
+            if (!drivers::storage::BlockDeviceIsAlive(i) || drivers::storage::BlockDeviceGeneration(i) != gen)
+                break; // detached or swapped mid-read; the next scan re-baselines
             if (rc != 0)
                 continue;
-            const u64 now = HashSector(g_health_scratch);
+            const u64 now = HashSector(g_health_scratch, sector_size);
             if (now != g_baseline_disk_hash[i][lba])
             {
                 // The disk installer's own PMBR / GPT header write is
@@ -1885,29 +1989,32 @@ void RuntimeCheckerInit()
     // well into boot (we're past SmpStartAps so it is).
     CaptureDiskBaselines();
     g_report.baseline_captured = 1;
-    arch::SerialWrite("[health] baseline cr0=");
-    arch::SerialWriteHex(g_baseline_cr0);
-    arch::SerialWrite(" cr4=");
-    arch::SerialWriteHex(g_baseline_cr4);
-    arch::SerialWrite(" efer=");
-    arch::SerialWriteHex(g_baseline_efer);
-    arch::SerialWrite("\n[health] idt=");
-    arch::SerialWriteHex(g_baseline_idt_hash);
-    arch::SerialWrite(" gdt=");
-    arch::SerialWriteHex(g_baseline_gdt_hash);
-    arch::SerialWrite(" text_spot=");
-    arch::SerialWriteHex(g_baseline_text_spot_hash);
-    arch::SerialWrite(" text_full=");
-    arch::SerialWriteHex(g_baseline_text_full_hash);
-    arch::SerialWrite("\n[health] lstar=");
-    arch::SerialWriteHex(g_baseline_lstar);
-    arch::SerialWrite(" star=");
-    arch::SerialWriteHex(g_baseline_star);
-    arch::SerialWrite(" sysenter_eip=");
-    arch::SerialWriteHex(g_baseline_sysenter_eip);
-    arch::SerialWrite("\n[health] mca_banks=");
-    arch::SerialWriteHex(u64(g_mca_bank_count));
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[health] baseline cr0=");
+        arch::SerialWriteHex(g_baseline_cr0);
+        arch::SerialWrite(" cr4=");
+        arch::SerialWriteHex(g_baseline_cr4);
+        arch::SerialWrite(" efer=");
+        arch::SerialWriteHex(g_baseline_efer);
+        arch::SerialWrite("\n[health] idt=");
+        arch::SerialWriteHex(g_baseline_idt_hash);
+        arch::SerialWrite(" gdt=");
+        arch::SerialWriteHex(g_baseline_gdt_hash);
+        arch::SerialWrite(" text_spot=");
+        arch::SerialWriteHex(g_baseline_text_spot_hash);
+        arch::SerialWrite(" text_full=");
+        arch::SerialWriteHex(g_baseline_text_full_hash);
+        arch::SerialWrite("\n[health] lstar=");
+        arch::SerialWriteHex(g_baseline_lstar);
+        arch::SerialWrite(" star=");
+        arch::SerialWriteHex(g_baseline_star);
+        arch::SerialWrite(" sysenter_eip=");
+        arch::SerialWriteHex(g_baseline_sysenter_eip);
+        arch::SerialWrite("\n[health] mca_banks=");
+        arch::SerialWriteHex(u64(g_mca_bank_count));
+        arch::SerialWrite("\n");
+    }
 }
 
 void RuntimeCheckerTeardown()
@@ -1926,6 +2033,14 @@ void RuntimeCheckerTeardown()
 void RuntimeCheckerCaptureMissingDiskBaselines()
 {
     BootSectorLockScope lock(/*wait=*/true);
+    CaptureMissingDiskBaselines(/*ensure_advisory_mode=*/false);
+}
+
+void RuntimeCheckerTryCaptureMissingDiskBaselines()
+{
+    BootSectorLockScope lock(/*wait=*/false);
+    if (!lock.ok)
+        return;
     CaptureMissingDiskBaselines(/*ensure_advisory_mode=*/false);
 }
 

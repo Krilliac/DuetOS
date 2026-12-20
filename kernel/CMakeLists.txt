@@ -46,6 +46,22 @@ configure_file(
     "${CMAKE_CURRENT_BINARY_DIR}/duetos_build_info.h"
     @ONLY)
 
+# Release trust anchors for `update apply` (fs/updater.cpp) and signed package
+# indexes (fs/pkg_vfs_store.cpp), consumed by security/release_keys.cpp.
+# Owner-provisioned PUBLIC keys only (private seeds come from
+# tools/release/gen-signing-key.sh and never enter the repo); empty = no
+# release key, every signed artefact fails closed. Lab builds
+# (DUETOS_LAB_BUILD=ON) additionally trust the clearly marked DEV key.
+set(DUETOS_RELEASE_KEYS_FILE "" CACHE FILEPATH
+    "Release keys: '<update|package> <16-hex key id> <64-hex Ed25519 pubkey>' per line (empty = none)")
+set(DUETOS_RELEASE_KEYS_OUT "${CMAKE_CURRENT_BINARY_DIR}/release_keys_generated.inc")
+set(DUETOS_DEV_KEYS_FILE "${CMAKE_SOURCE_DIR}/tools/release/dev-release-keys.txt")
+include("${CMAKE_SOURCE_DIR}/cmake/gen-release-keys.cmake")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${DUETOS_DEV_KEYS_FILE}")
+if(DUETOS_RELEASE_KEYS_FILE)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${DUETOS_RELEASE_KEYS_FILE}")
+endif()
+
 # ----------------------------------------------------------------------------
 file(GLOB_RECURSE DUETOS_KERNEL_SHARED_SOURCES
     CONFIGURE_DEPENDS
@@ -90,11 +106,12 @@ list(FILTER DUETOS_KERNEL_SHARED_SOURCES EXCLUDE REGEX "^drivers/net/iwlwifi_fw_
 list(FILTER DUETOS_KERNEL_SHARED_SOURCES EXCLUDE REGEX "^drivers/iommu/dmar_rust/(target|cargo-target|dmar-cargo-target)/")
 list(FILTER DUETOS_KERNEL_SHARED_SOURCES EXCLUDE REGEX "^drivers/iommu/ivrs_rust/(target|cargo-target|ivrs-cargo-target)/")
 list(FILTER DUETOS_KERNEL_SHARED_SOURCES EXCLUDE REGEX "^rust/(target|cargo-target|duetos-kernel-rust-cargo-target)/")
-# AArch64 starter files (boot.S, exceptions.S, context_switch.S,
-# usermode.S, syscall_entry.S) — second-tier-pillar surface that
-# does not yet build into a runnable kernel. Exclude from the
-# x86_64 kernel image; the assemble-verify rule below proves the
-# files are valid AArch64 without trying to link a kernel.
+# AArch64 assembly (kernel/arch/aarch64/*.S and hw/*.S) is built and
+# linked only by the aarch64 kernel target (kernel/arch/aarch64/
+# CMakeLists.txt, aarch64-* presets). Exclude it from the x86_64 image;
+# the duetos-aarch64-asm-verify rule at the end of this file still
+# assembles the top-level files so an x86_64-only build catches aarch64
+# asm syntax rot.
 list(FILTER DUETOS_KERNEL_SHARED_SOURCES EXCLUDE REGEX "^arch/aarch64/.*\\.S$")
 # AArch64 hardware layer (kernel/arch/aarch64/hw/): inline-asm / MMIO TUs
 # that only the aarch64 kernel target (kernel/arch/aarch64/CMakeLists.txt)
@@ -219,6 +236,7 @@ duetos_embed_blob(generated_usershell_elf.h
         "${CMAKE_SOURCE_DIR}/userland/libc/src/setjmp.S"
         "${CMAKE_SOURCE_DIR}/userland/libc/include/duet/syscall.h"
         "${CMAKE_SOURCE_DIR}/userland/libc/include/duet/socket.h"
+        "${CMAKE_SOURCE_DIR}/userland/libc/include/duet/pty.h"
         "${CMAKE_SOURCE_DIR}/userland/libc/include/string.h"
         "${CMAKE_SOURCE_DIR}/userland/libc/include/setjmp.h"
         "${CMAKE_SOURCE_DIR}/userland/libc/include/unistd.h"
@@ -244,6 +262,7 @@ set(DUETOS_NATIVE_APP_LIBC_DEPS
     "${CMAKE_SOURCE_DIR}/userland/libc/src/stdio.c"
     "${CMAKE_SOURCE_DIR}/userland/libc/include/duet/syscall.h"
     "${CMAKE_SOURCE_DIR}/userland/libc/include/duet/socket.h"
+    "${CMAKE_SOURCE_DIR}/userland/libc/include/duet/pty.h"
     "${CMAKE_SOURCE_DIR}/userland/libc/include/string.h"
     "${CMAKE_SOURCE_DIR}/userland/libc/include/setjmp.h"
     "${CMAKE_SOURCE_DIR}/userland/libc/include/stdio.h"
@@ -273,6 +292,8 @@ duetos_native_app(nat_sysinfo)
 duetos_native_app(duet-pkg)
 duetos_native_app(netd)
 duetos_native_app(netd_probe)
+duetos_native_app(pty_probe)
+duetos_native_app(duet-term)
 
 # Build-tree-only service package artifacts.  These binaries are not added to
 # ramfs and this target does not publish or activate a service.  It gives the
@@ -461,6 +482,15 @@ duetos_embed_blob(generated_synxtest_elf.h
     SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-synxtest.sh"
     SRC     "${CMAKE_SOURCE_DIR}/userland/apps/synxtest/synxtest.c"
     COMMENT "Compiling + embedding /bin/synxtest.elf (Linux-ABI exerciser)")
+
+# top_page_probe.elf — Linux-ABI runtime probe of the user VA ceiling.
+# Spawned only with the boot cmdline `va_probe=top-page`
+# (arch/x86_64/va_ceiling_probe.cpp); graded by
+# tools/test/top-page-syscall-smoke.sh.
+duetos_embed_blob(generated_top_page_probe_elf.h
+    SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-top-page-probe.sh"
+    SRC     "${CMAKE_SOURCE_DIR}/userland/apps/top_page_probe/top_page_probe.c"
+    COMMENT "Compiling + embedding top_page_probe.elf (user VA ceiling probe)")
 
 # /bin/synfs.elf — sister of synxtest. Targets FS-mutation
 # syscalls (mkdir/rmdir/rename/chmod/truncate/unlink/copy_file_range/...)
@@ -657,6 +687,7 @@ if(MINGW_W64_GCC)
         COMMAND "${DUETOS_SMOKE_PE_BUILD_SCRIPT}" --out-dir "${DUETOS_SMOKE_PE_BUILD_DIR}"
         COMMAND "${CMAKE_COMMAND}" -E touch "${DUETOS_SMOKE_PE_STAMP}"
         DEPENDS "${DUETOS_SMOKE_PE_BUILD_SCRIPT}" ${DUETOS_SMOKE_PE_SOURCES}
+                "${CMAKE_SOURCE_DIR}/userland/apps/smoke_common.h"
         COMMENT "Compiling source-built Win32 smoke PE fixtures"
         VERBATIM)
 else()
@@ -1318,6 +1349,30 @@ add_custom_command(
     VERBATIM)
 list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${DUETOS_CHROME_FONT_BOLD_HEADER}")
 
+# Chrome fallback fonts - Noto Sans / Noto Sans JP subsets (SIL OFL 1.1),
+# built by tools/build/subset-fallback-fonts.py and checked in. The boot
+# path registers them with TtfChromeFallbackAdd, so a code point the
+# chrome font cannot draw (its accented letters are composite glyphs; it
+# has no kana or kanji) comes from one of these instead of a blank or box.
+foreach(_fb_font latin cjk)
+    set(_fb_src    "${CMAKE_SOURCE_DIR}/userland/assets/fonts/duet-fallback-${_fb_font}.ttf")
+    set(_fb_header "${CMAKE_CURRENT_BINARY_DIR}/generated_fallback_font_${_fb_font}.h")
+    if(_fb_font STREQUAL "latin")
+        set(_fb_symbol kBinFallbackFontLatinBytes)
+    else()
+        set(_fb_symbol kBinFallbackFontCjkBytes)
+    endif()
+    add_custom_command(
+        OUTPUT "${_fb_header}"
+        COMMAND python3 "${DUETOS_EMBED_BLOB_SCRIPT}"
+                "${_fb_src}" "${_fb_header}"
+                ${_fb_symbol} --namespace "duetos::drivers::video::generated"
+        DEPENDS "${_fb_src}" "${DUETOS_EMBED_BLOB_SCRIPT}"
+        COMMENT "Embedding chrome fallback font ${_fb_font} (Noto subset, SIL OFL 1.1)"
+        VERBATIM)
+    list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${_fb_header}")
+endforeach()
+
 # Wallpaper SVG assets — DuetMark, topo backdrop, syscalls grid.
 # Hand-authored under userland/assets/wallpapers/. Each gets its
 # own embed entry so the wallpaper paint dispatch can walk them
@@ -1379,9 +1434,12 @@ duetos_embed_blob(generated_kernel32_dll.h
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_console.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_console_vt.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_console_input.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_sync.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_srwlock.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_fs.c"
+        "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_fattr.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/wtimer_apc.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_psapi.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_seh.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/seh_capture.S"
@@ -1472,15 +1530,22 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gdi32_32_helpers.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi_ext_abi.h")
     elseif("${name}" STREQUAL "ucrtbase")
-        list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_math_ieee754.h")
+        list(APPEND _extra_32_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_math_ieee754.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_checked_mul.h")
     elseif("${name}" STREQUAL "steam_api")
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/steam_appid_parse.h")
-    elseif("${name}" STREQUAL "ntdll" OR "${name}" STREQUAL "vcruntime140")
+    elseif("${name}" STREQUAL "ntdll")
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h")
+    elseif("${name}" STREQUAL "vcruntime140")
+        list(APPEND _extra_32_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_cxx_throw32.h")
     elseif("${name}" STREQUAL "advapi32")
         list(APPEND _extra_32_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_security_acl.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_capi_hash.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_aes.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h")
     elseif("${name}" STREQUAL "ole32")
         # ole32_32's DCOM client compiles the rpcrt4_32 NDR / connection /
@@ -1637,6 +1702,7 @@ duetos_embed_blob(generated_advapi32_dll.h
     EXTRA_DEPS
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_security_acl.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_capi_hash.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_aes.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h"
     COMMENT "Compiling + embedding advapi32.dll (Reg* / token / ACL-SDDL / ETW / GetUserName / RtlGenRandom)")
 
@@ -1696,9 +1762,17 @@ macro(duetos_stub_dll name base_va exports)
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi32_fill.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi32_path_geom.h")
+    elseif("${name}" STREQUAL "crypt32")
+        # CryptoAPI hash objects shared with advapi32.dll.
+        list(APPEND _extra_stub_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_capi_hash.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_aes.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h")
     elseif("${name}" STREQUAL "bcrypt")
-        # MD5 / SHA-1 / SHA-256 cores shared with advapi32.dll.
-        list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h")
+        # MD5 / SHA-1 / SHA-256 cores shared with advapi32.dll; AES shared with the CryptoAPI core.
+        list(APPEND _extra_stub_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_aes.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h")
     endif()
     add_custom_command(
         OUTPUT "${_header}"
@@ -2165,6 +2239,14 @@ target_include_directories(duetos-kernel PRIVATE
 add_dependencies(duetos-kernel ${DUETOS_KERNEL_RUST_TARGET})
 add_dependencies(duetos-kernel duetos-service-package-data)
 
+# util/build_config.h kLabBuild (top-level DUETOS_LAB_BUILD option). Kernel
+# image targets only: userland DLLs built from this file stay freestanding and
+# do not rebuild when the knob flips.
+foreach(_duetos_lab_tgt IN ITEMS duetos-kernel-stage1 duetos-kernel)
+    target_compile_definitions(${_duetos_lab_tgt} PRIVATE DUETOS_LAB_BUILD=$<BOOL:${DUETOS_LAB_BUILD}>)
+    target_compile_definitions(${_duetos_lab_tgt} PRIVATE DUETOS_IMAGE_EPOCH=${DUETOS_IMAGE_EPOCH}ULL)
+endforeach()
+
 # Deliberate-panic build flag, consumed by kernel_main and triggered
 # by tools/debug/test-panic.sh. OFF for normal builds — the demo panic
 # halts the kernel on purpose and must not ship in a release preset.
@@ -2262,6 +2344,19 @@ option(DUETOS_TRAP_DEMO "Execute ud2 at end of kernel_main to take #UD (test-tra
 if(DUETOS_TRAP_DEMO)
     target_compile_definitions(duetos-kernel          PRIVATE DUETOS_TRAP_DEMO=1)
     target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_TRAP_DEMO=1)
+endif()
+
+# DUETOS_INJECT_DOMAIN_FAULT - compile the synthetic "selftest.inject"
+# fault domain (kernel/test/inject_domain_fault.cpp). Inert unless the
+# kernel boots with `smoke=domain-fault`, which faults inside an
+# extable-bound region and requires the heartbeat to dump and restart the
+# domain (tools/test/profile-boot-smoke.sh domain-fault). OFF by default,
+# so no shipped image carries a deliberate-fault function; the CI
+# domain-fault leg configures it ON in its own build dir.
+option(DUETOS_INJECT_DOMAIN_FAULT "Build the selftest.inject extable->domain-dump->restart fixture (smoke=domain-fault)" OFF)
+if(DUETOS_INJECT_DOMAIN_FAULT)
+    target_compile_definitions(duetos-kernel          PRIVATE DUETOS_INJECT_DOMAIN_FAULT=1)
+    target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_INJECT_DOMAIN_FAULT=1)
 endif()
 
 # DUETOS_GDB_SERVER — wire COM2 to the in-kernel GDB Remote
@@ -2437,6 +2532,12 @@ if(DUETOS_ENABLE_UBSAN)
     target_compile_options(duetos-kernel-stage1 PRIVATE ${DUETOS_UBSAN_FLAGS})
     target_compile_definitions(duetos-kernel          PRIVATE DUETOS_UBSAN=1)
     target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_UBSAN=1)
+    if(DUETOS_UBSAN_TRAP)
+        # kernel/diag/ubsan.cpp skips its deliberate-overflow preset smoke in
+        # trap mode (the first UB would be a real #UD, not a logged report).
+        target_compile_definitions(duetos-kernel        PRIVATE DUETOS_UBSAN_TRAP=1)
+        target_compile_definitions(duetos-kernel-stage1 PRIVATE DUETOS_UBSAN_TRAP=1)
+    endif()
 endif()
 
 # Integer-conversion audit (opt-in; x86_64-debug-conv preset).
@@ -2573,16 +2674,17 @@ endif()
 # ----------------------------------------------------------------------------
 # AArch64 assemble-verify target.
 #
-# The second-tier-pillar starter set (kernel/arch/aarch64/*.S) does
-# not yet build into a runnable kernel — the C++ side that
-# AArch64UserSyncException / KernelMainAArch64 / AArch64SyscallDispatch
-# resolves to hasn't been written. But the .S files must stay
-# valid AArch64 asm so a future kernel slice picks up clean
-# code rather than rotted syntax. This rule assembles each
-# file with clang's built-in aarch64 backend (no system cross-
-# toolchain needed) and just checks the .o appears non-empty.
-# Drives off `make duetos-aarch64-asm-verify` or as a dependency
-# of `all`.
+# The top-level kernel/arch/aarch64/*.S files are linked into
+# duetos-kernel-aarch64 by the aarch64-* presets. This rule also
+# assembles them from the x86_64 build with clang's built-in aarch64
+# backend (no cross toolchain needed), so a lane that only builds
+# x86_64 still sees an aarch64 asm syntax break. It proves assembly
+# only, not linkage: tools/test/test-aarch64-asm-wired.sh checks that
+# every file here is in the aarch64 kernel source list. Link and boot
+# coverage come from tools/test/qemu-aarch64-smoke.sh (CI job
+# build-aarch64). Build it with
+# `cmake --build build/x86_64-debug --target duetos-aarch64-asm-verify`
+# or as part of `all`.
 # ----------------------------------------------------------------------------
 file(GLOB DUETOS_AARCH64_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/arch/aarch64/*.S")

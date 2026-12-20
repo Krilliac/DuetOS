@@ -21,19 +21,9 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#include <windows.h>
+#include "smoke_common.h"
 
 #define BUF_SIZE 16384
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
 
 static void OutHex(unsigned long v)
 {
@@ -88,22 +78,20 @@ static DWORD __stdcall recv_thread(LPVOID arg)
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[net_loopback] starting\r\n");
+    SmokeOut("[net_loopback] starting\r\n");
 
     WSADATA wsa = {0};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
     {
-        Out("[net_loopback] WSAStartup failed\r\n");
-        Out("[ring3-net-loopback] FAIL wsastartup\r\n");
-        ExitProcess(1);
+        SmokeOut("[net_loopback] WSAStartup failed\r\n");
+        SmokeAbort("ring3-net-loopback", "wsastartup");
     }
 
     SOCKET listener = socket(AF_INET, SOCK_STREAM, 0);
     if (listener == INVALID_SOCKET)
     {
-        Out("[net_loopback] FAIL listener socket\r\n");
-        Out("[ring3-net-loopback] FAIL listener-socket\r\n");
-        ExitProcess(2);
+        SmokeFail("[net_loopback] FAIL listener socket\r\n");
+        SmokeAbort("ring3-net-loopback", "listener-socket");
     }
 
     struct sockaddr_in la = {0};
@@ -112,24 +100,21 @@ void __cdecl mainCRTStartup(void)
     la.sin_addr.s_addr = htonl(0x7F000001u);
     if (bind(listener, (struct sockaddr*)&la, sizeof(la)) != 0)
     {
-        Out("[net_loopback] FAIL bind\r\n");
-        Out("[ring3-net-loopback] FAIL bind\r\n");
-        ExitProcess(3);
+        SmokeFail("[net_loopback] FAIL bind\r\n");
+        SmokeAbort("ring3-net-loopback", "bind");
     }
     if (listen(listener, 1) != 0)
     {
-        Out("[net_loopback] FAIL listen\r\n");
-        Out("[ring3-net-loopback] FAIL listen\r\n");
-        ExitProcess(4);
+        SmokeFail("[net_loopback] FAIL listen\r\n");
+        SmokeAbort("ring3-net-loopback", "listen");
     }
-    Out("[net_loopback] listener bound + listening\r\n");
+    SmokeOut("[net_loopback] listener bound + listening\r\n");
 
     SOCKET connector = socket(AF_INET, SOCK_STREAM, 0);
     if (connector == INVALID_SOCKET)
     {
-        Out("[net_loopback] FAIL connector socket\r\n");
-        Out("[ring3-net-loopback] FAIL connector-socket\r\n");
-        ExitProcess(5);
+        SmokeFail("[net_loopback] FAIL connector socket\r\n");
+        SmokeAbort("ring3-net-loopback", "connector-socket");
     }
     struct sockaddr_in pa = {0};
     pa.sin_family = AF_INET;
@@ -137,22 +122,20 @@ void __cdecl mainCRTStartup(void)
     pa.sin_addr.s_addr = htonl(0x7F000001u);
     if (connect(connector, (struct sockaddr*)&pa, sizeof(pa)) != 0)
     {
-        Out("[net_loopback] FAIL connect\r\n");
-        Out("[ring3-net-loopback] FAIL connect\r\n");
-        ExitProcess(6);
+        SmokeFail("[net_loopback] FAIL connect\r\n");
+        SmokeAbort("ring3-net-loopback", "connect");
     }
-    Out("[net_loopback] connect ok\r\n");
+    SmokeOut("[net_loopback] connect ok\r\n");
 
     struct sockaddr_in pa2 = {0};
     int pa2_len = sizeof(pa2);
     g_accepted = accept(listener, (struct sockaddr*)&pa2, &pa2_len);
     if (g_accepted == INVALID_SOCKET)
     {
-        Out("[net_loopback] FAIL accept\r\n");
-        Out("[ring3-net-loopback] FAIL accept\r\n");
-        ExitProcess(7);
+        SmokeFail("[net_loopback] FAIL accept\r\n");
+        SmokeAbort("ring3-net-loopback", "accept");
     }
-    Out("[net_loopback] accept ok\r\n");
+    SmokeOut("[net_loopback] accept ok\r\n");
 
     /* Compute expected checksum of the byte stream we're about
      * to send, BEFORE actually sending anything. */
@@ -165,9 +148,8 @@ void __cdecl mainCRTStartup(void)
     HANDLE rt = CreateThread(0, 0, recv_thread, 0, 0, &tid);
     if (rt == 0)
     {
-        Out("[net_loopback] FAIL CreateThread\r\n");
-        Out("[ring3-net-loopback] FAIL create-thread\r\n");
-        ExitProcess(8);
+        SmokeFail("[net_loopback] FAIL CreateThread\r\n");
+        SmokeAbort("ring3-net-loopback", "create-thread");
     }
 
     /* Send the payload in 1 KiB chunks. send() may return short
@@ -186,15 +168,14 @@ void __cdecl mainCRTStartup(void)
         int wrote = send(connector, wbuf, chunk, 0);
         if (wrote <= 0)
         {
-            Out("[net_loopback] FAIL send returned 0/error chunk=");
+            SmokeFail("[net_loopback] FAIL send returned 0/error chunk=");
             OutHex((unsigned long)chunk_id);
-            Out("[ring3-net-loopback] FAIL send\r\n");
-            ExitProcess(9);
+            SmokeAbort("ring3-net-loopback", "send");
         }
         sent_total += wrote;
         ++chunk_id;
     }
-    Out("[net_loopback] send complete\r\n");
+    SmokeOut("[net_loopback] send complete\r\n");
 
     /* Wait for the receive worker to drain the connection. */
     WaitForSingleObject(rt, 30000);
@@ -202,14 +183,13 @@ void __cdecl mainCRTStartup(void)
 
     if (!g_recv_done)
     {
-        Out("[net_loopback] FAIL receive timed out\r\n");
-        Out("[ring3-net-loopback] FAIL recv-timeout\r\n");
-        ExitProcess(10);
+        SmokeFail("[net_loopback] FAIL receive timed out\r\n");
+        SmokeAbort("ring3-net-loopback", "recv-timeout");
     }
 
-    Out("[net_loopback] expected = ");
+    SmokeOut("[net_loopback] expected = ");
     OutHex(expected);
-    Out("[net_loopback] observed = ");
+    SmokeOut("[net_loopback] observed = ");
     OutHex(g_observed_checksum);
 
     closesocket(g_accepted);
@@ -219,11 +199,9 @@ void __cdecl mainCRTStartup(void)
 
     if (expected != g_observed_checksum)
     {
-        Out("[net_loopback] FAIL checksum mismatch\r\n");
-        Out("[ring3-net-loopback] FAIL checksum-mismatch\r\n");
-        ExitProcess(11);
+        SmokeFail("[net_loopback] FAIL checksum mismatch\r\n");
+        SmokeAbort("ring3-net-loopback", "checksum-mismatch");
     }
-    Out("[net_loopback] done OK\r\n");
-    Out("[ring3-net-loopback] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[net_loopback] done OK\r\n");
+    SmokeFinish("ring3-net-loopback");
 }

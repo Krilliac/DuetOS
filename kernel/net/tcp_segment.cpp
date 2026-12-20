@@ -17,6 +17,7 @@
 #include "net/ipv6.h"
 #include "net/tcp.h"
 #include "net/tcp_internal.h"
+#include "net/tcp_send_policy.h"
 
 #include "arch/x86_64/cpu.h"
 #include "log/klog.h"
@@ -24,6 +25,7 @@
 #include "mm/kheap.h"
 #include "net/firewall.h"
 #include "sched/sched.h"
+#include "util/wrap_arith.h"
 #include "time/tick.h"
 #include "util/string.h"
 #include "util/compiler.h"
@@ -638,7 +640,8 @@ bool SendSegment(Tcb& t, u8 flags, u32 seq, u32 ack, const u8* payload, u32 payl
     tcp[16] = u8(ck >> 8);
     tcp[17] = u8(ck & 0xFF);
 
-    const bool ok = NetStackTransmit(t.interface_binding, frame, frame_len);
+    const bool ok =
+        NetStackIpv4EgressClaim(ip, u64(ip_total)) || NetStackTransmit(t.interface_binding, frame, frame_len);
     if (ok)
     {
         ++g_stats.segs_tx;
@@ -775,7 +778,7 @@ bool PawsReject(const Tcb& t, u32 seg_tsval, u8 flags, bool has_timestamp)
     if (static_cast<u8>(t.state) < static_cast<u8>(State::Established))
         return false;
     // Mod-2^32 compare: seg_tsval older than ts_recent ⇒ stale duplicate.
-    return static_cast<i32>(seg_tsval - t.ts_recent) < 0;
+    return static_cast<i32>(util::WrapSub32(seg_tsval, t.ts_recent)) < 0;
 }
 
 // Largest payload one data segment may carry. RFC 9293 3.7.1 /
@@ -815,14 +818,14 @@ void DrainSendBuffer(Tcb& t, u32 extra_cwnd)
     if (t.state != State::Established && t.state != State::CloseWait)
         return;
     const u32 seg_cap = SegmentPayloadCap(t);
-    // GAP: no Nagle coalescing (RFC 9293 3.7.4 SHLD-7): a short tail goes out at once even with data in flight, so
-    // every connection behaves as TCP_NODELAY and Tcb::nodelay is never read — revisit once in-kernel TLS/HTTP/DRSH
-    // senders opt in to NODELAY, so default-on Nagle cannot stall them behind the peer's delayed ACK.
-    // GAP: no sender-side silly-window avoidance (RFC 9293 3.8.6.2.1 MUST-38): `take` is clamped to `send_room` with
-    // no minimum, so a peer advertising a window of a few bytes gets one tiny full-header segment per retransmit slot
-    // (bounded by kRtxQueueMax; a throughput / packet-amplification weakness, not memory unsafety) — revisit with
-    // Nagle above, since the MUST-38 "send only if >= min(Eff.snd.MSS, Max(SND.WND)/2) or all data" test needs the
-    // same queued-tail decision.
+    // Max(SND.WND) for the Fs test. Tracked here rather than at every snd_wnd writer: every window update re-enters
+    // DrainSendBuffer before the value can matter.
+    if (t.snd_wnd > t.max_snd_wnd)
+        t.max_snd_wnd = t.snd_wnd;
+    // Nagle (RFC 9293 3.7.4 SHLD-7) + sender SWS avoidance (3.8.6.2.1 MUST-38), see tcp_send_policy.h. In-kernel
+    // TLS / HTTP / DRSH senders opt into NODELAY (SocketSetTcpNodelay) so they never wait on a delayed ACK.
+    const bool push = t.nodelay || t.tx_closed;
+    bool sws_held = false;
     while (t.sndbuf_count > 0 && t.rtx_count < kRtxQueueMax)
     {
         // How many bytes are still allowed by the receiver window
@@ -832,6 +835,13 @@ void DrainSendBuffer(Tcb& t, u32 extra_cwnd)
         if (in_flight >= wnd)
             break;
         const u32 send_room = wnd - in_flight;
+        const SendDecisionInput decision{t.sndbuf_count, send_room, seg_cap,       t.max_snd_wnd,
+                                         in_flight,      push,      t.sws_override};
+        if (!SenderMaySend(decision))
+        {
+            sws_held = true;
+            break;
+        }
         u32 take = t.sndbuf_count;
         if (take > seg_cap)
             take = seg_cap;
@@ -866,6 +876,7 @@ void DrainSendBuffer(Tcb& t, u32 extra_cwnd)
         t.sndbuf_count -= take;
         ++t.rtx_count;
         t.snd_nxt += take;
+        t.sws_override = false; // the override releases one segment; after it the normal test applies again
         if (!SendSegment(t, sb.flags, sb.seq, t.rcv_nxt, sb.data, sb.len))
             KLOG_DEBUG_V("net/tcp", "data segment transmit failed; left to retransmit timer", sb.seq);
         if (t.rtx_deadline == 0)
@@ -887,22 +898,24 @@ void DrainSendBuffer(Tcb& t, u32 extra_cwnd)
     if (kSndBufBytes - t.sndbuf_count >= t.mss_send)
         sched::WaitQueueWakeAll(&t.write_wq);
 
-    // Zero-window persist management (RFC 9293 §3.8.6.1). DrainSendBuffer
-    // runs on every send opportunity AND after each inbound ACK updates
-    // snd_wnd, so it's the natural owner of arm/disarm. If the peer's
-    // window is shut while we still have queued data that the loop above
-    // couldn't send, arm the persist timer so the timer task probes for
-    // a window update — otherwise a lost window-reopening ACK deadlocks
-    // the sender. Any other condition (window open again, or nothing
-    // left to send) disarms it; the next opened-window ACK lands here
-    // and clears the probe so normal transmission resumes.
-    // A FIN still waiting in Established / CloseWait counts as queued data.
+    // Persist / SWS-override timer (RFC 9293 3.8.6.1 and 3.8.6.2.1 (4)). DrainSendBuffer runs on every send
+    // opportunity AND after each inbound ACK updates snd_wnd, so it owns arm/disarm. A shut window with queued data
+    // (or a waiting FIN) needs zero-window probes, otherwise a lost window-reopening ACK deadlocks the sender. A tail
+    // SWS held with nothing in flight gets no ACK to re-enter here, so a lost window update would stall it forever:
+    // the same deadline then acts as the override timeout, bounded to kSwsOverrideMs (TimerTick releases one segment
+    // when it fires with the window open). Anything else disarms it; the next opened-window ACK lands here and
+    // clears the probe so normal transmission resumes. A FIN still waiting in Established / CloseWait counts as
+    // queued data.
     const bool fin_waiting = t.tx_closed && (t.state == State::Established || t.state == State::CloseWait);
-    if (t.snd_wnd == 0 && (t.sndbuf_count > 0 || fin_waiting))
+    const bool zero_window_stall = t.snd_wnd == 0 && (t.sndbuf_count > 0 || fin_waiting);
+    const bool sws_stall = sws_held && t.snd_nxt == t.snd_una;
+    if (zero_window_stall || sws_stall)
     {
         if (t.persist_deadline == 0)
         {
-            t.persist_backoff_ticks = t.rto_ticks;
+            const u32 override_ticks = MsToTicks(kSwsOverrideMs);
+            t.persist_backoff_ticks =
+                (zero_window_stall || t.rto_ticks < override_ticks) ? t.rto_ticks : override_ticks;
             t.persist_deadline = NowTicks() + t.persist_backoff_ticks;
         }
     }
@@ -1373,6 +1386,16 @@ bool DeliverPayload(Tcb& t, u32 seq, const u8* data, u32 len)
     return false;
 }
 
+// Any acceptable segment from the peer proves it is alive: re-arm the keep-alive idle deadline and forget
+// unanswered probes (RFC 1122 4.2.3.6).
+static void NoteKeepAliveActivity(Tcb& t)
+{
+    if (!t.keepalive_on)
+        return;
+    t.keepalive_unanswered = 0;
+    t.keepalive_deadline = NowTicks() + MsToTicks(kKeepAliveIdleMs);
+}
+
 void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len, u8 ip_ecn,
                     bool* out_woke_accept)
 {
@@ -1541,6 +1564,11 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
         SendSegment(t, kFlagAck, t.snd_nxt, t.rcv_nxt, nullptr, 0);
         return;
     }
+
+    // Keep-alive liveness: any segment that passed the acceptability test (including the pure-ACK reply to a
+    // keep-alive probe, which the dup-ACK leg below would otherwise swallow) proves the peer is alive. Before this
+    // test a blind out-of-window segment must not keep a dead peer alive.
+    NoteKeepAliveActivity(t);
 
     // Refresh peer MAC and timestamp state only after acceptability.
     t.peer_mac = peer_mac;

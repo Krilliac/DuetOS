@@ -9,12 +9,14 @@
 #include "fs/tmpfs.h"
 #include "shell/shell_depth.h"
 #include "shell/shell_internal.h"
+#include "shell/shell_tokenize.h"
 
 namespace duetos::core::shell::internal
 {
 
 static_assert(kDispatchChainSlots <= 100, "PipeFileName formats the chain index as two digits");
 static_assert(kPipeFileNameMax <= duetos::fs::kTmpFsNameMax, "pipe file name must fit a tmpfs name");
+static_assert(kPipeFileNameMax >= sizeof("__pipe00__"), "PipeFileName writes 10 chars + NUL");
 
 void PipeFileName(u32 chain_index, char (&out)[kPipeFileNameMax])
 {
@@ -34,18 +36,7 @@ void PipeFileName(u32 chain_index, char (&out)[kPipeFileNameMax])
 
 u32 CountShellTokens(const char* text, u32 len)
 {
-    u32 count = 0;
-    bool in_token = false;
-    for (u32 i = 0; i < len && text[i] != '\0'; ++i)
-    {
-        const bool sep = text[i] == ' ' || text[i] == '\t';
-        if (!sep && !in_token)
-        {
-            ++count;
-        }
-        in_token = !sep;
-    }
-    return count;
+    return ShellCountTokens(text, len);
 }
 
 PipeStageResult RunBuiltinPipeStage(char* left, const char* right, u32 chain_index, ShellRunFn run)
@@ -64,10 +55,19 @@ PipeStageResult RunBuiltinPipeStage(char* left, const char* right, u32 chain_ind
     // path is refused, never run with a cut-off path.
     char name[kPipeFileNameMax];
     PipeFileName(chain_index, name);
+    // The first command ends at the first '|' outside quotes (the same
+    // rule Dispatch splits by): `grep 'a|b'` keeps its pattern whole.
     u32 cut = 0;
-    while (right[cut] != '\0' && right[cut] != '|')
+    if (const i32 bar = ShellFindUnquoted(right, '|'); bar >= 0)
     {
-        ++cut;
+        cut = static_cast<u32>(bar);
+    }
+    else
+    {
+        while (right[cut] != '\0')
+        {
+            ++cut;
+        }
     }
     u32 head = cut;
     while (head > 0 && (right[head - 1] == ' ' || right[head - 1] == '\t'))

@@ -147,7 +147,11 @@ z0..z4/D/k/vCont/vCont? + qfThreadInfo/qsThreadInfo/qC/T`. Trap-frame
 plumbing rolls RIP back on `#BP` and clears TF on `#DB`. SW + HW
 breakpoints route through `kernel/debug/breakpoints`; install errors
 translate `BpError → distinct GDB E1n codes` (E12 = NoHwSlot for the
-5th-watchpoint case).
+5th-watchpoint case). Software breakpoints are single-CPU only: they
+are retired before the first AP starts, so with peers online `Z0`
+arms a hardware execute breakpoint (DR0-3) instead, `z0` for a
+retired one replies `OK`, and `M` refuses writes into kernel `.text`
+(E03).
 
 Three transports: TCP (default), QEMU pty (software null-modem),
 real `/dev/ttyUSB*` (USB-UART cable to iron). The stub has no
@@ -157,7 +161,13 @@ address, so `tools/qemu/run.sh` binds the TCP transport to
 interface takes an explicit `DUETOS_GDB_BIND=<IPv4 literal>`, which
 prints a warning; a non-IPv4 value is refused because it is spliced
 into QEMU's comma-separated chardev spec
-(`tools/test/test-qemu-run-gdb-bind.py` checks the QEMU argv). Async Ctrl-C stop, SMP
+(`tools/test/test-qemu-run-gdb-bind.py` checks the QEMU argv).
+`tools/test/gdb-port-pick.sh` chooses the port: a `DUETOS_GDB_PORT` set
+by the caller is a pin (run.sh exits 2 if it is busy), while the default
+1234 and a harness's `DUETOS_GDB_PORT_HINT` are preferences that fall
+back to a free ephemeral port when busy. The smoke harnesses pre-pick a
+hint before run.sh rebuilds their ISO so concurrent runs do not collide
+(`tools/test/test-gdb-port-pick-contract.py`). Async Ctrl-C stop, SMP
 NMI rendezvous, multi-thread visibility (peers as GDB threads with
 read+write registers via `Hg`+`G`+commit-on-release), and `vCont`
 resume verb all landed.

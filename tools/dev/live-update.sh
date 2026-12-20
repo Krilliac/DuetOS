@@ -462,7 +462,7 @@ fi
 # actually loaded.
 echo "[live-update] hot reload applied — running kernel image is still current"
 if (( HOST_TESTS_N > 0 )); then
-    echo "[live-update]   re-run hosted tests: (cd build/<preset> && ctest --output-on-failure)"
+    echo "[live-update]   re-run hosted tests: ctest --test-dir build/host-tests --output-on-failure"
 fi
 if (( DOCS_N > 0 )); then
     echo "[live-update]   docs refreshed: re-open wiki pages if open in an editor"

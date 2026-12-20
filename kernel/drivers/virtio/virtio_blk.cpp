@@ -130,12 +130,37 @@ constexpr u64 VirtioBlkHardBudgetTicks(bool is_emulator)
     return is_emulator ? kBlkEmulatorHardBudgetTicks : kBlkHardBudgetTicks;
 }
 
-// Boot self-test join budget: one request's hard ceiling plus slack for the
-// remaining rounds, so a lane still inside a slow-but-live request is never
-// declared wedged.
+// Boot self-test request count per lane: kStRounds rounds of one write plus
+// one read (the read-only lanes issue half). The join budget must cover all
+// of them issued back to back.
+inline constexpr u32 kBlkSelfTestRequestsPerLane = 16u;
+
+// Boot self-test join budget (DP-19d): one request may run to the hard
+// ceiling, and each of the lane's remaining requests to the soft budget
+// (16 sequential requests at ~7 s each on an emulator is 112 s, more than the
+// old hard + fixed-slack figure), so a lane still inside slow-but-live
+// requests is never declared wedged.
 constexpr u64 VirtioBlkSelfTestJoinTicks(bool is_emulator)
 {
-    return VirtioBlkHardBudgetTicks(is_emulator) + (is_emulator ? 3000u : 1000u);
+    return VirtioBlkHardBudgetTicks(is_emulator) +
+           (kBlkSelfTestRequestsPerLane - 1u) * VirtioBlkEffectiveBudgetTicks(is_emulator);
+}
+
+// Map a used-ring id to the request slot that owns that descriptor head.
+// Heads are slot * descs_per_slot, so a valid id is a multiple of
+// descs_per_slot below num_slots * descs_per_slot. Returns -1 otherwise.
+constexpr i32 VirtioBlkCompletionSlotIndex(u32 id, u32 descs_per_slot, u32 num_slots)
+{
+    if (descs_per_slot == 0u || id % descs_per_slot != 0u)
+        return -1;
+    const u32 slot = id / descs_per_slot;
+    return slot < num_slots ? static_cast<i32>(slot) : -1;
+}
+
+// A completion may only retire a slot that is in flight and not yet done.
+constexpr bool VirtioBlkCompletionAccept(u8 in_use, u8 done)
+{
+    return in_use != 0u && done == 0u;
 }
 
 enum class VirtioBlkWaitAction : u8
@@ -524,8 +549,9 @@ u32 DrainUsedRingLocked(DeviceState* dev, bool from_irq)
     u32 used_len = 0;
     while (VirtioQueueTryPop(&dev->q, &id, &used_len))
     {
-        const u32 slot = id / kBlkDescsPerSlot;
-        if (slot < kBlkSlots)
+        const i32 slot = VirtioBlkCompletionSlotIndex(id, kBlkDescsPerSlot, dev->num_slots);
+        if (slot >= 0 && static_cast<u32>(slot) < kBlkSlots &&
+            VirtioBlkCompletionAccept(dev->slots[slot].in_use, dev->slots[slot].done))
             __atomic_store_n(&dev->slots[slot].done, 1u, __ATOMIC_RELEASE);
         if (from_irq)
             ++dev->irq_completions;
@@ -735,6 +761,14 @@ bool WaitForSlot(DeviceState* dev, u32 slot, u32 hdr_type)
     {
         const bool done_now = (__atomic_load_n(&dev->slots[slot].done, __ATOMIC_ACQUIRE) != 0);
         bool usable = __atomic_load_n(&dev->up, __ATOMIC_ACQUIRE);
+        // A queue the device faulted (forged used ring, S13) never completes
+        // anything again: fail fast through the quiesce instead of waiting out
+        // the hard budget.
+        if (!done_now && usable && __atomic_load_n(&dev->q.faulted, __ATOMIC_ACQUIRE))
+        {
+            KLOG_WARN("drivers/virtio/blk", "used ring violated the virtqueue contract; failing request");
+            usable = false;
+        }
         if (!done_now && usable && VirtioPciDeviceGone(&dev->layout))
         {
             KLOG_WARN("drivers/virtio/blk", "device vanished during I/O wait; failing fast");
@@ -1553,6 +1587,7 @@ namespace
 
 constexpr u32 kStLanes = 3;
 constexpr u32 kStRounds = 8;
+static_assert(kStRounds * 2u == kBlkSelfTestRequestsPerLane, "join budget must cover every request of a lane");
 constexpr u64 kStLbaBase = 1024;
 constexpr u64 kStLaneStride = 16;
 

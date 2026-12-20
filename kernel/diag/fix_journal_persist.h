@@ -61,11 +61,13 @@ constexpr u32 kFixRotationDepth = 4;
 /// mid-boot.
 bool FixJournalPersistInstall();
 
-/// Rewrite KERNEL.FIX from the current ring snapshot. No-op when
-/// the sink isn't installed or the ring is empty. Safe to call on
-/// the heartbeat tick. Unconditional — used by the self-test, the
-/// `dfix flush` shell command, and the panic path.
-void FixJournalPersistFlush();
+/// Rewrite KERNEL.FIX from the current ring snapshot. Safe to call on
+/// the heartbeat tick. Unconditional (ignores the periodic back-off):
+/// used by the self-test, the `dfix flush` shell command, and the panic
+/// path. Returns true only when KERNEL.FIX was rewritten (an empty ring
+/// writes a header-only file); false when the sink is not installed,
+/// the FAT32 volume is gone, or the write failed.
+bool FixJournalPersistFlush();
 
 /// Heartbeat-cadence wrapper around FixJournalPersistFlush. No-op
 /// until FixJournalPersistEnablePeriodic() has run. During bringup

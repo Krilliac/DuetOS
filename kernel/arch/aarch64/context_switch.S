@@ -1,24 +1,25 @@
 /*
  * kernel/arch/aarch64/context_switch.S
  *
- * AArch64 thread context switch - save the outgoing thread's
- * callee-saved registers + SP + return address into its
- * KernelContext block, load the incoming thread's, then branch
- * back into the kernel scheduler.
+ * AArch64 kernel-thread context switch (the scheduler's switch, called
+ * from hw/sched.cpp): save the outgoing thread's callee-saved GPRs + SP +
+ * return address into its context block, load the incoming thread's, and
+ * return on the incoming thread's stack.
  *
- *   void AArch64ContextSwitch(KernelContext* save,
- *                             KernelContext* load);
+ *   void AArch64ContextSwitch(ThreadContext* save,
+ *                             ThreadContext* load);
  *
- *   AAPCS64: x0 = save, x1 = load. We save only callee-saved
- *   registers (x19-x30 + d8-d15) since the caller's caller-saved
- *   registers are already volatile across this function call.
- *   d8-d15 (VFP/NEON callee-saved) are handled by the FPU-save-
- *   on-use scheme, NOT here - so a kernel-thread switch is GPR
- *   only.
+ *   AAPCS64: x0 = save, x1 = load. Only x19-x30 and SP are saved;
+ *   the caller-saved registers are already dead across this call.
+ *   d8-d15 (AAPCS64 callee-saved FP) are not saved: the kernel is
+ *   built -mgeneral-regs-only and never holds a value in an FP/SIMD
+ *   register. EL0 FP/SIMD state is switched lazily by hw/fpsimd.cpp:
+ *   FpSwitchOut saves Q0-Q31/FPCR/FPSR (hw/fpsimd.S) at switch-out
+ *   and clears CPACR_EL1.FPEN; the thread's next FP access traps
+ *   (EC 0x07) into FpTrapEl0, which restores it.
  *
- * KernelContext layout (matches the C++ struct in
- * kernel/arch/aarch64/cpu.h once that lands; the order here is
- * the source of truth):
+ * Context block layout (ThreadContext in hw/sched.h must use the
+ * same offsets; this file is the source of truth):
  *
  *   [+0x00] x19
  *   [+0x08] x20
@@ -35,16 +36,16 @@
  *   [+0x60] sp
  *   [+0x68] (reserved - alignment)
  *
- * 112 bytes total, 16-byte aligned. Adding TPIDR_EL0 / VFP
- * state pointers etc. is a later slice.
+ * 112 bytes total, 16-byte aligned.
  *
- * GAP:
- *   - VFP/NEON state (d8-d15 are AAPCS64 callee-saved) - needs
- *     a save-on-use track separate from this fast path so
- *     non-FPU threads pay nothing.
- *   - TPIDR_EL0 / TPIDR_EL1 swap for TLS - when threads get
- *     thread-local storage.
- *   - SVE/SME state - Cortex-A510+ feature, deferred.
+ * TPIDR_EL1 holds this CPU's CpuLocal pointer (hw/percpu.h), which is
+ * per-CPU, not per-thread state, so it is deliberately not swapped.
+ *
+ * GAP: TPIDR_EL0 (EL0 thread pointer / TLS) is not saved or restored
+ *   per thread - revisit with Roadmap "aarch64: per-thread TPIDR_EL0
+ *   (EL0 TLS)".
+ * GAP: SVE/SME register state is not handled - revisit when EL0 may
+ *   use SVE/SME on FEAT_SVE/FEAT_SME cores (lazy FP covers V0-V31 only).
  */
 
     .section .text, "ax", %progbits

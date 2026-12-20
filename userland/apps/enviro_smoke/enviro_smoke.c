@@ -7,28 +7,18 @@
  *   GetUserNameExW (skipped — secur32)
  *   GetTickCount64Ptr — skipped
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[enviro_smoke] starting\r\n");
+    SmokeOut("[enviro_smoke] starting\r\n");
 
     /* GetCurrentDirectoryA. */
     {
         char buf[260] = {0};
         DWORD n = GetCurrentDirectoryA(260, buf);
-        Out("[enviro_smoke] GetCurrentDirectoryA = ");
-        Out(n > 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[enviro_smoke] GetCurrentDirectoryA = ");
+        SmokeExpect(n > 0, "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetComputerNameExW. */
@@ -36,11 +26,10 @@ void __cdecl mainCRTStartup(void)
         WCHAR buf[64] = {0};
         DWORD sz = 64;
         BOOL ok = GetComputerNameExW(ComputerNameDnsHostname, buf, &sz);
-        Out("[enviro_smoke] GetComputerNameExW   = ");
-        Out(ok && sz > 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[enviro_smoke] GetComputerNameExW   = ");
+        SmokeExpect(ok && sz > 0, "PASS\r\n", "FAIL\r\n");
     }
 
-    Out("[enviro_smoke] done\r\n");
-    Out("[ring3-enviro-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[enviro_smoke] done\r\n");
+    SmokeFinish("ring3-enviro-smoke");
 }

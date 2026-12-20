@@ -211,6 +211,25 @@ i64 SysJobAssign(u64 job_handle, u64 process_handle)
     }
     if (target == nullptr)
         return -1;
+    // A job owner can terminate and limit its members, so assigning a foreign
+    // process is a privileged effect on it.
+    if (!core::ProcessMayDebug(caller, target))
+    {
+        core::ProcessRelease(target);
+        return -1;
+    }
+
+    // Foreign-process assignment re-checks kCapDebug live, the same gate
+    // SYS_PROCESS_TERMINATE applies: a handle opened after the cap is
+    // revoked cannot be assigned. GAP: membership acquired while the cap was
+    // held survives revocation; SysJobTerminate / SchedTerminateJob do not
+    // re-check kCapDebug for foreign members (see Roadmap).
+    if (target != caller && !core::ProcessHasCap(caller, core::kCapDebug))
+    {
+        core::RecordSandboxDenial(core::kCapDebug);
+        core::ProcessRelease(target);
+        return -1;
+    }
 
     core::JobKey key{};
     core::JobAssignResult result = core::JobAssignResult::InvalidJob;
@@ -245,6 +264,7 @@ i64 SysJobIsProcessIn(u64 job_handle, u64 process_handle, u64 user_out)
     }
     else
     {
+        // debug-access: not-required (membership query only; opening the handle already required the rule)
         target = core::ProcessLookupWin32ProcessHandleRetained(caller, process_handle);
     }
     if (target == nullptr)

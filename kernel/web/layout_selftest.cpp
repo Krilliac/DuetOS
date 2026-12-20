@@ -570,6 +570,14 @@ void LayoutSelfTest()
         }
     }
 
+    // No check 39 (a chain nested past kWebMaxWalkDepth renders as flattened
+    // text, not dropped): that case stays host-only in
+    // tests/host/test_web_layout_deep.cpp. It needs 512+ levels of LayoutBlock /
+    // StyleSubtree recursion; the host test already has to run it on a
+    // large-stack thread because the frames overflow the main thread's stack
+    // under ASan, and that depth has never been measured on the boot-context
+    // stack, so running it here could fault the boot self-test pass.
+
     arch::SerialWrite("[layout-selftest] PASS (block+inline+flexbox+grid+table display list: bg-rect, bold heading, "
                       "wrap, stacked-y, display:none, center-align, anon-block-wrap, block-in-inline, "
                       "margin-collapse, parent-child-collapse, node-ref, flexbox, wave12)\n");

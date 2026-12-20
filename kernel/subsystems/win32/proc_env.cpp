@@ -1,6 +1,7 @@
 #include "subsystems/win32/proc_env.h"
 
 #include "time/tick.h"
+#include "time/timekeeper.h"
 
 namespace duetos::win32
 {
@@ -245,8 +246,13 @@ void Win32KuserSharedDataPopulate(u8* kusd_page)
         return;
     u8* const page = kusd_page;
 
-    // Uptime in ms from the scheduler tick (100 Hz -> *10 ms/tick).
-    const u64 uptime_ms = duetos::time::TicksToNs(duetos::time::TickCount()) / 1'000'000ULL;
+    // Uptime in ms on the Windows tick-count axis: the scheduler tick
+    // (100 Hz -> 10 ms/tick) plus the S3 sleep total, because Windows tick
+    // count and interrupt time include time asleep. Saturating.
+    const u64 tick_ns = duetos::time::TicksToNs(duetos::time::TickCount());
+    const u64 sleep_ns = duetos::time::BoottimeOffsetNs();
+    const u64 uptime_ns = sleep_ns > ~u64{0} - tick_ns ? ~u64{0} : tick_ns + sleep_ns;
+    const u64 uptime_ms = uptime_ns / 1'000'000ULL;
 
     // TickCountMultiplier: the fixed Windows constant used by the
     // GetTickCount fast path (TickCountQuad * Multiplier >> 24 == ms).

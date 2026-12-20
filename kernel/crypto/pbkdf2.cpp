@@ -2,10 +2,10 @@
 
 #include "core/panic.h"
 #include "crypto/hmac.h"
+#include "crypto/hmac_parts.h"
 #include "crypto/sha1.h"
 #include "crypto/sha256.h"
 #include "crypto/wipe.h"
-#include "log/klog.h"
 #include "sched/sched.h"
 
 namespace duetos::crypto
@@ -32,46 +32,34 @@ u32 StringLen(const char* s)
 
 } // namespace
 
-void Pbkdf2HmacSha1(const u8* password, u32 password_len, const u8* salt, u32 salt_len, u32 iterations, u8* out,
+bool Pbkdf2HmacSha1(const u8* password, u32 password_len, const u8* salt, u32 salt_len, u32 iterations, u8* out,
                     u32 out_len)
 {
     if (out == nullptr || out_len == 0 || iterations == 0)
-        return;
+        return false;
     if ((password == nullptr && password_len > 0) || (salt == nullptr && salt_len > 0))
-        return;
-    // Salts longer than 252 bytes aren't a real-world concern here;
-    // bail safely once before entering the block loop.
-    if (salt_len > 252)
-    {
-        KLOG_ONCE_WARN_V("crypto/pbkdf2", "salt_len exceeds 252 — derivation aborted (len)", salt_len);
-        return;
-    }
+        return false;
 
     // PBKDF2 produces ceil(out_len/20) blocks of 20 bytes without u32
     // addition overflow on large out_len. Each block T_i = U_1 ^ ... ^ U_c.
     const u32 block_size = kSha1DigestBytes;
     const u32 num_blocks = ((out_len - 1u) / block_size) + 1u;
 
-    u8 work[256]; // bounded — WPA2 salts are SSIDs, <= 32 bytes.
     u8 u[kSha1DigestBytes];
     u8 t[kSha1DigestBytes];
     u8 u_next[kSha1DigestBytes];
-    ScopeWipe wipe_work{work, sizeof(work)};
     ScopeWipe wipe_u{u, sizeof(u)};
     ScopeWipe wipe_t{t, sizeof(t)};
     ScopeWipe wipe_unext{u_next, sizeof(u_next)};
 
     for (u32 block = 1; block <= num_blocks; ++block)
     {
-        // Build salt || INT(block).
-        for (u32 i = 0; i < salt_len; ++i)
-            work[i] = salt[i];
-        work[salt_len] = static_cast<u8>((block >> 24) & 0xFFu);
-        work[salt_len + 1] = static_cast<u8>((block >> 16) & 0xFFu);
-        work[salt_len + 2] = static_cast<u8>((block >> 8) & 0xFFu);
-        work[salt_len + 3] = static_cast<u8>(block & 0xFFu);
-
-        HmacSha1(password, password_len, work, salt_len + 4, u);
+        // U_1 = HMAC(P, salt || INT(block)), streamed so the salt has no
+        // length limit.
+        const u8 block_be[4] = {static_cast<u8>((block >> 24) & 0xFFu), static_cast<u8>((block >> 16) & 0xFFu),
+                                static_cast<u8>((block >> 8) & 0xFFu), static_cast<u8>(block & 0xFFu)};
+        const HmacPart u1_parts[2] = {{salt, salt_len}, {block_be, 4u}};
+        HmacSha1Parts(password, password_len, u1_parts, 2u, u);
         for (u32 i = 0; i < block_size; ++i)
             t[i] = u[i];
 
@@ -97,40 +85,35 @@ void Pbkdf2HmacSha1(const u8* password, u32 password_len, const u8* salt, u32 sa
         for (u32 i = 0; i < to_copy; ++i)
             out[base + i] = t[i];
     }
+    return true;
 }
 
-void Pbkdf2HmacSha256(const u8* password, u32 password_len, const u8* salt, u32 salt_len, u32 iterations, u8* out,
+bool Pbkdf2HmacSha256(const u8* password, u32 password_len, const u8* salt, u32 salt_len, u32 iterations, u8* out,
                       u32 out_len)
 {
     if (out == nullptr || out_len == 0 || iterations == 0)
-        return;
+        return false;
     if ((password == nullptr && password_len > 0) || (salt == nullptr && salt_len > 0))
-        return;
-    if (salt_len > 252)
-        return;
+        return false;
 
     const u32 block_size = kSha256DigestBytes;
     const u32 num_blocks = ((out_len - 1u) / block_size) + 1u;
 
-    u8 work[256];
     u8 u[kSha256DigestBytes];
     u8 t[kSha256DigestBytes];
     u8 u_next[kSha256DigestBytes];
-    ScopeWipe wipe_work{work, sizeof(work)};
     ScopeWipe wipe_u{u, sizeof(u)};
     ScopeWipe wipe_t{t, sizeof(t)};
     ScopeWipe wipe_unext{u_next, sizeof(u_next)};
 
     for (u32 block = 1; block <= num_blocks; ++block)
     {
-        for (u32 i = 0; i < salt_len; ++i)
-            work[i] = salt[i];
-        work[salt_len] = static_cast<u8>((block >> 24) & 0xFFu);
-        work[salt_len + 1] = static_cast<u8>((block >> 16) & 0xFFu);
-        work[salt_len + 2] = static_cast<u8>((block >> 8) & 0xFFu);
-        work[salt_len + 3] = static_cast<u8>(block & 0xFFu);
-
-        HmacSha256(password, password_len, work, salt_len + 4, u);
+        // U_1 = HMAC(P, salt || INT(block)), streamed so the salt has no
+        // length limit.
+        const u8 block_be[4] = {static_cast<u8>((block >> 24) & 0xFFu), static_cast<u8>((block >> 16) & 0xFFu),
+                                static_cast<u8>((block >> 8) & 0xFFu), static_cast<u8>(block & 0xFFu)};
+        const HmacPart u1_parts[2] = {{salt, salt_len}, {block_be, 4u}};
+        HmacSha256Parts(password, password_len, u1_parts, 2u, u);
         for (u32 i = 0; i < block_size; ++i)
             t[i] = u[i];
 
@@ -149,12 +132,13 @@ void Pbkdf2HmacSha256(const u8* password, u32 password_len, const u8* salt, u32 
         for (u32 i = 0; i < to_copy; ++i)
             out[base + i] = t[i];
     }
+    return true;
 }
 
 void WpaPmkDerive(const char* passphrase, const char* ssid, u32 ssid_len, u8 out[kPmkBytes])
 {
-    Pbkdf2HmacSha1(reinterpret_cast<const u8*>(passphrase), StringLen(passphrase), reinterpret_cast<const u8*>(ssid),
-                   ssid_len, kPbkdf2WpaIterations, out, kPmkBytes);
+    (void)Pbkdf2HmacSha1(reinterpret_cast<const u8*>(passphrase), StringLen(passphrase),
+                         reinterpret_cast<const u8*>(ssid), ssid_len, kPbkdf2WpaIterations, out, kPmkBytes);
 }
 
 void Pbkdf2SelfTest()

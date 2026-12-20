@@ -28,7 +28,7 @@ which extends ~207 commits further (to 2026-08-05 as of this writing). Read them
 |-----|-------|-------|
 | Bring-up | 2026-04-19 → 2026-06-17 | ~3,300 commits; kernel, drivers, Win32 subsystem from zero |
 | Dormancy | 2026-06-17 → 2026-07-26 | Zero commits for ~5.5 weeks |
-| Host-app compat | 2026-07-26 → 2026-07-30 | Off-the-shelf Windows .exe compatibility push (see `HANDOFF.md`) |
+| Host-app compat | 2026-07-26 → 2026-07-30 | Off-the-shelf Windows .exe compatibility push (see `docs/handoff-host-app-compat-2026-07-28.md`) |
 | Parallel fleet | 2026-07-31 → 2026-08-01 | 654 commits in 2 days; many concurrent sessions via claim/release |
 | (origin/main only) | 2026-08-02 → 2026-08-05 | Landing branch merges + the 2026-08-03 SMP-fallout fix wave |
 
@@ -162,7 +162,7 @@ matching completion. A claim commit is NOT evidence the work landed; check for t
   inserted 4 pad bytes, shifting `cFileName` from offset 44 to 48. Real `cmd.exe` read at the
   `<windows.h>` offsets and faulted on a malformed name. Fix: FILETIME is two DWORDs (4-byte aligned);
   `_Static_assert`s now pin sizeof and offsets.
-- **Related standing rules** (documented in `HANDOFF.md`, 2026-07-28, "Three ABI rules, now documented not
+- **Related standing rules** (documented in `docs/handoff-host-app-compat-2026-07-28.md`, 2026-07-28, "Three ABI rules, now documented not
   folklore"): (1) **i386 lock structs are HALF the x86_64 size** — SRWLOCK 4 vs 8, CRITICAL_SECTION 24 vs
   40; HANDOFF calls it the **third instance of this class** after the 28-byte MSG and WNDCLASSEX's field
   shift. (2) A syscall returning 64 bits in `rax` is unusable from PE32 — only `eax` survives the
@@ -197,13 +197,13 @@ matching completion. A claim commit is NOT evidence the work landed; check for t
 - **Status/Lesson**: fixed. A comment proving ordering against ONE consumer is not proof against all
   consumers in the window. Enumerate every `Current()`-reaching call between the two points.
 
-### Design-Decisions NUL corruption — a guard that silently no-ops (2026-07-28, `HANDOFF.md`)
+### Design-Decisions NUL corruption — a guard that silently no-ops (2026-07-28, `docs/handoff-host-app-compat-2026-07-28.md`)
 
 - **Symptom**: the wiki stale-reference check stopped finding anything, silently.
 - **Root cause**: `wiki/reference/Design-Decisions.md` held **3,136 NUL bytes** from a concurrent append in
   an earlier session. `grep` classified the file as binary; the check had been emitting
   `references missing path 'Binary file ... matches'` instead of working.
-- **Evidence**: `HANDOFF.md` ("Plus:" paragraph after the numbered bug list). No content was lost; once
+- **Evidence**: `docs/handoff-host-app-compat-2026-07-28.md` ("Plus:" paragraph after the numbered bug list). No content was lost; once
   fixed, the check immediately found a real stale path.
 - **Status/Lesson**: fixed. Two morals: concurrent appends to a shared wiki file can corrupt it (fleet-era
   hazard), and **a guard whose failure mode is silence is not a guard** — check that checkers still emit

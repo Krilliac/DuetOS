@@ -30,15 +30,21 @@ constinit sync::SpinLock g_cmos_lock{};
 constexpr u8 kRegSeconds = 0x00;
 constexpr u8 kRegMinutes = 0x02;
 constexpr u8 kRegHours = 0x04;
+constexpr u8 kRegSecondsAlarm = 0x01;
+constexpr u8 kRegMinutesAlarm = 0x03;
+constexpr u8 kRegHoursAlarm = 0x05;
 constexpr u8 kRegDay = 0x07;
 constexpr u8 kRegMonth = 0x08;
 constexpr u8 kRegYear = 0x09;
 constexpr u8 kRegStatusA = 0x0A;
 constexpr u8 kRegStatusB = 0x0B;
+constexpr u8 kRegStatusC = 0x0C;
 
 constexpr u8 kStatusAUpdateInProgress = 0x80;
 constexpr u8 kStatusBBinaryMode = 0x04;
 constexpr u8 kStatusB24HourMode = 0x02;
+constexpr u8 kStatusBAlarmIrq = 0x20;  // AIE: alarm interrupt enable
+constexpr u8 kStatusCAlarmFlag = 0x20; // AF: alarm fired (cleared by reading Status-C)
 
 // Caller holds g_cmos_lock.
 u8 ReadRawLocked(u8 reg)
@@ -186,6 +192,43 @@ u8 BinaryToBcd(u8 v)
 }
 } // namespace
 
+u8 RtcEncodeField(u8 v, u8 status_b)
+{
+    return (status_b & kStatusBBinaryMode) != 0 ? v : BinaryToBcd(v);
+}
+
+u8 RtcEncodeHour(u8 hour24, u8 status_b)
+{
+    // 12-hour mode: 0 -> 12 AM (no PM bit), 1..11 stay, 12 -> 12 PM (PM bit),
+    // 13..23 -> (h - 12) PM. The PM bit is set after the BCD conversion.
+    u8 h_out = hour24;
+    bool pm = false;
+    const bool hour_24 = (status_b & kStatusB24HourMode) != 0;
+    if (!hour_24)
+    {
+        if (hour24 == 0)
+        {
+            h_out = 12;
+        }
+        else if (hour24 == 12)
+        {
+            h_out = 12;
+            pm = true;
+        }
+        else if (hour24 > 12)
+        {
+            h_out = static_cast<u8>(hour24 - 12);
+            pm = true;
+        }
+    }
+    h_out = RtcEncodeField(h_out, status_b);
+    if (!hour_24 && pm)
+    {
+        h_out |= 0x80;
+    }
+    return h_out;
+}
+
 bool RtcWrite(const RtcTime* in)
 {
     if (in == nullptr)
@@ -212,51 +255,14 @@ bool RtcWrite(const RtcTime* in)
     // verbatim and leave the clock frozen.
     sync::SpinLockGuard guard(g_cmos_lock);
     const u8 status_b = ReadRawLocked(kRegStatusB);
-    const bool binary_mode = (status_b & kStatusBBinaryMode) != 0;
-    const bool hour_24 = (status_b & kStatusB24HourMode) != 0;
 
-    // Build hour value in the chip's expected format. 12-hour
-    // mode: 12 → 12 AM (no PM bit); 0 → 12 AM; 1..11 stay; 12
-    // → 12 PM (set PM bit); 13..23 → (h-12) PM.
-    u8 h_out = in->hour;
-    bool pm = false;
-    if (!hour_24)
-    {
-        if (in->hour == 0)
-        {
-            h_out = 12;
-            pm = false;
-        }
-        else if (in->hour == 12)
-        {
-            h_out = 12;
-            pm = true;
-        }
-        else if (in->hour > 12)
-        {
-            h_out = static_cast<u8>(in->hour - 12);
-            pm = true;
-        }
-    }
-
-    u8 sec = in->second;
-    u8 min = in->minute;
-    u8 day = in->day;
-    u8 mon = in->month;
-    u8 yr = static_cast<u8>(in->year - 2000);
-    if (!binary_mode)
-    {
-        sec = BinaryToBcd(sec);
-        min = BinaryToBcd(min);
-        h_out = BinaryToBcd(h_out);
-        day = BinaryToBcd(day);
-        mon = BinaryToBcd(mon);
-        yr = BinaryToBcd(yr);
-    }
-    if (!hour_24 && pm)
-    {
-        h_out |= 0x80;
-    }
+    // Hour value in the chip's expected format (12-hour mode, PM bit, BCD).
+    const u8 h_out = RtcEncodeHour(in->hour, status_b);
+    const u8 sec = RtcEncodeField(in->second, status_b);
+    const u8 min = RtcEncodeField(in->minute, status_b);
+    const u8 day = RtcEncodeField(in->day, status_b);
+    const u8 mon = RtcEncodeField(in->month, status_b);
+    const u8 yr = RtcEncodeField(static_cast<u8>(in->year - 2000), status_b);
 
     // Freeze updates: set Status-B bit 7 (SET). Clear it after.
     constexpr u8 kStatusBSet = 0x80;
@@ -269,6 +275,46 @@ bool RtcWrite(const RtcTime* in)
     WriteRawLocked(kRegYear, yr);
     WriteRawLocked(kRegStatusB, status_b);
     return true;
+}
+
+bool RtcAlarmArmAfterSeconds(u32 seconds)
+{
+    // GAP: alarm limited to <24 h (no day-of-month alarm register via FADT DAY_ALRM) -- revisit when a wake schedule needs longer.
+    if (seconds == 0 || seconds >= 86400u)
+    {
+        return false;
+    }
+    RtcTime now = {};
+    RtcRead(&now);
+    const u32 day_secs = static_cast<u32>(now.hour) * 3600u + static_cast<u32>(now.minute) * 60u + now.second;
+    const u32 target = (day_secs + seconds) % 86400u;
+    const u8 hour = static_cast<u8>(target / 3600u);
+    const u8 minute = static_cast<u8>((target % 3600u) / 60u);
+    const u8 second = static_cast<u8>(target % 60u);
+
+    sync::SpinLockGuard guard(g_cmos_lock);
+    const u8 status_b = ReadRawLocked(kRegStatusB);
+    WriteRawLocked(kRegSecondsAlarm, RtcEncodeField(second, status_b));
+    WriteRawLocked(kRegMinutesAlarm, RtcEncodeField(minute, status_b));
+    WriteRawLocked(kRegHoursAlarm, RtcEncodeHour(hour, status_b));
+    (void)ReadRawLocked(kRegStatusC); // drop a stale AF so only the new alarm reports
+    WriteRawLocked(kRegStatusB, static_cast<u8>(status_b | kStatusBAlarmIrq));
+    return true;
+}
+
+void RtcAlarmDisarm()
+{
+    sync::SpinLockGuard guard(g_cmos_lock);
+    const u8 status_b = ReadRawLocked(kRegStatusB);
+    WriteRawLocked(kRegStatusB, static_cast<u8>(status_b & ~kStatusBAlarmIrq));
+}
+
+bool RtcAlarmTakeFired()
+{
+    sync::SpinLockGuard guard(g_cmos_lock);
+    // Reading Status-C clears every flag in it (AF, and also UF / PF: nothing
+    // else in the kernel uses RTC interrupts).
+    return (ReadRawLocked(kRegStatusC) & kStatusCAlarmFlag) != 0;
 }
 
 u8 CmosReadByte(u8 index)

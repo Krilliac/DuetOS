@@ -59,6 +59,7 @@
 #include "crypto_host_shims.h"
 #include "proc/cgroup.h"
 #include "proc/cgroup_fs.h"
+#include "proc/debug_access_policy.h"
 #include "proc/process.h"
 #include "sched/sched.h"
 #include "sched/sched_b2_policy.h"
@@ -212,6 +213,25 @@ u64 RecordSandboxDenial(Cap cap)
     ++g_env.denied_count;
     g_env.last_denied_cap = cap;
     return g_env.denied_count;
+}
+
+// The production subset rule (proc/debug_access_policy.h) over the fixture's
+// caps; effective == ceiling here.
+bool ProcessMayDebug(const Process* caller, const Process* target)
+{
+    if (caller == nullptr || target == nullptr)
+    {
+        return false;
+    }
+    if (caller == target)
+    {
+        return true;
+    }
+    const auto c = g_env.proc_caps.find(caller);
+    const auto t = g_env.proc_caps.find(target);
+    const u64 caller_bits = c == g_env.proc_caps.end() ? 0ULL : c->second.bits;
+    const u64 target_bits = t == g_env.proc_caps.end() ? 0ULL : t->second.bits;
+    return DebugAccessAllowed(caller_bits, caller_bits, target_bits, target_bits, 1ULL << static_cast<u32>(kCapDebug));
 }
 
 bool LinuxFdPrepare(LinuxFdPrepared* prepared, const Process::LinuxFd& payload, ipc::KObject* owned_kfile,

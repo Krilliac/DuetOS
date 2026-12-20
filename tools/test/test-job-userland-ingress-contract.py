@@ -170,7 +170,7 @@ class JobUserlandIngressContract(unittest.TestCase):
         self.assertIn("stale Job double-close accepted", self.smoke)
         self.assertIn("stale Job termination accepted", self.smoke)
         self.assertIn("slot-only legacy Job handle accepted", self.smoke)
-        self.assertIn("[ring3-jobobj-smoke] PASS", self.smoke)
+        self.assertIn('SmokeFinish("ring3-jobobj-smoke")', self.smoke)
 
 
 if __name__ == "__main__":

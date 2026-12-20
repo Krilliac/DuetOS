@@ -8,6 +8,7 @@
 #include "time/timekeeper.h"
 #include "web/js/builtins.h"
 #include "web/js/object.h"
+#include "web/priv_fs_limits.h"
 #include "web/priv_fs_write.h"
 
 namespace duetos::web::priv
@@ -81,12 +82,6 @@ const char* CapName(sp::Cap c)
     }
     return "?";
 }
-
-// Largest single privileged read/write we marshal through the JS binding. The
-// broker independently rejects > kMaxPrivWriteBytes; this is the binding-local
-// bounce buffer ceiling (well under that) so a page can't ask us to heap-alloc
-// 16 MiB per call. 64 KiB covers config/state files a privileged page edits.
-constexpr duetos::u32 k_MaxFsBounceBytes = 64u * 1024u;
 
 // Two-digit zero-padded append helper for the ISO-8601 stamp.
 duetos::u32 Put2(char* out, duetos::u32 pos, duetos::u32 v)
@@ -171,17 +166,29 @@ JsValue ExecFsRead(Interp& I, const char* canon)
     fat::DirEntry e;
     if (!fat::Fat32LookupPath(v, canon, &e) || (e.attributes & 0x10) != 0)
         return MakeResult(I, false, "ENOENT: not found");
-    const duetos::u32 want = (e.size_bytes < k_MaxFsBounceBytes) ? e.size_bytes : k_MaxFsBounceBytes;
+    // A file larger than the bounce buffer is refused, never returned as a
+    // prefix the page would take for the whole file (US4).
+    if (!FsReadFits(e.size_bytes))
+        return MakeResult(I, false, "E2BIG: file larger than the privileged read limit");
+    const duetos::u32 want = e.size_bytes;
     if (want == 0)
         return MakeReadResult(I, "", 0);
-    char* buf = static_cast<char*>(mm::KMalloc(want));
+    // Read one byte past the snapshot size: Fat32ReadFile reads the LIVE size,
+    // so a file that grew since the lookup shows up as n > want and is refused
+    // instead of being returned as a truncated prefix.
+    char* buf = static_cast<char*>(mm::KMalloc(u64(want) + 1u));
     if (buf == nullptr)
         return MakeResult(I, false, "EIO: no memory");
-    const duetos::i64 n = fat::Fat32ReadFile(v, &e, buf, want);
+    const duetos::i64 n = fat::Fat32ReadFile(v, &e, buf, u64(want) + 1u);
     if (n < 0)
     {
         mm::KFree(buf);
         return MakeResult(I, false, "EIO: read failed");
+    }
+    if (static_cast<duetos::u64>(n) > want)
+    {
+        mm::KFree(buf);
+        return MakeResult(I, false, "E2BIG: file changed during read");
     }
     const JsValue out = MakeReadResult(I, buf, static_cast<duetos::u32>(n));
     mm::KFree(buf);
@@ -201,17 +208,23 @@ JsValue FsValidate(Interp& I, sp::Cap cap, const JsValue* args, duetos::u32 argc
     // bounce buffer caps what the binding will heap-carry per call.
     char* data = nullptr;
     duetos::u32 byteLen = 0;
+    bool payloadTooBig = false;
     if (cap == sp::Cap::FsWrite && argc > 1)
     {
-        data = static_cast<char*>(mm::KMalloc(k_MaxFsBounceBytes));
+        data = static_cast<char*>(mm::KMalloc(kFsWriteCaptureCap));
         if (data == nullptr)
             return MakeResult(I, false, "EIO: no memory");
-        byteLen = ValueToChars(args[1], data, k_MaxFsBounceBytes);
+        // The REAL length is measured here, before the broker sees it: a
+        // payload over the bounce size is denied below, never stored as a
+        // prefix (US4).
+        payloadTooBig = !CaptureFsWritePayload(args[1], data, &byteLen);
     }
 
     char canon[512];
     const sp::PrivRequest req{cap, (argc > 0) ? path : nullptr, byteLen};
-    const sp::Verdict v = sp::ValidateRequest(*b->tab, b->roots, req, canon, sizeof(canon));
+    sp::Verdict v = sp::ValidateRequest(*b->tab, b->roots, req, canon, sizeof(canon));
+    if (v.ok && payloadTooBig)
+        v = sp::Verdict{false, "E2BIG: payload larger than the privileged write limit"};
 
     // Build a bounded args summary (path only — never payload) and audit, with
     // a real ISO-8601 timestamp. `iso` outlives the synchronous AuditAppend.

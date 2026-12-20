@@ -10,6 +10,7 @@
 #include "security/canary.h"
 #include "sync/spinlock.h"
 #include "util/string.h"
+#include "util/wrap_arith.h"
 
 namespace duetos::security
 {
@@ -153,7 +154,7 @@ class AttackSimRunClaim
     }
     if (precheck != nullptr && !precheck())
     {
-        arch::SerialWrite("[attacksim]   SKIPPED — precheck refused (feature not on this CPU)\n");
+        arch::SerialWrite("[attacksim]   SKIPPED — precheck refused (feature or target not present)\n");
         return AttackOutcome::Skipped;
     }
     // Pin to BSP (CPU 0) across the attack+scan+restore window. The
@@ -479,12 +480,53 @@ void RestoreKernelTextPatch()
 
 // Remembered state for the bootkit attack's two-phase
 // modify / restore. `g_boot_dev` is the handle whose LBA 0 got
-// the bad byte; `g_boot_saved_byte` is what was there before.
+// the bad byte (pinned to `g_boot_dev_gen`); `g_boot_saved_byte`
+// is what was there before.
 constinit u32 g_boot_dev = 0xFFFFFFFFu;
+constinit u32 g_boot_dev_gen = 0;
 constinit u8 g_boot_saved_byte = 0;
+
+// Handles CheckBootSectors can baseline (kMaxBlockDevicesForHealth in
+// runtime_checker.cpp) and that this scenario can attack safely: the read
+// fills one native sector into g_attack_scratch, so the sector size must
+// equal the scratch size (a 4Kn disk would overflow it; skip it instead).
+constexpr u32 kBootTargetMaxHandles = 32;
+
+bool IsBootSectorTarget(u32 i)
+{
+    if (i >= kBootTargetMaxHandles)
+        return false;
+    if (!drivers::storage::BlockDeviceIsAlive(i))
+        return false;
+    if (drivers::storage::BlockDeviceIsPartition(i) || drivers::storage::BlockDeviceIsRamBacked(i))
+        return false;
+    return drivers::storage::BlockDeviceSectorSize(i) == sizeof(g_attack_scratch);
+}
+
+// A real boot-sector target exists: a whole-disk (not partition-view), not
+// RAM-backed handle with a 512-byte sector whose LBA 0 reads. With none the
+// scenario is not applicable (a RAM-only boot, for instance) and is reported
+// as skipped instead of failed.
+bool PrecheckBootSector()
+{
+    const u32 n = drivers::storage::BlockDeviceCount();
+    for (u32 i = 0; i < n; ++i)
+    {
+        if (!IsBootSectorTarget(i))
+            continue;
+        if (drivers::storage::BlockDeviceRead(i, 0, 1, g_attack_scratch) == 0)
+            return true;
+    }
+    return false;
+}
 
 void AttackBootSector()
 {
+    // Ensure any freshly reattached whole-disk slot is baselined BEFORE we
+    // corrupt its LBA 0; otherwise RuntimeCheckerScan would capture our
+    // mutated byte as the baseline (FailNoDetect) and alert after restore.
+    core::RuntimeCheckerCaptureMissingDiskBaselines();
+
     // Simulate a bootkit writing its shim to LBA 0 on a whole-disk
     // handle (skipping partition views, matching CheckBootSectors in
     // runtime_checker.cpp). If a prior run already escalated the
@@ -494,10 +536,19 @@ void AttackBootSector()
     const u32 n = drivers::storage::BlockDeviceCount();
     for (u32 i = 0; i < n; ++i)
     {
-        if (drivers::storage::BlockDeviceIsPartition(i))
+        // RAM-backed disks are volatile and carry no boot-sector baseline
+        // (CheckBootSectors skips them); writing one would never be
+        // detected and could corrupt a live self-test disk.
+        if (!IsBootSectorTarget(i))
+            continue;
+        const u32 gen = drivers::storage::BlockDeviceGeneration(i);
+        if (gen == 0u)
             continue;
         const i32 rc_read = drivers::storage::BlockDeviceRead(i, 0, 1, g_attack_scratch);
         if (rc_read != 0)
+            continue;
+        if (!drivers::storage::BlockDeviceIsAlive(i) || drivers::storage::BlockDeviceGeneration(i) != gen ||
+            drivers::storage::BlockDeviceSectorSize(i) != sizeof(g_attack_scratch))
             continue;
         g_boot_saved_byte = g_attack_scratch[0];
         g_attack_scratch[0] = u8(~g_boot_saved_byte);
@@ -510,6 +561,7 @@ void AttackBootSector()
         if (rc_write == 0)
         {
             g_boot_dev = i;
+            g_boot_dev_gen = gen;
             return;
         }
     }
@@ -518,6 +570,18 @@ void RestoreBootSector()
 {
     if (g_boot_dev == 0xFFFFFFFFu)
         return;
+    const u32 dev = g_boot_dev;
+    const u32 gen = g_boot_dev_gen;
+    g_boot_dev = 0xFFFFFFFFu;
+    g_boot_dev_gen = 0;
+    // Refuse to drop the write guard or write g_attack_scratch[512] if the
+    // attacked slot detached, rotated to another disk, or changed sector size.
+    if (gen == 0u || !drivers::storage::BlockDeviceIsAlive(dev) ||
+        drivers::storage::BlockDeviceGeneration(dev) != gen ||
+        drivers::storage::BlockDeviceSectorSize(dev) != sizeof(g_attack_scratch))
+    {
+        return;
+    }
     // The blockguard may have escalated to Deny by the time we
     // restore — but it was Advisory when the attack ran, so the
     // disk state differs from the baseline. A Deny-mode restore
@@ -529,10 +593,13 @@ void RestoreBootSector()
     if (saved_mode == drivers::storage::WriteGuardMode::Deny)
         drivers::storage::BlockWriteGuardSetMode(drivers::storage::WriteGuardMode::Advisory);
     g_attack_scratch[0] = g_boot_saved_byte;
-    (void)drivers::storage::BlockDeviceWrite(g_boot_dev, 0, 1, g_attack_scratch);
+    if (drivers::storage::BlockDeviceIsAlive(dev) && drivers::storage::BlockDeviceGeneration(dev) == gen &&
+        drivers::storage::BlockDeviceSectorSize(dev) == sizeof(g_attack_scratch))
+    {
+        (void)drivers::storage::BlockDeviceWrite(dev, 0, 1, g_attack_scratch);
+    }
     if (saved_mode == drivers::storage::WriteGuardMode::Deny)
         drivers::storage::BlockWriteGuardSetMode(drivers::storage::WriteGuardMode::Deny);
-    g_boot_dev = 0xFFFFFFFFu;
 }
 
 // ---- ransomware FS write-rate flood ----
@@ -1089,7 +1156,7 @@ constinit AttackSimVtableFn g_attack_sim_vtable[4] = {
 
 } // namespace duetos::security
 
-extern "C" duetos::u64 AttackSimVtableHash()
+extern "C" DUETOS_NO_SANITIZE_UWRAP duetos::u64 AttackSimVtableHash()
 {
     constexpr duetos::u64 kFnvOffset = 0xcbf29ce484222325ULL;
     constexpr duetos::u64 kFnvPrime = 0x100000001b3ULL;
@@ -1192,8 +1259,8 @@ const char* AttackOutcomeName(AttackOutcome o)
     // Restore is a safety net. Kernel-text patch holds IRQs off
     // across its WP-clear window — see AttackKernelTextPatch.
     static constinit const Spec kSpecs[20] = {
-        {"Bootkit LBA 0 write", "BootSectorModified", core::HealthIssue::BootSectorModified, nullptr, AttackBootSector,
-         RestoreBootSector},
+        {"Bootkit LBA 0 write", "BootSectorModified", core::HealthIssue::BootSectorModified, PrecheckBootSector,
+         AttackBootSector, RestoreBootSector},
         {"IDT hijack", "IdtModified", core::HealthIssue::IdtModified, nullptr, AttackIdt, RestoreIdt},
         {"GDT descriptor swap", "GdtModified", core::HealthIssue::GdtModified, nullptr, AttackGdt, RestoreGdt},
         {"LSTAR syscall hook", "SyscallMsrHijacked", core::HealthIssue::SyscallMsrHijacked, nullptr, AttackLstar,

@@ -1,5 +1,6 @@
 #include "drivers/video/menu.h"
 
+#include "drivers/input/input_source.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/alt_tab_hud.h"
 #include "drivers/video/chrome_text.h"
@@ -39,6 +40,13 @@ constinit u32 g_context = 0;
 // separate from g_context because Files menus encode a row index there and
 // TrackPopupMenu uses a sentinel.
 constinit u32 g_window_identity = 0;
+// Which line the fired action has to run on. The open panels, the context
+// and the highlighted row are shared state: a row a drsh desktop client
+// (Remote line) staged must not fire with the console's authority because a
+// Local Enter or click activates it. Set by MenuOpen, raised by every call
+// that changes the stack or the highlight from a non-Local line, read by the
+// readers through MenuNeedsRemoteLine. Compositor-lock state like the rest.
+constinit input::OverlayLineTaint g_popup_line{};
 
 // Theme-driven chrome palette. Defaults match the original
 // hardcoded slate/blue look so a kernel that never calls
@@ -129,6 +137,7 @@ void MenuSetColours(u32 body_rgb, u32 border_rgb, u32 ink_rgb, u32 accent_rgb)
 
 void MenuOpen(const MenuItem* items, u32 count, u32 ax, u32 ay, u32 context)
 {
+    g_popup_line.Open(input::CurrentDesktopInputSource());
     g_window_identity = 0;
     if (items == nullptr || count == 0)
     {
@@ -182,6 +191,7 @@ void MenuOpenSubmenu(u32 row)
 {
     if (g_panel_depth == 0 || g_panel_depth >= kMenuMaxStack)
         return;
+    g_popup_line.Feed(input::CurrentDesktopInputSource());
     Panel& parent = g_panels[g_panel_depth - 1];
     if (row >= parent.count)
         return;
@@ -228,6 +238,7 @@ bool MenuPopSubmenu()
 {
     if (g_panel_depth <= 1)
         return false;
+    g_popup_line.Feed(input::CurrentDesktopInputSource());
     --g_panel_depth;
     return true;
 }
@@ -264,6 +275,11 @@ void MenuClose()
     // move over the affected area, but free of the user
     // having to discover that workaround.
     FramebufferDropSnapshot();
+}
+
+bool MenuNeedsRemoteLine()
+{
+    return g_popup_line.NeedsRemoteLine();
 }
 
 bool MenuIsOpen()
@@ -397,6 +413,7 @@ u32 MenuItemAt(u32 x, u32 y)
 {
     if (g_panel_depth == 0)
         return 0;
+    g_popup_line.Feed(input::CurrentDesktopInputSource());
     const i32 pi = PanelAt(x, y);
     if (pi < 0)
         return 0;
@@ -467,13 +484,22 @@ bool MenuTrackHoverAt(u32 x, u32 y)
         // disabled) row; otherwise land the hover on `row`.
         p.hovered_row = (row < 0 || !ItemIsActivatable(p.items[row])) ? -1 : row;
     }
-    return HoverSignature() != before;
+    // Only a move that changed the highlight feeds the line mark: every
+    // mouse packet lands here, and a Remote pointer that left the highlight
+    // where the console put it staged nothing.
+    const bool changed = HoverSignature() != before;
+    if (changed)
+    {
+        g_popup_line.Feed(input::CurrentDesktopInputSource());
+    }
+    return changed;
 }
 
 void MenuSetHover(i32 panel, i32 row)
 {
     if (g_panel_depth == 0)
         return;
+    g_popup_line.Feed(input::CurrentDesktopInputSource());
     if (panel < 0)
     {
         g_panels[g_panel_depth - 1].hovered_row = -1;
@@ -488,6 +514,7 @@ void MenuMoveHover(int dy)
 {
     if (g_panel_depth == 0)
         return;
+    g_popup_line.Feed(input::CurrentDesktopInputSource());
     Panel& p = g_panels[g_panel_depth - 1];
     if (p.count == 0)
         return;
@@ -535,6 +562,7 @@ u32 MenuFeedKey(u16 key_code)
 {
     if (g_panel_depth == 0)
         return 0;
+    g_popup_line.Feed(input::CurrentDesktopInputSource());
     using duetos::drivers::input::kKeyArrowDown;
     using duetos::drivers::input::kKeyArrowLeft;
     using duetos::drivers::input::kKeyArrowRight;

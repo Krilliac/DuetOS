@@ -47,8 +47,23 @@ struct FakeFat
     std::vector<u8> data;
     u32 last_read_entry_size = 0;
     u32 last_write_entry_size = 0;
+    // Another holder truncates the file to this size just before the next
+    // backend write runs (after FileCtxWrite read the live entry): the race
+    // the identity writeback must clip instead of failing. ~0u = no truncate.
+    u32 truncate_before_write = ~0u;
+    int slot_writes = 0;
+    duetos::fs::fat32::Fat32SlotWriteMode last_slot_mode = duetos::fs::fat32::Fat32SlotWriteMode::ExtendWithHole;
 };
 FakeFat g_fat;
+
+void ApplyPendingTruncate()
+{
+    if (g_fat.truncate_before_write != ~0u)
+    {
+        g_fat.dir_size = g_fat.truncate_before_write;
+        g_fat.truncate_before_write = ~0u;
+    }
+}
 
 struct FakeRamVol
 {
@@ -131,13 +146,38 @@ void Fat32ReapUnreferenced(const Volume* v)
     g_destroy.reaped = v;
     g_destroy.frees_at_reap = g_destroy.frees;
 }
+// Like the real call: an identified entry (slot_pos != 0) is re-resolved and
+// bounded by the LIVE size (-1 past it, never a clip); an entry without an
+// identity is trusted as given.
 i64 Fat32WriteInPlace(const Volume*, const DirEntry* e, u64 offset, const void* buf, u64 len)
 {
+    ApplyPendingTruncate();
     g_fat.last_write_entry_size = e->size_bytes;
+    if (e->slot_pos != 0 && (!g_fat.identity_live || e->slot_pos != g_fat.slot_pos || e->slot_gen != g_fat.slot_gen ||
+                             offset + len > g_fat.dir_size))
+        return -1;
     if (e->first_cluster != g_fat.first_cluster || offset + len > e->size_bytes)
         return -1;
     std::memcpy(g_fat.data.data() + offset, buf, len);
     return static_cast<i64>(len);
+}
+// Identity-addressed writeback (Fat32SlotWriteMode::InPlaceClip): resolves the
+// LIVE size itself and clips, so a stale caller-side size never fails the write.
+i64 Fat32WriteAtSlot(const Volume*, u64 slot_pos, u64 slot_gen, u64 offset, const void* buf, u64 len,
+                     Fat32SlotWriteMode mode, u64*, DirEntry*)
+{
+    ApplyPendingTruncate();
+    ++g_fat.slot_writes;
+    g_fat.last_slot_mode = mode;
+    if (!g_fat.identity_live || slot_pos != g_fat.slot_pos || slot_gen != g_fat.slot_gen)
+        return -1;
+    g_fat.last_write_entry_size = g_fat.dir_size;
+    if (offset >= g_fat.dir_size)
+        return 0;
+    const u64 room = g_fat.dir_size - offset;
+    const u64 n = (len < room) ? len : room;
+    std::memcpy(g_fat.data.data() + offset, buf, n);
+    return static_cast<i64>(n);
 }
 } // namespace duetos::fs::fat32
 
@@ -374,6 +414,35 @@ void TestFat32MappingFollowsFileByIdentity()
     EXPECT_TRUE(Write(&ctx, 0, dirty, 4096, 4096) < 0);
 }
 
+// L26 item 5 (FL-61): a truncate by another holder that lands after
+// FileCtxWrite read the live entry but before the write must clip the
+// writeback (short count, bytes past the new EOF untouched), not fail it with
+// EIO, and must never regrow the file.
+void TestFat32TruncateDuringWritebackClips()
+{
+    g_fat = FakeFat{};
+    g_fat.data.assign(8192, 0x11);
+    g_fat.dir_size = 8192;
+    FileCtx ctx = MakeFatCtx(8192);
+    ctx.snap.vfs_object = g_fat.slot_pos;
+    ctx.snap.vfs_generation = g_fat.slot_gen;
+    g_fat.truncate_before_write = 100;
+    u8 page[4096];
+    std::memset(page, 0x99, sizeof(page));
+    EXPECT_EQ(Write(&ctx, 0, page, 4096, 8192), 100);
+    EXPECT_EQ(g_fat.slot_writes, 1);
+    EXPECT_TRUE(g_fat.last_slot_mode == duetos::fs::fat32::Fat32SlotWriteMode::InPlaceClip);
+    EXPECT_EQ(g_fat.dir_size, 100u);
+    EXPECT_EQ(g_fat.data[99], 0x99u);
+    EXPECT_EQ(g_fat.data[100], 0x11u);
+    // A writeback that starts past the new EOF writes nothing.
+    g_fat.truncate_before_write = 50;
+    std::memset(page, 0x77, sizeof(page));
+    EXPECT_EQ(Write(&ctx, 64, page, 16, 8192), 0);
+    EXPECT_EQ(g_fat.dir_size, 50u);
+    EXPECT_EQ(g_fat.data[64], 0x99u);
+}
+
 void TestRamVolWritebackNeverRegrowsTruncatedFile()
 {
     g_ramvol = FakeRamVol{};
@@ -475,6 +544,7 @@ int main()
     TestRamVolWritebackNeverRegrowsTruncatedFile();
     TestRamVolRetiredNodeIsNeverTouched();
     TestFat32MappingFollowsFileByIdentity();
+    TestFat32TruncateDuringWritebackClips();
     TestLastFat32MunmapReapsVolume();
     return duetos_host_test::finish_main("linux_file_mmap_live_size_wave26");
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "util/types.h"
+#include "util/wrap_arith.h"
 
 /*
  * Pure freestanding search, incremental-filter, status-formatting, and
@@ -160,7 +161,7 @@ inline constexpr duetos::u32 ClampSelection(duetos::u32 sel, duetos::u32 count)
 /// when `dz == INT32_MIN`.
 inline duetos::u32 AbsWheelNotches(duetos::i32 dz)
 {
-    return (dz >= 0) ? static_cast<duetos::u32>(dz) : (0U - static_cast<duetos::u32>(dz));
+    return (dz >= 0) ? static_cast<duetos::u32>(dz) : duetos::util::NegatedMagnitude32(dz);
 }
 
 /// Smooth wheel navigation for list-selection apps (Files, Taskman).

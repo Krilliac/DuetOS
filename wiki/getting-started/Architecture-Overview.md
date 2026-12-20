@@ -352,13 +352,23 @@ These constraints keep DuetOS coherent as it scales from bring-up to real worklo
 
 The repository keeps CI/release automation in-tree as the source of truth:
 
-- [`.github/workflows/build.yml`](../.github/workflows/build.yml)
+- [`.github/workflows/build.yml`](../../.github/workflows/build.yml)
   - Format enforcement (`clang-format`)
   - Debug + release configure/build presets
   - Boot smoke (`tools/test/ctest-boot-smoke.sh`) in CI
   - On a qualifying push to `main`, its fully gated `publish-rolling` job is
-    the sole automatic writer of `latest-debug` and `latest-release`
-- [`.github/workflows/release.yml`](../.github/workflows/release.yml)
+    the sole automatic writer of `latest-debug` and `latest-release`; the gate
+    includes `build-aarch64`, `fuzz` and `build-flavor-matrix`
+    (`tools/test/test-publish-rolling-gate-contract.py`)
+  - `diff-boot-smoke` is a blocking gate on QEMU rows A-C (Bochs row D advisory) with a per-row rc summary
+  - Build-flavor matrix: every CMake preset flag is compiled in CI (asserts /
+    audit / LTO / debug-fast / UBSan-trap / integer-UBSan / KARL are boot-smoked;
+    redteam and conversion-audit are build-only), enforced by
+    `tools/test/test-ci-preset-coverage-contract.py`
+  - Build caches: every `cmake --build` job uses
+    `.github/actions/build-cache` (ccache + rustup/cargo); a weekly `schedule`
+    run is fully cold; `release.yml` never uses caches
+- [`.github/workflows/release.yml`](../../.github/workflows/release.yml)
   - Builds and smoke-gates debug, release, and flavor assets for an intentional
     promotion
   - Publishes release channels to:
@@ -367,7 +377,12 @@ The repository keeps CI/release automation in-tree as the source of truth:
     - `latest-flavors` (specialized preset bundle)
   - Triggers only from `v*` tag pushes and manual dispatch; ordinary `main`
     pushes cannot enter it
-- [`.github/workflows/lifetime-downloads.yml`](../.github/workflows/lifetime-downloads.yml)
+- [`.github/workflows/docs.yml`](../../.github/workflows/docs.yml)
+  - Runs on every push and pull request with no path filter (a code rename can
+    break a wiki link): sidebar membership (`tools/check-wiki-nav.sh`),
+    relative-link resolution (`tools/check-wiki-links.py`) and their fixture
+    and marker-scope contract tests
+- [`.github/workflows/lifetime-downloads.yml`](../../.github/workflows/lifetime-downloads.yml)
   - Maintains a real cumulative download tally on a separate
     `stats` branch (`lifetime-downloads.json`) that the README's
     "lifetime downloads" badge reads via shields.io's `endpoint`

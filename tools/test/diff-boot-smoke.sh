@@ -56,8 +56,11 @@ PROFILE="$1"
 # the row's kernel-ELF lookup later.
 BIN_DIR="$(cd "$2" && pwd)"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-PROFILE_SCRIPT="${REPO_ROOT}/tools/test/profile-boot-smoke.sh"
-BOCHS_SCRIPT="${REPO_ROOT}/tools/test/bochs-smoke.sh"
+# DUETOS_DIFF_PROFILE_SCRIPT / DUETOS_DIFF_BOCHS_SCRIPT replace the row
+# runners; tools/test/test-diff-boot-smoke-rc.py drives the rc contract
+# below with stub runners instead of real emulators.
+PROFILE_SCRIPT="${DUETOS_DIFF_PROFILE_SCRIPT:-${REPO_ROOT}/tools/test/profile-boot-smoke.sh}"
+BOCHS_SCRIPT="${DUETOS_DIFF_BOCHS_SCRIPT:-${REPO_ROOT}/tools/test/bochs-smoke.sh}"
 
 if [[ ! -x "${PROFILE_SCRIPT}" ]]; then
     echo "SKIP: ${PROFILE_SCRIPT} not found" >&2
@@ -93,7 +96,7 @@ ROWS=(
     "A-qemu-tcg-qemu64-uefi|qemu|tcg|qemu64|0|0"
     "B-qemu-tcg-max-uefi|qemu|tcg|max|0|0"
     "C-qemu-tcg-qemu64-seabios|qemu|tcg|qemu64|1|0"
-    "D-bochs-core2-seabios|bochs|tcg|core2_penryn_t9600|1|0"
+    "D-bochs-core2-seabios|bochs|tcg|core2_penryn_t9600|1|1"
 )
 
 # Canonical-sentinel filter. Keeps only structured kernel output —
@@ -106,10 +109,90 @@ ROWS=(
 # Patterns intentionally narrow: anything not on this list is
 # considered noise. If you add a new structural sentinel to the
 # kernel, add a matching pattern here.
+#
+# Config-dependent values that are normalised on purpose (each one differs
+# between healthy rows, so keeping it would make the matrix diverge on every
+# run; a REAL divergence is a changed/missing/extra sentinel, not these):
+#   * `[boot] DuetOS kernel reached long mode.` exists only on the legacy
+#     (SeaBIOS, Multiboot2) entry path, so the line is dropped.
+#   * `phase=<name> complete t=<n> dur=<n>(ms|cyc(pre-clock))` carries wall or
+#     TSC time, and the unit flips with whether the clock is up yet.
+#   * `heap_used/heap_free/frames_free` in the metrics lines depend on the
+#     firmware memory map and boot-time allocations.
+#   * `stack canary randomized (source=...)` follows CPUID (rdseed on
+#     -cpu max, tsc-mixed on qemu64).
+#   * COM1 is shared by every CPU, and a sentinel written as several
+#     SerialWrite calls without a SerialLineGuard can be interleaved with
+#     another writer. untangle_serial (below) undoes the two shapes that
+#     interleave produces before the line filter runs; the
+#     `[smoke] sched stats at entry:` and `[smoke] entered SleepAndExit`
+#     lines (counts already 0xX-normalised) are reduced to their prefix.
+#     Both used to be torn by two unguarded writers splicing into each
+#     other, which cannot be undone; they are SerialLineGuard scopes now
+#     (kernel/test/smoke_profile.cpp, pinned by
+#     test-serial-sentinel-line-atomicity-contract.py), and the prefix
+#     reduction stays as a belt-and-braces normalisation.
+CANON_TAGS='smoke|boot|panic|panic-summary|health|bringup-tail|string-selftest|hexdump-selftest|fs/vfs|hello-pe|hello-winapi|vcruntime140|strings|heap|advapi|perf-counter|heap-resize|calc|files|clock|block|ring3|linux-smoke|linux-elf'
+
+# Repair serial interleave so a sentinel is judged on its own text, not on
+# where another CPU's output happened to land (flake family
+# FL-diff-boot-smoke-trunc: CI runs 50566708067, 50561772347, 50575391554).
+#   1. A klog line is emitted atomically, `[t=...ms]` through its newline.
+#      When it lands inside a sentinel, the sentinel's remainder continues
+#      on the next physical line:
+#        [block] registered name=[t=76281.421ms] [D] arch/timer : tick ...
+#        raid_st0 handle=0x4 gen=0x1 ...
+#      The klog line is split out and the sentinel is rejoined with the
+#      next line, unless that line starts a new stamp or sentinel (the
+#      fragment then stands alone, e.g. a `duet$ ` prompt).
+#   2. A guarded sentinel can start while an unguarded writer is mid-line,
+#      gluing that writer's fragment in front of it:
+#        0xffffffff8954c810[smoke] sleeping ticks=0x64
+#      The line is split before a sentinel tag that follows a non-blank
+#      character. Tags after a blank (`  [hexdump-selftest] ...`,
+#      `dbg : [smoke] ...`) and anything on a klog line are left alone.
+# Nothing is dropped: fragments become their own lines and fall to the
+# line filter like any other non-sentinel text, so a sentinel that was
+# never printed (or printed differently) still diverges.
+untangle_serial() {
+    CANON_TAGS="${CANON_TAGS}" LC_ALL=C awk '
+        BEGIN {
+            tag = "\\[(" ENVIRON["CANON_TAGS"] ")\\]"
+            stamp = "\\[t[=~][0-9]+(\\.[0-9]+)?ms\\]"
+            carry = ""
+        }
+        function emit(s) {
+            if (s ~ ("^" stamp)) { print s; return }
+            while (match(s, "[^ \t]" tag)) {
+                print substr(s, 1, RSTART)
+                s = substr(s, RSTART + 1)
+            }
+            print s
+        }
+        {
+            if (carry != "" && ($0 ~ ("^" stamp) || $0 ~ ("^" tag))) {
+                emit(carry)
+                carry = ""
+            }
+            buf = carry $0
+            carry = ""
+            if (match(buf, stamp) && RSTART > 1) {
+                carry = substr(buf, 1, RSTART - 1)
+                emit(substr(buf, RSTART))
+                next
+            }
+            emit(buf)
+        }
+        END { if (carry != "") emit(carry) }
+    '
+}
+
 filter_canonical() {
     local src="$1"
     local dst="$2"
-    grep -aE '^\[(smoke|boot|panic|panic-summary|health|bringup-tail|string-selftest|hexdump-selftest|fs/vfs|hello-pe|hello-winapi|vcruntime140|strings|heap|advapi|perf-counter|heap-resize|calc|files|clock|block|ring3|linux-smoke|linux-elf)\]|boot : metrics|^Hello from ring 3!|^DuetOS v0|^Windows Kill|^exit rc|^pe spawn|^queued task|PANIC|DUETOS CRASH|triple fault|UNRESOLVED' "${src}" \
+    untangle_serial < "${src}" \
+      | grep -aE "^\[(${CANON_TAGS})\]|boot : metrics|^Hello from ring 3!|^DuetOS v0|^Windows Kill|^exit rc|^pe spawn|^queued task|PANIC|DUETOS CRASH|triple fault|UNRESOLVED" \
+      | grep -av '^\[boot\] DuetOS kernel reached long mode\.' \
       | sed -E \
           -e 's/0x[0-9a-fA-F]+/0xX/g' \
           -e 's/\[t=[0-9]+\.[0-9]+ms\]/[t=Tms]/g' \
@@ -120,6 +203,11 @@ filter_canonical() {
           -e 's/(ctx_switches|ctx_sw)=[0-9]+/\1=N/g' \
           -e 's/serial=[0-9a-fA-F]+/serial=N/g' \
           -e 's/mac=([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}/mac=M/g' \
+          -e 's/ t=[0-9]+/ t=T/g' \
+          -e 's/dur=[0-9]+(cyc\(pre-clock\)|ms)?/dur=D/g' \
+          -e 's/(heap_used|heap_free|frames_free)=[0-9]+/\1=N/g' \
+          -e 's/(stack canary randomized \(source=)[A-Za-z0-9_-]+/\1S/' \
+          -e 's/^(\[smoke\] (sched stats at entry:|entered SleepAndExit)).*$/\1/' \
       | LC_ALL=C sort -u > "${dst}"
 }
 
@@ -247,9 +335,11 @@ done
 # Any row reporting environment skip on its own (rc=2 from
 # profile-boot-smoke) is treated as a harness skip overall — we
 # can't compare what we couldn't run.
-for rc in "${ROW_RCS[@]}"; do
-    if [[ "${rc}" == "2" ]]; then
-        echo "SKIP: at least one row reported environment skip"
+# Advisory rows (Bochs) never decide the verdict, so their skip does not
+# turn the whole matrix into a skip either.
+for i in "${!ROW_RCS[@]}"; do
+    if [[ "${ROW_RCS[$i]}" == "2" && "${ROW_ADVISORY[$i]}" != "1" ]]; then
+        echo "SKIP: at least one gating row reported environment skip"
         exit 3
     fi
 done

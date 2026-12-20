@@ -2,6 +2,7 @@
 #include "kernel32_internal.h"
 #include "createprocess_cmdline.h"
 #endif
+#include "kernel32_fattr.h"
 
 #ifndef DUETOS_VERIFY_VERSION_IMPL_ONLY
 /* Case-insensitive ASCII DOS wildcard glob matcher for FindFirstFile /
@@ -1186,18 +1187,21 @@ __declspec(dllexport) BOOL DeleteFileA(const char* path)
     return 0;
 }
 
+#include "kernel32_wpath.h"
+
 __declspec(dllexport) BOOL DeleteFileW(const wchar_t16* path)
 {
     if (path == (const WCHAR_t*)0)
         return 0;
     char ascii[256];
-    int i = 0;
-    while (i < 255 && path[i] != 0)
+    /* A code unit above 0xFF (or an over-long path) must fail, not be masked
+     * into a different path. */
+    const int n = Win32WidePathToNarrow(path, ascii, (int)sizeof(ascii));
+    if (n < 0)
     {
-        ascii[i] = (char)(path[i] & 0xFF);
-        ++i;
+        SetLastError(n == WIN32_WPATH_TOO_LONG ? 206u /* ERROR_FILENAME_EXCED_RANGE */ : 123u /* ERROR_INVALID_NAME */);
+        return 0;
     }
-    ascii[i] = '\0';
     return DeleteFileA(ascii);
 }
 
@@ -1246,20 +1250,15 @@ __declspec(dllexport) BOOL MoveFileW(const wchar_t16* src, const wchar_t16* dst)
         return 0;
     char ascii_src[256];
     char ascii_dst[256];
-    int i = 0;
-    while (i < 255 && src[i] != 0)
+    const int ns = Win32WidePathToNarrow(src, ascii_src, (int)sizeof(ascii_src));
+    const int nd = ns < 0 ? 0 : Win32WidePathToNarrow(dst, ascii_dst, (int)sizeof(ascii_dst));
+    if (ns < 0 || nd < 0)
     {
-        ascii_src[i] = (char)(src[i] & 0xFF);
-        ++i;
+        const int bad = ns < 0 ? ns : nd;
+        SetLastError(bad == WIN32_WPATH_TOO_LONG ? 206u /* ERROR_FILENAME_EXCED_RANGE */
+                                                 : 123u /* ERROR_INVALID_NAME */);
+        return 0;
     }
-    ascii_src[i] = '\0';
-    int j = 0;
-    while (j < 255 && dst[j] != 0)
-    {
-        ascii_dst[j] = (char)(dst[j] & 0xFF);
-        ++j;
-    }
-    ascii_dst[j] = '\0';
     return MoveFileA(ascii_src, ascii_dst);
 }
 
@@ -1454,7 +1453,24 @@ static int Win32ResolveCanonicalPathA(const char* raw, char* out, int out_cap)
     return o;
 }
 
-static int QueryNetworkOpenInfoA(const char* path, unsigned char info[56])
+static void k32_copy_kpath(char* dst, int dst_cap, const char* src, int len)
+{
+    int i = 0;
+    if (dst == (char*)0 || dst_cap <= 0)
+        return;
+    while (i < len && i < dst_cap - 1)
+    {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+}
+
+/* Resolve `path` to the kernel path that exists and fill `info` from it.
+ * `out_kpath` (optional, cap `out_cap`) receives the kernel path that the
+ * successful SYS_FILE_QUERY_ATTRIBUTES used, so a mutating caller can target
+ * the same object. */
+static int QueryNetworkOpenInfoResolvedA(const char* path, unsigned char info[56], char* out_kpath, int out_cap)
 {
     if (path == (const char*)0)
         return 0;
@@ -1470,12 +1486,16 @@ static int QueryNetworkOpenInfoA(const char* path, unsigned char info[56])
     for (unsigned long i = 0; i < 56; ++i)
         info[i] = 0;
     if (QueryAttrsSyscall(kpath, len, info) == 0)
+    {
+        k32_copy_kpath(out_kpath, out_cap, kpath, len);
         return 1;
+    }
     /* Drive roots ("/", "/disk/0" from "X:\\" / "C:\\") are always directories
      * even before/without a mounted FAT32 volume or trailing-slash root lookup. */
     if (Win32IsPrimaryRootKpath(kpath))
     {
         *(unsigned*)(info + 48) = 0x10u; /* FILE_ATTRIBUTE_DIRECTORY */
+        k32_copy_kpath(out_kpath, out_cap, kpath, len);
         return 1;
     }
     /* Relative paths resolve against g_win32_cwd first when CWD is a subdir. */
@@ -1494,10 +1514,14 @@ static int QueryNetworkOpenInfoA(const char* path, unsigned char info[56])
             if (clen > 0)
             {
                 if (QueryAttrsSyscall(cwd_kpath, clen, info) == 0)
+                {
+                    k32_copy_kpath(out_kpath, out_cap, cwd_kpath, clen);
                     return 1;
+                }
                 if (Win32IsPrimaryRootKpath(cwd_kpath))
                 {
                     *(unsigned*)(info + 48) = 0x10u;
+                    k32_copy_kpath(out_kpath, out_cap, cwd_kpath, clen);
                     return 1;
                 }
             }
@@ -1506,8 +1530,16 @@ static int QueryNetworkOpenInfoA(const char* path, unsigned char info[56])
     char disk_path[256];
     const int dlen = kernel32_make_disk0_fallback(kpath, len, disk_path, (int)sizeof(disk_path));
     if (dlen > 0 && QueryAttrsSyscall(disk_path, dlen, info) == 0)
+    {
+        k32_copy_kpath(out_kpath, out_cap, disk_path, dlen);
         return 1;
+    }
     return 0;
+}
+
+static int QueryNetworkOpenInfoA(const char* path, unsigned char info[56])
+{
+    return QueryNetworkOpenInfoResolvedA(path, info, (char*)0, 0);
 }
 
 __declspec(dllexport) DWORD GetFileAttributesA(const char* path)
@@ -1575,42 +1607,100 @@ __declspec(dllexport) BOOL GetFileAttributesExW(const wchar_t16* lpFileName, int
     return GetFileAttributesExA(ascii, fInfoLevelId, lpFileInformation);
 }
 
+/* Narrow a wide path to the ASCII the A paths take: code units above 0x7F
+ * become '?' (the substitution GetFileAttributesExW uses), so a W path with
+ * U+0141 can never alias 'A'. Returns 0 when the path was truncated. */
+static int kernel32_w_path_to_ascii(const wchar_t16* path, char out[256])
+{
+    int i = 0;
+    while (i < 255 && path[i] != 0)
+    {
+        const unsigned short c = path[i];
+        out[i] = (c <= 0x7F) ? (char)c : '?';
+        ++i;
+    }
+    out[i] = '\0';
+    return path[i] == 0;
+}
+
 __declspec(dllexport) DWORD GetFileAttributesW(const wchar_t16* path)
 {
     if (path == (const WCHAR_t*)0)
         return 0xFFFFFFFFu;
     char ascii[256];
-    int i = 0;
-    while (i < 255 && path[i] != 0)
-    {
-        ascii[i] = (char)(path[i] & 0xFF);
-        ++i;
-    }
-    ascii[i] = '\0';
+    kernel32_w_path_to_ascii(path, ascii);
     return GetFileAttributesA(ascii);
 }
 
-/* SetFileAttributes — writable filesystems exist (FAT32, RamVol, DuetFS),
- * but there is no kernel attribute-mutation syscall yet, so both exports
- * pretend success (TRUE) without storing attributes. Callers that inspect
- * GetFileAttributes afterward observe the unchanged attributes. The
- * reg-fattr smoke test in hello_winapi pins this at TRUE. GetFileAttributes
- * does report FILE_ATTRIBUTE_READONLY for a DuetFS file without owner-write. */
-// STUB: nothing is stored; setting or clearing FILE_ATTRIBUTE_READONLY does not reach the DuetFS mode (0200).
+/* SYS_FILE_SET_MODE (245): masked permission-bit update. rdi = path,
+ * rsi = path length, rdx = clear_bits, r10 = set_bits. Returns an NT status. */
+static long long SetModeSyscall(const char* kpath, int len, unsigned clear_bits, unsigned set_bits)
+{
+    long long status;
+    register long long r10 __asm__("r10") = (long long)set_bits;
+    __asm__ volatile("int $0x80"
+                     : "=a"(status)
+                     : "a"((long long)245), /* SYS_FILE_SET_MODE */
+                       "D"((long long)kpath), "S"((long long)len), "d"((long long)clear_bits), "r"(r10)
+                     : "memory");
+    return status;
+}
+
+/* SetFileAttributes: FILE_ATTRIBUTE_READONLY is stored as the DuetFS
+ * permission bits (clear 0222 / set 0200) through SYS_FILE_SET_MODE and reads
+ * back through GetFileAttributes. The syscall runs only when READONLY has to
+ * flip, so SetFileAttributes(NORMAL) on a file that is not read-only stays TRUE
+ * on every filesystem. A READONLY flip on a filesystem with no mode storage
+ * (FAT32, ramfs, ...) fails with ERROR_NOT_SUPPORTED instead of pretending.
+ * The mode is metadata only: authority stays capability-based, so a read-only
+ * file can still be written. */
+// GAP: DuetFS stores no HIDDEN / SYSTEM / ARCHIVE / NOT_CONTENT_INDEXED bits - they are accepted and not stored; revisit if a caller depends on readback.
 __declspec(dllexport) BOOL SetFileAttributesA(const char* path, DWORD attrs)
 {
-    (void)path;
-    (void)attrs;
-    // STUB: no kernel file-attribute write syscall; always returns TRUE without persisting attributes.
-    return 1;
+    if (path == (const char*)0 || path[0] == '\0')
+    {
+        SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    unsigned char info[56];
+    char target[256];
+    for (unsigned long i = 0; i < sizeof(info); ++i)
+        info[i] = 0;
+    for (unsigned long i = 0; i < sizeof(target); ++i)
+        target[i] = '\0';
+    if (!QueryNetworkOpenInfoResolvedA(path, info, target, (int)sizeof(target)) || target[0] == '\0')
+    {
+        SetLastError(2 /* ERROR_FILE_NOT_FOUND */);
+        return 0;
+    }
+    unsigned clear_bits = 0u;
+    unsigned set_bits = 0u;
+    if (!k32_plan_attr_update(*(unsigned*)(info + 48), (unsigned)attrs, &clear_bits, &set_bits))
+        return 1; /* READONLY is already as requested; the other bits are the GAP above */
+    int tlen = 0;
+    while (target[tlen] != '\0' && tlen < 255)
+        ++tlen;
+    const long long st = SetModeSyscall(target, tlen, clear_bits, set_bits);
+    if (st == 0)
+        return 1;
+    SetLastError(k32_set_mode_status_to_win32((unsigned long long)st));
+    return 0;
 }
 
 __declspec(dllexport) BOOL SetFileAttributesW(const wchar_t16* path, DWORD attrs)
 {
-    (void)path;
-    (void)attrs;
-    // STUB: no kernel file-attribute write syscall; always returns TRUE without persisting attributes.
-    return 1;
+    if (path == (const wchar_t16*)0)
+    {
+        SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    char ascii[256];
+    if (!kernel32_w_path_to_ascii(path, ascii))
+    {
+        SetLastError(206 /* ERROR_FILENAME_EXCED_RANGE */);
+        return 0;
+    }
+    return SetFileAttributesA(ascii, attrs);
 }
 
 /* LockFile / UnlockFile / *Ex — return TRUE without taking a real
@@ -2298,8 +2388,12 @@ __declspec(dllexport) void* GlobalLock(HANDLE h)
 
 __declspec(dllexport) BOOL GlobalUnlock(HANDLE h)
 {
+    /* Lock counts are not tracked (handle == pointer), so the count is
+     * always 0 after an unlock: Win32 reports that as FALSE with
+     * GetLastError() == NO_ERROR. TRUE would mean "still locked". */
     (void)h;
-    return 1;
+    SetLastError(0u /* NO_ERROR */);
+    return 0;
 }
 
 __declspec(dllexport) SIZE_T GlobalSize(HANDLE h)

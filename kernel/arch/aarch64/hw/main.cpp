@@ -23,6 +23,7 @@
 #include "arch/aarch64/hw/virtio.h"
 #include "arch/aarch64/pl011_uart.h"
 #include "arch/aarch64/timer_arm64.h"
+#include "arch/arch_serial.h"
 #include "core/panic.h"
 #include "crypto/sha256.h"
 #include "mm/frame_allocator.h"
@@ -133,7 +134,7 @@ void ReportPlatform(const PlatformInfo& info)
     ConsoleWriteDec(info.mem_count);
     ConsoleWrite(" range(s); reserved ranges: ");
     ConsoleWriteDec(info.reserved_count);
-    ConsoleWrite(info.reserved_overflow ? " (TABLE FULL, some dropped)\n" : "\n");
+    ConsoleWrite(info.reserved_overflow ? " (TABLE FULL, some dropped; boot will stop in PmmInit)\n" : "\n");
     ConsoleWrite("[dtb] gic: ");
     ConsoleWrite(info.gic_version == GicVersion::kV3 ? "v3" : (info.gic_version == GicVersion::kV2 ? "v2" : "none"));
     ConsoleWrite(" dist=");
@@ -311,11 +312,14 @@ bool BootargsHas(const char* args, const char* word)
 // others are up; the panic path must stop them all and power off.
 void PanicTestMain(void* /*arg*/)
 {
-    ConsoleWrite("[panic-test] duetos.panic_test: panicking on CPU ");
-    ConsoleWriteDec(ThisCpu()->index);
-    ConsoleWrite(" with ");
-    ConsoleWriteDec(CpuCountOnline() - 1);
-    ConsoleWrite(" other CPU(s) online\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite("[panic-test] duetos.panic_test: panicking on CPU ");
+        ConsoleWriteDec(ThisCpu()->index);
+        ConsoleWrite(" with ");
+        ConsoleWriteDec(CpuCountOnline() - 1);
+        ConsoleWrite(" other CPU(s) online\n");
+    }
     core::Panic("panic-test", "deliberate panic (duetos.panic_test)");
 }
 
@@ -421,7 +425,8 @@ extern "C" [[noreturn]] __attribute__((no_stack_protector)) void KernelMainAArch
     const u64 text_alias = reinterpret_cast<u64>(PhysToVirt(kernel_pa));
     if (!TrapSelfTest(kernel_pa, text_alias))
     {
-        core::Panic("arch/aarch64/trap", "exception vector self-check did not observe all three traps");
+        core::Panic("arch/aarch64/trap",
+                    "exception vector self-check failed (a trap was not observed, or TPIDRRO_EL0 was left set)");
     }
     ConsoleWrite("[trap] vector table self-check PASS (BRK + data abort caught and resumed)\n");
     ConsoleWrite("[mmu] direct-map alias of kernel text/rodata is RO+XN (");

@@ -2,17 +2,19 @@
 
 > **Audience:** Net stack hackers, QA
 >
-> **Execution context:** Kernel — verdicts run on the IPv4 ingress
-> (IRQ/softirq RX) and egress (TX) paths; edits run in process context
+> **Execution context:** Kernel — verdicts run on the IPv4 and IPv6
+> ingress (IRQ/softirq RX) and egress (TX) paths; edits run in process
+> context
 >
 > **Maturity:** active — stateful packet filter with conntrack, denial
-> ring, and a `firewall` shell command, wired into both hooks
+> ring, and a `firewall` shell command, wired into the IPv4 and IPv6 hooks
 
 ## Overview
 
 DuetOS ships a packet filter in `kernel/net/firewall.{h,cpp}`, wired into
 the IPv4 ingress path (`Ipv4HandleIncoming`) and the IPv4 egress helper
-(`IfaceTx`). The Start menu's **FIREWALL** entry renders the live rule
+(`IfaceTx`), plus the IPv6 TCP/UDP/ICMPv6 send and receive paths in
+`kernel/net/ipv6.cpp`. The Start menu's **FIREWALL** entry renders the live rule
 table — direction, protocol, src/dst prefixes, action, and per-rule hit
 counters.
 
@@ -61,6 +63,24 @@ counters.
     request, ICMP echo reply, ARP request, ARP reply) routes
     through this helper — the firewall cannot be bypassed
     from inside the stack.
+  - **IPv6:** `Ipv6SendTcpSegment`, `Ipv6SendUdp` (egress) and
+    `Ipv6HandleIncoming` (ingress TCP/UDP) call `FwEvaluate` for
+    IPv4-mapped address pairs and the exact 128-bit `FwEvaluateV6`
+    for native IPv6.
+  - **ICMPv6:** `FwEvaluateIcmpv6` classifies native ICMPv6 on ingress
+    (`Ipv6HandleIncoming`, before `HandleIcmpv6`) and on egress (echo
+    reply, Neighbor Advertisement and Router Solicitation sends; the
+    Neighbor Solicitation sent by `NdpResolveWithSolicit` is not
+    evaluated, its verdict would always be Allow). Neighbor
+    Solicitation / Advertisement with hop limit 255 are always allowed
+    (the ND allowance), so `firewall add in icmp ... deny` and
+    `firewall default in deny` do NOT stop ND. Router Solicitation,
+    Router Advertisement and Redirect with hop limit 255 obey explicit
+    rules but NOT the default policy: a default-deny host still accepts
+    an on-link RA (prefix, default router, RDNSS) unless an explicit
+    `icmp` deny rule exists. Everything else (echo, errors, ND with a
+    bad hop limit) is evaluated as `FwEvaluateV6(Proto::Icmp)`. No
+    conntrack entry is made for ICMPv6.
 - **Read access** (snapshot rules, observe per-rule hit
   counters, read aggregate `Stats`) is unprivileged — the
   rule list is configuration, not secrets, and the
@@ -77,6 +97,19 @@ counters.
   matching / hit-counter increment / toggle / remove.
   Runs at the same point as the other net subsystem
   self-tests.
+- **NAT hook.** `FwRegisterNatHook` installs
+  `nat::NatFirewallHook` at boot (`kernel/net/nat.{h,cpp}`:
+  stateful SNAT/DNAT). The firewall reads the hook pointer
+  under its lock and invokes it strictly outside the lock,
+  so firewall and NAT locks never nest (`FwEvaluatePacket`).
+  A `false` return (NAT explicitly dropped the packet) becomes
+  a Deny verdict: before rule evaluation on ingress, after an
+  Allow verdict on egress.
+- **Boot-time exceptions.** The repeatable `fw-allow=` boot
+  token installs exceptions without an operator present
+  (grammar in `kernel/net/fw_exception.h`); `firewall except`
+  lists the active exceptions and how many came from the
+  boot command line.
 
 ## Shell command (landed)
 
@@ -97,7 +130,15 @@ firewall del <idx>                              — clear a rule slot
 firewall toggle <idx>                           — flip the active flag
 firewall default <in|out> <allow|deny>          — set per-direction default
 firewall reset                                  — wipe rule table + conntrack + log; defaults=allow/allow
+firewall except                                 — list operator exceptions (and how many came from `fw-allow=`)
+firewall except <seq>                           — allow the denial with that log sequence
+firewall except add <dir:proto:addr/mask:port>  — add an exception
 ```
+
+Note: an `icmp` deny rule does not block IPv6 Neighbor Solicitation /
+Advertisement (hop limit 255), and `default in deny` does not stop
+RS/RA/Redirect: only an explicit `icmp` deny stops those (see the ICMPv6
+hook above).
 
 Examples:
 
@@ -115,18 +156,46 @@ gate on the cap.
 
 ## Threading & Locking Model
 
-- **Verdicts** (`FwEvaluate` from `Ipv4HandleIncoming` and `IfaceTx`) run
-  on the network RX/TX path — IRQ/softirq context for received frames,
-  the sender's context on TX. They must not sleep.
-- **Edits** (`FwAdd` / `FwRemove` / `FwToggle` / `FwSetDefaultPolicy` /
-  conntrack mutation) and reads (`FwLogSnapshot`, `Stats`) run in process
-  context, today via the trusted kernel shell.
-- The rule table, conntrack table, denial ring, and stats are
-  `constinit` file-local globals. v0 relies on the rarity of concurrent
-  edits (single trusted shell) rather than an explicit lock; the
-  first-match-wins evaluation reads a coherent rule snapshot. Adding a
-  per-table spinlock taken IRQ-off is the prerequisite for a userland
-  editor that mutates rules concurrently with live traffic.
+- **Verdicts** (`FwEvaluate` / `FwEvaluateV6` / `FwEvaluateIcmpv6` from `Ipv4HandleIncoming`,
+  `IfaceTx`, `Ipv6SendTcpSegment`, `Ipv6SendUdp` and
+  `Ipv6HandleIncoming`) run on the network RX/TX path — IRQ/softirq
+  context for received frames, the sender's context on TX. They must not
+  sleep.
+- **Edits** (`FwAdd` / `FwRemove` / `FwToggle` / `FwSetDefaultPolicy`)
+  run in process context. Today they come from the boot path (the ME/PSP
+  guard's port blocks, and exceptions seeded from `fw-allow=` boot
+  tokens) and from the trusted kernel shell's `firewall` command. The
+  boot-time edits happen after the IP stack is up, so rule edits already
+  race live traffic today.
+- **Reads** (`FwLogSnapshot`, `Stats`, the conntrack snapshot) back the
+  shell and the read-only Firewall app.
+- **One lock publishes all related state.** A single IRQ-save ticket
+  spinlock, `g_firewall_lock` (`kernel/net/firewall.cpp`), guards the
+  rule table and per-rule hit counters, the per-direction default
+  policies, aggregate stats, the denial ring, the conntrack table, the
+  active-exception counts, and the denial-toast rate-limit state. A
+  verdict runs the rule match (first match wins) and commits its hit
+  counter, any conntrack insert or TCP state transition, and any denial
+  record in one critical section, so a concurrent edit is either fully
+  visible to that verdict or not visible at all. No further locking is
+  needed before a userland editor lands; what that editor still needs is
+  a `kCapNetAdmin`-gated syscall surface.
+- **Nothing slow runs under the lock.** `g_firewall_lock` is never held
+  across `TickCount`, klog output, desktop-notification delivery, or any
+  network callback. `FwEvaluate` reads the tick before it takes the lock
+  and raises the rate-limited denial toast only after releasing it;
+  snapshot readers copy complete bounded arrays under the lock and never
+  hand out pointers to live entries.
+- **NAT hook.** The optional NAT hook (`FwRegisterNatHook`, registered at
+  boot with `nat::NatFirewallHook` from `kernel/net/nat.cpp`) is read
+  under `g_firewall_lock` (`FwGetNatHook`) and called strictly outside
+  it. The firewall lock and NAT's own lock therefore never nest.
+- **Lockdep.** `g_firewall_lock` has no named lockdep class; its
+  initializer uses `sync::kLockClassUnclassified`, so lockdep does not
+  order it against other locks.
+- The firewall lock is never nested with the other protocol-global net
+  locks. See [Network Stack → Threading & Locking
+  Model](Network-Stack.md#threading--locking-model).
 
 ## Planned (not committed yet)
 

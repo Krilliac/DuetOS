@@ -5,7 +5,7 @@
  *
  * Header-only, freestanding helpers shared by syscall_timer.cpp
  * (POSIX timer clock / sigevent validation, per-timer state
- * encoding, CLOCK_REALTIME absolute-deadline conversion) and
+ * encoding, CLOCK_REALTIME / CLOCK_BOOTTIME absolute-deadline conversion) and
  * syscall_proc.cpp (kill(2) pid-form classification). No kernel
  * state is touched here, so tests/host can exercise every rule
  * directly (DUETOS_HOST_TEST).
@@ -53,7 +53,8 @@ inline constexpr i64 kLinuxClockThreadCputime = 3;
 enum class LinuxClockKind : u8
 {
     Realtime,
-    Monotonic, // MONOTONIC and BOOTTIME (no suspend -> identical)
+    Monotonic,
+    Boottime, // MONOTONIC plus the S3 sleep total (time::BoottimeOffsetNs)
     ProcessCpu,
     ThreadCpu,
     Invalid,
@@ -116,6 +117,11 @@ inline u64 LinuxCpuClockValueNs(u8 which, u64 utime_ticks, u64 stime_ticks, u64 
 // the id). Rejected: the *_ALARM clocks (8, 9; no RTC wake alarm),
 // MONOTONIC_RAW and the COARSE clocks (4, 5, 6; Linux rejects them for
 // timers) and clock fds.
+// BOOTTIME timers keep their own kind: their deadlines live on the
+// monotonic axis, and a TIMER_ABSTIME value (read from clock_gettime(7),
+// which includes the S3 sleep total) is moved onto it with
+// LinuxTimerAbsBoottimeToMono.
+// GAP: a BOOTTIME timer armed before an S3 sleep and still pending after it fires late by that sleep (relative arms, and absolute arms converted before the sleep) -- revisit by pulling Boottime-kind deadlines earlier by the sleep delta on resume.
 inline i64 LinuxTimerClassifyClock(u64 raw_clockid, LinuxCpuClockId* out)
 {
     const i64 clockid = static_cast<i64>(static_cast<i32>(static_cast<u32>(raw_clockid)));
@@ -124,9 +130,14 @@ inline i64 LinuxTimerClassifyClock(u64 raw_clockid, LinuxCpuClockId* out)
         *out = LinuxCpuClockId{LinuxClockKind::Realtime, 0, 0};
         return 0;
     }
-    if (clockid == kLinuxClockMonotonic || clockid == kLinuxClockBoottime)
+    if (clockid == kLinuxClockMonotonic)
     {
         *out = LinuxCpuClockId{LinuxClockKind::Monotonic, 0, 0};
+        return 0;
+    }
+    if (clockid == kLinuxClockBoottime)
+    {
+        *out = LinuxCpuClockId{LinuxClockKind::Boottime, 0, 0};
         return 0;
     }
     const LinuxCpuClockId cpu = LinuxDecodeCpuClock(raw_clockid);
@@ -214,6 +225,19 @@ inline u64 LinuxTimerAbsRealtimeToMono(u64 abs_realtime_ns, u64 realtime_now_ns,
     const u64 delta = abs_realtime_ns - realtime_now_ns;
     const u64 max = ~static_cast<u64>(0);
     return delta > max - mono_now_ns ? max : mono_now_ns + delta;
+}
+
+// Map an absolute CLOCK_BOOTTIME deadline onto the monotonic axis.
+// CLOCK_BOOTTIME reads MONOTONIC + `boottime_offset_ns` (the S3 sleep total,
+// time::BoottimeOffsetNs), so the monotonic deadline is the value minus that
+// offset (saturating at 0). A deadline at or before `mono_now_ns` fires at the
+// next check. Never returns 0 (0 means "disarmed" in the timer table).
+inline u64 LinuxTimerAbsBoottimeToMono(u64 abs_boottime_ns, u64 boottime_offset_ns, u64 mono_now_ns)
+{
+    const u64 mono = abs_boottime_ns > boottime_offset_ns ? abs_boottime_ns - boottime_offset_ns : 0;
+    if (mono <= mono_now_ns)
+        return mono_now_ns == 0 ? 1 : mono_now_ns;
+    return mono;
 }
 
 inline u64 LinuxTimerRealtimeRearm(u64 abs_realtime_ns, u64 new_realtime_now_ns, u64 mono_now_ns)

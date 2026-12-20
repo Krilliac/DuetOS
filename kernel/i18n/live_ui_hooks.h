@@ -4,6 +4,7 @@
 #include "drivers/input/ime.h"
 #include "i18n/ime_input_bridge.h"
 #include "util/types.h"
+#include "util/utf8.h"
 
 /*
  * DuetOS - Live Keyboard-to-IME Overlay, Compositor Focus/Window A11y &
@@ -59,6 +60,8 @@ struct UiLiveHookStats
     u64 audio_cues_emitted = 0u;
     u64 audio_cues_suppressed = 0u;
     u64 overlays_rendered = 0u;
+    u64 captions_posted = 0u;   // narrator captions published by a drain
+    u64 captions_rendered = 0u; // caption strips painted by UiRenderNarrationCaption
     u64 hid_keys_injected = 0u;
     u16 last_hid_keycode = 0u;
     u8 last_hid_modifiers = 0u;
@@ -133,6 +136,41 @@ void UiNotifyWindowFocused(u32 window_id, i32 anchor_x = 0, i32 anchor_y = 0, u3
     return false;
 }
 
+/// Feed an IME commit to an ASCII-only app text buffer by code point: ASCII
+/// code points go to `feed(char) -> bool`; a non-ASCII code point is dropped
+/// whole and counted in `*dropped_out` (when non-null), so the app never
+/// receives the stray bytes of a multi-byte sequence. Never reads past
+/// `len`. Returns true iff `feed` returned true at least once.
+/// Pure: no global state; safe from any context `feed` is safe from.
+template <typename FeedFn>
+bool UiFeedImeCommitAscii(const char* bytes, u32 len, FeedFn&& feed, u32* dropped_out) noexcept
+{
+    bool fed_any = false;
+    u32 dropped = 0u;
+    for (u32 i = 0u; bytes != nullptr && i < len;)
+    {
+        u32 used = 1u;
+        const u32 cp = ::duetos::util::Utf8DecodeNext(bytes + i, len - i, &used);
+        i += used;
+        if (cp < 0x80u)
+        {
+            fed_any = feed(static_cast<char>(cp)) || fed_any;
+        }
+        else
+        {
+            // GAP: app text buffers (Notes, Files prompts, Browser URL) are
+            // ASCII-only, so non-ASCII commits (kana, dead-key accents) are
+            // dropped whole - revisit with a UTF-8 Notes buffer.
+            ++dropped;
+        }
+    }
+    if (dropped_out != nullptr)
+    {
+        *dropped_out = dropped;
+    }
+    return fed_any;
+}
+
 /// Notify both `GlobalA11yCompositor()` and `GlobalImeInputBridge()` that
 /// `window_id` closed, releasing all owned child accessibility nodes and
 /// clearing any session IME focus/overlay attached to `window_id`.
@@ -196,6 +234,101 @@ bool UiFlushPendingAudioCues();
 /// double-feeding `ImeFeedKey` ahead of `KbdReaderTask`.
 void UiNotifyHidKeyInjected(u32 session_id, u16 keycode, u8 modifiers, bool is_release);
 
+// ---- Narrator output: on-screen caption strip --------------------------
+//
+// The screen reader's user-visible output. With narrator output enabled,
+// every drain publishes the drained utterances as one caption that
+// `DesktopCompose` paints as a high-contrast strip above the taskbar / OSK
+// for `kNarrationCaptionHoldTicks`. Off by default, so a default boot is
+// visually unchanged; Settings > Display (R) and the `a11y.screen_reader`
+// SESSION.CFG key turn it on.
+//
+// GAP: captions are the only output - no speech, no serial / braille sink.
+// Revisit with the Roadmap TTS item (the engine must not be GPL).
+//
+// Thread affinity: all functions take only this TU's leaf spinlock (never
+// held across a11y, framebuffer or serial calls), so they are safe under
+// `CompositorLock()`. `UiRenderNarrationCaption` draws and so belongs to the
+// compose path (caller holds `CompositorLock()`).
+
+/// Ticks a caption stays up after it is posted (5 s at the 100 Hz tick).
+inline constexpr u64 kNarrationCaptionHoldTicks = 500u;
+
+struct NarrationCaptionRect
+{
+    u32 x = 0u;
+    u32 y = 0u;
+    u32 w = 0u;
+    u32 h = 0u;
+    u32 cells = 0u; // 8-px text cells that fit (the caption is cut to this)
+    bool valid = false;
+};
+
+/// Turn narrator output (captions) on or off. Turning it off also drops the
+/// current caption.
+void UiSetNarratorOutputEnabled(bool enabled);
+[[nodiscard]] bool UiNarratorOutputEnabled();
+
+/// Copy the caption that should be on screen now into `out` (NUL-terminated,
+/// never cut inside a UTF-8 sequence). Returns true iff narrator output is
+/// enabled, a caption was posted, and its hold time has not run out.
+/// `out_seq` (optional) receives the caption's sequence number, which
+/// changes with every post.
+bool UiGetNarrationCaption(char* out, u32 cap, u32* out_seq = nullptr);
+
+/// Drop the current caption now (lock screen, logout: the strip must not
+/// keep showing the previous user's text over the login gate).
+void UiClearNarrationCaption();
+
+/// Pure layout of the caption strip for a caption of `text_cells` 8-px cells:
+/// horizontally centred, `bottom_reserve` px (taskbar and/or OSK) kept free
+/// below it. Invalid when there is no text or the strip does not fit.
+[[nodiscard]] NarrationCaptionRect ComputeNarrationCaptionRect(u32 fb_w, u32 fb_h, u32 bottom_reserve,
+                                                               u32 text_cells) noexcept;
+
+/// 8-px cells `text` takes in the caption strip: one per code point below
+/// U+0800, two for everything above (kana and kanji are drawn full width
+/// from the fallback fonts). Null -> 0. Pure.
+[[nodiscard]] u32 UiNarrationCaptionCells(const char* text) noexcept;
+
+/// Bytes of `text` that fit in `max_cells` caption cells, never ending
+/// inside a UTF-8 sequence and never splitting a two-cell glyph. Pure.
+[[nodiscard]] u32 UiNarrationCaptionFitBytes(const char* text, u32 max_cells) noexcept;
+
+/// Paint the current caption (if any) into the compose buffer. Returns true
+/// iff a caption was due and had a valid layout (counted in
+/// `captions_rendered`); under `DUETOS_HOST_TEST` nothing is drawn.
+bool UiRenderNarrationCaption(u32 fb_w, u32 fb_h, u32 bottom_reserve);
+
+/// Whether IME narration (preedit, candidate, commit) may quote the composed
+/// text. Off by default and after `UiResetLiveHooks`: the narrator then says
+/// only how many characters there are, which is what a password prompt or a
+/// masked field must get. The key loop turns it on only while the focused
+/// window is a plain text editor (Notes) and off for every other target
+/// (the terminal can be at a password argument, the browser in a form).
+/// Leaf lock only; safe under `CompositorLock()`.
+void UiSetImeTextNarrationAllowed(bool allowed);
+[[nodiscard]] bool UiImeTextNarrationAllowed();
+
+/// App hook: keyboard focus moved to `widget_id` of `window_id`. Registers
+/// the widget (with `role` / `name`) if the app has not, and never renames
+/// an existing one, so localized label bindings survive. Queues the focus
+/// utterance and drains it with the non-blocking deferred variant, so it is
+/// safe under `CompositorLock()`. No-op returning false while narrator
+/// output is off.
+bool UiNotifyWidgetFocused(u32 window_id, u32 widget_id, accessibility::A11yRole role, const char* name);
+
+/// App hook: the value shown by `widget_id` changed to `value`. Same
+/// registration, locking and no-op rules as `UiNotifyWidgetFocused`.
+bool UiNotifyWidgetValueChanged(u32 window_id, u32 widget_id, accessibility::A11yRole role, const char* name,
+                                const char* value);
+
+#if defined(DUETOS_HOST_TEST)
+/// Host tests only: set the tick value the caption hold timer reads (the
+/// kernel reads `arch::TimerTicks()`).
+void UiTestSetNarrationClock(u64 ticks);
+#endif
+
 /// Copy the most recently drained narration text into `out` (NUL-terminated).
 /// Returns true iff a non-empty narration has been drained since reset.
 bool UiGetLastDrainedNarration(char* out, u32 cap, bool* out_assertive = nullptr);
@@ -203,7 +336,8 @@ bool UiGetLastDrainedNarration(char* out, u32 cap, bool* out_assertive = nullptr
 /// Read a consistent snapshot of live UI hook diagnostic counters.
 [[nodiscard]] UiLiveHookStats UiGetLiveHookStats();
 
-/// Reset cached overlay, last drained narration, and hook stats.
+/// Reset cached overlay, last drained narration, narrator output (back to
+/// off, caption dropped), IME text narration (back to hidden), and hook stats.
 /// When `reset_bridges` is true, also resets `GlobalA11yCompositor()` (with
 /// `screen_reader_enabled`), `GlobalImeInputBridge()`, and locale state.
 void UiResetLiveHooks(bool reset_bridges = false, bool screen_reader_enabled = false);

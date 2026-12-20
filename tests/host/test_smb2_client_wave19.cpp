@@ -795,7 +795,9 @@ void TestWave19ReviewHardening()
         const u32 mh = Smb2RegisterMount("ovf", "/smb/ovf", "srv", "sh", cli, false);
         EXPECT_TRUE(mh != kSmb2InvalidHandle);
         const u8 two_bytes[2] = {'x', 'y'};
-        EXPECT_EQ(Smb2WriteFile(mh, "/f.bin", ~0ULL, two_bytes, 2u, true), -1);
+        // The second chunk's offset would wrap, so the loop stops; the one
+        // byte the server already acknowledged is reported, not -1 (BS7).
+        EXPECT_EQ(Smb2WriteFile(mh, "/f.bin", ~0ULL, two_bytes, 2u, true), 1);
         EXPECT_TRUE(Smb2UnregisterMount(mh));
     }
 

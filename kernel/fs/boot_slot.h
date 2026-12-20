@@ -158,10 +158,17 @@ void SelfTest();
 //
 // Consumers: `slotinfo` shell command, the updater's fallback when
 // the ESP has no state file, the installer.
+//
+// Locking: the in-RAM copy is guarded by a private leaf IRQ-saving
+// spinlock inside boot_slot.cpp, so CurrentState / SetCurrentState never
+// observe or publish a torn State. CurrentState -> modify ->
+// SetCurrentState is NOT atomic (only the boot-thread cmdline hand-off
+// does that, before the heartbeat and shell run), and the lock does not
+// serialise load/modify/persist of the ESP record; see updater.cpp.
 // ---------------------------------------------------------------
 
 /// Snapshot of the current boot-slot state. Cheap (struct copy).
-/// Safe from any kernel context.
+/// Takes a leaf spinlock; safe from any non-NMI kernel context.
 State CurrentState();
 
 /// Replace the in-RAM current state. Called by the boot-loader
@@ -204,14 +211,16 @@ inline constexpr u64 kGrubEnvBytes = 1024;
 inline constexpr u8 kGrubEnvTriesMax = 3;
 
 /// `GrubCfgGenerate` never needs more than this many bytes of
-/// output buffer (three static menuentries, header comments and the
-/// grubenv try-budget script).
-inline constexpr u64 kGrubCfgCapacity = 2048;
+/// output buffer (video setup, the GRUB EFI heap-headroom function,
+/// three static menuentries, header comments and the grubenv
+/// try-budget script).
+inline constexpr u64 kGrubCfgCapacity = 3072;
 
 /// `GrubCfgGenerateWithRoot` never needs more than this many bytes of
-/// output buffer (three menuentries with `search --no-floppy` + UUIDs/hints
-/// and the grubenv try-budget script).
-inline constexpr u64 kGrubCfgWithRootCapacity = 3072;
+/// output buffer (video setup, heap-headroom function, three menuentries
+/// with `search --no-floppy` + UUIDs/hints and the grubenv try-budget
+/// script).
+inline constexpr u64 kGrubCfgWithRootCapacity = 4096;
 
 /// Optional GRUB root-device / UUID search configuration for
 /// `GrubCfgGenerateWithRoot`. Eliminates the hardcoded `(hd0,gptN)`
@@ -230,9 +239,12 @@ struct GrubRootConfig
 /// nullptr for invalid slots.
 const char* SlotKernelPath(Slot s);
 
-/// Generate the full /boot/grub/grub.cfg payload for `state`:
+/// Generate the full /boot/grub/grub.cfg payload for `state`: a top-level
+/// video setup and the `duetos_heap_headroom` function (GRUB 2.12 EFI heap
+/// pad, same text as boot/grub/grub.cfg), then
 /// one menuentry per slot (entry 0 = slot A, entry 1 = slot B)
-/// plus a legacy single-kernel entry (entry 2, system partition).
+/// plus a legacy single-kernel entry (entry 2, system partition). Every
+/// entry calls `duetos_heap_headroom` between `multiboot2` and `boot`.
 /// `set default` points at the slot the state machine wants booted
 /// next — `pending` while an install is in flight with tries left,
 /// otherwise `active`. `set fallback` lists the opposite slot and
@@ -251,6 +263,12 @@ u64 GrubCfgGenerate(const State& state, u8* buf, u64 buf_cap);
 /// or UUIDs fail-closed (returns 0). Passing `root_cfg == nullptr`
 /// produces the exact same output as `GrubCfgGenerate`.
 u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, u8* buf, u64 buf_cap);
+
+/// True when `buf[0..len)` is a whole generated grub.cfg: the generator's
+/// header, all three menuentries and the last entry's tail. Used to tell a
+/// torn / cut-off copy from a complete one when recovering a half-promoted
+/// boot file (`installer::RecoverBootSlotFiles`).
+bool GrubCfgLooksComplete(const u8* buf, u64 len);
 
 /// Generate /boot/grub/grubenv for `state`: exactly `kGrubEnvBytes` bytes
 /// in GRUB's environment-block format (the "# GRUB Environment Block"

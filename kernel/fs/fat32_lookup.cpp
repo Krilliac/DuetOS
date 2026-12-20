@@ -382,6 +382,26 @@ bool Fat32LookupPath(const Volume* v, const char* path, DirEntry* out)
     return false;
 }
 
+bool Fat32FindInDirByCluster(const Volume* v, u32 dir_cluster, const char* name, DirEntry* out)
+{
+    if (v == nullptr || name == nullptr || out == nullptr)
+        return false;
+    Fat32VolumeGuard guard(v);
+    FindCtx ctx;
+    ctx.want = name;
+    ctx.found = false;
+    VZero(&ctx.match, sizeof(ctx.match));
+    if (!WalkDirChain(*v, dir_cluster, &FindVisitor, &ctx))
+    {
+        KLOG_WARN_AS(::duetos::core::LogArea::FS, "fs/fat32", "find-in-dir: directory walk failed", "name", name);
+        return false;
+    }
+    if (!ctx.found)
+        return false;
+    CopyEntry(*out, ctx.match);
+    return true;
+}
+
 namespace internal
 {
 

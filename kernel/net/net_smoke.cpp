@@ -138,6 +138,8 @@ HttpGetResult DoHttpGet(Ipv4Address dst, const char* host_header, u32& out_statu
     const i32 sock = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
     if (sock < 0)
         return HttpGetResult::SendRejected;
+    // Small request/response flights: Nagle would park each tail behind the peer's delayed ACK (RFC 9293 3.7.4).
+    SocketSetTcpNodelay(static_cast<u32>(sock), true);
     if (!SocketConnect(static_cast<u32>(sock), dst, /*peer_port=*/80))
     {
         SocketRelease(static_cast<u32>(sock));

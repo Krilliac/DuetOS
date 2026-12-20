@@ -129,11 +129,74 @@ using namespace internal;
 
 // The public ownership-marker predicate (fat32.h). Lives here, next to the
 // gate that keys on it, so every TU set that links the mutators has it.
+namespace
+{
+// Out-of-band ownership registry (fat32.h Fat32OwnedRegistry*). Entry =
+// (device generation << 32) | block handle; 0 = empty (a live device's
+// generation is never 0; read through the generation source, so this file
+// has no block-layer dependency). Indexed like the volume registry.
+constinit u64 g_owned_registry[kMaxVolumes] = {};
+constinit u32 g_owned_enforced = 0;
+constinit Fat32GenerationFn g_owned_gen_fn = nullptr;
+
+u64 OwnedPack(u32 block_handle, u32 generation)
+{
+    return (u64(generation) << 32) | u64(block_handle);
+}
+} // namespace
+
+void Fat32OwnedRegistrySetGenerationSource(Fat32GenerationFn fn)
+{
+    AtomicStoreRelease(&g_owned_gen_fn, fn);
+}
+
+void Fat32OwnedRegistrySetEnforced(bool on)
+{
+    AtomicStoreRelease(&g_owned_enforced, on ? 1u : 0u);
+}
+
+bool Fat32OwnedRegistryEnforced()
+{
+    return AtomicLoadAcquire(&g_owned_enforced) != 0;
+}
+
+// GAP: nothing outside this file seeds the registry or calls SetEnforced(true), so enforcement is off and a forged volume_id+label still mounts owned (triage-B S14 OPEN). Also one slot per block_handle % kMaxVolumes: colliding owned handles evict each other (fails closed).
+bool Fat32OwnedRegistryAdd(u32 block_handle)
+{
+    const Fat32GenerationFn fn = AtomicLoadAcquire(&g_owned_gen_fn);
+    const u32 gen = (fn != nullptr) ? fn(block_handle) : 0u;
+    if (gen == 0)
+        return false;
+    AtomicStoreRelease(&g_owned_registry[block_handle % kMaxVolumes], OwnedPack(block_handle, gen));
+    return true;
+}
+
+void Fat32OwnedRegistryRemove(u32 block_handle)
+{
+    u64* const slot = &g_owned_registry[block_handle % kMaxVolumes];
+    const u64 cur = AtomicLoadAcquire(slot);
+    if (cur != 0 && static_cast<u32>(cur) == block_handle)
+        AtomicStoreRelease(slot, u64{0});
+}
+
+bool Fat32OwnedRegistryContains(u32 block_handle)
+{
+    const u64 cur = AtomicLoadAcquire(&g_owned_registry[block_handle % kMaxVolumes]);
+    if (cur == 0 || static_cast<u32>(cur) != block_handle)
+        return false;
+    const Fat32GenerationFn fn = AtomicLoadAcquire(&g_owned_gen_fn);
+    return fn != nullptr && static_cast<u32>(cur >> 32) == fn(block_handle);
+}
+
 bool Fat32VolumeIsDuetOsOwned(const Volume* v)
 {
     if (v == nullptr)
         return false;
     if (v->volume_id != kDuetOsVolumeId)
+        return false;
+    // Second factor (S14): the markers are forgeable, so with enforcement on
+    // the device must also be in the kernel's own RAM registry.
+    if (Fat32OwnedRegistryEnforced() && !Fat32OwnedRegistryContains(v->block_handle))
         return false;
     u32 i = 0;
     for (; kDuetOsVolumeLabel[i] != '\0'; ++i)
@@ -257,10 +320,9 @@ bool SubdirVisitor(u64, u32, const u8*, const DirEntry& e, void* cx)
 // directory below one? Breadth-first over directory chains only (files are
 // never read). Children are collected by one complete WalkDirOnDisk before the
 // next walk starts, so the shared volume scratch is never reused mid-walk.
-// Every walk here is WalkDirOnDisk, never WalkDirChain: WalkDirChain stops at
-// its 64th cluster and reports the walk complete, so a reserved directory
-// record past that point would be missed and its tree answered Free.
-// WalkDirOnDisk walks the whole chain (2 MiB FAT32 bound) and fails past it.
+// Every walk here is WalkDirOnDisk (the whole chain, bounded by the 2 MiB FAT32
+// directory limit; a longer or cyclic chain fails the walk, so the verdict is
+// never answered from a partial listing).
 Verdict ClusterInReservedTree(const Volume& v, u32 target)
 {
     u32 queue[kMaxReservedDirs];

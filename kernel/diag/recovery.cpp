@@ -1,4 +1,5 @@
 #include "diag/recovery.h"
+#include "util/compiler.h"
 
 #include "diag/fault_react.h"
 #include "diag/fma/ereport.h"
@@ -38,6 +39,27 @@ const char* ReasonString(DriverFaultReason reason)
 
 } // namespace
 
+namespace
+{
+
+// FNV-1a 64-bit over the driver name. The multiply wraps by design; only
+// this helper is exempt from the integer sanitizer, not DriverFault.
+DUETOS_NO_SANITIZE_UWRAP u64 DriverNameHash(const char* driver_name)
+{
+    u64 name_hash = 0xcbf29ce484222325ull; // FNV-1a 64-bit basis
+    if (driver_name != nullptr)
+    {
+        for (const char* p = driver_name; *p != '\0'; ++p)
+        {
+            name_hash ^= static_cast<u64>(static_cast<unsigned char>(*p));
+            name_hash *= 0x100000001b3ull;
+        }
+    }
+    return name_hash;
+}
+
+} // namespace
+
 void DriverFault(const char* driver_name, DriverFaultReason reason)
 {
     ++g_driver_fault_count;
@@ -54,15 +76,7 @@ void DriverFault(const char* driver_name, DriverFaultReason reason)
     // identifier for correlation; we don't need a perfect hash —
     // collisions only mean two distinct drivers get rolled up
     // together, which is still an actionable signal).
-    u64 name_hash = 0xcbf29ce484222325ull; // FNV-1a 64-bit basis
-    if (driver_name != nullptr)
-    {
-        for (const char* p = driver_name; *p != '\0'; ++p)
-        {
-            name_hash ^= static_cast<u64>(static_cast<unsigned char>(*p));
-            name_hash *= 0x100000001b3ull;
-        }
-    }
+    const u64 name_hash = DriverNameHash(driver_name);
     ::duetos::diag::fma::EreportPost(::duetos::diag::fma::EreportClass::DriverFault,
                                      ::duetos::diag::fma::EreportSeverity::Recoverable, name_hash,
                                      static_cast<u64>(reason), g_driver_fault_count, driver_name);

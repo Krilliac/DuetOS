@@ -57,7 +57,8 @@ This slice adds:
    retrofitting uid/role fields later.*
 2. **Grace leases:** per-process, 5 min default, **per-cap override**
    in role policy. The Process deadline is authoritative; the fixed
-   grace table stores prompt-suppression metadata only. A zero duration
+   grace table stores prompt-suppression metadata bound to the session
+   generation, the account and the Process that was approved. A zero duration
    cannot back ambient authority and fails closed with `NoLease`;
    `kCapFsWrite = 30 min` is the canonical long-grace example.
 3. **CLI trusted path:** reuse `LoginFeedKey`. Add `LoginMode::Elevate`
@@ -65,8 +66,9 @@ This slice adds:
    exists, no new input path needed.
 4. **GUI trusted path:** small modal drawn under the compositor lock.
    Same discipline as `LoginStart` (compositor lock + framebuffer
-   primitives). No Secure Attention Key yet — reserved as future work
-   when a real attack model demands it (see *Future work* below).
+   primitives). Ctrl+Alt+Del is the Secure Attention Key: it moves the
+   prompt onto the kernel's full-screen secure screen (see
+   *Secure Attention Key* below).
 5. **Win32 UAC mapping:** `NtAdjustPrivilegesToken` translates mapped
    privileges into kernel operations. Disable clears live authority,
    `SE_PRIVILEGE_REMOVED` permanently lowers the Process ceiling, and
@@ -85,9 +87,11 @@ This slice adds:
 shell `elevate FsWrite` or mapped Win32 token enable
   → BrokerRequestElevation(proc, kCapFsWrite)
      ├─ ceiling missing bit → CeilingDenied
+     ├─ no session → NoSession (one session + user snapshot for the request)
+     ├─ role policy denies → Denied (always first: no lease or row stands in)
      ├─ effective Process snapshot already has bit → Granted
-     ├─ live cache row → re-publish its original Process lease
-     ├─ role policy denies → Denied
+     ├─ live cache row for this Process, session generation and user
+     │    → re-publish its original Process lease
      ├─ zero grace / no monotonic clock → NoLease
      ├─ trusted password prompt fails → Cancelled / BadPassword
      └─ prompt succeeds
@@ -96,6 +100,21 @@ shell `elevate FsWrite` or mapped Win32 token enable
           └─ Granted
   → next privileged syscall consumes ProcessCapsSnapshot
 ```
+
+Requests snapshot one session (generation + user). A grace row re-publishes a
+lease only for the same Process, session generation and user. Every session
+write (login, logout, role change of the session user, user delete, serial
+mark, self-test window close) fires `AuthSetSessionChangeHook` ->
+`GraceCacheRevokeSession`, which revokes every lease granted under an earlier
+generation and raises a floor below which no lease installs. Removing a role
+membership revokes that user's leases (`GraceCacheRevokeUser`) and replacing
+the role table revokes all (`GraceCacheRevokeAll`). Rows that leave the cache
+for any reason except a passed deadline (eviction, init, expiry) revoke their
+lease, so no broker lease outlives its row; cache capacity (64) therefore
+bounds the number of concurrently live broker leases, and evicting the
+earliest-deadline row revokes its lease. Process teardown calls
+`GraceCacheForgetProcess`. Boot self-test `[broker-bind-selftest]` proves it.
+The role gate is re-checked after the password prompt, immediately before the lease is published, so a role removed while the prompt was open cannot gain a lease; the re-check also re-resolves the grace (a swap to a zero grace yields NoLease), and a revoke epoch (`GraceCacheRevokeEpoch`, bumped by every user/all revoke, snapshotted before the first gate) makes `GraceCacheGrantLease` refuse a grant that raced a revoke which found no row yet. `[broker-bind-selftest]` (and a second `[grace]` pass) run after the scheduler starts, not in the early security block: lease grants need a non-zero `MonotonicNs()`, and HPET/timekeeper come up after that block. A same-generation re-publish of a cached row (`GraceCacheTryGrant` after a disable) is refused by the strict lease replay watermark, by design.
 
 An ordinary syscall denial does not open an ambient prompt. The caller
 must use an explicit trusted elevation surface first.
@@ -263,18 +282,182 @@ input that never arrives, because the kernel ate the bytes.
 ## Anti-spoofing — GUI v1 (this slice)
 
 The GUI elevation modal is drawn by the broker under the compositor
-lock, same discipline as the boot login screen. Other windows cannot
-paint over it (the broker raises a `kElevationOverlay` z-layer above
-every app window). Keystrokes still demultiplex through `LoginFeedKey`.
+lock, same discipline as the boot login screen, and the keyboard reader
+task reads its keys straight from `Ps2KeyboardReadEvent`, so no window
+receives them. The modal is a panel painted once per keypress over the
+desktop. There is no overlay z-layer: a later compose can paint over it,
+and a full-screen surface can cover or imitate it. Its last line says
+`CTRL+ALT+DEL: VERIFY THIS PROMPT`.
 
-## Anti-spoofing — GUI v2 (deferred)
+## Secure Attention Key (Ctrl+Alt+Del)
 
-A future hardening: bind a Secure Attention Key (Ctrl+Alt+Del at the
-PS/2 driver level) that *always* shows the kernel-drawn broker prompt,
-so a paranoid user can force a known-good prompt rather than trusting
-that the current one is the broker's. The keycode and the
-broker-prompt syscall shape are reserved now so the future SAK
-implementation has the seams to plug into.
+Ctrl+Alt+Del is reserved by the kernel so a user can always get a screen
+that only the kernel can draw.
+
+**Reservation.** `Ps2KeyboardReadEvent` is the one function every key
+consumer reads from (PS/2 scan codes and the events USB HID, Bluetooth
+HID, virtio-input and the drsh desktop channel inject). Its last step is
+`SakFilter` (`kernel/drivers/input/secure_attention_key.h`): a Delete
+press with Ctrl and Alt held, from a local device, leaves as
+`kKeySecureAttention` and never as a Delete key; the key's repeats and
+its release are swallowed. The keypad Del key forms the chord too, and
+is no key otherwise. On a USB or Bluetooth keyboard the Delete key is HID
+usage `0x4C` (mapped to `kKeyDelete`) and the keypad Del is usage `0x63`
+(injected as `kKeyKeypadDelete`, which the filter turns into the chord's
+Delete or into `kKeyNone`); both report kinds (boot and NKRO) use the one
+usage table in `kernel/drivers/input/hid_keyboard.cpp`. Only
+a `kKeySourceLocal` event can form it: a remote-tagged event
+(`kKeySourceRemote`: drsh, virtio-console) stays a Delete key, and so
+does a key typed on the on-screen keyboard. The on-screen keyboard is
+driven by the pointer: a key a Remote pointer line pressed (drsh) is queued
+`kKeySourceRemote` and dispatched on the Remote line, and every other
+on-screen key is queued `kKeySourceOnScreen` (`OskToKeyEvent`,
+`kernel/drivers/video/osk_key_event.h`), dispatched on the Local line but
+never a local keyboard key. So its Ctrl+Alt+Del (and its Ctrl+Alt+K) is not
+proof of a person at a keyboard. An injected
+`kKeySecureAttention` is turned into `kKeyNone`. So no key injector can
+raise or fake the key. The broker's deferred-prompt wake-up event is
+tagged `kKeySourceInternal`: it is not a key, and the filter does not read
+its empty modifier mask as "Ctrl and Alt are up" (any process can cause
+that event by filing an elevation request). No syscall delivers `kKeySecureAttention` to user
+mode: the keyboard reader consumes it before any overlay, hotkey or
+window dispatch.
+
+If the chord's Delete release is lost (the 32-entry inject ring drops its
+oldest event when full, a PS/2 byte is dropped, a keyboard is unplugged
+with Delete held), the filter would take the next chord for auto-repeat.
+Any local event that shows Ctrl or Alt up ends that window, so the next
+Ctrl+Alt+Del is a new SAK.
+
+**What it does** (`kernel/security/secure_attention.{h,cpp}`,
+`SecureAttentionRun`, called by the keyboard reader):
+
+| Console state | Result |
+|---|---|
+| Desktop | Full-screen secure screen: says whether an elevation request is waiting (with its reason and origin), `ENTER` answers it there, `L` locks when a session is open, `ESC` returns. |
+| Inside a broker GUI prompt | The prompt moves onto the secure screen and the entry starts again: what was typed before the check is wiped and not used. |
+| Inside a broker TTY prompt | A notice that the console is kernel-drawn; the entry starts again. |
+| TTY console, no prompt | A notice, and a waiting request's prompt runs. |
+| Login gate up | The gate is repainted from kernel state. |
+| Security-guard modal up | Ignored (that modal is kernel-drawn and owns the screen). |
+
+While the secure screen is up, `DesktopCompose` repaints it instead of
+composing windows (`SecureAttentionScreenActive` / `SecureAttentionRepaint`),
+so a focused full-screen surface cannot cover it, and mouse clicks do not
+reach the hidden windows (a button release still reaches the on-screen
+keyboard, so a key held there is let go). Both owners of the screen act
+on local keyboard keys only (`kernel/security/secure_attention_policy.h`):
+the menu (`SakMenuKey`) and a broker GUI prompt that is on the screen
+(`SecurePromptActsOnKey`, checked in `DefaultPromptGui` before any key is
+handled). Remote keys and on-screen keyboard keys do nothing there: they
+cannot dismiss the menu or choose from it, and they cannot cancel, submit
+or edit the prompt, so a remote Esc cannot take the screen down right
+after the user raised it. A remote key read by the prompt still marks it
+as remote for the owner-presence check. If another task raises the login gate
+while the menu is up (idle lock, a logout from COM1 or drsh), the menu
+leaves at the next key event and hands that event to the gate
+(`SakMenuAction::YieldToGate`); it never acts on a key typed at the
+visible gate.
+
+**Painting.** Every secure-screen paint (the menu, a broker prompt on the
+screen, and the broker's v0 panel) is a composed frame:
+`SecureScreenPaintComposed` runs the painter between
+`FramebufferBeginCompose` and `FramebufferEndCompose`, then calls
+`FramebufferPresent`. The compositor only blits pixels where the new frame
+differs from its snapshot of the display, so a paint written straight to
+the live framebuffer is invisible to it and would stay on screen wherever
+the desktop did not change. When the owner hands the framebuffer back (to
+the desktop, the login gate or the menu) it calls
+`SecureScreenForceFullRepaint` first, so the next compose repaints every
+pixel it draws. After the user leaves the secure screen none of it,
+including the `DUETOS SECURE SCREEN` title bar, is on the display.
+
+Serial markers: `[sak] secure screen up pending=0|1`,
+`[sak] secure screen dismissed`, `[sak] lock requested`,
+`[sak] elevation prompt on the secure screen`,
+`[sak] login gate repainted`,
+`[sak] login gate took over the secure screen`,
+`[sak] selftest pass` (boot self-test).
+
+Limits:
+
+- GAP: code that draws without going through `DesktopCompose` (the cursor
+  sprite, toasts, a direct framebuffer blit) can still put pixels on the
+  secure screen until the next compose repaints it. That includes callers
+  with the scanout privilege (`HasScanoutPrivilege`,
+  `kernel/syscall/syscall_vk.cpp`), which write the live framebuffer
+  directly. The on-screen text therefore claims only that no window can
+  cover the screen and no application can read what is typed.
+- The on-screen keyboard cannot raise the key or act on the secure
+  screen, so a machine with no physical keyboard has no Secure Attention
+  Key. Pointer provenance is tracked (a Remote pointer's on-screen key is
+  Remote), but a Local-line on-screen key is still `kKeySourceOnScreen`,
+  not Local: accepting it would need a decision that a local pointer is
+  proof of presence.
+- The chord is evaluated per device. A PS/2 Delete uses the PS/2
+  keyboard's modifier state and a USB or Bluetooth Delete uses that
+  report's modifier byte, so Ctrl+Alt held on one keyboard and Del pressed
+  on another (a laptop's internal keyboard plus a USB keyboard) is not the
+  SAK and reaches the focused window as Delete. For the same reason, with
+  the chord held on one keyboard, a key event from a second keyboard that
+  shows Ctrl or Alt up re-arms the filter and the held key's next repeat
+  is a second SAK (the secure screen repaints).
+- GAP: a login gate raised by another task while a broker GUI prompt is
+  on the keyboard reader (not the SAK menu) still leaves the prompt
+  reading keys under the visible gate until the prompt ends.
+- "No injector can swallow the key" holds in full for the PS/2 keyboard
+  only. `Ps2KeyboardReadEvent` serves the PS/2 scan-code ring in turn with
+  the inject ring (after an injected event, a waiting scan-code byte goes
+  first), so a flood of injected keys delays a PS/2 Ctrl+Alt+Del by at
+  most one injected event per scan-code byte and cannot hold it off. USB,
+  Bluetooth and virtio-input keys reach the reader through the 32-entry
+  inject ring that remote injectors also use, and it drops its oldest
+  entry when full. A drsh desktop client that floods key events can push
+  such a keyboard's Ctrl+Alt+Del press out before it is read. The press
+  is lost, not forged; pressing the chord again raises the key.
+- GAP: the security-guard modal (`kernel/security/guard.cpp`,
+  `PromptUser`) still paints straight to the live framebuffer and does not
+  drop the compositor's snapshot when it ends, so parts of it can stay on
+  screen until the desktop under them changes. It is not a secure screen
+  and is not raised by the key.
+- With the Delete release lost and Ctrl+Alt never released, the next one
+  Ctrl+Alt+Del is still swallowed as auto-repeat; its own release re-arms
+  the filter.
+- virtio-input is tagged local, so the hypervisor can raise the key. It
+  cannot type a password the user did not type any more than before.
+- The secure screen shows only requests that use the deferred prompt slot
+  (a request raised off the keyboard reader task). A prompt already
+  running on the keyboard reader handles the key itself (table above).
+- The v0 modal GUI prompt (before Ctrl+Alt+Del) and the TTY prompt also
+  take local keyboard keys only: the broker's key loop records a
+  `kKeySourceRemote` key (the prompt is then marked remote) and drops every
+  non-Local key before it acts, so a remote or on-screen key can neither
+  type into nor cancel them. The secure-screen rule
+  (`SecurePromptActsOnKey`) is kept as its own check on top.
+- So a password cannot be typed on the on-screen keyboard into an
+  elevation prompt; the owner-presence check also refuses while a drsh
+  desktop channel is open (`kernel/security/local_presence.h`).
+- GAP: the GUI fuzzer and the GUI pentest (`kernel/security/gui_fuzz.cpp`,
+  `pentest_gui.cpp`) inject key events with no source tag, so they count
+  as local and can form the key or act on the secure screen. They are
+  armed from the kernel command line only, never from user mode.
+
+Host tests: `tests/host/test_lg_secure_attention.cpp` (filter and screen
+key policy), `test_lg_ps2_modifiers.cpp` (reservation in the real
+`Ps2KeyboardReadEvent`), `test_lg_osk_sak.cpp` (the real on-screen
+keyboard into its kernel sink, then the filter),
+`test_lg_broker_sak_prompt.cpp` (the real broker prompts),
+`test_lg_hid_sak.cpp` (USB boot and NKRO reports and the Bluetooth entry
+through the real HID decoder, then the filter),
+`test_lg_ps2_inject_fairness.cpp` (a full, refilled inject ring cannot
+hold off a PS/2 chord; the real rings and reader). Contract:
+`tools/test/test-sak-osk-provenance-contract.py`. Live: `tools/test/sak-smoke.sh [BUILD_DIR]` boots QEMU twice
+(desktop, TTY) and types Ctrl+Alt+Del on the emulated PS/2 keyboard. It
+also takes a QEMU screendump at each step and counts pixels: the secure
+screen's background and title bar must fill the display while it is up,
+and none of either may remain after each dismissal or on the login gate.
+`DUETOS_SAK_QEMU_DISPLAY` picks the display device (for example
+`-vga virtio`, which only shows a frame that was presented).
 
 ## Win32 facade routing
 
@@ -341,6 +524,34 @@ struct PasswordHashRecordV2 {
   password-derivation envelope the existing decoy path already
   smooths.
 
+## Win32 token prompts: attribution and cooldown (opus-sec-authz:6)
+
+The Win32 `SYS_TOKEN_ADJUST` enable path builds its `BrokerRequest` with
+`BuildElevationRequest` (`kernel/subsystems/win32/token_syscall.cpp`): the
+prompt's FROM line reads `pid <N>: <image name>` (`security/broker_origin.h`,
+control bytes shown as `?`), and the request sets `rate_limit`. After a
+Cancelled or BadPassword outcome the same pid gets `RateLimited` (no prompt)
+for 10 s (`security/broker_cooldown.h`, 8 slots, own spinlock). The shell's
+`elevate` is exempt. A fixed cooldown still lets one pid prompt once per 10 s
+indefinitely; that residual rate is accepted. Refusing requests from processes
+without a foreground window was rejected: background services elevate
+legitimately and "foreground" would couple `security/` to the compositor.
+
+## Session-bound requests
+
+A broker request is bound to the session it resolved. The user name is copied
+with the session generation in one `g_auth_lock` hold (`AuthCurrentSessionUser`);
+the role gate, the grace row, the password check and the lease all act for that
+session. A login, logout or COM1 re-mark while the prompt is up
+returns `NoSession` before `AuthVerify` runs (a role change does not move the generation: it is caught after the verify, as `Denied`), so the typed text (possibly
+another user's password) is neither verified for nor counted as a failed
+attempt against the original account; the generation is checked again after the
+KDF and before the lease is published. `AuthCurrentUserName` is display-only
+(the pointer aliases the live session slot); authority paths copy the name with
+`AuthCurrentSessionUser` and re-check the generation.
+`BrokerSessionBindingSelfTest` leg F covers the session swap. The desktop
+prompts ignore keys the drsh desktop channel injected (Remote source).
+
 ## Known Limits / GAPs
 
 - **RBAC persistence backend & SMP locking:** on an installed system volume,
@@ -365,6 +576,152 @@ struct PasswordHashRecordV2 {
   operations are serialized under `g_rbac_lock` (and persistence I/O under
   `g_rbac_persist_mutex` outside `g_rbac_lock`). See [Sealing](Sealing.md) and
   `tests/host/test_rbac_sealed_w4.cpp`.
+
+## Memberships follow accounts
+
+Memberships are keyed by account name, but the account table owns the name.
+`RbacAddMembership` grants to an account, not a name: it reads the account's
+identity (`AuthAccountIdentity`: an in-RAM id, unique for the boot, assigned
+whenever a slot becomes an account by seed, create or snapshot import, never
+sealed; `password_gen` is not one, since every password change moves it),
+refuses a name with no account, and adds the role as a *pending* bit. It then
+reads the identity again (outside `g_rbac_lock`: lock order) and keeps the bit
+only if the name is still the same account; a `userdel` plus `useradd` of the
+name that finished in between makes it undo the add and fail. A pending bit is
+invisible: `ExportPlainPayload` leaves it out (so no save, by any caller, writes
+it), and `RbacResolveElevation`, `RbacIsMember` and `RbacAccountRoleMask` skip
+it. The undo is therefore a RAM-only change: a store exported while the bit was
+pending does not hold it, and no cleanup save can fail and leave it there for the
+recreated account. A purge, role removal or table import cancels the pending
+entries it overrides, and their owner then fails without touching the table. At
+most eight grants can be pending at once (more fail).
+A call whose re-check passes marks every other pending entry for the same name
+and role `keep_bit`: the bit is now the current account's grant. A `keep_bit`
+entry no longer hides the bit (the confirming call's save writes it, and a later
+grant of that role sees it as held), and its owner never clears it, even when its
+own re-check fails. Without that, a stale grant (captured the old account, added
+first) and a fresh one (captured the recreated account, added while the stale
+bit hid the role) could end with the fresh call reporting success and saving a
+store without the bit, then the stale call's undo clearing it.
+`tests/host/test_auth_persist_wave22.cpp` `TestGrantBoundToAccountIdentity`
+races both orderings through `RbacSetGrantRaceHookForTest`;
+`TestConfirmedGrantSurvivesStaleGrant` races a stale and a confirmed grant in
+both resolve orders.
+`AuthDeleteUser` and `AuthAddUser` both drop every membership row for the name
+after releasing `g_auth_lock` (lock order: never auth -> rbac), so a new account
+always starts with no roles whatever an older sealed `RBAC.DUE`, a crash or the
+attach order left behind. `AuthAddUser` purges *before* the account exists: it
+first claims the name in a reservation table under `g_auth_lock` (refusing an
+existing name, a second create of the same name and a full table; a claim holds
+a table slot), then purges, hashes the password, and turns the claim into the
+account in one hold. A claimed name is not an account: no lookup, login, export
+or auth save sees it and `RbacAddMembership` refuses it, so no save made by
+another admin's `userdel` / `passwd` or a hash-upgrade login can persist the
+account before its stale rows are gone, and there is nothing to roll back. The
+purge fails closed: `RbacRemoveAllMemberships`
+reports `PersistFailed` when the sealed store could not be rewritten, the name
+is then marked purge-pending (retried on the next call for it and on any later
+successful save that exported the live table after the mark), `AuthAddUser`
+releases its claim and refuses the account while the old row may still be in
+the store, and `AuthDeleteUser` logs a warning (the
+account is deleted either way). Each purge-pending mark carries a sequence
+number; `SaveTracked` reads the sequence before `RbacSavePersisted` exports the
+table and, on success, retires only marks no newer than that, so a purge whose
+own save failed while another save was finishing keeps its mark (the store just
+written still holds its row). `RbacPruneOrphanMemberships` drops every row
+whose name has no account and persists the result; it runs in `RbacInit` after a
+restore, and after `SealBootAttach` restores `RBAC.DUE` only when the account
+table itself came from the durable auth store (a prune against auth's seeded
+defaults would delete real rows; `tests/host/test_seal_boot_s4.cpp`
+`TestOrphanPruneOnlyAfterDurableRestores` pins all 16 auth x RBAC attach
+outcomes).
+
+While the sealed `AUTH.DUE` exists but is attached unusable for the boot (it
+does not authenticate, is rolled back, or the counter / volume errors;
+`AuthAccountTableBlocked()`), the account table
+is the RAM-only seeded one while `RBAC.DUE` may have been restored and stays
+writable. Because rows are keyed by name, a RAM-only account named like a
+durable one would purge that account's stored rows, and roles granted to it
+would be saved and apply to the durable account at the next boot. `AuthAddUser`
+therefore refuses every new account in that state (the auth-side twin of the
+`RBAC.DUE` rule below), checked at the claim and again at the insert. An admin
+who replaces the blocked store (`unlock --auth-store`,
+`AuthReplaceUnreadableStore`) makes the table durable and creates work again.
+The locked mode (`AuthSealedStoreUnavailable`) is not refused: RBAC is locked
+with it. Neither is `MigrationFailed` (no `AUTH.DUE` yet, so no durable account
+shares a name with a RAM one). Boot self-tests that create accounts skip those
+legs in this state instead of panicking. Attaching `RBAC.DUE` read-only instead was ruled out (see
+Design-Decisions): it drops the durable role policies for the boot and could not
+purge stale rows after the auth store is replaced.
+
+RBAC writes are held in RAM in the same state. `RbacSavePersisted` (the one
+write path: `SaveTracked`, `RbacSyncPersisted`, the prune and the `NoStore`
+migration in `RbacAttachSealedStore` all go through it) refuses while
+`AuthAccountTableBlocked()`, so `roleadd`, `roledel`, `userdel`, a new role or
+any explicit sync on the seeded `admin` / `guest` change the live table for the
+boot only, and `RBAC.DUE` keeps the durable accounts' rows. Without that, an
+offline byte flip in `AUTH.DUE` plus the seeded admin's one-time password (shown
+on the local login) let `roleadd guest root` be saved and hand root to the
+durable `guest` at the next good boot. The shell says so (`ROLEADD: NOT SAVED`,
+`ROLEDEL: NOT SAVED`, `USERDEL: NOT SAVED`; `[seal] auth store present but
+unusable: accounts and RBAC changes RAM-only`), and `SaveTracked` logs a warning.
+Purge-pending marks are still set in this mode: a refused purge or role removal
+leaves `RBAC.DUE` holding rows the live table dropped (`userdel guest` drops the
+durable guest's rows only from RAM). Creates are refused for the boot anyway,
+but after an admin replaces the auth store a `useradd guest` would otherwise
+find no live row, skip the save and get the stored rows back at the next boot;
+the mark makes that create rewrite the store first. `AuthReplaceUnreadableStore`
+then writes the live RBAC table (`RbacSyncPersisted`, which retires the marks the
+write covers), so a `roledel` held in RAM is not undone by the next boot. If that
+write fails (`RBAC.DUE` blocked or unavailable this boot, or a write error) the
+replace still resumes account persistence but returns
+`AuthReplaceResult::ReplacedRbacUnsaved`, not `Replaced`: the marks stay, and
+`UNLOCK --AUTH-STORE` prints `RBAC NOT SAVED` with what to do (a write error is
+retried by the next `roleadd` / `roledel`; with an unusable `RBAC.DUE`, check
+`roles` after the next boot and redo the changes) instead of `CHANGES ARE SAVED
+AGAIN`. The RBAC snapshot boot self-test skips its sync and simulated-reboot leg
+in this state: the sync is refused, and the wipe would drop the changes held in
+RAM.
+
+While `RBAC.DUE` is attached but blocked for the boot (it does not
+authenticate, is rolled back, or the counter / volume errors), the live table
+holds only the seeded rows and the store's rows were never loaded. An empty live
+row then proves nothing, so `RbacRemoveAllMemberships` returns `PersistFailed`
+for every name and `AuthAddUser` refuses every new account until a boot can use
+the store; `AuthDeleteUser` still deletes (with a warning) and leaves the name
+purge-pending. The unavailable mode (`RbacSealedStoreUnavailable`: the key file
+could not be unlocked, so auth is RAM-only too) does not block creation, since
+nothing durable is written that boot.
+
+`roledel` (`RbacRemoveMembership`) returns `RbacRemoveResult`: `NotMember`,
+`Removed`, or `PersistFailed` when the store could not be rewritten. The role is
+gone from the live table either way; on `PersistFailed` the name is marked
+purge-pending (so the next change rewrites the store) and the shell prints
+`ROLEDEL: FAILED TO SAVE ...` instead of reporting success, because the store
+would hand the role back at the next boot. `RbacPurgePending(name)` reports the
+mark.
+
+The boot self-test's account leg (`RbacSelfTest`) needs the purge of a planted
+stale row to be saved. With no hardware entropy yet (no RDRAND/RDSEED, TPM and
+virtio-rng credit come later in boot) the RAM-only store has no seal key, so the
+self-test then expects `AuthAddUser` to fail closed (no account, purge pending)
+and skips the remaining account legs instead of panicking.
+
+The old `user` -> `developer` seed is gone; only `admin` -> `root` and
+`guest` -> `sandbox` are seeded. Existing installs where an admin created an
+account literally named `user` keep the row (it cannot be told from an
+intentional grant): review with `roles` and `roledel`.
+
+`guard on|advisory|enforce|off` and `guard except add|del` need an admin line
+(`RequireAdmin`), not `kCapDebug`, because the `developer` role holds
+`kCapDebug`. Tests: `tests/host/test_auth_persist_wave22.cpp`
+(`TestRbacMembershipsFollowAccounts`, `TestRbacBlockedStoreRefusesNewAccounts`,
+`TestRbacRoleRemovalThatCannotPersistIsReported`,
+`TestAuthAddUserPurgeWindowHidesAccount`, `TestBlockedAuthStoreRefusesNewAccounts`,
+`TestConcurrentFailedPurgeMarkSurvivesSave`, `TestBlockedAuthStoreHoldsRbacWritesInRam`,
+`TestReplaceReportsUnsavedRbacStore`, `TestGrantBoundToAccountIdentity`,
+`TestConfirmedGrantSurvivesStaleGrant`), `tests/host/test_auth_sealed_s4.cpp`,
+`tools/test/check-shell-authz-lines.sh`.
 
 ## Related pages
 

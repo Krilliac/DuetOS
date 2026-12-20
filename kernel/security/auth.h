@@ -210,6 +210,11 @@ struct AuthSessionSnapshot
 /// ownership.
 AuthSessionSnapshot AuthCurrentSession();
 
+/// AuthCurrentSession plus the session user's name, copied under the same
+/// acquisition of the auth lock so the name and the generation describe one
+/// session. `out_user` receives "" when no session is open. Same context rules.
+AuthSessionSnapshot AuthCurrentSessionUser(char* out_user, u32 out_cap);
+
 /// The line owns the session: one is open AND it was opened on the console
 /// this line arrived on. Commands that act on the session's own authority
 /// (shell `elevate`, which may prompt for the session user's password and
@@ -235,8 +240,10 @@ constexpr bool AuthSnapshotAdminOnLine(const AuthSessionSnapshot& snapshot, Auth
 
 /// Admin gate for desktop actions (GUI apps, menus, the Control Center,
 /// desktop icons): the input came from the machine's own keyboard and mouse,
-/// so it is a Local line. A COM1 or drsh admin session does not give whoever
-/// sits at the local desktop admin rights. One snapshot, same contract as
+/// so it is a Local line, unless the dispatching task is bound to another line
+/// (input the drsh desktop channel injected: DesktopInputLine). A COM1 or drsh
+/// admin session does not give whoever sits at the local desktop admin rights,
+/// and a drsh desktop client does not act as the local admin. One snapshot, same contract as
 /// AuthCurrentSession.
 bool AuthLocalConsoleIsAdmin();
 
@@ -282,6 +289,10 @@ bool AuthSelfTestAdminPassword(char* out, u32 cap);
 bool AuthIsAuthenticated();
 
 /// NUL-terminated username of the active session, or "" if none.
+/// Display and diagnostics only: the pointer aliases the live session slot,
+/// which a later login rewrites, so it may change after return. An authority
+/// decision (role gate, password re-entry, per-user path) must use
+/// AuthCurrentSessionUser and re-check the snapshot generation before acting.
 const char* AuthCurrentUserName();
 
 /// Role of the active session. Returns Guest if no session.
@@ -330,12 +341,59 @@ void AuthLogout();
 /// allocation; logs after the lock drops.
 bool AuthLogoutIfGeneration(u64 generation, char* ended_user, u32 ended_user_cap);
 
+/// Session-change notification. `hook` runs in task context with no auth lock
+/// held, after any write to the session slot (login, logout, role change of the
+/// session user, self-test window close, deletion of the session user), with the
+/// session generation current at delivery. Several changes may coalesce into one
+/// call; generations only grow. The elevation grace cache uses it to revoke
+/// broker leases granted under an earlier session (security/grace.h).
+/// Last writer wins; nullptr disables.
+using AuthSessionChangeHook = void (*)(u64 session_generation);
+void AuthSetSessionChangeHook(AuthSessionChangeHook hook);
+
+/// Session-wipe notification. `hook` runs in task context with no auth lock
+/// held, after AuthDeleteUser ended the session of the account it deleted (a
+/// deletion ends the session without a logout, so no logout path wipes the
+/// ended user's shell history and console output). The shell registers
+/// ShellHistorySecureWipe plus the console-output scrub here. Last writer
+/// wins; nullptr disables.
+using AuthSessionWipeHook = void (*)();
+void AuthSetSessionWipeHook(AuthSessionWipeHook hook);
+
+/// True when the most recent AuthSavePersisted failed (allocation, entropy,
+/// backend write, blocked or locked store); cleared by the next success. The
+/// account mutators (AuthAddUser, AuthDeleteUser, AuthChangePassword, ...)
+/// keep their RAM change when the save fails and cannot report it through
+/// their own bool, so a caller that wants to tell the user "not saved" asks
+/// this after the mutation. Takes g_auth_lock; any task context.
+bool AuthLastSaveFailed();
+
+/// Number of AuthSavePersisted failures since boot (monotonic).
+u32 AuthSaveFailureCount();
+
 /// Create a new account. Returns false if the table is full, the
-/// username already exists, the name is empty, exceeds the length
-/// cap, or contains a non-printable / whitespace character.
+/// username already exists (or another AuthAddUser is creating it), the
+/// name is empty, exceeds the length cap, or contains a non-printable /
+/// whitespace character; while AuthAccountTableBlocked(); and when the
+/// name's stale RBAC rows cannot be purged from the store. The purge runs
+/// before the account exists, so nothing sees or saves it until then.
 /// Caller-side policy (only Admin may call this) is enforced by
 /// the shell command, not here — the kernel API is pure data.
 bool AuthAddUser(const char* username, const char* password, AuthRole role);
+
+/// True while an account named `username` exists. Cheap (no KDF), takes
+/// g_auth_lock briefly; never call it while holding g_auth_lock. RBAC uses
+/// it so role memberships only ever name current accounts.
+bool AuthAccountExists(const char* username);
+
+/// Identity of the account named `username`: a non-zero in-RAM id, unique for
+/// the boot, assigned each time a slot becomes an account (seed, create,
+/// snapshot import) and never sealed. A name that is deleted and created again
+/// gets a new id, so a caller that captures it, works outside g_auth_lock and
+/// reads it again can tell "still the same account" from "same name". Returns
+/// false (and leaves `*out_id`) when no such account exists. Same locking as
+/// AuthAccountExists.
+bool AuthAccountIdentity(const char* username, u64* out_id);
 
 /// Delete an account by name. Returns false if the user doesn't
 /// exist or is the last admin. Deleting the currently-logged-in
@@ -491,6 +549,16 @@ bool AuthLoadPersisted();
 /// refuses until an admin calls AuthReplaceUnreadableStore.
 bool AuthPersistenceBlocked();
 
+/// True while the attached sealed AUTH.DUE exists but is unusable this boot
+/// (AuthSealedAttach::Blocked: unreadable, rolled back, counter or I/O error)
+/// and no admin has replaced it: the account table is RAM-only seeded defaults
+/// while durable accounts exist, so AuthAddUser refuses every create and
+/// RbacSavePersisted refuses every write (RBAC.DUE rows are keyed by name; RBAC
+/// changes stay in RAM). False for a locked (Unavailable) store and for
+/// MigrationFailed (no AUTH.DUE yet). Boot self-tests skip account legs.
+/// Takes g_auth_lock; never call it with g_auth_lock or g_rbac_lock held.
+bool AuthAccountTableBlocked();
+
 /// Outcome of AuthReplaceUnreadableStore.
 enum class AuthReplaceResult : u8
 {
@@ -502,6 +570,11 @@ enum class AuthReplaceResult : u8
     BadPassword,    // the admin's password re-entry failed (counts toward lockout)
     SessionChanged, // the session ended / changed while the password was checked
     SaveFailed,     // the write failed; persistence stays blocked, store intact
+    // Store overwritten and persistence resumed, but the RBAC changes held in
+    // RAM while the account table was blocked could not be written (RBAC.DUE
+    // blocked or unavailable this boot, or a write error): RBAC.DUE still holds
+    // the pre-block roles, and the purge marks stay set for the next save.
+    ReplacedRbacUnsaved,
 };
 
 /// Admin recovery for an unreadable store: overwrite it with the current
@@ -512,7 +585,10 @@ enum class AuthReplaceResult : u8
 /// session's channel (the GuardPromptAcceptsChannel rule: a serial line can
 /// never act for a local admin, nor the reverse). Then the session's admin
 /// must re-enter `password`. The session is re-checked unchanged under the
-/// persist mutex, in the same locked step that commits to the write.
+/// persist mutex, in the same locked step that commits to the write. When the
+/// replaced store was an unusable attached AUTH.DUE (AuthAccountTableBlocked),
+/// the RBAC changes held in RAM meanwhile are then written (RbacSyncPersisted);
+/// when that write fails the result is ReplacedRbacUnsaved, not Replaced.
 AuthReplaceResult AuthReplaceUnreadableStore(AuthChannel from, const char* password);
 
 // ---------------------------------------------------------------------
@@ -572,6 +648,15 @@ void AuthSealedStoreUnavailable();
 /// Deliberately absent from kernel builds - a running kernel never
 /// detaches the sealed store (that would reopen the public-key fallback).
 void AuthSealedResetForTest();
+
+/// Host tests only: copy the RAM-only default store (the sealed envelope the
+/// default backend keeps in memory) into `out`; returns its length, 0 when
+/// empty or `cap` is too small.
+u32 AuthRamStoreCopyForTest(u8* out, u32 cap);
+
+/// Host tests only: replace the RAM-only default store with `data` (a
+/// pre-existing store from an earlier boot). False if it does not fit.
+bool AuthRamStoreSetForTest(const u8* data, u32 len);
 #endif
 
 /// Clear the built-in persisted sealed store (test helper for simulating a

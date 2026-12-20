@@ -84,6 +84,7 @@
 #include "util/debug_assert.h"
 #include "util/string.h"
 #include "util/compiler.h"
+#include "util/wrap_arith.h"
 
 namespace duetos::subsystems::linux
 {
@@ -7906,6 +7907,35 @@ u64 SchedCurrentKernelStackTop()
     return reinterpret_cast<u64>(self->stack_base) + self->stack_size;
 }
 
+bool SchedNmiCurrentTaskSample(u64* stack_lo, u64* stack_hi, u64* pid)
+{
+    *stack_lo = 0;
+    *stack_hi = 0;
+    *pid = 0;
+    // NMI context: IF is irrelevant (NMIs are not maskable by CLI), so do
+    // not use Current() / CurrentCpuPinned, whose pin bookkeeping is a
+    // non-atomic per-CPU RMW the interrupted code may be in the middle of.
+    // CurrentCpu() is lock- and log-free (its non-kernel-GSBASE fallback
+    // resolves through the LAPIC id and bumps one atomic counter).
+    if (!cpu::BspInstalled())
+    {
+        return false;
+    }
+    const Task* const t = __atomic_load_n(&cpu::CurrentCpu()->current_task, __ATOMIC_RELAXED);
+    if (t == nullptr)
+    {
+        return false;
+    }
+    const core::Process* const p = t->process;
+    *pid = (p != nullptr) ? p->pid : 0;
+    if (t->stack_base != nullptr && t->stack_size != 0)
+    {
+        *stack_lo = reinterpret_cast<u64>(t->stack_base);
+        *stack_hi = *stack_lo + t->stack_size;
+    }
+    return true;
+}
+
 u64 SchedPublishCurrentKernelStackTop()
 {
     // One pin from the task read through both stores: TssSetRsp0 resolves
@@ -12998,7 +13028,7 @@ bool TlbMigratePinCurrentTo(u32 cpu_id)
         {
             return true;
         }
-        if (static_cast<i64>(SchedNowTicks() - deadline) >= 0)
+        if (util::CounterReached(SchedNowTicks(), deadline))
         {
             return false;
         }
@@ -13146,7 +13176,7 @@ bool RunTlbMigrateProbe(bool* skipped)
         {
             break;
         }
-        if (static_cast<i64>(SchedNowTicks() - deadline) >= 0)
+        if (util::CounterReached(SchedNowTicks(), deadline))
         {
             KLOG_WARN("sched/selftest", "tlb-migrate probe timed out");
             return false;
@@ -13250,7 +13280,7 @@ void SchedReaperRaceSelfTest()
             {
                 break;
             }
-            if (static_cast<i64>(SchedNowTicks() - drain_deadline) >= 0)
+            if (util::CounterReached(SchedNowTicks(), drain_deadline))
             {
                 reap_ok = false;
                 break;
@@ -13297,7 +13327,7 @@ void SchedReaperRaceSelfTest()
             const u64 ready_deadline = SchedNowTicks() + kReaperRaceTimeoutTicks;
             while (g_reaper_race_state.ready_count < spawned)
             {
-                if (static_cast<i64>(SchedNowTicks() - ready_deadline) >= 0)
+                if (util::CounterReached(SchedNowTicks(), ready_deadline))
                 {
                     churn_ok = false;
                     break;
@@ -13310,7 +13340,7 @@ void SchedReaperRaceSelfTest()
             const u64 exit_deadline = SchedNowTicks() + kReaperRaceTimeoutTicks;
             while (g_reaper_race_state.exiting_count < spawned)
             {
-                if (static_cast<i64>(SchedNowTicks() - exit_deadline) >= 0)
+                if (util::CounterReached(SchedNowTicks(), exit_deadline))
                 {
                     churn_ok = false;
                     break;
@@ -13333,7 +13363,7 @@ void SchedReaperRaceSelfTest()
                 {
                     break;
                 }
-                if (static_cast<i64>(SchedNowTicks() - reap_deadline) >= 0)
+                if (util::CounterReached(SchedNowTicks(), reap_deadline))
                 {
                     reap_ok = false;
                     break;

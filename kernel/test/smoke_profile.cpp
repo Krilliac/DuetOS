@@ -12,6 +12,7 @@
 #include "sched/sched.h"
 #include "subsystems/translation/translate.h"
 #include "test/cancellation_smp_oracle.h"
+#include "test/inject_domain_fault.h"
 
 namespace duetos::test
 {
@@ -134,6 +135,8 @@ u64 ProfileSleepTicks(SmokeProfile profile)
         return kTicksPerSecond * 25; // 2 browser PEs: DNS + TCP + HTTP x4
     case SmokeProfile::CancellationSmp:
         return kTicksPerSecond * 1; // synchronous bounded oracle already completed
+    case SmokeProfile::DomainFault:
+        return kTicksPerSecond * 1; // injection + restart wait already completed synchronously
     default:
         return kTicksPerSecond * 5;
     }
@@ -206,9 +209,12 @@ SmokeProfile SmokeProfileInit(const char* cmdline)
                 if (TokenMatches(stall_val, stall_end, core::PhaseName(static_cast<core::Phase>(i))))
                 {
                     diag::BootObserveSetStallPhase(static_cast<core::Phase>(i));
-                    arch::SerialWrite("[smoke] boot-stall armed for phase=");
-                    arch::SerialWrite(core::PhaseName(static_cast<core::Phase>(i)));
-                    arch::SerialWrite("\n");
+                    {
+                        arch::SerialLineGuard line;
+                        arch::SerialWrite("[smoke] boot-stall armed for phase=");
+                        arch::SerialWrite(core::PhaseName(static_cast<core::Phase>(i)));
+                        arch::SerialWrite("\n");
+                    }
                     break;
                 }
             }
@@ -267,6 +273,10 @@ SmokeProfile SmokeProfileInit(const char* cmdline)
     {
         g_profile = SmokeProfile::CancellationSmp;
     }
+    else if (TokenMatches(value, end, "domain-fault"))
+    {
+        g_profile = SmokeProfile::DomainFault;
+    }
     // Unknown values fall through to None — full boot. Logged below.
 
     {
@@ -311,6 +321,8 @@ const char* SmokeProfileName(SmokeProfile profile)
         return "browser";
     case SmokeProfile::CancellationSmp:
         return "cancellation-smp";
+    case SmokeProfile::DomainFault:
+        return "domain-fault";
     default:
         return "unknown";
     }
@@ -402,9 +414,12 @@ void SmokeProfileSleepAndExit()
     // line is the boundary marker the next-iteration analysis
     // greps for to localise "before SleepAndExit" vs
     // "inside SleepAndExit".
-    arch::SerialWrite("[smoke] entered SleepAndExit profile=");
-    arch::SerialWrite(SmokeProfileName(g_profile));
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[smoke] entered SleepAndExit profile=");
+        arch::SerialWrite(SmokeProfileName(g_profile));
+        arch::SerialWrite("\n");
+    }
 
     // Debug injection (boot-stall=smoke-tail): deterministically
     // exercise the structured wedge → STUCK → TestExit → harness
@@ -434,6 +449,7 @@ void SmokeProfileSleepAndExit()
     // wiki/tooling/Coding-Standards.md).
     {
         const auto stats = sched::SchedStatsRead();
+        arch::SerialLineGuard line;
         arch::SerialWrite("[smoke] sched stats at entry: live=");
         arch::SerialWriteHex(stats.tasks_live);
         arch::SerialWrite(" sleeping=");
@@ -455,6 +471,13 @@ void SmokeProfileSleepAndExit()
     // has unwound its retained references and its Process has been reaped.
     if (g_profile == SmokeProfile::CancellationSmp && !RunCancellationSmpOracle())
         core::Panic("test/cancel-smp", "runtime cancellation oracle failed");
+
+    // Extable-bound fault in a synthetic driver domain, then wait for the
+    // heartbeat to dump and restart it. Emits its own PASS/FAIL line; a FAIL
+    // also fires kBootSelftestFail (boot-report result=fail) and is a
+    // forbidden "] FAIL" signature for profile-boot-smoke.sh.
+    if (g_profile == SmokeProfile::DomainFault)
+        (void)InjectDomainFaultSmoke();
 
     const u64 ticks = ProfileSleepTicks(g_profile);
     {

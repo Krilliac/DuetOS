@@ -13,36 +13,26 @@
  * transcript showing exactly which calls return success vs.
  * which return E_NOTIMPL / 0.
  */
-#include <windows.h>
+#include "smoke_common.h"
 #include <dbghelp.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[dbghelp_smoke] starting\r\n");
+    SmokeOut("[dbghelp_smoke] starting\r\n");
 
     /* SymInitialize — TRUE if started OK. */
     BOOL ok = SymInitialize(GetCurrentProcess(), NULL, FALSE);
-    Out("[dbghelp_smoke] SymInitialize         = ");
-    Out(ok ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[dbghelp_smoke] SymInitialize         = ");
+    SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
 
     /* SymGetOptions / SymSetOptions round-trip. */
     {
         DWORD opts = SymGetOptions();
-        Out("[dbghelp_smoke] SymGetOptions         = ");
-        Out("PASS (returned)\r\n");
+        SmokeOut("[dbghelp_smoke] SymGetOptions         = ");
+        SmokeOut("returned\r\n");
         DWORD prev = SymSetOptions(opts | SYMOPT_DEFERRED_LOADS);
-        Out("[dbghelp_smoke] SymSetOptions         = ");
-        Out(prev == opts ? "PASS (round-trip)\r\n" : "FAIL\r\n");
+        SmokeOut("[dbghelp_smoke] SymSetOptions         = ");
+        SmokeExpect(prev == opts, "PASS (round-trip)\r\n", "FAIL\r\n");
     }
 
     /* UnDecorateSymbolName — even a noop returning input length
@@ -50,18 +40,17 @@ void __cdecl mainCRTStartup(void)
     {
         char out_buf[64] = {0};
         DWORD n = UnDecorateSymbolName("?foo@@YAXXZ", out_buf, sizeof(out_buf), UNDNAME_COMPLETE);
-        Out("[dbghelp_smoke] UnDecorateSymbolName  = ");
-        Out(n > 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[dbghelp_smoke] UnDecorateSymbolName  = ");
+        SmokeExpect(n > 0, "PASS\r\n", "FAIL\r\n");
     }
 
     /* SymCleanup. */
     {
         BOOL c = SymCleanup(GetCurrentProcess());
-        Out("[dbghelp_smoke] SymCleanup            = ");
-        Out(c ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[dbghelp_smoke] SymCleanup            = ");
+        SmokeExpect(c, "PASS\r\n", "FAIL\r\n");
     }
 
-    Out("[dbghelp_smoke] done\r\n");
-    Out("[ring3-dbghelp-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[dbghelp_smoke] done\r\n");
+    SmokeFinish("ring3-dbghelp-smoke");
 }

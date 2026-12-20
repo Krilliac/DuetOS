@@ -14,52 +14,42 @@
  * the count balances. Real contention testing needs a second
  * thread which thread_stress already does.
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[critsec_smoke] starting\r\n");
+    SmokeOut("[critsec_smoke] starting\r\n");
 
     CRITICAL_SECTION cs;
     InitializeCriticalSection(&cs);
-    Out("[critsec_smoke] InitializeCriticalSection   = PASS (returned)\r\n");
+    SmokeOut("[critsec_smoke] InitializeCriticalSection   = returned\r\n");
 
     /* Recursive acquire — same thread should succeed N times. */
     EnterCriticalSection(&cs);
     EnterCriticalSection(&cs);
     EnterCriticalSection(&cs);
-    Out("[critsec_smoke] EnterCriticalSection x3     = PASS (no deadlock)\r\n");
+    SmokeOut("[critsec_smoke] EnterCriticalSection x3     = returned (no deadlock)\r\n");
 
     LeaveCriticalSection(&cs);
     LeaveCriticalSection(&cs);
     LeaveCriticalSection(&cs);
-    Out("[critsec_smoke] LeaveCriticalSection x3     = PASS (balanced)\r\n");
+    SmokeOut("[critsec_smoke] LeaveCriticalSection x3     = returned (balanced)\r\n");
 
     /* TryEnterCriticalSection on a free CS. */
     BOOL got = TryEnterCriticalSection(&cs);
-    Out("[critsec_smoke] TryEnterCriticalSection     = ");
-    Out(got ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[critsec_smoke] TryEnterCriticalSection     = ");
+    SmokeExpect(got, "PASS\r\n", "FAIL\r\n");
     if (got)
         LeaveCriticalSection(&cs);
 
     DeleteCriticalSection(&cs);
-    Out("[critsec_smoke] DeleteCriticalSection       = PASS (returned)\r\n");
+    SmokeOut("[critsec_smoke] DeleteCriticalSection       = returned\r\n");
 
     /* InitializeCriticalSectionAndSpinCount. */
     CRITICAL_SECTION cs2;
     BOOL ok = InitializeCriticalSectionAndSpinCount(&cs2, 4000);
-    Out("[critsec_smoke] InitializeCSWithSpinCount   = ");
-    Out(ok ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[critsec_smoke] InitializeCSWithSpinCount   = ");
+    SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
     if (ok)
     {
         EnterCriticalSection(&cs2);
@@ -67,7 +57,6 @@ void __cdecl mainCRTStartup(void)
         DeleteCriticalSection(&cs2);
     }
 
-    Out("[critsec_smoke] done\r\n");
-    Out("[ring3-critsec-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[critsec_smoke] done\r\n");
+    SmokeFinish("ring3-critsec-smoke");
 }

@@ -22,6 +22,9 @@
 
 #include "drivers/input/ps2kbd.h"
 
+#include "drivers/input/ps2_modifiers.h"
+#include "drivers/input/secure_attention_key.h"
+
 #include "acpi/acpi.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/idt.h"
@@ -34,6 +37,7 @@
 #include "drivers/input/ps2mouse.h"
 #include "log/klog.h"
 #include "sched/sched.h"
+#include "sync/spinlock.h"
 #include "security/driver_domain.h"
 #include "security/login.h"
 #include "util/saturating.h"
@@ -122,8 +126,8 @@ constinit util::SatU64 g_bytes_buffered = 0;
 constinit util::SatU64 g_bytes_dropped = 0;
 
 // External key-event injection ring. KeyboardInjectEvent pushes
-// pre-cooked events here; Ps2KeyboardReadEvent drains this ring
-// before falling back to the scancode path. Kept small — the HID
+// pre-cooked events here; Ps2KeyboardReadEvent serves this ring in
+// turn with the scancode ring (g_inject_served_last). Kept small — the HID
 // polling task emits at most 6 events per report cycle + modifier
 // edges (call it ~12), and the reader consumes promptly.
 constexpr u64 kInjectRingSize = 32;
@@ -132,6 +136,11 @@ constexpr u64 kInjectRingMask = kInjectRingSize - 1;
 constinit KeyEvent g_inject_ring[kInjectRingSize] = {};
 constinit u64 g_inject_head = 0;
 constinit u64 g_inject_tail = 0;
+// Several producers push (HID poll task, Bluetooth HID, one drsh desktop task
+// per session, the broker wake): head/tail and the slot are written under
+// this lock, so a torn slot can never carry a stale `source`. The reader pops
+// under it too. Leaf lock: nothing else is taken while it is held.
+constinit sync::SpinLock g_inject_lock{};
 
 bool InjectRingEmpty()
 {
@@ -140,6 +149,7 @@ bool InjectRingEmpty()
 
 bool InjectRingPop(KeyEvent* out)
 {
+    sync::SpinLockGuard guard{g_inject_lock};
     if (InjectRingEmpty())
         return false;
     *out = g_inject_ring[g_inject_tail & kInjectRingMask];
@@ -345,17 +355,28 @@ constinit u8 g_layout_id = 0; // KeyboardLayout::US
 // calls Ps2KeyboardReadChar shares the same modifier view. That's
 // the correct model — physical Shift / Caps Lock state is a
 // property of the keyboard, not of any one consumer.
-constinit bool g_shift_held = false;
+//
+// Shift / Ctrl / Alt / Meta are tracked one bit per PHYSICAL key
+// (ps2_modifiers.h): a modifier is held while either of its keys is
+// down, so releasing the left key with the right one still held keeps
+// it (B43). The KeyEvent modifier mask still merges left and right
+// (matches Windows and Linux conventions); Meta covers the left +
+// right Windows keys (0xE0 0x5B / 0xE0 0x5C). Written only by the
+// decoders below, which run on the single keyboard-reader task.
+constinit Ps2ModifierState g_mods{};
 constinit bool g_capslock_on = false;
 constinit bool g_extended_pending = false;
 
-// Additional modifier tracking for the KeyEvent API. Left and
-// right variants of Ctrl/Alt are merged into a single "held"
-// bit (matches Windows and Linux conventions); Meta covers the
-// left + right Windows keys (0xE0 0x5B / 0xE0 0x5C).
-constinit bool g_ctrl_held = false;
-constinit bool g_alt_held = false;
-constinit bool g_meta_held = false;
+// Secure Attention Key reservation (secure_attention_key.h): every KeyEvent
+// Ps2KeyboardReadEvent returns that can be a Delete key goes through this
+// filter, whichever device produced it. Same single-reader rule as g_mods.
+constinit SakFilter g_sak{};
+
+// Ps2KeyboardReadEvent took its last item from the inject ring. While the
+// PS/2 scan-code ring holds bytes the next item is then a scan-code byte,
+// so a flood of injected events cannot hold off the PS/2 keyboard (and its
+// Ctrl+Alt+Del). Same single-reader rule as g_mods.
+constinit bool g_inject_served_last = false;
 
 constexpr u8 kScanLCtrl = 0x1D; // RCtrl is 0xE0-prefixed with same byte
 constexpr u8 kScanLAlt = 0x38;  // RAlt / AltGr similarly 0xE0-prefixed
@@ -384,6 +405,10 @@ constexpr u8 kScanExtPageUp = 0x49;
 constexpr u8 kScanExtPageDown = 0x51;
 constexpr u8 kScanExtInsert = 0x52;
 constexpr u8 kScanExtDelete = 0x53;
+// Keypad '.' / Del (no 0xE0 prefix). Not a mapped key on its own; with Ctrl
+// and Alt held it completes the Secure Attention chord, as the grey Delete
+// key does.
+constexpr u8 kScanKeypadDel = 0x53;
 constexpr u8 kScanExtRCtrl = 0x1D;
 constexpr u8 kScanExtRAlt = 0x38;
 constexpr u8 kScanExtMetaLeft = 0x5B;
@@ -830,7 +855,7 @@ char Ps2KeyboardReadChar()
         // but only on press for caps lock (it toggles a latch).
         if (code == kScanLShift || code == kScanRShift)
         {
-            g_shift_held = !released;
+            g_mods.Set(code == kScanLShift ? kPs2ModLShift : kPs2ModRShift, !released);
             continue;
         }
         if (code == kScanCapsLock)
@@ -861,7 +886,7 @@ char Ps2KeyboardReadChar()
         // respects shift alone. Caps Lock on a digit or punctuation
         // key does NOT shift it — matches standard PC behaviour.
         const bool is_letter = (lower >= 'a' && lower <= 'z');
-        const bool use_upper = is_letter ? (g_shift_held != g_capslock_on) : g_shift_held;
+        const bool use_upper = is_letter ? (g_mods.Shift() != g_capslock_on) : g_mods.Shift();
         const char resolved = use_upper ? g_keymap_upper[code] : lower;
 
         // Upper half of a letter keymap is always populated when the
@@ -900,7 +925,7 @@ char Ps2KeyboardTryReadChar()
     }
     if (code == kScanLShift || code == kScanRShift)
     {
-        g_shift_held = !released;
+        g_mods.Set(code == kScanLShift ? kPs2ModLShift : kPs2ModRShift, !released);
         return 0;
     }
     if (code == kScanCapsLock)
@@ -919,7 +944,7 @@ char Ps2KeyboardTryReadChar()
         return 0;
     }
     const bool is_letter = (lower >= 'a' && lower <= 'z');
-    const bool use_upper = is_letter ? (g_shift_held != g_capslock_on) : g_shift_held;
+    const bool use_upper = is_letter ? (g_mods.Shift() != g_capslock_on) : g_mods.Shift();
     const char resolved = use_upper ? g_keymap_upper[code] : lower;
     return resolved;
 }
@@ -935,13 +960,13 @@ namespace
 u8 CurrentModifiers()
 {
     u8 m = 0;
-    if (g_shift_held)
+    if (g_mods.Shift())
         m |= kKeyModShift;
-    if (g_ctrl_held)
+    if (g_mods.Ctrl())
         m |= kKeyModCtrl;
-    if (g_alt_held)
+    if (g_mods.Alt())
         m |= kKeyModAlt;
-    if (g_meta_held)
+    if (g_mods.Meta())
         m |= kKeyModMeta;
     if (g_capslock_on)
         m |= kKeyModCapsLock;
@@ -996,17 +1021,25 @@ KeyEvent Ps2KeyboardReadEvent()
 {
     for (;;)
     {
-        // Priority 1 — injected events (HID keyboard, future
-        // drivers). Check under Cli so an IRQ-time producer (were
-        // we to have one) doesn't race the head/tail read.
+        // Injected events (USB / Bluetooth HID, virtio-input, remote
+        // injectors) and PS/2 scan codes are served in turn: after an
+        // injected event, a waiting scan-code byte goes first. Each PS/2
+        // byte therefore waits for at most one injected event, however
+        // fast an injector refills its ring. Check under Cli so an
+        // IRQ-time producer doesn't race the head/tail read.
         {
             arch::Cli();
+            const bool ps2_turn = g_inject_served_last && g_ring_head != g_ring_tail;
             KeyEvent injected{};
-            const bool got = InjectRingPop(&injected);
+            const bool got = !ps2_turn && InjectRingPop(&injected);
             arch::Sti();
             if (got)
-                return injected;
+            {
+                g_inject_served_last = true;
+                return g_sak.Apply(injected);
+            }
         }
+        g_inject_served_last = false;
 
         const u8 sc = Ps2KeyboardRead();
         if (sc == 0)
@@ -1035,21 +1068,23 @@ KeyEvent Ps2KeyboardReadEvent()
             // Extended modifier variants: RCtrl / RAlt / Meta.
             if (code == kScanExtRCtrl)
             {
-                g_ctrl_held = !released;
+                g_mods.Set(kPs2ModRCtrl, !released);
                 ev.code = kKeyNone;
                 ev.modifiers = CurrentModifiers();
-                return ev;
+                // Through the filter: Ctrl or Alt going up ends a Secure Attention
+                // chord whose Delete release was lost.
+                return g_sak.Apply(ev);
             }
             if (code == kScanExtRAlt)
             {
-                g_alt_held = !released;
+                g_mods.Set(kPs2ModRAlt, !released);
                 ev.code = kKeyNone;
                 ev.modifiers = CurrentModifiers();
-                return ev;
+                return g_sak.Apply(ev);
             }
             if (code == kScanExtMetaLeft || code == kScanExtMetaRight)
             {
-                g_meta_held = !released;
+                g_mods.Set(code == kScanExtMetaLeft ? kPs2ModLMeta : kPs2ModRMeta, !released);
                 ev.code = kKeyNone;
                 ev.modifiers = CurrentModifiers();
                 return ev;
@@ -1062,30 +1097,31 @@ KeyEvent Ps2KeyboardReadEvent()
             }
             ev.code = extended;
             ev.modifiers = CurrentModifiers();
-            return ev;
+            // Ctrl+Alt+Del is the Secure Attention Key, never a Delete key.
+            return g_sak.Apply(ev);
         }
 
         // Non-extended modifiers.
         if (code == kScanLShift || code == kScanRShift)
         {
-            g_shift_held = !released;
+            g_mods.Set(code == kScanLShift ? kPs2ModLShift : kPs2ModRShift, !released);
             ev.code = kKeyNone;
             ev.modifiers = CurrentModifiers();
             return ev;
         }
         if (code == kScanLCtrl)
         {
-            g_ctrl_held = !released;
+            g_mods.Set(kPs2ModLCtrl, !released);
             ev.code = kKeyNone;
             ev.modifiers = CurrentModifiers();
-            return ev;
+            return g_sak.Apply(ev);
         }
         if (code == kScanLAlt)
         {
-            g_alt_held = !released;
+            g_mods.Set(kPs2ModLAlt, !released);
             ev.code = kKeyNone;
             ev.modifiers = CurrentModifiers();
-            return ev;
+            return g_sak.Apply(ev);
         }
         if (code == kScanCapsLock)
         {
@@ -1133,6 +1169,16 @@ KeyEvent Ps2KeyboardReadEvent()
             return ev;
         }
 
+        // Keypad Del: the Secure Attention chord with Ctrl+Alt held (and the
+        // release that ends it); otherwise it stays unmapped and is dropped
+        // below.
+        if (code == kScanKeypadDel && (released ? g_sak.SwallowsDeleteRelease() : (g_mods.Ctrl() && g_mods.Alt())))
+        {
+            ev.code = kKeyDelete;
+            ev.modifiers = CurrentModifiers();
+            return g_sak.Apply(ev);
+        }
+
         // Printable-ASCII fall-through via the existing US QWERTY
         // keymap. Use the same shift / caps-lock logic as
         // Ps2KeyboardReadChar so the two APIs stay consistent
@@ -1143,7 +1189,7 @@ KeyEvent Ps2KeyboardReadEvent()
             if (lower != 0)
             {
                 const bool is_letter = (lower >= 'a' && lower <= 'z');
-                const bool use_upper = is_letter ? (g_shift_held != g_capslock_on) : g_shift_held;
+                const bool use_upper = is_letter ? (g_mods.Shift() != g_capslock_on) : g_mods.Shift();
                 const char resolved = use_upper ? g_keymap_upper[code] : lower;
                 ev.code = static_cast<u16>(resolved);
                 ev.modifiers = CurrentModifiers();
@@ -1170,20 +1216,26 @@ Ps2Stats Ps2KeyboardStats()
 
 void KeyboardInjectEvent(const KeyEvent& ev)
 {
-    arch::Cli();
-    // Full-ring policy: drop the oldest event so the newest
-    // always lands. The HID keyboard's state-diff path relies on
-    // every press/release edge making it through; losing the
-    // freshest edge (typical "drop newest" policy) would leave a
-    // key permanently stuck down from the reader's perspective.
-    if (g_inject_head - g_inject_tail >= kInjectRingSize)
     {
-        ++g_inject_tail;
+        sync::SpinLockGuard guard{g_inject_lock};
+        // Full-ring policy: drop the oldest event so the newest
+        // always lands. The HID keyboard's state-diff path relies on
+        // every press/release edge making it through; losing the
+        // freshest edge (typical "drop newest" policy) would leave a
+        // key permanently stuck down from the reader's perspective.
+        if (g_inject_head - g_inject_tail >= kInjectRingSize)
+        {
+            ++g_inject_tail;
+        }
+        g_inject_ring[g_inject_head & kInjectRingMask] = ev;
+        ++g_inject_head;
     }
-    g_inject_ring[g_inject_head & kInjectRingMask] = ev;
-    ++g_inject_head;
-    arch::Sti();
-    duetos::core::InputActivityStamp();
+    // Only the machine's own devices count as user activity: a drsh desktop
+    // client must not hold off the idle auto-lock of the local session.
+    if (ev.source == InputSource::Local)
+    {
+        duetos::core::InputActivityStamp();
+    }
     duetos::sched::WaitQueueWakeOne(&g_readers);
 }
 

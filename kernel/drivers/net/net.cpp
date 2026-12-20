@@ -30,6 +30,7 @@
 #include "diag/cleanroom_trace.h"
 #include "diag/fma/ereport.h"
 #include "drivers/net/bcm43xx.h"
+#include "drivers/net/e1000_rctl.h"
 #include "drivers/net/intel_wired.h"
 #include "drivers/net/iwlwifi.h"
 #include "drivers/net/mt76.h"
@@ -130,7 +131,9 @@ void* AcquireNicMmioMapping(const pci::DeviceAddress& address, u8 bar_index, u64
     {
         if (entry.valid)
             continue;
-        void* mapping = mm::MapMmio(physical_address, mapped_bytes);
+        // Shared arena window: a BAR that reappears under another BDF or
+        // slot after a rescan costs no new arena.
+        void* mapping = mm::MapMmioShared(physical_address, mapped_bytes);
         if (mapping == nullptr)
             return nullptr;
         entry.valid = true;
@@ -264,11 +267,7 @@ constexpr u32 kE1000CtrlRst = 1u << 26; // Software reset
 constexpr u32 kE1000CtrlSlu = 1u << 6;  // Set Link Up
 constexpr u32 kE1000CtrlAsde = 1u << 5; // Auto-Speed Detect Enable
 
-// RCTL bits.
-constexpr u32 kE1000RctlEn = 1u << 1;     // Receiver Enable
-constexpr u32 kE1000RctlBam = 1u << 15;   // Broadcast Accept Mode
-constexpr u32 kE1000RctlSecrc = 1u << 26; // Strip Ethernet CRC
-// RCTL.BSIZE bits 16..17 = 0b00 for 2048-byte buffers (with BSEX=0).
+// RCTL bits and the enable-time RCTL word live in drivers/net/e1000_rctl.h.
 
 // TCTL bits.
 constexpr u32 kE1000TctlEn = 1u << 1;
@@ -672,7 +671,7 @@ bool E1000EnableDatapath(E1000Ctx& ctx)
     if (!E1000EnableBusMaster(ctx))
         return false;
 
-    const u32 rctl = kE1000RctlEn | kE1000RctlBam | kE1000RctlSecrc;
+    const u32 rctl = E1000RxControlWord();
     const u32 tctl = kE1000TctlEn | kE1000TctlPsp | (0x10u << 4) | (0x40u << 12);
     E1000Write(ctx, kE1000RegRctl, rctl);
     E1000Write(ctx, kE1000RegTctl, tctl);

@@ -11,6 +11,8 @@
  *   mutex-threads    4 _Thrd_start threads x 1000 non-atomic increments
  *                    under one _Mtx must total exactly 4000
  *   cond-handshake   _Cnd_wait / _Cnd_broadcast ping-pong with a worker
+ *   at-thread-exit   _Cnd_register_at_thread_exit: a worker returns holding a
+ *                    registered mutex; its exit sets the flag and unlocks it
  *   cond-timeout     _Cnd_timedwait times out (THRD_TIMEDOUT) after ~30 ms
  *   thrd-sleep       _Thrd_sleep + _Query_perf_counter elapsed time
  *   mtx-timedlock    _Mtx_timedlock expires on a held mutex, and a waiter
@@ -138,6 +140,7 @@ extern "C"
     __declspec(dllimport) int _Cnd_wait(void* cnd, void* mtx);
     __declspec(dllimport) int _Cnd_timedwait(void* cnd, void* mtx, const xtime* xt);
     __declspec(dllimport) int _Cnd_broadcast(void* cnd);
+    __declspec(dllimport) void _Cnd_register_at_thread_exit(void* cnd, void* mtx, int* ready);
     __declspec(dllimport) int _Thrd_start(ThrdT* thr, int (*fn)(void*), void* arg);
     __declspec(dllimport) int _Thrd_join(ThrdT thr, int* res);
     __declspec(dllimport) void _Thrd_sleep(const xtime* xt);
@@ -530,6 +533,65 @@ static int test_cond_handshake()
     _Mtx_unlock(&s.mtx);
     ok &= _Thrd_join(t, 0) == kThrdSuccess;
     ok &= s.stage == 2;
+    _Cnd_destroy_in_situ(&s.cnd);
+    _Mtx_destroy_in_situ(&s.mtx);
+    return ok;
+}
+
+struct AtExitState
+{
+    MtxStorage mtx;
+    CndStorage cnd;
+    volatile int ready;
+    volatile int locked; /* worker holds the mutex and has registered */
+};
+
+/* Locks the mutex and returns still holding it, after registering it: the
+ * thread's exit must set `ready` and release the mutex. `locked` tells main
+ * the worker really owns the mutex, so main's timed lock cannot win the race
+ * against the worker's own lock. */
+static int at_exit_worker(void* raw)
+{
+    AtExitState* s = (AtExitState*)raw;
+    _Mtx_lock(&s->mtx);
+    _Cnd_register_at_thread_exit(&s->cnd, &s->mtx, (int*)&s->ready);
+    __atomic_store_n(&s->locked, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static int test_at_thread_exit()
+{
+    static AtExitState s;
+    s.ready = 0;
+    s.locked = 0;
+    _Mtx_init_in_situ(&s.mtx, kMtxPlain);
+    _Cnd_init_in_situ(&s.cnd);
+    ThrdT t;
+    if (_Thrd_start(&t, at_exit_worker, &s) != kThrdSuccess)
+        return 0;
+    /* Wait (bounded, ~2 s) until the worker owns the mutex; otherwise the
+     * timed lock below could take the free mutex before the worker does. */
+    for (int i = 0; i < 2000 && !__atomic_load_n(&s.locked, __ATOMIC_ACQUIRE); ++i)
+    {
+        xtime nap;
+        xtime_after_ms(&nap, 1);
+        _Thrd_sleep(&nap);
+    }
+    if (!__atomic_load_n(&s.locked, __ATOMIC_ACQUIRE))
+    {
+        _Thrd_join(t, 0);
+        _Cnd_destroy_in_situ(&s.cnd);
+        _Mtx_destroy_in_situ(&s.mtx);
+        return 0;
+    }
+    /* Bounded: before the registry existed the mutex stayed locked forever. */
+    xtime deadline;
+    xtime_after_ms(&deadline, 2000);
+    const int rc = _Mtx_timedlock(&s.mtx, &deadline);
+    int ok = rc == kThrdSuccess && s.ready == 1;
+    if (rc == kThrdSuccess)
+        _Mtx_unlock(&s.mtx);
+    ok &= _Thrd_join(t, 0) == kThrdSuccess;
     _Cnd_destroy_in_situ(&s.cnd);
     _Mtx_destroy_in_situ(&s.mtx);
     return ok;
@@ -1219,6 +1281,7 @@ extern "C" int mainCRTStartup(void)
     report("[msvcp] mutex-lock: PASS\n", "[msvcp] mutex-lock: FAIL\n", test_mutex_lock());
     report("[msvcp] mutex-threads: PASS\n", "[msvcp] mutex-threads: FAIL\n", test_mutex_threads());
     report("[msvcp] cond-handshake: PASS\n", "[msvcp] cond-handshake: FAIL\n", test_cond_handshake());
+    report("[msvcp] at-thread-exit: PASS\n", "[msvcp] at-thread-exit: FAIL\n", test_at_thread_exit());
     report("[msvcp] cond-timeout: PASS\n", "[msvcp] cond-timeout: FAIL\n", test_cond_timeout());
     report("[msvcp] mtx-timedlock: PASS\n", "[msvcp] mtx-timedlock: FAIL\n", test_mtx_timedlock());
     report("[msvcp] thrd-sleep: PASS\n", "[msvcp] thrd-sleep: FAIL\n", test_thrd_sleep());

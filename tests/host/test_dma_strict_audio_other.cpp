@@ -37,6 +37,7 @@
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "mm/zone.h"
+#include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "util/random.h"
 
@@ -133,6 +134,18 @@ void SerialWrite(const char*) {}
 void SerialWriteHex(u64) {}
 void IrqFreeVector(u8) {}
 } // namespace duetos::arch
+
+// virtio_balloon.cpp spawns its reconcile worker (S27): the spawn fails here,
+// so the balloon stays at its probe-time size and no task ever runs.
+namespace duetos::sched
+{
+TaskCreateResult SchedCreate(TaskEntry, void*, const char*, TaskPriority)
+{
+    return TaskCreateResult{false, 0};
+}
+void SchedSleepTicks(u64) {}
+void SchedYield() {}
+} // namespace duetos::sched
 
 namespace duetos::sync
 {

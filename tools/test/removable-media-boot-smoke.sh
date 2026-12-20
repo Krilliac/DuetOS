@@ -55,7 +55,7 @@ TMP_DIR="$(mktemp -d -t duetos-removable-smoke.XXXXXX)"
 readonly TMP_DIR
 readonly IMAGE="${TMP_DIR}/duetos-removable.img"
 readonly SERIAL_LOG="${TMP_DIR}/serial.log"
-trap 'rm -rf "${TMP_DIR}"' EXIT
+trap 'cp -f "${SERIAL_LOG}" "${BUILD_DIR}/smoke-removable-media.log" 2>/dev/null || true; rm -rf "${TMP_DIR}"' EXIT
 
 BUILDER_ARGS=(--kernel "${KERNEL_ELF}" --output "${IMAGE}" --size-mib 128 --boot-mode smoke)
 if [[ "${SAFE_MODE}" == "1" ]]; then
@@ -84,6 +84,8 @@ echo "[removable-smoke] booting regular-file image under OVMF"
 set +e
 timeout --foreground --preserve-status --signal=TERM "${TIMEOUT_SECS}" \
     qemu-system-x86_64 \
+    -accel kvm \
+    -accel tcg \
     -machine q35 \
     -cpu max \
     -m 512M \

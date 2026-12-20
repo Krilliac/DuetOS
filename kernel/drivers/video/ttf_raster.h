@@ -137,4 +137,24 @@ bool TtfDrawStringFont(const TtfFont& font, u32 x, u32 y, const char* text, u32 
 /// cases.
 u32 TtfMeasureString(const TtfFont& font, const char* text, u32 pixel_height);
 
+/// True iff a registered font (the chrome font, then the fallback chain in
+/// `ttf.h`) can draw `codepoint`. Table reads only; safe from any context.
+bool TtfAnyFontCanDraw(u32 codepoint);
+
+/// Draw one code point into the `cell_w` x `cell_h` cell at (`x`, `y`) from
+/// the first registered font that has it, `cell_h` px tall, ink colour `fg`,
+/// alpha-blended over what is already there (the caller fills the cell
+/// background first when it wants one). This is how the 8x8 bitmap text
+/// path shows code points its ROM font lacks (Greek, Cyrillic, kana, kanji).
+///
+/// Returns false, having painted nothing, when no registered font can draw
+/// the code point or the glyph does not fit the rasteriser's scratch; the
+/// caller then draws its own placeholder.
+///
+/// Thread affinity: uses the rasteriser's single unlocked scratch (edge
+/// list, point buffer, coverage bitmap), like `TtfDrawStringFont`. Call it
+/// only from the paint path, under `CompositorLock()`. Two concurrent
+/// callers would corrupt each other's glyph and can overrun the edge count.
+bool TtfDrawGlyphInCell(u32 x, u32 y, u32 cell_w, u32 cell_h, u32 codepoint, u32 fg);
+
 } // namespace duetos::drivers::video

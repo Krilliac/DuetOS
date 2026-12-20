@@ -461,6 +461,9 @@ class AeroStartMenuState
         AddInstalledMenuApp("Device Manager", "pci usb virtio acpi", 61u, kAeroStartAbiDuet);
         AddInstalledMenuApp("Firewall", "wireguard security rules", 62u, kAeroStartAbiDuet);
         AddInstalledMenuApp("Kernel Debugger", "dbg inspect registers", 63u, kAeroStartAbiDuet);
+        // 51 = core::kMenuActionToggleOsk (menu_dispatch.h); this header is
+        // freestanding, so the id is repeated here.
+        AddInstalledMenuApp("On-Screen Keyboard", "osk touch accessibility virtual keys", 51u, kAeroStartAbiDuet);
 
         // Built-in PE64 & ELF entries in a non-colliding action band (above /APPS 200+slot).
         AddInstalledMenuApp("Win32 PE64 Launcher", "pe64 windows exe d3d11", kAeroStartActionPe64Prompt,
@@ -1074,6 +1077,11 @@ bool AeroStartMenuHandleMouse(u32 x, u32 y, bool click);
 bool AeroStartMenuFeedKey(u16 key_code);
 bool AeroStartMenuFeedChar(char ch);
 AeroStartAction AeroStartMenuTakePendingAction();
+/// True when a non-Local line (drivers/input/input_source.h) opened or fed the
+/// menu since it last opened: the taken action then has to run on the Remote
+/// line, never as the console. Still valid after the menu closed. Read it
+/// with the take, under the compositor lock.
+bool AeroStartMenuNeedsRemoteLine();
 void AeroStartMenuRefreshUserApps();
 void AeroStartMenuSetUserLabel(const char* label);
 

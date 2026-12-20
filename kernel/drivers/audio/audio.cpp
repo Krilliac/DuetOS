@@ -36,33 +36,12 @@ AudioControllerInfo g_acs[kMaxAudioControllers] = {};
 u64 g_ac_count = 0;
 constinit bool g_init_done = false;
 
-struct AudioMmioCache
-{
-    u64 phys;
-    u64 size;
-    void* virt;
-};
-AudioMmioCache g_mmio_cache[kMaxAudioControllers] = {};
-
+// The MMIO arena never reclaims VA and AudioInit re-runs on every
+// drivers/audio restart, so the BAR goes through the kernel-owned shared
+// table (one arena window per BAR for the whole boot). Never unmapped.
 void* MapOrReuseAudioMmio(u64 phys, u64 map_bytes)
 {
-    for (u64 i = 0; i < kMaxAudioControllers; ++i)
-    {
-        if (g_mmio_cache[i].virt != nullptr && g_mmio_cache[i].phys == phys && g_mmio_cache[i].size >= map_bytes)
-            return g_mmio_cache[i].virt;
-    }
-    void* virt = mm::MapMmio(phys, map_bytes);
-    if (virt == nullptr)
-        return nullptr;
-    for (u64 i = 0; i < kMaxAudioControllers; ++i)
-    {
-        if (g_mmio_cache[i].virt == nullptr)
-        {
-            g_mmio_cache[i] = {phys, map_bytes, virt};
-            break;
-        }
-    }
-    return virt;
+    return mm::MapMmioShared(phys, map_bytes);
 }
 
 AudioKind KindFromSubclass(u8 subclass)

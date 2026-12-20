@@ -665,6 +665,8 @@ bool KernelSocketConnect(void*, i32 handle, Ipv4Address peer_ip, u16 peer_port)
     {
         return false;
     }
+    // RPC call/reply flights: Nagle would park a short tail behind the peer's delayed ACK (RFC 9293 3.7.4).
+    SocketSetTcpNodelay(static_cast<u32>(handle), true);
     return SocketConnect(static_cast<u32>(handle), peer_ip, peer_port);
 }
 

@@ -264,19 +264,22 @@ u32 BlockDeviceRegister(const BlockDesc& desc)
         return kBlockHandleInvalid;
     }
 
-    arch::SerialWrite("[block] registered name=");
-    arch::SerialWrite(desc.name ? desc.name : "(unnamed)");
-    arch::SerialWrite(" handle=");
-    arch::SerialWriteHex(h);
-    arch::SerialWrite(" gen=");
-    arch::SerialWriteHex(gen);
-    arch::SerialWrite(" sector_size=");
-    arch::SerialWriteHex(desc.sector_size);
-    arch::SerialWrite(" sector_count=");
-    arch::SerialWriteHex(desc.sector_count);
-    arch::SerialWrite(" writable=");
-    arch::SerialWrite(desc.ops->write != nullptr ? "yes" : "no");
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[block] registered name=");
+        arch::SerialWrite(desc.name ? desc.name : "(unnamed)");
+        arch::SerialWrite(" handle=");
+        arch::SerialWriteHex(h);
+        arch::SerialWrite(" gen=");
+        arch::SerialWriteHex(gen);
+        arch::SerialWrite(" sector_size=");
+        arch::SerialWriteHex(desc.sector_size);
+        arch::SerialWrite(" sector_count=");
+        arch::SerialWriteHex(desc.sector_count);
+        arch::SerialWrite(" writable=");
+        arch::SerialWrite(desc.ops->write != nullptr ? "yes" : "no");
+        arch::SerialWrite("\n");
+    }
     return h;
 }
 
@@ -321,13 +324,16 @@ bool BlockDeviceUnregister(u32 handle)
     if (dma_device != nullptr)
         ReleaseDeviceBounceIfUnused(dma_device);
 
-    arch::SerialWrite("[block] unregistered name=");
-    arch::SerialWrite(name ? name : "(unnamed)");
-    arch::SerialWrite(" handle=");
-    arch::SerialWriteHex(handle);
-    arch::SerialWrite(" gen=");
-    arch::SerialWriteHex(gen);
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[block] unregistered name=");
+        arch::SerialWrite(name ? name : "(unnamed)");
+        arch::SerialWrite(" handle=");
+        arch::SerialWriteHex(handle);
+        arch::SerialWrite(" gen=");
+        arch::SerialWriteHex(gen);
+        arch::SerialWrite("\n");
+    }
     return true;
 }
 
@@ -354,17 +360,20 @@ u32 BlockDeviceReattach(u32 prev_handle, const BlockDesc& desc)
         return kBlockHandleInvalid;
     }
 
-    arch::SerialWrite("[block] reattached name=");
-    arch::SerialWrite(desc.name ? desc.name : "(unnamed)");
-    arch::SerialWrite(" handle=");
-    arch::SerialWriteHex(h);
-    arch::SerialWrite(" gen=");
-    arch::SerialWriteHex(gen);
-    arch::SerialWrite(" sector_size=");
-    arch::SerialWriteHex(desc.sector_size);
-    arch::SerialWrite(" sector_count=");
-    arch::SerialWriteHex(desc.sector_count);
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[block] reattached name=");
+        arch::SerialWrite(desc.name ? desc.name : "(unnamed)");
+        arch::SerialWrite(" handle=");
+        arch::SerialWriteHex(h);
+        arch::SerialWrite(" gen=");
+        arch::SerialWriteHex(gen);
+        arch::SerialWrite(" sector_size=");
+        arch::SerialWriteHex(desc.sector_size);
+        arch::SerialWrite(" sector_count=");
+        arch::SerialWriteHex(desc.sector_count);
+        arch::SerialWrite("\n");
+    }
     return h;
 }
 
@@ -864,6 +873,22 @@ void BlockWriteGuardSetMode(WriteGuardMode m)
     arch::SerialWrite("\n");
 }
 
+bool BlockWriteGuardPromoteOffToAdvisory()
+{
+    bool promoted = false;
+    {
+        sync::SpinLockGuard guard(g_slots_lock);
+        if (g_write_guard_mode == WriteGuardMode::Off)
+        {
+            g_write_guard_mode = WriteGuardMode::Advisory;
+            promoted = true;
+        }
+    }
+    if (promoted)
+        arch::SerialWrite("[blockguard] mode Off -> Advisory\n");
+    return promoted;
+}
+
 void BlockWriteGuardAddRule(u32 handle, u64 first_lba, u32 count, const char* tag)
 {
     bool added = false;
@@ -892,6 +917,51 @@ void BlockWriteGuardAddRule(u32 handle, u64 first_lba, u32 count, const char* ta
     {
         core::Log(core::LogLevel::Warn, "blockguard", "rule table full — dropping new rule");
     }
+}
+
+bool BlockWriteGuardAddRuleForGeneration(u32 handle, u32 expected_gen, u64 first_lba, u32 count, const char* tag)
+{
+    if (handle == kBlockHandleInvalid || expected_gen == 0u || count == 0u)
+        return false;
+    bool ok = false;
+    bool table_full = false;
+    {
+        sync::SpinLockGuard guard(g_slots_lock);
+        if (handle >= g_slots.high_water || !g_slots.entries[handle].alive ||
+            g_slots.entries[handle].generation != expected_gen)
+        {
+            return false;
+        }
+        const char* safe_tag = (tag != nullptr) ? tag : "(untagged)";
+        // Deduplicate an active rule for the same (handle, first_lba, count).
+        for (u64 i = 0; i < g_write_rule_count; ++i)
+        {
+            const WriteRule& r = g_write_rules[i];
+            if (r.valid && r.handle == handle && r.first_lba == first_lba && r.count == count)
+                return true;
+        }
+        for (u64 i = 0; i < g_write_rule_count; ++i)
+        {
+            if (!g_write_rules[i].valid)
+            {
+                g_write_rules[i] = {handle, first_lba, count, safe_tag, true};
+                ok = true;
+                break;
+            }
+        }
+        if (!ok && g_write_rule_count < kMaxWriteRules)
+        {
+            g_write_rules[g_write_rule_count] = {handle, first_lba, count, safe_tag, true};
+            ++g_write_rule_count;
+            ok = true;
+        }
+        table_full = !ok;
+    }
+    if (table_full)
+    {
+        core::Log(core::LogLevel::Warn, "blockguard", "rule table full — dropping new rule");
+    }
+    return ok;
 }
 
 u64 BlockWriteGuardDenyCount()
@@ -943,10 +1013,10 @@ BlockInstallGrant::~BlockInstallGrant()
     arch::SerialWrite("[blockguard] install grant released\n");
 }
 
-bool BlockInstallAuthorizedHashTake(u32 handle, u32 lba, u64* out_hash)
+bool BlockInstallAuthorizedHashTake(u32 handle, u32 lba, u64* out_hash, u32* out_generation)
 {
     sync::SpinLockGuard guard(g_slots_lock);
-    return g_install_grant.TakeMark(handle, lba, out_hash);
+    return g_install_grant.TakeMark(handle, lba, out_hash, out_generation);
 }
 
 // ---- Owned-region write chokepoint (allow-list) ----

@@ -619,7 +619,8 @@ int main()
     assert(ActiveIpv4ConfigRead(&service_iface, &service_config, Ipv4ConfigRequirement::Dns));
     assert(service_iface == 1);
     const u32 calls_before_dns = static_context.calls.load(std::memory_order_relaxed);
-    assert(NetDnsQueryA(service_iface, service_config.dns, "static.example"));
+    DnsQueryReceipt service_dns_receipt = kInvalidDnsQueryReceipt;
+    assert(NetDnsQueryA(service_iface, service_config.dns, "static.example", &service_dns_receipt));
     assert(static_context.calls.load(std::memory_order_relaxed) == calls_before_dns + 1);
     assert(ActiveIpv4ConfigRead(&service_iface, &service_config, Ipv4ConfigRequirement::Gateway));
     assert(service_iface == 1);

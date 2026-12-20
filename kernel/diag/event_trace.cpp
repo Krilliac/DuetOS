@@ -47,8 +47,9 @@ void EventTrace(u32 kind, u64 arg0, u64 arg1)
 {
     if (kind == kEventNone)
     {
-        // Sentinel rejected — the snapshot path uses kind != 0 as the
-        // publication gate.
+        // Sentinel rejected: kind 0 marks an empty / cleared slot, which the
+        // snapshot refuses to return. Publication itself is gated by the
+        // per-slot sequence word, not by kind.
         return;
     }
     g_rings.Append(CurrentEventTraceCpu(), ::duetos::time::TickCount(), kind, arg0, arg1);
@@ -219,7 +220,7 @@ void EventTraceSelfTest()
     }
     const usize scratch_aligned = (reinterpret_cast<usize>(scratch_raw) + (kRingAlign - 1u)) & ~(kRingAlign - 1u);
     auto* scratch = reinterpret_cast<EventTraceRingSet*>(scratch_aligned);
-    scratch->Reset();
+    scratch->Clear(); // uninitialised heap memory: Reset() only re-bases a live ring
     scratch->Append(2u, 300ULL, kEventCustom, 2u, 300u);
     scratch->Append(0u, 100ULL, kEventCustom, 0u, 100u);
     scratch->Append(3u, 200ULL, kEventCustom, 3u, 200u);

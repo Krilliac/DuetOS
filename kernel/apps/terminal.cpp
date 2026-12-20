@@ -1625,6 +1625,34 @@ void TerminalReset()
     ResetSessionState(Active());
 }
 
+void TerminalResetForLogout()
+{
+    // GAP: only the visible state is scrubbed here. The shell task behind the
+    // desktop Terminal keeps its cwd across a user switch - revisit with a
+    // per-session shell task. Command history, the edit buffer and the
+    // session-owned env / aliases are wiped by login.cpp
+    // (ShellHistorySecureWipe) on every desktop handover, logout and
+    // Ctrl+Alt+K, not by this hook.
+    // GAP: a session bound to a PTY master or with a usershell attached
+    // (pty_master / usershell_*) keeps that binding and its process: the
+    // previous user's program stays attached to the tab and its later output
+    // is drawn for the next user - revisit by detaching and ending
+    // session-owned PTYs at handover.
+    for (u32 i = 0; i < kMaxTerminalSessions; ++i)
+    {
+        SessionState& s = g_sessions[i];
+        // Volatile byte stores: the compiler may not drop the scrub as dead,
+        // and the ring contents (not only its counters) are wiped.
+        volatile u8* grid = reinterpret_cast<volatile u8*>(s.grid);
+        for (u32 b = 0; b < sizeof(s.grid); ++b)
+            grid[b] = 0;
+        volatile u8* ring = reinterpret_cast<volatile u8*>(s.scrollback);
+        for (u32 b = 0; b < sizeof(s.scrollback); ++b)
+            ring[b] = 0;
+        ResetSessionState(s);
+    }
+}
+
 // --- Self-test --------------------------------------------------
 
 namespace

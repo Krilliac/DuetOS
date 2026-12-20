@@ -104,8 +104,13 @@ i64 LinuxCgroupRead(const core::Process::LinuxFd& snap, u64 user_buf, u64 count,
 /// in `syscall_io.cpp`). Rejects directories (`-EISDIR`), invalid/oversized
 /// payloads (`-EINVAL`), read-only control files (`-EACCES`), and enforces
 /// live target PID existence (`-ESRCH`) when writing `cgroup.procs`.
-/// Caller is responsible for enforcing `kCapServiceControl` or `kCapDebug`.
-i64 LinuxCgroupWriteKernel(const core::Process::LinuxFd& snapshot, const char* kernel_src, usize len);
+/// Caller is responsible for enforcing `kCapServiceControl` or `kCapDebug`;
+/// `caller` (the writing process, never null) is checked here against the
+/// processes the write would constrain: without `kCapServiceControl`, a
+/// `cgroup.procs` target and every member of a limit write's subtree must pass
+/// `core::ProcessMayDebug` (`-EACCES` otherwise).
+i64 LinuxCgroupWriteKernel(const core::Process* caller, const core::Process::LinuxFd& snapshot, const char* kernel_src,
+                           usize len);
 
 /// Linux `write`/`pwrite64` hook for open writable cgroup control-file FDs.
 /// Enforces `kCapServiceControl` or `kCapDebug`, rejects RO control files

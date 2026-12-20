@@ -360,7 +360,7 @@ Expected<std::string> Installer::InstallLocal(const std::filesystem::path& tar_p
     }
     // 1. Compute SHA-256 of the tarball — recorded in the
     // registry entry for forensic audit + matches the contract
-    // documented in DUETOS_PKG_IMPLEMENTATION.md.
+    // documented in docs/archive/duet-pkg-spec.md.
     auto sha_or = duet::crypto::Sha256HexOfFile(tar_path);
     if (!sha_or)
         return std::unexpected(sha_or.error());

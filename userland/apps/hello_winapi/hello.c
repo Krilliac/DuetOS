@@ -398,6 +398,39 @@ __declspec(dllimport) LONG __stdcall InterlockedCompareExchange(LONG volatile* D
 __declspec(dllimport) LONG __stdcall InterlockedExchange(LONG volatile* Target, LONG Value);
 __declspec(dllimport) LONG __stdcall InterlockedExchangeAdd(LONG volatile* Addend, LONG Value);
 
+// waitable timer completion routine (user APC) + alertable sleep
+__declspec(dllimport) HANDLE __stdcall CreateWaitableTimerW(void* Attrs, BOOL ManualReset, const unsigned short* Name);
+__declspec(dllimport) BOOL __stdcall SetWaitableTimer(HANDLE Timer, const long long* DueTime, long Period,
+                                                      void (*Routine)(void*, DWORD, DWORD), void* Arg, BOOL Resume);
+__declspec(dllimport) BOOL __stdcall CancelWaitableTimer(HANDLE Timer);
+__declspec(dllimport) DWORD __stdcall SleepEx(DWORD dwMilliseconds, BOOL bAlertable);
+
+static volatile LONG g_wtimer_apc_hits;
+static void* volatile g_wtimer_apc_arg;
+static volatile DWORD g_wtimer_apc_ft;
+
+static void WtimerApcRoutine(void* arg, DWORD ft_lo, DWORD ft_hi)
+{
+    g_wtimer_apc_arg = arg;
+    g_wtimer_apc_ft = ft_lo | ft_hi;
+    InterlockedIncrement((LONG*)&g_wtimer_apc_hits);
+}
+
+/* Raw SYS_FILE_SET_MODE (245): rdi = path, rsi = path length, rdx =
+ * clear_bits, r10 = set_bits; returns an NT status. Used to reach the
+ * argument checks kernel32's SetFileAttributes can never trigger. */
+static unsigned long long SetModeRaw(const char* path, long long len, unsigned long long clear_bits,
+                                     unsigned long long set_bits)
+{
+    long long status;
+    register unsigned long long r10 __asm__("r10") = set_bits;
+    __asm__ volatile("int $0x80"
+                     : "=a"(status)
+                     : "a"((long long)245), "D"((long long)path), "S"(len), "d"(clear_bits), "r"(r10)
+                     : "memory");
+    return (unsigned long long)status;
+}
+
 static const char kMsg[] = "[hello-winapi] printed via kernel32.WriteFile!\n";
 #define kMsgLen ((DWORD)(sizeof(kMsg) - 1))
 
@@ -1533,15 +1566,27 @@ void _start(void)
     else
         WriteFile(out, drives_bad, sizeof(drives_bad) - 1, &drives_written, 0);
 
-    // Exercise — registry + file-attribute stubs.
+    // Exercise - registry stubs + file attributes.
     //
     // Invariants checked:
     //   * RegOpenKeyExW returns 2 (ERROR_FILE_NOT_FOUND).
     //   * RegQueryValueExW returns 2.
     //   * RegCloseKey returns 0 (ERROR_SUCCESS).
-    //   * GetFileAttributesW returns 0xFFFFFFFF
+    //   * GetFileAttributesW of a missing file returns 0xFFFFFFFF
     //     (INVALID_FILE_ATTRIBUTES).
-    //   * SetFileAttributesW returns TRUE (no-op success).
+    //   * SetFileAttributesW of a missing file is FALSE with
+    //     ERROR_FILE_NOT_FOUND (it used to lie TRUE).
+    //   * SetFileAttributesW(NORMAL) on an existing file that is not
+    //     read-only is TRUE on any filesystem (nothing to store).
+    //   * A READONLY flip on /etc/version (whatever backend holds it) either
+    //     succeeds and reads back (then the clear reads back too), or fails
+    //     with ERROR_NOT_SUPPORTED (50) / ERROR_ACCESS_DENIED (5) and leaves
+    //     the attributes unchanged.
+    //   * On DuetFS (/duetfs/etc/version, seeded at boot) the flip MUST
+    //     succeed: SetFileAttributesW(READONLY) is TRUE and reads back,
+    //     READONLY | ARCHIVE keeps it, NORMAL clears it and reads back. This
+    //     is the kernel32 -> SYS_FILE_SET_MODE -> DuetFS success path; it has
+    //     its own [fattr-duetfs] line.
     HKEY reg_hk = 0;
     static const WCHAR kSoftware[] = {'S', 'o', 'f', 't', 'w', 'a', 'r', 'e', 0};
     long reg_open = RegOpenKeyExW(0, kSoftware, 0, 0x20019 /* KEY_READ */, &reg_hk);
@@ -1551,15 +1596,155 @@ void _start(void)
     static const WCHAR kSomeFile[] = {'f', 'o', 'o', '.', 't', 'x', 't', 0};
     DWORD reg_attrs = GetFileAttributesW(kSomeFile);
     BOOL reg_set = SetFileAttributesW(kSomeFile, 0);
+    DWORD reg_set_err = GetLastError();
 
-    const char reg_ok[] = "[reg-fattr] Reg + FileAttributes no-ops OK\n";
-    const char reg_bad[] = "[reg-fattr] reg/file-attr stubs FAILED invariants\n";
-    BOOL reg_pass = reg_open == 2 && reg_query == 2 && reg_close == 0 && reg_attrs == 0xFFFFFFFFUL && reg_set != 0;
+    static const WCHAR kAttrFile[14] = {'/', 'e', 't', 'c', '/', 'v', 'e', 'r', 's', 'i', 'o', 'n', 0, 0};
+    DWORD fa_before = GetFileAttributesW(kAttrFile);
+    BOOL fa_normal = SetFileAttributesW(kAttrFile, 0x80 /* FILE_ATTRIBUTE_NORMAL */);
+    BOOL fa_ro_set = SetFileAttributesW(kAttrFile, 0x01 /* FILE_ATTRIBUTE_READONLY */);
+    DWORD fa_ro_err = GetLastError();
+    DWORD fa_after_ro = GetFileAttributesW(kAttrFile);
+    BOOL fa_clear = SetFileAttributesW(kAttrFile, 0x80);
+    DWORD fa_after_clear = GetFileAttributesW(kAttrFile);
+    BOOL fa_ro_ok = fa_ro_set ? ((fa_after_ro & 1u) != 0 && fa_clear && (fa_after_clear & 1u) == 0)
+                              : ((fa_ro_err == 50 || fa_ro_err == 5) && fa_after_ro == fa_before);
+    BOOL fa_pass = fa_before != 0xFFFFFFFFUL && (fa_before & 1u) == 0 && fa_normal && fa_ro_ok;
+
+    const char reg_ok[] = "[reg-fattr] Reg + FileAttributes OK\n";
+    const char reg_bad[] = "[reg-fattr] reg/file-attr FAILED invariants\n";
+    BOOL reg_pass = reg_open == 2 && reg_query == 2 && reg_close == 0 && reg_attrs == 0xFFFFFFFFUL && reg_set == 0 &&
+                    reg_set_err == 2 && fa_pass;
     DWORD reg_written = 0;
     if (reg_pass)
         WriteFile(out, reg_ok, sizeof(reg_ok) - 1, &reg_written, 0);
     else
         WriteFile(out, reg_bad, sizeof(reg_bad) - 1, &reg_written, 0);
+
+    // Exercise - FILE_ATTRIBUTE_READONLY persists on DuetFS. No fallback: a
+    // FALSE return, a missing readback or a failed clear is a failure. The
+    // stage digit names the first step that broke.
+    {
+        static const WCHAR kDuetAttrFile[] = {'/', 'd', 'u', 'e', 't', 'f', 's', '/', 'e', 't',
+                                              'c', '/', 'v', 'e', 'r', 's', 'i', 'o', 'n', 0};
+        static char dfa_bad[] = "[fattr-duetfs] FAIL stage 0\n";
+        const char dfa_ok[] = "[fattr-duetfs] READONLY set + readback + clear OK\n";
+        int dfa_stage = 0;
+        DWORD dfa_before = GetFileAttributesW(kDuetAttrFile);
+        if (dfa_before == 0xFFFFFFFFUL || (dfa_before & 0x11u) != 0)
+            dfa_stage = 1; /* missing, a directory or already READONLY */
+        if (dfa_stage == 0 && !SetFileAttributesW(kDuetAttrFile, 0x01 /* FILE_ATTRIBUTE_READONLY */))
+            dfa_stage = 2;
+        if (dfa_stage == 0 && (GetFileAttributesW(kDuetAttrFile) & 0x11u) != 0x01u)
+            dfa_stage = 3;
+        /* READONLY already holds: TRUE without a store, and it stays set. */
+        if (dfa_stage == 0 && (!SetFileAttributesW(kDuetAttrFile, 0x21 /* READONLY | ARCHIVE */) ||
+                               (GetFileAttributesW(kDuetAttrFile) & 0x01u) == 0))
+            dfa_stage = 4;
+        if (dfa_stage == 0 && !SetFileAttributesW(kDuetAttrFile, 0x80 /* FILE_ATTRIBUTE_NORMAL */))
+            dfa_stage = 5;
+        if (dfa_stage == 0 && (GetFileAttributesW(kDuetAttrFile) & 0x01u) != 0)
+            dfa_stage = 6;
+        /* Never leave the seeded file READONLY behind a failed run. */
+        if (dfa_stage >= 3)
+            SetFileAttributesW(kDuetAttrFile, 0x80);
+        DWORD dfa_written = 0;
+        if (dfa_stage == 0)
+            WriteFile(out, dfa_ok, sizeof(dfa_ok) - 1, &dfa_written, 0);
+        else
+        {
+            dfa_bad[sizeof(dfa_bad) - 3] = (char)('0' + dfa_stage);
+            WriteFile(out, dfa_bad, sizeof(dfa_bad) - 1, &dfa_written, 0);
+        }
+    }
+
+    // Exercise - SYS_FILE_SET_MODE argument checks and status mapping, by
+    // raw syscall: a mask wider than 32 bits, a bit outside 0777, overlapping
+    // masks and a bad path length are STATUS_INVALID_PARAMETER, a missing
+    // DuetFS file is STATUS_OBJECT_NAME_NOT_FOUND, and none changes the file.
+    {
+        static const char kModeFile[] = "/duetfs/etc/version";
+        static const char kModeMissing[] = "/duetfs/etc/no-such-file";
+        static const WCHAR kModeFileW[] = {'/', 'd', 'u', 'e', 't', 'f', 's', '/', 'e', 't',
+                                           'c', '/', 'v', 'e', 'r', 's', 'i', 'o', 'n', 0};
+        static char sma_bad[] = "[setmode-args] FAIL stage 0\n";
+        const char sma_ok[] = "[setmode-args] SYS_FILE_SET_MODE argument checks OK\n";
+        const long long sma_len = (long long)sizeof(kModeFile) - 1;
+        const unsigned long long kInvalidParameter = 0xC000000DULL;
+        int sma_stage = 0;
+        if ((SetModeRaw(kModeFile, sma_len, 0x100000000ULL | 0222u, 0) & 0xFFFFFFFFULL) != kInvalidParameter)
+            sma_stage = 1; /* clear_bits wider than 32 bits */
+        else if ((SetModeRaw(kModeFile, sma_len, 0222u, 0x100000000ULL) & 0xFFFFFFFFULL) != kInvalidParameter)
+            sma_stage = 2; /* set_bits wider than 32 bits */
+        else if ((SetModeRaw(kModeFile, sma_len, 0, 04000u) & 0xFFFFFFFFULL) != kInvalidParameter)
+            sma_stage = 3; /* setuid is not a permission bit */
+        else if ((SetModeRaw(kModeFile, sma_len, 0200u, 0200u) & 0xFFFFFFFFULL) != kInvalidParameter)
+            sma_stage = 4; /* a bit in both masks */
+        else if ((SetModeRaw(kModeMissing, (long long)sizeof(kModeMissing) - 1, 0222u, 0) & 0xFFFFFFFFULL) !=
+                 0xC0000034ULL)
+            sma_stage = 5; /* STATUS_OBJECT_NAME_NOT_FOUND */
+        else if ((SetModeRaw(kModeFile, 0, 0222u, 0) & 0xFFFFFFFFULL) != kInvalidParameter)
+            sma_stage = 6; /* empty path length */
+        else if ((SetModeRaw(kModeFile, 0x100000, 0222u, 0) & 0xFFFFFFFFULL) != kInvalidParameter)
+            sma_stage = 7; /* path length over the syscall path cap */
+        else if ((GetFileAttributesW(kModeFileW) & 0x11u) != 0)
+            sma_stage = 8; /* a refused call stored something */
+        DWORD sma_written = 0;
+        if (sma_stage == 0)
+            WriteFile(out, sma_ok, sizeof(sma_ok) - 1, &sma_written, 0);
+        else
+        {
+            sma_bad[sizeof(sma_bad) - 3] = (char)('0' + sma_stage);
+            WriteFile(out, sma_bad, sizeof(sma_bad) - 1, &sma_written, 0);
+        }
+    }
+
+    // Exercise - waitable-timer completion routine (user APC), cancel,
+    // absolute due time and the fResume contract. Every wait is bounded.
+    {
+        g_wtimer_apc_hits = 0;
+        g_wtimer_apc_arg = 0;
+        g_wtimer_apc_ft = 0;
+        HANDLE wt = CreateWaitableTimerW(0, 0, 0);
+        long long wdue = -500000LL; /* 50 ms relative */
+        BOOL wt_ok = wt != 0;
+        if (wt_ok)
+        {
+            /* 1. alertable wait delivers the routine with our arg + a FILETIME */
+            wt_ok &= SetWaitableTimer(wt, &wdue, 0, WtimerApcRoutine, (void*)&g_wtimer_apc_hits, 0);
+            DWORD wrc = SleepEx(3000, 1);
+            wt_ok &= wrc == 0xC0 /* WAIT_IO_COMPLETION */ && g_wtimer_apc_hits == 1 &&
+                     g_wtimer_apc_arg == (void*)&g_wtimer_apc_hits && g_wtimer_apc_ft != 0;
+            /* 2. CancelWaitableTimer drops the routine */
+            wt_ok &= SetWaitableTimer(wt, &wdue, 0, WtimerApcRoutine, (void*)&g_wtimer_apc_hits, 0);
+            wt_ok &= CancelWaitableTimer(wt);
+            wrc = SleepEx(200, 1);
+            wt_ok &= wrc == 0 && g_wtimer_apc_hits == 1;
+            /* 3. a plain Sleep does not deliver; the next alertable wait does */
+            wt_ok &= SetWaitableTimer(wt, &wdue, 0, WtimerApcRoutine, (void*)&g_wtimer_apc_hits, 0);
+            Sleep(200);
+            wt_ok &= g_wtimer_apc_hits == 1;
+            wrc = SleepEx(0, 1);
+            wt_ok &= wrc == 0xC0 && g_wtimer_apc_hits == 2;
+            /* 4. an absolute due time two seconds out must not fire at once */
+            long long wabs = 0;
+            GetSystemTimeAsFileTime(&wabs);
+            wabs += 20000000LL;
+            wt_ok &= SetWaitableTimer(wt, &wabs, 0, 0, 0, 0);
+            wt_ok &= WaitForSingleObject(wt, 300) == 0x102 /* WAIT_TIMEOUT */;
+            /* 5. fResume succeeds but reports ERROR_NOT_SUPPORTED */
+            SetLastError(0);
+            wt_ok &= SetWaitableTimer(wt, &wdue, 0, 0, 0, 1) && GetLastError() == 50;
+            CancelWaitableTimer(wt);
+            CloseHandle(wt);
+        }
+        const char wt_okmsg[] = "[wtimer-apc] PASS\n";
+        const char wt_badmsg[] = "[wtimer-apc] FAIL\n";
+        DWORD wt_written = 0;
+        if (wt_ok)
+            WriteFile(out, wt_okmsg, sizeof(wt_okmsg) - 1, &wt_written, 0);
+        else
+            WriteFile(out, wt_badmsg, sizeof(wt_badmsg) - 1, &wt_written, 0);
+    }
 
     // Exercise — real atomic operations.
     //

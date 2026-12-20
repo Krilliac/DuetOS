@@ -56,17 +56,22 @@ EXPORTS
     CryptCreateHash
     CryptDecrypt
     CryptDestroyHash
+    CryptDeriveKey
     CryptDestroyKey
     CryptDuplicateHash
+    CryptEncrypt
     CryptEnumProvidersW
     CryptExportKey
+    CryptGenKey
     CryptGenRandom
     CryptGetHashParam
     CryptGetProvParam
     CryptGetUserKey
     CryptHashData
+    CryptImportKey
     CryptReleaseContext
     CryptSetHashParam
+    CryptSetKeyParam
     CryptSignHashW
     DeregisterEventSource
     RegisterEventSourceW

@@ -418,6 +418,14 @@ struct Process
     // inherits this exact generation-safe domain, so Section accounting is
     // aggregated across the whole spawn tree rather than reset per PID.
     ResourceDomainKey resource_domain;
+    // One-shot right to take the foreground (SetActiveWindow / first window).
+    // Set in ProcessCreate to 1 when the creator is a kernel task or holds
+    // kCapInput (desktop, Files, shell, trusted launcher), else 0. Consumed
+    // atomically by ProcessConsumeForegroundGrant.
+    u32 foreground_grant;
+    // Value of the global user-input epoch when the grant was minted
+    // (ProcessUserInputEpoch). The grant is void once the epoch moves.
+    u64 foreground_grant_epoch;
     // Exact, independently synchronized security owners. Credentials are ABI
     // identity metadata; authorization is DuetOS kernel policy. They are
     // intentionally separate and remain valid through terminal runtime drain.
@@ -858,6 +866,28 @@ struct Process
     // installed, exactly as the spawn-time check did. Size matches
     // `security::kMaxImagePolicyNameLen` (static_assert in spawn.cpp).
     char exploit_guard_host[64];
+    // A-S13: SHA-256 of the main image file (PeLoadResult::guard_host_sha256), read
+    // by runtime LoadLibrary's Exploit Guard check. Invalid when the spawner did
+    // not hash it (ELF / kernel-created processes, a failed hash); a digest-keyed
+    // rule then fails closed for this process. Default-initialised so no Process
+    // can carry a garbage "valid" flag past that fail-closed branch.
+    u8 exploit_guard_host_sha256[32] = {};
+    bool exploit_guard_host_sha256_valid = false;
+    // L08: spawn-time snapshot of the host's Exploit Guard rule, taken once by the spawner
+    // (SpawnPeCommon). Rule edits after spawn do not apply to a live process. `eg_cfg_rvas` is
+    // the main image's GuardCFFunctionTable (KMalloc'd, strictly ascending RVAs; freed at
+    // process teardown) with the mapped `eg_cfg_base` / `eg_cfg_size`; SYS_THREAD_CREATE
+    // validates a start address inside the main image against it while `eg_cfg_enforce`.
+    // `eg_stack_pivot_enforce` arms the syscall-entry stack-pivot check.
+    u32* eg_cfg_rvas = nullptr;
+    u32 eg_cfg_count = 0;
+    u64 eg_cfg_base = 0;
+    u64 eg_cfg_size = 0;
+    bool eg_cfg_enforce = false;
+    bool eg_stack_pivot_enforce = false;
+    // Owner decision 10: a kernel-embedded host with no explicit rule gets the system-image
+    // stack-pivot default (eg_stack_pivot_enforce is then also true).
+    bool eg_system_default = false;
 
     // Win32 file-handle table — backs CreateFileW / ReadFile /
     // CloseHandle / SetFilePointerEx. Each slot is
@@ -901,6 +931,7 @@ struct Process
         Ntfs,   // NTFS volume (RO foreign interop or ownership-gated DuetOS RW)
         RamVol, // frame-backed writable RAM volume (/run); path-addressed
         Pipe,   // cross-process pipe end (Linux pipe pool slot)
+        DevPts, // pseudo-terminal endpoint: /dev/ptmx master or /dev/pts/<N> slave
     };
     struct Win32FileHandle
     {
@@ -998,6 +1029,11 @@ struct Process
         // registration recycled the slot index. Meaningless (0) when
         // named_pipe_registry_slot < 0.
         u32 named_pipe_registry_gen;
+        // Pseudo-terminal endpoint (drivers/tty/devpts.h DevPtsHandle): one
+        // counted devpts reference owned by this row. I/O is a stream with
+        // no cursor; CloseForProcess drops the reference.
+        u32 devpts_slot;       // valid iff kind == DevPts
+        u32 devpts_generation; // valid iff kind == DevPts
     };
     struct Win32FileReservation
     {
@@ -1412,6 +1448,19 @@ struct Process
         // InotifyPublish receives. 64 byte cap matches the
         // kernel's other path-handling limits.
         char path[64];
+        // Windowed (cursor-backed) FAT32 listing, mirroring fs::DirSnapshotSlot
+        // (fs/dir_snapshot_core.h): `entries` holds one window of the directory.
+        bool cursor_more;
+        u8 _cpad[3];
+        u32 cursor_volume;
+        u32 cursor_dir;
+        u32 _cpad2;
+        u64 cursor_next;
+        u64 window_start;
+        u64 cursor_slot_pos;
+        u64 cursor_slot_gen;
+        // Incremented by every open (never reset), see DirSnapshotSlot::epoch.
+        u64 epoch;
     };
     Win32DirHandle win32_dirs[kWin32DirCap];
 
@@ -1776,6 +1825,7 @@ struct Process
     static constexpr u8 kLinuxTimerClockRealtime = 1;
     static constexpr u8 kLinuxTimerClockProcessCpu = 2;
     static constexpr u8 kLinuxTimerClockThreadCpu = 3;
+    static constexpr u8 kLinuxTimerClockBoottime = 4; // monotonic axis; ABSTIME arms minus the S3 sleep total
     static constexpr u32 kLinuxTimerCap = 8;
     LinuxPosixTimer linux_posix_timers[kLinuxTimerCap];
     // Lock-free summary of every timer above for the scheduler tick and the
@@ -2121,6 +2171,33 @@ bool ProcessCapsTrySnapshotNoExpire(const Process* process, CapSet* snapshot_out
 /// Test one capability against the effective snapshot.
 bool ProcessHasCap(const Process* process, Cap cap);
 
+/// True iff `caller` may read/write `target`'s address space or threads.
+/// caller == target is always allowed. Otherwise the caller must hold
+/// kCapDebug and the target's effective caps AND ceiling must each be a
+/// subset of the caller's (kernel/proc/debug_access_policy.h). A target
+/// whose authorization is stale or released is refused (fail closed: a zero
+/// snapshot is a subset of everything). Evaluate at open AND at every later
+/// use of a foreign handle. Takes each process's authorization lock in turn
+/// (never nested); do not call under win32_handle_lock, the compositor lock,
+/// or the scheduler lock.
+bool ProcessMayDebug(const Process* caller, const Process* target);
+
+/// Atomically spend the process's one-shot foreground grant. True only for
+/// the call that consumed it AND only if no user input arrived since the
+/// grant was minted (the grant is spent either way).
+bool ProcessConsumeForegroundGrant(Process* process);
+
+/// Record a user key press (not a release) or a left mouse press (boot_tasks
+/// input routers). Voids every unspent foreground grant. Lock-free, any context.
+void ProcessNoteUserInput();
+u64 ProcessUserInputEpoch();
+
+/// Boot self-test for ProcessMayDebug against real AuthorizationContexts.
+void ProcessMayDebugSelfTest();
+
+/// Use-time lease leg of the ProcessMayDebug self-test; needs the clock, so it runs from a late initcall.
+void ProcessMayDebugLeaseSelfTest();
+
 /// Grant one durable capability only while the monotonic ceiling permits it.
 bool ProcessCapsGrant(Process* process, Cap cap);
 
@@ -2165,6 +2242,13 @@ i64 ProcessLinuxPrctlCapAmbient(Process* process, u64 op, u64 cap_num, u64 arg4,
 /// durable child authority.
 bool ProcessCaptureSpawnAuthority(const Process* process, u64 required_mask, CapSet* child_caps_out,
                                   CapSet* ceiling_out, CapSet* authority_out);
+
+/// Derive a spawned child's budgets from `parent`: frames = min(requested_frames,
+/// parent AS frame budget), ticks = parent's remaining tick budget. Takes the
+/// parent's runtime access briefly; call before pinning any handles. Returns
+/// false (fail closed) on a missing AS, a stale authorization key, or an
+/// exhausted budget.
+bool ProcessDeriveSpawnBudgets(Process* parent, u64 requested_frames, u64* frames_out, u64* ticks_out);
 
 // Canonical ABI flavors. Enum-class would be cleaner but the
 // existing Process fields use plain u8/u32 for ABI stability.

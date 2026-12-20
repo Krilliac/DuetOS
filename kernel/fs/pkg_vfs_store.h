@@ -202,11 +202,22 @@ bool GlobalPkgGetInstalledAt(u32 ordinal, InstalledPkg* out_pkg);
 bool GlobalPkgFind(const char* name, InstalledPkg* out_pkg);
 bool GlobalPkgVerify(const char* name, bool* out_found = nullptr);
 PkgMgrStatus GlobalPkgSetPinned(const char* name, bool pinned);
-PkgMgrStatus GlobalPkgRemove(const char* name, bool force_cascade, u32* out_removed = nullptr);
-PkgMgrStatus GlobalPkgInstallFromSignedIndex(const u8* index_data, u32 index_len, const u8* hmac_key, u32 hmac_key_len,
-                                             const u8 expected_hmac[crypto::kSha256DigestBytes],
-                                             const char* target_name, PkgPayloadProvider provider, void* provider_ctx,
+/// Remove `name` (and, with `force_cascade`, its reverse-dependency closure). installed.db is
+/// saved without the removed packages BEFORE any payload is erased, so the on-disk database never
+/// names an erased payload: a failed save returns StoreCommitFailed with nothing erased and the
+/// in-memory database unchanged. A payload whose erase fails afterwards stays on disk unnamed;
+/// `out_orphaned_payloads` counts those (the removal itself still succeeded).
+PkgMgrStatus GlobalPkgRemove(const char* name, bool force_cascade, u32* out_removed = nullptr,
+                             u32* out_orphaned_payloads = nullptr);
+/// Install `target_name` (and its dependencies) from an Ed25519-signed index. The signature is
+/// checked against the compiled-in Package-domain release keys (security/release_keys.h), matched
+/// on `key_id`; the caller supplies no trust anchor. Empty key table: IndexNotVerified.
+PkgMgrStatus GlobalPkgInstallFromSignedIndex(const u8* index_data, u32 index_len, const u8 key_id[kPkgIndexKeyIdBytes],
+                                             const u8 sig[kPkgIndexSigBytes], const char* target_name,
+                                             PkgPayloadProvider provider, void* provider_ctx,
                                              u32* out_installed_count = nullptr);
+/// Lab builds only (DUETOS_LAB_BUILD): installs the self-signed demo packages. Release builds
+/// return PkgMgrStatus::LabOnly and carry no demo key.
 PkgMgrStatus GlobalPkgDemoSeed(u32* out_installed_count = nullptr);
 PkgDbIoStatus GlobalPkgSaveDb();
 PkgDbIoStatus GlobalPkgLoadDb();
@@ -223,6 +234,23 @@ net::rdp::RdpServerStatus GlobalRdpLock();
 net::rdp::RdpServerStatus GlobalRdpUnlock(u32 sid, bool auth_verified);
 void GlobalRdpClose();
 net::rdp::RdpServerStatus GlobalRdpCheckAccess();
+
+// Transport-facing half of the bridge: what the TCP listener (net/rdp_listener.h) drives. Each
+// call takes the ops lock; a sink runs under it and must not re-enter GlobalPkg*/GlobalRdp*.
+
+/// Feed one complete client PDU to the global session and collect its response.
+net::rdp::RdpServerStatus GlobalRdpProcessPdu(const u8* in_pdu, usize in_len, u8* out_resp, usize out_cap,
+                                              usize* out_len);
+/// ChannelsJoined -> Active. AuthRequired unless an admin bound an unlocked, verified session.
+net::rdp::RdpServerStatus GlobalRdpActivate();
+/// Start of a transport connection: back to Disconnected, TLS refused at negotiation.
+void GlobalRdpTransportBegin();
+/// Route decoded client input (nullptr detaches).
+void GlobalRdpSetInputSink(net::rdp::RdpInputSink sink, void* ctx);
+net::rdp::RdpServerState GlobalRdpState();
+/// Encode the tiles that differ between `prev_fb` and `curr_fb` (same geometry and stride).
+net::rdp::RdpServerStatus GlobalRdpScanTiles(u8* prev_fb, const u8* curr_fb, u16 fb_w, u16 fb_h, u32 fb_stride_bytes,
+                                             net::rdp::RdpTileSink sink, void* sink_ctx);
 
 /// Wave 22 boot self-test exercising `PkgVfsStore` transactional staging/commit/
 /// rollback/erase, `SavePkgDatabase`/`LoadPkgDatabase` CRC-32 tamper detection,

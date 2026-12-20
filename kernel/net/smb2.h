@@ -380,7 +380,9 @@ struct Smb2MountInfo
 };
 
 /// Register an already-connected SMB2 client in the bounded mount table.
-/// Returns mount handle in `1..kSmb2MaxMounts`, or `kSmb2InvalidHandle` (0) on error.
+/// Returns an opaque, generation-tagged mount handle (never `kSmb2InvalidHandle`),
+/// or `kSmb2InvalidHandle` (0) on error. A handle stops resolving once its mount
+/// is unregistered, even after the slot is reused by a new mount.
 /// Takes ownership on success: the session moves into the mount slot and the
 /// caller's `client` is wiped (keys zeroed, not authenticated / tree-connected,
 /// session_id 0), so exactly one live copy of the session/signing keys exists.
@@ -391,8 +393,15 @@ u32 Smb2RegisterMount(const char* name, const char* mount_point, const char* ser
 /// Unregister an SMB2 mount slot (wipes stored session keys).
 bool Smb2UnregisterMount(u32 handle);
 
+/// Unlocked lookups: the result is valid only while nothing can unregister
+/// the mount (self-tests, single-threaded setup). VFS paths use
+/// Smb2MountReadOnly or the leased helpers below.
 const Smb2MountInfo* Smb2GetMount(u32 handle);
 Smb2MountInfo* Smb2GetMountMut(u32 handle);
+/// Snapshot of a live mount's read-only flag, read under the mount's slot
+/// lock (sleeps while a call on the mount is in flight; task context only).
+/// False when `handle` names no live mount.
+bool Smb2MountReadOnly(u32 handle, bool* out_read_only);
 u32 Smb2MountCount();
 void Smb2ResetMounts();
 

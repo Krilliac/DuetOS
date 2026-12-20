@@ -3,7 +3,7 @@
 Use this prompt verbatim when CI or a live boot wedges with a soft-lockup
 or silent qemu timeout. Battle-tested 2026-05-24 against the `ps2kbd
 KbdSendAndAck` IRQ-race that hung bringup smoke ~50% on GitHub runners and
-~75% on the dev WSL host. Found the root cause in 6 instrumentation passes
+~75% on a local Linux build host. Found the root cause in 6 instrumentation passes
 (~25 minutes of wall time).
 
 ---
@@ -21,20 +21,18 @@ two facts in the brief:
    `linux`), or "build-flavor matrix x86_64-debug-fast" / similar.
 
 The session will rebuild the debug preset, repro the hang locally under
-WSL+QEMU, bisect by sentinel insertion, identify the wedge function, fix
+the Linux build host under QEMU, bisect by sentinel insertion, identify the wedge function, fix
 the root cause (not the symptom), and validate with N consecutive runs.
 
 Helper scripts referenced by the prompt already exist:
-- `tools/test/wsl-bringup-repro.sh <max-attempts>` — loops until fail,
-  copies log to `/mnt/c/Users/natew/AppData/Local/Temp/bringup-fail.log`.
-- `tools/test/wsl-bringup-capture-pass.sh <max-attempts>` — counterpart,
+- `tools/test/smoke-repro-loop.sh --until fail bringup <max-attempts>` — loops
+  until fail, keeps the log as `$DUETOS_LOG_DIR/bringup-fail.log`.
+- `tools/test/smoke-repro-loop.sh --until pass bringup <max-attempts>` — counterpart,
   copies a passing log to `bringup-pass.log`.
-- `tools/test/wsl-bringup-smoke.sh [profile]` — single-shot wrapper that
-  sets `PATH=/usr/lib/llvm-18/bin:$PATH` so `profile-boot-smoke.sh` finds
-  its toolchain.
-- `tools/build/wsl-kernel-build-debug.sh` — debug-preset build helper.
-  **Critical:** the default `wsl-kernel-build.sh` builds the RELEASE
-  preset; smoke loads the DEBUG ELF. Editing source then building only
+- `tools/test/profile-boot-smoke.sh <profile> build/x86_64-debug` — single-shot
+  smoke run (needs clang-18 tools on `PATH`).
+- `cmake --build build/x86_64-debug` — debug-preset build.
+  **Critical:** a release build is a different tree; smoke loads the DEBUG ELF. Editing source then building only
   release means your new code never executes in the smoke test.
 
 ---
@@ -57,16 +55,16 @@ moving to the next.
 
 ==========================================================================
 STEP 0 — Build the debug preset (smoke uses it, not release):
-  bash tools/build/wsl-kernel-build-debug.sh
+  cmake --build build/x86_64-debug
   Verify the file you intend to edit later was just rebuilt (mtime check
   on .obj > source). If you skip this and only build release, your later
   sentinel inserts will silently not execute.
 
 ==========================================================================
 STEP 1 — Reproduce locally and capture a failing log:
-  bash tools/test/wsl-bringup-repro.sh 20    # or whatever profile
+  tools/test/smoke-repro-loop.sh --until fail bringup 20    # or whatever profile
   This loops until a fail; preserves the smoke log to
-  /mnt/c/Users/natew/AppData/Local/Temp/bringup-fail.log.
+  $DUETOS_LOG_DIR/bringup-fail.log.
 
   If 20 attempts pass cleanly: the bug is harder to reproduce locally
   than in CI. Try increasing DUETOS_TIMEOUT, switching to TCG via
@@ -77,7 +75,7 @@ STEP 1 — Reproduce locally and capture a failing log:
 
 ==========================================================================
 STEP 2 — Identify the wedged task and its last log line:
-  tail -80 /mnt/c/Users/natew/AppData/Local/Temp/bringup-fail.log
+  tail -80 "${DUETOS_LOG_DIR:-${TMPDIR:-/tmp}}/bringup-fail.log"
 
   Look for `[soft-lockup] task stuck tid=X name="<task>" ticks_in_run=N`.
 
@@ -120,8 +118,8 @@ STEP 4 — Bracket every call in the suspect window with sentinels:
 
 ==========================================================================
 STEP 5 — Rebuild debug + re-repro:
-  bash tools/build/wsl-kernel-build-debug.sh
-  bash tools/test/wsl-bringup-repro.sh 20
+  cmake --build build/x86_64-debug
+  tools/test/smoke-repro-loop.sh --until fail bringup 20
 
   In the failing log, count which sentinels fired. The LAST sentinel that
   fired (without its matching "AFTER" pair) marks the wedge function.
@@ -177,7 +175,7 @@ STEP 8 — Fix at the SHARED primitive, not the call site:
 ==========================================================================
 STEP 9 — Validate with N consecutive runs:
   for i in {1..10}; do
-    bash tools/test/wsl-bringup-smoke.sh <profile> 2>&1 | tail -1
+    tools/test/profile-boot-smoke.sh <profile> build/x86_64-debug 2>&1 | tail -1
   done
   Pre-fix pass rate was P%. Post-fix should be > 95%. If you still see
   failures, recurse: the fix addressed one cause but there's another. Re-run

@@ -21,7 +21,9 @@
  *   - trusts user-mode to draw the prompt UI or capture keystrokes.
  *     The prompt is drawn by `BrokerPrompt`, which reads keys
  *     directly from `Ps2KeyboardReadEvent` (same input ring the
- *     login gate uses).
+ *     login gate uses). Ctrl+Alt+Del (the Secure Attention Key,
+ *     security/secure_attention.h) moves the prompt onto the
+ *     kernel's full-screen secure screen and restarts the entry.
  *   - elevates an account past the cap mask its role grants. Even
  *     "type the right password" does not grant a cap the account's
  *     role does not list. See wiki/security/RBAC-and-Elevation.md
@@ -48,7 +50,12 @@ enum class BrokerOutcome : u8
     InvalidCap,     ///< Bad cap argument (kCapNone, out of range).
     NoLease,        ///< Zero-grace policy cannot back an ambient grant.
     CeilingDenied,  ///< Process permanently removed this capability.
+    RateLimited,    ///< Same pid cancelled / failed a prompt recently; no prompt shown.
 };
+
+/// Bytes the broker keeps of BrokerRequest::origin (including NUL) when a
+/// prompt is deferred to the kbd reader. Callers sizing an origin buffer use this.
+constexpr u32 kBrokerOriginMax = 32;
 
 struct BrokerRequest
 {
@@ -59,6 +66,11 @@ struct BrokerRequest
     /// local keyboard knows which console the lease is for ("COM1 SERIAL
     /// CONSOLE"). nullptr: no origin line (the caller is a local process).
     const char* origin;
+    /// Guest-originated requests (Win32 token path) set this: after a
+    /// Cancelled or BadPassword outcome the same pid cannot raise another
+    /// prompt for kBrokerPromptCooldownNs (security/broker_cooldown.h). The
+    /// kernel shell leaves it false: operator typos are not penalised.
+    bool rate_limit = false;
 };
 
 /// Durable authority and live cached leases return immediately.
@@ -66,6 +78,26 @@ struct BrokerRequest
 /// through the trusted input path, and installs a bounded Process lease.
 /// A permanently lowered Process ceiling always wins.
 BrokerOutcome BrokerRequestElevation(const BrokerRequest& req);
+
+/// Result of BrokerConfirmLocalAdminPassword.
+enum class LocalAdminResult : u8
+{
+    Confirmed = 0,   ///< The signed-in user's password was typed on the local keyboard.
+    NoSession,       ///< No user is signed in.
+    Cancelled,       ///< Escape / no prompt available.
+    BadPassword,     ///< kBrokerMaxAttempts wrong passwords.
+    RemoteKeystroke, ///< A key of the prompt carried the remote source tag (drsh desktop): refused.
+};
+
+/// Physical-presence password check for owner-authority commands (`tpm baseline
+/// reseal confirm`, `update floor-reset confirm`). Prompts for the CURRENT
+/// session user's password and verifies it with AuthVerify, but refuses with
+/// RemoteKeystroke when any key event of the prompt came from a remote injector
+/// (drivers/input/ps2kbd.h kKeySourceRemote): the admin password must be typed
+/// on the hardware keyboard at command time, not merely at login. Grants no
+/// capability and installs no lease. Same threading rules as
+/// BrokerRequestElevation (works from the kbd-reader thread or deferred).
+LocalAdminResult BrokerConfirmLocalAdminPassword(const char* reason);
 
 /// Diagnostic helper: convert a BrokerOutcome to a short string.
 const char* BrokerOutcomeName(BrokerOutcome o);
@@ -78,6 +110,15 @@ constexpr u32 kBrokerMaxAttempts = 3;
 /// path). Verifies that the cache + role gate behave correctly when
 /// the prompt is short-circuited. Panics on regression.
 void BrokerSelfTest();
+
+/// Boot self-test: a second rate-limited request from the same pid within
+/// the cooldown is refused with RateLimited and never reaches the prompt.
+void BrokerRateLimitSelfTest();
+
+/// Boot self-test: a broker lease dies with the session that granted it, and a
+/// grace row never bypasses the role gate. Needs the boot self-test credential
+/// window; prints SKIP outside it. Ends with no test account, row or lease.
+void BrokerSessionBindingSelfTest();
 
 /// Test hook: install a function the prompt path calls instead of
 /// reading from the keyboard. Used by `BrokerSelfTest`. nullptr
@@ -123,5 +164,13 @@ void BrokerSetKbdReaderTid(u64 tid);
 /// was actually handled (so the caller can skip its usual routing
 /// for the synthetic wake-up event that arrived alongside).
 bool BrokerKbdReaderPumpDeferred();
+
+/// True when a deferred elevation request is waiting for the keyboard reader
+/// to run its prompt; then `reason` / `origin` (each optional, NUL-terminated,
+/// truncated to its cap) receive what the prompt will show. The Secure
+/// Attention screen (security/secure_attention.h) shows this so the user can
+/// tell a real pending request from a spoofed prompt. Any task context;
+/// takes the broker's deferred-slot spinlock briefly.
+bool BrokerPendingPromptInfo(char* reason, u32 reason_cap, char* origin, u32 origin_cap);
 
 } // namespace duetos::security

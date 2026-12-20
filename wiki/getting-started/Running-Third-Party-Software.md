@@ -32,13 +32,21 @@ Read this before porting a program or when asking "will X run?".
 - Per-export status (REAL / STUB / MISSING) is in
   [Win32 Surface Status](../reference/Win32-Surface-Status.md).
 - Test hook: the `peexec=<FATPATH>` kernel command-line option runs a PE from
-  the FAT volume at boot (`kernel/core/boot_bringup.cpp`).
+  the FAT volume at boot (`kernel/core/boot_bringup.cpp`). It runs only in a
+  Debug-flavour kernel built with the runners (`DUETOS_BOOT_RUNNERS`, on by
+  default in the `x86_64-debug` presets every harness uses, off in the debug
+  ISOs `release.yml` publishes), under
+  an emulator, on a boot with no `smoke=` profile (`kernel/core/boot_exec_gate.h`;
+  a Release kernel, in a VM or not, and bare metal print `[peexec] refused`),
+  and the image gets the user-launch
+  capability set in the sandbox namespace, like the `PEEXEC` shell command: no
+  file writes, no network, no debug caps.
 
 What PE programs need beyond today:
 
 | Need | Gap | Roadmap item |
 |------|-----|--------------|
-| C++ programs using exceptions, locale, iostreams | `msvcp140` is now real for throw helpers, C threads, `exception_ptr` and narrow iostreams; locale facets and `notify_all_at_thread_exit` are still stubs and `std::system_error` is thrown as `runtime_error` (see [Win32 Surface Status](../reference/Win32-Surface-Status.md)) | Real `msvcp140` |
+| C++ programs using exceptions, locale, iostreams | `msvcp140` is now real for throw helpers, C threads, `exception_ptr` and narrow iostreams; locale facets are still stubs and `std::system_error` is thrown as `runtime_error` (see [Win32 Surface Status](../reference/Win32-Surface-Status.md)) | Real `msvcp140` |
 | Installers (`.msi`), registry-heavy apps | 32-slot registry pool, no `msi.dll` ([Win32 Registry](../subsystems/Win32-Registry.md)) | Registry growth + `msi.dll` |
 | .NET / managed executables | Needs a hosted CLR; deferred | .NET through the Win32 path |
 | D3D / GPU apps | Rendering is CPU-side | GPU compute (Roadmap) |
@@ -57,7 +65,10 @@ What PE programs need beyond today:
   interpreter fails the spawn.
 - To try any ELF (static or dynamic), use `tools/test/run-elf.sh <host-elf>`:
   it stages the binary, the interpreter and the `ldd` closure onto the FAT32
-  image at their exact guest paths and boots QEMU with `elfexec=`.
+  image at their exact guest paths and boots QEMU with `elfexec=`. Like
+  `peexec=`, `elfexec=` runs only in a Debug kernel built with the runners, under an emulator with no
+  `smoke=` profile and spawns with the user-launch capability set (no `kCapFsWrite`); it keeps
+  the boot namespace so the loader and libraries on `/disk/0` resolve.
 - File routing: opens are process-root aware and dispatch across the visible
   mounts via `fs::VfsMapPathForProcess` (`kernel/subsystems/linux/syscall_file.cpp`);
   FAT32 volume 0 is only the last fallback. What is missing is an image-built

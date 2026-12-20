@@ -1,5 +1,7 @@
 #include "web/jpeg.h"
 
+#include "util/wrap_arith.h"
+
 /*
  * DuetOS — baseline-JPEG decoder implementation (clean room, ITU-T
  * T.81). See web/jpeg.h for the supported surface and the GAP list.
@@ -269,7 +271,7 @@ struct BitReader
     // Consume `n` bits.
     void Drop(u32 n)
     {
-        bitBuf <<= n;
+        bitBuf = util::ShlWrap32(bitBuf, n);
         bitCnt -= n;
     }
 
@@ -1018,7 +1020,7 @@ bool DecodeProgBlock(Decoder& d, BitReader& br, Component& c, u32 blockIndex)
             // Saturate the predictor: an unbounded run of category-15
             // differences would otherwise overflow i32 (D-S11).
             c.dcPred = SatCoef(static_cast<i64>(c.dcPred) + diff);
-            blk[0] = static_cast<i16>(static_cast<u32>(c.dcPred) << al);
+            blk[0] = static_cast<i16>(util::ShlWrap32(static_cast<u32>(c.dcPred), al));
         }
         else if (br.GetBits(1) != 0u)
         {

@@ -256,6 +256,16 @@ u8 ComputeLfnChecksum(const u8* sfn11)
 // DirEntry fields it wants to keep before returning.
 bool WalkDirChain(const Volume& v, u32 first_cluster, DirVisitor visit, void* ctx)
 {
+    return WalkDirChainFrom(v, first_cluster, 0, visit, ctx, nullptr, nullptr);
+}
+
+bool WalkDirChainFrom(const Volume& v, u32 first_cluster, u64 start_slot, DirVisitor visit, void* ctx,
+                      u64* out_resume_slot, bool* out_at_end)
+{
+    if (out_resume_slot != nullptr)
+        *out_resume_slot = start_slot;
+    if (out_at_end != nullptr)
+        *out_at_end = false;
     u8* const scratch = VolumeScratch(&v);
     // LFN accumulator. FAT32 spec allows up to 20 LFN fragments ×
     // 13 UTF-16 chars = 260 chars; we truncate to DirEntry::name's
@@ -273,22 +283,69 @@ bool WalkDirChain(const Volume& v, u32 first_cluster, DirVisitor visit, void* ct
     bool pending_checksum_consistent = true;
     VZero(pending_long, sizeof(pending_long));
 
+    // FAT spec: a directory holds at most 65536 32-byte records (2 MiB). A
+    // chain still going past that is corrupt (typically a FAT cycle) and is
+    // an ERROR: reporting it as a complete walk would make a lookup call an
+    // existing name absent and a listing silently drop its tail.
+    const u32 bytes = v.sectors_per_cluster * v.bytes_per_sector;
+    if (bytes < 32 || bytes > kScratchBytes)
+        return false;
+    const u64 max_steps = (u64(kMaxDirBytes) + bytes - 1) / bytes;
+    // A resume slot (absolute 32-byte record ordinal) always follows an SFN
+    // record, so no LFN run is pending at the start. FAT never compacts a
+    // directory, so the ordinal stays valid between calls.
+    const u64 slots_per_cluster = bytes / 32u;
+    const u64 skip = start_slot / slots_per_cluster;
+    const u32 first_off = static_cast<u32>((start_slot % slots_per_cluster) * 32u);
     u32 cluster = first_cluster;
-    constexpr u32 kMaxDirChainSteps = 64;
-    u32 step = 0;
-    for (; step < kMaxDirChainSteps; ++step)
+    for (u64 i = 0; i < skip; ++i)
     {
         if (cluster < 2 || cluster >= 0x0FFFFFF8u)
             break;
+        if (i >= max_steps)
+        {
+            KLOG_WARN_V("fs/fat32", "directory chain exceeds 2 MiB (corrupt or cyclic FAT); walk failed at cluster",
+                        cluster);
+            return false;
+        }
+        u32 hop = 0;
+        const FatLink skip_link = ReadFatLink(v, cluster, &hop);
+        if (skip_link == FatLink::Error)
+            return false;
+        if (skip_link == FatLink::End)
+        {
+            if (out_at_end != nullptr)
+                *out_at_end = true;
+            return true;
+        }
+        cluster = hop;
+    }
+    for (u64 step = skip;; ++step)
+    {
+        if (cluster < 2 || cluster >= 0x0FFFFFF8u)
+        {
+            if (out_at_end != nullptr)
+                *out_at_end = true;
+            break;
+        }
+        if (step == max_steps)
+        {
+            KLOG_WARN_V("fs/fat32", "directory chain exceeds 2 MiB (corrupt or cyclic FAT); walk failed at cluster",
+                        cluster);
+            return false;
+        }
         if (!ReadCluster(v, cluster))
             return false;
 
-        const u32 bytes = v.sectors_per_cluster * v.bytes_per_sector;
-        for (u32 off = 0; off + 32 <= bytes; off += 32)
+        for (u32 off = (step == skip) ? first_off : 0; off + 32 <= bytes; off += 32)
         {
             const u8* e = scratch + off;
             if (e[0] == 0x00)
+            {
+                if (out_at_end != nullptr)
+                    *out_at_end = true;
                 return true; // end of dir
+            }
             if (e[0] == 0xE5)
             {
                 pending_any = false;
@@ -382,6 +439,8 @@ bool WalkDirChain(const Volume& v, u32 first_cluster, DirVisitor visit, void* ct
             decoded.slot_pos = Fat32SlotPosition(v, cluster_lba + off / v.bytes_per_sector, off % v.bytes_per_sector);
             decoded.slot_gen = Fat32SlotGeneration(v, decoded.slot_pos);
 
+            if (out_resume_slot != nullptr)
+                *out_resume_slot = step * slots_per_cluster + off / 32u + 1u;
             if (!visit(decoded, ctx))
                 return true;
         }
@@ -390,7 +449,11 @@ bool WalkDirChain(const Volume& v, u32 first_cluster, DirVisitor visit, void* ct
         if (link == FatLink::Error)
             return false;
         if (link == FatLink::End)
+        {
+            if (out_at_end != nullptr)
+                *out_at_end = true;
             return true;
+        }
         cluster = next;
     }
     return true;
@@ -421,10 +484,13 @@ bool WalkRootIntoSnapshot(Volume& v, u32 first_cluster)
 
 } // namespace internal
 
-u32 Fat32ListDirByCluster(const Volume* v, u32 first_cluster, DirEntry* out, u32 cap)
+bool Fat32ListDirByClusterChecked(const Volume* v, u32 first_cluster, DirEntry* out, u32 cap, u32* out_count)
 {
+    if (out_count == nullptr)
+        return false;
+    *out_count = 0;
     if (v == nullptr || out == nullptr || cap == 0)
-        return 0;
+        return false;
     Fat32VolumeGuard guard(v);
     struct Ctx
     {
@@ -433,12 +499,7 @@ u32 Fat32ListDirByCluster(const Volume* v, u32 first_cluster, DirEntry* out, u32
         u32 n;
     };
     Ctx ctx{out, cap, 0};
-    // GAP: an I/O error mid-walk returns the entries read so far (the u32
-    // count API has no error channel) - revisit when callers need to tell a
-    // truncated listing from a complete one. No FAT32 mutator decides from
-    // this listing (rmdir's emptiness test and every name probe use
-    // WalkDirOnDisk, which fails on an I/O error).
-    WalkDirChain(
+    const bool ok = WalkDirChain(
         *v, first_cluster,
         [](const DirEntry& e, void* cx) -> bool
         {
@@ -449,7 +510,56 @@ u32 Fat32ListDirByCluster(const Volume* v, u32 first_cluster, DirEntry* out, u32
             return true;
         },
         &ctx);
-    return ctx.n;
+    *out_count = ctx.n;
+    return ok;
+}
+
+u32 Fat32ListDirByCluster(const Volume* v, u32 first_cluster, DirEntry* out, u32 cap)
+{
+    // GAP: on an I/O error or a corrupt (> 2 MiB / cyclic) chain this returns
+    // the entries read so far (the u32 count API has no error channel) -
+    // callers that must tell a truncated listing from a complete one use
+    // Fat32ListDirByClusterChecked. No FAT32 mutator decides from this
+    // listing (rmdir's emptiness test and every name probe use
+    // WalkDirOnDisk, which fails on an I/O error).
+    u32 n = 0;
+    (void)Fat32ListDirByClusterChecked(v, first_cluster, out, cap, &n);
+    return n;
+}
+
+i64 Fat32ListDirWindow(const Volume* v, u32 first_cluster, u64 start_slot, DirEntry* out, u32 cap, u64* out_next_slot,
+                       bool* out_end)
+{
+    if (out_next_slot == nullptr || out_end == nullptr)
+        return -1;
+    *out_next_slot = start_slot;
+    *out_end = false;
+    if (v == nullptr || out == nullptr || cap == 0)
+        return -1;
+    Fat32VolumeGuard guard(v);
+    struct Ctx
+    {
+        DirEntry* out;
+        u32 cap;
+        u32 n;
+    };
+    Ctx ctx{out, cap, 0};
+    u64 resume = start_slot;
+    bool at_end = false;
+    const bool ok = WalkDirChainFrom(
+        *v, first_cluster, start_slot,
+        [](const DirEntry& e, void* cx) -> bool
+        {
+            auto* c = static_cast<Ctx*>(cx);
+            CopyEntry(c->out[c->n++], e);
+            return c->n < c->cap; // consumed: the resume slot is past this record
+        },
+        &ctx, &resume, &at_end);
+    if (!ok)
+        return -1;
+    *out_next_slot = resume;
+    *out_end = at_end;
+    return static_cast<i64>(ctx.n);
 }
 
 

@@ -108,35 +108,14 @@ u32 CapRead32(pci::DeviceAddress a, u8 off)
     return pci::PciConfigRead32(a, off);
 }
 
-// Cap-region mappings made by earlier probes. The MMIO arena is a bump
-// allocator that never reclaims virtual ranges (mm/paging.h), and every
-// driver-domain restart re-runs VirtioGpuProbe, so a re-probe reuses the
-// mapping of an identical (base, bytes) window instead of growing the
-// arena by up to four windows per restart. PCI BARs are not reassigned
-// at runtime, so a cached window still names the same registers.
-// Written only from VirtioGpuProbe (GpuInit / driver-domain restart, one
-// caller at a time); never unmapped.
-struct CapMapping
-{
-    u64 base_phys;
-    u64 bytes;
-    void* virt;
-};
-constexpr u32 kMaxCapMappings = 8;
-constinit CapMapping g_cap_maps[kMaxCapMappings] = {};
-constinit u32 g_cap_map_count = 0;
-
+// Cap-region mappings. The MMIO arena is a bump allocator that never
+// reclaims virtual ranges (mm/paging.h), and every driver-domain restart
+// re-runs VirtioGpuProbe, so the windows go through the kernel-owned shared
+// table (mm::MapMmioShared): a re-probe reuses the recorded mapping instead
+// of growing the arena by up to four windows per restart. Never unmapped.
 void* MapCapWindow(u64 base_phys, u64 bytes)
 {
-    for (u32 i = 0; i < g_cap_map_count; ++i)
-    {
-        if (g_cap_maps[i].base_phys == base_phys && g_cap_maps[i].bytes == bytes)
-            return g_cap_maps[i].virt;
-    }
-    void* virt = mm::MapMmio(base_phys, bytes);
-    if (virt != nullptr && g_cap_map_count < kMaxCapMappings)
-        g_cap_maps[g_cap_map_count++] = CapMapping{base_phys, bytes, virt};
-    return virt;
+    return mm::MapMmioShared(base_phys, bytes);
 }
 
 // First instance wins (virtio 1.1 §4.1.4: the driver SHOULD use the first

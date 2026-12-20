@@ -28,6 +28,7 @@
 #include "security/guard.h"
 #include "security/guard_boot_policy.h"
 #include "security/guard_exploit_load.h"
+#include "security/guard_image_digest.h"
 
 #include "arch/x86_64/cpu.h"
 #include "security/event_ring.h"
@@ -46,6 +47,7 @@
 #include "sync/spinlock.h"
 #include "util/string.h"
 #include "util/types.h"
+#include "drivers/input/hid_console.h"
 #include "drivers/input/ps2kbd.h"
 #include "security/auth.h"
 #include "security/login.h"
@@ -97,9 +99,9 @@ constinit bool g_init_done = false;
 // this, ui-ticker-driven redraws race the prompt and the user sees
 // terminal / desktop content bleeding through the modal panel.
 //
-// Single-writer (PromptUser entry/exit RAII guard), many-reader
-// (DesktopCompose check). Plain bool is safe: x86 byte stores are
-// atomic, the readers tolerate a one-frame stale read either way
+// Claimed with an atomic exchange (one prompt at a time) and released by the
+// owning PromptUser's RAII guard; many-reader (DesktopCompose check). The readers
+// tolerate a one-frame stale read either way
 // (a frame painted just before the flag is set is fine — the
 // prompt's next iteration repaints over it; a frame skipped just
 // after the flag is cleared is fine — the next compose paints
@@ -209,12 +211,7 @@ constexpr const char* kDeniedNames[] = {
 // matched after the cheap name-deny pass and before the
 // heuristic checks, so a known-bad hash short-circuits the
 // rest of Inspect.
-struct HashEntry
-{
-    u8 hash[32];
-    const char* label;
-};
-constexpr HashEntry kDeniedHashes[] = {
+constexpr DeniedDigest kDeniedHashes[] = {
     // (empty seed — sentinel marks end of list)
     {{0}, nullptr},
 };
@@ -342,21 +339,26 @@ Verdict CheckNameDeny(const ImageDescriptor& desc, Report& r)
     return Verdict::Allow;
 }
 
+// Digest of the whole image behind `desc`: the caller-supplied full-file digest
+// when `bytes` is only a prefix, else a hash of `bytes`. False when there is
+// nothing to digest (a thread gate).
+bool DescriptorDigest(const ImageDescriptor& desc, u8 (&out)[32])
+{
+    return ResolveImageDigest(desc.bytes, desc.size, desc.full_sha256, HashImage, out);
+}
+
+// The hash deny list keys on the same whole-file digest as the allowlist: a
+// streamed image's header prefix must never stand in for the image.
 Verdict CheckHashDeny(const ImageDescriptor& desc, Report& r)
 {
-    if (desc.bytes == nullptr || desc.size == 0)
-        return Verdict::Allow;
     u8 h[32];
-    HashImage(desc.bytes, desc.size, h);
-    for (u32 i = 0; kDeniedHashes[i].label != nullptr; ++i)
-    {
-        if (DigestEqual(kDeniedHashes[i].hash, h))
-        {
-            AppendFinding(r, kFindingHashDeny, kDeniedHashes[i].label);
-            return Verdict::Deny;
-        }
-    }
-    return Verdict::Allow;
+    if (!DescriptorDigest(desc, h))
+        return Verdict::Allow;
+    const char* const label = FindDeniedDigest(kDeniedHashes, h);
+    if (label == nullptr)
+        return Verdict::Allow;
+    AppendFinding(r, kFindingHashDeny, label);
+    return Verdict::Deny;
 }
 
 // PE (Windows) imports heuristic.
@@ -982,6 +984,11 @@ void FlushPromptInput()
             (void)duetos::drivers::input::Ps2KeyboardTryReadChar();
             any = true;
         }
+        if (duetos::drivers::input::HidConsolePending())
+        {
+            (void)duetos::drivers::input::HidConsoleTryReadChar();
+            any = true;
+        }
         if (!any)
         {
             return;
@@ -1023,11 +1030,30 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
     // any decision path (serial / keyboard / timeout) clears the
     // flag and the desktop resumes composing. See `g_prompt_active`
     // declaration for the full rationale.
+    //
+    // One prompt at a time: two concurrent prompts would paint the same modal
+    // rectangle and read the same keyboard, so the key typed for the image on
+    // screen could approve the other one, and the first prompt to finish would
+    // clear the flag under the still-live second. The second gate default-denies
+    // (fail-safe: the loader reports a refusal).
+    if (__atomic_exchange_n(&g_prompt_active, true, __ATOMIC_ACQ_REL))
+    {
+        SerialWrite("[guard] prompt already up for another image - default-deny for ");
+        SerialWrite(desc.name);
+        SerialWrite("\n");
+        return PromptChoice::Deny;
+    }
     struct PromptActiveGuard
     {
-        PromptActiveGuard() { g_prompt_active = true; }
-        ~PromptActiveGuard() { g_prompt_active = false; }
+        ~PromptActiveGuard() { __atomic_store_n(&g_prompt_active, false, __ATOMIC_RELEASE); }
     } prompt_active_guard;
+    // Divert USB / Bluetooth HID keys to the prompt for its lifetime: they reach
+    // it through HidConsoleTryReadChar below and never the shell.
+    struct HidCaptureGuard
+    {
+        HidCaptureGuard() { duetos::drivers::input::HidConsoleCaptureBegin(); }
+        ~HidCaptureGuard() { duetos::drivers::input::HidConsoleCaptureEnd(); }
+    } hid_capture_guard;
     SerialWrite("\n[guard] ========================================\n");
     SerialWrite("[guard]  SECURITY GUARD PROMPT\n");
     SerialWrite("[guard]    image  : ");
@@ -1082,10 +1108,10 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
         // at 0x3F8 (LSR reads 0xFF), so a machine without COM1 never
         // yields a phantom serial key.
         const i32 serial = arch::SerialReadByteNonblocking();
-        // GAP: reads the raw PS/2 ring only, so a USB (HID) keyboard cannot answer and the prompt
-        // times out to default-deny on USB-only machines (fail-safe) - revisit when HID keys reach a
-        // kernel-owned console input queue the prompt can read.
-        const char keyboard = duetos::drivers::input::Ps2KeyboardTryReadChar();
+        // PS/2 and USB / Bluetooth HID are both the local console keyboard channel.
+        char keyboard = duetos::drivers::input::Ps2KeyboardTryReadChar();
+        if (keyboard == 0)
+            keyboard = duetos::drivers::input::HidConsoleTryReadChar();
         char key = 0;
         const char* channel = "";
         // GuardPromptAcceptsChannel admits exactly one channel per
@@ -1171,10 +1197,9 @@ bool PromptAndApply(const ImageDescriptor& desc, const Report& r, u64 timeout_ti
 
     if (choice == PromptChoice::AllowAlways)
     {
-        if (desc.bytes != nullptr && desc.size > 0)
+        u8 h[kImageDigestBytes];
+        if (DescriptorDigest(desc, h))
         {
-            u8 h[kImageDigestBytes];
-            HashImage(desc.bytes, desc.size, h);
             GuardRememberAllow(h);
         }
         else
@@ -1258,19 +1283,10 @@ bool GateWithOptions(const ImageDescriptor& desc, const GateOptions& opts)
     // said "yes" to skips heuristics entirely. Saves the prompt on
     // every subsequent boot for apps the user has already vouched for.
     // Known-bad hashes on kDeniedHashes are never short-circuited.
-    if (desc.bytes != nullptr && desc.size > 0)
+    u8 h[32];
+    if (DescriptorDigest(desc, h))
     {
-        u8 h[32];
-        HashImage(desc.bytes, desc.size, h);
-        bool hash_denied = false;
-        for (u32 i = 0; kDeniedHashes[i].label != nullptr; ++i)
-        {
-            if (DigestEqual(kDeniedHashes[i].hash, h))
-            {
-                hash_denied = true;
-                break;
-            }
-        }
+        const bool hash_denied = FindDeniedDigest(kDeniedHashes, h) != nullptr;
         bool allowed = false;
         {
             sync::SpinLockGuard guard(g_allowlist_lock);
@@ -1343,7 +1359,7 @@ bool GateWithOptions(const ImageDescriptor& desc, const GateOptions& opts)
 // GuardCheck* wrappers). `lock` guards `table`, or is nullptr when the caller
 // already holds the table's lock. The boot self-test calls it on a private
 // table with report=false.
-bool AdmitExploitLoadOn(ExploitGuardTable& table, sync::SpinLock* lock, Mode mode, const char* host_name,
+bool AdmitExploitLoadOn(ExploitGuardTable& table, sync::SpinLock* lock, Mode mode, const ExploitGuardHostId& host_id,
                         const char* image_label, const u8* bytes, u64 size, bool is_dll, bool report);
 
 // A-S8 regression: the mode the guard boots in must refuse a Deny
@@ -1638,15 +1654,22 @@ void MitigationSelfTest()
     bool embedded_ok = false;
     bool norule_ok = false;
     u64 load_denies = 0;
+    bool hash_rule_set = false;
+    bool renamed_dll_ok = false;
+    bool unhashed_ok = false;
+    bool other_hash_ok = false;
+    u64 hash_denies = 0;
     {
         sync::SpinLockGuard selftest_guard(g_exploit_selftest_lock);
         ExploitGuardTable& eg = g_exploit_selftest_table;
         eg.Clear();
 
-        // Wave 25: Deep ExploitGuard policy check (CFG bitmap, stack-pivot, unsigned DLL).
-        static CfgTargetBitmap cfg_bmp;
+        // Wave 25: Deep ExploitGuard policy check (CFG target table, stack-pivot, unsigned DLL).
+        static const u32 kCfgRvas[] = {0x100u, 0x200u};
+        static CfgTargetTable cfg_tbl;
         constexpr u64 kImgBase = 0x0000000140000000ULL;
-        bmp_ok = cfg_bmp.Init(kImgBase, 0x4000ULL, 4u) && cfg_bmp.MarkValidTarget(kImgBase + 0x100ULL);
+        bmp_ok = cfg_tbl.Init(kImgBase, 0x4000ULL, kCfgRvas, 2u) && cfg_tbl.IsValidTarget(kImgBase + 0x200ULL) &&
+                 !cfg_tbl.IsValidTarget(kImgBase + 0x120ULL) && !cfg_tbl.Covers(kImgBase + 0x4000ULL);
         const char* const kEgName = "selftest-eg-app.exe";
         eg_set = eg.SetPolicy(kEgName, nullptr, ExploitGuardPolicy::Strict());
 
@@ -1656,8 +1679,8 @@ void MitigationSelfTest()
         q_dll.is_signed = false;
         q_dll.requests_wx_or_dynamic_code = true;
         r_dll = eg.CheckImagePolicy(q_dll);
-        r_cfg_ok = eg.ValidateIndirectCallTarget(kEgName, nullptr, &cfg_bmp, kImgBase + 0x100ULL);
-        r_cfg_bad = eg.ValidateIndirectCallTarget(kEgName, nullptr, &cfg_bmp, kImgBase + 0x120ULL);
+        r_cfg_ok = eg.ValidateIndirectCallTarget(kEgName, nullptr, &cfg_tbl, kImgBase + 0x100ULL);
+        r_cfg_bad = eg.ValidateIndirectCallTarget(kEgName, nullptr, &cfg_tbl, kImgBase + 0x120ULL);
 
         ThreadStackBounds sb{};
         sb.stack_limit = 0x00007FF000000000ULL;
@@ -1688,18 +1711,34 @@ void MitigationSelfTest()
         ExploitGuardPolicy unsigned_block{};
         unsigned_block.block_unsigned_dll = true;
         load_rule_set = eg.SetPolicy(kLoadHost, nullptr, unsigned_block);
-        host_ok =
-            AdmitExploitLoadOn(eg, nullptr, live_mode, kLoadHost, kLoadHost, disk_dll, sizeof(disk_dll), false, false);
-        disk_dll_ok = AdmitExploitLoadOn(eg, nullptr, live_mode, kLoadHost, "selftest-disk.dll", disk_dll,
+        host_ok = AdmitExploitLoadOn(eg, nullptr, live_mode, {kLoadHost, nullptr}, kLoadHost, disk_dll,
+                                     sizeof(disk_dll), false, false);
+        disk_dll_ok = AdmitExploitLoadOn(eg, nullptr, live_mode, {kLoadHost, nullptr}, "selftest-disk.dll", disk_dll,
                                          sizeof(disk_dll), true, false);
-        tagged_dll_ok = AdmitExploitLoadOn(eg, nullptr, live_mode, kTaggedHost, "selftest-disk.dll", disk_dll,
-                                           sizeof(disk_dll), true, false);
-        embedded_ok = AdmitExploitLoadOn(eg, nullptr, live_mode, kLoadHost, "selftest-embedded.dll", kEmbeddedDll,
-                                         sizeof(kEmbeddedDll), true, false);
+        tagged_dll_ok = AdmitExploitLoadOn(eg, nullptr, live_mode, {kTaggedHost, nullptr}, "selftest-disk.dll",
+                                           disk_dll, sizeof(disk_dll), true, false);
+        embedded_ok = AdmitExploitLoadOn(eg, nullptr, live_mode, {kLoadHost, nullptr}, "selftest-embedded.dll",
+                                         kEmbeddedDll, sizeof(kEmbeddedDll), true, false);
         load_denies = eg.AuditCounters().image_policy_denies;
         (void)eg.RemovePolicyByBasename(kLoadHost);
-        norule_ok = AdmitExploitLoadOn(eg, nullptr, live_mode, "selftest-eg-norule.exe", "selftest-disk.dll", disk_dll,
-                                       sizeof(disk_dll), true, false);
+        norule_ok = AdmitExploitLoadOn(eg, nullptr, live_mode, {"selftest-eg-norule.exe", nullptr}, "selftest-disk.dll",
+                                       disk_dll, sizeof(disk_dll), true, false);
+
+        // A digest-keyed rule is the same bytes under any name: a renamed host
+        // carrying the digest meets the rule, a load with no digest is refused
+        // (fail closed) while the rule is installed, and a different digest is
+        // not caught by it.
+        eg.Clear();
+        static const u8 kHostSha[kExploitGuardSha256Bytes] = {0xD0, 0xE7, 0x05, 0x13};
+        static const u8 kOtherSha[kExploitGuardSha256Bytes] = {0x11, 0x22};
+        hash_rule_set = eg.SetPolicy(nullptr, kHostSha, unsigned_block);
+        renamed_dll_ok = AdmitExploitLoadOn(eg, nullptr, live_mode, {"renamed-host.exe", kHostSha}, "selftest-disk.dll",
+                                            disk_dll, sizeof(disk_dll), true, false);
+        unhashed_ok = AdmitExploitLoadOn(eg, nullptr, live_mode, {"renamed-host.exe", nullptr}, "selftest-disk.dll",
+                                         disk_dll, sizeof(disk_dll), true, false);
+        other_hash_ok = AdmitExploitLoadOn(eg, nullptr, live_mode, {"selftest-eg-load.exe", kOtherSha},
+                                           "selftest-disk.dll", disk_dll, sizeof(disk_dll), true, false);
+        hash_denies = eg.AuditCounters().image_policy_denies;
         eg.Clear();
     }
 
@@ -1723,9 +1762,18 @@ void MitigationSelfTest()
         return;
     }
 
+    if (!hash_rule_set || renamed_dll_ok != expect_disk_ok || unhashed_ok != expect_disk_ok || !other_hash_ok ||
+        hash_denies != 2u)
+    {
+        SerialWrite(
+            "[guard-mitigation-selftest] FAIL: hash-keyed exploit-guard rule bypassed by rename or missing digest\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 16);
+        return;
+    }
+
     SerialWrite("[guard-mitigation-selftest] PASS (PE32+ hardened compliant; weak PE caught 8/8 violations; "
                 "cert table without verified signature is unsigned; ExploitGuard CFG/stack-pivot/DLL verified; "
-                "load-time unsigned-DLL block enforced)\n");
+                "load-time unsigned-DLL block enforced; hash-keyed rule survives rename)\n");
 }
 
 } // namespace
@@ -1890,20 +1938,13 @@ ExploitGuardQueryResult GuardCheckImagePolicy(const ExploitGuardImageQuery& quer
     return g_exploit_table.CheckImagePolicy(query);
 }
 
-// GAP: no production caller - the PE loader does not parse GuardCFFunctionTable into a CfgTargetBitmap
-// (and the 4096-target bitmap cap is too small for real images) - revisit with loader-published CFG metadata.
 ExploitGuardQueryResult GuardValidateIndirectCallTarget(const char* image_name, const u8* image_sha256,
-                                                        const CfgTargetBitmap* bitmap, u64 target_va)
+                                                        const CfgTargetTable* table, u64 target_va)
 {
     sync::SpinLockGuard guard(g_exploit_lock);
-    return g_exploit_table.ValidateIndirectCallTarget(image_name, image_sha256, bitmap, target_va);
+    return g_exploit_table.ValidateIndirectCallTarget(image_name, image_sha256, table, target_va);
 }
 
-// GAP: no production caller - the hook point is the native/NT syscall dispatcher (kernel/syscall/, outside the
-// guard). Bounds exist for the PE main thread (Process::stack, user_stack_va) and Win32 threads
-// (Win32Thread::user_stack_va / stack_slot_lo), but Linux clone() threads run on caller-supplied stacks with no
-// recorded range and Win32 fibers legitimately switch RSP to heap stacks, so a check needs a per-task "current
-// stack" record that fiber switches update - revisit with that record and a syscall-entry hook.
 ExploitGuardQueryResult GuardCheckStackPivot(const char* image_name, const u8* image_sha256, u64 current_rsp,
                                              const ThreadStackBounds& bounds, const ShadowStackCheckState* shadow_state)
 {
@@ -1924,6 +1965,16 @@ ExploitGuardQueryResult GuardCheckStackPivot(const char* image_name, const u8* i
     return g_exploit_table.ApplyRopHookOutcome(pre, hook_ok);
 }
 
+ExploitGuardQueryResult GuardCheckSyscallStackPivot(const ExploitGuardHostId& host, u64 user_rsp,
+                                                    const ThreadStackBounds& bounds, bool system_default)
+{
+    // No shadow-stack leg here (no CET source), so no hook and one lock take.
+    sync::SpinLockGuard guard(g_exploit_lock);
+    if (system_default && !g_exploit_table.HasExplicitRule(host.name, host.sha256))
+        return ExploitGuardTable::SystemImageStackPivotCheck(user_rsp, bounds);
+    return g_exploit_table.StackPivotPrecheckFor(host.name, host.sha256, user_rsp, bounds, nullptr, false).result;
+}
+
 namespace
 {
 
@@ -1931,7 +1982,7 @@ namespace
 // decision is guard_exploit_load.h's EvaluateExploitLoad (host-tested);
 // this wrapper supplies the lock, the kernel .rodata provenance test, the
 // mode and the reporting. It takes the table lock exactly once.
-bool AdmitExploitLoadOn(ExploitGuardTable& table, sync::SpinLock* lock, Mode mode, const char* host_name,
+bool AdmitExploitLoadOn(ExploitGuardTable& table, sync::SpinLock* lock, Mode mode, const ExploitGuardHostId& host_id,
                         const char* image_label, const u8* bytes, u64 size, bool is_dll, bool report)
 {
     const bool kernel_provenance = GuardBytesWithin(bytes, size, _rodata_start, _rodata_end);
@@ -1945,10 +1996,9 @@ bool AdmitExploitLoadOn(ExploitGuardTable& table, sync::SpinLock* lock, Mode mod
         sync::SpinLockGuard guard(*lock);
         fn(table);
     };
-    const ExploitLoadVerdict v =
-        EvaluateExploitLoad(with_table, host_name, bytes, size, is_dll, kernel_provenance, mode);
+    const ExploitLoadVerdict v = EvaluateExploitLoad(with_table, host_id, bytes, size, is_dll, kernel_provenance, mode);
 
-    const char* host = host_name != nullptr ? host_name : "<unnamed>";
+    const char* host = host_id.name != nullptr ? host_id.name : "<unnamed>";
     const char* label = image_label != nullptr ? image_label : host;
     switch (v.action)
     {
@@ -1975,19 +2025,25 @@ bool AdmitExploitLoadOn(ExploitGuardTable& table, sync::SpinLock* lock, Mode mod
 
 } // namespace
 
-// GAP: load-time rules are basename-keyed only - the loader never hashes the host image (a streamed PE has only
-// its header prefix in memory, and a runtime LoadLibrary knows the host only by the name recorded at spawn,
-// Process::exploit_guard_host), so a SHA-256-keyed rule never matches a load and renaming or copying the .exe
-// escapes a name rule - revisit with a streaming hash recorded on the Process at spawn.
-bool GuardAdmitHostImage(const char* host_name, const u8* bytes, u64 size)
+// GAP: name-keyed rules still match by leaf only, so a renamed copy escapes a NAME rule (SHA-256 rules do not) -
+// revisit if per-path rules are wanted
+bool GuardIsSystemHostImage(const u8* bytes, u64 size, const char* name, const u8* sha256)
 {
-    return AdmitExploitLoadOn(g_exploit_table, &g_exploit_lock, GuardMode(), host_name, host_name, bytes, size,
+    if (!GuardBytesWithin(bytes, size, _rodata_start, _rodata_end))
+        return false;
+    sync::SpinLockGuard guard(g_exploit_lock);
+    return !g_exploit_table.HasExplicitRule(ExploitGuardHostIdentity(name), sha256);
+}
+
+bool GuardAdmitHostImage(const ExploitGuardHostId& host, const u8* bytes, u64 size)
+{
+    return AdmitExploitLoadOn(g_exploit_table, &g_exploit_lock, GuardMode(), host, host.name, bytes, size,
                               /*is_dll=*/false, /*report=*/true);
 }
 
-bool GuardAdmitDllImage(const char* host_name, const char* dll_name, const u8* bytes, u64 size)
+bool GuardAdmitDllImage(const ExploitGuardHostId& host, const char* dll_name, const u8* bytes, u64 size)
 {
-    return AdmitExploitLoadOn(g_exploit_table, &g_exploit_lock, GuardMode(), host_name, dll_name, bytes, size,
+    return AdmitExploitLoadOn(g_exploit_table, &g_exploit_lock, GuardMode(), host, dll_name, bytes, size,
                               /*is_dll=*/true, /*report=*/true);
 }
 
@@ -2147,7 +2203,7 @@ const Report* GuardLastReport()
 
 bool GuardPromptActive()
 {
-    return g_prompt_active;
+    return __atomic_load_n(&g_prompt_active, __ATOMIC_ACQUIRE);
 }
 
 namespace
@@ -2256,10 +2312,10 @@ void GuardInit()
     GuardSeedExceptionsFromCmdline(duetos::core::FindBootCmdline(0));
 
     // A-S13: the operator's per-image Exploit Guard rules
-    // (`guard-exploit=<image>:<profile>`), enforced at PE load by
+    // (`guard-exploit=<image>:<profile>` or `guard-exploit=sha256=<hex64>:<profile>`), enforced at PE load by
     // GuardAdmitHostImage / GuardAdmitDllImage.
-    auto install = [](const char* name, const ExploitGuardPolicy& policy)
-    { return GuardSetExploitPolicy(name, nullptr, policy); };
+    auto install = [](const char* name, const u8* sha, const ExploitGuardPolicy& policy)
+    { return GuardSetExploitPolicy(name, sha, policy); };
     const ExploitGuardSeedStats eg = SeedExploitGuardFromCmdline(duetos::core::FindBootCmdline(0), install);
     if (eg.installed != 0)
         KLOG_INFO_V("security/guard", "cmdline-seeded exploit-guard rules in force (guard-exploit=)", eg.installed);

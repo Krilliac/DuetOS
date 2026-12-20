@@ -57,7 +57,10 @@ void ShellBackspace();
 /// command table, print output, reset the buffer, show a fresh
 /// prompt. A line that COM1 edited (ShellSerialEditScope), or that recalls
 /// a history entry COM1 typed, runs bound as Serial input whoever presses
-/// Enter (security/auth.h AuthChannel). The line is snapshotted and the
+/// Enter (security/auth.h AuthChannel). A line that Remote desktop input
+/// edited (ShellRemoteEditScope) runs bound as Remote input and is not
+/// stored in history; a line with both origins, or whose bind fails, is not
+/// run. The line is snapshotted and the
 /// shared buffer reset before its origin is read.
 void ShellSubmit();
 
@@ -78,8 +81,9 @@ void ShellSubmit();
 /// a switch parks a mark taken before the ring swap with the outgoing line
 /// and marks both lines for one raised during it. Those are the
 /// interleavings the host hold-point tests cover; each leaves COM1 text
-/// marked, over-marking a local line at worst. The ordering relies on
-/// x86-64 TSO for the feeder's plain g_len stores (GAP at ShellFeedChar).
+/// marked, over-marking a local line at worst. The feeder's edits run under
+/// g_input_lock, whose release orders them before the End mark on any
+/// architecture (LOCKING at ShellFeedChar).
 /// Any task context; lock-free (seq_cst atomics).
 void ShellSerialEditBegin();
 void ShellSerialEditEnd();
@@ -89,6 +93,38 @@ struct ShellSerialEditScope
     ~ShellSerialEditScope() { ShellSerialEditEnd(); }
     ShellSerialEditScope(const ShellSerialEditScope&) = delete;
     ShellSerialEditScope& operator=(const ShellSerialEditScope&) = delete;
+};
+
+/// The same bracket for a Remote line: input the drsh desktop channel
+/// injected, dispatched by a reader task bound to the Remote line
+/// (core::DesktopInputLine). ShellFeedChar, ShellBackspace, ShellHistoryPrev,
+/// ShellHistoryNext and ShellTabComplete open it themselves, so every feed
+/// site (keyboard reader, Terminal, Quake shell, on-screen keyboard, paste,
+/// Quick Launcher run-command) is covered without its own call. Begin is a
+/// no-op returning false on a Local or Serial line; on any other line it
+/// counts an open edit, marks the line and returns true, and the caller must
+/// then call End. A line with the Remote mark runs bound as Remote input when
+/// a local Enter submits it, is never stored in history, and is refused when
+/// it also has a Serial origin. The mark is taken, dropped, parked and
+/// re-raised by the same g_history_lock holds, in the same order, as the
+/// serial mark above. Any task context; lock-free (seq_cst atomics).
+bool ShellRemoteEditBegin();
+void ShellRemoteEditEnd();
+struct ShellRemoteEditScope
+{
+    ShellRemoteEditScope() : open_(ShellRemoteEditBegin()) {}
+    ~ShellRemoteEditScope()
+    {
+        if (open_)
+        {
+            ShellRemoteEditEnd();
+        }
+    }
+    ShellRemoteEditScope(const ShellRemoteEditScope&) = delete;
+    ShellRemoteEditScope& operator=(const ShellRemoteEditScope&) = delete;
+
+  private:
+    bool open_;
 };
 
 /// Recall the previous history entry into the edit buffer,
@@ -147,12 +183,19 @@ u32 ShellHistoryCount();
 /// which synchronizes history ring operations, recalls, session switches,
 /// and wipes; `ShellSubmit` and `ShellInterruptLine` take or drop the line
 /// together with its serial mark under it, while live keystroke writers
-/// (`ShellFeedChar`, `ShellBackspace`) still touch `g_input`/`g_len` outside
-/// `g_history_lock` (they never clear the mark), and closed mux slots are
+/// (`ShellFeedChar`, `ShellBackspace`) edit `g_input`/`g_len` under the leaf
+/// `g_input_lock` only, outside `g_history_lock` (they never clear the
+/// mark), and closed mux slots are
 /// skipped (unreachable via recall because `ResetSlot` clears counts and
 /// first bytes, though prior bytes remain as memory residue until the slot
 /// is reused).
 void ShellHistorySecureWipe();
+
+/// Close the boot window in which a no-session Local line seeds global
+/// env / alias entries (/etc/profile, boot self-tests). After this only a
+/// line that owns the session may change shell configuration
+/// (opus-sec-authz:1). Idempotent; never reopens. Any context.
+void ShellConfigSealBootSeeds();
 
 /// klog post-emit hook — register at boot via
 /// `core::SetPostEmitHook(&ShellRedrawAfterLogLine)` so that a log
@@ -344,10 +387,10 @@ inline bool ShellMuxSwitchLive(duetos::drivers::video::ConsoleSessionId sid, con
 /// edit buffer (`view.input`), and every open console session's saved
 /// history ring and saved `edit_buf` through volatile stores so the zeroing
 /// is never dead-store eliminated, then resets their lengths and counters.
+/// Also zeroes each open session's console output ring (`out_ring`).
 /// Closed mux slots are skipped because `ConsoleMuxGetSession` returns null
-/// for closed slots; `ResetSlot` NUL-terminates only the first byte and
-/// resets counts so closed slots are unreachable via recall, while prior
-/// bytes remain as memory residue until the slot is reused.
+/// for closed slots; `ResetSlot` zeroes the whole slot when it closes, so a
+/// closed slot holds no residue.
 inline void ShellMuxWipeAllHistory(const ShellSessionLiveView& view) noexcept
 {
     using namespace duetos::drivers::video;
@@ -370,6 +413,10 @@ inline void ShellMuxWipeAllHistory(const ShellSessionLiveView& view) noexcept
         sess->history_cursor = 0u;
         duetos::crypto::VolatileZero(sess->edit_buf, sizeof(sess->edit_buf));
         sess->edit_len = 0u;
+        // Terminal output can echo what the ended user typed or read; drop it with the history.
+        duetos::crypto::VolatileZero(sess->out_ring, sizeof(sess->out_ring));
+        sess->out_head = 0u;
+        sess->out_len = 0u;
     }
 }
 

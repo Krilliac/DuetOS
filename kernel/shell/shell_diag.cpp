@@ -43,7 +43,12 @@ using duetos::drivers::video::ConsoleWrite;
 using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
 
-constexpr u64 kSnapshotCap = 64; // bounded; matches the "tail N" expectations
+// One ring window for every subcommand: `list` shows at most this many
+// records, so `show <seq>` and the `stats` per-detector tally must walk
+// the same window or a seq that `list` printed is "not found" (U34).
+// 256 x 128-byte FixRecord = 32 KiB of a 128 KiB kernel stack; the ring
+// itself is kFixJournalCapacity (1024) records.
+constexpr u64 kSnapshotCap = 256;
 
 // Parse a positive decimal integer from str. Returns true on
 // success; on failure leaves *out unchanged.
@@ -74,9 +79,9 @@ duetos::diag::FixDetector ParseDetectorName(const char* str)
 {
     if (str == nullptr || str[0] == '\0')
         return duetos::diag::FixDetector::None;
-    // 7 real detectors plus None — small enough to linear-scan with
-    // a direct StrEq against the canonical names.
-    for (u8 i = 1; i <= 7; ++i)
+    // Every real detector (1 .. kFixDetectorCount-1); small enough to
+    // linear-scan with a direct StrEq against the canonical names.
+    for (u8 i = 1; i < duetos::diag::kFixDetectorCount; ++i)
     {
         const auto det = static_cast<duetos::diag::FixDetector>(i);
         if (StrEq(str, duetos::diag::FixDetectorName(det)))
@@ -96,14 +101,9 @@ void DfixUsage()
     ConsoleWriteln("    DFIX FLUSH              FORCE A KERNEL.FIX WRITE");
     ConsoleWriteln("    DETECTOR NAMES: STUB GAP UNKNOWN_SYSCALL UNMAPPED_THUNK");
     ConsoleWriteln("                    SOFT_FAULT_RECOV LOADER_REJECT CAP_DENIAL");
+    ConsoleWriteln("                    TRAP_CAPTURE USER_FAULT KASSERT_FAIL");
+    ConsoleWriteln("                    AUTONOMIC_PROPOSAL INFERRED_GAP");
 }
-
-// Snapshot cap when filtering: we may have to walk past many
-// non-matching records to surface the requested N matches, so widen
-// the working buffer to the ring's full capacity. The shell already
-// budgets a 1024-record snapshot worst case in InspectRing-class
-// commands; same here.
-constexpr u64 kFilterSnapshotCap = 256;
 
 void DoList(u32 argc, char** argv)
 {
@@ -134,15 +134,15 @@ void DoList(u32 argc, char** argv)
                 n = parsed;
         }
     }
-    if (n > kFilterSnapshotCap)
-        n = kFilterSnapshotCap;
+    if (n > kSnapshotCap)
+        n = kSnapshotCap;
 
     // With a filter we need the wider walk window so the requested N
     // matches actually surface even when the ring is dominated by
     // other detector kinds. Without a filter we keep the original
     // bounded behaviour.
-    const u64 walk_cap = (filter == duetos::diag::FixDetector::None) ? n : kFilterSnapshotCap;
-    duetos::diag::FixRecord buf[kFilterSnapshotCap] = {};
+    const u64 walk_cap = (filter == duetos::diag::FixDetector::None) ? n : kSnapshotCap;
+    duetos::diag::FixRecord buf[kSnapshotCap] = {};
     const u64 got = duetos::diag::FixJournalSnapshot(buf, walk_cap);
     if (got == 0)
     {
@@ -278,15 +278,15 @@ void DoStats()
     // Per-detector tally from the ring snapshot. Cheap; bounded.
     duetos::diag::FixRecord buf[kSnapshotCap] = {};
     const u64 got = duetos::diag::FixJournalSnapshot(buf, kSnapshotCap);
-    u32 per_detector[8] = {};
+    u32 per_detector[duetos::diag::kFixDetectorCount] = {};
     for (u64 i = 0; i < got; ++i)
     {
         const u8 d = buf[i].detector;
-        if (d < 8)
+        if (d < duetos::diag::kFixDetectorCount)
             ++per_detector[d];
     }
     ConsoleWriteln("DFIX BY DETECTOR (last snapshot):");
-    for (u8 d = 1; d < 8; ++d)
+    for (u8 d = 1; d < duetos::diag::kFixDetectorCount; ++d)
     {
         if (per_detector[d] == 0)
             continue;
@@ -323,8 +323,19 @@ void DoMarkDone(u32 argc, char** argv)
 
 void DoFlush()
 {
-    duetos::diag::FixJournalPersistFlush();
-    ConsoleWriteln("DFIX: FLUSH OK");
+    if (duetos::diag::FixJournalPersistFlush())
+    {
+        ConsoleWriteln("DFIX: FLUSH OK");
+        return;
+    }
+    // The flush reports false for an offline sink and for a failed
+    // write; say which, so a pre-reboot flush is never mistaken for a
+    // landed one (B66).
+    ShellSetExit(1);
+    if (!duetos::diag::FixJournalPersistInstalled())
+        ConsoleWriteln("DFIX: FLUSH FAILED (KERNEL.FIX SINK OFFLINE)");
+    else
+        ConsoleWriteln("DFIX: FLUSH FAILED (KERNEL.FIX WRITE ERROR)");
 }
 
 } // namespace

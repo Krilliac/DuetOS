@@ -225,6 +225,7 @@ bool CallerHasRtCap(const core::Process* caller)
     {
         return false;
     }
+    // debug-access: not-required (self scheduling-class privilege; foreign targets are checked in ResolveAffinityTid/ResolveSchedTid)
     return core::ProcessHasCap(caller, core::kCapSchedPriority) || core::ProcessHasCap(caller, core::kCapDebug);
 }
 
@@ -246,7 +247,8 @@ i64 ResolveAffinityTid(u64 pid, u64* tid_out)
     {
         // Cross-thread-group affinity requires CAP_SYS_NICE on
         // Linux; kCapDebug is our closest analog.
-        if (caller == nullptr || !core::ProcessHasCap(caller, core::kCapDebug))
+        if (caller == nullptr || !core::ProcessHasCap(caller, core::kCapDebug) ||
+            !core::ProcessMayDebug(caller, owner.Get()))
         {
             return kEPERM;
         }
@@ -293,6 +295,8 @@ i64 ResolveSchedTid(u64 pid, bool require_cross_proc_cap, u32* tid_out, bool* ha
             core::RecordSandboxDenial(core::kCapDebug);
             return kEPERM;
         }
+        if (!core::ProcessMayDebug(caller, owner.Get()))
+            return kEPERM;
     }
 
     *tid_out = static_cast<u32>(tid);

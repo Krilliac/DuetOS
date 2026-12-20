@@ -1,5 +1,6 @@
 #include "../common/duet_srwlock.h"
 #include "kernel32_internal.h"
+#include "wtimer_apc.h"
 
 typedef unsigned long NTSTATUS;
 
@@ -1801,6 +1802,12 @@ __declspec(dllexport) WIN32_NORETURN void ExitThread(DWORD dwExitCode);
 
 #define K32_THREAD_START_SLOTS 64
 
+/* SYS_THREAD_CREATE extension (Exploit Guard CFG): when r8 == this value, rdi is the in-module
+ * trampoline below and r10 is the caller's real start address, which the kernel validates against
+ * the host image's GuardCF table. Same value as kThreadCreateRealStartMagic in
+ * kernel/syscall/syscall.cpp. */
+#define K32_THREAD_CREATE_REAL_START_MAGIC 0x5448524541445354ULL
+
 typedef struct
 {
     volatile int in_use;
@@ -1849,11 +1856,23 @@ __declspec(dllexport) HANDLE CreateThread(void* lpThreadAttributes, SIZE_T dwSta
             }
         }
     }
+    long long real_start = 0;
+    long long real_start_magic = 0;
+    if (claimed != (K32ThreadStartSlot*)0)
+    {
+        real_start = (long long)lpStartAddress;
+        real_start_magic = (long long)K32_THREAD_CREATE_REAL_START_MAGIC;
+    }
+    /* Pinned register variables are declared right before the asm, with no
+     * code in between (GCC only guarantees the binding at the asm itself;
+     * tools/test/check-syscall-arg-contracts.py checks the same shape). */
+    register long long r10 __asm__("r10") = real_start;
+    register long long r8 __asm__("r8") = real_start_magic;
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"((long long)45) /* SYS_THREAD_CREATE */, "D"((long long)entry), "S"((long long)entry_param),
-                       "d"((long long)dwStackSize)
+                       "d"((long long)dwStackSize), "r"(r10), "r"(r8)
                      : "memory");
     /* Win32 contract: NULL on failure. The kernel returns a
      * negative errno on failure; translate every negative value. */
@@ -1919,12 +1938,16 @@ __declspec(dllexport) BOOL SetThreadStackGuarantee(unsigned long* pStackSizeInBy
  * SetEvent on any timer whose due time has arrived. CancelWaitableTimer
  * marks the slot inactive without touching the event signal state.
  *
+ * A completion routine is delivered as a user APC to the thread that called
+ * SetWaitableTimer: the service thread queues wtimer_apc_trampoline to the
+ * owner's scheduler TID through the kernel APC queue (SYS_QUEUE_USER_APC
+ * accepts a same-process raw TID), and the owner runs it in its next
+ * alertable wait. wtimer_apc.h holds the per-timer generation / coalescing
+ * state; g_wtimer_lock serialises every slot mutation.
+ *
  * Out of scope:
- *   - APC completion routines (the `completion`/`arg` parameters are
- *     accepted but never invoked — needs cross-thread APC delivery,
- *     Track 8-02).
- *   - Resume from suspend (`fResume == TRUE` is silently ignored —
- *     ACPI S3 not implemented).
+ *   - Resume from suspend (`fResume == TRUE` succeeds with
+ *     ERROR_NOT_SUPPORTED — ACPI S3 not implemented).
  *   - Sub-10ms resolution. The polling cadence is the floor.
  */
 typedef struct
@@ -1933,10 +1956,28 @@ typedef struct
     unsigned long long due_ms;    /* absolute boot-relative ms */
     unsigned long long period_ms; /* 0 = single-shot */
     int active;
+    DuetTimerApc apc; /* pfnCompletionRoutine state; see wtimer_apc.h */
 } DUETOS_WTIMER_SLOT;
 #define DUETOS_WTIMER_MAX 16
+_Static_assert(DUETOS_WTIMER_MAX <= 256, "wtimer APC data packs the slot index in 8 bits");
 static DUETOS_WTIMER_SLOT g_wtimers[DUETOS_WTIMER_MAX];
 static volatile int g_wtimer_thread_started = 0;
+
+/* Serialises g_wtimers[*] (active/due/period/apc) between SetWaitableTimer,
+ * CancelWaitableTimer, the service thread and the APC trampoline. Never held
+ * while calling a user completion routine or queueing an APC. */
+static volatile int g_wtimer_lock = 0;
+
+static void wtimer_lock(void)
+{
+    while (__atomic_exchange_n(&g_wtimer_lock, 1, __ATOMIC_ACQUIRE) != 0)
+        syscall_yield();
+}
+
+static void wtimer_unlock(void)
+{
+    __atomic_store_n(&g_wtimer_lock, 0, __ATOMIC_RELEASE);
+}
 
 static int wtimer_find_slot(HANDLE h)
 {
@@ -1950,6 +1991,8 @@ static int wtimer_find_slot(HANDLE h)
 
 static int wtimer_alloc_slot(HANDLE h)
 {
+    int found = -1;
+    wtimer_lock();
     for (int i = 0; i < DUETOS_WTIMER_MAX; ++i)
     {
         if (g_wtimers[i].event_handle == (HANDLE)0)
@@ -1958,10 +2001,31 @@ static int wtimer_alloc_slot(HANDLE h)
             g_wtimers[i].due_ms = 0;
             g_wtimers[i].period_ms = 0;
             g_wtimers[i].active = 0;
-            return i;
+            duet_tapc_cancel(&g_wtimers[i].apc); /* keep gen advancing: APCs queued by an old owner stay stale */
+            found = i;
+            break;
         }
     }
-    return -1;
+    wtimer_unlock();
+    return found;
+}
+
+/* Runs on the SetWaitableTimer caller's thread from the alertable APC drain.
+ * data = gen << 8 | slot. A stale gen (re-armed / cancelled) is a no-op. */
+static void wtimer_apc_trampoline(unsigned long long data)
+{
+    const unsigned int slot = (unsigned int)(data & 0xFFu);
+    const unsigned int gen = (unsigned int)(data >> 8);
+    if (slot >= DUETOS_WTIMER_MAX)
+        return;
+    DuetTimerApcRoutine routine = (DuetTimerApcRoutine)0;
+    void* arg = (void*)0;
+    unsigned long long ft = 0;
+    wtimer_lock();
+    const int ok = duet_tapc_take(&g_wtimers[slot].apc, gen, &routine, &arg, &ft);
+    wtimer_unlock();
+    if (ok) /* outside the lock: the routine may re-arm this timer */
+        routine(arg, (unsigned int)(ft & 0xFFFFFFFFu), (unsigned int)(ft >> 32));
 }
 
 static DWORD wtimer_service_thread(void* arg)
@@ -1972,12 +2036,26 @@ static DWORD wtimer_service_thread(void* arg)
      * a finer signal. */
     for (;;)
     {
-        ULONGLONG now = GetTickCount64();
         for (int i = 0; i < DUETOS_WTIMER_MAX; ++i)
         {
+            int enqueue = 0;
+            unsigned int gen = 0;
+            unsigned long long owner = 0;
+            wtimer_lock();
+            const ULONGLONG now = GetTickCount64();
             if (g_wtimers[i].active && now >= g_wtimers[i].due_ms)
             {
                 SetEvent(g_wtimers[i].event_handle);
+                if (g_wtimers[i].apc.routine != (DuetTimerApcRoutine)0)
+                {
+                    long long ft = 0;
+                    GetSystemTimeAsFileTime(&ft);
+                    if (duet_tapc_fire(&g_wtimers[i].apc, (unsigned long long)ft, &gen))
+                    {
+                        enqueue = 1;
+                        owner = g_wtimers[i].apc.owner_tid;
+                    }
+                }
                 if (g_wtimers[i].period_ms > 0)
                 {
                     /* Re-arm: bump due_ms by period so a slow service
@@ -1990,6 +2068,16 @@ static DWORD wtimer_service_thread(void* arg)
                 {
                     g_wtimers[i].active = 0;
                 }
+            }
+            wtimer_unlock();
+            /* Queue outside the lock. A re-arm in between bumps gen, so the
+             * trampoline drops this APC. */
+            if (enqueue && QueueUserAPC(wtimer_apc_trampoline, (HANDLE)(UINT_PTR)owner,
+                                        ((unsigned long long)gen << 8) | (unsigned long long)i) == 0)
+            {
+                wtimer_lock();
+                duet_tapc_abort(&g_wtimers[i].apc, gen);
+                wtimer_unlock();
             }
         }
         Sleep(10);
@@ -2053,37 +2141,64 @@ __declspec(dllexport) HANDLE CreateWaitableTimerA(void* sa, BOOL manualReset, co
 
 __declspec(dllexport) BOOL SetWaitableTimer(HANDLE t, void* due, long period, void* completion, void* arg, BOOL resume)
 {
-    (void)completion; /* APC completion routines: GAP — Track 8-02 */
-    (void)arg;
-    (void)resume; /* fResume: GAP — ACPI S3 not implemented */
-    if (t == (HANDLE)0 || due == (void*)0)
+    if (t == (HANDLE)0)
+    {
+        SetLastError(6 /* ERROR_INVALID_HANDLE */);
         return 0;
+    }
+    if (due == (void*)0)
+    {
+        SetLastError((DWORD)ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     int slot = wtimer_find_slot(t);
     if (slot < 0)
+    {
+        SetLastError(6 /* ERROR_INVALID_HANDLE */);
         return 0;
-    /* due is a LARGE_INTEGER*: positive => absolute FILETIME (100-ns
-     * units since 1601), negative => relative 100-ns intervals from
-     * now. v0 only supports the relative form (the absolute form
-     * needs a FILETIME → boot-relative-ms conversion that depends on
-     * the system time being set, which v0 doesn't yet do). */
+    }
+    /* due is a LARGE_INTEGER*: negative => relative 100-ns intervals from
+     * now, positive => absolute UTC FILETIME (100-ns units since 1601). */
     long long lq = *(long long*)due;
     unsigned long long delay_ms;
     if (lq < 0)
     {
-        /* -lq is relative 100-ns intervals → ms */
         delay_ms = (unsigned long long)(-lq) / 10000ULL;
     }
     else
     {
-        /* Absolute FILETIME — no conversion table; treat as "fire
-         * immediately" so callers don't hang forever. */
-        delay_ms = 0;
+        long long now_ft = 0;
+        GetSystemTimeAsFileTime(&now_ft);
+        // GAP: an absolute due time is converted once at arm; a later wall-clock change does not move it - revisit with a clock-change notification.
+        delay_ms = (lq > now_ft) ? (unsigned long long)(lq - now_ft) / 10000ULL : 0ULL;
     }
+    const unsigned long long owner = (unsigned long long)syscall_get_tid();
+    // GAP: a completion routine cannot be armed from a thread whose scheduler TID is in the kernel's thread-handle band (0x400..0x417): QueueUserAPC would resolve it as a handle - revisit with an owner-handle or raw-TID flag on SYS_QUEUE_USER_APC.
+    // GAP: the owner is a raw scheduler TID with no liveness binding: if the arming thread exits while a periodic timer with a routine stays armed and the TID is reused, the service thread queues the trampoline to the new thread, and SYS_QUEUE_USER_APC accepts a raw TID outside the caller's process from a Debug-capability holder, so the kernel32 trampoline VA can be queued into another process (a no-op there only when the same kernel32 image is mapped at that address; the generation check makes it harmless in the same process) - revisit by cancelling the routine on thread exit or carrying an owner thread handle.
+    if (completion != (void*)0 && !duet_tapc_owner_targetable(owner))
+    {
+        SetLastError(50 /* ERROR_NOT_SUPPORTED */);
+        return 0;
+    }
+    wtimer_lock();
+    /* Stop first so the service thread cannot fire the old arm while the
+     * routine is swapped; re-arming cancels any APC the old arm queued. */
+    g_wtimers[slot].active = 0;
+    if (completion != (void*)0)
+        (void)duet_tapc_arm(&g_wtimers[slot].apc, (DuetTimerApcRoutine)completion, arg, owner);
+    else
+        duet_tapc_cancel(&g_wtimers[slot].apc);
     ResetEvent(t);
     g_wtimers[slot].due_ms = GetTickCount64() + delay_ms;
     g_wtimers[slot].period_ms = (period > 0) ? (unsigned long long)period : 0;
     g_wtimers[slot].active = 1;
+    wtimer_unlock();
     wtimer_ensure_service();
+    if (resume)
+    {
+        // GAP: no ACPI S3 wake source, fResume never wakes a suspended system - revisit with S3 resume.
+        SetLastError(50 /* ERROR_NOT_SUPPORTED: documented 'succeeds, but no restore' answer */);
+    }
     return 1;
 }
 
@@ -2094,7 +2209,10 @@ __declspec(dllexport) BOOL CancelWaitableTimer(HANDLE t)
     int slot = wtimer_find_slot(t);
     if (slot < 0)
         return 0;
+    wtimer_lock();
     g_wtimers[slot].active = 0;
+    duet_tapc_cancel(&g_wtimers[slot].apc); /* also cancels outstanding APCs */
+    wtimer_unlock();
     return 1;
 }
 

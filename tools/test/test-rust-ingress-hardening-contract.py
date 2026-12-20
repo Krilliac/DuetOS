@@ -35,12 +35,16 @@ KNOWN_UNCALLED = {
     "duetos_hci_parse_disconnection_complete",
     "duetos_hci_parse_event_packet",
     "duetos_hci_parse_le_meta",
-    "duetos_parsers_tcp_walk_options",
     "duetos_pci_caps_find_extended",
     "duetos_pci_caps_parse_extended_at",
     "duetos_pci_caps_parse_standard_at",
-    "duetos_wifi80211_parse_eapol_key",
 }
+
+# Exports deleted because they duplicated a live parser and had no caller. Never park a name in KNOWN_UNCALLED.
+REMOVED_DEAD_EXPORTS = (
+    "duetos_wifi80211_parse_eapol_key",  # EAPOL-Key is parsed in C++ eapol.cpp
+    "duetos_parsers_tcp_walk_options",  # live path: duetos_parsers_tcp_parse_options
+)
 
 
 def code_only(source: str) -> str:
@@ -310,6 +314,37 @@ class RustIngressHardeningContract(unittest.TestCase):
         export_crates = set(names.values())
         called_crates = {names[name] for name, paths in hits.items() if paths}
         self.assertEqual(export_crates, called_crates, "one or more Rust crates have no native caller")
+
+    def test_known_uncalled_allowlist_has_no_stale_entries(self) -> None:
+        checker = load_checker()
+        inventory = checker.build_inventory(ROOT, ROOT / "kernel" / "rust" / "Cargo.toml")
+        exported = {item.name for item in inventory.exports if item.kind == "function"}
+        stale = KNOWN_UNCALLED - exported
+        self.assertFalse(stale, f"KNOWN_UNCALLED names that are no longer exports: {sorted(stale)}")
+
+    def test_removed_dead_ingress_exports_stay_removed(self) -> None:
+        code_surfaces = (
+            "kernel/net/wifi80211_rust/src/lib.rs",
+            "kernel/net/wifi80211_rust/include/wifi80211_rust.h",
+            "kernel/net/parsers_rust/src/lib.rs",
+            "kernel/net/parsers_rust/include/parsers_rust.h",
+        )
+        for rel in code_surfaces:
+            text = code_only((ROOT / rel).read_text(encoding="utf-8"))
+            for name in REMOVED_DEAD_EXPORTS:
+                self.assertNotIn(name, text, f"{name} resurfaced in {rel}")
+        fuzz_dir = ROOT / "kernel" / "net" / "wifi80211_rust" / "fuzz"
+        for rel in ("README.md", "Cargo.toml"):
+            raw = (fuzz_dir / rel).read_text(encoding="utf-8")
+            for name in REMOVED_DEAD_EXPORTS + ("fuzz_eapol_key",):
+                self.assertNotIn(name, raw, f"{name} resurfaced in fuzz/{rel}")
+        self.assertFalse((fuzz_dir / "fuzz_targets" / "fuzz_eapol_key.rs").exists())
+        # The docs say live EAPOL-Key parsing is fuzzed in C++; keep that true.
+        live = ROOT / "tests" / "fuzz" / "fuzz_eapol.cpp"
+        self.assertTrue(live.exists(), "live EAPOL fuzzer missing")
+        self.assertIn("EapolKeyParse", code_only(live.read_text(encoding="utf-8")))
+        for name in REMOVED_DEAD_EXPORTS:
+            self.assertNotIn(name, KNOWN_UNCALLED)
 
 
 if __name__ == "__main__":

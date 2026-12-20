@@ -58,7 +58,7 @@ struct PciIntMapEntry
 struct PlatformInfo
 {
     static constexpr u32 kMaxMem = 8;
-    static constexpr u32 kMaxReserved = 16;
+    static constexpr u32 kMaxReserved = 64;
     static constexpr u32 kMaxCpus = 8;
     static constexpr u32 kMaxVirtio = 32;
     static constexpr u32 kMaxPciIntMap = 32;

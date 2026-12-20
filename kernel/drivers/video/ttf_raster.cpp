@@ -2,6 +2,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "drivers/video/framebuffer.h"
+#include "util/utf8.h"
 
 namespace duetos::drivers::video
 {
@@ -503,15 +504,21 @@ u32 TtfMeasureString(const TtfFont& font, const char* text, u32 pixel_height)
     u64 total = 0;
     while (*text != '\0')
     {
-        const u32 cp = static_cast<u32>(static_cast<u8>(*text));
-        const u16 gid = TtfGlyphIndex(font, cp);
-        auto hm_r = TtfGetHMetric(font, gid);
-        if (hm_r.has_value())
+        // One glyph per UTF-8 code point (bytes that are not well-formed
+        // UTF-8 are one Latin-1 glyph each), in lock-step with the draw.
+        u32 used = 1;
+        const u32 cp = ::duetos::util::Utf8DecodeNext(text, ::duetos::util::kUtf8NulTerminated, &used);
+        // The face the draw will pick for this code point (a fallback font
+        // when `font` cannot draw it), so both use the same advance.
+        const TtfFont& face = TtfResolveFace(font, cp);
+        const u16 gid = TtfGlyphIndex(face, cp);
+        auto hm_r = TtfGetHMetric(face, gid);
+        if (hm_r.has_value() && face.units_per_em != 0)
         {
             // Same advance formula TtfRenderGlyph commits to `rg.advance`
             // (see e.g. ttf_raster.cpp:310, :351). Keep this in lock-step
             // so the measure matches the eventual pen position exactly.
-            total += (static_cast<u64>(hm_r.value().advance_width) * pixel_height) / font.units_per_em;
+            total += (static_cast<u64>(hm_r.value().advance_width) * pixel_height) / face.units_per_em;
         }
         else
         {
@@ -521,7 +528,7 @@ u32 TtfMeasureString(const TtfFont& font, const char* text, u32 pixel_height)
             // cases.
             total += pixel_height;
         }
-        ++text;
+        text += used;
     }
     return (total > static_cast<u64>(0xFFFFFFFFU)) ? 0xFFFFFFFFU : static_cast<u32>(total);
 }
@@ -536,8 +543,12 @@ bool TtfDrawStringFont(const TtfFont& font, u32 x, u32 y, const char* text, u32 
     while (*text != '\0')
     {
         TtfRenderedGlyph rg{};
-        const u32 cp = static_cast<u32>(static_cast<u8>(*text));
-        const bool ok = TtfRenderGlyph(font, cp, pixel_height, g_glyph_cover, sizeof(g_glyph_cover), g_glyph_pts,
+        u32 used = 1;
+        const u32 cp = ::duetos::util::Utf8DecodeNext(text, ::duetos::util::kUtf8NulTerminated, &used);
+        // A code point `font` cannot draw (no glyph, or a composite one)
+        // comes from the first fallback font that can.
+        const TtfFont& face = TtfResolveFace(font, cp);
+        const bool ok = TtfRenderGlyph(face, cp, pixel_height, g_glyph_cover, sizeof(g_glyph_cover), g_glyph_pts,
                                        sizeof(g_glyph_pts) / sizeof(g_glyph_pts[0]), g_glyph_endpoints,
                                        sizeof(g_glyph_endpoints) / sizeof(g_glyph_endpoints[0]), &rg);
         if (!ok)
@@ -545,7 +556,7 @@ bool TtfDrawStringFont(const TtfFont& font, u32 x, u32 y, const char* text, u32 
             // Skip on render failure; advance an em-width so layout
             // stays roughly stable for the rest of the line.
             pen_x += static_cast<i32>(pixel_height);
-            ++text;
+            text += used;
             continue;
         }
         if (rg.width != 0 && rg.height != 0)
@@ -553,8 +564,62 @@ bool TtfDrawStringFont(const TtfFont& font, u32 x, u32 y, const char* text, u32 
             CompositeCoverage(pen_x, baseline_y - rg.ascent, rg.pixels, rg.width, rg.height, fg);
         }
         pen_x += static_cast<i32>(rg.advance);
-        ++text;
+        text += used;
     }
+    return true;
+}
+
+namespace
+{
+
+// First registered font (chrome regular, then the fallback chain) that can
+// draw `cp`, or nullptr.
+const TtfFont* FirstFontThatDraws(u32 cp)
+{
+    const TtfFont* chrome = TtfChromeFontGet();
+    if (chrome != nullptr && TtfFontCanDraw(*chrome, cp))
+        return chrome;
+    const u32 n = TtfChromeFallbackCount();
+    for (u32 i = 0; i < n; ++i)
+    {
+        const TtfFont* f = TtfChromeFallbackGet(i);
+        if (f != nullptr && TtfFontCanDraw(*f, cp))
+            return f;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+bool TtfAnyFontCanDraw(u32 codepoint)
+{
+    return FirstFontThatDraws(codepoint) != nullptr;
+}
+
+bool TtfDrawGlyphInCell(u32 x, u32 y, u32 cell_w, u32 cell_h, u32 codepoint, u32 fg)
+{
+    if (cell_w == 0 || cell_h == 0)
+        return false;
+    const TtfFont* face = FirstFontThatDraws(codepoint);
+    if (face == nullptr)
+        return false;
+    TtfRenderedGlyph rg{};
+    if (!TtfRenderGlyph(*face, codepoint, cell_h, g_glyph_cover, sizeof(g_glyph_cover), g_glyph_pts,
+                        sizeof(g_glyph_pts) / sizeof(g_glyph_pts[0]), g_glyph_endpoints,
+                        sizeof(g_glyph_endpoints) / sizeof(g_glyph_endpoints[0]), &rg))
+        return false;
+    if (rg.width == 0 || rg.height == 0)
+        return true; // a space: nothing to paint
+    // The em box is the cell. The baseline sits one eighth of the cell above
+    // its bottom edge, which is where these fonts put it (descent ~0.12 em),
+    // so descenders stay inside the cell. Ink is centred horizontally; a
+    // glyph as wide as the cell or wider starts at the cell's left edge.
+    // The coverage bitmap is two columns wider than the ink (rounding
+    // slack), and the ink starts at its first column.
+    const i32 baseline_y = static_cast<i32>(y) + static_cast<i32>(cell_h) - static_cast<i32>(cell_h / 8u);
+    const u32 ink_w = (rg.width > 2u) ? rg.width - 2u : rg.width;
+    const i32 pad_x = (ink_w < cell_w) ? static_cast<i32>((cell_w - ink_w) / 2u) : 0;
+    CompositeCoverage(static_cast<i32>(x) + pad_x, baseline_y - rg.ascent, rg.pixels, rg.width, rg.height, fg);
     return true;
 }
 

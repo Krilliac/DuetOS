@@ -41,6 +41,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
+#include "drivers/video/font8x8.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/ttf.h"
@@ -189,21 +190,12 @@ u32 ChromeTextMeasure(ChromeTextRole role, const char* text, ChromeTextWeight we
         // the historical estimate so a future refactor of UseTtf doesn't
         // silently divide by zero or assert. Match the bitmap path's
         // char-counting loop shape.
-        u32 count = 0;
-        for (const char* p = text; *p != '\0'; ++p)
-        {
-            ++count;
-        }
-        return (count * spec.ttf_px * 55U) / 100U;
+        return (Font8x8CellCount(text) * spec.ttf_px * 55U) / 100U;
     }
 
-    // Bitmap path is exact: 8x8 ROM font scaled to integer multiple.
-    u32 count = 0;
-    for (const char* p = text; *p != '\0'; ++p)
-    {
-        ++count;
-    }
-    return count * spec.bitmap_scale * 8U;
+    // Bitmap path is exact: 8x8 ROM font scaled to integer multiple, one
+    // cell per UTF-8 code point (the same walk the draw uses).
+    return Font8x8CellCount(text) * spec.bitmap_scale * 8U;
 }
 
 u32 ChromeTextRoleHeight(ChromeTextRole role)
@@ -251,6 +243,19 @@ void ChromeTextSelfTest()
     if (m1 != m2)
     {
         mark_fail(0xC1, "[chrome-text-selftest] FAIL Measure not deterministic");
+        return;
+    }
+
+    // (2b) A UTF-8 accented letter measures as one glyph, not as its two
+    //      bytes: an o-acute is at most one and a half plain "o" wide. On
+    //      the bitmap path it is one 8x8 cell; on the TTF path it is the
+    //      advance of the face that draws it (a fallback font when the
+    //      chrome font's glyph is composite, so not exactly the base
+    //      letter's). Byte-wise walking measured it as two glyphs, about
+    //      twice an "o" on either path.
+    if (ChromeTextMeasure(ChromeTextRole::Body, "\xC3\xB3") * 4U > ChromeTextMeasure(ChromeTextRole::Body, "oo") * 3U)
+    {
+        mark_fail(0xC5, "[chrome-text-selftest] FAIL UTF-8 text measured per byte");
         return;
     }
 

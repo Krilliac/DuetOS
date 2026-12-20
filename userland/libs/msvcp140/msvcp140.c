@@ -654,25 +654,123 @@ __declspec(dllexport) int _Cnd_broadcast(DuetCndImp* cond)
     return THRD_SUCCESS;
 }
 
+/* std::notify_all_at_thread_exit / promise::set_value_at_thread_exit registry.
+ * The STL hands over a LOCKED mutex (unique_lock::release) plus a condvar and an
+ * optional ready flag; when the registering thread finishes, every entry it owns
+ * is fired: *res = 1, unlock the mutex, broadcast the condvar. Firing happens in
+ * _Cnd_do_broadcast_at_thread_exit, which MSVC's std::thread _Invoke thunk calls
+ * after the callable returns and msvcp_thrd_trampoline calls for _Thrd_start
+ * threads. The table is keyed by msvcp_current_tid() (the kernel task id, the
+ * same value _Thrd_id returns). Process-wide, fixed size, no heap. */
+#define MSVCP_AT_EXIT_SLOTS 64
+
+typedef struct MsvcpAtExitEntry
+{
+    unsigned int tid; /* registering thread (msvcp_current_tid) */
+    DuetMtxImp* mtx;  /* NULL marks a free slot */
+    DuetCndImp* cnd;
+    int* res; /* optional ready flag, set before the unlock */
+} MsvcpAtExitEntry;
+
+static MsvcpAtExitEntry g_msvcp_at_exit[MSVCP_AT_EXIT_SLOTS];
+static volatile unsigned int g_msvcp_at_exit_lock;
+
+/* Bounded spin, then yield: the holder may have been descheduled. */
+static void msvcp_at_exit_lock(void)
+{
+    unsigned int spins = 0;
+    while (__atomic_exchange_n(&g_msvcp_at_exit_lock, 1u, __ATOMIC_ACQUIRE) != 0u)
+    {
+        while (__atomic_load_n(&g_msvcp_at_exit_lock, __ATOMIC_RELAXED) != 0u)
+        {
+            if (++spins < 128u)
+            {
+                __builtin_ia32_pause();
+                continue;
+            }
+            spins = 0;
+            msvcp_yield();
+        }
+    }
+}
+
+static void msvcp_at_exit_unlock(void)
+{
+    __atomic_store_n(&g_msvcp_at_exit_lock, 0u, __ATOMIC_RELEASE);
+}
+
 __declspec(dllexport) void _Cnd_register_at_thread_exit(DuetCndImp* cond, DuetMtxImp* mtx, int* p)
 {
-    // STUB: std::notify_all_at_thread_exit needs a per-thread exit hook (unlock mtx, then
-    // broadcast cond) that the kernel thread-exit path does not expose to user DLLs yet. Waiters
-    // on such a condvar are woken only by an explicit notify.
-    (void)cond;
-    (void)mtx;
-    (void)p;
+    if (!cond || !mtx)
+    {
+        return;
+    }
+    const unsigned int tid = msvcp_current_tid();
+    msvcp_at_exit_lock();
+    // GAP: (memory safety) a thread that leaves through ExitThread / _endthreadex before the STL _Invoke epilogue
+    // skips the broadcast, as on Windows, and the entry stored below stays keyed by its TID: a later thread that
+    // reuses the TID unlocks a possibly freed mutex / signals a possibly freed condvar and writes through the stale
+    // result pointer (same process only) - revisit with a msvcp140 DLL_THREAD_DETACH entry that purges by TID.
+    for (int i = 0; i < MSVCP_AT_EXIT_SLOTS; ++i)
+    {
+        MsvcpAtExitEntry* e = &g_msvcp_at_exit[i];
+        if (e->mtx == (DuetMtxImp*)0)
+        {
+            e->tid = tid;
+            e->cnd = cond;
+            e->res = p;
+            e->mtx = mtx;
+            msvcp_at_exit_unlock();
+            return;
+        }
+    }
+    msvcp_at_exit_unlock();
+    // GAP: fixed 64-entry table; a 65th pending registration terminates (dropping it would leave the
+    // caller's mutex locked forever) - revisit if a workload holds more pending at-thread-exit notifies.
+    msvcp_terminate();
 }
 
 __declspec(dllexport) void _Cnd_unregister_at_thread_exit(DuetMtxImp* mtx)
 {
-    // STUB: pairs with _Cnd_register_at_thread_exit above, which registers nothing.
-    (void)mtx;
+    if (!mtx)
+    {
+        return;
+    }
+    msvcp_at_exit_lock();
+    for (int i = 0; i < MSVCP_AT_EXIT_SLOTS; ++i)
+    {
+        if (g_msvcp_at_exit[i].mtx == mtx)
+        {
+            g_msvcp_at_exit[i].mtx = (DuetMtxImp*)0;
+        }
+    }
+    msvcp_at_exit_unlock();
 }
 
 __declspec(dllexport) void _Cnd_do_broadcast_at_thread_exit(void)
 {
-    // STUB: nothing is registered by _Cnd_register_at_thread_exit, so there is nothing to broadcast.
+    const unsigned int tid = msvcp_current_tid();
+    for (int i = 0; i < MSVCP_AT_EXIT_SLOTS; ++i)
+    {
+        MsvcpAtExitEntry entry;
+        /* Take the entry out under the lock, fire it outside: _Mtx_unlock and
+         * _Cnd_broadcast must not run with the table locked. */
+        msvcp_at_exit_lock();
+        entry = g_msvcp_at_exit[i];
+        if (entry.mtx == (DuetMtxImp*)0 || entry.tid != tid)
+        {
+            msvcp_at_exit_unlock();
+            continue;
+        }
+        g_msvcp_at_exit[i].mtx = (DuetMtxImp*)0; /* fired once; a repeat call is a no-op */
+        msvcp_at_exit_unlock();
+        if (entry.res)
+        {
+            *entry.res = 1;
+        }
+        _Mtx_unlock(entry.mtx);
+        _Cnd_broadcast(entry.cnd);
+    }
 }
 
 typedef int (*DuetThrdStart_t)(void*);
@@ -740,6 +838,10 @@ static unsigned int msvcp_thrd_trampoline(void* raw)
 {
     DuetThrdState* st = (DuetThrdState*)raw;
     int rc = st->fn ? st->fn(st->arg) : 0;
+    /* _Thrd_start threads end here rather than in the STL's std::thread _Invoke
+     * thunk, so fire their notify_all_at_thread_exit registrations here, before
+     * `done` is published: a joiner then sees the unlock and the broadcast. */
+    _Cnd_do_broadcast_at_thread_exit();
     st->result = rc;
     __atomic_store_n(&st->done, 1u, __ATOMIC_RELEASE);
     msvcp_wake_addr(&st->done, 1);

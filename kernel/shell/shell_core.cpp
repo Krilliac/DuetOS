@@ -253,8 +253,21 @@ void CmdSet(u32 argc, char** argv)
         ConsoleWriteln("SET: USAGE: SET NAME VALUE");
         return;
     }
+    if (!ShellConfigMayMutate())
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("SET: DENIED (THIS CONSOLE DOES NOT OWN THE SESSION)");
+        return;
+    }
+    if (!ShellNameValid(argv[1]))
+    {
+        ShellSetExit(2);
+        ConsoleWriteln("SET: NAME CANNOT HOLD A QUOTE, A BLANK OR |");
+        return;
+    }
     if (!EnvSet(argv[1], argv[2]))
     {
+        ShellSetExit(1);
         ConsoleWriteln("SET: ENV TABLE FULL");
     }
 }
@@ -264,6 +277,12 @@ void CmdUnset(u32 argc, char** argv)
     if (argc < 2)
     {
         ConsoleWriteln("UNSET: MISSING NAME");
+        return;
+    }
+    if (!ShellConfigMayMutate())
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("UNSET: DENIED (THIS CONSOLE DOES NOT OWN THE SESSION)");
         return;
     }
     if (!EnvUnset(argv[1]))
@@ -294,7 +313,7 @@ void CmdEnv()
     bool any = false;
     for (u32 i = 0; i < kEnvSlotCount; ++i)
     {
-        if (!g_env[i].in_use)
+        if (!EnvSlotVisibleNow(g_env[i]))
             continue;
         any = true;
         ConsoleWrite("  ");
@@ -316,7 +335,7 @@ void CmdAlias(u32 argc, char** argv)
         bool any = false;
         for (u32 i = 0; i < kAliasSlotCount; ++i)
         {
-            if (!g_aliases[i].in_use)
+            if (!AliasSlotVisibleNow(g_aliases[i]))
                 continue;
             any = true;
             ConsoleWrite("  ");
@@ -344,8 +363,20 @@ void CmdAlias(u32 argc, char** argv)
         ConsoleWriteln(s->expansion);
         return;
     }
+    if (!ShellAliasNameValid(argv[1]))
+    {
+        ShellSetExit(2);
+        ConsoleWriteln("ALIAS: NAME CANNOT HOLD A QUOTE, A BLANK OR |, OR START WITH $");
+        return;
+    }
     // 3+ args — join args[2..argc] with single spaces into the
     // expansion, matching how the user typed it.
+    if (!ShellConfigMayMutate())
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("ALIAS: DENIED (THIS CONSOLE DOES NOT OWN THE SESSION)");
+        return;
+    }
     char buf[kAliasExpansionMax];
     u32 out = 0;
     for (u32 i = 2; i < argc; ++i)
@@ -367,6 +398,12 @@ void CmdUnalias(u32 argc, char** argv)
     if (argc < 2)
     {
         ConsoleWriteln("UNALIAS: MISSING NAME");
+        return;
+    }
+    if (!ShellConfigMayMutate())
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("UNALIAS: DENIED (THIS CONSOLE DOES NOT OWN THE SESSION)");
         return;
     }
     if (!AliasUnset(argv[1]))

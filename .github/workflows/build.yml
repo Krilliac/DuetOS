@@ -4,17 +4,26 @@
 #   * check-format: enforce clang-format on kernel/ + userland/
 #   * build-debug:  freestanding x86_64 kernel, debug preset
 #   * build-release: same source, release preset
+#   * build-flavor-matrix: every other CMake preset (asserts, audit, LTO,
+#     debug-fast, UBSan trap, integer UBSan, KARL, AttackSim, conversion
+#     audit); coverage enforced by
+#     tools/test/test-ci-preset-coverage-contract.py
 #   * qemu-smoke:   boot the debug build in QEMU, grep the serial
 #                   log for expected boot signatures. Anything
 #                   missing (a crash, a #PF that wasn't expected,
 #                   a missing "hello-winapi" line) fails the job.
 #
+# Compile caches: every job that runs `cmake --build` (and the Rust jobs)
+# uses ./.github/actions/build-cache (ccache + rustup/cargo caches). The
+# weekly `schedule` run sets CCACHE_DISABLE=1 and skips both caches, so a
+# fully cold build catches stale-object bugs. release.yml never uses them.
+# Pinned by tools/test/test-ci-build-cache-contract.py.
+#
 # Inspired by SparkEngine's build.yml structure (multi-stage jobs,
-# dependency-cached artifacts) but massively trimmed — no sanitizer
-# configs (freestanding kernel, no libasan), no multi-OS matrix
-# (kernel only builds on Linux hosts today), no coverage (gcov
-# doesn't work against ring-0 code). Those land when they make
-# sense.
+# dependency-cached artifacts) but massively trimmed. The kernel itself
+# carries in-kernel sanitizers (UBSan/KASAN-equivalent in the debug preset);
+# there is no userland libasan runtime, no multi-OS matrix (kernel only
+# builds on Linux hosts today) and no gcov against ring-0 code.
 
 name: build
 on:
@@ -27,9 +36,17 @@ on:
       - 'wiki/**'
   pull_request:
     branches: [main]
+  # Weekly fully cold run (CCACHE_DISABLE=1, no cache restore): catches
+  # stale-object bugs a warm cache could hide. publish-rolling and the
+  # lifetime snapshot are guarded by github.event_name == 'push'.
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # event_name keeps a weekly schedule run (same ref as main) from cancelling
+  # an in-flight main push run, including publish-rolling.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -75,6 +92,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: check-rust
+          ccache: 'false'  # no CMake in this job
       - name: Install Rust toolchain
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
@@ -93,6 +114,10 @@ jobs:
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo clippy --workspace --release --locked -- -D warnings
+      - name: duetfs hosted unit tests
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bash tools/dev/cargo-host-test.sh duetfs
 
   build-debug:
     name: build debug
@@ -100,6 +125,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: x86_64-debug
       - name: Install toolchain
         run: |
           for attempt in 1 2 3 4; do
@@ -107,7 +135,7 @@ jobs:
             sleep $((attempt * 5))
           done
           for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build python3 \
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 \
                 grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools \
                 gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
             if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
@@ -138,6 +166,7 @@ jobs:
       - name: Verify host structural contracts
         run: |
           python3 tools/test/test-verify-boot-verdict.py
+          python3 tools/test/test-fuzz-seed-generators-contract.py
           python3 tools/test/test-serial-sentinel-line-atomicity-contract.py
           python3 tools/test/test-profile-boot-verdict-integration.py
           python3 tools/test/test-smoke-profile-order.py
@@ -145,15 +174,20 @@ jobs:
           python3 tools/test/test-pe-compat-survey.py
           python3 tools/test/test-qemu-run-shutdown-contract.py
           python3 tools/test/test-qemu-run-gdb-bind.py
+          python3 tools/test/test-gdb-port-pick-contract.py
           python3 tools/test/test-ppm-to-png.py
           python3 tools/test/test-service-boot-order.py
           python3 tools/test/test-smp-ap-handshake.py
           python3 tools/test/test-tlb-shootdown-contract.py
           python3 tools/test/test-user-tlb-reclaim-contract.py
           python3 tools/test/test-user-va-ceiling-contract.py
+          python3 tools/test/test-top-page-verdict-contract.py
           python3 tools/test/test-task-cancellation-contract.py
           python3 tools/test/test-cancellable-wait-contract.py
           python3 tools/test/test-cancellation-smp-oracle-contract.py
+          python3 tools/test/test-trap-recursion-percpu-contract.py
+          python3 tools/test/test-inject-domain-fault-contract.py
+          python3 tools/test/test-pmu-nmi-sample-contract.py
           python3 tools/test/test-kmutex-cancellation-contract.py
           python3 tools/test/test-linux-exit-unwind-contract.py
           python3 tools/test/test-ipc-wait-cancellation-contract.py
@@ -201,6 +235,8 @@ jobs:
           python3 tools/test/test-ap-bootstrap-stack-contract.py
           python3 tools/test/test-ap-gsbase-window-contract.py
           python3 tools/test/test-boot-smoke-winkill-guard-contract.py
+          python3 tools/test/test-boot-smoke-pe-compat-gate-contract.py
+          python3 tools/test/test-smoke-verdict-contract.py --strict .
           python3 tools/test/test-critical-gsbase-fallback-contract.py
           python3 tools/test/test-klog-persist-smp-contract.py
           python3 tools/test/test-win32-heap-vm-safety-contract.py
@@ -212,6 +248,7 @@ jobs:
           python3 tools/test/test-native-syscall-dispatch-bijection.py
           python3 tools/test/test-rust-ffi-signatures.py
           python3 tools/test/test-rust-ingress-hardening-contract.py
+          python3 tools/test/test-tcp-option-plumbing-contract.py
           python3 tools/test/test-gen-service-manifest.py
           python3 tools/test/test-service-elf-load-image-contract.py
           python3 tools/test/test-service-bootstrap-stage-contract.py
@@ -248,6 +285,9 @@ jobs:
           python3 tools/test/test-service-package-ci-contract.py
           python3 tools/test/test-release-publisher-singleton-contract.py
           python3 tools/test/test-parallel-claim-safety.py
+          python3 tools/test/test-parallel-prune.py
+          python3 tools/test/test-win32-surface-status-drift.py
+          python3 tools/test/test-handoff-docs-drift.py
           python3 tools/test/test-address-space-write-lease-contract.py
           python3 tools/test/test-ap-trampoline-frame-contract.py
           python3 tools/test/test-arp-copyout-consumers-contract.py
@@ -273,7 +313,16 @@ jobs:
           python3 tools/test/test-bootslot-early-charge-contract.py
           python3 tools/test/test-bootslot-grubenv-contract.py
           python3 tools/test/test-grub-default-entry-contract.py
+          python3 tools/test/test-autologin-lab-gate-contract.py
+          python3 tools/test/test-tpm-reseal-refusal-contract.py
+          python3 tools/test/test-gen-release-keys.py
+          python3 tools/test/test-update-apply-wiring-contract.py
+          python3 tools/test/test-pkg-release-no-demo-key.py
           python3 tools/test/test-grub-heap-headroom-contract.py
+          python3 tools/test/test-spawn-budget-contract.py
+          python3 tools/test/test-debug-handle-authority-contract.py
+          python3 tools/test/test-win32-foreground-contract.py
+          python3 tools/test/test-linux-ipc-scope-contract.py
           python3 tools/test/test-hid-report-limits-contract.py
           python3 tools/test/test-iommu-vtd-init-contract.py
           python3 tools/test/test-irq-vector-free-contract.py
@@ -289,20 +338,38 @@ jobs:
           python3 tools/test/test-service-dormant-readiness-contract.py
           python3 tools/test/test-shell-dispatch-commandset-contract.py
           python3 tools/test/test-socket-ownership-dns-receipt-contract.py
+          python3 tools/test/test-e1000-rctl-mpe-contract.py
           python3 tools/test/test-subsys-irqsave-contract.py
           python3 tools/test/test-subsystem-isolation-pipe-contract.py
           python3 tools/test/test-sysvol-unavailable-contract.py
           python3 tools/test/test-usb-profiles-contract.py
           python3 tools/test/test-virtio-blk-flush-contract.py
           python3 tools/test/test-w2j-duetfs-offset-width-contract.py
+          python3 tools/test/test-fat32-dir-integrity-contract.py
           python3 tools/test/test-win32-file-access-contract.py
           python3 tools/test/test-win32-window-ownership-contract.py
           python3 tools/test/test-check-syscall-arg-contracts.py
           python3 tools/test/test-check-spinlock-log-order.py
+          python3 tools/test/test-agent-guidance-drift-contract.py
+          python3 tools/test/test-smoke-repro-loop-contract.py
+          python3 tools/test/test-check-local-ctest-contract.py
+          python3 tools/test/test-gfx-clean-smoke-contract.py
+          python3 tools/test/test-ci-build-cache-contract.py
+          python3 tools/test/test-ci-preset-coverage-contract.py
+          python3 tools/test/test-publish-rolling-gate-contract.py
+          python3 tools/test/test-diff-boot-gate-contract.py
+          python3 tools/test/test-diff-boot-smoke-rc.py
+          python3 tools/test/test-env-powerbtn-smoke-interleave.py
+          python3 tools/test/test-check-ubsan-reports.py
+          python3 tools/test/test-check-wiki-links.py
+          bash tools/test/test-aarch64-asm-wired.sh
       - name: Configure
         run: cmake --preset x86_64-debug
       - name: Build
         run: cmake --build build/x86_64-debug --parallel $(nproc)
+      - name: ccache stats
+        if: always()
+        run: ccache -s || true
       - name: Verify deterministic service package and typed binding
         run: cmake --build build/x86_64-debug --target duetos-service-package-verify --parallel 2
       - name: Upload kernel
@@ -321,6 +388,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: x86_64-release
       - name: Install toolchain
         run: |
           for attempt in 1 2 3 4; do
@@ -328,7 +398,7 @@ jobs:
             sleep $((attempt * 5))
           done
           for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build python3 \
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 \
                 grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools \
                 gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
             if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
@@ -360,6 +430,9 @@ jobs:
         run: cmake --preset x86_64-release
       - name: Build
         run: cmake --build build/x86_64-release --parallel $(nproc)
+      - name: ccache stats
+        if: always()
+        run: ccache -s || true
       - name: Upload kernel
         uses: actions/upload-artifact@v4
         with:
@@ -368,6 +441,82 @@ jobs:
           path: |
             build/x86_64-release/duetos.iso
             build/x86_64-release/kernel/duetos-kernel.elf
+          retention-days: 7
+
+  # Negative boot of the SHIPPED release kernel (DUETOS_LAB_BUILD=OFF): it must
+  # refuse autologin=1 and keep the login gate up. Runtime proof of the lab
+  # gate in kernel/core/boot_bringup.cpp; contract:
+  # tools/test/test-autologin-lab-gate-contract.py.
+  autologin-release-gate:
+    name: autologin refused on release kernel
+    runs-on: ubuntu-24.04
+    needs: build-release
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install runtime tooling
+        run: |
+          for attempt in 1 2 3 4; do
+            if sudo apt-get update; then break; fi
+            sleep $((attempt * 5))
+          done
+          for attempt in 1 2 3 4; do
+            if sudo timeout 600 apt-get install -y qemu-system-x86 grub-common grub-pc-bin \
+                grub-efi-amd64-bin xorriso mtools ovmf python3; then break; fi
+            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
+            sleep $((attempt * 5))
+          done
+      - name: Download release kernel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: duetos-kernel-release
+          path: build/x86_64-release/
+      - name: Release ELF carries no demo package key
+        run: python3 tools/test/test-pkg-release-no-demo-key.py --elf build/x86_64-release/kernel/duetos-kernel.elf
+      - name: Boot shipped kernel with autologin=1
+        run: DUETOS_TIMEOUT=120 bash tools/test/autologin-release-gate-smoke.sh build/x86_64-release
+
+  # Idle-desktop frame-elision smoke: boots the DEBUG kernel under TCG (it
+  # relies on autologin=1, which owner decision 2 compiles out of release
+  # kernels; see the GAP in kernel/core/boot_bringup.cpp),
+  # reads `gfx stats` over COM1 twice and requires frames_composed AND
+  # frames_clean to climb (compositor alive + content-diff eliding).
+  # `gfx stats` is the ungated read arm; bare `gfx` needs an admin session
+  # and COM1 is never an admin line. Contract:
+  # tools/test/test-gfx-clean-smoke-contract.py.
+  gfx-clean-smoke:
+    name: gfx clean-frame smoke
+    runs-on: ubuntu-24.04
+    needs: build-debug
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install runtime tooling
+        run: |
+          for attempt in 1 2 3 4; do
+            if sudo apt-get update; then break; fi
+            sleep $((attempt * 5))
+          done
+          for attempt in 1 2 3 4; do
+            if sudo timeout 600 apt-get install -y qemu-system-x86 grub-common grub-pc-bin \
+                grub-efi-amd64-bin xorriso mtools ovmf python3; then break; fi
+            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
+            sleep $((attempt * 5))
+          done
+      - name: Download kernel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: duetos-kernel-debug
+          path: build/x86_64-debug/
+      - name: Gfx clean-frame smoke
+        run: DUETOS_PRESET=x86_64-debug DUETOS_BOOT_TIMEOUT=480 tools/test/gfx-frames-clean-smoke.sh
+      - name: Upload serial log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gfx-clean-serial-log
+          if-no-files-found: ignore
+          path: build/x86_64-debug/gfx-clean.serial.log
           retention-days: 7
 
   # aarch64 bring-up tier: build the QEMU `virt` kernel (debug + release,
@@ -383,6 +532,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: aarch64
       - name: Install toolchain + QEMU
         run: |
           for attempt in 1 2 3 4; do
@@ -390,7 +542,7 @@ jobs:
             sleep $((attempt * 5))
           done
           for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build python3 \
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 \
                 qemu-system-arm; then break; fi
             if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
             sleep $((attempt * 5))
@@ -408,6 +560,9 @@ jobs:
         run: |
           cmake --preset aarch64-release
           cmake --build --preset aarch64-release --parallel "$(nproc)"
+      - name: ccache stats
+        if: always()
+        run: ccache -s || true
       - name: QEMU virt smoke (all configurations)
         shell: bash
         run: |
@@ -480,6 +635,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: fuzz
+          ccache: 'false'  # no CMake in this job
       - name: Install toolchain
         run: |
           for attempt in 1 2 3 4; do sudo apt-get update && break; sleep $((attempt*5)); done
@@ -498,6 +657,25 @@ jobs:
         run: rustup show
       - name: Fuzz everything (CI gate)
         run: FUZZ_SECONDS=90 tools/test/fuzz-all.sh
+      # The 802.11 walker is fuzzed with cargo-fuzz (tests/fuzz/Makefile
+      # header), not the C++ harnesses above. The driver builds all targets,
+      # replays the checked-in corpus (-runs=0), then fuzzes each target for
+      # CARGO_FUZZ_SECONDS. It runs from a scratch copy because the repo-root
+      # .cargo/config.toml build-std pin cannot be cleared from a nested
+      # config; cargo install also runs from RUNNER_TEMP for that reason.
+      - name: Install cargo-fuzz
+        if: ${{ !cancelled() }}
+        run: |
+          CHANNEL="$(awk -F'"' '/^channel = /{print $2}' rust-toolchain.toml)"
+          [ -n "$CHANNEL" ] || { echo '::error::no channel in rust-toolchain.toml'; exit 1; }
+          rustup toolchain install "$CHANNEL" --profile minimal
+          cd "$RUNNER_TEMP" && RUSTUP_TOOLCHAIN="$CHANNEL" cargo install cargo-fuzz --locked --version 0.12.0
+      - name: Rust 802.11 cargo-fuzz (build + corpus replay + short run)
+        if: ${{ !cancelled() }}
+        env:
+          CARGO_FUZZ_SECONDS: '30'
+          CARGO_FUZZ_ARTIFACTS: ${{ github.workspace }}/wifi80211-fuzz-artifacts
+        run: tools/test/fuzz-rust-wifi80211.sh
       # fuzz-all.sh writes each harness's crash/timeout/oom/leak input
       # under tests/fuzz/build/art/<name>/ and, for a failing harness,
       # copies its libFuzzer + sanitizer log there as fuzz.log. Upload
@@ -513,11 +691,21 @@ jobs:
           path: |
             tests/fuzz/build/art/**
             tests/fuzz/corpus/*/crash-*
+            wifi80211-fuzz-artifacts/**
           retention-days: 7
 
-  # Build-flavor matrix: each non-default preset that exposes a
-  # distinct build axis (asserts, full audit, LTO, fast-debug).
-  # Each matrix entry builds AND smoke-boots its preset.
+  # Build-flavor matrix: every non-default preset that exposes a
+  # distinct build axis (asserts, full audit, LTO, fast-debug, UBSan trap
+  # mode, integer UBSan, KARL link randomisation, AttackSim, conversion
+  # audit). Entries with smoke: true build AND smoke-boot their preset;
+  # smoke: false entries are build-only (redteam escalates guards and is
+  # not a normal-boot build; conv is a non-fatal warning audit whose value
+  # is the compile itself).
+  #
+  # Coverage is enforced: tools/test/test-ci-preset-coverage-contract.py
+  # fails if any cache flag set by a CMakePresets.json preset is compiled by
+  # no preset a workflow names. Add new presets here in the same commit that
+  # adds them to CMakePresets.json.
   #
   # The smoke uses the `bringup` profile from
   # tools/test/profile-boot-smoke.sh — kernel reaches
@@ -537,16 +725,41 @@ jobs:
     name: build+smoke flavor (${{ matrix.preset }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # Consumed only by DUETOS_KARL=ON presets (x86_64-release-karl). Job
+      # scope so a CMake re-run inside the Build step sees the same seed. It
+      # varies per run (still exercises randomised link order) but is
+      # logged, so a red run can be rebuilt with the identical link order.
+      DUETOS_KARL_SEED: ${{ github.run_id }}
     strategy:
       fail-fast: false
       matrix:
-        preset:
-          - x86_64-release-asserts
-          - x86_64-release-audit
-          - x86_64-release-lto
-          - x86_64-debug-fast
+        include:
+          - preset: x86_64-release-asserts
+            smoke: true
+          - preset: x86_64-release-audit
+            smoke: true
+          - preset: x86_64-release-lto
+            smoke: true
+          - preset: x86_64-debug-fast
+            smoke: true
+          - preset: x86_64-debug-ubsan-trap
+            smoke: true
+          - preset: x86_64-debug-san
+            smoke: true
+          - preset: x86_64-release-karl
+            smoke: true
+          - preset: x86_64-release-lab
+            smoke: true
+          - preset: x86_64-debug-redteam
+            smoke: false
+          - preset: x86_64-debug-conv
+            smoke: false
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: flavor-${{ matrix.preset }}
       - name: Install toolchain + QEMU
         run: |
           for attempt in 1 2 3 4; do
@@ -554,7 +767,7 @@ jobs:
             sleep $((attempt * 5))
           done
           for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build python3 \
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 \
                 qemu-system-x86 grub-common grub-pc-bin \
                 grub-efi-amd64-bin xorriso mtools ovmf \
                 gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
@@ -584,6 +797,7 @@ jobs:
           rustup toolchain install "$CHANNEL" --profile minimal --component rust-src --target x86_64-unknown-none
 
       - name: Enable KVM access (~50× speedup vs TCG when present)
+        if: matrix.smoke
         run: |
           if [[ -e /dev/kvm ]]; then
             sudo chmod 666 /dev/kvm
@@ -592,9 +806,14 @@ jobs:
             echo "kvm_present=no — /dev/kvm not on this runner; TCG fallback"
           fi
       - name: Configure
-        run: cmake --preset ${{ matrix.preset }}
+        run: |
+          echo "DUETOS_KARL_SEED=${DUETOS_KARL_SEED}"
+          cmake --preset ${{ matrix.preset }}
       - name: Build
         run: cmake --build build/${{ matrix.preset }} --parallel $(nproc)
+      - name: ccache stats
+        if: always()
+        run: ccache -s || true
       - name: Upload flavor kernel
         # Mirrors build-debug / build-release: every flavor the
         # matrix builds produces a downloadable ISO + kernel ELF,
@@ -612,6 +831,7 @@ jobs:
           retention-days: 7
       - name: Smoke-boot bringup
         id: smoke
+        if: matrix.smoke
         shell: bash
         run: |
           # Use the bringup profile for the per-flavor matrix —
@@ -634,6 +854,12 @@ jobs:
           if [[ $rc -eq 1 ]]; then echo "::error::flavor=${{ matrix.preset }} regression"; fi
           if [[ $rc -eq 2 ]]; then echo "::error::required CI smoke attempted to skip"; rc=1; fi
           exit $rc
+      - name: UBSan integer report gate
+        # The bringup profile ignores [ubsan] reports, so a boot full of
+        # integer-sanitizer reports still passes the smoke above. Fail on any
+        # report that is not the runtime's own self-test output.
+        if: matrix.preset == 'x86_64-debug-san' && !cancelled()
+        run: python3 tools/check-ubsan-reports.py build/${{ matrix.preset }}/smoke-bringup.log
       - name: Upload serial logs (on failure)
         if: failure()
         uses: actions/upload-artifact@v4
@@ -643,7 +869,85 @@ jobs:
           path: |
             smoke-${{ matrix.preset }}.log
             build/${{ matrix.preset }}/smoke-bringup.log
+            build/${{ matrix.preset }}/kernel/*.symbols
             qemu.log
+          retention-days: 7
+
+  qemu-smoke-domain-fault:
+    # Fault containment end to end: a kernel built with
+    # -DDUETOS_INJECT_DOMAIN_FAULT=ON (its own build dir; the flag is OFF in
+    # every preset so no shipped image carries the deliberate fault) boots
+    # with smoke=domain-fault. The selftest.inject domain takes a kernel #GP
+    # inside its extable-bound region; the dispatcher must fix it up in-frame
+    # and the heartbeat must dump and restart the domain.
+    name: qemu smoke (domain-fault, 4 vCPU)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: x86_64-debug-inject
+      - name: Install toolchain + QEMU
+        run: |
+          for attempt in 1 2 3 4; do
+            if sudo apt-get update; then break; fi
+            sleep $((attempt * 5))
+          done
+          for attempt in 1 2 3 4; do
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 \
+                qemu-system-x86 grub-common grub-pc-bin \
+                grub-efi-amd64-bin xorriso mtools ovmf \
+                gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
+            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
+            sleep $((attempt * 5))
+          done
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
+          sudo ln -sf /usr/bin/lld-link-18 /usr/local/bin/lld-link
+          sudo ln -sf /usr/bin/llvm-dlltool-18 /usr/local/bin/llvm-dlltool
+          sudo ln -sf /usr/bin/llvm-objcopy-18 /usr/local/bin/llvm-objcopy
+          sudo ln -sf /usr/bin/llvm-nm-18 /usr/local/bin/llvm-nm
+          sudo ln -sf /usr/bin/llvm-addr2line-18 /usr/local/bin/llvm-addr2line
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
+      - name: Provision pinned Rust toolchain
+        run: |
+          CHANNEL="$(awk -F'\"' '/^channel = /{print $2}' rust-toolchain.toml)"
+          if [ -z "$CHANNEL" ]; then
+            echo 'could not read channel from rust-toolchain.toml' >&2
+            exit 1
+          fi
+          rustup toolchain install "$CHANNEL" --profile minimal --component rust-src --target x86_64-unknown-none
+      - name: Enable KVM access
+        run: |
+          if [[ -e /dev/kvm ]]; then
+            sudo chmod 666 /dev/kvm
+            ls -l /dev/kvm
+          else
+            echo "kvm_present=no; TCG fallback"
+          fi
+      - name: Configure (DUETOS_INJECT_DOMAIN_FAULT=ON)
+        run: cmake --preset x86_64-debug -B build/x86_64-debug-inject -DDUETOS_INJECT_DOMAIN_FAULT=ON
+      - name: Build
+        run: cmake --build build/x86_64-debug-inject --parallel $(nproc)
+      - name: Boot domain-fault profile + assert signatures
+        shell: bash
+        run: |
+          set +e
+          DUETOS_BUILD_DIR="$PWD/build/x86_64-debug-inject" \
+          DUETOS_EXPECTED_CPUS=4 \
+          DUETOS_TIMEOUT=480 \
+            tools/test/profile-boot-smoke.sh domain-fault build/x86_64-debug-inject
+          rc=$?
+          if [[ $rc -eq 2 ]]; then echo "::error::required CI smoke attempted to skip"; rc=1; fi
+          exit $rc
+      - name: Upload serial log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-log-domain-fault
+          if-no-files-found: ignore
+          path: build/x86_64-debug-inject/smoke-domain-fault.log
           retention-days: 7
 
   qemu-smoke:
@@ -866,15 +1170,18 @@ jobs:
     # the canonical sentinel streams pairwise. Catches the class of
     # bug a single-config qemu-smoke can't see — CPUID-gated paths,
     # UEFI-vs-SeaBIOS memory-map deltas, emulator-specific
-    # instruction modelling. Advisory until the matrix has shaken
-    # down (Bochs in particular is finicky on the GitHub-runner
-    # Bochs build), but its diff output is captured as an artefact
-    # so a regression is reviewable from the failed run alone.
+    # instruction modelling. BLOCKING (owner decision 16): the QEMU rows A-C
+    # converge because filter_canonical in tools/test/diff-boot-smoke.sh
+    # normalises the config-dependent values (timing, canary source, heap
+    # metrics, the legacy-only long-mode line, torn COM1 lines). The Bochs
+    # row D is advisory inside the script (it never changes the exit code);
+    # its logging is tracked in wiki/reference/Roadmap.md "diff-boot-smoke:
+    # Bochs row D". Pinned by tools/test/test-diff-boot-gate-contract.py and
+    # tools/test/test-diff-boot-smoke-rc.py.
     name: diff-boot-smoke (bringup)
     needs: build-debug
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    continue-on-error: true
     permissions:
       contents: read
     steps:
@@ -934,17 +1241,20 @@ jobs:
           rc=$?
           echo "::endgroup::"
           echo "rc=${rc}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### diff-boot-smoke rc=${rc}"
+            for d in build/x86_64-debug/diff-bringup-*/; do
+              echo "- $(basename "$d"): rc=$(cat "$d/rc" 2>/dev/null || echo missing)"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
           case ${rc} in
-            0) echo "::notice::diff-boot-smoke: matrix converged" ;;
-            1) echo "::warning::diff-boot-smoke: a row failed (rc=1)" ;;
-            2) echo "::warning::diff-boot-smoke: rows diverged (rc=2)" ;;
-            3) echo "::notice::diff-boot-smoke: skipped (env)" ;;
+            0) echo "::notice::diff-boot-smoke: matrix converged"; exit 0 ;;
+            1) echo "::error::diff-boot-smoke: a QEMU row failed (rc=1)" ;;
+            2) echo "::error::diff-boot-smoke: QEMU rows diverged (rc=2)" ;;
+            3) echo "::error::diff-boot-smoke: skipped (rc=3); this job installs every prerequisite, so a skip is a failure" ;;
+            *) echo "::error::diff-boot-smoke: unexpected rc=${rc}" ;;
           esac
-          # Advisory: don't fail the job. continue-on-error catches
-          # the eventual exit too, but this keeps the step status
-          # green so the CI summary doesn't read as red until the
-          # harness has stabilised.
-          exit 0
+          exit 1
       - name: Upload per-row logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -994,6 +1304,262 @@ jobs:
             clang-tidy -p build/x86_64-debug "$f" --quiet 2>&1 || true
           done | head -200
 
+  tool-smokes:
+    # Standalone QEMU/OVMF smokes that are not profile-boot-smoke.sh profiles:
+    #   removable-media-boot-smoke.sh: GRUB standalone EFI on a GPT ESP
+    #     image booted as a virtio disk under OVMF (Removable-Media-Boot.md).
+    #   linux-dyn-smoke.sh: musl PT_INTERP + pthread + dlopen staged on the
+    #     FAT32 root (third_party/musl/README.md).
+    #   bootslot-early-charge-smoke.sh: a pending A/B slot spends a try even
+    #     when the kernel dies right after the storage mount.
+    #   bootslot-grubenv-smoke.sh: the real GRUB spends the tries from grubenv;
+    #     needs the test_w2k_boot_slot_accounting host binary (built below).
+    #   seal-passphrase-smoke.sh: sealed auth store, boot-passphrase path.
+    #   env-powerbtn-smoke.sh: QMP system_powerdown -> ACPI SCI -> S5.
+    #   usb-profiles-smoke.sh: the four USB profile images + OVMF recon boot.
+    #   iommu-smoke.sh: intel-iommu exposed; DMAR/VT-d decode + selftest, and
+    #     timer IRQs still delivered afterwards.
+    #   iommu-bridge-alias-smoke.sh: iommu-smoke.sh under iommu=strict with
+    #     virtio-rng behind a pcie-pci-bridge; the alias domain line, no
+    #     refusal, no DMA fault, MSI-X re-map self-test with tables > 0.
+    #   virtio-console-klog-smoke.sh: klog mirrored to a virtconsole host file,
+    #     plus a virtcon=off negative control.
+    #   sdhci-pci-smoke.sh: sdhci-pci + sd-card bound as sd0; LBA 0 reads the
+    #     stamped magic, plain and under intel-iommu iommu=strict.
+    #   iommu-fault-probe-smoke.sh: iommu-smoke.sh under intel-iommu
+    #     iommu=strict with the out-of-domain AHCI write probe (PASS + fault).
+    #   mmio-restart-smoke.sh: every BAR-owning driver domain restarted with
+    #     mmio-restart-probe=1; the MMIO arena cursor must not move.
+    #   duet-term-live-smoke.sh: ring-3 terminal window, keyboard -> PTY -> shell, Ctrl+C.
+    #   s3-cycle-smoke.sh: one ACPI S3 suspend, QMP system_wakeup, resume, and
+    #     post-resume liveness (SeaBIOS, s3test=smp).
+    #   shutdown-flush-smoke.sh: QMP power button -> KernelHalt flushes the block
+    #     devices, NVMe CC.SHN and AHCI standby before the S5 write.
+    #   s3-veto-smoke.sh: s3test=veto; with xHCI + display present S3 refuses,
+    #     names the vetoing controller and never writes SLP_TYP.
+    #   top-page-syscall-smoke.sh: va_probe=top-page; ring-3 user VA ceiling
+    #     checks, a syscall ending at the ceiling, and the return-RIP gate's
+    #     slow path on the Linux and native stubs (one expected kill).
+    #   sak-smoke.sh: Ctrl+Alt+Del on the PS/2 keyboard raises the kernel's
+    #     secure screen (desktop), a notice (TTY), a gate repaint (gate up).
+    # installer-uefi-boot-smoke.sh needs a kernel built with
+    # DUETOS_INSTALLER_KERNEL_EMBED=ON, so it has its own job below.
+    # Every smoke exits 2 when a prerequisite is missing. This job installs
+    # all of them, so 2 is a failure here like any other non-zero exit.
+    name: tool smoke (${{ matrix.smoke }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: build-debug
+    strategy:
+      fail-fast: false
+      matrix:
+        smoke:
+          - removable-media-boot-smoke.sh
+          - linux-dyn-smoke.sh
+          - bootslot-early-charge-smoke.sh
+          - bootslot-grubenv-smoke.sh
+          - seal-passphrase-smoke.sh
+          - env-powerbtn-smoke.sh
+          - usb-profiles-smoke.sh
+          - iommu-smoke.sh
+          - iommu-bridge-alias-smoke.sh
+          - virtio-console-klog-smoke.sh
+          - sdhci-pci-smoke.sh
+          - iommu-fault-probe-smoke.sh
+          - mmio-restart-smoke.sh
+          - s3-cycle-smoke.sh
+          - duet-term-live-smoke.sh
+          - shutdown-flush-smoke.sh
+          - s3-veto-smoke.sh
+          - top-page-syscall-smoke.sh
+          - sak-smoke.sh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: tool-smokes
+          # Only the boot-slot leg compiles (the host test below, which also
+          # installs ccache); the other legs only boot QEMU.
+          enabled: ${{ matrix.smoke == 'bootslot-grubenv-smoke.sh' }}
+      - name: Download debug build
+        uses: actions/download-artifact@v4
+        with:
+          name: duetos-kernel-debug
+          path: build/x86_64-debug
+      - name: Install runtime tooling
+        run: |
+          for attempt in 1 2 3 4; do
+            if sudo apt-get update; then break; fi
+            sleep $((attempt * 5))
+          done
+          for attempt in 1 2 3 4; do
+            if sudo timeout 600 apt-get install -y qemu-system-x86 ovmf grub-common grub-pc-bin \
+                 grub-efi-amd64-bin xorriso mtools dosfstools parted gdisk musl musl-tools musl-dev; then break; fi
+            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
+            sleep $((attempt * 5))
+          done
+      - name: Enable KVM access
+        run: |
+          if [[ -e /dev/kvm ]]; then
+            sudo chmod 666 /dev/kvm
+            ls -l /dev/kvm
+            echo "kvm_present=yes"
+          else
+            echo "kvm_present=no - /dev/kvm not on this runner; TCG fallback"
+          fi
+      - name: Build the boot-slot host test
+        # bootslot-grubenv-smoke.sh generates its ESP files from the real
+        # generator: the test_w2k_boot_slot_accounting host binary.
+        if: matrix.smoke == 'bootslot-grubenv-smoke.sh'
+        run: |
+          for attempt in 1 2 3 4; do
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 cmake ccache ninja-build; then break; fi
+            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
+            sleep $((attempt * 5))
+          done
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --default-toolchain none --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup show
+          cmake -S tests/host -B build/host-tests -G Ninja \
+            -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
+          cmake --build build/host-tests --target test_w2k_boot_slot_accounting --parallel $(nproc)
+          test -x build/host-tests/test_w2k_boot_slot_accounting
+          echo "DUETOS_BOOTSLOT_HOST_TEST=$PWD/build/host-tests/test_w2k_boot_slot_accounting" >> "$GITHUB_ENV"
+      - name: Run ${{ matrix.smoke }}
+        env:
+          DUETOS_PRESET: x86_64-debug
+          # a SKIP must fail the leg (env-powerbtn-smoke.sh exits 2 on SKIP)
+          DUETOS_SMOKE_STRICT: '1'
+          # Smokes that work in mktemp dirs (seal-passphrase, bootslot-grubenv,
+          # usb-profiles, env-powerbtn, s3-cycle) put them here and keep them,
+          # so the upload step below has their serial logs.
+          TMPDIR: ${{ runner.temp }}/smoke-work
+          DUETOS_KEEP_WORK: '1'
+        run: |
+          mkdir -p "$TMPDIR"
+          case "${{ matrix.smoke }}" in
+            # forces a panic and idles to the run.sh timeout
+            bootslot-early-charge-smoke.sh) export DUETOS_TIMEOUT=300 ;;
+            # QEMU runs to this wall-clock cap by design (exit 124 is the normal end)
+            # Strict per-device domains + fault probe + the extra devices (igb,
+            # virtio-serial, virtio-keyboard) so their domain checks guard CI
+            iommu-smoke.sh) export DUETOS_TIMEOUT=180 IOMMU_STRICT=1 IOMMU_FAULT_PROBE=1 IOMMU_EXTRA_DEVICES=1 ;;
+            iommu-bridge-alias-smoke.sh|iommu-fault-probe-smoke.sh) export DUETOS_TIMEOUT=180 ;;
+            *) export DUETOS_TIMEOUT=600 ;;
+          esac
+          set +e
+          bash "tools/test/${{ matrix.smoke }}"
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::${{ matrix.smoke }} exited $rc (2 = environment skip; this job provisions everything, so a skip is a failure)"
+          fi
+          exit "$rc"
+      - name: Upload smoke logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tool-smoke-logs-${{ strategy.job-index }}
+          if-no-files-found: ignore
+          path: |
+            build/x86_64-debug/smoke-linux-dyn*.log
+            build/x86_64-debug/run-elf-*.log
+            build/x86_64-debug/smoke-removable-media.log
+            build/x86_64-debug/bootslot-early-charge.*.log
+            build/x86_64-debug/iommu-smoke-*.log
+            build/x86_64-debug/smoke-top-page.log
+            build/x86_64-debug/mmio-restart-smoke.log
+            ${{ runner.temp }}/smoke-work/**/*.log
+            ${{ runner.temp }}/smoke-work/**/*.txt
+          retention-days: 7
+
+  installer-uefi-smoke:
+    # installer-uefi-boot-smoke.sh refuses a kernel that does not embed its own
+    # image (DUETOS_INSTALLER_KERNEL_EMBED=ON), which the shared debug artifact
+    # does not, so this job builds that kernel itself. Exit 2 (missing tool or
+    # non-embed build) is a failure here like any other non-zero exit.
+    name: installer UEFI boot smoke
+    runs-on: ubuntu-24.04
+    # Worst case: a cold kernel build plus 900 s (boot 1) + 3000 s (install) +
+    # 900 s (boot 2) under TCG. 120 min lets the smoke report its own verdict
+    # before the job timeout does.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: installer-uefi-smoke
+      - name: Install toolchain and runtime tooling
+        run: |
+          for attempt in 1 2 3 4; do
+            if sudo apt-get update; then break; fi
+            sleep $((attempt * 5))
+          done
+          for attempt in 1 2 3 4; do
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 \
+                grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools dosfstools gdisk \
+                gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 qemu-system-x86 ovmf; then break; fi
+            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
+            sleep $((attempt * 5))
+          done
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
+          sudo ln -sf /usr/bin/lld-link-18 /usr/local/bin/lld-link
+          sudo ln -sf /usr/bin/llvm-dlltool-18 /usr/local/bin/llvm-dlltool
+          sudo ln -sf /usr/bin/llvm-objcopy-18 /usr/local/bin/llvm-objcopy
+          sudo ln -sf /usr/bin/llvm-nm-18 /usr/local/bin/llvm-nm
+          sudo ln -sf /usr/bin/llvm-addr2line-18 /usr/local/bin/llvm-addr2line
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
+      - name: Provision pinned Rust toolchain
+        run: |
+          CHANNEL="$(awk -F'\"' '/^channel = /{print $2}' rust-toolchain.toml)"
+          if [ -z "$CHANNEL" ]; then
+            echo 'could not read channel from rust-toolchain.toml' >&2
+            exit 1
+          fi
+          rustup toolchain install "$CHANNEL" --profile minimal --component rust-src --target x86_64-unknown-none
+      - name: Enable KVM access
+        run: |
+          if [[ -e /dev/kvm ]]; then
+            sudo chmod 666 /dev/kvm
+            echo "kvm_present=yes"
+          else
+            echo "kvm_present=no - /dev/kvm not on this runner; TCG fallback"
+          fi
+      - name: Configure and build the installer-embed kernel
+        run: |
+          cmake --preset x86_64-debug -DDUETOS_INSTALLER_KERNEL_EMBED=ON
+          cmake --build build/x86_64-debug --target duetos-kernel --parallel $(nproc)
+      - name: Prepare smoke work dir
+        run: mkdir -p "${{ runner.temp }}/installer-uefi-work"
+      - name: Run installer-uefi-boot-smoke.sh
+        env:
+          TMPDIR: ${{ runner.temp }}/installer-uefi-work
+          DUETOS_KEEP_WORK: '1'
+          DUETOS_BOOT_TIMEOUT: '900'
+          DUETOS_INSTALL_TIMEOUT: '3000'
+        run: |
+          set +e
+          bash tools/test/installer-uefi-boot-smoke.sh
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::installer-uefi-boot-smoke.sh exited $rc (2 = environment skip; this job provisions everything, so a skip is a failure)"
+          fi
+          exit "$rc"
+      - name: Upload installer smoke logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-uefi-smoke-logs
+          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/installer-uefi-work/**/*.log
+          retention-days: 7
+
   host-tests:
     # Hosted unit tests under tests/host/ — built with the runner's
     # system clang/g++ + glibc, not the kernel freestanding
@@ -1015,6 +1581,9 @@ jobs:
         sanitizer: [asan-ubsan, thread]
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: host-tests-${{ matrix.sanitizer }}
       - name: Install host toolchain
         run: |
           for attempt in 1 2 3 4; do
@@ -1022,7 +1591,7 @@ jobs:
             sleep $((attempt * 5))
           done
           for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 cmake ninja-build; then break; fi
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 cmake ccache ninja-build; then break; fi
             if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
             sleep $((attempt * 5))
           done
@@ -1061,10 +1630,232 @@ jobs:
         run: grep -E '^CMAKE_(C|CXX)_COMPILER:' build/host-tests/CMakeCache.txt
       - name: Build
         run: cmake --build build/host-tests --parallel $(nproc)
+      - name: ccache stats
+        if: always()
+        run: ccache -s || true
       - name: Test
         run: ctest --test-dir build/host-tests --output-on-failure --parallel $(nproc)
 
+  ci-guards:
+    # Python guards that previously ran nowhere.
+    # test-ci-guard-wiring-contract.py pins that this job, the other guard
+    # jobs below and workflow-lint.yml keep running their suites (and that
+    # these jobs gate publishing). The job-level-context lint is not here:
+    # a context error in build.yml stops build.yml from starting, so it
+    # lives in its own workflow-lint.yml.
+    name: ci guards
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install python3-yaml
+        run: |
+          for attempt in 1 2 3 4; do
+            if sudo apt-get update; then break; fi
+            sleep $((attempt * 5))
+          done
+          for attempt in 1 2 3 4; do
+            if sudo timeout 600 apt-get install -y python3 python3-yaml; then break; fi
+            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
+            sleep $((attempt * 5))
+          done
+      - name: CI guard wiring contract
+        run: |
+          python3 tools/test/test-ci-guard-wiring-contract.py
+          python3 tools/test/test-cargo-host-test-failclosed.py
+      - name: Tooling regression suites
+        # Ratchet: 539 split PASS/FAIL verdict writes exist in userland/apps
+        # today (see check-smoke-line-atomicity.py; SmokeOut + SmokeExpect
+        # from smoke_common.h count as split writes). New ones fail the job;
+        # lower --max-verdict as apps move to the single-write OutVerdict
+        # pattern.
+        run: |
+          python3 tools/test/vmm-parser-vectors.py
+          python3 tools/test/test-gpt-image-lfn.py
+          python3 tools/test/check-smoke-line-atomicity.py --self-test
+          python3 tools/test/check-smoke-line-atomicity.py --gate --max-verdict 539
+          python3 tools/test/check-native-syscall-idl.py
+
+  rust-host-tests:
+    # Hosted #[test]s for every crate in tools/dev/cargo-host-test.sh
+    # HOST_TEST_CRATES (rustc --test, or standalone cargo test for crates
+    # with crates.io deps). The script fails closed: a stale list entry or
+    # zero crates run is an error, and --check-list fails when a crate with
+    # #[test]s is not listed.
+    name: rust host tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: rust-host-tests
+          ccache: 'false'  # no CMake in this job
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --default-toolchain none --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin"
+      - name: Provision pinned toolchain
+        run: |
+          CHANNEL="$(awk -F'"' '/^channel = /{print $2}' rust-toolchain.toml)"
+          [ -n "$CHANNEL" ] || { echo '::error::no channel in rust-toolchain.toml'; exit 1; }
+          rustup toolchain install "$CHANNEL" --profile minimal
+      - name: Crate list covers every crate with tests
+        run: tools/dev/cargo-host-test.sh --check-list
+      - name: Hosted Rust unit tests
+        run: tools/dev/cargo-host-test.sh
+
+  msvc-configure:
+    # Configure-only check that tests/host still generates under MSVC (cl,
+    # /W4 /WX). The Linux host-tests jobs use clang-18, so an unguarded
+    # reference to a GNU-only or Rust-parser target (CMP0046 generate error
+    # under MSVC) went unnoticed (fu-cmake-msvc). The script fails on any
+    # configure error, any CMake warning, a non-cl compiler, or fewer than
+    # the floor of registered tests.
+    name: msvc configure (tests/host)
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure tests/host with MSVC
+        shell: pwsh
+        run: tools/build/ci-msvc-configure.ps1
+
+  pkg-host-tests:
+    # duet-pkg (tools/pkg) built standalone with the runner's g++ (the same
+    # compiler the root ExternalProject uses) and its ctest suite. The trust
+    # path tests (verifier, manifest_parse, resolver, search) never skip;
+    # tests that exit 77 (missing python3 or tar) fail the job unless allow-listed.
+    name: duet-pkg host tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: pkg-host-tests
+      - name: Install build dependencies
+        run: |
+          for attempt in 1 2 3 4; do
+            if sudo apt-get update; then break; fi
+            sleep $((attempt * 5))
+          done
+          for attempt in 1 2 3 4; do
+            if sudo timeout 600 apt-get install -y cmake ccache ninja-build g++ pkg-config python3 tar libsodium-dev libcurl4-openssl-dev; then break; fi
+            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
+            sleep $((attempt * 5))
+          done
+      - name: Configure
+        run: cmake -S tools/pkg -B build/duet-pkg -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++
+      - name: Build
+        run: cmake --build build/duet-pkg --parallel "$(nproc)"
+      - name: ccache stats
+        if: always()
+        run: ccache -s || true
+      - name: Test
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Every exit-77 path in tools/pkg tests only checks for python3 or
+          # tar on PATH, and the apt step installs both, so no test may skip
+          # on this runner. A skip outside ALLOWED_SKIPS is an error: the
+          # installer and repo_manager tests cover the signed-manifest trust
+          # path and must not skip forever behind a green job. Add a test
+          # name here only with the reason on the same line.
+          ALLOWED_SKIPS=""
+          if grep -rIl 'DISABLED' --include=CTestTestfile.cmake build/duet-pkg; then
+            echo '::error::a duet-pkg ctest has the DISABLED property'; exit 1
+          fi
+          total=$(ctest --test-dir build/duet-pkg -N | awk '/^Total Tests:/{print $3}')
+          [ "${total:-0}" -ge 9 ] || { echo "::error::duet-pkg registers ${total:-0} tests, expected >= 9"; exit 1; }
+          ctest --test-dir build/duet-pkg --output-on-failure --no-tests=error --parallel "$(nproc)" | tee ctest.log
+          bad=0
+          while IFS= read -r name; do
+            case " ${ALLOWED_SKIPS} " in
+              *" ${name} "*) echo "::warning::duet-pkg test ${name} skipped (allow-listed)" ;;
+              *) echo "::error::duet-pkg test ${name} skipped and is not allow-listed"; bad=1 ;;
+            esac
+          done < <(sed -nE 's/^.*Test +#[0-9]+: ([^ .]+) .*\*\*\*Skipped.*$/\1/p' ctest.log)
+          if grep -q 'Skipped' ctest.log && [ "$bad" = 0 ] && [ -z "${ALLOWED_SKIPS}" ]; then
+            echo '::error::ctest reported a skip that could not be attributed to a test'; exit 1
+          fi
+          [ "$bad" = 0 ]
+
+  build-debug-publish:
+    # The debug image publish-rolling publishes. Identical to build-debug
+    # (same toolchain, cache key, preset) apart from -DDUETOS_BOOT_RUNNERS=OFF:
+    # build-debug keeps the peexec=/elfexec= boot runners on because tool-smokes
+    # (linux-dyn-smoke.sh) needs them, and a published ISO must not honour
+    # them in a VM. Pinned by tools/test/check-pe-compat-disk-row.sh.
+    name: build debug (publish, runners off)
+    # Only the main-push publish consumes it: no extra build on PRs.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          key: x86_64-debug
+      - name: Install toolchain
+        run: |
+          for attempt in 1 2 3 4; do
+            if sudo apt-get update; then break; fi
+            sleep $((attempt * 5))
+          done
+          for attempt in 1 2 3 4; do
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 \
+                grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools \
+                gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
+            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
+            sleep $((attempt * 5))
+          done
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
+          sudo ln -sf /usr/bin/lld-link-18 /usr/local/bin/lld-link
+          sudo ln -sf /usr/bin/llvm-dlltool-18 /usr/local/bin/llvm-dlltool
+          sudo ln -sf /usr/bin/llvm-objcopy-18 /usr/local/bin/llvm-objcopy
+          sudo ln -sf /usr/bin/llvm-nm-18 /usr/local/bin/llvm-nm
+          sudo ln -sf /usr/bin/llvm-addr2line-18 /usr/local/bin/llvm-addr2line
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
+      # cmake/DuetOSRust.cmake exports RUSTUP_TOOLCHAIN for the cargo
+      # invocation, which makes rustup bypass /rust-toolchain.toml - so the
+      # components pinned there (rust-src, required by -Zbuild-std) are not
+      # auto-installed. Provision the pinned toolchain explicitly, reading the
+      # channel out of the toml so this can never drift from the pin.
+      - name: Provision pinned Rust toolchain
+        run: |
+          CHANNEL="$(awk -F'\"' '/^channel = /{print $2}' rust-toolchain.toml)"
+          if [ -z "$CHANNEL" ]; then
+            echo 'could not read channel from rust-toolchain.toml' >&2
+            exit 1
+          fi
+          rustup toolchain install "$CHANNEL" --profile minimal --component rust-src --target x86_64-unknown-none
+
+      - name: Configure
+        run: cmake --preset x86_64-debug -DDUETOS_BOOT_RUNNERS=OFF
+      - name: Build
+        run: cmake --build build/x86_64-debug --parallel $(nproc)
+      - name: ccache stats
+        if: always()
+        run: ccache -s || true
+      - name: Upload kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: duetos-kernel-debug-publish
+          if-no-files-found: error
+          path: |
+            build/x86_64-debug/duetos.iso
+            build/x86_64-debug/kernel/duetos-kernel.elf
+          retention-days: 7
+
   pre-publish-lifetime-snapshot:
+    # Gates (here and on publish-rolling) include build-aarch64, fuzz and
+    # build-flavor-matrix: a rolling channel must not publish a main that a
+    # sibling job already shows red. Pinned by
+    # tools/test/test-publish-rolling-gate-contract.py.
     # Snapshot current asset download counts into the persisted
     # lifetime tally BEFORE the rolling assets get deleted by
     # publish-rolling's overwrite_files: true. Without this step
@@ -1072,7 +1863,7 @@ jobs:
     # would be silently lost when the asset object is replaced.
     name: snapshot lifetime downloads
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [check-format, check-rust, build-debug, build-release, qemu-smoke, host-tests]
+    needs: [check-format, check-rust, build-debug, build-debug-publish, build-release, build-aarch64, build-flavor-matrix, fuzz, qemu-smoke, host-tests, ci-guards, rust-host-tests, msvc-configure, pkg-host-tests, autologin-release-gate]
     uses: ./.github/workflows/lifetime-downloads.yml
     permissions:
       contents: write
@@ -1086,14 +1877,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [check-format, check-rust, build-debug, build-release, qemu-smoke, host-tests, pre-publish-lifetime-snapshot]
+    needs: [check-format, check-rust, build-debug, build-debug-publish, build-release, build-aarch64, build-flavor-matrix, fuzz, qemu-smoke, host-tests, ci-guards, rust-host-tests, msvc-configure, pkg-host-tests, autologin-release-gate, pre-publish-lifetime-snapshot]
     permissions:
       contents: write
     steps:
       - name: Download debug artifact
         uses: actions/download-artifact@v4
         with:
-          name: duetos-kernel-debug
+          name: duetos-kernel-debug-publish
           path: dist/debug-raw
       - name: Download release artifact
         uses: actions/download-artifact@v4
@@ -1118,6 +1909,10 @@ jobs:
           name: DuetOS Debug (rolling, ${{ github.sha }})
           body: |
             Rolling debug channel build from `main` @ ${{ github.sha }}.
+
+            Built with `DUETOS_BOOT_RUNNERS=OFF`: the `peexec=` / `elfexec=`
+            test runners are not compiled in, so this image never spawns a
+            cmdline-named volume image.
           prerelease: true
           make_latest: false
           fail_on_unmatched_files: true

@@ -44,26 +44,6 @@ struct DuetosWifiBeaconBody
     u8 _pad[3];
 };
 
-struct DuetosWifiEapolKey
-{
-    u8 key_descriptor_type;
-    u8 _pad0;
-    u16 key_info;
-    u16 key_length;
-    u16 _pad1;
-    u64 replay_counter;
-    u8 key_nonce[32];
-    u8 key_iv[16];
-    u8 key_rsc[8];
-    u8 key_reserved[8];
-    u8 key_mic[16];
-    u16 key_data_length;
-    u16 _pad2;
-    u32 key_data_offset;
-    u8 ok;
-    u8 _pad3[7];
-};
-
 inline constexpr u32 kDuetosWifiCountryIeMaxTriplets = 16;
 
 struct DuetosWifiCountryIeTriplet
@@ -98,11 +78,6 @@ extern "C"
     /// Decode one IE (Information Element) starting at byte `off`.
     /// Returns false on a truncated tag.
     bool duetos_wifi80211_parse_ie(const u8* buf, usize len, usize off, DuetosWifiIe* out);
-
-    /// Decode an EAPOL-Key descriptor (4-way handshake message).
-    /// Validates the EAPOL header, descriptor-fixed-prefix length,
-    /// and the KeyData length field.
-    bool duetos_wifi80211_parse_eapol_key(const u8* buf, usize len, DuetosWifiEapolKey* out);
 
     /// Decode an 802.11d Country Information Element payload (the
     /// bytes AFTER the 2-byte element-id/length header). Sub-band

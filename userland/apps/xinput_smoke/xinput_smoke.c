@@ -9,7 +9,7 @@
  * codes below prove the syscall round-trip works and reports the
  * true connection state.
  */
-#include <windows.h>
+#include "smoke_common.h"
 
 #define ERROR_SUCCESS_ 0u
 #define ERROR_BAD_ARGUMENTS_ 160u
@@ -24,18 +24,9 @@ extern DWORD XInputGetBatteryInformation(DWORD idx, BYTE type, void* battery);
 extern DWORD XInputGetKeystroke(DWORD idx, DWORD reserved, void* keystroke);
 extern void XInputEnable(BOOL enable);
 
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0, len = 0;
-    while (s[len])
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
-
 void __cdecl mainCRTStartup(void)
 {
-    Out("[xinput_smoke] starting\r\n");
+    SmokeOut("[xinput_smoke] starting\r\n");
     int fail = 0;
 
     /* Slot 0 decides what every call below must answer. With no pad
@@ -50,8 +41,8 @@ void __cdecl mainCRTStartup(void)
     const int ok_state = (connected || r == ERROR_NOT_CONNECTED_);
     if (!ok_state)
         fail = 1;
-    Out("[xinput_smoke] XInputGetState(0)         = ");
-    Out(ok_state ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[xinput_smoke] XInputGetState(0)         = ");
+    SmokeExpect(ok_state, "PASS\r\n", "FAIL\r\n");
 
     /* Vibration is real: XInputSetState drives the motors through
      * SYS_GAMEPAD_RUMBLE (234). A connected pad answers success; an
@@ -61,8 +52,8 @@ void __cdecl mainCRTStartup(void)
     const int ok_vib = (r == (connected ? ERROR_SUCCESS_ : ERROR_NOT_CONNECTED_));
     if (!ok_vib)
         fail = 1;
-    Out("[xinput_smoke] XInputSetState(0)         = ");
-    Out(ok_vib ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[xinput_smoke] XInputSetState(0)         = ");
+    SmokeExpect(ok_vib, "PASS\r\n", "FAIL\r\n");
 
     /* XInputSetState argument + connection contract: NULL vibration is
      * ERROR_BAD_ARGUMENTS; an out-of-range user index (>= 4) or unconnected
@@ -97,24 +88,24 @@ void __cdecl mainCRTStartup(void)
     }
     if (!ok_set_args)
         fail = 1;
-    Out("[xinput_smoke] XInputSetState arg/rumble = ");
-    Out(ok_set_args ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[xinput_smoke] XInputSetState arg/rumble = ");
+    SmokeExpect(ok_set_args, "PASS\r\n", "FAIL\r\n");
 
     BYTE caps[20] = {0};
     r = XInputGetCapabilities(0, 0, caps);
     const int ok_caps = (r == (connected ? ERROR_SUCCESS_ : ERROR_NOT_CONNECTED_));
     if (!ok_caps)
         fail = 1;
-    Out("[xinput_smoke] XInputGetCapabilities(0)  = ");
-    Out(ok_caps ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[xinput_smoke] XInputGetCapabilities(0)  = ");
+    SmokeExpect(ok_caps, "PASS\r\n", "FAIL\r\n");
 
     BYTE battery[2] = {0};
     r = XInputGetBatteryInformation(0, 0, battery);
     const int ok_batt = (r == (connected ? ERROR_SUCCESS_ : ERROR_NOT_CONNECTED_));
     if (!ok_batt)
         fail = 1;
-    Out("[xinput_smoke] XInputGetBatteryInformation = ");
-    Out(ok_batt ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[xinput_smoke] XInputGetBatteryInformation = ");
+    SmokeExpect(ok_batt, "PASS\r\n", "FAIL\r\n");
 
     /* Real keystroke queue: idle connected pad answers ERROR_EMPTY (or
      * ERROR_SUCCESS if a button is already held on real HW); disconnected
@@ -124,8 +115,8 @@ void __cdecl mainCRTStartup(void)
     const int ok_ks0 = connected ? (r == ERROR_EMPTY_ || r == ERROR_SUCCESS_) : (r == ERROR_NOT_CONNECTED_);
     if (!ok_ks0)
         fail = 1;
-    Out("[xinput_smoke] XInputGetKeystroke(0)     = ");
-    Out(ok_ks0 ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[xinput_smoke] XInputGetKeystroke(0)     = ");
+    SmokeExpect(ok_ks0, "PASS\r\n", "FAIL\r\n");
 
     /* XInputEnable(FALSE) mutes Gamepad data while keeping connection status
      * and dwPacketNumber intact; XInputEnable(TRUE) restores live reads. */
@@ -145,16 +136,16 @@ void __cdecl mainCRTStartup(void)
     }
     if (!ok_mute)
         fail = 1;
-    Out("[xinput_smoke] XInputEnable(FALSE) mute  = ");
-    Out(ok_mute ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[xinput_smoke] XInputEnable(FALSE) mute  = ");
+    SmokeExpect(ok_mute, "PASS\r\n", "FAIL\r\n");
 
     XInputEnable(TRUE);
     r = XInputGetState(0, state);
     const int ok_unmute = (r == (connected ? ERROR_SUCCESS_ : ERROR_NOT_CONNECTED_));
     if (!ok_unmute)
         fail = 1;
-    Out("[xinput_smoke] XInputEnable(TRUE)        = ");
-    Out(ok_unmute ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[xinput_smoke] XInputEnable(TRUE)        = ");
+    SmokeExpect(ok_unmute, "PASS\r\n", "FAIL\r\n");
 
     /* Every slot must answer one of the two legal codes. A bad slot
      * index or an unmapped wire struct shows up as neither. */
@@ -170,8 +161,8 @@ void __cdecl mainCRTStartup(void)
     }
     if (bad_slot)
         fail = 1;
-    Out("[xinput_smoke] All 4 slots answer legally = ");
-    Out(bad_slot ? "FAIL\r\n" : "PASS\r\n");
+    SmokeOut("[xinput_smoke] All 4 slots answer legally = ");
+    SmokeExpect(!(bad_slot), "PASS\r\n", "FAIL\r\n");
 
     /* XUSER_INDEX_ANY (0xFF) aggregates across all 4 slots, while out-of-range
      * indices and NULL output pointers fail with ERROR_BAD_ARGUMENTS. */
@@ -181,10 +172,10 @@ void __cdecl mainCRTStartup(void)
     const int ok_ks_null = (XInputGetKeystroke(0, 0, (void*)0) == ERROR_BAD_ARGUMENTS_);
     if (!ok_ks_any || !ok_ks_bad_idx || !ok_ks_null)
         fail = 1;
-    Out("[xinput_smoke] XInputGetKeystroke ANY/arg = ");
-    Out((ok_ks_any && ok_ks_bad_idx && ok_ks_null) ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[xinput_smoke] XInputGetKeystroke ANY/arg = ");
+    SmokeExpect((ok_ks_any && ok_ks_bad_idx && ok_ks_null), "PASS\r\n", "FAIL\r\n");
 
-    Out("[xinput_smoke] done\r\n");
-    Out(fail ? "[ring3-xinput-smoke] FAIL\r\n" : "[ring3-xinput-smoke] PASS\r\n");
-    ExitProcess(fail ? 1u : 0u);
+    SmokeOut("[xinput_smoke] done\r\n");
+    SmokeExpect(!(fail), "", "[pe-smoke-verdict] label=ring3-xinput-smoke condition-failed \r\n");
+    SmokeFinish("ring3-xinput-smoke");
 }

@@ -107,8 +107,30 @@ bool TrapSelfTest(u64 unmapped_va, u64 readonly_va)
 
     g_caught = false;
     g_expect = Expect::kBrk;
-    asm volatile("brk #0xD0E7" ::: "memory");
+    // x0 carries a marker into the trap: AArch64KernelSyncEntry parks the
+    // interrupted x0 in TPIDRRO_EL0, which EL0 can read, so it must be cleared
+    // again before the handler runs (no kernel register value may outlive the
+    // entry stub).
+    constexpr u64 kTpidrroMarker = 0xD0E75EED7EA10001ULL;
+    asm volatile("mov x0, %0\n\t"
+                 "brk #0xD0E7"
+                 :
+                 : "r"(kTpidrroMarker)
+                 : "x0", "memory");
     ok = ok && g_caught;
+    u64 tpidrro = ~0ULL;
+    asm volatile("mrs %0, tpidrro_el0" : "=r"(tpidrro));
+    if (tpidrro == 0)
+    {
+        ConsoleWrite("[trap] tpidrro_el0 clear after EL1 sync PASS (no kernel x0 left in the EL0-readable register)\n");
+    }
+    else
+    {
+        ConsoleWrite("[trap] tpidrro_el0 clear after EL1 sync FAIL: kernel x0 left in the EL0-readable register: ");
+        ConsoleWriteHex(tpidrro);
+        ConsoleWrite("\n");
+        ok = false;
+    }
 
     g_caught = false;
     g_expect = Expect::kDataAbort;

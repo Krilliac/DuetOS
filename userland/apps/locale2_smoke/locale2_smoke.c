@@ -7,54 +7,43 @@
  *   GetCalendarInfoA
  *   GetCurrencyFormatA
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[locale2_smoke] starting\r\n");
+    SmokeOut("[locale2_smoke] starting\r\n");
 
     /* FoldStringW (MAP_FOLDCZONE — strip compat-zone codepoints). */
     {
         WCHAR out[16] = {0};
         int n = FoldStringW(MAP_FOLDCZONE, L"hello", -1, out, 16);
-        Out("[locale2_smoke] FoldStringW          = ");
-        Out(n > 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[locale2_smoke] FoldStringW          = ");
+        SmokeExpect(n > 0, "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetUserGeoID — returns a numeric GeoID. */
     {
         GEOID g = GetUserGeoID(GEOCLASS_NATION);
-        Out("[locale2_smoke] GetUserGeoID         = ");
-        Out(g != 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[locale2_smoke] GetUserGeoID         = ");
+        SmokeExpect(g != 0, "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetCalendarInfoA. */
     {
         char buf[64] = {0};
         int n = GetCalendarInfoA(LOCALE_USER_DEFAULT, CAL_GREGORIAN, CAL_SCALNAME, buf, 64, NULL);
-        Out("[locale2_smoke] GetCalendarInfoA     = ");
-        Out(n > 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[locale2_smoke] GetCalendarInfoA     = ");
+        SmokeExpect(n > 0, "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetCurrencyFormatA. */
     {
         char buf[64] = {0};
         int n = GetCurrencyFormatA(LOCALE_USER_DEFAULT, 0, "1234.56", NULL, buf, 64);
-        Out("[locale2_smoke] GetCurrencyFormatA   = ");
-        Out(n > 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[locale2_smoke] GetCurrencyFormatA   = ");
+        SmokeExpect(n > 0, "PASS\r\n", "FAIL\r\n");
     }
 
-    Out("[locale2_smoke] done\r\n");
-    Out("[ring3-locale2-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[locale2_smoke] done\r\n");
+    SmokeFinish("ring3-locale2-smoke");
 }

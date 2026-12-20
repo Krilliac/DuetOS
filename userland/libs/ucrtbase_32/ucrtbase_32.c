@@ -13,6 +13,7 @@
 #include <stdarg.h>
 
 #include "../common/duet32_syscall.h"
+#include "../common/duet_checked_mul.h"
 #include "../common/duet_math_ieee754.h"
 
 int _fltused = 0;
@@ -470,7 +471,11 @@ __declspec(dllexport) void* malloc(size_t sz)
 
 __declspec(dllexport) void* calloc(size_t n, size_t sz)
 {
-    size_t total = n * sz;
+    /* A product that wraps 32 bits must fail, not return a
+     * short block the caller then writes past. */
+    size_t total = 0;
+    if (!duet_mul_size32_checked(n, sz, &total))
+        return (void*)0;
     if (total == 0)
         total = 1;
     void* p = malloc(total);

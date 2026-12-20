@@ -16,6 +16,7 @@ namespace
 
 constinit dmar::DuetosDmar g_dmar{};
 constinit bool g_initialized = false;
+constinit bool g_table_rejected = false; // table present but the parser refused it
 
 #if !defined(DUETOS_HOST_TEST)
 void SerialWriteHex64(u64 v)
@@ -73,12 +74,14 @@ void DmarInit()
     const void* mapped = acpi::AcpiMapTable(phys, len);
     if (mapped == nullptr || len == 0u)
     {
+        g_table_rejected = true;
         arch::SerialWrite("[dmar] present=no (mapping failed)\n");
         return;
     }
 
     if (!dmar::duetos_dmar_parse(reinterpret_cast<const u8*>(mapped), len, &g_dmar))
     {
+        g_table_rejected = true;
         arch::SerialWrite("[dmar] present=no (parse rejected the table)\n");
         // Zero the struct so accessors return safe defaults.
         dmar::duetos_dmar_zero(&g_dmar);
@@ -127,6 +130,11 @@ void DmarInit()
         arch::SerialWrite("\n");
     }
 #endif
+}
+
+bool DmarTableRejected()
+{
+    return g_table_rejected;
 }
 
 bool DmarPresent()
@@ -360,10 +368,11 @@ void DmarSelfTest()
     buf[7] = static_cast<u8>((table_len >> 24) & 0xFFu);
 
     // Save live state, run parse, restore.
-    const dmar::DuetosDmar saved = g_dmar;
+    static dmar::DuetosDmar saved; // static: ~8 KiB, keep off the kernel stack
+    saved = g_dmar;
     const bool saved_init = g_initialized;
 
-    dmar::DuetosDmar tmp{};
+    static dmar::DuetosDmar tmp; // fully overwritten by the parser
     KASSERT(dmar::duetos_dmar_parse(buf, table_len, &tmp), "drivers/iommu", "synthetic DMAR parse failed");
     KASSERT(tmp.ok == 1, "drivers/iommu", "ok flag not set");
     KASSERT(tmp.host_address_width == 39, "drivers/iommu", "HAW round-trip wrong");
@@ -400,6 +409,7 @@ void DmarResetForHostTest()
 {
     g_dmar = dmar::DuetosDmar{};
     g_initialized = false;
+    g_table_rejected = false;
     g_bridge_secondary_bus = nullptr;
 }
 

@@ -18,32 +18,37 @@
  *   pre-PCIe systems. Both paths funnel through `PciCfgRead*`
  *   so callers never branch.
  *
- *   Class-code dispatch lives here too: GPUs (class 0x03) get
- *   forwarded to the GPU-driver probe chain, NVMe (0x01/0x08)
- *   to nvme.cpp, AHCI (0x01/0x06) to ahci.cpp, etc. The probe
- *   chain is per-class, not per-vendor — first matching
- *   driver wins, then enumeration moves on.
+ *   There is no class-code dispatch here: each driver walks the
+ *   cached table itself (PciDeviceCount + PciDeviceSnapshot) from
+ *   its own Init and claims the class it drives -- NVMe
+ *   (0x01/0x08) in nvme.cpp, AHCI (0x01/0x06) in ahci.cpp, SD hosts
+ *   (0x08/0x05) in sdhci_pci.cpp, GPUs (0x03) in drivers/gpu, etc.
  *
  * WHY THIS FILE IS LARGE
- *   Every probe path lives here (one per class we drive). Each
- *   is short but the count adds up. The shell `pci` command's
- *   pretty-printer also lives here so it can read the same
- *   class-code lookup tables without exporting them.
+ *   Both config-access paths (ECAM and 0xCF8/0xCFC), the MCFG
+ *   ECAM window mapping, the bus walk and the device-table cycle
+ *   lock, capability / extended-capability walks, BAR sizing,
+ *   MSI-X table mapping and routing, and the shell `pci`
+ *   command's pretty-printer (which reads the same class-code
+ *   lookup tables without exporting them).
  */
 
 #include "drivers/pci/pci.h"
 
 #include "acpi/acpi.h"
+#include "arch/arch_cpu.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "debug/probes.h"
 #include "diag/log_names.h"
+#include "drivers/pci/pci_cycle.h"
 #include "log/klog.h"
 #include "mm/paging.h"
 #include "pci_caps_rust.h"
 #include "security/me_psp_guard.h"
+#include "sync/adaptive_mutex.h"
 #include "sync/spinlock.h"
 
 namespace duetos::drivers::pci
@@ -72,7 +77,88 @@ constinit sync::SpinLock g_pci_config_lock{
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassPciConfig};
 
 constinit Device g_devices[kMaxDevices] = {};
+// Published with a release store after each record is fully written, and
+// zeroed first on teardown, so a reader bounded by PciDeviceCount() never
+// indexes a record that is still being filled.
 constinit u64 g_device_count = 0;
+
+// PCI cycle owner. Every device-table writer (PciEnumerate incl. the ECAM
+// mapping pass and the enumeration BAR cache, PciTeardown, PciRescan,
+// PciTryRescan) holds this sleeping mutex, so a Device Manager rescan and a
+// "pci" fault-domain restart never interleave. A spinlock is the wrong tool:
+// enumeration maps MMIO, sizes BARs and logs, far too long with IRQs off.
+// Not recursive: nothing inside a cycle may call a public PCI writer.
+// Task context only; uncontended at boot.
+constinit sync::AdaptiveMutex g_pci_cycle_mutex{};
+// Reader side: odd while a cycle rewrites the table (pci_cycle.h).
+constinit detail::PciTableSeq g_pci_table_seq{};
+// Snapshot attempts before PciDeviceSnapshot reports "cycle in flight".
+constexpr u32 kPciSnapshotTries = 64u;
+// PciDmaAlias logs a full device table once per boot.
+constinit bool g_dma_alias_full_table_logged = false;
+
+struct PciCycleTryOnly
+{
+};
+
+// RAII owner of one PCI cycle: the mutex plus the odd seqcount window.
+class PciCycleGuard
+{
+  public:
+    // Blocking: sleeps while a peer cycle runs. Sleeping is only legal with
+    // IRQs on; a contended acquire with IF=0 is a caller bug and stops loudly
+    // instead of deadlocking.
+    PciCycleGuard() : m_owned(true)
+    {
+        if (!sync::AdaptiveMutexTryLock(g_pci_cycle_mutex))
+        {
+            if (!arch::InterruptsEnabled())
+            {
+                ::duetos::core::Panic("drivers/pci", "PCI cycle contended with IRQs off");
+            }
+            KLOG_DEBUG("drivers/pci", "PCI cycle waiting for a concurrent rescan");
+            sync::AdaptiveMutexLock(g_pci_cycle_mutex);
+        }
+        detail::PciTableWriteBegin(g_pci_table_seq);
+    }
+
+    // Non-blocking: owns the cycle only when no peer holds it.
+    explicit PciCycleGuard(PciCycleTryOnly) : m_owned(sync::AdaptiveMutexTryLock(g_pci_cycle_mutex))
+    {
+        if (m_owned)
+        {
+            detail::PciTableWriteBegin(g_pci_table_seq);
+        }
+    }
+
+    ~PciCycleGuard()
+    {
+        if (m_owned)
+        {
+            detail::PciTableWriteEnd(g_pci_table_seq);
+            sync::AdaptiveMutexUnlock(g_pci_cycle_mutex);
+        }
+    }
+
+    bool Owned() const { return m_owned; }
+
+    PciCycleGuard(const PciCycleGuard&) = delete;
+    PciCycleGuard& operator=(const PciCycleGuard&) = delete;
+
+  private:
+    bool m_owned;
+};
+
+// Returned by PciDevice for an index at/past the live count (a reader that
+// raced a rescan). vendor 0xFFFF = "no device"; class 0 matches no driver.
+constexpr Device MakeAbsentDevice()
+{
+    Device d{};
+    d.vendor_id = 0xFFFFu;
+    d.device_id = 0xFFFFu;
+    return d;
+}
+constinit const Device kAbsentDevice = MakeAbsentDevice();
 
 // MCFG / ECAM state. Populated by PciEnumerate() from every ACPI MCFG
 // entry (multi-segment capable; up to 64 buses / 64 MiB bounded total
@@ -567,7 +653,8 @@ void PciMsixFunctionUnmask(DeviceAddress addr)
     // addressable and truncating it would interrupt a different CPU.
     // GAP: IDs above 0xFF need a remappable-format route through the IOMMU
     // interrupt-remapping table (IommuAllocIntrRemapEntry) — revisit when MSI-X
-    // binds allocate IRTEs.
+    // binds allocate IRTEs; the IRTE source id must then be PciDmaAlias's id
+    // for a function behind a bridge, or SID validation blocks its MSIs.
     const u32 apic_id = ::duetos::arch::LapicCurrentId();
     if (apic_id > 0xFFu)
         return Err{ErrorCode::Unsupported};
@@ -596,6 +683,39 @@ void PciMsixFunctionUnmask(DeviceAddress addr)
     return vector;
 }
 
+namespace
+{
+
+struct MsixTableMap
+{
+    volatile u8* base; // VA of the first table entry
+    u64 phys;          // physical address of the first table entry
+};
+
+// Map (or reuse) the MSI-X table window of `addr`. The table sits at a
+// firmware-fixed BAR offset, so every route of the device (per-queue virtio
+// vectors, config vectors, driver restarts, rescans) shares one arena
+// mapping (mm::MapMmioShared) instead of bump-allocating a fresh VA per
+// call. The BAR is read once; the caller gets both addresses.
+::duetos::core::Result<MsixTableMap> MapMsixTable(DeviceAddress addr, const MsixInfo& info)
+{
+    using ::duetos::core::Err;
+    using ::duetos::core::ErrorCode;
+    const Bar bar = PciReadBar(addr, info.table_bir);
+    if (bar.size == 0 || bar.is_io)
+        return Err{ErrorCode::IoError};
+    const u64 table_bytes = u64(info.table_size) * sizeof(MsixEntry);
+    if (u64(info.table_offset) > bar.size || table_bytes > bar.size - u64(info.table_offset))
+        return Err{ErrorCode::InvalidArgument};
+    const u64 phys = bar.address + info.table_offset;
+    void* virt = mm::MapMmioShared(phys, table_bytes);
+    if (virt == nullptr)
+        return Err{ErrorCode::OutOfMemory};
+    return MsixTableMap{static_cast<volatile u8*>(virt), phys};
+}
+
+} // namespace
+
 ::duetos::core::Result<MsixRoute> PciMsixRouteSimple(DeviceAddress addr, u16 entry_index, u8 lapic_id, u8 vector)
 {
     using ::duetos::core::Err;
@@ -609,30 +729,13 @@ void PciMsixFunctionUnmask(DeviceAddress addr)
     if (entry_index >= out.info.table_size)
         return Err{ErrorCode::InvalidArgument};
 
-    const Bar bar = PciReadBar(addr, out.info.table_bir);
-    if (bar.size == 0 || bar.is_io)
-        return Err{ErrorCode::IoError};
-
-    const u64 table_bytes = u64(out.info.table_size) * sizeof(MsixEntry);
-    if (u64(out.info.table_offset) > bar.size || table_bytes > bar.size - u64(out.info.table_offset))
-        return Err{ErrorCode::InvalidArgument};
-
-    // We only need the table region itself, not the whole BAR. Map
-    // exactly table_size × 16-byte entries from (bar.address +
-    // table_offset). Pad up to a 4 KiB page so MapMmio is happy
-    // (its alignment guard rounds to page granularity anyway).
-    constexpr u64 kPageMask = 0xFFFu;
-    const u64 region_phys = bar.address + out.info.table_offset;
-    u64 region_bytes = table_bytes;
-    const u64 region_phys_aligned = region_phys & ~kPageMask;
-    const u64 leading_pad = region_phys - region_phys_aligned;
-    region_bytes = (region_bytes + leading_pad + kPageMask) & ~kPageMask;
-    void* virt = mm::MapMmio(region_phys_aligned, region_bytes);
-    if (virt == nullptr)
-        return Err{ErrorCode::OutOfMemory};
-    auto* table = reinterpret_cast<volatile u8*>(virt) + leading_pad;
-    out.table_base = table;
-    out.table_phys = region_phys;
+    // Only the table region itself, not the whole BAR, through the shared
+    // arena table: a rebind of the same device reuses the mapping.
+    auto table = MapMsixTable(addr, out.info);
+    if (!table.has_value())
+        return Err{table.error()};
+    out.table_base = table.value().base;
+    out.table_phys = table.value().phys;
     out.table_size = out.info.table_size;
 
     PciMsixSetEntry(out.table_base, out.table_size, entry_index, lapic_id, vector);
@@ -686,6 +789,100 @@ u8 PciFindCapability(DeviceAddress addr, u8 cap_id)
         return static_cast<u8>(out.offset);
     }
     return 0;
+}
+
+DmaAliasBridge PciDescribeDmaAliasBridge(DeviceAddress bridge)
+{
+    // Type-1 Bus Number register: primary [7:0], secondary [15:8],
+    // subordinate [23:16]. Class register: base class [31:24], subclass
+    // [23:16].
+    const u32 buses = PciConfigRead32(bridge, 0x18);
+    const u32 class_reg = PciConfigRead32(bridge, 0x08);
+    const u8 pcie_cap = PciFindCapability(bridge, kDmaAliasPciCapIdPcie);
+    u8 port_type = 0u;
+    if (pcie_cap != 0u)
+    {
+        const u16 caps = PciConfigRead16(bridge, static_cast<u8>(pcie_cap + 2u));
+        port_type = static_cast<u8>((caps >> 4u) & 0xFu);
+    }
+    DmaAliasBridge out{};
+    out.bdf = DmaAliasEncodeBdf(bridge.bus, bridge.device, bridge.function);
+    out.secondary_bus = static_cast<u8>((buses >> 8u) & 0xFFu);
+    out.subordinate_bus = static_cast<u8>((buses >> 16u) & 0xFFu);
+    out.class_code = static_cast<u8>((class_reg >> 24u) & 0xFFu);
+    out.subclass = static_cast<u8>((class_reg >> 16u) & 0xFFu);
+    out.kind = DmaAliasClassifyBridge(pcie_cap != 0u, port_type);
+    return out;
+}
+
+PciDmaAliasResult PciDmaAlias(DeviceAddress addr, DeviceAddress* alias_out)
+{
+    if (alias_out == nullptr)
+    {
+        return PciDmaAliasResult::Untrusted;
+    }
+    // One generation for the whole walk: each PciDeviceSnapshot below is
+    // coherent on its own, but a full rescan completing between two indexes
+    // would mix two enumerations and could drop a second claimant of a bus,
+    // which DmaAliasResolve's uniqueness check relies on seeing.
+    const u64 table_gen = detail::PciTableReadBegin(g_pci_table_seq);
+    if ((table_gen & 1u) != 0u)
+    {
+        return PciDmaAliasResult::Busy;
+    }
+    const u64 device_count = PciDeviceCount();
+    if (device_count >= kMaxDevices)
+    {
+        // CacheDevice dropped every function past the cap: a second claimant
+        // of a bus may be among them, so uniqueness cannot be proven. Under
+        // iommu=strict every DMA attach is then refused; say why, once.
+        if (!__atomic_exchange_n(&g_dma_alias_full_table_logged, true, __ATOMIC_RELAXED))
+        {
+            KLOG_WARN("drivers/pci", "device table full (kMaxDevices functions): requester-id aliases unprovable, "
+                                     "iommu=strict refuses every DMA attach");
+        }
+        return PciDmaAliasResult::Untrusted;
+    }
+    // 128 * 7 B on the stack; called from driver probe (task context).
+    DmaAliasBridge bridges[kMaxDevices] = {};
+    u32 count = 0u;
+    for (u64 i = 0; i < device_count; ++i)
+    {
+        Device d{};
+        if (!PciDeviceSnapshot(i, &d))
+        {
+            // A rescan is rewriting the table: the topology is unknown.
+            return PciDmaAliasResult::Busy;
+        }
+        // Every type-1 function, whatever its class: DmaAliasResolve needs
+        // all claimants of a bus to refuse a duplicate.
+        if ((d.header_type & 0x7Fu) != kDmaAliasHeaderTypeBridge)
+        {
+            continue;
+        }
+        bridges[count++] = PciDescribeDmaAliasBridge(d.addr);
+    }
+    if (!detail::PciTableReadValid(g_pci_table_seq, table_gen))
+    {
+        // A cycle started (or completed) during the walk: the table above is
+        // not one enumeration.
+        return PciDmaAliasResult::Busy;
+    }
+    const u16 own = DmaAliasEncodeBdf(addr.bus, addr.device, addr.function);
+    u16 alias = own;
+    if (DmaAliasResolve(own, bridges, count, &alias) != DmaAliasStatus::Resolved)
+    {
+        return PciDmaAliasResult::Untrusted;
+    }
+    if (alias == own)
+    {
+        return PciDmaAliasResult::OwnId;
+    }
+    *alias_out = DeviceAddress{.bus = static_cast<u8>(alias >> 8u),
+                               .device = static_cast<u8>((alias >> 3u) & 0x1Fu),
+                               .function = static_cast<u8>(alias & 0x7u),
+                               ._pad = 0u};
+    return PciDmaAliasResult::Alias;
 }
 
 u16 PciFindExtCapability(DeviceAddress addr, u16 ext_cap_id)
@@ -795,13 +992,45 @@ bool PciReadResizableBarInfo(DeviceAddress addr, PcieResizableBarInfo* out)
 
 u64 PciDeviceCount()
 {
-    return g_device_count;
+    return __atomic_load_n(&g_device_count, __ATOMIC_ACQUIRE);
 }
 
 const Device& PciDevice(u64 index)
 {
-    KASSERT_WITH_VALUE(index < g_device_count, "drivers/pci", "PciDevice index out of range", index);
+    KASSERT_WITH_VALUE(index < kMaxDevices, "drivers/pci", "PciDevice index beyond the device table", index);
+    if (!detail::PciIndexLive(index, __atomic_load_n(&g_device_count, __ATOMIC_ACQUIRE)))
+    {
+        // A reader that raced a rescan: the record is gone, not a caller bug.
+        return kAbsentDevice;
+    }
     return g_devices[index];
+}
+
+bool PciDeviceSnapshot(u64 index, Device* out)
+{
+    if (out == nullptr || index >= kMaxDevices)
+    {
+        return false;
+    }
+    bool live = false;
+    Device copy{};
+    const bool stable = detail::PciTableSnapshot(
+        g_pci_table_seq, kPciSnapshotTries,
+        [&]
+        {
+            live = detail::PciIndexLive(index, __atomic_load_n(&g_device_count, __ATOMIC_RELAXED));
+            if (live)
+            {
+                copy = g_devices[index];
+            }
+        },
+        [] { ::duetos::arch::CpuRelaxHint(); });
+    if (!stable || !live)
+    {
+        return false;
+    }
+    *out = copy;
+    return true;
 }
 
 const char* PciClassName(u8 class_code)
@@ -988,9 +1217,13 @@ void CacheDevice(DeviceAddress addr, u32 vendor_device, u32 class_reg, u32 heade
         KLOG_ONCE_WARN("drivers/pci", "device table full; further devices ignored");
         return;
     }
-    Device& d = g_devices[g_device_count++];
-    d = detail::DecodeDeviceIdentity(addr, vendor_device, class_reg, header_reg, subsystem_reg,
-                                     subsystem_register_read);
+    // Write the record, then publish the count (release): a reader bounded
+    // by PciDeviceCount() never sees an index whose record is half written.
+    const u64 slot = g_device_count;
+    g_devices[slot] = detail::DecodeDeviceIdentity(addr, vendor_device, class_reg, header_reg, subsystem_reg,
+                                                   subsystem_register_read);
+    __atomic_store_n(&g_device_count, slot + 1u, __ATOMIC_RELEASE);
+    const Device& d = g_devices[slot];
     // Structured per-device log line — gives an analyst a single
     // grep-able record per discovered device. The verbose dump in
     // PciEnumerate stays for the human-readable boot log.
@@ -1233,9 +1466,8 @@ void MapEcamWindows()
     }
 }
 
-} // namespace
-
-void PciEnumerate()
+// The enumeration walk. Caller owns the PCI cycle (PciCycleGuard).
+void EnumerateHoldingCycle()
 {
     KLOG_TRACE_SCOPE("drivers/pci", "PciEnumerate");
     if (g_pci_enumerated)
@@ -1385,25 +1617,65 @@ void PciEnumerate()
     }
 }
 
-void PciTeardown()
+// Drop the device table. Caller owns the PCI cycle (PciCycleGuard).
+void TeardownHoldingCycle()
 {
     if (!g_pci_enumerated)
     {
         return;
     }
+    // Unpublish first: readers bounded by PciDeviceCount() stop indexing
+    // before any row below is zeroed.
+    __atomic_store_n(&g_device_count, static_cast<u64>(0), __ATOMIC_RELEASE);
     // Drop every cached device-table row. The Device struct is
     // POD so a memset-style loop is fine; no destructors run.
     for (u64 i = 0; i < kMaxDevices; ++i)
     {
         g_devices[i] = Device{};
     }
-    g_device_count = 0;
     // The ECAM windows are deliberately kept: the apertures are fixed by
     // firmware, and the bump MMIO arena could not reclaim them anyway, so
     // the next PciEnumerate reuses them instead of re-mapping (see
     // MapEcamWindows).
     g_pci_enumerated = false;
     KLOG_DEBUG("drivers/pci", "teardown — bus enumeration cleared");
+}
+
+} // namespace
+
+void PciEnumerate()
+{
+    PciCycleGuard guard;
+    EnumerateHoldingCycle();
+}
+
+void PciTeardown()
+{
+    PciCycleGuard guard;
+    TeardownHoldingCycle();
+}
+
+void PciRescan()
+{
+    // One ownership across both halves: no other writer interleaves, and a
+    // snapshot reader never sees the empty table between them.
+    PciCycleGuard guard;
+    TeardownHoldingCycle();
+    EnumerateHoldingCycle();
+}
+
+bool PciTryRescan()
+{
+    // UI path: never sleep. A peer cycle in flight (a "pci" fault-domain
+    // restart) is about to leave a fresh table anyway; the caller says BUSY.
+    PciCycleGuard guard(PciCycleTryOnly{});
+    if (!guard.Owned())
+    {
+        return false;
+    }
+    TeardownHoldingCycle();
+    EnumerateHoldingCycle();
+    return true;
 }
 
 void PciRescanSelfTest()
@@ -1414,7 +1686,7 @@ void PciRescanSelfTest()
     // same devices. A regression that re-maps the MCFG apertures shows
     // up as new window bases and >= 16 MiB of arena per cycle; the arena
     // bound tolerates an unrelated small MapMmio on another CPU.
-    constexpr u32 kCycles = 2u;
+    constexpr u32 kCycles = 3u; // Teardown+Enumerate, PciRescan, PciTryRescan
     const u64 devices_before = g_device_count;
     const u32 windows_before = g_ecam_window_count;
     volatile u8* bases_before[kMaxEcamWindows] = {};
@@ -1424,13 +1696,23 @@ void PciRescanSelfTest()
     }
     const u64 arena_before = mm::PagingStatsRead().mmio_arena_used_bytes;
 
-    for (u32 cycle = 0u; cycle < kCycles; ++cycle)
+    u64 fail_mask = 0;
+    PciTeardown();
+    PciEnumerate();
+    PciRescan();
+    // Uncontended at boot: the UI's non-blocking rescan must own the cycle.
+    if (!PciTryRescan())
     {
-        PciTeardown();
-        PciEnumerate();
+        fail_mask |= 16u;
+    }
+    // A snapshot of a live record matches the reference accessor.
+    Device snap{};
+    if (g_device_count != 0u && (!PciDeviceSnapshot(0, &snap) || snap.vendor_id != PciDevice(0).vendor_id ||
+                                 snap.device_id != PciDevice(0).device_id))
+    {
+        fail_mask |= 32u;
     }
 
-    u64 fail_mask = 0;
     if (g_ecam_window_count != windows_before)
     {
         fail_mask |= 1u;
@@ -1454,7 +1736,9 @@ void PciRescanSelfTest()
 
     if (fail_mask != 0u)
     {
-        KLOG_WARN_V("drivers/pci", "rescan selftest FAIL (1=window count 2=window base 4=arena 8=devices)", fail_mask);
+        KLOG_WARN_V("drivers/pci",
+                    "rescan selftest FAIL (1=window count 2=window base 4=arena 8=devices 16=try 32=snapshot)",
+                    fail_mask);
         KLOG_DEBUG_V("drivers/pci", "rescan selftest arena growth (bytes)", arena_growth);
         KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x50430000u /* 'PC' */ | fail_mask);
         arch::SerialWrite("[pci-rescan-selftest] FAIL\n");
@@ -1467,6 +1751,61 @@ void PciRescanSelfTest()
     arch::SerialWrite(" devices=");
     arch::SerialWriteHex(devices_before);
     arch::SerialWrite(")\n");
+}
+
+void PciMsixMapSelfTest()
+{
+    // Only functions a driver already MSI-X-enabled (every enabler routes
+    // through PciMsixRouteSimple first): their table window must already be
+    // recorded, so this map creates no mapping and costs no arena. Unclaimed
+    // and ME/PSP-fenced functions are never mapped here. Pre-fix the route
+    // path called mm::MapMmio per bind, so this first lookup would allocate.
+    constexpr u8 kCapIdMsix = 0x11;
+    constexpr u16 kMsixEnable = 1u << 15;
+    u32 checked = 0;
+    bool ok = true;
+    for (u64 i = 0; i < PciDeviceCount() && ok; ++i)
+    {
+        Device d{};
+        if (!PciDeviceSnapshot(i, &d))
+            continue;
+        const u8 cap = PciFindCapability(d.addr, kCapIdMsix);
+        if (cap == 0)
+            continue;
+        if ((PciConfigRead16(d.addr, static_cast<u8>(cap + 2u)) & kMsixEnable) == 0)
+            continue;
+        MsixInfo info{};
+        if (!PciMsixFind(d.addr, &info))
+            continue;
+        bool leg_ok = false;
+        // A peer MapMmio on another CPU may move the cursor between the two
+        // reads; retry once and fail only if the window really was missing.
+        for (u32 attempt = 0; attempt < 2u && !leg_ok; ++attempt)
+        {
+            const u64 before = mm::PagingStatsRead().mmio_arena_used_bytes;
+            auto m = MapMsixTable(d.addr, info);
+            const u64 after = mm::PagingStatsRead().mmio_arena_used_bytes;
+            leg_ok = m.has_value() && after == before;
+        }
+        if (!leg_ok)
+        {
+            ok = false;
+            KLOG_WARN_V("drivers/pci", "MSI-X table of a routed function was not reusable; bus", d.addr.bus);
+        }
+        ++checked;
+    }
+    if (ok)
+    {
+        // One physical line: a klog line from another context landed inside
+        // the PASS line once and broke the smoke grep (run l18-c3-green3).
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[pci-msix-map-selftest] PASS (tables=");
+        arch::SerialWriteHex(checked);
+        arch::SerialWrite(")\n");
+        return;
+    }
+    arch::SerialWrite("[pci-msix-map-selftest] FAIL (routed MSI-X table re-map consumed arena)\n");
+    KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x4D58u /* 'MX' */);
 }
 
 } // namespace duetos::drivers::pci

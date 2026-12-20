@@ -18,6 +18,8 @@
 #include "debug/hot_patch.h"
 
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/smp.h"
+#include "debug/breakpoints.h"
 #include "log/klog.h"
 #include "mm/paging.h"
 #include "util/symbols.h"
@@ -218,7 +220,10 @@ bool CallerNotInTarget(u64 target_va)
 
 // Flip the target page writable, splat the 5 bytes, mfence,
 // flip back. Mirrors `debug::breakpoints::PokeByte` exactly —
-// the single-CPU contract is the same.
+// the single-CPU contract is the same: HotPatchInstall / HotPatchRevert
+// refuse (SmpUnsupported) once SMP has been brought up (HotPatchRefusedForSmp).
+// GAP: no live patching on SMP; revisit with an IPI rendezvous (park
+// peers, patch, invlpg + serialise on every CPU).
 void PokeFiveBytes(u64 va, const u8 bytes[5])
 {
     const u64 page = va & ~0xFFFULL;
@@ -236,6 +241,16 @@ void PokeFiveBytes(u64 va, const u8 bytes[5])
     const u64 restore_flags =
         (saved & duetos::mm::kPagePresent) ? (saved & ~duetos::mm::kPageWritable) : duetos::mm::kPagePresent;
     duetos::mm::SetPteFlags4K(page, restore_flags);
+}
+
+// Live text patching is a single-CPU facility (PokeFiveBytes flushes only
+// the local TLB). Refused while a peer CPU is online, and latched for the
+// rest of the boot once any AP has started: the breakpoint retire hook runs
+// before every AP INIT IPI and sets the shared latch, so an S3 park or a
+// CPU-offline dip back to one online CPU does not reopen the window.
+bool HotPatchRefusedForSmp()
+{
+    return arch::SmpCpusOnline() > 1 || BpSoftwareRetiredForSmp();
 }
 
 void BuildJmpRel32(i32 rel32, u8 out[5])
@@ -308,6 +323,8 @@ const char* HotPatchStatusName(HotPatchStatus s)
         return "UnknownSymbol";
     case HotPatchStatus::InvalidHandle:
         return "InvalidHandle";
+    case HotPatchStatus::SmpUnsupported:
+        return "SmpUnsupported";
     }
     return "??";
 }
@@ -321,6 +338,8 @@ HotPatchStatus HotPatchInstall(u64 target_va, u64 replacement_va, HotPatchHandle
         return HotPatchStatus::BadTarget;
     if (!AddressInKernelText(replacement_va))
         return HotPatchStatus::BadReplacement;
+    if (HotPatchRefusedForSmp())
+        return HotPatchStatus::SmpUnsupported;
 
     // Range check the rel32 displacement before touching anything.
     // After the JMP, RIP advances 5 bytes past target_va, so the
@@ -395,6 +414,8 @@ HotPatchStatus HotPatchRevert(HotPatchHandle h)
     HotPatchRecord* rec = FindRecordById(h.id);
     if (rec == nullptr)
         return HotPatchStatus::InvalidHandle;
+    if (HotPatchRefusedForSmp())
+        return HotPatchStatus::SmpUnsupported;
 
     if (!CallerNotInTarget(rec->target_va))
         return HotPatchStatus::SelfReferential;

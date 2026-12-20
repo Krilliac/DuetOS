@@ -37,6 +37,7 @@ using PhysAddr = u64;
 [[maybe_unused]] constexpr u64 kPageSize = 4096;
 struct DmaDevice;
 void* MapMmio(PhysAddr, u64);
+void* MapMmioShared(PhysAddr, u64);
 PhysAddr VirtToPhys(const void* virt)
 {
     return reinterpret_cast<PhysAddr>(virt);
@@ -91,6 +92,10 @@ void ModelTick()
 namespace duetos::mm
 {
 void* MapMmio(PhysAddr, u64)
+{
+    return g_mmio;
+}
+void* MapMmioShared(PhysAddr, u64)
 {
     return g_mmio;
 }
@@ -191,6 +196,10 @@ struct Queue
     u32 cq_head;
     u32 expected_phase;
     u32 id;
+    // Mirror of the production DP-11 orphan fields (written by QueueInit and
+    // FreeControllerDmaResources, whose bodies this test compiles verbatim).
+    bool orphan;
+    u16 orphan_cid;
 };
 
 struct NvmeNsCookie

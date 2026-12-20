@@ -102,8 +102,9 @@ struct AccountMembership
 ///   sandbox    — empty mask (explicit deny role)
 ///
 /// Idempotent — re-seeding wipes any runtime-added roles. Also seeds
-/// default memberships: `admin` → root; `guest` → sandbox; built-in
-/// `user` (if present) → developer.
+/// default memberships: `admin` → root; `guest` → sandbox. Memberships
+/// follow accounts: RbacAddMembership refuses names that are not current
+/// accounts, and AuthAddUser / AuthDeleteUser drop every row for the name.
 ///
 /// Caller: kernel/core/boot_bringup.cpp, after AuthInit() so the default
 /// memberships have account rows to bind to.
@@ -124,15 +125,68 @@ RoleId RbacRegisterRole(const char* name, const RolePolicy& policy);
 /// Alias for RbacRegisterRole.
 RoleId RbacAddRole(const char* name, const RolePolicy& policy);
 
-/// Add a user to a role. Returns false if the user or role doesn't
-/// exist, or if the membership table is full.
+/// Add a user to a role. Returns false if the user has no account, the
+/// role doesn't exist, the membership table is full, or the account changed
+/// while the grant was made: the account's identity
+/// (duetos::core::AuthAccountIdentity) is read before the add and again after
+/// it, and a grant that a `userdel` + `useradd` of the name raced onto a new
+/// account is undone. Until that second read the bit is pending: invisible to
+/// elevation, membership queries and every save, so the undo never needs a
+/// save. Returns true with the grant live for this boot only (nothing saved)
+/// while duetos::core::AuthAccountTableBlocked().
 bool RbacAddMembership(const char* username, RoleId role);
 
-/// Remove a user from a role. Returns false if the user is not a
-/// member. Idempotent on a clean state — removing the last role
-/// leaves the user with an empty role_mask; the broker will deny
-/// every elevation request.
-bool RbacRemoveMembership(const char* username, RoleId role);
+/// Outcome of RbacRemoveAllMemberships.
+enum class RbacPurgeResult : u8
+{
+    NoRows,        ///< nothing to remove and no earlier purge outstanding
+    Purged,        ///< rows removed (if any) and the store holds the result
+    PersistFailed, ///< live table is clean but the store could not be rewritten
+};
+
+/// Drop every role membership held by `username` (AuthAddUser and
+/// AuthDeleteUser call this outside g_auth_lock). Persists when a row was
+/// removed and RBAC is initialised. When a persist fails the name is marked
+/// "purge pending": the next call for it (and any later successful save)
+/// retries, and AuthAddUser refuses to create the account until the store is
+/// clean, so the old row cannot be inherited after a reboot. While the durable
+/// RBAC.DUE store is attached but blocked this boot, every call returns
+/// PersistFailed even with no live row: the store's rows were never loaded, so
+/// no name can be shown clean, and AuthAddUser refuses every new account.
+/// While duetos::core::AuthAccountTableBlocked() no save is made, so a purge
+/// that removed a row (or retried a pending one) returns PersistFailed and
+/// marks the name: the store still holds the durable account's rows, and the
+/// mark makes the first create of the name after the auth store is replaced
+/// rewrite RBAC.DUE first.
+RbacPurgeResult RbacRemoveAllMemberships(const char* username);
+
+/// Drop every membership whose username has no account (AuthAccountExists)
+/// and persist the result. Returns the number of names dropped. Call after
+/// the account table is final: RbacInit (AuthInit runs first) and after the
+/// durable RBAC store is restored, only when the durable auth store was
+/// restored too, otherwise auth's seeded defaults would delete real rows.
+u32 RbacPruneOrphanMemberships();
+
+/// True while `username` has a membership change that is live but not yet in
+/// the store (a purge or a role removal whose save failed). The next purge for
+/// the name retries the save; a successful save clears every mark set before
+/// it exported the live table (a mark set while it ran is kept).
+bool RbacPurgePending(const char* username);
+
+/// Outcome of RbacRemoveMembership.
+enum class RbacRemoveResult : u8
+{
+    NotMember,     ///< the account did not hold the role: nothing changed
+    Removed,       ///< role cleared; the store holds the result (or RBAC is not initialised yet)
+    PersistFailed, ///< role cleared in the live table, but the store still holds it (purge pending)
+};
+
+/// Remove a user from a role. Idempotent on a clean state — removing the
+/// last role leaves the user with an empty role_mask; the broker will deny
+/// every elevation request. The live table changes even when the save fails
+/// (PersistFailed): the role is gone for this boot and the name is marked
+/// purge pending, because the store would restore the role at the next boot.
+RbacRemoveResult RbacRemoveMembership(const char* username, RoleId role);
 
 /// True iff the named account belongs to the role.
 bool RbacIsMember(const char* username, RoleId role);
@@ -164,6 +218,12 @@ bool RbacRoleAt(u32 idx, Role* out);
 /// expected role/grace pair for representative cap requests on
 /// known accounts. Panics on mismatch (cap policy is load-bearing).
 void RbacSelfTest();
+
+/// Self-test only: clear `role` from `username`'s mask under g_rbac_lock WITHOUT
+/// persisting and WITHOUT revoking leases or grace rows. Lets a boot self-test
+/// model "the role is gone but no revoke has run yet" (the window the broker's
+/// role gate must close on its own). Returns true when a bit was cleared.
+bool RbacSelfTestDropRoleNoRevoke(const char* username, RoleId role);
 
 // ---------------------------------------------------------------------
 // Persistence bridge — see wiki/security/Persistence.md.
@@ -234,10 +294,16 @@ struct RbacPersistenceBackend
 void RbacSetPersistenceBackend(const RbacPersistenceBackend* backend);
 
 /// Seal and write the live role + membership tables to the active store.
-/// Returns true on success.
+/// Returns true on success. Refuses (false, nothing written) while
+/// duetos::core::AuthAccountTableBlocked(): the account table is then RAM-only
+/// seeded defaults, and a row written for a seeded name would apply to the
+/// durable account of that name at the next good boot. Every RBAC change in
+/// that state is RAM-only until an admin replaces the auth store.
 bool RbacSavePersisted();
 
-/// Explicit sync alias for `RbacSavePersisted()`.
+/// RbacSavePersisted that, on success, also retires the purge-pending marks
+/// the write covers (RbacPurgePending). AuthReplaceUnreadableStore calls it to
+/// write the changes held in RAM while the auth table was blocked.
 bool RbacSyncPersisted();
 
 /// Read, authenticate, and atomically import the persisted sealed RBAC
@@ -296,6 +362,17 @@ void RbacSealedResetForTest();
 void RbacResetBootKeyForTest();
 /// Host tests only: true iff the per-boot RAM-only seal key is currently live.
 bool RbacBootKeyReadyForTest();
+/// Host tests only: add a membership row WITHOUT the account-exists check,
+/// the way an older sealed store or a purge lost to a crash leaves one.
+bool RbacInjectStaleMembershipForTest(const char* username, RoleId role);
+/// Host tests only: run `hook` (nullptr = none) inside every tracked save, after
+/// the store write and before its pending purge marks are retired, so a test
+/// can land a concurrent failed purge in that window.
+void RbacSetAfterTrackedSaveHookForTest(void (*hook)());
+/// Host tests only: run `hook` (nullptr = none) inside every RbacAddMembership,
+/// outside g_rbac_lock: stage 0 right after the account identity is captured,
+/// stage 1 right after the (still pending) add, before the identity re-check.
+void RbacSetGrantRaceHookForTest(void (*hook)(u32 stage));
 #endif
 
 /// Clear the built-in persisted sealed store (test helper for simulating a

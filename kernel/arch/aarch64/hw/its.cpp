@@ -6,6 +6,7 @@
 #include "arch/aarch64/hw/hw.h"
 #include "arch/aarch64/hw/percpu.h"
 #include "arch/aarch64/hw/spinlock.h"
+#include "arch/arch_serial.h"
 #include "mm/frame_allocator.h"
 
 /*
@@ -416,29 +417,32 @@ bool ItsInit(const PlatformInfo& info)
     {
         return false;
     }
-    ConsoleWrite("[its] GICv3 ITS up: device table ");
-    ConsoleWriteDec(g_its.device_table_entries);
-    ConsoleWrite(" x ");
-    ConsoleWriteDec(inf.device_entry_bytes);
-    ConsoleWrite(" B (DeviceID bits ");
-    ConsoleWriteDec(inf.devbits);
-    ConsoleWrite("), collection table ");
-    ConsoleWriteDec(kPageSize / inf.collection_entry_bytes);
-    ConsoleWrite(" x ");
-    ConsoleWriteDec(inf.collection_entry_bytes);
-    ConsoleWrite(" B, ITT ");
-    ConsoleWriteDec(1u << g_its.itt_event_bits);
-    ConsoleWrite(" x ");
-    ConsoleWriteDec(inf.itt_entry_bytes);
-    ConsoleWrite(" B per device, command queue ");
-    ConsoleWriteDec(kCmdQueueEntries);
-    ConsoleWrite("; LPIs 8192-16383 on ");
-    ConsoleWriteDec(inf.lpi_cpus);
-    ConsoleWrite(" redistributor(s) (8 KiB config table, 64 KiB-aligned pending tables); MAPC+SYNC collections 0-");
-    ConsoleWriteDec(ncpu - 1u);
-    ConsoleWrite(inf.pta ? " -> CPUs by RD_base address, " : " -> CPUs by processor number, ");
-    ConsoleWriteDec(inf.commands);
-    ConsoleWrite(" commands consumed\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite("[its] GICv3 ITS up: device table ");
+        ConsoleWriteDec(g_its.device_table_entries);
+        ConsoleWrite(" x ");
+        ConsoleWriteDec(inf.device_entry_bytes);
+        ConsoleWrite(" B (DeviceID bits ");
+        ConsoleWriteDec(inf.devbits);
+        ConsoleWrite("), collection table ");
+        ConsoleWriteDec(kPageSize / inf.collection_entry_bytes);
+        ConsoleWrite(" x ");
+        ConsoleWriteDec(inf.collection_entry_bytes);
+        ConsoleWrite(" B, ITT ");
+        ConsoleWriteDec(1u << g_its.itt_event_bits);
+        ConsoleWrite(" x ");
+        ConsoleWriteDec(inf.itt_entry_bytes);
+        ConsoleWrite(" B per device, command queue ");
+        ConsoleWriteDec(kCmdQueueEntries);
+        ConsoleWrite("; LPIs 8192-16383 on ");
+        ConsoleWriteDec(inf.lpi_cpus);
+        ConsoleWrite(" redistributor(s) (8 KiB config table, 64 KiB-aligned pending tables); MAPC+SYNC collections 0-");
+        ConsoleWriteDec(ncpu - 1u);
+        ConsoleWrite(inf.pta ? " -> CPUs by RD_base address, " : " -> CPUs by processor number, ");
+        ConsoleWriteDec(inf.commands);
+        ConsoleWrite(" commands consumed\n");
+    }
     return true;
 }
 

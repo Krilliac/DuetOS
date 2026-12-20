@@ -6,7 +6,7 @@
  * yet, no whitespace in the buffer) or completes an absolute
  * path argument (when the line is "<known-path-cmd> <partial>").
  *
- * The completer reads the live edit buffer (g_input + g_len) +
+ * The completer reads a snapshot of the live edit buffer (g_input + g_len) +
  * the canonical command list (kCommandSet) + the ramfs / tmpfs
  * directory listings. On a single match it extends the line via
  * ExtendLine; on multiple matches it prints the candidate list,
@@ -24,6 +24,7 @@
 
 #include "shell/shell.h"
 
+#include "crypto/wipe.h"
 #include "drivers/video/console.h"
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"
@@ -42,28 +43,58 @@ using duetos::drivers::video::ConsoleWrite;
 using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
 
+// The completer works on a private copy of the live line taken under
+// g_input_lock at Tab time (`line`, `len`): matching walks the VFS and
+// writes the console, neither of which may run under a spinlock, and
+// another task (the COM1 pump) can edit the live line meanwhile.
+//
 // Extend the edit buffer with the tail of `text` starting at
 // offset `from`, optionally followed by a single `trailer`
 // character. Echoes each byte to the console. Caps at kInputMax
 // silently. Used by both command-name and path completion.
-void ExtendLine(const char* text, u32 from, char trailer)
+// `expected_len` is the line length the completion was computed for:
+// if the live line changed length since the snapshot, the completion
+// no longer fits it and nothing is appended.
+void ExtendLine(const char* text, u32 from, char trailer, u32 expected_len)
 {
-    u32 i = g_len;
-    while (text[from] != '\0' && i + 1 < kInputMax)
+    u32 text_len = 0;
+    while (text[text_len] != '\0')
     {
-        g_input[i] = text[from];
-        ConsoleWriteChar(text[from]);
-        ++i;
-        ++from;
+        ++text_len;
     }
-    if (trailer != '\0' && i + 1 < kInputMax)
+    if (from > text_len)
     {
-        g_input[i] = trailer;
-        ConsoleWriteChar(trailer);
-        ++i;
+        return;
     }
-    g_len = i;
-    g_input[g_len] = '\0';
+    char added[kInputMax];
+    u32 added_len = 0;
+    {
+        duetos::sync::SpinLockGuard input_guard(g_input_lock);
+        u32 i = g_len;
+        if (i != expected_len || i >= kInputMax)
+        {
+            return;
+        }
+        while (text[from] != '\0' && i + 1 < kInputMax)
+        {
+            g_input[i] = text[from];
+            added[added_len++] = text[from];
+            ++i;
+            ++from;
+        }
+        if (trailer != '\0' && i + 1 < kInputMax)
+        {
+            g_input[i] = trailer;
+            added[added_len++] = trailer;
+            ++i;
+        }
+        g_input[i] = '\0';
+        g_len = i;
+    }
+    for (u32 k = 0; k < added_len; ++k)
+    {
+        ConsoleWriteChar(added[k]);
+    }
 }
 
 // True iff `name` starts with the first `plen` bytes of `prefix`
@@ -80,7 +111,7 @@ bool NamePrefixMatch(const char* name, const char* prefix, u32 plen)
     return true;
 }
 
-void CompleteCommandName()
+void CompleteCommandName(const char* line, u32 len)
 {
     const u32 kCmdCount = kCommandCount;
 
@@ -88,9 +119,9 @@ void CompleteCommandName()
     u32 match_count = 0;
     for (u32 i = 0; i < kCmdCount; ++i)
     {
-        if (StrStartsWith(kCommandSet[i], g_input))
+        if (StrStartsWith(kCommandSet[i].name, line))
         {
-            match = kCommandSet[i];
+            match = kCommandSet[i].name;
             ++match_count;
         }
     }
@@ -100,16 +131,16 @@ void CompleteCommandName()
     }
     if (match_count == 1)
     {
-        ExtendLine(match, g_len, ' ');
+        ExtendLine(match, len, ' ', len);
         return;
     }
     ConsoleWriteChar('\n');
     for (u32 i = 0; i < kCmdCount; ++i)
     {
-        if (StrStartsWith(kCommandSet[i], g_input))
+        if (StrStartsWith(kCommandSet[i].name, line))
         {
             ConsoleWrite("  ");
-            ConsoleWriteln(kCommandSet[i]);
+            ConsoleWriteln(kCommandSet[i].name);
         }
     }
     Prompt();
@@ -140,21 +171,26 @@ struct CompleteCollector
 };
 
 // Complete an absolute path in the tail of the edit buffer. The
-// `partial_start` argument is the index into g_input where the
-// path begins (first char AFTER the separating whitespace).
+// `partial_start` argument is the index into `line` (the Tab-time
+// snapshot, `len` bytes) where the path begins (first char AFTER the
+// separating whitespace).
 // Leading character MUST be '/' for v0 — relative-path support
 // lands with a CWD concept.
-void CompletePath(u32 partial_start)
+void CompletePath(const char* line, u32 len, u32 partial_start)
 {
-    const u32 partial_len = g_len - partial_start;
-    if (partial_len == 0 || g_input[partial_start] != '/')
+    if (partial_start >= len)
+    {
+        return;
+    }
+    const u32 partial_len = len - partial_start;
+    if (line[partial_start] != '/')
     {
         return;
     }
     u32 last_slash = 0;
     for (u32 i = 0; i < partial_len; ++i)
     {
-        if (g_input[partial_start + i] == '/')
+        if (line[partial_start + i] == '/')
         {
             last_slash = i;
         }
@@ -170,12 +206,12 @@ void CompletePath(u32 partial_start)
         u32 j = 0;
         for (; j < last_slash && j + 1 < sizeof(parent_buf); ++j)
         {
-            parent_buf[j] = g_input[partial_start + j];
+            parent_buf[j] = line[partial_start + j];
         }
         parent_buf[j] = '\0';
     }
 
-    const char* leaf = &g_input[partial_start + last_slash + 1];
+    const char* leaf = &line[partial_start + last_slash + 1];
     const u32 leaf_len = partial_len - last_slash - 1;
 
     // Don't value-init the whole struct — `col{}` on a 400-
@@ -244,7 +280,7 @@ void CompletePath(u32 partial_start)
     if (col.count == 1)
     {
         const char trailer = col.items[0].is_dir ? '/' : ' ';
-        ExtendLine(col.items[0].name, leaf_len, trailer);
+        ExtendLine(col.items[0].name, leaf_len, trailer, len);
         return;
     }
     ConsoleWriteChar('\n');
@@ -269,21 +305,39 @@ void CompletePath(u32 partial_start)
 
 void ShellTabComplete()
 {
-    if (g_len == 0)
+    // Remote mark (L07) for the whole completion, opened outside g_input_lock
+    // (ShellRemoteEditBegin takes the auth ledger lock).
+    ShellRemoteEditScope remote_edit;
+    // Private NUL-terminated copy of the live line; see ExtendLine.
+    char line[kInputMax];
+    duetos::crypto::ScopeWipe line_wipe(line, sizeof(line)); // the line may carry a secret argument
+    u32 len = 0;
+    {
+        duetos::sync::SpinLockGuard input_guard(g_input_lock);
+        len = (g_len < kInputMax) ? g_len : kInputMax - 1u;
+        for (u32 i = 0; i < len; ++i)
+        {
+            line[i] = g_input[i];
+        }
+    }
+    line[len] = '\0';
+    if (len == 0)
     {
         return;
     }
-    g_input[g_len] = '\0';
 
+    // GAP: completion splits on whitespace only; inside an open quote it
+    // completes the text after the last blank, not the quoted argument -
+    // revisit when completion adopts the ShellTokenize rules.
     // Split the buffer at the FIRST whitespace. If there isn't
     // one, this is command-name completion. Otherwise the first
     // token is a command name and we complete the last token as
     // a path — but only for commands that take a path.
     u32 first_ws = 0;
     bool has_ws = false;
-    for (u32 i = 0; i < g_len; ++i)
+    for (u32 i = 0; i < len; ++i)
     {
-        if (g_input[i] == ' ' || g_input[i] == '\t')
+        if (line[i] == ' ' || line[i] == '\t')
         {
             first_ws = i;
             has_ws = true;
@@ -292,41 +346,40 @@ void ShellTabComplete()
     }
     if (!has_ws)
     {
-        CompleteCommandName();
+        CompleteCommandName(line, len);
         return;
     }
 
     // Find the LAST whitespace so we know where the last token
     // begins. That's the token we're completing.
     u32 last_ws = first_ws;
-    for (u32 i = first_ws + 1; i < g_len; ++i)
+    for (u32 i = first_ws + 1; i < len; ++i)
     {
-        if (g_input[i] == ' ' || g_input[i] == '\t')
+        if (line[i] == ' ' || line[i] == '\t')
         {
             last_ws = i;
         }
     }
 
     // Temporarily terminate the first token so StrEq can read it.
-    const char saved = g_input[first_ws];
-    g_input[first_ws] = '\0';
+    const char saved = line[first_ws];
+    line[first_ws] = '\0';
     const bool path_cmd =
-        StrEq(g_input, "ls") || StrEq(g_input, "cat") || StrEq(g_input, "touch") || StrEq(g_input, "rm") ||
-        StrEq(g_input, "cp") || StrEq(g_input, "mv") || StrEq(g_input, "wc") || StrEq(g_input, "head") ||
-        StrEq(g_input, "tail") || StrEq(g_input, "source") || StrEq(g_input, ".") || StrEq(g_input, "grep") ||
-        StrEq(g_input, "sort") || StrEq(g_input, "uniq") || StrEq(g_input, "readelf") || StrEq(g_input, "hexdump") ||
-        StrEq(g_input, "stat") || StrEq(g_input, "tac") || StrEq(g_input, "nl") || StrEq(g_input, "rev") ||
-        StrEq(g_input, "checksum") || StrEq(g_input, "basename") || StrEq(g_input, "dirname") || StrEq(g_input, "du") ||
-        StrEq(g_input, "mkdir") || StrEq(g_input, "rmdir") || StrEq(g_input, "truncate") ||
-        StrEq(g_input, "realpath") || StrEq(g_input, "exec") || StrEq(g_input, "linuxexec") ||
-        StrEq(g_input, "peexec") || StrEq(g_input, "unzip") || StrEq(g_input, "sha256sum") ||
-        StrEq(g_input, "shasum") || StrEq(g_input, "base64") || StrEq(g_input, "xxd") || StrEq(g_input, "crc32") ||
-        StrEq(g_input, "cmp") || StrEq(g_input, "tee") || StrEq(g_input, "script");
-    g_input[first_ws] = saved;
+        StrEq(line, "ls") || StrEq(line, "cat") || StrEq(line, "touch") || StrEq(line, "rm") || StrEq(line, "cp") ||
+        StrEq(line, "mv") || StrEq(line, "wc") || StrEq(line, "head") || StrEq(line, "tail") || StrEq(line, "source") ||
+        StrEq(line, ".") || StrEq(line, "grep") || StrEq(line, "sort") || StrEq(line, "uniq") ||
+        StrEq(line, "readelf") || StrEq(line, "hexdump") || StrEq(line, "stat") || StrEq(line, "tac") ||
+        StrEq(line, "nl") || StrEq(line, "rev") || StrEq(line, "checksum") || StrEq(line, "basename") ||
+        StrEq(line, "dirname") || StrEq(line, "du") || StrEq(line, "mkdir") || StrEq(line, "rmdir") ||
+        StrEq(line, "truncate") || StrEq(line, "realpath") || StrEq(line, "exec") || StrEq(line, "linuxexec") ||
+        StrEq(line, "peexec") || StrEq(line, "unzip") || StrEq(line, "sha256sum") || StrEq(line, "shasum") ||
+        StrEq(line, "base64") || StrEq(line, "xxd") || StrEq(line, "crc32") || StrEq(line, "cmp") ||
+        StrEq(line, "tee") || StrEq(line, "script");
+    line[first_ws] = saved;
 
     if (path_cmd)
     {
-        CompletePath(last_ws + 1);
+        CompletePath(line, len, last_ws + 1);
     }
 }
 

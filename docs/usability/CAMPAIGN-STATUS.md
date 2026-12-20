@@ -1,87 +1,86 @@
 # DuetOS Usability Campaign — Status & Resume Point
 
-**As of 2026-06-07.** Branch: `claude/usability-campaign`. Spec + plan:
-`docs/superpowers/specs/2026-06-07-duetos-usability-campaign-design.md`,
-`docs/superpowers/plans/2026-06-07-duetos-usability-campaign.md`.
+**Campaign ran 2026-06-07 → 2026-06-08. Status last reviewed 2026-12-19
+against `main`.** The campaign's work is on `main`; there is no campaign branch
+to resume from. The campaign spec and plan were deleted from `main` on
+2026-06-11 once the work had landed (commit `5fb552e32`); they are still in git
+history. The durable record is:
 
-## Done (committed)
+- `docs/usability/rubric.md` — grading bar (peer-OS bar + Win32 fidelity).
+- `docs/usability/findings.md` — **authoritative per-finding status**. If this
+  page or the evaluation report disagrees with it, `findings.md` wins.
+- `docs/usability/2026-06-07-evaluation.md` — synthesis report and re-run
+  commands (§6).
+
+## Phases (all complete)
 
 | Phase | Status | Artifact |
 |-------|--------|----------|
-| T-1 Bring-up | ✅ | golden baseline (`docs/usability/baseline/`), `boot-log-analyze` rc=0, MAX_VMS=6 |
-| E-2 Research rubric | ✅ | `docs/usability/rubric.md` (peer-OS bar + Win32 fidelity, 6 web agents) |
-| T-3 Chaos drivers | ✅ | `chaos-gui/pe/shot-probe` committed, smoked |
-| T-4 Explore+syscall drivers | ✅ | `explore-app-driver.py`, `chaos-syscall-driver.py`; icon map traced |
-| E-6 prep launch | ✅ | start-menu nav + `launch-recipes.md`; `explore-settings-driver.py` |
-| T-5 Orchestrator | ✅ | `tools/test/usability-campaign.sh` + `DUETOS_SMP` pass-through |
-| E-6 Exploration | ✅ | 24 apps, **266 screenshots** (`docs/usability/screenshots/`), findings F-010..F-042 |
-| E-6 re-runs | ✅ | 6 quarantined apps re-graded post-F-002; help/about/notify_center confirmed NOT wiring bugs |
-| E-7 Chaos/stress | ✅ | solo + maxchaos + extreme (SMP8) + loop; core robust; found F-050 (timer livelock) + F-040 |
-| E-8 fixes | ✅ | 11 fixed/extended + 4 filed + 1 corrected — see below |
-| E-9 Synthesis | ✅ | `docs/usability/2026-06-07-evaluation.md` written; Kernel-Apps + Design-Decisions + Roadmap synced; DoD scan clean (no stale refs, final boot rc=0); PR opened |
+| T-1 Bring-up | done | golden baseline (`docs/usability/baseline/`), `boot-log-analyze` rc=0 |
+| E-2 Research rubric | done | `docs/usability/rubric.md` |
+| T-3/T-4 Chaos + explore drivers | done | `tools/test/drivers/` (chaos-gui/pe/syscall, chaos-shot-probe, explore-app, explore-settings) |
+| T-5 Orchestrator | done | `tools/test/usability-campaign.sh` (+ `DUETOS_SMP` pass-through) |
+| E-6 Exploration | done | 24 apps, 266 screenshots (`docs/usability/screenshots/`), F-010..F-042; quarantined apps re-graded after the F-002 fix |
+| E-7 Chaos/stress | done | solo + maxchaos + extreme (SMP8) + loop; surfaced F-040 and F-050 |
+| E-8 Fixes (2026-06-07) | done | 11 fixed/extended, 4 filed (+ the F-019 date sub-part), F-011 corrected |
+| Backlog pass (2026-06-08) | done | every filed and open finding implemented or closed by verification |
+| E-9 Synthesis | done | evaluation report + wiki sync |
 
-### E-8 fixes landed (verified by screenshot + boot rc=0 + no self-test regression)
-- **F-002** keyboard input-drop — VBox auto-repeat suppressor firing on every host → gated to VBox (`58cef239`)
-- **F-022** sysmon CPU graph — added live CPU% sparkline (extend-to-bar) (`d360c415`)
-- **F-034** netstatus "STACK NOT INITIALISED" — latent kernel bug: `g_interface_count` never incremented on async bind (`693a083f`)
-- **F-016** charmap Latin-1 tofu — latent signedness bug in shared font (`char` vs `u8`) + authored Latin-1 glyphs (`45fba86c`)
-- **F-050** timer-IRQ preemption livelock — precisely root-caused, **FILED** (risky timer-path change, 1/4-intermittent, can't verify) → Roadmap + Design-Decisions (`53c4f230`)
+## Headline
 
-**Headline result:** the OS is robust — never crashed under ~30 exploration boots + SMP8
-combined chaos (rc=0, 0 panics); graceful OOM. The one real crash (F-050) is
-intermittent, load-induced, caught by the recursion guard, and filed with a fix recipe.
-Four real usability/correctness fixes landed; each app "flaw" narrated a deeper defect.
+The OS core is robust: no triple-fault or state corruption across ~30
+exploration boots and SMP8 combined chaos, and OOM is graceful. The one real
+crash (F-050) was intermittent, load-induced and caught by the trap-recursion
+guard; it was fixed in the 2026-06-08 backlog pass. E-8 landed 11
+fixes/extensions and the backlog pass cleared the rest; each app "flaw"
+narrated a deeper defect.
 
-## E-8/E-9 outcome (2026-06-07)
+## Final finding status
 
-**Fixed/extended (10 this phase + F-002/016/022/034 prior = 11 total apps touched):**
-F-018 files type-ahead · F-019 files subdir-descent+back/fwd+date · F-024 taskman
-per-proc MEM · F-025 taskman column sort · F-026 devicemgr name/status/driver ·
-F-028 settings tab-click · F-032 browser autofocus (+ F-022 sysmon CPU, F-016
-charmap, F-034 netstatus, F-002 keyboard from the prior session).
+- **Fixed / extended in code:** F-001, F-002, F-010, F-012, F-013, F-014, F-015,
+  F-016, F-017, F-018, F-019, F-020, F-021, F-022, F-023, F-024, F-025, F-026,
+  F-027, F-028, F-029, F-030, F-031, F-032, F-034, F-035, F-036, F-037, F-041,
+  F-050, F-051.
+- **Resolved without its own code change:** F-003 (symptom of F-002), F-033 and
+  F-042 (verified working).
+- **Not a bug:** F-011 (misread; disproving it surfaced F-051).
+- **F-050 (timer-IRQ preemption livelock) — fixed 2026-06-08:** nesting-defer
+  in `kernel/arch/x86_64/traps.cpp` behind the runtime kill-switch
+  `g_timer_nest_defer_enabled`. The defer path fires under load with 0 recursion
+  panics across the soak. The bug was ~1/4 intermittent, so the soak cannot prove
+  its absolute absence; the recursion guard still bounds any residual to a clean
+  panic.
+- **F-040 — closed 2026-12-20 (misattributed):** its only evidence,
+  `selftest-42` stuck 0x65 ticks, is the soft-lockup self-test's deliberate
+  sentinel, which is printed on every self-test boot. It is not a hung-task
+  report, and neither detector can panic. The BSOD in that run has no recorded
+  cause. The re-check (3 `chaos resource` rounds plus a calendar session) was
+  clean; details in `findings.md`.
 
-**Filed (need a subsystem that doesn't exist — concrete unblocker in Roadmap):**
-F-010 calc decimals (float engine) · F-029 display resolution (GPU modeset) ·
-F-030 sound volume (audio gain stage) · F-019-date-subpart (image-builder
-timestamps) · F-050 timer livelock (prior).
+**Net: 0 open findings within the campaign scope.**
+That covers the 24 graded apps only — it is not a claim that the desktop UX is
+complete (next section).
 
-**Corrected:** F-011 (misread — display IS decimal) → surfaced F-051 (Low, calc
-display overflow, open).
+## Not yet evaluated
 
-**Report:** `docs/usability/2026-06-07-evaluation.md`. **Win32-Surface-Status:**
-no rows flipped (all fixes were native apps / kernel subsystems, not the PE
-surface). **DoD scan:** no stale wiki refs, final boot rc=0, STUB/GAP honest
-(F-019 removed the descent stub).
-
-## Backlog fully cleared (2026-06-08)
-
-A follow-up pass implemented **every** remaining finding — including the four
-previously *filed* "needs-a-subsystem" items, which proved achievable:
-- **F-029** runtime resolution selector — virtio-gpu scanout re-setup + 10s
-  revert-timeout (display is virtio-gpu, not the std-vga the filing assumed;
-  verified 1024×768→1280×720, coherent, auto-revert works).
-- **F-030** software master-volume gain stage + level bar + `SESSION.CFG` persist.
-- **F-010** fixed-point decimal calculator (×10⁶, no FPU); `1/4=0.25`, CE (F-012),
-  display clip (F-051).
-- **F-050** timer-IRQ nesting-defer behind kill-switch `g_timer_nest_defer_enabled`
-  (defer path fired 7–14×/run, 0 recursion panics across soak; honest residual:
-  intermittent bug, can't prove absolute absence — guard caps blast radius).
-
-Plus the Low/Medium tail: F-013, F-014, F-015, F-017, F-019(date col),
-F-020 (trash restore/empty/perm-delete via real FAT32 ops), F-021 (hexview path
-input), F-023 (sysmon per-core via `SchedStatsReadCpu`), F-027 (devicemgr tree),
-F-031 (NTP toggle wired to the real NTP client + mouse button-swap + persist),
-F-035, F-036 (terminal echo — real per-keystroke prompt-leak bug, fixed),
-F-037 (Ctrl+C), F-041 (help scrollbar), F-042 (verified), F-001 (WM sentinels),
-F-033 (verified working).
-
-**Net: 0 open findings.** All 18 follow-up commits boot green together (rc=0,
-233 self-tests OK, 0 non-deliberate failures; every touched app self-test PASS).
-F-040 (intermittent hung-task, likely shares the F-050 root) remains the one
-open Roadmap watch-item, to re-check now that the nesting-defer landed.
+Surfaces that landed after the campaign were never graded against the rubric:
+accessibility / screen reader, i18n / locale, IME input, the on-screen keyboard,
+the quick launcher / command palette, and multi-user session switching. They
+are listed with code locators in `docs/usability/findings.md` → "Not yet
+evaluated" (no F-ids until a grading pass produces evidence). The Win32/NT
+fidelity of the PE surface was also out of scope (evaluation §2).
 
 ## How to resume
-Everything is committed on `claude/usability-campaign`. The WSL build checkout
-(`/root/source/DuetOS`) holds the synced branch source (port via `/mnt/c`,
-rebuild before boot). MAX_VMS=6. Re-read this file + `findings.md` + the
-evaluation report.
+
+1. Work from current `main` (or a session branch rebased on it).
+2. Install the live-boot toolbox per `wiki/tooling/Dev-Host-Setup.md`.
+3. Build: `cmake --preset x86_64-debug`, then
+   `cmake --build build/x86_64-debug --parallel "$(nproc)"`.
+4. Probe this host's VM capacity with
+   `bash tools/test/usability-campaign.sh capacity` (MAX_VMS=6 was the campaign
+   host's result), then use the re-run commands in
+   `docs/usability/2026-06-07-evaluation.md` §6. Triage every boot with
+   `tools/test/boot-log-analyze.sh` (rc=0 = healthy).
+5. Read this page, then `findings.md`, then the evaluation report.
+6. Before committing edits to these docs, run `tools/test/check-doc-paths.sh`
+   (exit 0 required).

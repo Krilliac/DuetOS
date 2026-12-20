@@ -37,11 +37,11 @@ adds the wiki-specific contribution conventions.
 | Step | Command |
 |------|---------|
 | 1. Sync with main | `git fetch origin main && git rebase origin/main` |
-| 2. Format check | `find ... | xargs clang-format --dry-run --Werror` |
-| 3. Configure | `cmake --preset x86_64-release` |
-| 4. Build | `cmake --build build --parallel $(nproc)` |
-| 5. Tests | `cd build && ctest --output-on-failure` |
-| 6. QEMU smoke | `tools/qemu/run.sh --headless --timeout 30` |
+| 2. Format check | `find kernel userland ... -print0 | xargs -0 clang-format-18 --dry-run --Werror` (same set as CI `check-format`) |
+| 3. Configure | `cmake --preset x86_64-debug` |
+| 4. Build | `cmake --build build/x86_64-debug --parallel $(nproc)` |
+| 5. Tests | `cmake -S tests/host -B build/host-tests -G Ninja -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 && cmake --build build/host-tests && ctest --test-dir build/host-tests --output-on-failure`, then `python3 tools/test/run-contract-tests.py` |
+| 6. QEMU smoke | `DUETOS_TIMEOUT=30 tools/qemu/run.sh build/x86_64-debug/duetos.iso` |
 | 7. Wiki sync | `docs/sync-wiki.sh sync` (if you touched code that the auto-blocks track) |
 | 8. Wiki nav | `tools/check-wiki-nav.sh` (if you added/removed a wiki page) |
 | 9. Wiki quality | `tools/check-wiki-quality.sh --warn-only` |

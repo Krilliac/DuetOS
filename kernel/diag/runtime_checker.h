@@ -420,8 +420,17 @@ void RuntimeCheckerTeardown();
 /// that do not yet have a baseline. Strictly idempotent: NEVER
 /// overwrites an already-captured baseline and NEVER downgrades
 /// an escalated block write-guard mode (e.g. Deny -> Advisory).
+/// Partition views and RAM-backed devices (BlockDeviceIsRamBacked) are
+/// never baselined or guarded: they are volatile, so a bootkit cannot
+/// persist into them, and boot self-test disks rewrite LBA 0/1 freely.
 /// Safe to invoke after late storage bring-up and on scans.
 void RuntimeCheckerCaptureMissingDiskBaselines();
+
+/// Non-blocking variant of RuntimeCheckerCaptureMissingDiskBaselines for the
+/// heartbeat thread right after hotplug polling: skips the capture if an
+/// install window currently holds g_boot_sector_lock instead of stalling the
+/// heartbeat behind block I/O.
+void RuntimeCheckerTryCaptureMissingDiskBaselines();
 
 /// Run the full battery of checks. Logs each failure via klog at
 /// Warn level (subsystem = "health"). Returns the number of

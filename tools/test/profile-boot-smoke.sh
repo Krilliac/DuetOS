@@ -36,6 +36,10 @@
 #   linux       — spawn the seven Linux ABI smokes.
 #   browser     — spawn the WinInet and raw-WinSock browser PEs.
 #   cancellation-smp — race four cancellation/lifetime boundaries.
+#   domain-fault - fault inside the extable-bound selftest.inject region
+#                 and require the heartbeat to dump + restart the domain
+#                 (kernel built with -DDUETOS_INJECT_DOMAIN_FAULT=ON; point
+#                 run.sh at that build with DUETOS_BUILD_DIR).
 #
 # Usage: profile-boot-smoke.sh <profile> <cmake-binary-dir>
 
@@ -43,7 +47,7 @@ set -eo pipefail
 
 if [[ $# -ne 2 ]]; then
     echo "usage: $0 <profile> <cmake-binary-dir>" >&2
-    echo "   profile = bringup | ring3 | pe-hello | pe-winapi | pe-threads | pe-winkill | linux | browser | cancellation-smp" >&2
+    echo "   profile = bringup | ring3 | pe-hello | pe-winapi | pe-threads | pe-winkill | linux | browser | cancellation-smp | domain-fault" >&2
     exit 2
 fi
 
@@ -102,12 +106,15 @@ rm -f "${SERIAL_LOG}"
 # Concurrent smoke runs must not share run.sh's default COM2 gdb port
 # (1234): run.sh's probe-then-bind has a long window (ISO regeneration)
 # in which two runs both see 1234 free. Unless the caller pinned
-# DUETOS_GDB_PORT, claim an ephemeral port here so the window is only
-# the python bind -> qemu bind gap. DUETOS_GDB_TRANSPORT != tcp needs no port.
+# DUETOS_GDB_PORT, pre-pick a free ephemeral port and pass it as
+# DUETOS_GDB_PORT_HINT, a preference rather than a pin: if something takes
+# it during the ISO build, run.sh falls back to another free port instead
+# of exiting 2 as it would for a pinned port (DP-24).
+# DUETOS_GDB_TRANSPORT != tcp needs no port.
 if [[ -z "${DUETOS_GDB_PORT:-}" && "${DUETOS_GDB_TRANSPORT:-tcp}" == "tcp" ]]; then
-    SMOKE_GDB_PORT="$("${PYTHON_BIN}" -c 'import socket; s=socket.socket(); s.bind(("",0)); print(s.getsockname()[1]); s.close()' 2> /dev/null || true)"
+    SMOKE_GDB_PORT="$(bash "${REPO_ROOT}/tools/test/gdb-port-pick.sh" "${DUETOS_GDB_BIND:-127.0.0.1}" 2> /dev/null || true)"
     if [[ -n "${SMOKE_GDB_PORT}" ]]; then
-        export DUETOS_GDB_PORT="${SMOKE_GDB_PORT}"
+        export DUETOS_GDB_PORT_HINT="${SMOKE_GDB_PORT}"
     fi
 fi
 
@@ -120,6 +127,16 @@ fi
 # hang / phase-init-fail / panic. On a true hang (no isa-debug-exit
 # write at all), run.sh's `timeout --preserve-status` wrapper
 # SIGTERMs QEMU. Capture the exit code instead of discarding it.
+# domain-fault only: boot the image in BIN_DIR. run.sh otherwise picks
+# build/${DUETOS_PRESET:-x86_64-debug}, so the flagged build in its own dir
+# would silently boot the unflagged default image. Other profiles keep
+# run.sh's own default (diff-boot-smoke passes a scratch BIN_DIR that holds
+# only iso/ELF links and must not become run.sh's staging dir). An explicit
+# DUETOS_BUILD_DIR from the caller always wins.
+if [[ "${PROFILE}" == "domain-fault" && -z "${DUETOS_BUILD_DIR:-}" ]]; then
+    DUETOS_BUILD_DIR="$(cd "${BIN_DIR}" && pwd)"
+    export DUETOS_BUILD_DIR
+fi
 QEMU_RC=0
 DUETOS_TIMEOUT="${DUETOS_TIMEOUT:-480}" \
 DUETOS_SMP="${QEMU_SMP}" \
@@ -281,6 +298,10 @@ case "${PROFILE}" in
             "[delayload_pe] delay-call-returns-real-values: PASS"
             "[delayload_pe] helper-not-invoked: PASS"
             "[delayload_pe] RESULT PASS"
+            # sync_smoke (spawned in the PeHello block of ring3_smoke.cpp). Its
+            # failure line "[sync_smoke] RESULT FAIL" does not match the "] FAIL"
+            # forbidden pattern, so the PASS line must be named here.
+            "[sync_smoke] RESULT PASS"
         )
         ;;
     pe-winapi)
@@ -299,6 +320,10 @@ case "${PROFILE}" in
             "[interlocked] InterlockedInc/Dec/XAdd/Xchg/CmpXchg OK"
             "[tls] real TLS (Alloc/Set/Get/Free) OK"
             "[heap-resize] HeapSize + HeapReAlloc + realloc OK"
+            "[reg-fattr] Reg + FileAttributes OK"
+            "[fattr-duetfs] READONLY set + readback + clear OK"
+            "[setmode-args] SYS_FILE_SET_MODE argument checks OK"
+            "[wtimer-apc] PASS"
             "[nt-vm] NtProtectVirtualMemory + NtFreeVirtualMemory OK"
             "[calculator-selftest] PASS"
             "[files] self-test OK"
@@ -333,6 +358,7 @@ case "${PROFILE}" in
             "[msvcp] mutex-lock: PASS"
             "[msvcp] mutex-threads: PASS"
             "[msvcp] cond-handshake: PASS"
+            "[msvcp] at-thread-exit: PASS"
             "[msvcp] cond-timeout: PASS"
             "[msvcp] mtx-timedlock: PASS"
             "[msvcp] thrd-sleep: PASS"
@@ -479,9 +505,32 @@ case "${PROFILE}" in
             "[cancel-smp] PASS cpus=${EXPECTED_CPUS} cases=4"
         )
         ;;
+    domain-fault)
+        # Fault containment: the kernel #GP was fixed up through the
+        # domain-tagged extable row (PANIC is forbidden), the heartbeat
+        # dumped the domain and ran its teardown then init. An injector
+        # FAIL line is caught by the forbidden "] FAIL".
+        # Each signature is one serial write (a multi-call line can be
+        # split by another CPU's output); the PASS line itself checks the
+        # in-frame fixup, teardown-before-init and the Running state.
+        scenario=(
+            "[extable] recovered kernel trap vec="
+            "=== DUETOS DOMAIN DUMP BEGIN ==="
+            "[inject-domain] PASS (fixup + dump + heartbeat restart)"
+        )
+        # Accepted on purpose: the fault-react RestartDomain report for the
+        # injected fault logs one Error-level "[E] selftest.inject :
+        # internal-invariant" line. "[health] ESCALATE:" stays forbidden
+        # (common list). A failed or throttled selftest.inject restart
+        # leaves the domain Stopped with restart_count unchanged, so the
+        # PASS line never prints; the generic "teardown failed" / "init
+        # failed" / "THROTTLED" lines are not forbidden here because the
+        # boot fault-domain self-tests (selftest.throttle) print them on
+        # purpose.
+        ;;
     *)
         echo "error: unknown profile '${PROFILE}'" >&2
-        echo "  valid: bringup ring3 pe-hello pe-winapi pe-threads pe-winkill linux browser cancellation-smp" >&2
+        echo "  valid: bringup ring3 pe-hello pe-winapi pe-threads pe-winkill linux browser cancellation-smp domain-fault" >&2
         exit 2
         ;;
 esac
@@ -516,6 +565,7 @@ selftest_sigs=(
     "[fs/vfs] self-test OK"
     "[fs/fat32] format-self-test OK (probe + owned + oversized append + stage-first replacement recovery)"
     "[fs/route-ntfs-selftest] PASS"
+    "[fs/route-setmode-selftest] PASS"
     "[ntfs-selftest] PASS"
     "[sched-pi-selftest] PASS"
     "[net/tls-selftest] PASS"
@@ -559,7 +609,9 @@ done
 # SIGTERM-on-timeout exit (143) coincidentally lands in the
 # phase-init-fail rc range — decoding rc in isolation would mislabel
 # a plain hang. So: trust the serial line; enrich with the rc decode.
-struct_line=$(grep -aE '^\[boot\] phase=.* (STUCK|FAIL) ' "${SERIAL_LOG}" | tail -2 || true)
+# Unanchored: the phase line is several SerialWrite calls and another
+# writer's fragment can land in front of it; a torn FAIL must still fail.
+struct_line=$(grep -aoE '\[boot\] phase=.* (STUCK|FAIL) .*' "${SERIAL_LOG}" | tail -2 || true)
 if [[ -n "${struct_line}" ]]; then
     echo "BOOT PHASE FAILURE (qemu_rc=${QEMU_RC}, decoded=${EXIT_CLASS:-?} phase=${EXIT_PHASE:-?}):"
     echo "${struct_line}"

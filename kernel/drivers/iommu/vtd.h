@@ -533,14 +533,24 @@ u32 VtdDrainFaultsOnMmio(const VtdIommuInfo& info, VtdFaultRecord* last_out, boo
 /// Register `VtdHandleFaultIrq` on IDT `vector` via `arch::IrqInstall`.
 void VtdInstallFaultIrqHandler(u8 vector = kVtdFaultIrqVector);
 
-/// VT-d primary DMA fault interrupt handler. Allocation-free and lock-free.
+/// Fault-IRQ drains that may take records from one unit between two
+/// VtdFaultPoll calls. The next one sets that unit's FECTL.IM and the
+/// handler stops draining it; the poll unmasks and drains it.
+inline constexpr u32 kVtdFaultIrqBurstPerPoll = 32u;
+
+/// VT-d primary DMA fault interrupt handler. Allocation-free; takes only
+/// IRQ-safe leaf spinlocks. Rate limited per unit (kVtdFaultIrqBurstPerPoll).
 void VtdHandleFaultIrq();
+
+/// Times a unit's fault interrupt was masked by the rate limit.
+u64 VtdFaultIrqThrottleCount();
 
 /// Read a consistent diagnostic snapshot of VT-d fault-IRQ counters.
 VtdFaultStats VtdFaultStatsSnapshot();
 
 /// Read every IOMMU's fault status + fault-record buffer, log any
-/// pending DMA fault, and clear it.
+/// pending DMA fault, and clear it. Opens a new fault-IRQ burst window and
+/// unmasks a unit the rate limit masked.
 void VtdFaultPoll();
 
 /// Pure-math self-test of the FRCD decode. Emits "[vtd-fault-selftest] PASS".

@@ -63,6 +63,8 @@ fi
 BIN_DIR="$1"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 RUN_SCRIPT="${REPO_ROOT}/tools/qemu/run.sh"
+# shellcheck source=tools/test/pe-compat-gate.sh
+source "${REPO_ROOT}/tools/test/pe-compat-gate.sh"
 
 if [[ ! -x "${RUN_SCRIPT}" ]]; then
     skip_or_fail "${RUN_SCRIPT} not found"
@@ -90,6 +92,13 @@ fi
 # is the basename of BIN_DIR). Pin DUETOS_PRESET so run.sh's
 # BUILD_DIR matches the directory the iso lives in.
 export DUETOS_PRESET="$(basename "${BIN_DIR}")"
+
+# The smoke cmdline carries autologin=1, which only lab kernels honour
+# (util/build_config.h kLabBuild). A shipped tree would stall at the login gate.
+if [[ -f "${BIN_DIR}/CMakeCache.txt" ]] &&
+   grep -qE '^DUETOS_LAB_BUILD:BOOL=(OFF|0|FALSE|NO)$' "${BIN_DIR}/CMakeCache.txt"; then
+    skip_or_fail "${BIN_DIR} built without DUETOS_LAB_BUILD; the autologin boot smoke needs a lab kernel"
+fi
 
 # Many of the expected signatures below are emitted at
 # `LogLevel::Info` (e.g. `[I] drivers/gpu : discovered GPUs`).
@@ -229,6 +238,15 @@ expected=(
     "[advapi] advapi32 + event/wait/time/proc OK"
     "[perf-counter] perf counter + tick count OK"
     "[heap-resize] HeapSize + HeapReAlloc + realloc OK"
+    "[reg-fattr] Reg + FileAttributes OK"
+    # SetFileAttributes(READONLY) must succeed and read back on DuetFS: the
+    # hello_winapi line is the kernel32 -> SYS_FILE_SET_MODE success path, the
+    # kernel line is the routing self-test (Ok + readback, read-only mapping
+    # Denied). Neither has a fallback that passes without a store.
+    "[fattr-duetfs] READONLY set + readback + clear OK"
+    "[setmode-args] SYS_FILE_SET_MODE argument checks OK"
+    "[fs/route-setmode-selftest] PASS"
+    "[wtimer-apc] PASS"
     "[calculator-selftest] PASS"
     "[files] self-test OK"
     "[clock] self-test OK"
@@ -302,6 +320,10 @@ expected=(
     '[string-selftest] PASS'
     '[hexdump-selftest] PASS'
     '[process-selftest] PASS'
+    '[broker-bind-selftest] PASS'
+    '[login-scrub-selftest] PASS'
+    '[login-channel-selftest] PASS'
+    '[browser-logout-selftest] PASS'
     '[fs/vfs] self-test OK (lookup + jail + .. + path_max + VfsResolve)'
     # Disk-installer layout self-test (pure math, no I/O). A
     # regression here means the partition planner drifted.
@@ -318,11 +340,20 @@ expected=(
     # runtime regression gate for transactional socket-slot allocation;
     # merely forbidding FAIL would let a silently unstarted probe pass.
     '[netd-probe] PASS (banner + echo round-trip)'
+    # pty_probe drives /bin/usershell.elf through a native pseudo-terminal
+    # pair (SYS_FILE_OPEN of /dev/ptmx, SYS_PTY_IOCTL, stdio inheritance,
+    # hangup on exit). The positive verdict is required: without it the
+    # route a terminal emulator depends on could stop working unnoticed.
+    '[pty-probe] PASS (open+ioctl+spawn-stdio+shell+grandchild+hangup)'
     # PE-compat smoke battery completion sentinel. ring3_smoke.cpp
     # emits this once every surface-coverage PE has been spawned —
     # its absence means the battery's queueing path regressed
     # (an early panic, an early return, a guard that fired).
     '[pe-compat-smoke] battery complete'
+    # Aggregator summary. REQUIRED (and failed=N graded below): without it a row
+    # that hangs without a verdict holds back the summary and every 'fail name='
+    # line until after QEMU is killed, and the gate would pass on silence.
+    '[pe-compat-smoke] passed='
 )
 
 # Forbidden signatures — anything indicating an unhandled
@@ -357,8 +388,15 @@ forbidden=(
     # test. That is safe here specifically because no string in
     # kernel/ or userland/ matches "] FAIL" followed by another
     # letter — i.e. there is no "] FAILED" / "] FAILURE" to collide
-    # with. Re-check that if a new diagnostic adds one.
+    # with. Re-check that if a new diagnostic adds one. The PE-compat smokes
+    # (userland/apps/smoke_common.h) keep that invariant: a failing row
+    # prints "[ring3-<name>] FAIL" (SmokeFinish) or "[ring3-<name>] FAIL
+    # <reason>" (SmokeAbort), never "FAILED".
     '] FAIL'
+    # PE-compat battery row that reported FAIL or never printed a verdict:
+    # the aggregator prints "[pe-compat-smoke] fail name=<label> why=...",
+    # lowercase "fail", which the '] FAIL' entry above does not match.
+    '[pe-compat-smoke] fail name='
 )
 # Allowed UNRESOLVED sources: windows-kill.exe imports a pile
 # of dbghelp / advapi32 / vcruntime functions we don't stub
@@ -431,6 +469,9 @@ selftest_sigs=(
     "[string-selftest] PASS"
     "[hexdump-selftest] PASS"
     "[process-selftest] PASS"
+    "[login-scrub-selftest] PASS"
+    "[login-channel-selftest] PASS"
+    "[browser-logout-selftest] PASS"
     "[fs/vfs] self-test OK (32 cases"
 )
 
@@ -486,6 +527,18 @@ while IFS= read -r line; do
         forbidden_hit=1
     fi
 done < <(grep -aF 'name="ring3-winkill" reason=' "${SERIAL_LOG}" || true)
+
+# PE-compat battery summary: failed>0 is a regression (the per-row 'fail name='
+# lines are forbidden above, but the count is graded independently so a row
+# whose fail line was lost still fails the gate). A MISSING summary is already
+# reported by expected[] and, on timeout, takes the SKIP tier.
+pe_compat_verdict="$(pe_compat_summary_verdict "${SERIAL_LOG}")"
+if [[ "${pe_compat_verdict}" == failed=* ]]; then
+    echo "FORBIDDEN (present): [pe-compat-smoke] summary reports ${pe_compat_verdict}"
+    grep -aE '\[pe-compat-smoke\] passed=' "${SERIAL_LOG}" | tail -1
+    fail=1
+    forbidden_hit=1
+fi
 
 # UNRESOLVED: count any NOT in the allowed list. A single
 # unexpected UNRESOLVED fails the test.

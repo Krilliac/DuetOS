@@ -647,10 +647,14 @@ static int dispatch(const duet_shell_session_t* session, const char* raw_line)
             continue;
         }
 
+        /* A stream with no pipe on it stays on the stdio this shell itself
+         * inherited (a terminal emulator's PTY slave), so a program started
+         * here talks to the same terminal. 0 -- nothing inherited -- keeps
+         * the kernel console default. */
         duet_spawn_stdio_t stdio;
-        stdio.stdin_handle = prev_read;
-        stdio.stdout_handle = next_write;
-        stdio.stderr_handle = 0;
+        stdio.stdin_handle = (prev_read != 0) ? prev_read : duet_get_inherited_std(0);
+        stdio.stdout_handle = (next_write != 0) ? next_write : duet_get_inherited_std(1);
+        stdio.stderr_handle = duet_get_inherited_std(2);
 
         unsigned long ph = 0;
         char failed_tok[64];

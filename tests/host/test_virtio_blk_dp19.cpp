@@ -67,9 +67,12 @@ struct WaitQueue
 {
     u32 wakes;
 };
+void (*g_wake_hook)(const WaitQueue*) = nullptr; // DP-19a ordering seam
 void WaitQueueWakeAll(WaitQueue* q)
 {
     ++q->wakes;
+    if (g_wake_hook != nullptr)
+        g_wake_hook(q);
 }
 bool WaitQueueBlockTimeout(WaitQueue*, u64 ticks)
 {
@@ -172,6 +175,14 @@ struct FakeTransport
 };
 FakeTransport g_tp;
 
+// DP-19a ordering seam: what QuiesceDevice's state looked like at the moments
+// the device was parked and the waiters were woken.
+struct DeviceState;
+const DeviceState* g_obs_dev = nullptr;
+bool g_obs_up_at_park = true;
+bool g_obs_quiesced_at_park = true;
+bool g_obs_started_at_park = false;
+
 VirtioPciLayout VirtioPciProbe(PciAddr)
 {
     ++g_tp.probes;
@@ -213,6 +224,12 @@ bool VirtioBlkDriverOkLatched(const VirtioPciLayout*)
 bool VirtioPciParkUnclaimed(VirtioPciLayout*)
 {
     ++g_tp.parks;
+    if (g_obs_dev != nullptr)
+    {
+        g_obs_up_at_park = g_obs_dev->up;
+        g_obs_quiesced_at_park = g_obs_dev->quiesced;
+        g_obs_started_at_park = g_obs_dev->quiesce_started;
+    }
     return g_tp.park_ok;
 }
 
@@ -563,10 +580,132 @@ void TestPollWaitDoesNotSpin()
     EXPECT_FALSE(Contains(wait, "\"pause\""));
 }
 
+// DP-19a: ordering seam for QuiesceDevice. The verbatim-compiled function is
+// observed at the two moments that matter: when the device is parked it must
+// already be marked down (no new request is admitted past the park) and not
+// yet published as quiesced (a waiter must not treat the buffer as safe
+// before the reset is confirmed); when the waiters are woken the park result,
+// the quiesce tick and the `quiesced` publication must all be in place.
+struct WakeObservation
+{
+    u32 wakes = 0;
+    bool quiesced = false;
+    bool up = true;
+    bool unconfirmed = false;
+    u64 tick = 0;
+};
+WakeObservation g_wake_obs;
+const DeviceState* g_wake_dev = nullptr;
+void ObserveWake(const duetos::sched::WaitQueue*)
+{
+    if (g_wake_obs.wakes++ != 0u || g_wake_dev == nullptr)
+        return;
+    g_wake_obs.quiesced = g_wake_dev->quiesced;
+    g_wake_obs.up = g_wake_dev->up;
+    g_wake_obs.unconfirmed = g_wake_dev->reset_unconfirmed;
+    g_wake_obs.tick = g_wake_dev->quiesce_tick;
+}
+
+void TestQuiesceOrdering(bool park_ok)
+{
+    DeviceState& dev = FreshDevice();
+    g_tp.park_ok = park_ok;
+    g_obs_dev = &dev;
+    g_obs_up_at_park = true;
+    g_obs_quiesced_at_park = true;
+    g_obs_started_at_park = false;
+    g_wake_obs = WakeObservation{};
+    g_wake_dev = &dev;
+    duetos::sched::g_wake_hook = &ObserveWake;
+    duetos::arch::g_ticks = 4242;
+
+    QuiesceDevice(&dev, /*wait_for_quiesced=*/false);
+
+    duetos::sched::g_wake_hook = nullptr;
+    g_obs_dev = nullptr;
+    g_wake_dev = nullptr;
+    // At the park: elected, marked down, not yet quiesced.
+    EXPECT_TRUE(g_obs_started_at_park);
+    EXPECT_FALSE(g_obs_up_at_park);
+    EXPECT_FALSE(g_obs_quiesced_at_park);
+    // At the first wake: quiesced is published with the park result and tick.
+    EXPECT_EQ(g_wake_obs.wakes, 2u); // cq_wait, then slot_free_wait
+    EXPECT_TRUE(g_wake_obs.quiesced);
+    EXPECT_FALSE(g_wake_obs.up);
+    EXPECT_EQ(g_wake_obs.unconfirmed, !park_ok);
+    EXPECT_EQ(g_wake_obs.tick, 4242u);
+    // Idempotent: a second caller neither parks nor wakes again.
+    QuiesceDevice(&dev, /*wait_for_quiesced=*/true);
+    EXPECT_EQ(g_tp.parks, 1u);
+}
+
+void TestQuiesceOrderingConfirmedAndUnconfirmed()
+{
+    TestQuiesceOrdering(true);
+    TestQuiesceOrdering(false);
+}
+
+// DP-19d: the boot self-test joins lanes that each issue
+// kBlkSelfTestRequestsPerLane sequential requests. One slow-but-live request
+// is allowed the full hard ceiling; every other request in the lane the soft
+// budget, so a lane that is merely slow is never declared wedged.
+void TestSelfTestJoinCoversEveryRequest()
+{
+    for (const bool emu : {false, true})
+    {
+        const u64 hard = VirtioBlkHardBudgetTicks(emu);
+        const u64 soft = VirtioBlkEffectiveBudgetTicks(emu);
+        const u64 need = hard + (kBlkSelfTestRequestsPerLane - 1u) * soft;
+        EXPECT_TRUE(VirtioBlkSelfTestJoinTicks(emu) >= need);
+        // 16 requests at the emulator's 7 s each (the review's figure).
+        if (emu)
+            EXPECT_TRUE(VirtioBlkSelfTestJoinTicks(true) >= 16u * 700u);
+    }
+    EXPECT_EQ(kBlkSelfTestRequestsPerLane, 16u);
+}
+
+// S13 (blk): a used-ring id only retires the slot that owns that descriptor
+// head, and only while that slot is in flight and not already done.
+void TestCompletionIdValidation()
+{
+    constexpr u32 per = 3;
+    constexpr u32 slots = 4;
+    EXPECT_EQ(VirtioBlkCompletionSlotIndex(0, per, slots), 0);
+    EXPECT_EQ(VirtioBlkCompletionSlotIndex(9, per, slots), 3);
+    // Not a descriptor head (mid-chain id).
+    EXPECT_EQ(VirtioBlkCompletionSlotIndex(1, per, slots), -1);
+    EXPECT_EQ(VirtioBlkCompletionSlotIndex(5, per, slots), -1);
+    // Past the usable slots (including the unused tail descriptors).
+    EXPECT_EQ(VirtioBlkCompletionSlotIndex(12, per, slots), -1);
+    EXPECT_EQ(VirtioBlkCompletionSlotIndex(30, per, slots), -1);
+    EXPECT_EQ(VirtioBlkCompletionSlotIndex(0xFFFFFFFFu, per, slots), -1);
+    // Slot state.
+    EXPECT_TRUE(VirtioBlkCompletionAccept(/*in_use=*/1, /*done=*/0));
+    EXPECT_FALSE(VirtioBlkCompletionAccept(/*in_use=*/0, /*done=*/0)); // idle slot
+    EXPECT_FALSE(VirtioBlkCompletionAccept(/*in_use=*/1, /*done=*/1)); // duplicate
+}
+
+// S13 (blk) wiring: the pure helpers above are only a defence if the drain and
+// the wait actually use them. Source contract (the drain needs a live queue).
+void TestCompletionWiring()
+{
+    const std::string src = ReadSource();
+    const std::string drain = FunctionBody(src, "u32 DrainUsedRingLocked(");
+    EXPECT_TRUE(!drain.empty());
+    EXPECT_TRUE(Contains(drain, "VirtioBlkCompletionSlotIndex("));
+    EXPECT_TRUE(Contains(drain, "VirtioBlkCompletionAccept("));
+    EXPECT_FALSE(Contains(drain, "kBlkDescsPerSlot;")); // no raw id / descs-per-slot
+    EXPECT_FALSE(Contains(drain, "/ kBlkDescsPerSlot"));
+    const std::string wait = FunctionBody(src, "bool WaitForSlot(");
+    EXPECT_TRUE(!wait.empty());
+    EXPECT_TRUE(Contains(wait, "q.faulted"));
+}
+
 } // namespace
 
 int main()
 {
+    TestCompletionWiring();
     TestPollStepYieldsThenSleeps();
     TestReinitPolicy();
     TestQuiesceThenReinitRestoresDevice();
@@ -577,5 +716,8 @@ int main()
     TestReinitGivesUpAfterMaxAttempts();
     TestReinitWiring();
     TestPollWaitDoesNotSpin();
+    TestQuiesceOrderingConfirmedAndUnconfirmed();
+    TestSelfTestJoinCoversEveryRequest();
+    TestCompletionIdValidation();
     return ::duetos_host_test::finish_main("virtio_blk_dp19");
 }

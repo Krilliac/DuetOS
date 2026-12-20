@@ -20,8 +20,10 @@
  */
 
 #include "net/firewall.h"
+#include "net/ip_fragment.h"
 #include "net/ipv6.h"
 #include "net/ipv6_wire.h"
+#include "net/ndp_resolve.h"
 #include "net/socket.h"
 #include "net/stack.h"
 #include "net/tcp.h"
@@ -29,10 +31,14 @@
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
 #include "sync/lockdep.h"
+#if !defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)
+#include "sched/sched.h"
+#endif
 #include "sync/spinlock.h"
 #if (!defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)) || defined(DUETOS_ENABLE_IPV6_WIRE_HOOK)
 #include "time/tick.h"
 #endif
+#include "util/random.h"
 #include "util/string.h"
 
 // Firewall-gated TX trampoline exported by stack.cpp. Going through
@@ -247,6 +253,55 @@ Ipv6Address Ipv6SelectSourceAddress(u32 iface_index, const Ipv6Address& dst_ip)
     return our_ll;
 }
 
+#if !defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)
+namespace
+{
+// RFC 4861 sec. 10 RETRANS_TIMER = 1000 ms at the 100 Hz scheduler tick.
+constexpr u64 kNdpRetransTicks = 100;
+
+bool NdpIoLookup(void*, u32 iface_index, const Ipv6Address& ip, u64 now, ipv6::NdpEntry* out)
+{
+    return ipv6::GlobalNdpLookup(iface_index, ip, now, out);
+}
+
+bool NdpIoBegin(void*, u32 iface_index, const Ipv6Address& ip, u64 now)
+{
+    return ipv6::GlobalNdpBeginResolve(iface_index, ip, now);
+}
+
+bool NdpIoTx(void* ctx, const u8* frame, usize len)
+{
+    return DuetosNetIfaceTx(*static_cast<const u32*>(ctx), frame, len);
+}
+
+u64 NdpIoNow(void*)
+{
+    return time::TickCount();
+}
+
+void NdpIoSleep(void*, u64 ticks)
+{
+    sched::SchedSleepTicks(ticks);
+}
+} // namespace
+
+bool Ipv6ResolveNeighbor(u32 iface_index, const Ipv6Address& dst, MacAddress* out_mac)
+{
+    if (out_mac == nullptr || !InterfaceIsBound(iface_index))
+        return false;
+    const MacAddress our_mac = InterfaceMac(iface_index);
+    // RFC 4861 sec. 7.2.2: the NS source is the source of the packet that prompted it.
+    const Ipv6Address src = Ipv6SelectSourceAddress(iface_index, dst);
+    if (Ipv6AddressIsZero(src))
+        return false;
+    u32 ctx_iface = iface_index;
+    const ipv6::NdpSolicitIo io{&NdpIoLookup, &NdpIoBegin, &NdpIoTx, &NdpIoNow, &NdpIoSleep, &ctx_iface};
+    const ipv6::NdpResolveStatus st =
+        ipv6::NdpResolveWithSolicit(iface_index, our_mac, src, dst, kNdpRetransTicks, io, out_mac);
+    return st == ipv6::NdpResolveStatus::Resolved;
+}
+#endif
+
 u32 Ipv6InterfaceGlobalAddresses(u32 iface_index, Ipv6Address* out_addrs, u32 max_addrs)
 {
     if (!InterfaceIsBound(iface_index) || out_addrs == nullptr || max_addrs == 0u)
@@ -285,6 +340,11 @@ bool Ipv6SendRouterSolicitation(u32 iface_index)
     memcpy(frame + 6, our_mac.octets, 6);
     frame[12] = 0x86u;
     frame[13] = 0xDDu;
+
+    // Egress policy: a Router Solicitation is configuration traffic, so an explicit ICMP deny rule stops it.
+    if (firewall::FwEvaluateIcmpv6(firewall::Direction::Egress, our_ll, all_routers, kIcmpv6RouterSolicit, 255u) ==
+        firewall::Action::Deny)
+        return false;
 
     Ipv6HeaderBuild(frame + 14, our_ll, all_routers, kIpProtoIcmpv6, static_cast<u16>(kRsLen), 255u);
     u8* rs = frame + 14 + kIpv6HeaderBytes;
@@ -433,6 +493,86 @@ bool Ipv6SendUdp(u32 iface_index, const MacAddress& dst_mac, const Ipv6Address& 
     return false;
 }
 
+bool IpSendUdpFragments(u32 iface_index, UdpFragmentTx& tx)
+{
+    if (!InterfaceIsBound(iface_index))
+    {
+        if (tx.is_ipv6)
+            Ipv6StatIncrement(&Ipv6Stats::tx_failures);
+        return false;
+    }
+    tx.ident = static_cast<u32>(::duetos::core::RandomU64()); // RFC 7739: unpredictable fragment ID
+    const u32 count = UdpFragmentPrepare(tx);
+    if (count < 2u)
+        return false;
+    if (tx.is_ipv6)
+    {
+        // DuetosNetIfaceTx only gates IPv4 frames, so the IPv6 datagram is classified here exactly once, on its
+        // real ports (fragments 1..n carry none), the same way Ipv6SendUdp does for a single-frame datagram.
+        const bool both_v4_mapped = Ipv6AddressIsV4Mapped(tx.src6) && Ipv6AddressIsV4Mapped(tx.dst6);
+        const firewall::Action verdict =
+            both_v4_mapped
+                ? firewall::FwEvaluate(firewall::Direction::Egress, firewall::Proto::Udp,
+                                       Ipv6AddressExtractV4Mapped(tx.src6), Ipv6AddressExtractV4Mapped(tx.dst6),
+                                       tx.src_port, tx.dst_port, 0, nullptr)
+                : firewall::FwEvaluateV6(firewall::Direction::Egress, firewall::Proto::Udp, tx.src6, tx.dst6,
+                                         tx.src_port, tx.dst_port, 0, nullptr);
+        if (verdict == firewall::Action::Deny)
+        {
+            Ipv6StatIncrement(&Ipv6Stats::tx_failures);
+            return false;
+        }
+    }
+    // Fail closed for tunnel-owned destinations. The hook never sees a fragmented datagram (only whole
+    // packets are offered), and fragments would reach the carrier NIC in cleartext, so the datagram is
+    // offered here by its pre-fragmentation header and dropped when the tunnel owns it.
+    {
+        Ipv4Address owner_src = tx.src4;
+        Ipv4Address owner_dst = tx.dst4;
+        bool check_owner = !tx.is_ipv6;
+        if (tx.is_ipv6 && Ipv6AddressIsV4Mapped(tx.src6) && Ipv6AddressIsV4Mapped(tx.dst6))
+        {
+            owner_src = Ipv6AddressExtractV4Mapped(tx.src6);
+            owner_dst = Ipv6AddressExtractV4Mapped(tx.dst6);
+            check_owner = true;
+        }
+        if (check_owner)
+        {
+            u8 owner_hdr[20] = {};
+            owner_hdr[0] = 0x45;
+            owner_hdr[8] = tx.ttl;
+            owner_hdr[9] = kIpProtoUdp;
+            for (u32 i = 0; i < 4; ++i)
+            {
+                owner_hdr[12 + i] = owner_src.octets[i];
+                owner_hdr[16 + i] = owner_dst.octets[i];
+            }
+            if (NetStackIpv4EgressOwns(owner_hdr, sizeof(owner_hdr)))
+            {
+                if (tx.is_ipv6)
+                    Ipv6StatIncrement(&Ipv6Stats::tx_failures);
+                return false;
+            }
+        }
+    }
+    u8 frame[kIpFragFrameMaxBytes];
+    for (u32 i = 0; i < count; ++i)
+    {
+        u32 frame_len = 0;
+        if (!UdpFragmentBuild(tx, i, frame, sizeof(frame), &frame_len))
+            return false;
+        if (!DuetosNetIfaceTx(iface_index, frame, frame_len))
+        {
+            if (tx.is_ipv6)
+                Ipv6StatIncrement(&Ipv6Stats::tx_failures);
+            return false; // datagram lost, same as any dropped UDP frame
+        }
+    }
+    if (tx.is_ipv6)
+        Ipv6StatIncrement(&Ipv6Stats::tx_udp);
+    return true;
+}
+
 Ipv6Stats Ipv6StatsRead()
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_ipv6_stats_lock);
@@ -453,6 +593,10 @@ void SendEchoReply(u32 iface_index, const u8* eth, const Ipv6Header& hdr, const 
 {
     const u64 frame_len = 14 + kIpv6HeaderBytes + icmp_len;
     if (frame_len > kEthFrameMaxBytes)
+        return;
+    // Egress policy: the reply is classified like any other outbound ICMPv6.
+    if (firewall::FwEvaluateIcmpv6(firewall::Direction::Egress, our_ll, hdr.src, kIcmpv6EchoReply, 255u) ==
+        firewall::Action::Deny)
         return;
     u8 reply[kEthFrameMaxBytes];
 
@@ -493,6 +637,11 @@ void SendNeighborAdvert(u32 iface_index, const u8* eth, const Ipv6Header& hdr, c
     constexpr u64 kNaLen = 4 + 4 + 16 + 8;
     const u64 frame_len = 14 + kIpv6HeaderBytes + kNaLen;
     if (frame_len > kEthFrameMaxBytes)
+        return;
+    // Egress policy: NA is covered by the ND allowance, but still goes through the one egress check so a future
+    // change to that allowance cannot leave this send path unguarded.
+    if (firewall::FwEvaluateIcmpv6(firewall::Direction::Egress, our_ll, hdr.src, kIcmpv6NeighborAdvert, 255u) ==
+        firewall::Action::Deny)
         return;
     u8 reply[kEthFrameMaxBytes];
 
@@ -697,6 +846,8 @@ bool Ipv6HandleIncoming(u32 iface_index, const void* frame, u64 len)
     }
 
     const Ipv6ParsedChain chain = Ipv6ParseExtensionHeaders(hdr.next_header, ip + payload_off, hdr.payload_len);
+    // GAP: no IPv6 reassembly - an inbound Fragment header drops the packet (fragment TX exists, ip_fragment.h);
+    // a peer reply larger than one frame is lost - revisit with a bounded RFC 8200 sec. 4.5 / RFC 5722 queue.
     if (chain.status == Ipv6ExtStatus::Fragmented)
     {
         Ipv6StatIncrement(&Ipv6Stats::rx_frag_dropped);
@@ -716,6 +867,11 @@ bool Ipv6HandleIncoming(u32 iface_index, const void* frame, u64 len)
     switch (chain.upper_proto)
     {
     case kIpProtoIcmpv6:
+        // Ingress policy: classify before any ICMPv6 processing (echo, RA/SLAAC, ND). A message too short to carry a
+        // type byte falls through to HandleIcmpv6's own length check.
+        if (l4_len >= 1u && firewall::FwEvaluateIcmpv6(firewall::Direction::Ingress, hdr.src, hdr.dst, l4[0],
+                                                       hdr.hop_limit) == firewall::Action::Deny)
+            break;
         HandleIcmpv6(iface_index, eth, hdr, l4, l4_len);
         break;
     case kIpProtoUdp:

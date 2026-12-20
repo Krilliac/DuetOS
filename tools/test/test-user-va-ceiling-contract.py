@@ -205,5 +205,60 @@ class ReturnStubsGateTheRip(unittest.TestCase):
         self.assertNotIn("Panic", body, "a user-reachable condition must never panic")
 
 
+class DebuggerRegisterWriteValidates(unittest.TestCase):
+    """BpWriteRegs is a frame->rip writer (debugger register edit); it must
+    refuse a RIP/RSP outside the canonical user half before it mutates the
+    stopped frame (deep-pass w3s-a1 residual)."""
+
+    def test_bp_write_regs_refuses_non_canonical_rip_and_rsp(self) -> None:
+        src = strip_comments((KERNEL / "debug/breakpoints.cpp").read_text(encoding="utf-8"))
+        body = fn_body(src, "BpError BpWriteRegs(")
+        check = body.index("if (!mm::IsCanonicalUserReturnRip(in->rip) || !mm::IsCanonicalUserReturnRip(in->rsp))")
+        tail = body[check : body.index(";", check) + 1]
+        self.assertIn("return BpError::InvalidAddress;", tail)
+        self.assertLess(check, body.index("tf->rip = in->rip;"), "validate before the frame is touched")
+        self.assertLess(check, body.index("tf->rax = in->rax;"), "validate before the frame is touched")
+
+
+class ReturnGateRuntimeProbe(unittest.TestCase):
+    """DP-18: the gate's slow path has a runtime probe (va_probe=top-page)
+    that enters the real Linux and native stub gates with frame->rip = 2^47."""
+
+    def test_stub_gates_export_the_probe_entry_labels(self) -> None:
+        for rel, local, label in (
+            ("kernel/subsystems/linux/syscall_entry.S", ".Llinux_return_gate:", "linux_syscall_return_gate"),
+            ("kernel/arch/x86_64/native_syscall_entry.S", ".Lnative_return_gate:", "native_syscall_return_gate"),
+        ):
+            with self.subTest(stub=rel):
+                code = strip_comments((ROOT / rel).read_text(encoding="utf-8"))
+                at = code.index(local)
+                gate = GATE.search(code, at)
+                self.assertIsNotNone(gate)
+                between = code[at : gate.start()]
+                self.assertIn(f".global {label}", between)
+                self.assertIn(f"{label}:", between, "the alias must sit on the gate itself")
+                self.assertNotRegex(between.replace(f"{label}:", "").replace(local, ""),
+                                    r"(?m)^\s*[a-z]+\s", "no instruction between the alias and the gate")
+
+    def test_probe_jumps_to_both_gates_with_a_full_frame(self) -> None:
+        code = strip_comments((KERNEL / "arch/x86_64/va_ceiling_probe.S").read_text(encoding="utf-8"))
+        self.assertIn("jmp     linux_syscall_return_gate", code)
+        self.assertIn("jmp     native_syscall_return_gate", code)
+        self.assertIn(".rept 15", code, "15 GPR slots, as the stubs push")
+        self.assertIn("push    0x80", code, "vector slot, as the stubs push")
+        self.assertIn("shl     rax, 47", code, "the linux-leg handler checks uc rip == 2^47")
+        self.assertIn("cmp     dword ptr [rsi + 8], 0x80", code, "si_code == SI_KERNEL")
+
+    def test_probe_is_cmdline_gated_and_runs_before_the_smoke_sentinel(self) -> None:
+        cpp = (KERNEL / "arch/x86_64/va_ceiling_probe.cpp").read_text(encoding="utf-8")
+        self.assertIn('core::CmdlineValue(cmdline, "va_probe", value, sizeof(value))', cpp)
+        self.assertIn('core::StrEqual(value, "top-page")', cpp)
+        self.assertIn("VaProbeEnterLinuxReturnGate(mm::kUserCanonicalTopExclusive,", cpp)
+        self.assertIn("VaProbeEnterNativeReturnGate(mm::kUserCanonicalTopExclusive,", cpp)
+        main = strip_comments((KERNEL / "core/main.cpp").read_text(encoding="utf-8"))
+        self.assertLess(main.index("duetos::arch::VaCeilingProbeRunIfRequested();"),
+                        main.index("duetos::test::SmokeProfileSleepAndExit();"))
+
+
 if __name__ == "__main__":
     unittest.main()

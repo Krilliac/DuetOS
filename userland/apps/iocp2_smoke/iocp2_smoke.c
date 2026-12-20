@@ -5,25 +5,15 @@
  *
  * Validates a stress-light pattern: post 4 completions, drain 4.
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[iocp2_smoke] starting\r\n");
+    SmokeOut("[iocp2_smoke] starting\r\n");
 
     HANDLE iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
-    Out("[iocp2_smoke] CreateIoCompletionPort = ");
-    Out(iocp != NULL ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[iocp2_smoke] CreateIoCompletionPort = ");
+    SmokeExpect(iocp != NULL, "PASS\r\n", "FAIL\r\n");
 
     if (iocp != NULL)
     {
@@ -31,8 +21,8 @@ void __cdecl mainCRTStartup(void)
         for (int i = 0; i < 4; ++i)
             if (PostQueuedCompletionStatus(iocp, (DWORD)i, (ULONG_PTR)i, NULL))
                 ++posted;
-        Out("[iocp2_smoke] Post x4              = ");
-        Out(posted == 4 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[iocp2_smoke] Post x4              = ");
+        SmokeExpect(posted == 4, "PASS\r\n", "FAIL\r\n");
 
         int got = 0;
         for (int i = 0; i < 4; ++i)
@@ -43,13 +33,12 @@ void __cdecl mainCRTStartup(void)
             if (GetQueuedCompletionStatus(iocp, &bytes, &key, &ov, 100))
                 ++got;
         }
-        Out("[iocp2_smoke] Get x4               = ");
-        Out(got == 4 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[iocp2_smoke] Get x4               = ");
+        SmokeExpect(got == 4, "PASS\r\n", "FAIL\r\n");
 
         CloseHandle(iocp);
     }
 
-    Out("[iocp2_smoke] done\r\n");
-    Out("[ring3-iocp2-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[iocp2_smoke] done\r\n");
+    SmokeFinish("ring3-iocp2-smoke");
 }

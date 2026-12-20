@@ -27,6 +27,7 @@
 // checked byte for byte (grub-editenv 2.12 lists and rewrites the same
 // block). tools/test/bootslot-grubenv-smoke.sh runs the real GRUB.
 
+#include "boot_slot_spinlock_shim.h"
 #include "crypto_host_shims.h"
 #include "fs/boot_slot.h"
 #include "fs/fat32.h"
@@ -36,6 +37,7 @@
 #include "host_test_helper.h"
 #include "log/klog.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -43,6 +45,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using duetos::i32;
@@ -193,6 +196,12 @@ bool PersistSlotState(const fat32::Volume* vol, const boot_slot::State& state)
     u8 env[boot_slot::kGrubEnvBytes];
     return boot_slot::GrubEnvGenerate(state, env, sizeof(env)) == boot_slot::kGrubEnvBytes &&
            StageFileVerified(vol, boot_slot::kGrubEnvPath, env, sizeof(env));
+}
+// The boot-time staging repair is exercised against the real FAT32 driver in
+// test_system_reserved_w2r; this in-memory ESP never holds a half-promoted file.
+bool RecoverBootSlotFiles(const fat32::Volume*)
+{
+    return true;
 }
 // Same contract as the kernel helper: grub.cfg (and grubenv, with no live
 // loader counter) equal what PersistSlotState would write, or none is managed.
@@ -470,6 +479,10 @@ struct GrubSim
     char default_entry = '?';
     std::string booted_cmdline;
     bool error = false;
+    // GRUB functions defined at top level, and whether the running entry has
+    // called the heap-headroom function since its last `multiboot2`.
+    std::set<std::string> functions;
+    bool headroom = false;
 
     std::string Var(const std::string& name) const
     {
@@ -626,6 +639,24 @@ struct GrubSim
         else if (cmd.rfind("multiboot2 ", 0) == 0)
         {
             booted_cmdline = cmd.substr(11);
+            headroom = false;
+        }
+        else if (cmd.rfind("insmod ", 0) == 0 || cmd.rfind("unset ", 0) == 0)
+        {
+            // Module loads and variable unsets do not affect slot selection.
+        }
+        else if (cmd == "duetos_heap_headroom")
+        {
+            // A call must name a function the cfg defined earlier.
+            if (functions.count(cmd) == 0)
+                error = true;
+            headroom = true;
+        }
+        else if (cmd == "boot")
+        {
+            // Every entry must reserve GRUB heap headroom after multiboot2.
+            if (!headroom)
+                error = true;
         }
     }
 
@@ -666,11 +697,25 @@ std::string GrubBoot()
     std::vector<std::vector<std::string>> entries;
     std::vector<bool> skip; // multi-line if stack: true = skipping
     bool in_entry = false;
+    bool in_function = false;
     while (std::getline(in, raw))
     {
         const std::string line = Trim(raw);
         if (line.empty() || line[0] == '#')
             continue;
+        if (in_function)
+        {
+            // Function bodies only matter to real GRUB (heap headroom); skip
+            // to the closing brace.
+            in_function = (line != "}");
+            continue;
+        }
+        if (!in_entry && line.rfind("function ", 0) == 0 && line.back() == '{')
+        {
+            sim.functions.insert(Trim(line.substr(9, line.size() - 10)));
+            in_function = true;
+            continue;
+        }
         if (in_entry)
         {
             if (line == "}")
@@ -1060,6 +1105,247 @@ void TestUnselectedEspIsNotCharged()
     g_esp.read_only = false;
 }
 
+// Item 2: a slot record that existed but no longer loads (damaged final file,
+// a staging copy only, or slot kernels with no record at all) must never be
+// rebuilt from Default(): that resets installed_epoch (the anti-rollback
+// floor) and drops a pending install. Every automatic writer and every
+// update path refuses with InvalidSlotState and writes nothing; only
+// UpdaterRollback re-seeds, explicitly.
+void SeedLostRecordFixture(const char* flavour)
+{
+    g_files.clear();
+    g_esp.read_only = false;
+    const std::vector<u8> elf = {0x7f, 'E', 'L', 'F'};
+    g_files["/boot/duetos-kernel-a.elf"] = elf;
+    g_files["/boot/duetos-kernel-b.elf"] = elf;
+    const std::string kind(flavour);
+    if (kind == "junk-record")
+    {
+        const std::string junk = "\x01\x02 not a slot record";
+        // The fixture must really be unparsable, or the test proves nothing.
+        bs::State probe{};
+        EXPECT_FALSE(bs::Parse(reinterpret_cast<const u8*>(junk.data()), junk.size(), &probe));
+        g_files[bs::kSlotStateFilePath].assign(junk.begin(), junk.end());
+    }
+    // "no-record": kernels only.
+    // RAM carries the real anti-rollback floor; a write of Default() would drop it.
+    bs::State ram = bs::BeginInstallWithEpoch(bs::Default(), bs::Slot::kB, 9);
+    ram.installed_epoch = 8;
+    bs::SetCurrentState(ram);
+}
+
+void CheckLostRecordRefusals(const char* flavour)
+{
+    SeedLostRecordFixture(flavour);
+    const auto files_before = g_files;
+    bs::State out{};
+    EXPECT_EQ(upd::UpdaterBeginBootAttempt(&g_esp, bs::Slot::kA, &out), upd::UpdateStatus::InvalidSlotState);
+    EXPECT_EQ(upd::UpdaterConfirmBootHealthy(&g_esp, bs::Slot::kA, &out), upd::UpdateStatus::InvalidSlotState);
+    EXPECT_EQ(upd::UpdaterConfirmHealthy(&g_esp, bs::Slot::kA, &out), upd::UpdateStatus::InvalidSlotState);
+    EXPECT_TRUE(g_files == files_before); // no record, grub.cfg or grubenv written
+    EXPECT_EQ(bs::CurrentState().installed_epoch, 8u);
+    EXPECT_TRUE(bs::CurrentState().pending == bs::Slot::kB);
+
+    // The heartbeat treats the refusal as terminal for the boot: no retry.
+    bool retry_pending = false;
+    bs::State retry_state{};
+    bs::State st{};
+    EXPECT_EQ(duetos::core::BootSlotTransition(&g_esp, bs::Slot::kA, false, &retry_pending, &retry_state, &st),
+              upd::UpdateStatus::InvalidSlotState);
+    EXPECT_FALSE(retry_pending);
+    EXPECT_TRUE(g_files == files_before);
+
+    // The shell's record loader reports the loss too.
+    bs::State rec{};
+    EXPECT_FALSE(upd::UpdaterResolveEspRecord(&g_esp, &rec));
+    EXPECT_FALSE(rec.valid);
+}
+
+void TestLostRecordNeverReseeded()
+{
+    CheckLostRecordRefusals("junk-record");
+    CheckLostRecordRefusals("no-record");
+
+    // The explicit operator re-seed still works and writes a whole record.
+    SeedLostRecordFixture("junk-record");
+    bs::State out{};
+    EXPECT_EQ(upd::UpdaterRollback(&g_esp, &out), upd::UpdateStatus::Ok);
+    bs::State d{};
+    EXPECT_TRUE(upd::UpdaterLoadEspState(&g_esp, &d) && d.valid);
+    EXPECT_TRUE(upd::UpdaterResolveEspRecord(&g_esp, &d));
+
+    // A fresh ESP (no record, no kernels) is not a lost record.
+    g_files.clear();
+    bs::State fresh{};
+    EXPECT_TRUE(upd::UpdaterResolveEspRecord(&g_esp, &fresh));
+    EXPECT_TRUE(fresh.valid);
+}
+
+// Installed-disk GRUB 2.12 EFI heap headroom: the kernel-generated grub.cfg
+// must carry the same pad function as boot/grub/grub.cfg and call it between
+// `multiboot2` and `boot` in every entry (OVMF #UD at RIP ~0x2129 otherwise).
+const char kExpectedPadLine[] =
+    "    set duetos_heap_pad=\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"; "
+    "for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; "
+    "do set duetos_heap_pad=\"${duetos_heap_pad}${duetos_heap_pad}\"; done; "
+    "unset duetos_heap_pad; unset duetos_heap_i";
+
+void CheckHeadroomShape(const char* label, const u8* buf, u64 len, u64 cap)
+{
+    if (len == 0)
+    {
+        std::fprintf(stderr, "FAIL heap-headroom [%s]: generator returned 0\n", label);
+        EXPECT_TRUE(len != 0);
+        return;
+    }
+    EXPECT_TRUE(len < cap);
+    std::vector<std::string> lines;
+    std::istringstream ss(std::string(reinterpret_cast<const char*>(buf), static_cast<size_t>(len)));
+    for (std::string l; std::getline(ss, l);)
+        lines.push_back(l);
+    size_t first_entry = lines.size();
+    size_t def_at = lines.size();
+    int defs = 0;
+    int mb2 = 0;
+    bool video = false;
+    bool keep = false;
+    bool shape_ok = true;
+    for (size_t i = 0; i < lines.size(); ++i)
+    {
+        const std::string t = Trim(lines[i]);
+        if (t.rfind("menuentry ", 0) == 0 && first_entry == lines.size())
+            first_entry = i;
+        if (lines[i] == "function duetos_heap_headroom {")
+        {
+            ++defs;
+            def_at = i;
+            shape_ok = shape_ok && i + 2 < lines.size() && lines[i + 1] == kExpectedPadLine && lines[i + 2] == "}";
+        }
+        if (i < first_entry && t == "insmod all_video")
+            video = true;
+        if (i < first_entry && t == "set gfxpayload=keep")
+            keep = true;
+        if (t.rfind("multiboot2 ", 0) == 0)
+        {
+            ++mb2;
+            shape_ok = shape_ok && i + 2 < lines.size() && Trim(lines[i + 1]) == "duetos_heap_headroom" &&
+                       Trim(lines[i + 2]) == "boot";
+        }
+    }
+    if (!shape_ok || defs != 1 || mb2 != 3 || def_at >= first_entry || !video || !keep)
+        std::fprintf(stderr,
+                     "FAIL heap-headroom [%s]: shape_ok=%d defs=%d mb2=%d def_at=%zu first=%zu video=%d keep=%d\n",
+                     label, shape_ok ? 1 : 0, defs, mb2, def_at, first_entry, video ? 1 : 0, keep ? 1 : 0);
+    EXPECT_TRUE(shape_ok);
+    EXPECT_EQ(defs, 1);
+    EXPECT_EQ(mb2, 3);
+    EXPECT_TRUE(def_at < first_entry);
+    EXPECT_TRUE(video && keep);
+}
+
+void TestGeneratedCfgReservesHeapHeadroom()
+{
+    bs::State states[4] = {bs::Default(), bs::Default(), bs::BeginInstall(bs::Default(), bs::Slot::kB),
+                           bs::BeginInstall(bs::Default(), bs::Slot::kA)};
+    states[1].active = bs::Slot::kB;
+    states[1].last_healthy = bs::Slot::kB;
+    states[3].tries_remaining = 0;
+    bs::GrubRootConfig root{"(hd1,gpt1)", "(hd1,gpt2)", "CAFE-BABE", "DEAD-BEEF", true};
+    for (const bs::State& st : states)
+    {
+        std::vector<u8> plain(bs::kGrubCfgCapacity);
+        CheckHeadroomShape("plain", plain.data(), bs::GrubCfgGenerate(st, plain.data(), plain.size()), plain.size());
+        std::vector<u8> rooted(bs::kGrubCfgWithRootCapacity);
+        CheckHeadroomShape("with-root", rooted.data(),
+                           bs::GrubCfgGenerateWithRoot(st, &root, rooted.data(), rooted.size()), rooted.size());
+    }
+}
+
+// Migration: an install whose grub.cfg predates the headroom function is
+// rewritten by the next boot-attempt accounting.
+void TestOldGrubCfgIsRewrittenWithHeadroom()
+{
+    SeedRecord(bs::Default());
+    const std::string old_cfg =
+        "menuentry \"DuetOS (slot A)\" {\n    multiboot2 /boot/duetos-kernel-a.elf slot=a\n    boot\n}\n";
+    g_files[bs::kGrubCfgPath].assign(old_cfg.begin(), old_cfg.end());
+    BootKernel(bs::Slot::kA);
+    EXPECT_EQ(upd::UpdaterBeginBootAttempt(&g_esp, bs::Slot::kA), upd::UpdateStatus::Ok);
+    const std::string cfg = FileText(bs::kGrubCfgPath);
+    EXPECT_TRUE(cfg.find("\n    duetos_heap_headroom\n    boot\n") != std::string::npos);
+    EXPECT_TRUE(cfg.find("function duetos_heap_headroom {") != std::string::npos);
+}
+
+// w3u-bf: g_current had no lock, so a reader racing two SetCurrentState
+// writers could copy a State mixed from both (or race under TSan). Every
+// snapshot must equal one whole written State.
+bool SameState(const bs::State& a, const bs::State& b)
+{
+    return a.active == b.active && a.pending == b.pending && a.last_healthy == b.last_healthy &&
+           a.tries_remaining == b.tries_remaining && a.valid == b.valid && a.installed_epoch == b.installed_epoch &&
+           a.pending_epoch == b.pending_epoch;
+}
+
+void TestCurrentStateNeverTorn()
+{
+    bs::State x{};
+    x.active = bs::Slot::kA;
+    x.pending = bs::Slot::kB;
+    x.last_healthy = bs::Slot::kA;
+    x.tries_remaining = 3;
+    x.valid = true;
+    x.installed_epoch = 111;
+    x.pending_epoch = 222;
+    bs::State y{};
+    y.active = bs::Slot::kB;
+    y.pending = bs::Slot::kInvalid;
+    y.last_healthy = bs::Slot::kB;
+    y.tries_remaining = 1;
+    y.valid = true;
+    y.installed_epoch = 333;
+    y.pending_epoch = 0;
+    bs::SetCurrentState(x);
+    constexpr int kIters = 200000;
+    std::atomic<bool> stop{false};
+    std::atomic<u64> torn{0};
+    std::atomic<u64> reads{0};
+    std::thread wx(
+        [&]
+        {
+            for (int i = 0; i < kIters; ++i)
+            {
+                bs::SetCurrentState(x);
+                bs::SetCurrentState(y);
+            }
+        });
+    std::thread wy(
+        [&]
+        {
+            for (int i = 0; i < kIters; ++i)
+            {
+                bs::SetCurrentState(y);
+                bs::SetCurrentState(x);
+            }
+        });
+    std::thread reader(
+        [&]
+        {
+            while (!stop.load(std::memory_order_acquire))
+            {
+                const bs::State s = bs::CurrentState();
+                if (!SameState(s, x) && !SameState(s, y))
+                    torn.fetch_add(1, std::memory_order_relaxed);
+                reads.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    wx.join();
+    wy.join();
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    EXPECT_EQ(torn.load(), 0u);
+    EXPECT_TRUE(reads.load() > 0u);
+}
+
 } // namespace
 
 // W2K_GRUB_DUMP_DIR=<dir>: write the ESP boot files the installer persists
@@ -1116,5 +1402,9 @@ int main()
     TestClearCrashWindows();
     TestUnselectedEspIsNotCharged();
     TestGrubFallbackNeverBootsPendingUncharged();
+    TestGeneratedCfgReservesHeapHeadroom();
+    TestOldGrubCfgIsRewrittenWithHeadroom();
+    TestLostRecordNeverReseeded();
+    TestCurrentStateNeverTorn();
     return duetos_host_test::finish_main("w2k_boot_slot_accounting");
 }

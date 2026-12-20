@@ -1321,6 +1321,58 @@ void TestForeignReadOnlyAndUpcaseCollation()
     EXPECT_TRUE(ExfatFindByPath(fvol2, "/CAF\xC3\xA9.TXT", &de));
 }
 
+// A foreign read-only mount of the block handle that also backs the RW system
+// volume (slot 0) is torn down by slot, never by handle: the by-handle forget
+// scans from slot 0 and would retract the system volume instead. Mirrors
+// TestForeignForgetLeavesSystemSlot in test_system_volume_w2r.cpp.
+void TestForeignForgetLeavesSystemSlot()
+{
+    using namespace duetos;
+    using namespace duetos::fs::exfat;
+
+    ResetDisks();
+    const ExfatLayout lay = BuildExfatDisk(9, 0, 32);
+    auto p0 = ExfatProbe(lay.handle);
+    REQUIRE(static_cast<bool>(p0));
+    EXPECT_EQ(p0.value(), 0u);
+    const Volume* sys = ExfatVolumeByIndex(0u);
+    REQUIRE(sys != nullptr);
+    EXPECT_FALSE(ExfatVolumeIsReadOnly(sys));
+
+    u32 k = 99u;
+    REQUIRE(ExfatMountForeignReadOnly(lay.handle, &k));
+    EXPECT_TRUE(k >= 1u);
+    const Volume* ro = ExfatVolumeByIndex(k);
+    REQUIRE(ro != nullptr);
+    EXPECT_TRUE(ExfatVolumeIsReadOnly(ro));
+
+    // A second, writable (non-read_only) volume at a slot other than 0 and k.
+    const ExfatLayout lay2 = BuildExfatDisk(9, 0, 32);
+    auto p2 = ExfatProbe(lay2.handle);
+    REQUIRE(static_cast<bool>(p2));
+    const u32 rw = p2.value();
+    EXPECT_TRUE(rw >= 1u && rw != k);
+    const Volume* rwv = ExfatVolumeByIndex(rw);
+    REQUIRE(rwv != nullptr);
+    EXPECT_FALSE(ExfatVolumeIsReadOnly(rwv));
+
+    // The At-variant refuses slot 0 (RW), a non-read_only slot, a free slot and
+    // an out-of-range index.
+    EXPECT_FALSE(ExfatForgetVolumeAt(0u));
+    EXPECT_FALSE(ExfatForgetVolumeAt(rw));
+    EXPECT_FALSE(ExfatForgetVolumeAt(rw + 1u));
+    EXPECT_FALSE(ExfatForgetVolumeAt(1000u));
+    EXPECT_TRUE(ExfatVolumeByIndex(0u) == sys);
+    EXPECT_TRUE(ExfatVolumeByIndex(rw) == rwv);
+
+    EXPECT_TRUE(ExfatForgetVolumeAt(k));
+    EXPECT_TRUE(ExfatVolumeByIndex(k) == nullptr);
+    EXPECT_TRUE(ExfatVolumeByIndex(0u) == sys); // slot 0 intact
+    EXPECT_FALSE(ExfatVolumeIsReadOnly(sys));
+    EXPECT_TRUE(ExfatVolumeByIndex(rw) == rwv); // other slot intact
+    EXPECT_FALSE(ExfatForgetVolumeAt(k));       // already gone
+}
+
 } // namespace
 
 int main()
@@ -1332,5 +1384,6 @@ int main()
     TestListDirBehavior();
     TestHostileCasesAndRollback();
     TestForeignReadOnlyAndUpcaseCollation();
+    TestForeignForgetLeavesSystemSlot();
     return ::duetos_host_test::finish_main("exfat_subdirs");
 }

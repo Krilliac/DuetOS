@@ -6,50 +6,46 @@
  *   LocalSize
  *   IsBadReadPtr / IsBadWritePtr (deprecated but still legal)
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[advmem_smoke] starting\r\n");
+    SmokeOut("[advmem_smoke] starting\r\n");
 
     HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, 256);
-    Out("[advmem_smoke] GlobalAlloc(MOVEABLE)= ");
-    Out(g != NULL ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[advmem_smoke] GlobalAlloc(MOVEABLE)= ");
+    SmokeExpect(g != NULL, "PASS\r\n", "FAIL\r\n");
 
     if (g != NULL)
     {
         void* p = GlobalLock(g);
-        Out("[advmem_smoke] GlobalLock          = ");
-        Out(p != NULL ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[advmem_smoke] GlobalLock          = ");
+        SmokeExpect(p != NULL, "PASS\r\n", "FAIL\r\n");
 
         SIZE_T sz = GlobalSize(g);
-        Out("[advmem_smoke] GlobalSize          = ");
-        Out(sz >= 256 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[advmem_smoke] GlobalSize          = ");
+        SmokeExpect(sz >= 256, "PASS\r\n", "FAIL\r\n");
 
-        GlobalUnlock(g);
-        Out("[advmem_smoke] GlobalUnlock        = PASS (returned)\r\n");
+        /* Dropping the last lock: Win32 returns FALSE and sets NO_ERROR. */
+        SetLastError(ERROR_INVALID_PARAMETER);
+        BOOL still_locked = GlobalUnlock(g);
+        SmokeOut("[advmem_smoke] GlobalUnlock        = ");
+        SmokeExpect(!still_locked && GetLastError() == NO_ERROR, "PASS (unlocked)\r\n", "FAIL\r\n");
 
-        GlobalFree(g);
+        SmokeOut("[advmem_smoke] GlobalFree          = ");
+        SmokeExpect(GlobalFree(g) == NULL, "PASS\r\n", "FAIL\r\n");
     }
 
     /* LocalAlloc + LocalSize. */
     {
         HLOCAL l = LocalAlloc(LMEM_FIXED, 64);
+        SmokeOut("[advmem_smoke] LocalAlloc          = ");
+        SmokeExpect(l != NULL, "PASS\r\n", "FAIL\r\n");
         if (l != NULL)
         {
             SIZE_T sz = LocalSize(l);
-            Out("[advmem_smoke] LocalSize           = ");
-            Out(sz >= 64 ? "PASS\r\n" : "FAIL/STUB\r\n");
+            SmokeOut("[advmem_smoke] LocalSize           = ");
+            SmokeExpect(sz >= 64, "PASS\r\n", "FAIL\r\n");
             LocalFree(l);
         }
     }
@@ -58,11 +54,10 @@ void __cdecl mainCRTStartup(void)
     {
         int x = 0;
         BOOL bad = IsBadWritePtr(&x, sizeof(x));
-        Out("[advmem_smoke] IsBadWritePtr(stack)= ");
-        Out(!bad ? "PASS (writable)\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[advmem_smoke] IsBadWritePtr(stack)= ");
+        SmokeExpect(!bad, "PASS (writable)\r\n", "FAIL\r\n");
     }
 
-    Out("[advmem_smoke] done\r\n");
-    Out("[ring3-advmem-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[advmem_smoke] done\r\n");
+    SmokeFinish("ring3-advmem-smoke");
 }

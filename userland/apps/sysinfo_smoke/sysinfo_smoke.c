@@ -8,54 +8,43 @@
  *   GetMaximumProcessorCount
  *   GetSystemFirmwareTable (skipped)
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[sysinfo_smoke] starting\r\n");
+    SmokeOut("[sysinfo_smoke] starting\r\n");
 
     /* GlobalMemoryStatusEx. */
     {
         MEMORYSTATUSEX ms = {0};
         ms.dwLength = sizeof(ms);
         BOOL ok = GlobalMemoryStatusEx(&ms);
-        Out("[sysinfo_smoke] GlobalMemoryStatusEx = ");
-        Out(ok && ms.ullTotalPhys > 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[sysinfo_smoke] GlobalMemoryStatusEx = ");
+        SmokeExpect(ok && ms.ullTotalPhys > 0, "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetPhysicallyInstalledSystemMemory. */
     {
         ULONGLONG kb = 0;
         BOOL ok = GetPhysicallyInstalledSystemMemory(&kb);
-        Out("[sysinfo_smoke] GetPhysicallyInstalledSystemMemory = ");
-        Out(ok && kb > 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[sysinfo_smoke] GetPhysicallyInstalledSystemMemory = ");
+        SmokeExpect(ok && kb > 0, "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetActiveProcessorCount. */
     {
         DWORD c = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-        Out("[sysinfo_smoke] GetActiveProcessorCount = ");
-        Out(c > 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[sysinfo_smoke] GetActiveProcessorCount = ");
+        SmokeExpect(c > 0, "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetMaximumProcessorCount. */
     {
         DWORD c = GetMaximumProcessorCount(ALL_PROCESSOR_GROUPS);
-        Out("[sysinfo_smoke] GetMaximumProcessorCount = ");
-        Out(c > 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[sysinfo_smoke] GetMaximumProcessorCount = ");
+        SmokeExpect(c > 0, "PASS\r\n", "FAIL\r\n");
     }
 
-    Out("[sysinfo_smoke] done\r\n");
-    Out("[ring3-sysinfo-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[sysinfo_smoke] done\r\n");
+    SmokeFinish("ring3-sysinfo-smoke");
 }

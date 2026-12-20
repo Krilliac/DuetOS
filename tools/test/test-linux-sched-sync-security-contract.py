@@ -308,7 +308,8 @@ class LinuxSchedSyncSecurityContract(unittest.TestCase):
     def test_h4_sysv_semaphore_ipc_private_owner_isolation(self) -> None:
         for sig in (r"i64\s+SemValidateIngress", r"i64\s+SemOperate"):
             body = function_body(self.sysv_ipc, sig)
-            self.assertIn("s.key == 0 && s.owner_pid != requester_pid && !has_debug", body, sig)
+            # SemValidateIngress / SemOperate take a SemRequester snapshot (rq).
+            self.assertIn("s.key == 0 && s.owner_pid != rq.pid && !rq.has_debug", body, sig)
             self.assertIn("return kEACCES;", body, sig)
 
         semctl = function_body(self.sysv_ipc, r"i64\s+DoSemctl")

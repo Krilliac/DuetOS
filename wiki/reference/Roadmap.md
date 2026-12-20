@@ -95,19 +95,6 @@ linearized with spawn are live — see [Process Model](../kernel/Process-Model.m
 
 - **Residual:** kernel-wide shadow-memory virtual mapping and compiler-plugin (`-fsanitize=kernel-address`) instrumentation (not wired: the flag appears only in comments saying clang rejects it for this target). The freestanding shadow-byte contract (`KasanShadowWindow` in `kernel/security/kcfi.{h,cpp}`, `tests/host/test_kcfi_livepatch_wave20.cpp`) and KMalloc→slab routing (`kernel/mm/kmalloc_route.h`) are already in tree.
 
-### Re-check F-040 hung-task soft-panic under saturation
-
-- **F-050 (timer-IRQ preemption livelock) landed 2026-06-08** — the fix,
-  kill-switch (`g_timer_nest_defer_enabled`), and verification are recorded
-  in `wiki/reference/Design-Decisions.md` and `docs/usability/findings.md`;
-  not repeated here.
-- **Still open:** re-check **F-040** (intermittent hung-task soft-panic,
-  `selftest-42` stuck under the same `resource`-vector load that triggered
-  F-050). Both are saturation-induced scheduler-progress failures and likely
-  share a root; confirm whether the F-050 nesting-defer also clears F-040, or
-  whether F-040 needs its own fix. Evidence: `docs/usability/findings.md` F-040
-  row (calendar run-1 serial).
-
 ### Linux CVE audit — invariants to honour before the surface lands
 
 Each must be honoured **when the matching surface lands**, not
@@ -164,9 +151,7 @@ Per-volume locking (`VolumeLockState`, `PathCacheGetSeqlock`) is live — see
 - **Residual:** dropping a single volume's mutex around its own slow
   `BlockDeviceRead` remains deferred until a single-volume write-heavy
   profile shows contention beyond the seqlock path cache. Related FAT32 gaps
-  (backlog: `fs-storage:fat32-walkdirchain-64-cluster-truncation`,
-  `fs-storage:fat32-listdir-io-error-looks-complete`,
-  `fs-storage:dir-snapshot-4096-entry-cap`,
+  (backlog: `fs-storage:dir-snapshot-4096-entry-cap`,
   `fs-storage:fat32-write-past-truncated-snapshot-fails`).
 
 ### ext4 / NTFS — symlink traversal & NTFS extended streams (residual)
@@ -347,7 +332,7 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
 ### Source-tree STUB / GAP markers
 
 Re-derive the live inventory directly from the tree rather than keeping a
-hand-copied line list here: `git grep -nE "// (STUB|GAP):"` (0 `FIX_NOTE_GAP`
+hand-copied line list here: `git grep -nE "// (STUB|GAP):" -- kernel userland drivers subsystems` (0 `FIX_NOTE_GAP`
 call sites remain in `kernel/`).
 
 ---
@@ -374,7 +359,7 @@ call sites remain in `kernel/`).
   rogue device is confined. No-ops without a DMAR; `iommu=off` cmdline
   escape hatch; verified under `DUETOS_IOMMU_DEVICE=1 tools/qemu/run.sh`
   (translation ENABLED, all device I/O works, 0 faults).
-- **Residual:** (1) **AMD-Vi driver landed (Wave 18, unverified on real AMD silicon):** `kernel/drivers/iommu/amdvi.{h,cpp}` and `amdvi_regs.h` implement MMIO/EFR decode, 256-bit DTEs, 3/4-level identity paging + IVMD ranges, 4 KiB command/event rings, and `AmdViSelfTest` wired into `IommuInit`/`IommuEnableAtBoot` (`iommu.cpp`); bare-metal AMD boot remains pending hardware access. (2) **DMAR fault reporting & MSI IRQ `0x58` landed (Wave 15).** (3) Interrupt remapping is live on both vendors for IOAPIC pins (VT-d through the DRHD-scoped IOAPIC hook, AMD through the IVRS special-device IRT). MSI/MSI-X still go unremapped (PciMsixRouteSimple does not call IommuAllocIntrRemapEntry), so VT-d keeps GCMD.CFI. (4) Per-device domains landed (DP-20) for AHCI, NVMe, e1000, Intel wired (igb/igc/I219), rtl8125, pcnet, HDA and the virtio drivers. The legacy identity domain remains for xHCI (0C/03), GPU/display (03/xx) and Wi-Fi (02/80) until those drivers attach per device (delete each case from `IommuLegacyIdentityCandidate` when its driver converts). Under QEMU < 10.2.0 AMD isolation blocks DMA but no AMD fault event is logged (QEMU limit); iommu-smoke.sh accepts the probe's BLOCKED verdict there with a GAP line and needs PASS again once CI runs QEMU >= 10.2.0. (5) The AMD-Vi event-log interrupt is not wired (`kCtrlEventIntEn` is defined but unused), so AMD faults surface only at heartbeat cadence (backlog: `drivers-misc:amdvi-event-irq`). (6) No requester-id aliasing for devices behind a PCIe-to-PCI bridge: they are blocked, not isolated (backlog: `drivers-misc:iommu-bridge-alias`). (7) `PciMsixRouteSimple` maps the MSI-X table per call into a never-reclaimed arena (backlog: `gap-error-path-resource-leaks:msix-table-remap-per-route`).
+- **Residual:** (1) **AMD-Vi driver landed (Wave 18, unverified on real AMD silicon):** `kernel/drivers/iommu/amdvi.{h,cpp}` and `amdvi_regs.h` implement MMIO/EFR decode, 256-bit DTEs, 3/4-level identity paging + IVMD ranges, 4 KiB command/event rings, and `AmdViSelfTest` wired into `IommuInit`/`IommuEnableAtBoot` (`iommu.cpp`); bare-metal AMD boot remains pending hardware access. (2) **DMAR fault reporting & MSI IRQ `0x58` landed (Wave 15).** (3) Interrupt remapping is live on both vendors for IOAPIC pins (VT-d through the DRHD-scoped IOAPIC hook, AMD through the IVRS special-device IRT). MSI/MSI-X still go unremapped (PciMsixRouteSimple does not call IommuAllocIntrRemapEntry), so VT-d keeps GCMD.CFI. (4) Per-device domains landed (DP-20) for AHCI, NVMe, e1000, Intel wired (igb/igc/I219), rtl8125, pcnet, HDA and the virtio drivers. The legacy identity domain remains for xHCI (0C/03), GPU/display (03/xx) and Wi-Fi (02/80) until those drivers attach per device (delete each case from `IommuLegacyIdentityCandidate` when its driver converts). Under QEMU < 10.2.0 AMD isolation blocks DMA but no AMD fault event is logged (QEMU limit); iommu-smoke.sh accepts the probe's BLOCKED verdict there with a GAP line and needs PASS again once CI runs QEMU >= 10.2.0. (5) The AMD-Vi event-log interrupt is armed for segment-0 units with a compatibility-format MSI only; other units stay heartbeat-polled and nothing re-arms it after S3. (6) Two functions behind one PCIe-to-PCI bridge share its requester-id alias: the second converted driver to attach is refused (no iommu groups), and IVRS alias entries are not consulted on AMD.
 - **Precondition for every new bus-master driver:** map only
   driver-owned buffers into device address space; validate descriptor
   targets. (Hardware-Safety pre-landing row "DMA without IOMMU".)
@@ -409,8 +394,7 @@ call sites remain in `kernel/`).
   polled, so hotplug behind hubs is not detected (backlog:
   `drivers-net-usb:hub-downstream-hotplug`). Also open: block cookie leak on
   `BlockDeviceRegister` failure (backlog:
-  `gap-error-path-resource-leaks:block-cookie-leak`) and no device flush at
-  reboot/halt (backlog: `gap-boot-install-update-power:shutdown-no-device-flush`).
+  `gap-error-path-resource-leaks:block-cookie-leak`).
 
 ### Ownership write-chokepoint — populate the registry + flip to Deny
 
@@ -660,13 +644,6 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
   admin one-time password (deep-pass A-S3; printed to COM1 only, never
   to the console) with a userland
   install wizard launched by init when the system volume has no sealed store yet (no `AUTH.DUE`).
-- **v1 — Secure Attention Key.** Reserve Ctrl+Alt+Del at the
-  PS/2 driver level → kernel-drawn full-screen broker prompt, so
-  a paranoid user can force a known-good prompt. The v0 modal is
-  drawn under the compositor lock but doesn't pre-empt a focused
-  full-screen surface. (v0 broker + role table + grace cache +
-  CLI/GUI prompt + `NtAdjustPrivilegesToken` facade routing
-  landed.)
 
 ### Network Status — real RF scan
 
@@ -692,7 +669,18 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
   integration in `kernel/apps/terminal.{h,cpp}` and CRLF/CSI/UTF-8 line-editing
   improvements in `userland/shell/shell.c`
   (`tests/host/test_apps_i18n_terminal_wave22.cpp`).
-- **Remaining (`Owner: userland/shell/`):** full interactive VT100/xterm ring-3 graphical terminal client.
+- **Today (2026-12-19, lane LG-pty-terminal):** the native ABI reaches PTYs (`SYS_FILE_OPEN` of `/dev/ptmx` and
+  `/dev/pts/<N>` gives a `DevPts` file handle with non-blocking read/write, stdio inheritance through
+  `SYS_PROCESS_SPAWN_EX`, and `SYS_PTY_IOCTL` 244 for termios / winsize / readiness;
+  `kernel/drivers/tty/devpts_native.{h,cpp}`, `tests/host/test_devpts_native_lg.cpp`), and
+  `userland/native-apps/duet-term/` is a ring-3 VT100/xterm terminal window that runs `/bin/usershell.elf` on a PTY
+  (`svc start duet-term`; `tests/host/test_duet_term_vt_lg.cpp`, `test_duet_term_font_lg.cpp`). The boot smoke
+  requires `[pty-probe] PASS`. Details and limits: [Native-Apps](../tooling/Native-Apps.md).
+- **Remaining (`Owner: userland/native-apps/duet-term/`):** make it the default terminal and close its gaps: a
+  Start-menu / taskbar entry and more than one instance (today it is one service row); a kernel wait that covers
+  "window message or PTY readable" so the client and libc stop polling; signal delivery to the foreground program
+  (`SIGINT` / `SIGHUP` / `SIGWINCH`); text selection and mouse reporting; glyphs beyond Latin-1 and double-width
+  cells; a capability profile narrower than the trusted service profile. The kernel `Terminal` app stays until then.
 
 ### PNG / JPEG / PDF / video viewers
 
@@ -704,20 +692,18 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
   display; HDA audio output + capture (Wave 13) are live, and UAC 1.0/2.0
   descriptor parsing / class driver landed (Wave 19) but audio does not flow
   over USB because xHCI has no isochronous transfer path (open; backlog:
-  `drivers-net-usb:usb-audio-no-isoch`). The TGA screenshot handler is
-  unreachable: Ctrl+Alt+T is bound twice and the second binding never fires
-  (backlog: `apps-shell-ux:ctrl-alt-t-tga-dead`).
+  `drivers-net-usb:usb-audio-no-isoch`).
 - **Residual:** PDF and video container/codec viewers remain out of scope for v0.
 
 ### IME / non-Latin input
 
 - **Landed (Waves 20–22 — engine + overlay bridge + live keyboard hooks):** `kernel/drivers/input/ime.{h,cpp}` implements `DirectAscii`, `DeadKeyLatin`, and `RomajiKana` preedit + bounded candidate selection (`[i18n-ime-a11y-selftest] PASS`, Wave 20), Wave 21 adds per-session `ImeInputBridge` focus/overlay routing (`kernel/i18n/ime_input_bridge.{h,cpp}`, `[i18n-a11y-bridge-selftest] PASS`), and Wave 22 wires live PS/2 + xHCI keyboard events and compositor candidate overlay geometry via `kernel/i18n/live_ui_hooks.{h,cpp}`, `kernel/drivers/input/hid_keyboard.cpp`, and `kernel/core/boot_tasks.cpp` (`[ime-a11y-hooks-selftest] PASS`, `tests/host/test_ime_a11y_live_hooks_wave22.cpp`).
-- **Residual:** rich CJK/Hangul dictionary tables and ring-3 IME candidate window rendering. The glyph renderer is Latin-1 only (no UTF-8/CJK rendering, `font8x8.h`), so IME kana output does not display, and the IME mode is not persisted across reboot (backlog: `apps-shell-ux:utf8-not-rendered`, `apps-shell-ux:a11y-locale-not-persisted`).
+- **Residual:** rich CJK/Hangul dictionary tables and ring-3 IME candidate window rendering. Kana and kanji now have glyphs (Noto Sans JP subset behind the TTF fallback chain, 115 kanji; `userland/assets/fonts/README.md`) and are drawn 12-16 px tall in TTF chrome text, the IME overlay and the narrator caption. Still open: the 8x8 app text path gives a code point one 8-px cell, which is too small to read a kanji, so `ja-JP` is left out of the Settings locale cycle until that text gets a taller / double-width cell; non-ASCII IME commits are dropped before they reach the ASCII-only app buffers (next: a UTF-8 Notes buffer); the kanji set grows by adding code points to `cjk-common.txt` and re-running `tools/build/subset-fallback-fonts.py`.
 
 ### Locale / language switching
 
 - **Landed (Waves 20–22 — string catalog + live switcher + app migration):** `kernel/i18n/locale_table.{h,cpp}` provides a 5-locale (`en-US`/`es-ES`/`fr-FR`/`de-DE`/`ja-JP`) UTF-8 string catalog with BCP-47 fallback and per-session overrides (Wave 20), Wave 21 adds `ApplySettingsLocaleSelection` syncing per-session IME mode + `A11yCompositorBridge` localized label refresh (`kernel/i18n/ime_input_bridge.{h,cpp}`), and Wave 22 migrates core desktop apps (`notes.cpp`, `settings_display.cpp`, `devicemgr.cpp`, `terminal.cpp`, `tests/host/test_apps_i18n_terminal_wave22.cpp`) onto `i18n::LookupString`.
-- **Residual:** migrate remaining niche/utility app strings and add full RTL shaping. UTF-8 glyph rendering is missing (non-ASCII locale strings mis-render) and the selected locale is not persisted across reboot (backlog: `apps-shell-ux:utf8-not-rendered`, `apps-shell-ux:a11y-locale-not-persisted`).
+- **Residual:** migrate remaining niche/utility app strings and add full RTL shaping. `ja-JP` is not offered by the Settings locale cycle until 8x8 app text can draw kanji at a readable size (see the IME residual above; shell / programmatic setters still accept it).
 
 ### Disk installer — real-hardware boot verification
 
@@ -736,9 +722,15 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
 
 ### System updater — production signing ops & bare-metal A/B soak (residual)
 
-> **Status (2026-12-19): implemented but unwired** — `UpdaterApplyBundle` has
-> no production caller or trust anchor; the `update` shell command only prints
-> status.
+> **Status (2026-12-19): wired (L19).** `update apply <esp-path>` (admin) is the
+> production caller; trust anchors are compiled in per domain from
+> `-DDUETOS_RELEASE_KEYS_FILE` (a lab build also trusts the published DEV key,
+> which the generator refuses in any non-lab build); the anti-rollback floor is
+> durable (`UPDFLOOR.DAT` + TPM NV counter `0x018D0E04`, fail closed with a TPM). A
+> failed floor raise refuses the apply before anything is staged
+> (`EpochFloorRaiseFailed`); `update floor-reset confirm` seeds from
+> max(compiled-in `DUETOS_IMAGE_EPOCH`, ESP record epoch, operator value) and prints the
+> proposed floor first. The durable floor has not yet run on a physical TPM or swtpm.
 
 - **Landed (Wave 14, `259cfadd`):** signed `DUPK` v1 Ed25519 + SHA-256
   A/B system updater (`kernel/fs/updater.{h,cpp}`), anti-rollback epoch
@@ -747,24 +739,30 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
   (`tests/host/test_updater_wave14.cpp`).
 - **Residual:** offline HSM signing root / key-rotation ops, remote
   package fetch integration, and real-hardware A/B reboot + rollback soak.
-  Also open: `UpdaterApplyBundle` has no production caller or trust key
-  (`update` only prints status); the anti-rollback epoch lives in a plain ESP
-  text file; slot-state replace is delete-then-create and not power-cut safe;
-  `boot_slot` `g_current` is unlocked (backlog: `fs-storage:updater-no-production-caller`,
-  `gap-boot-install-update-power:updater-apply-unwired-no-trust-key`,
-  `gap-boot-install-update-power:anti-rollback-floor-unauthenticated`,
+  Also open: the durable floor has only run against host fakes, never a
+  physical TPM; the TPM owner auth is empty, so another OS can undefine NV
+  `0x018D0E04` and delete `UPDFLOOR.DAT` (the floor then reads Absent and the
+  ESP record is the only guard); with no TPM the floor file is MAC'd but not
+  rollback-protected; the floor is raised at stage, not commit; the `update
+  apply` raise is serialised only by a bounded wait; slot-state replace is
+  delete-then-create and not power-cut safe; `boot_slot` `g_current` is
+  unlocked (backlog:
   `gap-boot-install-update-power:slot-state-replace-not-atomic-no-boot-recovery`,
   `gap-boot-install-update-power:boot-slot-state-unlocked-race`).
+  Also open (L19 fix cycle 3): `DUETOS_IMAGE_EPOCH` defaults to 1 and no release
+  script sets it, and `make-dupk.py --epoch` is not checked against it; the floor
+  is raised before the ESP write, so a transient staging failure leaves that
+  release unappliable until a higher epoch; `GlobalPkgInstallFromSignedIndex`
+  (`kernel/fs/pkg_vfs_store.cpp`) has no production caller (no shell command
+  installs from a signed index; no canonical repo-hosted index exists; release
+  builds refuse the demo seed); injectors other than drsh and virtio-console
+  default to `kKeySourceLocal` (the RDP listener tags itself remote);
+  the published latest-debug ISO is still a lab build (autologin=1 and the public DEV key honoured; the OD-22 build must pass `-DDUETOS_LAB_BUILD=OFF`); the physical-presence check is code-verified only, no QEMU run.
 
 ### Accessibility — screen reader + on-screen keyboard
 
 - **Landed:** Magnifier, docked 4-layer On-Screen Keyboard (`kernel/drivers/video/osk.{h,cpp}`, `[osk-selftest] PASS`, Wave 19), AT-SPI-equivalent 64-node accessibility tree + screen-reader narrator queue (`kernel/accessibility/screen_reader.{h,cpp}`, `[i18n-ime-a11y-selftest] PASS`, Wave 20), Wave 21 `A11yCompositorBridge` (`kernel/accessibility/a11y_compositor.{h,cpp}`, `[i18n-a11y-bridge-selftest] PASS`), and Wave 22 live widget/window focus hooks + audio-cue narration draining (`kernel/i18n/live_ui_hooks.{h,cpp}`, `kernel/drivers/video/widget.cpp`, `[ime-a11y-hooks-selftest] PASS`, `tests/host/test_ime_a11y_live_hooks_wave22.cpp`).
-- **Built but not reachable/audible (2026-12-19):** `OskShow`/`OskToggle` have no
-  caller outside `osk.cpp`, so the OSK has no show trigger and cannot be used;
-  screen-reader narration produces only a chime (no speech or visible text) and
-  apps do not report focus/value (backlog: `apps-shell-ux:osk-unreachable`,
-  `apps-shell-ux:screen-reader-no-output`).
-- **Residual:** spoken phoneme/TTS synthesis engine over HDA/USB audio beyond tone cues.
+- **Residual:** spoken phoneme/TTS synthesis engine over HDA/USB audio beyond tone cues (the engine must not be GPL); until then narrator output is the on-screen caption strip only, with no serial / braille sink. App reports are per app and still thin: Calculator reports its display, Files the selected row, Notes focus entering the find box, Settings its toggle; other apps and other widgets report nothing yet. The OSK is not painted or clickable while the GUI login gate is up.
 
 ---
 
@@ -826,8 +824,7 @@ not done.
   auto-base, and exponent number extraction. Pinned by the `msvcp_pe` test PE in
   the pe-winapi smoke and host tests `b1m_msvcp140_istream` /
   `msvcp140_system_error_w4`. Still shims (each carries a `// STUB:` / `// GAP:`
-  marker): `std::locale` and facet data, `fstream`, `wcin`,
-  `notify_all_at_thread_exit` (backlog: `userland-libs:cnd-register-at-thread-exit-noop`), and `ostream`
+  marker): `std::locale` and facet data, `fstream`, `wcin`, and `ostream`
   basefield/precision formatting.
 - **Scope:** real `std::locale` / `facet` / `codecvt` / `ctype` classic-locale
   data; `basic_ios` / `fstream` over `kernel32` file APIs; `std::string`
@@ -945,6 +942,42 @@ not done.
 - **Depends on:** Linux dynamic runtime + CPython; IOMMU; the Intel/AMD driver
   entries.
 
+### Rolling `latest-debug` ISO carries no boot runners (fixed)
+
+- **Fixed:** `build.yml` `publish-rolling` no longer re-publishes the CI
+  `build-debug` artifact. The `build-debug-publish` job (same toolchain, cache
+  key and preset as `build-debug`) configures `x86_64-debug` with
+  `-DDUETOS_BOOT_RUNNERS=OFF`, and `publish-rolling` stages that image as
+  `duetos-debug.iso` / `duetos-kernel-debug.elf`. `build-debug` and every
+  smoke keep the runners on, because `tool-smokes` (`linux-dyn-smoke.sh`)
+  needs them. Cost: one extra debug build per push to `main`.
+- **Pinned by:** `tools/test/check-pe-compat-disk-row.sh` (the publish job's
+  configure line must carry the flag, and `publish-rolling` must take its
+  debug image from that job's artifact).
+
+### `elfexec=` boot runner — confined namespace for dynamic ELFs
+
+- **Today (GAP, deliberate):** `ElfexecDeferredTask`
+  (`kernel/core/boot_bringup.cpp`) spawns the volume image with
+  `CapSetUserLaunch()` but in `RamfsTrustedRoot()`, so the image can read the
+  whole boot namespace (no `kCapFsWrite`; debug-kernel (`DUETOS_BOOT_RUNNERS`, off in
+  published images), emulator-only gate in
+  `kernel/core/boot_exec_gate.h`). With `RamfsSandboxRoot()` every dynamic ELF
+  fails to spawn: `SpawnElfLinux` loads `PT_INTERP` through the `RamfsNode*`
+  root before the Process exists, and the sandbox root does not graft
+  `/disk/0` (`tools/test/linux-dyn-smoke.sh`:
+  `linux ELF PT_INTERP not found interp=/lib/ld-musl-x86_64.so.1`).
+- **Work:** either a read-only graft of only the loader and library
+  directories of `/disk/0` (`/lib`, `/lib64`, `/usr/lib`, `/etc/ld-musl-*`)
+  into a sandbox namespace, or a per-runner namespace: `SpawnElfLinux` taking
+  a `fs::VfsNode` root so the interpreter is read inside a subtree jail
+  (`ProcessSetVfsRoot` already confines a live process to a subtree, but the
+  spawn path cannot use it for `PT_INTERP` today).
+- **Acceptance:** `ElfexecDeferredTask` no longer passes `RamfsTrustedRoot()`
+  (tighten `tools/test/check-pe-compat-disk-row.sh` item 5),
+  `linux-dyn-smoke.sh` prints `[linux-dyn] RESULT PASS`, and a probe ELF
+  cannot open a file outside the grafted directories.
+
 ---
 
 ## Rust subsystems
@@ -992,10 +1025,36 @@ across all parser targets under `tests/fuzz/` — see
 [Testing](../advanced/Testing.md#contract--fuzz-suites).
 
 - **Residual:** optional scheduled long-run fuzzing (`FUZZ_SECONDS=900` +
-  persisted corpus cache) when CI budget warrants. The CI fuzz run does not
-  cover the Rust `cargo-fuzz` targets (`kernel/net/wifi80211_rust/fuzz`) or
-  harnesses without seeds (backlog: `tests-coverage:rust-wifi-fuzz-not-in-ci`,
-  `tests-coverage:fuzz-missing-seeds`, `net-wireless-bt:rust-host-tests-not-in-ci`).
+  persisted corpus cache) when CI budget warrants. The Rust `cargo-fuzz`
+  targets and the hosted Rust unit tests now run in CI (fleet B1: `fuzz` job via
+  `tools/test/fuzz-rust-wifi80211.sh`, `rust-host-tests` job).
+- **Residual (2026-12-19, fleet B1): split smoke verdict writes, ratchet to 0.**
+  `build.yml`'s `ci-guards` job runs
+  `tools/test/check-smoke-line-atomicity.py --gate --max-verdict 539`: 539
+  PASS/FAIL verdict lines in 143 `userland/apps` are written in pieces (most as
+  `SmokeOut("... = ")` then `SmokeExpect(...)` from `smoke_common.h`), so another
+  CPU's klog can land between the writes and split the line a smoke grep
+  looks for. Convert apps to
+  the single-write `OutVerdict` pattern (`userland/apps/thread2_smoke`), or make
+  `SmokeExpect` take the whole line and write it once, and
+  lower the pin in the same commit. **Acceptance:** `--max-verdict 0` in
+  `build.yml` and `check-smoke-line-atomicity.py --gate` exits 0.
+
+### Host coverage for KSemaphore / KMailbox wait paths
+
+`kernel/ipc/ksemaphore.cpp` (`KSemaphoreAcquire` / `KSemaphoreAcquireTimed`
+cancel and timeout legs, `KSemaphoreRelease` / `KSemaphoreTryRelease`
+broadcast and the max-count clamp) and `kernel/ipc/kmailbox.cpp` run only
+in single-threaded boot self-tests. The named-kobject registry got its
+threaded host test (`test_named_kobjects_threads`, 2026-12-19); these did
+not, because they block in the scheduler. Blocked on a host shim for
+`sched::MutexLock/Unlock`, `CondvarWaitCancellable`,
+`CondvarWaitTimeoutCancellable`, `CondvarBroadcast` and `SchedNowTicks` with a
+cancellation injector, plus guarding `KSemaphoreSelfTest` (HandleTable +
+klog) under `DUETOS_HOST_TEST` the way `NamedKObjectSelfTest` now is.
+**Acceptance:** `tests/host/test_ksemaphore_threads.cpp` runs N waiters
+against Release/TryRelease, cancel-vs-release and timeout-vs-release races,
+under TSan.
 
 ---
 
@@ -1068,14 +1127,48 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   and UAC 1.0/2.0 driver landed).
 - **DirectInput8 remaining surfaces:** XInput (state, rumble, battery,
   keystroke, enable) and DirectInput8 force-feedback effects are live;
-  remaining non-FF `IDirectInputDevice8` methods in `userland/libs/dinput8/`
-  carry `DX_HSTUB` (backlog: `ledger-roadmap:dinput8-hstub-residuals`).
+  `IDirectInputDevice8` has its real 32-slot dinput.h ABI with no `DX_HSTUB`
+  slots. What remains: buffered `GetDeviceData` (`DIPROP_BUFFERSIZE` event
+  queue), signalling the `SetEventNotification` handle, the action-map family
+  (`BuildActionMap`/`SetActionMap`/`EnumDevicesBySemantics`/`ConfigureDevices`),
+  `.ffe` effect files and device images (all honest `DIERR_UNSUPPORTED` stubs).
+- **Content-diff frame elision smoke is stale.** `tools/test/gfx-frames-clean-smoke.sh`
+  (idle virtio-gpu desktop under OVMF; `frames_composed` and `frames_clean`
+  must both climb) fails on main: the COM1 shell answers its `gfx` with
+  `DENIED: GFX REQUIRES ADMIN` (the smoke never logs in as admin; seen on a
+  local KVM debug boot). Past that, the desktop wallpaper animates by default
+  (History 6.20), so an idle recompose repaints a dirty rect and is likely
+  counted as partial, not clean (not yet measured). Fix: a read-only counter
+  path the smoke can read without admin (or an admin login in the smoke),
+  boot the smoke with `motion=off`, then a CI job. Until then the
+  smoke is the one `PENDING_FIX` entry in `tools/test/test-tool-test-wiring.py`;
+  the change that wires it deletes that entry. PROOF: the smoke passes in CI.
 
 ### Tier 3 — hardware needed to be a daily driver
 
 - **Power management (residuals):** SeaBIOS S3 (including NVMe/AHCI/NIC
   quiesce+resume and SMP AP park/resume) is live; UEFI/OVMF S3 resume is
   unproven (OVMF never re-enters the waking vector) and S0ix is untouched.
+- **S3 resume participants for xHCI, HDA, display, virtio-blk, SDHCI,
+  USB4, the IOMMU and the TPM:** each now vetoes S3 (`VetoScope::S3Only`,
+  `kernel/power/suspend_vetoes.cpp`), so UI Sleep refuses by name on any
+  machine that has one. Lifting a veto needs a real prepare/resume pair:
+  xHCI ring + port re-init, HDA CORB/RIRB + stream + codec restore,
+  display mode-set restore, virtio-blk virtqueue re-init, SDHCI host +
+  card re-init, USB4 NHI ring restore, IOMMU register save/restore, and a
+  TPM participant that sends `TPM2_Shutdown(STATE)` (a new allow-listed
+  command in `tpm_wire.h`) so the wake resumes with `Startup(STATE)`.
+  Before the display veto is lifted, the class scan must become
+  default-deny (veto any PCI function no participant claims). PROOF:
+  `s3-cycle-smoke.sh` with the veto removed still resumes, and the device
+  works after wake.
+- **TPM2_Shutdown(CLEAR) on reboot / power-off:** no shutdown hook sends
+  it, so every reboot and halt counts as a disorderly shutdown for the
+  TPM's dictionary-attack accounting. Needs `kCcShutdown` on the
+  `tpm_wire.h` allow-list and a `ControllerOff` hook in
+  `power/shutdown_hooks.cpp`. PROOF: a swtpm QEMU boot whose
+  `[shutdown] prepare done` is preceded by a successful TPM2_Shutdown
+  response.
 - **CPU frequency scaling — idle governors & silicon proof:** reading,
   P-state selection, clamped EPP, and `IpiCallEach` broadcast are live behind
   `cpufreq=tune` + `kCapPowerTune`; remaining work: enabling HWP where
@@ -1083,11 +1176,11 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   and real-silicon MSR validation.
 - **Full-disk encryption (residual):** block-layer FDE volume integration
   (kernel CRB/AES-256-GCM policy tier landed in `tpm_crb_fde.{h,cpp}`).
-- **Measured boot (residual):** `tpm.baseline=seal` after deleting
-  `TPMBASE.DAT` re-provisions without owner authorisation (`// GAP:` in
-  `tpm_measure.h`), and nothing has run against a physical TPM/swtpm
-  (backlog: `ledger-roadmap:tpm-baseline-reseal-gap`,
-  `drivers-misc:tpm-baseline-reprovision`).
+- **Measured boot (residual):** nothing has run against a physical TPM/swtpm,
+  and the TPM owner auth is empty, so another OS can undefine NV `0x018D0E02`
+  (the baseline epoch counter). The cmdline `tpm.baseline=seal` no longer
+  re-provisions over an existing counter; the re-seal is `tpm baseline reseal
+  confirm` (admin, local console, password retyped on the hardware keyboard).
 - **Secure Boot chain verification.**
 - **Bluetooth / Touchpad / UVC / Printer / SDHCI / USB4 / Wired NICs / NPU
   (HW bring-up residuals):** freestanding protocol/driver stacks and host
@@ -1111,6 +1204,8 @@ TRIM/discard, multi-namespace NVMe, software RAID, `fs_watch`, SMB2/3 client,
 disk quotas, and NFSv3 client have all landed — see owning pages under
 `wiki/filesystem/` and `wiki/networking/`.)
 
+- **In-place FAT32 folder move.** Files renames and moves a folder by copying the whole tree and then removing the source (`trash.cpp` `DirMove`), so it costs time and free space in proportion to the folder and leaves both trees if interrupted; copies carry no timestamps or attribute bits; trees deeper than 16 levels or folders with 128 or more entries are refused; a folder rename that changes letter case only is refused (`GAP:` in `files.cpp` `TrashJobWorker`). An in-place directory-entry move with a `..` rewrite in `kernel/fs/fat32` would make it constant-time (`GAP:` in `trash.cpp` above `TreeWork`). Also open: ImageView opening images from memory (RAM / DuetFS / Trash images open in HexView).
+- **Notes save off the compositor lock.** `notes_persist.cpp` `SaveConfirmed` / `NotesSave` make FAT32 calls under the compositor lock, and those wait for the volume without a bound; while the Files worker holds the volume for a folder-tree copy / move / delete, Ctrl+S in Notes freezes every window until the job ends. Run the save on a worker like the Files job (or take a short bounded volume hold, which needs the save path's serial lines moved out of the hold); a single-file Files copy / move is also screened before the volume hold, not under it (`files.cpp` `TrashJobWorker`).
 - **Memory-mapped file completeness.** (e.g. past-EOF mapped pages are not
   unmapped on truncate, no frame->PTE reverse map; backlog:
   `mm-proc-sched:truncate-mapped-sigbus`)
@@ -1118,8 +1213,7 @@ disk quotas, and NFSv3 client have all landed — see owning pages under
 
 ### Tier 5 — networking
 
-(TLS 1.3 + mTLS/PSK/OCSP, dual-stack IPv6 + NDP/SLAAC, WireGuard, QUIC/HTTP3,
-DoH, mDNS, and `http_pool` have landed — see [Network Stack](../networking/Network-Stack.md).)
+(TLS 1.3 + mTLS/PSK/OCSP, dual-stack IPv6 + NDP/SLAAC, and `http_pool` have landed; WireGuard is wired to a UDP transport (`wg up`, off by default; live interop against a reference peer and a two-node QEMU smoke are PROOF pending); DoH and mDNS are wired into name resolution (`resolver`: `.local` via one-shot mDNS, opt-in strict DoH, opt-in mDNS responder; AAAA and a boot-time TLS verifier for DoH remain open); the RDP TCP listener exists, off by default, behind an access-key pre-handshake (server-side TLS/CredSSP and stock-client interop remain open); QUIC is still a codec library with no caller: owner decision 12 requires one, and follow-up lane L13b-quic-caller builds it — see [Network Stack](../networking/Network-Stack.md) and [WireGuard](../networking/WireGuard.md).)
 
 - **IPv6 deferred items:** MLD multicast and IPv6 fragment reassembly.
 - **NAT + bridging.** (The firewall / packet filter and WPA3-SAE
@@ -1156,7 +1250,20 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   landed).
 - **Checkpoint / restore (residual):** live multi-thread process
   freeze/rehydrate (`DKCP` codec, A/B VFS stream, and `SYS_CHECKPOINT_OP = 238`
-  landed).
+  landed). Until it lands, `SYS_CHECKPOINT_OP` stores only a caller-supplied
+  register record and payload; a save with no register record (a live-capture
+  request, and so `checkpoint save <pid> <path>`) returns `-ENOSYS` /
+  `Unsupported`.
+- **env-monitor SCI arming vs the ~17 s headless auto-poweroff.** The
+  `env-monitor` task (Normal priority) only gets CPU once the boot task winds
+  down, which in a headless QEMU boot is about when a pre-existing automatic
+  ACPI poweroff fires (see [Environment](../kernel/Environment.md) "Live-test
+  caveat"). When it loses that race, `tools/test/env-powerbtn-smoke.sh` either
+  never sees `[acpi/sci] armed` or sees it too late to land the button press,
+  and SKIPs; CI sets `DUETOS_SMOKE_STRICT=1`, so the
+  `tool-smokes (env-powerbtn-smoke.sh)` leg then fails (exit 2). Fix: find what triggers the auto-poweroff and stop it in
+  the smoke boot, or arm the SCI before the boot task idles. PROOF: the strict
+  leg passes on 10 consecutive CI runs.
 
 ### Tier 7 — the differentiator
 
@@ -1166,7 +1273,8 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   execution and ARM64 boot bring-up (freestanding VT-x/AMD-V/EPT/NPT/VMM
   and AArch64 GICv3/MMU/Timer/PL011/PSCI landed).
 - **Package manager & RDP (residual):** (backlog: `net-core:rdp-server-no-listener`,
-  `userland-apps:duet-pkg-scaffold`) live network RDP transport and
+  `userland-apps:duet-pkg-scaffold`) live network RDP transport (needs server-side
+  TLS/CredSSP + certificate provisioning first; any listener ships off by default) and
   external package repo fetch (`duet-pkg`, authenticated RDP server,
   multi-user session switch, AT-SPI/IME/locale stack landed).
 
@@ -1181,3 +1289,100 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - Re-run `tools/test/pe-compat-survey.py` after Tier 1 items: it measures
   which real binaries each change actually unblocked, turning "what next"
   into a measurement instead of a guess.
+
+### FAT32 - directory listing caps (open)
+
+- Linux `getdents` / `getdents64` need a windowed readdir: today a dirfd opens
+  through `DirSnapshotOpenFull` (whole directory, 4096-entry cap, a larger
+  FAT32 directory fails to open). Needs a `d_off` that stays valid across
+  windows (the raw record ordinal) and a refill under `win32_file_lock`
+  (ledger FL-66).
+- Fixed 32..64-entry caps in display/shell callers of the legacy
+  `Fat32ListDirByCluster` (ledger FL-66).
+- Each window refill re-walks the FAT chain from the directory start
+  (quadratic in clusters for very large directories); a cluster hint in the
+  cursor would fix it.
+- Every identified FAT32 route write (`Fat32WriteAtSlot`) reads the file's
+  directory record 2-3 more times than a bare overwrite: the entry resolve,
+  the resolve inside `Fat32WriteInPlace` / `Fat32AppendAtSlot`, and the
+  trailing `Fat32EntryAtSlot` for the caller's entry. One resolved
+  `RecordLoc` passed down the nested calls would remove the repeats.
+
+### FAT32 - leaked-cluster reclamation and Linux write(2) extend (open)
+
+- `Fat32LeakUnpublished` (`fat32_write.cpp`): clusters leaked after an
+  unknown-status failed write are never reclaimed online; needs a mount-time
+  reachability scan (ledger FL-64).
+- Linux `write(2)`/`pwrite(2)` on a slot-identified FAT32 fd (`syscall_io.cpp`)
+  should use `Fat32WriteAtSlot` so a racing truncate extends instead of EIO
+  (ledger FL-65).
+
+### KASLR on the supported GRUB/Multiboot2 boot path
+
+- **Residual:** the kernel image is slid only when the experimental UEFI
+  direct loader (`boot/uefi/main.cpp`) hands off with `kDuetosUefiBootMagic`.
+  The release ISO and installer boot through GRUB + Multiboot2, where
+  `KaslrGetKernelSlide()` is 0. Either make the kernel self-relocate from
+  its Multiboot2 entry, or promote the direct loader to a required CI gate
+  (full-handoff smoke) and ship it.
+- **Owner:** `kernel/security/kaslr.cpp`, `kernel/core/boot_bringup.cpp`,
+  `boot/uefi/`.
+
+### diff-boot-smoke: Bochs row D (added 2026-12-19)
+
+- The QEMU rows A-C of `tools/test/diff-boot-smoke.sh` gate the job. The Bochs row D (`bochs-smoke.sh`) is advisory because on main it logs no `[smoke]` sentinels, so its canonical set is empty. Fix the Bochs serial capture (or the profile's Bochs path), then flip row D to `advisory=0` in the `ROWS` table and in `tools/test/test-diff-boot-gate-contract.py`. Exit: row D rc=0 with a canonical set equal to rows A-C on 10 consecutive main runs. Delete this item.
+
+### CI: gate publish-rolling on gfx-clean-smoke (added 2026-12-19)
+
+- Add `gfx-clean-smoke` to `needs:` of `publish-rolling` and `pre-publish-lifetime-snapshot` in `.github/workflows/build.yml`, and to the expected set in `tools/test/test-publish-rolling-gate-contract.py`. Exit: the job is green on 10 consecutive main runs (it has none yet). The smoke needs `autologin=1` and so runs the debug kernel; when owner decision 2 lands the release-kernel smokes stay unaffected. Delete this item.
+
+### Integer-UBSan: latent `i-- > 0` loops (added 2026-12-19)
+
+- `for (u32 i = n; i-- > 0;)` wraps `i` once when the loop finishes, which the `-fsanitize=integer` family reports. The bringup boot of `x86_64-debug-san` is clean (gated by `tools/check-ubsan-reports.py`); these sites run only in other profiles or on rare paths and are not yet rewritten as `for (u32 r = n; r > 0; --r) { const u32 i = r - 1; ... }`: `kernel/crypto/bigint.cpp` (lines 168, 185, 292, 402, 418, 482), `kernel/crypto/p256.cpp` (166, 326), `kernel/fs/fat32_write.cpp` (1184), `kernel/fs/gpt.cpp` (83), `kernel/fs/installer_rollback.h` (56, 69), `kernel/fs/system_volume.cpp` (182), `kernel/mm/slab.cpp` (245), `kernel/net/bluetooth/smp_crypto.cpp` (237, 402), `kernel/subsystems/win32/registry.cpp` (2299), and the `ipc`/`sysv_ipc`/`sock_iocp`/`thread_syscall` deadline helpers that still spell `static_cast<i64>(now - deadline) >= 0` (use `util::CounterReached` from `kernel/util/wrap_arith.h`). Exit: a multi-profile `x86_64-debug-san` sweep reports zero. Delete this item.
+
+### AArch64 early-memory follow-ups
+
+- AArch64 unmap primitive (`AsUnmap`): a failed `SysMmap` leaves its partially mapped pages mapped and charged until exit (`// GAP:` in `kernel/arch/aarch64/hw/user.cpp`).
+- aarch64: per-thread TPIDR_EL0 (EL0 TLS): `AArch64ContextSwitch` (`kernel/arch/aarch64/context_switch.S`) does not save or restore TPIDR_EL0, so EL0 TLS is unusable and a value one EL0 thread writes is visible to the next EL0 thread scheduled on that CPU (a cross-process channel). Fix: save/restore it in the reserved `+0x68` slot of `ThreadContext`, zero it for new threads, define fork/clone inheritance (fork inherits; a set-TLS syscall sets it) and add an EL0 proctest where two processes' values survive repeated yields on one CPU; then remove the GAP in `context_switch.S` and the README Known-gaps clause.
+- `kBootInfoFlag` truncation bit: the UEFI loader cannot tell the kernel its memory map was cut (`// GAP:` in `boot/uefi/main.cpp`).
+
+### Authenticated time and AEAD CryptoAPI (LSEC-sec-crypto)
+
+- Authenticated time: SNTP is unauthenticated, so a forged step within `kNtpMaxStepSecs` (48 h) of a plausible RTC still lands (`// GAP:` in `kernel/apps/settings_datetime.cpp`). Fix: NTS (RFC 8915) over the in-tree TLS stack, or agreement across at least three SNTP servers. The release floor (`kernel/time/realtime_floor.h`) is a hand-bumped constant; bump it at every release, never backwards.
+- bcrypt AES-GCM / CCM (`BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO`) and `BCRYPT_BLOCK_PADDING` (PKCS#7): currently refused with `STATUS_NOT_SUPPORTED` (`// GAP:` in `userland/libs/bcrypt/bcrypt.c`).
+- Password KDF memory: new Argon2id records use 512 KiB / t=3 because `kArgon2idMaxMemKib` is 1 MiB (argon2id.h) and a contiguous 16-64 MiB `KMalloc` per login and per decoy verify is a risk in the 128 MiB kernel heap shared with an SxS cache of up to 80 MiB. Owner decision 7 targets 64 MiB (floor 16 MiB under a hypervisor or low RAM); it follows L20's kdf-memory-cap item (raise the cap, add a dedicated page-backed arena).
+- KDF cheap profile gate: `kBootSelfTests && IsEmulator()`. The published `duetos-debug.iso`, `duetos-debug-fast.iso` and `duetos-release-audit.iso` all build with `DUETOS_BOOT_SELFTESTS=ON`, so installing one under KVM, VMware or Hyper-V still persists 64 KiB / t=2 Argon2id and 1000-iteration PBKDF2 records (GAP). They are re-hashed on the first login under a production image (`PasswordHashBelowDefaults`). Fix: narrow the gate to TCG only or to the auth self-test window.
+- NTP residuals (LSEC-sec-crypto): the era pivot plus `NtpStepAllowed` runs when the time is applied, not in `NtpOnUdp`, so an on-path responder can win the race with a far-future reply and the genuine answer to that query is lost (one-shot, fail-closed denial of service). When the RTC is below the release floor `NtpStepAllowed` accepts anything up to floor+2^32 s (about year 2162); later SNTP steps are then outside 48 h, so the clock stays wrong and certificates read as expired until an admin sets it by hand. Neither is a trust bypass.
+- DRSH authentication: the PBKDF2-PSK handshake is still to be replaced by SPAKE2+ (owner decision 8); the frame layer is already v2 (direction + sequence bound into the MAC).
+
+### Win32 userland follow-ups (LG-win32-userland-libs, added 2026-12-19)
+
+- **CreateProcess hProcess is a raw PID (triage-E B10).** `CreateProcessA/W` (`userland/libs/kernel32/kernel32_fs.c`) store the child PID in `PROCESS_INFORMATION.hProcess`, so `WaitForSingleObject`, `GetExitCodeProcess`, `TerminateProcess` and `CloseHandle` act on a number, not a handle. Fix: `kernel/subsystems/win32/spawn_syscall.cpp` already returns a process handle alone (`kProcessSpawnFlagOutProcess`, `spawn_syscall.h`) or a thread handle alone, but CreateProcess needs both together and it rejects `OutThread | OutProcess` (`spawn_syscall.cpp` around line 616), and the kernel32 wait/exit-code paths need a process-handle branch. Exit: a host or QEMU test that waits on `hProcess` and reads the child exit code. **Owner:** kernel Win32 subsystem (`spawn_syscall.cpp`) plus kernel32 (`kernel32_fs.c`, L23's file); no 2026-12-19 lane owns it.
+- **PE32 C++ catch (B34 rest).** `__CxxFrameHandler3` in `userland/libs/vcruntime140_32/vcruntime140_32.c` returns ExceptionContinueSearch (`// GAP:`), so a 0xE06D7363 throw is never caught and `__scrt_common_main_seh`'s `_seh_filter_exe` exits the app. Exit: an MSVC-built PE32 fixture with try/catch that returns from its catch block.
+- **Remaining `& 0xFF` name narrowing.** These still mask UTF-16 code units, so distinct names can alias: `kernel32_fs.c` `NormalizePathW` (FindFirstFileW and friends), `GetFileAttributesW` and `GetTempFileNameW` (L23's file); `kernel32_32_sync.c` (named PE32 sync objects); `kernel32_32.c` (two path/module-name copies). Route them through `Win32WidePathToNarrow` / `Duet32WideToAscii` and fail on a code unit above 0xFF.
+- **WinHTTP upload body.** `WinHttpWriteData` reports bytes as written without sending them, and `WinHttpSendRequest` sends `lpOptional` without a Content-Length unless the caller supplies one (`dwTotalLength` is ignored). A `lpOptional` body above 1500 bytes used to be cut short silently by the kernel stream-send clamp (`kDgramStageInline`); the body and wire block are now looped out whole, but the Content-Length gap stays.
+
+### ResourceDomain frame + tick charging
+
+- Spawn budgets are clamped per process (`ProcessDeriveSpawnBudgets`), so a spawn tree's aggregate frames and ticks still grow with fan-out. Charge frames and ticks to the spawn-tree ResourceDomain (touches `AddressSpaceMapUserPage` and the scheduler tick charge). `// GAP:` in `kernel/proc/process.cpp` and `kernel/syscall/syscall.cpp`.
+
+### Cgroup tree mutation by kCapDebug holders
+
+- `mkdir`/`rmdir` under `/sys/fs/cgroup` admit any `kCapDebug` holder (`CanMutateCgroup`), so a developer-role debugger can fill the 32-node pool with empty cgroups or remove an empty cgroup a supervisor prepared. Limit writes and `cgroup.procs` are already narrowed by `ProcessMayDebug`; narrow `mkdir`/`rmdir` the same way (members of the parent subtree) or give the debugger a per-domain node quota. `// GAP:` at `CanMutateCgroup` in `kernel/subsystems/linux/cgroup_linux.cpp`.
+- A limit write on a cgroup with no live member passes `CallerMayLimitCgroup`, so a `kCapDebug`-only holder can pre-set `pids.max`/`memory.max`/`cpu.max` on an empty cgroup a supervisor made and fills later. Record the creating domain on the cgroup node (`kernel/proc/cgroup.h`) and refuse limit writes on a cgroup the caller did not create. The member check and the write (limit or `cgroup.procs` attach) are also two critical sections; do both under one cgroup-table visit once the node carries what the check needs. `// GAP:` at `CallerMayLimitCgroup` and `CallerMayPopulateCgroup`.
+- Linux IPC pools: one scope may hold `kLinuxIpcPerScopeObjectCap` (4) of each 8-slot shm/sem/msg/mq pool, so two cooperating scopes (two separately launched apps, or processes on the `MakeProcessFallbackNamedScope` fallback) can still exhaust a family for everyone. Grow the pools or charge objects to a per-user quota. `// GAP:` in `kernel/subsystems/linux/linux_ipc_scope.h`.
+
+### Foreground grant minted only for user-action launches
+
+- `ProcessCreate` mints the one-shot foreground grant for every spawn by a kernel task and every child of a `kCapInput` holder, so a process (re)spawned while the user is idle can take the foreground once. Carry a launch-context token on user-action spawns (Files, desktop, shell, launcher) and mint from it; the same token gives the child of a foreground untrusted parent its grant. `// GAP:` in `ProcessCreate` (`kernel/proc/process.cpp`).
+- Crypto KDF result checks (LG-crypto-kat-ct): `Pbkdf2HmacSha1/256` and `HkdfSha256Extract` return `bool` but are not `[[nodiscard]]`, and these callers ignore it: security/password_hash.cpp (create/verify/migrate paths), net/drsh/drsh_auth.cpp, net/tls13.cpp, net/quic.cpp, net/wireless/wpa3_sae.cpp, and `WpaPmkDerive` (void cast). Today the verify paths pre-check iterations and nulls so nothing is exploitable; add `[[nodiscard]]` and make each caller fail closed (a dropped pre-check would otherwise compare an uninitialised buffer). Once callers check results, latch a failed HKDF boot KAT like `RsaPrimitiveTrusted` in rsa.cpp (HkdfSha256Extract/Expand return false) with a forced-failure host test (`GAP` in hkdf.cpp).
+- tls13.cpp HKDF-Expand fallback (L12): `kernel/net/tls13.cpp` (about lines 193-223) keeps a hand-rolled HKDF-Expand for info > 256 and a stale comment about `HkdfSha256Expand`'s 256-byte cap. `HkdfSha256Expand` now has no info limit, so delete the fallback and call it directly.
+- Table-based AES on secret keys: `kernel/net/wireless/eapol.cpp` (about lines 50-88, KCK S-box lookups, L12) and `userland/libs/bcrypt/bcrypt.c` (about lines 219-282, LSEC-sec-crypto) still index an S-box by secret data (cache-timing). Move eapol.cpp onto `crypto/aes.cpp` + `aes_cmac.cpp` (host targets and fuzz Makefile need the sources added); bcrypt.c is userland C and needs its own constant-time AES. Also tracked in `docs/handoff/deep-pass-2026-12-10-ledger.md`.
+- IOMMU REQUIRE bypass (LG-iommu-hardening): under DUETOS_IOMMU_REQUIRE, `iommu=off` or the `hw-safe=1` default still takes the skip branch in boot_bringup.cpp before the firmware-table verdict, and an absent or checksum-hidden DMAR leaves the vendor None (unprotected boot). Fix: make the skip branch fail closed under REQUIRE and checksum-validate the DMAR in AcpiFindTablePhys consumers. Also: AMD strict + FAULT_PROBE iommu-smoke fails at base and HEAD (untracked until now).
+- Job-terminate recheck (S22 residual): `SysJobTerminate` and `sched::SchedTerminateJob` kill foreign members without re-checking `kCapDebug`, so membership acquired while a (time-limited) `kCapDebug` lease was live outlives revocation, and job inheritance extends it to the target's future children. Record foreign members at assign time and recheck at terminate. Also update the `SYS_JOB_ASSIGN` row in `abi/native_syscalls.json` (it still declares no capabilities and no handle argument) and regenerate.
+- int 0x2E NT gate (S29 residual): `nt_dispatch.cpp` is not installed in the IDT and passes the raw NT-ABI frame to `SYS_NT_INVOKE`, which expects the NT number in rdi and arguments in rsi/rdx/r10/r8, so the gate would dispatch with shifted arguments. The `thunks_table.inc` Nt/ZwSetInformationThread rows still map to `kOffReturnStatusNotImpl` (the ntdll facade is the live path).
+
+### FAT32 trust boundary follow-ups (LG-fat32-trust-boundary)
+
+- S14 boot-time seed: `Fat32OwnedRegistrySetEnforced`, `SetGenerationSource` and `Add` (`kernel/fs/fat32_reserved.cpp`) have no caller outside that file, so a disk that copies a DuetOS volume id and label still mounts as owned and writable. Seed the registry from the volumes DuetOS formatted or installed, turn enforcement on at boot, and add the forged-image-mounts-read-only test. Triage-B S14 stays OPEN until then.
+- S10 for the other readers: `Fat32ReadAt` and `Fat32ReadFileStream` (`kernel/fs/fat32_read.cpp`) still read a stale snapshot's first cluster and size with no slot identity recheck; both feed process loading (`kernel/proc/spawn.cpp`). Apply the same Fat32TrackResolve/Fat32RecordLoad recheck `Fat32ReadFile` does.

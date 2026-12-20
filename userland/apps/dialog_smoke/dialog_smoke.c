@@ -14,21 +14,11 @@
  *   BUTTON  (class 0x0080)  id=1    "OK"       (IDOK)
  *   BUTTON  (class 0x0080)  id=2    "Cancel"   (IDCANCEL)
  */
-#include <windows.h>
+#include "smoke_common.h"
 
 /* ------------------------------------------------------------------ */
 /*  Helpers                                                           */
 /* ------------------------------------------------------------------ */
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
 
 /* Track failures observed inside the dialog proc. */
 static int g_initFired = 0;
@@ -244,14 +234,14 @@ static DWORD BuildTemplate(unsigned char* buf, DWORD bufSize)
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[dialog_smoke] starting\r\n");
+    SmokeOut("[dialog_smoke] starting\r\n");
 
     /* Build the in-memory dialog template. */
     __attribute__((aligned(4))) unsigned char tmpl[512];
     DWORD tmplSize = BuildTemplate(tmpl, sizeof(tmpl));
     (void)tmplSize;
 
-    Out("[dialog_smoke] template built\r\n");
+    SmokeOut("[dialog_smoke] template built\r\n");
 
     /* Launch the modal dialog. The DlgProc posts IDOK to itself
      * during WM_INITDIALOG, so this returns without user input. */
@@ -263,37 +253,33 @@ void __cdecl mainCRTStartup(void)
 
     /* --- Report sub-checks ------------------------------------ */
 
-    Out("[dialog_smoke] WM_INITDIALOG fired    = ");
-    Out(g_initFired ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[dialog_smoke] WM_INITDIALOG fired    = ");
+    SmokeExpect(g_initFired, "PASS\r\n", "FAIL\r\n");
 
-    Out("[dialog_smoke] GetDlgItem(IDOK)       = ");
-    Out(g_getDlgItemOk ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[dialog_smoke] GetDlgItem(IDOK)       = ");
+    SmokeExpect(g_getDlgItemOk, "PASS\r\n", "FAIL\r\n");
 
-    Out("[dialog_smoke] GetDlgItem(100)        = ");
-    Out(g_getDlgItemStatic ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[dialog_smoke] GetDlgItem(100)        = ");
+    SmokeExpect(g_getDlgItemStatic, "PASS\r\n", "FAIL\r\n");
 
-    Out("[dialog_smoke] DialogBox returned IDOK = ");
-    Out(ret == IDOK ? "PASS\r\n" : "FAIL\r\n");
+    SmokeOut("[dialog_smoke] DialogBox returned IDOK = ");
+    SmokeExpect(ret == IDOK, "PASS\r\n", "FAIL\r\n");
 
     /* --- Final verdict ---------------------------------------- */
 
-    if (g_initFired && g_getDlgItemOk && g_getDlgItemStatic && ret == IDOK)
+    if (!(g_initFired && g_getDlgItemOk && g_getDlgItemStatic && ret == IDOK))
     {
-        Out("[ring3-dialog-smoke] PASS\r\n");
-    }
-    else
-    {
-        Out("[ring3-dialog-smoke] FAIL checks:");
+        SmokeFail("[dialog_smoke] failed checks:");
         if (!g_initFired)
-            Out(" WM_INITDIALOG-missing");
+            SmokeOut(" WM_INITDIALOG-missing");
         if (!g_getDlgItemOk)
-            Out(" GetDlgItem(IDOK)-null");
+            SmokeOut(" GetDlgItem(IDOK)-null");
         if (!g_getDlgItemStatic)
-            Out(" GetDlgItem(100)-null");
+            SmokeOut(" GetDlgItem(100)-null");
         if (ret != IDOK)
-            Out(" DialogBox-retval-wrong");
-        Out("\r\n");
+            SmokeOut(" DialogBox-retval-wrong");
+        SmokeOut("\r\n");
     }
 
-    ExitProcess(0);
+    SmokeFinish("ring3-dialog-smoke");
 }

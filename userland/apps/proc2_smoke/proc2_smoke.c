@@ -7,21 +7,11 @@
  *   GetProcessHandleCount
  *   GetProcessIoCounters (skipped — needs IO_COUNTERS)
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[proc2_smoke] starting\r\n");
+    SmokeOut("[proc2_smoke] starting\r\n");
 
     HANDLE me = GetCurrentProcess();
 
@@ -29,34 +19,33 @@ void __cdecl mainCRTStartup(void)
     {
         DWORD ec = 0;
         BOOL ok = GetExitCodeProcess(me, &ec);
-        Out("[proc2_smoke] GetExitCodeProcess  = ");
-        Out(ok && ec == STILL_ACTIVE ? "PASS (STILL_ACTIVE)\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[proc2_smoke] GetExitCodeProcess  = ");
+        SmokeExpect(ok && ec == STILL_ACTIVE, "PASS (STILL_ACTIVE)\r\n", "FAIL\r\n");
     }
 
     /* GetPriorityClass. */
     {
         DWORD pc = GetPriorityClass(me);
-        Out("[proc2_smoke] GetPriorityClass    = ");
-        Out(pc != 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[proc2_smoke] GetPriorityClass    = ");
+        SmokeExpect(pc != 0, "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetProcessAffinityMask. */
     {
         DWORD_PTR proc_mask = 0, sys_mask = 0;
         BOOL ok = GetProcessAffinityMask(me, &proc_mask, &sys_mask);
-        Out("[proc2_smoke] GetProcessAffinityMask = ");
-        Out(ok ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[proc2_smoke] GetProcessAffinityMask = ");
+        SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetProcessHandleCount. */
     {
         DWORD cnt = 0;
         BOOL ok = GetProcessHandleCount(me, &cnt);
-        Out("[proc2_smoke] GetProcessHandleCount = ");
-        Out(ok ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[proc2_smoke] GetProcessHandleCount = ");
+        SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
     }
 
-    Out("[proc2_smoke] done\r\n");
-    Out("[ring3-proc2-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[proc2_smoke] done\r\n");
+    SmokeFinish("ring3-proc2-smoke");
 }

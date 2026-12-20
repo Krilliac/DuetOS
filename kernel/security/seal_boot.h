@@ -44,6 +44,13 @@
  * auth's and rbac's persist mutexes.
  */
 
+#include "util/types.h"
+
+namespace duetos::fs::fat32
+{
+struct Volume;
+}
+
 namespace duetos::security
 {
 
@@ -51,5 +58,15 @@ namespace duetos::security
 /// stores. Once per boot, after the FAT32 probe-all pass. Never panics, never
 /// refuses to boot.
 void SealBootAttach();
+
+/// The system volume the sealed key is bound to, if it is still the selected
+/// one with the same identity; nullptr when no store is attached or the
+/// selection changed (callers fail closed). Boot task or later.
+const fs::fat32::Volume* SealBootBoundVolume();
+
+/// out = HMAC-SHA256(K_auth, label). False (out untouched) unless the sealed
+/// store is unlocked this boot. Only security/seal_update_floor.cpp uses it
+/// (the update-floor record MAC key), so no second sealed key file exists.
+bool SealBootDeriveSubkey(const char* label, u8 out[32]);
 
 } // namespace duetos::security

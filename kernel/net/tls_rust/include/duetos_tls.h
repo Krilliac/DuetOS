@@ -36,7 +36,8 @@ extern "C"
         uint16_t sig_scheme;
         uint32_t params_len;
         uint16_t sig_len;
-        uint8_t server_pubkey[32];
+        uint8_t point_len; // 32 (x25519) or 65 (secp256r1 uncompressed)
+        uint8_t server_pubkey[65];
         const uint8_t* signature;
     } DuetosTlsServerKeyExchangeView;
 
@@ -60,8 +61,8 @@ extern "C"
         uint16_t legacy_version;   // must be 0x0303
         uint16_t selected_version; // 0x0304 iff supported_versions present, else == legacy_version
         uint16_t cipher;
-        uint16_t key_share_group; // 0x001D for ServerHello; selected_group for HRR; 0 if absent
-        uint8_t key_share[32];    // valid iff has_key_share
+        uint16_t key_share_group; // 0x001D or 0x0017 for ServerHello; selected_group for HRR; 0 if absent
+        uint8_t key_share[65];    // valid iff has_key_share: 32 bytes (x25519) or 65 (secp256r1)
         uint8_t has_key_share;    // 0/1
         uint8_t is_hrr;           // random == HelloRetryRequest magic
         uint8_t session_id_len;   // <= 32

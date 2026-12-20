@@ -1,9 +1,10 @@
 /*
  * DuetOS — Linux ABI: time / clock handlers.
  *
- * Sibling TU of syscall.cpp. Houses NowNs (the HPET-derived
- * nanoseconds-since-boot reading every Linux clock currently
- * bottoms out in) plus clock_gettime / gettimeofday / time /
+ * Sibling TU of syscall.cpp. Houses NowNs (time::MonotonicNs, the
+ * S3-rebased kernel monotonic clock every Linux clock and timer
+ * deadline bottoms out in; CLOCK_BOOTTIME adds time::BoottimeOffsetNs)
+ * plus clock_gettime / gettimeofday / time /
  * nanosleep / times / clock_getres / clock_nanosleep.
  *
  * CLOCK_REALTIME derives from the canonical time::RealtimeFiletime()
@@ -16,7 +17,6 @@
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/linux/linux_exit_work.h"
 
-#include "arch/x86_64/hpet.h"
 #include "arch/x86_64/timer.h"
 #include "time/tick.h"
 #include "time/timekeeper.h"
@@ -188,6 +188,7 @@ i64 CheckTimeSetCap()
     const core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEPERM;
+    // debug-access: not-required (system clock privilege; no foreign process involved)
     if (!core::ProcessHasCap(p, core::kCapDebug))
     {
         core::RecordSandboxDenial(core::kCapDebug);
@@ -203,6 +204,15 @@ u64 ClockAxisNowNs(LinuxClockAxis axis)
 {
     if (axis == LinuxClockAxis::Monotonic)
         return VdsoCoherentNs(/*realtime=*/false);
+    if (axis == LinuxClockAxis::Boottime)
+    {
+        // CLOCK_BOOTTIME = the coherent MONOTONIC reading + the S3 sleep
+        // total, so a process mixing a vDSO MONOTONIC read with a syscall
+        // BOOTTIME read never sees BOOTTIME < MONOTONIC.
+        const u64 mono = VdsoCoherentNs(/*realtime=*/false);
+        const u64 off = ::duetos::time::BoottimeOffsetNs();
+        return off > ~u64{0} - mono ? ~u64{0} : mono + off;
+    }
     const u64 wall = VdsoCoherentNs(/*realtime=*/true);
     if (axis != LinuxClockAxis::Tai)
         return wall;
@@ -292,23 +302,24 @@ u64 LinuxRealtimeNowNs()
     return RealtimeNs();
 }
 
-// Current nanoseconds since boot, derived from the HPET main
-// counter. Returns 0 if HPET didn't init (rare on modern x86).
+// Current monotonic nanoseconds: the kernel clocksource (TSC or HPET),
+// rebased across S3 by TimekeeperResume, i.e. the axis the Linux timer
+// deadlines use. The raw HPET counter this used to read restarts at 0 on
+// S3 resume (CLOCK_MONOTONIC stepped backwards) and reads 0 with no HPET.
+// Returns 0 when no clocksource is registered.
 u64 NowNs()
 {
-    const u64 counter = arch::HpetReadCounter();
-    const u32 period_fs = arch::HpetPeriodFemtoseconds();
-    if (period_fs == 0)
-        return 0;
-    // ns = counter * period_fs / 1_000_000 — split to avoid u64 overflow:
-    // (counter / 1_000_000) * period_fs + ((counter % 1_000_000) * period_fs) / 1_000_000.
-    // counter is typically < 2^40 and period_fs < 2^28, so direct
-    // multiply fits in u64 as long as counter < 2^36 — guard with
-    // the split form for safety over boot-time scales.
-    const u64 million = 1000000ull;
-    const u64 hi = (counter / million) * period_fs;
-    const u64 lo = ((counter % million) * period_fs) / million;
-    return hi + lo;
+    return ::duetos::time::MonotonicNs();
+}
+
+// CLOCK_BOOTTIME in ns: the MONOTONIC reading plus the S3 sleep total
+// (saturating). sysinfo(2).uptime and /proc/uptime are defined by Linux as
+// CLOCK_BOOTTIME, so they read this instead of NowNs().
+u64 BoottimeNowNs()
+{
+    const u64 mono = NowNs();
+    const u64 off = ::duetos::time::BoottimeOffsetNs();
+    return off > ~u64{0} - mono ? ~u64{0} : mono + off;
 }
 
 // Linux: clock_gettime(clk_id, ts). Fills struct timespec

@@ -12,6 +12,7 @@
 #include "drivers/video/blend_math.h"
 #include "drivers/video/font8x8.h"
 #include "drivers/video/render_stats.h"
+#include "drivers/video/ttf_raster.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/multiboot2.h"
@@ -417,7 +418,11 @@ void FramebufferInit(uptr multiboot_info_phys)
         }
     }
 
-    void* virt = mm::MapMmio(tag->addr, geom.total_bytes);
+    // Shared arena window: FramebufferReinit (the "framebuffer" domain
+    // restart) gets the boot mapping back instead of bump-allocating the
+    // whole surface again. A reused window keeps the PAT type the last
+    // bind programmed on it; the WC enable below re-applies it.
+    void* virt = mm::MapMmioShared(tag->addr, geom.total_bytes);
     if (virt == nullptr)
     {
         SerialWrite("[video/fb] MapMmio failed for framebuffer — disabled\n");
@@ -467,11 +472,9 @@ void FramebufferTeardown()
     // Mark the surface unavailable first so any draw call racing
     // with the teardown bails out at the !Available() guard.
     g_available = false;
-    // Drop every cached parameter. The MMIO arena is a bump
-    // allocator so the previous mapping leaks — documented as
-    // "cheap" (a 1024x768x32 buffer is 3 MiB out of a 512 MiB
-    // arena). A future slice that adds an actual unmap path can
-    // wire it in here.
+    // Drop every cached parameter. The mapping itself stays (the MMIO
+    // arena never reclaims VA): it is a mm::MapMmioShared window, so
+    // the next FramebufferInit of the same surface gets it back.
     g_info = FramebufferInfo{};
     g_color_layout = FramebufferDefaultBgrxLayout();
     g_wc_enabled = false;
@@ -569,7 +572,10 @@ bool FramebufferRebind(u64 phys, u32 width, u32 height, u32 pitch, u8 bpp)
         SerialWrite("\n");
         return false;
     }
-    void* virt = mm::MapMmio(phys, geom.total_bytes);
+    // Shared arena window: re-binding a surface that is already mapped
+    // (same aperture, same or smaller size) costs no arena. Such a window
+    // keeps the PAT type an earlier bind programmed on its pages.
+    void* virt = mm::MapMmioShared(phys, geom.total_bytes);
     if (virt == nullptr)
     {
         // MMIO arena (the kernel's MapMmio reservation pool) is
@@ -1557,6 +1563,32 @@ void FramebufferDrawChar(u32 x, u32 y, char ch, u32 fg, u32 bg)
     }
 }
 
+namespace
+{
+// A code point the 8x8 ROM font has no glyph for: paint it from the TTF
+// fallback fonts into the `cell` x `cell` square at (x, y), over `*bg` when
+// a background is given. Returns false, having painted nothing, when no
+// font has it; the caller then draws the placeholder box.
+// Same thread affinity as every TTF draw: paint path, CompositorLock held.
+// Text drawn outside that lock is ASCII (console cells, panic screens use
+// the per-character draws or plain ASCII strings) and never gets here.
+bool DrawFallbackCell(u32 x, u32 y, u32 cp, u32 fg, const u32* bg, u32 cell)
+{
+    if (Font8x8HasGlyph(cp) || !TtfAnyFontCanDraw(cp))
+    {
+        return false;
+    }
+    if (bg != nullptr)
+    {
+        FramebufferFillRect(x, y, cell, cell, *bg);
+    }
+    // A glyph that does not fit the rasteriser's scratch leaves the filled
+    // cell blank, which still reads as "one character here".
+    (void)TtfDrawGlyphInCell(x, y, cell, cell, cp, fg);
+    return true;
+}
+} // namespace
+
 void FramebufferDrawString(u32 x, u32 y, const char* text, u32 fg, u32 bg)
 {
     if (!g_available || text == nullptr)
@@ -1570,9 +1602,13 @@ void FramebufferDrawString(u32 x, u32 y, const char* text, u32 fg, u32 bg)
         {
             break;
         }
-        FramebufferDrawChar(cx, y, *text, fg, bg);
+        u32 cp = 0;
+        const char cell_ch = Font8x8NextCell(text, cp);
+        if (!DrawFallbackCell(cx, y, cp, fg, &bg, kGlyphWidth))
+        {
+            FramebufferDrawChar(cx, y, cell_ch, fg, bg);
+        }
         cx += kGlyphWidth;
-        ++text;
     }
 }
 
@@ -1611,9 +1647,13 @@ void FramebufferDrawStringTransparent(u32 x, u32 y, const char* text, u32 fg)
         {
             break;
         }
-        FramebufferDrawCharTransparent(cx, y, *text, fg);
+        u32 cp = 0;
+        const char cell_ch = Font8x8NextCell(text, cp);
+        if (!DrawFallbackCell(cx, y, cp, fg, nullptr, kGlyphWidth))
+        {
+            FramebufferDrawCharTransparent(cx, y, cell_ch, fg);
+        }
         cx += kGlyphWidth;
-        ++text;
     }
 }
 
@@ -1671,9 +1711,13 @@ void FramebufferDrawStringScaled(u32 x, u32 y, const char* text, u32 fg, u32 bg,
     {
         if (cx >= g_info.width || cell > g_info.width - cx)
             break;
-        DrawCharScaled(cx, y, *text, fg, bg, scale);
+        u32 cp = 0;
+        const char cell_ch = Font8x8NextCell(text, cp);
+        if (!DrawFallbackCell(cx, y, cp, fg, &bg, cell))
+        {
+            DrawCharScaled(cx, y, cell_ch, fg, bg, scale);
+        }
         cx += cell;
-        ++text;
     }
 }
 
@@ -1685,10 +1729,7 @@ u32 StringPixelWidthScaled(const char* text, u32 scale)
         scale = 1;
     if (scale > 8)
         scale = 8;
-    u32 n = 0;
-    while (text[n] != '\0')
-        ++n;
-    return n * kGlyphWidth * scale;
+    return Font8x8CellCount(text) * kGlyphWidth * scale;
 }
 
 void FramebufferDrawRect(u32 x, u32 y, u32 w, u32 h, u32 rgb, u32 thickness)

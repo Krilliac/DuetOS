@@ -30,7 +30,7 @@ without reading the whole agent context file.
 - **Boot**: UEFI-first (x86_64), with a secondary legacy-BIOS path only
   if/when a target machine demands it. No MBR-only code paths in new
   work.
-- **Memory**: 4-level paging (x86_64), NX, SMEP/SMAP, KASLR, per-process
+- **Memory**: 4-level paging (x86_64), NX, SMEP/SMAP, KASLR (UEFI-loader path only), per-process
   address spaces. Physical frame allocator + slab/buddy hybrid.
 - **Scheduler**: MLFQ + per-CPU runqueues, affinity, work-stealing.
   Real-time class reserved, not the default.
@@ -71,7 +71,7 @@ without reading the whole agent context file.
 - **Direct GPU drivers** for Intel / AMD / NVIDIA; Vulkan is the primary
   user-mode API.
 - **Capability-based IPC**; no setuid.
-- **W^X, ASLR, SMEP/SMAP, KASLR, CFI** enforced from day one.
+- **W^X, ASLR, SMEP/SMAP** enforced from day one; KASLR on the UEFI direct-loader path only; CFI planned (not enabled).
 
 ## Related Pages
 

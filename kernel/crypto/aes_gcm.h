@@ -67,6 +67,21 @@ bool AesGcm128Encrypt(const u8 key[kAes128KeyBytes], const u8 iv[kGcmIvBytes], c
 bool AesGcm128Decrypt(const u8 key[kAes128KeyBytes], const u8 iv[kGcmIvBytes], const u8* aad, u32 aad_len, const u8* ct,
                       u32 ct_len, const u8 tag[kGcmTagBytes], u8* pt);
 
+/// Expected values for the boot KAT (NIST SP 800-38D vectors 1 and 2). Exposed
+/// so a host test can run the same checker against a deliberately wrong
+/// expectation and prove a failing KAT fires the boot-verdict probe.
+struct AesGcmSelfTestExpect
+{
+    u8 v1_tag[kGcmTagBytes];
+    u8 v2_ct[16];
+    u8 v2_tag[kGcmTagBytes];
+};
+extern const AesGcmSelfTestExpect kAesGcmSelfTestExpect;
+
+/// Run the boot KAT against `want`. A mismatch prints `[aes-gcm] FAIL <step>`
+/// and fires `ProbeId::kBootSelftestFail`; a pass prints `[aes-gcm] PASS`.
+void AesGcmSelfTestWith(const AesGcmSelfTestExpect& want);
+
 void AesGcmSelfTest();
 
 } // namespace duetos::crypto

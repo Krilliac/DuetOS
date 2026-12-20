@@ -74,7 +74,9 @@ constexpr bool Ipv4AddressIsUsableUnicast(Ipv4Address address)
 
 constexpr u32 Ipv4PrefixMask(u8 prefix_length)
 {
-    return prefix_length == 0 || prefix_length > 32 ? 0 : 0xFFFFFFFFu << (32 - prefix_length);
+    return prefix_length == 0 || prefix_length > 32
+               ? 0u
+               : (prefix_length == 32 ? 0xFFFFFFFFu : ~(0xFFFFFFFFu >> prefix_length));
 }
 
 constexpr bool Ipv4AddressSameSubnet(Ipv4Address left, Ipv4Address right, u8 prefix_length)

@@ -31,7 +31,9 @@
 # Env:     DUETOS_PRESET (default x86_64-release)
 #          PB_ARMED_WAIT_SECS  max secs to wait for [acpi/sci] armed (40)
 #          PB_OBSERVE_SECS     secs to watch for the sentinel post-press (8)
-# Exit:    0 = PASS or SKIP (message says which); 1 = FAIL.
+#          DUETOS_SMOKE_STRICT=1  a SKIP exits 2 instead of 0 (CI sets this)
+# Exit:    0 = PASS, or SKIP without DUETOS_SMOKE_STRICT; 1 = FAIL;
+#          2 = SKIP under DUETOS_SMOKE_STRICT.
 
 set -uo pipefail
 
@@ -39,7 +41,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PRESET="${DUETOS_PRESET:-x86_64-release}"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 ISO="${BUILD_DIR}/duetos.iso"
-LOG="$(mktemp /tmp/env-powerbtn-XXXX.log)"
+LOG="$(mktemp "${TMPDIR:-/tmp}/env-powerbtn-XXXX.log")" # kept on FAIL / strict SKIP
 ARMED_WAIT="${PB_ARMED_WAIT_SECS:-40}"
 OBSERVE="${PB_OBSERVE_SECS:-8}"
 
@@ -64,7 +66,19 @@ trap cleanup EXIT
 
 say()  { echo "[pb-smoke] $*"; }
 pass() { echo "PASS: $*"; cleanup; trap - EXIT; rm -f "${LOG}"; exit 0; }
-skip() { echo "SKIP: $*"; cleanup; trap - EXIT; rm -f "${LOG}"; exit 0; }
+skip()
+{
+    # DUETOS_SMOKE_STRICT=1 (set by CI) turns a skip into exit 2, so a leg that
+    # never observed the sentinel cannot read as a pass.
+    if [[ "${DUETOS_SMOKE_STRICT:-0}" == "1" ]]; then
+        echo "SKIP (strict, treated as failure): $*" >&2
+        echo "---- guest log tail ----" >&2
+        tail -n 25 "${LOG}" >&2 2>/dev/null || true
+        cleanup
+        exit 2
+    fi
+    echo "SKIP: $*"; cleanup; trap - EXIT; rm -f "${LOG}"; exit 0
+}
 fail()
 {
     echo "FAIL: $*" >&2
@@ -91,8 +105,16 @@ done
 
 qmp() { DUETOS_PRESET="${PRESET}" "${REPO_ROOT}/tools/qemu/qmp.sh" "$@" 2>/dev/null; }
 shutdown_now() { qmp status 2>/dev/null | grep -q '"status": *"shutdown"'; }
-armed()        { grep -q '^\[acpi/sci\] armed' "${LOG}" 2>/dev/null; }
-latched()      { grep -q '^\[env/sci\] PWRBTN_STS latched' "${LOG}" 2>/dev/null; }
+# The sentinels are matched anywhere in a line, not anchored at its start:
+# COM1 is shared, and a writer that builds one line from several SerialWrite
+# calls can be cut by the (single-call, atomic) sentinel, gluing its fragment
+# in front of it. CI job 156111096176 logged
+#   [net/tcp-selftest] PASS ([env/sci] PWRBTN_STS latched
+# and an anchored match turned a delivered SCI into a strict SKIP. ${LOG} holds
+# only the guest's run.sh output (this script's own messages go to stdout), so
+# the bracketed tag cannot come from the script itself.
+armed()        { grep -aq '\[acpi/sci\] armed' "${LOG}" 2>/dev/null; }
+latched()      { grep -aq '\[env/sci\] PWRBTN_STS latched' "${LOG}" 2>/dev/null; }
 paniced()      { grep -qE 'PANIC|TRIPLE|kernel oops' "${LOG}" 2>/dev/null; }
 
 # Wait for the SCI to be live. The pre-existing CI auto-poweroff

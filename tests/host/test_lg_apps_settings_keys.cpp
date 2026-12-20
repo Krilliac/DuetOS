@@ -1,0 +1,276 @@
+// Settings keyboard routing (kernel/apps/settings.cpp SettingsFeedChar).
+// Lane LG-apps-screenshot-calc.
+//
+//   E-B43: the digit keys '0'..'5' were always taken as panel switches before
+//          the active sub-panel saw them, so the Keyboard panel's layout keys
+//          '1'..'5', the Mouse panel's cursor-shape keys '1'..'5' and its '0'
+//          reset could not be reached ('0' on the Mouse panel instead jumped
+//          to General and ran General's reset).
+//
+// Routing under test: Tab steps to the next panel from anywhere; a digit goes
+// to the active sub-panel first and switches panels only when the panel does
+// not claim it.
+//
+// SettingsFeedChar, SettingsRegisterPanel and the panel registry are cut from
+// settings.cpp, and the Keyboard panel's real key handler from
+// settings_keyboard.cpp, by tests/host/CMakeLists.txt.
+
+#include "apps/settings.h"
+#include "drivers/input/ps2kbd.h"
+#include "drivers/video/notify.h"
+#include "host_test_helper.h"
+
+#include <string>
+
+namespace
+{
+// Recorded effects.
+int g_layout_sets = 0;
+duetos::drivers::input::KeyboardLayout g_layout = duetos::drivers::input::KeyboardLayout::US;
+int g_typematic_sets = 0;
+std::string g_general_chars; // chars that reached General's dispatch
+std::string g_mouse_chars;   // chars the Mouse panel claimed
+std::string g_plain_chars;   // chars the digit-free panels claimed
+} // namespace
+
+namespace duetos::drivers::input
+{
+bool Ps2KeyboardSetLayout(KeyboardLayout layout)
+{
+    ++g_layout_sets;
+    g_layout = layout;
+    return true;
+}
+bool Ps2KeyboardSetTypematic(u8, u8)
+{
+    ++g_typematic_sets;
+    return true;
+}
+} // namespace duetos::drivers::input
+
+namespace duetos::drivers::video
+{
+void NotifyShow(const char*) {}
+} // namespace duetos::drivers::video
+
+namespace duetos::apps::settings
+{
+
+// settings_keyboard.cpp's typematic state and its real panel key handler.
+constinit u8 g_rate_idx = 0xB;
+constinit u8 g_delay_idx = 1;
+namespace kbd
+{
+#include "lg_settings_kbd_key.inc"
+} // namespace kbd
+
+namespace
+{
+#include "lg_settings_panel_slots.inc"
+
+// General's char dispatch (settings.cpp DispatchByChar binds the same keys
+// to theme / opacity / reset actions).
+bool DispatchByChar(char c)
+{
+    switch (c)
+    {
+    case 't':
+    case 'T':
+    case 'h':
+    case 'H':
+    case '-':
+    case '_':
+    case '+':
+    case '=':
+    case '0':
+        g_general_chars.push_back(c);
+        return true;
+    default:
+        return false;
+    }
+}
+} // namespace
+
+#include "lg_settings_register_panel.inc"
+
+#include "lg_settings_feed_char.inc"
+
+} // namespace duetos::apps::settings
+
+namespace
+{
+
+using namespace duetos::apps::settings;
+using duetos::drivers::input::KeyboardLayout;
+
+// The Mouse panel's key set (settings_mouse.cpp Key): shapes '1'..'7' and
+// '9', '0' reset, plus punctuation / letters.
+bool MouseKey(char c)
+{
+    if ((c >= '0' && c <= '7') || c == '9' || c == '[' || c == ']' || c == 'b')
+    {
+        g_mouse_chars.push_back(c);
+        return true;
+    }
+    return false;
+}
+
+// A panel that binds no digits (Display / Sound / Date-Time today).
+bool PlainKey(char c)
+{
+    if (c == 'v' || c == '[')
+    {
+        g_plain_chars.push_back(c);
+        return true;
+    }
+    return false;
+}
+
+void ResetAll()
+{
+    g_layout_sets = 0;
+    g_typematic_sets = 0;
+    g_layout = KeyboardLayout::US;
+    g_general_chars.clear();
+    g_mouse_chars.clear();
+    g_plain_chars.clear();
+    SettingsRegisterPanel(Panel::Display, nullptr, PlainKey);
+    SettingsRegisterPanel(Panel::Sound, nullptr, PlainKey);
+    SettingsRegisterPanel(Panel::Keyboard, nullptr, kbd::Key);
+    SettingsRegisterPanel(Panel::Mouse, nullptr, MouseKey);
+    SettingsRegisterPanel(Panel::DateTime, nullptr, PlainKey);
+    g_active_panel = Panel::General;
+}
+
+// From General every digit switches panels, as before.
+void TestGeneralDigitsSwitch()
+{
+    ResetAll();
+    const Panel want[6] = {Panel::General,  Panel::Display, Panel::Sound,
+                           Panel::Keyboard, Panel::Mouse,   Panel::DateTime};
+    for (char c = '1'; c <= '5'; ++c)
+    {
+        g_active_panel = Panel::General;
+        EXPECT_TRUE(SettingsFeedChar(c));
+        EXPECT_TRUE(g_active_panel == want[c - '0']);
+    }
+    EXPECT_EQ(g_layout_sets, 0);
+    EXPECT_TRUE(g_mouse_chars.empty());
+    // '0' on General stays on General and runs General's reset.
+    g_active_panel = Panel::General;
+    EXPECT_TRUE(SettingsFeedChar('0'));
+    EXPECT_TRUE(g_active_panel == Panel::General);
+    EXPECT_TRUE(g_general_chars == "0");
+    // General's own keys.
+    EXPECT_TRUE(SettingsFeedChar('t'));
+    EXPECT_TRUE(g_general_chars == "0t");
+    EXPECT_FALSE(SettingsFeedChar('z'));
+}
+
+// E-B43: on the Keyboard panel the layout keys reach the panel.
+void TestKeyboardLayoutKeysReachable()
+{
+    ResetAll();
+    const KeyboardLayout want[7] = {KeyboardLayout::US,     KeyboardLayout::US, KeyboardLayout::UK,
+                                    KeyboardLayout::Dvorak, KeyboardLayout::DE, KeyboardLayout::FR,
+                                    KeyboardLayout::Colemak};
+    for (char c = '1'; c <= '6'; ++c)
+    {
+        g_active_panel = Panel::Keyboard;
+        const int before = g_layout_sets;
+        EXPECT_TRUE(SettingsFeedChar(c));
+        EXPECT_TRUE(g_active_panel == Panel::Keyboard); // no panel switch
+        EXPECT_EQ(g_layout_sets, before + 1);
+        EXPECT_TRUE(g_layout == want[c - '0']);
+    }
+    // The panel's letter keys still work.
+    g_active_panel = Panel::Keyboard;
+    EXPECT_TRUE(SettingsFeedChar('f'));
+    EXPECT_EQ(g_typematic_sets, 1);
+    // '0' is not a Keyboard-panel key: it still returns to General (and runs
+    // General's reset, the documented alias).
+    EXPECT_TRUE(SettingsFeedChar('0'));
+    EXPECT_TRUE(g_active_panel == Panel::General);
+    EXPECT_TRUE(g_general_chars == "0");
+    EXPECT_EQ(g_layout_sets, 6);
+}
+
+// E-B43: on the Mouse panel the shape keys and the '0' reset reach the panel.
+void TestMouseDigitKeysReachable()
+{
+    ResetAll();
+    g_active_panel = Panel::Mouse;
+    for (char c = '0'; c <= '5'; ++c)
+    {
+        EXPECT_TRUE(SettingsFeedChar(c));
+        EXPECT_TRUE(g_active_panel == Panel::Mouse);
+    }
+    EXPECT_TRUE(g_mouse_chars == "012345");
+    // '0' did not leak into General's reset.
+    EXPECT_TRUE(g_general_chars.empty());
+    EXPECT_TRUE(SettingsFeedChar('7'));
+    EXPECT_TRUE(SettingsFeedChar('['));
+    EXPECT_TRUE(g_mouse_chars == "0123457[");
+}
+
+// A panel that binds no digits still switches on them.
+void TestUnclaimedDigitsStillSwitch()
+{
+    ResetAll();
+    g_active_panel = Panel::Display;
+    EXPECT_TRUE(SettingsFeedChar('4'));
+    EXPECT_TRUE(g_active_panel == Panel::Mouse);
+    g_active_panel = Panel::DateTime;
+    EXPECT_TRUE(SettingsFeedChar('3'));
+    EXPECT_TRUE(g_active_panel == Panel::Keyboard);
+    EXPECT_EQ(g_layout_sets, 0); // the switching keystroke is not also a layout key
+    g_active_panel = Panel::Sound;
+    EXPECT_TRUE(SettingsFeedChar('0'));
+    EXPECT_TRUE(g_active_panel == Panel::General);
+    // Panel keys, then General fall-through for keys the panel leaves.
+    g_general_chars.clear();
+    g_active_panel = Panel::Sound;
+    EXPECT_TRUE(SettingsFeedChar('v'));
+    EXPECT_TRUE(g_plain_chars == "v");
+    EXPECT_TRUE(SettingsFeedChar('t'));
+    EXPECT_TRUE(g_general_chars == "t");
+    EXPECT_TRUE(g_active_panel == Panel::Sound);
+    // A panel with no key handler at all.
+    SettingsRegisterPanel(Panel::Display, nullptr, nullptr);
+    g_active_panel = Panel::Display;
+    EXPECT_TRUE(SettingsFeedChar('2'));
+    EXPECT_TRUE(g_active_panel == Panel::Sound);
+}
+
+// Tab is the panel switch no panel can shadow: it steps and wraps.
+void TestTabCyclesPanels()
+{
+    ResetAll();
+    const Panel order[7] = {Panel::Display,  Panel::Sound,   Panel::Keyboard, Panel::Mouse,
+                            Panel::DateTime, Panel::General, Panel::Display};
+    for (const Panel next : order)
+    {
+        EXPECT_TRUE(SettingsFeedChar('\t'));
+        EXPECT_TRUE(g_active_panel == next);
+    }
+    EXPECT_EQ(g_layout_sets, 0);
+    EXPECT_TRUE(g_mouse_chars.empty());
+    EXPECT_TRUE(g_plain_chars.empty());
+    EXPECT_TRUE(g_general_chars.empty());
+    // Keyboard-only path off the Mouse panel, which claims every digit 0..5.
+    g_active_panel = Panel::Mouse;
+    EXPECT_TRUE(SettingsFeedChar('\t'));
+    EXPECT_TRUE(g_active_panel == Panel::DateTime);
+}
+
+} // namespace
+
+int main()
+{
+    TestGeneralDigitsSwitch();
+    TestKeyboardLayoutKeysReachable();
+    TestMouseDigitKeysReachable();
+    TestUnclaimedDigitsStillSwitch();
+    TestTabCyclesPanels();
+    return duetos_host_test::finish_main("lg_apps_settings_keys");
+}

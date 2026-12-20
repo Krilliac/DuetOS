@@ -454,6 +454,56 @@ class ParallelScriptTests(unittest.TestCase):
         self.assertIn("Signed-off-by:", self.harness.git("log", "-1", "--format=%B").stdout)
         self.assertIn("### [DONE] release-ok", self.harness.coordinator().read_text(encoding="utf-8"))
 
+    def _seed_old_done_beside_claim(self, name: str, path: str) -> None:
+        old_done = claim_block(
+            "ancient", "kernel/ancient.cpp", header="DONE", status="COMPLETED @ 2020-01-02T00:00:00Z"
+        )
+        claimed = self.harness.script("claim.sh", name, path, "claim")
+        self.assertEqual(claimed.returncode, 0, claimed.stdout)
+        text = self.harness.coordinator().read_text(encoding="utf-8")
+        self.harness.coordinator().write_text(text.rstrip() + "\n\n" + old_done + "\n", encoding="utf-8")
+        self.harness.commit_coordinator("test: seed old completed claim")
+
+    def test_release_prunes_old_done_claims_in_the_release_commit(self) -> None:
+        self._seed_old_done_beside_claim("rv-prune-ok", "kernel/rv-prune-ok.cpp")
+        released = self.harness.script("release.sh", "rv-prune-ok")
+        self.assertEqual(released.returncode, 0, released.stdout)
+        self.assertIn("Pruned: 1 completed claim(s)", released.stdout)
+        committed = self.harness.git("show", "HEAD:PARALLEL_WORK.md").stdout
+        self.assertNotIn("### [DONE] ancient", committed)
+        self.assertIn("### [DONE] rv-prune-ok", committed)
+        self.assertEqual(
+            self.harness.git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").stdout.strip(),
+            "PARALLEL_WORK.md",
+        )
+        self.assertEqual(self.harness.remote_oid(), self.harness.git("rev-parse", "HEAD").stdout.strip())
+
+    def test_release_with_refused_prune_still_releases_and_prunes_nothing(self) -> None:
+        self._seed_old_done_beside_claim("rv-prune-refused", "kernel/rv-prune-refused.cpp")
+        # Simulate a guard-level refusal (GuardError from prune_done_text) in the
+        # harness copy of the guard; complete-claim must still succeed.
+        guard = self.harness.repo / "tools" / "parallel" / "claims_guard.py"
+        source = guard.read_text(encoding="utf-8")
+        signature = "def prune_done_text(text: str, cutoff: dt.datetime) -> tuple[str, list[str]]:\n"
+        self.assertIn(signature, source)
+        guard.write_text(
+            source.replace(signature, signature + '    raise GuardError("prune refused (test)")\n', 1),
+            encoding="utf-8",
+        )
+        self.harness.git("add", "tools/parallel/claims_guard.py")
+        self.harness.git("commit", "-s", "-m", "test: guard refuses prune")
+        released = self.harness.script("release.sh", "rv-prune-refused")
+        self.assertEqual(released.returncode, 0, released.stdout)
+        self.assertIn("completed-claim prune skipped", released.stdout)
+        self.assertIn("Pruned: 0 completed claim(s)", released.stdout)
+        committed = self.harness.git("show", "HEAD:PARALLEL_WORK.md").stdout
+        self.assertIn("### [DONE] ancient", committed)
+        self.assertIn("### [DONE] rv-prune-refused", committed)
+        self.assertEqual(
+            self.harness.git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").stdout.strip(),
+            "PARALLEL_WORK.md",
+        )
+
     def test_merge_refuses_dirty_worktree_before_release(self) -> None:
         claimed = self.harness.script("claim.sh", "merge-dirty", "kernel/merge.cpp", "claim")
         self.assertEqual(claimed.returncode, 0, claimed.stdout)

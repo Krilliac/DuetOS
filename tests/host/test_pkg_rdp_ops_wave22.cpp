@@ -68,6 +68,7 @@ struct MockVfs
 {
     std::map<std::string, std::vector<u8>> files;
     std::string fail_write_path;
+    std::string fail_remove_path; // RemoveFile of this path reports failure (file stays)
     bool partial_corrupt_on_fail = false;
     bool fail_write_once = false;
     u32 write_calls = 0u;
@@ -170,6 +171,10 @@ struct MockVfs
         auto* self = static_cast<MockVfs*>(ctx);
         ++self->remove_calls;
         if (path == nullptr)
+        {
+            return false;
+        }
+        if (!self->fail_remove_path.empty() && self->fail_remove_path == path)
         {
             return false;
         }
@@ -701,6 +706,9 @@ void TestShellCmdPkgAndRdpOps()
     cap.output.clear();
     CmdRdp("init 1920 1080");
     EXPECT_EQ(cap.last_exit, 0);
+    // Initialised is not reachable: the line must not claim the server is "ready".
+    EXPECT_NE(cap.output.find("RDP INIT: session initialised 1920x1080 (BGRA32); not listening"), std::string::npos);
+    EXPECT_EQ(cap.output.find("ready"), std::string::npos);
     EXPECT_EQ(GlobalRdpStatus().desktop_width, 1920u);
     EXPECT_EQ(GlobalRdpStatus().desktop_height, 1080u);
 
@@ -769,6 +777,146 @@ void TestShellCmdPkgAndRdpOps()
     EXPECT_EQ(cap.last_exit, 0);
     EXPECT_EQ(GlobalRdpStatus().state, RdpServerState::Closed);
     EXPECT_EQ(GlobalRdpBind(1u, true), RdpServerStatus::InvalidState);
+
+    // --- Part E: `rdp status` transport line and the `rdp listen` verbs -------------------------
+    {
+        using duetos::core::shell::internal::RdpListenerShellOps;
+        using duetos::core::shell::internal::SetShellRdpListenerOps;
+        namespace lst = duetos::net::rdp::listener;
+        static lst::ListenerStatus fake_status{};
+        static u32 start_calls = 0;
+        static u32 stop_calls = 0;
+        static lst::StartResult next_result = lst::StartResult::Ok;
+        static const RdpListenerShellOps fake_listener_ops = {
+            []() { return fake_status; },
+            [](u16 port, bool allow_external, u8* out_key)
+            {
+                ++start_calls;
+                if (next_result != lst::StartResult::Ok)
+                    return next_result;
+                fake_status.available = true;
+                fake_status.listening = true;
+                fake_status.port = port;
+                fake_status.allow_external = allow_external;
+                for (u32 i = 0; i < lst::kAccessKeyBytes; ++i)
+                    out_key[i] = static_cast<u8>(0xA0u + i);
+                return lst::StartResult::Ok;
+            },
+            []()
+            {
+                ++stop_calls;
+                fake_status.listening = false;
+                fake_status.port = 0;
+            },
+        };
+
+        // No listener registered: the status line says there is no transport.
+        cap.is_admin = true;
+        SetShellRdpListenerOps(nullptr);
+        cap.output.clear();
+        CmdRdp("status");
+        EXPECT_EQ(cap.last_exit, 0);
+        EXPECT_NE(cap.output.find("  transport     : none (TCP listener not available"), std::string::npos);
+        cap.output.clear();
+        CmdRdp("listen start");
+        EXPECT_EQ(cap.last_exit, 1);
+        EXPECT_NE(cap.output.find("listener not available"), std::string::npos);
+
+        // Registered but stopped: off by default.
+        SetShellRdpListenerOps(&fake_listener_ops);
+        cap.output.clear();
+        CmdRdp("status");
+        EXPECT_NE(cap.output.find("  transport     : off (TCP listener stopped"), std::string::npos);
+        EXPECT_NE(cap.output.find("  listener      : accepted=0 served=0 auth_failures=0"), std::string::npos);
+
+        // Opening or closing the listener is admin-only and a refusal calls nothing.
+        cap.is_admin = false;
+        cap.output.clear();
+        CmdRdp("listen start");
+        EXPECT_EQ(cap.last_exit, 1);
+        EXPECT_NE(cap.output.find("RDP LISTEN: DENIED"), std::string::npos);
+        cap.output.clear();
+        CmdRdp("listen stop");
+        EXPECT_EQ(cap.last_exit, 1);
+        EXPECT_EQ(start_calls, 0u);
+        EXPECT_EQ(stop_calls, 0u);
+        // Status stays readable for a non-admin line and shows no key.
+        cap.output.clear();
+        CmdRdp("status");
+        EXPECT_EQ(cap.last_exit, 0);
+        EXPECT_EQ(cap.output.find("access key"), std::string::npos);
+
+        cap.is_admin = true;
+        // Argument validation: nothing is started on a bad line.
+        for (const char* bad :
+             {"listen", "listen start 0", "listen start 70000", "listen start 3390 3391",
+              "listen start --external --external", "listen start 3390 --lan", "listen restart", "listen stop now"})
+        {
+            cap.output.clear();
+            CmdRdp(bad);
+            EXPECT_EQ(cap.last_exit, 2);
+        }
+        EXPECT_EQ(start_calls, 0u);
+
+        // Default: port 3389, loopback only; the access key is printed once, as 64 hex digits.
+        cap.output.clear();
+        CmdRdp("listen start");
+        EXPECT_EQ(cap.last_exit, 0);
+        EXPECT_EQ(start_calls, 1u);
+        EXPECT_EQ(fake_status.port, 3389u);
+        EXPECT_FALSE(fake_status.allow_external);
+        EXPECT_NE(cap.output.find("RDP LISTEN: tcp/3389 open on loopback only"), std::string::npos);
+        EXPECT_NE(cap.output.find("RDP LISTEN: access key a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"
+                                  "b0b1b2b3b4b5b6b7b8b9babbbcbdbebf\n"),
+                  std::string::npos);
+        cap.output.clear();
+        CmdRdp("status");
+        EXPECT_NE(cap.output.find("  transport     : listening tcp/3389 (loopback only, no client; unencrypted, "
+                                  "access-key login)"),
+                  std::string::npos);
+        EXPECT_EQ(cap.output.find("a0a1a2"), std::string::npos); // status never repeats the key
+
+        // Client and lockout state show up on the same line.
+        fake_status.client_connected = true;
+        fake_status.client_active = true;
+        fake_status.locked_out = true;
+        fake_status.auth_failures = 5;
+        cap.output.clear();
+        CmdRdp("status");
+        EXPECT_NE(cap.output.find("client active, LOCKED OUT after failed logins"), std::string::npos);
+        EXPECT_NE(cap.output.find("auth_failures=5"), std::string::npos);
+        fake_status.client_connected = fake_status.client_active = fake_status.locked_out = false;
+
+        cap.output.clear();
+        CmdRdp("listen stop");
+        EXPECT_EQ(cap.last_exit, 0);
+        EXPECT_EQ(stop_calls, 1u);
+        cap.output.clear();
+        CmdRdp("status");
+        EXPECT_NE(cap.output.find("  transport     : off"), std::string::npos);
+
+        // Explicit port and --external, in either order.
+        cap.output.clear();
+        CmdRdp("listen start --external 3390");
+        EXPECT_EQ(cap.last_exit, 0);
+        EXPECT_EQ(fake_status.port, 3390u);
+        EXPECT_TRUE(fake_status.allow_external);
+        EXPECT_NE(cap.output.find("open to EXTERNAL peers (traffic is not encrypted)"), std::string::npos);
+        cap.output.clear();
+        CmdRdp("status");
+        EXPECT_NE(cap.output.find("  transport     : listening tcp/3390 (external peers allowed, no client"),
+                  std::string::npos);
+
+        // A refused start reports why and prints no key.
+        next_result = lst::StartResult::AlreadyListening;
+        cap.output.clear();
+        CmdRdp("listen start 3390");
+        EXPECT_EQ(cap.last_exit, 1);
+        EXPECT_NE(cap.output.find("RDP LISTEN: failed (already listening)"), std::string::npos);
+        EXPECT_EQ(cap.output.find("access key"), std::string::npos);
+        next_result = lst::StartResult::Ok;
+        SetShellRdpListenerOps(nullptr);
+    }
 
     SetShellPkgRdpHostHooks(nullptr, nullptr, nullptr, nullptr);
     g_active_shell_cap = nullptr;
@@ -948,6 +1096,137 @@ void TestReviewHardeningRegressions()
 }
 
 // ===========================================================================
+// 5f. Triage B46: package remove never leaves installed.db naming an erased payload
+// ===========================================================================
+
+// True iff every package the on-disk installed.db names still has its payload file and the
+// in-memory global database holds exactly the same set. `out_named` = packages on disk.
+bool DiskDbNamesOnlyLivePayloads(const MockVfs& vfs, const duetos::fs::pkg::PkgVfsBackendOps& backend, u32* out_named)
+{
+    using namespace duetos::fs::pkg;
+    static PkgDatabase disk{};
+    InitPkgDatabase(disk);
+    if (LoadPkgDatabase(&disk, backend) != PkgDbIoStatus::Ok)
+    {
+        return false;
+    }
+    u32 named = 0u;
+    bool ok = true;
+    for (u32 i = 0u; i < kMaxPkgEntries; ++i)
+    {
+        if (!disk.entries[i].installed)
+        {
+            continue;
+        }
+        ++named;
+        if (!vfs.Exists(std::string(kPkgDbDir) + "/" + disk.entries[i].name))
+        {
+            ok = false; // names a payload that was erased
+        }
+        InstalledPkg mem{};
+        if (!GlobalPkgFind(disk.entries[i].name, &mem))
+        {
+            ok = false; // memory forgot a package disk still names
+        }
+    }
+    if (named != GlobalPkgCount())
+    {
+        ok = false;
+    }
+    *out_named = named;
+    return ok;
+}
+
+void TestRemoveNeverLeavesDbNamingErasedPayload()
+{
+    using namespace duetos::fs::pkg;
+
+    MockVfs vfs{};
+    const PkgVfsBackendOps backend = vfs.Ops();
+    GlobalPkgRdpOpsReset(&backend, /*seed_default_session=*/true);
+    u32 seeded = 0u;
+    EXPECT_EQ(GlobalPkgDemoSeed(&seeded), PkgMgrStatus::Ok);
+    EXPECT_EQ(seeded, 3u);
+    u32 named = 0u;
+    EXPECT_TRUE(DiskDbNamesOnlyLivePayloads(vfs, backend, &named));
+    EXPECT_EQ(named, 3u);
+
+    // a) installed.db save fails on a cascade remove: nothing is erased, memory still matches
+    //    disk. (Before the fix every payload was gone while installed.db still named all 3.)
+    vfs.fail_write_path = kPkgInstalledDbPath;
+    u32 removed = 99u;
+    u32 orphaned = 99u;
+    EXPECT_EQ(GlobalPkgRemove("duet-base", true, &removed, &orphaned), PkgMgrStatus::StoreCommitFailed);
+    vfs.fail_write_path.clear();
+    EXPECT_EQ(removed, 0u);
+    EXPECT_EQ(orphaned, 0u);
+    EXPECT_EQ(GlobalPkgCount(), 3u);
+    EXPECT_TRUE(vfs.Exists("/var/pkg/db/duet-base"));
+    EXPECT_TRUE(vfs.Exists("/var/pkg/db/duet-libc"));
+    EXPECT_TRUE(vfs.Exists("/var/pkg/db/duet-tools"));
+    EXPECT_TRUE(DiskDbNamesOnlyLivePayloads(vfs, backend, &named));
+    EXPECT_EQ(named, 3u);
+
+    // b) A payload erase fails mid-cascade: the removal stands (installed.db saved first, names
+    //    none of the three), the stuck payload is an unnamed orphan, reported to the caller.
+    //    (Before the fix the cascade stopped after erasing duet-tools and never saved, so disk
+    //    still named duet-tools without its payload.)
+    vfs.fail_remove_path = "/var/pkg/db/duet-libc";
+    removed = 99u;
+    orphaned = 99u;
+    EXPECT_EQ(GlobalPkgRemove("duet-base", true, &removed, &orphaned), PkgMgrStatus::Ok);
+    vfs.fail_remove_path.clear();
+    EXPECT_EQ(removed, 3u);
+    EXPECT_EQ(orphaned, 1u);
+    EXPECT_EQ(GlobalPkgCount(), 0u);
+    EXPECT_FALSE(vfs.Exists("/var/pkg/db/duet-base"));
+    EXPECT_FALSE(vfs.Exists("/var/pkg/db/duet-tools"));
+    EXPECT_TRUE(vfs.Exists("/var/pkg/db/duet-libc"));
+    EXPECT_TRUE(DiskDbNamesOnlyLivePayloads(vfs, backend, &named));
+    EXPECT_EQ(named, 0u);
+
+    // c) A reinstall overwrites the orphan and the database is whole again.
+    EXPECT_EQ(GlobalPkgDemoSeed(&seeded), PkgMgrStatus::Ok);
+    EXPECT_TRUE(DiskDbNamesOnlyLivePayloads(vfs, backend, &named));
+    EXPECT_EQ(named, 3u);
+
+    // d) RemovePackage with a store whose erase fails mid-cascade: the zeroed entries changed
+    //    the database, so tx_generation moves (a cache keyed on it must not miss the change).
+    {
+        using namespace duetos::security::session;
+        MockVfs vfs2{};
+        PkgVfsStore store{};
+        InitPkgVfsStore(&store, vfs2.Ops());
+        const PkgStoreOps ops = MakePkgStoreOps(&store);
+        SessionManager mgr{};
+        InitSessionManager(mgr);
+        u32 sid = 0u;
+        const u64 caps = kCapPkgInstall | kCapFsWrite;
+        EXPECT_EQ(CreateSession(mgr, 0u, 0u, "admin", caps, caps, 1u, &sid), SessionStatus::Ok);
+
+        MapPayloadCtx pctx{};
+        pctx.payloads["libc"] = "LIBC";
+        pctx.payloads["app"] = "APP";
+        const std::string idx_text = "pkg libc 1.0.0 " + Sha256Hex("LIBC") + " size=4\n" + "pkg app 1.0.0 " +
+                                     Sha256Hex("APP") + " size=3 dep=libc:^1.0.0\n";
+        static PkgIndex idx{};
+        EXPECT_TRUE(ParseTestIndex(idx_text, &idx));
+        PkgInstallPlan plan{};
+        EXPECT_EQ(PkgPlanInstallSingle(idx, "app", &plan), PkgPlanStatus::Ok);
+        static PkgDatabase db{};
+        InitPkgDatabase(db);
+        EXPECT_EQ(InstallFromPlan(db, mgr, idx, plan, &MapPayloadProvider, &pctx, &ops), PkgMgrStatus::Ok);
+        const u64 gen_before = db.tx_generation;
+        vfs2.fail_remove_path = "/var/pkg/db/libc"; // app (the dependent) is erased first
+        u32 erased = 99u;
+        EXPECT_EQ(RemovePackage(db, mgr, "libc", true, &ops, &erased), PkgMgrStatus::StoreCommitFailed);
+        EXPECT_EQ(erased, 1u);
+        EXPECT_EQ(CountInstalledPkgs(db), 1u);
+        EXPECT_TRUE(db.tx_generation > gen_before);
+    }
+}
+
+// ===========================================================================
 // 6. Boot Self-Test Verification
 // ===========================================================================
 void TestBootSelfTestPassLine()
@@ -967,6 +1246,7 @@ int main()
     TestSaveAndLoadPkgDatabaseCrcAndTamper();
     TestShellCmdPkgAndRdpOps();
     TestReviewHardeningRegressions();
+    TestRemoveNeverLeavesDbNamingErasedPayload();
     TestBootSelfTestPassLine();
     return duetos_host_test::finish_main("pkg_rdp_ops_wave22");
 }

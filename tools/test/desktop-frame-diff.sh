@@ -79,8 +79,9 @@ qemu-system-x86_64 \
 QEMU_PID=$!
 trap 'kill "${QEMU_PID}" 2>/dev/null || true; rm -f "${MON_SOCK}"' EXIT
 
+RC=0
 python3 - "$MON_SOCK" "$SERIAL_LOG" "$BOOT_TIMEOUT" "$SETTLE" "$GAP_MS" \
-            "$PPM_A" "$PPM_B" "$OUT_DIR" <<'PY'
+            "$PPM_A" "$PPM_B" "$OUT_DIR" <<'PY' || RC=$?
 import socket, sys, time, os, struct, zlib
 
 mon_p, slog, boot_to, settle, gap_ms, ppm_a, ppm_b, out_dir = sys.argv[1:9]
@@ -213,6 +214,5 @@ write_png(d_png, w, h, A, mask)
 print("WROTE %s" % a_png)
 print("WROTE %s" % d_png)
 PY
-RC=$?
 echo "[fdiff] serial log: ${SERIAL_LOG}"
 exit $RC

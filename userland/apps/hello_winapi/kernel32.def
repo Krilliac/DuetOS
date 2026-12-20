@@ -151,3 +151,7 @@ EXPORTS
     TlsSetValue
     MulDiv
     GetDateFormatA
+    CreateWaitableTimerW
+    SetWaitableTimer
+    CancelWaitableTimer
+    SleepEx

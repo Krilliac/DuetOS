@@ -13,8 +13,8 @@ use std::sync::Mutex;
 use std::vec::Vec;
 
 use crate::ffi::{
-    duetfs_create_path, duetfs_fsck, duetfs_lookup, duetfs_mkfs, duetfs_probe, duetfs_rename, duetfs_rename_noreplace,
-    duetfs_truncate, duetfs_write_at, DuetFsDevice, DuetFsFsckReport, DuetFsLookupResult,
+    duetfs_create_path, duetfs_fsck, duetfs_lookup, duetfs_mkfs, duetfs_probe, duetfs_read_file, duetfs_rename,
+    duetfs_rename_noreplace, duetfs_truncate, duetfs_write_at, DuetFsDevice, DuetFsFsckReport, DuetFsLookupResult,
 };
 use crate::format::{BLOCK_SIZE, NODE_KIND_FILE};
 
@@ -233,20 +233,20 @@ fn per_call_cap_bounds_work_not_file_size() {
         STATUS_OK
     );
 
-    // A 4 KiB write at 5 MiB: past the per-call cap as an offset, inside it
-    // as work. The file grows past 4 MiB.
+    // A 4 KiB write at 4 MiB (a hole of exactly the hole-fill cap): past the
+    // per-call cap as an offset, inside it as work. The file grows past 4 MiB.
     let page = alloc::vec![0x5Au8; 4096];
     let mut wrote = 0usize;
-    let st = unsafe { duetfs_write_at(&desc, id, 5 * MIB, page.as_ptr().cast(), page.len(), &mut wrote) };
-    assert_eq!(st, STATUS_OK, "4 KiB write at 5 MiB");
+    let st = unsafe { duetfs_write_at(&desc, id, 4 * MIB, page.as_ptr().cast(), page.len(), &mut wrote) };
+    assert_eq!(st, STATUS_OK, "4 KiB write at 4 MiB");
     assert_eq!(wrote, 4096);
-    assert_eq!(lookup(&desc, f).1.size_bytes, 5 * MIB + 4096);
+    assert_eq!(lookup(&desc, f).1.size_bytes, 4 * MIB + 4096);
 
     // One 5 MiB transfer exceeds the per-call work cap: refused whole.
     let big = alloc::vec![0u8; 5 * MIB as usize];
     let st = unsafe { duetfs_write_at(&desc, id, 0, big.as_ptr().cast(), big.len(), &mut wrote) };
     assert_eq!(st, STATUS_INVALID, "single 5 MiB write");
-    assert_eq!(lookup(&desc, f).1.size_bytes, 5 * MIB + 4096);
+    assert_eq!(lookup(&desc, f).1.size_bytes, 4 * MIB + 4096);
 
     // Truncate to 100 MiB works while the volume has room.
     assert_eq!(
@@ -261,4 +261,56 @@ fn per_call_cap_bounds_work_not_file_size() {
     let st = unsafe { duetfs_write_at(&desc, id, u32::MAX - 1, two.as_ptr().cast(), 2, &mut wrote) };
     assert_eq!(st, STATUS_INVALID, "write ending past u32::MAX");
     assert_eq!(lookup(&desc, f).1.size_bytes, 100 * MIB);
+}
+
+#[test]
+fn write_past_eof_refuses_an_oversized_hole_without_touching_the_file() {
+    // 32 MiB image: an 8 MiB hole would fit, so only the cap can refuse it.
+    const BLOCKS: u32 = 8192;
+    const STATUS_HOLE_TOO_LARGE: u32 = 17;
+    const MIB: u32 = 1024 * 1024;
+    let dev = SharedDev {
+        blocks: Mutex::new(alloc::vec![[0u8; BLOCK_SIZE]; BLOCKS as usize]),
+    };
+    let desc = desc_for(&dev, BLOCKS);
+    let f = c"/h".to_bytes_with_nul();
+    let mut id = 0u32;
+    assert_eq!(unsafe { duetfs_mkfs(&desc) }, STATUS_OK);
+    assert_eq!(
+        unsafe { duetfs_create_path(&desc, f.as_ptr(), f.len(), NODE_KIND_FILE, &mut id) },
+        STATUS_OK
+    );
+
+    // Hole of 8 MiB (and the first byte past the 4 MiB cap): refused whole.
+    // Nothing is written at all: no block allocated (free_blocks in the
+    // superblock unchanged), no metadata touched - the image is identical.
+    let image_before = dev.blocks.lock().unwrap().clone();
+    let mut wrote = 123usize;
+    for offset in [8 * MIB, 4 * MIB + 1] {
+        let st = unsafe { duetfs_write_at(&desc, id, offset, b"x".as_ptr().cast(), 1, &mut wrote) };
+        assert_eq!(st, STATUS_HOLE_TOO_LARGE, "hole to offset {offset}");
+        assert_eq!(wrote, 0, "refused write reports no bytes");
+        assert_eq!(lookup(&desc, f).1.size_bytes, 0, "file untouched");
+        assert!(
+            *dev.blocks.lock().unwrap() == image_before,
+            "refused write to offset {offset} changed the volume image"
+        );
+    }
+
+    // A hole inside the cap still zero-fills and the byte lands.
+    let st = unsafe { duetfs_write_at(&desc, id, MIB, b"x".as_ptr().cast(), 1, &mut wrote) };
+    assert_eq!(st, STATUS_OK);
+    assert_eq!(wrote, 1);
+    assert_eq!(lookup(&desc, f).1.size_bytes, MIB + 1);
+    let mut probe = [0xFFu8; 2];
+    let mut got = 0usize;
+    let st = unsafe { duetfs_read_file(&desc, id, MIB - 1, probe.as_mut_ptr().cast(), 2, &mut got) };
+    assert_eq!(st, STATUS_OK);
+    assert_eq!(got, 2);
+    assert_eq!(probe, [0u8, b'x'], "hole reads as zeros");
+
+    // The same distance measured from the live EOF is what counts: extending
+    // by appending in steps never trips the cap.
+    let st = unsafe { duetfs_write_at(&desc, id, 5 * MIB, b"y".as_ptr().cast(), 1, &mut wrote) };
+    assert_eq!(st, STATUS_OK, "hole of 4 MiB - 1 from the live EOF");
 }

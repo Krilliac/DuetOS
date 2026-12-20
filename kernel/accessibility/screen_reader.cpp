@@ -167,6 +167,59 @@ void EnqueueUtteranceLocked(u32 node_id, A11yRole role, UtteranceKind kind, bool
     ++g_ring_count;
 }
 
+// Replace a protected node's value with one `*` per code point, so no later
+// reader of the node (utterance formatters, GetNode snapshots) can see it.
+void MaskProtectedValueLocked(A11yNode& node) noexcept
+{
+    u32 chars = 0u;
+    for (u32 i = 0u; i < kA11yValueCap && node.value[i] != '\0'; ++i)
+    {
+        if ((static_cast<u8>(node.value[i]) & 0xC0u) != 0x80u)
+        {
+            ++chars;
+        }
+    }
+    for (u32 i = 0u; i < kA11yValueCap; ++i)
+    {
+        node.value[i] = (i < chars) ? '*' : '\0';
+    }
+}
+
+const char* SpokenRoleName(const A11yNode& node) noexcept
+{
+    return (node.states & kA11yStateProtected) != 0u ? "password field" : RoleName(node.role);
+}
+
+// A protected value is spoken as its length only.
+void AppendSpokenValue(const A11yNode& node, char* out, u32 cap, u32& pos) noexcept
+{
+    if ((node.states & kA11yStateProtected) == 0u)
+    {
+        AppendStrBounded(out, cap, pos, node.value);
+        return;
+    }
+    u32 chars = 0u;
+    while (chars < kA11yValueCap && node.value[chars] != '\0')
+    {
+        ++chars;
+    }
+    char digits[4] = {};
+    u32 n = 0u;
+    u32 rest = chars;
+    do
+    {
+        digits[n++] = static_cast<char>('0' + (rest % 10u));
+        rest /= 10u;
+    } while (rest != 0u && n < 3u);
+    char text[4] = {};
+    for (u32 i = 0u; i < n; ++i)
+    {
+        text[i] = digits[n - 1u - i];
+    }
+    AppendStrBounded(out, cap, pos, text);
+    AppendStrBounded(out, cap, pos, chars == 1u ? " character" : " characters");
+}
+
 void FormatFocusUtterance(const A11yNode& node, char* out, u32 cap) noexcept
 {
     u32 pos = 0u;
@@ -176,7 +229,7 @@ void FormatFocusUtterance(const A11yNode& node, char* out, u32 cap) noexcept
         AppendStrBounded(out, cap, pos, node.name);
         AppendStrBounded(out, cap, pos, ", ");
     }
-    AppendStrBounded(out, cap, pos, RoleName(node.role));
+    AppendStrBounded(out, cap, pos, SpokenRoleName(node));
 
     if (node.role == A11yRole::CheckBox)
     {
@@ -198,7 +251,7 @@ void FormatFocusUtterance(const A11yNode& node, char* out, u32 cap) noexcept
     if (node.value[0] != '\0')
     {
         AppendStrBounded(out, cap, pos, ", ");
-        AppendStrBounded(out, cap, pos, node.value);
+        AppendSpokenValue(node, out, cap, pos);
     }
 }
 
@@ -211,9 +264,16 @@ void FormatValueUtterance(const A11yNode& node, char* out, u32 cap) noexcept
         AppendStrBounded(out, cap, pos, node.name);
         AppendStrBounded(out, cap, pos, ", ");
     }
-    AppendStrBounded(out, cap, pos, RoleName(node.role));
+    AppendStrBounded(out, cap, pos, SpokenRoleName(node));
     AppendStrBounded(out, cap, pos, ": ");
-    AppendStrBounded(out, cap, pos, node.value[0] != '\0' ? node.value : "empty");
+    if (node.value[0] != '\0')
+    {
+        AppendSpokenValue(node, out, cap, pos);
+    }
+    else
+    {
+        AppendStrBounded(out, cap, pos, "empty");
+    }
 }
 
 void FormatStateUtterance(const A11yNode& node, u32 changed_mask, char* out, u32 cap) noexcept
@@ -225,7 +285,7 @@ void FormatStateUtterance(const A11yNode& node, u32 changed_mask, char* out, u32
         AppendStrBounded(out, cap, pos, node.name);
         AppendStrBounded(out, cap, pos, ", ");
     }
-    AppendStrBounded(out, cap, pos, RoleName(node.role));
+    AppendStrBounded(out, cap, pos, SpokenRoleName(node));
     if ((changed_mask & kA11yStateChecked) != 0u)
     {
         AppendStrBounded(out, cap, pos, (node.states & kA11yStateChecked) != 0u ? ", checked" : ", unchecked");
@@ -753,6 +813,10 @@ bool SetNodeStates(u32 node_id, u32 states)
     const u32 focus_bit = old_states & kA11yStateFocused;
     const u32 new_states = (states & ~kA11yStateFocused) | focus_bit;
     node->states = new_states;
+    if ((new_states & kA11yStateProtected) != 0u)
+    {
+        MaskProtectedValueLocked(*node);
+    }
 
     const u32 changed = (old_states ^ new_states) & (kA11yStateChecked | kA11yStateExpanded | kA11yStateDisabled);
     if (changed != 0u && g_sr_enabled)
@@ -817,6 +881,10 @@ bool UpdateValue(u32 node_id, const char* value)
         return false;
     }
     CopyStrBounded(node->value, kA11yValueCap, value);
+    if ((node->states & kA11yStateProtected) != 0u)
+    {
+        MaskProtectedValueLocked(*node);
+    }
     if (g_sr_enabled)
     {
         char buf[kUtteranceTextCap] = {};

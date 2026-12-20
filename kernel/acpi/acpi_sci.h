@@ -165,6 +165,34 @@ struct SciPending
     u32 gpe1_status;   // OR of GPE1 status bytes that fired (acked)
 };
 
+/// PM1 fixed events captured as S0ix wake causes while a wake capture is
+/// active (AcpiSciBeginWakeCapture ... AcpiSciEndWakeCapture).
+struct SciWakeEvents
+{
+    bool power_button; // PWRBTN_STS fired while the power button was captured
+    bool rtc;          // RTC_STS fired (the CMOS alarm wake)
+};
+
+/// Route the PM1 fixed events the SCI handler just acked. While a wake
+/// capture is active (`capture_pwrbtn`), a power-button press is a wake cause
+/// (it lands in `*wake`) and never reaches `pending->power_button`, which
+/// env-monitor turns into a shutdown request. Outside a capture it goes to
+/// `pending` exactly as before. `rtc` is only ever true while the capture
+/// armed RTC_EN, so it always lands in `*wake`. Pure.
+inline void AcpiSciRouteFixedEvents(bool capture_pwrbtn, bool pwrbtn, bool rtc, SciPending* pending,
+                                    SciWakeEvents* wake)
+{
+    if (pwrbtn)
+    {
+        if (capture_pwrbtn)
+            wake->power_button = true;
+        else
+            pending->power_button = true;
+    }
+    if (rtc)
+        wake->rtc = true;
+}
+
 /// Enter ACPI mode if needed, arm the power button and known GPEs,
 /// install the SCI IRQ handler, and remember `wake` as the WaitQueue
 /// to `WaitQueueWakeOne` from the handler. No-op (logs + returns) if
@@ -178,6 +206,22 @@ bool AcpiSciActive();
 /// process context (the woken worker). Returns an all-false record
 /// if nothing fired (e.g. a spurious wake).
 SciPending AcpiSciTakePending();
+
+/// Start capturing PM1 fixed-event wake causes for the S0ix deep-idle hook.
+/// Clears the wake latch. `capture_pwrbtn`: route the power button to the wake
+/// latch instead of the shutdown request. `arm_rtc`: clear a stale RTC_STS
+/// and set RTC_EN so a CMOS alarm raises the SCI. No-op while the SCI is not
+/// serviced. Process context, IRQs on; pair with AcpiSciEndWakeCapture.
+void AcpiSciBeginWakeCapture(bool capture_pwrbtn, bool arm_rtc);
+
+/// Atomically read and clear the captured wake events (capture stays on).
+SciWakeEvents AcpiSciTakeWakeEvents();
+
+/// Stop capturing (later power-button presses are shutdown requests again),
+/// clear RTC_EN and a pending RTC_STS, and return events not yet taken. A
+/// press still latched in PM1 STS (its SCI not yet serviced) is acked and
+/// returned as a power-button wake.
+SciWakeEvents AcpiSciEndWakeCapture();
 
 /// Re-enable previously-armed GPE0/GPE1 bits after the process-context
 /// worker finishes draining EC `_Qxx` and `\_GPE._Lxx`/`_Exx` handlers.

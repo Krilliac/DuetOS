@@ -241,8 +241,17 @@ constexpr bool ValidateResponse(const CmdResp& resp, u32 used_len, u32 requested
 } // namespace virtio_scsi_contract
 
 bool VirtioScsiProbe(const VirtioPciLayout& L);
+/// Whole-module teardown (VirtioShutdown, the "drivers/virtio" fault-domain
+/// restart). Task context: waits for an in-flight command, at most one
+/// command poll budget. Not for UI dispatch.
 void VirtioScsiQuiesce();
-bool VirtioScsiDetach(pci::DeviceAddress addr);
+/// Single-function eject. Never sleeps: while a command (or another
+/// teardown) owns the request slot it returns Busy for the attached
+/// function and tears nothing down.
+VirtioDetachResult VirtioScsiDetach(pci::DeviceAddress addr);
+/// True while the adapter is up and its device answers. Never sleeps: while
+/// a command is in flight it reports the adapter's `up` flag (the command
+/// itself notices a removed device).
 bool VirtioScsiPresent();
 
 /// Execute one synchronous SCSI command on the attached virtio-scsi host

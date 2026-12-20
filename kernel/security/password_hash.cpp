@@ -12,11 +12,18 @@
 namespace duetos::security
 {
 
+bool PasswordKdfCheapProfile()
+{
+    // The cheap profile is a boot-time aid for self-test boots under QEMU
+    // TCG. It is keyed on the build as well as the VMM: a production image
+    // running in KVM / ESX / Hyper-V / the cloud must not persist cheap
+    // records, so hypervisor presence alone never selects it.
+    return duetos::core::kBootSelfTests && arch::IsEmulator();
+}
+
 u32 PasswordDefaultIterations()
 {
-    // 100× cheaper PBKDF2 under any VMM. Cuts ~50 wall-seconds off
-    // boot time on QEMU TCG without losing algorithmic coverage.
-    return arch::IsEmulator() ? kPasswordEmulatorIterations : kPasswordDefaultIterations;
+    return PasswordKdfCheapProfile() ? kPasswordEmulatorIterations : kPasswordDefaultIterations;
 }
 
 bool ConstantTimeEqual(const u8* a, const u8* b, u32 len)
@@ -95,9 +102,13 @@ namespace
 {
 
 // Argon2id parameters for newly-created V2 records. Production
-// (bare metal) keeps the memory budget under the v0 kheap ceiling
-// (`mm::kKernelHeapBytes` = 2 MiB) with comfortable headroom; the
-// emulator profile drops further so QEMU boot self-tests stay
+// (every image except a boot-self-test build under a VMM) is held to
+// 512 KiB / t=3 by `kArgon2idMaxMemKib` (1 MiB, argon2id.h) and by the
+// cost of a contiguous KMalloc of that size per login and per decoy
+// verify out of the shared kheap (`mm::kKernelHeapBytes` = 128 MiB,
+// which also hosts an SxS cache of up to 80 MiB); the
+// cheap profile (boot-self-test builds under a VMM only; see
+// PasswordKdfCheapProfile) drops further so QEMU boot self-tests stay
 // quick. Tag length is the same 32 bytes used by the V1 record.
 //
 // These are runtime cost knobs, NOT an ABI — each stored V2 record
@@ -106,10 +117,11 @@ namespace
 // created hashes. Older records still verify with whatever
 // parameters they were created with.
 //
-// When the kheap grows past 2 MiB (planned in mm/kheap.h), bump
-// `memory_kib` here toward the wiki's 64 MiB / 4 MiB production
-// targets. The cap in argon2id.h (kArgon2idMaxMemKib = 1024 KiB)
-// is the hard ceiling the implementation refuses to cross today.
+// Owner decision 7 (64 MiB, floor 16 MiB under a hypervisor) is blocked
+// on the L20 kdf-memory-cap item: raise kArgon2idMaxMemKib in argon2id.h
+// and give the 16-64 MiB working set a dedicated page-backed arena
+// instead of a contiguous KMalloc. Then bump `memory_kib` here. The cap
+// (kArgon2idMaxMemKib = 1024 KiB) is the hard ceiling today.
 constexpr u32 kArgon2idMemKibProd = 512;
 constexpr u32 kArgon2idTimeCostProd = 3;
 constexpr u32 kArgon2idMemKibEmu = 64;
@@ -118,7 +130,7 @@ constexpr u32 kArgon2idParallelism = 1;
 
 void FillArgon2idDefaults(Argon2idParams& p)
 {
-    if (arch::IsEmulator())
+    if (PasswordKdfCheapProfile())
     {
         p.memory_kib = kArgon2idMemKibEmu;
         p.time_cost = kArgon2idTimeCostEmu;
@@ -133,6 +145,35 @@ void FillArgon2idDefaults(Argon2idParams& p)
 }
 
 } // namespace
+
+Argon2idParams PasswordArgon2idDefaults()
+{
+    Argon2idParams p{};
+    FillArgon2idDefaults(p);
+    return p;
+}
+
+bool PasswordHashBelowDefaults(const PasswordHashRecordV2& record)
+{
+    if (record.algorithm != PasswordAlgorithm::Argon2id)
+        return true;
+    const Argon2idParams d = PasswordArgon2idDefaults();
+    return record.params.argon2id.memory_kib < d.memory_kib || record.params.argon2id.time_cost < d.time_cost;
+}
+
+void PasswordHashCreateDecoyV2(PasswordHashRecordV2* out)
+{
+    if (out == nullptr)
+        return;
+    *out = PasswordHashRecordV2{};
+    out->version = kPasswordRecordV2Version;
+    out->algorithm = PasswordAlgorithm::Argon2id;
+    duetos::core::RandomFillBytes(out->salt, kPasswordSaltBytes);
+    // Random tag: the decoy's verify result is always discarded; it only has
+    // to cost a full Argon2id derive and never match.
+    duetos::core::RandomFillBytes(out->hash, kPasswordHashBytes);
+    out->params.argon2id = PasswordArgon2idDefaults();
+}
 
 bool PasswordHashVerifyV2(const char* password, u32 password_len, const PasswordHashRecordV2& record)
 {
@@ -213,11 +254,19 @@ bool PasswordHashVerifyAndMigrateV2(const char* password, u32 password_len, Pass
         return false;
     if (!PasswordHashVerifyV2(password, password_len, *record_inout))
         return false;
-    if (record_inout->algorithm != PasswordAlgorithm::Argon2id)
+    if (PasswordHashBelowDefaults(*record_inout))
     {
-        PasswordHashCreateV2(password, password_len, record_inout);
-        if (upgraded_out != nullptr)
-            *upgraded_out = (record_inout->algorithm == PasswordAlgorithm::Argon2id);
+        PasswordHashRecordV2 fresh{};
+        PasswordHashCreateV2(password, password_len, &fresh);
+        // A PBKDF2 fallback (heap pressure) is still below the defaults:
+        // keep the old record and retry on the next verify.
+        if (!PasswordHashBelowDefaults(fresh))
+        {
+            *record_inout = fresh;
+            if (upgraded_out != nullptr)
+                *upgraded_out = true;
+        }
+        crypto::VolatileZero(&fresh, sizeof(fresh));
     }
     return true;
 }
@@ -304,6 +353,65 @@ void PasswordHashV2SelfTest()
         bogus.params.argon2id.memory_kib = 0xFFFFFFFFu;
         KASSERT(!PasswordHashVerifyV2(pw, pw_len, bogus), "security/password_hash-v2",
                 "Argon2id arm: out-of-range memory must fail closed");
+    }
+
+    // Decoy record: same algorithm + cost as a fresh record, so an
+    // unknown / locked-user verify costs what a real wrong password costs.
+    {
+        PasswordHashRecordV2 decoy{};
+        PasswordHashCreateDecoyV2(&decoy);
+        const Argon2idParams want = PasswordArgon2idDefaults();
+        const bool shape_ok =
+            decoy.version == kPasswordRecordV2Version && decoy.algorithm == PasswordAlgorithm::Argon2id;
+        KASSERT(shape_ok, "security/password_hash-v2", "decoy must be an Argon2id V2 record");
+        const bool cost_ok =
+            decoy.params.argon2id.memory_kib == want.memory_kib && decoy.params.argon2id.time_cost == want.time_cost &&
+            decoy.params.argon2id.parallelism == want.parallelism && decoy.params.argon2id.reserved == 0;
+        KASSERT(cost_ok, "security/password_hash-v2", "decoy cost params must equal the new-record defaults");
+    }
+
+    // Lazy migration of an Argon2id record below the current defaults.
+    {
+        static_assert(kArgon2idMinMemKib < kArgon2idMemKibEmu, "self-test needs a record below every profile");
+        const char* pw = "weak argon2id params";
+        const u32 pw_len = 20;
+        PasswordHashRecordV2 weak{};
+        weak.version = kPasswordRecordV2Version;
+        weak.algorithm = PasswordAlgorithm::Argon2id;
+        for (u32 i = 0; i < kPasswordSaltBytes; ++i)
+            weak.salt[i] = static_cast<u8>(0x40u + i);
+        weak.params.argon2id.memory_kib = kArgon2idMinMemKib;
+        weak.params.argon2id.time_cost = 1;
+        weak.params.argon2id.parallelism = 1;
+        weak.params.argon2id.reserved = 0;
+        Argon2idParamsRuntime p{};
+        p.memory_kib = kArgon2idMinMemKib;
+        p.time_cost = 1;
+        p.parallelism = 1;
+        p.tag_len = kPasswordHashBytes;
+        const bool derived = Argon2idDerive(reinterpret_cast<const u8*>(pw), pw_len, weak.salt, kPasswordSaltBytes,
+                                            nullptr, 0, nullptr, 0, p, weak.hash);
+        KASSERT(derived, "security/password_hash-v2", "weak-param record derive failed");
+        const bool flagged = PasswordHashBelowDefaults(weak);
+        KASSERT(flagged, "security/password_hash-v2", "weak Argon2id params not flagged");
+        bool upgraded = false;
+        const bool verified = PasswordHashVerifyAndMigrateV2(pw, pw_len, &weak, &upgraded);
+        KASSERT(verified, "security/password_hash-v2", "weak-param record failed verify");
+        KASSERT(upgraded, "security/password_hash-v2", "weak Argon2id record was not upgraded");
+        const bool still_weak = PasswordHashBelowDefaults(weak);
+        KASSERT(!still_weak, "security/password_hash-v2", "upgraded record still below defaults");
+        const bool reverify = PasswordHashVerifyV2(pw, pw_len, weak);
+        KASSERT(reverify, "security/password_hash-v2", "upgraded record rejects its own password");
+        // A record already at the defaults is left untouched.
+        PasswordHashRecordV2 current = weak;
+        bool upgraded_again = true;
+        const bool verified_again = PasswordHashVerifyAndMigrateV2(pw, pw_len, &current, &upgraded_again);
+        KASSERT(verified_again && !upgraded_again, "security/password_hash-v2", "current-defaults record re-hashed");
+        bool same_salt = true;
+        for (u32 i = 0; i < kPasswordSaltBytes; ++i)
+            if (current.salt[i] != weak.salt[i])
+                same_salt = false;
+        KASSERT(same_salt, "security/password_hash-v2", "current-defaults record mutated");
     }
 
     // Version mismatch — defensive read of a record from a future

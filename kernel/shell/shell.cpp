@@ -136,7 +136,7 @@ using duetos::drivers::video::ConsoleWriteln;
 
 // CmdHelp / CmdWindows / CmdTheme + ApplyThemeAndRepaint /
 // CmdWhich / CmdTime / CmdSource / CmdSysinfo / CmdRepeat /
-// CmdRebootNow / CmdHaltNow + the kCommandSet[] table + the
+// CmdRebootNow / CmdHaltNow + the
 // Prompt + Tokenize / kMaxArgs helpers + the Dispatch entry
 // point all moved to shell_dispatch.cpp. Dispatch and Prompt
 // are declared cross-TU in shell_internal.h so this TU's public
@@ -152,6 +152,14 @@ constinit bool g_shell_self_test_passed = false;
 // progress. Atomic (seq_cst): the pump and keyboard tasks differ.
 constinit bool g_line_from_serial = false;
 constinit u32 g_serial_edits = 0;
+// The same pair for a Remote line (ShellRemoteEditScope): some input the drsh
+// desktop channel injected edited the current line. `g_session_line_remote`
+// parks the mark with a console session's saved line (guarded by
+// g_history_lock). Remote-touched lines are never stored in history, so there
+// are no per-entry Remote origin bits.
+constinit bool g_line_from_remote = false;
+constinit u32 g_remote_edits = 0;
+constinit bool g_session_line_remote[kOriginSessions] = {};
 // Per-session parking of the line mark and the history origin bits lives in
 // shell_state.cpp (HistoryOriginSwitchLocked / HistoryOriginFallbackLocked).
 static_assert(duetos::drivers::video::kMaxMuxSessions == kOriginSessions,
@@ -165,6 +173,8 @@ static_assert(duetos::drivers::video::kMuxHistoryDepth == kHistoryCap,
 void ShellInit()
 {
     duetos::drivers::video::ConsoleMuxInit();
+    // AuthDeleteUser of the logged-in account ends its session without a logout: wipe the same residue.
+    duetos::core::AuthSetSessionWipeHook(&ShellHistorySecureWipe);
     // Pipe stages publish private tmpfs files keyed by the calling task's
     // chain (shell_pipe.h); without this, TmpFsWritePrivate refuses.
     duetos::fs::TmpFsSetCallerKeyFn(&ShellChainKey);
@@ -243,6 +253,60 @@ ShellSessionLiveView LiveSessionView()
     };
 }
 
+// Self-test helper: dispatch `line` with console capture into out[0..cap).
+// False when the capture could not start (the line is then not run).
+bool CaptureDispatch(char* line, char* out, u32 cap, u32* len)
+{
+    *len = 0u;
+    const bool capturing = duetos::drivers::video::ConsoleBeginCapture(out, cap, len);
+    if (capturing)
+    {
+        Dispatch(line);
+    }
+    duetos::drivers::video::ConsoleEndCapture();
+    return capturing;
+}
+
+// True when `line`'s captured output starts with `want` and $? == want_exit.
+bool CaptureStarts(char* line, const char* want, i32 want_exit)
+{
+    char out[160] = {};
+    u32 len = 0u;
+    if (!CaptureDispatch(line, out, static_cast<u32>(sizeof(out)), &len))
+    {
+        return false;
+    }
+    u32 k = 0u;
+    while (want[k] != '\0' && k < len && out[k] == want[k])
+    {
+        ++k;
+    }
+    return want[k] == '\0' && ShellLastExit() == want_exit;
+}
+
+// True when `needle` occurs in the first `len` captured console bytes.
+bool CaptureHas(const char* buf, u32 len, const char* needle)
+{
+    u32 nl = 0u;
+    while (needle[nl] != '\0')
+    {
+        ++nl;
+    }
+    for (u32 i = 0u; i + nl <= len; ++i)
+    {
+        u32 k = 0u;
+        while (k < nl && buf[i + k] == needle[k])
+        {
+            ++k;
+        }
+        if (k == nl)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 void ShellRedrawRearm()
@@ -250,28 +314,63 @@ void ShellRedrawRearm()
     g_redraw_suppressed = false;
 }
 
-// GAP: no atomics or barriers on g_len / g_input in this lock-free feeder
-// (ShellFeedChar, ShellBackspace); the serial-mark ordering argument in the
-// ShellSubmit / ShellInterruptLine / ShellHistorySecureWipe holds, and the
-// plain g_input / g_len accesses in ShellSwitchSession (ShellMuxSaveLive /
-// ShellMuxLoadLive), rely on x86-64 TSO, where these plain stores are not
-// reordered past the feeder's later seq_cst ShellSerialEditEnd store — the
-// ARM64 tier needs real atomics or barriers on g_len before it can use this
-// path.
+// LOCKING (B3): every write of the live line (g_input / g_len), and every read
+// except two harmless g_len peeks named in shell_internal.h, runs under the
+// leaf g_input_lock. The feeders below (and the completer's
+// ExtendLine) take only that lock; the g_history_lock holders (ShellSubmit,
+// ShellInterruptLine, ShellHistorySecureWipe, ShellSwitchSession,
+// ShellActiveSession, SwapLiveInputLocked) take it inside their hold, one
+// short scope per step, never across a DUETOS_SHELL_HOLD_POINT. So a COM1
+// edit can still land between two steps of a holder (the serial-mark ordering
+// in those functions covers that, and the host hold-point tests inject there),
+// but never inside a step or inside another edit.
+//
+// Each edit reads g_len once, re-checks it against kInputMax, and writes the
+// new length last. Before the lock, two backspaces on a one-character line
+// (keyboard + COM1), or a backspace racing a line drop, took g_len from 0 to
+// 0xFFFFFFFF, and the next ShellFeedChar wrote g_input[0xFFFFFFFF].
+//
+// The ordering the serial-mark argument needs (an edit's text is visible
+// before its ShellSerialEditEnd mark) no longer depends on x86-64 TSO: the
+// lock release orders the edit's stores before the seq_cst End store on any
+// architecture.
+//
+// Echo happens after the lock is dropped (never hold a shell spinlock across
+// ConsoleWrite*), from a private copy that is wiped afterwards.
 void ShellFeedChar(char c)
 {
     if (c < 0x20 || c > 0x7E)
     {
         return; // non-printable ignored — Enter/Backspace have dedicated entries
     }
-    if (g_len + 1 >= kInputMax)
+    // Remote mark (L07): opened before the edit and closed after it, outside
+    // the leaf g_input_lock (ShellRemoteEditBegin reads the auth channel
+    // ledger under its own lock). A char dropped on a full line still opens
+    // it, which can only over-mark the line Remote.
+    ShellRemoteEditScope remote_edit;
+    char snapshot[kInputMax];
+    u32 new_len = 0;
     {
-        return; // buffer full — silently drop trailing input
+        duetos::sync::SpinLockGuard input_guard(g_input_lock);
+        const u32 len = g_len;
+        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::FeedLenRead);
+        if (len >= kInputMax - 1u)
+        {
+            return; // buffer full — silently drop trailing input
+        }
+        g_input[len] = c;
+        new_len = len + 1u;
+        g_len = new_len;
+        for (u32 i = 0; i < new_len; ++i)
+        {
+            snapshot[i] = g_input[i];
+        }
     }
-    g_input[g_len++] = c;
     // Password / key arguments echo as `*`, so the plaintext never reaches
     // the console grid, the mux session scrollback or the COM1 mirror.
-    ConsoleWriteChar(g_len - 1 >= ShellSecretArgsStart(g_input, g_len, &ShellSecretLookup) ? '*' : c);
+    const bool secret = new_len - 1u >= ShellSecretArgsStart(snapshot, new_len, &ShellSecretLookup);
+    duetos::crypto::VolatileZero(snapshot, sizeof(snapshot));
+    ConsoleWriteChar(secret ? '*' : c);
     // Do NOT re-arm g_redraw_suppressed here — re-arming on every
     // keystroke caused a prompt-prefix to leak into echo whenever
     // a background klog line fires (which is continuous in DuetOS).
@@ -280,12 +379,20 @@ void ShellFeedChar(char c)
 
 void ShellBackspace()
 {
-    if (g_len == 0)
+    // Remote mark: same placement rule as ShellFeedChar (outside the leaf
+    // lock; a backspace on an empty line can only over-mark).
+    ShellRemoteEditScope remote_edit;
     {
-        return;
+        duetos::sync::SpinLockGuard input_guard(g_input_lock);
+        const u32 len = g_len;
+        DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::BackspaceLenRead);
+        if (len == 0 || len >= kInputMax)
+        {
+            return;
+        }
+        g_input[len - 1u] = '\0';
+        g_len = len - 1u;
     }
-    --g_len;
-    g_input[g_len] = '\0';
     ConsoleWriteChar('\b');
     // Same reasoning as ShellFeedChar — no re-arm here.
 }
@@ -300,6 +407,26 @@ void ShellSerialEditEnd()
 {
     __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
     __atomic_fetch_sub(&g_serial_edits, 1u, __ATOMIC_SEQ_CST);
+}
+
+bool ShellRemoteEditBegin()
+{
+    // Serial has its own mark (ShellSerialEditScope); every other non-Local
+    // line counts as Remote, the lowest trust.
+    const AuthChannel line = AuthTaskChannelOr(duetos::sched::CurrentTaskId(), AuthChannel::Local);
+    if (line == AuthChannel::Local || line == AuthChannel::Serial)
+    {
+        return false;
+    }
+    __atomic_fetch_add(&g_remote_edits, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_line_from_remote, true, __ATOMIC_SEQ_CST);
+    return true;
+}
+
+void ShellRemoteEditEnd()
+{
+    __atomic_store_n(&g_line_from_remote, true, __ATOMIC_SEQ_CST);
+    __atomic_fetch_sub(&g_remote_edits, 1u, __ATOMIC_SEQ_CST);
 }
 
 void ShellSubmit()
@@ -327,36 +454,61 @@ void ShellSubmit()
     //  - after the take, any text or open edit left in the buffer re-marks the
     //    next line; an edit whose chars land after the re-check is marked by
     //    its own End. A local keystroke racing this only over-marks.
-    // The plain g_len / g_input accesses rely on x86-64 TSO (see the GAP at
-    // ShellFeedChar).
+    // Each step below touches g_len / g_input under g_input_lock (see LOCKING
+    // at ShellFeedChar); an edit can land between two steps, not inside one.
+    // The Remote mark (ShellRemoteEditScope) is taken with the same order and
+    // for the same reason. Its re-mark is narrower: text left in the buffer
+    // re-marks the next line as Remote only when this take consumed a mark.
+    // A Remote edit whose chars are left either ended before the take (the
+    // take consumed its End mark), or ends after it (its End marks the next
+    // line itself), or is still open (the count is non-zero).
     char line[kInputMax];
     u64 submit_wipe_gen = 0;
     bool line_from_serial = false;
+    bool line_from_remote = false;
     {
         duetos::sync::SpinLockGuard guard(g_history_lock);
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitHoldStart);
         submit_wipe_gen = g_history_wipe_gen;
-        const u32 len = (g_len < kInputMax) ? g_len : kInputMax - 1u;
-        for (u32 i = 0; i < len; ++i)
         {
-            line[i] = g_input[i];
+            duetos::sync::SpinLockGuard input_guard(g_input_lock);
+            const u32 len = (g_len < kInputMax) ? g_len : kInputMax - 1u;
+            for (u32 i = 0; i < len; ++i)
+            {
+                line[i] = g_input[i];
+            }
+            line[len] = '\0';
         }
-        line[len] = '\0';
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitLineCopied);
-        g_len = 0;
+        {
+            duetos::sync::SpinLockGuard input_guard(g_input_lock);
+            g_len = 0;
+        }
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitLenDropped);
-        duetos::crypto::VolatileZero(g_input, kInputMax);
+        {
+            duetos::sync::SpinLockGuard input_guard(g_input_lock);
+            duetos::crypto::VolatileZero(g_input, kInputMax);
+        }
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitLineZeroed);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         const bool edit_was_open = __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u;
+        const bool remote_edit_was_open = __atomic_load_n(&g_remote_edits, __ATOMIC_SEQ_CST) != 0u;
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitEditsRead);
         const bool exchanged = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+        const bool remote_exchanged = __atomic_exchange_n(&g_line_from_remote, false, __ATOMIC_SEQ_CST);
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitMarkTaken);
         line_from_serial = exchanged || edit_was_open;
+        line_from_remote = remote_exchanged || remote_edit_was_open;
+        // Lock-free peek: a feeder edit racing this read marks its own line
+        // at its End, so a stale value here can only over-mark.
         const u32 left_len = __atomic_load_n(&g_len, __ATOMIC_SEQ_CST);
         if (left_len != 0u || __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u)
         {
             __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
+        }
+        if ((left_len != 0u && remote_exchanged) || __atomic_load_n(&g_remote_edits, __ATOMIC_SEQ_CST) != 0u)
+        {
+            __atomic_store_n(&g_line_from_remote, true, __ATOMIC_SEQ_CST);
         }
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitReMarkChecked);
     }
@@ -392,17 +544,46 @@ void ShellSubmit()
         line_from_serial = line_from_serial || recalled_serial;
         duetos::crypto::VolatileZero(recalled, sizeof(recalled));
     }
-    if (!ShellLineHasSecret(line, &ShellSecretLookup))
+    // A line COM1 touched runs as Serial input, and a line the drsh desktop
+    // channel touched runs as Remote input, even when a local Enter (an
+    // unbound keyboard / terminal / OSK task) submits it. A task already
+    // bound (the serial pump, a reader dispatching a Remote key) keeps its
+    // binding, and its own line counts as an origin of the text. A line with
+    // both a Serial and a Remote origin has no single line to run on: it is
+    // refused.
+    using duetos::core::AuthChannel;
+    const u64 task_id = duetos::sched::CurrentTaskId();
+    const AuthChannel own_line = duetos::core::AuthTaskChannelOr(task_id, AuthChannel::Local);
+    const bool serial_origin = line_from_serial || own_line == AuthChannel::Serial;
+    const bool remote_origin = line_from_remote || (own_line != AuthChannel::Local && own_line != AuthChannel::Serial);
+    if (serial_origin && remote_origin)
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("SHELL: LINE MIXES SERIAL AND REMOTE INPUT; LINE NOT RUN");
+        HistoryResetCursor();
+        duetos::crypto::VolatileZero(line, sizeof(line));
+        Prompt();
+        return;
+    }
+    // A Remote-touched line is not stored: history keeps no Remote origin
+    // bit, so a later recall would run it on the recalling line.
+    if (!remote_origin && !ShellLineHasSecret(line, &ShellSecretLookup))
     {
         (void)HistoryPush(line, line_from_serial, &submit_wipe_gen);
     }
     HistoryResetCursor();
-    // A line COM1 touched runs as Serial input even when a local Enter (an
-    // unbound keyboard / terminal / OSK task) submits it. A task already
-    // bound (the serial pump itself) keeps its binding.
-    using duetos::core::AuthChannel;
-    const u64 task_id = duetos::sched::CurrentTaskId();
     bool bound_here = false;
+    if (line_from_remote && own_line == AuthChannel::Local)
+    {
+        bound_here = duetos::core::AuthTaskChannelBind(task_id, AuthChannel::Remote);
+        if (!bound_here)
+        {
+            ConsoleWriteln("SHELL: INPUT CHANNEL TABLE FULL; LINE NOT RUN");
+            duetos::crypto::VolatileZero(line, sizeof(line));
+            Prompt();
+            return;
+        }
+    }
     if (line_from_serial && duetos::core::AuthTaskChannelOr(task_id, AuthChannel::Local) == AuthChannel::Local)
     {
         bound_here = duetos::core::AuthTaskChannelBind(task_id, AuthChannel::Serial);
@@ -459,7 +640,9 @@ void ShellRedrawAfterLogLine()
     // re-echo per active prompt lifetime.
     if (duetos::apps::terminal::TerminalIsOpen())
         return;
-    if (g_len == 0)
+    // Lock-free peek (this runs on the klog path): a stale answer only costs
+    // or skips one cosmetic redraw. ShellEchoInputMasked copies under the lock.
+    if (__atomic_load_n(&g_len, __ATOMIC_RELAXED) == 0)
         return;
     // Cap the refresh to ONCE per prompt. The input-line preservation
     // is for the occasional async log line; during a burst (e.g. a PE
@@ -477,11 +660,27 @@ void ShellRedrawAfterLogLine()
 
 void shell::internal::ShellEchoInputMasked()
 {
-    const u32 secret_from = ShellSecretArgsStart(g_input, g_len, &ShellSecretLookup);
-    for (u32 i = 0; i < g_len; ++i)
+    char snapshot[kInputMax];
+    u32 len = 0;
     {
-        ConsoleWriteChar(i >= secret_from ? '*' : g_input[i]);
+        duetos::sync::SpinLockGuard input_guard(g_input_lock);
+        len = (g_len < kInputMax) ? g_len : kInputMax - 1u;
+        for (u32 i = 0; i < len; ++i)
+        {
+            snapshot[i] = g_input[i];
+        }
     }
+    const u32 secret_from = ShellSecretArgsStart(snapshot, len, &ShellSecretLookup);
+    for (u32 i = 0; i < len; ++i)
+    {
+        ConsoleWriteChar(i >= secret_from ? '*' : snapshot[i]);
+    }
+    duetos::crypto::VolatileZero(snapshot, sizeof(snapshot));
+}
+
+void ShellConfigSealBootSeeds()
+{
+    ShellConfigSealSeedWindow();
 }
 
 u32 ShellHistoryCount()
@@ -496,22 +695,34 @@ void ShellHistorySecureWipe()
     DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::WipeHoldStart);
     ++g_history_wipe_gen;
     DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::WipeGenBumped);
+    // Session-scoped env / alias text may hold secrets and must not survive
+    // into the next session (opus-sec-authz:1). Pure memory writes: no lock.
+    ShellConfigWipeSessionScoped();
     // Marks first, line and edit buffers last: COM1 edits never take
     // g_history_lock, so an edit landing after the mark clear either has its
     // text zeroed below (its End then over-marks an empty line, which fails
     // safe) or lands after the zero and its End marks it. Clearing the mark
     // after the zero left a complete edit in between unmarked.
     __atomic_store_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_line_from_remote, false, __ATOMIC_SEQ_CST);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::WipeMarksCleared);
     HistoryOriginWipeAllLocked();
+    for (u32 i = 0; i < kOriginSessions; ++i)
+    {
+        g_session_line_remote[i] = false;
+    }
     DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::WipeOriginsCleared);
-    ShellMuxWipeAllHistory(LiveSessionView());
+    {
+        duetos::sync::SpinLockGuard input_guard(g_input_lock); // zeroes the live line too
+        ShellMuxWipeAllHistory(LiveSessionView());
+    }
     DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::WipeBuffersZeroed);
 }
 
 void ShellHistoryPrev()
 {
+    ShellRemoteEditScope remote_edit;
     char copy[kInputMax];
     bool from_serial = false;
     u64 wipe_gen = 0;
@@ -538,6 +749,7 @@ void ShellHistoryPrev()
 
 void ShellHistoryNext()
 {
+    ShellRemoteEditScope remote_edit;
     char copy[kInputMax];
     bool from_serial = false;
     bool clear_line = false;
@@ -605,12 +817,19 @@ void ShellInterruptLine()
         duetos::sync::SpinLockGuard guard(g_history_lock);
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::InterruptHoldStart);
         __atomic_store_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_line_from_remote, false, __ATOMIC_SEQ_CST);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::InterruptMarkCleared);
-        erased = g_len;
-        g_len = 0;
+        {
+            duetos::sync::SpinLockGuard input_guard(g_input_lock);
+            erased = (g_len < kInputMax) ? g_len : kInputMax - 1u;
+            g_len = 0;
+        }
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::InterruptLenDropped);
-        duetos::crypto::VolatileZero(g_input, kInputMax);
+        {
+            duetos::sync::SpinLockGuard input_guard(g_input_lock);
+            duetos::crypto::VolatileZero(g_input, kInputMax);
+        }
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::InterruptLineZeroed);
     }
     // Erase the typed characters from the console by backspacing over each
@@ -646,6 +865,8 @@ void LoadFallbackOriginLocked()
 {
     if (HistoryOriginFallbackLocked())
         __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
+    if (g_session_line_remote[0])
+        __atomic_store_n(&g_line_from_remote, true, __ATOMIC_SEQ_CST);
 }
 } // namespace
 
@@ -659,7 +880,10 @@ duetos::drivers::video::ConsoleSessionId ShellActiveSession()
     {
         duetos::sync::SpinLockGuard guard(g_history_lock);
         bool fell_back = false;
-        sid = ShellMuxResolveActive(LiveSessionView(), &fell_back);
+        {
+            duetos::sync::SpinLockGuard input_guard(g_input_lock); // a fallback reloads the live line
+            sid = ShellMuxResolveActive(LiveSessionView(), &fell_back);
+        }
         if (fell_back)
             LoadFallbackOriginLocked();
     }
@@ -676,8 +900,11 @@ bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
         // Resolve the outgoing session, swap the mux ring, and switch origin
         // marks under one g_history_lock hold so neither a concurrent switch
         // nor HistoryPush can interleave between ring swap and origin switch.
-        duetos::drivers::video::ConsoleSessionId prev_sid =
-            ShellMuxResolveActive(LiveSessionView(), &resolved_fallback);
+        duetos::drivers::video::ConsoleSessionId prev_sid = duetos::drivers::video::kConsoleSessionDefault;
+        {
+            duetos::sync::SpinLockGuard input_guard(g_input_lock); // a fallback reloads the live line
+            prev_sid = ShellMuxResolveActive(LiveSessionView(), &resolved_fallback);
+        }
         if (resolved_fallback)
             LoadFallbackOriginLocked();
 
@@ -690,10 +917,16 @@ bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
         // it marks BOTH the parked outgoing line and the incoming live line.
         // As in ShellSubmit, the open count is read before the second take:
         // a count of 0 means End's mark store came before the take.
+        // The Remote mark (ShellRemoteEditScope) follows the same rule; its
+        // parked copy is g_session_line_remote.
         const bool before = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+        const bool remote_before = __atomic_exchange_n(&g_line_from_remote, false, __ATOMIC_SEQ_CST);
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SwitchMarkTaken);
         bool fell_back = false;
-        switched = ShellMuxSwitchLive(sid, LiveSessionView(), &fell_back);
+        {
+            duetos::sync::SpinLockGuard input_guard(g_input_lock); // parks and reloads the live line
+            switched = ShellMuxSwitchLive(sid, LiveSessionView(), &fell_back);
+        }
         if (fell_back)
         {
             LoadFallbackOriginLocked();
@@ -702,8 +935,10 @@ bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SwitchRingSwapped);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         const bool edit_open = __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u;
+        const bool remote_edit_open = __atomic_load_n(&g_remote_edits, __ATOMIC_SEQ_CST) != 0u;
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SwitchEditsRead);
         const bool during = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+        const bool remote_during = __atomic_exchange_n(&g_line_from_remote, false, __ATOMIC_SEQ_CST);
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SwitchMarkRetaken);
         if (switched && sid != prev_sid)
         {
@@ -716,6 +951,19 @@ bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
         {
             // No swap (or the same session): the live line keeps its mark.
             __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
+        }
+        // The Remote mark, by the same rule.
+        if (switched && sid != prev_sid)
+        {
+            // An unknown session id cannot be told apart: treat it as Remote.
+            if (prev_sid < kOriginSessions)
+                g_session_line_remote[prev_sid] = remote_before || remote_during || remote_edit_open;
+            if (sid >= kOriginSessions || g_session_line_remote[sid] || remote_during || remote_edit_open)
+                __atomic_store_n(&g_line_from_remote, true, __ATOMIC_SEQ_CST);
+        }
+        else if (remote_before || remote_during)
+        {
+            __atomic_store_n(&g_line_from_remote, true, __ATOMIC_SEQ_CST);
         }
     }
     if (!switched)
@@ -944,11 +1192,12 @@ void ShellSelfTest()
             ok = false;
         }
 
-        // A line with more than kMaxArgs tokens is refused, not run with
-        // the extra tokens dropped (`echo` would print only 7 of them).
+        // A line with more than kMaxArgs tokens to a command that is not
+        // free-text (echo / set / alias fold theirs) is refused, not run
+        // with the extra tokens dropped.
         char args_out[96] = {};
         u32 args_len = 0u;
-        char args_line[] = "echo 1 2 3 4 5 6 7 8";
+        char args_line[] = "cat 1 2 3 4 5 6 7 8";
         const bool args_capturing =
             duetos::drivers::video::ConsoleBeginCapture(args_out, static_cast<u32>(sizeof(args_out)), &args_len);
         if (args_capturing)
@@ -968,6 +1217,158 @@ void ShellSelfTest()
             arch::SerialWrite("[shell-selftest] FAIL (max-args)\n");
             ok = false;
         }
+
+        // Quoting (shell_tokenize.h): quotes are stripped and keep inner
+        // blanks, a quoted '|' is an argument not a pipe (on either side of
+        // a real pipe too), '$NAME' stays literal while "$NAME" substitutes,
+        // a wrapper re-dispatch keeps a quoted token whole, an open quote
+        // is refused, and a quoted value keeps its trailing blank (the
+        // /etc/profile PS1 case).
+        bool quote_ok = EnvSet("W2SQ", "sub");
+        char q_line[] = "echo \"a  b\" 'c|d' '$W2SQ' \"$W2SQ\"";
+        quote_ok = CaptureStarts(q_line, "a  b c|d $W2SQ sub", 0) && quote_ok;
+        (void)EnvUnset("W2SQ");
+        char r_line[] = "repeat 1 echo 'x|y'";
+        quote_ok = CaptureStarts(r_line, "x|y", 0) && quote_ok;
+        char t_line[] = "time echo 'p|q'";
+        quote_ok = CaptureStarts(t_line, "p|q", 0) && quote_ok;
+        char g_line[] = "echo 'm|n' | grep 'm|n'";
+        quote_ok = CaptureStarts(g_line, "m|n", 0) && quote_ok;
+        char u_line[] = "echo \"open";
+        quote_ok = CaptureStarts(u_line, "SHELL: UNTERMINATED QUOTE", 2) && quote_ok;
+        char p_line[] = "set W2SP 'p> '";
+        char p_out[64] = {};
+        u32 p_len = 0u;
+        quote_ok = CaptureDispatch(p_line, p_out, static_cast<u32>(sizeof(p_out)), &p_len) && quote_ok;
+        const EnvSlot* const p_slot = EnvFind("W2SP");
+        quote_ok = quote_ok && p_slot != nullptr && StrEq(p_slot->value, "p> ");
+        (void)EnvUnset("W2SP");
+        if (!quote_ok)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (quoting)\n");
+            ok = false;
+        }
+
+        // echo takes more words than kMaxArgs (free-text fold).
+        char many_line[] = "echo w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12";
+        if (!CaptureStarts(many_line, "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12", 0))
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (variadic-echo)\n");
+            ok = false;
+        }
+
+        // set / alias take the rest of the line; an alias with several
+        // value words keeps their quoting; echo keeps a trailing `> PATH`
+        // redirect after folding its words, and a quoted '>' is text.
+        char fold_out[64] = {};
+        u32 fold_len = 0u;
+        char set_line[] = "set W2SV a b c";
+        bool fold_ok = CaptureDispatch(set_line, fold_out, static_cast<u32>(sizeof(fold_out)), &fold_len);
+        const EnvSlot* const v_slot = EnvFind("W2SV");
+        fold_ok = fold_ok && v_slot != nullptr && StrEq(v_slot->value, "a b c");
+        (void)EnvUnset("W2SV");
+        char al_set[] = "alias w2sa echo \"p  q\" r";
+        fold_ok = CaptureDispatch(al_set, fold_out, static_cast<u32>(sizeof(fold_out)), &fold_len) && fold_ok;
+        char al_run[] = "w2sa";
+        fold_ok = CaptureStarts(al_run, "p  q r", 0) && fold_ok;
+        (void)AliasUnset("w2sa");
+        char rd_line[] = "echo r1 r2 r3 > /tmp/W2SRD";
+        fold_ok = CaptureDispatch(rd_line, fold_out, static_cast<u32>(sizeof(fold_out)), &fold_len) && fold_ok;
+        char rd_cat[] = "cat /tmp/W2SRD";
+        fold_ok = CaptureStarts(rd_cat, "r1 r2 r3", 0) && fold_ok;
+        char rd_rm[] = "rm /tmp/W2SRD";
+        (void)CaptureDispatch(rd_rm, fold_out, static_cast<u32>(sizeof(fold_out)), &fold_len);
+        char gt_line[] = "echo '>'";
+        fold_ok = CaptureStarts(gt_line, ">", 0) && fold_ok;
+        if (!fold_ok)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (free-text-fold)\n");
+            ok = false;
+        }
+
+        // `help <cmd>` prints that command's usage row, `help <group>` a
+        // group, `help -k WORD` searches, and bare `help` is a group index
+        // that fits one screen; an unknown topic fails. `man <cmd>` falls
+        // back to the usage row when /etc/man has no page (wget has none -
+        // if one is ever added, switch this probe to a page-less command),
+        // and still prints the real page when there is one (ls).
+        char help_out[2048] = {};
+        u32 help_len = 0u;
+        char h_cmd[] = "help wget";
+        bool help_ok = CaptureDispatch(h_cmd, help_out, static_cast<u32>(sizeof(help_out)), &help_len) &&
+                       ShellLastExit() == 0 && CaptureHas(help_out, help_len, "wget [-O DEST] URL") &&
+                       !CaptureHas(help_out, help_len, "AVAILABLE COMMANDS");
+        char h_grp[] = "help text";
+        help_ok = CaptureDispatch(h_grp, help_out, static_cast<u32>(sizeof(help_out)), &help_len) && help_ok &&
+                  ShellLastExit() == 0 && CaptureHas(help_out, help_len, "grep PATTERN PATH");
+        char h_key[] = "help -k sha-256";
+        help_ok = CaptureDispatch(h_key, help_out, static_cast<u32>(sizeof(help_out)), &help_len) && help_ok &&
+                  ShellLastExit() == 0 && CaptureHas(help_out, help_len, "sha256sum");
+        char h_idx[] = "help";
+        help_ok = CaptureDispatch(h_idx, help_out, static_cast<u32>(sizeof(help_out)), &help_len) && help_ok &&
+                  CaptureHas(help_out, help_len, "network");
+        u32 idx_lines = 0u;
+        for (u32 k = 0u; k < help_len; ++k)
+        {
+            idx_lines += help_out[k] == '\n' ? 1u : 0u;
+        }
+        help_ok = help_ok && idx_lines >= 8u && idx_lines <= 24u;
+        char h_bad[] = "help no-such-topic";
+        help_ok = CaptureDispatch(h_bad, help_out, static_cast<u32>(sizeof(help_out)), &help_len) && help_ok &&
+                  ShellLastExit() == 1;
+        char m_fall[] = "man wget";
+        help_ok = CaptureDispatch(m_fall, help_out, static_cast<u32>(sizeof(help_out)), &help_len) && help_ok &&
+                  ShellLastExit() == 0 && CaptureHas(help_out, help_len, "wget [-O DEST] URL");
+        char m_page[] = "man ls";
+        help_ok = CaptureDispatch(m_page, help_out, static_cast<u32>(sizeof(help_out)), &help_len) && help_ok &&
+                  ShellLastExit() == 0 && CaptureHas(help_out, help_len, "Lists the children of PATH");
+        char m_bad[] = "man ..";
+        help_ok = CaptureDispatch(m_bad, help_out, static_cast<u32>(sizeof(help_out)), &help_len) && help_ok &&
+                  ShellLastExit() == 1;
+        if (!help_ok)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (help-table)\n");
+            ok = false;
+        }
+
+        // Quote rules as the script interpreter applies them, on every boot
+        // (the profile sources this script only under DUETOS_SHELL_SELFTEST):
+        // a quoted ';' in an `if` header is not the `; then` split, and a
+        // quoted `for` word stays one word.
+        char sq_line[] = "source /etc/selftest-quote.sh";
+        const bool script_ok =
+            CaptureDispatch(sq_line, help_out, static_cast<u32>(sizeof(help_out)), &help_len) &&
+            CaptureHas(help_out, help_len, "SELFTEST TAIL 1 2 3 4 5 6 7 8 9\n") &&
+            CaptureHas(help_out, help_len, "x ; y\nSELFTEST QUOTED-SEMI OK\n") &&
+            CaptureHas(help_out, help_len, "SELFTEST QFOR a b END\nSELFTEST QFOR c END\nSELFTEST QUOTE-OK\n") &&
+            !CaptureHas(help_out, help_len, "SCRIPT:");
+        (void)EnvUnset("q");
+        if (!script_ok)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (script-quoting)\n");
+            ok = false;
+        }
+
+        // A variable or alias name holding a quote, blank or '|' is refused:
+        // Dispatch would resolve it under a spelling the secret masker never
+        // looks up (shell_internal.h ShellNameValid).
+        char nm_alias[] = "alias \"'w2sn'\" login";
+        bool name_ok = CaptureStarts(nm_alias, "ALIAS: NAME CANNOT HOLD", 2) && AliasFind("'w2sn'") == nullptr;
+        char nm_set[] = "set \"'W2SN'\" login";
+        name_ok = CaptureStarts(nm_set, "SET: NAME CANNOT HOLD", 2) && EnvFind("'W2SN'") == nullptr && name_ok;
+        // An alias name that starts with '$' is refused too: the masker
+        // reads `$w2sn ...` as a variable, Dispatch would expand the alias.
+        char nm_dollar[] = "alias '$w2sn' login";
+        name_ok = CaptureStarts(nm_dollar, "ALIAS: NAME CANNOT HOLD", 2) && AliasFind("$w2sn") == nullptr && name_ok;
+        char nm_bare[] = "alias $ login";
+        name_ok = CaptureStarts(nm_bare, "ALIAS: NAME CANNOT HOLD", 2) && AliasFind("$") == nullptr && name_ok;
+        (void)AliasUnset("$w2sn");
+        (void)AliasUnset("$");
+        if (!name_ok)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (name-chars)\n");
+            ok = false;
+        }
         ok &= ShellSwitchSession(saved_sid);
 
         ok &= ConsoleMuxCloseSession(sid);
@@ -980,12 +1381,7 @@ void ShellSelfTest()
     // its new spelling unmasked.
     for (const ShellSecretVerb& v : kShellSecretVerbs)
     {
-        bool known = false;
-        for (u32 i = 0; i < kCommandCount && !known; ++i)
-        {
-            known = StrEq(kCommandSet[i], v.verb);
-        }
-        if (!known)
+        if (ShellCommandFind(v.verb) == nullptr)
         {
             arch::SerialWrite("[shell-selftest] FAIL (secret verb not a command: ");
             arch::SerialWrite(v.verb);
@@ -998,7 +1394,8 @@ void ShellSelfTest()
     if (ok)
     {
         arch::SerialWrite("[shell-selftest] PASS (session-mux-isolation, bang-recall, alias-bound, builtin-pipe, "
-                          "dispatch-nesting, max-args, secret-verbs)\n");
+                          "dispatch-nesting, max-args, quoting, variadic-echo, free-text-fold, help-table, "
+                          "script-quoting, name-chars, secret-verbs)\n");
     }
     else
     {

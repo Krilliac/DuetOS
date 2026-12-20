@@ -83,6 +83,7 @@ enum class HotPatchStatus : u8
     SelfReferential, // caller's own return chain runs through the target — refused
     UnknownSymbol,   // by-name variant: symbol not found
     InvalidHandle,   // revert: handle is zero or no longer in use
+    SmpUnsupported,  // SMP brought up this boot (sticky): the 5-byte patch has no cross-CPU shootdown
 };
 
 const char* HotPatchStatusName(HotPatchStatus s);

@@ -1,0 +1,46 @@
+# Lints every workflow for job-level expressions that use a step-scoped
+# context (runner.*, steps.*, hashFiles(), ...). GitHub rejects such a
+# workflow as a 0-second startup_failure with no log. The check lives in its
+# own workflow because a context error inside build.yml (or inside
+# lifetime-downloads.yml, which build.yml calls as a reusable workflow)
+# stops build.yml from starting, so a job inside build.yml could never
+# report it. Pinned by tools/test/test-ci-guard-wiring-contract.py.
+name: workflow-lint
+on:
+  push:
+    branches: [main, claude/**, codex/**]
+    paths:
+      - '.github/workflows/**'
+      - 'tools/test/check-workflow-contexts.py'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/**'
+      - 'tools/test/check-workflow-contexts.py'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workflow-contexts:
+    name: workflow contexts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install python3-yaml
+        run: |
+          for attempt in 1 2 3 4; do
+            if sudo apt-get update; then break; fi
+            sleep $((attempt * 5))
+          done
+          for attempt in 1 2 3 4; do
+            if sudo timeout 600 apt-get install -y python3 python3-yaml; then break; fi
+            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
+            sleep $((attempt * 5))
+          done
+      - name: Workflow job-level contexts
+        run: |
+          python3 tools/test/check-workflow-contexts.py --self-test
+          python3 tools/test/check-workflow-contexts.py

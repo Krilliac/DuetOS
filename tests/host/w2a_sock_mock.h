@@ -24,7 +24,10 @@ typedef struct
     unsigned int resolve_ip_be;
     long long create_rc;
     long long connect_rc;
-    long long send_rc; /* <0 fails; otherwise the byte count is echoed */
+    /* <0 fails; otherwise the byte count is echoed */
+    long long send_rc;
+    /* nonzero: each send takes at most this many bytes (kernel stream clamp) */
+    unsigned long send_cap;
     const char* reply;
     unsigned long reply_len;
     unsigned long reply_pos;
@@ -82,6 +85,8 @@ static inline long long w2a_sock_op(long long op, long long a1, long long a2, lo
             return g_w2a_sock.send_rc;
         const char* src = (const char*)(unsigned long long)a2;
         unsigned long n = (unsigned long)a3;
+        if (g_w2a_sock.send_cap != 0 && n > g_w2a_sock.send_cap)
+            n = g_w2a_sock.send_cap;
         for (unsigned long i = 0; i < n && g_w2a_sock.wire_len + 1 < sizeof(g_w2a_sock.wire); ++i)
             g_w2a_sock.wire[g_w2a_sock.wire_len++] = src[i];
         g_w2a_sock.wire[g_w2a_sock.wire_len] = 0;

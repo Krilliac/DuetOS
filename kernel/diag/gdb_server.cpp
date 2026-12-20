@@ -20,6 +20,10 @@
 #include "log/klog.h"
 #include "util/saturating.h"
 
+// Linker-provided kernel .text bounds (the `M` handler refuses to write them).
+extern "C" duetos::u8 _text_start[];
+extern "C" duetos::u8 _text_end[];
+
 namespace duetos::diag::gdb
 {
 
@@ -938,6 +942,17 @@ void HandlePacket()
             SendCStr("E14");
             return;
         }
+        // Kernel .text is mapped R+X: a plain store there would #PF inside
+        // the stop loop, and patching it with peers running is the
+        // cross-modifying-code hazard software breakpoints avoid (see
+        // debug/breakpoints.cpp PokeByte). Breakpoints go through Z0/Z1.
+        const u64 text_lo = reinterpret_cast<u64>(_text_start);
+        const u64 text_hi = reinterpret_cast<u64>(_text_end);
+        if (len != 0 && addr < text_hi && (addr >= text_lo || len > text_lo - addr))
+        {
+            SendCStr("E03");
+            return;
+        }
         u8* p = reinterpret_cast<u8*>(addr);
         for (u64 k = 0; k < len; ++k)
         {
@@ -1280,6 +1295,17 @@ void HandlePacket()
             if (numeric_type == 0)
             {
                 id = debug::BpInstallSoftware(addr, /*suspend_on_hit=*/false, &berr, &OnGdbBpHit);
+                if (berr == debug::BpError::SmpUnsupported)
+                {
+                    // Software breakpoints are single-CPU only (retired
+                    // before the first AP starts). Arm a hardware execute
+                    // breakpoint instead so `break` keeps working on SMP;
+                    // out of DR slots -> E12 below. Never an empty reply:
+                    // GDB would fall back to writing 0xCC through `M`.
+                    berr = debug::BpError::None;
+                    id = debug::BpInstallHardware(addr, debug::BpKind::HwExecute, debug::BpLen::One,
+                                                  /*owner_pid=*/0, /*suspend_on_hit=*/false, &berr, &OnGdbBpHit);
+                }
             }
             else
             {
@@ -1341,7 +1367,8 @@ void HandlePacket()
                 //         BpInstall* may also return this for
                 //         addresses outside .text)
                 //   E15 — bad kind/len combo
-                //   E16 — multi-CPU install rejected
+                //   E16 - multi-CPU install rejected (Z0 falls back
+                //         to a DR slot first, so only HW kinds see it)
                 //   E17 — target lies in a debugger-unsafe kernel zone
                 const char* err_code = "E11";
                 switch (berr)

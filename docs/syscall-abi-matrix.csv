@@ -613,6 +613,8 @@ native,240,SYS_WIN32_EXT_OP,implemented,kernel/syscall/syscall.h::SyscallNumber,
 native,241,SYS_GDI_EXT,implemented,kernel/syscall/syscall.h::SyscallNumber,none (native syscall entry)
 native,242,SYS_FILE_READ_AT,implemented,kernel/syscall/syscall.h::SyscallNumber,none (native syscall entry)
 native,243,SYS_FILE_WRITE_AT,implemented,kernel/syscall/syscall.h::SyscallNumber,none (native syscall entry)
+native,244,SYS_PTY_IOCTL,implemented,kernel/syscall/syscall.h::SyscallNumber,none (native syscall entry)
+native,245,SYS_FILE_SET_MODE,implemented,kernel/syscall/syscall.h::SyscallNumber,none (native syscall entry)
 native,512,native_gapfill_0x200,translated,kernel/subsystems/translation/translate.cpp::NativeClockNs,linux-self:NowNs
 native,513,native_gapfill_0x201,translated,kernel/subsystems/translation/translate.cpp::NativeGetRandom,synthetic:xorshift-from-rdtsc
 native,528,native_gapfill_0x210,translated,kernel/subsystems/translation/translate.cpp::NativeWin32Alloc,win32:HeapAlloc
@@ -630,7 +632,7 @@ nt,9,NtRemoveIoCompletion,translated,kernel/subsystems/win32/nt_syscall_table_ge
 nt,10,NtReleaseSemaphore,translated,kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_SEM_RELEASE,routes to native SYS_SEM_RELEASE
 nt,11,NtReplyWaitReceivePort,unimplemented,kernel/subsystems/win32/thunks.cpp::NtStubCatchAll,STATUS_NOT_IMPLEMENTED
 nt,12,NtReplyPort,unimplemented,kernel/subsystems/win32/thunks.cpp::NtStubCatchAll,STATUS_NOT_IMPLEMENTED
-nt,13,NtSetInformationThread,unimplemented,kernel/subsystems/win32/thunks.cpp::NtStubCatchAll,STATUS_NOT_IMPLEMENTED
+nt,13,NtSetInformationThread,translated,kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_NT_INVOKE,routes to native SYS_NT_INVOKE
 nt,14,NtSetEvent,translated,kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_EVENT_SET,routes to native SYS_EVENT_SET
 nt,15,NtClose,translated,kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_FILE_CLOSE,routes to native SYS_FILE_CLOSE
 nt,16,NtQueryObject,unimplemented,kernel/subsystems/win32/thunks.cpp::NtStubCatchAll,STATUS_NOT_IMPLEMENTED

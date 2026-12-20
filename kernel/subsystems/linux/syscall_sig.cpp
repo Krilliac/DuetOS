@@ -119,6 +119,9 @@ i64 LinuxSignalDeliverInfo(core::Process* target, const core::LinuxSigInfo& info
             core::RecordSandboxDenial(core::kCapDebug);
             return kEPERM;
         }
+        // Debug alone must not let a weaker process kill or steer a stronger one.
+        if (!core::ProcessMayDebug(caller, target))
+            return kEPERM;
     }
     constexpr u32 kSIGKILL = 9;
     constexpr u32 kSIGSTOP = 19;

@@ -10,17 +10,7 @@
  *   ResumeThread on a brand-new suspended thread
  *   Exited-thread context quiescence under slot/context churn
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 typedef struct QuiescenceCanary
 {
@@ -318,24 +308,24 @@ static BOOL TestForeignThreadHandleLifecycle(void)
     while (g_foreign_a.heartbeat == frozen && progress_budget-- != 0)
         Sleep(1);
     controlled = controlled && previous_resume == 1 && g_foreign_a.heartbeat != frozen;
-    Out(controlled ? "[thread3_smoke] foreign live control     = PASS\r\n"
-                   : "[thread3_smoke] foreign live control     = FAIL\r\n");
+    SmokeExpect(controlled, "[thread3_smoke] foreign live control     = PASS\r\n",
+                "[thread3_smoke] foreign live control     = FAIL\r\n");
 
     g_foreign_a.stop = 1;
     BOOL exited = WaitForSingleObject(local_a, 5000) == WAIT_OBJECT_0 && g_foreign_a.returned == FOREIGN_RETURNED &&
                   ForeignCanariesIntact(&g_foreign_a);
     CloseHandle(local_a);
     Sleep(20);
-    Out(exited ? "[thread3_smoke] foreign target exit      = PASS\r\n"
-               : "[thread3_smoke] foreign target exit      = FAIL\r\n");
+    SmokeExpect(exited, "[thread3_smoke] foreign target exit      = PASS\r\n",
+                "[thread3_smoke] foreign target exit      = FAIL\r\n");
 
     ContextProbe stale_context;
     InitializeContextProbe(&stale_context);
     DWORD stale_get = LocalGetThreadContext(foreign_a, &stale_context.context);
     BOOL stale_rejected = LocalSuspendThread(foreign_a) == (DWORD)-1 && stale_get == DUET_STATUS_INVALID_HANDLE &&
                           ContextCanariesIntact(&stale_context);
-    Out(stale_rejected ? "[thread3_smoke] foreign stale rejected   = PASS\r\n"
-                       : "[thread3_smoke] foreign stale rejected   = FAIL\r\n");
+    SmokeExpect(stale_rejected, "[thread3_smoke] foreign stale rejected   = PASS\r\n",
+                "[thread3_smoke] foreign stale rejected   = FAIL\r\n");
     HANDLE stale_numeric = foreign_a;
     CloseHandle(foreign_a);
 
@@ -347,8 +337,8 @@ static BOOL TestForeignThreadHandleLifecycle(void)
     DWORD second_suspend = foreign_b != NULL ? LocalSuspendThread(foreign_b) : (DWORD)-1;
     DWORD second_resume = second_suspend != (DWORD)-1 ? LocalResumeThread(foreign_b) : (DWORD)-1;
     BOOL fresh_controlled = reused && second_suspend == 0 && second_resume == 1;
-    Out(fresh_controlled ? "[thread3_smoke] foreign slot reuse       = PASS\r\n"
-                         : "[thread3_smoke] foreign slot reuse       = FAIL\r\n");
+    SmokeExpect(fresh_controlled, "[thread3_smoke] foreign slot reuse       = PASS\r\n",
+                "[thread3_smoke] foreign slot reuse       = FAIL\r\n");
     g_foreign_b.stop = 1;
     BOOL second_exited = local_b != NULL && WaitForSingleObject(local_b, 5000) == WAIT_OBJECT_0 &&
                          g_foreign_b.returned == FOREIGN_RETURNED && ForeignCanariesIntact(&g_foreign_b);
@@ -434,12 +424,12 @@ static BOOL TestLocalThreadContext(void)
 void __cdecl mainCRTStartup(void)
 {
     BOOL regression_ok = TRUE;
-    Out("[thread3_smoke] starting\r\n");
+    SmokeOut("[thread3_smoke] starting\r\n");
 
     /* OpenThread on self. */
     HANDLE me = OpenThread(THREAD_ALL_ACCESS, FALSE, GetCurrentThreadId());
-    Out("[thread3_smoke] OpenThread(self)      = ");
-    Out(me != NULL ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[thread3_smoke] OpenThread(self)      = ");
+    SmokeExpect(me != NULL, "PASS\r\n", "FAIL\r\n");
     if (me != NULL)
         CloseHandle(me);
     else
@@ -451,33 +441,33 @@ void __cdecl mainCRTStartup(void)
      * handle itself is the ordinary caller-local CreateThread handle.
      */
     BOOL context_ok = TestLocalThreadContext();
-    Out(context_ok ? "[thread3_smoke] local context round-trip= PASS\r\n"
-                   : "[thread3_smoke] local context round-trip= FAIL\r\n");
+    SmokeExpect(context_ok, "[thread3_smoke] local context round-trip= PASS\r\n",
+                "[thread3_smoke] local context round-trip= FAIL\r\n");
     if (!context_ok)
         regression_ok = FALSE;
 
     BOOL foreign_ok = TestForeignThreadHandleLifecycle();
-    Out(foreign_ok ? "[thread3_smoke] foreign close/reuse      = PASS\r\n"
-                   : "[thread3_smoke] foreign close/reuse      = FAIL\r\n");
+    SmokeExpect(foreign_ok, "[thread3_smoke] foreign close/reuse      = PASS\r\n",
+                "[thread3_smoke] foreign close/reuse      = FAIL\r\n");
     if (!foreign_ok)
         regression_ok = FALSE;
 
     /* CreateThread suspended → ResumeThread → wait. */
     {
         HANDLE t = CreateThread(NULL, 0, suspended_worker, NULL, CREATE_SUSPENDED, NULL);
-        Out("[thread3_smoke] CreateThread(suspended)= ");
-        Out(t != NULL ? "PASS\r\n" : "FAIL\r\n");
+        SmokeOut("[thread3_smoke] CreateThread(suspended)= ");
+        SmokeExpect(t != NULL, "PASS\r\n", "FAIL\r\n");
         if (t != NULL)
         {
             DWORD prev = ResumeThread(t);
-            Out("[thread3_smoke] ResumeThread          = ");
-            Out(prev != (DWORD)-1 ? "PASS\r\n" : "FAIL/STUB\r\n");
+            SmokeOut("[thread3_smoke] ResumeThread          = ");
+            SmokeExpect(prev != (DWORD)-1, "PASS\r\n", "FAIL\r\n");
             if (prev == (DWORD)-1)
                 regression_ok = FALSE;
 
             DWORD r = WaitForSingleObject(t, 5000);
-            Out("[thread3_smoke] Wait + finish         = ");
-            Out(r == WAIT_OBJECT_0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+            SmokeOut("[thread3_smoke] Wait + finish         = ");
+            SmokeExpect(r == WAIT_OBJECT_0, "PASS\r\n", "FAIL\r\n");
             if (r != WAIT_OBJECT_0)
                 regression_ok = FALSE;
 
@@ -493,8 +483,8 @@ void __cdecl mainCRTStartup(void)
     {
         BOOL pending = TRUE;
         BOOL ok = GetThreadIOPendingFlag(GetCurrentThread(), &pending);
-        Out("[thread3_smoke] GetThreadIOPendingFlag= ");
-        Out(ok ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[thread3_smoke] GetThreadIOPendingFlag= ");
+        SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
         if (!ok)
             regression_ok = FALSE;
     }
@@ -539,13 +529,13 @@ void __cdecl mainCRTStartup(void)
                          g_quiescence.heartbeat == stable_heartbeat && g_quiescence.returned == QUIESCENCE_RETURNED &&
                          g_quiescence.before == QUIESCENCE_CANARY_BEFORE &&
                          g_quiescence.after == QUIESCENCE_CANARY_AFTER;
-        Out(quiescent ? "[thread3_smoke] exited context quiescent= PASS\r\n"
-                      : "[thread3_smoke] exited context quiescent= FAIL\r\n");
+        SmokeExpect(quiescent, "[thread3_smoke] exited context quiescent= PASS\r\n",
+                    "[thread3_smoke] exited context quiescent= FAIL\r\n");
         if (!quiescent)
             regression_ok = FALSE;
     }
 
-    Out("[thread3_smoke] done\r\n");
-    Out(regression_ok ? "[ring3-thread3-smoke] PASS\r\n" : "[ring3-thread3-smoke] FAIL\r\n");
-    ExitProcess(regression_ok ? 0 : 1);
+    SmokeOut("[thread3_smoke] done\r\n");
+    SmokeExpect(regression_ok, "", "[pe-smoke-verdict] label=ring3-thread3-smoke condition-failed \r\n");
+    SmokeFinish("ring3-thread3-smoke");
 }

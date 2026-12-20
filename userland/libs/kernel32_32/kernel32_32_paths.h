@@ -63,25 +63,40 @@ static inline int Duet32NormalizePathA(const char* src, char* dst, int dst_cap)
 }
 
 /*
- * UTF-16 → ASCII narrowing. Low byte only.
+ * UTF-16 -> ASCII narrowing (Latin-1 low byte).
+ *
+ * Returns 0 with dst[0] = NUL when a code unit is above U+00FF (no byte
+ * form) or the name does not fit dst_cap (no silent truncation); callers
+ * treat 0 as an invalid name. The 64-bit Win32WidePathToNarrow fails the
+ * same two ways.
  *
  * GAP: no real UTF-16 -> UTF-8 transcode - correct for ASCII /
- * Latin-1, lossy above U+00FF, so a PE32 opening a path with
- * non-Latin-1 characters gets a mangled name and an honest miss.
- * Transcoding here alone would break existing Latin-1 names and
- * diverge from the 64-bit CreateFileW, which narrows the same way:
- * the VFS (kernel/fs) defines no UTF-8 path contract to target, so
- * both DLLs have to move together once it does.
+ * Latin-1 only, so a PE32 path with non-Latin-1 characters is refused
+ * rather than opened under another name. Transcoding needs a UTF-8
+ * path contract in the VFS (kernel/fs), which does not exist yet; both
+ * DLLs have to move together once it does.
  */
 static inline int Duet32WideToAscii(const unsigned short* src, char* dst, int dst_cap)
 {
     int i = 0;
     if (src == 0 || dst == 0 || dst_cap < 1)
         return 0;
-    while (i < dst_cap - 1 && src[i] != 0)
+    for (; src[i] != 0; ++i)
     {
-        dst[i] = (char)(src[i] & 0xFF);
-        ++i;
+        if (i >= dst_cap - 1)
+        {
+            dst[0] = '\0';
+            return 0;
+        }
+        /* A code unit above 0xFF has no byte form: masking it would name a
+         * different path (U+0100 becomes NUL). Fail instead; callers treat 0
+         * as an invalid name. */
+        if (src[i] > 0xFFu)
+        {
+            dst[0] = '\0';
+            return 0;
+        }
+        dst[i] = (char)(unsigned char)src[i];
     }
     dst[i] = '\0';
     return i;

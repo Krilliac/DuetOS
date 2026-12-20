@@ -641,6 +641,22 @@ PkgParseStatus ParseSignedPkgIndex(const u8* index_data, u32 index_len, const u8
         return PkgParseStatus::InvalidSignature;
     }
 
+    const PkgParseStatus st = ParseAuthenticatedPkgIndexBody(index_data, index_len, out_index);
+    if (st != PkgParseStatus::Ok)
+    {
+        return st;
+    }
+    out_index->verified = true;
+    return PkgParseStatus::Ok;
+}
+
+PkgParseStatus ParseAuthenticatedPkgIndexBody(const u8* index_data, u32 index_len, PkgIndex* out_index)
+{
+    if (out_index == nullptr || (index_data == nullptr && index_len > 0u))
+    {
+        return PkgParseStatus::InvalidArgs;
+    }
+    ZeroPkgIndex(out_index);
     const char* text = reinterpret_cast<const char*>(index_data);
     usize off = 0u;
     const usize total = static_cast<usize>(index_len);
@@ -669,8 +685,6 @@ PkgParseStatus ParseSignedPkgIndex(const u8* index_data, u32 index_len, const u8
         }
         off = (end < total) ? (end + 1u) : total;
     }
-
-    out_index->verified = true;
     return PkgParseStatus::Ok;
 }
 

@@ -9,10 +9,12 @@
  * AES-128-CTR for confidentiality, HMAC-SHA256-128 (truncated) for
  * integrity. Encrypt-then-MAC, MAC verified before plaintext is
  * touched, MAC covers the cleartext header so an attacker can't
- * lie about (type, channel, length) and slip past the framer.
+ * lie about (type, channel, length) and slip past the framer. The MAC also
+ * binds a direction label and the implicit per-direction frame sequence
+ * (see drsh_internal.h), so frames cannot be replayed, reflected or dropped.
  *
  * Counter discipline:
- *   - Each direction has its own counter (ctr_s2c, ctr_c2s) of
+ *   - Each direction has its own counter (tx_ctr, rx_ctr) of
  *     16 bytes — the AES block size.
  *   - The counter is a big-endian integer that increments by
  *     ceil(payload_len / 16) AES blocks per frame. We never reuse
@@ -102,26 +104,30 @@ void ApplyAesCtr(crypto::AesCtx& ctx, u8 ctr[kDrshCtrBytes], u8* buf, u32 len)
     (void)blocks_consumed; // future probe / metrics hook
 }
 
-void ComputeFrameMac(const u8 mac_key[kDrshMacKeyBytes], const u8 hdr[kDrshFrameHdrBytes], const u8* payload,
-                     u32 payload_len, u8* out_tag, u32 tag_bytes)
+void ComputeFrameMac(const u8 mac_key[kDrshMacKeyBytes], u8 direction, u64 seq, const u8 hdr[kDrshFrameHdrBytes],
+                     const u8* payload, u32 payload_len, u8* out_tag, u32 tag_bytes)
 {
     if (payload_len > kDrshMaxPayload)
     {
         VolatileZero(out_tag, tag_bytes);
         return;
     }
+    constexpr u32 kPrefixBytes = 1 + 8; // direction + big-endian sequence number
     u8 scratch[crypto::kSha256DigestBytes];
     // Per-call stack buffer instead of static storage so up to kDrshMaxSessions
     // concurrent DRSH worker tasks never race on each other's HMAC inputs.
-    u8 staging[kDrshFrameHdrBytes + kDrshMaxPayload];
+    u8 staging[kPrefixBytes + kDrshFrameHdrBytes + kDrshMaxPayload];
+    staging[0] = direction;
+    for (u32 i = 0; i < 8; ++i)
+        staging[1 + i] = static_cast<u8>(seq >> ((7 - i) * 8));
     for (u32 i = 0; i < kDrshFrameHdrBytes; ++i)
-        staging[i] = hdr[i];
+        staging[kPrefixBytes + i] = hdr[i];
     for (u32 i = 0; i < payload_len; ++i)
-        staging[kDrshFrameHdrBytes + i] = payload[i];
-    crypto::HmacSha256(mac_key, kDrshMacKeyBytes, staging, kDrshFrameHdrBytes + payload_len, scratch);
+        staging[kPrefixBytes + kDrshFrameHdrBytes + i] = payload[i];
+    crypto::HmacSha256(mac_key, kDrshMacKeyBytes, staging, kPrefixBytes + kDrshFrameHdrBytes + payload_len, scratch);
     for (u32 i = 0; i < tag_bytes && i < crypto::kSha256DigestBytes; ++i)
         out_tag[i] = scratch[i];
-    VolatileZero(staging, kDrshFrameHdrBytes + payload_len);
+    VolatileZero(staging, kPrefixBytes + kDrshFrameHdrBytes + payload_len);
     VolatileZero(scratch, sizeof(scratch));
 }
 
@@ -137,9 +143,32 @@ bool ConstantTimeEquals(const u8* a, const u8* b, u32 len)
     return diff == 0;
 }
 
+namespace
+{
+
+// Direction label of frames this end sends / receives.
+u8 TxDirection(const DrshSession& s)
+{
+    return s.role == static_cast<u8>(DrshRole::Server) ? kDrshDirServerToClient : kDrshDirClientToServer;
+}
+
+u8 RxDirection(const DrshSession& s)
+{
+    return s.role == static_cast<u8>(DrshRole::Server) ? kDrshDirClientToServer : kDrshDirServerToClient;
+}
+
+// A sequence counter at its last value is never used: fail closed rather
+// than wrap and re-issue a (key, seq) pair. Unreachable in practice (2^64
+// frames) but cheap.
+constexpr u64 kSeqExhausted = ~static_cast<u64>(0);
+
+} // namespace
+
 bool SendFrame(DrshTransport& t, DrshSession& s, u8 type, u8 channel, const u8* payload, u32 payload_len)
 {
     if (payload_len > kDrshMaxPayload)
+        return false;
+    if (s.authenticated && s.tx_seq == kSeqExhausted)
         return false;
 
     u8 hdr[kDrshFrameHdrBytes];
@@ -152,11 +181,16 @@ bool SendFrame(DrshTransport& t, DrshSession& s, u8 type, u8 channel, const u8* 
         ct_buf[i] = payload[i];
 
     if (s.authenticated && payload_len > 0)
-        ApplyAesCtr(s.aes_enc, s.ctr_s2c, ct_buf, payload_len);
+        ApplyAesCtr(s.aes_enc, s.tx_ctr, ct_buf, payload_len);
 
     u8 mac[kDrshHmacTagBytes];
     if (s.authenticated)
-        ComputeFrameMac(s.mac_key, hdr, ct_buf, payload_len, mac, kDrshHmacTagBytes);
+    {
+        ComputeFrameMac(s.tx_mac_key, TxDirection(s), s.tx_seq, hdr, ct_buf, payload_len, mac, kDrshHmacTagBytes);
+        // Consumed irreversibly before the write (like the CTR counter): a
+        // frame that fails to send leaves the stream dead anyway.
+        ++s.tx_seq;
+    }
     else
         // Pre-auth frames (HELLO / CHALLENGE / AUTH) are unauthenticated:
         // before keys exist we cannot HMAC anything. Send a zero tag
@@ -206,15 +240,23 @@ bool RecvFrame(DrshTransport& t, DrshSession& s, u8* out_type, u8* out_channel, 
 
     if (s.authenticated)
     {
+        if (s.rx_seq == kSeqExhausted)
+        {
+            VolatileZero(ct_buf, plen);
+            return false;
+        }
         u8 mac_expect[kDrshHmacTagBytes];
-        ComputeFrameMac(s.mac_key, hdr, ct_buf, plen, mac_expect, kDrshHmacTagBytes);
+        ComputeFrameMac(s.rx_mac_key, RxDirection(s), s.rx_seq, hdr, ct_buf, plen, mac_expect, kDrshHmacTagBytes);
         if (!ConstantTimeEquals(mac_recv, mac_expect, kDrshHmacTagBytes))
         {
             VolatileZero(ct_buf, plen);
             return false;
         }
+        // Only a frame that verified advances the expected sequence (a
+        // failure ends the session at every caller).
+        ++s.rx_seq;
         if (plen > 0)
-            ApplyAesCtr(s.aes_enc, s.ctr_c2s, ct_buf, plen);
+            ApplyAesCtr(s.aes_enc, s.rx_ctr, ct_buf, plen);
     }
     // Pre-auth: mac is zero by convention; do not enforce.
 

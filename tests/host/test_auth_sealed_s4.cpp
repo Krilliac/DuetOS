@@ -252,6 +252,13 @@ bool LegacyWrite(const char*, const u8* data, u32 len, void* ctx)
 }
 
 LegacyStore g_legacy;
+
+// The pre-slice-4 store was sealed under the compiled-in public literal; model it with a backend that
+// still supplies that literal (the kernel's own default no longer does).
+const char* LegacyPublicKey(void*)
+{
+    return "duetos-auth-boot-seal-v1";
+}
 Fake g_disk;
 seal::SealUnlocked g_key{};
 seal::SealScratch* g_scratch = new seal::SealScratch{};
@@ -301,7 +308,7 @@ void FreshMachine()
     g_fake = &g_disk;
     g_legacy = LegacyStore{};
     AuthSealedResetForTest();
-    AuthPersistenceBackend backend{LegacyRead, LegacyWrite, nullptr, &g_legacy};
+    AuthPersistenceBackend backend{LegacyRead, LegacyWrite, LegacyPublicKey, &g_legacy};
     AuthSetPersistenceBackend(&backend);
     AuthClearPersistedForTest();
     AuthInit();
@@ -396,7 +403,11 @@ void TestReplayBlocksThenAdminReplaces()
     EXPECT_TRUE(AuthPersistenceBlocked());
     AccountView view{};
     EXPECT_FALSE(AuthAccountByName("bob", &view)); // RAM-only defaults, not the replayed table
-    EXPECT_TRUE(AuthAddUser("dave", "dave-pass-12345", AuthRole::User));
+    EXPECT_TRUE(AuthAccountTableBlocked());
+    // No account is created on the RAM-only table: RBAC.DUE rows are keyed by
+    // name and may belong to a durable account of the same name.
+    EXPECT_FALSE(AuthAddUser("dave", "dave-pass-12345", AuthRole::User));
+    EXPECT_FALSE(AuthAccountByName("dave", &view));
     EXPECT_FALSE(AuthSavePersisted());
     EXPECT_TRUE(g_disk.files[seal::kStorePath] == old_store); // kept
     EXPECT_EQ(g_disk.counter, counter);
@@ -405,10 +416,14 @@ void TestReplayBlocksThenAdminReplaces()
     const std::string otp = AdminOtp();
     REQUIRE(AuthChangePassword("admin", otp.c_str(), "Recover-Pass-9"));
     REQUIRE(AuthLoginOn("admin", "Recover-Pass-9", AuthChannel::Local));
-    EXPECT_EQ(AuthReplaceUnreadableStore(AuthChannel::Local, "Recover-Pass-9"), AuthReplaceResult::Replaced);
+    // This fixture runs no RBAC store (no RbacInit, no RBAC backend), so the RBAC
+    // resync after the replace cannot write, and the replace says so.
+    EXPECT_EQ(AuthReplaceUnreadableStore(AuthChannel::Local, "Recover-Pass-9"), AuthReplaceResult::ReplacedRbacUnsaved);
     EXPECT_FALSE(AuthPersistenceBlocked());
     EXPECT_EQ(g_disk.counter, counter + 1);
     AuthLogout();
+    // The replaced store is the durable table: creates work again.
+    EXPECT_TRUE(AuthAddUser("dave", "dave-pass-12345", AuthRole::User));
     EXPECT_EQ(Reboot(), AuthSealedAttach::Restored);
     EXPECT_TRUE(AuthAccountByName("dave", &view));
     EXPECT_TRUE(AuthVerify("admin", "Recover-Pass-9"));
@@ -425,6 +440,7 @@ void TestLockedStoreRefusesEveryWrite()
     g_disk.pcr_state = 7;
     EXPECT_EQ(Reboot(), AuthSealedAttach::Blocked);
     EXPECT_TRUE(AuthPersistenceBlocked());
+    EXPECT_FALSE(AuthAccountTableBlocked()); // locked (Unavailable), RBAC with it: creates allowed
     const u32 legacy_writes = g_legacy.writes;
     const std::string otp = AdminOtp();
     REQUIRE(AuthChangePassword("admin", otp.c_str(), "Locked-Pass-77"));
@@ -476,6 +492,10 @@ void TestMigrationWriteFailure()
     ProvisionAndAttach(AuthSealedAttach::MigrationFailed);
     EXPECT_TRUE(AuthPersistenceBlocked());
     EXPECT_EQ(g_disk.files.count(seal::kStorePath), 0u);
+    // No AUTH.DUE exists, so no durable account shares a name with a RAM one:
+    // creates are not refused (only an existing, unusable store refuses them).
+    EXPECT_FALSE(AuthAccountTableBlocked());
+    EXPECT_TRUE(AuthAddUser("hal", "hal-pass-123456", AuthRole::User));
 }
 
 } // namespace

@@ -24,10 +24,14 @@
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
+#include "sched/sched.h"
 #include "sync/spinlock.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 using namespace duetos_host_test;
@@ -59,6 +63,10 @@ alignas(4096) u8 g_pfn_page_host[4096];
 u64 g_pfn_page_phys = 0;
 
 u32 g_publishes = 0;
+void (*g_publish_hook)() = nullptr;
+// Frees are also counted atomically: the busy-wait test reads the count from
+// the worker thread while the main thread runs Quiesce.
+std::atomic<u32> g_frees_atomic{0};
 bool g_device_completes = false;
 bool g_park_acks = true; // VirtioPciParkUnclaimed: device acknowledged reset
 u32 g_pending_completions = 0;
@@ -125,6 +133,42 @@ IrqFlags SpinLockAcquire(SpinLock&)
 void SpinLockRelease(SpinLock&, IrqFlags) {}
 } // namespace duetos::sync
 
+// S27: the reconcile worker. SchedCreate records the entry so the test runs it
+// inline; SchedSleepTicks is the loop's only pause, so the hook doubles as the
+// "time passes, the host acts" seam and as the way out of the loop.
+namespace duetos::sched
+{
+u32 g_creates = 0;
+TaskEntry g_worker_entry = nullptr;
+void* g_worker_arg = nullptr;
+u32 g_sleeps = 0;
+u64 g_last_sleep_ticks = 0;
+void (*g_sleep_hook)(u32 call) = nullptr;
+
+TaskCreateResult SchedCreate(TaskEntry entry, void* arg, const char*, TaskPriority)
+{
+    ++g_creates;
+    g_worker_entry = entry;
+    g_worker_arg = arg;
+    return TaskCreateResult{true, g_creates};
+}
+
+void SchedSleepTicks(u64 ticks)
+{
+    g_last_sleep_ticks = ticks;
+    const u32 call = ++g_sleeps;
+    if (g_sleep_hook != nullptr)
+        g_sleep_hook(call);
+}
+
+void (*g_yield_hook)() = nullptr;
+void SchedYield()
+{
+    if (g_yield_hook != nullptr)
+        g_yield_hook();
+}
+} // namespace duetos::sched
+
 namespace duetos::arch
 {
 void IrqInstall(u8, IrqHandler) {}
@@ -153,6 +197,7 @@ void FreeFrame(PhysAddr frame)
         }
     }
     g_events.push_back(Event{Ev::Free, frame});
+    g_frees_atomic.fetch_add(1u);
 }
 
 void* PhysToVirt(PhysAddr phys)
@@ -197,6 +242,8 @@ void VirtioQueueTeardown(VirtioQueue* q)
 
 void VirtioQueuePublish(VirtioPciLayout*, VirtioQueue*, u16)
 {
+    if (g_publish_hook != nullptr)
+        g_publish_hook();
     ++g_publishes;
     if (g_device_completes)
         ++g_pending_completions;
@@ -365,6 +412,181 @@ void TestAckedDeflateReturnsFrames()
     EXPECT_EQ(static_cast<u32>(g_live.size()), 0u);
 }
 
+void ResetWorker()
+{
+    duetos::sched::g_creates = 0;
+    duetos::sched::g_worker_entry = nullptr;
+    duetos::sched::g_worker_arg = nullptr;
+    duetos::sched::g_sleeps = 0;
+    duetos::sched::g_last_sleep_ticks = 0;
+    duetos::sched::g_sleep_hook = nullptr;
+    duetos::sched::g_yield_hook = nullptr;
+}
+
+void HostRaisesTargetThenDetaches(u32 call)
+{
+    if (call == 1)
+        g_device_cfg[0] = 16; // the host asks for 16 pages after boot
+    else if (call == 3)
+        VirtioBalloonQuiesce(); // ends the worker
+}
+
+// S27: a target the host changes after probe is reconciled by the worker
+// without any further call from the boot path.
+void TestWorkerReconcilesLaterTargetChange()
+{
+    Reset();
+    ResetWorker();
+    g_device_completes = true;
+    g_device_cfg[0] = 0;
+    EXPECT_TRUE(VirtioBalloonProbe(MakeLayout()));
+    EXPECT_EQ(duetos::sched::g_creates, 1u);
+    EXPECT_EQ(g_publishes, 0u);
+    if (duetos::sched::g_worker_entry == nullptr)
+    {
+        VirtioBalloonQuiesce();
+        return;
+    }
+    duetos::sched::g_sleep_hook = &HostRaisesTargetThenDetaches;
+    duetos::sched::g_worker_entry(duetos::sched::g_worker_arg);
+    EXPECT_TRUE(duetos::sched::g_sleeps >= 3u);
+    // Reconciled between sleep 1 and the detach on sleep 3.
+    EXPECT_EQ(g_publishes, 1u);
+    EXPECT_EQ(g_device_cfg[1], 16u);
+    EXPECT_TRUE(duetos::sched::g_last_sleep_ticks > 0u);
+    // The detach inside the hook returned every frame.
+    EXPECT_EQ(static_cast<u32>(g_live.size()), 0u);
+    ResetWorker();
+}
+
+// A worker from an earlier attach must not touch the next incarnation.
+void TestStaleWorkerExitsAfterReattach()
+{
+    Reset();
+    ResetWorker();
+    g_device_completes = true;
+    EXPECT_TRUE(VirtioBalloonProbe(MakeLayout()));
+    duetos::sched::TaskEntry old_entry = duetos::sched::g_worker_entry;
+    void* old_arg = duetos::sched::g_worker_arg;
+    VirtioBalloonQuiesce();
+    EXPECT_TRUE(VirtioBalloonProbe(MakeLayout()));
+    EXPECT_EQ(duetos::sched::g_creates, 2u);
+    g_device_cfg[0] = 16;
+    const u32 publishes = g_publishes;
+    const u32 sleeps = duetos::sched::g_sleeps;
+    if (old_entry != nullptr)
+        old_entry(old_arg);
+    EXPECT_EQ(g_publishes, publishes);
+    EXPECT_EQ(duetos::sched::g_sleeps, sleeps);
+    VirtioBalloonQuiesce();
+    EXPECT_EQ(static_cast<u32>(g_live.size()), 0u);
+    ResetWorker();
+}
+
+// After a timed-out batch the balloon is stopped: the worker must not
+// republish over the in-flight chain.
+void TestWorkerIdlesWhileStopped()
+{
+    Reset();
+    ResetWorker();
+    g_device_completes = false;
+    g_device_cfg[0] = 16;
+    EXPECT_TRUE(VirtioBalloonProbe(MakeLayout()));
+    EXPECT_EQ(g_publishes, 1u); // timed out: balloon stopped, frames held
+    if (duetos::sched::g_worker_entry != nullptr)
+    {
+        duetos::sched::g_sleep_hook = [](u32 call)
+        {
+            g_device_cfg[0] = 8;
+            if (call == 2)
+                VirtioBalloonQuiesce();
+        };
+        duetos::sched::g_worker_entry(duetos::sched::g_worker_arg);
+    }
+    EXPECT_EQ(g_publishes, 1u);
+    EXPECT_EQ(FreesSinceMark(0), 17u); // returned only by the reset
+    ResetWorker();
+}
+
+// Quiesce must wait for a reconcile pass that is mid-flight: the pass still
+// owns the PFN page, the queues and held_frames. The worker runs on a real
+// thread and parks inside its publish (reconcile_busy == 1); the main thread
+// runs Quiesce, whose SchedYield is the only place it can be waiting. The
+// worker leaves its publish only after it saw Quiesce yield, and checks then
+// that nothing has been freed. Without the wait loop Quiesce frees at once and
+// the worker (after its timeout) sees a non-zero free count.
+std::atomic<bool> g_in_reconcile{false};
+std::atomic<bool> g_yield_seen{false};
+std::atomic<u32> g_frees_at_yield{0xFFFFFFFFu};
+std::atomic<u32> g_frees_when_released{0xFFFFFFFFu};
+
+void BusyPublishHook()
+{
+    g_in_reconcile.store(true);
+    for (u32 i = 0; i < 3000 && !g_yield_seen.load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    g_frees_when_released.store(g_frees_atomic.load());
+}
+
+void BusyYieldHook()
+{
+    if (!g_yield_seen.load())
+    {
+        g_frees_at_yield.store(g_frees_atomic.load());
+        g_yield_seen.store(true);
+    }
+    std::this_thread::yield();
+}
+
+void BusyWorkerSleepHook(u32 call)
+{
+    // Later loop iterations (after the pass) wait for the detach to land.
+    if (call > 1)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+void TestQuiesceWaitsForReconcileInFlight()
+{
+    Reset();
+    ResetWorker();
+    g_in_reconcile.store(false);
+    g_yield_seen.store(false);
+    g_frees_at_yield.store(0xFFFFFFFFu);
+    g_frees_when_released.store(0xFFFFFFFFu);
+    g_frees_atomic.store(0u);
+    g_device_completes = true;
+    g_device_cfg[0] = 0;
+    EXPECT_TRUE(VirtioBalloonProbe(MakeLayout()));
+    EXPECT_EQ(duetos::sched::g_creates, 1u);
+    if (duetos::sched::g_worker_entry == nullptr)
+    {
+        VirtioBalloonQuiesce();
+        return;
+    }
+    g_device_cfg[0] = 16; // the worker's next pass inflates
+    duetos::sched::g_sleep_hook = &BusyWorkerSleepHook;
+    g_publish_hook = &BusyPublishHook;
+    duetos::sched::TaskEntry entry = duetos::sched::g_worker_entry;
+    void* arg = duetos::sched::g_worker_arg;
+    std::thread worker([entry, arg] { entry(arg); });
+    for (u32 i = 0; i < 3000 && !g_in_reconcile.load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_TRUE(g_in_reconcile.load());
+    duetos::sched::g_yield_hook = &BusyYieldHook;
+    VirtioBalloonQuiesce();
+    worker.join();
+    g_publish_hook = nullptr;
+    duetos::sched::g_yield_hook = nullptr;
+    EXPECT_TRUE(g_yield_seen.load());
+    EXPECT_EQ(g_frees_at_yield.load(), 0u);
+    EXPECT_EQ(g_frees_when_released.load(), 0u);
+    EXPECT_EQ(g_publishes, 1u);
+    // Every frame returned exactly once: the 16 balloon frames and the page.
+    EXPECT_EQ(g_frees_atomic.load(), 17u);
+    EXPECT_EQ(static_cast<u32>(g_live.size()), 0u);
+    ResetWorker();
+}
+
 } // namespace
 
 int main()
@@ -373,5 +595,9 @@ int main()
     TestDeflateTimeoutKeepsFramesHeld();
     TestInflateTimeoutKeepsFramesHeld();
     TestUnacknowledgedResetKeepsFramesAllocated();
+    TestWorkerReconcilesLaterTargetChange();
+    TestStaleWorkerExitsAfterReattach();
+    TestWorkerIdlesWhileStopped();
+    TestQuiesceWaitsForReconcileInFlight();
     return finish_main("virtio_balloon_inflight");
 }

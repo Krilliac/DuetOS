@@ -363,18 +363,26 @@ bool CanReadCgroup(const core::Process* p)
         return false;
     }
     return core::ProcessHasCap(p, core::kCapFsRead) || core::ProcessHasCap(p, core::kCapServiceControl) ||
+           // debug-access: not-required (cgroup management privilege; no access to another process memory or registers)
            core::ProcessHasCap(p, core::kCapDebug);
 }
 
 // Mutating cgroup v2 hierarchy or resource limits is a system-supervision
 // privilege: strictly requires `kCapServiceControl` or `kCapDebug`. Ordinary
 // `kCapFsWrite` is NEVER allowed to reconfigure cgroups or move processes.
+// A kCapDebug holder without kCapServiceControl is narrowed per write by
+// WriteCgroupRelPathValidated: a cgroup.procs target and every member of a
+// limit write's subtree must pass ProcessMayDebug.
+// GAP: mkdir/rmdir are not narrowed that way: such a holder can fill the
+// 32-node pool with empty cgroups or remove an empty cgroup a supervisor
+// prepared (management DoS, no running process throttled) - Roadmap.
 bool CanMutateCgroup(const core::Process* p)
 {
     if (p == nullptr)
     {
         return false;
     }
+    // debug-access: not-required (cgroup management privilege; foreign targets are checked in WriteCgroupRelPathValidated)
     return core::ProcessHasCap(p, core::kCapServiceControl) || core::ProcessHasCap(p, core::kCapDebug);
 }
 
@@ -506,7 +514,7 @@ u32 PackDirent64Record(u8* dst, u64 dst_cap, u64 d_ino, i64 d_off, u8 d_type, co
     return rec_len;
 }
 
-i64 WriteCgroupRelPathValidated(const char* rel_path, const char* kernel_src, usize len);
+i64 WriteCgroupRelPathValidated(const core::Process* caller, const char* rel_path, const char* kernel_src, usize len);
 
 void ResetExtStateForId(u32 cgroup_id)
 {
@@ -1029,8 +1037,192 @@ void RecordPidsMaxEventChain(u32 cgroup_id)
     }
 }
 
-i64 WriteCgroupRelPathValidated(const char* rel_path, const char* kernel_src, usize len)
+// Pids a limit write on one cgroup would constrain: every pid attached to
+// `scope_id` or to any of its descendants (limits are hierarchical).
+// Filled under the global cgroup lock; the pids are resolved to processes
+// only after that lock is dropped.
+struct CgroupLimitScopeMembers
 {
+    u32 cgroup_id;
+    bool use_parent; // cpu.weight: the write reshapes the parent's share split
+    u32 count;
+    u32 pids[proc::cgroup::kCgroupMaxPids];
+};
+
+i64 CollectLimitScopeMembersLocked(proc::cgroup::CgroupTable* table, void* raw)
+{
+    auto* ctx = static_cast<CgroupLimitScopeMembers*>(raw);
+    ctx->count = 0u;
+    if (ctx->cgroup_id >= proc::cgroup::kCgroupMaxNodes || !table->nodes[ctx->cgroup_id].in_use)
+    {
+        return 0;
+    }
+    u32 scope_id = ctx->cgroup_id;
+    if (ctx->use_parent && scope_id != proc::cgroup::kCgroupRootId)
+    {
+        const u32 parent = table->nodes[scope_id].parent_id;
+        if (parent < proc::cgroup::kCgroupMaxNodes && table->nodes[parent].in_use)
+        {
+            scope_id = parent;
+        }
+    }
+    for (u32 i = 0u; i < proc::cgroup::kCgroupMaxPids; ++i)
+    {
+        const proc::cgroup::CgroupPidEntry& entry = table->pids[i];
+        if (!entry.in_use)
+        {
+            continue;
+        }
+        // Walk up from the pid's cgroup; depth is bounded, so the extra steps
+        // only guard against a corrupt parent chain.
+        u32 cur = entry.cgroup_id;
+        for (u32 step = 0u; step <= proc::cgroup::kCgroupMaxDepth + 1u && cur < proc::cgroup::kCgroupMaxNodes; ++step)
+        {
+            if (cur == scope_id)
+            {
+                ctx->pids[ctx->count++] = entry.pid;
+                break;
+            }
+            if (cur == proc::cgroup::kCgroupRootId)
+            {
+                break;
+            }
+            cur = table->nodes[cur].parent_id;
+        }
+    }
+    return 0;
+}
+
+// A limit write (cpu.max, cpu.weight, memory.max/high, pids.max, io.max,
+// cgroup.subtree_control) from a caller without kCapServiceControl must not
+// throttle a process the caller may not debug. kCapDebug passes CanMutateCgroup,
+// but a developer-role Debug holder could otherwise cap cpu/memory/pids of the
+// cgroup (or root) that already holds a CapSetTrusted service: the same denial
+// of service the cgroup.procs gate closes, without moving any pid. Every member
+// of the affected subtree must pass ProcessMayDebug. A pid with no live process
+// left is skipped (nothing to protect). Like every ProcessMayDebug refusal this
+// is not RecordSandboxDenial'd.
+// GAP: a subtree with no live member passes, so a Debug-only holder can pre-set
+// a limit on an empty cgroup a supervisor made and fills later (nodes carry no
+// creator, so "did the caller create it" cannot be asked yet) - Roadmap.
+bool CallerMayLimitCgroup(const core::Process* caller, u32 cgroup_id, bool use_parent)
+{
+    if (core::ProcessHasCap(caller, core::kCapServiceControl))
+    {
+        return true;
+    }
+    CgroupLimitScopeMembers members{};
+    members.cgroup_id = cgroup_id;
+    members.use_parent = use_parent;
+    (void)proc::cgroup::CgroupWithDefaultTableLocked(&CollectLimitScopeMembersLocked, &members);
+    for (u32 i = 0u; i < members.count; ++i)
+    {
+        core::ScopedProcessRef member(sched::SchedFindProcessByPidRetained(members.pids[i]));
+        if (member && !core::ProcessMayDebug(caller, member.Get()))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Destination chain of a cgroup.procs write: the destination and its ancestors
+// up to root, nearest first, with whether each node carries a pids/memory/cpu
+// limit. Filled under the global cgroup lock.
+struct CgroupProcsDestChain
+{
+    u32 cgroup_id;
+    u32 count;
+    u32 ids[proc::cgroup::kCgroupMaxDepth + 2u];
+    bool limited[proc::cgroup::kCgroupMaxDepth + 2u];
+};
+
+i64 CollectProcsDestChainLocked(proc::cgroup::CgroupTable* table, void* raw)
+{
+    auto* ctx = static_cast<CgroupProcsDestChain*>(raw);
+    ctx->count = 0u;
+    u32 cur = ctx->cgroup_id;
+    while (ctx->count < proc::cgroup::kCgroupMaxDepth + 2u && cur < proc::cgroup::kCgroupMaxNodes &&
+           table->nodes[cur].in_use)
+    {
+        const proc::cgroup::CgroupNode& node = table->nodes[cur];
+        ctx->ids[ctx->count] = cur;
+        ctx->limited[ctx->count] = node.pids_max != proc::cgroup::kCgroupUnlimitedPids ||
+                                   node.memory_max != proc::cgroup::kCgroupUnlimitedMemory ||
+                                   node.memory_high != proc::cgroup::kCgroupUnlimitedMemory ||
+                                   node.cpu_quota_us != proc::cgroup::kCgroupUnlimitedCpuQuota;
+        ++ctx->count;
+        if (cur == proc::cgroup::kCgroupRootId)
+        {
+            break;
+        }
+        cur = node.parent_id;
+    }
+    return 0;
+}
+
+// A cgroup.procs write from a caller without kCapServiceControl must not spend
+// a budget that governs a process the caller may not debug. ProcessMayDebug on
+// the moved pid is not enough: a developer-role Debug holder could move its own
+// debuggable child into the cgroup of a CapSetTrusted service, or under a
+// limited ancestor of it, and use up the shared pids.max / memory.max / cpu.max
+// there. So every member of the destination subtree, and of the subtree of
+// every ancestor that carries a limit (pids, memory, cpu quota, io.max rule),
+// must pass ProcessMayDebug. An unlimited ancestor shares no budget and is
+// skipped, so a debugger can still fill a cgroup it made under an unlimited
+// parent. Fails closed when the destination does not resolve. Like every
+// ProcessMayDebug refusal this is not RecordSandboxDenial'd.
+// GAP: check and attach are two critical sections (same as CallerMayLimitCgroup),
+// so a limit or a member that lands in between is not seen - Roadmap.
+bool CallerMayPopulateCgroup(const core::Process* caller, u32 cgroup_id)
+{
+    if (core::ProcessHasCap(caller, core::kCapServiceControl))
+    {
+        return true;
+    }
+    CgroupProcsDestChain chain{};
+    chain.cgroup_id = cgroup_id;
+    (void)proc::cgroup::CgroupWithDefaultTableLocked(&CollectProcsDestChainLocked, &chain);
+    if (chain.count == 0u)
+    {
+        return false;
+    }
+    {
+        // io.max rules live in the extended state; taken after the cgroup table
+        // lock is dropped (the two locks are never nested).
+        CgroupLinuxLockGuard guard(g_ext_lock);
+        for (u32 i = 0u; i < chain.count; ++i)
+        {
+            for (u32 r = 0u; r < kLinuxCgroupIoMaxRules; ++r)
+            {
+                if (g_ext_states[chain.ids[i]].io_rules[r].in_use)
+                {
+                    chain.limited[i] = true;
+                    break;
+                }
+            }
+        }
+    }
+    // Subtrees nest, so the outermost governed node covers the nearer ones.
+    u32 scope_id = chain.ids[0];
+    for (u32 i = 1u; i < chain.count; ++i)
+    {
+        if (chain.limited[i])
+        {
+            scope_id = chain.ids[i];
+        }
+    }
+    return CallerMayLimitCgroup(caller, scope_id, false);
+}
+
+i64 WriteCgroupRelPathValidated(const core::Process* caller, const char* rel_path, const char* kernel_src, usize len)
+{
+    // Every write reaches here on behalf of a user process (write, pwrite,
+    // sendfile, copy_file_range); there is no trusted null caller.
+    if (caller == nullptr)
+    {
+        return kErrAcces;
+    }
     if (len == 0u)
     {
         return 0;
@@ -1046,6 +1238,10 @@ i64 WriteCgroupRelPathValidated(const char* rel_path, const char* kernel_src, us
     {
         if (ext_kind == ExtControlFile::IoMax)
         {
+            if (!CallerMayLimitCgroup(caller, ext_cg_id, false))
+            {
+                return kErrAcces;
+            }
             return ApplyIoMaxWrite(ext_cg_id, kernel_src, len);
         }
         return kErrAcces; // memory.events and pids.events are read-only
@@ -1077,6 +1273,20 @@ i64 WriteCgroupRelPathValidated(const char* rel_path, const char* kernel_src, us
         {
             return kErrSrch;
         }
+        // A weaker kCapDebug holder must not move a stronger (e.g. CapSetTrusted)
+        // pid into a throttled cgroup: without kCapServiceControl the caller must
+        // pass ProcessMayDebug against the target. Not RecordSandboxDenial'd:
+        // a ProcessMayDebug refusal is not a missing-cap denial.
+        if (!core::ProcessHasCap(caller, core::kCapServiceControl) && !core::ProcessMayDebug(caller, target_proc.Get()))
+        {
+            return kErrAcces;
+        }
+        // ... nor spend a budget shared with one: the destination subtree and
+        // every limited ancestor subtree must be debuggable too.
+        if (!CallerMayPopulateCgroup(caller, resolved.cgroup_id))
+        {
+            return kErrAcces;
+        }
         const i64 wr_rc = proc::cgroup::CgroupFsWrite(nullptr, rel_path, kernel_src, len);
         if (wr_rc == kErrAgain)
         {
@@ -1085,6 +1295,11 @@ i64 WriteCgroupRelPathValidated(const char* rel_path, const char* kernel_src, us
         return wr_rc;
     }
 
+    if (!CallerMayLimitCgroup(caller, resolved.cgroup_id,
+                              resolved.control_file == proc::cgroup::CgroupFsControlFile::CpuWeight))
+    {
+        return kErrAcces;
+    }
     return proc::cgroup::CgroupFsWrite(nullptr, rel_path, kernel_src, len);
 }
 
@@ -1564,7 +1779,8 @@ i64 LinuxCgroupRead(const core::Process::LinuxFd& snap, u64 user_buf, u64 count,
     return static_cast<i64>(total);
 }
 
-i64 LinuxCgroupWriteKernel(const core::Process::LinuxFd& snapshot, const char* kernel_src, usize len)
+i64 LinuxCgroupWriteKernel(const core::Process* caller, const core::Process::LinuxFd& snapshot, const char* kernel_src,
+                           usize len)
 {
     char rel_path[proc::cgroup::kCgroupFsMaxPath];
     const i64 path_rc = ResolveFdToRelPath(snapshot, rel_path);
@@ -1576,7 +1792,7 @@ i64 LinuxCgroupWriteKernel(const core::Process::LinuxFd& snapshot, const char* k
     {
         return kErrIsDir;
     }
-    return WriteCgroupRelPathValidated(rel_path, kernel_src, len);
+    return WriteCgroupRelPathValidated(caller, rel_path, kernel_src, len);
 }
 
 i64 LinuxCgroupWrite(core::Process* p, const core::Process::LinuxFd& snap, u64 user_buf, u64 count)
@@ -1615,7 +1831,7 @@ i64 LinuxCgroupWrite(core::Process* p, const core::Process::LinuxFd& snap, u64 u
         return kErrFault;
     }
 
-    return WriteCgroupRelPathValidated(rel_path, kbuf, static_cast<usize>(count));
+    return WriteCgroupRelPathValidated(p, rel_path, kbuf, static_cast<usize>(count));
 }
 
 i64 LinuxCgroupGetdents64(const core::Process::LinuxFd& snap, u64 user_dirp, u64 count, u64* cursor)

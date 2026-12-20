@@ -91,6 +91,11 @@ u64 RandomU64()
     return NextPrng();
 }
 
+bool RandomIsSeeded()
+{
+    return true;
+}
+
 } // namespace duetos::core
 
 namespace

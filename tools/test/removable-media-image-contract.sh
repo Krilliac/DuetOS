@@ -189,7 +189,7 @@ if [[ -n "${DUETOS_KERNEL_ELF:-}" ]]; then
         cat "${EXTRACTED_GRUB_CFG}" >&2
         exit 1
     }
-    grep -Fq 'multiboot2 /boot/duetos-kernel.elf boot=desktop autologin=1 net.static=10.77.0.2/30 net.static-iface=1 net.gateway=10.77.0.1 net.dns=1.1.1.1' "${EXTRACTED_GRUB_CFG}" || {
+    grep -Fq 'multiboot2 /boot/duetos-kernel.elf boot=desktop net.static=10.77.0.2/30 net.static-iface=1 net.gateway=10.77.0.1 net.dns=1.1.1.1' "${EXTRACTED_GRUB_CFG}" || {
         echo "FAIL: interactive kernel command line missing" >&2
         cat "${EXTRACTED_GRUB_CFG}" >&2
         exit 1
@@ -199,7 +199,7 @@ if [[ -n "${DUETOS_KERNEL_ELF:-}" ]]; then
         cat "${EXTRACTED_GRUB_CFG}" >&2
         exit 1
     }
-    grep -Fq 'boot=desktop autologin=1 hw-safe=1 nomodeset iommu=off no-disk-write=1 net.static=10.77.0.2/30 net.static-iface=1 net.gateway=10.77.0.1 net.dns=1.1.1.1' "${EXTRACTED_GRUB_CFG}" || {
+    grep -Fq 'boot=desktop hw-safe=1 nomodeset iommu=off no-disk-write=1 net.static=10.77.0.2/30 net.static-iface=1 net.gateway=10.77.0.1 net.dns=1.1.1.1' "${EXTRACTED_GRUB_CFG}" || {
         echo "FAIL: Safe Mode cmdline missing in interactive image" >&2
         cat "${EXTRACTED_GRUB_CFG}" >&2
         exit 1

@@ -135,12 +135,20 @@ successful verify — see *Lazy migration* below.
 `AuthVerify` reads the record's algorithm tag and runs the matching
 KDF (V2 records are algorithm-tagged; see
 `security/password_hash.h::PasswordHashRecordV2`). On a successful
-PBKDF2 verify, `MaybeUpgradeHash` re-hashes the plaintext password
-with Argon2id (using the current per-install params from
-`password_hash.cpp`) and writes a fresh V2-Argon2id record over the
-old V2-PBKDF2 slot. The user notices nothing; the in-memory record
-gets stronger silently, and the next snapshot export carries the
-upgraded form.
+verify of a record that is *below the current KDF defaults*
+(`PasswordHashBelowDefaults`: PBKDF2, or Argon2id with memory or time
+cost below `PasswordArgon2idDefaults()`), `VerifyImpl` re-hashes the
+plaintext password with the current defaults and installs the fresh
+record. The user notices nothing; the in-memory record gets stronger
+silently, and the next snapshot export carries the upgraded form. A
+re-hash that fell back to PBKDF2 (heap pressure) is never installed
+over an Argon2id record; the next login retries.
+
+The cheap KDF profile (64 KiB / t=2 Argon2id, 1000 PBKDF2 iterations)
+applies only to a boot-self-test build running under a hypervisor
+(`PasswordKdfCheapProfile`). A production image gets production costs
+whether it runs on bare metal or in a VM, so VM installs never persist
+cheap records.
 
 Coverage: `kernel/security/auth.cpp::AuthLazyMigrationSelfTest`
 injects a PBKDF2 V2 record into a probe account, drives one
@@ -150,10 +158,16 @@ injects a PBKDF2 V2 record into a probe account, drives one
 Both code paths run a full derivation regardless of which kind
 wins, so the verify wall-clock is uniform across "user not found
 / user found, wrong password / user found, right password" and
-also uniform across "old V1 record / new V2 record." The existing
-decoy-record machinery in `auth.cpp` already handles the
-not-found branch; the migration just adds another timing-uniform
-arm.
+also uniform across "old V1 record / new V2 record." Unknown-user,
+locked-account and no-password verifies run against a decoy record
+built by `PasswordHashCreateDecoyV2` at `AuthInit`, with the same
+algorithm (Argon2id) and cost parameters `PasswordHashCreateV2` stamps
+on new accounts, so refusal timing does not reveal whether a name
+exists or is locked. Known limit: accounts holding a legacy PBKDF2
+record, a PBKDF2 record from the heap-pressure fallback (both
+re-hashed only on the next successful login) or Argon2id params sealed
+under an older profile verify at a different cost (`// GAP:` in
+`auth.cpp`).
 
 ## First-boot installer
 

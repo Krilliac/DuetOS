@@ -30,12 +30,20 @@
  *       in-flight state right now); `resume` runs after the CPU is
  *       back and the platform timers are live.
  *
- *   PowerSuspendVeto(name, reason) — I cannot restore my controller
- *       at all. Every attempt refuses and names me.
+ *   PowerSuspendVeto(name, reason, scope) -- I cannot restore my
+ *       controller at all. Every attempt in `scope` refuses and names
+ *       me. A veto the full table cannot hold is not dropped silently:
+ *       it latches an overflow that refuses every mode it covered.
  *
- * A driver that registers NEITHER is invisible to this path, which is
- * why `PowerSuspendReport` exists: it prints the participant list so
- * an operator (and the boot log) can see who was actually considered.
+ * Controllers whose driver registers neither are vetoed by PCI class
+ * (PowerSuspendVetoUnmanagedDevices, ClassifyUnmanagedSuspendDevice)
+ * plus the IOMMU and a started TPM. That scan is a DENYLIST of the
+ * drivers known to keep state without a restore path; it is not a proof
+ * that every enumerated function consented. A new driver that binds a
+ * PCI class missing from the classifier and registers nothing is still
+ * read as consent, which is why `PowerSuspendReport` exists: it prints
+ * the participant and veto lists so an operator (and the boot log) can
+ * see who was actually considered.
  *
  * "Cannot suspend" is never encoded as a value. PowerSuspendToRam
  * returns a SuspendOutcome enumerating exactly why, and the caller
@@ -45,6 +53,9 @@
  * interrupt handler — it disables interrupts and blocks for the whole
  * power transition.
  */
+
+// GAP: the unmanaged-device scan is a denylist, not default-deny over every enumerated PCI function -- revisit
+// before the display veto is lifted (Roadmap "S3 resume participants"); see Power-Management.md.
 
 namespace duetos::power
 {
@@ -63,7 +74,7 @@ enum class SuspendOutcome : u8
     NoAcpiSleepState,   // firmware declares no `\_S3` package
     NoWakingVector,     // no usable FACS / vector write did not stick
     DeviceRefused,      // at least one driver vetoed or was not ready
-    MultipleCpusOnline, // no AP park/resume path in v0
+    MultipleCpusOnline, // APs could not be parked, or the caller could not move onto the BSP
     PlatformDeclined,   // SLP_TYP written, execution continued anyway
 };
 
@@ -141,6 +152,50 @@ constexpr SuspendMode ClassifySuspendMode(bool has_s3_package, bool has_facs, bo
     return SuspendMode::Unsupported;
 }
 
+/// Which sleep modes a veto blocks. S3 removes device power, so a
+/// controller with no restore path must block it. S0ix keeps every device
+/// in D0, so the same controller survives Modern Standby and must not
+/// block it.
+enum class VetoScope : u8
+{
+    AllModes = 0, // blocks S3 and S0ix (state lost in either)
+    S3Only = 1,   // blocks S3 only (state survives S0 idle)
+};
+
+/// A PCI function whose DuetOS driver has no S3 prepare + resume path.
+/// `name == nullptr` means "managed by a participant, or not ours".
+struct UnmanagedSuspendDevice
+{
+    const char* name = nullptr;
+    const char* reason = nullptr;
+    u8 id = 0; // dedup bit: one veto per kind, not per controller
+};
+
+/// Pure classifier for PowerSuspendVetoUnmanagedDevices (host-testable).
+/// Storage (NVMe, AHCI) and NICs register real participants and are not
+/// classified here. Controllers DuetOS has no driver for (EHCI, UHCI,
+/// OHCI) hold no kernel state and are not classified either.
+// GAP: xHCI / HDA / display / virtio-blk / SDHCI / USB4 have no S3 prepare+resume, so they veto S3 -- revisit when
+// each driver grows a resume path (Roadmap "S3 resume participants"); drop its row here then.
+constexpr UnmanagedSuspendDevice ClassifyUnmanagedSuspendDevice(u16 vendor_id, u16 device_id, u8 class_code,
+                                                                u8 subclass, u8 prog_if)
+{
+    if (class_code == 0x0Cu && subclass == 0x03u && prog_if == 0x30u)
+        return {"xhci", "no S3 restore: command/event rings and device slots lost; USB dead after wake", 0u};
+    if (class_code == 0x04u && subclass == 0x03u)
+        return {"hda", "no S3 restore: CORB/RIRB, codec state and stream descriptors lost", 1u};
+    if (class_code == 0x03u)
+        return {"display", "no S3 restore: firmware does not re-POST the GPU; scanout mode lost", 2u};
+    if (vendor_id == 0x1AF4u && (device_id == 0x1001u || device_id == 0x1042u))
+        return {"virtio-blk", "no S3 restore: virtqueues and negotiated features lost", 3u};
+    if (class_code == 0x08u && subclass == 0x05u)
+        return {"sdhci", "no S3 restore: host controller, card RCA and bus mode lost; SD block device dead after wake",
+                4u};
+    if (class_code == 0x0Cu && subclass == 0x03u && prog_if == 0x40u)
+        return {"usb4", "no S3 restore: NHI rings and router state lost", 5u};
+    return {};
+}
+
 const char* SuspendOutcomeName(SuspendOutcome o);
 
 /// Probe FADT `LOW_POWER_S0_IDLE_CAPABLE` (bit 21) on the live platform.
@@ -156,11 +211,42 @@ SuspendMode PowerSuspendModeProbe();
 /// participant table is full, which is a build-time sizing bug.
 bool PowerSuspendRegister(const char* name, SuspendVerdict (*prepare)(), void (*resume)());
 
-/// Register a driver that CANNOT survive S3. Every suspend attempt
-/// from now on refuses and names `name` / `reason`. Deliberately has
-/// no un-register: a driver that gains a restore path should convert
-/// to PowerSuspendRegister, not toggle this at runtime.
-bool PowerSuspendVeto(const char* name, const char* reason);
+/// Register a driver that CANNOT survive a sleep mode. Every attempt in
+/// `scope` from now on refuses and names `name` / `reason` (S3 refuses on
+/// any veto; S0ix only on AllModes vetoes). Deliberately has no
+/// un-register: a driver that gains a restore path should convert to
+/// PowerSuspendRegister, not toggle this at runtime.
+bool PowerSuspendVeto(const char* name, const char* reason, VetoScope scope = VetoScope::AllModes);
+
+/// Kernel only: scan PCI and register one S3-only veto per unmanaged
+/// device kind (ClassifyUnmanagedSuspendDevice), plus an `iommu` S3-only
+/// veto when VT-d / AMD-Vi is present (its translation and interrupt
+/// remapping registers are reset by S3 and nothing restores them) and a
+/// `tpm` S3-only veto when a TPM started (no TPM2_Shutdown(STATE) is
+/// sent, so firmware would run Startup(CLEAR) on wake and reset the PCRs
+/// that sealed secrets are bound to). Prints a raw
+/// `[suspend] S3 veto: <name>` line per veto. Call once from boot, after
+/// the boot-time live S3 self-tests. Returns the vetoes added.
+u32 PowerSuspendVetoUnmanagedDevices();
+
+/// Kernel only, cmdline `s3test=veto`: one S3 attempt AFTER
+/// PowerSuspendVetoUnmanagedDevices, proving the vetoes bind. Prints
+/// `[suspend-selftest] post-veto outcome=<outcome> refuser=<name>` on one
+/// line. Never suspends on a machine with any veto registered; on one
+/// without, it would really enter S3 (the smoke treats that as FAIL).
+void PowerSuspendVetoSelfTest();
+
+/// Storage flush run before any participant `prepare` on S3 and S0ix
+/// entry (prepare takes storage offline; a flush after it would fail).
+/// Installed by PowerShutdownInit (power/shutdown.h, PowerFlushStorage).
+/// nullptr (the default) runs no flush. Returns the hooks run.
+using SuspendStorageFlushFn = u32 (*)();
+void PowerSuspendSetStorageFlush(SuspendStorageFlushFn fn);
+
+/// Name of the veto or driver that refused the most recent S3 / S0ix
+/// attempt, or nullptr when the last attempt was not refused by a device.
+/// For the UI ("device-refused: xhci").
+const char* PowerSuspendLastRefuser();
 
 /// Whether an S3 attempt could succeed right now, without attempting
 /// it. Returns the same outcome PowerSuspendToRam would (`Cycled` means

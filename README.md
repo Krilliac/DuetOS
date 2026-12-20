@@ -2,7 +2,7 @@
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/krilliac/duetos)
 
-**A from-scratch operating system that boots on real PC hardware and runs Windows `.exe` files natively** — not under a VM, not through Wine, not as an emulator on top of Linux. The PE loader, the NT syscall layer, and 44 reimplemented Win32 DLLs (`kernel32`, `ntdll`, `user32`, `gdi32`, `ucrtbase`, `msvcp140`, `d3d11`, …) live in this repo as a peer ABI alongside the native one.
+**A from-scratch operating system that boots on real PC hardware and runs Windows `.exe` files natively** — not under a VM, not through Wine, not as an emulator on top of Linux. The PE loader, the NT syscall layer, and the reimplemented Win32 DLLs (`kernel32`, `ntdll`, `user32`, `gdi32`, `ucrtbase`, `msvcp140`, `d3d11`, …) live in this repo as a peer ABI alongside the native one.
 
 ![DuetOS desktop, Duet theme — Calculator, Notepad, Files, Task Manager, Kernel Log, Clock, GFX Demo, island taskbar](docs/screenshots/06-desktop-duet.png)
 
@@ -37,7 +37,7 @@ Windows binaries that open windows work too. `/bin/windowed_hello.exe` imports `
 ```
 Windows PE applications
         ↓ imports
-44 Win32 translator DLLs  (userland/libs/, ~1100 exports total)
+Win32 translator DLLs  (userland/libs/; live counts in wiki/Home.md Project Statistics)
         ↓ int 0x80
 DuetOS kernel  (one VFS, one TCP stack, one compositor, one registry)
         ↓
@@ -46,9 +46,9 @@ Kernel-mode drivers  (PCIe, NVMe, AHCI, xHCI/USB, e1000, HDA, GPU)
 
 The Win32 DLLs are **translators**, not a parallel subsystem. A native DuetOS app and a Windows PE both make the same syscalls to the same kernel, walk the same address-space tables, and paint into the same compositor. There is no second TCP stack, no shadow VFS, no parallel registry. Subsystem isolation rules and the audit checklist live in [`wiki/kernel/Subsystem-Isolation.md`](wiki/kernel/Subsystem-Isolation.md).
 
-Kernel: x86_64 boot through GRUB + Multiboot2 on BIOS or UEFI firmware, 4-level paging, SMP-aware scheduler, W^X + SMEP/SMAP + ASLR + stack canaries + retpoline, capability-based IPC, ~190 numbered syscalls. PCIe enumeration, NVMe, AHCI, xHCI/USB, PS/2, Intel HDA, e1000 NIC. HPET-calibrated LAPIC timer. Kernel-mode breakpoint subsystem with hardware DR gates. Live crash dump with inline symbol resolution.
+Kernel: x86_64 boot through GRUB + Multiboot2 on BIOS or UEFI firmware, 4-level paging, SMP-aware scheduler, W^X + SMEP/SMAP + ASLR + stack canaries + retpoline, capability-based IPC, numbered syscalls (count: wiki/Home.md Project Statistics). PCIe enumeration, NVMe, AHCI, xHCI/USB, PS/2, Intel HDA, e1000 NIC. HPET-calibrated LAPIC timer. Kernel-mode breakpoint subsystem with hardware DR gates. Live crash dump with inline symbol resolution.
 
-No Linux kernel under this tree, no GNU userland, no Wine vendoring, no ReactOS fork. The kernel is written from scratch. Supported release images boot through GRUB's Multiboot2 handoff on either BIOS or UEFI firmware. The in-tree direct `BOOTX64.EFI` loader is experimental: it validates the kernel ELF but does not yet load its segments, call `ExitBootServices`, construct a versioned `BootInfo`, or hand off to the kernel.
+No Linux kernel under this tree, no GNU userland, no Wine vendoring, no ReactOS fork. The kernel is written from scratch. Supported release images boot through GRUB's Multiboot2 handoff on either BIOS or UEFI firmware. The in-tree direct `BOOTX64.EFI` loader is experimental: it loads the kernel's PT_LOAD segments at a 2 MiB-aligned KASLR slide, builds a versioned `BootInfo` and hands off after `ExitBootServices`, but it is not a required CI gate and the release ISO does not use it, so the shipped kernel boots unslid.
 
 ---
 
@@ -74,7 +74,7 @@ cmake --build build/x86_64-debug --parallel $(nproc)
 DUETOS_TIMEOUT=30 tools/qemu/run.sh build/x86_64-debug/duetos.iso
 ```
 
-Toolchain: Clang 18+, CMake 3.25+, NASM 2.16+. ISO build needs `qemu-system-x86`, `ovmf`, `grub-common`, `grub-pc-bin`, `grub-efi-amd64-bin`, `xorriso`, `mtools`. Build flavors (release-asserts for paranoid production, release-audit for forensic capture, release-lto, debug-ubsan, debug-fast) are documented in [`wiki/tooling/Build-System.md`](wiki/tooling/Build-System.md).
+Toolchain: Clang 18+, CMake 3.25+ (NASM is reserved, not required today). ISO build needs `qemu-system-x86`, `ovmf`, `grub-common`, `grub-pc-bin`, `grub-efi-amd64-bin`, `xorriso`, `mtools`. Build flavors (release-asserts for paranoid production, release-audit for forensic capture, release-lto, debug-ubsan, debug-fast) are documented in [`wiki/tooling/Build-System.md`](wiki/tooling/Build-System.md).
 
 ---
 
@@ -82,13 +82,15 @@ Toolchain: Clang 18+, CMake 3.25+, NASM 2.16+. ISO build needs `qemu-system-x86`
 
 | Working today | Skeleton / not yet |
 |---|---|
-| Freestanding PEs (no CRT, direct `int 0x80`) | `ws2_32!socket` returns `INVALID_SOCKET` — kernel net stack is a skeleton |
-| Console PEs with CRT — threads, mutexes, events, atomics, `printf`, file I/O · client-area GDI paint (`FillRect`/`Rectangle`/`TextOut`/`Line`/`Ellipse`/`BitBlt`, reset per `BeginPaint`) | GDI advanced surface — 8×8 bitmap font only, no clipping regions, `Polygon`/path fill, or `GetPixel` readback |
-| Registry queries against a real Win32-shaped hive | Per-window message queues — `GetMessage` returns `WM_QUIT` so pumps exit immediately |
-| Windowing — `CreateWindowExA` / `ShowWindow` / `MessageBoxA` land in the compositor | Keyboard / mouse routing to the focused window (input still goes to the native console) |
-| DirectX v0 — `D3D11CreateDeviceAndSwapChain`, `ClearRenderTargetView`, `Present` BitBlt | Real `Draw*` calls, shaders, fences, cross-DLL DXGI ↔ D3D11/12 swap-chain marriage |
-| Real third-party PE (`windows-kill.exe`, 52 imports across 6 DLLs) end-to-end | `CoCreateInstance` returns `CLASS_E_CLASSNOTAVAILABLE` |
-| 44 production DLLs preloaded into every Win32 process, ~1100 exports | Vulkan ICD |
+| Freestanding PEs (no CRT, direct `int 0x80`) | IPv6 bind, overlapped `WSARecv`/`WSASend` edge cases (STUB, see Win32-Surface-Status ws2_32) |
+| Console PEs with CRT: threads, mutexes, events, atomics, `printf`, file I/O. Client-area GDI paint (`FillRect`/`Rectangle`/`TextOut`/`Line`/`Ellipse`/`Polygon`/`BitBlt`, `GetPixel` readback) | GDI advanced surface: 8x8 bitmap font only, no anti-aliasing, or outline fonts |
+| Registry queries against a real Win32-shaped hive | Scrollbars, DDE (STUB) |
+| Windowing: `CreateWindowExA` / `ShowWindow` / `MessageBoxA` land in the compositor; per-window message queues with a real `GetMessage` / `PeekMessage` pump and keyboard VK codes in `WM_KEYDOWN` / `WM_KEYUP` | Real `Draw*` calls, shaders, fences, cross-DLL DXGI / D3D11/12 swap-chain marriage |
+| Winsock: synchronous BSD-socket subset (`socket`/`connect`/`send`/`recv`) plus event and IOCP tiers over the kernel TCP stack | `IModalWindow::Show` returns `S_FALSE` (no file-picker UI) |
+| `CoCreateInstance` returns real `IFileOpenDialog` / `IFileSaveDialog` objects | Vulkan ICD |
+| DirectX v0: `D3D11CreateDeviceAndSwapChain`, `ClearRenderTargetView`, `Present` BitBlt | |
+| Real third-party PE (`windows-kill.exe`, 52 imports across 6 DLLs) end-to-end | |
+| Production DLLs (counts: wiki/Home.md Project Statistics) | |
 
 Per-DLL, per-function status: [`Win32-Surface-Status`](wiki/reference/Win32-Surface-Status.md).
 

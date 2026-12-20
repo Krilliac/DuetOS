@@ -31,6 +31,19 @@ on either is hard-rejected; we do **not** fall through to the backup
 header at the end of the disk in v0 (that path is straightforward to
 add when a real workload demands recovery from primary corruption).
 
+## Entry trust checks
+
+After the CRCs pass, every in-use entry must lie inside the header's
+`first_usable_lba..last_usable_lba` window (so it can never cover the
+protective MBR, the header, the entry array or the backup structures) and must
+not overlap any other in-use entry; both sides of an overlap are dropped, since
+a conflicting table gives no reason to trust either claim. The window itself
+comes from the header, so a header is rejected outright when its usable range
+is inverted, when `partition_entry_lba` is below 2, when `first_usable_lba` is
+not past both the header (`my_lba`) and the end of the primary entry array, or
+when `last_usable_lba` reaches the backup entry array at the disk tail. Host proof:
+`tests/host/test_lg_gpt_entry_trust.cpp`.
+
 ## Known Limits / GAPs
 
 - **No backup header fallback.** Primary header is the source of

@@ -22,6 +22,7 @@
  */
 
 #include "shell/shell_internal.h"
+#include "shell/shell_tokenize.h"
 
 #include "shell/shell.h"
 
@@ -344,14 +345,11 @@ void CmdType(u32 argc, char** argv)
         ConsoleWriteln(" is an alias");
         return;
     }
-    for (u32 i = 0; i < kCommandCount; ++i)
+    if (ShellCommandFind(argv[1]) != nullptr)
     {
-        if (StrEq(kCommandSet[i], argv[1]))
-        {
-            ConsoleWrite(argv[1]);
-            ConsoleWriteln(" is a shell builtin");
-            return;
-        }
+        ConsoleWrite(argv[1]);
+        ConsoleWriteln(" is a shell builtin");
+        return;
     }
     // POSIX `type`: no-match exits 1 so scripts can branch.
     ShellSetExit(1);
@@ -373,7 +371,7 @@ void CmdPrintenv(u32 argc, char** argv)
     // POSIX `printenv` with no args).
     for (u32 i = 0; i < kEnvSlotCount; ++i)
     {
-        if (!g_env[i].in_use)
+        if (!EnvSlotVisibleNow(g_env[i]))
             continue;
         ConsoleWrite(g_env[i].name);
         ConsoleWriteChar('=');
@@ -642,24 +640,21 @@ void CmdPort(u32 argc, char** argv)
 namespace
 {
 
-// Join argv[start..argc-1] with single spaces into `out`. Caps at
-// `cap` bytes and always nul-terminates. Returns the byte count
-// written (excluding the nul). Used by assert / watch / script to
-// reconstruct a command line the dispatcher can re-tokenise.
-u32 JoinArgsToBuf(u32 argc, char** argv, u32 start, char* out, u32 cap)
+// Rebuild argv[start..argc) into `out` as a line Dispatch tokenizes back
+// to the same argv: every token is re-quoted (ShellJoinQuoted), so a quoted
+// '|' / blank / literal '$X' does not turn into syntax on re-dispatch. False
+// (after the refusal is printed and $? = 2) when the line does not fit
+// `cap` or a token cannot be quoted; the caller runs nothing.
+bool JoinArgsOrRefuse(const char* verb, u32 argc, char** argv, u32 start, char* out, u32 cap)
 {
-    if (cap == 0)
-        return 0;
-    u32 n = 0;
-    for (u32 i = start; i < argc; ++i)
+    if (ShellJoinQuoted(argv, start, argc, out, cap))
     {
-        if (i > start && n + 1 < cap)
-            out[n++] = ' ';
-        for (u32 k = 0; argv[i][k] != '\0' && n + 1 < cap; ++k)
-            out[n++] = argv[i][k];
+        return true;
     }
-    out[n] = '\0';
-    return n;
+    ShellSetExit(2);
+    ConsoleWrite(verb);
+    ConsoleWriteln(": COMMAND TOO LONG OR NOT QUOTABLE, NOT RUN");
+    return false;
 }
 
 } // namespace
@@ -679,7 +674,10 @@ void CmdAssert(u32 argc, char** argv)
     char shown[kInputMax];
     duetos::crypto::ScopeWipe wipe_buf{buf, sizeof(buf)};
     duetos::crypto::ScopeWipe wipe_shown{shown, sizeof(shown)};
-    JoinArgsToBuf(argc, argv, 1, buf, sizeof(buf));
+    if (!JoinArgsOrRefuse("ASSERT", argc, argv, 1, buf, sizeof(buf)))
+    {
+        return;
+    }
     for (u32 i = 0; i < sizeof(buf); ++i)
     {
         shown[i] = buf[i];
@@ -728,7 +726,10 @@ void CmdWatch(u32 argc, char** argv)
     char run[kInputMax];
     duetos::crypto::ScopeWipe wipe_buf{buf, sizeof(buf)};
     duetos::crypto::ScopeWipe wipe_run{run, sizeof(run)};
-    JoinArgsToBuf(argc, argv, 2, buf, sizeof(buf));
+    if (!JoinArgsOrRefuse("WATCH", argc, argv, 2, buf, sizeof(buf)))
+    {
+        return;
+    }
     // Bound iterations so a wedged terminal doesn't loop forever.
     constexpr u32 kCap = 1000;
     for (u32 it = 0; it < kCap; ++it)
@@ -773,7 +774,10 @@ void CmdScript(u32 argc, char** argv)
     }
     char cmd[kInputMax];
     duetos::crypto::ScopeWipe wipe_cmd{cmd, sizeof(cmd)};
-    JoinArgsToBuf(argc, argv, 2, cmd, sizeof(cmd));
+    if (!JoinArgsOrRefuse("SCRIPT", argc, argv, 2, cmd, sizeof(cmd)))
+    {
+        return;
+    }
     // Capture into a stack buffer sized to the tmpfs slot cap, then
     // commit in one TmpFsWrite. ConsoleBeginCapture mirrors writes
     // into our buffer while still emitting them to the live console

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "util/compiler.h"
 #include "util/types.h"
 
 /*
@@ -27,7 +28,8 @@ enum class CanaryEntropySource : duetos::u8
 /// Mix raw hardware entropy and a timestamp counter via SplitMix64 so
 /// even the non-CSPRNG fallback produces well-diffused bits, guarantees
 /// a non-NUL low byte (odd bit 0), and never returns 0 or `kCanaryBootSeed`.
-[[nodiscard]] inline constexpr duetos::u64 MixCanaryEntropy(duetos::u64 primary, duetos::u64 tsc) noexcept
+[[nodiscard]] DUETOS_NO_SANITIZE_WRAP inline constexpr duetos::u64 MixCanaryEntropy(duetos::u64 primary,
+                                                                                    duetos::u64 tsc) noexcept
 {
     duetos::u64 z = primary ^ (tsc * 0x9E3779B97F4A7C15ULL + 0xBF58476D1CE4E5B9ULL);
     z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;

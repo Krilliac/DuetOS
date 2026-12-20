@@ -18,9 +18,12 @@
  *       Re-spawn the userland image at `<path>` (tmpfs or ramfs).
  *       If a previous reload registered a pid for this slot, every
  *       task of that process is signalled for kill via
- *       SchedKillProcessByPid before the new spawn runs (the slot
- *       records a process PID, which is NOT a task TID). The new
- *       pid is recorded so the next reload retires it cleanly. ELF
+ *       SchedKillProcessByPid once the new image has validated and
+ *       before the new spawn runs (the slot records a process PID,
+ *       which is NOT a task TID). A reload that fails to resolve or
+ *       validate leaves the old process running and claims no slot;
+ *       a new name is bound to a slot only after its spawn succeeds.
+ *       The new pid is recorded so the next reload retires it cleanly. ELF
  *       and PE/COFF images are both accepted; the dispatcher picks
  *       by header magic.
  *
@@ -325,13 +328,29 @@ void SubcmdReload(u32 argc, char** argv)
         ConsoleWriteln("[live-update] BAD PATH (empty basename)");
         return;
     }
-    LiveSlot* slot = GetOrAllocSlot(leaf);
+    // Look the slot up but do not claim one yet: a reload that fails
+    // to resolve, validate or spawn must leave the table exactly as it
+    // found it (B61). A new name only needs a free slot to exist; it is
+    // bound after the spawn succeeds.
+    LiveSlot* slot = FindSlot(leaf);
     if (slot == nullptr)
     {
-        ConsoleWrite("[live-update] slot table full (");
-        WriteU64Dec(kLiveSlotCount);
-        ConsoleWriteln(" in use) — operator must retire a slot first");
-        return;
+        bool have_free = false;
+        for (u32 i = 0; i < kLiveSlotCount; ++i)
+        {
+            if (!g_live[i].in_use)
+            {
+                have_free = true;
+                break;
+            }
+        }
+        if (!have_free)
+        {
+            ConsoleWrite("[live-update] slot table full (");
+            WriteU64Dec(kLiveSlotCount);
+            ConsoleWriteln(" in use) — operator must retire a slot first");
+            return;
+        }
     }
 
     // tmpfs source copies into a stack scratch so the spawn path
@@ -354,11 +373,6 @@ void SubcmdReload(u32 argc, char** argv)
         return;
     }
 
-    // Retire the prior spawn BEFORE the new one queues, so two
-    // generations of the same image don't run together. Kill is
-    // async; the scheduler reaps on next slot.
-    RetirePriorPid(slot);
-
     // Trust follows the image's origin. Embedded /bin (constinit ramfs)
     // images keep the historical trusted profile. Bytes from a
     // writable store get the SEC-008 user-launch profile PEEXEC,
@@ -375,8 +389,10 @@ void SubcmdReload(u32 argc, char** argv)
         ConsoleWriteln(path);
     }
 
-    u64 new_pid = 0;
-    if (LooksLikeElf64(bytes, len))
+    // Validate before touching the running generation: a bad image must
+    // leave the prior process alive (B61).
+    const bool is_elf = LooksLikeElf64(bytes, len);
+    if (is_elf)
     {
         const auto st = duetos::core::ElfValidate(bytes, len);
         if (st != duetos::core::ElfStatus::Ok)
@@ -385,7 +401,6 @@ void SubcmdReload(u32 argc, char** argv)
             ConsoleWriteln(duetos::core::ElfStatusName(st));
             return;
         }
-        new_pid = duetos::core::SpawnElfFile(leaf, bytes, len, caps, root, frames, duetos::core::kTickBudgetTrusted);
     }
     else if (LooksLikePe(bytes, len))
     {
@@ -396,7 +411,6 @@ void SubcmdReload(u32 argc, char** argv)
             ConsoleWriteln(duetos::core::PeStatusName(st));
             return;
         }
-        new_pid = duetos::core::SpawnPeFile(leaf, bytes, len, caps, root, frames, duetos::core::kTickBudgetTrusted);
     }
     else
     {
@@ -405,10 +419,37 @@ void SubcmdReload(u32 argc, char** argv)
         return;
     }
 
+    // Retire the prior spawn BEFORE the new one queues, so two
+    // generations of the same image don't run together. Kill is
+    // async; the scheduler reaps on next slot.
+    if (slot != nullptr)
+        RetirePriorPid(slot);
+
+    const u64 new_pid =
+        is_elf ? duetos::core::SpawnElfFile(leaf, bytes, len, caps, root, frames, duetos::core::kTickBudgetTrusted)
+               : duetos::core::SpawnPeFile(leaf, bytes, len, caps, root, frames, duetos::core::kTickBudgetTrusted);
     if (new_pid == 0)
     {
-        ConsoleWriteln("[live-update] SPAWN FAILED (OOM or bad image layout) — slot retained but unbound");
+        // An existing slot stays bound to its name with last_pid 0 (its
+        // prior pid was retired above); a new name never got a slot.
+        ConsoleWriteln("[live-update] SPAWN FAILED (OOM or bad image layout); no new pid recorded");
         return;
+    }
+    if (slot == nullptr)
+    {
+        // Claim the slot only now that a process exists to record. The
+        // slot table has no lock (GAP: two shells running live-update at
+        // once can race on it, as they could before this ordering); if
+        // another reload took the last free slot meanwhile, say so
+        // rather than drop the pid silently.
+        slot = GetOrAllocSlot(leaf);
+        if (slot == nullptr)
+        {
+            ConsoleWrite("[live-update] slot table filled during reload; pid=");
+            WriteU64Dec(new_pid);
+            ConsoleWriteln(" runs untracked");
+            return;
+        }
     }
     slot->last_pid = new_pid;
     slot->reload_count = slot->reload_count + 1;
@@ -836,6 +877,8 @@ const char* CheckpointStateName(duetos::proc::checkpoint::CheckpointSessionState
         return "Staging";
     case duetos::proc::checkpoint::CheckpointSessionState::Committed:
         return "Committed";
+    case duetos::proc::checkpoint::CheckpointSessionState::Removing:
+        return "Removing";
     }
     return "Unknown";
 }

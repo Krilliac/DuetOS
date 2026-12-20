@@ -468,7 +468,10 @@ struct NfsMountInfo
 };
 
 /// Register a mounted NFSv3 client in the bounded mount table.
-/// Returns mount handle in `1..kNfsMaxMounts`, or `kNfsInvalidHandle` (0) on error.
+/// Returns an opaque generation-tagged mount handle (slot + 1 in the low 3 bits,
+/// a per-slot generation above), or `kNfsInvalidHandle` (0) on error. A handle
+/// kept past `NfsUnregisterMount` never resolves to a later mount that reuses
+/// the slot.
 u32 NfsRegisterMount(const char* name, const char* mount_point, const char* server, const char* export_path,
                      const NfsClient& client, bool read_only = false);
 
@@ -478,6 +481,10 @@ bool NfsUnregisterMount(u32 handle);
 const NfsMountInfo* NfsGetMount(u32 handle);
 NfsMountInfo* NfsGetMountMut(u32 handle);
 u32 NfsMountCount();
+
+/// Live handle of registry slot `slot` (`0..kNfsMaxMounts-1`), or
+/// `kNfsInvalidHandle` if the slot is free or out of range. For enumeration.
+u32 NfsMountHandleAt(u32 slot);
 void NfsResetMounts();
 
 /// VFS-ready helpers accepting POSIX-style mount-relative paths ("/", "/dir/file.txt").

@@ -29,8 +29,8 @@ Debugging an OS that runs as a guest under a hypervisor has a fundamental bounda
 
 - VS 2022 (Community or higher) with the **Desktop development with C++** workload.
 - Windows feature **Windows Hypervisor Platform** enabled (Settings → Optional features → "Windows Hypervisor Platform").
-- The kernel ELF built in WSL via the project's clang preset: `cmake --preset x86_64-debug && cmake --build build/x86_64-debug`. VS cannot build the freestanding kernel; this stays on the Linux side.
-- A **Windows-side gdb** for Path A — on `PATH` so the `"gdb.exe"` placeholder in `launch.vs.json` resolves. **Not** the WSL `/usr/bin/gdb` — WSL2 cannot reach the Windows host's `localhost`, and the VMM's GDB stub is a Windows-side socket. If you don't have one yet, the simplest install (no admin, adds itself to user PATH automatically):
+- The kernel ELF built on a Linux host with the project's clang preset (`cmake --preset x86_64-debug && cmake --build build/x86_64-debug`), passed to `--kernel`. VS cannot build the freestanding kernel. `vs-start-vmm.ps1 -BuildKernel` still shells into WSL and only works where WSL exists.
+- A **Windows-side gdb** for Path A — on `PATH` so the `"gdb.exe"` placeholder in `launch.vs.json` resolves. **Not** a Linux/WSL `/usr/bin/gdb`: WSL2 cannot reach the Windows host's `localhost`, and the VMM's GDB stub is a Windows-side socket. If you don't have one yet, the simplest install (no admin, adds itself to user PATH automatically):
    ```powershell
    winget install BrechtSanders.WinLibs.POSIX.UCRT --source winget
    ```
@@ -439,7 +439,7 @@ The VMM is **running**, not stopped. VS native attach on a freely-running target
 The symbol lookup failed. Try:
 
 - `vmm_dbg::Dump("foo", 1)` — same lookup; if it says `"<symbol not found: foo>"`, the name isn't matching anything (suffix-match also failed).
-- Look up the right name in WSL: `nm build/x86_64-debug/kernel/duetos-kernel.elf | grep -i foo`.
+- Look up the right name on the Linux host: `nm build/x86_64-debug/kernel/duetos-kernel.elf | grep -i foo`.
 - For C++ functions in named namespaces, the bare name often works via FindBySuffix (e.g. `"Yield"` matches `_ZN6duetos5sched5YieldEv`). Anonymous-namespace globals also work.
 - For anything that doesn't suffix-match, paste the full mangled name.
 
@@ -509,5 +509,5 @@ Inherited from the v0 bridge:
 
 ## Spec / plan trail
 
-- Design: [`docs/superpowers/specs/2026-05-19-vmm-debugger-bridge-design.md`](../../docs/superpowers/specs/2026-05-19-vmm-debugger-bridge-design.md)
-- Plan: [`docs/superpowers/plans/2026-05-19-vmm-debugger-bridge.md`](../../docs/superpowers/plans/2026-05-19-vmm-debugger-bridge.md)
+- Design: `docs/superpowers/specs/2026-05-19-vmm-debugger-bridge-design.md` (not retained in tree; this page is the design summary)
+- Plan: `docs/superpowers/plans/2026-05-19-vmm-debugger-bridge.md` (not retained in tree)

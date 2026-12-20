@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mm/kheap.h"
+#include "util/compiler.h"
 #include "util/types.h"
 
 #ifdef DUETOS_HOST_TEST
@@ -116,7 +117,8 @@ class ObjectGenerationMap
     }
 
   private:
-    static u32 Hash(u64 key, u32 cap)
+    // Multiplicative hash: the 64-bit product wraps by design.
+    DUETOS_NO_SANITIZE_WRAP static u32 Hash(u64 key, u32 cap)
     {
         const u64 h = key * 0x9E3779B97F4A7C15ull;
         return static_cast<u32>(h >> 32) & (cap - 1);

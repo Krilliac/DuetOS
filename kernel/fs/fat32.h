@@ -116,6 +116,34 @@ struct Volume
 /// (returns false).
 bool Fat32VolumeIsDuetOsOwned(const Volume* v);
 
+/// Out-of-band ownership registry (triage-B S14). The on-disk markers above
+/// are forgeable by any disk that copies them, so they are only the first
+/// factor. With enforcement ON a volume is "DuetOS owned" only if its block
+/// device is ALSO registered here: a record the kernel keeps in RAM, never
+/// read from the media. An entry is keyed by (block handle, device
+/// generation), so a handle reused by a different device after an unplug does
+/// not inherit it. One entry per `block_handle % kMaxVolumes` slot.
+///
+/// Enforcement is OFF by default: until a boot-time out-of-band seed (the
+/// installer / boot-volume selection) populates the registry, turning it on
+/// would make the boot volume itself "foreign". Adds are refused for a dead
+/// device (generation 0). Callable from any context; all state is atomic.
+///
+/// Source of a device's current generation (0 = not live); the caller wires
+/// `drivers::storage::BlockDeviceGeneration`. Until set, Add fails and
+/// Contains is false (fail closed): the registry itself never touches the block
+/// layer.
+using Fat32GenerationFn = u32 (*)(u32 block_handle);
+void Fat32OwnedRegistrySetGenerationSource(Fat32GenerationFn fn);
+void Fat32OwnedRegistrySetEnforced(bool on);
+bool Fat32OwnedRegistryEnforced();
+/// Register the CURRENT incarnation of `block_handle`. False if the device is
+/// not live.
+bool Fat32OwnedRegistryAdd(u32 block_handle);
+void Fat32OwnedRegistryRemove(u32 block_handle);
+/// True iff `block_handle` is registered at its current device generation.
+bool Fat32OwnedRegistryContains(u32 block_handle);
+
 /// True iff `v` is null or was mounted strictly read-only (e.g. via
 /// `Fat32MountForeignReadOnly`). Every mutating FAT32 entry point
 /// refuses volumes where this is true.
@@ -234,11 +262,51 @@ const DirEntry* Fat32FindInRoot(const Volume* v, const char* name);
 /// component short-circuits and returns false.
 bool Fat32LookupPath(const Volume* v, const char* path, DirEntry* out);
 
+/// Case-insensitive lookup of one name (long or 8.3) in the directory whose
+/// chain starts at `dir_cluster`. Walks the whole directory (up to the FAT
+/// 2 MiB limit), not a fixed-size listing. False when the name is absent
+/// OR the walk failed (I/O error, corrupt / cyclic chain). Takes the volume
+/// lock.
+bool Fat32FindInDirByCluster(const Volume* v, u32 dir_cluster, const char* name, DirEntry* out);
+
 /// Enumerate a directory's entries into `out[0..cap-1]`, starting
 /// at `first_cluster`. Returns the number of filled entries. LFN
 /// fragments, deleted slots, volume-label entries, and the "."
-/// / ".." synthetic entries are skipped.
+/// / ".." synthetic entries are skipped. A walk failure (I/O error, chain
+/// past the FAT 2 MiB directory limit) returns the entries read so far; use
+/// Fat32ListDirByClusterChecked to detect it.
 u32 Fat32ListDirByCluster(const Volume* v, u32 first_cluster, DirEntry* out, u32 cap);
+
+/// Fat32ListDirByCluster with an error channel: true iff the walk reached the
+/// end of the directory or filled `cap` entries; false on bad arguments, an
+/// I/O error, an unreadable FAT link or a chain longer than 2 MiB (corrupt /
+/// cyclic). `*out_count` is always written (possibly partial on false).
+bool Fat32ListDirByClusterChecked(const Volume* v, u32 first_cluster, DirEntry* out, u32 cap, u32* out_count);
+
+/// Windowed directory listing: up to `cap` entries starting at raw record
+/// ordinal `start_slot` (0 = the first record) of the directory whose chain
+/// starts at `first_cluster`. Returns the entry count (0..cap), or -1 on bad
+/// arguments, an I/O error, an invalid FAT link or a chain past the 2 MiB
+/// directory limit. `*out_next_slot` is the resume ordinal for the next call
+/// (always just past an SFN record, so an LFN run is never split); `*out_end`
+/// is true once the end of the directory was reached. FAT never compacts a
+/// directory, so the ordinal stays valid while entries are created or deleted
+/// between calls (such entries may or may not appear, as POSIX readdir
+/// permits). Takes the volume lock.
+i64 Fat32ListDirWindow(const Volume* v, u32 first_cluster, u64 start_slot, DirEntry* out, u32 cap, u64* out_next_slot,
+                       bool* out_end);
+
+/// Fat32ListDirWindow for a directory a caller opened earlier, re-proven
+/// under the SAME volume-lock hold as the walk, so no rmdir + cluster reuse
+/// can land between the check and the read. `dir_slot_pos != 0`: the
+/// incarnation (`dir_slot_pos`, `dir_gen`) must still resolve to a directory
+/// whose chain starts at `first_cluster`. `dir_slot_pos == 0` (the
+/// synthesized root entry has no slot): `dir_gen` must equal the volume's
+/// `block_handle`, so a volume index reused by another mount is refused.
+/// Returns -1 when the identity no longer holds, as well as on every
+/// Fat32ListDirWindow failure. Takes the volume lock.
+i64 Fat32ListDirWindowAtSlot(const Volume* v, u32 first_cluster, u64 dir_slot_pos, u64 dir_gen, u64 start_slot,
+                             DirEntry* out, u32 cap, u64* out_next_slot, bool* out_end);
 
 /// Read up to `max` bytes of a file's contents into `out`. Returns
 /// the number of bytes actually written (0..file.size_bytes), or
@@ -470,6 +538,33 @@ bool Fat32EntryAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, DirEntry* out
 i64 Fat32AppendAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, const void* buf, u64 len);
 i64 Fat32TruncateAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 new_size);
 
+/// End-of-file policy of Fat32WriteAtSlot.
+enum class Fat32SlotWriteMode : u8
+{
+    /// Never changes the size: the write is clipped to the LIVE size (short
+    /// count; 0 at or past EOF). Page-cache writeback.
+    InPlaceClip,
+    /// Extends past the live EOF only when offset <= live size; a larger
+    /// offset returns -1 (no hole). Positional (pwrite-style) writes.
+    ExtendNoHole,
+    /// POSIX write past EOF: zero-extends to `offset` first, then writes.
+    /// Cursor writes.
+    ExtendWithHole,
+};
+
+/// Identity-addressed write that resolves the LIVE size and performs the
+/// zero-extend, the in-file overwrite and the append under ONE hold of the
+/// volume lock, so a truncate by another holder between the caller's size
+/// snapshot and the write can never turn into -1 (Fat32WriteInPlace on a
+/// stale snapshot refuses a write past the live size). Returns the bytes
+/// written (a short count only for InPlaceClip or a partial append), -1 when
+/// the incarnation is gone, is a directory, the mode refuses the offset, or
+/// on I/O error. `*out_size_before` (optional) receives the live size seen
+/// under the lock before any extension; `*out_after` (optional) the live
+/// entry after the write.
+i64 Fat32WriteAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 offset, const void* buf, u64 len,
+                     Fat32SlotWriteMode mode, u64* out_size_before, DirEntry* out_after);
+
 /// Drop forwards nobody references and free the chains of unlinked files
 /// nobody references any more (lazy: holders release without calling into
 /// FAT32; the next close / unlink / rename on the volume reaps). No-op when
@@ -627,6 +722,12 @@ void Fat32DriverLockOwner(u64* tid_out, u64* acquire_rip_out);
 /// fixture (e.g. the ownership self-test's RAM disk) so it can never be
 /// observed as `Fat32Volume(0)` by later boot/persistence paths.
 bool Fat32ForgetVolume(u32 block_handle);
+
+/// Drop the foreign read-only volume at registry slot `index`. Refuses slot 0
+/// and any slot that is not `read_only`, returning false, so a foreign-mount
+/// teardown can never retract the RW system volume that shares its block
+/// handle (Fat32ForgetVolume matches the first slot with that handle).
+bool Fat32ForgetVolumeAt(u32 index);
 
 /// Lay down a fresh FAT32 file system on `block_handle` starting
 /// at the partition's LBA 0. Pre-conditions:

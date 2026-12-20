@@ -449,7 +449,7 @@ u64 RenderVirtualProcBytes(const core::Process* p, u8 subkind, char* buf, u64 ca
     }
     case kProcUptime:
     {
-        const u64 ns = NowNs();
+        const u64 ns = BoottimeNowNs();
         const u64 secs = ns / 1000000000ull;
         const u64 centis = (ns / 10000000ull) % 100ull;
         sb.PutU64(secs);
@@ -561,7 +561,7 @@ u64 RenderVirtualProcBytes(const core::Process* p, u8 subkind, char* buf, u64 ca
 
 i64 OpenDirSnapshotFd(core::Process* p, const char* dir_snapshot_path, const char* canonical_dir_path, u64 flags)
 {
-    const i32 dslot_res = ::duetos::fs::DirSnapshotOpen(p, dir_snapshot_path);
+    const i32 dslot_res = ::duetos::fs::DirSnapshotOpenFull(p, dir_snapshot_path);
     if (dslot_res < 0)
         return kENOMEM;
     const u32 dslot = static_cast<u32>(dslot_res);
@@ -687,6 +687,7 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const 
         return kENOTDIR;
 
     const bool open_canary = !pending_create && ::duetos::security::CanaryMatchesPath(leaf);
+    // GAP: an O_TRUNC open of an existing file publishes no FsWatchMask::kModify.
     if (!pending_create && (flags & kO_TRUNC) != 0)
     {
         if (fs::fat32::Fat32VolumeIsReadOnly(v))

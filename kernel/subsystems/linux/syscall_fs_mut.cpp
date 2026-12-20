@@ -16,6 +16,7 @@
  */
 
 #include "subsystems/linux/cgroup_linux.h"
+#include "subsystems/linux/fs_modify_notify.h"
 #include "subsystems/linux/linux_file_mmap.h"
 #include "subsystems/linux/syscall_internal.h"
 
@@ -171,20 +172,20 @@ u32 Fat32VolumeIndexOf(const fs::fat32::Volume* v)
 // bare "/x" matched the same name on every volume. Paths are the backend
 // paths inotify keys its watches on (VfsBackendTarget::backend_path): the
 // full RamVol path, or the volume-relative path with its leading '/'.
-void PublishRamVolEvent(const char* rv_abs, u32 mask)
+void PublishRamVolEvent(const char* rv_abs, u32 mask, u32 cookie = 0)
 {
-    fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(fs::VfsBackend::RamVol), 0}, rv_abs, mask);
+    fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(fs::VfsBackend::RamVol), 0, cookie}, rv_abs, mask);
 }
 
-void PublishDuetFsEvent(u32 duet_handle, const char* duet_sub, u32 mask)
+void PublishDuetFsEvent(u32 duet_handle, const char* duet_sub, u32 mask, u32 cookie = 0)
 {
-    fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(fs::VfsBackend::DuetFs), duet_handle}, duet_sub,
-                               mask);
+    fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(fs::VfsBackend::DuetFs), duet_handle, cookie},
+                               duet_sub, mask);
 }
 
 // The FAT32 calls here take the leaf WITHOUT its leading '/'; watch keys
 // (and the Win32 router's FAT32 events) carry it, so add it back.
-void PublishFat32Event(const fs::fat32::Volume* v, const char* leaf, u32 mask)
+void PublishFat32Event(const fs::fat32::Volume* v, const char* leaf, u32 mask, u32 cookie = 0)
 {
     char path[258];
     u32 n = 0;
@@ -192,8 +193,8 @@ void PublishFat32Event(const fs::fat32::Volume* v, const char* leaf, u32 mask)
     for (const char* c = (leaf[0] == '/') ? leaf + 1 : leaf; *c != '\0' && n < sizeof(path) - 1; ++c)
         path[n++] = *c;
     path[n] = '\0';
-    fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(fs::VfsBackend::Fat32), Fat32VolumeIndexOf(v)}, path,
-                               mask);
+    fs::FsWatchPublishOnVolume(
+        fs::FsWatchVolume{static_cast<u32>(fs::VfsBackend::Fat32), Fat32VolumeIndexOf(v), cookie}, path, mask);
 }
 
 const fs::fat32::Volume* ResolveFat32ForMutation(const core::Process* p, const char* canon, char (&out_leaf)[256])
@@ -556,13 +557,15 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
         default:
             return kENOENT;
         }
-        PublishRamVolEvent(old_rv_abs, fs::FsWatchMask::kMovedFrom);
-        PublishRamVolEvent(new_rv_abs, fs::FsWatchMask::kMovedTo);
+        const u32 ram_cookie = fs::FsWatchNewCookie();
+        PublishRamVolEvent(old_rv_abs, fs::FsWatchMask::kMovedFrom, ram_cookie);
+        PublishRamVolEvent(new_rv_abs, fs::FsWatchMask::kMovedTo, ram_cookie);
         if (mode == fs::RamVolRenameMode::Exchange)
         {
             // Linux reports an exchange as two moves (fsnotify_move each way).
-            PublishRamVolEvent(new_rv_abs, fs::FsWatchMask::kMovedFrom);
-            PublishRamVolEvent(old_rv_abs, fs::FsWatchMask::kMovedTo);
+            const u32 swap_cookie = fs::FsWatchNewCookie();
+            PublishRamVolEvent(new_rv_abs, fs::FsWatchMask::kMovedFrom, swap_cookie);
+            PublishRamVolEvent(old_rv_abs, fs::FsWatchMask::kMovedTo, swap_cookie);
         }
         return 0;
     }
@@ -615,8 +618,9 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
             return kENOENT;
         if (st != fs::duetfs::kStatusOk)
             return kEIO;
-        PublishDuetFsEvent(old_duet_h, old_duet_sub, fs::FsWatchMask::kMovedFrom);
-        PublishDuetFsEvent(old_duet_h, new_duet_sub, fs::FsWatchMask::kMovedTo);
+        const u32 duet_cookie = fs::FsWatchNewCookie();
+        PublishDuetFsEvent(old_duet_h, old_duet_sub, fs::FsWatchMask::kMovedFrom, duet_cookie);
+        PublishDuetFsEvent(old_duet_h, new_duet_sub, fs::FsWatchMask::kMovedTo, duet_cookie);
         return 0;
     }
 
@@ -680,8 +684,9 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
     {
         return kEIO;
     }
-    PublishFat32Event(old_v, old_leaf, fs::FsWatchMask::kMovedFrom);
-    PublishFat32Event(old_v, new_leaf, fs::FsWatchMask::kMovedTo);
+    const u32 fat_cookie = fs::FsWatchNewCookie();
+    PublishFat32Event(old_v, old_leaf, fs::FsWatchMask::kMovedFrom, fat_cookie);
+    PublishFat32Event(old_v, new_leaf, fs::FsWatchMask::kMovedTo, fat_cookie);
     return 0;
 }
 
@@ -1364,6 +1369,7 @@ i64 DoTruncate(u64 user_path, u64 length)
             return kEIO;
         fs::PageCacheNoteBackingTruncate(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
                                          rv_abs, length);
+        PublishRamVolEvent(rv_abs, fs::FsWatchMask::kModify);
         return 0;
     }
 
@@ -1391,6 +1397,7 @@ i64 DoTruncate(u64 user_path, u64 length)
             fs::BackingIdentityOf(core::Process::kLinuxFdBackingDuetFs, duet_handle, probe.node_id,
                                   fs::duetfs::DuetFsNodeGeneration(duet_handle, probe.node_id)),
             duet_sub, length);
+        PublishDuetFsEvent(duet_handle, duet_sub, fs::FsWatchMask::kModify);
         return 0;
     }
 
@@ -1418,6 +1425,7 @@ i64 DoTruncate(u64 user_path, u64 length)
     if (st != fs::fat32::Fat32CheckedStatus::Ok)
         return kEIO;
     fs::PageCacheNoteBackingTruncate(fs::BackingIdentityFat32(Fat32VolumeIndexOf(v), before), leaf, length);
+    PublishFat32Event(v, leaf, fs::FsWatchMask::kModify);
     return 0;
 }
 
@@ -1572,6 +1580,7 @@ i64 DoFtruncate(u64 fd, u64 length)
     core::LinuxFdAcquiredRelease(&acquired);
     if (!committed)
         return kEIO;
+    PublishLinuxFdModify(p, fresh);
     return 0;
 }
 

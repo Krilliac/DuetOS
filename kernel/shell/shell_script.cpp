@@ -14,8 +14,10 @@
  *
  * Branch / loop conditions read $? after dispatching their CMD:
  * $? == 0 means true (POSIX flavour). The `for` loop iterates over
- * a whitespace-split word list, writing each iteration's value into
- * the env table under the loop variable name.
+ * a word list split by the shell tokenizer (shell_tokenize.h: blanks
+ * separate, quotes group), writing each iteration's value into the
+ * env table under the loop variable name. The `;` that ends an
+ * if / while / for header is the first one outside quotes.
  *
  * Scope limits are documented in shell_internal.h. The convention
  * for parse errors: print a one-line diagnostic, set $? to 2 (misuse
@@ -24,6 +26,7 @@
  */
 
 #include "shell/shell_internal.h"
+#include "shell/shell_tokenize.h"
 
 #include "drivers/video/console.h"
 #include "log/klog.h"
@@ -177,18 +180,13 @@ bool ExtractCondition(const char* line, const char* keyword, const char* tail_kw
         return false;
     while (line[i] == ' ' || line[i] == '\t')
         ++i;
-    // Locate the `;` that introduces the tail clause.
-    i32 semi = -1;
-    for (u32 j = i; line[j] != '\0'; ++j)
-    {
-        if (line[j] == ';')
-        {
-            semi = static_cast<i32>(j);
-            break;
-        }
-    }
-    if (semi < 0)
+    // Locate the `;` that introduces the tail clause: the first one
+    // outside a '...' / "..." span (shell_tokenize.h), so a quoted ';'
+    // stays in the condition's argument.
+    const i32 rel = ShellFindUnquoted(line + i, ';');
+    if (rel < 0)
         return false;
+    const i32 semi = rel + static_cast<i32>(i);
     // Confirm the post-semi text matches `tail_kw` (after ws).
     const char* after = SkipWs(line + semi + 1);
     u32 k = 0;
@@ -369,7 +367,7 @@ u32 ExecuteForBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx)
         return done + 1;
     }
     // Pull the variable name (up to first whitespace).
-    const char* p = tail;
+    char* p = tail;
     while (*p == ' ' || *p == '\t')
         ++p;
     char varname[kEnvNameMax];
@@ -383,6 +381,12 @@ u32 ExecuteForBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx)
         ConsoleWriteln("SCRIPT: BAD 'for' HEADER (missing VAR)");
         return done + 1;
     }
+    if (!ShellNameValid(varname))
+    {
+        ShellSetExit(2);
+        ConsoleWriteln("SCRIPT: BAD 'for' HEADER (VAR cannot hold a quote or |)");
+        return done + 1;
+    }
     // Skip whitespace + the literal "in" keyword.
     while (*p == ' ' || *p == '\t')
         ++p;
@@ -393,24 +397,26 @@ u32 ExecuteForBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx)
         return done + 1;
     }
     p += 2;
-    // Iterate over whitespace-split words. Per iteration: write the
-    // env slot, execute the body. EnvSet returns false only on a
-    // full table; handle that as a soft warning so the loop still
-    // terminates.
-    while (*p != '\0')
+    // Word list: the command-line quote rules (shell_tokenize.h), so
+    // `for n in 'a b' c` iterates twice. `tail` is this frame's copy and
+    // is split in place. Per iteration: write the env slot, execute the
+    // body. EnvSet returns false only on a full table; handle that as a
+    // soft warning so the loop still terminates.
+    char* words[kMaxLineTokens] = {};
+    const ShellTokens wt = ShellTokenize(p, words, kMaxLineTokens);
+    if (wt.unterminated || wt.overflow)
     {
-        while (*p == ' ' || *p == '\t')
-            ++p;
-        if (*p == '\0')
-            break;
-        char word[kEnvValueMax];
-        u32 wn = 0;
-        while (*p != '\0' && *p != ' ' && *p != '\t' && wn + 1 < sizeof(word))
-            word[wn++] = *p++;
-        word[wn] = '\0';
-        if (!EnvSet(varname, word))
+        ShellSetExit(2);
+        ConsoleWriteln(wt.unterminated ? "SCRIPT: BAD 'for' WORD LIST (UNTERMINATED QUOTE)"
+                                       : "SCRIPT: BAD 'for' WORD LIST (TOO MANY WORDS)");
+        return done + 1;
+    }
+    for (u32 w = 0; w < wt.argc; ++w)
+    {
+        if (!EnvSet(varname, words[w]))
         {
-            ConsoleWriteln("SCRIPT: ENV TABLE FULL (for-loop)");
+            ShellSetExit(1);
+            ConsoleWriteln("SCRIPT: ENV WRITE REFUSED OR TABLE FULL (for-loop)");
             return done + 1;
         }
         if (g_script_exit_requested)

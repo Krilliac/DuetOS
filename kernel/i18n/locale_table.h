@@ -64,6 +64,36 @@ inline constexpr u32 kMsgCount = static_cast<u32>(MsgId::Count);
     return static_cast<u32>(locale) < kLocaleCount;
 }
 
+/// True iff the UI may offer `locale` in a picker: the locale is valid and
+/// its catalog is readable with the glyphs the kernel ships.
+[[nodiscard]] constexpr bool LocaleUiSelectable(LocaleId locale) noexcept
+{
+    // GAP: ja-JP stays out of the pickers. The fallback fonts now draw kana
+    // and the catalog's kanji, and that is readable where text is 12 px or
+    // taller (TTF chrome text, the IME overlay, the narrator caption). Most
+    // app text is still the 8x8 path at scale 1, where a kanji gets 8 px and
+    // cannot be read - offer ja-JP again when that text has a taller cell
+    // (Roadmap, IME residual). Programmatic and shell setters still accept it.
+    return IsValidLocale(locale) && locale != LocaleId::JaJp;
+}
+
+/// Next locale after `cur` that a UI picker may offer, wrapping around.
+/// An invalid or non-selectable `cur` steps to the first selectable locale
+/// after it. Falls back to en-US if nothing is selectable.
+[[nodiscard]] constexpr LocaleId NextUiSelectableLocale(LocaleId cur) noexcept
+{
+    const u32 start = IsValidLocale(cur) ? static_cast<u32>(cur) : (kLocaleCount - 1u);
+    for (u32 step = 1u; step <= kLocaleCount; ++step)
+    {
+        const LocaleId cand = static_cast<LocaleId>((start + step) % kLocaleCount);
+        if (LocaleUiSelectable(cand))
+        {
+            return cand;
+        }
+    }
+    return LocaleId::EnUs;
+}
+
 /// True iff `id` is a valid message identifier (`< MsgId::Count`).
 [[nodiscard]] constexpr bool IsValidMsgId(MsgId id) noexcept
 {

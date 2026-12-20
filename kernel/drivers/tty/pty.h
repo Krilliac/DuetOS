@@ -23,6 +23,10 @@
  *       * Canonical line editing with bounded line buffer, backspace erase,
  *         line kill, `VEOF` flush / zero-byte wake, `ECHO` back to master,
  *         and `ISIG` signal dispatch (`SigInt`/`SigQuit`/`SigTstp`).
+ *       * Canonical input is record-structured: a slave read returns one
+ *         line, and a `VEOF` keeps its place between the lines it was typed
+ *         between. A full slave ring back-pressures the master (short write
+ *         or `-EAGAIN`); committed input is never dropped.
  *       * Raw (`!ICANON`) immediate byte pass-through.
  *   - Terminal window geometry (`PtyWinsize`, `TIOCSWINSZ` / `TIOCGWINSZ`)
  *     with change-gated `SIGWINCH` callback dispatch.
@@ -112,9 +116,10 @@ struct PtyStats
     u32 slave_open_count = 0u;
     bool hangup = false;
     u32 master_rx_avail = 0u;
-    u32 slave_rx_avail = 0u;
-    u32 canon_pending = 0u;
-    u32 eof_pending = 0u;
+    u32 slave_rx_avail = 0u;    // unread slave data bytes (VEOF markers excluded)
+    u32 canon_pending = 0u;     // bytes in the uncommitted canonical line
+    u32 eof_pending = 0u;       // VEOF markers queued in the slave ring
+    u32 master_write_room = 0u; // ordinary input bytes a master write accepts now
     u64 sigint_count = 0u;
     u64 sigquit_count = 0u;
     u64 sigtstp_count = 0u;
@@ -159,7 +164,14 @@ bool PtyPtsName(PtyId id, char* buf, usize cap);
 /// Write bytes from master -> slave through the line discipline.
 /// Returns bytes consumed (`>= 0`), or negative `kPtyErr*` (`kPtyErrBadf` if
 /// master is closed/invalid, `kPtyErrIo` if no slave is open, `kPtyErrInval`
-/// if `data == nullptr && len > 0`, `kPtyErrAgain` if raw input ring is full).
+/// if `data == nullptr && len > 0`, `kPtyErrAgain` if nothing was consumed).
+/// The count is short, and the caller retries the rest, when:
+///   - the slave ring has no room (raw mode: for the byte; canonical mode: for
+///     the pending line plus its delimiter, so a commit never drops input);
+///   - a signal callback is registered and one write carries more signal
+///     characters than the 16 callbacks it can deliver after the lock drops.
+/// A canonical line longer than `kPtyCanonLineCap - 1` bytes still has its
+/// excess bytes consumed and discarded.
 i64 PtyMasterWrite(PtyId id, const u8* data, usize len);
 
 /// Read bytes from the master-read ring (slave output + input echo).
@@ -175,13 +187,18 @@ i64 PtyMasterRead(PtyId id, u8* out, usize cap);
 /// no room, or `kPtyErrInval` if `data == nullptr && len > 0`.
 i64 PtySlaveWrite(PtyId id, const u8* data, usize len);
 
-/// Read committed bytes from the slave-read ring.
-/// Returns bytes read (`> 0`), `0` on pending `VEOF` zero-byte wake or master
-/// hangup after draining, `kPtyErrAgain` when empty and master is open,
-/// `kPtyErrBadf` if slave is closed/invalid, or `kPtyErrInval` on null output.
+/// Read one record from the slave-read ring: bytes up to and including the
+/// first line end, or up to a `VEOF` marker (consumed, never copied), or up to
+/// `cap`. Bytes committed in raw mode carry no record marks, so a raw read
+/// returns everything buffered up to `cap`.
+/// Returns bytes read (`> 0`), `0` when the read starts on a `VEOF` marker or
+/// after master hangup once drained, `kPtyErrAgain` when empty and master is
+/// open, `kPtyErrBadf` if slave is closed/invalid, or `kPtyErrInval` on null
+/// output.
 i64 PtySlaveRead(PtyId id, u8* out, usize cap);
 
-/// Query currently buffered readable byte counts.
+/// Query currently buffered readable byte counts (data bytes only; `VEOF`
+/// markers are not counted).
 usize PtyMasterReadableBytes(PtyId id);
 usize PtySlaveReadableBytes(PtyId id);
 
@@ -189,6 +206,11 @@ usize PtySlaveReadableBytes(PtyId id);
 bool PtyGetTermios(PtyId id, PtyTermios* out_termios);
 bool PtySetTermios(PtyId id, const PtyTermios& termios);
 PtyTermios PtyMakeRawTermios();
+
+/// Discard all unread slave input under the PTY lock: committed lines, queued
+/// `VEOF` markers and the uncommitted canonical line (`TCSETSF` / `TCIFLUSH`).
+/// Returns false if `id` is not an active pair.
+bool PtyFlushInput(PtyId id);
 
 /// Register (or clear with `cb == nullptr`) a signal notification callback.
 /// Invoked outside the PTY spinlock on `ISIG` signals and master-close `SigHup`.

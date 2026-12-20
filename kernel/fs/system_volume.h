@@ -27,8 +27,10 @@
  * GAP: no hot-plug notification exists (no block-registration callback;
  * AHCI / NVMe / SD reattach and future USB storage never call Fat32Probe),
  * so a device registered after the settle window is only considered when
- * something (shell `mount`, the installer) probes it. The installer's GptProbe
- * holds the storage-pass mutex (fs/installer.cpp).
+ * something (shell `mount`, the installer) probes it. The installer holds the
+ * storage-pass mutex from before its GPT write until it returns, and works
+ * on the partition views its GptProbe registered (fs/installer.cpp), so no
+ * pass probes or selects over a half-built install.
  * Any other marker-carrying volume is never the system volume or ESP: it
  * stays mountable and writable for ordinary files, its reserved paths stay
  * gated (fs/system_reserved.h), and nothing is ever read from them.
@@ -152,11 +154,12 @@ enum class SystemFileLookup : u8
 /// must not confuse them, or a transient read error reads as "no key file"
 /// and provisioning runs over the real one. `name` is a single component (a
 /// leading '/' is tolerated). Walks the directory itself, never the path
-/// cache, and never through WalkDirChain (which stops silently at its
-/// 64-cluster cap): Absent only after a real end-of-directory
+/// cache, and never through WalkDirChain (its single bool cannot keep a miss
+/// apart from a failed walk): Absent only after a real end-of-directory
 /// slot or a real end-of-chain marker; a failed FAT or cluster read, a free /
-/// bad / out-of-range link, or a chain past 64 clusters is Error. On Found
-/// fills `*out`. Task context; takes the volume guard.
+/// bad / out-of-range link, or a chain past kRootChainMaxClusters (64
+/// clusters, at most 256 KiB at the 4 KiB maximum cluster size) is Error. On
+/// Found fills `*out`. Task context; takes the volume guard.
 SystemFileLookup SystemVolumeLookupRootFile(const fat32::Volume* v, const char* name, fat32::DirEntry* out);
 
 /// Installer entry point: write the records of a fresh install. `esp` gets
@@ -213,7 +216,8 @@ void SystemVolumeLateStoragePass();
 void SystemVolumeStorageProbeAll();
 
 /// RAII hold of the storage-pass mutex for a caller that runs its own GPT /
-/// FAT32 probe-all (the boot thread's first storage probe). Not recursive:
+/// FAT32 probe-all (the boot thread's first storage probe) or must exclude
+/// every pass for a while (the installer, for the whole install). Not recursive:
 /// never call the two passes above inside it. Task context (sleeping lock).
 class SystemVolumeStoragePassScope
 {

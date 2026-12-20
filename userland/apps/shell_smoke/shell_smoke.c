@@ -10,18 +10,8 @@
  *   CommandLineToArgvW
  *   SHGetKnownFolderPath (modern Vista+ API)
  */
-#include <windows.h>
+#include "smoke_common.h"
 #include <shlobj.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
 
 /* Print a UTF-16 path as ASCII-fast (every char fits because all our
  * canonical paths are ASCII). Truncates at MAX_PATH. */
@@ -32,7 +22,7 @@ static void OutW(const WCHAR* w)
     for (; i < MAX_PATH && w[i]; ++i)
         buf[i] = (char)w[i];
     buf[i] = 0;
-    Out(buf);
+    SmokeOut(buf);
 }
 
 /* Compare a wide-string path against an ASCII reference. */
@@ -50,22 +40,22 @@ static int wstreq_a(const WCHAR* w, const char* a)
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[shell_smoke] starting\r\n");
+    SmokeOut("[shell_smoke] starting\r\n");
 
     /* SHGetFolderPathW for CSIDL_WINDOWS. */
     {
         WCHAR path[MAX_PATH] = {0};
         HRESULT r = SHGetFolderPathW(NULL, CSIDL_WINDOWS, NULL, 0, path);
-        Out("[shell_smoke] SHGetFolderPathW(WIN) = ");
+        SmokeOut("[shell_smoke] SHGetFolderPathW(WIN) = ");
         if (SUCCEEDED(r))
         {
-            Out(wstreq_a(path, "X:\\Windows") ? "PASS " : "FAIL ");
+            SmokeExpect(wstreq_a(path, "X:\\Windows"), "PASS ", "FAIL ");
             OutW(path);
-            Out("\r\n");
+            SmokeOut("\r\n");
         }
         else
         {
-            Out("FAIL/STUB\r\n");
+            SmokeFail("FAIL\r\n");
         }
     }
 
@@ -74,16 +64,16 @@ void __cdecl mainCRTStartup(void)
     {
         WCHAR path[MAX_PATH] = {0};
         HRESULT r = SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, path);
-        Out("[shell_smoke] SHGetFolderPathW(APPDATA) = ");
+        SmokeOut("[shell_smoke] SHGetFolderPathW(APPDATA) = ");
         if (SUCCEEDED(r))
         {
-            Out(wstreq_a(path, "X:\\Users\\duetos\\AppData\\Roaming") ? "PASS " : "FAIL ");
+            SmokeExpect(wstreq_a(path, "X:\\Users\\duetos\\AppData\\Roaming"), "PASS ", "FAIL ");
             OutW(path);
-            Out("\r\n");
+            SmokeOut("\r\n");
         }
         else
         {
-            Out("FAIL/STUB\r\n");
+            SmokeFail("FAIL\r\n");
         }
     }
 
@@ -91,16 +81,16 @@ void __cdecl mainCRTStartup(void)
     {
         WCHAR path[MAX_PATH] = {0};
         HRESULT r = SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, path);
-        Out("[shell_smoke] SHGetFolderPathW(LOCAL_APPDATA) = ");
+        SmokeOut("[shell_smoke] SHGetFolderPathW(LOCAL_APPDATA) = ");
         if (SUCCEEDED(r))
         {
-            Out(wstreq_a(path, "X:\\Users\\duetos\\AppData\\Local") ? "PASS " : "FAIL ");
+            SmokeExpect(wstreq_a(path, "X:\\Users\\duetos\\AppData\\Local"), "PASS ", "FAIL ");
             OutW(path);
-            Out("\r\n");
+            SmokeOut("\r\n");
         }
         else
         {
-            Out("FAIL/STUB\r\n");
+            SmokeFail("FAIL\r\n");
         }
     }
 
@@ -108,16 +98,16 @@ void __cdecl mainCRTStartup(void)
     {
         WCHAR path[MAX_PATH] = {0};
         BOOL r = SHGetSpecialFolderPathW(NULL, path, CSIDL_PROGRAM_FILES, FALSE);
-        Out("[shell_smoke] SHGetSpecialFolderPathW(PROGRAM_FILES) = ");
+        SmokeOut("[shell_smoke] SHGetSpecialFolderPathW(PROGRAM_FILES) = ");
         if (r)
         {
-            Out(wstreq_a(path, "X:\\Program Files") ? "PASS " : "FAIL ");
+            SmokeExpect(wstreq_a(path, "X:\\Program Files"), "PASS ", "FAIL ");
             OutW(path);
-            Out("\r\n");
+            SmokeOut("\r\n");
         }
         else
         {
-            Out("FAIL/STUB\r\n");
+            SmokeFail("FAIL\r\n");
         }
     }
 
@@ -125,13 +115,12 @@ void __cdecl mainCRTStartup(void)
     {
         int argc = 0;
         LPWSTR* argv = CommandLineToArgvW(L"prog arg1 arg2", &argc);
-        Out("[shell_smoke] CommandLineToArgvW    = ");
-        Out(argv != NULL && argc == 3 ? "PASS (argc=3)\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[shell_smoke] CommandLineToArgvW    = ");
+        SmokeExpect(argv != NULL && argc == 3, "PASS (argc=3)\r\n", "FAIL\r\n");
         if (argv != NULL)
             LocalFree(argv);
     }
 
-    Out("[shell_smoke] done\r\n");
-    Out("[ring3-shell-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[shell_smoke] done\r\n");
+    SmokeFinish("ring3-shell-smoke");
 }

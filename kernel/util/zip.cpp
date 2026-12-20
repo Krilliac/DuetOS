@@ -1,6 +1,7 @@
 #include "util/zip.h"
 
 #include "arch/x86_64/serial.h"
+#include "util/crc32.h"
 #include "util/deflate.h"
 #include "util/result.h"
 
@@ -12,7 +13,7 @@ namespace
 
 inline u16 LeU16(const u8* p)
 {
-    return u16(p[0]) | (u16(p[1]) << 8);
+    return static_cast<u16>(u16(p[0]) | (u16(p[1]) << 8));
 }
 inline u32 LeU32(const u8* p)
 {
@@ -112,6 +113,8 @@ const char* ZipStatusName(ZipStatus s)
         return "DstTooSmall";
     case ZipStatus::BadIndex:
         return "BadIndex";
+    case ZipStatus::CrcMismatch:
+        return "CrcMismatch";
     }
     return "?";
 }
@@ -233,22 +236,31 @@ ZipStatus ZipExtractEntry(const ZipReader& reader, u32 index, u8* dst, u32 dst_c
     if (data_off + info.compressed_size > reader.file_len)
         return ZipStatus::DataOutOfRange;
     const u8* compressed = reader.file + data_off;
+    u32 produced = 0;
     if (info.method == kMethodStored)
     {
         if (info.compressed_size != info.uncompressed_size)
             return ZipStatus::BadMethod;
         for (u32 i = 0; i < info.uncompressed_size; ++i)
             dst[i] = compressed[i];
-        *out_bytes = info.uncompressed_size;
-        return ZipStatus::Ok;
+        produced = info.uncompressed_size;
     }
-    // method == kMethodDeflate
-    const auto inflated = DeflateInflate(compressed, info.compressed_size, dst, dst_cap);
-    if (!inflated.has_value())
-        return ZipStatus::InflateFailed;
-    const u32 produced = inflated.value();
-    if (produced != info.uncompressed_size)
-        return ZipStatus::InflateFailed;
+    else
+    {
+        // method == kMethodDeflate
+        const auto inflated = DeflateInflate(compressed, info.compressed_size, dst, dst_cap);
+        if (!inflated.has_value())
+            return ZipStatus::InflateFailed;
+        produced = inflated.value();
+        if (produced != info.uncompressed_size)
+            return ZipStatus::InflateFailed;
+    }
+    // APPNOTE 4.4.7: the CRC-32 covers the uncompressed bytes. The
+    // central-directory copy is used because a local header written with
+    // a data descriptor (flag bit 3) carries 0 there. A zero-length entry
+    // has CRC 0, which Crc32 returns for an empty buffer (triage S18).
+    if (Crc32(dst, produced) != info.crc32)
+        return ZipStatus::CrcMismatch;
     *out_bytes = produced;
     return ZipStatus::Ok;
 }
@@ -308,7 +320,7 @@ u32 BuildTestZip(u8* buf, u32 buf_cap)
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
     using ::duetos::core::Result;
-    auto write_local = [&](u32& cursor, const char* name, u16 method, u32 csize, u32 usize,
+    auto write_local = [&](u32& cursor, const char* name, u16 method, u32 crc, u32 csize, u32 usize,
                            const u8* data) -> Result<void>
     {
         const u16 name_len = u16(__builtin_strlen(name));
@@ -320,9 +332,9 @@ u32 BuildTestZip(u8* buf, u32 buf_cap)
         Pu16(p + 4, 20); // version needed
         Pu16(p + 6, 0);  // flags
         Pu16(p + 8, method);
-        Pu16(p + 10, 0); // mod time
-        Pu16(p + 12, 0); // mod date
-        Pu32(p + 14, 0); // crc32 (not checked by reader)
+        Pu16(p + 10, 0);   // mod time
+        Pu16(p + 12, 0);   // mod date
+        Pu32(p + 14, crc); // crc32 of the uncompressed bytes
         Pu32(p + 18, csize);
         Pu32(p + 22, usize);
         Pu16(p + 26, name_len);
@@ -334,7 +346,7 @@ u32 BuildTestZip(u8* buf, u32 buf_cap)
         cursor += need;
         return {};
     };
-    auto write_central = [&](u32& cursor, const char* name, u16 method, u32 csize, u32 usize,
+    auto write_central = [&](u32& cursor, const char* name, u16 method, u32 crc, u32 csize, u32 usize,
                              u32 local_off) -> Result<void>
     {
         const u16 name_len = u16(__builtin_strlen(name));
@@ -347,9 +359,9 @@ u32 BuildTestZip(u8* buf, u32 buf_cap)
         Pu16(p + 6, 20); // version needed
         Pu16(p + 8, 0);  // flags
         Pu16(p + 10, method);
-        Pu16(p + 12, 0); // mod time
-        Pu16(p + 14, 0); // mod date
-        Pu32(p + 16, 0); // crc32
+        Pu16(p + 12, 0);   // mod time
+        Pu16(p + 14, 0);   // mod date
+        Pu32(p + 16, crc); // crc32 (the copy ZipExtractEntry checks)
         Pu32(p + 20, csize);
         Pu32(p + 24, usize);
         Pu16(p + 28, name_len);
@@ -365,17 +377,23 @@ u32 BuildTestZip(u8* buf, u32 buf_cap)
         return {};
     };
 
+    // The CRC-32 covers the uncompressed payload (APPNOTE 4.4.7). Before
+    // triage S18 this writer stored 0 and the reader never checked it.
+    const u32 stored_crc = Crc32(kStoredPayload, kStoredLen);
+    const u32 deflate_crc = Crc32(kDeflatePayload, kDeflateOrigLen);
     u32 cur = 0;
     const u32 lh1_off = cur;
-    if (!write_local(cur, "hi.txt", kMethodStored, kStoredLen, kStoredLen, kStoredPayload).has_value())
+    if (!write_local(cur, "hi.txt", kMethodStored, stored_crc, kStoredLen, kStoredLen, kStoredPayload).has_value())
         return 0;
     const u32 lh2_off = cur;
-    if (!write_local(cur, "data.bin", kMethodDeflate, kDeflateStreamLen, kDeflateOrigLen, kDeflateStream).has_value())
+    if (!write_local(cur, "data.bin", kMethodDeflate, deflate_crc, kDeflateStreamLen, kDeflateOrigLen, kDeflateStream)
+             .has_value())
         return 0;
     const u32 cd_off = cur;
-    if (!write_central(cur, "hi.txt", kMethodStored, kStoredLen, kStoredLen, lh1_off).has_value())
+    if (!write_central(cur, "hi.txt", kMethodStored, stored_crc, kStoredLen, kStoredLen, lh1_off).has_value())
         return 0;
-    if (!write_central(cur, "data.bin", kMethodDeflate, kDeflateStreamLen, kDeflateOrigLen, lh2_off).has_value())
+    if (!write_central(cur, "data.bin", kMethodDeflate, deflate_crc, kDeflateStreamLen, kDeflateOrigLen, lh2_off)
+             .has_value())
         return 0;
     const u32 cd_size = cur - cd_off;
     // EOCD
@@ -465,7 +483,20 @@ void ZipReaderSelfTest()
             return;
         }
     }
-    SerialWrite("[zip-st] PASS (stored + deflate round-trip OK)\n");
+    // A flipped payload byte must be caught by the CRC check (triage S18).
+    // "hi.txt" is the first local record: 30-byte header + 6-byte name.
+    constexpr u32 kStoredDataOff = 30 + 6;
+    buf[kStoredDataOff] ^= 0x01;
+    rc = ZipExtractEntry(r, 0, out, sizeof(out), &produced);
+    buf[kStoredDataOff] ^= 0x01;
+    if (rc != ZipStatus::CrcMismatch || produced != 0)
+    {
+        SerialWrite("[zip-st] FAIL corrupt-entry-accepted status=");
+        SerialWrite(ZipStatusName(rc));
+        SerialWrite("\n");
+        return;
+    }
+    SerialWrite("[zip-st] PASS (stored + deflate round-trip OK, CRC-32 checked)\n");
 }
 
 } // namespace duetos::util

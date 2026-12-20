@@ -48,6 +48,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 
 using namespace duetos;
 
@@ -79,15 +80,21 @@ FakeLock& LockOf(const void* key)
 
 // Interleaving hook: runs once, on the arming thread, right after it
 // releases a spinlock (the RamVol lock: the only spinlock these TUs take).
-thread_local std::function<void()> t_after_spin_release;
+// The thread_local is a plain pointer to a hook owned by the arming test's
+// frame: a host-test thread_local must be trivially destructible (a
+// std::function here registers a thread-exit destructor, the mingw-w64
+// emutls heap-corruption shape; see Design-Decisions).
+thread_local std::function<void()>* t_after_spin_release = nullptr;
+static_assert(std::is_trivially_destructible_v<decltype(t_after_spin_release)>,
+              "host-test thread_local must be trivially destructible (mingw emutls)");
 
 void RunAfterReleaseHook()
 {
-    if (!t_after_spin_release)
+    std::function<void()>* hook = t_after_spin_release;
+    if (hook == nullptr)
         return;
-    std::function<void()> hook = std::move(t_after_spin_release);
     t_after_spin_release = nullptr;
-    hook();
+    (*hook)();
 }
 } // namespace
 
@@ -258,8 +265,11 @@ using duetos::subsystems::linux::internal::FileCtx;
 using duetos::subsystems::linux::internal::FileCtxDestroy;
 
 // Window-2 hook: runs once, inside the next backend write, before it
-// touches the RamVol.
-thread_local std::function<void()> t_before_backend_write;
+// touches the RamVol. Points at a hook owned by the arming test's frame
+// (trivially destructible thread_local, as t_after_spin_release).
+thread_local std::function<void()>* t_before_backend_write = nullptr;
+static_assert(std::is_trivially_destructible_v<decltype(t_before_backend_write)>,
+              "host-test thread_local must be trivially destructible (mingw emutls)");
 
 i64 RamRead(void* ctx, u64 off, void* dst, u64 len, u64)
 {
@@ -278,11 +288,10 @@ i64 RamRead(void* ctx, u64 off, void* dst, u64 len, u64)
 
 i64 RamWrite(void* ctx, u64 off, const void* src, u64 len, u64 file_size)
 {
-    if (t_before_backend_write)
+    if (std::function<void()>* hook = t_before_backend_write; hook != nullptr)
     {
-        std::function<void()> hook = std::move(t_before_backend_write);
         t_before_backend_write = nullptr;
-        hook();
+        (*hook)();
     }
     const auto& c = static_cast<const FileCtx*>(ctx)->snap;
     if (off >= file_size)
@@ -455,7 +464,7 @@ void TestWindow1MapBetweenUnlinkAndNote()
     PageCacheFile* fresh = nullptr;
     u8 fresh_byte = 0;
     bool hook_ran = false;
-    t_after_spin_release = [&]()
+    std::function<void()> after_release_hook = [&]()
     {
         hook_ran = true;
         CreateFilled("/tmp/w1", 0x22);
@@ -463,6 +472,7 @@ void TestWindow1MapBetweenUnlinkAndNote()
         if (fresh != nullptr)
             fresh_byte = MappedByte(fresh, 0);
     };
+    t_after_spin_release = &after_release_hook;
     EXPECT_TRUE(fs::RamVolUnlink("/tmp/w1"));
     t_after_spin_release = nullptr;
     EXPECT_TRUE(hook_ran);
@@ -489,12 +499,13 @@ void TestWindow2WritebackRacesUnlinkRecreate()
         return;
     DirtyPage(f, 0, 0xBB);
     bool hook_ran = false;
-    t_before_backend_write = [&]()
+    std::function<void()> backend_write_hook = [&]()
     {
         hook_ran = true;
         EXPECT_TRUE(fs::RamVolUnlink("/tmp/w2"));
         CreateFilled("/tmp/w2", 0x33);
     };
+    t_before_backend_write = &backend_write_hook;
     // Unlinked while mapped is not an error (msync succeeds, as on Linux).
     EXPECT_EQ(PageCacheWriteback(f), 0);
     t_before_backend_write = nullptr;
@@ -611,7 +622,7 @@ void TestWriteNoteAfterUnlinkRecreate()
         return;
     EXPECT_EQ(MappedByte(a, 0), 0x11u); // A's page is cached
     PageCacheFile* b = nullptr;
-    t_after_spin_release = [&]()
+    std::function<void()> after_release_hook = [&]()
     {
         EXPECT_TRUE(fs::RamVolUnlink("/tmp/wn"));
         CreateFilled("/tmp/wn", 0x22);
@@ -619,6 +630,7 @@ void TestWriteNoteAfterUnlinkRecreate()
         if (b != nullptr)
             EXPECT_EQ(MappedByte(b, 0), 0x22u); // B's page is cached, clean
     };
+    t_after_spin_release = &after_release_hook;
     const u8 x = 0x5A;
     EXPECT_EQ(WriteAndNote("/tmp/wn", 0, &x, 1), 1);
     t_after_spin_release = nullptr;
@@ -647,12 +659,13 @@ void TestTruncateNoteAfterUnlinkRecreate()
     if (a == nullptr)
         return;
     PageCacheFile* b = nullptr;
-    t_after_spin_release = [&]()
+    std::function<void()> after_release_hook = [&]()
     {
         EXPECT_TRUE(fs::RamVolUnlink("/tmp/tn"));
         CreateFilled("/tmp/tn", 0x33);
         b = OpenMapped("/tmp/tn");
     };
+    t_after_spin_release = &after_release_hook;
     EXPECT_TRUE(TruncateAndNote("/tmp/tn", 0));
     t_after_spin_release = nullptr;
     EXPECT_TRUE(b != nullptr && b != a);

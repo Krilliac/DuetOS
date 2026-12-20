@@ -93,10 +93,14 @@ struct JsRegExp;
 enum class JsHostKind : u8
 {
     None = 0,
-    DomNode = 1,      // web/js_dom.cpp NodeBind: element / text / document wrapper
-    DomClassList = 2, // web/js_dom.cpp NodeBind of the owning element: element.classList facade
-    DomEvent = 3,     // web/js_dom.cpp EventState: listener event object
-    PrivBinding = 4,  // web/priv_binding.h priv::PrivBind: duetos / window / fs / proc / net / kernel
+    DomNode = 1,          // web/js_dom.cpp NodeBind: element / text / document wrapper
+    DomClassList = 2,     // web/js_dom.cpp NodeBind of the owning element: element.classList facade
+    DomEvent = 3,         // web/js_dom.cpp EventState: listener event object
+    PrivBinding = 4,      // web/priv_binding.h priv::PrivBind: duetos / window / fs / proc / net / kernel
+    DomStyle = 5,         // web/js_dom.cpp NodeBind of the owning element: element.style facade
+    DomDataset = 6,       // web/js_dom.cpp NodeBind of the owning element: element.dataset facade
+    DomComputedStyle = 7, // web/js_dom.cpp NodeBind of the element: read-only getComputedStyle result
+    Promise = 8,          // web/js/promise.cpp PromiseData: Promise instance
 };
 
 // SEC-002: dense-array index upper bound. ECMAScript indices run 0..2^32-2,

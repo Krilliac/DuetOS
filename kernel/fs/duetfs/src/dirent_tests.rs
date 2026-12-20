@@ -880,9 +880,8 @@ fn crash_recovery_on_dir_cow_growth_leaves_fs_consistent() {
 
         let mut crash = CrashDev::new(inner, jlba, after_commit);
         crash.armed = true;
-        // `link` commits the link_count bump first (crash ordering, see
-        // Fs::link); the crash targets the second txn, the dir CoW grow.
-        crash.commits_to_pass = 1;
+        // `link` commits the dir CoW grow and the link_count bump in ONE txn
+        // (NodeFold, triage B6); the crash targets that txn.
         {
             let mut fs = Fs::open(&mut crash).expect("open crash dev");
             // `dir_add_child` inside `link` must fail with Io during commit.
@@ -895,27 +894,26 @@ fn crash_recovery_on_dir_cow_growth_leaves_fs_consistent() {
         // Verify structural integrity of the directory!
         let mut fs = Fs::open(&mut crash.inner).expect("reopen after crash");
         let dir = fs.read_node(dir_id).expect("read dir after crash");
+        let f = fs.read_node(f_id).expect("read f");
         if !after_commit {
-            // Crash before the dir commit: pre-grow state intact (56
-            // entries, 1 block). The bump committed and its rollback hit the
-            // same failing device, so f is one count high (a leak, never a
-            // dangling name): fsck flags exactly that and repair clears it.
+            // Crash before the commit: pre-grow state intact (56 entries,
+            // 1 block) and the bump never landed either: f keeps exactly its
+            // 57 names' count (the root name plus 56 links), fsck clean.
             assert_eq!(dir.child_count, DIRENT_SLOTS_PER_BLOCK as u32);
             assert_eq!(fs.node_total_blocks(&dir).expect("blocks"), 1);
-            let f = fs.read_node(f_id).expect("read f");
-            assert_eq!(f.link_count, DIRENT_SLOTS_PER_BLOCK as u32 + 2);
-            assert_eq!(fs.fsck(false).expect("fsck pre-commit crash").link_count_mismatch, 1);
-            fs.fsck(true).expect("fsck repair");
-            assert_clean(&fs.fsck(false).expect("fsck after repair"));
+            assert_eq!(f.link_count, DIRENT_SLOTS_PER_BLOCK as u32 + 1);
         } else {
-            // Crash after commit before apply: journal rolled forward dir grow (57 entries, 2 blocks).
+            // Crash after commit before apply: journal rolled forward the dir
+            // grow (57 entries, 2 blocks) and the bump with it (58 names).
             assert_eq!(dir.child_count, (DIRENT_SLOTS_PER_BLOCK + 1) as u32);
             assert_eq!(fs.node_total_blocks(&dir).expect("blocks"), 2);
             assert_eq!(
                 fs.lookup_path(b"/cdir/trigger_grow").expect("rolled forward").node_id,
                 f_id
             );
+            assert_eq!(f.link_count, DIRENT_SLOTS_PER_BLOCK as u32 + 2);
         }
+        assert_clean(&fs.fsck(false).expect("fsck after crash"));
     }
 }
 

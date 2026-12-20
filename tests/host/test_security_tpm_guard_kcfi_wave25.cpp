@@ -9,7 +9,7 @@
 //      refusing key release on PCR 0/4/7/8 or pinned-policy divergence, and
 //      rejecting any pinned-digest length other than 32.
 //   3. Per-Image Exploit Guard depth (`ExploitGuardPolicy`, `ExploitGuardTable`,
-//      `NormalizeImageBasename`, `CfgTargetBitmap`, `ThreadStackBounds`,
+//      `NormalizeImageBasename`, `CfgTargetTable`, `ThreadStackBounds`,
 //      `ShadowStackCheckState`, `GuardCheckImagePolicy`,
 //      `GuardValidateIndirectCallTarget`, `GuardCheckStackPivot`, audit counters).
 //   4. KCFI constant-time type-hash matching (`KcfiConstTimeTypeHashEqual`) and
@@ -640,12 +640,11 @@ void TestPerImageExploitGuardDepth()
     EXPECT_EQ(r_allow.violation_mask, sec::kEgViolationNone);
 
     // CFG target-bitmap validation.
-    auto bitmap = std::make_unique<sec::CfgTargetBitmap>();
+    static const u32 kCfgRvas[] = {0x0100u, 0x0240u};
+    auto bitmap = std::make_unique<sec::CfgTargetTable>();
     constexpr u64 kImgBase = 0x0000000140000000ULL;
-    EXPECT_TRUE(bitmap->Init(kImgBase, 0x8000ULL, 4u)); // 16-byte slots
-    EXPECT_TRUE(bitmap->MarkValidTarget(kImgBase + 0x0100ULL));
-    EXPECT_TRUE(bitmap->MarkValidTarget(kImgBase + 0x0240ULL));
-    EXPECT_FALSE(bitmap->MarkValidTarget(kImgBase + 0x0103ULL)); // unaligned rejected
+    EXPECT_TRUE(bitmap->Init(kImgBase, 0x8000ULL, kCfgRvas, 2u));
+    EXPECT_FALSE(bitmap->IsValidTarget(kImgBase + 0x0103ULL)); // not a listed target
 
     EXPECT_TRUE(
         sec::GuardValidateIndirectCallTarget(*table, "browser.exe", sha_browser, bitmap.get(), kImgBase + 0x0100ULL)

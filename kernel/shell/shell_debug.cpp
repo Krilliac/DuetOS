@@ -1252,9 +1252,28 @@ void CmdTracer(u32 argc, char** argv)
     ConsoleWriteln("TRACER: USAGE: TRACER DUMP | TRACER KIND <NAME> | TRACER RESET");
 }
 
-// `perf dump` — walk PerfSnapshot, resolve each RIP through
-// the embedded symbol table (same shape as `heap leaks`).
-// (D3-followup, 2026-04-28.)
+// `perf dump` - walk PerfSnapshot, resolve each RIP (and the first
+// frame-pointer caller) through the embedded symbol table (same shape as
+// `heap leaks`), with the CPU and pid each sample was taken on.
+// (D3-followup, 2026-04-28; cpu / pid / caller L21b.)
+namespace
+{
+void PerfDumpWriteSymbol(u64 va)
+{
+    duetos::core::SymbolResolution res{};
+    if (duetos::core::ResolveAddress(va, &res) && res.entry != nullptr)
+    {
+        ConsoleWrite(res.entry->name);
+        ConsoleWrite("+0x");
+        WriteU64Hex(res.offset, 0);
+    }
+    else
+    {
+        ConsoleWrite("<unresolved>");
+    }
+}
+} // namespace
+
 void CmdPerfDump()
 {
     const u32 live = duetos::diag::PerfLiveCount();
@@ -1269,29 +1288,43 @@ void CmdPerfDump()
         ConsoleWriteln("(no samples; PMU NMI sampling not yet wired)");
         return;
     }
-    duetos::diag::PerfSample buf[duetos::diag::kPerfRingCapacity];
+    // The full ring is 1024 x 80 B = 80 KiB, more than half a kernel
+    // stack: take the snapshot buffer from the heap.
+    auto* buf = static_cast<duetos::diag::PerfSample*>(
+        duetos::mm::KMalloc(sizeof(duetos::diag::PerfSample) * duetos::diag::kPerfRingCapacity));
+    if (buf == nullptr)
+    {
+        ConsoleWriteln("PERF: OUT OF MEMORY FOR SNAPSHOT");
+        return;
+    }
     const u32 got = duetos::diag::PerfSnapshot(buf, duetos::diag::kPerfRingCapacity);
     for (u32 i = 0; i < got; ++i)
     {
         const auto& s = buf[i];
         ConsoleWrite("  tick=");
         WriteU64Dec(s.tick);
+        ConsoleWrite(" cpu=");
+        WriteU64Dec(s.cpu_id);
+        ConsoleWrite(" pid=");
+        WriteU64Dec(s.pid);
         ConsoleWrite(" rip=");
         WriteU64Hex(s.rip, 16);
         ConsoleWrite("  ");
-        duetos::core::SymbolResolution res{};
-        if (duetos::core::ResolveAddress(s.rip, &res) && res.entry != nullptr)
+        PerfDumpWriteSymbol(s.rip);
+        if (s.caller_count > 0)
         {
-            ConsoleWrite(res.entry->name);
-            ConsoleWrite("+0x");
-            WriteU64Hex(res.offset, 0);
-        }
-        else
-        {
-            ConsoleWrite("<unresolved>");
+            ConsoleWrite(" <- ");
+            PerfDumpWriteSymbol(s.callers[0]);
+            if (s.caller_count > 1)
+            {
+                ConsoleWrite(" (+");
+                WriteU64Dec(s.caller_count - 1);
+                ConsoleWrite(" more)");
+            }
         }
         ConsoleWriteChar('\n');
     }
+    duetos::mm::KFree(buf);
 }
 
 void CmdPerf(u32 argc, char** argv)

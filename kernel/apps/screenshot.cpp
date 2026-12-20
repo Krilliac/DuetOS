@@ -40,7 +40,7 @@ using duetos::drivers::video::app_widgets::Rect;
 
 // ---------------------------------------------------------------
 // Pass D chrome: Screenshot has no windowed surface today —
-// captures fire from Ctrl+Alt+P (BMP) / Ctrl+Alt+T (TGA) bound in
+// captures fire from Ctrl+Alt+P (BMP) / Ctrl+Alt+Shift+P (TGA) bound in
 // boot_tasks.cpp and from the boot self-test. The migration still
 // stands the canonical capture/preview/filename/status chrome up
 // behind the existing capture path so a future windowed "Capture &
@@ -248,55 +248,147 @@ void FormatShotName(char* out, u32 n, char e0, char e1, char e2)
     out[12] = '\0';
 }
 
-// Scan the FAT32 root for SHOTNNNN.{BMP,TGA} entries; return the
-// next unused index (max+1 across both extensions, or 1 if none).
-// Returns 0 when the next index would exceed 9999. Sharing the
-// counter across formats means a sequence of mixed BMP/TGA captures
-// produces strictly-increasing numbers — useful for after-the-fact
-// chronological sorting.
-u32 NextShotIndex(const fs::fat32::Volume* v)
+// Identity of one file incarnation (fat32.h DirEntry slot_pos /
+// slot_gen). A capture appends to and cleans up only the file it
+// created itself, never "whatever now has that name".
+struct ShotFileId
+{
+    u64 slot_pos;
+    u64 slot_gen;
+};
+
+// Outcome of the SHOTNNNN index scan.
+enum class ShotIndexStatus : u8
+{
+    Ok,         // *out_idx is the next unused index (1..9999)
+    Exhausted,  // index 9999 is taken
+    WalkFailed, // the root directory could not be read to its end
+};
+
+// Bound on the wait for the volume lock around the create + identity
+// lookup of a capture file (10 s at 100 Hz, as the trash uses).
+constexpr u64 kShotLockTicks = 1000;
+
+// Parse a directory-entry name of the form SHOTNNNN.BMP / SHOTNNNN.TGA
+// (ASCII case-insensitive, as FAT32 name lookup is) into its index.
+bool ParseShotName(const char* name, u32* out_num)
+{
+    auto upper = [](char c) -> char { return (c >= 'a' && c <= 'z') ? static_cast<char>(c - 'a' + 'A') : c; };
+    constexpr char kPrefix[] = "SHOT";
+    for (u32 i = 0; i < 4; ++i)
+    {
+        if (upper(name[i]) != kPrefix[i])
+            return false;
+    }
+    u32 num = 0;
+    for (u32 d = 4; d < 8; ++d)
+    {
+        const char c = name[d];
+        if (c < '0' || c > '9')
+            return false;
+        num = num * 10 + static_cast<u32>(c - '0');
+    }
+    if (name[8] != '.')
+        return false;
+    const char e0 = upper(name[9]);
+    const char e1 = (e0 != '\0') ? upper(name[10]) : '\0';
+    const char e2 = (e1 != '\0') ? upper(name[11]) : '\0';
+    const bool is_bmp = (e0 == 'B' && e1 == 'M' && e2 == 'P');
+    const bool is_tga = (e0 == 'T' && e1 == 'G' && e2 == 'A');
+    if (!(is_bmp || is_tga) || name[12] != '\0')
+        return false;
+    *out_num = num;
+    return true;
+}
+
+// Scan the WHOLE FAT32 root for SHOTNNNN.{BMP,TGA} entries (windowed
+// walk, not a fixed-size listing) and report the next unused index
+// (max+1 across both extensions, or 1 if none). Sharing the counter
+// across formats means a sequence of mixed BMP/TGA captures produces
+// strictly-increasing numbers -- useful for after-the-fact
+// chronological sorting. A directory that cannot be read to its end
+// is WalkFailed: a partial scan would hand out an index that is
+// already taken.
+ShotIndexStatus NextShotIndex(const fs::fat32::Volume* v, u32* out_idx)
 {
     namespace fat = fs::fat32;
     fat::DirEntry entries[fat::kMaxDirEntries];
-    const u32 n = fat::Fat32ListDirByCluster(v, v->root_cluster, entries, fat::kMaxDirEntries);
     u32 max_idx = 0;
-    for (u32 i = 0; i < n; ++i)
+    u64 slot = 0;
+    bool at_end = false;
+    while (!at_end)
     {
-        const char* name = entries[i].name;
-        if (!(name[0] == 'S' && name[1] == 'H' && name[2] == 'O' && name[3] == 'T'))
-            continue;
-        u32 num = 0;
-        bool digits_ok = true;
-        for (u32 d = 4; d < 8; ++d)
+        u64 next_slot = slot;
+        const i64 n =
+            fat::Fat32ListDirWindow(v, v->root_cluster, slot, entries, fat::kMaxDirEntries, &next_slot, &at_end);
+        if (n < 0)
+            return ShotIndexStatus::WalkFailed;
+        for (i64 i = 0; i < n; ++i)
         {
-            const char c = name[d];
-            if (c < '0' || c > '9')
-            {
-                digits_ok = false;
-                break;
-            }
-            num = num * 10 + static_cast<u32>(c - '0');
+            u32 num = 0;
+            if (ParseShotName(entries[i].name, &num) && num > max_idx)
+                max_idx = num;
         }
-        if (!digits_ok)
-            continue;
-        if (name[8] != '.')
-            continue;
-        const bool is_bmp = (name[9] == 'B' && name[10] == 'M' && name[11] == 'P');
-        const bool is_tga = (name[9] == 'T' && name[10] == 'G' && name[11] == 'A');
-        if (!(is_bmp || is_tga) || name[12] != '\0')
-            continue;
-        if (num > max_idx)
-            max_idx = num;
+        if (!at_end && next_slot <= slot)
+            return ShotIndexStatus::WalkFailed; // no progress: never spin
+        slot = next_slot;
     }
-    const u32 next = max_idx + 1;
-    return (next > 9999) ? 0 : next;
+    if (max_idx >= 9999)
+        return ShotIndexStatus::Exhausted;
+    *out_idx = max_idx + 1;
+    return ShotIndexStatus::Ok;
+}
+
+// Fat32DeleteAtPathIf veto: allow only the incarnation in `ctx`.
+bool ShotAllowIfSame(const fs::fat32::Volume* /*v*/, const fs::fat32::DirEntry& e, void* ctx)
+{
+    const auto* id = static_cast<const ShotFileId*>(ctx);
+    return e.slot_pos == id->slot_pos && e.slot_gen == id->slot_gen;
+}
+
+// Create `path` with the first chunk and record the identity of the
+// file made. Create + lookup run under one bounded hold of the volume
+// lock, so the identity is the file this call created. A failed
+// create (the name is taken, the disk is full, the lock is busy)
+// leaves `*created` false: nothing of ours is on disk and the caller
+// must not delete anything. No diagnostics here: the volume lock is
+// held (fat32.cpp lock rule).
+bool CreateShotFile(const fs::fat32::Volume* v, const char* path, const u8* data, u64 len, bool* created,
+                    ShotFileId* id)
+{
+    namespace fat = fs::fat32;
+    *created = false;
+    if (!fat::Fat32BeginBestEffortForVolume(v, kShotLockTicks))
+        return false;
+    bool ok = false;
+    if (fat::Fat32CreateAtPath(v, path, data, len) == static_cast<i64>(len))
+    {
+        fat::DirEntry made;
+        if (fat::Fat32LookupPath(v, path, &made) && made.slot_pos != 0)
+        {
+            *id = ShotFileId{made.slot_pos, made.slot_gen};
+            *created = true;
+            ok = true;
+        }
+        else
+        {
+            // Still inside the hold that created it, so the name is
+            // ours: remove the file whose identity could not be read.
+            (void)fat::Fat32DeleteAtPath(v, path);
+        }
+    }
+    fat::Fat32EndBestEffortForVolume(v);
+    return ok;
 }
 
 // Stream `width × height` pixels from `src_rows` (one pointer per
 // row) to `path`, prefixed by a caller-provided header (BMP or
-// TGA) of `header_len` bytes already laid down at scratch[0..]. On
-// any I/O failure deletes the partial file. Returns true iff
-// every chunk wrote successfully.
+// TGA) of `header_len` bytes already laid down at scratch[0..].
+// Never replaces an existing file: when `path` is taken the create
+// fails and that file is left alone. Later chunks append to the
+// created incarnation by identity. On an I/O failure only the
+// incarnation this call created is deleted. Frees `scratch`.
+// Returns true iff every chunk wrote successfully.
 bool StreamRows(const fs::fat32::Volume* v, const char* path, u32 width, u32 height, u8* scratch, u64 header_len,
                 const u8* const* src_rows)
 {
@@ -307,6 +399,8 @@ bool StreamRows(const fs::fat32::Volume* v, const char* path, u32 width, u32 hei
     u32 row = 0;
     bool first_chunk = true;
     bool ok = true;
+    bool created = false;
+    ShotFileId id{0, 0};
 
     while (row < height && ok)
     {
@@ -323,25 +417,57 @@ bool StreamRows(const fs::fat32::Volume* v, const char* path, u32 width, u32 hei
         }
         if (first_chunk)
         {
-            ok = (fat::Fat32CreateAtPath(v, path, scratch, used) >= 0);
+            ok = CreateShotFile(v, path, scratch, used, &created, &id);
             first_chunk = false;
         }
         else
         {
-            ok = (fat::Fat32AppendAtPath(v, path, scratch, used) >= 0);
+            ok = (fat::Fat32AppendAtSlot(v, id.slot_pos, id.slot_gen, scratch, used) == static_cast<i64>(used));
         }
         used = 0;
     }
 
     mm::KFree(scratch);
 
-    if (!ok)
+    if (!ok && created)
     {
-        // Best-effort cleanup; if the create itself failed there's
-        // nothing on disk to delete.
-        fat::Fat32DeleteAtPath(v, path);
+        // Best-effort cleanup of the partial file THIS call created.
+        // A failed create left nothing of ours on disk; a file that
+        // already had the name is not ours to delete.
+        (void)fat::Fat32DeleteAtPathIf(v, path, ShotAllowIfSame, &id);
     }
     return ok;
+}
+
+// Read `path` back and compare it byte for byte with what StreamRows
+// was asked to write: `header_len` header bytes, then `height` rows of
+// `width` 32-bpp pixels. A size match alone does not show the pixel
+// bytes reached the disk. False on any mismatch, short read or
+// allocation failure.
+bool ShotFileMatches(const fs::fat32::Volume* v, const char* path, const u8* header, u64 header_len, u32 width,
+                     u32 height, const u8* const* src_rows)
+{
+    namespace fat = fs::fat32;
+    const u64 row_bytes = static_cast<u64>(width) * 4;
+    const u64 total = header_len + row_bytes * height;
+    fat::DirEntry e;
+    if (!fat::Fat32LookupPath(v, path, &e) || e.size_bytes != total)
+        return false;
+    u8* got = static_cast<u8*>(mm::KMalloc(total == 0 ? 1 : total));
+    if (got == nullptr)
+        return false;
+    bool same = (fat::Fat32ReadFile(v, &e, got, total) == static_cast<i64>(total));
+    for (u64 i = 0; same && i < header_len; ++i)
+        same = (got[i] == header[i]);
+    for (u32 y = 0; same && y < height; ++y)
+    {
+        const u8* want = src_rows[y];
+        const u8* have = got + header_len + row_bytes * y;
+        for (u64 b = 0; same && b < row_bytes; ++b)
+            same = (have[b] == want[b]);
+    }
+    mm::KFree(got);
+    return same;
 }
 
 } // namespace
@@ -379,8 +505,19 @@ bool ScreenshotCapture()
     // user wonders if the keystroke registered.
     CursorPushWait();
 
-    const u32 idx = NextShotIndex(v);
-    if (idx == 0)
+    u32 idx = 0;
+    const ShotIndexStatus idx_status = NextShotIndex(v, &idx);
+    if (idx_status == ShotIndexStatus::WalkFailed)
+    {
+        // A partial scan could reuse an index that is taken, so the
+        // capture is refused instead.
+        KLOG_WARN("apps/screenshot", "root directory scan failed; capture refused");
+        CursorPopWait();
+        NotifyShowKind("screenshot: cannot read disk directory", NotifyKind::Error);
+        SetLastStatus("directory read failed");
+        return false;
+    }
+    if (idx_status == ShotIndexStatus::Exhausted)
     {
         // 4-digit screenshot counter overflowed (>9999). Klog
         // captures the saturation; the on-screen notify keeps
@@ -490,8 +627,17 @@ bool ScreenshotCaptureTga()
         return false;
     }
     CursorPushWait();
-    const u32 idx = NextShotIndex(v);
-    if (idx == 0)
+    u32 idx = 0;
+    const ShotIndexStatus idx_status = NextShotIndex(v, &idx);
+    if (idx_status == ShotIndexStatus::WalkFailed)
+    {
+        SerialWrite("[shot] tga: root directory scan failed; capture refused\n");
+        CursorPopWait();
+        NotifyShowKind("screenshot: cannot read disk directory", NotifyKind::Error);
+        SetLastStatus("directory read failed");
+        return false;
+    }
+    if (idx_status == ShotIndexStatus::Exhausted)
     {
         SerialWrite("[shot] tga: filename counter exhausted (>9999)\n");
         CursorPopWait();
@@ -648,26 +794,21 @@ void ScreenshotSelfTest()
 
         u8* test_scratch = static_cast<u8*>(mm::KMalloc(kScratchBytes));
         bool wrote = false;
+        u8 want_header[kBmpHeaderBytes];
+        duetos::util::BmpWriteHeader32(want_header, kW, kH, /*top_down=*/true);
         if (test_scratch != nullptr)
         {
             duetos::util::BmpWriteHeader32(test_scratch, kW, kH, /*top_down=*/true);
             wrote = StreamRows(v, kTestPath, kW, kH, test_scratch, kBmpHeaderBytes, rows);
         }
 
-        // Verify the file landed at the expected size.
-        bool size_ok = false;
-        if (wrote)
-        {
-            fat::DirEntry e;
-            if (fat::Fat32LookupPath(v, kTestPath, &e))
-            {
-                size_ok = (e.size_bytes == kBmpHeaderBytes + kW * kH * 4);
-            }
-        }
+        // Verify the file reads back byte for byte: the size, the
+        // BMP header and all 64 pixel bytes.
+        const bool bytes_ok = wrote && ShotFileMatches(v, kTestPath, want_header, kBmpHeaderBytes, kW, kH, rows);
 
         fat::Fat32DeleteAtPath(v, kTestPath);
 
-        if (!wrote || !size_ok)
+        if (!wrote || !bytes_ok)
             ok = false;
     }
 

@@ -26,7 +26,8 @@ configure for x86_64-debug. Expensive steps are opt-in.
 Options:
   --preset <name>   CMake preset/build dir to use (default: x86_64-debug)
   --build           Build the selected preset after configure
-  --ctest           Run hosted CTest in build/<preset> (implies --build)
+  --ctest           Configure, build and run the hosted unit tests (tests/host,
+                    standalone project) in build/host-tests; independent of --preset
   --smoke           Run QEMU profile smoke via CTest harness (implies --build)
   --analyze         Run static codebase analysis (own + cppcheck + clippy)
   --all             Run build + CTest + QEMU smoke + analyze
@@ -54,7 +55,6 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --ctest)
-            RUN_BUILD=1
             RUN_CTEST=1
             shift
             ;;
@@ -162,7 +162,21 @@ if [[ ${RUN_BUILD} -eq 1 ]]; then
 fi
 
 if [[ ${RUN_CTEST} -eq 1 ]]; then
-    run_step "hosted ctest (${PRESET})" bash -c "cd 'build/${PRESET}' && ctest --output-on-failure"
+    # The hosted unit tests are the standalone tests/host project, the same
+    # configure the CI host-tests job runs. A preset tree registers only the
+    # QEMU smokes, so ctest there would boot the kernel (that is --smoke).
+    # Pin clang-18 when present: an unpinned configure picks GCC, whose green
+    # run is not authoritative for the clang-built kernel.
+    HOST_CC_ARGS=()
+    if command -v clang-18 >/dev/null 2>&1 && command -v clang++-18 >/dev/null 2>&1; then
+        HOST_CC_ARGS=(-DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18)
+    else
+        printf '\n==> clang-18 missing: hosted tests use the default compiler (non-authoritative)\n' >&2
+    fi
+    run_step "hosted tests configure (tests/host)" \
+        cmake -S tests/host -B build/host-tests -G Ninja ${HOST_CC_ARGS[@]+"${HOST_CC_ARGS[@]}"}
+    run_step "hosted tests build" cmake --build build/host-tests --parallel "$(nproc)"
+    run_step "hosted ctest (build/host-tests)" ctest --test-dir build/host-tests --output-on-failure
 fi
 
 if [[ ${RUN_SMOKE} -eq 1 ]]; then

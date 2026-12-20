@@ -198,7 +198,8 @@ bool ValidateGptHeader(const GptHeader& h, u64 sector_count)
         core::LogWithValue(core::LogLevel::Warn, "fs/gpt", "primary my_lba != 1", h.my_lba);
         return false;
     }
-    if (h.first_usable_lba >= sector_count || h.last_usable_lba >= sector_count)
+    if (h.first_usable_lba > h.last_usable_lba || h.first_usable_lba >= sector_count ||
+        h.last_usable_lba >= sector_count)
     {
         core::Log(core::LogLevel::Warn, "fs/gpt", "usable LBA range past end of disk");
         return false;
@@ -405,6 +406,19 @@ bool GptProbe(u32 block_handle, u32* out_index)
         core::Log(core::LogLevel::Warn, "fs/gpt", "partition entry array past end of disk");
         return false;
     }
+    // The usable window comes from the (attacker-controlled) header, so it is
+    // itself checked against the structures it must exclude: the protective
+    // MBR + primary header (first_usable above my_lba), the primary entry
+    // array (partition_entry_lba >= 2, first_usable past its end) and the
+    // backup entry array + alternate header at the disk tail (triage-B S18).
+    // Overflow-safe: array_sectors <= sector_count - partition_entry_lba here.
+    if (hdr.partition_entry_lba < 2 || hdr.first_usable_lba <= hdr.my_lba ||
+        hdr.first_usable_lba < hdr.partition_entry_lba + array_sectors || sector_count < array_sectors + 1 ||
+        hdr.last_usable_lba >= sector_count - 1 - array_sectors)
+    {
+        core::Log(core::LogLevel::Warn, "fs/gpt", "usable LBA window overlaps GPT metadata");
+        return false;
+    }
     if (!ReadSectors(block_handle, sector_size, hdr.partition_entry_lba, static_cast<u32>(array_sectors), entries))
     {
         core::Log(core::LogLevel::Warn, "fs/gpt", "partition entry array read failed");
@@ -428,6 +442,44 @@ bool GptProbe(u32 block_handle, u32* out_index)
     disk.sector_size = sector_size;
     CopyBytes(disk.disk_guid, hdr.disk_guid, kGuidBytes);
 
+    // Entry-level trust checks (triage-B S18). An entry must lie inside the
+    // header's usable-LBA window (so it can never cover LBA 0/1, the entry
+    // array or the backup header) and must not overlap any other in-use
+    // entry. Both sides of an overlap are dropped: a conflicting table gives
+    // no reason to trust either claim. Computed over all 128 entries before
+    // any partition view is registered.
+    static bool entry_bad[kGptEntryCountStd];
+    for (u32 i = 0; i < kGptEntryCountStd; ++i)
+        entry_bad[i] = false;
+    for (u32 i = 0; i < kGptEntryCountStd; ++i)
+    {
+        const auto* e = reinterpret_cast<const GptEntry*>(entries + i * kGptEntrySizeStd);
+        if (IsZeroGuid(e->type_guid))
+            continue;
+        if (e->first_lba > e->last_lba || e->last_lba >= sector_count)
+            continue; // reported by the range check below
+        if (e->first_lba < hdr.first_usable_lba || e->last_lba > hdr.last_usable_lba)
+        {
+            core::LogWithValue(core::LogLevel::Warn, "fs/gpt", "partition entry outside usable range; idx", i);
+            entry_bad[i] = true;
+        }
+        for (u32 j = i + 1; j < kGptEntryCountStd; ++j)
+        {
+            const auto* o = reinterpret_cast<const GptEntry*>(entries + j * kGptEntrySizeStd);
+            if (IsZeroGuid(o->type_guid) || o->first_lba > o->last_lba || o->last_lba >= sector_count)
+                continue;
+            if (e->first_lba <= o->last_lba && o->first_lba <= e->last_lba)
+            {
+                // Log once per entry i (not per pair): hostile media with
+                // 128 mutually overlapping entries must not flood the UART.
+                if (!entry_bad[i])
+                    core::LogWithValue(core::LogLevel::Warn, "fs/gpt", "partition entries overlap; idx", i);
+                entry_bad[i] = true;
+                entry_bad[j] = true;
+            }
+        }
+    }
+
     u32 found = 0;
     for (u32 i = 0; i < kGptEntryCountStd && found < kMaxPartitionsPerDisk; ++i)
     {
@@ -439,6 +491,8 @@ bool GptProbe(u32 block_handle, u32* out_index)
             core::LogWithValue(core::LogLevel::Warn, "fs/gpt", "partition entry out of range; idx", i);
             continue;
         }
+        if (entry_bad[i])
+            continue; // outside the usable window or overlapping (logged above)
         Partition& p = disk.partitions[found];
         p.first_lba = e->first_lba;
         p.last_lba = e->last_lba;
@@ -488,6 +542,9 @@ bool GptProbe(u32 block_handle, u32* out_index)
 
         const u32 ph = drivers::storage::PartitionBlockDeviceCreate(out, block_handle, disk.partitions[i].first_lba,
                                                                     disk.partitions[i].last_lba);
+        disk.partition_block_handles[i] = ph;
+        disk.partition_block_generations[i] =
+            (ph == drivers::storage::kBlockHandleInvalid) ? 0u : drivers::storage::BlockDeviceGeneration(ph);
         if (ph == drivers::storage::kBlockHandleInvalid)
         {
             core::LogWithValue(core::LogLevel::Error, "fs/gpt", "partition-block register failed idx", i);
@@ -541,6 +598,25 @@ const Disk* GptDisk(u32 index)
     return &g_disks[index];
 }
 
+bool GptPartitionBlockHandle(u32 disk_index, u32 part_index, u32* out_handle)
+{
+    if (out_handle == nullptr)
+        return false;
+    const Disk* d = GptDisk(disk_index);
+    if (d == nullptr || part_index >= d->partition_count)
+        return false;
+    const u32 h = d->partition_block_handles[part_index];
+    const u32 gen = d->partition_block_generations[part_index];
+    if (h == drivers::storage::kBlockHandleInvalid || gen == 0u)
+        return false;
+    // Unregister bumps the slot generation, so equality also means the view
+    // was never detached and its slot never handed to another device.
+    if (!drivers::storage::BlockDeviceIsAlive(h) || drivers::storage::BlockDeviceGeneration(h) != gen)
+        return false;
+    *out_handle = h;
+    return true;
+}
+
 bool GptFindCrashDumpRegion(u32 block_handle, u64* first_lba_out, u64* sector_count_out)
 {
     if (first_lba_out == nullptr || sector_count_out == nullptr)
@@ -551,8 +627,9 @@ bool GptFindCrashDumpRegion(u32 block_handle, u64* first_lba_out, u64* sector_co
     // re-attached disk is re-probed, so the newest record of the handle is
     // its current table. (No generation check here: this runs on the panic
     // path, which must not take the block-registry lock.)
-    for (u32 di = g_disk_count; di-- > 0;)
+    for (u32 remaining = g_disk_count; remaining > 0; --remaining)
     {
+        const u32 di = remaining - 1;
         const Disk& d = g_disks[di];
         if (d.block_handle != block_handle)
         {

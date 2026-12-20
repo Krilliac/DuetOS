@@ -15,12 +15,9 @@
 #   cmake --build build/duet-pkg --parallel $(nproc)
 #   ctest --test-dir build/duet-pkg --output-on-failure
 #
-# A future slice may add `option(DUETOS_BUILD_TOOLS ...)` to the
-# root project that drives this directory via ExternalProject, so
-# `cmake --build build/x86_64-debug --target duet-pkg` builds both
-# the kernel and the package manager in one go. Not needed yet —
-# the standalone path matches what every existing contributor
-# does for host-side tooling.
+# The root project drives this directory via ExternalProject when
+# configured with -DDUETOS_BUILD_TOOLS=ON (root CMakeLists.txt). CI
+# builds it standalone in build.yml's pkg-host-tests job.
 
 cmake_minimum_required(VERSION 3.25)
 project(duet-pkg
@@ -53,8 +50,8 @@ endif()
 # Dependencies — pulled via FetchContent so a contributor on a
 # bare clone gets everything they need from `cmake -S`.
 #
-# Phase 1 needs only toml++. libcurl + libsodium come in Phases
-# 2 + 3.
+# toml++ comes from FetchContent; libsodium and libcurl are system
+# packages found via pkg-config below.
 # ----------------------------------------------------------------------------
 include(FetchContent)
 
@@ -62,7 +59,9 @@ include(FetchContent)
 # build is reproducible. Exceptions are disabled at compile time
 # (`TOML_EXCEPTIONS=0`) so parse failures return a
 # `toml::parse_result` we can check rather than throwing.
+# SYSTEM (CMake >= 3.25) keeps toml++'s own warnings out of -Werror.
 FetchContent_Declare(tomlplusplus
+    SYSTEM
     GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git
     GIT_TAG        v3.4.0
     GIT_SHALLOW    TRUE)

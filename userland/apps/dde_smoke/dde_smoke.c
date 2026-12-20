@@ -9,7 +9,7 @@
  * Skipped: the real conversation flow (DdeConnect, DdePost) needs
  * a server. This just exercises the init / string-handle plumbing.
  */
-#include <windows.h>
+#include "smoke_common.h"
 #include <ddeml.h>
 
 static HDDEDATA CALLBACK dde_cb(UINT type, UINT fmt, HCONV conv, HSZ s1, HSZ s2, HDDEDATA data, ULONG_PTR data1,
@@ -26,44 +26,33 @@ static HDDEDATA CALLBACK dde_cb(UINT type, UINT fmt, HCONV conv, HSZ s1, HSZ s2,
     return NULL;
 }
 
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
-
 void __cdecl mainCRTStartup(void)
 {
-    Out("[dde_smoke] starting\r\n");
+    SmokeOut("[dde_smoke] starting\r\n");
 
     DWORD inst = 0;
     UINT r = DdeInitializeA(&inst, dde_cb, APPCMD_CLIENTONLY, 0);
-    Out("[dde_smoke] DdeInitializeA       = ");
-    Out(r == DMLERR_NO_ERROR ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[dde_smoke] DdeInitializeA       = ");
+    SmokeExpect(r == DMLERR_NO_ERROR, "PASS\r\n", "FAIL\r\n");
 
     if (r == DMLERR_NO_ERROR)
     {
         HSZ name = DdeCreateStringHandleA(inst, "DuetOSDdeTest", CP_WINANSI);
-        Out("[dde_smoke] DdeCreateStringHandleA = ");
-        Out(name != NULL ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[dde_smoke] DdeCreateStringHandleA = ");
+        SmokeExpect(name != NULL, "PASS\r\n", "FAIL\r\n");
 
         if (name != NULL)
         {
             BOOL f = DdeFreeStringHandle(inst, name);
-            Out("[dde_smoke] DdeFreeStringHandle  = ");
-            Out(f ? "PASS\r\n" : "FAIL/STUB\r\n");
+            SmokeOut("[dde_smoke] DdeFreeStringHandle  = ");
+            SmokeExpect(f, "PASS\r\n", "FAIL\r\n");
         }
 
         BOOL u = DdeUninitialize(inst);
-        Out("[dde_smoke] DdeUninitialize      = ");
-        Out(u ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[dde_smoke] DdeUninitialize      = ");
+        SmokeExpect(u, "PASS\r\n", "FAIL\r\n");
     }
 
-    Out("[dde_smoke] done\r\n");
-    Out("[ring3-dde-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[dde_smoke] done\r\n");
+    SmokeFinish("ring3-dde-smoke");
 }

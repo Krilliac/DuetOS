@@ -1,5 +1,6 @@
 #pragma once
 
+#include "arch/x86_64/traps.h"
 #include "util/types.h"
 
 /*
@@ -58,11 +59,13 @@ void NmiWatchdogInit();
 /// was a watchdog-PMI and has been consumed (caller should iretq);
 /// false if it came from somewhere else (the dispatcher should
 /// fall through to its existing NMI handling, e.g., panic halt).
-/// `interrupted_rip` is the RIP at the moment of NMI delivery —
-/// passed through to the PMU sample profiler (`diag::PerfRecord`)
-/// so each watchdog-PMI also captures one sample. (D3-followup,
-/// 2026-04-28.)
-bool NmiWatchdogHandleNmi(u64 interrupted_rip);
+/// `frame` is the NMI's trap frame (the interrupted RIP, CS, RSP and
+/// RBP). Each watchdog-PMI records one PMU sample from it
+/// (`diag::PerfRecord`): the RIP, this CPU's id, the interrupted
+/// task's pid and, for a ring-0 sample on the task's kernel stack, a
+/// bounded frame-pointer caller chain. (D3-followup 2026-04-28; cpu /
+/// pid / callers L21b.)
+bool NmiWatchdogHandleNmi(const TrapFrame& frame);
 
 /// Pet the watchdog. Cheap (single increment). Called from the
 /// timer IRQ handler on every tick.

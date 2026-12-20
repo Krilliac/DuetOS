@@ -52,9 +52,11 @@ accessors offset from `start_bus` within that window. Before this a
 host bridge whose range started at bus 0x40 read bus 0's config space
 for bus 0x40.
 
-`PciRescanSelfTest` runs right after the boot enumeration: two
-Teardown/Enumerate cycles must keep the same window bases, grow the
-arena by less than 16 MiB, and find the same devices
+`PciRescanSelfTest` runs right after the boot enumeration: a
+Teardown/Enumerate pair, a `PciRescan` and a `PciTryRescan` must keep
+the same window bases, grow the arena by less than 16 MiB, and find
+the same devices; the uncontended `PciTryRescan` must own the cycle,
+and `PciDeviceSnapshot(0)` must match `PciDevice(0)`
 (`[pci-rescan-selftest] PASS|FAIL`).
 
 The Device Manager self-test drives a synthetic RSCN click during
@@ -66,10 +68,37 @@ on a self-test boot.
 
 ### Rescan
 
-Device Manager's RSCN button runs `PciTeardown` + `PciEnumerate` and
-rebuilds its tree. It requires an administrator on the local console
+Device Manager's RSCN button runs `PciTryRescan` and rebuilds its
+tree. It requires an administrator on the local console
 (`AuthLocalConsoleIsAdmin`), like Eject: the re-walk rebuilds the
 shared device table.
+
+### Rescan serialisation
+
+Every device-table writer (`PciEnumerate` incl. the ECAM mapping pass
+and the `EnumerationBars` cache, `PciTeardown`, `PciRescan`,
+`PciTryRescan`) holds the PCI cycle mutex (`PciCycleGuard`, a
+`sync::AdaptiveMutex`), so a Device Manager Rescan and a "pci"
+fault-domain restart never interleave. The mutex is not recursive:
+nothing inside a cycle may call a public PCI writer.
+
+- `PciRescan` holds one cycle across teardown and enumerate. It is the
+  "pci" fault-domain init hook, and that domain's teardown hook is a
+  no-op, so one restart is one atomic cycle and `module stop pci`
+  leaves the table populated (downstream drivers never released it).
+- `PciTryRescan` never sleeps: when a fault-domain restart owns the
+  cycle it returns false and RSCN shows `RESCAN: BUSY, RETRY`. RSCN
+  runs from UI input dispatch, which must not block.
+- A contended blocking acquire with IRQs off panics
+  (`PCI cycle contended with IRQs off`) instead of deadlocking.
+- The device count is published with a release store after each
+  record is written, and zeroed first on teardown.
+- Readers take no lock. `PciDeviceSnapshot(i, &out)` copies a record
+  through a seqcount (`kernel/drivers/pci/pci_cycle.h`; odd while a
+  cycle runs) and returns false when a cycle stays in flight for its
+  64-try budget, so callers fail closed. `PciDevice(i)` returns an
+  absent record (vendor `0xFFFF`, class 0, matches no driver) for an
+  index a rescan dropped; only an index past `kMaxDevices` panics.
 
 BAR sizing disables memory/I/O decode for the probe window, and the
 config lock does not stop a live driver's MMIO on another CPU (reads
@@ -109,12 +138,11 @@ example `NvmeInit` matches class `01/08/02`.
   segment; devices there are invisible until `DeviceAddress` grows a
   segment and the IOMMU units are keyed by segment.
 - **Rescan is not hot-plug.** A rescan re-walks the bus, but drivers
-  do not re-probe on their own, and the device table is not locked
-  against readers while a Teardown/Enumerate cycle runs. Two
-  concurrent cycles are not supported either (a Device Manager Rescan
-  racing the "pci" fault-domain restart): the device table, the
-  `EnumerationBars` cache and the ECAM mapping pass are unlocked
-  writers.
+  do not re-probe on their own. A driver that holds a `PciDevice()`
+  reference across a rescan sees the record rewritten in place (the
+  table is static, never freed); new readers use `PciDeviceSnapshot`.
+  A generation counter that validates old references is deferred
+  until hot-plug removes a device under a bound driver.
 - **The boot log prints the device table only when it changes.** A
   re-walk that finds the same device count through the same ECAM
   windows logs only its `enumerated devices` count; the `  pci ...`
@@ -129,6 +157,12 @@ example `NvmeInit` matches class `01/08/02`.
   vector is allocated. Remappable-format MSI through the IOMMU
   interrupt-remapping table (`IommuAllocIntrRemapEntry`) is not wired
   yet (GAP in `pci.cpp`); a failed route returns its vector to the pool.
+  `PciMsixRouteSimple` maps the MSI-X table through `mm::MapMmioShared`,
+  so repeated binds of a device (one per virtio queue / config vector,
+  every driver restart or rescan) reuse one arena window. The post-bind
+  boot self-test `[pci-msix-map-selftest]` re-maps the table of every
+  function a driver MSI-X-enabled and fails if that costs any arena;
+  it never maps an unclaimed function.
 
 GPU discovery uses class `0x03` (display controller). The probe
 records BAR0 (framebuffer), BAR2 (config / I/O), and the capability

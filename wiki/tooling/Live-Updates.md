@@ -50,7 +50,7 @@ Every changed path is sorted into one of four buckets:
 |---|---|---|
 | `DOCS` | `wiki/`, `docs/`, top-level `*.md`, `LICENSE` | None — re-open the wiki page if needed |
 | `HOST-TOOLS` | `tools/dev/`, `tools/qemu/`, `tools/check-wiki-*.sh`, `tools/pkg/`, `tools/test/` | None — re-run the script if relevant |
-| `HOST-TESTS` | `tests/host/`, `tests/fuzz/` | None — re-run `ctest --output-on-failure` |
+| `HOST-TESTS` | `tests/host/`, `tests/fuzz/` | None — re-run `ctest --test-dir build/host-tests --output-on-failure` |
 | `KERNEL-IMAGE` | `kernel/`, `boot/`, `drivers/`, `subsystems/`, `userland/`, `CMakeLists.txt`, `CMakePresets.json`, `cmake/`, `Cargo.*`, `rust-toolchain.toml`, `tools/build/embed-blob.py`, `tools/build/gen-firmware-ramfs.py`, `tools/build/build-*.sh`, `tools/firmware/` | **Rebuild + reboot QEMU.** |
 
 Classification is conservative: any path not explicitly recognised as
@@ -173,6 +173,16 @@ via `SchedKillProcessByPid` first, so two generations of the same
 image never run in parallel. (`SchedKillByTid` takes a task TID,
 which is a different number space from process PIDs, and must not be
 used here.)
+
+A reload is all-or-nothing for the slot table. The old process is
+retired only after the new image has resolved and passed
+`ElfValidate` / `PeValidate`, so a bad image leaves the running
+generation alone. A name that has no slot yet is bound to one only
+after its spawn returns a pid; a failed reload (missing path, invalid
+or unrecognised image, spawn failure) never consumes a slot. An
+existing slot whose respawn fails after the retire keeps its name with
+`last_pid=0`. The table has no lock: two shells reloading at once can
+race on it (GAP in `SubcmdReload`).
 
 Image format is picked by header magic: `7F 45 4C 46 02` routes to
 ELF64, `4D 5A` routes to PE/COFF. Anything else is rejected.

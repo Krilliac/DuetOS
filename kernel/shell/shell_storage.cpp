@@ -637,18 +637,27 @@ void CmdInstall(u32 argc, char** argv)
 // On QEMU the dump bytes egress via debugcon (port 0xE9) on every
 // emit; on real hardware those writes go nowhere, so an
 // in-system command that confirms a dump WAS emitted (and how
-// big it was) is the only surface that survives. Prints
-// "no dump this boot" when AccessLastMinidump returns false.
+// big it was) is the only surface that survives. The header is
+// copied out under the dump writers' claim (ReadLastMinidump), so
+// a crash dump being built on another CPU reads as "busy", never
+// as half-rebuilt bytes.
 void CmdLastdump()
 {
     namespace md = duetos::diag::minidump;
-    const duetos::u8* bytes = nullptr;
+    duetos::u8 header[8] = {};
     duetos::u64 len = 0;
-    if (!md::AccessLastMinidump(&bytes, &len) || bytes == nullptr || len == 0)
+    const md::LastMinidumpRead r = md::ReadLastMinidump(header, sizeof(header), &len);
+    if (r == md::LastMinidumpRead::Busy)
+    {
+        ConsoleWriteln("lastdump: a minidump is being written right now; try again");
+        return;
+    }
+    if (r != md::LastMinidumpRead::Ok || len == 0)
     {
         ConsoleWriteln("lastdump: no minidump emitted this boot");
         return;
     }
+    const duetos::u8* bytes = header;
     ConsoleWrite("lastdump: ");
     WriteHexCol(len, 0);
     ConsoleWriteln(" bytes resident in the kernel buffer");

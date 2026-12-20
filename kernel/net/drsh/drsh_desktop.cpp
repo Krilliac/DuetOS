@@ -1,5 +1,6 @@
 #include "net/drsh/drsh_internal.h"
 #include "net/drsh/drsh_desktop_wire.h"
+#include "util/compiler.h"
 
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/framebuffer.h"
@@ -254,8 +255,9 @@ class BlockHashTable
 };
 
 // FNV-1a over the raw source bytes that feed the output block.
-u64 HashBlock(const u8* fb_base, u32 fb_pitch, const SourceFormat& fmt, u32 source_width, u32 source_height,
-              u32 output_width, u32 output_height, u32 bx, u32 by, u32 bw, u32 bh)
+DUETOS_NO_SANITIZE_WRAP u64 HashBlock(const u8* fb_base, u32 fb_pitch, const SourceFormat& fmt, u32 source_width,
+                                      u32 source_height, u32 output_width, u32 output_height, u32 bx, u32 by, u32 bw,
+                                      u32 bh)
 {
     u64 h = desktop_wire::kFnvOffset;
     for (u32 row = 0; row < bh; ++row)
@@ -301,36 +303,19 @@ void HandleInputKey(const u8* p, u32 plen)
     desktop_wire::KeyInput input{};
     if (!desktop_wire::DecodeKeyInput(p, plen, &input))
         return;
-    duetos::drivers::input::KeyEvent ev{};
-    ev.code = input.code;
-    ev.modifiers = input.modifiers;
-    ev.is_release = !input.pressed;
+    // MakeRemoteKeyEvent tags the event Remote, so the kbd reader dispatches it on the Remote
+    // line. The explicit tag below restates it for the owner-authority prompts (reseal,
+    // floor-reset), which refuse a password typed with remote keys, so a drsh client cannot
+    // supply physical presence.
+    duetos::drivers::input::KeyEvent ev = desktop_wire::MakeRemoteKeyEvent(input);
+    ev.source = duetos::drivers::input::kKeySourceRemote;
     duetos::drivers::input::KeyboardInjectEvent(ev);
 }
 
-// Mouse injection requires a PS/2-style 3-byte packet shape. The
-// PS/2 driver's MouseInjectPacket lives in drivers/input/ps2mouse.h;
-// we forward-declare and bridge to keep this TU's includes minimal.
-} // namespace
-
-} // namespace duetos::net::drsh::internal
-
-namespace duetos::drivers::input
-{
-struct MousePacket
-{
-    u8 buttons;
-    i8 dx;
-    i8 dy;
-};
-void MouseInjectPacket(const MousePacket& p);
-} // namespace duetos::drivers::input
-
-namespace duetos::net::drsh::internal
-{
-
-namespace
-{
+// Mouse injection goes through the PS/2 driver's MouseInjectPacket
+// (drivers/input/ps2mouse.h, included through drsh_desktop_wire.h): the one
+// MousePacket definition, so the provenance field cannot be dropped by a
+// private redeclaration.
 
 void HandleInputMouse(const u8* p, u32 plen)
 {
@@ -343,10 +328,8 @@ void HandleInputMouse(const u8* p, u32 plen)
     // shape. Repeating the same button mask does not create extra edges.
     do
     {
-        duetos::drivers::input::MousePacket pk{};
-        pk.buttons = buttons;
-        pk.dx = desktop_wire::MouseDeltaStep(remaining_x);
-        pk.dy = desktop_wire::MouseDeltaStep(remaining_y);
+        const duetos::drivers::input::MousePacket pk = desktop_wire::MakeRemoteMousePacket(
+            buttons, desktop_wire::MouseDeltaStep(remaining_x), desktop_wire::MouseDeltaStep(remaining_y));
         duetos::drivers::input::MouseInjectPacket(pk);
         remaining_x -= pk.dx;
         remaining_y -= pk.dy;
@@ -355,72 +338,42 @@ void HandleInputMouse(const u8* p, u32 plen)
 
 } // namespace
 
-// Pure, host-testable ResizeAck wire parser & viewport negotiation helper.
-// Payload shape: subtype(1) == kResizeAck | width_be(2) | height_be(2).
-// (0, 0) resets to native framebuffer dimensions; non-zero dimensions must
-// lie within [1..kMaxResizeWidth] x [1..kMaxResizeHeight] and are clamped to
-// the native framebuffer so the server never upscales or allocates unbounded
-// frame geometry. Returns false without mutating outputs on any invalid input.
+// ResizeAck wire parser & viewport negotiation. The pure logic lives in
+// desktop_wire::NegotiateResizeAck (drsh_desktop_wire.h) so the host tests and
+// tests/fuzz/fuzz_drsh_wire.cpp drive exactly the code the server runs; this
+// wrapper binds it to the server's kMaxResize* bounds.
 bool NegotiateDesktopResizeAck(const u8* payload, u32 plen, u32 source_width, u32 source_height, u32* cur_width,
                                u32* cur_height, bool* geometry_changed);
 
 bool NegotiateDesktopResizeAck(const u8* payload, u32 plen, u32 source_width, u32 source_height, u32* cur_width,
                                u32* cur_height, bool* geometry_changed)
 {
-    if (payload == nullptr || cur_width == nullptr || cur_height == nullptr || plen != kResizeAckBytes ||
-        payload[0] != kSubResizeAck)
-    {
-        return false;
-    }
-    if (!desktop_wire::FitsWireDimensions(source_width, source_height))
-    {
-        return false;
-    }
-
-    const u16 req_w = ReadU16Be(&payload[1]);
-    const u16 req_h = ReadU16Be(&payload[3]);
-
-    u32 next_w = 0;
-    u32 next_h = 0;
-    if (req_w == 0 && req_h == 0)
-    {
-        next_w = source_width;
-        next_h = source_height;
-    }
-    else if (req_w == 0 || req_h == 0)
-    {
-        return false; // half-zero dimensions are invalid
-    }
-    else
-    {
-        if (req_w > kMaxResizeWidth || req_h > kMaxResizeHeight ||
-            (static_cast<u64>(req_w) * static_cast<u64>(req_h)) > kMaxResizePixels)
-        {
-            return false;
-        }
-        next_w = (req_w < source_width) ? static_cast<u32>(req_w) : source_width;
-        next_h = (req_h < source_height) ? static_cast<u32>(req_h) : source_height;
-    }
-
-    if (!desktop_wire::FitsWireDimensions(next_w, next_h) ||
-        (static_cast<u64>(next_w) * static_cast<u64>(next_h)) > kMaxResizePixels)
-    {
-        return false;
-    }
-
-    const bool changed = (next_w != *cur_width || next_h != *cur_height);
-    *cur_width = next_w;
-    *cur_height = next_h;
-    if (geometry_changed != nullptr)
-    {
-        *geometry_changed = changed;
-    }
-    return true;
+    static_assert(kSubResizeAck == desktop_wire::kResizeAck, "DRSH ResizeAck subtype drifted from the wire header");
+    static_assert(kResizeAckBytes == desktop_wire::kResizeAckPayloadBytes,
+                  "DRSH ResizeAck payload size drifted from the wire header");
+    constexpr desktop_wire::ResizeLimits kLimits{kMaxResizeWidth, kMaxResizeHeight, kMaxResizePixels};
+    return desktop_wire::NegotiateResizeAck(payload, plen, source_width, source_height, kLimits, cur_width, cur_height,
+                                            geometry_changed);
 }
+
+namespace
+{
+// Open desktop channels (0 or 1 today: the shell and desktop channels are mutually exclusive).
+constinit u32 g_desktop_channels_open = 0;
+
+struct DesktopOpenGuard
+{
+    DesktopOpenGuard() { __atomic_add_fetch(&g_desktop_channels_open, 1u, __ATOMIC_ACQ_REL); }
+    ~DesktopOpenGuard() { __atomic_sub_fetch(&g_desktop_channels_open, 1u, __ATOMIC_ACQ_REL); }
+    DesktopOpenGuard(const DesktopOpenGuard&) = delete;
+    DesktopOpenGuard& operator=(const DesktopOpenGuard&) = delete;
+};
+} // namespace
 
 bool DesktopChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, u16 requested_width, u16 requested_height,
                            volatile bool* stop_requested, u8 open_flags)
 {
+    const DesktopOpenGuard open_guard;
     const auto fb = duetos::drivers::video::FramebufferGet();
     const auto color_layout = duetos::drivers::video::FramebufferGetColorLayout();
     const bool format_ok = duetos::drivers::video::FramebufferAvailable() && (fb.bpp == 32 || fb.bpp == 24) &&
@@ -603,3 +556,11 @@ bool DesktopChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, u16 
 }
 
 } // namespace duetos::net::drsh::internal
+
+namespace duetos::net::drsh
+{
+bool DrshDesktopChannelOpen()
+{
+    return __atomic_load_n(&internal::g_desktop_channels_open, __ATOMIC_ACQUIRE) != 0;
+}
+} // namespace duetos::net::drsh

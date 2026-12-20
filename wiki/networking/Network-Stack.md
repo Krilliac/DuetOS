@@ -5,7 +5,8 @@
 > **Execution context:** Kernel — IRQ for RX/TX completions, softirq for stack
 >
 > **Maturity:** v1 TCP (multi-connection, sliding-window, retransmit)
-> + v0 of every other protocol; async winsock surface deferred
+> + v0 of every other protocol; Winsock async (`WSAEventSelect`,
+> `WSAAsyncSelect`, IOCP socket completion) landed — see Known Limits
 
 ## Overview
 
@@ -165,14 +166,19 @@ their `Set-Cookie` is not applied. 101 is final and is never reused.
 target is path plus query, and the fragment never goes on the wire (shell
 `wget`'s `ParseUrl` in `kernel/shell/shell_wget.cpp` follows the same rule).
 Redirects follow absolute and relative `Location` values; relative references
-resolve against the base path, not its query. The caller's `If-None-Match`
+resolve against the base path, not its query. Response and trailer field names must be RFC 9110 tokens (RFC 9112 5.1): whitespace before the colon, or any other non-token byte, fails the response closed. The caller's `If-None-Match`
 goes to the first hop only. Cookies are rebuilt for every same-origin hop
 through `HttpRequestSpec::cookie_provider`, so a login 302 that sets the
 session cookie is carried to the landing page. The browser's
 `BuildHopCookies` also re-keys `Set-Cookie` to the hop's path, and sends
-nothing once the auth session has changed during the chain (E-S7). GAP: a
-cross-origin hop sends none of its own cookies and stores none of its
-`Set-Cookie`. `http_pool.{h,cpp}` (keep-alive pool plus RFC 9111 cache) is
+nothing once the auth session has changed during the chain (E-S7). A
+cross-origin hop (host, port or scheme differs) always drops the caller's
+static `cookie_header` and `authorization`; the provider and `on_set_cookie`
+follow it only when the caller sets `cross_origin_cookies` (the browser does):
+the provider re-keys to the new origin, so that origin gets only its own jar
+entries and its `Set-Cookie` lands under it. The browser taints SameSite
+stickily once the chain crosses a site (schemeful: an http to https upgrade
+counts as a site change), so Strict cookies are withheld on later hops. `http_pool.{h,cpp}` (keep-alive pool plus RFC 9111 cache) is
 wired into `kernel/apps/browser.cpp::FetchUrl` via `HttpCachedPooledRequest`
 (W4-3 / US13). It replays only GET on a stale pooled connection, caches only
 `GET` responses without `Set-Cookie` (recorded in `HttpResult::has_set_cookie`
@@ -346,7 +352,9 @@ See [Shell Commands](../reference/Shell-Commands.md) for the full list.
   reads back `superseded = true` so its caller stops waiting at once.
   Every caller, including the browser's `ResolveHost` (which re-issues a
   superseded query at most 3 times inside its 5 s budget), uses the receipt
-  API.
+  API; the receipt-less `NetDnsQueryA(iface, ip, name)` / `NetDnsResultRead()`
+  pair (which returned whichever query was latest, even another PID's) no
+  longer exists, and the contract test fails if one is reintroduced.
   (Security audit ML-03, CWE-290.)
 - **NTP** places a random cookie in the client transmit timestamp and
   accepts a response only when the server echoes it as the originate
@@ -407,7 +415,11 @@ throughput display.
   `kernel/net/ipv6.cpp` + `kernel/net/socket.{h,cpp}` support real `AF_INET6`
   sockets (Linux `AF_INET6=10`, Win32 `AF_INET6=23` `sockaddr_in6`), `::1`
   loopback UDP/TCP, dual-stack `::ffff:a.b.c.d` (`IPV6_V6ONLY`), wire IPv6 UDP
-  TX/RX, ICMPv6 echo, and bounded RFC 8200 extension header parsing
+  TX/RX, ICMPv6 echo (every received ICMPv6 message is classified by
+  `FwEvaluateIcmpv6` before processing, and the echo reply, NA and RS sends
+  are classified on egress; the NS sent by `NdpResolveWithSolicit` is not
+  evaluated because its verdict would always be Allow; NS/NA with hop limit 255 are always allowed, RS/RA/Redirect obey
+  explicit `icmp` rules only), and bounded RFC 8200 extension header parsing
   (`Ipv6ParseExtensionHeaders`: Hop-by-Hop, Dest Options, Routing with
   RH0/non-zero `Segments Left` rejection, Fragment header drop/accounting).
   Wave 22 adds `kernel/net/ipv6_wire.{h,cpp}` (link-local EUI-64, RFC 4861
@@ -427,11 +439,19 @@ throughput display.
   datagrams from its peer, on every path (wire IPv4/IPv6, loopback,
   IPv4-mapped). Local datagram sends (AF_UNIX, 127/8, ::1) larger than
   `kSocketDgramPayloadCap` (1500) fail with -EMSGSIZE and queue nothing. Wire
-  sends larger than one frame (1472 bytes IPv4, 1452 IPv6) also get
-  -EMSGSIZE, since there is no fragmentation (GAP). IPv6 wire UDP uses an
+  sends larger than one frame (1472 bytes IPv4, 1452 IPv6) are fragmented on TX (`net/ip_fragment.h`: RFC 791 / RFC 8200
+  Fragment header, 1500-byte link MTU, random fragment ID); only a datagram past the IP length field (65507 IPv4, 65527
+  IPv6) gets -EMSGSIZE. The egress firewall classifies the real ports once on fragment 0 (IPv4: a bounded admission
+  table admits the later fragments of that one datagram; a forged non-first fragment is denied; IPv6: one
+  `FwEvaluateV6` for the whole datagram). GAP: no RX reassembly (inbound fragments are dropped) and no path-MTU
+  discovery. IPv6 wire UDP uses an
   RFC 6724 source address and the NDP neighbour's MAC, or the RA default
   router's MAC for off-link destinations; with neither it returns
-  -EHOSTUNREACH (GAP: a cache miss sends no Neighbor Solicitation).
+  -EHOSTUNREACH once a bounded solicit-and-wait (`Ipv6ResolveNeighbor`, `net/ndp_resolve.h`:
+  3 Neighbor Solicitations, one retransmit timer each) gets no Neighbor
+  Advertisement. A global destination is never assumed on-link (RFC 4943); an
+  off-link one resolves the router. GAP: no pending-packet queue, so the first
+  datagram after a miss waits inline in `connect`/`sendto` rather than parking.
   TCP: a port picked by bind() is the connection's source port. A pure IPv6
   listener (IPV6_V6ONLY or a native address) holds a `tcp::ListenV6` TCB; a
   dual-stack `[::]` listener holds an IPv4 TCB plus `Socket::tcb6`, both
@@ -439,7 +459,10 @@ throughput display.
   dual-stack listener retires with its interface, the whole listener stops
   listening and the surviving half is released. With an interface up,
   `listen()` fails (EINVAL) when either wire TCB is refused instead of
-  returning a loopback-only listener. A stream socket that listens, is
+  returning a loopback-only listener. A loopback-bound listener holds no TCB,
+  so the socket layer keeps its port exclusive itself: `listen()` fails when
+  another IPv4-reachable listener already serves the port, and a wire
+  listener cannot take a port a TCB-less listener serves. A stream socket that listens, is
   connected or holds a TCB refuses a further `connect()` / `listen()`, so no
   TCB is ever overwritten and leaked; `listen()` reports EINVAL as POSIX
   does, but the bool `SocketConnect{,V6}` result makes `connect()` report
@@ -458,8 +481,10 @@ throughput display.
   `WSAWaitForMultipleEvents` shipped** with a real producer
   side — `kSockOpPollEvents` (op 14 on `SYS_SOCKET_OP = 153`)
   reports the current FD_READ / FD_WRITE / FD_ACCEPT / FD_CLOSE
-  bitmask per socket, and the userland Wait loop polls every
-  10 ms to signal event handles. **`WSAAsyncSelect` shipped** on
+  bitmask per socket; event binding is kernel-direct
+  (`kSockOpBindEvent`, op 15) and `WSAWaitForMultipleEvents` parks on the
+  socket wait queues (`kSockOpWaitEvents`, op 16) with no polling sleep.
+  **`WSAAsyncSelect` shipped** on
   the same producer: a lazily-spawned per-process poller thread in
   `ws2_32.dll` posts `wMsg` to the registered HWND via
   `SYS_WIN_POST_MSG` (one FD_* event per message, Winsock
@@ -472,8 +497,9 @@ throughput display.
   bitmask first and fail fast with `WSAEWOULDBLOCK` (GAP: wire-TCP
   sockets have no FD_READ producer in `SocketPollEvents`, so a
   non-blocking *wire* recv over-reports would-block; loopback +
-  UDP are exact). **IOCP overlapped socket reads are still out of
-  scope.**
+  UDP are exact). **IOCP overlapped socket readiness/completion
+  shipped** through `kernel/subsystems/win32/sock_iocp.{h,cpp}`;
+  zero-copy `AcceptEx` / `TransmitFile` / RIO remain out of scope.
 - **TCP congestion control: CUBIC (Reno-floored) + full SACK
   recovery + classic ECN; no BBR.** CUBIC (RFC 9438) is the
   default CA with a NewReno floor and per-TCB kill switch; RFC 6675
@@ -510,6 +536,98 @@ throughput display.
   Client Known Limits).
 - **A socket reports readable but recv returns 0** — that is a peer FIN /
   `FD_CLOSE`; re-check `kSockOpPollEvents` (op 14) for the `FD_CLOSE` bit.
+
+## WireGuard UDP transport (`net/wireguard_udp.cpp`)
+
+`wg_udp::WgUdpStart(l2_iface, wg_iface)` binds the WireGuard interface's listen port through
+`NetUdpBindRx`, queues datagrams in a 16-slot ring (`net/wg_udp_ring.h`, drops counted when full or
+oversize) and drains them on the `wg-worker` task into `wireguard::InputDatagram`; the worker also
+runs `ServiceTimers` once a second. TX resolves the next hop with `NetResolveIpv4Destination` and
+sends with `NetUdpSendOuter` (the one UDP send that is never offered to the egress hook) from the
+worker or the `WgUdpSendInner` caller, never the RX task. Off by default: no port is bound until
+Start succeeds (and the worker task exists), and the binding is released (never an unrelated
+service's) on Stop or when the interface is destroyed (the worker compares
+`wireguard::InterfaceGeneration`). After a stop the hook stays installed as a fail-closed hold on
+the former AllowedIPs until `wg unblock` or the next start. Cookie DoS defence: the worker drives `SetUnderLoad` from ring
+occupancy with hysteresis (on at 12 queued or any full-ring drop, off at 4). The worker handles at
+most 8 datagrams per pass and still runs timers and egress every pass.
+
+Stack integration: `NetStackSetIpv4EgressHook` is called by the UDP, ICMP echo, ICMP echo-reply and
+TCP builders with the finished IPv4 packet. The WireGuard hook claims packets whose destination a
+peer owns (AllowedIPs), except limited-broadcast and 224.0.0.0/24 destinations
+(`IsTunnelExemptIpv4`; there is no exemption for the transport's own datagrams, which never reach
+the hook because they leave through `NetUdpSendOuter`), queues them and returns; the worker clamps SYN MSS, then `SendInner`.
+Inbound decrypted packets reach `NetStackInjectIpv4`, which wraps them in a synthetic Ethernet frame
+for the normal IPv4 RX path.
+
+## Name resolution (`net/name_resolver.cpp`, `net/name_resolver_kernel.cpp`)
+
+Every kernel A lookup goes through `NetDnsQueryA`, and `NetDnsQueryA` asks the system resolver
+(`NetDnsSetRouteHook`, installed at boot by `resolver::ResolverInit`) where the name goes before it
+builds a packet. Callers (browser, `wget`, `nslookup`, the DNS syscall, revocation fetches, the
+net smoke) did not change. `tools/test/check-resolver-wiring.sh` pins the wiring.
+
+1. An IPv4 literal is answered with no packet.
+2. `*.local` goes to a one-shot mDNS query (RFC 6762 5.1): UDP to 224.0.0.251:5353 at
+   01:00:5e:00:00:fb from an ephemeral port, no flags. It is never sent to the unicast resolver.
+   The answer is accepted only from a source address inside the interface's own subnet (an
+   interface with no known prefix accepts none), source port 5353, to exactly that port, with the
+   query ID and question checked and the cache-flush bit masked; while the query is outstanding
+   that one on-link reply is exempt from the ingress default policy (it comes from the responder's
+   unicast address, so connection tracking cannot match it). An off-link source gets neither the
+   exemption nor a hearing. `resolver mdns off` sends `.local` to DNS instead.
+3. With DoH on (`resolver doh on IPV4 HOST [PORT] [fallback]`), the lookup is an RFC 8484 POST over
+   `tls_socket` to the given bootstrap address, verified against `HOST`. Off by default and strict
+   by default: a transport failure refuses the lookup rather than falling back to UDP/53;
+   `fallback` opts into that. A valid negative answer is final. One exchange at a time; a lookup
+   the TLS layer makes during the exchange (revocation) is refused under the strict policy.
+4. Otherwise the plain UDP/53 query.
+
+The mDNS responder (`net/mdns_service.cpp`) is a separate, opt-in listener: `resolver mdns respond
+on [LABEL]` binds UDP 5353 and answers for `LABEL.local` (default `duetos`) with the interface
+address; multicast for a 5353 query, unicast with no cache-flush bit and a 10 s TTL cap for a
+legacy query from an on-link host, nothing for an off-link source, at most 8 replies a second.
+Policy changes and the responder need the admin role; `resolver status` and `resolver lookup NAME`
+do not. Host test: `test_net_resolver_stack` (real stack, scripted TLS).
+
+GAP: A records only (no AAAA path); the DoH connection fails closed until a TLS verifier is
+installed (today only the browser installs one, so DoH works after the browser has started); the
+mDNS querier takes the first answer and does no conflict handling; the responder does not probe or
+announce and sends with the default IP TTL instead of 255. QUIC remains a codec library with no
+transport caller (see Design Decisions).
+
+## RDP listener (`net/rdp_listener.cpp`, `net/rdp_listener_service.cpp`)
+
+Off by default. `rdp listen start [PORT] [--external]` (admin) binds TCP 3389 or `PORT`, mints a
+32-byte access key and prints it once; `rdp listen stop` closes it and drops the client; `rdp
+status` shows the transport line. Loopback peers only unless `--external`. One client at a time
+(there is one global RDP session).
+
+A connection starts with a DuetOS pre-handshake: the server sends `DRDP`, a version byte and a
+32-byte nonce; the client answers HMAC-SHA256(access key, label || nonce). Nothing reaches the RDP
+session before that verifies; five failures in a row (a silent client counts) lock the listener
+for 30 s. After it, the stream is the RDP PDU stream of `rdp_server.cpp`: X.224, MCS, channel
+joins, then the listener activates the session, which still requires that an admin ran `rdp init`
+and `rdp bind` on an unlocked, verified login session. Fast-path input is injected as
+remote-tagged key events (`kKeySourceRemote`) and relative mouse packets; framebuffer changes go
+out as tile envelopes when the framebuffer is 32-bpp and matches the session geometry.
+Host tests: `test_net_rdp_listener` (real socket layer and session), `test_pkg_rdp_ops_wave22`
+(shell verbs and the status line).
+
+GAP: no transport encryption or integrity after the pre-handshake (there is no server-side TLS),
+so stock clients (mstsc, FreeRDP) cannot connect and SSL/HYBRID requests get RDP_NEG_FAILURE; an
+on-path attacker can read or hijack an authenticated session, so `--external` belongs on a trusted
+link only. Tile output is the DuetOS tile codec, not MS-RDPBCGR bitmap updates.
+
+Without `--external` the listening socket is bound to 127.0.0.1, so no wire TCB exists and a LAN
+host gets no SYN-ACK; the accept-time peer check (`refused_external`) stays as a second gate. Only
+`--external` binds the wildcard address. `test_net_rdp_listener` covers both with a wire TCP peer.
+
+GAP: there is no tunnel netif, so the inner source address is the NIC's address; the remote peer's
+AllowedIPs must include it. Inner packets over 1420 bytes (a full 1500-byte segment) are dropped and
+counted (`egress_failed`); only SYN MSS clamping avoids them for TCP. IPv6 inner traffic is not
+routed. DHCP and ARP never enter the hook. Operator surface: `wg status | new PORT | peer ... |
+up IF | down | del IF` (see [WireGuard](WireGuard.md)).
 
 ## Related Pages
 

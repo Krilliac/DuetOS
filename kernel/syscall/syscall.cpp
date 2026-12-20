@@ -49,6 +49,7 @@
 #include "syscall/service_control_ingress.h"
 #include "syscall/service_endpoint_ingress.h"
 #include "syscall/syscall.h"
+#include "drivers/tty/pty_syscall.h"
 #include "drivers/video/cursor.h"
 #include "drivers/input/hid_gamepad.h"
 #include "drivers/video/widget.h"
@@ -78,6 +79,7 @@
 #include "loader/sxs_dll.h"
 #include "util/random.h"
 #include "mm/kheap.h"
+#include "net/dgram_stage.h"
 #include "fs/vfs.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
@@ -87,6 +89,7 @@
 #include "net/stack.h"
 #include "sched/sched.h"
 #include "security/guard.h"
+#include "security/guard_syscall_checks.h"
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/translation/translate.h"
 #include "subsystems/win32/gdi_dib.h"
@@ -310,6 +313,45 @@ u64 LookupThreadHandleTid(Process* caller, u64 handle)
     return 0;
 }
 
+// Result of re-checking debug authority over the Process that owns a TID.
+//   Allowed - owner is the caller, or ProcessMayDebug(caller, owner) holds.
+//   Denied  - owner is live but the subset rule refuses, or the owner is
+//             tearing down (runtime access unavailable). Fail closed.
+//   Gone    - no live user task holds `tid` (missing, Dead, or a kernel-only
+//             task with no Process). TIDs are immutable and never reused, so
+//             a Gone TID behind an already-validated handle names a thread
+//             that has exited: there is no live authority left to transfer.
+//             Consumers must NOT call a scheduler primitive on Gone and must
+//             treat it as "not allowed" wherever a new handle is being minted
+//             (SYS_THREAD_OPEN), since Gone also covers kernel-only tasks.
+enum class ThreadOwnerAccess : u8
+{
+    Allowed,
+    Denied,
+    Gone,
+};
+
+// Re-evaluate the debug-access subset rule against the Process that owns `tid`
+// NOW. Local thread handles resolve to the caller itself (always allowed);
+// foreign ones must not outlive the authority that opened them. Fails closed
+// (Denied) when the owner is tearing down; reports Gone, distinct from Denied,
+// when the TID has no live user owner so an exited thread behind a valid
+// handle surfaces as STATUS_INVALID_HANDLE / already-dead rather than as an
+// authority denial.
+ThreadOwnerAccess ThreadOwnerMayBeDebugged(Process* caller, u64 tid)
+{
+    ScopedProcessRef owner_ref(sched::SchedFindProcessByTidRetained(tid));
+    Process* owner = owner_ref.Get();
+    if (owner == nullptr)
+        return ThreadOwnerAccess::Gone;
+    if (owner == caller)
+        return ThreadOwnerAccess::Allowed;
+    ScopedProcessRuntimeAccess owner_runtime(owner);
+    if (!owner_runtime)
+        return ThreadOwnerAccess::Denied;
+    return ProcessMayDebug(caller, owner) ? ThreadOwnerAccess::Allowed : ThreadOwnerAccess::Denied;
+}
+
 // Win32 NTSTATUS values used by the cross-process VM family.
 // Matches winnt.h conventions for the few statuses we surface.
 constexpr u64 kStatusSuccess = 0;
@@ -522,6 +564,91 @@ void SyscallInit()
     KLOG_INFO_V("syscall", "SyscallInit: int gate installed at vector", kSyscallVector);
 }
 
+// L08: Exploit Guard enforcement points on the native syscall path. Both read
+// the spawn-time snapshot on the Process (eg_*), so a rule edited after spawn
+// does not reach a live process.
+namespace
+{
+
+// Stack-pivot check at syscall entry: the user RSP must lie in the task's own
+// user stack. Allowed stacks are the main-thread reservation (Process::stack) and
+// the Win32 thread-stack arena. The main-thread window starts at the stack guard
+// region (guard_lo), not reserve_lo, so a stack-overflow handler running in the
+// guard pages is not mistaken for a pivot. Fiber tasks switch to heap stacks the
+// kernel does not track per task, so they are skipped; ELF/Linux processes never
+// set eg_stack_pivot_enforce. Returns true when the process must be terminated.
+// GAP: RSP is checked against the process's stack set (main reservation plus the
+// whole 128 MiB thread arena), not the calling task's own stack, so a pivot onto
+// another thread's stack, or onto arena memory the attacker can map, is not seen -
+// revisit with a per-task recorded range.
+// GAP: the fiber exemption is per task and sticky. Any thread that calls
+// ConvertThreadToFiber (SYS_FIBER_CONVERT) is skipped from then on, so an attacker
+// who can issue that call turns the pivot check off for that thread - revisit by
+// recording each fiber's own stack range instead of skipping.
+bool SyscallEntryStackPivotDenied(const Process* proc, u64 user_rsp)
+{
+    if (proc == nullptr || !proc->eg_stack_pivot_enforce || proc->stack.top == 0 || sched::CurrentTaskIsFiber())
+        return false;
+    const ::duetos::security::ExploitGuardHostId host{
+        proc->exploit_guard_host, proc->exploit_guard_host_sha256_valid ? proc->exploit_guard_host_sha256 : nullptr};
+    const ::duetos::security::ThreadStackBounds bounds = ::duetos::security::SyscallPivotBounds(
+        {proc->thread_stack_arena.base, proc->thread_stack_arena.limit, proc->stack.guard_lo, proc->stack.top},
+        user_rsp);
+    const ::duetos::security::ExploitGuardQueryResult res =
+        ::duetos::security::GuardCheckSyscallStackPivot(host, user_rsp, bounds, proc->eg_system_default);
+    if (res.allowed)
+        return false;
+    KLOG_WARN_V("security/guard", "stack pivot at syscall entry (user rsp)", user_rsp);
+    return ::duetos::security::GuardMode() == ::duetos::security::Mode::Enforce;
+}
+
+// SYS_THREAD_CREATE extension: kernel32!CreateThread enters the new thread through an
+// in-module trampoline (rdi) that reads the caller's real start routine from a
+// user-mode slot. It passes that real start in r10 and this magic in r8 so the CFG
+// check below sees the address the thread will actually run. Same value as
+// K32_THREAD_CREATE_REAL_START_MAGIC in userland/libs/kernel32/kernel32_sync.c (the constant
+// is security::kThreadCreateRealStartMagic, guard_syscall_checks.h).
+// CFG at a user-chosen entry point (thread start, fiber start, APC routine, thread
+// context RIP): an address inside the main image must be a GuardCFFunctionTable
+// target. Returns true when the request must be refused.
+// GAP: only entry addresses inside the main image are validated (not DLL addresses,
+// not every indirect call - that needs a user-mode check stub) - revisit with
+// per-module tables.
+// GAP: the real thread start comes from kernel32's user-mode slot. An attacker who
+// can write that slot, or who issues SYS_THREAD_CREATE directly without the r8 magic
+// and an rdi outside the main image, is not seen - revisit by having the kernel own
+// the start address and enter a kernel-known trampoline.
+bool ThreadStartCfgDenied(const Process* proc, u64 start_va)
+{
+    if (proc == nullptr || !proc->eg_cfg_enforce)
+        return false;
+    ::duetos::security::CfgTargetTable table{};
+    if (!table.Init(proc->eg_cfg_base, proc->eg_cfg_size, proc->eg_cfg_rvas, proc->eg_cfg_count))
+        return false;
+    return ::duetos::security::UserEntryCfgDenied(
+        proc->eg_cfg_enforce, table, start_va,
+        [proc, &table](u64 va)
+        {
+            const ::duetos::security::ExploitGuardQueryResult res = ::duetos::security::GuardValidateIndirectCallTarget(
+                proc->exploit_guard_host,
+                proc->exploit_guard_host_sha256_valid ? proc->exploit_guard_host_sha256 : nullptr, &table, va);
+            if (res.allowed)
+                return false;
+            KLOG_WARN_V("security/guard", "CFG: user entry address outside GuardCF table", va);
+            return ::duetos::security::GuardMode() == ::duetos::security::Mode::Enforce;
+        });
+}
+
+// SYS_THREAD_CREATE: validate the address the thread will really run (r10 when kernel32 sent
+// its trampoline in rdi), and rdi itself.
+bool ThreadCreateCfgDenied(const Process* proc, const arch::TrapFrame* frame)
+{
+    return ::duetos::security::ThreadCreateCfgDenied(frame->rdi, frame->r10, frame->r8,
+                                                     [proc](u64 va) { return ThreadStartCfgDenied(proc, va); });
+}
+
+} // namespace
+
 void SyscallDispatch(arch::TrapFrame* frame)
 {
     // Defensive: the int-0x80 trap stub can never legitimately
@@ -578,6 +705,17 @@ void SyscallDispatch(arch::TrapFrame* frame)
     // away from `proc` so the per-case `Process* proc = ...`
     // declarations in the switch below don't trip -Wshadow.
     const Process* dispatch_proc = CurrentProcess();
+    // L08: stack-pivot check at syscall entry (spawn-time snapshot; Enforce terminates).
+    if (dispatch_proc != nullptr && dispatch_proc->eg_stack_pivot_enforce &&
+        SyscallEntryStackPivotDenied(dispatch_proc, frame->rsp))
+    {
+        // Whole-process semantics, like NtTerminateProcess(NtCurrentProcess()): a pivot in one
+        // thread means the process is corrupted, so every sibling task dies with the caller.
+        frame->rax = static_cast<u64>(-1);
+        sched::SchedRequestCurrentExit(sched::KillReason::ProtocolViolation, 0xC0000409u);
+        (void)sched::SchedKillByProcess(CurrentProcess(), 0xC0000409u);
+        return;
+    }
     const u64 dispatch_pid = (dispatch_proc != nullptr) ? dispatch_proc->pid : 0;
     KLOG_TRACE_V("syscall", "SyscallDispatch: enter (number)", num);
     CleanroomTraceRecord("syscall", "native-dispatch", num, dispatch_pid, frame->rip);
@@ -736,6 +874,21 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = 0;
             return;
         }
+        // kCapDebug alone is not enough: write access to `target` transfers its
+        // whole authority, so it must be a subset of ours (effective and
+        // ceiling). Checked under the target's runtime access so its authority
+        // is live. Refused, not a missing-cap denial.
+        bool may_debug = false;
+        {
+            ScopedProcessRuntimeAccess target_runtime(target);
+            may_debug = target_runtime && ProcessMayDebug(caller, target);
+        }
+        if (!may_debug)
+        {
+            ProcessRelease(target);
+            frame->rax = 0;
+            return;
+        }
         const u64 process_handle = ProcessInstallWin32ProcessHandle(caller, target);
         if (process_handle == 0)
         {
@@ -776,6 +929,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         if (!target_runtime)
         {
             frame->rax = kStatusProcessIsTerminating;
+            return;
+        }
+        if (!ProcessMayDebug(caller, target))
+        {
+            frame->rax = kStatusAccessDenied;
             return;
         }
         const u64 target_va = frame->rsi;
@@ -846,6 +1004,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         if (!target_runtime)
         {
             frame->rax = kStatusProcessIsTerminating;
+            return;
+        }
+        if (!ProcessMayDebug(caller, target))
+        {
+            frame->rax = kStatusAccessDenied;
             return;
         }
         const u64 probe_va = frame->rsi;
@@ -987,6 +1150,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         ::duetos::subsystems::win32::DoWin32CreatePipe(frame);
         return;
     case SYS_QUEUE_USER_APC:
+        if (ThreadStartCfgDenied(CurrentProcess(), frame->rsi))
+        {
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
         ::duetos::subsystems::win32::DoQueueUserApc(frame);
         return;
     case SYS_DRAIN_USER_APC:
@@ -1489,6 +1657,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = kStatusInvalidHandle;
             return;
         }
+        // Killing a more-privileged process is a privileged effect.
+        if (!ProcessMayDebug(caller, target))
+        {
+            frame->rax = kStatusAccessDenied;
+            return;
+        }
         const u64 killed = sched::SchedKillByProcess(target, exit_code);
         frame->rax = killed; // count of tasks signalled
         return;
@@ -1532,6 +1706,20 @@ void SyscallDispatch(arch::TrapFrame* frame)
         if (target_tid == 0)
         {
             frame->rax = kStatusInvalidHandle;
+            return;
+        }
+        const ThreadOwnerAccess owner_access = ThreadOwnerMayBeDebugged(caller, target_tid);
+        if (owner_access == ThreadOwnerAccess::Gone)
+        {
+            // Valid handle, thread already exited: Windows treats
+            // already-dead as success. Do not reach SchedKillByTid
+            // (Gone also matches a live kernel-only task).
+            frame->rax = kStatusSuccess;
+            return;
+        }
+        if (owner_access != ThreadOwnerAccess::Allowed)
+        {
+            frame->rax = kStatusAccessDenied;
             return;
         }
         const sched::KillResult r = sched::SchedKillByTid(target_tid, exit_code);
@@ -1607,6 +1795,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
             if (target == nullptr)
             {
                 frame->rax = kStatusInvalidHandle;
+                return;
+            }
+            if (!ProcessMayDebug(caller, target))
+            {
+                frame->rax = kStatusAccessDenied;
                 return;
             }
         }
@@ -2028,6 +2221,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 frame->rax = kStatusInvalidHandle;
                 return;
             }
+            if (!ProcessMayDebug(caller, target))
+            {
+                frame->rax = kStatusAccessDenied;
+                return;
+            }
         }
         // Translate PAGE_* protect to AS PTE flags. W^X is silently
         // enforced — RWX/EXECUTE_WRITECOPY downgrade to RW + NX.
@@ -2203,6 +2401,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 frame->rax = kStatusInvalidHandle;
                 return;
             }
+            if (!ProcessMayDebug(caller, target))
+            {
+                frame->rax = kStatusAccessDenied;
+                return;
+            }
         }
         // Holds target->vm_transaction_lock, the tracker's lock contract.
         ScopedProcessRuntimeAccess target_runtime(target);
@@ -2295,6 +2498,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
             if (target == nullptr)
             {
                 frame->rax = kStatusInvalidHandle;
+                return;
+            }
+            if (!ProcessMayDebug(caller, target))
+            {
+                frame->rax = kStatusAccessDenied;
                 return;
             }
         }
@@ -2922,11 +3130,26 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         case kSockOpSendto:
         {
-            constexpr u64 kStageCap = 1500;
+            // An IP datagram socket may send more than one frame's payload (the stack fragments it);
+            // stream sockets keep the 1500-byte staging clamp.
+            const u32 pre_idx = static_cast<u32>(frame->rsi);
+            const bool ip_dgram = ::duetos::net::SocketTypeOf(pre_idx) == ::duetos::net::kSocketTypeDgram;
             u64 len = frame->r10;
-            if (len > kStageCap)
-                len = kStageCap;
-            u8 stage[kStageCap];
+            if (ip_dgram && len > ::duetos::net::kIpv6UdpMaxPayload)
+            {
+                rv = -90; // -EMSGSIZE
+                break;
+            }
+            const u64 stage_cap = ip_dgram ? ::duetos::net::kIpv6UdpMaxPayload : ::duetos::net::kDgramStageInline;
+            if (len > stage_cap)
+                len = stage_cap;
+            ::duetos::net::DgramStage staging;
+            u8* stage = staging.Acquire(len);
+            if (stage == nullptr)
+            {
+                rv = -12; // -ENOMEM
+                break;
+            }
             if (len > 0 && !mm::CopyFromUser(stage, reinterpret_cast<const void*>(frame->rdx), len))
             {
                 rv = -14; // -EFAULT
@@ -3216,6 +3439,59 @@ void SyscallDispatch(arch::TrapFrame* frame)
             rv = owned ? static_cast<i64>(::duetos::net::SocketPollEvents(owned.index())) : 0;
             break;
         }
+        case kSockOpSetOpt:
+        case kSockOpGetOpt:
+        {
+            // rsi = idx, rdx = level, r10 = name, r8 = i32 value. Pin first so a foreign / dead idx is -EBADF.
+            const ::duetos::net::SocketOwnedPin owned(static_cast<u32>(frame->rsi), caller_pid);
+            if (!owned)
+            {
+                rv = kSockEbadf;
+                break;
+            }
+            const u32 idx = owned.index();
+            constexpr u64 kWinSolSocket = 0xFFFF;
+            constexpr u64 kWinIpprotoTcp = 6;
+            const u64 level = frame->rdx;
+            const u64 name = frame->r10;
+            const bool set = (op == kSockOpSetOpt);
+            const bool value = (static_cast<u32>(frame->r8) != 0);
+            enum class Opt : u8
+            {
+                None,
+                KeepAlive,
+                ReuseAddr,
+                TcpNodelay,
+            } which = Opt::None;
+            if (level == kWinSolSocket && name == 0x0008)
+                which = Opt::KeepAlive;
+            else if (level == kWinSolSocket && name == 0x0004)
+                which = Opt::ReuseAddr;
+            else if (level == kWinIpprotoTcp && name == 0x0001)
+                which = Opt::TcpNodelay;
+            // GAP: other options (SO_LINGER, SO_RCVTIMEO, SO_RCVBUF, SIO_KEEPALIVE_VALS, ...) are accepted and
+            // ignored; get returns 0.
+            rv = 0;
+            if (which == Opt::None)
+                break;
+            if (set)
+            {
+                if (which == Opt::KeepAlive)
+                    ::duetos::net::SocketSetKeepAlive(idx, value);
+                else if (which == Opt::ReuseAddr)
+                    ::duetos::net::SocketSetReuseAddr(idx, value);
+                else
+                    ::duetos::net::SocketSetTcpNodelay(idx, value);
+            }
+            else
+            {
+                const bool cur = (which == Opt::KeepAlive)   ? ::duetos::net::SocketGetKeepAlive(idx)
+                                 : (which == Opt::ReuseAddr) ? ::duetos::net::SocketGetReuseAddr(idx)
+                                                             : ::duetos::net::SocketGetTcpNodelay(idx);
+                rv = cur ? 1 : 0;
+            }
+            break;
+        }
         default:
             (void)::duetos::subsystems::win32::SockIocpTryDispatch(caller, frame, &rv);
             break;
@@ -3447,6 +3723,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
     case SYS_FILE_WRITE_AT:
         subsystems::win32::DoFileWriteAt(frame);
         return;
+    case SYS_PTY_IOCTL:
+        drivers::tty::DoPtyIoctl(frame);
+        return;
+    case SYS_FILE_SET_MODE:
+        subsystems::win32::DoFileSetMode(frame);
+        return;
     case SYS_FILE_TRUNCATE:
         subsystems::win32::DoFileTruncate(frame);
         return;
@@ -3454,6 +3736,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         subsystems::win32::DoFileCreate(frame);
         return;
     case SYS_THREAD_CREATE:
+        if (ThreadCreateCfgDenied(CurrentProcess(), frame))
+        {
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
         subsystems::win32::DoThreadCreate(frame, frame->rdx);
         return;
 
@@ -3543,6 +3830,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
             if (target == nullptr)
             {
                 frame->rax = kStatusInvalidHandle;
+                return;
+            }
+            if (!ProcessMayDebug(caller, target))
+            {
+                frame->rax = kStatusAccessDenied;
                 return;
             }
         }
@@ -3704,6 +3996,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = kStatusProcessIsTerminating;
             return;
         }
+        if (!ProcessMayDebug(caller, target))
+        {
+            frame->rax = kStatusAccessDenied;
+            return;
+        }
         Process::Win32SectionViewClaim claim{};
         if (!ProcessClaimWin32SectionView(target, base_va, &claim))
         {
@@ -3745,10 +4042,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
         const u64 target_tid = frame->rdi;
-        // Validate inside the scheduler lifetime lock, then store
-        // only the immutable, non-reused TID. A Task* or owning
-        // Process reference must never escape into the handle row.
-        if (!sched::SchedThreadExistsByTid(target_tid))
+        // Validate inside the scheduler lifetime lock (the owner is retained
+        // only for the authority check), then store only the immutable,
+        // non-reused TID. A Task* or owning Process reference must never
+        // escape into the handle row. kCapDebug alone is not enough: a thread
+        // handle unlocks SET_CONTEXT, i.e. the owner's authority.
+        if (ThreadOwnerMayBeDebugged(caller, target_tid) != ThreadOwnerAccess::Allowed)
         {
             frame->rax = 0;
             return;
@@ -3808,6 +4107,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = static_cast<u64>(-1);
             return;
         }
+        if (ThreadOwnerMayBeDebugged(caller, target_tid) != ThreadOwnerAccess::Allowed)
+        {
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
         u32 prev_count = 0;
         const sched::SuspendResult rc = (num == SYS_THREAD_SUSPEND) ? sched::SchedSuspendByTid(target_tid, &prev_count)
                                                                     : sched::SchedResumeByTid(target_tid, &prev_count);
@@ -3838,6 +4142,19 @@ void SyscallDispatch(arch::TrapFrame* frame)
         if (target_tid == 0)
         {
             frame->rax = kStatusInvalidHandle;
+            return;
+        }
+        const ThreadOwnerAccess owner_access = ThreadOwnerMayBeDebugged(caller, target_tid);
+        if (owner_access == ThreadOwnerAccess::Gone)
+        {
+            // Valid handle to an exited thread: same status the
+            // scheduler's NotFound/AlreadyDead maps to below.
+            frame->rax = kStatusInvalidHandle;
+            return;
+        }
+        if (owner_access != ThreadOwnerAccess::Allowed)
+        {
+            frame->rax = kStatusAccessDenied;
             return;
         }
         const u64 user_ctx_va = frame->rsi;
@@ -3937,6 +4254,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 !mm::IsUserAddressRangeForMode(ctx.Rsp, 1, target_is_compat))
             {
                 frame->rax = kStatusInvalidParameter;
+                return;
+            }
+            if (ThreadStartCfgDenied(caller, ctx.Rip))
+            {
+                frame->rax = kStatusAccessDenied;
                 return;
             }
         }
@@ -4680,6 +5002,17 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = static_cast<u64>(-1);
             return;
         }
+        // The child never exceeds the caller: frames clamp to the caller's AS
+        // budget and ticks are the caller's REMAINING budget, so a sandboxed
+        // process cannot lift its limits by spawning (see proc/spawn_budget.h).
+        // GAP: per-AS budgets do not bound a spawn tree's aggregate frames/ticks - revisit when ResourceDomain charges frames and ticks
+        u64 child_frame_budget = 0;
+        u64 child_tick_budget = 0;
+        if (!ProcessDeriveSpawnBudgets(proc, mm::kFrameBudgetTrusted, &child_frame_budget, &child_tick_budget))
+        {
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
         char kpath[kSyscallPathMax];
         u64 plen = frame->rsi;
         if (plen >= kSyscallPathMax)
@@ -4718,7 +5051,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             // Inherit caps + root (including any custom VfsNode subtree root)
             // + trusted budgets.
             child_pid = SpawnElfFile(kpath, vnode.ramfs->file_bytes, vnode.ramfs->file_size, child_caps, proc->root,
-                                     mm::kFrameBudgetTrusted, kTickBudgetTrusted, child_ceiling,
+                                     child_frame_budget, child_tick_budget, child_ceiling,
                                      ProcessHasCustomVfsRoot(proc) ? inherit_root_prepare : nullptr, proc);
         }
         else
@@ -4753,8 +5086,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
                     }
                     if (loaded)
                     {
-                        child_pid = SpawnElfFile(kpath, elf_buf, elf_sz, child_caps, proc->root,
-                                                 mm::kFrameBudgetTrusted, kTickBudgetTrusted, child_ceiling,
+                        child_pid = SpawnElfFile(kpath, elf_buf, elf_sz, child_caps, proc->root, child_frame_budget,
+                                                 child_tick_budget, child_ceiling,
                                                  ProcessHasCustomVfsRoot(proc) ? inherit_root_prepare : nullptr, proc);
                     }
                     mm::KFree(elf_buf);
@@ -5272,6 +5605,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 // rule, keyed on the identity recorded at spawn (not the
                 // display label in proc->name).
                 exe_src.host_image = proc->exploit_guard_host;
+                exe_src.host_sha256 = proc->exploit_guard_host_sha256_valid ? proc->exploit_guard_host_sha256 : nullptr;
 
                 ::duetos::loader::SxsSource src = exe_src;
                 bool subdir_in_src = false;
@@ -5506,7 +5840,10 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // A-S13: the /lib copy is bound by the host's Exploit Guard rule too,
         // as the same /LIB bytes are at spawn time; keyed on the identity
         // recorded at spawn (not the display label in proc->name).
-        if (!::duetos::security::GuardAdmitDllImage(proc->exploit_guard_host, kpath, bytes, len))
+        if (!::duetos::security::GuardAdmitDllImage({proc->exploit_guard_host, proc->exploit_guard_host_sha256_valid
+                                                                                   ? proc->exploit_guard_host_sha256
+                                                                                   : nullptr},
+                                                    kpath, bytes, len))
         {
             arch::SerialWrite("[dll-load] exploit guard refused path=\"");
             arch::SerialWrite(kpath);
@@ -5991,6 +6328,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         subsystems::win32::DoFiberConvert(frame);
         return;
     case SYS_FIBER_CREATE:
+        if (ThreadStartCfgDenied(CurrentProcess(), frame->rdi))
+        {
+            frame->rax = 0;
+            return;
+        }
         subsystems::win32::DoFiberCreate(frame);
         return;
     case SYS_FIBER_SWITCH:

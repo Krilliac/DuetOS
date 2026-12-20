@@ -40,7 +40,7 @@ The contract every module follows:
 | `gdb_server` | [`gdb_server.h`](../../kernel/diag/gdb_server.h) | GDB remote serial protocol server (g, m, M, s, c, ?, X, Z/z, vCont, qRcmd). | `GdbServerSelfTest()` |
 | `gdb_monitor` | [`gdb_monitor.h`](../../kernel/diag/gdb_monitor.h) | DuetOS-aware `monitor` (`qRcmd`) surface: `duet ps/caps/threads/handles/vm/mods/win/win32/reg/probe/kdbg/watch/trip/dump`. Read-only introspection + kernel-owned debug-facility control; reached via `monitor duet …` from stock gdb or `tools/debug/duetos-gdb-monitor.py`. | `GdbMonitorSelfTest()` → `[gdb-monitor-selftest] PASS` |
 | `recovery` | [`recovery.h`](../../kernel/diag/recovery.h) | Runtime recovery taxonomy (classes A–F) + `RetryWithBackoff<Fn>` template. | none |
-| `minidump` | [`minidump.h`](../../kernel/diag/minidump.h) | Emits Windows-format `.dmp` over debugcon port 0xE9 and persists it to the DuetOS crash-dump partition (NVMe/AHCI). One dump at a time through a lock-free emit claim (a ring-3 crash on a second CPU mid-dump is skipped); each build owns its write cursor; the module list comes from the try-lock DLL-ledger snapshot. | `MinidumpSelfTest()`, `DiskPersistSelfTest()` |
+| `minidump` | [`minidump.h`](../../kernel/diag/minidump.h) | Emits Windows-format `.dmp` over debugcon port 0xE9 and persists it to the DuetOS crash-dump partition (NVMe/AHCI). One dump at a time through a lock-free emit claim (a ring-3 crash on a second CPU mid-dump is skipped); each build owns its write cursor; the module list comes from the try-lock DLL-ledger snapshot. Read back only by copy under the same claim (`ReadLastMinidump`, Busy while a dump runs); self-tests clear the last-dump length. | `MinidumpSelfTest()`, `DiskPersistSelfTest()` |
 | `leak_detector` | [`leak_detector.h`](../../kernel/diag/leak_detector.h) | Aggregates per-subsystem resource counters; fires `kLeakAttributable` on process exit if any pinned. | none (read-only of existing counters) |
 | `soft_lockup` | [`soft_lockup.h`](../../kernel/diag/soft_lockup.h) | Single-task CPU hog detector (100 ticks ≈ 1 s default). | `SoftLockupSelfTest()` |
 | `stress_driver` | [`stress_driver.h`](../../kernel/diag/stress_driver.h) | Boot-time stress harness driven by `stress=` cmdline. | none |
@@ -50,7 +50,7 @@ The contract every module follows:
 | `fix_journal_persist` | [`fix_journal_persist.h`](../../kernel/diag/fix_journal_persist.h) | Tier-2/3 persistence to FAT32 `/KERNEL.FIX` and NVMe reserved LBAs. | `FixJournalPersistSelfTest()` |
 | `kpath` | [`kpath.h`](../../kernel/diag/kpath.h) | Code path execution ledger. Linker-section sites + auto-enrolled syscall / vector / initcall / probe / fix-journal views. `KPATH(category, name)` macro. Emits `[kpath] visited=N/M ...` sentinel at smoke completion and on panic. See [Code Path Ledger](Code-Path-Ledger.md). | `KPathSelfTest()` |
 | `kpath_persist` | [`kpath_persist.h`](../../kernel/diag/kpath_persist.h) | Tier-2 persistence to FAT32 `KERNEL.KPATH.TSV`. Consumed by `tools/test/kpath-coverage.sh` for cross-boot coverage diff. | none (verified via `KPathSelfTest`) |
-| `perf_profile` | [`perf_profile.h`](../../kernel/diag/perf_profile.h) | PMU sample ring (4096 × 16 B, per-slot ticket sequence lock), fed by the NMI watchdog's counter-0 overflow (`PerfRecord`). Each heartbeat forwards the samples taken since the last beat (`PerfSnapshotSince`) into the callstack profiler's default session, which drives the per-beat `[kheartbeat] perf` line (silent without perfmon, e.g. QEMU TCG). | `PerfProfileSelfTest()` |
+| `perf_profile` | [`perf_profile.h`](../../kernel/diag/perf_profile.h) | PMU sample ring (1024 × 80 B, per-slot ticket sequence lock), fed by the NMI watchdog's counter-0 overflow (`PerfRecord`): each sample holds the interrupted RIP, the CPU, the owning pid (0 for kernel threads) and up to 6 frame-pointer return addresses walked in the NMI, bounded to the interrupted task's kernel stack and kernel `.text` so the walk cannot fault (ring-3 samples and samples on IST / IRQ stacks carry only the RIP). Each heartbeat forwards the samples taken since the last beat (`PerfSnapshotSince` + `profiler::ProfilerIngestPerfSamples`, frames = [rip, callers...]) into the callstack profiler's default session, which drives the per-beat `[kheartbeat] perf` line (silent without perfmon, e.g. QEMU TCG). | `PerfProfileSelfTest()` |
 | `event_trace` | [`event_trace.h`](../../kernel/diag/event_trace.h) | Lock-free per-CPU event ring (4096 × 32 B, per-slot ticket sequence lock: a snapshot never returns a stale-lap or torn record). 8 canonical event kinds. | `EventTraceSelfTest()` |
 | `heartbeat` | [`heartbeat.h`](../../kernel/diag/heartbeat.h) | Stats thread (`kheartbeat`). Calls `RcuTick`, `RuntimeCheckerTick`, fix-journal flush. | none |
 | `hexdump` | [`hexdump.h`](../../kernel/diag/hexdump.h) | Memory/instruction dump helpers; `DumpHexRegionSafe` survives page-faults via extable. | `HexdumpSelfTest()` |
@@ -67,7 +67,7 @@ The contract every module follows:
 | `fma/diagnose` | [`fma/diagnose.h`](../../kernel/diag/fma/diagnose.h) | FMA diagnosis engine — reads the ereport ring, applies correlation rules (ECC, …), appends `Suspect` records. Builds an audit trail; does not itself remediate. | `FmaSelfTest()` |
 | `diag_decode` | [`diag_decode.h`](../../kernel/diag/diag_decode.h) | CR/RFLAGS/page-walk decoders + `ClassifyVa()` region tagger. | `VaRegionSelfTest()` |
 | `debugcon` | [`debugcon.h`](../../kernel/diag/debugcon.h) | Binary writer to port 0xE9 (QEMU debugcon). | none |
-| `runtime_checker` | [`runtime_checker.h`](../../kernel/diag/runtime_checker.h) | Invariant scanner (31 issue types). Periodic from heartbeat; whole scans are serialised by `g_scan_lock` (the heartbeat try-locks and skips a beat while a forced scan from `health` / attack-sim / autonomic runs). Fires probes on heap corruption, CR drift, stack overflow, fs-write storm, IRQ-nesting runaway (`IrqNestMax()` vs `kIrqNestingCeiling`). | `RuntimeCheckerInit()` captures baseline |
+| `runtime_checker` | [`runtime_checker.h`](../../kernel/diag/runtime_checker.h) | Invariant scanner (31 issue types). Periodic from heartbeat; whole scans are serialised by `g_scan_lock` (the heartbeat try-locks and skips a beat while a forced scan from `health` / attack-sim / autonomic runs). Fires probes on heap corruption, CR drift, stack overflow, fs-write storm, IRQ-nesting runaway (`IrqNestMax()` vs `kIrqNestingCeiling`). The boot-sector check (LBA 0/1 hash baseline plus blockguard rules, `BootSectorModified`) covers whole-disk persistent handles only: partition views and RAM-backed disks (`BlockDeviceIsRamBacked`, e.g. the exFAT self-test disk "ramexfat" whose FAT sits at LBA 1) are skipped, because a volatile disk has nothing for a bootkit to persist into and a scan landing between a self-test disk's creation and its first write would report a phantom bootkit. The attack-sim "Bootkit LBA 0 write" scenario targets the first non-partition, non-RAM disk and is reported skipped when there is none. | `RuntimeCheckerInit()` captures baseline |
 | `resmon` | [`resmon.h`](../../kernel/diag/resmon.h) | One-call CPU + memory + box utilisation roll-up (`ResmonSample()`). Single source of truth for the derived percentages (`cpu_busy_pct`, `phys_used_pct`, `heap_used_pct`) so `top` / `free` / `loadavg` and any future telemetry sink agree on the arithmetic. Lock-free, any context. Surfaced by the `resmon` shell command. | none (read-only of existing counters) |
 
 ## Diagnostic Modules — Active
@@ -421,17 +421,26 @@ rather than one shared slot.
   Diagnostic-only (x86 tolerates the access); needs its own slice to
   trace the offending frame — a kernel-wide stack-ABI change is too
   risky to land blind.
-- **PMU profile is leaf-only.** The heartbeat bridge records one frame
-  (the interrupted RIP) with cpu_id / pid 0: the NMI sampler captures
-  neither a stack nor its CPU (GAP in `heartbeat.cpp`).
+- **PMU profile stacks are kernel-only.** Ring-3 samples and samples
+  taken on an IST / IRQ stack carry only the RIP (GAP in
+  `nmi_watchdog.cpp`). `NmiWatchdogInit` programs only the local PMU
+  and LAPIC, so today only the CPU that armed it (the BSP at boot)
+  takes samples; the `cpu=` field is ready for per-CPU arming (GAP).
+  QEMU TCG has no perfmon, so CI covers the attribution with host tests,
+  a contract and the boot self-test only.
+  The default profiler session registers no symbols, so its folded
+  output shows raw addresses; `perf dump` symbolises the RIP and the
+  first caller.
 - **Software-breakpoint stepping is in place.** While one context steps
   over a breakpoint the original byte is in the text, so another context
-  passing that address meanwhile is not trapped. Patching is not SMP-safe
-  (GAP in `breakpoints.cpp` `PokeByte`: the page-flag flip is invlpg'd on
-  the patching CPU only, and the write is cross-modifying code);
-  `BpInstallSoftware` refuses installs with more than one CPU online, but
-  a breakpoint set at the pre-AP `DUETOS_GDB_DEMO` stop stays live after
-  the APs start. A GDB step of a frozen peer that has its own reinsert
+  passing that address meanwhile is not trapped. Software breakpoints
+  exist only while one CPU is online: `BpInstallSoftware` refuses with
+  more than one CPU online, `BpRetireSoftwareForSmp` restores every INT3
+  before the first AP's INIT-SIPI (a breakpoint set at the pre-AP
+  `DUETOS_GDB_DEMO` stop is retired with a WARN; GDB `z0` for it replies
+  OK), and `PokeByte` panics if reached with peers online. Use hardware
+  breakpoints (DR0-3) on SMP; a GDB `Z0` with peers online arms one.
+  A GDB step of a frozen peer that has its own reinsert
   pending is claimed by that reinsert (GAP in `gdb_server.cpp`). A slot
   left pending because a debugger cleared TF by writing RFLAGS stays
   busy; with all eight busy, newly hit breakpoints are auto-removed.

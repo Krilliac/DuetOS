@@ -23,10 +23,23 @@
 
 #include "apps/trash.h"
 
+// L05 fix cycle 4: the restore-target screen is run with the REAL matchers
+// (kernel/security/canary.cpp is linked into this test) through the real
+// Files predicates (FatTargetProtected, TreeScreenNewPath, cut from
+// kernel/apps/files.cpp by tests/host/CMakeLists.txt).
+#include "diag/runtime_checker.h"
+#include "proc/process.h"
+#include "sched/sched.h"
+#include "security/canary.h"
+#include "security/event_ring.h"
+#include "security/ir_runbook.h"
+#include "util/random.h"
+
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace
@@ -54,6 +67,34 @@ const duetos::fs::fat32::Volume* g_race_vol = nullptr;
 bool g_corrupt_armed = false;
 bool g_corrupt_fired = false;
 std::vector<duetos::u8> g_corrupt_match;
+
+// Write fault: every write is counted; when armed, `g_write_budget` more
+// writes succeed and every one after that fails (the device went away in
+// the middle of an operation).
+duetos::u64 g_writes = 0;
+bool g_write_fail_armed = false;
+duetos::u64 g_write_budget = 0;
+
+// Vanishing copy: when armed, right after write number `g_vanish_at` the
+// directory entry with the 8.3 name `g_vanish_name` (11 bytes, space
+// padded) that sits highest on the disk is marked deleted in place (0xE5),
+// as if that copy were lost between a folder move's copy pass and its
+// remove pass. A raw edit, not a FAT32 call: the driver is mid-operation.
+bool g_vanish_armed = false;
+bool g_vanish_fired = false;
+duetos::u64 g_vanish_at = 0;
+const char* g_vanish_name = nullptr;
+
+// Read fault: when armed, every read that covers sector `g_read_fail_lba`
+// fails (an unreadable directory cluster).
+bool g_read_fail_armed = false;
+duetos::u64 g_read_fail_lba = 0;
+// One-shot refinement: let the first `g_read_fail_skip` covering reads
+// through and fail only the next one (then disarm). `g_read_fail_once`
+// selects it; `g_read_fail_fired` records that the fault actually hit.
+bool g_read_fail_once = false;
+duetos::u32 g_read_fail_skip = 0;
+bool g_read_fail_fired = false;
 
 std::vector<duetos::u8> Pattern(std::size_t len, duetos::u8 seed)
 {
@@ -103,6 +144,18 @@ i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
 {
     if (handle != 0 || buf == nullptr || lba > g_sectors || count > g_sectors - lba)
         return -1;
+    if (g_read_fail_armed && g_read_fail_lba >= lba && g_read_fail_lba < lba + count)
+    {
+        if (!g_read_fail_once)
+            return -1;
+        if (g_read_fail_skip == 0)
+        {
+            g_read_fail_armed = false;
+            g_read_fail_fired = true;
+            return -1;
+        }
+        --g_read_fail_skip;
+    }
     if (g_race_armed && lba == g_race_lba)
     {
         g_race_armed = false;
@@ -117,6 +170,13 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
 {
     if (handle != 0 || buf == nullptr || lba > g_sectors || count > g_sectors - lba)
         return -1;
+    ++g_writes;
+    if (g_write_fail_armed)
+    {
+        if (g_write_budget == 0)
+            return -1;
+        --g_write_budget;
+    }
     const std::size_t bytes = std::size_t(count) * kSectorBytes;
     std::memcpy(&g_disk[static_cast<std::size_t>(lba) * kSectorBytes], buf, bytes);
     if (g_corrupt_armed && bytes >= g_corrupt_match.size() &&
@@ -125,6 +185,21 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
         g_corrupt_armed = false;
         g_corrupt_fired = true;
         g_disk[static_cast<std::size_t>(lba) * kSectorBytes + 3u] ^= 0xFFu;
+    }
+    if (g_vanish_armed && g_writes == g_vanish_at)
+    {
+        g_vanish_armed = false;
+        std::size_t hit = g_disk.size();
+        for (std::size_t off = 0; off + 32u <= g_disk.size(); off += 32u)
+        {
+            if (std::memcmp(&g_disk[off], g_vanish_name, 11u) == 0)
+                hit = off;
+        }
+        if (hit != g_disk.size())
+        {
+            g_disk[hit] = 0xE5u;
+            g_vanish_fired = true;
+        }
     }
     return 0;
 }
@@ -161,6 +236,10 @@ namespace
 // Volume whose lock the SerialWrite shim probes (set by FreshVolume).
 const duetos::fs::fat32::Volume* g_probe_vol = nullptr;
 int g_logged_under_hold = 0;
+// Count only the trash's own lines (each starts with a "[trash] " write).
+// Set for the calls that inject a device fault, where the real FAT32
+// driver compiled into this test may report the I/O error itself.
+bool g_probe_trash_only = false;
 } // namespace
 
 namespace duetos::arch
@@ -176,6 +255,8 @@ void SerialWrite(const char* s)
         duetos::fs::fat32::Fat32EndBestEffortForVolume(g_probe_vol);
         return;
     }
+    if (g_probe_trash_only && std::strncmp(s, "[trash]", 7) != 0)
+        return;
     ++g_logged_under_hold;
     std::fprintf(stderr, "logged under FAT32 volume hold: %s", s);
 }
@@ -195,6 +276,57 @@ void LogAWith2Values(LogLevel, LogArea, const char*, const char*, const char*, u
 }
 } // namespace duetos::core
 
+// ---- Host shims for the kernel symbols canary.cpp references. ----
+
+namespace duetos::arch
+{
+void SerialWriteHex(u64) {}
+} // namespace duetos::arch
+
+namespace duetos::core
+{
+[[noreturn]] void Panic(const char* subsystem, const char* message)
+{
+    std::fprintf(stderr, "PANIC %s: %s\n", subsystem ? subsystem : "?", message ? message : "?");
+    std::abort();
+}
+[[noreturn]] void PanicWithValue(const char* subsystem, const char* message, u64 value)
+{
+    std::fprintf(stderr, "PANIC %s: %s (0x%llx)\n", subsystem ? subsystem : "?", message ? message : "?",
+                 static_cast<unsigned long long>(value));
+    std::abort();
+}
+void RuntimeCheckerNoteCanaryFileTouched() {}
+void RuntimeCheckerNotePersistenceDrop() {}
+Process* CurrentProcess()
+{
+    return nullptr;
+}
+u64 RandomU64()
+{
+    return 0x0123456789ABCDEFULL;
+}
+} // namespace duetos::core
+
+namespace duetos::sched
+{
+void FlagCurrentForKill(KillReason, u32) {}
+} // namespace duetos::sched
+
+namespace duetos::security
+{
+void EventRingPublishKind(EventKind, u32, u64, u64, const char*) {}
+void IrRunbookEmit(EventKind, u32) {}
+} // namespace duetos::security
+
+// The real Files predicates, as the Files worker hands them to the trash.
+namespace duetos::apps::files
+{
+bool FatTargetProtected(const char* path);
+#include "l05_fc4_files_screen_new.inc"
+#include "l05_fc4_files_fat_protected.inc"
+} // namespace duetos::apps::files
+
 namespace
 {
 
@@ -205,6 +337,7 @@ namespace trash = duetos::apps::trash;
 const Volume* FreshVolume()
 {
     g_probe_vol = nullptr;
+    g_probe_trash_only = false;
     (void)Fat32Shutdown();
     g_disk.assign(static_cast<std::size_t>(kFormatSectors) * kSectorBytes, 0u);
     g_sectors = kFormatSectors;
@@ -377,6 +510,783 @@ void TestIdentityMismatchRefusesSiblingFile()
     EXPECT_TRUE(found);
 }
 
+// L05: an item trashed from a subfolder restores into that folder (it used
+// to land in the volume root), via its TRASH/META origin record.
+void TestRestoreReturnsToOriginalFolder()
+{
+    const Volume* v = FreshVolume();
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "SUB"));
+    const char body[] = "from-sub";
+    EXPECT_EQ(Fat32CreateAtPath(v, "SUB/A.TXT", body, sizeof(body) - 1), static_cast<i64>(sizeof(body) - 1));
+    EXPECT_TRUE(trash::TrashMove(v, "/SUB/A.TXT") == trash::MoveResult::Ok);
+
+    // The record is not a trash item: TrashList never shows META.
+    DirEntry listed[8];
+    EXPECT_EQ(trash::TrashList(v, listed, 8), 1u);
+    EXPECT_EQ(std::strcmp(listed[0].name, "A.TXT"), 0);
+
+    EXPECT_TRUE(trash::TrashRestore(v, "A.TXT"));
+    bool found = false;
+    const std::vector<u8> back = ReadAll(v, "SUB/A.TXT", &found);
+    EXPECT_TRUE(found);
+    EXPECT_TRUE(back.size() == sizeof(body) - 1 && std::memcmp(back.data(), body, sizeof(body) - 1) == 0);
+    (void)ReadAll(v, "A.TXT", &found);
+    EXPECT_FALSE(found); // not in the volume root
+    (void)ReadAll(v, "TRASH/A.TXT", &found);
+    EXPECT_FALSE(found);
+    // The record went with the item.
+    EXPECT_EQ(trash::TrashList(v, listed, 8), 0u);
+    DirEntry meta{};
+    EXPECT_TRUE(Fat32LookupPath(v, "TRASH/META", &meta));
+    DirEntry kids[4];
+    EXPECT_EQ(Fat32ListDirByCluster(v, meta.first_cluster, kids, 4), 0u);
+}
+
+// A restore never overwrites, and falls back to the root when the original
+// folder is gone; a later same-named item never inherits a stale record.
+void TestRestoreCollisionAndFallback()
+{
+    const Volume* v = FreshVolume();
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "SUB"));
+    EXPECT_EQ(Fat32CreateAtPath(v, "SUB/B.TXT", "one", 3), static_cast<i64>(3));
+    EXPECT_TRUE(trash::TrashMove(v, "SUB/B.TXT") == trash::MoveResult::Ok);
+
+    // Someone recreated SUB/B.TXT: the restore is refused, the item stays.
+    EXPECT_EQ(Fat32CreateAtPath(v, "SUB/B.TXT", "two", 3), static_cast<i64>(3));
+    EXPECT_FALSE(trash::TrashRestore(v, "B.TXT"));
+    bool found = false;
+    std::vector<u8> now = ReadAll(v, "SUB/B.TXT", &found);
+    EXPECT_TRUE(found && now.size() == 3 && std::memcmp(now.data(), "two", 3) == 0);
+    now = ReadAll(v, "TRASH/B.TXT", &found);
+    EXPECT_TRUE(found && now.size() == 3 && std::memcmp(now.data(), "one", 3) == 0);
+
+    // The original folder is removed: restore lands in the root.
+    EXPECT_TRUE(Fat32DeleteAtPath(v, "SUB/B.TXT"));
+    EXPECT_TRUE(trash::DirRemoveIfEmpty(v, "SUB", nullptr) == trash::MoveResult::Ok);
+    EXPECT_TRUE(trash::TrashRestore(v, "B.TXT"));
+    now = ReadAll(v, "B.TXT", &found);
+    EXPECT_TRUE(found && now.size() == 3 && std::memcmp(now.data(), "one", 3) == 0);
+
+    // Trash it again from the root, drop it for good, then trash a same-named
+    // file from another folder: it restores to ITS folder, not the root.
+    EXPECT_TRUE(trash::TrashMove(v, "B.TXT") == trash::MoveResult::Ok);
+    EXPECT_TRUE(trash::TrashPermDelete(v, "B.TXT"));
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "OTHER"));
+    EXPECT_EQ(Fat32CreateAtPath(v, "OTHER/B.TXT", "new", 3), static_cast<i64>(3));
+    EXPECT_TRUE(trash::TrashMove(v, "OTHER/B.TXT") == trash::MoveResult::Ok);
+    EXPECT_TRUE(trash::TrashRestore(v, "B.TXT"));
+    (void)ReadAll(v, "OTHER/B.TXT", &found);
+    EXPECT_TRUE(found);
+    (void)ReadAll(v, "B.TXT", &found);
+    EXPECT_FALSE(found);
+
+    // TrashEmpty drops the records with the items.
+    EXPECT_TRUE(trash::TrashMove(v, "OTHER/B.TXT") == trash::MoveResult::Ok);
+    EXPECT_EQ(trash::TrashEmpty(v), 1u);
+    DirEntry meta{};
+    EXPECT_TRUE(Fat32LookupPath(v, "TRASH/META", &meta));
+    DirEntry kids[4];
+    EXPECT_EQ(Fat32ListDirByCluster(v, meta.first_cluster, kids, 4), 0u);
+}
+
+// Files COPY / CUT + PASTE and folder DELETE: verified copy keeps the
+// source, a move leaves none, nothing is overwritten, only the listed
+// incarnation is touched, and only an empty folder is removed.
+void TestCopyMoveAndEmptyFolderRemove()
+{
+    const Volume* v = FreshVolume();
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "DST"));
+    std::vector<u8> big(200u * 1024u); // > 64 KiB: the streamed path
+    for (std::size_t i = 0; i < big.size(); ++i)
+        big[i] = static_cast<u8>(i * 7u + 3u);
+    EXPECT_EQ(Fat32CreateAtPath(v, "BIG.BIN", big.data(), big.size()), static_cast<i64>(big.size()));
+
+    EXPECT_TRUE(trash::FileCopy(v, "BIG.BIN", nullptr, "DST/BIG.BIN") == trash::MoveResult::Ok);
+    bool found = false;
+    std::vector<u8> got = ReadAll(v, "DST/BIG.BIN", &found);
+    EXPECT_TRUE(found && got == big);
+    got = ReadAll(v, "BIG.BIN", &found);
+    EXPECT_TRUE(found && got == big); // source untouched
+    EXPECT_TRUE(trash::FileCopy(v, "BIG.BIN", nullptr, "DST/BIG.BIN") == trash::MoveResult::Collision);
+    EXPECT_TRUE(trash::FileMove(v, "BIG.BIN", nullptr, "DST/BIG.BIN") == trash::MoveResult::Collision);
+    EXPECT_TRUE(trash::FileCopy(v, "NOPE.BIN", nullptr, "DST/N.BIN") == trash::MoveResult::Failed);
+    EXPECT_TRUE(trash::FileCopy(v, "DST", nullptr, "DST2") == trash::MoveResult::Failed); // folders refused
+
+    EXPECT_TRUE(trash::FileMove(v, "BIG.BIN", nullptr, "DST/MOVED.BIN") == trash::MoveResult::Ok);
+    got = ReadAll(v, "DST/MOVED.BIN", &found);
+    EXPECT_TRUE(found && got == big);
+    (void)ReadAll(v, "BIG.BIN", &found);
+    EXPECT_FALSE(found);
+
+    // A stale listing (the file was replaced since) is refused.
+    EXPECT_EQ(Fat32CreateAtPath(v, "S.TXT", "old", 3), static_cast<i64>(3));
+    DirEntry listed{};
+    EXPECT_TRUE(Fat32LookupPath(v, "S.TXT", &listed));
+    EXPECT_TRUE(Fat32DeleteAtPath(v, "S.TXT"));
+    EXPECT_EQ(Fat32CreateAtPath(v, "PAD.TXT", "pad", 3), static_cast<i64>(3));
+    EXPECT_EQ(Fat32CreateAtPath(v, "S.TXT", "new", 3), static_cast<i64>(3));
+    DirEntry cur{};
+    EXPECT_TRUE(Fat32LookupPath(v, "S.TXT", &cur));
+    if (cur.slot_pos != listed.slot_pos || cur.slot_gen != listed.slot_gen)
+    {
+        EXPECT_TRUE(trash::FileMove(v, "S.TXT", &listed, "DST/S.TXT") == trash::MoveResult::Failed);
+        (void)ReadAll(v, "DST/S.TXT", &found);
+        EXPECT_FALSE(found);
+    }
+
+    // Folders: one with entries is refused and keeps them; a file is not a
+    // folder; an empty folder goes.
+    EXPECT_TRUE(trash::DirRemoveIfEmpty(v, "DST", nullptr) == trash::MoveResult::NotEmpty);
+    (void)ReadAll(v, "DST/MOVED.BIN", &found);
+    EXPECT_TRUE(found);
+    EXPECT_TRUE(trash::DirRemoveIfEmpty(v, "S.TXT", nullptr) == trash::MoveResult::Failed);
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "EMPTY"));
+    EXPECT_TRUE(trash::DirRemoveIfEmpty(v, "EMPTY", nullptr) == trash::MoveResult::Ok);
+    DirEntry gone{};
+    EXPECT_FALSE(Fat32LookupPath(v, "EMPTY", &gone));
+}
+
+// ---- L05 folder trees: copy / move (rename) / delete of whole folders ----
+
+bool Exists(const Volume* v, const char* path)
+{
+    DirEntry e{};
+    return Fat32LookupPath(v, path, &e);
+}
+
+void Put(const Volume* v, const char* path, const std::vector<u8>& body)
+{
+    EXPECT_EQ(Fat32CreateAtPath(v, path, body.data(), body.size()), static_cast<i64>(body.size()));
+}
+
+bool Holds(const Volume* v, const char* path, const std::vector<u8>& body)
+{
+    bool found = false;
+    const std::vector<u8> got = ReadAll(v, path, &found);
+    return found && got == body;
+}
+
+// SRC/{A.TXT, BIG.BIN (streamed), EMPTY/, SUB/{B.TXT, DEEP/C.TXT}}
+struct Tree
+{
+    std::vector<u8> a = Pattern(11u, 1u);
+    std::vector<u8> big = Pattern(90u * 1024u + 5u, 2u);
+    std::vector<u8> b = Pattern(300u, 3u);
+    std::vector<u8> c = Pattern(4097u, 4u);
+};
+
+Tree PlantTree(const Volume* v)
+{
+    Tree t;
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "SRC"));
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "SRC/EMPTY"));
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "SRC/SUB"));
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "SRC/SUB/DEEP"));
+    Put(v, "SRC/A.TXT", t.a);
+    Put(v, "SRC/BIG.BIN", t.big);
+    Put(v, "SRC/SUB/B.TXT", t.b);
+    Put(v, "SRC/SUB/DEEP/C.TXT", t.c);
+    return t;
+}
+
+bool TreeAt(const Volume* v, const char* root, const Tree& t)
+{
+    const std::string r(root);
+    DirEntry e{};
+    return Holds(v, (r + "/A.TXT").c_str(), t.a) && Holds(v, (r + "/BIG.BIN").c_str(), t.big) &&
+           Holds(v, (r + "/SUB/B.TXT").c_str(), t.b) && Holds(v, (r + "/SUB/DEEP/C.TXT").c_str(), t.c) &&
+           Fat32LookupPath(v, (r + "/EMPTY").c_str(), &e) && (e.attributes & 0x10) != 0;
+}
+
+std::vector<std::string> g_screen_seen;
+const char* g_screen_veto = nullptr; // refuse when a source path ends with this
+
+bool ScreenCb(const char* src, const char* dst, void*)
+{
+    g_screen_seen.push_back(std::string(src) + " -> " + (dst != nullptr ? dst : "(none)"));
+    if (g_screen_veto == nullptr)
+        return false;
+    const std::size_t n = std::strlen(src);
+    const std::size_t m = std::strlen(g_screen_veto);
+    return n >= m && std::strcmp(src + (n - m), g_screen_veto) == 0;
+}
+
+bool Seen(const char* line)
+{
+    for (const std::string& s : g_screen_seen)
+    {
+        if (s == line)
+            return true;
+    }
+    return false;
+}
+
+// A folder with files, a streamed file, an empty folder and nested folders
+// is copied whole and byte for byte; the source stays; nothing is
+// overwritten; a folder cannot be copied into itself.
+void TestFolderCopyCopiesWholeTree()
+{
+    const Volume* v = FreshVolume();
+    const Tree t = PlantTree(v);
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "DST"));
+
+    g_screen_seen.clear();
+    g_screen_veto = nullptr;
+    EXPECT_TRUE(trash::DirCopy(v, "/SRC", nullptr, "/DST/SRC", ScreenCb, nullptr) == trash::MoveResult::Ok);
+    EXPECT_TRUE(TreeAt(v, "DST/SRC", t));
+    EXPECT_TRUE(TreeAt(v, "SRC", t)); // source untouched
+    // The screen saw the folder and every entry, with the path each would get.
+    EXPECT_EQ(g_screen_seen.size(), static_cast<std::size_t>(8));
+    EXPECT_TRUE(Seen("/SRC -> /DST/SRC"));
+    EXPECT_TRUE(Seen("/SRC/SUB/DEEP/C.TXT -> /DST/SRC/SUB/DEEP/C.TXT"));
+
+    EXPECT_TRUE(trash::DirCopy(v, "SRC", nullptr, "DST/SRC") == trash::MoveResult::Collision);
+    EXPECT_TRUE(trash::DirCopy(v, "SRC", nullptr, "SRC") == trash::MoveResult::IntoItself);
+    EXPECT_TRUE(trash::DirCopy(v, "SRC", nullptr, "SRC/SUB/DEEP/IN") == trash::MoveResult::IntoItself);
+    EXPECT_TRUE(trash::DirMove(v, "SRC", nullptr, "SRC/SUB/IN") == trash::MoveResult::IntoItself);
+    EXPECT_FALSE(Exists(v, "SRC/SUB/DEEP/IN"));
+    EXPECT_FALSE(Exists(v, "SRC/SUB/IN"));
+    EXPECT_TRUE(trash::DirCopy(v, "SRC/A.TXT", nullptr, "DST/X") == trash::MoveResult::Failed); // not a folder
+    EXPECT_TRUE(trash::DirCopy(v, "NOPE", nullptr, "DST/X") == trash::MoveResult::Failed);
+    EXPECT_TRUE(trash::DirCopy(v, "SRC", nullptr, "NOPARENT/X") == trash::MoveResult::Failed);
+    EXPECT_FALSE(Exists(v, "DST/X"));
+    EXPECT_TRUE(TreeAt(v, "SRC", t));
+}
+
+// Move to another folder, then rename in place (a move within one parent):
+// the whole tree arrives, the source is gone, and only the listed
+// incarnation is moved.
+void TestFolderMoveAndRename()
+{
+    const Volume* v = FreshVolume();
+    const Tree t = PlantTree(v);
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "DST"));
+    DirEntry listed{};
+    EXPECT_TRUE(Fat32LookupPath(v, "SRC", &listed));
+
+    EXPECT_TRUE(trash::DirMove(v, "/SRC", &listed, "/DST/SRC") == trash::MoveResult::Ok);
+    EXPECT_TRUE(TreeAt(v, "DST/SRC", t));
+    EXPECT_FALSE(Exists(v, "SRC"));
+
+    EXPECT_TRUE(trash::DirMove(v, "/DST/SRC", nullptr, "/DST/RENAMED") == trash::MoveResult::Ok);
+    EXPECT_TRUE(TreeAt(v, "DST/RENAMED", t));
+    EXPECT_FALSE(Exists(v, "DST/SRC"));
+
+    // A folder recreated under the old name is not the listed one.
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "PAD"));
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "SRC"));
+    Put(v, "SRC/NEW.TXT", t.a);
+    DirEntry cur{};
+    EXPECT_TRUE(Fat32LookupPath(v, "SRC", &cur));
+    EXPECT_TRUE(cur.slot_pos != listed.slot_pos || cur.slot_gen != listed.slot_gen);
+    EXPECT_TRUE(trash::DirMove(v, "SRC", &listed, "MOVED") == trash::MoveResult::Failed);
+    EXPECT_TRUE(trash::DirRemoveTree(v, "SRC", &listed) == trash::MoveResult::Failed);
+    EXPECT_TRUE(Holds(v, "SRC/NEW.TXT", t.a));
+    EXPECT_FALSE(Exists(v, "MOVED"));
+}
+
+// DELETE on a folder with entries removes the whole tree; /TRASH and
+// non-folders are refused.
+void TestFolderRemoveTree()
+{
+    const Volume* v = FreshVolume();
+    const Tree t = PlantTree(v);
+    Put(v, "KEEP.TXT", t.b);
+    EXPECT_TRUE(trash::TrashMove(v, "KEEP.TXT") == trash::MoveResult::Ok); // makes /TRASH + its record
+
+    EXPECT_TRUE(trash::DirRemoveTree(v, "/SRC", nullptr) == trash::MoveResult::Ok);
+    EXPECT_FALSE(Exists(v, "SRC"));
+    EXPECT_TRUE(trash::DirRemoveTree(v, "/SRC", nullptr) == trash::MoveResult::Failed); // gone
+
+    EXPECT_TRUE(trash::DirRemoveTree(v, "TRASH", nullptr) == trash::MoveResult::Blocked);
+    EXPECT_TRUE(trash::DirMove(v, "/TRASH", nullptr, "/BIN2") == trash::MoveResult::Blocked);
+    EXPECT_TRUE(Holds(v, "TRASH/KEEP.TXT", t.b));
+    EXPECT_FALSE(Exists(v, "BIN2"));
+    EXPECT_TRUE(trash::TrashRestore(v, "KEEP.TXT"));
+    EXPECT_TRUE(trash::DirRemoveTree(v, "KEEP.TXT", nullptr) == trash::MoveResult::Failed); // a file
+    EXPECT_TRUE(Holds(v, "KEEP.TXT", t.b));
+
+    // An empty folder goes the same way.
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "EMPTY"));
+    EXPECT_TRUE(trash::DirRemoveTree(v, "EMPTY", nullptr) == trash::MoveResult::Ok);
+    EXPECT_FALSE(Exists(v, "EMPTY"));
+}
+
+// One refused entry anywhere in the tree refuses the whole verb before
+// anything is changed.
+void TestFolderScreenVetoChangesNothing()
+{
+    const Volume* v = FreshVolume();
+    const Tree t = PlantTree(v);
+    g_screen_veto = "/DEEP/C.TXT";
+    EXPECT_TRUE(trash::DirCopy(v, "SRC", nullptr, "COPY", ScreenCb, nullptr) == trash::MoveResult::Blocked);
+    EXPECT_TRUE(trash::DirMove(v, "SRC", nullptr, "MOVED", ScreenCb, nullptr) == trash::MoveResult::Blocked);
+    EXPECT_TRUE(trash::DirRemoveTree(v, "SRC", nullptr, ScreenCb, nullptr) == trash::MoveResult::Blocked);
+    EXPECT_FALSE(Exists(v, "COPY"));
+    EXPECT_FALSE(Exists(v, "MOVED"));
+    EXPECT_TRUE(TreeAt(v, "SRC", t));
+    g_screen_veto = "SRC"; // the folder itself
+    EXPECT_TRUE(trash::DirRemoveTree(v, "SRC", nullptr, ScreenCb, nullptr) == trash::MoveResult::Blocked);
+    EXPECT_TRUE(TreeAt(v, "SRC", t));
+    g_screen_veto = nullptr;
+}
+
+// Lets `path` through the first time it is asked about (the check pass),
+// refuses it from then on: an entry the check pass did not get to see.
+struct LateVeto
+{
+    const char* path;
+    int asked;
+};
+
+bool LateVetoCb(const char* src, const char*, void* ctx)
+{
+    auto* late = static_cast<LateVeto*>(ctx);
+    if (std::strcmp(src, late->path) != 0)
+        return false;
+    return late->asked++ != 0;
+}
+
+// An unreadable folder is never "empty": the emptiness probe and the tree
+// verbs fail closed (Failed) and the folder survives.
+//
+// Discriminating design: Fat32RmdirAtPath refuses a non-empty folder and one
+// whose chain it cannot read, so a persistent fault (or a non-empty folder)
+// ends in Failed even when the listing error is misread as "empty". The two
+// versions only differ for a genuinely EMPTY folder whose directory cluster
+// fails on the listing read alone: the legacy listing returned 0 on error,
+// so the probe took the "empty" path and the following rmdir (cluster
+// readable again) removed the folder and answered Ok. The fault is therefore
+// one-shot and swept over every covering read k = 0, 1, ...: whichever read
+// is the listing, the answer must not be Ok and the folder must survive.
+void TestUnreadableFolderIsNotTakenForEmpty()
+{
+    // Persistent fault on a non-empty folder: never Ok, contents survive.
+    {
+        const Volume* v = FreshVolume();
+        EXPECT_TRUE(Fat32MkdirAtPath(v, "SUB"));
+        const std::vector<u8> body = Pattern(40u, 3u);
+        Put(v, "SUB/A.TXT", body);
+        DirEntry sub{};
+        EXPECT_TRUE(Fat32LookupPath(v, "SUB", &sub));
+        g_read_fail_lba = u64(v->data_start_sector) + u64(sub.first_cluster - 2u) * v->sectors_per_cluster;
+        g_read_fail_once = false;
+        g_read_fail_armed = true;
+        EXPECT_TRUE(trash::DirRemoveIfEmpty(v, "SUB", nullptr) == trash::MoveResult::Failed);
+        EXPECT_TRUE(trash::DirRemoveTree(v, "SUB", nullptr, ScreenCb, nullptr) != trash::MoveResult::Ok);
+        g_read_fail_armed = false;
+        EXPECT_TRUE(Holds(v, "SUB/A.TXT", body));
+    }
+    // One-shot fault swept over the covering reads of an EMPTY folder.
+    for (int verb = 0; verb < 2; ++verb)
+    {
+        u32 fired_count = 0;
+        for (u32 k = 0; k < 16u; ++k)
+        {
+            const Volume* v = FreshVolume();
+            EXPECT_TRUE(Fat32MkdirAtPath(v, "SUB"));
+            DirEntry sub{};
+            EXPECT_TRUE(Fat32LookupPath(v, "SUB", &sub));
+            g_read_fail_lba = u64(v->data_start_sector) + u64(sub.first_cluster - 2u) * v->sectors_per_cluster;
+            g_read_fail_once = true;
+            g_read_fail_skip = k;
+            g_read_fail_fired = false;
+            g_read_fail_armed = true;
+            const trash::MoveResult r = verb == 0 ? trash::DirRemoveIfEmpty(v, "SUB", nullptr)
+                                                  : trash::DirRemoveTree(v, "SUB", nullptr, ScreenCb, nullptr);
+            const bool fired = g_read_fail_fired;
+            g_read_fail_armed = false;
+            g_read_fail_once = false;
+            if (!fired)
+                break; // fewer than k+1 covering reads: the sweep is complete
+            ++fired_count;
+            EXPECT_TRUE(r != trash::MoveResult::Ok);
+            EXPECT_TRUE(Exists(v, "SUB"));
+        }
+        EXPECT_TRUE(fired_count >= 1u);
+    }
+}
+
+// L05 fix cycle 1: a delete has no copy to compare against, so every entry
+// is offered to the screen once more at the moment it is removed, and a
+// refusal there keeps it (and its folders) and reports Partial. Pre-fix the remove pass asked
+// nobody: the file was deleted and the verb said Ok.
+void TestFolderRemoveScreensAgainAtRemoval()
+{
+    const Volume* v = FreshVolume();
+    const Tree t = PlantTree(v);
+    LateVeto late{"SRC/SUB/DEEP/C.TXT", 0};
+    EXPECT_TRUE(trash::DirRemoveTree(v, "SRC", nullptr, LateVetoCb, &late) == trash::MoveResult::Partial);
+    EXPECT_TRUE(late.asked >= 2); // seen by the check pass, refused at removal
+    EXPECT_TRUE(Holds(v, "SRC/SUB/DEEP/C.TXT", t.c));
+    // The same for a folder (SUB/DEEP: SRC/EMPTY has gone by then).
+    v = FreshVolume();
+    (void)PlantTree(v);
+    LateVeto late_dir{"SRC/SUB/DEEP", 0};
+    EXPECT_TRUE(trash::DirRemoveTree(v, "SRC", nullptr, LateVetoCb, &late_dir) == trash::MoveResult::Partial);
+    EXPECT_TRUE(Exists(v, "SRC/SUB/DEEP"));
+    EXPECT_FALSE(Exists(v, "SRC/EMPTY"));
+    // L05 fix cycle 2: SRC/EMPTY is the first entry the remove pass
+    // reaches. Refused there, nothing has been removed: the whole tree is
+    // still in place and the answer is Blocked ("nothing changed"), not
+    // Partial - Files would say part of the folder is left and drop the
+    // user to the root for nothing. Pre-fix this was Partial.
+    v = FreshVolume();
+    const Tree whole = PlantTree(v);
+    LateVeto late_first{"SRC/EMPTY", 0};
+    EXPECT_TRUE(trash::DirRemoveTree(v, "SRC", nullptr, LateVetoCb, &late_first) == trash::MoveResult::Blocked);
+    EXPECT_TRUE(late_first.asked >= 2);
+    EXPECT_TRUE(TreeAt(v, "SRC", whole));
+    // With nothing refused the tree goes whole.
+    EXPECT_TRUE(trash::DirRemoveTree(v, "SRC", nullptr, ScreenCb, nullptr) == trash::MoveResult::Ok);
+    EXPECT_FALSE(Exists(v, "SRC"));
+}
+
+// L05 fix cycle 3: the restore target comes from the origin record, not
+// from the caller, so the caller's veto is asked about it under the hold
+// that then moves the item. A refusal leaves the item and its record in the
+// trash; the root fallback is screened the same way.
+std::string g_restore_src;
+std::string g_restore_dst;
+bool g_restore_veto = false;
+
+bool RestoreScreenCb(const char* src, const char* dst, void*)
+{
+    g_restore_src = src;
+    g_restore_dst = (dst != nullptr) ? dst : "(none)";
+    return g_restore_veto;
+}
+
+bool EndsWith(const std::string& s, const char* tail)
+{
+    const std::size_t n = std::strlen(tail);
+    return s.size() >= n && s.compare(s.size() - n, n, tail) == 0;
+}
+
+void TestRestoreTargetIsScreened()
+{
+    const Volume* v = FreshVolume();
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "SUB"));
+    const std::vector<u8> body = Pattern(40u, 9u);
+    Put(v, "SUB/A.TXT", body);
+    EXPECT_TRUE(trash::TrashMove(v, "/SUB/A.TXT") == trash::MoveResult::Ok);
+
+    // Refused: nothing moves, and the record still says where it came from.
+    g_restore_veto = true;
+    g_restore_src.clear();
+    g_restore_dst.clear();
+    EXPECT_TRUE(trash::TrashRestoreScreened(v, "A.TXT", RestoreScreenCb) == trash::MoveResult::Blocked);
+    EXPECT_TRUE(EndsWith(g_restore_src, "TRASH/A.TXT"));
+    EXPECT_TRUE(EndsWith(g_restore_dst, "SUB/A.TXT")); // the record's folder, not the root
+    EXPECT_TRUE(Holds(v, "TRASH/A.TXT", body));
+    EXPECT_FALSE(Exists(v, "SUB/A.TXT"));
+    EXPECT_FALSE(Exists(v, "A.TXT"));
+
+    // Allowed: it goes back to its folder (the refusal kept the record).
+    g_restore_veto = false;
+    EXPECT_TRUE(trash::TrashRestoreScreened(v, "A.TXT", RestoreScreenCb) == trash::MoveResult::Ok);
+    EXPECT_TRUE(Holds(v, "SUB/A.TXT", body));
+    EXPECT_FALSE(Exists(v, "A.TXT"));
+    EXPECT_FALSE(Exists(v, "TRASH/A.TXT"));
+
+    // The root fallback (the original folder is gone) is screened too.
+    EXPECT_TRUE(trash::TrashMove(v, "SUB/A.TXT") == trash::MoveResult::Ok);
+    EXPECT_TRUE(trash::DirRemoveIfEmpty(v, "SUB", nullptr) == trash::MoveResult::Ok);
+    g_restore_veto = true;
+    g_restore_dst.clear();
+    EXPECT_TRUE(trash::TrashRestoreScreened(v, "A.TXT", RestoreScreenCb) == trash::MoveResult::Blocked);
+    EXPECT_EQ(g_restore_dst, std::string("A.TXT"));
+    EXPECT_TRUE(Holds(v, "TRASH/A.TXT", body));
+    EXPECT_FALSE(Exists(v, "A.TXT"));
+    g_restore_veto = false;
+
+    // A collision is told apart from a refusal; the unscreened verb is unchanged.
+    Put(v, "A.TXT", Pattern(3u, 1u));
+    EXPECT_TRUE(trash::TrashRestoreScreened(v, "A.TXT", RestoreScreenCb) == trash::MoveResult::Collision);
+    EXPECT_FALSE(trash::TrashRestore(v, "A.TXT"));
+    EXPECT_TRUE(Fat32DeleteAtPath(v, "A.TXT"));
+    EXPECT_TRUE(trash::TrashRestore(v, "A.TXT"));
+    EXPECT_TRUE(Holds(v, "A.TXT", body));
+}
+
+// L05 fix cycle 4: the restore target the trash hands the screen has no
+// leading '/' (trash_origin.h DecodeRecord strips it; the root fallback is
+// the bare name), while the canary / persistence registries name folders
+// from the volume root ("/canary/", "/etc/init.d/", "/init.cfg"). The real
+// predicate over the real matchers must refuse that spelling too: before
+// the fix every '/'-anchored rule let the restore through.
+bool RealRestoreScreenCb(const char* src, const char* dst, void* ctx)
+{
+    g_restore_src = src;
+    g_restore_dst = (dst != nullptr) ? dst : "(none)";
+    return duetos::apps::files::TreeScreenNewPath(src, dst, ctx);
+}
+
+void TestRestoreScreenRefusesAnchoredProtectedPaths()
+{
+    namespace sec = duetos::security;
+    using duetos::apps::files::FatTargetProtected;
+    const Volume* v = FreshVolume();
+    const std::vector<u8> body = Pattern(40u, 11u);
+    EXPECT_EQ(sec::PersistenceModeRead(), sec::PersistenceMode::Advisory);
+
+    // The predicate gives one answer for every spelling of a volume path.
+    static const char* const kPersist[] = {
+        "etc/init.d/X.TXT",       "etc/rc.d/X.TXT", "etc/systemd/X.TXT", ".duetos/autostart/RUN.CFG",
+        ".duetos/services/S.CFG", "init.cfg",       "INIT.CFG",          "duetos/run/A.TXT",
+        "ETC/INIT.D/X.TXT",
+    };
+    static const char* const kCanary[] = {"canary/A.TXT", "CANARY/A.TXT", "canary/SUB/B.TXT", "SUB/WALLET.DAT"};
+    static const char* const kPlain[] = {"A.TXT", "SUB/A.TXT", "ETC/A.TXT", "CANARYX/A.TXT", "INITX.CFG"};
+    for (int deny = 0; deny < 2; ++deny)
+    {
+        sec::PersistenceSetMode(deny != 0 ? sec::PersistenceMode::Deny : sec::PersistenceMode::Advisory);
+        for (const char* bare : kPersist)
+        {
+            const std::string led = std::string("/") + bare;
+            const std::string back = std::string("\\") + bare;
+            EXPECT_EQ(FatTargetProtected(bare), deny != 0);
+            EXPECT_EQ(FatTargetProtected(led.c_str()), deny != 0);
+            EXPECT_EQ(FatTargetProtected(back.c_str()), deny != 0);
+        }
+        for (const char* bare : kCanary)
+        {
+            const std::string led = std::string("/") + bare;
+            EXPECT_TRUE(FatTargetProtected(bare));
+            EXPECT_TRUE(FatTargetProtected(led.c_str()));
+        }
+        for (const char* bare : kPlain)
+        {
+            const std::string led = std::string("/") + bare;
+            EXPECT_FALSE(FatTargetProtected(bare));
+            EXPECT_FALSE(FatTargetProtected(led.c_str()));
+        }
+    }
+    EXPECT_FALSE(FatTargetProtected(nullptr));
+    EXPECT_FALSE(FatTargetProtected(""));
+    // A path too long for the matchers to judge whole is refused.
+    EXPECT_TRUE(FatTargetProtected(std::string(1100u, 'A').c_str()));
+    EXPECT_FALSE(FatTargetProtected(std::string(1000u, 'A').c_str()));
+
+    // Subfolder record -> a persistence path. Trashed while the rule was
+    // Advisory; the restore is asked for under Deny.
+    sec::PersistenceSetMode(sec::PersistenceMode::Advisory);
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "ETC"));
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "ETC/INIT.D"));
+    Put(v, "ETC/INIT.D/X.TXT", body);
+    EXPECT_TRUE(trash::TrashMove(v, "/ETC/INIT.D/X.TXT") == trash::MoveResult::Ok);
+    sec::PersistenceSetMode(sec::PersistenceMode::Deny);
+    g_restore_dst.clear();
+    EXPECT_TRUE(trash::TrashRestoreScreened(v, "X.TXT", RealRestoreScreenCb) == trash::MoveResult::Blocked);
+    EXPECT_EQ(g_restore_dst, std::string("ETC/INIT.D/X.TXT")); // the exact, slash-less string
+    EXPECT_TRUE(Holds(v, "TRASH/X.TXT", body));
+    EXPECT_FALSE(Exists(v, "ETC/INIT.D/X.TXT"));
+    // The rule is the paste rule: only while the mode is Deny. The refusal
+    // kept the record, so the item still goes back to its folder.
+    sec::PersistenceSetMode(sec::PersistenceMode::Advisory);
+    EXPECT_TRUE(trash::TrashRestoreScreened(v, "X.TXT", RealRestoreScreenCb) == trash::MoveResult::Ok);
+    EXPECT_TRUE(Holds(v, "ETC/INIT.D/X.TXT", body));
+
+    // Subfolder record -> the canary folder: refused in every mode.
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "CANARY"));
+    Put(v, "CANARY/C.TXT", body);
+    EXPECT_TRUE(trash::TrashMove(v, "CANARY/C.TXT") == trash::MoveResult::Ok);
+    g_restore_dst.clear();
+    EXPECT_TRUE(trash::TrashRestoreScreened(v, "C.TXT", RealRestoreScreenCb) == trash::MoveResult::Blocked);
+    EXPECT_EQ(g_restore_dst, std::string("CANARY/C.TXT"));
+    EXPECT_TRUE(Holds(v, "TRASH/C.TXT", body));
+    EXPECT_FALSE(Exists(v, "CANARY/C.TXT"));
+
+    // Root fallback (the original folder is gone): the target is the bare
+    // name, here a protected root file.
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "SUB"));
+    Put(v, "SUB/INIT.CFG", body);
+    EXPECT_TRUE(trash::TrashMove(v, "SUB/INIT.CFG") == trash::MoveResult::Ok);
+    EXPECT_TRUE(trash::DirRemoveIfEmpty(v, "SUB", nullptr) == trash::MoveResult::Ok);
+    sec::PersistenceSetMode(sec::PersistenceMode::Deny);
+    g_restore_dst.clear();
+    EXPECT_TRUE(trash::TrashRestoreScreened(v, "INIT.CFG", RealRestoreScreenCb) == trash::MoveResult::Blocked);
+    EXPECT_EQ(g_restore_dst, std::string("INIT.CFG"));
+    EXPECT_TRUE(Holds(v, "TRASH/INIT.CFG", body));
+    EXPECT_FALSE(Exists(v, "INIT.CFG"));
+
+    // An ordinary item still restores under Deny (origin and root fallback).
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "SUB"));
+    Put(v, "SUB/P.TXT", body);
+    EXPECT_TRUE(trash::TrashMove(v, "SUB/P.TXT") == trash::MoveResult::Ok);
+    EXPECT_TRUE(trash::TrashRestoreScreened(v, "P.TXT", RealRestoreScreenCb) == trash::MoveResult::Ok);
+    EXPECT_EQ(g_restore_dst, std::string("SUB/P.TXT"));
+    EXPECT_TRUE(Holds(v, "SUB/P.TXT", body));
+    EXPECT_TRUE(trash::TrashMove(v, "SUB/P.TXT") == trash::MoveResult::Ok);
+    EXPECT_TRUE(trash::DirRemoveIfEmpty(v, "SUB", nullptr) == trash::MoveResult::Ok);
+    EXPECT_TRUE(trash::TrashRestoreScreened(v, "P.TXT", RealRestoreScreenCb) == trash::MoveResult::Ok);
+    EXPECT_EQ(g_restore_dst, std::string("P.TXT"));
+    EXPECT_TRUE(Holds(v, "P.TXT", body));
+
+    sec::PersistenceSetMode(sec::PersistenceMode::Advisory);
+}
+
+// L05 fix cycle 3: a folder move removes each source entry only once its
+// copy is found at the destination (trash.cpp TreeRemoveHeld, the mirror
+// check). Here OUT/A.TXT is lost after the copy pass finished: the remove
+// pass must stop at SRC/A.TXT and keep it, so the file is never in neither
+// place. Without the check the source goes too and the move says Ok.
+void TestFolderMoveKeepsSourceWhoseCopyVanished()
+{
+    const Volume* v = FreshVolume();
+    Tree t = PlantTree(v);
+    g_writes = 0;
+    EXPECT_TRUE(trash::DirCopy(v, "SRC", nullptr, "OUT") == trash::MoveResult::Ok);
+    const u64 copy_writes = g_writes;
+
+    v = FreshVolume();
+    t = PlantTree(v);
+    g_probe_trash_only = true;
+    g_writes = 0;
+    // The first write of the remove pass belongs to SRC/EMPTY, the first
+    // entry of SRC; A.TXT is reached after EMPTY and SUB are gone.
+    g_vanish_at = copy_writes + 1u;
+    g_vanish_name = "A       TXT";
+    g_vanish_fired = false;
+    g_vanish_armed = true;
+    const trash::MoveResult moved = trash::DirMove(v, "SRC", nullptr, "OUT");
+    g_vanish_armed = false;
+    EXPECT_TRUE(g_vanish_fired);
+    EXPECT_FALSE(Exists(v, "OUT/A.TXT")); // the copy that was lost
+    EXPECT_TRUE(moved == trash::MoveResult::Partial);
+    EXPECT_TRUE(Holds(v, "SRC/A.TXT", t.a)); // its source was not removed
+    // Entries whose copy was found went as usual before the stop.
+    EXPECT_FALSE(Exists(v, "SRC/SUB"));
+    EXPECT_TRUE(Holds(v, "OUT/SUB/B.TXT", t.b));
+    EXPECT_TRUE(Holds(v, "OUT/SUB/DEEP/C.TXT", t.c));
+}
+
+// L05 fix cycle 1: a folder move / delete that stops while the source is
+// being removed has changed the disk (entries are gone; a move's copy is
+// complete). That is MoveResult::Partial, not the Failed of a refusal that
+// touched nothing, so Files lists again and says what is left. Pre-fix
+// both were Failed.
+void TestFolderRemoveStoppedPartWayIsPartial()
+{
+    // Writes of the copy phase alone, and of a whole move, on identical
+    // volumes: a budget between the two stops the device inside the remove.
+    const Volume* v = FreshVolume();
+    Tree t = PlantTree(v);
+    g_writes = 0;
+    EXPECT_TRUE(trash::DirCopy(v, "SRC", nullptr, "OUT") == trash::MoveResult::Ok);
+    const u64 copy_writes = g_writes;
+    v = FreshVolume();
+    t = PlantTree(v);
+    g_writes = 0;
+    EXPECT_TRUE(trash::DirMove(v, "SRC", nullptr, "OUT") == trash::MoveResult::Ok);
+    const u64 move_writes = g_writes;
+    EXPECT_TRUE(move_writes >= copy_writes + 4u);
+
+    v = FreshVolume();
+    t = PlantTree(v);
+    // The under-hold probe is about the trash's own logging: with a device
+    // fault injected only the trash's line counts, so the Partial outcome
+    // is covered too (it must be logged after the hold is released).
+    g_probe_trash_only = true;
+    g_write_budget = copy_writes + (move_writes - copy_writes) / 2u;
+    g_write_fail_armed = true;
+    const trash::MoveResult moved = trash::DirMove(v, "SRC", nullptr, "OUT");
+    g_write_fail_armed = false;
+    EXPECT_TRUE(moved == trash::MoveResult::Partial);
+    EXPECT_TRUE(TreeAt(v, "OUT", t)); // the copy is whole: never neither
+
+    // A delete stopped the same way.
+    v = FreshVolume();
+    t = PlantTree(v);
+    g_writes = 0;
+    EXPECT_TRUE(trash::DirRemoveTree(v, "SRC", nullptr) == trash::MoveResult::Ok);
+    const u64 remove_writes = g_writes;
+    EXPECT_TRUE(remove_writes >= 4u);
+    v = FreshVolume();
+    t = PlantTree(v);
+    g_probe_trash_only = true;
+    g_write_budget = remove_writes / 2u;
+    g_write_fail_armed = true;
+    const trash::MoveResult removed = trash::DirRemoveTree(v, "SRC", nullptr);
+    g_write_fail_armed = false;
+    EXPECT_TRUE(removed == trash::MoveResult::Partial);
+
+    // A refusal before anything changed is still not Partial.
+    v = FreshVolume();
+    t = PlantTree(v);
+    EXPECT_TRUE(trash::DirRemoveTree(v, "NOPE", nullptr) == trash::MoveResult::Failed);
+    EXPECT_TRUE(trash::DirMove(v, "SRC", nullptr, "SRC/SUB/IN") == trash::MoveResult::IntoItself);
+    EXPECT_TRUE(TreeAt(v, "SRC", t));
+}
+
+// A copy that reaches the disk wrong deep in the tree fails the whole
+// verb: the partial copy is removed and the source keeps every byte, for
+// a copy and for a move alike.
+void TestFolderCopyFailureRollsBack()
+{
+    const Volume* v = FreshVolume();
+    const Tree t = PlantTree(v);
+    const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
+    const std::size_t at = static_cast<std::size_t>(3u * cluster_bytes);
+    EXPECT_TRUE(at + 32u < t.big.size());
+    for (int round = 0; round < 2; ++round)
+    {
+        g_corrupt_match.assign(t.big.begin() + static_cast<std::ptrdiff_t>(at),
+                               t.big.begin() + static_cast<std::ptrdiff_t>(at + 32u));
+        g_corrupt_fired = false;
+        g_corrupt_armed = true;
+        const trash::MoveResult rc =
+            (round == 0) ? trash::DirCopy(v, "SRC", nullptr, "OUT") : trash::DirMove(v, "SRC", nullptr, "OUT");
+        EXPECT_TRUE(rc == trash::MoveResult::Failed);
+        EXPECT_TRUE(g_corrupt_fired);
+        g_corrupt_armed = false;
+        EXPECT_FALSE(Exists(v, "OUT"));
+        EXPECT_TRUE(TreeAt(v, "SRC", t));
+    }
+}
+
+// Bounds are checked before anything is changed: a tree deeper than
+// kTreeMaxDepth or a folder with kTreeListCap entries is refused whole.
+void TestFolderBoundsRefuseBeforeChanging()
+{
+    const Volume* v = FreshVolume();
+    const std::vector<u8> body = Pattern(9u, 7u);
+    std::string path = "D0";
+    EXPECT_TRUE(Fat32MkdirAtPath(v, path.c_str()));
+    for (u32 i = 1; i < trash::kTreeMaxDepth; ++i) // D0 + 15 nested = kTreeMaxDepth levels
+    {
+        path += "/N";
+        EXPECT_TRUE(Fat32MkdirAtPath(v, path.c_str()));
+    }
+    Put(v, (path + "/LEAF.TXT").c_str(), body);
+    EXPECT_TRUE(trash::DirCopy(v, "D0", nullptr, "D0COPY") == trash::MoveResult::Ok);
+    std::string copy_leaf = "D0COPY" + path.substr(2) + "/LEAF.TXT";
+    EXPECT_TRUE(Holds(v, copy_leaf.c_str(), body));
+
+    EXPECT_TRUE(Fat32MkdirAtPath(v, (path + "/N").c_str())); // one level too deep
+    EXPECT_TRUE(trash::DirCopy(v, "D0", nullptr, "D0DEEP") == trash::MoveResult::TooBig);
+    EXPECT_TRUE(trash::DirMove(v, "D0", nullptr, "D0DEEP") == trash::MoveResult::TooBig);
+    EXPECT_TRUE(trash::DirRemoveTree(v, "D0", nullptr) == trash::MoveResult::TooBig);
+    EXPECT_FALSE(Exists(v, "D0DEEP"));
+    EXPECT_TRUE(Holds(v, (path + "/LEAF.TXT").c_str(), body));
+
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "WIDE"));
+    for (u32 i = 0; i + 1 < trash::kTreeListCap; ++i)
+    {
+        char name[32];
+        std::snprintf(name, sizeof(name), "WIDE/F%03u.TXT", i);
+        Put(v, name, body);
+    }
+    EXPECT_TRUE(trash::DirCopy(v, "WIDE", nullptr, "WIDE2") == trash::MoveResult::Ok); // kTreeListCap - 1 fits
+    EXPECT_TRUE(Holds(v, "WIDE2/F126.TXT", body));
+    Put(v, "WIDE/LAST.TXT", body); // kTreeListCap entries: the listing may be cut
+    EXPECT_TRUE(trash::DirCopy(v, "WIDE", nullptr, "WIDE3") == trash::MoveResult::TooBig);
+    EXPECT_TRUE(trash::DirRemoveTree(v, "WIDE", nullptr) == trash::MoveResult::TooBig);
+    EXPECT_FALSE(Exists(v, "WIDE3"));
+    EXPECT_TRUE(Holds(v, "WIDE/F000.TXT", body));
+    EXPECT_TRUE(Holds(v, "WIDE/LAST.TXT", body));
+}
+
 } // namespace
 
 int main()
@@ -386,6 +1296,21 @@ int main()
     TestSubdirectoryPathMovesThatFile();
     TestCorruptedCopyKeepsSourceAndDropsCopy();
     TestIdentityMismatchRefusesSiblingFile();
+    TestRestoreReturnsToOriginalFolder();
+    TestRestoreCollisionAndFallback();
+    TestRestoreTargetIsScreened();
+    TestRestoreScreenRefusesAnchoredProtectedPaths();
+    TestCopyMoveAndEmptyFolderRemove();
+    TestFolderCopyCopiesWholeTree();
+    TestFolderMoveAndRename();
+    TestFolderRemoveTree();
+    TestFolderScreenVetoChangesNothing();
+    TestUnreadableFolderIsNotTakenForEmpty();
+    TestFolderRemoveScreensAgainAtRemoval();
+    TestFolderRemoveStoppedPartWayIsPartial();
+    TestFolderMoveKeepsSourceWhoseCopyVanished();
+    TestFolderCopyFailureRollsBack();
+    TestFolderBoundsRefuseBeforeChanging();
     // Every failure path above logs; none of it may run under the hold.
     EXPECT_EQ(g_logged_under_hold, 0);
     return ::duetos_host_test::finish_main("trash_w2m");

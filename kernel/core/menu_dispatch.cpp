@@ -27,7 +27,8 @@
  *            47 delete (ramfs, disabled). Lives just after the
  *            power band so the Files surface fits inside the
  *            30..49 window reserved in Compositor.md.
- *   50..59   system shortcuts — screenshot, ...
+ *   50..59   system shortcuts: 50 screenshot, 51 toggle on-screen
+ *            keyboard.
  *   60..69   bespoke viewer windows — net status, device manager,
  *            firewall, ...
  *   100+     app launcher band (action - 100 -> ThemeRole).
@@ -44,6 +45,7 @@
 #include "apps/firewall.h"
 #include "apps/netstatus.h"
 #include "apps/screenshot.h"
+#include "apps/shortcut_table.h"
 #include "apps/terminal.h"
 #include "arch/x86_64/serial.h"
 #include "core/init.h"
@@ -53,11 +55,13 @@
 #include "drivers/video/dialog.h"
 #include "drivers/video/modal_input.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/osk.h"
 #include "drivers/video/start_menu_apps.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
 #include "fs/fat32.h"
 #include "fs/ramfs.h"
+#include "i18n/live_ui_hooks.h"
 #include "mm/address_space.h"
 #include "mm/kheap.h"
 #include "power/reboot.h"
@@ -79,6 +83,53 @@ namespace duetos::core
 // CapSetUserLaunch() and RamfsSandboxRoot().
 constexpr duetos::u64 kAppsLaunchFrames = 16384;
 
+namespace
+{
+
+// Terminal context menu PASTE: clipboard text goes to the Terminal's input.
+// Two rules, both fail closed:
+//  - A paste never submits. Only printable ASCII is fed; CR / LF and every
+//    other control byte are dropped here, because TerminalFeedChar turns a
+//    newline into ShellSubmit (and Backspace / Ctrl+L into edits).
+//  - Clipboard text the local console did not write (a drsh desktop client,
+//    a ring-3 process, a Remote history rotate: WindowClipboardIsRemoteOrigin)
+//    is fed on the Remote line, so the shell marks the line Remote
+//    (ShellRemoteEditScope) and a later Local Enter runs it bound Remote,
+//    never with the console's authority. If the Remote bind fails, or the
+//    caller is on some other line, nothing is pasted.
+// Caller holds the compositor lock (clipboard text and origin are read in one
+// hold); task context. The bind takes g_auth_lock and g_sched_lock under it,
+// the same nesting as the admin checks in DispatchMenuAction.
+void TerminalPasteClipboard()
+{
+    char clip[256];
+    const bool remote_origin = duetos::drivers::video::WindowClipboardIsRemoteOrigin();
+    const duetos::u32 n = duetos::drivers::video::WindowClipboardGetText(clip, sizeof(clip));
+    const duetos::core::AuthChannel own_line = duetos::core::DesktopInputChannel();
+    if (remote_origin && own_line != duetos::core::AuthChannel::Local && own_line != duetos::core::AuthChannel::Remote)
+    {
+        duetos::arch::SerialWrite("[ui] terminal paste dropped: not a desktop line\n");
+        return;
+    }
+    duetos::core::DesktopInputLine remote_line(remote_origin && own_line == duetos::core::AuthChannel::Local);
+    if (!remote_line.ok())
+    {
+        duetos::arch::SerialWrite("[ui] terminal paste dropped: remote line bind failed\n");
+        return;
+    }
+    for (duetos::u32 i = 0; i < n; ++i)
+    {
+        const char c = clip[i];
+        if (c < 0x20 || c > 0x7E)
+        {
+            continue;
+        }
+        (void)duetos::apps::terminal::TerminalFeedChar(c);
+    }
+}
+
+} // namespace
+
 void MenuReboot()
 {
     if (!duetos::core::AuthLocalConsoleIsAdmin())
@@ -88,7 +139,8 @@ void MenuReboot()
         return;
     }
     duetos::arch::SerialWrite("[ui] menu fire reboot\n");
-    duetos::core::SessionRestoreSave();
+    // KernelReboot saves the session and flushes storage first
+    // (power/shutdown.h "session-restore" hook).
     duetos::core::KernelReboot();
 }
 
@@ -101,112 +153,28 @@ void MenuShutdown()
         return;
     }
     duetos::arch::SerialWrite("[ui] menu fire shutdown\n");
-    duetos::core::SessionRestoreSave();
+    // KernelHalt saves the session and flushes storage first.
     duetos::core::KernelHalt();
 }
 
 void PrintShortcutHelp()
 {
+    // Same rows as the F1 Help window: both render apps/shortcut_table.h.
+    using duetos::apps::help::kShortcutRowCount;
+    using duetos::apps::help::kShortcutRows;
+    using duetos::drivers::video::ConsoleWrite;
     using duetos::drivers::video::ConsoleWriteln;
     ConsoleWriteln("");
     ConsoleWriteln("==== DUETOS QUICK REFERENCE ===================");
-    ConsoleWriteln("  GETTING STARTED");
-    ConsoleWriteln("    CLICK [START] OR PRESS CTRL+ESC TO LAUNCH APPS");
-    ConsoleWriteln("    CLICK A TASKBAR TAB TO RAISE THAT WINDOW");
-    ConsoleWriteln("    DRAG A TITLE BAR TO MOVE A WINDOW");
-    ConsoleWriteln("    CLICK [X] OR PRESS ALT+F4 TO CLOSE");
-    ConsoleWriteln("    TYPE 'HELP' AT THE PROMPT FOR SHELL COMMANDS");
-    ConsoleWriteln("");
-    ConsoleWriteln("  WINDOWS");
-    ConsoleWriteln("    ALT+TAB           CYCLE ACTIVE WINDOW");
-    ConsoleWriteln("    CTRL+ALT+UP       MAXIMISE / RESTORE");
-    ConsoleWriteln("    CTRL+ALT+DOWN     RESTORE / MINIMISE");
-    ConsoleWriteln("    CTRL+ALT+LEFT/R   SNAP HALF-SCREEN");
-    ConsoleWriteln("    CTRL+ALT+SHIFT+   ARROW: GROW / SHRINK 32 PX");
-    ConsoleWriteln("    CTRL+ALT+, / .    OPACITY DOWN / UP");
-    ConsoleWriteln("");
-    ConsoleWriteln("  DESKTOP / SYSTEM");
-    ConsoleWriteln("    F1                THIS HELP");
-    ConsoleWriteln("    CTRL+ALT+T        TOGGLE DESKTOP / TTY");
-    ConsoleWriteln("    CTRL+ALT+B        TOGGLE TASKBAR TOP / BOT");
-    ConsoleWriteln("    CTRL+ALT+L        LOCK / UNLOCK TASKBAR");
-    ConsoleWriteln("    CTRL+ALT+Y        CYCLE THEME");
-    ConsoleWriteln("    CTRL+ALT+1..9     PICK THEME DIRECTLY");
-    ConsoleWriteln("    CTRL+ALT+F1/F2    SHELL / KLOG CONSOLE");
-    ConsoleWriteln("    CTRL+ALT+P        SCREENSHOT TO SHOTNNNN.BMP");
-    ConsoleWriteln("    CTRL+ALT+M        TOGGLE MAGNIFIER");
-    ConsoleWriteln("    CTRL+ALT+K        LOCK SCREEN");
-    ConsoleWriteln("    CTRL+C            INTERRUPT SHELL COMMAND");
-    ConsoleWriteln("    CTRL+SHIFT+V      ROTATE CLIPBOARD HISTORY");
-    ConsoleWriteln("");
-    ConsoleWriteln("  NOTES (WHEN ACTIVE)");
-    ConsoleWriteln("    CTRL+C / CTRL+V   COPY / PASTE CLIPBOARD");
-    ConsoleWriteln("    CTRL+S            SAVE TO NOTES.TXT (FAT32)");
-    ConsoleWriteln("    CTRL+O            LOAD FROM NOTES.TXT (FAT32)");
-    ConsoleWriteln("    CTRL+F            FIND (case-insensitive)");
-    ConsoleWriteln("    F3                FIND NEXT (wraps to start)");
-    ConsoleWriteln("    CTRL+H            FIND-AND-REPLACE (two prompts)");
-    ConsoleWriteln("    CTRL+A            SELECT ALL");
-    ConsoleWriteln("    CTRL+G            GO TO LINE");
-    ConsoleWriteln("    STATUS FOOTER     L:line C:col  CHARS  WORDS  *MOD");
-    ConsoleWriteln("");
-    ConsoleWriteln("  CALCULATOR (WHEN ACTIVE)");
-    ConsoleWriteln("    0..9 + - * / =    BASIC ARITHMETIC");
-    ConsoleWriteln("    C  %  N/_  BS     CLEAR / PERCENT / SIGN / BACKSPACE");
-    ConsoleWriteln("    M / S             MEMORY RECALL / STORE");
-    ConsoleWriteln("    A / B             MEMORY ADD / SUBTRACT");
-    ConsoleWriteln("    L                 MEMORY CLEAR");
-    ConsoleWriteln("    Q / X / Y / R / ! SQRT / SQUARE / ABS / 1OVERN / FACTORIAL");
-    ConsoleWriteln("    & | ^ < > ~       BITWISE AND/OR/XOR/SHL/SHR/NOT");
-    ConsoleWriteln("    HEX BIN OCT       SHOWN LIVE BELOW DECIMAL DISPLAY");
-    ConsoleWriteln("");
-    ConsoleWriteln("  TASK MANAGER (WHEN ACTIVE)");
-    ConsoleWriteln("    TAB               CYCLE PROCESSES / PERFORMANCE");
-    ConsoleWriteln("    UP / DN           MOVE SELECTION (PROCESSES TAB)");
-    ConsoleWriteln("    PGUP / PGDN       PAGE-STEP SELECTION");
-    ConsoleWriteln("    HOME / END        FIRST / LAST ROW");
-    ConsoleWriteln("    S                 CYCLE SORT (CPU / PID / NAME / STATE)");
-    ConsoleWriteln("    K / DEL           KILL SELECTED PROCESS (CONFIRM)");
-    ConsoleWriteln("    R                 FORCE SNAPSHOT REBUILD");
-    ConsoleWriteln("");
-    ConsoleWriteln("  FILES (WHEN ACTIVE)");
-    ConsoleWriteln("    UP / DN           MOVE SELECTION");
-    ConsoleWriteln("    ENTER             OPEN (DESCEND DIR / DISPATCH)");
-    ConsoleWriteln("    B / BACKSPACE     UP ONE LEVEL (RAM MODE)");
-    ConsoleWriteln("    D / M / T         SWITCH DISK / RAM / TRASH VIEW");
-    ConsoleWriteln("    R                 RESCAN (DISK) / RESTORE (TRASH)");
-    ConsoleWriteln("    S                 CYCLE SORT (NAME -> SIZE -> TYPE)");
-    ConsoleWriteln("    X THEN Y          DISK: TO TRASH; TRASH: PERM-DEL");
-    ConsoleWriteln("    E THEN Y          EMPTY TRASH (TRASH VIEW ONLY)");
-    ConsoleWriteln("");
-    ConsoleWriteln("  IMAGE VIEWER (WHEN ACTIVE)");
-    ConsoleWriteln("    N / P / LEFT/RT   NEXT / PREV IMAGE");
-    ConsoleWriteln("    R                 RESCAN DISK FOR IMAGES");
-    ConsoleWriteln("    + / -             ZOOM IN / OUT (resize)");
-    ConsoleWriteln("    CTRL+WHEEL        ZOOM IN / OUT (mouse)");
-    ConsoleWriteln("");
-    ConsoleWriteln("  BROWSER (WHEN ACTIVE)");
-    ConsoleWriteln("    U / TAB           ENTER URL EDIT");
-    ConsoleWriteln("    ENTER (URL EDIT)  FETCH; ESC CANCEL");
-    ConsoleWriteln("    B / F             BACK / FORWARD HISTORY");
-    ConsoleWriteln("    R                 RELOAD CURRENT");
-    ConsoleWriteln("    H                 HISTORY LIST");
-    ConsoleWriteln("    L / M             BMARK LIST / MARK CURRENT");
-    ConsoleWriteln("    S                 SAVE BODY TO DLNNNN.HTM");
-    ConsoleWriteln("    J / K / UP / DN   SCROLL");
-    ConsoleWriteln("");
-    ConsoleWriteln("  CALENDAR (WHEN ACTIVE)");
-    ConsoleWriteln("    [ / ]  / LEFT/RT   PREV / NEXT MONTH");
-    ConsoleWriteln("    { / }  / UP / DN   PREV / NEXT YEAR");
-    ConsoleWriteln("    T                  JUMP TO TODAY");
-    ConsoleWriteln("    SHIFT+LEFT/RIGHT   STEP SELECTION 1 DAY");
-    ConsoleWriteln("    SHIFT+UP/DOWN      STEP SELECTION 7 DAYS");
-    ConsoleWriteln("    ENTER              ADD EVENT (selected date)");
-    ConsoleWriteln("    DEL                REMOVE EVENT (selected date)");
-    ConsoleWriteln("    CTRL+S / CTRL+O    SAVE / LOAD CALENDAR.TXT");
-    ConsoleWriteln("");
-    ConsoleWriteln("  SETTINGS BUTTONS");
-    ConsoleWriteln("    THEME / OPACITY / TZ / LOG OUT / REBOOT / SHUTDOWN");
+    for (duetos::u32 i = 0; i < kShortcutRowCount; ++i)
+    {
+        if (kShortcutRows[i].is_section && i != 0)
+        {
+            ConsoleWriteln("");
+        }
+        ConsoleWrite("  ");
+        ConsoleWriteln(kShortcutRows[i].text);
+    }
     ConsoleWriteln("================================================");
     ConsoleWriteln("");
 }
@@ -512,6 +480,8 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
     case 45:
     case 46:
     case 47:
+    case 48: // Files COPY (row) / PASTE (empty space)
+    case 49: // Files CUT
         duetos::apps::files::FilesDispatchContextAction(action, ctx);
         break;
     // Power / session band (40..49). 40/41 don't return when authorized.
@@ -537,6 +507,8 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
             duetos::core::DesktopLogoutRefusalText(duetos::core::LoginDesktopLogout(duetos::core::LoginMode::Gui));
         if (refusal != nullptr)
             duetos::drivers::video::NotifyShowKind(refusal, duetos::drivers::video::NotifyKind::Warning);
+        else
+            duetos::i18n::UiClearNarrationCaption();
         break;
     }
     // System shortcuts (50..59).
@@ -546,6 +518,11 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
         // header contract; the menu close path that runs before
         // we get here has already released the lock.
         duetos::apps::screenshot::ScreenshotCapture();
+        break;
+    case kMenuActionToggleOsk: // ON-SCREEN KEYBOARD
+        // Same toggle as Ctrl+Alt+O and the Settings > Display button.
+        // The caller holds CompositorLock and recomposes afterwards.
+        (void)duetos::drivers::video::OskToggleWithNotice();
         break;
     // Bespoke viewer windows (60..69) — no ThemeRole, raised
     // directly via their stored handle.
@@ -600,23 +577,16 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
     }
     // Terminal context menu (70..72) — text actions on the
     // in-kernel terminal. COPY snapshots the visible viewport to
-    // the clipboard; PASTE feeds clipboard text back through the
-    // shell input line (ShellFeedChar drops control bytes, so a
-    // multi-line clipboard collapses to one command — the safe
-    // default); CLEAR resets the grid. ctx unused.
+    // the clipboard; PASTE feeds clipboard text to the Terminal's
+    // input through TerminalPasteClipboard (never submits; text the
+    // local console did not write goes in on the Remote line); CLEAR
+    // resets the grid. ctx unused.
     case 70: // COPY
         duetos::apps::terminal::TerminalCopyVisibleViewport();
         break;
     case 71: // PASTE
-    {
-        char clip[256];
-        const duetos::u32 n = duetos::drivers::video::WindowClipboardGetText(clip, sizeof(clip));
-        for (duetos::u32 i = 0; i < n; ++i)
-        {
-            duetos::apps::terminal::TerminalFeedChar(clip[i]);
-        }
+        TerminalPasteClipboard();
         break;
-    }
     case 72: // CLEAR
         duetos::apps::terminal::TerminalReset();
         break;

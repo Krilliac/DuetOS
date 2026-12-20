@@ -119,11 +119,49 @@ enum class UpdateStatus : u32
     StageEfiFailed = 16,
     PersistStateFailed = 17,
     NoPendingUpdate = 18,
-    RunningSlotUnknown = 19, // no trustworthy `slot=`; nothing charged/confirmed
-    PendingNotRunning = 20,  // commit asked while the pending slot is not the running one
+    RunningSlotUnknown = 19,    // no trustworthy `slot=`; nothing charged/confirmed
+    PendingNotRunning = 20,     // commit asked while the pending slot is not the running one
+    NoReleaseKey = 21,          // this build carries no usable release key for the SystemUpdate domain
+    EpochFloorUnavailable = 22, // the durable anti-rollback floor is registered but unreadable / tampered
+    EpochFloorRaiseFailed = 23, // the durable floor could not be raised: refused, nothing staged
 };
 
 const char* UpdateStatusName(UpdateStatus s);
+
+/// Result of reading the durable (TPM-anchored) anti-rollback floor.
+enum class FloorRead : u8
+{
+    Ok = 0,     // `*out_floor` is the floor
+    Absent = 1, // nothing recorded yet (first use): the ESP record is the only floor
+    Error = 2,  // unreadable, tampered, or rolled back: fail closed
+};
+
+/// Durable anti-rollback floor, registered once at boot by the seal layer
+/// (security/seal_update_floor.cpp) on every boot path (SealBootAttach).
+/// The ESP slot record is plain text any ESP writer can rewrite, so the floor it
+/// holds can be reset; this store survives that. `raise` is called only with a
+/// signature-verified bundle `target_epoch`, BEFORE the apply persists (a failed raise refuses the apply with
+/// EpochFloorRaiseFailed and writes nothing to the ESP): only
+/// verified values ever reach the durable store. The seal layer serialises
+/// concurrent applies on a bounded wait.
+/// The raise happens when the update is STAGED, not when it is committed: a
+/// staged update that later fails and rolls back still raises the floor for
+/// good, and that epoch can never be applied again (a new, higher-epoch bundle
+/// is needed). Deliberate: a floor raised too late is a rollback window.
+/// With a TPM the store fails closed (an unreadable floor refuses the apply);
+/// without one it is the MAC'd UPDFLOOR.DAT alone (security/update_floor.h).
+/// GAP: only a build that never registers a store (host tests, a kernel that
+/// has not run SealBootAttach) falls back to the unauthenticated ESP record.
+struct EpochFloorStore
+{
+    void* ctx;
+    FloorRead (*read)(void* ctx, u64* out_floor);
+    bool (*raise)(void* ctx, u64 epoch);
+};
+
+/// Register (or, with nullptr, clear) the durable floor. The store must outlive
+/// the registration. Boot thread, once, before any apply.
+void UpdaterSetEpochFloorStore(const EpochFloorStore* store);
 
 struct UpdateApplyResult
 {
@@ -167,6 +205,16 @@ UpdateStatus VerifyBundleWithKeyTable(const u8* bundle, u64 bundle_len, const Tr
 /// Returns true if a valid on-disk state file was read and parsed.
 bool UpdaterLoadEspState(const fat32::Volume* esp_vol, boot_slot::State* out_state);
 
+/// The record the updater transitions from, after repairing a half-promoted
+/// record / grub.cfg / grubenv (`installer::RecoverBootSlotFiles`). Returns
+/// false -- and `*out_state` is Default() with valid=false -- when a record
+/// existed but no longer loads (the record, its staging copy or a slot kernel
+/// is on the ESP): callers must not persist over it, since rebuilding it from
+/// Default() would reset the anti-rollback epoch. `UpdaterRollback` is the
+/// explicit operator re-seed. Returns true for a loaded record and for a fresh
+/// ESP with no slot files (RAM fallback in `*out_state`).
+bool UpdaterResolveEspRecord(const fat32::Volume* esp_vol, boot_slot::State* out_state);
+
 /// Verify and apply a signed `DUPK` update bundle onto `esp_vol`:
 ///   1. Validates ESP writability and loads persisted slot state.
 ///   2. Enforces signature, payload SHA-256, structural bounds, and
@@ -180,9 +228,9 @@ bool UpdaterLoadEspState(const fat32::Volume* esp_vol, boot_slot::State* out_sta
 ///      in-place epoch advance for EFI-only updates) and persists
 ///      `/boot/duetos-slot.cfg` + `/boot/grub/grub.cfg` via
 ///      `installer::PersistSlotState`.
-// GAP: no production caller (only UpdaterSelfTest and host tests) — the tree
-// has no release signing key or trust-anchor provisioning; wire an
-// authorized `update apply <path>` once release keys exist.
+// Production caller: shell `update apply` (shell_bootslot.cpp) through
+// UpdaterApplyBundleFromReleaseKeys. UpdaterSelfTest uses the test keypair
+// through UpdaterApplyBundleWithKeyTable only.
 UpdateStatus UpdaterApplyBundle(const fat32::Volume* esp_vol, const u8* bundle, u64 bundle_len,
                                 const u8 trusted_pubkey[crypto::kEd25519PublicKeyBytes], u64 min_epoch,
                                 UpdateApplyResult* out_res = nullptr);
@@ -191,6 +239,28 @@ UpdateStatus UpdaterApplyBundle(const fat32::Volume* esp_vol, const u8* bundle, 
 UpdateStatus UpdaterApplyBundleWithKeyTable(const fat32::Volume* esp_vol, const u8* bundle, u64 bundle_len,
                                             const TrustedKey* keys, u32 key_count, u64 min_epoch,
                                             UpdateApplyResult* out_res = nullptr);
+
+/// Production policy over `UpdaterApplyBundleWithKeyTable`, checked in order:
+///   1. inactive and RFC 8032 test-vector keys dropped; none left -> NoReleaseKey
+///      (no parse, no I/O);
+///   2. `running_slot` not A/B, or not the record's active slot -> RunningSlotUnknown;
+///   3. a pending install in flight -> InvalidSlotState (commit or roll back
+///      first), so a staged-but-uncommitted (possibly running) image is never
+///      overwritten.
+/// The record is the ESP record, or CurrentState() when the ESP has none.
+UpdateStatus UpdaterApplyBundleWithReleasePolicy(const fat32::Volume* esp_vol, boot_slot::Slot running_slot,
+                                                 const u8* bundle, u64 bundle_len, const TrustedKey* keys,
+                                                 u32 key_count, u64 min_epoch, UpdateApplyResult* out_res = nullptr);
+
+/// `update apply`: the release policy over the compiled-in SystemUpdate keys
+/// (security/release_keys.h). The only production entry that stages a bundle.
+/// The default build carries none (NoReleaseKey); lab builds carry the DEV key.
+UpdateStatus UpdaterApplyBundleFromReleaseKeys(const fat32::Volume* esp_vol, boot_slot::Slot running_slot,
+                                               const u8* bundle, u64 bundle_len, u64 min_epoch,
+                                               UpdateApplyResult* out_res = nullptr);
+
+/// Number of usable SystemUpdate release keys compiled into this build.
+u32 UpdaterReleaseKeyCount();
 
 /// Operator commit (`update commit`): confirm the slot this kernel is running
 /// from as healthy (`boot_slot::MarkHealthy`) and persist

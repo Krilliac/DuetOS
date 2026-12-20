@@ -27,7 +27,7 @@ SYMPTOM:
 STEP 1 — Resolve the RIP to a source line.
 
   RIP_HEX=<paste the value, e.g. 0xffffffff80460386>
-  cd ~/source/DuetOS
+  cd <your checkout>
   ELF=build/x86_64-debug/kernel/duetos-kernel.elf  # debug for symbols
   /usr/lib/llvm-18/bin/llvm-addr2line -e $ELF -fpi $RIP_HEX
   # Also: where the faulting instruction is in its enclosing function
@@ -111,7 +111,7 @@ STEP 3 — Add SerialLineGuard-wrapped trace around the suspect allocator.
 STEP 4 — Use the KASAN-equivalent preset for free-list integrity:
 
   cmake --preset x86_64-debug-asan      # in-tree KASAN diagnostics
-  bash tools/build/wsl-kernel-build-debug.sh  # (edit to use -asan)
+  cmake --build build/x86_64-debug-asan
 
   This preset poisons freed frames with 0xDE patterns. If the corruption
   hits readable memory that's 0xDEDEDEDE..., the access is on a freed

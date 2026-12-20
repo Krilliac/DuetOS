@@ -13,6 +13,9 @@
  * Threads here run pipelines concurrently, each on its own DispatchChain,
  * and each right half must read exactly its own left half's output. Build
  * under TSan as well as ASan.
+ *
+ * thread_local state stays trivially destructible (static_assert below):
+ * see the comment on t_expected for the mingw-w64 emutls hazard.
  */
 
 #include "drivers/video/console_capture.h"
@@ -27,6 +30,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace
@@ -118,8 +122,15 @@ using namespace duetos;
 using namespace duetos::core::shell::internal;
 namespace cap = duetos::drivers::video::capture;
 
-// Per-thread view of the pipeline under test.
-thread_local std::string t_expected;
+// Per-thread view of the pipeline under test. Every thread_local in this
+// file must be trivially destructible: with mingw-w64 (emutls +
+// winpthreads) a thread_local destructor runs at thread exit in an order
+// that is not tied to the release of the thread's TLS block, and the
+// std::string thread_locals that used to live here made the test abort
+// with STATUS_HEAP_CORRUPTION (0xc0000374) in 46 of 50 runs. No
+// destructor, no exit callback, no ordering hazard. The static_assert
+// after the last thread_local below pins every one of them.
+thread_local char t_expected[64] = {};
 thread_local int t_mismatches = 0;
 thread_local int t_left_runs = 0;
 thread_local int t_right_runs = 0;
@@ -180,11 +191,9 @@ void TestConcurrentPipelinesStayApart()
                         mismatches.fetch_add(1);
                         continue;
                     }
-                    char out[64];
-                    std::snprintf(out, sizeof(out), "T%d-%d-output", t, i);
-                    t_expected = out;
+                    std::snprintf(t_expected, sizeof(t_expected), "T%d-%d-output", t, i);
                     char left[256];
-                    std::snprintf(left, sizeof(left), "emit %s", out);
+                    std::snprintf(left, sizeof(left), "emit %s", t_expected);
                     const PipeStageResult r = RunBuiltinPipeStage(left, "cat", chain.Index(), &Run);
                     if (r != PipeStageResult::Ran)
                         mismatches.fetch_add(1);
@@ -301,13 +310,22 @@ void TestNestingCountsFrames()
     th.join();
 }
 
-thread_local std::string t_last_line;
+thread_local char t_last_line[256] = {};
+static_assert(std::is_trivially_destructible_v<decltype(t_key)> &&
+                  std::is_trivially_destructible_v<decltype(t_expected)> &&
+                  std::is_trivially_destructible_v<decltype(t_mismatches)> &&
+                  std::is_trivially_destructible_v<decltype(t_left_runs)> &&
+                  std::is_trivially_destructible_v<decltype(t_right_runs)> &&
+                  std::is_trivially_destructible_v<decltype(t_uncaptured)> &&
+                  std::is_trivially_destructible_v<decltype(t_last_line)>,
+              "host-test thread_local must be trivially destructible (mingw emutls heap corruption)");
+
 void Record(char* line)
 {
     if (std::strncmp(line, "emit ", 5) == 0)
         ++t_left_runs;
     else
-        t_last_line = line;
+        std::snprintf(t_last_line, sizeof(t_last_line), "%s", line);
 }
 
 // `a | b | c`: the path goes to b (the right half's first command), so
@@ -325,10 +343,10 @@ void TestMultiStagePathGoesToFirstCommand()
             char left[] = "emit x";
             Check(RunBuiltinPipeStage(left, "grep y  | wc", chain.Index(), &Record) == PipeStageResult::Ran,
                   "multi-ran");
-            Check(t_last_line == std::string("grep y /tmp/") + name + " | wc", "multi-path-before-next-pipe");
+            Check(std::string("grep y /tmp/") + name + " | wc" == t_last_line, "multi-path-before-next-pipe");
             char left2[] = "emit x";
             Check(RunBuiltinPipeStage(left2, "cat", chain.Index(), &Record) == PipeStageResult::Ran, "single-ran");
-            Check(t_last_line == std::string("cat /tmp/") + name, "single-path-last");
+            Check(std::string("cat /tmp/") + name == t_last_line, "single-path-last");
         });
     th.join();
 }
@@ -348,11 +366,11 @@ void TestStageWithMaxArgsRefused()
             PipeFileName(chain.Index(), name);
             char left[] = "emit x";
             t_left_runs = 0;
-            t_last_line.clear();
+            t_last_line[0] = '\0';
             Check(RunBuiltinPipeStage(left, "grep a b c d e f g", chain.Index(), &Record) ==
                       PipeStageResult::TooManyArgs,
                   "eight-token-stage-refused");
-            Check(t_left_runs == 0 && t_last_line.empty(), "eight-token-stage-runs-nothing");
+            Check(t_left_runs == 0 && t_last_line[0] == '\0', "eight-token-stage-runs-nothing");
             char left2[] = "emit x";
             Check(RunBuiltinPipeStage(left2, "grep a b c d e f g h | wc", chain.Index(), &Record) ==
                       PipeStageResult::TooManyArgs,
@@ -360,9 +378,84 @@ void TestStageWithMaxArgsRefused()
             char left3[] = "emit x";
             Check(RunBuiltinPipeStage(left3, "grep a b c d e f", chain.Index(), &Record) == PipeStageResult::Ran,
                   "seven-token-stage-runs");
-            Check(t_last_line == std::string("grep a b c d e f /tmp/") + name, "seven-token-stage-gets-path");
+            Check(std::string("grep a b c d e f /tmp/") + name == t_last_line, "seven-token-stage-gets-path");
             std::lock_guard<std::mutex> g(g_fs_lock);
             Check(g_fs.empty(), "args-no-file-left");
+        });
+    th.join();
+}
+
+// Thread churn: short-lived tasks each run one pipeline, then exit. Every
+// exit tears down this file's thread_locals (the mingw-w64 emutls
+// 0xc0000374 abort fired at thread exit), and every chain / capture slot
+// must be free again once its task is gone.
+void TestThreadChurnReleasesSlots()
+{
+    constexpr int kRounds = 64;
+    constexpr int kBatch = 4; // same concurrency as TestConcurrentPipelinesStayApart
+    std::atomic<int> bad{0};
+    for (int round = 0; round < kRounds; ++round)
+    {
+        std::vector<std::thread> batch;
+        for (int t = 0; t < kBatch; ++t)
+        {
+            batch.emplace_back(
+                [&bad, round, t]
+                {
+                    DispatchChain chain;
+                    if (!chain.Ok())
+                    {
+                        bad.fetch_add(1);
+                        return;
+                    }
+                    std::snprintf(t_expected, sizeof(t_expected), "C%d-%d", round, t);
+                    char left[96];
+                    std::snprintf(left, sizeof(left), "emit %s", t_expected);
+                    t_mismatches = 0;
+                    const PipeStageResult r = RunBuiltinPipeStage(left, "cat", chain.Index(), &Run);
+                    if (r != PipeStageResult::Ran || t_mismatches != 0)
+                        bad.fetch_add(1);
+                });
+        }
+        for (auto& th : batch)
+            th.join();
+    }
+    Check(bad.load() == 0, "churn-pipelines-ran");
+    Check(DispatchChainSlotsInUse() == 0u, "churn-chain-slots-released");
+    Check(cap::ActiveCaptures() == 0u, "churn-capture-slots-released");
+    std::lock_guard<std::mutex> g(g_fs_lock);
+    Check(g_fs.empty(), "churn-pipe-files-unlinked");
+}
+
+// A '|' or blank inside quotes is part of its argument (shell_tokenize.h):
+// the pipe path goes after the whole first command, and a quoted multi-word
+// argument counts as one token toward kMaxArgs (L04).
+void TestQuotedPipeAndBlanksStayInTheirArgument()
+{
+    Check(CountShellTokens("grep \"a b\" 'c|d' e", 64) == 4u, "count-quoted-span-one-token");
+    Check(CountShellTokens("x\"y z\"w ''", 64) == 2u, "count-adjacent-spans-and-empty");
+    std::thread th(
+        []
+        {
+            DispatchChain chain;
+            Check(chain.Ok(), "quoted-chain-ok");
+            char name[kPipeFileNameMax];
+            PipeFileName(chain.Index(), name);
+            char left[] = "emit x";
+            t_last_line[0] = '\0';
+            Check(RunBuiltinPipeStage(left, "grep 'a|b'", chain.Index(), &Record) == PipeStageResult::Ran,
+                  "quoted-bar-ran");
+            Check(std::string("grep 'a|b' /tmp/") + name == t_last_line, "quoted-bar-path-after-pattern");
+            char left2[] = "emit x";
+            Check(RunBuiltinPipeStage(left2, "grep \"a|b\" | wc", chain.Index(), &Record) == PipeStageResult::Ran,
+                  "quoted-bar-multi-ran");
+            Check(std::string("grep \"a|b\" /tmp/") + name + " | wc" == t_last_line, "quoted-bar-multi-path");
+            // Seven tokens, one of them a quoted three-word argument: runs.
+            char left3[] = "emit x";
+            Check(RunBuiltinPipeStage(left3, "grep 'a b c' d e f g h", chain.Index(), &Record) == PipeStageResult::Ran,
+                  "quoted-words-count-once");
+            std::lock_guard<std::mutex> g(g_fs_lock);
+            Check(g_fs.empty(), "quoted-no-file-left");
         });
     th.join();
 }
@@ -379,6 +472,8 @@ int main()
     TestNestingCountsFrames();
     TestMultiStagePathGoesToFirstCommand();
     TestStageWithMaxArgsRefused();
+    TestThreadChurnReleasesSlots();
+    TestQuotedPipeAndBlanksStayInTheirArgument();
     if (g_failures.load() != 0)
     {
         std::fprintf(stderr, "shell_pipe_w2s: %d of %d checks failed\n", g_failures.load(), g_checks.load());

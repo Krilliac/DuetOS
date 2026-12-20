@@ -35,16 +35,28 @@ namespace duetos::core::shell::internal
 inline constexpr u32 kDispatchChainSlots = 16;
 // Most nested Dispatch frames one chain may hold. Measured with
 // -fstack-usage on the x86_64-debug build (KASAN + UBSAN, the largest
-// frames; 2026-12-12): Dispatch 2152 B; per level it adds its wrapper,
-// CmdSource 4776 (at most 8 levels, kMaxSourceDepth), the multi-ABI
-// pipeline 3832 or the builtin pipe stage 1448 (together at most 8,
-// kMaxPipeDepth), CmdRepeat 1112, CmdScript 920, CmdWatch 888, CmdAssert
-// 664, CmdTime 552. Worst mix at 16: 8 x (2152 + 4776) + 8 x (2152 + 3832)
-// = 103,296 B of the 131,072 B task stack (kKernelStackPages = 32),
-// leaving ~27 KiB for the frames below the shell, the innermost command
-// and interrupts. 24 did not fit (worst mix 129,408 B). 16 still holds
-// the largest legitimate chain: a full pipe (9 frames) under `source`
-// and a wrapper (11).
+// frames; re-measured 2026-12-19 with the quote-aware tokenizer): Dispatch
+// 1880 B (its argv stays kMaxArgs; the kMaxLineTokens argv and the fold
+// buffer of echo / set / alias sit in the leaf DispatchFreeText, 920 B,
+// once per chain); per level it adds its wrapper, CmdSource 4776 (at most
+// 8 levels, kMaxSourceDepth), the multi-ABI pipeline 3880 or the builtin
+// pipe stage 1416 (together at most 8, kMaxPipeDepth), CmdScript 920,
+// CmdRepeat 904, CmdWatch 888, CmdAssert 664, CmdTime 344. Worst mix at
+// 16: 8 x (1880 + 4776) + 8 x (1880 + 3880) = 99,328 B of the 131,072 B
+// task stack (kKernelStackPages = 32), leaving ~31 KiB for the frames
+// below the shell, the innermost command and interrupts. 24 leaves too
+// little (worst mix 121,728 B, ~9 KiB free). 16 still holds the largest
+// legitimate chain: a full pipe (9 frames) under `source` and a wrapper
+// (11).
+// A `source` level also holds the script interpreter's frames, which the
+// mix above leaves out: ScriptExecute 40 + ExecuteRange 104, and per open
+// control block ExecuteForBlock 920 / ExecuteIfBlock 200 /
+// ExecuteWhileBlock 168 plus one more ExecuteRange. One `for` around the
+// inner `source` at all 8 levels adds 8 x 1168 = 9,344 B (108,672 B).
+// GAP: script control blocks nest without a cap (a 64-line script can open
+// ~31 `for` blocks, ~32 KiB per `source` level), so a hostile script can
+// still exceed the budget above - revisit: cap block nesting in
+// shell_script.cpp and count it in this mix.
 inline constexpr u32 kMaxDispatchNesting = 16;
 
 struct DispatchDepths

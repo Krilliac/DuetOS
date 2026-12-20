@@ -256,30 +256,39 @@ node-table entry.
 
 ### Crash ordering and read-only mounts
 
-A journal transaction carries at most 7 blocks, so operations that touch
-two directories or a directory and a separate inode commit as several
-transactions. Their order keeps every commit boundary safe:
+A journal transaction carries at most 7 blocks. A dirent update and the
+inode it names share one transaction where they can, and the operations
+that touch two directories order their transactions so every commit
+boundary stays safe:
 
-- **`link_count` covers every name.** `link` raises the target's
-  `link_count` before adding the dirent; a cross-directory `rename`
-  raises the source's count, adds the new dirent, removes the old one,
-  then restores the count (with the `parent_id` update) and frees or
-  decrements a replaced inode last. A power loss at any point leaves at
-  worst an over-count or an unnamed node (a leak: fsck reports it, repair
-  fixes an over-count on a named node), never a second name the count
-  does not cover, whose unlink would free an inode the other name still
-  points at.
-- **Error paths lower a count only on a settled answer.** A dirent update
-  can return an error after its journal transaction committed, so on
-  failure `link`, `rename` and `create_*` re-read the name
-  (`settled_dirent_target`): a raised `link_count` drops back, or a new
-  node is rolled back, only when the journal is clear and the name is
-  known not to point at the node. An unknown answer keeps the over-count
-  or the node (a leak). If a `rename`'s old-name removal reports an error,
-  the old name is re-read the same way: gone means the move is finished,
-  still naming the source means the new name is taken back, and unknown
-  (a pending transaction or a failed read) keeps both names under the
-  raised count, so the source never ends up with no name.
+- **`link_count` equals the names.** A directory commit carries up to two
+  node records in its own transaction (`NodeFold`, `fs.rs`): `link`
+  commits the new dirent and the raised `link_count` together; `unlink`
+  of a name whose inode keeps another one commits the removal and the
+  lowered count together; a same-directory `rename` over a multiply-linked
+  inode lowers that inode's count in the directory commit. A
+  cross-directory `rename` is two transactions, each carrying the source
+  node: the new dirent with the raised count (plus a replaced inode's
+  lowered count when it keeps another name), then the old dirent's removal
+  with the restored count and the `parent_id` update. A power loss or an
+  I/O error at any point leaves every named node's `link_count` equal to
+  its dirents (a crash between the two rename transactions leaves the
+  source with both names and a count of two). A folded commit that is
+  updated in place is kept small enough for the journal (data blocks plus
+  folded nodes at most 3; otherwise it takes the CoW path, which can
+  pre-commit high CRC blocks). The inode losing its last name (an
+  `unlink`, or a `rename` replacing it) is freed after the directory
+  commit, so a crash in between leaves an unnamed node (a leak fsck
+  reports), never a name without its inode.
+- **A rename's error path re-reads before undoing.** A dirent update can
+  return an error after its journal transaction committed. If a
+  cross-directory `rename`'s old-name removal reports an error, the old
+  name is re-read (`settled_dirent_target`): gone means the move is
+  finished; still naming the source means the new name is taken back,
+  with the source's original count (and a replaced inode's) in that same
+  transaction; unknown (a pending transaction or a failed read) keeps both
+  names under the raised count. `create_*` rolls a new node back only when
+  the journal is clear and its name is known not to point at it.
 - **A node gives up its block only once it is known unused.** `write_node`
   can fail after its transaction committed, so `create_*` frees the new
   node's block after a failed node write only when the journal is clear
@@ -378,6 +387,7 @@ side reads `src/ffi.rs`.
 | `duetfs_node_mode(dev, node_id, out_mode)` | Permission bits of a node: the stored mode, else the kind's default. |
 | `duetfs_set_mode(dev, node_id, mode)` | chmod by node id (journaled). `kStatusReadOnly` / `kStatusNotFound` / `kStatusInvalid` (symlink, bits above 0o7777). |
 | `duetfs_set_mode_path(dev, path, path_max, mode)` | chmod by path, following every symlink; resolve and store in one locked call. |
+| `duetfs_update_mode_path(dev, path, path_max, clear_bits, set_bits)` | Masked chmod by path: stores `(mode & ~clear_bits) \| set_bits` as one read-modify-write under the same lock, so a concurrent chmod cannot lose bits. Only 0777 may be named. Follows no symlink: the caller expands symlinks inside its own root first, and any symlink component (intermediate or final) is `kStatusSymlinkLoop` with nothing stored. Backs `SYS_FILE_SET_MODE` (Win32 `SetFileAttributes` READONLY). |
 | `duetfs_unlink_path(dev, path, path_max)` | Remove a file or empty directory. |
 | `duetfs_truncate(dev, node_id, new_size)` | Set a file's logical size, growing extents as needed, freeing full tail blocks on shrink, and zeroing bytes exposed by later growth. |
 | `duetfs_fsck(dev, repair, out)` | Walk metadata, verify per-block CRCs, recompute bitmap, optionally repair. |
@@ -427,11 +437,13 @@ the call) and `tests/host/test_w2j_duetfs_meta_lock.cpp`.
 
 `tools/test/test-rust-ingress-hardening-contract.py` pins both checks.
 A write past EOF also zero-fills the hole up to its offset with allocated
-CoW blocks (as truncate-grow does): POSIX requires the hole and the extent
-format has no unallocated form, so that work is bounded only by the volume
-(at most `MAX_TOTAL_BLOCKS`, 128 MiB, per call, under the metadata lock).
-GAP marker at `duetfs_write_at`: sparse holes would let a per-call fill cap
-apply.
+CoW blocks (as truncate-grow does) because the extent format has no unallocated
+form. A hole larger than `kMaxHoleFillBytes` (4 MiB, mirrored by
+`FFI_MAX_HOLE_FILL_BYTES`) past the live size is refused with
+`kStatusHoleTooLarge` (Linux `EFBIG`) and the file is unchanged; the check and
+the write share one metadata-lock hold. `duetfs_truncate` grow is still
+volume-bounded. GAP marker at `duetfs_write_at`: sparse holes (an unallocated-extent
+format change) would lift the refusal.
 Until 2026-12-12 the FFI refused any write *ending* past 4 MiB, so no file
 written through it could pass 4 MiB (truncate could still grow one).
 GAP marker on `duetfs_write_at`: files past 4 GiB - 1 need a node format

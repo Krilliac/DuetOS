@@ -124,6 +124,15 @@ inline constexpr u32 kNvIndexBaselineCounter = 0x018D0E02u;
 /// Separate from the auth-store and baseline epochs so neither store's saves
 /// can move the other's floor.
 inline constexpr u32 kNvIndexRbacRollbackCounter = 0x018D0E03u;
+/// Update anti-rollback floor record version counter (security/update_floor.h,
+/// bound in security/seal_update_floor.cpp): ordering only, never the epoch.
+/// Separate from the other counters so no store's saves move this floor.
+inline constexpr u32 kNvIndexUpdateFloorCounter = 0x018D0E04u;
+static_assert(kNvIndexUpdateFloorCounter != kNvIndexRollbackCounter &&
+                  kNvIndexUpdateFloorCounter != kNvIndexSelfTestCounter &&
+                  kNvIndexUpdateFloorCounter != kNvIndexBaselineCounter &&
+                  kNvIndexUpdateFloorCounter != kNvIndexRbacRollbackCounter,
+              "update floor counter index collides with another DuetOS NV index");
 
 // TPMS_NV_PUBLIC: nvIndex(4) nameAlg(2) attributes(4) authPolicy(2+<=64) dataSize(2).
 inline constexpr u32 kMaxNvPublicBytes = 4 + 2 + 4 + 2 + 64 + 2;

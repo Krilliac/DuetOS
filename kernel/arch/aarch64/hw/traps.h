@@ -26,8 +26,10 @@ namespace duetos::arch::aarch64::hw
 
 /// Boot self-check of the vector table: executes a BRK #0xD0E7, a load
 /// from `unmapped_va` and a store to `readonly_va` (a read-only mapping),
-/// each of which must trap, print its syndrome, and resume. Returns true
-/// if all three traps were observed.
+/// each of which must trap, print its syndrome, and resume. The BRK also
+/// checks that TPIDRRO_EL0 (the EL1 sync entry's scratch, EL0-readable)
+/// reads back 0 afterwards. Returns true
+/// if all three traps were observed and TPIDRRO_EL0 was cleared.
 bool TrapSelfTest(u64 unmapped_va, u64 readonly_va);
 
 /// Print ESR/FAR/ELR/SPSR, the exception class and (for aborts) the

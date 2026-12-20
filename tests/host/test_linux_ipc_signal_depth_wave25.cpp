@@ -763,7 +763,7 @@ void TestTimerClockAndSigeventRules()
     EXPECT_EQ(LinuxTimerClassifyClock(1, &c), 0);
     EXPECT_TRUE(c.kind == LinuxClockKind::Monotonic);
     EXPECT_EQ(LinuxTimerClassifyClock(7, &c), 0);
-    EXPECT_TRUE(c.kind == LinuxClockKind::Monotonic);
+    EXPECT_TRUE(c.kind == LinuxClockKind::Boottime); // L21a: own kind (ABSTIME minus S3 sleep)
     // Upper 32 bits are ignored (clockid_t is an int).
     EXPECT_EQ(LinuxTimerClassifyClock(0xFFFFFFFF00000001ULL, &c), 0);
     EXPECT_TRUE(c.kind == LinuxClockKind::Monotonic);
@@ -819,7 +819,8 @@ void TestCpuClockEncoding()
         }
     }
     // glibc's clock_getcpuclockid(0) form: id 0 -> the caller.
-    const LinuxCpuClockId self = LinuxDecodeCpuClock(static_cast<u64>(static_cast<u32>(LinuxMakeCpuClockId(0, false, 2))));
+    const LinuxCpuClockId self =
+        LinuxDecodeCpuClock(static_cast<u64>(static_cast<u32>(LinuxMakeCpuClockId(0, false, 2))));
     EXPECT_TRUE(self.kind == LinuxClockKind::ProcessCpu);
     EXPECT_EQ(self.id, 0u);
     EXPECT_TRUE(LinuxDecodeCpuClock(0).kind == LinuxClockKind::Invalid);
@@ -974,7 +975,8 @@ void TestQueuedSiginfoAndSignalfdLayout()
     EXPECT_EQ(si.fields.kill.si_sigval, 3u);
 
     u8 rec[128];
-    auto rd32 = [&](u32 off) {
+    auto rd32 = [&](u32 off)
+    {
         u32 v = 0;
         std::memcpy(&v, rec + off, sizeof(v));
         return v;

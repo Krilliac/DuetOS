@@ -1,3 +1,4 @@
+#include "util/compiler.h"
 #include "web/priv_fs_write.h"
 
 #include "log/klog.h"
@@ -131,7 +132,7 @@ bool SiblingPath(const char* base, const char* suffix, int digit, const sp::Root
     return sp::CanonicalizeAndContain(out, roots, canon, sizeof(canon)) && StrEq(out, canon);
 }
 
-u64 Fnv1a64(const u8* p, u64 n)
+DUETOS_NO_SANITIZE_WRAP u64 Fnv1a64(const u8* p, u64 n)
 {
     u64 h = 0xCBF29CE484222325ull;
     for (u64 i = 0; i < n; ++i)

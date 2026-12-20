@@ -7,50 +7,39 @@
  *   RegSaveKeyW (skipped)
  *   RegFlushKey
  */
-#include <windows.h>
-
-static void Out(const char* s)
-{
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD n = 0;
-    DWORD len = 0;
-    while (s[len] != '\0')
-        ++len;
-    WriteConsoleA(h, s, len, &n, 0);
-}
+#include "smoke_common.h"
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[reg2_smoke] starting\r\n");
+    SmokeOut("[reg2_smoke] starting\r\n");
 
     /* HKEY_CURRENT_USER root. */
     HKEY hk = NULL;
     LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER, L"", 0, KEY_READ, &hk);
-    Out("[reg2_smoke] RegOpenKeyExW(HKCU)   = ");
-    Out(rc == ERROR_SUCCESS ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[reg2_smoke] RegOpenKeyExW(HKCU)   = ");
+    SmokeExpect(rc == ERROR_SUCCESS, "PASS\r\n", "FAIL\r\n");
     if (hk != NULL)
     {
         BOOL f = (RegFlushKey(hk) == ERROR_SUCCESS);
-        Out("[reg2_smoke] RegFlushKey           = ");
-        Out(f ? "PASS\r\n" : "FAIL/STUB\r\n");
+        SmokeOut("[reg2_smoke] RegFlushKey           = ");
+        SmokeExpect(f, "PASS\r\n", "FAIL\r\n");
         RegCloseKey(hk);
     }
 
     /* HKEY_USERS. */
     rc = RegOpenKeyExW(HKEY_USERS, L"", 0, KEY_READ, &hk);
-    Out("[reg2_smoke] RegOpenKeyExW(HKU)    = ");
-    Out(rc == ERROR_SUCCESS ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[reg2_smoke] RegOpenKeyExW(HKU)    = ");
+    SmokeExpect(rc == ERROR_SUCCESS, "PASS\r\n", "FAIL\r\n");
     if (hk != NULL)
         RegCloseKey(hk);
 
     /* HKEY_CLASSES_ROOT. */
     rc = RegOpenKeyExW(HKEY_CLASSES_ROOT, L"", 0, KEY_READ, &hk);
-    Out("[reg2_smoke] RegOpenKeyExW(HKCR)   = ");
-    Out(rc == ERROR_SUCCESS ? "PASS\r\n" : "FAIL/STUB\r\n");
+    SmokeOut("[reg2_smoke] RegOpenKeyExW(HKCR)   = ");
+    SmokeExpect(rc == ERROR_SUCCESS, "PASS\r\n", "FAIL\r\n");
     if (hk != NULL)
         RegCloseKey(hk);
 
-    Out("[reg2_smoke] done\r\n");
-    Out("[ring3-reg2-smoke] PASS\r\n");
-    ExitProcess(0);
+    SmokeOut("[reg2_smoke] done\r\n");
+    SmokeFinish("ring3-reg2-smoke");
 }

@@ -116,8 +116,12 @@ int main()
         EXPECT_STREQ(out, "/etc/v");
 
         char tiny[4];
-        EXPECT_EQ(Duet32WideToAscii(wide, tiny, static_cast<int>(sizeof(tiny))), 3);
-        EXPECT_STREQ(tiny, "/et");
+        // Too long for the buffer: refused, not truncated.
+        EXPECT_EQ(Duet32WideToAscii(wide, tiny, static_cast<int>(sizeof(tiny))), 0);
+        EXPECT_STREQ(tiny, "");
+        char exact[7];
+        EXPECT_EQ(Duet32WideToAscii(wide, exact, static_cast<int>(sizeof(exact))), 6);
+        EXPECT_STREQ(exact, "/etc/v");
 
         EXPECT_EQ(Duet32WideToAscii(nullptr, out, static_cast<int>(sizeof(out))), 0);
     }
@@ -211,7 +215,7 @@ int main()
         lo = 0xAAAAAAAAu;
         hi = 0x55;
         EXPECT_TRUE(Duet32SplitSeekResult(0x100000000ULL, 0, &lo, &hi) == 0); // >4 GiB, no high
-        EXPECT_EQ(lo, 0xAAAAAAAAu);                                            // untouched on failure
+        EXPECT_EQ(lo, 0xAAAAAAAAu);                                           // untouched on failure
         EXPECT_EQ(hi, 0x55);
         EXPECT_TRUE(Duet32SplitSeekResult(0xFFFFFFFF00000000ULL, 1, &lo, &hi) == 1);
         EXPECT_EQ(lo, 0u);

@@ -132,8 +132,9 @@ static void test_refusals(void)
     g_w2a_last_error = 0;
     W2A_EXPECT(CryptCreateHash(PROV, 0x800D /* CALG_SHA_384 */, 0, 0, &h) == 0 && h == 0);
     W2A_EXPECT(g_w2a_last_error == DUET_CAPI_NTE_BAD_ALGID);
+    /* CALG_HMAC needs a key object (l23): hKey 0 is NTE_BAD_KEY, not an unknown algorithm. */
     W2A_EXPECT(CryptCreateHash(PROV, 0x8009 /* CALG_HMAC */, 0, 0, &h) == 0);
-    W2A_EXPECT(g_w2a_last_error == DUET_CAPI_NTE_BAD_ALGID);
+    W2A_EXPECT(g_w2a_last_error == DUET_CAPI_NTE_BAD_KEY);
     W2A_EXPECT(CryptCreateHash(PROV, 0x6610 /* CALG_AES_256 */, 0, 0, &h) == 0);
     W2A_EXPECT(g_w2a_last_error == DUET_CAPI_NTE_BAD_ALGID);
     W2A_EXPECT(CryptCreateHash(0x5555, 0x8003, 0, 0, &h) == 0);
@@ -310,5 +311,7 @@ int main(void)
     test_destroy_deferred();
     w2a_race_late_hash_data();
     w2a_race_duplicate();
+    w2a_race_key_hmac();
+    w2a_race_key_cipher();
     return w2a_finish("w2a_advapi32_crypthash");
 }

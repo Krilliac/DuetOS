@@ -15,7 +15,8 @@
 # parsing logic now lives in the memory-safe `duetos_wifi80211` Rust
 # crate (kernel/net/wifi80211_rust/), which is fuzzed with cargo-fuzz,
 # not this C++ host harness. The C++ beacon shim is a thin FFI caller
-# with no byte-level parsing left to fuzz.
+# with no byte-level parsing left to fuzz. CI runs those cargo-fuzz targets
+# through tools/test/fuzz-rust-wifi80211.sh (build.yml job `fuzz`).
 
 # libFuzzer is clang-only; pin clang++ and ignore a g++ in the
 # environment. Override on the command line if needed: make CXX=clang++-18
@@ -60,6 +61,13 @@ EXFAT_RUST := $(FS)/exfat_rust
 NTFS_RUST := $(FS)/ntfs_rust
 EXT4_RUST := $(FS)/ext4_rust
 NET := $(KERNEL)/net
+
+# One shared crypto TU list for the harnesses that need AES/HMAC/SHA
+# (fuzz_tls and the SMB2/QUIC harnesses), so none silently links a
+# stale subset.
+CRYPTO_SRCS := $(CRYPTO)/aes.cpp $(CRYPTO)/aes_gcm.cpp $(CRYPTO)/aes_cmac.cpp \
+               $(CRYPTO)/hkdf.cpp $(CRYPTO)/hmac.cpp $(CRYPTO)/sha256.cpp \
+               $(CRYPTO)/sha512.cpp
 NET_PARSERS_RUST := $(NET)/parsers_rust
 IMG_META_RUST := $(UTIL)/img_meta_rust
 
@@ -80,7 +88,10 @@ HARNESSES := $(BIN)/fuzz_iwl_fw $(BIN)/fuzz_rtl_fw $(BIN)/fuzz_bcm_fw $(BIN)/fuz
              $(BIN)/fuzz_ipp $(BIN)/fuzz_rdp \
              $(BIN)/fuzz_kpatch $(BIN)/fuzz_vmm \
              $(BIN)/fuzz_sdhci $(BIN)/fuzz_usb4 \
-             $(BIN)/fuzz_spirv
+             $(BIN)/fuzz_spirv \
+             $(BIN)/fuzz_uefi_elf $(BIN)/fuzz_mdns \
+             $(BIN)/fuzz_http $(BIN)/fuzz_quic $(BIN)/fuzz_smb2 \
+             $(BIN)/fuzz_drsh_wire
 
 .PHONY: all clean
 all: $(HARNESSES)
@@ -159,9 +170,12 @@ $(BIN)/libduetos_exec_meta_fuzz.a: host_shim/exec_meta_fuzz_shim.rs \
 	$(RUSTC) --edition $(RUST_EDITION) -C panic=abort --crate-type staticlib \
 		--extern duetos_exec_meta=$(BIN)/libduetos_exec_meta.rlib $< -o $@
 
+# fuzz_pe.cpp #includes pe_loader.cpp (phase B drives its anonymous-namespace
+# relocation/TLS walkers), so pe_loader.cpp is a dependency, filtered out of the link.
 $(BIN)/fuzz_pe: fuzz_pe.cpp $(LOADER)/pe_loader.cpp $(LOADER)/pe_exports.cpp \
-		host_shim/pe_stubs.cpp $(BIN)/libduetos_exec_meta_fuzz.a | $(BIN)
-	$(CXX) $(CXXFLAGS) -I $(EXEC_META)/include $^ -o $@
+		host_shim/pe_stubs.cpp host_shim/pe_fake_as.h $(CRYPTO)/sha256.cpp $(BIN)/libduetos_exec_meta_fuzz.a | $(BIN)
+	$(CXX) $(CXXFLAGS) -I $(EXEC_META)/include \
+		$(filter-out %pe_loader.cpp %.h,$^) -o $@
 
 # ELF64 loader: native peer of the PE loader. Shares the Rust
 # exec_meta validator and the kernel-symbol stub TU (ElfLoad's
@@ -266,7 +280,7 @@ $(BIN)/fuzz_gzip: fuzz_gzip.cpp $(UTIL)/gzip.cpp $(UTIL)/deflate.cpp \
 		$(UTIL)/adler32.cpp $(UTIL)/crc32.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
-$(BIN)/fuzz_zip: fuzz_zip.cpp $(UTIL)/zip.cpp $(UTIL)/deflate.cpp | $(BIN)
+$(BIN)/fuzz_zip: fuzz_zip.cpp $(UTIL)/zip.cpp $(UTIL)/deflate.cpp $(UTIL)/crc32.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 # --- image decoders ----------------------------------------------
@@ -317,7 +331,7 @@ $(BIN)/fuzz_asn1: fuzz_asn1.cpp $(CRYPTO)/asn1.cpp | $(BIN)
 # pulls sha256/sha384/sha512 (PKCS#1 v1.5 SHA-512 + RSA-PSS SHA-256/384/512).
 $(BIN)/fuzz_x509: fuzz_x509.cpp $(CRYPTO)/x509.cpp $(CRYPTO)/asn1.cpp \
 		$(CRYPTO)/bigint.cpp $(CRYPTO)/rsa.cpp $(CRYPTO)/sha256.cpp \
-		$(CRYPTO)/sha384.cpp $(CRYPTO)/sha512.cpp | $(BIN)
+		$(CRYPTO)/sha384.cpp $(CRYPTO)/sha512.cpp host_shim/probe_fire_stub.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 # --- firmware-package envelope -----------------------------------
@@ -330,7 +344,8 @@ $(BIN)/fuzz_x509: fuzz_x509.cpp $(CRYPTO)/x509.cpp $(CRYPTO)/asn1.cpp \
 # host_shim/util/result.h supplies Result.
 $(BIN)/fuzz_fw_pkg: fuzz_fw_pkg.cpp $(LOADER)/firmware_package.cpp \
 		$(CRYPTO)/sha256.cpp $(CRYPTO)/sha384.cpp $(CRYPTO)/sha512.cpp \
-		$(CRYPTO)/rsa.cpp $(CRYPTO)/bigint.cpp $(CRYPTO)/asn1.cpp | $(BIN)
+		$(CRYPTO)/rsa.cpp $(CRYPTO)/bigint.cpp $(CRYPTO)/asn1.cpp \
+		host_shim/probe_fire_stub.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 # --- PE export-directory walker ----------------------------------
@@ -387,11 +402,11 @@ $(BIN)/libduetos_tls_fuzz.a: host_shim/tls_fuzz_shim.rs \
 	$(RUSTC) --edition $(RUST_EDITION) -C panic=abort --crate-type staticlib \
 		--extern duetos_tls=$(BIN)/libduetos_tls.rlib $< -o $@
 
-$(BIN)/fuzz_tls: fuzz_tls.cpp $(NET)/tls.cpp $(NET)/ec.cpp \
-		$(CRYPTO)/hmac.cpp $(CRYPTO)/sha256.cpp $(CRYPTO)/sha384.cpp $(CRYPTO)/sha512.cpp \
-		$(CRYPTO)/sha1.cpp $(CRYPTO)/bigint.cpp $(CRYPTO)/rsa.cpp $(CRYPTO)/aes.cpp \
-		$(CRYPTO)/aes_gcm.cpp $(CRYPTO)/x509.cpp $(CRYPTO)/asn1.cpp \
-		$(CRYPTO)/x25519.cpp $(BIN)/libduetos_tls_fuzz.a | $(BIN)
+$(BIN)/fuzz_tls: fuzz_tls.cpp $(NET)/tls.cpp $(NET)/ec.cpp $(CRYPTO_SRCS) \
+		$(CRYPTO)/sha384.cpp \
+		$(CRYPTO)/sha1.cpp $(CRYPTO)/bigint.cpp $(CRYPTO)/rsa.cpp \
+		$(CRYPTO)/x509.cpp $(CRYPTO)/asn1.cpp \
+		$(CRYPTO)/x25519.cpp $(CRYPTO)/p256.cpp $(BIN)/libduetos_tls_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -I $(TLS_RUST)/include $^ -o $@
 
 # --- USB descriptors (Rust-backed) -------------------------------
@@ -673,6 +688,28 @@ SPIRV_SRC := $(KERNEL)/subsystems/graphics
 $(BIN)/fuzz_spirv: fuzz_spirv.cpp $(SPIRV_SRC)/graphics_vk_spirv_parse.cpp \
 		$(SPIRV_SRC)/graphics_vk_spirv_exec.cpp $(UTIL)/soft_float.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS_NO_SHIM) $^ -o $@
+
+# L14 harnesses (shared helpers: host_shim/fuzz_input.h, seeds/_seeds.py).
+$(BIN)/fuzz_uefi_elf: fuzz_uefi_elf.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+$(BIN)/fuzz_mdns: fuzz_mdns.cpp $(NET)/mdns.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+$(BIN)/fuzz_http: fuzz_http.cpp $(NET)/http.cpp $(NET)/http_pool.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+$(BIN)/fuzz_quic: fuzz_quic.cpp $(NET)/quic.cpp $(CRYPTO_SRCS) \
+		$(CRYPTO)/sha1.cpp $(CRYPTO)/sha384.cpp host_shim/probe_fire_stub.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+$(BIN)/fuzz_smb2: fuzz_smb2.cpp $(NET)/smb2.cpp $(NET)/smb2_auth.cpp \
+		$(NET)/smb2_sign.cpp $(CRYPTO_SRCS) $(CRYPTO)/sha1.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+# DRSH desktop-channel wire decoders (header-only, remote-peer input).
+$(BIN)/fuzz_drsh_wire: fuzz_drsh_wire.cpp $(NET)/drsh/drsh_desktop_wire.h | $(BIN)
+	$(CXX) $(CXXFLAGS) $< -o $@
 
 # Each run-* keeps a persistent corpus and stops after 60 s.
 # run-pe seeds the corpus first (see seeds/gen_pe_seeds.py) so the

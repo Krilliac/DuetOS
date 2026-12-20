@@ -6,13 +6,16 @@ Antigravity swarm outside the repo (wave 26 handoff brief); they are copied here
 the ledger lives with the code. FL-13 onward come from the independent Claude review
 of `integration/waves-3-through-25` (2026-12-09).
 
-Status values: OPEN, FIXED (fix on branch, not yet CI-verified), VERIFIED (CI or
-QEMU run proves it), DEFERRED (needs hardware or a missing subsystem), RESOLVED
-(closed by an earlier wave). Also used in rows: MITIGATED (risk reduced, root cause or
-hardware confirmation outstanding), NOTED (observed, no action taken yet), PARTIAL (part
-fixed, residual stated in the notes), OPEN-watch (open, watch in CI), GAP (known limitation,
-documented in code), CLOSED (process slip, no code change). The qualifiers "(code)" and "(GAP)" on FIXED mean fixed in code, with
-any GAP stated in the notes. Verification pass 2026-12-19 against main f2cd14315: CI run
+Status values used by rows today: OPEN, OPEN-watch (open, watch in CI), FIXED (fix on branch,
+not yet CI-verified), DEFERRED (needs hardware or a missing subsystem), RESOLVED (closed by
+a named wave), MITIGATED (risk reduced, root cause or hardware confirmation outstanding),
+PARTIAL (part fixed, residual stated in the notes), GAP as a bare status (known limitation,
+documented in code; FL-64, FL-65). Defined but not used by any row today: VERIFIED (CI or
+QEMU run proves it), NOTED (observed, no action taken yet), CLOSED (process slip, no code change).
+Qualifiers: "(code)" on FIXED means fixed in code, with any GAP stated in the notes;
+"(GAP)" on PARTIAL or "(GAP: ...)" on OPEN means the residual is a documented limitation;
+"(Wnn)" on RESOLVED or MITIGATED names the wave that resolved or mitigated the defect;
+"(low)" on OPEN is a priority hint. Verification pass 2026-12-19 against main f2cd14315: CI run
 49613834982 (build.yml, push) passed every job, but no row has been re-graded to VERIFIED
 yet, because one clean run is weak evidence for the flake rows.
 
@@ -78,5 +81,9 @@ yet, because one clean run is weak evidence for the flake rows.
 | FL-58 | fuzz | fuzz_touchpad hangs on tiny inputs, libFuzzer timeout never fires | FIXED | not a code bug: llvm-symbolizer debuginfod lookup (DEBUGINFOD_URLS from Ubuntu login shell) stalled NEW_FUNC symbolization outside any input; unset in Makefile + fuzz-all.sh (PR #489, rebased into this branch) |
 | FL-59 | ci | aarch64 CI job: every smoke config exit 126 (script committed from Windows as 100644) | FIXED | git update-index --chmod=+x on the 3 new .sh scripts (c673602e) |
 | FL-60 | fs | pre-existing: FAT32 rename-with-overwrite onto a path that resolves to the source itself (//, /./, case variants) deleted the file | FIXED | same (slot_pos, slot_gen) -> no-op success; host test RED 5/GREEN. 8.3-alias lookup is not implemented (lookup matches long names only), so the literal alias case cannot occur today |
-| FL-61 | fs | pre-merge review NIT: a write to a FAT32 file that another holder truncated below the write range since the caller's snapshot fails with EIO (Fat32WriteInPlace bound check); Linux would extend the file | OPEN (GAP: known limitation) | documented at Fat32WriteInPlace (fat32_write.cpp:2159); extending needs the extend path under the same guard hold against the live entry (backlog: fs-storage:fat32-write-past-truncated-snapshot-fails) |
+| FL-61 | fs | pre-merge review NIT: a write to a FAT32 file that another holder truncated below the write range since the caller's snapshot fails with EIO (Fat32WriteInPlace bound check); Linux would extend the file | PARTIAL | Fat32WriteAtSlot resolves the live size and extends under one guard hold; file_route identity writes and linux mmap writeback use it; test_fat32_write_at_slot. The user-visible symptom (EIO on a write after a concurrent truncate) is still present in Linux write(2)/pwrite(2) (syscall_io.cpp), which composes size check + Fat32WriteInPlace + Fat32AppendAtSlot in separate holds: tracked as FL-65 (GAP) (backlog: fs-storage:fat32-write-past-truncated-snapshot-fails) |
 | FL-62 | aarch64 | pre-merge review IMPORTANT: execve checked only live == 1; a sibling in ExitThread dropped live before leaving its CPU, whose TTBR0 (EPD0 clear) still pointed at the old root execve then freed -> speculative walks of freed frames / TLB refill under the ASID after the TLBI | FIXED | ExitThread retires TTBR0 to the kernel root + ISB before publishing the decrement (IRQs masked to the switch-out); execve also waits until exited siblings are kDead; UserExecRaceSelfTest (24 rounds x 2 exiting siblings) checks no exit was published with the old root in TTBR0. QEMU TCG does not model speculative walks, so the boot test checks the ordering, not the hardware symptom |
+| FL-63 | fs | pre-existing: FAT32 WalkDirChain stopped after 64 directory clusters and reported success - lookup/open/stat of a name past cluster 64 failed (and was negative-cached), listings were silently truncated, a cyclic chain read as complete; directory listing I/O errors looked like complete short listings | FIXED | 2 MiB spec bound like WalkDirOnDisk, bound hit = error; Fat32ListDirByClusterChecked used by dir_snapshot, trash, sxs, open_by_handle_at; Fat32FindInDirByCluster in the mount fallback; test_fat32_dir_chain_bound + test-fat32-dir-integrity-contract.py |
+| FL-64 | fs | Fat32LeakUnpublished: clusters leaked after an unknown-status failed FAT32 write are not reclaimed online (volume stays dirty until fsck); not caused by FL-61 | GAP | GAP marker at Fat32LeakUnpublished (fat32_write.cpp); needs a mount-time reachability scan, Roadmap row added |
+| FL-65 | fs | Linux write(2)/pwrite(2) on a slot-identified FAT32 fd (syscall_io.cpp) still checks the size, overwrites in place and appends in separate volume-lock holds: a racing truncate gives EIO instead of POSIX extend (same class as FL-61) | GAP | convert to Fat32WriteAtSlot (Extend) once syscall_io.cpp is claimed; its offset > size / pending-create handling needs care |
+| FL-66 | fs | FAT32 directory snapshots cap at 4096 entries and several display/shell callers pass fixed 32..64-entry caps to the legacy Fat32ListDirByCluster | PARTIAL | Win32 FindFirstFile/DirSnapshotOpen lists a FAT32 directory in 256-entry windows with no total cap (lane L26; each window re-proves the directory identity, or for the root the volume incarnation, in the same volume-lock hold as the walk: Fat32ListDirWindowAtSlot). Linux dirfds (getdents/getdents64 read the published array directly, never refill) open through DirSnapshotOpenFull: whole directory, still capped at 4096 entries, a larger one fails the open. Display/shell callers with fixed 32..64-entry caps unchanged. Roadmap: "FAT32 - directory listing caps" |

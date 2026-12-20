@@ -87,18 +87,16 @@ independent `drsh_agent.py` processes. Each process performs a real DRSH
 handshake, opens the shell channel, runs its command plan inside the guest,
 and closes the session.
 
-From the WSL-native checkout, with a build that already has the option enabled:
+From a checkout on the Linux build host, with a build that already has the option enabled:
 
 ```text
 python3 tools/security/drsh_host.py --agent recon --agent second-recon --jsonl
 ```
 
-The kernel build must run in a WSL-native checkout. From PowerShell, sync the
-Windows source into a bounded WSL scratch tree, then run the campaign there:
+The kernel build must run on the Linux build host. From the repo root there:
 
 ```text
-wsl.exe -d Ubuntu-24.04 -- bash -lc "DUETOS_SRC=/mnt/c/Users/<you>/DuetOS bash /mnt/c/Users/<you>/DuetOS/tools/build/sync-to-wsl-scratch.sh /root/scratch/duetos-drsh-agent-host"
-wsl.exe -d Ubuntu-24.04 -- bash -lc "cd /root/scratch/duetos-drsh-agent-host && python3 tools/security/drsh_host.py --build --preset x86_64-debug --jsonl"
+python3 tools/security/drsh_host.py --build --preset x86_64-debug --jsonl
 ```
 
 Running `--build` from PowerShell is rejected deliberately: CMake caches and
@@ -197,10 +195,14 @@ Specifically, DRSH provides:
   derived from PMK + both-side nonces).
 - **Per-frame integrity** (HMAC-SHA256-128 over the cleartext header
   and the ciphertext; encrypt-then-MAC; constant-time tag compare).
-- **Replay protection** in two ways: each direction's AES-CTR counter
-  is monotone within a session, so an earlier frame replayed mid-
-  session fails the MAC; cross-session replays fail because the
-  session keys themselves are derived from fresh nonces.
+- **Replay, reflection and drop protection** (protocol version 2): each
+  direction has its own MAC key and a 64-bit frame sequence number that
+  advances on every authenticated frame, zero-length ones included. The
+  MAC input starts with a direction label and that sequence, so a
+  replayed, reflected, dropped or reordered frame fails the MAC and the
+  session is torn down. Cross-session replays fail because the session
+  keys themselves are derived from fresh nonces. A version-1 client is
+  refused at HELLO.
 - **No password exfil**: the password never crosses the wire, only an
   HMAC-SHA256 response under a PBKDF2-derived PMK salted with the
   server's per-session nonce.
@@ -258,7 +260,7 @@ DRSH does **not** provide:
 | `channel` | 1 | 0 = control, 1 = shell, 2 = desktop |
 | `length` | 2 BE | Payload length, 0..4096 |
 | `payload` | `length` | AES-CTR ciphertext (cleartext pre-auth) |
-| `MAC` | 16 | HMAC-SHA256(mac_key, type ‖ channel ‖ length ‖ payload)[:16] |
+| `MAC` | 16 | HMAC-SHA256(mac_key_dir, dir ‖ seq_be64 ‖ type ‖ channel ‖ length ‖ payload)[:16]; `dir` (`S`/`C`) and `seq` are implicit, never on the wire |
 
 Pre-handshake frames (HELLO, CHALLENGE, AUTH, AUTH_FAIL) carry a
 zero MAC — the keys to compute one don't exist yet. Their contents
@@ -303,7 +305,8 @@ C -> S : AUTH          { hmac_response[32] }
 S verifies (constant-time compare). On success it derives:
 
   session_enc_key  = HMAC-SHA256(pmk, "DRSH-ENC" || nonce_s || nonce_c)[:16]
-  session_mac_key  = HMAC-SHA256(pmk, "DRSH-MAC" || nonce_s || nonce_c)[:32]
+  session_mac_s2c  = HMAC-SHA256(pmk, "DRSH-MSC" || nonce_s || nonce_c)[:32]
+  session_mac_c2s  = HMAC-SHA256(pmk, "DRSH-MCS" || nonce_s || nonce_c)[:32]
   session_ctr_s2c  = HMAC-SHA256(pmk, "DRSH-IVS" || nonce_s || nonce_c)[:16]
   session_ctr_c2s  = HMAC-SHA256(pmk, "DRSH-IVC" || nonce_s || nonce_c)[:16]
 
@@ -354,6 +357,41 @@ legacy form requests native dimensions. Every refresh begins with a new
 | 4 `InputMouse` | C → S | `dx_be(i16) dy_be(i16) buttons` |
 | 5 `ResizeAck` | C → S | reserved; ignored in v0 |
 
+Input events the channel injects (`InputKey`, `InputMouse`) are tagged
+`InputSource::Remote` (`MakeRemoteKeyEvent` / `MakeRemoteMousePacket` in
+`drsh_desktop_wire.h`) and dispatched on the Remote line, so a drsh desktop
+client is never the local console: it cannot log out the console's session (its Ctrl+Alt+K is refused),
+pass `AuthLocalConsoleIsAdmin`, type into an elevation prompt, or use the login
+gate at all (the gate drops its keys and clicks, focus changes included, and
+never opens a session for it). See
+[Auth and Login](../security/Auth-and-Login.md).
+
+A click is a press and a release, and the release runs the action, so the
+mouse reader keeps button state per line (`drivers/input/pointer_line_guard.h`):
+a press the client makes is released on the Remote line, also when the
+machine's own mouse moves first (a zero-button Remote packet is dispatched
+before the local one). While the local mouse holds a button, the client's
+packets are dropped. Dialogs and drag-and-drop remember that a Remote line
+opened, fed or dropped them and run their callback on the Remote line.
+
+Remote input does not count as user activity: only the machine's own keyboard
+and mouse hold off the idle auto-lock. When the local session locks, the
+desktop client keeps its picture of the lock screen and cannot unlock it.
+
+Text the client types into the kernel shell line (desktop Terminal, Quake
+shell, on-screen keyboard, the fallback shell, a paste) marks that line as
+Remote: it runs on the Remote line whoever presses Enter, and it is not stored
+in shell history. Text the client copies to the clipboard keeps that origin:
+when the person at the machine pastes it into the Terminal it goes in as
+Remote text too, and a paste never submits a command by itself. The Quick Launcher, the Aero start menu and the popup menus (classic Start menu, context menus) do the same for
+their query and selection: once the client opened or fed one, the action it
+activates runs on the Remote line. A line that also carries COM1 text is
+refused.
+
+Known limits (GAP): text fields and selections inside the other desktop apps
+are not tracked per line. The pointer is shared: the client can move it, so a
+local user who clicks without looking clicks where the client left it.
+
 Tile geometry is 32 × 30 pixels max per frame (chosen so
 `32 * 30 * 4 + 9` ≤ `kDrshMaxPayload`); tail rows / columns of the
 framebuffer come back as smaller tiles. The server sends a full
@@ -390,7 +428,7 @@ plaintext, and covers the brute-force lockout state machine. Emits one
 explicit `PASS` line so CI can grep for it:
 
 ```
-[net/drsh-selftest] PASS (frame round-trip + lockout)
+[net/drsh-selftest] PASS (frame round-trip + integrity + lockout)
 ```
 
 ## Reading the source

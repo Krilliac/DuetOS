@@ -1,5 +1,6 @@
 #pragma once
 
+#include "util/result.h"
 #include "util/types.h"
 
 /*
@@ -109,20 +110,25 @@ enum class BootIntegrity : u8
 /// counter proven to exist (read, or NV_ReadPublic matched our written
 /// counter before the value read failed) is StoreMissing even without
 /// `tpm.baseline=require`.
-/// GAP: deleting TPMBASE.DAT and booting with `tpm.baseline=seal` re-provisions
-/// whatever image is booting (seal is the operator's update path and carries
-/// no owner authorisation beyond control of the boot config), so an attacker
-/// able to restore an old image can restore it, delete the store and seal:
-/// rollback is narrowed by the counter, not closed; an owner who
-/// undefines the counter AND deletes the store reads as never provisioned
-/// (NoStore) unless booted with `require`, and so does a deleted store next
-/// to a counter whose existence cannot be checked (NV_ReadPublic itself
-/// fails: busy after retries, transport, auth) or whose index was replaced
-/// by a foreign one (owner decision 2026-12-13: unproven anchor + no store
-/// is NoStore, not Error); the UEFI final-events table
-/// (events logged after ExitBootServices) is not read; neither path has run
-/// against a physical TPM or firmware log — revisit with an owner-authorised
-/// re-provision step.
+/// Re-provisioning (owner decision 2026-12-19, drivers-misc:tpm-baseline-reprovision):
+/// `tpm.baseline=seal` provisions only a machine the TPM shows was never
+/// provisioned (counter undefined or never written). With the counter proven,
+/// a deleted TPMBASE.DAT plus `seal` is refused before any seal, NV increment
+/// or store write (StoreMissing -> Changed); with its existence unverifiable
+/// (NV busy after retries, transport, auth, foreign index) it is refused as
+/// Error. Re-sealing over an existing counter (e.g. after a kernel update
+/// changed PCR 10) is owner-authorised: `TpmReprovisionSealedBaseline`, reached
+/// only from `tpm baseline reseal`, which requires an admin session on the
+/// local console (admin password + physical presence; never COM1 or drsh).
+/// GAP: an owner who undefines the counter AND deletes the store reads as never
+/// provisioned (NoStore) unless booted with `require`, and so does a deleted
+/// store next to a counter whose existence cannot be checked (NV_ReadPublic
+/// itself fails: busy after retries, transport, auth) or whose index was
+/// replaced by a foreign one (owner decision 2026-12-13: unproven anchor + no
+/// store is NoStore, not Error); an image built before this gate still
+/// re-provisions after a store delete; the UEFI final-events table (events
+/// logged after ExitBootServices) is not read; none of this has run against a
+/// physical TPM or firmware log (host fakes only).
 ///
 /// Safe to call with a nullptr cmdline and safe with no TPM.
 void TpmMeasureBoot(const char* cmdline);
@@ -148,7 +154,8 @@ enum class TpmSealedBaselineOutcome : u8
     Mismatch = 4,     // PCR policy / manifest / event log disagree with this boot
     StoreCorrupt = 5, // TPMBASE.DAT exists but does not decode
     Error = 6,        // TPM or storage I/O failure while checking
-    StoreMissing = 7, // provisioned (tpm.baseline=require or NV epoch counter proven) but TPMBASE.DAT is gone
+    StoreMissing = 7, // provisioned (tpm.baseline=require or NV epoch counter proven) but TPMBASE.DAT is gone;
+                      // also a refused cmdline `seal` over a proven counter
 };
 
 /// Human-readable form of `TpmSealedBaselineOutcome`.
@@ -162,6 +169,19 @@ const char* TpmSealedBaselineOutcomeName(TpmSealedBaselineOutcome outcome);
 /// epoch counter reads as never provisioned, so the verdict stays Unpinned
 /// rather than Match).
 void TpmApplySealedBaselineOutcome(TpmSealedBaselineOutcome outcome);
+
+/// Owner-authorised re-provision of the sealed baseline: deletes TPMBASE.DAT,
+/// then seals this boot's PCRs, advancing the NV epoch counter (create-only
+/// store write). The CALLER must have verified admin authority plus
+/// local-console presence (`tpm baseline reseal` does); this function is the
+/// only code that passes `reprovision_authorised` to the check. Err(BadState)
+/// before the boot check ran, Err(NoDevice) without a TPM, Err(NotReady) with
+/// no trusted system volume, Err(Busy) if the boot check or another re-seal
+/// holds the scratch, Err(IoError) if the old store cannot be deleted.
+/// Otherwise returns the outcome (Provisioned on success); any other outcome
+/// leaves NO store, so the next boot reports StoreMissing (fail closed).
+/// Applies the outcome to `TpmBootIntegrity()`. Kernel build only.
+::duetos::core::Result<TpmSealedBaselineOutcome> TpmReprovisionSealedBaseline();
 
 /// Last value passed to `TpmApplySealedBaselineOutcome` (NotChecked if none).
 TpmSealedBaselineOutcome TpmSealedBaselineLastOutcome();

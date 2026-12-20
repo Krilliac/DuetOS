@@ -149,6 +149,85 @@ SdhciStatus SendAppCommand(SdhciController* ctrl, u16 rca, u8 acmd_index, u32 ar
     return SendCommand(ctrl, acmd_index, arg, flags, out_resp);
 }
 
+// CMD6 SWITCH_FUNC answers with R1 and then a 64-byte switch-status block on
+// DAT (SD Physical Layer spec 4.3.10). The block must be read: a card whose
+// status is never clocked out stays in the sending-data state and rejects the
+// next data command (QEMU's sd-card does exactly that). Read it by PIO through
+// the Buffer Data Port (DMA Enable clear, so no DMA buffer is needed during
+// init). `*switched` is true only when the status reports that function
+// group 1 took the requested function (bits 379:376, byte 16 low nibble);
+// 0xF there means the switch failed and the card stays at its current speed.
+// A status that never arrives counts as not switched, and the CMD/DAT lines
+// are reset so the card and host return to the transfer state.
+SdhciStatus SwitchFunction(SdhciController* ctrl, u32 arg, bool* switched)
+{
+    *switched = false;
+    Write16(ctrl, reg::kBlockSize, static_cast<u16>(kSdSwitchStatusBytes));
+    Write16(ctrl, reg::kBlockCount, 1u);
+    Write16(ctrl, reg::kTransferMode, xfer_mode::kDataRead);
+    const u16 flags =
+        static_cast<u16>(cmd_reg::kResp48 | cmd_reg::kCrcCheckEn | cmd_reg::kIndexCheckEn | cmd_reg::kDataPresent);
+    u32 resp[4] = {};
+    const SdhciStatus st = SendCommand(ctrl, kCmdSwitchFunc, arg, flags, resp);
+    if (st != SdhciStatus::Ok)
+    {
+        if (st != SdhciStatus::DeviceAbsent)
+        {
+            (void)SoftwareReset(ctrl, static_cast<u8>(sw_reset::kResetCmd | sw_reset::kResetDat));
+        }
+        return st;
+    }
+
+    // Wait for Buffer Read Ready, read the block, then wait for Transfer Complete.
+    u8 status[kSdSwitchStatusBytes] = {};
+    bool have_block = false;
+    bool complete = false;
+    for (u32 i = 0u; i < kDefaultPollCap && !complete; ++i)
+    {
+        const u16 nist = Read16(ctrl, reg::kNormalIntStatus);
+        if (nist == 0xFFFFu)
+        {
+            ctrl->online = false;
+            ctrl->state = SdhciCardState::Faulted;
+            return SdhciStatus::DeviceAbsent;
+        }
+        if ((nist & normal_int::kErrorInterrupt) != 0u)
+        {
+            const u16 eist = Read16(ctrl, reg::kErrorIntStatus);
+            ctrl->last_error_int = eist;
+            Write16(ctrl, reg::kErrorIntStatus, eist);
+            Write16(ctrl, reg::kNormalIntStatus, nist);
+            break;
+        }
+        if (!have_block && (nist & normal_int::kBufferReadReady) != 0u)
+        {
+            Write16(ctrl, reg::kNormalIntStatus, normal_int::kBufferReadReady);
+            for (u32 w = 0u; w < kSdSwitchStatusBytes / 4u; ++w)
+            {
+                const u32 v = Read32(ctrl, reg::kBufferDataPort);
+                status[w * 4u + 0u] = static_cast<u8>(v & 0xFFu);
+                status[w * 4u + 1u] = static_cast<u8>((v >> 8u) & 0xFFu);
+                status[w * 4u + 2u] = static_cast<u8>((v >> 16u) & 0xFFu);
+                status[w * 4u + 3u] = static_cast<u8>((v >> 24u) & 0xFFu);
+            }
+            have_block = true;
+            continue;
+        }
+        if (have_block && (nist & normal_int::kTransferComplete) != 0u)
+        {
+            Write16(ctrl, reg::kNormalIntStatus, normal_int::kTransferComplete);
+            complete = true;
+        }
+    }
+    if (!complete)
+    {
+        const SdhciStatus rst = SoftwareReset(ctrl, static_cast<u8>(sw_reset::kResetCmd | sw_reset::kResetDat));
+        return (rst == SdhciStatus::DeviceAbsent) ? rst : SdhciStatus::Ok;
+    }
+    *switched = (status[kSdSwitchStatusFg1Byte] & 0x0Fu) == (arg & 0x0Fu);
+    return SdhciStatus::Ok;
+}
+
 } // namespace
 
 void ResetController(SdhciController* ctrl)
@@ -680,7 +759,13 @@ SdhciStatus InitCard(SdhciController* ctrl)
         }
 
         const u32 cmd6_arg = 0x80FFFFF0u | func_code;
-        if (SendCommand(ctrl, kCmdSwitchFunc, cmd6_arg, r1_flags, resp) == SdhciStatus::Ok)
+        bool switched = false;
+        st = SwitchFunction(ctrl, cmd6_arg, &switched);
+        if (st == SdhciStatus::DeviceAbsent)
+        {
+            return st;
+        }
+        if (switched)
         {
             u16 hc2 = Read16(ctrl, reg::kHostControl2);
             hc2 = static_cast<u16>((hc2 & static_cast<u16>(~host_ctrl2::kUhsModeMask)) | uhs_bits |
@@ -694,7 +779,13 @@ SdhciStatus InitCard(SdhciController* ctrl)
     }
     else if (ctrl->host_caps.supports_high_speed)
     {
-        if (SendCommand(ctrl, kCmdSwitchFunc, 0x80FFFFF1u, r1_flags, resp) == SdhciStatus::Ok)
+        bool switched = false;
+        st = SwitchFunction(ctrl, 0x80FFFFF1u, &switched);
+        if (st == SdhciStatus::DeviceAbsent)
+        {
+            return st;
+        }
+        if (switched)
         {
             hc1 = static_cast<u8>(Read8(ctrl, reg::kHostControl1) | host_ctrl1::kHighSpeedEn);
             Write8(ctrl, reg::kHostControl1, hc1);

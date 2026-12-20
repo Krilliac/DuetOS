@@ -21,9 +21,10 @@
  * Exports (all version LINUX_2.6, plus plain-name aliases):
  *
  *   __kernel_rt_sigreturn   — signal return trampoline (SYS_rt_sigreturn).
- *   __vdso_clock_gettime    — fast path for CLOCK_REALTIME(_COARSE),
- *                             CLOCK_MONOTONIC(_RAW/_COARSE), CLOCK_BOOTTIME;
- *                             every other clock -> SYS_clock_gettime.
+ *   __vdso_clock_gettime    — fast path for CLOCK_REALTIME(_COARSE) and
+ *                             CLOCK_MONOTONIC(_RAW/_COARSE); CLOCK_BOOTTIME
+ *                             (MONOTONIC + S3 sleep) and every other clock
+ *                             -> SYS_clock_gettime.
  *   __vdso_gettimeofday     — fast path when tz == NULL.
  *   __vdso_time             — fast path.
  *   __vdso_getcpu           — always SYS_getcpu (the kernel publishes no
@@ -118,7 +119,8 @@ __vdso_clock_gettime:
     movl    $0x21, %eax         /* REALTIME (0), REALTIME_COARSE (5) */
     btl     %edi, %eax
     jc      .Lcgt_real
-    movl    $0xD2, %eax         /* MONOTONIC 1, _RAW 4, _COARSE 6, BOOTTIME 7 */
+    // GAP: no CLOCK_BOOTTIME fast path (the vvar page carries no S3 sleep offset) -- revisit if a BOOTTIME-heavy workload shows the syscall cost.
+    movl    $0x52, %eax         /* MONOTONIC 1, _RAW 4, _COARSE 6 (BOOTTIME 7 -> syscall) */
     btl     %edi, %eax
     jnc     .Lcgt_sys
     movl    $VVAR_MONO_BASE, %r8d

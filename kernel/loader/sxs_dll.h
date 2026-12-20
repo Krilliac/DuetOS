@@ -76,6 +76,12 @@ struct SxsSource
     /// leave it null: PeLoad checks the whole pre-mapped DLL set against
     /// the host rule instead.
     const char* host_image = nullptr;
+    /// A-S13: SHA-256 of the host process's main image file
+    /// (`Process::exploit_guard_host_sha256`, borrowed), or nullptr when the
+    /// spawner did not record one. Read only when `host_image` is set; a digest
+    /// rule outranks the name rule, and while any digest rule is installed a
+    /// null digest fails closed.
+    const u8* host_sha256 = nullptr;
 };
 
 /// The mutable DLL-resolution set `SpawnPeFile` builds before

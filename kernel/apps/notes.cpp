@@ -119,6 +119,7 @@ inline bool RegisterNotesA11y(u32 a11y_win_id, u32 locale_session_id = 0u)
 #include "drivers/video/notify.h"
 #include "drivers/video/theme.h"
 #include "fs/fat32.h"
+#include "i18n/live_ui_hooks.h"
 #include "security/login.h"
 
 namespace duetos::apps::notes
@@ -140,9 +141,10 @@ constinit bool g_dirty = false;
 // Selection anchor — see notes_internal.h for semantics.
 constinit duetos::i32 g_sel_anchor = kNoSelection;
 
-// Path walker tolerates a missing leading slash (verified in
-// shell_filesystem.cpp's CmdFatappend handling).
-const char kSaveFile[] = "NOTES.TXT";
+// Live document identity (notes_doc.h) + save / refusal counters.
+constinit DocState g_doc{};
+constinit duetos::u32 g_save_epoch = 0;
+constinit duetos::u32 g_save_refusals = 0;
 
 bool InsertAtCursor(char c)
 {
@@ -191,7 +193,11 @@ struct UndoFrame
     u32 len;
     u32 cursor;
     i32 sel_anchor;
-    u64 tick; // arch::TimerTicks() at push time — drives 250 ms coalesce
+    u64 tick;             // arch::TimerTicks() at push time - drives 250 ms coalesce
+    u32 save_epoch;       // detail::g_save_epoch at push time
+    bool dirty;           // g_dirty at push time
+    bool barrier;         // forced frame (load / new): typing never coalesces into it
+    detail::DocState doc; // which document `buf` was; undo restores it too
 };
 
 constinit UndoFrame g_undo[kUndoCap] = {};
@@ -209,17 +215,19 @@ constexpr u64 kUndoCoalesceTicks = 25;
 // by ±1 and the cursor moved by ±1), overwrite the previous
 // frame instead of pushing a new one. Keeps the 16-slot ring
 // useful for word-level undo without wasting frames on every
-// keystroke.
-void PushUndo()
+// keystroke. `force` (a load / new document) always takes its own frame
+// and marks it a barrier, so later typing never coalesces into it: the
+// replaced document stays exactly one Ctrl+Z away.
+void PushUndo(bool force = false)
 {
     const u64 now = duetos::arch::TimerTicks();
-    if (g_undo_count > 0)
+    if (!force && g_undo_count > 0)
     {
         UndoFrame& last = g_undo[g_undo_count - 1];
         const bool fresh = (now - last.tick) <= kUndoCoalesceTicks;
         const i32 dlen = static_cast<i32>(g_len) - static_cast<i32>(last.len);
         const bool small_delta = (dlen >= -1 && dlen <= 1);
-        if (fresh && small_delta)
+        if (!last.barrier && fresh && small_delta)
         {
             // Overwrite head frame — keep its older content as
             // the snapshot we'd undo back to.
@@ -244,6 +252,10 @@ void PushUndo()
     f.cursor = g_cursor;
     f.sel_anchor = g_sel_anchor;
     f.tick = now;
+    f.save_epoch = detail::g_save_epoch;
+    f.dirty = g_dirty;
+    f.barrier = force;
+    f.doc = detail::g_doc;
     for (u32 i = 0; i < g_len && i < kBufCap; ++i)
     {
         f.buf[i] = g_buf[i];
@@ -387,6 +399,20 @@ constinit bool g_prev_left_down = false;
 constinit bool g_self_test_passed = false;
 constinit u32 g_notes_a11y_window_id = duetos::accessibility::kInvalidWindowId;
 
+// Tell the screen reader that typing now goes to the find box. A no-op while
+// narrator output is off or before the window is bound to the a11y tree.
+// The widget is registered by RegisterNotesA11y with its localized label, and
+// the hook never renames it. Runs under CompositorLock on the caller's
+// thread; leaf spinlocks only, never blocks.
+void ReportFindBarFocusToNarrator()
+{
+    if (g_notes_a11y_window_id == duetos::accessibility::kInvalidWindowId)
+        return;
+    (void)duetos::i18n::UiNotifyWidgetFocused(g_notes_a11y_window_id, detail::kNotesA11yWidgetFind,
+                                              duetos::accessibility::A11yRole::TextField,
+                                              detail::NotesFindPlaceholderLabel(0u));
+}
+
 void RefreshToolbarLocalizedLabels()
 {
     g_notes.chain.tail.tail.head.label = detail::NotesOpenButtonLabel(0u);
@@ -476,7 +502,7 @@ void ClickOpen()
 
 void ClickSave()
 {
-    duetos::apps::notes::NotesSave();
+    (void)duetos::apps::notes::NotesSaveAndAnnounce();
 }
 
 void ClickFind()
@@ -864,11 +890,26 @@ u32 WordCount()
 }
 
 // Rebuild g_status_text from the live cursor / char count:
-// "<filename>[*]  Ln X, Col Y | N chars"
+// "<document>[*]  Ln X, Col Y | N chars". The document is "My notes" (the
+// user's own NOTES/<8 hex>.TXT) or the opened file's path; the tags come
+// first so a long path cannot push them out of the 48-byte name.
 void RefreshStatusText()
 {
     const LogicalPos lp = LogicalCursor();
-    ux::FormatNotesStatus(g_status_text, sizeof(g_status_text), detail::kSaveFile, g_dirty, lp.line, lp.col, g_len);
+    char name[48];
+    u32 o = 0;
+    name[0] = '\0';
+    if (detail::SaveNeedsAsk(detail::g_doc) == detail::SaveAsk::ReadOnly)
+    {
+        ux::AppendLiteral(name, sizeof(name), &o, "[read-only] ");
+    }
+    if (detail::g_doc.lossy)
+    {
+        ux::AppendLiteral(name, sizeof(name), &o, "[truncated] ");
+    }
+    ux::AppendLiteral(name, sizeof(name), &o,
+                      detail::g_doc.origin == detail::DocOrigin::External ? detail::g_doc.path : "My notes");
+    ux::FormatNotesStatus(g_status_text, sizeof(g_status_text), name, g_dirty, lp.line, lp.col, g_len);
 }
 
 void DrawFindBar(u32 cx, u32 cy, u32 cw)
@@ -1297,18 +1338,26 @@ bool NotesOnDrop(const duetos::drivers::video::DndPayload& payload, u32 /*cx*/, 
         duetos::drivers::video::CompositorUnlock();
         return false;
     }
+    // Staged outside the lock (FAT I/O); the dirty check and the commit run
+    // under it, so a keystroke between the two cannot be discarded unasked.
     char staged[detail::kBufCap];
     u32 staged_len = 0;
-    const bool ok = detail::StageLoadFromPath(name, staged, detail::kBufCap, &staged_len);
+    bool lossy = false;
+    u64 slot_pos = 0;
+    u64 slot_gen = 0;
+    const bool ok = detail::StageLoadFromPath(name, staged, detail::kBufCap, &staged_len, &lossy, &slot_pos, &slot_gen);
     duetos::drivers::video::CompositorLock();
     if (ok)
     {
-        detail::ApplyStagedDocument(staged, staged_len);
-        duetos::drivers::video::NotifyShow("loaded into notes");
+        // A dropped file is an opened file: Save asks, then writes it back
+        // to its own path. ReplaceOrAsk toasts.
+        detail::DocState doc;
+        detail::SetDocFile(&doc, name, lossy, slot_pos, slot_gen);
+        (void)detail::ReplaceOrAsk(staged, staged_len, doc, "opened in notes");
     }
     else
     {
-        duetos::drivers::video::NotifyShowKind("notes: load failed", duetos::drivers::video::NotifyKind::Error);
+        detail::AnnounceLoad(false, false, detail::g_doc, nullptr);
     }
     duetos::drivers::video::CompositorUnlock();
     return ok;
@@ -1392,11 +1441,15 @@ void NotesMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
             }
             else if (cx >= fbg.next_x && cx < fbg.next_x + fbg.next_w)
             {
+                if (!g_find_bar_focused)
+                    ReportFindBarFocusToNarrator();
                 g_find_bar_focused = true;
                 NotesFindNext();
             }
             else if (cx >= fbg.box_x && cx < fbg.box_x + fbg.box_w)
             {
+                if (!g_find_bar_focused)
+                    ReportFindBarFocusToNarrator();
                 g_find_bar_focused = true;
             }
             return;
@@ -1599,10 +1652,13 @@ bool NotesUndo()
     }
     g_cursor = (f.cursor <= g_len) ? f.cursor : g_len;
     g_sel_anchor = f.sel_anchor;
+    detail::g_doc = f.doc;
+    // Recovered text is unsaved unless it was clean when the frame was
+    // pushed AND nothing was saved since (a save makes older text differ
+    // from disk). Undoing a load therefore brings replaced unsaved edits
+    // back as *MOD, so the close prompt still protects them.
+    g_dirty = f.dirty || f.save_epoch != detail::g_save_epoch;
     AutoScrollIntoView();
-    // Undo doesn't clear the dirty flag — the buffer still
-    // differs from disk after popping. A subsequent Save
-    // clears it normally.
     return true;
 }
 
@@ -1612,11 +1668,13 @@ bool NotesNew()
     // the current buffer first) so an accidental Ctrl+N is one
     // Ctrl+Z away. A brand-new empty doc is "clean" — there's
     // nothing unsaved until the user types.
-    PushUndo();
+    PushUndo(/*force=*/true);
     g_len = 0;
     g_cursor = 0;
     g_sel_anchor = kNoSelection;
     g_dirty = false;
+    // A new document is the user's own notes again: Save writes it there.
+    detail::SetDocState(&detail::g_doc, detail::DocOrigin::UserNotes, nullptr, false);
     AutoScrollIntoView();
     duetos::drivers::video::NotifyShow("notes: new document");
     return true;
@@ -1644,7 +1702,17 @@ void NotesResetForLogout()
         g_undo[f].cursor = 0;
         g_undo[f].sel_anchor = kNoSelection;
         g_undo[f].tick = 0;
+        g_undo[f].save_epoch = 0;
+        g_undo[f].dirty = false;
+        g_undo[f].barrier = false;
+        // An opened file's path must not outlive the session either.
+        g_undo[f].doc = detail::DocState{};
     }
+    detail::g_doc = detail::DocState{};
+    // A load still waiting on its Discard / Cancel dialog holds staged text,
+    // a save waiting on its Overwrite / Cancel dialog the opened file's path.
+    detail::DropPendingLoad();
+    detail::DropPendingSave();
     volatile char* query = g_find_query;
     for (u32 i = 0; i < sizeof(g_find_query); ++i)
     {
@@ -1665,6 +1733,46 @@ bool NotesIsDirty()
 {
     return g_dirty;
 }
+
+bool NotesIsReadOnly()
+{
+    return detail::SaveNeedsAsk(detail::g_doc) == detail::SaveAsk::ReadOnly;
+}
+
+u32 NotesCopyDocument(char* out, u32 cap)
+{
+    if (out == nullptr || cap == 0)
+    {
+        return 0;
+    }
+    const u32 n = (g_len < cap) ? g_len : cap;
+    for (u32 i = 0; i < n; ++i)
+    {
+        out[i] = g_buf[i];
+    }
+    return n;
+}
+
+namespace detail
+{
+
+void PushUndoSnapshot()
+{
+    PushUndo(/*force=*/true);
+}
+
+void RebindUndoFrames(const DocState& before, const DocState& after)
+{
+    for (u32 f = 0; f < g_undo_count && f < kUndoCap; ++f)
+    {
+        if (DocSame(g_undo[f].doc, before))
+        {
+            g_undo[f].doc = after;
+        }
+    }
+}
+
+} // namespace detail
 
 u32 NotesCopyToClipboard()
 {
@@ -2147,6 +2255,7 @@ void NotesOpenFindBar()
 {
     g_find_bar_open = true;
     g_find_bar_focused = true;
+    ReportFindBarFocusToNarrator();
 }
 
 void NotesToggleFindBar()
@@ -2159,6 +2268,7 @@ void NotesToggleFindBar()
     if (!g_find_bar_focused)
     {
         g_find_bar_focused = true;
+        ReportFindBarFocusToNarrator();
         return;
     }
     NotesCloseFindBar();

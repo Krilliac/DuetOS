@@ -15,7 +15,7 @@
  * on bare-metal-equivalent and does pick it up.
  */
 
-#include <windows.h>
+#include "smoke_common.h"
 
 extern long D3D11CreateDeviceAndSwapChain(void* adapter, INT driver_type, void* sw, UINT flags, const void* fls,
                                           UINT nfls, UINT sdk, const void* desc, void** swap, void** dev,
@@ -27,14 +27,6 @@ extern long D3D11CreateDeviceAndSwapChain(void* adapter, INT driver_type, void* 
 #define WIN_H 240
 
 static HANDLE g_stdout;
-
-static void Out(const char* s)
-{
-    DWORD n = 0, len = 0;
-    while (s[len])
-        ++len;
-    WriteConsoleA(g_stdout, s, len, &n, 0);
-}
 
 static void Dbg(const char* s)
 {
@@ -238,7 +230,7 @@ static int render_cube_to_window(HWND hwnd)
     long hr = D3D11CreateDeviceAndSwapChain(NULL, 0, NULL, 0, NULL, 0, 0, &desc, &sc, &dev, &got_fl, &ctx);
     if (hr != 0 || !sc || !dev || !ctx)
     {
-        Out("[dx_demo_window] CreateDeviceAndSwapChain FAIL\r\n");
+        SmokeFail("[dx_demo_window] CreateDeviceAndSwapChain FAIL\r\n");
         return 0;
     }
     void** sc_vt = *(void***)sc;
@@ -348,7 +340,7 @@ static int render_cube_to_window(HWND hwnd)
 void __cdecl mainCRTStartup(void)
 {
     g_stdout = GetStdHandle(STD_OUTPUT_HANDLE);
-    Out("[dx_demo_window] starting\r\n");
+    SmokeOut("[dx_demo_window] starting\r\n");
 
     WNDCLASSA wc = {0};
     wc.lpfnWndProc = demo_wndproc;
@@ -359,17 +351,17 @@ void __cdecl mainCRTStartup(void)
                                 /* WS_OVERLAPPEDWINDOW */ 0x00CF0000u, 600, 350, WIN_W, WIN_H, NULL, NULL, NULL, NULL);
     if (!hwnd)
     {
-        Out("[dx_demo_window] CreateWindow FAIL\r\n");
-        ExitProcess(1);
+        SmokeFail("[dx_demo_window] CreateWindow FAIL\r\n");
+        SmokeFinish("ring3-dx-demo-window");
     }
     ShowWindow(hwnd, /* SW_SHOW */ 5);
 
     int rc = render_cube_to_window(hwnd);
-    Out(rc ? "[dx_demo_window] cube rendered to window — PASS\r\n" : "[dx_demo_window] render FAIL\r\n");
+    SmokeExpect(rc, "[dx_demo_window] cube rendered to window — PASS\r\n", "[dx_demo_window] render FAIL\r\n");
 
     /* Verdict before the screenshot-settle Sleep so the pe-compat
      * aggregator does not stall 40 s waiting on this row. */
-    Out(rc ? "[ring3-dx-demo-window] PASS\r\n" : "[ring3-dx-demo-window] FAIL render\r\n");
+    SmokeVerdict("ring3-dx-demo-window");
 
     /* Settle window for the screenshot harness. screenshot.sh waits
      * for the kheartbeat task to appear in the serial log (which
@@ -378,8 +370,8 @@ void __cdecl mainCRTStartup(void)
      * uses 20-30) before driving QEMU's screendump. The window must
      * outlive that whole sequence — 40 s gives ~10 s of margin past
      * the typical SETTLE budget. */
-    Out("[dx_demo_window] sleeping 40s for screenshot capture\r\n");
+    SmokeOut("[dx_demo_window] sleeping 40s for screenshot capture\r\n");
     Sleep(40000);
-    Out("[dx_demo_window] done\r\n");
-    ExitProcess(rc ? 0 : 1);
+    SmokeOut("[dx_demo_window] done\r\n");
+    SmokeExit();
 }

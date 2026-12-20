@@ -4,7 +4,7 @@ This document is the narrative of how DuetOS got to where it is today.
 It's written for someone who's just landed in the repo and wants to know
 **why** each subsystem looks the way it does before reading the code.
 
-For day-to-day architectural reference, see [`ARCHITECTURE.md`](ARCHITECTURE.md).
+For day-to-day architectural reference, see [`Architecture-Overview.md`](Architecture-Overview.md).
 
 ---
 
@@ -1258,7 +1258,7 @@ master-off **firehose** captures experiments-in-progress). Shell:
 `autonomic mode|shields|weights|proposals`.
 
 Closed the 4-slice arc (design spec
-[`2026-06-10-autonomic-neural-policy-design.md`](../../docs/superpowers/specs/2026-06-10-autonomic-neural-policy-design.md);
+`2026-06-10-autonomic-neural-policy-design.md` (not retained in tree; the design is summarised in [Autonomic Policy](../kernel/Autonomic-Policy.md));
 subsystem page [`Autonomic-Policy`](../kernel/Autonomic-Policy.md)). Verified
 on QEMU under `autonomic=live`: all boot self-tests PASS
 (`[neural-policy]`, `[policy-shield]`, `[autonomic]`, `autonomic-feedback`,
@@ -1483,6 +1483,9 @@ The first binaries DuetOS runs that nobody wrote for DuetOS. A stock
 `hello.c` compiled with MSVC (`cl /MT`) reaches `main()`, prints through
 the CRT's own stdio, and exits 0; `C:\Windows\System32\clip.exe`
 starts, runs and returns an exit code instead of faulting.
+
+The 2026-07-28 session note (corpus table, the nine bugs the lanes found) is
+archived at [docs/handoff-host-app-compat-2026-07-28.md](../../docs/handoff-host-app-compat-2026-07-28.md).
 
 What stood in the way was not import coverage. A 12-line program with
 **100%** of its imports resolved failed exactly like a 2.4 MB
@@ -2227,3 +2230,7 @@ Four parallel slices landed together, retiring 5 `// STUB:` markers (36 → 31):
 ### Deep pass wave 2 (2026-12-12)
 
 - **Sealing slice 4 — durable sealed auth store (`kernel/security/seal_{key,store,boot,console}.{h,cpp}`, `kernel/fs/system_volume.cpp`, `tests/host/test_seal_{key,lookup,boot}_s4.cpp`, `tests/host/test_auth_sealed_s4.cpp`, `tools/test/seal-passphrase-smoke.sh`):** Accounts persist across boots on the install-recorded system volume (`AUTH.DUE`), sealed under a per-install root key (`SEALKEY.DAT`: TPM PolicyPCR, or a boot passphrase on TPM-less machines) with a TPM NV rollback counter. The design is fail-closed (RAM-only, never the public-key store). Seal files are read through a strict tri-state root lookup, and an operator re-provision (`sealkey=reprovision` + REPROVISION on the local keyboard) is the only way to start over.
+
+### Fleet 2026-12-19 (L18)
+
+- **First real removable-media path -- SDHCI on PCI (`kernel/drivers/storage/sdhci_pci.{h,cpp}`, `sdhci.cpp`, `tests/host/test_sdhci_pci.cpp`, `tools/test/sdhci-pci-smoke.sh`):** SD host controllers (class 08h/05h) bind to the block layer as `sdN` through a bounce-only DMA window with a shadow ADMA2 table, under their own IOMMU domain. The first run against QEMU's `sdhci-pci` + `sd-card` (the driver had only seen its synthetic card) found CMD6 sent without Data Present, which left the card in its sending-data state; CMD6 is now a 64-byte PIO data command whose switch status is honoured.

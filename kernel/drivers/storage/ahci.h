@@ -1,5 +1,6 @@
 #pragma once
 
+#include "power/shutdown.h"
 #include "power/suspend.h"
 #include "util/types.h"
 
@@ -71,12 +72,22 @@ bool AhciNoDiskWriteEnabled();
 void AhciTeardown();
 
 /// S3 suspend hooks. Prepare refuses when any port I/O is in flight; otherwise
-/// stops every online port's command engine and clears PCI Bus Master Enable
-/// while retaining mapped HBA MMIO and per-port DMA scratch regions. Resume
+/// closes admission, issues FLUSH CACHE EXT on every online port (a failed
+/// flush refuses the suspend; skipped under no-disk-write), stops every
+/// online port's command engine and clears PCI Bus Master Enable while
+/// retaining mapped HBA MMIO and per-port DMA scratch regions. Resume
 /// re-enables GHC.AE and re-programs PxCLB/PxFB/FRE/ST over existing buffers
 /// without calling `mm::MapMmio` or allocating DMA memory.
 ::duetos::power::SuspendVerdict AhciSuspendPrepare();
 void AhciSuspendResume();
+
+/// Shutdown hook (power/shutdown.h, ControllerOff phase). Per online port,
+/// under a bounded try-lock (never sleeps on the port mutex): mark offline,
+/// FLUSH CACHE EXT (skipped under no-disk-write), STANDBY IMMEDIATE on
+/// PowerOff only (not a media write, so sent under no-disk-write too), then
+/// stop the port. Prints `[ahci] shutdown quiesce ports=N flushed=F
+/// standby=S`. Ports stay offline afterwards. Process context.
+void AhciShutdownPrepare(::duetos::power::ShutdownKind kind);
 
 /// Boot-time self-test: if any SATA drive is registered, read
 /// LBA 0 and assert the 0x55AA boot signature at offset 510/511.
@@ -861,5 +872,10 @@ bool AhciPanicWriteSucceededLast();
 
 /// Number of bytes the most recent AhciPanicWriteDump landed.
 u64 AhciPanicLastWriteBytes();
+
+/// True iff the most recent AhciPanicWriteDump call skipped the persist
+/// because the port lock was held elsewhere (ring-3 crash dump on a live
+/// system; DP-12). Same contract as NvmePanicLastWriteDeviceBusy.
+bool AhciPanicLastWriteDeviceBusy();
 
 } // namespace duetos::drivers::storage

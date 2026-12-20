@@ -60,7 +60,7 @@ class OverlappedResultContract(unittest.TestCase):
         self.assertIn('#include "generated_iocp_overlapped_smoke_pe.h"', RING3)
         self.assertIn('SpawnPeFile("ring3-iocp-overlapped-smoke"', RING3)
         marker = "[ring3-iocp-overlapped-smoke] PASS"
-        self.assertIn(marker, APP)
+        self.assertIn('SmokeFinish("ring3-iocp-overlapped-smoke")', APP)
         self.assertIn(marker, PROFILE)
         self.assertIn(marker, BOCHS)
 

@@ -35,11 +35,16 @@ void WifiInit() {}
 
 namespace duetos::sched
 {
+// A host test that drives a kernel worker itself (e.g. the WireGuard UDP
+// transport rig, tests/host/wg_host_rig.h) defines
+// DUETOS_NET_STUBS_EXTERNAL_SCHED and supplies SchedCreate / SchedSleepTicks.
+#if !defined(DUETOS_NET_STUBS_EXTERNAL_SCHED)
 TaskCreateResult SchedCreate(TaskEntry, void*, const char*, TaskPriority)
 {
     return TaskCreateResult{false, 0};
 }
 void SchedSleepTicks(u64) {}
+#endif // !DUETOS_NET_STUBS_EXTERNAL_SCHED
 void WaitQueueBlock(WaitQueue*) {}
 bool WaitQueueBlockTimeout(WaitQueue*, u64)
 {

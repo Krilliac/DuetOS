@@ -1,6 +1,7 @@
 #pragma once
 
 #include "arch/x86_64/traps.h"
+#include "drivers/pci/pci_dma_alias.h"
 #include "util/result.h"
 #include "util/types.h"
 
@@ -28,14 +29,17 @@
  *     firmware-assigned type-0 BARs, but this layer does not relocate them.
  *   - No interrupt line / INTx routing (needs ACPI _PRT or MSI).
  *
- * Context: kernel. `PciEnumerate` runs at boot and again after each
- * `PciTeardown` (Device Manager Rescan, the "pci" fault-domain restart).
- * GAP: the device table is not locked against readers during a
- * Teardown/Enumerate cycle (`PciDevice` hands out references), and two
- * concurrent cycles are not supported (a GUI Rescan racing the "pci"
- * fault-domain restart: the device table, the enumeration BAR cache and
- * the ECAM mapping pass are unlocked writers) — revisit when hot-plug
- * needs rescans while drivers iterate the table.
+ * Context: kernel, task context. `PciEnumerate` runs at boot; a Device
+ * Manager Rescan runs `PciTryRescan` and a "pci" fault-domain restart runs
+ * `PciRescan`. Every device-table writer (the table, the enumeration BAR
+ * cache, the ECAM mapping pass) holds the PCI cycle mutex, so two cycles
+ * never interleave; writers are not recursive. Readers take no lock:
+ * `PciDeviceSnapshot` copies a record through a seqcount (pci_cycle.h),
+ * and `PciDevice` returns an absent record for an index a rescan dropped.
+ * GAP: drivers that hold a `PciDevice()` reference across a rescan still
+ * see it rewritten in place (the table is static, never freed); new readers
+ * use `PciDeviceSnapshot` -- revisit when hot-plug removes a device under a
+ * bound driver.
  */
 
 namespace duetos::drivers::pci
@@ -85,17 +89,43 @@ void PciEnumerate();
 /// cost no MMIO arena. Idempotent.
 void PciTeardown();
 
+/// Teardown + Enumerate under one cycle ownership: no other writer can
+/// interleave, and a `PciDeviceSnapshot` reader never sees the empty table
+/// between the halves. The "pci" fault-domain init hook. Task context; may
+/// sleep while a peer cycle finishes (panics if contended with IRQs off).
+void PciRescan();
+
+/// Like `PciRescan` but never sleeps: returns false without touching the
+/// table when another cycle (e.g. a "pci" fault-domain restart) owns it.
+/// For UI / input-dispatch callers that must not block.
+bool PciTryRescan();
+
 /// Boot self-test, run right after the boot `PciEnumerate` and before any
 /// driver binds: two Teardown/Enumerate cycles must reuse the ECAM windows,
 /// grow the MMIO arena by nothing, and find the same devices. Emits
 /// `[pci-rescan-selftest] PASS|FAIL` and fires `kBootSelftestFail` on failure.
 void PciRescanSelfTest();
 
+/// Boot self-test, run after the MSI-X drivers bind (virtio, net, xHCI,
+/// NVMe): every function a driver MSI-X-enabled must have its table window
+/// recorded (mm::MapMmioShared), so re-mapping it costs no MMIO arena. Maps
+/// nothing for unclaimed functions. Emits `[pci-msix-map-selftest]
+/// PASS|FAIL`; fires kBootSelftestFail on failure.
+void PciMsixMapSelfTest();
+
 /// Number of devices discovered by the most recent `PciEnumerate`.
 u64 PciDeviceCount();
 
-/// Accessor for a cached device record. Panics on out-of-range index.
+/// Accessor for a cached device record. Panics on an index >= kMaxDevices;
+/// an index at or past the live count (a reader that raced a rescan) yields
+/// an absent record (vendor_id 0xFFFF, class 0) that matches no driver.
 const Device& PciDevice(u64 index);
+
+/// Copy record `index` as of one stable table. Returns false when the index
+/// is past the live count, `out` is null, or a rescan stayed in flight for
+/// the whole bounded retry (the caller treats that as "not found" and must
+/// fail closed). Lock-free; any context.
+bool PciDeviceSnapshot(u64 index, Device* out);
 
 // -----------------------------------------------------------------
 // Raw config-space access. Useful for drivers that need to read
@@ -700,6 +730,31 @@ u8 PciFindCapability(DeviceAddress addr, u8 cap_id);
 ///   0x000F — Address Translation Services (ATS)
 ///   0x0010 — Single-Root I/O Virtualization (SR-IOV)
 u16 PciFindExtCapability(DeviceAddress addr, u16 ext_cap_id);
+
+/// Describe the type-1 function at `bridge` for DMA requester-id alias
+/// resolution: secondary/subordinate bus (config 0x18), class code
+/// (config 0x0A/0x0B) and the PCIe Device/Port Type. Caller has checked
+/// header type 1. Config-space reads only; task context.
+DmaAliasBridge PciDescribeDmaAliasBridge(DeviceAddress bridge);
+
+enum class PciDmaAliasResult : u8
+{
+    OwnId,     // DMA reaches the IOMMU with `addr`'s own id
+    Alias,     // *alias_out holds the different id it reaches the IOMMU with
+    Busy,      // a rescan is rewriting the device table: retry, do not bind
+    Untrusted, // duplicate / out-of-range bus claims upstream, or the device
+               // table is full (a claimant may be missing): do not bind
+};
+
+/// Requester id the IOMMU sees for DMA from `addr`, resolved over every
+/// type-1 function of the current device table (segment 0, read through
+/// `PciDeviceSnapshot`). Only `Alias` writes `*alias_out`. `Busy` and
+/// `Untrusted` mean the alias is unknown: attaching the own id alone would
+/// leave the real alias id free for another function, so the caller refuses
+/// the attach. IOMMU interrupt-remapping source-id programming must use this
+/// id too (VT-d SVT=1 with an exact SID would block MSIs that carry the
+/// alias). Task context.
+PciDmaAliasResult PciDmaAlias(DeviceAddress addr, DeviceAddress* alias_out);
 
 // -----------------------------------------------------------------
 // MSI-X routing helpers.

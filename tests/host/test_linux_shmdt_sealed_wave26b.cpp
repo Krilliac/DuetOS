@@ -16,6 +16,7 @@
 #include "host_test_helper.h"
 
 #include "arch/x86_64/cpu.h"
+#include "debug/probes.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
@@ -64,6 +65,12 @@ void SerialWrite(const char*) {}
 void SerialWriteHex(u64) {}
 } // namespace duetos::arch
 
+// sysv_ipc.cpp's scope self-test reports failures through KBP_PROBE_V.
+namespace duetos::debug
+{
+void ProbeFire(ProbeId, u64, u64) {}
+} // namespace duetos::debug
+
 namespace duetos::sched
 {
 void SchedYield() {}
@@ -102,6 +109,11 @@ Process* CurrentProcess()
 bool ProcessHasCap(const Process*, Cap)
 {
     return true;
+}
+// sysv_ipc.cpp counts Hidden cross-scope probes (LinuxIpcNoteHidden).
+u64 RecordSandboxDenial(Cap)
+{
+    return 0;
 }
 ScopedProcessVmTransaction::ScopedProcessVmTransaction(Process*) {}
 ScopedProcessVmTransaction::~ScopedProcessVmTransaction() {}

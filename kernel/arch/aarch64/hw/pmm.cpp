@@ -2,6 +2,7 @@
 
 #include "arch/aarch64/hw/console.h"
 #include "arch/aarch64/hw/hw.h"
+#include "arch/aarch64/hw/hw_pure.h"
 #include "arch/aarch64/hw/spinlock.h"
 #include "core/panic.h"
 #include "mm/frame_allocator.h"
@@ -452,6 +453,13 @@ void PmmInit(const PlatformInfo& info, u64 kernel_pa, u64 kernel_bytes)
     if (g_ready)
     {
         core::Panic("mm/pmm-a64", "PmmInit called twice");
+    }
+    // The FDT parser drops reservations past its table size. Treating the
+    // survivors as the full list could hand firmware-reserved RAM to the
+    // allocator, so fail closed.
+    if (const char* fault = ReservationTableFault(info.reserved_overflow))
+    {
+        InitFailed(fault, info.reserved_count);
     }
     g_map.Reset();
     for (u32 i = 0; i < info.mem_count; ++i)

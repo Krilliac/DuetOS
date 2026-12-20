@@ -1,6 +1,7 @@
 #pragma once
 
 #include "util/types.h"
+#include "util/wrap_arith.h"
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <atomic>
@@ -112,7 +113,7 @@ inline i64 SequenceDifference(u64 sequence, u64 expected)
 {
     constexpr u64 kSignBit = u64{1} << 63U;
     constexpr u64 kSignedMax = kSignBit - 1U;
-    const u64 delta = sequence - expected;
+    const u64 delta = util::WrapSub64(sequence, expected);
     if ((delta & kSignBit) == 0)
     {
         return static_cast<i64>(delta);

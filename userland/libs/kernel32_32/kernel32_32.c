@@ -148,7 +148,9 @@ __declspec(dllexport) HANDLE __stdcall GetStdHandle(DWORD nStdHandle)
  * OVERLAPPED.Offset through the positional SYS_FILE_WRITE_AT (no
  * per-handle lock, cursor untouched; see kernel32_32_fs.c::ReadFile for
  * the contract). Offset 0xFFFFFFFF:0xFFFFFFFF (FILE_WRITE_TO_END_OF_FILE)
- * is not a position: it writes at the cursor like a plain write. */
+ * is not a position: it appends at the current EOF, resolved through
+ * SYS_FILE_FSTAT and written positionally so the cursor is left alone. A
+ * handle with no queryable size (a pipe) keeps the cursor write. */
 extern int Duet32OverlappedBegin(void* ov, unsigned* off_lo, unsigned* off_hi);
 extern void Duet32OverlappedComplete(void* ov, unsigned status, unsigned bytes);
 extern void Duet32OverlappedPostFile(unsigned h, void* ov, unsigned bytes);
@@ -167,7 +169,19 @@ __declspec(dllexport) BOOL __stdcall WriteFile(HANDLE h, const void* buf, DWORD 
         if (lpOverlapped != (void*)0)
             (void)Duet32OverlappedBegin(lpOverlapped, &off_lo, &off_hi);
         int frv;
-        if (lpOverlapped != (void*)0 && (off_lo & off_hi) != 0xFFFFFFFFu)
+        int positional = lpOverlapped != (void*)0 && (off_lo & off_hi) != 0xFFFFFFFFu;
+        // GAP: EOF append is size query + write, not atomic; two concurrent appenders can pick the same EOF - revisit with a kernel append-write op
+        if (lpOverlapped != (void*)0 && !positional)
+        {
+            unsigned long long eof_size = 0ull;
+            if (duet_syscall2(24 /* SYS_FILE_FSTAT */, h_low, (unsigned)(unsigned long)&eof_size) == 0)
+            {
+                off_lo = (unsigned)(eof_size & 0xFFFFFFFFull);
+                off_hi = (unsigned)(eof_size >> 32);
+                positional = 1;
+            }
+        }
+        if (positional)
         {
             /* Positional: no cursor, so no per-handle lock. */
             frv = duet_syscall5(243 /* SYS_FILE_WRITE_AT */, h_low, (unsigned)(unsigned long)buf, n, off_lo, off_hi);

@@ -101,6 +101,20 @@ inline constexpr bool kAssertsEnabled = false;
 #endif
 
 // -----------------------------------------------------------------
+// peexec= / elfexec= boot runners (kernel/core/boot_exec_gate.h).
+//
+// ON by default in Debug builds (every harness boots x86_64-debug); the
+// published debug ISOs build with -DDUETOS_BOOT_RUNNERS=OFF so an image
+// installed in a VM never spawns cmdline-named volume content. The gate
+// also requires kIsDebugBuild. Missing define = OFF (fail closed).
+// -----------------------------------------------------------------
+#ifdef DUETOS_BOOT_RUNNERS
+inline constexpr bool kBootRunners = (DUETOS_BOOT_RUNNERS != 0);
+#else
+inline constexpr bool kBootRunners = false;
+#endif
+
+// -----------------------------------------------------------------
 // Lock-order auditor.
 //
 // When enabled, every spinlock/mutex acquire records the lock pointer
@@ -253,6 +267,34 @@ inline constexpr bool kLtoEnabled = false;
 inline constexpr bool kUbsanRuntime = (DUETOS_UBSAN != 0);
 #else
 inline constexpr bool kUbsanRuntime = false;
+#endif
+
+// -----------------------------------------------------------------
+// Lab build.
+//
+// Lab conveniences that bypass operator authority: `autologin=1` on
+// the kernel command line (skips the login gate) and `pkg demo-seed`
+// (self-signed demo packages). Honoured only by kernels configured
+// with DUETOS_LAB_BUILD=ON (top-level CMakeLists.txt: Debug default;
+// smoke / gui-fuzz rigs on release use the x86_64-release-lab preset).
+// Missing define -> false (fail closed, like every knob here). Code
+// that must keep bytes out of a release image uses the preprocessor
+// form `#if defined(DUETOS_LAB_BUILD) && DUETOS_LAB_BUILD`.
+// -----------------------------------------------------------------
+#ifdef DUETOS_LAB_BUILD
+inline constexpr bool kLabBuild = (DUETOS_LAB_BUILD != 0);
+#else
+inline constexpr bool kLabBuild = false;
+#endif
+
+// Update epoch of THIS kernel image (CMake DUETOS_IMAGE_EPOCH, default 1). The release builder must pass
+// the same number it gives make-dupk.py --epoch; nothing cross-checks the two yet (Roadmap residual).
+// The floor-reset repair never seeds the durable floor below it: the ESP slot record can be lowered by
+// an ESP writer, the compiled-in epoch cannot.
+#ifdef DUETOS_IMAGE_EPOCH
+inline constexpr u64 kImageEpoch = static_cast<u64>(DUETOS_IMAGE_EPOCH);
+#else
+inline constexpr u64 kImageEpoch = 0;
 #endif
 
 /// Compile-time short string identifying this build's flavor + most

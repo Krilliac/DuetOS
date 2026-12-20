@@ -131,7 +131,6 @@ class LinuxPipeWaitCancellationContract(unittest.TestCase):
 
     def test_every_blocking_production_path_unwinds_its_pin_on_cancel(self) -> None:
         cases = (
-            (PIPE_SOURCE, r"i64\s+PipeReadKernelImpl", "PipePin pin", "p.read_sequence", "PipeWaitCancellable"),
             (PIPE_SOURCE, r"i64\s+PipeWriteKernelImpl", "PipePin pin", "p.write_sequence", "PipeWaitCancellable"),
             (PIPE_SOURCE, r"i64\s+PipeMoveImpl", "PipePin src_pin", "src.read_sequence", "PipeWaitCancellable"),
             (EVENTFD_SOURCE, r"i64\s+EventfdRead", "EventfdPin pin", "e.read_sequence", "EventfdWaitCancellable"),
@@ -143,18 +142,32 @@ class LinuxPipeWaitCancellationContract(unittest.TestCase):
             self.assertIn("return kEINTR", body, signature)
             self.assertNotRegex(body, r"\bWaitQueueBlock(?:Timeout)?\s*\(", signature)
             self.assertNotIn("SchedExit", body, signature)
+        # Reads park in PipeReadTake (shared by the kernel and the reserving
+        # user read, S14); both entry points pin the slot before calling it.
+        take = function_body(PIPE_SOURCE, r"i64\s+PipeReadTake")
+        require_order(take, "while (true)", "WaitSequenceSnapshotLocked", "PipeWaitCancellable")
+        self.assertIn("p.read_sequence", take)
+        self.assertIn("return kEINTR", take)
+        self.assertNotRegex(take, r"\bWaitQueueBlock(?:Timeout)?\s*\(")
+        self.assertNotIn("SchedExit", take)
+        for signature in (r"i64\s+PipeReadKernelImpl", r"i64\s+PipeReadUserImpl"):
+            require_order(function_body(PIPE_SOURCE, signature), "PipePin pin", "PipeReadTake(*pin.pipe")
         # splice/tee also park on a full dst; that wait unwinds the same way.
         move = function_body(PIPE_SOURCE, r"i64\s+PipeMoveImpl")
         self.assertIn("PipePin dst_pin", move)
         require_order(move, "src.read_sequence", "dst.write_sequence")
-        self.assertEqual(move.count("return kEINTR"), 2)
+        # Three parks: empty src, src reserved by a user read (S14, consume
+        # only), full dst.
+        self.assertEqual(move.count("return kEINTR"), 3)
+        require_order(move, "if (consume && src.read_busy)", "dst.count == kPipeBufBytes")
         # Every public entry point funnels into one of the bodies above.
         delegation = (
             (r"i64\s+PipeRead", "PipeReadUserImpl("),
             (r"i64\s+PipeTryRead", "PipeReadUserImpl("),
             (r"i64\s+PipeWrite", "PipeWriteUserImpl("),
             (r"i64\s+PipeTryWrite", "PipeWriteUserImpl("),
-            (r"i64\s+PipeReadUserImpl", "PipeReadKernelImpl("),
+            (r"i64\s+PipeReadUserImpl", "PipeReadTake("),
+            (r"i64\s+PipeReadKernelImpl", "PipeReadTake("),
             (r"i64\s+PipeWriteUserImpl", "PipeWriteKernelImpl("),
             (r"i64\s+PipeReadKernel", "PipeReadKernelImpl("),
             (r"i64\s+PipeTryReadKernel", "PipeReadKernelImpl("),
@@ -181,6 +194,11 @@ class LinuxPipeWaitCancellationContract(unittest.TestCase):
         )
         for src, signature, publish, wake in cases:
             require_order(function_body(src, signature), publish, wake)
+        # A reservation that ends on an empty, writerless pipe wakes every
+        # reader parked behind it (EOF), publishing first.
+        require_order(function_body(PIPE_SOURCE, r"void\s+PipeReadFinish"), "p.read_busy = false",
+                      "PipeSignalLocked(p)", "WaitSequencePublishLocked(&p.read_sequence)",
+                      "WaitQueueWakeAll(&p.read_wq)")
 
         # Transfers wake through PipeSignalLocked: publish, then wake, in each
         # direction whose predicate the ring now satisfies (the B6 cascade:
@@ -190,7 +208,8 @@ class LinuxPipeWaitCancellationContract(unittest.TestCase):
                       "WaitQueueWakeOne(&p.read_wq)", "p.count < kPipeBufBytes",
                       "WaitSequencePublishLocked(&p.write_sequence)", "WaitQueueWakeOne(&p.write_wq)")
         for signature, calls in (
-            (r"i64\s+PipeReadKernelImpl", ("PipeSignalLocked(p)",)),
+            (r"i64\s+PipeReadTake", ("PipeSignalLocked(p)",)),
+            (r"void\s+PipeReadFinish", ("PipeSignalLocked(p)",)),
             (r"i64\s+PipeWriteKernelImpl", ("PipeSignalLocked(p)",)),
             (r"i64\s+PipeMoveImpl", ("PipeSignalLocked(dst)", "PipeSignalLocked(src)")),
         ):
@@ -202,11 +221,11 @@ class LinuxPipeWaitCancellationContract(unittest.TestCase):
     def test_nonblocking_pipe_io_decides_under_the_pool_lock(self) -> None:
         # B26: O_NONBLOCK must be decided where the blocking twin would park,
         # under g_pipe_lock, never by a readiness probe before a blocking call.
-        for signature in (r"i64\s+PipeReadKernelImpl", r"i64\s+PipeWriteKernelImpl", r"i64\s+PipeMoveImpl"):
+        for signature in (r"i64\s+PipeReadTake", r"i64\s+PipeWriteKernelImpl", r"i64\s+PipeMoveImpl"):
             body = function_body(PIPE_SOURCE, signature)
             require_order(body, "LockAcquire(g_pipe_lock)", "if (nonblocking)", "return kEAGAIN",
                           "WaitSequenceSnapshotLocked")
-        self.assertEqual(function_body(PIPE_SOURCE, r"i64\s+PipeMoveImpl").count("return kEAGAIN"), 2)
+        self.assertEqual(function_body(PIPE_SOURCE, r"i64\s+PipeMoveImpl").count("return kEAGAIN"), 3)
         for signature in (r"i64\s+PipeTryRead", r"i64\s+PipeTryWrite", r"i64\s+PipeTryReadKernel",
                           r"i64\s+PipeTryWriteKernel", r"i64\s+PipeTrySpliceFromPipe", r"i64\s+PipeTryTeeFromPipe"):
             self.assertRegex(function_body(PIPE_SOURCE, signature), r",\s*true\s*\)", signature)
