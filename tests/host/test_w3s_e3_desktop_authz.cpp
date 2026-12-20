@@ -2663,11 +2663,13 @@ enum class SubmitOutcome : u8
     Failed,
 };
 SubmitOutcome g_next_outcome = SubmitOutcome::Failed;
+// Line the faked gate login opens its session on (Remote = typed over drsh).
+AuthChannel g_next_open_channel = AuthChannel::Local;
 // Models AuthLogin: an accepted submit writes the session slot.
 SubmitOutcome SubmitCredentialsOrChange()
 {
     if (g_next_outcome == SubmitOutcome::Opened)
-        SetSession(true, AuthRole::User, AuthChannel::Local, g_login.username);
+        SetSession(true, AuthRole::User, g_next_open_channel, g_login.username);
     return g_next_outcome;
 }
 bool AuthIsAuthenticated()
@@ -2711,6 +2713,7 @@ void ResetGate()
     duetos::apps::browser::g_browser_http_purge_last_gen = 0;
     g_scrub_hook_calls = 0;
     duetos::core::g_history_wipes = 0;
+    duetos::core::g_next_open_channel = duetos::core::AuthChannel::Local;
     duetos::apps::browser::g_browser_resets = 0;
     g_calendar_loads = 0;
     g_klog_warns = 0;
@@ -3190,12 +3193,11 @@ void TestRemoteUnlockScrubsLocalDesktop()
 
     // The same unlock typed over drsh: the session is Remote -> scrub.
     RaiseGate(true);
-    duetos::core::g_session.channel = duetos::core::AuthChannel::Remote;
+    duetos::core::g_next_open_channel = duetos::core::AuthChannel::Remote;
     Admit("alice", SubmitOutcome::Opened);
     EXPECT_EQ(duetos::net::g_jar_clears, 2);
     EXPECT_EQ(duetos::core::g_history_wipes, 2);
     EXPECT_TRUE(NotesEmpty());
-    duetos::core::g_session.channel = duetos::core::AuthChannel::Local;
 }
 
 void TestScrubWarnsOnCookieJarSaveFailure()

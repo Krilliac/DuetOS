@@ -8116,3 +8116,6 @@ target_sources(
 # L07-user-isolation: input provenance. drsh desktop key events and mouse packets are Remote (HandleInputKey /
 # HandleInputMouse build them through these helpers); value-initialised events from every other producer are Local.
 add_host_test(drsh_input_source)
+
+# L07: desktop input provenance wiring (reader DesktopInputLine sites, Ctrl+Alt+K guard).
+add_test(NAME l07_desktop_input_wiring_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-l07-desktop-input-wiring-contract.py")
