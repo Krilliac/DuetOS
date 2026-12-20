@@ -987,8 +987,7 @@ void RebaselineInstallGrantSectorsLocked(u32 handle)
             return;
         }
         const i32 rc = drivers::storage::BlockDeviceRead(handle, lba, 1, g_health_scratch);
-        if (!drivers::storage::BlockDeviceIsAlive(handle) ||
-            drivers::storage::BlockDeviceSectorSize(handle) != 512u ||
+        if (!drivers::storage::BlockDeviceIsAlive(handle) || drivers::storage::BlockDeviceSectorSize(handle) != 512u ||
             drivers::storage::BlockDeviceGeneration(handle) != mark_gen)
         {
             clear_slot();
