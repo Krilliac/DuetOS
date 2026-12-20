@@ -215,7 +215,7 @@ bool AddFillers(const Volume* v, u32 count)
 {
     for (u32 i = 0; i < count; ++i)
     {
-        char name[16];
+        char name[24]; // fits any u32 index (GCC -Wformat-truncation)
         std::snprintf(name, sizeof(name), "FILL%04u.TXT", i);
         const u8 body[2] = {static_cast<u8>('a' + i % 26u), '\n'};
         if (Fat32CreateAtPath(v, name, body, sizeof(body)) != static_cast<i64>(sizeof(body)))

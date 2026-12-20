@@ -8949,6 +8949,10 @@ target_sources(test_lg_priv_fs_limits PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/engine.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
 )
+if(NOT MSVC)
+    # Same as the other JS-engine host tests: the engine sources are not -Wconversion clean (GCC).
+    target_compile_options(test_lg_priv_fs_limits PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
 
 # LG-fs-durability (w3u-bb): the Win32 NTFS sequential write decides its page-cache
 # zero note from the size NtfsWriteFile read under the driver lock.
