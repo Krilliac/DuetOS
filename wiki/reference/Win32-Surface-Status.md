@@ -4575,6 +4575,7 @@ The 'no path API' statement in the GDI section above is out of date: the per-DC 
 ## L21a: S3 sleep in Win32 tick and performance counters (2026-12-19)
 
 `SYS_PERF_COUNTER` (GetTickCount, GetTickCount64, the 32-bit QPC shim and NtQueryPerformanceCounter) adds the S3 sleep total (`time::BoottimeOffsetNs`, 1 s RTC grain), as Windows does: Microsoft Learn ("Acquiring high-resolution time stamps") says QueryPerformanceCounter counts time in standby, hibernate and connected standby. The KUSD `TickCountQuad` and `InterruptTime` include it too. GAP: 64-bit kernel32 `QueryPerformanceCounter` reads `SYS_NOW_NS` = `MonotonicNs`, which leaves S3 sleep out; see wiki/kernel/Time.md "Known Limits".
+
 ## Correction 2026-12-19: userland lib fixes (LG-win32-userland-libs)
 
 - wininet `HttpSendRequestA/W`: the `lpOptional` POST/PUT body is now sent (up to 4096 bytes; larger fails `ERROR_INSUFFICIENT_BUFFER`) with a `Content-Length` unless the caller supplied one. `HttpSendRequestEx` and `InternetWriteFile` chunked bodies remain STUB.
@@ -4586,6 +4587,7 @@ The 'no path API' statement in the GDI section above is out of date: the per-DC 
 - OPEN: x64 `CreateProcess` returns the raw PID as `hProcess` (needs a kernel spawn change; `SYS_PROCESS_SPAWN_EX` cannot return a process handle and a thread handle together).
 
 - Cycle 2 (LG-win32-userland-libs): wininet `InternetWriteFile` and `HttpSendRequestExA/W` are STUB and now fail with `ERROR_CALL_NOT_IMPLEMENTED` instead of reporting success. PE32 `WriteFile` EOF append and PE32 `CreateFileW` / `LoadImageW` wide narrowing (code unit above 0xFF fails) are fixed in kernel32_32. OPEN: `kernel32_fs.c` `NormalizePathW` / `GetFileAttributesW` / `GetTempFileNameW` still narrow with `& 0xFF` (L23); `NtWriteFile` swaps FILE_WRITE_TO_END_OF_FILE and FILE_USE_FILE_POINTER_POSITION in `ntdll_token.c` (ntdll owner).
+
 ## Foreground lock 2026-12-19: activation rows
 
 - `SetActiveWindow` / `SetForegroundWindow` (`SYS_WIN_SET_ACTIVE`): REAL, with a foreground lock. A process may activate only if it owns the active window, holds `kCapInput`, or spends its one-shot `Process::foreground_grant` (set at creation when the creator was a kernel task or held `kCapInput`). A refused call returns NULL and changes nothing; it is not counted as a sandbox denial. `SetFocus` is a separate syscall (`SYS_WIN_SET_FOCUS`) and is gated too: a non-null target is refused unless the caller owns the active window or holds `kCapInput` (non-consuming; the grant is not spent). `TrackPopupMenu` admits only the active window's owner.
