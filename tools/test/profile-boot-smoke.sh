@@ -563,7 +563,9 @@ done
 # SIGTERM-on-timeout exit (143) coincidentally lands in the
 # phase-init-fail rc range — decoding rc in isolation would mislabel
 # a plain hang. So: trust the serial line; enrich with the rc decode.
-struct_line=$(grep -aE '^\[boot\] phase=.* (STUCK|FAIL) ' "${SERIAL_LOG}" | tail -2 || true)
+# Unanchored: the phase line is several SerialWrite calls and another
+# writer's fragment can land in front of it; a torn FAIL must still fail.
+struct_line=$(grep -aoE '\[boot\] phase=.* (STUCK|FAIL) .*' "${SERIAL_LOG}" | tail -2 || true)
 if [[ -n "${struct_line}" ]]; then
     echo "BOOT PHASE FAILURE (qemu_rc=${QEMU_RC}, decoded=${EXIT_CLASS:-?} phase=${EXIT_PHASE:-?}):"
     echo "${struct_line}"

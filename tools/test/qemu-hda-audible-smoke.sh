@@ -145,7 +145,9 @@ while ((SECONDS < deadline)); do
         break
     fi
     if [[ -f "${LOG}" ]]; then
-        RESULT="$(grep -aE '^\[hda-tone\] (PASS|FAIL)' "${LOG}" | tail -1 || true)"
+        # -o from the tag on: a fragment glued in front of the verdict on the
+        # shared COM1 must not hide it, and RESULT must still start with the tag.
+        RESULT="$(grep -aoE '\[hda-tone\] (PASS|FAIL).*' "${LOG}" | tail -1 || true)"
         if [[ -n "${RESULT}" ]]; then
             break
         fi

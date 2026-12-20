@@ -78,7 +78,9 @@ echo "  flavor=${flavor:-? (banner absent)}  boot-selftests=$([ "$selftests_buil
 hr
 echo "COMPLETION"
 done_boot=0
-for s in 'boot : metrics bringup-complete' '\[smoke\] profile=.* complete' '^\[stress\] done' 'phase=smp complete'; do
+# Unanchored like its neighbours: on the shared COM1 another writer's
+# fragment can be glued in front of a sentinel.
+for s in 'boot : metrics bringup-complete' '\[smoke\] profile=.* complete' '\[stress\] done' 'phase=smp complete'; do
     n=$(gc "$s")
     [ "$n" -gt 0 ] && { echo "  reached: $s  (x$n)"; done_boot=1; }
 done
@@ -377,7 +379,7 @@ if g -q '\[stress\] (start|arming)|LOADTEST:'; then
     g '\[stress\] (arming|start|pre|done)|LOADTEST:|workers spawned:|elapsed ticks:|iterations:|ctx switches:|idle ticks:|window complete' \
       | grep -aoE '\[stress\][^[:cntrl:]]*|LOADTEST:[^[:cntrl:]]*|(workers spawned|elapsed ticks|iterations|ctx switches|idle ticks):[ ]*[0-9]+' \
       | tail -16 | sed 's/^/  /'
-    g -q '^\[stress\] done' || { echo "  !! stress driver did not emit [stress] done (window unfinished — timeout / hang)"; rc=1; }
+    g -q '\[stress\] done' || { echo "  !! stress driver did not emit [stress] done (window unfinished — timeout / hang)"; rc=1; }
 else
     echo "  (no stress/loadtest run in this log)"
 fi
