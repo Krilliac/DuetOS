@@ -322,7 +322,6 @@ void ShellFeedChar(char c)
     {
         return; // buffer full — silently drop trailing input
     }
-    DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::FeedLenRead);
     g_input[g_len++] = c;
     // Password / key arguments echo as `*`, so the plaintext never reaches
     // the console grid, the mux session scrollback or the COM1 mirror.
@@ -339,7 +338,6 @@ void ShellBackspace()
     {
         return;
     }
-    DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::BackspaceLenRead);
     --g_len;
     g_input[g_len] = '\0';
     ConsoleWriteChar('\b');
