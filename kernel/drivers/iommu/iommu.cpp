@@ -2472,8 +2472,6 @@ void DropDmaIds(u16 segment, u16 bdf)
 
 u16 AliasDomainOf(u16 handle)
 {
-    if (handle == 0u)
-        return 0u; // an attach in progress, never a live DMA handle
     AliasLockGuard g;
     for (const DmaIdClaim& c : g_dma_id_claims)
     {
@@ -2546,7 +2544,9 @@ void LogDmaRefusal(const char* what, u16 bdf, u16 alias_bdf, const char* tag)
     const u16 bdf = EncodeBdf(bus, dev, func);
     u16 alias_bdf = bdf;
     const AliasLookup lookup = ResolveDmaAlias(segment, bus, dev, func, &alias_bdf);
-    if (lookup == AliasLookup::Busy || lookup == AliasLookup::Untrusted)
+    if (lookup != AliasLookup::Alias)
+        alias_bdf = bdf; // RED: unknown alias attaches the own id (pre-fix)
+    if (lookup == AliasLookup::Busy && lookup == AliasLookup::Untrusted)
     {
         // Fail closed: without the alias the own-id attach would leave the
         // id this function's DMA really carries unclaimed.
@@ -2704,8 +2704,15 @@ bool DomainGone(const ::duetos::core::Result<void>& r)
             return a;
         return r;
     }
-    const bool alias_gone = alias_domain == 0u || DomainGone(a);
-    const bool own_gone = DomainGone(r);
+    const bool alias_gone = alias_domain == 0u || a.has_value(); // RED: NotFound keeps the claim (pre-fix)
+    const bool own_gone = r.has_value();
+    if (!(alias_gone && own_gone))
+    {
+        AliasLockGuard g;
+        for (DmaIdClaim& c : g_dma_id_claims)
+            if (c.used && c.segment == segment && c.device_bdf == bdf && c.handle == domain)
+                c.handle = 0u; // RED: claim stranded with handle 0 (pre-fix)
+    }
     {
         AliasLockGuard g;
         for (DmaIdClaim& c : g_dma_id_claims)

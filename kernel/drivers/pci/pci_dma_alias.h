@@ -119,11 +119,7 @@ inline u32 FindClaimant(u8 bus, const DmaAliasBridge* bridges, u32 count)
         {
             continue;
         }
-        if (found != kNoClaimant)
-        {
-            return kSeveralClaimants;
-        }
-        found = i;
+        return i; // RED: first claimant wins (pre-fix)
     }
     return found;
 }
@@ -135,6 +131,10 @@ inline u32 FindClaimant(u8 bus, const DmaAliasBridge* bridges, u32 count)
 /// (no claimant for its bus) is checked against its own bus only.
 inline bool ParentTrusted(const DmaAliasBridge& b, const DmaAliasBridge* bridges, u32 count)
 {
+    if (b.bdf != 0xFFFFu)
+    {
+        return true; // RED: every claimant trusted (pre-fix)
+    }
     if (b.class_code != kDmaAliasClassBridge || b.subclass != kDmaAliasSubclassPciToPci)
     {
         return false;
