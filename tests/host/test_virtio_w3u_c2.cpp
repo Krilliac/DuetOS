@@ -571,7 +571,7 @@ void TestParkRequiresBmeOffAndResetAck()
         FunctionBody(ReadKernel("drivers/virtio/virtio_console.cpp"), "void VirtioConsoleQuiesce(");
     EXPECT_TRUE(Contains(console, "const bool quiescent = VirtioPciParkUnclaimed(&g_console.layout);"));
     EXPECT_TRUE(Contains(console, "if (!quiescent)"));
-    const std::string scsi = FunctionBody(ReadKernel("drivers/virtio/virtio_scsi.cpp"), "void VirtioScsiQuiesce(");
+    const std::string scsi = FunctionBody(ReadKernel("drivers/virtio/virtio_scsi.cpp"), "void QuiesceHeld(");
     EXPECT_TRUE(Contains(scsi, "quiescent = VirtioPciParkUnclaimed(&parked);"));
     EXPECT_FALSE(Contains(scsi, "(void)VirtioPciParkUnclaimed"));
     const std::string vsock = FunctionBody(ReadKernel("drivers/virtio/virtio_vsock.cpp"), "void VirtioVsockQuiesce(");
