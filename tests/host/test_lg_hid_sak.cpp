@@ -75,9 +75,18 @@ u32 Injected(u16 code, bool release)
     return n;
 }
 
-const char* EmptyMap()
+// The one printable key the kernel's HID self-test (run at the end) types.
+const char* LowerMap()
 {
     static char map[256] = {};
+    map[0x1E] = 'a';
+    return map;
+}
+
+const char* UpperMap()
+{
+    static char map[256] = {};
+    map[0x1E] = 'A';
     return map;
 }
 
@@ -105,11 +114,11 @@ namespace duetos::drivers::input
 {
 const char* Ps2KeyboardActiveLowerMap()
 {
-    return EmptyMap();
+    return LowerMap();
 }
 const char* Ps2KeyboardActiveUpperMap()
 {
-    return EmptyMap();
+    return UpperMap();
 }
 void KeyboardInjectEvent(const KeyEvent& ev)
 {

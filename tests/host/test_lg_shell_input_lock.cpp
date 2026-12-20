@@ -309,9 +309,15 @@ void TestConcurrentEditorsKeepTheLineConsistent()
     EXPECT_TRUE(len < sh::kInputMax);
     if (len < sh::kInputMax)
     {
+        // A counted byte is a letter an editor fed, or NUL. NUL is the one
+        // ShellInterruptLine can leave: it drops the length and zeroes the
+        // bytes in two holds of g_input_lock (a COM1 edit may land between
+        // them; test_w3s_e2_shell.cpp TestInterruptInHoldSerialEdit pins
+        // "length kept, bytes zeroed"), so a letter fed in that window is
+        // counted and then zeroed. Anything else is a torn edit.
         bool printable = true;
         for (u32 i = 0; i < len; ++i)
-            printable = printable && sh::g_input[i] >= 'a' && sh::g_input[i] <= 'z';
+            printable = printable && ((sh::g_input[i] >= 'a' && sh::g_input[i] <= 'z') || sh::g_input[i] == '\0');
         bool tail_zero = true;
         for (u32 i = len; i < sh::kInputMax; ++i)
             tail_zero = tail_zero && sh::g_input[i] == '\0';
