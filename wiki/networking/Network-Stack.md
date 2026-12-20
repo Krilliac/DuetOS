@@ -534,6 +534,18 @@ throughput display.
 - **A socket reports readable but recv returns 0** — that is a peer FIN /
   `FD_CLOSE`; re-check `kSockOpPollEvents` (op 14) for the `FD_CLOSE` bit.
 
+## WireGuard UDP transport (`net/wireguard_udp.cpp`)
+
+`wg_udp::WgUdpStart(l2_iface, wg_iface)` binds the WireGuard interface's listen port through
+`NetUdpBindRx`, queues datagrams in a 16-slot ring (`net/wg_udp_ring.h`, drops counted when full or
+oversize) and drains them on the `wg-worker` task into `wireguard::InputDatagram`; the worker also
+runs `ServiceTimers` once a second. TX resolves the next hop with `NetResolveIpv4Destination` and
+sends with `NetUdpSend` from the worker or the `WgUdpSendInner` caller, never the RX task. Off by
+default: no port is bound until Start succeeds. Decrypted inner packets go to
+`WgUdpSetInnerHandler`; with none set they are counted and dropped.
+STUB: routing tunnel traffic through the IP stack (stack.cpp hooks), the shell `wg` command and the
+two-node QEMU smoke are not wired yet (lane L13a C3/C7/C9).
+
 ## Related Pages
 
 - [TCP State Machine](TCP-State-Machine.md) — TCB layout, RFC-793 state
