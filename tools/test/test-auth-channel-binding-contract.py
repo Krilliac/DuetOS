@@ -689,13 +689,13 @@ class AuthChannelBindingContract(unittest.TestCase):
             self.assertIn("NotifyKind::Warning", callers[name], name)
         # Switch-user re-opens in the mode of the gate it was pressed on.
         self.assertIn("LoginDesktopLogout(g_login.mode)", callers["LoginSwitchUser"])
-
         # Plain AuthLogout outside auth.cpp: only the secure attention chord
-        # (physical presence: ends any session) and the broker self-tests
-        # (BrokerSelfTest, BrokerRateLimitSelfTest, BrokerSessionBindingSelfTest:
-        # their own synthetic sessions, before any login surface). Every
-        # broker.cpp call must sit inside a Broker*SelfTest body. Nothing calls
-        # a LoginReopen any more.
+        # (physical presence: ends any session), the login channel self-test (its
+        # own throwaway session) and the broker self-tests (BrokerSelfTest,
+        # BrokerRateLimitSelfTest, BrokerSessionBindingSelfTest: their own
+        # synthetic sessions, before any login surface). Every broker.cpp call
+        # must sit inside a Broker*SelfTest body. Nothing calls a LoginReopen
+        # any more.
         sites = []
         for path in sorted(KERNEL_DIR.rglob("*.cpp")):
             rel = path.relative_to(KERNEL_DIR).as_posix()
@@ -704,7 +704,11 @@ class AuthChannelBindingContract(unittest.TestCase):
             src = path.read_text(encoding="utf-8", errors="replace")
             sites += [rel] * len(re.findall(r"\bAuthLogout\(\)", src))
             self.assertIsNone(re.search(r"\bLoginReopen\(\)", src), rel)
-        self.assertEqual(sorted(set(sites)), ["core/boot_tasks.cpp", "security/broker.cpp"])
+        self.assertEqual(sorted(set(sites)), ["core/boot_tasks.cpp", "security/broker.cpp", "security/login.cpp"])
+        # The login.cpp call is the channel self-test ending its own throwaway session.
+        selftest = body(LOGIN, "void LoginDesktopChannelSelfTest()")
+        self.assertEqual(selftest.count("AuthLogout();"), 1)
+        self.assertEqual(LOGIN.count("AuthLogout();"), 1)
         self.assertEqual(sites.count("core/boot_tasks.cpp"), 1)
         broker = (KERNEL_DIR / "security/broker.cpp").read_text(encoding="utf-8", errors="replace")
         defs = [(m.start(), m.group(1)) for m in re.finditer(r"(?m)^(?:static\s+)?(?:void|bool|int)\s+(\w+)\s*\(", broker)]
