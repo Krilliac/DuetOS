@@ -411,6 +411,25 @@ login:
   `ScopedTaskCancellationDeferral`, so a slot is never claimed while off
   the ledger.
 
+### Desktop input is attributed to its line
+
+Desktop input is Local (the machine's own PS/2, USB/BT-HID and virtio
+devices) except what the drsh desktop channel injects. `KeyEvent::source` and
+`MousePacket::source` (`drivers/input/input_source.h`) carry the provenance:
+zero is Local, and only `drsh_desktop.cpp` writes Remote (a USB keyboard also
+travels `KeyboardInjectEvent`, so "injected" does not mean remote). The kbd and
+mouse reader tasks wrap each event's dispatch in `DesktopInputLine`, which for
+a Remote event binds the task to the Remote line in the per-task channel ledger
+(before any lock is taken; a failed bind drops the event, fail closed) and
+unbinds on scope exit. Everything that asks which line the desktop input came
+from then sees it: `DesktopInputChannel()`, `AuthLocalConsoleIsAdmin`, the GUI
+login gate (a gate login typed over drsh opens a Remote session, so Notes,
+Calendar and bookmark save/load refuse for it and every Local-only desktop
+gate refuses it), and the desktop logout, which a drsh client cannot use to end
+the console's session (nor a Remote one a drsh shell opened). The elevation
+prompts ignore Remote keys. Coalescing of mouse packets never folds a Remote
+packet into a Local one.
+
 ### Admin authority is per line
 
 There is one session slot, but admin authority belongs to the line a
@@ -642,6 +661,29 @@ The auth subsystem's boot self-test:
   ciphertext fail-closed rejection.
 
 A failure fires `kBootSelftestFail`.
+
+## Desktop handover scrub
+
+When the gate (or a shell `su` / `login` in the desktop Terminal) hands the
+desktop to another session, `ScrubDesktopState` drops the previous user's
+state: the cookie jar and browser HTTP state, then one row per desktop app in
+`kDesktopScrubHooks` (login.cpp): Notes, Files, Calendar, Terminal (cell grids
+and scrollback rings, byte-wise), Calculator (display, expression, memory),
+the notification history and toast, the clipboard and its history ring, and the
+Browser (all tabs but one start page, history, in-RAM bookmarks, links,
+image-cache URLs, assistant text, in-flight navigation). The scrubs use
+volatile stores. `LoginDesktopScrubSelfTest` pins the row names so a dropped
+hook fails the boot self-test.
+
+Calendar events and browser bookmarks are per user on the FAT volume:
+`CALENDAR/<8 hex>.TXT` and `BOOKMARK/<8 hex>.TXT` (FNV-1a 32 of the account
+name, the Notes scheme; `kernel/apps/user_scope.h`). They are loaded when the
+desktop is handed to a session and refuse to save without a Local session or
+after the session changed. The pre-per-user root `CALENDAR.TXT` and
+`BOOKMARK.TXT` are never read again (their owner is unknown) and stay on disk;
+an admin can rename one into the owner's hashed name by hand. The desktop
+Terminal's shell task keeps its cwd/env/history across a user switch (GAP in
+`terminal.cpp`).
 
 ## Known Limits / GAPs
 

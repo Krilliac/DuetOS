@@ -372,6 +372,21 @@ indefinitely; that residual rate is accepted. Refusing requests from processes
 without a foreground window was rejected: background services elevate
 legitimately and "foreground" would couple `security/` to the compositor.
 
+## Session-bound requests
+
+A broker request is bound to the session it resolved. The user name is copied
+with the session generation in one `g_auth_lock` hold (`AuthCurrentSessionUser`);
+the role gate, the grace row, the password check and the lease all act for that
+session. A login, logout, COM1 re-mark or role change while the prompt is up
+returns `NoSession` before `AuthVerify` runs, so the typed text (possibly
+another user's password) is neither verified for nor counted as a failed
+attempt against the original account; the generation is checked again after the
+KDF and before the lease is published. `AuthCurrentUserName` is display-only
+(the pointer aliases the live session slot); authority paths copy the name with
+`AuthCurrentSessionUser` and re-check the generation.
+`BrokerSessionBindingSelfTest` leg F covers the session swap. The desktop
+prompts ignore keys the drsh desktop channel injected (Remote source).
+
 ## Known Limits / GAPs
 
 - **RBAC persistence backend & SMP locking:** on an installed system volume,

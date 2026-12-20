@@ -357,6 +357,14 @@ legacy form requests native dimensions. Every refresh begins with a new
 | 4 `InputMouse` | C → S | `dx_be(i16) dy_be(i16) buttons` |
 | 5 `ResizeAck` | C → S | reserved; ignored in v0 |
 
+Input events the channel injects (`InputKey`, `InputMouse`) are tagged
+`InputSource::Remote` (`MakeRemoteKeyEvent` / `MakeRemoteMousePacket` in
+`drsh_desktop_wire.h`) and dispatched on the Remote line, so a drsh desktop
+client is never the local console: it cannot log out the console's session,
+pass `AuthLocalConsoleIsAdmin`, type into an elevation prompt, or open a Local
+session at the login gate (a gate login it types opens a Remote session). See
+[Auth and Login](../security/Auth-and-Login.md).
+
 Tile geometry is 32 × 30 pixels max per frame (chosen so
 `32 * 30 * 4 + 9` ≤ `kDrshMaxPayload`); tail rows / columns of the
 framebuffer come back as smaller tiles. The server sends a full

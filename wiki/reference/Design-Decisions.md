@@ -17510,3 +17510,19 @@ Rejected:
 Rejected:
 - A harness marker on the kernel cmdline (`harness=1`): whoever can write `peexec=` on the cmdline (a GRUB entry, an edited `grub.cfg` on the ESP) can write the marker too, so it adds no barrier.
 - `kBootSelfTests` as the switch: `x86_64-release-audit` turns self-tests on, which would re-arm the runners in a Release kernel.
+
+### Per-user desktop documents, per-session app state, and drsh input as a Remote line (2026-12-19, L07-user-isolation)
+
+Calendar events and browser bookmarks persist per user, `CALENDAR/<8 hex>.TXT` and `BOOKMARK/<8 hex>.TXT`, with the Notes naming scheme (FNV-1a 32 of the account name) through one helper (`kernel/apps/user_scope.h`: path builder, Local-session user, atomic FAT write). Every desktop app that keeps state in RAM gets a `*ResetForLogout` hook, one row in `kDesktopScrubHooks` (login.cpp), called on every non-same-session handover; `LoginDesktopScrubSelfTest` fails the boot if a row goes missing. Clipboard clearing is its own `WindowClipboardClear` because `SetText("")` would push the old payload into the history ring. The legacy root `CALENDAR.TXT` / `BOOKMARK.TXT` are ignored, not migrated: nobody can say whose they are. Calendar is loaded when the desktop is handed to a session, not at boot (no session exists then). Owner decision 3 said "home directory"; the existing per-user FAT scheme is the home for now (a native FS with owners revisits it).
+
+The elevation broker binds a request to the session it resolved: a session change while the prompt is up is `NoSession` before the password is verified, so another user's typed password does not count as a failed attempt on the original account. No new outcome code (token syscall mapping unchanged).
+
+Desktop input provenance rides in `KeyEvent::source` / `MousePacket::source` (zero = Local; only drsh writes Remote) and the reader tasks bind the dispatching task to the Remote line for the event's duration (the per-task channel ledger, not a new global "last input source"). A gate login typed over drsh opens a Remote session; Notes/Calendar/bookmark documents and Local-only admin gates refuse it.
+
+Rejected:
+- Per-app ad-hoc path schemes or a shared root file per app: the shared files are what crossed users.
+- Scrub only the RAM and keep shared root files with a GAP marker: still lets the next user save over the previous user's file.
+- "All injected events are Remote": USB and Bluetooth HID keyboards use `KeyboardInjectEvent` too.
+- Two "last consumed source" latches read by the authority checks: a drsh viewer moving its pointer would poison every local gate login (the latch ORs devices) and the provenance would not follow deferred dialog callbacks; the per-task line follows the event that triggered the action.
+- Refusing gate logins typed over drsh outright: it blocks a legitimate remote-desktop user from unlocking their own screen; the Remote session is already kept out of every Local-only authority.
+- A new `BrokerOutcome` for "session changed": the token syscall maps outcomes to NTSTATUS, and `NoSession` already means the session the request named is gone.
