@@ -113,23 +113,28 @@ if [[ "${VENDOR}" == "intel-intremap" ]]; then
     INTREMAP="1"
 fi
 
+# Sentinel patterns are not anchored at line start: COM1 is shared and a
+# writer that builds one line from several SerialWrite calls can leave a
+# fragment glued in front of a sentinel (CI job 156111096176). ${LOG} holds
+# only QEMU's serial/stderr output. The legacy-identity rows below stay
+# line-anchored on purpose: a row glued onto another line must fail there.
 EXTRA_EXPECT_LINES=()
 case "${VENDOR}" in
     intel)
         if [[ "${INTREMAP}" == "1" ]]; then
             IOMMU_DEVICE="intel-iommu,intremap=on"
             EXTRA_EXPECT_LINES=(
-                "^\[vtd\] intremap enabled irta="
-                "^\[iommu\] intremap active vendor=intel"
+                "\[vtd\] intremap enabled irta="
+                "\[iommu\] intremap active vendor=intel"
             )
         else
             IOMMU_DEVICE="intel-iommu,intremap=off"
         fi
-        EXPECT_LINE="^\[vtd\] iommu\[0\] base="
+        EXPECT_LINE="\[vtd\] iommu\[0\] base="
         ;;
     amd)
         IOMMU_DEVICE="amd-iommu"
-        EXPECT_LINE="^\[ivrs\] ivhd\[0\] type="
+        EXPECT_LINE="\[ivrs\] ivhd\[0\] type="
         if [[ "${INTREMAP}" == "1" ]]; then
             # intremap=on makes QEMU advertise IR and emit the IVHD special
             # device entry (type 0x48, variety IOAPIC, devid 00:14.0) for the
@@ -139,15 +144,15 @@ case "${VENDOR}" in
             # remapped IOAPIC path works.
             IOMMU_DEVICE="amd-iommu,intremap=on"
             EXTRA_EXPECT_LINES=(
-                "^\[amdvi\] intremap ioapic id=[0-9]+ devid="
-                "^\[amdvi\] intremap active: ioapics="
-                "^\[iommu\] intremap active vendor=amd"
+                "\[amdvi\] intremap ioapic id=[0-9]+ devid="
+                "\[amdvi\] intremap active: ioapics="
+                "\[iommu\] intremap active vendor=amd"
             )
         fi
         ;;
     none)
         IOMMU_DEVICE=""
-        EXPECT_LINE="^\[dmar\] |^\[ivrs\] |^\[iommu\] "
+        EXPECT_LINE="\[dmar\] |\[ivrs\] |\[iommu\] "
         ;;
     *)
         echo "iommu-smoke: unknown IOMMU_VENDOR='${VENDOR}' (use intel|amd|intel-intremap|none)" >&2
@@ -161,12 +166,12 @@ BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 BOOT_ISO="${BUILD_DIR}/duetos.iso"
 
 if [[ "${STRICT}" == "1" && "${VENDOR}" == "intel" && "${INTREMAP}" == "1" ]]; then
-    EXTRA_EXPECT_LINES+=("^\[vtd\] intremap ioapic id=[0-9]+ sid=")
+    EXTRA_EXPECT_LINES+=("\[vtd\] intremap ioapic id=[0-9]+ sid=")
 fi
 if [[ "${STRICT}" == "1" && "${VENDOR}" != "none" && "${MODE}" == "strict" ]]; then
     EXTRA_EXPECT_LINES+=(
-        "^\[iommu\] strict: default domain unity-only"
-        "^\[boot\] DMA layer: per-device IOMMU domains active"
+        "\[iommu\] strict: default domain unity-only"
+        "\[boot\] DMA layer: per-device IOMMU domains active"
     )
 fi
 NEED_CMDLINE=0
@@ -376,18 +381,18 @@ fail_dp20() {
 }
 
 if [[ "${STRICT}" == "1" && "${VENDOR}" == "none" ]]; then
-    grep -qE "^\[iommu\] domain bdf=" "${LOG}" && fail_dp20 "no-IOMMU control printed an [iommu] domain line"
+    grep -qE "\[iommu\] domain bdf=" "${LOG}" && fail_dp20 "no-IOMMU control printed an [iommu] domain line"
     if [[ "${FAULT_PROBE}" == "1" ]]; then
-        grep -qE "^\[dma-fault-probe\] SKIP" "${LOG}" || fail_dp20 "no-IOMMU control: probe did not print SKIP"
+        grep -qE "\[dma-fault-probe\] SKIP" "${LOG}" || fail_dp20 "no-IOMMU control: probe did not print SKIP"
     fi
 elif [[ "${STRICT}" == "1" && "${MODE}" == "passthrough" ]]; then
-    grep -qE "^\[iommu\] domain bdf=" "${LOG}" && fail_dp20 "passthrough control printed an isolated [iommu] domain line"
+    grep -qE "\[iommu\] domain bdf=" "${LOG}" && fail_dp20 "passthrough control printed an isolated [iommu] domain line"
     if [[ "${FAULT_PROBE}" == "1" ]]; then
-        grep -qE "^\[dma-fault-probe\] NOFAULT" "${LOG}" || fail_dp20 "passthrough control: probe did not print NOFAULT"
+        grep -qE "\[dma-fault-probe\] NOFAULT" "${LOG}" || fail_dp20 "passthrough control: probe did not print NOFAULT"
     fi
 elif [[ "${STRICT}" == "1" ]]; then
     for tag in ${EXPECT_DRIVERS}; do
-        grep -qE "^\[iommu\] domain bdf=[0-9a-fA-F:.x]+ .*driver=${tag}( |$)" "${LOG}" ||
+        grep -qE "\[iommu\] domain bdf=[0-9a-fA-F:.x]+ .*driver=${tag}( |$)" "${LOG}" ||
             fail_dp20 "no '[iommu] domain bdf=.. driver=${tag}' line"
     done
     # Only the unconverted classes (USB 0C/03, display 03/xx, Wi-Fi 02/80) may
@@ -413,7 +418,7 @@ elif [[ "${STRICT}" == "1" ]]; then
     fi
     PROBE_ADDR=""
     if [[ "${FAULT_PROBE}" == "1" ]]; then
-        PROBE_LINE="$(grep -E "^\[dma-fault-probe\] " "${LOG}" | tail -1 || true)"
+        PROBE_LINE="$(grep -oE "\[dma-fault-probe\] .*" "${LOG}" | tail -1 || true)"
         PROBE_LINE="${PROBE_LINE%$'\r'}" # serial logs end lines with CR LF
         # QEMU's amd-iommu logs an IO_PAGE_FAULT for a not-present PTE only
         # from v10.2.0 (see the IOMMU_FAULT_PROBE note in the header).
@@ -435,7 +440,7 @@ elif [[ "${STRICT}" == "1" ]]; then
                 fail_dp20 "probe line is '${PROBE_LINE:-absent}', want PASS"
             PROBE_ADDR="$(sed -nE 's/.* addr=(0x[0-9A-Fa-f]+).*/\1/p' <<< "${PROBE_LINE}")"
             [[ -n "${PROBE_ADDR}" ]] || fail_dp20 "probe PASS line carries no addr="
-            grep -qiE "^\[iommu\] DMA fault .*addr=${PROBE_ADDR}( |$)" "${LOG}" ||
+            grep -qiE "\[iommu\] DMA fault .*addr=${PROBE_ADDR}( |$)" "${LOG}" ||
                 fail_dp20 "no [iommu] DMA fault line with the probe address ${PROBE_ADDR}"
         fi
     fi
@@ -444,7 +449,7 @@ elif [[ "${STRICT}" == "1" ]]; then
         if [[ -z "${PROBE_ADDR}" ]] || ! grep -qiE "addr=${PROBE_ADDR}( |$)" <<< "${fline}"; then
             fail_dp20 "unexpected DMA fault: ${fline}"
         fi
-    done < <(grep -E "^\[iommu\] DMA fault vendor=" "${LOG}" || true)
+    done < <(grep -E "\[iommu\] DMA fault vendor=" "${LOG}" || true)
 fi
 
 if [[ "${INTREMAP}" == "1" || "${STRICT}" == "1" ]] && grep -qE "PANIC|DUETOS CRASH|triple fault" "${LOG}"; then

@@ -14,6 +14,12 @@ This test pins the three halves of the fix:
   * the smoke progress lines are guarded too;
   * the completion sentinel starts with "\\n" inside its guard, so a
     partial line from any other unguarded writer cannot prefix it.
+
+It also pins the [net/tcp-selftest] verdict lines (three writes each) as
+guarded: CI job 156111096176 logged
+"[net/tcp-selftest] PASS ([env/sci] PWRBTN_STS latched", the SCI handler's
+power-button sentinel written into the middle of an unguarded verdict line,
+and env-powerbtn-smoke.sh (then anchored at line start) missed it.
 """
 
 from __future__ import annotations
@@ -53,6 +59,7 @@ class SerialSentinelLineAtomicityContract(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.timer = (ROOT / "kernel/arch/x86_64/timer.cpp").read_text(encoding="utf-8")
         cls.smoke = (ROOT / "kernel/test/smoke_profile.cpp").read_text(encoding="utf-8")
+        cls.tcp_selftest = (ROOT / "kernel/net/tcp_selftest.cpp").read_text(encoding="utf-8")
 
     def test_tick_irq_heartbeat_is_one_guarded_line(self) -> None:
         assert_guarded(self, self.timer, 'SerialWrite("[tick-irq] g_ticks=");')
@@ -60,6 +67,10 @@ class SerialSentinelLineAtomicityContract(unittest.TestCase):
     def test_smoke_progress_lines_are_guarded(self) -> None:
         assert_guarded(self, self.smoke, 'arch::SerialWrite("[smoke] sleeping ticks=");')
         assert_guarded(self, self.smoke, 'arch::SerialWrite("[smoke] tick=");')
+
+    def test_tcp_selftest_verdict_lines_are_guarded(self) -> None:
+        assert_guarded(self, self.tcp_selftest, 'arch::SerialWrite("[net/tcp-selftest] PASS (");')
+        assert_guarded(self, self.tcp_selftest, 'arch::SerialWrite("[net/tcp-selftest] FAIL (");')
 
     def test_completion_sentinel_starts_a_fresh_line_under_its_guard(self) -> None:
         needle = 'arch::SerialWrite("\\n[smoke] profile=");'

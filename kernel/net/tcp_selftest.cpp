@@ -30,8 +30,16 @@ namespace duetos::net::tcp
 namespace
 {
 
+// One guard (SerialLineGuard) per verdict line: three bare SerialWrite calls leave
+// two windows in which an IRQ or a peer CPU can write its own line into the
+// middle of this one (CI job 156111096176 logged
+// "[net/tcp-selftest] PASS ([env/sci] PWRBTN_STS latched", which hid the
+// power-button sentinel from env-powerbtn-smoke.sh). The guard holds the
+// serial lock with IRQs off for the three writes only; callers never hold
+// g_tcb_lock here (see SelfTest).
 void EmitPass(const char* label)
 {
+    arch::SerialLineGuard line;
     arch::SerialWrite("[net/tcp-selftest] PASS (");
     arch::SerialWrite(label);
     arch::SerialWrite(")\n");
@@ -39,9 +47,12 @@ void EmitPass(const char* label)
 
 void EmitFail(const char* label)
 {
-    arch::SerialWrite("[net/tcp-selftest] FAIL (");
-    arch::SerialWrite(label);
-    arch::SerialWrite(")\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[net/tcp-selftest] FAIL (");
+        arch::SerialWrite(label);
+        arch::SerialWrite(")\n");
+    }
     KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0xF0FEu);
 }
 

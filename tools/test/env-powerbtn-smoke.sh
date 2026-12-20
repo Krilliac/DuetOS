@@ -105,8 +105,16 @@ done
 
 qmp() { DUETOS_PRESET="${PRESET}" "${REPO_ROOT}/tools/qemu/qmp.sh" "$@" 2>/dev/null; }
 shutdown_now() { qmp status 2>/dev/null | grep -q '"status": *"shutdown"'; }
-armed()        { grep -q '^\[acpi/sci\] armed' "${LOG}" 2>/dev/null; }
-latched()      { grep -q '^\[env/sci\] PWRBTN_STS latched' "${LOG}" 2>/dev/null; }
+# The sentinels are matched anywhere in a line, not anchored at its start:
+# COM1 is shared, and a writer that builds one line from several SerialWrite
+# calls can be cut by the (single-call, atomic) sentinel, gluing its fragment
+# in front of it. CI job 156111096176 logged
+#   [net/tcp-selftest] PASS ([env/sci] PWRBTN_STS latched
+# and an anchored match turned a delivered SCI into a strict SKIP. ${LOG} holds
+# only the guest's run.sh output (this script's own messages go to stdout), so
+# the bracketed tag cannot come from the script itself.
+armed()        { grep -aq '\[acpi/sci\] armed' "${LOG}" 2>/dev/null; }
+latched()      { grep -aq '\[env/sci\] PWRBTN_STS latched' "${LOG}" 2>/dev/null; }
 paniced()      { grep -qE 'PANIC|TRIPLE|kernel oops' "${LOG}" 2>/dev/null; }
 
 # Wait for the SCI to be live. The pre-existing CI auto-poweroff

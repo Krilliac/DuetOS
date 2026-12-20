@@ -103,7 +103,8 @@ run_one() {
     peak=$(sort -rn "$csv" 2>/dev/null | head -1)
     avg=$(awk '{s+=$1;n++} END{if(n)printf "%.1f",s/n; else print "n/a"}' "$csv")
     local done="no"
-    grep -aq '^\[stress\] done' "$log" && done="yes"
+    # Unanchored: another writer's fragment can be glued in front of it on COM1.
+    grep -aq '\[stress\] done' "$log" && done="yes"
 
     echo "smp=${smp}: done=${done} workers=${spawned:-?} elapsed_ticks=${elapsed:-?} iterations=${iters:-?} ctx_switches=${ctxsw:-?} idle_ticks=${idle:-?} host_cpu_peak=${peak:-?}% host_cpu_avg=${avg:-?}%"
     echo "${iters:-0}" > "/tmp/smp-iters-${smp}"
