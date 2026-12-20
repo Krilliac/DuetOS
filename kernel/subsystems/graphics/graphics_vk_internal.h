@@ -481,11 +481,17 @@ struct DescriptorSetRecord
     VkDescriptorPool pool;
     VkDescriptorSetLayout layout;
     u32 writes;
+    // Snapshot of declared bindings captured from `layout` at
+    // VkAllocateDescriptorSets time, so later VkDestroyDescriptorSetLayout
+    // calls do not break descriptor-copy layout validation.
+    u32 declared_mask;
+    u32 declared_types[kMaxDescriptorBindings];
     // Per-binding state. v0 supports up to kMaxDescriptorBindings
     // bindings per set; the shader-rasterizer hook walks this on
     // each draw to populate the SPIR-V Program's descriptor table.
     DescriptorBinding bindings[kMaxDescriptorBindings];
 };
+static_assert(kMaxDescriptorBindings <= 32u, "DescriptorSetRecord::declared_mask is a u32 bitmask");
 
 struct SwapchainRecord
 {
@@ -493,8 +499,7 @@ struct SwapchainRecord
     VkExtent2D extent;
     u32 image_count;
     u32 next_image;
-    u32 acquired_index;
-    bool image_acquired;
+    u32 acquired_mask; // bit i set = image i is acquired and not yet presented
     VkImage images[kMaxSwapchainImages];
 };
 

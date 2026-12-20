@@ -182,7 +182,6 @@ VkResult VkCreateSwapchainKHR(VkDevice dev, VkSurfaceKHR surface, u32 min_image_
     rec.extent = extent;
     rec.image_count = min_image_count;
     rec.next_image = 0;
-    rec.image_acquired = false;
 
     for (u32 i = 0; i < min_image_count; ++i)
     {
@@ -288,7 +287,6 @@ VkResult VkAcquireNextImageKHR(VkDevice dev, VkSwapchainKHR sc, u64 timeout_ns, 
                                VkFence signal_fence, u32* image_index_out)
 {
     (void)dev;
-    (void)timeout_ns;
     if (image_index_out == nullptr || !HandleInRange(sc, kSwapchainBase))
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
@@ -305,21 +303,58 @@ VkResult VkAcquireNextImageKHR(VkDevice dev, VkSwapchainKHR sc, u64 timeout_ns, 
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorDeviceLost;
     }
-    rec.acquired_index = rec.next_image;
-    rec.next_image = (rec.next_image + 1) % rec.image_count;
-    rec.image_acquired = true;
-    const u32 acquired = rec.acquired_index;
-    ++g_swapchain_acquires;
-    if (signal_fence != 0 && HandleInRange(signal_fence, kFenceBase))
+    // Hand out the first image, scanning from next_image, that the app does
+    // not already hold. With every image held there is nothing to give: we
+    // have no blocking wait, so a zero timeout reports NotReady and any other
+    // timeout reports Timeout (GAP: no real wait for a present to free one).
+    u32 acquired = rec.image_count;
+    for (u32 i = 0; i < rec.image_count; ++i)
     {
-        const u32 fslot = SlotOf(signal_fence, kFenceBase);
-        if (PoolIsLiveForCaller(g_fence_pool, fslot, caller))
-            g_fence_data[fslot].signalled = true;
+        const u32 cand = (rec.next_image + i) % rec.image_count;
+        if ((rec.acquired_mask & (1u << cand)) == 0u)
+        {
+            acquired = cand;
+            break;
+        }
     }
+    if (acquired >= rec.image_count)
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return (timeout_ns == 0u) ? VkResult::NotReady : VkResult::Timeout;
+    }
+    // Validate optional sync handles BEFORE committing acquired_mask / counters
+    // so an invalid fence or semaphore never leaks an acquired image bit.
+    u32 fslot = 0u;
+    if (signal_fence != 0)
+    {
+        if (!HandleInRange(signal_fence, kFenceBase) ||
+            !PoolIsLiveForCaller(g_fence_pool, SlotOf(signal_fence, kFenceBase), caller))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return VkResult::ErrorInitializationFailed;
+        }
+        fslot = SlotOf(signal_fence, kFenceBase);
+    }
+    u32 sslot = 0u;
+    if (signal_semaphore != 0)
+    {
+        if (!HandleInRange(signal_semaphore, kSemaphoreBase) ||
+            !PoolIsLiveForCaller(g_semaphore_pool, SlotOf(signal_semaphore, kSemaphoreBase), caller))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return VkResult::ErrorInitializationFailed;
+        }
+        sslot = SlotOf(signal_semaphore, kSemaphoreBase);
+    }
+    rec.acquired_mask |= (1u << acquired);
+    rec.next_image = (acquired + 1) % rec.image_count;
+    ++g_swapchain_acquires;
+    if (signal_fence != 0)
+        g_fence_data[fslot].signalled = true;
+    if (signal_semaphore != 0)
+        g_semaphore_data[sslot].signalled = true;
     sync::SpinLockRelease(g_vk_lock, flags);
     *image_index_out = acquired;
-    if (signal_semaphore != 0)
-        (void)internal::SignalSemaphoreInternal(signal_semaphore);
     return VkResult::Success;
 }
 
@@ -339,12 +374,12 @@ VkResult VkQueuePresentKHR(VkQueue q, VkSwapchainKHR sc, u32 image_index)
         return VkResult::ErrorInitializationFailed;
     }
     auto& rec = g_swapchain_data[slot];
-    if (image_index >= rec.image_count || !rec.image_acquired || rec.acquired_index != image_index)
+    if (image_index >= rec.image_count || (rec.acquired_mask & (1u << image_index)) == 0u)
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
     }
-    rec.image_acquired = false;
+    rec.acquired_mask &= ~(1u << image_index);
     ++g_swapchain_presents;
     sync::SpinLockRelease(g_vk_lock, flags);
     drivers::video::FramebufferPresent();

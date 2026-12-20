@@ -28,6 +28,9 @@
  *     (`kMaxD2dTargetsPerOwner`) and half the pixel slab
  *     (`kMaxD2dPixelsPerOwner`), so a single process cannot starve every
  *     other D2D client of the shared pool.
+ *   - System reserve: user-mode callers together stop short of the last
+ *     `kD2dSystemReserveTargets` slots and `kD2dSystemReservePixels` pixels,
+ *     which only kernel-mode callers may use.
  *   - All user pointers are accessed exclusively via `mm::CopyFromUser` /
  *     `mm::CopyToUser` with explicit overflow-checked bounds validation.
  *   - `D2dReapByOwner(u64 pid)` reclaims all targets owned by an exiting
@@ -48,6 +51,12 @@ inline constexpr u32 kD2dSyscallPixelSlabPixels = 4u * kMaxD2dSyscallPixels;
 // every other process; CreateTarget returns kD2dSyscallErrNoSpace past either.
 inline constexpr u32 kMaxD2dTargetsPerOwner = kMaxD2dSyscallTargets / 2u;
 inline constexpr u32 kMaxD2dPixelsPerOwner = kD2dSyscallPixelSlabPixels / 2u;
+// System reserve: syscall (user-mode) callers together may never take the last
+// kD2dSystemReserveTargets slots or kD2dSystemReservePixels pixels of the pool;
+// only kernel-mode callers (user_mode == false) may draw on it. Without it two
+// cooperating PIDs (or a parent and its spawned children) fill the whole pool.
+inline constexpr u32 kD2dSystemReserveTargets = 2u;
+inline constexpr u32 kD2dSystemReservePixels = kMaxD2dSyscallPixels;
 inline constexpr u32 kD2dMaxBatchCmds = kD2dMaxCmds - 2u; // reserves BeginDraw + EndDraw
 
 // Syscall return status codes (returned in rax as u64).
@@ -265,6 +274,9 @@ void D2dSyscallSelfTest();
 void D2dHostResetAll() noexcept;
 void D2dHostSetCurrentPid(u64 pid) noexcept;
 void D2dHostSetFaultInject(bool fail_copy_from_user, bool fail_copy_to_user) noexcept;
+/// Dispatch as a kernel-mode caller (user_mode == false) for `pid`, the only
+/// path allowed to use the system reserve. `req_ptr` is a plain pointer.
+u64 D2dHostDispatchKernelMode(u64 pid, u64 op, u64 req_ptr, u64 req_bytes) noexcept;
 #endif
 
 } // namespace duetos::subsystems::graphics::d2d

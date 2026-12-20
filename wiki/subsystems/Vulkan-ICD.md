@@ -265,10 +265,33 @@ The window-system integration is where the ICD meets the compositor:
 5. `vkQueuePresentKHR` — flushes the damage rect through the
    compositor.
 
-`vkAcquireNextImageKHR` does not currently block — there's only one
-"frame in flight" so the next image is always available. When real
-GPU submission lands, the wait + semaphore mechanics will need to
-fill in.
+Image tracking differs between the two swapchain implementations:
+
+- Kernel `VkAcquireNextImageKHR` (`graphics_vk_wsi.cpp`): these
+  scanout swapchains are kernel-only. `VkCreateSwapchainKHR` returns
+  `ErrorInitializationFailed` for any caller with a non-zero owner PID,
+  and the only caller today is the boot self-test
+  (`graphics_vk_selftest.cpp`). The kernel tracks the images it has
+  handed out in an acquired bitmask (`acquired_mask`), so several can
+  be held at once. It hands out the first unheld image scanning from
+  `next_image`, and presenting an image clears its bit. Optional sync
+  handles (`signal_fence`, `signal_semaphore`) are validated under
+  `g_vk_lock` before committing `acquired_mask`. With every image
+  held it returns `NotReady` (timeout 0) or `Timeout` (any other
+  timeout). GAP: there is no blocking wait for a present to free an
+  image, no semaphore wait, and B56 covers acquisition/present index
+  bookkeeping only — all swapchain images still share one scanout
+  framebuffer (`FramebufferPresent()` takes no image index, no per-image
+  backbuffers yet). The
+  bitmask is a `u32`, so `kMaxSwapchainImages` (4) is `static_assert`ed
+  to be at most 32.
+- Ring-3 `vkAcquireNextImageKHR` (`userland/libs/vulkan_1/vulkan_1.c`,
+  the path apps use): the `dv_swapchain_rec` emulation does no image
+  tracking. It ignores `timeout`, hands out `next_index` round-robin
+  even when that image is still held, and never returns `NotReady` or
+  `Timeout`; `vkQueuePresentKHR` accepts any in-range index whether or
+  not it was acquired. GAP, marked in `vulkan_1.c` and tracked in the
+  Roadmap.
 
 ## Stats Counters
 
@@ -592,7 +615,7 @@ syscall whose `rdi` argument selects which `VkOp` to invoke.
 | `vkDestroyPipeline` | `kVkOpDestroyPipeline` |
 | `vkCmdBindPipeline` / `vkCmdDraw` / `vkCmdDispatch` | `kVkOpCmdBindPipeline` / `kVkOpCmdDraw` / `kVkOpCmdDispatch` |
 | `vkCmdBindVertexBuffers` / `vkCmdBindIndexBuffer` | `kVkOpCmdBindVertexBuffer` / `kVkOpCmdBindIndexBuffer` (v0 single-binding form) |
-| `vkUpdateDescriptorSets` | `kVkOpUpdateDescriptorSet` (walks the writeCount array, one syscall per entry; extracts the image-view handle from each VkDescriptorImageInfo) |
+| `vkUpdateDescriptorSets` | `kVkOpUpdateDescriptorSet` (walks `pDescriptorWrites`, issuing one syscall per write entry with `descriptorCount > 0` for its first element and extracting image/buffer/sampler handles). GAP: the ring-3 stub drops `pDescriptorCopies` because no `kVkOp` carries copies; the kernel `VkUpdateDescriptorSets` applies layout-checked `VkCopyDescriptorSet` entries (declared bindings + matching `VkDescriptorType`, range-checked, all-or-nothing per copy) for kernel callers and host tests only |
 | `vkCreateDescriptorSetLayout` / `vkDestroyDescriptorSetLayout` | `kVkOpCreateDescriptorSetLayout` / `kVkOpDestroyDescriptorSetLayout` (single binding-0 CombinedImageSampler in v0) |
 | `vkCreateDescriptorPool` / `vkDestroyDescriptorPool` | `kVkOpCreateDescriptorPool` / `kVkOpDestroyDescriptorPool` |
 | `vkAllocateDescriptorSets` | `kVkOpAllocateDescriptorSet` (v0 single set per call) |

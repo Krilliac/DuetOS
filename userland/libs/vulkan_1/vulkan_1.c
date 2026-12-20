@@ -1117,6 +1117,11 @@ void vkUpdateDescriptorSets(VkDevice device, UINT32 writeCount, const void* pWri
                             const void* pCopies)
 {
     (void)device;
+    /* GAP: VkCopyDescriptorSet entries are dropped here. The kernel
+     * VkUpdateDescriptorSets applies copies, but no kVkOp carries them
+     * across the syscall boundary yet: follow-up that adds a copy-carrying kVkOp
+     * (abi/native_syscalls.json and the kernel handler are owned by other
+     * lanes). */
     (void)copyCount;
     (void)pCopies;
     if (pWrites == NULL)
@@ -1966,6 +1971,12 @@ VkResult vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, UINT64
                                VkFence fence, UINT32* pImageIndex)
 {
     (void)device;
+    /* GAP: no acquired-image tracking here. next_index is handed out
+     * round-robin even when the app still holds that image, timeout is
+     * ignored, and NotReady/Timeout are never returned; vkQueuePresentKHR
+     * accepts any in-range index. The kernel VkAcquireNextImageKHR keeps an
+     * acquired bitmask, but its swapchains are kernel-only. Follow-up: an
+     * acquired mask in dv_swapchain_rec (Roadmap, LG-vulkan-d2d section). */
     (void)timeout;
     (void)semaphore;
     (void)fence;

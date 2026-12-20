@@ -2508,6 +2508,7 @@ VkResult VkCmdEndRendering(VkCommandBuffer cb)
 
 VkResult VkCmdSetLineWidth(VkCommandBuffer cb, float line_width)
 {
+    // GAP (U22): value dropped; no dynamic line-width rasterizer consumer yet.
     (void)line_width;
     CmdRecord op{};
     op.op = CmdOp::SetLineWidth;
@@ -2516,6 +2517,7 @@ VkResult VkCmdSetLineWidth(VkCommandBuffer cb, float line_width)
 
 VkResult VkCmdSetDepthBias(VkCommandBuffer cb, float constant_factor, float clamp, float slope_factor)
 {
+    // GAP (U22): values dropped; no depth-bias rasterizer consumer yet.
     (void)constant_factor;
     (void)clamp;
     (void)slope_factor;
@@ -2526,6 +2528,7 @@ VkResult VkCmdSetDepthBias(VkCommandBuffer cb, float constant_factor, float clam
 
 VkResult VkCmdSetBlendConstants(VkCommandBuffer cb, const float blend_constants[4])
 {
+    // GAP (U22): value dropped; no blend-constant rasterizer consumer yet.
     (void)blend_constants;
     CmdRecord op{};
     op.op = CmdOp::SetBlendConstants;
@@ -2534,6 +2537,7 @@ VkResult VkCmdSetBlendConstants(VkCommandBuffer cb, const float blend_constants[
 
 VkResult VkCmdSetDepthBounds(VkCommandBuffer cb, float min_depth_bounds, float max_depth_bounds)
 {
+    // GAP (U22): values dropped; no depth-bounds rasterizer consumer yet.
     (void)min_depth_bounds;
     (void)max_depth_bounds;
     CmdRecord op{};
@@ -2543,6 +2547,9 @@ VkResult VkCmdSetDepthBounds(VkCommandBuffer cb, float min_depth_bounds, float m
 
 VkResult VkCmdSetStencilCompareMask(VkCommandBuffer cb, u32 face_mask, u32 compare_mask)
 {
+    // GAP (U22): value dropped; the rasterizer reads StencilOpState compare_mask,
+    // so a dynamic-stencil app gets the pipeline's static value. Needs the
+    // value carried in CmdRecord and applied at replay (CmdOp::SetStencilState).
     (void)face_mask;
     (void)compare_mask;
     CmdRecord op{};
@@ -2552,6 +2559,9 @@ VkResult VkCmdSetStencilCompareMask(VkCommandBuffer cb, u32 face_mask, u32 compa
 
 VkResult VkCmdSetStencilWriteMask(VkCommandBuffer cb, u32 face_mask, u32 write_mask)
 {
+    // GAP (U22): value dropped; the rasterizer reads StencilOpState write_mask,
+    // so a dynamic-stencil app gets the pipeline's static value. Needs the
+    // value carried in CmdRecord and applied at replay (CmdOp::SetStencilState).
     (void)face_mask;
     (void)write_mask;
     CmdRecord op{};
@@ -2561,6 +2571,9 @@ VkResult VkCmdSetStencilWriteMask(VkCommandBuffer cb, u32 face_mask, u32 write_m
 
 VkResult VkCmdSetStencilReference(VkCommandBuffer cb, u32 face_mask, u32 reference)
 {
+    // GAP (U22): value dropped; the rasterizer reads StencilOpState reference,
+    // so a dynamic-stencil app gets the pipeline's static value. Needs the
+    // value carried in CmdRecord and applied at replay (CmdOp::SetStencilState).
     (void)face_mask;
     (void)reference;
     CmdRecord op{};

@@ -948,11 +948,11 @@ void VkDestroySemaphore(VkDevice dev, VkSemaphore sem);
 // -------------------------------------------------------------------
 //
 // Real Vulkan descriptor sets pin GPU-visible resources for a
-// shader pipeline.  Our v0 ICD records the layout + bindings as
-// stats only — there's no shader execution to feed yet.  The
-// surface is here so a downstream caller (DXVK, dxgi -> Vulkan
-// thunks, native compute path) finds a complete API ladde
-// today, with rendering plumbed in by a later slice.
+// shader pipeline.  Our ICD stores declared layout bindings and
+// per-binding resource/sampler handles (up to kMaxDescriptorBindings
+// per set), binds them into the SPIR-V software rasterizer/compute
+// executor at draw/dispatch time, and supports layout-checked
+// descriptor copies on kernel callers (`VkUpdateDescriptorSets`).
 
 enum class VkDescriptorType : u32
 {
@@ -1028,8 +1028,20 @@ struct VkWriteDescriptorSet
                         // which matches the prior single-handle behaviour.
 };
 
+/// Descriptor copy (VkCopyDescriptorSet). Copies `descriptorCount`
+/// consecutive bindings from (srcSet, srcBinding) to (dstSet, dstBinding),
+/// type + resource + sampler included.
+struct VkCopyDescriptorSet
+{
+    VkDescriptorSet srcSet;
+    u32 srcBinding;
+    VkDescriptorSet dstSet;
+    u32 dstBinding;
+    u32 descriptorCount;
+};
+
 VkResult VkUpdateDescriptorSets(VkDevice dev, u32 write_count, const VkWriteDescriptorSet* writes, u32 copy_count,
-                                const void* copies);
+                                const VkCopyDescriptorSet* copies);
 
 VkResult VkCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bind_point, VkPipelineLayout layout,
                                  u32 first_set, u32 set_count, const VkDescriptorSet* sets);
@@ -1053,6 +1065,7 @@ VkResult VkCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bind_po
 //   - Multi-monitor presentation (one display per ICD instance).
 
 inline constexpr u32 kMaxSwapchainImages = 4;
+static_assert(kMaxSwapchainImages <= 32, "swapchain acquired_mask is a u32 bitmask");
 
 enum class VkPresentModeKHR : u32
 {
