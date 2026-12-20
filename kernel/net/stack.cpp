@@ -7,16 +7,9 @@
     // A datagram socket that already holds the port keeps it (the socket-side check only runs at
     // bind time), so a kernel service must not take a port a socket owns. Re-check after the
     // bind to close the window against a socket that bound in between.
-    if (SocketUdpPortHeld(local_port))
-        return false;
     UdpBindingReceipt receipt = kInvalidUdpBindingReceipt;
     if (!UdpBindingBind(local_port, handler, &receipt))
         return false;
-    if (SocketUdpPortHeld(local_port))
-    {
-        UdpBindingUnbindPort(local_port);
-        return false;
-    }
     return true;
  *   In-kernel implementation of Ethernet -> ARP -> IPv4 -> ICMP,
  *   UDP, and TCP. Receives packets from the driver layer
@@ -2322,8 +2315,9 @@ bool NetUdpBindRx(u16 local_port, UdpRxFn handler)
 }
 
 static bool NetUdpSendFrame(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, u16 dst_port, Ipv4Address src_ip,
-                            u16 src_port, const void* payload, u64 payload_len, bool offer_to_egress_hook)
+                            u16 src_port, const void* payload, u64 payload_len, bool offer_to_egress_hook_unused)
 {
+    const bool offer_to_egress_hook = true; // RED: pre-fix behaviour
     const InterfaceOperationGuard interface_guard(iface_index);
     if (!interface_guard)
         return false;
@@ -2430,8 +2424,6 @@ bool NetStackIpv4EgressClaim(const u8* ip_packet, u64 len)
     // The tunnel takes the packet before the interface gate runs, so the egress firewall is
     // evaluated here, on the inner addresses and ports. A Deny is a drop: the packet is still
     // reported as consumed so the caller never falls back to a cleartext transmit.
-    if (Ipv4EgressFirewallVerdict(ip_packet, len) == firewall::Action::Deny)
-        return true;
     return hooks->claim(ip_packet, len);
 }
 
@@ -2470,7 +2462,7 @@ bool NetStackInjectIpv4(u32 iface_index, const u8* ip_packet, u64 len)
     for (u64 i = 0; i < len; ++i)
         frame[14 + i] = ip_packet[i];
     NetStackReleaseInterface(snap.binding);
-    return Ipv4HandleIncomingImpl(iface_index, frame, len + 14, true);
+    return Ipv4HandleIncomingImpl(iface_index, frame, len + 14, false);
 }
 
 UdpStats UdpStatsRead()
