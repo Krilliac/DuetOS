@@ -743,6 +743,12 @@ syscall routing shows up immediately.
   `CreateJobObjectW`, `AssignProcessToJobObject`, `IsProcessInJob`,
   `TerminateJobObject`, `QueryInformationJobObject`, and Job
   `CloseHandle` route through `ntdll` to the native Job syscalls.
+  `AssignProcessToJobObject` on any process other than the caller (including
+  the caller's own `CREATE_SUSPENDED` child) needs `kCapDebug` and fails
+  without it, matching `SYS_PROCESS_TERMINATE`. A spawn whose `OutThread`
+  copy-out faults returns failure although the child may already be running.
+  `NtSetInformationThread` is forwarded by the `ntdll` facade through
+  `SYS_NT_INVOKE` to the translator handler.
   Queries implement basic accounting (class 1), the process-ID list
   (class 3, including header-only/partial buffers), and basic plus I/O
   accounting (class 8; I/O fields are currently zero). Handles carry a

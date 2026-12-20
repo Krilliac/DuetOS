@@ -1076,14 +1076,20 @@ __declspec(dllexport) NTSTATUS NtImpersonateAnonymousToken(HANDLE ThreadHandle)
 __declspec(dllexport) NTSTATUS NtSetInformationThread(HANDLE ThreadHandle, ULONG ThreadInformationClass,
                                                       void* ThreadInformation, ULONG ThreadInformationLength)
 {
-    (void)ThreadHandle;
-    (void)ThreadInformationClass;
-    (void)ThreadInformation;
-    (void)ThreadInformationLength;
-    /* Most callers set ThreadHideFromDebugger or ThreadAffinity-
-     * Mask. v0 has no debugger and a single CPU; both are no-op
-     * success. */
-    return NTSTATUS_SUCCESS;
+    /* Forward to the kernel handler (NtDoSetInformationThread) through
+     * SYS_NT_INVOKE: rdi = NT number 0x000D, rsi = handle, rdx = class,
+     * r10 = info pointer, r8 = length. The kernel validates the handle
+     * and the per-class buffer length. */
+    register long long r10 __asm__("r10") = (long long)(unsigned long long)ThreadInformation;
+    register long long r8 __asm__("r8") = (long long)(unsigned long long)ThreadInformationLength;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)56) /* SYS_NT_INVOKE */, "D"((long long)0x000D) /* NtSetInformationThread */,
+                       "S"((long long)(unsigned long long)ThreadHandle),
+                       "d"((long long)(unsigned long long)ThreadInformationClass), "r"(r10), "r"(r8)
+                     : "memory");
+    return (NTSTATUS)rv;
 }
 
 __declspec(dllexport) NTSTATUS NtQueryInformationThread(HANDLE ThreadHandle, ULONG ThreadInformationClass,

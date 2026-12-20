@@ -168,6 +168,7 @@ KNOWN_MAPPINGS = {
     "NtGetTickCount":              "SYS_NT_INVOKE",        # linux:now_ns/ms
     "NtGetCurrentProcessorNumber": "SYS_NT_INVOKE",        # synthetic:zero (BSP-only)
     "NtTerminateThread":           "SYS_NT_INVOKE",        # linux:exit
+    "NtSetInformationThread":      "SYS_NT_INVOKE",        # native:set-information-thread (NtDoSetInformationThread)
     # NtAllocateVirtualMemory / NtFreeVirtualMemory now route to
     # SYS_VMAP / SYS_VUNMAP — page-grain semantics matching the
     # kernel32!VirtualAlloc trampoline. The earlier

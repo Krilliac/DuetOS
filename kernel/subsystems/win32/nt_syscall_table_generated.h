@@ -8,7 +8,7 @@
 // Target Windows version: Windows 11 and Server (11 25H2)
 // Bedrock NT calls (present in every Windows XP→Win11 25H2): 292
 // All known NT calls on the target version: 489
-// DuetOS coverage: 62/292 = 21%
+// DuetOS coverage: 63/292 = 21%
 //
 // See tools/win32-compat/README.md for the legal + design rationale.
 
@@ -51,7 +51,7 @@ inline constexpr NtSyscallMapping kBedrockNtSyscalls[] = {
     {"NtReleaseSemaphore", 0x000a, static_cast<u32>(::duetos::core::SYS_SEM_RELEASE)},
     {"NtReplyWaitReceivePort", 0x000b, kSysNtNotImpl},
     {"NtReplyPort", 0x000c, kSysNtNotImpl},
-    {"NtSetInformationThread", 0x000d, kSysNtNotImpl},
+    {"NtSetInformationThread", 0x000d, static_cast<u32>(::duetos::core::SYS_NT_INVOKE)},
     {"NtSetEvent", 0x000e, static_cast<u32>(::duetos::core::SYS_EVENT_SET)},
     {"NtClose", 0x000f, static_cast<u32>(::duetos::core::SYS_FILE_CLOSE)},
     {"NtQueryObject", 0x0010, kSysNtNotImpl},
@@ -335,7 +335,7 @@ inline constexpr NtSyscallMapping kBedrockNtSyscalls[] = {
 
 inline constexpr u32 kBedrockNtSyscallCount = sizeof(kBedrockNtSyscalls) / sizeof(kBedrockNtSyscalls[0]);
 
-inline constexpr u32 kBedrockNtSyscallsCovered = 62;
+inline constexpr u32 kBedrockNtSyscallsCovered = 63;
 
 /// Every NT syscall known on the target Windows version — superset
 /// of `kBedrockNtSyscalls`. Includes version-specific additions
@@ -357,7 +357,7 @@ inline constexpr NtSyscallMapping kAllNtSyscalls[] = {
     {"NtReleaseSemaphore", 0x000a, static_cast<u32>(::duetos::core::SYS_SEM_RELEASE)},
     {"NtReplyWaitReceivePort", 0x000b, kSysNtNotImpl},
     {"NtReplyPort", 0x000c, kSysNtNotImpl},
-    {"NtSetInformationThread", 0x000d, kSysNtNotImpl},
+    {"NtSetInformationThread", 0x000d, static_cast<u32>(::duetos::core::SYS_NT_INVOKE)},
     {"NtSetEvent", 0x000e, static_cast<u32>(::duetos::core::SYS_EVENT_SET)},
     {"NtClose", 0x000f, static_cast<u32>(::duetos::core::SYS_FILE_CLOSE)},
     {"NtQueryObject", 0x0010, kSysNtNotImpl},

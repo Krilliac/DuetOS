@@ -448,7 +448,7 @@ enum : u64
     kNtYieldExecution = 0x0046,
     kNtDelayExecution = 0x0034,
     kNtQueryPerformanceCounter = 0x0031,
-    kNtGetCurrentProcessorNumber = 0x00DA,
+    kNtGetCurrentProcessorNumber = 0x00FC,
     kNtTerminateThread = 0x0053,
     kNtTerminateProcess = 0x002C,
     kNtFlushBuffersFile = 0x004B,

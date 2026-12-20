@@ -17855,3 +17855,10 @@ Rejected:
 - Free only when no worker is active, else leak the table (the triage's suggestion): a worker that outlives the budget leaks its table on every such run; the refcount frees it when the worker exits.
 - Wait without a bound for every worker: a never-scheduled worker would pin the shell (or the boot stress task) indefinitely.
 - Queue the second run behind a sleeping mutex: the shell would block for the whole of a stress-driver run with no output; refusing says why and lets the operator retry.
+### Foreign job assignment needs kCapDebug, including the caller's own child (2026-12-19, LG-win32-kernel-syscalls)
+
+`SysJobAssign` treats every process other than the caller as foreign and re-checks `kCapDebug` live, the same policy `SYS_PROCESS_TERMINATE` applies to children. So `CreateProcess(CREATE_SUSPENDED)` followed by `AssignProcessToJobObject(child)` fails for a process without `kCapDebug`. When the spawn `OutThread` copy-out faults, spawn returns -1 although the child already runs (possibly suspended) and the caller holds no handle to resume it; this matches the `OutProcess` branch and gives a sandboxed caller no new capability.
+
+Rejected:
+- Exempting the caller's own children from the recheck: the job-terminate reach it would give over a child the caller can no longer manage diverges from the process-terminate policy.
+- Killing the child when the `OutThread` copy fails: the spawn already committed; teardown there is a separate lifetime change.

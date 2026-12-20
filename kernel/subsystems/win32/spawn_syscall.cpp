@@ -284,6 +284,47 @@ struct ProcessSpawnThreadOut
     u64 thread_id;
 };
 
+// Publishes the new primary thread to the caller's foreign-thread table and
+// copies {handle, tid} to `user_out`. If the copy-out faults the claimed row
+// is released again, so a bad OutThread pointer neither leaks a slot nor
+// leaves the caller holding a handle it was never told about.
+bool PublishSpawnThreadOut(::duetos::core::Process* caller, u64 primary_tid, u64 user_out)
+{
+    using ::duetos::core::Process;
+    ProcessSpawnThreadOut out_info{0, primary_tid};
+    u64 idx = Process::kWin32ForeignThreadCap;
+    if (primary_tid != 0)
+    {
+        const ::duetos::sync::IrqFlags lock_flags = ::duetos::sync::SpinLockAcquire(caller->win32_thread_lock);
+        for (u64 i = 0; i < Process::kWin32ForeignThreadCap; ++i)
+        {
+            if (!caller->win32_foreign_threads[i].in_use)
+            {
+                idx = i;
+                caller->win32_foreign_threads[idx].in_use = true;
+                caller->win32_foreign_threads[idx].tid = primary_tid;
+                break;
+            }
+        }
+        ::duetos::sync::SpinLockRelease(caller->win32_thread_lock, lock_flags);
+    }
+    if (idx < Process::kWin32ForeignThreadCap)
+        out_info.thread_handle = Process::kWin32ForeignThreadBase + idx;
+    if (::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_out), &out_info, sizeof(out_info)))
+        return true;
+    if (idx < Process::kWin32ForeignThreadCap)
+    {
+        const ::duetos::sync::IrqFlags lock_flags = ::duetos::sync::SpinLockAcquire(caller->win32_thread_lock);
+        if (caller->win32_foreign_threads[idx].in_use && caller->win32_foreign_threads[idx].tid == primary_tid)
+        {
+            caller->win32_foreign_threads[idx].in_use = false;
+            caller->win32_foreign_threads[idx].tid = 0;
+        }
+        ::duetos::sync::SpinLockRelease(caller->win32_thread_lock, lock_flags);
+    }
+    return false;
+}
+
 bool CopyOptionalCmdline(u64 flags, u64 user_cmdline, char (&cmdline)[384], const char** out_cmdline)
 {
     cmdline[0] = '\0';
@@ -742,28 +783,8 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
     }
     else if (want_thread_out && user_out_thread != 0)
     {
-        ProcessSpawnThreadOut out_info{0, primary_tid};
-        if (primary_tid != 0)
-        {
-            u64 idx = Process::kWin32ForeignThreadCap;
-            {
-                const sync::IrqFlags lock_flags = sync::SpinLockAcquire(caller->win32_thread_lock);
-                for (u64 i = 0; i < Process::kWin32ForeignThreadCap; ++i)
-                {
-                    if (!caller->win32_foreign_threads[i].in_use)
-                    {
-                        idx = i;
-                        caller->win32_foreign_threads[idx].in_use = true;
-                        caller->win32_foreign_threads[idx].tid = primary_tid;
-                        break;
-                    }
-                }
-                sync::SpinLockRelease(caller->win32_thread_lock, lock_flags);
-            }
-            if (idx < Process::kWin32ForeignThreadCap)
-                out_info.thread_handle = Process::kWin32ForeignThreadBase + idx;
-        }
-        (void)::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_out_thread), &out_info, sizeof(out_info));
+        if (!PublishSpawnThreadOut(caller, primary_tid, user_out_thread))
+            return -1;
     }
 
     arch::SerialWrite("[win32/spawn-ex] ok pid=");

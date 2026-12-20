@@ -219,6 +219,18 @@ i64 SysJobAssign(u64 job_handle, u64 process_handle)
         return -1;
     }
 
+    // Foreign-process assignment re-checks kCapDebug live, the same gate
+    // SYS_PROCESS_TERMINATE applies: a handle opened after the cap is
+    // revoked cannot be assigned. GAP: membership acquired while the cap was
+    // held survives revocation; SysJobTerminate / SchedTerminateJob do not
+    // re-check kCapDebug for foreign members (see Roadmap).
+    if (target != caller && !core::ProcessHasCap(caller, core::kCapDebug))
+    {
+        core::RecordSandboxDenial(core::kCapDebug);
+        core::ProcessRelease(target);
+        return -1;
+    }
+
     core::JobKey key{};
     core::JobAssignResult result = core::JobAssignResult::InvalidJob;
     const core::ProcessKey caller_key = core::ProcessKeySnapshot(caller);

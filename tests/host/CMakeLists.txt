@@ -8479,3 +8479,19 @@ target_link_libraries(test_lg_shell_loadtest_lifetime PRIVATE Threads::Threads)
 if(NOT MSVC)
     target_compile_options(test_lg_shell_loadtest_lifetime PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
+# LG-win32-kernel-syscalls (S22): SysJobAssign re-checks kCapDebug live when the
+# target is another process (verbatim job_syscall.cpp body against fakes).
+add_host_test(lg_job_assign_debug_recheck)
+host_kernel_function(lg_job_assign_debug_recheck subsystems/win32/job_syscall.cpp "i64 SysJobAssign" lg_job_assign)
+# LG-win32-kernel-syscalls (S31): a failed OutThread copy-out releases the claimed
+# foreign-thread row (verbatim spawn_syscall.cpp helper against a real Process).
+add_host_test(lg_spawn_thread_out)
+host_kernel_function(lg_spawn_thread_out subsystems/win32/spawn_syscall.cpp "bool PublishSpawnThreadOut" lg_publish_spawn_thread_out)
+
+# NT translator syscall numbers must agree with the generated NT table, and the
+# ntdll NtSetInformationThread facade must reach NtDoSetInformationThread.
+add_test(
+    NAME nt_translate_table_agree
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-nt-translate-table-agree.py"
+)
