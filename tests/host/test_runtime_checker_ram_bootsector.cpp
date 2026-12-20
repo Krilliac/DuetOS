@@ -133,6 +133,7 @@ constexpr u64 kMaxBlockDevicesForHealth = 32;
 constinit u64 g_baseline_disk_hash[kMaxBlockDevicesForHealth][2] = {};
 constinit bool g_baseline_disk_valid[kMaxBlockDevicesForHealth][2] = {};
 constinit bool g_baseline_disk_attempted[kMaxBlockDevicesForHealth][2] = {};
+[[maybe_unused]] constinit u32 g_baseline_disk_gen[kMaxBlockDevicesForHealth] = {};
 alignas(16) constinit u8 g_health_scratch[4096] = {};
 
 void Report(HealthIssue issue)
@@ -278,11 +279,73 @@ void TestRealDiskStillDetected()
     BlockWriteGuardSetMode(WriteGuardMode::Off);
 }
 
+// Slot reuse: a handle is a slot. Unregister A, reattach a different disk B
+// into the same slot. B must get its own baseline and guard rule (no false
+// BootSectorModified from A's stale baseline, no missed baseline), tampering B
+// is reported exactly once, and A's old rule does not block B's other LBAs.
+void TestSlotReuseRebaselines()
+{
+    // Retire every device earlier tests left alive (their LBA 1 was tampered).
+    for (u32 h = 0; h < BlockDeviceCount(); ++h)
+    {
+        if (BlockDeviceIsAlive(h))
+            EXPECT_TRUE(BlockDeviceUnregister(h));
+    }
+
+    FakeDisk a;
+    const u32 ha = RegisterFake(a, "nvme-a");
+    EXPECT_TRUE(ha != kBlockHandleInvalid && ha < 32u);
+    std::memset(a.media.data(), 0xA0, 512);
+    std::memset(a.media.data() + 512, 0xA1, 512);
+    core::RdbsCapture();
+    EXPECT_TRUE(core::RdbsBaselineValid(ha, 0));
+    EXPECT_TRUE(core::RdbsBaselineValid(ha, 1));
+    EXPECT_TRUE(BlockDeviceUnregister(ha));
+
+    FakeDisk b;
+    b.media.assign(kSectors * 512, 0);
+    std::memset(b.media.data(), 0xB0, 512);
+    std::memset(b.media.data() + 512, 0xB1, 512);
+    BlockDesc desc{};
+    desc.name = "nvme-b";
+    desc.ops = &kFakeOps;
+    desc.cookie = &b;
+    desc.sector_size = 512;
+    desc.sector_count = kSectors;
+    const u32 hb = BlockDeviceReattach(ha, desc);
+    EXPECT_EQ(hb, ha); // the slot was reused
+
+    // First scan after the swap: no false positive against A's baseline.
+    int before = g_boot_sector_reports;
+    core::RdbsCapture();
+    EXPECT_TRUE(core::RdbsCheck());
+    EXPECT_EQ(g_boot_sector_reports, before);
+
+    // B is baselined and guarded: Deny refuses LBA 0/1, accepts other LBAs
+    // (A's stale rule, if any, must not cover them either).
+    EXPECT_TRUE(core::RdbsBaselineValid(hb, 0));
+    EXPECT_TRUE(core::RdbsBaselineValid(hb, 1));
+    BlockWriteGuardSetMode(WriteGuardMode::Deny);
+    EXPECT_TRUE(WriteLba(hb, 1, 0x11) < 0);
+    EXPECT_TRUE(WriteLba(hb, 0, 0x11) < 0);
+    EXPECT_TRUE(WriteLba(hb, 2, 0x22) == 0);
+    EXPECT_TRUE(WriteLba(hb, 5, 0x55) == 0);
+
+    // Tampering B (Advisory lets it land) is detected exactly once.
+    BlockWriteGuardSetMode(WriteGuardMode::Advisory);
+    EXPECT_TRUE(WriteLba(hb, 1, 0xEE) == 0);
+    before = g_boot_sector_reports;
+    EXPECT_FALSE(core::RdbsCheck());
+    EXPECT_EQ(g_boot_sector_reports, before + 1);
+    BlockWriteGuardSetMode(WriteGuardMode::Off);
+}
+
 } // namespace
 
 int main()
 {
     TestRamDiskIsNotBaselinedOrGuarded();
     TestRealDiskStillDetected();
+    TestSlotReuseRebaselines();
     return ::duetos_host_test::finish_main("runtime_checker_ram_bootsector");
 }
