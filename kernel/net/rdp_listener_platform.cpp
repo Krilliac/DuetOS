@@ -87,6 +87,8 @@ void InjectMouse(i32 dx, i32 dy, i32 dz, u8 buttons)
     pk.dy = dy;
     pk.dz = dz;
     pk.buttons = buttons;
+    // Same provenance as InjectKey: a network client's pointer is never local presence.
+    pk.source = input::InputSource::Remote;
     input::MouseInjectPacket(pk);
 }
 

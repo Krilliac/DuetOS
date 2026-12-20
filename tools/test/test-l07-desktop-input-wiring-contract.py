@@ -456,6 +456,7 @@ class DesktopInputWiring(unittest.TestCase):
         remote = {  # not a local keyboard: must tag Remote
             "kernel/net/drsh/drsh_desktop.cpp": "MakeRemoteKeyEvent(",
             "kernel/drivers/virtio/virtio_console.cpp": "ev.source = duetos::drivers::input::kKeySourceRemote;",
+            "kernel/net/rdp_listener_platform.cpp": "ev.source = input::kKeySourceRemote;",
         }
         carried = {  # forwards the line of the input that produced the key
             "kernel/drivers/video/osk.cpp": "OskToKeyEvent(ev)",
@@ -479,6 +480,14 @@ class DesktopInputWiring(unittest.TestCase):
                     if rel in table:
                         self.assertIn(table[rel], code, rel)
         self.assertEqual(callers, hardware | set(remote) | set(carried) | internal)
+        # The RDP listener's pointer packets carry the same Remote line as its keys.
+        rdp = (ROOT / "kernel" / "net" / "rdp_listener_platform.cpp").read_text(encoding="utf-8")
+        inject_mouse = rdp[rdp.index("\nvoid InjectMouse(") :]
+        inject_mouse = inject_mouse[: inject_mouse.index("\n}\n")]
+        self.assertLess(
+            inject_mouse.index("pk.source = input::InputSource::Remote;"),
+            inject_mouse.index("input::MouseInjectPacket(pk);"),
+        )
         # The broker's wake is the no-op sentinel, not a key.
         broker = (ROOT / "kernel" / "security" / "broker.cpp").read_text(encoding="utf-8")
         self.assertEqual(broker.count("KeyboardInjectEvent("), 1)
