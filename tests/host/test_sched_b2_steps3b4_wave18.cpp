@@ -14,7 +14,8 @@
 //      K-way merge snapshot.
 //   4. Multi-thread (`std::thread`) stress for writer-preference RwLock,
 //      optimistic SeqLock, and non-blocking try-steal across 4 per-CPU queues
-//      using `sched::b2::PeerTryBudget` (ASan/UBSan/TSan clean).
+//      using `sched::b2::PeerTryBudget` (ASan/UBSan/TSan clean), plus a
+//      deterministic handshake test of the ContendedBusy skip path.
 
 #ifndef DUETOS_HOST_TEST
 #define DUETOS_HOST_TEST 1
@@ -478,6 +479,53 @@ class HostTrySpinLock
     std::atomic<u32> now_serving_{0u};
 };
 
+// One simulated per-CPU runqueue: the ticket try-spinlock guards the deque.
+struct SimRunq
+{
+    HostTrySpinLock lock;
+    std::deque<u32> tasks;
+};
+
+// One non-blocking try-steal pass over the peers of `self` (the harness model of
+// the kernel's cross-CPU steal path, shared by 4c and 4d). A failed TryLock is
+// recorded as ContendedBusy and, per ShouldSkipPeerOnTryFailure, the peer is
+// skipped: never escalated to a blocking Lock(). Each such peer gets its bit set
+// in `contended_mask`. On the first acquired non-empty peer the back task is
+// stolen into `task_id` and true is returned.
+template <std::size_t N>
+bool TryStealFromPeers(std::array<SimRunq, N>& runqs, u32 self, b2::PeerTryBudget& budget, u32& task_id,
+                       u32& contended_mask)
+{
+    constexpr u32 kN = static_cast<u32>(N);
+    for (u32 step = 1u; step < kN && b2::PeerTryBudgetAllowsProbe(budget); ++step)
+    {
+        const u32 peer = (self + step) % kN;
+        if (!runqs[peer].lock.TryLock())
+        {
+            b2::PeerTryBudgetRecord(budget, b2::PeerTryOutcome::ContendedBusy);
+            contended_mask |= 1u << peer;
+            if (b2::ShouldSkipPeerOnTryFailure(b2::PeerTryOutcome::ContendedBusy))
+            {
+                continue;
+            }
+        }
+        b2::PeerTryBudgetRecord(budget, b2::PeerTryOutcome::Acquired);
+        bool got_task = false;
+        if (!runqs[peer].tasks.empty())
+        {
+            task_id = runqs[peer].tasks.back();
+            runqs[peer].tasks.pop_back();
+            got_task = true;
+        }
+        runqs[peer].lock.Unlock();
+        if (got_task)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void TestMultiThreadRwLockSeqLockTryStealStress()
 {
     // 4a. RwLock multi-reader / multi-writer invariant stress.
@@ -615,12 +663,6 @@ void TestMultiThreadRwLockSeqLockTryStealStress()
         constexpr u32 kNumCpus = 4u;
         constexpr u32 kTotalTasks = 4000u;
 
-        struct SimRunq
-        {
-            HostTrySpinLock lock;
-            std::deque<u32> tasks;
-        };
-
         std::array<SimRunq, kNumCpus> runqs{};
         // Load all tasks unevenly onto CPU 0 so CPUs 1..3 must try-steal.
         for (u32 id = 0; id < kTotalTasks; ++id)
@@ -689,30 +731,11 @@ void TestMultiThreadRwLockSeqLockTryStealStress()
                         if (!got_task)
                         {
                             b2::PeerTryBudget budget = b2::MakePeerTryBudget(kNumCpus);
-                            for (u32 step = 1u; step < kNumCpus && b2::PeerTryBudgetAllowsProbe(budget); ++step)
+                            u32 contended_mask = 0u;
+                            if (TryStealFromPeers(runqs, self, budget, task_id, contended_mask))
                             {
-                                const u32 peer = (self + step) % kNumCpus;
-                                if (!runqs[peer].lock.TryLock())
-                                {
-                                    b2::PeerTryBudgetRecord(budget, b2::PeerTryOutcome::ContendedBusy);
-                                    if (b2::ShouldSkipPeerOnTryFailure(b2::PeerTryOutcome::ContendedBusy))
-                                    {
-                                        continue;
-                                    }
-                                }
-                                b2::PeerTryBudgetRecord(budget, b2::PeerTryOutcome::Acquired);
-                                if (!runqs[peer].tasks.empty())
-                                {
-                                    task_id = runqs[peer].tasks.back();
-                                    runqs[peer].tasks.pop_back();
-                                    got_task = true;
-                                    stolen_count.fetch_add(1u, std::memory_order_relaxed);
-                                }
-                                runqs[peer].lock.Unlock();
-                                if (got_task)
-                                {
-                                    break;
-                                }
+                                got_task = true;
+                                stolen_count.fetch_add(1u, std::memory_order_relaxed);
                             }
                         }
 
@@ -752,6 +775,151 @@ void TestMultiThreadRwLockSeqLockTryStealStress()
     }
 }
 
+// 4d. Deterministic contended try-steal. 4c cannot prove the ContendedBusy path
+// ran (CPU 0 parks off its lock until the first steal), so here an owner thread
+// holds peer runqueue locks for windows bounded by an atomic phase handshake (no
+// sleeps) while a stealer thread runs TryStealFromPeers against them:
+//   A. peers 1 and 2 both held -> both TryLocks fail, both recorded ContendedBusy
+//      and skipped, nothing stolen, held queues untouched;
+//   B. peer 2 released, peer 1 held -> peer 1 skipped, peer 2's task stolen;
+//   C. owner enqueues onto peer 1 under its lock, then releases -> the next steal
+//      acquires peer 1 uncontended and takes the new back task.
+// Afterwards every task is accounted for exactly once and both locks are free.
+void TestContendedTryStealSkipsHeldPeer()
+{
+    constexpr u32 kNumCpus = 3u;
+    constexpr u32 kStealer = 0u;
+    constexpr u32 kTaskEnqueuedWhileHeld = 103u;
+
+    std::array<SimRunq, kNumCpus> runqs{};
+    runqs[1].tasks = {100u, 101u, 102u};
+    runqs[2].tasks = {200u};
+
+    struct Attempt
+    {
+        bool got = false;
+        u32 task_id = 0xFFFFFFFFu;
+        u32 contended_mask = 0u;
+        b2::PeerTryBudget budget = b2::MakePeerTryBudget(kNumCpus);
+    };
+    std::array<Attempt, 3> attempts{};
+    std::size_t peer1_len_after_a = 0u;
+    std::size_t peer1_len_after_b = 0u;
+
+    // 1: owner holds peers 1+2; 2: attempt A done; 3: peer 2 released;
+    // 4: attempt B done; 5: peer 1 enqueued + released.
+    std::atomic<u32> phase{0u};
+    const auto wait_phase = [&phase](u32 want)
+    {
+        while (phase.load(std::memory_order_acquire) < want)
+        {
+            std::this_thread::yield();
+        }
+    };
+
+    std::thread owner(
+        [&]()
+        {
+            runqs[1].lock.Lock();
+            runqs[2].lock.Lock();
+            phase.store(1u, std::memory_order_release);
+
+            wait_phase(2u);
+            peer1_len_after_a = runqs[1].tasks.size(); // still under our lock
+            runqs[2].lock.Unlock();
+            phase.store(3u, std::memory_order_release);
+
+            wait_phase(4u);
+            peer1_len_after_b = runqs[1].tasks.size();
+            runqs[1].tasks.push_back(kTaskEnqueuedWhileHeld);
+            runqs[1].lock.Unlock();
+            phase.store(5u, std::memory_order_release);
+        });
+
+    std::thread stealer(
+        [&]()
+        {
+            for (u32 i = 0u; i < 3u; ++i)
+            {
+                wait_phase(2u * i + 1u);
+                Attempt& a = attempts[i];
+                a.got = TryStealFromPeers(runqs, kStealer, a.budget, a.task_id, a.contended_mask);
+                phase.store(2u * i + 2u, std::memory_order_release);
+            }
+        });
+
+    owner.join();
+    stealer.join();
+
+    // A: both peers held -> two ContendedBusy skips, no acquisition, no steal.
+    EXPECT_FALSE(attempts[0].got);
+    EXPECT_EQ(attempts[0].task_id, 0xFFFFFFFFu);
+    EXPECT_EQ(attempts[0].contended_mask, 0b110u);
+    EXPECT_EQ(attempts[0].budget.probes_used, 2u);
+    EXPECT_EQ(attempts[0].budget.contended_skips, 2u);
+    EXPECT_EQ(attempts[0].budget.acquired_count, 0u);
+    EXPECT_EQ(attempts[0].budget.deadlock_skips, 0u);
+    EXPECT_EQ(peer1_len_after_a, 3u);
+
+    // B: peer 1 still held -> skipped; peer 2 free -> its task stolen.
+    EXPECT_TRUE(attempts[1].got);
+    EXPECT_EQ(attempts[1].task_id, 200u);
+    EXPECT_EQ(attempts[1].contended_mask, 0b010u);
+    EXPECT_EQ(attempts[1].budget.probes_used, 2u);
+    EXPECT_EQ(attempts[1].budget.contended_skips, 1u);
+    EXPECT_EQ(attempts[1].budget.acquired_count, 1u);
+    EXPECT_EQ(peer1_len_after_b, 3u);
+
+    // C: after release, peer 1 is acquired on the first probe; the back task is
+    // the one the owner enqueued while holding the lock.
+    EXPECT_TRUE(attempts[2].got);
+    EXPECT_EQ(attempts[2].task_id, kTaskEnqueuedWhileHeld);
+    EXPECT_EQ(attempts[2].contended_mask, 0u);
+    EXPECT_EQ(attempts[2].budget.probes_used, 1u);
+    EXPECT_EQ(attempts[2].budget.contended_skips, 0u);
+    EXPECT_EQ(attempts[2].budget.acquired_count, 1u);
+
+    // No task lost or duplicated: stolen + still queued == all five, once each.
+    std::array<u32, 5> expected_ids = {100u, 101u, 102u, kTaskEnqueuedWhileHeld, 200u};
+    std::array<u32, 5> seen_count{};
+    const auto count_id = [&](u32 id)
+    {
+        for (std::size_t k = 0; k < expected_ids.size(); ++k)
+        {
+            if (expected_ids[k] == id)
+            {
+                ++seen_count[k];
+                return;
+            }
+        }
+        EXPECT_TRUE(false); // unknown task id surfaced
+    };
+    for (const Attempt& a : attempts)
+    {
+        if (a.got)
+        {
+            count_id(a.task_id);
+        }
+    }
+    for (u32 c = 0; c < kNumCpus; ++c)
+    {
+        for (u32 id : runqs[c].tasks)
+        {
+            count_id(id);
+        }
+    }
+    for (u32 n : seen_count)
+    {
+        EXPECT_EQ(n, 1u);
+    }
+    EXPECT_EQ(runqs[1].tasks.size(), 3u);
+    EXPECT_TRUE(runqs[2].tasks.empty());
+    for (u32 c = 0; c < kNumCpus; ++c)
+    {
+        EXPECT_TRUE(runqs[c].lock.IsUnlocked());
+    }
+}
+
 } // namespace
 
 int main()
@@ -760,5 +928,6 @@ int main()
     TestPerCpu2DeepCtxswLockStackLifo();
     TestPerCpuEventTraceMultiCpuAppendAndSnapshotSort();
     TestMultiThreadRwLockSeqLockTryStealStress();
+    TestContendedTryStealSkipsHeldPeer();
     return duetos_host_test::finish_main("test_sched_b2_steps3b4_wave18");
 }
