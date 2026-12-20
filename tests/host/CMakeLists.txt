@@ -8529,3 +8529,16 @@ host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "u16 TranslateFKe
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "char Ps2KeyboardReadChar" lg_ps2_read_char)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "char Ps2KeyboardTryReadChar" lg_ps2_try_read_char)
 host_kernel_function(lg_ps2_modifiers drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" lg_ps2_read_event)
+
+# LG-input-keyboard (triage-E B3): feeder edits of the shell's live line are
+# serialised by g_input_lock, so a backspace racing a backspace or a line drop
+# cannot take g_len below zero. Verbatim shell.cpp feeders on real threads.
+add_host_test(lg_shell_input_lock)
+target_compile_definitions(test_lg_shell_input_lock PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_lg_shell_input_lock PRIVATE Threads::Threads)
+if(NOT MSVC)
+    target_compile_options(test_lg_shell_input_lock PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+host_kernel_function(lg_shell_input_lock shell/shell.cpp "void ShellFeedChar" lg_sil_feed_char)
+host_kernel_function(lg_shell_input_lock shell/shell.cpp "void ShellBackspace" lg_sil_backspace)
+host_kernel_function(lg_shell_input_lock shell/shell.cpp "void ShellInterruptLine" lg_sil_interrupt_line)

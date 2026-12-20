@@ -309,6 +309,11 @@ enum class ShellHoldPoint : u32
     SwitchRingSwapped,
     SwitchEditsRead,
     SwitchMarkRetaken,
+    // Inside a feeder edit (ShellFeedChar / ShellBackspace), after the edit
+    // has read the line length and before it changes the line
+    // (tests/host/test_lg_shell_input_lock.cpp).
+    FeedLenRead,
+    BackspaceLenRead,
 };
 #ifndef DUETOS_HOST_TEST
 #define DUETOS_SHELL_HOLD_POINT(point) ((void)0)
