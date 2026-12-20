@@ -352,7 +352,9 @@ resolved over the device table by `pci::PciDmaAlias`).
 - A detach that fails keeps the claim (ids reserved, re-attach `Busy`) under
   the same handle, so a retried detach finds it and releases it once both
   domains are gone (a domain already destroyed counts as gone).
-- A fault on an alias id is reported under the owning function's driver tag.
+- A fault on an alias id is reported under the owning function's driver tag,
+  and `IommuLastFaultFor(<own id>)` also finds a fault on the claimed alias
+  id (the AHCI DMA fault probe looks faults up by the HBA's own id).
 - Log lines: `[iommu] alias bdf=<alias> for bdf=<own> driver=<tag> id=<n>`
   and `[iommu] domain REFUSED (requester id shared with another function)`.
 - Proof: `tests/host/test_pci_dma_alias.cpp` (resolver),
