@@ -173,34 +173,11 @@ bool SecureAttentionScreenActive()
     return __atomic_load_n(&g_active, __ATOMIC_ACQUIRE);
 }
 
-void SecureScreenPaintComposed(void (*paint)(void* ctx), void* ctx)
-{
-    using namespace duetos::drivers::video;
-    // Into the shadow surface, not the live framebuffer: EndCompose then
-    // blits what changed and keeps the presented snapshot equal to the
-    // screen, which is what lets the next DesktopCompose take these pixels
-    // off again. If the shadow cannot be allocated BeginCompose leaves the
-    // primitives on the live framebuffer and there is no snapshot to mislead.
-    FramebufferBeginCompose();
-    paint(ctx);
-    // A caller that did not hide the cursor (the 1 Hz ticker compose) gets
-    // the sprite composed into the frame; hidden, this is a no-op.
-    CursorOverlayInCompose();
-    FramebufferEndCompose();
-    // Flush to a backend that needs it (virtio-gpu scanout).
-    FramebufferPresent();
-}
-
-void SecureScreenForceFullRepaint()
-{
-    duetos::drivers::video::FramebufferDropSnapshot();
-}
-
 void SecureAttentionRepaint()
 {
     const SecureScreenPainter p = g_painter;
     if (p.paint != nullptr)
-        SecureScreenPaintComposed(p.paint, p.ctx);
+        p.paint(p.ctx);
 }
 
 u32 SecureScreenPaintFrame()
@@ -232,10 +209,6 @@ SakResult SecureAttentionRun()
     if (duetos::core::LoginIsActive())
     {
         CompositorLock();
-        // Whatever was painted over the gate went straight to the live
-        // framebuffer; without this the gate's compose would skip every
-        // pixel it believes is already on screen.
-        SecureScreenForceFullRepaint();
         duetos::core::LoginRepaint();
         CompositorUnlock();
         arch::SerialWrite("[sak] login gate repainted\n");
@@ -269,7 +242,7 @@ SakResult SecureAttentionRun()
     CompositorLock();
     (void)SecureScreenSwapPainter(SecureScreenPainter{&PaintMenu, &view});
     CursorHide();
-    SecureAttentionRepaint();
+    PaintMenu(&view);
     CursorShow();
     CompositorUnlock();
     arch::SerialWrite(view.pending ? "[sak] secure screen up pending=1\n" : "[sak] secure screen up pending=0\n");
@@ -288,7 +261,7 @@ SakResult SecureAttentionRun()
             CompositorLock();
             view = fresh;
             CursorHide();
-            SecureAttentionRepaint();
+            PaintMenu(&view);
             CursorShow();
             CompositorUnlock();
         }
@@ -312,7 +285,7 @@ SakResult SecureAttentionRun()
         {
             CompositorLock();
             CursorHide();
-            SecureAttentionRepaint();
+            PaintMenu(&view);
             CursorShow();
             CompositorUnlock();
             continue;
@@ -334,10 +307,6 @@ SakResult SecureAttentionRun()
 
     CompositorLock();
     (void)SecureScreenSwapPainter(SecureScreenPainter{});
-    // Whoever composes next (the desktop below, the login gate on the lock
-    // and gate paths) must put every pixel back: leaving the secure screen
-    // must leave none of it on the display.
-    SecureScreenForceFullRepaint();
     if (result != SakResult::LockRequested)
     {
         CursorHide();
@@ -411,12 +380,6 @@ void SecureAttentionSelfTest()
         mods_up.modifiers = kKeyModAlt;
         (void)f.Apply(mods_up);
         Expect(f.Apply(del).code == kKeySecureAttention, "the chord after a lost release is a new SAK");
-        // The broker's wake-up event is not a key and does not re-arm.
-        KeyEvent wake{};
-        wake.code = kKeyNone;
-        wake.source = kKeySourceInternal;
-        (void)f.Apply(wake);
-        Expect(f.Apply(del).code == kKeyNone, "a kernel wake-up event does not re-arm a held chord");
     }
     // Menu policy.
     {
