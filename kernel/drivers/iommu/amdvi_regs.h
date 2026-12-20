@@ -791,4 +791,52 @@ struct AmdViIvmdRange
     return r;
 }
 
+/// One IVHD block, reduced to what identifies the IOMMU it describes.
+struct AmdViIvhdUnitKey
+{
+    u64 base; // IOMMU register-file base (IVHD IOMMU Base Address)
+    u8 type;  // IVHD block type: 10h, 11h or 40h
+};
+
+/// Firmware describes one IOMMU with an IVHD of each type it supports (10h,
+/// 11h, 40h; QEMU's amd-iommu emits 10h and 11h for its one unit). Each block
+/// carries the same register-file base, so registering every block as a unit
+/// programs one register file twice: the second CmdBase/EventBase write wins,
+/// and the first unit's command tail and event head then index buffers the
+/// hardware no longer uses. Linux likewise initialises only the highest
+/// supported IVHD type (amd_iommu_init.c get_highest_supported_ivhd_type).
+///
+/// Writes into `selected` the index (into `keys`) of the highest-type block
+/// for each distinct register base, in order of first appearance; returns the
+/// count (at most `max_selected`; further distinct bases are dropped). Pure.
+inline u32 AmdViSelectIvhdUnits(const AmdViIvhdUnitKey* keys, u32 count, u32* selected, u32 max_selected)
+{
+    u32 n = 0u;
+    if (keys == nullptr || selected == nullptr)
+    {
+        return 0u;
+    }
+    for (u32 i = 0u; i < count; ++i)
+    {
+        bool same_unit = false;
+        for (u32 j = 0u; j < n; ++j)
+        {
+            if (keys[selected[j]].base == keys[i].base)
+            {
+                if (keys[i].type > keys[selected[j]].type)
+                {
+                    selected[j] = i;
+                }
+                same_unit = true;
+                break;
+            }
+        }
+        if (!same_unit && n < max_selected)
+        {
+            selected[n++] = i;
+        }
+    }
+    return n;
+}
+
 } // namespace duetos::drivers::iommu::amdvi

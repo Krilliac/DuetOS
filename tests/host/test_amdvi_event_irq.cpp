@@ -13,6 +13,8 @@
 //      the public raw drain with logging off (self-test, host callers) is not.
 //   4. AmdViDisableOnMmio clears Control.EventIntEn.
 //   5. AmdViArmEventIrq arms nothing when no unit is eligible.
+//   6. IVHD blocks of several types for one IOMMU become one unit (the
+//      highest type), so one register file never has two drainers.
 //
 // Linked production kernel TU (with DUETOS_HOST_TEST=1):
 //   - kernel/drivers/iommu/amdvi.cpp
@@ -187,6 +189,32 @@ void TestArmWithNoEligibleUnitIsSilent()
     EXPECT_EQ(AmdViArmEventIrq(), 0u);
 }
 
+// One IOMMU described by IVHD 10h and 11h (QEMU's amd-iommu): one unit, the
+// 11h block. Pre-fix every block became a unit, so one register file (one
+// EventHead) had two drainers and two programmed event logs.
+void TestDuplicateIvhdBlocksAreOneUnit()
+{
+    const AmdViIvhdUnitKey qemu[] = {{0xFEB80000ULL, 0x10u}, {0xFEB80000ULL, 0x11u}};
+    u32 sel[8] = {};
+    EXPECT_EQ(AmdViSelectIvhdUnits(qemu, 2u, sel, 8u), 1u);
+    EXPECT_EQ(sel[0], 1u);
+
+    // Two IOMMUs, each with 10h/11h/40h blocks in mixed order: one unit per
+    // base, highest type, order of first appearance.
+    const AmdViIvhdUnitKey two[] = {
+        {0xFD000000ULL, 0x10u}, {0xFE000000ULL, 0x40u}, {0xFD000000ULL, 0x40u},
+        {0xFE000000ULL, 0x10u}, {0xFD000000ULL, 0x11u}, {0xFE000000ULL, 0x11u},
+    };
+    EXPECT_EQ(AmdViSelectIvhdUnits(two, 6u, sel, 8u), 2u);
+    EXPECT_EQ(sel[0], 2u);
+    EXPECT_EQ(sel[1], 1u);
+
+    // Distinct bases beyond the output bound are dropped, never overrun.
+    const AmdViIvhdUnitKey many[] = {{0x1000ULL, 0x10u}, {0x2000ULL, 0x10u}, {0x3000ULL, 0x10u}};
+    EXPECT_EQ(AmdViSelectIvhdUnits(many, 3u, sel, 2u), 2u);
+    EXPECT_EQ(AmdViSelectIvhdUnits(nullptr, 3u, sel, 2u), 0u);
+}
+
 } // namespace
 
 int main()
@@ -196,5 +224,6 @@ int main()
     TestNonFaultDeferredOnlyFromIrq();
     TestDisableClearsEventIntEn();
     TestArmWithNoEligibleUnitIsSilent();
+    TestDuplicateIvhdBlocksAreOneUnit();
     return ::duetos_host_test::finish_main("amdvi_event_irq");
 }

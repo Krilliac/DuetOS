@@ -623,11 +623,36 @@ void AmdViInit()
     if (!IvrsPresent())
         return;
 
+    // One unit per IOMMU register file: of the IVHD blocks (10h/11h/40h)
+    // that share a base, only the highest type is registered.
+    u32 ivhd_index[kMaxAmdViIommus] = {};
+    amdvi::AmdViIvhdUnitKey keys[kMaxAmdViIommus] = {};
+    u32 key_count = 0u;
     const u32 n = IvrsIvhdCount();
-    for (u32 i = 0; i < n && g_iommu_count < kMaxAmdViIommus; ++i)
+    for (u32 i = 0; i < n && key_count < kMaxAmdViIommus; ++i)
     {
         const auto* ivhd = IvrsIvhd(i);
         if (ivhd == nullptr || ivhd->iommu_base_address == 0ULL)
+            continue;
+        keys[key_count] = amdvi::AmdViIvhdUnitKey{ivhd->iommu_base_address, ivhd->block_type};
+        ivhd_index[key_count] = i;
+        ++key_count;
+    }
+    u32 selected[kMaxAmdViIommus] = {};
+    const u32 units = amdvi::AmdViSelectIvhdUnits(keys, key_count, selected, kMaxAmdViIommus);
+    if (units < key_count)
+    {
+        arch::SerialWrite("[amdvi] ivhd blocks=");
+        SerialWriteDec(key_count);
+        arch::SerialWrite(" units=");
+        SerialWriteDec(units);
+        arch::SerialWrite(" (lower-type blocks for the same IOMMU ignored)\n");
+    }
+    for (u32 sel = 0; sel < units && g_iommu_count < kMaxAmdViIommus; ++sel)
+    {
+        const u32 i = ivhd_index[selected[sel]];
+        const auto* ivhd = IvrsIvhd(i);
+        if (ivhd == nullptr)
             continue;
 
         void* mmio = mm::MapMmio(ivhd->iommu_base_address, amdvi::kMmioWindowBytes);
