@@ -172,7 +172,7 @@ VirtioDetachResult VirtioPciDetachDevice(pci::DeviceAddress addr)
                         static_cast<u64>(addr.function));
         return VirtioDetachResult::Detached;
     }
-    return VirtioDetachResult::NotMine;
+    return scsi == VirtioDetachResult::Busy ? VirtioDetachResult::Busy : VirtioDetachResult::NotMine;
 }
 
 void VirtioSelfTest()

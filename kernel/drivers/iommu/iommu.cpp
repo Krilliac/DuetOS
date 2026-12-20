@@ -2811,7 +2811,7 @@ bool DomainGone(const ::duetos::core::Result<void>& r)
                     {
                         // The id is free for the allocator again: stop
                         // answering to it as a live handle.
-                        c.handle = domain;
+                        c.handle = 0u;
                         c.retry_handle = domain;
                     }
                     c.detach_busy = false;
