@@ -246,8 +246,15 @@ UP_BG=0
 UP_TITLE=0
 expect_secure_screen()
 {
-    sleep 2
-    pixels "$1"
+    # Up to five looks, 1 s apart: a screendump can land in the middle of a
+    # repaint that writes the live framebuffer directly (background filled,
+    # title bar not yet drawn). A composed frame never shows that.
+    local try
+    for try in 1 2 3 4 5; do
+        sleep 1
+        pixels "$1-try${try}"
+        (( PX_BG * 2 > PX_TOTAL && PX_TITLE >= 1000 )) && break
+    done
     (( PX_BG * 2 > PX_TOTAL )) || fail "$1: the secure screen is not on the display (background ${PX_BG} of ${PX_TOTAL} px)"
     (( PX_TITLE >= 1000 )) || fail "$1: the secure screen's title bar is not on the display (${PX_TITLE} px)"
     UP_BG="${PX_BG}"
