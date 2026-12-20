@@ -334,4 +334,11 @@ void BrowserPurgeHttpState(duetos::u64 session_generation);
 /// (BOOKMARK/<8 hex>.TXT). Caller holds the compositor lock.
 void BrowserResetForLogout();
 
+/// Boot self-test of the logout scrub: a navigation worker whose epoch was
+/// captured before BrowserResetForLogout publishes nothing afterwards (status,
+/// history, tab runtime, favicon), and the image cache, its arena and the
+/// queued image misses are empty after the reset. Emits
+/// `[browser-logout-selftest] PASS|FAIL`. Boot context, before any worker.
+void BrowserLogoutSelfTest();
+
 } // namespace duetos::apps::browser

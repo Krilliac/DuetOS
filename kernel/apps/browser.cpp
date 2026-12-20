@@ -298,6 +298,21 @@ struct ImageCache
 
 constinit ImageCache g_images = {};
 
+// Logout fence for navigation workers. BrowserResetForLogout increments
+// g_reset_epoch; StartFetch copies it into g_fetch_epoch before the worker
+// starts, and the worker keeps its own copy for the whole navigation. Every
+// worker write into g_state / the tab table / history / downloads happens
+// under CompositorLock after FetchEpochCurrentLocked(epoch), so a response
+// that lands after a logout (or a session replacement) is dropped instead of
+// being written into the next user's browser. Both are CompositorLock-protected.
+constinit u32 g_reset_epoch = 0;
+constinit u32 g_fetch_epoch = 0;
+// Caller holds CompositorLock.
+bool FetchEpochCurrentLocked(u32 epoch)
+{
+    return epoch == g_reset_epoch;
+}
+
 // SameSite initiator StartFetchFromPage hands to StartFetch (D-S8). Set and
 // consumed within one CompositorLock-held call; nullptr otherwise.
 constinit const char* g_nav_initiator_pending = nullptr;
@@ -638,7 +653,7 @@ bool RestoreTabRuntime(u32 tab_id)
 
 bool MaybeReflowForDockChange();
 u32 ContentViewHeight();
-void FetchAndStoreActiveTabFavicon(const char* page_url, const char* html, u32 html_len);
+void FetchAndStoreActiveTabFavicon(u32 epoch, const char* page_url);
 bool BrowserRemoteLlmTransport(const RemoteLlmRequest& req, char* respBuf, u32 respCap, u32* respLen, u32* httpStatus,
                                void* ctx);
 
@@ -2684,16 +2699,6 @@ void ReleaseFetchInFlight()
     duetos::drivers::video::CompositorUnlock();
 }
 
-// Fetch worker: has the user clicked the stop X since this navigation began?
-// The flag is written under CompositorLock (ClickReload), so read it there.
-bool NavStopRequested()
-{
-    duetos::drivers::video::CompositorLock();
-    const bool stop = g_state.stop_requested;
-    duetos::drivers::video::CompositorUnlock();
-    return stop;
-}
-
 void FetchWorker(void* arg_v)
 {
     const char* url = static_cast<const char*>(arg_v);
@@ -3806,7 +3811,62 @@ void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w,
     SaveActiveTabRuntime(tab_id);
 }
 
-void DoFetch(const char* url)
+// Fetch worker: publish a status line (plus an optional detail suffix) for a
+// navigation that produced no page, and save the tab runtime. Takes
+// CompositorLock and drops the write when a logout / session replacement has
+// moved the reset epoch since this navigation began, so a late worker never
+// writes the previous user's host or URL into the next session. Returns false
+// when the navigation was dropped.
+bool FetchPublishStatus(u32 epoch, u32 tab_id, const char* msg, const char* detail)
+{
+    duetos::drivers::video::CompositorLock();
+    const bool current = FetchEpochCurrentLocked(epoch);
+    if (current)
+    {
+        StatusSet(msg);
+        if (detail != nullptr)
+            StrAppend(g_state.status, kStatusCap, detail);
+        SaveActiveTabRuntime(tab_id);
+    }
+    duetos::drivers::video::CompositorUnlock();
+    return current;
+}
+
+// Fetch worker: final publish of a landed page (status line, history entry,
+// tab runtime) under CompositorLock with the logout epoch re-checked, so a
+// BrowserResetForLogout that ran during the favicon fetch drops the result
+// instead of seeding the next session. Returns false when it was dropped.
+bool FetchPublishLanded(u32 epoch, u32 tab_id, const char* effective_url, const char* status_buf,
+                        bool is_history_replay)
+{
+    // Lock indicator: a leading "[S] " marks an HTTPS page whose
+    // chain verified (using the final landed URL after any redirect).
+    const auto final_p = ParseUrl(effective_url);
+    duetos::drivers::video::CompositorLock();
+    const bool current = FetchEpochCurrentLocked(epoch);
+    if (current)
+    {
+        if (final_p.ok && final_p.scheme_https)
+        {
+            StatusSet("[S] ");
+            StrAppend(g_state.status, kStatusCap, status_buf);
+        }
+        else
+        {
+            StatusSet(status_buf);
+        }
+
+        // Add to history if this was a fresh navigation (not a
+        // back/forward/reload replay — those reuse the slot in-place).
+        if (!is_history_replay)
+            HistoryPush(effective_url);
+        SaveActiveTabRuntime(tab_id);
+    }
+    duetos::drivers::video::CompositorUnlock();
+    return current;
+}
+
+void DoFetch(const char* url_arg)
 {
     // First browser use: latch the signed privileged-origin policy (DP-22)
     // before any page can be matched against it. Reads FAT32, so it runs here
@@ -3814,11 +3874,23 @@ void DoFetch(const char* url)
     // while the --allow-claude-system-access boot flag is absent.
     (void)duetos::web::priv::PrivOriginPolicyLoadOnce();
 
-    // Snapshot the navigation's SameSite initiator (StartFetch wrote it
-    // before this worker started; nothing rewrites it while we own
-    // fetch_in_flight).
+    // Snapshot the navigation's SameSite initiator and URL (StartFetch wrote
+    // them before this worker started; nothing rewrites them while we own
+    // fetch_in_flight, but BrowserResetForLogout scrubs them, so the worker
+    // keeps private copies). Taken under CompositorLock together with the
+    // reset epoch: if a logout already happened, the navigation is dropped
+    // before it touches any page state.
     char initiator[kUrlCap];
+    char url[kUrlCap];
+    duetos::drivers::video::CompositorLock();
+    const u32 epoch = g_fetch_epoch;
+    if (!FetchEpochCurrentLocked(epoch))
+    {
+        duetos::drivers::video::CompositorUnlock();
+        return;
+    }
     StrCopyCap(initiator, kUrlCap, g_state.fetch_initiator);
+    StrCopyCap(url, kUrlCap, url_arg);
     const bool is_history_replay = g_state.history_replay;
     g_state.history_replay = false;
     g_state.body_len = 0;
@@ -3856,24 +3928,23 @@ void DoFetch(const char* url)
         tr->page_leaf_spki = priv::SpkiPin{};
         tr->link_count = 0;
     }
+    duetos::drivers::video::CompositorUnlock();
 
     const auto p = ParseUrl(url);
     if (!p.ok)
     {
-        StatusSet("bad URL");
-        SaveActiveTabRuntime(active_tab_id);
+        (void)FetchPublishStatus(epoch, active_tab_id, "bad URL", nullptr);
         return;
     }
 
-    StatusSet(p.scheme_https ? "connecting (TLS) " : "connecting ");
-    StrAppend(g_state.status, kStatusCap, p.host);
+    if (!FetchPublishStatus(epoch, active_tab_id, p.scheme_https ? "connecting (TLS) " : "connecting ", p.host))
+        return;
 
     u8* raw = static_cast<u8*>(mm::KMalloc(kHttpResponseCap));
     if (raw == nullptr)
     {
         KLOG_ERROR_V("apps/browser", "KMalloc failed for HTTP response buffer (cap)", kHttpResponseCap);
-        StatusSet("OOM (heap exhausted)");
-        SaveActiveTabRuntime(active_tab_id);
+        (void)FetchPublishStatus(epoch, active_tab_id, "OOM (heap exhausted)", nullptr);
         return;
     }
 
@@ -3894,44 +3965,57 @@ void DoFetch(const char* url)
 
     if (st != FetchStatus::Ok)
     {
+        const char* fail_msg = "no response / HTTP error";
+        const char* fail_detail = nullptr;
         switch (st)
         {
         case FetchStatus::BadUrl:
-            StatusSet("bad URL");
+            fail_msg = "bad URL";
             break;
         case FetchStatus::DnsFailed:
-            StatusSet("DNS resolve failed: ");
-            StrAppend(g_state.status, kStatusCap, p.host);
+            fail_msg = "DNS resolve failed: ";
+            fail_detail = p.host;
             break;
         case FetchStatus::ConnectFailed:
-            StatusSet("TCP connect failed");
+            fail_msg = "TCP connect failed";
             break;
         case FetchStatus::CertUntrusted:
-            StatusSet("certificate not trusted (TLS verify failed)");
+            fail_msg = "certificate not trusted (TLS verify failed)";
             break;
         case FetchStatus::TlsHandshakeFailed:
             // The test-only trust store rejects real-internet leaves;
             // surface that as the most likely cause.
-            StatusSet("TLS failed / certificate not trusted");
+            fail_msg = "TLS failed / certificate not trusted";
             break;
         case FetchStatus::Oom:
-            StatusSet("OOM (heap exhausted)");
+            fail_msg = "OOM (heap exhausted)";
             break;
         case FetchStatus::HttpError:
         default:
-            StatusSet("no response / HTTP error");
             break;
         }
         mm::KFree(raw);
-        SaveActiveTabRuntime(active_tab_id);
+        (void)FetchPublishStatus(epoch, active_tab_id, fail_msg, fail_detail);
         return;
     }
 
-    if (NavStopRequested())
+    // Everything the worker writes from here to the end of the navigation is
+    // written under CompositorLock after re-checking the logout epoch (and the
+    // user's stop click): a BrowserResetForLogout that ran while the network
+    // I/O above was in flight leaves the response unpublished.
+    duetos::drivers::video::CompositorLock();
+    if (!FetchEpochCurrentLocked(epoch))
+    {
+        duetos::drivers::video::CompositorUnlock();
+        mm::KFree(raw);
+        return;
+    }
+    if (g_state.stop_requested)
     {
         StatusSet("Stopped");
-        mm::KFree(raw);
         SaveActiveTabRuntime(active_tab_id);
+        duetos::drivers::video::CompositorUnlock();
+        mm::KFree(raw);
         return;
     }
 
@@ -3976,13 +4060,17 @@ void DoFetch(const char* url)
         const u32 dl_index = (dlv != nullptr) ? NextDownloadIndex(dlv) : 0;
         char filename[68]; // room for long filenames (stem 52 + '.' + ext 12 + NUL)
         DeriveDownloadFilename(effective_url, content_type, content_disp, dl_index, filename, sizeof(filename));
+        // Still under the CompositorLock + epoch check taken above: the
+        // download is saved (and recorded against g_state.url) only while the
+        // navigation belongs to the live session.
         SaveDownloadAs(raw, got, filename);
-        mm::KFree(raw);
         // Record the navigation; do NOT RenderPage (status already set
         // by SaveDownloadAs to "Downloaded: <name>").
         if (!is_history_replay)
             HistoryPush(effective_url);
         SaveActiveTabRuntime(active_tab_id);
+        duetos::drivers::video::CompositorUnlock();
+        mm::KFree(raw);
         return;
     }
 
@@ -3997,9 +4085,8 @@ void DoFetch(const char* url)
     // (JS step budget, fixed arenas) -- the same work the click path already
     // does under this lock. No network I/O happens inside: the page's images
     // are queued for the browser-img worker (ImagePrewarm::Queue).
-    duetos::drivers::video::CompositorLock();
-    const bool stopped = g_state.stop_requested;
-    if (!stopped)
+    // (The lock and epoch / stop checks were taken once above and are still
+    // held, so there is no unlocked gap between the checks and this publish.)
     {
         u32 keep = got;
         if (keep >= kBodyCap)
@@ -4018,54 +4105,41 @@ void DoFetch(const char* url)
     duetos::drivers::video::CompositorUnlock();
 
     mm::KFree(raw);
-    if (stopped)
-    {
-        StatusSet("Stopped");
-        SaveActiveTabRuntime(active_tab_id);
-        return;
-    }
 
     // Fetch and decode live 16x16 favicon (<link rel="icon"> or fallback
     // /favicon.ico) on the fetch worker thread (never under CompositorLock).
-    FetchAndStoreActiveTabFavicon(effective_url, g_state.body, g_state.body_len);
+    FetchAndStoreActiveTabFavicon(epoch, effective_url);
 
     char status_buf[kStatusCap];
     FormatHttpStatus(status_buf, sizeof(status_buf), code, truncated);
-    // Lock indicator: a leading "[S] " marks an HTTPS page whose
-    // chain verified (using the final landed URL after any redirect).
-    const auto final_p = ParseUrl(effective_url);
-    if (final_p.ok && final_p.scheme_https)
-    {
-        StatusSet("[S] ");
-        StrAppend(g_state.status, kStatusCap, status_buf);
-    }
-    else
-    {
-        StatusSet(status_buf);
-    }
-
-    // Add to history if this was a fresh navigation (not a
-    // back/forward/reload replay — those reuse the slot in-place).
-    if (!is_history_replay)
-        HistoryPush(effective_url);
-    SaveActiveTabRuntime(active_tab_id);
+    FetchPublishLanded(epoch, active_tab_id, effective_url, status_buf, is_history_replay);
 }
 
-void FetchAndStoreActiveTabFavicon(const char* page_url, const char* html, u32 html_len)
+// Fetch worker. Network I/O runs with no lock held; every write to the tab
+// table is made under CompositorLock after re-checking the logout epoch, and
+// the page body the icon link is read from is copied under the same lock (a
+// concurrent BrowserResetForLogout scrubs g_state.body).
+void FetchAndStoreActiveTabFavicon(u32 epoch, const char* page_url)
 {
-    if (g_tabs.count == 0u || g_tabs.active >= g_tabs.count)
-        return;
-    const u32 target_idx = g_tabs.active;
-    g_tabs.ClearTabFavicon(target_idx);
     if (page_url == nullptr || page_url[0] == '\0')
         return;
 
     char icon_url[kUrlCap] = {};
+    u32 target_idx = 0u;
+    duetos::drivers::video::CompositorLock();
+    if (!FetchEpochCurrentLocked(epoch) || g_tabs.count == 0u || g_tabs.active >= g_tabs.count)
+    {
+        duetos::drivers::video::CompositorUnlock();
+        return;
+    }
+    target_idx = g_tabs.active;
+    g_tabs.ClearTabFavicon(target_idx);
     char rel_href[kUrlCap] = {};
-    if (html != nullptr && html_len > 0u && FaviconExtractLinkHref(html, html_len, rel_href, sizeof(rel_href)))
+    if (g_state.body_len > 0u && FaviconExtractLinkHref(g_state.body, g_state.body_len, rel_href, sizeof(rel_href)))
     {
         ResolveUrl(page_url, rel_href, icon_url, sizeof(icon_url));
     }
+    duetos::drivers::video::CompositorUnlock();
     if (icon_url[0] == '\0' && !FaviconDefaultUrl(page_url, icon_url, sizeof(icon_url)))
         return;
 
@@ -4081,9 +4155,12 @@ void FetchAndStoreActiveTabFavicon(const char* page_url, const char* html, u32 h
     if (st == FetchStatus::Ok && code >= 200u && code < 300u && got >= 4u)
     {
         TabFavicon decoded{};
-        if (FaviconDecodeTo16x16(raw, got, &decoded) && decoded.valid && target_idx < g_tabs.count)
+        if (FaviconDecodeTo16x16(raw, got, &decoded) && decoded.valid)
         {
-            g_tabs.SetTabFavicon(target_idx, decoded);
+            duetos::drivers::video::CompositorLock();
+            if (FetchEpochCurrentLocked(epoch) && target_idx < g_tabs.count)
+                g_tabs.SetTabFavicon(target_idx, decoded);
+            duetos::drivers::video::CompositorUnlock();
         }
     }
     mm::KFree(raw);
@@ -5984,6 +6061,7 @@ void StartFetch(const char* url)
     // cancels the previous page's image loads (they publish nothing now).
     ImageFetchCancelLocked();
     g_state.stop_requested = false;
+    g_fetch_epoch = g_reset_epoch;
     g_state.fetch_in_flight = true;
     if (!sched::SchedCreate(FetchWorker, g_state.fetch_url, "browser-fetch").created)
     {
@@ -9180,6 +9258,13 @@ void BrowserResetForLogout()
     // lock before committing).
     if (g_state.fetch_in_flight)
         g_state.stop_requested = true;
+    // Fence every navigation worker that began before this point: its later
+    // status / history / favicon / download writes re-check the epoch under
+    // CompositorLock and are dropped (FetchEpochCurrentLocked).
+    ++g_reset_epoch;
+    // Drop queued image misses and invalidate any image batch still running,
+    // so a job cut for the previous user's page cannot publish after this.
+    ImageFetchCancelLocked();
     // All tabs down to one start-page tab. Every per-tab runtime is wiped
     // (URL, status and history strings, link table), not only released.
     for (u32 i = 0; i < kMaxTabs; ++i)
@@ -9231,9 +9316,120 @@ void BrowserResetForLogout()
     g_state.scroll_row = 0;
     g_state.scroll_y = 0;
     g_state.mode = Mode::View;
+    // Image cache: the decoded pixels of the previous user's pages live in the
+    // image arena, so scrub the used extent and re-initialise it exactly as
+    // RenderPage does, then empty every entry and the queued miss URLs.
     for (u32 i = 0; i < kImageCacheCap; ++i)
-        ScrubBytes(g_images.entries[i].url, sizeof(g_images.entries[i].url));
+    {
+        ScrubBytes(&g_images.entries[i], sizeof(g_images.entries[i]));
+        g_images.entries[i].used = false;
+        ScrubBytes(g_img_queue.urls[i], sizeof(g_img_queue.urls[i]));
+    }
+    g_images.count = 0;
+    g_img_queue.count = 0;
+    {
+        const u32 used = (g_images.arena.used <= kImageArenaBytes) ? g_images.arena.used : kImageArenaBytes;
+        ScrubBytes(g_image_arena_buf, used);
+        g_images.arena = duetos::web::PngArena(g_image_arena_buf, kImageArenaBytes);
+    }
     ScrubBytes(g_images.page_url, sizeof(g_images.page_url));
+}
+
+void BrowserLogoutSelfTest()
+{
+    using arch::SerialWrite;
+    u32 fail = 0;
+    constexpr const char kVictimUrl[] = "http://victim.example/secret";
+
+    // Leg A: a navigation that began before a logout must publish nothing
+    // after it. The worker's epoch is captured at fetch start; the logout
+    // lands "between the unlock and the history push" (here: before the
+    // worker's final publish, favicon store and failure-status publish).
+    duetos::drivers::video::CompositorLock();
+    const u32 worker_epoch = g_reset_epoch;
+    StrCopyCap(g_state.url, kUrlCap, kVictimUrl);
+    g_state.url_len = StrLen(g_state.url);
+    HistoryPush(kVictimUrl);
+    const u32 tab_id = ActiveTabHandleId();
+    SaveActiveTabRuntime(tab_id);
+    BrowserResetForLogout();
+    duetos::drivers::video::CompositorUnlock();
+
+    if (FetchPublishLanded(worker_epoch, tab_id, kVictimUrl, "HTTP 200", false))
+        fail |= 1u;
+    if (FetchPublishStatus(worker_epoch, tab_id, "DNS resolve failed: ", "victim.example"))
+        fail |= 2u;
+    FetchAndStoreActiveTabFavicon(worker_epoch, kVictimUrl);
+
+    duetos::drivers::video::CompositorLock();
+    if (g_state.history_count != 0 || g_state.history[0][0] != '\0')
+        fail |= 4u;
+    if (g_state.status[0] != '\0' || g_state.url[0] != '\0')
+        fail |= 8u;
+    const TabRuntime* tr = FindTabRuntime(tab_id);
+    if (tr != nullptr && (tr->url[0] != '\0' || tr->status[0] != '\0' || tr->history_count != 0 ||
+                          tr->history[0][0] != '\0' || tr->page_url[0] != '\0'))
+        fail |= 16u;
+    if (g_tabs.count == 0u || g_tabs.tabs[0].favicon.valid)
+        fail |= 32u;
+    // A worker that begins after the logout is current and does publish.
+    const u32 fresh_epoch = g_reset_epoch;
+    duetos::drivers::video::CompositorUnlock();
+    if (!FetchPublishStatus(fresh_epoch, tab_id, "ok", nullptr))
+        fail |= 64u;
+    duetos::drivers::video::CompositorLock();
+    StatusSet("");
+    SaveActiveTabRuntime(tab_id);
+
+    // Leg B: the image cache. Plant a decoded image in the arena, a cache
+    // entry and a queued miss, log out, and require nothing of it to remain.
+    g_images.arena = duetos::web::PngArena(g_image_arena_buf, kImageArenaBytes);
+    u8* px = g_images.arena.Alloc(64u);
+    if (px == nullptr)
+    {
+        fail |= 128u;
+    }
+    else
+    {
+        for (u32 i = 0; i < 64u; ++i)
+            px[i] = 0xABu;
+        StrCopyCap(g_images.entries[0].url, kUrlCap, "http://victim.example/a.png");
+        g_images.entries[0].img.rgba = px;
+        g_images.entries[0].img.w = 4u;
+        g_images.entries[0].img.h = 4u;
+        g_images.entries[0].used = true;
+        g_images.count = 1u;
+        StrCopyCap(g_images.page_url, sizeof(g_images.page_url), kVictimUrl);
+        ImageQueueMiss("http://victim.example/b.png");
+        const u32 gen_before = g_img_gen;
+        if (g_img_queue.count != 1u)
+            fail |= 256u;
+        BrowserResetForLogout();
+        if (g_images.count != 0u || g_img_queue.count != 0u || g_img_gen == gen_before)
+            fail |= 512u;
+        for (u32 i = 0; i < kImageCacheCap; ++i)
+        {
+            if (g_images.entries[i].used || g_images.entries[i].url[0] != '\0' ||
+                g_images.entries[i].img.rgba != nullptr || g_img_queue.urls[i][0] != '\0')
+                fail |= 1024u;
+        }
+        if (g_images.arena.used != 0u || g_images.page_url[0] != '\0')
+            fail |= 2048u;
+        for (u32 i = 0; i < 64u; ++i)
+        {
+            if (px[i] != 0u)
+                fail |= 4096u;
+        }
+    }
+    duetos::drivers::video::CompositorUnlock();
+
+    if (fail == 0)
+    {
+        SerialWrite("[browser-logout-selftest] PASS (fetch epoch fence + image cache scrub)\n");
+        return;
+    }
+    SerialWrite("[browser-logout-selftest] FAIL\n");
+    KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0xB10C0000u | fail);
 }
 
 namespace

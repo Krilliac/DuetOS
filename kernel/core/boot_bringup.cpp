@@ -4557,6 +4557,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     duetos::apps::browser::BrowserInit(browser_handle);
     duetos::drivers::video::WindowSetVisible(browser_handle, false);
     DUETOS_BOOT_SELFTEST(duetos::apps::browser::BrowserSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::apps::browser::BrowserLogoutSelfTest());
     // DockSurface (browser shell redesign, Phase 1) — snap-dock state
     // machine + geometry for the Assistant/Library surfaces. Pure logic.
     DUETOS_BOOT_SELFTEST(duetos::apps::browser::DockSurfaceSelfTest());
