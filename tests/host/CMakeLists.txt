@@ -8647,3 +8647,8 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/net/doh.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_resolver.cpp"
 )
+# Source contract: every lookup reaches the resolver front end, and the mDNS listener stays opt-in.
+add_test(
+    NAME resolver_wiring_contract
+    COMMAND bash "${CMAKE_SOURCE_DIR}/../../tools/test/check-resolver-wiring.sh" "${CMAKE_SOURCE_DIR}/../.."
+)
