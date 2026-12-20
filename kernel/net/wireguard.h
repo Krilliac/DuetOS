@@ -148,6 +148,18 @@ bool AddAllowedIp6(u32 iface_id, u32 peer_idx, const Ipv6Address& prefix, u8 pre
 i32 LookupAllowedIp4(u32 iface_id, Ipv4Address addr);
 i32 LookupAllowedIp6(u32 iface_id, const Ipv6Address& addr);
 
+/// One IPv4 AllowedIPs prefix.
+struct WgAllowedIp4
+{
+    Ipv4Address prefix;
+    u8 prefix_len;
+};
+
+/// Copy the IPv4 AllowedIPs prefixes of every live peer on `iface_id` into `out[0..cap)`.
+/// Returns the total number of prefixes, which may exceed `cap` (the caller then knows its copy is
+/// truncated); 0 when the interface is not live.
+u32 CopyAllowedIp4(u32 iface_id, WgAllowedIp4* out, u32 cap);
+
 /// Cryptokey-routing ingress check: returns true iff `addr`'s LPM owner on
 /// `iface_id` is `peer_idx`.
 bool PeerAllowsIp4(u32 iface_id, u32 peer_idx, Ipv4Address addr);
@@ -255,8 +267,9 @@ void ServiceTimers(u64 now_ticks, const WgDatagramSink& sink);
 /// Returns true iff the packet was modified.
 bool ClampTcpSynMssIpv4(u8* pkt, u64 len, u16 max_mss);
 
-/// Pure: IPv4 traffic that must never enter a tunnel (limited broadcast, 224.0.0.0/24,
-/// src 0.0.0.0). False for anything that is not a well-formed IPv4 packet.
+/// Pure: IPv4 traffic that must never enter a tunnel, decided by destination only: limited
+/// broadcast (255.255.255.255) and link-local multicast (224.0.0.0/24). A source of 0.0.0.0 is
+/// not an exemption. False for anything that is not a well-formed IPv4 packet.
 bool IsTunnelExemptIpv4(const u8* pkt, u64 len);
 
 /// Pure: IPv4 UDP datagram (first fragment) whose source port is `port` (our own encapsulation).

@@ -793,6 +793,36 @@ i32 LookupAllowedIp4(u32 iface_id, Ipv4Address addr)
     return res;
 }
 
+u32 CopyAllowedIp4(u32 iface_id, WgAllowedIp4* out, u32 cap)
+{
+    if (iface_id >= kWgMaxInterfaces || (out == nullptr && cap != 0))
+        return 0;
+    u32 total = 0;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_wg_lock);
+    if (g_ifaces[iface_id].active)
+    {
+        for (u32 p = 0; p < kWgMaxPeersPerInterface; ++p)
+        {
+            if (!g_ifaces[iface_id].peers[p].active)
+                continue;
+            for (u32 a = 0; a < kWgMaxAllowedIpsPerPeer; ++a)
+            {
+                const AllowedIp& rule = g_ifaces[iface_id].peers[p].allowed_ips[a];
+                if (!rule.active || rule.is_ipv6)
+                    continue;
+                if (total < cap)
+                {
+                    out[total].prefix = rule.addr4;
+                    out[total].prefix_len = rule.prefix_len;
+                }
+                ++total;
+            }
+        }
+    }
+    sync::SpinLockRelease(g_wg_lock, flags);
+    return total;
+}
+
 i32 LookupAllowedIp6(u32 iface_id, const Ipv6Address& addr)
 {
     if (iface_id >= kWgMaxInterfaces)
@@ -1876,6 +1906,8 @@ WgStatus InputDatagram(u32 iface_id, const u8* pkt, u64 pkt_len, Ipv4Address src
     case kWgMsgTransport:
     {
         u8 inner[kWgMaxPayloadBytes];
+        // Decrypted peer traffic: never leave it on this task's stack after the call.
+        const crypto::ScopeWipe wipe_inner(inner, sizeof(inner));
         u64 inner_len = 0;
         u32 peer_idx = 0;
         const WgStatus st =
@@ -2090,13 +2122,15 @@ bool IsTunnelExemptIpv4(const u8* pkt, u64 len)
     {
         return false;
     }
-    const bool src_zero = pkt[12] == 0 && pkt[13] == 0 && pkt[14] == 0 && pkt[15] == 0;
     const bool dst_limited_bcast = pkt[16] == 255 && pkt[17] == 255 && pkt[18] == 255 && pkt[19] == 255;
     // Link-local multicast only (224.0.0.0/24): wider scopes could leak off-link.
     const bool dst_multicast = pkt[16] == 224 && pkt[17] == 0 && pkt[18] == 0;
-    // DHCP is exempt only while the client has no address or broadcasts; a bare
-    // port match would let any local sender bypass the tunnel to an arbitrary host.
-    return src_zero || dst_limited_bcast || dst_multicast;
+    // Destination-only. A source of 0.0.0.0 is NOT an exemption by itself: a datagram socket uses
+    // the interface address as its source, so while the carrier has no address every packet would
+    // carry 0.0.0.0 and leave outside the tunnel. An unconfigured DHCP client broadcasts, which the
+    // limited-broadcast case already covers; a bare port match would likewise let any local sender
+    // bypass the tunnel to an arbitrary host.
+    return dst_limited_bcast || dst_multicast;
 }
 
 bool IsUdpFromPort(const u8* pkt, u64 len, u16 port)

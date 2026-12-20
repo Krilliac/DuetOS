@@ -37,6 +37,7 @@ struct Stats
     u64 egress_queued;  ///< stack packets claimed by the egress hook and queued
     u64 egress_dropped; ///< claimed but the egress ring was full or the transport stopped
     u64 egress_failed;  ///< dequeued but SendInner did not send (no session yet, too large, ...)
+    u64 egress_blocked; ///< dropped by the hold while the transport was stopped (never sent in cleartext)
 };
 
 /// Bind `wg_iface_id`'s listen port on L2 interface `l2_iface_index` and start
@@ -44,7 +45,9 @@ struct Stats
 /// (0) or taken, or another interface is already active.
 bool WgUdpStart(u32 l2_iface_index, u32 wg_iface_id);
 
-/// Unbind the port and stop servicing; the worker idles until the next Start.
+/// Unbind the port and stop servicing; the worker idles until the next Start. The served
+/// interface's IPv4 AllowedIPs stay blocked (see WgUdpHoldActive) until WgUdpClearHold or the next
+/// successful Start. Queued packets and the worker's scratch slots are wiped.
 void WgUdpStop();
 
 /// Stop only when `wg_iface_id` is the interface the transport currently serves. True when it was
@@ -53,6 +56,15 @@ bool WgUdpStopIface(u32 wg_iface_id);
 
 bool WgUdpActive();
 
+/// True while the transport is stopped and still blocks the destinations the last served
+/// interface owned (its IPv4 AllowedIPs). Stopping never lets those flows fall back to cleartext
+/// on the carrier: the stack egress hook stays installed, owns them and drops them.
+bool WgUdpHoldActive();
+
+/// Operator decision to let the held destinations use the carrier again. Removes the egress hook
+/// when no transport is active. True when a hold was in force. No effect on an active transport.
+bool WgUdpClearHold();
+
 void WgUdpSetInnerHandler(InnerRxFn fn);
 
 /// Encapsulate one plaintext IP packet through the active interface.
@@ -60,5 +72,10 @@ void WgUdpSetInnerHandler(InnerRxFn fn);
 bool WgUdpSendInner(const u8* ip_packet, u64 len);
 
 Stats WgUdpStatsRead();
+
+#if defined(DUETOS_HOST_TEST)
+/// Host tests only: run one pass of the wg-worker loop body on the calling thread.
+void WgUdpHostTestWorkerPass();
+#endif
 
 } // namespace duetos::net::wg_udp

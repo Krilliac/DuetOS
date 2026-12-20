@@ -848,11 +848,22 @@ bool MdnsResponder::HandleQueryFrom(const u8* query_pkt, usize query_len, u16 sr
     usize off = kMdnsHeaderBytes;
     if (legacy_unicast)
     {
-        const usize qbytes = qoff - kMdnsHeaderBytes;
-        if (qbytes > reply_cap - kMdnsHeaderBytes)
-            return false;
-        CopyBytes(reply_buf + kMdnsHeaderBytes, query_pkt + kMdnsHeaderBytes, qbytes);
-        off = kMdnsHeaderBytes + qbytes;
+        // Re-encode each question from its decoded form instead of copying the
+        // query bytes: a compression pointer in the query may point outside
+        // the question section, and the QU bit (QCLASS top bit) has no meaning
+        // in a response, so the echoed class is the plain 15-bit class.
+        for (u16 qi = 0; qi < qdcount; ++qi)
+        {
+            usize w = 0;
+            if (!MdnsEncodeName(questions[qi].name, reply_buf + off, reply_cap - off, &w))
+                return false;
+            off += w;
+            if (reply_cap - off < 4u)
+                return false;
+            StoreBe16(reply_buf + off, questions[qi].qtype);
+            StoreBe16(reply_buf + off + 2u, questions[qi].qclass);
+            off += 4u;
+        }
     }
     u16 ancount = 0;
     u16 arcount = 0;
@@ -860,8 +871,15 @@ bool MdnsResponder::HandleQueryFrom(const u8* query_pkt, usize query_len, u16 sr
 
     auto emit_rec = [&](u16& counter) -> bool
     {
-        if (legacy_unicast && rec.ttl > 10u)
-            rec.ttl = 10u;
+        if (legacy_unicast)
+        {
+            // RFC 6762 6.7: no cache-flush bit and a TTL of at most 10 seconds
+            // in a legacy unicast reply; a conventional resolver would read the
+            // top class bit as an unknown class.
+            rec.cache_flush = false;
+            if (rec.ttl > 10u)
+                rec.ttl = 10u;
+        }
         usize w = 0;
         if (!EncodeRecord(rec, reply_buf + off, reply_cap - off, &w))
             return false;

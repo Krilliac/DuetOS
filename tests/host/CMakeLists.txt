@@ -8572,3 +8572,64 @@ set_property(
     TARGET test_net_stack_hooks
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
 )
+
+# The real WireGuard UDP transport (wireguard_udp.cpp) and the `wg` shell command inside the real stack,
+# against a scripted peer (wg_host_rig.h): bind ownership, start/stop, every egress claim site (UDP, ICMP
+# request and reply, TCP), inject, generation release, fail-closed hold, admin gate and redaction (lane L13a).
+function(duetos_add_wg_rig_test name)
+    add_host_test(${name})
+    target_compile_definitions(test_${name} PRIVATE DUETOS_HOST_TEST=1 DUETOS_NET_STUBS_EXTERNAL_SCHED=1)
+    target_compile_options(
+        test_${name}
+        PRIVATE
+            -Wno-conversion
+            -Wno-sign-conversion
+            -Wno-unused-variable
+            -Wno-unused-parameter
+    )
+    target_include_directories(
+        test_${name}
+        BEFORE
+        PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+    )
+    target_include_directories(
+        test_${name}
+        PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include"
+    )
+    target_sources(
+        test_${name}
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/wireguard.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/wireguard_udp.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/blake2s.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+            "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp"
+            "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
+    )
+    add_dependencies(test_${name} duetos_net_parsers_host_rust)
+    target_link_libraries(
+        test_${name}
+        PRIVATE
+            Threads::Threads
+            "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+    )
+    set_property(
+        TARGET test_${name}
+        APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+    )
+    set_tests_properties(${name} PROPERTIES TIMEOUT 120)
+endfunction()
+duetos_add_wg_rig_test(net_wg_udp_transport)
+duetos_add_wg_rig_test(shell_wg)
+target_sources(test_shell_wg PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_wireguard.cpp")

@@ -625,7 +625,11 @@ void TestTunnelExempt()
     EXPECT_TRUE(IsTunnelExemptIpv4(p, n));
     n = BuildIpv4(p, {{10, 0, 0, 1}}, {{239, 255, 255, 250}}, 17, 8);
     EXPECT_FALSE(IsTunnelExemptIpv4(p, n)); // wider multicast scopes stay in the tunnel
+    // Source 0.0.0.0 is not an exemption by itself: a socket on a carrier without an address would
+    // otherwise send every packet outside the tunnel. Only with a broadcast destination.
     n = BuildIpv4(p, {{0, 0, 0, 0}}, {{10, 0, 0, 2}}, 17, 8);
+    EXPECT_FALSE(IsTunnelExemptIpv4(p, n));
+    n = BuildIpv4(p, {{0, 0, 0, 0}}, {{255, 255, 255, 255}}, 17, 8);
     EXPECT_TRUE(IsTunnelExemptIpv4(p, n));
     n = BuildIpv4(p, {{10, 0, 0, 1}}, {{10, 0, 0, 2}}, 17, 8);
     p[20] = 0;

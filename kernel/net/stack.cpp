@@ -1933,6 +1933,13 @@ static bool Ipv4HandleIncomingImpl(u32 iface_index, const void* frame, u64 len, 
             Ipv4StatIncrement(&Ipv4Stats::rx_bad_checksum);
             break;
         }
+        // A packet decapsulated from a tunnel never reaches the DHCP client: a tunnel peer is not the
+        // on-link DHCP server, and an answer from it could rebind the carrier address or replace the
+        // recorded server MAC with the synthetic inject address.
+        if (injected && (src_port == 67 || dst_port == 68))
+        {
+            break;
+        }
         NetUdpDispatchTo(iface_index, src_ip_hdr, dst_ip_hdr, src_port, dst_port, udp + 8, udp_len - 8);
         // Honor stack.h's DHCP contract: if THIS frame was a DHCP ACK whose
         // random XID just passed validation and bound the interface IP inside
@@ -1951,7 +1958,7 @@ static bool Ipv4HandleIncomingImpl(u32 iface_index, const void* frame, u64 len, 
                 eth_src_mac.octets[i] = eth[6 + i];
             const sync::IrqFlags dhcp_flags = sync::SpinLockAcquire(g_dhcp_lock);
             DhcpState& ds = g_dhcp[iface_index];
-            if (ds.arp_seed_pending && ds.stage == DhcpState::Stage::Acked && ds.acked_xid == frame_xid)
+            if (!injected && ds.arp_seed_pending && ds.stage == DhcpState::Stage::Acked && ds.acked_xid == frame_xid)
             {
                 ds.arp_seed_pending = false;
                 ds.server_mac = eth_src_mac;
