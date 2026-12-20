@@ -156,6 +156,12 @@ enum KeyCode : u16
     // the chord never reaches a consumer as kKeyDelete, and an injected event
     // carrying this code is neutralised. Press edge only, never a release.
     kKeySecureAttention = 0x1F0,
+
+    // Keypad '.' / Del as an injected key (HID usage 0x63). Not a key any
+    // consumer sees: the SakFilter turns it into the Delete of a Secure
+    // Attention chord (Ctrl+Alt held, local device) or into kKeyNone, the
+    // same rule the PS/2 decoder applies to its keypad Del scan code.
+    kKeyKeypadDelete = 0x1F1,
 };
 
 struct KeyEvent
@@ -210,7 +216,8 @@ Ps2Stats Ps2KeyboardStats();
 /// by the xHCI HID keyboard path, which produces KeyEvents
 /// directly (no scancodes). Thread-safe with respect to the PS/2
 /// IRQ: both paths append to a ring that Ps2KeyboardReadEvent
-/// drains first (before falling back to scancode decode).
+/// serves in turn with the PS/2 scan-code ring (one injected event,
+/// then one scan-code byte, while both hold data).
 ///
 /// Currently single-producer-per-caller; the HID polling task is
 /// the only external producer in v0. Overflow drops the oldest

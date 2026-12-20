@@ -300,7 +300,12 @@ HID, virtio-input and the drsh desktop channel inject). Its last step is
 `SakFilter` (`kernel/drivers/input/secure_attention_key.h`): a Delete
 press with Ctrl and Alt held, from a local device, leaves as
 `kKeySecureAttention` and never as a Delete key; the key's repeats and
-its release are swallowed. The keypad Del key forms the chord too. Only
+its release are swallowed. The keypad Del key forms the chord too, and
+is no key otherwise. On a USB or Bluetooth keyboard the Delete key is HID
+usage `0x4C` (mapped to `kKeyDelete`) and the keypad Del is usage `0x63`
+(injected as `kKeyKeypadDelete`, which the filter turns into the chord's
+Delete or into `kKeyNone`); both report kinds (boot and NKRO) use the one
+usage table in `kernel/drivers/input/hid_keyboard.cpp`. Only
 a `kKeySourceLocal` event can form it: a remote-tagged event
 (`kKeySourceRemote`: drsh, virtio-console) stays a Delete key, and so
 does a key typed on the on-screen keyboard (`kKeySourceOnScreen`). The
@@ -396,11 +401,15 @@ Limits:
   on the keyboard reader (not the SAK menu) still leaves the prompt
   reading keys under the visible gate until the prompt ends.
 - "No injector can swallow the key" holds in full for the PS/2 keyboard
-  only. USB, Bluetooth and virtio-input keys reach the reader through the
-  32-entry inject ring that remote injectors also use, and it drops its
-  oldest entry when full. A drsh desktop client that floods key events
-  can push such a keyboard's Ctrl+Alt+Del press out before it is read.
-  The press is lost, not forged; pressing the chord again raises the key.
+  only. `Ps2KeyboardReadEvent` serves the PS/2 scan-code ring in turn with
+  the inject ring (after an injected event, a waiting scan-code byte goes
+  first), so a flood of injected keys delays a PS/2 Ctrl+Alt+Del by at
+  most one injected event per scan-code byte and cannot hold it off. USB,
+  Bluetooth and virtio-input keys reach the reader through the 32-entry
+  inject ring that remote injectors also use, and it drops its oldest
+  entry when full. A drsh desktop client that floods key events can push
+  such a keyboard's Ctrl+Alt+Del press out before it is read. The press
+  is lost, not forged; pressing the chord again raises the key.
 - GAP: the security-guard modal (`kernel/security/guard.cpp`,
   `PromptUser`) still paints straight to the live framebuffer and does not
   drop the compositor's snapshot when it ends, so parts of it can stay on
@@ -433,7 +442,11 @@ Host tests: `tests/host/test_lg_secure_attention.cpp` (filter and screen
 key policy), `test_lg_ps2_modifiers.cpp` (reservation in the real
 `Ps2KeyboardReadEvent`), `test_lg_osk_sak.cpp` (the real on-screen
 keyboard into its kernel sink, then the filter),
-`test_lg_broker_sak_prompt.cpp` (the real broker prompts). Contract:
+`test_lg_broker_sak_prompt.cpp` (the real broker prompts),
+`test_lg_hid_sak.cpp` (USB boot and NKRO reports and the Bluetooth entry
+through the real HID decoder, then the filter),
+`test_lg_ps2_inject_fairness.cpp` (a full, refilled inject ring cannot
+hold off a PS/2 chord; the real rings and reader). Contract:
 `tools/test/test-sak-osk-provenance-contract.py`. Live: `tools/test/sak-smoke.sh [BUILD_DIR]` boots QEMU twice
 (desktop, TTY) and types Ctrl+Alt+Del on the emulated PS/2 keyboard. It
 also takes a QEMU screendump at each step and counts pixels: the secure

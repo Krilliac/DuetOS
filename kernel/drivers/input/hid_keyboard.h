@@ -48,6 +48,9 @@ inline constexpr u32 kHidKbMaxEventsPerDiff = 16;
 /// to a `KeyEvent.code`. Printable keys honour the active PS/2
 /// layout; specials map to `KeyCode`. `shift` selects the
 /// upper/lower keymap. Returns `kKeyNone` for unmapped usages.
+/// Delete Forward (0x4C) is `kKeyDelete`; Keypad . / Del (0x63) is
+/// `kKeyKeypadDelete`, which only the Secure Attention filter resolves
+/// (secure_attention_key.h).
 u16 HidKeyboardTranslateUsage(u8 usage, bool shift);
 
 /// Translate the HID modifier byte (report[0]) to a `KeyModifier`

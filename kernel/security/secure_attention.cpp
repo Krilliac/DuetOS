@@ -370,6 +370,25 @@ void SecureAttentionSelfTest()
         Expect(out.code == kKeyNone && !out.is_release, "chord delete release is swallowed");
         Expect(f.Apply(del).code == kKeySecureAttention, "a second chord is a second SAK");
     }
+    // A USB or Bluetooth keypad Del (kKeyKeypadDelete) forms the chord like
+    // the PS/2 one, and is no key at all otherwise.
+    {
+        SakFilter f{};
+        KeyEvent kp{};
+        kp.code = kKeyKeypadDelete;
+        kp.source = kKeySourceLocal;
+        Expect(f.Apply(kp).code == kKeyNone, "a plain keypad del is not a key");
+        kp.modifiers = static_cast<u8>(kKeyModCtrl | kKeyModAlt);
+        Expect(f.Apply(kp).code == kKeySecureAttention, "local ctrl+alt+keypad del is the SAK");
+        KeyEvent rel = kp;
+        rel.is_release = true;
+        rel.modifiers = 0;
+        const KeyEvent out = f.Apply(rel);
+        Expect(out.code == kKeyNone && !out.is_release && !f.SwallowsDeleteRelease(),
+               "keypad del release ends the chord and is swallowed");
+        kp.source = kKeySourceRemote;
+        Expect(f.Apply(kp).code == kKeyNone && !f.chord_delete_down, "a remote keypad del cannot raise the SAK");
+    }
     // Remote injectors cannot raise it, and nobody can inject the code itself.
     {
         SakFilter f{};

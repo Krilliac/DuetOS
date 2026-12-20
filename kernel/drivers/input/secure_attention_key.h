@@ -15,6 +15,11 @@
  *     or Bluetooth HID, virtio-input), becomes one `kKeySecureAttention`
  *     press. No consumer ever sees that chord as a Delete key, so no window,
  *     hotkey or user-mode process can intercept, swallow or fake it;
+ *   - the keypad Del key forms the chord too, and is no key otherwise: the
+ *     PS/2 decoder maps its scan code to Delete only for the chord, and an
+ *     injected `kKeyKeypadDelete` (HID usage 0x63, USB or Bluetooth) is
+ *     resolved here by the same rule. A USB or Bluetooth grey Delete (HID
+ *     usage 0x4C) arrives as `kKeyDelete` (drivers/input/hid_keyboard.cpp);
  *   - the chord's auto-repeat presses and its Delete release are swallowed
  *     (returned as modifier-only `kKeyNone` events);
  *   - only a kKeySourceLocal event can raise the SAK. A remote-tagged event
@@ -33,13 +38,16 @@
  *     filter is the only mint.
  *
  * LIMIT: "no injector can swallow the key" holds in full for the PS/2
- * keyboard, whose scan codes reach the reader through their own buffer. USB,
- * Bluetooth and virtio-input keys share the 32-entry inject ring with remote
- * injectors (KeyboardInjectEvent, ps2kbd.cpp), and that ring drops its oldest
- * entry when full. A drsh desktop client that floods key events faster than
- * the reader drains them can push such a keyboard's Ctrl+Alt+Del press out
- * before it is read. The press is lost, not forged: pressing the chord again
- * raises the key.
+ * keyboard. Its scan codes reach the reader through their own buffer, and
+ * `Ps2KeyboardReadEvent` serves that buffer in turn with the inject ring: a
+ * waiting scan-code byte is read after at most one injected event, so a flood
+ * of injected keys delays a PS/2 Ctrl+Alt+Del by a few events and cannot hold
+ * it off. USB, Bluetooth and virtio-input keys share the 32-entry inject ring
+ * with remote injectors (KeyboardInjectEvent, ps2kbd.cpp), and that ring
+ * drops its oldest entry when full. A drsh desktop client that floods key
+ * events faster than the reader drains them can push such a keyboard's
+ * Ctrl+Alt+Del press out before it is read. The press is lost, not forged:
+ * pressing the chord again raises the key.
  *
  * What the SAK does is decided by the consumer (security/secure_attention.h).
  *
@@ -77,6 +85,20 @@ struct SakFilter
         }
         const bool local = ev.source == kKeySourceLocal;
         const bool ctrl_alt = (ev.modifiers & kKeyModCtrl) != 0 && (ev.modifiers & kKeyModAlt) != 0;
+        if (ev.code == kKeyKeypadDelete)
+        {
+            // An injected keypad Del (HID usage 0x63). Same rule as the PS/2
+            // decoder's keypad Del scan code: with Ctrl+Alt held on a local
+            // device it is the chord's Delete, and its release ends that
+            // chord; otherwise it is not a key at all.
+            if (!local || !(ev.is_release ? SwallowsDeleteRelease() : ctrl_alt))
+            {
+                ev.code = kKeyNone;
+                ev.is_release = false;
+                return ev;
+            }
+            ev.code = kKeyDelete;
+        }
         if (ev.code != kKeyDelete)
         {
             // Any other local event that shows Ctrl or Alt up ends the chord.

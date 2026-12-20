@@ -203,6 +203,51 @@ void TestOnScreenKeyboardCannotRaiseIt()
     EXPECT_EQ(f.Apply(Key(kKeyDelete, kCtrlAlt)).code, u16{kKeyNone}); // the local key repeating
 }
 
+// An injected keypad Del (kKeyKeypadDelete: HID usage 0x63 on a USB or
+// Bluetooth keyboard) follows the PS/2 keypad Del rule: the chord's Delete
+// with Ctrl+Alt held on a local device, no key at all otherwise.
+void TestInjectedKeypadDelete()
+{
+    SakFilter f{};
+    KeyEvent out = f.Apply(Key(kKeyKeypadDelete, 0));
+    EXPECT_EQ(out.code, u16{kKeyNone}); // not a key on its own
+    out = f.Apply(Key(kKeyKeypadDelete, 0, true));
+    EXPECT_EQ(out.code, u16{kKeyNone});
+    EXPECT_FALSE(out.is_release);
+    out = f.Apply(Key(kKeyKeypadDelete, kKeyModCtrl)); // Ctrl only
+    EXPECT_EQ(out.code, u16{kKeyNone});
+    EXPECT_FALSE(f.chord_delete_down);
+
+    out = f.Apply(Key(kKeyKeypadDelete, kCtrlAlt));
+    EXPECT_EQ(out.code, u16{kKeySecureAttention});
+    EXPECT_EQ(out.modifiers, kCtrlAlt);
+    out = f.Apply(Key(kKeyKeypadDelete, kCtrlAlt)); // a repeat of the held key
+    EXPECT_EQ(out.code, u16{kKeyNone});
+    out = f.Apply(Key(kKeyKeypadDelete, 0, true)); // its release, mods already up
+    EXPECT_EQ(out.code, u16{kKeyNone});
+    EXPECT_FALSE(out.is_release);
+    EXPECT_FALSE(f.SwallowsDeleteRelease());
+    out = f.Apply(Key(kKeyKeypadDelete, kCtrlAlt));
+    EXPECT_EQ(out.code, u16{kKeySecureAttention}); // a second chord
+
+    // Remote and on-screen sources cannot form it, and it never reaches a
+    // consumer as a key from them either.
+    for (u8 source : {kKeySourceRemote, kKeySourceOnScreen, kKeySourceInternal})
+    {
+        SakFilter g{};
+        out = g.Apply(Key(kKeyKeypadDelete, kCtrlAlt, false, source));
+        EXPECT_EQ(out.code, u16{kKeyNone});
+        EXPECT_FALSE(g.chord_delete_down);
+        EXPECT_EQ(out.source, source);
+    }
+    // A non-local keypad release does not end a local chord's swallow window.
+    SakFilter h{};
+    EXPECT_EQ(h.Apply(Key(kKeyDelete, kCtrlAlt)).code, u16{kKeySecureAttention});
+    out = h.Apply(Key(kKeyKeypadDelete, 0, true, kKeySourceRemote));
+    EXPECT_EQ(out.code, u16{kKeyNone});
+    EXPECT_TRUE(h.SwallowsDeleteRelease());
+}
+
 void TestMenuPolicy()
 {
     const u8 L = kKeySourceLocal;
@@ -251,6 +296,7 @@ int main()
     TestLostReleaseDoesNotEatLaterDeletes();
     TestLostReleaseDoesNotEatALaterChord();
     TestOnScreenKeyboardCannotRaiseIt();
+    TestInjectedKeypadDelete();
     TestMenuPolicy();
     TestLoginGateTakesOverTheMenu();
     return ::duetos_host_test::finish_main("lg_secure_attention");

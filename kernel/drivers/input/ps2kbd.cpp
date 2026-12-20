@@ -125,8 +125,8 @@ constinit util::SatU64 g_bytes_buffered = 0;
 constinit util::SatU64 g_bytes_dropped = 0;
 
 // External key-event injection ring. KeyboardInjectEvent pushes
-// pre-cooked events here; Ps2KeyboardReadEvent drains this ring
-// before falling back to the scancode path. Kept small — the HID
+// pre-cooked events here; Ps2KeyboardReadEvent serves this ring in
+// turn with the scancode ring (g_inject_served_last). Kept small — the HID
 // polling task emits at most 6 events per report cycle + modifier
 // edges (call it ~12), and the reader consumes promptly.
 constexpr u64 kInjectRingSize = 32;
@@ -364,6 +364,12 @@ constinit bool g_extended_pending = false;
 // Ps2KeyboardReadEvent returns that can be a Delete key goes through this
 // filter, whichever device produced it. Same single-reader rule as g_mods.
 constinit SakFilter g_sak{};
+
+// Ps2KeyboardReadEvent took its last item from the inject ring. While the
+// PS/2 scan-code ring holds bytes the next item is then a scan-code byte,
+// so a flood of injected events cannot hold off the PS/2 keyboard (and its
+// Ctrl+Alt+Del). Same single-reader rule as g_mods.
+constinit bool g_inject_served_last = false;
 
 constexpr u8 kScanLCtrl = 0x1D; // RCtrl is 0xE0-prefixed with same byte
 constexpr u8 kScanLAlt = 0x38;  // RAlt / AltGr similarly 0xE0-prefixed
@@ -1008,17 +1014,25 @@ KeyEvent Ps2KeyboardReadEvent()
 {
     for (;;)
     {
-        // Priority 1 — injected events (HID keyboard, future
-        // drivers). Check under Cli so an IRQ-time producer (were
-        // we to have one) doesn't race the head/tail read.
+        // Injected events (USB / Bluetooth HID, virtio-input, remote
+        // injectors) and PS/2 scan codes are served in turn: after an
+        // injected event, a waiting scan-code byte goes first. Each PS/2
+        // byte therefore waits for at most one injected event, however
+        // fast an injector refills its ring. Check under Cli so an
+        // IRQ-time producer doesn't race the head/tail read.
         {
             arch::Cli();
+            const bool ps2_turn = g_inject_served_last && g_ring_head != g_ring_tail;
             KeyEvent injected{};
-            const bool got = InjectRingPop(&injected);
+            const bool got = !ps2_turn && InjectRingPop(&injected);
             arch::Sti();
             if (got)
+            {
+                g_inject_served_last = true;
                 return g_sak.Apply(injected);
+            }
         }
+        g_inject_served_last = false;
 
         const u8 sc = Ps2KeyboardRead();
         if (sc == 0)

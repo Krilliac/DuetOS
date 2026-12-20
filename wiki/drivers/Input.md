@@ -100,6 +100,14 @@ xHCI interrupt-IN poll (`kernel/drivers/usb/xhci_init.cpp`
   (`HidKeyboardBootReportStep`) and the Bluetooth HID path emit nothing
   for it and keep the previous report, so held keys are not released and
   re-pressed around it (B42; host test `tests/host/test_lg_hid_rollover.cpp`).
+- Delete Forward (usage `0x4C`) is `kKeyDelete`. Keypad . / Del (usage
+  `0x63`) is injected as `kKeyKeypadDelete`, which only the Secure
+  Attention filter resolves (the chord's Delete with Ctrl+Alt held, no key
+  otherwise, as on PS/2), so a USB or Bluetooth keyboard can raise
+  Ctrl+Alt+Del (host test `tests/host/test_lg_hid_sak.cpp`).
+- `Ps2KeyboardReadEvent` serves the inject ring and the PS/2 scan-code
+  ring in turn while both hold data, so neither source can hold off the
+  other (host test `tests/host/test_lg_ps2_inject_fairness.cpp`).
 
 ## USB HID Gamepad
 

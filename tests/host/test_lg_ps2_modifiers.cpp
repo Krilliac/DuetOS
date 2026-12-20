@@ -58,6 +58,7 @@ bool g_capslock_on = false;
 bool g_extended_pending = false;
 Ps2ModifierState g_mods{};
 SakFilter g_sak{};
+bool g_inject_served_last = false;
 
 constexpr u64 kRingMask = 63;
 u8 g_ring[64] = {};
@@ -83,6 +84,7 @@ void ResetDecoder()
     g_extended_pending = false;
     g_mods = Ps2ModifierState{};
     g_sak = SakFilter{};
+    g_inject_served_last = false;
     g_ring_head = g_ring_tail = 0;
 }
 

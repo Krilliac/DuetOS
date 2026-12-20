@@ -8571,3 +8571,33 @@ target_compile_definitions(test_lg_osk_sak PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_lg_osk_sak PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/osk.cpp")
 host_kernel_function(lg_osk_sak drivers/video/osk.cpp "void DefaultKernelOskSink" lg_osk_default_sink)
 add_test(NAME sak_osk_provenance_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-sak-osk-provenance-contract.py")
+
+# LG-input-keyboard (RBAC v1 Secure Attention Key, review fix): a USB or
+# Bluetooth keyboard raises the Secure Attention Key. HID usages 0x4C (Delete
+# Forward) and 0x63 (Keypad Del) through the real hid_keyboard.cpp and the
+# verbatim xHCI HidKeyboardReportInject (boot and NKRO reports), then the
+# real SakFilter: exactly one kKeySecureAttention, release swallowed.
+add_host_test(lg_hid_sak)
+target_compile_definitions(test_lg_hid_sak PRIVATE DUETOS_HOST_TEST=1 DUETOS_HOSTED_TEST=1)
+target_sources(test_lg_hid_sak PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp")
+host_kernel_function(lg_hid_sak drivers/usb/xhci_input.cpp "void HidKeyboardReportInject" lg_hid_sak_report_inject)
+
+# LG-input-keyboard (RBAC v1 Secure Attention Key, review fix): a flood of
+# injected key events cannot hold off the PS/2 keyboard's Ctrl+Alt+Del.
+# Verbatim ps2kbd.cpp rings, KeyboardInjectEvent, Ps2KeyboardRead and
+# Ps2KeyboardReadEvent: a full, constantly refilled inject ring plus a pending
+# PS/2 chord, and the key is read within one injected event per PS/2 byte.
+add_host_test(lg_ps2_inject_fairness)
+if(NOT MSVC)
+    target_compile_options(test_lg_ps2_inject_fairness PRIVATE -Wno-unused-const-variable -Wno-unused-variable -Wno-unused-function)
+endif()
+fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u64 kKeymapSize = 128;" lg_fair_scan_consts_a)
+fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u8 kScanLCtrl = 0x1D;" "constexpr u8 kScanExtMetaRight = 0x5C;" lg_fair_scan_consts_b)
+fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u64 kRingSize = 64;" "constinit u64 g_ring_tail = 0; // read cursor (task)" lg_fair_scan_ring)
+fuvm_extract_span(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "constexpr u64 kInjectRingSize = 32;" "    ++g_inject_tail;\n    return true;\n}" lg_fair_inject_ring)
+host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u8 Ps2KeyboardRead" lg_fair_ps2_read)
+host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u8 CurrentModifiers" lg_fair_current_modifiers)
+host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" lg_fair_translate_ext)
+host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u16 TranslateFKey" lg_fair_translate_fkey)
+host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" lg_fair_read_event)
+host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "void KeyboardInjectEvent" lg_fair_inject_event)
