@@ -4,6 +4,7 @@
 #include "core/panic.h"
 #include "log/klog.h"
 #include "loader/image_patch.h"
+#include "loader/pe_reloc_block.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
@@ -498,32 +499,18 @@ bool ApplyRelocations(const u8* file, u64 file_len, const DllHeaders& h, duetos:
         SerialWrite("[dll-load] reloc rva out of bounds\n");
         return false;
     }
-    const u64 end = tbl_off + br_sz;
-    u64 cursor = tbl_off;
     u32 applied = 0;
-    while (cursor + 8 <= end)
-    {
-        const u32 page_rva = LeU32(file + cursor + 0);
-        const u32 block_sz = LeU32(file + cursor + 4);
-        if (block_sz < 8 || cursor + block_sz > end)
+    // Shared walker (loader/pe_reloc_block.h): terminator before the size
+    // checks, odd and overrunning blocks rejected — the same verdicts as the
+    // pe_loader paths.
+    const PeRelocWalkResult walk = PeWalkRelocBlocks(
+        file + tbl_off, br_sz,
+        [&](u32 page_rva, u16 entry) -> bool
         {
-            // Same shape as the pe_loader reloc-walk check: a block
-            // header smaller than the preamble or one that walks
-            // past the table end. Capture both fields so a panic
-            // dump reproduces the offending block.
-            KLOG_ERROR_2V("loader/dll", "malformed reloc block", "page_rva", page_rva, "block_sz", block_sz);
-            return false;
-        }
-        if (page_rva == 0 && block_sz == 0)
-            break;
-        const u32 entry_count = (block_sz - 8) / 2;
-        for (u32 i = 0; i < entry_count; ++i)
-        {
-            const u16 entry = LeU16(file + cursor + 8 + u64(i) * 2);
             const u16 type = entry >> 12;
             const u16 offset = entry & 0x0FFF;
             if (type == 0)
-                continue; // padding
+                return true; // padding
             // Two real types: 10 = IMAGE_REL_BASED_DIR64 (PE32+, 8 bytes)
             // and 3 = IMAGE_REL_BASED_HIGHLOW (PE32, 4 bytes).
             const bool is_highlow = (type == 3);
@@ -536,7 +523,7 @@ bool ApplyRelocations(const u8* file, u64 file_len, const DllHeaders& h, duetos:
                 return false;
             }
             if (delta == 0)
-                continue;
+                return true;
             const u64 patch_va = base_va + u64(page_rva) + u64(offset);
             const u64 patch_bytes = is_highlow ? 4 : 8;
             // page_rva/offset are from the untrusted .reloc blocks;
@@ -567,9 +554,20 @@ bool ApplyRelocations(const u8* file, u64 file_len, const DllHeaders& h, duetos:
                 return false;
             }
             ++applied;
-        }
-        cursor += block_sz;
+            return true;
+        });
+    if (walk.status == PeRelocWalkStatus::MalformedBlock)
+    {
+        // Same shape as the pe_loader reloc-walk check: a block header
+        // smaller than the preamble, odd, or one that walks past the
+        // table end. Capture both fields so a panic dump reproduces the
+        // offending block.
+        KLOG_ERROR_2V("loader/dll", "malformed reloc block", "page_rva", walk.bad_page_rva, "block_sz",
+                      walk.bad_block_sz);
+        return false;
     }
+    if (walk.status != PeRelocWalkStatus::Ok)
+        return false; // entry rejected; the lambda logged why
     KLOG_DEBUG_V("loader/dll", "relocs applied", applied);
     return true;
 }

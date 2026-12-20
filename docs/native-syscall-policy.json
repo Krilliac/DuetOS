@@ -9384,6 +9384,45 @@
         "category": "filesystem",
         "sensitive": false
       }
+    },
+    {
+      "arguments": [
+        {
+          "description": "op, low 32 bits: 0 GET, 1 SET",
+          "kind": "scalar",
+          "register": "rdi"
+        },
+        {
+          "description": "value for SET, low 32 bits: 0 unaware, 1 system, 2 per-monitor, 3 per-monitor V2",
+          "kind": "scalar",
+          "register": "rsi"
+        }
+      ],
+      "authorization": {
+        "capabilities": [],
+        "mode": "dynamic",
+        "owner": "kernel/syscall/syscall.cpp",
+        "rationale": "The dispatcher or delegated handler owns argument-dependent or intentionally open policy."
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "scalar"
+      },
+      "name": "SYS_WIN32_DPI_AWARENESS",
+      "number": 246,
+      "object_rights": {
+        "mode": "none",
+        "owner": "none",
+        "rationale": "Reads and compare-and-swaps only the calling process's own Process::win32_dpi_state; no handle argument.",
+        "rights": []
+      },
+      "returns": "the state byte (value | 0x80 once locked), or -1 (invalid op or value) / -2 (already set by the manifest or an earlier SET)",
+      "status": "implemented",
+      "summary": "SYS_WIN32_DPI_AWARENESS: per-process Win32 DPI awareness shared by user32 and shcore. Seeded from the RT_MANIFEST at spawn (a non-unaware manifest locks it); the first successful SET locks it otherwise. Lock-free CAS on the caller's own state; unprivileged.",
+      "trace": {
+        "category": "process",
+        "sensitive": false
+      }
     }
   ]
 }

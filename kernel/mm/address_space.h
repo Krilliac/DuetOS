@@ -646,6 +646,19 @@ constexpr u64 UserPteMergedFlagsForProtect(u64 current_pte, u64 new_flags)
     return sticky ? (new_flags | kPageUserEverWritable) : (new_flags & ~kPageUserEverWritable);
 }
 
+// Supervisor-only no-access leaf (Win32 PAGE_NOACCESS / armed PAGE_GUARD).
+// x86-64 has no "not readable" bit, so the leaf stays Present (the owned
+// frame, the region ledger, unmap and teardown are unchanged) but loses
+// kPageUser and kPageWritable and keeps NX: every ring-3 access faults with
+// P=1 (the user-fault resolver returns NotHandled for a non-User leaf), and
+// the kernel's user-copy walkers (uwalk, TryCopyUserMemoryOnce) refuse it
+// because they require Present|User. The frame address and the software bits
+// (ever-writable, soft COW policy) are preserved.
+constexpr u64 UserPteFlagsForNoAccess(u64 leaf)
+{
+    return (leaf & ~(kPageUser | kPageWritable)) | kPagePresent | kPageNoExecute;
+}
+
 // x86-64 4-level leaf PTE software-available bit (Intel SDM Vol. 3A §4.5
 // Table 4-19 bit 10). Marks an explicitly capability-gated temporal-W^X
 // JIT page belonging to a `jit=1` + `kCapJitCode` process. Never set by
@@ -695,6 +708,16 @@ constexpr u64 UserPteFlagsForFork(u64 parent_flags)
 /// W^X violation, kPageGlobal set on a user page, kPageUser
 /// missing.
 bool AddressSpaceProtectUserPage(AddressSpace* as, u64 virt, u64 new_flags);
+
+/// Narrow an ordinary AS-owned, present user leaf at `virt` to the
+/// supervisor-only no-access shape (UserPteFlagsForNoAccess). Same ownership,
+/// reservation and write-lease refusals as AddressSpaceProtectUserPage, the
+/// same confirmed TLB shootdown, and the same panics on an unaligned or
+/// kernel-half `virt`. A no-access leaf is restored with
+/// AddressSpaceProtectUserPage (which accepts a present non-User leaf and
+/// re-sets kPageUser). A borrowed mapping is refused (returns false), so a
+/// shared frame is never narrowed behind its owner's back.
+bool AddressSpaceProtectUserPageNoAccess(AddressSpace* as, u64 virt);
 
 /// Mark an ordinary AS-owned, present, user RW+NX page with `kPageUserJit`
 /// (and sticky `kPageUserEverWritable`) so it may participate in strict

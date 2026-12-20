@@ -13,6 +13,7 @@
  */
 
 #include "subsystems/win32/registry.h"
+#include "subsystems/win32/registry_hive_store.h"
 #include "subsystems/win32/registry_watch.h"
 
 #include "arch/x86_64/serial.h"
@@ -1673,19 +1674,14 @@ i64 DoFlushKey(arch::TrapFrame* frame)
         core::RecordSandboxDenial(core::kCapFsWrite);
         return kNtStatusAccessDenied;
     }
-    switch (RegistryHiveSave())
-    {
-    case HiveSaveResult::Saved:
-    case HiveSaveResult::Unchanged:
+    // Success only for a durable save. With neither FAT32 volume 0 nor a
+    // DuetFS system volume the registry is volatile this boot, and the flush
+    // fails rather than claiming durability (owner decision OD-15).
+    const HiveSaveResult saved = RegistryHiveSave();
+    if (HiveFlushReportsSuccess(saved))
         return kNtStatusSuccess;
-    case HiveSaveResult::NoVolume:
-        // GAP: no FAT32 root volume, so the registry is boot-volatile and
-        // there is nothing to flush to — revisit when DuetFS hosts the hive.
-        return kNtStatusSuccess;
-    case HiveSaveResult::Blocked:
-    case HiveSaveResult::Failed:
-        break;
-    }
+    if (saved == HiveSaveResult::NoVolume)
+        KLOG_DEBUG("subsystems/win32/registry", "flush: no hive store; registry is volatile this boot");
     return kNtStatusRegistryIoFailed;
 }
 

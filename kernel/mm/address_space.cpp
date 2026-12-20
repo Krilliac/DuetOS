@@ -3294,23 +3294,17 @@ void AddressSpaceClearUserMappings(AddressSpace* as)
     }
 }
 
-bool AddressSpaceProtectUserPage(AddressSpace* as, u64 virt, u64 new_flags)
+namespace
 {
-    if (as == nullptr)
-        return false;
-    if ((virt & 0xFFF) != 0)
-        PanicAs("AddressSpaceProtectUserPage: unaligned virt", virt);
-    if (virt > kUserCanonicalMax)
-        PanicAs("AddressSpaceProtectUserPage: virt outside canonical low half", virt);
-    if ((new_flags & kPageUser) == 0)
-        PanicAs("AddressSpaceProtectUserPage: flags missing kPageUser", new_flags);
-    if ((new_flags & (kPageWritable | kPageUserEverWritable)) != 0 && (new_flags & kPageNoExecute) == 0)
-        PanicAs("AddressSpaceProtectUserPage: W^X violation", new_flags);
-    if ((new_flags & kPageGlobal) != 0)
-        PanicAs("AddressSpaceProtectUserPage: kPageGlobal on user page", new_flags);
-    if ((new_flags & kPageUserJit) != 0)
-        PanicAs("AddressSpaceProtectUserPage: kPageUserJit forbidden", new_flags);
 
+// Shared body of AddressSpaceProtectUserPage / AddressSpaceProtectUserPageNoAccess.
+// `new_flags` has already passed the public invariants (kPageUser set, W^X,
+// no Global / Jit). With `supervisor_no_access` the merged leaf is narrowed by
+// UserPteFlagsForNoAccess after the usual sticky / COW merge, so the frame,
+// the soft policy bits and kPageUserEverWritable survive exactly as they do
+// for an ordinary read-only protect.
+bool ProtectOwnedUserLeaf(AddressSpace* as, u64 virt, u64 new_flags, bool supervisor_no_access)
+{
     AddressSpaceMutationGuard mutation(*as);
     if (RangeOverlapsReservation(as, virt, virt + kPageSize) || RangeOverlapsWriteLease(as, virt, virt + kPageSize))
     {
@@ -3355,7 +3349,9 @@ bool AddressSpaceProtectUserPage(AddressSpace* as, u64 virt, u64 new_flags)
             {
                 const u64 frame = observed & kAddrMask;
                 const u64 merged = UserPteMergedFlagsForProtect(observed, new_flags);
-                const u64 desired = frame | CowApplyProtect(merged, observed, PageRefSharers(frame)) | kPagePresent;
+                u64 desired = frame | CowApplyProtect(merged, observed, PageRefSharers(frame)) | kPagePresent;
+                if (supervisor_no_access)
+                    desired = UserPteFlagsForNoAccess(desired);
                 if (__atomic_compare_exchange_n(pte, &observed, desired, /*weak=*/false, __ATOMIC_ACQ_REL,
                                                 __ATOMIC_ACQUIRE))
                 {
@@ -3378,6 +3374,38 @@ bool AddressSpaceProtectUserPage(AddressSpace* as, u64 virt, u64 new_flags)
         TlbShootdownAddr(as, virt);
     }
     return true;
+}
+
+} // namespace
+
+bool AddressSpaceProtectUserPage(AddressSpace* as, u64 virt, u64 new_flags)
+{
+    if (as == nullptr)
+        return false;
+    if ((virt & 0xFFF) != 0)
+        PanicAs("AddressSpaceProtectUserPage: unaligned virt", virt);
+    if (virt > kUserCanonicalMax)
+        PanicAs("AddressSpaceProtectUserPage: virt outside canonical low half", virt);
+    if ((new_flags & kPageUser) == 0)
+        PanicAs("AddressSpaceProtectUserPage: flags missing kPageUser", new_flags);
+    if ((new_flags & (kPageWritable | kPageUserEverWritable)) != 0 && (new_flags & kPageNoExecute) == 0)
+        PanicAs("AddressSpaceProtectUserPage: W^X violation", new_flags);
+    if ((new_flags & kPageGlobal) != 0)
+        PanicAs("AddressSpaceProtectUserPage: kPageGlobal on user page", new_flags);
+    if ((new_flags & kPageUserJit) != 0)
+        PanicAs("AddressSpaceProtectUserPage: kPageUserJit forbidden", new_flags);
+    return ProtectOwnedUserLeaf(as, virt, new_flags, /*supervisor_no_access=*/false);
+}
+
+bool AddressSpaceProtectUserPageNoAccess(AddressSpace* as, u64 virt)
+{
+    if (as == nullptr)
+        return false;
+    if ((virt & 0xFFF) != 0)
+        PanicAs("AddressSpaceProtectUserPageNoAccess: unaligned virt", virt);
+    if (virt > kUserCanonicalMax)
+        PanicAs("AddressSpaceProtectUserPageNoAccess: virt outside canonical low half", virt);
+    return ProtectOwnedUserLeaf(as, virt, kPagePresent | kPageUser | kPageNoExecute, /*supervisor_no_access=*/true);
 }
 
 bool AddressSpaceMarkJitPage(AddressSpace* as, u64 virt)
@@ -4974,6 +5002,66 @@ void AddressSpaceSelfTest()
             PanicAs("self-test: last user page unmap failed", kUserVaLastPage);
         }
         arch::SerialWrite("[mm/as] user-va-ceiling self-test OK\n");
+    }
+
+    // Supervisor-only no-access leaf (Win32 PAGE_NOACCESS / armed
+    // PAGE_GUARD). The owned frame stays Present so the ledger, unmap and
+    // teardown paths are unchanged, kPageUser is clear so ring 3 faults on
+    // every access, and the kernel's user-copy path refuses the page.
+    {
+        constexpr u64 kNoAccessVa = 0x0000000059000000ULL;
+        constexpr u64 kRwNx = kPagePresent | kPageUser | kPageWritable | kPageNoExecute;
+        auto na_r = AllocateFrame();
+        if (!na_r)
+        {
+            PanicAs("self-test: AllocateFrame failed for no-access leaf", kNoAccessVa);
+        }
+        const PhysAddr na_frame = na_r.value();
+        if (!AddressSpaceMapUserPage(a, kNoAccessVa, na_frame, kRwNx))
+        {
+            FreeFrame(na_frame);
+            PanicAs("self-test: no-access leaf map failed", kNoAccessVa);
+        }
+        const u8 na_seed[4] = {0x4E, 0x41, 0x43, 0x43};
+        u8 na_probe[4] = {};
+        if (!AddressSpaceWriteUserMemory(a, kNoAccessVa, na_seed, sizeof(na_seed)) ||
+            !AddressSpaceProtectUserPageNoAccess(a, kNoAccessVa))
+        {
+            PanicAs("self-test: no-access protect refused an owned RW page", kNoAccessVa);
+        }
+        const u64 na_pte = AddressSpaceProbePteRaw(a, kNoAccessVa);
+        if ((na_pte & kPagePresent) == 0 || (na_pte & (kPageUser | kPageWritable)) != 0 ||
+            (na_pte & kPageNoExecute) == 0 || (na_pte & kAddrMask) != na_frame || (na_pte & kPageUserEverWritable) == 0)
+        {
+            PanicAs("self-test: no-access leaf has the wrong shape", na_pte);
+        }
+        if (AddressSpaceReadUserMemory(a, kNoAccessVa, na_probe, sizeof(na_probe)))
+        {
+            PanicAs("self-test: kernel user-copy read a no-access leaf", kNoAccessVa);
+        }
+        if (!AddressSpaceProtectUserPage(a, kNoAccessVa, kRwNx) ||
+            (AddressSpaceProbePteRaw(a, kNoAccessVa) & kPageUser) == 0 ||
+            !AddressSpaceReadUserMemory(a, kNoAccessVa, na_probe, sizeof(na_probe)))
+        {
+            PanicAs("self-test: no-access leaf did not restore to RW", kNoAccessVa);
+        }
+        for (u32 i = 0; i < sizeof(na_seed); ++i)
+        {
+            if (na_probe[i] != na_seed[i])
+            {
+                PanicAs("self-test: no-access round trip lost the page data", i);
+            }
+        }
+        if (!AddressSpaceProtectUserPageNoAccess(a, kNoAccessVa) || !AddressSpaceUnmapUserPage(a, kNoAccessVa) ||
+            AddressSpaceProbePteRaw(a, kNoAccessVa) != 0)
+        {
+            PanicAs("self-test: no-access leaf unmap failed", kNoAccessVa);
+        }
+        if (AddressSpaceProtectUserPageNoAccess(a, kNoAccessVa))
+        {
+            PanicAs("self-test: no-access protect accepted an unmapped page", kNoAccessVa);
+        }
+        arch::SerialWrite("[mm/as] no-access leaf self-test OK\n");
     }
 
     AddressSpaceRelease(a);

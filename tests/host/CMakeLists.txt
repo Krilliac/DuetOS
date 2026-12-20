@@ -7102,12 +7102,18 @@ target_compile_definitions(test_fuvm_vmap_foreign_jit PRIVATE DUETOS_HOST_TEST=1
 fuvm_extract_span(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "constexpr u64 kMemCommit = " "constexpr u64 kPageGuard = 0x100;" fuvm_vmap_constants)
 host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool TryCeilPagesForVmap" fuvm_try_ceil_pages_for_vmap)
 host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool Win32ProtToPageFlags" fuvm_win32_prot_to_page_flags)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool ApplyWin32LeafFlags" fuvm_apply_win32_leaf_flags)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool MapWin32CommitPage" fuvm_map_win32_commit_page)
 host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool ProcessAllowsJitWx" fuvm_process_allows_jit_wx)
 host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool IsWin32ExecProt" fuvm_is_win32_exec_prot)
 host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool Win32JitProtToInitialState" fuvm_win32_jit_prot_to_initial_state)
 host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool TryReserveJitPages" fuvm_try_reserve_jit_pages)
 host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "void ReleaseJitPages" fuvm_release_jit_pages)
 host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "u64 FindRegionContaining" fuvm_find_region_containing)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool CommitPages" fuvm_commit_pages)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool CommitLargeRange" fuvm_commit_large_range)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool DecommitLargeRange" fuvm_decommit_large_range)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool ProtectJitRegionPage" fuvm_protect_jit_region_page)
 host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "Win32VmapTrackedResult Win32VmapProtectTracked" fuvm_win32_vmap_protect_tracked)
 host_kernel_function(runtime_dll_lifecycle loader/pe_loader.cpp "void UnwindRuntimeTlsSlotBlocks" dlc_unwind_runtime_tls_slot_blocks)
 # w3e-g3: kernel diagnostics - trap mailbox protocol (diag/trap_mailbox.h), fix-journal trap records drained every tick + per-CPU (U19), ereport ring per-slot sequence (B44), GDB stop snapshot published only after the claim (B22), software-breakpoint reinsert slots owned by the stepping context, with GDB step-over delivered after the re-patch and no stray int3 after z0 (B55), selfthink prior-boot tag NUL-terminated on load (B58), PMU samples bridged into the profiler default session (U20), crprobe borrows a free Wi-Fi iface (U21), FaultReact/Heal causal producers (B67), BSOD backtrace slot bound (B57), non-blocking heap stats (B56), and the stop-safe / lock fixes for `monitor duet reg` (B23), the sysmon tick (B42), runtime-checker scans (B47) and the fix-journal periodic flush (B48). Verbatim kernel bodies against fakes. Skipped under cl.exe (GCC/Clang __atomic builtins); clang-cl builds them.
@@ -9508,3 +9514,170 @@ host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.
 host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "void MemfdDropProcessClaimsAfterAsDestroy" l10_memfd_drop_after_as)
 host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "bool MemfdInheritClaimsForFork" l10_memfd_inherit)
 host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/syscall_fd.cpp "i64 FcntlHandleSeals" l10_fcntl_handle_seals)
+
+# L09 (C1): shared PE base-relocation block walker (kernel/loader/pe_reloc_block.h).
+# The all-zero terminator must end the walk even when DataDirectory[5].Size covers padding.
+add_host_test(pe_reloc_block)
+
+# L09 (C2): test_thunk_retirement_policy scans the real thunk table text for
+# fail-open access-decision / RNG fallback rows.
+target_compile_definitions(
+    test_thunk_retirement_policy
+    PRIVATE "DUETOS_THUNKS_TABLE_INC=\"${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/thunks_table.inc\""
+)
+
+# L09 (C3): one __C_specific_handler — every CRT host DLL forwards it to ntdll.
+add_test(
+    NAME seh_handler_routing
+    COMMAND bash "${CMAKE_SOURCE_DIR}/../../tools/test/check-seh-handler-routing.sh" "${CMAKE_SOURCE_DIR}/../.."
+)
+
+# L09 (C4a): Win32 static-TLS layout gate (kernel/proc/tls_layout_gate.h).
+# Exhaustive interleavings of one loader vs two creating threads: the ungated
+# (pre-fix) protocol must show the backfill race, the gated one none.
+add_host_test(tls_layout_gate)
+
+# L09 (C7, OD-15): with no FAT32 volume 0 the registry hive persists on the
+# DuetFS system volume (kernel/subsystems/win32/registry_hive_store.h), and
+# RegFlushKey fails while the registry is volatile. Real registry_hive.cpp
+# with no FAT32 volume and a fault-injecting in-memory system-volume store.
+add_host_test(registry_hive_sysvol)
+target_compile_definitions(test_registry_hive_sysvol PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_registry_hive_sysvol
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/registry_hive.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/registry_hive_sysvol.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+)
+
+# L09 (C5): Win32 protection -> page-access policy (kernel/subsystems/win32/win32_page_prot.h).
+# PAGE_NOACCESS and every PAGE_GUARD combination must deny ring-3 reads, not only writes.
+add_host_test(win32_page_prot)
+
+# L09 (C6): Win32 DPI awareness is one kernel-held per-process value
+# (SYS_WIN32_DPI_AWARENESS). The pure policy, the verbatim DoDpiAwareness
+# handler against a real core::Process (incl. a SET race and PE32 upper-half
+# truncation), and the duet_dpi.h mirror; then the real shcore.c compiled
+# against a fake syscall (fails on the old DLL-private default of 2).
+add_host_test(win32_dpi_awareness)
+target_compile_definitions(test_win32_dpi_awareness PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(win32_dpi_awareness subsystems/win32/dpi_syscall.cpp "void DoDpiAwareness" w09_dpi_do_dpi_awareness)
+target_link_libraries(test_win32_dpi_awareness PRIVATE Threads::Threads)
+add_host_test(win32_shcore_dpi)
+
+# L09 (C4b): runtime_dll_lifecycle extracts PeSetupRuntimeDllTls /
+# PeRollbackRuntimeDllTls / UnwindRuntimeTlsSlotBlocks, plus the thread-create
+# static-TLS setup path from thread_syscall.cpp for slot-0 rollback hole +
+# concurrent TSan/ASan integration testing.
+target_link_libraries(test_runtime_dll_lifecycle PRIVATE Threads::Threads)
+fuvm_extract_span(
+    runtime_dll_lifecycle
+    loader/pe_loader.cpp
+    "class TlsLayoutChangeScope\n{"
+    "\n};"
+    dlc_tls_layout_change_scope
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    loader/pe_loader.cpp
+    "void SnapshotTlsFixupThreads"
+    dlc_snapshot_tls_fixup_threads
+)
+fuvm_extract_span(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "constexpr u64 kPerThreadTlsBase ="
+    "constexpr u64 kTebOffTlsPtr = 0x58;"
+    dlc_thread_tls_constants
+)
+fuvm_extract_span(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "struct ThreadSetupPages\n{"
+    "\n};"
+    dlc_thread_setup_pages
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "bool UserRangeIsValid"
+    dlc_user_range_is_valid
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "bool ReadUserRange"
+    dlc_read_user_range
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "mm::PhysAddr AllocateInitializedFrame"
+    dlc_allocate_initialized_frame
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "bool ReplaceOwnedUserPageFromKernel"
+    dlc_replace_owned_user_page_from_kernel
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "void ZeroPage"
+    dlc_zero_page
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "bool SetupPerThreadTebPage"
+    dlc_setup_per_thread_teb_page
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "bool LoadTlsPresent"
+    dlc_load_tls_present
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "u32 SnapshotTlsModules"
+    dlc_snapshot_tls_modules
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "bool HasActiveTlsModule"
+    dlc_has_active_tls_module
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "void FillTlsSlotPointers"
+    dlc_fill_tls_slot_pointers
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "bool SetupPerThreadTlsBlocks"
+    dlc_setup_per_thread_tls_blocks
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "bool HasAnyTlsCallbacks"
+    dlc_has_any_tls_callbacks
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "bool SetupPerThreadTls"
+    dlc_setup_per_thread_tls
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "bool SetupPerThreadTlsCommitted"
+    dlc_setup_per_thread_tls_committed
+)

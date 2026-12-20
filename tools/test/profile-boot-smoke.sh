@@ -251,6 +251,25 @@ case "${PROFILE}" in
             "[pe32_seh] hw-pf-de PASS"
             "[pe32_seh] RESULT PASS"
             "[ring3-pe32-seh] PASS"
+            # PAGE_GUARD / PAGE_NOACCESS (T5-01, L09 C5). guard_smoke's
+            # failure lines read "<case>: FAIL", which the forbidden
+            # "] FAIL" pattern does not match, so the PASS lines are named.
+            "[mm/as] no-access leaf self-test OK"
+            "[guard_smoke] guard-exception-delivered: PASS"
+            "[guard_smoke] guard-one-shot: PASS"
+            "[guard_smoke] read-guard-delivered: PASS"
+            "[guard_smoke] read-guard-one-shot: PASS"
+            "[guard_smoke] noaccess-read-av: PASS"
+            "[guard_smoke] noaccess-query-committed: PASS"
+            "[guard_smoke] recommit-noaccess-av: PASS"
+            "[guard_smoke] recommit-guard-read: PASS"
+            "[guard_smoke] recommit-guard-one-shot: PASS"
+            "[guard_smoke] RESULT PASS"
+            # Win32 DPI awareness shared by user32 and shcore (L09 C6).
+            "[dpi_smoke] unaware-at-start: PASS"
+            "[dpi_smoke] set-shared-across-dlls: PASS"
+            "[dpi_smoke] set-once: PASS"
+            "[ring3-dpi-smoke] PASS"
         )
         ;;
     pe-hello)
@@ -268,6 +287,10 @@ case "${PROFILE}" in
             "[seh_try] finally-on-unwind: PASS"
             "[seh_try] raise-exception: PASS"
             "[seh_try] RESULT PASS"
+            # Same fixture, __C_specific_handler bound through the
+            # ucrtbase.dll forwarder (L09 C3).
+            "[seh_try_ucrt] except-null-write: PASS"
+            "[seh_try_ucrt] RESULT PASS"
             "[cxxeh] int-catch: PASS"
             "[cxxeh] class-ref-catch: PASS"
             "[cxxeh] destructor-unwind: PASS"

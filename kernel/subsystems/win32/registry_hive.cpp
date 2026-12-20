@@ -1,4 +1,5 @@
 #include "subsystems/win32/registry.h"
+#include "subsystems/win32/registry_hive_store.h"
 
 #include "arch/x86_64/serial.h"
 #include "fs/fat32.h"
@@ -60,6 +61,13 @@
  * REGISTRY.HIV is missing or fails verification (never on a read error).
  * REGISTRY.TMP is deleted only once a verified REGISTRY.HIV exists; when
  * neither verifies both are kept and a WARN is logged.
+ *
+ * Store: FAT32 volume 0 when mounted, else the DuetFS system volume through
+ * the HiveFileOps table registered with RegistryHiveSetSystemStore (owner
+ * decision OD-15; see registry_hive_store.h). Only the store kind is
+ * latched at load; the volume is re-resolved per load/save. A store that
+ * first appears after load is adopted only while it holds no hive file.
+ * With no store the registry is volatile and RegFlushKey fails.
  *
  * Context: kernel. RegistryHiveLoad must run AFTER FAT32 is mounted
  * AND AFTER RegistrySelfTest, so the consistency probes don't
@@ -577,22 +585,158 @@ enum class HiveRead : u8
     Valid,      // verified; `buf[0..*len)` holds the frame
 };
 
-HiveRead ReadHiveFile(const fat::Volume* v, const char* path, char* buf, u64* len)
+// Where the hive lives this boot. FAT32 volume 0 first (existing installs
+// keep REGISTRY.HIV there), else the DuetFS system volume through the
+// registered HiveFileOps (owner decision OD-15). Only the kind is latched;
+// the volume is re-resolved on every load and save, so an unmounted volume
+// is never dereferenced and a vanished store is never swapped for another.
+enum class StoreKind : u8
 {
-    fat::DirEntry e;
-    if (!fat::Fat32LookupPath(v, path, &e) || (e.attributes & 0x10) != 0)
+    None,
+    Fat32,
+    SystemVolume,
+};
+
+struct Store
+{
+    StoreKind kind = StoreKind::None;
+    const fat::Volume* fat = nullptr; // kind == Fat32
+    HiveFileOps ops{};                // kind == SystemVolume
+};
+
+// All guarded by g_hive_mutex.
+constinit HiveSystemStoreResolver g_sysvol_resolve = nullptr;
+constinit StoreKind g_store_kind = StoreKind::None;
+constinit bool g_volatile_warned = false;
+// Verify scratch for HiveReplaceViaFileOps (one frame).
+constinit char g_hive_verify_buf[kHiveFileCap] = {};
+
+// `want` == None selects (FAT32 first); otherwise only that kind is
+// accepted, and a vanished store resolves to None.
+Store ResolveStore(StoreKind want)
+{
+    Store s;
+    if (want == StoreKind::None || want == StoreKind::Fat32)
+    {
+        s.fat = fat::Fat32Volume(0);
+        if (s.fat != nullptr)
+        {
+            s.kind = StoreKind::Fat32;
+            return s;
+        }
+    }
+    if ((want == StoreKind::None || want == StoreKind::SystemVolume) && g_sysvol_resolve != nullptr &&
+        g_sysvol_resolve(&s.ops) && s.ops.read != nullptr && s.ops.probe != nullptr && s.ops.write_whole != nullptr &&
+        s.ops.unlink != nullptr && s.ops.rename != nullptr && s.ops.sync != nullptr)
+    {
+        s.kind = StoreKind::SystemVolume;
+        return s;
+    }
+    return Store{};
+}
+
+HiveRead ReadHiveFile(const Store& s, const char* path, char* buf, u64* len)
+{
+    if (s.kind == StoreKind::Fat32)
+    {
+        fat::DirEntry e;
+        if (!fat::Fat32LookupPath(s.fat, path, &e) || (e.attributes & 0x10) != 0)
+            return HiveRead::Missing;
+        if (e.size_bytes < kHiveHeaderBytes || e.size_bytes > kHiveFileCap)
+            return HiveRead::Invalid;
+        for (u32 attempt = 0; attempt < kHiveReadAttempts; ++attempt)
+        {
+            if (fat::Fat32ReadAt(s.fat, &e, 0, buf, e.size_bytes) == static_cast<i64>(e.size_bytes))
+            {
+                *len = e.size_bytes;
+                return VerifyHive(buf, e.size_bytes) ? HiveRead::Valid : HiveRead::Invalid;
+            }
+        }
+        return HiveRead::Unreadable;
+    }
+    if (s.kind != StoreKind::SystemVolume)
         return HiveRead::Missing;
-    if (e.size_bytes < kHiveHeaderBytes || e.size_bytes > kHiveFileCap)
-        return HiveRead::Invalid;
     for (u32 attempt = 0; attempt < kHiveReadAttempts; ++attempt)
     {
-        if (fat::Fat32ReadAt(v, &e, 0, buf, e.size_bytes) == static_cast<i64>(e.size_bytes))
+        u64 got = 0;
+        switch (s.ops.read(s.ops.ctx, path, buf, kHiveFileCap, &got))
         {
-            *len = e.size_bytes;
-            return VerifyHive(buf, e.size_bytes) ? HiveRead::Valid : HiveRead::Invalid;
+        case HiveFileRead::Missing:
+            return HiveRead::Missing;
+        case HiveFileRead::TooLarge:
+            return HiveRead::Invalid;
+        case HiveFileRead::Read:
+            *len = got;
+            return VerifyHive(buf, got) ? HiveRead::Valid : HiveRead::Invalid;
+        case HiveFileRead::Unreadable:
+            break;
         }
     }
     return HiveRead::Unreadable;
+}
+
+// True when a regular file may exist at `path` (a probe error counts as
+// "may exist", so callers go on to read it and see Unreadable).
+bool StoreHasFile(const Store& s, const char* path)
+{
+    if (s.kind == StoreKind::Fat32)
+    {
+        fat::DirEntry e;
+        return fat::Fat32LookupPath(s.fat, path, &e) && (e.attributes & 0x10) == 0;
+    }
+    if (s.kind == StoreKind::SystemVolume)
+        return s.ops.probe(s.ops.ctx, path) != HiveFileProbe::Absent;
+    return false;
+}
+
+bool StoreRemove(const Store& s, const char* path)
+{
+    if (s.kind == StoreKind::Fat32)
+        return fat::Fat32DeleteAtPath(s.fat, path);
+    if (s.kind == StoreKind::SystemVolume)
+        return s.ops.unlink(s.ops.ctx, path) != HiveUnlink::Failed;
+    return false;
+}
+
+HiveReplace StoreReplace(const Store& s, const char* final_path, const char* staging_path, const char* bytes, u64 len)
+{
+    if (s.kind == StoreKind::Fat32)
+    {
+        switch (fat::Fat32ReplaceAtPathPreservingOld(s.fat, final_path, staging_path, bytes, len))
+        {
+        case fat::Fat32ReplaceStatus::Committed:
+            return HiveReplace::Committed;
+        case fat::Fat32ReplaceStatus::CommittedStagingRetained:
+            return HiveReplace::CommittedStagingRetained;
+        case fat::Fat32ReplaceStatus::OldPreserved:
+            return HiveReplace::OldPreserved;
+        case fat::Fat32ReplaceStatus::RecoveryStaged:
+            return HiveReplace::RecoveryStaged;
+        case fat::Fat32ReplaceStatus::Invalid:
+            break;
+        }
+        return HiveReplace::Rejected;
+    }
+    if (s.kind == StoreKind::SystemVolume)
+    {
+        return HiveReplaceViaFileOps(s.ops, final_path, staging_path, bytes, len, g_hive_verify_buf,
+                                     sizeof(g_hive_verify_buf));
+    }
+    return HiveReplace::Rejected;
+}
+
+bool ReplaceCommitted(HiveReplace r)
+{
+    return r == HiveReplace::Committed || r == HiveReplace::CommittedStagingRetained;
+}
+
+void WarnVolatileOnce()
+{
+    if (!g_volatile_warned)
+    {
+        g_volatile_warned = true;
+        KLOG_WARN("win32/reg-hive", "no hive backing volume; registry is volatile this boot");
+    }
 }
 
 } // namespace
@@ -604,9 +748,13 @@ void RegistryHiveLoad()
         return;
     }
     HiveMutexGuard guard;
-    const fat::Volume* v = fat::Fat32Volume(0);
-    if (v == nullptr)
+    const Store store = ResolveStore(StoreKind::None);
+    g_store_kind = store.kind;
+    if (store.kind == StoreKind::None)
     {
+        // A store that mounts later is adopted by RegistryHiveSave only
+        // while it holds no hive (never overwritten blind).
+        WarnVolatileOnce();
         return;
     }
     char* const buf = g_hive_io_buf;
@@ -617,7 +765,7 @@ void RegistryHiveLoad()
     // REGISTRY.HIV is missing or fails verification -- never when it merely
     // could not be read, since replacing it would destroy a possibly good
     // hive.
-    const HiveRead hive = ReadHiveFile(v, kHivePath, buf, &n);
+    const HiveRead hive = ReadHiveFile(store, kHivePath, buf, &n);
     if (hive == HiveRead::Unreadable)
     {
         g_persist_blocked = true;
@@ -627,16 +775,14 @@ void RegistryHiveLoad()
     bool from_staging = false;
     if (hive == HiveRead::Valid)
     {
-        fat::DirEntry stale;
-        if (fat::Fat32LookupPath(v, kHiveStagingPath, &stale) && (stale.attributes & 0x10) == 0 &&
-            !fat::Fat32DeleteAtPath(v, kHiveStagingPath))
+        if (StoreHasFile(store, kHiveStagingPath) && !StoreRemove(store, kHiveStagingPath))
         {
             KLOG_WARN("win32/reg-hive", "REGISTRY.TMP stale cleanup deferred");
         }
     }
     else
     {
-        const HiveRead staging = ReadHiveFile(v, kHiveStagingPath, buf, &n);
+        const HiveRead staging = ReadHiveFile(store, kHiveStagingPath, buf, &n);
         if (staging == HiveRead::Unreadable)
         {
             // REGISTRY.TMP may be the only verified copy and its contents were
@@ -678,10 +824,7 @@ void RegistryHiveLoad()
         // The staging bytes match REGISTRY.TMP exactly, so the replace
         // resumes that promotion: REGISTRY.HIV is rewritten and verified
         // before REGISTRY.TMP is dropped.
-        const fat::Fat32ReplaceStatus promoted =
-            fat::Fat32ReplaceAtPathPreservingOld(v, kHivePath, kHiveStagingPath, buf, n);
-        if (promoted != fat::Fat32ReplaceStatus::Committed &&
-            promoted != fat::Fat32ReplaceStatus::CommittedStagingRetained)
+        if (!ReplaceCommitted(StoreReplace(store, kHivePath, kHiveStagingPath, buf, n)))
         {
             KLOG_WARN("win32/reg-hive", "applied REGISTRY.TMP recovery; promotion deferred");
         }
@@ -698,14 +841,32 @@ HiveSaveResult RegistryHiveSave()
         return HiveSaveResult::Failed; // re-entered from inside a save/load
     }
     HiveMutexGuard guard;
-    const fat::Volume* v = fat::Fat32Volume(0);
-    if (v == nullptr)
-    {
-        return HiveSaveResult::NoVolume;
-    }
     if (g_persist_blocked)
     {
         return HiveSaveResult::Blocked; // load could not read REGISTRY.HIV; never overwrite it blind
+    }
+    const Store store = ResolveStore(g_store_kind);
+    if (store.kind == StoreKind::None)
+    {
+        // No store this boot, or the latched one went away (never switch
+        // backends mid-boot): the registry is volatile.
+        return HiveSaveResult::NoVolume;
+    }
+    if (g_store_kind == StoreKind::None)
+    {
+        // A store that appeared after RegistryHiveLoad ran. Its hive (if
+        // any) was never applied to the live pool, so writing would destroy
+        // it: adopt the store only while it holds neither REGISTRY.HIV nor
+        // REGISTRY.TMP, otherwise refuse persistence for this boot.
+        g_store_kind = store.kind;
+        u64 probe_len = 0;
+        if (ReadHiveFile(store, kHivePath, g_hive_disk_buf, &probe_len) != HiveRead::Missing ||
+            ReadHiveFile(store, kHiveStagingPath, g_hive_disk_buf, &probe_len) != HiveRead::Missing)
+        {
+            g_persist_blocked = true;
+            KLOG_WARN("win32/reg-hive", "hive store mounted after load holds a hive; persistence disabled this boot");
+            return HiveSaveResult::Blocked;
+        }
     }
     char* const buf = g_hive_io_buf;
     const u64 payload_len = FormatPayload(buf + kHiveHeaderBytes, kPayloadCap);
@@ -732,14 +893,13 @@ HiveSaveResult RegistryHiveSave()
     //     after RecoveryStaged): promote it to REGISTRY.HIV first.
     //   - else neither verifies: nothing durable to protect; the live pool
     //     supersedes both.
-    fat::DirEntry staging_entry;
-    if (fat::Fat32LookupPath(v, kHiveStagingPath, &staging_entry) && (staging_entry.attributes & 0x10) == 0)
+    if (StoreHasFile(store, kHiveStagingPath))
     {
         char* const disk = g_hive_disk_buf;
         u64 disk_len = 0;
-        const HiveRead hive = ReadHiveFile(v, kHivePath, disk, &disk_len);
+        const HiveRead hive = ReadHiveFile(store, kHivePath, disk, &disk_len);
         const HiveRead staging =
-            hive == HiveRead::Valid ? HiveRead::Missing : ReadHiveFile(v, kHiveStagingPath, disk, &disk_len);
+            hive == HiveRead::Valid ? HiveRead::Missing : ReadHiveFile(store, kHiveStagingPath, disk, &disk_len);
         if (hive == HiveRead::Unreadable || staging == HiveRead::Unreadable)
         {
             KLOG_WARN("win32/reg-hive", "REGISTRY.HIV save deferred; hive file unreadable");
@@ -747,10 +907,7 @@ HiveSaveResult RegistryHiveSave()
         }
         if (staging == HiveRead::Valid)
         {
-            const fat::Fat32ReplaceStatus promoted =
-                fat::Fat32ReplaceAtPathPreservingOld(v, kHivePath, kHiveStagingPath, disk, disk_len);
-            if (promoted != fat::Fat32ReplaceStatus::Committed &&
-                promoted != fat::Fat32ReplaceStatus::CommittedStagingRetained)
+            if (!ReplaceCommitted(StoreReplace(store, kHivePath, kHiveStagingPath, disk, disk_len)))
             {
                 KLOG_WARN("win32/reg-hive", "REGISTRY.HIV save deferred; REGISTRY.TMP promotion failed");
                 return HiveSaveResult::Failed;
@@ -760,24 +917,23 @@ HiveSaveResult RegistryHiveSave()
         {
             KLOG_WARN("win32/reg-hive", "superseding unverified REGISTRY.HIV/TMP with the live registry");
         }
-        (void)fat::Fat32DeleteAtPath(v, kHiveStagingPath);
+        (void)StoreRemove(store, kHiveStagingPath);
     }
-    const fat::Fat32ReplaceStatus replace =
-        fat::Fat32ReplaceAtPathPreservingOld(v, kHivePath, kHiveStagingPath, buf, len);
-    if (replace != fat::Fat32ReplaceStatus::Committed && replace != fat::Fat32ReplaceStatus::CommittedStagingRetained)
+    const HiveReplace replace = StoreReplace(store, kHivePath, kHiveStagingPath, buf, len);
+    if (!ReplaceCommitted(replace))
     {
         // g_last_payload is left alone so the next mutation retries the
         // write. The in-RAM value change stands (Windows registry writes are
         // lazily flushed too); the disk copy is still the previous hive.
-        if (replace == fat::Fat32ReplaceStatus::OldPreserved)
+        if (replace == HiveReplace::OldPreserved)
             KLOG_WARN("win32/reg-hive", "REGISTRY.HIV save not staged; previous hive preserved");
-        else if (replace == fat::Fat32ReplaceStatus::RecoveryStaged)
+        else if (replace == HiveReplace::RecoveryStaged)
             KLOG_WARN("win32/reg-hive", "REGISTRY.HIV commit failed; REGISTRY.TMP recovery retained");
         else
             KLOG_WARN("win32/reg-hive", "REGISTRY.HIV replacement rejected");
         return HiveSaveResult::Failed;
     }
-    if (replace == fat::Fat32ReplaceStatus::CommittedStagingRetained)
+    if (replace == HiveReplace::CommittedStagingRetained)
         KLOG_WARN("win32/reg-hive", "REGISTRY.HIV committed; REGISTRY.TMP cleanup deferred");
     for (u64 i = 0; i < payload_len; ++i)
     {
@@ -791,10 +947,10 @@ void RegistryHiveSelfTest()
 {
     using arch::SerialWrite;
     HiveMutexGuard guard;
-    const fat::Volume* v = fat::Fat32Volume(0);
-    if (v == nullptr)
+    const Store store = ResolveStore(StoreKind::None);
+    if (store.kind == StoreKind::None)
     {
-        SerialWrite("[reg-hive] self-test SKIP: no FAT32 volume\n");
+        SerialWrite("[reg-hive] self-test SKIP: no hive store (FAT32 volume 0 or DuetFS system volume)\n");
         return;
     }
 
@@ -921,8 +1077,40 @@ void RegistryHiveSelfTest()
         }
     }
 
+    // DuetFS system-volume backend: one verified replace on scratch names
+    // (never the operator's REGISTRY.HIV/TMP), read back, then removed.
+    if (ok && store.kind == StoreKind::SystemVolume)
+    {
+        constexpr const char kTestHive[] = "REGTEST.HIV";
+        constexpr const char kTestStaging[] = "REGTEST.TMP";
+        constexpr const char kTestPayload[] = "# reg-hive store self-test\n";
+        char* const frame = g_hive_disk_buf;
+        const u64 payload_len = sizeof(kTestPayload) - 1;
+        for (u64 i = 0; i < payload_len; ++i)
+            frame[kHiveHeaderBytes + i] = kTestPayload[i];
+        const u64 frame_len = SealHive(frame, payload_len);
+        (void)StoreRemove(store, kTestStaging); // a leftover from an interrupted self-test
+        u64 back_len = 0;
+        if (!ReplaceCommitted(StoreReplace(store, kTestHive, kTestStaging, frame, frame_len)) ||
+            ReadHiveFile(store, kTestHive, g_hive_io_buf, &back_len) != HiveRead::Valid || back_len != frame_len)
+        {
+            ok = false;
+            SerialWrite("[reg-hive] self-test FAILED: DuetFS system-volume store round-trip\n");
+        }
+        (void)StoreRemove(store, kTestHive);
+        (void)StoreRemove(store, kTestStaging);
+        if (ok)
+            SerialWrite("[reg-hive] self-test OK (DuetFS system-volume store round-trip)\n");
+    }
+
     SerialWrite(ok ? "[reg-hive] self-test OK (sidecar round-trip via REGISTRY.HIV format)\n"
                    : "[reg-hive] self-test FAILED\n");
+}
+
+void RegistryHiveSetSystemStore(HiveSystemStoreResolver resolve)
+{
+    HiveMutexGuard guard;
+    g_sysvol_resolve = resolve;
 }
 
 } // namespace duetos::subsystems::win32::registry

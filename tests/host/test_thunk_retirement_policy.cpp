@@ -6,10 +6,95 @@
 #include "host_test_helper.h"
 #include "subsystems/win32/thunk_retirement_policy.h"
 
+#include <cstddef>
+#include <cstdio>
+#include <fstream>
+#include <regex>
+#include <string>
+
+#ifndef DUETOS_THUNKS_TABLE_INC
+#error "DUETOS_THUNKS_TABLE_INC must point at kernel/subsystems/win32/thunks_table.inc"
+#endif
+
 using duetos::win32::IsRetiredKernel32ImportName;
 using duetos::win32::kRetiredKernel32Imports;
 using duetos::win32::RetiredNamedImportWouldFallBack;
 using duetos::win32::ThunkRetirementRequiresRealDll;
+
+namespace
+{
+// BOOL/BOOLEAN-returning security APIs whose TRUE asserts out-params hold a
+// verdict / random bytes: a constant fallback may only return 0.
+constexpr const char* kBoolSecurityImports[] = {
+    "AccessCheck",
+    "AccessCheckByType",
+    "AccessCheckByTypeResultList",
+    "AccessCheckAndAuditAlarmA",
+    "AccessCheckAndAuditAlarmW",
+    "CheckTokenMembership",
+    "PrivilegeCheck",
+    "SystemFunction036",
+    "RtlGenRandom",
+    "CryptGenRandom",
+};
+// NTSTATUS-returning RNG: 0 means success, so a zero pin is fail-open.
+constexpr const char* kStatusRngImports[] = {"BCryptGenRandom"};
+
+template <std::size_t N> bool InList(const std::string& n, const char* const (&list)[N])
+{
+    for (const char* item : list)
+    {
+        if (n == item)
+            return true;
+    }
+    return false;
+}
+
+// Text scan of the real table, so the rule holds even for rows a reviewer
+// never reads. kernel/subsystems/win32/thunks.cpp static_asserts the same.
+void SecurityThunksFailClosed()
+{
+    std::ifstream in(DUETOS_THUNKS_TABLE_INC);
+    EXPECT_TRUE(in.good());
+    if (!in.good())
+        return;
+    // Strip line comments so prose cannot masquerade as a row.
+    std::string stripped;
+    std::string line;
+    while (std::getline(in, line))
+    {
+        const std::size_t c = line.find("//");
+        stripped += (c == std::string::npos) ? line : line.substr(0, c);
+        stripped += '\n';
+    }
+    const std::regex row(R"re(\{\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*(kOff\w+)\s*\})re");
+    unsigned rows = 0;
+    unsigned security_rows = 0;
+    for (std::sregex_iterator it(stripped.begin(), stripped.end(), row), end; it != end; ++it)
+    {
+        ++rows;
+        const std::string dll = (*it)[1].str();
+        const std::string name = (*it)[2].str();
+        const std::string off = (*it)[3].str();
+        const bool is_bool = InList(name, kBoolSecurityImports);
+        const bool is_status = InList(name, kStatusRngImports);
+        if (is_bool || is_status)
+            ++security_rows;
+        const bool bool_bad = is_bool && off != "kOffPinReturn0" && off != "kOffReturnZero";
+        const bool status_bad =
+            is_status && (off == "kOffPinReturn0" || off == "kOffReturnZero" || off == "kOffPinHresultSOk");
+        if (bool_bad || status_bad)
+        {
+            std::fprintf(stderr, "fail-open security thunk row: {%s, %s, %s}\n", dll.c_str(), name.c_str(),
+                         off.c_str());
+            EXPECT_TRUE(false);
+        }
+    }
+    // Parser-rot guards: a regex miss must not pass vacuously.
+    EXPECT_TRUE(rows > 500u);
+    EXPECT_TRUE(security_rows > 0u);
+}
+} // namespace
 
 int main()
 {
@@ -54,6 +139,8 @@ int main()
     EXPECT_FALSE(RetiredNamedImportWouldFallBack(false, false, false, "getlasterror"));
     EXPECT_FALSE(RetiredNamedImportWouldFallBack(false, false, false, "GetLastErrorEx"));
     EXPECT_FALSE(RetiredNamedImportWouldFallBack(false, false, false, nullptr));
+
+    SecurityThunksFailClosed();
 
     return duetos_host_test::finish_main("thunk_retirement_policy");
 }

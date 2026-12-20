@@ -140,6 +140,7 @@
 #include "generated_cxxeh_pe.h"
 #include "generated_msvcp_pe.h"
 #include "generated_seh_try_pe.h"
+#include "generated_seh_try_ucrt_pe.h"
 #include "generated_sync_smoke_pe.h"
 #include "generated_pe32_smoke_pe.h"
 #include "generated_iphlpapi_smoke_pe.h"
@@ -160,6 +161,7 @@
 #include "generated_stackgrow_smoke_pe.h"
 #include "generated_stackguard_smoke_pe.h"
 #include "generated_guard_smoke_pe.h"
+#include "generated_dpi_smoke_pe.h"
 #include "generated_console_smoke_pe.h"
 #include "generated_critsec_smoke_pe.h"
 #include "generated_crt_smoke_pe.h"
@@ -2391,6 +2393,10 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     // (0x80000001), verifies the exception record, and confirms the
     // guard is one-shot.
     PE_COMPAT("ring3-guard-smoke", kBinGuardSmokeBytes, Always, true),
+    // Win32 DPI awareness (L09 C6): one kernel-held per-process value that
+    // user32 and shcore share; a manifest-less PE starts unaware, the first
+    // Set* wins, and every later Set* is refused.
+    PE_COMPAT("ring3-dpi-smoke", kBinDpiSmokeBytes, Always, true),
     PE_COMPAT("ring3-console-smoke", kBinConsoleSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-datetime-smoke", kBinDatetimeSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-locale-smoke", kBinLocaleSmokeBytes, BareMetal, true),
@@ -3343,6 +3349,12 @@ void StartRing3SmokeTask()
         // express. Prints [seh_try] RESULT PASS on success.
         SpawnPeFile("ring3-seh-try-pe", fs::generated::kBinSehTryPeBytes, fs::generated::kBinSehTryPeBytes_len,
                     CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
+        // Same test with __C_specific_handler imported from
+        // ucrtbase.dll, whose export is a PE forwarder to the ntdll
+        // walker. Prints [seh_try_ucrt] RESULT PASS on success.
+        SpawnPeFile("ring3-seh-try-ucrt-pe", fs::generated::kBinSehTryUcrtPeBytes,
+                    fs::generated::kBinSehTryUcrtPeBytes_len, CapSetTrusted(), fs::RamfsTrustedRoot(),
+                    mm::kFrameBudgetTrusted, kTickBudgetTrusted);
         // Slice 6: real MSVC C++ EH. Drives vcruntime140's
         // __CxxFrameHandler3 + _CxxThrowException over the ntdll
         // two-pass dispatch/unwind engine: int/class throw+catch,

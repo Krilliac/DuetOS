@@ -845,7 +845,9 @@
     {"bcrypt.dll", "BCryptFinishHash", kOffReturnStatusNotImpl}, {"bcrypt.dll", "BCryptDestroyHash", kOffPinReturn0},
     {"bcrypt.dll", "BCryptGetProperty", kOffReturnStatusNotImpl},
     // advapi32 has a legacy crypto entry that some CRT builds probe.
-    {"advapi32.dll", "SystemFunction036", kOffPinReturn1}, // RtlGenRandom — return TRUE, buf untouched
+    // RtlGenRandom fallback: FALSE (buffer NOT filled). TRUE would hand the
+    // caller uninitialised bytes as CSPRNG output. Real path: advapi32.dll.
+    {"advapi32.dll", "SystemFunction036", kOffPinReturn0},
 
     // dbghelp.dll — symbolic debugging. Everything stubbed to
     // "not available"; programs usually fall back to raw addresses.
@@ -1544,8 +1546,15 @@
     {"kernel32.dll", "SetFilePointer", kOffPinReturn0},
 
     // ---- ADVAPI32 security / token / event tracing ----
-    {"advapi32.dll", "AccessCheck", kOffPinReturn1}, // grant access
-    {"advapi32.dll", "CheckTokenMembership", kOffPinReturn1},
+    // Access decisions fail CLOSED. advapi32.dll exports the real
+    // implementations and ResolveImports binds a preloaded DLL's EAT first,
+    // so these rows run only when advapi32.dll is absent. A TRUE here
+    // reported success with *AccessStatus / *IsMember never written.
+    // thunks.cpp (SecurityFallbacksFailClosed) and
+    // test_thunk_retirement_policy forbid success pins on these families.
+    // GAP: FALSE without SetLastError(ERROR_ACCESS_DENIED) — revisit if a FALSE+last-error thunk lands.
+    {"advapi32.dll", "AccessCheck", kOffPinReturn0},
+    {"advapi32.dll", "CheckTokenMembership", kOffPinReturn0},
     {"advapi32.dll", "OpenServiceW", kOffPinReturn0}, // NULL handle
     {"advapi32.dll", "OpenServiceA", kOffPinReturn0},
     {"advapi32.dll", "GetSecurityInfo", kOffPinReturn0}, // ERROR_SUCCESS
@@ -1676,25 +1685,27 @@
     {"msvcrt.dll", "_get_initial_environment", kOffGetInitialEnv},
     // SEH language-handler disposition.
     //
-    // __C_specific_handler is the x64 personality routine the
-    // unwinder calls for a frame with __try/__except; its return
-    // value is an EXCEPTION_DISPOSITION, where
-    // ExceptionContinueExecution == 0 and ExceptionContinueSearch
-    // == 1. These rows previously returned 0, telling ntdll's
-    // dispatcher to RESUME AT THE FAULTING INSTRUCTION — an
-    // unbounded fault loop on any real exception. 1 is the honest
-    // "this frame does not handle it, keep walking" answer, and
-    // matches the userland vcruntime140 shim.
+    // __C_specific_handler is the x64 personality routine; the real
+    // implementation is ntdll!__C_specific_handler (ntdll_dispatch.c).
+    // vcruntime140.dll, msvcrt.dll and ucrtbase.dll (and through
+    // apiset_static.cpp api-ms-win-crt-{runtime,private}-l1) export it as
+    // PE forwarders to that walker, so ResolveImports binds the DLL EAT and
+    // these two rows are dead fallbacks. They stay as the bounded failure
+    // mode: 0 (ExceptionContinueExecution) would re-run the faulting
+    // instruction forever, while 1 (ExceptionContinueSearch) walks to the
+    // unhandled path and exits with the exception code.
+    // tools/test/check-seh-handler-routing.sh pins the forwarders and these
+    // rows; the seh_try_ucrt_pe smoke binds the ucrtbase forwarder.
     //
-    // STUB: the frame's __except filters and handlers never run;
-    // every exception walks past to the unhandled path.
+    // STUB: fallback only (reached if no preloaded host exports the name):
+    // the frame's __except filters and __finally handlers are skipped.
     {"api-ms-win-crt-runtime-l1-1-0.dll", "__C_specific_handler", kOffPinReturn1},
     {"ucrtbase.dll", "abort", kOffTerminate}, {"ucrtbase.dll", "_set_invalid_parameter_handler", kOffPinReturn0},
     {"ucrtbase.dll", "_clearfp", kOffPinReturn0}, {"ucrtbase.dll", "_statusfp", kOffPinReturn0},
     {"ucrtbase.dll", "__C_specific_handler", kOffPinReturn1},
     // vcruntime140.dll!__C_specific_handler is a PE forwarder to
-    // ntdll's real walker now, so no fallback row (see the msvcrt
-    // SEH block below for why ContinueSearch is the wrong fallback).
+    // ntdll's real walker, so no fallback row (see the msvcrt SEH block
+    // below).
     {"msvcrt.dll", "abort", kOffTerminate},
     {"msvcrt.dll", "_set_invalid_parameter_handler", kOffPinReturn0}, {"msvcrt.dll", "_clearfp", kOffPinReturn0},
     {"msvcrt.dll", "_statusfp", kOffPinReturn0}, {"msvcrt.dll", "_controlfp", kOffPinReturn0},

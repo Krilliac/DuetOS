@@ -51,6 +51,7 @@
 #include "proc/process.h"
 #include "sched/sched.h"
 #include "security/guard_exploit_load.h"
+#include "subsystems/win32/dpi_awareness_policy.h"
 #include "subsystems/win32/heap.h"
 #include "subsystems/win32/thunk_retirement_policy.h"
 #include "test/smoke_profile.h"
@@ -2081,6 +2082,10 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     if (!streaming)
     {
         proc->manifest = duetos::core::ParseManifestFromPe(pe_bytes, pe_len);
+        // The process is not published yet, so a plain store is safe. user32 /
+        // shcore read it back through SYS_WIN32_DPI_AWARENESS (dpi_syscall.cpp).
+        proc->win32_dpi_state =
+            ::duetos::subsystems::win32::DpiStateFromManifest(static_cast<u8>(proc->manifest.dpi_awareness));
     }
     // Per-process Win32 heap. Only initialised for PEs that
     // actually imported anything — a freestanding PE like

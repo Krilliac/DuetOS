@@ -10,6 +10,7 @@
 #include "proc/credentials.h"
 #include "proc/linux_sigqueue.h"
 #include "proc/resource_domain.h"
+#include "proc/tls_layout_gate.h"
 #include "proc/user_stack.h"
 #include "sched/sched.h"
 #include "subsystems/linux/linux_caps.h"
@@ -1562,6 +1563,14 @@ struct Process
     u32 tls_module_count;
     u32 _static_tls_pad;
     TlsModuleDesc tls_modules[kTlsMaxModules];
+    // Runtime static-TLS layout gate (proc/tls_layout_gate.h) and, per
+    // Win32 thread slot, the row `generation` whose TEB/TLS build last
+    // committed through it. Both guarded by static_tls_lock, NOT
+    // win32_thread_lock: the gate code takes the two one after the other and
+    // never nests them. A commit gen that differs from the row's current
+    // generation (slot reused, or not yet committed) means "not committed".
+    TlsLayoutGate tls_layout;
+    u64 win32_thread_tls_commit_gen[kWin32ThreadCap];
 
     // Win32 VirtualAlloc arena — backs VirtualAlloc /
     // VirtualFree / VirtualProtect / SYS_VMAP / fiber stacks.
@@ -2150,6 +2159,14 @@ struct Process
     // no manifest present, AsInvoker, DPI-unaware). The canonical
     // type lives in `kernel/loader/manifest.h`.
     ManifestInfo manifest;
+
+    // Win32 DPI awareness (subsystems/win32/dpi_awareness_policy.h): low 2
+    // bits = value (0 unaware, 1 system, 2 per-monitor, 3 per-monitor V2),
+    // 0x80 = locked (fixed by the manifest or the first Set* API). Seeded in
+    // SpawnPeCommon from `manifest` before the process is published; after
+    // that it is read and CASed only through SYS_WIN32_DPI_AWARENESS
+    // (dpi_syscall.cpp), with __atomic builtins.
+    u8 win32_dpi_state = 0;
 
     u64 refcount;
 };

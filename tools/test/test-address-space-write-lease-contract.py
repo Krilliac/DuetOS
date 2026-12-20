@@ -90,13 +90,22 @@ class AddressSpaceWriteLeaseContract(unittest.TestCase):
         direct_signatures = (
             "bool AddressSpaceCommitUserReservationReplacingOwnedRange(",
             "bool AddressSpaceReleaseUserReservation(",
-            "bool AddressSpaceProtectUserPage(",
+            "bool ProtectOwnedUserLeaf(",
             "bool UnmapBorrowedRange(",
             "bool UnmapOwnedUserPageInternal(",
         )
         for signature in direct_signatures:
             with self.subTest(signature=signature):
                 self.assertIn("RangeOverlapsWriteLease", function_body(SOURCE, signature))
+
+        # Public single-page protect entry points delegate to ProtectOwnedUserLeaf,
+        # which checks RangeOverlapsWriteLease under mutation_lock before rewriting the PTE.
+        for delegating_sig in (
+            "bool AddressSpaceProtectUserPage(",
+            "bool AddressSpaceProtectUserPageNoAccess(",
+        ):
+            with self.subTest(signature=delegating_sig):
+                self.assertIn("ProtectOwnedUserLeaf(", function_body(SOURCE, delegating_sig))
 
         # Public single-page unmap entry points delegate to the shared helper,
         # which checks RangeOverlapsWriteLease under mutation_lock before detaching.

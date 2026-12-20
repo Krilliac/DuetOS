@@ -192,6 +192,7 @@ declare -A APPS=(
     [stackguard_smoke]="-lkernel32 -Xlinker --stack -Xlinker 131072,4096"
     [console4_smoke]="-lkernel32"
     [guard_smoke]="-lkernel32 -lntdll"
+    [dpi_smoke]="-lkernel32"
 )
 
 for app in "${!APPS[@]}"; do

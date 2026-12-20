@@ -2600,6 +2600,19 @@ enum SyscallNumber : u64
     // (0xC00000BB), STATUS_ACCESS_DENIED (0xC0000022; read-only volume or a
     // canary / persistence wall), STATUS_UNSUCCESSFUL (0xC0000001).
     SYS_FILE_SET_MODE = 245,
+
+    // SYS_WIN32_DPI_AWARENESS - per-process Win32 DPI awareness, the one
+    // kernel-held source of truth user32 (IsProcessDPIAware,
+    // SetProcessDPIAware, SetProcessDpiAwarenessContext) and shcore
+    // (Get/SetProcessDpiAwareness) share.
+    //   rdi = op (low 32 bits): 0 GET, 1 SET
+    //   rsi = value for SET (low 32 bits): 0 unaware, 1 system,
+    //         2 per-monitor, 3 per-monitor V2
+    // Returns the state byte (value | 0x80 once locked by the manifest or the
+    // first SET), or -1 (invalid op / value) / -2 (already set). Unprivileged:
+    // it touches only the caller's own Process::win32_dpi_state
+    // (subsystems/win32/dpi_syscall.cpp, policy dpi_awareness_policy.h).
+    SYS_WIN32_DPI_AWARENESS = 246,
 };
 
 // Vulkan syscall op-codes. Used as the `rdi` value to SYS_VK_CALL

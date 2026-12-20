@@ -17,8 +17,11 @@ typedef void* HMONITOR;
 
 #define S_OK 0
 #define E_INVALIDARG ((HRESULT)0x80070057u)
+#define E_ACCESSDENIED ((HRESULT)0x80070005u)
 
-static int g_dpi_awareness = 2; /* PROCESS_PER_MONITOR_DPI_AWARE */
+/* DPI awareness is kernel-held per process and shared with user32
+ * (SYS_WIN32_DPI_AWARENESS): seeded from the manifest, set at most once. */
+#include "../common/duet_dpi.h"
 
 __declspec(dllexport) HRESULT GetDpiForMonitor(HMONITOR hmonitor, int dpiType, UINT* dpiX, UINT* dpiY)
 {
@@ -33,16 +36,26 @@ __declspec(dllexport) HRESULT GetDpiForMonitor(HMONITOR hmonitor, int dpiType, U
 
 __declspec(dllexport) HRESULT SetProcessDpiAwareness(int value)
 {
-    g_dpi_awareness = value;
-    return S_OK;
+    /* PROCESS_DPI_AWARENESS: 0 unaware, 1 system, 2 per-monitor. Per-monitor
+     * V2 is reachable only through SetProcessDpiAwarenessContext or the
+     * manifest, as on Windows. */
+    if (value < 0 || value > 2)
+        return E_INVALIDARG;
+    const long long r = duet_dpi_syscall(DUET_DPI_OP_SET, (unsigned long long)value);
+    if (r == DUET_DPI_ERR_ALREADY_SET)
+        return E_ACCESSDENIED;
+    return r < 0 ? E_INVALIDARG : S_OK;
 }
 
 __declspec(dllexport) HRESULT GetProcessDpiAwareness(HANDLE hprocess, int* value)
 {
+    /* GAP: a handle other than the caller's is answered with the caller's
+     * awareness (no cross-process DPI query) -- revisit with OpenProcess
+     * PROCESS_QUERY_INFORMATION rights. */
     (void)hprocess;
     if (!value)
         return E_INVALIDARG;
-    *value = g_dpi_awareness;
+    *value = duet_dpi_process_awareness(duet_dpi_syscall(DUET_DPI_OP_GET, 0ull));
     return S_OK;
 }
 

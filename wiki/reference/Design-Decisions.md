@@ -18447,3 +18447,69 @@ Lane L10, `linux-subsystem-syscalls:stat-no-timestamps`. Linux `stat` reported 0
 Rows use a new key kind, `kKindLinuxPath`: {process root identity, canonical root-jailed Linux path}, compared case-sensitively, with `creation` holding ctime. Rejected: (a) a backend-object key shared with the Win32 rows (`FileTimesForProcess` shape), which would make a Linux write visible to Win32 `GetFileTime` and remove root aliasing, because it needs a resolver from a canonical Linux path to the FAT32 / RamVol / DuetFS / NTFS identity that does not exist yet and each backend names its fd path differently (FAT32 fds carry a volume-relative leaf). The cost is the recorded GAP: Win32 and Linux times for one file are separate rows, hard links keep one row per name, and a directory rename does not carry its children. (b) Per-backend persistent times, which need on-disk format work for DuetFS and RamVol; the overlay is boot-session only. (c) Keying by (st_dev, st_ino), because FAT32 and RamVol inode numbers are not stable across the paths a file is reached by.
 
 Rejected for ctime: mirroring mtime (it moves backwards after `utimensat` to an old date, which breaks backup tools). The row's `creation` slot holds the change time, set to now on every store, write and create.
+
+### PE reloc block validation has one classifier and one walker (2026-12-20, L09-win32-loader-subsystem)
+
+`kernel/loader/pe_reloc_block.h` holds `ClassifyPeRelocBlock` and the file-bytes walker `PeWalkRelocBlocks`. Three of the four inline copies had drifted to testing the size before the all-zero terminator, so a `.reloc` directory whose size covered trailing zero padding was rejected on the file-bytes paths but accepted on the mapped path. Odd `SizeOfBlock` is rejected on every path. That is a deliberate deviation from Windows, which truncates the entry count; revisit only if a real image needs it.
+
+Rejected:
+- Per-walker inline checks: they drift, and a host test of a helper that the kernel loop does not call proves nothing.
+- Tolerating odd sizes by truncation (the Windows behaviour): the mapped path already rejected them, and one verdict across paths matters more than matching a malformed-image quirk.
+
+### Fallback thunks for access-decision and RNG APIs fail closed (2026-12-20, L09-win32-loader-subsystem)
+
+A thunk row for `AccessCheck*`, `CheckTokenMembership`, `PrivilegeCheck` or `SystemFunction036` / `RtlGenRandom` / `CryptGenRandom` may only route to a FALSE/0 returner, and an NTSTATUS-shaped RNG (`BCryptGenRandom`) may never route to 0 (STATUS_SUCCESS). A constant thunk cannot write the verdict or fill the buffer, so TRUE told the caller to trust uninitialised memory. Enforced at compile time (`SecurityFallbacksFailClosed` in `thunks.cpp`) and by `test_thunk_retirement_policy`, which scans the table text.
+
+Rejected:
+- Closest-shape success pins, even as dead fallbacks: the row is reachable whenever a PE64 spawns without advapi32.dll preloaded.
+- A new hand-assembled FALSE + `SetLastError(ERROR_ACCESS_DENIED)` thunk: wrong bytes there would corrupt every caller that reaches it; the missing last error is a recorded GAP instead.
+- Flipping `AdjustTokenPrivileges`: it grants nothing (kernel cap gates are authoritative) and SeDebugPrivilege-enabling apps rely on its success.
+
+### One __C_specific_handler (SEH) (2026-12-20, L09-win32-loader-subsystem)
+
+The x64 personality routine exists once, in ntdll (`ntdll_dispatch.c`). `vcruntime140.dll`, `msvcrt.dll` and `ucrtbase.dll` export it as PE forwarders (`/export:__C_specific_handler=ntdll.__C_specific_handler`). ucrtbase lacked the forwarder, so an image importing `ucrtbase.dll!__C_specific_handler` bound the kernel thunk fallback, which returns ExceptionContinueSearch and skips every `__except` and `__finally`. Thunk fallback rows for the name may only be `kOffPinReturn1`.
+
+Rejected:
+- Per-DLL walker copies: two walkers drift, and the ntdll one is the one the dispatcher is tested against.
+- A 0 pin (ExceptionContinueExecution): re-runs the faulting instruction forever.
+- Deleting the dead fallback rows: a miss would land on the miss-logger, whose return value is not a valid disposition. (The msvcrt rows were deleted earlier for loudness; the ucrtbase and api-set rows stay because those names are also reached by the api-set heuristic.)
+
+Enforced by `tools/test/check-seh-handler-routing.sh` (ctest `seh_handler_routing`) and the `seh_try_ucrt_pe` smoke.
+
+
+### Win32 runtime static TLS vs thread creation: a layout gate, not a lock (2026-12-20, L09-win32-loader-subsystem)
+
+`PeSetupRuntimeDllTls` and `PeRollbackRuntimeDllTls` bracket themselves with a seqlock-style `{gen, busy}` gate (`proc/tls_layout_gate.h`) under `Process::static_tls_lock`. A creating Win32 thread snapshots `gen` while the gate is idle, builds its TLS, and commits (stores its row generation in `win32_thread_tls_commit_gen`) only if `gen` is unchanged; otherwise it unmaps the build and rebuilds. The loader's fix-up set is `live and (committed or not creating)`. No lock is held across `SchedCreateUserPrepared`, and `static_tls_lock` and `win32_thread_lock` are taken one after the other, never nested.
+
+Rejected:
+- Holding `dll_load_lock` across `SchedCreateUserPrepared`: it inverts the loader's `vm_transaction_lock -> dll_load_lock` order.
+- Having the loader wait for `creating` threads: unbounded, and deadlock-prone when a creator waits on `vm_transaction_lock`.
+- Flipping `creating` inside the prepare callback with a fixed retry count: it nests `static_tls_lock -> win32_thread_lock` and still leaves the window between task publication and the flip.
+
+### Registry hive on the DuetFS system volume when there is no FAT32 volume 0 (2026-12-20, L09-win32-loader-subsystem)
+
+Owner decision OD-15. The hive store is FAT32 volume 0 when mounted, otherwise the DuetFS system volume: the single on-disk DuetFS mount that carries `/etc/installed`. The DuetFS backend sits behind a `HiveFileOps` table (`registry_hive_store.h`) registered at boot, and its replace (`HiveReplaceViaFileOps`) keeps the FAT32 contract: a staging file whose bytes differ is never truncated, an identical one is promoted without a rewrite, and the old hive is unlinked only after the staging copy verifies, so a crash before the rename leaves the recovery copy load already handles. Only the store kind is latched in `registry_hive.cpp`, while the DuetFS system-volume resolver (`registry_hive_sysvol.cpp`) additionally latches the resolved volume's `(mount_handle, BlockDeviceGeneration)` on first resolution and verifies it on every re-resolve and I/O operation so a replacement disk reusing the same numeric handle cannot substitute for the system volume. A store that appears after load is adopted only while it holds no hive file. With no store, `RegFlushKey` / `NtFlushKey` return `STATUS_REGISTRY_IO_FAILED`.
+
+Rejected:
+- DuetFS first with a FAT32 migration: a new migration path and test matrix for no gain on installs that already persist.
+- `STATUS_SUCCESS` from a flush on a volatile registry (Windows-like for volatile keys): it claims durability that does not exist. Risk accepted: an installer that checks the flush result fails on a ramfs-only live boot.
+- Picking the first of two installed DuetFS volumes: it could write one install's hive onto another; no store is chosen instead.
+- Caching the volume pointer for the boot: a removable FAT32 volume 0 that unmounts would leave it dangling.
+
+### Win32 PAGE_NOACCESS and armed PAGE_GUARD are supervisor-only present leaves (2026-12-20, L09-win32-loader-subsystem)
+
+x86-64 has no "not readable" PTE bit, so the old mapping (Present + User, Writable dropped) let ring 3 read both kinds of page. They are now a Present leaf with kPageUser and kPageWritable cleared and NX set (`mm::UserPteFlagsForNoAccess`, applied by `AddressSpaceProtectUserPageNoAccess`). The frame stays in the owned-frame ledger, so unmap, decommit and teardown are unchanged. Every ring-3 access faults with P=1. The user-fault resolver already returns NotHandled for a non-User leaf, so the leaf is never demand-filled, and stack growth only acts on not-present faults. The kernel's user-copy walkers require Present + User, so a syscall cannot read the page either. The #PF path already offers every ring-3 fault to `Win32VmapPageGuardClear`, so reads reach the one-shot guard clear without a traps.cpp change. The policy table lives in `subsystems/win32/win32_page_prot.h`.
+
+Rejected:
+- A not-present leaf carrying a software marker bit (the critique's plan): every one of the roughly 110 `kPagePresent` tests in `address_space.cpp` and `paging.cpp` would need an audit for "owns a frame" against "the CPU may cache it". The demand-fill, file-fill and stack-growth paths would treat the leaf as empty, and the Linux PROT_NONE path would have to be gated in traps.cpp. It also puts a live frame address in a not-present PTE.
+- Protection keys (PKU): not present on every target CPU, and they need per-thread PKRU switching.
+- Decommitting the page and stashing its contents: a copy on every arm and every clear.
+
+### Win32 DPI awareness is a kernel-held per-process value with its own syscall (2026-12-20, L09-win32-loader-subsystem)
+
+user32 and shcore must give the same answer, and Windows lets a process set its awareness once. A DLL-private global can model neither: shcore defaulted to per-monitor aware, so a manifest-less PE was told it was scaled, and user32's setter was invisible to shcore. The value is now one byte on `core::Process` (`win32_dpi_state`: value in the low two bits, locked bit 7). `SpawnPeCommon` seeds it from the parsed manifest. It is read and compare-and-swapped through the new `SYS_WIN32_DPI_AWARENESS` (246). The syscall is unprivileged because it touches only the caller's own state. The handler reads only the low 32 bits of op and value, since PE32 callers leave the upper halves undefined.
+
+Rejected:
+- New selectors on `SYS_COMPAT_QUERY` (206): that syscall is read-only and keyed to the app-compat sidecar, and set-once semantics would add write behaviour to a query.
+- A PEB or shared-page field written by userland: set-once across threads and across two DLLs needs an atomic compare-and-swap that the kernel owns. A userland flag lets a racing second Set* win.
+- Keeping the DLL globals and syncing them: two copies of one fact always drift (CLAUDE.md rule 6).

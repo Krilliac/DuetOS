@@ -60,13 +60,22 @@ thread, and only then publishes the slot; any failure before the publish
 (including one live thread whose block cannot be mapped) unwinds the
 unpublished slot through `UnwindRuntimeTlsSlotBlocks` and fails the load, so
 a thread created concurrently can never snapshot a descriptor that is then
-rolled back, and a retry reuses the slot cleanly. Known race (GAP in
-`pe_loader.cpp`): a secondary thread still being created is skipped by the
-backfill, because `DoThreadCreate` snapshots the TLS module table once without
-`dll_load_lock`; it can miss a slot published after its snapshot, and the
-callers' own rollbacks after a successful setup (SxS bind failure, image-table
-full, a `FALSE` `DllMain` batch) can still leave such a thread with a
-rolled-back descriptor. The `customdll2.dll` fixture imports
+rolled back, and a retry reuses the slot cleanly. Runtime static-TLS install
+and rollback run inside a `TlsLayoutChangeScope`, the busy half of a
+`{gen, busy}` layout gate (`proc/tls_layout_gate.h`) guarded by
+`static_tls_lock`. While a scope is live no Win32 thread can commit its TLS
+build: `DoThreadCreate` (`SetupPerThreadTlsCommitted`) snapshots `gen` with the
+gate idle, builds its TEB / TLS array / blocks / trampoline, and records the
+commit (the row generation) only if `gen` is unchanged; otherwise it unmaps the
+build and rebuilds. The loader therefore fixes up exactly the threads that
+committed before its change, plus published threads, and a thread still being
+created picks up the final layout itself. The model test
+`tests/host/test_tls_layout_gate.cpp` enumerates every interleaving of one
+loader against two creators. Remaining GAP (`pe_loader.cpp`): a caller's
+rollback after a successful setup (SxS bind failure, image-table full, a
+`FALSE` `DllMain` batch) cannot retract TLS callbacks already baked into the
+start trampoline of a thread that committed after the publish. PE32 processes
+never install a runtime static-TLS slot, so their thread path is ungated. The `customdll2.dll` fixture imports
 `kernel32!GetTickCount` and exercises attach/detach/`FALSE`-rollback;
 `module_smoke` calls that import through a dynamically resolved export, so a
 mapped-but-unbound DLL faults instead of printing the `runtime-dll-iat PASS`
@@ -160,8 +169,18 @@ layer does not expose yet.
    flags from `Characteristics` (`MEM_EXECUTE`, `MEM_WRITE`,
    `MEM_READ`). W^X is enforced — a section requesting both write +
    execute is rejected at map time.
-6. **Apply relocations**: DIR64-style base relocations (only `IMAGE_REL_BASED_DIR64`
-   is honoured; others are inert in PE32+).
+6. **Apply relocations**: `IMAGE_REL_BASED_DIR64` (PE32+) and
+   `IMAGE_REL_BASED_HIGHLOW` (PE32) entries are applied; `ABSOLUTE` is padding;
+   any other type rejects the image. Every block header goes through one
+   classifier, `ClassifyPeRelocBlock` in `kernel/loader/pe_reloc_block.h`. The
+   two file-bytes walkers (pe_loader `ApplyRelocations`, dll_loader
+   `ApplyRelocations`) run the shared `PeWalkRelocBlocks` loop;
+   `ApplyRelocationsFromMappedAs` and `ReportRelocs` call the classifier from
+   their own loops. An all-zero header ends the list even when
+   `DataDirectory[5].Size` covers trailing zero padding. A block is rejected
+   when it is under 8 bytes, has an odd size, or overruns the directory, so
+   the streaming and in-memory paths accept exactly the same images
+   (host test `pe_reloc_block`).
 7. **Walk imports**: for each `(dll_name, func_name | ordinal)`:
    - Look up `dll_name` in the per-process DLL table.
    - Resolve the export by name (binary search) or by ordinal

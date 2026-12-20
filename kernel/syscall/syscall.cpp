@@ -103,6 +103,7 @@
 #include "util/nospec.h"
 #include "subsystems/win32/fiber_syscall.h"
 #include "subsystems/win32/tls_syscall.h"
+#include "subsystems/win32/dpi_syscall.h"
 #include "subsystems/win32/file_syscall.h"
 #include "subsystems/win32/thread_syscall.h"
 #include "subsystems/win32/mutex_syscall.h"
@@ -402,6 +403,7 @@ constexpr u32 kMemCommit = 0x1000;
 constexpr u32 kMemFree = 0x10000;
 constexpr u32 kMemPrivate = 0x20000;
 // Win32 PAGE_* protection constants (subset VirtualQuery reports).
+constexpr u32 kPageNoAccess = 0x01;
 constexpr u32 kPageReadOnly = 0x02;
 constexpr u32 kPageReadWrite = 0x04;
 constexpr u32 kPageExecuteRead = 0x20;
@@ -1057,7 +1059,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
             const bool writable = (pte & mm::kPageWritable) != 0;
             const bool executable = (pte & mm::kPageNoExecute) == 0;
             u32 prot;
-            if (writable)
+            if ((pte & mm::kPagePresent) != 0 && (pte & mm::kPageUser) == 0)
+                prot = kPageNoAccess; // supervisor-only no-access leaf (PAGE_NOACCESS / armed PAGE_GUARD)
+            else if (writable)
                 prot = executable ? kPageExecuteReadWrite : kPageReadWrite;
             else
                 prot = executable ? kPageExecuteRead : kPageReadOnly;
@@ -3728,6 +3732,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
         return;
     case SYS_FILE_SET_MODE:
         subsystems::win32::DoFileSetMode(frame);
+        return;
+    case SYS_WIN32_DPI_AWARENESS:
+        subsystems::win32::DoDpiAwareness(frame);
         return;
     case SYS_FILE_TRUNCATE:
         subsystems::win32::DoFileTruncate(frame);

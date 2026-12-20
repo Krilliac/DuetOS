@@ -112,8 +112,11 @@ class LoaderImagePatchVmReceiptContract(unittest.TestCase):
         self.assertIn("flags |= kPageNoExecute", section)
 
     def test_protect_cannot_cross_live_loader_reservation(self) -> None:
-        protect = body_for(self.address_space, r"\bAddressSpaceProtectUserPage\s*\(")
-        self.assertIn("RangeOverlapsReservation", protect)
+        protect_leaf = body_for(self.address_space, r"\bProtectOwnedUserLeaf\s*\(")
+        self.assertIn("RangeOverlapsReservation", protect_leaf)
+        for sig in (r"\bAddressSpaceProtectUserPage\s*\(", r"\bAddressSpaceProtectUserPageNoAccess\s*\("):
+            with self.subTest(signature=sig):
+                self.assertIn("ProtectOwnedUserLeaf(", body_for(self.address_space, sig))
 
 
 if __name__ == "__main__":

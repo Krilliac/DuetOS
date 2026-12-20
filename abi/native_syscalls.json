@@ -9402,6 +9402,45 @@
       ],
       "returns": "an NT status: 0 on success, STATUS_INVALID_PARAMETER, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_NOT_SUPPORTED (a backend that stores no mode), STATUS_ACCESS_DENIED (read-only volume or canary wall), STATUS_UNSUCCESSFUL",
       "summary": "SYS_FILE_SET_MODE: masked permission-bit update used by SetFileAttributes(FILE_ATTRIBUTE_READONLY). rdi = path, rsi = path length, rdx = clear_bits, r10 = set_bits; the stored DuetFS mode becomes (mode & ~clear_bits) | set_bits in one locked read-modify-write. Only DuetFS stores a mode; every other backend returns STATUS_NOT_SUPPORTED. Metadata only: capability-based authority is unchanged. Requires kCapFsWrite."
+    },
+    {
+      "number": 246,
+      "name": "SYS_WIN32_DPI_AWARENESS",
+      "status": "implemented",
+      "authorization": {
+        "mode": "dynamic",
+        "capabilities": [],
+        "owner": "kernel/syscall/syscall.cpp",
+        "rationale": "The dispatcher or delegated handler owns argument-dependent or intentionally open policy."
+      },
+      "object_rights": {
+        "mode": "none",
+        "rights": [],
+        "owner": "none",
+        "rationale": "Reads and compare-and-swaps only the calling process's own Process::win32_dpi_state; no handle argument."
+      },
+      "trace": {
+        "category": "process",
+        "sensitive": false
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "scalar"
+      },
+      "arguments": [
+        {
+          "register": "rdi",
+          "kind": "scalar",
+          "description": "op, low 32 bits: 0 GET, 1 SET"
+        },
+        {
+          "register": "rsi",
+          "kind": "scalar",
+          "description": "value for SET, low 32 bits: 0 unaware, 1 system, 2 per-monitor, 3 per-monitor V2"
+        }
+      ],
+      "returns": "the state byte (value | 0x80 once locked), or -1 (invalid op or value) / -2 (already set by the manifest or an earlier SET)",
+      "summary": "SYS_WIN32_DPI_AWARENESS: per-process Win32 DPI awareness shared by user32 and shcore. Seeded from the RT_MANIFEST at spawn (a non-unaware manifest locks it); the first successful SET locks it otherwise. Lock-free CAS on the caller's own state; unprivileged."
     }
   ]
 }

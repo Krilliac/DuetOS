@@ -105,7 +105,9 @@ class LinuxMmapVmReceiptContractTests(unittest.TestCase):
         cls.mincore = function_body(SOURCE, "DoMincore")
         cls.copy_range = function_body(SOURCE, "CopyUserRangeOverlapSafe")
         cls.replace = function_body(ADDRESS_SPACE_SOURCE, "AddressSpaceCommitUserReservationReplacingOwnedRange")
+        cls.protect_leaf = function_body(ADDRESS_SPACE_SOURCE, "ProtectOwnedUserLeaf")
         cls.protect = function_body(ADDRESS_SPACE_SOURCE, "AddressSpaceProtectUserPage")
+        cls.protect_noaccess = function_body(ADDRESS_SPACE_SOURCE, "AddressSpaceProtectUserPageNoAccess")
 
     def test_parser_rejects_comment_and_literal_decoys(self) -> None:
         hostile = '''
@@ -253,9 +255,11 @@ int visible = 7;
         )
 
     def test_protect_refuses_live_reservation_before_pte_rewrite(self) -> None:
+        self.assertIn("ProtectOwnedUserLeaf(", self.protect)
+        self.assertIn("ProtectOwnedUserLeaf(", self.protect_noaccess)
         ordered(
             self,
-            self.protect,
+            self.protect_leaf,
             "AddressSpaceMutationGuard mutation(*as)",
             "RangeOverlapsReservation(as, virt, virt + kPageSize)",
             "WalkToPteIn",

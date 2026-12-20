@@ -108,7 +108,11 @@ class Win32ThreadTlsVmSafetyContractTests(unittest.TestCase):
         cls.teb_setup = function_body(SOURCE, "SetupPerThreadTebPage")
         cls.teb32_setup = function_body(SOURCE, "SetupPerThreadTeb32Page")
         cls.exit_stub32_setup = function_body(SOURCE, "SetupPerThreadExitStub32")
+        cls.tls_load_present = function_body(SOURCE, "LoadTlsPresent")
+        cls.tls_snapshot = function_body(SOURCE, "SnapshotTlsModules")
+        cls.tls_blocks = function_body(SOURCE, "SetupPerThreadTlsBlocks")
         cls.tls_setup = function_body(SOURCE, "SetupPerThreadTls")
+        cls.tls_committed = function_body(SOURCE, "SetupPerThreadTlsCommitted")
         cls.tls32_setup = function_body(SOURCE, "SetupPerThreadTls32")
         cls.prepare_task = function_body(SOURCE, "PrepareWin32ThreadTask")
         cls.thread_entry = function_body(SOURCE, "Ring3ThreadEntry")
@@ -176,50 +180,87 @@ class Win32ThreadTlsVmSafetyContractTests(unittest.TestCase):
         )
 
     def test_tls_template_and_trampoline_are_bounded_and_transactional(self) -> None:
-        self.assertIn("proc->tls_tmpl_raw > kTlsTemplateMaxBytes", self.tls_setup)
+        self.assertIn("__ATOMIC_ACQUIRE", self.tls_load_present)
+        ordered(
+            self,
+            self.tls_snapshot,
+            "sync::SpinLockGuard",
+            "proc->static_tls_lock",
+            "proc->tls_module_count",
+            "proc->tls_modules[m]",
+        )
+        self.assertIn("if (mod.active == 0)", self.tls_blocks)
+        self.assertIn("mod.tmpl_raw > kTlsTemplateMaxBytes", self.tls_blocks)
         self.assertIn(
-            "proc->tls_tmpl_zerofill > kTlsTemplateMaxBytes - proc->tls_tmpl_raw",
-            self.tls_setup,
+            "mod.tmpl_zerofill > kTlsTemplateMaxBytes - mod.tmpl_raw",
+            self.tls_blocks,
         )
         self.assertIn(
-            "UserRangeIsValid(proc->tls_tmpl_src_va, proc->tls_tmpl_raw)",
-            self.tls_setup,
+            "UserRangeIsValid(mod.tmpl_src_va, mod.tmpl_raw)",
+            self.tls_blocks,
         )
+        self.assertIn(
+            "ReadUserRange(proc->as, mod.tmpl_src_va + page_offset, page_image, raw_on_page)",
+            self.tls_blocks,
+        )
+        self.assertIn("!ReplaceOwnedUserPageFromKernel(proc->as, mod_blk_va + page_offset,", self.tls_blocks)
+        for forbidden in ("proc->tls_tmpl_", "proc->tls_callbacks", "proc->tls_cb_count", "proc->tls_present"):
+            self.assertNotIn(forbidden, self.tls_setup)
+            self.assertNotIn(forbidden, self.tls32_setup)
         ordered(
             self, self.teb_setup,
             "if (!ReadUserRange(proc->as, proc->user_gs_base, page_image, mm::kPageSize))",
             "return false", "write_u64(kTebOffStackBase, user_stack.top)",
             "write_u64(kTebOffStackLimit, user_stack.commit_lo)", "write_u64(kTebOffSelf, teb_va)",
-            "if (optional_arr_va != 0)", "write_u64(kTebOffTlsPtr, optional_arr_va)",
+            "write_u64(kTebOffTlsPtr, optional_arr_va)",
             "if (!ReplaceOwnedUserPageFromKernel(proc->as, teb_va, rw, page_image, sizeof(page_image), pages))",
             "return false", "*out_teb_va = teb_va", "return true",
         )
+        # TEB+0x58 / TEB32+0x2C must be written unconditionally (including 0) so
+        # cloning the main TEB never aliases the main thread's TLS array.
+        self.assertNotIn("optional_arr_va != 0", self.teb_setup)
+        self.assertNotIn("if (optional_arr_va", self.teb_setup)
+        self.assertRegex(self.teb_setup, r";\s*write_u64\(\s*kTebOffTlsPtr\s*,\s*optional_arr_va\s*\)\s*;")
+        self.assertNotIn("optional_arr_va != 0", self.teb32_setup)
+        self.assertNotIn("if (optional_arr_va", self.teb32_setup)
+        self.assertRegex(
+            self.teb32_setup,
+            r";\s*write_u32\(\s*kTeb32OffTlsPtr\s*,\s*static_cast<u32>\(\s*optional_arr_va\s*\)\s*\)\s*;",
+        )
         ordered(
-            self, self.tls_setup, "u8 page_image[mm::kPageSize]", "if (!proc->tls_present)",
+            self, self.tls_setup, "u8 page_image[mm::kPageSize]", "SnapshotTlsModules(proc, tls_modules)",
+            "if (!HasActiveTlsModule(tls_modules, mod_count))",
             "return SetupPerThreadTebPage(proc, slot, user_stack, 0, page_image, pages, out_teb_va)",
             "if (!SetupPerThreadTebPage(proc, slot, user_stack, arr_va, page_image, pages, &teb_va))",
             "return false",
+            "FillTlsSlotPointers(page_image, blk_va, tls_modules, mod_count)",
+            "!ReplaceOwnedUserPageFromKernel(proc->as, arr_va,",
+            "!SetupPerThreadTlsBlocks(proc, blk_va, tls_modules, mod_count, page_image, pages)",
         )
-        self.assertIn(
-            "ReadUserRange(proc->as, proc->tls_tmpl_src_va + page_offset, page_image, raw_on_page)",
-            self.tls_setup,
-        )
-        for va in ("arr_va", "blk_va + page_offset", "tr_va"):
-            self.assertIn(f"!ReplaceOwnedUserPageFromKernel(proc->as, {va},", self.tls_setup)
+        self.assertIn("!ReplaceOwnedUserPageFromKernel(proc->as, tr_va,", self.tls_setup)
         self.assertIn("if (n >= sizeof(page_image))", self.tls_setup)
         self.assertIn("!emit_ok", self.tls_setup)
         self.assertNotIn("PhysToVirt", self.tls_setup)
+        self.assertNotIn("PhysToVirt", self.tls_blocks)
 
     def test_private_teb_failure_unwinds_before_task_publication(self) -> None:
         create = self.thread_create
         self.assertNotIn("= proc->user_gs_base", create)
         ordered(
-            self, create, "desc->user_gs_base = 0", "(proc->user_gs_base != 0 || proc->tls_present) &&",
-            "!SetupPerThreadTls(proc, slot, user_stack, start_va, pages, &desc->user_gs_base, &desc->start_va)",
+            self, create, "desc->user_gs_base = 0", "(proc->user_gs_base != 0 || LoadTlsPresent(proc)) &&",
+            "!SetupPerThreadTlsCommitted(proc, slot, claim_generation, user_stack, start_va, pages, &desc->user_gs_base,",
+            "&desc->start_va)",
             "pages.Unmap(proc->as)", "mm::KFree(desc)", "unwind_stack()", "release_claimed_slot()",
             "frame->rax = static_cast<u64>(-1)", "return;", "core::ProcessRetain(proc)",
             "stack_reservation, desc->user_gs_base", "sched::SchedCreateUserPrepared", "if (!result.created)",
             "pages.Unmap(proc->as)", "unwind_stack()", "mm::KFree(desc)", "release_claimed_slot()",
+        )
+        ordered(
+            self, self.tls_committed,
+            "core::TlsLayoutSnapshotAllowed(proc->tls_layout)",
+            "SetupPerThreadTls(proc, slot, user_stack, real_start_va, pages, out_teb_va, out_entry_va)",
+            "core::TlsLayoutCanCommit(proc->tls_layout, snapshot_gen)",
+            "pages.UnmapTo(proc->as, mark)",
         )
         ordered(self, self.page_replace, "if (!mm::AddressSpaceMapUserPage", "mm::FreeFrame(frame)",
                 "return false", "pages.vas[pages.count++] = user_va", "return true")

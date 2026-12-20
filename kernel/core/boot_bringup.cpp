@@ -442,6 +442,7 @@
 #include "subsystems/win32/gdi_objects.h"
 #include "subsystems/win32/nt_coverage.h"
 #include "subsystems/win32/registry.h"
+#include "subsystems/win32/registry_hive_store.h"
 #include "subsystems/win32/token_syscall.h"
 #include "subsystems/win32/win32_controls.h"
 #include "subsystems/win32/controls_dispatch.h"
@@ -3404,6 +3405,10 @@ void BootBringupDevices(bool force_net_smoke)
     // boot wrote (NtSetValueKey / NtDeleteValueKey targets land in
     // REGISTRY.HIV and are restored here). Self-test runs first so
     // a regression surfaces before the live load mutates the pool.
+    // With no FAT32 volume 0 the hive lives on the DuetFS system volume
+    // (OD-15); its store is registered first so the self-test and load see it.
+    duetos::subsystems::win32::registry::RegistryHiveSetSystemStore(
+        &duetos::subsystems::win32::registry::RegistryHiveResolveDuetFsSystemStore);
     DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::registry::RegistryHiveSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::registry::RegistryWatchSelfTest());
     duetos::subsystems::win32::registry::RegistryHiveLoad();

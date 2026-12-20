@@ -254,7 +254,7 @@ class NativeSyscallDispatchBijectionTests(unittest.TestCase):
         self.assertEqual(1, len(reported.stdout.splitlines()))
         parsed = json.loads(reported.stdout)
         self.assertTrue(parsed["ok"])
-        self.assertEqual(242, parsed["counts"]["idl"])
+        self.assertEqual(243, parsed["counts"]["idl"])
 
     def test_cli_failure_is_text_by_default_and_json_only_on_report(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -289,11 +289,11 @@ class NativeSyscallDispatchBijectionTests(unittest.TestCase):
         report = AUDITOR.audit_repository(ROOT)
         self.assertTrue(report["ok"], report["errors"])
         self.assertEqual(
-            {"dispatch": 242, "enum": 242, "idl": 242, "implemented": 242, "reserved": 0, "retired": 0},
+            {"dispatch": 243, "enum": 243, "idl": 243, "implemented": 243, "reserved": 0, "retired": 0},
             report["counts"],
         )
         self.assertEqual([176, 177, 178, 179], report["unassigned_numbers"])
-        self.assertEqual(242, sum(report["classification_counts"].values()))
+        self.assertEqual(243, sum(report["classification_counts"].values()))
         cases = {row["name"]: row for row in report["cases"]}
         self.assertEqual("delegated_call", cases["SYS_FILE_OPEN"]["classification"])
         self.assertEqual("subsystems::win32::DoFileOpen", cases["SYS_FILE_OPEN"]["delegate"])
@@ -315,6 +315,9 @@ class NativeSyscallDispatchBijectionTests(unittest.TestCase):
         # Masked permission-bit update (245): Win32 SetFileAttributes READONLY.
         self.assertEqual(245, cases["SYS_FILE_SET_MODE"]["number"])
         self.assertEqual("subsystems::win32::DoFileSetMode", cases["SYS_FILE_SET_MODE"]["delegate"])
+        # Per-process Win32 DPI awareness (246), shared by user32 and shcore (L09 C6).
+        self.assertEqual(246, cases["SYS_WIN32_DPI_AWARENESS"]["number"])
+        self.assertEqual("subsystems::win32::DoDpiAwareness", cases["SYS_WIN32_DPI_AWARENESS"]["delegate"])
 
 
 if __name__ == "__main__":

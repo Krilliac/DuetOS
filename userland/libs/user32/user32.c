@@ -4648,6 +4648,7 @@ __declspec(dllexport) HANDLE LoadMenuW(HANDLE h, const wchar_t16* name)
  * call kernel32!GetModuleHandleW; it issues SYS_DLL_BASE_BY_NAME itself,
  * exactly as kernel32 does. */
 #include "../common/pe_resources.h"
+#include "../common/duet_dpi.h"
 
 #define SYS_DLL_BASE_BY_NAME 172
 
@@ -9695,20 +9696,40 @@ __declspec(dllexport) BOOL GetScrollBarInfo(HANDLE hwnd, long idObject, void* ps
 
 /* --- Wave 5 engine/GLFW/Spark/Unity/WorldForge exports --- */
 
+/* DPI awareness is kernel-held per process and shared with shcore
+ * (SYS_WIN32_DPI_AWARENESS, userland/libs/common/duet_dpi.h): seeded from the
+ * manifest at spawn and set at most once. GetDpiForSystem / GetDpiForWindow
+ * stay at 96, the real DPI of a compositor with no scale factor. */
 __declspec(dllexport) BOOL SetProcessDpiAwarenessContext(HANDLE value)
 {
-    (void)value;
+    const int v = duet_dpi_value_from_context((long long)value);
+    if (v < 0)
+    {
+        duet_dpi_set_last_error(87u); /* ERROR_INVALID_PARAMETER */
+        return 0;
+    }
+    const long long r = duet_dpi_syscall(DUET_DPI_OP_SET, (unsigned long long)v);
+    if (r < 0)
+    {
+        duet_dpi_set_last_error(r == DUET_DPI_ERR_ALREADY_SET ? 5u /* ERROR_ACCESS_DENIED */ : 87u);
+        return 0;
+    }
     return 1;
 }
 
 __declspec(dllexport) BOOL SetProcessDPIAware(void)
 {
-    return 1;
+    const long long r = duet_dpi_syscall(DUET_DPI_OP_SET, 1ull /* system aware */);
+    if (r >= 0)
+        return 1;
+    /* Already fixed (manifest or an earlier call): the legacy API reports
+     * success iff the process is in fact DPI aware. */
+    return duet_dpi_is_aware(duet_dpi_syscall(DUET_DPI_OP_GET, 0ull));
 }
 
 __declspec(dllexport) BOOL IsProcessDPIAware(void)
 {
-    return 1;
+    return duet_dpi_is_aware(duet_dpi_syscall(DUET_DPI_OP_GET, 0ull));
 }
 
 __declspec(dllexport) BOOL ChangeWindowMessageFilterEx(HANDLE hwnd, UINT message, DWORD action,
