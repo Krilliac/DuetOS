@@ -2541,6 +2541,7 @@ void ResetDmaAliasStateForHostTest()
 #if !defined(DUETOS_HOST_TEST)
 void LogDmaRefusal(const char* what, u16 bdf, u16 alias_bdf, const char* tag)
 {
+    arch::SerialLineGuard line; // one physical line for the smoke greps
     arch::SerialWrite(what);
     SerialWriteBdf(bdf);
     if (alias_bdf != bdf)
@@ -2618,6 +2619,9 @@ void LogDmaRefusal(const char* what, u16 bdf, u16 alias_bdf, const char* tag)
     PublishDmaIds(segment, bdf, domain_id, alias_domain);
 
 #if !defined(DUETOS_HOST_TEST)
+    // One guard for both lines: a klog line from another context must not
+    // land inside them (seen splitting the virtio-rng line on AMD strict).
+    arch::SerialLineGuard line;
     arch::SerialWrite("[iommu] domain bdf=");
     SerialWriteBdf(bdf);
     arch::SerialWrite(" driver=");
