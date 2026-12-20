@@ -23,8 +23,8 @@ namespace
 // restart is a full rescan, and the drivers restarted after it then re-bind
 // against the re-enumerated table.
 constexpr const char* kMmioRestartDomains[] = {
-    "pci",         "ahci",          "nvme",          "sdhci",       "drivers/net",
-    "drivers/usb/xhci", "drivers/virtio", "drivers/audio", "drivers/gpu", "framebuffer",
+    "pci",           "ahci",        "nvme",        "sdhci", "drivers/net", "drivers/usb/xhci", "drivers/virtio",
+    "drivers/audio", "drivers/gpu", "framebuffer",
 };
 
 struct RestartLeg
@@ -41,7 +41,7 @@ RestartLeg RestartAndMeasure(const char* name)
     return RestartLeg{ok, after - before};
 }
 
-void WriteLegLine(const char* name, const char* restart, u64 grown, bool leak)
+void WriteLegLine(const char* name, const char* restart, u64 grown, u64 first_grown, bool leak)
 {
     arch::SerialLineGuard line; // one physical line for the smoke greps
     arch::SerialWrite("[mmio-restart-probe] domain=");
@@ -50,6 +50,8 @@ void WriteLegLine(const char* name, const char* restart, u64 grown, bool leak)
     arch::SerialWrite(restart);
     arch::SerialWrite(" grown=");
     arch::SerialWriteHex(grown);
+    arch::SerialWrite(" first=");
+    arch::SerialWriteHex(first_grown);
     arch::SerialWrite(leak ? " leak=yes\n" : " leak=no\n");
 }
 
@@ -68,10 +70,11 @@ void MmioRestartProbe()
     {
         if (core::FaultDomainFind(name) == core::kFaultDomainInvalid)
         {
-            WriteLegLine(name, "absent", 0, false);
+            WriteLegLine(name, "absent", 0, 0, false);
             continue;
         }
         RestartLeg leg = RestartAndMeasure(name);
+        const u64 first_grown = leg.grown;
         if (leg.restarted && leg.grown != 0)
         {
             // The cursor is global: an unrelated first-time map on another
@@ -81,7 +84,7 @@ void MmioRestartProbe()
             leg = RestartAndMeasure(name);
         }
         const bool leak = leg.restarted && leg.grown != 0;
-        WriteLegLine(name, leg.restarted ? "ok" : "err", leg.grown, leak);
+        WriteLegLine(name, leg.restarted ? "ok" : "err", leg.grown, first_grown, leak);
         if (leg.restarted)
         {
             ++restarted;

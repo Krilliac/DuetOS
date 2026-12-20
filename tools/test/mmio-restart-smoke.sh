@@ -8,7 +8,7 @@
 # per BAR-owning driver domain (AHCI, NVMe, e1000e, intel-hda, qemu-xhci,
 # virtio-rng, sdhci-pci, std VGA + the loader framebuffer). The kernel
 # restarts each domain and prints, per domain,
-#   [mmio-restart-probe] domain=<name> restart=ok grown=<hex> leak=no
+#   [mmio-restart-probe] domain=<name> restart=ok grown=<hex> first=<hex> leak=no
 # then `[mmio-restart-probe] PASS (restarted=<n>)`.
 #
 # The smoke requires `restart=ok ... leak=no` for every domain in
@@ -163,7 +163,7 @@ if grep -qaE '^\[mmio-restart-probe\] .*leak=yes' "${LOG}"; then
     fail "a domain restart consumed MMIO arena"
 fi
 for domain in "${REQUIRED_DOMAINS[@]}"; do
-    grep -qaE "^\[mmio-restart-probe\] domain=${domain} restart=ok grown=[0-9a-fA-Fx]+ leak=no" "${LOG}" ||
+    grep -qaE "^\[mmio-restart-probe\] domain=${domain} restart=ok grown=[0-9a-fA-Fx]+ first=[0-9a-fA-Fx]+ leak=no" "${LOG}" ||
         fail "domain ${domain} did not restart cleanly with a flat arena cursor"
 done
 grep -qaE '^\[mmio-restart-probe\] PASS \(restarted=' "${LOG}" || fail "no PASS verdict"

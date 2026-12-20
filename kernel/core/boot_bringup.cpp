@@ -3493,6 +3493,13 @@ void BootBringupDevices(bool force_net_smoke)
             duetos::core::Log(duetos::core::LogLevel::Warn, "core/klog", "/tmp/boot.log not present");
         }
     }
+
+    // `mmio-restart-probe=1` (QEMU smoke only): restart every BAR-owning
+    // driver domain and require a flat MMIO arena cursor. Last in device
+    // bring-up: every driver has run its first init, the framebuffer is
+    // up, and this thread is a scheduler task (the storage drivers take
+    // sleeping mutexes).
+    duetos::security::MmioRestartProbe();
 }
 
 // Deferred runner for the `peexec=<FATPATH>` test cmdline. Storage
@@ -4029,12 +4036,6 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // tore down its own test hooks; it deliberately runs before
     // any real hook is registered.)
     DUETOS_BOOT_SELFTEST(duetos::drivers::gpu::DisplayPowerSelfTest());
-
-    // `mmio-restart-probe=1` (QEMU smoke only): restart every BAR-owning
-    // driver domain and require a flat MMIO arena cursor. Here because
-    // Phase::Drivers just registered the self-registering driver domains
-    // (gpu, audio, net, nvme, virtio) and the framebuffer is up.
-    duetos::security::MmioRestartProbe();
 
     // GUI composition. Order for every paint pass:
     //   1. Desktop fill

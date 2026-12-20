@@ -128,7 +128,7 @@ spend VA per call, since `UnmapMmio` frees page tables only.
 Proof: `tools/test/mmio-restart-smoke.sh` boots with
 `mmio-restart-probe=1` (`kernel/security/mmio_restart_probe.cpp`), which
 restarts each BAR-owning driver domain and prints
-`[mmio-restart-probe] domain=<name> restart=ok grown=<hex> leak=no` per
+`[mmio-restart-probe] domain=<name> restart=ok grown=<hex> first=<hex> leak=no` per
 domain; growth on two restarts in a row is a leak and fails the smoke.
 
 Splitting 2 MiB PS pages into 4 KiB PTEs is **not** supported in v0 —

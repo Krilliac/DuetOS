@@ -81,8 +81,8 @@ constinit u32 g_deferred_event_count = 0u;
 constinit u64 g_deferred_event_q0 = 0ULL;
 constinit u64 g_deferred_event_q1 = 0ULL;
 #if !defined(DUETOS_HOST_TEST)
-constinit u8 g_event_irq_vector = 0u;        // 0 = not armed: heartbeat polling only
-constinit bool g_event_irq_reported = false; // process context only
+constinit u8 g_event_irq_vector = 0u;              // 0 = not armed: heartbeat polling only
+constinit bool g_event_irq_reported = false;       // process context only
 constinit bool g_event_irq_fault_reported = false; // process context only
 #endif
 
