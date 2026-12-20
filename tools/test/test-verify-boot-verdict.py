@@ -327,6 +327,7 @@ class BootVerdictTests(unittest.TestCase):
             b"[net] rx ok[boot] phase=smp STUCK",
             b"ap1 up[boot] phase=smp FAIL ec=0x40",
             b"[sched] tick=== DUETOS CRASH DUMP BEGIN ===",
+            b"[boot] phase=[sched/smp] calling SchedStartIdle smp STUCK",
         ):
             with self.subTest(forbidden=forbidden):
                 lines = good_lines()
