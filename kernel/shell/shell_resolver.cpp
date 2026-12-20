@@ -221,7 +221,8 @@ void CmdLookup(const char* name)
 {
     namespace net = duetos::net;
     u8 literal[4] = {};
-    const net::resolver::ResolveRoute route = net::resolver::RouteForName(net::resolver::PolicySnapshot(), name, literal);
+    const net::resolver::ResolveRoute route =
+        net::resolver::RouteForName(net::resolver::PolicySnapshot(), name, literal);
     u32 iface = net::kInvalidNetInterfaceIndex;
     net::Ipv4InterfaceConfig cfg{};
     if (!net::ActiveIpv4ConfigRead(&iface, &cfg))

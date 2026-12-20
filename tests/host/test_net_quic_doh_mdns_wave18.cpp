@@ -827,10 +827,12 @@ void TestDoh()
     // 2a. Content-Length framing must be unambiguous: two fields that disagree are rejected whichever
     //     comes last (the old parser silently took the last one); identical repeats are fine.
     {
-        const auto run = [&](const std::string& first, const std::string& second) {
+        const auto run = [&](const std::string& first, const std::string& second)
+        {
             MockHttpPipe p{};
-            const std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: " +
-                                    first + "\r\nContent-Length: " + second + "\r\n\r\n";
+            const std::string hdr =
+                "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: " + first +
+                "\r\nContent-Length: " + second + "\r\n\r\n";
             p.canned_response.assign(hdr.begin(), hdr.end());
             p.canned_response.insert(p.canned_response.end(), dns_a_resp.begin(), dns_a_resp.end());
             http::HttpTransport t{MockRead, MockWrite, &p};

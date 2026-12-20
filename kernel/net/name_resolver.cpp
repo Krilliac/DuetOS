@@ -17,7 +17,7 @@ u32 BoundedLen(const char* s, u32 cap)
     return n;
 }
 
-void Count(ResolverCounters* c, u64 ResolverCounters::* field)
+void Count(ResolverCounters* c, u64 ResolverCounters::*field)
 {
     if (c != nullptr)
         ++(c->*field);

@@ -49,8 +49,8 @@ MdnsResponder g_responder;
 void RxHandler(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, const void* payload, u64 len)
 {
     const sync::IrqFlags f = sync::SpinLockAcquire(g_lock);
-    if (g_active && iface_index == g_l2_iface && dst_port == kMdnsPort && payload != nullptr && len >= kMdnsHeaderBytes &&
-        len <= kQueryMax && g_count < kQuerySlots)
+    if (g_active && iface_index == g_l2_iface && dst_port == kMdnsPort && payload != nullptr &&
+        len >= kMdnsHeaderBytes && len <= kQueryMax && g_count < kQuerySlots)
     {
         QuerySlot& s = g_slots[(g_head + g_count) % kQuerySlots];
         s.src_ip = src_ip;
@@ -94,7 +94,7 @@ bool SameSubnet(Ipv4Address a, Ipv4Address b, u8 prefix)
     return (x & mask) == (y & mask);
 }
 
-void Bump(u64 MdnsServiceStats::* field)
+void Bump(u64 MdnsServiceStats::*field)
 {
     const sync::IrqFlags f = sync::SpinLockAcquire(g_lock);
     ++(g_stats.*field);
@@ -127,11 +127,13 @@ void AnswerOne(u32 l2, const char* hostname)
         return;
     const Ipv4Address our_ip = snap.ip;
     const NetInterfaceBinding binding = snap.binding;
-    const bool have_ip = !(our_ip.octets[0] == 0 && our_ip.octets[1] == 0 && our_ip.octets[2] == 0 && our_ip.octets[3] == 0);
+    const bool have_ip =
+        !(our_ip.octets[0] == 0 && our_ip.octets[1] == 0 && our_ip.octets[2] == 0 && our_ip.octets[3] == 0);
     usize reply_len = 0;
     bool ours = false;
     if (have_ip && g_responder.Init(hostname, our_ip.octets, nullptr))
-        ours = g_responder.HandleQueryFrom(g_work.data, g_work.len, g_work.src_port, g_reply, sizeof(g_reply), &reply_len);
+        ours =
+            g_responder.HandleQueryFrom(g_work.data, g_work.len, g_work.src_port, g_reply, sizeof(g_reply), &reply_len);
     if (!ours || reply_len == 0)
     {
         NetStackReleaseInterface(binding);
@@ -139,7 +141,8 @@ void AnswerOne(u32 l2, const char* hostname)
         return;
     }
     const bool legacy = g_work.src_port != kMdnsPort;
-    const Ipv4Address group{{kMdnsIpv4Multicast[0], kMdnsIpv4Multicast[1], kMdnsIpv4Multicast[2], kMdnsIpv4Multicast[3]}};
+    const Ipv4Address group{
+        {kMdnsIpv4Multicast[0], kMdnsIpv4Multicast[1], kMdnsIpv4Multicast[2], kMdnsIpv4Multicast[3]}};
     bool sent = false;
     bool attempted = false;
     if (legacy)
@@ -221,7 +224,8 @@ bool MdnsServiceStart(u32 l2_iface_index, const char* host_label)
     NetInterfaceSnapshot snap{};
     if (!NetStackAcquireInterface(l2_iface_index, &snap))
         return false;
-    const bool have_ip = !(snap.ip.octets[0] == 0 && snap.ip.octets[1] == 0 && snap.ip.octets[2] == 0 && snap.ip.octets[3] == 0);
+    const bool have_ip =
+        !(snap.ip.octets[0] == 0 && snap.ip.octets[1] == 0 && snap.ip.octets[2] == 0 && snap.ip.octets[3] == 0);
     NetStackReleaseInterface(snap.binding);
     if (!have_ip)
         return false;

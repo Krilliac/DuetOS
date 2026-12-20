@@ -392,7 +392,8 @@ StartResult ListenerStart(u16 port, bool allow_external, u8 out_key[kAccessKeyBy
             sync::SpinLockRelease(g_lock, f);
         }
         sock = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
-        if (sock < 0 || !SocketBind(static_cast<u32>(sock), Ipv4Address{}, port) || !SocketListen(static_cast<u32>(sock), 1))
+        if (sock < 0 || !SocketBind(static_cast<u32>(sock), Ipv4Address{}, port) ||
+            !SocketListen(static_cast<u32>(sock), 1))
         {
             if (sock >= 0)
                 SocketRelease(static_cast<u32>(sock));
@@ -424,8 +425,8 @@ StartResult ListenerStart(u16 port, bool allow_external, u8 out_key[kAccessKeyBy
     g_transition = false;
     sync::SpinLockRelease(g_lock, f);
     crypto::VolatileZero(key, sizeof(key));
-    KLOG_INFO("net/rdp", allow_external ? "listener started (external peers allowed)"
-                                        : "listener started (loopback only)");
+    KLOG_INFO("net/rdp",
+              allow_external ? "listener started (external peers allowed)" : "listener started (loopback only)");
     return StartResult::Ok;
 }
 

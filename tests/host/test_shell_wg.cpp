@@ -205,12 +205,12 @@ void TestPeerRollbackAndValidation()
     EXPECT_EQ(Wg("new", "65536"), 2);
     EXPECT_EQ(Wg("new", "51x"), 2);
     EXPECT_EQ(LiveInterfaces(), 1u);
-    EXPECT_EQ(Wg("peer", "9", kHexKey, "10.0.0.2", "51821", "10.9.0.0/24"), 2);       // no such interface slot
-    EXPECT_EQ(Wg("peer", "0", "abcd", "10.0.0.2", "51821", "10.9.0.0/24"), 2);        // short key
-    EXPECT_EQ(Wg("peer", "0", kHexKey, "10.0.0.256", "51821", "10.9.0.0/24"), 2);     // bad address
-    EXPECT_EQ(Wg("peer", "0", kHexKey, "10.0.0.2", "70000", "10.9.0.0/24"), 2);       // bad port
-    EXPECT_EQ(Wg("peer", "0", kHexKey, "10.0.0.2", "51821", "10.9.0.0/33"), 2);       // bad prefix length
-    EXPECT_EQ(Wg("peer", "0", kHexKey, "10.0.0.2", "51821", "10.9.0.0/24x"), 2);      // trailing junk
+    EXPECT_EQ(Wg("peer", "9", kHexKey, "10.0.0.2", "51821", "10.9.0.0/24"), 2);   // no such interface slot
+    EXPECT_EQ(Wg("peer", "0", "abcd", "10.0.0.2", "51821", "10.9.0.0/24"), 2);    // short key
+    EXPECT_EQ(Wg("peer", "0", kHexKey, "10.0.0.256", "51821", "10.9.0.0/24"), 2); // bad address
+    EXPECT_EQ(Wg("peer", "0", kHexKey, "10.0.0.2", "70000", "10.9.0.0/24"), 2);   // bad port
+    EXPECT_EQ(Wg("peer", "0", kHexKey, "10.0.0.2", "51821", "10.9.0.0/33"), 2);   // bad prefix length
+    EXPECT_EQ(Wg("peer", "0", kHexKey, "10.0.0.2", "51821", "10.9.0.0/24x"), 2);  // trailing junk
     EXPECT_FALSE(wireguard::GetPeerEndpoint(0, 1, &ep, &ep_port));
     EXPECT_EQ(Wg("up", "7"), 2);
     EXPECT_EQ(Wg("del", "x"), 2);

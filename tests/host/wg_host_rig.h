@@ -37,9 +37,9 @@ inline constexpr u32 kLocalWg = 0;
 inline constexpr u32 kRemoteWg = 1;
 inline constexpr Ipv4Address kOurIp{{10, 0, 0, 1}};
 inline constexpr Ipv4Address kGatewayIp{{10, 0, 0, 254}};
-inline constexpr Ipv4Address kPeerIp{{10, 0, 0, 2}};   // the peer's carrier (outer) address
-inline constexpr Ipv4Address kOwnedIp{{10, 9, 0, 5}};  // inside the peer's AllowedIPs (10.9.0.0/24)
-inline constexpr Ipv4Address kPlainIp{{10, 0, 0, 9}};  // on-link, not tunnel-owned
+inline constexpr Ipv4Address kPeerIp{{10, 0, 0, 2}};  // the peer's carrier (outer) address
+inline constexpr Ipv4Address kOwnedIp{{10, 9, 0, 5}}; // inside the peer's AllowedIPs (10.9.0.0/24)
+inline constexpr Ipv4Address kPlainIp{{10, 0, 0, 9}}; // on-link, not tunnel-owned
 inline constexpr MacAddress kOurMac{{0x02, 0, 0, 0, 0, 1}};
 inline constexpr MacAddress kPeerMac{{0x52, 0x54, 0, 0, 0, 2}};
 inline constexpr MacAddress kGatewayMac{{0x52, 0x54, 0, 0, 0, 0xFE}};
@@ -60,14 +60,14 @@ struct Rig
     sched::TaskEntry worker_entry = nullptr;
     NetInterfaceBinding binding = kInvalidNetInterfaceBinding;
 
-    std::deque<Packet> to_peer;        // outer WireGuard datagrams the node sent to the peer endpoint
-    std::deque<Packet> to_node;        // Ethernet frames the peer wants delivered to the node
-    std::vector<Packet> peer_inner;    // inner packets the peer decrypted
-    u32 clear_to_owned = 0;            // cleartext IPv4 frames to 10.9.0.0/24 seen on the wire (must stay 0)
-    u32 clear_to_plain = 0;            // cleartext IPv4 frames to kPlainIp
-    u32 outer_frames = 0;              // frames to the peer endpoint port
+    std::deque<Packet> to_peer;     // outer WireGuard datagrams the node sent to the peer endpoint
+    std::deque<Packet> to_node;     // Ethernet frames the peer wants delivered to the node
+    std::vector<Packet> peer_inner; // inner packets the peer decrypted
+    u32 clear_to_owned = 0;         // cleartext IPv4 frames to 10.9.0.0/24 seen on the wire (must stay 0)
+    u32 clear_to_plain = 0;         // cleartext IPv4 frames to kPlainIp
+    u32 outer_frames = 0;           // frames to the peer endpoint port
     u32 other_frames = 0;
-    std::vector<Packet> frames;        // every Ethernet frame the node transmitted, in order
+    std::vector<Packet> frames; // every Ethernet frame the node transmitted, in order
 };
 
 inline Rig g_rig;

@@ -1893,12 +1893,12 @@ static bool Ipv4HandleIncomingImpl(u32 iface_index, const void* frame, u64 len, 
         // from the group the query went to, so connection tracking of the outbound flow can never
         // match it. While such a query is outstanding, a UDP datagram from port 5353 to exactly its
         // ephemeral port is the expected reply and is not subject to the ingress default policy.
-        const bool mdns_reply = !injected && fw_proto == firewall::Proto::Udp &&
-                                DnsMdnsReplyExpected(iface_index, src_port, dst_port);
-        const firewall::Action verdict =
-            mdns_reply ? firewall::Action::Allow
-                       : firewall::FwEvaluate(firewall::Direction::Ingress, fw_proto, src_ip_hdr, dst_ip_hdr, src_port,
-                                              dst_port, tcp_flags, nullptr);
+        const bool mdns_reply =
+            !injected && fw_proto == firewall::Proto::Udp && DnsMdnsReplyExpected(iface_index, src_port, dst_port);
+        const firewall::Action verdict = mdns_reply
+                                             ? firewall::Action::Allow
+                                             : firewall::FwEvaluate(firewall::Direction::Ingress, fw_proto, src_ip_hdr,
+                                                                    dst_ip_hdr, src_port, dst_port, tcp_flags, nullptr);
         if (verdict == firewall::Action::Deny)
         {
             return false;
@@ -3427,8 +3427,8 @@ bool DnsPublishAnswered(u32 iface_index, u64 generation, Ipv4Address answer, u64
     g_dns_query_name_len = 0;
     sync::SpinLockRelease(g_dns_lock, state_flags);
     UdpBindingUnbindExact(old_udp_binding);
-    *out_receipt =
-        DnsQueryReceipt{.binding = NetInterfaceBinding{iface_index, generation}, .transaction = transaction, .owner = owner};
+    *out_receipt = DnsQueryReceipt{
+        .binding = NetInterfaceBinding{iface_index, generation}, .transaction = transaction, .owner = owner};
     return true;
 }
 

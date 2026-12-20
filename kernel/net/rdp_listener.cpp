@@ -26,12 +26,14 @@ constexpr u8 kBtnRight = 1u << 1;
 constexpr u8 kBtnMiddle = 1u << 2;
 
 // Set-1 make codes 0x00..0x39, unshifted and shifted, US layout. 0 = no printable mapping.
-constexpr char kPlain[0x3A] = {0,   0x1B, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=',  0x08, 0x09, 'q', 'w', 'e', 'r',
-                               't', 'y',  'u', 'i', 'o', 'p', '[', ']', 0x0A, 0,  'a', 's', 'd', 'f',  'g',  'h',  'j', 'k', 'l', ';',
-                               '\'', '`', 0,   '\\', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0,    '*',  0,   ' '};
-constexpr char kShifted[0x3A] = {0,   0x1B, '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', 0x08, 0x09, 'Q', 'W', 'E', 'R',
-                                 'T', 'Y',  'U', 'I', 'O', 'P', '{', '}', 0x0A, 0,  'A', 'S', 'D', 'F', 'G',  'H',  'J', 'K', 'L', ':',
-                                 '"', '~',  0,   '|', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0,    '*',  0,   ' '};
+constexpr char kPlain[0x3A] = {0,    0x1B, '1', '2', '3', '4', '5', '6', '7', '8', '9',  '0', '-', '=',  0x08,
+                               0x09, 'q',  'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p',  '[', ']', 0x0A, 0,
+                               'a',  's',  'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`', 0,   '\\', 'z',
+                               'x',  'c',  'v', 'b', 'n', 'm', ',', '.', '/', 0,   '*',  0,   ' '};
+constexpr char kShifted[0x3A] = {0,    0x1B, '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+',  0x08,
+                                 0x09, 'Q',  'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', 0x0A, 0,
+                                 'A',  'S',  'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~', 0,   '|',  'Z',
+                                 'X',  'C',  'V', 'B', 'N', 'M', '<', '>', '?', 0,   '*', 0,   ' '};
 
 void Close(Connection* conn, ConnClose reason)
 {
@@ -167,7 +169,8 @@ PumpResult ConnectionPump(Connection* conn, const u8 access_key[kAccessKeyBytes]
         for (u32 i = 0; i < kAuthNonceBytes; ++i)
             msg[kAuthLabelBytes + i] = conn->nonce[i];
         // Constant-time compare; nothing reaches the session before this passes.
-        const bool ok = crypto::HmacSha256Verify(access_key, kAccessKeyBytes, msg, sizeof(msg), conn->rx, kAuthMacBytes);
+        const bool ok =
+            crypto::HmacSha256Verify(access_key, kAccessKeyBytes, msg, sizeof(msg), conn->rx, kAuthMacBytes);
         // The nonce is single-use: a captured MAC is worthless on any later connection.
         crypto::VolatileZero(conn->nonce, sizeof(conn->nonce));
         const u8 verdict = ok ? kAuthAccepted : kAuthRejected;

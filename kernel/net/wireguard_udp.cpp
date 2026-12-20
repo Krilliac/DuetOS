@@ -126,8 +126,8 @@ bool PrefixMatch(const wireguard::WgAllowedIp4& rule, Ipv4Address addr)
 {
     if (rule.prefix_len == 0)
         return true;
-    const u32 a = (u32(addr.octets[0]) << 24) | (u32(addr.octets[1]) << 16) | (u32(addr.octets[2]) << 8) |
-                  u32(addr.octets[3]);
+    const u32 a =
+        (u32(addr.octets[0]) << 24) | (u32(addr.octets[1]) << 16) | (u32(addr.octets[2]) << 8) | u32(addr.octets[3]);
     const u32 p = (u32(rule.prefix.octets[0]) << 24) | (u32(rule.prefix.octets[1]) << 16) |
                   (u32(rule.prefix.octets[2]) << 8) | u32(rule.prefix.octets[3]);
     const u32 mask = (rule.prefix_len >= 32) ? 0xFFFFFFFFu : ~(0xFFFFFFFFu >> rule.prefix_len);

@@ -784,7 +784,8 @@ void TestShellCmdPkgAndRdpOps()
         static lst::StartResult next_result = lst::StartResult::Ok;
         static const RdpListenerShellOps fake_listener_ops = {
             []() { return fake_status; },
-            [](u16 port, bool allow_external, u8* out_key) {
+            [](u16 port, bool allow_external, u8* out_key)
+            {
                 ++start_calls;
                 if (next_result != lst::StartResult::Ok)
                     return next_result;
@@ -796,7 +797,8 @@ void TestShellCmdPkgAndRdpOps()
                     out_key[i] = static_cast<u8>(0xA0u + i);
                 return lst::StartResult::Ok;
             },
-            []() {
+            []()
+            {
                 ++stop_calls;
                 fake_status.listening = false;
                 fake_status.port = 0;
@@ -841,9 +843,9 @@ void TestShellCmdPkgAndRdpOps()
 
         cap.is_admin = true;
         // Argument validation: nothing is started on a bad line.
-        for (const char* bad : {"listen", "listen start 0", "listen start 70000", "listen start 3390 3391",
-                                "listen start --external --external", "listen start 3390 --lan", "listen restart",
-                                "listen stop now"})
+        for (const char* bad :
+             {"listen", "listen start 0", "listen start 70000", "listen start 3390 3391",
+              "listen start --external --external", "listen start 3390 --lan", "listen restart", "listen stop now"})
         {
             cap.output.clear();
             CmdRdp(bad);

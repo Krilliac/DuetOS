@@ -126,8 +126,22 @@ std::vector<u8> AnswerFor(const std::vector<u8>& query, const u8 ip[4], u16 rr_c
     r[2] = aa ? 0x84 : 0x81;
     r[3] = aa ? 0x00 : 0x80;
     r[7] = 1;
-    const u8 rr[] = {0xC0, 0x0C, 0x00, 0x01, static_cast<u8>(rr_class >> 8), static_cast<u8>(rr_class & 0xFF),
-                     0x00, 0x00, 0x00, 0x0A, 0x00, 0x04, ip[0], ip[1], ip[2], ip[3]};
+    const u8 rr[] = {0xC0,
+                     0x0C,
+                     0x00,
+                     0x01,
+                     static_cast<u8>(rr_class >> 8),
+                     static_cast<u8>(rr_class & 0xFF),
+                     0x00,
+                     0x00,
+                     0x00,
+                     0x0A,
+                     0x00,
+                     0x04,
+                     ip[0],
+                     ip[1],
+                     ip[2],
+                     ip[3]};
     r.insert(r.end(), rr, rr + sizeof(rr));
     return r;
 }

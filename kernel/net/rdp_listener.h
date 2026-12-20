@@ -209,9 +209,9 @@ enum class StartResult : u8
     Ok,
     NoPlatform,
     AlreadyListening,
-    Stopping,    ///< a previous stop has not finished releasing its sockets yet
+    Stopping, ///< a previous stop has not finished releasing its sockets yet
     BadPort,
-    NoEntropy,   ///< the RNG is not seeded: no access key can be minted
+    NoEntropy, ///< the RNG is not seeded: no access key can be minted
     NoWorker,
     BindFailed,
 };
