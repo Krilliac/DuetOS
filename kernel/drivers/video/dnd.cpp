@@ -215,6 +215,7 @@ bool DndPendingNeedsRemoteLine()
 bool DndDrainResolved()
 {
     const bool on_remote_line = CalledFromRemoteLine();
+    (void)on_remote_line;
     PendingDrop drop{};
     {
         sync::SpinLockGuard guard(g_pending_lock);
