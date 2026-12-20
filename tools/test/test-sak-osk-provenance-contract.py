@@ -77,6 +77,60 @@ else:
     if check < 0 or first_key < 0 or check > first_key:
         fails.append("broker.cpp: DefaultPromptGui must drop non-local keys on the secure screen before acting on any key")
 
+# The deferred-prompt wake-up is not a key. Untagged it would be a local
+# event with no modifiers, which the filter reads as "Ctrl or Alt up": any
+# process filing an elevation request could then re-arm a held chord.
+m = re.search(r"inline constexpr u8 kKeySourceInternal = (\d+);", kbd)
+if not m or m.group(1) == "0":
+    fails.append("ps2kbd.h: kKeySourceInternal must exist and differ from kKeySourceLocal (0)")
+wake = re.search(r"KeyEvent wake\{\};(.*?)KeyboardInjectEvent\(wake\);", brk, re.S)
+if not wake or "wake.source = duetos::drivers::input::kKeySourceInternal;" not in wake.group(1):
+    fails.append("broker.cpp: the deferred-prompt wake event must be tagged kKeySourceInternal before it is injected")
+
+# Compose coherence: a secure-screen paint written straight to the live
+# framebuffer is invisible to the compositor's content diff, and the desktop
+# compose that follows leaves it on screen. Every paint is a composed frame
+# and the owner that takes the framebuffer back repaints every pixel.
+# (Pixels: tools/test/sak-smoke.sh; call order: test_lg_broker_sak_prompt.cpp.)
+sak = read("kernel/security/secure_attention.cpp")
+composed = re.search(r"\nvoid SecureScreenPaintComposed\(.*?\n}\n", sak, re.S)
+if not composed:
+    fails.append("secure_attention.cpp: SecureScreenPaintComposed not found")
+else:
+    body = composed.group(0)
+    order = [body.find(t) for t in ("FramebufferBeginCompose();", "paint(ctx);", "FramebufferEndCompose();", "FramebufferPresent();")]
+    if min(order) < 0 or order != sorted(order):
+        fails.append("secure_attention.cpp: SecureScreenPaintComposed must be BeginCompose, paint, EndCompose, Present")
+if "SecureScreenPaintComposed(p.paint, p.ctx);" not in sak:
+    fails.append("secure_attention.cpp: SecureAttentionRepaint must paint through SecureScreenPaintComposed")
+run = re.search(r"\nSakResult SecureAttentionRun\(\)\n\{.*?\n}\n", sak, re.S)
+if not run:
+    fails.append("secure_attention.cpp: SecureAttentionRun not found")
+else:
+    body = run.group(0)
+    if "PaintMenu(&view);" in body:
+        fails.append("secure_attention.cpp: SecureAttentionRun paints the menu straight to the live framebuffer")
+    swap_out = body.find("(void)SecureScreenSwapPainter(SecureScreenPainter{});")
+    force = body.find("SecureScreenForceFullRepaint();", swap_out)
+    restore = body.find("DesktopCompose(", swap_out)
+    if swap_out < 0 or force < 0 or restore < 0 or force > restore:
+        fails.append("secure_attention.cpp: leaving the secure screen must force a full repaint before the desktop compose")
+    gate_force = body.find("SecureScreenForceFullRepaint();")
+    gate_paint = body.find("duetos::core::LoginRepaint();")
+    if gate_force < 0 or gate_paint < 0 or gate_force > gate_paint:
+        fails.append("secure_attention.cpp: the login gate repaint must be a full repaint")
+if gui:
+    body = gui.group(0)
+    if re.search(r"(?<![\w&])PaintGuiPrompt\(view\);", body):
+        fails.append("broker.cpp: DefaultPromptGui paints straight to the live framebuffer")
+    if "SecureScreenPaintComposed(&PaintGuiPromptThunk, &view);" not in body:
+        fails.append("broker.cpp: DefaultPromptGui must paint through SecureScreenPaintComposed")
+    swap_back = body.find("(void)SecureScreenSwapPainter(prev);")
+    force = body.find("SecureScreenForceFullRepaint();", swap_back)
+    restore = body.find("DesktopCompose(", swap_back)
+    if swap_back < 0 or force < 0 or restore < 0 or force > restore:
+        fails.append("broker.cpp: the prompt must force a full repaint before it hands the secure screen back")
+
 gate = re.search(r"if \(duetos::security::SecureAttentionScreenActive\(\)\)\n\s*\{(.*?)continue;", tasks, re.S)
 if not gate or "OskHandleMouse(cx, cy, false, true)" not in gate.group(1) or "release_edge" not in gate.group(1):
     fails.append("boot_tasks.cpp: with the secure screen up, a button release must still reach the on-screen keyboard")

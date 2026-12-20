@@ -308,7 +308,10 @@ on-screen keyboard is driven by the pointer, and the mouse queue carries
 no provenance (the drsh desktop channel feeds it like a local mouse), so
 its Ctrl+Alt+Del is not proof of a person at the machine. An injected
 `kKeySecureAttention` is turned into `kKeyNone`. So no key injector can
-raise or fake the key. No syscall delivers `kKeySecureAttention` to user
+raise or fake the key. The broker's deferred-prompt wake-up event is
+tagged `kKeySourceInternal`: it is not a key, and the filter does not read
+its empty modifier mask as "Ctrl and Alt are up" (any process can cause
+that event by filing an elevation request). No syscall delivers `kKeySecureAttention` to user
 mode: the keyboard reader consumes it before any overlay, hotkey or
 window dispatch.
 
@@ -348,6 +351,19 @@ leaves at the next key event and hands that event to the gate
 (`SakMenuAction::YieldToGate`); it never acts on a key typed at the
 visible gate.
 
+**Painting.** Every secure-screen paint (the menu, a broker prompt on the
+screen, and the broker's v0 panel) is a composed frame:
+`SecureScreenPaintComposed` runs the painter between
+`FramebufferBeginCompose` and `FramebufferEndCompose`, then calls
+`FramebufferPresent`. The compositor only blits pixels where the new frame
+differs from its snapshot of the display, so a paint written straight to
+the live framebuffer is invisible to it and would stay on screen wherever
+the desktop did not change. When the owner hands the framebuffer back (to
+the desktop, the login gate or the menu) it calls
+`SecureScreenForceFullRepaint` first, so the next compose repaints every
+pixel it draws. After the user leaves the secure screen none of it,
+including the `DUETOS SECURE SCREEN` title bar, is on the display.
+
 Serial markers: `[sak] secure screen up pending=0|1`,
 `[sak] secure screen dismissed`, `[sak] lock requested`,
 `[sak] elevation prompt on the secure screen`,
@@ -379,6 +395,17 @@ Limits:
 - GAP: a login gate raised by another task while a broker GUI prompt is
   on the keyboard reader (not the SAK menu) still leaves the prompt
   reading keys under the visible gate until the prompt ends.
+- "No injector can swallow the key" holds in full for the PS/2 keyboard
+  only. USB, Bluetooth and virtio-input keys reach the reader through the
+  32-entry inject ring that remote injectors also use, and it drops its
+  oldest entry when full. A drsh desktop client that floods key events
+  can push such a keyboard's Ctrl+Alt+Del press out before it is read.
+  The press is lost, not forged; pressing the chord again raises the key.
+- GAP: the security-guard modal (`kernel/security/guard.cpp`,
+  `PromptUser`) still paints straight to the live framebuffer and does not
+  drop the compositor's snapshot when it ends, so parts of it can stay on
+  screen until the desktop under them changes. It is not a secure screen
+  and is not raised by the key.
 - With the Delete release lost and Ctrl+Alt never released, the next one
   Ctrl+Alt+Del is still swallowed as auto-repeat; its own release re-arms
   the filter.
@@ -408,7 +435,12 @@ key policy), `test_lg_ps2_modifiers.cpp` (reservation in the real
 keyboard into its kernel sink, then the filter),
 `test_lg_broker_sak_prompt.cpp` (the real broker prompts). Contract:
 `tools/test/test-sak-osk-provenance-contract.py`. Live: `tools/test/sak-smoke.sh [BUILD_DIR]` boots QEMU twice
-(desktop, TTY) and types Ctrl+Alt+Del on the emulated PS/2 keyboard.
+(desktop, TTY) and types Ctrl+Alt+Del on the emulated PS/2 keyboard. It
+also takes a QEMU screendump at each step and counts pixels: the secure
+screen's background and title bar must fill the display while it is up,
+and none of either may remain after each dismissal or on the login gate.
+`DUETOS_SAK_QEMU_DISPLAY` picks the display device (for example
+`-vga virtio`, which only shows a frame that was presented).
 
 ## Win32 facade routing
 

@@ -24,6 +24,14 @@
  * and a broker password prompt that the user promoted with Ctrl+Alt+Del or
  * chose from the menu (security/broker.cpp). The owner registers a painter.
  *
+ * Every secure-screen paint is a composed frame (SecureScreenPaintComposed):
+ * it goes through the compositor's shadow surface, so the presented snapshot
+ * stays equal to the display, and it is presented to the backend. When the
+ * owner hands the framebuffer back it calls SecureScreenForceFullRepaint, so
+ * the desktop (or the login gate) repaints every pixel and nothing of the
+ * secure screen stays on the display. tools/test/sak-smoke.sh checks the
+ * pixels on a live boot.
+ *
  * GAP: paths that draw without going through DesktopCompose (cursor sprite,
  * toast / animation tickers) can still put pixels over the secure screen
  * until the next compose, at most about a second - the same limit the
@@ -54,9 +62,27 @@ SecureScreenPainter SecureScreenSwapPainter(SecureScreenPainter painter);
 /// task context.
 bool SecureAttentionScreenActive();
 
-/// Repaint the secure screen through its owner's painter. No-op when no
-/// secure screen is up. Caller holds the compositor lock.
+/// Repaint the secure screen through its owner's painter, as one composed
+/// and presented frame (SecureScreenPaintComposed). No-op when no secure
+/// screen is up. Caller holds the compositor lock.
 void SecureAttentionRepaint();
+
+/// Paint one kernel-drawn frame so the compositor knows about every pixel:
+/// `paint(ctx)` runs between FramebufferBeginCompose and FramebufferEndCompose
+/// (its primitives land in the shadow surface and the presented snapshot is
+/// kept in step), then the frame is presented to the display backend. A
+/// paint made straight onto the live framebuffer is invisible to the
+/// compositor's content diff, and the next DesktopCompose would leave its
+/// pixels on screen wherever the desktop did not change. Every secure-screen
+/// paint goes through here; the broker's v0 panel does too. Caller holds the
+/// compositor lock; no compose pass may be open.
+void SecureScreenPaintComposed(void (*paint)(void* ctx), void* ctx);
+
+/// The secure screen's owner is handing the framebuffer back (to the desktop,
+/// the login gate or the SAK menu): make the next compose repaint every pixel
+/// it draws instead of trusting the content diff, so nothing of the secure
+/// screen can stay on the display. Caller holds the compositor lock.
+void SecureScreenForceFullRepaint();
 
 /// Paint the frame every secure screen shares: full-framebuffer background,
 /// title bar, and the line that tells the user why the screen can be trusted.

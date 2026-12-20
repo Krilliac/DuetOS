@@ -157,6 +157,17 @@ void TestLostReleaseDoesNotEatALaterChord()
     (void)f.Apply(Key('x', 0, false, kKeySourceOnScreen));
     EXPECT_EQ(f.Apply(Key(kKeyDelete, kCtrlAlt)).code, u16{kKeyNone});
 
+    // The broker's deferred-prompt wake-up is a kernel-made kKeyNone event
+    // with an empty modifier mask. Any process can cause one by filing an
+    // elevation request, so it must not read as "Ctrl and Alt are up" and
+    // re-arm a chord the user is still holding.
+    f = SakFilter{};
+    EXPECT_EQ(f.Apply(Key(kKeyDelete, kCtrlAlt)).code, u16{kKeySecureAttention});
+    const KeyEvent wake = f.Apply(Key(kKeyNone, 0, false, kKeySourceInternal));
+    EXPECT_EQ(wake.code, u16{kKeyNone});
+    EXPECT_TRUE(f.chord_delete_down);
+    EXPECT_EQ(f.Apply(Key(kKeyDelete, kCtrlAlt)).code, u16{kKeyNone});
+
     // The normal order "Ctrl up, then Delete up" still swallows the release
     // of the key that formed the chord, exactly once.
     f = SakFilter{};

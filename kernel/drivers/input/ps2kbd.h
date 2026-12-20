@@ -180,7 +180,12 @@ struct KeyEvent
 /// the secure screen ignores it (secure_attention_key.h).
 inline constexpr u8 kKeySourceLocal = 0;
 inline constexpr u8 kKeySourceRemote = 1;
+/// Internal marks an event the kernel made up to wake the keyboard reader
+/// (the broker's deferred-prompt wake-up). It carries no key and no modifier
+/// state, so nothing may read its empty modifier mask as "Ctrl and Alt are
+/// up": the Secure Attention filter ignores it, like every non-local event.
 inline constexpr u8 kKeySourceOnScreen = 2;
+inline constexpr u8 kKeySourceInternal = 3;
 
 /// Block the calling task until the next keyboard edge (press or
 /// release) resolves to a KeyEvent. Modifier-only transitions update

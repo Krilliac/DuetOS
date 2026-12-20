@@ -47,6 +47,15 @@ int g_swap_outside_lock = 0;
 int g_frames = 0;           // SecureScreenPaintFrame calls
 int g_desktop_composes = 0; // DesktopCompose calls
 int g_secure_repaints = 0;  // SecureAttentionRepaint calls
+// Compose coherence: every prompt paint must be a composed frame
+// (SecureScreenPaintComposed), never a write straight to the live
+// framebuffer, and the owner that takes the screen back must be told to
+// repaint every pixel before it composes.
+int g_compose_depth = 0;
+int g_composed_paints = 0;
+int g_paint_outside_compose = 0;
+bool g_force_full_pending = false;
+int g_restore_without_force = 0;
 std::vector<std::string> g_drawn;
 std::string g_console;
 std::string g_serial;
@@ -74,6 +83,11 @@ void ResetDoubles()
     g_frames = 0;
     g_desktop_composes = 0;
     g_secure_repaints = 0;
+    g_compose_depth = 0;
+    g_composed_paints = 0;
+    g_paint_outside_compose = 0;
+    g_force_full_pending = false;
+    g_restore_without_force = 0;
     g_drawn.clear();
     g_console.clear();
     g_serial.clear();
@@ -104,7 +118,9 @@ KeyEvent Ps2KeyboardReadEvent()
     {
         g_drawn.clear();
         ++g_lock_depth;
+        ++g_compose_depth;
         g_painter.paint(g_painter.ctx);
+        --g_compose_depth;
         --g_lock_depth;
         for (const std::string& s : g_drawn)
         {
@@ -138,11 +154,15 @@ void FramebufferFillRect(u32, u32, u32, u32, u32)
 {
     if (g_lock_depth == 0)
         ++g_paint_outside_lock;
+    if (g_compose_depth == 0)
+        ++g_paint_outside_compose;
 }
 void FramebufferDrawString(u32, u32, const char* text, u32, u32)
 {
     if (g_lock_depth == 0)
         ++g_paint_outside_lock;
+    if (g_compose_depth == 0)
+        ++g_paint_outside_compose;
     g_drawn.emplace_back(text);
 }
 void CompositorLock()
@@ -158,6 +178,9 @@ void CursorShow() {}
 void DesktopCompose(u32, const char*)
 {
     ++g_desktop_composes;
+    if (!g_force_full_pending)
+        ++g_restore_without_force;
+    g_force_full_pending = false;
 }
 const Theme& ThemeCurrent()
 {
@@ -187,6 +210,24 @@ bool SecureAttentionScreenActive()
 void SecureAttentionRepaint()
 {
     ++g_secure_repaints;
+    if (!g_force_full_pending)
+        ++g_restore_without_force;
+    g_force_full_pending = false;
+}
+void SecureScreenPaintComposed(void (*paint)(void*), void* ctx)
+{
+    if (g_lock_depth == 0)
+        ++g_paint_outside_lock;
+    ++g_composed_paints;
+    ++g_compose_depth;
+    paint(ctx);
+    --g_compose_depth;
+}
+void SecureScreenForceFullRepaint()
+{
+    if (g_lock_depth == 0)
+        ++g_paint_outside_lock;
+    g_force_full_pending = true;
 }
 u32 SecureScreenPaintFrame()
 {
@@ -252,6 +293,9 @@ void TestGuiPromptWithoutSak()
     EXPECT_TRUE(Drew("CTRL+ALT+DEL: VERIFY THIS PROMPT"));
     EXPECT_TRUE(Drew("COM1 SERIAL CONSOLE"));
     EXPECT_EQ(g_paint_outside_lock, 0);
+    // The v0 panel is a composed frame too: first paint plus one per key.
+    EXPECT_EQ(g_paint_outside_compose, 0);
+    EXPECT_EQ(g_composed_paints, 3);
     for (bool secure : g_secure_at_read)
         EXPECT_FALSE(secure);
 }
@@ -294,6 +338,12 @@ void TestGuiPromptSakPromotesAndRestarts()
     EXPECT_EQ(g_paint_outside_lock, 0);
     EXPECT_EQ(g_swap_outside_lock, 0);
     EXPECT_EQ(g_lock_depth, 0);
+    // No secure-screen pixel was written straight to the live framebuffer
+    // (the compositor's content diff cannot see such a write and would leave
+    // it on screen), and the desktop was told to repaint every pixel.
+    EXPECT_EQ(g_paint_outside_compose, 0);
+    EXPECT_TRUE(g_composed_paints >= 6);
+    EXPECT_EQ(g_restore_without_force, 0);
 }
 
 void TestGuiPromptSakThenCancel()
@@ -308,6 +358,8 @@ void TestGuiPromptSakThenCancel()
     EXPECT_TRUE(g_painter.paint == nullptr);
     EXPECT_EQ(g_desktop_composes, 1);
     EXPECT_EQ(g_lock_depth, 0);
+    EXPECT_EQ(g_paint_outside_compose, 0);
+    EXPECT_EQ(g_restore_without_force, 0);
 }
 
 // A second Ctrl+Alt+Del restarts the entry again and keeps the screen.
@@ -350,6 +402,9 @@ void TestGuiPromptStartedFromTheSecureScreen()
     EXPECT_EQ(g_secure_repaints, 1);
     EXPECT_EQ(g_desktop_composes, 0);
     EXPECT_EQ(g_swap_outside_lock, 0);
+    // Back to the menu: composed paints only, and the menu repaints in full.
+    EXPECT_EQ(g_paint_outside_compose, 0);
+    EXPECT_EQ(g_restore_without_force, 0);
 }
 
 // The remote-keystroke flag (owner-authority prompts) is unchanged.

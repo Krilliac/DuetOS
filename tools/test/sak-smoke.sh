@@ -16,6 +16,14 @@
 #   B. boot `boot=tty autologin=1`: ctrl-alt-delete -> "[sak] tty notice".
 # Both boots must also print "[sak] selftest pass".
 #
+# Pixels, not only serial markers (boot A): a QEMU monitor screendump is taken
+# at each step and the secure screen's two fill colours are counted. While the
+# screen is up its background must cover most of the display and its title
+# bar must be there; after each dismissal, and on the login gate, less than
+# 1% of either may remain. "[sak] secure screen dismissed" is printed whether
+# or not the desktop came back, so the markers alone cannot see a secure
+# screen that stays on the display.
+#
 # Not covered here: the secure screen's lock choice with a session open (no
 # test logs in through the gate; the key policy is host-tested and the lock
 # body is the one Ctrl+Alt+K runs), the broker prompt moving onto the secure
@@ -24,6 +32,10 @@
 #
 # Usage:   tools/test/sak-smoke.sh [BUILD_DIR]
 # Env:     DUETOS_BOOT_TIMEOUT  seconds per wait (default 300)
+#          DUETOS_SAK_QEMU_DISPLAY  extra QEMU display-device arguments, for
+#                               example "-vga virtio" (a scanout that only
+#                               shows frames the kernel presented). Default:
+#                               QEMU's standard VGA.
 #          DUETOS_KEEP_WORK=1   keep the work dir (serial logs)
 # Needs:   qemu-system-x86_64, OVMF, grub-mkrescue + xorriso, python3.
 # Exit:    0 PASS, 1 FAIL, 2 missing tool / build.
@@ -71,6 +83,9 @@ fail()
     exit 1
 }
 
+# Word-split on purpose: zero or more QEMU arguments.
+read -r -a DISPLAY_ARGS <<< "${DUETOS_SAK_QEMU_DISPLAY:-}"
+
 ACCEL="tcg"
 [[ -r /dev/kvm && -w /dev/kvm ]] && ACCEL="kvm:tcg"
 
@@ -106,6 +121,7 @@ start_qemu()
         -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
         -drive "if=pflash,format=raw,file=${WORK}/vars.fd" \
         -chardev "pipe,id=com1,path=${WORK}/com1" -serial chardev:com1 \
+        "${DISPLAY_ARGS[@]}" \
         -display none -monitor "unix:${WORK}/mon.sock,server=on,wait=off" -no-reboot -no-shutdown \
         -drive "file=$2,media=cdrom,readonly=on,format=raw" -boot d \
         > "${WORK}/qemu.log" 2>&1 &
@@ -155,6 +171,103 @@ mon.close()
 PYEOF
 }
 
+# pixels <step>: screendump the guest display and count the secure screen's
+# fill colours (kBg and kTitleBg in kernel/security/secure_attention.cpp).
+# Sets PX_TOTAL, PX_BG and PX_TITLE; fails the run if no frame can be read.
+pixels()
+{
+    local ppm="${WORK}/screen-$1.ppm" out=""
+    rm -f "${ppm}"
+    out="$(python3 - "${WORK}/mon.sock" "${ppm}" <<'PYEOF'
+import os, socket, sys, time
+sock, path = sys.argv[1], sys.argv[2]
+mon = socket.socket(socket.AF_UNIX)
+mon.connect(sock)
+mon.settimeout(0.5)
+def drain():
+    try:
+        while mon.recv(4096):
+            pass
+    except socket.timeout:
+        pass
+drain()
+mon.sendall(("screendump %s\n" % path).encode())
+size = -1
+for _ in range(40):
+    time.sleep(0.25)
+    drain()
+    now = os.path.getsize(path) if os.path.exists(path) else -1
+    if now > 0 and now == size:
+        break
+    size = now
+mon.close()
+data = open(path, "rb").read()
+# Binary PPM: "P6" width height maxval, one whitespace byte, then RGB triples.
+fields, pos = [], 0
+while len(fields) < 4:
+    if pos >= len(data):
+        sys.exit("truncated PPM header")
+    while data[pos:pos + 1].isspace():
+        pos += 1
+    if data[pos:pos + 1] == b"#":
+        pos = data.index(b"\n", pos) + 1
+        continue
+    end = pos
+    while end < len(data) and not data[end:end + 1].isspace():
+        end += 1
+    fields.append(data[pos:end])
+    pos = end
+if fields[0] != b"P6" or fields[3] != b"255":
+    sys.exit("not an 8-bit binary PPM")
+width, height = int(fields[1]), int(fields[2])
+body = data[pos + 1:pos + 1 + width * height * 3]
+if width * height == 0 or len(body) != width * height * 3:
+    sys.exit("short screendump")
+def count(rgb):
+    n, at = 0, body.find(rgb)
+    while at >= 0:
+        if at % 3 == 0:
+            n += 1
+            at = body.find(rgb, at + 3)
+        else:
+            at = body.find(rgb, at + 1)
+    return n
+print(width * height, count(bytes((0x10, 0x18, 0x20))), count(bytes((0x20, 0x34, 0x50))))
+PYEOF
+)" || fail "$1: no screendump (${out})"
+    read -r PX_TOTAL PX_BG PX_TITLE <<< "${out}"
+    [[ "${PX_TOTAL:-0}" -gt 0 ]] || fail "$1: empty screendump"
+    echo "${TAG} pixels $1: total=${PX_TOTAL} secure-bg=${PX_BG} secure-title=${PX_TITLE}"
+}
+
+# expect_secure_screen <step>: the secure screen is what the display shows.
+# Records the counts the later "gone" checks are measured against.
+UP_BG=0
+UP_TITLE=0
+expect_secure_screen()
+{
+    sleep 2
+    pixels "$1"
+    (( PX_BG * 2 > PX_TOTAL )) || fail "$1: the secure screen is not on the display (background ${PX_BG} of ${PX_TOTAL} px)"
+    (( PX_TITLE >= 1000 )) || fail "$1: the secure screen's title bar is not on the display (${PX_TITLE} px)"
+    UP_BG="${PX_BG}"
+    UP_TITLE="${PX_TITLE}"
+}
+
+# expect_no_secure_screen <step>: nothing of the secure screen is left on the
+# display. Checked twice, 3 s apart, so a later compose cannot hide a miss.
+expect_no_secure_screen()
+{
+    (( UP_BG > 0 && UP_TITLE > 0 )) || fail "$1: no secure-screen baseline was recorded"
+    local pass
+    for pass in a b; do
+        sleep 3
+        pixels "$1-${pass}"
+        (( PX_TITLE * 100 < UP_TITLE )) || fail "$1: ${PX_TITLE} px of the secure screen's title bar are still on the display (${UP_TITLE} while it was up)"
+        (( PX_BG * 100 < UP_BG )) || fail "$1: ${PX_BG} px of the secure screen's background are still on the display (${UP_BG} while it was up)"
+    done
+}
+
 # sak_until <file> <fixed string> <min count> <seconds>: send Ctrl+Alt+Del
 # every 6 s until the marker count is reached (the keyboard reader starts
 # some time after the boot self-tests; there is no single "ready" line).
@@ -176,22 +289,27 @@ start_qemu "${LOG_A}" "${WORK}/desktop.iso"
 wait_count "${LOG_A}" "[sak] selftest pass" 1 "${TIMEOUT}" || fail "A: no '[sak] selftest pass'"
 wait_count "${LOG_A}" "[hid-kbd] selftest pass" 1 "${TIMEOUT}" || fail "A: no '[hid-kbd] selftest pass'"
 sak_until "${LOG_A}" "[sak] secure screen up pending=0" 1 "${TIMEOUT}" || fail "A: Ctrl+Alt+Del did not raise the secure screen"
+expect_secure_screen "A-up1"
 sendkey esc
 wait_count "${LOG_A}" "[sak] secure screen dismissed" 1 30 || fail "A: Esc did not dismiss the secure screen"
+expect_no_secure_screen "A-dismissed1"
 UP_BEFORE="$(count_in "${LOG_A}" "[sak] secure screen up")"
 sendkey ctrl-alt-delete
 wait_count "${LOG_A}" "[sak] secure screen up" $(( UP_BEFORE + 1 )) 30 || fail "A: second Ctrl+Alt+Del did not raise the secure screen"
+expect_secure_screen "A-up2"
 sendkey l
 sleep 4
 (( $(count_in "${LOG_A}" "[sak] lock requested") == 0 )) || fail "A: L locked with no session open"
 sendkey esc
 wait_count "${LOG_A}" "[sak] secure screen dismissed" 2 30 || fail "A: second Esc did not dismiss the secure screen"
+expect_no_secure_screen "A-dismissed2"
 sendkey ctrl-alt-k
 wait_count "${LOG_A}" "[ui] screen locked" 1 30 || fail "A: Ctrl+Alt+K did not raise the login gate"
 UP_BEFORE="$(count_in "${LOG_A}" "[sak] secure screen up")"
 sendkey ctrl-alt-delete
 wait_count "${LOG_A}" "[sak] login gate repainted" 1 30 || fail "A: Ctrl+Alt+Del did not repaint the login gate"
 (( $(count_in "${LOG_A}" "[sak] secure screen up") == UP_BEFORE )) || fail "A: secure screen raised over the login gate"
+expect_no_secure_screen "A-gate"
 echo "${TAG} A desktop: up=$(count_in "${LOG_A}" "[sak] secure screen up") dismissed=$(count_in "${LOG_A}" "[sak] secure screen dismissed") lock=$(count_in "${LOG_A}" "[sak] lock requested") gate=$(count_in "${LOG_A}" "[sak] login gate repainted")"
 stop_qemu
 

@@ -25,9 +25,21 @@
  *   - a lost Delete release cannot eat a later chord for long: a local event
  *     that shows Ctrl or Alt up ends the swallow window, so the next
  *     Ctrl+Alt+Del is a new SAK;
+ *   - a kernel-made wake-up event (kKeySourceInternal: the broker's
+ *     deferred-prompt wake-up, which any process can cause) is not a key and
+ *     never ends the swallow window;
  *   - an event that already carries `kKeySecureAttention` when it reaches
  *     the filter was injected by something else, and is neutralised. The
  *     filter is the only mint.
+ *
+ * LIMIT: "no injector can swallow the key" holds in full for the PS/2
+ * keyboard, whose scan codes reach the reader through their own buffer. USB,
+ * Bluetooth and virtio-input keys share the 32-entry inject ring with remote
+ * injectors (KeyboardInjectEvent, ps2kbd.cpp), and that ring drops its oldest
+ * entry when full. A drsh desktop client that floods key events faster than
+ * the reader drains them can push such a keyboard's Ctrl+Alt+Del press out
+ * before it is read. The press is lost, not forged: pressing the chord again
+ * raises the key.
  *
  * What the SAK does is decided by the consumer (security/secure_attention.h).
  *
