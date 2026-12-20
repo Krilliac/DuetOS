@@ -146,8 +146,9 @@ bool HoldMatchesLocked(Ipv4Address dst)
 }
 
 // Stack egress hooks. `owns` is the header-only decision: an active transport, a destination a
-// peer owns (AllowedIPs) and not link-local boot traffic; or, while the transport is stopped and a
-// hold is in force, a destination the last served interface owned. There is deliberately no
+// peer owns (AllowedIPs, or the worker's last copy of them when the live lookup fails) and not
+// link-local boot traffic; or, while the transport is stopped and a hold is in force, a
+// destination the last served interface owned. There is deliberately no
 // port-based exemption: the tunnel's own outer datagrams leave through NetUdpSendOuter, which
 // skips the hooks, so no user socket can pass itself off as the transport.
 bool EgressOwns(const u8* ip, u64 len)
@@ -158,13 +159,22 @@ bool EgressOwns(const u8* ip, u64 len)
     sync::IrqFlags f = sync::SpinLockAcquire(g_lock);
     const bool active = g_active;
     const u32 wg_iface = g_wg_iface;
-    const bool held = !active && g_hold_active && HoldMatchesLocked(dst);
+    // While active the table is the worker's last copy of the served interface's AllowedIPs.
+    const bool in_hold = HoldMatchesLocked(dst);
+    const bool hold_active = g_hold_active;
     sync::SpinLockRelease(g_lock, f);
     if (wireguard::IsTunnelExemptIpv4(ip, len))
         return false;
     if (!active)
-        return held;
-    return wireguard::LookupAllowedIp4(wg_iface, dst) >= 0;
+        return hold_active && in_hold;
+    if (wireguard::LookupAllowedIp4(wg_iface, dst) >= 0)
+        return true;
+    // The live lookup failed but the transport still counts as active: the interface was destroyed
+    // (`wg del`) or the route removed and the worker has not caught up yet. A destination in the
+    // last copy stays owned, so the packet is claimed and dropped (SendInner finds no route, or the
+    // release wipes the queue) instead of leaving in cleartext during that window. The worker's
+    // next pass releases a destroyed interface into the hold; its next refresh drops a removed route.
+    return in_hold;
 }
 
 // Queue a packet `EgressOwns` accepted (the stack has already run the egress firewall on it).

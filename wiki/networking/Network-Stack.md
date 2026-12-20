@@ -459,7 +459,10 @@ throughput display.
   dual-stack listener retires with its interface, the whole listener stops
   listening and the surviving half is released. With an interface up,
   `listen()` fails (EINVAL) when either wire TCB is refused instead of
-  returning a loopback-only listener. A stream socket that listens, is
+  returning a loopback-only listener. A loopback-bound listener holds no TCB,
+  so the socket layer keeps its port exclusive itself: `listen()` fails when
+  another IPv4-reachable listener already serves the port, and a wire
+  listener cannot take a port a TCB-less listener serves. A stream socket that listens, is
   connected or holds a TCB refuses a further `connect()` / `listen()`, so no
   TCB is ever overwritten and leaked; `listen()` reports EINVAL as POSIX
   does, but the bool `SocketConnect{,V6}` result makes `connect()` report
@@ -567,10 +570,12 @@ net smoke) did not change. `tools/test/check-resolver-wiring.sh` pins the wiring
 1. An IPv4 literal is answered with no packet.
 2. `*.local` goes to a one-shot mDNS query (RFC 6762 5.1): UDP to 224.0.0.251:5353 at
    01:00:5e:00:00:fb from an ephemeral port, no flags. It is never sent to the unicast resolver.
-   The answer is accepted from any on-link source port 5353 to exactly that port, with the query
-   ID and question checked and the cache-flush bit masked; while the query is outstanding that one
-   reply is exempt from the ingress default policy (it comes from the responder's unicast address,
-   so connection tracking cannot match it). `resolver mdns off` sends `.local` to DNS instead.
+   The answer is accepted only from a source address inside the interface's own subnet (an
+   interface with no known prefix accepts none), source port 5353, to exactly that port, with the
+   query ID and question checked and the cache-flush bit masked; while the query is outstanding
+   that one on-link reply is exempt from the ingress default policy (it comes from the responder's
+   unicast address, so connection tracking cannot match it). An off-link source gets neither the
+   exemption nor a hearing. `resolver mdns off` sends `.local` to DNS instead.
 3. With DoH on (`resolver doh on IPV4 HOST [PORT] [fallback]`), the lookup is an RFC 8484 POST over
    `tls_socket` to the given bootstrap address, verified against `HOST`. Off by default and strict
    by default: a transport failure refuses the lookup rather than falling back to UDP/53;
@@ -612,8 +617,11 @@ Host tests: `test_net_rdp_listener` (real socket layer and session), `test_pkg_r
 GAP: no transport encryption or integrity after the pre-handshake (there is no server-side TLS),
 so stock clients (mstsc, FreeRDP) cannot connect and SSL/HYBRID requests get RDP_NEG_FAILURE; an
 on-path attacker can read or hijack an authenticated session, so `--external` belongs on a trusted
-link only. Tile output is the DuetOS tile codec, not MS-RDPBCGR bitmap updates. The loopback-only
-peer check has no host test (the host rig has no non-loopback TCP client).
+link only. Tile output is the DuetOS tile codec, not MS-RDPBCGR bitmap updates.
+
+Without `--external` the listening socket is bound to 127.0.0.1, so no wire TCB exists and a LAN
+host gets no SYN-ACK; the accept-time peer check (`refused_external`) stays as a second gate. Only
+`--external` binds the wildcard address. `test_net_rdp_listener` covers both with a wire TCP peer.
 
 GAP: there is no tunnel netif, so the inner source address is the NIC's address; the remote peer's
 AllowedIPs must include it. Inner packets over 1420 bytes (a full 1500-byte segment) are dropped and

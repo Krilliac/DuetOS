@@ -14,6 +14,9 @@
 //   - TLS requests are refused with RDP_NEG_FAILURE (the transport has no TLS);
 //   - a client cannot activate while no verified login session is bound;
 //   - stop drops the connected client and leaves the session out of Active.
+//   - loopback-only mode binds 127.0.0.1: a wire SYN gets no SYN-ACK and the port stays claimed;
+//   - --external serves a wire peer; the accept-time peer check refuses one when the policy is
+//     loopback-only (refused_external), and a loopback-bound listener's port is exclusive.
 
 #include "wg_host_rig.h"
 
@@ -814,6 +817,204 @@ void TestStop()
     EXPECT_EQ(Connect(), -1);
 }
 
+// ---- wire peers ----------------------------------------------------------------------------------
+
+// One TCP segment (no options, no payload) from the on-link host kPlainIp to the node, as an
+// Ethernet frame from the wire.
+void WireTcp(u16 sport, u16 dport, u32 seq, u32 ack, u8 flags)
+{
+    std::vector<u8> f(14 + 20 + 20, 0);
+    std::memcpy(f.data(), kOurMac.octets, 6);
+    std::memcpy(f.data() + 6, kPlainMac.octets, 6);
+    f[12] = 0x08;
+    PutIpv4(f.data() + 14, kPlainIp, kOurIp, 6, 40);
+    u8* t = f.data() + 34;
+    t[0] = static_cast<u8>(sport >> 8);
+    t[1] = static_cast<u8>(sport & 0xFF);
+    t[2] = static_cast<u8>(dport >> 8);
+    t[3] = static_cast<u8>(dport & 0xFF);
+    for (u32 i = 0; i < 4; ++i)
+    {
+        t[4 + i] = static_cast<u8>(seq >> (24 - 8 * i));
+        t[8 + i] = static_cast<u8>(ack >> (24 - 8 * i));
+    }
+    t[12] = 0x50;
+    t[13] = flags;
+    t[14] = 0xFF;
+    t[15] = 0xFF;
+    const u16 ck = Csum(t, 20, PseudoSeed(kPlainIp, kOurIp, 6, 20));
+    t[16] = static_cast<u8>(ck >> 8);
+    t[17] = static_cast<u8>(ck & 0xFF);
+    NetStackInjectRx(g_rig.binding, f.data(), f.size());
+}
+
+struct WireSeg
+{
+    u8 flags;
+    u32 seq;
+    size_t payload;
+};
+
+// Every TCP segment the node sent from kPort to kPlainIp:`peer_port` since the last ClearWire().
+std::vector<WireSeg> SegmentsTo(u16 peer_port)
+{
+    std::vector<WireSeg> out;
+    for (const Packet& f : g_rig.frames)
+    {
+        const u8* b = f.bytes.data();
+        if (f.bytes.size() < 54 || b[12] != 0x08 || b[13] != 0x00 || b[14 + 9] != 6)
+            continue;
+        const u8* ip = b + 14;
+        const size_t ihl = static_cast<size_t>(ip[0] & 0x0F) * 4;
+        const u8* t = ip + ihl;
+        if (std::memcmp(ip + 16, kPlainIp.octets, 4) != 0 || Be16(t) != kPort || Be16(t + 2) != peer_port)
+            continue;
+        const size_t hdr = static_cast<size_t>(t[12] >> 4) * 4;
+        const u32 seq = (u32(t[4]) << 24) | (u32(t[5]) << 16) | (u32(t[6]) << 8) | u32(t[7]);
+        out.push_back(WireSeg{t[13], seq, static_cast<size_t>(Be16(ip + 2)) - ihl - hdr});
+    }
+    return out;
+}
+
+constexpr u32 kWireIsn = 0x11223344u;
+
+// SYN from the wire peer. Returns true and the server's initial sequence number when the node
+// answered with a SYN-ACK.
+bool WireSyn(u16 sport, u32* server_isn)
+{
+    ClearWire();
+    WireTcp(sport, kPort, kWireIsn, 0, 0x02);
+    for (const WireSeg& s : SegmentsTo(sport))
+    {
+        if ((s.flags & 0x12) == 0x12)
+        {
+            *server_isn = s.seq;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Full three-way handshake from the wire peer.
+bool WireConnect(u16 sport)
+{
+    u32 server_isn = 0;
+    if (!WireSyn(sport, &server_isn))
+        return false;
+    WireTcp(sport, kPort, kWireIsn + 1, server_isn + 1, 0x10);
+    return true;
+}
+
+bool SentPayloadTo(u16 peer_port)
+{
+    for (const WireSeg& s : SegmentsTo(peer_port))
+        if (s.payload != 0)
+            return true;
+    return false;
+}
+
+// Loopback-only mode binds 127.0.0.1: there is no wire listener, so a LAN host gets no SYN-ACK
+// and never reaches accept. Loopback clients are served as before.
+void TestLoopbackOnlyBindsLoopback()
+{
+    Pass();
+    ResetSession(true);
+    EXPECT_TRUE(ListenerStart(kPort, false, g_access_key) == StartResult::Ok);
+    EXPECT_FALSE(ListenerStatusRead().allow_external);
+    const ListenerStatus before = ListenerStatusRead();
+
+    u32 server_isn = 0;
+    EXPECT_FALSE(WireSyn(41001, &server_isn));
+    Pass();
+    EXPECT_EQ(ListenerStatusRead().accepted, before.accepted);
+    EXPECT_FALSE(ListenerStatusRead().client_connected);
+
+    // The port is still claimed: a wildcard listener cannot take it over (and with it the
+    // loopback connections meant for this listener).
+    const i32 squatter = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+    EXPECT_TRUE(SocketBind(static_cast<u32>(squatter), Ipv4Address{}, kPort));
+    EXPECT_FALSE(SocketListen(static_cast<u32>(squatter), 1));
+    SocketRelease(static_cast<u32>(squatter));
+    EXPECT_FALSE(WireSyn(41002, &server_isn)); // the refused listen left no wire listener behind
+
+    const i32 c = Connect();
+    EXPECT_TRUE(c >= 0);
+    EXPECT_EQ(Authenticate(c, g_access_key), static_cast<int>(kAuthAccepted));
+    SocketRelease(static_cast<u32>(c));
+    Pass();
+    ListenerStop();
+    Pass();
+}
+
+// --external binds the wildcard address and serves a wire peer. The accept-time peer check is a
+// second gate behind the bind: with the policy back at loopback-only on that same wildcard socket,
+// the wire peer completes TCP but is dropped at accept, counted, and sent nothing.
+void TestExternalAndPeerCheck()
+{
+    ResetSession(true);
+    EXPECT_TRUE(ListenerStart(kPort, true, g_access_key) == StartResult::Ok);
+    ListenerStatus before = ListenerStatusRead();
+    EXPECT_TRUE(WireConnect(41011));
+    Pass();
+    EXPECT_EQ(ListenerStatusRead().accepted, before.accepted + 1);
+    EXPECT_EQ(ListenerStatusRead().refused_external, before.refused_external);
+    EXPECT_TRUE(ListenerStatusRead().client_connected);
+    EXPECT_TRUE(SentPayloadTo(41011)); // the hello went out to the wire peer
+    ListenerStop();
+    Pass();
+    EXPECT_FALSE(ListenerStatusRead().client_connected);
+
+    EXPECT_TRUE(ListenerStart(kPort, true, g_access_key) == StartResult::Ok);
+    ListenerHostTestSetAllowExternal(false);
+    before = ListenerStatusRead();
+    EXPECT_TRUE(WireConnect(41012));
+    Pass();
+    EXPECT_EQ(ListenerStatusRead().accepted, before.accepted + 1);
+    EXPECT_EQ(ListenerStatusRead().refused_external, before.refused_external + 1);
+    EXPECT_FALSE(ListenerStatusRead().client_connected);
+    EXPECT_FALSE(SentPayloadTo(41012)); // no hello, no nonce
+    EXPECT_EQ(ListenerStatusRead().sessions_served, before.sessions_served);
+
+    // A loopback client passes the same check.
+    const i32 c = Connect();
+    EXPECT_TRUE(c >= 0);
+    EXPECT_EQ(Authenticate(c, g_access_key), static_cast<int>(kAuthAccepted));
+    EXPECT_EQ(ListenerStatusRead().refused_external, before.refused_external + 1);
+    SocketRelease(static_cast<u32>(c));
+    Pass();
+    ListenerStop();
+    Pass();
+}
+
+// Socket layer: a loopback-bound listener has no wire TCB, so the port claim has to come from the
+// socket layer itself. Either order of a 127.0.0.1 listener and a wildcard listener is refused.
+void TestLoopbackListenerPortIsExclusive()
+{
+    constexpr u16 kOther = 3391;
+    const i32 lo = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+    const i32 any = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+    EXPECT_TRUE(SocketBind(static_cast<u32>(lo), kLoopback, kOther));
+    EXPECT_TRUE(SocketBind(static_cast<u32>(any), Ipv4Address{}, kOther));
+    EXPECT_TRUE(SocketListen(static_cast<u32>(lo), 1));
+    EXPECT_FALSE(SocketListen(static_cast<u32>(any), 1));
+    SocketRelease(static_cast<u32>(any));
+    SocketRelease(static_cast<u32>(lo));
+
+    const i32 any2 = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+    const i32 lo2 = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+    EXPECT_TRUE(SocketBind(static_cast<u32>(any2), Ipv4Address{}, kOther));
+    EXPECT_TRUE(SocketBind(static_cast<u32>(lo2), kLoopback, kOther));
+    EXPECT_TRUE(SocketListen(static_cast<u32>(any2), 1));
+    EXPECT_FALSE(SocketListen(static_cast<u32>(lo2), 1));
+    SocketRelease(static_cast<u32>(lo2));
+    // The loser left nothing behind: the port is free again once the winner goes.
+    SocketRelease(static_cast<u32>(any2));
+    const i32 lo3 = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+    EXPECT_TRUE(SocketBind(static_cast<u32>(lo3), kLoopback, kOther));
+    EXPECT_TRUE(SocketListen(static_cast<u32>(lo3), 1));
+    SocketRelease(static_cast<u32>(lo3));
+}
+
 } // namespace
 
 int main()
@@ -831,5 +1032,8 @@ int main()
     TestFullSession();
     TestTlsRefusedAndUnboundRefused();
     TestStop();
+    TestLoopbackOnlyBindsLoopback();
+    TestExternalAndPeerCheck();
+    TestLoopbackListenerPortIsExclusive();
     return ::duetos_host_test::finish_main("net_rdp_listener");
 }

@@ -236,6 +236,9 @@ void ListenerInit();
 #if defined(DUETOS_HOST_TEST)
 /// Host tests only: one pass of the worker loop body on the calling thread.
 void ListenerHostTestWorkerPass();
+/// Host tests only: change the peer policy of a running listener without rebinding it, so the
+/// accept-time peer check can be exercised against a wire peer on a wildcard-bound socket.
+void ListenerHostTestSetAllowExternal(bool allow_external);
 #endif
 
 } // namespace duetos::net::rdp::listener

@@ -288,6 +288,41 @@ void TestLocalGoesToMdnsOnly()
     firewall::FwSetDefaultPolicy(firewall::Direction::Ingress, firewall::Action::Allow);
 }
 
+// mDNS is link-local: an answer whose source is outside the interface subnet (a routed host that
+// guessed the port and query ID, or saw the query) is ignored, both by the answer parser and by
+// the firewall exemption for the expected reply. The same answer from an on-link host is taken.
+void TestMdnsOffLinkAnswerDropped()
+{
+    EXPECT_TRUE(Query("camera.local"));
+    const std::vector<Sent> sent = SentUdp();
+    EXPECT_EQ(sent.size(), 1u);
+    if (sent.size() != 1)
+        return;
+    const u8 evil[4] = {198, 51, 100, 66};
+    const u8 good[4] = {10, 0, 0, 78};
+    const Ipv4Address off_link{{198, 51, 100, 9}};
+    const Ipv4Address on_link{{10, 0, 0, 78}};
+
+    // Ingress policy allow: the datagram reaches the DNS client, which must not take it.
+    WireUdp(kOurMac, off_link, kOurIp, 5353, sent[0].sport, AnswerFor(sent[0].payload, evil, 0x8001, true));
+    EXPECT_FALSE(NetDnsResultRead(g_receipt).resolved);
+
+    // Ingress policy deny: an off-link source does not get the expected-reply exemption.
+    firewall::FwSetDefaultPolicy(firewall::Direction::Ingress, firewall::Action::Deny);
+    const u64 denied = firewall::FwStatsRead().ingress_denied;
+    WireUdp(kOurMac, off_link, kOurIp, 5353, sent[0].sport, AnswerFor(sent[0].payload, evil, 0x8001, true));
+    EXPECT_EQ(firewall::FwStatsRead().ingress_denied, denied + 1);
+    EXPECT_FALSE(NetDnsResultRead(g_receipt).resolved);
+
+    // The query is still open, and the on-link responder's answer is exempt and accepted.
+    WireUdp(kOurMac, on_link, kOurIp, 5353, sent[0].sport, AnswerFor(sent[0].payload, good, 0x8001, true));
+    EXPECT_EQ(firewall::FwStatsRead().ingress_denied, denied + 1);
+    firewall::FwSetDefaultPolicy(firewall::Direction::Ingress, firewall::Action::Allow);
+    const DnsResult r = NetDnsResultRead(g_receipt);
+    EXPECT_TRUE(r.resolved);
+    EXPECT_EQ(std::memcmp(r.ip.octets, good, 4), 0);
+}
+
 void TestMdnsRoutingOffUsesDns()
 {
     res::PolicySetMdns(false);
@@ -715,6 +750,7 @@ int main()
     res::ResolverInit(); // idempotent
     TestPlainNameGoesToUdp53();
     TestLocalGoesToMdnsOnly();
+    TestMdnsOffLinkAnswerDropped();
     TestMdnsRoutingOffUsesDns();
     TestLiteralNeedsNoPacket();
     TestDohStrictAndFallback();

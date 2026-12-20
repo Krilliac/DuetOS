@@ -47,6 +47,12 @@ destinations are dropped and counted (`egress_blocked` in `wg status`) instead o
 clear. The hold is refreshed at start, on every one-second service pass (routes added later are covered) and
 right before a stop; it ends with `wg unblock` or the next successful `wg up`. The table holds 64 prefixes; past
 that the hold blocks every non-exempt destination rather than letting the overflow leak.
+
+The same table closes the window before the worker notices a change. While the transport still counts as active,
+a destination whose live AllowedIPs lookup fails (the interface was destroyed by `wg del`, or its peer was
+removed) but which is in the table is still claimed by the egress hook and dropped, not sent in clear. A destroyed
+interface turns into the hold on the worker's next pass; a removed peer's range is released on the next
+one-second refresh.
 - Outbound packets for an AllowedIPs destination are checked against the egress firewall first (Deny rules and a
   default-deny policy apply to tunnel traffic), then encrypted. Oversize UDP that would be fragmented is dropped,
   never sent in clear. The transport's own datagrams skip the tunnel hook by construction, not by port.
@@ -63,6 +69,12 @@ that the hold blocks every non-exempt destination rather than letting the overfl
   not treat the tunnel as a full-tunnel VPN on a dual-stack link until IPv6 egress goes through the hook.
 - The hold covers the interface the transport last served. Destinations of a peer removed while the transport was
   running are released on the next service pass, and a reboot clears the hold (it is not persisted).
+- No ingress reverse-path check for tunnel addresses: a cleartext packet that arrives on the carrier link with a
+  source address inside a peer's AllowedIPs is accepted like any other packet (subject to the ingress firewall).
+  Only the decrypt path checks that an inner source belongs to the sending peer. A host on the carrier link can
+  therefore spoof a tunnel address towards this node; replies go into the tunnel, so it cannot read them, but
+  connectionless services (UDP, ICMP) see the spoofed source. Add ingress firewall rules for the tunnel ranges
+  until the stack drops such packets itself.
 - The single 16-slot receive ring is shared by handshake and transport datagrams, so a flood of garbage to the listen
   port can starve legitimate packets; there is no per-source handshake rate limit yet.
 - The worker handles at most 8 datagrams per tick (100 Hz), so sustained throughput is capped near 800 datagrams

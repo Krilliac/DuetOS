@@ -1246,7 +1246,7 @@ disk quotas, and NFSv3 client have all landed — see owning pages under
 
 ### Tier 5 — networking
 
-(TLS 1.3 + mTLS/PSK/OCSP, dual-stack IPv6 + NDP/SLAAC, and `http_pool` have landed; WireGuard is wired to a UDP transport (`wg up`, off by default; live interop against a reference peer and a two-node QEMU smoke are PROOF pending); DoH and mDNS are wired into name resolution (`resolver`: `.local` via one-shot mDNS, opt-in strict DoH, opt-in mDNS responder; AAAA and a boot-time TLS verifier for DoH remain open); the RDP TCP listener exists, off by default, behind an access-key pre-handshake (server-side TLS/CredSSP and stock-client interop remain open); QUIC stays a codec library until an HTTP/3 client lands — see [Network Stack](../networking/Network-Stack.md) and [WireGuard](../networking/WireGuard.md).)
+(TLS 1.3 + mTLS/PSK/OCSP, dual-stack IPv6 + NDP/SLAAC, and `http_pool` have landed; WireGuard is wired to a UDP transport (`wg up`, off by default; live interop against a reference peer and a two-node QEMU smoke are PROOF pending); DoH and mDNS are wired into name resolution (`resolver`: `.local` via one-shot mDNS, opt-in strict DoH, opt-in mDNS responder; AAAA and a boot-time TLS verifier for DoH remain open); the RDP TCP listener exists, off by default, behind an access-key pre-handshake (server-side TLS/CredSSP and stock-client interop remain open); QUIC is still a codec library with no caller: owner decision 12 requires one, and follow-up lane L13b-quic-caller builds it — see [Network Stack](../networking/Network-Stack.md) and [WireGuard](../networking/WireGuard.md).)
 
 - **IPv6 deferred items:** MLD multicast and IPv6 fragment reassembly.
 - **NAT + bridging.** (The firewall / packet filter and WPA3-SAE

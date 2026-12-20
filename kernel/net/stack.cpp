@@ -730,6 +730,15 @@ bool IsZeroIp(Ipv4Address ip)
     return ip.octets[0] == 0 && ip.octets[1] == 0 && ip.octets[2] == 0 && ip.octets[3] == 0;
 }
 
+// True when `src` is a host inside the interface's own IPv4 subnet. An interface with no address
+// or no known prefix has no on-link hosts (fail closed), matching the mDNS responder's rule.
+bool MdnsSourceOnLink(const InterfaceOperation& operation, Ipv4Address src)
+{
+    if (IsZeroIp(operation.ip) || operation.prefix_length == 0 || operation.prefix_length > 32)
+        return false;
+    return Ipv4AddressSameSubnet(operation.ip, src, operation.prefix_length);
+}
+
 void ArpStatIncrement(u64& counter)
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_arp_lock);
@@ -895,8 +904,9 @@ void NetUdpDispatch(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_p
 void NetUdpDispatchTo(u32 iface_index, Ipv4Address src_ip, Ipv4Address dst_ip, u16 src_port, u16 dst_port,
                       const void* payload, u64 len);
 void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, const void* payload, u64 len);
-// True while a one-shot mDNS query is waiting for its answer on `dst_port` of this interface.
-bool DnsMdnsReplyExpected(u32 iface_index, u16 src_port, u16 dst_port);
+// True while a one-shot mDNS query is waiting for its answer on `dst_port` of this interface and
+// `src_ip` is a host on that interface's own subnet.
+bool DnsMdnsReplyExpected(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port);
 // TCP RX dispatch lives in net/tcp.cpp now; the v0 single-slot
 // state machine that used to be here is gone. Keep the forward
 // reference to the public hook for the Ipv4HandleIncoming caller.
@@ -1893,8 +1903,9 @@ static bool Ipv4HandleIncomingImpl(u32 iface_index, const void* frame, u64 len, 
         // from the group the query went to, so connection tracking of the outbound flow can never
         // match it. While such a query is outstanding, a UDP datagram from port 5353 to exactly its
         // ephemeral port is the expected reply and is not subject to the ingress default policy.
-        const bool mdns_reply =
-            !injected && fw_proto == firewall::Proto::Udp && DnsMdnsReplyExpected(iface_index, src_port, dst_port);
+        // mDNS is link-local (RFC 6762 11): only a source inside the interface subnet qualifies.
+        const bool mdns_reply = !injected && fw_proto == firewall::Proto::Udp &&
+                                DnsMdnsReplyExpected(iface_index, src_ip_hdr, src_port, dst_port);
         const firewall::Action verdict = mdns_reply
                                              ? firewall::Action::Allow
                                              : firewall::FwEvaluate(firewall::Direction::Ingress, fw_proto, src_ip_hdr,
@@ -3232,6 +3243,10 @@ void DnsOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, c
     // random query ID, the ephemeral port and the question/owner checks below still apply.
     if (!snapshot.mdns && !IpEq(src_ip, snapshot.resolver_ip))
         return;
+    // RFC 6762 11: an mDNS answer whose source is not on the local link is ignored. A routed
+    // host must not be able to answer a .local name (unknown prefix: nothing is on-link).
+    if (snapshot.mdns && !MdnsSourceOnLink(interface_guard.operation(), src_ip))
+        return;
     if (src_port != (snapshot.mdns ? u16(5353) : u16(53)))
         return;
     if (dst_port != snapshot.src_port)
@@ -3434,10 +3449,16 @@ bool DnsPublishAnswered(u32 iface_index, u64 generation, Ipv4Address answer, u64
 
 } // namespace
 
-bool DnsMdnsReplyExpected(u32 iface_index, u16 src_port, u16 dst_port)
+bool DnsMdnsReplyExpected(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port)
 {
     if (src_port != 5353 || dst_port == 0)
         return false;
+    {
+        // Taken and dropped before g_dns_lock: the two are never nested.
+        const InterfaceOperationGuard interface_guard(iface_index);
+        if (!interface_guard || !MdnsSourceOnLink(interface_guard.operation(), src_ip))
+            return false;
+    }
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_dns_lock);
     const bool expected = g_dns_pending && g_dns_mdns && g_dns_iface_index == iface_index && g_dns_src_port == dst_port;
     sync::SpinLockRelease(g_dns_lock, flags);

@@ -16,7 +16,8 @@
 //   - inbound inner packets reach the stack (NetStackInjectIpv4) with the SYN MSS clamped;
 //   - generation release: destroying the served interface releases the port on the next pass;
 //   - fail-closed hold: after stop or release the served destinations are dropped, not sent in
-//     cleartext, until WgUdpClearHold.
+//     cleartext, until WgUdpClearHold; the same while the transport is still active but the
+//     live route lookup already fails (interface destroyed or peer removed, worker not caught up).
 
 #include "wg_host_rig.h"
 
@@ -342,6 +343,47 @@ void TestGenerationRelease()
     (void)wg_udp::WgUdpClearHold();
 }
 
+// The window between the engine losing a route and the worker noticing: the transport still
+// counts as active, the live AllowedIPs lookup fails, and the packet must not fall through to
+// the carrier in cleartext. The worker's last copy of the routes keeps the destination owned.
+void TestNoCleartextWhileWorkerCatchesUp()
+{
+    // `wg del` (interface destroyed) with no worker pass yet.
+    BringUp();
+    EXPECT_TRUE(wireguard::DestroyInterface(kLocalWg));
+    EXPECT_TRUE(wg_udp::WgUdpActive());
+    ClearWire();
+    const i32 s = MakeUdpSocket();
+    SendUdpTo(s, kOwnedIp, 4242);
+    EXPECT_TRUE(NetIcmpSendEcho(0, kOwnedIp, 2, 1));
+    EXPECT_EQ(g_rig.clear_to_owned, 0u);
+    // Unowned destinations still use the carrier.
+    SendUdpTo(s, kPlainIp, 4242);
+    EXPECT_EQ(g_rig.clear_to_plain, 1u);
+    wg_udp::WgUdpHostTestWorkerPass(); // the worker catches up: release into the hold
+    EXPECT_FALSE(wg_udp::WgUdpActive());
+    EXPECT_TRUE(wg_udp::WgUdpHoldActive());
+    SendUdpTo(s, kOwnedIp, 4242);
+    EXPECT_EQ(g_rig.clear_to_owned, 0u);
+    EXPECT_EQ(g_rig.outer_frames, 0u); // nothing queued before the release was sent afterwards
+    (void)wg_udp::WgUdpClearHold();
+
+    // A peer removed under a running transport: same window, until the next route refresh.
+    BringUp();
+    EXPECT_TRUE(wireguard::RemovePeer(kLocalWg, 0));
+    ClearWire();
+    const wg_udp::Stats before = wg_udp::WgUdpStatsRead();
+    SendUdpTo(s, kOwnedIp, 4242);
+    EXPECT_EQ(g_rig.clear_to_owned, 0u);
+    wg_udp::WgUdpHostTestWorkerPass();
+    EXPECT_EQ(g_rig.clear_to_owned, 0u);
+    EXPECT_EQ(g_rig.outer_frames, 0u);
+    EXPECT_EQ(wg_udp::WgUdpStatsRead().egress_failed, before.egress_failed + 1); // claimed, then no route
+    SocketRelease(static_cast<u32>(s));
+    wg_udp::WgUdpStop();
+    (void)wg_udp::WgUdpClearHold();
+}
+
 // An AllowedIPs entry added after `wg up` is held too once the worker has refreshed its copy.
 void TestHoldTracksLaterRoutes()
 {
@@ -373,6 +415,7 @@ int main()
     TestTcpThroughTunnel();
     TestStopHoldsRoutes();
     TestGenerationRelease();
+    TestNoCleartextWhileWorkerCatchesUp();
     TestHoldTracksLaterRoutes();
     return ::duetos_host_test::finish_main("net_wg_udp_transport");
 }

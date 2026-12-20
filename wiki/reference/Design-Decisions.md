@@ -17876,12 +17876,15 @@ Rejected:
 - Exempting the caller's own children from the recheck: the job-terminate reach it would give over a child the caller can no longer manage diverges from the process-terminate policy.
 - Killing the child when the `OutThread` copy fails: the spawn already committed; teardown there is a separate lifetime change.
 
-### QUIC stays a GAP-marked library (2026-12-20, L13a-net-services-owner)
+### QUIC caller: required by owner decision 12, built in follow-up lane L13b-quic-caller (2026-12-20, L13a-net-services-owner)
 
-`kernel/net/quic.cpp` is kept as a KAT-validated codec plus RFC 9001 Initial protection library and carries a `// GAP:` marker naming what is missing (UDP transport, loss recovery, TLS 1.3 handshake driver); an HTTP/3 client is the roadmap item that will consume it.
+Owner decision 12 requires a real caller for `kernel/net/quic.cpp`. That is unchanged. Amendment A1 to decision 12 (2026-12-20) moves the work out of this lane into its own follow-up lane, `L13b-quic-caller`: a QUIC consumer (DNS-over-QUIC behind the resolver policy, or an HTTP/3 fetch path) has its own policy, test and smoke surface and should not hold up the WireGuard / DoH / mDNS / RDP work delivered here. This lane does not decline the caller; it does not contain it.
+
+Until L13b lands, `quic.cpp` stays a KAT-validated codec plus RFC 9001 Initial protection library with no caller, and its `// GAP:` marker names what is missing (UDP transport, loss recovery, TLS 1.3 handshake driver, a caller) and points at L13b.
 
 Rejected:
-- Deleting `quic.cpp`: the wire-or-delete rule favours deletion, but the code is KAT-validated and has a roadmap consumer, so a visible GAP marker is cheaper than rewriting it later.
+- Deleting `quic.cpp` under the wire-or-delete rule: the owner decided it gets a caller, and the code is KAT-validated, so L13b would only have to write it again.
+- Building the caller inside L13a: ruled out by amendment A1 (scope of this lane, not of the decision).
 
 ### RDP listener: built, off by default, behind an access-key pre-handshake (2026-12-20, L13a-net-services-owner)
 
