@@ -492,7 +492,27 @@ fed them since they last opened (`OverlayLineTaint`,
 bind the Remote line when any of that input was not Local and drop the action
 when the bind fails.
 
+The text clipboard records which line wrote it (`g_clipboard_remote` and one
+bit per history slot, `drivers/video/widget.cpp`). It is Local only when the
+writer was dispatching the local console's input. A drsh client's copy (Notes,
+Terminal, Character Map, the launcher's calculator result), the Win32
+clipboard syscall (`WindowClipboardSetTextUntrusted`: any ring-3 process) and
+a Ctrl+Shift+V history rotate done from a non-Local line all leave it marked.
+The Terminal PASTE menu item (`TerminalPasteClipboard`,
+`core/menu_dispatch.cpp`) feeds marked text on the Remote line, so the shell
+line gets the Remote mark above and a Local Enter runs it bound Remote; when
+the bind fails nothing is pasted. A paste never submits: only printable ASCII
+is fed, so a newline in the clipboard cannot run a command. Side effect: text
+copied in a Win32 program and pasted into the kernel Terminal runs without the
+console's admin authority; type the command instead.
+
 Known limits (GAP):
+
+- The clipboard mark is used only by the Terminal PASTE item. Notes pastes
+  the text as plain text, and the Win32 read syscall returns it to any
+  process with the input capability, whoever wrote it.
+- The Files copy / cut choice (which file a later PASTE moves) is not tracked
+  per line; it is a selection, covered by the next item.
 
 - Text fields and selections inside desktop apps other than the shell line,
   the Quick Launcher and the Aero start menu (below) are not tracked per

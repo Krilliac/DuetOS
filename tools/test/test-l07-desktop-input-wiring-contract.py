@@ -33,6 +33,12 @@ WHY
     K9  Quick Launcher and Aero start menu actions run only through the
         *OnItsLine helpers, and every feed entry of both overlays records the
         feeding line. The behaviour is in tests/host/test_l07_overlay_line.cpp.
+    K10 The Terminal PASTE menu item goes only through TerminalPasteClipboard
+        (printable bytes only, Remote line for a clipboard the console did not
+        write); every clipboard store records its origin, the Win32 syscall
+        writes as untrusted, and nothing else pastes the clipboard into the
+        shell. The behaviour is in tests/host/test_w3s_e2_shell.cpp
+        (TestL07Clipboard*, TestL07PasteNeverSubmits).
 
 USAGE
     python3 tools/test/test-l07-desktop-input-wiring-contract.py
@@ -257,6 +263,66 @@ class DesktopInputWiring(unittest.TestCase):
                 body = src[src.index("\nbool " + sig) :]
                 body = body[: body.index("\n}\n")]
                 self.assertIn(f"{var}.Feed(input::CurrentDesktopInputSource());", body, sig)
+
+    def test_terminal_paste_keeps_the_clipboard_line(self) -> None:
+        menu = (ROOT / "kernel" / "core" / "menu_dispatch.cpp").read_text(encoding="utf-8")
+        case = menu[menu.index("    case 71: // PASTE") :]
+        case = case[: case.index("    case 72:")]
+        self.assertEqual(case.split(), "case 71: // PASTE TerminalPasteClipboard(); break;".split())
+        paste = menu[menu.index("\nvoid TerminalPasteClipboard()") :]
+        paste = paste[: paste.index("\n}\n")]
+        origin = paste.index("WindowClipboardIsRemoteOrigin()")
+        bind = paste.index("DesktopInputLine remote_line(remote_origin && own_line == duetos::core::AuthChannel::Local);")
+        refuse = paste.index("if (!remote_line.ok())")
+        strip = paste.index("if (c < 0x20 || c > 0x7E)")
+        feed = paste.index("TerminalFeedChar(c);")
+        self.assertLess(origin, bind)
+        self.assertLess(bind, refuse)
+        self.assertLess(refuse, strip)
+        self.assertLess(strip, feed)
+        self.assertEqual(paste.count("TerminalFeedChar("), 1)
+        # The paste helper is the only place a clipboard read feeds the
+        # Terminal or the shell: the other readers are Notes (text only), the
+        # Win32 read syscall, the rotate toast and the login scrub self-test.
+        readers = set()
+        feeders = re.compile(r"TerminalFeedChar(?:Direct)?\(|ShellFeedChar\(|ShellSubmit\(")
+        for path in sorted((ROOT / "kernel").rglob("*.cpp")):
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if re.search(r"WindowClipboard(?:GetText|HistoryGet)\(", text):
+                rel = path.relative_to(ROOT).as_posix()
+                readers.add(rel)
+                if rel == "kernel/core/boot_tasks.cpp":
+                    reads = re.findall(r"WindowClipboard(?:GetText|HistoryGet)\(([^)]*)\)", text)
+                    self.assertEqual(reads, ["preview, sizeof(preview"], rel)
+                elif rel not in ("kernel/core/menu_dispatch.cpp", "kernel/drivers/video/widget.cpp"):
+                    self.assertIsNone(feeders.search(text), rel)
+        self.assertEqual(
+            readers,
+            {"kernel/apps/notes.cpp", "kernel/core/boot_tasks.cpp", "kernel/core/menu_dispatch.cpp",
+             "kernel/drivers/video/widget.cpp", "kernel/security/login.cpp",
+             "kernel/subsystems/win32/window_syscall.cpp"},
+        )
+        widget = (ROOT / "kernel" / "drivers" / "video" / "widget.cpp").read_text(encoding="utf-8")
+        store = widget[widget.index("\nvoid ClipboardStore(const char* text, bool remote)") :]
+        store = store[: store.index("\n}\n")]
+        self.assertIn("ClipboardHistoryPushFront(prev, prev_len, prev_remote);", store)
+        self.assertIn("g_clipboard_remote = remote;", store)
+        # Writers of the active text: the declaration, ClipboardStore and the
+        # history rotate (WindowClipboardClear scrubs through a volatile alias).
+        write = r"\bg_clipboard\[[^\]]*\]\s*=[^=]"
+        self.assertEqual(len(re.findall(write, widget)), 5)
+        self.assertEqual(len(re.findall(write, store)), 2)
+        self.assertIn(
+            "ClipboardStore(text, input::CurrentDesktopInputSource() != input::InputSource::Local);", widget
+        )
+        rotate = widget[widget.index("\nbool WindowClipboardHistoryRotate()") :]
+        rotate = rotate[: rotate.index("\n}\n")]
+        self.assertIn("g_clipboard_remote = g_clipboard_hist[0].remote || remote_pick;", rotate)
+        self.assertIn("ClipboardHistoryPushFront(old_active, old_active_len, old_active_remote);", rotate)
+        self.assertEqual(len(re.findall(write, rotate)), 2)
+        syscall = (ROOT / "kernel" / "subsystems" / "win32" / "window_syscall.cpp").read_text(encoding="utf-8")
+        self.assertIn("WindowClipboardSetTextUntrusted(text);", syscall)
+        self.assertNotIn("WindowClipboardSetText(", syscall)
 
 
 if __name__ == "__main__":

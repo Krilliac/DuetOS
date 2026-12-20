@@ -35,9 +35,12 @@
 #define DUETOS_SHELL_HOLD_POINT(point) ::W3HoldPoint(point)
 
 #include "core/sys_checkpoint_livepatch.h"
+#include "drivers/input/input_source.h"
 #include "drivers/video/console_mux.h"
+#include "drivers/video/widget.h"
 #include "proc/checkpoint_io.h"
 #include "security/auth.h"
+#include "security/login.h"
 #include "shell/shell.h"
 #include "shell/shell_internal.h"
 #include "shell/shell_secret_line.h"
@@ -338,6 +341,90 @@ bool g_session_line_remote[kOriginSessions] = {};
 #include "w3s_e2_backspace.inc"
 #include "w3s_e2_remote_edit_begin.inc"
 #include "w3s_e2_remote_edit_end.inc"
+} // namespace duetos::core
+
+// ---------------------------------------------------------------------------
+// L07 fix cycle 6 (smallest addition to this test file): the Terminal PASTE
+// path. Real bodies: the clipboard and its origin mark (drivers/video/
+// widget.cpp), DesktopInputChannel / DesktopInputLine / CurrentDesktopInputSource
+// (security/login.cpp) over this file's one-task channel ledger, and
+// TerminalPasteClipboard (core/menu_dispatch.cpp). TerminalFeedChar is a
+// stand-in with the kernel-shell routing of apps/terminal.cpp.
+// ---------------------------------------------------------------------------
+namespace duetos::arch
+{
+void SerialWrite(const char*) {}
+} // namespace duetos::arch
+
+namespace duetos::core
+{
+#include "w3s_e2_desktop_input_channel.inc"
+#include "w3s_e2_desktop_input_line_ctor.inc"
+#include "w3s_e2_desktop_input_line_dtor.inc"
+} // namespace duetos::core
+
+namespace duetos::drivers::input
+{
+#include "w3s_e2_current_desktop_input_source.inc"
+} // namespace duetos::drivers::input
+
+namespace duetos::drivers::video
+{
+// widget.cpp clipboard state.
+char g_clipboard[kWindowClipboardMax] = {};
+u32 g_clipboard_len = 0;
+bool g_clipboard_remote = false;
+struct ClipboardHistorySlot
+{
+    char text[kWindowClipboardMax];
+    u32 len;
+    bool used;
+    bool remote;
+};
+ClipboardHistorySlot g_clipboard_hist[kWindowClipboardHistoryDepth] = {};
+namespace
+{
+#include "w3s_e2_clipboard_equal.inc"
+#include "w3s_e2_clipboard_history_push_front.inc"
+#include "w3s_e2_clipboard_store.inc"
+} // namespace
+#include "w3s_e2_clipboard_set_text.inc"
+#include "w3s_e2_clipboard_set_text_untrusted.inc"
+#include "w3s_e2_clipboard_is_remote_origin.inc"
+#include "w3s_e2_clipboard_clear.inc"
+#include "w3s_e2_clipboard_get_text.inc"
+#include "w3s_e2_clipboard_history_count.inc"
+#include "w3s_e2_clipboard_history_rotate.inc"
+} // namespace duetos::drivers::video
+
+namespace duetos::apps::terminal
+{
+// apps/terminal.cpp TerminalFeedChar, kernel-shell session: a newline submits,
+// Backspace / DEL edit, other control bytes are dropped.
+bool TerminalFeedChar(char c)
+{
+    if (c == '\r' || c == '\n')
+    {
+        duetos::core::ShellSubmit();
+        return true;
+    }
+    if (c == 0x08 || c == 0x7F)
+    {
+        duetos::core::ShellBackspace();
+        return true;
+    }
+    if (static_cast<duetos::u8>(c) < 0x20)
+    {
+        return true;
+    }
+    duetos::core::ShellFeedChar(c);
+    return true;
+}
+} // namespace duetos::apps::terminal
+
+namespace duetos::core
+{
+#include "w3s_e2_terminal_paste_clipboard.inc"
 } // namespace duetos::core
 
 namespace
@@ -1958,6 +2045,176 @@ void TestL07SubmitSplitRemoteEditAcrossClear()
     }
 }
 
+// L07 fix cycle 6: the clipboard carries its writer's line into the shell.
+// Text the local console did not write (a drsh desktop client's copy, the
+// Win32 clipboard syscall, a Remote choice from the history ring) is pasted
+// on the Remote line, so a Local paste followed by a Local Enter runs it
+// bound Remote. A paste never submits. "drsh" marks such text here, like the
+// tests above; g_w3_local_drsh_dispatches counts the failure.
+void L07SetActiveClipboardRaw(const char* text, bool remote)
+{
+    namespace video = duetos::drivers::video;
+    const std::size_t n = std::strlen(text);
+    std::memcpy(video::g_clipboard, text, n + 1u);
+    video::g_clipboard_len = static_cast<u32>(n);
+    video::g_clipboard_remote = remote;
+}
+
+void TestL07ClipboardPasteKeepsItsLine()
+{
+    using namespace duetos::core;
+    namespace video = duetos::drivers::video;
+
+    // Control: the console's own copy and paste stays Local.
+    L07Reset();
+    video::WindowClipboardClear();
+    video::WindowClipboardSetText("echo local-clip");
+    EXPECT_FALSE(video::WindowClipboardIsRemoteOrigin());
+    TerminalPasteClipboard();
+    EXPECT_TRUE(std::strcmp(g_input, "echo local-clip") == 0);
+    EXPECT_FALSE(L07RemoteMark());
+    L07LocalEnterRuns("echo local-clip", AuthChannel::Local);
+    EXPECT_EQ(sh::g_w3_local_dispatches, 1u);
+
+    // The reported path: a drsh desktop client copies (Remote line), the
+    // person at the machine pastes and presses Enter (both Local).
+    L07Reset();
+    video::WindowClipboardClear();
+    L07OnLine(AuthChannel::Remote, []() { video::WindowClipboardSetText("echo drsh-clip"); });
+    EXPECT_TRUE(video::WindowClipboardIsRemoteOrigin());
+    EXPECT_FALSE(g_w3_bound);
+    TerminalPasteClipboard();
+    EXPECT_FALSE(g_w3_bound); // the paste's Remote bind ended with it
+    EXPECT_TRUE(std::strcmp(g_input, "echo drsh-clip") == 0);
+    EXPECT_TRUE(L07RemoteMark());
+    EXPECT_EQ(sh::g_w3_dispatch_calls, 0u);
+    L07LocalEnterRuns("echo drsh-clip", AuthChannel::Remote);
+    EXPECT_EQ(sh::g_w3_local_dispatches, 0u);
+    // Not stored: an arrow-up cannot bring it back as a Local line.
+    ShellHistoryPrev();
+    EXPECT_EQ(g_len, 0u);
+
+    // Local text first, then the Remote clipboard pasted behind it.
+    L07Reset();
+    L07Feed(AuthChannel::Local, "sudo ");
+    TerminalPasteClipboard();
+    EXPECT_TRUE(std::strcmp(g_input, "sudo echo drsh-clip") == 0);
+    L07LocalEnterRuns("sudo echo drsh-clip", AuthChannel::Remote);
+
+    // The Win32 clipboard syscall: a ring-3 writer on an unbound task.
+    L07Reset();
+    video::WindowClipboardClear();
+    video::WindowClipboardSetTextUntrusted("echo drsh-ring3");
+    EXPECT_TRUE(video::WindowClipboardIsRemoteOrigin());
+    TerminalPasteClipboard();
+    EXPECT_TRUE(L07RemoteMark());
+    L07LocalEnterRuns("echo drsh-ring3", AuthChannel::Remote);
+
+    // The console overwrites it: Local again.
+    video::WindowClipboardSetText("echo local-again");
+    EXPECT_FALSE(video::WindowClipboardIsRemoteOrigin());
+    TerminalPasteClipboard();
+    EXPECT_FALSE(L07RemoteMark());
+    L07LocalEnterRuns("echo local-again", AuthChannel::Local);
+
+    // A Remote paste of the console's clipboard is Remote input all the same.
+    L07Reset();
+    L07OnLine(AuthChannel::Remote, []() { TerminalPasteClipboard(); });
+    EXPECT_TRUE(L07RemoteMark());
+    L07LocalEnterRuns("echo local-again", AuthChannel::Remote);
+
+    // The Remote bind fails (channel table full): nothing is pasted.
+    L07Reset();
+    video::WindowClipboardClear();
+    L07OnLine(AuthChannel::Remote, []() { video::WindowClipboardSetText("echo drsh-nobind"); });
+    g_w3_bind_fails = true;
+    TerminalPasteClipboard();
+    g_w3_bind_fails = false;
+    EXPECT_EQ(g_len, 0u);
+    EXPECT_FALSE(g_w3_bound);
+    EXPECT_EQ(sh::g_w3_dispatch_calls, 0u);
+
+    // A COM1-bound task is no desktop line: a Remote clipboard is refused.
+    L07OnLine(AuthChannel::Serial, []() { TerminalPasteClipboard(); });
+    EXPECT_EQ(g_len, 0u);
+    EXPECT_EQ(sh::g_w3_dispatch_calls, 0u);
+}
+
+void TestL07ClipboardHistoryKeepsOrigin()
+{
+    using namespace duetos::core;
+    namespace video = duetos::drivers::video;
+
+    // Remote copies A, the console copies B: B is active and Local, A waits in
+    // the ring with its origin. A Local Ctrl+Shift+V brings A back as Remote.
+    L07Reset();
+    video::WindowClipboardClear();
+    L07OnLine(AuthChannel::Remote, []() { video::WindowClipboardSetText("halt drsh-old"); });
+    video::WindowClipboardSetText("echo local-new");
+    EXPECT_FALSE(video::WindowClipboardIsRemoteOrigin());
+    EXPECT_EQ(video::WindowClipboardHistoryCount(), 1u);
+    EXPECT_TRUE(video::WindowClipboardHistoryRotate());
+    EXPECT_TRUE(video::WindowClipboardIsRemoteOrigin());
+    TerminalPasteClipboard();
+    EXPECT_TRUE(std::strcmp(g_input, "halt drsh-old") == 0);
+    L07LocalEnterRuns("halt drsh-old", AuthChannel::Remote);
+    // Rotating back gives the console's own text, still Local.
+    EXPECT_TRUE(video::WindowClipboardHistoryRotate());
+    EXPECT_FALSE(video::WindowClipboardIsRemoteOrigin());
+    TerminalPasteClipboard();
+    EXPECT_FALSE(L07RemoteMark());
+    L07LocalEnterRuns("echo local-new", AuthChannel::Local);
+
+    // Both entries are the console's own, but a Remote Ctrl+Shift+V picks
+    // which one is active: the pick is Remote input.
+    L07Reset();
+    video::WindowClipboardClear();
+    video::WindowClipboardSetText("halt drsh-picked");
+    video::WindowClipboardSetText("echo harmless");
+    L07OnLine(AuthChannel::Remote, []() { EXPECT_TRUE(video::WindowClipboardHistoryRotate()); });
+    EXPECT_TRUE(video::WindowClipboardIsRemoteOrigin());
+    TerminalPasteClipboard();
+    L07LocalEnterRuns("halt drsh-picked", AuthChannel::Remote);
+
+    // The handover scrub drops the origin with the text.
+    video::WindowClipboardClear();
+    EXPECT_FALSE(video::WindowClipboardIsRemoteOrigin());
+    EXPECT_EQ(video::WindowClipboardHistoryCount(), 0u);
+    char probe[8] = {'x'};
+    EXPECT_EQ(video::WindowClipboardGetText(probe, sizeof(probe)), 0u);
+    EXPECT_EQ(sh::g_w3_local_drsh_dispatches, 0u);
+}
+
+void TestL07PasteNeverSubmits()
+{
+    using namespace duetos::core;
+    namespace video = duetos::drivers::video;
+
+    // WindowClipboardSetText stores every control byte as '?'.
+    L07Reset();
+    video::WindowClipboardClear();
+    L07OnLine(AuthChannel::Remote, []() { video::WindowClipboardSetText("halt drsh-a\nhalt drsh-b\r"); });
+    char stored[64] = {};
+    EXPECT_EQ(video::WindowClipboardGetText(stored, sizeof(stored)), 24u);
+    EXPECT_TRUE(std::strcmp(stored, "halt drsh-a?halt drsh-b?") == 0);
+
+    // The paste does not rely on that: control bytes put straight into the
+    // clipboard buffer are dropped, whoever wrote it, and nothing runs.
+    for (const bool remote : {true, false})
+    {
+        L07Reset();
+        L07SetActiveClipboardRaw("halt drsh-nl\nhalt drsh-cr\rab\b\x7f\x0c!", remote);
+        TerminalPasteClipboard();
+        EXPECT_EQ(sh::g_w3_dispatch_calls, 0u);
+        EXPECT_EQ(sh::g_w3_local_dispatches, 0u);
+        EXPECT_TRUE(std::strcmp(g_input, "halt drsh-nlhalt drsh-crab!") == 0);
+        EXPECT_TRUE(L07RemoteMark() == remote);
+        EXPECT_FALSE(g_w3_bound);
+    }
+    L07Reset();
+    video::WindowClipboardClear();
+}
+
 } // namespace
 
 int main()
@@ -1983,5 +2240,8 @@ int main()
     TestL07RemoteMarkFollowsItsLine();
     TestL07InHoldRemoteEdit();
     TestL07SubmitSplitRemoteEditAcrossClear();
+    TestL07ClipboardPasteKeepsItsLine();
+    TestL07ClipboardHistoryKeepsOrigin();
+    TestL07PasteNeverSubmits();
     return duetos_host_test::finish_main("w3s_e2_shell");
 }

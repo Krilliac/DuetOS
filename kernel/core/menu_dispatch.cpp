@@ -79,6 +79,53 @@ namespace duetos::core
 // CapSetUserLaunch() and RamfsSandboxRoot().
 constexpr duetos::u64 kAppsLaunchFrames = 16384;
 
+namespace
+{
+
+// Terminal context menu PASTE: clipboard text goes to the Terminal's input.
+// Two rules, both fail closed:
+//  - A paste never submits. Only printable ASCII is fed; CR / LF and every
+//    other control byte are dropped here, because TerminalFeedChar turns a
+//    newline into ShellSubmit (and Backspace / Ctrl+L into edits).
+//  - Clipboard text the local console did not write (a drsh desktop client,
+//    a ring-3 process, a Remote history rotate: WindowClipboardIsRemoteOrigin)
+//    is fed on the Remote line, so the shell marks the line Remote
+//    (ShellRemoteEditScope) and a later Local Enter runs it bound Remote,
+//    never with the console's authority. If the Remote bind fails, or the
+//    caller is on some other line, nothing is pasted.
+// Caller holds the compositor lock (clipboard text and origin are read in one
+// hold); task context. The bind takes g_auth_lock and g_sched_lock under it,
+// the same nesting as the admin checks in DispatchMenuAction.
+void TerminalPasteClipboard()
+{
+    char clip[256];
+    const bool remote_origin = duetos::drivers::video::WindowClipboardIsRemoteOrigin();
+    const duetos::u32 n = duetos::drivers::video::WindowClipboardGetText(clip, sizeof(clip));
+    const duetos::core::AuthChannel own_line = duetos::core::DesktopInputChannel();
+    if (remote_origin && own_line != duetos::core::AuthChannel::Local && own_line != duetos::core::AuthChannel::Remote)
+    {
+        duetos::arch::SerialWrite("[ui] terminal paste dropped: not a desktop line\n");
+        return;
+    }
+    duetos::core::DesktopInputLine remote_line(remote_origin && own_line == duetos::core::AuthChannel::Local);
+    if (!remote_line.ok())
+    {
+        duetos::arch::SerialWrite("[ui] terminal paste dropped: remote line bind failed\n");
+        return;
+    }
+    for (duetos::u32 i = 0; i < n; ++i)
+    {
+        const char c = clip[i];
+        if (c < 0x20 || c > 0x7E)
+        {
+            continue;
+        }
+        (void)duetos::apps::terminal::TerminalFeedChar(c);
+    }
+}
+
+} // namespace
+
 void MenuReboot()
 {
     if (!duetos::core::AuthLocalConsoleIsAdmin())
@@ -603,23 +650,16 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
     }
     // Terminal context menu (70..72) — text actions on the
     // in-kernel terminal. COPY snapshots the visible viewport to
-    // the clipboard; PASTE feeds clipboard text back through the
-    // shell input line (ShellFeedChar drops control bytes, so a
-    // multi-line clipboard collapses to one command — the safe
-    // default); CLEAR resets the grid. ctx unused.
+    // the clipboard; PASTE feeds clipboard text to the Terminal's
+    // input through TerminalPasteClipboard (never submits; text the
+    // local console did not write goes in on the Remote line); CLEAR
+    // resets the grid. ctx unused.
     case 70: // COPY
         duetos::apps::terminal::TerminalCopyVisibleViewport();
         break;
     case 71: // PASTE
-    {
-        char clip[256];
-        const duetos::u32 n = duetos::drivers::video::WindowClipboardGetText(clip, sizeof(clip));
-        for (duetos::u32 i = 0; i < n; ++i)
-        {
-            duetos::apps::terminal::TerminalFeedChar(clip[i]);
-        }
+        TerminalPasteClipboard();
         break;
-    }
     case 72: // CLEAR
         duetos::apps::terminal::TerminalReset();
         break;

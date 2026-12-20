@@ -1536,7 +1536,9 @@ void DoWinClipSetText(arch::TrapFrame* frame)
         text[0] = '\0';
     }
     CompositorLock();
-    WindowClipboardSetText(text);
+    // A ring-3 process is not the local console typing: its text is never
+    // pasted into the kernel shell with Local authority (widget.h).
+    WindowClipboardSetTextUntrusted(text);
     CompositorUnlock();
     frame->rax = 1;
 }

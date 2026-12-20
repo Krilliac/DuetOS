@@ -381,7 +381,9 @@ desktop client keeps its picture of the lock screen and cannot unlock it.
 Text the client types into the kernel shell line (desktop Terminal, Quake
 shell, on-screen keyboard, the fallback shell, a paste) marks that line as
 Remote: it runs on the Remote line whoever presses Enter, and it is not stored
-in shell history. The Quick Launcher and the Aero start menu do the same for
+in shell history. Text the client copies to the clipboard keeps that origin:
+when the person at the machine pastes it into the Terminal it goes in as
+Remote text too, and a paste never submits a command by itself. The Quick Launcher and the Aero start menu do the same for
 their query and selection: once the client opened or fed one, the action it
 activates runs on the Remote line. A line that also carries COM1 text is
 refused.

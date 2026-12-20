@@ -17573,3 +17573,17 @@ Rejected:
 - Taking `g_history_lock` in the Remote feeder so the mark and the edit are atomic: tab completion edits the line in several steps with console writes between them, so it would still need the open-edit count. One mechanism, the same as COM1, is easier to check.
 - Re-marking the next line as Remote whenever a submit leaves text behind (the serial rule): a Local keystroke racing a submit would then carry both marks and be refused. The Remote re-mark fires only when the take consumed a mark or an edit is open, which covers every Remote edit that can leave text.
 - Clearing an overlay's Remote mark when the Local user edits the query: the selection and the remaining text may still be the client's. Only a fresh Local open clears it.
+
+### The clipboard records its writer's line; a Terminal paste never submits (2026-12-20, L07 fix cycle 6)
+
+The shell line's Remote mark (fix cycle 5) is set by whoever feeds the line. The Terminal PASTE menu item fed the clipboard on the line of the person who pasted, and the clipboard did not record who wrote it: a drsh desktop client could copy a command (Notes, Terminal, Character Map), or any ring-3 process could set one through the Win32 clipboard syscall, and a Local paste plus a Local Enter ran it with the console's authority. `WindowClipboardSetText` stores every byte outside 0x20..0x7E as `?`, so a newline could not reach the shell through it, but the paste itself passed every byte to `TerminalFeedChar`, which submits on a newline.
+
+Now the clipboard and each history slot carry an origin bit (`drivers/video/widget.cpp`). `WindowClipboardSetText` takes it from `CurrentDesktopInputSource()`; the syscall uses `WindowClipboardSetTextUntrusted`; a history rotate keeps the promoted slot's bit and sets it when the rotate came from a non-Local line. `TerminalPasteClipboard` (`core/menu_dispatch.cpp`) feeds only printable ASCII, and binds the Remote line around the feed when the bit is set, so the shell's own edit entry points mark the line. Test: `tests/host/test_w3s_e2_shell.cpp` (`TestL07ClipboardPasteKeepsItsLine`, `TestL07ClipboardHistoryKeepsOrigin`, `TestL07PasteNeverSubmits`); wiring: contract K10.
+
+Rejected:
+- A forced Remote edit scope in `shell.cpp` for the paste (no bind): it is one more entry in another lane's file, and a scope held across `TerminalFeedChar` would span the console session switch that function may do and mark the outgoing session's line as well. Binding the line reuses the mark exactly as a Remote keystroke sets it.
+- Treating the Win32 syscall writer as Local because the task is not bound: a ring-3 process is not the person at the console. Cost: text copied in a Win32 program and pasted into the kernel Terminal runs without the console's admin authority.
+- Keeping the origin of the last writer only, with no bit per history slot: Ctrl+Shift+V would bring a Remote payload back as Local.
+- Leaving a Remote Ctrl+Shift+V unmarked when both entries are the console's own: the client then chooses which of them the next Local paste feeds.
+- Relying on the clipboard's own sanitising to keep newlines out of the paste: the paste is the last step before `ShellSubmit`, so it filters by itself.
+- Refusing a marked paste outright: the text is still useful as a non-admin command, and the Remote line already limits what it can do.
