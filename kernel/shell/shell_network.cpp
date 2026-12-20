@@ -3157,7 +3157,8 @@ void CmdWg(u32 argc, char** argv)
             return;
         }
         duetos::net::wg_udp::WgUdpStop();
-        ConsoleWriteln(wgn::DestroyInterface(static_cast<u32>(id)) ? "WG: interface destroyed" : "WG: del: no such interface");
+        ConsoleWriteln(wgn::DestroyInterface(static_cast<u32>(id)) ? "WG: interface destroyed"
+                                                                   : "WG: del: no such interface");
         return;
     }
     ConsoleWriteln("WG: usage: wg status | new PORT | peer IF PUBKEY64HEX IPV4 PORT CIDR | up IF [L2] | down | del IF");
