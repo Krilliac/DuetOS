@@ -9316,6 +9316,12 @@ void BrowserResetForLogout()
         g_tabs.ClearTabFavicon(0);
         g_tabs.tabs[0].scrollY = 0;
     }
+    // ShowBlankTab saves the live state into the surviving tab's runtime, so the
+    // previous user's history and page URL must already be gone by then.
+    ScrubBytes(g_state.history, sizeof(g_state.history));
+    g_state.history_count = 0;
+    g_state.history_idx = 0;
+    ScrubBytes(g_images.page_url, sizeof(g_images.page_url));
     ShowBlankTab();
     // The live page, URL bar, history, bookmarks, links and assistant text.
     ScrubBytes(g_state.url, sizeof(g_state.url));
@@ -9418,7 +9424,8 @@ void BrowserLogoutSelfTest()
     };
     if (tr != nullptr)
     {
-        bool leaked = leaks_victim(tr->url) || leaks_victim(tr->status) || leaks_victim(tr->page_url);
+        bool leaked = tr->history_count != 0 || leaks_victim(tr->url) || leaks_victim(tr->status) ||
+                      leaks_victim(tr->page_url);
         for (u32 h = 0; h < kHistoryCap; ++h)
             leaked = leaked || leaks_victim(tr->history[h]);
         if (leaked)
