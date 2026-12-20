@@ -404,6 +404,15 @@ void ShellWriteMaskedLine(const char* line);
 extern constinit char g_input[kInputMax];
 extern constinit u32 g_len;
 extern constinit bool g_interrupt;
+// Leaf spinlock guarding every access to g_input / g_len. Several tasks edit
+// the live line (keyboard reader, which also carries on-screen-keyboard keys;
+// COM1 pump; Terminal app), so each edit and each step of a line take / drop /
+// swap runs under it. Lock order: g_history_lock -> g_input_lock; nothing is
+// taken under g_input_lock. Never hold it across ConsoleWrite*, KLOG_*,
+// SerialWrite, a DUETOS_SHELL_HOLD_POINT in a g_history_lock holder, or any
+// call that can block. The one lock-free reader is the g_len peek in
+// ShellRedrawAfterLogLine (klog path, cosmetic).
+extern constinit duetos::sync::SpinLock g_input_lock;
 // NOLINTEND(bugprone-dynamic-static-initializers)
 
 void ReplaceLine(const char* text);

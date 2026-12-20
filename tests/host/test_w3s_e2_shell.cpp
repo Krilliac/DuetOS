@@ -69,6 +69,13 @@ std::atomic<duetos::u32> g_w3_hold_seen{0};
 
 void W3HoldPoint(duetos::core::shell::internal::ShellHoldPoint point)
 {
+    // The feeder-edit points sit inside g_input_lock, not inside a
+    // g_history_lock hold: they belong to test_lg_shell_input_lock.cpp.
+    if (point == duetos::core::shell::internal::ShellHoldPoint::FeedLenRead ||
+        point == duetos::core::shell::internal::ShellHoldPoint::BackspaceLenRead)
+    {
+        return;
+    }
     const duetos::u32 p = static_cast<duetos::u32>(point);
     g_w3_hold_seen.fetch_or(duetos::u32{1} << p, std::memory_order_relaxed);
     if (g_w3_hold_arm.load(std::memory_order_acquire) != p)
@@ -99,15 +106,31 @@ std::atomic<u32> g_w3_unlock_skip{0};
 std::atomic<u32> g_w3_lock_releases{0};
 } // namespace
 
-IrqFlags SpinLockAcquire(SpinLock&)
+// g_input_lock is a leaf taken inside g_history_lock holds and by the feeders
+// the hold hooks inject, so it needs its own mutex; it stays out of the
+// acquire / release counters and the unlock hook, which are about
+// g_history_lock.
+std::mutex g_w3_input_mutex;
+
+IrqFlags SpinLockAcquire(SpinLock& lock)
 {
+    if (&lock == &duetos::core::shell::internal::g_input_lock)
+    {
+        g_w3_input_mutex.lock();
+        return IrqFlags{0};
+    }
     g_w3_spin_mutex.lock();
     g_w3_lock_acquires.fetch_add(1u, std::memory_order_relaxed);
     return IrqFlags{0};
 }
 
-void SpinLockRelease(SpinLock&, IrqFlags)
+void SpinLockRelease(SpinLock& lock, IrqFlags)
 {
+    if (&lock == &duetos::core::shell::internal::g_input_lock)
+    {
+        g_w3_input_mutex.unlock();
+        return;
+    }
     g_w3_spin_mutex.unlock();
     g_w3_lock_releases.fetch_add(1u, std::memory_order_relaxed);
     if (g_w3_unlock_once.load(std::memory_order_acquire) == nullptr)
