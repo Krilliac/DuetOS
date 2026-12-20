@@ -21,6 +21,18 @@
 
 #include "host_test_helper.h"
 
+#undef ASSERT_TRUE
+#define ASSERT_TRUE(cond)                                                                                              \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(cond))                                                                                                   \
+        {                                                                                                              \
+            std::fprintf(stderr, "%s:%d: FATAL: ASSERT_TRUE(%s)\n", __FILE__, __LINE__, #cond);                        \
+            ++::duetos_host_test::failure_count();                                                                     \
+            return;                                                                                                    \
+        }                                                                                                              \
+    } while (0)
+
 #include "core/panic.h"
 #include "drivers/iommu/vtd.h"
 #include "drivers/iommu/vtd_regs.h"

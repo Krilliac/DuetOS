@@ -17387,3 +17387,17 @@ Ruled out:
 - Moving probe-and-unmap sites (AMD BAR5 / VRAM-tail probes, SMBus/I2C, TPM event log) to the shared table. They unmap on purpose (a safety-gated ASIC's registers must not stay mapped) and a shared window can never be unmapped. They still spend VA per call; the callers run once per boot except the AMD probes on a `drivers/gpu` restart (4 KiB plus at most one BAR5 window per restart).
 - Reclaiming VA in `UnmapMmio` (cursor roll-back or a free list). Same reasons as the earlier entry.
 - Restarting domains from the boot thread before `BootBringupDevices` for the probe. The storage drivers take sleeping mutexes, so the probe runs at the end of device bring-up in task context.
+
+### Fault-interrupt rate limit, partial-detach handles and a non-sleeping virtio-scsi eject (2026-12-20, claude/fl-l18-pci-iommu-virtio)
+Three review findings on the lane. (1) The AMD-Vi event-log MSI and the VT-d fault MSI are pinned to the BSP; each unit now gets 32 record-carrying IRQ drains per poll interval, then its interrupt enable is cleared (Control.EventIntEn / FECTL.IM) and the heartbeat poll drains and re-arms. (2) After a detach that destroyed the own domain but not the alias domain, the DMA-id claim no longer answers to the destroyed handle; the value is kept only so the caller's retry finds the claim. (3) `VirtioPciDetachDevice` returns `NotMine` / `Busy` / `Detached`; virtio-scsi try-acquires its command gate.
+
+Ruled out:
+
+- Counting every event-log interrupt against the burst. QEMU's amd-iommu raises the MSI for every `COMPLETION_WAIT` the kernel issues, so a busy strict boot would mask the interrupt with no device at fault. Only interrupts whose drain took a record count; an empty one costs four register reads and no device can cause it.
+- Keeping the drain after the mask. An interrupt source that does not honour EventIntEn (an emulator, or another unit on the shared vector) would still cost a full drain per interrupt; a throttled unit is skipped until the poll.
+- Masking at the PCI MSI capability or the LAPIC. Config-space writes from IRQ context take the PCI lock, and an MSI vector has no LAPIC mask.
+- Skipping every `detach_pending` claim in `AliasDomainOf`. A pending claim whose own domain survived still has live mappings in both domains; an unmap that stopped mirroring would report success with the frame still mapped at the alias id. Zeroing the handle once the own domain is gone removes exactly the stale case.
+- Reserving the destroyed id in the unified-id allocator until the retry. `mm/dma` quarantines a device whose detach failed and never retries with the old handle, so the reservation would only pin ids; the claim-side change needs no allocator state.
+- A blocking eject with a timeout. UI dispatch would still sleep for it; the caller already has a BUSY path for the PCI rescan.
+- Making `VirtioScsiQuiesce` try-only as well. The `drivers/virtio` fault-domain restart must not leave the adapter up; it runs in task context and waits at most one command poll budget.
+- Closing the root-bus alias gap (FL-l18-alias-rootbus-crs) from config space. A forged secondary bus on a second root bus is indistinguishable from a real conventional bridge without the host bridges' bus ranges; the fix needs an ACPI namespace walk for PNP0A03/PNP0A08 `_BBN` / `_CRS`, which is outside this lane.

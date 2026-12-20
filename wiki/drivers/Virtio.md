@@ -409,8 +409,15 @@ The adapter has one request slot (descriptor chain 0, the req/resp header
 area of the scratch page and a 4 KiB bounce page). A sleeping mutex,
 `g_scsi_exec` (`sync::AdaptiveMutex`), owns that slot for a command's whole
 life, from build through publish and wait to copy-out. Concurrent callers
-queue on it, and `VirtioScsiQuiesce` / `VirtioScsiDetach` take it first, so
-they never free the pages under an in-flight command. A command that times
+queue on it, and `VirtioScsiQuiesce` / `VirtioScsiDetach` own it before any
+teardown, so they never free the pages under an in-flight command.
+`VirtioScsiQuiesce` (module shutdown, task context) waits for it.
+`VirtioScsiDetach` is the Device Manager eject and runs in UI dispatch, so
+it only tries: while a command is in flight it returns
+`VirtioDetachResult::Busy` and tears nothing down, `VirtioPciDetachDevice`
+passes that on (`NotMine` / `Busy` / `Detached`) and the Device Manager
+shows `EJECT BUSY <bdf>: DRIVER BUSY, RETRY`, like RSCN's BUSY.
+`VirtioScsiPresent` does not sleep either. A command that times
 out, or whose device vanishes mid-wait, quiesces the adapter before the
 mutex is released, so a late completion can never land on the next command.
 Every later call then fails closed on `!up` until the adapter is re-probed.

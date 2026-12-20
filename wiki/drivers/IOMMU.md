@@ -315,6 +315,24 @@ is eligible (Intel, `iommu=off`, failed enable).
   reporting stays at heartbeat cadence, same as VT-d, and ring-lap drops
   stay counted.
 - `AmdViDisableOnMmio` clears EventIntEn with the other enables.
+- **Rate limit.** The MSI is pinned to the BSP and a device that keeps
+  faulting raises one interrupt per record. Each unit gets
+  `kAmdViEventIrqBurstPerPoll` (32) IRQ drains that take records per poll
+  interval; the next one clears that unit's Control.EventIntEn and the
+  handler stops draining the unit. `AmdViPollEvents` (heartbeat
+  `IommuFaultPoll`, 5 s) opens a new window, sets EventIntEn again (only if
+  it was set and the unit still has IommuEn and EventLogEn) and drains what
+  is left; it prints `[amdvi] event irq storm: interrupt masked until this
+  poll, re-armed (throttles=<n>)` for the first four. An IRQ that finds no
+  record does not count: QEMU raises the MSI per `COMPLETION_WAIT`. Every
+  read-modify-write of the Control register (enable, disable, arm, the IRQ
+  throttle, the poll re-arm) holds one IRQ-safe leaf lock.
+  `AmdViEventIrqThrottleCount` counts the masks.
+- The VT-d fault interrupt has the same limit
+  (`kVtdFaultIrqBurstPerPoll`): past the burst `VtdHandleFaultIrq` sets the
+  unit's FECTL.IM and stops draining it, and `VtdFaultPoll` unmasks and
+  drains (`[vtd] fault irq storm: ...`, `VtdFaultIrqThrottleCount`).
+  Host test: `tests/host/test_vtd_fault_irq_ratelimit.cpp`.
 - Proof: `tests/host/test_amdvi_event_irq.cpp` and
   `IOMMU_VENDOR=amd IOMMU_STRICT=1 IOMMU_FAULT_PROBE=1 tools/test/iommu-smoke.sh`
   (armed line, `units=1`, and `[amdvi] event irq delivered`). The
@@ -376,9 +394,14 @@ resolved over the device table by `pci::PciDmaAlias`).
   (`[iommu] legacy-identity alias=.. for bdf=..`) and reserves both ids. On
   an `Untrusted` topology the function keeps its own identity and its alias
   gets none (`[iommu] legacy-identity alias REFUSED (untrusted bridge topology)`).
-- A detach that fails keeps the claim (ids reserved, re-attach `Busy`) under
-  the same handle, so a retried detach finds it and releases it once both
-  domains are gone (a domain already destroyed counts as gone).
+- A detach that fails keeps the claim (ids reserved, re-attach `Busy`), so
+  a retried detach finds it and releases it once both domains are gone (a
+  domain already destroyed counts as gone). When the own domain was
+  destroyed and only the alias destroy failed, the claim stops answering to
+  the handle as a live DMA handle (the value is kept only for the retry):
+  the 16-bit domain-id cursor may hand that id to another function, whose
+  maps must not be mirrored into the leftover alias domain and whose detach
+  must release its own claim. The retry then destroys the alias domain only.
 - A fault on an alias id is reported under the owning function's driver tag,
   and `IommuLastFaultFor(<own id>)` also finds a fault on the claimed alias
   id (the AHCI DMA fault probe looks faults up by the HBA's own id).
@@ -387,7 +410,8 @@ resolved over the device table by `pci::PciDmaAlias`).
 - Proof: `tests/host/test_pci_dma_alias.cpp` (resolver),
   `tests/host/test_iommu_bridge_alias.cpp` (mirrored translation over the
   real SLPT walker, both collision orders, legacy ids, map rollback, a
-  forged second claimant refused, rescan-in-flight refused, detach retry),
+  forged second claimant refused, rescan-in-flight refused, detach retry,
+  a reused domain id after a partial detach),
   and `tools/test/iommu-bridge-alias-smoke.sh` (`IOMMU_STRICT=1
   IOMMU_BRIDGE_ALIAS=1 iommu-smoke.sh`, virtio-rng behind a
   `pcie-pci-bridge`; a CI tool-smokes leg).
@@ -418,7 +442,13 @@ resolved over the device table by `pci::PciDmaAlias`).
 - **Root-bus bridges are checked against their own bus only.** A type-1
   function on a root bus can claim any higher bus number; the host-bridge
   bus ranges (ACPI `_CRS`) are not recorded, so a lie there is caught only
-  when it collides with a real claimant.
+  when it collides with a real claimant. On a machine with a second root
+  bus, a hostile class 06h/04h function on one root bus that names the
+  other root bus as its secondary is that bus's only claimant and becomes
+  the alias parent of every function there. Config space alone cannot tell
+  this from a real bridge (a conventional bridge on bus 0 with cards behind
+  it looks the same); closing it needs the host bridges' `_BBN` / `_CRS`
+  bus ranges from the ACPI namespace, which the kernel does not walk yet.
 - **AMD event-log interrupt: segment 0, compatibility MSI only.** Units on
   a non-zero PCI segment, XT-interrupt-only units and a BSP APIC id above
   0xFF stay heartbeat-polled (`[amdvi] event irq unavailable ...`). The MSI
