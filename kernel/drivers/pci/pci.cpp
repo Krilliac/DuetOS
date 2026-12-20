@@ -94,6 +94,8 @@ constinit sync::AdaptiveMutex g_pci_cycle_mutex{};
 constinit detail::PciTableSeq g_pci_table_seq{};
 // Snapshot attempts before PciDeviceSnapshot reports "cycle in flight".
 constexpr u32 kPciSnapshotTries = 64u;
+// PciDmaAlias logs a full device table once per boot.
+constinit bool g_dma_alias_full_table_logged = false;
 
 struct PciCycleTryOnly
 {
@@ -819,11 +821,26 @@ PciDmaAliasResult PciDmaAlias(DeviceAddress addr, DeviceAddress* alias_out)
     {
         return PciDmaAliasResult::Untrusted;
     }
+    // One generation for the whole walk: each PciDeviceSnapshot below is
+    // coherent on its own, but a full rescan completing between two indexes
+    // would mix two enumerations and could drop a second claimant of a bus,
+    // which DmaAliasResolve's uniqueness check relies on seeing.
+    const u64 table_gen = detail::PciTableReadBegin(g_pci_table_seq);
+    if ((table_gen & 1u) != 0u)
+    {
+        return PciDmaAliasResult::Busy;
+    }
     const u64 device_count = PciDeviceCount();
     if (device_count >= kMaxDevices)
     {
         // CacheDevice dropped every function past the cap: a second claimant
-        // of a bus may be among them, so uniqueness cannot be proven.
+        // of a bus may be among them, so uniqueness cannot be proven. Under
+        // iommu=strict every DMA attach is then refused; say why, once.
+        if (!__atomic_exchange_n(&g_dma_alias_full_table_logged, true, __ATOMIC_RELAXED))
+        {
+            KLOG_WARN("drivers/pci", "device table full (kMaxDevices functions): requester-id aliases unprovable, "
+                                     "iommu=strict refuses every DMA attach");
+        }
         return PciDmaAliasResult::Untrusted;
     }
     // 128 * 7 B on the stack; called from driver probe (task context).
@@ -844,6 +861,12 @@ PciDmaAliasResult PciDmaAlias(DeviceAddress addr, DeviceAddress* alias_out)
             continue;
         }
         bridges[count++] = PciDescribeDmaAliasBridge(d.addr);
+    }
+    if (!detail::PciTableReadValid(g_pci_table_seq, table_gen))
+    {
+        // A cycle started (or completed) during the walk: the table above is
+        // not one enumeration.
+        return PciDmaAliasResult::Busy;
     }
     const u16 own = DmaAliasEncodeBdf(addr.bus, addr.device, addr.function);
     u16 alias = own;
