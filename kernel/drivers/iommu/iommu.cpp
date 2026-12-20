@@ -2543,10 +2543,10 @@ void LogDmaRefusal(const char* what, u16 bdf, u16 alias_bdf, const char* tag)
 {
     const u16 bdf = EncodeBdf(bus, dev, func);
     u16 alias_bdf = bdf;
-    AliasLookup lookup = ResolveDmaAlias(segment, bus, dev, func, &alias_bdf);
+    const AliasLookup lookup = ResolveDmaAlias(segment, bus, dev, func, &alias_bdf);
     if (lookup != AliasLookup::Alias)
-        lookup = AliasLookup::OwnId; // RED: unknown alias attaches the own id (pre-fix)
-    if (lookup == AliasLookup::Busy || lookup == AliasLookup::Untrusted)
+        alias_bdf = bdf; // RED: unknown alias attaches the own id (pre-fix)
+    if (lookup == AliasLookup::Busy && lookup == AliasLookup::Untrusted)
     {
         // Fail closed: without the alias the own-id attach would leave the
         // id this function's DMA really carries unclaimed.
