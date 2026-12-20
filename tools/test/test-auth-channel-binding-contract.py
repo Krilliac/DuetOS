@@ -614,7 +614,9 @@ class AuthChannelBindingContract(unittest.TestCase):
         snapshot = fn.index("const AuthSessionSnapshot session = AuthCurrentSession();")
         inactive = fn.index("if (!session.active)")
         no_session = fn.index("return DesktopLogoutResult::NoSession;", inactive)
-        local = fn.index("if (!AuthSnapshotOwnedByLine(session, AuthChannel::Local))")
+        local = fn.index(
+            "if (DesktopInputChannel() != AuthChannel::Local || !AuthSnapshotOwnedByLine(session, AuthChannel::Local))"
+        )
         not_local = fn.index("return DesktopLogoutResult::NotLocal;", local)
         end = fn.index("if (!AuthLogoutIfGeneration(session.generation, nullptr, 0))")
         changed = fn.index("return DesktopLogoutResult::SessionChanged;", end)
