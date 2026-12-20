@@ -35,6 +35,7 @@ core::Process* Other()
 }
 
 bool g_have_debug = true;
+bool g_may_debug = true; // LSEC ProcessMayDebug subset-rule verdict
 u64 g_denials = 0;
 u64 g_assign_calls = 0;
 i64 g_retains = 0; // retains minus releases
@@ -44,6 +45,7 @@ core::JobAssignResult g_assign_result = core::JobAssignResult::Assigned;
 void Reset()
 {
     g_have_debug = true;
+    g_may_debug = true;
     g_denials = 0;
     g_assign_calls = 0;
     g_retains = 0;
@@ -79,6 +81,12 @@ ProcessKey ProcessKeySnapshot(const Process*)
 bool ProcessHasCap(const Process*, Cap cap)
 {
     return cap == kCapDebug ? g_have_debug : true;
+}
+// LSEC-sec-boundary: SysJobAssign first applies the ProcessMayDebug subset
+// rule (self always passes in production).
+bool ProcessMayDebug(const Process* caller, const Process* target)
+{
+    return caller == target || g_may_debug;
 }
 u64 RecordSandboxDenial(Cap)
 {
@@ -149,6 +157,14 @@ int main()
     EXPECT_EQ(SysJobAssign(kJob, kForeignHandle), 0);
     EXPECT_EQ(g_assign_calls, 1u);
     EXPECT_EQ(g_denials, 0u);
+    EXPECT_EQ(g_retains, 0);
+
+    // Foreign handle, Debug held, but the ProcessMayDebug subset rule refuses
+    // the target: -1 before the scheduler is touched, lookup ref dropped.
+    Reset();
+    g_may_debug = false;
+    EXPECT_EQ(SysJobAssign(kJob, kForeignHandle), -1);
+    EXPECT_EQ(g_assign_calls, 0u);
     EXPECT_EQ(g_retains, 0);
 
     // Unresolvable handle: -1 with no denial and no leaked reference.
