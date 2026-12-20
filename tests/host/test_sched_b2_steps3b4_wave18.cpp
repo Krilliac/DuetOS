@@ -502,7 +502,6 @@ bool TryStealFromPeers(std::array<SimRunq, N>& runqs, u32 self, b2::PeerTryBudge
         const u32 peer = (self + step) % kN;
         if (!runqs[peer].lock.TryLock())
         {
-            b2::PeerTryBudgetRecord(budget, b2::PeerTryOutcome::ContendedBusy);
             contended_mask |= 1u << peer;
             if (b2::ShouldSkipPeerOnTryFailure(b2::PeerTryOutcome::ContendedBusy))
             {
