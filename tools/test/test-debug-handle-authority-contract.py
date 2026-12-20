@@ -16,6 +16,7 @@ WHY
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -80,11 +81,82 @@ def covered(text_lines: list[str]) -> bool:
     return bool(CHECK.search(body)) or MARKER in body
 
 
+# Every ThreadOwnerMayBeDebugged call site, keyed by the privileged primitive it guards. A new, removed or
+# re-targeted call site changes this set and must be reviewed (and this table updated) deliberately.
+PRIMITIVES = [
+    ("kill", re.compile(r"SchedKillByTid\(")),
+    ("suspend/resume", re.compile(r"SchedSuspendByTid\(|SchedResumeByTid\(")),
+    ("thread-context", re.compile(r"Sched(?:Read|Write)UserTrapFrameByTid\(")),
+    ("handle-mint", re.compile(r"win32_foreign_threads\[\w+\]\.in_use\s*=\s*true")),
+]
+EXPECTED_SITE_KINDS = ["handle-mint", "kill", "suspend/resume", "thread-context"]
+SITE_CALL = re.compile(r"(?<!ThreadOwnerAccess )\bThreadOwnerMayBeDebugged\(")
+SITE_DEF = re.compile(r"\bThreadOwnerAccess\s+ThreadOwnerMayBeDebugged\(")
+PRIM_WINDOW = 80
+
+
+def strip_comment(line: str) -> str:
+    return re.sub(r"//.*$", "", line)
+
+
+def check_owner_call_sites(lines: list[str], errors: list[str]) -> None:
+    """Every ThreadOwnerMayBeDebugged call must gate its privileged primitive fail-closed.
+
+    The result is three-state, so `== Denied` is a fail-open shape (Gone would slip through). Between the call
+    and the primitive there must be a `!= ThreadOwnerAccess::Allowed` test whose block returns.
+    """
+    code = [strip_comment(l) for l in lines]
+    joined = "\n".join(code)
+    if re.search(r"==\s*ThreadOwnerAccess::Denied|ThreadOwnerAccess::Denied\s*==", joined):
+        errors.append("syscall.cpp: gating on `== ThreadOwnerAccess::Denied` is fail-open; test `!= Allowed`")
+    kinds: list[str] = []
+    for idx, line in enumerate(code):
+        if not SITE_CALL.search(line) or SITE_DEF.search(line):
+            continue
+        where = f"syscall.cpp:{idx + 1}"
+        tail = code[idx:idx + PRIM_WINDOW]
+        kind = None
+        prim_off = None
+        for off, l in enumerate(tail):
+            for name, rx in PRIMITIVES:
+                if rx.search(l):
+                    kind, prim_off = name, off
+                    break
+            if kind:
+                break
+        if kind is None:
+            errors.append(f"{where}: ThreadOwnerMayBeDebugged call with no known privileged primitive after it")
+            continue
+        kinds.append(kind)
+        region = "\n".join(tail[:prim_off])
+        var = re.match(r"\s*(?:const\s+)?ThreadOwnerAccess\s+(\w+)\s*=", line)
+        subject = re.escape(var.group(1)) if var else r"ThreadOwnerMayBeDebugged\([^;{}]*?\)"
+        refuse = re.compile(subject + r"\s*!=\s*ThreadOwnerAccess::Allowed\s*\)\s*\{[^{}]*\breturn\b")
+        if not refuse.search(region):
+            errors.append(f"{where} ({kind}): no `!= ThreadOwnerAccess::Allowed` refusing return before the "
+                          "privileged primitive (fail-closed required)")
+        if var:
+            for state in ("Gone", "Denied"):
+                for m in re.finditer(subject + r"\s*[!=]=\s*ThreadOwnerAccess::" + state + r"\s*\)\s*\{([^{}]*)\}",
+                                     region):
+                    if "return" not in m.group(1):
+                        errors.append(f"{where} ({kind}): {state} branch does not return")
+    if sorted(kinds) != EXPECTED_SITE_KINDS:
+        errors.append(f"syscall.cpp: ThreadOwnerMayBeDebugged call sites {sorted(kinds)} != expected "
+                      f"{EXPECTED_SITE_KINDS}; review the new/removed site and update this test")
+
+
 def main() -> int:
     errors: list[str] = []
 
     sc_path = ROOT / "kernel" / "syscall" / "syscall.cpp"
+    for i, a in enumerate(sys.argv[1:]):
+        if a == "--source" and i + 2 <= len(sys.argv[1:]):
+            sc_path = Path(sys.argv[i + 2])
+    if os.environ.get("DUETOS_SYSCALL_CPP"):
+        sc_path = Path(os.environ["DUETOS_SYSCALL_CPP"])
     lines = sc_path.read_text(encoding="utf-8").split("\n")
+    check_owner_call_sites(lines, errors)
     seen: set[str] = set()
     for labels, a, b in case_blocks(lines):
         body = lines[a:b + 1]
