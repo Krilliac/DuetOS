@@ -215,11 +215,13 @@ void TryAccept(const ListenerPlatform* p, i32 listen_sock, bool allow_external, 
     crypto::VolatileZero(nonce, sizeof(nonce));
     g_in = InputState{};
     g_auth_deadline = now + kAuthDeadlineTicks;
+    // Attached now so no input PDU can ever meet a missing sink; the session forwards input only
+    // once Active, and nothing reaches the session before the MAC verifies.
+    p->set_input_sink(InputSink, nullptr);
     f = sync::SpinLockAcquire(g_lock);
     g_conn_sock = s;
     g_client_active = false;
     sync::SpinLockRelease(g_lock, f);
-    (void)p;
 }
 
 void SendTiles(const ListenerPlatform* p, i32 sock, u64 now)
@@ -295,16 +297,14 @@ void WorkerPass()
         else
         {
             const Transport t{SockRead, SockWrite, reinterpret_cast<void*>(static_cast<uptr>(conn_sock))};
-            const ConnPhase before = g_conn.phase;
             const u64 pdus_before = g_conn.pdus;
             PumpResult r = PumpResult::Progress;
             for (u32 round = 0; round < 8 && r == PumpResult::Progress; ++round)
             {
+                const bool was_authenticated = g_conn.authenticated;
                 r = ConnectionPump(&g_conn, key, t, p->session);
-                if (before != ConnPhase::Rdp && g_conn.phase == ConnPhase::Rdp)
+                if (!was_authenticated && g_conn.authenticated)
                 {
-                    // Authenticated: from here the client may drive the session.
-                    p->set_input_sink(InputSink, nullptr);
                     f = sync::SpinLockAcquire(g_lock);
                     ++g_stats.sessions_served;
                     g_consecutive_failures = 0;
@@ -317,8 +317,7 @@ void WorkerPass()
             sync::SpinLockRelease(g_lock, f);
             if (g_conn.phase == ConnPhase::Rdp && g_conn.activated)
                 SendTiles(p, conn_sock, now);
-            const bool unauthenticated = g_conn.phase == ConnPhase::SendHello || g_conn.phase == ConnPhase::AwaitAuth;
-            if (unauthenticated && now >= g_auth_deadline)
+            if (!g_conn.authenticated && g_conn.phase != ConnPhase::Closed && now >= g_auth_deadline)
             {
                 g_conn.phase = ConnPhase::Closed;
                 g_conn.reason = ConnClose::AuthFailed; // a silent client counts against the lockout too

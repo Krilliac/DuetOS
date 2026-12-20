@@ -115,6 +115,7 @@ void ConnectionBegin(Connection* conn, const u8 nonce[kAuthNonceBytes])
     conn->phase = ConnPhase::SendHello;
     conn->reason = ConnClose::None;
     conn->last_status = RdpServerStatus::Ok;
+    conn->authenticated = false;
     conn->activated = false;
     conn->pdus = 0;
     conn->rx_len = 0;
@@ -176,6 +177,7 @@ PumpResult ConnectionPump(Connection* conn, const u8 access_key[kAccessKeyBytes]
             Close(conn, ConnClose::AuthFailed);
             return PumpResult::Closed;
         }
+        conn->authenticated = true;
         if (!wrote)
         {
             Close(conn, ConnClose::WriteFailed);

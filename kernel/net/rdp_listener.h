@@ -98,6 +98,7 @@ struct Connection
     ConnPhase phase = ConnPhase::Closed;
     ConnClose reason = ConnClose::None;
     RdpServerStatus last_status = RdpServerStatus::Ok;
+    bool authenticated = false; ///< the access-key MAC verified on this connection
     bool activated = false;
     u64 pdus = 0;
     usize rx_len = 0;

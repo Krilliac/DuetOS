@@ -351,6 +351,9 @@ std::vector<u8> Exchange(i32 c, const std::vector<u8>& pdu, bool* closed = nullp
     return Recv(c, closed);
 }
 
+// Server bytes that arrived behind the final join confirm (tile envelopes).
+std::vector<u8> g_spill;
+
 // Drive X.224 + MCS + attach + both joins. Returns false as soon as the server stops answering.
 bool Handshake(i32 c, bool byte_at_a_time = false)
 {
@@ -397,7 +400,12 @@ bool Handshake(i32 c, bool byte_at_a_time = false)
         return false;
     rsp = Exchange(c, McsChannel(McsChannelOp::ChannelJoinReq, au.initiator_id, 1004));
     McsChannelPdu c2{};
-    return DecodeMcsChannelPdu(rsp.data(), rsp.size(), &c2) && c2.op == McsChannelOp::ChannelJoinCfm;
+    // The last join activates the session, so tile envelopes may already follow the confirm.
+    const i32 confirm = PduLength(rsp.data(), rsp.size());
+    if (confirm <= 0 || static_cast<size_t>(confirm) > rsp.size())
+        return false;
+    g_spill.assign(rsp.begin() + confirm, rsp.end());
+    return DecodeMcsChannelPdu(rsp.data(), static_cast<usize>(confirm), &c2) && c2.op == McsChannelOp::ChannelJoinCfm;
 }
 
 // ---- tests -------------------------------------------------------------------------------------
@@ -667,7 +675,7 @@ void TestFullSession()
 
     // Tiles: after enough passes the client's framebuffer equals the server's.
     std::vector<u8> client_fb(g_fb.size(), 0);
-    std::vector<u8> stream;
+    std::vector<u8> stream = g_spill;
     u32 tiles = 0;
     for (u32 round = 0; round < 16; ++round)
     {
