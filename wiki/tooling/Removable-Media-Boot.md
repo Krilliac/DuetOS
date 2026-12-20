@@ -58,7 +58,8 @@ The image contains one GPT FAT32 EFI System Partition with:
 
 `BOOTX64.EFI` is a GRUB standalone image with an embedded configuration.  It
 searches for `/boot/duetos-kernel.elf` and starts it with the Multiboot2
-`boot=desktop autologin=1` command line. The same generated configuration is
+`boot=desktop` command line (login-gated; `--autologin` adds `autologin=1`
+for lab media, honoured only by `DUETOS_LAB_BUILD=ON` kernels). The same generated configuration is
 copied to `/boot/grub/grub.cfg` so an operator can audit the exact boot mode
 without unpacking the standalone EFI binary.
 

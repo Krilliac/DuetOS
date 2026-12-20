@@ -15,8 +15,10 @@
  * The verdict is folded into `TpmBootIntegrity()` via
  * `TpmApplySealedBaselineOutcome`; the boot never stops on it (tripwire).
  *
- * Thread affinity: boot thread only (single initcall); `g_scratch` is owned
- * by that one call. Kernel build only (host tests drive the pure logic in
+ * Thread affinity: `g_scratch` is shared by the boot initcall and the
+ * owner-authorised TpmReprovisionSealedBaseline (shell, admin + local console);
+ * `g_scratch_claimed` (atomic exchange) serialises them, so neither assumes it
+ * runs on the boot thread. Kernel build only (host tests drive the pure logic in
  * tpm_baseline_store.cpp with injected operations).
  */
 
@@ -47,6 +49,8 @@ namespace
 constexpr u32 kMaxEventLogBytes = 256u * 1024u;
 
 constinit TpmBaselineScratch g_scratch{};
+// One user of g_scratch at a time (boot initcall, TpmReprovisionSealedBaseline).
+constinit bool g_scratch_claimed = false;
 
 // Revoke after the check (system_volume.h SystemVolumeOnRevoke): the verdict
 // may have come from a volume that is no longer trusted. `g_checked` is set
@@ -251,19 +255,9 @@ MappedEventLog MapFirmwareEventLog()
     return out;
 }
 
-::duetos::core::Result<void> SealedBaselineInitcall()
+// The kernel's real TPM / FAT32 / NV bindings. `log` outlives the returned ops.
+TpmBaselineBootOps MakeBootOps(const MappedEventLog& log)
 {
-    if (!TpmPresent())
-        return {};
-    const char* cmdline = ::duetos::core::FindBootCmdline(0);
-    const bool provision = ::duetos::core::CmdlineMatches(cmdline, "tpm.baseline", "seal");
-    // tpm.baseline=require: a missing store is StoreMissing (Changed) even
-    // when nothing proves the machine was provisioned. Without it, that case
-    // (counter undefined, foreign, or its ReadPublic failed) is NoStore; a
-    // counter proven to exist makes a missing store StoreMissing either way.
-    const bool require = ::duetos::core::CmdlineMatches(cmdline, "tpm.baseline", "require");
-
-    const MappedEventLog log = MapFirmwareEventLog();
     TpmBaselineBootOps ops{};
     ops.ctx = nullptr;
     ops.load_store = LoadStore;
@@ -276,6 +270,31 @@ MappedEventLog MapFirmwareEventLog()
     ops.advance_epoch = AdvanceEpoch;
     ops.event_log = log.bytes;
     ops.event_log_len = log.len;
+    return ops;
+}
+
+::duetos::core::Result<void> SealedBaselineInitcall()
+{
+    if (!TpmPresent())
+        return {};
+    const char* cmdline = ::duetos::core::FindBootCmdline(0);
+    const bool provision = ::duetos::core::CmdlineMatches(cmdline, "tpm.baseline", "seal");
+    // tpm.baseline=require: a missing store is StoreMissing (Changed) even
+    // when nothing proves the machine was provisioned. Without it, that case
+    // (counter undefined, foreign, or its ReadPublic failed) is NoStore; a
+    // counter proven to exist makes a missing store StoreMissing either way.
+    const bool require = ::duetos::core::CmdlineMatches(cmdline, "tpm.baseline", "require");
+
+    if (__atomic_exchange_n(&g_scratch_claimed, true, __ATOMIC_ACQ_REL))
+    {
+        // Nothing else can run before the boot check publishes g_checked, but
+        // fail closed rather than share the scratch if that ever changes.
+        KLOG_WARN("drivers/tpm", "sealed baseline check skipped: scratch busy");
+        return {};
+    }
+
+    const MappedEventLog log = MapFirmwareEventLog();
+    const TpmBaselineBootOps ops = MakeBootOps(log);
 
     // Before the check: a revoke while it runs (or later) re-publishes.
     if (!fs::SystemVolumeOnRevoke(&OnSystemVolumeRevoked))
@@ -293,6 +312,7 @@ MappedEventLog MapFirmwareEventLog()
     const TpmSealedBaselineOutcome outcome = TpmRunSealedBaselineCheck(ops, provision, &g_scratch, &report, require);
     if (log.virt != nullptr)
         mm::UnmapMmio(log.virt, log.map_len);
+    __atomic_store_n(&g_scratch_claimed, false, __ATOMIC_RELEASE);
 
     arch::SerialWrite("[tpm-baseline] outcome=");
     arch::SerialWrite(TpmSealedBaselineOutcomeName(outcome));
@@ -311,14 +331,23 @@ MappedEventLog MapFirmwareEventLog()
     else
         arch::SerialWrite(TpmNvErrorName(report.epoch_error));
     arch::SerialWrite("\n");
-    if (outcome == TpmSealedBaselineOutcome::Mismatch &&
-        report.verify_status == TpmBaselineVerifyStatus::RollbackRejected)
+    if (report.reprovision_refused)
+    {
+        KLOG_WARN_S("drivers/tpm",
+                    "tpm.baseline=seal REFUSED: the TPM NV epoch counter exists or could not be checked; "
+                    "re-provision from the local console with an admin session: `tpm baseline reseal`",
+                    "nv", TpmNvErrorName(report.epoch_error));
+        arch::SerialWrite("[tpm-baseline] reseal=REFUSED nv-counter=present-or-unverifiable "
+                          "owner-authorisation-required\n");
+    }
+    else if (outcome == TpmSealedBaselineOutcome::Mismatch &&
+             report.verify_status == TpmBaselineVerifyStatus::RollbackRejected)
         KLOG_WARN("drivers/tpm", "sealed baseline ROLLED BACK: TPMBASE.DAT is older than the TPM NV epoch counter "
                                  "(an older store and OS image were restored)");
     else if (outcome == TpmSealedBaselineOutcome::Mismatch && report.anchor_missing)
         KLOG_WARN("drivers/tpm", "sealed baseline has no TPM NV anchor: TPMBASE.DAT predates the epoch counter or the "
-                                 "counter was removed; to re-provision, delete TPMBASE.DAT and boot once with "
-                                 "tpm.baseline=seal");
+                                 "counter was removed; to re-provision, run `tpm baseline reseal` from the local "
+                                 "console in an admin session");
     else if (outcome == TpmSealedBaselineOutcome::Error && report.epoch_error != TpmNvError::None &&
              !TpmBaselineEpochAbsent(report.epoch_error))
         KLOG_WARN_S("drivers/tpm", "sealed baseline epoch counter unusable", "nv", TpmNvErrorName(report.epoch_error));
@@ -334,7 +363,7 @@ MappedEventLog MapFirmwareEventLog()
                     "sealed baseline epoch counter foreign or unverifiable and no TPMBASE.DAT: reported as never "
                     "provisioned (no-store); provisioned machines must boot with tpm.baseline=require",
                     "nv", TpmNvErrorName(report.epoch_error));
-    if (provision && outcome != TpmSealedBaselineOutcome::Provisioned)
+    if (provision && outcome != TpmSealedBaselineOutcome::Provisioned && !report.reprovision_refused)
         KLOG_WARN("drivers/tpm", "tpm.baseline=seal ignored: a sealed baseline already exists or sealing failed");
 
     TpmApplySealedBaselineOutcome(outcome);
@@ -348,6 +377,56 @@ MappedEventLog MapFirmwareEventLog()
 } // namespace
 
 KERNEL_INITCALL(Userland, "drivers/tpm.sealed-baseline", SealedBaselineInitcall)
+
+::duetos::core::Result<TpmSealedBaselineOutcome> TpmReprovisionSealedBaseline()
+{
+    using ::duetos::core::Err;
+    using ::duetos::core::ErrorCode;
+    // Only after the boot check published its verdict: it owns g_scratch and
+    // the volume view until then.
+    if (!__atomic_load_n(&g_checked, __ATOMIC_ACQUIRE))
+        return Err{ErrorCode::BadState};
+    if (!TpmPresent())
+        return Err{ErrorCode::NoDevice};
+    const auto* vol = FindDuetOsVolume();
+    if (vol == nullptr || fs::SystemVolumeUnavailable())
+        return Err{ErrorCode::NotReady};
+    if (__atomic_exchange_n(&g_scratch_claimed, true, __ATOMIC_ACQ_REL))
+        return Err{ErrorCode::Busy};
+
+    {
+        // TPMBASE.DAT is system-reserved; the scope holds the volume lock.
+        fs::SystemFileWriteScope system_scope(vol);
+        fs::fat32::DirEntry entry{};
+        if (fs::fat32::Fat32LookupPath(vol, kTpmBaselineStoreFile, &entry) &&
+            !fs::fat32::Fat32DeleteAtPath(vol, kTpmBaselineStoreFile))
+        {
+            __atomic_store_n(&g_scratch_claimed, false, __ATOMIC_RELEASE);
+            return Err{ErrorCode::IoError};
+        }
+    }
+
+    const MappedEventLog log = MapFirmwareEventLog();
+    const TpmBaselineBootOps ops = MakeBootOps(log);
+    TpmSealedBaselineReport report{};
+    const TpmSealedBaselineOutcome outcome =
+        TpmRunSealedBaselineCheck(ops, /*provision_requested=*/true, &g_scratch, &report,
+                                  /*store_required=*/false, /*reprovision_authorised=*/true);
+    if (log.virt != nullptr)
+        mm::UnmapMmio(log.virt, log.map_len);
+    __atomic_store_n(&g_scratch_claimed, false, __ATOMIC_RELEASE);
+
+    arch::SerialWrite("[tpm-baseline] reseal outcome=");
+    arch::SerialWrite(TpmSealedBaselineOutcomeName(outcome));
+    arch::SerialWrite("\n");
+    // A failed seal leaves no store: the next boot reports StoreMissing (fail
+    // closed). The verdict is applied either way.
+    if (outcome != TpmSealedBaselineOutcome::Provisioned)
+        KLOG_WARN_S("drivers/tpm", "owner re-seal failed; no baseline store exists (next boot: store-missing)", "nv",
+                    TpmNvErrorName(report.epoch_error));
+    TpmApplySealedBaselineOutcome(outcome);
+    return outcome;
+}
 
 } // namespace duetos::drivers::tpm
 

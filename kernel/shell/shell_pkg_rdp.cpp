@@ -539,6 +539,12 @@ void CmdPkg(const char* args)
         }
         u32 installed = 0u;
         const pkg::PkgMgrStatus st = pkg::GlobalPkgDemoSeed(&installed);
+        if (st == pkg::PkgMgrStatus::LabOnly)
+        {
+            OutLn("PKG DEMO-SEED: unavailable (release build; lab builds only)");
+            SetCmdExit(1);
+            return;
+        }
         if (st != pkg::PkgMgrStatus::Ok)
         {
             OutStr("PKG DEMO-SEED: failed (");

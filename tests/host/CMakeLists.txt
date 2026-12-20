@@ -3185,7 +3185,36 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/release_keys.cpp"
 )
+# L19 C7: Ed25519 package-index trust path against the test release key table.
+add_host_test(pkg_ed25519_l19)
+target_sources(
+    test_pkg_ed25519_l19
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/pkg_index.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/pkg_index_sig.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/release_keys.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
+)
+target_include_directories(test_pkg_ed25519_l19 PRIVATE "${CMAKE_SOURCE_DIR}/l19_release_keys")
+
+# L19 C6: durable update anti-rollback floor record logic (fake TPM counter + file).
+add_host_test(update_floor_l19)
+target_sources(
+    test_update_floor_l19
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/update_floor.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+# L19: release_keys.cpp compiles against the test-only key table (DEV key + an RFC 8032 row).
+target_include_directories(test_updater_wave14 PRIVATE "${CMAKE_SOURCE_DIR}/l19_release_keys")
 
 # Wave 15: Wire-TCP SocketPollEvents, Win32 socket->IOCP & event-driven
 # WSAWaitForMultipleEvents, and cross-process physical-frame WaitOnAddress.
@@ -3756,12 +3785,17 @@ target_sources(
 
 # Wave 22 Track 5: In-OS duet-pkg VFS store & shell pkg/rdp service commands.
 add_host_test(pkg_rdp_ops_wave22)
-target_compile_definitions(test_pkg_rdp_ops_wave22 PRIVATE DUETOS_HOST_TEST=1)
+# DUETOS_LAB_BUILD=1: the demo-seed cases exercise the lab-only path (release answers LabOnly).
+target_compile_definitions(test_pkg_rdp_ops_wave22 PRIVATE DUETOS_HOST_TEST=1 DUETOS_LAB_BUILD=1)
 target_sources(
     test_pkg_rdp_ops_wave22
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/pkg_vfs_store.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/pkg_index.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/pkg_index_sig.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/release_keys.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/pkg_manager.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_pkg_rdp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_proto.cpp"
@@ -3772,6 +3806,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
 )
+target_include_directories(test_pkg_rdp_ops_wave22 PRIVATE "${CMAKE_SOURCE_DIR}/l19_release_keys")
 
 # Wave 22 Track 6: VFS path_limits.h (255-byte components) & Files/NTFS regression suite.
 add_host_test(vfs_files_ntfs_wave22)
@@ -5872,7 +5907,10 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/release_keys.cpp"
 )
+# L19: updater.cpp resolves the release trust anchors through release_keys.cpp (test-only key table).
+target_include_directories(test_w2k_boot_slot_accounting PRIVATE "${CMAKE_SOURCE_DIR}/l19_release_keys")
 # dp21 (DP-21 KPTI groundwork): Meltdown verdict (AMD/Hygon never affected,
 # others unless ARCH_CAPABILITIES.RDCL_NO) that gates the KPTI decision.
 add_host_test(dp21_meltdown_detect)
@@ -7115,6 +7153,15 @@ if(NOT MSVC)
 endif()
 # w3s-a5: the ISO's default GRUB entry never carries autologin=1 (A-S6); run.sh/screenshot.sh select autologin boots explicitly.
 add_test(NAME grub_default_entry_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-grub-default-entry-contract.py")
+# L19 C1: autologin=1 is honoured only by lab kernels (DUETOS_LAB_BUILD); static pin of the gate, build knob, preset, run.sh preflight and removable-media defaults.
+add_test(NAME autologin_lab_gate_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-autologin-lab-gate-contract.py")
+add_test(NAME floor_reset_image_epoch_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-floor-reset-image-epoch-contract.py")
+# L19 C2/C3: cmdline tpm.baseline=seal never re-seals a provisioned TPM; only the admin + local-console `tpm baseline reseal` may.
+add_test(NAME tpm_reseal_refusal_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-tpm-reseal-refusal-contract.py")
+# L19 C4/C5: release trust-anchor generator (per-domain keys, RFC 8032 refusal, DEV key lab-only) and the admin-gated `update apply` wiring.
+add_test(NAME gen_release_keys_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-gen-release-keys.py")
+add_test(NAME update_apply_wiring_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-update-apply-wiring-contract.py")
+add_test(NAME pkg_release_no_demo_key_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-pkg-release-no-demo-key.py")
 add_test(NAME grub_heap_headroom_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-grub-heap-headroom-contract.py")
 # w3s-e2: G2 shell - E-S4 logout wipes every byte of the live and per-session history rings under g_history_lock; E-S24 checkpoint list/verify are admin-only (verify forges service-control auth).
 add_host_test(w3s_e2_shell)
@@ -8232,3 +8279,7 @@ add_test(NAME win32_foreground_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE
 # LSEC-sec-boundary: Linux SysV/POSIX IPC namespaces are per-ResourceDomain (pure three-state access policy + source contract).
 add_host_test(linux_ipc_scope)
 add_test(NAME linux_ipc_scope_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-linux-ipc-scope-contract.py")
+# L19 fix cycle 1 tests: floor store registered on every boot path (fail closed), physical presence not satisfiable over drsh, public DEV key refused in non-lab builds.
+add_host_test(local_presence_l19)
+add_test(NAME seal_floor_registration_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-seal-floor-registration-contract.py")
+add_test(NAME presence_remote_input_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-presence-remote-input-contract.py")

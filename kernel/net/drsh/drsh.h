@@ -213,6 +213,11 @@ void DrshUnlock();
 /// Snapshot status for `drshd status` + diag.
 DrshStatus DrshServerStatus();
 
+/// True while any drsh desktop channel is open. Its input is injected into the
+/// same ring as the hardware keyboard, so owner-authority commands that need
+/// physical presence refuse while it is open (security/local_presence.h).
+bool DrshDesktopChannelOpen();
+
 /// Boot-time self-test. Exercises framing, crypto round-trip, and
 /// HMAC equality. Emits a single "PASS" line on success (via
 /// arch::SerialWrite, like the other selftests).

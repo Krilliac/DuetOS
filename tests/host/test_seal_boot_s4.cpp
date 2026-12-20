@@ -94,6 +94,7 @@ int g_unseeded_checks_left = 0; // if > 0, return false this many times before c
 duetos::u32 g_unavailable_calls = 0;
 duetos::u32 g_attach_calls = 0;
 duetos::u32 g_rbac_unavailable_calls = 0;
+duetos::u32 g_floor_register_calls = 0;
 duetos::u32 g_rbac_attach_calls = 0;
 duetos::u32 g_rbac_prune_calls = 0;
 // What the RBAC attach fake reports (the real one decides from RBAC.DUE).
@@ -216,6 +217,12 @@ AuthSealedAttach AuthAttachSealedStore(const AuthSealedStore& store)
 
 namespace duetos::security
 {
+// L19 fix 1: the update anti-rollback floor must be registered on EVERY SealBootAttach path
+// (no-disk-write, locked, downgraded, no volume, unlocked); Boot() asserts exactly one call.
+void SealUpdateFloorRegister()
+{
+    ++g_floor_register_calls;
+}
 void RbacSealedStoreUnavailable()
 {
     ++g_rbac_unavailable_calls;
@@ -517,13 +524,15 @@ void Boot()
     g_unavailable_calls = 0;
     g_attach_calls = 0;
     g_rbac_unavailable_calls = 0;
+    g_floor_register_calls = 0;
     g_rbac_attach_calls = 0;
     g_rbac_prune_calls = 0;
     g_attach_result = AuthSealedAttach::Blocked;
     g_attached_store = {};
     g_has_attached_store = false;
     duetos::security::SealBootAttach();
-    EXPECT_EQ(g_unscoped_writes, 0u); // every mutation ran under SystemFileWriteScope
+    EXPECT_EQ(g_floor_register_calls, 1u); // registered whatever path SealBootAttach took
+    EXPECT_EQ(g_unscoped_writes, 0u);      // every mutation ran under SystemFileWriteScope
     EXPECT_EQ(g_rbac_unavailable_calls, g_unavailable_calls);
     EXPECT_EQ(g_rbac_attach_calls, g_attach_calls);
 }

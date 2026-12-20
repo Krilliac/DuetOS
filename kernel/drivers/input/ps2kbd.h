@@ -158,7 +158,17 @@ struct KeyEvent
     u8 modifiers;    // bitmask of KeyModifier
     bool is_release; // false = press (or auto-repeat), true = release
     u8 _pad;
+    u8 source; // kKeySource*: where the event came from (0 = a local device)
 };
+
+/// KeyEvent::source values. Local (0) is the default for hardware input
+/// devices (PS/2, xHCI HID, virtio-input). Remote marks events pushed by a
+/// peer that is not a local keyboard (the drsh desktop channel, the
+/// virtio-console RX worker; any future injector such as an RDP listener MUST
+/// tag itself remote): owner-authority prompts refuse a password that any
+/// remote-tagged key helped to type (security/local_presence.h).
+inline constexpr u8 kKeySourceLocal = 0;
+inline constexpr u8 kKeySourceRemote = 1;
 
 /// Block the calling task until the next keyboard edge (press or
 /// release) resolves to a KeyEvent. Modifier-only transitions update

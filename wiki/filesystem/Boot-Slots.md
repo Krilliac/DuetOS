@@ -543,13 +543,49 @@ case to the self-test.
   emits them with a `search --no-floppy --file` sentinel fallback
   (`GrubCfgGenerateWithRoot`); `--fs-uuid` search is used only when a
   caller supplies the volume UUIDs.
-- **No production caller for signed bundle apply.**
-  `UpdaterApplyBundle` / `UpdaterApplyBundleWithKeyTable` are exercised
-  only by the boot self-test and host tests: the tree carries no release
-  signing key and no provisioning path for update trust anchors (build
-  embed, TPM, ESP file), so an `update apply <path>` command would either
-  always fail `UntrustedKey` or trust a test key. Revisit when release
-  signing keys exist.
+- **Signed bundle apply and the release key (L19, 2026-12-19).**
+  `update apply <esp-path>` (admin) reads a DUPK bundle from the ESP and
+  calls `UpdaterApplyBundleFromReleaseKeys`. Trust anchors are compiled in:
+  `cmake/gen-release-keys.cmake` turns the file named by
+  `-DDUETOS_RELEASE_KEYS_FILE=<path>` into `release_keys_generated.inc`
+  (`security/release_keys.{h,cpp}`, one table per trust domain:
+  `SystemUpdate`, `Package`). Release builds with no key file have an
+  empty table, so `update apply` answers `NoReleaseKey` (fail closed);
+  RFC 8032 test keys are skipped. Lab builds (`DUETOS_LAB_BUILD`) also
+  trust `tools/release/dev-release-keys.txt`, a **published DEV key**
+  (seed derived from a public phrase, not a secret). Never use it for a
+  release. Make a real key with `tools/release/gen-signing-key.sh <seed
+  file outside the repo>` (it refuses repo paths and prints the public
+  key line), sign with `tools/release/make-dupk.py build --seed-file F
+  --key-id ID --epoch N --kernel K -o out.dupk`.
+- **Anti-rollback floor (L19).** The ESP record (`duetos-slot.cfg`) is
+  writable by anyone with the disk, so deleting it used to reset the
+  epoch floor. `UPDFLOOR.DAT` (56 bytes: floor, counter value, HMAC under a
+  key derived from the sealed-store auth key) plus the TPM NV counter
+  `0x018D0E04` form a durable floor (`security/update_floor`,
+  `seal_update_floor`). A bundle is checked against the maximum of the ESP
+  epoch and this floor BEFORE any ESP write; an unreadable or tampered
+  floor refuses (`EpochFloorUnavailable`, zero writes). The floor is
+  raised after signature verification and before the ESP write (a failed
+  raise refuses the apply), at STAGE time, not
+  at commit: a staged update that later rolls back still keeps the floor
+  raised. The store is registered on every boot path. With a TPM it fails
+  closed: a locked, downgraded or missing seal store (no MAC key) while the
+  NV counter is defined or unverifiable reads as an error, so an attacker
+  cannot keep the store locked for one boot to fall back to the ESP record.
+  Without a TPM the floor is `UPDFLOOR.DAT` MAC'd by the sealed-store
+  subkey, with no counter. GAP: rollback or deletion of that file is not
+  detected without a TPM. With a locked store (no key) and no TPM the floor
+  reads Absent (only the ESP record guards), and the raise then fails, so
+  `update apply` is refused (`EpochFloorRaiseFailed`) until the store is
+  unlocked: fail closed for availability, not a silent unguarded apply. GAP: the TPM owner auth is empty, so another OS can undefine NV
+  `0x018D0E04` (or `0x018D0E02` for the measured-boot baseline epoch) and
+  delete the file; the floor then reads Absent. Concurrent applies (local
+  and drsh) serialise on a bounded wait in the floor store. Repair after a
+  tamper/rollback report: `update floor-reset confirm [epoch]` (admin session
+  on a local line, the admin password typed again on the hardware keyboard, no
+  drsh desktop channel open); it never resets below the floor of an older
+  authentic record that was put back.
 - **Single state file.** No redundancy. A corrupted state file
   forces a manual recovery boot. The bootloader could verify a
   checksum line, but that's a v1 detail.

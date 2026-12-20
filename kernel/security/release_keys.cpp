@@ -1,0 +1,66 @@
+#include "security/release_keys.h"
+
+namespace duetos::security
+{
+
+namespace
+{
+
+// Rows come from the configure-time generated release_keys_generated.inc
+// (cmake/gen-release-keys.cmake). The trailing sentinel keeps an empty table
+// compilable.
+constexpr ReleaseKey kKeys[] = {
+#include "release_keys_generated.inc"
+    {{}, {}, TrustDomain::None},
+};
+
+// RFC 8032 section 7.1 TEST 1..3 public keys.
+constexpr u8 kTestPubKeys[3][kReleasePubKeyBytes] = {
+    {0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
+     0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a},
+    {0x3d, 0x40, 0x17, 0xc3, 0xe8, 0x43, 0x89, 0x5a, 0x92, 0xb7, 0x0a, 0xa7, 0x4d, 0x1b, 0x7e, 0xbc,
+     0x9c, 0x98, 0x2c, 0xcf, 0x2e, 0xc4, 0x96, 0x8c, 0xc0, 0xcd, 0x55, 0xf1, 0x2a, 0xf4, 0x66, 0x0c},
+    {0xfc, 0x51, 0xcd, 0x8e, 0x62, 0x18, 0xa1, 0xa3, 0x8d, 0xa4, 0x7e, 0xd0, 0x02, 0x30, 0xf0, 0x58,
+     0x08, 0x16, 0xed, 0x13, 0xba, 0x33, 0x03, 0xac, 0x5d, 0xeb, 0x91, 0x15, 0x48, 0x90, 0x80, 0x25},
+};
+
+} // namespace
+
+bool IsPublicTestKey(const u8 pubkey[kReleasePubKeyBytes])
+{
+    if (pubkey == nullptr)
+    {
+        return true;
+    }
+    bool any = false;
+    for (const auto& test_key : kTestPubKeys)
+    {
+        u8 diff = 0;
+        for (u32 i = 0; i < kReleasePubKeyBytes; ++i)
+        {
+            diff = static_cast<u8>(diff | (test_key[i] ^ pubkey[i]));
+        }
+        any = any || (diff == 0);
+    }
+    return any;
+}
+
+u32 CopyReleaseKeys(TrustDomain domain, ReleaseKey* out, u32 cap)
+{
+    if (domain == TrustDomain::None || out == nullptr || cap == 0)
+    {
+        return 0;
+    }
+    u32 n = 0;
+    for (const auto& k : kKeys)
+    {
+        if (k.domain != domain || IsPublicTestKey(k.pubkey) || n >= cap)
+        {
+            continue;
+        }
+        out[n++] = k;
+    }
+    return n;
+}
+
+} // namespace duetos::security

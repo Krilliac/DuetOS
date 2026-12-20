@@ -1787,6 +1787,8 @@ const char* PkgMgrStatusName(PkgMgrStatus st)
         return "ConflictInstalled";
     case PkgMgrStatus::DowngradeRejected:
         return "DowngradeRejected";
+    case PkgMgrStatus::LabOnly:
+        return "LabOnly";
     default:
         return "Unknown";
     }
@@ -2016,10 +2018,9 @@ PkgMgrStatus GlobalPkgRemove(const char* name, bool force_cascade, u32* out_remo
     return PkgMgrStatus::Ok;
 }
 
-PkgMgrStatus GlobalPkgInstallFromSignedIndex(const u8* index_data, u32 index_len, const u8* hmac_key, u32 hmac_key_len,
-                                             const u8 expected_hmac[crypto::kSha256DigestBytes],
-                                             const char* target_name, PkgPayloadProvider provider, void* provider_ctx,
-                                             u32* out_installed_count)
+PkgMgrStatus GlobalPkgInstallFromSignedIndex(const u8* index_data, u32 index_len, const u8 key_id[kPkgIndexKeyIdBytes],
+                                             const u8 sig[kPkgIndexSigBytes], const char* target_name,
+                                             PkgPayloadProvider provider, void* provider_ctx, u32* out_installed_count)
 {
     if (out_installed_count != nullptr)
     {
@@ -2033,8 +2034,9 @@ PkgMgrStatus GlobalPkgInstallFromSignedIndex(const u8* index_data, u32 index_len
         return PkgMgrStatus::CapDenied;
     }
 
-    if (ParseSignedPkgIndex(index_data, index_len, hmac_key, hmac_key_len, expected_hmac, &g_ops_index_scratch) !=
-        PkgParseStatus::Ok)
+    // The trust anchor is the kernel's compiled-in Package-domain release key table, never a
+    // caller-supplied key: whoever supplies the index cannot also supply the key that vouches for it.
+    if (ParseEd25519SignedPkgIndex(index_data, index_len, key_id, sig, &g_ops_index_scratch) != PkgParseStatus::Ok)
     {
         return PkgMgrStatus::IndexNotVerified;
     }
@@ -2061,6 +2063,10 @@ PkgMgrStatus GlobalPkgInstallFromSignedIndex(const u8* index_data, u32 index_len
     return PkgMgrStatus::Ok;
 }
 
+#if defined(DUETOS_LAB_BUILD) && DUETOS_LAB_BUILD
+// STUB: demo-seed self-signs with a kernel-embedded HMAC key; lab builds only. A release image
+// carries neither this key nor this path; real installs verify the Ed25519 Package key table
+// (GlobalPkgInstallFromSignedIndex).
 PkgMgrStatus GlobalPkgDemoSeed(u32* out_installed_count)
 {
     if (out_installed_count != nullptr)
@@ -2113,6 +2119,17 @@ PkgMgrStatus GlobalPkgDemoSeed(u32* out_installed_count)
     }
     return PkgMgrStatus::Ok;
 }
+#else
+PkgMgrStatus GlobalPkgDemoSeed(u32* out_installed_count)
+{
+    if (out_installed_count != nullptr)
+    {
+        *out_installed_count = 0u;
+    }
+    // Release image: no demo key, no self-signing path.
+    return PkgMgrStatus::LabOnly;
+}
+#endif
 
 PkgDbIoStatus GlobalPkgSaveDb()
 {

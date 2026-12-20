@@ -17657,3 +17657,40 @@ SHM segments, SysV sem sets, SysV msg queues and POSIX mqueues store the creator
 The `cgroup.procs` gate for a caller without `kCapServiceControl` checked only the moved pid. A developer-role `kCapDebug` holder could therefore move its own debuggable child into the cgroup of a `CapSetTrusted` service, or into an empty cgroup under a limited ancestor of it, and use up the `pids.max` / `memory.max` / `cpu.max` budget that service shares: denial of service against a process the caller may not debug, with no limit write and no move of the service. `CallerMayPopulateCgroup` (`cgroup_linux.cpp`) now also requires `ProcessMayDebug` against every pid attached to the destination subtree and to the subtree of every ancestor that carries a limit (finite `pids.max`, `memory.max`, `memory.high`, `cpu.max` quota, or an `io.max` rule); subtrees nest, so the outermost such node is the one checked. It runs on both write paths (`LinuxCgroupWrite` and `LinuxCgroupWriteKernel`), returns `-EACCES`, and is not `RecordSandboxDenial`'d. An ancestor with no limit shares no budget and is skipped, so a debugger can still fill a cgroup it made at the top level or under an unlimited parent. Ruled out: checking every ancestor regardless of limits (the root subtree is every attached pid, so a debugger could attach nothing once any trusted service sits in any cgroup); checking only limited nodes and not the unlimited destination (members of one cgroup still share its `cpu.weight` slice). GAPs kept (Roadmap "Cgroup tree mutation by kCapDebug holders"): the check and the attach are two critical sections, and a limit write on a cgroup with no live member is not gated, so a Debug-only holder can pre-set a limit on an empty cgroup a supervisor later fills (cgroup nodes carry no creator to test against).
 
 `ProcessMayDebug` returned true for an Exiting/Exited target whose authorization snapshot fails before it looked at the caller's `kCapDebug`. Every call site gates the cap first, so nothing was reachable, but the predicate was not fail-closed on its own. The caller's effective `kCapDebug` is now tested before the target is inspected; the boot self-test has a leg for it (`exited-no-debug`, mask 0x2000).
+### autologin is a lab-build property, not a cmdline right (2026-12-19, L19 C1)
+
+`autologin=1` skips the login gate. It was read from the cmdline in every build, so anyone who could pick an "(autologin)" GRUB entry, edit the boot line, or boot default removable media got an unauthenticated desktop on a release kernel. It is now `autologin_requested && kLabBuild`: `DUETOS_LAB_BUILD` (top-level CMake option, ON for Debug, OFF otherwise, emitted for the kernel image targets only) surfaces as `duetos::core::kLabBuild`. A refused request logs a WARN and keeps the gate up. Harnesses use Debug presets or `x86_64-release-lab`; removable media drops `autologin=1` unless `--autologin` is passed.
+
+Rejected:
+- Removing the token: breaks every CI and screenshot harness that cannot drive a keyboard.
+- Refusing only under seal / secure-boot policy: an unsealed install stays bypassable from the GRUB menu.
+- A runtime flag: it is cmdline-flippable, so it adds no barrier.
+- Reconfiguring the single release tree for CI: the shipped configuration would never be booted and the uploaded artifact would honour autologin.
+
+### Sealed-baseline re-provisioning needs admin password plus local presence (2026-12-19, L19 C2/C3)
+
+A cmdline `tpm.baseline=seal` used to re-provision after `TPMBASE.DAT` was deleted, rebinding the baseline to whatever image was booting. Now `seal` provisions only when the NV epoch counter is absent (refused as StoreMissing / Error otherwise, nothing written). Re-sealing over an existing counter is `tpm baseline reseal confirm`: an admin session on a Local line (admin password plus the machine's own keyboard, never COM1 or drsh). No owner-controlled NV index is needed.
+
+Rejected:
+- Cmdline tokens as authority: whoever edits the boot line controls them.
+- An in-kernel passphrase prompt separate from the login: a second verifier with no restore-proof storage.
+- TPM owner-hierarchy auth or `TPMA_NV_AUTHWRITE` counter authValue: needs authorised NV sessions DuetOS lacks; deferred (empty owner auth is the TPM default, so it would be advisory).
+
+### Signed updater: compiled-in per-domain Ed25519 keys, durable anti-rollback floor (2026-12-19, L19 C4/C5/C6)
+
+`update apply <esp-path>` is the one production caller of the signed-bundle path. Trust anchors are compiled in per domain (`SystemUpdate`, `Package`) from a configure-time key file; a release build without one has an empty table and fails closed (`NoReleaseKey`). Lab builds also trust a published DEV key (derived from a public phrase, flagged as not secret); `CopyReleaseKeys` drops RFC 8032 test keys. The private key is made by `tools/release/gen-signing-key.sh` outside the repo (owner decision 5). The ESP epoch record is attacker-writable, so the floor also lives in `UPDFLOOR.DAT` (HMAC-authenticated, bound to TPM NV counter `0x018D0E04` when a TPM exists, else sealed-store file only). Read before any ESP write, fail closed, raised only after a verified apply (at stage time, not commit); repair is `update floor-reset confirm` (admin, local console, password retyped on the hardware keyboard). Fix cycle 1: the floor store is registered on every boot path and fails closed with a TPM when the seal key is unavailable; without a TPM it is the MAC'd `UPDFLOOR.DAT` alone (no counter, so rollback of that file is a documented GAP). The physical-presence check cannot be satisfied over drsh: the drsh desktop channel tags injected `KeyEvent`s (`kKeySourceRemote`), the reseal / floor-reset password prompt refuses any remote-tagged key, and both commands are refused while a drsh desktop channel is open. The generator refuses the public DEV key in any non-lab build, whichever way it was supplied.
+
+Rejected:
+- A TPM NV index holding the floor value: needs authorised NV definition DuetOS lacks; a counter plus an authenticated record gives rollback detection with the primitives that exist.
+- Raising the floor from the boot self-test: its epochs are not real updates.
+- Trusting the DEV key in release builds: it is public.
+- Trusting the ESP record when the seal store is locked for a boot: it is attacker-writable, so a TPM-backed floor fails closed instead.
+- Proving physical presence from the line channel alone: the drsh desktop channel injects keys into the local ring, so the admin password is retyped at command time and remote-tagged keys fail it.
+
+### Package index trust is Ed25519 against the kernel's key table; demo-seed is lab-only (2026-12-19, L19 C7)
+
+`GlobalPkgInstallFromSignedIndex` no longer takes a key from its caller: it verifies `Ed25519(domain "DUETOS-PKGIDX-SIG-V1\0" || SHA-256(index))` against the Package-domain release keys matched on key id, before any index byte is parsed (`ParseEd25519SignedPkgIndex`, `kernel/fs/pkg_index_sig.cpp`). `GlobalPkgDemoSeed` and its self-signing HMAC key exist only under `DUETOS_LAB_BUILD`; release answers `LabOnly` ("unavailable (release build; lab builds only)"). `tools/release/sign-pkg-index.py` signs indexes. The HMAC index helpers remain only as parser vectors for self-tests (the verifier holds the key, so they are never an anchor).
+
+Rejected:
+- Deleting the HMAC helpers: eight host and boot self-tests exercise the parser through them.
+- An SystemUpdate key doubling as package key: separate domains so one key compromise does not cross.

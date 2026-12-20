@@ -146,6 +146,10 @@ struct TpmSealedBaselineReport
     u64 nv_epoch;           // counter value when epoch_error == None
     bool anchor_missing;    // a store unsealed but the NV epoch counter is not defined
     bool anchor_proven;     // read_epoch proved the counter exists (value may be unreadable)
+    /// A provisioning request (`tpm.baseline=seal`) was refused because the NV
+    /// epoch counter exists (outcome StoreMissing) or its existence could not
+    /// be checked (Error); nothing was sealed, incremented or written.
+    bool reprovision_refused;
 };
 
 /// "No provisioning ever defined the baseline counter": the only
@@ -194,9 +198,17 @@ struct TpmBaselineScratch
 /// An existing store is never overwritten. Fail closed: a divergent event log
 /// turns a verified manifest into Mismatch; every TPM/storage failure is
 /// Error, except the one fail-open case above (no store, counter existence
-/// unknown: NoStore). Key material is wiped before return. Single caller (boot).
+/// unknown: NoStore). Key material is wiped before return. Callers: the boot
+/// initcall and the owner-authorised TpmReprovisionSealedBaseline (serialised
+/// by tpm_baseline_boot.cpp's scratch claim).
+///
+/// `provision_requested` provisions only when the epoch counter is absent
+/// (TpmBaselineEpochAbsent and not anchor_proven); otherwise the request is
+/// refused before any TPM or store write (report.reprovision_refused), unless
+/// `reprovision_authorised` (admin password + local-console presence, checked
+/// by the caller) says the owner approved re-sealing over an existing counter.
 TpmSealedBaselineOutcome TpmRunSealedBaselineCheck(const TpmBaselineBootOps& ops, bool provision_requested,
                                                    TpmBaselineScratch* scratch, TpmSealedBaselineReport* out_report,
-                                                   bool store_required = false);
+                                                   bool store_required = false, bool reprovision_authorised = false);
 
 } // namespace duetos::drivers::tpm

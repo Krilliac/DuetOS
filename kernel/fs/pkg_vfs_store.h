@@ -203,10 +203,15 @@ bool GlobalPkgFind(const char* name, InstalledPkg* out_pkg);
 bool GlobalPkgVerify(const char* name, bool* out_found = nullptr);
 PkgMgrStatus GlobalPkgSetPinned(const char* name, bool pinned);
 PkgMgrStatus GlobalPkgRemove(const char* name, bool force_cascade, u32* out_removed = nullptr);
-PkgMgrStatus GlobalPkgInstallFromSignedIndex(const u8* index_data, u32 index_len, const u8* hmac_key, u32 hmac_key_len,
-                                             const u8 expected_hmac[crypto::kSha256DigestBytes],
-                                             const char* target_name, PkgPayloadProvider provider, void* provider_ctx,
+/// Install `target_name` (and its dependencies) from an Ed25519-signed index. The signature is
+/// checked against the compiled-in Package-domain release keys (security/release_keys.h), matched
+/// on `key_id`; the caller supplies no trust anchor. Empty key table: IndexNotVerified.
+PkgMgrStatus GlobalPkgInstallFromSignedIndex(const u8* index_data, u32 index_len, const u8 key_id[kPkgIndexKeyIdBytes],
+                                             const u8 sig[kPkgIndexSigBytes], const char* target_name,
+                                             PkgPayloadProvider provider, void* provider_ctx,
                                              u32* out_installed_count = nullptr);
+/// Lab builds only (DUETOS_LAB_BUILD): installs the self-signed demo packages. Release builds
+/// return PkgMgrStatus::LabOnly and carry no demo key.
 PkgMgrStatus GlobalPkgDemoSeed(u32* out_installed_count = nullptr);
 PkgDbIoStatus GlobalPkgSaveDb();
 PkgDbIoStatus GlobalPkgLoadDb();

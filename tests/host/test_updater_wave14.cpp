@@ -32,6 +32,8 @@
 #include "fs/updater.h"
 #include "host_test_helper.h"
 #include "log/klog.h"
+#include "security/release_keys.h"
+#include "updater_l19_fixtures.h"
 
 #include <cstring>
 #include <map>
@@ -992,8 +994,270 @@ void TestLostRecordRefusesApply()
     }
 }
 
+// ---------------------------------------------------------------------------
+// L19 C4/C5: compiled-in release keys + `update apply` release policy.
+// The test table (l19_release_keys/release_keys_generated.inc) holds an RFC 8032
+// TEST 1 row (must be dropped), the DEV key for SystemUpdate and the DEV key
+// for Package; the fixtures are signed by the DEV key (and one by TEST 1).
+// ---------------------------------------------------------------------------
+void TestReleaseKeyTable()
+{
+    namespace sec = duetos::security;
+    const u8 test1[32] = {0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe,
+                          0xd3, 0xc9, 0x64, 0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6,
+                          0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a};
+    const u8 test3[32] = {0xfc, 0x51, 0xcd, 0x8e, 0x62, 0x18, 0xa1, 0xa3, 0x8d, 0xa4, 0x7e,
+                          0xd0, 0x02, 0x30, 0xf0, 0x58, 0x08, 0x16, 0xed, 0x13, 0xba, 0x33,
+                          0x03, 0xac, 0x5d, 0xeb, 0x91, 0x15, 0x48, 0x90, 0x80, 0x25};
+    EXPECT_TRUE(sec::IsPublicTestKey(test1));
+    EXPECT_TRUE(sec::IsPublicTestKey(test3));
+    EXPECT_TRUE(sec::IsPublicTestKey(nullptr));
+    u8 mutated[32];
+    std::memcpy(mutated, test1, 32);
+    mutated[31] ^= 1u;
+    EXPECT_FALSE(sec::IsPublicTestKey(mutated));
+
+    sec::ReleaseKey keys[8] = {};
+    // The RFC 8032 row is dropped; only the DEV key survives per domain.
+    EXPECT_EQ(sec::CopyReleaseKeys(sec::TrustDomain::SystemUpdate, keys, 8), 1u);
+    EXPECT_EQ(keys[0].key_id[0], static_cast<u8>(0x44));
+    EXPECT_EQ(keys[0].key_id[7], static_cast<u8>(0x31));
+    EXPECT_FALSE(sec::IsPublicTestKey(keys[0].pubkey));
+    EXPECT_EQ(sec::CopyReleaseKeys(sec::TrustDomain::Package, keys, 8), 1u);
+    EXPECT_EQ(keys[0].key_id[5], static_cast<u8>(0x4b)); // DEV-PKG1, not the update id
+    EXPECT_EQ(sec::CopyReleaseKeys(sec::TrustDomain::None, keys, 8), 0u);
+    EXPECT_EQ(sec::CopyReleaseKeys(sec::TrustDomain::SystemUpdate, keys, 0), 0u);
+    EXPECT_EQ(sec::CopyReleaseKeys(sec::TrustDomain::SystemUpdate, nullptr, 8), 0u);
+    // Update-domain count seen by the updater excludes the Package key.
+    EXPECT_EQ(duetos::fs::updater::UpdaterReleaseKeyCount(), 1u);
+}
+
+void TestUpdateApplyReleasePolicy()
+{
+    namespace bs = duetos::fs::boot_slot;
+    using namespace duetos::fs::updater;
+    const std::vector<u8> e5(kDevEpoch5, kDevEpoch5 + sizeof(kDevEpoch5));
+    const std::vector<u8> e3(kDevEpoch3, kDevEpoch3 + sizeof(kDevEpoch3));
+    const std::vector<u8> e6(kDevEpoch6, kDevEpoch6 + sizeof(kDevEpoch6));
+    const std::vector<u8> t1(kTest1Epoch9, kTest1Epoch9 + sizeof(kTest1Epoch9));
+
+    // No usable key (empty table, or only an RFC 8032 key) -> NoReleaseKey, zero writes.
+    {
+        SeedInitialEsp(/*initial_epoch=*/1);
+        TrustedKey rfc{};
+        const u8 id[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        std::memcpy(rfc.key_id, id, 8);
+        const u8 t1pub[32] = {0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe,
+                              0xd3, 0xc9, 0x64, 0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6,
+                              0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a};
+        std::memcpy(rfc.pubkey, t1pub, 32);
+        rfc.active = true;
+        const u32 writes = g_esp.write_ops;
+        EXPECT_EQ(
+            UpdaterApplyBundleWithReleasePolicy(&g_esp.vol, bs::Slot::kA, t1.data(), t1.size(), nullptr, 0, 0, nullptr),
+            UpdateStatus::NoReleaseKey);
+        EXPECT_EQ(
+            UpdaterApplyBundleWithReleasePolicy(&g_esp.vol, bs::Slot::kA, t1.data(), t1.size(), &rfc, 1, 0, nullptr),
+            UpdateStatus::NoReleaseKey);
+        EXPECT_EQ(g_esp.write_ops, writes);
+    }
+
+    // A bundle signed by a key outside the compiled table (TEST 1) is refused: UntrustedKey, zero writes.
+    {
+        SeedInitialEsp(1);
+        const u32 writes = g_esp.write_ops;
+        EXPECT_EQ(UpdaterApplyBundleFromReleaseKeys(&g_esp.vol, bs::Slot::kA, t1.data(), t1.size(), 0, nullptr),
+                  UpdateStatus::UntrustedKey);
+        EXPECT_EQ(g_esp.write_ops, writes);
+    }
+
+    // Unknown / foreign running slot: RunningSlotUnknown, zero writes.
+    {
+        SeedInitialEsp(1);
+        const u32 writes = g_esp.write_ops;
+        EXPECT_EQ(UpdaterApplyBundleFromReleaseKeys(&g_esp.vol, bs::Slot::kInvalid, e5.data(), e5.size(), 0, nullptr),
+                  UpdateStatus::RunningSlotUnknown);
+        EXPECT_EQ(UpdaterApplyBundleFromReleaseKeys(&g_esp.vol, bs::Slot::kB, e5.data(), e5.size(), 0, nullptr),
+                  UpdateStatus::RunningSlotUnknown);
+        EXPECT_EQ(g_esp.write_ops, writes);
+    }
+
+    // Tampered payload: BadPayloadHash, zero writes.
+    {
+        SeedInitialEsp(1);
+        std::vector<u8> bad = e5;
+        bad[kBundleHeaderSize + 1] ^= 0xFFu;
+        const u32 writes = g_esp.write_ops;
+        EXPECT_EQ(UpdaterApplyBundleFromReleaseKeys(&g_esp.vol, bs::Slot::kA, bad.data(), bad.size(), 0, nullptr),
+                  UpdateStatus::BadPayloadHash);
+        EXPECT_EQ(g_esp.write_ops, writes);
+    }
+
+    // Floor: epoch 3 against an installed epoch 5 is a rollback.
+    {
+        SeedInitialEsp(5);
+        const u32 writes = g_esp.write_ops;
+        EXPECT_EQ(UpdaterApplyBundleFromReleaseKeys(&g_esp.vol, bs::Slot::kA, e3.data(), e3.size(), 0, nullptr),
+                  UpdateStatus::RollbackRejected);
+        EXPECT_EQ(g_esp.write_ops, writes);
+    }
+
+    // Good bundle: staged into the inactive slot, then a second apply is refused while it is pending.
+    {
+        SeedInitialEsp(1);
+        UpdateApplyResult res{};
+        EXPECT_EQ(UpdaterApplyBundleFromReleaseKeys(&g_esp.vol, bs::Slot::kA, e5.data(), e5.size(), 0, &res),
+                  UpdateStatus::Ok);
+        EXPECT_EQ(res.target_slot, bs::Slot::kB);
+        EXPECT_EQ(res.applied_epoch, 5u);
+        EXPECT_TRUE(g_esp.files.find("/boot/duetos-kernel-b.elf") != g_esp.files.end());
+        const u32 writes = g_esp.write_ops;
+        EXPECT_EQ(UpdaterApplyBundleFromReleaseKeys(&g_esp.vol, bs::Slot::kA, e6.data(), e6.size(), 0, nullptr),
+                  UpdateStatus::InvalidSlotState);
+        EXPECT_EQ(g_esp.write_ops, writes);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// L19 C6: durable anti-rollback floor registered through UpdaterSetEpochFloorStore.
+// ---------------------------------------------------------------------------
+struct FakeFloor
+{
+    duetos::fs::updater::FloorRead read_result = duetos::fs::updater::FloorRead::Absent;
+    u64 floor = 0;
+    u32 reads = 0;
+    u32 raises = 0;
+    u64 last_raise = 0;
+};
+
+duetos::fs::updater::FloorRead FloorReadCb(void* c, u64* out)
+{
+    auto* f = static_cast<FakeFloor*>(c);
+    ++f->reads;
+    *out = f->floor;
+    return f->read_result;
+}
+
+bool FloorRaiseCb(void* c, u64 epoch)
+{
+    auto* f = static_cast<FakeFloor*>(c);
+    ++f->raises;
+    f->last_raise = epoch;
+    if (epoch > f->floor)
+        f->floor = epoch;
+    return true;
+}
+
+void TestDurableFloorSeam()
+{
+    namespace bs = duetos::fs::boot_slot;
+    using namespace duetos::fs::updater;
+    const std::vector<u8> e5(kDevEpoch5, kDevEpoch5 + sizeof(kDevEpoch5));
+    FakeFloor fake;
+    const EpochFloorStore store = {&fake, FloorReadCb, FloorRaiseCb};
+    UpdaterSetEpochFloorStore(&store);
+
+    // Control: no durable value (Absent), intact ESP record at epoch 1: epoch 5 applies, and ONLY the
+    // verified epoch is raised.
+    {
+        SeedInitialEsp(1);
+        fake = FakeFloor{};
+        EXPECT_EQ(UpdaterApplyBundleFromReleaseKeys(&g_esp.vol, bs::Slot::kA, e5.data(), e5.size(), 0, nullptr),
+                  UpdateStatus::Ok);
+        EXPECT_EQ(fake.reads, 1u);
+        EXPECT_EQ(fake.raises, 1u);
+        EXPECT_EQ(fake.last_raise, 5u);
+    }
+
+    // The ESP record was reset to epoch 0 (deleted slot file), but the durable floor says 5:
+    // epoch 5 is refused as a rollback, nothing raised, zero ESP writes.
+    {
+        SeedInitialEsp(0);
+        fake = FakeFloor{};
+        fake.read_result = FloorRead::Ok;
+        fake.floor = 5;
+        const u32 writes = g_esp.write_ops;
+        EXPECT_EQ(UpdaterApplyBundleFromReleaseKeys(&g_esp.vol, bs::Slot::kA, e5.data(), e5.size(), 0, nullptr),
+                  UpdateStatus::RollbackRejected);
+        EXPECT_EQ(g_esp.write_ops, writes);
+        EXPECT_EQ(fake.raises, 0u);
+    }
+
+    // An unreadable / tampered durable floor fails closed BEFORE any ESP write.
+    {
+        SeedInitialEsp(0);
+        fake = FakeFloor{};
+        fake.read_result = FloorRead::Error;
+        const u32 writes = g_esp.write_ops;
+        EXPECT_EQ(UpdaterApplyBundleFromReleaseKeys(&g_esp.vol, bs::Slot::kA, e5.data(), e5.size(), 0, nullptr),
+                  UpdateStatus::EpochFloorUnavailable);
+        EXPECT_EQ(g_esp.write_ops, writes);
+        EXPECT_EQ(fake.raises, 0u);
+        EXPECT_EQ(fake.reads, 1u);
+    }
+
+    // A failed apply (tampered payload) never raises the floor.
+    {
+        SeedInitialEsp(0);
+        fake = FakeFloor{};
+        std::vector<u8> bad = e5;
+        bad[kBundleHeaderSize + 1] ^= 0xFFu;
+        EXPECT_EQ(UpdaterApplyBundleFromReleaseKeys(&g_esp.vol, bs::Slot::kA, bad.data(), bad.size(), 0, nullptr),
+                  UpdateStatus::BadPayloadHash);
+        EXPECT_EQ(fake.raises, 0u);
+    }
+
+    // The boot self-test never reaches the durable store (its epochs are not real updates).
+    {
+        fake = FakeFloor{};
+        UpdaterSelfTest();
+        EXPECT_EQ(fake.raises, 0u);
+        EXPECT_EQ(fake.reads, 0u);
+    }
+
+    UpdaterSetEpochFloorStore(nullptr);
+    // Unregistered: the ESP record is the only floor (documented GAP).
+    SeedInitialEsp(1);
+    EXPECT_EQ(UpdaterApplyBundleFromReleaseKeys(&g_esp.vol, bs::Slot::kA, e5.data(), e5.size(), 0, nullptr),
+              UpdateStatus::Ok);
+}
+
+// A registered store whose raise FAILS (locked seal store, NV define/increment error, file write error)
+// must refuse the apply with a distinct status and write nothing to the ESP. Fail-open here would report
+// Ok with no durable floor, so a later ESP-record rollback could replay an older signed bundle.
+bool FloorRaiseFailsCb(void* c, u64)
+{
+    ++static_cast<FakeFloor*>(c)->raises;
+    return false;
+}
+
+void TestFailedFloorRaiseRefusesApply()
+{
+    namespace bs = duetos::fs::boot_slot;
+    using namespace duetos::fs::updater;
+    const std::vector<u8> e5(kDevEpoch5, kDevEpoch5 + sizeof(kDevEpoch5));
+    FakeFloor fake;
+    const EpochFloorStore store = {&fake, FloorReadCb, FloorRaiseFailsCb};
+    UpdaterSetEpochFloorStore(&store);
+
+    SeedInitialEsp(1);
+    const u32 writes = g_esp.write_ops;
+    UpdateApplyResult res{};
+    EXPECT_EQ(UpdaterApplyBundleFromReleaseKeys(&g_esp.vol, bs::Slot::kA, e5.data(), e5.size(), 0, &res),
+              UpdateStatus::EpochFloorRaiseFailed);
+    EXPECT_EQ(res.status, UpdateStatus::EpochFloorRaiseFailed);
+    EXPECT_EQ(fake.raises, 1u);
+    EXPECT_EQ(g_esp.write_ops, writes); // nothing staged
+
+    UpdaterSetEpochFloorStore(nullptr);
+}
+
 int main()
 {
+    TestFailedFloorRaiseRefusesApply();
+    TestDurableFloorSeam();
+    TestReleaseKeyTable();
+    TestUpdateApplyReleasePolicy();
     TestBuiltInSelfTests();
     TestBundleVerifyAndRejectPaths();
     TestAbApplyCommitRollbackAndZeroWriteFailClosed();

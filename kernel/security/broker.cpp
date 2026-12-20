@@ -53,6 +53,11 @@ namespace
 
 BrokerPromptHook g_prompt_hook = nullptr;
 
+// Set by the interactive prompts when any key event they consume carries the remote source tag.
+// BrokerConfirmLocalAdminPassword clears it before a prompt and reads it after. Prompts are
+// single-flight (kbd-reader thread / one deferred slot), so one flag suffices.
+constinit bool g_prompt_saw_remote = false;
+
 constexpr u32 kPwBufSize = 64;
 
 // Forward declarations — the deferred-prompt state is defined below
@@ -78,6 +83,8 @@ bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 
     for (;;)
     {
         const auto ev = duetos::drivers::input::Ps2KeyboardReadEvent();
+        if (ev.source == duetos::drivers::input::kKeySourceRemote)
+            __atomic_store_n(&g_prompt_saw_remote, true, __ATOMIC_RELEASE);
         if (ev.is_release)
             continue;
         if (ev.code == duetos::drivers::input::kKeyEsc)
@@ -162,6 +169,8 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
     for (;;)
     {
         const auto ev = duetos::drivers::input::Ps2KeyboardReadEvent();
+        if (ev.source == duetos::drivers::input::kKeySourceRemote)
+            __atomic_store_n(&g_prompt_saw_remote, true, __ATOMIC_RELEASE);
         if (ev.is_release)
             continue;
         if (ev.code == duetos::drivers::input::kKeyEsc)
@@ -532,6 +541,44 @@ BrokerOutcome BrokerRequestElevation(const BrokerRequest& req)
         KLOG_DEBUG_V("broker", "prompt cooldown armed (bad password) for pid", req.proc->pid);
     }
     return BrokerOutcome::BadPassword;
+}
+
+LocalAdminResult BrokerConfirmLocalAdminPassword(const char* reason)
+{
+    char user[duetos::core::kAuthNameMax] = {};
+    const duetos::core::AuthSessionSnapshot session = duetos::core::AuthCurrentSessionUser(user, sizeof(user));
+    if (!session.active || user[0] == '\0')
+        return LocalAdminResult::NoSession;
+    char pw[kPwBufSize] = {};
+    for (u32 attempt = 0; attempt < kBrokerMaxAttempts; ++attempt)
+    {
+        ZeroBuf(pw, sizeof(pw));
+        __atomic_store_n(&g_prompt_saw_remote, false, __ATOMIC_RELEASE);
+        const bool got = RunPrompt(reason != nullptr ? reason : "LOCAL ADMIN CONFIRM", "LOCAL CONSOLE", pw, sizeof(pw));
+        const bool remote = __atomic_load_n(&g_prompt_saw_remote, __ATOMIC_ACQUIRE);
+        if (remote)
+        {
+            ZeroBuf(pw, sizeof(pw));
+            KLOG_WARN("broker", "local admin confirmation refused: remote-injected key in the password prompt");
+            return LocalAdminResult::RemoteKeystroke;
+        }
+        if (!got)
+        {
+            ZeroBuf(pw, sizeof(pw));
+            return LocalAdminResult::Cancelled;
+        }
+        const bool ok = AuthVerify(user, pw);
+        ZeroBuf(pw, sizeof(pw));
+        if (ok)
+        {
+            // The prompt may have waited a long time: the password backs only the session seen above.
+            if (duetos::core::AuthCurrentSession().generation != session.generation)
+                return LocalAdminResult::NoSession;
+            return LocalAdminResult::Confirmed;
+        }
+        KLOG_WARN("broker", "local admin confirmation: bad password");
+    }
+    return LocalAdminResult::BadPassword;
 }
 
 namespace

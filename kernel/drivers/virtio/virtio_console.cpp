@@ -283,6 +283,9 @@ void VirtioConsoleRxEntry(void*)
                 ev.code = keycode;
                 ev.modifiers = 0u;
                 ev.is_release = false;
+                // A host-side chardev (socket, virsh console) is not a local keyboard: tag it remote so
+                // owner-authority prompts never count it as physical presence (owner decision 4).
+                ev.source = duetos::drivers::input::kKeySourceRemote;
                 duetos::drivers::input::KeyboardInjectEvent(ev);
             }
         }

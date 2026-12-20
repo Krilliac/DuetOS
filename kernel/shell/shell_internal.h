@@ -600,6 +600,10 @@ void CmdSlotinfo();
 void CmdBootslot(u32 argc, char** argv);
 void CmdUpdate(u32 argc, char** argv);
 
+// `tpm baseline reseal confirm` (shell_security.cpp): owner-authorised TPM
+// sealed-baseline re-provision; admin session on the local console only.
+void CmdTpm(u32 argc, char** argv);
+
 // ---------------------------------------------------------------
 // Hardware introspection commands (shell_hardware.cpp). Direct
 // readouts of x86 CPU state (CPUID / RFLAGS / TSC / MSR), local
@@ -728,6 +732,14 @@ void CmdFaultInject(u32 argc, char** argv);
 // checks (e.g. `guard`). Definition lives in shell_security.cpp.
 // ---------------------------------------------------------------
 bool RequireAdmin(const char* cmd);
+
+/// Physical-presence gate for owner-authority commands (`tpm baseline reseal
+/// confirm`, `update floor-reset confirm`; shell_security.cpp). On top of an
+/// admin session it needs: a Local line (not COM1 / drsh shell), no open drsh
+/// desktop channel, and the session user's password typed at command time with
+/// no remote-injected key (security/local_presence.h, BrokerConfirmLocalAdminPassword).
+/// Prints the denial and sets the exit code on failure.
+bool RequireLocalPresence(const char* cmd);
 
 /// Silent admin predicate for the running shell line: one auth
 /// snapshot (security/auth.h AuthCurrentSession) holds an Admin

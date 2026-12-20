@@ -307,6 +307,9 @@ void HandleInputKey(const u8* p, u32 plen)
     ev.code = input.code;
     ev.modifiers = input.modifiers;
     ev.is_release = !input.pressed;
+    // Tag the event: owner-authority prompts (reseal, floor-reset) refuse a password typed with
+    // remote keys, so a drsh client cannot supply physical presence.
+    ev.source = duetos::drivers::input::kKeySourceRemote;
     duetos::drivers::input::KeyboardInjectEvent(ev);
 }
 
@@ -375,9 +378,24 @@ bool NegotiateDesktopResizeAck(const u8* payload, u32 plen, u32 source_width, u3
                                             geometry_changed);
 }
 
+namespace
+{
+// Open desktop channels (0 or 1 today: the shell and desktop channels are mutually exclusive).
+constinit u32 g_desktop_channels_open = 0;
+
+struct DesktopOpenGuard
+{
+    DesktopOpenGuard() { __atomic_add_fetch(&g_desktop_channels_open, 1u, __ATOMIC_ACQ_REL); }
+    ~DesktopOpenGuard() { __atomic_sub_fetch(&g_desktop_channels_open, 1u, __ATOMIC_ACQ_REL); }
+    DesktopOpenGuard(const DesktopOpenGuard&) = delete;
+    DesktopOpenGuard& operator=(const DesktopOpenGuard&) = delete;
+};
+} // namespace
+
 bool DesktopChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, u16 requested_width, u16 requested_height,
                            volatile bool* stop_requested, u8 open_flags)
 {
+    const DesktopOpenGuard open_guard;
     const auto fb = duetos::drivers::video::FramebufferGet();
     const auto color_layout = duetos::drivers::video::FramebufferGetColorLayout();
     const bool format_ok = duetos::drivers::video::FramebufferAvailable() && (fb.bpp == 32 || fb.bpp == 24) &&
@@ -560,3 +578,11 @@ bool DesktopChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, u16 
 }
 
 } // namespace duetos::net::drsh::internal
+
+namespace duetos::net::drsh
+{
+bool DrshDesktopChannelOpen()
+{
+    return __atomic_load_n(&internal::g_desktop_channels_open, __ATOMIC_ACQUIRE) != 0;
+}
+} // namespace duetos::net::drsh

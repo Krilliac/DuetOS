@@ -130,7 +130,33 @@ bool ParseVersionConstraintCstr(const char* str, VersionConstraint* out);
 /// Return true iff `v` satisfies `c`.
 bool SatisfiesConstraint(const SemVer& v, const VersionConstraint& c);
 
+/// Parse the index body text WITHOUT authenticating it: `verified` stays false.
+/// Only the signature verifiers (ParseSignedPkgIndex, ParseEd25519SignedPkgIndex)
+/// call this, after authenticating `index_data`; nothing else may use it.
+PkgParseStatus ParseAuthenticatedPkgIndexBody(const u8* index_data, u32 index_len, PkgIndex* out_index);
+
+/// Ed25519 package-index signature (production trust path, pkg_index_sig.cpp).
+/// Signed message: "DUETOS-PKGIDX-SIG-V1\0" (21 bytes) || SHA-256(index) = 53 bytes.
+inline constexpr u32 kPkgIndexKeyIdBytes = 8u;
+inline constexpr u32 kPkgIndexSigBytes = 64u;
+inline constexpr u32 kPkgIndexSigDomainBytes = 21u;
+inline constexpr u32 kPkgIndexSigMessageBytes = kPkgIndexSigDomainBytes + 32u;
+
+/// Verify `sig` (Ed25519 over the domain-separated SHA-256 of the index) against the
+/// compiled-in release keys of the Package trust domain
+/// (security/release_keys.h) matched on `key_id`, then parse the index. A key
+/// provisioned for any other domain (SystemUpdate) or an RFC 8032 test key never
+/// verifies. Signature is checked before any index byte is inspected; on any
+/// failure `*out_index` is cleared and `verified == false`. Empty release table:
+/// InvalidSignature (fail closed).
+PkgParseStatus ParseEd25519SignedPkgIndex(const u8* index_data, u32 index_len, const u8 key_id[kPkgIndexKeyIdBytes],
+                                          const u8 sig[kPkgIndexSigBytes], PkgIndex* out_index);
+
 /// Compute HMAC-SHA256 authentication tag over an index payload.
+///
+/// HMAC index authentication is a symmetric PARSER VECTOR for self-tests and the
+/// lab-only demo seed, never a trust anchor: the verifier holds the signing key.
+/// Production installs (GlobalPkgInstallFromSignedIndex) use only the Ed25519 path.
 bool ComputePkgIndexHmac(const u8* index_data, u32 index_len, const u8* hmac_key, u32 hmac_key_len,
                          u8 out_hmac[crypto::kSha256DigestBytes]);
 

@@ -3,6 +3,7 @@
 #include "arch/x86_64/serial.h"
 #include "core/boot_cmdline.h"
 #include "core/boot_safety_policy.h"
+#include "crypto/hmac.h"
 #include "crypto/wipe.h"
 #include "drivers/tpm/tpm.h"
 #include "fs/fat32.h"
@@ -15,6 +16,7 @@
 #include "security/rbac.h"
 #include "security/seal_console.h"
 #include "security/seal_key.h"
+#include "security/seal_update_floor.h"
 #include "util/random.h"
 
 /*
@@ -26,6 +28,10 @@
  * auth runs under its persist mutex (one at a time). g_unlocked holds
  * K_auth for the life of the boot (it is what every save seals with).
  * g_warned_no_barrier latches the once-per-boot NoBarrier WARN (Synced).
+ * SealBootBoundVolume / SealBootDeriveSubkey (below) are the only other
+ * readers: security/seal_update_floor.cpp copies the derived 32-byte subkey
+ * per use and does its own file I/O with private buffers, so it never touches
+ * g_scratch or the AUTH.DUE callback state.
  * The console prompts live in seal_console.cpp.
  */
 
@@ -634,8 +640,39 @@ bool Provision(bool reprovision_confirmed)
 
 } // namespace
 
+const fs::fat32::Volume* SealBootBoundVolume()
+{
+    return BoundVolume();
+}
+
+bool SealBootDeriveSubkey(const char* label, u8 out[32])
+{
+    if (label == nullptr || out == nullptr || g_volume == nullptr)
+        return false;
+    // g_unlocked is zeroed (Wipe) unless unlocked; a zero K_auth is never a key.
+    u8 acc = 0;
+    for (u32 i = 0; i < kKeyBytes; ++i)
+        acc = static_cast<u8>(acc | g_unlocked.k_auth[i]);
+    if (acc == 0)
+        return false;
+    u32 n = 0;
+    while (label[n] != '\0' && n < 64)
+        ++n;
+    crypto::HmacSha256(g_unlocked.k_auth, kKeyBytes, reinterpret_cast<const u8*>(label), n, out);
+    return true;
+}
+
 void SealBootAttach()
 {
+    // Every return below, including the early ones (no-disk-write, locked or downgraded store, no
+    // install record, no volume), runs this destructor: the update anti-rollback floor is registered
+    // on every path and fails closed when the seal key is unavailable (security/seal_update_floor.h).
+    // Registering only on the unlocked path left no store, so `update apply` trusted the ESP record.
+    struct FloorRegistrar
+    {
+        ~FloorRegistrar() { SealUpdateFloorRegister(); }
+    } const floor_registrar;
+
     if (core::BootNoDiskWrite())
     {
         KLOG_INFO("seal", "no-disk-write: durable auth/RBAC stores not attached (RAM-only)");

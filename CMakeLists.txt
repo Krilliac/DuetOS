@@ -96,6 +96,28 @@ else()
     add_compile_definitions(DUETOS_BUILD_FLAVOR=2)
 endif()
 
+# ----------------------------------------------------------------------------
+# Lab build (util/build_config.h kLabBuild). Lab conveniences bypass operator
+# authority: `autologin=1` skips the login gate, `pkg demo-seed` self-signs.
+# ON by default for Debug only. Release smoke harnesses that cannot drive a
+# keyboard use the separate x86_64-release-lab preset; build/x86_64-release
+# (OFF) is the only tree a release artifact may come from.
+# ----------------------------------------------------------------------------
+if(_duetos_is_debug)
+    set(_duetos_lab_default ON)
+else()
+    set(_duetos_lab_default OFF)
+endif()
+option(DUETOS_LAB_BUILD "Honour lab-only conveniences (autologin=1, pkg demo-seed)" ${_duetos_lab_default})
+message(STATUS "DuetOS: lab build (autologin=1 / pkg demo-seed honoured) = ${DUETOS_LAB_BUILD}")
+
+# Update epoch of this kernel image (util/build_config.h kImageEpoch): the lower bound for the
+# `update floor-reset` seed. Set it to the release/bundle epoch being built.
+set(DUETOS_IMAGE_EPOCH "1" CACHE STRING "Update epoch compiled into the kernel image (decimal)")
+if(NOT DUETOS_IMAGE_EPOCH MATCHES "^[0-9]+$")
+    message(FATAL_ERROR "DUETOS_IMAGE_EPOCH must be a decimal number, got '${DUETOS_IMAGE_EPOCH}'")
+endif()
+
 # Signing roots + privileged-origin policy (DP-22). Both default to empty.
 #   DUETOS_FW_TRUST_ROOT_HEADER: header defining duetos::core::kFwProductionTrustRoot
 #     (public key only; contract in kernel/loader/firmware_package_trust.h). A

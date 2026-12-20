@@ -503,6 +503,8 @@ W21_NOINLINE bool SelfTestPkgManager()
     static constexpr char kIdxText[] =
         "pkg libc 1.0.0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n"
         "pkg app 1.0.0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 dep=libc:^1.0.0\n";
+    // Self-test vector only: HMAC index authentication is a symmetric parser check, never a trust
+    // anchor. Production installs verify Ed25519 against the release key table (pkg_index_sig.cpp).
     static constexpr u8 kKey[16] = {
         0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u, 0x99u, 0xAAu, 0xBBu, 0xCCu, 0xDDu, 0xEEu, 0xFFu, 0x01u,
     };

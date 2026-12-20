@@ -11,6 +11,7 @@
 #include "shell/shell_internal.h"
 
 #include "core/session_restore.h"
+#include "drivers/tpm/tpm_measure.h"
 #include "security/auth.h"
 #include "security/login.h"
 #include "shell/shell.h"
@@ -20,10 +21,12 @@
 #include "security/attack_sim.h"
 #include "security/broker.h"
 #include "security/cap_audit.h"
+#include "net/drsh/drsh.h"
 #include "security/event_ring.h"
 #include "security/grace.h"
 #include "security/exception_id.h"
 #include "security/guard.h"
+#include "security/local_presence.h"
 #include "security/policy.h"
 #include "security/purple_team.h"
 #include "security/rbac.h"
@@ -1491,6 +1494,99 @@ void CmdCaplog(u32 argc, char** argv)
         WriteU64Dec(r.syscall_number);
         ConsoleWrite("  ");
         ConsoleWriteln(duetos::core::CapName(r.missing));
+    }
+}
+
+bool RequireLocalPresence(const char* cmd)
+{
+    namespace sec = ::duetos::security;
+    const bool line_local = ShellLineChannel() == ::duetos::core::AuthChannel::Local;
+    const bool desktop_open = ::duetos::net::drsh::DrshDesktopChannelOpen();
+    const sec::PresenceVerdict pre = sec::DecidePresence(line_local, desktop_open, false);
+    const char* why = nullptr;
+    if (pre == sec::PresenceVerdict::NotLocalChannel)
+        why = "needs the local console (physical presence), not COM1 or drsh";
+    else if (pre == sec::PresenceVerdict::RemoteDesktopOpen)
+        why = "refused while a drsh desktop channel is open (its keys are injected into the local keyboard)";
+    if (why == nullptr)
+    {
+        switch (sec::BrokerConfirmLocalAdminPassword(cmd))
+        {
+        case sec::LocalAdminResult::Confirmed:
+            return true;
+        case sec::LocalAdminResult::RemoteKeystroke:
+            // sec::DecidePresence(true, false, true) == RemoteKeystroke: this is that verdict.
+            why = "a key of the password prompt came from a remote injector (physical presence not proven)";
+            break;
+        case sec::LocalAdminResult::NoSession:
+            why = "no admin session";
+            break;
+        case sec::LocalAdminResult::Cancelled:
+            why = "password entry cancelled";
+            break;
+        case sec::LocalAdminResult::BadPassword:
+            why = "wrong admin password";
+            break;
+        }
+    }
+    ShellSetExit(1);
+    ConsoleWrite(cmd);
+    ConsoleWrite(": DENIED: ");
+    ConsoleWriteln(why);
+    ::duetos::arch::SerialWrite("[shell] denied (physical presence): ");
+    ::duetos::arch::SerialWrite(cmd);
+    ::duetos::arch::SerialWrite("\n");
+    return false;
+}
+
+// `tpm baseline reseal confirm`: owner-authorised re-provision of the sealed
+// measured-boot baseline (TpmReprovisionSealedBaseline). Authority: an admin
+// session on a LOCAL line plus RequireLocalPresence: the admin password is typed
+// again at command time on the hardware keyboard (a key injected by the drsh
+// desktop channel fails it), and no drsh desktop channel may be open; a COM1 or
+// drsh line is refused even when it carries an admin session. The literal `confirm` argument makes
+// the keypress deliberate: the command deletes TPMBASE.DAT and advances the
+// TPM NV epoch counter, so it is not undoable.
+void CmdTpm(u32 argc, char** argv)
+{
+    namespace tpm = ::duetos::drivers::tpm;
+    const bool is_reseal = argc >= 3 && StrEq(argv[1], "baseline") && StrEq(argv[2], "reseal");
+    if (!is_reseal)
+    {
+        ConsoleWriteln("TPM: USAGE: TPM BASELINE RESEAL CONFIRM   (admin session, local console only)");
+        return;
+    }
+    if (!RequireAdmin("TPM"))
+        return;
+    if (ShellLineChannel() != ::duetos::core::AuthChannel::Local)
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("TPM BASELINE RESEAL: DENIED: needs the local console (physical presence), not COM1 or drsh");
+        ::duetos::arch::SerialWrite("[shell] denied (non-local): tpm baseline reseal\n");
+        return;
+    }
+    if (argc < 4 || !StrEq(argv[3], "confirm"))
+    {
+        ConsoleWriteln("TPM BASELINE RESEAL: this deletes TPMBASE.DAT and re-seals the baseline to THIS boot's PCRs.");
+        ConsoleWriteln("TPM BASELINE RESEAL: re-run as `tpm baseline reseal confirm` to proceed");
+        return;
+    }
+    if (!RequireLocalPresence("TPM BASELINE RESEAL"))
+        return;
+    const auto r = tpm::TpmReprovisionSealedBaseline();
+    if (!r.has_value())
+    {
+        ShellSetExit(1);
+        ConsoleWrite("TPM BASELINE RESEAL: failed - ");
+        ConsoleWriteln(::duetos::core::ErrorCodeName(r.error()));
+        return;
+    }
+    ConsoleWrite("TPM BASELINE RESEAL: outcome=");
+    ConsoleWriteln(tpm::TpmSealedBaselineOutcomeName(r.value()));
+    if (r.value() != tpm::TpmSealedBaselineOutcome::Provisioned)
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("TPM BASELINE RESEAL: no baseline store exists now; the next boot reports store-missing");
     }
 }
 

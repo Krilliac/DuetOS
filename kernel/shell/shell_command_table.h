@@ -413,7 +413,8 @@ inline constexpr ShellCommandInfo kCommandSet[] = {
     {"unlock", ShellHelpGroup::Accounts, "unlock NAME | --auth-store ADMIN-PASSWORD", "CLEAR FAILED-LOGIN LOCKOUT (ADMIN ONLY)", nullptr},
     {"vpro", ShellHelpGroup::Devices, "vpro", "ALIAS OF MEPSP", nullptr},
     {"exploit-selftest", ShellHelpGroup::Security, "exploit-selftest", "EXPLOIT-REGRESSION + BOUNDARY SUITE (ADMIN)", nullptr},
-    {"update", ShellHelpGroup::Storage, "update status|commit|rollback|selftest", "SIGNED A/B SYSTEM UPDATER", nullptr},
+    {"tpm", ShellHelpGroup::Security, "tpm baseline reseal confirm", "RE-SEAL THE MEASURED-BOOT BASELINE (ADMIN, LOCAL CONSOLE)", nullptr},
+    {"update", ShellHelpGroup::Storage, "update status|apply PATH|commit|rollback|selftest", "SIGNED A/B SYSTEM UPDATER", nullptr},
     {".", ShellHelpGroup::Scripting, ". PATH", "ALIAS OF SOURCE", nullptr},
 };
 // clang-format on

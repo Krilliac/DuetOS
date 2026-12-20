@@ -10,6 +10,7 @@
 #include "fs/installer.h"
 #include "fs/system_reserved.h"
 #include "log/klog.h"
+#include "security/release_keys.h"
 
 namespace duetos::fs::updater
 {
@@ -383,6 +384,12 @@ const char* UpdateStatusName(UpdateStatus s)
         return "RunningSlotUnknown";
     case UpdateStatus::PendingNotRunning:
         return "PendingNotRunning";
+    case UpdateStatus::NoReleaseKey:
+        return "NoReleaseKey";
+    case UpdateStatus::EpochFloorUnavailable:
+        return "EpochFloorUnavailable";
+    case UpdateStatus::EpochFloorRaiseFailed:
+        return "EpochFloorRaiseFailed";
     }
     return "?";
 }
@@ -546,6 +553,64 @@ bool UpdaterResolveEspRecord(const fat32::Volume* esp_vol, boot_slot::State* out
     return !record_lost;
 }
 
+namespace
+{
+
+constinit const EpochFloorStore* g_floor_store = nullptr;
+
+// Durable floor, read BEFORE any ESP access (the slot-record recovery below
+// can write). No store registered (host tests / before SealBootAttach) or
+// Absent (never raised): the ESP record is the only floor (GAP in updater.h).
+// Error fails closed.
+UpdateStatus ReadDurableFloor(u64* out_floor)
+{
+    *out_floor = 0;
+    const EpochFloorStore* store = __atomic_load_n(&g_floor_store, __ATOMIC_ACQUIRE);
+    if (store == nullptr || store->read == nullptr)
+        return UpdateStatus::Ok;
+    u64 v = 0;
+    switch (store->read(store->ctx, &v))
+    {
+    case FloorRead::Ok:
+        *out_floor = v;
+        return UpdateStatus::Ok;
+    case FloorRead::Absent:
+        return UpdateStatus::Ok;
+    case FloorRead::Error:
+        break;
+    }
+    return UpdateStatus::EpochFloorUnavailable;
+}
+
+// Fail closed: a registered store that cannot take the raise refuses the apply
+// (before anything is written to the ESP). No store registered: nothing to raise.
+bool RaiseDurableFloor(u64 verified_epoch)
+{
+    const EpochFloorStore* store = __atomic_load_n(&g_floor_store, __ATOMIC_ACQUIRE);
+    if (store == nullptr || store->raise == nullptr)
+        return true;
+    if (!store->raise(store->ctx, verified_epoch))
+    {
+        KLOG_WARN("fs/updater", "durable epoch floor NOT raised; update refused (nothing staged)");
+        return false;
+    }
+    return true;
+}
+
+UpdateStatus FloorRefusal(UpdateApplyResult* out_res)
+{
+    if (out_res != nullptr)
+        out_res->status = UpdateStatus::EpochFloorUnavailable;
+    return UpdateStatus::EpochFloorUnavailable;
+}
+
+} // namespace
+
+void UpdaterSetEpochFloorStore(const EpochFloorStore* store)
+{
+    __atomic_store_n(&g_floor_store, store, __ATOMIC_RELEASE);
+}
+
 UpdateStatus UpdaterApplyBundle(const fat32::Volume* esp_vol, const u8* bundle, u64 bundle_len,
                                 const u8 trusted_pubkey[crypto::kEd25519PublicKeyBytes], u64 min_epoch,
                                 UpdateApplyResult* out_res)
@@ -558,6 +623,9 @@ UpdateStatus UpdaterApplyBundle(const fat32::Volume* esp_vol, const u8* bundle, 
             out_res->status = UpdateStatus::InvalidArgs;
         return UpdateStatus::InvalidArgs;
     }
+    u64 durable_floor = 0;
+    if (ReadDurableFloor(&durable_floor) != UpdateStatus::Ok)
+        return FloorRefusal(out_res);
     if (fat32::Fat32VolumeIsReadOnly(esp_vol))
     {
         if (out_res != nullptr)
@@ -574,7 +642,9 @@ UpdateStatus UpdaterApplyBundle(const fat32::Volume* esp_vol, const u8* bundle, 
             out_res->status = UpdateStatus::InvalidSlotState;
         return UpdateStatus::InvalidSlotState;
     }
-    const u64 effective_floor = (cur_state.installed_epoch > min_epoch) ? cur_state.installed_epoch : min_epoch;
+    u64 effective_floor = (cur_state.installed_epoch > min_epoch) ? cur_state.installed_epoch : min_epoch;
+    if (durable_floor > effective_floor)
+        effective_floor = durable_floor;
 
     DuetUpdateBundle parsed{};
     const UpdateStatus vst = VerifyBundle(bundle, bundle_len, trusted_pubkey, effective_floor, &parsed);
@@ -585,6 +655,14 @@ UpdateStatus UpdaterApplyBundle(const fat32::Volume* esp_vol, const u8* bundle, 
         return vst;
     }
 
+    // Raise the durable floor after signature verification but BEFORE anything is
+    // persisted: a failed raise must never leave a staged update without a floor.
+    if (!RaiseDurableFloor(parsed.header.target_epoch))
+    {
+        if (out_res != nullptr)
+            out_res->status = UpdateStatus::EpochFloorRaiseFailed;
+        return UpdateStatus::EpochFloorRaiseFailed;
+    }
     const UpdateStatus ast = ApplyVerifiedBundle(esp_vol, cur_state, parsed, out_res);
     if (out_res != nullptr)
         out_res->status = ast;
@@ -603,6 +681,9 @@ UpdateStatus UpdaterApplyBundleWithKeyTable(const fat32::Volume* esp_vol, const 
             out_res->status = UpdateStatus::InvalidArgs;
         return UpdateStatus::InvalidArgs;
     }
+    u64 durable_floor = 0;
+    if (ReadDurableFloor(&durable_floor) != UpdateStatus::Ok)
+        return FloorRefusal(out_res);
     if (fat32::Fat32VolumeIsReadOnly(esp_vol))
     {
         if (out_res != nullptr)
@@ -619,7 +700,9 @@ UpdateStatus UpdaterApplyBundleWithKeyTable(const fat32::Volume* esp_vol, const 
             out_res->status = UpdateStatus::InvalidSlotState;
         return UpdateStatus::InvalidSlotState;
     }
-    const u64 effective_floor = (cur_state.installed_epoch > min_epoch) ? cur_state.installed_epoch : min_epoch;
+    u64 effective_floor = (cur_state.installed_epoch > min_epoch) ? cur_state.installed_epoch : min_epoch;
+    if (durable_floor > effective_floor)
+        effective_floor = durable_floor;
 
     DuetUpdateBundle parsed{};
     const UpdateStatus vst = VerifyBundleWithKeyTable(bundle, bundle_len, keys, key_count, effective_floor, &parsed);
@@ -630,10 +713,98 @@ UpdateStatus UpdaterApplyBundleWithKeyTable(const fat32::Volume* esp_vol, const 
         return vst;
     }
 
+    // Raise the durable floor after signature verification but BEFORE anything is
+    // persisted: a failed raise must never leave a staged update without a floor.
+    if (!RaiseDurableFloor(parsed.header.target_epoch))
+    {
+        if (out_res != nullptr)
+            out_res->status = UpdateStatus::EpochFloorRaiseFailed;
+        return UpdateStatus::EpochFloorRaiseFailed;
+    }
     const UpdateStatus ast = ApplyVerifiedBundle(esp_vol, cur_state, parsed, out_res);
     if (out_res != nullptr)
         out_res->status = ast;
     return ast;
+}
+
+namespace
+{
+
+constexpr u32 kMaxReleaseKeys = security::kMaxReleaseKeysPerDomain;
+
+UpdateStatus RefusePolicy(UpdateApplyResult* out_res, UpdateStatus st)
+{
+    if (out_res != nullptr)
+    {
+        *out_res = UpdateApplyResult{};
+        out_res->status = st;
+    }
+    return st;
+}
+
+// SystemUpdate-domain release keys as a TrustedKey table; returns the count.
+u32 LoadReleaseTrustedKeys(TrustedKey out[kMaxReleaseKeys])
+{
+    security::ReleaseKey rk[kMaxReleaseKeys] = {};
+    const u32 n = security::CopyReleaseKeys(security::TrustDomain::SystemUpdate, rk, kMaxReleaseKeys);
+    for (u32 i = 0; i < n; ++i)
+    {
+        for (u32 j = 0; j < kSignerKeyIdBytes; ++j)
+            out[i].key_id[j] = rk[i].key_id[j];
+        for (u32 j = 0; j < crypto::kEd25519PublicKeyBytes; ++j)
+            out[i].pubkey[j] = rk[i].pubkey[j];
+        out[i].active = true;
+    }
+    return n;
+}
+
+} // namespace
+
+u32 UpdaterReleaseKeyCount()
+{
+    TrustedKey keys[kMaxReleaseKeys] = {};
+    return LoadReleaseTrustedKeys(keys);
+}
+
+UpdateStatus UpdaterApplyBundleWithReleasePolicy(const fat32::Volume* esp_vol, boot_slot::Slot running_slot,
+                                                 const u8* bundle, u64 bundle_len, const TrustedKey* keys,
+                                                 u32 key_count, u64 min_epoch, UpdateApplyResult* out_res)
+{
+    TrustedKey usable[kMaxReleaseKeys] = {};
+    u32 usable_count = 0;
+    for (u32 i = 0; keys != nullptr && i < key_count && usable_count < kMaxReleaseKeys; ++i)
+    {
+        if (!keys[i].active || security::IsPublicTestKey(keys[i].pubkey))
+            continue;
+        usable[usable_count++] = keys[i];
+    }
+    if (usable_count == 0)
+    {
+        KLOG_WARN("fs/updater", "update apply refused: no release update key provisioned in this build");
+        return RefusePolicy(out_res, UpdateStatus::NoReleaseKey); // before any parse or I/O
+    }
+
+    // Boot-slot transitions act only on the slot this kernel booted (B41).
+    if (running_slot != boot_slot::Slot::kA && running_slot != boot_slot::Slot::kB)
+        return RefusePolicy(out_res, UpdateStatus::RunningSlotUnknown);
+    bool record_lost = false;
+    const boot_slot::State rec = ResolveCurrentStateForEsp(esp_vol, &record_lost);
+    if (record_lost)
+        return RefusePolicy(out_res, UpdateStatus::InvalidSlotState);
+    if (rec.pending != boot_slot::Slot::kInvalid)
+        return RefusePolicy(out_res, UpdateStatus::InvalidSlotState);
+    if (rec.active != running_slot)
+        return RefusePolicy(out_res, UpdateStatus::RunningSlotUnknown);
+    return UpdaterApplyBundleWithKeyTable(esp_vol, bundle, bundle_len, usable, usable_count, min_epoch, out_res);
+}
+
+UpdateStatus UpdaterApplyBundleFromReleaseKeys(const fat32::Volume* esp_vol, boot_slot::Slot running_slot,
+                                               const u8* bundle, u64 bundle_len, u64 min_epoch,
+                                               UpdateApplyResult* out_res)
+{
+    TrustedKey keys[kMaxReleaseKeys] = {};
+    const u32 n = LoadReleaseTrustedKeys(keys);
+    return UpdaterApplyBundleWithReleasePolicy(esp_vol, running_slot, bundle, bundle_len, keys, n, min_epoch, out_res);
 }
 
 UpdateStatus UpdaterRollback(const fat32::Volume* esp_vol, boot_slot::State* out_state)

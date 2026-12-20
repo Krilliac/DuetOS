@@ -269,6 +269,34 @@ inline constexpr bool kUbsanRuntime = (DUETOS_UBSAN != 0);
 inline constexpr bool kUbsanRuntime = false;
 #endif
 
+// -----------------------------------------------------------------
+// Lab build.
+//
+// Lab conveniences that bypass operator authority: `autologin=1` on
+// the kernel command line (skips the login gate) and `pkg demo-seed`
+// (self-signed demo packages). Honoured only by kernels configured
+// with DUETOS_LAB_BUILD=ON (top-level CMakeLists.txt: Debug default;
+// smoke / gui-fuzz rigs on release use the x86_64-release-lab preset).
+// Missing define -> false (fail closed, like every knob here). Code
+// that must keep bytes out of a release image uses the preprocessor
+// form `#if defined(DUETOS_LAB_BUILD) && DUETOS_LAB_BUILD`.
+// -----------------------------------------------------------------
+#ifdef DUETOS_LAB_BUILD
+inline constexpr bool kLabBuild = (DUETOS_LAB_BUILD != 0);
+#else
+inline constexpr bool kLabBuild = false;
+#endif
+
+// Update epoch of THIS kernel image (CMake DUETOS_IMAGE_EPOCH, default 1). The release builder must pass
+// the same number it gives make-dupk.py --epoch; nothing cross-checks the two yet (Roadmap residual).
+// The floor-reset repair never seeds the durable floor below it: the ESP slot record can be lowered by
+// an ESP writer, the compiled-in epoch cannot.
+#ifdef DUETOS_IMAGE_EPOCH
+inline constexpr u64 kImageEpoch = static_cast<u64>(DUETOS_IMAGE_EPOCH);
+#else
+inline constexpr u64 kImageEpoch = 0;
+#endif
+
 /// Compile-time short string identifying this build's flavor + most
 /// significant knobs. Useful for the boot banner and the crash-dump
 /// header so a user who reports a bug can paste it back without

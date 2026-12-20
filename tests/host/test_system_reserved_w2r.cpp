@@ -416,6 +416,8 @@ void TestPredicateShape()
         "TPMBASE.DAT",
         "/tpmbase.dat.new",
         "/SEALKEY.DAT",
+        "/UPDFLOOR.DAT",
+        "/updfloor.dat.new",
         "/AUTH.DUE",
         "/auth.duet",
         "/AUTH.DUET.tmp",

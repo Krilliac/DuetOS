@@ -359,6 +359,9 @@ All write-side FAT operations are admin-gated.
 | `readelf <path>` | Parse an ELF64 header + program headers | |
 | `linuxexec <path>` | Load ELF as a Linux-ABI process (admin) | |
 | `peexec <path>` | Load Windows PE/COFF `.exe` from FAT32 as a Win32 process (admin) | |
+| `update apply <esp-path>` | Apply a DUPK bundle read from the ESP: Ed25519-verified against the compiled-in release keys, epoch checked against the durable anti-rollback floor, staged to the inactive slot. Admin. `NoReleaseKey` on a build with no release key | |
+| `update floor-reset confirm [epoch]` | Repair a tampered/rolled-back anti-rollback floor record (UPDFLOOR.DAT). Admin session on the local console, then the admin password is typed again on the hardware keyboard; refused on COM1 / drsh, while a drsh desktop channel is open, and when any prompt key was remote-injected. Never lowers below an older authentic record's floor | |
+| `tpm baseline reseal confirm` | Re-seal the measured-boot baseline to this boot (deletes TPMBASE.DAT, advances the NV epoch counter). Admin session on the local console, then the admin password is typed again on the hardware keyboard; refused on COM1 / drsh, while a drsh desktop channel is open, and when any prompt key was remote-injected | |
 | `live-update [args...]` | Kernel live-update / hot-patch status and staging (admin) | |
 | `checkpoint list\|save\|verify\|remove` | Process checkpoint sessions (admin, every subcommand but `help`) | `list` names every session's pid, path and CRCs and `verify` runs as the session's pid with service-control authority, so neither is open to a non-admin. `save` fails with `Unsupported` until live process capture lands (Roadmap, checkpoint residual): the kernel no longer stores invented registers, VMAs or fds for a pid |
 | `translate` | ABI translation-unit hit table | |

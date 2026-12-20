@@ -744,9 +744,15 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
 
 ### System updater — production signing ops & bare-metal A/B soak (residual)
 
-> **Status (2026-12-19): implemented but unwired** — `UpdaterApplyBundle` has
-> no production caller or trust anchor; the `update` shell command only prints
-> status.
+> **Status (2026-12-19): wired (L19).** `update apply <esp-path>` (admin) is the
+> production caller; trust anchors are compiled in per domain from
+> `-DDUETOS_RELEASE_KEYS_FILE` (a lab build also trusts the published DEV key,
+> which the generator refuses in any non-lab build); the anti-rollback floor is
+> durable (`UPDFLOOR.DAT` + TPM NV counter `0x018D0E04`, fail closed with a TPM). A
+> failed floor raise refuses the apply before anything is staged
+> (`EpochFloorRaiseFailed`); `update floor-reset confirm` seeds from
+> max(compiled-in `DUETOS_IMAGE_EPOCH`, ESP record epoch, operator value) and prints the
+> proposed floor first. The durable floor has not yet run on a physical TPM or swtpm.
 
 - **Landed (Wave 14, `259cfadd`):** signed `DUPK` v1 Ed25519 + SHA-256
   A/B system updater (`kernel/fs/updater.{h,cpp}`), anti-rollback epoch
@@ -755,14 +761,25 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
   (`tests/host/test_updater_wave14.cpp`).
 - **Residual:** offline HSM signing root / key-rotation ops, remote
   package fetch integration, and real-hardware A/B reboot + rollback soak.
-  Also open: `UpdaterApplyBundle` has no production caller or trust key
-  (`update` only prints status); the anti-rollback epoch lives in a plain ESP
-  text file; slot-state replace is delete-then-create and not power-cut safe;
-  `boot_slot` `g_current` is unlocked (backlog: `fs-storage:updater-no-production-caller`,
-  `gap-boot-install-update-power:updater-apply-unwired-no-trust-key`,
-  `gap-boot-install-update-power:anti-rollback-floor-unauthenticated`,
+  Also open: the durable floor has only run against host fakes, never a
+  physical TPM; the TPM owner auth is empty, so another OS can undefine NV
+  `0x018D0E04` and delete `UPDFLOOR.DAT` (the floor then reads Absent and the
+  ESP record is the only guard); with no TPM the floor file is MAC'd but not
+  rollback-protected; the floor is raised at stage, not commit; the `update
+  apply` raise is serialised only by a bounded wait; slot-state replace is
+  delete-then-create and not power-cut safe; `boot_slot` `g_current` is
+  unlocked (backlog:
   `gap-boot-install-update-power:slot-state-replace-not-atomic-no-boot-recovery`,
   `gap-boot-install-update-power:boot-slot-state-unlocked-race`).
+  Also open (L19 fix cycle 3): `DUETOS_IMAGE_EPOCH` defaults to 1 and no release
+  script sets it, and `make-dupk.py --epoch` is not checked against it; the floor
+  is raised before the ESP write, so a transient staging failure leaves that
+  release unappliable until a higher epoch; `GlobalPkgInstallFromSignedIndex`
+  (`kernel/fs/pkg_vfs_store.cpp`) has no production caller (no shell command
+  installs from a signed index; no canonical repo-hosted index exists; release
+  builds refuse the demo seed); injectors other than drsh and virtio-console
+  default to `kKeySourceLocal` (the future RDP listener must tag itself remote);
+  the published latest-debug ISO is still a lab build (autologin=1 and the public DEV key honoured; the OD-22 build must pass `-DDUETOS_LAB_BUILD=OFF`); the physical-presence check is code-verified only, no QEMU run.
 
 ### Accessibility — screen reader + on-screen keyboard
 
@@ -1188,11 +1205,11 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   and real-silicon MSR validation.
 - **Full-disk encryption (residual):** block-layer FDE volume integration
   (kernel CRB/AES-256-GCM policy tier landed in `tpm_crb_fde.{h,cpp}`).
-- **Measured boot (residual):** `tpm.baseline=seal` after deleting
-  `TPMBASE.DAT` re-provisions without owner authorisation (`// GAP:` in
-  `tpm_measure.h`), and nothing has run against a physical TPM/swtpm
-  (backlog: `ledger-roadmap:tpm-baseline-reseal-gap`,
-  `drivers-misc:tpm-baseline-reprovision`).
+- **Measured boot (residual):** nothing has run against a physical TPM/swtpm,
+  and the TPM owner auth is empty, so another OS can undefine NV `0x018D0E02`
+  (the baseline epoch counter). The cmdline `tpm.baseline=seal` no longer
+  re-provisions over an existing counter; the re-seal is `tpm baseline reseal
+  confirm` (admin, local console, password retyped on the hardware keyboard).
 - **Secure Boot chain verification.**
 - **Bluetooth / Touchpad / UVC / Printer / SDHCI / USB4 / Wired NICs / NPU
   (HW bring-up residuals):** freestanding protocol/driver stacks and host

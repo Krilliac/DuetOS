@@ -224,22 +224,36 @@ Operational consequences:
 - **Failure after the counter advanced.** Provisioning advances the
   counter before it writes `TPMBASE.DAT`; if sealing the manifest or the
   FAT32 save fails after that, the counter stays moved and the next
-  ordinary boot reports `STORE-MISSING` until the operator boots once more
-  with `tpm.baseline=seal`.
+  ordinary boot reports `STORE-MISSING`. A cmdline `seal` is refused there
+  (see "Re-provisioning" below); recover with `tpm baseline reseal confirm`.
 - **Upgrading a store sealed before the anchor existed.** Such a store
   (`policy_epoch` 1, counter undefined) is indistinguishable from a store
   whose anchor was removed, so it reports `MISMATCH` (boot integrity
   CHANGED) with the WARN "sealed baseline has no TPM NV anchor" on every
-  boot. Recovery: delete `TPMBASE.DAT` (system-reserved, so from outside
-  DuetOS or by an operator with access to the volume) and boot once with
-  `tpm.baseline=seal`.
+  boot. Recovery: `tpm baseline reseal confirm` (see below).
 
-`// GAP:` this narrows rollback, it does not close it. An attacker who
-can restore an old image together with its `TPMBASE.DAT` can equally
-restore the old image, delete `TPMBASE.DAT` and boot once with
-`tpm.baseline=seal`, which re-provisions the old image; `require` does
-not help, since the same attacker controls the boot config. Closing it
-needs re-provisioning to demand owner authorisation. None of this has
+**Re-provisioning (owner decision 2026-12-19).** `tpm.baseline=seal` on the
+cmdline provisions only a TPM that was never provisioned (counter undefined
+or never written). With the counter proven to exist and `TPMBASE.DAT`
+deleted it is refused before any seal, NV increment or store write:
+outcome `STORE-MISSING`, WARN "tpm.baseline=seal REFUSED", serial sentinel
+`[tpm-baseline] reseal=REFUSED nv-counter=present-or-unverifiable
+owner-authorisation-required`. A counter whose existence cannot be checked
+is refused as `ERROR`. The only way over an existing counter is the shell
+command `tpm baseline reseal confirm`: it needs an admin session (the admin
+password was entered at login) on the LOCAL console (the machine's own
+keyboard, physical presence; a COM1 or drsh line is refused even when it
+carries an admin session, and keys arriving over the virtio-console are
+tagged remote like drsh keys, so a host-side console stream cannot confirm). It deletes `TPMBASE.DAT`, seals this boot's PCRs,
+advances the counter and writes the new store (`TpmReprovisionSealedBaseline`).
+A failed seal leaves no store, so the next boot reports `STORE-MISSING`
+(fail closed). No owner-controlled NV index is needed.
+
+`// GAP:` this narrows rollback, it does not close it. An attacker with
+the local admin password and the console, or an image built before this
+gate, can still re-provision; an owner who undefines the counter AND
+deletes the store reads as never provisioned (`NO-STORE`) unless booted
+with `require`. None of this has
 run against a physical TPM or swtpm yet: in particular, whether a real
 TPM's `NV_ReadPublic` on an undefined index classifies as `NotDefined`
 only changes the logged `nv-epoch=` cause when no store is present

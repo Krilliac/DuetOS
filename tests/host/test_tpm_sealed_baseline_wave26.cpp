@@ -651,6 +651,14 @@ tpm::TpmSealedBaselineOutcome Run(bool provision, tpm::TpmSealedBaselineReport* 
     return tpm::TpmRunSealedBaselineCheck(Ops(), provision, &g_scratch, rep != nullptr ? rep : &local);
 }
 
+// The owner-authorised re-provision (`tpm baseline reseal`): the only way to
+// seal over an existing NV epoch counter.
+tpm::TpmSealedBaselineOutcome RunAuthorised(tpm::TpmSealedBaselineReport* rep = nullptr)
+{
+    tpm::TpmSealedBaselineReport local{};
+    return tpm::TpmRunSealedBaselineCheck(Ops(), true, &g_scratch, rep != nullptr ? rep : &local, false, true);
+}
+
 void ResetPlatform()
 {
     g_fp = FakePlatform{};
@@ -841,9 +849,11 @@ void TestEpochRollback()
     EXPECT_EQ(g_fp.saves, 1u);
 
     // Approved update to image B (new kernel identity in PCR 10): the
-    // operator re-seals; the counter moves past A's epoch.
+    // owner re-seals (admin + local console); the counter moves past A's epoch.
     g_fp.pcrs[10][0] = static_cast<u8>(g_fp.pcrs[10][0] ^ 0x5Au);
-    EXPECT_EQ(Run(true, &rep), tpm::TpmSealedBaselineOutcome::Provisioned);
+    EXPECT_EQ(Run(true, &rep), tpm::TpmSealedBaselineOutcome::StoreMissing); // cmdline seal refused
+    EXPECT_TRUE(rep.reprovision_refused);
+    EXPECT_EQ(RunAuthorised(&rep), tpm::TpmSealedBaselineOutcome::Provisioned);
     EXPECT_TRUE(rep.nv_epoch > epoch_a);
     EXPECT_EQ(Run(false, &rep), tpm::TpmSealedBaselineOutcome::Verified);
     const std::vector<u8> store_b = g_fp.file;
@@ -985,7 +995,10 @@ void TestEpochRollback()
     EXPECT_FALSE(g_fp.file_present);
     g_fp.save_fail = false;
     EXPECT_EQ(Run(false), tpm::TpmSealedBaselineOutcome::StoreMissing);
-    EXPECT_EQ(Run(true, &rep), tpm::TpmSealedBaselineOutcome::Provisioned);
+    // A cmdline `seal` is refused over the moved counter; the owner path recovers.
+    EXPECT_EQ(Run(true, &rep), tpm::TpmSealedBaselineOutcome::StoreMissing);
+    EXPECT_EQ(g_fp.nv_advances, 1u);
+    EXPECT_EQ(RunAuthorised(&rep), tpm::TpmSealedBaselineOutcome::Provisioned);
     EXPECT_EQ(g_fp.nv_advances, 2u);
     EXPECT_EQ(Run(false), tpm::TpmSealedBaselineOutcome::Verified);
 
@@ -1311,10 +1324,112 @@ void TestCrbPcrBankResetMatchesReplay()
     EXPECT_EQ(std::memcmp(replay.values, bank.values, sizeof(replay.values)), 0);
 }
 
+// ---------------------------------------------------------------------------
+// L19 C2/C3: `tpm.baseline=seal` provisions only a never-provisioned TPM; an
+// owner-authorised re-provision (admin password + local console presence,
+// checked by the caller) is the only path over an existing counter.
+// ---------------------------------------------------------------------------
+void TestReprovisionGate()
+{
+    // Counter proven present, store deleted, `seal` requested: refused before
+    // any seal, NV increment or store write.
+    ResetPlatform();
+    g_fp.nv_defined = true;
+    g_fp.nv_counter = 0x103u;
+    {
+        tpm::TpmSealedBaselineReport rep{};
+        EXPECT_EQ(Run(true, &rep), tpm::TpmSealedBaselineOutcome::StoreMissing);
+        EXPECT_TRUE(rep.reprovision_refused);
+        EXPECT_EQ(g_fp.nv_advances, 0u);
+        EXPECT_EQ(g_fp.saves, 0u);
+        EXPECT_EQ(g_fp.nv_counter, 0x103u);
+        EXPECT_FALSE(g_fp.file_present);
+    }
+    // Counter existence unverifiable (NV busy, nothing proven): Error, nothing written.
+    ResetPlatform();
+    g_fp.nv_defined = true;
+    g_fp.nv_read_error = tpm::TpmNvError::NvBusy;
+    {
+        tpm::TpmSealedBaselineReport rep{};
+        EXPECT_EQ(Run(true, &rep), tpm::TpmSealedBaselineOutcome::Error);
+        EXPECT_TRUE(rep.reprovision_refused);
+        EXPECT_EQ(g_fp.nv_advances, 0u);
+        EXPECT_EQ(g_fp.saves, 0u);
+    }
+    // ReadPublic proved the counter though the value read failed: StoreMissing.
+    ResetPlatform();
+    g_fp.nv_defined = true;
+    g_fp.nv_read_error = tpm::TpmNvError::NvBusy;
+    g_fp.nv_anchor_proven = true;
+    {
+        tpm::TpmSealedBaselineReport rep{};
+        EXPECT_EQ(Run(true, &rep), tpm::TpmSealedBaselineOutcome::StoreMissing);
+        EXPECT_TRUE(rep.reprovision_refused);
+        EXPECT_EQ(g_fp.nv_advances, 0u);
+        EXPECT_EQ(g_fp.saves, 0u);
+    }
+    // A never-provisioned TPM still provisions on first `seal`.
+    ResetPlatform();
+    {
+        tpm::TpmSealedBaselineReport rep{};
+        EXPECT_EQ(Run(true, &rep), tpm::TpmSealedBaselineOutcome::Provisioned);
+        EXPECT_FALSE(rep.reprovision_refused);
+        EXPECT_EQ(g_fp.nv_advances, 1u);
+        EXPECT_EQ(g_fp.saves, 1u);
+    }
+    // A defined-but-never-written counter (provisioning died before the
+    // increment) still reads absent: a retry provisions.
+    ResetPlatform();
+    g_fp.nv_defined = false;
+    g_fp.nv_read_error = tpm::TpmNvError::Uninitialized;
+    {
+        tpm::TpmSealedBaselineReport rep{};
+        EXPECT_EQ(Run(true, &rep), tpm::TpmSealedBaselineOutcome::Provisioned);
+        EXPECT_FALSE(rep.reprovision_refused);
+    }
+    // Owner-authorised re-provision over a proven counter: one advance, one save.
+    ResetPlatform();
+    g_fp.nv_defined = true;
+    g_fp.nv_counter = 0x103u;
+    {
+        tpm::TpmSealedBaselineReport rep{};
+        EXPECT_EQ(tpm::TpmRunSealedBaselineCheck(Ops(), true, &g_scratch, &rep, false, /*reprovision_authorised=*/true),
+                  tpm::TpmSealedBaselineOutcome::Provisioned);
+        EXPECT_FALSE(rep.reprovision_refused);
+        EXPECT_EQ(g_fp.nv_advances, 1u);
+        EXPECT_EQ(g_fp.saves, 1u);
+        EXPECT_EQ(g_fp.nv_counter, 0x104u);
+    }
+    // Authorisation never turns a request-less check into a provision.
+    ResetPlatform();
+    g_fp.nv_defined = true;
+    g_fp.nv_counter = 0x103u;
+    {
+        tpm::TpmSealedBaselineReport rep{};
+        EXPECT_EQ(tpm::TpmRunSealedBaselineCheck(Ops(), false, &g_scratch, &rep, false, true),
+                  tpm::TpmSealedBaselineOutcome::StoreMissing);
+        EXPECT_EQ(g_fp.nv_advances, 0u);
+        EXPECT_EQ(g_fp.saves, 0u);
+    }
+    // A present store plus `seal` never re-seals (guards the Absent-branch edit).
+    ResetPlatform();
+    EXPECT_EQ(Run(true), tpm::TpmSealedBaselineOutcome::Provisioned);
+    {
+        const u32 advances = g_fp.nv_advances;
+        const u32 saves = g_fp.saves;
+        tpm::TpmSealedBaselineReport rep{};
+        (void)Run(true, &rep);
+        EXPECT_EQ(g_fp.nv_advances, advances);
+        EXPECT_EQ(g_fp.saves, saves);
+        EXPECT_FALSE(rep.reprovision_refused);
+    }
+}
+
 } // namespace
 
 int main()
 {
+    TestReprovisionGate();
     TestCrbPcrBankResetMatchesReplay();
     TestEventLogParser();
     TestStoreCodec();

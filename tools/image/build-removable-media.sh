@@ -13,10 +13,12 @@ usage()
 usage: tools/image/build-removable-media.sh \
        --kernel <duetos-kernel.elf> --output <regular-file.img> \
        [--size-mib 128] [--boot-mode interactive|smoke|probe] \
-       [--safe-mode] [--no-disk-write] [--extra-cmdline "<tokens>"] \
+       [--safe-mode] [--no-disk-write] [--autologin] [--extra-cmdline "<tokens>"] \
        [--uefi-direct <path/to/BOOTX64.EFI>] [--log-partition-mib 4..64] \
        [--static-ip <a.b.c.d/prefix>] [--static-iface 0..3] \
        [--gateway <a.b.c.d>] [--dns <a.b.c.d>] [--force]
+  --autologin  lab media only: add autologin=1 (needs a DUETOS_LAB_BUILD=ON kernel;
+               a shipped kernel refuses it and keeps the login gate up)
 USAGE
     exit 2
 }
@@ -38,6 +40,7 @@ STATIC_IFACE_SET=0
 GATEWAY=""
 DNS=""
 FORCE=0
+AUTOLOGIN=0
 
 ipv4_to_u32()
 {
@@ -129,6 +132,10 @@ while [[ $# -gt 0 ]]; do
         ;;
     --no-disk-write)
         NO_DISK_WRITE=1
+        shift
+        ;;
+    --autologin)
+        AUTOLOGIN=1
         shift
         ;;
     --extra-cmdline)
@@ -383,7 +390,7 @@ fi
 
 case "${BOOT_MODE}" in
 interactive)
-    PRIMARY_ARGS="boot=desktop autologin=1"
+    PRIMARY_ARGS="boot=desktop"
     ;;
 smoke)
     PRIMARY_ARGS="boot=desktop autologin=1 smoke=bringup"
@@ -406,8 +413,15 @@ if [[ -n "${COMMON_TAIL}" ]]; then
     PRIMARY_ARGS+=" ${COMMON_TAIL}"
 fi
 
-SAFE_ARGS="boot=desktop autologin=1 hw-safe=1 nomodeset iommu=off no-disk-write=1"
+SAFE_ARGS="boot=desktop hw-safe=1 nomodeset iommu=off no-disk-write=1"
 PROBE_ARGS="boot=tty duetos-hw-probe=1 no-disk-write=1"
+if [[ "${AUTOLOGIN}" == 1 ]]; then
+    PRIMARY_ARGS="$(append_token_once "${PRIMARY_ARGS}" "autologin=1")"
+    SAFE_ARGS="$(append_token_once "${SAFE_ARGS}" "autologin=1")"
+fi
+if [[ "${BOOT_MODE}" == "smoke" || "${AUTOLOGIN}" == 1 ]]; then
+    echo "[removable-image] note: autologin=1 is honoured only by kernels configured with DUETOS_LAB_BUILD=ON" >&2
+fi
 if [[ -n "${COMMON_TAIL}" ]]; then
     SAFE_ARGS+=" ${COMMON_TAIL}"
     PROBE_ARGS+=" ${COMMON_TAIL}"

@@ -77,6 +77,26 @@ struct BrokerRequest
 /// A permanently lowered Process ceiling always wins.
 BrokerOutcome BrokerRequestElevation(const BrokerRequest& req);
 
+/// Result of BrokerConfirmLocalAdminPassword.
+enum class LocalAdminResult : u8
+{
+    Confirmed = 0,   ///< The signed-in user's password was typed on the local keyboard.
+    NoSession,       ///< No user is signed in.
+    Cancelled,       ///< Escape / no prompt available.
+    BadPassword,     ///< kBrokerMaxAttempts wrong passwords.
+    RemoteKeystroke, ///< A key of the prompt carried the remote source tag (drsh desktop): refused.
+};
+
+/// Physical-presence password check for owner-authority commands (`tpm baseline
+/// reseal confirm`, `update floor-reset confirm`). Prompts for the CURRENT
+/// session user's password and verifies it with AuthVerify, but refuses with
+/// RemoteKeystroke when any key event of the prompt came from a remote injector
+/// (drivers/input/ps2kbd.h kKeySourceRemote): the admin password must be typed
+/// on the hardware keyboard at command time, not merely at login. Grants no
+/// capability and installs no lease. Same threading rules as
+/// BrokerRequestElevation (works from the kbd-reader thread or deferred).
+LocalAdminResult BrokerConfirmLocalAdminPassword(const char* reason);
+
 /// Diagnostic helper: convert a BrokerOutcome to a short string.
 const char* BrokerOutcomeName(BrokerOutcome o);
 

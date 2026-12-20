@@ -157,11 +157,19 @@ screenshot-theme.sh's own `set default=`, and screenshot.sh's
 `DUETOS_GRUB_ENTRY`. Contract:
 `tools/test/test-grub-default-entry-contract.py`.
 
-Known limit: the kernel honours `autologin=1` in every build flavour, and
-the menu still lists the autologin entries (GRUB has no password, so the
-cmdline is editable anyway). Restricting it to lab builds needs a build
-policy decision: release-flavour CI smoke and `tools/qemu/gui-fuzz.sh` boot
-release kernels with `autologin=1`.
+Only lab kernels honour `autologin=1` (`duetos::core::kLabBuild`, CMake
+option `DUETOS_LAB_BUILD`: ON for Debug presets, OFF for every other build
+including the shipped `x86_64-release`; the `x86_64-release-lab` preset is
+the release-flavour lab tree for smoke / fuzz rigs). A shipped kernel logs
+`autologin=1 refused: kernel built without DUETOS_LAB_BUILD; login gate stays
+up`, prints the `[boot] login gate up` sentinel and shows the gate; the menu
+still lists the autologin entries, but they are inert there. Removable media
+is login-gated by default (`build-removable-media.sh --autologin` opts in for
+lab media). `tools/qemu/run.sh` exits 2 when `DUETOS_AUTOLOGIN=1` is asked of
+a build dir configured with `DUETOS_LAB_BUILD=OFF`. Proofs:
+`tools/test/test-autologin-lab-gate-contract.py` (source shape) and
+`tools/test/autologin-release-gate-smoke.sh` (boots the shipped tree; the
+`autologin-release-gate` CI job).
 
 Switching users (`su <name>`) requires the target account's password
 and replaces the current session. The grace cache (below) is dropped
@@ -656,9 +664,9 @@ A failure fires `kBootSelftestFail`.
   granularity not modelled.
 - **Lockout duration is fixed.** Adaptive (exponential) backoff is a
   Roadmap entry.
-- **`autologin=1` is honoured in every build.** The default GRUB entry
-  requires login, but picking an autologin entry or editing the cmdline
-  skips the gate on release kernels too (see "Skipping the gate" above).
+- **`autologin=1` is a lab-build property.** Release kernels refuse it
+  (see "Skipping the gate" above); the `DUETOS_LAB_BUILD=ON` kernels that
+  honour it must never be shipped.
 
 ## Related Pages
 

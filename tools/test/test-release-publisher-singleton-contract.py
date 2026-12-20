@@ -81,6 +81,7 @@ class ReleasePublisherSingletonContract(unittest.TestCase):
                 "rust-host-tests",
                 "msvc-configure",
                 "pkg-host-tests",
+                "autologin-release-gate",
                 "pre-publish-lifetime-snapshot",
             },
         )

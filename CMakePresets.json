@@ -141,6 +141,15 @@
             "inherits": "x86_64-kasan"
         },
         {
+            "name": "x86_64-release-lab",
+            "displayName": "x86_64 release + lab conveniences (smoke / gui-fuzz rigs only; never shipped)",
+            "inherits": "x86_64-release",
+            "binaryDir": "${sourceDir}/build/x86_64-release-lab",
+            "cacheVariables": {
+                "DUETOS_LAB_BUILD": "ON"
+            }
+        },
+        {
             "name": "x86_64-release-lto",
             "displayName": "x86_64 release with ThinLTO (cross-TU inlining; slower link)",
             "inherits": "x86_64-release",
@@ -237,6 +246,10 @@
         {
             "name": "x86_64-debug-kasan",
             "configurePreset": "x86_64-debug-kasan"
+        },
+        {
+            "name": "x86_64-release-lab",
+            "configurePreset": "x86_64-release-lab"
         },
         {
             "name": "x86_64-release-lto",

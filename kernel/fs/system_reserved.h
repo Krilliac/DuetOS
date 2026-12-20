@@ -52,14 +52,15 @@ namespace duetos::fs
 /// that starts with one of these followed by '.', '~' or ' ' is a temp /
 /// staging copy of it and is reserved too.
 inline constexpr const char* kSystemReservedRootFiles[] = {
-    "GUARD.DAT",   // security/guard.cpp exception allowlist
-    "TPMBASE.DAT", // drivers/tpm baseline store
-    "SEALKEY.DAT", // sealed install root key (sealing lane, slice 4)
-    "AUTH.DUE",    // durable auth store, 8.3 form (sealing lane, slice 4)
-    "AUTH.DUET",   // durable auth store, long form
-    "RBAC.DUE",    // durable RBAC store, 8.3 form (W4-2)
-    "RBAC.DUET",   // durable / legacy RBAC store, long form
-    "SYSVOL.DAT",  // install record that selects the system volume / ESP (fs/system_volume.h)
+    "GUARD.DAT",    // security/guard.cpp exception allowlist
+    "TPMBASE.DAT",  // drivers/tpm baseline store
+    "SEALKEY.DAT",  // sealed install root key (sealing lane, slice 4)
+    "AUTH.DUE",     // durable auth store, 8.3 form (sealing lane, slice 4)
+    "AUTH.DUET",    // durable auth store, long form
+    "RBAC.DUE",     // durable RBAC store, 8.3 form (W4-2)
+    "RBAC.DUET",    // durable / legacy RBAC store, long form
+    "UPDFLOOR.DAT", // durable update anti-rollback floor (security/update_floor.h)
+    "SYSVOL.DAT",   // install record that selects the system volume / ESP (fs/system_volume.h)
 };
 
 /// Top-level directories reserved together with everything below them

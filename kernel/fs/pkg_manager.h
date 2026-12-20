@@ -44,6 +44,7 @@ enum class PkgMgrStatus : u8
     PlanFailed = 13u,
     ConflictInstalled = 14u,
     DowngradeRejected = 15u,
+    LabOnly = 16u, // demo-seed self-signs: honoured only by lab builds (DUETOS_LAB_BUILD)
 };
 
 struct InstalledPkg

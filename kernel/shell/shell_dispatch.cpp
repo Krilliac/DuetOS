@@ -3022,6 +3022,12 @@ void Dispatch(char* line)
         CmdUpdate(argc, argv);
         return;
     }
+    if (StrEq(cmd, "tpm"))
+    {
+        // RequireAdmin + local-console check live inside CmdTpm.
+        CmdTpm(argc, argv);
+        return;
+    }
     if (StrEq(cmd, "translate"))
     {
         CmdTranslate();

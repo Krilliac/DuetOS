@@ -46,6 +46,22 @@ configure_file(
     "${CMAKE_CURRENT_BINARY_DIR}/duetos_build_info.h"
     @ONLY)
 
+# Release trust anchors for `update apply` (fs/updater.cpp) and signed package
+# indexes (fs/pkg_vfs_store.cpp), consumed by security/release_keys.cpp.
+# Owner-provisioned PUBLIC keys only (private seeds come from
+# tools/release/gen-signing-key.sh and never enter the repo); empty = no
+# release key, every signed artefact fails closed. Lab builds
+# (DUETOS_LAB_BUILD=ON) additionally trust the clearly marked DEV key.
+set(DUETOS_RELEASE_KEYS_FILE "" CACHE FILEPATH
+    "Release keys: '<update|package> <16-hex key id> <64-hex Ed25519 pubkey>' per line (empty = none)")
+set(DUETOS_RELEASE_KEYS_OUT "${CMAKE_CURRENT_BINARY_DIR}/release_keys_generated.inc")
+set(DUETOS_DEV_KEYS_FILE "${CMAKE_SOURCE_DIR}/tools/release/dev-release-keys.txt")
+include("${CMAKE_SOURCE_DIR}/cmake/gen-release-keys.cmake")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${DUETOS_DEV_KEYS_FILE}")
+if(DUETOS_RELEASE_KEYS_FILE)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${DUETOS_RELEASE_KEYS_FILE}")
+endif()
+
 # ----------------------------------------------------------------------------
 file(GLOB_RECURSE DUETOS_KERNEL_SHARED_SOURCES
     CONFIGURE_DEPENDS
@@ -2197,6 +2213,14 @@ target_include_directories(duetos-kernel PRIVATE
 )
 add_dependencies(duetos-kernel ${DUETOS_KERNEL_RUST_TARGET})
 add_dependencies(duetos-kernel duetos-service-package-data)
+
+# util/build_config.h kLabBuild (top-level DUETOS_LAB_BUILD option). Kernel
+# image targets only: userland DLLs built from this file stay freestanding and
+# do not rebuild when the knob flips.
+foreach(_duetos_lab_tgt IN ITEMS duetos-kernel-stage1 duetos-kernel)
+    target_compile_definitions(${_duetos_lab_tgt} PRIVATE DUETOS_LAB_BUILD=$<BOOL:${DUETOS_LAB_BUILD}>)
+    target_compile_definitions(${_duetos_lab_tgt} PRIVATE DUETOS_IMAGE_EPOCH=${DUETOS_IMAGE_EPOCH}ULL)
+endforeach()
 
 # Deliberate-panic build flag, consumed by kernel_main and triggered
 # by tools/debug/test-panic.sh. OFF for normal builds — the demo panic

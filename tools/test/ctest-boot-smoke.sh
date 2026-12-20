@@ -93,6 +93,13 @@ fi
 # BUILD_DIR matches the directory the iso lives in.
 export DUETOS_PRESET="$(basename "${BIN_DIR}")"
 
+# The smoke cmdline carries autologin=1, which only lab kernels honour
+# (util/build_config.h kLabBuild). A shipped tree would stall at the login gate.
+if [[ -f "${BIN_DIR}/CMakeCache.txt" ]] &&
+   grep -qE '^DUETOS_LAB_BUILD:BOOL=(OFF|0|FALSE|NO)$' "${BIN_DIR}/CMakeCache.txt"; then
+    skip_or_fail "${BIN_DIR} built without DUETOS_LAB_BUILD; the autologin boot smoke needs a lab kernel"
+fi
+
 # Many of the expected signatures below are emitted at
 # `LogLevel::Info` (e.g. `[I] drivers/gpu : discovered GPUs`).
 # Release builds run with `DUETOS_KLOG_DEFAULT=Warn` so those

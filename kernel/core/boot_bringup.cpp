@@ -5424,12 +5424,21 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // — useful for headless screenshot captures + CI boot smoke
     // tests where the runner can't drive a keyboard. The default
     // remains "login required."
-    // GAP: honoured in every build flavour, release kernels included; only the
-    // ISO's default GRUB entry is login-gated — revisit when lab-only autologin
-    // gets a build flag (release CI smoke and gui-fuzz boot release kernels with it).
-    const bool autologin = CmdlineMatches(cmdline, "autologin", "1");
+    //
+    // Honoured ONLY by lab kernels (util/build_config.h kLabBuild: Debug
+    // by default, or the x86_64-release-lab preset). A shipped kernel keeps
+    // the gate up: picking an "(autologin)" GRUB entry or editing the boot
+    // line must never yield an unauthenticated desktop.
+    const bool autologin_requested = CmdlineMatches(cmdline, "autologin", "1");
+    const bool autologin = autologin_requested && ::duetos::core::kLabBuild;
+    if (autologin_requested && !autologin)
+    {
+        KLOG_WARN("core/boot", "autologin=1 refused: kernel built without DUETOS_LAB_BUILD; login gate stays up");
+    }
     if (!autologin)
     {
+        // Structural sentinel for tools/test/autologin-release-gate-smoke.sh.
+        SerialWrite("[boot] login gate up\n");
         const auto mode = want_tty ? duetos::core::LoginMode::Tty : duetos::core::LoginMode::Gui;
         if (mode == duetos::core::LoginMode::Gui)
         {

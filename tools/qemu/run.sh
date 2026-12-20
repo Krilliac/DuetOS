@@ -56,6 +56,19 @@ if [[ $# -gt 0 && "${1}" == *.iso ]]; then
     ISO_IMAGE="$1"
     shift
 fi
+# autologin=1 is honoured only by kernels configured with DUETOS_LAB_BUILD=ON
+# (Debug presets, x86_64-release-lab). A non-lab kernel keeps the login gate
+# up, so a headless autologin run would just time out: refuse it here.
+# DUETOS_ALLOW_NONLAB_AUTOLOGIN=1 is used only by
+# tools/test/autologin-release-gate-smoke.sh, which proves that refusal.
+if [[ "${DUETOS_AUTOLOGIN:-0}" == "1" && "${DUETOS_ALLOW_NONLAB_AUTOLOGIN:-0}" != "1" &&
+      -f "${BUILD_DIR}/CMakeCache.txt" ]] &&
+   grep -qE '^DUETOS_LAB_BUILD:BOOL=(OFF|0|FALSE|NO)$' "${BUILD_DIR}/CMakeCache.txt"; then
+    echo "error: DUETOS_AUTOLOGIN=1 needs a lab build, but ${BUILD_DIR} has DUETOS_LAB_BUILD=OFF;" >&2
+    echo "       that kernel refuses autologin=1 and stops at the login gate." >&2
+    echo "       Use: cmake --preset x86_64-release-lab (DUETOS_BUILD_DIR=build/x86_64-release-lab)" >&2
+    exit 2
+fi
 # Boot firmware: UEFI (OVMF) by default, SeaBIOS when
 # DUETOS_LEGACY=1. UEFI is the primary target for commodity
 # PC hardware post-2010; SeaBIOS stays available for
