@@ -615,6 +615,7 @@ void CmdRdp(const char* args)
         OutStr("  live_sessions : ");
         OutU64(static_cast<u64>(snap.live_sessions));
         OutLn("");
+        OutLn("  transport     : none (no TCP listener; shell-driven session only)");
         OutStr("  access        : ");
         OutLn(pkg::RdpServerStatusName(snap.live_access_status));
         OutStr("  counters      : pdus=");

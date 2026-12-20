@@ -17883,3 +17883,14 @@ Rejected:
 Rejected:
 - Deleting `quic.cpp`: the wire-or-delete rule favours deletion, but the code is KAT-validated and has a roadmap consumer, so a visible GAP marker is cheaper than rewriting it later.
 - A plaintext or loopback-only RDP test listener: it would add an unauthenticated remote-desktop path that production images could not tell apart from the real one.
+
+### WireGuard transport hardening choices (2026-12-20, L13a-net-services-owner)
+
+- Rekey on time only from the session initiator (`PeerShouldInitiateRekey`), the responder after a REKEY_TIMEOUT grace; both ends initiating at once wipes each other's pending handshake.
+- The UDP binding tracks `InterfaceGeneration` instead of the interface id, so destroying and re-creating an interface can never keep serving an old port with new keys; the module unbinds only a port it bound itself.
+- The egress hook claims every packet whose destination a peer owns even when the queue is full (counted, dropped): leaking tunnel-destined traffic in clear is worse than loss.
+- `IsTunnelExemptIpv4` no longer exempts by DHCP port numbers; it keys on address only.
+- The RDP listener from OWNER-DECISIONS #12 stays unimplemented in this lane: the only transport available is plaintext TCP (no server-side TLS/CredSSP), and an unauthenticated remote-desktop listener, even off by default, is a security regression the earlier entry rejected. It needs server `tls_socket` plus certificate provisioning first.
+
+Rejected:
+- Running encapsulation inline in the stack egress hook: it would take the UDP/ARP path under the caller's TCP/UDP locks.

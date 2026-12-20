@@ -1306,7 +1306,8 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   execution and ARM64 boot bring-up (freestanding VT-x/AMD-V/EPT/NPT/VMM
   and AArch64 GICv3/MMU/Timer/PL011/PSCI landed).
 - **Package manager & RDP (residual):** (backlog: `net-core:rdp-server-no-listener`,
-  `userland-apps:duet-pkg-scaffold`) live network RDP transport and
+  `userland-apps:duet-pkg-scaffold`) live network RDP transport (needs server-side
+  TLS/CredSSP + certificate provisioning first; any listener ships off by default) and
   external package repo fetch (`duet-pkg`, authenticated RDP server,
   multi-user session switch, AT-SPI/IME/locale stack landed).
 

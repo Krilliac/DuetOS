@@ -541,10 +541,24 @@ throughput display.
 oversize) and drains them on the `wg-worker` task into `wireguard::InputDatagram`; the worker also
 runs `ServiceTimers` once a second. TX resolves the next hop with `NetResolveIpv4Destination` and
 sends with `NetUdpSend` from the worker or the `WgUdpSendInner` caller, never the RX task. Off by
-default: no port is bound until Start succeeds. Decrypted inner packets go to
-`WgUdpSetInnerHandler`; with none set they are counted and dropped.
-STUB: routing tunnel traffic through the IP stack (stack.cpp hooks), the shell `wg` command and the
-two-node QEMU smoke are not wired yet (lane L13a C3/C7/C9).
+default: no port is bound until Start succeeds, and the binding is released (never an unrelated
+service's) on Stop or when the interface is destroyed (the worker compares
+`wireguard::InterfaceGeneration`). Cookie DoS defence: the worker drives `SetUnderLoad` from ring
+occupancy with hysteresis (on at 12 queued or any full-ring drop, off at 4). The worker handles at
+most 8 datagrams per pass and still runs timers and egress every pass.
+
+Stack integration: `NetStackSetIpv4EgressHook` is called by the UDP, ICMP echo, ICMP echo-reply and
+TCP builders with the finished IPv4 packet. The WireGuard hook claims packets whose destination a
+peer owns (AllowedIPs), except our own encapsulation and link-local/broadcast traffic
+(`IsTunnelExemptIpv4`), queues them and returns; the worker clamps SYN MSS, then `SendInner`.
+Inbound decrypted packets reach `NetStackInjectIpv4`, which wraps them in a synthetic Ethernet frame
+for the normal IPv4 RX path.
+
+GAP: there is no tunnel netif, so the inner source address is the NIC's address; the remote peer's
+AllowedIPs must include it. Inner packets over 1420 bytes (a full 1500-byte segment) are dropped and
+counted (`egress_failed`); only SYN MSS clamping avoids them for TCP. IPv6 inner traffic is not
+routed. DHCP and ARP never enter the hook. Operator surface: `wg status | new PORT | peer ... |
+up IF | down | del IF` (see [WireGuard](WireGuard.md)).
 
 ## Related Pages
 
