@@ -120,6 +120,21 @@ bool RsaPssSha384Verify(const RsaPublicKey& k, const u8* sig, u32 sig_len, const
 /// saltLength = 64 (RFC 8017 §8.1.2 / §9.1.2). `mhash_len` must be 64.
 bool RsaPssSha512Verify(const RsaPublicKey& k, const u8* sig, u32 sig_len, const u8* mhash, u32 mhash_len);
 
+/// Run the boot KAT with the toy RSAVP1 round-trip expected to yield
+/// `toy_expect` (the real value is 65). A wrong value forces the 0x5A06
+/// failure so a host test can prove the verdict probe fires; RsaSelfTest()
+/// is RsaSelfTestWith(65).
+void RsaSelfTestWith(u32 toy_expect);
+
 void RsaSelfTest();
+
+/// True once any RSA boot KAT step has failed. Latched (fail closed): while
+/// set, RsaPkcs1V15Verify / RsaVerifyPkcs1v15Sha512 / RsaPss*Verify return
+/// false for every input.
+bool RsaSelfTestFailed();
+
+/// Test-only: clear the latch so a forced-failure host test does not leak
+/// into later tests. Never call from kernel code.
+void RsaSelfTestResetForTest();
 
 } // namespace duetos::crypto

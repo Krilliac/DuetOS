@@ -5962,6 +5962,7 @@ target_include_directories(test_priv_origin_policy_dp22 BEFORE PRIVATE "${CMAKE_
 target_sources(
     test_priv_origin_policy_dp22
     PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/priv_origin_policy.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/privileged/origin_predicate.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/loader/firmware_package.cpp"
@@ -6010,6 +6011,7 @@ target_link_libraries(test_timekeeper_hpet_watchdog_w2h2 PRIVATE Threads::Thread
 # and proves the committed dev key never authorises a release policy.
 target_compile_definitions(test_priv_origin_policy_dp22 PRIVATE DUETOS_BUILD_FLAVOR=1 DUETOS_FW_REQUIRE_SIGNATURE=0)
 set(_dp22b_policy_sources
+    "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/priv_origin_policy.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/privileged/origin_predicate.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/loader/firmware_package.cpp"
@@ -6072,6 +6074,7 @@ target_include_directories(test_rsa4096_bigint_dp22b BEFORE PRIVATE "${CMAKE_SOU
 target_sources(
     test_rsa4096_bigint_dp22b
     PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
@@ -7277,10 +7280,12 @@ add_executable(test_fw_blob_provenance_required_w3s8 test_fw_blob_provenance_w3s
 add_test(NAME fw_blob_provenance_required_w3s8 COMMAND test_fw_blob_provenance_required_w3s8)
 host_kernel_function(fw_blob_provenance_w3s8 loader/firmware_loader.cpp "bool BlobSizeAccepted" w3s8_blob_size_accepted)
 host_kernel_function(fw_blob_provenance_w3s8 loader/firmware_loader.cpp "::duetos::core::Result<FwBlob> PrepareFirmwareBlob" w3s8_prepare_firmware_blob)
+# LG-crypto-kat-ct: the real "[fw-loader] hit" provenance suffix text (signature verified / UNSIGNED / raw).
+host_kernel_function(fw_blob_provenance_w3s8 loader/firmware_loader.cpp "const char* HitProvenanceText" w3s8_hit_provenance_text)
 foreach(_w3s8_t test_fw_blob_provenance_w3s8 test_fw_blob_provenance_required_w3s8)
     target_link_libraries(${_w3s8_t} PRIVATE host_test_helper)
     target_include_directories(${_w3s8_t} BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim" "${CMAKE_CURRENT_BINARY_DIR}")
-    target_sources(${_w3s8_t} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/firmware_package.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp")
+    target_sources(${_w3s8_t} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/loader/firmware_package.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp")
 endforeach()
 target_compile_definitions(test_fw_blob_provenance_w3s8 PRIVATE DUETOS_BUILD_FLAVOR=1 DUETOS_FW_REQUIRE_SIGNATURE=0)
 target_compile_definitions(test_fw_blob_provenance_required_w3s8 PRIVATE DUETOS_BUILD_FLAVOR=1 DUETOS_FW_REQUIRE_SIGNATURE=1)
@@ -8335,4 +8340,21 @@ target_sources(test_ttf_fallback_l06 PRIVATE
 )
 target_compile_definitions(test_ttf_fallback_l06 PRIVATE
     DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+
+# LG-crypto-kat-ct: HKDF info / PBKDF2 salt have no length cap (BS56), PRF + KDF-SHA256 known-answer vectors (BS57), AES-GCM / RSA / HKDF boot KAT failures fire the kBootSelftestFail verdict probe (US6), RSA PS 7-vs-8 boundary over a real digest (US16). Real hkdf/pbkdf2/prf/aes_gcm/rsa TUs.
+add_host_test(crypto_kat_ct_lg)
+target_compile_definitions(test_crypto_kat_ct_lg PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_crypto_kat_ct_lg PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/prf.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
 )

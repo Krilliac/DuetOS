@@ -5,6 +5,7 @@
 #include "crypto/sha384.h"
 #include "crypto/sha512.h"
 #include "crypto/wipe.h"
+#include "debug/probes.h"
 
 namespace duetos::crypto
 {
@@ -102,9 +103,34 @@ bool Pkcs1V15UnwrapAndMatch(const u8* em, u32 em_len, const u8* prefix, u32 pref
     return ConstTimeBarrierU8(diff) == 0;
 }
 
+namespace
+{
+
+// Fail-closed latch: set when the RSA boot KAT fails. While set, every
+// signature verify entry point refuses (returns false) so a broken RSA
+// primitive can never vouch for an update bundle, package index or FWSG blob.
+bool g_rsa_selftest_failed = false;
+
+bool RsaPrimitiveTrusted()
+{
+    if (!g_rsa_selftest_failed)
+        return true;
+    static bool logged = false;
+    if (!logged)
+    {
+        logged = true;
+        arch::SerialWrite("[rsa] REFUSING all signature verification: boot self-test failed\n");
+    }
+    return false;
+}
+
+} // namespace
+
 bool RsaPkcs1V15Verify(const RsaPublicKey& k, const u8* sig, u32 sig_len, const u8* prefix, u32 prefix_len,
                        const u8* hash, u32 hash_len)
 {
+    if (!RsaPrimitiveTrusted())
+        return false;
     if (sig == nullptr || prefix == nullptr || hash == nullptr)
         return false;
     if (!IsValidRsaPublicKey(k) || sig_len != k.n_bytes)
@@ -314,6 +340,8 @@ bool EmsaPssVerify(PssHash algo, const u8* mhash, const u8* em, u32 em_len, u32 
 
 bool RsaPssVerifyImpl(PssHash algo, const RsaPublicKey& k, const u8* sig, u32 sig_len, const u8* mhash, u32 mhash_len)
 {
+    if (!RsaPrimitiveTrusted())
+        return false;
     const u32 hlen = PssHashLen(algo);
     if (sig == nullptr || mhash == nullptr || hlen == 0 || mhash_len != hlen)
         return false;
@@ -402,7 +430,36 @@ void BuildValidEm(u8 em[kEmLen], const u8 zero_digest[32])
 
 } // namespace
 
+namespace
+{
+
+// Failure line + the kBootSelftestFail verdict probe (same contract as the
+// blake2s / chacha20-poly1305 self-tests).
+void RsaSelfTestFail(const char* line, u32 code)
+{
+    arch::SerialWrite(line);
+    g_rsa_selftest_failed = true;
+    KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, code);
+}
+
+} // namespace
+
+bool RsaSelfTestFailed()
+{
+    return g_rsa_selftest_failed;
+}
+
+void RsaSelfTestResetForTest()
+{
+    g_rsa_selftest_failed = false;
+}
+
 void RsaSelfTest()
+{
+    RsaSelfTestWith(65);
+}
+
+void RsaSelfTestWith(u32 toy_expect)
 {
     using arch::SerialWrite;
 
@@ -413,7 +470,7 @@ void RsaSelfTest()
     // Step 1: well-formed EM verifies.
     if (!Pkcs1V15UnwrapAndMatch(em, kEmLen, kPkcs1Sha256DigestPrefix, kPkcs1Sha256DigestPrefixLen, zero_digest, 32))
     {
-        SerialWrite("[rsa] FAIL unwrap-valid\n");
+        RsaSelfTestFail("[rsa] FAIL unwrap-valid\n", 0x5A01u);
         return;
     }
 
@@ -421,7 +478,7 @@ void RsaSelfTest()
     em[kEmLen - 1] ^= 0x80;
     if (Pkcs1V15UnwrapAndMatch(em, kEmLen, kPkcs1Sha256DigestPrefix, kPkcs1Sha256DigestPrefixLen, zero_digest, 32))
     {
-        SerialWrite("[rsa] FAIL unwrap-tampered-digest-still-passed\n");
+        RsaSelfTestFail("[rsa] FAIL unwrap-tampered-digest-still-passed\n", 0x5A02u);
         return;
     }
     em[kEmLen - 1] ^= 0x80; // restore
@@ -430,27 +487,44 @@ void RsaSelfTest()
     em[0] = 0x01;
     if (Pkcs1V15UnwrapAndMatch(em, kEmLen, kPkcs1Sha256DigestPrefix, kPkcs1Sha256DigestPrefixLen, zero_digest, 32))
     {
-        SerialWrite("[rsa] FAIL unwrap-bad-prefix-still-passed\n");
+        RsaSelfTestFail("[rsa] FAIL unwrap-bad-prefix-still-passed\n", 0x5A03u);
         return;
     }
     em[0] = 0x00; // restore
 
-    // Step 4: short PS (only 4 0xFFs) -> rejected per RFC 8017.
-    u8 short_em[64];
-    short_em[0] = 0x00;
-    short_em[1] = 0x01;
-    for (u32 i = 0; i < 4; ++i)
-        short_em[2 + i] = 0xFF;
-    short_em[6] = 0x00;
-    // Stuff a tiny "T" of one prefix byte + one hash byte so
-    // overall layout is parseable but PS is too short.
-    short_em[7] = 0x30;
-    short_em[8] = 0x11;
-    const u8 fake_prefix[] = {0x30, 0x11};
-    if (Pkcs1V15UnwrapAndMatch(short_em, 9, fake_prefix, sizeof(fake_prefix), nullptr, 0))
+    // Step 4: PS length boundary (RFC 8017 section 9.2 note 3: PS >= 8 octets).
+    // Built from the real SHA-256 DigestInfo prefix + digest, so the ONLY
+    // thing that differs between the two encodings is the PS length - a
+    // rejection of the 7-byte form can only come from the PS check, and the
+    // 8-byte positive control proves the same layout is otherwise accepted.
     {
-        SerialWrite("[rsa] FAIL unwrap-short-ps-still-passed\n");
-        return;
+        constexpr u32 kTLen = kPkcs1Sha256DigestPrefixLen + 32;
+        u8 ps_em[3 + 8 + kTLen];
+        for (u32 ps = 7; ps <= 8; ++ps)
+        {
+            const u32 len = 3u + ps + kTLen;
+            ps_em[0] = 0x00;
+            ps_em[1] = 0x01;
+            for (u32 i = 0; i < ps; ++i)
+                ps_em[2 + i] = 0xFF;
+            ps_em[2 + ps] = 0x00;
+            for (u32 i = 0; i < kPkcs1Sha256DigestPrefixLen; ++i)
+                ps_em[3 + ps + i] = kPkcs1Sha256DigestPrefix[i];
+            for (u32 i = 0; i < 32; ++i)
+                ps_em[3 + ps + kPkcs1Sha256DigestPrefixLen + i] = zero_digest[i];
+            const bool ok = Pkcs1V15UnwrapAndMatch(ps_em, len, kPkcs1Sha256DigestPrefix, kPkcs1Sha256DigestPrefixLen,
+                                                   zero_digest, 32);
+            if (ps == 7 && ok)
+            {
+                RsaSelfTestFail("[rsa] FAIL unwrap-short-ps-still-passed\n", 0x5A04u);
+                return;
+            }
+            if (ps == 8 && !ok)
+            {
+                RsaSelfTestFail("[rsa] FAIL unwrap-min-ps-rejected\n", 0x5A05u);
+                return;
+            }
+        }
     }
 
     // Step 5: RSAVP1 sanity — modular exponentiation
@@ -473,9 +547,9 @@ void RsaSelfTest()
     c.used = 1;
     BigInt m{};
     BigIntModExp(&m, c, e_small, n_small);
-    if (m.used != 1 || m.limbs[0] != 65)
+    if (m.used != 1 || m.limbs[0] != toy_expect)
     {
-        SerialWrite("[rsa] FAIL toy-rsavp1\n");
+        RsaSelfTestFail("[rsa] FAIL toy-rsavp1\n", 0x5A06u);
         return;
     }
 

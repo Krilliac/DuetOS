@@ -104,20 +104,39 @@ the spec's test appendix:
 | AES Key Wrap | RFC 3394 §4 |
 | SHA-1 / SHA-256 | FIPS 180-4 |
 | HMAC-SHA-1 / -SHA-256 | RFC 2202 / RFC 4231 |
-| PBKDF2-HMAC-SHA256 | RFC 7914 §11 |
+| PBKDF2-HMAC-SHA256 | RFC 7914 §11; 253/300-byte salt vectors in `tests/host/test_crypto_kat_ct_lg.cpp` |
+| PRF (HMAC-SHA1) / KDF-SHA256 | fixed 384-bit multi-block vectors (independent Python reference), checked in `PrfSelfTest` |
 | SHA-384 | FIPS 180-4 |
 | SHA-512 | FIPS 180-4 (`[sha512-selftest] PASS`, `tests/host/test_sha512_x509.cpp`) |
 | Ed25519 | RFC 8032 §7.1 + malleability/small-order reject (`[ed25519-selftest] PASS`, `tests/host/test_ed25519_x509.cpp`) |
-| HKDF | RFC 5869 §A |
+| HKDF | RFC 5869 §A.1 + a 300-byte-info vector (no info length cap) |
 | AES-GCM | NIST SP 800-38D test vectors |
 | RSA / X.509 | self-signed test cert + `bigint_rsa4096_vector.h` modexp vector |
 | BLAKE2b | RFC 7693 §A.1 |
 | ChaCha20-Poly1305 | RFC 8439 §2.6.2 / §2.8.2 |
 | Argon2id | RFC 9106 §6 |
 
-All KATs run from the boot self-test orchestrator. A KAT failure fires
-`kBootSelftestFail` with the primitive's tag and panics — there is no
-recovery path for "AES-256 isn't AES-256."
+All KATs run from the boot self-test orchestrator. Most KAT failures fire
+`kBootSelftestFail` with the primitive's tag and panic — there is no
+recovery path for "AES-256 isn't AES-256." The AES-GCM, RSA and HKDF
+self-tests are the exception: they print `[<name>] FAIL <step>`, fire the probe
+with a per-step code (0x6Cxx, 0x5Axx, 0x4Bxx) and return without panicking, so
+the boot verdict counts them instead of relying on a scraped FAIL line. Host
+tests force each failure through `AesGcmSelfTestWith`, `HkdfSelfTestWith` and
+`RsaSelfTestWith` and assert the probe fires once with the step code.
+
+A failed RSA KAT is fail closed: it latches, and every RSA verify entry point
+(`RsaPkcs1V15Verify`, `RsaVerifyPkcs1v15Sha512`, `RsaPss*Verify`) returns false
+until reboot, so update bundles, the package index and FWSG firmware cannot be
+vouched for by a broken primitive (`tests/host/test_fw_blob_provenance_w3s8.cpp`
+forces the failure and sees a good signed package refused). GAP: a failed HKDF
+KAT is not latched yet, because `HkdfSha256Extract` callers ignore its result
+(Roadmap "Crypto KDF result checks").
+
+HKDF-Expand info and PBKDF2 salt have no length limit: both stream their parts
+through `crypto/hmac_parts.h` (header-only HMAC over a gather list) rather than
+copying into a bounded scratch array. `Pbkdf2HmacSha1/256` and
+`HkdfSha256Extract` return `bool` (false = invalid arguments, output untouched).
 
 ## Threading and Locking
 

@@ -331,7 +331,7 @@ $(BIN)/fuzz_asn1: fuzz_asn1.cpp $(CRYPTO)/asn1.cpp | $(BIN)
 # pulls sha256/sha384/sha512 (PKCS#1 v1.5 SHA-512 + RSA-PSS SHA-256/384/512).
 $(BIN)/fuzz_x509: fuzz_x509.cpp $(CRYPTO)/x509.cpp $(CRYPTO)/asn1.cpp \
 		$(CRYPTO)/bigint.cpp $(CRYPTO)/rsa.cpp $(CRYPTO)/sha256.cpp \
-		$(CRYPTO)/sha384.cpp $(CRYPTO)/sha512.cpp | $(BIN)
+		$(CRYPTO)/sha384.cpp $(CRYPTO)/sha512.cpp host_shim/probe_fire_stub.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 # --- firmware-package envelope -----------------------------------
@@ -344,7 +344,8 @@ $(BIN)/fuzz_x509: fuzz_x509.cpp $(CRYPTO)/x509.cpp $(CRYPTO)/asn1.cpp \
 # host_shim/util/result.h supplies Result.
 $(BIN)/fuzz_fw_pkg: fuzz_fw_pkg.cpp $(LOADER)/firmware_package.cpp \
 		$(CRYPTO)/sha256.cpp $(CRYPTO)/sha384.cpp $(CRYPTO)/sha512.cpp \
-		$(CRYPTO)/rsa.cpp $(CRYPTO)/bigint.cpp $(CRYPTO)/asn1.cpp | $(BIN)
+		$(CRYPTO)/rsa.cpp $(CRYPTO)/bigint.cpp $(CRYPTO)/asn1.cpp \
+		host_shim/probe_fire_stub.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 # --- PE export-directory walker ----------------------------------
@@ -699,7 +700,7 @@ $(BIN)/fuzz_http: fuzz_http.cpp $(NET)/http.cpp $(NET)/http_pool.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 $(BIN)/fuzz_quic: fuzz_quic.cpp $(NET)/quic.cpp $(CRYPTO_SRCS) \
-		$(CRYPTO)/sha1.cpp $(CRYPTO)/sha384.cpp | $(BIN)
+		$(CRYPTO)/sha1.cpp $(CRYPTO)/sha384.cpp host_shim/probe_fire_stub.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 $(BIN)/fuzz_smb2: fuzz_smb2.cpp $(NET)/smb2.cpp $(NET)/smb2_auth.cpp \

@@ -24,6 +24,10 @@
 #include <string>
 
 std::string g_crypto_serial;
+// kBootSelftestFail fires seen by the ProbeFire shim below, and the `value`
+// argument of the latest one (the self-test's sub-check code).
+unsigned g_crypto_probe_fail_fires = 0;
+unsigned long long g_crypto_probe_last_value = 0;
 
 namespace duetos::arch
 {
@@ -59,7 +63,14 @@ namespace duetos::core
 
 namespace duetos::debug
 {
-// A self-test failure fires this probe before returning; tests detect
-// failure via the captured "FAIL" line, so the shim is a no-op.
-void ProbeFire(ProbeId, duetos::u64, duetos::u64) {}
+// A self-test failure fires this probe before returning. Tests detect failure
+// via the captured "FAIL" line AND the kBootSelftestFail counter below.
+void ProbeFire(ProbeId id, duetos::u64, duetos::u64 value)
+{
+    if (id == ProbeId::kBootSelftestFail)
+    {
+        ++g_crypto_probe_fail_fires;
+        g_crypto_probe_last_value = value;
+    }
+}
 } // namespace duetos::debug

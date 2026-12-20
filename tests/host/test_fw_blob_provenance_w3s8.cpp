@@ -22,6 +22,7 @@
 
 #include "host_test_helper.h"
 
+#include "crypto/rsa.h"
 #include "crypto/sha256.h"
 #include "fs/ramfs.h"
 #include "loader/firmware_loader.h"
@@ -57,12 +58,18 @@ void WarnPackageRefused(const FwLoadRequest&, const FwPackageParsed&)
 }
 #include "w3s8_blob_size_accepted.inc"
 #include "w3s8_prepare_firmware_blob.inc"
+#include "w3s8_hit_provenance_text.inc"
 } // namespace
 
 // Entry point the test body calls; the extracted functions stay internal.
 Result<FwBlob> W3s8Prepare(const FwLoadRequest& req, const fs::RamfsNode* n)
 {
     return PrepareFirmwareBlob(req, n);
+}
+
+const char* W3s8HitText(const FwBlob& blob)
+{
+    return HitProvenanceText(blob);
 }
 
 u32 W3s8RefusalWarns()
@@ -196,6 +203,41 @@ void TestMutableNodeRefused()
         EXPECT_EQ(static_cast<u32>(r.error()), static_cast<u32>(core::ErrorCode::PermissionDenied));
 }
 
+// The serial "[fw-loader] hit" suffix is the only boot-log evidence of whether a
+// blob was signature-verified. Pin the exact text for each provenance state,
+// and tie it to what the real PrepareFirmwareBlob returns for real fixtures.
+void TestHitProvenanceText()
+{
+    // Asymmetric states (packaged-unsigned vs raw) would swap under a
+    // positional (packaged, verified) mix-up, so each is pinned via the blob.
+    core::FwBlob b{};
+    b.packaged = true;
+    b.verified = true;
+    EXPECT_TRUE(std::strcmp(core::W3s8HitText(b), " (duetfw package, signature verified)") == 0);
+    b.verified = false;
+    EXPECT_TRUE(std::strcmp(core::W3s8HitText(b), " (duetfw package, UNSIGNED: DUETOS_FW_REQUIRE_SIGNATURE=0)") == 0);
+    b.packaged = false;
+    EXPECT_TRUE(std::strcmp(core::W3s8HitText(b), " (raw, trusted by image)") == 0);
+
+    const fs::RamfsNode signed_node = FileNode(core::testvec::kFwTestPackage, core::testvec::kFwTestPackageBytes);
+    const auto signed_blob = core::W3s8Prepare(Request(), &signed_node);
+    EXPECT_TRUE(signed_blob.has_value());
+    if (signed_blob.has_value())
+        EXPECT_TRUE(std::strstr(core::W3s8HitText(signed_blob.value()),
+                                "signature verified") != nullptr);
+
+    if (!core::FwPackageSignatureRequired())
+    {
+        const std::vector<u8> pkg = UnsignedPackage();
+        const fs::RamfsNode node = FileNode(pkg.data(), static_cast<u32>(pkg.size()));
+        const auto blob = core::W3s8Prepare(Request(), &node);
+        EXPECT_TRUE(blob.has_value());
+        if (blob.has_value())
+            EXPECT_TRUE(std::strstr(core::W3s8HitText(blob.value()), "UNSIGNED") !=
+                        nullptr);
+    }
+}
+
 } // namespace
 
 #if DUETOS_FW_REQUIRE_SIGNATURE
@@ -204,6 +246,25 @@ void TestMutableNodeRefused()
 #define TEST_NAME_W3S8 "fw_blob_provenance_w3s8"
 #endif
 
+// Fail closed: a failed RSA boot KAT latches and every later signed load is
+// refused, even a known-good dev-signed package. Reset seam keeps it local.
+static void TestRsaSelfTestFailureRefusesSignedLoad()
+{
+    const fs::RamfsNode node = FileNode(core::testvec::kFwTestPackage, core::testvec::kFwTestPackageBytes);
+    EXPECT_TRUE(core::W3s8Prepare(Request(), &node).has_value()); // control: good before
+    duetos::crypto::RsaSelfTestWith(66);                                 // real toy RSAVP1 result is 65
+    EXPECT_TRUE(duetos::crypto::RsaSelfTestFailed());
+    const u32 warnsBefore = core::W3s8RefusalWarns();
+    const auto r = core::W3s8Prepare(Request(), &node);
+    EXPECT_FALSE(r.has_value());
+    EXPECT_EQ(core::W3s8RefusalWarns(), warnsBefore + 1u);
+    if (!r.has_value())
+        EXPECT_EQ(static_cast<u32>(r.error()), static_cast<u32>(core::ErrorCode::PermissionDenied));
+    duetos::crypto::RsaSelfTestResetForTest();
+    EXPECT_FALSE(duetos::crypto::RsaSelfTestFailed());
+    EXPECT_TRUE(core::W3s8Prepare(Request(), &node).has_value()); // recovered after reset
+}
+
 int main()
 {
     TestUnsignedPackage();
@@ -211,5 +272,7 @@ int main()
     TestTamperedSignatureRefused();
     TestRawBlobUnverified();
     TestMutableNodeRefused();
+    TestHitProvenanceText();
+    TestRsaSelfTestFailureRefusesSignedLoad();
     return ::duetos_host_test::finish_main(TEST_NAME_W3S8);
 }

@@ -193,7 +193,8 @@ hand the device. The loader exists to enforce three things:
   `DUETOS_FW_REQUIRE_SIGNATURE=0` build lets load comes back with
   `verified = false` and the hit line reads `(duetfw package, UNSIGNED:
   DUETOS_FW_REQUIRE_SIGNATURE=0)`; a signed one reads `(duetfw package,
-  signature verified)`. The SHA-256 digest alone proves only that the
+  signature verified)` (text from `HitProvenanceText`, pinned by
+  `test_fw_blob_provenance_w3s8`). The SHA-256 digest alone proves only that the
   envelope is self-consistent, so it never sets the flag
   (`tests/host/test_fw_blob_provenance_w3s8.cpp`). A raw (non-package)
   blob is **trusted by the image**: the loader refuses any runtime-created
