@@ -1704,10 +1704,24 @@ target_sources(
 add_dependencies(test_tls_revocation duetos_tls13_host_rust)
 target_link_libraries(test_tls_revocation PRIVATE "${DUETOS_TLS13_HOST_STATICLIB}")
 set_property(TARGET test_tls_revocation APPEND PROPERTY LINK_DEPENDS "${DUETOS_TLS13_HOST_STATICLIB}")
-# The OCSP mutation sweeps run ~1200 full ECDSA P-256 verifies; unoptimised
-# ASan bigint arithmetic takes >10 minutes for that, so optimise this
-# target's TUs (sanitizers stay on).
+# The OCSP/CRL mutation sweeps run ~5000 full ECDSA P-256 verifies (software
+# bigint, ~85 ms each under ASan even at -O2); unoptimised ASan takes far
+# longer, so optimise this target's TUs (sanitizers stay on).
 target_compile_options(test_tls_revocation PRIVATE -Wno-comment -O2)
+# add_host_test(tls_revocation) above runs the core (non-sweep) cases. The
+# mutation sweeps are separate ctest entries (one process each) so they run in
+# parallel and no single entry nears the CI job budget. COST starts them first.
+# No PASS_REGULAR_EXPRESSION: it would make ctest ignore the exit code.
+set(_tlsrev_shards
+    sweep_good_trunc sweep_good_flip_signed sweep_good_flip_certs sweep_good_random
+    sweep_revoked_trunc sweep_revoked_flip_signed sweep_revoked_flip_certs sweep_revoked_random
+    crl_trunc crl_flip)
+set(_tlsrev_tests)
+foreach(_s IN LISTS _tlsrev_shards)
+    add_test(NAME tls_revocation_${_s} COMMAND test_tls_revocation ${_s})
+    list(APPEND _tlsrev_tests tls_revocation_${_s})
+endforeach()
+set_tests_properties(tls_revocation ${_tlsrev_tests} PROPERTIES TIMEOUT 300 COST 100)
 endif()
 
 add_host_test(gui_broker_protocol)
