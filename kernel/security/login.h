@@ -1,5 +1,6 @@
 #pragma once
 
+#include "security/auth.h"
 #include "util/types.h"
 
 /*
@@ -73,6 +74,15 @@ bool LoginDesktopFollowSession();
 /// calculator, notify, clipboard). Emits `[login-scrub-selftest] PASS|FAIL`;
 /// FAIL fires kBootSelftestFail. Non-destructive; any task context.
 void LoginDesktopScrubSelfTest();
+
+/// Boot self-test: a Remote desktop event is a Remote line. Logs the admin
+/// self-test account in at the console (Local), binds the task to Remote and
+/// checks DesktopInputChannel(), AuthLocalConsoleIsAdmin() and
+/// LoginDesktopLogout() refuse; then unbinds and checks they act as Local
+/// again. Skips without a usable self-test credential or with a session
+/// already open. Emits `[login-channel-selftest] PASS|FAIL|SKIP`; FAIL fires
+/// kBootSelftestFail. Boot task context, inside the self-test window.
+void LoginDesktopChannelSelfTest();
 
 /// Which UI flavour is currently active. Meaningless when
 /// !LoginIsActive().
@@ -163,6 +173,38 @@ bool LoginIsLocked();
 /// locked and its status line says why. Caller MUST hold the compositor
 /// lock — this paints.
 void LoginSwitchUser();
+
+/// The line the desktop input being dispatched arrived on: Local (the
+/// machine's own keyboard and mouse) unless the dispatching task is bound to
+/// another line (DesktopInputLine, below). One lookup in the per-task channel
+/// ledger; any task context.
+AuthChannel DesktopInputChannel();
+
+/// RAII line for one desktop input event. The kbd and mouse reader tasks
+/// construct it with `remote` set when the event's source is Remote (injected
+/// by the drsh desktop channel); it binds the task to the Remote line in the
+/// per-task channel ledger and unbinds in the destructor. A Local event binds
+/// nothing. `ok()` is false when a Remote bind failed (ledger full): the
+/// caller must drop the event (fail closed), never dispatch it as Local.
+/// Take it BEFORE the compositor lock: Bind takes g_sched_lock and the auth
+/// lock. Non-copyable; thread affinity: the constructing task.
+class DesktopInputLine
+{
+  public:
+    explicit DesktopInputLine(bool remote);
+    ~DesktopInputLine();
+    DesktopInputLine(const DesktopInputLine&) = delete;
+    DesktopInputLine& operator=(const DesktopInputLine&) = delete;
+    bool ok() const
+    {
+        return ok_;
+    }
+
+  private:
+    u64 task_id_;
+    bool bound_;
+    bool ok_;
+};
 
 /// What a desktop logout did (LoginDesktopLogout).
 enum class DesktopLogoutResult : u8

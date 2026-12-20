@@ -1536,7 +1536,16 @@ AuthSessionSnapshot AuthCurrentSessionUser(char* out_user, u32 out_cap)
 
 bool AuthLocalConsoleIsAdmin()
 {
+#if defined(DUETOS_HOST_TEST)
     return AuthSnapshotAdminOnLine(AuthCurrentSession(), AuthChannel::Local);
+#else
+    // The line this desktop event arrived on: the kbd / mouse reader binds
+    // its task to the Remote line while it dispatches an event the drsh
+    // desktop channel injected (login.h DesktopInputLine), so a drsh client
+    // is not the local admin. Every other task is Local, as before.
+    return AuthSnapshotAdminOnLine(AuthCurrentSession(),
+                                   AuthTaskChannelOr(duetos::sched::CurrentTaskId(), AuthChannel::Local));
+#endif
 }
 
 #if !defined(DUETOS_HOST_TEST)

@@ -1540,6 +1540,12 @@ void KbdReaderTask(void*)
     for (;;)
     {
         const KeyEvent ev = Ps2KeyboardReadEvent();
+        // An event the drsh desktop channel injected is dispatched on the
+        // Remote line (bound before any lock is taken); if that bind fails
+        // the event is dropped, never run as Local.
+        duetos::core::DesktopInputLine input_line(ev.source == duetos::drivers::input::InputSource::Remote);
+        if (!input_line.ok())
+            continue;
         // Per-event diagnostic (DEBUG-gated): each line is one event
         // returned by the keyboard layer. A single physical keypress
         // that emits several "key press" lines points at hardware/
@@ -4077,6 +4083,11 @@ void MouseReaderTask(void*)
     for (;;)
     {
         const auto p = AcquireCoalescedPacket(pending);
+        // Same rule as the keyboard reader: a drsh-injected packet is a
+        // Remote line for its whole dispatch; a failed bind drops it.
+        duetos::core::DesktopInputLine input_line(p.source == duetos::drivers::input::InputSource::Remote);
+        if (!input_line.ok())
+            continue;
 
         // In TTY mode the cursor is hidden and windows aren't
         // painted — ignore UI-side mouse handling entirely.

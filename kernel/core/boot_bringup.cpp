@@ -4959,6 +4959,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::security::RbacSnapshotSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::GraceCacheSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::BrokerSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::core::LoginDesktopChannelSelfTest());
     // Per-pid prompt cooldown (Win32 token path). Needs the self-test
     // credential window, so it must stay above AuthEndBootSelfTestWindow.
     DUETOS_BOOT_SELFTEST(duetos::security::BrokerRateLimitSelfTest());

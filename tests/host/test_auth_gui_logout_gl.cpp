@@ -168,6 +168,7 @@ AuthSessionSnapshot AuthCurrentSession()
     }
     return snapshot;
 }
+#include "gl_login_desktop_input_channel.inc"
 #include "gl_login_reopen_gate_in.inc"
 #include "gl_login_gate_mode_for_display.inc"
 #include "gl_login_reopen_gate.inc"

@@ -240,8 +240,10 @@ constexpr bool AuthSnapshotAdminOnLine(const AuthSessionSnapshot& snapshot, Auth
 
 /// Admin gate for desktop actions (GUI apps, menus, the Control Center,
 /// desktop icons): the input came from the machine's own keyboard and mouse,
-/// so it is a Local line. A COM1 or drsh admin session does not give whoever
-/// sits at the local desktop admin rights. One snapshot, same contract as
+/// so it is a Local line, unless the dispatching task is bound to another line
+/// (input the drsh desktop channel injected: DesktopInputLine). A COM1 or drsh
+/// admin session does not give whoever sits at the local desktop admin rights,
+/// and a drsh desktop client does not act as the local admin. One snapshot, same contract as
 /// AuthCurrentSession.
 bool AuthLocalConsoleIsAdmin();
 

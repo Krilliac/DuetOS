@@ -77,6 +77,10 @@ bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 
     for (;;)
     {
         const auto ev = duetos::drivers::input::Ps2KeyboardReadEvent();
+        // The prompt belongs to the local console: a key the drsh desktop
+        // channel injected must not type into (or cancel) it.
+        if (ev.source != duetos::drivers::input::InputSource::Local)
+            continue;
         if (ev.is_release)
             continue;
         if (ev.code == duetos::drivers::input::kKeyEsc)
@@ -161,6 +165,10 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
     for (;;)
     {
         const auto ev = duetos::drivers::input::Ps2KeyboardReadEvent();
+        // The prompt belongs to the local console: a key the drsh desktop
+        // channel injected must not type into (or cancel) it.
+        if (ev.source != duetos::drivers::input::InputSource::Local)
+            continue;
         if (ev.is_release)
             continue;
         if (ev.code == duetos::drivers::input::kKeyEsc)

@@ -28,17 +28,6 @@
 #include <string>
 #include <vector>
 
-namespace duetos::drivers::input
-{
-struct MousePacket
-{
-    u8 buttons;
-    i8 dx;
-    i8 dy;
-};
-void MouseInjectPacket(const MousePacket& p);
-} // namespace duetos::drivers::input
-
 namespace duetos::net::drsh::internal
 {
 bool NegotiateDesktopResizeAck(const u8* payload, u32 plen, u32 source_width, u32 source_height, u32* cur_width,

@@ -216,7 +216,7 @@ SubmitOutcome SubmitCredentialsOrChange()
             return SubmitOutcome::NewPasswordWeak;
         }
         const bool ok = AuthChangePassword(g_login.username, g_login.old_password, g_login.password) &&
-                        AuthLogin(g_login.username, g_login.password);
+                        AuthLoginOn(g_login.username, g_login.password, DesktopInputChannel());
         EndChangeStage();
         if (ok)
         {
@@ -239,7 +239,11 @@ SubmitOutcome SubmitCredentialsOrChange()
         g_login.changing = true;
         return SubmitOutcome::NeedNewPassword;
     }
-    return AuthLogin(g_login.username, g_login.password) ? SubmitOutcome::Opened : SubmitOutcome::Failed;
+    // The session opens on the line the submitting input arrived on: a gate
+    // login typed over the drsh desktop channel is a Remote session, which
+    // no Local-only desktop authority honours.
+    return AuthLoginOn(g_login.username, g_login.password, DesktopInputChannel()) ? SubmitOutcome::Opened
+                                                                                   : SubmitOutcome::Failed;
 }
 
 // The session is open: drop the one-time password from the console grid
@@ -1124,6 +1128,83 @@ void LoginDesktopScrubSelfTest()
     KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0x5C0B0000u | fail);
 }
 
+void LoginDesktopChannelSelfTest()
+{
+    // Same credential window as BrokerSelfTest: the admin self-test password
+    // exists only while the boot self-test window is open.
+    if (AuthCurrentSession().active)
+    {
+        duetos::arch::SerialWrite("[login-channel-selftest] SKIP (a session is already open)\n");
+        return;
+    }
+    char pw[32] = {};
+    const bool usable = AuthSelfTestAdminPassword(pw, sizeof(pw)) && !AuthPasswordChangeRequired("admin");
+    const bool logged_in = usable && AuthLogin("admin", pw);
+    for (u32 i = 0; i < sizeof(pw); ++i)
+    {
+        static_cast<volatile char*>(pw)[i] = '\0';
+    }
+    if (!logged_in)
+    {
+        duetos::arch::SerialWrite("[login-channel-selftest] SKIP (no usable admin self-test credential)\n");
+        return;
+    }
+    u32 fail = 0;
+    const u64 task = duetos::sched::CurrentTaskId();
+    const u64 generation = AuthCurrentSession().generation;
+    // Local input: the console's own admin.
+    if (DesktopInputChannel() != AuthChannel::Local)
+        fail |= 1u;
+    if (!AuthLocalConsoleIsAdmin())
+        fail |= 2u;
+    // Remote input (a drsh desktop client's event): not the console's admin,
+    // and it cannot end the Local session.
+    if (!AuthTaskChannelBind(task, AuthChannel::Remote))
+    {
+        fail |= 4u;
+    }
+    else
+    {
+        if (DesktopInputChannel() != AuthChannel::Remote)
+            fail |= 8u;
+        if (AuthLocalConsoleIsAdmin())
+            fail |= 16u;
+        if (LoginDesktopLogout(LoginMode::Gui) != DesktopLogoutResult::NotLocal)
+            fail |= 32u;
+        const AuthSessionSnapshot after = AuthCurrentSession();
+        if (!after.active || after.generation != generation)
+            fail |= 64u;
+        AuthTaskChannelUnbind(task);
+    }
+    // Unbound again: Local.
+    if (DesktopInputChannel() != AuthChannel::Local || !AuthLocalConsoleIsAdmin())
+        fail |= 128u;
+    // The RAII line binds only for Remote events and releases on scope exit.
+    {
+        DesktopInputLine local_line(false);
+        if (!local_line.ok() || DesktopInputChannel() != AuthChannel::Local)
+            fail |= 256u;
+    }
+    {
+        DesktopInputLine remote_line(true);
+        if (!remote_line.ok() || DesktopInputChannel() != AuthChannel::Remote)
+            fail |= 512u;
+    }
+    if (DesktopInputChannel() != AuthChannel::Local)
+        fail |= 1024u;
+    // The self-test opened this session inside the boot window; end it the
+    // plain way, nobody else can have opened one.
+    AuthLogout();
+    if (fail == 0)
+    {
+        duetos::arch::SerialWrite("[login-channel-selftest] PASS (remote desktop input is a Remote line)\n");
+        return;
+    }
+    KLOG_WARN("login", "desktop channel self-test FAILED: remote desktop input acts as Local");
+    duetos::arch::SerialWrite("[login-channel-selftest] FAIL\n");
+    KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0x5C0C0000u | fail);
+}
+
 void LoginStart(LoginMode mode)
 {
     // The login gate is the first point where a person can type a
@@ -1155,6 +1236,30 @@ void LoginStart(LoginMode mode)
 bool LoginIsActive()
 {
     return LoginActiveLoad();
+}
+
+AuthChannel DesktopInputChannel()
+{
+    return AuthTaskChannelOr(duetos::sched::CurrentTaskId(), AuthChannel::Local);
+}
+
+DesktopInputLine::DesktopInputLine(bool remote) : task_id_(0), bound_(false), ok_(true)
+{
+    if (!remote)
+    {
+        return;
+    }
+    task_id_ = duetos::sched::CurrentTaskId();
+    bound_ = AuthTaskChannelBind(task_id_, AuthChannel::Remote);
+    ok_ = bound_;
+}
+
+DesktopInputLine::~DesktopInputLine()
+{
+    if (bound_)
+    {
+        AuthTaskChannelUnbind(task_id_);
+    }
 }
 
 bool LoginDesktopFollowSession()
@@ -1409,9 +1514,10 @@ DesktopLogoutResult LoginDesktopLogout(LoginMode gate_mode)
     // (AuthSnapshotOwnedByLine, the shell `logout` rule). Refusals are an
     // expected outcome the caller shows to the user, so they log at DEBUG
     // only.
-    // GAP: input events carry no source, and the drsh desktop channel injects
-    // keys and mouse packets into the same queues, so a connected drsh desktop
-    // client counts as Local here — revisit when input events carry their source.
+    // Input the drsh desktop channel injected arrives on the Remote line
+    // (DesktopInputLine around its dispatch) and owns no session here, not
+    // even a Remote one a drsh shell opened: a desktop logout only ends the
+    // local console's own session.
     const AuthSessionSnapshot session = AuthCurrentSession();
     if (!session.active)
     {
@@ -1420,9 +1526,10 @@ DesktopLogoutResult LoginDesktopLogout(LoginMode gate_mode)
         ReopenGateIn(gate_mode);
         return DesktopLogoutResult::NoSession;
     }
-    if (!AuthSnapshotOwnedByLine(session, AuthChannel::Local))
+    if (DesktopInputChannel() != AuthChannel::Local || !AuthSnapshotOwnedByLine(session, AuthChannel::Local))
     {
-        KLOG_DEBUG_V("login", "desktop logout refused: session not opened at the local console", session.generation);
+        KLOG_DEBUG_V("login", "desktop logout refused: remote input or session not opened at the local console",
+                     session.generation);
         return DesktopLogoutResult::NotLocal;
     }
     // End it only if it is still the session checked above: a login on

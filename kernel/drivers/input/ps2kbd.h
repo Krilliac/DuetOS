@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/input/input_source.h"
 #include "util/result.h"
 #include "util/types.h"
 
@@ -157,8 +158,11 @@ struct KeyEvent
     u16 code;        // KeyCode value or printable-ASCII byte
     u8 modifiers;    // bitmask of KeyModifier
     bool is_release; // false = press (or auto-repeat), true = release
-    u8 _pad;
+    // Provenance: Local (0) for PS/2, USB-HID, BT-HID and virtio; only the
+    // drsh desktop channel sets Remote. Zero-initialised = Local.
+    InputSource source;
 };
+static_assert(sizeof(KeyEvent) == 6, "KeyEvent layout changed");
 
 /// Block the calling task until the next keyboard edge (press or
 /// release) resolves to a KeyEvent. Modifier-only transitions update

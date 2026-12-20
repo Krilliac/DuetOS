@@ -6733,8 +6733,11 @@ if(NOT _gl_login_pos EQUAL -1)
     host_kernel_function(auth_gui_logout_gl security/login.cpp "void LoginReopenGate" gl_login_reopen_gate)
     host_kernel_function(auth_gui_logout_gl security/login.cpp "void LoginSwitchUser" gl_login_switch_user)
     host_kernel_function(auth_gui_logout_gl security/login.cpp "void LoginLock" gl_login_lock)
+    # The line a desktop event arrived on (LoginDesktopLogout refuses a Remote one); optional so a tree without it
+    # still configures (the lifted LoginDesktopLogout then has no such call).
+    host_kernel_function_optional(auth_gui_logout_gl security/login.cpp "AuthChannel DesktopInputChannel" gl_login_desktop_input_channel)
 else()
-    foreach(_gl_inc gl_login_clear_field gl_login_copy_name gl_login_reopen_gate gl_login_switch_user gl_login_lock)
+    foreach(_gl_inc gl_login_clear_field gl_login_copy_name gl_login_reopen_gate gl_login_switch_user gl_login_lock gl_login_desktop_input_channel)
         file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${_gl_inc}.inc" CONTENT "\n")
     endforeach()
 endif()
@@ -8105,3 +8108,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/screen_reader.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/a11y_compositor.cpp"
 )
+
+# L07-user-isolation: input provenance. drsh desktop key events and mouse packets are Remote (HandleInputKey /
+# HandleInputMouse build them through these helpers); value-initialised events from every other producer are Local.
+add_host_test(drsh_input_source)
