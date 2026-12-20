@@ -1800,28 +1800,6 @@ static void FreeContiguousFramesUnaccounted(PhysAddr base, u64 count)
     }
 }
 
-// RED-PROOF (temporary, reverted): park one armed task right after its
-// allocation, as late as possible before AllocateContiguousFrames
-// returns. With the fix the charge is inside the locked section, so this
-// is the first point after the unlock (and its sti) a tick can preempt.
-constinit sched::Task* g_red_gap_task = nullptr;
-constinit bool g_red_gap_parked = false;
-constinit bool g_red_gap_release = false;
-static void RedGapPark()
-{
-    sched::Task* const self = sched::CurrentTask();
-    if (self == nullptr || __atomic_load_n(&g_red_gap_task, __ATOMIC_ACQUIRE) != self)
-    {
-        return;
-    }
-    __atomic_store_n(&g_red_gap_task, static_cast<sched::Task*>(nullptr), __ATOMIC_RELAXED);
-    __atomic_store_n(&g_red_gap_parked, true, __ATOMIC_RELEASE);
-    while (!__atomic_load_n(&g_red_gap_release, __ATOMIC_ACQUIRE))
-    {
-        sched::SchedSleepTicks(1);
-    }
-}
-
 // ---- Public Allocate*/Free* entry points ------------------------------
 // Thin wrappers over the *Unaccounted bodies above. The bodies call each
 // other (AllocateFrame -> AllocateFrameNode, AllocateContiguousFrames(1)
@@ -1878,23 +1856,13 @@ void FreeFrame(PhysAddr frame)
     }
 }
 
-static core::Result<PhysAddr> AllocateContiguousFramesRedLocked(u64 count)
+core::Result<PhysAddr> AllocateContiguousFrames(u64 count)
 {
     sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
     auto r = AllocateContiguousFramesUnaccounted(count);
     if (r)
     {
         AccountFrames(count, /*allocated=*/true);
-    }
-    return r;
-}
-
-core::Result<PhysAddr> AllocateContiguousFrames(u64 count)
-{
-    auto r = AllocateContiguousFramesRedLocked(count);
-    if (r)
-    {
-        RedGapPark(); // RED-PROOF: after the unlock, before the return
     }
     return r;
 }
