@@ -179,6 +179,54 @@ void FrameAllocatorSetFailAfter(u64 n_remaining);
 /// disabled. Used by the self-tests to assert the injection actually fired.
 u64 FrameAllocatorGetFailAfter();
 
+/// Frame counts gathered by one task-scoped accounting window. "Task" is
+/// the task that armed the window, in task context (no hardware-IRQ or
+/// NMI frame live). "Foreign" is everything else: other tasks on any
+/// CPU, and any IRQ/NMI handler, including one that interrupted the
+/// arming task. Counts are in 4 KiB frames, taken at the public
+/// Allocate*/Free* API, so per-CPU pool traffic and pool drains do not
+/// show up. A freed frame the allocator keeps out of circulation (a
+/// hardware-poisoned frame) still counts as freed by its caller.
+///
+/// free_frames_begin / free_frames_end are FreeFramesCount() sampled by
+/// Begin and End after draining every per-CPU pool, in the same
+/// g_frame_lock critical section as the counters, and every Allocate*/
+/// Free* call charges its frames in the critical section that moves the
+/// free count. So the counts and the two samples are consistent: an
+/// allocation that lowered free_frames_end is always in task_allocated
+/// or foreign_allocated, on any CPU count.
+struct FrameTaskAccounting
+{
+    u64 task_allocated;
+    u64 task_freed;
+    u64 foreign_allocated;
+    u64 foreign_freed;
+    u64 free_frames_begin;
+    u64 free_frames_end;
+};
+
+/// Test-only. Open a task-scoped accounting window for the calling task.
+/// Returns false (and arms nothing) when there is no current task or a
+/// window is already open; at most one window exists at a time.
+///
+/// Why: FreeFramesCount() is global, so a leak check that diffs it is
+/// only sound when nothing else allocates in between. With the
+/// scheduler running, any task (or IRQ) can allocate inside the
+/// window, even on one CPU, so self-tests use these counts instead.
+/// Mirrors the task scoping of FrameAllocatorSetFailAfter.
+///
+/// Begin drains the per-CPU pools and records free_frames_begin.
+///
+/// Cost while no window is open: one load and a not-taken branch per
+/// successful Allocate*/Free* call, inside the g_frame_lock critical
+/// section the call already holds.
+bool FrameAllocatorTaskAccountingBegin();
+
+/// Close the window opened by FrameAllocatorTaskAccountingBegin and
+/// return its counts, after draining the per-CPU pools and recording
+/// free_frames_end. Must be called by the task that opened it.
+FrameTaskAccounting FrameAllocatorTaskAccountingEnd();
+
 /// Boot-time self-test for FrameAllocatorSetFailAfter / GetFailAfter.
 /// Allocates N frames, injects OOM after one more, asserts the next
 /// AllocateFrame returns kNullFrame, then verifies normal allocation
