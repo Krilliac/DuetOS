@@ -209,9 +209,12 @@ SmokeProfile SmokeProfileInit(const char* cmdline)
                 if (TokenMatches(stall_val, stall_end, core::PhaseName(static_cast<core::Phase>(i))))
                 {
                     diag::BootObserveSetStallPhase(static_cast<core::Phase>(i));
-                    arch::SerialWrite("[smoke] boot-stall armed for phase=");
-                    arch::SerialWrite(core::PhaseName(static_cast<core::Phase>(i)));
-                    arch::SerialWrite("\n");
+                    {
+                        arch::SerialLineGuard line;
+                        arch::SerialWrite("[smoke] boot-stall armed for phase=");
+                        arch::SerialWrite(core::PhaseName(static_cast<core::Phase>(i)));
+                        arch::SerialWrite("\n");
+                    }
                     break;
                 }
             }

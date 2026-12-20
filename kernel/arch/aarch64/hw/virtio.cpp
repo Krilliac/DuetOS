@@ -7,6 +7,7 @@
 #include "arch/aarch64/hw/percpu.h"
 #include "arch/aarch64/hw/sched.h"
 #include "arch/aarch64/hw/timer.h"
+#include "arch/arch_serial.h"
 #include "mm/frame_allocator.h"
 #include "util/crc32.h"
 
@@ -187,16 +188,19 @@ void RouteIrq(const Transport& t, const char* what, u32 target)
 {
     const bool set = GicSetSpiTarget(t.intid, target);
     const u32 back = GicSpiTarget(t.intid);
-    ConsoleWrite(set && back == target ? "[gic] SPI " : "[gic] SPI routing FAILED: SPI ");
-    ConsoleWriteDec(t.intid);
-    ConsoleWrite(" (");
-    ConsoleWrite(what);
-    ConsoleWrite(") routed to CPU ");
-    ConsoleWriteDec(target);
-    ConsoleWrite(GicActiveVersion() == GicVersion::kV3 ? " via GICD_IROUTER" : " via GICD_ITARGETSR");
-    ConsoleWrite(", readback CPU ");
-    ConsoleWriteDec(back);
-    ConsoleWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(set && back == target ? "[gic] SPI " : "[gic] SPI routing FAILED: SPI ");
+        ConsoleWriteDec(t.intid);
+        ConsoleWrite(" (");
+        ConsoleWrite(what);
+        ConsoleWrite(") routed to CPU ");
+        ConsoleWriteDec(target);
+        ConsoleWrite(GicActiveVersion() == GicVersion::kV3 ? " via GICD_IROUTER" : " via GICD_ITARGETSR");
+        ConsoleWrite(", readback CPU ");
+        ConsoleWriteDec(back);
+        ConsoleWrite("\n");
+    }
 }
 
 // Reset, ACKNOWLEDGE, DRIVER, negotiate `want_lo` (bits 0..31) plus
@@ -553,25 +557,28 @@ bool ProbeBlk(const Transport& t)
     const u8 st = BlkRequest(kBlkTypeIn, 0, 1, sector);
     const u64 irqs1 = __atomic_load_n(&g_blk.irqs, __ATOMIC_RELAXED);
     const bool ok0 = st == kBlkStatusOk && Sector0Ok(sector);
-    ConsoleWrite(ok0 ? "[virtio-blk] sector 0 read OK: \"" : "[virtio-blk] sector 0 read FAILED: \"");
-    for (u32 i = 0; i + 1 < sizeof(kSector0Magic); ++i)
     {
-        const char c = static_cast<char>(sector[i]);
-        ConsolePutc((c >= 0x20 && c < 0x7F) ? c : '.');
+        arch::SerialLineGuard line;
+        ConsoleWrite(ok0 ? "[virtio-blk] sector 0 read OK: \"" : "[virtio-blk] sector 0 read FAILED: \"");
+        for (u32 i = 0; i + 1 < sizeof(kSector0Magic); ++i)
+        {
+            const char c = static_cast<char>(sector[i]);
+            ConsolePutc((c >= 0x20 && c < 0x7F) ? c : '.');
+        }
+        ConsoleWrite("\" sig=");
+        ConsoleWriteHex(static_cast<u64>(sector[510]) << 8 | sector[511]);
+        ConsoleWrite(" crc32=");
+        ConsoleWriteHex(util::Crc32(sector, kSectorBytes));
+        ConsoleWrite(" status=");
+        ConsoleWriteDec(st);
+        ConsoleWrite(" capacity=");
+        ConsoleWriteDec(capacity);
+        ConsoleWrite(" sectors, completion IRQs=");
+        ConsoleWriteDec(irqs1);
+        ConsoleWrite(" (taken on CPU mask ");
+        ConsoleWriteHex(__atomic_load_n(&g_blk.irq_cpu_mask, __ATOMIC_RELAXED));
+        ConsoleWrite(")\n");
     }
-    ConsoleWrite("\" sig=");
-    ConsoleWriteHex(static_cast<u64>(sector[510]) << 8 | sector[511]);
-    ConsoleWrite(" crc32=");
-    ConsoleWriteHex(util::Crc32(sector, kSectorBytes));
-    ConsoleWrite(" status=");
-    ConsoleWriteDec(st);
-    ConsoleWrite(" capacity=");
-    ConsoleWriteDec(capacity);
-    ConsoleWrite(" sectors, completion IRQs=");
-    ConsoleWriteDec(irqs1);
-    ConsoleWrite(" (taken on CPU mask ");
-    ConsoleWriteHex(__atomic_load_n(&g_blk.irq_cpu_mask, __ATOMIC_RELAXED));
-    ConsoleWrite(")\n");
 
     // 2. Write 8 sectors at LBA 8, read them back; 3. read LBA 0-7 in one
     // request.
@@ -594,24 +601,28 @@ bool ProbeBlk(const Transport& t)
     const bool multi_ok = mst == kBlkStatusOk && Sector0Ok(rbuf);
     const u64 irqs = __atomic_load_n(&g_blk.irqs, __ATOMIC_RELAXED);
     const bool ok = ok0 && match && multi_ok && g_blk.timeouts == 0 && irqs >= g_blk_requests;
-    ConsoleWrite(ok ? "[virtio-blk] IRQ-driven multi-sector PASS: " : "[virtio-blk] IRQ-driven multi-sector FAIL: ");
-    ConsoleWrite("wrote LBA 8-15 (4096 B, status ");
-    ConsoleWriteDec(wst);
-    ConsoleWrite("), read back ");
-    ConsoleWrite(match ? "identical" : "DIFFERENT");
-    ConsoleWrite(" (crc32=");
-    ConsoleWriteHex(crc);
-    ConsoleWrite("); LBA 0-7 in one request: sector 0 magic ");
-    ConsoleWrite(multi_ok ? "OK" : "BAD");
-    ConsoleWrite("; ");
-    ConsoleWriteDec(g_blk_requests);
-    ConsoleWrite(" requests, ");
-    ConsoleWriteDec(irqs);
-    ConsoleWrite(" completion IRQs on CPU mask ");
-    ConsoleWriteHex(__atomic_load_n(&g_blk.irq_cpu_mask, __ATOMIC_RELAXED));
-    ConsoleWrite(", ");
-    ConsoleWriteDec(g_blk.timeouts);
-    ConsoleWrite(" timeouts\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(ok ? "[virtio-blk] IRQ-driven multi-sector PASS: "
+                        : "[virtio-blk] IRQ-driven multi-sector FAIL: ");
+        ConsoleWrite("wrote LBA 8-15 (4096 B, status ");
+        ConsoleWriteDec(wst);
+        ConsoleWrite("), read back ");
+        ConsoleWrite(match ? "identical" : "DIFFERENT");
+        ConsoleWrite(" (crc32=");
+        ConsoleWriteHex(crc);
+        ConsoleWrite("); LBA 0-7 in one request: sector 0 magic ");
+        ConsoleWrite(multi_ok ? "OK" : "BAD");
+        ConsoleWrite("; ");
+        ConsoleWriteDec(g_blk_requests);
+        ConsoleWrite(" requests, ");
+        ConsoleWriteDec(irqs);
+        ConsoleWrite(" completion IRQs on CPU mask ");
+        ConsoleWriteHex(__atomic_load_n(&g_blk.irq_cpu_mask, __ATOMIC_RELAXED));
+        ConsoleWrite(", ");
+        ConsoleWriteDec(g_blk.timeouts);
+        ConsoleWrite(" timeouts\n");
+    }
 
     // 4. Queue depth: kQd 8-sector writes in flight together (published
     // before one notify), then the same LBAs read back as kQd reads in
@@ -649,26 +660,29 @@ bool ProbeBlk(const Transport& t)
             qd_ok = qr[k][i] == qw[k][i];
         }
     }
-    ConsoleWrite(qd_ok ? "[virtio-blk] queue depth 8 PASS: " : "[virtio-blk] queue depth 8 FAIL: ");
-    ConsoleWrite("8 x 4 KiB writes (LBA 16-79) in flight together on one notify, then 8 reads in flight; data ");
-    ConsoleWrite(qd_ok ? "identical" : "DIFFERENT or incomplete");
-    ConsoleWrite(" (writes: ");
-    ConsoleWriteDec(ws.completed);
-    ConsoleWrite(" done over ");
-    ConsoleWriteDec(ws.harvests);
-    ConsoleWrite(" used-ring pass(es), max ");
-    ConsoleWriteDec(ws.max_per_pass);
-    ConsoleWrite(" per pass; reads: ");
-    ConsoleWriteDec(rs.completed);
-    ConsoleWrite(" done over ");
-    ConsoleWriteDec(rs.harvests);
-    ConsoleWrite(" pass(es), max ");
-    ConsoleWriteDec(rs.max_per_pass);
-    ConsoleWrite(" per pass; ring of ");
-    ConsoleWriteDec(kQueueSize);
-    ConsoleWrite(" descriptors = ");
-    ConsoleWriteDec(kBlkMaxInFlight);
-    ConsoleWrite(" requests max)\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(qd_ok ? "[virtio-blk] queue depth 8 PASS: " : "[virtio-blk] queue depth 8 FAIL: ");
+        ConsoleWrite("8 x 4 KiB writes (LBA 16-79) in flight together on one notify, then 8 reads in flight; data ");
+        ConsoleWrite(qd_ok ? "identical" : "DIFFERENT or incomplete");
+        ConsoleWrite(" (writes: ");
+        ConsoleWriteDec(ws.completed);
+        ConsoleWrite(" done over ");
+        ConsoleWriteDec(ws.harvests);
+        ConsoleWrite(" used-ring pass(es), max ");
+        ConsoleWriteDec(ws.max_per_pass);
+        ConsoleWrite(" per pass; reads: ");
+        ConsoleWriteDec(rs.completed);
+        ConsoleWrite(" done over ");
+        ConsoleWriteDec(rs.harvests);
+        ConsoleWrite(" pass(es), max ");
+        ConsoleWriteDec(rs.max_per_pass);
+        ConsoleWrite(" per pass; ring of ");
+        ConsoleWriteDec(kQueueSize);
+        ConsoleWrite(" descriptors = ");
+        ConsoleWriteDec(kBlkMaxInFlight);
+        ConsoleWrite(" requests max)\n");
+    }
     return ok && qd_ok;
 }
 
@@ -1202,13 +1216,16 @@ bool ProbeNet(const Transport& t)
     {
         g_mac[i] = R8(t, reg::kConfig + i);
     }
-    ConsoleWrite(negotiated && has_mac ? "[virtio-net] MAC " : "[virtio-net] probe FAILED, MAC ");
-    WriteMac(g_mac);
-    ConsoleWrite(" (device features[31:0]=");
-    ConsoleWriteHex(offered);
-    ConsoleWrite(", transport v");
-    ConsoleWriteDec(t.version);
-    ConsoleWrite(")\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(negotiated && has_mac ? "[virtio-net] MAC " : "[virtio-net] probe FAILED, MAC ");
+        WriteMac(g_mac);
+        ConsoleWrite(" (device features[31:0]=");
+        ConsoleWriteHex(offered);
+        ConsoleWrite(", transport v");
+        ConsoleWriteDec(t.version);
+        ConsoleWrite(")\n");
+    }
     if (!negotiated || !has_mac)
     {
         W32(t, reg::kStatus, 0);
@@ -1261,19 +1278,23 @@ bool ProbeNet(const Transport& t)
     const bool got = sent && NetReceive(&IsArpReplyFromGateway, gw_mac, kArpTimeoutTicks);
     const u64 ms = (TimerNowNs() - t0) / 1000000ULL;
     const bool tx_done = UsedIdx(tx) != tx.last_used;
-    ConsoleWrite(got ? "[virtio-net] ARP reply: 10.0.2.2 is-at " : "[virtio-net] ARP FAILED: no reply from 10.0.2.2 ");
-    WriteMac(gw_mac);
-    ConsoleWrite(" (request from 10.0.2.15 sent on TX queue 1, ");
-    ConsoleWrite(tx_done ? "TX completed" : "TX pending");
-    ConsoleWrite("; reply after ");
-    ConsoleWriteDec(ms);
-    ConsoleWrite(" ms, ");
-    ConsoleWriteDec(g_rx_frames);
-    ConsoleWrite(" RX frame(s), ");
-    ConsoleWriteDec(__atomic_load_n(&g_net.irqs, __ATOMIC_RELAXED));
-    ConsoleWrite(" IRQs on CPU mask ");
-    ConsoleWriteHex(__atomic_load_n(&g_net.irq_cpu_mask, __ATOMIC_RELAXED));
-    ConsoleWrite(")\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(got ? "[virtio-net] ARP reply: 10.0.2.2 is-at "
+                         : "[virtio-net] ARP FAILED: no reply from 10.0.2.2 ");
+        WriteMac(gw_mac);
+        ConsoleWrite(" (request from 10.0.2.15 sent on TX queue 1, ");
+        ConsoleWrite(tx_done ? "TX completed" : "TX pending");
+        ConsoleWrite("; reply after ");
+        ConsoleWriteDec(ms);
+        ConsoleWrite(" ms, ");
+        ConsoleWriteDec(g_rx_frames);
+        ConsoleWrite(" RX frame(s), ");
+        ConsoleWriteDec(__atomic_load_n(&g_net.irqs, __ATOMIC_RELAXED));
+        ConsoleWrite(" IRQs on CPU mask ");
+        ConsoleWriteHex(__atomic_load_n(&g_net.irq_cpu_mask, __ATOMIC_RELAXED));
+        ConsoleWrite(")\n");
+    }
 
     // 2. DHCP over IPv4/UDP: lease an address from the user-network server.
     DhcpReply ack{};
@@ -1281,22 +1302,25 @@ bool ProbeNet(const Transport& t)
     const bool dhcp_ok = got && RunDhcp(&ack, &dhcp_ms);
     if (dhcp_ok)
     {
-        ConsoleWrite("[virtio-net] DHCP ACK: leased ");
-        WriteIp(ack.yiaddr);
-        ConsoleWrite(" from server ");
-        WriteIp(ack.server);
-        ConsoleWrite(" (mask ");
-        WriteIp(ack.mask);
-        ConsoleWrite(", router ");
-        WriteIp(ack.router);
-        ConsoleWrite(", dns ");
-        WriteIp(ack.dns);
-        ConsoleWrite(", lease ");
-        ConsoleWriteDec(ack.lease_s);
-        ConsoleWrite(" s); DISCOVER/OFFER/REQUEST/ACK in ");
-        ConsoleWriteDec(dhcp_ms);
-        ConsoleWrite(" ms, IPv4 header checksum verified");
-        ConsoleWrite(ack.udp_csum_present ? ", UDP checksum verified\n" : ", UDP checksum absent (0)\n");
+        {
+            arch::SerialLineGuard line;
+            ConsoleWrite("[virtio-net] DHCP ACK: leased ");
+            WriteIp(ack.yiaddr);
+            ConsoleWrite(" from server ");
+            WriteIp(ack.server);
+            ConsoleWrite(" (mask ");
+            WriteIp(ack.mask);
+            ConsoleWrite(", router ");
+            WriteIp(ack.router);
+            ConsoleWrite(", dns ");
+            WriteIp(ack.dns);
+            ConsoleWrite(", lease ");
+            ConsoleWriteDec(ack.lease_s);
+            ConsoleWrite(" s); DISCOVER/OFFER/REQUEST/ACK in ");
+            ConsoleWriteDec(dhcp_ms);
+            ConsoleWrite(" ms, IPv4 header checksum verified");
+            ConsoleWrite(ack.udp_csum_present ? ", UDP checksum verified\n" : ", UDP checksum absent (0)\n");
+        }
     }
 
     // 3. ICMP echo to the gateway from the leased address.
@@ -1312,16 +1336,19 @@ bool ProbeNet(const Transport& t)
         const u64 e0 = TimerNowNs();
         echo_ok =
             NetSend(frame, BuildEcho(frame, gw_mac, ack.yiaddr, e)) && NetReceive(&IsEchoReply, &e, kArpTimeoutTicks);
-        ConsoleWrite(echo_ok ? "[virtio-net] ICMP echo reply from 10.0.2.2: "
-                             : "[virtio-net] ICMP echo FAILED: no reply from 10.0.2.2 ");
-        ConsoleWriteDec(kEchoPayload);
-        ConsoleWrite("-byte payload intact (id 0xd0e7 seq 1, ");
-        ConsoleWriteDec((TimerNowNs() - e0) / 1000000ULL);
-        ConsoleWrite(" ms; ");
-        ConsoleWriteDec(g_tx_frames);
-        ConsoleWrite(" TX / ");
-        ConsoleWriteDec(g_rx_frames);
-        ConsoleWrite(" RX frames total)\n");
+        {
+            arch::SerialLineGuard line;
+            ConsoleWrite(echo_ok ? "[virtio-net] ICMP echo reply from 10.0.2.2: "
+                                 : "[virtio-net] ICMP echo FAILED: no reply from 10.0.2.2 ");
+            ConsoleWriteDec(kEchoPayload);
+            ConsoleWrite("-byte payload intact (id 0xd0e7 seq 1, ");
+            ConsoleWriteDec((TimerNowNs() - e0) / 1000000ULL);
+            ConsoleWrite(" ms; ");
+            ConsoleWriteDec(g_tx_frames);
+            ConsoleWrite(" TX / ");
+            ConsoleWriteDec(g_rx_frames);
+            ConsoleWrite(" RX frames total)\n");
+        }
     }
     __atomic_store_n(&g_net.waiter, static_cast<Thread*>(nullptr), __ATOMIC_RELEASE);
     return got && dhcp_ok && echo_ok;

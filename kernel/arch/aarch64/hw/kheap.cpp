@@ -7,6 +7,7 @@
 #include "arch/aarch64/hw/sched.h"
 #include "arch/aarch64/hw/spinlock.h"
 #include "arch/aarch64/hw/timer.h"
+#include "arch/arch_serial.h"
 #include "core/panic.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
@@ -473,17 +474,20 @@ bool HeapSmpSelfTest()
                     g_smp_heap.ops == static_cast<u64>(ncpu) * kSmpRounds * kSmpBatch * 2 &&
                     s1.live_objects == s0.live_objects && s1.slab_pages == s0.slab_pages &&
                     mm::FreeFramesCount() == frames0 && frames_with_threads <= frames0;
-    ConsoleWrite(ok ? "[heap] per-class locks PASS: " : "[heap] per-class locks FAIL: ");
-    ConsoleWriteDec(ncpu);
-    ConsoleWrite(" CPUs x ");
-    ConsoleWriteDec(kSmpRounds);
-    ConsoleWrite(" rounds x ");
-    ConsoleWriteDec(kSmpBatch);
-    ConsoleWrite(" objects (1..2048 B, all 8 classes) alloc/fill/verify/free concurrently: ");
-    ConsoleWriteDec(g_smp_heap.ops);
-    ConsoleWrite(" ops, ");
-    ConsoleWriteDec(g_smp_heap.corruptions);
-    ConsoleWrite(" corruptions; slabs and frames back to baseline\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(ok ? "[heap] per-class locks PASS: " : "[heap] per-class locks FAIL: ");
+        ConsoleWriteDec(ncpu);
+        ConsoleWrite(" CPUs x ");
+        ConsoleWriteDec(kSmpRounds);
+        ConsoleWrite(" rounds x ");
+        ConsoleWriteDec(kSmpBatch);
+        ConsoleWrite(" objects (1..2048 B, all 8 classes) alloc/fill/verify/free concurrently: ");
+        ConsoleWriteDec(g_smp_heap.ops);
+        ConsoleWrite(" ops, ");
+        ConsoleWriteDec(g_smp_heap.corruptions);
+        ConsoleWrite(" corruptions; slabs and frames back to baseline\n");
+    }
     return ok;
 }
 
@@ -573,15 +577,18 @@ bool HeapSelfTest()
         ConsoleWrite(")\n");
         return false;
     }
-    ConsoleWrite("[heap] selftest PASS: ");
-    ConsoleWriteDec(kTotal);
-    ConsoleWrite(" allocs over ");
-    ConsoleWriteDec(kHeapClassCount);
-    ConsoleWrite(" size classes (16..2048 B, ");
-    ConsoleWriteDec(peak_pages);
-    ConsoleWrite(" slab pages) + 12 KiB large block, interleaved frees, data intact; frames back to baseline ");
-    ConsoleWriteDec(base_frames);
-    ConsoleWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite("[heap] selftest PASS: ");
+        ConsoleWriteDec(kTotal);
+        ConsoleWrite(" allocs over ");
+        ConsoleWriteDec(kHeapClassCount);
+        ConsoleWrite(" size classes (16..2048 B, ");
+        ConsoleWriteDec(peak_pages);
+        ConsoleWrite(" slab pages) + 12 KiB large block, interleaved frees, data intact; frames back to baseline ");
+        ConsoleWriteDec(base_frames);
+        ConsoleWrite("\n");
+    }
     return true;
 }
 
@@ -620,11 +627,14 @@ bool SpinLockSelfTest()
 
     const bool ok = masked_inside && t1 == t0 && try_free_lock && !try_held_lock && enabled_after && t2 > t1 &&
                     still_masked && !IrqsMasked();
-    ConsoleWrite(ok ? "[spinlock] selftest PASS: " : "[spinlock] selftest FAIL: ");
-    ConsoleWriteDec(t1 - t0);
-    ConsoleWrite(" ticks during a 30 ms IRQ-masked hold, ");
-    ConsoleWriteDec(t2 - t1);
-    ConsoleWrite(" pending tick(s) delivered on restore; masked-on-entry stays masked; TryLock exclusive\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(ok ? "[spinlock] selftest PASS: " : "[spinlock] selftest FAIL: ");
+        ConsoleWriteDec(t1 - t0);
+        ConsoleWrite(" ticks during a 30 ms IRQ-masked hold, ");
+        ConsoleWriteDec(t2 - t1);
+        ConsoleWrite(" pending tick(s) delivered on restore; masked-on-entry stays masked; TryLock exclusive\n");
+    }
     return ok;
 }
 

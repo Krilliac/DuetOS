@@ -135,12 +135,15 @@ void KPathSelfTest()
     // Explicit PASS sentinel — clean boots stay quiet at default
     // log levels, but a CI grep wants to see proof the selftest ran.
     // Use raw SerialWrite (not KLOG_INFO) so the sentinel survives
-    // any klog level demotion in release builds.
+    // any klog level demotion in release builds. The stats walk (every
+    // site, syscall and vector slot) runs before the guard so the serial
+    // lock is only held for the formatting and the writes.
+    const ::duetos::u64 kpath_sites = KPathSnapshotStats().sites_visited;
     {
         ::duetos::arch::SerialLineGuard line;
         ::duetos::arch::SerialWrite("[smoke] kpath=ok sites=");
         char buf[24] = {};
-        ::duetos::u64 v = KPathSnapshotStats().sites_visited;
+        ::duetos::u64 v = kpath_sites;
         ::duetos::u32 n = 0;
         if (v == 0)
         {

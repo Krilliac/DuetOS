@@ -8,6 +8,7 @@
 #include "arch/aarch64/hw/kstack.h"
 #include "arch/aarch64/hw/timer.h"
 #include "arch/aarch64/hw/user.h"
+#include "arch/arch_serial.h"
 #include "core/panic.h"
 #include "mm/frame_allocator.h"
 
@@ -815,17 +816,20 @@ bool SchedBalanceSelfTest()
     const u64 migrations = SchedGetStats().migrations - s0.migrations;
     const u32 cpus_used = static_cast<u32>(__builtin_popcount(union_mask));
     const bool ok = g_bal.done == kBalanceThreads && (ncpu == 1 || (migrations > 0 && cpus_used >= 2));
-    ConsoleWrite(ok ? "[sched] balance PASS: " : "[sched] balance FAIL: ");
-    ConsoleWriteDec(kBalanceThreads);
-    ConsoleWrite(" CPU-bound threads created on CPU 0 ran on ");
-    ConsoleWriteDec(cpus_used);
-    ConsoleWrite(" CPU(s) after ");
-    ConsoleWriteDec(migrations);
-    ConsoleWrite(" work-stealing migrations (");
-    ConsoleWriteDec(migrated_threads);
-    ConsoleWrite(" threads re-homed) in ");
-    ConsoleWriteDec(elapsed);
-    ConsoleWrite(" ticks\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(ok ? "[sched] balance PASS: " : "[sched] balance FAIL: ");
+        ConsoleWriteDec(kBalanceThreads);
+        ConsoleWrite(" CPU-bound threads created on CPU 0 ran on ");
+        ConsoleWriteDec(cpus_used);
+        ConsoleWrite(" CPU(s) after ");
+        ConsoleWriteDec(migrations);
+        ConsoleWrite(" work-stealing migrations (");
+        ConsoleWriteDec(migrated_threads);
+        ConsoleWrite(" threads re-homed) in ");
+        ConsoleWriteDec(elapsed);
+        ConsoleWrite(" ticks\n");
+    }
     return ok;
 }
 
@@ -895,16 +899,19 @@ bool KstackSelfTest()
     const bool in_guard = g_overflow.last_far < base && g_overflow.last_far >= base - kKstackBytes;
     const bool ok = joined && kills == 1 && g_overflow.last_tid == tid && g_overflow.last_slot == slot && in_guard &&
                     KstackInUse() == slots0 && mm::FreeFramesCount() == frames0;
-    ConsoleWrite(ok ? "[kstack] selftest PASS: " : "[kstack] selftest FAIL: ");
-    ConsoleWrite("guard page below thread 'overflow' (id ");
-    ConsoleWriteDec(tid);
-    ConsoleWrite(") caught its runaway recursion at FAR=");
-    ConsoleWriteHex(g_overflow.last_far);
-    ConsoleWrite(" (stack base ");
-    ConsoleWriteHex(base);
-    ConsoleWrite("); thread killed, kernel survived, slot + frames reclaimed (");
-    ConsoleWriteDec(KstackInUse());
-    ConsoleWrite(" stacks live)\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(ok ? "[kstack] selftest PASS: " : "[kstack] selftest FAIL: ");
+        ConsoleWrite("guard page below thread 'overflow' (id ");
+        ConsoleWriteDec(tid);
+        ConsoleWrite(") caught its runaway recursion at FAR=");
+        ConsoleWriteHex(g_overflow.last_far);
+        ConsoleWrite(" (stack base ");
+        ConsoleWriteHex(base);
+        ConsoleWrite("); thread killed, kernel survived, slot + frames reclaimed (");
+        ConsoleWriteDec(KstackInUse());
+        ConsoleWrite(" stacks live)\n");
+    }
     return ok;
 }
 
@@ -1101,31 +1108,34 @@ bool SchedSelfTest()
     ok = joined == n && g_t.spinners_done == 2 * ncpu && g_t.sleepers_done == ncpu && g_t.yielders_done == ncpu &&
          g_t.round_trips == kPingPongRounds && g_t.pinned_violations == 0 && preempt > 0 && g_t.sleep_min_ticks >= 15 &&
          cpus_used == ncpu && early_wake_ok && pending_wake_ok && deadline_sleep_ok && mm::FreeFramesCount() == frames0;
-    ConsoleWrite(ok ? "[sched] " : "[sched] FAIL: ");
-    ConsoleWriteDec(joined);
-    ConsoleWrite(" threads ran, ");
-    ConsoleWriteDec(preempt);
-    ConsoleWrite(" preemptions, ");
-    ConsoleWriteDec(s1.switches - s0.switches);
-    ConsoleWrite(" switches on ");
-    ConsoleWriteDec(cpus_used);
-    ConsoleWrite(" CPU(s) in ");
-    ConsoleWriteDec(elapsed);
-    ConsoleWrite(" ticks; sleep(5x3 ticks) took >= ");
-    ConsoleWriteDec(g_t.sleep_min_ticks);
-    ConsoleWrite(", ");
-    ConsoleWriteDec(s1.yields - s0.yields);
-    ConsoleWrite(" yields, Block/Wake ping-pong ");
-    ConsoleWriteDec(g_t.round_trips);
-    ConsoleWrite(" round trips, ");
-    ConsoleWriteDec(s1.wakeups - s0.wakeups);
-    ConsoleWrite(" wakeups; Wake() ended a 1000-tick sleep in ");
-    ConsoleWriteDec(early_wake_ticks);
-    ConsoleWrite(" ticks, a pending wake cut a 1000-tick sleep to ");
-    ConsoleWriteDec(pending_wake_ticks);
-    ConsoleWrite(" ticks, a stale wake left a 20-tick deadline sleep at ");
-    ConsoleWriteDec(deadline_sleep_ticks);
-    ConsoleWrite(" ticks; stacks freed\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(ok ? "[sched] " : "[sched] FAIL: ");
+        ConsoleWriteDec(joined);
+        ConsoleWrite(" threads ran, ");
+        ConsoleWriteDec(preempt);
+        ConsoleWrite(" preemptions, ");
+        ConsoleWriteDec(s1.switches - s0.switches);
+        ConsoleWrite(" switches on ");
+        ConsoleWriteDec(cpus_used);
+        ConsoleWrite(" CPU(s) in ");
+        ConsoleWriteDec(elapsed);
+        ConsoleWrite(" ticks; sleep(5x3 ticks) took >= ");
+        ConsoleWriteDec(g_t.sleep_min_ticks);
+        ConsoleWrite(", ");
+        ConsoleWriteDec(s1.yields - s0.yields);
+        ConsoleWrite(" yields, Block/Wake ping-pong ");
+        ConsoleWriteDec(g_t.round_trips);
+        ConsoleWrite(" round trips, ");
+        ConsoleWriteDec(s1.wakeups - s0.wakeups);
+        ConsoleWrite(" wakeups; Wake() ended a 1000-tick sleep in ");
+        ConsoleWriteDec(early_wake_ticks);
+        ConsoleWrite(" ticks, a pending wake cut a 1000-tick sleep to ");
+        ConsoleWriteDec(pending_wake_ticks);
+        ConsoleWrite(" ticks, a stale wake left a 20-tick deadline sleep at ");
+        ConsoleWriteDec(deadline_sleep_ticks);
+        ConsoleWrite(" ticks; stacks freed\n");
+    }
     return ok;
 }
 

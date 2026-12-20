@@ -2256,35 +2256,41 @@ bool UserSelfTest()
     const bool bad_ok = rb.killed && rb.exit_code == kExitKilled && rb.fault_far == kKernelVBase && rb.asid != rg.asid;
     const bool freed = mm::FreeFramesCount() == frames0;
 
-    ConsoleWrite(good_ok ? "[el0] user program printed \"" : "[el0] FAIL: user program printed \"");
-    ConsoleWrite(rg.output);
-    ConsoleWrite("\" and exited ");
-    ConsoleWriteDec(static_cast<u64>(rg.exit_code));
-    ConsoleWrite(" (pid ");
-    ConsoleWriteDec(rg.pid);
-    ConsoleWrite(", ASID ");
-    ConsoleWriteDec(rg.asid);
-    ConsoleWrite(", CPU ");
-    ConsoleWriteDec(rg.cpu);
-    ConsoleWrite(", ");
-    ConsoleWriteDec(rg.syscalls);
-    ConsoleWrite(" SVCs: getpid matched, write ");
-    ConsoleWriteDec(rg.bytes_written);
-    ConsoleWrite(" bytes, ");
-    ConsoleWriteDec(rg.yields);
-    ConsoleWrite(" yields, exit)\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(good_ok ? "[el0] user program printed \"" : "[el0] FAIL: user program printed \"");
+        ConsoleWrite(rg.output);
+        ConsoleWrite("\" and exited ");
+        ConsoleWriteDec(static_cast<u64>(rg.exit_code));
+        ConsoleWrite(" (pid ");
+        ConsoleWriteDec(rg.pid);
+        ConsoleWrite(", ASID ");
+        ConsoleWriteDec(rg.asid);
+        ConsoleWrite(", CPU ");
+        ConsoleWriteDec(rg.cpu);
+        ConsoleWrite(", ");
+        ConsoleWriteDec(rg.syscalls);
+        ConsoleWrite(" SVCs: getpid matched, write ");
+        ConsoleWriteDec(rg.bytes_written);
+        ConsoleWrite(" bytes, ");
+        ConsoleWriteDec(rg.yields);
+        ConsoleWrite(" yields, exit)\n");
+    }
 
-    ConsoleWrite(bad_ok ? "[el0] pid " : "[el0] FAIL: pid ");
-    ConsoleWriteDec(rb.pid);
-    ConsoleWrite(" (ASID ");
-    ConsoleWriteDec(rb.asid);
-    ConsoleWrite(", CPU ");
-    ConsoleWriteDec(rb.cpu);
-    ConsoleWrite(") killed on ");
-    ConsoleWrite(rb.kill_reason);
-    ConsoleWrite(" reading FAR=");
-    ConsoleWriteHex(rb.fault_far);
-    ConsoleWrite("; kernel survived\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(bad_ok ? "[el0] pid " : "[el0] FAIL: pid ");
+        ConsoleWriteDec(rb.pid);
+        ConsoleWrite(" (ASID ");
+        ConsoleWriteDec(rb.asid);
+        ConsoleWrite(", CPU ");
+        ConsoleWriteDec(rb.cpu);
+        ConsoleWrite(") killed on ");
+        ConsoleWrite(rb.kill_reason);
+        ConsoleWrite(" reading FAR=");
+        ConsoleWriteHex(rb.fault_far);
+        ConsoleWrite("; kernel survived\n");
+    }
 
     ConsoleWrite(freed ? "[el0] address spaces torn down (TLBI ASIDE1IS), frames back to baseline "
                        : "[el0] FAIL: frames leaked, free count ");
@@ -2335,25 +2341,28 @@ bool UserElfSelfTest()
         ++len;
     }
     r.output[len] = '\0';
-    ConsoleWrite(ok ? "[el0] ELF /init ran: \"" : "[el0] ELF FAIL: /init printed \"");
-    ConsoleWrite(r.output);
-    ConsoleWrite("\" exit_group(");
-    ConsoleWriteDec(static_cast<u64>(r.exit_code));
-    ConsoleWrite(") pid ");
-    ConsoleWriteDec(r.pid);
-    ConsoleWrite(" ASID ");
-    ConsoleWriteDec(r.asid);
-    ConsoleWrite(" CPU ");
-    ConsoleWriteDec(r.cpu);
-    ConsoleWrite(", ");
-    ConsoleWriteDec(r.syscalls);
-    ConsoleWrite(" SVCs, entry ");
-    ConsoleWriteHex(entry);
-    ConsoleWrite(", brk start ");
-    ConsoleWriteHex(brk0);
-    ConsoleWrite(" (");
-    ConsoleWriteDec(elf_bytes);
-    ConsoleWrite("-byte ELF, PT_LOAD W^X; ELFCLASS32 image refused)\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(ok ? "[el0] ELF /init ran: \"" : "[el0] ELF FAIL: /init printed \"");
+        ConsoleWrite(r.output);
+        ConsoleWrite("\" exit_group(");
+        ConsoleWriteDec(static_cast<u64>(r.exit_code));
+        ConsoleWrite(") pid ");
+        ConsoleWriteDec(r.pid);
+        ConsoleWrite(" ASID ");
+        ConsoleWriteDec(r.asid);
+        ConsoleWrite(" CPU ");
+        ConsoleWriteDec(r.cpu);
+        ConsoleWrite(", ");
+        ConsoleWriteDec(r.syscalls);
+        ConsoleWrite(" SVCs, entry ");
+        ConsoleWriteHex(entry);
+        ConsoleWrite(", brk start ");
+        ConsoleWriteHex(brk0);
+        ConsoleWrite(" (");
+        ConsoleWriteDec(elf_bytes);
+        ConsoleWrite("-byte ELF, PT_LOAD W^X; ELFCLASS32 image refused)\n");
+    }
     return ok;
 }
 
@@ -2420,25 +2429,28 @@ bool UserAsidRolloverSelfTest()
     const bool ok = rolled >= 1 && filler_fail == 0 && poked && !rl.killed && rl.exit_code == 0 &&
                     rl.rollovers_while_alive >= 1 && (rl.asid_ctx >> kAsidBits) == gen1 &&
                     mm::FreeFramesCount() == frames0;
-    ConsoleWrite(ok ? "[el0] ASID rollover PASS: generation " : "[el0] ASID rollover FAIL: generation ");
-    ConsoleWriteDec(gen0);
-    ConsoleWrite(" -> ");
-    ConsoleWriteDec(gen1);
-    ConsoleWrite(" after ");
-    ConsoleWriteDec(fillers);
-    ConsoleWrite(" short-lived address spaces (");
-    ConsoleWriteDec(filler_fail);
-    ConsoleWrite(" failed); long-lived pid ");
-    ConsoleWriteDec(rl.pid);
-    ConsoleWrite(" (ASID ");
-    ConsoleWriteDec(lp_ctx_before_stop & kAsidMask);
-    ConsoleWrite(" -> ");
-    ConsoleWriteDec(rl.asid);
-    ConsoleWrite(") ran across ");
-    ConsoleWriteDec(rl.rollovers_while_alive);
-    ConsoleWrite(" rollover(s) with its stack word intact, exit ");
-    ConsoleWriteDec(static_cast<u64>(rl.exit_code));
-    ConsoleWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(ok ? "[el0] ASID rollover PASS: generation " : "[el0] ASID rollover FAIL: generation ");
+        ConsoleWriteDec(gen0);
+        ConsoleWrite(" -> ");
+        ConsoleWriteDec(gen1);
+        ConsoleWrite(" after ");
+        ConsoleWriteDec(fillers);
+        ConsoleWrite(" short-lived address spaces (");
+        ConsoleWriteDec(filler_fail);
+        ConsoleWrite(" failed); long-lived pid ");
+        ConsoleWriteDec(rl.pid);
+        ConsoleWrite(" (ASID ");
+        ConsoleWriteDec(lp_ctx_before_stop & kAsidMask);
+        ConsoleWrite(" -> ");
+        ConsoleWriteDec(rl.asid);
+        ConsoleWrite(") ran across ");
+        ConsoleWriteDec(rl.rollovers_while_alive);
+        ConsoleWrite(" rollover(s) with its stack word intact, exit ");
+        ConsoleWriteDec(static_cast<u64>(rl.exit_code));
+        ConsoleWrite("\n");
+    }
     return ok;
 }
 
@@ -2479,50 +2491,59 @@ bool UserProcSelfTest()
     const u32 open1 = VfsOpenCount();
     const bool clean = frames1 == frames0 && stacks1 == stacks0 && open1 == open0;
 
-    ConsoleWrite(mt_ok ? "[el0] multithreaded PASS: /bin/proctest pid "
-                       : "[el0] multithreaded FAIL: /bin/proctest pid ");
-    ConsoleWriteDec(r.pid);
-    ConsoleWrite(" ran ");
-    ConsoleWriteDec(r.threads);
-    ConsoleWrite(" EL0 threads (4 via thread_create, each with its own kernel stack + trap frame) on ");
-    ConsoleWriteDec(cpus);
-    ConsoleWrite(" CPU(s) (mask ");
-    ConsoleWriteHex(r.cpu_mask);
-    ConsoleWrite(", ");
-    ConsoleWriteDec(ncpu);
-    ConsoleWrite(" online), ");
-    ConsoleWriteDec(r.preemptions);
-    ConsoleWrite(" timer preemption(s), exit ");
-    ConsoleWriteDec(static_cast<u64>(r.exit_code));
-    ConsoleWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(mt_ok ? "[el0] multithreaded PASS: /bin/proctest pid "
+                           : "[el0] multithreaded FAIL: /bin/proctest pid ");
+        ConsoleWriteDec(r.pid);
+        ConsoleWrite(" ran ");
+        ConsoleWriteDec(r.threads);
+        ConsoleWrite(" EL0 threads (4 via thread_create, each with its own kernel stack + trap frame) on ");
+        ConsoleWriteDec(cpus);
+        ConsoleWrite(" CPU(s) (mask ");
+        ConsoleWriteHex(r.cpu_mask);
+        ConsoleWrite(", ");
+        ConsoleWriteDec(ncpu);
+        ConsoleWrite(" online), ");
+        ConsoleWriteDec(r.preemptions);
+        ConsoleWrite(" timer preemption(s), exit ");
+        ConsoleWriteDec(static_cast<u64>(r.exit_code));
+        ConsoleWrite("\n");
+    }
 
-    ConsoleWrite(fx_ok ? "[el0] fork/exec/wait PASS: " : "[el0] fork/exec/wait FAIL: ");
-    ConsoleWriteDec(forks);
-    ConsoleWrite(" fork(s) (eager page-table copy), ");
-    ConsoleWriteDec(execs);
-    ConsoleWrite(" execve of an embedded ELF, ");
-    ConsoleWriteDec(reaped);
-    ConsoleWrite(" process(es) reaped (3 by wait4); fork copies since boot: ");
-    ConsoleWriteDec(__atomic_load_n(&g_fork_copy_windows, __ATOMIC_RELAXED));
-    ConsoleWrite(" interrupt window(s), ");
-    ConsoleWriteDec(__atomic_load_n(&g_fork_copy_restarts, __ATOMIC_RELAXED));
-    ConsoleWrite(" restart(s) after a racing mmap/brk");
-    ConsoleWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(fx_ok ? "[el0] fork/exec/wait PASS: " : "[el0] fork/exec/wait FAIL: ");
+        ConsoleWriteDec(forks);
+        ConsoleWrite(" fork(s) (eager page-table copy), ");
+        ConsoleWriteDec(execs);
+        ConsoleWrite(" execve of an embedded ELF, ");
+        ConsoleWriteDec(reaped);
+        ConsoleWrite(" process(es) reaped (3 by wait4); fork copies since boot: ");
+        ConsoleWriteDec(__atomic_load_n(&g_fork_copy_windows, __ATOMIC_RELAXED));
+        ConsoleWrite(" interrupt window(s), ");
+        ConsoleWriteDec(__atomic_load_n(&g_fork_copy_restarts, __ATOMIC_RELAXED));
+        ConsoleWrite(" restart(s) after a racing mmap/brk");
+        ConsoleWrite("\n");
+    }
 
-    ConsoleWrite(clean ? "[el0] process teardown PASS: " : "[el0] process teardown FAIL: ");
-    ConsoleWrite("frames ");
-    ConsoleWriteDec(frames1);
-    ConsoleWrite("/");
-    ConsoleWriteDec(frames0);
-    ConsoleWrite(", kernel stacks ");
-    ConsoleWriteDec(stacks1);
-    ConsoleWrite("/");
-    ConsoleWriteDec(stacks0);
-    ConsoleWrite(", open file descriptions ");
-    ConsoleWriteDec(open1);
-    ConsoleWrite("/");
-    ConsoleWriteDec(open0);
-    ConsoleWrite(" (now/before)\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(clean ? "[el0] process teardown PASS: " : "[el0] process teardown FAIL: ");
+        ConsoleWrite("frames ");
+        ConsoleWriteDec(frames1);
+        ConsoleWrite("/");
+        ConsoleWriteDec(frames0);
+        ConsoleWrite(", kernel stacks ");
+        ConsoleWriteDec(stacks1);
+        ConsoleWrite("/");
+        ConsoleWriteDec(stacks0);
+        ConsoleWrite(", open file descriptions ");
+        ConsoleWriteDec(open1);
+        ConsoleWrite("/");
+        ConsoleWriteDec(open0);
+        ConsoleWrite(" (now/before)\n");
+    }
     return mt_ok && fx_ok && clean;
 }
 
@@ -2565,20 +2586,23 @@ bool UserExecRaceSelfTest()
     // the old root in TTBR0 when it published its exit.
     const bool ok = !r.killed && r.exit_code == 0 && forks == kExecRaceRounds && execs == kExecRaceRounds &&
                     reaped == kExecRaceRounds + 1 && exited == kExecRaceRounds * kExecRaceRacers && stale == 0 && clean;
-    ConsoleWrite(ok ? "[el0] exec vs exiting sibling PASS: " : "[el0] exec vs exiting sibling FAIL: ");
-    ConsoleWriteDec(execs);
-    ConsoleWrite(" execve(s) right after ");
-    ConsoleWriteDec(exited);
-    ConsoleWrite(" sibling thread exit(s), ");
-    ConsoleWriteDec(stale);
-    ConsoleWrite(" exit(s) published with the old root still in TTBR0; execve waited for ");
-    ConsoleWriteDec(waits);
-    ConsoleWrite(" sibling(s) still switching out on ");
-    ConsoleWriteDec(ncpu);
-    ConsoleWrite(" CPU(s); exit ");
-    ConsoleWriteDec(static_cast<u64>(r.exit_code));
-    ConsoleWrite(clean ? ", frames/kernel stacks/open files back to baseline\n"
-                       : ", frames/kernel stacks/open files LEAKED\n");
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(ok ? "[el0] exec vs exiting sibling PASS: " : "[el0] exec vs exiting sibling FAIL: ");
+        ConsoleWriteDec(execs);
+        ConsoleWrite(" execve(s) right after ");
+        ConsoleWriteDec(exited);
+        ConsoleWrite(" sibling thread exit(s), ");
+        ConsoleWriteDec(stale);
+        ConsoleWrite(" exit(s) published with the old root still in TTBR0; execve waited for ");
+        ConsoleWriteDec(waits);
+        ConsoleWrite(" sibling(s) still switching out on ");
+        ConsoleWriteDec(ncpu);
+        ConsoleWrite(" CPU(s); exit ");
+        ConsoleWriteDec(static_cast<u64>(r.exit_code));
+        ConsoleWrite(clean ? ", frames/kernel stacks/open files back to baseline\n"
+                           : ", frames/kernel stacks/open files LEAKED\n");
+    }
     return ok;
 }
 
