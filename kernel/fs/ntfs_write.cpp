@@ -2164,7 +2164,7 @@ namespace
 {
 
 Result<void> NtfsWriteFileImpl(Volume& v, u64 mft_ref, u64 offset, const void* buf, u64 len, u64* out_written,
-                               bool allow_hole)
+                               bool allow_hole, u64* out_size_before)
 {
     NtfsGuard guard;
     RESULT_TRY(RequireWritableVolume(v));
@@ -2193,6 +2193,8 @@ Result<void> NtfsWriteFileImpl(Volume& v, u64 mft_ref, u64 offset, const void* b
 
     DataLocation old_data{};
     RESULT_TRY(NtfsResolveData(v, g_w_child_rec, &old_data));
+    if (out_size_before != nullptr)
+        *out_size_before = old_data.size_bytes;
     if (!allow_hole && offset > old_data.size_bytes)
         return Err{ErrorCode::InvalidArgument};
     if (len == 0)
@@ -2265,14 +2267,15 @@ Result<void> NtfsWriteFileImpl(Volume& v, u64 mft_ref, u64 offset, const void* b
 
 } // namespace
 
-Result<void> NtfsWriteFile(Volume& v, u64 mft_ref, u64 offset, const void* buf, u64 len, u64* out_written)
+Result<void> NtfsWriteFile(Volume& v, u64 mft_ref, u64 offset, const void* buf, u64 len, u64* out_written,
+                           u64* out_size_before)
 {
-    return NtfsWriteFileImpl(v, mft_ref, offset, buf, len, out_written, true);
+    return NtfsWriteFileImpl(v, mft_ref, offset, buf, len, out_written, true, out_size_before);
 }
 
 Result<void> NtfsWriteFileNoHole(Volume& v, u64 mft_ref, u64 offset, const void* buf, u64 len, u64* out_written)
 {
-    return NtfsWriteFileImpl(v, mft_ref, offset, buf, len, out_written, false);
+    return NtfsWriteFileImpl(v, mft_ref, offset, buf, len, out_written, false, nullptr);
 }
 
 Result<void> NtfsTruncateFile(Volume& v, u64 mft_ref, u64 new_size)

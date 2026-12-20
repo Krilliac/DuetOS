@@ -1323,21 +1323,29 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         // offset <= live EOF and writes atomically under NtfsGuard so a
         // concurrent truncate cannot open a zero-filled hole.
         u64 wrote = 0;
+        // The size NtfsWriteFile read under the driver lock, before it
+        // changed anything. `live_size` above was read before that lock, so
+        // a grow through another handle in between would make it claim this
+        // write extends the file when it only overwrites.
+        u64 size_before = live_size;
         const auto wr = (position != nullptr)
                             ? ntfs::NtfsWriteFileNoHole(*vol, h.ntfs_mft_ref, h.cursor, src, len, &wrote)
-                            : ntfs::NtfsWriteFile(*vol, h.ntfs_mft_ref, h.cursor, src, len, &wrote);
+                            : ntfs::NtfsWriteFile(*vol, h.ntfs_mft_ref, h.cursor, src, len, &wrote, &size_before);
         if (!wr)
             return u64(-1);
         // Cached pages past the old end must read as zeros (bytes a mapping
-        // stored there never became file data). GAP: this note and the write
-        // above are separate steps, so a grow through another handle landing
-        // between them can be zeroed in the page cache (never on disk) —
-        // revisit when the page cache gains a grow-only size note.
-        if (position == nullptr && h.cursor > live_size)
+        // stored there never became file data). Decided from the under-lock
+        // size, so an overwrite never shrinks the cached size. GAP: the note
+        // itself runs after the driver lock is dropped, so a grow through
+        // another handle landing between the write and this note can still be
+        // zeroed in the page cache (never on disk) — revisit when the page
+        // cache gains a grow-only size note (FAT32's size_before has the same
+        // window).
+        if (position == nullptr && h.cursor > size_before)
             PageCacheNoteBackingTruncate(HandleNtfsIdentity(h), nullptr, h.cursor);
         PageCacheNoteBackingWrite(HandleNtfsIdentity(h), nullptr, h.cursor, src, wrote);
         h.cursor += wrote;
-        h.ntfs_size_bytes = (h.cursor > live_size) ? h.cursor : live_size;
+        h.ntfs_size_bytes = (h.cursor > size_before) ? h.cursor : size_before;
         if (!operation.CommitMutable(h))
             return u64(-1);
         ::duetos::core::RecordFsWrite(proc, wrote);

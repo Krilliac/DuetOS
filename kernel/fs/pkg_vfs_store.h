@@ -202,7 +202,13 @@ bool GlobalPkgGetInstalledAt(u32 ordinal, InstalledPkg* out_pkg);
 bool GlobalPkgFind(const char* name, InstalledPkg* out_pkg);
 bool GlobalPkgVerify(const char* name, bool* out_found = nullptr);
 PkgMgrStatus GlobalPkgSetPinned(const char* name, bool pinned);
-PkgMgrStatus GlobalPkgRemove(const char* name, bool force_cascade, u32* out_removed = nullptr);
+/// Remove `name` (and, with `force_cascade`, its reverse-dependency closure). installed.db is
+/// saved without the removed packages BEFORE any payload is erased, so the on-disk database never
+/// names an erased payload: a failed save returns StoreCommitFailed with nothing erased and the
+/// in-memory database unchanged. A payload whose erase fails afterwards stays on disk unnamed;
+/// `out_orphaned_payloads` counts those (the removal itself still succeeded).
+PkgMgrStatus GlobalPkgRemove(const char* name, bool force_cascade, u32* out_removed = nullptr,
+                             u32* out_orphaned_payloads = nullptr);
 /// Install `target_name` (and its dependencies) from an Ed25519-signed index. The signature is
 /// checked against the compiled-in Package-domain release keys (security/release_keys.h), matched
 /// on `key_id`; the caller supplies no trust anchor. Empty key table: IndexNotVerified.

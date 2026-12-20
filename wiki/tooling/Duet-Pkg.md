@@ -99,6 +99,18 @@ to paste into `repo.toml`. The repo template at
 re-parses every manifest, re-hashes every tarball, and
 re-verifies every signature on every PR.
 
+### Kernel-side remove ordering
+
+`GlobalPkgRemove` (`kernel/fs/pkg_vfs_store.cpp`) never lets `installed.db`
+name an erased payload: it plans the removal (pins and dependents checked)
+on a copy of the database, saves that copy as `installed.db`, publishes it,
+and only then erases the payload files. A failed save returns
+`StoreCommitFailed` with nothing erased. A payload whose erase fails after
+the save stays on disk unnamed (an orphan; a later install of that package
+overwrites it), and `pkg remove` prints a warning with the count. Host test:
+`TestRemoveNeverLeavesDbNamingErasedPayload` in
+`tests/host/test_pkg_rdp_ops_wave22.cpp`.
+
 ## Layout
 
 ```

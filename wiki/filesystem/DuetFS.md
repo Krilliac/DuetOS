@@ -256,30 +256,39 @@ node-table entry.
 
 ### Crash ordering and read-only mounts
 
-A journal transaction carries at most 7 blocks, so operations that touch
-two directories or a directory and a separate inode commit as several
-transactions. Their order keeps every commit boundary safe:
+A journal transaction carries at most 7 blocks. A dirent update and the
+inode it names share one transaction where they can, and the operations
+that touch two directories order their transactions so every commit
+boundary stays safe:
 
-- **`link_count` covers every name.** `link` raises the target's
-  `link_count` before adding the dirent; a cross-directory `rename`
-  raises the source's count, adds the new dirent, removes the old one,
-  then restores the count (with the `parent_id` update) and frees or
-  decrements a replaced inode last. A power loss at any point leaves at
-  worst an over-count or an unnamed node (a leak: fsck reports it, repair
-  fixes an over-count on a named node), never a second name the count
-  does not cover, whose unlink would free an inode the other name still
-  points at.
-- **Error paths lower a count only on a settled answer.** A dirent update
-  can return an error after its journal transaction committed, so on
-  failure `link`, `rename` and `create_*` re-read the name
-  (`settled_dirent_target`): a raised `link_count` drops back, or a new
-  node is rolled back, only when the journal is clear and the name is
-  known not to point at the node. An unknown answer keeps the over-count
-  or the node (a leak). If a `rename`'s old-name removal reports an error,
-  the old name is re-read the same way: gone means the move is finished,
-  still naming the source means the new name is taken back, and unknown
-  (a pending transaction or a failed read) keeps both names under the
-  raised count, so the source never ends up with no name.
+- **`link_count` equals the names.** A directory commit carries up to two
+  node records in its own transaction (`NodeFold`, `fs.rs`): `link`
+  commits the new dirent and the raised `link_count` together; `unlink`
+  of a name whose inode keeps another one commits the removal and the
+  lowered count together; a same-directory `rename` over a multiply-linked
+  inode lowers that inode's count in the directory commit. A
+  cross-directory `rename` is two transactions, each carrying the source
+  node: the new dirent with the raised count (plus a replaced inode's
+  lowered count when it keeps another name), then the old dirent's removal
+  with the restored count and the `parent_id` update. A power loss or an
+  I/O error at any point leaves every named node's `link_count` equal to
+  its dirents (a crash between the two rename transactions leaves the
+  source with both names and a count of two). A folded commit that is
+  updated in place is kept small enough for the journal (data blocks plus
+  folded nodes at most 3; otherwise it takes the CoW path, which can
+  pre-commit high CRC blocks). The inode losing its last name (an
+  `unlink`, or a `rename` replacing it) is freed after the directory
+  commit, so a crash in between leaves an unnamed node (a leak fsck
+  reports), never a name without its inode.
+- **A rename's error path re-reads before undoing.** A dirent update can
+  return an error after its journal transaction committed. If a
+  cross-directory `rename`'s old-name removal reports an error, the old
+  name is re-read (`settled_dirent_target`): gone means the move is
+  finished; still naming the source means the new name is taken back,
+  with the source's original count (and a replaced inode's) in that same
+  transaction; unknown (a pending transaction or a failed read) keeps both
+  names under the raised count. `create_*` rolls a new node back only when
+  the journal is clear and its name is known not to point at it.
 - **A node gives up its block only once it is known unused.** `write_node`
   can fail after its transaction committed, so `create_*` frees the new
   node's block after a failed node write only when the journal is clear

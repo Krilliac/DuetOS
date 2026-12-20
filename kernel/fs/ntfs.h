@@ -301,8 +301,12 @@ void NtfsResetRegistry();
 /// extending EOF and zero-filling any gap past the prior initialized size.
 /// Automatically promotes resident `$DATA` to non-resident runlists via
 /// cluster `$Bitmap` allocation when payload outgrows the MFT record.
+/// When `out_size_before` is non-null it receives the `$DATA` size read under
+/// the driver lock before the write changed anything (left untouched when the
+/// call fails before that read), so a caller can tell whether this write
+/// extended the file without trusting a size it read before the call.
 ::duetos::core::Result<void> NtfsWriteFile(Volume& v, u64 mft_ref, u64 offset, const void* buf, u64 len,
-                                           u64* out_written);
+                                           u64* out_written, u64* out_size_before = nullptr);
 
 /// Like `NtfsWriteFile`, but enforces `offset <= old_data.size_bytes` under
 /// the NTFS driver lock (`NtfsGuard`) and returns `ErrorCode::InvalidArgument`

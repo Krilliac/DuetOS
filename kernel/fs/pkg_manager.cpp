@@ -1046,7 +1046,15 @@ PkgMgrStatus RemovePackage(PkgDatabase& db, const security::session::SessionMana
         {
             if (!store->erase(db.entries[slot].name, store->ctx))
             {
+                // The entries erased so far are zeroed: the database changed,
+                // so its generation moves too. A caller that persists `db`
+                // must still save this partial state (GlobalPkgRemove avoids
+                // it by saving before any erase).
                 RecomputeRefcountsAndCount(db);
+                if (erased_count != 0u)
+                {
+                    ++db.tx_generation;
+                }
                 if (out_removed_count != nullptr)
                 {
                     *out_removed_count = erased_count;

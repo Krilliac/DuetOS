@@ -513,7 +513,8 @@ void CmdPkg(const char* args)
             }
         }
         u32 removed = 0u;
-        const pkg::PkgMgrStatus st = pkg::GlobalPkgRemove(toks[1], cascade, &removed);
+        u32 orphaned = 0u;
+        const pkg::PkgMgrStatus st = pkg::GlobalPkgRemove(toks[1], cascade, &removed, &orphaned);
         if (st != pkg::PkgMgrStatus::Ok)
         {
             OutStr("PKG REMOVE: failed (");
@@ -527,6 +528,13 @@ void CmdPkg(const char* args)
         OutStr(" (count=");
         OutU64(static_cast<u64>(removed));
         OutLn(")");
+        if (orphaned != 0u)
+        {
+            // The packages are gone from installed.db; only payload files stayed behind.
+            OutStr("PKG REMOVE: warning: ");
+            OutU64(static_cast<u64>(orphaned));
+            OutLn(" payload file(s) could not be erased (unreferenced, left on disk)");
+        }
         SetCmdExit(0);
         return;
     }

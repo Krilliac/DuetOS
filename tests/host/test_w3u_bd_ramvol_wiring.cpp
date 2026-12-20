@@ -338,7 +338,7 @@ bool NtfsVolumeIsWritable(const Volume*)
 {
     return ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
 }
-::duetos::core::Result<void> NtfsWriteFile(Volume&, u64, u64, const void*, u64, u64*)
+::duetos::core::Result<void> NtfsWriteFile(Volume&, u64, u64, const void*, u64, u64*, u64*)
 {
     return ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
 }

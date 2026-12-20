@@ -18219,3 +18219,20 @@ Rejected:
 - Raising the bounce size or streaming: the broker cap (16 MiB) would then need a per-call heap budget; a hard refusal is reversible and fail-closed.
 - Enforcing the registry by default: it needs a seed from a source the media cannot forge (installer record or TPM-sealed list); enforcing without one bricks the system volume.
 - Embedding a per-install GUID in the BPB as the second factor: it is read from the same media an attacker controls.
+
+### DuetFS carries the inode in the dirent's journal txn (2026-12-20, LG-fs-durability)
+
+Triage B6 follow-up. `link` used to raise `link_count` in one journal transaction and add the dirent in the next (and a cross-directory `rename` raised, added, removed and restored in four), so a crash left an over-count that nothing repaired at mount. A directory commit now carries up to two node records in its own transaction (`NodeFold` in `kernel/fs/duetfs/src/fs.rs`, armed by `dir_update_with_fold` for one directory update and taken by that directory's commit). `link`, `unlink` of a multiply-linked inode, and a same-directory replacing `rename` are one transaction each; a cross-directory `rename` is two (new dirent plus raised count, then old dirent removal plus restored count and `parent_id`). Every commit boundary and every error path keeps each named node's `link_count` equal to its dirents; only the free of an inode's last name stays a later step (an unnamed node, a leak). This supersedes the "count raised first" ordering in the earlier B6 entry; its error-path rule (re-read the name before undoing) still applies to a failed rename removal. A folded in-place directory commit takes at most 3 data-plus-fold records so the transaction fits 7 slots; larger ones use the CoW path.
+
+Rejected:
+- A bigger journal or an intent record: an on-disk format change for what fits in today's 7 slots.
+- One transaction for a whole cross-directory rename: two directory updates, three nodes and their CRC blocks exceed 7 slots in general.
+- Running fsck repair at mount to clear over-counts: a full walk on every mount, and it repairs after the fact instead of never leaving the mismatch.
+
+### Package remove saves installed.db before erasing payloads (2026-12-20, LG-fs-durability)
+
+Triage B46. `GlobalPkgRemove` erased payloads through `RemovePackage`'s store and saved `installed.db` afterwards, so a cascade that stopped at a failed erase (no save) or a failed save left the on-disk database naming erased payloads, with memory already disagreeing. It now plans the removal on a copy without a store, saves the copy, publishes it, then erases payloads; a failed erase leaves an unnamed orphan payload, counted in `out_orphaned_payloads`. Install keeps the opposite order (payloads committed before the database is saved), so in both directions a crash leaves at worst an unreferenced payload. `RemovePackage` with a store bumps `tx_generation` when a failed erase leaves a partial cascade.
+
+Rejected:
+- Restoring erased payloads on failure: the bytes are gone once erased, and a backup per payload doubles the store's writes for a rare error.
+- Saving after each erase: N database writes per cascade, and a failed save in the middle still leaves erased payloads named.

@@ -8948,3 +8948,11 @@ target_sources(test_lg_priv_fs_limits PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/engine.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
 )
+
+# LG-fs-durability (w3u-bb): the Win32 NTFS sequential write decides its page-cache
+# zero note from the size NtfsWriteFile read under the driver lock.
+add_test(
+    NAME ntfs_write_size_before_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-ntfs-write-size-before-contract.py"
+)

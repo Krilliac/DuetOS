@@ -25,7 +25,7 @@ use crate::format::{
     MAX_INLINE_EXTENTS, MAX_TOTAL_EXTENTS, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_KIND_UNUSED,
     NODE_MODE_PERM_MASK, ROOT_NODE_ID, SYMLINK_TARGET_MAX,
 };
-use crate::fs::{Fs, FsError, FsResult};
+use crate::fs::{Fs, FsError, FsResult, NodeFold};
 use crate::journal;
 
 #[derive(Clone, Copy)]
@@ -1096,12 +1096,11 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     /// without mutating `target.name` and increments `link_count`; the inode is
     /// reclaimed only when `link_count` reaches 0.
     ///
-    /// Crash ordering: the dirent and the inode live in different blocks and
-    /// commit as separate journal transactions, so `link_count` is raised
-    /// FIRST. Every commit boundary keeps `link_count >= names`: a crash
-    /// between the two leaves one extra count (a leaked inode that fsck
-    /// repair corrects), never a second name the count does not cover (whose
-    /// unlink would free an inode the other name still points at).
+    /// Crash ordering: the raised `link_count` rides in the dirent's own
+    /// journal txn (`NodeFold`), so the new name and the count that covers
+    /// it commit, or replay, together. Every commit boundary and every error
+    /// path keeps `link_count` equal to the dirents naming the target; a
+    /// failed update needs no undo (triage B6).
     pub fn link(&mut self, target_id: u32, parent_id: u32, new_name: &[u8]) -> FsResult<()> {
         if self.dev.is_read_only() {
             return Err(FsError::ReadOnly);
@@ -1120,22 +1119,52 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         if target.kind != NODE_KIND_FILE && target.kind != NODE_KIND_SYMLINK {
             return Err(FsError::Invalid);
         }
-        let old_links = target.link_count;
-        target.link_count = old_links.checked_add(1).ok_or(FsError::Invalid)?;
-        self.write_node(target_id, &target)?;
-        if let Err(e) = self.dir_add_child(parent_id, target_id, new_name) {
-            // The error does not say whether the dirent landed (see
-            // `settled_dirent_target`). Lower the count only when the new
-            // name is known not to name the target; otherwise keep the
-            // over-count (a leak fsck repair corrects). A failed restore
-            // write also only leaves the over-count.
-            if matches!(self.settled_dirent_target(parent_id, new_name), Some(t) if t != Some(target_id)) {
-                target.link_count = old_links;
-                let _ = self.write_node(target_id, &target);
+        target.link_count = target.link_count.checked_add(1).ok_or(FsError::Invalid)?;
+        self.dir_update_with_fold(NodeFold::new(parent_id, &[(target_id, target)])?, |fs| {
+            fs.dir_add_child(parent_id, target_id, new_name)
+        })
+    }
+
+    /// Run the directory update `op` on `fold.host_dir` with `fold`'s node
+    /// records riding in that update's commit txn (triage B6). The host is
+    /// migrated to `DDIR` first, so a legacy-format migration (a commit of
+    /// its own) can never carry the fold. The fold is disarmed whatever `op`
+    /// returns: a failed update takes its nodes with it (they reached the
+    /// disk only if its txn committed, then together with the dirent). An
+    /// `Ok` that did not commit the fold (no directory update does that; the
+    /// debug assertion catches a new one) writes the nodes on their own so
+    /// the dirent change is never left without its count.
+    fn dir_update_with_fold<T>(&mut self, fold: NodeFold, op: impl FnOnce(&mut Self) -> FsResult<T>) -> FsResult<T> {
+        self.ensure_ddir(fold.host_dir)?;
+        self.fold = Some(fold);
+        let res = op(self);
+        let left = self.fold.take();
+        if res.is_ok() {
+            debug_assert!(
+                left.is_none(),
+                "directory update returned Ok without committing its fold"
+            );
+            if let Some(f) = left {
+                for (id, node) in f.nodes() {
+                    self.write_node(*id, node)?;
+                }
             }
-            return Err(e);
         }
-        Ok(())
+        res
+    }
+
+    /// `node` (a multiply-linked inode losing the dirent `(dir_id, name)`)
+    /// with its `link_count` lowered and its `parent_id` moved off `dir_id`
+    /// when no dirent there names it any more.
+    fn node_after_name_loss(&self, node_id: u32, node: &Node, dir_id: u32, name: &[u8]) -> FsResult<Node> {
+        let mut out = *node;
+        out.link_count = out.link_count.checked_sub(1).ok_or(FsError::Corrupt)?;
+        if out.parent_id == dir_id {
+            if let Some(live_parent) = self.find_any_parent_dir_for(node_id, dir_id, name)? {
+                out.parent_id = live_parent;
+            }
+        }
+        Ok(out)
     }
 
     /// What `(parent_id, name)` names on disk after a failed directory
@@ -1186,25 +1215,22 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         if target.node.kind == NODE_KIND_DIR && target.node.child_count > 0 {
             return Err(FsError::DirNotEmpty);
         }
-        let mut node = target.node;
-        let extents_to_free = if node.link_count <= 1 {
-            Some(self.load_node_extents(&node)?)
-        } else {
-            None
-        };
-        let removed_id = self.dir_remove_child_by_name(parent_id, name)?;
-        debug_assert_eq!(removed_id, target.node_id);
-        if let Some(exts) = extents_to_free {
-            self.free_node_and_extents(target.node_id, &node, &exts)?;
-        } else {
-            node.link_count -= 1;
-            if node.parent_id == parent_id {
-                if let Some(live_parent) = self.find_any_parent_dir_for(target.node_id, parent_id)? {
-                    node.parent_id = live_parent;
-                }
-            }
-            self.write_node(target.node_id, &node)?;
+        let node = target.node;
+        if node.link_count <= 1 {
+            // Last name: the dirent goes first, the inode and its blocks
+            // after (a crash in between leaves an unnamed node, a leak).
+            let exts = self.load_node_extents(&node)?;
+            let removed_id = self.dir_remove_child_by_name(parent_id, name)?;
+            debug_assert_eq!(removed_id, target.node_id);
+            return self.free_node_and_extents(target.node_id, &node, &exts);
         }
+        // Another name stays: the lowered count rides in the removal's txn
+        // (triage B6), so the count always equals the names.
+        let lowered = self.node_after_name_loss(target.node_id, &node, parent_id, name)?;
+        let removed_id = self.dir_update_with_fold(NodeFold::new(parent_id, &[(target.node_id, lowered)])?, |fs| {
+            fs.dir_remove_child_by_name(parent_id, name)
+        })?;
+        debug_assert_eq!(removed_id, target.node_id);
         Ok(())
     }
 
@@ -1336,18 +1362,18 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             match dst_opt {
                 None => self.dir_rename_entry_in_place(old_parent_id, old_name, new_name)?,
                 Some(dst) => {
-                    self.dir_same_dir_replace(old_parent_id, old_name, new_name)?;
                     if let Some(exts) = dst_exts_to_free {
+                        // The replaced inode's last name: freed after the
+                        // directory commit (a crash in between leaks it).
+                        self.dir_same_dir_replace(old_parent_id, old_name, new_name)?;
                         self.free_node_and_extents(dst.node_id, &dst.node, &exts)?;
                     } else {
-                        let mut dnode = dst.node;
-                        dnode.link_count -= 1;
-                        if dnode.parent_id == new_parent_id {
-                            if let Some(live_parent) = self.find_any_parent_dir_for(dst.node_id, new_parent_id)? {
-                                dnode.parent_id = live_parent;
-                            }
-                        }
-                        self.write_node(dst.node_id, &dnode)?;
+                        // It keeps another name: its lowered count rides in
+                        // the directory commit (triage B6).
+                        let dnode = self.node_after_name_loss(dst.node_id, &dst.node, new_parent_id, new_name)?;
+                        self.dir_update_with_fold(NodeFold::new(old_parent_id, &[(dst.node_id, dnode)])?, |fs| {
+                            fs.dir_same_dir_replace(old_parent_id, old_name, new_name)
+                        })?;
                     }
                 }
             }
@@ -1355,84 +1381,85 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         }
 
         // Cross-directory rename. The new and old dirents sit in different
-        // directories, so they commit as separate journal transactions and
-        // the source is briefly named twice. Raise its link_count first and
-        // drop it (with the parent_id update) last, so every commit boundary
-        // keeps `link_count >= names` (see `link`): a crash leaves at worst
-        // an over-count, never a name whose unlink frees a still-named inode.
-        let mut snode = src.node;
-        let src_links = snode.link_count;
-        snode.link_count = src_links.checked_add(1).ok_or(FsError::Invalid)?;
-        self.write_node(src.node_id, &snode)?;
-        // Error-path undo of the raise above. Of the two names this rename
-        // touches, the old one was already covered by `src_links`, so the
-        // count may drop back only when the new name is KNOWN not to name
-        // the source (`settled_dirent_target`). An unknown or still-present
-        // new name keeps the over-count (a leak fsck repair corrects); so
-        // does a failed restore write.
-        let undo_src_raise = |fs: &mut Self, mut node: Node| {
-            if matches!(fs.settled_dirent_target(new_parent_id, new_name), Some(t) if t != Some(src.node_id)) {
-                node.link_count = src_links;
-                let _ = fs.write_node(src.node_id, &node);
+        // directories, so they commit as two journal txns and the source is
+        // briefly named twice. Each txn carries the source node
+        // (`NodeFold`, triage B6): the first adds the new name together with
+        // the raised count (and, when the replaced inode keeps another name,
+        // its lowered count); the second removes the old name together with
+        // the restored count and the `parent_id` update. Every commit
+        // boundary, and every error path, keeps each named node's
+        // `link_count` equal to its dirents; a crash between the two leaves
+        // a consistent volume where the source has both names.
+        let src_links = src.node.link_count;
+        let mut raised = src.node;
+        raised.link_count = src_links.checked_add(1).ok_or(FsError::Invalid)?;
+        // The replaced inode, when it keeps another name, loses the new name
+        // in the same txn; on its last name it is freed after both commits
+        // (until then it is an unnamed node, a leak).
+        let dst_lowered = match dst_opt {
+            Some(dst) if dst_exts_to_free.is_none() => {
+                Some(self.node_after_name_loss(dst.node_id, &dst.node, new_parent_id, new_name)?)
             }
+            _ => None,
         };
-        let new_entry = match dst_opt {
-            None => self.dir_add_child(new_parent_id, src.node_id, new_name),
-            Some(_) => self.dir_replace_entry_target(new_parent_id, new_name, src.node_id),
+        let add_fold = match (dst_opt, dst_lowered) {
+            (Some(dst), Some(dnode)) => NodeFold::new(new_parent_id, &[(src.node_id, raised), (dst.node_id, dnode)])?,
+            _ => NodeFold::new(new_parent_id, &[(src.node_id, raised)])?,
         };
-        if let Err(e) = new_entry {
-            undo_src_raise(self, snode);
-            return Err(e);
+        self.dir_update_with_fold(add_fold, |fs| match dst_opt {
+            None => fs.dir_add_child(new_parent_id, src.node_id, new_name),
+            Some(_) => fs.dir_replace_entry_target(new_parent_id, new_name, src.node_id),
+        })?;
+
+        let mut moved = src.node;
+        if src.node.kind == NODE_KIND_DIR || src.node.parent_id == old_parent_id {
+            moved.parent_id = new_parent_id;
         }
-        if let Err(e) = self.dir_remove_child_by_name(old_parent_id, old_name) {
+        let removed = self.dir_update_with_fold(NodeFold::new(old_parent_id, &[(src.node_id, moved)])?, |fs| {
+            fs.dir_remove_child_by_name(old_parent_id, old_name)
+        });
+        if let Err(e) = removed {
             match self.settled_dirent_target(old_parent_id, old_name) {
                 // The old name is gone despite the error (its txn committed
-                // and the commit path's replay finished it): the move is
-                // done on disk. Finish it below; taking the new name back
-                // now would leave the source with no name at all.
+                // and the commit path's replay finished it, count and
+                // parent_id with it): the move is done on disk. Finish it.
                 Some(None) => {}
                 // The old name is known to still name the source: take the
-                // new name back (or point it back at the replaced inode).
-                // That only touches the new name, so the source keeps the
-                // old one whatever happens. Its result is not trusted
-                // either way; undo_src_raise re-reads what the new name
-                // names.
+                // new name back (or point it back at the replaced inode),
+                // with the source's original count, and the replaced inode's
+                // when it was lowered, in that same txn. Its result is not
+                // trusted either way: a failed take-back leaves both names
+                // under the raised count, which is still exact.
                 Some(Some(id)) if id == src.node_id => {
                     let _ = match dst_opt {
-                        None => self.dir_remove_child_by_name(new_parent_id, new_name).map(|_| ()),
-                        Some(dst) => self.dir_replace_entry_target(new_parent_id, new_name, dst.node_id),
+                        None => NodeFold::new(new_parent_id, &[(src.node_id, src.node)]).and_then(|back| {
+                            self.dir_update_with_fold(back, |fs| fs.dir_remove_child_by_name(new_parent_id, new_name))
+                                .map(|_| ())
+                        }),
+                        Some(dst) => {
+                            let back = if dst_lowered.is_some() {
+                                NodeFold::new(new_parent_id, &[(src.node_id, src.node), (dst.node_id, dst.node)])
+                            } else {
+                                NodeFold::new(new_parent_id, &[(src.node_id, src.node)])
+                            };
+                            back.and_then(|back| {
+                                self.dir_update_with_fold(back, |fs| {
+                                    fs.dir_replace_entry_target(new_parent_id, new_name, dst.node_id)
+                                })
+                            })
+                        }
                     };
-                    undo_src_raise(self, snode);
                     return Err(e);
                 }
                 // Unknown (a committed txn is pending, or the re-read
-                // failed): the old name may be gone, so the new name may be
-                // the only one left. Keep both names and the raised count,
-                // which covers two; the worst case is an over-count (a leak
-                // fsck repair corrects), never a source with no name.
+                // failed): keep both names; the raised count covers them, or
+                // a pending replay restores it with the removal.
                 _ => return Err(e),
             }
         }
-        snode.link_count = src_links;
-        if src.node.kind == NODE_KIND_DIR || src.node.parent_id == old_parent_id {
-            snode.parent_id = new_parent_id;
-        }
-        self.write_node(src.node_id, &snode)?;
-        // The replaced inode lost its name above; its count drops last (a
-        // crash before this point only leaks it).
-        if let Some(dst) = dst_opt {
-            if let Some(exts) = dst_exts_to_free {
-                self.free_node_and_extents(dst.node_id, &dst.node, &exts)?;
-            } else {
-                let mut dnode = dst.node;
-                dnode.link_count -= 1;
-                if dnode.parent_id == new_parent_id {
-                    if let Some(live_parent) = self.find_any_parent_dir_for(dst.node_id, new_parent_id)? {
-                        dnode.parent_id = live_parent;
-                    }
-                }
-                self.write_node(dst.node_id, &dnode)?;
-            }
+        // The replaced inode lost its last name above; it is freed last.
+        if let (Some(dst), Some(exts)) = (dst_opt, dst_exts_to_free) {
+            self.free_node_and_extents(dst.node_id, &dst.node, &exts)?;
         }
         Ok(())
     }

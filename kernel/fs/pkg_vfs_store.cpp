@@ -91,6 +91,8 @@ constinit net::rdp::RdpServerSession g_rdp_session{};
 constinit PkgVfsStore g_pkg_vfs_store{};
 constinit PkgIndex g_ops_index_scratch{};
 constinit PkgInstallPlan g_ops_plan_scratch{};
+// GlobalPkgRemove's planned post-removal database (guarded by g_ops_lock).
+constinit PkgDatabase g_ops_remove_scratch{};
 constinit u32 g_rdp_bound_sid = security::session::kInvalidSessionId;
 constinit bool g_ops_initialized = false;
 
@@ -2001,19 +2003,62 @@ PkgMgrStatus GlobalPkgSetPinned(const char* name, bool pinned)
     return PkgMgrStatus::Ok;
 }
 
-PkgMgrStatus GlobalPkgRemove(const char* name, bool force_cascade, u32* out_removed)
+PkgMgrStatus GlobalPkgRemove(const char* name, bool force_cascade, u32* out_removed, u32* out_orphaned_payloads)
 {
+    if (out_removed != nullptr)
+    {
+        *out_removed = 0u;
+    }
+    if (out_orphaned_payloads != nullptr)
+    {
+        *out_orphaned_payloads = 0u;
+    }
     OpsLockGuard lock;
     EnsureGlobalOpsInitLocked();
-    const PkgStoreOps ops = MakePkgStoreOps(&g_pkg_vfs_store);
-    const PkgMgrStatus st = RemovePackage(g_pkg_db, g_ops_session_mgr, name, force_cascade, &ops, out_removed);
+    // installed.db must never name an erased payload (triage B46). Erasing
+    // first and saving after left one behind whenever the cascade stopped at
+    // a failed erase (no save at all) or the save failed (the payloads were
+    // gone, the on-disk db still named them, memory already disagreed with
+    // disk). So: plan the removal on a copy (pins and dependents checked, no
+    // store), persist that copy, publish it, and only then erase payloads. A
+    // failed save changes nothing; a failed erase leaves a payload no db
+    // entry names (an orphan, counted for the caller, overwritten by a later
+    // install of that package), never a db entry without its payload.
+    g_ops_remove_scratch = g_pkg_db;
+    u32 removed = 0u;
+    const PkgMgrStatus st =
+        RemovePackage(g_ops_remove_scratch, g_ops_session_mgr, name, force_cascade, /*store=*/nullptr, &removed);
     if (st != PkgMgrStatus::Ok)
     {
         return st;
     }
-    if (SavePkgDatabase(g_pkg_db, g_pkg_vfs_store.backend, kPkgInstalledDbPath) != PkgDbIoStatus::Ok)
+    if (SavePkgDatabase(g_ops_remove_scratch, g_pkg_vfs_store.backend, kPkgInstalledDbPath) != PkgDbIoStatus::Ok)
     {
         return PkgMgrStatus::StoreCommitFailed;
+    }
+    // RemovePackage only zeroes slots (never compacts), so slot i names the
+    // same package in both copies.
+    const PkgStoreOps ops = MakePkgStoreOps(&g_pkg_vfs_store);
+    u32 orphaned = 0u;
+    for (u32 i = 0u; i < kMaxPkgEntries; ++i)
+    {
+        if (!g_pkg_db.entries[i].installed || g_ops_remove_scratch.entries[i].installed)
+        {
+            continue;
+        }
+        if (!ops.erase(g_pkg_db.entries[i].name, ops.ctx))
+        {
+            ++orphaned;
+        }
+    }
+    g_pkg_db = g_ops_remove_scratch;
+    if (out_removed != nullptr)
+    {
+        *out_removed = removed;
+    }
+    if (out_orphaned_payloads != nullptr)
+    {
+        *out_orphaned_payloads = orphaned;
     }
     return PkgMgrStatus::Ok;
 }

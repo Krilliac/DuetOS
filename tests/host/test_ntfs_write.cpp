@@ -811,6 +811,64 @@ void TestWriteFileNoHoleRefusesPastLiveEof()
     ReadAndAssertFileEquals(*v, fref, {'a', 'b', 'c', 'X'});
 }
 
+// w3u-bb: NtfsWriteFile reports the $DATA size it read under the driver lock
+// before the write changed anything. The Win32 sequential-write path decides
+// whether to zero cached pages past the old end from this value, never from a
+// size it read before the call (a grow through another handle in between
+// would make an overwrite look like an extend and zero that grow in cache).
+void TestWriteFileReportsSizeBeforeUnderLock()
+{
+    ResetHostEnv();
+    auto r = NtfsCreateOwnedVolumeInRam("sizebefore", 256, 512, 1, 1024, 1024);
+    EXPECT_TRUE(static_cast<bool>(r));
+    Volume* v = NtfsVolumeByHandleMutable(r.value());
+    EXPECT_TRUE(v != nullptr);
+
+    u64 fref = 0;
+    EXPECT_TRUE(static_cast<bool>(NtfsCreateFile(*v, "/sizebefore.bin", false, &fref)));
+
+    constexpr u64 kUnset = ~u64(0);
+    u64 nw = 0;
+    u64 before = kUnset;
+    // Empty file, write extends it: size before is 0.
+    EXPECT_TRUE(static_cast<bool>(NtfsWriteFile(*v, fref, 0, "abcd", 4, &nw, &before)));
+    EXPECT_EQ(nw, 4u);
+    EXPECT_EQ(before, 0u);
+
+    // A caller read size 4, then another handle grew the file to 10 before
+    // this caller's write at offset 6 ran: the reported size is the live 10,
+    // so the caller sees an overwrite (6 < 10), not an extend past 4.
+    const u64 stale_size = 4;
+    EXPECT_TRUE(static_cast<bool>(NtfsWriteFile(*v, fref, 4, "EFGHIJ", 6, &nw)));
+    before = kUnset;
+    EXPECT_TRUE(static_cast<bool>(NtfsWriteFile(*v, fref, 6, "xy", 2, &nw, &before)));
+    EXPECT_EQ(nw, 2u);
+    EXPECT_EQ(before, 10u);
+    EXPECT_TRUE(6u > stale_size && 6u < before);
+    ReadAndAssertFileEquals(*v, fref, {'a', 'b', 'c', 'd', 'E', 'F', 'x', 'y', 'I', 'J'});
+
+    // Sequential write past EOF (zero-filled gap): size before is the old end.
+    before = kUnset;
+    EXPECT_TRUE(static_cast<bool>(NtfsWriteFile(*v, fref, 12, "Z", 1, &nw, &before)));
+    EXPECT_EQ(before, 10u);
+    ReadAndAssertFileEquals(*v, fref, {'a', 'b', 'c', 'd', 'E', 'F', 'x', 'y', 'I', 'J', 0, 0, 'Z'});
+
+    // Zero-length write still reports the live size; a non-resident file too.
+    before = kUnset;
+    EXPECT_TRUE(static_cast<bool>(NtfsWriteFile(*v, fref, 13, nullptr, 0, &nw, &before)));
+    EXPECT_EQ(before, 13u);
+    std::vector<u8> big(3000, 0x5Au);
+    EXPECT_TRUE(static_cast<bool>(NtfsWriteFile(*v, fref, 0, big.data(), big.size(), &nw)));
+    before = kUnset;
+    EXPECT_TRUE(static_cast<bool>(NtfsWriteFile(*v, fref, 3000, "T", 1, &nw, &before)));
+    EXPECT_EQ(before, 3000u);
+
+    // A call refused before the size read leaves the out value alone.
+    before = kUnset;
+    EXPECT_FALSE(static_cast<bool>(NtfsWriteFile(*v, 0, 0, "x", 1, &nw, &before)));
+    EXPECT_EQ(before, kUnset);
+}
+
 } // namespace
 
 // =========================================================================
@@ -980,6 +1038,7 @@ int main()
     TestDirectoryI30SpillToIndxBlocksAndDeleteReclaim();
     TestLogFileJournalAndRollbackOnErrors();
     TestWriteFileNoHoleRefusesPastLiveEof();
+    TestWriteFileReportsSizeBeforeUnderLock();
 
     EXPECT_FALSE(g_dma_on_stack_detected);
     return duetos_host_test::finish_main("ntfs_write");

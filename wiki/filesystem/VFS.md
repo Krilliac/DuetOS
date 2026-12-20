@@ -184,8 +184,13 @@ Win32 handle semantics in `file_route.cpp` (deep pass, 2026-12-13):
   live EOF refuse.** Sequential cursor writes after `SetFilePointerEx`
   past EOF zero-extend safely: NTFS lets `NtfsWriteFile` extend and
   zero-fill under the driver lock (no pre-truncate to the cursor from a
-  stale size); FAT32 re-reads the live size and zero-extends under one
-  hold of the volume lock. Positional writes (`SYS_FILE_WRITE_AT` /
+  stale size) and report the size it found there (`out_size_before`),
+  which decides the page-cache zero note for the old tail; FAT32 re-reads
+  the live size and zero-extends under one hold of the volume lock
+  (`Fat32WriteAtSlot` reports `size_before` the same way). `// GAP:` the
+  note runs after the backend lock drops, so a grow through another handle
+  landing in that window can be zeroed in the page cache (never on disk)
+  until the page cache gains a grow-only size note. Positional writes (`SYS_FILE_WRITE_AT` /
   `WriteAtForProcess`) whose start exceeds the live EOF are refused
   (no zero-filled holes; pinned by
   `tools/test/test-positional-file-io-contract.py`).
