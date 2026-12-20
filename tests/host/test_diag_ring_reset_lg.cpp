@@ -57,6 +57,8 @@ u64 g_total = 0;
 u64 g_seq[kPerfRingCapacity] = {};
 [[maybe_unused]] u64 g_perf_base = 0; // fixed tree: PerfReset's base
 } // namespace
+#include "lgr_perf_publish_slot.inc"
+#include "lgr_perf_copy_slot.inc"
 #include "lgr_perf_record.inc"
 #include "lgr_perf_total.inc"
 #include "lgr_perf_live.inc"
@@ -247,7 +249,7 @@ void TestEventResetStressValidated()
 void PerfRecordWithTick(u64 rip)
 {
     t_next_tick = ~rip;
-    diag::PerfRecord(rip);
+    diag::PerfRecord(rip, 0, 0, nullptr, 0);
 }
 
 // Perf ring, same race: the PMU NMI claimed ticket T before PerfReset and
