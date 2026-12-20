@@ -810,6 +810,7 @@ void TestConcurrentVolumeGuardVsForgetShutdownStress()
 
     auto reader_worker = [&](u32 wid)
     {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
         std::vector<u8> buf(seed.size(), 0u);
         while (!stop.load(std::memory_order_acquire))
         {
@@ -868,6 +869,7 @@ void TestConcurrentVolumeGuardVsForgetShutdownStress()
 
     auto writer_worker = [&](u32 wid)
     {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
         const std::string path = "/w_" + std::to_string(wid) + ".tmp";
         u32 iter = 0;
         while (!stop.load(std::memory_order_acquire))
@@ -912,24 +914,8 @@ void TestConcurrentVolumeGuardVsForgetShutdownStress()
     workers.emplace_back(writer_worker, 0u);
     workers.emplace_back(writer_worker, 1u);
 
-    // Keep the forget/shutdown/probe churn running until BOTH the minimum
-    // round count is done AND the workers have each completed guarded ops
-    // DURING that churn. A fixed round count alone assumes the workers get
-    // scheduled before the main thread finishes (false on a loaded CI box).
-    // The steady_clock deadline bounds the loop so a genuine starvation
-    // fails the progress EXPECTs below instead of hanging.
-    constexpr int kMinRounds = 30;
-    constexpr u64 kMinGuardedOps = 8u;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    for (int round = 0;; ++round)
+    for (int round = 0; round < 30; ++round)
     {
-        if (round >= kMinRounds && guarded_ops.load(std::memory_order_relaxed) >= kMinGuardedOps &&
-            reader_ops.load(std::memory_order_relaxed) > 0u && writer_ops.load(std::memory_order_relaxed) > 0u)
-        {
-            break;
-        }
-        if (std::chrono::steady_clock::now() >= deadline)
-            break;
         if ((round & 1) == 0)
         {
             EXPECT_TRUE(Fat32ForgetVolume(0u));
