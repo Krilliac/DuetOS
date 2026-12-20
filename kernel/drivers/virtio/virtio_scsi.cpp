@@ -73,6 +73,26 @@ class ScsiExecScope
     ScsiExecScope& operator=(ScsiExecScope&&) = delete;
 };
 
+// Try-owner of g_scsi_exec for callers that must not sleep (UI dispatch).
+class ScsiExecTryScope
+{
+  public:
+    ScsiExecTryScope() : m_owned(sync::AdaptiveMutexTryLock(g_scsi_exec)) {}
+    ~ScsiExecTryScope()
+    {
+        if (m_owned)
+            sync::AdaptiveMutexUnlock(g_scsi_exec);
+    }
+    ScsiExecTryScope(const ScsiExecTryScope&) = delete;
+    ScsiExecTryScope& operator=(const ScsiExecTryScope&) = delete;
+    ScsiExecTryScope(ScsiExecTryScope&&) = delete;
+    ScsiExecTryScope& operator=(ScsiExecTryScope&&) = delete;
+    bool Owned() const { return m_owned; }
+
+  private:
+    bool m_owned;
+};
+
 void PostEventSlotLocked(u16 slot)
 {
     if (!g_scsi.eventq.up || g_scsi.scratch_virt == nullptr || slot >= kEventSlots)
@@ -330,28 +350,52 @@ void QuiesceHeld()
 
 } // namespace
 
-// Quiesce and Detach take the exec gate first, so they never free the rings
-// or the bounce page under an in-flight VirtioScsiExecute (task context only:
-// VirtioShutdown's fault-domain path and the Device Manager eject).
+// Quiesce and Detach own the exec gate before any teardown, so they never
+// free the rings or the bounce page under an in-flight VirtioScsiExecute.
+//
+// VirtioScsiQuiesce is the whole-module teardown (VirtioShutdown's
+// fault-domain path): task context, it waits for the gate (one command poll
+// budget at most) because the restart must not leave the adapter up.
 void VirtioScsiQuiesce()
 {
     ScsiExecScope gate;
     QuiesceHeld();
 }
 
-bool VirtioScsiDetach(pci::DeviceAddress addr)
+// Device Manager eject, called from UI dispatch: never sleeps on the gate.
+// While a command (or another teardown) owns it nothing is torn down; the
+// function's address is then compared under vq_lock, which every write of
+// `attached` and the layout reset take (the probe publishes the layout
+// before it sets `attached` under vq_lock).
+VirtioDetachResult VirtioScsiDetach(pci::DeviceAddress addr)
 {
-    ScsiExecScope gate;
+    ScsiExecTryScope gate;
+    if (!gate.Owned())
+    {
+        auto flags = sync::SpinLockAcquire(g_scsi.vq_lock);
+        const bool mine = g_scsi.attached && virtio_irq_contract::SameBdf(g_scsi.layout.addr, addr);
+        sync::SpinLockRelease(g_scsi.vq_lock, flags);
+        return mine ? VirtioDetachResult::Busy : VirtioDetachResult::NotMine;
+    }
     if (!g_scsi.attached || !virtio_irq_contract::SameBdf(g_scsi.layout.addr, addr))
-        return false;
+        return VirtioDetachResult::NotMine;
     QuiesceHeld();
-    return true;
+    return VirtioDetachResult::Detached;
 }
 
 bool VirtioScsiPresent()
 {
     // Under the gate: a concurrent quiesce zeroes the layout this probes.
-    ScsiExecScope gate;
+    // Never sleeps: with a command or a teardown in flight only `up` is
+    // reported (a teardown clears it first; a command checks removal itself).
+    ScsiExecTryScope gate;
+    if (!gate.Owned())
+    {
+        auto flags = sync::SpinLockAcquire(g_scsi.vq_lock);
+        const bool up = g_scsi.up;
+        sync::SpinLockRelease(g_scsi.vq_lock, flags);
+        return up;
+    }
     return g_scsi.up && !VirtioPciDeviceGone(&g_scsi.layout);
 }
 

@@ -1485,7 +1485,23 @@ void ClickEject()
         return;
     }
 
-    if (!duetos::drivers::virtio::VirtioPciDetachDevice(d.addr))
+    // Never sleeps in UI dispatch: a driver in the middle of a command
+    // reports Busy (nothing torn down) and the user retries, like RSCN.
+    const duetos::drivers::virtio::VirtioDetachResult detach = duetos::drivers::virtio::VirtioPciDetachDevice(d.addr);
+    if (detach == duetos::drivers::virtio::VirtioDetachResult::Busy)
+    {
+        char msg[96];
+        u32 o = 0;
+        o = AppendStr(msg, o, sizeof(msg), "EJECT BUSY ");
+        o = AppendStr(msg, o, sizeof(msg), bdf);
+        o = AppendStr(msg, o, sizeof(msg), ": DRIVER BUSY, RETRY");
+        msg[o] = '\0';
+        SetStatusText(msg);
+        KLOG_WARN_V("apps/devicemgr", "eject deferred: driver busy", static_cast<u64>(d.device_id));
+        duetos::drivers::video::NotifyShow(msg);
+        return;
+    }
+    if (detach != duetos::drivers::virtio::VirtioDetachResult::Detached)
     {
         char msg[96];
         u32 o = 0;

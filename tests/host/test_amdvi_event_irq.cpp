@@ -15,6 +15,10 @@
 //   5. AmdViArmEventIrq arms nothing when no unit is eligible.
 //   6. IVHD blocks of several types for one IOMMU become one unit (the
 //      highest type), so one register file never has two drainers.
+//   7. A device that keeps faulting gets kAmdViEventIrqBurstPerPoll IRQ
+//      drains per poll interval; then Control.EventIntEn is cleared and the
+//      handler stops draining until AmdViPollEvents re-arms. Empty IRQs do
+//      not count; a unit disabled while throttled is not re-armed.
 //
 // Linked production kernel TU (with DUETOS_HOST_TEST=1):
 //   - kernel/drivers/iommu/amdvi.cpp
@@ -219,6 +223,104 @@ void TestDuplicateIvhdBlocksAreOneUnit()
     EXPECT_EQ(AmdViSelectIvhdUnits(nullptr, 3u, sel, 2u), 0u);
 }
 
+// One IO_PAGE_FAULT record, then the event-log MSI. Slot/tail follow `seq`.
+void FaultThenIrq(u32 seq)
+{
+    const u32 slot = seq % kRing4KEntries;
+    PutEvent(slot, AmdViEventCode::IoPageFault, 0x0010u, 0xDEAD000ULL);
+    Wr64(kRegEventTail, static_cast<u64>((slot + 1u) % kRing4KEntries) * kRingEntryBytes);
+    AmdViHandleEventIrq();
+}
+
+// FL-l18-amd-event-irq-ratelimit. Pre-fix every IRQ drained and EventIntEn
+// stayed set, so a faulting device kept the MSI's CPU in the handler until
+// the heartbeat suppressed the device.
+void TestIrqStormIsThrottledUntilPoll()
+{
+    constexpr u64 kArmed = kCtrlIommuEn | kCtrlEventLogEn | kCtrlEventIntEn;
+    const AmdViIommuInfo info = Setup();
+    EXPECT_TRUE(AmdViRegisterFakeIommuForHostTest(info));
+    Wr64(kRegControl, kArmed);
+    Wr64(kRegEventHead, 0u);
+    Wr64(kRegEventTail, 0u);
+
+    // IRQs that find no record (QEMU raises the MSI per COMPLETION_WAIT)
+    // never throttle.
+    for (u32 i = 0u; i < 4u * kAmdViEventIrqBurstPerPoll; ++i)
+        AmdViHandleEventIrq();
+    EXPECT_EQ(Rd64(kRegControl), kArmed);
+    EXPECT_EQ(AmdViEventIrqThrottleCount(), 0ULL);
+
+    // The burst is served from the IRQ with the interrupt still enabled.
+    u32 seq = 0u;
+    for (; seq < kAmdViEventIrqBurstPerPoll; ++seq)
+        FaultThenIrq(seq);
+    EXPECT_EQ(g_sink_count, kAmdViEventIrqBurstPerPoll);
+    EXPECT_EQ(Rd64(kRegControl), kArmed);
+    EXPECT_EQ(AmdViEventIrqThrottleCount(), 0ULL);
+
+    // One more: that record is still taken, then the unit is masked.
+    FaultThenIrq(seq++);
+    EXPECT_EQ(g_sink_count, kAmdViEventIrqBurstPerPoll + 1u);
+    EXPECT_EQ(Rd64(kRegControl), kArmed & ~kCtrlEventIntEn);
+    EXPECT_EQ(AmdViEventIrqThrottleCount(), 1ULL);
+
+    // Further IRQs (a source that ignores EventIntEn) drain nothing.
+    for (u32 i = 0u; i < 5u; ++i)
+        FaultThenIrq(seq++);
+    EXPECT_EQ(g_sink_count, kAmdViEventIrqBurstPerPoll + 1u);
+    EXPECT_EQ(AmdViEventIrqThrottleCount(), 1ULL);
+    EXPECT_EQ(Rd64(kRegControl) & kCtrlEventIntEn, 0ULL);
+
+    // The heartbeat poll drains what the IRQ left and re-arms.
+    EXPECT_EQ(AmdViPollEvents(), 5u);
+    EXPECT_EQ(g_sink_count, kAmdViEventIrqBurstPerPoll + 6u);
+    EXPECT_EQ(Rd64(kRegControl), kArmed);
+
+    // A new window: the IRQ drains again, and a second storm is throttled
+    // after a full burst, not at once.
+    FaultThenIrq(seq++);
+    EXPECT_EQ(g_sink_count, kAmdViEventIrqBurstPerPoll + 7u);
+    EXPECT_EQ(Rd64(kRegControl), kArmed);
+    for (u32 i = 0u; i < kAmdViEventIrqBurstPerPoll; ++i)
+        FaultThenIrq(seq++);
+    EXPECT_EQ(AmdViEventIrqThrottleCount(), 2ULL);
+    EXPECT_EQ(Rd64(kRegControl) & kCtrlEventIntEn, 0ULL);
+
+    // The unit is disabled while throttled: the poll must not set
+    // EventIntEn on it.
+    AmdViIommuInfo unit = info;
+    EXPECT_TRUE(AmdViDisableOnMmio(unit, /*wait_hw_ready=*/false).has_value());
+    (void)AmdViPollEvents();
+    EXPECT_EQ(Rd64(kRegControl) & kCtrlEventIntEn, 0ULL);
+    // ... nor a later poll once the unit runs again without being armed.
+    Wr64(kRegControl, kCtrlIommuEn | kCtrlEventLogEn);
+    (void)AmdViPollEvents();
+    EXPECT_EQ(Rd64(kRegControl), kCtrlIommuEn | kCtrlEventLogEn);
+}
+
+// A unit whose interrupt was never armed (EventIntEn clear) but whose
+// records another unit's IRQ drains: throttled all the same, and the poll
+// does not arm it.
+void TestThrottleDoesNotArmAnUnarmedUnit()
+{
+    constexpr u64 kPolled = kCtrlIommuEn | kCtrlEventLogEn;
+    const AmdViIommuInfo info = Setup();
+    EXPECT_TRUE(AmdViRegisterFakeIommuForHostTest(info));
+    Wr64(kRegControl, kPolled);
+    Wr64(kRegEventHead, 0u);
+    Wr64(kRegEventTail, 0u);
+    u32 seq = 0u;
+    for (u32 i = 0u; i < kAmdViEventIrqBurstPerPoll + 4u; ++i)
+        FaultThenIrq(seq++);
+    EXPECT_EQ(g_sink_count, kAmdViEventIrqBurstPerPoll + 1u);
+    EXPECT_EQ(AmdViEventIrqThrottleCount(), 1ULL);
+    EXPECT_EQ(AmdViPollEvents(), 3u);
+    EXPECT_EQ(Rd64(kRegControl), kPolled);
+    FaultThenIrq(seq++); // window re-opened
+    EXPECT_EQ(g_sink_count, kAmdViEventIrqBurstPerPoll + 5u);
+}
+
 } // namespace
 
 int main()
@@ -229,5 +331,7 @@ int main()
     TestDisableClearsEventIntEn();
     TestArmWithNoEligibleUnitIsSilent();
     TestDuplicateIvhdBlocksAreOneUnit();
+    TestIrqStormIsThrottledUntilPoll();
+    TestThrottleDoesNotArmAnUnarmedUnit();
     return ::duetos_host_test::finish_main("amdvi_event_irq");
 }

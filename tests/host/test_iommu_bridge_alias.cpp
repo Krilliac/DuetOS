@@ -442,6 +442,104 @@ void TestAliasIdWithUnclaimedDomainRefused()
     ASSERT_TRUE(IommuDestroyDeviceDomain(direct, IommuDetachMode::FailClosed).has_value());
 }
 
+// FL-l18-alias-stale-handle. A detach destroys the own domain but the alias
+// destroy fails: the claim stays pending with a live alias domain. When the
+// 16-bit domain-id cursor wraps onto the destroyed id, the function that is
+// handed it must not be mirrored into the leftover alias domain, and its own
+// detach must tear down its own claim, not the pending one. Pre-fix both
+// lookups matched the stale handle.
+void TestStaleHandleAfterPartialDetach()
+{
+    ASSERT_TRUE(SetUp());
+    IommuSetDmaAliasForHostTest(0x0608u, 0x0500u);
+    auto a = DmaOpsAttach(0u, 0x06u, 0x01u, 0u, "test-a");
+    ASSERT_TRUE(a.has_value());
+    const u16 stale = a.value();
+    const u16 alias_domain = IommuDmaAliasDomainForHostTest(stale);
+    ASSERT_TRUE(alias_domain != 0u);
+
+    // Partial detach: the alias destroy fails, the own domain goes.
+    IommuFailDomainDestroyForHostTest(alias_domain);
+    auto d = DmaOpsDetach(stale);
+    EXPECT_FALSE(d.has_value());
+    if (!d.has_value())
+        EXPECT_TRUE(d.error() == core::ErrorCode::IoError);
+    EXPECT_EQ(SlotsInUse(), 1u); // only the alias domain is left
+    IommuDomainInfo info{};
+    EXPECT_FALSE(IommuGetDeviceDomainInfo(stale, &info));
+    EXPECT_TRUE(IommuGetDeviceDomainInfo(alias_domain, &info));
+    // The destroyed handle no longer resolves to the alias domain.
+    EXPECT_EQ(u32{IommuDmaAliasDomainForHostTest(stale)}, 0u);
+
+    // The cursor wraps onto the destroyed id: 07:00.0 (no alias) gets it.
+    IommuSetNextUnifiedDomainIdForHostTest(stale);
+    auto b = DmaOpsAttach(0u, 0x07u, 0x00u, 0u, "test-b");
+    ASSERT_TRUE(b.has_value());
+    ASSERT_TRUE(b.value() == stale); // the collision this test is about
+    EXPECT_EQ(u32{IommuDmaAliasDomainForHostTest(b.value())}, 0u);
+    ASSERT_TRUE(DmaOpsMap(b.value(), kBufOther, 0x1000u, true).has_value());
+    EXPECT_TRUE(Translates(0x07u, 0x00u, 0u, kBufOther));
+    EXPECT_FALSE(Translates(0x05u, 0x00u, 0u, kBufOther)); // not mirrored into A's alias domain
+    ASSERT_TRUE(DmaOpsUnmap(b.value(), kBufOther, 0x1000u).has_value());
+
+    // B's detach releases B's claim and leaves A's pending claim alone.
+    EXPECT_TRUE(DmaOpsDetach(b.value()).has_value());
+    EXPECT_FALSE(IommuGetDeviceDomainInfo(stale, &info)); // B's domain is gone
+    EXPECT_TRUE(IommuGetDeviceDomainInfo(alias_domain, &info));
+    EXPECT_EQ(SlotsInUse(), 1u);
+    auto a_again = DmaOpsAttach(0u, 0x06u, 0x01u, 0u, "test-a");
+    EXPECT_FALSE(a_again.has_value()); // A's ids are still reserved
+    if (!a_again.has_value())
+        EXPECT_TRUE(a_again.error() == core::ErrorCode::Busy);
+    auto b_again = DmaOpsAttach(0u, 0x07u, 0x00u, 0u, "test-b");
+    EXPECT_TRUE(b_again.has_value()); // B's claim was released
+    if (b_again.has_value())
+        EXPECT_TRUE(DmaOpsDetach(b_again.value()).has_value());
+
+    // A's retry with the handle it still holds finishes the teardown.
+    IommuFailDomainDestroyForHostTest(0u);
+    EXPECT_TRUE(DmaOpsDetach(stale).has_value());
+    EXPECT_EQ(SlotsInUse(), 0u);
+    auto a_final = DmaOpsAttach(0u, 0x06u, 0x01u, 0u, "test-a");
+    EXPECT_TRUE(a_final.has_value());
+}
+
+// A retry of the partial detach while another function holds the reused id
+// tears down that function's claim only (the live claim owns the handle) and
+// never destroys a domain through the pending claim's stale value.
+void TestStaleHandleRetryWhileIdReused()
+{
+    ASSERT_TRUE(SetUp());
+    IommuSetDmaAliasForHostTest(0x0608u, 0x0500u);
+    auto a = DmaOpsAttach(0u, 0x06u, 0x01u, 0u, "test-a");
+    ASSERT_TRUE(a.has_value());
+    const u16 stale = a.value();
+    const u16 alias_domain = IommuDmaAliasDomainForHostTest(stale);
+    ASSERT_TRUE(alias_domain != 0u);
+    IommuFailDomainDestroyForHostTest(alias_domain);
+    EXPECT_FALSE(DmaOpsDetach(stale).has_value());
+
+    // A retry that fails again keeps the claim pending and findable.
+    EXPECT_FALSE(DmaOpsDetach(stale).has_value());
+    EXPECT_EQ(SlotsInUse(), 1u);
+
+    // A domain created outside the DMA ops takes the reused id; A's retry
+    // must not destroy it (the pending claim's own domain is already gone).
+    IommuSetNextUnifiedDomainIdForHostTest(stale);
+    u16 direct = 0u;
+    ASSERT_TRUE(IommuCreateDeviceDomain(0u, 0x07u, 0x00u, 0u, &direct).has_value());
+    ASSERT_TRUE(direct == stale);
+    IommuFailDomainDestroyForHostTest(0u);
+    EXPECT_TRUE(DmaOpsDetach(stale).has_value());
+    IommuDomainInfo info{};
+    EXPECT_TRUE(IommuGetDeviceDomainInfo(direct, &info));        // untouched
+    EXPECT_FALSE(IommuGetDeviceDomainInfo(alias_domain, &info)); // A's alias domain is gone
+    EXPECT_EQ(SlotsInUse(), 1u);
+    ASSERT_TRUE(IommuDestroyDeviceDomain(direct, IommuDetachMode::FailClosed).has_value());
+    auto a_final = DmaOpsAttach(0u, 0x06u, 0x01u, 0u, "test-a");
+    EXPECT_TRUE(a_final.has_value());
+}
+
 } // namespace
 
 int main()
@@ -458,5 +556,7 @@ int main()
     TestDetachRetryReleasesClaim();
     TestAliasFaultFoundUnderOwner();
     TestAliasIdWithUnclaimedDomainRefused();
+    TestStaleHandleAfterPartialDetach();
+    TestStaleHandleRetryWhileIdReused();
     return ::duetos_host_test::finish_main("test_iommu_bridge_alias");
 }

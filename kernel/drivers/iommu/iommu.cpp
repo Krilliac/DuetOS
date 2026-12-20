@@ -76,6 +76,9 @@ std::mutex g_alias_lock; // DMA requester-id claims (see the DP-20 alias block)
 bool g_host_enable_ok = false;
 bool g_host_enable_set = false;
 std::atomic<u64> g_host_backend_destroy_calls{0ULL};
+// Unified domain id whose IommuDestroyDeviceDomain fails with IoError before
+// the backend is touched (0 = none). Guarded by g_host_backend_lock.
+u16 g_host_fail_destroy_domain_id = 0u;
 bool g_host_ir_wait_hw_ready = false;
 
 struct HostVtdBackend
@@ -977,6 +980,7 @@ void IommuResetForHostTest()
         g_host_vtd = HostVtdBackend{};
         g_host_amd = HostAmdBackend{};
         g_host_backend_destroy_calls.store(0ULL, std::memory_order_relaxed);
+        g_host_fail_destroy_domain_id = 0u;
     }
     {
         std::lock_guard<std::mutex> guard(g_ir_lock);
@@ -1005,6 +1009,12 @@ void IommuSetDetectedVendorForHostTest(IommuVendor vendor)
 {
     std::lock_guard<std::mutex> guard(g_host_backend_lock);
     g_host_vendor_override = vendor;
+}
+
+void IommuFailDomainDestroyForHostTest(u16 domain_id)
+{
+    std::lock_guard<std::mutex> guard(g_host_backend_lock);
+    g_host_fail_destroy_domain_id = domain_id;
 }
 
 void IommuSetNextUnifiedDomainIdForHostTest(u16 next)
@@ -1548,6 +1558,20 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
 
     ::duetos::core::Result<void> destroy_r = ::duetos::core::Err{::duetos::core::ErrorCode::NoDevice};
+#if defined(DUETOS_HOST_TEST)
+    bool host_fail_destroy = false;
+    {
+        std::lock_guard<std::mutex> bguard(g_host_backend_lock);
+        host_fail_destroy = g_host_fail_destroy_domain_id == domain_id;
+    }
+    if (host_fail_destroy)
+    {
+        // Injected backend failure that leaves the backend domain in place
+        // (the keep_slot path below puts the slot back to active).
+        destroy_r = ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
+    }
+    else
+#endif
     if (slot.vendor == IommuVendor::Intel)
     {
 #if !defined(DUETOS_HOST_TEST)
@@ -2274,10 +2298,13 @@ struct DmaIdClaim
     u16 segment;
     u16 device_bdf;
     u16 alias_bdf;       // == device_bdf when the function has no alias
-    u16 handle;          // own domain id; 0 while the attach holds the ids
+    u16 handle;          // own domain id; 0 while the attach holds the ids, and
+                         // again once a failed detach destroyed the own domain
     u16 alias_domain;    // 0 = no alias domain (or it is already destroyed)
     bool detach_busy;    // a DmaOpsDetach is tearing the domains down
     bool detach_pending; // a detach failed: ids stay reserved until a retry succeeds
+    u16 retry_handle;    // detach_pending with the own domain gone: the handle the
+                         // caller still holds, matched only by a DmaOpsDetach retry
 };
 
 constinit DmaIdClaim g_dma_id_claims[kIommuMaxDeviceDomains]{};
@@ -2442,7 +2469,7 @@ ClaimResult ClaimDmaIds(u16 segment, u16 bdf, u16 alias_bdf, u16* existing_handl
     {
         if (!c.used)
         {
-            c = DmaIdClaim{true, segment, bdf, alias_bdf, 0u, 0u, false, false};
+            c = DmaIdClaim{true, segment, bdf, alias_bdf, 0u, 0u, false, false, 0u};
             return ClaimResult::Claimed;
         }
     }
@@ -2477,6 +2504,13 @@ void DropDmaIds(u16 segment, u16 bdf)
     }
 }
 
+// Alias domain that mirrors live DMA handle `handle`, or 0. A claim matches
+// only through `handle`, which names a domain that still exists: a failed
+// detach that destroyed the own domain zeroes it (the value moves to
+// retry_handle), so a later function that is handed the same id by the
+// wrapped 16-bit cursor is never mirrored into the leftover alias domain. A
+// pending claim whose own domain survived keeps its handle, so an unmap
+// still reaches both domains.
 u16 AliasDomainOf(u16 handle)
 {
     if (handle == 0u)
@@ -2698,30 +2732,57 @@ bool DomainGone(const ::duetos::core::Result<void>& r)
     u16 bdf = 0u;
     u16 alias_domain = 0u;
     bool claimed = false;
+    bool own_already_gone = false;
     if (domain != 0u)
     {
         AliasLockGuard g;
+        // A claim whose own domain is live owns the handle. Only when there
+        // is none is this the retry of a detach that already destroyed its
+        // own domain (handle zeroed, the caller's value kept in retry_handle):
+        // the domain id may have been handed out again since, and the retry
+        // must not tear down the new holder's claim.
+        DmaIdClaim* found = nullptr;
         for (DmaIdClaim& c : g_dma_id_claims)
         {
             if (c.used && c.handle == domain)
             {
-                if (c.detach_busy)
-                    return ::duetos::core::Err{::duetos::core::ErrorCode::Busy}; // peer detach in flight
-                segment = c.segment;
-                bdf = c.device_bdf;
-                alias_domain = c.alias_domain;
-                // The handle stays so a retry after a failure finds the claim;
-                // ids stay reserved until both domains are gone.
-                c.detach_busy = true;
-                claimed = true;
+                found = &c;
                 break;
             }
+        }
+        if (found == nullptr)
+        {
+            for (DmaIdClaim& c : g_dma_id_claims)
+            {
+                if (c.used && c.handle == 0u && c.detach_pending && c.retry_handle == domain)
+                {
+                    found = &c;
+                    own_already_gone = true;
+                    break;
+                }
+            }
+        }
+        if (found != nullptr)
+        {
+            if (found->detach_busy)
+                return ::duetos::core::Err{::duetos::core::ErrorCode::Busy}; // peer detach in flight
+            segment = found->segment;
+            bdf = found->device_bdf;
+            alias_domain = found->alias_domain;
+            // The claim stays so a retry after a failure finds it; ids stay
+            // reserved until both domains are gone.
+            found->detach_busy = true;
+            claimed = true;
         }
     }
     ::duetos::core::Result<void> a{};
     if (alias_domain != 0u)
         a = IommuDestroyDeviceDomain(alias_domain, IommuDetachMode::FailClosed);
-    auto r = IommuDestroyDeviceDomain(domain, IommuDetachMode::FailClosed);
+    // On a retry with the own domain already destroyed, `domain` no longer
+    // names this claim's domain (it may be another function's by now).
+    ::duetos::core::Result<void> r{};
+    if (!own_already_gone)
+        r = IommuDestroyDeviceDomain(domain, IommuDetachMode::FailClosed);
     if (!claimed)
     {
         if (!a.has_value())
@@ -2729,12 +2790,13 @@ bool DomainGone(const ::duetos::core::Result<void>& r)
         return r;
     }
     const bool alias_gone = alias_domain == 0u || DomainGone(a);
-    const bool own_gone = DomainGone(r);
+    const bool own_gone = own_already_gone || DomainGone(r);
     {
         AliasLockGuard g;
         for (DmaIdClaim& c : g_dma_id_claims)
         {
-            if (c.used && c.segment == segment && c.device_bdf == bdf && c.handle == domain)
+            // detach_busy was set above by this call; a peer returns Busy.
+            if (c.used && c.segment == segment && c.device_bdf == bdf && c.detach_busy)
             {
                 if (alias_gone && own_gone)
                 {
@@ -2744,6 +2806,13 @@ bool DomainGone(const ::duetos::core::Result<void>& r)
                 {
                     if (alias_gone)
                         c.alias_domain = 0u;
+                    if (own_gone)
+                    {
+                        // The id is free for the allocator again: stop
+                        // answering to it as a live handle.
+                        c.handle = 0u;
+                        c.retry_handle = domain;
+                    }
                     c.detach_busy = false;
                     c.detach_pending = true;
                 }

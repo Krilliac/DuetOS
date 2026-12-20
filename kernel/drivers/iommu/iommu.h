@@ -660,6 +660,9 @@ void IommuSetEnableResultForHostTest(bool ok);
 void IommuSetIntrRemapWaitHwForHostTest(bool wait_hw_ready);
 /// Position the monotonic unified domain-id cursor (wrap tests at 0xFFFE).
 void IommuSetNextUnifiedDomainIdForHostTest(u16 next);
+/// Host test: IommuDestroyDeviceDomain(`domain_id`) fails with IoError and
+/// leaves the domain active, until cleared with 0 (or IommuResetForHostTest).
+void IommuFailDomainDestroyForHostTest(u16 domain_id);
 u64 IommuHostBackendDestroyCountForTest();
 /// Host test: DMA from `bdf` reaches the IOMMU as `alias_bdf` (same id
 /// clears). IommuResetForHostTest drops every injected alias and claim.

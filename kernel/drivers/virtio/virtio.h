@@ -81,16 +81,18 @@ void VirtioInputQuiesce();
 bool VirtioInputDetach(pci::DeviceAddress addr);
 bool VirtioScsiProbe(const VirtioPciLayout& L);
 void VirtioScsiQuiesce();
-bool VirtioScsiDetach(pci::DeviceAddress addr);
+VirtioDetachResult VirtioScsiDetach(pci::DeviceAddress addr);
 bool VirtioVsockProbe(const VirtioPciLayout& L);
 void VirtioVsockQuiesce();
 bool VirtioVsockDetach(pci::DeviceAddress addr);
 
 /// Detach a specific VirtIO PCI function by BDF (surprise removal or explicit
 /// hot-unplug). Bumps the VirtIO module generation and routes to the owning
-/// class driver's detach/quiesce path. Returns true if an attached function
-/// matched `addr`.
-bool VirtioPciDetachDevice(pci::DeviceAddress addr);
+/// class driver's detach/quiesce path. Never waits for an in-flight command
+/// (safe from UI dispatch): Detached when an attached function matched
+/// `addr` and was released, Busy when its driver is mid-command (nothing was
+/// torn down; retry), NotMine otherwise.
+VirtioDetachResult VirtioPciDetachDevice(pci::DeviceAddress addr);
 
 /// Boot-time self-test for VirtIO multiport console, SCSI/vsock ring builders,
 /// and PCI/MMIO surprise-removal guards. Safe to run when optional QEMU

@@ -7498,7 +7498,7 @@ host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "void QuiesceDe
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "bool UnwindFailedProbe" w3uc2_unwind_failed_probe)
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "bool VirtioBlkIsAttached" w3uc2_blk_is_attached)
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "bool VirtioBlkDetach" w3uc2_blk_detach)
-host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio.cpp "bool VirtioPciDetachDevice" w3uc2_pci_detach_device)
+host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio.cpp "VirtioDetachResult VirtioPciDetachDevice" w3uc2_pci_detach_device)
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio.cpp "::duetos::core::Result<void> VirtioShutdown" w3uc2_virtio_shutdown)
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_balloon.cpp "void VirtioBalloonQuiesce" w3uc2_balloon_quiesce)
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_vsock.cpp "void VirtioVsockQuiesce" w3uc2_vsock_quiesce)
@@ -7856,9 +7856,25 @@ target_link_libraries(test_iommu_bridge_alias PRIVATE Threads::Threads)
 add_host_test(amdvi_event_irq)
 target_compile_definitions(test_amdvi_event_irq PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_amdvi_event_irq PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/amdvi.cpp")
+# L18 (FL-l18-amd-event-irq-ratelimit, VT-d side): the fault IRQ masks a unit
+# that keeps faulting after a burst and VtdFaultPoll unmasks it.
+add_host_test(vtd_fault_irq_ratelimit)
+target_compile_definitions(test_vtd_fault_irq_ratelimit PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_vtd_fault_irq_ratelimit
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/iommu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd_paging.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/amdvi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/dmar.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/ivrs.cpp"
+)
+target_link_libraries(test_vtd_fault_irq_ratelimit PRIVATE Threads::Threads)
 # L18 (drivers-misc:virtio-scsi-serialisation): VirtioScsiExecute owns the one
 # request slot for the whole command; a timed-out command quiesces the adapter
-# instead of being republished over; Detach waits for an in-flight command.
+# instead of being republished over; Detach never frees under an in-flight
+# command (it reports Busy without sleeping, FL-l18-virtio-scsi-eject-blocks).
 # Links the real virtio_scsi.cpp (GNU inline asm and __atomic builtins, so not
 # under cl.exe) against a fake transport and real host threads.
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")

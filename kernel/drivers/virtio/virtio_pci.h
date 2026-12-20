@@ -68,6 +68,16 @@ enum class VirtioClass : u16
     kSocket = 19,
 };
 
+// Outcome of a single-function detach (Device Manager eject). The request
+// never sleeps: a driver whose device is in the middle of a command reports
+// Busy and nothing is torn down, so the caller can report it and retry.
+enum class VirtioDetachResult : u8
+{
+    NotMine,  // no attached function at this address
+    Busy,     // the function is attached but its driver is mid-command; retry
+    Detached, // the function was stopped and released
+};
+
 // Common-config status bits (virtio 1.0 §2.1).
 inline constexpr u8 kStatusAck = 0x01;
 inline constexpr u8 kStatusDriver = 0x02;

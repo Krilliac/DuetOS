@@ -269,6 +269,8 @@ const AmdViIommuInfo* AmdViGetIommu(u32 idx);
 
 /// Poll the Event Log ring on every discovered AMD-Vi IOMMU (process
 /// context; logs each event, prints what the event-log IRQ deferred).
+/// Opens a new event-IRQ burst window and re-arms a unit the rate limit
+/// masked.
 u32 AmdViPollEvents();
 
 /// AMD-Vi event-log interrupt handler (vector from AmdViArmEventIrq).
@@ -276,6 +278,8 @@ u32 AmdViPollEvents();
 /// drainer. Drains every unit through the same serialised path as
 /// AmdViPollEvents; I/O page faults go to the fault sink, other events are
 /// printed by the next AmdViPollEvents.
+/// Rate limited per unit (kAmdViEventIrqBurstPerPoll): a device that keeps
+/// faulting cannot hold the interrupt's CPU in drains.
 void AmdViHandleEventIrq();
 
 /// Give every enabled segment-0 unit with its event log on an event-log MSI
@@ -286,8 +290,16 @@ void AmdViHandleEventIrq();
 /// overflow); reporting stays at heartbeat cadence, same as VT-d.
 u32 AmdViArmEventIrq();
 
+/// Event-log IRQ drains that may take records from one unit between two
+/// AmdViPollEvents calls. The next one clears that unit's Control.EventIntEn
+/// and the handler stops draining it; the poll drains it and re-arms.
+inline constexpr u32 kAmdViEventIrqBurstPerPoll = 32u;
+
 /// Event-log interrupts taken since boot.
 u64 AmdViEventIrqCount();
+
+/// Times a unit's event-log interrupt was masked by the rate limit.
+u64 AmdViEventIrqThrottleCount();
 
 /// IO_PAGE_FAULT records drained by the event-log interrupt handler itself
 /// (not by a poll) since boot. Non-zero proves a fault arrived through the

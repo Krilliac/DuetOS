@@ -15,8 +15,11 @@
 //      flight; both complete and each gets its own data.
 //   3. A caller that waited while the owner timed out and quiesced fails
 //      closed without probing the zeroed layout.
-//   4. Detach waits for an in-flight command: nothing is freed before its
-//      copy-out.
+//   4. Detach never sleeps on an in-flight command and frees nothing under
+//      it: it reports Busy at once (FL-l18-virtio-scsi-eject-blocks; the
+//      Device Manager eject runs in UI dispatch), NotMine for another
+//      address, and Detached once the command finished. VirtioScsiPresent
+//      does not sleep either.
 //
 // Concurrency here is real (std::thread), but every case is ordered by
 // explicit handshakes, not by sleeps racing each other: the fake device
@@ -44,6 +47,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -502,10 +506,29 @@ void TestWaiterAfterTimeoutQuiesceFailsClosed()
     EXPECT_FALSE(VirtioScsiPresent());
 }
 
-// Case 4: Detach while a command is in flight waits for its copy-out; no page
-// is freed while the device still owns the slot.
-void TestDetachWaitsForInflightCommand()
+// Run `fn` on its own thread and wait (bounded) for it: false when it is
+// still blocked after two seconds. The thread is handed back so the caller
+// can unblock and join it (a pre-fix build sleeps on the exec gate).
+template <typename Fn> bool ReturnsWithoutSleeping(Fn fn, std::thread* out_thread)
 {
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    *out_thread = std::thread(
+        [fn, done]
+        {
+            fn();
+            done->store(true);
+        });
+    for (u32 i = 0u; i < 200u && !done->load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return done->load();
+}
+
+// Case 4: Detach while a command is in flight returns Busy without sleeping
+// and frees nothing; after the command it detaches. Pre-fix Detach (and
+// VirtioScsiPresent) slept on the exec gate for the rest of the command.
+void TestDetachIsBusyDuringInflightCommand()
+{
+    using duetos::drivers::virtio::VirtioDetachResult;
     Reset();
     Attach();
     SetMode(DeviceMode::Gated);
@@ -514,34 +537,47 @@ void TestDetachWaitsForInflightCommand()
     std::thread a([&] { a_ok = Inquiry(0xA1u, true); });
     EXPECT_TRUE(WaitPublishes(1u));
 
-    std::atomic<bool> detached{false};
-    std::atomic<bool> d_done{false};
     duetos::drivers::pci::DeviceAddress addr{};
     addr.bus = 0u;
     addr.device = 5u;
     addr.function = 0u;
-    std::thread d(
-        [&]
-        {
-            detached = VirtioScsiDetach(addr);
-            d_done = true;
-        });
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    EXPECT_FALSE(d_done.load()); // still waiting for the command to finish
+    duetos::drivers::pci::DeviceAddress other = addr;
+    other.device = 6u;
+
+    std::atomic<VirtioDetachResult> mine{VirtioDetachResult::Detached};
+    std::atomic<VirtioDetachResult> not_mine{VirtioDetachResult::Detached};
+    std::atomic<bool> present{false};
+    std::thread d;
+    std::thread n;
+    std::thread p;
+    EXPECT_TRUE(ReturnsWithoutSleeping([&] { mine = VirtioScsiDetach(addr); }, &d));
+    EXPECT_TRUE(ReturnsWithoutSleeping([&] { not_mine = VirtioScsiDetach(other); }, &n));
+    EXPECT_TRUE(ReturnsWithoutSleeping([&] { present = VirtioScsiPresent(); }, &p));
     {
         std::lock_guard<std::mutex> lk(g_dev_mu);
         EXPECT_EQ(g_frees, 0u);
+        EXPECT_EQ(g_parks, 0u); // the device was not stopped under the command
     }
 
     Release();
     a.join();
     d.join();
+    n.join();
+    p.join();
 
-    EXPECT_TRUE(a_ok.load());
-    EXPECT_TRUE(detached.load());
+    EXPECT_TRUE(mine.load() == VirtioDetachResult::Busy);
+    EXPECT_TRUE(not_mine.load() == VirtioDetachResult::NotMine);
+    EXPECT_TRUE(present.load());
+    EXPECT_TRUE(a_ok.load()); // the command finished with its own data
     EXPECT_EQ(g_frees_while_outstanding, 0u);
+
+    // The retry after the command detaches.
+    EXPECT_TRUE(VirtioScsiPresent());
+    EXPECT_TRUE(VirtioScsiDetach(other) == VirtioDetachResult::NotMine);
+    EXPECT_TRUE(VirtioScsiDetach(addr) == VirtioDetachResult::Detached);
     EXPECT_EQ(g_parks, 1u);
     EXPECT_FALSE(VirtioScsiPresent());
+    EXPECT_TRUE(VirtioScsiDetach(addr) == VirtioDetachResult::NotMine);
 }
 
 } // namespace
@@ -551,6 +587,6 @@ int main()
     TestTimeoutQuiescesAndNextCallFailsClosed();
     TestSecondCallerWaitsForFirst();
     TestWaiterAfterTimeoutQuiesceFailsClosed();
-    TestDetachWaitsForInflightCommand();
+    TestDetachIsBusyDuringInflightCommand();
     return finish_main("virtio_scsi_exec");
 }

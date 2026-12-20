@@ -74,6 +74,31 @@ constinit bool g_event_drain_pending[kMaxAmdViIommus]{};
 constinit u64 g_event_irq_count = 0ULL;
 // IO_PAGE_FAULT records the event-log IRQ itself drained (not the poll).
 constinit u64 g_event_irq_fault_count = 0ULL;
+// Event-log IRQ rate limit (FL-l18-amd-event-irq-ratelimit). The MSI is
+// pinned to one CPU and a device that keeps faulting raises one interrupt
+// per record, so each unit gets kAmdViEventIrqBurstPerPoll record-carrying
+// IRQ drains per poll interval; past that the handler clears
+// Control.EventIntEn and stops draining the unit, and the next
+// AmdViPollEvents (heartbeat, 5 s) drains it and re-arms. An IRQ that finds
+// no record does not count: it costs four register reads and is not
+// device-triggered (QEMU's amd-iommu raises the MSI per COMPLETION_WAIT).
+// window: lock-free counter. throttled / rearm: written under g_ctrl_lock,
+// throttled is also read lock-free by the handler.
+constinit u32 g_event_irq_window[kMaxAmdViIommus]{};
+constinit bool g_event_irq_throttled[kMaxAmdViIommus]{};
+constinit bool g_event_irq_rearm[kMaxAmdViIommus]{}; // EventIntEn was set when throttled
+constinit u64 g_event_irq_throttle_count = 0ULL;
+// Serialises every read-modify-write of the Control register (enable,
+// disable, arm, IRQ throttle, poll re-arm). Leaf lock: only register reads
+// and writes run under it; IRQ-disabling in the kernel, so the throttle may
+// take it from the event-log interrupt.
+#if defined(DUETOS_HOST_TEST)
+std::mutex g_ctrl_lock;
+using CtrlLockGuard = std::lock_guard<std::mutex>;
+#else
+constinit sync::SpinLock g_ctrl_lock{};
+using CtrlLockGuard = sync::SpinLockGuard;
+#endif
 // Last non-page-fault event drained by the IRQ (which writes no serial),
 // printed by the next AmdViPollEvents. Relaxed field stores: a torn pair
 // costs one diagnostic line, never correctness.
@@ -84,6 +109,9 @@ constinit u64 g_deferred_event_q1 = 0ULL;
 constinit u8 g_event_irq_vector = 0u;              // 0 = not armed: heartbeat polling only
 constinit bool g_event_irq_reported = false;       // process context only
 constinit bool g_event_irq_fault_reported = false; // process context only
+constinit u64 g_event_irq_throttle_reported = 0ULL; // process context only
+constexpr u32 kEventIrqThrottleLogBurst = 4u;       // throttle lines per boot
+constinit u32 g_event_irq_throttle_lines = 0u;      // process context only
 #endif
 
 // IOAPIC remapping state (AmdViEnableIoapicRemapWithIds / the RTE hook).
@@ -1171,8 +1199,72 @@ void ReportIrqDrainedEvents()
         SerialWriteDec(static_cast<u32>(__atomic_load_n(&g_event_irq_fault_count, __ATOMIC_RELAXED)));
         arch::SerialWrite("\n");
     }
+    const u64 throttles = __atomic_load_n(&g_event_irq_throttle_count, __ATOMIC_RELAXED);
+    if (throttles != g_event_irq_throttle_reported && g_event_irq_throttle_lines < kEventIrqThrottleLogBurst)
+    {
+        g_event_irq_throttle_reported = throttles;
+        ++g_event_irq_throttle_lines;
+        arch::SerialWrite("[amdvi] event irq storm: interrupt masked until this poll, re-armed (throttles=");
+        SerialWriteDec(static_cast<u32>(throttles));
+        arch::SerialWrite(")\n");
+    }
 }
 #endif
+
+// Event-log IRQ context: unit `idx` used up its burst. Mask its event
+// interrupt; AmdViPollEvents drains the unit and re-arms.
+void ThrottleEventIrq(u32 idx)
+{
+    using namespace amdvi;
+    CtrlLockGuard guard(g_ctrl_lock);
+    if (g_event_irq_throttled[idx])
+        return;
+    void* mmio = g_iommus[idx].register_mmio;
+    const u64 ctrl = ReadReg64(mmio, kRegControl);
+    const bool was_armed = (ctrl & kCtrlEventIntEn) != 0ULL;
+    if (was_armed)
+        WriteReg64(mmio, kRegControl, ctrl & ~kCtrlEventIntEn);
+    g_event_irq_rearm[idx] = was_armed;
+    __atomic_store_n(&g_event_irq_throttled[idx], true, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_event_irq_throttle_count, 1ULL, __ATOMIC_RELAXED);
+}
+
+// Process context (AmdViPollEvents), before the unit is drained: open a new
+// burst window and, when the IRQ throttled the unit, set EventIntEn again.
+// A unit that was disabled meanwhile (IommuEn or EventLogEn clear) is left
+// alone.
+void RearmEventIrq(u32 idx)
+{
+    using namespace amdvi;
+    __atomic_store_n(&g_event_irq_window[idx], 0u, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&g_event_irq_throttled[idx], __ATOMIC_ACQUIRE))
+        return;
+    CtrlLockGuard guard(g_ctrl_lock);
+    if (!g_event_irq_throttled[idx])
+        return;
+    __atomic_store_n(&g_event_irq_window[idx], 0u, __ATOMIC_RELEASE);
+    void* mmio = g_iommus[idx].register_mmio;
+    constexpr u64 kLive = kCtrlIommuEn | kCtrlEventLogEn;
+    if (g_event_irq_rearm[idx] && mmio != nullptr)
+    {
+        const u64 ctrl = ReadReg64(mmio, kRegControl);
+        if ((ctrl & kLive) == kLive)
+            WriteReg64(mmio, kRegControl, ctrl | kCtrlEventIntEn);
+    }
+    g_event_irq_rearm[idx] = false;
+    __atomic_store_n(&g_event_irq_throttled[idx], false, __ATOMIC_RELEASE);
+}
+
+// Caller holds g_ctrl_lock. The unit behind `mmio` is being disabled or
+// reprogrammed: a pending throttle must not set EventIntEn on it later.
+void ForgetEventIrqThrottleLocked(const void* mmio)
+{
+    for (u32 i = 0u; i < kMaxAmdViIommus; ++i)
+    {
+        if (g_iommus[i].register_mmio == mmio)
+            g_event_irq_rearm[i] = false;
+    }
+}
 
 } // namespace
 
@@ -1189,7 +1281,21 @@ void AmdViHandleEventIrq()
     __atomic_add_fetch(&g_event_irq_count, 1ULL, __ATOMIC_RELAXED);
     const u32 count = __atomic_load_n(&g_iommu_count, __ATOMIC_ACQUIRE);
     for (u32 i = 0u; i < count; ++i)
-        (void)DrainUnitSerialized(i, /*from_irq=*/true);
+    {
+        // A throttled unit waits for the next poll: no drain here, so an
+        // interrupt source that ignores EventIntEn still costs O(1) per IRQ.
+        if (__atomic_load_n(&g_event_irq_throttled[i], __ATOMIC_ACQUIRE))
+            continue;
+        if (DrainUnitSerialized(i, /*from_irq=*/true) == 0u)
+            continue;
+        if (__atomic_add_fetch(&g_event_irq_window[i], 1u, __ATOMIC_ACQ_REL) > kAmdViEventIrqBurstPerPoll)
+            ThrottleEventIrq(i);
+    }
+}
+
+u64 AmdViEventIrqThrottleCount()
+{
+    return __atomic_load_n(&g_event_irq_throttle_count, __ATOMIC_RELAXED);
 }
 
 u64 AmdViEventIrqCount()
@@ -1247,8 +1353,7 @@ u32 AmdViArmEventIrq()
         AmdViIommuInfo& info = g_iommus[i];
         if (!info.enabled || info.register_mmio == nullptr || info.event_log_virt == nullptr || info.pci_segment != 0u)
             continue;
-        u64 ctrl = ReadReg64(info.register_mmio, kRegControl);
-        if ((ctrl & kCtrlEventLogEn) == 0u)
+        if ((ReadReg64(info.register_mmio, kRegControl) & kCtrlEventLogEn) == 0u)
             continue;
         const pci::DeviceAddress addr{static_cast<u8>(info.device_id >> 8u),
                                       static_cast<u8>((info.device_id >> 3u) & 0x1Fu),
@@ -1260,9 +1365,14 @@ u32 AmdViArmEventIrq()
             arch::SerialWrite("\n");
             continue;
         }
-        ctrl |= kCtrlEventIntEn;
-        WriteReg64(info.register_mmio, kRegControl, ctrl);
-        info.control_raw = ctrl;
+        {
+            CtrlLockGuard guard(g_ctrl_lock);
+            const u64 ctrl = ReadReg64(info.register_mmio, kRegControl);
+            if ((ctrl & kCtrlEventLogEn) == 0u)
+                continue; // disabled since the check above
+            WriteReg64(info.register_mmio, kRegControl, ctrl | kCtrlEventIntEn);
+            info.control_raw = ctrl | kCtrlEventIntEn;
+        }
         ++armed;
     }
     if (armed == 0u)
@@ -1292,9 +1402,13 @@ u32 AmdViArmEventIrq()
     if (mmio == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
 
-    u64 ctrl = ReadReg64(mmio, kRegControl);
-    ctrl &= ~(kCtrlIommuEn | kCtrlCmdBufEn | kCtrlEventLogEn | kCtrlEventIntEn | kCtrlPprLogEn | kCtrlPprEn);
-    WriteReg64(mmio, kRegControl, ctrl);
+    {
+        CtrlLockGuard guard(g_ctrl_lock);
+        u64 ctrl = ReadReg64(mmio, kRegControl);
+        ctrl &= ~(kCtrlIommuEn | kCtrlCmdBufEn | kCtrlEventLogEn | kCtrlEventIntEn | kCtrlPprLogEn | kCtrlPprEn);
+        WriteReg64(mmio, kRegControl, ctrl);
+        ForgetEventIrqThrottleLocked(mmio);
+    }
 
     if (wait_hw_ready)
     {
@@ -1441,9 +1555,12 @@ namespace
     }
 
     // 1. Ensure translation, command buffer, and event log are halted before reprogramming bases.
-    u64 ctrl = ReadReg64(mmio, kRegControl);
-    ctrl &= ~(kCtrlIommuEn | kCtrlCmdBufEn | kCtrlEventLogEn);
-    WriteReg64(mmio, kRegControl, ctrl);
+    {
+        CtrlLockGuard guard(g_ctrl_lock);
+        u64 ctrl = ReadReg64(mmio, kRegControl);
+        ctrl &= ~(kCtrlIommuEn | kCtrlCmdBufEn | kCtrlEventLogEn);
+        WriteReg64(mmio, kRegControl, ctrl);
+    }
 
     // 2. Program Device Table, Command Buffer, and Event Log base registers.
     WriteReg64(mmio, kRegDeviceTableBase, desired_devtab);
@@ -1468,9 +1585,13 @@ namespace
     // from firmware are dropped by the invalidation right below, and if that
     // cannot be confirmed translation is switched off again (no half-enabled
     // IOMMU behind a "leaving translation off" log line).
-    const u64 final_ctrl =
-        ctrl | kCtrlEventLogEn | kCtrlCmdBufEn | kCtrlCoherent | kCtrlPassPw | kCtrlResPassPw | kCtrlIommuEn;
-    WriteReg64(mmio, kRegControl, final_ctrl);
+    u64 final_ctrl = 0ULL;
+    {
+        CtrlLockGuard guard(g_ctrl_lock);
+        final_ctrl = ReadReg64(mmio, kRegControl) | kCtrlEventLogEn | kCtrlCmdBufEn | kCtrlCoherent | kCtrlPassPw |
+                     kCtrlResPassPw | kCtrlIommuEn;
+        WriteReg64(mmio, kRegControl, final_ctrl);
+    }
     if ((ReadReg64(mmio, kRegControl) & kCtrlIommuEn) == 0ULL)
         return ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
     auto ready_r = AmdViInvalidateAfterEnable(info, wait_hw_ready);
@@ -1573,7 +1694,12 @@ u32 AmdViPollEvents()
 
     u32 total = 0u;
     for (u32 i = 0; i < g_iommu_count; ++i)
+    {
+        // Re-arm before the drain: a record logged in between is either
+        // drained right here or raises the interrupt again.
+        RearmEventIrq(i);
         total += DrainUnitSerialized(i, /*from_irq=*/false);
+    }
 #if !defined(DUETOS_HOST_TEST)
     ReportIrqDrainedEvents();
 #endif
@@ -3781,6 +3907,16 @@ void AmdViEventIrqResetForHostTest()
     __atomic_store_n(&g_event_irq_count, 0ULL, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_event_irq_fault_count, 0ULL, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_deferred_event_count, 0u, __ATOMIC_SEQ_CST);
+    {
+        CtrlLockGuard guard(g_ctrl_lock);
+        for (u32 i = 0u; i < kMaxAmdViIommus; ++i)
+        {
+            __atomic_store_n(&g_event_irq_window[i], 0u, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&g_event_irq_throttled[i], false, __ATOMIC_SEQ_CST);
+            g_event_irq_rearm[i] = false;
+        }
+    }
+    __atomic_store_n(&g_event_irq_throttle_count, 0ULL, __ATOMIC_SEQ_CST);
 }
 
 u32 AmdViDeferredEventCountForHostTest()

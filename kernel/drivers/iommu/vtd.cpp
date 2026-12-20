@@ -103,6 +103,29 @@ constinit bool g_fault_irq_armed = false;
 
 constexpr u64 kMaxIrqSerialFaultLogs = 8;
 
+// Fault-IRQ rate limit (same rule as the AMD-Vi event-log IRQ). The fault
+// event MSI is pinned to the BSP; a device that keeps faulting gets
+// kVtdFaultIrqBurstPerPoll record-carrying IRQ drains per unit per poll
+// interval. Past that the handler sets FECTL.IM and stops draining the unit;
+// the next VtdFaultPoll (heartbeat, 5 s) unmasks and drains it.
+// window: lock-free counter. masked / unmask: written under g_fectl_lock
+// (leaf lock, register access only, IRQ-disabling in the kernel); masked is
+// also read lock-free by the handler.
+constinit u32 g_fault_irq_window[kMaxIommus]{};
+constinit bool g_fault_irq_masked[kMaxIommus]{};
+constinit bool g_fault_irq_unmask[kMaxIommus]{}; // FECTL.IM was clear when throttled
+constinit u64 g_fault_irq_throttle_count = 0;
+#if defined(DUETOS_HOST_TEST)
+std::mutex g_fectl_lock;
+using FectlLockGuard = std::lock_guard<std::mutex>;
+#else
+constinit sync::SpinLock g_fectl_lock{};
+using FectlLockGuard = sync::SpinLockGuard;
+constexpr u32 kFaultIrqThrottleLogBurst = 4u;      // throttle lines per boot
+constinit u64 g_fault_irq_throttle_reported = 0;   // process context only
+constinit u32 g_fault_irq_throttle_lines = 0u;     // process context only
+#endif
+
 // IRQ-safe snapshot synchronization for g_last_fault_record (zero logging while held).
 // Fault sink (iommu.cpp's lock-free ring). Read with an acquire load from
 // the IRQ path; written once at enable time.
@@ -337,6 +360,42 @@ void LogIommuSummary(u32 idx, const VtdIommuInfo& info)
 #endif
 
 u32 FindUnitIndex(const VtdIommuInfo& info);
+
+// Fault IRQ context: unit `idx` used up its burst.
+void ThrottleFaultIrq(u32 idx)
+{
+    using namespace vtd;
+    FectlLockGuard guard(g_fectl_lock);
+    if (g_fault_irq_masked[idx])
+        return;
+    void* mmio = g_iommus[idx].register_mmio;
+    const bool was_unmasked = (ReadReg32(mmio, kRegFectl) & kFectlIm) == 0u;
+    if (was_unmasked)
+        WriteReg32(mmio, kRegFectl, kFectlIm);
+    g_fault_irq_unmask[idx] = was_unmasked;
+    __atomic_store_n(&g_fault_irq_masked[idx], true, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_fault_irq_throttle_count, 1ULL, __ATOMIC_RELAXED);
+}
+
+// Process context (VtdFaultPoll), before the unit is drained: open a new
+// burst window and unmask a unit the rate limit masked.
+void RearmFaultIrq(u32 idx)
+{
+    using namespace vtd;
+    __atomic_store_n(&g_fault_irq_window[idx], 0u, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&g_fault_irq_masked[idx], __ATOMIC_ACQUIRE))
+        return;
+    FectlLockGuard guard(g_fectl_lock);
+    if (!g_fault_irq_masked[idx])
+        return;
+    __atomic_store_n(&g_fault_irq_window[idx], 0u, __ATOMIC_RELEASE);
+    void* mmio = g_iommus[idx].register_mmio;
+    if (g_fault_irq_unmask[idx] && mmio != nullptr)
+        WriteReg32(mmio, kRegFectl, 0u);
+    g_fault_irq_unmask[idx] = false;
+    __atomic_store_n(&g_fault_irq_masked[idx], false, __ATOMIC_RELEASE);
+}
+
 void TryServiceQueueErrors(u32 unit);
 
 // Read FSTS + the fault-record buffer, log + clear any pending DMA
@@ -2120,7 +2179,15 @@ void VtdArmFaultIrqOnMmio(const VtdIommuInfo& info, u32 bsp_apic_id, u8 vector)
             WriteReg32(mmio, kRegFsts, qerr);
     }
 
-    // 4. Unmask primary fault event interrupt (IM bit 31 = 0).
+    // 4. Unmask primary fault event interrupt (IM bit 31 = 0). A rate-limit
+    //    mask taken before this re-arm is void: the unit starts a new window.
+    FectlLockGuard guard(g_fectl_lock);
+    if (const u32 unit = FindUnitIndex(info); unit < kMaxIommus)
+    {
+        g_fault_irq_unmask[unit] = false;
+        __atomic_store_n(&g_fault_irq_masked[unit], false, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_fault_irq_window[unit], 0u, __ATOMIC_RELEASE);
+    }
     WriteReg32(mmio, kRegFectl, 0u);
 }
 
@@ -2213,8 +2280,14 @@ void VtdHandleFaultIrq()
         VtdFaultRecord last{};
         bool overflow = false;
         const bool may_log = AtomicLoadU64(&g_fault_irq_serial_logs) < kMaxIrqSerialFaultLogs;
-        const u32 drained = VtdDrainFaultsOnMmio(g_iommus[i], &last, &overflow, /*log_serial=*/may_log);
+        // A rate-limited unit waits for the next VtdFaultPoll (no drain).
+        const bool masked = __atomic_load_n(&g_fault_irq_masked[i], __ATOMIC_ACQUIRE);
+        const u32 drained =
+            masked ? 0u : VtdDrainFaultsOnMmio(g_iommus[i], &last, &overflow, /*log_serial=*/may_log);
         TryServiceQueueErrors(i);
+        if (drained > 0 &&
+            __atomic_add_fetch(&g_fault_irq_window[i], 1u, __ATOMIC_ACQ_REL) > kVtdFaultIrqBurstPerPoll)
+            ThrottleFaultIrq(i);
         if (drained > 0)
         {
             AtomicAddU64(&g_faults_drained_total, drained);
@@ -2316,7 +2389,28 @@ void VtdFaultPoll()
     if (!VtdAvailable())
         return;
     for (u32 i = 0; i < g_iommu_count; ++i)
+    {
+        // Unmask before the drain: a fault recorded in between is either
+        // drained right here or raises the interrupt again.
+        RearmFaultIrq(i);
         LogAndClearFaults(g_iommus[i], /*report_clean=*/false);
+    }
+#if !defined(DUETOS_HOST_TEST)
+    const u64 throttles = __atomic_load_n(&g_fault_irq_throttle_count, __ATOMIC_RELAXED);
+    if (throttles != g_fault_irq_throttle_reported && g_fault_irq_throttle_lines < kFaultIrqThrottleLogBurst)
+    {
+        g_fault_irq_throttle_reported = throttles;
+        ++g_fault_irq_throttle_lines;
+        arch::SerialWrite("[vtd] fault irq storm: interrupt masked until this poll, re-armed (throttles=");
+        SerialWriteDec(static_cast<u32>(throttles));
+        arch::SerialWrite(")\n");
+    }
+#endif
+}
+
+u64 VtdFaultIrqThrottleCount()
+{
+    return __atomic_load_n(&g_fault_irq_throttle_count, __ATOMIC_RELAXED);
 }
 
 void VtdFaultSelfTest()
@@ -2440,6 +2534,16 @@ void VtdResetForHostTest()
     std::atomic_ref<u64>(g_faults_drained_total).store(0ULL, std::memory_order_relaxed);
     std::atomic_ref<u64>(g_fault_overflows_total).store(0ULL, std::memory_order_relaxed);
     std::atomic_ref<u64>(g_fault_irq_serial_logs).store(0ULL, std::memory_order_relaxed);
+    {
+        FectlLockGuard guard(g_fectl_lock);
+        for (u32 i = 0u; i < kMaxIommus; ++i)
+        {
+            __atomic_store_n(&g_fault_irq_window[i], 0u, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&g_fault_irq_masked[i], false, __ATOMIC_SEQ_CST);
+            g_fault_irq_unmask[i] = false;
+        }
+    }
+    __atomic_store_n(&g_fault_irq_throttle_count, 0ULL, __ATOMIC_SEQ_CST);
     StoreLastFaultRecord(VtdFaultRecord{});
     g_fault_irq_vector = kVtdFaultIrqVector;
     g_fault_irq_installed = false;
