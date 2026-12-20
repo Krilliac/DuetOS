@@ -79,6 +79,7 @@ void TestMulticastReplyUnchanged()
     EXPECT_EQ(rl2, rl);
 }
 
+// The reply for a legacy query must be exactly header + echoed question + answer.
 void TestLegacyUnicastCapacity()
 {
     const u8 ip4[4] = {10u, 0u, 2u, 15u};
