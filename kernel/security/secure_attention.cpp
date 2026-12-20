@@ -266,8 +266,8 @@ SakResult SecureAttentionRun()
             CompositorUnlock();
         }
 
-        const SakMenuAction act = SakMenuKey(ev.code, ev.is_release, ev.source, view.pending, view.session,
-                                             duetos::core::LoginIsActive());
+        const SakMenuAction act =
+            SakMenuKey(ev.code, ev.is_release, ev.source, view.pending, view.session, duetos::core::LoginIsActive());
         if (act == SakMenuAction::None)
             continue;
         if (act == SakMenuAction::YieldToGate)
