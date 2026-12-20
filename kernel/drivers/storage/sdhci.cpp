@@ -165,8 +165,8 @@ SdhciStatus SwitchFunction(SdhciController* ctrl, u32 arg, bool* switched)
     Write16(ctrl, reg::kBlockSize, static_cast<u16>(kSdSwitchStatusBytes));
     Write16(ctrl, reg::kBlockCount, 1u);
     Write16(ctrl, reg::kTransferMode, xfer_mode::kDataRead);
-    const u16 flags = static_cast<u16>(cmd_reg::kResp48 | cmd_reg::kCrcCheckEn | cmd_reg::kIndexCheckEn |
-                                       cmd_reg::kDataPresent);
+    const u16 flags =
+        static_cast<u16>(cmd_reg::kResp48 | cmd_reg::kCrcCheckEn | cmd_reg::kIndexCheckEn | cmd_reg::kDataPresent);
     u32 resp[4] = {};
     const SdhciStatus st = SendCommand(ctrl, kCmdSwitchFunc, arg, flags, resp);
     if (st != SdhciStatus::Ok)
