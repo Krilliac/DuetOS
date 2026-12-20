@@ -3,9 +3,10 @@
 
 Pins:
   - SysV MQ (`DoMsgget`/`DoMsgsnd`/`DoMsgrcv`/`DoMsgctl`) owner_pid + kCapDebug
-    gating and IPC_PRIVATE cross-process isolation in `msg_queues.cpp`.
-  - POSIX MQ (`DoMqOpen`/`DoMqUnlink`) owner_pid + kCapDebug gating in
-    `msg_queues.cpp`.
+    gating (IPC_RMID by a non-creator: kCapServiceControl) and IPC_PRIVATE
+    cross-process isolation in `msg_queues.cpp`.
+  - POSIX MQ (`DoMqOpen`/`DoMqUnlink`) owner_pid gating; unlink by a
+    non-creator needs kCapServiceControl, in `msg_queues.cpp`.
   - Linux keyrings (`keyrings.cpp`): zero raw arch::Cli/Sti, full g_keyring_lock
     synchronization with zero uaccess/logging while locked, volatile payload
     scrubbing, and process-exit reclamation wired via
@@ -134,7 +135,7 @@ class LinuxMqKeyringIsolationContract(unittest.TestCase):
         self.assertIn("q.owner_pid = owner_pid;", alloc)
 
         msgget = function_body(self.msg_src, r"i64\s+DoMsgget")
-        require_order(msgget, "CurrentProcess()", "SysvMqAlloc(ikey, p->pid)")
+        require_order(msgget, "CurrentProcess()", "SysvMqAlloc(ikey, p->pid, scope)")
 
         for sig in (r"i64\s+DoMsgsnd", r"i64\s+DoMsgrcv"):
             body = function_body(self.msg_src, sig)
@@ -160,14 +161,14 @@ class LinuxMqKeyringIsolationContract(unittest.TestCase):
         self.assertIn("q.owner_pid = owner_pid;", alloc)
 
         mq_open = function_body(self.msg_src, r"i64\s+DoMqOpen")
-        self.assertIn("p->pid)", mq_open)
+        self.assertIn("p->pid, scope)", mq_open)
 
         unlink = function_body(self.msg_src, r"i64\s+DoMqUnlink")
         require_order(
             unlink,
             "CopyUserCString",
             "CurrentProcess()",
-            "ProcessHasCap(p, core::kCapDebug)",
+            "ProcessHasCap(p, core::kCapServiceControl)",
             "SpinLockAcquire(g_posix_lock)",
             "q.owner_pid == p->pid",
             "return kEPERM;",

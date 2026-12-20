@@ -8217,3 +8217,18 @@ target_compile_definitions(
     test_lgwin_pe32_residual
     PRIVATE LGWIN_K32_32_SRC="${CMAKE_SOURCE_DIR}/../../userland/libs/kernel32_32/kernel32_32.c"
 )
+# LSEC-sec-boundary: spawned children inherit min(parent frames) and the parent's remaining ticks (pure policy + source contract).
+add_host_test(spawn_budget_inherit)
+add_test(NAME spawn_budget_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-spawn-budget-contract.py")
+
+# LSEC-sec-boundary: kCapDebug is not a total cap - the debug-access subset rule (pure policy + source contract).
+add_host_test(debug_access_policy)
+add_test(NAME debug_handle_authority_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-debug-handle-authority-contract.py")
+
+# LSEC-sec-boundary: a ring-3 process needs a foreground right (own active window, kCapInput or a one-shot grant) to take the active window.
+add_host_test(win32_foreground_policy)
+add_test(NAME win32_foreground_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-win32-foreground-contract.py")
+
+# LSEC-sec-boundary: Linux SysV/POSIX IPC namespaces are per-ResourceDomain (pure three-state access policy + source contract).
+add_host_test(linux_ipc_scope)
+add_test(NAME linux_ipc_scope_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-linux-ipc-scope-contract.py")

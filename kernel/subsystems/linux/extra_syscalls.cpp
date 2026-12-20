@@ -2025,6 +2025,7 @@ i64 DoOpenByHandleAt(u64 mount_fd, u64 user_handle, u64 flags)
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEPERM;
+    // debug-access: not-required (privileged filesystem handle lookup; no foreign process involved)
     if (!core::ProcessHasCap(p, core::kCapDebug))
     {
         core::RecordSandboxDenial(core::kCapDebug);

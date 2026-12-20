@@ -313,6 +313,10 @@ jobs:
           python3 tools/test/test-bootslot-grubenv-contract.py
           python3 tools/test/test-grub-default-entry-contract.py
           python3 tools/test/test-grub-heap-headroom-contract.py
+          python3 tools/test/test-spawn-budget-contract.py
+          python3 tools/test/test-debug-handle-authority-contract.py
+          python3 tools/test/test-win32-foreground-contract.py
+          python3 tools/test/test-linux-ipc-scope-contract.py
           python3 tools/test/test-hid-report-limits-contract.py
           python3 tools/test/test-iommu-vtd-init-contract.py
           python3 tools/test/test-irq-vector-free-contract.py

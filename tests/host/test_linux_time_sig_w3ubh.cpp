@@ -319,6 +319,11 @@ u64 RecordSandboxDenial(Cap)
 {
     return 0;
 }
+// Every cap is held here (see ProcessHasCap), so the subset rule always passes.
+bool ProcessMayDebug(const Process*, const Process*)
+{
+    return true;
+}
 void ProcessRelease(Process*) {}
 void ProcessLinuxCpuTimes(const Process*, LinuxCpuTimes* out)
 {

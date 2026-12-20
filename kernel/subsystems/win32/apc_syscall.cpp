@@ -258,6 +258,13 @@ void DoQueueUserApc(arch::TrapFrame* frame)
             frame->rax = kBadResult;
             return;
         }
+        // An APC runs code in the target thread with the target's authority.
+        if (!core::ProcessMayDebug(caller, target))
+        {
+            core::ProcessRelease(target);
+            frame->rax = kBadResult;
+            return;
+        }
         bool queued = false;
         if (mm::IsUserAddressRangeForMode(pfn, 1, target->user_is_pe32))
         {

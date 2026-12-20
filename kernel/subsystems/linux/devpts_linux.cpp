@@ -1136,6 +1136,7 @@ i64 LinuxDevPtsOpen(core::Process* p, const char* canon_path, u64 flags)
         return kDevPtsErrInval;
     }
 
+    // debug-access: not-required (pty administration privilege; no access to another process memory or registers)
     const bool privileged = core::ProcessHasCap(p, core::kCapServiceControl) || core::ProcessHasCap(p, core::kCapDebug);
 
     u8 subkind = 0u;

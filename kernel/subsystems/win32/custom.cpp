@@ -926,6 +926,7 @@ void DoCustom(arch::TrapFrame* frame)
         const bool is_self = IsSelfProcessHandle(handle);
         if (!is_self)
         {
+            // debug-access: not-required (read-only image-path metadata; opening the handle already required the rule)
             target_ref.Reset(core::ProcessLookupWin32ProcessHandleRetained(proc, handle));
             target = target_ref.Get();
             if (target == nullptr)

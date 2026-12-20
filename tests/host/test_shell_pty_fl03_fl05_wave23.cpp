@@ -42,6 +42,7 @@
 #include "i18n/locale_table.h"
 #include "proc/cgroup.h"
 #include "proc/cgroup_fs.h"
+#include "proc/debug_access_policy.h"
 #include "proc/process.h"
 #include "sched/sched.h"
 #include "subsystems/linux/cgroup_linux.h"
@@ -173,6 +174,25 @@ u64 RecordSandboxDenial(Cap cap)
     ++g_cg_env.denial_count;
     g_cg_env.last_denied_cap = cap;
     return g_cg_env.denial_count;
+}
+
+// The production subset rule (proc/debug_access_policy.h) over the fixture's
+// caps; effective == ceiling here.
+bool ProcessMayDebug(const Process* caller, const Process* target)
+{
+    if (caller == nullptr || target == nullptr)
+    {
+        return false;
+    }
+    if (caller == target)
+    {
+        return true;
+    }
+    const auto c = g_cg_env.proc_caps.find(caller);
+    const auto t = g_cg_env.proc_caps.find(target);
+    const u64 caller_bits = c == g_cg_env.proc_caps.end() ? 0ULL : c->second.bits;
+    const u64 target_bits = t == g_cg_env.proc_caps.end() ? 0ULL : t->second.bits;
+    return DebugAccessAllowed(caller_bits, caller_bits, target_bits, target_bits, 1ULL << static_cast<u32>(kCapDebug));
 }
 
 bool LinuxFdPrepare(LinuxFdPrepared* prepared, const Process::LinuxFd& payload, ipc::KObject* owned_kfile,
@@ -464,24 +484,24 @@ void TestFl05LinuxCgroupWriteKernel()
     // FL-05 core regression: kernel-sourced write (`sendfile`/`copy_file_range`)
     // of a nonexistent/dead PID into `cgroup.procs` MUST fail with `-ESRCH` (-3)
     // and must NOT attach that dead PID to the cgroup!
-    EXPECT_EQ(LinuxCgroupWriteKernel(procs_snap, "99999\n", 6u), -3);
+    EXPECT_EQ(LinuxCgroupWriteKernel(admin.get(), procs_snap, "99999\n", 6u), -3);
     EXPECT_EQ(g_cg_env.process_ref_balance, 0);
 
     char read_buf[64] = {};
     EXPECT_EQ(LinuxCgroupReadKernel(procs_snap, 0ULL, read_buf, sizeof(read_buf)), 0);
 
     // Malformed & out-of-range PIDs rejected strictly before touching cgroup state.
-    EXPECT_EQ(LinuxCgroupWriteKernel(procs_snap, "0\n", 2u), -22);
-    EXPECT_EQ(LinuxCgroupWriteKernel(procs_snap, "-5\n", 3u), -22);
-    EXPECT_EQ(LinuxCgroupWriteKernel(procs_snap, "abc\n", 4u), -22);
-    EXPECT_EQ(LinuxCgroupWriteKernel(procs_snap, "201 extra\n", 10u), -22);
+    EXPECT_EQ(LinuxCgroupWriteKernel(admin.get(), procs_snap, "0\n", 2u), -22);
+    EXPECT_EQ(LinuxCgroupWriteKernel(admin.get(), procs_snap, "-5\n", 3u), -22);
+    EXPECT_EQ(LinuxCgroupWriteKernel(admin.get(), procs_snap, "abc\n", 4u), -22);
+    EXPECT_EQ(LinuxCgroupWriteKernel(admin.get(), procs_snap, "201 extra\n", 10u), -22);
     const char embedded_nul[4] = {'2', '0', '1', '\0'};
-    EXPECT_EQ(LinuxCgroupWriteKernel(procs_snap, embedded_nul, 4u), -22);
-    EXPECT_EQ(LinuxCgroupWriteKernel(procs_snap, "4294967296\n", 11u), -34);
+    EXPECT_EQ(LinuxCgroupWriteKernel(admin.get(), procs_snap, embedded_nul, 4u), -22);
+    EXPECT_EQ(LinuxCgroupWriteKernel(admin.get(), procs_snap, "4294967296\n", 11u), -34);
 
     // Live PID (201) succeeds via `LinuxCgroupWriteKernel`, balances its retained
     // process ref cleanly, and appears in `cgroup.procs`.
-    EXPECT_EQ(LinuxCgroupWriteKernel(procs_snap, "201\n", 4u), 4);
+    EXPECT_EQ(LinuxCgroupWriteKernel(admin.get(), procs_snap, "201\n", 4u), 4);
     EXPECT_EQ(g_cg_env.process_ref_balance, 0);
 
     const i64 n_procs = LinuxCgroupReadKernel(procs_snap, 0ULL, read_buf, sizeof(read_buf) - 1u);
@@ -493,7 +513,7 @@ void TestFl05LinuxCgroupWriteKernel()
     // `LinuxCgroupWriteKernel` is rejected with `-ESRCH`.
     LinuxCgroupOnProcessExit(201u);
     g_cg_env.pid_to_proc.erase(201ULL);
-    EXPECT_EQ(LinuxCgroupWriteKernel(procs_snap, "201\n", 4u), -3);
+    EXPECT_EQ(LinuxCgroupWriteKernel(admin.get(), procs_snap, "201\n", 4u), -3);
     EXPECT_EQ(g_cg_env.process_ref_balance, 0);
 
     // Parity check: user-buffer `LinuxCgroupWrite` uses the exact same validation.
@@ -503,7 +523,7 @@ void TestFl05LinuxCgroupWriteKernel()
 
     // Non-`cgroup.procs` writable control file (`cpu.max`) succeeds and persists.
     const char cpu_cfg[] = "50000 100000\n";
-    EXPECT_EQ(LinuxCgroupWriteKernel(cpumax_snap, cpu_cfg, std::strlen(cpu_cfg)),
+    EXPECT_EQ(LinuxCgroupWriteKernel(admin.get(), cpumax_snap, cpu_cfg, std::strlen(cpu_cfg)),
               static_cast<i64>(std::strlen(cpu_cfg)));
     const i64 n_cpu = LinuxCgroupReadKernel(cpumax_snap, 0ULL, read_buf, sizeof(read_buf) - 1u);
     EXPECT_EQ(n_cpu, static_cast<i64>(std::strlen(cpu_cfg)));
@@ -512,15 +532,17 @@ void TestFl05LinuxCgroupWriteKernel()
 
     // Guard rails: RO control file (`-EACCES`), directory (`-EISDIR`), invalid FD
     // (`-EBADF`), zero-length write (`0`), null/oversized payload (`-EINVAL`).
-    EXPECT_EQ(LinuxCgroupWriteKernel(ctrl_snap, "cpu\n", 4u), -13);
-    EXPECT_EQ(LinuxCgroupWriteKernel(dir_snap, "100\n", 4u), -21);
+    EXPECT_EQ(LinuxCgroupWriteKernel(admin.get(), ctrl_snap, "cpu\n", 4u), -13);
+    EXPECT_EQ(LinuxCgroupWriteKernel(admin.get(), dir_snap, "100\n", 4u), -21);
+    // There is no trusted null caller: a kernel-sourced write always names its process.
+    EXPECT_EQ(LinuxCgroupWriteKernel(nullptr, cpumax_snap, "max\n", 4u), -13);
     Process::LinuxFd bad_fd{};
-    EXPECT_EQ(LinuxCgroupWriteKernel(bad_fd, "100\n", 4u), -9);
-    EXPECT_EQ(LinuxCgroupWriteKernel(cpumax_snap, nullptr, 0u), 0);
-    EXPECT_EQ(LinuxCgroupWriteKernel(cpumax_snap, nullptr, 4u), -22);
+    EXPECT_EQ(LinuxCgroupWriteKernel(admin.get(), bad_fd, "100\n", 4u), -9);
+    EXPECT_EQ(LinuxCgroupWriteKernel(admin.get(), cpumax_snap, nullptr, 0u), 0);
+    EXPECT_EQ(LinuxCgroupWriteKernel(admin.get(), cpumax_snap, nullptr, 4u), -22);
     char oversized[kCgroupFsMaxWriteLen + 8u];
     std::memset(oversized, '1', sizeof(oversized));
-    EXPECT_EQ(LinuxCgroupWriteKernel(cpumax_snap, oversized, sizeof(oversized)), -22);
+    EXPECT_EQ(LinuxCgroupWriteKernel(admin.get(), cpumax_snap, oversized, sizeof(oversized)), -22);
 
     EXPECT_EQ(LinuxCgroupRmdir(admin.get(), "/sys/fs/cgroup/w23_fl05"), 0);
 }

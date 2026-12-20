@@ -423,6 +423,7 @@
 #include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/ring3_smoke.h"
 #include "subsystems/linux/syscall.h"
+#include "subsystems/linux/syscall_internal.h"
 #include "subsystems/win32/apc_selftest.h"
 #include "subsystems/win32/custom_selftest.h"
 #include "subsystems/win32/dir_syscall.h"
@@ -4164,6 +4165,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // earliest primitives. Emits `[displaylist-selftest] PASS`.
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::WindowDisplayListSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::WindowMessageIdentitySelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::video::WindowForegroundLockSelfTest());
     // Pass D — app-widget framework. AppWidgetsSelfTest constructs
     // each concrete widget (button/listrow/label/panel), drives
     // synthetic mouse events, and verifies state-flag transitions
@@ -4990,6 +4992,20 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // no-op backstops.
     duetos::core::AuthEndBootSelfTestWindow();
     DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::TokenAdjustSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::core::ProcessMayDebugSelfTest());
+    // The use-time lease leg needs a live clock (MonotonicNs() is 0 here), so it
+    // runs from a Userland-phase initcall, after the scheduler and timers are up.
+    if constexpr (duetos::core::kBootSelfTests)
+    {
+        duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "maydebug-lease-selftest",
+                                              []()
+                                              {
+                                                  duetos::core::ProcessMayDebugLeaseSelfTest();
+                                                  return duetos::core::Result<void>{};
+                                              });
+    }
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::linux::internal::LinuxIpcScopeSelfTestSysv());
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::linux::internal::LinuxIpcScopeSelfTestMq());
     DUETOS_BOOT_SELFTEST(duetos::security::session::MultiuserPkgRdpSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::fs::pkg::MultiuserPkgRdpSrvSelfTest());
     duetos::drivers::video::SplashAdvancePhase("auth ready");

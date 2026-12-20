@@ -374,7 +374,9 @@ class LinuxSysvIpcIdGenerationContract(unittest.TestCase):
         require_order(
             allocator,
             "SpinLockAcquire(g_sysv_lock)",
-            "q.in_use && !q.marked_destroy && q.key == key",
+            # Duplicate detection is per ResourceDomain scope (linux_ipc_scope.h).
+            "!q.in_use || !LinuxIpcKeyVisible(q.scope, scope)",
+            "key != 0 && !q.marked_destroy && q.key == key",
             "return kSysvMqAllocBusy",
             "++q.incarnation",
         )

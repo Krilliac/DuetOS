@@ -60,6 +60,7 @@
 #include "sched/sched.h"
 #include "subsystems/graphics/font.h"
 #include "subsystems/win32/gdi_ext_abi.h"
+#include "subsystems/win32/foreground_policy.h"
 #include "subsystems/win32/gdi_objects.h"
 #include "sync/spinlock.h"
 #include "time/tick.h"
@@ -113,6 +114,28 @@ constexpr u64 kWinBeepMinIntervalTicks = 5; // 50 ms at 100 Hz tick rate
 // values always keep bits 24..31 clear, so the two forms cannot alias.
 constexpr u32 kThreadMessageTag = 0x80000000u;
 constexpr u32 kThreadMessageTidMask = 0x7FFFFFFFu;
+
+// Foreground-lock decision for a ring-3 caller. Caller holds CompositorLock.
+// `has_input` (kCapInput) is sampled BEFORE taking the compositor lock so the
+// capability lock is never nested inside it. The one-shot grant is spent only
+// when neither of the other rights applies.
+// `active` is the window that holds the foreground for this decision: normally
+// WindowActive(), but DoWinCreate passes the one that was active before
+// WindowRegister made the new window active, so the grant is spent only after
+// registration has succeeded.
+bool CallerMayActivateLocked(duetos::core::Process* proc, bool has_input, duetos::drivers::video::WindowHandle active)
+{
+    using namespace duetos::drivers::video;
+    const bool owns = active != kWindowInvalid && WindowOwnedByProcess(active, proc->pid);
+    if (owns || has_input)
+        return ForegroundActivationAllowed(owns, has_input, false);
+    return ForegroundActivationAllowed(false, false, duetos::core::ProcessConsumeForegroundGrant(proc));
+}
+
+bool CallerMayActivateLocked(duetos::core::Process* proc, bool has_input)
+{
+    return CallerMayActivateLocked(proc, has_input, duetos::drivers::video::WindowActive());
+}
 
 u32 HwndToCompositorHandle(u64 hwnd_win32)
 {
@@ -193,7 +216,14 @@ void DoWinCreate(arch::TrapFrame* frame)
 
     // User memory was copied before taking the compositor lock. Registration
     // copies the local title into its generation-owned slot.
+    const bool has_input = duetos::core::ProcessHasCap(proc, duetos::core::kCapInput);
     CompositorLock();
+
+    // WindowRegister makes every new window active. Remember the user's active
+    // window BEFORE registering; the creator's right to the foreground is
+    // decided against it after registration succeeds (so a failed create never
+    // spends the one-shot grant), and a refused activation is undone below.
+    const WindowHandle prev_active = WindowActive();
 
     const Theme& theme = ThemeCurrent();
     WindowChrome chrome = {};
@@ -230,6 +260,16 @@ void DoWinCreate(arch::TrapFrame* frame)
         frame->rax = 0;
         return;
     }
+    const bool may_activate = CallerMayActivateLocked(proc, has_input, prev_active);
+    if (!may_activate)
+    {
+        // Background creator: keep the user's window active and bury the new
+        // one at the bottom of z-order, excluded from the kernel focus
+        // fallbacks, so it can neither cover the user's window nor inherit the
+        // keyboard when the active window is closed, minimized or hidden.
+        WindowRestoreActive(prev_active);
+        WindowDemoteBelowActive(h_comp);
+    }
 
     // Lifecycle messages. WM_NCCREATE / WM_CREATE run synchronously inside
     // user32's CreateWindowEx with CREATESTRUCT* before returning the HWND;
@@ -242,8 +282,11 @@ void DoWinCreate(arch::TrapFrame* frame)
     const u64 size_lp = (static_cast<u64>(cw) & 0xFFFF) | ((static_cast<u64>(ch) & 0xFFFF) << 16);
     WindowPostMessage(h_comp, kWmSize, 0 /* SIZE_RESTORED */, size_lp);
     WindowPostMessage(h_comp, kWmShowWindow, 1, 0);
-    WindowPostMessage(h_comp, kWmActivate, 1 /* WA_ACTIVE */, 0);
-    WindowPostMessage(h_comp, kWmSetFocus, 0, 0);
+    if (may_activate)
+    {
+        WindowPostMessage(h_comp, kWmActivate, 1 /* WA_ACTIVE */, 0);
+        WindowPostMessage(h_comp, kWmSetFocus, 0, 0);
+    }
 
     // Force a full repaint so the window appears in the same
     // call — without this the user sees a window "exist" (their
@@ -306,6 +349,7 @@ void DoWinShow(arch::TrapFrame* frame)
     }
     const u64 cmd = frame->rsi;
 
+    const bool has_input = duetos::core::ProcessHasCap(proc, duetos::core::kCapInput);
     CompositorLock();
     const u32 h_comp = HwndToCompositorHandleForCaller(frame->rdi, proc->pid);
     if (h_comp == kWindowInvalid)
@@ -342,10 +386,19 @@ void DoWinShow(arch::TrapFrame* frame)
         if (WindowIsAlive(h_comp))
         {
             WindowSetVisible(h_comp, true);
-            WindowRaise(h_comp);
             WindowPostMessage(h_comp, kWmShowWindow, 1, 0);
-            WindowPostMessage(h_comp, kWmActivate, 1 /* WA_ACTIVE */, 0);
-            WindowPostMessage(h_comp, kWmSetFocus, 0, 0);
+            if (CallerMayActivateLocked(proc, has_input))
+            {
+                WindowRaise(h_comp);
+                WindowPostMessage(h_comp, kWmActivate, 1 /* WA_ACTIVE */, 0);
+                WindowPostMessage(h_comp, kWmSetFocus, 0, 0);
+            }
+            else
+            {
+                // A show never fails because the foreground is refused: the
+                // window is shown, just not activated (Windows does the same).
+                WindowShowNoActivateLocked(h_comp);
+            }
         }
     }
     const Theme& theme = ThemeCurrent();
@@ -2056,11 +2109,14 @@ void DoWinSetActive(arch::TrapFrame* frame)
         frame->rax = 0;
         return;
     }
+    const bool has_input = duetos::core::ProcessHasCap(proc, duetos::core::kCapInput);
     CompositorLock();
     const WindowHandle prev = WindowActive();
     const u32 h_comp = HwndToCompositorHandleForCaller(frame->rdi, proc->pid);
     u64 prev_hwnd = 0;
-    if (h_comp != kWindowInvalid)
+    // A refused SetActiveWindow from a background process is a normal Win32
+    // result (returns NULL, changes nothing), so it is not a sandbox denial.
+    if (h_comp != kWindowInvalid && CallerMayActivateLocked(proc, has_input))
     {
         WindowRaise(h_comp); // raise also marks active
         const Theme& theme = ThemeCurrent();
@@ -2314,6 +2370,8 @@ void DoWinSetFocus(arch::TrapFrame* frame)
         frame->rax = 0;
         return;
     }
+    // kCapInput is sampled BEFORE the compositor lock (never nest the cap lock inside it).
+    const bool has_input = duetos::core::ProcessHasCap(proc, duetos::core::kCapInput);
     CompositorLock();
     const u32 h = (frame->rdi == 0) ? kWindowInvalid : HwndToCompositorHandleForCaller(frame->rdi, proc->pid);
     if (frame->rdi != 0 && h == kWindowInvalid)
@@ -2321,6 +2379,22 @@ void DoWinSetFocus(arch::TrapFrame* frame)
         CompositorUnlock();
         frame->rax = 0;
         return;
+    }
+    // Foreground lock (fail-closed): moving keyboard focus onto a window is
+    // the same right as activating it. A background process that is neither
+    // the active window's owner nor kCapInput-holding must not focus its own
+    // (buried) window, or it could then pass DoWinTrackPopup's focus check.
+    // Non-consuming: the one-shot grant is only spent by activation paths.
+    if (h != kWindowInvalid)
+    {
+        const WindowHandle cur_active = WindowActive();
+        const bool owns_active = cur_active != kWindowInvalid && WindowOwnedByProcess(cur_active, proc->pid);
+        if (!ForegroundActivationAllowed(owns_active, has_input, false))
+        {
+            CompositorUnlock();
+            frame->rax = 0;
+            return;
+        }
     }
     const WindowHandle prev = WindowGetFocus();
     if (frame->rdi == 0 && prev != kWindowInvalid && !WindowOwnedByProcess(prev, proc->pid))
@@ -2721,8 +2795,7 @@ void DoWinTrackPopup(arch::TrapFrame* frame)
     CompositorLock();
     const u32 owner_window = HwndToCompositorHandleForCaller(req.hwnd_biased, proc->pid);
     const bool owner_eligible = (owner_window != kWindowInvalid) && WindowIsAlive(owner_window) &&
-                                WindowIsVisible(owner_window) &&
-                                (WindowActive() == owner_window || WindowGetFocus() == owner_window);
+                                WindowIsVisible(owner_window) && (WindowActive() == owner_window);
     const u64 owner_hwnd = owner_eligible ? WindowPublicHandle(owner_window) : 0;
     CompositorUnlock();
     if (owner_hwnd == 0 || owner_hwnd != req.hwnd_biased)

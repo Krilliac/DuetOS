@@ -97,6 +97,16 @@ When reviewing a patch that touches `kernel/subsystems/*` or
   route through the kernel capability helpers and broker.
 - Does a process spawn copy temporary lease authority into the child?
   Leases may authorize an operation but never become durable child caps.
+- Does a new path reach another process's memory, threads, fds or signals
+  on `kCapDebug` alone? `kCapDebug` is never a total cap: a foreign
+  handle consumer must call `core::ProcessMayDebug(caller, target)` at
+  open and at every use (target effective caps and ceiling must be
+  subsets of the caller's), or carry a
+  `// debug-access: not-required (<reason>)` marker.
+  `tools/test/test-debug-handle-authority-contract.py` enforces both.
+- Is a machine-wide rendezvous namespace (SysV key, mq name, named
+  object) shared across ResourceDomains? Linux SysV/POSIX IPC namespaces
+  are ResourceDomain-scoped, the same model as Win32 named kobjects.
 - Is a new stack (TCP, VFS, registry, compositor) being introduced
   parallel to the existing one?
 - Does the patch construct `fs::SystemFileWriteScope`? Only the kernel's

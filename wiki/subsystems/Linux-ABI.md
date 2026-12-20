@@ -180,8 +180,18 @@ descriptor is close-on-exec, matching `pidfd_getfd(2)`. States 2
 **SysV shm isolation.** An `IPC_PRIVATE` (`key == 0`) shared-memory segment
 carries no sharing token, so `shmat` refuses attach from any pid other than
 the creator — a co-resident ELF can no longer brute-force `shmid` 1..8 to map
-another process's private segment. **Keyed** segments stay shareable to any
-process that `shmget`s the same key (correct POSIX). `shmat` also now honors
+another process's private segment. **Keyed** segments are shareable to any
+process **in the same ResourceDomain** that `shmget`s the same key: SysV
+shm/sem/msg keys and POSIX mq names are per spawn-tree domain
+(`linux_ipc_scope.h`), so the same key in two domains names two objects. An
+id from another domain looks like a missing id (`-EINVAL`, counted as a
+sandbox denial) unless the caller holds `kCapDebug`, and then the object's
+other-class mode bits decide (`-EACCES` when they refuse); `IPC_SET` across
+domains is always `-EACCES`, so a debugger cannot widen the mode itself.
+Removing an object the caller did not create (`IPC_RMID`, `mq_unlink`)
+needs `kCapServiceControl` in any domain; `kCapDebug` is not enough. Each domain may hold
+4 of the 8 slots per family (`-ENOSPC`). Two independently kernel-started ELFs
+no longer rendezvous on a key; a parent and its forked or spawned children do `shmat` also now honors
 `SHM_RDONLY` (a read-only attach no longer gets a writable mapping).
 (Security audit ML-01, CWE-281, 2026-06-07.)
 
@@ -347,7 +357,7 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   `tests/host/test_linux_cgroup_rt_wave22.cpp`) cleanly through the Linux
   FD layer. Full mount-table routing for arbitrary disk filesystems
   remains a follow-on.
-- **cgroup v2 controllers** — `pids.max` counts tasks: a `CLONE_THREAD` thread is admitted like a fork child (`LinuxCgroupReserveThreadCharge` before `SchedCreateUserPrepared`, the tid bound to its ledger row in the private-Task initializer, released by `LinuxSchedOnTaskExit`, rolled back by `LinuxCgroupCancelThreadCharge` when creation fails, refusals counted in `pids.events`). Process detach and `cgroup.procs` migration move the process together with every charged thread (`CgroupPidEntry::extra_tasks`). `getdents64` on a cgroup directory lists `memory.events`, `pids.events` and `io.max` alongside the 12 core control files. Still `GAP:`-marked: `cpu.max`/`cpu.weight` (no scheduler charge or throttle), `memory.max`/`memory.high` (no mm charge), `io.max` (no I/O path evaluates it), `cgroup.subtree_control` (read back only), threads that existed before a process's first `cgroup.procs` attach, `SCHED_FIFO`/`RR` priority ordering (one MLFQ band), and the per-process Linux signal mask (`process.h`).
+- **cgroup v2 controllers** — `pids.max` counts tasks: a `CLONE_THREAD` thread is admitted like a fork child (`LinuxCgroupReserveThreadCharge` before `SchedCreateUserPrepared`, the tid bound to its ledger row in the private-Task initializer, released by `LinuxSchedOnTaskExit`, rolled back by `LinuxCgroupCancelThreadCharge` when creation fails, refusals counted in `pids.events`). Process detach and `cgroup.procs` migration move the process together with every charged thread (`CgroupPidEntry::extra_tasks`). `getdents64` on a cgroup directory lists `memory.events`, `pids.events` and `io.max` alongside the 12 core control files. Still `GAP:`-marked: `cpu.max`/`cpu.weight` (no scheduler charge or throttle), `memory.max`/`memory.high` (no mm charge), `io.max` (no I/O path evaluates it), `cgroup.subtree_control` (read back only), threads that existed before a process's first `cgroup.procs` attach, `SCHED_FIFO`/`RR` priority ordering (one MLFQ band), and the per-process Linux signal mask (`process.h`). Write permission: `kCapServiceControl`, or `kCapDebug` narrowed by `ProcessMayDebug`: without `kCapServiceControl`, a `cgroup.procs` target and every process attached to the target cgroup's subtree (`cpu.weight`: the parent's subtree) must be ones the caller may debug, else `-EACCES` (also on the `sendfile`/`copy_file_range` path). For `cgroup.procs` the destination counts too: every process in the destination subtree and in the subtree of each ancestor that carries a limit must be debuggable, so a debugger cannot spend a budget shared with a stronger process. GAP: `mkdir`/`rmdir` are not narrowed that way, and a limit write on a cgroup with no live member is not gated.
 - **Dynamic linking** — the kernel honours `PT_INTERP`: spawn loads the
   interpreter from the guest filesystem and maps it with `AT_BASE` set
   (`kernel/proc/spawn.cpp`, `ElfLoadEx` in `kernel/loader/elf_loader.cpp`).

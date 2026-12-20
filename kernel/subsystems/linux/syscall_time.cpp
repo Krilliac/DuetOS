@@ -188,6 +188,7 @@ i64 CheckTimeSetCap()
     const core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEPERM;
+    // debug-access: not-required (system clock privilege; no foreign process involved)
     if (!core::ProcessHasCap(p, core::kCapDebug))
     {
         core::RecordSandboxDenial(core::kCapDebug);

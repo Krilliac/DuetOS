@@ -449,7 +449,7 @@ i64 LinuxDevPtsWrite(const core::Process::LinuxFd&, u64, u64)
 {
     return 0;
 }
-i64 LinuxCgroupWriteKernel(const core::Process::LinuxFd&, const char*, usize)
+i64 LinuxCgroupWriteKernel(const core::Process*, const core::Process::LinuxFd&, const char*, usize)
 {
     return 0;
 }

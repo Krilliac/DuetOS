@@ -21,6 +21,7 @@
 #include "mm/page.h"
 #include "mm/paging.h"
 #include "mm/uaccess_bounds.h"
+#include "proc/debug_access_policy.h"
 #include "proc/process.h"
 #include "subsystems/win32/vmap_syscall.h"
 
@@ -127,6 +128,30 @@ u64 RecordSandboxDenial(Cap)
 {
     ++g_m.denials;
     return 0;
+}
+
+// The production subset rule (proc/debug_access_policy.h) over the model's
+// caps; effective == ceiling here.
+bool ProcessMayDebug(const Process* caller, const Process* target)
+{
+    if (caller == nullptr || target == nullptr)
+        return false;
+    if (caller == target)
+        return true;
+    const auto bits = [](const Process* p)
+    {
+        u64 b = 0;
+        const auto it = g_m.caps.find(p);
+        if (it != g_m.caps.end())
+        {
+            for (const u32 c : it->second)
+                b |= 1ULL << c;
+        }
+        return b;
+    };
+    const u64 c = bits(caller);
+    const u64 t = bits(target);
+    return DebugAccessAllowed(c, c, t, t, 1ULL << static_cast<u32>(kCapDebug));
 }
 
 Process* ProcessLookupWin32ProcessHandleRetained(Process*, u64 handle)
@@ -477,6 +502,18 @@ void TestFreeTrackedRoutingAndStraddle()
     g_m.tracked_result = subsystems::win32::Win32VmapTrackedResult::Ok;
     EXPECT_EQ(Free(kForeignHandle, 0x61000000ULL, 0, kMemRelease), kStSuccess);
     EXPECT_EQ(g_m.free_calls.back().target, other->proc.get());
+    // kCapDebug is not total: a target holding a cap the caller lacks is
+    // refused at use (ProcessMayDebug), never reaches the tracker, and is not
+    // counted as a sandbox denial.
+    g_m.caps[other->proc.get()].insert(kCapServiceControl);
+    const auto free_calls_before = g_m.free_calls.size();
+    const auto denials_before = g_m.denials;
+    EXPECT_EQ(Free(kForeignHandle, 0x61000000ULL, 0, kMemRelease), kStAccessDenied);
+    EXPECT_EQ(g_m.free_calls.size(), free_calls_before);
+    EXPECT_EQ(g_m.denials, denials_before);
+    // A caller that also holds the target's caps passes again.
+    g_m.caps[tp->proc.get()].insert(kCapServiceControl);
+    EXPECT_EQ(Free(kForeignHandle, 0x61000000ULL, 0, kMemRelease), kStSuccess);
 }
 
 void TestFreeUnalignedBaseCoversTouchedPages()

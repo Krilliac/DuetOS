@@ -312,6 +312,24 @@ u64 LookupThreadHandleTid(Process* caller, u64 handle)
     return 0;
 }
 
+// Re-evaluate the debug-access subset rule against the Process that owns `tid`
+// NOW. Local thread handles resolve to the caller itself (always allowed);
+// foreign ones must not outlive the authority that opened them. Fails closed
+// when the TID has no live user owner or the owner is tearing down.
+bool ThreadOwnerMayBeDebugged(Process* caller, u64 tid)
+{
+    ScopedProcessRef owner_ref(sched::SchedFindProcessByTidRetained(tid));
+    Process* owner = owner_ref.Get();
+    if (owner == nullptr)
+        return false;
+    if (owner == caller)
+        return true;
+    ScopedProcessRuntimeAccess owner_runtime(owner);
+    if (!owner_runtime)
+        return false;
+    return ProcessMayDebug(caller, owner);
+}
+
 // Win32 NTSTATUS values used by the cross-process VM family.
 // Matches winnt.h conventions for the few statuses we surface.
 constexpr u64 kStatusSuccess = 0;
@@ -738,6 +756,21 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = 0;
             return;
         }
+        // kCapDebug alone is not enough: write access to `target` transfers its
+        // whole authority, so it must be a subset of ours (effective and
+        // ceiling). Checked under the target's runtime access so its authority
+        // is live. Refused, not a missing-cap denial.
+        bool may_debug = false;
+        {
+            ScopedProcessRuntimeAccess target_runtime(target);
+            may_debug = target_runtime && ProcessMayDebug(caller, target);
+        }
+        if (!may_debug)
+        {
+            ProcessRelease(target);
+            frame->rax = 0;
+            return;
+        }
         const u64 process_handle = ProcessInstallWin32ProcessHandle(caller, target);
         if (process_handle == 0)
         {
@@ -778,6 +811,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         if (!target_runtime)
         {
             frame->rax = kStatusProcessIsTerminating;
+            return;
+        }
+        if (!ProcessMayDebug(caller, target))
+        {
+            frame->rax = kStatusAccessDenied;
             return;
         }
         const u64 target_va = frame->rsi;
@@ -848,6 +886,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         if (!target_runtime)
         {
             frame->rax = kStatusProcessIsTerminating;
+            return;
+        }
+        if (!ProcessMayDebug(caller, target))
+        {
+            frame->rax = kStatusAccessDenied;
             return;
         }
         const u64 probe_va = frame->rsi;
@@ -1491,6 +1534,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = kStatusInvalidHandle;
             return;
         }
+        // Killing a more-privileged process is a privileged effect.
+        if (!ProcessMayDebug(caller, target))
+        {
+            frame->rax = kStatusAccessDenied;
+            return;
+        }
         const u64 killed = sched::SchedKillByProcess(target, exit_code);
         frame->rax = killed; // count of tasks signalled
         return;
@@ -1534,6 +1583,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         if (target_tid == 0)
         {
             frame->rax = kStatusInvalidHandle;
+            return;
+        }
+        if (!ThreadOwnerMayBeDebugged(caller, target_tid))
+        {
+            frame->rax = kStatusAccessDenied;
             return;
         }
         const sched::KillResult r = sched::SchedKillByTid(target_tid, exit_code);
@@ -1609,6 +1663,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
             if (target == nullptr)
             {
                 frame->rax = kStatusInvalidHandle;
+                return;
+            }
+            if (!ProcessMayDebug(caller, target))
+            {
+                frame->rax = kStatusAccessDenied;
                 return;
             }
         }
@@ -2030,6 +2089,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 frame->rax = kStatusInvalidHandle;
                 return;
             }
+            if (!ProcessMayDebug(caller, target))
+            {
+                frame->rax = kStatusAccessDenied;
+                return;
+            }
         }
         // Translate PAGE_* protect to AS PTE flags. W^X is silently
         // enforced — RWX/EXECUTE_WRITECOPY downgrade to RW + NX.
@@ -2205,6 +2269,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 frame->rax = kStatusInvalidHandle;
                 return;
             }
+            if (!ProcessMayDebug(caller, target))
+            {
+                frame->rax = kStatusAccessDenied;
+                return;
+            }
         }
         // Holds target->vm_transaction_lock, the tracker's lock contract.
         ScopedProcessRuntimeAccess target_runtime(target);
@@ -2297,6 +2366,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
             if (target == nullptr)
             {
                 frame->rax = kStatusInvalidHandle;
+                return;
+            }
+            if (!ProcessMayDebug(caller, target))
+            {
+                frame->rax = kStatusAccessDenied;
                 return;
             }
         }
@@ -3621,6 +3695,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 frame->rax = kStatusInvalidHandle;
                 return;
             }
+            if (!ProcessMayDebug(caller, target))
+            {
+                frame->rax = kStatusAccessDenied;
+                return;
+            }
         }
 
         u64 hint_va = 0;
@@ -3780,6 +3859,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = kStatusProcessIsTerminating;
             return;
         }
+        if (!ProcessMayDebug(caller, target))
+        {
+            frame->rax = kStatusAccessDenied;
+            return;
+        }
         Process::Win32SectionViewClaim claim{};
         if (!ProcessClaimWin32SectionView(target, base_va, &claim))
         {
@@ -3821,10 +3905,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
         const u64 target_tid = frame->rdi;
-        // Validate inside the scheduler lifetime lock, then store
-        // only the immutable, non-reused TID. A Task* or owning
-        // Process reference must never escape into the handle row.
-        if (!sched::SchedThreadExistsByTid(target_tid))
+        // Validate inside the scheduler lifetime lock (the owner is retained
+        // only for the authority check), then store only the immutable,
+        // non-reused TID. A Task* or owning Process reference must never
+        // escape into the handle row. kCapDebug alone is not enough: a thread
+        // handle unlocks SET_CONTEXT, i.e. the owner's authority.
+        if (!ThreadOwnerMayBeDebugged(caller, target_tid))
         {
             frame->rax = 0;
             return;
@@ -3884,6 +3970,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = static_cast<u64>(-1);
             return;
         }
+        if (!ThreadOwnerMayBeDebugged(caller, target_tid))
+        {
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
         u32 prev_count = 0;
         const sched::SuspendResult rc = (num == SYS_THREAD_SUSPEND) ? sched::SchedSuspendByTid(target_tid, &prev_count)
                                                                     : sched::SchedResumeByTid(target_tid, &prev_count);
@@ -3914,6 +4005,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         if (target_tid == 0)
         {
             frame->rax = kStatusInvalidHandle;
+            return;
+        }
+        if (!ThreadOwnerMayBeDebugged(caller, target_tid))
+        {
+            frame->rax = kStatusAccessDenied;
             return;
         }
         const u64 user_ctx_va = frame->rsi;
@@ -4756,6 +4852,17 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = static_cast<u64>(-1);
             return;
         }
+        // The child never exceeds the caller: frames clamp to the caller's AS
+        // budget and ticks are the caller's REMAINING budget, so a sandboxed
+        // process cannot lift its limits by spawning (see proc/spawn_budget.h).
+        // GAP: per-AS budgets do not bound a spawn tree's aggregate frames/ticks - revisit when ResourceDomain charges frames and ticks
+        u64 child_frame_budget = 0;
+        u64 child_tick_budget = 0;
+        if (!ProcessDeriveSpawnBudgets(proc, mm::kFrameBudgetTrusted, &child_frame_budget, &child_tick_budget))
+        {
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
         char kpath[kSyscallPathMax];
         u64 plen = frame->rsi;
         if (plen >= kSyscallPathMax)
@@ -4794,7 +4901,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             // Inherit caps + root (including any custom VfsNode subtree root)
             // + trusted budgets.
             child_pid = SpawnElfFile(kpath, vnode.ramfs->file_bytes, vnode.ramfs->file_size, child_caps, proc->root,
-                                     mm::kFrameBudgetTrusted, kTickBudgetTrusted, child_ceiling,
+                                     child_frame_budget, child_tick_budget, child_ceiling,
                                      ProcessHasCustomVfsRoot(proc) ? inherit_root_prepare : nullptr, proc);
         }
         else
@@ -4829,8 +4936,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
                     }
                     if (loaded)
                     {
-                        child_pid = SpawnElfFile(kpath, elf_buf, elf_sz, child_caps, proc->root,
-                                                 mm::kFrameBudgetTrusted, kTickBudgetTrusted, child_ceiling,
+                        child_pid = SpawnElfFile(kpath, elf_buf, elf_sz, child_caps, proc->root, child_frame_budget,
+                                                 child_tick_budget, child_ceiling,
                                                  ProcessHasCustomVfsRoot(proc) ? inherit_root_prepare : nullptr, proc);
                     }
                     mm::KFree(elf_buf);

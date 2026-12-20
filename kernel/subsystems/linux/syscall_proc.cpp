@@ -136,6 +136,8 @@ i64 ProbePermission(const core::Process* target)
         return 0;
     if (self == nullptr || !core::ProcessHasCap(self, core::kCapDebug))
         return kEPERM;
+    if (!core::ProcessMayDebug(self, target))
+        return kEPERM;
     return 0;
 }
 

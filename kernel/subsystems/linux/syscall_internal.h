@@ -471,6 +471,13 @@ i64 DoFcntl(u64 fd, u64 cmd, u64 arg);
 //     semtimedop honors its relative timeout; removal and cancellation return
 //     -EIDRM and -EINTR without abandoning live dispatcher frames.
 i64 DoShmget(u64 key, u64 size, u64 shmflg);
+
+/// Boot self-tests for the per-ResourceDomain SysV/POSIX IPC namespaces
+/// (linux_ipc_scope.h). They drive the real pools with synthetic scopes and
+/// retire every object they create. Each prints `[linux-ipc-scope-selftest]
+/// <family> PASS` (or an explicit SKIP when the pool has no room).
+void LinuxIpcScopeSelfTestSysv();
+void LinuxIpcScopeSelfTestMq();
 i64 DoShmat(u64 shmid, u64 shmaddr, u64 shmflg);
 i64 DoShmdt(u64 shmaddr);
 i64 DoShmctl(u64 shmid, u64 cmd, u64 user_buf);

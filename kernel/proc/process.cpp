@@ -1,5 +1,8 @@
 #include "proc/process.h"
+#include "proc/debug_access_policy.h"
 #include "proc/linux_ofd_pool.h"
+#include "proc/spawn_budget.h"
+#include "subsystems/win32/foreground_policy.h"
 
 #include "core/service_exit_observer.h"
 #include "core/service_runtime.h"
@@ -500,6 +503,36 @@ bool ProcessCaptureSpawnAuthority(const Process* process, u64 required_mask, Cap
            (authority.bits & required_mask) == required_mask;
 }
 
+bool ProcessDeriveSpawnBudgets(Process* parent, u64 requested_frames, u64* frames_out, u64* ticks_out)
+{
+    if (parent == nullptr || frames_out == nullptr || ticks_out == nullptr)
+        return false;
+    *frames_out = 0;
+    *ticks_out = 0;
+    u64 parent_frames = 0;
+    {
+        // Brief: covers only the AS pointer/budget read against a concurrent exec.
+        ScopedProcessRuntimeAccess runtime(parent);
+        if (!runtime || parent->as == nullptr)
+            return false;
+        parent_frames = parent->as->frame_budget;
+    }
+    // GAP: budgets are per process, so N concurrently running children hold N
+    // times the parent's remaining budget in aggregate. Charging frames/ticks to
+    // the spawn-tree ResourceDomain bounds the tree - Roadmap "ResourceDomain
+    // frame + tick charging".
+    const SpawnChildBudgets budgets = DeriveSpawnChildBudgets(
+        requested_frames, parent_frames, ProcessTickBudgetSnapshot(parent), ProcessTicksUsedSnapshot(parent));
+    if (!budgets.ok)
+    {
+        KLOG_DEBUG_AV(LogArea::Process, "core/process", "spawn budget derivation refused, parent pid", parent->pid);
+        return false;
+    }
+    *frames_out = budgets.frames;
+    *ticks_out = budgets.ticks;
+    return true;
+}
+
 Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, const fs::RamfsNode* root, u64 user_code_va,
                        u64 user_stack_va, u64 tick_budget, CapSet cap_ceiling)
 {
@@ -560,6 +593,15 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
         return nullptr;
     }
     p->resource_domain = resource_domain;
+    // A kernel launcher task or a creator holding kCapInput passes the user's
+    // intent on; a child of an unprivileged process starts in the background.
+    // GAP: child of a foreground untrusted parent gets no initial foreground grant - revisit when spawn carries a launch-context token
+    // GAP: the grant is also minted for spawns that are not user actions (a kernel task restarting a
+    // service or starting a helper, any child of a kCapInput holder); such a process created while the
+    // user is idle can take the foreground once, before the next key or mouse press. The same
+    // launch-context token would limit minting to user-action launches.
+    p->foreground_grant = (spawn_parent == nullptr || ProcessHasCap(spawn_parent, kCapInput)) ? 1u : 0u;
+    p->foreground_grant_epoch = ProcessUserInputEpoch();
 
     // Credentials are immutable ABI identity, never a translation of DuetOS
     // caps. A normal child retains its parent's exact identity. Crossing from
@@ -2224,6 +2266,209 @@ void ProcessDropOwnedProcessHandles(Process* p)
         }
         ProcessRelease(targets[i]);
     }
+}
+
+namespace
+{
+constinit u64 g_user_input_epoch = 0;
+}
+
+void ProcessNoteUserInput()
+{
+    __atomic_add_fetch(&g_user_input_epoch, 1u, __ATOMIC_ACQ_REL);
+}
+
+u64 ProcessUserInputEpoch()
+{
+    return __atomic_load_n(&g_user_input_epoch, __ATOMIC_ACQUIRE);
+}
+
+bool ProcessConsumeForegroundGrant(Process* process)
+{
+    if (process == nullptr || __atomic_exchange_n(&process->foreground_grant, 0u, __ATOMIC_ACQ_REL) == 0)
+        return false;
+    return subsystems::win32::ForegroundGrantFresh(process->foreground_grant_epoch, ProcessUserInputEpoch());
+}
+
+bool ProcessMayDebug(const Process* caller, const Process* target)
+{
+    if (caller == nullptr || target == nullptr)
+        return false;
+    if (caller == target)
+        return true;
+    // One snapshot per process, each under that process's own authorization
+    // lock: no nesting, so no new lock-order edge. A stale or released context
+    // fails ProcessInspectAuthorization; refuse instead of reading it as a
+    // zero (hence "weaker") target.
+    AuthorizationContextSnapshot caller_auth{};
+    AuthorizationContextSnapshot target_auth{};
+    if (!ProcessInspectAuthorization(caller, &caller_auth))
+        return false;
+    // The caller's own kCapDebug is checked before anything about the target,
+    // so the exited-target allowance below can never admit a caller without it
+    // (call sites gate the cap first; the predicate must not depend on that).
+    if ((caller_auth.effective_bits & caller_auth.ceiling_bits & (1ULL << static_cast<u32>(kCapDebug))) == 0)
+        return false;
+    if (!ProcessInspectAuthorization(target, &target_auth))
+    {
+        // Runtime teardown retires the security owners while the lifecycle is
+        // Exiting, before Exited is published, so an Exiting/Exited target has
+        // no authority left to escalate into. Treating it as refused would
+        // break a parent reading its own child's exit status after the child
+        // died (duet_process_wait polls SYS_PROCESS_QUERY_INFO). Any other
+        // failed snapshot is unknown authority and stays refused.
+        const ProcessLifecycleState lifecycle = ProcessLifecycleLoad(target);
+        return lifecycle == ProcessLifecycleState::Exiting || lifecycle == ProcessLifecycleState::Exited;
+    }
+    const bool allowed =
+        DebugAccessAllowed(caller_auth.effective_bits & caller_auth.ceiling_bits, caller_auth.ceiling_bits,
+                           target_auth.effective_bits & target_auth.ceiling_bits, target_auth.ceiling_bits,
+                           1ULL << static_cast<u32>(kCapDebug));
+    if (!allowed)
+        KLOG_DEBUG_AV(LogArea::Process, "core/process", "debug access refused: target authority exceeds caller",
+                      target->pid);
+    return allowed;
+}
+
+void ProcessMayDebugSelfTest()
+{
+    const auto make = [](Process& p, CapSet caps, CapSet ceiling)
+    {
+        if (AuthorizationContextKeyIsValid(p.authorization) && !AuthorizationRelease(&p.authorization))
+            Panic("core/process", "may-debug self-test: authorization reset failed");
+        if (!AuthorizationCreateTrusted(caps, ceiling, kTickBudgetTrusted, &p.authorization))
+            Panic("core/process", "may-debug self-test: authorization create failed");
+    };
+    const auto drop = [](Process& p)
+    {
+        if (!AuthorizationRelease(&p.authorization))
+            Panic("core/process", "may-debug self-test: authorization release failed");
+    };
+
+    CapSet dev_caps = CapSetEmpty();
+    CapSetAdd(dev_caps, kCapFsRead);
+    CapSetAdd(dev_caps, kCapSpawnThread);
+    CapSetAdd(dev_caps, kCapDebug);
+    CapSet peer_caps = CapSetEmpty();
+    CapSetAdd(peer_caps, kCapFsRead);
+
+    static Process dev{};     // developer-role style debugger
+    static Process trusted{}; // CapSetTrusted target (the escalation victim)
+    static Process peer{};    // strictly weaker target
+    static Process latent{};  // weak now, trusted ceiling (lease headroom)
+    static Process stale{};   // authorization released: unknown, must be refused
+    static Process exited{};  // torn down: authority retired, nothing to escalate into
+    make(dev, dev_caps, dev_caps);
+    make(trusted, CapSetTrusted(), CapSetTrusted());
+    make(peer, peer_caps, peer_caps);
+    make(latent, peer_caps, CapSetTrusted());
+    make(stale, peer_caps, peer_caps);
+    drop(stale);
+    make(exited, peer_caps, peer_caps);
+    drop(exited);
+    if (!ProcessLifecycleTransition(&exited, ProcessLifecycleState::Private, ProcessLifecycleState::Published) ||
+        !ProcessLifecycleTransition(&exited, ProcessLifecycleState::Published, ProcessLifecycleState::Exiting) ||
+        !ProcessLifecycleTransition(&exited, ProcessLifecycleState::Exiting, ProcessLifecycleState::Exited))
+        Panic("core/process", "may-debug self-test: lifecycle transition failed");
+
+    u32 fail = 0;
+    if (ProcessMayDebug(&dev, &trusted))
+        fail |= 0x01; // the reported escalation
+    if (!ProcessMayDebug(&dev, &peer))
+        fail |= 0x02;
+    if (!ProcessMayDebug(&trusted, &dev))
+        fail |= 0x04;
+    if (!ProcessMayDebug(&peer, &peer))
+        fail |= 0x08; // self access never needs Debug
+    if (ProcessMayDebug(&peer, &dev))
+        fail |= 0x10; // no Debug in caller
+    if (ProcessMayDebug(&dev, &latent))
+        fail |= 0x20; // ceiling clause
+    if (ProcessMayDebug(&dev, &stale))
+        fail |= 0x40; // stale target authorization fails closed
+    if (!ProcessMayDebug(&dev, &exited))
+        fail |= 0x1000; // an exited child's status stays readable by its debugger
+    if (ProcessMayDebug(&peer, &exited))
+        fail |= 0x2000; // the exited allowance still needs the caller's Debug
+    if (ProcessMayDebug(nullptr, &peer) || ProcessMayDebug(&dev, nullptr))
+        fail |= 0x80;
+    drop(dev);
+    drop(trusted);
+    drop(peer);
+    drop(latent);
+
+    if (fail != 0)
+    {
+        arch::SerialWrite("[proc-maydebug-selftest] FAIL mask=");
+        arch::SerialWriteHex(fail);
+        arch::SerialWrite("\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0x2210u);
+        return;
+    }
+    arch::SerialWrite("[proc-maydebug-selftest] PASS (subset+ceiling+self+no-debug+stale+exited+exited-no-debug)\n");
+}
+
+void ProcessMayDebugLeaseSelfTest()
+{
+    // Runs from a late initcall: MonotonicNs() is still 0 when the boot-time
+    // ProcessMayDebugSelfTest runs, and a lease needs a live clock.
+    if (duetos::time::MonotonicNs() == 0)
+    {
+        arch::SerialWrite("[proc-maydebug-selftest] lease leg SKIP (clock not up)\n");
+        return;
+    }
+    const auto make = [](Process& p, CapSet caps, CapSet ceiling)
+    {
+        if (AuthorizationContextKeyIsValid(p.authorization) && !AuthorizationRelease(&p.authorization))
+            Panic("core/process", "may-debug lease self-test: authorization reset failed");
+        if (!AuthorizationCreateTrusted(caps, ceiling, kTickBudgetTrusted, &p.authorization))
+            Panic("core/process", "may-debug lease self-test: authorization create failed");
+    };
+    CapSet dev_caps = CapSetEmpty();
+    CapSetAdd(dev_caps, kCapFsRead);
+    CapSetAdd(dev_caps, kCapSpawnThread);
+    CapSetAdd(dev_caps, kCapDebug);
+    CapSet peer_caps = CapSetEmpty();
+    CapSetAdd(peer_caps, kCapFsRead);
+    u32 fail = 0;
+    // Use-time re-check: a lease that lifts the target above the caller's
+    // effective set flips an allowed pair to refused, and revoking restores it.
+    {
+        CapSet headroom = dev_caps;
+        CapSetAdd(headroom, kCapDiag);
+        static Process dbg{};
+        static Process tgt{};
+        make(dbg, dev_caps, headroom);
+        make(tgt, peer_caps, headroom);
+        const u64 deadline = duetos::time::MonotonicNs() + 1000000000ull;
+        constexpr u64 kGeneration = 0xDB60u;
+        if (!ProcessMayDebug(&dbg, &tgt))
+            fail |= 0x100; // weaker now, equal ceiling: allowed
+        if (ProcessCapsGrantLease(&tgt, kCapDiag, deadline, kGeneration))
+        {
+            if (ProcessMayDebug(&dbg, &tgt))
+                fail |= 0x200; // lease above the caller must be refused
+            (void)ProcessCapsRevokeLease(&tgt, kCapDiag, kGeneration);
+            if (!ProcessMayDebug(&dbg, &tgt))
+                fail |= 0x400; // revoked: allowed again
+        }
+        else
+        {
+            fail |= 0x800; // the lease must fit inside the ceiling
+        }
+        if (!AuthorizationRelease(&dbg.authorization) || !AuthorizationRelease(&tgt.authorization))
+            Panic("core/process", "may-debug lease self-test: authorization release failed");
+    }
+
+    if (fail != 0)
+    {
+        arch::SerialWrite("[proc-maydebug-selftest] FAIL lease mask=");
+        arch::SerialWriteHex(fail);
+        arch::SerialWrite("\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0x2211u);
+        return;
+    }
+    arch::SerialWrite("[proc-maydebug-selftest] PASS (lease)\n");
 }
 
 namespace

@@ -88,6 +88,7 @@
 #include "subsystems/audio/audio_backend.h"
 #include "time/tick.h"
 #include "time/timekeeper.h"
+#include "subsystems/win32/foreground_policy.h"
 #include "subsystems/win32/keycode_vk.h"
 #include "subsystems/win32/window_syscall.h"
 
@@ -1555,6 +1556,13 @@ void KbdReaderTask(void*)
         // kKeyNone wake event that brought us here.
         if (duetos::security::BrokerKbdReaderPumpDeferred())
             continue;
+        // A real key PRESS voids every banked one-shot foreground grant.
+        // Releases, modifier-only kKeyNone transitions and the broker's
+        // synthetic wake must not: a launcher mints its grant on the press,
+        // and the same key's release 50-150 ms later would void it before
+        // the new app's first window is created.
+        if (duetos::subsystems::win32::KeyEventVoidsForegroundGrant(ev.is_release, ev.code != kKeyNone))
+            duetos::core::ProcessNoteUserInput();
         // Translate to Win32 virtual-key code ONCE per
         // event so every downstream consumer (key-state
         // tracker, WM_KEYDOWN, WM_KEYUP) sees VKs.
@@ -4389,6 +4397,8 @@ void MouseReaderTask(void*)
         const bool press_edge = left_down && !prev_left;
         const bool release_edge = !left_down && prev_left;
         prev_left = left_down;
+        if (press_edge)
+            duetos::core::ProcessNoteUserInput(); // a mouse press voids banked foreground grants
 
         const bool right_down = (buttons_eff & duetos::drivers::input::kMouseButtonRight) != 0;
         const bool right_press = right_down && !prev_right;

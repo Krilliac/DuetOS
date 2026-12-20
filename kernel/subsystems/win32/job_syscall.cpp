@@ -211,6 +211,13 @@ i64 SysJobAssign(u64 job_handle, u64 process_handle)
     }
     if (target == nullptr)
         return -1;
+    // A job owner can terminate and limit its members, so assigning a foreign
+    // process is a privileged effect on it.
+    if (!core::ProcessMayDebug(caller, target))
+    {
+        core::ProcessRelease(target);
+        return -1;
+    }
 
     core::JobKey key{};
     core::JobAssignResult result = core::JobAssignResult::InvalidJob;
@@ -245,6 +252,7 @@ i64 SysJobIsProcessIn(u64 job_handle, u64 process_handle, u64 user_out)
     }
     else
     {
+        // debug-access: not-required (membership query only; opening the handle already required the rule)
         target = core::ProcessLookupWin32ProcessHandleRetained(caller, process_handle);
     }
     if (target == nullptr)

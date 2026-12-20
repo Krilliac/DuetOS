@@ -327,6 +327,7 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
             if (snapshot.vfs_subkind == kLinuxCgroupSubkindDir)
                 return FinishRegularIo(&guard, acquired, kEISDIR);
             if (!core::ProcessHasCap(process, core::kCapServiceControl) &&
+                // debug-access: not-required (cgroup control-file write privilege; foreign targets are checked in WriteCgroupRelPathValidated)
                 !core::ProcessHasCap(process, core::kCapDebug))
             {
                 core::RecordSandboxDenial(core::kCapServiceControl);
@@ -336,8 +337,8 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
                 return FinishRegularIo(&guard, acquired, 0);
             if (len > static_cast<u64>(proc::cgroup::kCgroupFsMaxWriteLen))
                 return FinishRegularIo(&guard, acquired, kEINVAL);
-            const i64 rc =
-                LinuxCgroupWriteKernel(snapshot, static_cast<const char*>(kernel_src), static_cast<usize>(len));
+            const i64 rc = LinuxCgroupWriteKernel(process, snapshot, static_cast<const char*>(kernel_src),
+                                                  static_cast<usize>(len));
             return FinishRegularIo(&guard, acquired, rc);
         }
         return FinishRegularIo(&guard, acquired, LinuxCgroupWrite(process, snapshot, user_buf, len));

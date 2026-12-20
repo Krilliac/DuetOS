@@ -509,6 +509,7 @@ i64 DoFanotifyInit(u64 flags, u64 event_f_flags)
         return kEPERM;
     // Linux requires CAP_SYS_ADMIN for fanotify_init(2) because fanotify
     // observes global filesystem activity across the entire volume.
+    // debug-access: not-required (filesystem-event privilege; no foreign process involved)
     if (!core::ProcessHasCap(p, core::kCapDebug))
     {
         core::RecordSandboxDenial(core::kCapDebug);
@@ -558,6 +559,7 @@ i64 DoFanotifyMark(u64 fd, u64 flags, u64 mask, u64 dirfd, u64 user_path)
     core::Process* p = core::CurrentProcess();
     if (p == nullptr || fd >= 16)
         return kEBADF;
+    // debug-access: not-required (filesystem-event privilege; no foreign process involved)
     if (!core::ProcessHasCap(p, core::kCapDebug))
     {
         core::RecordSandboxDenial(core::kCapDebug);

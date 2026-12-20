@@ -418,6 +418,14 @@ struct Process
     // inherits this exact generation-safe domain, so Section accounting is
     // aggregated across the whole spawn tree rather than reset per PID.
     ResourceDomainKey resource_domain;
+    // One-shot right to take the foreground (SetActiveWindow / first window).
+    // Set in ProcessCreate to 1 when the creator is a kernel task or holds
+    // kCapInput (desktop, Files, shell, trusted launcher), else 0. Consumed
+    // atomically by ProcessConsumeForegroundGrant.
+    u32 foreground_grant;
+    // Value of the global user-input epoch when the grant was minted
+    // (ProcessUserInputEpoch). The grant is void once the epoch moves.
+    u64 foreground_grant_epoch;
     // Exact, independently synchronized security owners. Credentials are ABI
     // identity metadata; authorization is DuetOS kernel policy. They are
     // intentionally separate and remain valid through terminal runtime drain.
@@ -2141,6 +2149,33 @@ bool ProcessCapsTrySnapshotNoExpire(const Process* process, CapSet* snapshot_out
 /// Test one capability against the effective snapshot.
 bool ProcessHasCap(const Process* process, Cap cap);
 
+/// True iff `caller` may read/write `target`'s address space or threads.
+/// caller == target is always allowed. Otherwise the caller must hold
+/// kCapDebug and the target's effective caps AND ceiling must each be a
+/// subset of the caller's (kernel/proc/debug_access_policy.h). A target
+/// whose authorization is stale or released is refused (fail closed: a zero
+/// snapshot is a subset of everything). Evaluate at open AND at every later
+/// use of a foreign handle. Takes each process's authorization lock in turn
+/// (never nested); do not call under win32_handle_lock, the compositor lock,
+/// or the scheduler lock.
+bool ProcessMayDebug(const Process* caller, const Process* target);
+
+/// Atomically spend the process's one-shot foreground grant. True only for
+/// the call that consumed it AND only if no user input arrived since the
+/// grant was minted (the grant is spent either way).
+bool ProcessConsumeForegroundGrant(Process* process);
+
+/// Record a user key press (not a release) or a left mouse press (boot_tasks
+/// input routers). Voids every unspent foreground grant. Lock-free, any context.
+void ProcessNoteUserInput();
+u64 ProcessUserInputEpoch();
+
+/// Boot self-test for ProcessMayDebug against real AuthorizationContexts.
+void ProcessMayDebugSelfTest();
+
+/// Use-time lease leg of the ProcessMayDebug self-test; needs the clock, so it runs from a late initcall.
+void ProcessMayDebugLeaseSelfTest();
+
 /// Grant one durable capability only while the monotonic ceiling permits it.
 bool ProcessCapsGrant(Process* process, Cap cap);
 
@@ -2185,6 +2220,13 @@ i64 ProcessLinuxPrctlCapAmbient(Process* process, u64 op, u64 cap_num, u64 arg4,
 /// durable child authority.
 bool ProcessCaptureSpawnAuthority(const Process* process, u64 required_mask, CapSet* child_caps_out,
                                   CapSet* ceiling_out, CapSet* authority_out);
+
+/// Derive a spawned child's budgets from `parent`: frames = min(requested_frames,
+/// parent AS frame budget), ticks = parent's remaining tick budget. Takes the
+/// parent's runtime access briefly; call before pinning any handles. Returns
+/// false (fail closed) on a missing AS, a stale authorization key, or an
+/// exhausted budget.
+bool ProcessDeriveSpawnBudgets(Process* parent, u64 requested_frames, u64* frames_out, u64* ticks_out);
 
 // Canonical ABI flavors. Enum-class would be cleaner but the
 // existing Process fields use plain u8/u32 for ABI stability.

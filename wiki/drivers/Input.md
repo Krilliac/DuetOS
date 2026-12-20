@@ -250,8 +250,10 @@ focused PE, with client-coordinate lParam packing. The mouse
 route consults `WindowGetCapture()` first so a `SetCapture`d
 window keeps receiving events after the cursor leaves.
 `SetForegroundWindow` plumbs through `SetActiveWindow` →
-`SYS_WIN_SET_ACTIVE` → `WindowRaise` and rewrites the active
-window. See [Compositor](../subsystems/Compositor.md) §"Window
+`SYS_WIN_SET_ACTIVE` → the foreground lock
+(`CallerMayActivateLocked`: the caller owns the active window, holds
+`kCapInput` or spends its one-shot creation grant) → `WindowRaise`;
+a refused call returns NULL and leaves the active window alone. See [Compositor](../subsystems/Compositor.md) §"Window
 Chrome Interactions" for the full chrome-press dispatch.
 
 ## Known Limits / GAPs

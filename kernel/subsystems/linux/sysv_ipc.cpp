@@ -24,12 +24,14 @@
  * Sub-GAPs documented inline.
  */
 
+#include "subsystems/linux/linux_ipc_scope.h"
 #include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_internal.h"
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "debug/probes.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
@@ -37,6 +39,7 @@
 #include "mm/paging.h"
 #include "mm/uaccess_bounds.h"
 #include "proc/process.h"
+#include "proc/resource_domain.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "time/tick.h"
@@ -44,12 +47,33 @@
 namespace duetos::subsystems::linux::internal
 {
 
+ipc::NamedKObjectScope LinuxIpcRequesterScope(const core::Process* process)
+{
+    if (core::ResourceDomainKeyIsValid(process->resource_domain))
+        return ipc::MakeDomainNamedScope(process->resource_domain.slot, process->resource_domain.generation);
+    return ipc::MakeProcessFallbackNamedScope(process->process_identity);
+}
+
 namespace
 {
+
+static_assert(LinuxIpcAccessErrno(LinuxIpcAccess::Hidden) == kEINVAL, "Hidden must look like a missing id");
+static_assert(LinuxIpcAccessErrno(LinuxIpcAccess::Denied) == kEACCES, "Denied is -EACCES");
+
+// A Hidden refusal is a probe for another scope's object: feed the sandbox
+// denial counter (after every IPC lock is dropped) so id brute force trips
+// kSandboxDenialKillThreshold like any other denied cap.
+void LinuxIpcNoteHidden(bool hidden)
+{
+    // debug-access: not-required (denial accounting for a refused cross-scope IPC probe)
+    if (hidden)
+        (void)core::RecordSandboxDenial(core::kCapDebug);
+}
 
 constexpr u32 kShmPoolCap = 8;
 constexpr u32 kShmMaxPages = 256; // 1 MiB / segment cap
 constexpr i32 kShmAllocBusy = -2;
+constexpr i32 kShmAllocScopeFull = -3;
 
 constexpr u32 kSemPoolCap = 8;
 constexpr u32 kSemPerSet = 16;
@@ -94,8 +118,14 @@ struct ShmSegment
     // Creating process. For IPC_PRIVATE (key == 0) segments — which carry no
     // sharing token — DoShmat refuses attach from any other pid so a
     // co-resident ELF cannot use a discovered private shmid to map another
-    // process's segment. Keyed segments (key != 0) stay shareable by design.
+    // process's segment. Keyed segments (key != 0) are shareable inside
+    // `scope` (the creator's ResourceDomain); another scope needs kCapDebug
+    // plus 'other' mode bits (linux_ipc_scope.h).
     u64 owner_pid;
+    // Creator's namespace. Key lookup sees only this scope.
+    // GAP: a ResourceDomain is a spawn tree, not a trust boundary: a reduced-cap child (SYS_PROCESS_SPAWN least-privilege, SYS_SPAWN) shares its launcher's scope with owner-class access - revisit when spawn can mint a fresh domain for reduced-cap children
+    // GAP: SysV/POSIX IPC mode bits are not enforced inside one ResourceDomain (every Linux caller is uid 0, root semantics) - revisit when Linux credentials carry non-root uids
+    ipc::NamedKObjectScope scope;
     u64 size_bytes;
     u32 uid;
     u32 gid;
@@ -133,6 +163,7 @@ struct SemSet
     // RMID / SETVAL the set, so a co-resident ELF cannot use a discovered
     // semid to destroy or poison another process's semaphores.
     u64 owner_pid;
+    ipc::NamedKObjectScope scope; // creator's ResourceDomain namespace
     i64 otime;
     i64 ctime;
     Semaphore sems[kSemPerSet];
@@ -270,13 +301,13 @@ bool ShmAttachFinish(core::Process* process, const ShmAttachClaim& claim)
 }
 
 // Caller holds g_shm_lock for the complete lookup.
-i32 ShmFindByKeyLocked(i32 key)
+i32 ShmFindByKeyLocked(i32 key, const ipc::NamedKObjectScope& scope)
 {
     if (key == 0) // IPC_PRIVATE
         return -1;
     for (u32 i = 0; i < kShmPoolCap; ++i)
         if (g_shm_pool[i].in_use && !g_shm_pool[i].initializing && !g_shm_pool[i].marked_destroy &&
-            g_shm_pool[i].key == key)
+            g_shm_pool[i].key == key && LinuxIpcKeyVisible(g_shm_pool[i].scope, scope))
             return static_cast<i32>(i);
     return -1;
 }
@@ -339,8 +370,14 @@ bool ShmDropReference(u32 slot, u64 expected_incarnation)
     return dropped;
 }
 
-i64 ShmValidateAttachIngress(u32 slot, u64 expected_incarnation, u64 requester_pid)
+// Hidden (another scope, no kCapDebug) is reported as -EINVAL exactly like a
+// stale id and sets *out_hidden so the caller feeds the denial counter after
+// the lock is dropped; Denied (kCapDebug, mode bits refuse) is -EACCES.
+i64 ShmValidateAttachIngress(u32 slot, u64 expected_incarnation, u64 requester_pid,
+                             const ipc::NamedKObjectScope& requester_scope, bool requester_has_debug, u32 want,
+                             bool* out_hidden)
 {
+    *out_hidden = false;
     if (slot >= kShmPoolCap)
         return kEINVAL;
     const sync::IrqFlags lock_flags = sync::SpinLockAcquire(g_shm_lock);
@@ -351,15 +388,25 @@ i64 ShmValidateAttachIngress(u32 slot, u64 expected_incarnation, u64 requester_p
     {
         result = kEINVAL;
     }
-    else if (segment.key == 0 && segment.owner_pid != requester_pid)
+    else
     {
-        result = kEACCES;
+        const LinuxIpcAccess access =
+            LinuxIpcCheckAccess(segment.scope, segment.mode, requester_scope, requester_has_debug, want);
+        if (access != LinuxIpcAccess::Allowed)
+        {
+            *out_hidden = access == LinuxIpcAccess::Hidden;
+            result = LinuxIpcAccessErrno(access);
+        }
+        else if (segment.key == 0 && segment.owner_pid != requester_pid)
+        {
+            result = kEACCES;
+        }
     }
     sync::SpinLockRelease(g_shm_lock, lock_flags);
     return result;
 }
 
-i64 ShmAlloc(i32 key, u64 size, u64 owner_pid, u32 mode)
+i64 ShmAlloc(i32 key, u64 size, u64 owner_pid, const ipc::NamedKObjectScope& scope, u32 mode)
 {
     if (size == 0 || size > static_cast<u64>(kShmMaxPages) * kPage)
         return -1;
@@ -370,17 +417,25 @@ i64 ShmAlloc(i32 key, u64 size, u64 owner_pid, u32 mode)
 
     u32 slot = kShmPoolCap;
     sync::IrqFlags lock_flags = sync::SpinLockAcquire(g_shm_lock);
-    if (key != 0)
+    // Duplicate-key detection and the per-scope slot share look only at this
+    // scope's segments: the same key in another domain is an unrelated object.
+    u32 live_in_scope = 0;
+    for (u32 i = 0; i < kShmPoolCap; ++i)
     {
-        for (u32 i = 0; i < kShmPoolCap; ++i)
+        const ShmSegment& segment = g_shm_pool[i];
+        if (!segment.in_use || !LinuxIpcKeyVisible(segment.scope, scope))
+            continue;
+        ++live_in_scope;
+        if (key != 0 && !segment.marked_destroy && segment.key == key)
         {
-            const ShmSegment& segment = g_shm_pool[i];
-            if (segment.in_use && !segment.marked_destroy && segment.key == key)
-            {
-                sync::SpinLockRelease(g_shm_lock, lock_flags);
-                return kShmAllocBusy;
-            }
+            sync::SpinLockRelease(g_shm_lock, lock_flags);
+            return kShmAllocBusy;
         }
+    }
+    if (!LinuxIpcScopeHasRoom(live_in_scope))
+    {
+        sync::SpinLockRelease(g_shm_lock, lock_flags);
+        return kShmAllocScopeFull;
     }
     for (u32 i = 0; i < kShmPoolCap; ++i)
     {
@@ -394,6 +449,7 @@ i64 ShmAlloc(i32 key, u64 size, u64 owner_pid, u32 mode)
         segment.refcount = 1; // shmget owns the initial reference
         segment.key = key;
         segment.owner_pid = owner_pid;
+        segment.scope = scope;
         segment.page_count = static_cast<u32>(page_count);
         segment.size_bytes = size;
         segment.uid = 0;
@@ -436,7 +492,7 @@ i64 ShmAlloc(i32 key, u64 size, u64 owner_pid, u32 mode)
     lock_flags = sync::SpinLockAcquire(g_shm_lock);
     ShmSegment& segment = g_shm_pool[slot];
     if (segment.in_use && segment.initializing && segment.frames == nullptr && segment.key == key &&
-        segment.owner_pid == owner_pid && segment.page_count == page_count)
+        segment.owner_pid == owner_pid && segment.scope == scope && segment.page_count == page_count)
     {
         if (allocation_ok)
         {
@@ -479,6 +535,8 @@ i64 DoShmget(u64 key, u64 size, u64 shmflg)
     const i32 ikey = static_cast<i32>(key);
     const bool create = (shmflg & kIpcCreat) != 0;
     const bool excl = (shmflg & kIpcExcl) != 0;
+    // Computed before any IPC lock: no capability lock nests under g_shm_lock.
+    const ipc::NamedKObjectScope scope = LinuxIpcRequesterScope(process);
 
     // A concurrent creator leaves a short-lived Initializing row. Yield
     // outside the spin lock until its synchronous allocator publishes or
@@ -490,7 +548,7 @@ i64 DoShmget(u64 key, u64 size, u64 shmflg)
         {
             bool initializing = false;
             sync::IrqFlags lock_flags = sync::SpinLockAcquire(g_shm_lock);
-            const i32 existing = ShmFindByKeyLocked(ikey);
+            const i32 existing = ShmFindByKeyLocked(ikey, scope);
             if (existing >= 0)
             {
                 if (create && excl)
@@ -513,7 +571,8 @@ i64 DoShmget(u64 key, u64 size, u64 shmflg)
             for (u32 slot = 0; slot < kShmPoolCap; ++slot)
             {
                 const ShmSegment& segment = g_shm_pool[slot];
-                if (segment.in_use && segment.initializing && !segment.marked_destroy && segment.key == ikey)
+                if (segment.in_use && segment.initializing && !segment.marked_destroy && segment.key == ikey &&
+                    LinuxIpcKeyVisible(segment.scope, scope))
                 {
                     initializing = true;
                     break;
@@ -532,14 +591,14 @@ i64 DoShmget(u64 key, u64 size, u64 shmflg)
         if (size == 0 || size > static_cast<u64>(kShmMaxPages) * kPage)
             return kEINVAL;
 
-        const i64 id = ShmAlloc(ikey, size, process->pid, static_cast<u32>(shmflg & kLinuxIpcModeMask));
+        const i64 id = ShmAlloc(ikey, size, process->pid, scope, static_cast<u32>(shmflg & kLinuxIpcModeMask));
         if (id == kShmAllocBusy)
         {
             sched::SchedYield();
             continue;
         }
         if (id < 0)
-            return -28; // -ENOSPC
+            return -28; // -ENOSPC (pool full, or this scope's share of it is used up)
         arch::SerialWrite("[linux/shm] alloc id=");
         arch::SerialWriteHex(static_cast<u64>(id));
         arch::SerialWrite(" key=");
@@ -560,7 +619,15 @@ i64 DoShmat(u64 shmid, u64 shmaddr, u64 shmflg)
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return -22;
-    const i64 ingress_result = ShmValidateAttachIngress(idx, decoded.generation, p->pid);
+    // Scope, cap and requested access are derived before any IPC lock.
+    const ipc::NamedKObjectScope requester_scope = LinuxIpcRequesterScope(p);
+    // debug-access: not-required (cross-scope attach is gated by mode bits only the creating scope can set; IPC_SET across scopes is refused)
+    const bool requester_has_debug = core::ProcessHasCap(p, core::kCapDebug);
+    const u32 want = ((shmflg & kShmRdonly) != 0) ? kLinuxIpcWantRead : (kLinuxIpcWantRead | kLinuxIpcWantWrite);
+    bool ingress_hidden = false;
+    const i64 ingress_result = ShmValidateAttachIngress(idx, decoded.generation, p->pid, requester_scope,
+                                                        requester_has_debug, want, &ingress_hidden);
+    LinuxIpcNoteHidden(ingress_hidden);
     if (ingress_result != 0)
         return ingress_result;
 
@@ -594,11 +661,16 @@ i64 DoShmat(u64 shmid, u64 shmaddr, u64 shmflg)
     auto& seg = g_shm_pool[idx];
     const bool exact_identity =
         seg.in_use && !seg.initializing && !seg.marked_destroy && seg.incarnation == decoded.generation;
+    const LinuxIpcAccess scope_access =
+        exact_identity ? LinuxIpcCheckAccess(seg.scope, seg.mode, requester_scope, requester_has_debug, want)
+                       : LinuxIpcAccess::Allowed;
     const bool denied_private = exact_identity && seg.key == 0 && seg.owner_pid != p->pid;
     const bool ref_saturated = exact_identity && seg.refcount == ~u32{0};
     i64 pin_error = 0;
     if (!exact_identity)
         pin_error = kEIDRM;
+    else if (scope_access != LinuxIpcAccess::Allowed)
+        pin_error = LinuxIpcAccessErrno(scope_access);
     else if (denied_private)
         pin_error = kEACCES;
     else if (ref_saturated)
@@ -608,6 +680,7 @@ i64 DoShmat(u64 shmid, u64 shmaddr, u64 shmflg)
     if (pin_error != 0)
     {
         sync::SpinLockRelease(g_shm_lock, lock_flags);
+        LinuxIpcNoteHidden(scope_access == LinuxIpcAccess::Hidden);
         const bool aborted = ShmAttachAbort(p, reservation);
         KASSERT(aborted, "linux/shm", "segment revalidation lost reserved attach row");
         return pin_error;
@@ -830,11 +903,14 @@ i64 DoShmctl(u64 shmid, u64 cmd, u64 user_buf)
         if (shmid > kSysvIpcIdMax)
             return kEINVAL;
         u32 highest_index = 0;
+        const ipc::NamedKObjectScope info_scope = LinuxIpcRequesterScope(p);
         sync::IrqFlags info_lock_flags = sync::SpinLockAcquire(g_shm_lock);
         for (u32 slot = 0; slot < kShmPoolCap; ++slot)
         {
             const ShmSegment& segment = g_shm_pool[slot];
-            if (segment.in_use && !segment.initializing)
+            // Other scopes' segments count as absent, so the table index
+            // cannot enumerate another domain's objects.
+            if (segment.in_use && !segment.initializing && LinuxIpcKeyVisible(segment.scope, info_scope))
                 highest_index = slot;
         }
         sync::SpinLockRelease(g_shm_lock, info_lock_flags);
@@ -844,13 +920,28 @@ i64 DoShmctl(u64 shmid, u64 cmd, u64 user_buf)
     if (!SysvIpcDecodeId(shmid, SysvIpcIdFamily::SharedMemory, &decoded))
         return -22;
     const u32 idx = decoded.index;
-    const bool has_debug = core::ProcessHasCap(p, core::kCapDebug);
+    // debug-access: not-required (ipc object ownership override; segment lifetime/stat only, attach never uses it)
+    const bool has_debug =
+        cmd == kIpcRmid ? core::ProcessHasCap(p, core::kCapServiceControl) : core::ProcessHasCap(p, core::kCapDebug);
+    // Cross-scope destroy (IPC_RMID) needs kCapServiceControl, not bare kCapDebug: a debug
+    // holder must not be able to destroy another domain's object (DoS).
+    const ipc::NamedKObjectScope requester_scope = LinuxIpcRequesterScope(p);
+    // Mutating ctl needs the owner scope or kCapDebug (mode is moot, want 0);
+    // everything else reads the object's metadata.
+    const u32 want = cmd == kIpcSet ? kLinuxIpcWantSet : (cmd == kIpcRmid ? 0u : kLinuxIpcWantRead);
     sync::IrqFlags lock_flags = sync::SpinLockAcquire(g_shm_lock);
     ShmSegment& seg = g_shm_pool[idx];
     if (!seg.in_use || seg.initializing || seg.marked_destroy || seg.incarnation != decoded.generation)
     {
         sync::SpinLockRelease(g_shm_lock, lock_flags);
         return -22;
+    }
+    const LinuxIpcAccess scope_access = LinuxIpcCheckAccess(seg.scope, seg.mode, requester_scope, has_debug, want);
+    if (scope_access != LinuxIpcAccess::Allowed)
+    {
+        sync::SpinLockRelease(g_shm_lock, lock_flags);
+        LinuxIpcNoteHidden(scope_access == LinuxIpcAccess::Hidden);
+        return LinuxIpcAccessErrno(scope_access);
     }
     // IPC_RMID / IPC_SET mutate shared state — only the creating
     // process (or a kCapDebug holder) may. Without this a co-resident
@@ -1028,19 +1119,27 @@ i64 SemWaitCancellable(sched::WaitQueue* wq, const u64* sequence, u64 observed_s
     return 0;
 }
 
-i32 SemFindByKeyLocked(i32 key)
+i32 SemFindByKeyLocked(i32 key, const ipc::NamedKObjectScope& scope)
 {
     if (key == 0)
         return -1;
     for (u32 i = 0; i < kSemPoolCap; ++i)
-        if (g_sem_pool[i].in_use && !g_sem_pool[i].marked_destroy && g_sem_pool[i].key == key)
+        if (g_sem_pool[i].in_use && !g_sem_pool[i].marked_destroy && g_sem_pool[i].key == key &&
+            LinuxIpcKeyVisible(g_sem_pool[i].scope, scope))
             return static_cast<i32>(i);
     return -1;
 }
 
-i32 SemAllocLocked(i32 key, u32 nsems, u64 owner_pid, u32 mode, i64 now_sec)
+i32 SemAllocLocked(i32 key, u32 nsems, u64 owner_pid, const ipc::NamedKObjectScope& scope, u32 mode, i64 now_sec)
 {
     if (nsems == 0 || nsems > kSemPerSet)
+        return -1;
+    // One scope may hold only its share of the pool (-ENOSPC for the caller).
+    u32 live_in_scope = 0;
+    for (u32 i = 0; i < kSemPoolCap; ++i)
+        if (g_sem_pool[i].in_use && LinuxIpcKeyVisible(g_sem_pool[i].scope, scope))
+            ++live_in_scope;
+    if (!LinuxIpcScopeHasRoom(live_in_scope))
         return -1;
     for (u32 i = 0; i < kSemPoolCap; ++i)
     {
@@ -1058,6 +1157,7 @@ i32 SemAllocLocked(i32 key, u32 nsems, u64 owner_pid, u32 mode, i64 now_sec)
         s.cgid = 0;
         s.mode = mode & kLinuxIpcModeMask;
         s.owner_pid = owner_pid;
+        s.scope = scope;
         s.otime = 0;
         s.ctime = now_sec;
         for (u32 j = 0; j < kSemPerSet; ++j)
@@ -1083,10 +1183,12 @@ i64 DoSemget(u64 key, u64 nsems, u64 semflg)
     const bool create = (semflg & kIpcCreat) != 0;
     const bool excl = (semflg & kIpcExcl) != 0;
     const i64 now_sec = CurrentUnixSeconds();
+    // Computed before g_sem_lock: no capability lock nests under it.
+    const ipc::NamedKObjectScope scope = LinuxIpcRequesterScope(p);
     auto lock_flags = sync::SpinLockAcquire(g_sem_lock);
     if (ikey != 0)
     {
-        const i32 existing = SemFindByKeyLocked(ikey);
+        const i32 existing = SemFindByKeyLocked(ikey, scope);
         if (existing >= 0)
         {
             if (create && excl)
@@ -1116,8 +1218,8 @@ i64 DoSemget(u64 key, u64 nsems, u64 semflg)
         sync::SpinLockRelease(g_sem_lock, lock_flags);
         return kEINVAL;
     }
-    const i32 idx =
-        SemAllocLocked(ikey, static_cast<u32>(nsems), p->pid, static_cast<u32>(semflg & kLinuxIpcModeMask), now_sec);
+    const i32 idx = SemAllocLocked(ikey, static_cast<u32>(nsems), p->pid, scope,
+                                   static_cast<u32>(semflg & kLinuxIpcModeMask), now_sec);
     u32 id = 0;
     if (idx >= 0)
     {
@@ -1229,18 +1331,37 @@ void SemPublishMutationLocked(SemSet& s, const SemBuf* ops, u32 nops, sync::IrqF
             sched::WaitQueueWakeAll(&s.sems[i].wq);
 }
 
-i64 SemValidateIngress(u32 idx, u64 expected_incarnation, u64 requester_pid, bool has_debug)
+// Who is operating on a semaphore set: derived before g_sem_lock is taken.
+struct SemRequester
+{
+    u64 pid;
+    ipc::NamedKObjectScope scope;
+    bool has_debug;
+};
+
+// semop reads and (usually) alters the set: another scope needs read+write.
+constexpr u32 kSemopWant = kLinuxIpcWantRead | kLinuxIpcWantWrite;
+
+i64 SemValidateIngress(u32 idx, u64 expected_incarnation, const SemRequester& rq, bool* out_hidden)
 {
     SemSet& s = g_sem_pool[idx];
+    *out_hidden = false;
     auto lock_flags = sync::SpinLockAcquire(g_sem_lock);
     if (!s.in_use || s.marked_destroy || s.incarnation != expected_incarnation)
     {
         sync::SpinLockRelease(g_sem_lock, lock_flags);
         return kEINVAL;
     }
+    const LinuxIpcAccess access = LinuxIpcCheckAccess(s.scope, s.mode, rq.scope, rq.has_debug, kSemopWant);
+    if (access != LinuxIpcAccess::Allowed)
+    {
+        sync::SpinLockRelease(g_sem_lock, lock_flags);
+        *out_hidden = access == LinuxIpcAccess::Hidden;
+        return LinuxIpcAccessErrno(access);
+    }
     // IPC_PRIVATE (key == 0) semaphore sets belong solely to the creating
     // process (or a kCapDebug holder); prevent cross-process semop tampering.
-    if (s.key == 0 && s.owner_pid != requester_pid && !has_debug)
+    if (s.key == 0 && s.owner_pid != rq.pid && !rq.has_debug)
     {
         sync::SpinLockRelease(g_sem_lock, lock_flags);
         return kEACCES;
@@ -1250,7 +1371,7 @@ i64 SemValidateIngress(u32 idx, u64 expected_incarnation, u64 requester_pid, boo
 }
 
 i64 SemOperate(u32 idx, u64 expected_incarnation, const SemBuf* ops, u32 nops, const SemDeadline& deadline,
-               u64 requester_pid, bool has_debug)
+               const SemRequester& rq)
 {
     SemSet& s = g_sem_pool[idx];
 
@@ -1263,7 +1384,15 @@ i64 SemOperate(u32 idx, u64 expected_incarnation, const SemBuf* ops, u32 nops, c
             sync::SpinLockRelease(g_sem_lock, lock_flags);
             return kEIDRM;
         }
-        if (s.key == 0 && s.owner_pid != requester_pid && !has_debug)
+        // The id was validated at ingress; the scope is immutable per
+        // incarnation, so this re-check cannot flip, but the in-lock id match
+        // is where an unscoped path would leak, so it is enforced here too.
+        if (LinuxIpcCheckAccess(s.scope, s.mode, rq.scope, rq.has_debug, kSemopWant) != LinuxIpcAccess::Allowed)
+        {
+            sync::SpinLockRelease(g_sem_lock, lock_flags);
+            return kEIDRM;
+        }
+        if (s.key == 0 && s.owner_pid != rq.pid && !rq.has_debug)
         {
             sync::SpinLockRelease(g_sem_lock, lock_flags);
             return kEACCES;
@@ -1325,12 +1454,14 @@ i64 DoSemop(u64 semid, u64 user_ops, u64 nops)
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEPERM;
-    const u64 requester_pid = p->pid;
-    const bool has_debug = core::ProcessHasCap(p, core::kCapDebug);
+    // debug-access: not-required (sync-object override on a private set; no foreign process memory)
+    const SemRequester rq{p->pid, LinuxIpcRequesterScope(p), core::ProcessHasCap(p, core::kCapDebug)};
 
     const u32 idx = decoded.index;
     const u64 expected_incarnation = decoded.generation;
-    const i64 validation_result = SemValidateIngress(idx, expected_incarnation, requester_pid, has_debug);
+    bool hidden = false;
+    const i64 validation_result = SemValidateIngress(idx, expected_incarnation, rq, &hidden);
+    LinuxIpcNoteHidden(hidden);
     if (validation_result != 0)
         return validation_result;
 
@@ -1339,7 +1470,7 @@ i64 DoSemop(u64 semid, u64 user_ops, u64 nops)
         return kEFAULT;
 
     const SemDeadline deadline{.finite = false, .deadline_tick = 0};
-    return SemOperate(idx, expected_incarnation, ops, static_cast<u32>(nops), deadline, requester_pid, has_debug);
+    return SemOperate(idx, expected_incarnation, ops, static_cast<u32>(nops), deadline, rq);
 }
 
 i64 DoSemtimedop(u64 semid, u64 user_ops, u64 nops, u64 user_timeout)
@@ -1352,12 +1483,14 @@ i64 DoSemtimedop(u64 semid, u64 user_ops, u64 nops, u64 user_timeout)
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEPERM;
-    const u64 requester_pid = p->pid;
-    const bool has_debug = core::ProcessHasCap(p, core::kCapDebug);
+    // debug-access: not-required (sync-object override on a private set; no foreign process memory)
+    const SemRequester rq{p->pid, LinuxIpcRequesterScope(p), core::ProcessHasCap(p, core::kCapDebug)};
 
     const u32 idx = decoded.index;
     const u64 expected_incarnation = decoded.generation;
-    const i64 validation_result = SemValidateIngress(idx, expected_incarnation, requester_pid, has_debug);
+    bool hidden = false;
+    const i64 validation_result = SemValidateIngress(idx, expected_incarnation, rq, &hidden);
+    LinuxIpcNoteHidden(hidden);
     if (validation_result != 0)
         return validation_result;
 
@@ -1368,7 +1501,7 @@ i64 DoSemtimedop(u64 semid, u64 user_ops, u64 nops, u64 user_timeout)
     const i64 deadline_result = LoadSemDeadline(user_timeout, &deadline);
     if (deadline_result != 0)
         return deadline_result;
-    return SemOperate(idx, expected_incarnation, ops, static_cast<u32>(nops), deadline, requester_pid, has_debug);
+    return SemOperate(idx, expected_incarnation, ops, static_cast<u32>(nops), deadline, rq);
 }
 
 i64 DoSemctl(u64 semid, u64 semnum, u64 cmd, u64 arg)
@@ -1381,7 +1514,18 @@ i64 DoSemctl(u64 semid, u64 semnum, u64 cmd, u64 arg)
         return kEINVAL;
     cmd &= ~kIpc64;
     const u32 idx = decoded.index;
-    const bool has_debug = core::ProcessHasCap(p, core::kCapDebug);
+    // debug-access: not-required (ipc object ownership override; semaphore set lifetime/value only)
+    const bool has_debug =
+        cmd == kIpcRmid ? core::ProcessHasCap(p, core::kCapServiceControl) : core::ProcessHasCap(p, core::kCapDebug);
+    // Cross-scope destroy (IPC_RMID) needs kCapServiceControl, not bare kCapDebug: a debug
+    // holder must not be able to destroy another domain's object (DoS).
+    const ipc::NamedKObjectScope requester_scope = LinuxIpcRequesterScope(p);
+    // Mutating ctl needs the owner scope or kCapDebug (want 0); reads need
+    // the read bit when crossing scopes.
+    const u32 want = cmd == kIpcSet      ? kLinuxIpcWantSet
+                     : cmd == kSemSetval ? kLinuxIpcWantWrite
+                     : cmd == kIpcRmid   ? 0u
+                                         : kLinuxIpcWantRead;
     const i64 now_sec = CurrentUnixSeconds();
     auto lock_flags = sync::SpinLockAcquire(g_sem_lock);
     SemSet& s = g_sem_pool[idx];
@@ -1389,6 +1533,13 @@ i64 DoSemctl(u64 semid, u64 semnum, u64 cmd, u64 arg)
     {
         sync::SpinLockRelease(g_sem_lock, lock_flags);
         return kEINVAL;
+    }
+    const LinuxIpcAccess scope_access = LinuxIpcCheckAccess(s.scope, s.mode, requester_scope, has_debug, want);
+    if (scope_access != LinuxIpcAccess::Allowed)
+    {
+        sync::SpinLockRelease(g_sem_lock, lock_flags);
+        LinuxIpcNoteHidden(scope_access == LinuxIpcAccess::Hidden);
+        return LinuxIpcAccessErrno(scope_access);
     }
     // Mutating ops (RMID / SETVAL / IPC_SET) require ownership; IPC_PRIVATE
     // (key == 0) sets also forbid cross-process reads (GETVAL / IPC_STAT).
@@ -1496,5 +1647,172 @@ i64 DoSemctl(u64 semid, u64 semnum, u64 cmd, u64 arg)
     sync::SpinLockRelease(g_sem_lock, lock_flags);
     return kEINVAL;
 }
+
+// =========================================================
+// Boot self-test: per-ResourceDomain SysV shm / sem namespaces
+// =========================================================
+
+namespace
+{
+
+// Retire a self-test segment the way IPC_RMID does.
+void ShmSelfTestRmid(u32 slot)
+{
+    sync::IrqFlags flags = sync::SpinLockAcquire(g_shm_lock);
+    ShmSegment& seg = g_shm_pool[slot];
+    seg.marked_destroy = true;
+    if (seg.refcount > 0)
+        --seg.refcount;
+    const ShmRetiredFrames retired = ShmRetireIfReadyLocked(seg);
+    sync::SpinLockRelease(g_shm_lock, flags);
+    ShmReleaseRetiredFrames(retired);
+}
+
+void SemSelfTestRmid(u32 idx)
+{
+    auto flags = sync::SpinLockAcquire(g_sem_lock);
+    SemSet& s = g_sem_pool[idx];
+    s.marked_destroy = true;
+    s.in_use = false;
+    SemWaitSequencePublishLocked(&s.wait_sequence);
+    sync::SpinLockRelease(g_sem_lock, flags);
+}
+
+} // namespace
+
+void LinuxIpcScopeSelfTestSysv()
+{
+    // Synthetic domain slots far above any real ResourceDomain slot.
+    const ipc::NamedKObjectScope d1 = ipc::MakeDomainNamedScope(0xFFFFFFF0u, 0x51u);
+    const ipc::NamedKObjectScope d2 = ipc::MakeDomainNamedScope(0xFFFFFFF1u, 0x52u);
+    constexpr i32 kKey = 0x5EC7E57;
+    constexpr u32 kRw = kLinuxIpcWantRead | kLinuxIpcWantWrite;
+    u32 fail = 0;
+
+    // --- shm: key scope, Hidden vs Denied, same-scope owner access ---
+    const i64 id1 = ShmAlloc(kKey, 4096, 0, d1, 0600);
+    if (id1 <= 0)
+    {
+        arch::SerialWrite("[linux-ipc-scope-selftest] shm SKIP (pool full)\n");
+    }
+    else
+    {
+        SysvIpcDecodedId decoded{};
+        if (!SysvIpcDecodeId(static_cast<u64>(id1), SysvIpcIdFamily::SharedMemory, &decoded))
+        {
+            fail |= 0x01;
+        }
+        else
+        {
+            const u32 slot = decoded.index;
+            const u64 inc = decoded.generation;
+            {
+                const sync::IrqFlags f = sync::SpinLockAcquire(g_shm_lock);
+                if (ShmFindByKeyLocked(kKey, d2) != -1)
+                    fail |= 0x02; // another scope must not resolve the key
+                if (ShmFindByKeyLocked(kKey, d1) != static_cast<i32>(slot))
+                    fail |= 0x04; // the creating scope must
+                sync::SpinLockRelease(g_shm_lock, f);
+            }
+            bool hidden = false;
+            if (ShmValidateAttachIngress(slot, inc, 0, d2, false, kRw, &hidden) != kEINVAL || !hidden)
+                fail |= 0x08; // no debug cap: looks like a missing id
+            if (ShmValidateAttachIngress(slot, inc, 0, d2, true, kRw, &hidden) != kEACCES || hidden)
+                fail |= 0x10; // debug cap but mode 0600: denied
+            if (ShmValidateAttachIngress(slot, inc, 0, d1, false, kRw, &hidden) != 0)
+                fail |= 0x20; // same scope: owner class
+            // IPC_SET leg: a cross-scope debug holder is refused the chmod that would unlock the attach above.
+            if (LinuxIpcCheckAccess(d1, 0600, d2, true, kLinuxIpcWantSet) != LinuxIpcAccess::Denied ||
+                LinuxIpcCheckAccess(d1, 0600, d1, false, kLinuxIpcWantSet) != LinuxIpcAccess::Allowed)
+                fail |= 0x1000000;
+            // The same key in another scope is a different object, not EEXIST.
+            const i64 id2 = ShmAlloc(kKey, 4096, 0, d2, 0600);
+            if (id2 > 0)
+            {
+                SysvIpcDecodedId decoded2{};
+                if (!SysvIpcDecodeId(static_cast<u64>(id2), SysvIpcIdFamily::SharedMemory, &decoded2) ||
+                    decoded2.index == slot)
+                    fail |= 0x40;
+                else
+                    ShmSelfTestRmid(decoded2.index);
+            }
+            else if (id2 == kShmAllocBusy)
+            {
+                fail |= 0x80; // cross-scope duplicate-key detection leaked
+            }
+            ShmSelfTestRmid(slot);
+        }
+    }
+
+    // --- shm: a scope may hold only its share of the pool ---
+    u32 quota_slots[kLinuxIpcPerScopeObjectCap + 1]{};
+    u32 quota_made = 0;
+    for (u32 i = 0; i < kLinuxIpcPerScopeObjectCap + 1; ++i)
+    {
+        const i64 id = ShmAlloc(0, 4096, 0, d1, 0600);
+        if (id == kShmAllocScopeFull)
+        {
+            if (quota_made != kLinuxIpcPerScopeObjectCap)
+                fail |= 0x100;
+            break;
+        }
+        if (id <= 0)
+            break; // pool exhausted by other users: nothing to prove
+        SysvIpcDecodedId decoded{};
+        if (!SysvIpcDecodeId(static_cast<u64>(id), SysvIpcIdFamily::SharedMemory, &decoded))
+        {
+            fail |= 0x200;
+            break;
+        }
+        quota_slots[quota_made++] = decoded.index;
+        if (quota_made == kLinuxIpcPerScopeObjectCap + 1)
+            fail |= 0x400; // the extra object must have been refused
+    }
+    for (u32 i = 0; i < quota_made; ++i)
+        ShmSelfTestRmid(quota_slots[i]);
+
+    // --- sem: key scope, Hidden vs Denied ---
+    {
+        const i64 now_sec = CurrentUnixSeconds();
+        auto flags = sync::SpinLockAcquire(g_sem_lock);
+        const i32 idx = SemAllocLocked(kKey, 1, 0, d1, 0600, now_sec);
+        if (idx < 0)
+        {
+            sync::SpinLockRelease(g_sem_lock, flags);
+            arch::SerialWrite("[linux-ipc-scope-selftest] sem SKIP (pool full)\n");
+        }
+        else
+        {
+            const u64 inc = g_sem_pool[static_cast<u32>(idx)].incarnation;
+            const bool d2_sees = SemFindByKeyLocked(kKey, d2) >= 0;
+            const bool d1_sees = SemFindByKeyLocked(kKey, d1) == idx;
+            sync::SpinLockRelease(g_sem_lock, flags);
+            if (d2_sees)
+                fail |= 0x1000;
+            if (!d1_sees)
+                fail |= 0x2000;
+            bool hidden = false;
+            if (SemValidateIngress(static_cast<u32>(idx), inc, SemRequester{0, d2, false}, &hidden) != kEINVAL ||
+                !hidden)
+                fail |= 0x4000;
+            if (SemValidateIngress(static_cast<u32>(idx), inc, SemRequester{0, d2, true}, &hidden) != kEACCES || hidden)
+                fail |= 0x8000;
+            if (SemValidateIngress(static_cast<u32>(idx), inc, SemRequester{0, d1, false}, &hidden) != 0)
+                fail |= 0x10000;
+            SemSelfTestRmid(static_cast<u32>(idx));
+        }
+    }
+
+    if (fail != 0)
+    {
+        arch::SerialWrite("[linux-ipc-scope-selftest] FAIL sysv mask=");
+        arch::SerialWriteHex(fail);
+        arch::SerialWrite("\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0x2220u);
+        return;
+    }
+    arch::SerialWrite("[linux-ipc-scope-selftest] sysv PASS (key-scope+hidden+debug-mode+quota)\n");
+}
+
 
 } // namespace duetos::subsystems::linux::internal

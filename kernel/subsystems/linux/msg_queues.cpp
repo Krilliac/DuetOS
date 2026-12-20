@@ -19,12 +19,14 @@
  * messages. Bounded by KMalloc on first use.
  */
 
+#include "subsystems/linux/linux_ipc_scope.h"
 #include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_internal.h"
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "debug/probes.h"
 #include "ipc/kfile.h"
 #include "mm/kheap.h"
 #include "mm/paging.h"
@@ -56,6 +58,20 @@ constexpr u64 kIpcStat = 2;
 constexpr u64 kIpc64 = 0x100;
 constexpr u64 kSysvMqHardMaxQbytes = static_cast<u64>(kMqMsgsPerQueue) * static_cast<u64>(kMqMaxMsgBytes);
 constexpr i64 kSysvMqAllocBusy = -2;
+constexpr i64 kSysvMqAllocScopeFull = -3;
+
+static_assert(LinuxIpcAccessErrno(LinuxIpcAccess::Hidden) == kEINVAL, "Hidden must look like a missing id");
+static_assert(LinuxIpcAccessErrno(LinuxIpcAccess::Denied) == kEACCES, "Denied is -EACCES");
+
+// A Hidden refusal is a probe for another scope's object: feed the sandbox
+// denial counter (after every IPC lock is dropped) so id brute force trips
+// kSandboxDenialKillThreshold like any other denied cap.
+void LinuxIpcNoteHidden(bool hidden)
+{
+    // debug-access: not-required (denial accounting for a refused cross-scope IPC probe)
+    if (hidden)
+        (void)core::RecordSandboxDenial(core::kCapDebug);
+}
 
 i64 CurrentUnixSeconds()
 {
@@ -84,6 +100,10 @@ struct SysvMq
     // IPC_RMID / IPC_SET the queue, and IPC_PRIVATE (key == 0) queues
     // refuse cross-process sends/receives/stats, mirroring sysv_ipc.cpp.
     u64 owner_pid;
+    // Creator's namespace (linux_ipc_scope.h): key lookup sees only this scope;
+    // another scope needs kCapDebug plus 'other' mode bits.
+    // GAP: a ResourceDomain is a spawn tree, not a trust boundary: a reduced-cap child shares its launcher's scope with owner-class access - revisit when spawn can mint a fresh domain for reduced-cap children
+    ipc::NamedKObjectScope scope;
     i32 key;
     u32 head;
     u32 tail;
@@ -140,6 +160,9 @@ struct PosixMq
     // Creating process. Only the owner (or a kCapDebug holder) may
     // mq_unlink the queue name, preventing cross-process queue removal DoS.
     u64 owner_pid;
+    // Creator's namespace: names are per ResourceDomain, so a name in another
+    // scope is simply not found. There is no id-based cross-scope path.
+    ipc::NamedKObjectScope scope;
     char name[kPosixMqNameCap];
     u32 max_msgs; // current ring cap
     u32 max_msg_bytes;
@@ -280,7 +303,7 @@ struct SysvMqPin
 // SysV MQ helpers
 // =========================================================
 
-i64 SysvMqFindByKey(i32 key)
+i64 SysvMqFindByKey(i32 key, const ipc::NamedKObjectScope& scope)
 {
     if (key == 0)
         return -1;
@@ -288,7 +311,7 @@ i64 SysvMqFindByKey(i32 key)
     for (u32 i = 0; i < kSysvMqPoolCap; ++i)
     {
         const SysvMq& q = g_sysv_pool[i];
-        if (!q.in_use || q.marked_destroy || q.key != key)
+        if (!q.in_use || q.marked_destroy || q.key != key || !LinuxIpcKeyVisible(q.scope, scope))
             continue;
         if (q.initializing)
             return kSysvMqAllocBusy;
@@ -297,23 +320,30 @@ i64 SysvMqFindByKey(i32 key)
     return -1;
 }
 
-i64 SysvMqAlloc(i32 key, u64 owner_pid)
+i64 SysvMqAlloc(i32 key, u64 owner_pid, const ipc::NamedKObjectScope& scope)
 {
     auto flags = sync::SpinLockAcquire(g_sysv_lock);
-    if (key != 0)
+    // Close the lookup/reservation race in DoMsgget. Initializing rows are
+    // deliberately visible here so two IPC_CREAT callers cannot publish
+    // distinct queues for the same key. Only this scope's queues count, for
+    // duplicate detection and for the scope's share of the pool.
+    u32 live_in_scope = 0;
+    for (u32 i = 0; i < kSysvMqPoolCap; ++i)
     {
-        // Close the lookup/reservation race in DoMsgget. Initializing rows are
-        // deliberately visible here so two IPC_CREAT callers cannot publish
-        // distinct queues for the same key.
-        for (u32 i = 0; i < kSysvMqPoolCap; ++i)
+        const SysvMq& q = g_sysv_pool[i];
+        if (!q.in_use || !LinuxIpcKeyVisible(q.scope, scope))
+            continue;
+        ++live_in_scope;
+        if (key != 0 && !q.marked_destroy && q.key == key)
         {
-            const SysvMq& q = g_sysv_pool[i];
-            if (q.in_use && !q.marked_destroy && q.key == key)
-            {
-                sync::SpinLockRelease(g_sysv_lock, flags);
-                return kSysvMqAllocBusy;
-            }
+            sync::SpinLockRelease(g_sysv_lock, flags);
+            return kSysvMqAllocBusy;
         }
+    }
+    if (!LinuxIpcScopeHasRoom(live_in_scope))
+    {
+        sync::SpinLockRelease(g_sysv_lock, flags);
+        return kSysvMqAllocScopeFull;
     }
     for (u32 i = 0; i < kSysvMqPoolCap; ++i)
     {
@@ -327,6 +357,7 @@ i64 SysvMqAlloc(i32 key, u64 owner_pid)
         q.closing = false;
         q.pins = 0;
         q.owner_pid = owner_pid;
+        q.scope = scope;
         q.key = key;
         q.head = 0;
         q.tail = 0;
@@ -424,6 +455,8 @@ i64 DoMsgget(u64 key, u64 msgflg)
     const i32 ikey = static_cast<i32>(key);
     const bool create = (msgflg & kIpcCreat) != 0;
     const bool excl = (msgflg & kIpcExcl) != 0;
+    // Computed before g_sysv_lock: no capability lock nests under it.
+    const ipc::NamedKObjectScope scope = LinuxIpcRequesterScope(p);
     // A concurrent creator leaves a short-lived initializing row. Both lookup
     // and allocation report that reservation under g_sysv_lock; yield until
     // its synchronous allocator publishes or rolls back so callers never see
@@ -432,7 +465,7 @@ i64 DoMsgget(u64 key, u64 msgflg)
     {
         if (ikey != 0)
         {
-            const i64 existing = SysvMqFindByKey(ikey);
+            const i64 existing = SysvMqFindByKey(ikey, scope);
             if (existing == kSysvMqAllocBusy)
             {
                 sched::SchedYield();
@@ -448,7 +481,7 @@ i64 DoMsgget(u64 key, u64 msgflg)
                 return -2; // -ENOENT
         }
 
-        const i64 id = SysvMqAlloc(ikey, p->pid);
+        const i64 id = SysvMqAlloc(ikey, p->pid, scope);
         if (id == kSysvMqAllocBusy)
         {
             sched::SchedYield();
@@ -492,6 +525,9 @@ i64 DoMsgsnd(u64 msqid, u64 user_msg, u64 msgsz, u64 msgflg)
         return -22;
     const u32 idx = decoded.index;
     const bool nowait = (msgflg & kIpcNowait) != 0;
+    const ipc::NamedKObjectScope requester_scope = LinuxIpcRequesterScope(p);
+    // debug-access: not-required (cross-scope IPC id access is gated by the object's other-class mode bits; no foreign process memory)
+    const bool requester_has_debug = core::ProcessHasCap(p, core::kCapDebug);
 
     // Bind this in-flight operation to the generation carried by the public id
     // before touching user memory. RMID + reuse during CopyFromUser must report
@@ -504,6 +540,14 @@ i64 DoMsgsnd(u64 msqid, u64 user_msg, u64 msgsz, u64 msgflg)
         {
             sync::SpinLockRelease(g_sysv_lock, lock_flags);
             return -22;
+        }
+        const LinuxIpcAccess scope_access =
+            LinuxIpcCheckAccess(q.scope, q.mode, requester_scope, requester_has_debug, kLinuxIpcWantWrite);
+        if (scope_access != LinuxIpcAccess::Allowed)
+        {
+            sync::SpinLockRelease(g_sysv_lock, lock_flags);
+            LinuxIpcNoteHidden(scope_access == LinuxIpcAccess::Hidden);
+            return LinuxIpcAccessErrno(scope_access);
         }
         if (q.key == 0 && q.owner_pid != p->pid)
         {
@@ -593,6 +637,9 @@ i64 DoMsgrcv(u64 msqid, u64 user_msg, u64 msgsz, u64 mtype_filter, u64 msgflg)
     const u32 idx = decoded.index;
     const bool nowait = (msgflg & kIpcNowait) != 0;
     const i64 filter = static_cast<i64>(mtype_filter);
+    const ipc::NamedKObjectScope requester_scope = LinuxIpcRequesterScope(p);
+    // debug-access: not-required (cross-scope IPC id access is gated by the object's other-class mode bits; no foreign process memory)
+    const bool requester_has_debug = core::ProcessHasCap(p, core::kCapDebug);
 
     SysvMq& q = g_sysv_pool[idx];
     const u64 expected_incarnation = decoded.generation;
@@ -602,6 +649,14 @@ i64 DoMsgrcv(u64 msqid, u64 user_msg, u64 msgsz, u64 mtype_filter, u64 msgflg)
         {
             sync::SpinLockRelease(g_sysv_lock, lock_flags);
             return -22;
+        }
+        const LinuxIpcAccess scope_access =
+            LinuxIpcCheckAccess(q.scope, q.mode, requester_scope, requester_has_debug, kLinuxIpcWantRead);
+        if (scope_access != LinuxIpcAccess::Allowed)
+        {
+            sync::SpinLockRelease(g_sysv_lock, lock_flags);
+            LinuxIpcNoteHidden(scope_access == LinuxIpcAccess::Hidden);
+            return LinuxIpcAccessErrno(scope_access);
         }
         if (q.key == 0 && q.owner_pid != p->pid)
         {
@@ -673,13 +728,27 @@ i64 DoMsgctl(u64 msqid, u64 cmd, u64 user_buf)
         return -22;
     const u64 base_cmd = cmd & ~kIpc64;
     const u32 idx = decoded.index;
-    const bool has_debug = core::ProcessHasCap(p, core::kCapDebug);
+    // debug-access: not-required (ipc object ownership override; queue lifetime only, no foreign process memory)
+    const bool has_debug = base_cmd == kIpcRmid ? core::ProcessHasCap(p, core::kCapServiceControl)
+                                                : core::ProcessHasCap(p, core::kCapDebug);
+    // Cross-scope destroy (IPC_RMID) needs kCapServiceControl, not bare kCapDebug: a debug
+    // holder must not be able to destroy another domain's object (DoS).
+    const ipc::NamedKObjectScope requester_scope = LinuxIpcRequesterScope(p);
+    // Mutating ctl needs the owner scope or kCapDebug (want 0); STAT reads.
+    const u32 want = base_cmd == kIpcSet ? kLinuxIpcWantSet : (base_cmd == kIpcRmid ? 0u : kLinuxIpcWantRead);
     auto lock_flags = sync::SpinLockAcquire(g_sysv_lock);
     SysvMq& q = g_sysv_pool[idx];
     if (!q.in_use || q.initializing || q.marked_destroy || q.incarnation != decoded.generation)
     {
         sync::SpinLockRelease(g_sysv_lock, lock_flags);
         return -22;
+    }
+    const LinuxIpcAccess scope_access = LinuxIpcCheckAccess(q.scope, q.mode, requester_scope, has_debug, want);
+    if (scope_access != LinuxIpcAccess::Allowed)
+    {
+        sync::SpinLockRelease(g_sysv_lock, lock_flags);
+        LinuxIpcNoteHidden(scope_access == LinuxIpcAccess::Hidden);
+        return LinuxIpcAccessErrno(scope_access);
     }
     // Mutating ops (IPC_RMID / IPC_SET) require ownership — a co-resident
     // ELF must not destroy or alter another process's message queue merely
@@ -872,15 +941,17 @@ bool PosixMqNameEqual(const char* a, const char* b)
     return *a == '\0' && *b == '\0';
 }
 
-i32 PosixMqFindByName(const char* name)
+i32 PosixMqFindByName(const char* name, const ipc::NamedKObjectScope& scope)
 {
     for (u32 i = 0; i < kPosixMqPoolCap; ++i)
-        if (g_posix_pool[i].in_use && !g_posix_pool[i].initializing && PosixMqNameEqual(g_posix_pool[i].name, name))
+        if (g_posix_pool[i].in_use && !g_posix_pool[i].initializing &&
+            LinuxIpcKeyVisible(g_posix_pool[i].scope, scope) && PosixMqNameEqual(g_posix_pool[i].name, name))
             return static_cast<i32>(i);
     return -1;
 }
 
-i32 PosixMqAlloc(const char* name, u64 oflag, u32 max_msgs, u32 max_bytes, u64 owner_pid)
+i32 PosixMqAlloc(const char* name, u64 oflag, u32 max_msgs, u32 max_bytes, u64 owner_pid,
+                 const ipc::NamedKObjectScope& scope)
 {
     constexpr u64 kOCreat = 0x40;
     constexpr u64 kOExcl = 0x80;
@@ -895,7 +966,7 @@ i32 PosixMqAlloc(const char* name, u64 oflag, u32 max_msgs, u32 max_bytes, u64 o
     for (u32 i = 0; i < kPosixMqPoolCap; ++i)
     {
         PosixMq& existing = g_posix_pool[i];
-        if (!existing.in_use || !PosixMqNameEqual(existing.name, name))
+        if (!existing.in_use || !LinuxIpcKeyVisible(existing.scope, scope) || !PosixMqNameEqual(existing.name, name))
             continue;
         if ((oflag & (kOCreat | kOExcl)) == (kOCreat | kOExcl))
         {
@@ -916,6 +987,17 @@ i32 PosixMqAlloc(const char* name, u64 oflag, u32 max_msgs, u32 max_bytes, u64 o
         sync::SpinLockRelease(g_posix_lock, flags);
         return -2; // -ENOENT
     }
+    // One scope may hold only its share of the pool, so per-scope names cannot
+    // be used to starve every other domain of queues.
+    u32 live_in_scope = 0;
+    for (u32 i = 0; i < kPosixMqPoolCap; ++i)
+        if (g_posix_pool[i].in_use && LinuxIpcKeyVisible(g_posix_pool[i].scope, scope))
+            ++live_in_scope;
+    if (!LinuxIpcScopeHasRoom(live_in_scope))
+    {
+        sync::SpinLockRelease(g_posix_lock, flags);
+        return -28; // -ENOSPC
+    }
     for (u32 i = 0; i < kPosixMqPoolCap; ++i)
     {
         if (g_posix_pool[i].in_use || g_posix_pool[i].closing)
@@ -927,6 +1009,7 @@ i32 PosixMqAlloc(const char* name, u64 oflag, u32 max_msgs, u32 max_bytes, u64 o
         q.refs = 1;
         q.pins = 0;
         q.owner_pid = owner_pid;
+        q.scope = scope;
         q.max_msgs = max_msgs;
         q.max_msg_bytes = max_bytes;
         q.count = 0;
@@ -1018,6 +1101,9 @@ void PosixMqRelease(u32 idx)
 
 i64 DoMqOpen(u64 user_name, u64 oflag, u64 mode, u64 user_attr)
 {
+    // Every Linux process is uid 0 and mq names are per ResourceDomain
+    // (linux_ipc_scope.h): only the owner class can ever reach a queue, so the
+    // creation mode has nothing to gate. Accepted for ABI shape only.
     (void)mode;
     constexpr u64 kOCreat = 0x40;
     constexpr u64 kOCloexec = 0x80000;
@@ -1047,8 +1133,9 @@ i64 DoMqOpen(u64 user_name, u64 oflag, u64 mode, u64 user_attr)
         attr_max_bytes = attr[2];
     }
 
+    const ipc::NamedKObjectScope scope = LinuxIpcRequesterScope(p);
     const i32 idx =
-        PosixMqAlloc(name, oflag, static_cast<u32>(attr_max_msgs), static_cast<u32>(attr_max_bytes), p->pid);
+        PosixMqAlloc(name, oflag, static_cast<u32>(attr_max_msgs), static_cast<u32>(attr_max_bytes), p->pid, scope);
     if (idx < 0)
         return idx;
 
@@ -1095,18 +1182,22 @@ i64 DoMqUnlink(u64 user_name)
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEPERM;
-    const bool has_debug = core::ProcessHasCap(p, core::kCapDebug);
+    // Destroying a queue the caller did not create needs kCapServiceControl,
+    // the same rule as SysV IPC_RMID: kCapDebug alone never destroys another
+    // process's IPC object (DoS).
+    const bool may_destroy_foreign = core::ProcessHasCap(p, core::kCapServiceControl);
+    const ipc::NamedKObjectScope scope = LinuxIpcRequesterScope(p);
     auto lock_flags = sync::SpinLockAcquire(g_posix_lock);
-    const i32 idx = PosixMqFindByName(name);
+    const i32 idx = PosixMqFindByName(name, scope);
     if (idx < 0)
     {
         sync::SpinLockRelease(g_posix_lock, lock_flags);
         return -2;
     }
     PosixMq& q = g_posix_pool[idx];
-    // Only the creating process (or a kCapDebug holder) may unlink a named
-    // POSIX message queue, preventing cross-process queue removal DoS.
-    const bool is_owner = (q.owner_pid == p->pid) || has_debug;
+    // Only the creating process (or a kCapServiceControl holder) may unlink a
+    // named POSIX message queue, preventing cross-process queue removal DoS.
+    const bool is_owner = (q.owner_pid == p->pid) || may_destroy_foreign;
     if (!is_owner)
     {
         sync::SpinLockRelease(g_posix_lock, lock_flags);
@@ -1575,5 +1666,109 @@ i64 DoMqGetsetattr(u64 mqdes, u64 user_new, u64 user_old)
     core::LinuxFdAcquiredRelease(&acquired);
     return 0;
 }
+
+// =========================================================
+// Boot self-test: per-ResourceDomain SysV msg / POSIX mq namespaces
+// =========================================================
+
+void LinuxIpcScopeSelfTestMq()
+{
+    const ipc::NamedKObjectScope d1 = ipc::MakeDomainNamedScope(0xFFFFFFF0u, 0x51u);
+    const ipc::NamedKObjectScope d2 = ipc::MakeDomainNamedScope(0xFFFFFFF1u, 0x52u);
+    const ipc::NamedKObjectScope d3 = ipc::MakeDomainNamedScope(0xFFFFFFF2u, 0x53u);
+    constexpr i32 kKey = 0x5EC7E58;
+    constexpr u64 kOCreat = 0x40;
+    u32 fail = 0;
+
+    // --- SysV msg: key scope ---
+    const i64 id = SysvMqAlloc(kKey, 0, d1);
+    SysvIpcDecodedId decoded{};
+    if (id <= 0 || !SysvIpcDecodeId(static_cast<u64>(id), SysvIpcIdFamily::MessageQueue, &decoded))
+    {
+        arch::SerialWrite("[linux-ipc-scope-selftest] msg SKIP (pool full)\n");
+    }
+    else
+    {
+        if (SysvMqFindByKey(kKey, d2) != -1)
+            fail |= 0x01; // another scope must not resolve the key
+        if (SysvMqFindByKey(kKey, d1) != id)
+            fail |= 0x02;
+        // Same key in another scope is a distinct queue, not a duplicate.
+        const i64 other = SysvMqAlloc(kKey, 0, d2);
+        if (other == kSysvMqAllocBusy)
+            fail |= 0x04;
+        SysvIpcDecodedId other_decoded{};
+        auto retire = [](u32 idx)
+        {
+            auto flags = sync::SpinLockAcquire(g_sysv_lock);
+            SysvMq& q = g_sysv_pool[idx];
+            q.marked_destroy = true;
+            SysvMsg* ring = q.ring;
+            q.closing = true;
+            q.in_use = false;
+            q.count = 0;
+            q.cur_bytes = 0;
+            if (q.pins == 0)
+            {
+                q.ring = nullptr;
+                q.closing = false;
+            }
+            else
+            {
+                ring = nullptr;
+            }
+            sync::SpinLockRelease(g_sysv_lock, flags);
+            if (ring != nullptr)
+                mm::KFree(ring);
+        };
+        if (other > 0 && SysvIpcDecodeId(static_cast<u64>(other), SysvIpcIdFamily::MessageQueue, &other_decoded))
+            retire(other_decoded.index);
+        retire(decoded.index);
+    }
+
+    // --- POSIX mq: names are per scope ---
+    constexpr const char* kName = "/lsec-ipc-scope-selftest";
+    const i32 a = PosixMqAlloc(kName, kOCreat, 0, 0, 0, d1);
+    if (a < 0)
+    {
+        arch::SerialWrite("[linux-ipc-scope-selftest] posixmq SKIP (pool full)\n");
+    }
+    else
+    {
+        const i32 b = PosixMqAlloc(kName, kOCreat, 0, 0, 0, d2); // distinct queue, same name
+        if (b < 0 || b == a)
+            fail |= 0x10;
+        const i32 same = PosixMqAlloc(kName, 0, 0, 0, 0, d1); // opens d1's queue (refs++)
+        if (same != a)
+            fail |= 0x20;
+        if (PosixMqAlloc(kName, 0, 0, 0, 0, d3) != -2)
+            fail |= 0x40; // a third scope sees no such name
+        // Unlink by emptying the name, then drop every reference we hold.
+        auto retire = [](i32 idx, u32 refs)
+        {
+            if (idx < 0)
+                return;
+            auto flags = sync::SpinLockAcquire(g_posix_lock);
+            g_posix_pool[idx].name[0] = '\0';
+            sync::SpinLockRelease(g_posix_lock, flags);
+            for (u32 i = 0; i < refs; ++i)
+                PosixMqRelease(static_cast<u32>(idx));
+        };
+        retire(a, same == a ? 2u : 1u);
+        if (b >= 0 && b != a)
+            retire(b, 1u);
+    }
+
+    if (fail != 0)
+    {
+        arch::SerialWrite("[linux-ipc-scope-selftest] FAIL mq mask=");
+        arch::SerialWriteHex(fail);
+        arch::SerialWrite("\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0x2221u);
+        return;
+    }
+    arch::SerialWrite("[linux-ipc-scope-selftest] mq PASS (sysv-key-scope+posix-name-scope)\n");
+}
+
 
 } // namespace duetos::subsystems::linux::internal

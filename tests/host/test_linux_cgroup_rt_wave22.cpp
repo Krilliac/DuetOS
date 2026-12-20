@@ -34,6 +34,7 @@
 #include "crypto_host_shims.h"
 #include "proc/cgroup.h"
 #include "proc/cgroup_fs.h"
+#include "proc/debug_access_policy.h"
 #include "proc/process.h"
 #include "sched/rt_policy.h"
 #include "sched/sched.h"
@@ -220,6 +221,25 @@ u64 RecordSandboxDenial(Cap cap)
     ++g_env.denied_count;
     g_env.last_denied_cap = cap;
     return g_env.denied_count;
+}
+
+// The production subset rule (proc/debug_access_policy.h) over the fixture's
+// caps; effective == ceiling here.
+bool ProcessMayDebug(const Process* caller, const Process* target)
+{
+    if (caller == nullptr || target == nullptr)
+    {
+        return false;
+    }
+    if (caller == target)
+    {
+        return true;
+    }
+    const auto c = g_env.proc_caps.find(caller);
+    const auto t = g_env.proc_caps.find(target);
+    const u64 caller_bits = c == g_env.proc_caps.end() ? 0ULL : c->second.bits;
+    const u64 target_bits = t == g_env.proc_caps.end() ? 0ULL : t->second.bits;
+    return DebugAccessAllowed(caller_bits, caller_bits, target_bits, target_bits, 1ULL << static_cast<u32>(kCapDebug));
 }
 
 bool LinuxFdPrepare(LinuxFdPrepared* prepared, const Process::LinuxFd& payload, ipc::KObject* owned_kfile,
@@ -529,6 +549,201 @@ void TestCgroupCapabilityGatesAndErrors()
 
     EXPECT_EQ(LinuxCgroupRmdir(debugger.get(), "/sys/fs/cgroup/w22_caps/dbg_sub"), 0);
     EXPECT_EQ(LinuxCgroupRmdir(serviced.get(), "/sys/fs/cgroup/w22_caps"), 0);
+    EXPECT_EQ(g_env.process_ref_balance, 0);
+}
+
+// ===========================================================================
+// 2b. kCapDebug cgroup writes are narrowed by ProcessMayDebug (LSEC-sec-boundary)
+// ===========================================================================
+// A developer-role Debug holder passes CanMutateCgroup, but must not throttle
+// (limit writes) or move (cgroup.procs) a process holding caps it lacks. A
+// kCapServiceControl holder is not narrowed. Refusals are -EACCES and are not
+// counted as sandbox denials.
+i64 WriteFile(Process* p, const char* path, const char* text)
+{
+    const i64 fd = LinuxCgroupOpen(p, path, kO_WRONLY);
+    if (fd < 3)
+    {
+        return fd < 0 ? fd : -1;
+    }
+    const i64 rc =
+        LinuxCgroupWrite(p, p->linux_fds[static_cast<std::size_t>(fd)], UserAddrConst(text), std::strlen(text));
+    CloseHostFd(p, fd);
+    return rc;
+}
+
+i64 WriteFileKernel(Process* p, const char* path, const char* text)
+{
+    const i64 fd = LinuxCgroupOpen(p, path, kO_WRONLY);
+    if (fd < 3)
+    {
+        return fd < 0 ? fd : -1;
+    }
+    const i64 rc = LinuxCgroupWriteKernel(p, p->linux_fds[static_cast<std::size_t>(fd)], text, std::strlen(text));
+    CloseHostFd(p, fd);
+    return rc;
+}
+
+void TestCgroupDebugHolderNarrowedByMayDebug()
+{
+    g_env.Reset();
+    CgroupInit();
+    CgroupFsResetMetadata(nullptr);
+    CgroupFsInit();
+
+    constexpr u64 kDbg = 1ULL << static_cast<u32>(kCapDebug);
+    constexpr u64 kFsRead = 1ULL << static_cast<u32>(kCapFsRead);
+    constexpr u64 kSpawn = 1ULL << static_cast<u32>(kCapSpawnThread);
+    auto supervisor = MakeHostProcess(30ULL, CapSet{1ULL << static_cast<u32>(kCapServiceControl)});
+    auto trusted = MakeHostProcess(31ULL, CapSetTrusted());
+    auto dev = MakeHostProcess(32ULL, CapSet{kFsRead | kSpawn | kDbg}); // developer-role debugger
+    auto peer = MakeHostProcess(33ULL, CapSet{kFsRead});                // strictly weaker
+
+    EXPECT_EQ(LinuxCgroupMkdir(supervisor.get(), "/sys/fs/cgroup/svc"), 0);
+    EXPECT_EQ(LinuxCgroupMkdir(supervisor.get(), "/sys/fs/cgroup/svc/inner"), 0);
+    EXPECT_EQ(LinuxCgroupMkdir(supervisor.get(), "/sys/fs/cgroup/svc/sib"), 0);
+    EXPECT_EQ(WriteFile(supervisor.get(), "/sys/fs/cgroup/svc/inner/cgroup.procs", "31\n"), 3);
+
+    const u64 denials_before = g_env.denied_count;
+    // Limit writes on the trusted process's cgroup, on an ancestor, and on root.
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/svc/inner/cpu.max", "1000 100000\n"), kEACCES);
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/svc/inner/memory.max", "4096\n"), kEACCES);
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/svc/inner/memory.high", "4096\n"), kEACCES);
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/svc/inner/pids.max", "1\n"), kEACCES);
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/svc/inner/io.max", "8:0 rbps=1 wiops=1\n"), kEACCES);
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/svc/inner/cgroup.subtree_control", "-cpu\n"), kEACCES);
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/svc/pids.max", "1\n"), kEACCES);
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/cpu.max", "1000 100000\n"), kEACCES);
+    // cpu.weight on a sibling reshapes the parent's split, which holds the trusted pid.
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/svc/sib/cpu.weight", "10000\n"), kEACCES);
+    // Moving the trusted pid, by write() and by the kernel-sourced (sendfile) path.
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/svc/sib/cgroup.procs", "31\n"), kEACCES);
+    EXPECT_EQ(WriteFileKernel(dev.get(), "/sys/fs/cgroup/svc/sib/cgroup.procs", "31\n"), kEACCES);
+    EXPECT_EQ(WriteFileKernel(dev.get(), "/sys/fs/cgroup/svc/inner/cpu.max", "1000 100000\n"), kEACCES);
+    EXPECT_EQ(g_env.denied_count, denials_before);
+    // Nothing changed: the trusted pid stayed in /svc/inner and no limit landed.
+    CgroupNodeSnapshot inner{};
+    const u32 inner_id = CgroupLookupPid(31u);
+    EXPECT_NE(inner_id, kCgroupInvalidId);
+    EXPECT_TRUE(CgroupGetNodeSnapshot(inner_id, &inner));
+    EXPECT_STREQ(inner.name, "inner");
+    EXPECT_EQ(inner.cpu_quota_us, kCgroupUnlimitedCpuQuota);
+    EXPECT_EQ(inner.memory_max, kCgroupUnlimitedMemory);
+    EXPECT_EQ(inner.memory_high, kCgroupUnlimitedMemory);
+    EXPECT_EQ(inner.pids_max, kCgroupUnlimitedPids);
+    CgroupNodeSnapshot root{};
+    EXPECT_TRUE(CgroupGetNodeSnapshot(kCgroupRootId, &root));
+    EXPECT_EQ(root.cpu_quota_us, kCgroupUnlimitedCpuQuota);
+
+    // A subtree whose members the debugger may debug stays manageable.
+    EXPECT_EQ(LinuxCgroupMkdir(dev.get(), "/sys/fs/cgroup/devonly"), 0);
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/devonly/cgroup.procs", "33\n"), 3);
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/devonly/cpu.max", "1000 100000\n"), 12);
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/devonly/pids.max", "4\n"), 2);
+    EXPECT_EQ(WriteFileKernel(dev.get(), "/sys/fs/cgroup/devonly/pids.max", "5\n"), 2);
+    // The supervisor is not narrowed.
+    EXPECT_EQ(WriteFile(supervisor.get(), "/sys/fs/cgroup/svc/inner/pids.max", "8\n"), 2);
+    EXPECT_EQ(WriteFile(supervisor.get(), "/sys/fs/cgroup/svc/sib/cgroup.procs", "31\n"), 3);
+    EXPECT_EQ(g_env.process_ref_balance, 0);
+}
+
+// ===========================================================================
+// 2c. cgroup.procs: the DESTINATION is gated too (LSEC-sec-boundary, ADDED REQUIREMENT 2)
+// ===========================================================================
+// A Debug-only holder may debug the pid it moves, but must not put it where it
+// spends a budget shared with a process it may not debug: the destination
+// subtree and every limited ancestor subtree must pass ProcessMayDebug. Both
+// the user-buffer path and the kernel-buffer (write(2)/sendfile) path.
+void TestCgroupProcsDestinationGate()
+{
+    g_env.Reset();
+    CgroupInit();
+    CgroupFsResetMetadata(nullptr);
+    CgroupFsInit();
+
+    constexpr u64 kDbg = 1ULL << static_cast<u32>(kCapDebug);
+    constexpr u64 kFsRead = 1ULL << static_cast<u32>(kCapFsRead);
+    constexpr u64 kSpawn = 1ULL << static_cast<u32>(kCapSpawnThread);
+    auto supervisor = MakeHostProcess(40ULL, CapSet{1ULL << static_cast<u32>(kCapServiceControl)});
+    auto trusted = MakeHostProcess(41ULL, CapSetTrusted());
+    auto dev = MakeHostProcess(42ULL, CapSet{kFsRead | kSpawn | kDbg}); // developer-role debugger
+    auto child = MakeHostProcess(43ULL, CapSet{kFsRead});               // the debugger's weaker child
+    auto trusted_io = MakeHostProcess(44ULL, CapSetTrusted());
+
+    // /svc carries the limit; the trusted service sits in /svc/inner; /svc/sib is empty.
+    EXPECT_EQ(LinuxCgroupMkdir(supervisor.get(), "/sys/fs/cgroup/svc"), 0);
+    EXPECT_EQ(LinuxCgroupMkdir(supervisor.get(), "/sys/fs/cgroup/svc/inner"), 0);
+    EXPECT_EQ(LinuxCgroupMkdir(supervisor.get(), "/sys/fs/cgroup/svc/sib"), 0);
+    EXPECT_EQ(WriteFile(supervisor.get(), "/sys/fs/cgroup/svc/inner/cgroup.procs", "41\n"), 3);
+    EXPECT_EQ(WriteFile(supervisor.get(), "/sys/fs/cgroup/svc/pids.max", "8\n"), 2);
+    // /open has no limit; the second trusted service sits in /open/held; /open/free is empty.
+    EXPECT_EQ(LinuxCgroupMkdir(supervisor.get(), "/sys/fs/cgroup/open"), 0);
+    EXPECT_EQ(LinuxCgroupMkdir(supervisor.get(), "/sys/fs/cgroup/open/held"), 0);
+    EXPECT_EQ(LinuxCgroupMkdir(supervisor.get(), "/sys/fs/cgroup/open/free"), 0);
+    EXPECT_EQ(WriteFile(supervisor.get(), "/sys/fs/cgroup/open/held/cgroup.procs", "44\n"), 3);
+    EXPECT_EQ(LinuxCgroupMkdir(dev.get(), "/sys/fs/cgroup/devonly"), 0);
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/devonly/cgroup.procs", "43\n"), 3);
+    const u32 devonly_id = CgroupLookupPid(43u);
+    EXPECT_NE(devonly_id, kCgroupInvalidId);
+
+    const u64 denials_before = g_env.denied_count;
+    // Destination holds a process the caller may not debug.
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/svc/inner/cgroup.procs", "43\n"), kEACCES);
+    EXPECT_EQ(WriteFileKernel(dev.get(), "/sys/fs/cgroup/svc/inner/cgroup.procs", "43\n"), kEACCES);
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/open/held/cgroup.procs", "43\n"), kEACCES);
+    EXPECT_EQ(WriteFileKernel(dev.get(), "/sys/fs/cgroup/open/held/cgroup.procs", "43\n"), kEACCES);
+    // Destination is empty, but a limited ancestor's budget is shared with one.
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/svc/sib/cgroup.procs", "43\n"), kEACCES);
+    EXPECT_EQ(WriteFileKernel(dev.get(), "/sys/fs/cgroup/svc/sib/cgroup.procs", "43\n"), kEACCES);
+    // The limited ancestor itself.
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/svc/cgroup.procs", "43\n"), kEACCES);
+    EXPECT_EQ(WriteFileKernel(dev.get(), "/sys/fs/cgroup/svc/cgroup.procs", "43\n"), kEACCES);
+    // The caller's own pid is no exception: the gate is about the destination.
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/svc/inner/cgroup.procs", "42\n"), kEACCES);
+    // Refusals moved nothing, charged nothing, and are not sandbox denials.
+    EXPECT_EQ(g_env.denied_count, denials_before);
+    EXPECT_EQ(CgroupLookupPid(43u), devonly_id);
+    EXPECT_EQ(CgroupLookupPid(42u), kCgroupInvalidId);
+    CgroupNodeSnapshot svc{};
+    const u32 inner_id = CgroupLookupPid(41u);
+    EXPECT_NE(inner_id, kCgroupInvalidId);
+    CgroupNodeSnapshot inner{};
+    EXPECT_TRUE(CgroupGetNodeSnapshot(inner_id, &inner));
+    EXPECT_EQ(inner.pids_current, 1u);
+    EXPECT_TRUE(CgroupGetNodeSnapshot(inner.parent_id, &svc));
+    EXPECT_STREQ(svc.name, "svc");
+    EXPECT_EQ(svc.pids_current, 1u);
+
+    // An unlimited ancestor shares no budget: the empty sibling stays usable,
+    // on both paths, and the debugger can always take its child back out.
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/open/free/cgroup.procs", "43\n"), 3);
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/devonly/cgroup.procs", "43\n"), 3);
+    EXPECT_EQ(WriteFileKernel(dev.get(), "/sys/fs/cgroup/open/free/cgroup.procs", "43\n"), 3);
+    EXPECT_EQ(WriteFileKernel(dev.get(), "/sys/fs/cgroup/devonly/cgroup.procs", "43\n"), 3);
+    // Once the supervisor limits /open, the same move is refused.
+    EXPECT_EQ(WriteFile(supervisor.get(), "/sys/fs/cgroup/open/memory.max", "1048576\n"), 8);
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/open/free/cgroup.procs", "43\n"), kEACCES);
+    EXPECT_EQ(WriteFileKernel(dev.get(), "/sys/fs/cgroup/open/free/cgroup.procs", "43\n"), kEACCES);
+    EXPECT_EQ(WriteFile(supervisor.get(), "/sys/fs/cgroup/open/memory.max", "max\n"), 4);
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/open/free/cgroup.procs", "43\n"), 3);
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/devonly/cgroup.procs", "43\n"), 3);
+    // cpu.max and an io.max rule on the ancestor count as limits as well.
+    EXPECT_EQ(WriteFile(supervisor.get(), "/sys/fs/cgroup/open/cpu.max", "1000 100000\n"), 12);
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/open/free/cgroup.procs", "43\n"), kEACCES);
+    EXPECT_EQ(WriteFile(supervisor.get(), "/sys/fs/cgroup/open/cpu.max", "max 100000\n"), 11);
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/open/free/cgroup.procs", "43\n"), 3);
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/devonly/cgroup.procs", "43\n"), 3);
+    EXPECT_EQ(WriteFile(supervisor.get(), "/sys/fs/cgroup/open/io.max", "8:0 rbps=1 wiops=1\n"), 19);
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/open/free/cgroup.procs", "43\n"), kEACCES);
+    EXPECT_EQ(WriteFileKernel(dev.get(), "/sys/fs/cgroup/open/free/cgroup.procs", "43\n"), kEACCES);
+    EXPECT_EQ(CgroupLookupPid(43u), devonly_id);
+    EXPECT_EQ(g_env.denied_count, denials_before);
+
+    // The supervisor is not narrowed.
+    EXPECT_EQ(WriteFile(supervisor.get(), "/sys/fs/cgroup/svc/inner/cgroup.procs", "43\n"), 3);
+    EXPECT_EQ(WriteFileKernel(supervisor.get(), "/sys/fs/cgroup/svc/sib/cgroup.procs", "43\n"), 3);
+    // Clear the io.max rule so no state leaks into later tests.
+    EXPECT_EQ(WriteFile(supervisor.get(), "/sys/fs/cgroup/open/io.max", "8:0 rbps=max wiops=max\n"), 23);
     EXPECT_EQ(g_env.process_ref_balance, 0);
 }
 
@@ -955,6 +1170,24 @@ void TestLinuxSchedRtSyscalls()
     EXPECT_EQ(DoSchedGetparam(tid_unpriv, UserAddr(&prio)), 0);
     EXPECT_EQ(prio, 0);
 
+    // kCapDebug is not total (ProcessMayDebug, LSEC-sec-boundary): the debugger
+    // may not retune a thread whose process holds a cap it lacks (rt_cap_proc
+    // gets kCapSchedPriority back); a weaker target still works. Not a counted
+    // denial.
+    g_env.proc_caps[rt_cap_proc.get()] = CapSet{1ULL << static_cast<u32>(kCapSchedPriority)};
+    g_env.current_proc = dbg_cap_proc.get();
+    g_env.current_tid = tid_dbg;
+    const u64 denials_before_dbg = g_env.denied_count;
+    const i64 rt_policy_before = DoSchedGetscheduler(tid_rt);
+    prio = 10;
+    EXPECT_EQ(DoSchedSetscheduler(tid_rt, static_cast<u64>(kLinuxSchedFifo), UserAddr(&prio)), kEPERM);
+    EXPECT_EQ(DoSchedGetscheduler(tid_rt), rt_policy_before);
+    u8 one_cpu[8] = {1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    EXPECT_EQ(DoSchedSetaffinity(tid_rt, sizeof(one_cpu), UserAddr(one_cpu)), kEPERM);
+    EXPECT_FALSE(g_env.tid_affinity.contains(tid_rt));
+    EXPECT_EQ(DoSchedSetaffinity(tid_unpriv, sizeof(one_cpu), UserAddr(one_cpu)), 0);
+    EXPECT_EQ(g_env.denied_count, denials_before_dbg);
+
     // Every ScopedProcessRef retention must have been balanced.
     EXPECT_EQ(g_env.process_ref_balance, 0);
 }
@@ -1076,6 +1309,8 @@ int main()
 {
     TestCgroupPathTranslation();
     TestCgroupCapabilityGatesAndErrors();
+    TestCgroupDebugHolderNarrowedByMayDebug();
+    TestCgroupProcsDestinationGate();
     TestCgroupUnifiedTableLifecycleAndRoundTrips();
     TestLinuxSchedRtSyscalls();
     TestCgroupCloneThreadPidsMax();

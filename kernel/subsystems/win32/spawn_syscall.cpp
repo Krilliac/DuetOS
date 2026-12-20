@@ -48,6 +48,10 @@ namespace
 
 constexpr u64 kSpawnHeapMaxBytes = 64ULL * 1024 * 1024;
 
+// Default frame budget a Win32 spawn asks for; the child gets min(this, the
+// caller's own AS frame budget).
+constexpr u64 kWin32SpawnFrameRequest = 32768;
+
 // Resolve FAT32 origin `(volume, in-volume subpath)` when `path` addresses
 // `/disk/<idx>/<rest>` or the `/fat/<rest>` alias and the mount is visible
 // from `root`. Non-FAT32 paths leave `out_rest = nullptr`.
@@ -322,8 +326,12 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
         return -1;
     }
     ApplyLeastPrivilegeIfRequested(flags, &child_caps, &child_ceiling);
-    const u64 child_tick_budget = core::ProcessTickBudgetSnapshot(caller);
-    if (child_tick_budget == 0)
+    // Children never exceed the caller: frames clamp to its AS budget, ticks are
+    // its remaining budget. Derived before any copy or handle pin so the
+    // parent's runtime access is never taken under a pin.
+    u64 child_frame_budget = 0;
+    u64 child_tick_budget = 0;
+    if (!core::ProcessDeriveSpawnBudgets(caller, kWin32SpawnFrameRequest, &child_frame_budget, &child_tick_budget))
         return -1;
     char path[256];
     if (!mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path)).ok())
@@ -339,7 +347,6 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
 
     char namebuf[32];
     const char* name = LeafName(path, namebuf);
-    constexpr u64 kFrameBudget = 32768;
 
     u64 file_len = 0;
     u8* bytes = ReadFileToHeap(caller->root, path, file_len);
@@ -355,7 +362,7 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
             return -1;
         }
         fmt = 1;
-        pid = core::SpawnPeFromFat32(name, origin_vol, origin_rest, child_caps, caller->root, kFrameBudget,
+        pid = core::SpawnPeFromFat32(name, origin_vol, origin_rest, child_caps, caller->root, child_frame_budget,
                                      child_tick_budget, child_ceiling, nullptr, nullptr, opt_cmdline, nullptr);
     }
     else
@@ -367,7 +374,7 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
             return -1;
         }
         pid = SpawnDetectedExecutable(name, path, bytes, file_len, fmt, flags, child_caps, child_ceiling, caller->root,
-                                      kFrameBudget, child_tick_budget, origin_vol, origin_rest, nullptr, nullptr,
+                                      child_frame_budget, child_tick_budget, origin_vol, origin_rest, nullptr, nullptr,
                                       opt_cmdline, nullptr);
         mm::KFree(bytes);
     }
@@ -632,8 +639,13 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
         return -1;
     }
     ApplyLeastPrivilegeIfRequested(flags, &child_caps, &child_ceiling);
-    const u64 child_tick_budget = ::duetos::core::ProcessTickBudgetSnapshot(caller);
-    if (child_tick_budget == 0)
+    // Children never exceed the caller: frames clamp to its AS budget, ticks are
+    // its remaining budget. Derived before any copy or handle pin so the
+    // parent's runtime access is never taken under a pin.
+    u64 child_frame_budget = 0;
+    u64 child_tick_budget = 0;
+    if (!::duetos::core::ProcessDeriveSpawnBudgets(caller, kWin32SpawnFrameRequest, &child_frame_budget,
+                                                   &child_tick_budget))
         return -1;
 
     char path[256];
@@ -668,7 +680,6 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
 
     char namebuf[32];
     const char* name = LeafName(path, namebuf);
-    constexpr u64 kFrameBudget = 32768;
     const bool need_prepare = have_bundle || start_suspended || cwd[0] != '\0' || want_process_out;
     SpawnStdioPrepareContext prepare_context;
     prepare_context.parent = caller;
@@ -693,9 +704,9 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
             arch::SerialWrite("\"\n");
             return -1;
         }
-        pid = ::duetos::core::SpawnPeFromFat32(name, origin_vol, origin_rest, child_caps, caller->root, kFrameBudget,
-                                               child_tick_budget, child_ceiling, prepare, prepare_arg, opt_cmdline,
-                                               &primary_tid);
+        pid = ::duetos::core::SpawnPeFromFat32(name, origin_vol, origin_rest, child_caps, caller->root,
+                                               child_frame_budget, child_tick_budget, child_ceiling, prepare,
+                                               prepare_arg, opt_cmdline, &primary_tid);
     }
     else
     {
@@ -706,8 +717,8 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
             return -1;
         }
         pid = SpawnDetectedExecutable(name, path, bytes, file_len, fmt, flags, child_caps, child_ceiling, caller->root,
-                                      kFrameBudget, child_tick_budget, origin_vol, origin_rest, prepare, prepare_arg,
-                                      opt_cmdline, &primary_tid);
+                                      child_frame_budget, child_tick_budget, origin_vol, origin_rest, prepare,
+                                      prepare_arg, opt_cmdline, &primary_tid);
         ::duetos::mm::KFree(bytes);
     }
 

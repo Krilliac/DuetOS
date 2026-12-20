@@ -564,6 +564,12 @@ struct RegisteredWindow
     // generation, whose consumers hold opaque HWNDs, is safe to reuse.
     bool ring3_generation;
     bool visible;
+    // Foreground lock: set when a ring-3 creator/shower was refused activation.
+    // Such a window sits at the bottom of z-order and is never promoted by the
+    // kernel focus fallbacks (close/minimize/hide/workspace switch). Cleared
+    // only by WindowRaise (explicit user or permitted activation).
+    // GAP: an older user window buried by a later refused ShowWindow also stays out of the fallback until raised.
+    bool no_focus_fallback;
     bool dirty;     // set by InvalidateRect; cleared by BeginPaint / WindowDrainPaints
     bool maximized; // true while WindowMaximize has been applied without a Restore
     bool snapped;   // true while WindowSnap* has been applied without Restore/Resize
@@ -1765,6 +1771,7 @@ WindowHandle WindowRegister(const WindowChrome& chrome, const char* title)
     g_windows[h].parent = kWindowInvalid;
     g_windows[h].retired = false;
     g_windows[h].ring3_generation = false;
+    g_windows[h].no_focus_fallback = false;
     g_windows[h].prim_count = 0;
     g_windows[h].blit_pool_used = 0;
     g_windows[h].gdi_version = ++g_gdi_version_seq;
@@ -1831,6 +1838,7 @@ void WindowRaise(WindowHandle h)
     // expects WindowRaise to be the single "make it visible and
     // active" entry point.
     g_windows[h].visible = true;
+    g_windows[h].no_focus_fallback = false;
     // Activation tracks the raise even when the window is
     // already topmost — a click on the single-window desktop
     // still confirms focus.
@@ -1909,6 +1917,50 @@ void WindowRaise(WindowHandle h)
 WindowHandle WindowActive()
 {
     return g_active_window;
+}
+
+void WindowRestoreActive(WindowHandle h)
+{
+    g_active_window = (h == kWindowInvalid || WindowValid(h)) ? h : kWindowInvalid;
+}
+
+void WindowDemoteBelowActive(WindowHandle h)
+{
+    // Fail closed: a refused window goes to the very bottom of z-order and is
+    // excluded from every kernel focus fallback. Placing it just beneath the
+    // active window would make it the topmost fallback after the user closes or
+    // minimizes the window they are typing in.
+    if (!WindowValid(h) || h == g_active_window)
+        return;
+    g_windows[h].no_focus_fallback = true;
+    u32 idx_h = g_z_order_count;
+    for (u32 i = 0; i < g_z_order_count; ++i)
+    {
+        if (g_z_order[i] == h)
+        {
+            idx_h = i;
+            break;
+        }
+    }
+    // Index 0 = bottom. Already there (or not in z-order): done.
+    if (idx_h == g_z_order_count || idx_h == 0)
+        return;
+    for (u32 j = idx_h; j > 0; --j)
+        g_z_order[j] = g_z_order[j - 1];
+    g_z_order[0] = h;
+    if (FramebufferAvailable())
+    {
+        const auto info = FramebufferGet();
+        FramebufferInvalidateSnapshot(0, 0, info.width, info.height);
+    }
+}
+
+void WindowShowNoActivateLocked(WindowHandle h)
+{
+    if (!WindowValid(h))
+        return;
+    g_windows[h].visible = true;
+    WindowDemoteBelowActive(h);
 }
 
 void WindowCycleActive()
@@ -2470,7 +2522,7 @@ void WindowMinimize(WindowHandle h)
         for (u32 i = g_z_order_count; i > 0; --i)
         {
             const WindowHandle cand = g_z_order[i - 1];
-            if (cand != h && WindowValid(cand) && g_windows[cand].visible)
+            if (cand != h && WindowValid(cand) && g_windows[cand].visible && !g_windows[cand].no_focus_fallback)
             {
                 g_active_window = cand;
                 break;
@@ -2965,7 +3017,7 @@ void WindowClose(WindowHandle h)
         for (u32 i = g_z_order_count; i > 0; --i)
         {
             const WindowHandle candidate = g_z_order[i - 1];
-            if (candidate != h && WindowValid(candidate))
+            if (candidate != h && WindowValid(candidate) && !g_windows[candidate].no_focus_fallback)
             {
                 g_active_window = candidate;
                 break;
@@ -4789,6 +4841,111 @@ bool WindowMessageIdentitySelfTestPassed()
     return s_window_message_identity_selftest_passed;
 }
 
+namespace
+{
+bool s_foreground_lock_selftest_passed = false;
+}
+
+void WindowForegroundLockSelfTest()
+{
+    using duetos::arch::SerialWrite;
+
+    s_foreground_lock_selftest_passed = false;
+    WindowChrome chrome{};
+    chrome.w = 64;
+    chrome.h = 64;
+    chrome.title_height = 18;
+
+    const WindowHandle saved_active = g_active_window;
+    // ring3_generation keeps closed scratch slots reusable (native-raw slots retire).
+    const WindowHandle legit = WindowRegister(chrome, "fg-selftest-legit");
+    const WindowHandle user = WindowRegister(chrome, "fg-selftest-user");
+    const WindowHandle refused = WindowRegister(chrome, "fg-selftest-refused");
+    const bool fixtures = legit != kWindowInvalid && user != kWindowInvalid && refused != kWindowInvalid;
+    const char* fail_message = nullptr;
+    u32 fail_code = 0;
+
+    if (!fixtures)
+    {
+        fail_code = 0x740;
+        fail_message = "[fg-selftest] FAIL fixture registration";
+    }
+    else
+    {
+        g_windows[legit].ring3_generation = true;
+        g_windows[user].ring3_generation = true;
+        g_windows[refused].ring3_generation = true;
+        // The refused creator never owned the foreground: undo WindowRegister's
+        // activation and bury the window, exactly as DoWinCreate does.
+        WindowRestoreActive(user);
+        WindowDemoteBelowActive(refused);
+        if (WindowActive() != user)
+        {
+            fail_code = 0x741;
+            fail_message = "[fg-selftest] FAIL refused create changed the active window";
+        }
+        else if (g_z_order_count == 0 || g_z_order[0] != refused)
+        {
+            fail_code = 0x742;
+            fail_message = "[fg-selftest] FAIL refused window not at bottom of z-order";
+        }
+        else
+        {
+            // User closes the window they type in: the legit window, not the
+            // refused one, must inherit the keyboard.
+            WindowClose(user);
+            if (WindowActive() == refused)
+            {
+                fail_code = 0x743;
+                fail_message = "[fg-selftest] FAIL refused window became active after Alt+F4";
+            }
+            else
+            {
+                // Hide the active window: still must not fall back to refused.
+                WindowSetVisible(legit, false);
+                if (WindowActive() == refused)
+                {
+                    fail_code = 0x744;
+                    fail_message = "[fg-selftest] FAIL refused window became active after hide";
+                }
+                else
+                {
+                    // An explicit raise (user Alt+Tab / click) lifts the restriction.
+                    WindowRaise(refused);
+                    if (WindowActive() != refused || g_windows[refused].no_focus_fallback)
+                    {
+                        fail_code = 0x745;
+                        fail_message = "[fg-selftest] FAIL explicit raise did not clear the fallback exclusion";
+                    }
+                }
+            }
+        }
+    }
+    if (fixtures)
+    {
+        if (WindowValid(user))
+            WindowClose(user);
+        WindowClose(legit);
+        WindowClose(refused);
+    }
+    g_active_window = saved_active;
+
+    if (fail_message != nullptr)
+    {
+        SerialWrite(fail_message);
+        SerialWrite("\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, fail_code);
+        return;
+    }
+    s_foreground_lock_selftest_passed = true;
+    SerialWrite("[fg-selftest] PASS\n");
+}
+
+bool WindowForegroundLockSelfTestPassed()
+{
+    return s_foreground_lock_selftest_passed;
+}
+
 bool WindowIsVisible(WindowHandle h)
 {
     return WindowValid(h) && g_windows[h].visible;
@@ -4825,7 +4982,7 @@ void WindowSetVisible(WindowHandle h, bool visible)
         {
             const WindowHandle candidate = g_z_order[i - 1];
             if (candidate != h && WindowValid(candidate) && g_windows[candidate].visible &&
-                BspWindowVisibleOnCurrentWorkspace(candidate))
+                !g_windows[candidate].no_focus_fallback && BspWindowVisibleOnCurrentWorkspace(candidate))
             {
                 g_active_window = candidate;
                 break;
@@ -5892,7 +6049,8 @@ void DesktopApplyBspTiling()
     {
         const WindowHandle h = g_z_order[i];
         const u32 raw = static_cast<u32>(h);
-        if (!WindowValid(h) || !g_windows[h].visible || !BspWindowVisibleOnCurrentWorkspace(h))
+        if (!WindowValid(h) || !g_windows[h].visible || g_windows[h].no_focus_fallback ||
+            !BspWindowVisibleOnCurrentWorkspace(h))
         {
             continue;
         }
@@ -5957,7 +6115,8 @@ void DesktopSetActiveWorkspace(u32 ws)
     for (u32 i = g_z_order_count; i > 0u; --i)
     {
         const WindowHandle h = g_z_order[i - 1u];
-        if (!WindowValid(h) || !g_windows[h].visible || !BspWindowVisibleOnCurrentWorkspace(h))
+        if (!WindowValid(h) || !g_windows[h].visible || g_windows[h].no_focus_fallback ||
+            !BspWindowVisibleOnCurrentWorkspace(h))
         {
             continue;
         }

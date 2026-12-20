@@ -231,6 +231,8 @@ i64 DoPidfdGetfd(u64 pidfd, u64 target_fd, u64 flags)
     core::Process* caller = core::CurrentProcess();
     if (caller == nullptr || pidfd >= kLinuxFdCap)
         return kEBADF;
+    // Debug alone is not enough: ProcessMayDebug(caller, target) is applied below once
+    // the pidfd target is resolved.
     if (!core::ProcessHasCap(caller, kCapDebug))
     {
         core::RecordSandboxDenial(kCapDebug);
@@ -254,6 +256,10 @@ i64 DoPidfdGetfd(u64 pidfd, u64 target_fd, u64 flags)
     const u64 target_pid = target->pid;
     if (!target_runtime || !sched::SchedProcessAlive(target_pid))
         return kESRCH;
+    // Pulling a live fd out of the target is an authority transfer: the target's
+    // authority must be a subset of the caller's (Linux: ptrace_may_access).
+    if (!core::ProcessMayDebug(caller, target.Get()))
+        return kEPERM;
     target_fd = util::MaskedIndex(target_fd, kLinuxFdCap);
     core::LinuxFdTransfer transfer{};
     if (!core::LinuxFdExport(target.Get(), static_cast<u32>(target_fd), &transfer))
