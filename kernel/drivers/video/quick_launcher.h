@@ -65,4 +65,11 @@ void QuickLauncherRender();
 /// Returns an action with IsValid() == false if none is pending.
 QuickLaunchAction QuickLauncherTakePendingAction();
 
+/// True when a non-Local line (drivers/input/input_source.h) opened or fed the
+/// launcher since it last opened: the taken action (a typed shell command, a
+/// lock, a sleep) then has to run on the Remote line, never as the console.
+/// Still valid after the launcher closed. Read it with the take, under the
+/// compositor lock.
+bool QuickLauncherNeedsRemoteLine();
+
 } // namespace duetos::drivers::video

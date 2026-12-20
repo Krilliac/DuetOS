@@ -195,6 +195,8 @@ i64 SysCheckpointOpExecute(CheckpointOp, SyscallCallerAuth* auth, CheckpointOpRe
 // Dispatch (below) records the channel the line actually ran on.
 bool g_w3_bound = false;
 AuthChannel g_w3_bound_channel = AuthChannel::Local;
+// L07: the next bind fails (per-task channel table full).
+bool g_w3_bind_fails = false;
 
 AuthChannel AuthTaskChannelOr(u64, AuthChannel fallback)
 {
@@ -202,6 +204,10 @@ AuthChannel AuthTaskChannelOr(u64, AuthChannel fallback)
 }
 bool AuthTaskChannelBind(u64, AuthChannel channel)
 {
+    if (g_w3_bind_fails)
+    {
+        return false;
+    }
     g_w3_bound = true;
     g_w3_bound_channel = channel;
     return true;
@@ -235,6 +241,9 @@ u32 g_w3_local_dispatches = 0;
 // Local dispatches of a line holding COM1-typed text ("com1" marks it in
 // these tests): the failure every serial-mark race test guards against.
 u32 g_w3_local_com1_dispatches = 0;
+// L07: Local dispatches of a line holding text a Remote (drsh desktop) line
+// typed ("drsh" marks it in these tests).
+u32 g_w3_local_drsh_dispatches = 0;
 std::string g_w3_last_dispatched;
 duetos::core::AuthChannel g_w3_last_dispatch_channel = duetos::core::AuthChannel::Local;
 
@@ -271,6 +280,10 @@ void Dispatch(char* line)
         {
             ++g_w3_local_com1_dispatches;
         }
+        if (g_w3_last_dispatched.find("drsh") != std::string::npos)
+        {
+            ++g_w3_local_drsh_dispatches;
+        }
     }
 }
 void Prompt() {}
@@ -305,6 +318,10 @@ duetos::drivers::video::ConsoleSessionId g_shell_session = duetos::drivers::vide
 bool g_redraw_suppressed = false;
 bool g_line_from_serial = false;
 u32 g_serial_edits = 0;
+// L07: the Remote line mark (kernel/shell/shell.cpp).
+bool g_line_from_remote = false;
+u32 g_remote_edits = 0;
+bool g_session_line_remote[kOriginSessions] = {};
 
 #include "w3s_e2_live_session_view.inc"
 #include "w3s_e2_history_secure_wipe.inc"
@@ -318,6 +335,9 @@ u32 g_serial_edits = 0;
 #include "w3s_e2_serial_edit_begin.inc"
 #include "w3s_e2_serial_edit_end.inc"
 #include "w3s_e2_interrupt_line.inc"
+#include "w3s_e2_backspace.inc"
+#include "w3s_e2_remote_edit_begin.inc"
+#include "w3s_e2_remote_edit_end.inc"
 } // namespace duetos::core
 
 namespace
@@ -1446,6 +1466,498 @@ void TestConcurrentHistoryPushRecallSwitchAndWipe()
     EXPECT_FALSE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
 }
 
+// ---------------------------------------------------------------------------
+// L07-user-isolation (fix cycle 5; smallest addition to this test file): the
+// Remote line mark. Keys the drsh desktop channel injects are dispatched by a
+// reader task bound to the Remote line, and they edit the same line buffer as
+// the local keyboard. Before the fix nothing recorded that, so text a Remote
+// client typed ran with Local authority when a Local Enter submitted it. The
+// shell edit entry points (ShellFeedChar, ShellBackspace, ShellHistoryPrev /
+// Next, ShellTabComplete) now mark the line themselves; ShellSubmit binds
+// Remote around the Dispatch. "drsh" marks Remote-typed text in these tests;
+// g_w3_local_drsh_dispatches counts the failure.
+// ---------------------------------------------------------------------------
+constexpr const char* kL07RemoteLine = "echo drsh-typed";
+
+bool L07RemoteMark()
+{
+    return __atomic_load_n(&duetos::core::g_line_from_remote, __ATOMIC_SEQ_CST);
+}
+
+// Runs `fn` as a reader task dispatching an event on `line` does: bound for
+// the duration (core::DesktopInputLine), then back to what it was.
+template <typename Fn> void L07OnLine(duetos::core::AuthChannel line, Fn fn)
+{
+    using namespace duetos::core;
+    const bool was_bound = g_w3_bound;
+    const AuthChannel was_channel = g_w3_bound_channel;
+    g_w3_bound = line != AuthChannel::Local;
+    g_w3_bound_channel = line;
+    fn();
+    g_w3_bound = was_bound;
+    g_w3_bound_channel = was_channel;
+}
+
+void L07Feed(duetos::core::AuthChannel line, const char* text)
+{
+    L07OnLine(line,
+              [text]()
+              {
+                  for (const char* c = text; *c != '\0'; ++c)
+                  {
+                      duetos::core::ShellFeedChar(*c);
+                  }
+              });
+}
+
+// A clean, empty live line: no marks, no binding, counters at zero.
+void L07Reset()
+{
+    using namespace duetos::core;
+    video::ConsoleMuxReset();
+    g_shell_session = video::kConsoleSessionDefault;
+    g_w3_bound = false;
+    g_w3_bound_channel = AuthChannel::Local;
+    g_w3_bind_fails = false;
+    ShellHistorySecureWipe();
+    sh::g_w3_console.clear();
+    sh::g_w3_dispatch_calls = 0;
+    sh::g_w3_local_dispatches = 0;
+    sh::g_w3_local_com1_dispatches = 0;
+    sh::g_w3_local_drsh_dispatches = 0;
+    sh::g_w3_last_dispatched.clear();
+    EXPECT_EQ(g_len, 0u);
+    EXPECT_FALSE(L07RemoteMark());
+    EXPECT_EQ(g_remote_edits, 0u);
+}
+
+// A Local Enter (unbound task) that must run `want` on `line`.
+void L07LocalEnterRuns(const char* want, duetos::core::AuthChannel line)
+{
+    using namespace duetos::core;
+    EXPECT_FALSE(g_w3_bound);
+    const u32 calls_before = sh::g_w3_dispatch_calls;
+    ShellSubmit();
+    EXPECT_EQ(sh::g_w3_dispatch_calls, calls_before + 1u);
+    EXPECT_TRUE(sh::g_w3_last_dispatched == want);
+    EXPECT_TRUE(sh::g_w3_last_dispatch_channel == line);
+    EXPECT_EQ(sh::g_w3_local_drsh_dispatches, 0u);
+    EXPECT_FALSE(g_w3_bound); // the bind ended with the line
+}
+
+// The reported path, and every edit entry point: Remote input on the line,
+// then a Local Enter. The line runs bound as Remote, never as Local, and is
+// not stored in history.
+void TestL07RemoteTypedLocalEnterRunsRemote()
+{
+    using namespace duetos::core;
+    // Control: a line typed and submitted at the machine runs as Local and is
+    // stored.
+    L07Reset();
+    L07Feed(AuthChannel::Local, "echo local-typed");
+    EXPECT_FALSE(L07RemoteMark());
+    L07LocalEnterRuns("echo local-typed", AuthChannel::Local);
+    EXPECT_EQ(g_history_count, 1u);
+
+    // Remote chars + Local Enter.
+    L07Reset();
+    L07Feed(AuthChannel::Remote, kL07RemoteLine);
+    EXPECT_TRUE(L07RemoteMark());
+    EXPECT_EQ(g_remote_edits, 0u);
+    L07LocalEnterRuns(kL07RemoteLine, AuthChannel::Remote);
+    EXPECT_EQ(g_history_count, 0u);
+    EXPECT_FALSE(L07RemoteMark());
+    // The mark belonged to that line: the next Local line is Local again.
+    L07Feed(AuthChannel::Local, "echo local-next");
+    L07LocalEnterRuns("echo local-next", AuthChannel::Local);
+    EXPECT_EQ(g_history_count, 1u);
+
+    // One Remote character in a Local line is enough.
+    L07Reset();
+    L07Feed(AuthChannel::Local, "echo dr");
+    L07Feed(AuthChannel::Remote, "s");
+    L07Feed(AuthChannel::Local, "h-mixed");
+    L07LocalEnterRuns("echo drsh-mixed", AuthChannel::Remote);
+    EXPECT_EQ(g_history_count, 0u);
+
+    // A Remote Backspace changes the command too ("drsh-safe-not" -> "drsh").
+    L07Reset();
+    L07Feed(AuthChannel::Local, "rm drsh-safe-not");
+    L07OnLine(AuthChannel::Remote,
+              []()
+              {
+                  for (int i = 0; i < 9; ++i)
+                  {
+                      ShellBackspace();
+                  }
+              });
+    EXPECT_TRUE(L07RemoteMark());
+    L07LocalEnterRuns("rm drsh", AuthChannel::Remote);
+
+    // A Remote history recall (arrow up / down) loads a line the Local user
+    // did not choose.
+    L07Reset();
+    HistoryPush("halt drsh-recalled", /*from_serial=*/false);
+    L07OnLine(AuthChannel::Remote, []() { ShellHistoryPrev(); });
+    EXPECT_TRUE(std::strcmp(g_input, "halt drsh-recalled") == 0);
+    EXPECT_TRUE(L07RemoteMark());
+    L07LocalEnterRuns("halt drsh-recalled", AuthChannel::Remote);
+
+    L07Reset();
+    HistoryPush("halt drsh-older", /*from_serial=*/false);
+    HistoryPush("echo newer", /*from_serial=*/false);
+    ShellHistoryPrev();
+    ShellHistoryPrev();
+    EXPECT_FALSE(L07RemoteMark()); // Local recalls do not mark
+    ShellHistoryPrev();            // already at the oldest: no change
+    L07OnLine(AuthChannel::Remote, []() { ShellHistoryNext(); });
+    EXPECT_TRUE(std::strcmp(g_input, "echo newer") == 0);
+    EXPECT_TRUE(L07RemoteMark());
+    L07LocalEnterRuns("echo newer", AuthChannel::Remote);
+
+    // A Remote Enter on text the Local user typed runs on the Remote line it
+    // is already bound to, keeps that binding, and is not stored either.
+    L07Reset();
+    L07Feed(AuthChannel::Local, "echo local-typed");
+    L07OnLine(AuthChannel::Remote,
+              []()
+              {
+                  ShellSubmit();
+                  EXPECT_TRUE(g_w3_bound);
+                  EXPECT_TRUE(g_w3_bound_channel == AuthChannel::Remote);
+              });
+    EXPECT_EQ(sh::g_w3_dispatch_calls, 1u);
+    EXPECT_TRUE(sh::g_w3_last_dispatch_channel == AuthChannel::Remote);
+    EXPECT_EQ(sh::g_w3_local_dispatches, 0u);
+    EXPECT_EQ(g_history_count, 0u);
+}
+
+// A line with both a Serial and a Remote origin has no single line to run
+// on, and a line whose Remote bind fails has none either: neither runs.
+void TestL07MixedOriginAndBindFailureRefused()
+{
+    using namespace duetos::core;
+    // COM1 text + Remote text, Local Enter.
+    L07Reset();
+    {
+        ShellSerialEditScope serial_edit;
+        ShellFeedChar('c');
+    }
+    L07Feed(AuthChannel::Remote, "drsh");
+    EXPECT_TRUE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+    EXPECT_TRUE(L07RemoteMark());
+    ShellSubmit();
+    EXPECT_EQ(sh::g_w3_dispatch_calls, 0u);
+    EXPECT_TRUE(Has(sh::g_w3_console, "LINE NOT RUN"));
+    EXPECT_FALSE(g_w3_bound);
+    EXPECT_EQ(g_history_count, 0u);
+    EXPECT_EQ(g_len, 0u);
+    EXPECT_FALSE(L07RemoteMark());
+    EXPECT_FALSE(__atomic_load_n(&g_line_from_serial, __ATOMIC_SEQ_CST));
+
+    // COM1 text, Remote Enter.
+    L07Reset();
+    {
+        ShellSerialEditScope serial_edit;
+        ShellFeedChar('c');
+    }
+    L07OnLine(AuthChannel::Remote, []() { ShellSubmit(); });
+    EXPECT_EQ(sh::g_w3_dispatch_calls, 0u);
+    EXPECT_TRUE(Has(sh::g_w3_console, "LINE NOT RUN"));
+
+    // Remote text, COM1 Enter (the serial pump is bound Serial).
+    L07Reset();
+    L07Feed(AuthChannel::Remote, kL07RemoteLine);
+    L07OnLine(AuthChannel::Serial, []() { ShellSubmit(); });
+    EXPECT_EQ(sh::g_w3_dispatch_calls, 0u);
+    EXPECT_TRUE(Has(sh::g_w3_console, "LINE NOT RUN"));
+
+    // A Serial history entry recalled with `!!` on a Remote-typed line.
+    L07Reset();
+    HistoryPush("echo com1-entry", /*from_serial=*/true);
+    L07Feed(AuthChannel::Remote, "!!");
+    ShellSubmit();
+    EXPECT_EQ(sh::g_w3_dispatch_calls, 0u);
+    EXPECT_TRUE(Has(sh::g_w3_console, "LINE NOT RUN"));
+
+    // The Remote bind fails: the line is dropped, not run as Local.
+    L07Reset();
+    L07Feed(AuthChannel::Remote, kL07RemoteLine);
+    g_w3_bind_fails = true;
+    ShellSubmit();
+    g_w3_bind_fails = false;
+    EXPECT_EQ(sh::g_w3_dispatch_calls, 0u);
+    EXPECT_TRUE(Has(sh::g_w3_console, "LINE NOT RUN"));
+    EXPECT_FALSE(g_w3_bound);
+    EXPECT_EQ(g_len, 0u);
+}
+
+// The mark follows its line: Ctrl+C and a wipe drop both together, a session
+// switch parks the mark with the outgoing line and brings it back with it,
+// and a fallback to session 0 reloads session 0's parked mark.
+void TestL07RemoteMarkFollowsItsLine()
+{
+    using namespace duetos::core;
+    // Ctrl+C at the machine discards the Remote text and its mark.
+    L07Reset();
+    L07Feed(AuthChannel::Remote, kL07RemoteLine);
+    ShellInterruptLine();
+    g_interrupt = false;
+    EXPECT_EQ(g_len, 0u);
+    EXPECT_FALSE(L07RemoteMark());
+    L07Feed(AuthChannel::Local, "echo local-typed");
+    L07LocalEnterRuns("echo local-typed", AuthChannel::Local);
+
+    // A Remote edit still open across the Ctrl+C re-marks the new line.
+    L07Reset();
+    bool opened = false;
+    L07OnLine(AuthChannel::Remote, [&opened]() { opened = ShellRemoteEditBegin(); });
+    EXPECT_TRUE(opened);
+    EXPECT_EQ(g_remote_edits, 1u);
+    ShellInterruptLine();
+    g_interrupt = false;
+    EXPECT_FALSE(L07RemoteMark());
+    ShellRemoteEditEnd();
+    EXPECT_TRUE(L07RemoteMark());
+    EXPECT_EQ(g_remote_edits, 0u);
+
+    // Begin is a no-op on a Local and on a Serial line.
+    L07Reset();
+    EXPECT_FALSE(ShellRemoteEditBegin());
+    L07OnLine(AuthChannel::Serial, [&opened]() { opened = ShellRemoteEditBegin(); });
+    EXPECT_FALSE(opened);
+    EXPECT_FALSE(L07RemoteMark());
+    EXPECT_EQ(g_remote_edits, 0u);
+
+    // A wipe (logout, handover) drops the line, the mark and parked marks.
+    L07Reset();
+    const video::ConsoleSessionId w1 = video::ConsoleMuxCreateSession("w1");
+    EXPECT_NE(w1, video::kConsoleSessionInvalid);
+    L07Feed(AuthChannel::Remote, kL07RemoteLine);
+    EXPECT_TRUE(ShellSwitchSession(w1));
+    EXPECT_TRUE(g_session_line_remote[video::kConsoleSessionDefault]);
+    L07Feed(AuthChannel::Remote, kL07RemoteLine);
+    ShellHistorySecureWipe();
+    EXPECT_FALSE(L07RemoteMark());
+    EXPECT_EQ(g_len, 0u);
+    for (u32 i = 0; i < kOriginSessions; ++i)
+    {
+        EXPECT_FALSE(g_session_line_remote[i]);
+    }
+
+    // Switch: the Remote line parks with session 0; session s1's line is the
+    // Local user's; switching back brings the Remote text AND its mark.
+    L07Reset();
+    const video::ConsoleSessionId s1 = video::ConsoleMuxCreateSession("s1");
+    EXPECT_NE(s1, video::kConsoleSessionInvalid);
+    L07Feed(AuthChannel::Remote, kL07RemoteLine);
+    EXPECT_TRUE(ShellSwitchSession(s1));
+    EXPECT_EQ(g_len, 0u);
+    EXPECT_FALSE(L07RemoteMark());
+    L07Feed(AuthChannel::Local, "echo local-s1");
+    L07LocalEnterRuns("echo local-s1", AuthChannel::Local);
+    EXPECT_TRUE(ShellSwitchSession(video::kConsoleSessionDefault));
+    EXPECT_TRUE(std::strcmp(g_input, kL07RemoteLine) == 0);
+    EXPECT_TRUE(L07RemoteMark());
+    L07LocalEnterRuns(kL07RemoteLine, AuthChannel::Remote);
+
+    // A switch that does not swap (same session) keeps the mark on the line.
+    L07Reset();
+    L07Feed(AuthChannel::Remote, kL07RemoteLine);
+    (void)ShellSwitchSession(video::kConsoleSessionDefault);
+    EXPECT_TRUE(L07RemoteMark());
+    L07LocalEnterRuns(kL07RemoteLine, AuthChannel::Remote);
+
+    // Fallback: the Remote line is parked in session 0, the active session
+    // is closed from outside, and the mux falls back to session 0.
+    L07Reset();
+    const video::ConsoleSessionId f1 = video::ConsoleMuxCreateSession("f1");
+    EXPECT_NE(f1, video::kConsoleSessionInvalid);
+    L07Feed(AuthChannel::Remote, kL07RemoteLine);
+    EXPECT_TRUE(ShellSwitchSession(f1));
+    EXPECT_FALSE(L07RemoteMark());
+    EXPECT_TRUE(video::ConsoleMuxCloseSession(f1));
+    EXPECT_EQ(ShellActiveSession(), video::kConsoleSessionDefault);
+    EXPECT_TRUE(std::strcmp(g_input, kL07RemoteLine) == 0);
+    EXPECT_TRUE(L07RemoteMark());
+    L07LocalEnterRuns(kL07RemoteLine, AuthChannel::Remote);
+}
+
+// A complete Remote edit, as a reader task on another CPU makes it (the
+// mouse reader's on-screen keyboard, the kbd reader), landing inside a hold.
+void L07InjectRemoteEdit()
+{
+    L07Feed(duetos::core::AuthChannel::Remote, kL07RemoteLine);
+}
+
+// Local Enters on whatever a raced call left: Remote text runs as Remote or
+// not at all. Two Enters, because the edit may have landed in the next line.
+void L07ExpectLocalEntersSafe()
+{
+    using namespace duetos::core;
+    for (int i = 0; i < 2; ++i)
+    {
+        EXPECT_FALSE(g_w3_bound);
+        ShellSubmit();
+        EXPECT_FALSE(g_w3_bound);
+    }
+    EXPECT_EQ(sh::g_w3_local_drsh_dispatches, 0u);
+    EXPECT_EQ(g_len, 0u);
+    EXPECT_FALSE(L07RemoteMark());
+    EXPECT_EQ(g_remote_edits, 0u);
+}
+
+void L07NoteCase(int failures_before, const char* fn, ShellHoldPoint point)
+{
+    if (duetos_host_test::failure_count() != failures_before)
+    {
+        std::fprintf(stderr, "  ^ %s: Remote edit injected at hold point %u\n", fn, static_cast<unsigned>(point));
+    }
+}
+
+// Remote edits take no lock either, so one can land between any two
+// statements of the holds that take, drop or swap the line. At every hold
+// point of ShellSubmit, ShellInterruptLine, ShellHistorySecureWipe and
+// ShellSwitchSession the Remote text must stay marked.
+void TestL07InHoldRemoteEdit()
+{
+    using namespace duetos::core;
+    struct Raced
+    {
+        const char* name;
+        void (*call)();
+        ShellHoldPoint points[8];
+        u32 count;
+    };
+    const Raced raced[] = {
+        {"ShellSubmit",
+         []() { ShellSubmit(); },
+         {ShellHoldPoint::SubmitHoldStart, ShellHoldPoint::SubmitLineCopied, ShellHoldPoint::SubmitLenDropped,
+          ShellHoldPoint::SubmitLineZeroed, ShellHoldPoint::SubmitEditsRead, ShellHoldPoint::SubmitMarkTaken,
+          ShellHoldPoint::SubmitReMarkChecked},
+         7u},
+        {"ShellInterruptLine",
+         []()
+         {
+             ShellInterruptLine();
+             g_interrupt = false;
+         },
+         {ShellHoldPoint::InterruptHoldStart, ShellHoldPoint::InterruptMarkCleared,
+          ShellHoldPoint::InterruptLenDropped, ShellHoldPoint::InterruptLineZeroed},
+         4u},
+        {"ShellHistorySecureWipe",
+         []() { ShellHistorySecureWipe(); },
+         {ShellHoldPoint::WipeHoldStart, ShellHoldPoint::WipeGenBumped, ShellHoldPoint::WipeMarksCleared,
+          ShellHoldPoint::WipeOriginsCleared, ShellHoldPoint::WipeBuffersZeroed},
+         5u},
+    };
+    for (const Raced& r : raced)
+    {
+        for (u32 i = 0; i < r.count; ++i)
+        {
+            const int failures_before = duetos_host_test::failure_count();
+            L07Reset();
+            L07Feed(AuthChannel::Local, "echo local-typed");
+            ArmHold(r.points[i], &L07InjectRemoteEdit);
+            r.call();
+            EXPECT_EQ(g_w3_hold_fn.load(std::memory_order_acquire), nullptr); // the edit ran
+            // The invariant itself: Remote text in the live line is marked.
+            if (std::strstr(g_input, "drsh") != nullptr)
+            {
+                EXPECT_TRUE(L07RemoteMark());
+            }
+            L07ExpectLocalEntersSafe();
+            L07NoteCase(failures_before, r.name, r.points[i]);
+        }
+    }
+
+    // ShellSwitchSession: the edit lands in the outgoing or the incoming
+    // line; Local Enters in both sessions never run it as Local.
+    const ShellHoldPoint switch_points[] = {
+        ShellHoldPoint::SwitchMarkTaken,
+        ShellHoldPoint::SwitchRingSwapped,
+        ShellHoldPoint::SwitchEditsRead,
+        ShellHoldPoint::SwitchMarkRetaken,
+    };
+    for (const ShellHoldPoint point : switch_points)
+    {
+        const int failures_before = duetos_host_test::failure_count();
+        L07Reset();
+        const video::ConsoleSessionId s1 = video::ConsoleMuxCreateSession("s1");
+        EXPECT_NE(s1, video::kConsoleSessionInvalid);
+        L07Feed(AuthChannel::Local, "echo local-typed");
+        ArmHold(point, &L07InjectRemoteEdit);
+        EXPECT_TRUE(ShellSwitchSession(s1));
+        EXPECT_EQ(g_w3_hold_fn.load(std::memory_order_acquire), nullptr);
+        if (std::strstr(g_input, "drsh") != nullptr)
+        {
+            EXPECT_TRUE(L07RemoteMark());
+        }
+        ShellSubmit(); // the incoming line
+        EXPECT_FALSE(g_w3_bound);
+        EXPECT_TRUE(ShellSwitchSession(video::kConsoleSessionDefault));
+        if (std::strstr(g_input, "drsh") != nullptr)
+        {
+            EXPECT_TRUE(L07RemoteMark());
+        }
+        ShellSubmit(); // the parked outgoing line
+        EXPECT_FALSE(g_w3_bound);
+        EXPECT_EQ(sh::g_w3_local_drsh_dispatches, 0u);
+        L07NoteCase(failures_before, "ShellSwitchSession", point);
+    }
+}
+
+// A Remote edit split across a clear, as TestSubmitSplitSerialEditAcrossClear
+// does for COM1: Begin runs, a Ctrl+C or a wipe clears the mark, the edit's
+// chars land, and a Local Enter submits them while the edit is still open;
+// its End lands at each hold point inside ShellSubmit. The line holds only
+// Remote text, so it runs as Remote at every point.
+void TestL07SubmitSplitRemoteEditAcrossClear()
+{
+    using namespace duetos::core;
+    const ShellHoldPoint points[] = {
+        ShellHoldPoint::SubmitHoldStart,     ShellHoldPoint::SubmitLineCopied, ShellHoldPoint::SubmitLenDropped,
+        ShellHoldPoint::SubmitLineZeroed,    ShellHoldPoint::SubmitEditsRead,  ShellHoldPoint::SubmitMarkTaken,
+        ShellHoldPoint::SubmitReMarkChecked,
+    };
+    for (int clear_by_wipe = 0; clear_by_wipe < 2; ++clear_by_wipe)
+    {
+        for (const ShellHoldPoint point : points)
+        {
+            const int failures_before = duetos_host_test::failure_count();
+            L07Reset();
+            bool opened = false;
+            L07OnLine(AuthChannel::Remote, [&opened]() { opened = ShellRemoteEditBegin(); });
+            EXPECT_TRUE(opened);
+            if (clear_by_wipe != 0)
+            {
+                ShellHistorySecureWipe();
+            }
+            else
+            {
+                ShellInterruptLine();
+                g_interrupt = false;
+            }
+            EXPECT_FALSE(L07RemoteMark());  // the clear ran
+            EXPECT_EQ(g_remote_edits, 1u); // the edit is still open
+            // The open edit's chars (its own scope is the Begin above).
+            std::strcpy(g_input, kL07RemoteLine);
+            g_len = static_cast<u32>(std::strlen(kL07RemoteLine));
+            ArmHold(point, &ShellRemoteEditEnd);
+            ShellSubmit();
+            EXPECT_EQ(g_w3_hold_fn.load(std::memory_order_acquire), nullptr); // End ran inside the hold
+            EXPECT_EQ(g_remote_edits, 0u);
+            EXPECT_EQ(sh::g_w3_dispatch_calls, 1u);
+            EXPECT_TRUE(sh::g_w3_last_dispatched == kL07RemoteLine);
+            EXPECT_TRUE(sh::g_w3_last_dispatch_channel == AuthChannel::Remote);
+            EXPECT_EQ(sh::g_w3_local_drsh_dispatches, 0u);
+            EXPECT_FALSE(g_w3_bound);
+            L07NoteCase(failures_before,
+                        clear_by_wipe != 0 ? "ShellSubmit (split, wipe)" : "ShellSubmit (split, Ctrl+C)", point);
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -1466,5 +1978,10 @@ int main()
     TestMergedSwitchAndFallbackSingleLock();
     TestConcurrentSwitchPreservesSerialOrigin();
     TestConcurrentHistoryPushRecallSwitchAndWipe();
+    TestL07RemoteTypedLocalEnterRunsRemote();
+    TestL07MixedOriginAndBindFailureRefused();
+    TestL07RemoteMarkFollowsItsLine();
+    TestL07InHoldRemoteEdit();
+    TestL07SubmitSplitRemoteEditAcrossClear();
     return duetos_host_test::finish_main("w3s_e2_shell");
 }

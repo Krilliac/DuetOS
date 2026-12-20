@@ -152,6 +152,14 @@ constinit bool g_shell_self_test_passed = false;
 // progress. Atomic (seq_cst): the pump and keyboard tasks differ.
 constinit bool g_line_from_serial = false;
 constinit u32 g_serial_edits = 0;
+// The same pair for a Remote line (ShellRemoteEditScope): some input the drsh
+// desktop channel injected edited the current line. `g_session_line_remote`
+// parks the mark with a console session's saved line (guarded by
+// g_history_lock). Remote-touched lines are never stored in history, so there
+// are no per-entry Remote origin bits.
+constinit bool g_line_from_remote = false;
+constinit u32 g_remote_edits = 0;
+constinit bool g_session_line_remote[kOriginSessions] = {};
 // Per-session parking of the line mark and the history origin bits lives in
 // shell_state.cpp (HistoryOriginSwitchLocked / HistoryOriginFallbackLocked).
 static_assert(duetos::drivers::video::kMaxMuxSessions == kOriginSessions,
@@ -322,6 +330,7 @@ void ShellFeedChar(char c)
     {
         return; // buffer full — silently drop trailing input
     }
+    ShellRemoteEditScope remote_edit;
     g_input[g_len++] = c;
     // Password / key arguments echo as `*`, so the plaintext never reaches
     // the console grid, the mux session scrollback or the COM1 mirror.
@@ -338,6 +347,7 @@ void ShellBackspace()
     {
         return;
     }
+    ShellRemoteEditScope remote_edit;
     --g_len;
     g_input[g_len] = '\0';
     ConsoleWriteChar('\b');
@@ -354,6 +364,26 @@ void ShellSerialEditEnd()
 {
     __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
     __atomic_fetch_sub(&g_serial_edits, 1u, __ATOMIC_SEQ_CST);
+}
+
+bool ShellRemoteEditBegin()
+{
+    // Serial has its own mark (ShellSerialEditScope); every other non-Local
+    // line counts as Remote, the lowest trust.
+    const AuthChannel line = AuthTaskChannelOr(duetos::sched::CurrentTaskId(), AuthChannel::Local);
+    if (line == AuthChannel::Local || line == AuthChannel::Serial)
+    {
+        return false;
+    }
+    __atomic_fetch_add(&g_remote_edits, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_line_from_remote, true, __ATOMIC_SEQ_CST);
+    return true;
+}
+
+void ShellRemoteEditEnd()
+{
+    __atomic_store_n(&g_line_from_remote, true, __ATOMIC_SEQ_CST);
+    __atomic_fetch_sub(&g_remote_edits, 1u, __ATOMIC_SEQ_CST);
 }
 
 void ShellSubmit()
@@ -383,9 +413,16 @@ void ShellSubmit()
     //    its own End. A local keystroke racing this only over-marks.
     // The plain g_len / g_input accesses rely on x86-64 TSO (see the GAP at
     // ShellFeedChar).
+    // The Remote mark (ShellRemoteEditScope) is taken with the same order and
+    // for the same reason. Its re-mark is narrower: text left in the buffer
+    // re-marks the next line as Remote only when this take consumed a mark.
+    // A Remote edit whose chars are left either ended before the take (the
+    // take consumed its End mark), or ends after it (its End marks the next
+    // line itself), or is still open (the count is non-zero).
     char line[kInputMax];
     u64 submit_wipe_gen = 0;
     bool line_from_serial = false;
+    bool line_from_remote = false;
     {
         duetos::sync::SpinLockGuard guard(g_history_lock);
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitHoldStart);
@@ -403,14 +440,21 @@ void ShellSubmit()
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitLineZeroed);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         const bool edit_was_open = __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u;
+        const bool remote_edit_was_open = __atomic_load_n(&g_remote_edits, __ATOMIC_SEQ_CST) != 0u;
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitEditsRead);
         const bool exchanged = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+        const bool remote_exchanged = __atomic_exchange_n(&g_line_from_remote, false, __ATOMIC_SEQ_CST);
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitMarkTaken);
         line_from_serial = exchanged || edit_was_open;
+        line_from_remote = remote_exchanged || remote_edit_was_open;
         const u32 left_len = __atomic_load_n(&g_len, __ATOMIC_SEQ_CST);
         if (left_len != 0u || __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u)
         {
             __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
+        }
+        if ((left_len != 0u && remote_exchanged) || __atomic_load_n(&g_remote_edits, __ATOMIC_SEQ_CST) != 0u)
+        {
+            __atomic_store_n(&g_line_from_remote, true, __ATOMIC_SEQ_CST);
         }
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SubmitReMarkChecked);
     }
@@ -446,17 +490,46 @@ void ShellSubmit()
         line_from_serial = line_from_serial || recalled_serial;
         duetos::crypto::VolatileZero(recalled, sizeof(recalled));
     }
-    if (!ShellLineHasSecret(line, &ShellSecretLookup))
+    // A line COM1 touched runs as Serial input, and a line the drsh desktop
+    // channel touched runs as Remote input, even when a local Enter (an
+    // unbound keyboard / terminal / OSK task) submits it. A task already
+    // bound (the serial pump, a reader dispatching a Remote key) keeps its
+    // binding, and its own line counts as an origin of the text. A line with
+    // both a Serial and a Remote origin has no single line to run on: it is
+    // refused.
+    using duetos::core::AuthChannel;
+    const u64 task_id = duetos::sched::CurrentTaskId();
+    const AuthChannel own_line = duetos::core::AuthTaskChannelOr(task_id, AuthChannel::Local);
+    const bool serial_origin = line_from_serial || own_line == AuthChannel::Serial;
+    const bool remote_origin = line_from_remote || (own_line != AuthChannel::Local && own_line != AuthChannel::Serial);
+    if (serial_origin && remote_origin)
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("SHELL: LINE MIXES SERIAL AND REMOTE INPUT; LINE NOT RUN");
+        HistoryResetCursor();
+        duetos::crypto::VolatileZero(line, sizeof(line));
+        Prompt();
+        return;
+    }
+    // A Remote-touched line is not stored: history keeps no Remote origin
+    // bit, so a later recall would run it on the recalling line.
+    if (!remote_origin && !ShellLineHasSecret(line, &ShellSecretLookup))
     {
         (void)HistoryPush(line, line_from_serial, &submit_wipe_gen);
     }
     HistoryResetCursor();
-    // A line COM1 touched runs as Serial input even when a local Enter (an
-    // unbound keyboard / terminal / OSK task) submits it. A task already
-    // bound (the serial pump itself) keeps its binding.
-    using duetos::core::AuthChannel;
-    const u64 task_id = duetos::sched::CurrentTaskId();
     bool bound_here = false;
+    if (line_from_remote && own_line == AuthChannel::Local)
+    {
+        bound_here = duetos::core::AuthTaskChannelBind(task_id, AuthChannel::Remote);
+        if (!bound_here)
+        {
+            ConsoleWriteln("SHELL: INPUT CHANNEL TABLE FULL; LINE NOT RUN");
+            duetos::crypto::VolatileZero(line, sizeof(line));
+            Prompt();
+            return;
+        }
+    }
     if (line_from_serial && duetos::core::AuthTaskChannelOr(task_id, AuthChannel::Local) == AuthChannel::Local)
     {
         bound_here = duetos::core::AuthTaskChannelBind(task_id, AuthChannel::Serial);
@@ -564,9 +637,14 @@ void ShellHistorySecureWipe()
     // safe) or lands after the zero and its End marks it. Clearing the mark
     // after the zero left a complete edit in between unmarked.
     __atomic_store_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_line_from_remote, false, __ATOMIC_SEQ_CST);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::WipeMarksCleared);
     HistoryOriginWipeAllLocked();
+    for (u32 i = 0; i < kOriginSessions; ++i)
+    {
+        g_session_line_remote[i] = false;
+    }
     DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::WipeOriginsCleared);
     ShellMuxWipeAllHistory(LiveSessionView());
     DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::WipeBuffersZeroed);
@@ -574,6 +652,7 @@ void ShellHistorySecureWipe()
 
 void ShellHistoryPrev()
 {
+    ShellRemoteEditScope remote_edit;
     char copy[kInputMax];
     bool from_serial = false;
     u64 wipe_gen = 0;
@@ -600,6 +679,7 @@ void ShellHistoryPrev()
 
 void ShellHistoryNext()
 {
+    ShellRemoteEditScope remote_edit;
     char copy[kInputMax];
     bool from_serial = false;
     bool clear_line = false;
@@ -667,6 +747,7 @@ void ShellInterruptLine()
         duetos::sync::SpinLockGuard guard(g_history_lock);
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::InterruptHoldStart);
         __atomic_store_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_line_from_remote, false, __ATOMIC_SEQ_CST);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::InterruptMarkCleared);
         erased = g_len;
@@ -708,6 +789,8 @@ void LoadFallbackOriginLocked()
 {
     if (HistoryOriginFallbackLocked())
         __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
+    if (g_session_line_remote[0])
+        __atomic_store_n(&g_line_from_remote, true, __ATOMIC_SEQ_CST);
 }
 } // namespace
 
@@ -752,7 +835,10 @@ bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
         // it marks BOTH the parked outgoing line and the incoming live line.
         // As in ShellSubmit, the open count is read before the second take:
         // a count of 0 means End's mark store came before the take.
+        // The Remote mark (ShellRemoteEditScope) follows the same rule; its
+        // parked copy is g_session_line_remote.
         const bool before = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+        const bool remote_before = __atomic_exchange_n(&g_line_from_remote, false, __ATOMIC_SEQ_CST);
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SwitchMarkTaken);
         bool fell_back = false;
         switched = ShellMuxSwitchLive(sid, LiveSessionView(), &fell_back);
@@ -764,8 +850,10 @@ bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SwitchRingSwapped);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         const bool edit_open = __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u;
+        const bool remote_edit_open = __atomic_load_n(&g_remote_edits, __ATOMIC_SEQ_CST) != 0u;
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SwitchEditsRead);
         const bool during = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+        const bool remote_during = __atomic_exchange_n(&g_line_from_remote, false, __ATOMIC_SEQ_CST);
         DUETOS_SHELL_HOLD_POINT(ShellHoldPoint::SwitchMarkRetaken);
         if (switched && sid != prev_sid)
         {
@@ -778,6 +866,19 @@ bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
         {
             // No swap (or the same session): the live line keeps its mark.
             __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
+        }
+        // The Remote mark, by the same rule.
+        if (switched && sid != prev_sid)
+        {
+            // An unknown session id cannot be told apart: treat it as Remote.
+            if (prev_sid < kOriginSessions)
+                g_session_line_remote[prev_sid] = remote_before || remote_during || remote_edit_open;
+            if (sid >= kOriginSessions || g_session_line_remote[sid] || remote_during || remote_edit_open)
+                __atomic_store_n(&g_line_from_remote, true, __ATOMIC_SEQ_CST);
+        }
+        else if (remote_before || remote_during)
+        {
+            __atomic_store_n(&g_line_from_remote, true, __ATOMIC_SEQ_CST);
         }
     }
     if (!switched)

@@ -269,6 +269,7 @@ void CompletePath(u32 partial_start)
 
 void ShellTabComplete()
 {
+    ShellRemoteEditScope remote_edit;
     if (g_len == 0)
     {
         return;

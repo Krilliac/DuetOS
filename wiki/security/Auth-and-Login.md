@@ -471,13 +471,33 @@ item on the Local line, and the readers bind the Remote line around the drain
 
 Only Local input stamps the idle auto-lock clock (`InputActivityStamp`).
 
+The kernel shell line has a Remote mark next to its serial mark
+(`g_line_from_remote`, `ShellRemoteEditScope` in `kernel/shell/shell.h`).
+`ShellFeedChar`, `ShellBackspace`, `ShellHistoryPrev` / `Next` and
+`ShellTabComplete` raise it themselves when the calling task is bound to a
+non-Local, non-Serial line, so every feed site is covered (keyboard reader
+fallback, Terminal, Quake shell, on-screen keyboard, paste, Quick Launcher
+run-command). `ShellSubmit` takes the mark in the same `g_history_lock` hold
+that snapshots the line and binds the Remote line around `Dispatch` when a
+Local Enter submits it. Such a line is never stored in history. A line with
+both a Serial and a Remote origin (either mark, the submitting task's own
+line, or a recalled Serial history entry) is refused, and so is a line whose
+bind fails. Ctrl+C and the history wipe drop the mark with the line; a console
+session switch parks it with the outgoing line.
+
+The Quick Launcher and the Aero start menu record every line that opened or
+fed them since they last opened (`OverlayLineTaint`,
+`drivers/input/input_source.h`). The readers run the activated action through
+`ExecuteQuickLaunchActionOnItsLine` / `ExecuteAeroStartActionOnItsLine`, which
+bind the Remote line when any of that input was not Local and drop the action
+when the bind fails.
+
 Known limits (GAP):
 
-- Desktop Terminal text is bound to the Remote line only by the submitting
-  Enter. A line a drsh client typed and a local Enter submits, or a line the
-  client ran that a local user recalls from history, runs on the Local line.
-  COM1 text has a per-line mark and per-entry history origin
-  (`g_line_from_serial`); Remote text needs the same in `shell.cpp`.
+- Text fields and selections inside desktop apps other than the shell line,
+  the Quick Launcher and the Aero start menu (below) are not tracked per
+  line: what a drsh client typed or selected there is committed on the line
+  of whoever confirms it.
 - A dialog opened by a worker task (not by an input event) carries no line,
   even when a Remote click started the work; the local user's confirmation
   then counts as Local.

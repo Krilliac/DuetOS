@@ -378,13 +378,17 @@ Remote input does not count as user activity: only the machine's own keyboard
 and mouse hold off the idle auto-lock. When the local session locks, the
 desktop client keeps its picture of the lock screen and cannot unlock it.
 
-Known limits (GAP): text the client types into the desktop Terminal is bound to
-the Remote line only by the Enter that submits it. If the local user presses
-Enter on a line the client typed, or recalls a line the client ran from
-history, it runs on the Local line (COM1-typed text is tracked per line and per
-history entry; Remote-typed text is not yet). The pointer is shared: the client
-can move it, so a local user who clicks without looking clicks where the
-client left it.
+Text the client types into the kernel shell line (desktop Terminal, Quake
+shell, on-screen keyboard, the fallback shell, a paste) marks that line as
+Remote: it runs on the Remote line whoever presses Enter, and it is not stored
+in shell history. The Quick Launcher and the Aero start menu do the same for
+their query and selection: once the client opened or fed one, the action it
+activates runs on the Remote line. A line that also carries COM1 text is
+refused.
+
+Known limits (GAP): text fields and selections inside the other desktop apps
+are not tracked per line. The pointer is shared: the client can move it, so a
+local user who clicks without looking clicks where the client left it.
 
 Tile geometry is 32 × 30 pixels max per frame (chosen so
 `32 * 30 * 4 + 9` ≤ `kDrshMaxPayload`); tail rows / columns of the

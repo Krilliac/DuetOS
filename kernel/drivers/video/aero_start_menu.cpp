@@ -1,5 +1,6 @@
 #include "drivers/video/aero_start_menu.h"
 
+#include "drivers/input/input_source.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
@@ -31,6 +32,9 @@ constinit AeroStartMenuState g_state{};
 constinit bool g_initialized = false;
 constinit u32 g_anchor_x = 10u;
 constinit AeroStartMenuLayout g_last_layout{};
+// Lines that opened or fed the menu since it last opened (input_source.h).
+// Compositor-lock state, like g_state.
+constinit input::OverlayLineTaint g_menu_line{};
 
 void EnsureInitialized()
 {
@@ -186,6 +190,7 @@ void AeroStartMenuSetUserLabel(const char* label)
 
 void AeroStartMenuOpen(u32 anchor_x)
 {
+    g_menu_line.Open(input::CurrentDesktopInputSource());
     g_anchor_x = anchor_x;
     AeroStartMenuRefreshUserApps();
     g_state.Open();
@@ -516,6 +521,7 @@ bool AeroStartMenuHandleMouse(u32 x, u32 y, bool click)
         return false;
     }
     const AeroStartMenuLayout lay = (g_last_layout.panel.w > 0u) ? g_last_layout : CurrentLayout();
+    g_menu_line.Feed(input::CurrentDesktopInputSource());
     if (click)
     {
         const bool was_open = g_state.IsOpen();
@@ -536,6 +542,7 @@ bool AeroStartMenuFeedKey(u16 key_code)
         return false;
     }
     const bool was_open = g_state.IsOpen();
+    g_menu_line.Feed(input::CurrentDesktopInputSource());
     const bool handled = g_state.FeedKey(key_code);
     if (was_open && !g_state.IsOpen())
     {
@@ -551,6 +558,7 @@ bool AeroStartMenuFeedChar(char ch)
         return false;
     }
     const bool was_open = g_state.IsOpen();
+    g_menu_line.Feed(input::CurrentDesktopInputSource());
     const bool handled = g_state.FeedChar(ch);
     if (was_open && !g_state.IsOpen())
     {
@@ -566,6 +574,11 @@ AeroStartAction AeroStartMenuTakePendingAction()
         return {};
     }
     return g_state.TakePendingAction();
+}
+
+bool AeroStartMenuNeedsRemoteLine()
+{
+    return g_menu_line.NeedsRemoteLine();
 }
 
 } // namespace duetos::drivers::video

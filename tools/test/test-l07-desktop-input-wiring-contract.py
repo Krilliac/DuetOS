@@ -26,6 +26,13 @@ WHY
         helpers that bind the Remote line, and the drivers refuse a Remote
         item on the Local line.
     K7  Only Local input stamps the idle auto-lock clock.
+    K8  Every shell edit entry point opens a ShellRemoteEditScope before it
+        touches the line, and ShellSubmit takes the Remote mark inside the
+        snapshot hold and binds Remote around Dispatch. The behaviour is in
+        tests/host/test_w3s_e2_shell.cpp (TestL07*).
+    K9  Quick Launcher and Aero start menu actions run only through the
+        *OnItsLine helpers, and every feed entry of both overlays records the
+        feeding line. The behaviour is in tests/host/test_l07_overlay_line.cpp.
 
 USAGE
     python3 tools/test/test-l07-desktop-input-wiring-contract.py
@@ -181,6 +188,75 @@ class DesktopInputWiring(unittest.TestCase):
             {"LoginIsActive", "LoginCurrentMode", "LoginHitTestSignInButton", "LoginFeedKey",
              "LoginHitTestPasswordField", "LoginFocusPassword", "LoginHitTestUsernameField", "LoginFocusUsername"},
         )
+
+    def test_shell_edits_carry_the_remote_mark(self) -> None:
+        shell = ROOT / "kernel" / "shell"
+        src = (shell / "shell.cpp").read_text(encoding="utf-8")
+        complete = (shell / "shell_complete.cpp").read_text(encoding="utf-8")
+        for text, sig, first_write in (
+            (src, "\nvoid ShellFeedChar(char c)", "g_input[g_len++] = c;"),
+            (src, "\nvoid ShellBackspace()", "--g_len;"),
+            (src, "\nvoid ShellHistoryPrev()", "g_history_lock"),
+            (src, "\nvoid ShellHistoryNext()", "g_history_lock"),
+            (complete, "\nvoid ShellTabComplete()", "g_input[g_len] ="),
+        ):
+            body = text[text.index(sig) :]
+            body = body[: body.index("\n}\n")]
+            scope = body.index("ShellRemoteEditScope remote_edit;")
+            self.assertLess(scope, body.index(first_write), sig)
+        # No other writer of the live line: shell.cpp (feeders and the
+        # holds), shell_complete.cpp (under ShellTabComplete) and
+        # shell_state.cpp (the locked swap ReplaceLine / history recall use).
+        writers = set()
+        # (g_input / g_len are declared in shell_internal.h.)
+        for path in sorted((ROOT / "kernel").rglob("*.cpp")):
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if '"shell/shell_internal.h"' not in text:
+                continue
+            if re.search(r"\bg_input\[[^\]]*\]\s*=[^=]|\bg_len\s*=[^=]|\+\+g_len|g_len\+\+|--g_len", text):
+                writers.add(path.relative_to(ROOT).as_posix())
+        self.assertEqual(
+            writers,
+            {"kernel/shell/shell.cpp", "kernel/shell/shell_complete.cpp", "kernel/shell/shell_state.cpp"},
+        )
+        submit = src[src.index("\nvoid ShellSubmit()") :]
+        submit = submit[: submit.index("\n}\n")]
+        hold_end = submit.index("ShellHoldPoint::SubmitReMarkChecked")
+        take = submit.index("__atomic_exchange_n(&g_line_from_remote, false, __ATOMIC_SEQ_CST)")
+        self.assertLess(submit.index("__atomic_load_n(&g_remote_edits, __ATOMIC_SEQ_CST)"), take)
+        self.assertLess(take, hold_end)
+        refuse = submit.index("if (serial_origin && remote_origin)")
+        push = submit.index("HistoryPush(")
+        bind = submit.index("AuthTaskChannelBind(task_id, AuthChannel::Remote)")
+        self.assertIn("if (line_from_remote && own_line == AuthChannel::Local)", submit)
+        self.assertLess(push, bind)
+        dispatch = submit.index("Dispatch(line);")
+        self.assertLess(refuse, push)
+        self.assertIn("if (!remote_origin && !ShellLineHasSecret(", submit)
+        self.assertLess(bind, dispatch)
+
+    def test_overlay_actions_run_on_their_line(self) -> None:
+        for name in ("ExecuteQuickLaunchAction", "ExecuteAeroStartAction"):
+            calls = re.findall(rf"\b{name}\(([^)]*)\);", SRC)
+            self.assertEqual(calls, ["act"], f"{name} is called outside its OnItsLine helper")
+            helper = SRC[SRC.index(f"\nvoid {name}OnItsLine(") :]
+            helper = helper[: helper.index("\n}\n")]
+            self.assertIn("DesktopInputLine remote_line(needs_remote_line &&", helper)
+            self.assertLess(helper.index("if (!remote_line.ok())"), helper.index(f"{name}(act);"))
+            self.assertEqual(len(re.findall(rf"\b{name}OnItsLine\(\w+, \w+_remote\);", SRC)), 2, name)
+        video = ROOT / "kernel" / "drivers" / "video"
+        for rel, var, sigs in (
+            ("quick_launcher.cpp", "g_launcher_line",
+             ("QuickLauncherFeedKey(", "QuickLauncherFeedChar(", "QuickLauncherFeedMouse(")),
+            ("aero_start_menu.cpp", "g_menu_line",
+             ("AeroStartMenuFeedKey(", "AeroStartMenuFeedChar(", "AeroStartMenuHandleMouse(")),
+        ):
+            src = (video / rel).read_text(encoding="utf-8")
+            self.assertEqual(src.count(f"{var}.Open(input::CurrentDesktopInputSource());"), 1, rel)
+            for sig in sigs:
+                body = src[src.index("\nbool " + sig) :]
+                body = body[: body.index("\n}\n")]
+                self.assertIn(f"{var}.Feed(input::CurrentDesktopInputSource());", body, sig)
 
 
 if __name__ == "__main__":

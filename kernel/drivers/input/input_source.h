@@ -37,6 +37,30 @@ enum class InputSource : u8
 /// host test that links such code supplies its own. Task context.
 InputSource CurrentDesktopInputSource();
 
+/// Which line an input overlay (Quick Launcher, Aero start menu) has to run
+/// its action on. Typed text and the selection are shared state: a query a
+/// Remote client typed must not run with the console's authority because a
+/// Local Enter or click activates it. The overlay records every source that
+/// opened or fed it since it last opened; once any of them was not Local the
+/// action runs on the Remote line (the reader binds it, and drops the action
+/// if the bind fails). Reset only by the next Open, so the action taken after
+/// the overlay closed still reads it. Plain data: the owner guards it (both
+/// overlays are compositor-lock state).
+struct OverlayLineTaint
+{
+    bool remote = false;
+
+    constexpr void Open(InputSource source) { remote = source != InputSource::Local; }
+    constexpr void Feed(InputSource source)
+    {
+        if (source != InputSource::Local)
+        {
+            remote = true;
+        }
+    }
+    [[nodiscard]] constexpr bool NeedsRemoteLine() const { return remote; }
+};
+
 /// The secure attention chord (Ctrl+Alt+K: ends ANY session and re-opens the
 /// gate) is honoured only when it was typed at the machine. A drsh desktop
 /// client supplies its own modifier bits, so a Remote chord is refused (fail

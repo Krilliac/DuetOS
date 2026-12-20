@@ -1093,6 +1093,24 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
     }
 }
 
+// An overlay action (Quick Launcher, Aero start menu) runs on the Remote
+// line when Remote input opened or fed the overlay, even if a Local Enter or
+// click activates it: the query and the selection are shared state, so a
+// command a drsh desktop client typed must not run as the console. The
+// action is dropped when the Remote bind fails (fail closed). Task context,
+// outside the compositor lock (DesktopInputLine).
+void ExecuteQuickLaunchActionOnItsLine(const duetos::drivers::video::QuickLaunchAction& act, bool needs_remote_line)
+{
+    duetos::core::DesktopInputLine remote_line(needs_remote_line && duetos::core::DesktopInputChannel() ==
+                                                                        duetos::core::AuthChannel::Local);
+    if (!remote_line.ok())
+    {
+        duetos::arch::SerialWrite("[ui] quick-launch action dropped: remote line bind failed\n");
+        return;
+    }
+    ExecuteQuickLaunchAction(act);
+}
+
 void ExecuteControlCenterAction(const duetos::drivers::video::ControlCenterAction& act)
 {
     using namespace duetos::drivers::video;
@@ -1320,6 +1338,19 @@ void ExecuteAeroStartAction(const duetos::drivers::video::AeroStartAction& act)
     default:
         break;
     }
+}
+
+// Same rule as ExecuteQuickLaunchActionOnItsLine, for the Aero start menu.
+void ExecuteAeroStartActionOnItsLine(const duetos::drivers::video::AeroStartAction& act, bool needs_remote_line)
+{
+    duetos::core::DesktopInputLine remote_line(needs_remote_line && duetos::core::DesktopInputChannel() ==
+                                                                        duetos::core::AuthChannel::Local);
+    if (!remote_line.ok())
+    {
+        duetos::arch::SerialWrite("[ui] start-menu action dropped: remote line bind failed\n");
+        return;
+    }
+    ExecuteAeroStartAction(act);
 }
 
 void ExecuteTopStripAction(const duetos::drivers::video::TopStripAction& act)
@@ -1990,6 +2021,7 @@ void KbdReaderTask(void*)
                     }
                     const duetos::drivers::video::QuickLaunchAction pending_action =
                         duetos::drivers::video::QuickLauncherTakePendingAction();
+                    const bool pending_remote = duetos::drivers::video::QuickLauncherNeedsRemoteLine();
                     if (consumed || pending_action.IsValid() || !duetos::drivers::video::QuickLauncherIsOpen())
                     {
                         duetos::drivers::video::CursorHide();
@@ -1999,7 +2031,7 @@ void KbdReaderTask(void*)
                     duetos::drivers::video::CompositorUnlock();
                     if (pending_action.IsValid())
                     {
-                        ExecuteQuickLaunchAction(pending_action);
+                        ExecuteQuickLaunchActionOnItsLine(pending_action, pending_remote);
                     }
                     continue;
                 }
@@ -2022,6 +2054,7 @@ void KbdReaderTask(void*)
                     consumed = duetos::drivers::video::AeroStartMenuFeedChar(static_cast<char>(ev.code));
                 }
                 const auto pending = duetos::drivers::video::AeroStartMenuTakePendingAction();
+                const bool pending_remote = duetos::drivers::video::AeroStartMenuNeedsRemoteLine();
                 if (consumed || pending.IsValid() || !duetos::drivers::video::AeroStartMenuIsOpen())
                 {
                     duetos::drivers::video::CursorHide();
@@ -2031,7 +2064,7 @@ void KbdReaderTask(void*)
                 duetos::drivers::video::CompositorUnlock();
                 if (pending.IsValid())
                 {
-                    ExecuteAeroStartAction(pending);
+                    ExecuteAeroStartActionOnItsLine(pending, pending_remote);
                 }
                 continue;
             }
@@ -4720,6 +4753,8 @@ void MouseReaderTask(void*)
         duetos::drivers::video::QuickLaunchAction quick_mouse_action{};
         duetos::drivers::video::ControlCenterAction cc_mouse_action{};
         duetos::drivers::video::AeroStartAction aero_start_mouse_action{};
+        bool quick_mouse_remote = false;
+        bool aero_start_mouse_remote = false;
         duetos::drivers::video::TopStripAction top_strip_mouse_action{};
         bool cc_open_pill_requested = false;
         duetos::u32 cc_open_pill_x = 0u;
@@ -4807,6 +4842,7 @@ void MouseReaderTask(void*)
             if (duetos::drivers::video::AeroStartMenuHandleMouse(cx, cy, true))
             {
                 aero_start_mouse_action = duetos::drivers::video::AeroStartMenuTakePendingAction();
+                aero_start_mouse_remote = duetos::drivers::video::AeroStartMenuNeedsRemoteLine();
                 need_compose = true;
                 menu_handled = true;
             }
@@ -4863,6 +4899,7 @@ void MouseReaderTask(void*)
         {
             (void)duetos::drivers::video::QuickLauncherFeedMouse(cx, cy, true);
             quick_mouse_action = duetos::drivers::video::QuickLauncherTakePendingAction();
+            quick_mouse_remote = duetos::drivers::video::QuickLauncherNeedsRemoteLine();
             need_compose = true;
             menu_handled = true;
         }
@@ -6018,7 +6055,7 @@ void MouseReaderTask(void*)
         }
         if (quick_mouse_action.IsValid())
         {
-            ExecuteQuickLaunchAction(quick_mouse_action);
+            ExecuteQuickLaunchActionOnItsLine(quick_mouse_action, quick_mouse_remote);
         }
         if (cc_open_pill_requested)
         {
@@ -6038,7 +6075,7 @@ void MouseReaderTask(void*)
         }
         if (aero_start_mouse_action.IsValid())
         {
-            ExecuteAeroStartAction(aero_start_mouse_action);
+            ExecuteAeroStartActionOnItsLine(aero_start_mouse_action, aero_start_mouse_remote);
         }
         if (top_strip_mouse_action.IsValid())
         {

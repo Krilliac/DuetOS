@@ -7137,6 +7137,10 @@ host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellFeedChar" w3s_e2_fe
 host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellSerialEditBegin" w3s_e2_serial_edit_begin)
 host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellSerialEditEnd" w3s_e2_serial_edit_end)
 host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellInterruptLine" w3s_e2_interrupt_line)
+# L07 fix cycle 5 (smallest addition to this test): the Remote line mark next to the serial mark.
+host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellBackspace" w3s_e2_backspace)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "bool ShellRemoteEditBegin" w3s_e2_remote_edit_begin)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellRemoteEditEnd" w3s_e2_remote_edit_end)
 # w3s-e3: desktop authority + per-user teardown (E-S6 Settings power, E-S13 RTC/NTP, E-S8 Files FAT, E-S7 Notes per-user file + session-bound desktop state (gate + shell su), E-S18 per-task SPKI record).
 add_host_test(w3s_e3_desktop_authz)
 target_include_directories(test_w3s_e3_desktop_authz PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
@@ -8126,3 +8130,23 @@ add_test(NAME l07_desktop_input_wiring_contract COMMAND ${Python3_EXECUTABLE} "$
 # L07 fix cycle 4: pointer button state per input line (kernel/drivers/input/pointer_line_guard.h). A Remote (drsh)
 # press is never completed by a Local packet; also pins the coalescer's never-fold-across-lines rule.
 add_host_test(pointer_line_guard)
+
+# L07 fix cycle 5: an overlay action (Quick Launcher, Aero start menu) runs on the Remote line when Remote input opened
+# or fed the overlay, even when a Local Enter activates it. Lifts the real wrappers and the reader's line-binding step.
+add_host_test(l07_overlay_line)
+target_compile_definitions(test_l07_overlay_line PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(l07_overlay_line drivers/video/quick_launcher.cpp "void SyncLauncherOpenAtomic" l07_ql_sync_open_atomic)
+host_kernel_function(l07_overlay_line drivers/video/quick_launcher.cpp "void QuickLauncherOpen" l07_ql_open)
+host_kernel_function(l07_overlay_line drivers/video/quick_launcher.cpp "void QuickLauncherOpenPalette" l07_ql_open_palette)
+host_kernel_function(l07_overlay_line drivers/video/quick_launcher.cpp "bool QuickLauncherFeedKey" l07_ql_feed_key)
+host_kernel_function(l07_overlay_line drivers/video/quick_launcher.cpp "bool QuickLauncherFeedChar" l07_ql_feed_char)
+host_kernel_function(l07_overlay_line drivers/video/quick_launcher.cpp "QuickLaunchAction QuickLauncherTakePendingAction" l07_ql_take_pending)
+host_kernel_function(l07_overlay_line drivers/video/quick_launcher.cpp "bool QuickLauncherNeedsRemoteLine" l07_ql_needs_remote_line)
+host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "void AeroStartMenuOpen" l07_as_open)
+host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "bool AeroStartMenuIsOpen" l07_as_is_open)
+host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "bool AeroStartMenuFeedKey" l07_as_feed_key)
+host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "bool AeroStartMenuFeedChar" l07_as_feed_char)
+host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "AeroStartAction AeroStartMenuTakePendingAction" l07_as_take_pending)
+host_kernel_function(l07_overlay_line drivers/video/aero_start_menu.cpp "bool AeroStartMenuNeedsRemoteLine" l07_as_needs_remote_line)
+host_kernel_function(l07_overlay_line core/boot_tasks.cpp "void ExecuteQuickLaunchActionOnItsLine" l07_exec_quick_on_its_line)
+host_kernel_function(l07_overlay_line core/boot_tasks.cpp "void ExecuteAeroStartActionOnItsLine" l07_exec_start_on_its_line)
