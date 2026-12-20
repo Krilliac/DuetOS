@@ -9246,3 +9246,17 @@ host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u16 Transl
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "u16 TranslateFKey" lg_fair_translate_fkey)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" lg_fair_read_event)
 host_kernel_function(lg_ps2_inject_fairness drivers/input/ps2kbd.cpp "void KeyboardInjectEvent" lg_fair_inject_event)
+
+# rdbs: the runtime checker's boot-sector baseline/scan skip RAM-backed block
+# devices (the exFAT self-test disk "ramexfat" keeps its FAT at LBA 1); a real
+# whole disk is still baselined, guarded and reported. CaptureMissingDiskBaselines
+# and CheckBootSectors are compiled verbatim from diag/runtime_checker.cpp
+# against the real block.cpp.
+add_host_test(runtime_checker_ram_bootsector)
+target_compile_definitions(test_runtime_checker_ram_bootsector PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1)
+target_sources(test_runtime_checker_ram_bootsector PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/block.cpp"
+    host_stub_dma_device.cpp
+)
+host_kernel_function(runtime_checker_ram_bootsector diag/runtime_checker.cpp "void CaptureMissingDiskBaselines" rdbs_capture_missing_disk_baselines)
+host_kernel_function(runtime_checker_ram_bootsector diag/runtime_checker.cpp "bool CheckBootSectors" rdbs_check_boot_sectors)
