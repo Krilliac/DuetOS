@@ -26,14 +26,14 @@ u32 g_wg_iface = 0;
 u32 g_wg_gen = 0; // wireguard::InterfaceGeneration at Start; a mismatch means the interface was destroyed
 u16 g_port = 0;
 bool g_transition = false; // a Start or a release is in flight; serialises them (guarded by g_lock)
-bool g_bound = false; // true only while this module owns the NetUdpBindRx entry for g_port
+bool g_bound = false;      // true only while this module owns the NetUdpBindRx entry for g_port
 bool g_under_load = false;
 u64 g_seen_dropped = 0;
 Stats g_stats = {};
 InnerRxFn g_inner_fn = nullptr;
 
 constexpr u64 kServiceIntervalTicks = 100; // 1 s at 100 Hz
-constexpr u32 kAnyIface = 0xFFFFFFFFu; // ReleaseBinding: do not filter by interface
+constexpr u32 kAnyIface = 0xFFFFFFFFu;     // ReleaseBinding: do not filter by interface
 constexpr u32 kMaxBurst = 8;               // datagrams handled before the worker yields
 
 void RxHandler(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, const void* payload, u64 len)

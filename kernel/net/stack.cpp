@@ -401,8 +401,7 @@ firewall::Action Ipv4EgressFirewallVerdict(const u8* ip, u64 ip_len)
     u16 src_port = 0;
     u16 dst_port = 0;
     u8 tcp_flags = 0;
-    if ((proto == firewall::Proto::Tcp || proto == firewall::Proto::Udp) && ihl >= 5 &&
-        ip_len >= u64(ihl) * 4 + 4)
+    if ((proto == firewall::Proto::Tcp || proto == firewall::Proto::Udp) && ihl >= 5 && ip_len >= u64(ihl) * 4 + 4)
     {
         const u8* l4 = ip + u64(ihl) * 4;
         src_port = (u16(l4[0]) << 8) | u16(l4[1]);
@@ -426,12 +425,12 @@ firewall::Action Ipv4EgressFirewallVerdict(const u8* ip, u64 ip_len)
         dst_port = 0;
         tcp_flags = 0;
     }
-    return is_fragment ? firewall::FwEvaluateEgressIpv4Fragment(ip[9], src_ip, dst_ip,
-                                                                static_cast<u16>((u16(ip[4]) << 8) | u16(ip[5])),
-                                                                first_fragment, proto, src_port, dst_port, tcp_flags,
-                                                                nullptr)
-                       : firewall::FwEvaluate(firewall::Direction::Egress, proto, src_ip, dst_ip, src_port, dst_port,
-                                              tcp_flags, nullptr);
+    return is_fragment
+               ? firewall::FwEvaluateEgressIpv4Fragment(ip[9], src_ip, dst_ip,
+                                                        static_cast<u16>((u16(ip[4]) << 8) | u16(ip[5])),
+                                                        first_fragment, proto, src_port, dst_port, tcp_flags, nullptr)
+               : firewall::FwEvaluate(firewall::Direction::Egress, proto, src_ip, dst_ip, src_port, dst_port, tcp_flags,
+                                      nullptr);
 }
 
 // Egress helper: parse the ethernet+IPv4 header out of a frame
@@ -2309,8 +2308,9 @@ bool NetUdpBindRx(u16 local_port, UdpRxFn handler)
     return true;
 }
 
-static bool NetUdpSendFrame(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, u16 dst_port, Ipv4Address src_ip,
-                            u16 src_port, const void* payload, u64 payload_len, bool offer_to_egress_hook)
+static bool NetUdpSendFrame(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, u16 dst_port,
+                            Ipv4Address src_ip, u16 src_port, const void* payload, u64 payload_len,
+                            bool offer_to_egress_hook)
 {
     const InterfaceOperationGuard interface_guard(iface_index);
     if (!interface_guard)

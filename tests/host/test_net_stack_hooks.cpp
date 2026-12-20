@@ -29,8 +29,8 @@ using namespace duetos::net;
 
 constexpr Ipv4Address kOurIp{{10, 0, 0, 1}};
 constexpr Ipv4Address kGatewayIp{{10, 0, 0, 254}};
-constexpr Ipv4Address kPlainIp{{10, 0, 0, 9}};  // not tunnel-owned
-constexpr Ipv4Address kOwnedIp{{10, 9, 0, 5}};  // tunnel-owned
+constexpr Ipv4Address kPlainIp{{10, 0, 0, 9}}; // not tunnel-owned
+constexpr Ipv4Address kOwnedIp{{10, 9, 0, 5}}; // tunnel-owned
 
 struct Wire
 {
