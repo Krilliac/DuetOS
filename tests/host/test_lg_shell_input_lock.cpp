@@ -129,6 +129,18 @@ using duetos::drivers::video::ConsoleWriteln;
 
 constinit bool g_redraw_suppressed = false;
 constinit bool g_line_from_serial = false;
+// L07 Remote mark (ShellInterruptLine clears it; the feeders open a
+// ShellRemoteEditScope). The feeder threads here stand for the local keyboard
+// and COM1, which are not Remote lines, so Begin opens nothing, as the kernel's
+// would for them. Counted so the test can see every feeder edit asked.
+constinit bool g_line_from_remote = false;
+std::atomic<u32> g_remote_scope_asks{0};
+bool ShellRemoteEditBegin()
+{
+    g_remote_scope_asks.fetch_add(1u);
+    return false;
+}
+void ShellRemoteEditEnd() {}
 
 #include "lg_sil_feed_char.inc"
 #include "lg_sil_backspace.inc"
@@ -335,5 +347,7 @@ int main()
     TestFeedAgainstFeedKeepsBothCharacters();
     TestFeedIsBounded();
     TestConcurrentEditorsKeepTheLineConsistent();
+    // Every feeder edit asked for the L07 Remote mark (ShellRemoteEditScope).
+    EXPECT_TRUE(duetos::core::g_remote_scope_asks.load() > 0u);
     return ::duetos_host_test::finish_main("lg_shell_input_lock");
 }

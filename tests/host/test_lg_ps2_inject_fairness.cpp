@@ -20,6 +20,7 @@
 #include "drivers/input/ps2_modifiers.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/secure_attention_key.h"
+#include "sync/spinlock.h"
 
 #include <initializer_list>
 
@@ -28,6 +29,16 @@ namespace duetos::arch
 void Cli() {}
 void Sti() {}
 } // namespace duetos::arch
+
+// The inject ring's producer/reader lock (one thread here: a no-op).
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    return IrqFlags{0};
+}
+void SpinLockRelease(SpinLock&, IrqFlags) {}
+} // namespace duetos::sync
 
 namespace duetos::core
 {
