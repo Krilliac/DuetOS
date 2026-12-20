@@ -6,6 +6,7 @@
 #include "web/js/interp.h"
 #include "web/js/lexer.h"
 #include "web/js/object.h"
+#include "web/js/promise.h"
 
 /*
  * DuetOS — kernel/web/js: public eval entry point.
@@ -68,12 +69,27 @@ Result<void> JsEval(const char* src, u32 len, JsValue* out, char* console_out, u
 
     Result<JsValue> r = EvalStmt(I, pr.program, I.global);
 
+    // HTML-style microtask checkpoint: the script finished, run its jobs.
+    bool drainFailed = false;
+    ErrorCode drainCode = ErrorCode::Unsupported;
+    if (r)
+    {
+        Result<u32> drained = DrainMicrotasks(I);
+        if (!drained)
+        {
+            drainFailed = true;
+            drainCode = drained.error();
+        }
+    }
+
     // Always NUL-terminate the captured console buffer.
     if (console_out && console_cap)
         console_out[console.len < console_cap ? console.len : console_cap - 1] = '\0';
 
     if (!r)
         return Err{r.error()};
+    if (drainFailed)
+        return Err{drainCode};
 
     if (out)
         *out = r.value();

@@ -47,7 +47,7 @@ RGBA canvas, then blits to the window.
 | HTML | `html.cpp`, `entities.cpp`, `dom.{h,cpp}` | Tokeniser + tree builder, void elements, comments, named/numeric entities, `<p>`/`<li>` recovery, raw-text elements (`script`/`style`/`title`/`textarea`) that close only on `</tag` followed by whitespace, `/` or `>` (so `</scripture>` inside a script stays text). Fragment parse (`ParseHtmlFragment`) backs `innerHTML`. |
 | CSS | `css*.cpp` (`parse`, `apply`, `values`, `ua`) | Selector parse, specificity cascade (incl. **`!important` cascade tier**), inheritance, the UA sheet, `display:none`, the common box/text/colour properties (incl. **1/2/3/4-value `margin`/`padding` shorthands**, **`#rgba`/`#rrggbbaa` hex colours**, **`em`/`rem` length units**, **Flexbox properties** — `display:flex`/`inline-flex`, `flex-direction`, `flex-wrap`, `flex-flow`, `justify-content`, `align-items`, `align-self`, `flex-grow`/`flex-shrink`/`flex-basis`, `flex` shorthand, `gap`/`row-gap`/`column-gap` — and **`min-width`/`max-width`/`min-height`/`max-height`**). **Multi-class compound selectors** (`li.item.active`), **structural pseudo-classes** — `:first-child`/`:last-child`/`:nth-child(an+b\|even\|odd)`/`:empty`, the **of-type family** (`:first-of-type`/`:last-of-type`/`:nth-of-type`/`:only-of-type`), the **from-end variants** (`:nth-last-child`/`:nth-last-of-type`), and `:only-child` — **attribute selectors** (`[attr]`, `[attr=]`, `~=`/`^=`/`$=`/`*=`), the **`>`/`+`/`~` combinators**, and **`:not(...)` + `:has(...)` with simple, compound, or complex selector arguments**. |
 | DOM bindings | `js_dom.cpp` | `document`/element host objects: `getElementById`, `getElementsByTagName`/`ClassName`, **`querySelector`/`querySelectorAll`/`matches`/`closest` backed by the full CSS selector engine** (combinators, multi-class, attribute, structural/relational pseudos, and comma selector lists), `classList` (`add`/`remove`/`contains`/`toggle`/`replace`/`item`/`length`), a **live event model** (`addEventListener`/`removeEventListener`/`dispatchEvent`/`click()` with capture + target + bubble phases, `capture`/`once`/`passive` options with **`passive: true` `preventDefault()` suppression**, `stopPropagation`/`preventDefault`, `currentTarget`/`bubbles`/`key`/`keyCode`, and `JsDomContextDispatchEvent`/`Key`), tree navigation & mutation (`children`, `firstElementChild`, `lastElementChild`, `nextElementSibling`, `previousElementSibling`, `parentElement`, `lastChild`, `previousSibling`, `insertBefore`, `replaceChild`, `remove`, `cloneNode`, `contains`), in-place `textContent`/`setAttribute` buffer reuse, and `innerHTML` get **and set**. |
-| JavaScript | `js/*` | Lexer (incl. `\xHH` and `\uXXXX` UTF-8 escapes) → Pratt parser → tree-walking interp. Closures, `for`/`while`, recursion, objects/arrays, **`++`/`--` (prefix + postfix)**, **`try`/`catch`/`finally`/`throw`**, **prototype chain** (`Object.prototype`), **template literals**, object-to-primitive coercion, `JSON.parse`/`stringify`, **a bounded RegExp engine** (`regexp*.cpp` — bytecode + explicit backtrack stack, step-budget-bounded), `new` (native ctors). Built-ins: `Array` (`isArray`, `map`/`filter`/`forEach`/`find`/`findIndex`/`some`/`every`/`reduce`/`slice`/`concat`/`reverse`/`shift`/`unshift`/`includes`/`indexOf`/`join`/…), `String` (incl. function-replacer `replace`/`replaceAll`, regex capture-splicing `split`, UTF-8 NBSP `trim`/`trimStart`/`trimEnd`, `startsWith`/`endsWith`/`includes`/`repeat`/`padStart`/`padEnd`/`substring`/`lastIndexOf`/`fromCharCode`), `Number` (`toFixed`, `toString(radix)` with fractional digits), `Math`, **`Date`** (`new Date(ms\|isoStr\|y,m,...)`, `Date.now`, `Date.parse`, `Date.UTC`, UTC getters + setters, `toISOString`), `Object.keys`/`values`/`entries`/`assign`/`hasOwnProperty` (strict insertion order across multi-chunk objects), `parseInt(radix)`/`parseFloat`/`isNaN`/`isFinite`. |
+| JavaScript | `js/*` | Lexer (incl. `\xHH` and `\uXXXX` UTF-8 escapes) → Pratt parser → tree-walking interp. Closures, `for`/`while`, recursion, objects/arrays, **`++`/`--` (prefix + postfix)**, **`try`/`catch`/`finally`/`throw`**, **prototype chain** (`Object.prototype`), **template literals**, object-to-primitive coercion, `JSON.parse`/`stringify`, **a bounded RegExp engine** (`regexp*.cpp` — bytecode + explicit backtrack stack, step-budget-bounded), `new` (native ctors), **`Promise`** (`then`/`catch`/`finally`, `resolve`/`reject`/`all`/`race`, `queueMicrotask`; microtask checkpoints after every timer callback, script and event dispatch; a tab-context reset drops still-queued jobs, see `JsDomContextPendingMicrotasks`; no async/await or `fetch` yet). Built-ins: `Array` (`isArray`, `map`/`filter`/`forEach`/`find`/`findIndex`/`some`/`every`/`reduce`/`slice`/`concat`/`reverse`/`shift`/`unshift`/`includes`/`indexOf`/`join`/…), `String` (incl. function-replacer `replace`/`replaceAll`, regex capture-splicing `split`, UTF-8 NBSP `trim`/`trimStart`/`trimEnd`, `startsWith`/`endsWith`/`includes`/`repeat`/`padStart`/`padEnd`/`substring`/`lastIndexOf`/`fromCharCode`), `Number` (`toFixed`, `toString(radix)` with fractional digits), `Math`, **`Date`** (`new Date(ms\|isoStr\|y,m,...)`, `Date.now`, `Date.parse`, `Date.UTC`, UTC getters + setters, `toISOString`), `Object.keys`/`values`/`entries`/`assign`/`hasOwnProperty` (strict insertion order across multi-chunk objects), `parseInt(radix)`/`parseFloat`/`isNaN`/`isFinite`. |
 | Layout | `layout*.cpp` (`layout`, `layout_inline`, `layout_flex`), `display_list.h` | Block formatting (vertical stacking, margin/border/padding box, width/height + min/max clamping), inline formatting (line boxes, word wrap, text-align), **CSS Flexbox** (`display:flex`/`inline-flex`, all 4 directions, `nowrap`/`wrap`/`wrap-reverse`, all 6 `justify-content` modes, `align-items`/`align-self`, integer fixed-point `flex-grow`/`flex-shrink`/`flex-basis` with CSS §9.7 min/max freeze loop, `gap`/`row-gap`/`column-gap`, nested flex containers, anonymous text flex items), `<img>` boxes, **anonymous-block wrapping**, the **block-in-inline split**, and **vertical margin collapsing** (adjacent-sibling + parent-child + empty-block). |
 | Paint | `paint.cpp` | Fills, glyph runs, borders, image blits, clip rects, scroll offset → framebuffer. |
 | Images | `png.cpp`, `jpeg.cpp` | PNG: greyscale/palette/truecolour ±alpha, bit depths **1/2/4/8/16**, **Adam7 interlacing**, tRNS (full 16-bit compare at depth 16), **APNG**. JPEG: baseline + progressive, 4:2:0 / 4:2:2 / greyscale. Both reject corrupt/truncated input. |
@@ -192,7 +192,12 @@ live `DrawFn` / mouse routing in
   layout, dual-accent favicon chips, and new-tab/close hit-testing. One
   live page at a time (real per-tab render contexts are Phase 3).
 - **`Omnibox`** (`omnibox.*`) — the unified URL/search field + the toolbar
-  control geometry (nav / pill / Ask / Library / menu).
+  control geometry (nav / pill / Ask / Library / menu). A typed URL without a
+  scheme is fetched over HTTPS (port 443) via `OmniboxNormalizeUrl`
+  (`omnibox_classify.h`); `localhost`, IPv4 literals and an explicit `:80` use
+  HTTP; type `http://` for a cleartext site. A TLS failure is reported, never
+  silently retried over HTTP. Old bookmarks holding a bare host still replay
+  through `ParseUrl`'s http default.
 - **`StartPage`** (`start_page.*`) — the new-tab command-center (wordmark,
   Ask/URL prompt, dual-accent shortcut tiles).
 - **`tokens.h`** — the "DuetOS touch" motif set (corner radii, soft-shadow
@@ -325,14 +330,37 @@ live path.
   through JS ToString at full length; they used to be cut to 64..256-byte
   stack buffers, so a long id or selector matched a different set and a long
   attribute name, token or event type aliased another. The listener table
-  (128 slots per page) compacts removed and fired-`once` tombstones, keeping
+  (grows in the JS arena from 32 to 512 live entries per page) compacts removed and fired-`once` tombstones, keeping
   registration order, when the outermost dispatch starts and ends and when a
   top-level registration finds it full. It never compacts while a dispatch is
   walking the slots (`DomCtx::dispatchDepth`), so a listener added during a
-  dispatch never fires in that same dispatch. GAP: more than 128 *live*
-  listeners per page, or live listeners plus the tombstones made within one
-  dispatch filling the table, drops the registration. Regression test:
-  `tests/host/test_web_js_host_kind.cpp`.
+  dispatch never fires in that same dispatch. GAP: more than 512 *live*
+  listeners per page (or 64 pending timers), or live listeners plus the
+  tombstones made within one dispatch reaching the cap, drops the
+  registration; the first drop per context is reported once in the page console
+  (`[web] addEventListener dropped: listener table full`). Regression tests:
+  `tests/host/test_web_js_host_kind.cpp`, `tests/host/test_web_js_dom_caps.cpp`.
+- **CSSOM-lite:** `element.style` (inline `style` attribute, camelCase to
+  kebab-case, `cssText`, `setProperty` / `getPropertyValue` / `removeProperty`)
+  and `element.dataset` (`data-*`) are live facades; writes go through
+  `SetAttribute` so the browser re-lays out. `getBoundingClientRect`,
+  `offsetWidth/Height`, `clientWidth/Height` and `getComputedStyle` (display,
+  position, color, background-color, font-size, width, height) read the layout
+  the browser published with `JsDomContextSetLayout`, which it withdraws before
+  rewinding its layout arena. GAP: values are the last layout (no forced
+  reflow); other computed properties read `''`; shorthand / `!important` are
+  not interpreted; `delete el.dataset.x` is unsupported. Code:
+  `kernel/web/js_dom_cssom.cpp` (shared `DomCtx` / helpers in
+  `kernel/web/js_dom_internal.h`). Tests:
+  `tests/host/test_web_js_cssom.cpp`, `tests/host/test_web_js_geometry.cpp`.
+- **Layout depth guard:** a subtree nested past `kWebMaxWalkDepth` (reachable
+  only via JS `appendChild`) is rendered as plain stacked text by an iterative
+  walk (`LayoutFlattenedText`) and counted in `DisplayList::flattenedSubtrees`.
+  Every guard that would skip emitting a subtree flattens it (block, block-in-
+  inline, float, `LayoutBoxFixed`, flex, grid and table cores and containers);
+  only the measure-only flex guards bail silently. The wrap width floors at the
+  viewport. The browser notes it on the status line. GAP: no boxes or inline formatting
+  below the guard. Test: `tests/host/test_web_layout_deep.cpp`.
 - **DOM:** `ParseHtmlFragment` seeds the element-specific *initial*
   insertion context (`table`/`tbody`/`thead`/`tfoot`/`tr`/`colgroup`/
   `select`), so `el.innerHTML = '<td>…'` on a `<tr>` parses correctly. It
@@ -427,11 +455,19 @@ objects stay valid, including results whose call took a mid-call pin), built
 with `DUETOS_JS_ARENA_POISON_RELEASE` so released bytes read as `0xDD`. Define the same macro to re-run any other JS host test with
 poisoning.
 
-GAP: only closure calls on the iterative `Call` frame path are scoped;
-`super(...)` frames and re-entrant `CallFunction` calls (builtin callbacks such
-as `map` / `forEach`) are not. Per-iteration `for` / `for-of` loop
-environments, template buffers and string temporaries in top-level code (or in
-a long-running loop inside one call) still accumulate until the eval ends; a
+Closure calls, re-entrant `CallFunction` calls (builtin callbacks such as
+`map` / `forEach`, listener and timer dispatch) and every loop-body iteration
+(`for`, `while`, `for-of`, `for-in`; do-while and `switch` are lowered to
+`for`) run in their own scope; a loop frame popped mid-body (throw, break
+out, return) closes its scope kept, never released. Pinned by
+`tests/host/test_web_js_arena_loop_scope.cpp` (200,000 iterations stay under
+72 KiB of high-water mark, `Arena::Peak()`; the bound includes the ~66 KiB
+Promise builtins baseline). The write barrier already skips
+in-place non-pointer overwrites (`NoteStore` in `object.cpp`).
+
+GAP: `super(...)` frames and straight-line top-level temporaries still
+accumulate until the eval ends; a loop body that stores a pointer-valued
+temporary into an outer binding keeps that iteration's scope; a
 function that stores a pointer into any older object keeps its whole scope; a
 string returned in a loop is re-allocated once per call (the previous value is
 not reclaimed without a collector). A new direct writer of a JS container that

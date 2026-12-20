@@ -199,6 +199,11 @@ struct DisplayList
     u32 count = 0;
     u32 cap = 0;
 
+    /// Number of subtrees nested past the layout depth / native-stack guard that
+    /// were rendered as plain stacked text instead of boxes (see
+    /// LayoutFlattenedText in layout.cpp). 0 for every ordinary page.
+    u32 flattenedSubtrees = 0;
+
     /// Append `it` if room remains; returns false (and drops it) when the
     /// backing array is full.
     bool Push(const DisplayItem& it)

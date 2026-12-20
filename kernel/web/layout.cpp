@@ -428,6 +428,8 @@ void LayoutFloatedBox(LayoutCtx& ctx, const Node* node, const ComputedStyle& s, 
 {
     if (ctx.depth >= kWebMaxWalkDepth || WebStackExhausted())
     {
+        // Out of flow: render the text in place; the float is not registered.
+        FlattenAtGuard(ctx, node, cbX, cbWidth, curY);
         return;
     }
 
@@ -941,6 +943,156 @@ i32 LayoutBlockInInline(LayoutCtx& ctx, const Node* inlineEl, const ComputedStyl
 i32 LayoutBlockWithCb(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbY, i32 cbWidth, i32 cbHeight, i32 originY,
                       const char* linkHref, i32* carryMargin);
 
+// Iterative plain-text rendering of a subtree nested past the depth / native-stack
+// guard. Walks pre-order over firstChild / nextSibling / parent (O(1) native
+// stack), skips script / style / template / head subtrees and any element whose
+// style is known to be display:none, and emits each Text node as stacked
+// TextRun lines wrapped to `cbWidth` using the nearest styled ancestor's color
+// and font size. Every run's `node` is the text's parent element, so hit
+// testing and geometry still map the pixels back to a DOM element. Returns the
+// y below the last emitted line.
+i32 LayoutFlattenedText(LayoutCtx& ctx, const Node* root, i32 cbX, i32 cbWidth, i32 y)
+{
+    ++ctx.out->flattenedSubtrees;
+    const ComputedStyle* inherit = nullptr;
+    for (const Node* a = root; a != nullptr && inherit == nullptr; a = a->parent)
+    {
+        inherit = StyleOf(ctx, a);
+    }
+    Color color{0, 0, 0, 255};
+    i32 fontPx = ctx.metrics.baseFontPx > 0 ? ctx.metrics.baseFontPx : 16;
+    if (inherit != nullptr)
+    {
+        color = inherit->color;
+        if (inherit->fontSize > 0)
+        {
+            fontPx = inherit->fontSize;
+        }
+    }
+    i32 cellW = ctx.metrics.AdvanceFor(1, fontPx);
+    if (cellW < 1)
+    {
+        cellW = 1;
+    }
+    i32 lineH = ctx.metrics.baseFontPx > 0
+                    ? static_cast<i32>((static_cast<i64>(ctx.metrics.glyphH) * fontPx) / ctx.metrics.baseFontPx)
+                    : ctx.metrics.glyphH;
+    if (lineH < 1)
+    {
+        lineH = 1;
+    }
+    i32 perLine = cbWidth / cellW;
+    if (perLine < 1)
+    {
+        perLine = 1;
+    }
+
+    const Node* cur = root->firstChild;
+    u32 steps = 0;
+    while (cur != nullptr && steps++ < 2u * Arena::kMaxNodes)
+    {
+        bool descend = false;
+        if (cur->kind == NodeKind::Element)
+        {
+            const char* tag = cur->tag != nullptr ? cur->tag : "";
+            const bool skipTag = duetos::core::StrEqual(tag, "script") || duetos::core::StrEqual(tag, "style") ||
+                                 duetos::core::StrEqual(tag, "template") || duetos::core::StrEqual(tag, "head") ||
+                                 duetos::core::StrEqual(tag, "noscript");
+            const ComputedStyle* cs = StyleOf(ctx, cur);
+            const bool hidden = cs != nullptr && cs->display == Display::None;
+            descend = !skipTag && !hidden;
+        }
+        else if (cur->kind == NodeKind::Text && cur->text != nullptr && cur->parent != nullptr)
+        {
+            const char* t = cur->text;
+            u32 i = 0;
+            while (t[i] != '\0')
+            {
+                while (t[i] == ' ' || t[i] == '\t' || t[i] == '\n' || t[i] == '\r')
+                {
+                    ++i;
+                }
+                if (t[i] == '\0')
+                {
+                    break;
+                }
+                u32 end = i;
+                u32 lastSpace = 0;
+                while (t[end] != '\0' && t[end] != '\n' && t[end] != '\r' && end - i < static_cast<u32>(perLine))
+                {
+                    if (t[end] == ' ' || t[end] == '\t')
+                    {
+                        lastSpace = end;
+                    }
+                    ++end;
+                }
+                if (t[end] != '\0' && t[end] != '\n' && t[end] != '\r' && lastSpace > i)
+                {
+                    end = lastSpace; // break at the last space that fits
+                }
+                u32 trimmed = end;
+                while (trimmed > i && (t[trimmed - 1] == ' ' || t[trimmed - 1] == '\t'))
+                {
+                    --trimmed;
+                }
+                DisplayItem it{};
+                it.cmd = DisplayCmd::TextRun;
+                it.rect = Rect{cbX, y, ctx.metrics.AdvanceFor(trimmed - i, fontPx), lineH};
+                it.color = color;
+                it.text = t + i;
+                it.textLen = trimmed - i;
+                it.fontPx = fontPx;
+                it.node = cur->parent;
+                if (!PushItem(ctx, it))
+                {
+                    return y; // display list full
+                }
+                y = SatAdd(y, lineH);
+                i = end;
+            }
+        }
+        if (descend && cur->firstChild != nullptr)
+        {
+            cur = cur->firstChild;
+            continue;
+        }
+        while (cur != nullptr && cur != root && cur->nextSibling == nullptr)
+        {
+            cur = cur->parent;
+        }
+        if (cur == nullptr || cur == root)
+        {
+            break;
+        }
+        cur = cur->nextSibling;
+    }
+    return y;
+}
+
+i32 FlattenAtGuard(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 y)
+{
+    if (ctx.out == nullptr || node == nullptr)
+    {
+        return y;
+    }
+    // Past the guard the nested shrink-to-fit widths are degenerate (the flex /
+    // table measure guards bail at the same depth and report 0), so never wrap
+    // narrower than the viewport. GAP: a genuinely narrower box may overflow.
+    return LayoutFlattenedText(ctx, node, cbX, cbWidth < ctx.viewportW ? ctx.viewportW : cbWidth, y);
+}
+
+BoxEmitResult FlattenBoxAtGuard(LayoutCtx& ctx, const Node* node, i32 borderX, i32 borderY, i32 forcedContentW,
+                                i32 cbWidth)
+{
+    BoxEmitResult res{};
+    const i32 w = forcedContentW > cbWidth ? forcedContentW : cbWidth;
+    const i32 y = FlattenAtGuard(ctx, node, borderX, w, borderY);
+    res.contentW = w > 0 ? w : 0;
+    const i64 h = static_cast<i64>(y) - static_cast<i64>(borderY);
+    res.contentH = h > 0 ? (h > 0x7fffffff ? 0x7fffffff : static_cast<i32>(h)) : 0;
+    return res;
+}
+
 i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 originY, const char* linkHref,
                 i32* carryMargin)
 {
@@ -954,11 +1106,17 @@ i32 LayoutBlockWithCb(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbY, i32 cb
     // recursion, which descends once per DOM level with a large frame. Tree
     // depth is bounded only by Arena::kMaxNodes (4096) — reachable via JS
     // appendChild — so without this a page can walk into the kstack guard
-    // page. GAP: a subtree below the guard generates no boxes (it lays out
-    // as empty) rather than faulting the box.
+    // page. GAP: past the guard a subtree renders as plain stacked text (no
+    // boxes, no inline formatting); DisplayList::flattenedSubtrees counts it.
     if (ctx.depth >= kWebMaxWalkDepth || WebStackExhausted())
     {
-        return originY;
+        if (ctx.out == nullptr)
+        {
+            return originY;
+        }
+        const i32 y = FlattenAtGuard(ctx, node, cbX, cbWidth, SatAdd(originY, *carryMargin));
+        *carryMargin = 0;
+        return y;
     }
     const ComputedStyle* sp = StyleOf(ctx, node);
     if (sp == nullptr)
@@ -1439,9 +1597,13 @@ BoxEmitResult LayoutBoxFixed(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                              i32 forcedContentH, i32 cbWidth, i32 cbHeight, const char* linkHref)
 {
     BoxEmitResult res{};
-    if (node == nullptr || ctx.depth >= kWebMaxWalkDepth || WebStackExhausted())
+    if (node == nullptr)
     {
         return res;
+    }
+    if (ctx.depth >= kWebMaxWalkDepth || WebStackExhausted())
+    {
+        return FlattenBoxAtGuard(ctx, node, borderX, borderY, forcedContentW, cbWidth);
     }
     const ComputedStyle* sp = StyleOf(ctx, node);
     if (sp == nullptr || sp->display == Display::None)
@@ -1699,7 +1861,13 @@ i32 LayoutBlockInInline(LayoutCtx& ctx, const Node* inlineEl, const ComputedStyl
 {
     if (ctx.depth >= kWebMaxWalkDepth || WebStackExhausted())
     {
-        return originY;
+        if (ctx.out == nullptr || inlineEl == nullptr)
+        {
+            return originY;
+        }
+        const i32 y = FlattenAtGuard(ctx, inlineEl, cbX, cbWidth, SatAdd(originY, *carryMargin));
+        *carryMargin = 0;
+        return y;
     }
     const ComputedStyle* sp = StyleOf(ctx, inlineEl);
     const ComputedStyle& runStyle = (sp != nullptr) ? *sp : cbStyle;
@@ -2074,9 +2242,13 @@ BoxEmitResult LayoutGridCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                              i32 forcedContentH, i32 cbWidth, i32 cbHeight, const char* linkHref)
 {
     BoxEmitResult res{};
-    if (node == nullptr || ctx.depth >= kWebMaxWalkDepth || WebStackExhausted())
+    if (node == nullptr)
     {
         return res;
+    }
+    if (ctx.depth >= kWebMaxWalkDepth || WebStackExhausted())
+    {
+        return FlattenBoxAtGuard(ctx, node, borderX, borderY, forcedContentW, cbWidth);
     }
     const ComputedStyle* sp = StyleOf(ctx, node);
     if (sp == nullptr || sp->display == Display::None)
@@ -3205,9 +3377,13 @@ BoxEmitResult LayoutTableCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32
                               i32 forcedContentH, i32 cbWidth, i32 cbHeight, const char* linkHref)
 {
     BoxEmitResult res{};
-    if (node == nullptr || ctx.depth >= kWebMaxWalkDepth || WebStackExhausted())
+    if (node == nullptr)
     {
         return res;
+    }
+    if (ctx.depth >= kWebMaxWalkDepth || WebStackExhausted())
+    {
+        return FlattenBoxAtGuard(ctx, node, borderX, borderY, forcedContentW, cbWidth);
     }
     const ComputedStyle* sp = StyleOf(ctx, node);
     if (sp == nullptr || sp->display == Display::None)
@@ -3885,7 +4061,13 @@ i32 LayoutGridContainer(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, 
 {
     if (node == nullptr || ctx.depth >= kWebMaxWalkDepth || WebStackExhausted())
     {
-        return originY;
+        if (ctx.out == nullptr || node == nullptr)
+        {
+            return originY;
+        }
+        const i32 flatY = FlattenAtGuard(ctx, node, cbX, cbWidth, SatAdd(originY, *carryMargin));
+        *carryMargin = 0;
+        return flatY;
     }
     const ComputedStyle* sp = StyleOf(ctx, node);
     if (sp == nullptr || sp->display == Display::None)
@@ -3940,7 +4122,13 @@ i32 LayoutTableContainer(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth,
 {
     if (node == nullptr || ctx.depth >= kWebMaxWalkDepth || WebStackExhausted())
     {
-        return originY;
+        if (ctx.out == nullptr || node == nullptr)
+        {
+            return originY;
+        }
+        const i32 flatY = FlattenAtGuard(ctx, node, cbX, cbWidth, SatAdd(originY, *carryMargin));
+        *carryMargin = 0;
+        return flatY;
     }
     const ComputedStyle* sp = StyleOf(ctx, node);
     if (sp == nullptr || sp->display == Display::None)

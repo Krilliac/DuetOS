@@ -154,8 +154,11 @@ struct TextMetrics
 /// Lay `doc` out at `viewportW` x `viewportH` device px (0 height = the
 /// 600 px default) using `styles` + `metrics`, returning an
 /// arena-allocated DisplayList in paint order. Never null:
-/// on arena exhaustion the returned list is empty / truncated. The
-/// returned pointer and every item it holds live in `arena`.
+/// on arena exhaustion the returned list is empty / truncated. A subtree
+/// nested past the native-stack / kWebMaxWalkDepth guard is rendered as plain
+/// stacked text (no boxes or inline formatting) and counted in
+/// DisplayList::flattenedSubtrees. The returned pointer and every item it
+/// holds live in `arena`.
 /// (Note: ComputeStyles / StyleMap / ComputedStyle live directly in the
 /// duetos::web namespace — there is no nested `css::` namespace; the
 /// `css.h` header just declares them here.)

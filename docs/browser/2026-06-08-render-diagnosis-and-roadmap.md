@@ -6,6 +6,24 @@ comparison rows are flagged **[research-pending]** and rest on well-established 
 knowledge, not a freshly-cited corpus. The code diagnosis is verified against the live
 tree._
 
+## 2026-12 status (L22-web-engine, 2026-12-20)
+
+The body below is the 2026-06-08 diagnosis, kept as historical narrative. Current state:
+
+| Item | Status | Resolved by / current state |
+|------|--------|-----------------------------|
+| Gate 1: omnibox URL-vs-search routing | Done | `OmniboxLooksLikeUrl` / `OmniboxBuildSearchUrl` in `kernel/apps/browser/omnibox_classify.h` (8695c7c9d). |
+| Gate 2: bare hosts default to plain HTTP | Done | `OmniboxNormalizeUrl` (same header) canonicalises typed input to `https://`; `http://` only for `localhost`, IPv4 literals and an explicit `:80`. `ParseUrl`'s own http default is unchanged for internal callers. No automatic HTTP fallback (a downgrade an on-path attacker could force). |
+| Gate 3: trust store, GTS roots, chain depth, RSA-PSS | Done (per the backlog; not re-verified in this lane) | Depth 4 and RSASSA-PSS are documented in `kernel/net/x509_verify.h`. |
+| Depth-guarded layout dropped content silently | Done | Subtrees nested past the layout depth guard render as flattened plain text (`DisplayList::flattenedSubtrees`). |
+| JS: listeners / timers silently dropped | Done | Listener table grows to 512 in the JS arena; drops past a cap are reported once in the page console. |
+| JS: arena exhaustion in loops and builtin callbacks | Done | Loop-body iterations and `CallFunction` frames are arena-scoped (DP-13 follow-up). |
+| CSSOM: `element.style`, `dataset`, geometry, `getComputedStyle` | Done (last-layout values, no forced reflow) | `kernel/web/js_dom_cssom.cpp` (shared internals in `js_dom_internal.h`), `JsDomContextSetLayout` in `js_dom.cpp`. |
+| Promise / microtasks | Done (stage 1) | `kernel/web/js/promise.cpp`: `Promise`, `then`/`catch`/`finally`, `all`/`race`, `queueMicrotask`; checkpoints at JsEval end, RunScript end, after every timer callback and after each event dispatch. |
+| async/await, generators, `fetch` | Open | Stage 2 needs VM frame suspension (parser + interp); `fetch` needs an owner decision (ring-0 network surface). |
+| TLS error-code disambiguation, TOFU accept path | Open | Not addressed here. |
+| Out-of-ring-0 renderer | Open | Roadmap item 7 below. |
+
 ---
 
 ## 1. Why nothing renders — root cause + fix
@@ -43,7 +61,7 @@ body. **The crypto is real and correct; only the anchor set is test-oriented.**
 | # | Fix | File:line | Effort | Effect |
 |---|-----|-----------|--------|--------|
 | 1 | **Omnibox URL-vs-search classifier** before `StartFetch`. | `browser.cpp:3444-3449` (+ pill-submit ~5202) | S | Kills the "returns to search bar" symptom. TLS-independent. |
-| 2 | **Default bare hosts to HTTPS** (keep HTTP→HTTPS upgrade). | `browser.cpp:641`, `617-630` | S | Removes the gratuitous 80→301 round trip. |
+| 2 | **Default bare hosts to HTTPS** (keep HTTP→HTTPS upgrade). | `browser.cpp:641`, `617-630` | S | Removes the gratuitous 80→301 round trip. LANDED (2026-12-20): omnibox input canonicalised via `OmniboxNormalizeUrl` (https:// default; http:// only for localhost / IPv4 literal / :80); `ParseUrl` internal default unchanged; no automatic HTTP fallback. |
 | 3 | **Solve the trust store** (real CA bundle, Subject-DN indexed). | `x509_verify.cpp:803+` | L | Unblocks real HTTPS. |
 | 4 | **Disambiguate TLS error codes** (don't collapse connect/verify/handshake to -1). | `tls_socket.cpp`, `browser.cpp:1587` | S | Actionable errors. |
 
@@ -109,7 +127,7 @@ unverified trust-anchor/crypto changes without the live confirmation is unsafe.
 ## 3. Prioritized roadmap
 
 1. **Omnibox URL-vs-search classifier** — S. Eliminates the dominant symptom. TLS-independent.
-2. **HTTP smoke target + default-to-HTTPS for bare hosts** — S. Isolates "render works" from "trust is narrow."
+2. **HTTP smoke target + default-to-HTTPS for bare hosts** — S. (Default-to-HTTPS LANDED 2026-12-20 via `OmniboxNormalizeUrl`.) Isolates "render works" from "trust is narrow."
 3. **Ship a real CA root bundle (Mozilla/CCADB), Subject-DN indexed** — L. The actual root cause of no-real-HTTPS.
 4. **Raise chain depth 2 → ≥4 and add RSA-PSS** — M. Real chains exceed depth 2 and use PSS. (`x509_verify.cpp:777`, `:627`.)
 5. **Distinct TLS failure codes + Trust-On-First-Use accept path** — M. Actionable errors + reach arbitrary sites pre-bundle.

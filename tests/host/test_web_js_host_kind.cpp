@@ -437,12 +437,12 @@ const ScriptCheck kListenerChecks[] = {
      "console.log('P ' + round + ' ' + hits);",
      "P 6 1"},
     // Slots must not move while a dispatch walks them. A (first) removes 120
-    // dummies registered between it and B/C, then adds six listeners: five
-    // fill the table, the sixth finds it full mid-dispatch. B and C must fire
+    // dummies registered between it and B/C, then adds six listeners: the table
+    // fills and grows mid-dispatch (it cannot compact). B and C must fire
     // exactly once and none of the new listeners may fire in this dispatch
     // (compacting here would shift B, C and the new ones under the loop). On
-    // the next dispatch the five that fit fire; the sixth was dropped (GAP:
-    // a table full within one dispatch).
+    // the next dispatch all six fire: the table now grows in the JS arena
+    // mid-dispatch (indices preserved), so the sixth is no longer dropped.
     {"lst: no compaction while a dispatch walks the table",
      "var p = document.getElementById('p'); var d = []; var b = 0; var c = 0; var e = 0; var armed = true;"
      "p.addEventListener('g', function () {"
@@ -453,7 +453,7 @@ const ScriptCheck kListenerChecks[] = {
      "p.addEventListener('g', function () { b = b + 1; }); p.addEventListener('g', function () { c = c + 1; });"
      "p.dispatchEvent('g'); var s1 = b + ' ' + c + ' ' + e; p.dispatchEvent('g');"
      "console.log('Q ' + s1 + ' ' + b + ' ' + c + ' ' + e);",
-     "Q 1 1 0 2 2 5"},
+     "Q 1 1 0 2 2 6"},
 };
 
 void CaseListeners()

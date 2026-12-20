@@ -1000,6 +1000,7 @@ ParsedUrl ParseUrl(const char* url)
         p += 8;
     }
     // else: bare "host[:port]/path" — keep p where it is.
+    // Callers that take user-typed input normalise via OmniboxNormalizeUrl first (assume http here).
 
     // Host (and optional :port). The authority ends at '/', '?', '#' or
     // end-of-string (RFC 3986 §3.2), so "h?q=1" is host "h", not "h?q=1".
@@ -3546,6 +3547,11 @@ bool RelayoutFromDoc(duetos::web::Node* doc, u32 viewport_w, ImagePrewarm images
     if (tr == nullptr || tr->layout_buf == nullptr || tr->layout_buf_cap == 0u)
         return false;
 
+    // The JS geometry seam (getBoundingClientRect / getComputedStyle) holds pointers into
+    // the layout arena: withdraw them BEFORE the arena is rewound, republish after layout.
+    duetos::web::JsDomContext* const geo_ctx = duetos::web::JsDomContextFindForTab(tab_id);
+    duetos::web::JsDomContextSetLayout(geo_ctx, nullptr, nullptr, 0);
+
     tr->layout_arena = duetos::web::Arena(tr->layout_buf, tr->layout_buf_cap);
     duetos::web::Arena& la = tr->layout_arena;
 
@@ -3574,6 +3580,12 @@ bool RelayoutFromDoc(duetos::web::Node* doc, u32 viewport_w, ImagePrewarm images
     duetos::web::DisplayList* dl = duetos::web::LayoutDocument(doc, styles, viewport_w, viewport_h, tm, la);
     if (dl == nullptr)
         return false;
+    if (dl->flattenedSubtrees > 0)
+    {
+        // Nesting past the layout depth guard renders as plain stacked text.
+        KLOG_DEBUG_V("browser", "layout flattened deeply nested subtrees", dl->flattenedSubtrees);
+        StatusSet("page nested too deep - some content shown as plain text");
+    }
 
     // Pre-warm the image cache (resolve + decode every ImageBox up front) on
     // the fetch worker only. DrawBody paints through the lookup-only
@@ -3603,6 +3615,7 @@ bool RelayoutFromDoc(duetos::web::Node* doc, u32 viewport_w, ImagePrewarm images
         }
     }
 
+    duetos::web::JsDomContextSetLayout(geo_ctx, dl, &styles, g_state.scroll_y);
     g_state.render_dl = dl;
     g_state.render_total_h = DisplayListHeight(*dl);
     g_state.render_viewport_w = viewport_w;
@@ -4254,6 +4267,8 @@ void DrawBody(u32 cx, u32 cy, u32 cw, u32 ch, u32 fg, u32 bg)
         g_state.scroll_y = max_scroll;
     if (g_state.scroll_y < 0)
         g_state.scroll_y = 0;
+    // Keep script-visible geometry (getBoundingClientRect) in step with scrolling.
+    duetos::web::JsDomContextSetScrollY(duetos::web::JsDomContextFindForTab(ActiveTabHandleId()), g_state.scroll_y);
 
     // Compose the page off-screen into the persistent canvas, then blit
     // it into the body band. The canvas is clamped to its fixed size.
@@ -6494,7 +6509,16 @@ void HandleUrlEditChar(char c)
         // being mis-fetched as a hostname -> DNS-fail -> blank page.
         if (OmniboxLooksLikeUrl(g_state.url))
         {
-            StartFetch(g_state.url);
+            // A typed bare host defaults to HTTPS (no cleartext first hop).
+            // ParseUrl's own http default is left for internal callers
+            // (redirect / relative resolution).
+            char normalized[kUrlCap];
+            if (!OmniboxNormalizeUrl(g_state.url, normalized, kUrlCap))
+            {
+                StatusSet("URL too long");
+                return;
+            }
+            StartFetch(normalized);
         }
         else
         {
@@ -6596,7 +6620,11 @@ void HandleAssistantEditChar(char c)
         if (isNav)
         {
             char tmp[kUrlCap];
-            StrCopyCap(tmp, kUrlCap, reply + 9); // past "navigate:"
+            if (!OmniboxNormalizeUrl(reply + 9, tmp, kUrlCap)) // past "navigate:"
+            {
+                StrCopyCap(g_state.assistant_reply, kAssistReplyCap, "Error: URL too long.");
+                return;
+            }
             g_state.assistant_reply[0] = '\0';
             g_state.mode = Mode::View;
             StartFetch(tmp);
@@ -7743,6 +7771,18 @@ void BrowserSelfTest()
     {
         const auto p = ParseUrl("example.com");
         if (!p.ok || p.scheme_https || p.port != 80 || !StrEqI(p.host, "example.com") || !StrEqI(p.path, "/"))
+            pass = false;
+    }
+    {
+        // Omnibox composition: typed bare host -> https:443; explicit http stays :80.
+        char nb[kUrlCap];
+        const bool okN = OmniboxNormalizeUrl("example.com/x", nb, kUrlCap);
+        const auto pn = ParseUrl(nb);
+        if (!okN || !pn.ok || !pn.scheme_https || pn.port != 443 || !StrEqI(pn.path, "/x"))
+            pass = false;
+        const bool okH = OmniboxNormalizeUrl("http://h", nb, kUrlCap);
+        const auto ph = ParseUrl(nb);
+        if (!okH || !ph.ok || ph.scheme_https || ph.port != 80)
             pass = false;
     }
     {

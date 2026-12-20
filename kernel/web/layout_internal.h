@@ -821,6 +821,17 @@ struct BoxEmitResult
     u32 borderSlot = kNoDisplaySlot;
 };
 
+// Defined in layout.cpp: depth-guard truncation helpers. Every walker guard that
+// would otherwise SKIP emitting a subtree (not the measure-only flex guards)
+// calls these so the subtree renders as flattened plain text and
+// DisplayList::flattenedSubtrees counts it. FlattenAtGuard returns the y below
+// the emitted text (`y` when ctx.out is null / node is null); FlattenBoxAtGuard
+// wraps it as a BoxEmitResult (contentW = forced width or cbWidth, contentH =
+// text height) for the *Core / *BoxFixed entry points.
+i32 FlattenAtGuard(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 y);
+BoxEmitResult FlattenBoxAtGuard(LayoutCtx& ctx, const Node* node, i32 borderX, i32 borderY, i32 forcedContentW,
+                                i32 cbWidth);
+
 // Defined in layout.cpp: block-level / flow-breaking classification helpers
 // shared with layout_flex.cpp's intrinsic-width measurement.
 bool IsBlockLevelChild(const LayoutCtx& ctx, const Node* c);

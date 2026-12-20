@@ -978,9 +978,13 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                              i32 forcedContentH, i32 cbWidth, i32 cbHeight, const char* linkHref)
 {
     BoxEmitResult res{};
-    if (node == nullptr || ctx.depth >= kWebMaxWalkDepth || WebStackExhausted())
+    if (node == nullptr)
     {
         return res;
+    }
+    if (ctx.depth >= kWebMaxWalkDepth || WebStackExhausted())
+    {
+        return FlattenBoxAtGuard(ctx, node, borderX, borderY, forcedContentW, cbWidth);
     }
     const ComputedStyle* sp = StyleOf(ctx, node);
     if (sp == nullptr || sp->display == Display::None)
@@ -2085,7 +2089,13 @@ i32 LayoutFlexContainer(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, 
 {
     if (node == nullptr || ctx.depth >= kWebMaxWalkDepth || WebStackExhausted())
     {
-        return originY;
+        if (ctx.out == nullptr || node == nullptr)
+        {
+            return originY;
+        }
+        const i32 flatY = FlattenAtGuard(ctx, node, cbX, cbWidth, SatAdd(originY, *carryMargin));
+        *carryMargin = 0;
+        return flatY;
     }
     const ComputedStyle* sp = StyleOf(ctx, node);
     if (sp == nullptr || sp->display == Display::None)

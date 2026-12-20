@@ -9,6 +9,8 @@
 // fetch path: a bare word like "weather" became host "weather" -> DNS
 // failure -> blank page, which read to the user as "nothing happens /
 // back to the search bar". See docs/browser/2026-06-08-render-diagnosis.
+// OmniboxNormalizeUrl canonicalises a scheme-less URL to https:// (http:// only
+// for localhost / IPv4 literal / :80).
 
 namespace duetos::apps::browser
 {
@@ -143,6 +145,144 @@ inline void OmniboxBuildSearchUrl(const char* query, char* out, unsigned cap)
         }
     }
     out[(n < cap) ? n : cap - 1] = '\0';
+}
+
+// Canonicalise a URL the user typed into the omnibox (call only when
+// OmniboxLooksLikeUrl() is true). Trims surrounding whitespace.
+//   - an explicit "scheme://" (RFC 3986 scheme chars) is kept, with the
+//     scheme lowered (ParseUrl matches lowercase only): "http://h" stays HTTP;
+//   - otherwise "https://" is prepended, so a bare "example.com" is never
+//     fetched in cleartext;
+//   - EXCEPT "localhost", an IPv4 literal, or an explicit ":80", which get
+//     "http://" (LAN / dev devices; matches mainstream browser typed-navigation
+//     policy; type https:// explicitly to reach an IP-SAN host).
+// No fallback to HTTP on TLS failure is attempted anywhere (that would be an
+// attacker-triggerable downgrade). Returns false (out = "") if the result
+// does not fit in `cap` bytes including the NUL.
+inline bool OmniboxNormalizeUrl(const char* typed, char* out, unsigned cap)
+{
+    if (out == nullptr || cap == 0)
+    {
+        return false;
+    }
+    out[0] = '\0';
+    if (typed == nullptr)
+    {
+        return false;
+    }
+    while (*typed == ' ' || *typed == '\t')
+    {
+        ++typed;
+    }
+    unsigned len = 0;
+    while (typed[len] != '\0')
+    {
+        ++len;
+    }
+    while (len > 0 && (typed[len - 1] == ' ' || typed[len - 1] == '\t'))
+    {
+        --len;
+    }
+    if (len == 0)
+    {
+        return false;
+    }
+
+    // Explicit scheme? ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) "://"
+    unsigned schemeLen = 0; // > 0 only when an explicit scheme was typed
+    {
+        const char c0 = typed[0];
+        if ((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z'))
+        {
+            unsigned i = 1;
+            while (i < len)
+            {
+                const char c = typed[i];
+                const bool schemeChar = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                                        c == '+' || c == '-' || c == '.';
+                if (!schemeChar)
+                {
+                    break;
+                }
+                ++i;
+            }
+            if (i + 2 < len && typed[i] == ':' && typed[i + 1] == '/' && typed[i + 2] == '/')
+            {
+                schemeLen = i;
+            }
+        }
+    }
+
+    const char* prefix = "";
+    if (schemeLen == 0)
+    {
+        // Host = up to ':', '/', '?', '#'; optional ":port" after it.
+        unsigned hostEnd = 0;
+        while (hostEnd < len && typed[hostEnd] != ':' && typed[hostEnd] != '/' && typed[hostEnd] != '?' &&
+               typed[hostEnd] != '#')
+        {
+            ++hostEnd;
+        }
+        bool ipv4Literal = hostEnd > 0;
+        for (unsigned i = 0; i < hostEnd; ++i)
+        {
+            if (!((typed[i] >= '0' && typed[i] <= '9') || typed[i] == '.'))
+            {
+                ipv4Literal = false;
+                break;
+            }
+        }
+        bool isLocalhost = (hostEnd == 9);
+        const char* lit = "localhost";
+        for (unsigned i = 0; isLocalhost && i < 9; ++i)
+        {
+            const char c = (typed[i] >= 'A' && typed[i] <= 'Z') ? static_cast<char>(typed[i] + 32) : typed[i];
+            isLocalhost = (c == lit[i]);
+        }
+        bool port80 = false;
+        if (hostEnd < len && typed[hostEnd] == ':')
+        {
+            unsigned p = hostEnd + 1;
+            unsigned port = 0;
+            unsigned digits = 0;
+            while (p < len && typed[p] >= '0' && typed[p] <= '9' && digits < 6)
+            {
+                port = port * 10 + static_cast<unsigned>(typed[p] - '0');
+                ++p;
+                ++digits;
+            }
+            const bool portEnds = (p == len || typed[p] == '/' || typed[p] == '?' || typed[p] == '#');
+            port80 = digits > 0 && port == 80 && portEnds;
+        }
+        prefix = (isLocalhost || ipv4Literal || port80) ? "http://" : "https://";
+    }
+
+    unsigned n = 0;
+    for (const char* p = prefix; *p != '\0'; ++p)
+    {
+        if (n + 1 >= cap)
+        {
+            out[0] = '\0';
+            return false;
+        }
+        out[n++] = *p;
+    }
+    for (unsigned i = 0; i < len; ++i)
+    {
+        if (n + 1 >= cap)
+        {
+            out[0] = '\0';
+            return false;
+        }
+        char c = typed[i];
+        if (i < schemeLen && c >= 'A' && c <= 'Z')
+        {
+            c = static_cast<char>(c - 'A' + 'a'); // RFC 3986: schemes are case-insensitive
+        }
+        out[n++] = c;
+    }
+    out[n] = '\0';
+    return true;
 }
 
 } // namespace duetos::apps::browser

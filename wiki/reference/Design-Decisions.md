@@ -18150,3 +18150,38 @@ Rejected: a general console input queue (one consumer diverted only while armed 
 - **OD-10 default-on, system images, stack-pivot leg.** A host whose bytes lie in the kernel's `.rodata` (the lane's only "signed" notion) and that no rule names (`ExploitGuardTable::HasExplicitRule`) gets `ExploitGuardPolicy::SystemImageDefault()`: the syscall-entry stack-pivot check, snapshotted as `Process::eg_system_default`. An explicit rule, even `permissive`, overrides it. Not defaulted: CFG (a default CFG rule would refuse every embedded image lacking GuardCF metadata, since missing metadata fails closed) and "signed" disk images (no Authenticode verifier, A-S9); both stay opt-in per image.
 
 Rejected: keeping the bitmap and raising its cap (one bit per 16 bytes of a 100 MiB image is 800 KiB per process); extracting the table from the 4 KiB header prefix only (the load config sits past it in real images).
+
+### Browser omnibox: scheme-less input defaults to HTTPS at the omnibox boundary, not in ParseUrl (2026-12-20, L22-web-engine)
+
+`OmniboxNormalizeUrl` (omnibox_classify.h) prepends `https://` to a typed URL that has no scheme, lowercases an explicit scheme, and uses `http://` only for `localhost`, IPv4 literals and an explicit `:80`. The omnibox Enter path and the assistant `navigate:` path call it before `StartFetch`. `ParseUrl` keeps its http default because about 18 internal callers (redirect and relative resolution, history, cookies) depend on it and a selftest pins it. IPv4 literals stay http because they are overwhelmingly LAN or dev devices with self-signed or no TLS, which matches mainstream typed-navigation policy; type `https://` explicitly to reach an IP-SAN host.
+
+Rejected:
+- Changing `ParseUrl`'s default: it would flip every internal caller.
+- HTTPS-first with automatic http fallback on connect/TLS failure: an on-path attacker blocks 443 and gets a cleartext downgrade.
+
+### DOM listener table grows to 512; caps are reported once in the page console (2026-12-20, L22-web-engine)
+
+The listener registry moved from a fixed 128-slot inline array to a JS-arena table that doubles from 32 to a hard cap of 512 live entries (indices preserved, compaction still only at dispatchDepth 0). Every successful reservation calls `Poison()` because `DomCtx` lives outside the arena and the caller stores in-scope type and function pointers into the table. A registration past 512 listeners, or past the 64 pending timers, is still dropped (documented GAP), but the first drop per context writes one line to the page console (`[web] addEventListener dropped: listener table full`, `[web] setTimeout dropped: timer table full`). The line is deliberately console-only: the boot self-test trips both caps on purpose, and a clean boot must stay quiet in klog.
+
+Rejected:
+- A cap of 1024 or 4096: the 256 KiB tab arena also holds abandoned doubling tables and per-registration type strings; 512 keeps the worst case near 32 KiB of tables.
+- A klog warning: a page exceeding a documented bound is not a kernel fault, and the self-test would warn on every boot.
+- Growing the timer table: real pages rarely hold more than 64 pending timers; the signal is the fix.
+
+### Web engine: geometry is the last layout; deep subtrees flatten to text; loops and callbacks are arena-scoped (2026-12-20, L22-web-engine)
+
+`getBoundingClientRect` and friends read the DisplayList the browser last published through `JsDomContextSetLayout`; there is no forced synchronous reflow, and the browser withdraws the layout (SetLayout with nullptr) before it rewinds the layout arena so the context never holds a dangling list. A subtree nested past the layout depth guard renders as plain stacked text (`LayoutFlattenedText`, iterative) instead of vanishing. Loop-body iterations and `CallFunction` frames get DP-13 arena scopes; a loop frame unwound mid-body closes its scope kept.
+
+Rejected:
+- Forced reflow on every geometry read: a layout pass under the compositor lock per read lets a hostile script stall the UI thread.
+- Reporting a dropped deep subtree only (flag plus status text): the content stays unreadable; the flattened text keeps it available.
+- Releasing an iteration scope that ended by `return`: `I.returnValue` may point into it.
+
+### Web engine: native Promise and a microtask queue, drained by the embedder (2026-12-20, L22-web-engine)
+
+`Promise` is a native object (`JsHostKind::Promise`, `kernel/web/js/promise.cpp`), not a JS prelude: an AST node costs about 170 bytes against a 256 KiB tab arena, so a prelude would not fit. Settling a promise turns its reactions into `Microtask` nodes on a FIFO owned by `Interp` (at most 4096 queued, drained nodes go to a free list). The embedder drains the queue at a checkpoint: the end of `JsEval`, the end of `JsDomContextRunScript` (so also `JsRunOnDocument`), after EVERY timer callback in `JsDomContextRunTimers` (the HTML microtask checkpoint) and after each host event dispatch. Each drained job costs one step from `Interp::stepBudget`, so a self-requeueing chain ends with Timeout and keeps its remaining jobs for the next checkpoint. Enqueue calls `Arena::Poison()` and reaction or value writes call `NoteMutation`, so DP-13 call scopes never rewind live promise state.
+
+Rejected:
+- A JS prelude implementing Promise: too large for the tab arena.
+- Draining only at the end of a script: a timer callback's `then` handlers would run after the NEXT timer, which breaks the ordering pages rely on.
+- Reporting unhandled rejections: dropped silently for now (GAP marker in `promise.cpp`); async/await, generators and `fetch` are separate stages.

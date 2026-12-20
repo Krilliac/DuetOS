@@ -80,6 +80,8 @@ class Arena
         }
         u8* p = m_base + aligned;
         m_used = aligned + bytes;
+        if (m_used > m_peak)
+            m_peak = m_used;
         memset(p, 0, bytes);
         return p;
     }
@@ -225,6 +227,8 @@ class Arena
     void SetPoisonOnRelease(bool on) { m_poison = on; }
 
     u64 Used() const { return m_used; }
+    /// High-water mark of Used() over the arena lifetime (tests / debug).
+    u64 Peak() const { return m_peak; }
     u64 Capacity() const { return m_cap; }
     bool OutOfMemory() const { return m_oom; }
     const u8* Base() const { return m_base; }
@@ -245,6 +249,7 @@ class Arena
     u8* m_base;
     u64 m_cap;
     u64 m_used;
+    u64 m_peak = 0;
     bool m_oom = false;
     u64 m_pinned = 0;
     u64 m_minDirty = kClean;

@@ -348,6 +348,32 @@ JsValue EndCallScope(Interp& I, u64 mark, u64 saved, JsValue ret)
     return ret;
 }
 
+// DP-13: loop-iteration scopes. A loop frame owns at most one open scope at a
+// time (its body for the current iteration), kept in the frame's scoped /
+// scopeMark / scopeSaved fields. BeginIterScope runs after the iteration's
+// bindings are made and immediately before the body is pushed; EndIterScope
+// is the first thing the body-done phase does. A pending Return keeps the
+// scope (I.returnValue may point into it).
+void BeginIterScope(Interp& I, EvalFrame& f)
+{
+    f.scopeMark = I.arena.Mark();
+    f.scopeSaved = I.arena.ScopeBegin();
+    f.scoped = true;
+}
+
+void EndIterScope(Interp& I, EvalFrame& f)
+{
+    if (!f.scoped)
+        return;
+    f.scoped = false;
+    if (I.flow == Flow::Return || I.hasPendingThrow)
+    {
+        I.arena.ScopeAbandon(f.scopeSaved);
+        return;
+    }
+    EndCallScope(I, f.scopeMark, f.scopeSaved, JsValue::Undefined());
+}
+
 // Bind a closure's parameters (rest-aware) and `this` into a fresh call
 // environment. `getArg(i)` yields actual argument i (< argc).
 template <typename GetArg>
@@ -1484,6 +1510,13 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             while (I.frameTop > entryBase)
             {
                 EvalFrame& f = TopFrame(I);
+                if (f.scoped && f.kind != FrameKind::JsCall)
+                {
+                    // DP-13: a loop frame popped mid-body closes its iteration scope kept
+                    // (merging the enclosing scope's dirt back), never released.
+                    I.arena.ScopeAbandon(f.scopeSaved);
+                    f.scoped = false;
+                }
                 if (f.kind == FrameKind::JsCall)
                 {
                     I.depth--;
@@ -2558,9 +2591,9 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                     recv = JsValue::Obj(inst);
                 }
                 const u32 argBase = f.argBase;
-                // GAP: only closure calls get an arena scope; loop iterations, top-level
-                // temporaries, SuperCall frames and CallFunction frames still accumulate
-                // until the eval ends — revisit with per-iteration scopes (DP-13).
+                // GAP: top-level straight-line temporaries and SuperCall frames still
+                // accumulate until the eval ends (closure calls, CallFunction frames and
+                // loop-body iterations are scoped; DP-13).
                 const u64 scopeMark = I.arena.Mark();
                 Result<Env*> ce2 = BindCallEnv(I, fn, argc, [&](u32 k) { return ArgAt(I, argBase + k); }, recv);
                 I.argTop = f.argBase;
@@ -2726,11 +2759,13 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 else
                 {
                     f.phase = 2;
+                    BeginIterScope(I, f);
                     pushChildStmt(n->b, env);
                 }
             }
             else // body finished
             {
+                EndIterScope(I, f);
                 if (I.flow == Flow::Break)
                 {
                     if (JumpTargets(I, n, true))
@@ -2796,6 +2831,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 else
                 {
                     f.phase = 4;
+                    BeginIterScope(I, f);
                     pushChildStmt(n->d, env);
                 }
             }
@@ -2806,11 +2842,13 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 else
                 {
                     f.phase = 4;
+                    BeginIterScope(I, f);
                     pushChildStmt(n->d, env);
                 }
             }
             else if (f.phase == 4) // body done
             {
+                EndIterScope(I, f);
                 if (I.flow == Flow::Break)
                 {
                     if (JumpTargets(I, n, true))
@@ -3043,6 +3081,7 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             }
             if (f.phase == 3)
             {
+                EndIterScope(I, f);
                 const bool brk = I.flow == Flow::Break;
                 const bool ret = I.flow == Flow::Return;
                 const bool cont = I.flow == Flow::Continue;
@@ -3106,6 +3145,9 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
             if (n->declKind == 1 || n->declKind == 2)
             {
                 // Fresh binding per iteration (closures capture this pass's value).
+                // The iteration scope opens first: the fresh Env dies with the pass
+                // unless a closure / outer store keeps it.
+                BeginIterScope(I, f);
                 iterEnv = EnvNew(I.arena, env);
                 if (!iterEnv || !EnvDefine(iterEnv, I.arena, n->str, n->strLen, v))
                 {
@@ -3119,6 +3161,10 @@ Result<JsValue> RunVm(Interp& I, u32 entryBase, bool hasResult, JsValue result)
                 failWith(ErrorCode::OutOfMemory);
                 break;
             }
+            // A `var` binding is stored above, in the enclosing scope (the element
+            // predates the iteration, so the store is a barrier on the old slot).
+            if (!f.scoped)
+                BeginIterScope(I, f);
             f.phase = 3;
             pushChildStmt(n->d, iterEnv);
             break;
@@ -3742,8 +3788,9 @@ Result<JsValue> CallFunction(Interp& I, JsFunction* fn, const JsValue* args, u32
         return ThrowTypeError(I, "Class constructor cannot be invoked without 'new'");
 
     const AstNode* node = fn->node;
-    // GAP: this re-entrant call path (builtin callbacks such as map/forEach) is not
-    // arena-scoped; its temporaries live until the eval ends — revisit (DP-13).
+    // DP-13: the re-entrant call path is arena-scoped like the closure-call path:
+    // the scope opens before BindCallEnv and the shared JsCall completion closes it.
+    const u64 scopeMark = I.arena.Mark();
     JS_TRY_ASSIGN(Env * callEnv, BindCallEnv(I, fn, argc, [&](u32 k) { return args[k]; }, thisVal));
 
     const u32 entryBase = I.frameTop;
@@ -3753,6 +3800,9 @@ Result<JsValue> CallFunction(Interp& I, JsFunction* fn, const JsValue* args, u32
     cf->env = callEnv;
     cf->savedFlow = I.flow;
     cf->phase = 1;
+    cf->scoped = true;
+    cf->scopeMark = scopeMark;
+    cf->scopeSaved = I.arena.ScopeBegin();
     I.depth++;
     I.flow = Flow::Normal;
 
@@ -3761,6 +3811,8 @@ Result<JsValue> CallFunction(Interp& I, JsFunction* fn, const JsValue* args, u32
     Result<void> pr = PushStmt(I, node->a, callEnv, imm, iv);
     if (!pr)
     {
+        // Invariant: nothing else opens a scope between ScopeBegin above and here.
+        I.arena.ScopeAbandon(cf->scopeSaved);
         I.depth--;
         I.flow = cf->savedFlow;
         I.frameTop = entryBase;

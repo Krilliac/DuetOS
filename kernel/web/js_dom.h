@@ -40,8 +40,19 @@
  *           getElementsByTagName / getElementsByClassName,
  *           classList.add / remove / contains / toggle / replace / item /
  *           length,
+ *   CSSOM: element.style (cssText get/set, setProperty / getPropertyValue /
+ *           removeProperty, camelCase property reads/writes), dataset
+ *           (data-* read/write), getComputedStyle (display, position, color,
+ *           background-color, font-size, width, height).
+ *   Geometry: getBoundingClientRect, offsetWidth / offsetHeight,
+ *           clientWidth / clientHeight (from the last layout).
+ *   Promise: native Promise (then / catch / finally, resolve / reject / all /
+ *           race) and queueMicrotask.
  *   Timers: setTimeout / setInterval / clearTimeout / clearInterval, driven by
  *           the browser event loop via JsDomContextRunTimers (below).
+ *           A microtask checkpoint (Promise jobs) runs after EVERY timer
+ *           callback, at the end of RunScript and after each event dispatch;
+ *           microtasks share the pump's kJsDomTimerPumpStepBudget.
  *           addEventListener / removeEventListener / dispatchEvent /
  *           click() — capture + target + bubble phases, once + passive
  *           listener options, stopPropagation / preventDefault, and an
@@ -49,14 +60,24 @@
  *           defaultPrevented / bubbles / key / keyCode.
  *
  * GAP (deliberately out of scope for this slice):
+ *   - At most 512 live event listeners and 64 pending timers per context: the
+ *     listener table grows in the JS arena (32 -> 512); a registration past
+ *     either cap is dropped (undefined return) and reported ONCE per context in
+ *     the page console ("[web] ... dropped: ... table full").
  *   - Live HTMLCollection semantics (children/childNodes/getElementsBy*
  *     and querySelectorAll all return snapshots, not live collections).
- *   - CSSOM / element.style.
- *   - Network (fetch / XMLHttpRequest): the engine has no Promise, so there
- *     is no fetch() yet.
+ *   - CSSOM remainder: no shorthand expansion, no !important, no
+ *     `delete el.dataset.x`; getComputedStyle covers only display, position,
+ *     color, background-color, font-size, width and height, and geometry /
+ *     computed values come from the last layout (no forced reflow).
+ *   - Network (fetch / XMLHttpRequest): Promise exists (web/js/promise.h) but
+ *     there is no fetch() yet (a ring-0 network surface needs an embedder hook).
+ *   - async/await and generators are not parsed; an unhandled rejection is
+ *     dropped silently.
  *   - setTimeout/setInterval do not forward extra arguments to the callback
  *     and take no string-eval form (the callback must be a function).
- *   - The full HTMLElement property surface (offsetWidth, dataset, …).
+ *   - The rest of the HTMLElement property surface (offsetTop/Left,
+ *     scrollTop, ...).
  */
 
 #include "util/result.h"
@@ -65,6 +86,9 @@
 
 namespace duetos::web
 {
+
+struct DisplayList;
+struct StyleMap;
 
 // Privileged-Origin Mode binding (kernel/web/priv_binding.*). Forward-declared
 // so the install hook below can take it without js_dom.h pulling in the whole
@@ -243,6 +267,44 @@ bool JsDomContextNextTimerDue(JsDomContext* ctx, u64* dueMs);
  * context returns false. Idempotent after a true (clears the flag).
  */
 bool JsDomContextConsumeDirty(JsDomContext* ctx);
+
+/*
+ * Number of promise jobs queued on the context and not yet run (walks the
+ * queue, bounded by js::kMaxPendingMicrotasks + 1). Non-zero only between a
+ * checkpoint that faulted (Timeout / OutOfMemory keeps the rest of the queue)
+ * and the next checkpoint. A slot reset (JsDomContextDestroy, or
+ * JsDomContextCreateForTab replacing a tab's page) drops the queue, so a
+ * fresh context reports 0. Diagnostics and tests; a null context returns 0.
+ * Same lock as every other entry point.
+ */
+u32 JsDomContextPendingMicrotasks(const JsDomContext* ctx);
+
+/*
+ * Publish the page's last layout to the context so element geometry
+ * (getBoundingClientRect / offset* / client*) and getComputedStyle can read it.
+ * `dl` and `styles` are NOT owned: the DisplayList and the StyleMap's arrays
+ * live in the browser's layout arena, so the browser MUST call
+ * JsDomContextSetLayout(ctx, nullptr, nullptr, 0) BEFORE it rewinds or reuses
+ * that arena, then republish after the new LayoutDocument. The StyleMap struct
+ * is copied; only the arrays it points at must stay alive. `scrollY` is the
+ * viewport scroll at publish time (rects are viewport-relative); the browser
+ * refreshes it on scroll through JsDomContextSetScrollY.
+ * PRECONDITION: call under the same lock that serialises JS entry into this
+ * context (the browser's CompositorLock); the layout pointers and the scroll
+ * offset are read by script without further synchronisation.
+ * GAP: a script that throws still leaves its queued promise jobs pending until
+ * the next microtask checkpoint (HTML runs the checkpoint even after a throw).
+ * GAP: values reflect the LAST browser layout; there is no forced synchronous
+ * reflow, so geometry read right after a DOM mutation is stale until the
+ * browser re-lays out.
+ */
+void JsDomContextSetLayout(JsDomContext* ctx, const DisplayList* dl, const StyleMap* styles, i32 scrollY);
+
+/*
+ * Update only the published viewport scroll offset (no relayout happened). A
+ * no-op when no layout is published. Same locking precondition as SetLayout.
+ */
+void JsDomContextSetScrollY(JsDomContext* ctx, i32 scrollY);
 
 /*
  * Install the Privileged-Origin Mode `window.duetos.*` host binding onto the

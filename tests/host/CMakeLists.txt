@@ -2349,6 +2349,7 @@ target_sources(test_web_engine PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -2356,6 +2357,7 @@ target_sources(test_web_engine PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/selftest.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/css_selftest.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom_cssom.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom_selftest.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
 )
@@ -2372,6 +2374,7 @@ target_sources(test_js_regexp_uy PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -2394,6 +2397,7 @@ target_sources(test_web_js_wave12 PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -3859,6 +3863,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -4213,6 +4218,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -4601,6 +4607,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -4716,6 +4723,7 @@ set(DUETOS_HOST_WEB_JS_SOURCES
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -4738,12 +4746,14 @@ set(DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/engine.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom_cssom.cpp"
 )
 # Per-CPU LAPIC timer calibration/arming math (kernel/arch/x86_64/timer.h).
 add_host_test(timer_percpu_lapic)
@@ -4988,6 +4998,28 @@ if(NOT MSVC)
     target_compile_options(test_web_layout_pass2 PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
 
+# Layout depth guard: nested-past-the-guard subtree flattened to plain text.
+add_host_test(web_layout_deep)
+target_sources(
+    test_web_layout_deep
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/dom.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/entities.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/html.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_parse.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_apply.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_values.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_ua.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_inline.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_flex.cpp"
+)
+target_link_libraries(test_web_layout_deep PRIVATE Threads::Threads)
+if(NOT MSVC)
+    target_compile_options(test_web_layout_deep PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
 # Progressive JPEG (SOF2) + APNG decode.
 add_host_test(web_image_pass2)
 target_sources(
@@ -5013,6 +5045,56 @@ target_sources(
 )
 if(NOT MSVC)
     target_compile_options(test_web_js_timers PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# Listener / timer table caps and arena growth (js_dom.cpp).
+add_host_test(web_js_dom_caps)
+target_sources(
+    test_web_js_dom_caps
+    PRIVATE
+        ${DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES}
+)
+if(NOT MSVC)
+    target_compile_options(test_web_js_dom_caps PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# element.style / element.dataset facades and their layout effect.
+add_host_test(web_js_cssom)
+target_sources(
+    test_web_js_cssom
+    PRIVATE
+        ${DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES}
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_inline.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_flex.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_web_js_cssom PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# JsDomContextSetLayout geometry seam: getBoundingClientRect / offset* / client* / getComputedStyle.
+add_host_test(web_js_geometry)
+target_sources(
+    test_web_js_geometry
+    PRIVATE
+        ${DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES}
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_inline.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_flex.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_web_js_geometry PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# Promise + microtask queue (kernel/web/js/promise.cpp): checkpoints, ordering, combinators, Timeout bound.
+add_host_test(web_js_promise)
+target_sources(
+    test_web_js_promise
+    PRIVATE
+        ${DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES}
+)
+if(NOT MSVC)
+    target_compile_options(test_web_js_promise PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
 
 # js_dom.cpp host-object kind tags (D-S1: cross-kind `this` / arguments via
@@ -6490,6 +6572,7 @@ target_sources(test_web_js_scoped_arena PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -6500,6 +6583,29 @@ target_sources(test_web_js_scoped_arena PRIVATE
 target_compile_definitions(test_web_js_scoped_arena PRIVATE DUETOS_JS_ARENA_POISON_RELEASE=1)
 if(NOT MSVC)
     target_compile_options(test_web_js_scoped_arena PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# DP-13 follow-up: per-iteration loop scopes and arena-scoped CallFunction
+# (poison-on-release build; same source list as web_js_scoped_arena).
+add_host_test(web_js_arena_loop_scope)
+target_sources(test_web_js_arena_loop_scope PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/lexer.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/engine.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/selftest.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+)
+target_compile_definitions(test_web_js_arena_loop_scope PRIVATE DUETOS_JS_ARENA_POISON_RELEASE=1)
+if(NOT MSVC)
+    target_compile_options(test_web_js_arena_loop_scope PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
 
 # b1m: msvcp140 narrow-istream numeric extractors and the skipws gate. Compiles the

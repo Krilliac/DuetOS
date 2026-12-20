@@ -95,6 +95,8 @@ enum class PrimHint : u8
     String,
 };
 
+struct Microtask;
+
 struct Interp
 {
     Arena& arena;
@@ -140,6 +142,14 @@ struct Interp
 
     // Reusable RegExp VM scratch buffers (cached in I.arena across matches).
     ReScratch reScratch{};
+
+    // Promise job queue (web/js/promise.h): FIFO + free list of drained nodes.
+    JsObject* promiseProto = nullptr;
+    Microtask* mtHead = nullptr;
+    Microtask* mtTail = nullptr;
+    Microtask* mtFree = nullptr;
+    u32 mtCount = 0;
+    bool mtDraining = false;
 
     u64 stepBudget; // decremented each evaluated node; 0 => Timeout
     u32 depth;      // current JS call depth

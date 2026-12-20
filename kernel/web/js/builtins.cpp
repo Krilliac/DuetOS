@@ -4,6 +4,7 @@
 #include "util/random.h"
 #include "util/string.h"
 #include "web/js/object.h"
+#include "web/js/promise.h"
 #include "web/js/regexp.h"
 #include "web/js/utf16.h"
 
@@ -432,6 +433,8 @@ Result<void> InstallBuiltins(Interp& I)
     ObjSet(json, a, "stringify", 9, NativeFnVal(I, kJsonStringify, "stringify"));
     ObjSet(json, a, "parse", 5, NativeFnVal(I, kJsonParse, "parse"));
     EnvDefine(g, a, "JSON", 4, JsValue::Obj(json));
+
+    RESULT_TRY(InstallPromise(I));
 
     return {};
 }
@@ -4652,6 +4655,8 @@ JsObject* FunctionPrototypeObject(Interp& I, JsFunction* fn)
 {
     if (!fn)
         return nullptr;
+    if (fn->nativeId == kExtPromiseCtor)
+        return I.promiseProto;
     if (fn->nativeId == kErrorCtor || fn->nativeId == kTypeErrorCtor || fn->nativeId == kRangeErrorCtor ||
         fn->nativeId == kExtSyntaxErrorCtor)
         return I.errorProto;
@@ -5920,6 +5925,8 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
     if (I.nativeDepth >= kMaxNativeReentry)
         return ThrowRangeError(I, "Maximum call stack size exceeded", ErrorCode::Overflow);
     NativeDepthGuard nativeGuard(I);
+    if (id >= kExtPromiseFirst && id <= kExtPromiseLast)
+        return CallPromiseNative(I, id, recv, args, argc);
     if (IsStringReceiverNative(id) && recv.type != JsType::String)
         return ThrowTypeError(I, "String method called on incompatible receiver");
     if (IsArrayReceiverNative(id) && (recv.type != JsType::Object || recv.as.obj == nullptr || !recv.as.obj->isArray))
