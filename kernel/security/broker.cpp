@@ -248,6 +248,8 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
         // keyboard must not cancel, submit or edit the prompt: a remote Esc
         // would take the secure screen down right after the user raised it.
         // `view.secure` is written by this task only.
+        if (!SecurePromptActsOnKey(view.secure, ev.source))
+            continue;
         if (ev.code == duetos::drivers::input::kKeySecureAttention)
         {
             // Ctrl+Alt+Del (local keyboards only; no user-mode code can
