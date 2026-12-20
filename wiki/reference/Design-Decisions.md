@@ -18185,3 +18185,20 @@ Rejected:
 - A JS prelude implementing Promise: too large for the tab arena.
 - Draining only at the end of a script: a timer callback's `then` handlers would run after the NEXT timer, which breaks the ordering pages rely on.
 - Reporting unhandled rejections: dropped silently for now (GAP marker in `promise.cpp`); async/await, generators and `fetch` are separate stages.
+
+### Settings digit keys belong to the active sub-panel first; Tab is the panel switch (2026-12-20, LG-apps-screenshot-calc)
+
+`SettingsFeedChar` took `0`..`5` as panel switches before the active sub-panel saw them, so the Keyboard panel's layout keys `1`-`5`, the Mouse panel's cursor-shape keys `1`-`5` and its `0` reset were unreachable (`0` on the Mouse panel jumped to General and ran General's reset). Now the active sub-panel gets first refusal on a digit, a digit it does not bind still switches panels, and Tab steps to the next panel (wrapping) from every panel, so there is always a keyboard-only way off a panel that binds every digit (Mouse). The footer hint reads `TAB:next 0:GEN ... 5:DT`; each sub-panel's own hint line names the digits it binds.
+
+Rejected:
+- Panel switch always wins and the sub-panels move to other keys: needs new bindings in two sub-panels plus their hint lines for no gain, and `1-6:layout` is the natural mapping for a six-entry list.
+- Digits switch panels only on General: loses the one-key switch on Display, Sound and Date-Time, which bind no digits.
+- A modifier chord (Alt+digit) for panel switching: the kbd reader hands apps plain characters only; a chord would need a new per-app key path.
+
+### A screenshot capture never deletes a file it did not create (2026-12-20, LG-apps-screenshot-calc)
+
+The `SHOTNNNN` index scan listed 32 root entries, so with more files in the root it reused an index that was taken; the create then failed and the cleanup deleted the name, i.e. the earlier capture. The scan now walks the whole root with `Fat32ListDirWindow` and a failed walk refuses the capture. The first chunk's create and the lookup of the created file's identity run under one bounded volume hold; later chunks use `Fat32AppendAtSlot` and failure cleanup uses `Fat32DeleteAtPathIf` on that identity (the trash's rule, E-B7).
+
+Rejected:
+- Holding the volume lock for the whole capture (scan through last chunk): it would make scan-then-create atomic, but the capture paths log and toast on failure and no diagnostics may run under a FAT32 volume lock, and a multi-MiB write would block every other writer for its duration. The remaining race (another writer takes the index between scan and create) now only fails that capture.
+- Retrying with the next index when the name is taken: unbounded against a hostile directory, and the complete scan already makes it a race-only case.

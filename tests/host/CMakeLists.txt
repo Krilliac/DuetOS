@@ -8867,3 +8867,46 @@ add_host_test(guard_image_digest)
 # (security/guard_syscall_checks.h): CreateThread real-start validation, user-entry CFG gate,
 # pivot bounds (guard region, arena), system-image default policy.
 add_host_test(guard_syscall_checks)
+
+# LG-apps-screenshot-calc (E-B8, E-U37): Screenshot index scan over the whole root,
+# no delete of a file the capture did not create, byte-exact read-back; real FAT32
+# driver, capture helpers cut verbatim from kernel/apps/screenshot.cpp.
+add_host_test(lg_apps_screenshot)
+target_compile_definitions(test_lg_apps_screenshot PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_lg_apps_screenshot
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+)
+target_link_libraries(test_lg_apps_screenshot PRIVATE Threads::Threads)
+fuvm_extract_span(lg_apps_screenshot apps/screenshot.cpp "constexpr u64 kScratchBytes = " ";" lg_shot_scratch_bytes)
+fuvm_extract_span(lg_apps_screenshot apps/screenshot.cpp "struct ShotFileId\n{" "constexpr u64 kShotLockTicks = 1000;" lg_shot_types)
+host_kernel_function(lg_apps_screenshot apps/screenshot.cpp "void FormatShotName" lg_shot_format_name)
+host_kernel_function(lg_apps_screenshot apps/screenshot.cpp "bool ParseShotName" lg_shot_parse_name)
+host_kernel_function(lg_apps_screenshot apps/screenshot.cpp "ShotIndexStatus NextShotIndex" lg_shot_next_index)
+host_kernel_function(lg_apps_screenshot apps/screenshot.cpp "bool ShotAllowIfSame" lg_shot_allow_if_same)
+host_kernel_function(lg_apps_screenshot apps/screenshot.cpp "bool CreateShotFile" lg_shot_create_file)
+host_kernel_function(lg_apps_screenshot apps/screenshot.cpp "bool StreamRows" lg_shot_stream_rows)
+host_kernel_function(lg_apps_screenshot apps/screenshot.cpp "bool ShotFileMatches" lg_shot_file_matches)
+# LG-apps-screenshot-calc (E-B40, E-B41): Calculator bitwise/shift re-scale and M+/M- overflow trip ERR;
+# IntSqrt is exact up to 2^63-1. Functions cut verbatim from kernel/apps/calculator.cpp.
+add_host_test(lg_apps_calc)
+host_kernel_function(lg_apps_calc apps/calculator.cpp "bool FixedMul" lg_calc_fixed_mul)
+host_kernel_function(lg_apps_calc apps/calculator.cpp "bool FixedDiv" lg_calc_fixed_div)
+host_kernel_function(lg_apps_calc apps/calculator.cpp "void ApplyPending" lg_calc_apply_pending)
+host_kernel_function(lg_apps_calc apps/calculator.cpp "void HandleMemAdd" lg_calc_mem_add)
+host_kernel_function(lg_apps_calc apps/calculator.cpp "void HandleMemSub" lg_calc_mem_sub)
+host_kernel_function(lg_apps_calc apps/calculator.cpp "i64 IntSqrt" lg_calc_int_sqrt)
+# LG-apps-screenshot-calc (E-B43): Settings digit keys go to the active sub-panel first, Tab cycles panels.
+# SettingsFeedChar cut verbatim from kernel/apps/settings.cpp, the Keyboard panel key handler from settings_keyboard.cpp.
+add_host_test(lg_apps_settings_keys)
+fuvm_extract_span(lg_apps_settings_keys apps/settings.cpp "struct PanelSlot\n{" "constinit Panel g_active_panel = Panel::General;" lg_settings_panel_slots)
+host_kernel_function(lg_apps_settings_keys apps/settings.cpp "void SettingsRegisterPanel" lg_settings_register_panel)
+host_kernel_function(lg_apps_settings_keys apps/settings.cpp "bool SettingsFeedChar" lg_settings_feed_char)
+host_kernel_function(lg_apps_settings_keys apps/settings_keyboard.cpp "bool Key" lg_settings_kbd_key)

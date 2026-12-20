@@ -480,7 +480,10 @@ void RefreshSettingsFooter()
 {
     u32 o = 0;
     g_footer_text[0] = '\0';
-    FooterAppend(g_footer_text, sizeof(g_footer_text), &o, "0:GEN 1:DSP 2:SND 3:KBD 4:MSE 5:DT  (active=");
+    // The digit map holds wherever the active panel does not bind the
+    // digit itself (its own hint line says which it binds); Tab always
+    // steps to the next panel.
+    FooterAppend(g_footer_text, sizeof(g_footer_text), &o, "TAB:next 0:GEN 1:DSP 2:SND 3:KBD 4:MSE 5:DT (");
     static const char* const kShortName[kTabBtnCount] = {"GEN", "DSP", "SND", "KBD", "MSE", "DT"};
     const u32 idx = static_cast<u32>(g_active_panel);
     FooterAppend(g_footer_text, sizeof(g_footer_text), &o, (idx < kTabBtnCount) ? kShortName[idx] : "?");
@@ -894,14 +897,32 @@ bool SettingsOnWidgetEvent(u32 id)
 
 bool SettingsFeedChar(char c)
 {
-    // Panel-switcher number keys take priority. '0' switches
-    // back to the General panel; '1'..'5' route to Display /
-    // Sound / Keyboard / Mouse / Date-Time. The General
-    // panel's existing chars ('t' / 'h' / '-' / '+' / '0')
-    // overlap on '0' — but '0' has the same semantics in
-    // both contexts ("reset to default") so the alias is
-    // intentional.
-    if (c >= '0' && c <= '5')
+    // Tab steps to the next panel (wrapping) from every panel. It is
+    // the panel switch no sub-panel can shadow: the digit keys below
+    // belong to the active sub-panel first.
+    if (c == '\t')
+    {
+        g_active_panel = static_cast<Panel>((static_cast<u32>(g_active_panel) + 1U) % static_cast<u32>(Panel::kCount));
+        return true;
+    }
+    // A sub-panel that binds a digit (Keyboard layouts '1'..'6', Mouse
+    // cursor shapes '1'..'9' and '0' reset) gets it before the panel
+    // switcher does; otherwise those actions would be unreachable.
+    const bool panel_digit = (c >= '0' && c <= '5');
+    if (panel_digit && g_active_panel != Panel::General)
+    {
+        const PanelKeyFn fn = g_panels[static_cast<u32>(g_active_panel)].key;
+        if (fn != nullptr && fn(c))
+            return true;
+    }
+    // Panel-switcher number keys, for every digit the active panel
+    // did not claim. '0' switches back to the General panel;
+    // '1'..'5' route to Display / Sound / Keyboard / Mouse /
+    // Date-Time. The General panel's existing chars ('t' / 'h' /
+    // '-' / '+' / '0') overlap on '0' -- but '0' has the same
+    // semantics in both contexts ("reset to default") so the alias
+    // is intentional.
+    if (panel_digit)
     {
         const u32 idx = static_cast<u32>(c - '0');
         if (idx < static_cast<u32>(Panel::kCount))
@@ -914,7 +935,7 @@ bool SettingsFeedChar(char c)
         if (c != '0')
             return true;
     }
-    if (g_active_panel != Panel::General)
+    if (!panel_digit && g_active_panel != Panel::General)
     {
         const PanelKeyFn fn = g_panels[static_cast<u32>(g_active_panel)].key;
         if (fn != nullptr && fn(c))

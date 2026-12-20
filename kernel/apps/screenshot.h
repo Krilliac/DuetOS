@@ -12,13 +12,18 @@
  * shell command for headless verification.
  *
  * The output filename is the next available `SHOTNNNN.BMP` slot
- * — the root directory is scanned, the highest existing N is
- * found, and N+1 is used. Format: 32-bpp uncompressed, top-down
+ * -- the whole root directory is scanned (windowed walk, any
+ * number of entries), the highest existing N is found, and N+1
+ * is used. A root that cannot be read refuses the capture. A
+ * capture never replaces or deletes a file it did not create: a
+ * name that is already taken fails the capture and leaves that
+ * file alone. Format: 32-bpp uncompressed, top-down
  * (negative DIB height) so source-row order matches framebuffer
  * order, no extra row-flip pass.
  *
  * Implementation streams the file in 64 KiB chunks via
- * Fat32CreateAtPath (first chunk) and Fat32AppendAtPath (rest);
+ * Fat32CreateAtPath (first chunk) and Fat32AppendAtSlot (rest,
+ * addressed by the identity of the file the create made);
  * the kernel heap is too small to buffer a full 1024×768 frame
  * at once. Chunks are row-aligned so any practical resolution
  * fits at least one row per chunk.
@@ -46,8 +51,9 @@ namespace duetos::apps::screenshot
 /// the next available `SHOTNNNN.BMP`. Returns true on success.
 /// Returns false (and logs a one-line reason) when no FAT32
 /// volume is mounted, no framebuffer is available, the kernel
-/// heap can't satisfy the scratch allocation, or the filename
-/// counter overflows. On a partial write the partial file is
+/// heap can't satisfy the scratch allocation, the root directory
+/// cannot be scanned, or the filename counter overflows. On a
+/// partial write the partial file this capture created is
 /// deleted before return so the FAT doesn't accumulate
 /// corrupted entries.
 bool ScreenshotCapture();
@@ -63,9 +69,9 @@ bool ScreenshotCaptureTga();
 /// the Pass D WidgetGroup chain to confirm the chrome dispatch
 /// path is wired, then (when FAT32 is mounted) synthesises a 4×4
 /// BMP via the same write path ScreenshotCapture uses (against
-/// `SHOTTEST.BMP` to avoid colliding with real captures),
-/// verifies the file size on disk matches the BMP header (54 +
-/// 4×4×4 = 118 bytes), then deletes the test file. Emits
+/// `SHOTTEST.BMP` to avoid colliding with real captures), reads
+/// the file back and compares it byte for byte (54-byte header +
+/// 4x4x4 pixel bytes = 118 bytes), then deletes the test file. Emits
 /// `[screenshot-selftest] PASS` / `FAIL` on COM1; also emits the
 /// legacy `[shot] self-test SKIP: no FAT32 volume` line when the
 /// fs-leg is skipped so existing log triage still sees the

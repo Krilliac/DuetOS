@@ -429,23 +429,36 @@ void ApplyPending(i64 rhs)
         break;
     // Bitwise / shift ops are integer-only — operate on the truncated
     // integer parts and re-scale the integer result back to fixed-point.
+    // The re-scale is checked: an integer result past the fixed-point
+    // range (about 9.2e12) trips ERR instead of overflowing i64.
     case '&':
-        result = ((lhs / kScale) & (rhs / kScale)) * kScale;
+        ovf = __builtin_mul_overflow((lhs / kScale) & (rhs / kScale), kScale, &result);
         break;
     case '|':
-        result = ((lhs / kScale) | (rhs / kScale)) * kScale;
+        ovf = __builtin_mul_overflow((lhs / kScale) | (rhs / kScale), kScale, &result);
         break;
     case '^':
-        result = ((lhs / kScale) ^ (rhs / kScale)) * kScale;
+        ovf = __builtin_mul_overflow((lhs / kScale) ^ (rhs / kScale), kScale, &result);
         break;
-    case '<': // shift left (unsigned semantics to avoid sign-bit UB)
+    case '<': // shift left (unsigned shift to avoid sign-bit UB)
     {
         const i64 li = lhs / kScale;
         const i64 ri = rhs / kScale;
-        if (ri < 0 || ri >= 64)
+        if (ri < 0 || li == 0)
+        {
             result = 0;
+        }
+        else if (ri >= 64)
+        {
+            ovf = true; // every bit of a non-zero value is shifted out
+        }
         else
-            result = static_cast<i64>(static_cast<u64>(li) << ri) * kScale;
+        {
+            // Lossless iff shifting back recovers the operand (no value
+            // or sign bit fell off the top), then the checked re-scale.
+            const i64 shifted = static_cast<i64>(static_cast<u64>(li) << ri);
+            ovf = ((shifted >> ri) != li) || __builtin_mul_overflow(shifted, kScale, &result);
+        }
         break;
     }
     case '>': // shift right (arithmetic — keeps sign bit)
@@ -733,7 +746,13 @@ void HandleMemAdd()
     const i64 v = ReadDisplayAsFixed(&ovf);
     if (ovf)
         return;
-    g_state.memory += v;
+    i64 sum = 0;
+    if (__builtin_add_overflow(g_state.memory, v, &sum))
+    {
+        TripErr(); // memory keeps its value
+        return;
+    }
+    g_state.memory = sum;
     g_state.memory_set = true;
 }
 
@@ -745,7 +764,13 @@ void HandleMemSub()
     const i64 v = ReadDisplayAsFixed(&ovf);
     if (ovf)
         return;
-    g_state.memory -= v;
+    i64 diff = 0;
+    if (__builtin_sub_overflow(g_state.memory, v, &diff))
+    {
+        TripErr(); // memory keeps its value
+        return;
+    }
+    g_state.memory = diff;
     g_state.memory_set = true;
 }
 
@@ -757,8 +782,11 @@ i64 IntSqrt(i64 v)
         return -1;
     if (v < 2)
         return v;
+    // Start at a power of two above the root. floor(sqrt(2^63 - 1)) is
+    // below 2^32, so 2^32 is always a valid start; the compares divide
+    // instead of squaring so no step can overflow i64.
     i64 x = 1;
-    while (x * x <= v && x < (1ll << 31))
+    while (x < (1ll << 32) && x <= v / x)
         x <<= 1;
     for (u32 i = 0; i < 64; ++i)
     {
@@ -767,7 +795,7 @@ i64 IntSqrt(i64 v)
             break;
         x = nx;
     }
-    while (x * x > v)
+    while (x > v / x)
         --x;
     return x;
 }
