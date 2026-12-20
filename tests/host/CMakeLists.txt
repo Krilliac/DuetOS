@@ -8994,6 +8994,8 @@ add_host_test(net_wg_udp_ring)
 
 # Tunnel egress hooks through the real stack: firewall on claimed packets, outer-datagram bypass, fragments
 # fail closed, injected packets never write the ARP cache, kernel/socket UDP port ownership (lane L13a).
+# Whole-source network stack tests link `duetos_net_parsers_host_rust`, which is defined only in `if(NOT MSVC)`.
+if(NOT MSVC)
 add_host_test(net_stack_hooks)
 target_compile_definitions(test_net_stack_hooks PRIVATE DUETOS_HOST_TEST=1)
 target_compile_options(
@@ -9115,6 +9117,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/net/doh.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_resolver.cpp"
 )
+endif()
 # Source contract: every lookup reaches the resolver front end, and the mDNS listener stays opt-in.
 add_test(
     NAME resolver_wiring_contract
@@ -9123,6 +9126,7 @@ add_test(
 
 # RDP TCP listener (lane L13a): pure connection layer + service over the real socket layer
 # (loopback TCP), against a real RdpServerSession. The test supplies the loopback pipes.
+if(NOT MSVC)
 duetos_add_wg_rig_test(net_rdp_listener)
 target_compile_definitions(test_net_rdp_listener PRIVATE DUETOS_NET_STUBS_EXTERNAL_PIPES=1)
 target_sources(
@@ -9139,6 +9143,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
 )
+endif()
 
 # LG-input-keyboard (triage-C B42): an ErrorRollOver boot report yields no key
 # events and does not replace the last trusted report. Real hid_keyboard.cpp
