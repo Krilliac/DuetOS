@@ -731,21 +731,30 @@ u8 PciFindCapability(DeviceAddress addr, u8 cap_id);
 ///   0x0010 — Single-Root I/O Virtualization (SR-IOV)
 u16 PciFindExtCapability(DeviceAddress addr, u16 ext_cap_id);
 
-/// Describe the type-1 bridge at `bridge` for DMA requester-id alias
-/// resolution: secondary/subordinate bus (config 0x18) and the PCIe
-/// Device/Port Type. Caller has checked header type 1. Config-space reads
-/// only; task context.
+/// Describe the type-1 function at `bridge` for DMA requester-id alias
+/// resolution: secondary/subordinate bus (config 0x18), class code
+/// (config 0x0A/0x0B) and the PCIe Device/Port Type. Caller has checked
+/// header type 1. Config-space reads only; task context.
 DmaAliasBridge PciDescribeDmaAliasBridge(DeviceAddress bridge);
 
-/// Requester id the IOMMU sees for DMA from `addr`, resolved over the
-/// bridges of the current device table (segment 0, read through
-/// `PciDeviceSnapshot`). Returns true and fills `*alias_out` only when it
-/// differs from `addr`'s own id. A rescan in flight (a snapshot fails)
-/// returns false: the caller attaches the own id only, which is no worse
-/// than having no alias support. IOMMU interrupt-remapping source-id
-/// programming must use this id too (VT-d SVT=1 with an exact SID would
-/// block MSIs that carry the alias).
-bool PciDmaAlias(DeviceAddress addr, DeviceAddress* alias_out);
+enum class PciDmaAliasResult : u8
+{
+    OwnId,     // DMA reaches the IOMMU with `addr`'s own id
+    Alias,     // *alias_out holds the different id it reaches the IOMMU with
+    Busy,      // a rescan is rewriting the device table: retry, do not bind
+    Untrusted, // duplicate / out-of-range bus claims upstream, or the device
+               // table is full (a claimant may be missing): do not bind
+};
+
+/// Requester id the IOMMU sees for DMA from `addr`, resolved over every
+/// type-1 function of the current device table (segment 0, read through
+/// `PciDeviceSnapshot`). Only `Alias` writes `*alias_out`. `Busy` and
+/// `Untrusted` mean the alias is unknown: attaching the own id alone would
+/// leave the real alias id free for another function, so the caller refuses
+/// the attach. IOMMU interrupt-remapping source-id programming must use this
+/// id too (VT-d SVT=1 with an exact SID would block MSIs that carry the
+/// alias). Task context.
+PciDmaAliasResult PciDmaAlias(DeviceAddress addr, DeviceAddress* alias_out);
 
 // -----------------------------------------------------------------
 // MSI-X routing helpers.

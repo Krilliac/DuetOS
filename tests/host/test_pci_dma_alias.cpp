@@ -3,6 +3,9 @@
 // A PCIe-to-PCI bridge aliases the functions on its conventional bus to
 // (secondary, 00.0); a conventional PCI-to-PCI bridge substitutes its own id;
 // root / switch ports forward the id unchanged; the topmost substitution wins.
+// A bus claimed by two type-1 functions, a claimant that is not a PCI-to-PCI
+// bridge by class, or a claimant whose bus window does not nest inside its
+// parent's is refused (Untrusted) instead of resolved.
 
 #include "host_test_helper.h"
 
@@ -22,8 +25,24 @@ DmaAliasBridge Bridge(u8 bus, u8 dev, u8 sec, u8 sub, DmaAliasBridgeKind kind)
     b.bdf = DmaAliasEncodeBdf(bus, dev, 0u);
     b.secondary_bus = sec;
     b.subordinate_bus = sub;
+    b.class_code = kDmaAliasClassBridge;
+    b.subclass = kDmaAliasSubclassPciToPci;
     b.kind = kind;
     return b;
+}
+
+// Resolved alias, or kUntrusted when the resolver refuses the topology.
+constexpr u32 kUntrusted = 0xFFFF0000u;
+
+u32 Resolve(u16 bdf, const DmaAliasBridge* br, u32 n)
+{
+    u16 alias = 0xFFFFu;
+    if (DmaAliasResolve(bdf, br, n, &alias) != DmaAliasStatus::Resolved)
+    {
+        EXPECT_EQ(u32{alias}, u32{bdf}); // refused: the out value is the own id, never a guess
+        return kUntrusted;
+    }
+    return alias;
 }
 
 void TestClassify()
@@ -42,17 +61,18 @@ void TestPcieEndpointHasNoAlias()
     // 00:1c.0 root port -> bus 1 endpoint.
     const DmaAliasBridge br[] = {Bridge(0x00u, 0x1Cu, 0x01u, 0x01u, DmaAliasBridgeKind::PcieForwarding)};
     const u16 ep = DmaAliasEncodeBdf(0x01u, 0x00u, 0u);
-    EXPECT_EQ(u32{DmaAliasResolve(ep, br, 1u)}, u32{ep});
-    EXPECT_EQ(u32{DmaAliasResolve(ep, nullptr, 0u)}, u32{ep});
+    EXPECT_EQ(Resolve(ep, br, 1u), u32{ep});
+    EXPECT_EQ(Resolve(ep, nullptr, 0u), u32{ep});
+    EXPECT_TRUE(DmaAliasResolve(ep, br, 1u, nullptr) == DmaAliasStatus::Untrusted);
 }
 
 void TestBehindPcieToPciBridge()
 {
     // 00:1e.0 PCIe-to-PCI bridge, secondary 0x05; device 05:01.0 -> 05:00.0.
     const DmaAliasBridge br[] = {Bridge(0x00u, 0x1Eu, 0x05u, 0x05u, DmaAliasBridgeKind::PcieToPci)};
-    EXPECT_EQ(u32{DmaAliasResolve(DmaAliasEncodeBdf(0x05u, 0x01u, 0u), br, 1u)}, 0x0500u);
+    EXPECT_EQ(Resolve(DmaAliasEncodeBdf(0x05u, 0x01u, 0u), br, 1u), 0x0500u);
     // The function at 05:00.0 itself resolves to its own id (== the alias).
-    EXPECT_EQ(u32{DmaAliasResolve(0x0500u, br, 1u)}, 0x0500u);
+    EXPECT_EQ(Resolve(0x0500u, br, 1u), 0x0500u);
 }
 
 void TestConventionalUnderPcieToPci()
@@ -65,7 +85,7 @@ void TestConventionalUnderPcieToPci()
         Bridge(0x02u, 0x03u, 0x03u, 0x03u, DmaAliasBridgeKind::OwnId),
     };
     // Topmost substitution: the PCIe-to-PCI bridge's (secondary 2, 00.0).
-    EXPECT_EQ(u32{DmaAliasResolve(DmaAliasEncodeBdf(0x03u, 0x04u, 0u), br, 3u)}, 0x0200u);
+    EXPECT_EQ(Resolve(DmaAliasEncodeBdf(0x03u, 0x04u, 0u), br, 3u), 0x0200u);
 }
 
 void TestConventionalOnlyChain()
@@ -75,23 +95,123 @@ void TestConventionalOnlyChain()
         Bridge(0x04u, 0x02u, 0x05u, 0x05u, DmaAliasBridgeKind::OwnId),
         Bridge(0x00u, 0x1Eu, 0x04u, 0x05u, DmaAliasBridgeKind::OwnId),
     };
-    EXPECT_EQ(u32{DmaAliasResolve(DmaAliasEncodeBdf(0x05u, 0x07u, 1u), br, 2u)}, u32{DmaAliasEncodeBdf(0, 0x1Eu, 0)});
+    EXPECT_EQ(Resolve(DmaAliasEncodeBdf(0x05u, 0x07u, 1u), br, 2u), u32{DmaAliasEncodeBdf(0, 0x1Eu, 0)});
 }
 
-void TestMalformedTopologyTerminates()
+void TestWideHotplugWindowStillResolves()
 {
-    // Bridge claiming its own bus as secondary, and a 2-cycle.
+    // A root port that reserves buses 1..0x10 for hot-plug; a PCIe-to-PCI
+    // bridge at 01:00.0 owns bus 2. Nesting holds, so the alias resolves.
+    const DmaAliasBridge br[] = {
+        Bridge(0x00u, 0x1Cu, 0x01u, 0x10u, DmaAliasBridgeKind::PcieForwarding),
+        Bridge(0x01u, 0x00u, 0x02u, 0x02u, DmaAliasBridgeKind::PcieToPci),
+    };
+    EXPECT_EQ(Resolve(DmaAliasEncodeBdf(0x02u, 0x01u, 0u), br, 2u), 0x0200u);
+}
+
+void TestMalformedTopologyRefused()
+{
+    // Bridge claiming its own bus as secondary.
     const DmaAliasBridge self_loop[] = {Bridge(0x03u, 0x00u, 0x03u, 0x03u, DmaAliasBridgeKind::OwnId)};
-    EXPECT_EQ(u32{DmaAliasResolve(DmaAliasEncodeBdf(0x03u, 0x01u, 0u), self_loop, 1u)}, 0x0300u);
+    EXPECT_EQ(Resolve(DmaAliasEncodeBdf(0x03u, 0x01u, 0u), self_loop, 1u), kUntrusted);
+    // A 2-cycle: each claims the other's bus.
     const DmaAliasBridge cycle[] = {
         Bridge(0x07u, 0x00u, 0x08u, 0x08u, DmaAliasBridgeKind::PcieForwarding),
         Bridge(0x08u, 0x00u, 0x07u, 0x07u, DmaAliasBridgeKind::PcieForwarding),
     };
-    const u16 dev = DmaAliasEncodeBdf(0x08u, 0x02u, 0u);
-    EXPECT_EQ(u32{DmaAliasResolve(dev, cycle, 2u)}, u32{dev}); // bounded, forwarding keeps the id
-    // Unconfigured bridge (secondary 0) is never a parent.
+    EXPECT_EQ(Resolve(DmaAliasEncodeBdf(0x08u, 0x02u, 0u), cycle, 2u), kUntrusted);
+    // Subordinate below secondary.
+    const DmaAliasBridge inverted[] = {Bridge(0x00u, 0x1Cu, 0x05u, 0x04u, DmaAliasBridgeKind::PcieToPci)};
+    EXPECT_EQ(Resolve(DmaAliasEncodeBdf(0x05u, 0x01u, 0u), inverted, 1u), kUntrusted);
+    // Unconfigured bridge (secondary 0) claims nothing and is never a parent.
     const DmaAliasBridge unconfigured[] = {Bridge(0x00u, 0x02u, 0x00u, 0x00u, DmaAliasBridgeKind::PcieToPci)};
-    EXPECT_EQ(u32{DmaAliasResolve(0x0010u, unconfigured, 1u)}, 0x0010u);
+    EXPECT_EQ(Resolve(0x0010u, unconfigured, 1u), 0x0010u);
+}
+
+// Reviewer case: root port P1 00:1c.0 (bus 1) holds hostile H at 01:00.0, a
+// "conventional bridge" (type 1, class 06/04, no PCIe cap) whose bus-number
+// register claims secondary 2; root port P2 00:1d.0 owns bus 2 with an NVMe
+// at 02:00.0. Pre-fix the first claimant in table order won and the NVMe
+// resolved to H's own id (0x0100). Refused in every table order.
+void TestDuplicateClaimantRefused()
+{
+    const DmaAliasBridge p1 = Bridge(0x00u, 0x1Cu, 0x01u, 0x01u, DmaAliasBridgeKind::PcieForwarding);
+    const DmaAliasBridge h = Bridge(0x01u, 0x00u, 0x02u, 0x02u, DmaAliasBridgeKind::OwnId);
+    const DmaAliasBridge p2 = Bridge(0x00u, 0x1Du, 0x02u, 0x02u, DmaAliasBridgeKind::PcieForwarding);
+    const u16 nvme = DmaAliasEncodeBdf(0x02u, 0x00u, 0u);
+    const DmaAliasBridge dfs_order[] = {p1, h, p2};
+    EXPECT_EQ(Resolve(nvme, dfs_order, 3u), kUntrusted);
+    const DmaAliasBridge parent_first[] = {p2, p1, h};
+    EXPECT_EQ(Resolve(nvme, parent_first, 3u), kUntrusted);
+    // H inside a wide hot-plug window (so its own range check passes): the
+    // second claim of bus 2 alone still refuses.
+    const DmaAliasBridge wide_p1 = Bridge(0x00u, 0x1Cu, 0x01u, 0x10u, DmaAliasBridgeKind::PcieForwarding);
+    const DmaAliasBridge in_window[] = {wide_p1, h, p2};
+    EXPECT_EQ(Resolve(nvme, in_window, 3u), kUntrusted);
+    // Without H the same NVMe resolves to its own id.
+    const DmaAliasBridge clean[] = {p1, p2};
+    EXPECT_EQ(Resolve(nvme, clean, 2u), u32{nvme});
+}
+
+// Reviewer legacy-walk case: legacy function at 04:00.0 behind conventional
+// 00:1e.0 (bus 4) while H at 01:00.0 also claims bus 4. Refused (pre-fix H's
+// id 0x0100 got the legacy identity mapping).
+void TestDuplicateClaimantLegacyRefused()
+{
+    const DmaAliasBridge br[] = {
+        Bridge(0x00u, 0x1Cu, 0x01u, 0x01u, DmaAliasBridgeKind::PcieForwarding),
+        Bridge(0x01u, 0x00u, 0x04u, 0x04u, DmaAliasBridgeKind::OwnId),
+        Bridge(0x00u, 0x1Eu, 0x04u, 0x04u, DmaAliasBridgeKind::OwnId),
+    };
+    EXPECT_EQ(Resolve(DmaAliasEncodeBdf(0x04u, 0x00u, 0u), br, 3u), kUntrusted);
+}
+
+// Out-of-range claimants: the only claimant of the victim's bus, but its
+// window does not nest inside the window of the bridge above it.
+void TestOutOfRangeClaimantRefused()
+{
+    // H at 01:00.0 under P1 (window 1..1) claims bus 3.
+    const DmaAliasBridge sec_outside[] = {
+        Bridge(0x00u, 0x1Cu, 0x01u, 0x01u, DmaAliasBridgeKind::PcieForwarding),
+        Bridge(0x01u, 0x00u, 0x03u, 0x03u, DmaAliasBridgeKind::OwnId),
+    };
+    EXPECT_EQ(Resolve(DmaAliasEncodeBdf(0x03u, 0x00u, 0u), sec_outside, 2u), kUntrusted);
+    // H's secondary is inside P1's window (1..4) but its subordinate is not.
+    const DmaAliasBridge sub_outside[] = {
+        Bridge(0x00u, 0x1Cu, 0x01u, 0x04u, DmaAliasBridgeKind::PcieForwarding),
+        Bridge(0x01u, 0x00u, 0x03u, 0x09u, DmaAliasBridgeKind::OwnId),
+    };
+    EXPECT_EQ(Resolve(DmaAliasEncodeBdf(0x03u, 0x00u, 0u), sub_outside, 2u), kUntrusted);
+    // The only claimant of bus 1 sits on bus 2: its window is not above it.
+    const DmaAliasBridge not_above[] = {Bridge(0x02u, 0x00u, 0x01u, 0x01u, DmaAliasBridgeKind::OwnId)};
+    EXPECT_EQ(Resolve(DmaAliasEncodeBdf(0x01u, 0x05u, 0u), not_above, 1u), kUntrusted);
+}
+
+// Reviewer root-bus case: the victim sits on a second root bus 0x40 (no real
+// parent at all); H at 01:00.0 claims 0x40. Pre-fix: alias 0x0100 in any
+// table order.
+void TestRootBusVictimRefused()
+{
+    const DmaAliasBridge br[] = {
+        Bridge(0x00u, 0x1Cu, 0x01u, 0x01u, DmaAliasBridgeKind::PcieForwarding),
+        Bridge(0x01u, 0x00u, 0x40u, 0x40u, DmaAliasBridgeKind::OwnId),
+    };
+    const u16 victim = DmaAliasEncodeBdf(0x40u, 0x03u, 0u);
+    EXPECT_EQ(Resolve(victim, br, 2u), kUntrusted);
+    // Without H the root-bus victim keeps its own id.
+    EXPECT_EQ(Resolve(victim, br, 1u), u32{victim});
+}
+
+// A type-1 function that is not class 06h/04h is never accepted as a parent.
+void TestNonBridgeClassRefused()
+{
+    DmaAliasBridge odd = Bridge(0x00u, 0x05u, 0x06u, 0x06u, DmaAliasBridgeKind::OwnId);
+    odd.class_code = 0x08u;
+    odd.subclass = 0x80u;
+    EXPECT_EQ(Resolve(DmaAliasEncodeBdf(0x06u, 0x00u, 0u), &odd, 1u), kUntrusted);
+    odd.class_code = kDmaAliasClassBridge;
+    odd.subclass = 0x07u; // CardBus class on a type-1 header
+    EXPECT_EQ(Resolve(DmaAliasEncodeBdf(0x06u, 0x00u, 0u), &odd, 1u), kUntrusted);
 }
 
 } // namespace
@@ -103,6 +223,12 @@ int main()
     TestBehindPcieToPciBridge();
     TestConventionalUnderPcieToPci();
     TestConventionalOnlyChain();
-    TestMalformedTopologyTerminates();
+    TestWideHotplugWindowStillResolves();
+    TestMalformedTopologyRefused();
+    TestDuplicateClaimantRefused();
+    TestDuplicateClaimantLegacyRefused();
+    TestOutOfRangeClaimantRefused();
+    TestRootBusVictimRefused();
+    TestNonBridgeClassRefused();
     return ::duetos_host_test::finish_main("test_pci_dma_alias");
 }

@@ -792,8 +792,10 @@ u8 PciFindCapability(DeviceAddress addr, u8 cap_id)
 DmaAliasBridge PciDescribeDmaAliasBridge(DeviceAddress bridge)
 {
     // Type-1 Bus Number register: primary [7:0], secondary [15:8],
-    // subordinate [23:16].
+    // subordinate [23:16]. Class register: base class [31:24], subclass
+    // [23:16].
     const u32 buses = PciConfigRead32(bridge, 0x18);
+    const u32 class_reg = PciConfigRead32(bridge, 0x08);
     const u8 pcie_cap = PciFindCapability(bridge, kDmaAliasPciCapIdPcie);
     u8 port_type = 0u;
     if (pcie_cap != 0u)
@@ -805,30 +807,38 @@ DmaAliasBridge PciDescribeDmaAliasBridge(DeviceAddress bridge)
     out.bdf = DmaAliasEncodeBdf(bridge.bus, bridge.device, bridge.function);
     out.secondary_bus = static_cast<u8>((buses >> 8u) & 0xFFu);
     out.subordinate_bus = static_cast<u8>((buses >> 16u) & 0xFFu);
+    out.class_code = static_cast<u8>((class_reg >> 24u) & 0xFFu);
+    out.subclass = static_cast<u8>((class_reg >> 16u) & 0xFFu);
     out.kind = DmaAliasClassifyBridge(pcie_cap != 0u, port_type);
     return out;
 }
 
-bool PciDmaAlias(DeviceAddress addr, DeviceAddress* alias_out)
+PciDmaAliasResult PciDmaAlias(DeviceAddress addr, DeviceAddress* alias_out)
 {
     if (alias_out == nullptr)
     {
-        return false;
+        return PciDmaAliasResult::Untrusted;
     }
-    // 128 * 6 B on the stack; called from driver probe (task context).
+    const u64 device_count = PciDeviceCount();
+    if (device_count >= kMaxDevices)
+    {
+        // CacheDevice dropped every function past the cap: a second claimant
+        // of a bus may be among them, so uniqueness cannot be proven.
+        return PciDmaAliasResult::Untrusted;
+    }
+    // 128 * 7 B on the stack; called from driver probe (task context).
     DmaAliasBridge bridges[kMaxDevices] = {};
     u32 count = 0u;
-    const u64 device_count = PciDeviceCount();
-    for (u64 i = 0; i < device_count && count < kMaxDevices; ++i)
+    for (u64 i = 0; i < device_count; ++i)
     {
         Device d{};
         if (!PciDeviceSnapshot(i, &d))
         {
-            // A rescan is rewriting the table: report no alias (the own id
-            // stays attached; fail closed rather than resolve over half a
-            // topology).
-            return false;
+            // A rescan is rewriting the table: the topology is unknown.
+            return PciDmaAliasResult::Busy;
         }
+        // Every type-1 function, whatever its class: DmaAliasResolve needs
+        // all claimants of a bus to refuse a duplicate.
         if ((d.header_type & 0x7Fu) != kDmaAliasHeaderTypeBridge)
         {
             continue;
@@ -836,16 +846,20 @@ bool PciDmaAlias(DeviceAddress addr, DeviceAddress* alias_out)
         bridges[count++] = PciDescribeDmaAliasBridge(d.addr);
     }
     const u16 own = DmaAliasEncodeBdf(addr.bus, addr.device, addr.function);
-    const u16 alias = DmaAliasResolve(own, bridges, count);
+    u16 alias = own;
+    if (DmaAliasResolve(own, bridges, count, &alias) != DmaAliasStatus::Resolved)
+    {
+        return PciDmaAliasResult::Untrusted;
+    }
     if (alias == own)
     {
-        return false;
+        return PciDmaAliasResult::OwnId;
     }
     *alias_out = DeviceAddress{.bus = static_cast<u8>(alias >> 8u),
                                .device = static_cast<u8>((alias >> 3u) & 0x1Fu),
                                .function = static_cast<u8>(alias & 0x7u),
                                ._pad = 0u};
-    return true;
+    return PciDmaAliasResult::Alias;
 }
 
 u16 PciFindExtCapability(DeviceAddress addr, u16 ext_cap_id)

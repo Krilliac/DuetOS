@@ -5,6 +5,7 @@
 #include "drivers/iommu/ivrs.h"
 #include "drivers/iommu/vtd.h"
 #include "drivers/iommu/vtd_paging.h"
+#include "drivers/pci/pci_dma_alias.h"
 #include "mm/dma.h"
 #if !defined(DUETOS_HOST_TEST)
 #include "arch/x86_64/serial.h"
@@ -2266,8 +2267,10 @@ struct DmaIdClaim
     u16 segment;
     u16 device_bdf;
     u16 alias_bdf;    // == device_bdf when the function has no alias
-    u16 handle;       // own domain id; 0 while the attach (or a failed detach) holds the ids
-    u16 alias_domain; // 0 = no alias domain
+    u16 handle;       // own domain id; 0 while the attach holds the ids
+    u16 alias_domain; // 0 = no alias domain (or it is already destroyed)
+    bool detach_busy;    // a DmaOpsDetach is tearing the domains down
+    bool detach_pending; // a detach failed: ids stay reserved until a retry succeeds
 };
 
 constinit DmaIdClaim g_dma_id_claims[kIommuMaxDeviceDomains]{};
@@ -2298,33 +2301,68 @@ struct HostAlias
     u16 alias_bdf;
 };
 HostAlias g_host_aliases[kHostAliasSlots]{};
+// When non-empty, ResolveDmaAlias runs the real resolver over this table for
+// a function with no HostAlias override (IommuSetDmaAliasBridgesForHostTest).
+constexpr u32 kHostAliasBridgeSlots = 16u;
+pci::DmaAliasBridge g_host_alias_bridges[kHostAliasBridgeSlots]{};
+u32 g_host_alias_bridge_count = 0u;
+bool g_host_alias_topology_busy = false;
 #endif
 
-// True (and *alias_bdf set) when DMA from (bus, dev, func) reaches the IOMMU
-// with a requester id other than its own.
-bool ResolveDmaAlias(u16 segment, u8 bus, u8 dev, u8 func, u16* alias_bdf)
+enum class AliasLookup : u8
+{
+    OwnId,     // DMA carries the function's own id
+    Alias,     // *alias_bdf set: DMA carries this other id
+    Busy,      // topology unreadable right now (rescan in flight)
+    Untrusted, // duplicate / out-of-range bus claims, or a truncated table
+};
+
+// Requester id DMA from (bus, dev, func) reaches the IOMMU with. Busy and
+// Untrusted mean the alias is unknown; the caller refuses the attach (the
+// own id alone would leave the real alias id free for another function).
+AliasLookup ResolveDmaAlias(u16 segment, u8 bus, u8 dev, u8 func, u16* alias_bdf)
 {
 #if defined(DUETOS_HOST_TEST)
     (void)segment;
     const u16 bdf = EncodeBdf(bus, dev, func);
+    if (g_host_alias_topology_busy)
+        return AliasLookup::Busy;
     for (const HostAlias& h : g_host_aliases)
     {
         if (h.used && h.bdf == bdf)
         {
             *alias_bdf = h.alias_bdf;
-            return h.alias_bdf != bdf;
+            return h.alias_bdf != bdf ? AliasLookup::Alias : AliasLookup::OwnId;
         }
     }
-    return false;
+    if (g_host_alias_bridge_count == 0u)
+        return AliasLookup::OwnId;
+    u16 alias = bdf;
+    if (pci::DmaAliasResolve(bdf, g_host_alias_bridges, g_host_alias_bridge_count, &alias) !=
+        pci::DmaAliasStatus::Resolved)
+        return AliasLookup::Untrusted;
+    if (alias == bdf)
+        return AliasLookup::OwnId;
+    *alias_bdf = alias;
+    return AliasLookup::Alias;
 #else
     // The PCI layer walks segment group 0 only; no driver binds elsewhere.
     if (segment != 0u)
-        return false;
+        return AliasLookup::OwnId;
     pci::DeviceAddress alias{};
-    if (!pci::PciDmaAlias(pci::DeviceAddress{bus, dev, func, 0u}, &alias))
-        return false;
-    *alias_bdf = EncodeBdf(alias.bus, alias.device, alias.function);
-    return true;
+    switch (pci::PciDmaAlias(pci::DeviceAddress{bus, dev, func, 0u}, &alias))
+    {
+    case pci::PciDmaAliasResult::OwnId:
+        return AliasLookup::OwnId;
+    case pci::PciDmaAliasResult::Alias:
+        *alias_bdf = EncodeBdf(alias.bus, alias.device, alias.function);
+        return AliasLookup::Alias;
+    case pci::PciDmaAliasResult::Busy:
+        return AliasLookup::Busy;
+    case pci::PciDmaAliasResult::Untrusted:
+        return AliasLookup::Untrusted;
+    }
+    return AliasLookup::Untrusted;
 #endif
 }
 
@@ -2378,7 +2416,7 @@ ClaimResult ClaimDmaIds(u16 segment, u16 bdf, u16 alias_bdf, u16* existing_handl
     {
         if (c.used && c.segment == segment && c.device_bdf == bdf)
         {
-            if (c.handle != 0u && c.alias_bdf == alias_bdf)
+            if (c.handle != 0u && !c.detach_busy && !c.detach_pending && c.alias_bdf == alias_bdf)
             {
                 *existing_handle = c.handle; // idempotent re-attach, as before aliasing
                 return ClaimResult::Existing;
@@ -2397,7 +2435,7 @@ ClaimResult ClaimDmaIds(u16 segment, u16 bdf, u16 alias_bdf, u16* existing_handl
     {
         if (!c.used)
         {
-            c = DmaIdClaim{true, segment, bdf, alias_bdf, 0u, 0u};
+            c = DmaIdClaim{true, segment, bdf, alias_bdf, 0u, 0u, false, false};
             return ClaimResult::Claimed;
         }
     }
@@ -2434,6 +2472,8 @@ void DropDmaIds(u16 segment, u16 bdf)
 
 u16 AliasDomainOf(u16 handle)
 {
+    if (handle == 0u)
+        return 0u; // an attach in progress, never a live DMA handle
     AliasLockGuard g;
     for (const DmaIdClaim& c : g_dma_id_claims)
     {
@@ -2472,6 +2512,10 @@ void ResetDmaAliasStateForHostTest()
 {
     for (HostAlias& h : g_host_aliases)
         h = HostAlias{};
+    for (pci::DmaAliasBridge& b : g_host_alias_bridges)
+        b = pci::DmaAliasBridge{};
+    g_host_alias_bridge_count = 0u;
+    g_host_alias_topology_busy = false;
     AliasLockGuard g;
     for (DmaIdClaim& c : g_dma_id_claims)
         c = DmaIdClaim{};
@@ -2501,7 +2545,20 @@ void LogDmaRefusal(const char* what, u16 bdf, u16 alias_bdf, const char* tag)
 {
     const u16 bdf = EncodeBdf(bus, dev, func);
     u16 alias_bdf = bdf;
-    if (!ResolveDmaAlias(segment, bus, dev, func, &alias_bdf))
+    const AliasLookup lookup = ResolveDmaAlias(segment, bus, dev, func, &alias_bdf);
+    if (lookup == AliasLookup::Busy || lookup == AliasLookup::Untrusted)
+    {
+        // Fail closed: without the alias the own-id attach would leave the
+        // id this function's DMA really carries unclaimed.
+#if !defined(DUETOS_HOST_TEST)
+        LogDmaRefusal(lookup == AliasLookup::Busy ? "[iommu] domain REFUSED (PCI rescan in flight) bdf="
+                                                  : "[iommu] domain REFUSED (untrusted bridge topology) bdf=",
+                      bdf, bdf, tag);
+#endif
+        return ::duetos::core::Err{lookup == AliasLookup::Busy ? ::duetos::core::ErrorCode::Busy
+                                                               : ::duetos::core::ErrorCode::Corrupt};
+    }
+    if (lookup == AliasLookup::OwnId)
         alias_bdf = bdf;
 
     u16 existing = 0u;
@@ -2603,22 +2660,35 @@ void LogDmaRefusal(const char* what, u16 bdf, u16 alias_bdf, const char* tag)
     return r;
 }
 
+// A domain this detach no longer has to destroy: destroyed now, or already
+// gone (NotFound: an earlier attempt released the slot, e.g. after a failed
+// flush quarantined the domain id).
+bool DomainGone(const ::duetos::core::Result<void>& r)
+{
+    return r.has_value() || r.error() == ::duetos::core::ErrorCode::NotFound;
+}
+
 ::duetos::core::Result<void> DmaOpsDetach(u16 domain)
 {
     u16 segment = 0u;
     u16 bdf = 0u;
     u16 alias_domain = 0u;
     bool claimed = false;
+    if (domain != 0u)
     {
         AliasLockGuard g;
         for (DmaIdClaim& c : g_dma_id_claims)
         {
             if (c.used && c.handle == domain)
             {
+                if (c.detach_busy)
+                    return ::duetos::core::Err{::duetos::core::ErrorCode::Busy}; // peer detach in flight
                 segment = c.segment;
                 bdf = c.device_bdf;
                 alias_domain = c.alias_domain;
-                c.handle = 0u; // ids stay reserved until both domains are gone
+                // The handle stays so a retry after a failure finds the claim;
+                // ids stay reserved until both domains are gone.
+                c.detach_busy = true;
                 claimed = true;
                 break;
             }
@@ -2628,11 +2698,40 @@ void LogDmaRefusal(const char* what, u16 bdf, u16 alias_bdf, const char* tag)
     if (alias_domain != 0u)
         a = IommuDestroyDeviceDomain(alias_domain, IommuDetachMode::FailClosed);
     auto r = IommuDestroyDeviceDomain(domain, IommuDetachMode::FailClosed);
-    if (claimed && a.has_value() && r.has_value())
-        DropDmaIds(segment, bdf);
-    if (!a.has_value())
+    if (!claimed)
+    {
+        if (!a.has_value())
+            return a;
+        return r;
+    }
+    const bool alias_gone = alias_domain == 0u || DomainGone(a);
+    const bool own_gone = DomainGone(r);
+    {
+        AliasLockGuard g;
+        for (DmaIdClaim& c : g_dma_id_claims)
+        {
+            if (c.used && c.segment == segment && c.device_bdf == bdf && c.handle == domain)
+            {
+                if (alias_gone && own_gone)
+                {
+                    c = DmaIdClaim{};
+                }
+                else
+                {
+                    if (alias_gone)
+                        c.alias_domain = 0u;
+                    c.detach_busy = false;
+                    c.detach_pending = true;
+                }
+                break;
+            }
+        }
+    }
+    if (!alias_gone)
         return a;
-    return r;
+    if (!own_gone)
+        return r;
+    return {};
 }
 
 constexpr ::duetos::mm::DmaIommuOps kDmaIommuOps{&DmaOpsAttach, &DmaOpsMap, &DmaOpsUnmap, &DmaOpsDetach};
@@ -2868,11 +2967,14 @@ u32 IommuAssignLegacyIdentityDevices()
     const IommuVendor v = IommuDetectedVendor();
     const bool use_vtd = (v == IommuVendor::Intel) || (v == IommuVendor::Both && VtdAvailable());
     u32 assigned = 0u;
-    // Bridges seen so far, for requester-id alias resolution. Firmware numbers
-    // a bridge's secondary bus above its own, so this ascending walk has every
-    // parent of a function collected before it reaches the function.
+    // Pass 1: every type-1 function of the segment, whatever its class.
+    // DmaAliasResolve refuses a bus with two claimants, so it needs the whole
+    // table before any function is resolved (an ascending one-pass walk
+    // would accept a lower-numbered hostile claimant before the real parent
+    // is seen). Past kMaxDevices the table is incomplete: no alias identity.
     pci::DmaAliasBridge bridges[pci::kMaxDevices] = {};
     u32 bridge_count = 0u;
+    bool bridges_complete = true;
     for (u32 bus = 0u; bus < 256u; ++bus)
     {
         for (u8 dev = 0u; dev < 32u; ++dev)
@@ -2886,9 +2988,29 @@ u32 IommuAssignLegacyIdentityDevices()
                 const pci::DeviceAddress a{static_cast<u8>(bus), dev, func, 0u};
                 if ((pci::PciConfigRead32(a, 0x00u) & 0xFFFFu) == 0xFFFFu)
                     continue;
-                if ((pci::PciConfigRead8(a, 0x0Eu) & 0x7Fu) == pci::kDmaAliasHeaderTypeBridge &&
-                    bridge_count < pci::kMaxDevices)
+                if ((pci::PciConfigRead8(a, 0x0Eu) & 0x7Fu) != pci::kDmaAliasHeaderTypeBridge)
+                    continue;
+                if (bridge_count < pci::kMaxDevices)
                     bridges[bridge_count++] = pci::PciDescribeDmaAliasBridge(a);
+                else
+                    bridges_complete = false;
+            }
+        }
+    }
+    // Pass 2: identity for the unconverted functions.
+    for (u32 bus = 0u; bus < 256u; ++bus)
+    {
+        for (u8 dev = 0u; dev < 32u; ++dev)
+        {
+            const pci::DeviceAddress f0{static_cast<u8>(bus), dev, 0u, 0u};
+            if ((pci::PciConfigRead32(f0, 0x00u) & 0xFFFFu) == 0xFFFFu)
+                continue;
+            const bool multi = (pci::PciConfigRead8(f0, 0x0Eu) & 0x80u) != 0u;
+            for (u8 func = 0u; func < (multi ? 8u : 1u); ++func)
+            {
+                const pci::DeviceAddress a{static_cast<u8>(bus), dev, func, 0u};
+                if ((pci::PciConfigRead32(a, 0x00u) & 0xFFFFu) == 0xFFFFu)
+                    continue;
                 const u16 vendor_id = static_cast<u16>(pci::PciConfigRead32(a, 0x00u) & 0xFFFFu);
                 const u32 cls = pci::PciConfigRead32(a, 0x08u);
                 const u8 class_code = static_cast<u8>(cls >> 24u);
@@ -2919,8 +3041,19 @@ u32 IommuAssignLegacyIdentityDevices()
                     // function's DMA really carries.
                     if (!RecordLegacyAlias(bdf))
                         KLOG_WARN_V("iommu", "legacy identity id not reserved (table full or shared), bdf", bdf);
-                    const u16 alias = pci::DmaAliasResolve(bdf, bridges, bridge_count);
-                    if (alias != bdf && RecordLegacyAlias(alias))
+                    u16 alias = bdf;
+                    const bool trusted =
+                        bridges_complete && pci::DmaAliasResolve(bdf, bridges, bridge_count, &alias) ==
+                                                pci::DmaAliasStatus::Resolved;
+                    if (!trusted)
+                    {
+                        // Fail closed: no identity at an id a device-controlled
+                        // bus-number register may have named.
+                        arch::SerialWrite("[iommu] legacy-identity alias REFUSED (untrusted bridge topology) bdf=");
+                        SerialWriteBdf(bdf);
+                        arch::SerialWrite("\n");
+                    }
+                    else if (alias != bdf && RecordLegacyAlias(alias))
                     {
                         auto ar = use_vtd ? vtd_paging::VtdAssignLegacyIdentity(static_cast<u8>(alias >> 8u),
                                                                                 static_cast<u8>((alias >> 3u) & 0x1Fu),
@@ -2954,6 +3087,18 @@ void IommuSetDmaAliasForHostTest(u16 bdf, u16 alias_bdf)
             return;
         }
     }
+}
+
+void IommuSetDmaAliasBridgesForHostTest(const pci::DmaAliasBridge* bridges, u32 count)
+{
+    g_host_alias_bridge_count = 0u;
+    for (u32 i = 0u; bridges != nullptr && i < count && i < kHostAliasBridgeSlots; ++i)
+        g_host_alias_bridges[g_host_alias_bridge_count++] = bridges[i];
+}
+
+void IommuSetDmaAliasTopologyBusyForHostTest(bool busy)
+{
+    g_host_alias_topology_busy = busy;
 }
 
 u16 IommuDmaAliasDomainForHostTest(u16 handle)

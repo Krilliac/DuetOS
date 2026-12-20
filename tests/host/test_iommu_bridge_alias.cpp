@@ -5,7 +5,9 @@
 // and must refuse, fail closed, any attach that would let two functions share
 // a requester id: a sibling behind the same bridge, the function that really
 // sits at the alias id (either attach order), or an id the legacy-identity
-// walk already gave identity.
+// walk already gave identity. Over the real resolver, a topology a hostile
+// function can forge (a second claimant of a bus) and an unreadable topology
+// (rescan in flight) refuse the attach.
 //
 // iommu.cpp is #included (the alias link table and DmaOps* are file-local)
 // over the real VT-d host backend; translation is checked with the real
@@ -60,6 +62,7 @@ namespace
 
 using namespace duetos;
 using namespace duetos::drivers::iommu;
+namespace pci = duetos::drivers::pci;
 
 constexpr u32 kFrames = 512u;
 constexpr u64 kBasePhys = 0x0000000010000000ULL;
@@ -299,6 +302,102 @@ void TestAliasMapFailureRollsBack()
     EXPECT_FALSE(Translates(0x05u, 0x00u, 0u, kBufA));
 }
 
+pci::DmaAliasBridge HostBridge(u8 bus, u8 dev, u8 sec, u8 sub, pci::DmaAliasBridgeKind kind)
+{
+    pci::DmaAliasBridge b{};
+    b.bdf = pci::DmaAliasEncodeBdf(bus, dev, 0u);
+    b.secondary_bus = sec;
+    b.subordinate_bus = sub;
+    b.class_code = pci::kDmaAliasClassBridge;
+    b.subclass = pci::kDmaAliasSubclassPciToPci;
+    b.kind = kind;
+    return b;
+}
+
+// Reviewer PoC topology through the real resolver: hostile H at 01:00.0 under
+// root port 00:1c.0 claims bus 2, which root port 00:1d.0 really owns, and an
+// NVMe at 02:00.0 attaches. Pre-fix: the attach succeeded with a mirrored
+// domain at H's id 01:00.0, so H could DMA into every NVMe buffer. Post-fix:
+// refused (Corrupt), no domain anywhere, nothing reachable from H's id.
+void TestHostileBridgeClaimRefused()
+{
+    ASSERT_TRUE(SetUp());
+    const pci::DmaAliasBridge topo[] = {
+        HostBridge(0x00u, 0x1Cu, 0x01u, 0x01u, pci::DmaAliasBridgeKind::PcieForwarding),
+        HostBridge(0x01u, 0x00u, 0x02u, 0x02u, pci::DmaAliasBridgeKind::OwnId), // H
+        HostBridge(0x00u, 0x1Du, 0x02u, 0x02u, pci::DmaAliasBridgeKind::PcieForwarding),
+    };
+    IommuSetDmaAliasBridgesForHostTest(topo, 3u);
+
+    auto nvme = DmaOpsAttach(0u, 0x02u, 0x00u, 0u, "test-nvme");
+    EXPECT_FALSE(nvme.has_value());
+    if (!nvme.has_value())
+        EXPECT_TRUE(nvme.error() == core::ErrorCode::Corrupt);
+    EXPECT_EQ(SlotsInUse(), 0u);
+    if (nvme.has_value())
+    {
+        // Pre-fix path: show the leak the refusal closes.
+        ASSERT_TRUE(DmaOpsMap(nvme.value(), kBufA, 0x1000u, true).has_value());
+        EXPECT_FALSE(Translates(0x01u, 0x00u, 0u, kBufA)); // H reaches the NVMe buffer
+    }
+    // The refused attach reserved nothing: H itself and an unrelated function
+    // still attach with their own ids.
+    auto other = DmaOpsAttach(0u, 0x01u, 0x00u, 0u, "test-h");
+    EXPECT_TRUE(other.has_value());
+}
+
+// The same resolver over a well-formed topology still yields the alias.
+void TestRealResolverAliasStillAttaches()
+{
+    ASSERT_TRUE(SetUp());
+    const pci::DmaAliasBridge topo[] = {
+        HostBridge(0x00u, 0x1Eu, 0x05u, 0x05u, pci::DmaAliasBridgeKind::PcieToPci),
+    };
+    IommuSetDmaAliasBridgesForHostTest(topo, 1u);
+    auto h = DmaOpsAttach(0u, 0x05u, 0x01u, 0u, "test-a");
+    ASSERT_TRUE(h.has_value());
+    EXPECT_EQ(SlotsInUse(), 2u);
+    ASSERT_TRUE(DmaOpsMap(h.value(), kBufA, 0x1000u, true).has_value());
+    EXPECT_TRUE(Translates(0x05u, 0x00u, 0u, kBufA));
+}
+
+// A rescan in flight: the alias is unknown, so the attach is refused (Busy)
+// instead of attaching the own id and leaving the alias id unclaimed.
+void TestTopologyBusyRefused()
+{
+    ASSERT_TRUE(SetUp());
+    IommuSetDmaAliasTopologyBusyForHostTest(true);
+    auto a = DmaOpsAttach(0u, 0x05u, 0x01u, 0u, "test-a");
+    EXPECT_FALSE(a.has_value());
+    if (!a.has_value())
+        EXPECT_TRUE(a.error() == core::ErrorCode::Busy);
+    EXPECT_EQ(SlotsInUse(), 0u);
+    IommuSetDmaAliasTopologyBusyForHostTest(false);
+    auto b = DmaOpsAttach(0u, 0x05u, 0x01u, 0u, "test-a");
+    EXPECT_TRUE(b.has_value()); // nothing was left reserved
+}
+
+// A detach whose alias domain is already gone (NotFound) still releases the
+// claim; handle 0 never resolves to an alias domain; the function re-attaches.
+// Pre-fix the claim stayed with handle 0 for ever and re-attach was Busy.
+void TestDetachRetryReleasesClaim()
+{
+    ASSERT_TRUE(SetUp());
+    IommuSetDmaAliasForHostTest(0x0608u, 0x0500u);
+    auto h = DmaOpsAttach(0u, 0x06u, 0x01u, 0u, "test-a");
+    ASSERT_TRUE(h.has_value());
+    const u16 alias_domain = IommuDmaAliasDomainForHostTest(h.value());
+    ASSERT_TRUE(alias_domain != 0u);
+    ASSERT_TRUE(IommuDestroyDeviceDomain(alias_domain, IommuDetachMode::FailClosed).has_value());
+
+    EXPECT_TRUE(DmaOpsDetach(h.value()).has_value());
+    EXPECT_EQ(u32{IommuDmaAliasDomainForHostTest(0u)}, 0u);
+    EXPECT_EQ(SlotsInUse(), 0u);
+    auto again = DmaOpsAttach(0u, 0x06u, 0x01u, 0u, "test-a");
+    EXPECT_TRUE(again.has_value());
+    EXPECT_EQ(u32{IommuDmaAliasDomainForHostTest(0u)}, 0u);
+}
+
 } // namespace
 
 int main()
@@ -309,5 +408,9 @@ int main()
     TestAliasEqualsLiveOwnIdRefused();
     TestLegacyAliasRefused();
     TestAliasMapFailureRollsBack();
+    TestHostileBridgeClaimRefused();
+    TestRealResolverAliasStillAttaches();
+    TestTopologyBusyRefused();
+    TestDetachRetryReleasesClaim();
     return ::duetos_host_test::finish_main("test_iommu_bridge_alias");
 }

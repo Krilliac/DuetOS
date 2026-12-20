@@ -3,6 +3,10 @@
 #include "util/result.h"
 #include "util/types.h"
 
+#if defined(DUETOS_HOST_TEST)
+#include "drivers/pci/pci_dma_alias.h"
+#endif
+
 /*
  * DuetOS — vendor-neutral IOMMU facade.
  *
@@ -658,6 +662,12 @@ u64 IommuHostBackendDestroyCountForTest();
 /// Host test: DMA from `bdf` reaches the IOMMU as `alias_bdf` (same id
 /// clears). IommuResetForHostTest drops every injected alias and claim.
 void IommuSetDmaAliasForHostTest(u16 bdf, u16 alias_bdf);
+/// Host test: with no IommuSetDmaAliasForHostTest override for a function,
+/// resolve its alias with the real pci::DmaAliasResolve over `bridges`
+/// (copied, at most 16; count 0 = every function uses its own id).
+void IommuSetDmaAliasBridgesForHostTest(const pci::DmaAliasBridge* bridges, u32 count);
+/// Host test: the PCI device table reads as "rescan in flight" (attach Busy).
+void IommuSetDmaAliasTopologyBusyForHostTest(bool busy);
 /// Host test: alias domain mirrored for DMA handle `handle` (0 = none).
 u16 IommuDmaAliasDomainForHostTest(u16 handle);
 /// Host test: reserve `id` (segment 0) as the legacy-identity walk does.

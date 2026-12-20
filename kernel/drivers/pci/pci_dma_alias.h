@@ -34,6 +34,10 @@ namespace duetos::drivers::pci
 
 inline constexpr u8 kDmaAliasPciCapIdPcie = 0x10u;
 inline constexpr u8 kDmaAliasHeaderTypeBridge = 0x01u;
+// Class code of a PCI-to-PCI bridge (base class 06h, subclass 04h). Only a
+// function with this class is ever accepted as an alias parent.
+inline constexpr u8 kDmaAliasClassBridge = 0x06u;
+inline constexpr u8 kDmaAliasSubclassPciToPci = 0x04u;
 
 // PCIe Capabilities register (cap + 0x02) Device/Port Type, bits 7:4.
 inline constexpr u8 kPcieTypeRootPort = 0x4u;
@@ -42,8 +46,8 @@ inline constexpr u8 kPcieTypeDownstreamPort = 0x6u;
 inline constexpr u8 kPcieTypePcieToPciBridge = 0x7u;
 inline constexpr u8 kPcieTypePciToPcieBridge = 0x8u;
 
-// Walk bound: deeper than any real bridge chain; stops a cyclic or
-// misprogrammed bus-number set from looping.
+// Walk bound: deeper than any real bridge chain. Every accepted hop moves to
+// a strictly lower bus, so the walk ends anyway; the bound only caps work.
 inline constexpr u32 kDmaAliasMaxDepth = 32u;
 
 enum class DmaAliasBridgeKind : u8
@@ -53,12 +57,25 @@ enum class DmaAliasBridgeKind : u8
     OwnId,          // conventional PCI-to-PCI or PCI-to-PCIe: alias = bridge RID
 };
 
+/// One header-type-1 function of the segment. The table handed to
+/// DmaAliasResolve must hold EVERY type-1 function (whatever its class), so
+/// that a second function claiming a bus is seen.
 struct DmaAliasBridge
 {
-    u16 bdf; // the bridge's own requester id
+    u16 bdf; // the function's own requester id
     u8 secondary_bus;
     u8 subordinate_bus;
+    u8 class_code; // config 0x0B
+    u8 subclass;   // config 0x0A
     DmaAliasBridgeKind kind;
+};
+
+enum class DmaAliasStatus : u8
+{
+    Resolved,  // *alias_out is the id the IOMMU sees (may be the function's own)
+    Untrusted, // the bus claims upstream of the function do not form one
+               // well-nested tree: the caller must refuse the attach and grant
+               // no alias identity
 };
 
 inline constexpr u16 DmaAliasEncodeBdf(u8 bus, u8 dev, u8 func)
@@ -84,48 +101,123 @@ inline constexpr DmaAliasBridgeKind DmaAliasClassifyBridge(bool has_pcie_cap, u8
     }
 }
 
-/// Requester id the IOMMU sees for DMA issued by `bdf`, given every type-1
-/// bridge in the segment. Returns `bdf` itself when nothing upstream
-/// rewrites it. Bounded by kDmaAliasMaxDepth hops.
-inline u16 DmaAliasResolve(u16 bdf, const DmaAliasBridge* bridges, u32 count)
+namespace dma_alias_detail
 {
+
+inline constexpr u32 kNoClaimant = 0xFFFFFFFFu;
+inline constexpr u32 kSeveralClaimants = 0xFFFFFFFEu;
+
+/// Index of the one table entry whose secondary bus is `bus`, kNoClaimant
+/// when none, kSeveralClaimants when more than one. Secondary 0 is an
+/// unconfigured bridge (it claims nothing); bus 0 is always a root bus.
+inline u32 FindClaimant(u8 bus, const DmaAliasBridge* bridges, u32 count)
+{
+    u32 found = kNoClaimant;
+    for (u32 i = 0u; i < count; ++i)
+    {
+        if (bridges[i].secondary_bus == 0u || bridges[i].secondary_bus != bus)
+        {
+            continue;
+        }
+        if (found != kNoClaimant)
+        {
+            return kSeveralClaimants;
+        }
+        found = i;
+    }
+    return found;
+}
+
+/// A claimant is trusted as a parent only when it is a PCI-to-PCI bridge by
+/// class, its [secondary, subordinate] window lies above its own bus, and
+/// that window nests inside the window of the one bridge that owns its own
+/// bus ((secondary, subordinate] of that bridge). A function on a root bus
+/// (no claimant for its bus) is checked against its own bus only.
+inline bool ParentTrusted(const DmaAliasBridge& b, const DmaAliasBridge* bridges, u32 count)
+{
+    if (b.class_code != kDmaAliasClassBridge || b.subclass != kDmaAliasSubclassPciToPci)
+    {
+        return false;
+    }
+    const u8 own_bus = static_cast<u8>(b.bdf >> 8u);
+    if (b.secondary_bus <= own_bus || b.subordinate_bus < b.secondary_bus)
+    {
+        return false;
+    }
+    const u32 up = FindClaimant(own_bus, bridges, count);
+    if (up == kSeveralClaimants)
+    {
+        return false;
+    }
+    if (up != kNoClaimant)
+    {
+        const DmaAliasBridge& g = bridges[up];
+        if (b.secondary_bus <= g.secondary_bus || b.subordinate_bus > g.subordinate_bus)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace dma_alias_detail
+
+/// Requester id the IOMMU sees for DMA issued by `bdf`, given every type-1
+/// function in the segment. Resolved with `*alias_out == bdf` when nothing
+/// upstream rewrites it.
+///
+/// Fail closed (Untrusted, `*alias_out = bdf`, which the caller must not
+/// use): a bus upstream of `bdf` claimed by two type-1 functions, a claimant
+/// that is not class 06h/04h, a claimant whose window is not above its own
+/// bus or does not nest inside its parent's window, or a walk deeper than
+/// kDmaAliasMaxDepth. Any of these lets a device-controlled bus-number
+/// register name a requester id the IOMMU would then map the victim's
+/// buffers at, so the attach must be refused instead.
+///
+/// GAP: a type-1 function on a root bus is checked against its own bus only
+/// (root-bus windows come from ACPI _CRS, which this pure walk does not see)
+/// -- revisit when the PCI layer records host-bridge bus ranges.
+inline DmaAliasStatus DmaAliasResolve(u16 bdf, const DmaAliasBridge* bridges, u32 count, u16* alias_out)
+{
+    using namespace dma_alias_detail;
+    if (alias_out == nullptr)
+    {
+        return DmaAliasStatus::Untrusted;
+    }
+    *alias_out = bdf;
+    if (bridges == nullptr)
+    {
+        count = 0u;
+    }
     u16 alias = bdf;
     u8 bus = static_cast<u8>(bdf >> 8u);
-    for (u32 depth = 0u; depth < kDmaAliasMaxDepth && bridges != nullptr; ++depth)
+    for (u32 depth = 0u; depth < kDmaAliasMaxDepth; ++depth)
     {
-        const DmaAliasBridge* parent = nullptr;
-        for (u32 i = 0u; i < count; ++i)
+        const u32 idx = FindClaimant(bus, bridges, count);
+        if (idx == kNoClaimant)
         {
-            // Secondary 0 is an unconfigured bridge; bus 0 is always a root bus.
-            if (bridges[i].secondary_bus != 0u && bridges[i].secondary_bus == bus)
-            {
-                parent = &bridges[i];
-                break;
-            }
+            *alias_out = alias; // reached a root bus
+            return DmaAliasStatus::Resolved;
         }
-        if (parent == nullptr)
+        if (idx == kSeveralClaimants || !ParentTrusted(bridges[idx], bridges, count))
         {
-            break; // reached a root bus
+            return DmaAliasStatus::Untrusted;
         }
-        switch (parent->kind)
+        const DmaAliasBridge& parent = bridges[idx];
+        switch (parent.kind)
         {
         case DmaAliasBridgeKind::PcieToPci:
-            alias = static_cast<u16>(static_cast<u16>(parent->secondary_bus) << 8u);
+            alias = static_cast<u16>(static_cast<u16>(parent.secondary_bus) << 8u);
             break;
         case DmaAliasBridgeKind::OwnId:
-            alias = parent->bdf;
+            alias = parent.bdf;
             break;
         case DmaAliasBridgeKind::PcieForwarding:
             break;
         }
-        const u8 parent_bus = static_cast<u8>(parent->bdf >> 8u);
-        if (parent_bus == bus)
-        {
-            break; // bridge claims its own bus as secondary: malformed
-        }
-        bus = parent_bus;
+        bus = static_cast<u8>(parent.bdf >> 8u); // strictly below `bus` (ParentTrusted)
     }
-    return alias;
+    return DmaAliasStatus::Untrusted;
 }
 
 } // namespace duetos::drivers::pci
