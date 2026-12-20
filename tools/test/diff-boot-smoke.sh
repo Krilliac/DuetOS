@@ -121,15 +121,74 @@ ROWS=(
 #     firmware memory map and boot-time allocations.
 #   * `stack canary randomized (source=...)` follows CPUID (rdseed on
 #     -cpu max, tsc-mixed on qemu64).
-#   * COM1 is shared by every CPU, so a klog line can land in the middle of a
-#     sentinel line; anything after an embedded `[t=...]` stamp on a
-#     non-klog line is cut, and the `[smoke] sched stats at entry:` and
-#     `[smoke] entered SleepAndExit` lines (counts already 0xX-normalised,
-#     torn by the same interleave) are reduced to their prefix.
+#   * COM1 is shared by every CPU, and a sentinel written as several
+#     SerialWrite calls without a SerialLineGuard can be interleaved with
+#     another writer. untangle_serial (below) undoes the two shapes that
+#     interleave produces before the line filter runs; the
+#     `[smoke] sched stats at entry:` and `[smoke] entered SleepAndExit`
+#     lines (counts already 0xX-normalised, torn by two unguarded writers
+#     splicing into each other, which cannot be undone) are reduced to
+#     their prefix.
+CANON_TAGS='smoke|boot|panic|panic-summary|health|bringup-tail|string-selftest|hexdump-selftest|fs/vfs|hello-pe|hello-winapi|vcruntime140|strings|heap|advapi|perf-counter|heap-resize|calc|files|clock|block|ring3|linux-smoke|linux-elf'
+
+# Repair serial interleave so a sentinel is judged on its own text, not on
+# where another CPU's output happened to land (flake family
+# FL-diff-boot-smoke-trunc: CI runs 50566708067, 50561772347, 50575391554).
+#   1. A klog line is emitted atomically, `[t=...ms]` through its newline.
+#      When it lands inside a sentinel, the sentinel's remainder continues
+#      on the next physical line:
+#        [block] registered name=[t=76281.421ms] [D] arch/timer : tick ...
+#        raid_st0 handle=0x4 gen=0x1 ...
+#      The klog line is split out and the sentinel is rejoined with the
+#      next line, unless that line starts a new stamp or sentinel (the
+#      fragment then stands alone, e.g. a `duet$ ` prompt).
+#   2. A guarded sentinel can start while an unguarded writer is mid-line,
+#      gluing that writer's fragment in front of it:
+#        0xffffffff8954c810[smoke] sleeping ticks=0x64
+#      The line is split before a sentinel tag that follows a non-blank
+#      character. Tags after a blank (`  [hexdump-selftest] ...`,
+#      `dbg : [smoke] ...`) and anything on a klog line are left alone.
+# Nothing is dropped: fragments become their own lines and fall to the
+# line filter like any other non-sentinel text, so a sentinel that was
+# never printed (or printed differently) still diverges.
+untangle_serial() {
+    CANON_TAGS="${CANON_TAGS}" LC_ALL=C awk '
+        BEGIN {
+            tag = "\\[(" ENVIRON["CANON_TAGS"] ")\\]"
+            stamp = "\\[t[=~][0-9]+(\\.[0-9]+)?ms\\]"
+            carry = ""
+        }
+        function emit(s) {
+            if (s ~ ("^" stamp)) { print s; return }
+            while (match(s, "[^ \t]" tag)) {
+                print substr(s, 1, RSTART)
+                s = substr(s, RSTART + 1)
+            }
+            print s
+        }
+        {
+            if (carry != "" && ($0 ~ ("^" stamp) || $0 ~ ("^" tag))) {
+                emit(carry)
+                carry = ""
+            }
+            buf = carry $0
+            carry = ""
+            if (match(buf, stamp) && RSTART > 1) {
+                carry = substr(buf, 1, RSTART - 1)
+                emit(substr(buf, RSTART))
+                next
+            }
+            emit(buf)
+        }
+        END { if (carry != "") emit(carry) }
+    '
+}
+
 filter_canonical() {
     local src="$1"
     local dst="$2"
-    grep -aE '^\[(smoke|boot|panic|panic-summary|health|bringup-tail|string-selftest|hexdump-selftest|fs/vfs|hello-pe|hello-winapi|vcruntime140|strings|heap|advapi|perf-counter|heap-resize|calc|files|clock|block|ring3|linux-smoke|linux-elf)\]|boot : metrics|^Hello from ring 3!|^DuetOS v0|^Windows Kill|^exit rc|^pe spawn|^queued task|PANIC|DUETOS CRASH|triple fault|UNRESOLVED' "${src}" \
+    untangle_serial < "${src}" \
+      | grep -aE "^\[(${CANON_TAGS})\]|boot : metrics|^Hello from ring 3!|^DuetOS v0|^Windows Kill|^exit rc|^pe spawn|^queued task|PANIC|DUETOS CRASH|triple fault|UNRESOLVED" \
       | grep -av '^\[boot\] DuetOS kernel reached long mode\.' \
       | sed -E \
           -e 's/0x[0-9a-fA-F]+/0xX/g' \
@@ -145,7 +204,6 @@ filter_canonical() {
           -e 's/dur=[0-9]+(cyc\(pre-clock\)|ms)?/dur=D/g' \
           -e 's/(heap_used|heap_free|frames_free)=[0-9]+/\1=N/g' \
           -e 's/(stack canary randomized \(source=)[A-Za-z0-9_-]+/\1S/' \
-          -e '/^\[t=Tms\]/!s/\[t=Tms\].*$//' \
           -e 's/^(\[smoke\] (sched stats at entry:|entered SleepAndExit)).*$/\1/' \
       | LC_ALL=C sort -u > "${dst}"
 }
