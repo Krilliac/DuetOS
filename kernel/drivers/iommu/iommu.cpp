@@ -1564,15 +1564,16 @@ void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dt
         std::lock_guard<std::mutex> bguard(g_host_backend_lock);
         host_fail_destroy = g_host_fail_destroy_domain_id == domain_id;
     }
+#else
+    constexpr bool host_fail_destroy = false; // host-test seam only
+#endif
     if (host_fail_destroy)
     {
         // Injected backend failure that leaves the backend domain in place
         // (the keep_slot path below puts the slot back to active).
         destroy_r = ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
     }
-    else
-#endif
-    if (slot.vendor == IommuVendor::Intel)
+    else if (slot.vendor == IommuVendor::Intel)
     {
 #if !defined(DUETOS_HOST_TEST)
         destroy_r = vtd_paging::VtdDestroyDeviceDomain(slot.backend_domain_id, detach_mode);

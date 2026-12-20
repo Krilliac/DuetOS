@@ -106,9 +106,9 @@ constinit u32 g_deferred_event_count = 0u;
 constinit u64 g_deferred_event_q0 = 0ULL;
 constinit u64 g_deferred_event_q1 = 0ULL;
 #if !defined(DUETOS_HOST_TEST)
-constinit u8 g_event_irq_vector = 0u;              // 0 = not armed: heartbeat polling only
-constinit bool g_event_irq_reported = false;       // process context only
-constinit bool g_event_irq_fault_reported = false; // process context only
+constinit u8 g_event_irq_vector = 0u;               // 0 = not armed: heartbeat polling only
+constinit bool g_event_irq_reported = false;        // process context only
+constinit bool g_event_irq_fault_reported = false;  // process context only
 constinit u64 g_event_irq_throttle_reported = 0ULL; // process context only
 constexpr u32 kEventIrqThrottleLogBurst = 4u;       // throttle lines per boot
 constinit u32 g_event_irq_throttle_lines = 0u;      // process context only
@@ -1402,9 +1402,10 @@ u32 AmdViArmEventIrq()
     if (mmio == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
 
+    u64 ctrl = 0ULL;
     {
         CtrlLockGuard guard(g_ctrl_lock);
-        u64 ctrl = ReadReg64(mmio, kRegControl);
+        ctrl = ReadReg64(mmio, kRegControl);
         ctrl &= ~(kCtrlIommuEn | kCtrlCmdBufEn | kCtrlEventLogEn | kCtrlEventIntEn | kCtrlPprLogEn | kCtrlPprEn);
         WriteReg64(mmio, kRegControl, ctrl);
         ForgetEventIrqThrottleLocked(mmio);

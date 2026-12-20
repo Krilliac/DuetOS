@@ -121,9 +121,9 @@ using FectlLockGuard = std::lock_guard<std::mutex>;
 #else
 constinit sync::SpinLock g_fectl_lock{};
 using FectlLockGuard = sync::SpinLockGuard;
-constexpr u32 kFaultIrqThrottleLogBurst = 4u;      // throttle lines per boot
-constinit u64 g_fault_irq_throttle_reported = 0;   // process context only
-constinit u32 g_fault_irq_throttle_lines = 0u;     // process context only
+constexpr u32 kFaultIrqThrottleLogBurst = 4u;    // throttle lines per boot
+constinit u64 g_fault_irq_throttle_reported = 0; // process context only
+constinit u32 g_fault_irq_throttle_lines = 0u;   // process context only
 #endif
 
 // IRQ-safe snapshot synchronization for g_last_fault_record (zero logging while held).
@@ -2282,11 +2282,9 @@ void VtdHandleFaultIrq()
         const bool may_log = AtomicLoadU64(&g_fault_irq_serial_logs) < kMaxIrqSerialFaultLogs;
         // A rate-limited unit waits for the next VtdFaultPoll (no drain).
         const bool masked = __atomic_load_n(&g_fault_irq_masked[i], __ATOMIC_ACQUIRE);
-        const u32 drained =
-            masked ? 0u : VtdDrainFaultsOnMmio(g_iommus[i], &last, &overflow, /*log_serial=*/may_log);
+        const u32 drained = masked ? 0u : VtdDrainFaultsOnMmio(g_iommus[i], &last, &overflow, /*log_serial=*/may_log);
         TryServiceQueueErrors(i);
-        if (drained > 0 &&
-            __atomic_add_fetch(&g_fault_irq_window[i], 1u, __ATOMIC_ACQ_REL) > kVtdFaultIrqBurstPerPoll)
+        if (drained > 0 && __atomic_add_fetch(&g_fault_irq_window[i], 1u, __ATOMIC_ACQ_REL) > kVtdFaultIrqBurstPerPoll)
             ThrottleFaultIrq(i);
         if (drained > 0)
         {
