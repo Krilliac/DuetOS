@@ -2784,7 +2784,7 @@ bool DestroyClean(const ::duetos::core::Result<void>& r)
 // may hand the unified id to another function.
 bool DomainGone(const ::duetos::core::Result<void>& r, bool slot_released)
 {
-    return (slot_released && false) || DestroyClean(r);
+    return slot_released || DestroyClean(r);
 }
 
 ::duetos::core::Result<void> DmaOpsDetach(u16 domain)
