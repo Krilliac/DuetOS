@@ -157,11 +157,12 @@ u64 AdvanceMmapCursorPastOccupied(core::Process* p, u64 aligned)
     return 0;
 }
 
-void PrepareFixedTargetRange(core::Process* p, u64 base, u64 aligned)
+bool PrepareFixedTargetRange(core::Process* p, u64 base, u64 aligned, i32* reserved_split_slot = nullptr)
 {
     if (p == nullptr || p->as == nullptr || aligned == 0)
-        return;
-    (void)MemfdUnmapRange(p, base, aligned);
+        return true;
+    if (MemfdUnmapRangeWithSplitReserve(p, base, aligned, reserved_split_slot) < 0)
+        return false;
     // File VMAs first: their present pages are retired (dirty MAP_SHARED
     // data noted + written back) and the lazily-filled range is released.
     (void)mm::AddressSpaceUnmapFileRange(p->as, base, base + aligned);
@@ -171,6 +172,7 @@ void PrepareFixedTargetRange(core::Process* p, u64 base, u64 aligned)
         if (mm::AddressSpaceUnmapUserPage(p->as, va) && was_jit)
             ReleaseJitPages(p, 1);
     }
+    return true;
 }
 
 i64 TryMmapMemfd(core::Process* p, u32 fd, u64 base, u64 aligned, u64 pte_flags, u64 off, bool is_shared, bool is_fixed,
@@ -187,18 +189,29 @@ i64 TryMmapMemfd(core::Process* p, u32 fd, u64 base, u64 aligned, u64 pte_flags,
     DUETOS_DEFER(core::LinuxFdIoGuardExit(&io_guard));
 
     const u32 memfd_idx = acquired.snapshot.first_cluster;
-    if (is_fixed && !is_fixed_noreplace)
-        PrepareFixedTargetRange(p, base, aligned);
-
     if (is_shared)
     {
-        const i64 rc = MemfdMapShared(p, memfd_idx, base, aligned, off, pte_flags);
+        // Atomically reserve capacity, seal eligibility, claim slot, and any
+        // MAP_FIXED middle-split slot BEFORE PrepareFixedTargetRange unmaps
+        // existing destination pages.
+        const bool fixed_replace = is_fixed && !is_fixed_noreplace;
+        MemfdMapReservation res{};
+        if (const i64 rrc = MemfdReserveMapShared(p, memfd_idx, base, aligned, off, pte_flags, fixed_replace, &res);
+            rrc < 0)
+            return rrc;
+        DUETOS_DEFER(MemfdAbortMapShared(&res));
+        if (fixed_replace && !PrepareFixedTargetRange(p, base, aligned, &res.split_slot))
+            return kENOMEM;
+        const i64 rc = MemfdCommitMapShared(&res);
         if (rc < 0)
             return rc;
         if (!is_fixed)
             p->linux_mmap_cursor += aligned;
         return static_cast<i64>(base);
     }
+
+    if (is_fixed && !is_fixed_noreplace && !PrepareFixedTargetRange(p, base, aligned))
+        return kENOMEM;
 
     const u64 end = base + aligned;
     mm::AddressSpaceReservationToken reservation{};
@@ -520,6 +533,11 @@ i64 DoMprotect(u64 addr, u64 len, u64 prot)
     // mseal(2): checked under the VM transaction DoMseal also records under.
     if (LinuxIsRangeSealed(p->pid, addr, aligned_len))
         return kEPERM;
+    // A MAP_SHARED claim of a write-sealed memfd lost VM_MAYWRITE: adding
+    // PROT_WRITE is -EACCES. Checked here, inside the VM transaction, so a
+    // munmap+mmap of the claim cannot race the protection walk below.
+    if ((prot & kProtWrite) != 0 && MemfdRangeDeniesWrite(p, addr, aligned_len))
+        return kEACCES;
     const u64 pages = aligned_len / kPageSize;
     if (pages > kMaxMprotectPages)
     {
@@ -587,6 +605,12 @@ i64 DoMprotect(u64 addr, u64 len, u64 prot)
                 ReleaseJitPages(p, 1);
                 continue;
             }
+        }
+        if (const i64 mrc = MemfdProtectPage(p, va, new_flags); mrc != 0)
+        {
+            if (mrc < 0)
+                return mrc;
+            continue;
         }
         if (!mm::AddressSpaceProtectUserPage(p->as, va, new_flags))
         {
@@ -799,8 +823,8 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
 
     if ((flags & kMapAnonymous) != 0)
     {
-        if (is_fixed && !is_fixed_noreplace)
-            PrepareFixedTargetRange(p, base, aligned);
+        if (is_fixed && !is_fixed_noreplace && !PrepareFixedTargetRange(p, base, aligned))
+            return kENOMEM;
         const u64 anonymous_end = base + aligned;
         mm::AddressSpaceReservationToken anonymous_reservation{};
         if (!mm::AddressSpaceReserveUserRange(p->as, base, anonymous_end, &anonymous_reservation))
@@ -882,8 +906,8 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
     if (is_fat32 && v == nullptr)
         return kEIO;
 
-    if (is_fixed && !is_fixed_noreplace)
-        PrepareFixedTargetRange(p, base, aligned);
+    if (is_fixed && !is_fixed_noreplace && !PrepareFixedTargetRange(p, base, aligned))
+        return kENOMEM;
 
     // Page-cached backends get a lazily-filled file VMA (shared cache
     // frames, COW for MAP_PRIVATE, writeback for MAP_SHARED); virtual and
@@ -1005,7 +1029,10 @@ i64 DoMunmap(u64 addr, u64 len)
     // g_io_uring_lock (spin, dropped before every AS edit) -> AS mutation_lock;
     // IoUringUnmapRange never takes vm_transaction_lock.
     u64 borrowed_freed = fs::IoUringUnmapRange(p, addr, aligned_len);
-    borrowed_freed += MemfdUnmapRange(p, addr, aligned_len);
+    const i64 memfd_freed = MemfdUnmapRange(p, addr, aligned_len);
+    if (memfd_freed < 0)
+        return memfd_freed;
+    borrowed_freed += static_cast<u64>(memfd_freed);
     // File VMAs: retire present pages (dirty MAP_SHARED data written back)
     // and drop the lazily-filled part of the range.
     if (const i64 file_freed = mm::AddressSpaceUnmapFileRange(p->as, addr, addr + aligned_len); file_freed > 0)
@@ -1114,12 +1141,14 @@ i64 DoMremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags, u64 new_addr)
     if (LinuxIsRangeSealed(p->pid, old_addr, old_aligned))
         return kEPERM;
 
-    // The mremap engine moves owned anonymous pages only; a file VMA would
-    // lose its lazily-filled pages and its writeback binding if moved.
-    if (mm::AddressSpaceLastFileVmaPage(p->as, old_addr, old_addr + old_aligned) != ~u64{0})
+    // The mremap engine moves owned anonymous pages only; a file VMA or
+    // MAP_SHARED memfd claim would lose its backing/claim binding if moved or
+    // shrunk through the owned-page unmap API.
+    if (mm::AddressSpaceLastFileVmaPage(p->as, old_addr, old_addr + old_aligned) != ~u64{0} ||
+        MemfdRangeOverlaps(p, old_addr, old_aligned))
     {
-        KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mremap: file-backed range unsupported -> EINVAL",
-                     old_addr);
+        KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm",
+                     "mremap: file/memfd-backed range unsupported -> EINVAL", old_addr);
         return kEINVAL;
     }
 
@@ -1162,7 +1191,8 @@ i64 DoMremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags, u64 new_addr)
             if ((mm::AddressSpaceProbePteRaw(p->as, old_addr + i * kPageSize) & mm::kPagePresent) == 0)
                 return kEFAULT;
         }
-        PrepareFixedTargetRange(p, new_addr, new_aligned);
+        if (!PrepareFixedTargetRange(p, new_addr, new_aligned))
+            return kENOMEM;
     }
 
     const u64 base = fixed ? new_addr : p->linux_mmap_cursor;

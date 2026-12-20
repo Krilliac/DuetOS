@@ -20,6 +20,7 @@
 #include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/fanotify.h"
 #include "subsystems/linux/inotify.h"
+#include "subsystems/linux/linux_stat_times.h"
 #include "subsystems/linux/linux_tty_gate.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_pipe.h"
@@ -291,6 +292,12 @@ void FillStatFromEntry(const fs::fat32::DirEntry& e, u8* out_144)
 {
     const u32 mode = (e.attributes & 0x10) ? 0x41EDu : 0x81A4u;
     FillStatRaw(out_144, e.first_cluster, mode, e.size_bytes, 0, 1);
+    // The on-disk write time is the file's mtime (and, as FAT keeps no change
+    // time, its ctime and atime).
+    // GAP: ctime and atime mirror the FAT write time.
+    const u64 ft = fs::file_times::FatDateTimeToFiletime(e.mtime_date, e.mtime_time);
+    if (ft != 0)
+        LinuxStatPutTimes(out_144, fs::file_times::FileTimes{ft, ft, ft});
 }
 
 u64 DevRdev(u8 dev_subkind)
@@ -726,6 +733,12 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const 
         entry = truncated;
     }
 
+    // A newly created file starts with fresh times; O_TRUNC on an existing file
+    // advances mtime and ctime while preserving atime.
+    if (pending_create)
+        LinuxFileTimesNoteCreate(p, canon, LinuxNowFiletime());
+    else if ((flags & kO_TRUNC) != 0)
+        LinuxFileTimesNoteWrite(p, canon, LinuxNowFiletime());
     core::Process::LinuxFd payload{};
     payload.state = 2;
     payload.vfs_backing = core::Process::kLinuxFdBackingFat32;
@@ -741,6 +754,7 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, const char* leaf, const 
     payload.vfs_object = entry.slot_pos;
     payload.vfs_generation = entry.slot_gen;
     CopyCStringBounded(payload.path, sizeof(payload.path), leaf);
+    CopyCStringBounded(payload.times_path, sizeof(payload.times_path), canon);
     return BindSimpleRegularFd(p, payload, flags);
 }
 
@@ -1205,7 +1219,7 @@ u32 LinuxDirFdPerm(const core::Process* p, const char* dir_path)
 }
 } // namespace
 
-bool LinuxFillStatFromSnapshot(core::Process* p, const core::Process::LinuxFd& snap, u8* out_stat_144)
+static bool FillStatFromSnapshotUntimed(core::Process* p, const core::Process::LinuxFd& snap, u8* out_stat_144)
 {
     if (out_stat_144 == nullptr)
         return false;
@@ -1272,15 +1286,14 @@ bool LinuxFillStatFromSnapshot(core::Process* p, const core::Process::LinuxFd& s
             fs::fat32::DirEntry e{};
             e.first_cluster = snap.first_cluster;
             e.size_bytes = snap.size;
-            // Live size / chain of a slot-identified FAT32 file (another
-            // description may have truncated or regrown it).
+            // Live entry (size, chain, and on-disk mtime_date / mtime_time) of
+            // a slot-identified FAT32 file so fstat agrees with path stat.
             fs::fat32::DirEntry live{};
             if (snap.vfs_backing == core::Process::kLinuxFdBackingFat32 && snap.vfs_object != 0 &&
                 fs::Fat32LiveEntryFor(fs::fat32::Fat32Volume(snap.vfs_volume), snap.path, snap.vfs_object,
                                       snap.vfs_generation, &live))
             {
-                e.first_cluster = live.first_cluster;
-                e.size_bytes = live.size_bytes;
+                e = live;
             }
             FillStatFromEntry(e, out_stat_144);
             return true;
@@ -1339,7 +1352,7 @@ bool LinuxIsVirtualPath(const core::Process* p, const char* canon)
     return false;
 }
 
-i64 LinuxStatCanonicalPath(core::Process* p, const char* canon, bool follow_final_symlink, u8* out_stat_144)
+static i64 StatCanonicalPathUntimed(core::Process* p, const char* canon, bool follow_final_symlink, u8* out_stat_144)
 {
     if (p == nullptr || canon == nullptr || out_stat_144 == nullptr)
         return kEINVAL;
@@ -1550,6 +1563,27 @@ i64 LinuxStatCanonicalPath(core::Process* p, const char* canon, bool follow_fina
     return StatFat32Path(0, StripFatPrefix(canon), out_stat_144);
 }
 
+// The stat entry points: the untimed fill above, then the timestamp overlay
+// (utimensat / write / create stamps in fs::file_times, linux_stat_times.h)
+// when the path has a row. A FAT32 file with no row keeps its on-disk write
+// time (FillStatFromEntry); every other backend reports 0 until stamped.
+bool LinuxFillStatFromSnapshot(core::Process* p, const core::Process::LinuxFd& snap, u8* out_stat_144)
+{
+    if (!FillStatFromSnapshotUntimed(p, snap, out_stat_144))
+        return false;
+    if (const char* tpath = LinuxFdTimesPath(snap); tpath != nullptr)
+        (void)LinuxFileTimesApplyToStat(p, tpath, out_stat_144);
+    return true;
+}
+
+i64 LinuxStatCanonicalPath(core::Process* p, const char* canon, bool follow_final_symlink, u8* out_stat_144)
+{
+    const i64 rc = StatCanonicalPathUntimed(p, canon, follow_final_symlink, out_stat_144);
+    if (rc == 0)
+        (void)LinuxFileTimesApplyToStat(p, canon, out_stat_144);
+    return rc;
+}
+
 // =====================================================================
 // Linux syscalls: openat / open / creat / openat2 / close / stat /
 //                 fstat / lstat / newfstatat / access
@@ -1586,7 +1620,7 @@ i64 LinuxDuetFsOpenCreate(core::Process* p, const fs::VfsBackendTarget& mapped, 
         return kEIO;
     u32 new_id = 0;
     const u64 blen = StrLen(mapped.backend_path);
-    const u32 create_mode = LinuxCreateModeBits(mode, false);
+    const u32 create_mode = LinuxCreateModeBits(mode, false, LinuxProcessUmask(p));
     const u32 cst =
         fs::duetfs::duetfs_create_path_mode(&dev, reinterpret_cast<const u8*>(mapped.backend_path),
                                             static_cast<usize>(blen + 1), fs::duetfs::kKindFile, create_mode, &new_id);
@@ -1706,6 +1740,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                     return kEACCES;
                 if (::duetos::security::PersistenceCheck(mapped.backend_path, "open-O_CREAT"))
                     return kEACCES;
+                // GAP: RamVol creates ignore the requested mode and umask — revisit when RamVol create takes a mode.
                 if ((flags & kO_EXCL) != 0)
                 {
                     // One RamVol lock hold: a file another task created since
@@ -1725,6 +1760,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 sz = 0;
                 is_dir = false;
                 sealed = false;
+                LinuxFileTimesNoteCreate(p, canon, LinuxNowFiletime());
                 fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(mapped.backend), mapped.handle},
                                            mapped.backend_path, fs::FsWatchMask::kCreate);
             }
@@ -1765,6 +1801,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                     fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0), mapped.backend_path,
                     0);
                 sz = 0;
+                LinuxFileTimesNoteWrite(p, canon, LinuxNowFiletime());
             }
 
             core::Process::LinuxFd payload{};
@@ -1774,6 +1811,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 payload.flags = core::Process::kLinuxFdFlagCanary;
             payload.size = static_cast<u32>(sz);
             CopyCStringBounded(payload.path, sizeof(payload.path), mapped.backend_path);
+            CopyCStringBounded(payload.times_path, sizeof(payload.times_path), canon);
             return BindSimpleRegularFd(p, payload, flags);
         }
 
@@ -1797,6 +1835,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                     const i64 crc = LinuxDuetFsOpenCreate(p, mapped, flags, mode, &vnode);
                     if (crc != 0)
                         return crc;
+                    LinuxFileTimesNoteCreate(p, canon, LinuxNowFiletime());
                 }
                 else if ((flags & kO_EXCL) != 0 && (flags & kO_CREAT) != 0)
                 {
@@ -1815,6 +1854,8 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 const bool open_canary = ::duetos::security::CanaryMatchesPath(mapped.backend_path);
                 if ((flags & kO_TRUNC) != 0)
                 {
+                    if (mapped.read_only)
+                        return kEROFS;
                     if (open_canary)
                     {
                         ::duetos::security::CanaryTrip(mapped.backend_path, "open-O_TRUNC");
@@ -1828,15 +1869,28 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                     if (::duetos::security::PersistenceCheck(mapped.backend_path, "open-O_TRUNC"))
                         return kEACCES;
                     const auto dev = fs::duetfs::DeviceForMountHandle(vnode.duetfs_block_handle);
-                    if (dev.read == nullptr ||
-                        fs::duetfs::duetfs_truncate(&dev, vnode.duetfs_node_id, 0) != fs::duetfs::kStatusOk)
+                    if (dev.read == nullptr)
                         return kEIO;
+                    if (dev.read_only != 0)
+                        return kEROFS;
+                    const u32 tst = fs::duetfs::duetfs_truncate(&dev, vnode.duetfs_node_id, 0);
+                    if (tst != fs::duetfs::kStatusOk)
+                    {
+                        if (tst == fs::duetfs::kStatusReadOnly)
+                            return kEROFS;
+                        if (tst == fs::duetfs::kStatusNoSpaceExtents)
+                            return kEFBIG;
+                        if (tst == fs::duetfs::kStatusNoSpaceData)
+                            return kENOSPC;
+                        return kEIO;
+                    }
                     fs::PageCacheNoteBackingTruncate(
                         fs::BackingIdentityOf(
                             core::Process::kLinuxFdBackingDuetFs, vnode.duetfs_block_handle, vnode.duetfs_node_id,
                             fs::duetfs::DuetFsNodeGeneration(vnode.duetfs_block_handle, vnode.duetfs_node_id)),
                         canon, 0);
                     vnode.duetfs_size_bytes = 0;
+                    LinuxFileTimesNoteWrite(p, canon, LinuxNowFiletime());
                 }
                 core::Process::LinuxFd payload{};
                 payload.state = 2;
@@ -1913,6 +1967,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 payload.vfs_generation = fs::exfat::ExfatVolumeEpoch(vnode.exfat_volume_idx);
             }
             CopyCStringBounded(payload.path, sizeof(payload.path), mapped.backend_path);
+            CopyCStringBounded(payload.times_path, sizeof(payload.times_path), canon);
             return BindSimpleRegularFd(p, payload, flags);
         }
     }
@@ -2095,6 +2150,22 @@ i64 DoNewFstatat(i64 dirfd, u64 user_path, u64 user_buf, u64 flags)
         }
         if (probe == '\0')
         {
+            if (dirfd == kAtFdCwd)
+            {
+                core::Process* p = core::CurrentProcess();
+                if (p == nullptr)
+                    return kEIO;
+                core::LinuxCwdSnapshot cwd_snap{};
+                const char* cwd_path =
+                    (core::ProcessSnapshotLinuxCwd(p, &cwd_snap) && cwd_snap.path[0] == '/') ? cwd_snap.path : "/";
+                u8 sbuf[144];
+                const i64 stat_rc = LinuxStatCanonicalPath(p, cwd_path, true, sbuf);
+                if (stat_rc < 0)
+                    return stat_rc;
+                if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), sbuf, sizeof(sbuf)))
+                    return kEFAULT;
+                return 0;
+            }
             if (dirfd < 0)
                 return kEBADF;
             return DoFstat(static_cast<u64>(dirfd), user_buf);

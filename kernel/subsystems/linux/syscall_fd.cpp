@@ -44,6 +44,47 @@ constexpr u64 kFdCloexec = 1;
 constexpr u32 kFSetFlMutableMask = 0x400 /* O_APPEND */ | 0x800 /* O_NONBLOCK */ | 0x2000 /* O_ASYNC */ |
                                    0x4000 /* O_DIRECT */ | 0x40000 /* O_NOATIME */;
 
+// Linux checks FMODE_WRITE before backing support on F_ADD_SEALS (-EPERM on a
+// read-only non-memfd fd, -EINVAL on a writable non-memfd). memfds (state 14)
+// carry real seals (extra_syscalls.cpp, rules in memfd_seal_rules.h). Keeps
+// the OFD I/O guard held across MemfdGetSeals / MemfdAddSeals.
+i64 FcntlHandleSeals(core::LinuxFdAcquired* acquired, u64 cmd, u64 arg)
+{
+    bool fd_writable = true; // pre-OFD descriptors predate access modes: O_RDWR
+    core::LinuxFdIoGuard io_guard{};
+    bool io_guard_active = false;
+    if (acquired->snapshot.ofd != 0)
+    {
+        if (!core::LinuxFdIoGuardEnter(acquired, &io_guard))
+            return kEBADF;
+        io_guard_active = true;
+        if (cmd == 1033)
+        {
+            u32 status_flags = 0;
+            if (!core::LinuxFdIoGuardGetStatusFlags(&io_guard, &status_flags))
+            {
+                core::LinuxFdIoGuardExit(&io_guard);
+                return kEBADF;
+            }
+            fd_writable = (status_flags & 3u) != 0; // O_WRONLY | O_RDWR
+            if (!fd_writable)
+            {
+                core::LinuxFdIoGuardExit(&io_guard);
+                return kEPERM;
+            }
+        }
+    }
+    i64 rc = kEINVAL;
+    if (acquired->snapshot.state == 14)
+    {
+        const u32 memfd_idx = acquired->snapshot.first_cluster;
+        rc = (cmd == 1034) ? MemfdGetSeals(memfd_idx) : MemfdAddSeals(memfd_idx, arg, fd_writable);
+    }
+    if (io_guard_active)
+        core::LinuxFdIoGuardExit(&io_guard);
+    return rc;
+}
+
 } // namespace
 
 // Linux: dup(fd). Atomically duplicate into the lowest unused slot
@@ -259,12 +300,7 @@ i64 DoFcntl(u64 fd, u64 cmd, u64 arg)
         return finish(4096);
     case 1033: // F_ADD_SEALS
     case 1034: // F_GET_SEALS
-        // Report what Linux reports for a file without sealing support:
-        // -EINVAL. Claiming success let a receiver trust a seal that never
-        // existed.
-        // GAP: no memfd seals (nothing enforces F_SEAL_WRITE/SHRINK/GROW in
-        // write, ftruncate or mmap) — revisit when a guest needs sealed memfds.
-        return finish(kEINVAL);
+        return finish(FcntlHandleSeals(&acquired, cmd, arg));
     default:
         KLOG_WARN_V("linux/fd", "DoFcntl: EINVAL unsupported cmd", cmd);
         return finish(kEINVAL);

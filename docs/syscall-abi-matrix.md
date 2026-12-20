@@ -105,7 +105,7 @@ Status: `implemented` = reaches a handler that can return something other than a
 | linux | 92 | `chown` | implemented | `kernel/subsystems/linux/syscall_fs_mut.cpp::DoChown` | none (handled in linux dispatcher) |
 | linux | 93 | `fchown` | implemented | `kernel/subsystems/linux/syscall_fs_mut.cpp::DoFchown` | none (handled in linux dispatcher) |
 | linux | 94 | `lchown` | implemented | `kernel/subsystems/linux/syscall_fs_mut.cpp::DoLchown` | none (handled in linux dispatcher) |
-| linux | 95 | `umask` | implemented | `kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysUmask), inline` | none (handled in linux dispatcher) |
+| linux | 95 | `umask` | implemented | `kernel/subsystems/linux/syscall_fs_mut.cpp::DoUmask` | none (handled in linux dispatcher) |
 | linux | 96 | `gettimeofday` | implemented | `kernel/subsystems/linux/syscall_time.cpp::DoGettimeofday` | none (handled in linux dispatcher) |
 | linux | 97 | `getrlimit` | implemented | `kernel/subsystems/linux/syscall_rlimit.cpp::DoGetrlimit` | none (handled in linux dispatcher) |
 | linux | 98 | `getrusage` | implemented | `kernel/subsystems/linux/syscall_misc.cpp::DoGetrusage` | none (handled in linux dispatcher) |

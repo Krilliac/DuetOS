@@ -10,8 +10,10 @@
  * CLOCK_REALTIME derives from the canonical time::RealtimeFiletime()
  * (RTC-backed) plus the settimeofday offset. Sleeps round up to whole
  * 10 ms scheduler ticks and end early with -EINTR when a handled signal
- * is pending. Clock-id classification, the timespec conversion and the
- * TIMER_ABSTIME arithmetic are pure rules in linux_time_rules.h.
+ * is pending; clock_nanosleep on a CPU-time clock polls that clock in
+ * rate-bounded wall steps (LinuxCpuSleepLoop). Clock-id classification,
+ * the timespec conversion and the sleep arithmetic are pure rules in
+ * linux_time_rules.h.
  */
 
 #include "subsystems/linux/syscall_internal.h"
@@ -52,11 +54,13 @@ i64 LinuxCpuClockNowNs(const LinuxCpuClockId& clock, u64* out)
         }
         else
         {
-            // Thread ids are never reused, so a task that exits between the
-            // group check and the tick read just fails the read (-EINVAL).
+            // Route through SchedTaskCpuTicksForOwner so sibling ownership,
+            // live status (atomic acquire on cpu_clock_exited), and ticks are
+            // sampled under one g_sched_lock hold without touching Task::state.
             const core::Process* self = core::CurrentProcess();
-            if (self == nullptr || !sched::SchedTaskBelongsToProcessByTid(clock.id, self) ||
-                !sched::SchedTaskCpuTicksById(clock.id, &utime, &stime))
+            bool alive = false;
+            if (self == nullptr || !sched::SchedTaskCpuTicksForOwner(clock.id, self, &utime, &stime, &alive, nullptr) ||
+                !alive)
                 return kEINVAL;
         }
         *out = LinuxCpuClockValueNs(clock.which, utime, stime, sched::kSchedTickNs);
@@ -270,6 +274,19 @@ i64 ReadSleepRequestNs(u64 user_req, u64* out_ns)
     return 0;
 }
 
+// Store `left_ns` as a struct timespec at `user_rem` (0 = nothing to do).
+bool CopyRemOut(u64 user_rem, u64 left_ns)
+{
+    if (user_rem == 0)
+        return true;
+    struct
+    {
+        i64 tv_sec;
+        i64 tv_nsec;
+    } rem{static_cast<i64>(left_ns / kLinuxNsPerSec), static_cast<i64>(left_ns % kLinuxNsPerSec)};
+    return mm::CopyToUser(reinterpret_cast<void*>(user_rem), &rem, sizeof(rem));
+}
+
 // Relative sleep + `rem` copy-out shared by nanosleep and relative
 // clock_nanosleep. A complete sleep zeroes `rem`; an interrupted one stores
 // the unslept time.
@@ -277,17 +294,111 @@ i64 SleepRelativeWithRem(u64 ns, u64 user_rem)
 {
     u64 left_ns = 0;
     const i64 rv = SleepRelativeNs(ns, &left_ns);
-    if (user_rem != 0)
-    {
-        struct
-        {
-            i64 tv_sec;
-            i64 tv_nsec;
-        } rem{static_cast<i64>(left_ns / kLinuxNsPerSec), static_cast<i64>(left_ns % kLinuxNsPerSec)};
-        if (!mm::CopyToUser(reinterpret_cast<void*>(user_rem), &rem, sizeof(rem)))
-            return kEFAULT;
-    }
+    if (!CopyRemOut(user_rem, left_ns))
+        return kEFAULT;
     return rv;
+}
+
+// Fastest a CPU clock can advance, in CPU ns per wall ns. A thread runs on
+// one CPU at a time. A process may run on every CPU at once; with no
+// verified online-CPU accessor its bound is unknown, so ~0 makes every block
+// one tick (bounded wakeups, never past the deadline by more than a tick).
+u64 CpuClockMaxRate(const LinuxCpuClockId& clock)
+{
+    return clock.kind == LinuxClockKind::ThreadCpu ? 1 : ~u64{0};
+}
+
+// clock_nanosleep on a CPU-time clock (Linux do_cpu_nanosleep): see
+// LinuxCpuSleepLoop. Retains a foreign target Process and reads terminal
+// thread ticks via SchedTaskCpuTicksForOwner so a target that crosses its
+// deadline and exits before the next poll still returns 0 (never hangs), and
+// one that exits early yields an exact remainder. `rem` is written only for
+// an interrupted relative sleep.
+i64 SleepCpuClock(const LinuxCpuClockId& clock, u64 req_ns, bool abstime, u64 user_rem)
+{
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEPERM;
+    core::ScopedProcessRef target_proc;
+    const core::Process* proc_target = p;
+    if (clock.kind == LinuxClockKind::ProcessCpu && clock.id != 0 && clock.id != p->pid)
+    {
+        target_proc.Reset(sched::SchedFindProcessByPidRetained(clock.id));
+        if (!target_proc)
+            return kEINVAL;
+        proc_target = target_proc.Get();
+    }
+    struct ScopedCpuClockWaiter
+    {
+        sched::ExitedTaskCpuWaiter node{};
+        bool active = false;
+        ~ScopedCpuClockWaiter()
+        {
+            if (active)
+                sched::SchedCpuClockWaiterUnregister(&node);
+        }
+    } waiter{};
+    if (clock.kind == LinuxClockKind::ThreadCpu && clock.id != 0 && clock.id != sched::CurrentTaskId())
+    {
+        sched::SchedCpuClockWaiterRegister(&waiter.node, clock.id, p);
+        waiter.active = true;
+    }
+
+    u64 now = 0;
+    if (clock.kind == LinuxClockKind::ThreadCpu)
+    {
+        if (const i64 rc = LinuxCpuClockNowNs(clock, &now); rc != 0)
+            return rc;
+    }
+    else
+    {
+        if (proc_target != p && core::ProcessLifecycleLoad(proc_target) == core::ProcessLifecycleState::Exited)
+            return kEINVAL;
+        core::LinuxCpuTimes t{};
+        core::ProcessLinuxCpuTimes(proc_target, &t);
+        now = LinuxCpuClockValueNs(clock.which, t.utime_ticks, t.stime_ticks, sched::kSchedTickNs);
+    }
+    const sched::ExitedTaskCpuWaiter* const waiter_ptr = waiter.active ? &waiter.node : nullptr;
+    const u64 deadline = LinuxCpuSleepDeadlineNs(req_ns, now, abstime);
+    const LinuxCpuSleepOutcome out = LinuxCpuSleepLoop(
+        now, deadline, CpuClockMaxRate(clock), sched::kSchedTickNs,
+        [&clock, p, proc_target, waiter_ptr](u64* v) -> LinuxCpuClockSample
+        {
+            if (clock.kind == LinuxClockKind::ThreadCpu)
+            {
+                u64 utime = 0;
+                u64 stime = 0;
+                if (clock.id == 0 || clock.id == sched::CurrentTaskId())
+                {
+                    sched::SchedCurrentTaskCpuTicks(&utime, &stime);
+                    *v = LinuxCpuClockValueNs(clock.which, utime, stime, sched::kSchedTickNs);
+                    return LinuxCpuClockSample::Alive;
+                }
+                bool alive = false;
+                if (!sched::SchedTaskCpuTicksForOwner(clock.id, p, &utime, &stime, &alive, waiter_ptr))
+                    return LinuxCpuClockSample::Gone;
+                *v = LinuxCpuClockValueNs(clock.which, utime, stime, sched::kSchedTickNs);
+                return alive ? LinuxCpuClockSample::Alive : LinuxCpuClockSample::Exited;
+            }
+            return LinuxSampleProcessCpuClock(
+                [&clock, proc_target]() -> u64
+                {
+                    core::LinuxCpuTimes t{};
+                    core::ProcessLinuxCpuTimes(proc_target, &t);
+                    return LinuxCpuClockValueNs(clock.which, t.utime_ticks, t.stime_ticks, sched::kSchedTickNs);
+                },
+                [proc_target]() -> bool
+                { return core::ProcessLifecycleLoad(proc_target) == core::ProcessLifecycleState::Exited; }, v);
+        },
+        [](u64 ns)
+        {
+            u64 unslept = 0;
+            return SleepRelativeNs(ns, &unslept) != 0;
+        },
+        [p]() { (void)LinuxInterruptibleWait(p, ~u64{0}); });
+    if (out.rc == 0 || abstime)
+        return out.rc;
+    return CopyRemOut(user_rem, out.rem_ns) ? kEINTR : kEFAULT;
 }
 
 } // namespace
@@ -300,6 +411,14 @@ i64 LinuxRealtimeOffsetNs()
 u64 LinuxRealtimeNowNs()
 {
     return RealtimeNs();
+}
+
+// CLOCK_REALTIME as clock_gettime / the vDSO report it: file timestamps stamped
+// from this never read later than a following clock_gettime (make's
+// "modification time in the future" check).
+u64 LinuxRealtimeVdsoNowNs()
+{
+    return VdsoCoherentNs(/*realtime=*/true);
 }
 
 // Current monotonic nanoseconds: the kernel clocksource (TSC or HPET),
@@ -464,11 +583,12 @@ i64 DoClockGetres(u64 clk_id, u64 user_res)
 // clock_nanosleep(clk_id, flags, req, rem). The clock is checked first
 // (LinuxClassifyPosixClock: -EINVAL / -EOPNOTSUPP), then the request
 // (-EFAULT / -EINVAL), then a dynamic CPU-time clock's target
-// (LinuxCpuClockNanosleepRc). Flag bits other than TIMER_ABSTIME are ignored, as on
-// Linux. Relative: nanosleep on the tick axis. TIMER_ABSTIME: sleep until the
-// clock reads `req`; a deadline already passed returns 0 at once, and `rem`
-// is never written (Linux drops rmtp for absolute sleeps). Each wake re-reads
-// the clock, so a CLOCK_REALTIME step backwards extends the sleep.
+// (LinuxCpuClockNanosleepRc). Flag bits other than TIMER_ABSTIME are ignored,
+// as on Linux. CPU-time clocks sleep until that clock reaches the deadline
+// (SleepCpuClock). Wall / monotonic relative: nanosleep on the tick axis.
+// TIMER_ABSTIME: sleep until the clock reads `req`; a deadline already passed
+// returns 0 at once and `rem` is never written. Each wake re-reads the clock,
+// so a CLOCK_REALTIME step backwards extends the sleep.
 // GAP: a CLOCK_REALTIME step forwards during an absolute sleep is seen only
 // when the current tick-axis step ends (Linux re-arms at once through
 // clock_was_set) — revisit if a caller needs prompt wakes on clock steps.
@@ -480,13 +600,19 @@ i64 DoClockNanosleep(u64 clk_id, u64 flags, u64 user_req, u64 user_rem)
     u64 req_ns = 0;
     if (const i64 rc = ReadSleepRequestNs(user_req, &req_ns); rc != 0)
         return rc;
-    if (clock.dynamic_cpu)
+    const bool abstime = (flags & kLinuxTimerAbstime) != 0;
+    if (clock.axis == LinuxClockAxis::ProcessCpu || clock.axis == LinuxClockAxis::ThreadCpu)
     {
-        u64 unused = 0;
-        const bool target_ok = LinuxCpuClockNowNs(clock.cpu, &unused) == 0;
-        return LinuxCpuClockNanosleepRc(clock.cpu, sched::CurrentTaskId(), target_ok);
+        if (clock.dynamic_cpu)
+        {
+            u64 unused = 0;
+            const bool target_ok = LinuxCpuClockNowNs(clock.cpu, &unused) == 0;
+            if (const i64 rc = LinuxCpuClockNanosleepRc(clock.cpu, sched::CurrentTaskId(), target_ok); rc != 0)
+                return rc;
+        }
+        return SleepCpuClock(clock.cpu, req_ns, abstime, user_rem);
     }
-    if ((flags & kLinuxTimerAbstime) == 0)
+    if (!abstime)
         return SleepRelativeWithRem(req_ns, user_rem);
     for (;;)
     {

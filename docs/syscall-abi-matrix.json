@@ -764,7 +764,7 @@
     "number": 95,
     "name": "umask",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysUmask), inline",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoUmask",
     "fallback": "none (handled in linux dispatcher)"
   },
   {

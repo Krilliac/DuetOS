@@ -6,8 +6,8 @@
 //
 // Source data: tools/linux-compat/linux-syscalls-x86_64.csv
 // Total syscalls listed: 374
-// Implemented (Do<Name> body in some syscall_*.cpp): 267
-// Dispatched (kSys<Name> case, no Do<Name> in syscall*.cpp): 93
+// Implemented (Do<Name> body in some syscall_*.cpp): 268
+// Dispatched (kSys<Name> case, no Do<Name> in syscall*.cpp): 92
 // Effective coverage (Implemented + Dispatched): 360
 // Coverage (implemented): 71%
 // Coverage (effective): 96%
@@ -138,7 +138,7 @@ inline constexpr LinuxSyscallEntry kLinuxSyscalls[] = {
     {92, 3, HandlerState::Implemented, "chown"},
     {93, 3, HandlerState::Implemented, "fchown"},
     {94, 3, HandlerState::Implemented, "lchown"},
-    {95, 1, HandlerState::Dispatched, "umask"},
+    {95, 1, HandlerState::Implemented, "umask"},
     {96, 2, HandlerState::Implemented, "gettimeofday"},
     {97, 2, HandlerState::Implemented, "getrlimit"},
     {98, 2, HandlerState::Implemented, "getrusage"},

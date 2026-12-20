@@ -821,11 +821,9 @@ not done.
   shipped `/usr` tree (DuetFS root layout; `tools/build/`); (2) CPython
   built against musl, running a script that uses `os`, `threading`, `socket`
   and the `ctypes`-free stdlib; (3) only then ship glibc (`ld.so.cache`,
-  locale and NSS data, and the `/proc`/`/sys` surface it probes). Also needed before CPython: Linux
-  `stat` reports zero timestamps and `clock_nanosleep` on CPU-time clocks
-  returns `EOPNOTSUPP` (backlog: `linux-subsystem-syscalls:stat-no-timestamps`,
-  `linux-subsystem-syscalls:cpu-clock-nanosleep`,
-  `markers-sweep:linux-stat-timestamps-always-zero`).
+  locale and NSS data, and the `/proc`/`/sys` surface it probes). Linux `stat` timestamps are boot-session only and FAT32 fd writes, copy_file_range, splice,
+  non-RamVol fallocate, io_uring writes and MAP_SHARED writeback do not advance mtime (`GAP:` markers in
+  `syscall_io.cpp` and `extra_syscalls.cpp`; backlog: `linux-subsystem-syscalls:stat-no-timestamps` follow-up).
 - **Acceptance:** a boot smoke that runs `python3 -c "import sys, json,
   threading; print(...)"` and greps a PASS line; a host test pinning the
   loader fallback tables (`kMuslLdFallbacks` / `kGlibcLdFallbacks`) — the host

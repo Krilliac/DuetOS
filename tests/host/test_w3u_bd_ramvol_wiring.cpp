@@ -31,10 +31,49 @@
 #include "security/canary.h"
 #include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/devpts_linux.h"
+#include "fs/file_times.h"
+#include "subsystems/linux/linux_stat_times.h"
 #include "subsystems/linux/syscall_internal.h"
 
 #include <cstring>
 #include <string>
+
+// L10: the timestamp overlay and the vDSO realtime clock as no-op fakes (the stat / write / open
+// handlers under test stamp and read them; the real store is covered by test_linux_stat_times_l10).
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    return IrqFlags{};
+}
+void SpinLockRelease(SpinLock&, IrqFlags) {}
+} // namespace duetos::sync
+
+namespace duetos::fs::file_times
+{
+bool Set(const FileTimesKey&, const FileTimes&, const FileTimes&)
+{
+    return true;
+}
+bool Get(const FileTimesKey&, FileTimes*)
+{
+    return false;
+}
+void Forget(const FileTimesKey&) {}
+bool Replace(const FileTimesKey&, const FileTimes&)
+{
+    return true;
+}
+void Rename(const FileTimesKey&, const FileTimesKey&, bool, u64) {}
+} // namespace duetos::fs::file_times
+
+namespace duetos::subsystems::linux::internal
+{
+u64 LinuxRealtimeVdsoNowNs()
+{
+    return 1700000000ULL * 1000000000ULL;
+}
+} // namespace duetos::subsystems::linux::internal
 
 using namespace duetos;
 
@@ -57,8 +96,16 @@ int g_ramvol_node_id_of_calls = 0;
 int g_ramvol_write_calls = 0;
 u64 g_ramvol_write_node_id = 0x4242ull;
 // DuetFS-only paths the extracted functions can reach (LinuxDuetFsOpenCreate,
-// DuetFsNodeModeOr). Every test here is RamVol, so none may be taken.
+// DuetFsNodeModeOr). Every RamVol test keeps this 0.
 int g_unexpected_duetfs_calls = 0;
+bool g_duet_dev_ro = false;
+u32 g_duet_trunc_status = fs::duetfs::kStatusOk;
+int g_duet_trunc_calls = 0;
+
+i32 FakeDuetBlockRead(void*, u32, u8*)
+{
+    return 0;
+}
 
 void ResetFakes()
 {
@@ -74,6 +121,9 @@ void ResetFakes()
     g_ramvol_stat_calls = 0;
     g_ramvol_node_id_of_calls = 0;
     g_ramvol_write_calls = 0;
+    g_duet_dev_ro = false;
+    g_duet_trunc_status = fs::duetfs::kStatusOk;
+    g_duet_trunc_calls = 0;
     g_ramvol_write_node_id = 0x4242ull;
 }
 
@@ -220,16 +270,35 @@ bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBacken
     {
         out->backend = VfsBackend::RamVol;
         out->handle = 0;
+        out->read_only = false;
         std::strncpy(out->backend_path, path, sizeof(out->backend_path) - 1);
+        out->backend_path[sizeof(out->backend_path) - 1] = '\0';
+        return true;
+    }
+    if (std::strncmp(path, "/duet/", 6) == 0 || std::strncmp(path, "/duetro/", 8) == 0)
+    {
+        out->backend = VfsBackend::DuetFs;
+        out->handle = 1;
+        out->read_only = (std::strncmp(path, "/duetro/", 8) == 0);
+        const char* sub = out->read_only ? (path + 7) : (path + 5);
+        std::strncpy(out->backend_path, sub, sizeof(out->backend_path) - 1);
         out->backend_path[sizeof(out->backend_path) - 1] = '\0';
         return true;
     }
     return false;
 }
 
-VfsNode VfsResolveForProcess(const core::Process*, const char*, u64)
+VfsNode VfsResolveForProcess(const core::Process*, const char* path, u64)
 {
     VfsNode n{};
+    if (path != nullptr && (std::strncmp(path, "/duet/", 6) == 0 || std::strncmp(path, "/duetro/", 8) == 0))
+    {
+        n.backend = VfsBackend::DuetFs;
+        n.duetfs_block_handle = 1;
+        n.duetfs_node_id = 7;
+        n.duetfs_kind = duetfs::kKindFile;
+        n.duetfs_size_bytes = 64;
+    }
     return n;
 }
 
@@ -285,8 +354,10 @@ bool Fat32DeleteAtPath(const Volume*, const char*)
 
 namespace duetfs
 {
-Device DeviceForMountHandle(u32)
+Device DeviceForMountHandle(u32 handle)
 {
+    if (handle == 1)
+        return Device{nullptr, 64, g_duet_dev_ro ? 1u : 0u, &FakeDuetBlockRead, nullptr};
     return Device{};
 }
 u64 DuetFsNodeGeneration(u32, u32)
@@ -382,7 +453,8 @@ extern "C"
     }
     u32 duetfs_truncate(const Device*, u32, u32)
     {
-        return 1;
+        ++g_duet_trunc_calls;
+        return g_duet_trunc_status;
     }
 }
 } // namespace duetos::fs::duetfs
@@ -549,7 +621,9 @@ i64 LinuxDuetFsOpenCreate(core::Process*, const fs::VfsBackendTarget&, u64, u64,
 }
 
 #include "w3ubd_wire_fill_stat_raw.inc"
+#include "w3ubd_wire_fill_stat_snap_untimed.inc"
 #include "w3ubd_wire_fill_stat_snap.inc"
+#include "w3ubd_wire_stat_canon_untimed.inc"
 #include "w3ubd_wire_stat_canon.inc"
 #include "w3ubd_wire_open_canon.inc"
 
@@ -775,6 +849,48 @@ void TestWin32CreateUsesRamVolCreateExclusive()
     EXPECT_EQ(g_ramvol_write_calls, 1);
 }
 
+void TestLinuxOpenDuetFsTruncateReadOnlyErrnos()
+{
+    core::Process proc{};
+    constexpr u64 kTruncFlags = 0x200u | 0x1u; // O_TRUNC | O_WRONLY
+
+    // Read-only mount refuses O_TRUNC with -EROFS before calling duetfs_truncate.
+    ResetFakes();
+    EXPECT_EQ(duetos::subsystems::linux::internal::OpenCanonicalPath(&proc, "/duetro/f", kTruncFlags, true, 0),
+              duetos::subsystems::linux::internal::kEROFS);
+    EXPECT_EQ(g_duet_trunc_calls, 0);
+
+    // Read-only block device refuses O_TRUNC with -EROFS.
+    ResetFakes();
+    g_duet_dev_ro = true;
+    EXPECT_EQ(duetos::subsystems::linux::internal::OpenCanonicalPath(&proc, "/duet/f", kTruncFlags, true, 0),
+              duetos::subsystems::linux::internal::kEROFS);
+    EXPECT_EQ(g_duet_trunc_calls, 0);
+
+    // duetfs_truncate status mapping preserves EROFS / EFBIG / ENOSPC instead of collapsing to EIO.
+    ResetFakes();
+    g_duet_trunc_status = fs::duetfs::kStatusReadOnly;
+    EXPECT_EQ(duetos::subsystems::linux::internal::OpenCanonicalPath(&proc, "/duet/f", kTruncFlags, true, 0),
+              duetos::subsystems::linux::internal::kEROFS);
+    EXPECT_EQ(g_duet_trunc_calls, 1);
+
+    ResetFakes();
+    g_duet_trunc_status = fs::duetfs::kStatusNoSpaceExtents;
+    EXPECT_EQ(duetos::subsystems::linux::internal::OpenCanonicalPath(&proc, "/duet/f", kTruncFlags, true, 0),
+              duetos::subsystems::linux::internal::kEFBIG);
+
+    ResetFakes();
+    g_duet_trunc_status = fs::duetfs::kStatusNoSpaceData;
+    EXPECT_EQ(duetos::subsystems::linux::internal::OpenCanonicalPath(&proc, "/duet/f", kTruncFlags, true, 0),
+              duetos::subsystems::linux::internal::kENOSPC);
+
+    // Writable mount + writable device + Ok status succeeds.
+    ResetFakes();
+    g_duet_trunc_status = fs::duetfs::kStatusOk;
+    EXPECT_EQ(duetos::subsystems::linux::internal::OpenCanonicalPath(&proc, "/duet/f", kTruncFlags, true, 0), 7);
+    EXPECT_EQ(g_duet_trunc_calls, 1);
+}
+
 } // namespace
 
 int main()
@@ -782,6 +898,7 @@ int main()
     TestLinuxStatReportsStoredRamVolMode();
     TestLinuxOpenExclUsesRamVolCreateExclusive();
     TestWin32CreateUsesRamVolCreateExclusive();
+    TestLinuxOpenDuetFsTruncateReadOnlyErrnos();
     EXPECT_EQ(g_unexpected_duetfs_calls, 0);
     return duetos_host_test::finish_main("w3u_bd_ramvol_wiring");
 }

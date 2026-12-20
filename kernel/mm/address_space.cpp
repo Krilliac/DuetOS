@@ -3554,6 +3554,113 @@ bool AddressSpaceUnmapBorrowedPage(AddressSpace* as, u64 virt)
     return UnmapBorrowedRange(as, virt, nullptr, 1, false);
 }
 
+bool AddressSpaceProtectBorrowedRangeExpected(AddressSpace* as, u64 virt, const PhysAddr* expected_frames, u64 count,
+                                              u64 new_flags)
+{
+    if (as == nullptr || expected_frames == nullptr || count == 0 || count > kMaxBorrowedRangePages)
+    {
+        return false;
+    }
+    if ((virt & 0xFFF) != 0)
+    {
+        PanicAs("AddressSpaceProtectBorrowedRangeExpected: unaligned virt", virt);
+    }
+    constexpr u64 kCanonicalLastPage = kUserCanonicalTopExclusive - kPageSize;
+    const u64 last_page_offset = (count - 1) * kPageSize;
+    if (virt > kCanonicalLastPage || last_page_offset > kCanonicalLastPage - virt)
+    {
+        PanicAs("AddressSpaceProtectBorrowedRangeExpected: range outside canonical low half", virt);
+    }
+    if ((new_flags & kPageUser) == 0 || (new_flags & kPageGlobal) != 0)
+    {
+        return false;
+    }
+    if ((new_flags & kPageWritable) != 0 && (new_flags & kPageNoExecute) == 0)
+    {
+        return false;
+    }
+    for (u64 page = 0; page < count; ++page)
+    {
+        if ((expected_frames[page] & 0xFFF) != 0)
+        {
+            PanicAs("AddressSpaceProtectBorrowedRangeExpected: unaligned expected phys", expected_frames[page]);
+        }
+    }
+
+    AddressSpaceMutationGuard mutation(*as);
+    const u64 range_hi = virt + count * kPageSize;
+    if (RangeOverlapsReservation(as, virt, range_hi) || RangeOverlapsWriteLease(as, virt, range_hi))
+    {
+        return false;
+    }
+    bool refused_write_to_exec = false;
+    {
+        sync::SpinLockGuard guard(as->regions_lock);
+        for (u64 page = 0; page < count; ++page)
+        {
+            const u64 page_virt = virt + page * kPageSize;
+            u64* pte = WalkToPteIn(as->pml4_virt, page_virt, nullptr);
+            if (pte == nullptr || (*pte & kPagePresent) == 0 || (*pte & kAddrMask) != expected_frames[page])
+            {
+                return false;
+            }
+            if (UserProtectGrantsExecOnEverWritable(*pte, new_flags))
+            {
+                refused_write_to_exec = true;
+                break;
+            }
+        }
+        if (!refused_write_to_exec)
+        {
+            for (u64 page = 0; page < count; ++page)
+            {
+                u64* pte = WalkToPteIn(as->pml4_virt, virt + page * kPageSize, nullptr);
+                KASSERT(pte != nullptr, "mm/as", "validated borrowed-range PTE disappeared during protect commit");
+                u64 observed = __atomic_load_n(pte, __ATOMIC_ACQUIRE);
+                for (;;)
+                {
+                    const u64 frame = observed & kAddrMask;
+                    const u64 merged = UserPteMergedFlagsForProtect(observed, new_flags);
+                    const u64 desired = frame | merged | kPagePresent;
+                    if (__atomic_compare_exchange_n(pte, &observed, desired, /*weak=*/false, __ATOMIC_ACQ_REL,
+                                                    __ATOMIC_ACQUIRE))
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (refused_write_to_exec)
+    {
+        KLOG_ONCE_WARN("mm/address_space",
+                       "AddressSpaceProtectBorrowedRangeExpected: W^X — refusing writable/ever-writable->X transition");
+        return false;
+    }
+    {
+        ScopedTaskIrqEnableForShootdown shootdown_irq;
+        TlbShootdownRange(as, virt, count * kPageSize);
+    }
+    return true;
+}
+
+bool AddressSpaceRangeBusyForBorrowedOp(AddressSpace* as, u64 virt, u64 count)
+{
+    if (as == nullptr || count == 0 || count > kMaxBorrowedRangePages || (virt & 0xFFF) != 0)
+    {
+        return true;
+    }
+    constexpr u64 kCanonicalLastPage = kUserCanonicalTopExclusive - kPageSize;
+    const u64 last_page_offset = (count - 1) * kPageSize;
+    if (virt > kCanonicalLastPage || last_page_offset > kCanonicalLastPage - virt)
+    {
+        return true;
+    }
+    AddressSpaceMutationGuard mutation(*as);
+    const u64 range_hi = virt + count * kPageSize;
+    return RangeOverlapsReservation(as, virt, range_hi) || RangeOverlapsWriteLease(as, virt, range_hi);
+}
+
 void AddressSpaceActivate(AddressSpace* as)
 {
     // One pin across the whole check-and-switch. The CR3 write, current_as

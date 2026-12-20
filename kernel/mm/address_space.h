@@ -605,6 +605,19 @@ bool AddressSpaceUnmapBorrowedPage(AddressSpace* as, u64 virt);
 /// or reuse them.
 bool AddressSpaceUnmapBorrowedRangeExpected(AddressSpace* as, u64 virt, const PhysAddr* expected_frames, u64 count);
 
+/// Atomically update protections on `count` consecutive borrowed mappings only
+/// when every present PTE still names the corresponding frame in
+/// `expected_frames` and obeys sticky W^X (refuses granting execute on a
+/// currently or previously writable page). Refuses overlapping reservations or
+/// active write leases without partial mutation. Broadcasts TLB shootdown
+/// before returning true.
+bool AddressSpaceProtectBorrowedRangeExpected(AddressSpace* as, u64 virt, const PhysAddr* expected_frames, u64 count,
+                                              u64 new_flags);
+
+/// True iff `[virt, virt + count * kPageSize)` overlaps an active reservation
+/// or write lease in `as` (meaning a borrowed unmap/protect would refuse).
+bool AddressSpaceRangeBusyForBorrowedOp(AddressSpace* as, u64 virt, u64 count);
+
 // x86-64 4-level leaf PTE software-available bit (Intel SDM Vol. 3A §4.5
 // Table 4-19 bit 9). Sticky metadata bit stamped whenever a user page is
 // mapped or protected writable; never cleared on RO downgrades so a

@@ -27,6 +27,7 @@
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
 #include "fs/fat32.h"
+#include "fs/file_times.h"
 #include "fs/file_route.h"
 #include "fs/fs_watch.h"
 #include "fs/mount.h"
@@ -42,6 +43,7 @@
 #include "subsystems/linux/fs_modify_notify.h"
 #include "subsystems/linux/linux_append_section.h"
 #include "subsystems/linux/linux_file_mmap.h"
+#include "subsystems/linux/linux_stat_times.h"
 #include "subsystems/linux/linux_tty_gate.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "util/nospec.h"
@@ -153,6 +155,89 @@ void WriteAt(std::string* file, u64 off, const void* src, u64 len)
     std::memcpy(&(*file)[static_cast<std::size_t>(off)], src, static_cast<std::size_t>(len));
 }
 } // namespace
+
+// L10: the timestamp overlay as a recording fake (the real store is
+// kernel/fs/file_times.cpp, covered by test_linux_stat_times_l10), and the
+// vDSO-coherent realtime clock FinishRegularWrite stamps from.
+namespace
+{
+struct FakeTimeRow
+{
+    duetos::fs::file_times::FileTimesKey key;
+    duetos::fs::file_times::FileTimes times;
+};
+std::vector<FakeTimeRow> g_time_rows;
+duetos::u64 g_vdso_now_ns = 0;
+
+bool FakeKeyEq(const duetos::fs::file_times::FileTimesKey& a, const duetos::fs::file_times::FileTimesKey& b)
+{
+    return a.kind == b.kind && a.volume == b.volume && a.id == b.id && std::strcmp(a.path, b.path) == 0;
+}
+} // namespace
+
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    return IrqFlags{};
+}
+void SpinLockRelease(SpinLock&, IrqFlags) {}
+} // namespace duetos::sync
+
+namespace duetos::fs::file_times
+{
+bool Set(const FileTimesKey& key, const FileTimes& in, const FileTimes& base)
+{
+    for (FakeTimeRow& r : g_time_rows)
+    {
+        if (FakeKeyEq(r.key, key))
+        {
+            if (in.creation != kKeep)
+                r.times.creation = in.creation;
+            if (in.last_access != kKeep)
+                r.times.last_access = in.last_access;
+            if (in.last_write != kKeep)
+                r.times.last_write = in.last_write;
+            return true;
+        }
+    }
+    FakeTimeRow row{key, base};
+    if (in.creation != kKeep)
+        row.times.creation = in.creation;
+    if (in.last_access != kKeep)
+        row.times.last_access = in.last_access;
+    if (in.last_write != kKeep)
+        row.times.last_write = in.last_write;
+    g_time_rows.push_back(row);
+    return true;
+}
+bool Get(const FileTimesKey& key, FileTimes* out)
+{
+    for (const FakeTimeRow& r : g_time_rows)
+    {
+        if (FakeKeyEq(r.key, key))
+        {
+            *out = r.times;
+            return true;
+        }
+    }
+    return false;
+}
+void Forget(const FileTimesKey&) {}
+bool Replace(const FileTimesKey& key, const FileTimes& all)
+{
+    return Set(key, all, all);
+}
+void Rename(const FileTimesKey&, const FileTimesKey&, bool, u64) {}
+} // namespace duetos::fs::file_times
+
+namespace duetos::subsystems::linux::internal
+{
+u64 LinuxRealtimeVdsoNowNs()
+{
+    return g_vdso_now_ns;
+}
+} // namespace duetos::subsystems::linux::internal
 
 namespace duetos::core
 {
@@ -1226,11 +1311,68 @@ void TestSendfileByKindNotNumber()
     EXPECT_EQ(DoSendfile(6, 16, 0, 3), kEBADF);
 }
 
+// L10 (stat-no-timestamps): a successful regular write stamps mtime / ctime
+// = now under the file's canonical path; a zero-byte write stamps nothing;
+// a FAT32 fd (volume-relative path) and a virtual /dev fd are never keyed.
+void TestWriteStampsMtime()
+{
+    // 2023-11-14T22:13:20.000000500Z as a FILETIME.
+    constexpr duetos::u64 kNowNs = 1700000000ULL * 1000000000ULL + 500ULL;
+    constexpr duetos::u64 kNowFt = (1700000000ULL + 11644473600ULL) * 10000000ULL + 5ULL;
+    g_vdso_now_ns = kNowNs;
+
+    Reset();
+    g_time_rows.clear();
+    OpenRamVol(3, kORdwr);
+    EXPECT_EQ(DoWrite(3, Addr(""), 0), 0);
+    EXPECT_EQ(g_time_rows.size(), static_cast<std::size_t>(0));
+    EXPECT_EQ(DoWrite(3, Addr("ab"), 2), 2);
+    EXPECT_EQ(g_time_rows.size(), static_cast<std::size_t>(1));
+    if (g_time_rows.size() == 1)
+    {
+        EXPECT_EQ(g_time_rows[0].key.kind, fs::file_times::kKindLinuxPath);
+        EXPECT_STREQ(g_time_rows[0].key.path, "/tmp/log");
+        EXPECT_EQ(g_time_rows[0].times.last_write, kNowFt);
+        EXPECT_EQ(g_time_rows[0].times.creation, kNowFt); // ctime
+    }
+
+    Reset();
+    g_time_rows.clear();
+    g_map_backend = fs::VfsBackend::DuetFs;
+    g_map_handle = 3;
+    OpenDuetFs(3, kORdwr, 0);
+    EXPECT_EQ(DoWrite(3, Addr("cd"), 2), 2);
+    EXPECT_EQ(g_time_rows.size(), static_cast<std::size_t>(1));
+    if (g_time_rows.size() == 1)
+        EXPECT_STREQ(g_time_rows[0].key.path, "/mnt/f");
+
+    // FAT32 fds carry a leaf, not a canonical path.
+    Reset();
+    g_time_rows.clear();
+    {
+        core::Process::LinuxFd snap{};
+        snap.state = 2;
+        snap.vfs_backing = core::Process::kLinuxFdBackingFat32;
+        std::strncpy(snap.path, "F.TXT", sizeof(snap.path) - 1);
+        core::LinuxFdAcquired acq{};
+        acq.snapshot = snap;
+        core::LinuxFdIoGuard guard{};
+        EXPECT_EQ(FinishRegularWrite(&g_proc, &guard, &acq, 3, 3), 3);
+        EXPECT_EQ(g_time_rows.size(), static_cast<std::size_t>(0));
+        snap.vfs_backing = core::Process::kLinuxFdBackingVirtualDev;
+        std::strncpy(snap.path, "/dev/null", sizeof(snap.path) - 1);
+        acq.snapshot = snap;
+        EXPECT_EQ(FinishRegularWrite(&g_proc, &guard, &acq, 3, 3), 3);
+        EXPECT_EQ(g_time_rows.size(), static_cast<std::size_t>(0));
+    }
+}
+
 } // namespace
 
 int main()
 {
     TestWritePublishesModify();
+    TestWriteStampsMtime();
     TestAppendRaceRamVol();
     TestAppendDuetFsLiveEnd();
     TestDuetFsLiveSizeFallbacks();

@@ -628,6 +628,13 @@ struct Process
         // paths (/lib/x86_64-linux-gnu/..., /tmp/...) never truncate.
         char path[256];
 
+        // Canonical root-jailed Linux path as resolved at open (always starts
+        // with '/' when set), used to key fs::file_times overlays on backends
+        // whose `path` holds a volume-relative or backend-translated string
+        // (FAT32 leaf, custom-root RamVol, exFAT/ext4/NTFS). Empty for legacy
+        // descriptors or backends whose `path` is already canonical.
+        char times_path[256];
+
         // Per-slot identity epoch. Every publish and detach advances this
         // counter while `linux_fd_lock` is held; zero is never published and
         // wrap is forbidden. A closed slot at kLinuxFdGenerationExhausted is
@@ -1985,6 +1992,13 @@ struct Process
     static constexpr u64 kLinuxShmArenaBase = 0x70000000ULL;
     u64 linux_shm_cursor;
 
+    // Linux umask(2): 0 = never set (= 022), else kLinuxUmaskStoredBit |
+    // (mask & 0777). Access only via LinuxProcessUmask / LinuxUmaskExchange
+    // (subsystems/linux/syscall_internal.h). CLONE_THREAD siblings share it,
+    // fork copies it, execve keeps it. No default initializer: ProcessCreate
+    // zero-fills the struct.
+    u32 linux_umask_raw;
+
     // Unified per-process kernel-object handle table (plan A3).
     // Replaces the per-type `win32_*` arrays incrementally — for
     // now the table is empty by default and the existing arrays
@@ -2637,9 +2651,15 @@ u32 ProcessWin32SectionViewCount(const Process* owner);
 /// holds `owner->vm_transaction_lock`; the preceding sole-Task scheduler gate
 /// also excludes a concurrent current-process SysV syscall. Any non-Free
 /// Section view transaction blocks exec, as does every live SysV SHM
-/// attachment; whole-AS owned-page
-/// replacement must never leave either owner's PTEs or lifetime records behind.
+/// attachment, Vulkan borrowed mapping, or memfd MAP_SHARED mapping; whole-AS
+/// owned-page replacement must never leave any owner's PTEs or lifetime records
+/// behind.
 bool ProcessHasBorrowedUserMappings(const Process* owner);
+
+/// Same as ProcessHasBorrowedUserMappings, excluding Linux memfd MAP_SHARED
+/// claims. Used by Linux DoExecve, which explicitly tears down memfd mappings
+/// inside its exec transaction.
+bool ProcessHasNonMemfdBorrowedUserMappings(const Process* owner);
 
 /// Encode/decode the positive, generation-tagged Win32 Process handle ABI.
 /// Decode validates the exact low-tag band before applying a nospec mask.

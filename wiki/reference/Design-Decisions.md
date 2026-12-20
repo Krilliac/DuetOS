@@ -18439,3 +18439,11 @@ Rejected:
 
 Rejected:
 - Keeping a refreshed handoff file: it had already gone stale once (a not-started driver, a dead branch), and a second copy of the gate list drifts from the wiki.
+
+## Linux file timestamps live in the fs::file_times overlay, path-keyed per process root
+
+Lane L10, `linux-subsystem-syscalls:stat-no-timestamps`. Linux `stat` reported 0 for every `st_*tim` and `utimensat` and its siblings validated and then forgot the request. The times now go into the existing `fs::file_times` overlay (the same table Win32 SetFileTime uses), which every stat entry point and `statx` read back; writes, creates, truncates and renames maintain it, and `kFileTimesCap` rose from 48 to 256 so a make tree's sources and objects stay resident.
+
+Rows use a new key kind, `kKindLinuxPath`: {process root identity, canonical root-jailed Linux path}, compared case-sensitively, with `creation` holding ctime. Rejected: (a) a backend-object key shared with the Win32 rows (`FileTimesForProcess` shape), which would make a Linux write visible to Win32 `GetFileTime` and remove root aliasing, because it needs a resolver from a canonical Linux path to the FAT32 / RamVol / DuetFS / NTFS identity that does not exist yet and each backend names its fd path differently (FAT32 fds carry a volume-relative leaf). The cost is the recorded GAP: Win32 and Linux times for one file are separate rows, hard links keep one row per name, and a directory rename does not carry its children. (b) Per-backend persistent times, which need on-disk format work for DuetFS and RamVol; the overlay is boot-session only. (c) Keying by (st_dev, st_ino), because FAT32 and RamVol inode numbers are not stable across the paths a file is reached by.
+
+Rejected for ctime: mirroring mtime (it moves backwards after `utimensat` to an old date, which breaks backup tools). The row's `creation` slot holds the change time, set to now on every store, write and create.

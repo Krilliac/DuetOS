@@ -975,7 +975,7 @@ i64 DoLinuxExecve(arch::TrapFrame* frame, i64 dirfd, u64 user_path, u64 user_arg
         mm::KFree(img_buf);
         return kEAGAIN;
     }
-    if (core::ProcessHasBorrowedUserMappings(caller))
+    if (core::ProcessHasNonMemfdBorrowedUserMappings(caller) || MemfdHasBusyMappings(caller))
     {
         if (interp_buf != nullptr)
             mm::KFree(interp_buf);
@@ -985,7 +985,8 @@ i64 DoLinuxExecve(arch::TrapFrame* frame, i64 dirfd, u64 user_path, u64 user_arg
 
     // Point of no return — close FD_CLOEXEC descriptors, clear any POSIX
     // mq_notify registrations (including on non-O_CLOEXEC mqdes per POSIX),
-    // reset caught signal dispositions and clear_child_tid, tear down old AS mappings.
+    // reset caught signal dispositions and clear_child_tid, tear down memfd
+    // borrowed mappings with confirmed PTE removal, then clear owned AS pages.
     core::LinuxFdCloseOnExec(caller);
     PosixMqClearNotifyForProcess(caller->pid);
     LinuxMsealReleaseProcess(caller->pid);
@@ -993,6 +994,18 @@ i64 DoLinuxExecve(arch::TrapFrame* frame, i64 dirfd, u64 user_path, u64 user_arg
     LinuxSignalResetForExec(caller);
     sched::SchedDropCurrentOwnedUserStack();
     caller->stack = {};
+    if (!MemfdTeardownProcessMappings(caller))
+    {
+        KLOG_ERROR_V("linux/execve", "MemfdTeardownProcessMappings failed past point of no return — terminating pid",
+                     caller->pid);
+        if (interp_buf != nullptr)
+            mm::KFree(interp_buf);
+        mm::KFree(img_buf);
+        vm_transaction.Unlock();
+        *committed_out = true;
+        sched::SchedRequestCurrentExit(sched::KillReason::ProtocolViolation);
+        return 0;
+    }
     mm::AddressSpaceClearUserMappings(caller->as);
 
     core::ElfLoadOptions opts{};
@@ -1914,12 +1927,9 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         rv = kEPERM;
         break;
     case kSysUmask:
-        // Most v0 callers want the "old umask" return — Linux
-        // contract is "always returns the previous value, never
-        // -1". Default umask is 022, which matches what musl's
-        // CRT expects on a fresh system. The create paths of filesystems
-        // that store modes (DuetFS) apply the same mask (kLinuxUmask).
-        rv = kLinuxUmask;
+        // umask(2): stores mask & 0777 per process and returns the previous
+        // one, never an error (DoUmask). Creates apply it (LinuxProcessUmask).
+        rv = DoUmask(frame->rdi);
         break;
     // SysV shared memory + semaphores — real implementations in
     // sysv_ipc.cpp.

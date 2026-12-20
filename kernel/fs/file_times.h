@@ -24,8 +24,10 @@
  * IDENTITY
  *   FileTimesKey names a backing object: {kind, volume, id} plus, for
  *   path-addressed kinds (FAT32, RamVol), the in-volume path. Keys are
- *   produced only by fs::routing::FileTimesKeyForProcess from a live
- *   handle snapshot, so userland can never forge one.
+ *   produced only by fs::routing::FileTimesForProcess from a live
+ *   handle snapshot (Win32), or by the Linux ABI from a path it already
+ *   canonicalised inside the caller's root (kKindLinuxPath), so userland
+ *   can never forge one.
  *
  * CAPACITY / FAILURE
  *   kFileTimesCap rows. When full, the least recently written row is
@@ -42,8 +44,18 @@
 namespace duetos::fs::file_times
 {
 
-inline constexpr u32 kFileTimesCap = 48;
+inline constexpr u32 kFileTimesCap = 256;
 inline constexpr u32 kFileTimesPathCap = 256;
+
+/// Key kind for rows the Linux ABI stores (utimensat, writes, creates).
+/// Distinct from every Process::FsBackingKind value. A Linux row is keyed by
+/// {kind, root identity (`volume`), canonical root-jailed Linux path}; unlike
+/// the Win32 kinds its path compares case-sensitively. `creation` holds the
+/// Linux change time (ctime) for these rows.
+/// GAP: Win32 rows (backend identity) and Linux rows (path) are separate, so
+/// a Linux write is invisible to Win32 GetFileTime and the reverse -- revisit
+/// when fs::routing can build one backend key from a canonical Linux path.
+inline constexpr u32 kKindLinuxPath = 0x4C50u;
 
 /// Sentinel accepted by Set for "leave this timestamp unchanged".
 /// Win32 SetFileTime treats a NULL pointer that way; FILE_BASIC_
@@ -73,6 +85,16 @@ struct FileTimes
 /// a partial set never reports zeros for the untouched fields.
 /// Returns false only for a malformed key.
 bool Set(const FileTimesKey& key, const FileTimes& in, const FileTimes& base);
+
+/// Atomically create or replace the row for `key` with `all` under one lock
+/// hold (no Forget/Set gap for concurrent readers). Returns false only for a
+/// malformed key.
+bool Replace(const FileTimesKey& key, const FileTimes& all);
+
+/// Atomically move (`exchange == false`) or swap (`exchange == true`) rows
+/// between `from` and `to` under one lock hold, stamping `ctime_now` (when
+/// non-zero) as the moved object's `creation` (ctime).
+void Rename(const FileTimesKey& from, const FileTimesKey& to, bool exchange, u64 ctime_now);
 
 /// Copy the stored times for `key` into `*out`. Returns false (and
 /// leaves `*out` untouched) when no row exists.

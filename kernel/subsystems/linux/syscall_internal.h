@@ -61,23 +61,63 @@ inline constexpr i64 kENOTSOCK = -88;
 inline constexpr i64 kECONNREFUSED = -111;
 inline constexpr i64 kEINPROGRESS = -115;
 
-// File-mode creation mask of every Linux process: umask(2) reports 022.
-// GAP: umask(2) does not store a new mask (no per-process umask yet), so a
-// process that sets 077 still creates with 022 — revisit with a per-process
-// umask field inherited across fork / exec.
-inline constexpr u32 kLinuxUmask = 022;
+// File-mode creation mask (umask(2)). Every Linux process starts with 022;
+// umask(2) exchanges the per-process value (Process::linux_umask_raw), fork
+// copies it, execve keeps it (in-place image replacement of the same
+// Process). Linux stores mask & S_IRWXUGO (0777).
+// GAP: a CLONE_VM | CLONE_THREAD thread created without CLONE_FS shares the
+// process umask (Linux gives it a private fs_struct copy) — revisit with
+// per-thread fs state (cwd has the same limit).
+inline constexpr u32 kLinuxDefaultUmask = 022;
+inline constexpr u32 kLinuxUmaskStoredBit = 0x80000000u;
+inline constexpr u32 kLinuxUmaskMask = 0777u;
 
-// Permission bits a filesystem that stores modes gives a node the Linux ABI
-// creates: the requested mode masked as Linux does (S_IALLUGO 07777 for
-// open(O_CREAT) / mknod; S_IRWXUGO | S_ISVTX 01777 for mkdir, which drops
-// setuid / setgid) and by the umask.
-inline constexpr u32 LinuxCreateModeBits(u64 requested_mode, bool is_dir)
+inline constexpr u32 LinuxDecodeUmask(u32 raw)
+{
+    return (raw & kLinuxUmaskStoredBit) != 0 ? (raw & kLinuxUmaskMask) : kLinuxDefaultUmask;
+}
+static_assert(LinuxDecodeUmask(0) == 022);
+static_assert(LinuxDecodeUmask(kLinuxUmaskStoredBit | 0) == 0);
+static_assert(LinuxDecodeUmask(kLinuxUmaskStoredBit | 077) == 077);
+
+// Current umask of `p` (022 for nullptr). Lock-free; any task context.
+inline u32 LinuxProcessUmask(const core::Process* p)
+{
+    if (p == nullptr)
+        return kLinuxDefaultUmask;
+    return LinuxDecodeUmask(__atomic_load_n(&p->linux_umask_raw, __ATOMIC_RELAXED));
+}
+
+// Store `new_mask & 0777`, return the previous mask (never fails).
+inline u32 LinuxUmaskExchange(core::Process* p, u64 new_mask)
+{
+    if (p == nullptr)
+        return kLinuxDefaultUmask;
+    const u32 stored = kLinuxUmaskStoredBit | (static_cast<u32>(new_mask) & kLinuxUmaskMask);
+    return LinuxDecodeUmask(__atomic_exchange_n(&p->linux_umask_raw, stored, __ATOMIC_RELAXED));
+}
+
+// fork / vfork / non-thread clone: the child starts with the parent's mask.
+inline void LinuxUmaskInheritForFork(const core::Process* parent, core::Process* child)
+{
+    if (parent == nullptr || child == nullptr)
+        return;
+    __atomic_store_n(&child->linux_umask_raw, __atomic_load_n(&parent->linux_umask_raw, __ATOMIC_RELAXED),
+                     __ATOMIC_RELAXED);
+}
+
+// Permission bits a mode-storing filesystem gives a node the Linux ABI
+// creates: S_IALLUGO (07777) for open(O_CREAT) / mknod, S_IRWXUGO|S_ISVTX
+// (01777) for mkdir, masked by the creating process's umask.
+inline constexpr u32 LinuxCreateModeBits(u64 requested_mode, bool is_dir, u32 umask)
 {
     const u32 allowed = is_dir ? 01777u : 07777u;
-    return static_cast<u32>(requested_mode) & allowed & ~kLinuxUmask;
+    return static_cast<u32>(requested_mode) & allowed & ~umask;
 }
-static_assert(LinuxCreateModeBits(0100666, false) == 0644);
-static_assert(LinuxCreateModeBits(07777, true) == 01755);
+static_assert(LinuxCreateModeBits(0100666, false, kLinuxDefaultUmask) == 0644);
+static_assert(LinuxCreateModeBits(07777, true, kLinuxDefaultUmask) == 01755);
+static_assert(LinuxCreateModeBits(0666, false, 077) == 0600);
+static_assert(LinuxCreateModeBits(0777, true, 077) == 0700);
 
 // SysV IPC identifiers retain Linux's positive signed-int ABI while binding a
 // public id to one exact static-pool incarnation. All three v0 pools have eight
@@ -320,22 +360,59 @@ i64 LinuxDuetFsReadOnlyCreateError(u32 duet_handle, const char* sub, bool mappin
 // syscall_mm.cpp for MAP_SHARED/MAP_PRIVATE, syscall_io.cpp for read/write,
 // and syscall_fs_mut.cpp for ftruncate).
 bool MemfdSnapshotFrames(u32 idx, u64* out_frames, u32 max_pages, u32* out_page_count, u64* out_size);
-bool MemfdResize(u32 idx, u64 new_size);
+// `out_sealed` (optional) is set when F_SEAL_SHRINK / F_SEAL_GROW refused the
+// resize, so the caller reports -EPERM instead of its generic errno.
+bool MemfdResize(u32 idx, u64 new_size, bool* out_sealed = nullptr);
+// File seals (fcntl F_ADD_SEALS / F_GET_SEALS) and their mm hooks. See
+// memfd_seal_rules.h for the pure rules.
+struct MemfdMapReservation
+{
+    bool active;
+    bool deny_write;
+    i32 map_slot;
+    i32 split_slot;
+    u32 memfd_idx;
+    u32 page_offset;
+    u32 page_count;
+    u64 base_va;
+    u64 pte_flags;
+    core::Process* owner;
+    const u64* frames_slice;
+};
+
+void MemfdAllowSealing(u32 idx);
+i64 MemfdAddSeals(u32 idx, u64 raw_seals, bool fd_writable);
+i64 MemfdGetSeals(u32 idx);
+bool MemfdRangeDeniesWrite(core::Process* p, u64 addr, u64 len);
+bool MemfdRangeOverlaps(core::Process* p, u64 addr, u64 len);
+bool MemfdHasBorrowedUserMappings(const core::Process* p);
+bool MemfdHasBusyMappings(core::Process* p);
+bool MemfdTeardownProcessMappings(core::Process* p);
+void MemfdDropProcessClaimsAfterAsDestroy(core::Process* p);
+bool MemfdInheritClaimsForFork(core::Process* parent, core::Process* child);
+i64 MemfdReserveMapShared(core::Process* p, u32 idx, u64 base, u64 aligned_len, u64 file_off, u64 pte_flags,
+                          bool is_fixed_replace, MemfdMapReservation* out_res);
+i64 MemfdCommitMapShared(MemfdMapReservation* res);
+void MemfdAbortMapShared(MemfdMapReservation* res);
+i64 MemfdProtectPage(core::Process* p, u64 va, u64 new_flags);
 i64 MemfdRead(u32 idx, u64 offset, void* dst, u64 len);
 i64 MemfdWrite(u32 idx, u64 offset, const void* src, u64 len);
 u64 MemfdSize(u32 idx);
 i64 MemfdMapShared(core::Process* p, u32 idx, u64 base, u64 aligned_len, u64 file_off, u64 pte_flags);
-u64 MemfdUnmapRange(core::Process* p, u64 addr, u64 aligned_len);
+i64 MemfdUnmapRangeWithSplitReserve(core::Process* p, u64 addr, u64 aligned_len, i32* reserved_split_slot);
+i64 MemfdUnmapRange(core::Process* p, u64 addr, u64 aligned_len);
 
 // Global Linux poll/epoll/select wake hub (defined in pidfd_splice.cpp).
 void LinuxPollEventWake();
 
 // FS-mutating handlers (syscall_fs_mut.cpp). truncate / ftruncate
 // / unlink / mkdir / rmdir route through the FAT32 *AtPath
-// primitives. chmod / fchmod / chown / fchown / lchown / utime
-// are no-ops in v0 (no permission / time model) but verify the
-// target exists. mknod returns -EPERM. The *at-family delegates
-// to the non-*at handler when dirfd == AT_FDCWD.
+// primitives. chmod stores bits on RamVol / DuetFS and is a quiet no-op
+// on FAT32 / exFAT; chown keeps no owner; utime / utimes / utimensat /
+// futimesat store timestamps in fs::file_times (linux_stat_times.h).
+// Creates apply the process umask (LinuxProcessUmask).
+// The *at-family delegates to the non-*at handler when dirfd == AT_FDCWD.
+i64 DoUmask(u64 mask);
 i64 DoChmod(u64 user_path, u64 mode);
 i64 DoFchmod(u64 fd, u64 mode);
 i64 DoChown(u64 user_path, u64 uid, u64 gid);
@@ -663,11 +740,11 @@ i64 DoClockNanosleep(u64 clk_id, u64 flags, u64 user_req, u64 user_rem);
 // `g_realtime_offset_ns` added to NowNs() on CLOCK_REALTIME reads;
 // CLOCK_MONOTONIC / boot-relative clocks ignore the offset.
 // Cap-gated by kCapDebug — Linux's CAP_SYS_TIME analog in v0 (no
-// dedicated time-set cap yet). Untrusted callers keep their pre-
-// slice behaviour (-EPERM) so existing sandbox profiles are
-// unchanged. clock_adjtime / adjtimex stay STUB until a struct-timex
-// definition lands; the dispatch arms for them route through the
-// helpers here so the cap probe is consistent.
+// dedicated time-set cap yet). Untrusted callers see -EPERM.
+// clock_adjtime / adjtimex are real (DoClockAdjtime, syscall_time.cpp): the
+// 200-byte struct timex (LinuxTimex) reads back for a modes == 0 call; mutating
+// mode bits need the cap and CLOCK_REALTIME, and the call always reports
+// TIME_ERROR (no NTP discipline).
 i64 DoClockSettime(u64 clk_id, u64 user_ts);
 i64 DoSettimeofday(u64 user_tv, u64 user_tz);
 i64 DoClockAdjtime(u64 clk_id, u64 user_buf);
@@ -684,6 +761,10 @@ i64 LinuxRealtimeOffsetNs();
 // Used by syscall_timer.cpp to convert TIMER_ABSTIME CLOCK_REALTIME
 // deadlines onto the monotonic axis the timer table runs on.
 u64 LinuxRealtimeNowNs();
+
+// CLOCK_REALTIME ns through the same vDSO-coherent source clock_gettime uses.
+// The source of every file timestamp the Linux ABI stamps (linux_stat_times.h).
+u64 LinuxRealtimeVdsoNowNs();
 
 // Scheduler-policy handlers (syscall_sched.cpp). v0 has one real
 // scheduler (round-robin kernel threads) and BSP-only SMP, so

@@ -28,6 +28,7 @@
 #include "subsystems/linux/inotify.h"
 #include "subsystems/linux/linux_append_section.h"
 #include "subsystems/linux/linux_file_mmap.h"
+#include "subsystems/linux/linux_stat_times.h"
 #include "subsystems/linux/linux_tty_gate.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
@@ -115,6 +116,15 @@ i64 FinishRegularWrite(core::Process* process, core::LinuxFdIoGuard* guard, core
     if (written != 0)
     {
         core::RecordFsWrite(process, written);
+        // mtime and ctime = now for a file with a canonical Linux timestamp
+        // path (including FAT32 and custom-root RamVol fds via times_path;
+        // virtual /dev, /proc, devpts and cgroup fds have no stored times).
+        if (const char* tpath = LinuxFdTimesPath(modified);
+            tpath != nullptr && modified.vfs_backing != core::Process::kLinuxFdBackingVirtualDev &&
+            modified.vfs_backing != core::Process::kLinuxFdBackingVirtualProc &&
+            modified.vfs_backing != core::Process::kLinuxFdBackingDevPts &&
+            modified.vfs_backing != core::Process::kLinuxFdBackingCgroup)
+            LinuxFileTimesNoteWrite(process, tpath, LinuxNowFiletime());
         PublishLinuxFdModify(process, modified);
     }
     return result;
@@ -2070,6 +2080,7 @@ i64 DoPwritev2(u64 fd, u64 user_iov, u64 iovcnt, i64 offset, u64 flags)
 // that lets glibc skip the userspace bounce buffer. Uses the internal
 // kernel bounce helpers rather than routing kernel pointers through
 // CopyFromUser / CopyToUser.
+// GAP: sendfile into a regular file does not advance its mtime / ctime (see DoFallocate).
 i64 DoSendfile(u64 out_fd, u64 in_fd, u64 user_offset, u64 count)
 {
     core::Process* p = core::CurrentProcess();
@@ -2213,6 +2224,8 @@ i64 DoSyncFileRange(u64 fd, u64 offset, u64 nbytes, u64 flags)
 // (FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE, ...) are
 // unimplemented (the FAT32 backend has no per-range cluste
 // release).
+// GAP: fallocate does not advance mtime / ctime -- revisit with the other non-write
+// mutators (sendfile, splice, io_uring writes, MAP_SHARED writeback) that skip FinishRegularWrite.
 i64 DoFallocate(u64 fd, u64 mode, u64 offset, u64 len)
 {
     if (mode != 0)
