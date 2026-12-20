@@ -387,6 +387,19 @@ request queues) and exposes one synchronous command path,
 wire encoding and issues a live INQUIRY when a device is attached,
 printing `[virtio-scsi-selftest] FAIL (live INQUIRY)` (plus a
 `kBootSelftestFail` probe) when that command fails.
+The adapter has one request slot (descriptor chain 0, the req/resp header
+area of the scratch page and a 4 KiB bounce page). A sleeping mutex,
+`g_scsi_exec` (`sync::AdaptiveMutex`), owns that slot for a command's whole
+life, from build through publish and wait to copy-out. Concurrent callers
+queue on it, and `VirtioScsiQuiesce` / `VirtioScsiDetach` take it first, so
+they never free the pages under an in-flight command. A command that times
+out, or whose device vanishes mid-wait, quiesces the adapter before the
+mutex is released, so a late completion can never land on the next command.
+Every later call then fails closed on `!up` until the adapter is re-probed.
+A caller that waited while the owner quiesced re-checks `up`/`attached`
+under the mutex before it touches the layout. Host test:
+`tests/host/test_virtio_scsi_exec.cpp` (real `virtio_scsi.cpp`, fake
+transport, real threads).
 `virtio_vsock.cpp` attaches a virtio-vsock device (RX, TX and event queues),
 reads the guest CID and exposes `VirtioVsockSendPacket` /
 `VirtioVsockPollRx`; its self-test covers headers, credit math and the stream
@@ -452,11 +465,11 @@ gate (`kCapFsRead` on `read()` against a virtio-blk-backed file,
   undisturbed.
 - **scsi / vsock** have class drivers with a synchronous command / packet
   API only: no block-layer registration for virtio-scsi LUNs and no
-  `AF_VSOCK` socket family on top of virtio-vsock. A virtio-scsi block
-  adapter first needs `VirtioScsiExecute` to serialise callers and own its
-  in-flight request across a timeout (today every call reuses descriptor
-  chain 0 and the single bounce page, which is safe only for the one boot
-  self-test caller), plus a QEMU `virtio-scsi-pci` smoke device.
+  `AF_VSOCK` socket family on top of virtio-vsock. `VirtioScsiExecute` now
+  serialises callers and quiesces on timeout. A virtio-scsi block adapter
+  still needs an in-place host reset after a timed-out command (today the
+  adapter stays down until re-probed), plus a QEMU `virtio-scsi-pci` smoke
+  device.
 
 ## Related Pages
 

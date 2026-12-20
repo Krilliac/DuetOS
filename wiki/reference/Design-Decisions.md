@@ -17330,3 +17330,12 @@ Rejected:
 - A spinlock around the drain. The IRQ handler would spin on a process-context drainer on another CPU, and on the same CPU it would deadlock unless every poll disabled interrupts for a whole ring walk; busy/pending never waits.
 - Printing `[amdvi] EVENT` lines from the IRQ. Serial output from interrupt context can take milliseconds per line; the VT-d fault IRQ already follows capture-now, report-later.
 - Polling faster instead of an interrupt. It costs a timer wakeup per tick and still lets a fault burst overflow the 256-entry hardware log between polls.
+
+### virtio-scsi request slot: one sleeping owner per command, quiesce on timeout (2026-12-20, claude/fl-l18-pci-iommu-virtio)
+`VirtioScsiExecute` holds `g_scsi_exec` (`sync::AdaptiveMutex`, the same primitive as the PCI cycle) from building the request to copying the response out. Quiesce and Detach take it first. A command that never completes, or whose device vanishes mid-wait, quiesces the adapter before the mutex is released, and later calls fail closed until a re-probe.
+
+Rejected:
+- A TMF ABORT TASK on the controlq after a timeout. The device may ignore it, and the bounce page would still need proof that the device is done with it, so it adds a path without making aliasing impossible.
+- Resetting and re-initialising the adapter in place. That belongs to the future virtio-scsi block adapter's error handler; until then there is no caller that needs the adapter back without a re-probe.
+- A hand-rolled busy flag plus `SchedSleepTicks(1)`. It is unfair, adds a tick of latency per contention and is invisible to lockdep; a sleeping mutex already exists.
+- A constant outcome table (`EvaluateExecOutcome`) shared with a host test. Every call site passed a literal, so it tested nothing; the host test links the real driver instead.
