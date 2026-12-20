@@ -824,7 +824,7 @@ void TestDoh()
         EXPECT_TRUE(pipe.captured_request.find("Content-Type: application/dns-message\r\n") != std::string::npos);
     }
 
-    // 2b. Complete Content-Length body followed by a transport error (TLS bare FIN) must still succeed.
+    // 2b. A complete Content-Length body followed by a transport error (TLS bare FIN) still resolves.
     {
         MockHttpPipe pipe3{};
         std::string hdr3 = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: " +
