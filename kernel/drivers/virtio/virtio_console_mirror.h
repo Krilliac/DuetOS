@@ -19,7 +19,7 @@
  *   - `push_busy` excludes producers from each other. The consumer never
  *     takes it, so a drain never makes a producer drop a line and a
  *     producer never stalls a drain.
- *   - `reported_dropped_lines` is consumer-only.
+ *   - `reported_dropped_lines` and `mid_line` are consumer-only.
  * A producer that finds the flag held or the FIFO full drops the whole line
  * and counts it: it never spins and never blocks, so it is safe from IRQ /
  * NMI / panic paths.
@@ -50,6 +50,7 @@ struct Fifo
     u64 dropped_lines;
     u64 dropped_bytes;
     u64 reported_dropped_lines; // consumer only
+    bool mid_line;              // consumer only: last byte sent was not '\n'
     bool push_busy;             // producer-vs-producer only
 };
 
@@ -159,22 +160,21 @@ enum class DrainResult : u8
 /// Write callback: true only when the device took all `len` bytes.
 using WriteFn = bool (*)(void* ctx, const char* buf, u32 len);
 
-/// Consumer policy, pure. Sends a pending drop notice first, then up to
+/// Consumer policy, pure. Sends a pending drop notice first (only at a line
+/// boundary, so it never splits a queued line on the wire), then up to
 /// kMaxChunksPerDrain chunks of kChunkBytes. Data is consumed only after
 /// write() returns true; a success resets `*consecutive_failures`.
 inline DrainResult DrainStep(Fifo& f, bool port_ready, WriteFn write, void* ctx, u32* consecutive_failures)
 {
     if (!port_ready || write == nullptr || consecutive_failures == nullptr)
         return DrainResult::Idle;
-    auto fail = [&]() -> DrainResult
-    {
-        return (++*consecutive_failures >= kMaxConsecutiveTxFailures) ? DrainResult::KillSwitch
-                                                                       : DrainResult::TxFailed;
+    auto fail = [&]() -> DrainResult {
+        return (++*consecutive_failures >= kMaxConsecutiveTxFailures) ? DrainResult::KillSwitch : DrainResult::TxFailed;
     };
     DrainResult r = DrainResult::Idle;
     char notice[64];
     u64 commit = 0u;
-    const u32 nl = FormatDropNotice(f, notice, sizeof(notice), &commit);
+    const u32 nl = f.mid_line ? 0u : FormatDropNotice(f, notice, sizeof(notice), &commit);
     if (nl != 0u)
     {
         if (!write(ctx, notice, nl))
@@ -192,6 +192,7 @@ inline DrainResult DrainStep(Fifo& f, bool port_ready, WriteFn write, void* ctx,
         if (!write(ctx, reinterpret_cast<const char*>(chunk), n))
             return fail();
         Consume(f, n);
+        f.mid_line = chunk[n - 1u] != static_cast<u8>('\n');
         *consecutive_failures = 0u;
         r = DrainResult::Sent;
     }

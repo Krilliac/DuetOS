@@ -146,8 +146,8 @@ void KlogMirrorDrain()
 {
     if (!__atomic_load_n(&g_klog_mirror_on, __ATOMIC_ACQUIRE))
         return;
-    const mirror::DrainResult r = mirror::DrainStep(g_klog_mirror, KlogMirrorPort0Routable(), &KlogMirrorWrite,
-                                                    nullptr, &g_klog_mirror_tx_failures);
+    const mirror::DrainResult r = mirror::DrainStep(g_klog_mirror, KlogMirrorPort0Routable(), &KlogMirrorWrite, nullptr,
+                                                    &g_klog_mirror_tx_failures);
     if (r == mirror::DrainResult::KillSwitch)
     {
         KlogMirrorUninstall();
@@ -548,8 +548,8 @@ bool VirtioConsoleProbe(const VirtioPciLayout& L)
     if (g_console.ports[0].rx_up || multiport)
     {
         const u64 rx_gen = driver_lifetime::DriverWorkerLeasePrepare(&g_console.rx_worker);
-        worker_running = rx_gen != 0u &&
-                         duetos::sched::SchedCreate(VirtioConsoleRxEntry, nullptr, "virtio-console-rx") != nullptr;
+        worker_running =
+            rx_gen != 0u && duetos::sched::SchedCreate(VirtioConsoleRxEntry, nullptr, "virtio-console-rx") != nullptr;
         if (!worker_running)
         {
             if (rx_gen != 0u)

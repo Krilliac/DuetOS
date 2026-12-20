@@ -11,7 +11,8 @@
 //   d. A success resets the failure counter.
 //   e. One drain consumes at most kMaxChunksPerDrain * kChunkBytes bytes.
 //   f. A full FIFO drops the whole line (never a partial line) and the drop
-//      is reported once as "[virtcon] klog mirror dropped N lines".
+//      is reported once as "[virtcon] klog mirror dropped N lines", only at a
+//      line boundary on the wire.
 //   g. Four producer threads against one consumer: every line arrives whole
 //      or is counted as dropped, never torn or duplicated.
 //
@@ -117,7 +118,7 @@ void TestDrainBudget()
     auto f = NewFifo();
     const std::string line(99, 'z');
     const std::string rec = line + "\n"; // 100 bytes
-    for (int i = 0; i < 40; ++i)          // 4000 bytes queued
+    for (int i = 0; i < 40; ++i)         // 4000 bytes queued
         Push(*f, rec);
     Sink s;
     u32 failures = 0;
