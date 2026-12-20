@@ -82,6 +82,9 @@
 
 #include "util/result.h"
 #include "util/types.h"
+// display_list.h comes in here, before the `Document` alias below: GCC's -Wshadow
+// reports ScrollPin::Document as shadowing the alias when it is declared after it.
+#include "web/display_list.h"
 #include "web/dom.h"
 
 namespace duetos::web

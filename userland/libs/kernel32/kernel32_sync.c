@@ -1856,13 +1856,18 @@ __declspec(dllexport) HANDLE CreateThread(void* lpThreadAttributes, SIZE_T dwSta
             }
         }
     }
-    register long long r10 __asm__("r10") = 0;
-    register long long r8 __asm__("r8") = 0;
+    long long real_start = 0;
+    long long real_start_magic = 0;
     if (claimed != (K32ThreadStartSlot*)0)
     {
-        r10 = (long long)lpStartAddress;
-        r8 = (long long)K32_THREAD_CREATE_REAL_START_MAGIC;
+        real_start = (long long)lpStartAddress;
+        real_start_magic = (long long)K32_THREAD_CREATE_REAL_START_MAGIC;
     }
+    /* Pinned register variables are declared right before the asm, with no
+     * code in between (GCC only guarantees the binding at the asm itself;
+     * tools/test/check-syscall-arg-contracts.py checks the same shape). */
+    register long long r10 __asm__("r10") = real_start;
+    register long long r8 __asm__("r8") = real_start_magic;
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)

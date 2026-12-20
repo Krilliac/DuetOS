@@ -85,13 +85,13 @@ void TestPivotBounds()
         const ThreadStackBounds b = SyscallPivotBounds(set, rsp);
         return eg.StackPivotPrecheckFor("game.exe", nullptr, rsp, b, nullptr, false).result.allowed;
     };
-    EXPECT_TRUE(allowed(0x10FFF00ULL)); // main stack
-    EXPECT_TRUE(allowed(0x1000000ULL)); // guard_lo: a stack-overflow handler in the guard pages
-    EXPECT_TRUE(allowed(0x68100000ULL)); // thread arena
-    EXPECT_FALSE(allowed(0x0FFFFF00ULL));  // below the reservation: pivot
-    EXPECT_FALSE(allowed(0x1100000ULL));   // one past the top
-    EXPECT_FALSE(allowed(0x2000000ULL));   // heap
-    EXPECT_FALSE(allowed(0x70000000ULL));  // arena limit
+    EXPECT_TRUE(allowed(0x10FFF00ULL));   // main stack
+    EXPECT_TRUE(allowed(0x1000000ULL));   // guard_lo: a stack-overflow handler in the guard pages
+    EXPECT_TRUE(allowed(0x68100000ULL));  // thread arena
+    EXPECT_FALSE(allowed(0x0FFFFF00ULL)); // below the reservation: pivot
+    EXPECT_FALSE(allowed(0x1100000ULL));  // one past the top
+    EXPECT_FALSE(allowed(0x2000000ULL));  // heap
+    EXPECT_FALSE(allowed(0x70000000ULL)); // arena limit
     // No arena: the main window alone.
     set.arena_limit = set.arena_base;
     EXPECT_FALSE(allowed(0x68100000ULL));
