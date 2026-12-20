@@ -18202,3 +18202,11 @@ The `SHOTNNNN` index scan listed 32 root entries, so with more files in the root
 Rejected:
 - Holding the volume lock for the whole capture (scan through last chunk): it would make scan-then-create atomic, but the capture paths log and toast on failure and no diagnostics may run under a FAT32 volume lock, and a multi-MiB write would block every other writer for its duration. The remaining race (another writer takes the index between scan and create) now only fails that capture.
 - Retrying with the next index when the name is taken: unbounded against a hostile directory, and the complete scan already makes it a race-only case.
+
+### A harness's pre-picked GDB port is a hint, not a pin (2026-12-20, LG-diag-rechecks, DP-24)
+
+`profile-boot-smoke.sh` and `top-page-syscall-smoke.sh` pick an ephemeral COM2 GDB port before `tools/qemu/run.sh` rebuilds their smoke ISO, so concurrent runs do not all start from 1234. They used to export it as `DUETOS_GDB_PORT`, which run.sh treats as the user's pin: if anything took the port during the ISO build, run.sh exited 2 instead of falling back. They now export `DUETOS_GDB_PORT_HINT`. `tools/test/gdb-port-pick.sh` is the one picker: a pin is honoured or exits 2, while a preference (the default 1234 or a hint) falls back to a free ephemeral port. `tools/test/test-gdb-port-pick-contract.py` checks the picker and run.sh's QEMU argv.
+
+Rejected:
+- Moving run.sh's probe ahead of the ISO build: it widens the probe-to-QEMU-bind window by the whole build.
+- Dropping the harness pre-pick and relying on run.sh's 1234 fallback: concurrent runs that probe at nearly the same moment all see 1234 free and the later QEMUs fail to bind.

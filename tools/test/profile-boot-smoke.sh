@@ -106,12 +106,15 @@ rm -f "${SERIAL_LOG}"
 # Concurrent smoke runs must not share run.sh's default COM2 gdb port
 # (1234): run.sh's probe-then-bind has a long window (ISO regeneration)
 # in which two runs both see 1234 free. Unless the caller pinned
-# DUETOS_GDB_PORT, claim an ephemeral port here so the window is only
-# the python bind -> qemu bind gap. DUETOS_GDB_TRANSPORT != tcp needs no port.
+# DUETOS_GDB_PORT, pre-pick a free ephemeral port and pass it as
+# DUETOS_GDB_PORT_HINT, a preference rather than a pin: if something takes
+# it during the ISO build, run.sh falls back to another free port instead
+# of exiting 2 as it would for a pinned port (DP-24).
+# DUETOS_GDB_TRANSPORT != tcp needs no port.
 if [[ -z "${DUETOS_GDB_PORT:-}" && "${DUETOS_GDB_TRANSPORT:-tcp}" == "tcp" ]]; then
-    SMOKE_GDB_PORT="$("${PYTHON_BIN}" -c 'import socket; s=socket.socket(); s.bind(("",0)); print(s.getsockname()[1]); s.close()' 2> /dev/null || true)"
+    SMOKE_GDB_PORT="$(bash "${REPO_ROOT}/tools/test/gdb-port-pick.sh" "${DUETOS_GDB_BIND:-127.0.0.1}" 2> /dev/null || true)"
     if [[ -n "${SMOKE_GDB_PORT}" ]]; then
-        export DUETOS_GDB_PORT="${SMOKE_GDB_PORT}"
+        export DUETOS_GDB_PORT_HINT="${SMOKE_GDB_PORT}"
     fi
 fi
 

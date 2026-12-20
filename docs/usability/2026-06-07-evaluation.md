@@ -37,7 +37,8 @@ extended, filed, and the verdict against peer OSes.
 > Plus every Low/Medium item: F-012, F-013, F-014, F-015, F-017, F-019(date),
 > F-020, F-021, F-023, F-027, F-031, F-033, F-035, F-036, F-037, F-041, F-042,
 > F-051, F-001. **Net: 0 open findings remain except F-040** (open watch-item:
-> intermittent hung-task, likely the F-050 root). F-033/F-042 were resolved by
+> intermittent hung-task, likely the F-050 root; closed 2026-12-20 as
+> misattributed, see `findings.md`). F-033/F-042 were resolved by
 > verification; all others by code (F-036 was a real prompt-leak fix, not a
 > symptom of F-002). All 18 follow-up commits boot **green together** (rc=0,
 > 233 self-tests OK, 0 non-deliberate failures). §1–§3 and §5 below are
@@ -59,7 +60,8 @@ extended, filed, and the verdict against peer OSes.
   on 2026-06-08 (timer-IRQ nesting-defer in `kernel/arch/x86_64/traps.cpp`,
   kill-switch `g_timer_nest_defer_enabled`); because the bug is intermittent the
   soak proves the defer path fires under load with 0 recursion panics, not its
-  absolute absence. F-040 stays an open (watch) item.
+  absolute absence. F-040 stays an open (watch) item (closed 2026-12-20 as
+  misattributed, see `findings.md`).
 - **Every app "flaw" narrated a deeper, real defect** rather than a cosmetic
   nit — a kernel net-stack counter bug (F-034), a font-signedness bug (F-016), a
   WM focus-mode bug (F-032), a hit-test dead-zone (F-028), a missing subsystem
@@ -165,7 +167,9 @@ All of these are closed; root cause and evidence for each live in `findings.md`.
   `ShellRedrawAfterLogLine` — *not* the F-002 root), F-037, F-041, F-051.
 - **Closed by verification (no code change):** F-033, F-042.
 - **Remaining:** only F-040, an open (watch) item — intermittent hung-task under
-  load, likely the F-050 root; tracked in `CAMPAIGN-STATUS.md`.
+  load, likely the F-050 root; tracked in `CAMPAIGN-STATUS.md`. (Closed
+  2026-12-20 as misattributed: its evidence line is the soft-lockup self-test's
+  sentinel. See `findings.md`.)
 
 ---
 
@@ -258,5 +262,5 @@ PPM → PNG with `pnmtopng` before committing to `docs/usability/screenshots/`.
 ---
 
 *End of evaluation. Authoritative per-finding status: `docs/usability/findings.md`.
-Campaign status, the F-040 open watch-item and the not-yet-evaluated surfaces:
+Campaign status, F-040 (closed 2026-12-20) and the not-yet-evaluated surfaces:
 `docs/usability/CAMPAIGN-STATUS.md`.*

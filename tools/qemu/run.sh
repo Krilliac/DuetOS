@@ -375,13 +375,17 @@ echo "[run.sh] minidump sink=${MINIDUMP_FILE}" >&2
 #          kernel would drive on real hardware over USB-UART.
 #   stdio — when the human log isn't on COM1 anyway. Rare;
 #           supported for completeness.
-# Probe whether DUETOS_GDB_PORT is bindable. If the caller pinned
-# it explicitly, honour the pin and fail loudly if it's busy. If
-# they took the default and 1234 is in use (typical: a leftover
-# qemu from a previous run, or a concurrent ctest), pick a free
-# ephemeral port instead. Without this, the ctest boot-smoke
-# fails to even spawn qemu when the port is held — yielding a
-# blizzard of MISSING signatures despite the kernel being fine.
+# Choose the GDB port (tools/test/gdb-port-pick.sh). DUETOS_GDB_PORT
+# is a pin: honour it and fail loudly (exit 2) if it's busy.
+# DUETOS_GDB_PORT_HINT is a harness's pre-picked preference (the
+# smoke harnesses pick one before this script rebuilds their ISO, so
+# concurrent runs do not all start from 1234); with neither set the
+# preference is 1234. A busy preference (typical: a leftover qemu
+# from a previous run, a concurrent ctest, or something that took the
+# hint during the ISO build) falls back to a free ephemeral port.
+# Without the fallback the ctest boot-smoke fails to even spawn qemu
+# when the port is held, yielding a blizzard of MISSING signatures
+# despite the kernel being fine.
 #
 # DUETOS_GDB_BIND is the host address the tcp transport listens on.
 # Default 127.0.0.1: the in-kernel stub answers `m`/`M` packets
@@ -391,11 +395,11 @@ echo "[run.sh] minidump sink=${MINIDUMP_FILE}" >&2
 # is an explicit opt-in and draws a warning. Only dotted-quad IPv4 is
 # accepted: the value is spliced into QEMU's comma-separated chardev
 # spec, so a free-form string could inject chardev options.
-duetos_gdb_port_is_pinned=0
+duetos_gdb_port_mode=hint
 if [[ -n "${DUETOS_GDB_PORT:-}" ]]; then
-    duetos_gdb_port_is_pinned=1
+    duetos_gdb_port_mode=pinned
 fi
-DUETOS_GDB_PORT="${DUETOS_GDB_PORT:-1234}"
+DUETOS_GDB_PORT="${DUETOS_GDB_PORT:-${DUETOS_GDB_PORT_HINT:-1234}}"
 DUETOS_GDB_BIND="${DUETOS_GDB_BIND:-127.0.0.1}"
 if [[ "${DUETOS_GDB_TRANSPORT:-tcp}" == "tcp" ]]; then
     if [[ ! "${DUETOS_GDB_BIND}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] ||
@@ -408,38 +412,17 @@ if [[ "${DUETOS_GDB_TRANSPORT:-tcp}" == "tcp" ]]; then
         echo "[run.sh] WARNING: GDB stub reachable on ${DUETOS_GDB_BIND}:${DUETOS_GDB_PORT} (unauthenticated kernel memory read/write)" >&2
     fi
 fi
-if [[ "${DUETOS_GDB_TRANSPORT:-tcp}" == "tcp" ]] && command -v python3 > /dev/null 2>&1; then
-    # Try to bind the requested port. If python3 can't grab it, the
-    # port is in use (or otherwise unbindable). Pinned port: exit
-    # with a clear message. Default port: silently fall back to a
-    # python-picked ephemeral port. python3 is the lowest-common-
-    # denominator probe — `ss` / `netstat` are missing on minimal
-    # images.
-    # `|| true` keeps a python non-zero exit (port unbindable) from
-    # tripping `set -e`. The probe distinguishes the free / busy
-    # cases by stdout content (`free`) not by exit code.
-    duetos_gdb_probe_rc=$(python3 - "${DUETOS_GDB_PORT}" "${DUETOS_GDB_BIND}" 2>/dev/null <<'PY' || true
-import socket, sys
-port = int(sys.argv[1])
-s = socket.socket()
-try:
-    s.bind((sys.argv[2], port))
-    print("free")
-finally:
-    s.close()
-PY
-)
-    if [[ "${duetos_gdb_probe_rc}" != "free" ]]; then
-        if [[ ${duetos_gdb_port_is_pinned} -eq 1 ]]; then
-            echo "[run.sh] error: ${DUETOS_GDB_BIND}:${DUETOS_GDB_PORT} is not bindable (port in use, or the address is not on this host)" >&2
-            exit 2
-        fi
-        DUETOS_GDB_PORT="$(python3 -c 'import socket, sys; s=socket.socket(); s.bind((sys.argv[1], 0)); print(s.getsockname()[1]); s.close()' "${DUETOS_GDB_BIND}" 2>/dev/null || true)"
-        if [[ -z "${DUETOS_GDB_PORT}" ]]; then
-            echo "[run.sh] error: cannot bind any port on DUETOS_GDB_BIND=${DUETOS_GDB_BIND} (address not on this host?)" >&2
-            exit 2
-        fi
-        echo "[run.sh] default GDB port busy — falling back to ${DUETOS_GDB_PORT}" >&2
+if [[ "${DUETOS_GDB_TRANSPORT:-tcp}" == "tcp" ]]; then
+    # rc 3 = python3 missing: keep the requested port unprobed (`ss` /
+    # `netstat` are missing on minimal images too). The picker prints
+    # its own error for rc 2 (pinned port busy, no port bindable).
+    duetos_gdb_pick_rc=0
+    duetos_gdb_picked="$(bash "${REPO_ROOT}/tools/test/gdb-port-pick.sh" "${DUETOS_GDB_BIND}" \
+        "${DUETOS_GDB_PORT}" "${duetos_gdb_port_mode}")" || duetos_gdb_pick_rc=$?
+    if [[ ${duetos_gdb_pick_rc} -eq 0 ]]; then
+        DUETOS_GDB_PORT="${duetos_gdb_picked}"
+    elif [[ ${duetos_gdb_pick_rc} -ne 3 ]]; then
+        exit 2
     fi
 fi
 

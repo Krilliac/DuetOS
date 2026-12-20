@@ -85,11 +85,11 @@ BIN_DIR="$(cd "${BIN_DIR}" && pwd)"
 SERIAL_LOG="${BIN_DIR}/smoke-top-page.log"
 rm -f "${SERIAL_LOG}"
 
-# Same COM2 gdb-port isolation as profile-boot-smoke.sh.
+# Same COM2 gdb-port isolation as profile-boot-smoke.sh: a hint, not a pin.
 if [[ -z "${DUETOS_GDB_PORT:-}" && "${DUETOS_GDB_TRANSPORT:-tcp}" == "tcp" ]]; then
-    SMOKE_GDB_PORT="$("${PYTHON_BIN}" -c 'import socket; s=socket.socket(); s.bind(("",0)); print(s.getsockname()[1]); s.close()' 2> /dev/null || true)"
+    SMOKE_GDB_PORT="$(bash "${REPO_ROOT}/tools/test/gdb-port-pick.sh" "${DUETOS_GDB_BIND:-127.0.0.1}" 2> /dev/null || true)"
     if [[ -n "${SMOKE_GDB_PORT}" ]]; then
-        export DUETOS_GDB_PORT="${SMOKE_GDB_PORT}"
+        export DUETOS_GDB_PORT_HINT="${SMOKE_GDB_PORT}"
     fi
 fi
 

@@ -50,14 +50,14 @@ narrated a deeper defect.
   panics across the soak. The bug was ~1/4 intermittent, so the soak cannot prove
   its absolute absence; the recursion guard still bounds any residual to a clean
   panic.
-- **F-040 — open (watch):** intermittent hung-task soft-panic under load,
-  suspected to share the F-050 root. Re-check under
-  `bash tools/test/usability-campaign.sh maxchaos 90` now that the nesting-defer
-  has landed, then close it or root-cause it separately. Roadmap entry:
-  `wiki/reference/Roadmap.md` → "Re-check F-040 hung-task soft-panic under
-  saturation".
+- **F-040 — closed 2026-12-20 (misattributed):** its only evidence,
+  `selftest-42` stuck 0x65 ticks, is the soft-lockup self-test's deliberate
+  sentinel, which is printed on every self-test boot. It is not a hung-task
+  report, and neither detector can panic. The BSOD in that run has no recorded
+  cause. The re-check (3 `chaos resource` rounds plus a calendar session) was
+  clean; details in `findings.md`.
 
-**Net: 0 open findings within the campaign scope except F-040 (open watch-item).**
+**Net: 0 open findings within the campaign scope.**
 That covers the 24 graded apps only — it is not a claim that the desktop UX is
 complete (next section).
 

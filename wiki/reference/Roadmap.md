@@ -95,19 +95,6 @@ linearized with spawn are live — see [Process Model](../kernel/Process-Model.m
 
 - **Residual:** kernel-wide shadow-memory virtual mapping and compiler-plugin (`-fsanitize=kernel-address`) instrumentation (not wired: the flag appears only in comments saying clang rejects it for this target). The freestanding shadow-byte contract (`KasanShadowWindow` in `kernel/security/kcfi.{h,cpp}`, `tests/host/test_kcfi_livepatch_wave20.cpp`) and KMalloc→slab routing (`kernel/mm/kmalloc_route.h`) are already in tree.
 
-### Re-check F-040 hung-task soft-panic under saturation
-
-- **F-050 (timer-IRQ preemption livelock) landed 2026-06-08** — the fix,
-  kill-switch (`g_timer_nest_defer_enabled`), and verification are recorded
-  in `wiki/reference/Design-Decisions.md` and `docs/usability/findings.md`;
-  not repeated here.
-- **Still open:** re-check **F-040** (intermittent hung-task soft-panic,
-  `selftest-42` stuck under the same `resource`-vector load that triggered
-  F-050). Both are saturation-induced scheduler-progress failures and likely
-  share a root; confirm whether the F-050 nesting-defer also clears F-040, or
-  whether F-040 needs its own fix. Evidence: `docs/usability/findings.md` F-040
-  row (calendar run-1 serial).
-
 ### Linux CVE audit — invariants to honour before the surface lands
 
 Each must be honoured **when the matching surface lands**, not
