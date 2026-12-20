@@ -235,6 +235,23 @@ net::rdp::RdpServerStatus GlobalRdpUnlock(u32 sid, bool auth_verified);
 void GlobalRdpClose();
 net::rdp::RdpServerStatus GlobalRdpCheckAccess();
 
+// Transport-facing half of the bridge: what the TCP listener (net/rdp_listener.h) drives. Each
+// call takes the ops lock; a sink runs under it and must not re-enter GlobalPkg*/GlobalRdp*.
+
+/// Feed one complete client PDU to the global session and collect its response.
+net::rdp::RdpServerStatus GlobalRdpProcessPdu(const u8* in_pdu, usize in_len, u8* out_resp, usize out_cap,
+                                              usize* out_len);
+/// ChannelsJoined -> Active. AuthRequired unless an admin bound an unlocked, verified session.
+net::rdp::RdpServerStatus GlobalRdpActivate();
+/// Start of a transport connection: back to Disconnected, TLS refused at negotiation.
+void GlobalRdpTransportBegin();
+/// Route decoded client input (nullptr detaches).
+void GlobalRdpSetInputSink(net::rdp::RdpInputSink sink, void* ctx);
+net::rdp::RdpServerState GlobalRdpState();
+/// Encode the tiles that differ between `prev_fb` and `curr_fb` (same geometry and stride).
+net::rdp::RdpServerStatus GlobalRdpScanTiles(u8* prev_fb, const u8* curr_fb, u16 fb_w, u16 fb_h, u32 fb_stride_bytes,
+                                             net::rdp::RdpTileSink sink, void* sink_ctx);
+
 /// Wave 22 boot self-test exercising `PkgVfsStore` transactional staging/commit/
 /// rollback/erase, `SavePkgDatabase`/`LoadPkgDatabase` CRC-32 tamper detection,
 /// and global `RdpServerSession` bind/lock/close ops. Emits

@@ -3816,6 +3816,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/pkg_manager.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_pkg_rdp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_listener.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_proto.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_server.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/session_switch.cpp"
@@ -8960,4 +8961,171 @@ add_test(
     NAME ntfs_write_size_before_contract
     COMMAND Python3::Interpreter -B
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-ntfs-write-size-before-contract.py"
+)
+
+# mDNS legacy-unicast replies (RFC 6762 6.7): echo ID + question, cap TTL at 10 s (lane L13a).
+add_host_test(net_mdns_legacy)
+target_compile_definitions(test_net_mdns_legacy PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_net_mdns_legacy PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/mdns.cpp")
+
+# WireGuard datagram seam (InputDatagram/SendInner/StartHandshake/ServiceTimers) and tunnel helpers (lane L13a).
+add_host_test(net_wireguard_seam)
+target_sources(
+    test_net_wireguard_seam
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/blake2s.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireguard.cpp"
+)
+
+# WireGuard UDP worker RX ring (FIFO, wrap, full/oversize drop accounting) (lane L13a).
+add_host_test(net_wg_udp_ring)
+
+# Tunnel egress hooks through the real stack: firewall on claimed packets, outer-datagram bypass, fragments
+# fail closed, injected packets never write the ARP cache, kernel/socket UDP port ownership (lane L13a).
+add_host_test(net_stack_hooks)
+target_compile_definitions(test_net_stack_hooks PRIVATE DUETOS_HOST_TEST=1)
+target_compile_options(
+    test_net_stack_hooks
+    PRIVATE
+        -Wno-conversion
+        -Wno-sign-conversion
+        -Wno-unused-variable
+        -Wno-unused-parameter
+)
+target_include_directories(
+    test_net_stack_hooks
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+target_include_directories(
+    test_net_stack_hooks
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include"
+)
+target_sources(
+    test_net_stack_hooks
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
+)
+add_dependencies(test_net_stack_hooks duetos_net_parsers_host_rust)
+target_link_libraries(
+    test_net_stack_hooks
+    PRIVATE
+        Threads::Threads
+        "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_net_stack_hooks
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
+
+# The real WireGuard UDP transport (wireguard_udp.cpp) and the `wg` shell command inside the real stack,
+# against a scripted peer (wg_host_rig.h): bind ownership, start/stop, every egress claim site (UDP, ICMP
+# request and reply, TCP), inject, generation release, fail-closed hold, admin gate and redaction (lane L13a).
+function(duetos_add_wg_rig_test name)
+    add_host_test(${name})
+    target_compile_definitions(test_${name} PRIVATE DUETOS_HOST_TEST=1 DUETOS_NET_STUBS_EXTERNAL_SCHED=1)
+    target_compile_options(
+        test_${name}
+        PRIVATE
+            -Wno-conversion
+            -Wno-sign-conversion
+            -Wno-unused-variable
+            -Wno-unused-parameter
+    )
+    target_include_directories(
+        test_${name}
+        BEFORE
+        PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+    )
+    target_include_directories(
+        test_${name}
+        PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include"
+    )
+    target_sources(
+        test_${name}
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/wireguard.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/wireguard_udp.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/blake2s.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+            "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp"
+            "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
+    )
+    add_dependencies(test_${name} duetos_net_parsers_host_rust)
+    target_link_libraries(
+        test_${name}
+        PRIVATE
+            Threads::Threads
+            "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+    )
+    set_property(
+        TARGET test_${name}
+        APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+    )
+    set_tests_properties(${name} PROPERTIES TIMEOUT 120)
+endfunction()
+duetos_add_wg_rig_test(net_wg_udp_transport)
+duetos_add_wg_rig_test(shell_wg)
+target_sources(test_shell_wg PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_wireguard.cpp")
+
+# System name resolver (lane L13a): stack route hook, mDNS one-shot querier, mDNS responder service,
+# DoH policy over a scripted TLS layer, and the `resolver` shell command, on the real stack.
+duetos_add_wg_rig_test(net_resolver_stack)
+target_sources(
+    test_net_resolver_stack
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/name_resolver.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/name_resolver_kernel.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/mdns.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/mdns_service.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/doh.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_resolver.cpp"
+)
+# Source contract: every lookup reaches the resolver front end, and the mDNS listener stays opt-in.
+add_test(
+    NAME resolver_wiring_contract
+    COMMAND bash "${CMAKE_SOURCE_DIR}/../../tools/test/check-resolver-wiring.sh" "${CMAKE_SOURCE_DIR}/../.."
+)
+
+# RDP TCP listener (lane L13a): pure connection layer + service over the real socket layer
+# (loopback TCP), against a real RdpServerSession. The test supplies the loopback pipes.
+duetos_add_wg_rig_test(net_rdp_listener)
+target_compile_definitions(test_net_rdp_listener PRIVATE DUETOS_NET_STUBS_EXTERNAL_PIPES=1)
+target_sources(
+    test_net_rdp_listener
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_listener.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_listener_service.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_proto.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_server.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/session_switch.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/pkg_index.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/pkg_manager.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
 )

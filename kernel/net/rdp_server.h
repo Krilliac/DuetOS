@@ -84,6 +84,16 @@ class RdpServerSession
     /// Register the input sink that receives decoded Fast-Path keyboard & pointer events.
     void SetInputSink(RdpInputSink sink, void* ctx);
 
+    /// Refuse TLS/CredSSP at X.224 negotiation. A transport with no server-side TLS (the TCP
+    /// listener, net/rdp_listener.h) sets this so a client asking for SSL or HYBRID gets
+    /// RDP_NEG_FAILURE (SSL_NOT_ALLOWED_BY_SERVER) instead of a selection nothing will honour.
+    void SetPlainTransportOnly(bool plain_only) { plain_transport_only_ = plain_only; }
+
+    /// Forget the connection-level handshake (X.224 / MCS / channel joins) so the next transport
+    /// connection starts from Disconnected. The bound login session, its auth state and the
+    /// counters are kept. No-op once Closed (Init is required again).
+    void ResetTransport();
+
     /// Advance the RDP protocol FSM on one client PDU and emit any server response PDU.
     /// In `Active` state, parses Fast-Path Input PDUs and forwards events to `RdpInputSink`
     /// (with `*out_len = 0`), failing closed if the bound session became locked or lost
@@ -142,6 +152,7 @@ class RdpServerSession
     bool user_channel_joined_ = false;
     bool auth_verified_ = false;
     bool suspended_ = false;
+    bool plain_transport_only_ = false;
 
     u16 desktop_width_ = 0u;
     u16 desktop_height_ = 0u;

@@ -232,6 +232,7 @@ struct Interface
     bool active;
     u16 listen_port;
     bool under_load;
+    u32 generation; ///< unique per CreateInterface; 0 while inactive
     u32 next_sender_index;
     u8 private_key[kWgKeyBytes];
     u8 public_key[kWgKeyBytes];
@@ -242,8 +243,21 @@ struct Interface
 
 constinit Interface g_ifaces[kWgMaxInterfaces] = {};
 constinit WgStats g_stats = {};
+constinit u32 g_next_generation = 0; // guarded by g_wg_lock
 constinit sync::SpinLock g_wg_lock = {
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
+
+// Last tick an initiation left through the datagram seam, per peer (0 = never).
+// Relaxed atomics: a racing double-send is harmless; this only bounds the rate.
+constinit u64 g_last_init_tick[kWgMaxInterfaces][kWgMaxPeersPerInterface] = {};
+
+void ClearInitTicks(u32 iface_id)
+{
+    for (u32 p = 0; p < kWgMaxPeersPerInterface; ++p)
+    {
+        __atomic_store_n(&g_last_init_tick[iface_id][p], 0ULL, __ATOMIC_RELAXED);
+    }
+}
 
 void WipeHandshake(HandshakeState& hs)
 {
@@ -563,6 +577,10 @@ void Reset()
     for (u32 i = 0; i < kWgMaxInterfaces; ++i)
         WipeInterface(g_ifaces[i]);
     g_stats = WgStats{};
+    for (u32 i = 0; i < kWgMaxInterfaces; ++i)
+    {
+        ClearInitTicks(i);
+    }
     sync::SpinLockRelease(g_wg_lock, flags);
 }
 
@@ -589,6 +607,9 @@ i32 CreateInterface(const u8 private_key[kWgKeyBytes], u16 listen_port)
             g_ifaces[i].active = true;
             g_ifaces[i].listen_port = listen_port;
             g_ifaces[i].under_load = false;
+            if (++g_next_generation == 0)
+                g_next_generation = 1;
+            g_ifaces[i].generation = g_next_generation;
             g_ifaces[i].next_sender_index = 1u + (i << 24);
             CopyBytes(g_ifaces[i].private_key, private_key, kWgKeyBytes);
             CopyBytes(g_ifaces[i].public_key, pub, kWgKeyBytes);
@@ -609,7 +630,10 @@ bool DestroyInterface(u32 iface_id)
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_wg_lock);
     const bool was_active = g_ifaces[iface_id].active;
     if (was_active)
+    {
         WipeInterface(g_ifaces[iface_id]);
+        ClearInitTicks(iface_id);
+    }
     sync::SpinLockRelease(g_wg_lock, flags);
     return was_active;
 }
@@ -697,7 +721,10 @@ bool RemovePeer(u32 iface_id, u32 peer_idx)
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_wg_lock);
     const bool ok = g_ifaces[iface_id].active && g_ifaces[iface_id].peers[peer_idx].active;
     if (ok)
+    {
         WipePeer(g_ifaces[iface_id].peers[peer_idx]);
+        __atomic_store_n(&g_last_init_tick[iface_id][peer_idx], 0ULL, __ATOMIC_RELAXED);
+    }
     sync::SpinLockRelease(g_wg_lock, flags);
     return ok;
 }
@@ -764,6 +791,36 @@ i32 LookupAllowedIp4(u32 iface_id, Ipv4Address addr)
     const i32 res = g_ifaces[iface_id].active ? LookupAllowedIp4Locked(g_ifaces[iface_id], addr) : -1;
     sync::SpinLockRelease(g_wg_lock, flags);
     return res;
+}
+
+u32 CopyAllowedIp4(u32 iface_id, WgAllowedIp4* out, u32 cap)
+{
+    if (iface_id >= kWgMaxInterfaces || (out == nullptr && cap != 0))
+        return 0;
+    u32 total = 0;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_wg_lock);
+    if (g_ifaces[iface_id].active)
+    {
+        for (u32 p = 0; p < kWgMaxPeersPerInterface; ++p)
+        {
+            if (!g_ifaces[iface_id].peers[p].active)
+                continue;
+            for (u32 a = 0; a < kWgMaxAllowedIpsPerPeer; ++a)
+            {
+                const AllowedIp& rule = g_ifaces[iface_id].peers[p].allowed_ips[a];
+                if (!rule.active || rule.is_ipv6)
+                    continue;
+                if (total < cap)
+                {
+                    out[total].prefix = rule.addr4;
+                    out[total].prefix_len = rule.prefix_len;
+                }
+                ++total;
+            }
+        }
+    }
+    sync::SpinLockRelease(g_wg_lock, flags);
+    return total;
 }
 
 i32 LookupAllowedIp6(u32 iface_id, const Ipv6Address& addr)
@@ -1612,12 +1669,478 @@ bool PeerNeedsRekey(u32 iface_id, u32 peer_idx)
     return needs;
 }
 
+bool PeerShouldInitiateRekey(u32 iface_id, u32 peer_idx, u64 now_ticks)
+{
+    if (iface_id >= kWgMaxInterfaces || peer_idx >= kWgMaxPeersPerInterface)
+        return false;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_wg_lock);
+    const Peer& peer = g_ifaces[iface_id].peers[peer_idx];
+    bool ok = g_ifaces[iface_id].active && peer.active && peer.needs_rekey && peer.current.valid;
+    if (ok && !peer.current.is_initiator)
+    {
+        // Only the initiator rekeys on time; the responder steps in after a grace
+        // period in case the initiator is gone.
+        ok = now_ticks >= peer.current.created_ticks &&
+             (now_ticks - peer.current.created_ticks) >= kRekeyAfterTimeTicks + kRekeyTimeoutTicks;
+    }
+    sync::SpinLockRelease(g_wg_lock, flags);
+    return ok;
+}
+
 WgStats StatsRead()
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_wg_lock);
     const WgStats snap = g_stats;
     sync::SpinLockRelease(g_wg_lock, flags);
     return snap;
+}
+
+u32 InterfaceGeneration(u32 iface_id)
+{
+    if (iface_id >= kWgMaxInterfaces)
+    {
+        return 0;
+    }
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_wg_lock);
+    const u32 gen = g_ifaces[iface_id].active ? g_ifaces[iface_id].generation : 0u;
+    sync::SpinLockRelease(g_wg_lock, flags);
+    return gen;
+}
+
+u16 InterfaceListenPort(u32 iface_id)
+{
+    if (iface_id >= kWgMaxInterfaces)
+    {
+        return 0;
+    }
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_wg_lock);
+    const u16 port = g_ifaces[iface_id].active ? g_ifaces[iface_id].listen_port : u16{0};
+    sync::SpinLockRelease(g_wg_lock, flags);
+    return port;
+}
+
+bool GetPeerEndpoint(u32 iface_id, u32 peer_idx, Ipv4Address* out_ip, u16* out_port)
+{
+    if (iface_id >= kWgMaxInterfaces || peer_idx >= kWgMaxPeersPerInterface || out_ip == nullptr || out_port == nullptr)
+    {
+        return false;
+    }
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_wg_lock);
+    const auto& iface = g_ifaces[iface_id];
+    const bool ok = iface.active && iface.peers[peer_idx].active;
+    if (ok)
+    {
+        *out_ip = iface.peers[peer_idx].endpoint_ip;
+        *out_port = iface.peers[peer_idx].endpoint_port;
+    }
+    sync::SpinLockRelease(g_wg_lock, flags);
+    return ok;
+}
+
+bool AnyPeerActiveSession()
+{
+    for (u32 i = 0; i < kWgMaxInterfaces; ++i)
+    {
+        for (u32 p = 0; p < kWgMaxPeersPerInterface; ++p)
+        {
+            if (PeerHasActiveSession(i, p))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+i32 CreateInterfaceGenerated(u16 listen_port)
+{
+    if (!core::RandomIsSeeded())
+    {
+        return -1;
+    }
+    u8 priv[kWgKeyBytes];
+    core::RandomFillBytes(priv, sizeof(priv));
+    const i32 id = CreateInterface(priv, listen_port);
+    crypto::VolatileZero(priv, sizeof(priv));
+    return id;
+}
+
+namespace
+{
+
+// Our pending initiation's local index -> peer. Used for cookie replies so a
+// failed probe never inflates auth_failures.
+i32 FindPeerByPendingLocalIndex(u32 iface_id, u32 receiver_index)
+{
+    if (iface_id >= kWgMaxInterfaces)
+    {
+        return -1;
+    }
+    i32 found = -1;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_wg_lock);
+    const Interface& iface = g_ifaces[iface_id];
+    for (u32 p = 0; iface.active && p < kWgMaxPeersPerInterface && found < 0; ++p)
+    {
+        const Peer& peer = iface.peers[p];
+        if (peer.active && peer.hs.valid && peer.hs.is_initiator && peer.hs.local_index == receiver_index)
+        {
+            found = static_cast<i32>(p);
+        }
+    }
+    sync::SpinLockRelease(g_wg_lock, flags);
+    return found;
+}
+
+WgStatus SealAndSend(u32 iface_id, u32 peer_idx, const u8* pt, u64 pt_len, Ipv4Address dst_ip, u16 dst_port,
+                     u64 now_ticks, const WgDatagramSink& sink)
+{
+    u8 out[kWgMsgTransportHeaderBytes + kWgMaxPayloadBytes + kWgTagBytes];
+    u64 out_len = 0;
+    const WgStatus st = EncryptTransport(iface_id, peer_idx, pt, pt_len, now_ticks, out, sizeof(out), &out_len);
+    if (st != WgStatus::Ok)
+    {
+        return st;
+    }
+    return sink.send_udp(sink.ctx, iface_id, dst_ip, dst_port, out, out_len) ? WgStatus::Ok : WgStatus::TransportFailed;
+}
+
+void ReplyCookie(u32 iface_id, const u8* pkt, u64 pkt_len, Ipv4Address src_ip, u16 src_port, u64 now_ticks,
+                 const WgDatagramSink& sink)
+{
+    u8 cookie[kWgMsgCookieReplyBytes];
+    if (CreateCookieReply(iface_id, pkt, pkt_len, src_ip, src_port, now_ticks, cookie) == WgStatus::Ok)
+    {
+        (void)sink.send_udp(sink.ctx, iface_id, src_ip, src_port, cookie, sizeof(cookie));
+    }
+}
+
+// Length the inner IP header claims, or 0 if the header is not a plausible IPv4/IPv6 packet.
+u64 InnerIpLength(const u8* p, u64 n)
+{
+    if (n >= 20 && (p[0] >> 4) == 4)
+    {
+        // Fail closed: the header must be self-consistent before AllowedIPs-approved
+        // bytes are handed on (IHL >= 20, total length covers the whole header).
+        const u64 ihl = static_cast<u64>(p[0] & 0x0Fu) * 4u;
+        const u64 total = (static_cast<u64>(p[2]) << 8) | p[3];
+        if (ihl < 20u || ihl > n || total < ihl)
+        {
+            return 0;
+        }
+        return total;
+    }
+    if (n >= 40 && (p[0] >> 4) == 6)
+    {
+        return 40u + ((static_cast<u64>(p[4]) << 8) | p[5]);
+    }
+    return 0;
+}
+
+} // namespace
+
+WgStatus InputDatagram(u32 iface_id, const u8* pkt, u64 pkt_len, Ipv4Address src_ip, u16 src_port, u64 now_ticks,
+                       const WgDatagramSink& sink)
+{
+    if (pkt == nullptr || pkt_len < 8 || iface_id >= kWgMaxInterfaces || sink.send_udp == nullptr ||
+        sink.deliver_inner == nullptr)
+    {
+        return WgStatus::InvalidArg;
+    }
+    if (pkt[1] != 0 || pkt[2] != 0 || pkt[3] != 0) // <type:1><reserved:3, zero>
+    {
+        return WgStatus::InvalidArg;
+    }
+    switch (pkt[0])
+    {
+    case kWgMsgInitiation:
+    {
+        u32 peer_idx = 0;
+        const WgStatus st = ConsumeInitiation(iface_id, pkt, pkt_len, src_ip, src_port, now_ticks, &peer_idx);
+        if (st == WgStatus::CookieRequired)
+        {
+            ReplyCookie(iface_id, pkt, pkt_len, src_ip, src_port, now_ticks, sink);
+        }
+        if (st != WgStatus::Ok)
+        {
+            return st;
+        }
+        u8 resp[kWgMsgResponseBytes];
+        const WgStatus rs = CreateResponse(iface_id, peer_idx, now_ticks, resp);
+        if (rs != WgStatus::Ok)
+        {
+            return rs;
+        }
+        return sink.send_udp(sink.ctx, iface_id, src_ip, src_port, resp, sizeof(resp)) ? WgStatus::Ok
+                                                                                       : WgStatus::TransportFailed;
+    }
+    case kWgMsgResponse:
+    {
+        u32 peer_idx = 0;
+        const WgStatus st = ConsumeResponse(iface_id, pkt, pkt_len, src_ip, src_port, now_ticks, &peer_idx);
+        if (st == WgStatus::CookieRequired)
+        {
+            ReplyCookie(iface_id, pkt, pkt_len, src_ip, src_port, now_ticks, sink);
+        }
+        if (st != WgStatus::Ok)
+        {
+            return st;
+        }
+        // The responder promotes `next` only on an authenticated transport packet: confirm with a keepalive.
+        static constexpr u8 kEmpty[1] = {0};
+        return SealAndSend(iface_id, peer_idx, kEmpty, 0, src_ip, src_port, now_ticks, sink);
+    }
+    case kWgMsgCookieReply:
+    {
+        if (pkt_len != kWgMsgCookieReplyBytes)
+        {
+            return WgStatus::InvalidArg;
+        }
+        const u32 receiver = LoadLe32(pkt + 4);
+        const i32 peer = FindPeerByPendingLocalIndex(iface_id, receiver);
+        if (peer < 0)
+        {
+            return WgStatus::NotFound;
+        }
+        return ConsumeCookieReply(iface_id, static_cast<u32>(peer), pkt, pkt_len, now_ticks);
+    }
+    case kWgMsgTransport:
+    {
+        u8 inner[kWgMaxPayloadBytes];
+        // Decrypted peer traffic: never leave it on this task's stack after the call.
+        const crypto::ScopeWipe wipe_inner(inner, sizeof(inner));
+        u64 inner_len = 0;
+        u32 peer_idx = 0;
+        const WgStatus st =
+            DecryptTransportRouted(iface_id, pkt, pkt_len, now_ticks, inner, sizeof(inner), &inner_len, &peer_idx);
+        if (st != WgStatus::Ok)
+        {
+            return st;
+        }
+        if (inner_len != 0) // zero-length = keepalive
+        {
+            // Senders may pad; deliver exactly the packet the IP header describes.
+            const u64 ip_len = InnerIpLength(inner, inner_len);
+            if (ip_len == 0 || ip_len > inner_len)
+            {
+                return WgStatus::InvalidArg;
+            }
+            sink.deliver_inner(sink.ctx, iface_id, peer_idx, inner, ip_len);
+        }
+        return WgStatus::Ok;
+    }
+    default:
+        return WgStatus::InvalidArg;
+    }
+}
+
+WgStatus StartHandshake(u32 iface_id, u32 peer_idx, u64 now_ticks, const WgDatagramSink& sink)
+{
+    if (iface_id >= kWgMaxInterfaces || peer_idx >= kWgMaxPeersPerInterface || sink.send_udp == nullptr)
+    {
+        return WgStatus::InvalidArg;
+    }
+    Ipv4Address ep{};
+    u16 port = 0;
+    if (!GetPeerEndpoint(iface_id, peer_idx, &ep, &port) || port == 0)
+    {
+        return WgStatus::NotFound;
+    }
+    const u64 last = __atomic_load_n(&g_last_init_tick[iface_id][peer_idx], __ATOMIC_RELAXED);
+    if (last != 0 && now_ticks >= last && now_ticks - last < kRekeyTimeoutTicks)
+    {
+        return WgStatus::Ok; // REKEY_TIMEOUT: one initiation in flight is enough
+    }
+    u8 init[kWgMsgInitiationBytes];
+    const WgStatus st = CreateInitiation(iface_id, peer_idx, now_ticks, init);
+    if (st != WgStatus::Ok)
+    {
+        return st;
+    }
+    __atomic_store_n(&g_last_init_tick[iface_id][peer_idx], now_ticks != 0 ? now_ticks : 1ULL, __ATOMIC_RELAXED);
+    return sink.send_udp(sink.ctx, iface_id, ep, port, init, sizeof(init)) ? WgStatus::Ok : WgStatus::TransportFailed;
+}
+
+WgStatus SendInner(u32 iface_id, const u8* ip_packet, u64 len, u64 now_ticks, const WgDatagramSink& sink,
+                   u32* out_peer_idx)
+{
+    if (iface_id >= kWgMaxInterfaces || ip_packet == nullptr || len == 0 || len > kWgMaxPayloadBytes ||
+        sink.send_udp == nullptr)
+    {
+        return WgStatus::InvalidArg;
+    }
+    i32 peer = -1;
+    const u8 version = static_cast<u8>(ip_packet[0] >> 4);
+    if (version == 4u && len >= 20u)
+    {
+        peer = LookupAllowedIp4(iface_id, Ipv4Address{{ip_packet[16], ip_packet[17], ip_packet[18], ip_packet[19]}});
+    }
+    else if (version == 6u && len >= 40u)
+    {
+        Ipv6Address dst6{};
+        for (u32 i = 0; i < 16u; ++i)
+        {
+            dst6.octets[i] = ip_packet[24u + i];
+        }
+        peer = LookupAllowedIp6(iface_id, dst6);
+    }
+    else
+    {
+        return WgStatus::InvalidArg;
+    }
+    if (peer < 0)
+    {
+        return WgStatus::AllowedIpRejected;
+    }
+    const u32 peer_idx = static_cast<u32>(peer);
+    if (out_peer_idx != nullptr)
+    {
+        *out_peer_idx = peer_idx;
+    }
+    if (!PeerHasActiveSession(iface_id, peer_idx))
+    {
+        const WgStatus hs = StartHandshake(iface_id, peer_idx, now_ticks, sink);
+        return hs == WgStatus::Ok ? WgStatus::NoSession : hs;
+    }
+    Ipv4Address ep{};
+    u16 port = 0;
+    if (!GetPeerEndpoint(iface_id, peer_idx, &ep, &port) || port == 0)
+    {
+        return WgStatus::NotFound;
+    }
+    return SealAndSend(iface_id, peer_idx, ip_packet, len, ep, port, now_ticks, sink);
+}
+
+void ServiceTimers(u64 now_ticks, const WgDatagramSink& sink)
+{
+    TimerTick(now_ticks);
+    for (u32 i = 0; i < kWgMaxInterfaces; ++i)
+    {
+        for (u32 p = 0; p < kWgMaxPeersPerInterface; ++p)
+        {
+            if (PeerHasActiveSession(i, p) && PeerShouldInitiateRekey(i, p, now_ticks))
+            {
+                (void)StartHandshake(i, p, now_ticks, sink);
+            }
+        }
+    }
+}
+
+namespace
+{
+
+inline u16 LoadBe16(const u8* p)
+{
+    return static_cast<u16>((static_cast<u16>(p[0]) << 8) | p[1]);
+}
+
+// Validates an IPv4 header; returns its length in bytes, or 0 if malformed / truncated.
+u64 Ipv4HeaderLen(const u8* pkt, u64 len)
+{
+    if (pkt == nullptr || len < 20u || (pkt[0] >> 4) != 4)
+    {
+        return 0;
+    }
+    const u64 ihl = static_cast<u64>(pkt[0] & 0x0Fu) * 4u;
+    if (ihl < 20u || ihl > len)
+    {
+        return 0;
+    }
+    const u64 total = LoadBe16(pkt + 2);
+    if (total < ihl || total > len)
+    {
+        return 0;
+    }
+    return ihl;
+}
+
+} // namespace
+
+bool ClampTcpSynMssIpv4(u8* pkt, u64 len, u16 max_mss)
+{
+    const u64 ihl = Ipv4HeaderLen(pkt, len);
+    if (ihl == 0 || pkt[9] != 6 || (LoadBe16(pkt + 6) & 0x1FFFu) != 0)
+    {
+        return false;
+    }
+    const u64 total = LoadBe16(pkt + 2);
+    if (total < ihl + 20u)
+    {
+        return false;
+    }
+    u8* tcp = pkt + ihl;
+    const u64 tcp_len = total - ihl;
+    const u64 doff = static_cast<u64>(tcp[12] >> 4) * 4u;
+    if ((tcp[13] & 0x02u) == 0 || doff < 20u || doff > tcp_len)
+    {
+        return false;
+    }
+    u64 off = 20;
+    while (off < doff)
+    {
+        const u8 kind = tcp[off];
+        if (kind == 0)
+        {
+            break;
+        }
+        if (kind == 1)
+        {
+            ++off;
+            continue;
+        }
+        if (off + 1u >= doff || tcp[off + 1] < 2u || off + tcp[off + 1] > doff)
+        {
+            return false;
+        }
+        if (kind == 2u && tcp[off + 1] == 4u)
+        {
+            const u16 old_mss = LoadBe16(tcp + off + 2);
+            if (old_mss <= max_mss)
+            {
+                return false;
+            }
+            tcp[off + 2] = static_cast<u8>(max_mss >> 8);
+            tcp[off + 3] = static_cast<u8>(max_mss & 0xFFu);
+            // RFC 1624 eqn 3: HC' = ~(~HC + ~m + m')
+            u32 sum = static_cast<u32>(static_cast<u16>(~LoadBe16(tcp + 16))) +
+                      static_cast<u32>(static_cast<u16>(~old_mss)) + max_mss;
+            sum = (sum & 0xFFFFu) + (sum >> 16);
+            sum = (sum & 0xFFFFu) + (sum >> 16);
+            const u16 hc = static_cast<u16>(~sum & 0xFFFFu);
+            tcp[16] = static_cast<u8>(hc >> 8);
+            tcp[17] = static_cast<u8>(hc & 0xFFu);
+            return true;
+        }
+        off += tcp[off + 1];
+    }
+    return false;
+}
+
+bool IsTunnelExemptIpv4(const u8* pkt, u64 len)
+{
+    const u64 ihl = Ipv4HeaderLen(pkt, len);
+    if (ihl == 0)
+    {
+        return false;
+    }
+    const bool dst_limited_bcast = pkt[16] == 255 && pkt[17] == 255 && pkt[18] == 255 && pkt[19] == 255;
+    // Link-local multicast only (224.0.0.0/24): wider scopes could leak off-link.
+    const bool dst_multicast = pkt[16] == 224 && pkt[17] == 0 && pkt[18] == 0;
+    // Destination-only. A source of 0.0.0.0 is NOT an exemption by itself: a datagram socket uses
+    // the interface address as its source, so while the carrier has no address every packet would
+    // carry 0.0.0.0 and leave outside the tunnel. An unconfigured DHCP client broadcasts, which the
+    // limited-broadcast case already covers; a bare port match would likewise let any local sender
+    // bypass the tunnel to an arbitrary host.
+    return dst_limited_bcast || dst_multicast;
+}
+
+bool IsUdpFromPort(const u8* pkt, u64 len, u16 port)
+{
+    const u64 ihl = Ipv4HeaderLen(pkt, len);
+    if (ihl == 0 || pkt[9] != 17 || (LoadBe16(pkt + 6) & 0x1FFFu) != 0 || len < ihl + 8u)
+    {
+        return false;
+    }
+    return LoadBe16(pkt + ihl) == port;
 }
 
 void WireGuardSelfTest()

@@ -763,7 +763,7 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
   (`kernel/fs/pkg_vfs_store.cpp`) has no production caller (no shell command
   installs from a signed index; no canonical repo-hosted index exists; release
   builds refuse the demo seed); injectors other than drsh and virtio-console
-  default to `kKeySourceLocal` (the future RDP listener must tag itself remote);
+  default to `kKeySourceLocal` (the RDP listener tags itself remote);
   the published latest-debug ISO is still a lab build (autologin=1 and the public DEV key honoured; the OD-22 build must pass `-DDUETOS_LAB_BUILD=OFF`); the physical-presence check is code-verified only, no QEMU run.
 
 ### Accessibility — screen reader + on-screen keyboard
@@ -1220,8 +1220,7 @@ disk quotas, and NFSv3 client have all landed — see owning pages under
 
 ### Tier 5 — networking
 
-(TLS 1.3 + mTLS/PSK/OCSP, dual-stack IPv6 + NDP/SLAAC, WireGuard, QUIC/HTTP3,
-DoH, mDNS, and `http_pool` have landed — see [Network Stack](../networking/Network-Stack.md).)
+(TLS 1.3 + mTLS/PSK/OCSP, dual-stack IPv6 + NDP/SLAAC, and `http_pool` have landed; WireGuard is wired to a UDP transport (`wg up`, off by default; live interop against a reference peer and a two-node QEMU smoke are PROOF pending); DoH and mDNS are wired into name resolution (`resolver`: `.local` via one-shot mDNS, opt-in strict DoH, opt-in mDNS responder; AAAA and a boot-time TLS verifier for DoH remain open); the RDP TCP listener exists, off by default, behind an access-key pre-handshake (server-side TLS/CredSSP and stock-client interop remain open); QUIC is still a codec library with no caller: owner decision 12 requires one, and follow-up lane L13b-quic-caller builds it — see [Network Stack](../networking/Network-Stack.md) and [WireGuard](../networking/WireGuard.md).)
 
 - **IPv6 deferred items:** MLD multicast and IPv6 fragment reassembly.
 - **NAT + bridging.** (The firewall / packet filter and WPA3-SAE
@@ -1281,7 +1280,8 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   execution and ARM64 boot bring-up (freestanding VT-x/AMD-V/EPT/NPT/VMM
   and AArch64 GICv3/MMU/Timer/PL011/PSCI landed).
 - **Package manager & RDP (residual):** (backlog: `net-core:rdp-server-no-listener`,
-  `userland-apps:duet-pkg-scaffold`) live network RDP transport and
+  `userland-apps:duet-pkg-scaffold`) live network RDP transport (needs server-side
+  TLS/CredSSP + certificate provisioning first; any listener ships off by default) and
   external package repo fetch (`duet-pkg`, authenticated RDP server,
   multi-user session switch, AT-SPI/IME/locale stack landed).
 

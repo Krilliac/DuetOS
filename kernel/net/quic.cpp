@@ -1,3 +1,5 @@
+// GAP: codec + RFC 9001 Initial protection only; no caller, UDP transport, loss recovery, or TLS 1.3 handshake driver -- owner decision 12 (amendment A1) requires a real caller; follow-up lane L13b-quic-caller builds it
+
 #include "net/quic.h"
 
 #include "crypto/aes.h"

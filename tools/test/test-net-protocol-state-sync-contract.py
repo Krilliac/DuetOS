@@ -270,7 +270,10 @@ class NetProtocolStateSyncContractTests(unittest.TestCase):
         dispatch = function_body(self.stack, "NetUdpDispatchTo")
         ordered(dispatch, "SocketUdpDispatch", "UdpBindingAcquire", "snapshot.handler", "UdpBindingRelease")
         self.assertNotIn("SpinLockAcquire(g_udp_lock)", dispatch)
-        self.assertIn("NetUdpDispatchTo(", function_body(self.stack, "Ipv4HandleIncoming"))
+        # The wire entry point is a thin wrapper since tunnel-injected packets share the
+        # receive path (Ipv4HandleIncomingImpl(..., injected)); the dispatch lives in the Impl.
+        self.assertIn("Ipv4HandleIncomingImpl(", function_body(self.stack, "Ipv4HandleIncoming"))
+        self.assertIn("NetUdpDispatchTo(", function_body(self.stack, "Ipv4HandleIncomingImpl"))
 
         drain = function_body(self.stack, "UdpBindingUnbindExact")
         ordered(

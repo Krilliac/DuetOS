@@ -34,6 +34,7 @@
 
 #include "net/stack.h"
 #include "net/firewall.h"
+#include "net/ipv4_multicast.h"
 #include "net/socket.h"
 #include "net/static_ipv4_config.h"
 #include "net/tcp.h"
@@ -93,6 +94,7 @@ constinit IcmpStats g_icmp_stats = {};
 // Interface lifetime, ARP lookup, TX, and time reads all happen unlocked.
 constinit sync::SpinLock g_icmp_lock = {
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
+constinit const Ipv4EgressHooks* g_ipv4_egress_hook = nullptr;
 
 void Ipv4StatIncrement(u64 Ipv4Stats::*field)
 {
@@ -383,6 +385,55 @@ firewall::Proto ToFwProto(u8 ip_proto)
     }
 }
 
+// Egress firewall verdict for one IPv4 packet (header first, `ip_len` >= 20). Shared by the
+// interface TX gate and the tunnel egress claim, so a packet a tunnel hook takes over is
+// evaluated exactly once, on its inner addresses and ports, before it is queued.
+firewall::Action Ipv4EgressFirewallVerdict(const u8* ip, u64 ip_len)
+{
+    Ipv4Address src_ip = {};
+    Ipv4Address dst_ip = {};
+    for (u64 i = 0; i < 4; ++i)
+    {
+        src_ip.octets[i] = ip[12 + i];
+        dst_ip.octets[i] = ip[16 + i];
+    }
+    const firewall::Proto proto = ToFwProto(ip[9]);
+    const u8 ihl = ip[0] & 0x0F;
+    u16 src_port = 0;
+    u16 dst_port = 0;
+    u8 tcp_flags = 0;
+    if ((proto == firewall::Proto::Tcp || proto == firewall::Proto::Udp) && ihl >= 5 && ip_len >= u64(ihl) * 4 + 4)
+    {
+        const u8* l4 = ip + u64(ihl) * 4;
+        src_port = (u16(l4[0]) << 8) | u16(l4[1]);
+        dst_port = (u16(l4[2]) << 8) | u16(l4[3]);
+        // TCP flags byte sits at offset 13 of the TCP
+        // header. UDP has no flags so leave tcp_flags=0.
+        if (proto == firewall::Proto::Tcp && ip_len >= u64(ihl) * 4 + 14)
+        {
+            tcp_flags = l4[13];
+        }
+    }
+    // A fragment (MF set or offset != 0) is classified through the fragment table: only the offset-0
+    // fragment holds the L4 header, so ports are never read from a later one (they would be payload bytes
+    // the sender chose, letting a datagram dodge a UDP/TCP port rule).
+    const u16 frag_word = static_cast<u16>((u16(ip[6]) << 8) | u16(ip[7]));
+    const bool is_fragment = (frag_word & 0x3FFFu) != 0; // MF (0x2000) or a non-zero offset
+    const bool first_fragment = (frag_word & 0x1FFFu) == 0;
+    if (is_fragment && !first_fragment)
+    {
+        src_port = 0;
+        dst_port = 0;
+        tcp_flags = 0;
+    }
+    return is_fragment
+               ? firewall::FwEvaluateEgressIpv4Fragment(ip[9], src_ip, dst_ip,
+                                                        static_cast<u16>((u16(ip[4]) << 8) | u16(ip[5])),
+                                                        first_fragment, proto, src_port, dst_port, tcp_flags, nullptr)
+               : firewall::FwEvaluate(firewall::Direction::Egress, proto, src_ip, dst_ip, src_port, dst_port, tcp_flags,
+                                      nullptr);
+}
+
 // Egress helper: parse the ethernet+IPv4 header out of a frame
 // already laid down by the per-protocol senders, run the firewall
 // check, bump per-iface counters on accept, and forward to the
@@ -418,52 +469,7 @@ bool IfaceTxForGeneration(u32 iface_index, u64 expected_generation, const void* 
     // would break every IPv4 path.
     if (ether_type == kEtherTypeIpv4 && frame_len >= 14 + 20)
     {
-        const u8* ip = eth + 14;
-        Ipv4Address src_ip = {};
-        Ipv4Address dst_ip = {};
-        for (u64 i = 0; i < 4; ++i)
-        {
-            src_ip.octets[i] = ip[12 + i];
-            dst_ip.octets[i] = ip[16 + i];
-        }
-        const firewall::Proto proto = ToFwProto(ip[9]);
-        const u8 ihl = ip[0] & 0x0F;
-        u16 src_port = 0;
-        u16 dst_port = 0;
-        u8 tcp_flags = 0;
-        if ((proto == firewall::Proto::Tcp || proto == firewall::Proto::Udp) && ihl >= 5 &&
-            frame_len >= 14 + u64(ihl) * 4 + 4)
-        {
-            const u8* l4 = ip + u64(ihl) * 4;
-            src_port = (u16(l4[0]) << 8) | u16(l4[1]);
-            dst_port = (u16(l4[2]) << 8) | u16(l4[3]);
-            // TCP flags byte sits at offset 13 of the TCP
-            // header. UDP has no flags so leave tcp_flags=0.
-            if (proto == firewall::Proto::Tcp && frame_len >= 14 + u64(ihl) * 4 + 14)
-            {
-                tcp_flags = l4[13];
-            }
-        }
-        // A fragment (MF set or offset != 0) is classified through the fragment table: only the offset-0
-        // fragment holds the L4 header, so ports are never read from a later one (they would be payload bytes
-        // the sender chose, letting a datagram dodge a UDP/TCP port rule).
-        const u16 frag_word = static_cast<u16>((u16(ip[6]) << 8) | u16(ip[7]));
-        const bool is_fragment = (frag_word & 0x3FFFu) != 0; // MF (0x2000) or a non-zero offset
-        const bool first_fragment = (frag_word & 0x1FFFu) == 0;
-        if (is_fragment && !first_fragment)
-        {
-            src_port = 0;
-            dst_port = 0;
-            tcp_flags = 0;
-        }
-        const firewall::Action verdict =
-            is_fragment
-                ? firewall::FwEvaluateEgressIpv4Fragment(ip[9], src_ip, dst_ip,
-                                                         static_cast<u16>((u16(ip[4]) << 8) | u16(ip[5])),
-                                                         first_fragment, proto, src_port, dst_port, tcp_flags, nullptr)
-                : firewall::FwEvaluate(firewall::Direction::Egress, proto, src_ip, dst_ip, src_port, dst_port,
-                                       tcp_flags, nullptr);
-        if (verdict == firewall::Action::Deny)
+        if (Ipv4EgressFirewallVerdict(eth + 14, frame_len - 14) == firewall::Action::Deny)
         {
             interface_lifetime::FetchAdd(&g_interfaces[iface_index].counters.tx_dropped_firewall, 1);
             InterfaceOperationRelease(operation);
@@ -724,6 +730,15 @@ bool IsZeroIp(Ipv4Address ip)
     return ip.octets[0] == 0 && ip.octets[1] == 0 && ip.octets[2] == 0 && ip.octets[3] == 0;
 }
 
+// True when `src` is a host inside the interface's own IPv4 subnet. An interface with no address
+// or no known prefix has no on-link hosts (fail closed), matching the mDNS responder's rule.
+bool MdnsSourceOnLink(const InterfaceOperation& operation, Ipv4Address src)
+{
+    if (IsZeroIp(operation.ip) || operation.prefix_length == 0 || operation.prefix_length > 32)
+        return false;
+    return Ipv4AddressSameSubnet(operation.ip, src, operation.prefix_length);
+}
+
 void ArpStatIncrement(u64& counter)
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_arp_lock);
@@ -826,6 +841,12 @@ bool ArpResolveWithWait(NetInterfaceBinding binding, Ipv4Address ip, u64 per_try
 
 bool ResolveL2Destination(const InterfaceOperation& operation, Ipv4Address target_ip, MacAddress& out_mac)
 {
+    // A class-D destination has no ARP owner: it maps straight to its group MAC (RFC 1112 6.4).
+    if (Ipv4IsMulticast(target_ip))
+    {
+        out_mac = Ipv4MulticastMac(target_ip);
+        return true;
+    }
     const NetInterfaceBinding binding{operation.iface_index, operation.generation};
     if (operation.ipv4_source == Ipv4ConfigSource::Static)
     {
@@ -883,6 +904,9 @@ void NetUdpDispatch(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_p
 void NetUdpDispatchTo(u32 iface_index, Ipv4Address src_ip, Ipv4Address dst_ip, u16 src_port, u16 dst_port,
                       const void* payload, u64 len);
 void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, const void* payload, u64 len);
+// True while a one-shot mDNS query is waiting for its answer on `dst_port` of this interface and
+// `src_ip` is a host on that interface's own subnet.
+bool DnsMdnsReplyExpected(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port);
 // TCP RX dispatch lives in net/tcp.cpp now; the v0 single-slot
 // state machine that used to be here is gone. Keep the forward
 // reference to the public hook for the Ipv4HandleIncoming caller.
@@ -1785,7 +1809,7 @@ bool Ipv4HeaderValid(const void* buf, u64 len)
                                                                     static_cast<usize>(len));
 }
 
-bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
+static bool Ipv4HandleIncomingImpl(u32 iface_index, const void* frame, u64 len, bool injected)
 {
     (void)iface_index;
     Ipv4StatIncrement(&Ipv4Stats::rx_packets);
@@ -1875,8 +1899,17 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
                 tcp_flags = l4[13];
             }
         }
-        const firewall::Action verdict = firewall::FwEvaluate(firewall::Direction::Ingress, fw_proto, src_ip_hdr,
-                                                              dst_ip_hdr, src_port, dst_port, tcp_flags, nullptr);
+        // The answer to a one-shot mDNS query comes from the responder's own unicast address, not
+        // from the group the query went to, so connection tracking of the outbound flow can never
+        // match it. While such a query is outstanding, a UDP datagram from port 5353 to exactly its
+        // ephemeral port is the expected reply and is not subject to the ingress default policy.
+        // mDNS is link-local (RFC 6762 11): only a source inside the interface subnet qualifies.
+        const bool mdns_reply = !injected && fw_proto == firewall::Proto::Udp &&
+                                DnsMdnsReplyExpected(iface_index, src_ip_hdr, src_port, dst_port);
+        const firewall::Action verdict = mdns_reply
+                                             ? firewall::Action::Allow
+                                             : firewall::FwEvaluate(firewall::Direction::Ingress, fw_proto, src_ip_hdr,
+                                                                    dst_ip_hdr, src_port, dst_port, tcp_flags, nullptr);
         if (verdict == firewall::Action::Deny)
         {
             return false;
@@ -1885,6 +1918,9 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
     // Auto-learn ARP only from valid unicast packets addressed to our bound
     // interface IP and originating on-subnet (when a prefix is known).
     // ArpInsert further rejects multicast/broadcast/zero/loopback/self entries.
+    // A frame injected from the tunnel carries a synthetic source MAC and a peer-chosen source
+    // address: it must never write the carrier link's ARP cache.
+    if (!injected)
     {
         const InterfaceOperationGuard arp_guard(iface_index);
         if (arp_guard)
@@ -1925,6 +1961,13 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
             Ipv4StatIncrement(&Ipv4Stats::rx_bad_checksum);
             break;
         }
+        // A packet decapsulated from a tunnel never reaches the DHCP client: a tunnel peer is not the
+        // on-link DHCP server, and an answer from it could rebind the carrier address or replace the
+        // recorded server MAC with the synthetic inject address.
+        if (injected && (src_port == 67 || dst_port == 68))
+        {
+            break;
+        }
         NetUdpDispatchTo(iface_index, src_ip_hdr, dst_ip_hdr, src_port, dst_port, udp + 8, udp_len - 8);
         // Honor stack.h's DHCP contract: if THIS frame was a DHCP ACK whose
         // random XID just passed validation and bound the interface IP inside
@@ -1943,7 +1986,7 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
                 eth_src_mac.octets[i] = eth[6 + i];
             const sync::IrqFlags dhcp_flags = sync::SpinLockAcquire(g_dhcp_lock);
             DhcpState& ds = g_dhcp[iface_index];
-            if (ds.arp_seed_pending && ds.stage == DhcpState::Stage::Acked && ds.acked_xid == frame_xid)
+            if (!injected && ds.arp_seed_pending && ds.stage == DhcpState::Stage::Acked && ds.acked_xid == frame_xid)
             {
                 ds.arp_seed_pending = false;
                 ds.server_mac = eth_src_mac;
@@ -1952,7 +1995,7 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
                 seed_arp = true;
             }
             sync::SpinLockRelease(g_dhcp_lock, dhcp_flags);
-            if (seed_arp)
+            if (seed_arp && !injected)
             {
                 const bool on_link =
                     (leased_prefix == 0) || Ipv4AddressSameSubnet(leased_ip, src_ip_hdr, leased_prefix);
@@ -2102,7 +2145,7 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
         r_icmp[2] = u8(icmp_ck >> 8);
         r_icmp[3] = u8(icmp_ck & 0xFF);
 
-        if (IfaceTx(iface_index, reply, reply_len))
+        if (NetStackIpv4EgressClaim(r_ip, u64(total_len)) || IfaceTx(iface_index, reply, reply_len))
         {
             IcmpStatIncrement(&IcmpStats::echo_replies_tx);
         }
@@ -2284,12 +2327,25 @@ bool NetUdpBindRx(u16 local_port, UdpRxFn handler)
         UdpBindingUnbindPort(local_port);
         return true;
     }
+    // A datagram socket that already holds the port keeps it (the socket-side check only runs at
+    // bind time), so a kernel service must not take a port a socket owns. Re-check after the
+    // bind to close the window against a socket that bound in between.
+    if (SocketUdpPortHeld(local_port))
+        return false;
     UdpBindingReceipt receipt = kInvalidUdpBindingReceipt;
-    return UdpBindingBind(local_port, handler, &receipt);
+    if (!UdpBindingBind(local_port, handler, &receipt))
+        return false;
+    if (SocketUdpPortHeld(local_port))
+    {
+        UdpBindingUnbindPort(local_port);
+        return false;
+    }
+    return true;
 }
 
-bool NetUdpSend(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, u16 dst_port, Ipv4Address src_ip,
-                u16 src_port, const void* payload, u64 payload_len)
+static bool NetUdpSendFrame(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, u16 dst_port,
+                            Ipv4Address src_ip, u16 src_port, const void* payload, u64 payload_len,
+                            bool offer_to_egress_hook)
 {
     const InterfaceOperationGuard interface_guard(iface_index);
     if (!interface_guard)
@@ -2359,6 +2415,11 @@ bool NetUdpSend(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, 
     udp[6] = u8(udp_ck >> 8);
     udp[7] = u8(udp_ck & 0xFF);
 
+    if (offer_to_egress_hook && NetStackIpv4EgressClaim(ip, u64(ip_total_len)))
+    {
+        UdpStatIncrement(g_udp_stats.tx_packets);
+        return true;
+    }
     if (!IfaceTx(iface_index, frame, frame_len))
     {
         UdpStatIncrement(g_udp_stats.tx_failures);
@@ -2366,6 +2427,73 @@ bool NetUdpSend(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, 
     }
     UdpStatIncrement(g_udp_stats.tx_packets);
     return true;
+}
+
+bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
+{
+    return Ipv4HandleIncomingImpl(iface_index, frame, len, false);
+}
+
+void NetStackSetIpv4EgressHook(const Ipv4EgressHooks* hooks)
+{
+    __atomic_store_n(&g_ipv4_egress_hook, hooks, __ATOMIC_RELEASE);
+}
+
+bool NetStackIpv4EgressOwns(const u8* ip_header, u64 len)
+{
+    const Ipv4EgressHooks* hooks = __atomic_load_n(&g_ipv4_egress_hook, __ATOMIC_ACQUIRE);
+    return hooks != nullptr && ip_header != nullptr && len >= 20 && hooks->owns(ip_header, len);
+}
+
+bool NetStackIpv4EgressClaim(const u8* ip_packet, u64 len)
+{
+    const Ipv4EgressHooks* hooks = __atomic_load_n(&g_ipv4_egress_hook, __ATOMIC_ACQUIRE);
+    if (hooks == nullptr || ip_packet == nullptr || len < 20 || !hooks->owns(ip_packet, len))
+        return false;
+    // The tunnel takes the packet before the interface gate runs, so the egress firewall is
+    // evaluated here, on the inner addresses and ports. A Deny is a drop: the packet is still
+    // reported as consumed so the caller never falls back to a cleartext transmit.
+    if (Ipv4EgressFirewallVerdict(ip_packet, len) == firewall::Action::Deny)
+        return true;
+    return hooks->claim(ip_packet, len);
+}
+
+bool NetUdpSend(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, u16 dst_port, Ipv4Address src_ip,
+                u16 src_port, const void* payload, u64 payload_len)
+{
+    return NetUdpSendFrame(iface_index, dst_mac, dst_ip, dst_port, src_ip, src_port, payload, payload_len, true);
+}
+
+bool NetUdpSendOuter(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, u16 dst_port, Ipv4Address src_ip,
+                     u16 src_port, const void* payload, u64 payload_len)
+{
+    return NetUdpSendFrame(iface_index, dst_mac, dst_ip, dst_port, src_ip, src_port, payload, payload_len, false);
+}
+
+bool NetStackInjectIpv4(u32 iface_index, const u8* ip_packet, u64 len)
+{
+    if (ip_packet == nullptr || len < sizeof(Ipv4Header) || len + 14 > kEthFrameMaxBytes || (ip_packet[0] >> 4) != 4u)
+        return false;
+    // Wrap in a synthetic Ethernet header (dst = our MAC, src = a fixed locally administered
+    // address) so the normal RX path applies. Replies are routed back by the egress hook.
+    NetInterfaceSnapshot snap{};
+    if (!NetStackAcquireInterface(iface_index, &snap))
+        return false;
+    u8 frame[kEthFrameMaxBytes];
+    for (u64 i = 0; i < 6; ++i)
+        frame[i] = snap.mac.octets[i];
+    frame[6] = 0x02;
+    frame[7] = 0x57;
+    frame[8] = 0x47;
+    frame[9] = 0x00;
+    frame[10] = 0x00;
+    frame[11] = 0x01;
+    frame[12] = 0x08;
+    frame[13] = 0x00;
+    for (u64 i = 0; i < len; ++i)
+        frame[14 + i] = ip_packet[i];
+    NetStackReleaseInterface(snap.binding);
+    return Ipv4HandleIncomingImpl(iface_index, frame, len + 14, true);
 }
 
 UdpStats UdpStatsRead()
@@ -2925,6 +3053,11 @@ bool NetIcmpSendEcho(u32 iface_index, Ipv4Address dst_ip, u16 id, u16 seq)
         g_ping_binding_generation = operation.generation;
     }
     sync::SpinLockRelease(g_icmp_lock, ping_flags);
+    if (NetStackIpv4EgressClaim(ip, u64(total_len)))
+    {
+        IcmpStatIncrement(&IcmpStats::echo_requests_tx);
+        return true;
+    }
     if (!IfaceTx(iface_index, frame, sizeof(frame)))
     {
         IcmpStatIncrement(&IcmpStats::tx_failures);
@@ -2970,6 +3103,9 @@ namespace
 
 constinit bool g_dns_pending = false;
 constinit bool g_dns_starting = false;
+// The in-flight query is an mDNS one-shot (RFC 6762 5.1): sent to 224.0.0.251:5353, answered from
+// any on-link host's port 5353.
+constinit bool g_dns_mdns = false;
 constinit bool g_dns_resolved = false;
 constinit u16 g_dns_xid = 0;
 constinit Ipv4Address g_dns_result_ip = {};
@@ -3007,6 +3143,7 @@ struct DnsStateSnapshot
     bool starting;
     bool pending;
     bool resolved;
+    bool mdns;
     u64 transaction;
     u64 owner;
     NetInterfaceBinding binding;
@@ -3024,6 +3161,7 @@ DnsStateSnapshot DnsStateReadLocked()
     DnsStateSnapshot snap{.starting = g_dns_starting,
                           .pending = g_dns_pending,
                           .resolved = g_dns_resolved,
+                          .mdns = g_dns_mdns,
                           .transaction = g_dns_transaction,
                           .owner = g_dns_owner,
                           .binding = NetInterfaceBinding{g_dns_iface_index, g_dns_binding_generation},
@@ -3101,9 +3239,15 @@ void DnsOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, c
     // port we bound for this query. Combined with the random xid
     // and Question/Answer validation below, an attacker must match
     // all tuple + protocol fields to be heard.
-    if (!IpEq(src_ip, snapshot.resolver_ip))
+    // An mDNS one-shot is answered by whichever on-link host owns the name, from port 5353; the
+    // random query ID, the ephemeral port and the question/owner checks below still apply.
+    if (!snapshot.mdns && !IpEq(src_ip, snapshot.resolver_ip))
         return;
-    if (src_port != 53)
+    // RFC 6762 11: an mDNS answer whose source is not on the local link is ignored. A routed
+    // host must not be able to answer a .local name (unknown prefix: nothing is on-link).
+    if (snapshot.mdns && !MdnsSourceOnLink(interface_guard.operation(), src_ip))
+        return;
+    if (src_port != (snapshot.mdns ? u16(5353) : u16(53)))
         return;
     if (dst_port != snapshot.src_port)
         return;
@@ -3155,7 +3299,10 @@ void DnsOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, c
         if (off + 10 > len)
             return;
         const u16 type = (u16(b[off]) << 8) | u16(b[off + 1]);
-        const u16 rr_class = (u16(b[off + 2]) << 8) | u16(b[off + 3]);
+        u16 rr_class = (u16(b[off + 2]) << 8) | u16(b[off + 3]);
+        // RFC 6762 10.2: the top class bit of an mDNS record is the cache-flush flag, not class.
+        if (snapshot.mdns)
+            rr_class = u16(rr_class & 0x7FFFu);
         const u16 rdlen = (u16(b[off + 8]) << 8) | u16(b[off + 9]);
         const u64 rdata_off = off + 10;
         if (rdlen > len - rdata_off)
@@ -3262,20 +3409,104 @@ u32 EncodeDnsName(const char* name, u8* out, u32 cap)
     }
 }
 
+constinit DnsRouteFn g_dns_route_hook = nullptr;
+
+// Publish an answer that needed no UDP exchange (an address literal, or one the system resolver
+// obtained over DoH) as the current transaction, so the caller reads it through the same receipt
+// path as a wire answer and the owner binding still applies.
+bool DnsPublishAnswered(u32 iface_index, u64 generation, Ipv4Address answer, u64 owner, DnsQueryReceipt* out_receipt)
+{
+    sync::IrqFlags state_flags = sync::SpinLockAcquire(g_dns_lock);
+    if (g_dns_starting)
+    {
+        sync::SpinLockRelease(g_dns_lock, state_flags);
+        return false;
+    }
+    const UdpBindingReceipt old_udp_binding = g_dns_udp_binding;
+    ++g_dns_next_transaction;
+    if (g_dns_next_transaction == 0)
+        ++g_dns_next_transaction;
+    const u64 transaction = g_dns_next_transaction;
+    g_dns_pending = false;
+    g_dns_resolved = true;
+    g_dns_mdns = false;
+    g_dns_xid = 0;
+    g_dns_result_ip = answer;
+    g_dns_iface_index = iface_index;
+    g_dns_binding_generation = generation;
+    g_dns_transaction = transaction;
+    g_dns_owner = owner;
+    g_dns_resolver_ip = {};
+    g_dns_src_port = 0;
+    g_dns_udp_binding = kInvalidUdpBindingReceipt;
+    g_dns_query_name_len = 0;
+    sync::SpinLockRelease(g_dns_lock, state_flags);
+    UdpBindingUnbindExact(old_udp_binding);
+    *out_receipt = DnsQueryReceipt{
+        .binding = NetInterfaceBinding{iface_index, generation}, .transaction = transaction, .owner = owner};
+    return true;
+}
+
 } // namespace
+
+bool DnsMdnsReplyExpected(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port)
+{
+    if (src_port != 5353 || dst_port == 0)
+        return false;
+    {
+        // Taken and dropped before g_dns_lock: the two are never nested.
+        const InterfaceOperationGuard interface_guard(iface_index);
+        if (!interface_guard || !MdnsSourceOnLink(interface_guard.operation(), src_ip))
+            return false;
+    }
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_dns_lock);
+    const bool expected = g_dns_pending && g_dns_mdns && g_dns_iface_index == iface_index && g_dns_src_port == dst_port;
+    sync::SpinLockRelease(g_dns_lock, flags);
+    return expected;
+}
+
+void NetDnsSetRouteHook(DnsRouteFn fn)
+{
+    __atomic_store_n(&g_dns_route_hook, fn, __ATOMIC_RELEASE);
+}
 
 bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u64 owner, DnsQueryReceipt* out_receipt)
 {
     if (out_receipt == nullptr)
         return false;
     *out_receipt = kInvalidDnsQueryReceipt;
+    if (name == nullptr)
+        return false;
+
+    // System name-resolution policy (net/name_resolver): every A lookup in the kernel passes
+    // through here, so this is where a name is kept off plaintext UDP/53. The hook may block (a
+    // DoH exchange), so it runs before the interface is pinned.
+    DnsRoute route{};
+    const DnsRouteFn route_hook = __atomic_load_n(&g_dns_route_hook, __ATOMIC_ACQUIRE);
+    if (route_hook != nullptr)
+        route = route_hook(name, owner);
+    if (route.kind == DnsRouteKind::Refused)
+        return false;
+
     const InterfaceOperationGuard interface_guard(iface_index);
-    if (!interface_guard || name == nullptr)
+    if (!interface_guard)
         return false;
     const InterfaceOperation& operation = interface_guard.operation();
 
+    if (route.kind == DnsRouteKind::Answered)
+    {
+        // Same sanity rule as a wire answer: no 0.0.0.0/8, multicast or reserved address.
+        if (route.answer.octets[0] == 0 || route.answer.octets[0] >= 224)
+            return false;
+        return DnsPublishAnswered(iface_index, operation.generation, route.answer, owner, out_receipt);
+    }
+    const bool mdns = route.kind == DnsRouteKind::Mdns;
+    if (mdns)
+        resolver_ip = Ipv4Address{{224, 0, 0, 251}};
+    const u16 resolver_port = mdns ? u16(5353) : u16(53);
+
     // Resolve the L2 destination. First try direct resolver IP;
-    // on miss, resolve and use the gateway.
+    // on miss, resolve and use the gateway. (The mDNS group maps to its multicast MAC.)
     MacAddress dst_mac = {};
     if (!ResolveL2Destination(operation, resolver_ip, dst_mac))
         return false;
@@ -3297,8 +3528,8 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
     const u16 sport = u16(49152 + (::duetos::core::RandomU64() % (65535 - 49152 + 1)));
     qbuf[0] = u8(xid >> 8);
     qbuf[1] = u8(xid & 0xFF);
-    // Flags: RD=1 (request recursion), everything else 0.
-    qbuf[2] = 0x01;
+    // Flags: RD=1 (request recursion), everything else 0. An mDNS query sets no flags.
+    qbuf[2] = mdns ? 0x00 : 0x01;
     qbuf[3] = 0x00;
     // QDCOUNT = 1, others 0.
     qbuf[4] = 0;
@@ -3333,6 +3564,7 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
     g_dns_starting = true;
     g_dns_pending = false;
     g_dns_resolved = false;
+    g_dns_mdns = mdns;
     g_dns_xid = xid;
     g_dns_result_ip = {};
     g_dns_iface_index = iface_index;
@@ -3387,7 +3619,7 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
         return false;
     }
 
-    const bool sent = NetUdpSend(iface_index, dst_mac, resolver_ip, /*dst_port=*/53, operation.ip, sport, qbuf, qpos);
+    const bool sent = NetUdpSend(iface_index, dst_mac, resolver_ip, resolver_port, operation.ip, sport, qbuf, qpos);
     if (!sent)
     {
         UdpBindingReceipt failed_binding = kInvalidUdpBindingReceipt;

@@ -504,6 +504,10 @@ bool SocketShutdown(u32 idx, u32 how);
 void SocketGetLocal(u32 idx, Ipv4Address* out_ip, u16* out_port);
 void SocketGetPeer(u32 idx, Ipv4Address* out_ip, u16* out_port);
 
+/// True when a live datagram socket is bound to `port`. Kernel UDP services call this before
+/// taking a port, since the socket-side bind check only runs at socket bind time.
+bool SocketUdpPortHeld(u16 port);
+
 /// L4 RX hook — UDP datagram dispatch. TCP is dispatched directly
 /// from net/stack.cpp's IPv4 path into net/tcp.cpp::OnSegment.
 /// `dst_ip` is the IPv4 destination stack.cpp already accepted as ours

@@ -304,7 +304,143 @@ void PrintPkgUsage()
 
 void PrintRdpUsage()
 {
-    OutLn("RDP: USAGE: rdp { status | init <w> <h> | bind <sid> | lock | unlock [sid] | close }");
+    OutLn("RDP: USAGE: rdp { status | init <w> <h> | bind <sid> | lock | unlock [sid] | close |");
+    OutLn("                  listen start [port] [--external] | listen stop }");
+}
+
+constinit const RdpListenerShellOps* g_listener_ops = nullptr;
+
+// `rdp status` transport line: what, if anything, is reachable over TCP.
+void PrintRdpTransportLine()
+{
+    const RdpListenerShellOps* ops = g_listener_ops;
+    if (ops == nullptr)
+    {
+        OutLn("  transport     : none (TCP listener not available; shell-driven session only)");
+        return;
+    }
+    const duetos::net::rdp::listener::ListenerStatus st = ops->status();
+    if (!st.listening)
+    {
+        OutLn("  transport     : off (TCP listener stopped; `rdp listen start` to open it)");
+    }
+    else
+    {
+        OutStr("  transport     : listening tcp/");
+        OutU64(st.port);
+        OutStr(st.allow_external ? " (external peers allowed" : " (loopback only");
+        OutStr(st.client_active ? ", client active" : (st.client_connected ? ", client connecting" : ", no client"));
+        OutStr(st.locked_out ? ", LOCKED OUT after failed logins" : "");
+        OutLn("; unencrypted, access-key login)");
+    }
+    OutStr("  listener      : accepted=");
+    OutU64(st.accepted);
+    OutStr(" served=");
+    OutU64(st.sessions_served);
+    OutStr(" auth_failures=");
+    OutU64(st.auth_failures);
+    OutStr(" refused_external=");
+    OutU64(st.refused_external);
+    OutStr(" refused_lockout=");
+    OutU64(st.refused_lockout);
+    OutStr(" input_events=");
+    OutU64(st.input_events);
+    OutStr(" tile_bytes=");
+    OutU64(st.tile_bytes);
+    OutLn("");
+}
+
+void OutKeyHex(const u8* key, u32 len)
+{
+    static const char kHex[] = "0123456789abcdef";
+    char buf[3] = {0, 0, 0};
+    for (u32 i = 0; i < len; ++i)
+    {
+        buf[0] = kHex[key[i] >> 4];
+        buf[1] = kHex[key[i] & 0x0Fu];
+        OutStr(buf);
+    }
+}
+
+// `rdp listen start [port] [--external]` / `rdp listen stop`. Admin only; the listener is off
+// until this runs and is loopback-only unless --external is given.
+void CmdRdpListen(const char* const* toks, u32 ntok)
+{
+    namespace lst = duetos::net::rdp::listener;
+    if (!IsCurrentUserAdmin())
+    {
+        OutLn("RDP LISTEN: DENIED (admin role required)");
+        SetCmdExit(1);
+        return;
+    }
+    const RdpListenerShellOps* ops = g_listener_ops;
+    if (ntok == 2u && TokEq(toks[1], "stop"))
+    {
+        if (ops != nullptr)
+        {
+            ops->stop();
+        }
+        OutLn("RDP LISTEN: stopped");
+        SetCmdExit(0);
+        return;
+    }
+    if (ntok < 2u || ntok > 4u || !TokEq(toks[1], "start"))
+    {
+        OutLn("RDP LISTEN: USAGE: rdp listen start [port] [--external] | rdp listen stop");
+        SetCmdExit(2);
+        return;
+    }
+    u32 port = lst::kDefaultPort;
+    bool external = false;
+    bool have_port = false;
+    for (u32 i = 2u; i < ntok; ++i)
+    {
+        u32 parsed = 0u;
+        if (TokEq(toks[i], "--external") && !external)
+        {
+            external = true;
+        }
+        else if (!have_port && ParseStrictU32(toks[i], &parsed) && parsed != 0u && parsed <= 65535u)
+        {
+            port = parsed;
+            have_port = true;
+        }
+        else
+        {
+            OutLn("RDP LISTEN: USAGE: rdp listen start [port] [--external] | rdp listen stop");
+            SetCmdExit(2);
+            return;
+        }
+    }
+    if (ops == nullptr)
+    {
+        OutLn("RDP LISTEN: failed (listener not available in this build)");
+        SetCmdExit(1);
+        return;
+    }
+    u8 key[lst::kAccessKeyBytes] = {};
+    const lst::StartResult r = ops->start(static_cast<u16>(port), external, key);
+    if (r != lst::StartResult::Ok)
+    {
+        OutStr("RDP LISTEN: failed (");
+        OutStr(lst::StartResultName(r));
+        OutLn(")");
+        SetCmdExit(1);
+        return;
+    }
+    OutStr("RDP LISTEN: tcp/");
+    OutU64(port);
+    OutLn(external ? " open to EXTERNAL peers (traffic is not encrypted)" : " open on loopback only");
+    // Shown once, to the admin who opened the listener; it is not stored anywhere readable.
+    OutStr("RDP LISTEN: access key ");
+    OutKeyHex(key, sizeof(key));
+    OutLn("");
+    volatile u8* wipe = key;
+    for (u32 i = 0; i < sizeof(key); ++i)
+    {
+        wipe[i] = 0;
+    }
+    SetCmdExit(0);
 }
 
 } // namespace
@@ -623,6 +759,7 @@ void CmdRdp(const char* args)
         OutStr("  live_sessions : ");
         OutU64(static_cast<u64>(snap.live_sessions));
         OutLn("");
+        PrintRdpTransportLine();
         OutStr("  access        : ");
         OutLn(pkg::RdpServerStatusName(snap.live_access_status));
         OutStr("  counters      : pdus=");
@@ -677,11 +814,12 @@ void CmdRdp(const char* args)
             SetCmdExit(1);
             return;
         }
-        OutStr("RDP INIT: ready ");
+        // "Initialised", not "ready": no client can connect until `rdp bind` and `rdp listen start`.
+        OutStr("RDP INIT: session initialised ");
         OutU64(static_cast<u64>(w));
         OutStr("x");
         OutU64(static_cast<u64>(h));
-        OutLn(" (BGRA32)");
+        OutLn(" (BGRA32); not listening (see `rdp bind`, `rdp listen start`)");
         SetCmdExit(0);
         return;
     }
@@ -780,6 +918,12 @@ void CmdRdp(const char* args)
         return;
     }
 
+    if (TokEq(sub, "listen"))
+    {
+        CmdRdpListen(toks, ntok);
+        return;
+    }
+
     if (TokEq(sub, "close"))
     {
         if (!IsCurrentUserAdmin())
@@ -799,6 +943,11 @@ void CmdRdp(const char* args)
     OutLn("'");
     PrintRdpUsage();
     SetCmdExit(2);
+}
+
+void SetShellRdpListenerOps(const RdpListenerShellOps* ops)
+{
+    g_listener_ops = ops;
 }
 
 void CmdRdp(u32 argc, char** argv)

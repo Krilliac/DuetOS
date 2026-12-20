@@ -824,6 +824,95 @@ void TestDoh()
         EXPECT_TRUE(pipe.captured_request.find("Content-Type: application/dns-message\r\n") != std::string::npos);
     }
 
+    // 2a. Content-Length framing must be unambiguous: two fields that disagree are rejected whichever
+    //     comes last (the old parser silently took the last one); identical repeats are fine.
+    {
+        const auto run = [&](const std::string& first, const std::string& second)
+        {
+            MockHttpPipe p{};
+            const std::string hdr =
+                "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: " + first +
+                "\r\nContent-Length: " + second + "\r\n\r\n";
+            p.canned_response.assign(hdr.begin(), hdr.end());
+            p.canned_response.insert(p.canned_response.end(), dns_a_resp.begin(), dns_a_resp.end());
+            http::HttpTransport t{MockRead, MockWrite, &p};
+            DohRequestConfig cfg{};
+            cfg.host = "dns.google";
+            cfg.path = "/dns-query";
+            cfg.method = DohMethod::Post;
+            DohDnsResponse resp{};
+            return DohResolve(cfg, "example.com", DohRecordType::A, &t, &resp);
+        };
+        const std::string real = std::to_string(dns_a_resp.size());
+        const std::string shorter = std::to_string(dns_a_resp.size() - 16u);
+        const std::string longer = std::to_string(dns_a_resp.size() + 16u);
+        EXPECT_EQ(run(shorter, real), DohStatus::HttpProtocolError); // last one matches the body
+        EXPECT_EQ(run(real, shorter), DohStatus::HttpProtocolError); // first one matches the body
+        EXPECT_EQ(run(real, longer), DohStatus::HttpProtocolError);
+        EXPECT_EQ(run(real, real), DohStatus::Ok);
+    }
+
+    // 2b. A complete Content-Length body followed by a transport error (TLS bare FIN) still resolves.
+    {
+        MockHttpPipe pipe3{};
+        std::string hdr3 = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: " +
+                           std::to_string(dns_a_resp.size()) + "\r\n\r\n";
+        pipe3.canned_response.assign(hdr3.begin(), hdr3.end());
+        pipe3.canned_response.insert(pipe3.canned_response.end(), dns_a_resp.begin(), dns_a_resp.end());
+        auto fin_read = [](void* ctx, u8* buf, u32 len) -> i64
+        {
+            auto* p = static_cast<MockHttpPipe*>(ctx);
+            if (p->read_pos >= p->canned_response.size())
+                return -1; // bare FIN after body
+            const usize avail = p->canned_response.size() - p->read_pos;
+            const usize take = (len < avail) ? static_cast<usize>(len) : avail;
+            std::memcpy(buf, p->canned_response.data() + p->read_pos, take);
+            p->read_pos += take;
+            return static_cast<i64>(take);
+        };
+        http::HttpTransport t3{fin_read, MockWrite, &pipe3};
+        DohRequestConfig cfg3{};
+        cfg3.host = "dns.google";
+        cfg3.path = "/dns-query";
+        cfg3.method = DohMethod::Post;
+        DohDnsResponse r3{};
+        EXPECT_EQ(DohResolve(cfg3, "example.com", DohRecordType::A, &t3, &r3), DohStatus::Ok);
+        EXPECT_EQ(r3.ipv4_count, 2u);
+    }
+
+    // 2c. Transfer-Encoding: chunked wins over a (bogus, tiny) Content-Length (RFC 9112 6.3): the reader
+    // must keep going until the chunked stream ends, even when the body trickles in one byte at a time.
+    {
+        MockHttpPipe pipe4{};
+        char hexbuf4[16];
+        std::snprintf(hexbuf4, sizeof(hexbuf4), "%x", static_cast<unsigned>(dns_a_resp.size()));
+        std::string hdr4 = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n"
+                           "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n";
+        pipe4.canned_response.assign(hdr4.begin(), hdr4.end());
+        pipe4.canned_response.insert(pipe4.canned_response.end(), hexbuf4, hexbuf4 + std::strlen(hexbuf4));
+        pipe4.canned_response.push_back('\r');
+        pipe4.canned_response.push_back('\n');
+        pipe4.canned_response.insert(pipe4.canned_response.end(), dns_a_resp.begin(), dns_a_resp.end());
+        const char tail4[] = "\r\n0\r\n\r\n";
+        pipe4.canned_response.insert(pipe4.canned_response.end(), tail4, tail4 + sizeof(tail4) - 1u);
+        auto byte_read = [](void* ctx, u8* buf, u32 len) -> i64
+        {
+            auto* p = static_cast<MockHttpPipe*>(ctx);
+            if (len == 0 || p->read_pos >= p->canned_response.size())
+                return 0;
+            buf[0] = p->canned_response[p->read_pos++];
+            return 1;
+        };
+        http::HttpTransport t4{byte_read, MockWrite, &pipe4};
+        DohRequestConfig cfg4{};
+        cfg4.host = "dns.google";
+        cfg4.path = "/dns-query";
+        cfg4.method = DohMethod::Post;
+        DohDnsResponse r4{};
+        EXPECT_EQ(DohResolve(cfg4, "example.com", DohRecordType::A, &t4, &r4), DohStatus::Ok);
+        EXPECT_EQ(r4.ipv4_count, 2u);
+    }
+
     // 3. Negative DoH tests: HTTP 404, wrong Content-Type, header CRLF injection, cyclic DNS response.
     {
         MockHttpPipe pipe{};

@@ -341,6 +341,17 @@ NET_ADV_NOINLINE bool TestMdnsCodecAndResponder()
         !reply.answers[0].cache_flush || !BytesEqual(reply.answers[0].ipv4, kHostIp4, 4u))
         return false;
 
+    // The same query from a source port other than 5353 is a legacy unicast query (RFC 6762 6.7):
+    // the reply echoes the ID and the question, caps the TTL at 10 s and carries no cache-flush bit.
+    qbuf[0] = 0x5au;
+    qbuf[1] = 0xa5u;
+    if (!resp.HandleQueryFrom(qbuf, qlen, 40000u, rbuf, sizeof(rbuf), &rlen))
+        return false;
+    if (!MdnsDecodePacket(rbuf, rlen, &reply) || reply.header.id != 0x5aa5u || reply.question_count != 1u ||
+        reply.questions[0].unicast_response || reply.answer_count != 1u || reply.answers[0].type != kDnsTypeA ||
+        reply.answers[0].cache_flush || reply.answers[0].ttl == 0u || reply.answers[0].ttl > 10u)
+        return false;
+
     // Query PTR for _http._tcp.local.
     if (!MdnsBuildQuery("_http._tcp.local", kDnsTypePtr, false, qbuf, sizeof(qbuf), &qlen))
         return false;
