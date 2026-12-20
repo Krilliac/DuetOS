@@ -245,22 +245,25 @@ void IvrsInit()
 
     for (u32 i = 0u; i < g_ivrs.n_ivhds; ++i)
     {
-        arch::SerialWrite("[ivrs] ivhd[");
-        SerialWriteDec(i);
-        arch::SerialWrite("] type=");
-        SerialWriteHex64(g_ivrs.ivhds[i].block_type);
-        arch::SerialWrite(" base=");
-        SerialWriteHex64(g_ivrs.ivhds[i].iommu_base_address);
-        arch::SerialWrite(" segment=");
-        SerialWriteDec(g_ivrs.ivhds[i].pci_segment);
-        arch::SerialWrite(" devid=");
-        SerialWriteHex64(g_ivrs.ivhds[i].device_id);
-        if (g_ivrs.ivhds[i].efr_register_image != 0ULL)
         {
-            arch::SerialWrite(" efr=");
-            SerialWriteHex64(g_ivrs.ivhds[i].efr_register_image);
+            arch::SerialLineGuard line;
+            arch::SerialWrite("[ivrs] ivhd[");
+            SerialWriteDec(i);
+            arch::SerialWrite("] type=");
+            SerialWriteHex64(g_ivrs.ivhds[i].block_type);
+            arch::SerialWrite(" base=");
+            SerialWriteHex64(g_ivrs.ivhds[i].iommu_base_address);
+            arch::SerialWrite(" segment=");
+            SerialWriteDec(g_ivrs.ivhds[i].pci_segment);
+            arch::SerialWrite(" devid=");
+            SerialWriteHex64(g_ivrs.ivhds[i].device_id);
+            if (g_ivrs.ivhds[i].efr_register_image != 0ULL)
+            {
+                arch::SerialWrite(" efr=");
+                SerialWriteHex64(g_ivrs.ivhds[i].efr_register_image);
+            }
+            arch::SerialWrite("\n");
         }
-        arch::SerialWrite("\n");
     }
 #endif
 }

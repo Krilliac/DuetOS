@@ -2026,15 +2026,18 @@ void AhciDmaFaultProbe()
         verdict = "[dma-fault-probe] BLOCKED bdf=";
     else if (nofault)
         verdict = "[dma-fault-probe] NOFAULT bdf=";
-    arch::SerialWrite(verdict);
-    SerialWriteProbeBdf(bdf);
-    arch::SerialWrite(" addr=");
-    arch::SerialWriteHex(faulted ? info.addr : frame);
-    arch::SerialWrite(isolated ? " isolated=1" : " isolated=0");
-    arch::SerialWrite(faulted ? " fault=1" : " fault=0");
-    arch::SerialWrite(unchanged ? " unchanged=1" : " unchanged=0");
-    arch::SerialWrite(issued ? " issued=1" : " issued=0");
-    arch::SerialWrite(followup ? " followup=1\n" : " followup=0\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite(verdict);
+        SerialWriteProbeBdf(bdf);
+        arch::SerialWrite(" addr=");
+        arch::SerialWriteHex(faulted ? info.addr : frame);
+        arch::SerialWrite(isolated ? " isolated=1" : " isolated=0");
+        arch::SerialWrite(faulted ? " fault=1" : " fault=0");
+        arch::SerialWrite(unchanged ? " unchanged=1" : " unchanged=0");
+        arch::SerialWrite(issued ? " issued=1" : " issued=0");
+        arch::SerialWrite(followup ? " followup=1\n" : " followup=0\n");
+    }
     if (!pass && !blocked && !nofault)
         KLOG_WARN_V("drivers/ahci", "DMA fault probe FAIL; frame", frame);
 }

@@ -264,19 +264,22 @@ u32 BlockDeviceRegister(const BlockDesc& desc)
         return kBlockHandleInvalid;
     }
 
-    arch::SerialWrite("[block] registered name=");
-    arch::SerialWrite(desc.name ? desc.name : "(unnamed)");
-    arch::SerialWrite(" handle=");
-    arch::SerialWriteHex(h);
-    arch::SerialWrite(" gen=");
-    arch::SerialWriteHex(gen);
-    arch::SerialWrite(" sector_size=");
-    arch::SerialWriteHex(desc.sector_size);
-    arch::SerialWrite(" sector_count=");
-    arch::SerialWriteHex(desc.sector_count);
-    arch::SerialWrite(" writable=");
-    arch::SerialWrite(desc.ops->write != nullptr ? "yes" : "no");
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[block] registered name=");
+        arch::SerialWrite(desc.name ? desc.name : "(unnamed)");
+        arch::SerialWrite(" handle=");
+        arch::SerialWriteHex(h);
+        arch::SerialWrite(" gen=");
+        arch::SerialWriteHex(gen);
+        arch::SerialWrite(" sector_size=");
+        arch::SerialWriteHex(desc.sector_size);
+        arch::SerialWrite(" sector_count=");
+        arch::SerialWriteHex(desc.sector_count);
+        arch::SerialWrite(" writable=");
+        arch::SerialWrite(desc.ops->write != nullptr ? "yes" : "no");
+        arch::SerialWrite("\n");
+    }
     return h;
 }
 
@@ -321,13 +324,16 @@ bool BlockDeviceUnregister(u32 handle)
     if (dma_device != nullptr)
         ReleaseDeviceBounceIfUnused(dma_device);
 
-    arch::SerialWrite("[block] unregistered name=");
-    arch::SerialWrite(name ? name : "(unnamed)");
-    arch::SerialWrite(" handle=");
-    arch::SerialWriteHex(handle);
-    arch::SerialWrite(" gen=");
-    arch::SerialWriteHex(gen);
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[block] unregistered name=");
+        arch::SerialWrite(name ? name : "(unnamed)");
+        arch::SerialWrite(" handle=");
+        arch::SerialWriteHex(handle);
+        arch::SerialWrite(" gen=");
+        arch::SerialWriteHex(gen);
+        arch::SerialWrite("\n");
+    }
     return true;
 }
 
@@ -354,17 +360,20 @@ u32 BlockDeviceReattach(u32 prev_handle, const BlockDesc& desc)
         return kBlockHandleInvalid;
     }
 
-    arch::SerialWrite("[block] reattached name=");
-    arch::SerialWrite(desc.name ? desc.name : "(unnamed)");
-    arch::SerialWrite(" handle=");
-    arch::SerialWriteHex(h);
-    arch::SerialWrite(" gen=");
-    arch::SerialWriteHex(gen);
-    arch::SerialWrite(" sector_size=");
-    arch::SerialWriteHex(desc.sector_size);
-    arch::SerialWrite(" sector_count=");
-    arch::SerialWriteHex(desc.sector_count);
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[block] reattached name=");
+        arch::SerialWrite(desc.name ? desc.name : "(unnamed)");
+        arch::SerialWrite(" handle=");
+        arch::SerialWriteHex(h);
+        arch::SerialWrite(" gen=");
+        arch::SerialWriteHex(gen);
+        arch::SerialWrite(" sector_size=");
+        arch::SerialWriteHex(desc.sector_size);
+        arch::SerialWrite(" sector_count=");
+        arch::SerialWriteHex(desc.sector_count);
+        arch::SerialWrite("\n");
+    }
     return h;
 }
 

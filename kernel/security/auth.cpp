@@ -506,9 +506,12 @@ bool RandomPasswordInto(char* out, u32 n)
 // OUTSIDE g_auth_lock.
 void AnnounceFirstBootPassword(const char* pw, bool weak)
 {
-    duetos::arch::SerialWrite("[auth] first-boot admin one-time password: ");
-    duetos::arch::SerialWrite(pw);
-    duetos::arch::SerialWrite("\n[auth] log in as admin with it; the login gate then requires a new password\n");
+    {
+        duetos::arch::SerialLineGuard line;
+        duetos::arch::SerialWrite("[auth] first-boot admin one-time password: ");
+        duetos::arch::SerialWrite(pw);
+        duetos::arch::SerialWrite("\n[auth] log in as admin with it; the login gate then requires a new password\n");
+    }
     if (weak)
     {
         KLOG_WARN("auth", "first-boot admin password drawn WITHOUT hardware entropy (entropy pool not seeded): "

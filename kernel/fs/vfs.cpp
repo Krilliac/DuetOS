@@ -2238,11 +2238,14 @@ void VfsResolveCrossMountSelfTest()
         return;
     }
 
-    arch::SerialWrite("[fs/vfs] cross-mount self-test using mount=\"");
-    arch::SerialWrite(st.mount_point);
-    arch::SerialWrite("\" block_handle=");
-    arch::SerialWriteHex(st.block_handle);
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[fs/vfs] cross-mount self-test using mount=\"");
+        arch::SerialWrite(st.mount_point);
+        arch::SerialWrite("\" block_handle=");
+        arch::SerialWriteHex(st.block_handle);
+        arch::SerialWrite("\n");
+    }
 
     const RamfsNode* root = RamfsTrustedRoot();
 

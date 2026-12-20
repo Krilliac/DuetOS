@@ -136,31 +136,34 @@ void KPathSelfTest()
     // log levels, but a CI grep wants to see proof the selftest ran.
     // Use raw SerialWrite (not KLOG_INFO) so the sentinel survives
     // any klog level demotion in release builds.
-    ::duetos::arch::SerialWrite("[smoke] kpath=ok sites=");
-    char buf[24] = {};
-    ::duetos::u64 v = KPathSnapshotStats().sites_visited;
-    ::duetos::u32 n = 0;
-    if (v == 0)
     {
-        buf[n++] = '0';
-    }
-    else
-    {
-        char tmp[24] = {};
-        ::duetos::u32 t = 0;
-        while (v > 0 && t < sizeof(tmp))
+        ::duetos::arch::SerialLineGuard line;
+        ::duetos::arch::SerialWrite("[smoke] kpath=ok sites=");
+        char buf[24] = {};
+        ::duetos::u64 v = KPathSnapshotStats().sites_visited;
+        ::duetos::u32 n = 0;
+        if (v == 0)
         {
-            tmp[t++] = static_cast<char>('0' + (v % 10));
-            v /= 10;
+            buf[n++] = '0';
         }
-        for (::duetos::u32 i = 0; i < t; ++i)
+        else
         {
-            buf[n++] = tmp[t - 1 - i];
+            char tmp[24] = {};
+            ::duetos::u32 t = 0;
+            while (v > 0 && t < sizeof(tmp))
+            {
+                tmp[t++] = static_cast<char>('0' + (v % 10));
+                v /= 10;
+            }
+            for (::duetos::u32 i = 0; i < t; ++i)
+            {
+                buf[n++] = tmp[t - 1 - i];
+            }
         }
+        buf[n] = '\0';
+        ::duetos::arch::SerialWrite(buf);
+        ::duetos::arch::SerialWrite("\n");
     }
-    buf[n] = '\0';
-    ::duetos::arch::SerialWrite(buf);
-    ::duetos::arch::SerialWrite("\n");
 }
 
 } // namespace duetos::diag

@@ -205,6 +205,12 @@ add_test(
 )
 
 add_test(
+    NAME serial_sentinel_line_atomicity_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-serial-sentinel-line-atomicity-contract.py"
+)
+
+add_test(
     NAME iphlpapi_socket_abi
     COMMAND Python3::Interpreter
             "${CMAKE_SOURCE_DIR}/../../tools/test/iphlpapi-socket-abi.py"

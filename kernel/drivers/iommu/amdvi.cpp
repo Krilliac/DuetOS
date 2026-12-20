@@ -3161,11 +3161,14 @@ u32 AmdViEnableIoapicRemapWithIds(const u8* ioapic_ids, u32 ioapic_count, const 
         st->table = tbl;
         ++covered;
 #if !defined(DUETOS_HOST_TEST)
-        arch::SerialWrite("[amdvi] intremap ioapic id=");
-        SerialWriteDec(ioapic_ids[i]);
-        arch::SerialWrite(" devid=");
-        SerialWriteHex64(devid);
-        arch::SerialWrite("\n");
+        {
+            arch::SerialLineGuard line;
+            arch::SerialWrite("[amdvi] intremap ioapic id=");
+            SerialWriteDec(ioapic_ids[i]);
+            arch::SerialWrite(" devid=");
+            SerialWriteHex64(devid);
+            arch::SerialWrite("\n");
+        }
 #endif
     }
     return covered;

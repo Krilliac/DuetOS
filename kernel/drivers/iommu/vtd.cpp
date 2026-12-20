@@ -301,38 +301,41 @@ void DecodeFromMmio(VtdIommuInfo* info, void* mmio)
 
 void LogIommuSummary(u32 idx, const VtdIommuInfo& info)
 {
-    arch::SerialWrite("[vtd] iommu[");
-    SerialWriteDec(idx);
-    arch::SerialWrite("] base=");
-    SerialWriteHex64(info.register_base_phys);
-    arch::SerialWrite(" ver=");
-    SerialWriteDec(info.version_major);
-    arch::SerialWrite(".");
-    SerialWriteDec(info.version_minor);
-    arch::SerialWrite(" mgaw=");
-    SerialWriteDec(static_cast<u32>(info.max_gaw_minus_1) + 1u);
-    arch::SerialWrite(" sagaw=");
-    SerialWriteHex64(info.sagaw_mask);
-    arch::SerialWrite(" cap=");
-    SerialWriteHex64(info.cap_raw);
-    arch::SerialWrite(" ecap=");
-    SerialWriteHex64(info.ecap_raw);
-    arch::SerialWrite(" features=");
-    if (info.intr_remap)
-        arch::SerialWrite("IR+");
-    if (info.queued_invalidation)
-        arch::SerialWrite("QI+");
-    if (info.pass_through)
-        arch::SerialWrite("PT+");
-    if (info.snoop_control)
-        arch::SerialWrite("SC+");
-    if (info.sllps_2m_supported)
-        arch::SerialWrite("2M+");
-    if (info.sllps_1g_supported)
-        arch::SerialWrite("1G+");
-    if (info.caching_mode)
-        arch::SerialWrite("CM+");
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[vtd] iommu[");
+        SerialWriteDec(idx);
+        arch::SerialWrite("] base=");
+        SerialWriteHex64(info.register_base_phys);
+        arch::SerialWrite(" ver=");
+        SerialWriteDec(info.version_major);
+        arch::SerialWrite(".");
+        SerialWriteDec(info.version_minor);
+        arch::SerialWrite(" mgaw=");
+        SerialWriteDec(static_cast<u32>(info.max_gaw_minus_1) + 1u);
+        arch::SerialWrite(" sagaw=");
+        SerialWriteHex64(info.sagaw_mask);
+        arch::SerialWrite(" cap=");
+        SerialWriteHex64(info.cap_raw);
+        arch::SerialWrite(" ecap=");
+        SerialWriteHex64(info.ecap_raw);
+        arch::SerialWrite(" features=");
+        if (info.intr_remap)
+            arch::SerialWrite("IR+");
+        if (info.queued_invalidation)
+            arch::SerialWrite("QI+");
+        if (info.pass_through)
+            arch::SerialWrite("PT+");
+        if (info.snoop_control)
+            arch::SerialWrite("SC+");
+        if (info.sllps_2m_supported)
+            arch::SerialWrite("2M+");
+        if (info.sllps_1g_supported)
+            arch::SerialWrite("1G+");
+        if (info.caching_mode)
+            arch::SerialWrite("CM+");
+        arch::SerialWrite("\n");
+    }
 }
 #endif
 
@@ -1518,16 +1521,22 @@ void InstallVtdIoapicRemap()
         const u8 id = acpi::IoApic(i).id;
         if (!DmarIoapicSourceId(id, &sid))
         {
-            arch::SerialWrite("[vtd] intremap ioapic id=");
-            SerialWriteDec(id);
-            arch::SerialWrite(" has no DRHD scope: IOAPIC pins stay in compatibility format\n");
+            {
+                arch::SerialLineGuard line;
+                arch::SerialWrite("[vtd] intremap ioapic id=");
+                SerialWriteDec(id);
+                arch::SerialWrite(" has no DRHD scope: IOAPIC pins stay in compatibility format\n");
+            }
             return;
         }
-        arch::SerialWrite("[vtd] intremap ioapic id=");
-        SerialWriteDec(id);
-        arch::SerialWrite(" sid=");
-        SerialWriteHex64(sid);
-        arch::SerialWrite("\n");
+        {
+            arch::SerialLineGuard line;
+            arch::SerialWrite("[vtd] intremap ioapic id=");
+            SerialWriteDec(id);
+            arch::SerialWrite(" sid=");
+            SerialWriteHex64(sid);
+            arch::SerialWrite("\n");
+        }
     }
     if (n == 0u)
         return;

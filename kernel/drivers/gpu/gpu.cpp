@@ -264,13 +264,16 @@ void RunVendorProbe(GpuInfo& g)
         return; // no probe for unknown vendors
     }
     g.family = family;
-    arch::SerialWrite("[gpu-probe] vid=");
-    arch::SerialWriteHex(g.vendor_id);
-    arch::SerialWrite(" did=");
-    arch::SerialWriteHex(g.device_id);
-    arch::SerialWrite(" family=");
-    arch::SerialWrite(family);
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[gpu-probe] vid=");
+        arch::SerialWriteHex(g.vendor_id);
+        arch::SerialWrite(" did=");
+        arch::SerialWriteHex(g.device_id);
+        arch::SerialWrite(" family=");
+        arch::SerialWrite(family);
+        arch::SerialWrite("\n");
+    }
 
     // Vendor-specific register reads from the mapped BAR0. Each
     // probe is non-destructive (reads only) and populates
