@@ -419,6 +419,30 @@ void TestAliasFaultFoundUnderOwner()
     EXPECT_FALSE(IommuLastFaultFor(0x0700u, &info));
 }
 
+// An id that already has a domain created outside DmaOpsAttach (no DMA-id
+// claim, e.g. a direct IommuCreateDeviceDomain) is never taken as a
+// sibling's alias: sharing it would hand the sibling that domain's buffers
+// or let the alias create replace its context entry.
+void TestAliasIdWithUnclaimedDomainRefused()
+{
+    ASSERT_TRUE(SetUp());
+    u16 direct = 0u;
+    ASSERT_TRUE(IommuCreateDeviceDomain(0u, 0x05u, 0x00u, 0u, &direct).has_value());
+    ASSERT_TRUE(IommuMapDeviceRange(direct, kBufOther, kBufOther, 0x1000u, kIommuPermRead | kIommuPermWrite)
+                    .has_value());
+    EXPECT_EQ(SlotsInUse(), 1u);
+
+    IommuSetDmaAliasForHostTest(0x0508u, 0x0500u); // 05:01.0 -> alias 05:00.0
+    auto a = DmaOpsAttach(0u, 0x05u, 0x01u, 0u, "test-a");
+    EXPECT_FALSE(a.has_value());
+    if (!a.has_value())
+        EXPECT_TRUE(a.error() == core::ErrorCode::BadState);
+    EXPECT_EQ(SlotsInUse(), 1u);                          // only the direct domain
+    EXPECT_TRUE(Translates(0x05u, 0x00u, 0u, kBufOther)); // its mapping untouched
+    EXPECT_FALSE(Translates(0x05u, 0x01u, 0u, kBufOther));
+    ASSERT_TRUE(IommuDestroyDeviceDomain(direct, IommuDetachMode::FailClosed).has_value());
+}
+
 } // namespace
 
 int main()
@@ -434,5 +458,6 @@ int main()
     TestTopologyBusyRefused();
     TestDetachRetryReleasesClaim();
     TestAliasFaultFoundUnderOwner();
+    TestAliasIdWithUnclaimedDomainRefused();
     return ::duetos_host_test::finish_main("test_iommu_bridge_alias");
 }

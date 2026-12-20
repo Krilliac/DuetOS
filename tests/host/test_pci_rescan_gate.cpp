@@ -10,6 +10,11 @@
 //      access, and that used to panic the kernel.
 //   3. PciDeviceSnapshot (extracted verbatim) copies a coherent record,
 //      reports an absent index, and fails closed while a cycle is in flight.
+//   4. PciDmaAlias (extracted verbatim) builds its bridge table from ONE
+//      table generation: a full rescan completing mid-walk returns Busy
+//      instead of a table mixed from two enumerations (which can drop a
+//      second claimant of a bus and turn a refused topology into an alias),
+//      and a full device table is logged once.
 // Writer serialisation (the cycle mutex around PciEnumerate / PciTeardown /
 // PciRescan / PciTryRescan) is pinned by tools/test/test-pci-cycle-lock-contract.py.
 
@@ -70,6 +75,51 @@ constinit const Device kAbsentDevice = MakeAbsentDevice();
 
 #include "pcirg_pci_device.inc"
 #include "pcirg_snapshot.inc"
+
+// ---- PciDmaAlias seams (section 4) ----
+u64 PciDeviceCount()
+{
+    return __atomic_load_n(&g_device_count, __ATOMIC_ACQUIRE);
+}
+bool g_dma_alias_full_table_logged = false;
+} // namespace duetos::drivers::pci
+
+namespace
+{
+int g_klog_warns = 0;
+// Bridge descriptions by bdf (config space in the kernel).
+duetos::drivers::pci::DmaAliasBridge g_bridge_desc[4] = {};
+duetos::u32 g_bridge_desc_count = 0;
+// Describe call after which the fake completes a full rescan (0 = never).
+duetos::u32 g_rescan_after_describe = 0;
+duetos::u32 g_describe_calls = 0;
+void (*g_rescan_fn)() = nullptr;
+} // namespace
+
+#undef KLOG_WARN
+#define KLOG_WARN(subsys, msg) (++g_klog_warns)
+
+namespace duetos::drivers::pci
+{
+DmaAliasBridge PciDescribeDmaAliasBridge(DeviceAddress bridge)
+{
+    const u16 bdf = DmaAliasEncodeBdf(bridge.bus, bridge.device, bridge.function);
+    DmaAliasBridge out{};
+    for (u32 i = 0; i < g_bridge_desc_count; ++i)
+    {
+        if (g_bridge_desc[i].bdf == bdf)
+        {
+            out = g_bridge_desc[i];
+        }
+    }
+    if (++g_describe_calls == g_rescan_after_describe && g_rescan_fn != nullptr)
+    {
+        g_rescan_fn();
+    }
+    return out;
+}
+
+#include "pcirg_dma_alias.inc"
 } // namespace duetos::drivers::pci
 
 namespace pci = duetos::drivers::pci;
@@ -245,6 +295,141 @@ void TestSnapshotCopiesAndRefuses()
     EXPECT_EQ(u32{untouched.vendor_id}, 0x8000u);
 }
 
+// ---- 4. PciDmaAlias reads one table generation -----------------------------
+constexpr u16 kP1 = 0x00F0u; // 00:1e.0, PCIe-to-PCI bridge, claims bus 5
+constexpr u16 kP2 = 0x00E8u; // 00:1d.0, a second function claiming bus 5
+constexpr u16 kD = 0x0508u;  // 05:01.0, the device being attached
+constexpr u16 kE = 0x0010u;  // 00:02.0, an endpoint a hot-add brings in
+
+pci::Device DeviceAt(u16 bdf, u8 header_type)
+{
+    pci::Device d{};
+    d.vendor_id = 0x8086u;
+    d.device_id = 0x1234u;
+    d.addr.bus = static_cast<u8>(bdf >> 8u);
+    d.addr.device = static_cast<u8>((bdf >> 3u) & 0x1Fu);
+    d.addr.function = static_cast<u8>(bdf & 0x7u);
+    d.header_type = header_type;
+    return d;
+}
+
+pci::DmaAliasBridge BridgeDesc(u16 bdf)
+{
+    pci::DmaAliasBridge b{};
+    b.bdf = bdf;
+    b.secondary_bus = 0x05u;
+    b.subordinate_bus = 0x05u;
+    b.class_code = pci::kDmaAliasClassBridge;
+    b.subclass = pci::kDmaAliasSubclassPciToPci;
+    b.kind = pci::DmaAliasBridgeKind::PcieToPci;
+    return b;
+}
+
+void LoadTable(const u16* bdfs, const u8* types, u64 n)
+{
+    for (u64 i = 0; i < pci::kMaxDevices; ++i)
+    {
+        pci::g_devices[i] = pci::Device{};
+    }
+    for (u64 i = 0; i < n; ++i)
+    {
+        pci::g_devices[i] = DeviceAt(bdfs[i], types[i]);
+    }
+    __atomic_store_n(&pci::g_device_count, n, __ATOMIC_RELEASE);
+}
+
+// Enumeration A: P1, D, P2 (two claimants of bus 5: the resolver refuses).
+void LoadEnumerationA()
+{
+    const u16 bdfs[] = {kP1, kD, kP2};
+    const u8 types[] = {1u, 0u, 1u};
+    LoadTable(bdfs, types, 3u);
+}
+
+// Enumeration B, after a hot-add: P1, E, D, P2. P2 moved to index 3, past
+// the count a walker read from A.
+void RescanToEnumerationB()
+{
+    pci::detail::PciTableWriteBegin(pci::g_pci_table_seq);
+    const u16 bdfs[] = {kP1, kE, kD, kP2};
+    const u8 types[] = {1u, 0u, 0u, 1u};
+    LoadTable(bdfs, types, 4u);
+    pci::detail::PciTableWriteEnd(pci::g_pci_table_seq);
+}
+
+void ResetAliasFakes()
+{
+    pci::g_pci_table_seq = pci::detail::PciTableSeq{};
+    g_bridge_desc[0] = BridgeDesc(kP1);
+    g_bridge_desc[1] = BridgeDesc(kP2);
+    g_bridge_desc_count = 2u;
+    g_rescan_after_describe = 0u;
+    g_describe_calls = 0u;
+    g_rescan_fn = nullptr;
+    g_klog_warns = 0;
+    pci::g_dma_alias_full_table_logged = false;
+}
+
+pci::DeviceAddress AddrOf(u16 bdf)
+{
+    return pci::DeviceAddress{.bus = static_cast<u8>(bdf >> 8u),
+                              .device = static_cast<u8>((bdf >> 3u) & 0x1Fu),
+                              .function = static_cast<u8>(bdf & 0x7u),
+                              ._pad = 0u};
+}
+
+void TestDmaAliasOneGeneration()
+{
+    // A stable enumeration A: P1 and P2 both claim bus 5, so D is refused.
+    ResetAliasFakes();
+    LoadEnumerationA();
+    pci::DeviceAddress alias{};
+    EXPECT_TRUE(pci::PciDmaAlias(AddrOf(kD), &alias) == pci::PciDmaAliasResult::Untrusted);
+
+    // The same walk with a full rescan to B completing right after P1 was
+    // described: indexes 1..2 come from B (E, D) and P2 at B's index 3 is
+    // never read. Mixed, the table has one claimant and D would get P1's
+    // alias; one generation means Busy.
+    ResetAliasFakes();
+    LoadEnumerationA();
+    g_rescan_after_describe = 1u;
+    g_rescan_fn = &RescanToEnumerationB;
+    alias = pci::DeviceAddress{};
+    EXPECT_TRUE(pci::PciDmaAlias(AddrOf(kD), &alias) == pci::PciDmaAliasResult::Busy);
+    EXPECT_EQ(u32{alias.bus}, 0u); // alias_out untouched
+
+    // B on its own is still refused (P2 is still a claimant).
+    g_rescan_fn = nullptr;
+    EXPECT_TRUE(pci::PciDmaAlias(AddrOf(kD), &alias) == pci::PciDmaAliasResult::Untrusted);
+
+    // Only P1 claims bus 5: D resolves to the alias 05:00.0.
+    ResetAliasFakes();
+    {
+        const u16 bdfs[] = {kP1, kD};
+        const u8 types[] = {1u, 0u};
+        LoadTable(bdfs, types, 2u);
+    }
+    EXPECT_TRUE(pci::PciDmaAlias(AddrOf(kD), &alias) == pci::PciDmaAliasResult::Alias);
+    EXPECT_EQ(u32{alias.bus}, 5u);
+    EXPECT_EQ(u32{alias.device}, 0u);
+    EXPECT_EQ(u32{alias.function}, 0u);
+
+    // A cycle in flight when the walk starts: Busy.
+    pci::detail::PciTableWriteBegin(pci::g_pci_table_seq);
+    EXPECT_TRUE(pci::PciDmaAlias(AddrOf(kD), &alias) == pci::PciDmaAliasResult::Busy);
+    pci::detail::PciTableWriteEnd(pci::g_pci_table_seq);
+}
+
+void TestDmaAliasFullTableLoggedOnce()
+{
+    ResetAliasFakes();
+    ResetTable(pci::kMaxDevices);
+    pci::DeviceAddress alias{};
+    EXPECT_TRUE(pci::PciDmaAlias(AddrOf(kD), &alias) == pci::PciDmaAliasResult::Untrusted);
+    EXPECT_TRUE(pci::PciDmaAlias(AddrOf(kD), &alias) == pci::PciDmaAliasResult::Untrusted);
+    EXPECT_EQ(g_klog_warns, 1);
+}
+
 } // namespace
 
 int main()
@@ -253,5 +438,7 @@ int main()
     TestSeqcountWriterInFlightFailsClosed();
     TestPciDeviceStaleIndexIsAbsent();
     TestSnapshotCopiesAndRefuses();
+    TestDmaAliasOneGeneration();
+    TestDmaAliasFullTableLoggedOnce();
     return ::duetos_host_test::finish_main("test_pci_rescan_gate");
 }
