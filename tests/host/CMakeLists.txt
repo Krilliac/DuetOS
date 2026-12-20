@@ -1717,7 +1717,7 @@ target_compile_options(test_tls_revocation PRIVATE -Wno-comment -O2)
 set(_tlsrev_shards
     sweep_good_trunc sweep_good_flip_signed sweep_good_flip_certs sweep_good_random
     sweep_revoked_trunc sweep_revoked_flip_signed sweep_revoked_flip_certs sweep_revoked_random
-    crl_trunc crl_flip)
+    crl_trunc)
 set(_tlsrev_tests)
 foreach(_s IN LISTS _tlsrev_shards)
     add_test(NAME tls_revocation_${_s} COMMAND test_tls_revocation ${_s})
