@@ -12,7 +12,6 @@
 #include "mm/page.h"
 #include "mm/paging.h"
 #include "mm/uaccess_bounds.h"
-#include "sched/sched.h"
 #include "security/guard.h"
 #include "log/klog.h"
 
@@ -1044,24 +1043,6 @@ void ElfLoaderUnwindSelfTest()
     // -----------------------------------------------------------
     write_u64(ph + 40, 0x500000); // p_memsz: 5 MiB → 1280 mapped pages
 
-    // RED-PROOF (temporary, reverted): a peer kernel task that, once
-    // released inside the measured window, allocates a 1024x768x32bpp
-    // run (768 frames) and keeps it -- the shape of ui-ticker's lazy
-    // wallpaper cache on CI #503. Created BEFORE the window so its own
-    // kernel stack is not charged to the window.
-    static bool s_red_go = false;
-    static bool s_red_done = false;
-    (void)sched::SchedCreate(
-        [](void*)
-        {
-            while (!__atomic_load_n(&s_red_go, __ATOMIC_ACQUIRE))
-                sched::SchedSleepTicks(1);
-            (void)mm::AllocateContiguousFrames(768);
-            __atomic_store_n(&s_red_done, true, __ATOMIC_RELEASE);
-            sched::SchedExit();
-        },
-        nullptr, "red-fb-alloc");
-
     FrameAllocatorDrainPools();
     const u64 free_before_big = FreeFramesCount();
 
@@ -1087,13 +1068,6 @@ void ElfLoaderUnwindSelfTest()
         SerialWrite("[elf-test] FAIL oversize ElfLoad returned ok despite budget refusal\n");
         core::Panic("elf-loader", "ElfLoaderUnwindSelfTest: budget-refused load reported success");
     }
-
-    // RED-PROOF (temporary, reverted): release the peer task armed
-    // before the window and wait for its 768-frame allocation.
-    __atomic_store_n(&s_red_go, true, __ATOMIC_RELEASE);
-    while (!__atomic_load_n(&s_red_done, __ATOMIC_ACQUIRE))
-        sched::SchedSleepTicks(1);
-    SerialWrite("[elf-test] RED-PROOF peer task allocated 768 frames in window\n");
 
     AddressSpaceRelease(as_big);
     FrameAllocatorDrainPools();
