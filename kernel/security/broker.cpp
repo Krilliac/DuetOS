@@ -147,10 +147,7 @@ struct GuiPromptView
     bool secure = false;
 };
 
-// Paint the prompt. Compositor lock held. Never called directly: every
-// paint goes through SecureScreenPaintComposed (secure_attention.h), so the
-// panel and the secure screen are composed frames the next DesktopCompose
-// can take off the display again.
+// Paint the prompt. Compositor lock held.
 //  - normal: a centred modal panel over the desktop (v0). Any later compose
 //    can paint over it, and a full-screen surface can cover it.
 //  - secure: the kernel's full-screen secure screen with the same panel on
@@ -233,7 +230,7 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
         owns_secure_screen = true;
     }
     CursorHide();
-    SecureScreenPaintComposed(&PaintGuiPromptThunk, &view);
+    PaintGuiPrompt(view);
     CursorShow();
     CompositorUnlock();
 
@@ -272,7 +269,7 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
                 owns_secure_screen = true;
             }
             CursorHide();
-            SecureScreenPaintComposed(&PaintGuiPromptThunk, &view);
+            PaintGuiPrompt(view);
             CursorShow();
             CompositorUnlock();
             duetos::arch::SerialWrite("[sak] elevation prompt on the secure screen\n");
@@ -301,7 +298,7 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
                 CompositorLock();
                 --pos;
                 view.mask[pos] = '\0';
-                SecureScreenPaintComposed(&PaintGuiPromptThunk, &view);
+                PaintGuiPrompt(view);
                 CompositorUnlock();
             }
             continue;
@@ -315,7 +312,7 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
                 view.mask[pos - 1] = '*';
                 view.mask[pos] = '\0';
             }
-            SecureScreenPaintComposed(&PaintGuiPromptThunk, &view);
+            PaintGuiPrompt(view);
             CompositorUnlock();
         }
     }
@@ -326,9 +323,6 @@ bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 
         // prompt came from it, else to the desktop.
         CompositorLock();
         (void)SecureScreenSwapPainter(prev);
-        // The next owner repaints every pixel: none of this prompt's secure
-        // screen may stay on the display.
-        SecureScreenForceFullRepaint();
         CursorHide();
         if (prev.paint != nullptr)
             SecureAttentionRepaint();
@@ -424,10 +418,6 @@ bool RunPromptDeferred(const char* reason, const char* origin, char* out_pw, u32
     duetos::drivers::input::KeyEvent wake{};
     wake.code = duetos::drivers::input::kKeyNone;
     wake.is_release = false;
-    // Not a key: any process can cause this event by filing a request, so it
-    // must not feed the Secure Attention filter an "all modifiers up" edge
-    // (that would re-arm a chord the user is still holding).
-    wake.source = duetos::drivers::input::kKeySourceInternal;
     duetos::drivers::input::KeyboardInjectEvent(wake);
 
     // Block on the wait queue using an atomic sequence handoff. The
