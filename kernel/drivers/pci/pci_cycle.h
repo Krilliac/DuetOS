@@ -3,7 +3,7 @@
 #include "util/types.h"
 
 /*
- * DuetOS — PCI device-table sequence counter (pure, host-testable).
+ * DuetOS -- PCI device-table sequence counter (pure, host-testable).
  *
  * Every writer of the PCI device table (PciEnumerate, PciTeardown,
  * PciRescan, PciTryRescan) already owns the PCI cycle mutex in pci.cpp,

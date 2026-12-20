@@ -3,7 +3,7 @@
 #include "util/types.h"
 
 /*
- * DuetOS — PCI DMA requester-id aliasing (pure, host-testable).
+ * DuetOS -- PCI DMA requester-id aliasing (pure, host-testable).
  *
  * The IOMMU sees the requester id (RID) that reaches the root complex, not
  * necessarily the id of the function that issued the DMA:
@@ -19,12 +19,12 @@
  * Used by pci.cpp (over the cached device table), the IOMMU legacy-identity
  * walk (over a direct config scan) and tests/host.
  *
- * GAP: no quirk table — bridges that hide their PCIe capability (Linux
+ * GAP: no quirk table -- bridges that hide their PCIe capability (Linux
  * PCI_DEV_FLAG_PCIE_BRIDGE_ALIAS) and functions that DMA with a sibling
- * function's id (Ricoh/Marvell DMA-alias quirks) resolve to their own RID —
+ * function's id (Ricoh/Marvell DMA-alias quirks) resolve to their own RID --
  * revisit when such hardware shows up in the test fleet.
- * GAP: IVRS alias entries (IVHD 0x42/0x43) are not consulted — AMD aliases
- * come from PCI topology only — revisit with an ivrs alias table query.
+ * GAP: IVRS alias entries (IVHD 0x42/0x43) are not consulted -- AMD aliases
+ * come from PCI topology only -- revisit with an ivrs alias table query.
  *
  * Context: any (pure).
  */

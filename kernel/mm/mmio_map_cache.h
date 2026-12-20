@@ -3,7 +3,7 @@
 #include "util/types.h"
 
 /*
- * DuetOS — table of MMIO arena mappings shared between callers
+ * DuetOS -- table of MMIO arena mappings shared between callers
  * (mm::MapMmioShared). Pure and freestanding so tests/host can exercise the
  * containment math; the kernel instance lives in paging.cpp and is guarded
  * by g_paging_lock. Entries are page-aligned and never removed: the arena

@@ -2256,8 +2256,15 @@ void SerialWriteHex8(u8 v)
 // identity by the legacy walk, or already has a domain created outside these
 // ops.
 // GAP: two functions behind one PCIe-to-PCI bridge share its alias id; the
-// second to attach is refused (no iommu groups) — revisit when a supported
+// second to attach is refused (no iommu groups) -- revisit when a supported
 // board needs both bound.
+// GAP: a function on the same conventional bus that never attaches (no
+// driver, or a hostile card) also emits the alias id, so under iommu=strict
+// it can reach every buffer the bound driver maps (they are mirrored into the
+// alias domain). Before aliasing such a function was blocked outright. Same
+// exposure as a Linux iommu group; there is no switch to refuse alias
+// attaches yet -- revisit with a cmdline policy (refuse, or bind only when
+// the function is the bus's sole occupant).
 //
 // Lock order: g_alias_lock -> g_domain_registry_lock. g_alias_lock is never
 // held across an Iommu* call (those may wait for an IOTLB / context flush).

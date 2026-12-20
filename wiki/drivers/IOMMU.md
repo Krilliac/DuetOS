@@ -347,7 +347,9 @@ resolved over the device table by `pci::PciDmaAlias`).
   attaching the own id alone would leave the real alias id free for another
   function: `[iommu] domain REFUSED (untrusted bridge topology|PCI rescan in flight)`.
   A full device table (`kMaxDevices`) is `Untrusted` too: a claimant may
-  have been dropped.
+  have been dropped. The walk reads one table generation: if a rescan starts
+  or completes during it, the answer is `Busy`, never a table mixed from two
+  enumerations.
 - The legacy-identity walk first collects every type-1 function of the
   segment, then gives each unconverted function's alias identity too
   (`[iommu] legacy-identity alias=.. for bdf=..`) and reserves both ids. On
@@ -378,6 +380,20 @@ resolved over the device table by `pci::PciDmaAlias`).
   refused (`[iommu] domain REFUSED ...`). There are no iommu groups.
   Aliases come from the PCI topology only: no quirk table, and IVRS alias
   entries (IVHD 0x42/0x43) are not consulted on AMD.
+- **Strict-mode posture change for an aliased bus.** Any function on the
+  same conventional bus emits the same alias id, including one that never
+  attaches (no driver, or a hostile card). Once a driver attaches with an
+  alias, such a function reaches every buffer that driver maps under
+  `iommu=strict`, because those maps are mirrored into the alias domain.
+  Before aliasing, its DMA was simply blocked (and the bound driver's DMA
+  faulted). This is the same exposure as a Linux iommu group. There is no
+  cmdline switch to refuse alias attaches yet.
+- **A full device table denies every strict bind.** At `kMaxDevices` (128)
+  cached functions `PciDmaAlias` answers `Untrusted` for every function,
+  because a dropped function may be a second claimant of a bus. Under
+  `iommu=strict` no DMA driver then binds, at boot or after a rescan. This
+  fails closed; it is logged once as `device table full (kMaxDevices
+  functions): requester-id aliases unprovable, ...`.
 - **Root-bus bridges are checked against their own bus only.** A type-1
   function on a root bus can claim any higher bus number; the host-bridge
   bus ranges (ACPI `_CRS`) are not recorded, so a lie there is caught only

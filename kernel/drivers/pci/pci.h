@@ -38,7 +38,7 @@
  * and `PciDevice` returns an absent record for an index a rescan dropped.
  * GAP: drivers that hold a `PciDevice()` reference across a rescan still
  * see it rewritten in place (the table is static, never freed); new readers
- * use `PciDeviceSnapshot` — revisit when hot-plug removes a device under a
+ * use `PciDeviceSnapshot` -- revisit when hot-plug removes a device under a
  * bound driver.
  */
 

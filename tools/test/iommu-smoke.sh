@@ -86,7 +86,7 @@
 #   IOMMU_VIRTIO_PLATFORM — "1" (default) or "0": drop iommu_platform=on from
 #                     the virtio devices (negative control: the kernel must log
 #                     that ACCESS_PLATFORM was not offered).
-#   IOMMU_BRIDGE_ALIAS — "1" (with IOMMU_STRICT=1): put virtio-rng on the
+#   IOMMU_BRIDGE_ALIAS -- "1" (with IOMMU_STRICT=1): put virtio-rng on the
 #                     conventional bus of a pcie-pci-bridge, so its DMA reaches
 #                     the IOMMU with the bridge's alias requester id (secondary
 #                     bus, 00.0). Requires `[iommu] alias bdf=.. for bdf=..
