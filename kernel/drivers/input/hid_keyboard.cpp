@@ -144,6 +144,8 @@ u16 HidKeyboardTranslateUsage(u8 usage, bool shift)
         return u16(kKeyF11);
     case 0x45:
         return u16(kKeyF12);
+    case 0x4C: // Delete Forward (the grey Delete key)
+        return u16(kKeyDelete);
     case 0x4F:
         return u16(kKeyArrowRight);
     case 0x50:
@@ -152,6 +154,10 @@ u16 HidKeyboardTranslateUsage(u8 usage, bool shift)
         return u16(kKeyArrowDown);
     case 0x52:
         return u16(kKeyArrowUp);
+    case 0x63: // Keypad . and Delete
+        // Not a mapped key on its own (as on PS/2). The SakFilter makes it
+        // the Delete of a Ctrl+Alt+Del chord, or drops it.
+        return u16(kKeyKeypadDelete);
     default:
         return u16(kKeyNone);
     }
