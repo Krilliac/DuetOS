@@ -279,7 +279,7 @@ void MenuClose()
 
 bool MenuNeedsRemoteLine()
 {
-    return false;
+    return g_popup_line.NeedsRemoteLine();
 }
 
 bool MenuIsOpen()
