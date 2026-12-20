@@ -428,8 +428,7 @@ void TestAliasIdWithUnclaimedDomainRefused()
     ASSERT_TRUE(SetUp());
     u16 direct = 0u;
     ASSERT_TRUE(IommuCreateDeviceDomain(0u, 0x05u, 0x00u, 0u, &direct).has_value());
-    ASSERT_TRUE(IommuMapDeviceRange(direct, kBufOther, kBufOther, 0x1000u, kIommuPermRead | kIommuPermWrite)
-                    .has_value());
+    ASSERT_TRUE(IommuMapDeviceRange(direct, kBufOther, kBufOther, 0x1000u, kIommuPermReadWrite).has_value());
     EXPECT_EQ(SlotsInUse(), 1u);
 
     IommuSetDmaAliasForHostTest(0x0508u, 0x0500u); // 05:01.0 -> alias 05:00.0
