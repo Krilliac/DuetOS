@@ -38,9 +38,7 @@ struct Ps2ModifierState
     /// Record a make (`down` = true) or break edge of one physical key.
     constexpr void Set(Ps2ModKey key, bool down)
     {
-        // One flag per modifier, written by both the left and the right key.
-        const u8 pair = static_cast<u8>((key & 0x55u) != 0 ? (key | (key << 1)) : (key | (key >> 1)));
-        held = down ? static_cast<u8>(held | pair) : static_cast<u8>(held & static_cast<u8>(~pair));
+        held = down ? static_cast<u8>(held | key) : static_cast<u8>(held & static_cast<u8>(~key));
     }
 
     constexpr bool Shift() const { return (held & (kPs2ModLShift | kPs2ModRShift)) != 0; }

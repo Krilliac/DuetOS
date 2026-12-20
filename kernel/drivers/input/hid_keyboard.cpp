@@ -178,7 +178,7 @@ bool HidKeyboardReportIsRollover(const u8 report[8])
     for (u32 i = 2; i < 8; ++i)
     {
         if (report[i] == 0x01 /* ErrorRollOver */)
-            return false;
+            return true;
     }
     return false;
 }
