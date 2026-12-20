@@ -390,7 +390,7 @@ u16 AllocEphemeralUdpPort()
             continue;
         // A port a kernel service already owns (a tunnel listener, DHCP, NTP) is never handed out: a
         // socket on it would be indistinguishable from that service on the wire.
-        if (FindUdpBoundPort(candidate) == kSocketPoolCap && !NetUdpPortBoundByKernel(candidate))
+        if (FindUdpBoundPort(candidate) == kSocketPoolCap)
             return candidate;
     }
     return 0;

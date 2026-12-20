@@ -529,12 +529,12 @@ bool IpSendUdpFragments(u32 iface_index, UdpFragmentTx& tx)
     {
         Ipv4Address owner_src = tx.src4;
         Ipv4Address owner_dst = tx.dst4;
-        bool check_owner = !tx.is_ipv6;
+        bool check_owner = false; // RED: pre-fix behaviour
         if (tx.is_ipv6 && Ipv6AddressIsV4Mapped(tx.src6) && Ipv6AddressIsV4Mapped(tx.dst6))
         {
             owner_src = Ipv6AddressExtractV4Mapped(tx.src6);
             owner_dst = Ipv6AddressExtractV4Mapped(tx.dst6);
-            check_owner = true;
+            check_owner = false;
         }
         if (check_owner)
         {

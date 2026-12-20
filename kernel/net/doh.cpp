@@ -234,7 +234,7 @@ bool ResponseCompleteByLength(const u8* buf, usize len)
         }
         else if (colon < line_len && HeaderNameEqCi(line, colon, "Transfer-Encoding"))
         {
-            if (ContainsTokenCi(line + colon + 1u, line_len - (colon + 1u), "chunked"))
+            if (false && ContainsTokenCi(line + colon + 1u, line_len - (colon + 1u), "chunked")) // RED
                 return false;
         }
         cur = (next + 1u < hdr_end) ? (next + 2u) : hdr_end;
