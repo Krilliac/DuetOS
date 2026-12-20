@@ -89,6 +89,7 @@
 #include "net/stack.h"
 #include "sched/sched.h"
 #include "security/guard.h"
+#include "security/guard_syscall_checks.h"
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/translation/translate.h"
 #include "subsystems/win32/gdi_dib.h"
@@ -563,6 +564,91 @@ void SyscallInit()
     KLOG_INFO_V("syscall", "SyscallInit: int gate installed at vector", kSyscallVector);
 }
 
+// L08: Exploit Guard enforcement points on the native syscall path. Both read
+// the spawn-time snapshot on the Process (eg_*), so a rule edited after spawn
+// does not reach a live process.
+namespace
+{
+
+// Stack-pivot check at syscall entry: the user RSP must lie in the task's own
+// user stack. Allowed stacks are the main-thread reservation (Process::stack) and
+// the Win32 thread-stack arena. The main-thread window starts at the stack guard
+// region (guard_lo), not reserve_lo, so a stack-overflow handler running in the
+// guard pages is not mistaken for a pivot. Fiber tasks switch to heap stacks the
+// kernel does not track per task, so they are skipped; ELF/Linux processes never
+// set eg_stack_pivot_enforce. Returns true when the process must be terminated.
+// GAP: RSP is checked against the process's stack set (main reservation plus the
+// whole 128 MiB thread arena), not the calling task's own stack, so a pivot onto
+// another thread's stack, or onto arena memory the attacker can map, is not seen -
+// revisit with a per-task recorded range.
+// GAP: the fiber exemption is per task and sticky. Any thread that calls
+// ConvertThreadToFiber (SYS_FIBER_CONVERT) is skipped from then on, so an attacker
+// who can issue that call turns the pivot check off for that thread - revisit by
+// recording each fiber's own stack range instead of skipping.
+bool SyscallEntryStackPivotDenied(const Process* proc, u64 user_rsp)
+{
+    if (proc == nullptr || !proc->eg_stack_pivot_enforce || proc->stack.top == 0 || sched::CurrentTaskIsFiber())
+        return false;
+    const ::duetos::security::ExploitGuardHostId host{
+        proc->exploit_guard_host, proc->exploit_guard_host_sha256_valid ? proc->exploit_guard_host_sha256 : nullptr};
+    const ::duetos::security::ThreadStackBounds bounds = ::duetos::security::SyscallPivotBounds(
+        {proc->thread_stack_arena.base, proc->thread_stack_arena.limit, proc->stack.guard_lo, proc->stack.top},
+        user_rsp);
+    const ::duetos::security::ExploitGuardQueryResult res =
+        ::duetos::security::GuardCheckSyscallStackPivot(host, user_rsp, bounds, proc->eg_system_default);
+    if (res.allowed)
+        return false;
+    KLOG_WARN_V("security/guard", "stack pivot at syscall entry (user rsp)", user_rsp);
+    return ::duetos::security::GuardMode() == ::duetos::security::Mode::Enforce;
+}
+
+// SYS_THREAD_CREATE extension: kernel32!CreateThread enters the new thread through an
+// in-module trampoline (rdi) that reads the caller's real start routine from a
+// user-mode slot. It passes that real start in r10 and this magic in r8 so the CFG
+// check below sees the address the thread will actually run. Same value as
+// K32_THREAD_CREATE_REAL_START_MAGIC in userland/libs/kernel32/kernel32_sync.c (the constant
+// is security::kThreadCreateRealStartMagic, guard_syscall_checks.h).
+// CFG at a user-chosen entry point (thread start, fiber start, APC routine, thread
+// context RIP): an address inside the main image must be a GuardCFFunctionTable
+// target. Returns true when the request must be refused.
+// GAP: only entry addresses inside the main image are validated (not DLL addresses,
+// not every indirect call - that needs a user-mode check stub) - revisit with
+// per-module tables.
+// GAP: the real thread start comes from kernel32's user-mode slot. An attacker who
+// can write that slot, or who issues SYS_THREAD_CREATE directly without the r8 magic
+// and an rdi outside the main image, is not seen - revisit by having the kernel own
+// the start address and enter a kernel-known trampoline.
+bool ThreadStartCfgDenied(const Process* proc, u64 start_va)
+{
+    if (proc == nullptr || !proc->eg_cfg_enforce)
+        return false;
+    ::duetos::security::CfgTargetTable table{};
+    if (!table.Init(proc->eg_cfg_base, proc->eg_cfg_size, proc->eg_cfg_rvas, proc->eg_cfg_count))
+        return false;
+    return ::duetos::security::UserEntryCfgDenied(
+        proc->eg_cfg_enforce, table, start_va,
+        [proc, &table](u64 va)
+        {
+            const ::duetos::security::ExploitGuardQueryResult res = ::duetos::security::GuardValidateIndirectCallTarget(
+                proc->exploit_guard_host,
+                proc->exploit_guard_host_sha256_valid ? proc->exploit_guard_host_sha256 : nullptr, &table, va);
+            if (res.allowed)
+                return false;
+            KLOG_WARN_V("security/guard", "CFG: user entry address outside GuardCF table", va);
+            return ::duetos::security::GuardMode() == ::duetos::security::Mode::Enforce;
+        });
+}
+
+// SYS_THREAD_CREATE: validate the address the thread will really run (r10 when kernel32 sent
+// its trampoline in rdi), and rdi itself.
+bool ThreadCreateCfgDenied(const Process* proc, const arch::TrapFrame* frame)
+{
+    return ::duetos::security::ThreadCreateCfgDenied(frame->rdi, frame->r10, frame->r8,
+                                                     [proc](u64 va) { return ThreadStartCfgDenied(proc, va); });
+}
+
+} // namespace
+
 void SyscallDispatch(arch::TrapFrame* frame)
 {
     // Defensive: the int-0x80 trap stub can never legitimately
@@ -619,6 +705,17 @@ void SyscallDispatch(arch::TrapFrame* frame)
     // away from `proc` so the per-case `Process* proc = ...`
     // declarations in the switch below don't trip -Wshadow.
     const Process* dispatch_proc = CurrentProcess();
+    // L08: stack-pivot check at syscall entry (spawn-time snapshot; Enforce terminates).
+    if (dispatch_proc != nullptr && dispatch_proc->eg_stack_pivot_enforce &&
+        SyscallEntryStackPivotDenied(dispatch_proc, frame->rsp))
+    {
+        // Whole-process semantics, like NtTerminateProcess(NtCurrentProcess()): a pivot in one
+        // thread means the process is corrupted, so every sibling task dies with the caller.
+        frame->rax = static_cast<u64>(-1);
+        sched::SchedRequestCurrentExit(sched::KillReason::ProtocolViolation, 0xC0000409u);
+        (void)sched::SchedKillByProcess(CurrentProcess(), 0xC0000409u);
+        return;
+    }
     const u64 dispatch_pid = (dispatch_proc != nullptr) ? dispatch_proc->pid : 0;
     KLOG_TRACE_V("syscall", "SyscallDispatch: enter (number)", num);
     CleanroomTraceRecord("syscall", "native-dispatch", num, dispatch_pid, frame->rip);
@@ -1053,6 +1150,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         ::duetos::subsystems::win32::DoWin32CreatePipe(frame);
         return;
     case SYS_QUEUE_USER_APC:
+        if (ThreadStartCfgDenied(CurrentProcess(), frame->rsi))
+        {
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
         ::duetos::subsystems::win32::DoQueueUserApc(frame);
         return;
     case SYS_DRAIN_USER_APC:
@@ -3634,6 +3736,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         subsystems::win32::DoFileCreate(frame);
         return;
     case SYS_THREAD_CREATE:
+        if (ThreadCreateCfgDenied(CurrentProcess(), frame))
+        {
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
         subsystems::win32::DoThreadCreate(frame, frame->rdx);
         return;
 
@@ -4147,6 +4254,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 !mm::IsUserAddressRangeForMode(ctx.Rsp, 1, target_is_compat))
             {
                 frame->rax = kStatusInvalidParameter;
+                return;
+            }
+            if (ThreadStartCfgDenied(caller, ctx.Rip))
+            {
+                frame->rax = kStatusAccessDenied;
                 return;
             }
         }
@@ -5493,6 +5605,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 // rule, keyed on the identity recorded at spawn (not the
                 // display label in proc->name).
                 exe_src.host_image = proc->exploit_guard_host;
+                exe_src.host_sha256 = proc->exploit_guard_host_sha256_valid ? proc->exploit_guard_host_sha256 : nullptr;
 
                 ::duetos::loader::SxsSource src = exe_src;
                 bool subdir_in_src = false;
@@ -5727,7 +5840,10 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // A-S13: the /lib copy is bound by the host's Exploit Guard rule too,
         // as the same /LIB bytes are at spawn time; keyed on the identity
         // recorded at spawn (not the display label in proc->name).
-        if (!::duetos::security::GuardAdmitDllImage(proc->exploit_guard_host, kpath, bytes, len))
+        if (!::duetos::security::GuardAdmitDllImage({proc->exploit_guard_host, proc->exploit_guard_host_sha256_valid
+                                                                                   ? proc->exploit_guard_host_sha256
+                                                                                   : nullptr},
+                                                    kpath, bytes, len))
         {
             arch::SerialWrite("[dll-load] exploit guard refused path=\"");
             arch::SerialWrite(kpath);
@@ -6212,6 +6328,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         subsystems::win32::DoFiberConvert(frame);
         return;
     case SYS_FIBER_CREATE:
+        if (ThreadStartCfgDenied(CurrentProcess(), frame->rdi))
+        {
+            frame->rax = 0;
+            return;
+        }
         subsystems::win32::DoFiberCreate(frame);
         return;
     case SYS_FIBER_SWITCH:

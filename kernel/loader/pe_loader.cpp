@@ -44,6 +44,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "crypto/sha256.h"
 #include "debug/probes.h"
 #include "exec_meta_rust.h"
 #include "mm/address_space.h"
@@ -4204,6 +4205,140 @@ bool PeResolveImportsForLoadedImage(const u8* file, u64 file_len, duetos::mm::Ad
 namespace
 {
 
+// A-S13: SHA-256 of the whole host image file, for digest-keyed Exploit Guard
+// rules and for the Gate allowlist. `file` holds the whole image unless
+// `stream_src` is set, in which case only a header prefix is in memory and the
+// file is read through the source in 64 KiB chunks. False (digest unknown) on a
+// short read, OOM or a >4 GiB in-memory image.
+// GAP: a streamed image is hashed by a separate read before the section copy
+// re-reads the file, so a concurrent writer on the volume can make the hashed
+// bytes differ from the mapped ones - revisit by folding the hash into the
+// streamed copy and re-admitting before PeLoad returns ok.
+bool HashWholeImage(const u8* file, u64 file_len, const PeByteSource* stream_src, u8 out[32])
+{
+    if (stream_src == nullptr)
+    {
+        if (file == nullptr || file_len > 0xFFFFFFFFull)
+            return false;
+        ::duetos::crypto::Sha256Hash(file, static_cast<u32>(file_len), out);
+        return true;
+    }
+    if (stream_src->read_at == nullptr)
+        return false;
+    constexpr u64 kChunk = 64ULL * 1024;
+    auto* chunk = static_cast<u8*>(duetos::mm::KMalloc(kChunk));
+    if (chunk == nullptr)
+        return false;
+    ::duetos::crypto::Sha256Ctx ctx{};
+    ::duetos::crypto::Sha256Init(ctx);
+    bool ok = true;
+    for (u64 off = 0; off < stream_src->file_len; off += kChunk)
+    {
+        const u64 n = (stream_src->file_len - off) < kChunk ? (stream_src->file_len - off) : kChunk;
+        if (!stream_src->read_at(stream_src->ctx, off, chunk, n))
+        {
+            ok = false;
+            break;
+        }
+        ::duetos::crypto::Sha256Update(ctx, chunk, static_cast<u32>(n));
+    }
+    if (ok)
+        ::duetos::crypto::Sha256Final(ctx, out);
+    duetos::mm::KFree(chunk);
+    return ok;
+}
+
+// L08: locate the host image's GuardCFFunctionTable through the file bytes (an
+// in-memory image) or the stream source (a streamed one, only a header prefix
+// in memory).
+::duetos::security::PeCfgTableInfo LocateCfgTable(const u8* file, u64 file_len, const PeByteSource* stream_src)
+{
+    if (stream_src == nullptr)
+        return ::duetos::security::ExtractPeCfgTableInfo(file, file_len);
+    if (stream_src->read_at == nullptr)
+        return {};
+    return ::duetos::security::ExtractPeCfgTableInfoWith(
+        [stream_src](u64 off, void* dst, u64 len) { return stream_src->read_at(stream_src->ctx, off, dst, len); },
+        stream_src->file_len);
+}
+
+// L08: copy the GuardCF table's RVAs (one per `stride` bytes) into a fresh
+// kernel array and check they are strictly ascending and inside the image. The
+// caller owns (KFree) the array on success. nullptr when the table cannot be
+// read, is malformed or allocation fails.
+u32* ReadCfgRvas(const u8* file, u64 file_len, const PeByteSource* stream_src,
+                 const ::duetos::security::PeCfgTableInfo& info, u64 image_size)
+{
+    if (!info.present || info.count == 0 || info.count > ::duetos::security::kExploitGuardMaxCfgTargets ||
+        info.stride < 4 || image_size == 0 || image_size > 0xFFFFFFFFull)
+        return nullptr;
+    auto* rvas = static_cast<u32*>(duetos::mm::KMalloc(static_cast<u64>(info.count) * sizeof(u32)));
+    if (rvas == nullptr)
+        return nullptr;
+    constexpr u64 kChunk = 64ULL * 1024;
+    u8* chunk = nullptr;
+    const u64 per_chunk = kChunk / info.stride;
+    if (stream_src != nullptr)
+    {
+        chunk = static_cast<u8*>(duetos::mm::KMalloc(kChunk));
+        if (chunk == nullptr || stream_src->read_at == nullptr)
+        {
+            if (chunk != nullptr)
+                duetos::mm::KFree(chunk);
+            duetos::mm::KFree(rvas);
+            return nullptr;
+        }
+    }
+    bool ok = true;
+    u32 prev = 0;
+    for (u64 done = 0; ok && done < info.count;)
+    {
+        const u64 n = (info.count - done) < per_chunk ? (info.count - done) : per_chunk;
+        const u64 off = info.table_file_off + done * info.stride;
+        const u8* src = nullptr;
+        if (stream_src == nullptr)
+        {
+            if (file == nullptr || off > file_len || n * info.stride > file_len - off)
+            {
+                ok = false;
+                break;
+            }
+            src = file + off;
+        }
+        else
+        {
+            if (!stream_src->read_at(stream_src->ctx, off, chunk, n * info.stride))
+            {
+                ok = false;
+                break;
+            }
+            src = chunk;
+        }
+        for (u64 i = 0; i < n; ++i)
+        {
+            const u8* e = src + i * info.stride;
+            const u32 rva = static_cast<u32>(e[0]) | (static_cast<u32>(e[1]) << 8) | (static_cast<u32>(e[2]) << 16) |
+                            (static_cast<u32>(e[3]) << 24);
+            if (rva >= image_size || (done + i != 0 && rva <= prev))
+            {
+                ok = false;
+                break;
+            }
+            rvas[done + i] = rva;
+            prev = rva;
+        }
+        done += n;
+    }
+    if (chunk != nullptr)
+        duetos::mm::KFree(chunk);
+    if (!ok)
+    {
+        duetos::mm::KFree(rvas);
+        return nullptr;
+    }
+    return rvas;
+}
+
 // A-S13: per-image Exploit Guard rules (`guard-exploit=`) for the process
 // being built. `host_name` is the spawn's Exploit Guard host name
 // (`ExploitGuardHostName`: the image's origin path when the spawner had one,
@@ -4213,9 +4348,10 @@ namespace
 // kernel-embedded set, /LIB and side-by-side imports) is checked against the
 // same host rule, which adds the unsigned-DLL block. A refusal fails the
 // whole load; the spawner tears the address space down.
-bool ExploitGuardAdmitsLoadSet(const char* host_name, const u8* file, u64 file_len, const DllImage* dlls, u64 dll_count)
+bool ExploitGuardAdmitsLoadSet(const duetos::security::ExploitGuardHostId& host, const u8* file, u64 file_len,
+                               const DllImage* dlls, u64 dll_count)
 {
-    if (!duetos::security::GuardAdmitHostImage(host_name, file, file_len))
+    if (!duetos::security::GuardAdmitHostImage(host, file, file_len))
     {
         arch::SerialWrite("[pe-loader] exploit guard refused image\n");
         return false;
@@ -4241,7 +4377,7 @@ bool ExploitGuardAdmitsLoadSet(const char* host_name, const u8* file, u64 file_l
                 }
             }
         }
-        if (!duetos::security::GuardAdmitDllImage(host_name, label, dll.file, dll.file_len))
+        if (!duetos::security::GuardAdmitDllImage(host, label, dll.file, dll.file_len))
         {
             arch::SerialWrite("[pe-loader] exploit guard refused DLL\n");
             return false;
@@ -4281,8 +4417,32 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
     // multi-match, and packed/no-import PEs. Enforce (the boot default)
     // prompts an admin on Warn/Deny and default-denies otherwise; the
     // operator-only guard=advisory boot logs and allows.
+    //
+    // The digest of the WHOLE image is computed once, here: Gate keys its allowlist,
+    // hash deny list and "always" exceptions on it, and the Exploit Guard digest rules
+    // use it. A streamed image has only a header prefix in memory, so an unreadable
+    // file refuses the load rather than let a prefix digest stand in for the image.
+    u8 host_sha[::duetos::security::kExploitGuardSha256Bytes] = {};
+    const bool have_hash = HashWholeImage(file, file_len, stream_src, host_sha);
+    if (have_hash)
+    {
+        for (u32 i = 0; i < ::duetos::security::kExploitGuardSha256Bytes; ++i)
+            r.guard_host_sha256[i] = host_sha[i];
+        r.guard_host_sha256_valid = true;
+    }
+    else if (streaming)
+    {
+        arch::SerialWrite("[pe-loader] streamed image digest unavailable: refusing load\n");
+        return r;
+    }
+    else
+    {
+        KLOG_WARN_S("pe-loader", "host image digest unavailable (exploit guard fails closed on digest rules)", "name",
+                    program_name != nullptr ? program_name : "(anon)");
+    }
     duetos::security::ImageDescriptor gd{duetos::security::ImageKind::WindowsPE,
-                                         program_name != nullptr ? program_name : "(pe)", file, file_len};
+                                         program_name != nullptr ? program_name : "(pe)", file, file_len,
+                                         have_hash ? host_sha : nullptr};
     if (!duetos::security::Gate(gd))
     {
         arch::SerialWrite("[pe-loader] security guard blocked PE load\n");
@@ -4290,11 +4450,32 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
     }
     // The Exploit Guard rule is keyed on the image itself: the spawn's host
     // name (its origin path when the spawner read it from disk), else the
-    // spawner's label. SpawnPeCommon records the same name's identity on the
-    // Process for runtime LoadLibrary. A null name fails closed while any
-    // rule is installed.
+    // spawner's label, and by the SHA-256 of the whole file (outranks a name,
+    // survives rename or copy). SpawnPeCommon records both on the Process for
+    // runtime LoadLibrary. A null name fails closed while any rule is installed,
+    // and so does a missing digest while any digest rule is.
     const char* eg_host = ::duetos::security::ExploitGuardHostName(guard_host_name, program_name);
-    if (!ExploitGuardAdmitsLoadSet(eg_host, file, file_len, preloaded_dlls, preloaded_dll_count))
+    r.eg_system_image = ::duetos::security::GuardIsSystemHostImage(
+        file, file_len, ::duetos::security::ExploitGuardHostIdentity(eg_host), have_hash ? host_sha : nullptr);
+    // CFG: when this host's rule enforces it, find the image's GuardCFFunctionTable now. An image
+    // with none is MissingMetadata (fail closed, via the admit check); one with a table
+    // publishes it to the Process after the load succeeds (thread-start validation).
+    ::duetos::security::PeCfgTableInfo cfg_info{};
+    bool cfg_enforce = false;
+    ::duetos::security::CfgMetadata cfg_state = ::duetos::security::CfgMetadata::Unknown;
+    {
+        const ::duetos::security::ExploitGuardPolicy eg_policy = ::duetos::security::GuardGetExploitPolicy(
+            ::duetos::security::ExploitGuardHostIdentity(eg_host), have_hash ? host_sha : nullptr);
+        cfg_enforce = eg_policy.cfg_bitmap_enforce;
+    }
+    if (cfg_enforce)
+    {
+        cfg_info = LocateCfgTable(file, file_len, stream_src);
+        cfg_state =
+            cfg_info.present ? ::duetos::security::CfgMetadata::Present : ::duetos::security::CfgMetadata::Absent;
+    }
+    if (!ExploitGuardAdmitsLoadSet({eg_host, have_hash ? host_sha : nullptr, cfg_state}, file, file_len, preloaded_dlls,
+                                   preloaded_dll_count))
     {
         return r;
     }
@@ -5091,6 +5272,21 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
             for (u32 m = 0; m < tls.module_count && m < kTlsMaxModules; ++m)
                 r.tls_modules[m] = tls.modules[m];
         }
+    }
+
+    // CFG: carry the host image's GuardCF target table to the spawner (it moves ownership
+    // onto the Process). A malformed or unreadable table under a CFG-enforcing rule fails
+    // the load; the unwind guard rolls the mapping back.
+    if (cfg_enforce && cfg_info.present)
+    {
+        u32* const cfg_rvas = ReadCfgRvas(file, file_len, stream_src, cfg_info, h.image_size);
+        if (cfg_rvas == nullptr)
+        {
+            SerialWrite("[pe-loader] GuardCF function table unreadable or malformed: refusing load\n");
+            return r;
+        }
+        r.cfg_rvas = cfg_rvas;
+        r.cfg_count = cfg_info.count;
     }
 
     SerialWrite("[pe-load] OK\n");

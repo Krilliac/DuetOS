@@ -12,6 +12,7 @@
 #include "core/panic.h"
 
 #if !defined(DUETOS_HOST_TEST)
+#include "drivers/input/hid_console.h"
 #include "i18n/live_ui_hooks.h"
 #endif
 
@@ -231,6 +232,14 @@ void HidKeyboardDiffAndInject(const u8 prev[8], const u8 curr[8])
     const u32 n = HidKeyboardDiffEvents(prev, curr, evs, kHidKbMaxEventsPerDiff);
     for (u32 i = 0; i < n; ++i)
     {
+#if !defined(DUETOS_HOST_TEST)
+        // A kernel-modal prompt (Security Guard consent) captures newly pressed ASCII keys so a
+        // USB / Bluetooth keyboard can answer it; a captured key never reaches the shell.
+        // Releases, modifier-only edges and non-ASCII keys are never offered.
+        if (!evs[i].is_release && evs[i].code != kKeyNone && evs[i].code < 0x80u &&
+            HidConsoleOfferChar(static_cast<char>(evs[i].code)))
+            continue;
+#endif
         KeyboardInjectEvent(evs[i]);
 #if !defined(DUETOS_HOST_TEST)
         duetos::i18n::UiNotifyHidKeyInjected(0u, evs[i].code, evs[i].modifiers, evs[i].is_release);

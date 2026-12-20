@@ -362,6 +362,20 @@ struct PeLoadResult
     // spawn failure destroys/releases it without ever publishing a raw VA
     // window as ownership.
     duetos::mm::AddressSpaceReservationToken stack_reservation;
+    // A-S13: SHA-256 of the whole host image file, valid when PeLoad hashed it
+    // (always for a streamed image; an in-memory one unless > 4 GiB). The spawner
+    // copies it onto the Process for runtime LoadLibrary.
+    u8 guard_host_sha256[32] = {};
+    bool guard_host_sha256_valid = false;
+    // L08 (owner decision 10): the host's bytes are kernel-embedded (a system image) and no
+    // explicit Exploit Guard rule names it, so the system-image default (stack-pivot check) applies.
+    bool eg_system_image = false;
+    // L08: the host image's GuardCFFunctionTable RVAs (strictly ascending, KMalloc'd), set
+    // only when the host's Exploit Guard rule enforces CFG and the image has one. The
+    // spawner moves ownership onto the Process (eg_cfg_rvas); whoever drops the result
+    // without doing so must KFree it.
+    u32* cfg_rvas = nullptr;
+    u32 cfg_count = 0;
     u64 image_base;
     u64 image_size;
     u64 teb_va; // VA of the per-task TEB page (0 if PE has no

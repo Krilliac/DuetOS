@@ -685,14 +685,15 @@ namespace
 {
 
 // A-S13: a runtime LoadLibrary (a source carrying `host_image`) is bound by
-// the host process's Exploit Guard rule: unsigned-DLL block, strict W^X,
+// the host process's Exploit Guard rule (by digest, else by name): unsigned-DLL block, strict W^X,
 // static flags. Spawn-time sources leave host_image null because PeLoad
 // checks the whole pre-mapped DLL set against the host rule instead.
 bool SxsExploitGuardAdmits(const SxsSource& src, const char* path, const u8* bytes, u64 len)
 {
     if (src.host_image == nullptr)
         return true;
-    return security::GuardAdmitDllImage(src.host_image, path, bytes, len);
+    return security::GuardAdmitDllImage(security::ExploitGuardHostId{src.host_image, src.host_sha256}, path, bytes,
+                                        len);
 }
 
 } // namespace

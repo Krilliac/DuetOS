@@ -599,6 +599,18 @@ set_tests_properties(duetos-boot-smoke-pe-compat-gate-contract PROPERTIES
     TIMEOUT 60
 )
 
+# Exploit Guard boot self-test gate (lane L08): the private-table legs (hash-keyed rule
+# survives rename, CfgTargetTable) must print their PASS line and no
+# `[guard-mitigation-selftest] FAIL`. Exit 2 (no qemu / ISO) reports SKIP.
+add_test(NAME duetos-guard-exploit-selftest-smoke
+    COMMAND "${CMAKE_SOURCE_DIR}/tools/test/guard-exploit-selftest-smoke.sh" "${CMAKE_BINARY_DIR}"
+)
+set_tests_properties(duetos-guard-exploit-selftest-smoke PROPERTIES
+    LABELS "smoke;boot;security"
+    TIMEOUT 300
+    SKIP_RETURN_CODE 2
+)
+
 # Experimental direct-UEFI loader smoke — runs BOOTX64.EFI under
 # qemu+OVMF and verifies the Phase A..B.3 markers and the kernel's
 # entry_uefi handoff marker reach COM1. Sister of duetos-boot-smoke (which

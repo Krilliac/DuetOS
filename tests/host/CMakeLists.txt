@@ -8728,3 +8728,36 @@ endif()
 add_host_test(osk_input_line)
 target_compile_definitions(test_osk_input_line PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_osk_input_line PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/osk.cpp")
+
+# L08-exploit-guard (item 2): HID keyboard capture queue for the Security Guard
+# consent prompt (drivers/input/hid_console.h) feeding GuardPromptKeys.
+add_host_test(hid_console_ring)
+
+# L08-exploit-guard (item 2): the guard consent prompt reads the HID capture queue.
+add_test(
+    NAME guard_prompt_hid_wiring_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-guard-prompt-hid-wiring.py"
+)
+
+# L08-exploit-guard (item 3): CfgTargetTable, GuardCF table extraction, CFG missing-metadata
+# verdict and the syscall-entry stack-pivot precheck (security/guard_mitigations.h).
+add_host_test(guard_cfg_table)
+
+# L08-exploit-guard (item 3): CFG table publication, thread-start validation and the
+# syscall-entry stack-pivot check have production callers.
+add_test(
+    NAME exploit_guard_cfg_pivot_wiring_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-exploit-guard-cfg-pivot-wiring.py"
+)
+
+# L08-exploit-guard fix cycle 1: Image Guard's hash deny list and allowlist key on the
+# whole-file digest (security/guard_image_digest.h): a streamed image's header prefix never
+# stands in for the image; deny-list hit through the full digest.
+add_host_test(guard_image_digest)
+
+# L08-exploit-guard fix cycle 1: the syscall-path CFG / stack-pivot decisions
+# (security/guard_syscall_checks.h): CreateThread real-start validation, user-entry CFG gate,
+# pivot bounds (guard region, arena), system-image default policy.
+add_host_test(guard_syscall_checks)

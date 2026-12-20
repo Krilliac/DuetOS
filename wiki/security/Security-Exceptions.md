@@ -66,13 +66,17 @@ The per-image Exploit Guard table (`ExploitGuardTable`, keyed by the
 when a PE is loaded (deep-pass A-S13, 2026-12-13). Before this it was
 consulted only by self-tests, so a rule changed nothing.
 
-- **Source.** `guard-exploit=<image>:<profile>` on the kernel command
-  line, one rule per token. Profiles:
+- **Source.** `guard-exploit=<image>:<profile>` (a name rule) or
+  `guard-exploit=sha256=<64 hex>:<profile>` (a digest rule; get the digest
+  with `sha256sum GAME.EXE`) on the kernel command line, one rule per
+  token. Profiles:
   - `permissive`: nothing enforced.
   - `signed-dlls`: the unsigned-DLL block alone. Only kernel-embedded
     DLLs may join the process; the host image itself is not judged.
   - `hardened`: strict W^X plus the Baseline static flags (NX, ASLR,
-    no W+X section).
+    no W+X section), CFG enforcement (the image must carry a
+    GuardCFFunctionTable, see below) and the syscall-entry stack-pivot
+    check.
   - `strict`: everything, including the static `block_unsigned` flag.
     With no Authenticode verifier that refuses **every disk image**
     (a disk .exe as well as every disk DLL). A kernel-embedded image
@@ -100,12 +104,21 @@ consulted only by self-tests, so a rule changed nothing.
   the default rule enforces anything), a host whose leaf cannot be
   normalized (empty, whitespace inside, 64 bytes or longer) is refused
   under Enforce with violation bit `kEgViolationUnidentifiedHost`.
-- **Rename defeats a rule.** Rules are keyed by name only. Copying or
-  renaming the .exe escapes its rule. The table also accepts SHA-256
-  keys, but no load path hashes the host image (a streamed PE has only
-  its header prefix in memory, and a runtime `LoadLibrary` knows the
-  host only by the name recorded at spawn), so a digest rule never
-  matches a load. `// GAP:` at `GuardAdmitHostImage`.
+- **Rename defeats a NAME rule, not a digest rule.** A digest rule
+  outranks a name rule and matches the same bytes under any name; a name
+  rule is escaped by copying or renaming the .exe by design
+  (`// GAP:` at `GuardAdmitHostImage`). `PeLoad` hashes the whole host
+  image file (SHA-256) for every load, streamed images included: the same
+  digest keys the Gate allowlist, the hash deny list and "always"
+  exceptions, so a header prefix never stands in for the image.
+  `Process::exploit_guard_host_sha256` carries it to runtime
+  `LoadLibrary`. With any digest rule installed, a load whose host digest
+  is unknown is refused (`kEgViolationHostHashUnavailable`); a digest
+  rule that exists only after a process spawned therefore cannot be
+  matched for that process and fails its later loads closed. A streamed
+  image is hashed by a read separate from the section copy, so a
+  concurrent writer on the volume could present different bytes to the
+  two (`// GAP:` in `HashWholeImage`).
 - **Spawn.** `PeLoad` / `PeLoadStream` call
   `ExploitGuardAdmitsLoadSet` right after `Gate`. The main image is
   checked against its own rule (strict W^X: no writable+executable
@@ -162,6 +175,18 @@ range, and Win32 fibers legitimately move RSP onto heap stacks. A check
 therefore needs a per-task record of the current stack that fiber
 switches update.
 
+### CFG and stack-pivot enforcement (L08, 2026-12-20)
+
+`hardened` and `strict` rules enforce two more checks, opt-in per image (the default rule is `permissive`). One default applies to system images: a host that lives in the kernel's read-only image and that no rule names gets the stack-pivot check (a rule for it, even `permissive`, overrides this). CFG is not defaulted: missing GuardCF metadata fails closed.
+
+| Check | Where | What it does |
+|---|---|---|
+| CFG metadata | PE load | A host whose rule enforces CFG must carry a `GuardCFFunctionTable` (load-config directory, GuardFlags). With none the load is refused (`CfgInvalidTarget | MissingMetadata`). A malformed or unsorted table fails the load. |
+| CFG entry address | `SYS_THREAD_CREATE`, `SYS_FIBER_CREATE`, `SYS_QUEUE_USER_APC`, `SYS_THREAD_SET_CONTEXT` | An entry address inside the main image must be a table target; otherwise the call fails under Enforce, a warning under Advisory. For `CreateThread` the checked address is the caller's real start routine (kernel32 sends it in r10 with a magic in r8; the thread itself enters through a kernel32 trampoline). |
+| Stack pivot | every native syscall | The user RSP must lie in the main-thread stack reservation (guard region included) or the Win32 thread-stack arena; otherwise the whole process is terminated (exit 0xC0000409) under Enforce. The shadow-stack / CET leg is skipped here (no CET source), so `strict` does not deny every syscall. |
+
+The policy is snapshotted at spawn (`Process::eg_cfg_enforce`, `eg_stack_pivot_enforce`): a rule edited after spawn does not apply to live processes. The target table is the sorted RVA array `PeLoad` extracts (`CfgTargetTable`, binary search; up to 1 Mi targets). Known limits (`// GAP:` markers in `syscall.cpp`): only entry addresses in the main image are validated (not DLL addresses, not every indirect call); the CreateThread start comes from a kernel32 user-mode slot, so an attacker who can write that slot or call the syscall directly with an rdi outside the image is not seen; the pivot check compares RSP with the process's stack set (the whole thread arena), not the calling task's own stack, and skips fiber tasks for good once a thread has called ConvertThreadToFiber. ELF/Linux processes are not covered.
+
 ## Image guard exceptions
 
 ### Identity
@@ -181,7 +206,7 @@ cost this accepts (an updated binary must be re-approved).
 | `guard except add <sha256>` | `kCapDebug` | any time |
 | `guard-allow=<sha256>[,...]` boot token | whoever sets the cmdline | boot, unattended |
 
-The prompt reads raw PS/2 and COM1, so who may answer it is checked first
+The prompt reads raw COM1, the PS/2 ring and a kernel-owned USB / Bluetooth HID capture queue, so who may answer it is checked first
 (`GuardPromptAuthorized` in `kernel/security/guard_boot_policy.h`). With
 no session, a non-admin session, or the login gate or lock screen up,
 the guard logs `prompt suppressed ... no admin session at the console -
@@ -193,9 +218,13 @@ cannot approve for a local admin. A drsh (network) admin session gets no
 prompt and a default-deny, since neither console belongs to it. A gate login counts as a COM1 session only if
 every key typed into the gate since it came up came from COM1; mixed
 input is a local session. The owning console is checked again at the
-moment of decision. Known limit: the prompt reads the raw PS/2 ring, so a
-USB (HID) keyboard cannot answer and the prompt times out to deny on
-USB-only machines (`// GAP:` in `guard.cpp`). Input buffered before the prompt is flushed.
+moment of decision. A USB or Bluetooth HID keyboard answers like the PS/2 one:
+while the prompt is up the HID report handler offers each newly pressed ASCII
+key to `HidConsoleOfferChar` first, and a captured key never reaches the
+shell (`kernel/drivers/input/hid_console.h`). Only one prompt runs at a time; a
+second concurrent gate default-denies, so a key typed for the modal on screen
+cannot answer another image. Input buffered before the prompt (PS/2, COM1 and
+HID) is flushed.
 Allow needs a sequence ordinary typing cannot produce: at least 1 s with
 no key at all (from the prompt appearing, and from every key since),
 then a lone `y` or `a`, then Enter with no key in between. Any other key

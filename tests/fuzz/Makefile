@@ -173,7 +173,7 @@ $(BIN)/libduetos_exec_meta_fuzz.a: host_shim/exec_meta_fuzz_shim.rs \
 # fuzz_pe.cpp #includes pe_loader.cpp (phase B drives its anonymous-namespace
 # relocation/TLS walkers), so pe_loader.cpp is a dependency, filtered out of the link.
 $(BIN)/fuzz_pe: fuzz_pe.cpp $(LOADER)/pe_loader.cpp $(LOADER)/pe_exports.cpp \
-		host_shim/pe_stubs.cpp host_shim/pe_fake_as.h $(BIN)/libduetos_exec_meta_fuzz.a | $(BIN)
+		host_shim/pe_stubs.cpp host_shim/pe_fake_as.h $(CRYPTO)/sha256.cpp $(BIN)/libduetos_exec_meta_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -I $(EXEC_META)/include \
 		$(filter-out %pe_loader.cpp %.h,$^) -o $@
 

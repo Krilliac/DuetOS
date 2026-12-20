@@ -866,6 +866,28 @@ struct Process
     // installed, exactly as the spawn-time check did. Size matches
     // `security::kMaxImagePolicyNameLen` (static_assert in spawn.cpp).
     char exploit_guard_host[64];
+    // A-S13: SHA-256 of the main image file (PeLoadResult::guard_host_sha256), read
+    // by runtime LoadLibrary's Exploit Guard check. Invalid when the spawner did
+    // not hash it (ELF / kernel-created processes, a failed hash); a digest-keyed
+    // rule then fails closed for this process. Default-initialised so no Process
+    // can carry a garbage "valid" flag past that fail-closed branch.
+    u8 exploit_guard_host_sha256[32] = {};
+    bool exploit_guard_host_sha256_valid = false;
+    // L08: spawn-time snapshot of the host's Exploit Guard rule, taken once by the spawner
+    // (SpawnPeCommon). Rule edits after spawn do not apply to a live process. `eg_cfg_rvas` is
+    // the main image's GuardCFFunctionTable (KMalloc'd, strictly ascending RVAs; freed at
+    // process teardown) with the mapped `eg_cfg_base` / `eg_cfg_size`; SYS_THREAD_CREATE
+    // validates a start address inside the main image against it while `eg_cfg_enforce`.
+    // `eg_stack_pivot_enforce` arms the syscall-entry stack-pivot check.
+    u32* eg_cfg_rvas = nullptr;
+    u32 eg_cfg_count = 0;
+    u64 eg_cfg_base = 0;
+    u64 eg_cfg_size = 0;
+    bool eg_cfg_enforce = false;
+    bool eg_stack_pivot_enforce = false;
+    // Owner decision 10: a kernel-embedded host with no explicit rule gets the system-image
+    // stack-pivot default (eg_stack_pivot_enforce is then also true).
+    bool eg_system_default = false;
 
     // Win32 file-handle table — backs CreateFileW / ReadFile /
     // CloseHandle / SetFilePointerEx. Each slot is

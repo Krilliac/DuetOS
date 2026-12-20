@@ -36,6 +36,7 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
+#include "drivers/input/hid_console.h"
 #include "drivers/input/ps2kbd.h"
 #include "security/auth.h"
 #include "security/guard.h"
@@ -66,12 +67,14 @@ struct Keystroke
     u64 at;      // released into its queue when TimerTicks reaches this tick
     bool serial; // COM1 (true) or PS/2 (false)
     char c;
+    bool hid = false; // a USB HID keyboard press offered to the capture queue (serial/PS2 ignored)
 };
 
 std::vector<Keystroke> g_script;
 std::size_t g_next = 0;
 std::deque<u8> g_com1;
 std::deque<char> g_ps2;
+duetos::drivers::input::HidCaptureState g_hid{};
 bool g_com1_present = true;
 u64 g_now = 0;
 u32 g_data_reads = 0;         // reads of the COM1 receive register (0x3F8)
@@ -89,7 +92,9 @@ void Release()
     while (g_next < g_script.size() && g_script[g_next].at <= g_now)
     {
         const Keystroke& k = g_script[g_next++];
-        if (k.serial)
+        if (k.hid)
+            (void)g_hid.Offer(k.c); // dropped unless a prompt armed the capture
+        else if (k.serial)
             g_com1.push_back(static_cast<u8>(k.c));
         else
             g_ps2.push_back(k.c);
@@ -107,6 +112,7 @@ void Reset(AuthChannel channel)
     g_next = 0;
     g_com1.clear();
     g_ps2.clear();
+    g_hid = duetos::drivers::input::HidCaptureState{};
     g_com1_present = true;
     g_now = 0;
     g_data_reads = 0;
@@ -126,6 +132,15 @@ void Type(bool serial, const std::string& text, u64 start, u64 spacing = 2)
     for (std::size_t i = 0; i < text.size(); ++i)
         g_script.push_back(Keystroke{start + i * spacing, serial, text[i]});
     // Release() walks the script in tick order; equal ticks keep typing order.
+    std::stable_sort(g_script.begin(), g_script.end(),
+                     [](const Keystroke& a, const Keystroke& b) { return a.at < b.at; });
+}
+
+// Schedule `text` as USB HID key presses (offered to the capture queue, as the HID report handler does).
+void TypeHid(const std::string& text, u64 start, u64 spacing = 2)
+{
+    for (std::size_t i = 0; i < text.size(); ++i)
+        g_script.push_back(Keystroke{start + i * spacing, false, text[i], true});
     std::stable_sort(g_script.begin(), g_script.end(),
                      [](const Keystroke& a, const Keystroke& b) { return a.at < b.at; });
 }
@@ -206,6 +221,26 @@ bool Ps2KeyboardRawPending()
 {
     return !g_ps2.empty();
 }
+void HidConsoleCaptureBegin()
+{
+    g_hid.Begin();
+}
+void HidConsoleCaptureEnd()
+{
+    g_hid.End();
+}
+bool HidConsoleOfferChar(char c)
+{
+    return g_hid.Offer(c);
+}
+char HidConsoleTryReadChar()
+{
+    return g_hid.TryRead();
+}
+bool HidConsolePending()
+{
+    return g_hid.Pending();
+}
 } // namespace duetos::drivers::input
 
 namespace duetos::core
@@ -279,6 +314,21 @@ PromptChoice RunPrompt()
     return choice;
 }
 
+// A second prompt while one is already up: it default-denies and must not clear the live one's flag.
+PromptChoice RunPromptWhileAnotherIsUp()
+{
+    const ImageDescriptor desc{ImageKind::WindowsPE, "second.exe", nullptr, 0};
+    Report report{};
+    report.verdict = Verdict::Warn;
+    report.finding_count = 1;
+    report.findings[0] = Finding{kFindingPeSuspicious, "test"};
+    g_prompt_active = true; // the other prompt
+    const PromptChoice choice = PromptUser(desc, report, 0);
+    EXPECT_TRUE(g_prompt_active); // still the other prompt's
+    g_prompt_active = false;
+    return choice;
+}
+
 } // namespace duetos::security
 
 namespace
@@ -286,6 +336,7 @@ namespace
 
 using duetos::security::PromptChoice;
 using duetos::security::RunPrompt;
+using duetos::security::RunPromptWhileAnotherIsUp;
 
 void TestNoUartKeyboardAnswers()
 {
@@ -313,6 +364,66 @@ void TestNoUartKeyboardAnswers()
     EXPECT_TRUE(OutHas("n (keyboard)\n[guard] user DENIED"));
     EXPECT_TRUE(g_now < 100);
     EXPECT_EQ(g_data_reads, 0u);
+}
+
+// L08: a USB / Bluetooth HID keyboard answers the prompt like the PS/2 one: the same quiet period, the
+// same session-channel rule, and keys offered before the prompt armed the capture are never kept.
+void TestHidKeyboardAnswers()
+{
+    Reset(AuthChannel::Local);
+    g_com1_present = false;
+    TypeHid("y\n", 300);
+    EXPECT_TRUE(RunPrompt() == PromptChoice::AllowOnce);
+    EXPECT_TRUE(g_now < kTimeoutTicks);
+    EXPECT_TRUE(OutHas("y (keyboard)\n[guard] admin ALLOWED once"));
+    EXPECT_FALSE(g_hid.capturing); // disarmed on exit
+
+    Reset(AuthChannel::Local);
+    g_com1_present = false;
+    TypeHid("a\n", 300);
+    EXPECT_TRUE(RunPrompt() == PromptChoice::AllowAlways);
+
+    Reset(AuthChannel::Local);
+    g_com1_present = false;
+    TypeHid("n", 50);
+    EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+    EXPECT_TRUE(OutHas("n (keyboard)\n[guard] user DENIED"));
+
+    // A `y` inside the 1 s quiet period does not arm, HID or not.
+    Reset(AuthChannel::Local);
+    TypeHid("y\n", 20);
+    EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+    EXPECT_TRUE(OutHas("[guard] prompt timeout: default-deny"));
+
+    // A key offered before the prompt armed the capture is dropped, never an answer.
+    Reset(AuthChannel::Local);
+    EXPECT_FALSE(g_hid.Offer('y'));
+    EXPECT_FALSE(g_hid.Offer('\n'));
+    EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+    EXPECT_TRUE(OutHas("[guard] prompt timeout: default-deny"));
+
+    // A COM1-owned session never takes a local keyboard answer, HID included.
+    Reset(AuthChannel::Serial);
+    TypeHid("y\n", 300);
+    EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+    EXPECT_TRUE(OutHas("[guard] prompt timeout: default-deny"));
+
+    // Unread keys are discarded when the prompt ends, so they never replay into the shell.
+    Reset(AuthChannel::Local);
+    TypeHid("xy", 300, 1);
+    EXPECT_TRUE(RunPrompt() == PromptChoice::Deny);
+    EXPECT_FALSE(g_hid.Pending());
+}
+
+// L08: one prompt at a time. A second gate default-denies without touching the first one's state.
+void TestPromptExclusive()
+{
+    Reset(AuthChannel::Local);
+    Type(kPs2, "y\r", 300);
+    EXPECT_TRUE(RunPromptWhileAnotherIsUp() == PromptChoice::Deny);
+    EXPECT_TRUE(OutHas("[guard] prompt already up for another image - default-deny for second.exe"));
+    EXPECT_EQ(g_modal_draws, 0u);
+    EXPECT_FALSE(g_hid.capturing);
 }
 
 void TestNoUartSerialSessionSeesNoPhantomKeys()
@@ -440,6 +551,8 @@ void TestAuthority()
 int main()
 {
     TestNoUartKeyboardAnswers();
+    TestHidKeyboardAnswers();
+    TestPromptExclusive();
     TestNoUartSerialSessionSeesNoPhantomKeys();
     TestChannelAttribution();
     TestFlushAndQuietPeriod();

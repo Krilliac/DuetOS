@@ -33,9 +33,10 @@
  * anyway. A Warn on bytes compiled into the kernel's read-only image
  * is allowed without a prompt; see security/guard_boot_policy.h.
  *
- * Context: kernel. Gate() may block for user input (serial prompt
- * today, GUI modal in the next slice). Do NOT call from IRQ /
- * softirq context; task-context only.
+ * Context: kernel. Gate() may block for an admin answer on COM1 or the
+ * local PS/2 / USB HID keyboard (one prompt at a time; a second
+ * concurrent prompt default-denies). Do NOT call from IRQ / softirq
+ * context; task-context only.
  */
 
 namespace duetos::security
@@ -97,8 +98,13 @@ struct ImageDescriptor
 {
     ImageKind kind;
     const char* name; // never null; caller uses "(unnamed)" when the path is unknown
-    const u8* bytes;  // may be null for KernelThread / UserThread
+    const u8* bytes;  // may be null for KernelThread / UserThread; a header prefix when streamed
     u64 size;
+    // SHA-256 of the WHOLE image file when `bytes` is only a prefix (a streamed
+    // PE); nullptr means `bytes`/`size` is the whole image and Gate hashes it.
+    // Allowlist hits, the hash deny list and "always" exceptions key on it, so
+    // a header prefix never stands in for the image.
+    const u8* full_sha256 = nullptr;
 };
 
 /// Scan an image and produce a Report. Pure function — no side
@@ -253,9 +259,9 @@ void GuardResetExploitAuditCounters();
 /// unsigned-DLL block, and static mitigation compliance).
 ExploitGuardQueryResult GuardCheckImagePolicy(const ExploitGuardImageQuery& query);
 
-/// Fail-closed CFG indirect-call target validation against an image's target bitmap.
+/// Fail-closed CFG indirect-call target validation against an image's GuardCF target table.
 ExploitGuardQueryResult GuardValidateIndirectCallTarget(const char* image_name, const u8* image_sha256,
-                                                        const CfgTargetBitmap* bitmap, u64 target_va);
+                                                        const CfgTargetTable* table, u64 target_va);
 
 /// Fail-closed stack-pivot check against thread stack bounds plus optional
 /// ROP / CET shadow-stack verification hook.
@@ -263,27 +269,46 @@ ExploitGuardQueryResult GuardCheckStackPivot(const char* image_name, const u8* i
                                              const ThreadStackBounds& bounds,
                                              const ShadowStackCheckState* shadow_state = nullptr);
 
+/// Stack-pivot check at syscall entry: `user_rsp` against the task's recorded user stack range
+/// (`bounds`). Skips the shadow-stack / CET leg (no source on this path), so a Strict rule does
+/// not deny every syscall. Context: task context (takes g_exploit_lock).
+/// `system_default` is the Process's spawn-time flag for a kernel-embedded host with no
+/// explicit rule (owner decision 10): unless a rule has since been installed for the host, the
+/// bounds are enforced as `ExploitGuardPolicy::SystemImageDefault()` says.
+ExploitGuardQueryResult GuardCheckSyscallStackPivot(const ExploitGuardHostId& host, u64 user_rsp,
+                                                    const ThreadStackBounds& bounds, bool system_default = false);
+
+/// True when `bytes` lie wholly inside the kernel's read-only image (a system image: the only
+/// provenance that counts as signed) and no explicit Exploit Guard rule names the host
+/// (`name`, `sha256`; either may be null). Such a host gets the system-image default policy.
+/// Context: task context (takes g_exploit_lock).
+bool GuardIsSystemHostImage(const u8* bytes, u64 size, const char* name, const u8* sha256);
+
 /// Load-time Exploit Guard check for a process's main PE image (A-S13).
-/// `host_name` is the spawn's Exploit Guard host name
+/// `host.name` is the spawn's Exploit Guard host name
 /// (`ExploitGuardHostName`: the image's origin path when it has one, else
-/// the spawner's label); the rule is looked up by its leaf after the last
-/// '/', '\\' or ':' (see `ExploitGuardHostIdentity`). Evaluates strict W^X and
+/// the spawner's label); a name rule is looked up by its leaf after the last
+/// '/', '\\' or ':' (see `ExploitGuardHostIdentity`). `host.sha256` is the
+/// SHA-256 of the whole host image file, or nullptr when it was not hashed;
+/// a digest rule outranks a name rule, so a renamed or copied .exe still
+/// meets the rule written for its bytes. Evaluates strict W^X and
 /// the rule's static mitigations and applies the live guard mode (Off and
 /// Advisory allow, Enforce refuses). With any rule installed, a host whose
-/// leaf cannot be normalized is refused. Returns false when the load must
-/// be refused.
+/// leaf cannot be normalized (and whose digest names no rule) is refused;
+/// with any digest rule installed, a nullptr digest is refused. Returns
+/// false when the load must be refused.
 /// Context: task context (takes g_exploit_lock, a spinlock; may log).
-bool GuardAdmitHostImage(const char* host_name, const u8* bytes, u64 size);
+bool GuardAdmitHostImage(const ExploitGuardHostId& host, const u8* bytes, u64 size);
 
 /// Load-time Exploit Guard check for one DLL about to join the process whose
-/// main image is `host_name` (same naming rule as `GuardAdmitHostImage`; a
-/// runtime LoadLibrary passes `Process::exploit_guard_host`, the identity
-/// the spawner recorded from that same host name):
+/// main image is `host` (same identity rule as `GuardAdmitHostImage`; a
+/// runtime LoadLibrary passes `Process::exploit_guard_host` and, when valid,
+/// `Process::exploit_guard_host_sha256`, recorded by the spawner):
 /// unsigned-DLL block (only kernel-embedded bytes count as signed), strict
 /// W^X, static mitigations. `dll_name` only labels log lines. Same mode
 /// handling and context as `GuardAdmitHostImage`. Returns false when the
 /// load must be refused.
-bool GuardAdmitDllImage(const char* host_name, const char* dll_name, const u8* bytes, u64 size);
+bool GuardAdmitDllImage(const ExploitGuardHostId& host, const char* dll_name, const u8* bytes, u64 size);
 
 /// Boot-time self-test: synthesise a few fake images (clean ELF,
 /// packed-PE-mimic, suspect-name) and verify the Inspect verdicts.

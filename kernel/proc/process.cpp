@@ -2945,6 +2945,15 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
             (void)fs::routing::CloseForProcess(p, handle);
     }
 
+    // L08: the main image's GuardCF target table (published by PeLoad, owned by the Process).
+    if (p->eg_cfg_rvas != nullptr)
+    {
+        mm::KFree(p->eg_cfg_rvas);
+        p->eg_cfg_rvas = nullptr;
+        p->eg_cfg_count = 0;
+        p->eg_cfg_enforce = false;
+    }
+
     // Free any directory-iteration snapshots the process leaked
     // by exiting without CloseHandle on its FindFirstFile pairs.
     // Idempotent — slots already freed by a dirfd KFile destroy

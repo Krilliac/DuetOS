@@ -1802,6 +1802,12 @@ __declspec(dllexport) WIN32_NORETURN void ExitThread(DWORD dwExitCode);
 
 #define K32_THREAD_START_SLOTS 64
 
+/* SYS_THREAD_CREATE extension (Exploit Guard CFG): when r8 == this value, rdi is the in-module
+ * trampoline below and r10 is the caller's real start address, which the kernel validates against
+ * the host image's GuardCF table. Same value as kThreadCreateRealStartMagic in
+ * kernel/syscall/syscall.cpp. */
+#define K32_THREAD_CREATE_REAL_START_MAGIC 0x5448524541445354ULL
+
 typedef struct
 {
     volatile int in_use;
@@ -1850,11 +1856,18 @@ __declspec(dllexport) HANDLE CreateThread(void* lpThreadAttributes, SIZE_T dwSta
             }
         }
     }
+    register long long r10 __asm__("r10") = 0;
+    register long long r8 __asm__("r8") = 0;
+    if (claimed != (K32ThreadStartSlot*)0)
+    {
+        r10 = (long long)lpStartAddress;
+        r8 = (long long)K32_THREAD_CREATE_REAL_START_MAGIC;
+    }
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"((long long)45) /* SYS_THREAD_CREATE */, "D"((long long)entry), "S"((long long)entry_param),
-                       "d"((long long)dwStackSize)
+                       "d"((long long)dwStackSize), "r"(r10), "r"(r8)
                      : "memory");
     /* Win32 contract: NULL on failure. The kernel returns a
      * negative errno on failure; translate every negative value. */

@@ -428,6 +428,13 @@ dedicated script:
   "redundant ABI tour" gets blurry past ~150 binaries. Audit + prune
   is a Roadmap item.
 
+## Exploit Guard self-test gate
+
+`tools/test/guard-exploit-selftest-smoke.sh <build-dir>` (ctest `duetos-guard-exploit-selftest-smoke`, SKIP
+without qemu or the ISO) boots the debug kernel and requires the Security Guard boot self-test line with the
+Exploit Guard legs (hash-keyed rule survives rename, `CfgTargetTable`) and no
+`[guard-mitigation-selftest] FAIL`.
+
 ## Related Pages
 
 - [QEMU Smoke](../tooling/QEMU-Smoke.md) — boot dispatcher + profiles

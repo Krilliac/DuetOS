@@ -1969,12 +1969,16 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     if (!UserStackRangeIsValid(r.stack) || !r.stack_reservation.IsValid())
     {
         KLOG_WARN("ring3", "PeLoad returned success without a valid stack reservation");
+        if (r.cfg_rvas != nullptr)
+            mm::KFree(r.cfg_rvas);
         AddressSpaceRelease(as);
         return 0;
     }
     Process* proc = ProcessCreate(name, as, caps, root, r.entry_va, r.stack_va, tick_budget, cap_ceiling);
     if (proc == nullptr)
     {
+        if (r.cfg_rvas != nullptr)
+            mm::KFree(r.cfg_rvas);
         AddressSpaceRelease(as);
         return 0;
     }
@@ -2006,6 +2010,24 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     // runtime LoadLibrary resolves the same rule (Process::exploit_guard_host).
     static_assert(sizeof(proc->exploit_guard_host) == ::duetos::security::kMaxImagePolicyNameLen);
     (void)::duetos::security::RecordExploitGuardHostIdentity(eg_host, proc->exploit_guard_host);
+    // L08: spawn-time snapshot of the host's Exploit Guard CFG / stack-pivot enforcement. PeLoad
+    // published the GuardCF table only when the rule enforced CFG and the image has one;
+    // ownership of the array moves to the Process here (freed at teardown).
+    {
+        const ::duetos::security::ExploitGuardPolicy eg_policy =
+            ::duetos::security::GuardGetExploitPolicy(::duetos::security::ExploitGuardHostIdentity(eg_host),
+                                                      r.guard_host_sha256_valid ? r.guard_host_sha256 : nullptr);
+        proc->eg_cfg_rvas = r.cfg_rvas;
+        proc->eg_cfg_count = r.cfg_count;
+        proc->eg_cfg_base = r.image_base;
+        proc->eg_cfg_size = r.image_size;
+        proc->eg_cfg_enforce = eg_policy.cfg_bitmap_enforce && r.cfg_rvas != nullptr && r.cfg_count != 0;
+        proc->eg_system_default = r.eg_system_image && !eg_policy.stack_pivot_enforce;
+        proc->eg_stack_pivot_enforce = eg_policy.stack_pivot_enforce || proc->eg_system_default;
+    }
+    proc->exploit_guard_host_sha256_valid = r.guard_host_sha256_valid;
+    for (u32 i = 0; i < sizeof(proc->exploit_guard_host_sha256); ++i)
+        proc->exploit_guard_host_sha256[i] = r.guard_host_sha256_valid ? r.guard_host_sha256[i] : 0;
     proc->user_rsp_init = r.stack_top - 0x48;
     proc->user_gs_base = r.teb_va;
     proc->user_is_pe32 = r.is_pe32;
