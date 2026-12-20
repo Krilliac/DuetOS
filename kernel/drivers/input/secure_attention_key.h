@@ -54,8 +54,8 @@ struct SakFilter
         {
             return ev;
         }
-        const bool chord = ev.source == kKeySourceLocal && (ev.modifiers & kKeyModCtrl) != 0 &&
-                           (ev.modifiers & kKeyModAlt) != 0;
+        const bool chord =
+            ev.source == kKeySourceLocal && (ev.modifiers & kKeyModCtrl) != 0 && (ev.modifiers & kKeyModAlt) != 0;
         if (ev.is_release)
         {
             if (chord_delete_down && ev.source == kKeySourceLocal)

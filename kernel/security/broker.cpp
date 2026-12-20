@@ -194,7 +194,8 @@ void PaintGuiPrompt(const GuiPromptView& v)
     FramebufferFillRect(px + 12, py + 70, panel_w - 24, 20, kFieldBg);
     FramebufferDrawString(px + 16, py + 75, v.mask, kText, kFieldBg);
     FramebufferDrawString(px + 12, py + 100, "[ENTER] OK    [ESC] CANCEL", kText, kPanelBg);
-    FramebufferDrawString(px + 12, py + 122, v.secure ? "SECURE SCREEN: DRAWN BY THE KERNEL" : "CTRL+ALT+DEL: VERIFY THIS PROMPT",
+    FramebufferDrawString(px + 12, py + 122,
+                          v.secure ? "SECURE SCREEN: DRAWN BY THE KERNEL" : "CTRL+ALT+DEL: VERIFY THIS PROMPT",
                           v.secure ? kAccent : kText, kPanelBg);
 }
 

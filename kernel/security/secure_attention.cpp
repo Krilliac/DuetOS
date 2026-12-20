@@ -127,7 +127,8 @@ void PaintMenu(void* ctx)
     {
         FramebufferDrawString(x, y, "NO ELEVATION REQUEST IS WAITING.", kText, kBg);
         y += 14;
-        FramebufferDrawString(x, y, "A PASSWORD PROMPT THAT WAS ON SCREEN BEFORE THIS ONE WAS NOT DUETOS ASKING.", kWarn, kBg);
+        FramebufferDrawString(x, y, "A PASSWORD PROMPT THAT WAS ON SCREEN BEFORE THIS ONE WAS NOT DUETOS ASKING.",
+                              kWarn, kBg);
         y += 14;
         FramebufferDrawString(x, y, "DO NOT TYPE YOUR PASSWORD INTO IT.", kWarn, kBg);
         y += 14;
@@ -301,7 +302,8 @@ SakResult SecureAttentionRun()
         CursorShow();
     }
     CompositorUnlock();
-    arch::SerialWrite(result == SakResult::LockRequested ? "[sak] lock requested\n" : "[sak] secure screen dismissed\n");
+    arch::SerialWrite(result == SakResult::LockRequested ? "[sak] lock requested\n"
+                                                         : "[sak] secure screen dismissed\n");
     return result;
 }
 
