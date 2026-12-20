@@ -315,8 +315,10 @@ inline void SetupEngine()
 // host tick never advances, so an unresolved ARP wait would not return).
 inline void SetupStack()
 {
+    // The static configuration applies only to a driver that binds without an address of its own.
     NetStackInit("net.static=10.0.0.1/24 net.gateway=10.0.0.254");
-    EXPECT_TRUE(NetStackBindInterfaceOwned(0, kOurMac, kOurIp, &RigTx, nullptr, &g_rig.binding));
+    EXPECT_TRUE(NetStackBindInterfaceOwned(0, kOurMac, Ipv4Address{}, &RigTx, nullptr, &g_rig.binding));
+    EXPECT_TRUE(InterfaceIpv4ConfigRead(0).source == Ipv4ConfigSource::Static);
     ArpInsert(0, kGatewayIp, kGatewayMac);
     ArpInsert(0, kPeerIp, kPeerMac);
     ArpInsert(0, kPlainIp, kPlainMac);
