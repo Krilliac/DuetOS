@@ -169,13 +169,6 @@ constexpr u64 kMaxBlockDevicesForHealth = 32;
 constinit u64 g_baseline_disk_hash[kMaxBlockDevicesForHealth][2] = {};
 constinit bool g_baseline_disk_valid[kMaxBlockDevicesForHealth][2] = {};
 constinit bool g_baseline_disk_attempted[kMaxBlockDevicesForHealth][2] = {};
-// Slot generation (BlockDeviceGeneration) the baseline above was taken
-// under. Block handles are slots: unregister + register/reattach reuses the
-// index for a different device with a bumped generation. A mismatch means
-// the baseline belongs to the previous occupant, so it is dropped and
-// re-captured (the block layer already dropped the old guard rules).
-// 0 = no baseline taken (live generations are never 0).
-constinit u32 g_baseline_disk_gen[kMaxBlockDevicesForHealth] = {};
 // DMA scratch buffer — kernel stack isn't in the direct map,
 // so BlockDeviceRead requires a direct-mapped destination. 4 KiB
 // covers 8 × 512-byte sectors; we only ever read 1 at a time.
@@ -881,40 +874,15 @@ void CaptureMissingDiskBaselines(bool ensure_advisory_mode)
         // that window would otherwise report a phantom bootkit.
         if (drivers::storage::BlockDeviceIsPartition(i) || drivers::storage::BlockDeviceIsRamBacked(i))
             continue;
-        // A detached slot has no device to baseline; leave its state for the
-        // reuse check below to retire.
-        if (!drivers::storage::BlockDeviceIsAlive(i))
-            continue;
         const u32 sector_size = drivers::storage::BlockDeviceSectorSize(i);
         if (sector_size == 0 || sector_size > sizeof(g_health_scratch))
             continue;
-        const u32 gen = drivers::storage::BlockDeviceGeneration(i);
-        if (g_baseline_disk_gen[i] != gen)
-        {
-            // Slot reused by a different device: forget the old occupant's
-            // baseline so this device is baselined (and guarded) afresh.
-            for (u32 l = 0; l < 2; ++l)
-            {
-                g_baseline_disk_hash[i][l] = 0;
-                g_baseline_disk_valid[i][l] = false;
-                g_baseline_disk_attempted[i][l] = false;
-            }
-            g_baseline_disk_gen[i] = gen;
-        }
         for (u32 lba = 0; lba < 2; ++lba)
         {
             if (g_baseline_disk_valid[i][lba] || g_baseline_disk_attempted[i][lba])
                 continue;
             g_baseline_disk_attempted[i][lba] = true;
             const i32 rc = drivers::storage::BlockDeviceRead(i, lba, 1, g_health_scratch);
-            if (rc == 0 && drivers::storage::BlockDeviceGeneration(i) != gen)
-            {
-                // Swapped mid-read: the sector may belong to the next
-                // occupant. Retry under the new generation next scan.
-                g_baseline_disk_attempted[i][lba] = false;
-                g_baseline_disk_gen[i] = 0;
-                break;
-            }
             if (rc == 0)
             {
                 g_baseline_disk_hash[i][lba] = HashSector(g_health_scratch);
@@ -975,7 +943,6 @@ void RebaselineInstallGrantSectorsLocked(u32 handle)
                 continue;
             }
         }
-        g_baseline_disk_gen[handle] = drivers::storage::BlockDeviceGeneration(handle);
         g_baseline_disk_hash[handle][lba] = written;
         g_baseline_disk_valid[handle][lba] = true;
         g_baseline_disk_attempted[handle][lba] = true;
@@ -1020,14 +987,6 @@ bool CheckBootSectors()
         // volatile RAM-backed disks carry no boot-sector baseline.
         if (drivers::storage::BlockDeviceIsPartition(i) || drivers::storage::BlockDeviceIsRamBacked(i))
             continue;
-        // A detached slot, or one reused by another device since its
-        // baseline was taken, is not comparable: CaptureMissingDiskBaselines
-        // re-baselines the new occupant.
-        if (!drivers::storage::BlockDeviceIsAlive(i))
-            continue;
-        const u32 gen = drivers::storage::BlockDeviceGeneration(i);
-        if (g_baseline_disk_gen[i] != gen)
-            continue;
         for (u32 lba = 0; lba < 2; ++lba)
         {
             if (!g_baseline_disk_valid[i][lba])
@@ -1035,8 +994,6 @@ bool CheckBootSectors()
             const i32 rc = drivers::storage::BlockDeviceRead(i, lba, 1, g_health_scratch);
             if (rc != 0)
                 continue;
-            if (drivers::storage::BlockDeviceGeneration(i) != gen)
-                break; // swapped mid-read; the next scan re-baselines
             const u64 now = HashSector(g_health_scratch);
             if (now != g_baseline_disk_hash[i][lba])
             {
