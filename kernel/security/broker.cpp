@@ -818,6 +818,23 @@ bool BindPromptAnswerAfterUserRevoke(const char* reason, char* out_pw, u32 cap)
     return BindPromptAnswer(reason, out_pw, cap);
 }
 
+bool g_bind_swap_done = false;
+bool g_bind_swap_relogged = false;
+
+// Leg F: another console replaces the session (same account, new generation)
+// while the prompt is up, and what gets typed is not the original session's
+// password. Swaps once; BindPromptAnswer then types g_bind_prompt_pw.
+bool BindPromptAnswerAfterSessionSwap(const char* reason, char* out_pw, u32 cap)
+{
+    if (!g_bind_swap_done)
+    {
+        g_bind_swap_done = true;
+        duetos::core::AuthLogout();
+        g_bind_swap_relogged = duetos::core::AuthLogin(kBindUser, g_bind_pw);
+    }
+    return BindPromptAnswer(reason, out_pw, cap);
+}
+
 bool BindPromptCancel(const char* /*reason*/, char* out_pw, u32 cap)
 {
     g_bind_prompt_called = true;
@@ -942,6 +959,10 @@ void BrokerSessionBindingSelfTest()
     bool e_prompted = false;
     bool e_held = true;
     bool e_staged = false;
+    BrokerOutcome f_grant = BrokerOutcome::Granted;
+    bool f_prompted = false;
+    bool f_held = true;
+    bool f_staged = false;
     if (b_login)
     {
         b0_grant = BindElevate(&proc, kCapFsWrite, &BindPromptAnswer, g_bind_pw, nullptr);
@@ -987,6 +1008,22 @@ void BrokerSessionBindingSelfTest()
             e_grant = BindElevate(&proc, kCapFsWrite, &BindPromptAnswerAfterUserRevoke, g_bind_pw, &e_prompted);
             e_held = ProcessHasCap(&proc, kCapFsWrite);
         }
+
+        // Leg F: the session is replaced during the prompt. The typed text is
+        // not this session's password, so it must be refused before it is
+        // verified (no failed attempt counted against the account) and no
+        // lease is published.
+        (void)RbacAddMembership(kBindUser, dev);
+        (void)RbacRemoveMembership(kBindUser, dev);
+        f_staged = RbacAddMembership(kBindUser, dev) && !ProcessHasCap(&proc, kCapFsWrite);
+        if (f_staged)
+        {
+            g_bind_swap_done = false;
+            g_bind_swap_relogged = false;
+            f_grant = BindElevate(&proc, kCapFsWrite, &BindPromptAnswerAfterSessionSwap, "typed-by-another-session",
+                                  &f_prompted);
+            f_held = ProcessHasCap(&proc, kCapFsWrite);
+        }
     }
 
     // Cleanup: no test account, membership, row or lease survives, and no
@@ -1025,6 +1062,10 @@ void BrokerSessionBindingSelfTest()
         failed = 11; // setup: could not reach the prompt for the revoke leg
     else if (e_grant == BrokerOutcome::Granted || e_held)
         failed = 12; // a user revoke during the prompt was followed by a lease
+    else if (!f_staged || !f_prompted || !g_bind_swap_relogged)
+        failed = 13; // setup: could not reach the prompt for the session-swap leg
+    else if (f_grant != BrokerOutcome::NoSession || f_held)
+        failed = 14; // a session replaced during the prompt was still verified or granted
     if (failed != 0)
     {
         arch::SerialWrite("[broker-bind-selftest] FAIL leg=");
@@ -1048,6 +1089,8 @@ void BrokerSessionBindingSelfTest()
         arch::SerialWrite(BrokerOutcomeName(d_grant));
         arch::SerialWrite(" e=");
         arch::SerialWrite(BrokerOutcomeName(e_grant));
+        arch::SerialWrite(" f=");
+        arch::SerialWrite(BrokerOutcomeName(f_grant));
         arch::SerialWrite(a_held ? " held" : " not-held");
         arch::SerialWrite("\n");
         KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0xB100 + failed);
