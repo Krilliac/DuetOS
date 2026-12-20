@@ -8666,6 +8666,8 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_proto.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/rdp_server.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/session_switch.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/pkg_index.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/pkg_manager.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
