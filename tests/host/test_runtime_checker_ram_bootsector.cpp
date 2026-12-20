@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: MIT
+//
+// Boot-sector baseline check vs RAM-backed block devices.
+//
+// The exFAT boot self-test creates the RAM disk "ramexfat" and keeps its FAT
+// at LBA 1. When a heartbeat scan landed between RamBlockDeviceCreate and the
+// first FAT write, the runtime checker had already baselined LBA 0/1 of that
+// disk, so the next scan printed "[health] boot sector modified" (and the
+// blockguard logged advisories for the self-test's own writes).
+//
+// A volatile RAM disk has nothing a bootkit could persist into, so
+// CaptureMissingDiskBaselines (no baseline, no blockguard rule) and
+// CheckBootSectors (no comparison) skip BlockDeviceIsRamBacked handles.
+//
+// Both functions are compiled verbatim from kernel/diag/runtime_checker.cpp
+// (host_kernel_function) against the real block layer (block.cpp). Pins:
+//   - a RAM-backed whole disk gets no baseline and no guard rule: writing its
+//     LBA 0/1 succeeds under Deny, and a later scan reports nothing;
+//   - a non-RAM whole disk is still baselined, guarded (Deny refuses the
+//     write) and a modification is still reported (the check still bites);
+//   - a RAM disk and a real disk coexisting: only the real disk is reported.
+
+#include "host_test_helper.h"
+
+#include "arch/x86_64/hypervisor.h"
+#include "arch/x86_64/serial.h"
+#include "core/panic.h"
+#include "diag/runtime_checker.h"
+#include "drivers/storage/block.h"
+#include "drivers/storage/install_grant.h"
+#include "log/klog.h"
+#include "mm/kheap.h"
+#include "mm/page.h"
+#include "sched/sched.h"
+#include "sync/spinlock.h"
+#include "util/saturating.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace duetos::mm
+{
+void* KMalloc(u64 bytes)
+{
+    return bytes == 0 ? nullptr : std::malloc(static_cast<std::size_t>(bytes));
+}
+void KFree(void* ptr)
+{
+    std::free(ptr);
+}
+bool TryVirtToPhys(uptr, PhysAddr*)
+{
+    return false;
+}
+} // namespace duetos::mm
+
+namespace duetos::util
+{
+void SatLogClamp(const char*, u64, u64, void*) {}
+} // namespace duetos::util
+
+namespace duetos::arch
+{
+void SerialWrite(const char*) {}
+void SerialWriteHex(u64) {}
+bool IsEmulator()
+{
+    return false;
+}
+} // namespace duetos::arch
+
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock& lock)
+{
+    const u32 ticket = __atomic_fetch_add(&lock.next_ticket, 1u, __ATOMIC_RELAXED);
+    while (__atomic_load_n(&lock.now_serving, __ATOMIC_ACQUIRE) != ticket)
+    {
+    }
+    return IrqFlags{0};
+}
+void SpinLockRelease(SpinLock& lock, IrqFlags)
+{
+    __atomic_fetch_add(&lock.now_serving, 1u, __ATOMIC_RELEASE);
+}
+} // namespace duetos::sync
+
+namespace duetos::sched
+{
+u64 CurrentTaskId()
+{
+    return 100;
+}
+u64 SchedNowTicks()
+{
+    return 0;
+}
+} // namespace duetos::sched
+
+namespace duetos::core
+{
+[[noreturn]] void Panic(const char* sub, const char* msg)
+{
+    std::fprintf(stderr, "Panic(%s): %s\n", sub ? sub : "", msg ? msg : "");
+    std::abort();
+}
+[[noreturn]] void PanicWithValue(const char* sub, const char* msg, u64 val)
+{
+    std::fprintf(stderr, "PanicWithValue(%s): %s val=0x%llx\n", sub ? sub : "", msg ? msg : "",
+                 static_cast<unsigned long long>(val));
+    std::abort();
+}
+void Log(LogLevel, const char*, const char*, const char*, u32) {}
+void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
+void LogWithString(LogLevel, const char*, const char*, const char*, const char*, const char*, u32) {}
+void LogWith2Values(LogLevel, const char*, const char*, const char*, u64, const char*, u64, const char*, u32) {}
+} // namespace duetos::core
+
+// ---- the unit under test: verbatim from kernel/diag/runtime_checker.cpp ----
+namespace
+{
+int g_boot_sector_reports = 0;
+}
+
+namespace duetos::core
+{
+namespace
+{
+constinit bool g_scan_from_heartbeat = false;
+constexpr u64 kMaxBlockDevicesForHealth = 32;
+constinit u64 g_baseline_disk_hash[kMaxBlockDevicesForHealth][2] = {};
+constinit bool g_baseline_disk_valid[kMaxBlockDevicesForHealth][2] = {};
+constinit bool g_baseline_disk_attempted[kMaxBlockDevicesForHealth][2] = {};
+alignas(16) constinit u8 g_health_scratch[4096] = {};
+
+void Report(HealthIssue issue)
+{
+    if (issue == HealthIssue::BootSectorModified)
+        ++g_boot_sector_reports;
+}
+
+u64 HashSector(const u8* p)
+{
+    return drivers::storage::InstallGrantHashSector(p);
+}
+
+#include "rdbs_capture_missing_disk_baselines.inc"
+#include "rdbs_check_boot_sectors.inc"
+} // namespace
+
+// Test-side entry points into the anonymous-namespace functions above.
+void RdbsCapture()
+{
+    CaptureMissingDiskBaselines(/*ensure_advisory_mode=*/true);
+}
+bool RdbsCheck()
+{
+    return CheckBootSectors();
+}
+bool RdbsBaselineValid(u32 handle, u32 lba)
+{
+    return g_baseline_disk_valid[handle][lba];
+}
+} // namespace duetos::core
+
+namespace
+{
+
+using namespace duetos;
+using namespace duetos::drivers::storage;
+
+struct FakeDisk
+{
+    std::vector<u8> media;
+};
+
+i32 FakeRead(void* c, u64 lba, u32 count, void* buf)
+{
+    auto* d = static_cast<FakeDisk*>(c);
+    std::memcpy(buf, d->media.data() + lba * 512, u64(count) * 512);
+    return 0;
+}
+
+i32 FakeWrite(void* c, u64 lba, u32 count, const void* buf)
+{
+    auto* d = static_cast<FakeDisk*>(c);
+    std::memcpy(d->media.data() + lba * 512, buf, u64(count) * 512);
+    return 0;
+}
+
+constinit const BlockOps kFakeOps = {&FakeRead, &FakeWrite, nullptr, nullptr};
+
+constexpr u64 kSectors = 64;
+
+u32 RegisterFake(FakeDisk& d, const char* name)
+{
+    d.media.assign(kSectors * 512, 0);
+    BlockDesc desc{};
+    desc.name = name;
+    desc.ops = &kFakeOps;
+    desc.cookie = &d;
+    desc.sector_size = 512;
+    desc.sector_count = kSectors;
+    return BlockDeviceRegister(desc);
+}
+
+u8 g_sector[512];
+
+i32 WriteLba(u32 h, u64 lba, u8 pattern)
+{
+    std::memset(g_sector, pattern, sizeof(g_sector));
+    return BlockDeviceWrite(h, lba, 1, g_sector);
+}
+
+// The race the bug needed, made deterministic: the scan runs between the RAM
+// disk's creation and the self-test's first FAT write at LBA 1.
+void TestRamDiskIsNotBaselinedOrGuarded()
+{
+    const u32 ram = RamBlockDeviceCreate("ramexfat", 512, kSectors);
+    EXPECT_TRUE(ram != kBlockHandleInvalid);
+    EXPECT_TRUE(BlockDeviceIsRamBacked(ram));
+    EXPECT_FALSE(BlockDeviceIsPartition(ram));
+    EXPECT_TRUE(ram < 32u);
+
+    core::RdbsCapture(); // heartbeat scan lands before the first FAT write
+    EXPECT_FALSE(core::RdbsBaselineValid(ram, 0));
+    EXPECT_FALSE(core::RdbsBaselineValid(ram, 1));
+
+    // Under Deny a guard rule would refuse these; no rule means they land.
+    BlockWriteGuardSetMode(WriteGuardMode::Deny);
+    EXPECT_TRUE(WriteLba(ram, 1, 0xA5) == 0);
+    EXPECT_TRUE(WriteLba(ram, 0, 0x5A) == 0);
+    BlockWriteGuardSetMode(WriteGuardMode::Advisory);
+
+    const int before = g_boot_sector_reports;
+    EXPECT_TRUE(core::RdbsCheck()); // the next scan
+    EXPECT_EQ(g_boot_sector_reports, before);
+    BlockWriteGuardSetMode(WriteGuardMode::Off);
+}
+
+// The check still bites on a real (non-RAM) whole disk, next to a RAM disk.
+void TestRealDiskStillDetected()
+{
+    FakeDisk disk;
+    const u32 real = RegisterFake(disk, "nvme0n1");
+    EXPECT_TRUE(real != kBlockHandleInvalid);
+    EXPECT_FALSE(BlockDeviceIsRamBacked(real));
+    EXPECT_TRUE(real < 32u);
+    const u32 ram = RamBlockDeviceCreate("ramexfat2", 512, kSectors);
+    EXPECT_TRUE(ram != kBlockHandleInvalid && ram < 32u);
+
+    core::RdbsCapture();
+    EXPECT_TRUE(core::RdbsBaselineValid(real, 0));
+    EXPECT_TRUE(core::RdbsBaselineValid(real, 1));
+    EXPECT_FALSE(core::RdbsBaselineValid(ram, 0));
+    EXPECT_FALSE(core::RdbsBaselineValid(ram, 1));
+
+    // The real disk's boot sectors are guarded: Deny refuses a write.
+    BlockWriteGuardSetMode(WriteGuardMode::Deny);
+    EXPECT_TRUE(WriteLba(real, 1, 0x11) < 0);
+    // The RAM disk next to it is not guarded.
+    EXPECT_TRUE(WriteLba(ram, 1, 0x11) == 0);
+
+    // Clean scan: nothing changed on the real disk.
+    BlockWriteGuardSetMode(WriteGuardMode::Advisory);
+    int before = g_boot_sector_reports;
+    EXPECT_TRUE(core::RdbsCheck());
+    EXPECT_EQ(g_boot_sector_reports, before);
+
+    // A bootkit rewrites LBA 1 of the real disk (Advisory lets it land).
+    EXPECT_TRUE(WriteLba(real, 1, 0xEE) == 0);
+    EXPECT_TRUE(WriteLba(ram, 1, 0xEE) == 0);
+    before = g_boot_sector_reports;
+    EXPECT_FALSE(core::RdbsCheck());
+    EXPECT_EQ(g_boot_sector_reports, before + 1); // the real disk only
+    BlockWriteGuardSetMode(WriteGuardMode::Off);
+}
+
+} // namespace
+
+int main()
+{
+    TestRamDiskIsNotBaselinedOrGuarded();
+    TestRealDiskStillDetected();
+    return ::duetos_host_test::finish_main("runtime_checker_ram_bootsector");
+}

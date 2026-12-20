@@ -154,7 +154,7 @@ class AttackSimRunClaim
     }
     if (precheck != nullptr && !precheck())
     {
-        arch::SerialWrite("[attacksim]   SKIPPED — precheck refused (feature not on this CPU)\n");
+        arch::SerialWrite("[attacksim]   SKIPPED — precheck refused (feature or target not present)\n");
         return AttackOutcome::Skipped;
     }
     // Pin to BSP (CPU 0) across the attack+scan+restore window. The
@@ -484,6 +484,23 @@ void RestoreKernelTextPatch()
 constinit u32 g_boot_dev = 0xFFFFFFFFu;
 constinit u8 g_boot_saved_byte = 0;
 
+// A real boot-sector target exists: a whole-disk (not partition-view), not
+// RAM-backed handle whose LBA 0 reads. CheckBootSectors baselines exactly
+// those handles, so with none the scenario is not applicable (a RAM-only
+// boot, for instance) and is reported as skipped instead of failed.
+bool PrecheckBootSector()
+{
+    const u32 n = drivers::storage::BlockDeviceCount();
+    for (u32 i = 0; i < n; ++i)
+    {
+        if (drivers::storage::BlockDeviceIsPartition(i) || drivers::storage::BlockDeviceIsRamBacked(i))
+            continue;
+        if (drivers::storage::BlockDeviceRead(i, 0, 1, g_attack_scratch) == 0)
+            return true;
+    }
+    return false;
+}
+
 void AttackBootSector()
 {
     // Simulate a bootkit writing its shim to LBA 0 on a whole-disk
@@ -495,7 +512,10 @@ void AttackBootSector()
     const u32 n = drivers::storage::BlockDeviceCount();
     for (u32 i = 0; i < n; ++i)
     {
-        if (drivers::storage::BlockDeviceIsPartition(i))
+        // RAM-backed disks are volatile and carry no boot-sector baseline
+        // (CheckBootSectors skips them); writing one would never be
+        // detected and could corrupt a live self-test disk.
+        if (drivers::storage::BlockDeviceIsPartition(i) || drivers::storage::BlockDeviceIsRamBacked(i))
             continue;
         const i32 rc_read = drivers::storage::BlockDeviceRead(i, 0, 1, g_attack_scratch);
         if (rc_read != 0)
@@ -1193,8 +1213,8 @@ const char* AttackOutcomeName(AttackOutcome o)
     // Restore is a safety net. Kernel-text patch holds IRQs off
     // across its WP-clear window — see AttackKernelTextPatch.
     static constinit const Spec kSpecs[20] = {
-        {"Bootkit LBA 0 write", "BootSectorModified", core::HealthIssue::BootSectorModified, nullptr, AttackBootSector,
-         RestoreBootSector},
+        {"Bootkit LBA 0 write", "BootSectorModified", core::HealthIssue::BootSectorModified, PrecheckBootSector,
+         AttackBootSector, RestoreBootSector},
         {"IDT hijack", "IdtModified", core::HealthIssue::IdtModified, nullptr, AttackIdt, RestoreIdt},
         {"GDT descriptor swap", "GdtModified", core::HealthIssue::GdtModified, nullptr, AttackGdt, RestoreGdt},
         {"LSTAR syscall hook", "SyscallMsrHijacked", core::HealthIssue::SyscallMsrHijacked, nullptr, AttackLstar,
