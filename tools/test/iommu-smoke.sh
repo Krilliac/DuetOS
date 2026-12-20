@@ -405,6 +405,11 @@ elif [[ "${STRICT}" == "1" ]]; then
     LEGACY_ROWS="$(grep -cE "^\[iommu\] legacy-identity bdf=" "${LOG}" || true)"
     [[ "${LEGACY_COUNT}" == "${LEGACY_ROWS}" ]] ||
         fail_dp20 "legacy-identity devices=${LEGACY_COUNT} but ${LEGACY_ROWS} line-anchored device rows"
+    # The strict profile routes MSI-X for its virtio devices, so the MSI-X
+    # table re-map self-test must have checked at least one table: tables=0
+    # (no routed function) would pass while checking nothing.
+    grep -qE "^\[pci-msix-map-selftest\] PASS \(tables=0x0*[1-9a-f][0-9a-f]*\)" "${LOG}" ||
+        fail_dp20 "no '[pci-msix-map-selftest] PASS (tables=<n>)' line with at least one routed MSI-X table"
     if [[ "${BRIDGE_ALIAS}" == "1" ]]; then
         grep -qE "^\[iommu\] alias bdf=[0-9a-fA-F:.x]+ for bdf=[0-9a-fA-F:.x]+ driver=virtio-rng( |$)" "${LOG}" ||
             fail_dp20 "no '[iommu] alias bdf=.. for bdf=.. driver=virtio-rng' line (device behind the pcie-pci-bridge)"
@@ -415,8 +420,10 @@ elif [[ "${STRICT}" == "1" ]]; then
     # drivers-misc:amdvi-event-irq: an enabled AMD unit gets an event-log MSI;
     # a non-AMD boot prints no AMD event-irq line.
     if [[ "${VENDOR}" == "amd" ]]; then
-        grep -qE "^\[amdvi\] event irq armed vector=0x[0-9a-fA-F]+ units=[1-9]" "${LOG}" ||
-            fail_dp20 "no '[amdvi] event irq armed vector=.. units=..' line"
+        # QEMU has one amd-iommu, described by IVHD 10h and 11h: exactly one
+        # unit (two would mean one register file programmed twice).
+        grep -qE "^\[amdvi\] event irq armed vector=0x[0-9a-fA-F]+ units=1([^0-9]|$)" "${LOG}" ||
+            fail_dp20 "no '[amdvi] event irq armed vector=.. units=1' line (one amd-iommu, one unit)"
     elif grep -qE "^\[amdvi\] (event irq|EVENT .*drained at irq)" "${LOG}"; then
         fail_dp20 "non-AMD boot printed an AMD event-irq line"
     fi

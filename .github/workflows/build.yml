@@ -1043,6 +1043,9 @@ jobs:
     #   usb-profiles-smoke.sh: the four USB profile images + OVMF recon boot.
     #   iommu-smoke.sh: intel-iommu exposed; DMAR/VT-d decode + selftest, and
     #     timer IRQs still delivered afterwards.
+    #   iommu-bridge-alias-smoke.sh: iommu-smoke.sh under iommu=strict with
+    #     virtio-rng behind a pcie-pci-bridge; the alias domain line, no
+    #     refusal, no DMA fault, MSI-X re-map self-test with tables > 0.
     #   virtio-console-klog-smoke.sh: klog mirrored to a virtconsole host file,
     #     plus a virtcon=off negative control.
     #   sdhci-pci-smoke.sh: sdhci-pci + sd-card bound as sd0; LBA 0 reads the
@@ -1069,6 +1072,7 @@ jobs:
           - env-powerbtn-smoke.sh
           - usb-profiles-smoke.sh
           - iommu-smoke.sh
+          - iommu-bridge-alias-smoke.sh
           - virtio-console-klog-smoke.sh
           - sdhci-pci-smoke.sh
           - s3-cycle-smoke.sh
@@ -1139,7 +1143,7 @@ jobs:
             # forces a panic and idles to the run.sh timeout
             bootslot-early-charge-smoke.sh) export DUETOS_TIMEOUT=300 ;;
             # QEMU runs to this wall-clock cap by design (exit 124 is the normal end)
-            iommu-smoke.sh) export DUETOS_TIMEOUT=180 ;;
+            iommu-smoke.sh|iommu-bridge-alias-smoke.sh) export DUETOS_TIMEOUT=180 ;;
             *) export DUETOS_TIMEOUT=600 ;;
           esac
           set +e
