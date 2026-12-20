@@ -614,6 +614,52 @@ void TestHistorySecureWipeAllSessions()
     }
 }
 
+// LG-auth-store-seal: the console output ring of every open session is wiped with the history (it can echo
+// what the ended user typed or read), and closing a slot leaves no residue of its output, line or history.
+void TestWipeScrubsConsoleOutputAndClosedSlotResidue()
+{
+    using namespace duetos::core;
+    video::ConsoleMuxReset();
+    g_shell_session = video::kConsoleSessionDefault;
+    ShellHistorySecureWipe();
+
+    const video::ConsoleSessionId s1 = video::ConsoleMuxCreateSession("lg-a");
+    const video::ConsoleSessionId s2 = video::ConsoleMuxCreateSession("lg-b");
+    EXPECT_NE(s1, video::kConsoleSessionInvalid);
+    EXPECT_NE(s2, video::kConsoleSessionInvalid);
+    const char* kSecret = "hunter2-secret-output";
+    for (const video::ConsoleSessionId sid : {video::kConsoleSessionDefault, s1, s2})
+    {
+        EXPECT_TRUE(video::ConsoleMuxWriteSession(sid, kSecret, 21u) == 21u);
+        const video::ConsoleMuxSession* sess = video::ConsoleMuxGetSession(sid);
+        EXPECT_TRUE(sess != nullptr);
+        EXPECT_FALSE(AllZero(sess->out_ring, sizeof(sess->out_ring)));
+        EXPECT_TRUE(sess->out_len > 0u);
+    }
+
+    ShellHistorySecureWipe();
+    for (const video::ConsoleSessionId sid : {video::kConsoleSessionDefault, s1, s2})
+    {
+        const video::ConsoleMuxSession* sess = video::ConsoleMuxGetSession(sid);
+        EXPECT_TRUE(sess != nullptr);
+        EXPECT_TRUE(AllZero(sess->out_ring, sizeof(sess->out_ring)));
+        EXPECT_EQ(sess->out_len, 0u);
+        EXPECT_EQ(sess->out_head, 0u);
+    }
+
+    // Closed slot: hold the pointer across the close (slots are static storage).
+    EXPECT_TRUE(video::ConsoleMuxWriteSession(s1, kSecret, 21u) == 21u);
+    EXPECT_TRUE(video::ConsoleMuxPushCmdHistory(s1, "su admin hunter2"));
+    EXPECT_TRUE(video::ConsoleMuxSetEditBuffer(s1, "half-typed-secret", 17u));
+    const video::ConsoleMuxSession* slot = video::ConsoleMuxGetSession(s1);
+    EXPECT_TRUE(slot != nullptr);
+    EXPECT_TRUE(video::ConsoleMuxCloseSession(s1));
+    EXPECT_TRUE(AllZero(slot->out_ring, sizeof(slot->out_ring)));
+    EXPECT_TRUE(AllZero(slot->edit_buf, sizeof(slot->edit_buf)));
+    EXPECT_TRUE(AllZero(slot->history, sizeof(slot->history)));
+    EXPECT_TRUE(AllZero(slot->name, sizeof(slot->name)));
+}
+
 // Review5 follow-up: an in-flight ShellSubmit that copied g_input before
 // ShellHistorySecureWipe must NOT push the pre-wipe line into the new
 // session's ring once the wipe bumps g_history_wipe_gen.
@@ -2221,6 +2267,7 @@ int main()
 {
     TestCheckpointListVerifyAdminOnly();
     TestHistorySecureWipeAllSessions();
+    TestWipeScrubsConsoleOutputAndClosedSlotResidue();
     TestSubmitRacingWipeDoesNotPush();
     TestSerialSubmitRacingWipeNeverRunsLocal();
     TestInterruptRacingSerialEditKeepsMark();

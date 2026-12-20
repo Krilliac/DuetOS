@@ -351,6 +351,26 @@ bool AuthLogoutIfGeneration(u64 generation, char* ended_user, u32 ended_user_cap
 using AuthSessionChangeHook = void (*)(u64 session_generation);
 void AuthSetSessionChangeHook(AuthSessionChangeHook hook);
 
+/// Session-wipe notification. `hook` runs in task context with no auth lock
+/// held, after AuthDeleteUser ended the session of the account it deleted (a
+/// deletion ends the session without a logout, so no logout path wipes the
+/// ended user's shell history and console output). The shell registers
+/// ShellHistorySecureWipe plus the console-output scrub here. Last writer
+/// wins; nullptr disables.
+using AuthSessionWipeHook = void (*)();
+void AuthSetSessionWipeHook(AuthSessionWipeHook hook);
+
+/// True when the most recent AuthSavePersisted failed (allocation, entropy,
+/// backend write, blocked or locked store); cleared by the next success. The
+/// account mutators (AuthAddUser, AuthDeleteUser, AuthChangePassword, ...)
+/// keep their RAM change when the save fails and cannot report it through
+/// their own bool, so a caller that wants to tell the user "not saved" asks
+/// this after the mutation. Takes g_auth_lock; any task context.
+bool AuthLastSaveFailed();
+
+/// Number of AuthSavePersisted failures since boot (monotonic).
+u32 AuthSaveFailureCount();
+
 /// Create a new account. Returns false if the table is full, the
 /// username already exists (or another AuthAddUser is creating it), the
 /// name is empty, exceeds the length cap, or contains a non-printable /
@@ -628,6 +648,15 @@ void AuthSealedStoreUnavailable();
 /// Deliberately absent from kernel builds - a running kernel never
 /// detaches the sealed store (that would reopen the public-key fallback).
 void AuthSealedResetForTest();
+
+/// Host tests only: copy the RAM-only default store (the sealed envelope the
+/// default backend keeps in memory) into `out`; returns its length, 0 when
+/// empty or `cap` is too small.
+u32 AuthRamStoreCopyForTest(u8* out, u32 cap);
+
+/// Host tests only: replace the RAM-only default store with `data` (a
+/// pre-existing store from an earlier boot). False if it does not fit.
+bool AuthRamStoreSetForTest(const u8* data, u32 len);
 #endif
 
 /// Clear the built-in persisted sealed store (test helper for simulating a

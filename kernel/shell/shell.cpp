@@ -173,6 +173,8 @@ static_assert(duetos::drivers::video::kMuxHistoryDepth == kHistoryCap,
 void ShellInit()
 {
     duetos::drivers::video::ConsoleMuxInit();
+    // AuthDeleteUser of the logged-in account ends its session without a logout: wipe the same residue.
+    duetos::core::AuthSetSessionWipeHook(&ShellHistorySecureWipe);
     // Pipe stages publish private tmpfs files keyed by the calling task's
     // chain (shell_pipe.h); without this, TmpFsWritePrivate refuses.
     duetos::fs::TmpFsSetCallerKeyFn(&ShellChainKey);

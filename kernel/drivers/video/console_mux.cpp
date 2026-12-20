@@ -1,5 +1,7 @@
 #include "drivers/video/console_mux.h"
 
+#include "crypto/wipe.h"
+
 namespace duetos::drivers::video
 {
 
@@ -57,22 +59,22 @@ bool StrEqBounded(const char* a, const char* b, u32 cap)
 
 void ResetSlot(ConsoleMuxSession& s)
 {
+    // Zero every byte, not just the first: a closed slot keeps its storage until reuse, and the old
+    // session's output and command lines would otherwise stay readable as memory residue.
+    duetos::crypto::VolatileZero(s.out_ring, sizeof(s.out_ring));
+    duetos::crypto::VolatileZero(s.edit_buf, sizeof(s.edit_buf));
+    duetos::crypto::VolatileZero(s.history, sizeof(s.history));
+    duetos::crypto::VolatileZero(s.name, sizeof(s.name));
     s.id = kConsoleSessionInvalid;
     s.open = false;
     s.in_sink = false;
-    s.name[0] = '\0';
     s.out_head = 0u;
     s.out_len = 0u;
     s.out_total_bytes = 0u;
-    s.edit_buf[0] = '\0';
     s.edit_len = 0u;
     s.history_head = 0u;
     s.history_count = 0u;
     s.history_cursor = 0u;
-    for (u32 i = 0u; i < kMuxHistoryDepth; ++i)
-    {
-        s.history[i][0] = '\0';
-    }
     s.sink = nullptr;
     s.sink_ctx = nullptr;
 }

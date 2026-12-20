@@ -336,6 +336,111 @@ bool VerifyAdmin(const std::string& pw)
                                                : AuthVerify("admin", pw.c_str());
 }
 
+constexpr const char* kLegacyPublicSealKey = "duetos-auth-boot-seal-v1";
+
+// LG-auth-store-seal B2: the default (no custom backend) RAM store is sealed under a per-boot random key,
+// never the compiled-in literal, and still reloads within the boot.
+void TestRamStoreNotSealedUnderPublicKey()
+{
+    using namespace duetos::core;
+    ResetCleanAuth();
+    EXPECT_TRUE(AuthAddUser("lgseal", "lgseal-pw-1", AuthRole::User));
+    EXPECT_TRUE(AuthSavePersisted());
+    u8 blob[8192];
+    const u32 len = AuthRamStoreCopyForTest(blob, sizeof(blob));
+    EXPECT_TRUE(len > 0u);
+    // Anyone who reads the source can derive the literal: it must not open the store.
+    EXPECT_FALSE(AuthImportSnapshot(kLegacyPublicSealKey, blob, len));
+    // Same boot: the store still reloads (the per-boot key is kept for this boot).
+    EXPECT_TRUE(AuthLoadPersisted());
+    AccountView v{};
+    EXPECT_TRUE(AuthAccountByName("lgseal", &v));
+    // A forged store sealed under the public literal is not what a later save leaves behind.
+    AuthClearPersistedForTest();
+    EXPECT_EQ(AuthRamStoreCopyForTest(blob, sizeof(blob)), 0u);
+    ResetCleanAuth();
+}
+
+// A store from an earlier boot can only carry the legacy public key: it is still adopted (so an upgrade does
+// not lock accounts out), and the next save no longer uses the literal.
+void TestLegacyPublicKeyStoreAdopted()
+{
+    using namespace duetos::core;
+    ResetCleanAuth();
+    EXPECT_TRUE(AuthAddUser("legacyadm", "legacyadm-pw-1", AuthRole::Admin));
+    AuthSnapshotParams params{};
+    params.memory_kib = 16;
+    params.time_cost = 1;
+    params.parallelism = 1;
+    u8 env[8192];
+    u32 env_len = 0;
+    EXPECT_TRUE(AuthExportSnapshot(kLegacyPublicSealKey, params, env, sizeof(env), &env_len));
+    EXPECT_TRUE(env_len > 0u);
+    // Fresh boot (no per-boot key yet) holding that older store.
+    AuthClearPersistedForTest();
+    EXPECT_TRUE(AuthRamStoreSetForTest(env, env_len));
+    AuthInit();
+    AccountView v{};
+    EXPECT_TRUE(AuthAccountByName("legacyadm", &v));
+    // The next save re-seals under the per-boot key, never the literal.
+    EXPECT_TRUE(AuthSavePersisted());
+    u8 blob[8192];
+    const u32 len = AuthRamStoreCopyForTest(blob, sizeof(blob));
+    EXPECT_TRUE(len > 0u);
+    EXPECT_FALSE(AuthImportSnapshot(kLegacyPublicSealKey, blob, len));
+    EXPECT_TRUE(AuthLoadPersisted());
+    AuthClearPersistedForTest();
+    ResetCleanAuth();
+}
+
+int g_wipe_hook_calls = 0;
+void RecordSessionWipe()
+{
+    ++g_wipe_hook_calls;
+}
+
+// LG-auth-store-seal w3s-e2: deleting the logged-in account ends its session without a logout, so the wipe
+// hook (shell history + console output) must run; deleting anyone else must not.
+void TestDeletingSessionUserFiresWipeHook()
+{
+    using namespace duetos::core;
+    ResetCleanAuth();
+    g_wipe_hook_calls = 0;
+    AuthSetSessionWipeHook(&RecordSessionWipe);
+    EXPECT_TRUE(AuthAddUser("wipeme", "wipeme-pw-1", AuthRole::User));
+    EXPECT_TRUE(AuthAddUser("bystander", "bystander-pw-1", AuthRole::User));
+    EXPECT_TRUE(AuthLogin("wipeme", "wipeme-pw-1"));
+    EXPECT_TRUE(AuthDeleteUser("bystander"));
+    EXPECT_EQ(g_wipe_hook_calls, 0);
+    EXPECT_TRUE(AuthDeleteUser("wipeme"));
+    EXPECT_FALSE(AuthCurrentSession().active);
+    EXPECT_EQ(g_wipe_hook_calls, 1);
+    AuthSetSessionWipeHook(nullptr);
+    ResetCleanAuth();
+}
+
+// LG-auth-store-seal U3: a failed save is recorded and surfaced, and cleared by the next success.
+void TestSaveFailureIsRecorded()
+{
+    using namespace duetos::core;
+    MockAuthStore store{};
+    AuthPersistenceBackend backend{&MockAuthRead, &MockAuthWrite, &MockAuthSealKey, &store};
+    AuthSetPersistenceBackend(&backend);
+    AuthInit();
+    EXPECT_FALSE(AuthLastSaveFailed());
+    const u32 before = AuthSaveFailureCount();
+    store.fail_writes = true;
+    EXPECT_TRUE(AuthAddUser("unsaved", "unsaved-pw-1", AuthRole::User)); // RAM change stands
+    EXPECT_TRUE(AuthLastSaveFailed());
+    EXPECT_TRUE(AuthSaveFailureCount() > before);
+    store.fail_writes = false;
+    EXPECT_TRUE(AuthSetRole("unsaved", AuthRole::Guest));
+    EXPECT_FALSE(AuthLastSaveFailed());
+    AuthSetPersistenceBackend(nullptr);
+    AuthClearPersistedForTest();
+    ResetCleanAuth();
+}
+
 void TestSnapshotExportImportAndTamper()
 {
     using namespace duetos::core;
@@ -2410,6 +2515,10 @@ void TestSelfTestsAndLockContract()
 #if !defined(DUETOS_W2G_AUTH_WINDOW_TEST)
 int main()
 {
+    TestRamStoreNotSealedUnderPublicKey();
+    TestLegacyPublicKeyStoreAdopted();
+    TestDeletingSessionUserFiresWipeHook();
+    TestSaveFailureIsRecorded();
     TestSnapshotExportImportAndTamper();
     TestCraftedDautPayloadRejection();
     TestPersistRoundTripAcrossReboot();

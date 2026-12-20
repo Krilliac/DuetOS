@@ -13,6 +13,13 @@
 
 ## Overview
 
+> The RAM-only store the kernel keeps before the sealed volume attaches is sealed under a per-boot CSPRNG key
+> (fails closed while the RNG is unseeded), never `kAuthDefaultBootSealKey`. That literal remains only as a
+> legacy read key: on a fresh boot it adopts a store written by an older image, and the adopted table is treated
+> as forgeable (admins must change their password at migration). A failed save of the account table is recorded
+> (`AuthLastSaveFailed`) and shown by `useradd`, `userdel` and `passwd`. Deleting the logged-in account runs the
+> session wipe hook (shell history, line buffers, console output rings), like a logout.
+
 Before this slice the account table was persisted under a key every
 DuetOS image knows (`kAuthDefaultBootSealKey`), so anyone with the disk
 could forge accounts. Sealing slice 4 moves it to `AUTH.DUE` on the

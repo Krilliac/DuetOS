@@ -252,6 +252,13 @@ bool LegacyWrite(const char*, const u8* data, u32 len, void* ctx)
 }
 
 LegacyStore g_legacy;
+
+// The pre-slice-4 store was sealed under the compiled-in public literal; model it with a backend that
+// still supplies that literal (the kernel's own default no longer does).
+const char* LegacyPublicKey(void*)
+{
+    return "duetos-auth-boot-seal-v1";
+}
 Fake g_disk;
 seal::SealUnlocked g_key{};
 seal::SealScratch* g_scratch = new seal::SealScratch{};
@@ -301,7 +308,7 @@ void FreshMachine()
     g_fake = &g_disk;
     g_legacy = LegacyStore{};
     AuthSealedResetForTest();
-    AuthPersistenceBackend backend{LegacyRead, LegacyWrite, nullptr, &g_legacy};
+    AuthPersistenceBackend backend{LegacyRead, LegacyWrite, LegacyPublicKey, &g_legacy};
     AuthSetPersistenceBackend(&backend);
     AuthClearPersistedForTest();
     AuthInit();

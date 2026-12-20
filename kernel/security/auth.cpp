@@ -220,7 +220,18 @@ u64 NextAccountIdLocked()
 }
 
 constexpr u32 kAuthPersistedEnvelopeCap = 4096;
+// Legacy PUBLIC seal key. Never used to write: a store sealed under it is forgeable by anyone who reads this
+// source. It is still tried on the first load of a boot, only to adopt a store written before the per-boot
+// key existed (the adopted table is then flagged forgeable: g_restored_public_key).
 constexpr const char* kAuthDefaultBootSealKey = "duetos-auth-boot-seal-v1";
+
+// Per-boot CSPRNG key for the RAM-only store when no custom backend supplies a key (the durable store is the
+// sealed S4 store, whose key is K_auth). Hex text because the seal path takes a password string. Guarded by
+// g_auth_lock.
+constexpr u32 kAuthBootKeyRawBytes = 32;
+constexpr u32 kAuthBootKeyHexChars = kAuthBootKeyRawBytes * 2;
+char g_boot_seal_key[kAuthBootKeyHexChars + 1] = {};
+bool g_boot_seal_key_ready = false;
 
 AuthPersistenceBackend g_custom_backend{};
 bool g_has_custom_backend = false;
@@ -244,6 +255,13 @@ AuthSealedStore g_sealed_store{};
 // yet). Cleared when an admin replaces the store. Guarded by g_auth_lock.
 bool g_sealed_store_unusable = false;
 bool g_restored_public_key = false;
+// The latest AuthSavePersisted failed (cleared by the next success), and how many have failed this boot. A
+// mutation's own caller cannot undo the RAM change, so the failure is recorded here and surfaced
+// (AuthLastSaveFailed) instead of being discarded. Guarded by g_auth_lock.
+// Hook run by AuthDeleteUser after it ends the deleted user's own session (AuthSetSessionWipeHook).
+AuthSessionWipeHook g_session_wipe_hook = nullptr;
+bool g_last_save_failed = false;
+u32 g_save_failure_count = 0;
 
 // In-kernel sealed snapshot fallback store (used when RamVol is unavailable
 // or in host tests without a custom backend).
@@ -303,6 +321,19 @@ struct ScopedZeroFree
 
     ScopedZeroFree(const ScopedZeroFree&) = delete;
     ScopedZeroFree& operator=(const ScopedZeroFree&) = delete;
+};
+
+// Zeroes a stack buffer on every exit path (no free).
+struct ScopedStackZero
+{
+    void* ptr;
+    usize bytes;
+
+    ScopedStackZero(void* p, usize b) : ptr(p), bytes(b) {}
+    ~ScopedStackZero() { SecureZero(ptr, bytes); }
+
+    ScopedStackZero(const ScopedStackZero&) = delete;
+    ScopedStackZero& operator=(const ScopedStackZero&) = delete;
 };
 
 void StrCopy(char* dst, const char* src, u32 cap)
@@ -832,7 +863,71 @@ void SnapshotBackend(bool* out_has_custom, AuthPersistenceBackend* out_backend)
     *out_backend = g_custom_backend;
 }
 
-const char* ResolveSealKey(bool has_custom, const AuthPersistenceBackend& backend)
+// Copy the per-boot key out when one exists. False on a fresh boot (nothing written yet).
+bool CopyBootSealKeyIfReady(char out_key[kAuthBootKeyHexChars + 1])
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    if (!g_boot_seal_key_ready)
+    {
+        return false;
+    }
+    for (u32 i = 0; i <= kAuthBootKeyHexChars; ++i)
+    {
+        out_key[i] = g_boot_seal_key[i];
+    }
+    return true;
+}
+
+// Create (once per boot) and copy out the per-boot key. Fails closed, returning false, while the kernel RNG is
+// unseeded: a key drawn from an unseeded pool is guessable. Never called under g_auth_lock (RNG work).
+bool EnsureBootSealKey(char out_key[kAuthBootKeyHexChars + 1])
+{
+    if (CopyBootSealKeyIfReady(out_key))
+    {
+        return true;
+    }
+    if (!duetos::core::RandomIsSeeded())
+    {
+        duetos::security::PersistenceArmDeferredSeal();
+        if (!duetos::core::RandomIsSeeded())
+        {
+            return false;
+        }
+    }
+    u8 raw[kAuthBootKeyRawBytes];
+    duetos::core::RandomFillBytes(raw, sizeof(raw));
+    static constexpr char kHex[] = "0123456789abcdef";
+    char hex[kAuthBootKeyHexChars + 1];
+    for (u32 i = 0; i < kAuthBootKeyRawBytes; ++i)
+    {
+        hex[i * 2] = kHex[(raw[i] >> 4) & 0x0Fu];
+        hex[i * 2 + 1] = kHex[raw[i] & 0x0Fu];
+    }
+    hex[kAuthBootKeyHexChars] = '\0';
+    SecureZero(raw, sizeof(raw));
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        if (!g_boot_seal_key_ready)
+        {
+            for (u32 i = 0; i <= kAuthBootKeyHexChars; ++i)
+            {
+                g_boot_seal_key[i] = hex[i];
+            }
+            g_boot_seal_key_ready = true;
+        }
+        for (u32 i = 0; i <= kAuthBootKeyHexChars; ++i)
+        {
+            out_key[i] = g_boot_seal_key[i];
+        }
+    }
+    SecureZero(hex, sizeof(hex));
+    return true;
+}
+
+// Key for WRITING the RAM-only store: the custom backend's key, else the per-boot key. nullptr (fail closed)
+// when neither exists. `buf` backs the per-boot key text; the caller zeroes it.
+const char* ResolveWriteSealKey(bool has_custom, const AuthPersistenceBackend& backend,
+                                char buf[kAuthBootKeyHexChars + 1])
 {
     if (has_custom && backend.seal_key != nullptr)
     {
@@ -842,6 +937,31 @@ const char* ResolveSealKey(bool has_custom, const AuthPersistenceBackend& backen
             return k;
         }
     }
+    return EnsureBootSealKey(buf) ? buf : nullptr;
+}
+
+// Key for READING the RAM-only store: the custom key, else this boot's key once one exists. On a fresh boot
+// (no key yet) any store found was not written by this boot, so the legacy public key is the only one it can
+// carry; `*out_public` then says the adopted table is forgeable.
+const char* ResolveReadSealKey(bool has_custom, const AuthPersistenceBackend& backend,
+                               char buf[kAuthBootKeyHexChars + 1], bool* out_public)
+{
+    *out_public = false;
+    if (has_custom && backend.seal_key != nullptr)
+    {
+        const char* k = backend.seal_key(backend.ctx);
+        if (k != nullptr && k[0] != '\0')
+        {
+            // A backend that still supplies the public literal gets the same forgeable-source treatment.
+            *out_public = StrEqual(k, kAuthDefaultBootSealKey);
+            return k;
+        }
+    }
+    if (CopyBootSealKeyIfReady(buf))
+    {
+        return buf;
+    }
+    *out_public = true;
     return kAuthDefaultBootSealKey;
 }
 
@@ -1934,6 +2054,21 @@ bool AuthDeleteUser(const char* username)
         return false;
     }
 
+    if (was_session_user)
+    {
+        // The deleted user's session ended without a logout: its shell history, line buffers and console
+        // output must not reach the next user. Outside g_auth_lock; the hook takes shell/console locks.
+        AuthSessionWipeHook wipe = nullptr;
+        {
+            duetos::sync::SpinLockGuard guard(g_auth_lock);
+            wipe = g_session_wipe_hook;
+        }
+        if (wipe != nullptr)
+        {
+            wipe();
+        }
+    }
+
     // RBAC memberships are keyed by name: they go with the account, or the
     // next account created under this name would inherit its roles. Runs
     // after g_auth_lock is dropped (order: never g_auth_lock -> g_rbac_lock);
@@ -2803,6 +2938,12 @@ void AuthSetSessionChangeHook(AuthSessionChangeHook hook)
     g_session_change_hook = hook;
 }
 
+void AuthSetSessionWipeHook(AuthSessionWipeHook hook)
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    g_session_wipe_hook = hook;
+}
+
 void AuthSetPersistenceBackend(const AuthPersistenceBackend* backend)
 {
     duetos::sync::SpinLockGuard guard(g_auth_lock);
@@ -2818,7 +2959,34 @@ void AuthSetPersistenceBackend(const AuthPersistenceBackend* backend)
 
 bool AuthSavePersisted()
 {
-    return SavePersistedImpl(false);
+    const bool ok = SavePersistedImpl(false);
+    bool newly_failed = false;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        newly_failed = !ok && !g_last_save_failed;
+        g_last_save_failed = !ok;
+        if (!ok)
+        {
+            ++g_save_failure_count;
+        }
+    }
+    if (newly_failed)
+    {
+        KLOG_WARN("auth", "account store save failed; the change is in RAM only until a save succeeds");
+    }
+    return ok;
+}
+
+bool AuthLastSaveFailed()
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    return g_last_save_failed;
+}
+
+u32 AuthSaveFailureCount()
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    return g_save_failure_count;
 }
 
 namespace
@@ -2912,7 +3080,12 @@ bool SavePersistedHeld(bool replace_unreadable, const ReplaceAuthority* authorit
     bool has_custom = false;
     AuthPersistenceBackend backend{};
     SnapshotBackend(&has_custom, &backend);
-    const char* seal_key = ResolveSealKey(has_custom, backend);
+    char boot_key_buf[kAuthBootKeyHexChars + 1] = {};
+    const char* seal_key = ResolveWriteSealKey(has_custom, backend, boot_key_buf);
+    if (seal_key == nullptr)
+    {
+        return false; // unseeded RNG and no custom key: never seal under a constant
+    }
 
     AuthSnapshotParams params{};
     params.memory_kib = 16;
@@ -2920,6 +3093,7 @@ bool SavePersistedHeld(bool replace_unreadable, const ReplaceAuthority* authorit
     params.parallelism = 1;
     u32 written = 0;
     bool ok = SealSnapshotPlain(plain, payload_bytes, seal_key, params, envelope, kAuthPersistedEnvelopeCap, &written);
+    SecureZero(boot_key_buf, sizeof(boot_key_buf));
     if (ok && written > 0 && written <= kAuthPersistedEnvelopeCap)
     {
         if (has_custom)
@@ -2990,7 +3164,10 @@ PersistLoad LoadPersistedImpl()
     bool has_custom = false;
     AuthPersistenceBackend backend{};
     SnapshotBackend(&has_custom, &backend);
-    const char* seal_key = ResolveSealKey(has_custom, backend);
+    char boot_key_buf[kAuthBootKeyHexChars + 1] = {};
+    bool key_is_public = false;
+    const char* seal_key = ResolveReadSealKey(has_custom, backend, boot_key_buf, &key_is_public);
+    ScopedStackZero key_guard{boot_key_buf, sizeof(boot_key_buf)};
 
     u8* envelope = static_cast<u8*>(duetos::mm::KMalloc(kAuthPersistedEnvelopeCap));
     if (envelope == nullptr)
@@ -3025,7 +3202,7 @@ PersistLoad LoadPersistedImpl()
     {
         return PersistLoad::Unreadable;
     }
-    if (StrEqual(seal_key, kAuthDefaultBootSealKey))
+    if (key_is_public)
     {
         // Adopted under the public constant: anyone could have written it.
         duetos::sync::SpinLockGuard guard(g_auth_lock);
@@ -3211,6 +3388,35 @@ void AuthSealedResetForTest()
     g_sealed_store = AuthSealedStore{};
     g_sealed_store_unusable = false;
 }
+
+u32 AuthRamStoreCopyForTest(u8* out, u32 cap)
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    if (out == nullptr || g_fallback_sealed_len == 0 || g_fallback_sealed_len > cap)
+    {
+        return 0;
+    }
+    for (u32 i = 0; i < g_fallback_sealed_len; ++i)
+    {
+        out[i] = g_fallback_sealed_blob[i];
+    }
+    return g_fallback_sealed_len;
+}
+
+bool AuthRamStoreSetForTest(const u8* data, u32 len)
+{
+    if (data == nullptr || len == 0 || len > kAuthPersistedEnvelopeCap)
+    {
+        return false;
+    }
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    for (u32 i = 0; i < len; ++i)
+    {
+        g_fallback_sealed_blob[i] = data[i];
+    }
+    g_fallback_sealed_len = len;
+    return true;
+}
 #endif
 
 void AuthClearPersistedForTest()
@@ -3221,6 +3427,8 @@ void AuthClearPersistedForTest()
         duetos::sync::SpinLockGuard guard(g_auth_lock);
         g_fallback_sealed_len = 0;
         SecureZero(g_fallback_sealed_blob, kAuthPersistedEnvelopeCap);
+        SecureZero(g_boot_seal_key, sizeof(g_boot_seal_key));
+        g_boot_seal_key_ready = false;
     }
 #if !defined(DUETOS_HOST_TEST)
     (void)duetos::fs::RamVolUnlink(kAuthPersistedPath);

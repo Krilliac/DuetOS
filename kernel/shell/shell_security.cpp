@@ -451,6 +451,21 @@ void CmdUnlock(u32 argc, char** argv)
     ConsoleWriteln(argv[1]);
 }
 
+// The account mutators keep their RAM change when the durable save fails; say so instead of
+// reporting a plain success.
+namespace
+{
+void WarnIfAuthSaveFailed(const char* cmd)
+{
+    if (duetos::core::AuthLastSaveFailed())
+    {
+        ConsoleWrite(cmd);
+        ConsoleWriteln(": WARNING: NOT SAVED; THE CHANGE IS IN MEMORY ONLY AND WILL BE LOST AT REBOOT");
+    }
+}
+
+} // namespace
+
 void CmdUseradd(u32 argc, char** argv)
 {
     if (!ShellLineIsAdmin())
@@ -475,6 +490,7 @@ void CmdUseradd(u32 argc, char** argv)
     ConsoleWrite(" [");
     ConsoleWrite(RoleName(role));
     ConsoleWriteln("]");
+    WarnIfAuthSaveFailed("USERADD");
 }
 
 void CmdUserdel(u32 argc, char** argv)
@@ -500,6 +516,10 @@ void CmdUserdel(u32 argc, char** argv)
     {
         // Neither the account table nor RBAC.DUE is written in this state.
         ConsoleWriteln("USERDEL: NOT SAVED: AUTH STORE UNREADABLE; THIS BOOT ONLY (ADMIN: UNLOCK --AUTH-STORE)");
+    }
+    else
+    {
+        WarnIfAuthSaveFailed("USERDEL");
     }
 }
 
@@ -544,6 +564,7 @@ void CmdPasswd(u32 argc, char** argv)
             return;
         }
         ConsoleWriteln("PASSWD: PASSWORD UPDATED");
+        WarnIfAuthSaveFailed("PASSWD");
         return;
     }
     if (argc == 4)
@@ -566,6 +587,7 @@ void CmdPasswd(u32 argc, char** argv)
         ConsoleWrite("PASSWD: PASSWORD FOR ");
         ConsoleWrite(argv[1]);
         ConsoleWriteln(" UPDATED");
+        WarnIfAuthSaveFailed("PASSWD");
         return;
     }
     ConsoleWriteln("PASSWD: USAGE:");

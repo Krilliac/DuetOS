@@ -385,10 +385,10 @@ inline bool ShellMuxSwitchLive(duetos::drivers::video::ConsoleSessionId sid, con
 /// edit buffer (`view.input`), and every open console session's saved
 /// history ring and saved `edit_buf` through volatile stores so the zeroing
 /// is never dead-store eliminated, then resets their lengths and counters.
+/// Also zeroes each open session's console output ring (`out_ring`).
 /// Closed mux slots are skipped because `ConsoleMuxGetSession` returns null
-/// for closed slots; `ResetSlot` NUL-terminates only the first byte and
-/// resets counts so closed slots are unreachable via recall, while prior
-/// bytes remain as memory residue until the slot is reused.
+/// for closed slots; `ResetSlot` zeroes the whole slot when it closes, so a
+/// closed slot holds no residue.
 inline void ShellMuxWipeAllHistory(const ShellSessionLiveView& view) noexcept
 {
     using namespace duetos::drivers::video;
@@ -411,6 +411,10 @@ inline void ShellMuxWipeAllHistory(const ShellSessionLiveView& view) noexcept
         sess->history_cursor = 0u;
         duetos::crypto::VolatileZero(sess->edit_buf, sizeof(sess->edit_buf));
         sess->edit_len = 0u;
+        // Terminal output can echo what the ended user typed or read; drop it with the history.
+        duetos::crypto::VolatileZero(sess->out_ring, sizeof(sess->out_ring));
+        sess->out_head = 0u;
+        sess->out_len = 0u;
     }
 }
 
