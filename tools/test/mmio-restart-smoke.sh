@@ -29,7 +29,7 @@ set -euo pipefail
 
 PRESET="${DUETOS_PRESET:-x86_64-debug}"
 TIMEOUT_SECS="${DUETOS_TIMEOUT:-240}"
-REQUIRED_DOMAINS=(ahci nvme drivers/net drivers/audio drivers/gpu framebuffer)
+REQUIRED_DOMAINS=(pci ahci nvme sdhci drivers/net drivers/usb/xhci drivers/virtio drivers/audio drivers/gpu framebuffer)
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"

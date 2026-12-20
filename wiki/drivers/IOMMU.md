@@ -279,8 +279,13 @@ Passthrough and Off are unchanged; with no IOMMU or translation inactive every
   IOMMU_VENDOR=intel|amd|none tools/test/iommu-smoke.sh`, plus the
   `IOMMU_MODE=passthrough` and `IOMMU_VIRTIO_PLATFORM=0` negative controls.
   CI runs the default (`IOMMU_VENDOR=intel`, no strict/intremap) as a
-  `build.yml` `tool-smokes` leg; the strict, intremap, AMD and negative-control
-  variants are run by hand.
+  `build.yml` `tool-smokes` leg, plus two strict Intel legs:
+  `iommu-bridge-alias-smoke.sh` and `iommu-fault-probe-smoke.sh`
+  (`IOMMU_STRICT=1 IOMMU_FAULT_PROBE=1`). The intremap, AMD and
+  negative-control variants are run by hand. GAP: the AMD strict and AMD
+  fault-probe legs are not CI legs, because QEMU's amd-iommu enforces
+  translation only with `dma-remap=on` (10.2+); add them once the CI
+  runner's QEMU is that new.
 
 ## AMD-Vi event-log interrupt
 
@@ -303,7 +308,9 @@ is eligible (Intel, `iommu=off`, failed enable).
 - The IRQ path writes no serial. I/O page faults go to the fault ring;
   other events are kept and printed by the next `AmdViPollEvents`
   (`(drained at irq ...)`), together with a one-shot
-  `[amdvi] event irq delivered vector=..` sentinel.
+  `[amdvi] event irq delivered vector=..` sentinel and, once the handler
+  has drained a page fault record, a one-shot
+  `[amdvi] event irq drained fault records=<n>` line.
 - The IRQ captures into the fault ring (no hardware event-log overflow);
   reporting stays at heartbeat cadence, same as VT-d, and ring-lap drops
   stay counted.
@@ -315,8 +322,12 @@ is eligible (Intel, `iommu=off`, failed enable).
   that the probe's fault came through it: QEMU raises the same MSI for every
   `COMPLETION_WAIT` with the i bit (the kernel sets it on every flush wait)
   even with Control.ComWaitIntEn clear, so strict runs without any fault
-  print it too. The IRQ drain path itself is covered by the host test. The
-  smoke passes `dma-remap=on`
+  print it too. The fault-specific proof is the second one-shot line,
+  `[amdvi] event irq drained fault records=<n>`: `AmdViEventIrqFaultCount`
+  counts IO_PAGE_FAULT records drained by the interrupt handler itself (a
+  poll-drained record does not count), and the AMD probe legs require
+  n > 0. The host test covers the same counter. The smoke passes
+  `dma-remap=on`
   (QEMU 10.2+) or `pt=off` (QEMU 9.2/10.0) so the emulator really translates
   the AHCI's DMA. On QEMU 10.2.0 .. 11.1.x the probe verdict is BLOCKED and
   the smoke matches the fault by requester id, not address (GAP below).
