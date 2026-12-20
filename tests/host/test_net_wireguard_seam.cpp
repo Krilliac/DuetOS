@@ -260,8 +260,8 @@ void TestInputDatagramGarbage()
 {
     Setup(false);
     u8 junk[32] = {};
-    EXPECT_TRUE(InputDatagram(kA, junk, 4, kIpB, kPortB, 1000, kSink) == WgStatus::InvalidArg);   // short
-    EXPECT_TRUE(InputDatagram(kA, junk, 32, kIpB, kPortB, 1000, kSink) == WgStatus::InvalidArg);  // type 0
+    EXPECT_TRUE(InputDatagram(kA, junk, 4, kIpB, kPortB, 1000, kSink) == WgStatus::InvalidArg);  // short
+    EXPECT_TRUE(InputDatagram(kA, junk, 32, kIpB, kPortB, 1000, kSink) == WgStatus::InvalidArg); // type 0
     junk[0] = kWgMsgTransport;
     junk[2] = 1; // reserved bytes must be zero
     EXPECT_TRUE(InputDatagram(kA, junk, 32, kIpB, kPortB, 1000, kSink) == WgStatus::InvalidArg);
@@ -326,8 +326,10 @@ void TestServiceTimersRekey()
     // After REKEY_AFTER_TIME the initiator renews.
     ServiceTimers(1000 + kRekeyAfterTimeTicks + 1, kSink);
     EXPECT_TRUE(PeerNeedsRekey(kA, 0));
-    EXPECT_EQ(g_q_count, 1u);
+    EXPECT_EQ(g_q_count, 2u); // both ends age out together, so each sends one initiation
     EXPECT_EQ(g_q[0].len, static_cast<u64>(kWgMsgInitiationBytes));
+    EXPECT_EQ(g_q[1].len, static_cast<u64>(kWgMsgInitiationBytes));
+    EXPECT_TRUE(g_q[0].from != g_q[1].from);
 }
 
 void TestEndpointAccessors()

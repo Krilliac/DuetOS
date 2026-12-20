@@ -1656,8 +1656,7 @@ u16 InterfaceListenPort(u32 iface_id)
 
 bool GetPeerEndpoint(u32 iface_id, u32 peer_idx, Ipv4Address* out_ip, u16* out_port)
 {
-    if (iface_id >= kWgMaxInterfaces || peer_idx >= kWgMaxPeersPerInterface || out_ip == nullptr ||
-        out_port == nullptr)
+    if (iface_id >= kWgMaxInterfaces || peer_idx >= kWgMaxPeersPerInterface || out_ip == nullptr || out_port == nullptr)
     {
         return false;
     }
@@ -1737,8 +1736,7 @@ WgStatus SealAndSend(u32 iface_id, u32 peer_idx, const u8* pt, u64 pt_len, Ipv4A
     {
         return st;
     }
-    return sink.send_udp(sink.ctx, iface_id, dst_ip, dst_port, out, out_len) ? WgStatus::Ok
-                                                                              : WgStatus::TransportFailed;
+    return sink.send_udp(sink.ctx, iface_id, dst_ip, dst_port, out, out_len) ? WgStatus::Ok : WgStatus::TransportFailed;
 }
 
 void ReplyCookie(u32 iface_id, const u8* pkt, u64 pkt_len, Ipv4Address src_ip, u16 src_port, u64 now_ticks,
@@ -1800,7 +1798,7 @@ WgStatus InputDatagram(u32 iface_id, const u8* pkt, u64 pkt_len, Ipv4Address src
             return rs;
         }
         return sink.send_udp(sink.ctx, iface_id, src_ip, src_port, resp, sizeof(resp)) ? WgStatus::Ok
-                                                                                        : WgStatus::TransportFailed;
+                                                                                       : WgStatus::TransportFailed;
     }
     case kWgMsgResponse:
     {
