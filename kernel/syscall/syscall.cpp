@@ -312,22 +312,43 @@ u64 LookupThreadHandleTid(Process* caller, u64 handle)
     return 0;
 }
 
+// Result of re-checking debug authority over the Process that owns a TID.
+//   Allowed - owner is the caller, or ProcessMayDebug(caller, owner) holds.
+//   Denied  - owner is live but the subset rule refuses, or the owner is
+//             tearing down (runtime access unavailable). Fail closed.
+//   Gone    - no live user task holds `tid` (missing, Dead, or a kernel-only
+//             task with no Process). TIDs are immutable and never reused, so
+//             a Gone TID behind an already-validated handle names a thread
+//             that has exited: there is no live authority left to transfer.
+//             Consumers must NOT call a scheduler primitive on Gone and must
+//             treat it as "not allowed" wherever a new handle is being minted
+//             (SYS_THREAD_OPEN), since Gone also covers kernel-only tasks.
+enum class ThreadOwnerAccess : u8
+{
+    Allowed,
+    Denied,
+    Gone,
+};
+
 // Re-evaluate the debug-access subset rule against the Process that owns `tid`
 // NOW. Local thread handles resolve to the caller itself (always allowed);
 // foreign ones must not outlive the authority that opened them. Fails closed
-// when the TID has no live user owner or the owner is tearing down.
-bool ThreadOwnerMayBeDebugged(Process* caller, u64 tid)
+// (Denied) when the owner is tearing down; reports Gone, distinct from Denied,
+// when the TID has no live user owner so an exited thread behind a valid
+// handle surfaces as STATUS_INVALID_HANDLE / already-dead rather than as an
+// authority denial.
+ThreadOwnerAccess ThreadOwnerMayBeDebugged(Process* caller, u64 tid)
 {
     ScopedProcessRef owner_ref(sched::SchedFindProcessByTidRetained(tid));
     Process* owner = owner_ref.Get();
     if (owner == nullptr)
-        return false;
+        return ThreadOwnerAccess::Gone;
     if (owner == caller)
-        return true;
+        return ThreadOwnerAccess::Allowed;
     ScopedProcessRuntimeAccess owner_runtime(owner);
     if (!owner_runtime)
-        return false;
-    return ProcessMayDebug(caller, owner);
+        return ThreadOwnerAccess::Denied;
+    return ProcessMayDebug(caller, owner) ? ThreadOwnerAccess::Allowed : ThreadOwnerAccess::Denied;
 }
 
 // Win32 NTSTATUS values used by the cross-process VM family.
@@ -1585,7 +1606,16 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = kStatusInvalidHandle;
             return;
         }
-        if (!ThreadOwnerMayBeDebugged(caller, target_tid))
+        const ThreadOwnerAccess owner_access = ThreadOwnerMayBeDebugged(caller, target_tid);
+        if (owner_access == ThreadOwnerAccess::Gone)
+        {
+            // Valid handle, thread already exited: Windows treats
+            // already-dead as success. Do not reach SchedKillByTid
+            // (Gone also matches a live kernel-only task).
+            frame->rax = kStatusSuccess;
+            return;
+        }
+        if (owner_access != ThreadOwnerAccess::Allowed)
         {
             frame->rax = kStatusAccessDenied;
             return;
@@ -3910,7 +3940,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // non-reused TID. A Task* or owning Process reference must never
         // escape into the handle row. kCapDebug alone is not enough: a thread
         // handle unlocks SET_CONTEXT, i.e. the owner's authority.
-        if (!ThreadOwnerMayBeDebugged(caller, target_tid))
+        if (ThreadOwnerMayBeDebugged(caller, target_tid) != ThreadOwnerAccess::Allowed)
         {
             frame->rax = 0;
             return;
@@ -3970,7 +4000,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = static_cast<u64>(-1);
             return;
         }
-        if (!ThreadOwnerMayBeDebugged(caller, target_tid))
+        if (ThreadOwnerMayBeDebugged(caller, target_tid) != ThreadOwnerAccess::Allowed)
         {
             frame->rax = static_cast<u64>(-1);
             return;
@@ -4007,7 +4037,15 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = kStatusInvalidHandle;
             return;
         }
-        if (!ThreadOwnerMayBeDebugged(caller, target_tid))
+        const ThreadOwnerAccess owner_access = ThreadOwnerMayBeDebugged(caller, target_tid);
+        if (owner_access == ThreadOwnerAccess::Gone)
+        {
+            // Valid handle to an exited thread: same status the
+            // scheduler's NotFound/AlreadyDead maps to below.
+            frame->rax = kStatusInvalidHandle;
+            return;
+        }
+        if (owner_access != ThreadOwnerAccess::Allowed)
         {
             frame->rax = kStatusAccessDenied;
             return;

@@ -97,6 +97,25 @@ def main() -> int:
         if want not in seen:
             errors.append(f"syscall.cpp: expected case {want} not found")
 
+    # ThreadOwnerMayBeDebugged is three-state (Allowed / Denied / Gone). An exited thread behind a still-valid
+    # handle is Gone, not an authority denial: GET/SET_CONTEXT must report it as STATUS_INVALID_HANDLE (what the
+    # scheduler's NotFound/AlreadyDead maps to) while Denied stays STATUS_ACCESS_DENIED. SYS_THREAD_OPEN mints a
+    # new handle, so it must stay fail-closed on anything but Allowed (Gone also covers kernel-only tasks).
+    for labels, a, b in case_blocks(lines):
+        code = "\n".join(l for l in lines[a:b + 1] if not is_comment(l))
+        if "SYS_THREAD_GET_CONTEXT" in labels or "SYS_THREAD_SET_CONTEXT" in labels:
+            if not re.search(r"ThreadOwnerAccess::Gone\)\s*\{\s*frame->rax\s*=\s*kStatusInvalidHandle;", code):
+                errors.append("syscall.cpp case SYS_THREAD_GET/SET_CONTEXT: ThreadOwnerAccess::Gone must map to "
+                              "kStatusInvalidHandle")
+            if not re.search(r"!=\s*ThreadOwnerAccess::Allowed\)\s*\{\s*frame->rax\s*=\s*kStatusAccessDenied;",
+                             code):
+                errors.append("syscall.cpp case SYS_THREAD_GET/SET_CONTEXT: a non-Allowed owner must map to "
+                              "kStatusAccessDenied")
+        if "SYS_THREAD_OPEN" in labels:
+            if not re.search(r"ThreadOwnerMayBeDebugged\(caller, target_tid\)\s*!=\s*ThreadOwnerAccess::Allowed",
+                             code):
+                errors.append("syscall.cpp case SYS_THREAD_OPEN: must refuse every non-Allowed owner (fail closed)")
+
     for rel in ("kernel/subsystems/win32", "kernel/core"):
         for path in sorted((ROOT / rel).rglob("*.cpp")):
             flines = path.read_text(encoding="utf-8", errors="replace").split("\n")
