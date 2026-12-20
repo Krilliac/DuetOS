@@ -284,45 +284,121 @@ template <typename Visit> void ForEachByClass(Node* root, const char* cls, Visit
 // (ParseSelector + MatchesSelector).
 // ---------------------------------------------------------------------------
 
-// First descendant of `root` matching CSS selector list `sel` (document order), or null.
-Node* QueryFindFirst(Node* root, const char* sel, u32 selLen)
+// Cap a JS query call's CSS step pool by both kMaxQueryMatchSteps and the
+// interpreter's remaining stepBudget so a JS query loop cannot multiply CSS
+// work beyond the eval budget (S12).
+u32 QueryPoolStart(const Interp& I)
 {
+    const u64 cap = I.stepBudget < kMaxQueryMatchSteps ? I.stepBudget : kMaxQueryMatchSteps;
+    return static_cast<u32>(cap);
+}
+
+// Charge spent CSS selector steps plus visited DOM nodes against I.stepBudget
+// (mirroring RunRe in js/builtins.cpp). Reaching 0 raises an uncatchable Timeout.
+Result<void> ChargeQueryBudget(Interp& I, u32 poolStart, u32 poolRemaining, u32 visitedNodes)
+{
+    const u64 cssSpent = static_cast<u64>(poolStart - poolRemaining);
+    const u64 total = cssSpent + static_cast<u64>(visitedNodes);
+    const u64 charge = total > 0 ? total : 1u;
+    I.stepBudget = (I.stepBudget > charge) ? (I.stepBudget - charge) : 0;
+    if (I.stepBudget == 0)
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Timeout};
+    }
+    return {};
+}
+
+// First descendant of `root` matching CSS selector list `sel` (document order), or null.
+Result<Node*> QueryFindFirst(Interp& I, Node* root, const char* sel, u32 selLen)
+{
+    if (I.stepBudget == 0)
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Timeout};
+    }
     if (!root || !sel || selLen == 0)
-        return nullptr;
+    {
+        JS_TRY(ChargeQueryBudget(I, 0, 0, 1));
+        return static_cast<Node*>(nullptr);
+    }
     u8 selBuf[2048];
     Arena selArena(selBuf, sizeof(selBuf));
     SimpleSelector* parsed = ParseSelector(sel, selLen, selArena);
     if (!parsed)
-        return nullptr;
-    u32 guard = 0;
-    for (Node* c = NextInSubtree(root, root); c && guard < Arena::kMaxNodes; c = NextInSubtree(root, c), ++guard)
     {
-        if (c->kind == NodeKind::Element && MatchesSelector(parsed, c))
-            return c;
+        JS_TRY(ChargeQueryBudget(I, 0, 0, 1));
+        return static_cast<Node*>(nullptr);
     }
-    return nullptr;
+    const u32 poolStart = QueryPoolStart(I);
+    u32 pool = poolStart;
+    u32 visited = 0;
+    for (Node* c = NextInSubtree(root, root); c && visited < Arena::kMaxNodes; c = NextInSubtree(root, c))
+    {
+        ++visited;
+        const u64 spent = static_cast<u64>(poolStart - pool) + static_cast<u64>(visited);
+        if (spent >= I.stepBudget)
+            break;
+        if (c->kind == NodeKind::Element)
+        {
+            const u64 rem = I.stepBudget - spent;
+            const u32 allow = rem < pool ? static_cast<u32>(rem) : pool;
+            u32 candPool = allow;
+            const bool hit = MatchesSelectorBudgeted(parsed, c, candPool);
+            pool -= (allow - candPool);
+            if (hit)
+            {
+                JS_TRY(ChargeQueryBudget(I, poolStart, pool, visited));
+                return c;
+            }
+        }
+        if (static_cast<u64>(poolStart - pool) + visited >= I.stepBudget)
+            break;
+    }
+    JS_TRY(ChargeQueryBudget(I, poolStart, pool, visited));
+    return static_cast<Node*>(nullptr);
 }
 
 // Calls `visit(node)` for every descendant of `root` matching CSS selector
 // list `sel`, in document order, until `visit` returns false.
-template <typename Visit> void ForEachQueryMatch(Node* root, const char* sel, u32 selLen, Visit&& visit)
+template <typename Visit>
+Result<void> ForEachQueryMatch(Interp& I, Node* root, const char* sel, u32 selLen, Visit&& visit)
 {
+    if (I.stepBudget == 0)
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Timeout};
+    }
     if (!root || !sel || selLen == 0)
-        return;
+        return ChargeQueryBudget(I, 0, 0, 1);
     u8 selBuf[2048];
     Arena selArena(selBuf, sizeof(selBuf));
     SimpleSelector* parsed = ParseSelector(sel, selLen, selArena);
     if (!parsed)
-        return;
-    u32 guard = 0;
-    for (Node* c = NextInSubtree(root, root); c && guard < Arena::kMaxNodes; c = NextInSubtree(root, c), ++guard)
+        return ChargeQueryBudget(I, 0, 0, 1);
+    const u32 poolStart = QueryPoolStart(I);
+    u32 pool = poolStart;
+    u32 visited = 0;
+    for (Node* c = NextInSubtree(root, root); c && visited < Arena::kMaxNodes; c = NextInSubtree(root, c))
     {
-        if (c->kind == NodeKind::Element && MatchesSelector(parsed, c))
+        ++visited;
+        const u64 spent = static_cast<u64>(poolStart - pool) + static_cast<u64>(visited);
+        if (spent >= I.stepBudget)
+            break;
+        if (c->kind == NodeKind::Element)
         {
-            if (!visit(c))
-                return;
+            const u64 rem = I.stepBudget - spent;
+            const u32 allow = rem < pool ? static_cast<u32>(rem) : pool;
+            u32 candPool = allow;
+            const bool hit = MatchesSelectorBudgeted(parsed, c, candPool);
+            pool -= (allow - candPool);
+            if (hit && !visit(c))
+                break;
         }
+        if (static_cast<u64>(poolStart - pool) + visited >= I.stepBudget)
+            break;
     }
+    return ChargeQueryBudget(I, poolStart, pool, visited);
 }
 
 } // namespace
@@ -403,69 +479,169 @@ void RemoveAttribute(Node* el, const char* name)
     }
 }
 
-// Append `child` to `parent`, unlinking it from any current parent.
-// Returns false (the DOM's HierarchyRequestError) when the append would
-// make a node its own descendant.
-//
-// This check is not cosmetic spec conformance. Without it,
-//   var a = document.createElement('div'), b = document.createElement('div');
-//   a.appendChild(b); b.appendChild(a);
-// leaves a->firstChild == b and b->firstChild == a — a cyclic graph.
-// `a.appendChild(a)` does it in one line. The unlink step below detaches
-// the cycle from the document, so RelayoutFromDoc happens not to reach it,
-// but JS still holds a live reference and every element-scoped recursive
-// walker takes it as a ROOT: a.querySelector() -> LiteFindFirst,
-// a.querySelectorAll() / getElementsByTagName() -> LiteCollect / ForEachByTag.
-// Those recurse INFINITELY — not to some node cap — for a guaranteed
-// guard-page kernel stack overflow from three lines of page JS.
-bool AppendChild(Node* parent, Node* child)
+// Step up to the parent, or (at a <template>'s inert content fragment root)
+// to its owning <template> host (DOM host-including inclusive ancestor).
+Node* HostIncludingParent(const Node* n)
 {
-    if (parent == nullptr || child == nullptr || parent == child)
-    {
-        return false;
-    }
-    // Walk `parent`'s ancestors: if `child` is among them, the append would
-    // close a loop. The hop cap keeps this check itself terminating even if
-    // a cycle somehow already exists.
-    u32 hops = 0;
-    for (Node* a = parent; a != nullptr; a = a->parent)
-    {
-        if (a == child)
-        {
-            return false;
-        }
-        if (++hops > Arena::kMaxNodes)
-        {
-            return false;
-        }
-    }
+    if (!n)
+        return nullptr;
+    return n->parent ? n->parent : n->templateHost;
+}
 
-    // Unlink from a prior parent first.
-    if (child->parent)
+// True iff `candidate` is a host-including inclusive ancestor of `node`
+// (failing closed as true if the walk exceeds Arena::kMaxNodes).
+bool IsHostIncludingInclusiveAncestor(const Node* candidate, const Node* node)
+{
+    if (!candidate || !node)
+        return false;
+    u32 hops = 0;
+    for (const Node* cur = node; cur != nullptr; cur = HostIncludingParent(cur))
     {
-        Node* p = child->parent;
-        Node* prev = nullptr;
-        for (Node* c = p->firstChild; c; prev = c, c = c->nextSibling)
+        if (cur == candidate)
+            return true;
+        if (++hops > Arena::kMaxNodes)
+            return true;
+    }
+    return false;
+}
+
+bool CanParentHaveChildren(const Node* parent)
+{
+    return parent != nullptr && (parent->kind == NodeKind::Document || parent->kind == NodeKind::Element ||
+                                 parent->kind == NodeKind::DocumentFragment);
+}
+
+enum class PreInsertStatus : u8
+{
+    Ok,
+    HierarchyRequest,
+    NotFound,
+};
+
+// DOM "ensure pre-insertion validity" for inserting `node` (which may be a
+// DocumentFragment) into `parent` before `ref` (append when `ref` is null).
+// When called for replaceChild, `replacedChild` is the child about to be
+// removed so Document's single-element rule ignores it. Validates every
+// fragment child BEFORE any mutation occurs so rejection leaves both trees
+// completely unchanged.
+PreInsertStatus EnsurePreInsertionValidity(Node* parent, Node* node, Node* ref, Node* replacedChild = nullptr)
+{
+    if (!CanParentHaveChildren(parent) || node == nullptr)
+        return PreInsertStatus::HierarchyRequest;
+    if (IsHostIncludingInclusiveAncestor(node, parent))
+        return PreInsertStatus::HierarchyRequest;
+    if (ref != nullptr && ref->parent != parent)
+        return PreInsertStatus::NotFound;
+    if (node->kind == NodeKind::Document)
+        return PreInsertStatus::HierarchyRequest;
+    if (parent->kind == NodeKind::Document)
+    {
+        if (node->kind == NodeKind::Text)
+            return PreInsertStatus::HierarchyRequest;
+        u32 existingElems = 0;
+        u32 pGuard = 0;
+        for (Node* c = parent->firstChild; c != nullptr; c = c->nextSibling)
         {
-            if (c == child)
+            if (++pGuard > Arena::kMaxNodes)
+                return PreInsertStatus::HierarchyRequest;
+            if (c->kind == NodeKind::Element && c != replacedChild)
+                ++existingElems;
+        }
+        if (node->kind == NodeKind::Element)
+            return existingElems == 0 ? PreInsertStatus::Ok : PreInsertStatus::HierarchyRequest;
+        if (node->kind == NodeKind::DocumentFragment)
+        {
+            u32 fragElems = 0;
+            u32 fGuard = 0;
+            for (Node* c = node->firstChild; c != nullptr; c = c->nextSibling)
             {
-                if (prev)
-                    prev->nextSibling = c->nextSibling;
-                else
-                    p->firstChild = c->nextSibling;
-                if (p->lastChild == c)
-                    p->lastChild = prev;
-                break;
+                if (++fGuard > Arena::kMaxNodes)
+                    return PreInsertStatus::HierarchyRequest;
+                if (c->kind == NodeKind::Document || c->kind == NodeKind::DocumentFragment || c->kind == NodeKind::Text)
+                    return PreInsertStatus::HierarchyRequest;
+                if (IsHostIncludingInclusiveAncestor(c, parent))
+                    return PreInsertStatus::HierarchyRequest;
+                if (c->kind == NodeKind::Element)
+                {
+                    ++fragElems;
+                    if (existingElems + fragElems > 1)
+                        return PreInsertStatus::HierarchyRequest;
+                }
             }
         }
+        return PreInsertStatus::Ok;
     }
+    if (node->kind == NodeKind::DocumentFragment)
+    {
+        u32 fGuard = 0;
+        for (Node* c = node->firstChild; c != nullptr; c = c->nextSibling)
+        {
+            if (++fGuard > Arena::kMaxNodes)
+                return PreInsertStatus::HierarchyRequest;
+            if (c->kind == NodeKind::Document || c->kind == NodeKind::DocumentFragment)
+                return PreInsertStatus::HierarchyRequest;
+            if (IsHostIncludingInclusiveAncestor(c, parent))
+                return PreInsertStatus::HierarchyRequest;
+        }
+    }
+    return PreInsertStatus::Ok;
+}
+
+Result<JsValue> ThrowPreInsertError(Interp& I, PreInsertStatus st)
+{
+    if (st == PreInsertStatus::NotFound)
+        return js::ThrowError(I, "NotFoundError", "Reference node is not a child of this parent", ErrorCode::NotFound);
+    return js::ThrowError(I, "HierarchyRequestError", "Node cannot be inserted at this point in the hierarchy",
+                          ErrorCode::BadState);
+}
+
+bool RemoveChild(Node* parent, Node* child);
+
+// Unlink `child` from any current parent and link it under `parent` before
+// `ref` (or at the end when `ref` is null). Caller MUST have already verified
+// EnsurePreInsertionValidity (and `child->kind != DocumentFragment`).
+void InsertSingleUnchecked(Node* parent, Node* child, Node* ref)
+{
+    if (child == ref)
+        return;
+    if (child->parent)
+        RemoveChild(child->parent, child);
     child->parent = parent;
-    child->nextSibling = nullptr;
-    if (parent->lastChild)
-        parent->lastChild->nextSibling = child;
-    else
-        parent->firstChild = child;
-    parent->lastChild = child;
+    if (!ref)
+    {
+        child->nextSibling = nullptr;
+        if (parent->lastChild)
+            parent->lastChild->nextSibling = child;
+        else
+            parent->firstChild = child;
+        parent->lastChild = child;
+        return;
+    }
+    Node* prev = nullptr;
+    for (Node* c = parent->firstChild; c; prev = c, c = c->nextSibling)
+    {
+        if (c == ref)
+        {
+            child->nextSibling = ref;
+            if (prev)
+                prev->nextSibling = child;
+            else
+                parent->firstChild = child;
+            return;
+        }
+    }
+}
+
+// Append `child` to `parent`, unlinking it from any current parent.
+// Returns false (the DOM's HierarchyRequestError) when the append violates
+// pre-insertion validity (including host-including template cycles).
+bool AppendChild(Node* parent, Node* child)
+{
+    if (child == nullptr || child->kind == NodeKind::DocumentFragment)
+        return false;
+    if (EnsurePreInsertionValidity(parent, child, nullptr) != PreInsertStatus::Ok)
+        return false;
+    InsertSingleUnchecked(parent, child, nullptr);
     return true;
 }
 
@@ -515,7 +691,26 @@ Node* MakeElement(DomCtx& ctx, const char* tag, u32 len)
     if (!low)
         return nullptr;
     n->tag = ctx.dom->CopyString(low, len);
-    return n->tag ? n : nullptr;
+    if (!n->tag)
+        return nullptr;
+    if (core::StrEqual(n->tag, "template"))
+    {
+        // Inert content holder, like the parser gives a <template> (US11).
+        Node* frag = ctx.dom->AllocNode();
+        if (!frag)
+            return nullptr;
+        frag->kind = NodeKind::DocumentFragment;
+        frag->templateHost = n;
+        n->templateContent = frag;
+    }
+    return n;
+}
+
+// The node whose children are the "inner" content of `el`: a <template>'s
+// inert content fragment, otherwise `el` itself (US11).
+Node* ContentRoot(Node* el)
+{
+    return (el->kind == NodeKind::Element && el->templateContent != nullptr) ? el->templateContent : el;
 }
 
 // Detach every child of `el`, leaving it empty. Children keep their own
@@ -586,6 +781,8 @@ bool SetInnerHtml(DomCtx& ctx, Node* el, const char* html, u32 len)
     Node* frag = ParseHtmlFragment(html, len, *ctx.dom, el->tag);
     if (!frag)
         return false;
+    Node* const host = el;
+    el = ContentRoot(host); // a <template> takes its markup into .content
     ClearChildren(el);
     // Move each top-level fragment child under `el`. AppendChild unlinks
     // each from the scratch container first, so iterate by re-reading
@@ -661,15 +858,15 @@ bool SerIsRawTextParent(const Node* el)
 }
 
 // Iterative HTML serializer over `root`'s descendants using intrusive
-// firstChild / nextSibling / parent links. Consumes O(1) native stack
-// regardless of tree depth.
+// firstChild / nextSibling / parent / templateHost links. Consumes O(1)
+// native stack regardless of tree or nested-<template> depth.
 void SerializeChildren(const Node* root, char* out, u32 cap, u32& o)
 {
     if (!root || !root->firstChild)
         return;
     const Node* cur = root->firstChild;
     u32 guard = 0;
-    while (cur && cur != root && guard < Arena::kMaxNodes * 2)
+    while (cur && cur != root && guard < Arena::kMaxNodes * 4)
     {
         ++guard;
         if (cur->kind == NodeKind::Text)
@@ -698,9 +895,12 @@ void SerializeChildren(const Node* root, char* out, u32 cap, u32& o)
                 SerOut(out, cap, o, "\"", 1);
             }
             SerOut(out, cap, o, ">", 1);
-            if (cur->firstChild)
+            // HTML fragment serialization substitutes a <template>'s inert
+            // content fragment for its ordinary children (never emitting both).
+            const Node* childContainer = cur->templateContent ? cur->templateContent : cur;
+            if (childContainer->firstChild)
             {
-                cur = cur->firstChild;
+                cur = childContainer->firstChild;
                 continue;
             }
             SerOut(out, cap, o, "</", 2);
@@ -715,6 +915,8 @@ void SerializeChildren(const Node* root, char* out, u32 cap, u32& o)
                 break;
             }
             cur = cur->parent;
+            if (cur && cur != root && cur->kind == NodeKind::DocumentFragment && cur->templateHost != nullptr)
+                cur = cur->templateHost;
             if (cur && cur != root && cur->kind == NodeKind::Element)
             {
                 SerOut(out, cap, o, "</", 2);
@@ -987,6 +1189,8 @@ Result<JsValue> MRemoveAttribute(Interp& I, const JsValue& recv, const JsValue* 
     return JsValue::Undefined();
 }
 
+PreInsertStatus InsertNodeOrFragment(Node* parent, Node* child, Node* ref, Node* replacedChild = nullptr);
+
 Result<JsValue> MAppendChild(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
     NodeBind* parent = NodeOf(recv, nctx);
@@ -996,9 +1200,10 @@ Result<JsValue> MAppendChild(Interp& I, const JsValue& recv, const JsValue* args
     if (!child)
         return NotANode(I);
     // A refused append is the DOM's HierarchyRequestError — surface it as a
-    // JS error rather than silently no-op'ing, matching the spec's throw.
-    if (!AppendChild(parent->node, child->node))
-        return Err{ErrorCode::BadState};
+    // catchable JS error (and ErrorCode::BadState if uncaught), matching DOM.
+    const PreInsertStatus st = InsertNodeOrFragment(parent->node, child->node, nullptr);
+    if (st != PreInsertStatus::Ok)
+        return ThrowPreInsertError(I, st);
     parent->ctx->domMutated = true;
     return args[0]; // DOM appendChild returns the appended node
 }
@@ -1012,42 +1217,30 @@ Result<JsValue> MRemoveChild(Interp& I, const JsValue& recv, const JsValue* args
     if (!child)
         return NotANode(I);
     if (!RemoveChild(parent->node, child->node))
-        return Err{ErrorCode::NotFound};
+        return js::ThrowError(I, "NotFoundError", "Node to remove is not a child of this parent", ErrorCode::NotFound);
     parent->ctx->domMutated = true;
     return args[0];
 }
 
-bool InsertBefore(Node* parent, Node* child, Node* ref)
+// Atomically validate and insert `child` under `parent` before `ref` (append
+// when `ref` is null). A DocumentFragment is never linked itself: every child
+// is validated up front (so rejection leaves both trees untouched), then all
+// children move in order and the fragment is left empty (US11).
+PreInsertStatus InsertNodeOrFragment(Node* parent, Node* child, Node* ref, Node* replacedChild)
 {
-    if (!ref)
-        return AppendChild(parent, child);
-    if (!parent || !child || parent == child || ref->parent != parent)
-        return false;
+    const PreInsertStatus st = EnsurePreInsertionValidity(parent, child, ref, replacedChild);
+    if (st != PreInsertStatus::Ok)
+        return st;
     if (child == ref)
-        return true;
-    u32 hops = 0;
-    for (Node* a = parent; a != nullptr; a = a->parent)
+        return PreInsertStatus::Ok;
+    if (child->kind != NodeKind::DocumentFragment)
     {
-        if (a == child || ++hops > Arena::kMaxNodes)
-            return false;
+        InsertSingleUnchecked(parent, child, ref);
+        return PreInsertStatus::Ok;
     }
-    if (child->parent)
-        RemoveChild(child->parent, child);
-    Node* prev = nullptr;
-    for (Node* c = parent->firstChild; c; prev = c, c = c->nextSibling)
-    {
-        if (c == ref)
-        {
-            child->parent = parent;
-            child->nextSibling = ref;
-            if (prev)
-                prev->nextSibling = child;
-            else
-                parent->firstChild = child;
-            return true;
-        }
-    }
-    return false;
+    while (Node* c = child->firstChild)
+        InsertSingleUnchecked(parent, c, ref);
+    return PreInsertStatus::Ok;
 }
 
 Result<JsValue> MInsertBefore(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
@@ -1067,8 +1260,9 @@ Result<JsValue> MInsertBefore(Interp& I, const JsValue& recv, const JsValue* arg
             return NotANode(I);
         refNode = rb->node;
     }
-    if (!InsertBefore(parent->node, child->node, refNode))
-        return Err{ErrorCode::BadState};
+    const PreInsertStatus st = InsertNodeOrFragment(parent->node, child->node, refNode);
+    if (st != PreInsertStatus::Ok)
+        return ThrowPreInsertError(I, st);
     parent->ctx->domMutated = true;
     return args[0];
 }
@@ -1082,12 +1276,17 @@ Result<JsValue> MReplaceChild(Interp& I, const JsValue& recv, const JsValue* arg
     NodeBind* oldChild = NodeOf(ArgOr(args, argc, 1), nctx);
     if (!newChild || !oldChild)
         return NotANode(I);
-    if (oldChild->node->parent != parent->node)
-        return Err{ErrorCode::NotFound};
     if (newChild->node == oldChild->node)
+    {
+        const PreInsertStatus pre =
+            EnsurePreInsertionValidity(parent->node, newChild->node, oldChild->node, oldChild->node);
+        if (pre != PreInsertStatus::Ok)
+            return ThrowPreInsertError(I, pre);
         return args[1];
-    if (!InsertBefore(parent->node, newChild->node, oldChild->node))
-        return Err{ErrorCode::BadState};
+    }
+    const PreInsertStatus ins = InsertNodeOrFragment(parent->node, newChild->node, oldChild->node, oldChild->node);
+    if (ins != PreInsertStatus::Ok)
+        return ThrowPreInsertError(I, ins);
     RemoveChild(parent->node, oldChild->node);
     parent->ctx->domMutated = true;
     return args[1];
@@ -1120,6 +1319,15 @@ Node* CloneSingleNode(DomCtx& ctx, const Node* src)
         n->text = ctx.dom->CopyString(src->text ? src->text : "", Slen(src->text));
         return n->text ? n : nullptr;
     }
+    if (src->kind == NodeKind::DocumentFragment)
+    {
+        // A cloned fragment is standalone (templateHost stays nullptr, US11).
+        Node* n = ctx.dom->AllocNode();
+        if (!n)
+            return nullptr;
+        n->kind = NodeKind::DocumentFragment;
+        return n;
+    }
     if (src->kind != NodeKind::Element)
         return nullptr;
     Node* el = MakeElement(ctx, src->tag ? src->tag : "", Slen(src->tag));
@@ -1127,10 +1335,86 @@ Node* CloneSingleNode(DomCtx& ctx, const Node* src)
         return nullptr;
     for (const Attr* a = src->attrs; a; a = a->next)
     {
-        if (a->name)
-            SetAttribute(ctx, el, a->name, Slen(a->name), a->value ? a->value : "", Slen(a->value));
+        if (a->name && !SetAttribute(ctx, el, a->name, Slen(a->name), a->value ? a->value : "", Slen(a->value)))
+            return nullptr;
     }
     return el;
+}
+
+// Iteratively deep-copy descendants (including nested <template> content)
+// from `srcRoot` into `dstRoot`. Uses an explicit worklist (O(1) native stack
+// at any nesting depth) and propagates OOM / hierarchy failures instead of
+// silently returning a truncated clone.
+Result<void> CloneDescendantsInto(DomCtx& ctx, const Node* srcRoot, Node* dstRoot)
+{
+    struct ClonePair
+    {
+        const Node* src;
+        Node* dst;
+    };
+    ClonePair inlineBuf[32];
+    ClonePair* stack = inlineBuf;
+    u32 cap = 32;
+    u32 top = 0;
+    auto push = [&](const Node* s, Node* d) -> bool
+    {
+        if (top == cap)
+        {
+            if (cap >= Arena::kMaxNodes * 2)
+                return false;
+            u32 newCap = cap * 2;
+            if (newCap > Arena::kMaxNodes * 2)
+                newCap = Arena::kMaxNodes * 2;
+            ClonePair* grown = ctx.js->NewArray<ClonePair>(newCap);
+            if (!grown)
+                return false;
+            for (u32 i = 0; i < top; ++i)
+                grown[i] = stack[i];
+            stack = grown;
+            cap = newCap;
+        }
+        stack[top++] = ClonePair{s, d};
+        return true;
+    };
+
+    if (srcRoot->templateContent && dstRoot->templateContent && srcRoot->templateContent->firstChild)
+    {
+        if (!push(srcRoot->templateContent, dstRoot->templateContent))
+            return Err{ErrorCode::OutOfMemory};
+    }
+    if (srcRoot->firstChild)
+    {
+        if (!push(srcRoot, dstRoot))
+            return Err{ErrorCode::OutOfMemory};
+    }
+
+    u32 clonedNodes = 0;
+    while (top > 0)
+    {
+        const ClonePair p = stack[--top];
+        u32 childGuard = 0;
+        for (const Node* sc = p.src->firstChild; sc != nullptr; sc = sc->nextSibling)
+        {
+            if (++childGuard > Arena::kMaxNodes || ++clonedNodes > Arena::kMaxNodes)
+                return Err{ErrorCode::OutOfMemory};
+            Node* dc = CloneSingleNode(ctx, sc);
+            if (!dc)
+                return Err{ErrorCode::OutOfMemory};
+            if (!AppendChild(p.dst, dc))
+                return Err{ErrorCode::BadState};
+            if (sc->templateContent && dc->templateContent && sc->templateContent->firstChild)
+            {
+                if (!push(sc->templateContent, dc->templateContent))
+                    return Err{ErrorCode::OutOfMemory};
+            }
+            if (sc->firstChild)
+            {
+                if (!push(sc, dc))
+                    return Err{ErrorCode::OutOfMemory};
+            }
+        }
+    }
+    return {};
 }
 
 Result<JsValue> MCloneNode(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
@@ -1139,44 +1423,23 @@ Result<JsValue> MCloneNode(Interp& I, const JsValue& recv, const JsValue* args, 
     if (!nb)
         return IllegalInvocation(I);
     const bool deep = js::ToBoolean(ArgOr(args, argc, 0));
-    const bool prevDirty = nb->ctx->domMutated;
+    if (nb->node->kind == NodeKind::Document)
+        return js::ThrowTypeError(I, "Document cloning is not supported");
+    struct DirtyRestore
+    {
+        bool& dirty;
+        bool prev;
+        ~DirtyRestore() { dirty = prev; }
+    } restoreDirty{nb->ctx->domMutated, nb->ctx->domMutated};
     Node* rootClone = CloneSingleNode(*nb->ctx, nb->node);
     if (!rootClone)
         return Err{ErrorCode::OutOfMemory};
-    if (deep && nb->node->firstChild)
-    {
-        // Iterative clone walk tracking current source node and current clone parent.
-        const Node* curSrc = nb->node->firstChild;
-        Node* curDstParent = rootClone;
-        u32 guard = 0;
-        while (curSrc && curSrc != nb->node && guard < Arena::kMaxNodes * 2)
-        {
-            ++guard;
-            Node* c = CloneSingleNode(*nb->ctx, curSrc);
-            if (!c)
-                break;
-            AppendChild(curDstParent, c);
-            if (curSrc->firstChild)
-            {
-                curSrc = curSrc->firstChild;
-                curDstParent = c;
-                continue;
-            }
-            while (curSrc && curSrc != nb->node)
-            {
-                if (curSrc->nextSibling)
-                {
-                    curSrc = curSrc->nextSibling;
-                    break;
-                }
-                curSrc = curSrc->parent;
-                if (curDstParent)
-                    curDstParent = curDstParent->parent;
-            }
-        }
-    }
-    nb->ctx->domMutated = prevDirty;
-    return WrapNode(*nb->ctx, rootClone);
+    if (deep)
+        JS_TRY(CloneDescendantsInto(*nb->ctx, nb->node, rootClone));
+    JsValue wrapped = WrapNode(*nb->ctx, rootClone);
+    if (wrapped.type == JsType::Undefined)
+        return Err{ErrorCode::OutOfMemory};
+    return wrapped;
 }
 
 Result<JsValue> MContains(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
@@ -1209,7 +1472,8 @@ Result<JsValue> MQuerySelector(Interp& I, const JsValue& recv, const JsValue* ar
     JS_TRY_ASSIGN(js::JsString * selStr, ArgStr(I, args, argc, 0));
     const char* sel = selStr->data;
     const u32 sl = selStr->len;
-    return WrapNode(*nb->ctx, QueryFindFirst(nb->node, sel, sl));
+    JS_TRY_ASSIGN(Node * hit, QueryFindFirst(I, nb->node, sel, sl));
+    return WrapNode(*nb->ctx, hit);
 }
 
 Result<JsValue> MQuerySelectorAll(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
@@ -1221,7 +1485,7 @@ Result<JsValue> MQuerySelectorAll(Interp& I, const JsValue& recv, const JsValue*
     const char* sel = selStr->data;
     const u32 sl = selStr->len;
     NodeListBuilder list(*nb->ctx);
-    ForEachQueryMatch(nb->node, sel, sl, [&](Node* n) { return list.Add(n); });
+    JS_TRY(ForEachQueryMatch(I, nb->node, sel, sl, [&](Node* n) { return list.Add(n); }));
     return list.Finish();
 }
 
@@ -1230,14 +1494,35 @@ Result<JsValue> MMatches(Interp& I, const JsValue& recv, const JsValue* args, u3
     NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
         return IllegalInvocation(I);
+    if (I.stepBudget == 0)
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Timeout};
+    }
     if (nb->node->kind != NodeKind::Element)
+    {
+        JS_TRY(ChargeQueryBudget(I, 0, 0, 1));
         return JsValue::Bool(false);
+    }
     JS_TRY_ASSIGN(js::JsString * selStr, ArgStr(I, args, argc, 0));
     const char* sel = selStr->data;
     const u32 sl = selStr->len;
+    if (sl == 0)
+    {
+        JS_TRY(ChargeQueryBudget(I, 0, 0, 1));
+        return JsValue::Bool(false);
+    }
     u8 selBuf[2048];
     Arena selArena(selBuf, sizeof(selBuf));
-    return JsValue::Bool(MatchesSelectorList(sel, sl, nb->node, selArena));
+    SimpleSelector* parsed = ParseSelector(sel, sl, selArena);
+    const u32 poolStart = QueryPoolStart(I);
+    const u64 rem = I.stepBudget > 1 ? (I.stepBudget - 1) : 0;
+    const u32 allow = rem < poolStart ? static_cast<u32>(rem) : poolStart;
+    u32 candPool = allow;
+    const bool matched = parsed != nullptr && MatchesSelectorBudgeted(parsed, nb->node, candPool);
+    const u32 poolAfter = poolStart - (allow - candPool);
+    JS_TRY(ChargeQueryBudget(I, poolStart, poolAfter, 1));
+    return JsValue::Bool(matched);
 }
 
 Result<JsValue> MClosest(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
@@ -1245,25 +1530,55 @@ Result<JsValue> MClosest(Interp& I, const JsValue& recv, const JsValue* args, u3
     NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
         return IllegalInvocation(I);
+    if (I.stepBudget == 0)
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Timeout};
+    }
     if (nb->node->kind != NodeKind::Element)
+    {
+        JS_TRY(ChargeQueryBudget(I, 0, 0, 1));
         return JsValue::Null();
+    }
     JS_TRY_ASSIGN(js::JsString * selStr, ArgStr(I, args, argc, 0));
     const char* sel = selStr->data;
     const u32 sl = selStr->len;
     if (sl == 0)
+    {
+        JS_TRY(ChargeQueryBudget(I, 0, 0, 1));
         return JsValue::Null();
+    }
     u8 selBuf[2048];
     Arena selArena(selBuf, sizeof(selBuf));
     SimpleSelector* parsed = ParseSelector(sel, sl, selArena);
     if (!parsed)
-        return JsValue::Null();
-    u32 hops = 0;
-    for (Node* cur = nb->node; cur && cur->kind == NodeKind::Element && hops <= Arena::kMaxNodes;
-         cur = cur->parent, ++hops)
     {
-        if (MatchesSelector(parsed, cur))
-            return WrapNode(*nb->ctx, cur);
+        JS_TRY(ChargeQueryBudget(I, 0, 0, 1));
+        return JsValue::Null();
     }
+    u32 visited = 0;
+    const u32 poolStart = QueryPoolStart(I);
+    u32 pool = poolStart;
+    for (Node* cur = nb->node; cur && cur->kind == NodeKind::Element && visited <= Arena::kMaxNodes; cur = cur->parent)
+    {
+        ++visited;
+        const u64 spent = static_cast<u64>(poolStart - pool) + static_cast<u64>(visited);
+        if (spent >= I.stepBudget)
+            break;
+        const u64 rem = I.stepBudget - spent;
+        const u32 allow = rem < pool ? static_cast<u32>(rem) : pool;
+        u32 candPool = allow;
+        const bool hit = MatchesSelectorBudgeted(parsed, cur, candPool);
+        pool -= (allow - candPool);
+        if (hit)
+        {
+            JS_TRY(ChargeQueryBudget(I, poolStart, pool, visited));
+            return WrapNode(*nb->ctx, cur);
+        }
+        if (static_cast<u64>(poolStart - pool) + visited >= I.stepBudget)
+            break;
+    }
+    JS_TRY(ChargeQueryBudget(I, poolStart, pool, visited));
     return JsValue::Null();
 }
 
@@ -1615,8 +1930,17 @@ struct EventState
     u32 keyCode = 0;
     bool bubbles = true;
     bool defaultPrevented = false;
-    bool propagationStopped = false;
+    bool propagationStopped = false; // stopPropagation: no further nodes
+    bool immediateStopped = false;   // stopImmediatePropagation: no further listeners at all
     bool inPassiveListener = false;
+    // First listener failure of this dispatch (BS38): the walk continues past a
+    // throwing listener so an earlier preventDefault() is not lost and later
+    // listeners still run; the error is reported once the walk is over.
+    bool hadError = false;
+    bool fatalError = false; // Timeout / OutOfMemory / Overflow: stop walking
+    ErrorCode firstError = ErrorCode::Unsupported;
+    bool firstHadThrow = false;
+    JsValue firstThrow{};
 };
 
 // The EventState behind an event object of context `nctx` (D-S1).
@@ -1645,6 +1969,16 @@ Result<JsValue> MEventStopPropagation(Interp& I, const JsValue& recv, const JsVa
     return JsValue::Undefined();
 }
 
+Result<JsValue> MEventStopImmediatePropagation(Interp& I, const JsValue& recv, const JsValue*, u32, void* nctx)
+{
+    EventState* ev = EventOf(recv, nctx);
+    if (!ev)
+        return IllegalInvocation(I);
+    ev->propagationStopped = true;
+    ev->immediateStopped = true;
+    return JsValue::Undefined();
+}
+
 // hostGet for the event object: type / target / currentTarget /
 // defaultPrevented / bubbles / key / keyCode as properties,
 // preventDefault / stopPropagation as bound methods.
@@ -1658,7 +1992,7 @@ Result<JsValue> EventHostGet(Interp& I, JsObject* self, const char* key, u32 key
     if (KeyIs(key, keyLen, "target"))
         return WrapNode(*ev->ctx, ev->target);
     if (KeyIs(key, keyLen, "currentTarget"))
-        return WrapNode(*ev->ctx, ev->currentTarget ? ev->currentTarget : ev->target);
+        return WrapNode(*ev->ctx, ev->currentTarget);
     if (KeyIs(key, keyLen, "defaultPrevented"))
         return JsValue::Bool(ev->defaultPrevented);
     if (KeyIs(key, keyLen, "bubbles"))
@@ -1671,6 +2005,8 @@ Result<JsValue> EventHostGet(Interp& I, JsObject* self, const char* key, u32 key
         return Method(*ev->ctx, MEventPreventDefault, "preventDefault");
     if (KeyIs(key, keyLen, "stopPropagation"))
         return Method(*ev->ctx, MEventStopPropagation, "stopPropagation");
+    if (KeyIs(key, keyLen, "stopImmediatePropagation"))
+        return Method(*ev->ctx, MEventStopImmediatePropagation, "stopImmediatePropagation");
     return JsValue::Undefined();
 }
 
@@ -1701,22 +2037,21 @@ i32 FindListener(DomCtx& ctx, Node* node, const char* type, js::JsFunction* fn, 
 }
 
 // Invoke one stored listener with the event object as the sole argument.
-// Listeners are normally JS closures (CallFunction); a native-callback
-// listener is dispatched through its nativeCall instead (CallFunction
-// dereferences fn->node, which is null for native callbacks). Errors
-// (Timeout, Overflow, OOM) propagate so dispatch fails the eval the same
-// way any other script error does.
+// Every callable (JS closures, engine builtins, and host callbacks) runs
+// through CallFunction so the native re-entry depth limit and stack guard
+// remain active. Any script throw or engine fault is returned to FireNodePhase.
 Result<void> InvokeListener(Interp& I, js::JsFunction* fn, const JsValue& eventVal, const JsValue& recv)
 {
     if (!fn)
         return {};
-    if (fn->node)
+    // Every callable goes through CallFunction: closures, engine builtins
+    // (US10) and host callbacks (kNativeCallback). That keeps the native
+    // re-entry depth limit and the kernel-stack check in force, so
+    // `b.addEventListener('click', b.click); b.click()` stops with a
+    // RangeError instead of recursing until the stack or arena runs out.
+    if (fn->node || fn->nativeCall || fn->nativeId != 0)
     {
         JS_TRY(js::CallFunction(I, fn, &eventVal, 1, recv));
-    }
-    else if (fn->nativeCall)
-    {
-        JS_TRY(fn->nativeCall(I, recv, &eventVal, 1, fn->nativeCtx));
     }
     return {};
 }
@@ -1795,8 +2130,10 @@ Listener* ReserveListenerSlot(DomCtx& ctx)
 
 // Fire the matching listeners on a single node for one phase. `wantCapture`
 // selects capture-phase listeners (true) vs bubble/target-phase listeners
-// (false). Returns Ok unless an invoked listener errors; sets `*outStopped`
-// if stopPropagation was called (the caller halts the remaining path).
+// (false). Records the first listener error (or any fatal Timeout/OOM/Overflow
+// fault) on `ev` and continues past script throws (BS38) until all matching
+// listeners on this node have run or `ev->immediateStopped` / `ev->fatalError`
+// is set.
 //
 // The listener set is snapshotted by index up front (snap = listenerCount)
 // so a listener that *adds* a registration during this fire is not itself
@@ -1808,6 +2145,17 @@ Listener* ReserveListenerSlot(DomCtx& ctx)
 Result<void> FireNodePhase(Interp& I, DomCtx& ctx, Node* node, const char* type, bool wantCapture,
                            const JsValue& eventVal, EventState* ev)
 {
+    // One interpreter step per node visited: the native scan of the listener
+    // table below is O(listener slots) and an unbounded event path (BS50) would
+    // otherwise do depth x slots work for a single script step.
+    if (!I.Tick())
+    {
+        ev->hadError = true;
+        ev->firstError = ErrorCode::Timeout;
+        ev->firstHadThrow = false;
+        ev->fatalError = true;
+        return {};
+    }
     JsValue recv = WrapNode(ctx, node);
     ev->currentTarget = node;
     // Pins the slot indices this loop walks (no compaction while it runs),
@@ -1845,8 +2193,37 @@ Result<void> FireNodePhase(Interp& I, DomCtx& ctx, Node* node, const char* type,
         ev->inPassiveListener = isPassive;
         Result<void> callRes = InvokeListener(I, fn, eventVal, recv);
         ev->inPassiveListener = prevPassive;
-        JS_TRY(callRes);
-        if (ev->propagationStopped)
+        if (!callRes)
+        {
+            const ErrorCode code = callRes.error();
+            // Same rule as the interpreter's catch: Timeout and OutOfMemory are
+            // never catchable, and an Overflow is only an engine fault when no
+            // RangeError is pending.
+            const bool fatal = code == ErrorCode::Timeout || code == ErrorCode::OutOfMemory ||
+                               (code == ErrorCode::Overflow && !I.hasPendingThrow);
+            if (fatal || !ev->hadError)
+            {
+                // A fatal fault replaces an earlier script throw: the budget /
+                // arena is gone, so the eval must fail with that code.
+                ev->hadError = true;
+                ev->firstError = code;
+                ev->firstHadThrow = I.hasPendingThrow;
+                ev->firstThrow = I.pendingThrow;
+            }
+            if (fatal)
+            {
+                ev->fatalError = true;
+                return {};
+            }
+            // A script throw in one listener must not discard preventDefault()
+            // or starve the remaining listeners (BS38): clear the throw state
+            // and keep walking; the first error is re-raised after the walk.
+            I.hasPendingThrow = false;
+            I.pendingThrow = JsValue::Undefined();
+            I.flow = js::Flow::Normal;
+            I.returnValue = JsValue::Undefined();
+        }
+        if (ev->immediateStopped)
             break;
     }
     return {};
@@ -1859,52 +2236,89 @@ Result<void> DispatchEvent(Interp& I, DomCtx& ctx, Node* target, const char* typ
     EventState* ev = ctx.js->New<EventState>();
     if (!ev)
         return Err{ErrorCode::OutOfMemory};
+    // Arena::New returns zero-filled storage without running member initializers;
+    // explicitly construct EventState so defaults (e.g. bubbles = true) hold.
+    *ev = EventState{};
     ev->ctx = &ctx;
     ev->target = target;
-    ev->currentTarget = target;
+    ev->currentTarget = nullptr;
     ev->type = type;
     ev->key = key;
     ev->keyCode = keyCode;
+    ev->bubbles = true;
+    struct CurrentTargetReset
+    {
+        EventState* state;
+        ~CurrentTargetReset() { state->currentTarget = nullptr; }
+    } resetCurrentTarget{ev};
     JsValue eventVal = MakeEventObject(ctx, ev);
 
     // Materialize the strict ancestor chain (target's parent up to the
-    // root), nearest-first. Bounded buffer: a pathological depth caps the
-    // captured ancestors rather than recursing or faulting.
-    static constexpr u32 kMaxPath = 64;
-    Node* ancestors[kMaxPath];
+    // root), nearest-first, in a JS-arena array sized to the real depth (a
+    // fixed 64-entry buffer silently dropped the outer ancestors, so
+    // document/body listeners never fired on deep trees: BS50). The walk is
+    // bounded by the DOM node cap so a cyclic or hostile parent chain cannot
+    // loop or over-allocate.
+    static constexpr u32 kInlinePath = 64;
     u32 nAnc = 0;
-    for (Node* cur = target->parent; cur && nAnc < kMaxPath; cur = cur->parent)
-        ancestors[nAnc++] = cur;
+    for (Node* cur = target->parent; cur && nAnc < Arena::kMaxNodes; cur = cur->parent)
+        ++nAnc;
+    // Typical pages stay within the inline buffer (no arena allocation per
+    // dispatch); only a deeper path takes a JS-arena array.
+    Node* inlineAncestors[kInlinePath];
+    Node** ancestors = inlineAncestors;
+    if (nAnc > kInlinePath)
+    {
+        ancestors = ctx.js->NewArray<Node*>(nAnc);
+        if (!ancestors)
+            return Err{ErrorCode::OutOfMemory};
+    }
+    if (nAnc != 0)
+    {
+        u32 k = 0;
+        for (Node* cur = target->parent; cur && k < nAnc; cur = cur->parent)
+            ancestors[k++] = cur;
+    }
 
     // Capture phase: outermost ancestor → toward the target (skips target).
-    for (u32 remaining = nAnc; remaining > 0; --remaining)
+    // A fatal listener fault (Timeout / OOM / Overflow) ends the walk early;
+    // stopPropagation() ends it after the current node's listeners all ran.
+    for (u32 remaining = nAnc; remaining > 0 && !ev->propagationStopped && !ev->fatalError; --remaining)
     {
         const u32 i = remaining - 1;
         JS_TRY(FireNodePhase(I, ctx, ancestors[i], type, /*wantCapture=*/true, eventVal, ev));
-        if (ev->propagationStopped)
-        {
-            outPrevented = ev->defaultPrevented;
-            return {};
-        }
     }
 
     // Target + bubble phase: target → outermost ancestor. At the target,
-    // both capture and bubble listeners fire (target-phase listeners are
-    // not split by the spec); ancestors fire only their bubble listeners.
-    JS_TRY(FireNodePhase(I, ctx, target, type, /*wantCapture=*/true, eventVal, ev));
-    if (!ev->propagationStopped)
-        JS_TRY(FireNodePhase(I, ctx, target, type, /*wantCapture=*/false, eventVal, ev));
-    if (!ev->propagationStopped)
+    // both capture and bubble listeners fire on the same node, so ordinary
+    // stopPropagation() in a target capture listener must NOT suppress target
+    // bubble listeners (BS49) — only stopImmediatePropagation() / fatalError
+    // halts remaining listeners on the same node. Ancestors fire only their
+    // bubble listeners and stop if propagationStopped is set.
+    if (!ev->propagationStopped && !ev->fatalError)
     {
-        for (u32 i = 0; i < nAnc; ++i)
-        {
-            JS_TRY(FireNodePhase(I, ctx, ancestors[i], type, /*wantCapture=*/false, eventVal, ev));
-            if (ev->propagationStopped)
-                break;
-        }
+        JS_TRY(FireNodePhase(I, ctx, target, type, /*wantCapture=*/true, eventVal, ev));
+        if (!ev->immediateStopped && !ev->fatalError)
+            JS_TRY(FireNodePhase(I, ctx, target, type, /*wantCapture=*/false, eventVal, ev));
     }
+    for (u32 i = 0; i < nAnc && !ev->propagationStopped && !ev->fatalError; ++i)
+        JS_TRY(FireNodePhase(I, ctx, ancestors[i], type, /*wantCapture=*/false, eventVal, ev));
+    ev->currentTarget = nullptr;
 
     outPrevented = ev->defaultPrevented;
+    if (ev->hadError)
+    {
+        // Re-raise the first listener failure now that every listener ran:
+        // the script-level throw state is restored, so a scripted
+        // dispatchEvent()/click() still sees the exception while the host
+        // paths (which only want `outPrevented`) can ignore it.
+        if (!ev->fatalError && ev->firstHadThrow)
+        {
+            I.hasPendingThrow = true;
+            I.pendingThrow = ev->firstThrow;
+        }
+        return Err{ev->firstError};
+    }
     return {};
 }
 
@@ -2198,7 +2612,8 @@ Result<JsValue> DQuerySelector(Interp& I, const JsValue& recv, const JsValue* ar
     JS_TRY_ASSIGN(js::JsString * selStr, ArgStr(I, args, argc, 0));
     const char* sel = selStr->data;
     const u32 sl = selStr->len;
-    return WrapNode(*ctx, QueryFindFirst(ctx->doc, sel, sl));
+    JS_TRY_ASSIGN(Node * hit, QueryFindFirst(I, ctx->doc, sel, sl));
+    return WrapNode(*ctx, hit);
 }
 
 // querySelectorAll: a JS array of every descendant matching the selector.
@@ -2211,7 +2626,7 @@ Result<JsValue> DQuerySelectorAll(Interp& I, const JsValue& recv, const JsValue*
     const char* sel = selStr->data;
     const u32 sl = selStr->len;
     NodeListBuilder list(*ctx);
-    ForEachQueryMatch(ctx->doc, sel, sl, [&](Node* n) { return list.Add(n); });
+    JS_TRY(ForEachQueryMatch(I, ctx->doc, sel, sl, [&](Node* n) { return list.Add(n); }));
     return list.Finish();
 }
 
@@ -2484,9 +2899,11 @@ Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyL
                     break;
             return list.Finish();
         }
+        if (node->templateContent != nullptr && KeyIs(key, keyLen, "content"))
+            return WrapNode(ctx, node->templateContent);
         if (KeyIs(key, keyLen, "innerHTML"))
         {
-            return SerializeInnerHtml(I, node);
+            return SerializeInnerHtml(I, ContentRoot(node));
         }
         if (KeyIs(key, keyLen, "getAttribute"))
             return Method(ctx, MGetAttribute, "getAttribute");
@@ -2949,8 +3366,9 @@ bool JsDomContextDispatchEvent(JsDomContext* ctx, Node* target, const char* type
     // Microtask checkpoint after the listener walk; a faulting job is dropped
     // like a throwing listener (its remaining jobs run at the next checkpoint).
     DrainAfterDispatch(I);
-    if (!r)
-        return false;
+    // A throwing listener does not discard an earlier preventDefault() (BS38):
+    // DispatchEvent sets `prevented` even when it reports a listener error.
+    (void)r;
     return prevented;
 }
 
@@ -2975,8 +3393,9 @@ bool JsDomContextDispatchKey(JsDomContext* ctx, Node* target, const char* type, 
     bool prevented = false;
     Result<void> r = DispatchEvent(I, ctx->domCtx, target, typeCopy, prevented, keyCopy, keyCode);
     DrainAfterDispatch(I);
-    if (!r)
-        return false;
+    // A throwing listener does not discard an earlier preventDefault() (BS38):
+    // DispatchEvent sets `prevented` even when it reports a listener error.
+    (void)r;
     return prevented;
 }
 
@@ -3036,7 +3455,7 @@ u32 JsDomContextRunTimers(JsDomContext* ctx, u64 nowMs)
             t.live = false;
         }
         ++fired;
-        if (fn != nullptr && fn->node != nullptr)
+        if (fn != nullptr)
         {
             // Every callback starts from a clean call state (a previous one
             // may have unwound on Timeout / Overflow mid-call); only the step

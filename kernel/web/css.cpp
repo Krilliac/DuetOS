@@ -120,27 +120,57 @@ bool TagEq(const char* a, const char* b)
     return duetos::core::StrEqual(a, b);
 }
 
+// Per-selector / page-wide step budget shared across combinator backtracking,
+// `:is()`/`:where()`/`:has()` evaluation, structural pseudo-class scans, and
+// sibling/anchor walks. Both the selector text and DOM shape are page-supplied,
+// so unbudgeted matching lets a page peg the browser worker.
+struct MatchBudget
+{
+    u32 steps;
+    bool exhausted = false; // a step was wanted with none left: the result is unreliable
+};
+
+inline bool ConsumeMatchStep(MatchBudget& b)
+{
+    if (b.steps == 0)
+    {
+        b.exhausted = true;
+        return false;
+    }
+    --b.steps;
+    return true;
+}
+
 // 1-based index of `el` among its parent's element children, plus the
 // total count over that same set. When `ofType` is set the set is
 // restricted to siblings sharing `el`'s tag name; otherwise it is all
 // element siblings. When `fromEnd` is set the returned position is counted
 // from the last sibling (so the last element is position 1). For a root
 // element (no parent) the element is an only child at position 1.
-void SiblingPosition(const Node* el, bool ofType, bool fromEnd, u32& posOut, u32& totalOut)
+// Metered against `b` (returns false on budget exhaustion).
+bool SiblingPosition(const Node* el, bool ofType, bool fromEnd, u32& posOut, u32& totalOut, MatchBudget& b)
 {
     posOut = 0;
     totalOut = 0;
     const Node* parent = el->parent;
     if (parent == nullptr)
     {
+        if (!ConsumeMatchStep(b))
+        {
+            return false;
+        }
         posOut = 1;
         totalOut = 1;
-        return;
+        return true;
     }
     u32 idx = 0;
     u32 forwardPos = 0;
     for (const Node* c = parent->firstChild; c != nullptr; c = c->nextSibling)
     {
+        if (!ConsumeMatchStep(b))
+        {
+            return false;
+        }
         if (c->kind != NodeKind::Element)
         {
             continue;
@@ -155,9 +185,14 @@ void SiblingPosition(const Node* el, bool ofType, bool fromEnd, u32& posOut, u32
             forwardPos = idx;
         }
     }
+    if (idx == 0 && !ConsumeMatchStep(b))
+    {
+        return false;
+    }
     totalOut = idx;
     // From-end position: the last sibling in the set is position 1.
     posOut = fromEnd ? (totalOut - forwardPos + 1) : forwardPos;
+    return true;
 }
 
 // Does the An+B formula (a, b) select 1-based position `pos`? Matches iff
@@ -184,7 +219,8 @@ bool NthMatches(i32 a, i32 b, u32 pos)
 // Evaluate the structural pseudo-class (if any) on `el`. The `ofType` and
 // `fromEnd` flags on `sel` select which sibling set the position is
 // computed over and from which end (see StructuralPseudo in css.h).
-bool MatchesPseudo(const SimpleSelector* sel, const Node* el)
+// Metered against `b` whenever `sel->pseudo != None`.
+bool MatchesPseudo(const SimpleSelector* sel, const Node* el, MatchBudget& b)
 {
     if (sel->pseudo == StructuralPseudo::None)
     {
@@ -192,8 +228,16 @@ bool MatchesPseudo(const SimpleSelector* sel, const Node* el)
     }
     if (sel->pseudo == StructuralPseudo::Empty)
     {
+        if (!ConsumeMatchStep(b))
+        {
+            return false;
+        }
         for (const Node* c = el->firstChild; c != nullptr; c = c->nextSibling)
         {
+            if (!ConsumeMatchStep(b))
+            {
+                return false;
+            }
             if (c->kind == NodeKind::Element)
             {
                 return false;
@@ -206,7 +250,10 @@ bool MatchesPseudo(const SimpleSelector* sel, const Node* el)
         return true;
     }
     u32 pos = 0, total = 0;
-    SiblingPosition(el, sel->ofType, sel->fromEnd, pos, total);
+    if (!SiblingPosition(el, sel->ofType, sel->fromEnd, pos, total, b))
+    {
+        return false;
+    }
     switch (sel->pseudo)
     {
     case StructuralPseudo::FirstChild:
@@ -391,19 +438,24 @@ bool MatchesAttrs(const SimpleSelector* sel, const Node* el)
     return true;
 }
 
-// Backtracking budget for ONE Matches() call. The Descendant and General
-// arms below each retry every candidate, so the explored state count for an
-// N-compound chain against a depth-D tree is C(D, N) — `q x x x … x p` with
-// D=200 and N=12 is ~1e18 states. Both halves of that input (the selector
-// text and the DOM shape) are page-supplied, and Matches() runs once per
-// rule per element inside RelayoutFromDoc on the browser worker, so an
-// unbudgeted matcher lets a page peg a CPU and never paint.
-struct MatchBudget
-{
-    u32 steps;
-};
-
+// Per-selector step cap for one Matches() / MatchesPaged() call.
 inline constexpr u32 kMaxMatchSteps = 20000;
+
+// Page-wide selector-matching step budget shared by every Matches() call of
+// one ComputeStyles pass. The per-call cap alone bounds a single selector,
+// but the page chooses both the rule count and the element count, so
+// rules x elements x kMaxMatchSteps is still hours of work. Each author
+// selector draws from this pool; once it is empty, a rule that needs a step
+// (combinator hop, :is()/:where()/:has(), structural pseudo-class, or anchor
+// scan) fails as a whole (an exhausted MatchBudget makes the rule
+// non-matching, including under :not(), so nothing fails open) while purely
+// local compound rules (tag/#id/.class/[attr] needing zero steps) keep
+// matching, so the page degrades to its simple rules plus the UA sheet
+// instead of stalling.
+// GAP: running out of budget is silent (no log, no per-page flag) - add a
+// once-per-pass diagnostic when the browser has a style-diagnostics channel.
+// User-agent rules are trusted, small and simple: they never draw from it.
+inline constexpr u32 kMaxPageMatchSteps = 1u << 24;
 
 // Advance `cur` to the next node in a pre-order walk of `root`'s strict
 // descendants. Pass `cur = root` to get the first descendant. Returns
@@ -431,8 +483,9 @@ const Node* NextInSubtree(const Node* root, const Node* cur)
 
 // The immediately-preceding *element* sibling of `el`, or nullptr. The
 // DOM has only firstChild/nextSibling, so we walk the parent's child list
-// and remember the last element seen before reaching `el`.
-const Node* PreviousElementSibling(const Node* el)
+// and remember the last element seen before reaching `el`. Metered against
+// `b` so wide sibling lists cannot bypass the match budget.
+const Node* PreviousElementSibling(const Node* el, MatchBudget& b)
 {
     const Node* parent = el->parent;
     if (parent == nullptr)
@@ -442,6 +495,10 @@ const Node* PreviousElementSibling(const Node* el)
     const Node* prevEl = nullptr;
     for (const Node* c = parent->firstChild; c != nullptr; c = c->nextSibling)
     {
+        if (!ConsumeMatchStep(b))
+        {
+            return nullptr;
+        }
         if (c == el)
         {
             return prevEl;
@@ -454,7 +511,7 @@ const Node* PreviousElementSibling(const Node* el)
     return nullptr; // el not found under its parent (shouldn't happen)
 }
 
-const Node* NextElementSibling(const Node* el)
+const Node* NextElementSibling(const Node* el, MatchBudget& b)
 {
     if (el == nullptr)
     {
@@ -462,6 +519,10 @@ const Node* NextElementSibling(const Node* el)
     }
     for (const Node* c = el->nextSibling; c != nullptr; c = c->nextSibling)
     {
+        if (!ConsumeMatchStep(b))
+        {
+            return nullptr;
+        }
         if (c->kind == NodeKind::Element)
         {
             return c;
@@ -491,6 +552,7 @@ bool MatchesCompound(const SimpleSelector* sel, const Node* el, MatchBudget& b, 
 {
     if (depth >= kWebMaxWalkDepth || WebStackExhausted())
     {
+        b.exhausted = true;
         return false;
     }
     if (sel->tag != nullptr && !StrEq(sel->tag, el->tag))
@@ -538,7 +600,7 @@ bool MatchesCompound(const SimpleSelector* sel, const Node* el, MatchBudget& b, 
     {
         return false;
     }
-    if (!MatchesPseudo(sel, el))
+    if (!MatchesPseudo(sel, el, b))
     {
         return false;
     }
@@ -550,6 +612,7 @@ bool MatchesCompound(const SimpleSelector* sel, const Node* el, MatchBudget& b, 
         {
             if (b.steps == 0)
             {
+                b.exhausted = true;
                 return false;
             }
             --b.steps;
@@ -558,6 +621,10 @@ bool MatchesCompound(const SimpleSelector* sel, const Node* el, MatchBudget& b, 
             {
                 anyMatched = true;
                 break;
+            }
+            if (b.exhausted)
+            {
+                return false;
             }
         }
         if (!anyMatched)
@@ -573,6 +640,10 @@ bool MatchesCompound(const SimpleSelector* sel, const Node* el, MatchBudget& b, 
         {
             return false;
         }
+        if (b.exhausted)
+        {
+            return false;
+        }
     }
     // :has(relative-selector-list) — at least one relative selector in the
     // list must match a target element anchored at `el`.
@@ -581,6 +652,12 @@ bool MatchesCompound(const SimpleSelector* sel, const Node* el, MatchBudget& b, 
         bool anyHasMatched = false;
         for (const SimpleSelector* hs = sel->hasSelectors; hs != nullptr && !anyHasMatched; hs = hs->notNext)
         {
+            // Charge one step up front per relative selector so `:not(:has(...))`
+            // fails closed at 0 budget even when `el` has no matching children.
+            if (!ConsumeMatchStep(b))
+            {
+                return false;
+            }
             const SimpleSelector* leftmost = hs;
             while (leftmost->ancestor != nullptr)
             {
@@ -593,19 +670,22 @@ bool MatchesCompound(const SimpleSelector* sel, const Node* el, MatchBudget& b, 
             {
                 for (const Node* c = el->firstChild; c != nullptr; c = c->nextSibling)
                 {
+                    if (!ConsumeMatchStep(b))
+                    {
+                        return false;
+                    }
                     if (c->kind != NodeKind::Element)
                     {
                         continue;
                     }
-                    if (b.steps == 0)
-                    {
-                        return false;
-                    }
-                    --b.steps;
                     if (MatchesCompound(hs, c, b, depth + 1))
                     {
                         anyHasMatched = true;
                         break;
+                    }
+                    if (b.exhausted)
+                    {
+                        return false;
                     }
                 }
             }
@@ -615,49 +695,54 @@ bool MatchesCompound(const SimpleSelector* sel, const Node* el, MatchBudget& b, 
                 for (const Node* c = NextInSubtree(el, el); c != nullptr && guard < Arena::kMaxNodes;
                      c = NextInSubtree(el, c), ++guard)
                 {
+                    if (!ConsumeMatchStep(b))
+                    {
+                        return false;
+                    }
                     if (c->kind != NodeKind::Element)
                     {
                         continue;
                     }
-                    if (b.steps == 0)
-                    {
-                        return false;
-                    }
-                    --b.steps;
                     if (MatchesCompound(hs, c, b, depth + 1) && MatchFrom(hs, c, el, lead, b, depth + 1))
                     {
                         anyHasMatched = true;
                         break;
                     }
+                    if (b.exhausted)
+                    {
+                        return false;
+                    }
                 }
             }
             else if (lead == Combinator::Adjacent && hs->ancestor == nullptr)
             {
-                const Node* nxt = NextElementSibling(el);
-                if (b.steps == 0)
+                const Node* nxt = NextElementSibling(el, b);
+                if (b.exhausted)
                 {
                     return false;
                 }
-                --b.steps;
                 if (nxt != nullptr && MatchesCompound(hs, nxt, b, depth + 1))
                 {
                     anyHasMatched = true;
                 }
+                if (b.exhausted)
+                {
+                    return false;
+                }
             }
             else
             {
-                for (const Node* sib = NextElementSibling(el); sib != nullptr && !anyHasMatched;
-                     sib = NextElementSibling(sib))
+                for (const Node* sib = NextElementSibling(el, b); sib != nullptr && !anyHasMatched;
+                     sib = NextElementSibling(sib, b))
                 {
-                    if (b.steps == 0)
-                    {
-                        return false;
-                    }
-                    --b.steps;
                     if (MatchesCompound(hs, sib, b, depth + 1) && MatchFrom(hs, sib, el, lead, b, depth + 1))
                     {
                         anyHasMatched = true;
                         break;
+                    }
+                    if (b.exhausted)
+                    {
+                        return false;
                     }
                     if (hs->ancestor != nullptr)
                     {
@@ -665,22 +750,29 @@ bool MatchesCompound(const SimpleSelector* sel, const Node* el, MatchBudget& b, 
                         for (const Node* c = NextInSubtree(sib, sib); c != nullptr && guard < Arena::kMaxNodes;
                              c = NextInSubtree(sib, c), ++guard)
                         {
+                            if (!ConsumeMatchStep(b))
+                            {
+                                return false;
+                            }
                             if (c->kind != NodeKind::Element)
                             {
                                 continue;
                             }
-                            if (b.steps == 0)
-                            {
-                                return false;
-                            }
-                            --b.steps;
                             if (MatchesCompound(hs, c, b, depth + 1) && MatchFrom(hs, c, el, lead, b, depth + 1))
                             {
                                 anyHasMatched = true;
                                 break;
                             }
+                            if (b.exhausted)
+                            {
+                                return false;
+                            }
                         }
                     }
+                }
+                if (b.exhausted)
+                {
+                    return false;
                 }
             }
         }
@@ -692,7 +784,7 @@ bool MatchesCompound(const SimpleSelector* sel, const Node* el, MatchBudget& b, 
     return true;
 }
 
-bool SatisfiesAnchor(const Node* cur, const Node* anchor, Combinator anchorCombo)
+bool SatisfiesAnchor(const Node* cur, const Node* anchor, Combinator anchorCombo, MatchBudget& b)
 {
     if (anchor == nullptr)
     {
@@ -701,11 +793,15 @@ bool SatisfiesAnchor(const Node* cur, const Node* anchor, Combinator anchorCombo
     switch (anchorCombo)
     {
     case Combinator::Child:
+        if (!ConsumeMatchStep(b))
+        {
+            return false;
+        }
         return ParentElement(cur) == anchor;
     case Combinator::Adjacent:
-        return PreviousElementSibling(cur) == anchor;
+        return PreviousElementSibling(cur, b) == anchor;
     case Combinator::General:
-        for (const Node* p = PreviousElementSibling(cur); p != nullptr; p = PreviousElementSibling(p))
+        for (const Node* p = PreviousElementSibling(cur, b); p != nullptr; p = PreviousElementSibling(p, b))
         {
             if (p == anchor)
             {
@@ -717,6 +813,10 @@ bool SatisfiesAnchor(const Node* cur, const Node* anchor, Combinator anchorCombo
     default:
         for (const Node* p = ParentElement(cur); p != nullptr; p = ParentElement(p))
         {
+            if (!ConsumeMatchStep(b))
+            {
+                return false;
+            }
             if (p == anchor)
             {
                 return true;
@@ -737,10 +837,11 @@ bool MatchFrom(const SimpleSelector* right, const Node* cur, const Node* anchor,
     const SimpleSelector* left = right->ancestor;
     if (left == nullptr)
     {
-        return SatisfiesAnchor(cur, anchor, anchorCombo);
+        return SatisfiesAnchor(cur, anchor, anchorCombo, b);
     }
     if (depth >= kWebMaxWalkDepth || WebStackExhausted())
     {
+        b.exhausted = true;
         return false;
     }
     switch (right->combinator)
@@ -750,6 +851,7 @@ bool MatchFrom(const SimpleSelector* right, const Node* cur, const Node* anchor,
         const Node* parent = ParentElement(cur);
         if (b.steps == 0)
         {
+            b.exhausted = true;
             return false;
         }
         --b.steps;
@@ -758,24 +860,22 @@ bool MatchFrom(const SimpleSelector* right, const Node* cur, const Node* anchor,
     }
     case Combinator::Adjacent:
     {
-        const Node* prev = PreviousElementSibling(cur);
-        if (b.steps == 0)
+        const Node* prev = PreviousElementSibling(cur, b);
+        if (b.exhausted || !ConsumeMatchStep(b))
         {
             return false;
         }
-        --b.steps;
         return prev != nullptr && MatchesCompound(left, prev, b, depth + 1) &&
                MatchFrom(left, prev, anchor, anchorCombo, b, depth + 1);
     }
     case Combinator::General:
     {
-        for (const Node* prev = PreviousElementSibling(cur); prev != nullptr; prev = PreviousElementSibling(prev))
+        for (const Node* prev = PreviousElementSibling(cur, b); prev != nullptr; prev = PreviousElementSibling(prev, b))
         {
-            if (b.steps == 0)
+            if (!ConsumeMatchStep(b))
             {
                 return false;
             }
-            --b.steps;
             if (MatchesCompound(left, prev, b, depth + 1) && MatchFrom(left, prev, anchor, anchorCombo, b, depth + 1))
             {
                 return true;
@@ -790,6 +890,7 @@ bool MatchFrom(const SimpleSelector* right, const Node* cur, const Node* anchor,
         {
             if (b.steps == 0)
             {
+                b.exhausted = true;
                 return false;
             }
             --b.steps;
@@ -810,11 +911,29 @@ bool MatchFrom(const SimpleSelector* right, const Node* cur, const Node* anchor,
 bool Matches(const SimpleSelector* sel, const Node* el)
 {
     MatchBudget budget{kMaxMatchSteps};
-    if (!MatchesCompound(sel, el, budget, 0))
+    bool matched = MatchesCompound(sel, el, budget, 0);
+    if (matched)
     {
-        return false;
+        matched = MatchFrom(sel, el, nullptr, Combinator::Descendant, budget, 0);
     }
-    return MatchFrom(sel, el, nullptr, Combinator::Descendant, budget, 0);
+    // An exhausted budget makes the answer unreliable (a negation such as
+    // :not(a b) would otherwise turn "gave up" into "matched"): fail closed.
+    return matched && !budget.exhausted;
+}
+
+// Matches() drawing its step allowance from the page-wide pool `pageSteps`
+// (never more than kMaxMatchSteps per call) and charging back what it spent.
+bool MatchesPaged(const SimpleSelector* sel, const Node* el, u32& pageSteps)
+{
+    const u32 allow = pageSteps < kMaxMatchSteps ? pageSteps : kMaxMatchSteps;
+    MatchBudget budget{allow};
+    bool matched = MatchesCompound(sel, el, budget, 0);
+    if (matched)
+    {
+        matched = MatchFrom(sel, el, nullptr, Combinator::Descendant, budget, 0);
+    }
+    pageSteps -= allow - budget.steps;
+    return matched && !budget.exhausted;
 }
 
 // Seed a child's style from its parent's: copy ONLY the inherited
@@ -899,12 +1018,12 @@ void SortMatchesByKey(MatchEntry* scratch, u32 n)
 }
 
 void CascadeInto(ComputedStyle& cs, const ComputedStyle& parent, const StyleSheet& sheet, const Node* el,
-                 const Declaration* inlineDecls, MatchEntry* scratch, u32 scratchCap)
+                 const Declaration* inlineDecls, MatchEntry* scratch, u32 scratchCap, u32& pageSteps)
 {
     u32 nMatched = 0;
     for (const Rule* r = sheet.rules; r != nullptr; r = r->next)
     {
-        if (!Matches(r->selector, el))
+        if (!(r->userAgent ? Matches(r->selector, el) : MatchesPaged(r->selector, el, pageSteps)))
         {
             continue;
         }
@@ -965,7 +1084,7 @@ void CascadeInto(ComputedStyle& cs, const ComputedStyle& parent, const StyleShee
 // per tree level, so even a 4096-deep JS-constructed DOM chain is styled
 // completely without recursion.
 void StyleSubtree(const Node* root, const ComputedStyle& rootInitial, const StyleSheet& sheet, StyleMap& map,
-                  Arena& arena, MatchEntry* scratch, u32 scratchCap)
+                  Arena& arena, MatchEntry* scratch, u32 scratchCap, u32& pageSteps)
 {
     u32 guard = 0;
     for (const Node* child = NextInSubtree(root, root); child != nullptr && guard < Arena::kMaxNodes;
@@ -1003,7 +1122,7 @@ void StyleSubtree(const Node* root, const ComputedStyle& rootInitial, const Styl
         {
             inl = ParseInlineStyle(inlineStyle, static_cast<u32>(duetos::core::StrLen(inlineStyle)), arena);
         }
-        CascadeInto(cs, *parentStyle, sheet, child, inl, scratch, scratchCap);
+        CascadeInto(cs, *parentStyle, sheet, child, inl, scratch, scratchCap, pageSteps);
 
         u32 slot = map.count;
         map.keys[slot] = child;
@@ -1047,6 +1166,22 @@ bool MatchesSelector(const SimpleSelector* sel, const Node* el)
     return false;
 }
 
+bool MatchesSelectorBudgeted(const SimpleSelector* sel, const Node* el, u32& steps)
+{
+    if (sel == nullptr || el == nullptr || el->kind != NodeKind::Element)
+    {
+        return false;
+    }
+    for (const SimpleSelector* s = sel; s != nullptr; s = s->notNext)
+    {
+        if (MatchesPaged(s, el, steps))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool MatchesSelectorList(const char* selList, u32 len, const Node* el, Arena& arena)
 {
     if (selList == nullptr || len == 0 || el == nullptr || el->kind != NodeKind::Element)
@@ -1074,6 +1209,16 @@ const ComputedStyle* StyleMap::Get(const Node* n) const
 
 StyleMap ComputeStyles(const Node* doc, const StyleSheet& sheet, Arena& arena)
 {
+    return ComputeStylesBudgeted(doc, sheet, arena, kMaxPageMatchSteps, nullptr);
+}
+
+StyleMap ComputeStylesBudgeted(const Node* doc, const StyleSheet& sheet, Arena& arena, u32 pageSteps, u32* outStepsUsed)
+{
+    const u32 stepsAtStart = pageSteps;
+    if (outStepsUsed != nullptr)
+    {
+        *outStepsUsed = 0;
+    }
     StyleMap map{};
     if (doc == nullptr)
     {
@@ -1112,7 +1257,11 @@ StyleMap ComputeStyles(const Node* doc, const StyleSheet& sheet, Arena& arena)
     // html/body UA rules will set the real document defaults as they
     // match.
     ComputedStyle rootInitial{};
-    StyleSubtree(doc, rootInitial, sheet, map, arena, scratch, scratchCap);
+    StyleSubtree(doc, rootInitial, sheet, map, arena, scratch, scratchCap, pageSteps);
+    if (outStepsUsed != nullptr)
+    {
+        *outStepsUsed = stepsAtStart - pageSteps;
+    }
     return map;
 }
 

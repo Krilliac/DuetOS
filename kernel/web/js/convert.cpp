@@ -3,6 +3,7 @@
 #include "util/string.h"
 #include "web/js/builtins.h"
 #include "web/js/regexp.h"
+#include "web/js/utf16.h"
 
 /*
  * DuetOS — kernel/web/js: value <-> text conversion, equality, and
@@ -41,11 +42,10 @@ JsString* MakeString(Arena& a, const char* s, u32 n)
     char* buf = static_cast<char*>(a.Alloc(n + 1, 1));
     if (!buf)
         return nullptr;
-    for (u32 i = 0; i < n; ++i)
-        buf[i] = s[i];
-    buf[n] = '\0';
+    const u32 outLen = CanonicalizeWtf8Copy(s, n, buf);
+    buf[outLen] = '\0';
     js->data = buf;
-    js->len = n;
+    js->len = outLen;
     return js;
 }
 
@@ -490,12 +490,25 @@ static bool StrEq(const JsString* a, const JsString* b)
 {
     if (a == b)
         return true;
-    if (!a || !b || a->len != b->len)
+    if (!a || !b)
+        return (!a || a->len == 0) && (!b || b->len == 0);
+    if (a->len == b->len)
+    {
+        bool same = true;
+        for (u32 i = 0; i < a->len; ++i)
+        {
+            if (a->data[i] != b->data[i])
+            {
+                same = false;
+                break;
+            }
+        }
+        if (same)
+            return true;
+    }
+    if (JsStrIsAscii(a) && JsStrIsAscii(b))
         return false;
-    for (u32 i = 0; i < a->len; ++i)
-        if (a->data[i] != b->data[i])
-            return false;
-    return true;
+    return CompareStringsUtf16(a, b) == 0;
 }
 
 bool StrictEquals(const JsValue& a, const JsValue& b)

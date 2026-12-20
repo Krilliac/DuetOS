@@ -1522,12 +1522,29 @@ static Result<JsValue> StrFromCodePoint(Interp& I, const JsValue* args, u32 argc
     if (!buf || !out)
         return Err{ErrorCode::OutOfMemory};
     u32 o = 0;
+    bool prevWasHigh = false;
+    u32 prevHigh = 0;
     for (u32 i = 0; i < argc; ++i)
     {
         JS_TRY_ASSIGN(JsValue nv, ToNumber(I, args[i]));
         if (!nv.as.num.isInt || nv.as.num.ival < 0 || nv.as.num.ival > 0x10FFFF)
             return ThrowRangeError(I, "Invalid code point", ErrorCode::InvalidArgument);
-        o += Wtf8Encode(static_cast<u32>(nv.as.num.ival), buf + o);
+        const u32 cp = static_cast<u32>(nv.as.num.ival);
+        // WTF-8 canonicalization: fuse an adjacent high + low surrogate pair
+        // into the 4-byte astral sequence, matching StrFromCharCode / ConcatStrings.
+        if (prevWasHigh && cp >= 0xDC00u && cp <= 0xDFFFu)
+        {
+            o -= 3u;
+            const u32 astral = 0x10000u + ((prevHigh - 0xD800u) << 10) + (cp - 0xDC00u);
+            o += Wtf8Encode(astral, buf + o);
+            prevWasHigh = false;
+        }
+        else
+        {
+            o += Wtf8Encode(cp, buf + o);
+            prevWasHigh = (cp >= 0xD800u && cp <= 0xDBFFu);
+            prevHigh = cp;
+        }
     }
     out->data = buf;
     out->len = o;
@@ -2101,6 +2118,7 @@ static Result<JsString*> ArrJoinImpl(Interp& I, JsObject* arr, const char* sep, 
             for (u32 k = 0; k < parts[i]->len; ++k)
                 out[o++] = parts[i]->data[k];
     }
+    o = CanonicalizeWtf8Copy(out, o, out);
     out[o] = '\0';
     res->data = out;
     res->len = o;

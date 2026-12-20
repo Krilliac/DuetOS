@@ -9319,3 +9319,16 @@ add_test(
     COMMAND Python3::Interpreter -B
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-win32-dll-no-syscall-instr-contract.py"
 )
+
+# LG-web-dom-css: event dispatch (BS38/BS49/BS50), timers/listeners with
+# bound or builtin callbacks (US9/US10), <template>.content (US11), UTF-16
+# string compare (BS53) and the page-wide CSS match budget (S12).
+add_host_test(web_lg_dom_css)
+target_sources(
+    test_web_lg_dom_css
+    PRIVATE
+        ${DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES}
+)
+if(NOT MSVC)
+    target_compile_options(test_web_lg_dom_css PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()

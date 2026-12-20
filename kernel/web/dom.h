@@ -77,6 +77,13 @@ struct Node
     // do not traverse into inert template content. nullptr for all other nodes.
     Node* templateContent = nullptr;
 
+    // For a `<template>`'s inert content DocumentFragment: back-pointer to the
+    // owning `<template>` element (DOM host). Used by host-including inclusive
+    // ancestor checks (preventing `tpl.content.appendChild(tpl)` cycles) and
+    // iterative serialization. nullptr for all other nodes (including detached
+    // cloned fragments).
+    Node* templateHost = nullptr;
+
     /// Look up an attribute by (lowercase) name. Returns the value
     /// string, or nullptr if absent.
     const char* GetAttr(const char* name) const;
