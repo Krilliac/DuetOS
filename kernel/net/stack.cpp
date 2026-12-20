@@ -4,8 +4,20 @@
  * Companion to stack.h — see there for the public socket-style
  * API (open / connect / send / recv / close) and the per-
  * connection state record.
- *
- * WHAT
+    // A datagram socket that already holds the port keeps it (the socket-side check only runs at
+    // bind time), so a kernel service must not take a port a socket owns. Re-check after the
+    // bind to close the window against a socket that bound in between.
+    if (SocketUdpPortHeld(local_port))
+        return false;
+    UdpBindingReceipt receipt = kInvalidUdpBindingReceipt;
+    if (!UdpBindingBind(local_port, handler, &receipt))
+        return false;
+    if (SocketUdpPortHeld(local_port))
+    {
+        UdpBindingUnbindPort(local_port);
+        return false;
+    }
+    return true;
  *   In-kernel implementation of Ethernet -> ARP -> IPv4 -> ICMP,
  *   UDP, and TCP. Receives packets from the driver layer
  *   (drivers/net/net.cpp), parses headers, demultiplexes by
@@ -93,7 +105,7 @@ constinit IcmpStats g_icmp_stats = {};
 // Interface lifetime, ARP lookup, TX, and time reads all happen unlocked.
 constinit sync::SpinLock g_icmp_lock = {
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
-constinit Ipv4EgressHookFn g_ipv4_egress_hook = nullptr;
+constinit const Ipv4EgressHooks* g_ipv4_egress_hook = nullptr;
 
 void Ipv4StatIncrement(u64 Ipv4Stats::*field)
 {
@@ -384,6 +396,56 @@ firewall::Proto ToFwProto(u8 ip_proto)
     }
 }
 
+// Egress firewall verdict for one IPv4 packet (header first, `ip_len` >= 20). Shared by the
+// interface TX gate and the tunnel egress claim, so a packet a tunnel hook takes over is
+// evaluated exactly once, on its inner addresses and ports, before it is queued.
+firewall::Action Ipv4EgressFirewallVerdict(const u8* ip, u64 ip_len)
+{
+    Ipv4Address src_ip = {};
+    Ipv4Address dst_ip = {};
+    for (u64 i = 0; i < 4; ++i)
+    {
+        src_ip.octets[i] = ip[12 + i];
+        dst_ip.octets[i] = ip[16 + i];
+    }
+    const firewall::Proto proto = ToFwProto(ip[9]);
+    const u8 ihl = ip[0] & 0x0F;
+    u16 src_port = 0;
+    u16 dst_port = 0;
+    u8 tcp_flags = 0;
+    if ((proto == firewall::Proto::Tcp || proto == firewall::Proto::Udp) && ihl >= 5 &&
+        ip_len >= u64(ihl) * 4 + 4)
+    {
+        const u8* l4 = ip + u64(ihl) * 4;
+        src_port = (u16(l4[0]) << 8) | u16(l4[1]);
+        dst_port = (u16(l4[2]) << 8) | u16(l4[3]);
+        // TCP flags byte sits at offset 13 of the TCP
+        // header. UDP has no flags so leave tcp_flags=0.
+        if (proto == firewall::Proto::Tcp && ip_len >= u64(ihl) * 4 + 14)
+        {
+            tcp_flags = l4[13];
+        }
+    }
+    // A fragment (MF set or offset != 0) is classified through the fragment table: only the offset-0
+    // fragment holds the L4 header, so ports are never read from a later one (they would be payload bytes
+    // the sender chose, letting a datagram dodge a UDP/TCP port rule).
+    const u16 frag_word = static_cast<u16>((u16(ip[6]) << 8) | u16(ip[7]));
+    const bool is_fragment = (frag_word & 0x3FFFu) != 0; // MF (0x2000) or a non-zero offset
+    const bool first_fragment = (frag_word & 0x1FFFu) == 0;
+    if (is_fragment && !first_fragment)
+    {
+        src_port = 0;
+        dst_port = 0;
+        tcp_flags = 0;
+    }
+    return is_fragment ? firewall::FwEvaluateEgressIpv4Fragment(ip[9], src_ip, dst_ip,
+                                                                static_cast<u16>((u16(ip[4]) << 8) | u16(ip[5])),
+                                                                first_fragment, proto, src_port, dst_port, tcp_flags,
+                                                                nullptr)
+                       : firewall::FwEvaluate(firewall::Direction::Egress, proto, src_ip, dst_ip, src_port, dst_port,
+                                              tcp_flags, nullptr);
+}
+
 // Egress helper: parse the ethernet+IPv4 header out of a frame
 // already laid down by the per-protocol senders, run the firewall
 // check, bump per-iface counters on accept, and forward to the
@@ -419,52 +481,7 @@ bool IfaceTxForGeneration(u32 iface_index, u64 expected_generation, const void* 
     // would break every IPv4 path.
     if (ether_type == kEtherTypeIpv4 && frame_len >= 14 + 20)
     {
-        const u8* ip = eth + 14;
-        Ipv4Address src_ip = {};
-        Ipv4Address dst_ip = {};
-        for (u64 i = 0; i < 4; ++i)
-        {
-            src_ip.octets[i] = ip[12 + i];
-            dst_ip.octets[i] = ip[16 + i];
-        }
-        const firewall::Proto proto = ToFwProto(ip[9]);
-        const u8 ihl = ip[0] & 0x0F;
-        u16 src_port = 0;
-        u16 dst_port = 0;
-        u8 tcp_flags = 0;
-        if ((proto == firewall::Proto::Tcp || proto == firewall::Proto::Udp) && ihl >= 5 &&
-            frame_len >= 14 + u64(ihl) * 4 + 4)
-        {
-            const u8* l4 = ip + u64(ihl) * 4;
-            src_port = (u16(l4[0]) << 8) | u16(l4[1]);
-            dst_port = (u16(l4[2]) << 8) | u16(l4[3]);
-            // TCP flags byte sits at offset 13 of the TCP
-            // header. UDP has no flags so leave tcp_flags=0.
-            if (proto == firewall::Proto::Tcp && frame_len >= 14 + u64(ihl) * 4 + 14)
-            {
-                tcp_flags = l4[13];
-            }
-        }
-        // A fragment (MF set or offset != 0) is classified through the fragment table: only the offset-0
-        // fragment holds the L4 header, so ports are never read from a later one (they would be payload bytes
-        // the sender chose, letting a datagram dodge a UDP/TCP port rule).
-        const u16 frag_word = static_cast<u16>((u16(ip[6]) << 8) | u16(ip[7]));
-        const bool is_fragment = (frag_word & 0x3FFFu) != 0; // MF (0x2000) or a non-zero offset
-        const bool first_fragment = (frag_word & 0x1FFFu) == 0;
-        if (is_fragment && !first_fragment)
-        {
-            src_port = 0;
-            dst_port = 0;
-            tcp_flags = 0;
-        }
-        const firewall::Action verdict =
-            is_fragment
-                ? firewall::FwEvaluateEgressIpv4Fragment(ip[9], src_ip, dst_ip,
-                                                         static_cast<u16>((u16(ip[4]) << 8) | u16(ip[5])),
-                                                         first_fragment, proto, src_port, dst_port, tcp_flags, nullptr)
-                : firewall::FwEvaluate(firewall::Direction::Egress, proto, src_ip, dst_ip, src_port, dst_port,
-                                       tcp_flags, nullptr);
-        if (verdict == firewall::Action::Deny)
+        if (Ipv4EgressFirewallVerdict(eth + 14, frame_len - 14) == firewall::Action::Deny)
         {
             interface_lifetime::FetchAdd(&g_interfaces[iface_index].counters.tx_dropped_firewall, 1);
             InterfaceOperationRelease(operation);
@@ -1786,7 +1803,7 @@ bool Ipv4HeaderValid(const void* buf, u64 len)
                                                                     static_cast<usize>(len));
 }
 
-bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
+static bool Ipv4HandleIncomingImpl(u32 iface_index, const void* frame, u64 len, bool injected)
 {
     (void)iface_index;
     Ipv4StatIncrement(&Ipv4Stats::rx_packets);
@@ -1886,6 +1903,9 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
     // Auto-learn ARP only from valid unicast packets addressed to our bound
     // interface IP and originating on-subnet (when a prefix is known).
     // ArpInsert further rejects multicast/broadcast/zero/loopback/self entries.
+    // A frame injected from the tunnel carries a synthetic source MAC and a peer-chosen source
+    // address: it must never write the carrier link's ARP cache.
+    if (!injected)
     {
         const InterfaceOperationGuard arp_guard(iface_index);
         if (arp_guard)
@@ -1953,7 +1973,7 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
                 seed_arp = true;
             }
             sync::SpinLockRelease(g_dhcp_lock, dhcp_flags);
-            if (seed_arp)
+            if (seed_arp && !injected)
             {
                 const bool on_link =
                     (leased_prefix == 0) || Ipv4AddressSameSubnet(leased_ip, src_ip_hdr, leased_prefix);
@@ -2285,12 +2305,24 @@ bool NetUdpBindRx(u16 local_port, UdpRxFn handler)
         UdpBindingUnbindPort(local_port);
         return true;
     }
+    // A datagram socket that already holds the port keeps it (the socket-side check only runs at
+    // bind time), so a kernel service must not take a port a socket owns. Re-check after the
+    // bind to close the window against a socket that bound in between.
+    if (SocketUdpPortHeld(local_port))
+        return false;
     UdpBindingReceipt receipt = kInvalidUdpBindingReceipt;
-    return UdpBindingBind(local_port, handler, &receipt);
+    if (!UdpBindingBind(local_port, handler, &receipt))
+        return false;
+    if (SocketUdpPortHeld(local_port))
+    {
+        UdpBindingUnbindPort(local_port);
+        return false;
+    }
+    return true;
 }
 
-bool NetUdpSend(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, u16 dst_port, Ipv4Address src_ip,
-                u16 src_port, const void* payload, u64 payload_len)
+static bool NetUdpSendFrame(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, u16 dst_port, Ipv4Address src_ip,
+                            u16 src_port, const void* payload, u64 payload_len, bool offer_to_egress_hook)
 {
     const InterfaceOperationGuard interface_guard(iface_index);
     if (!interface_guard)
@@ -2360,7 +2392,7 @@ bool NetUdpSend(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, 
     udp[6] = u8(udp_ck >> 8);
     udp[7] = u8(udp_ck & 0xFF);
 
-    if (NetStackIpv4EgressClaim(ip, u64(ip_total_len)))
+    if (offer_to_egress_hook && NetStackIpv4EgressClaim(ip, u64(ip_total_len)))
     {
         UdpStatIncrement(g_udp_stats.tx_packets);
         return true;
@@ -2374,15 +2406,45 @@ bool NetUdpSend(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, 
     return true;
 }
 
-void NetStackSetIpv4EgressHook(Ipv4EgressHookFn fn)
+bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
 {
-    __atomic_store_n(&g_ipv4_egress_hook, fn, __ATOMIC_RELEASE);
+    return Ipv4HandleIncomingImpl(iface_index, frame, len, false);
+}
+
+void NetStackSetIpv4EgressHook(const Ipv4EgressHooks* hooks)
+{
+    __atomic_store_n(&g_ipv4_egress_hook, hooks, __ATOMIC_RELEASE);
+}
+
+bool NetStackIpv4EgressOwns(const u8* ip_header, u64 len)
+{
+    const Ipv4EgressHooks* hooks = __atomic_load_n(&g_ipv4_egress_hook, __ATOMIC_ACQUIRE);
+    return hooks != nullptr && ip_header != nullptr && len >= 20 && hooks->owns(ip_header, len);
 }
 
 bool NetStackIpv4EgressClaim(const u8* ip_packet, u64 len)
 {
-    const Ipv4EgressHookFn hook = __atomic_load_n(&g_ipv4_egress_hook, __ATOMIC_ACQUIRE);
-    return hook != nullptr && hook(ip_packet, len);
+    const Ipv4EgressHooks* hooks = __atomic_load_n(&g_ipv4_egress_hook, __ATOMIC_ACQUIRE);
+    if (hooks == nullptr || ip_packet == nullptr || len < 20 || !hooks->owns(ip_packet, len))
+        return false;
+    // The tunnel takes the packet before the interface gate runs, so the egress firewall is
+    // evaluated here, on the inner addresses and ports. A Deny is a drop: the packet is still
+    // reported as consumed so the caller never falls back to a cleartext transmit.
+    if (Ipv4EgressFirewallVerdict(ip_packet, len) == firewall::Action::Deny)
+        return true;
+    return hooks->claim(ip_packet, len);
+}
+
+bool NetUdpSend(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, u16 dst_port, Ipv4Address src_ip,
+                u16 src_port, const void* payload, u64 payload_len)
+{
+    return NetUdpSendFrame(iface_index, dst_mac, dst_ip, dst_port, src_ip, src_port, payload, payload_len, true);
+}
+
+bool NetUdpSendOuter(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, u16 dst_port, Ipv4Address src_ip,
+                     u16 src_port, const void* payload, u64 payload_len)
+{
+    return NetUdpSendFrame(iface_index, dst_mac, dst_ip, dst_port, src_ip, src_port, payload, payload_len, false);
 }
 
 bool NetStackInjectIpv4(u32 iface_index, const u8* ip_packet, u64 len)
@@ -2408,7 +2470,7 @@ bool NetStackInjectIpv4(u32 iface_index, const u8* ip_packet, u64 len)
     for (u64 i = 0; i < len; ++i)
         frame[14 + i] = ip_packet[i];
     NetStackReleaseInterface(snap.binding);
-    return Ipv4HandleIncoming(iface_index, frame, len + 14);
+    return Ipv4HandleIncomingImpl(iface_index, frame, len + 14, true);
 }
 
 UdpStats UdpStatsRead()

@@ -523,6 +523,38 @@ bool IpSendUdpFragments(u32 iface_index, UdpFragmentTx& tx)
             return false;
         }
     }
+    // Fail closed for tunnel-owned destinations. The hook never sees a fragmented datagram (only whole
+    // packets are offered), and fragments would reach the carrier NIC in cleartext, so the datagram is
+    // offered here by its pre-fragmentation header and dropped when the tunnel owns it.
+    {
+        Ipv4Address owner_src = tx.src4;
+        Ipv4Address owner_dst = tx.dst4;
+        bool check_owner = !tx.is_ipv6;
+        if (tx.is_ipv6 && Ipv6AddressIsV4Mapped(tx.src6) && Ipv6AddressIsV4Mapped(tx.dst6))
+        {
+            owner_src = Ipv6AddressExtractV4Mapped(tx.src6);
+            owner_dst = Ipv6AddressExtractV4Mapped(tx.dst6);
+            check_owner = true;
+        }
+        if (check_owner)
+        {
+            u8 owner_hdr[20] = {};
+            owner_hdr[0] = 0x45;
+            owner_hdr[8] = tx.ttl;
+            owner_hdr[9] = kIpProtoUdp;
+            for (u32 i = 0; i < 4; ++i)
+            {
+                owner_hdr[12 + i] = owner_src.octets[i];
+                owner_hdr[16 + i] = owner_dst.octets[i];
+            }
+            if (NetStackIpv4EgressOwns(owner_hdr, sizeof(owner_hdr)))
+            {
+                if (tx.is_ipv6)
+                    Ipv6StatIncrement(&Ipv6Stats::tx_failures);
+                return false;
+            }
+        }
+    }
     u8 frame[kIpFragFrameMaxBytes];
     for (u32 i = 0; i < count; ++i)
     {

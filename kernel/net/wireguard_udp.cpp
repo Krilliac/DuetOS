@@ -12,7 +12,7 @@ namespace duetos::net::wg_udp
 namespace
 {
 
-// Protects g_ring, g_active, g_l2_iface, g_wg_iface, g_port, g_stats, g_inner_fn
+// Protects g_ring, g_tx_ring, g_active, g_transition, g_bound, g_l2_iface, g_wg_iface, g_port, g_stats, g_inner_fn
 // and g_worker_started. Never held across engine, ARP, UDP TX or handler calls.
 constinit sync::SpinLock g_lock = {
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
@@ -25,6 +25,7 @@ u32 g_l2_iface = kInvalidNetInterfaceIndex;
 u32 g_wg_iface = 0;
 u32 g_wg_gen = 0; // wireguard::InterfaceGeneration at Start; a mismatch means the interface was destroyed
 u16 g_port = 0;
+bool g_transition = false; // a Start or a release is in flight; serialises them (guarded by g_lock)
 bool g_bound = false; // true only while this module owns the NetUdpBindRx entry for g_port
 bool g_under_load = false;
 u64 g_seen_dropped = 0;
@@ -32,6 +33,7 @@ Stats g_stats = {};
 InnerRxFn g_inner_fn = nullptr;
 
 constexpr u64 kServiceIntervalTicks = 100; // 1 s at 100 Hz
+constexpr u32 kAnyIface = 0xFFFFFFFFu; // ReleaseBinding: do not filter by interface
 constexpr u32 kMaxBurst = 8;               // datagrams handled before the worker yields
 
 void RxHandler(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, const void* payload, u64 len)
@@ -59,7 +61,7 @@ bool SinkSendUdp(void*, u32 wg_iface, Ipv4Address dst_ip, u16 dst_port, const u8
     {
         MacAddress mac{};
         if (NetResolveIpv4Destination(snap.binding, dst_ip, &mac))
-            ok = NetUdpSend(l2, mac, dst_ip, dst_port, snap.ip, sport, data, len);
+            ok = NetUdpSendOuter(l2, mac, dst_ip, dst_port, snap.ip, sport, data, len);
         NetStackReleaseInterface(snap.binding);
     }
     f = sync::SpinLockAcquire(g_lock);
@@ -105,29 +107,37 @@ void SinkDeliverInner(void*, u32 wg_iface, u32 peer_idx, const u8* pkt, u64 len)
     sync::SpinLockRelease(g_lock, f);
 }
 
-// Stack egress hook: claim IPv4 packets whose destination a peer owns (AllowedIPs) and queue
-// them for the worker. Never blocks. Our own encapsulation and DHCP-class traffic pass through.
-bool EgressHook(const u8* ip, u64 len)
+// Stack egress hooks. `owns` is the header-only decision: an active transport, a destination a
+// peer owns (AllowedIPs) and not link-local boot traffic. There is deliberately no port-based
+// exemption: the tunnel's own outer datagrams leave through NetUdpSendOuter, which skips the
+// hooks, so no user socket can pass itself off as the transport.
+bool EgressOwns(const u8* ip, u64 len)
 {
     sync::IrqFlags f = sync::SpinLockAcquire(g_lock);
     const bool active = g_active;
     const u32 wg_iface = g_wg_iface;
-    const u16 port = g_port;
     sync::SpinLockRelease(g_lock, f);
     if (!active || ip == nullptr || len < 20 || (ip[0] >> 4) != 4)
         return false;
-    if (wireguard::IsUdpFromPort(ip, len, port) || wireguard::IsTunnelExemptIpv4(ip, len))
+    if (wireguard::IsTunnelExemptIpv4(ip, len))
         return false;
-    if (wireguard::LookupAllowedIp4(wg_iface, Ipv4Address{{ip[16], ip[17], ip[18], ip[19]}}) < 0)
-        return false;
-    f = sync::SpinLockAcquire(g_lock);
+    return wireguard::LookupAllowedIp4(wg_iface, Ipv4Address{{ip[16], ip[17], ip[18], ip[19]}}) >= 0;
+}
+
+// Queue a packet `EgressOwns` accepted (the stack has already run the egress firewall on it).
+// Never blocks; claimed even when dropped so tunnel-destined traffic never leaks outside the tunnel.
+bool EgressClaim(const u8* ip, u64 len)
+{
+    const sync::IrqFlags f = sync::SpinLockAcquire(g_lock);
     if (g_active && WgUdpRingPush(g_tx_ring, Ipv4Address{}, 0, ip, len))
         ++g_stats.egress_queued;
     else
         ++g_stats.egress_dropped;
     sync::SpinLockRelease(g_lock, f);
-    return true; // claimed even when dropped: never leak tunnel-destined traffic outside the tunnel
+    return true;
 }
+
+constexpr Ipv4EgressHooks kEgressHooks = {EgressOwns, EgressClaim};
 
 wireguard::WgDatagramSink MakeSink()
 {
@@ -142,10 +152,47 @@ wireguard::WgDatagramSink MakeSink()
 WgUdpRxSlot g_work;
 WgUdpRxSlot g_tx_work;
 
-// Detach this module's binding (idempotent). Caller must not hold g_lock.
-void ReleaseBinding()
+// Take the Start/release serialisation token. A release waits for an in-flight Start or release
+// (both are short: bind, hook install, unbind); Start never waits and reports busy instead.
+void TransitionEnter()
 {
+    for (;;)
+    {
+        const sync::IrqFlags f = sync::SpinLockAcquire(g_lock);
+        if (!g_transition)
+        {
+            g_transition = true;
+            sync::SpinLockRelease(g_lock, f);
+            return;
+        }
+        sync::SpinLockRelease(g_lock, f);
+        sched::SchedSleepTicks(1);
+    }
+}
+
+void TransitionLeave()
+{
+    const sync::IrqFlags f = sync::SpinLockAcquire(g_lock);
+    g_transition = false;
+    sync::SpinLockRelease(g_lock, f);
+}
+
+// Detach this module's binding (idempotent). Caller must not hold g_lock. Serialised against Start
+// so a concurrent Start can never have its hook removed or its binding leaked by a late release.
+// only_gen != 0 and only_iface != kAnyIface restrict the release to that binding.
+// Returns true when a binding was actually released.
+bool ReleaseBinding(u32 only_gen, u32 only_iface)
+{
+    TransitionEnter();
     sync::IrqFlags f = sync::SpinLockAcquire(g_lock);
+    // Selective release (a stale generation seen by the worker, or one named interface): leave a
+    // newer binding alone.
+    if ((only_gen != 0 && g_wg_gen != only_gen) || (only_iface != kAnyIface && g_wg_iface != only_iface))
+    {
+        sync::SpinLockRelease(g_lock, f);
+        TransitionLeave();
+        return false;
+    }
     const bool bound = g_bound;
     const u16 port = g_port;
     g_active = false;
@@ -156,6 +203,8 @@ void ReleaseBinding()
         NetStackSetIpv4EgressHook(nullptr);
         (void)NetUdpBindRx(port, nullptr);
     }
+    TransitionLeave();
+    return bound;
 }
 
 void WorkerEntry(void*)
@@ -182,7 +231,7 @@ void WorkerEntry(void*)
             if (active && wireguard::InterfaceGeneration(wg_iface) != wg_gen)
             {
                 // Interface destroyed (or re-created) under us: stop serving it.
-                ReleaseBinding();
+                (void)ReleaseBinding(wg_gen, kAnyIface);
                 break;
             }
             if (active && now_load != was_load)
@@ -236,17 +285,21 @@ bool WgUdpStart(u32 l2_iface_index, u32 wg_iface_id)
     if (port == 0 || gen == 0 || l2_iface_index == kInvalidNetInterfaceIndex)
         return false;
     sync::IrqFlags f = sync::SpinLockAcquire(g_lock);
-    if (g_active || g_bound)
+    if (g_active || g_bound || g_transition)
     {
         sync::SpinLockRelease(g_lock, f);
         return false;
     }
+    g_transition = true;
     sync::SpinLockRelease(g_lock, f);
 
-    // Bind first: a port owned by another kernel service must stay untouched, and
-    // nothing here may later unbind it.
+    // Bind first: a port owned by another kernel service or held by a datagram socket must stay
+    // untouched (NetUdpBindRx refuses both), and nothing here may later unbind it.
     if (!NetUdpBindRx(port, RxHandler))
+    {
+        TransitionLeave();
         return false;
+    }
 
     f = sync::SpinLockAcquire(g_lock);
     WgUdpRingReset(g_ring);
@@ -262,9 +315,10 @@ bool WgUdpStart(u32 l2_iface_index, u32 wg_iface_id)
     const bool spawn = !g_worker_started;
     g_worker_started = true;
     sync::SpinLockRelease(g_lock, f);
-    NetStackSetIpv4EgressHook(EgressHook);
+    NetStackSetIpv4EgressHook(&kEgressHooks);
     if (spawn)
         sched::SchedCreate(WorkerEntry, nullptr, "wg-worker");
+    TransitionLeave();
     KLOG_INFO("net/wg", "udp transport started");
     return true;
 }
@@ -273,11 +327,17 @@ void WgUdpStop()
 {
     sync::IrqFlags f = sync::SpinLockAcquire(g_lock);
     const u32 wg_iface = g_wg_iface;
-    const bool was = g_active;
     sync::SpinLockRelease(g_lock, f);
-    ReleaseBinding();
-    if (was)
+    if (ReleaseBinding(0, kAnyIface))
         (void)wireguard::SetUnderLoad(wg_iface, false);
+}
+
+bool WgUdpStopIface(u32 wg_iface_id)
+{
+    if (!ReleaseBinding(0, wg_iface_id))
+        return false;
+    (void)wireguard::SetUnderLoad(wg_iface_id, false);
+    return true;
 }
 
 bool WgUdpActive()

@@ -3008,6 +3008,9 @@ void CmdWg(u32 argc, char** argv)
     {
         const auto st = wgn::StatsRead();
         const auto us = duetos::net::wg_udp::WgUdpStatsRead();
+        // The public key is the secret input to a handshake's mac1, and the peer endpoints identify
+        // the remote side: both are admin-only; everyone else sees counts and session state.
+        const bool admin = ShellLineIsAdmin();
         ConsoleWrite("WG: transport ");
         ConsoleWriteln(duetos::net::wg_udp::WgUdpActive() ? "UP" : "off");
         for (u32 i = 0; i < wgn::kWgMaxInterfaces; ++i)
@@ -3019,9 +3022,16 @@ void CmdWg(u32 argc, char** argv)
             WriteU64Dec(i);
             ConsoleWrite(" port ");
             WriteU64Dec(wgn::InterfaceListenPort(i));
-            ConsoleWrite(" pub ");
-            for (u32 k = 0; k < wgn::kWgKeyBytes; ++k)
-                WriteU64Hex(pub[k], 2);
+            if (admin)
+            {
+                ConsoleWrite(" pub ");
+                for (u32 k = 0; k < wgn::kWgKeyBytes; ++k)
+                    WriteU64Hex(pub[k], 2);
+            }
+            else
+            {
+                ConsoleWrite(" pub (admin only)");
+            }
             ConsoleWriteChar('\n');
             for (u32 p = 0; p < wgn::kWgMaxPeersPerInterface; ++p)
             {
@@ -3031,10 +3041,13 @@ void CmdWg(u32 argc, char** argv)
                     continue;
                 ConsoleWrite("    peer ");
                 WriteU64Dec(p);
-                ConsoleWrite(" endpoint ");
-                WriteIpv4(ep);
-                ConsoleWriteChar(':');
-                WriteU64Dec(ep_port);
+                if (admin)
+                {
+                    ConsoleWrite(" endpoint ");
+                    WriteIpv4(ep);
+                    ConsoleWriteChar(':');
+                    WriteU64Dec(ep_port);
+                }
                 ConsoleWrite(wgn::PeerHasActiveSession(i, p) ? " session UP\n" : " no session\n");
             }
         }
@@ -3099,9 +3112,16 @@ void CmdWg(u32 argc, char** argv)
             return;
         }
         const duetos::i32 peer = wgn::AddPeer(static_cast<u32>(id), key, nullptr, ep, port);
-        if (peer < 0 || !wgn::AddAllowedIp4(static_cast<u32>(id), static_cast<u32>(peer), allowed, plen))
+        if (peer < 0)
         {
             ConsoleWriteln("WG: peer: failed");
+            return;
+        }
+        if (!wgn::AddAllowedIp4(static_cast<u32>(id), static_cast<u32>(peer), allowed, plen))
+        {
+            // A peer with no AllowedIPs would be a half-configured entry; do not leave it behind.
+            (void)wgn::RemovePeer(static_cast<u32>(id), static_cast<u32>(peer));
+            ConsoleWriteln("WG: peer: failed (allowed-ip rejected, peer removed)");
             return;
         }
         ConsoleWrite("WG: peer ");
@@ -3156,7 +3176,7 @@ void CmdWg(u32 argc, char** argv)
             ConsoleWriteln("WG: del: bad interface");
             return;
         }
-        duetos::net::wg_udp::WgUdpStop();
+        (void)duetos::net::wg_udp::WgUdpStopIface(static_cast<u32>(id));
         ConsoleWriteln(wgn::DestroyInterface(static_cast<u32>(id)) ? "WG: interface destroyed"
                                                                    : "WG: del: no such interface");
         return;

@@ -388,7 +388,9 @@ u16 AllocEphemeralUdpPort()
             g_ephemeral_cursor = 49152;
         if (candidate == 0)
             continue;
-        if (FindUdpBoundPort(candidate) == kSocketPoolCap)
+        // A port a kernel service already owns (a tunnel listener, DHCP, NTP) is never handed out: a
+        // socket on it would be indistinguishable from that service on the wire.
+        if (FindUdpBoundPort(candidate) == kSocketPoolCap && !NetUdpPortBoundByKernel(candidate))
             return candidate;
     }
     return 0;
@@ -2252,6 +2254,12 @@ bool SocketShutdown(u32 idx, u32 how)
         tcp::Close(half_close6);
     NotifySocketPollWake();
     return true;
+}
+
+bool SocketUdpPortHeld(u16 port)
+{
+    sync::SpinLockGuard guard(g_sock_lock);
+    return FindUdpBoundPort(port) != kSocketPoolCap;
 }
 
 void SocketGetLocal(u32 idx, Ipv4Address* out_ip, u16* out_port)

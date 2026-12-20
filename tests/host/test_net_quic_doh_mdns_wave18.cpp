@@ -852,6 +852,39 @@ void TestDoh()
         EXPECT_EQ(r3.ipv4_count, 2u);
     }
 
+    // 2c. Transfer-Encoding: chunked wins over a (bogus, tiny) Content-Length (RFC 9112 6.3): the reader
+    // must keep going until the chunked stream ends, even when the body trickles in one byte at a time.
+    {
+        MockHttpPipe pipe4{};
+        char hexbuf4[16];
+        std::snprintf(hexbuf4, sizeof(hexbuf4), "%x", static_cast<unsigned>(dns_a_resp.size()));
+        std::string hdr4 = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n"
+                           "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n";
+        pipe4.canned_response.assign(hdr4.begin(), hdr4.end());
+        pipe4.canned_response.insert(pipe4.canned_response.end(), hexbuf4, hexbuf4 + std::strlen(hexbuf4));
+        pipe4.canned_response.push_back('\r');
+        pipe4.canned_response.push_back('\n');
+        pipe4.canned_response.insert(pipe4.canned_response.end(), dns_a_resp.begin(), dns_a_resp.end());
+        const char tail4[] = "\r\n0\r\n\r\n";
+        pipe4.canned_response.insert(pipe4.canned_response.end(), tail4, tail4 + sizeof(tail4) - 1u);
+        auto byte_read = [](void* ctx, u8* buf, u32 len) -> i64
+        {
+            auto* p = static_cast<MockHttpPipe*>(ctx);
+            if (len == 0 || p->read_pos >= p->canned_response.size())
+                return -1;
+            buf[0] = p->canned_response[p->read_pos++];
+            return 1;
+        };
+        http::HttpTransport t4{byte_read, MockWrite, &pipe4};
+        DohRequestConfig cfg4{};
+        cfg4.host = "dns.google";
+        cfg4.path = "/dns-query";
+        cfg4.method = DohMethod::Post;
+        DohDnsResponse r4{};
+        EXPECT_EQ(DohResolve(cfg4, "example.com", DohRecordType::A, &t4, &r4), DohStatus::Ok);
+        EXPECT_EQ(r4.ipv4_count, 2u);
+    }
+
     // 3. Negative DoH tests: HTTP 404, wrong Content-Type, header CRLF injection, cyclic DNS response.
     {
         MockHttpPipe pipe{};

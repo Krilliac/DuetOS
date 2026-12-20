@@ -804,20 +804,40 @@ bool NetUdpPortBoundByKernel(u16 local_port);
 bool NetUdpSend(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, u16 dst_port, Ipv4Address src_ip,
                 u16 src_port, const void* payload, u64 payload_len);
 
-/// Tunnel egress hook: called from the IPv4 output paths (UDP, ICMP echo, ICMP echo reply,
-/// TCP) with the fully built IPv4 packet (header + payload, checksums set) before the frame is
-/// transmitted. Return true to claim the packet (the stack then counts it sent and does not
-/// transmit). One hook; nullptr uninstalls. Called with no stack lock held; the hook must not
-/// block. DHCP and ARP never enter the hook.
-using Ipv4EgressHookFn = bool (*)(const u8* ip_packet, u64 len);
-void NetStackSetIpv4EgressHook(Ipv4EgressHookFn fn);
+/// Same as NetUdpSend but never offered to the tunnel egress hook. For the tunnel's own outer
+/// datagrams only: the carrier-bound packet must not be re-claimed by the tunnel it belongs to.
+/// The interface firewall gate still applies.
+bool NetUdpSendOuter(u32 iface_index, const MacAddress& dst_mac, Ipv4Address dst_ip, u16 dst_port, Ipv4Address src_ip,
+                     u16 src_port, const void* payload, u64 payload_len);
 
-/// Run the installed egress hook (false when none). For stack-internal TX writers.
+/// Tunnel egress hooks. Installed as one static table (it must outlive the install).
+///   owns:  header-only decision, `ip` holds at least the 20-byte IPv4 header. True when the
+///          destination belongs to the tunnel; such traffic never leaves in cleartext.
+///   claim: takes a packet `owns` accepted (full packet, checksums set). Must not block, must
+///          not fail open: it returns true even when it has to drop the packet.
+/// The stack evaluates the egress firewall on the inner packet between the two, so a Deny
+/// drops the packet before the tunnel sees it. Called from the IPv4 output paths (UDP, ICMP
+/// echo, ICMP echo reply, TCP, UDP fragments) with no stack lock held. DHCP and ARP never enter
+/// the hooks. nullptr uninstalls.
+struct Ipv4EgressHooks
+{
+    bool (*owns)(const u8* ip, u64 len);
+    bool (*claim)(const u8* ip_packet, u64 len);
+};
+void NetStackSetIpv4EgressHook(const Ipv4EgressHooks* hooks);
+
+/// True when the installed hooks own the destination in the IPv4 header at `ip_header` (false
+/// when none). Used by paths that build packets in pieces (UDP fragments) and must fail closed.
+bool NetStackIpv4EgressOwns(const u8* ip_header, u64 len);
+
+/// Offer a fully built packet to the installed hooks: false when none owns it (transmit
+/// normally), true when it was consumed (queued to the tunnel or dropped by firewall/overflow).
+/// For stack-internal TX writers.
 bool NetStackIpv4EgressClaim(const u8* ip_packet, u64 len);
 
 /// Feed a decapsulated IPv4 packet into the IPv4 RX path as if it arrived on `iface_index`
-/// (firewall + ICMP/UDP/TCP demux apply). Task context only. False on a malformed header or an
-/// unbound interface.
+/// (firewall + ICMP/UDP/TCP demux apply; the carrier ARP cache is never written from it).
+/// Task context only. False on a malformed header or an unbound interface.
 bool NetStackInjectIpv4(u32 iface_index, const u8* ip_packet, u64 len);
 
 struct UdpStats

@@ -193,7 +193,8 @@ bool ParseDecUsize(const u8* buf, usize len, usize* out)
 }
 
 // True once the header block is complete and Content-Length body bytes are present.
-// Chunked / close-delimited responses return false: keep reading to EOF.
+// Chunked / close-delimited responses return false: keep reading to EOF. A response carrying both
+// Transfer-Encoding: chunked and Content-Length is chunked (RFC 9112 6.3): it is never complete by length.
 bool ResponseCompleteByLength(const u8* buf, usize len)
 {
     usize hdr_end = 0;
@@ -209,6 +210,8 @@ bool ResponseCompleteByLength(const u8* buf, usize len)
     }
     if (!found)
         return false;
+    bool have_cl = false;
+    usize cl = 0;
     usize cur = 0;
     while (cur < hdr_end)
     {
@@ -225,14 +228,18 @@ bool ResponseCompleteByLength(const u8* buf, usize len)
             const u8* v = line + colon + 1u;
             usize vlen = line_len - (colon + 1u);
             TrimOws(&v, &vlen);
-            usize cl = 0;
             if (!ParseDecUsize(v, vlen, &cl))
                 return false;
-            return (len - (hdr_end + 4u)) >= cl;
+            have_cl = true;
+        }
+        else if (colon < line_len && HeaderNameEqCi(line, colon, "Transfer-Encoding"))
+        {
+            if (ContainsTokenCi(line + colon + 1u, line_len - (colon + 1u), "chunked"))
+                return false;
         }
         cur = (next + 1u < hdr_end) ? (next + 2u) : hdr_end;
     }
-    return false;
+    return have_cl && (len - (hdr_end + 4u)) >= cl;
 }
 
 // In-place chunked transfer decoder: `buf` holds the raw chunked stream of length

@@ -47,6 +47,10 @@ bool WgUdpStart(u32 l2_iface_index, u32 wg_iface_id);
 /// Unbind the port and stop servicing; the worker idles until the next Start.
 void WgUdpStop();
 
+/// Stop only when `wg_iface_id` is the interface the transport currently serves. True when it was
+/// stopped; false (nothing changed) for any other interface.
+bool WgUdpStopIface(u32 wg_iface_id);
+
 bool WgUdpActive();
 
 void WgUdpSetInnerHandler(InnerRxFn fn);
