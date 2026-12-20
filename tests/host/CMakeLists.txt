@@ -7877,3 +7877,9 @@ host_kernel_function(klog_mirror log/klog.cpp "void EmitTeeLine" klm_emit_tee_li
 # under four producer threads and one consumer.
 add_host_test(virtio_console_mirror)
 target_link_libraries(test_virtio_console_mirror PRIVATE Threads::Threads)
+# L18 (drivers-misc:pci-rescan-unlocked): every PCI device-table writer holds
+# the cycle mutex, the UI rescan never sleeps, readers go through the seqcount.
+add_test(
+    NAME pci_cycle_lock_contract
+    COMMAND Python3::Interpreter -B "${CMAKE_SOURCE_DIR}/../../tools/test/test-pci-cycle-lock-contract.py"
+)
