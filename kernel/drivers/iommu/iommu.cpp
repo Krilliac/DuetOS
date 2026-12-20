@@ -2266,9 +2266,9 @@ struct DmaIdClaim
     bool used;
     u16 segment;
     u16 device_bdf;
-    u16 alias_bdf;    // == device_bdf when the function has no alias
-    u16 handle;       // own domain id; 0 while the attach holds the ids
-    u16 alias_domain; // 0 = no alias domain (or it is already destroyed)
+    u16 alias_bdf;       // == device_bdf when the function has no alias
+    u16 handle;          // own domain id; 0 while the attach holds the ids
+    u16 alias_domain;    // 0 = no alias domain (or it is already destroyed)
     bool detach_busy;    // a DmaOpsDetach is tearing the domains down
     bool detach_pending; // a detach failed: ids stay reserved until a retry succeeds
 };
@@ -3042,9 +3042,8 @@ u32 IommuAssignLegacyIdentityDevices()
                     if (!RecordLegacyAlias(bdf))
                         KLOG_WARN_V("iommu", "legacy identity id not reserved (table full or shared), bdf", bdf);
                     u16 alias = bdf;
-                    const bool trusted =
-                        bridges_complete && pci::DmaAliasResolve(bdf, bridges, bridge_count, &alias) ==
-                                                pci::DmaAliasStatus::Resolved;
+                    const bool trusted = bridges_complete && pci::DmaAliasResolve(bdf, bridges, bridge_count, &alias) ==
+                                                                 pci::DmaAliasStatus::Resolved;
                     if (!trusted)
                     {
                         // Fail closed: no identity at an id a device-controlled
