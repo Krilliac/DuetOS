@@ -130,6 +130,12 @@ using duetos::u8;
 // ---------------------------------------------------------------
 namespace duetos::core
 {
+// Counts desktop handover wipes of the shell command history (ScrubDesktopState).
+int g_history_wipes = 0;
+void ShellHistorySecureWipe()
+{
+    ++g_history_wipes;
+}
 enum class AuthChannel : u8
 {
     Local = 0,
@@ -2704,6 +2710,7 @@ void ResetGate()
     duetos::apps::browser::g_browser_http_purge_calls = 0;
     duetos::apps::browser::g_browser_http_purge_last_gen = 0;
     g_scrub_hook_calls = 0;
+    duetos::core::g_history_wipes = 0;
     duetos::apps::browser::g_browser_resets = 0;
     g_calendar_loads = 0;
     g_klog_warns = 0;
@@ -3162,6 +3169,35 @@ void TestMenuPowerNeedsAdmin()
     EXPECT_EQ(g_menu_halts, 1);
 }
 
+// A screen unlock typed over the drsh desktop channel opens a Remote session,
+// which is not the Local session the desktop state belongs to: the state is
+// scrubbed (fail closed), and every handover wipes the shell history.
+void TestRemoteUnlockScrubsLocalDesktop()
+{
+    using duetos::core::SubmitOutcome;
+    ResetGate();
+    RaiseGate(false);
+    Admit("alice", SubmitOutcome::Opened);
+    EXPECT_EQ(duetos::core::g_history_wipes, 1);
+    SetNotesText("alice's draft");
+
+    // Local unlock keeps the draft and does not wipe history again.
+    RaiseGate(true);
+    Admit("alice", SubmitOutcome::Opened);
+    EXPECT_EQ(duetos::net::g_jar_clears, 1);
+    EXPECT_EQ(duetos::core::g_history_wipes, 1);
+    EXPECT_FALSE(NotesEmpty());
+
+    // The same unlock typed over drsh: the session is Remote -> scrub.
+    RaiseGate(true);
+    duetos::core::g_session.channel = duetos::core::AuthChannel::Remote;
+    Admit("alice", SubmitOutcome::Opened);
+    EXPECT_EQ(duetos::net::g_jar_clears, 2);
+    EXPECT_EQ(duetos::core::g_history_wipes, 2);
+    EXPECT_TRUE(NotesEmpty());
+    duetos::core::g_session.channel = duetos::core::AuthChannel::Local;
+}
+
 void TestScrubWarnsOnCookieJarSaveFailure()
 {
     ResetGate();
@@ -3194,6 +3230,7 @@ int main()
     TestFilesWorkerScreensSingleFileAgain();
     TestFilesClipScrub();
     TestFilesClipAndPasteRules();
+    TestRemoteUnlockScrubsLocalDesktop();
     TestNotesSavesPerUser();
     TestNotesNeverSavesAnOpenedFileIntoUserNotes();
     TestNotesOpenedFileSaveBackNeedsAdmin();

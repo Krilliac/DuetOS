@@ -220,6 +220,14 @@ AuthChannel GateInputChannel()
     return DesktopInputChannel();
 }
 
+// A failed attempt clears every field, so the Remote mark of the keys that
+// typed it goes with them: one stray drsh key while the gate is up must not
+// turn the next person's login at the physical keyboard into a Remote session.
+void ClearRemoteAttribution()
+{
+    g_login.input_channels = static_cast<u8>(g_login.input_channels & ~kChannelRemote);
+}
+
 // Shared by the TTY and GUI submit paths. Runs KDFs (task context).
 SubmitOutcome SubmitCredentialsOrChange()
 {
@@ -376,6 +384,10 @@ void ScrubDesktopState()
         KLOG_WARN("login", "desktop handover: cookie jar file not rewritten; the previous jar may remain on disk");
     duetos::apps::browser::BrowserPurgeHttpState(AuthCurrentSession().generation);
     ScrubDesktopAppState();
+    // The previous session's command history and edit buffer must not be
+    // recallable in the next user's desktop Terminal (a COM1 / shell login or
+    // su that replaced the session reaches here without LoginDesktopLogout).
+    ShellHistorySecureWipe();
 }
 
 void BindDesktopToSession(u64 generation, const char* user)
@@ -391,9 +403,12 @@ void BindDesktopToSession(u64 generation, const char* user)
 void HandDesktopTo(const char* user)
 {
     const AuthSessionSnapshot session = AuthCurrentSession();
+    // An unlock typed over the drsh desktop channel opens a Remote session: it
+    // is not the Local session whose documents the desktop holds, so the
+    // state is scrubbed rather than rebound to it (fail closed).
     const bool unlocked_same_session = g_login.locked && g_login.desktop_bound &&
                                        g_login.gate_generation == g_login.desktop_generation &&
-                                       StrEqual(g_login.desktop_owner, user);
+                                       StrEqual(g_login.desktop_owner, user) && session.channel == AuthChannel::Local;
     if (!unlocked_same_session)
     {
         ScrubDesktopState();
@@ -573,6 +588,7 @@ bool TtySubmit()
     }
     ++g_login.attempts;
     ConsoleWriteln("LOGIN FAILED.");
+    ClearRemoteAttribution();
     ConsoleWriteln("");
     ClearField(g_login.username, &g_login.username_len);
     ClearField(g_login.password, &g_login.password_len);
@@ -1035,6 +1051,7 @@ bool GuiTrySubmit()
     }
     ++g_login.attempts;
     g_login.status = "LOGIN FAILED - CHECK USERNAME / PASSWORD";
+    ClearRemoteAttribution();
     // Clear BOTH fields and reset focus to Username on a failed
     // attempt (never log submitted username or password_len to serial).
     ClearField(g_login.username, &g_login.username_len);

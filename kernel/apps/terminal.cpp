@@ -1627,9 +1627,11 @@ void TerminalReset()
 
 void TerminalResetForLogout()
 {
-    // GAP: only the visible state is scrubbed. The shell task behind the
-    // desktop Terminal keeps its cwd, environment and command history across
-    // a user switch - revisit with a per-session shell task.
+    // GAP: only the visible state is scrubbed here. The shell task behind the
+    // desktop Terminal keeps its cwd and environment across a user switch -
+    // revisit with a per-session shell task. Command history and the edit
+    // buffer are wiped by login.cpp (ShellHistorySecureWipe) on every desktop
+    // handover, logout and Ctrl+Alt+K, not by this hook.
     for (u32 i = 0; i < kMaxTerminalSessions; ++i)
     {
         SessionState& s = g_sessions[i];
