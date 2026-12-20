@@ -8633,3 +8633,17 @@ endfunction()
 duetos_add_wg_rig_test(net_wg_udp_transport)
 duetos_add_wg_rig_test(shell_wg)
 target_sources(test_shell_wg PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_wireguard.cpp")
+
+# System name resolver (lane L13a): stack route hook, mDNS one-shot querier, mDNS responder service,
+# DoH policy over a scripted TLS layer, and the `resolver` shell command, on the real stack.
+duetos_add_wg_rig_test(net_resolver_stack)
+target_sources(
+    test_net_resolver_stack
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/name_resolver.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/name_resolver_kernel.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/mdns.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/mdns_service.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/doh.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_resolver.cpp"
+)

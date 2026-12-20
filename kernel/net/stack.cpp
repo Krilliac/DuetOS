@@ -34,6 +34,7 @@
 
 #include "net/stack.h"
 #include "net/firewall.h"
+#include "net/ipv4_multicast.h"
 #include "net/socket.h"
 #include "net/static_ipv4_config.h"
 #include "net/tcp.h"
@@ -831,6 +832,12 @@ bool ArpResolveWithWait(NetInterfaceBinding binding, Ipv4Address ip, u64 per_try
 
 bool ResolveL2Destination(const InterfaceOperation& operation, Ipv4Address target_ip, MacAddress& out_mac)
 {
+    // A class-D destination has no ARP owner: it maps straight to its group MAC (RFC 1112 6.4).
+    if (Ipv4IsMulticast(target_ip))
+    {
+        out_mac = Ipv4MulticastMac(target_ip);
+        return true;
+    }
     const NetInterfaceBinding binding{operation.iface_index, operation.generation};
     if (operation.ipv4_source == Ipv4ConfigSource::Static)
     {
@@ -888,6 +895,8 @@ void NetUdpDispatch(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_p
 void NetUdpDispatchTo(u32 iface_index, Ipv4Address src_ip, Ipv4Address dst_ip, u16 src_port, u16 dst_port,
                       const void* payload, u64 len);
 void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, const void* payload, u64 len);
+// True while a one-shot mDNS query is waiting for its answer on `dst_port` of this interface.
+bool DnsMdnsReplyExpected(u32 iface_index, u16 src_port, u16 dst_port);
 // TCP RX dispatch lives in net/tcp.cpp now; the v0 single-slot
 // state machine that used to be here is gone. Keep the forward
 // reference to the public hook for the Ipv4HandleIncoming caller.
@@ -1880,8 +1889,16 @@ static bool Ipv4HandleIncomingImpl(u32 iface_index, const void* frame, u64 len, 
                 tcp_flags = l4[13];
             }
         }
-        const firewall::Action verdict = firewall::FwEvaluate(firewall::Direction::Ingress, fw_proto, src_ip_hdr,
-                                                              dst_ip_hdr, src_port, dst_port, tcp_flags, nullptr);
+        // The answer to a one-shot mDNS query comes from the responder's own unicast address, not
+        // from the group the query went to, so connection tracking of the outbound flow can never
+        // match it. While such a query is outstanding, a UDP datagram from port 5353 to exactly its
+        // ephemeral port is the expected reply and is not subject to the ingress default policy.
+        const bool mdns_reply = !injected && fw_proto == firewall::Proto::Udp &&
+                                DnsMdnsReplyExpected(iface_index, src_port, dst_port);
+        const firewall::Action verdict =
+            mdns_reply ? firewall::Action::Allow
+                       : firewall::FwEvaluate(firewall::Direction::Ingress, fw_proto, src_ip_hdr, dst_ip_hdr, src_port,
+                                              dst_port, tcp_flags, nullptr);
         if (verdict == firewall::Action::Deny)
         {
             return false;
@@ -3075,6 +3092,9 @@ namespace
 
 constinit bool g_dns_pending = false;
 constinit bool g_dns_starting = false;
+// The in-flight query is an mDNS one-shot (RFC 6762 5.1): sent to 224.0.0.251:5353, answered from
+// any on-link host's port 5353.
+constinit bool g_dns_mdns = false;
 constinit bool g_dns_resolved = false;
 constinit u16 g_dns_xid = 0;
 constinit Ipv4Address g_dns_result_ip = {};
@@ -3112,6 +3132,7 @@ struct DnsStateSnapshot
     bool starting;
     bool pending;
     bool resolved;
+    bool mdns;
     u64 transaction;
     u64 owner;
     NetInterfaceBinding binding;
@@ -3129,6 +3150,7 @@ DnsStateSnapshot DnsStateReadLocked()
     DnsStateSnapshot snap{.starting = g_dns_starting,
                           .pending = g_dns_pending,
                           .resolved = g_dns_resolved,
+                          .mdns = g_dns_mdns,
                           .transaction = g_dns_transaction,
                           .owner = g_dns_owner,
                           .binding = NetInterfaceBinding{g_dns_iface_index, g_dns_binding_generation},
@@ -3206,9 +3228,11 @@ void DnsOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, c
     // port we bound for this query. Combined with the random xid
     // and Question/Answer validation below, an attacker must match
     // all tuple + protocol fields to be heard.
-    if (!IpEq(src_ip, snapshot.resolver_ip))
+    // An mDNS one-shot is answered by whichever on-link host owns the name, from port 5353; the
+    // random query ID, the ephemeral port and the question/owner checks below still apply.
+    if (!snapshot.mdns && !IpEq(src_ip, snapshot.resolver_ip))
         return;
-    if (src_port != 53)
+    if (src_port != (snapshot.mdns ? u16(5353) : u16(53)))
         return;
     if (dst_port != snapshot.src_port)
         return;
@@ -3260,7 +3284,10 @@ void DnsOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, c
         if (off + 10 > len)
             return;
         const u16 type = (u16(b[off]) << 8) | u16(b[off + 1]);
-        const u16 rr_class = (u16(b[off + 2]) << 8) | u16(b[off + 3]);
+        u16 rr_class = (u16(b[off + 2]) << 8) | u16(b[off + 3]);
+        // RFC 6762 10.2: the top class bit of an mDNS record is the cache-flush flag, not class.
+        if (snapshot.mdns)
+            rr_class = u16(rr_class & 0x7FFFu);
         const u16 rdlen = (u16(b[off + 8]) << 8) | u16(b[off + 9]);
         const u64 rdata_off = off + 10;
         if (rdlen > len - rdata_off)
@@ -3367,20 +3394,98 @@ u32 EncodeDnsName(const char* name, u8* out, u32 cap)
     }
 }
 
+constinit DnsRouteFn g_dns_route_hook = nullptr;
+
+// Publish an answer that needed no UDP exchange (an address literal, or one the system resolver
+// obtained over DoH) as the current transaction, so the caller reads it through the same receipt
+// path as a wire answer and the owner binding still applies.
+bool DnsPublishAnswered(u32 iface_index, u64 generation, Ipv4Address answer, u64 owner, DnsQueryReceipt* out_receipt)
+{
+    sync::IrqFlags state_flags = sync::SpinLockAcquire(g_dns_lock);
+    if (g_dns_starting)
+    {
+        sync::SpinLockRelease(g_dns_lock, state_flags);
+        return false;
+    }
+    const UdpBindingReceipt old_udp_binding = g_dns_udp_binding;
+    ++g_dns_next_transaction;
+    if (g_dns_next_transaction == 0)
+        ++g_dns_next_transaction;
+    const u64 transaction = g_dns_next_transaction;
+    g_dns_pending = false;
+    g_dns_resolved = true;
+    g_dns_mdns = false;
+    g_dns_xid = 0;
+    g_dns_result_ip = answer;
+    g_dns_iface_index = iface_index;
+    g_dns_binding_generation = generation;
+    g_dns_transaction = transaction;
+    g_dns_owner = owner;
+    g_dns_resolver_ip = {};
+    g_dns_src_port = 0;
+    g_dns_udp_binding = kInvalidUdpBindingReceipt;
+    g_dns_query_name_len = 0;
+    sync::SpinLockRelease(g_dns_lock, state_flags);
+    UdpBindingUnbindExact(old_udp_binding);
+    *out_receipt =
+        DnsQueryReceipt{.binding = NetInterfaceBinding{iface_index, generation}, .transaction = transaction, .owner = owner};
+    return true;
+}
+
+bool DnsMdnsReplyExpected(u32 iface_index, u16 src_port, u16 dst_port)
+{
+    if (src_port != 5353 || dst_port == 0)
+        return false;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_dns_lock);
+    const bool expected = g_dns_pending && g_dns_mdns && g_dns_iface_index == iface_index && g_dns_src_port == dst_port;
+    sync::SpinLockRelease(g_dns_lock, flags);
+    return expected;
+}
+
 } // namespace
+
+void NetDnsSetRouteHook(DnsRouteFn fn)
+{
+    __atomic_store_n(&g_dns_route_hook, fn, __ATOMIC_RELEASE);
+}
 
 bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u64 owner, DnsQueryReceipt* out_receipt)
 {
     if (out_receipt == nullptr)
         return false;
     *out_receipt = kInvalidDnsQueryReceipt;
+    if (name == nullptr)
+        return false;
+
+    // System name-resolution policy (net/name_resolver): every A lookup in the kernel passes
+    // through here, so this is where a name is kept off plaintext UDP/53. The hook may block (a
+    // DoH exchange), so it runs before the interface is pinned.
+    DnsRoute route{};
+    const DnsRouteFn route_hook = __atomic_load_n(&g_dns_route_hook, __ATOMIC_ACQUIRE);
+    if (route_hook != nullptr)
+        route = route_hook(name, owner);
+    if (route.kind == DnsRouteKind::Refused)
+        return false;
+
     const InterfaceOperationGuard interface_guard(iface_index);
-    if (!interface_guard || name == nullptr)
+    if (!interface_guard)
         return false;
     const InterfaceOperation& operation = interface_guard.operation();
 
+    if (route.kind == DnsRouteKind::Answered)
+    {
+        // Same sanity rule as a wire answer: no 0.0.0.0/8, multicast or reserved address.
+        if (route.answer.octets[0] == 0 || route.answer.octets[0] >= 224)
+            return false;
+        return DnsPublishAnswered(iface_index, operation.generation, route.answer, owner, out_receipt);
+    }
+    const bool mdns = route.kind == DnsRouteKind::Mdns;
+    if (mdns)
+        resolver_ip = Ipv4Address{{224, 0, 0, 251}};
+    const u16 resolver_port = mdns ? u16(5353) : u16(53);
+
     // Resolve the L2 destination. First try direct resolver IP;
-    // on miss, resolve and use the gateway.
+    // on miss, resolve and use the gateway. (The mDNS group maps to its multicast MAC.)
     MacAddress dst_mac = {};
     if (!ResolveL2Destination(operation, resolver_ip, dst_mac))
         return false;
@@ -3402,8 +3507,8 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
     const u16 sport = u16(49152 + (::duetos::core::RandomU64() % (65535 - 49152 + 1)));
     qbuf[0] = u8(xid >> 8);
     qbuf[1] = u8(xid & 0xFF);
-    // Flags: RD=1 (request recursion), everything else 0.
-    qbuf[2] = 0x01;
+    // Flags: RD=1 (request recursion), everything else 0. An mDNS query sets no flags.
+    qbuf[2] = mdns ? 0x00 : 0x01;
     qbuf[3] = 0x00;
     // QDCOUNT = 1, others 0.
     qbuf[4] = 0;
@@ -3438,6 +3543,7 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
     g_dns_starting = true;
     g_dns_pending = false;
     g_dns_resolved = false;
+    g_dns_mdns = mdns;
     g_dns_xid = xid;
     g_dns_result_ip = {};
     g_dns_iface_index = iface_index;
@@ -3492,7 +3598,7 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
         return false;
     }
 
-    const bool sent = NetUdpSend(iface_index, dst_mac, resolver_ip, /*dst_port=*/53, operation.ip, sport, qbuf, qpos);
+    const bool sent = NetUdpSend(iface_index, dst_mac, resolver_ip, resolver_port, operation.ip, sport, qbuf, qpos);
     if (!sent)
     {
         UdpBindingReceipt failed_binding = kInvalidUdpBindingReceipt;

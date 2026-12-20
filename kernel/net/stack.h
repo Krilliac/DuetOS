@@ -703,6 +703,28 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u6
 /// (owner = kDnsOwnerKernel).
 bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, DnsQueryReceipt* out_receipt);
 
+/// Where the system name-resolution policy sends one A lookup (net/name_resolver.h).
+enum class DnsRouteKind : u8
+{
+    Udp = 0,  ///< plain RFC 1035 query to the caller's resolver (the default with no hook)
+    Mdns,     ///< one-shot mDNS query to 224.0.0.251:5353 (RFC 6762 5.1); never to the unicast resolver
+    Answered, ///< `answer` is final: an address literal or a DoH answer
+    Refused,  ///< policy forbids the lookup (strict DoH failed, or a nested lookup during DoH)
+};
+
+struct DnsRoute
+{
+    DnsRouteKind kind = DnsRouteKind::Udp;
+    Ipv4Address answer{};
+};
+
+/// Called once per NetDnsQueryA, in the caller's task context, before any packet is built. May
+/// block (a DoH exchange). `owner` is the query's principal (a PID or kDnsOwnerKernel).
+using DnsRouteFn = DnsRoute (*)(const char* name, u64 owner);
+
+/// Install (or clear with nullptr) the route hook. With no hook every lookup is `Udp`.
+void NetDnsSetRouteHook(DnsRouteFn fn);
+
 /// Read only the result belonging to `receipt`. A stale interface generation,
 /// superseded transaction, foreign owner, pending query, or invalid receipt
 /// returns an unresolved result and can never expose another caller's

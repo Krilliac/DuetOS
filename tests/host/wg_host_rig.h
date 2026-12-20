@@ -67,6 +67,7 @@ struct Rig
     u32 clear_to_plain = 0;            // cleartext IPv4 frames to kPlainIp
     u32 outer_frames = 0;              // frames to the peer endpoint port
     u32 other_frames = 0;
+    std::vector<Packet> frames;        // every Ethernet frame the node transmitted, in order
 };
 
 inline Rig g_rig;
@@ -189,6 +190,11 @@ inline bool IsOwned(const u8* ip)
 inline bool RigTx(void*, u32, const void* frame, u64 len)
 {
     const auto* b = static_cast<const u8*>(frame);
+    {
+        Packet copy;
+        copy.bytes.assign(b, b + len);
+        g_rig.frames.push_back(std::move(copy));
+    }
     if (len < 34 || b[12] != 0x08 || b[13] != 0x00)
     {
         ++g_rig.other_frames;
@@ -333,6 +339,7 @@ inline void ClearWire()
     g_rig.clear_to_plain = 0;
     g_rig.outer_frames = 0;
     g_rig.other_frames = 0;
+    g_rig.frames.clear();
 }
 
 } // namespace wg_rig

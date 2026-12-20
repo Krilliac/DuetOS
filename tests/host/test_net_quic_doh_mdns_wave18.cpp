@@ -824,6 +824,32 @@ void TestDoh()
         EXPECT_TRUE(pipe.captured_request.find("Content-Type: application/dns-message\r\n") != std::string::npos);
     }
 
+    // 2a. Content-Length framing must be unambiguous: two fields that disagree are rejected whichever
+    //     comes last (the old parser silently took the last one); identical repeats are fine.
+    {
+        const auto run = [&](const std::string& first, const std::string& second) {
+            MockHttpPipe p{};
+            const std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: " +
+                                    first + "\r\nContent-Length: " + second + "\r\n\r\n";
+            p.canned_response.assign(hdr.begin(), hdr.end());
+            p.canned_response.insert(p.canned_response.end(), dns_a_resp.begin(), dns_a_resp.end());
+            http::HttpTransport t{MockRead, MockWrite, &p};
+            DohRequestConfig cfg{};
+            cfg.host = "dns.google";
+            cfg.path = "/dns-query";
+            cfg.method = DohMethod::Post;
+            DohDnsResponse resp{};
+            return DohResolve(cfg, "example.com", DohRecordType::A, &t, &resp);
+        };
+        const std::string real = std::to_string(dns_a_resp.size());
+        const std::string shorter = std::to_string(dns_a_resp.size() - 16u);
+        const std::string longer = std::to_string(dns_a_resp.size() + 16u);
+        EXPECT_EQ(run(shorter, real), DohStatus::HttpProtocolError); // last one matches the body
+        EXPECT_EQ(run(real, shorter), DohStatus::HttpProtocolError); // first one matches the body
+        EXPECT_EQ(run(real, longer), DohStatus::HttpProtocolError);
+        EXPECT_EQ(run(real, real), DohStatus::Ok);
+    }
+
     // 2b. A complete Content-Length body followed by a transport error (TLS bare FIN) still resolves.
     {
         MockHttpPipe pipe3{};

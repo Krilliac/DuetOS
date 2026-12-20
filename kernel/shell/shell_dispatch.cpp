@@ -52,6 +52,7 @@
 #include "shell/shell_internal.h"
 #include "shell/shell_pipe.h"
 #include "shell/shell_pkg_rdp.h"
+#include "shell/shell_resolver.h"
 #include "shell/shell_tokenize.h"
 
 // ShellSessionOwnerWord masks the channel with &3: a 4th AuthChannel would
@@ -2354,6 +2355,11 @@ void Dispatch(char* line)
     if (StrEq(cmd, "rdp"))
     {
         CmdRdp(argc, argv);
+        return;
+    }
+    if (StrEq(cmd, "resolver"))
+    {
+        CmdResolver(argc, argv);
         return;
     }
     if (StrEq(cmd, "ifconfig") || StrEq(cmd, "netinfo"))

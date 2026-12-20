@@ -248,6 +248,8 @@ inline constexpr ShellCommandInfo kCommandSet[] = {
      "pkg remove NAME [--cascade]    pkg demo-seed"},
     {"wg", ShellHelpGroup::Network, "wg status | new PORT | up IF | down | del IF", "WIREGUARD TUNNEL (CHANGES NEED ADMIN; OFF UNTIL `wg up`)",
      "wg peer IF PUBKEY64HEX IPV4 PORT CIDR | wg unblock"},
+    {"resolver", ShellHelpGroup::Network, "resolver status | lookup NAME | mdns on|off | doh off", "NAME RESOLUTION POLICY (CHANGES NEED ADMIN)",
+     "resolver mdns respond on [LABEL]|off | resolver doh on IPV4 HOST [PORT] [fallback]"},
     {"rdp", ShellHelpGroup::Network, "rdp status | init W H | bind SID", "RDP SESSION CONTROL (CHANGES NEED ADMIN)",
      "rdp lock | unlock [SID] | close"},
     {"checkpoint", ShellHelpGroup::Procs, "checkpoint list | save PID PATH", "PROCESS CHECKPOINTS (help LISTS ALL FORMS)",

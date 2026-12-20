@@ -296,6 +296,62 @@ void TestInjectDoesNotWriteArp(NetInterfaceBinding binding)
     EXPECT_TRUE(MacIs(learned, wire_mac));
 }
 
+u32 g_rx_count = 0;
+void CountRx(u32, Ipv4Address, u16, u16, const void*, u64)
+{
+    ++g_rx_count;
+}
+
+// A tunnel peer must not be able to play DHCP server (or feed the DHCP client) from inside the
+// tunnel: an injected datagram from port 67 or to port 68 is dropped before UDP dispatch. The
+// same datagram arriving on the wire is delivered.
+void TestInjectedDhcpDropped(NetInterfaceBinding binding)
+{
+    constexpr u16 kProbePort = 4242;
+    EXPECT_TRUE(NetUdpBindRx(68, CountRx));
+    EXPECT_TRUE(NetUdpBindRx(kProbePort, CountRx));
+    g_rx_count = 0;
+
+    u8 ip[28];
+    // To the DHCP client port.
+    BuildUdpIp(ip, kPlainIp, kOurIp, 68);
+    EXPECT_TRUE(NetStackInjectIpv4(0, ip, sizeof(ip)));
+    EXPECT_EQ(g_rx_count, 0u);
+    // From the DHCP server port, to an unrelated listener.
+    BuildUdpIp(ip, kPlainIp, kOurIp, kProbePort);
+    ip[20] = 0;
+    ip[21] = 67;
+    EXPECT_TRUE(NetStackInjectIpv4(0, ip, sizeof(ip)));
+    EXPECT_EQ(g_rx_count, 0u);
+    // Control: an ordinary injected datagram to that listener is delivered.
+    BuildUdpIp(ip, kPlainIp, kOurIp, kProbePort);
+    EXPECT_TRUE(NetStackInjectIpv4(0, ip, sizeof(ip)));
+    EXPECT_EQ(g_rx_count, 1u);
+
+    // Control: both DHCP shapes are delivered when they arrive on the wire.
+    u8 frame[14 + 28];
+    for (u32 i = 0; i < 6; ++i)
+    {
+        frame[i] = 0x02;
+        frame[6 + i] = static_cast<u8>(0x60 + i);
+    }
+    frame[5] = 0x01;
+    frame[6] = 0x52;
+    frame[12] = 0x08;
+    frame[13] = 0x00;
+    BuildUdpIp(frame + 14, kPlainIp, kOurIp, 68);
+    NetStackInjectRx(binding, frame, sizeof(frame));
+    EXPECT_EQ(g_rx_count, 2u);
+    BuildUdpIp(frame + 14, kPlainIp, kOurIp, kProbePort);
+    frame[14 + 20] = 0;
+    frame[14 + 21] = 67;
+    NetStackInjectRx(binding, frame, sizeof(frame));
+    EXPECT_EQ(g_rx_count, 3u);
+
+    EXPECT_TRUE(NetUdpBindRx(68, nullptr));
+    EXPECT_TRUE(NetUdpBindRx(kProbePort, nullptr));
+}
+
 } // namespace
 
 int main()
@@ -310,6 +366,7 @@ int main()
     TestEgressFirewallOnClaimedPacket();
     TestFragmentedUdpFailsClosed();
     TestInjectDoesNotWriteArp(binding);
+    TestInjectedDhcpDropped(binding);
 
     return ::duetos_host_test::finish_main("net_stack_hooks");
 }

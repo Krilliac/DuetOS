@@ -195,6 +195,8 @@ bool ParseDecUsize(const u8* buf, usize len, usize* out)
 // True once the header block is complete and Content-Length body bytes are present.
 // Chunked / close-delimited responses return false: keep reading to EOF. A response carrying both
 // Transfer-Encoding: chunked and Content-Length is chunked (RFC 9112 6.3): it is never complete by length.
+// Also true, so the caller stops reading, when two Content-Length fields disagree: that response is
+// rejected by the header parser whatever follows.
 bool ResponseCompleteByLength(const u8* buf, usize len)
 {
     usize hdr_end = 0;
@@ -228,8 +230,14 @@ bool ResponseCompleteByLength(const u8* buf, usize len)
             const u8* v = line + colon + 1u;
             usize vlen = line_len - (colon + 1u);
             TrimOws(&v, &vlen);
-            if (!ParseDecUsize(v, vlen, &cl))
+            usize this_cl = 0;
+            if (!ParseDecUsize(v, vlen, &this_cl))
                 return false;
+            // Two Content-Length fields that disagree make the framing ambiguous (RFC 9110 8.6).
+            // Stop reading now: the header parser in DohResolve rejects the same response.
+            if (have_cl && this_cl != cl)
+                return true;
+            cl = this_cl;
             have_cl = true;
         }
         else if (colon < line_len && HeaderNameEqCi(line, colon, "Transfer-Encoding"))
@@ -842,8 +850,15 @@ DohStatus DohResolve(const DohRequestConfig& cfg, const char* hostname, DohRecor
         }
         else if (HeaderNameEqCi(name_ptr, name_len, "Content-Length"))
         {
-            if (!ParseDecUsize(val_ptr, val_len, &content_length))
+            usize this_length = 0;
+            if (!ParseDecUsize(val_ptr, val_len, &this_length))
                 return DohStatus::HttpProtocolError;
+            // Repeated Content-Length is tolerated only when every value is identical
+            // (RFC 9110 8.6); differing values are a smuggling vector and are rejected, never
+            // resolved by taking the first or the last.
+            if (has_content_length && this_length != content_length)
+                return DohStatus::HttpProtocolError;
+            content_length = this_length;
             has_content_length = true;
         }
         else if (HeaderNameEqCi(name_ptr, name_len, "Transfer-Encoding"))
