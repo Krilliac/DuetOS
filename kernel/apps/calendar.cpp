@@ -1404,6 +1404,8 @@ void CalendarResetForLogout()
     // Every slot, not just [0, count): older removals could have left text
     // past the count (CalendarRemoveEvents scrubs now; this stays as a
     // second layer).
+    for (u32 i = 0; i < kMaxEvents; ++i)
+        ScrubSlot(g_events[i]);
     volatile char* footer = g_footer_text;
     for (u32 k = 0; k < sizeof(g_footer_text); ++k)
         footer[k] = '\0';

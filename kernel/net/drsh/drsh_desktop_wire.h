@@ -127,7 +127,7 @@ inline duetos::drivers::input::KeyEvent MakeRemoteKeyEvent(const KeyInput& in)
     ev.code = in.code;
     ev.modifiers = in.modifiers;
     ev.is_release = !in.pressed;
-    ev.source = duetos::drivers::input::InputSource::Local;
+    ev.source = duetos::drivers::input::InputSource::Remote;
     return ev;
 }
 

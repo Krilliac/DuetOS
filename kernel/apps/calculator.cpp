@@ -2008,6 +2008,7 @@ i64 CalculatorMemoryValue()
 void CalculatorResetForLogout()
 {
     HandleClear();
+    g_state.memory = 0;
     g_state.memory_set = false;
     // Volatile stores: the previous user's entry/expression text must not
     // linger in the buffers HandleClear only terminates.

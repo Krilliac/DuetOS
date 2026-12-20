@@ -343,6 +343,7 @@ constexpr DesktopScrubHook kDesktopScrubHooks[] = {
     {"terminal", &duetos::apps::terminal::TerminalResetForLogout},
     {"calculator", &duetos::apps::calculator::CalculatorResetForLogout},
     {"notify", &duetos::apps::notify_center::NotifyCenterResetForLogout},
+    {"clipboard", &duetos::drivers::video::WindowClipboardClear},
 };
 
 // In-RAM desktop app state of one session. No I/O.
@@ -1260,7 +1261,7 @@ bool LoginIsActive()
 
 AuthChannel DesktopInputChannel()
 {
-    return AuthChannel::Local;
+    return AuthTaskChannelOr(duetos::sched::CurrentTaskId(), AuthChannel::Local);
 }
 
 DesktopInputLine::DesktopInputLine(bool remote) : task_id_(0), bound_(false), ok_(true)
