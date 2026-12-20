@@ -322,6 +322,11 @@ class BootVerdictTests(unittest.TestCase):
             b"[health] ESCALATE: boot",
             b"[boot] phase=smp FAIL ec=0x40",
             b"[crypto] FAIL bad vector",
+            # COM1 interleave: another task's text spliced in front of the
+            # line must not hide a terminal signature.
+            b"[net] rx ok[boot] phase=smp STUCK",
+            b"ap1 up[boot] phase=smp FAIL ec=0x40",
+            b"[sched] tick=== DUETOS CRASH DUMP BEGIN ===",
         ):
             with self.subTest(forbidden=forbidden):
                 lines = good_lines()
