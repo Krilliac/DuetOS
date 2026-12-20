@@ -17536,3 +17536,11 @@ A gate login opens a Remote session as soon as any key of the attempt came from 
 Rejected:
 - Keeping the chord unconditional with a warning: it is the exact defect this lane exists to close.
 - A separate remote-only confirmation on the local screen before honouring a remote chord: a remote client has no business ending the console's session at all; it has the drsh session commands.
+
+## Browser navigation workers write only under the logout epoch (L07 fix cycle 2)
+
+`BrowserResetForLogout` increments `g_reset_epoch`; `StartFetch` copies it into `g_fetch_epoch` and the fetch worker keeps its own copy. Every worker write into `g_state`, the tab table, history, the favicon slot or a download (status, history push, tab runtime, favicon clear/store, `SaveDownloadAs`) takes `CompositorLock` and is dropped unless `FetchEpochCurrentLocked(epoch)` holds, so a response that lands after a logout never reaches the next session. The logout also cancels the image queue, empties every image cache entry and scrubs/re-initialises the image arena. `stop_requested` alone was not enough: it is sampled once, and the worker kept writing after unlocking. A remote unlock (a Remote session opened by the unlock submit) scrubs the Local desktop state instead of rebinding it, and every desktop handover wipes the shell history.
+
+Rejected:
+- Re-checking only `stop_requested` after the unlock: the flag is cleared by the next `StartFetch`, so a new navigation hides the stale worker.
+- Joining the worker in the logout path: logout runs under the compositor lock and the worker needs it to finish.
