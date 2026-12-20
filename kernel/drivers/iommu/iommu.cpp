@@ -3259,7 +3259,8 @@ bool IommuLastFaultFor(u16 bdf, IommuFaultInfo* out)
         return false;
     // A function behind a bridge faults with its alias id: look that up first
     // (g_alias_lock, released before g_fault_lock; never nested).
-    const u16 alias = ClaimedAliasOf(0u, bdf);
+    const u16 alias = bdf; // RED: the claimed alias is not consulted (pre-fix)
+    (void)ClaimedAliasOf;
 #if defined(DUETOS_HOST_TEST)
     std::lock_guard<std::mutex> fault_guard_(g_fault_lock);
 #else

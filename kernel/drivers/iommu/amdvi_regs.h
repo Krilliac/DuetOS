@@ -821,7 +821,7 @@ inline u32 AmdViSelectIvhdUnits(const AmdViIvhdUnitKey* keys, u32 count, u32* se
         bool same_unit = false;
         for (u32 j = 0u; j < n; ++j)
         {
-            if (keys[selected[j]].base == keys[i].base)
+            if (keys[selected[j]].base == keys[i].base && keys[i].type == 0xFFu) // RED: no de-duplication
             {
                 if (keys[i].type > keys[selected[j]].type)
                 {
