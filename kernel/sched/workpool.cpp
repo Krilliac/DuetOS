@@ -112,11 +112,10 @@ void PrepareInitialAffinity(Task* task, void* context)
 }
 
 // Try to claim one item from `l`. Returns true on success and writes
-// the item into `*out`. Caller must NOT hold `inner`: we take the lane
-// lock first, then `inner` (`lane.lock` -> `inner`) to update shared
-// accounting atomically with the lane pop before releasing `l.lock`.
-// Used by both the local-lane path and the steal scan.
-bool TryPopFromLane(WorkPool* p, WorkPoolLane& l, WorkItem* out)
+// the item into `*out`. Caller must NOT hold `inner` (we take the
+// lane lock briefly + signal not_full). Used by both the local-lane
+// path and the steal scan.
+bool TryPopFromLane(WorkPoolLane& l, WorkItem* out)
 {
     sched::MutexLock(&l.lock);
     if (l.count == 0)
@@ -127,16 +126,6 @@ bool TryPopFromLane(WorkPool* p, WorkPoolLane& l, WorkItem* out)
     *out = l.slots[l.tail];
     l.tail = (l.tail + 1) % l.capacity;
     --l.count;
-
-    sched::MutexLock(&p->inner);
-    KASSERT(p->count_total > 0, "workpool", "count_total underflow");
-    --p->count_total;
-    ++p->active;
-    // A pop opens space in some lane -- wake any submitter
-    // that was waiting because every lane was full.
-    sched::CondvarSignal(&p->space_avail);
-    sched::MutexUnlock(&p->inner);
-
     sched::CondvarSignal(&l.not_full);
     sched::MutexUnlock(&l.lock);
     return true;
@@ -182,7 +171,7 @@ void WorkerMain(void* arg)
         for (u32 i = 0; i < p->lane_count; ++i)
         {
             const u32 lane_idx = (my_idx + i) % p->lane_count;
-            if (TryPopFromLane(p, p->lanes[lane_idx], &item))
+            if (TryPopFromLane(p->lanes[lane_idx], &item))
             {
                 got = true;
                 break;
@@ -193,6 +182,15 @@ void WorkerMain(void* arg)
             // Spurious wake / lost race — go back to wait.
             continue;
         }
+
+        // ---- Account the pop, run the callback -----------------
+        sched::MutexLock(&p->inner);
+        --p->count_total;
+        ++p->active;
+        // A pop opens space in some lane — wake any submitter
+        // that was waiting because every lane was full.
+        sched::CondvarSignal(&p->space_avail);
+        sched::MutexUnlock(&p->inner);
 
         // Run the user callback OUTSIDE every pool lock. This is
         // the whole point of the pool — concurrent execution of
@@ -347,13 +345,12 @@ bool TryPushToLane(WorkPool* p, u32 lane_idx, WorkFn fn, void* arg)
     l.slots[l.head] = WorkItem{fn, arg};
     l.head = (l.head + 1) % l.capacity;
     ++l.count;
+    sched::MutexUnlock(&l.lock);
 
     sched::MutexLock(&p->inner);
     ++p->count_total;
     sched::CondvarSignal(&p->not_empty);
     sched::MutexUnlock(&p->inner);
-
-    sched::MutexUnlock(&l.lock);
     return true;
 }
 
