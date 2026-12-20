@@ -1755,9 +1755,16 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // `iommu=off` on the kernel cmdline is the boot-time escape hatch:
     // if VT-d enforcement is suspected in a real-hardware regression, an
     // operator disables it without rebuilding.
-    if (duetos::core::BootIommuPolicy() == duetos::core::BootIommuMode::Off || CmdlineContains(cmdline, "iommu=off"))
+    if (duetos::core::BootIommuEnableSkipped(cmdline))
     {
         SerialWrite("[boot] IOMMU enable skipped — iommu=off on cmdline\n");
+    }
+    else if (!duetos::drivers::iommu::IommuApplyFirmwareTableVerdict(duetos::drivers::iommu::IommuRequireEffective(),
+                                                                     duetos::drivers::iommu::DmarTableRejected(),
+                                                                     duetos::drivers::iommu::IvrsTableRejected())
+                  .has_value())
+    {
+        duetos::core::Panic("boot/iommu", "DUETOS_IOMMU_REQUIRE set but the DMAR/IVRS table was rejected");
     }
     else if (duetos::drivers::iommu::IommuEnableEffective())
     {

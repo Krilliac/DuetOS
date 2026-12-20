@@ -16,8 +16,8 @@ inline constexpr u8 kIvrsTypeIvmdAll = 0x20;
 inline constexpr u8 kIvrsTypeIvmdSingle = 0x21;
 inline constexpr u8 kIvrsTypeIvmdRange = 0x22;
 
-inline constexpr u32 kIvrsMaxIvhds = 8;
-inline constexpr u32 kIvrsMaxIvmds = 8;
+inline constexpr u32 kIvrsMaxIvhds = 32;
+inline constexpr u32 kIvrsMaxIvmds = 32;
 
 struct DuetosIvrsIvhd
 {

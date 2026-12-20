@@ -92,8 +92,8 @@ pub const DMAR_HEADER_FLAG_INTR_REMAP: u8 = 1 << 0;
 pub const DMAR_HEADER_FLAG_X2APIC_OPT_OUT: u8 = 1 << 1;
 pub const DMAR_HEADER_FLAG_DMA_CTRL_PLATFORM_OPT_IN: u8 = 1 << 2;
 
-pub const DMAR_MAX_DRHDS: usize = 16;
-pub const DMAR_MAX_RMRRS: usize = 16;
+pub const DMAR_MAX_DRHDS: usize = 32;
+pub const DMAR_MAX_RMRRS: usize = 32;
 pub const DMAR_MAX_SCOPES: usize = 8;
 pub const DMAR_MAX_SCOPE_PATH: usize = 4;
 
@@ -225,7 +225,20 @@ fn parse_scopes(buf: &[u8], start: usize, end: usize, scopes: &mut [DuetosDmarSc
     (n as u8, false)
 }
 
+/// Parse a DMAR table. Fail closed: any malformed or incomplete table (bad
+/// structure length, truncated tail, a known structure shorter than its fixed
+/// part, more DRHD/RMRR than the fixed arrays hold, a walk that hits the
+/// iteration cap) returns `false` with `out` zeroed (`ok == 0`), so no
+/// half-parsed set of remapping units or reserved regions is ever used.
 pub fn parse_dmar(buf: &[u8], out: &mut DuetosDmar) -> bool {
+    let ok = parse_dmar_walk(buf, out);
+    if !ok {
+        *out = DuetosDmar::default();
+    }
+    ok
+}
+
+fn parse_dmar_walk(buf: &[u8], out: &mut DuetosDmar) -> bool {
     *out = DuetosDmar::default();
     if buf.len() < DMAR_SDT_HEADER_BYTES + DMAR_HEADER_AFTER_SDT_BYTES {
         return false;
@@ -239,7 +252,8 @@ pub fn parse_dmar(buf: &[u8], out: &mut DuetosDmar) -> bool {
     // about its own table length is producing attacker-controlled
     // bounds; refuse rather than walk past the buffer end.
     let table_len = (buf[4] as u32) | ((buf[5] as u32) << 8) | ((buf[6] as u32) << 16) | ((buf[7] as u32) << 24);
-    if (table_len as usize) > buf.len() {
+    let min_len = DMAR_SDT_HEADER_BYTES + DMAR_HEADER_AFTER_SDT_BYTES;
+    if (table_len as usize) > buf.len() || (table_len as usize) < min_len {
         return false;
     }
     let walk_end = table_len as usize;
@@ -251,46 +265,56 @@ pub fn parse_dmar(buf: &[u8], out: &mut DuetosDmar) -> bool {
 
     // Each iteration consumes one remapping structure. Bounded by
     // the table length and a hard iteration cap so a circular /
-    // malformed length field cannot spin the loop forever.
+    // malformed length field cannot spin the loop forever. The walk
+    // must end exactly at the table end: a bad length, a stray tail
+    // shorter than a structure header, a known structure shorter than
+    // its fixed part, a DRHD/RMRR beyond the fixed arrays, or running
+    // out of iterations all mean a remapping unit or reserved region
+    // may have been dropped, so the whole table is refused.
     let mut iter_cap = 256usize;
-    while off + DMAR_REMAP_COMMON_HEADER_BYTES <= walk_end && iter_cap > 0 {
+    while off < walk_end {
+        if iter_cap == 0 || off + DMAR_REMAP_COMMON_HEADER_BYTES > walk_end {
+            return false;
+        }
         iter_cap -= 1;
 
         let ty = read_u16_le(buf, off);
         let len = read_u16_le(buf, off + 2) as usize;
         // Length must be at least the common header and must not
         // walk us past the end of the table. A zero-length entry
-        // would also infinitely loop — refuse it.
+        // would also infinitely loop - refuse it.
         if len < DMAR_REMAP_COMMON_HEADER_BYTES || off + len > walk_end {
-            break;
+            return false;
         }
 
         match ty {
             DMAR_TYPE_DRHD => {
-                if len >= DMAR_DRHD_FIXED_BYTES && (out.n_drhds as usize) < DMAR_MAX_DRHDS {
-                    let i = out.n_drhds as usize;
-                    out.drhds[i].flags = buf[off + 4];
-                    out.drhds[i].segment = read_u16_le(buf, off + 6);
-                    out.drhds[i].register_base = read_u64_le(buf, off + 8);
-                    let (n, incomplete) =
-                        parse_scopes(buf, off + DMAR_DRHD_FIXED_BYTES, off + len, &mut out.drhds[i].scopes);
-                    out.drhds[i].n_scopes = n;
-                    out.drhds[i].scope_incomplete = incomplete as u8;
-                    out.n_drhds += 1;
+                if len < DMAR_DRHD_FIXED_BYTES || (out.n_drhds as usize) >= DMAR_MAX_DRHDS {
+                    return false;
                 }
+                let i = out.n_drhds as usize;
+                out.drhds[i].flags = buf[off + 4];
+                out.drhds[i].segment = read_u16_le(buf, off + 6);
+                out.drhds[i].register_base = read_u64_le(buf, off + 8);
+                let (n, incomplete) =
+                    parse_scopes(buf, off + DMAR_DRHD_FIXED_BYTES, off + len, &mut out.drhds[i].scopes);
+                out.drhds[i].n_scopes = n;
+                out.drhds[i].scope_incomplete = incomplete as u8;
+                out.n_drhds += 1;
             }
             DMAR_TYPE_RMRR => {
-                if len >= DMAR_RMRR_FIXED_BYTES && (out.n_rmrrs as usize) < DMAR_MAX_RMRRS {
-                    let i = out.n_rmrrs as usize;
-                    out.rmrrs[i].segment = read_u16_le(buf, off + 6);
-                    out.rmrrs[i].base_address = read_u64_le(buf, off + 8);
-                    out.rmrrs[i].limit_address = read_u64_le(buf, off + 16);
-                    let (n, incomplete) =
-                        parse_scopes(buf, off + DMAR_RMRR_FIXED_BYTES, off + len, &mut out.rmrrs[i].scopes);
-                    out.rmrrs[i].n_scopes = n;
-                    out.rmrrs[i].scope_incomplete = incomplete as u8;
-                    out.n_rmrrs += 1;
+                if len < DMAR_RMRR_FIXED_BYTES || (out.n_rmrrs as usize) >= DMAR_MAX_RMRRS {
+                    return false;
                 }
+                let i = out.n_rmrrs as usize;
+                out.rmrrs[i].segment = read_u16_le(buf, off + 6);
+                out.rmrrs[i].base_address = read_u64_le(buf, off + 8);
+                out.rmrrs[i].limit_address = read_u64_le(buf, off + 16);
+                let (n, incomplete) =
+                    parse_scopes(buf, off + DMAR_RMRR_FIXED_BYTES, off + len, &mut out.rmrrs[i].scopes);
+                out.rmrrs[i].n_scopes = n;
+                out.rmrrs[i].scope_incomplete = incomplete as u8;
+                out.n_rmrrs += 1;
             }
             // ATSR, RHSA, ANDD, SATC: recognised but not parsed
             // by v0. Forward-compat — Intel may add more types in
@@ -441,7 +465,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_length_entry_terminates_loop() {
+    fn zero_length_entry_rejected() {
         let mut buf = make_header(0);
         // Hand-craft a zero-length remapping structure.
         let start = buf.len();
@@ -451,8 +475,8 @@ mod tests {
         let total = buf.len() as u32;
         buf[4..8].copy_from_slice(&total.to_le_bytes());
         let mut out = DuetosDmar::default();
-        assert!(parse_dmar(&buf, &mut out));
-        assert_eq!(out.n_drhds, 0);
+        assert!(!parse_dmar(&buf, &mut out));
+        assert_eq!((out.n_drhds, out.ok), (0, 0));
     }
 
     #[test]
@@ -473,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn drhd_overflow_caps_at_max() {
+    fn drhd_overflow_rejected() {
         let mut buf = make_header(0);
         for i in 0..(DMAR_MAX_DRHDS + 4) {
             push_drhd(&mut buf, 0, 0, 0xFED90000 + (i as u64) * 0x1000);
@@ -481,8 +505,8 @@ mod tests {
         let total = buf.len() as u32;
         buf[4..8].copy_from_slice(&total.to_le_bytes());
         let mut out = DuetosDmar::default();
-        assert!(parse_dmar(&buf, &mut out));
-        assert_eq!(out.n_drhds as usize, DMAR_MAX_DRHDS);
+        assert!(!parse_dmar(&buf, &mut out));
+        assert_eq!((out.n_drhds, out.ok), (0, 0));
     }
 
     #[test]
@@ -641,6 +665,106 @@ mod tests {
         assert_eq!((out.rmrrs[1].n_scopes, out.rmrrs[1].scope_incomplete), (0, 1));
     }
 
+    fn assert_rejected(buf: &[u8]) {
+        let mut out = DuetosDmar::default();
+        assert!(!parse_dmar(buf, &mut out));
+        // Fail closed: nothing from the refused table may be usable.
+        assert_eq!(out.ok, 0);
+        assert_eq!(out.n_drhds, 0);
+        assert_eq!(out.n_rmrrs, 0);
+    }
+
+    #[test]
+    fn bad_remap_length_rejected_not_truncated_ok() {
+        // A valid DRHD followed by a structure whose length runs past the table.
+        let mut buf = make_header(0);
+        push_drhd(&mut buf, 0, 0, 0xFED9_0000);
+        let start = buf.len();
+        buf.resize(start + 8, 0);
+        buf[start..start + 2].copy_from_slice(&DMAR_TYPE_RMRR.to_le_bytes());
+        buf[start + 2..start + 4].copy_from_slice(&200u16.to_le_bytes());
+        finish(&mut buf);
+        assert_rejected(&buf);
+    }
+
+    #[test]
+    fn short_known_structure_rejected() {
+        // DRHD claiming a length below its fixed part, RMRR likewise.
+        for ty in [DMAR_TYPE_DRHD, DMAR_TYPE_RMRR] {
+            let mut buf = make_header(0);
+            let start = buf.len();
+            buf.resize(start + 8, 0);
+            buf[start..start + 2].copy_from_slice(&ty.to_le_bytes());
+            buf[start + 2..start + 4].copy_from_slice(&8u16.to_le_bytes());
+            finish(&mut buf);
+            assert_rejected(&buf);
+        }
+    }
+
+    #[test]
+    fn trailing_partial_header_rejected() {
+        let mut buf = make_header(0);
+        push_drhd(&mut buf, 0, 0, 0xFED9_0000);
+        buf.extend_from_slice(&[0x01, 0x00]); // 2 stray bytes, less than a structure header
+        finish(&mut buf);
+        assert_rejected(&buf);
+    }
+
+    #[test]
+    fn table_length_below_header_rejected() {
+        let mut buf = make_header(0);
+        buf[4..8].copy_from_slice(&8u32.to_le_bytes());
+        assert_rejected(&buf);
+    }
+
+    #[test]
+    fn drhd_and_rmrr_capacity_overflow_rejected() {
+        let mut buf = make_header(0);
+        for i in 0..(DMAR_MAX_DRHDS as u64 + 1) {
+            push_drhd(&mut buf, 0, 0, 0xFED9_0000 + i * 0x1000);
+        }
+        finish(&mut buf);
+        assert_rejected(&buf);
+
+        let mut buf = make_header(0);
+        for i in 0..(DMAR_MAX_RMRRS as u64 + 1) {
+            push_rmrr(&mut buf, 0, 0x7A00_0000 + i * 0x1_0000, 0x7A00_FFFF + i * 0x1_0000);
+        }
+        finish(&mut buf);
+        assert_rejected(&buf);
+    }
+
+    #[test]
+    fn exactly_max_entries_accepted() {
+        let mut buf = make_header(0);
+        for i in 0..DMAR_MAX_DRHDS as u64 {
+            push_drhd(&mut buf, 0, 0, 0xFED9_0000 + i * 0x1000);
+        }
+        for i in 0..DMAR_MAX_RMRRS as u64 {
+            push_rmrr(&mut buf, 0, 0x7A00_0000 + i * 0x1_0000, 0x7A00_FFFF + i * 0x1_0000);
+        }
+        finish(&mut buf);
+        let mut out = DuetosDmar::default();
+        assert!(parse_dmar(&buf, &mut out));
+        assert_eq!(out.ok, 1);
+        assert_eq!(out.n_drhds as usize, DMAR_MAX_DRHDS);
+        assert_eq!(out.n_rmrrs as usize, DMAR_MAX_RMRRS);
+    }
+
+    #[test]
+    fn structure_count_beyond_walk_cap_rejected() {
+        // 300 skippable unknown structures exceed the 256-iteration walk cap:
+        // the tail was never examined, so the table must not read as complete.
+        let mut buf = make_header(0);
+        for _ in 0..300 {
+            let start = buf.len();
+            buf.resize(start + 8, 0);
+            buf[start..start + 2].copy_from_slice(&99u16.to_le_bytes());
+            buf[start + 2..start + 4].copy_from_slice(&8u16.to_le_bytes());
+        }
+        finish(&mut buf);
+        assert_rejected(&buf);
+    }
     #[test]
     fn ffi_layout_sizes() {
         assert_eq!(core::mem::size_of::<DuetosDmarScope>(), 12);

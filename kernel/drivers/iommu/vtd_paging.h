@@ -105,6 +105,11 @@ struct VtdPagingState
     u32 did_limit;
     u16 next_did;
     u32 quarantined_count;
+    // SLLPS support of every unit at build time. Per-device domains built
+    // later must not use PS leaves the hardware reserves (a conservative
+    // zero-initialised state means 4 KiB leaves only).
+    bool hw_supports_1g;
+    bool hw_supports_2m;
     u16 quarantined_dids[kMaxQuarantinedDomainIds];
 };
 

@@ -8357,4 +8357,22 @@ target_sources(test_crypto_kat_ct_lg PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+
+# LG-iommu-hardening: iommu=off last-token-wins, REQUIRE fail-closed on rejected DMAR/IVRS, VT-d base map honours SLLPS 1 GiB.
+add_host_test(lg_iommu_failclosed)
+target_compile_definitions(test_lg_iommu_failclosed PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_lg_iommu_failclosed
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/iommu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd_paging.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/amdvi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/dmar.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/ivrs.cpp"
+)
+add_test(
+    NAME iommu_failclosed_wiring_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-iommu-failclosed-wiring-contract.py"
 )

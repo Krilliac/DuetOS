@@ -21,6 +21,7 @@ constinit ivrs::DuetosIvrs g_ivrs{};
 constinit IvrsSpecialDevice g_special_devices[kIvrsMaxSpecialDevices]{};
 constinit u32 g_special_device_count = 0u;
 constinit bool g_initialized = false;
+constinit bool g_table_rejected = false; // table present but the parser refused it
 
 inline u16 ReadLe16(const u8* buf, usize off)
 {
@@ -215,6 +216,7 @@ void IvrsInit()
     const void* mapped = acpi::AcpiMapTable(phys, len);
     if (mapped == nullptr || len == 0u)
     {
+        g_table_rejected = true;
         arch::SerialWrite("[ivrs] present=no (mapping failed)\n");
         return;
     }
@@ -222,6 +224,7 @@ void IvrsInit()
     const auto* raw_bytes = reinterpret_cast<const u8*>(mapped);
     if (!ivrs::duetos_ivrs_parse(raw_bytes, len, &g_ivrs))
     {
+        g_table_rejected = true;
         arch::SerialWrite("[ivrs] present=no (parse rejected the table)\n");
         ivrs::duetos_ivrs_zero(&g_ivrs);
         g_special_device_count = 0u;
@@ -260,6 +263,11 @@ void IvrsInit()
         arch::SerialWrite("\n");
     }
 #endif
+}
+
+bool IvrsTableRejected()
+{
+    return g_table_rejected;
 }
 
 bool IvrsPresent()
@@ -419,10 +427,11 @@ void IvrsSelfTest()
     buf[6] = static_cast<u8>((table_len >> 16) & 0xFFu);
     buf[7] = static_cast<u8>((table_len >> 24) & 0xFFu);
 
-    const ivrs::DuetosIvrs saved = g_ivrs;
+    static ivrs::DuetosIvrs saved; // static: keep off the kernel stack
+    saved = g_ivrs;
     const bool saved_init = g_initialized;
 
-    ivrs::DuetosIvrs tmp{};
+    static ivrs::DuetosIvrs tmp; // fully overwritten by the parser
     KASSERT(ivrs::duetos_ivrs_parse(buf, table_len, &tmp), "drivers/iommu/ivrs", "synthetic IVRS parse failed");
     KASSERT(tmp.ok == 1, "drivers/iommu/ivrs", "ok flag not set");
     KASSERT(tmp.iv_info == 0x00010002, "drivers/iommu/ivrs", "IVinfo decode wrong");
@@ -474,6 +483,7 @@ void IvrsResetForHostTest()
         g_special_devices[i] = IvrsSpecialDevice{};
     g_special_device_count = 0u;
     g_initialized = false;
+    g_table_rejected = false;
 }
 #endif
 

@@ -28,7 +28,7 @@ namespace duetos::drivers::iommu
 namespace
 {
 
-constexpr u32 kMaxIommus = 16;                  // matches dmar_rust's DMAR_MAX_DRHDS
+constexpr u32 kMaxIommus = 32;                  // matches dmar_rust's DMAR_MAX_DRHDS
 constexpr u32 kVtdRegisterWindowBytes = 0x1000; // 4 KiB MMIO window per Intel VT-d spec
 constexpr u8 kVtdIotlbDomainOnlyOrder = 0xFFu;
 

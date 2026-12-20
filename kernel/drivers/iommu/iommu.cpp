@@ -637,6 +637,18 @@ bool IommuRequireEffective()
     return {};
 }
 
+::duetos::core::Result<void> IommuApplyFirmwareTableVerdict(bool require, bool dmar_rejected, bool ivrs_rejected)
+{
+    if (require && (dmar_rejected || ivrs_rejected))
+    {
+        // A table that exists but was refused (malformed, truncated, overflowed)
+        // leaves no usable remapping unit; DUETOS_IOMMU_REQUIRE promises a boot
+        // that never runs without the protection it asked for.
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    }
+    return {};
+}
+
 ::duetos::core::Result<void> IommuEnableAtBoot()
 {
     const IommuPolicyMode policy = IommuGetPolicyMode();

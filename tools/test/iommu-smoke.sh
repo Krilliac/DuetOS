@@ -44,6 +44,11 @@
 #   IOMMU_EXPECT_DRIVERS — space-separated driver tags that must get a domain
 #                     (default "virtio-blk virtio-net virtio-rng virtio-balloon";
 #                     add ahci nvme e1000 hda once those drivers attach).
+#   IOMMU_EXTRA_DEVICES — "1" (with IOMMU_STRICT=1): also attach igb,
+#                     virtio-serial and virtio-keyboard and require a domain for
+#                     intel-wired, virtio-console and virtio-input. Not attached:
+#                     pcnet (netif slots exhausted, see the GAP below) and
+#                     vhost-vsock (needs the host /dev/vhost-vsock device).
 #   IOMMU_FAULT_PROBE — "1": also pass `iommu-fault-probe=1` and require
 #                     `[dma-fault-probe] PASS bdf=<b> addr=<X>` plus a
 #                     `[iommu] DMA fault ... addr=<X>` line with the same address.
@@ -101,6 +106,7 @@ FAULT_PROBE="${IOMMU_FAULT_PROBE:-0}"
 MODE="${IOMMU_MODE:-strict}"
 VIRTIO_PLATFORM="${IOMMU_VIRTIO_PLATFORM:-1}"
 EXPECT_DRIVERS="${IOMMU_EXPECT_DRIVERS:-virtio-blk virtio-net virtio-rng virtio-balloon}"
+EXTRA_DEVICES="${IOMMU_EXTRA_DEVICES:-0}"
 
 if [[ "${VENDOR}" == "intel-intremap" ]]; then
     VENDOR="intel"
@@ -286,6 +292,18 @@ if [[ "${STRICT}" == "1" ]]; then
         # row + summary gate below with at least one real device.
         -device "qemu-xhci"
     )
+    if [[ "${EXTRA_DEVICES}" == "1" ]]; then
+        # GAP: pcnet is not attached. The stack has 4 interface slots; with
+        # e1000e and virtio-net already present a pcnet netif leaves none for
+        # the wireless data-plane self-test, which then panics the boot
+        # ("net/wireless/data: netif bind failed", measured 2026-12-19).
+        QEMU_DMA_ARGS+=(
+            -netdev "user,id=net2" -device "igb,netdev=net2"
+            -device "virtio-serial-pci${VPLAT}"
+            -device "virtio-keyboard-pci${VPLAT}"
+        )
+        EXPECT_DRIVERS="${EXPECT_DRIVERS} intel-wired virtio-console virtio-input"
+    fi
 fi
 # The exit status is captured, not discarded: with -no-shutdown the guest
 # never powers off, so `timeout` ending QEMU (124) is the expected outcome;

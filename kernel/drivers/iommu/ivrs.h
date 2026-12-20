@@ -70,6 +70,11 @@ bool IvrsMatchSpecialDevice(const IvrsSpecialDevice* devices, u32 count, IvrsSpe
 /// is reported.
 void IvrsInit();
 
+/// True when an IVRS table exists in ACPI but could not be mapped or was
+/// refused by the parser (malformed, truncated, overflowed). DUETOS_IOMMU_REQUIRE
+/// builds must fail closed on it.
+bool IvrsTableRejected();
+
 /// True when firmware reported an IVRS AND the parse succeeded.
 /// False on Intel-only / QEMU-default / VirtualBox; false on AMD
 /// boxes with a malformed IVRS.

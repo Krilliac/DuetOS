@@ -432,6 +432,12 @@ u16 AllocIsolatedDomainId(VtdPagingState& state, const VtdDeviceDomain* domains,
     if (!OpsValid(ops))
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
 
+    // Without SLLPS 1 GiB the base identity window needs 2 MiB leaves; with neither
+    // the window would need 512 GiB of 4 KiB leaves (1 GiB of tables). Fail closed
+    // before allocating anything.
+    if (!cfg.hw_supports_1g && !cfg.hw_supports_2m)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
     UnityRange merged[kMaxMergeUnityInputs]{};
     const u32 merged_count =
         (cfg.unity_regions != nullptr && cfg.unity_region_count > 0u)
@@ -510,12 +516,42 @@ u16 AllocIsolatedDomainId(VtdPagingState& state, const VtdDeviceDomain* domains,
     ZeroPage(ops, ctx_phys);
     ZeroPage(ops, pdpt_phys);
 
-    // Base PDPT: 512 x 1 GiB identity leaves covering [0, 512 GiB).
+    // Base PDPT: identity map of [0, 512 GiB). A level-3 PS leaf (1 GiB) is
+    // reserved unless every unit reports SLLPS 1 GiB support
+    // (VtdAllIommusSupport1G): DMA would fault once translation is on. Without
+    // it the base window is built from 2 MiB leaves instead (one PD page per
+    // GiB); a failure releases every table built so far.
     auto* pdpt = static_cast<volatile u64*>(ops.phys_to_virt(ops.ctx, pdpt_phys));
-    for (u32 i = 0u; i < kPdptEntries; ++i)
+    if (cfg.hw_supports_1g)
     {
-        const u64 leaf_base = static_cast<u64>(i) * kGiB;
-        pdpt[i] = leaf_base | kPteRead | kPteWrite | kPtePageSize;
+        for (u32 i = 0u; i < kPdptEntries; ++i)
+        {
+            const u64 leaf_base = static_cast<u64>(i) * kGiB;
+            pdpt[i] = leaf_base | kPteRead | kPteWrite | kPtePageSize;
+        }
+    }
+    else
+    {
+        auto base_r = VtdMapIdentityRangeWithOps(ops, pdpt_phys, 3u, 0ULL, kIdentityWindow512GiB, true, true, false,
+                                                 cfg.hw_supports_2m);
+        if (!base_r.has_value())
+        {
+            if (ops.free_frame != nullptr)
+            {
+                for (u32 i = 0u; i < kPdptEntries; ++i)
+                {
+                    const u64 e = pdpt[i];
+                    if ((e & (kPteRead | kPteWrite)) != 0ULL && (e & kPtePageSize) == 0ULL)
+                        ops.free_frame(ops.ctx, e & kPhysAddrMask);
+                }
+                ops.free_frame(ops.ctx, pdpt_phys);
+                ops.free_frame(ops.ctx, ctx_phys);
+                ops.free_frame(ops.ctx, root_phys);
+                if (pml4_phys != 0ULL)
+                    ops.free_frame(ops.ctx, pml4_phys);
+            }
+            return ::duetos::core::Err{base_r.error()};
+        }
     }
 
     u32 high_mapped = 0u;
@@ -608,6 +644,8 @@ u16 AllocIsolatedDomainId(VtdPagingState& state, const VtdDeviceDomain* domains,
         (cfg.domain_id_limit == 0u || cfg.domain_id_limit > kDomainIdSpace) ? kDomainIdSpace : cfg.domain_id_limit;
     st.next_did = kFirstIsolatedDomainId;
     st.quarantined_count = 0u;
+    st.hw_supports_1g = cfg.hw_supports_1g;
+    st.hw_supports_2m = cfg.hw_supports_2m;
     return st;
 }
 
@@ -780,7 +818,7 @@ u16 AllocIsolatedDomainId(VtdPagingState& state, const VtdDeviceDomain* domains,
     {
         auto map_r = VtdMapIdentityRangeWithOps(ops, iso_root_phys, state.agaw_levels, dev_unity[i].phys_start,
                                                 dev_unity[i].phys_end, dev_unity[i].read, dev_unity[i].write,
-                                                /*allow_1g=*/true, /*allow_2m=*/true);
+                                                state.hw_supports_1g, state.hw_supports_2m);
         if (!map_r.has_value())
         {
             VtdFreeSlptTreeWithOps(ops, iso_root_phys, state.agaw_levels);
@@ -1599,6 +1637,15 @@ void VtdPagingSelfTest()
 #if !defined(DUETOS_HOST_TEST)
     const bool was_initialized = g_initialized;
     auto init_result = VtdPagingInit();
+    if (!init_result.has_value() && init_result.error() == ::duetos::core::ErrorCode::Unsupported)
+    {
+        // Unsupported covers every unit lacking both SLLPS sizes and a SAGAW
+        // with neither 39-bit nor 48-bit support: IommuInit leaves the IOMMU
+        // off for this build, so there is nothing to self-test.
+        arch::SerialWrite("[vtd-paging] selftest skipped: VtdPagingInit unsupported "
+                          "(no SLLPS 2M/1G or no usable AGAW)\n");
+        return;
+    }
     KASSERT(init_result.has_value(), "drivers/iommu/vtd_paging", "VtdPagingInit failed (frame OOM?)");
     const VtdPagingState state = init_result.value();
     KASSERT(state.agaw_levels == 3u || state.agaw_levels == 4u, "drivers/iommu/vtd_paging",

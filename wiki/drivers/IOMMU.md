@@ -75,9 +75,10 @@ device DMA at boot. Operators opt in per build:
 | Flag | Effect | Accessor |
 |------|--------|----------|
 | `DUETOS_IOMMU_ENABLE` | Allows `IommuEnableAtBoot` to flip translation on (still requires a discovered IOMMU) | `VtdEnableRequested()` / `IommuEnableEffective()` |
-| `DUETOS_IOMMU_REQUIRE` | A failed `IommuEnableAtBoot` **panics** instead of silently leaving translation off — the deployment-safety gate release builds set so the kernel refuses to run without IOMMU protection. A Strict boot that refuses strict isolation (default domain not unity-only) counts as a failed enable. | `IommuRequireEffective()` |
+| `DUETOS_IOMMU_REQUIRE` | A failed `IommuEnableAtBoot` **panics** instead of silently leaving translation off — the deployment-safety gate release builds set so the kernel refuses to run without IOMMU protection. A Strict boot that refuses strict isolation (default domain not unity-only) counts as a failed enable. A DMAR/IVRS table that is present but was refused by the parser (malformed, truncated, overflowed; `DmarTableRejected()` / `IvrsTableRejected()`) also panics at the boot site (`IommuApplyFirmwareTableVerdict`): without a usable table there is no remapping unit to enable. | `IommuRequireEffective()` |
 
 `IommuEnableEffective()` = `VtdEnableRequested() && IommuDetectedVendor() != None`.
+`iommu=off` is decided by the resolved boot policy only (`BootIommuEnableSkipped`): the last `iommu=` token wins, so `iommu=off iommu=strict` boots Strict.
 The boot site, not the driver, is responsible for consulting these gates;
 `VtdProgramAndEnable()` does **not** check the build flag itself.
 
@@ -106,6 +107,8 @@ DRHD entries (`DmarDrhd`, each a distinct IOMMU MMIO base + segment), and RMRR
 entries (`DmarRmrr`, regions any page tables **must** identity-map — legacy USB,
 VGA hand-off).
 
+**Fail closed.** The Rust walkers refuse the whole table (`ok=0`, struct zeroed, `DmarPresent()` false) on a bad structure length, a stray tail shorter than a structure header, a DRHD/RMRR shorter than its fixed part, more than 32 DRHD or 32 RMRR (arrays are fixed), or a walk past 256 structures. Previously the walk stopped at the first bad record and still reported success, so a dropped DRHD left a unit unprogrammed or a dropped RMRR left a reserved region unmapped. An incomplete device-scope list inside an otherwise valid structure stays a per-structure `scope_incomplete` flag (handled by the RMRR/DRHD scope fallbacks).
+
 ### Intel VT-d register decode — `kernel/drivers/iommu/vtd.h`
 
 `VtdInit()` maps each DRHD's MMIO window via `mm::MapMmio` and decodes the
@@ -127,6 +130,11 @@ iova)` is a software walk that simulates the hardware translation for tests.
   advertises. 4-level (48-bit) is a future slice.
 - Memory cost: **12 KiB per IOMMU** (root + shared context + shared PDPT of
   512×1 GiB identity leaves). All 256 root entries share one context table.
+  The 1 GiB (level-3 PS) leaves need SLLPS 1 GiB support on every unit
+  (`VtdAllIommusSupport1G`); without it the base window is built from 2 MiB
+  leaves (one extra PD page per GiB, about 2 MiB of tables) and a unit with
+  neither leaf size fails the build with `Unsupported` (the 4 KiB alternative
+  would need about 1 GiB of tables).
 
 ### AMD IVRS parser — `kernel/drivers/iommu/ivrs.h`
 
@@ -135,6 +143,8 @@ Mirror of the DMAR parser for AMD. `IvrsInit()` walks the ACPI IVRS table
 IVinfo bitfield), IVHD entries (each an AMD-Vi IOMMU, with a cached EFR image
 for extended types 0x11/0x40), and IVMD entries (must-identity-map regions,
 AMD's analogue of RMRR).
+
+The walker is fail-closed like the DMAR one: a bad block length, stray tail, IVHD/IVMD shorter than its fixed part (40 bytes for types 0x11/0x40), more than 32 IVHD or 32 IVMD (duplicate IVHD blocks for the same (segment, base) are deduplicated rather than counted twice), or a walk past 256 blocks refuses the table (`ok=0`).
 
 ## Threading & Locking Model
 
@@ -323,6 +333,7 @@ Passthrough and Off are unchanged; with no IOMMU or translation inactive every
 |---------|--------------------|
 | `[dmar] present=0` / `[ivrs] present=0` under QEMU | No IOMMU emulated. Launch with `-device intel-iommu` (Intel) to exercise the VT-d path. |
 | Device DMA breaks after enabling `DUETOS_IOMMU_ENABLE` | An RMRR/IVMD region the firmware requires wasn't identity-mapped, or the device needs a region outside the 0..512 GiB identity window. Check the `[vtd]`/`[dmar]` boot lines for the RMRR list. |
+| Boot panics in `boot/iommu` with "DMAR/IVRS table was rejected" | `DUETOS_IOMMU_REQUIRE` is set and firmware handed over a malformed or truncated DMAR/IVRS; the `[dmar] present=no (parse rejected the table)` line precedes it. Fix the firmware table (BIOS update) or boot a non-REQUIRE kernel. |
 | Boot panics in `boot/iommu` | `DUETOS_IOMMU_REQUIRE` is set but `IommuEnableAtBoot` failed — read the preceding `[iommu]`/`[vtd]` lines for the failing step (map failed, `RTPS`/`TES` timeout, paging not built). |
 | `VtdProgramAndEnable` returns `Timeout` | `GSTS.RTPS` or `GSTS.TES` didn't flip within the hardware bound — usually a wrong RTADDR or a register window mapped at the wrong offset. |
 

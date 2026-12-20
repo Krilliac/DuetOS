@@ -23,8 +23,8 @@ inline constexpr u8 kDmarHeaderFlagIntrRemap = 1u << 0;
 inline constexpr u8 kDmarHeaderFlagX2ApicOptOut = 1u << 1;
 inline constexpr u8 kDmarHeaderFlagDmaCtrlPlatformOptIn = 1u << 2;
 
-inline constexpr u32 kDmarMaxDrhds = 16;
-inline constexpr u32 kDmarMaxRmrrs = 16;
+inline constexpr u32 kDmarMaxDrhds = 32;
+inline constexpr u32 kDmarMaxRmrrs = 32;
 inline constexpr u32 kDmarMaxScopes = 8;
 inline constexpr u32 kDmarMaxScopePath = 4;
 

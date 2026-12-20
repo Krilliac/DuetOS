@@ -1422,7 +1422,9 @@ jobs:
             # forces a panic and idles to the run.sh timeout
             bootslot-early-charge-smoke.sh) export DUETOS_TIMEOUT=300 ;;
             # QEMU runs to this wall-clock cap by design (exit 124 is the normal end)
-            iommu-smoke.sh) export DUETOS_TIMEOUT=180 ;;
+            # Strict per-device domains + fault probe + the extra devices (igb,
+            # virtio-serial, virtio-keyboard) so their domain checks guard CI
+            iommu-smoke.sh) export DUETOS_TIMEOUT=180 IOMMU_STRICT=1 IOMMU_FAULT_PROBE=1 IOMMU_EXTRA_DEVICES=1 ;;
             *) export DUETOS_TIMEOUT=600 ;;
           esac
           set +e

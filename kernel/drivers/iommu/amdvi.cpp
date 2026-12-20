@@ -23,7 +23,7 @@ namespace duetos::drivers::iommu
 namespace
 {
 
-constexpr u32 kMaxAmdViIommus = 8u; // matches ivrs::kIvrsMaxIvhds
+constexpr u32 kMaxAmdViIommus = 32u; // matches ivrs::kIvrsMaxIvhds
 constexpr u64 kCompletionMagic = 0x5649434F4D504C31ULL;
 constexpr u32 kDteBytes = 32u;
 constexpr u32 kTableEntries = 512u;

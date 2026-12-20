@@ -17808,3 +17808,25 @@ Rejected:
 - Raising the stack buffer (e.g. to 1 KiB): moves the cliff, costs kernel stack per call, and keeps a silent limit.
 - Adding a streaming HMAC context to `hmac.h`/`hmac.cpp`: the right long-term API, but `hmac.cpp` is linked by dozens of host/fuzz targets; the header-only gather helper needs no new translation unit anywhere.
 - Making the boot self-tests panic on failure (as PBKDF2/PRF do via KASSERT) for AES-GCM/RSA/HKDF: they keep a non-panicking verdict (a `kBootSelftestFail` probe that `[boot-report]` aggregates) so the boot can still reach a diagnosable state. Print-and-return alone is NOT the decision, because it leaves a broken primitive trusted: the RSA self-test therefore latches (`g_rsa_selftest_failed`) and every `RsaPkcs1V15Verify` / `RsaVerifyPkcs1v15Sha512` / `RsaPss*Verify` refuses with one clear log line while it is set (host test: `RsaSelfTestWith(66)` then the dev-signed firmware package is refused; `RsaSelfTestResetForTest` is the test-only reset). The HKDF latch is deferred (GAP in hkdf.cpp, Roadmap "Crypto KDF result checks") because `HkdfSha256Extract` callers ignore its result and would derive from an uninitialised PRK.
+### DMAR/IVRS parsers refuse a malformed table instead of returning its prefix (2026-12-19, LG-iommu-hardening)
+
+`duetos_dmar_parse` / `duetos_ivrs_parse` used to stop at the first bad record and still return success, silently dropped DRHD/RMRR (IVHD/IVMD) beyond the fixed arrays, and skipped a known structure that was shorter than its fixed part. A dropped DRHD leaves a unit unprogrammed; a dropped RMRR leaves a firmware-reserved region unmapped once translation is on. Both parsers now return `false` with the output struct zeroed for: a bad structure length, a stray tail shorter than a header, a short known structure, array overflow and iteration-cap exhaustion. The C++ side already treats `false` as "table absent". Because an absent IOMMU is a successful boot, a present-but-refused table is recorded (`DmarTableRejected` / `IvrsTableRejected`) and `IommuApplyFirmwareTableVerdict` makes `DUETOS_IOMMU_REQUIRE` builds panic at the boot site; without REQUIRE the kernel boots with no IOMMU, as for any other failed discovery.
+
+Rejected:
+- Growing the fixed arrays INSTEAD of the refusal: any bound can be exceeded by a hostile table; the refusal is needed regardless. The arrays were also grown (fix cycle 1): 32 DRHD / 32 RMRR / 32 IVHD / 32 IVMD, and IVHDs for one IOMMU (same segment and base, types 0x10/0x11/0x40) collapse to the highest type as Linux does, so multi-socket and Threadripper/EPYC tables no longer lose the IOMMU. A zero-length structure stays fatal (Linux also rejects it for DMAR).
+- Keeping the prefix and flagging it (`truncated`): every consumer would have to remember the flag, and the one that forgets programs a partial unit set.
+- Refusing a table for an incomplete device-scope list: that stays the per-structure `scope_incomplete` flag with its narrower fallbacks (34b1d7c69).
+
+### VT-d base identity map uses 2 MiB leaves without SLLPS 1 GiB (2026-12-19, LG-iommu-hardening)
+
+`VtdPagingBuildWithOps` always wrote 512 level-3 PS leaves for the base window; the PS bit at level 3 is reserved on a unit without SLLPS 1 GiB support, so DMA faulted once translation came on. With `hw_supports_1g == false` the window is now mapped by `VtdMapIdentityRangeWithOps` with 2 MiB leaves (one PD page per GiB), freeing everything on failure. A build with neither 1 GiB nor 2 MiB leaf support returns `Unsupported` before allocating (4 KiB leaves for 512 GiB would need about 1 GiB of tables); the IOMMU then stays off like any other failed paging build, and panics under `DUETOS_IOMMU_REQUIRE`.
+
+Rejected:
+- Shrinking the base window to physical RAM: unity regions, GOP and device BARs live above RAM, and the 512 GiB window is what the legacy identity domain promises.
+- Falling back to 4 KiB leaves: the table cost is prohibitive.
+
+Fix cycle 1: `VtdPagingSelfTest` (runs at boot in debug builds) skips with `[vtd-paging] selftest skipped: no SLLPS 2M/1G` when `VtdPagingInit` returns `Unsupported`, matching `IommuInit`, which only logs. `VtdPagingState` records `hw_supports_1g/2m` at build time and per-device domains pre-map unity regions (RMRR, GOP) with them instead of hard-coded true leaves. Not done here: under `DUETOS_IOMMU_REQUIRE`, `iommu=off` and the hw-safe default still skip the IOMMU (GRUB safe-mode entry), so the REQUIRE verdict is bypassable from the console; ignoring or panicking on them is a separate policy change.
+
+### `iommu=off` is decided by the resolved boot policy alone (2026-12-19, LG-iommu-hardening)
+
+`boot_bringup.cpp` also searched the raw cmdline for the token `iommu=off`, so `iommu=off iommu=strict` (policy: last token wins, so Strict) skipped activation while every other consumer saw Strict. The raw search is removed; `BootIommuEnableSkipped(cmdline)` is the single decision.
