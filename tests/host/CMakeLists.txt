@@ -8413,4 +8413,69 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     host_kernel_function(diag_ring_reset_lg diag/perf_profile.cpp "u32 PerfSnapshot" lgr_perf_snapshot)
     host_kernel_function(diag_ring_reset_lg diag/perf_profile.cpp "u32 PerfSnapshotSince" lgr_perf_since)
     host_kernel_function(diag_ring_reset_lg diag/perf_profile.cpp "void PerfReset" lgr_perf_reset)
+
+# LG-shell-commands: kernel shell command bugs, production functions compiled
+# verbatim. cp refuses a source tmpfs would truncate (E-B60); mv onto itself
+# keeps the file (E-B25); svc failure paths set $? (E-U22); dfix flush
+# reports a failed / offline flush, the detector parser and stats cover every
+# FixDetector, and show walks the same 256-record window as list (E-B66,
+# E-U33, E-U34). lg_shell_kernel_line pulls one `constexpr ... NAME = ...;`
+# line out of a kernel source the same way host_kernel_function pulls a body.
+function(lg_shell_kernel_line target source name output)
+    set(path "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/${source}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+    file(READ "${path}" contents)
+    string(REGEX MATCH "\nconstexpr [A-Za-z0-9_:]+ ${name} = [^;\n]+;" line "${contents}")
+    if(line STREQUAL "")
+        message(FATAL_ERROR "Cannot find constexpr ${name} in ${path}")
+    endif()
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${output}.inc" CONTENT "${line}\n")
+    target_include_directories(test_${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+endfunction()
+add_host_test(lg_shell_commands)
+target_compile_definitions(test_lg_shell_commands PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_lg_shell_commands PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+host_kernel_function(lg_shell_commands shell/shell_pathutil.cpp "const char* TmpLeaf" lg_sc_tmp_leaf)
+host_kernel_function(lg_shell_commands shell/shell_filesystem.cpp "void CmdCp" lg_sc_cmd_cp)
+host_kernel_function(lg_shell_commands shell/shell_filesystem.cpp "void CmdMv" lg_sc_cmd_mv)
+host_kernel_function(lg_shell_commands shell/shell_service.cpp "void CmdSvc" lg_sc_cmd_svc)
+host_kernel_function(lg_shell_commands diag/fix_journal.cpp "const char* FixDetectorName" lg_sc_fix_detector_name)
+lg_shell_kernel_line(lg_shell_commands shell/shell_diag.cpp kSnapshotCap lg_sc_snapshot_cap)
+host_kernel_function(lg_shell_commands shell/shell_diag.cpp "bool ParseU32Dec" lg_sc_parse_u32_dec)
+host_kernel_function(lg_shell_commands shell/shell_diag.cpp "duetos::diag::FixDetector ParseDetectorName" lg_sc_parse_detector_name)
+host_kernel_function(lg_shell_commands shell/shell_diag.cpp "void DoShow" lg_sc_do_show)
+host_kernel_function(lg_shell_commands shell/shell_diag.cpp "void DoStats" lg_sc_do_stats)
+host_kernel_function(lg_shell_commands shell/shell_diag.cpp "void DoFlush" lg_sc_do_flush)
+
+# LG-shell-commands (E-B61): live-update reload claims a slot only after a
+# successful spawn and retires the prior pid only after the new image
+# validated. Production functions compiled verbatim against fakes.
+add_host_test(lg_shell_live_update_rollback)
+host_kernel_function(lg_shell_live_update_rollback shell/shell_live_update.cpp "void CopyName" lg_lu_copy_name)
+host_kernel_function(lg_shell_live_update_rollback shell/shell_live_update.cpp "bool NamesEqual" lg_lu_names_equal)
+host_kernel_function(lg_shell_live_update_rollback shell/shell_live_update.cpp "const char* Basename" lg_lu_basename)
+host_kernel_function(lg_shell_live_update_rollback shell/shell_live_update.cpp "LiveSlot* FindSlot" lg_lu_find_slot)
+host_kernel_function(lg_shell_live_update_rollback shell/shell_live_update.cpp "LiveSlot* GetOrAllocSlot" lg_lu_get_or_alloc_slot)
+host_kernel_function(lg_shell_live_update_rollback shell/shell_live_update.cpp "void RetirePriorPid" lg_lu_retire_prior_pid)
+host_kernel_function(lg_shell_live_update_rollback shell/shell_live_update.cpp "bool ResolveImage" lg_lu_resolve_image)
+host_kernel_function(lg_shell_live_update_rollback shell/shell_live_update.cpp "bool LooksLikeElf64" lg_lu_looks_like_elf64)
+host_kernel_function(lg_shell_live_update_rollback shell/shell_live_update.cpp "bool LooksLikePe" lg_lu_looks_like_pe)
+host_kernel_function(lg_shell_live_update_rollback shell/shell_live_update.cpp "void SubcmdReload" lg_lu_subcmd_reload)
+
+# LG-shell-commands (E-B4, E-U6): loadtest workers own a reference to their
+# run, so the bounded cleanup wait never frees memory a worker still uses,
+# and a second concurrent cpu/mix run is refused. Includes the real
+# shell_loadtest.cpp; workers run on std::threads; cpu.h is shadowed.
+add_host_test(lg_shell_loadtest_lifetime)
+target_compile_definitions(test_lg_shell_loadtest_lifetime PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(
+    test_lg_shell_loadtest_lifetime
+    BEFORE
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/lg_shell_loadtest_shim"
+)
+target_link_libraries(test_lg_shell_loadtest_lifetime PRIVATE Threads::Threads)
+if(NOT MSVC)
+    target_compile_options(test_lg_shell_loadtest_lifetime PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()

@@ -284,8 +284,8 @@ FAT32 disks at `/disk/<n>` (with `/fat` kept as a legacy alias for
 |---|---|---|
 | `touch <path>` | Create empty `/tmp` file | |
 | `rm <path>` | Remove `/tmp` file | |
-| `cp <src> <dst>` | Copy file into `/tmp` | |
-| `mv <src> <dst>` | Rename `/tmp` file | |
+| `cp <src> <dst>` | Copy file into `/tmp` | A source larger than the 512-byte tmpfs ceiling is refused (`$?`=1), never truncated |
+| `mv <src> <dst>` | Rename `/tmp` file | Same source and destination is refused (`$?`=1) and the file is kept |
 | `echo ... > path` | Write to `/tmp`; `>>` appends | |
 | `truncate <path> <size>` | Resize a `/tmp` file | Zero-fills on grow |
 | `mkdir <path>` | Create directory | `/fat` only (admin) |
@@ -444,7 +444,7 @@ All write-side FAT operations are admin-gated.
 | `bt`, `bluetooth` | Bluetooth / VHCI controller status and scan | |
 | `wget <url>`, `curl <url>` | Fetch HTTP(S) resource via kernel network stack (admin) | |
 | `drshd <sub>` | DRSH remote-access service control | `status` shows state / counters / port / lockout; `start [port]`, `stop`, `passwd <pw>`, and `unlock` (clear a brute-force lockout) are admin-gated. Listener refuses to start without a pre-shared key set |
-| `svc [list\|start\|stop\|restart <name>]` | Service manager front-end | `list` (default) shows each manifest service's state / policy / pid / restart count (any user); `start`/`stop`/`restart <name>` are admin-gated |
+| `svc [list\|start\|stop\|restart <name>]` | Service manager front-end | `list` (default) shows each manifest service's state / policy / pid / restart count (any user); `start`/`stop`/`restart <name>` are admin-gated. `$?`: 1 when denied or the action is refused / names no service, 2 on a usage error |
 | `fwpolicy [args...]` | Firewall policy view / edit | |
 | `fwtrace [show N]` | Firewall trace dispatch points | |
 | `crtrace [show N\|clear\|stats\|mark ...]` | Cleanroom-trace ring: dump / clear / boot+rolling counts / inject a manual marker | |
@@ -488,7 +488,7 @@ All write-side FAT operations are admin-gated.
 | `module dumps <name>` | Replay every retained dump record for the named module (admin) | Last 8 records per domain. Also visible via `cat /proc/dumps`. |
 | `flushtlb`, `flush-tlb` | Reload CR3 (admin) | |
 | `perf <args>` | Perf-counter shell front-end | |
-| `loadtest`, `stress` | Stress CPU and/or kernel heap to test stability under load (admin) | Subcommands: `spin [SECS]`, `cpu [SECS] [N]`, `mem [MIB] [SECS]`, `mix [SECS] [N] [MIB]`, `status`. Defaults SECS=5 (cap 60), N=2 (cap 8), MIB=4 (cap 64). ^C aborts. |
+| `loadtest`, `stress` | Stress CPU and/or kernel heap to test stability under load (admin) | Subcommands: `spin [SECS]`, `cpu [SECS] [N]`, `mem [MIB] [SECS]`, `mix [SECS] [N] [MIB]`, `status`. Defaults SECS=5, N=2, MIB=4; no caps (KMalloc / SchedCreate failure is the ceiling). ^C aborts. One cpu/mix run at a time (shared with the boot stress driver): a second is refused with `$?`=1. Each run's bookkeeping is reference-counted by its workers, so a worker still stopping after the cleanup wait frees it on exit. |
 | `bench` | Microbenchmark kernel hot paths — cycles/op, ns/op, ops/sec (admin) | Subcommands: `kmalloc [ITERS]` (KMalloc(64) round-trip), `mutex [ITERS]` (uncontended `sched::Mutex`), `syscall [ITERS]` (`SyscallDispatch(SYS_GETPID)` — measures dispatcher path minus trap entry/exit), `wakeup [ITERS]` (`KEvent` set/wait, worker pinned to peer CPU on SMP; same-CPU on UP). `bench all [ITERS]` runs every benchmark. ns/op reads 0 if TSC calibration didn't run at boot — header line warns. Complement to `loadtest`: stress vs measure. |
 
 ## Security & accounts

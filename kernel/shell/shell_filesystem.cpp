@@ -606,12 +606,24 @@ void CmdCp(u32 argc, char** argv)
         ConsoleWriteln("CP: DST MUST BE /tmp/<NAME>");
         return;
     }
-    char scratch[duetos::fs::kTmpFsContentMax];
+    // One byte past the tmpfs ceiling: ReadFileToBuf clamps silently,
+    // so a full kTmpFsContentMax + 1 read is the only way to tell a
+    // source that fits from one that would be truncated (B60).
+    char scratch[duetos::fs::kTmpFsContentMax + 1];
     const u32 n = ReadFileToBuf(argv[1], scratch, sizeof(scratch));
     if (n == static_cast<u32>(-1))
     {
         ShellSetExit(1);
         ConsoleWrite("CP: CANNOT READ: ");
+        ConsoleWriteln(argv[1]);
+        return;
+    }
+    if (n > duetos::fs::kTmpFsContentMax)
+    {
+        ShellSetExit(1);
+        ConsoleWrite("CP: SOURCE TOO LARGE FOR /tmp (MAX ");
+        WriteU64Dec(duetos::fs::kTmpFsContentMax);
+        ConsoleWrite(" BYTES): ");
         ConsoleWriteln(argv[1]);
         return;
     }
@@ -640,14 +652,23 @@ void CmdMv(u32 argc, char** argv)
         return;
     }
     // Copy through a scratch buffer (a locked snapshot) so we don't
-    // alias the tmpfs slot's own storage during write (a same-slot
-    // rename collapses to the copy-back-into-self case).
+    // alias the tmpfs slot's own storage during write.
     char scratch[duetos::fs::kTmpFsContentMax];
     u32 n = 0;
     if (!duetos::fs::TmpFsReadCopy(src_leaf, scratch, sizeof(scratch), &n))
     {
         ShellSetExit(1);
         ConsoleWrite("MV: NO SUCH FILE: ");
+        ConsoleWriteln(argv[1]);
+        return;
+    }
+    // Same leaf: the write below would land in the source's own slot and
+    // the unlink would then delete the only copy (B25). Refuse, as GNU
+    // mv does, and leave the file untouched.
+    if (StrEq(src_leaf, dst_leaf))
+    {
+        ShellSetExit(1);
+        ConsoleWrite("MV: SRC AND DST ARE THE SAME FILE: ");
         ConsoleWriteln(argv[1]);
         return;
     }

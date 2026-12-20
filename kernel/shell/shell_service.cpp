@@ -18,6 +18,9 @@
  * Read-only listing is open to any logged-in user; mutating verbs are
  * admin-gated, mirroring `drshd`.
  *
+ * Exit status (`$?`): 0 on success, 1 when a mutating verb is denied
+ * (RequireAdmin) or refused / names no service, 2 on a usage error.
+ *
  * The listing has two tables: the compatibility manager's programs (STATE
  * is process liveness only), then the authenticated boot services with
  * their readiness (DP-23): `ready` means serving, `dormant` means healthy
@@ -136,6 +139,7 @@ void CmdSvc(u32 argc, char** argv)
             return;
         if (argc < 3)
         {
+            ShellSetExit(2);
             ConsoleWriteln("SVC: usage: svc <start|stop|restart> <name>");
             return;
         }
@@ -148,6 +152,7 @@ void CmdSvc(u32 argc, char** argv)
             ok = ServiceRestart(argv[2]);
         if (!ok)
         {
+            ShellSetExit(1);
             ConsoleWriteln("SVC: no such service (or action refused)");
             return;
         }
@@ -158,6 +163,7 @@ void CmdSvc(u32 argc, char** argv)
         return;
     }
 
+    ShellSetExit(2);
     ConsoleWriteln("SVC: usage: svc [list|start <name>|stop <name>|restart <name>]");
 }
 

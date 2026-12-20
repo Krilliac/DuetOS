@@ -146,6 +146,11 @@ enum class FixDetector : u8
                             // "discovered at runtime (unannotated)" note.
 };
 
+/// One past the highest FixDetector value: the bound for any loop or
+/// per-detector table that covers every real detector (ids 1..count-1).
+/// Bump it in the same change that appends a detector above.
+constexpr u8 kFixDetectorCount = static_cast<u8>(FixDetector::InferredGap) + 1;
+
 /// Stable human label. Always returns a non-null pointer into .rodata.
 const char* FixDetectorName(FixDetector d);
 
