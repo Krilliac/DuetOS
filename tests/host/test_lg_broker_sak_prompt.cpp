@@ -388,11 +388,11 @@ void TestSecurePromptIgnoresNonLocalKeys()
         ResetDoubles();
         duetos::security::g_prompt_saw_remote = false;
         Type("ab");
-        g_keys.push_back(Press(kKeySecureAttention)); // read 2: promoted
-        g_keys.push_back(Press(kKeyEsc, source));     // read 3: must not cancel
-        g_keys.push_back(Press(kKeyEnter, source));   // read 4: must not submit
-        g_keys.push_back(Press('x', source));         // read 5: must not type
-        Type("c");                                    // read 6
+        g_keys.push_back(Press(kKeySecureAttention));   // read 2: promoted
+        g_keys.push_back(Press(kKeyEsc, source));       // read 3: must not cancel
+        g_keys.push_back(Press(kKeyEnter, source));     // read 4: must not submit
+        g_keys.push_back(Press('x', source));           // read 5: must not type
+        Type("c");                                      // read 6
         g_keys.push_back(Press(kKeyBackspace, source)); // read 7: must not erase
         Type("d");                                      // read 8
         g_keys.push_back(Press(kKeyEnter));             // read 9
