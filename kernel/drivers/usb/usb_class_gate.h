@@ -88,9 +88,13 @@ inline void Add(u32& v, u32 x)
 {
     (void)std::atomic_ref<u32>(v).fetch_add(x, std::memory_order_seq_cst);
 }
+inline u32 SubFetch(u32& v, u32 x)
+{
+    return std::atomic_ref<u32>(v).fetch_sub(x, std::memory_order_seq_cst) - x;
+}
 inline void Sub(u32& v, u32 x)
 {
-    (void)std::atomic_ref<u32>(v).fetch_sub(x, std::memory_order_seq_cst);
+    (void)SubFetch(v, x);
 }
 #else
 inline u32 Load(const u32& v)
@@ -117,9 +121,13 @@ inline void Add(u32& v, u32 x)
 {
     (void)__atomic_add_fetch(&v, x, __ATOMIC_SEQ_CST);
 }
+inline u32 SubFetch(u32& v, u32 x)
+{
+    return __atomic_sub_fetch(&v, x, __ATOMIC_SEQ_CST);
+}
 inline void Sub(u32& v, u32 x)
 {
-    (void)__atomic_sub_fetch(&v, x, __ATOMIC_SEQ_CST);
+    (void)SubFetch(v, x);
 }
 #endif
 
@@ -146,14 +154,41 @@ inline u64 UsbClassGateToken(const UsbClassGate& g)
 
 /// Admit one transfer on the bound device. False (and nothing to
 /// Leave) when the gate is closed or the slot now names a different
-/// device incarnation.
-inline bool UsbClassGateEnter(UsbClassGate& g)
+/// device incarnation. When `out_last_closed` is non-null and admission
+/// is rejected, it is set to true if this caller's rollback decrement
+/// transitioned `inflight` from 1 -> 0 while the gate was closed (so the
+/// rejected caller does not swallow the final closed-gate wakeup).
+inline bool UsbClassGateEnter(UsbClassGate& g, bool* out_last_closed = nullptr)
 {
+    if (out_last_closed != nullptr)
+        *out_last_closed = false;
     gate_detail::Add(g.inflight, 1u);
     if (gate_detail::Load(g.open) == 0u ||
         xhci::XhciDeviceToken(static_cast<u8>(gate_detail::Load(g.slot_id))) != gate_detail::Load(g.device_token))
     {
-        gate_detail::Sub(g.inflight, 1u);
+        const u32 remaining = gate_detail::SubFetch(g.inflight, 1u);
+        if (out_last_closed != nullptr)
+            *out_last_closed = (remaining == 0u && gate_detail::Load(g.open) == 0u);
+        return false;
+    }
+    return true;
+}
+
+/// Multi-controller-safe variant of UsbClassGateEnter: validates liveness by
+/// globally unique device token instead of controller-local slot ID. Sets
+/// `*out_last_closed = true` on rejection when the rollback decrement drops
+/// `inflight` to 0 on an already-closed gate.
+inline bool UsbClassGateEnterByToken(UsbClassGate& g, bool* out_last_closed = nullptr)
+{
+    if (out_last_closed != nullptr)
+        *out_last_closed = false;
+    gate_detail::Add(g.inflight, 1u);
+    const u64 tok = gate_detail::Load(g.device_token);
+    if (gate_detail::Load(g.open) == 0u || tok == 0u || !xhci::XhciDeviceIsAlive(tok))
+    {
+        const u32 remaining = gate_detail::SubFetch(g.inflight, 1u);
+        if (out_last_closed != nullptr)
+            *out_last_closed = (remaining == 0u && gate_detail::Load(g.open) == 0u);
         return false;
     }
     return true;
@@ -162,6 +197,16 @@ inline bool UsbClassGateEnter(UsbClassGate& g)
 inline void UsbClassGateLeave(UsbClassGate& g)
 {
     gate_detail::Sub(g.inflight, 1u);
+}
+
+/// Release one gate admission and report whether this caller was the last
+/// active holder (`inflight` dropped to 0) on an already-closed gate. Callers
+/// use this (outside any inner TX mutex) to trigger deferred retirement cleanup
+/// immediately when a timed-out worker finally exits.
+inline bool UsbClassGateLeaveAndCheckLastClosed(UsbClassGate& g)
+{
+    const u32 remaining = gate_detail::SubFetch(g.inflight, 1u);
+    return remaining == 0u && gate_detail::Load(g.open) == 0u;
 }
 
 /// Ticks (100 Hz) a drain or idle wait allows. Far above every xHCI

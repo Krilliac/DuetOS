@@ -142,10 +142,28 @@ void BuildFsInfo(u8 sec[kSectorSize], u32 free_count)
     sec[511] = 0xAA;
 }
 
-} // namespace
-
-bool Fat32Format(u32 block_handle, u64 partition_sector_count)
+i32 FormatWriteSector(u32 block_handle, bool check_gen, u32 expected_generation, u64 lba, const void* buf)
 {
+#ifdef DUETOS_HOST_TEST
+    if (check_gen && (!drivers::storage::BlockDeviceIsAlive(block_handle) ||
+                      drivers::storage::BlockDeviceGeneration(block_handle) != expected_generation))
+        return -1;
+    return drivers::storage::BlockDeviceWrite(block_handle, lba, 1, buf);
+#else
+    if (check_gen)
+        return drivers::storage::BlockDeviceWriteForGeneration(block_handle, expected_generation, lba, 1, buf);
+    return drivers::storage::BlockDeviceWrite(block_handle, lba, 1, buf);
+#endif
+}
+
+bool Fat32FormatImpl(u32 block_handle, bool check_gen, u32 expected_generation, u64 partition_sector_count)
+{
+    if (check_gen && (expected_generation == 0u || !drivers::storage::BlockDeviceIsAlive(block_handle) ||
+                      drivers::storage::BlockDeviceGeneration(block_handle) != expected_generation))
+    {
+        core::Log(core::LogLevel::Warn, "fs/fat32", "Fat32Format: block handle generation changed");
+        return false;
+    }
     if (!drivers::storage::BlockDeviceIsWritable(block_handle))
     {
         core::Log(core::LogLevel::Warn, "fs/fat32", "Fat32Format: handle not writable");
@@ -186,12 +204,12 @@ bool Fat32Format(u32 block_handle, u64 partition_sector_count)
 
         // ---- Boot sector (LBA 0).
         BuildBootSector(sec, spc, fat_size, partition_sector_count);
-        if (drivers::storage::BlockDeviceWrite(block_handle, 0, 1, sec) < 0)
+        if (FormatWriteSector(block_handle, check_gen, expected_generation, 0, sec) < 0)
         {
             err_msg = "Fat32Format: boot sector write failed";
         }
         // ---- Backup boot sector (LBA 6) — same bytes.
-        else if (drivers::storage::BlockDeviceWrite(block_handle, kBackupBootLba, 1, sec) < 0)
+        else if (FormatWriteSector(block_handle, check_gen, expected_generation, kBackupBootLba, sec) < 0)
         {
             err_msg = "Fat32Format: backup boot write failed";
         }
@@ -199,7 +217,7 @@ bool Fat32Format(u32 block_handle, u64 partition_sector_count)
         {
             // ---- FSInfo (LBA 1).
             BuildFsInfo(sec, cluster_count - 1); // root cluster consumes one
-            if (drivers::storage::BlockDeviceWrite(block_handle, kFsInfoLba, 1, sec) < 0)
+            if (FormatWriteSector(block_handle, check_gen, expected_generation, kFsInfoLba, sec) < 0)
                 err_msg = "Fat32Format: FSInfo write failed";
         }
 
@@ -214,7 +232,7 @@ bool Fat32Format(u32 block_handle, u64 partition_sector_count)
                 const u32 fat_start = kReservedSectors + fat_idx * fat_size;
                 for (u32 s = 0; s < fat_size; ++s)
                 {
-                    if (drivers::storage::BlockDeviceWrite(block_handle, fat_start + s, 1, sec) < 0)
+                    if (FormatWriteSector(block_handle, check_gen, expected_generation, fat_start + s, sec) < 0)
                     {
                         err_msg = "Fat32Format: FAT zero-fill failed";
                         break;
@@ -230,7 +248,7 @@ bool Fat32Format(u32 block_handle, u64 partition_sector_count)
             for (u32 fat_idx = 0; fat_idx < kNumFats; ++fat_idx)
             {
                 const u32 fat_start = kReservedSectors + fat_idx * fat_size;
-                if (drivers::storage::BlockDeviceWrite(block_handle, fat_start, 1, sec) < 0)
+                if (FormatWriteSector(block_handle, check_gen, expected_generation, fat_start, sec) < 0)
                 {
                     err_msg = "Fat32Format: FAT entry write failed";
                     break;
@@ -246,7 +264,7 @@ bool Fat32Format(u32 block_handle, u64 partition_sector_count)
             const u32 data_start_lba = kReservedSectors + fats_total_sectors;
             for (u32 s = 0; s < spc; ++s)
             {
-                if (drivers::storage::BlockDeviceWrite(block_handle, data_start_lba + s, 1, sec) < 0)
+                if (FormatWriteSector(block_handle, check_gen, expected_generation, data_start_lba + s, sec) < 0)
                 {
                     err_msg = "Fat32Format: root-cluster zero failed";
                     break;
@@ -263,6 +281,18 @@ bool Fat32Format(u32 block_handle, u64 partition_sector_count)
 
     core::Log(core::LogLevel::Info, "fs/fat32", "Fat32Format: FAT32 layout written");
     return true;
+}
+
+} // namespace
+
+bool Fat32Format(u32 block_handle, u64 partition_sector_count)
+{
+    return Fat32FormatImpl(block_handle, /*check_gen=*/false, 0u, partition_sector_count);
+}
+
+bool Fat32FormatForGeneration(u32 block_handle, u32 expected_generation, u64 partition_sector_count)
+{
+    return Fat32FormatImpl(block_handle, /*check_gen=*/true, expected_generation, partition_sector_count);
 }
 
 } // namespace duetos::fs::fat32

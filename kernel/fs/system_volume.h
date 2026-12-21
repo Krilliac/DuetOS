@@ -24,13 +24,18 @@
  * up; from the end of device bring-up the "sysvol-settle" task runs a late
  * storage pass every 0.5 s until 30 s after the last block registration
  * (5 min at most; SystemVolumeSettleStart).
- * GAP: no hot-plug notification exists (no block-registration callback;
- * AHCI / NVMe / SD reattach and future USB storage never call Fat32Probe),
- * so a device registered after the settle window is only considered when
- * something (shell `mount`, the installer) probes it. The installer holds the
- * storage-pass mutex from before its GPT write until it returns, and works
- * on the partition views its GptProbe registered (fs/installer.cpp), so no
- * pass probes or selects over a half-built install.
+ * After the window: new-volume transitions are FROZEN
+ * (SystemVolumeFreezeSelection) -- no select, no contradiction-revoke, no
+ * ESP fill; a selected volume that vanishes still revokes. The same task
+ * becomes the hotplug watcher: every kSystemVolumeHotplugPollTicks it checks
+ * for a non-RAM registry change and runs a late storage pass (GPT probe of
+ * new whole disks, FAT32 probe of new devices) under the storage-pass mutex,
+ * so a hot-plugged disk (NVMe / AHCI re-attach, USB mass storage) gets
+ * partition views and FAT32 volumes. Those volumes are not mounted under
+ * /disk/N (GAP in system_volume.cpp). The installer holds the same
+ * storage-pass mutex from before its GPT write until it returns and works on
+ * the partition views its GptProbeForGeneration registered (fs/installer.cpp),
+ * so no pass probes or selects over a half-built install.
  * Any other marker-carrying volume is never the system volume or ESP: it
  * stays mountable and writable for ordinary files, its reserved paths stay
  * gated (fs/system_reserved.h), and nothing is ever read from them.
@@ -169,6 +174,15 @@ SystemFileLookup SystemVolumeLookupRootFile(const fat32::Volume* v, const char* 
 /// False when an identity cannot be determined or a write fails.
 bool SystemVolumeRecordInstall(const fat32::Volume* esp, const fat32::Volume* system_fat32);
 
+/// Generation- and incarnation-pinned sibling of `SystemVolumeRecordInstall`:
+/// pins each volume under its recursive volume guard and verifies `(handle,
+/// block_generation, mount_incarnation)` before reading identity and writing
+/// SYSVOL.DAT so a concurrent remount cannot redirect install records to
+/// replacement media.
+bool SystemVolumeRecordInstallPinned(const fat32::Volume* esp, u32 esp_handle, u32 esp_gen, u64 esp_incarnation,
+                                     const fat32::Volume* system_fat32, u32 sys_handle, u32 sys_gen,
+                                     u64 sys_incarnation);
+
 /// Outcome of one selection pass (also logged).
 enum class SystemVolumeSelectResult : u8
 {
@@ -247,6 +261,20 @@ constexpr bool SystemVolumeSettleOpen(u64 start, u64 last_change, u64 now)
 /// Kernel: one late storage pass now, then spawn the settle task. Called
 /// once at the end of device bring-up. Task context.
 void SystemVolumeSettleStart();
+
+/// Post-settle hotplug watcher poll period (1 s at 100 Hz).
+inline constexpr u64 kSystemVolumeHotplugPollTicks = 100;
+
+/// Freeze system-volume selection (one-way; task context — acquires the
+/// sleeping selection mutex `g_selection_mutex`). Afterwards a new volume can
+/// never select, contradict or fill the ESP: SystemVolumeSelect only revokes a
+/// selection whose volume vanished, and otherwise returns the latched decision
+/// unchanged. Called by the sysvol-settle task when the settle window closes;
+/// host tests call it directly.
+void SystemVolumeFreezeSelection();
+
+/// True once SystemVolumeFreezeSelection has run. Lock-free.
+bool SystemVolumeSelectionFrozen();
 
 /// Callback run after a selection is revoked (the selected system volume or
 /// ESP vanished or was contradicted), so a consumer that already read the

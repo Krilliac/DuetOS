@@ -18513,3 +18513,56 @@ Rejected:
 - New selectors on `SYS_COMPAT_QUERY` (206): that syscall is read-only and keyed to the app-compat sidecar, and set-once semantics would add write behaviour to a query.
 - A PEB or shared-page field written by userland: set-once across threads and across two DLLs needs an atomic compare-and-swap that the kernel owns. A userland flag lets a racing second Set* win.
 - Keeping the DLL globals and syncing them: two copies of one fact always drift (CLAUDE.md rule 6).
+
+### Block layer: partition-view cookies are encoded values (2026-12-19, L15)
+
+`PartitionBlockDeviceCreate` used to `KMalloc` a `PartitionBlock` cookie: a full registry leaked it, and `BlockDeviceUnregister` never freed it. Freeing it at unregister would be a use-after-free, because unregister does not drain in-flight ops (a reader snapshots the descriptor, drops the registry lock, then calls the op). The cookie is now `(parent handle, parent generation & 0xFFFF, first_lba)` packed into the pointer value, the same rule as the RAID cookie: never dereferenced, nothing to free on any path. A partition op re-checks the parent's generation atomically under `g_slots_lock` inside the block layer's checked dispatch (`ReadChecked`/`WriteChecked`/`FlushChecked`/`DiscardChecked`), so a view outliving a parent re-attach returns -1 instead of addressing the new disk. `first_lba` is limited to 2^41 sectors (1 PiB at 512 B); larger geometry is refused, fail-closed, including up front in `installer::PlanLayout`. A 16-bit generation wrap (32,768 detach/reattach cycles — 65,536 generation increments — of one slot while a stale op is in flight) is accepted.
+
+Rejected:
+- A `release_cookie` hook on `BlockDesc` run at dead-slot reuse once a per-slot in-flight count drains: two more registry-lock round trips on every block I/O (NVMe hot path), and every backend would need to own its cookie lifetime, for a cookie that fits in 64 bits.
+- Freeing the cookie in `BlockDeviceUnregister`: use-after-free for an op already past the snapshot.
+
+### Post-settle storage: poll the registry, freeze new-volume transitions, keep vanish-revoke (2026-12-19, L15)
+
+The `sysvol-settle` task used to exit when the settle window closed, so nothing GPT- or FAT32-probed a disk registered later (a re-attached NVMe / AHCI disk, a USB stick). It now freezes selection and keeps polling the non-RAM block registry fingerprint (the same handles-plus-generations scan the settle loop already used) every second, running the late storage pass when it moves. After the freeze `SystemVolumeSelect` never selects, contradiction-revokes or fills the ESP, and returns the latched decision unchanged; a selected volume that vanishes still revokes (fail-closed, and nothing a plugged-in device can trigger).
+
+Rejected:
+- A block-registration callback: probing needs task context, the sleeping storage-pass mutex and device I/O, and must not run inside driver bring-up or hotplug workers. A one-per-second poll is one registry scan.
+- Keeping contradiction-revocation live forever: a stick carrying a self-consistent record plugged in at any time would revoke the selection (denial of persistence on demand). The trust-on-first-use bound stays the settle window.
+- A new `Frozen` result value: the selection hook stores the returned verdict, so a distinct value would overwrite the Ambiguous / NoMatch tamper latch that `SystemVolumeUnavailable` reads.
+
+### xHCI endpoint reclaim is completion-code driven (2026-12-19, L15)
+
+`XhciEndpointRecover` issues Stop Endpoint first and Reset Endpoint only when Stop returns Context State Error, then Set TR Dequeue to the driver's enqueue position; it never reads the endpoint state from the output device context. Reset Endpoint is legal only on a Halted endpoint and Set TR Dequeue only on a Stopped one (xHCI 1.2 4.6.8-4.6.10), and the completion codes tell the states apart without a context read that could race the controller. The sequencer is a pure function over an issue callback (`xhci_ep_recover.cpp`), so every order is host-tested.
+
+Rejected:
+- Stop -> Set TR Dequeue -> Reset (the backlog's order): Reset Endpoint on a Stopped endpoint is a Context State Error and Set TR Dequeue on a Halted one is too, so a stalled endpoint would never recover.
+- Reading the EP state from the output context first: the controller updates it asynchronously, and its write is only guaranteed visible after a command completes.
+- A second sequencer per class driver: btusb, CDC-ECM, RNDIS, MSC and the hub pipe all use this one.
+
+### Timed-out USB TX frames are dropped, not retried (2026-12-19, L15)
+
+btusb, CDC-ECM and RNDIS reclaim a bulk-OUT endpoint whose transfer timed out or failed (`XhciEndpointRecover`) and drop that frame; they do not resubmit it. TCP, ATT/L2CAP retransmit on their own, and a device that NAKed a frame for the whole timeout is likely to NAK the retry too, re-wedging the endpoint for another timeout while newer frames queue behind it. The TX buffer stays the controller's only when the reclaim itself fails and the TRB is still queued; each later send retries the reclaim first.
+
+Rejected: keeping TX paused until the stuck TRB completes (the old behaviour) -- a TRB that never completes, or whose completion was evicted from the shared side cache, kept TX down until the device was re-probed.
+
+### A failed xHCI Disable Slot triggers a bounded whole-driver restart (2026-12-19, L15)
+
+When Disable Slot fails or times out the controller may still own the slot's contexts, so they stay put and the slot stays enabled. `XhciDisableSlot` now posts a restart request instead of leaving the slot enabled until reboot; the dedicated `xhci-reset` task runs `XhciRestart` (halting the controller retires every slot at once) at most 3 times per boot and 5 s apart. A request inside the spacing window stays pending; only an exhausted budget drops it (GAP). A controller that vanished posts no request: surprise-removal handling retires it.
+
+Rejected:
+- Restarting inline from `XhciDisableSlot`: it runs on detach / teardown paths with class-driver lifecycle mutexes and unknown other locks held, and `XhciShutdown` re-enters those detach callbacks.
+- Never auto-restarting (log only): the slot and its DMA pages stay pinned for the whole boot, and every later Enable Slot has one fewer slot.
+- Per-slot recovery (Reset Device, then Disable Slot again): more command paths for a state that already means the controller misbehaves; kept as the residual GAP's revisit.
+
+
+### USB mass storage is Bulk-Only first, staged through one frame (2026-12-20, L15)
+
+The USB mass-storage driver (`msc_bot.cpp` engine, `msc_usb.cpp` glue) calls `MscSelectTransportProtocol(..., allow_uas=false)`: the xHCI driver has no bulk stream contexts, and every UAS device must also expose a BOT interface at alt 0. All I/O goes through one 4 KiB DMA frame per device, one page-sized TRB at a time, and the block cookie encodes (binding index, epoch), bumped after the binding's gate drained, so an op that races an unplug fails instead of reaching a rebound device (same rule as the RAID and partition-view cookies). Every xHCI error completion counts as a halt (xHCI 4.10.2). A failed Reset Recovery marks the session lost; the binding is retired and not rebound until the device re-enumerates.
+
+Rejected:
+- Driving UAS now with the existing `MscUas*` builders: needs xHCI stream contexts (a multi-day xHCI slice) for no device that lacks BOT.
+- DMA straight from the caller's buffer: block-layer buffers are not guaranteed physically contiguous or below any DMA limit, and a multi-page TD needs TRB chaining that `XhciBulkSubmit` does not do.
+- Rebinding a lost session with a fresh `SET_CONFIGURATION` / `XhciConfigureBulkEndpoint` (the plan's correction): `XhciConfigureBulkEndpoint` is idempotent per endpoint and does not drop+add an already-running one, so the host toggles would not reset while `SET_CONFIGURATION` resets the device's. Retiring until re-plug fails closed.
+- Sending `CLEAR_FEATURE(ENDPOINT_HALT)` during Reset Recovery on a host endpoint that was not Halted: it resets only the device's data toggle, so the next packet is dropped as a duplicate and the session wedges. Only a Halted endpoint (Reset Endpoint resets the host toggle) gets the device-side clear; the residual case is a GAP until a Configure Endpoint drop+add helper exists.
+- Taking USB I/O off the panic path with a panic-in-progress predicate: none exists, and none is needed, because the crash-dump writers are NVMe / AHCI-only and look up only their own block handles.

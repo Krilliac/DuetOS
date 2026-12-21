@@ -55,9 +55,19 @@
   leaked): the controller may have accepted the command and own it.
 - **Disable Slot** (`XhciDisableSlot`) zeroes `DCBAA[slot]` only on a
   Success completion; on timeout / failure the slot stays enabled with
-  its contexts in place and detach logs a WARN instead of "cleanly".
-  GAP: no controller reset reclaims such a slot before the next
-  `XhciInit`.
+  its contexts in place, detach logs a WARN instead of "cleanly", and
+  (unless the controller itself vanished) `XhciRequestControllerReset`
+  posts a restart request. The `xhci-reset` task (spawned once by
+  `XhciInit`) polls every 0.5 s and runs `XhciRestart`, which halts every
+  controller and so retires the stuck slot: at most
+  `kXhciMaxAutoResets` (3) per boot and 5 s apart (`XhciAutoResetDecide`
+  in `xhci_frames.h`; a request inside the spacing stays pending). GAP:
+  past the budget the slot stays enabled until a manual fault-domain
+  restart or reboot. `XhciInit`, `XhciShutdown`, `XhciRestart` (one
+  continuous lock hold across shutdown + init), `XhciPortDetach`,
+  `XhciPortReattach`, and `XhciHotplugPoll` are all serialised by
+  `g_xhci_life_mutex`, since the fault domain, reset task, and hotplug
+  poller can otherwise race controller/port lifecycles.
 - **Device teardown frees its DMA pages** (`XhciPortDetach` →
   `TeardownDeviceState`, `xhci_enum.cpp`). A device record owns up to
   25 pages: device + input context, EP0 ring, descriptor scratch, one
@@ -82,13 +92,48 @@
   so a report read or TRB re-queue never lands in a freed frame.
   `XhciShutdown` / `XhciRestart` retire every live device the same way
   (class detach callbacks, then `TeardownDeviceState`): pages are freed
-  for a controller that latched HCH and quarantined otherwise. GAP: the
-  controller-wide frames (DCBAA, command / event ring, ERST, scratchpad
-  array) still leak across a restart. `test_xhci_lifecycle_w3sc2` (real
+  for a controller that latched HCH and quarantined otherwise. The
+  controller-wide frames InitOne records on `ControllerInfo` (DCBAA,
+  command / event ring, ERST, scratchpad array and buffers) follow the
+  same rule after the device loop (`ReleaseControllerFrames`, visitor
+  `XhciControllerFramesForEach` in `xhci_frames.h`); before that,
+  shutdown waits (at most 2 s) for each `xhci-hid-poll` task to leave its
+  loop (`PollTaskArg::running`), and a task that does not leave keeps its
+  controller's frames, per-device pages, and `g_poll_rt[c]` slot
+  quarantined (skipped on re-init so the stuck poller cannot UAF).
+  `xhci-restart-selftest` on the cmdline restarts once after bring-up and
+  checks every recorded frame came back and the frame-allocator delta
+  matches (`[xhci-restart-selftest] PASS freed=N`;
+  `tools/test/xhci-restart-smoke.sh`).
+  GAP: the MSI-X vector `XhciBindMsix` binds is allocated again on every
+  re-init (bounded by the restart budget). Host test
+  `test_xhci_controller_frames`. `test_xhci_lifecycle_w3sc2` (real
   `xhci_enum.cpp`) runs 100 attach/detach cycles with a counting
   allocator and pins every path, including a HID completion held in
   flight across `XhciPortDetach` and the hub Configure Endpoint
   failure paths.
+- **Endpoint reclaim (`XhciEndpointRecover`, `xhci_ep_recover.{h,cpp}`).**
+  Turns a bulk or interrupt-IN endpoint whose transfer never completed
+  (device NAKs forever, or its completion was evicted from the side
+  cache) or failed (stall / babble, endpoint Halted) back into a Stopped
+  endpoint whose TR Dequeue Pointer is the driver's enqueue position.
+  The order is driven by command completion codes and never reads the
+  output context: Stop Endpoint first; Reset Endpoint only when Stop
+  returns Context State Error (Halted or already Stopped); Set TR
+  Dequeue last. Afterwards the Stopped event Stop posts for the abandoned
+  TD (and any Stopped-Length-Invalid at the new dequeue) is dropped from
+  the side cache, and when the endpoint had Halted a
+  `CLEAR_FEATURE(ENDPOINT_HALT)` resets the device-side halt and toggle.
+  `true` means the controller no longer owns the abandoned buffer (note:
+  if `was_halted` is true and `device_halt_cleared` is false, the device
+  side still needs `CLEAR_FEATURE(ENDPOINT_HALT)`). GAP: when a reclaim
+  command itself fails or times out the endpoint is left unrecovered (if
+  Stop Endpoint succeeded before Set TR Dequeue failed, `failed_stage == 3`,
+  the host endpoint may now be Stopped); callers keep recovery pending and
+  retry before submitting another TRB; there is no controller-reset
+  escalation. Boot self-test `[xhci-eprecover-selftest]`; host test
+  `test_xhci_ep_recover` (real ring / event / xfer / control TUs over a
+  fake command and event ring).
 - **Configure-endpoint callers are serialised against teardown.**
   `XhciConfigureBulkEndpoint` / `InterruptIn` / `InterruptOut` write
   the input context and store a ring into the record with no EP0 claim
@@ -188,12 +233,16 @@ Both USB NIC drivers (CDC-ECM, RNDIS):
 - bind the highest free net-stack slot (`usb_net.h`; PCI NICs fill
   slots from 0) and check the result, so two USB NICs never share a
   slot;
-- serialise TX with a sleeping mutex and never rewrite the TX buffer
-  while a timed-out bulk-OUT TRB may still read it (the frame is
-  dropped until that TRB's completion is reaped, with one WARN when
-  the transfer first times out). GAP: no Stop Endpoint / Set TR Dequeue
-  reclaim — a bulk-OUT TRB that never completes (or whose completion
-  was evicted from the side cache) keeps TX down until re-probe;
+- serialise TX with a sleeping mutex; a bulk-OUT that times out or
+  fails (stall) is reclaimed with `XhciEndpointRecover` and its frame
+  dropped, so the next frame goes out at once. When the reclaim fails
+  (or `CLEAR_FEATURE(ENDPOINT_HALT)` fails on a halted endpoint), TX stays
+  paused and later frames are dropped without submitting until recovery
+  (or a clean Success/Short-Packet reap of a still-running timed-out TRB)
+  succeeds; a delayed error completion for a timed-out TRB still requires
+  recovery. An error completion on the bulk-IN RX pump is reclaimed before
+  the next submit, and a failed RX recovery holds off resubmission until
+  recovery succeeds;
 - free a half-allocated DMA buffer pair on bring-up failure;
 - bind to the xHCI device token they brought up through a
   `UsbClassGate` (`usb_class_gate.h`): every TX and RX step runs
@@ -218,13 +267,12 @@ GAP: probe is manual (`RndisProbe()`) — no hot-plug auto-probe yet.
 
 ## Known Limits / GAPs
 
-- **MSC (mass-storage class) not wired.** The class
-  driver exists (`kernel/drivers/usb/msc_scsi.cpp`, registered in the
-  class table via `MscProbe`) with live CBW/CSW + SCSI CDB builders
-  and response parsers, and xHCI now exposes bulk transfers, but no
-  Bulk-Only Transport driver drives them or registers a block device,
-  so `MscProbe` refuses the attach (STUB). USB sticks are therefore
-  not bootable as system disks today.
+- **USB mass storage is Bulk-Only only.** Sticks and USB disks bind
+  through the `usb-msc` worker and register as `usbmscN` block devices
+  ([USB Mass Storage](USB-Mass-Storage.md)); the worker finds them with
+  `XhciSlotHasMassStorage` (the enumerator's `msc_ready` flag). UAS
+  devices run over their alt-0 BOT interface (no xHCI stream contexts),
+  and only LUN 0 of a direct-access device is bound.
 - **No isochronous transfers.** USB Audio (UAC1/2), UVC and the
   Bluetooth SCO path stop at planners: `UsbAudioHasActiveOutput()`
   reports a registered device (STUB), but nothing drains its PCM ring.

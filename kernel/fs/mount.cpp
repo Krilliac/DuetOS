@@ -13,6 +13,7 @@
 #include "mm/kheap.h"
 #include "net/nfs.h"
 #include "net/smb2.h"
+#include "sync/spinlock.h"
 #include "util/string.h"
 
 namespace duetos::fs
@@ -21,6 +22,7 @@ namespace duetos::fs
 namespace
 {
 
+constinit sync::SpinLock g_mount_table_lock = {};
 constinit MountEntry g_mounts[kMaxMounts] = {};
 constinit u32 g_mount_count = 0;
 constinit u32 g_mount_seq = 1;
@@ -91,7 +93,11 @@ const char* FsTypeName(FsType t)
     return "unknown";
 }
 
-MountId VfsMount(const char* mount_point, FsType fs_type, u32 block_handle)
+namespace
+{
+
+MountId MountPinnedImpl(const char* mount_point, FsType fs_type, u32 block_handle, u32 expected_block_gen,
+                        u64 expected_mount_incarnation, bool force_read_only)
 {
     if (!ValidMountPoint(mount_point))
     {
@@ -115,72 +121,146 @@ MountId VfsMount(const char* mount_point, FsType fs_type, u32 block_handle)
     {
         return kInvalidMountId;
     }
-    // Reject duplicate mount points. Caller must VfsUmount first if
-    // they want to swap the backing for an existing path.
-    for (u32 i = 0; i < kMaxMounts; ++i)
+
+    // Perform all potentially blocking backend identity & read-only queries
+    // BEFORE acquiring g_mount_table_lock, then publish the completed entry
+    // atomically under the lock with in_use stored last.
+    bool resolved_read_only = force_read_only;
+    u32 pinned_block_gen = expected_block_gen;
+    u64 pinned_incarnation = expected_mount_incarnation;
+    if (fs_type == FsType::Fat32)
     {
-        if (g_mounts[i].in_use && StrEqual(g_mounts[i].mount_point, mount_point))
+        const fat32::Volume* vol = fat32::Fat32Volume(block_handle);
+        if (expected_mount_incarnation != 0u || expected_block_gen != 0u)
         {
-            return kInvalidMountId;
+            if (vol == nullptr)
+                return kInvalidMountId;
+            if (expected_mount_incarnation != 0u)
+            {
+                if (!fat32::Fat32VolumeMatchesIdentity(vol, drivers::storage::kBlockHandleInvalid, expected_block_gen,
+                                                       expected_mount_incarnation))
+                    return kInvalidMountId;
+            }
+            else
+            {
+                const u64 inc = fat32::Fat32VolumeMountIncarnation(vol);
+                if (inc == 0u || !fat32::Fat32VolumeMatchesIdentity(vol, drivers::storage::kBlockHandleInvalid,
+                                                                    expected_block_gen, inc))
+                    return kInvalidMountId;
+                pinned_incarnation = inc;
+            }
+            resolved_read_only = resolved_read_only || fat32::Fat32VolumeIsReadOnly(vol);
+        }
+        else if (vol != nullptr)
+        {
+            pinned_incarnation = fat32::Fat32VolumeMountIncarnation(vol);
+            resolved_read_only = resolved_read_only || fat32::Fat32VolumeIsReadOnly(vol);
         }
     }
-    // Find a free slot.
-    for (u32 i = 0; i < kMaxMounts; ++i)
+    else if (fs_type == FsType::DuetFs && block_handle != duetfs::kBootHandleSentinel)
     {
-        if (!g_mounts[i].in_use)
+        const u32 live_gen = drivers::storage::BlockDeviceGeneration(block_handle);
+        if (expected_block_gen != 0u)
         {
-            StrCopyCapped(g_mounts[i].mount_point, sizeof(g_mounts[i].mount_point), mount_point);
-            g_mounts[i].fs_type = fs_type;
-            g_mounts[i].block_handle = block_handle;
-            g_mounts[i].mount_seq = g_mount_seq++;
-            g_mounts[i].in_use = true;
-            g_mounts[i].read_only = false;
-            if (fs_type == FsType::Fat32)
-            {
-                const fat32::Volume* vol = fat32::Fat32Volume(block_handle);
-                if (vol != nullptr && vol->read_only)
-                {
-                    g_mounts[i].read_only = true;
-                }
-            }
-            else if (fs_type == FsType::Ext4)
-            {
-                const ext4::Volume* vol = ext4::Ext4VolumeByHandle(block_handle);
-                if (vol == nullptr || !ext4::Ext4IsWritable(*vol))
-                {
-                    g_mounts[i].read_only = true;
-                }
-            }
-            else if (fs_type == FsType::Exfat)
-            {
-                const exfat::Volume* vol = exfat::ExfatVolumeByIndex(block_handle - 1u);
-                if (vol == nullptr || vol->read_only)
-                {
-                    g_mounts[i].read_only = true;
-                }
-            }
-            else if (fs_type == FsType::Smb2)
-            {
-                bool smb2_ro = false;
-                if (net::smb2::Smb2MountReadOnly(block_handle, &smb2_ro) && smb2_ro)
-                {
-                    g_mounts[i].read_only = true;
-                }
-            }
-            else if (fs_type == FsType::Nfs3)
-            {
-                const net::nfs::NfsMountInfo* m = net::nfs::NfsGetMount(block_handle);
-                if (m != nullptr && m->read_only)
-                {
-                    g_mounts[i].read_only = true;
-                }
-            }
-            ++g_mount_count;
-            KLOG_INFO_S("fs/mount", "registered", "mount_point", mount_point);
-            return i;
+            if (!drivers::storage::BlockDeviceIsAlive(block_handle) || live_gen != expected_block_gen)
+                return kInvalidMountId;
+        }
+        else if (drivers::storage::BlockDeviceIsAlive(block_handle) && live_gen != 0u)
+        {
+            pinned_block_gen = live_gen;
         }
     }
-    return kInvalidMountId;
+    else if (fs_type == FsType::Ext4)
+    {
+        const ext4::Volume* vol = ext4::Ext4VolumeByHandle(block_handle);
+        if (vol == nullptr || !ext4::Ext4IsWritable(*vol))
+        {
+            resolved_read_only = true;
+        }
+    }
+    else if (fs_type == FsType::Exfat)
+    {
+        const exfat::Volume* vol = exfat::ExfatVolumeByIndex(block_handle - 1u);
+        if (vol == nullptr || vol->read_only)
+        {
+            resolved_read_only = true;
+        }
+    }
+    else if (fs_type == FsType::Smb2)
+    {
+        bool smb2_ro = false;
+        if (net::smb2::Smb2MountReadOnly(block_handle, &smb2_ro) && smb2_ro)
+        {
+            resolved_read_only = true;
+        }
+    }
+    else if (fs_type == FsType::Nfs3)
+    {
+        const net::nfs::NfsMountInfo* m = net::nfs::NfsGetMount(block_handle);
+        if (m != nullptr && m->read_only)
+        {
+            resolved_read_only = true;
+        }
+    }
+
+    MountId assigned = kInvalidMountId;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_table_lock);
+        // Reject duplicate mount points under the registry lock.
+        bool duplicate = false;
+        for (u32 i = 0; i < kMaxMounts; ++i)
+        {
+            if (__atomic_load_n(&g_mounts[i].in_use, __ATOMIC_ACQUIRE) &&
+                StrEqual(g_mounts[i].mount_point, mount_point))
+            {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate)
+        {
+            for (u32 i = 0; i < kMaxMounts; ++i)
+            {
+                if (!__atomic_load_n(&g_mounts[i].in_use, __ATOMIC_ACQUIRE))
+                {
+                    StrCopyCapped(g_mounts[i].mount_point, sizeof(g_mounts[i].mount_point), mount_point);
+                    g_mounts[i].fs_type = fs_type;
+                    g_mounts[i].block_handle = block_handle;
+                    g_mounts[i].mount_seq = g_mount_seq++;
+                    if (g_mount_seq == 0u)
+                        g_mount_seq = 1u;
+                    g_mounts[i].read_only = resolved_read_only;
+                    g_mounts[i].expected_block_generation = pinned_block_gen;
+                    g_mounts[i].expected_mount_incarnation = pinned_incarnation;
+                    __atomic_store_n(&g_mounts[i].in_use, true, __ATOMIC_RELEASE);
+                    ++g_mount_count;
+                    assigned = i;
+                    break;
+                }
+            }
+        }
+        sync::SpinLockRelease(g_mount_table_lock, flags);
+    }
+    if (assigned != kInvalidMountId)
+    {
+        KLOG_INFO_S("fs/mount", "registered", "mount_point", mount_point);
+    }
+    return assigned;
+}
+
+} // namespace
+
+MountId VfsMountPinned(const char* mount_point, FsType fs_type, u32 block_handle, u32 expected_block_gen,
+                       u64 expected_mount_incarnation)
+{
+    return MountPinnedImpl(mount_point, fs_type, block_handle, expected_block_gen, expected_mount_incarnation,
+                           /*force_read_only=*/false);
+}
+
+MountId VfsMount(const char* mount_point, FsType fs_type, u32 block_handle)
+{
+    return VfsMountPinned(mount_point, fs_type, block_handle, /*expected_block_gen=*/0u,
+                          /*expected_mount_incarnation=*/0u);
 }
 
 MountId VfsMountReadOnly(const char* mount_point, FsType fs_type, u32 block_handle)
@@ -227,7 +307,8 @@ MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, 
         }
         return kInvalidMountId;
     }
-    const MountId id = VfsMount(mount_point, FsType::Fat32, vol_idx);
+    const MountId id = MountPinnedImpl(mount_point, FsType::Fat32, vol_idx, /*expected_block_gen=*/0u,
+                                       /*expected_mount_incarnation=*/0u, /*force_read_only=*/true);
     if (id == kInvalidMountId)
     {
         if (!already_mounted_ro)
@@ -236,7 +317,6 @@ MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, 
         }
         return kInvalidMountId;
     }
-    g_mounts[id].read_only = true;
     if (out_volume_idx != nullptr)
     {
         *out_volume_idx = vol_idx;
@@ -278,7 +358,8 @@ MountId VfsMountForeignExfatReadOnly(const char* mount_point, u32 block_handle, 
         }
         return kInvalidMountId;
     }
-    const MountId id = VfsMount(mount_point, FsType::Exfat, vol_idx + 1u);
+    const MountId id = MountPinnedImpl(mount_point, FsType::Exfat, vol_idx + 1u, /*expected_block_gen=*/0u,
+                                       /*expected_mount_incarnation=*/0u, /*force_read_only=*/true);
     if (id == kInvalidMountId)
     {
         if (!already_mounted_ro)
@@ -287,7 +368,6 @@ MountId VfsMountForeignExfatReadOnly(const char* mount_point, u32 block_handle, 
         }
         return kInvalidMountId;
     }
-    g_mounts[id].read_only = true;
     if (out_volume_idx != nullptr)
     {
         *out_volume_idx = vol_idx;
@@ -310,13 +390,8 @@ MountId VfsMountSmb2Share(const char* mount_point, u32 smb2_handle, bool read_on
     {
         return kInvalidMountId;
     }
-    const MountId id = VfsMount(mount_point, FsType::Smb2, smb2_handle);
-    if (id == kInvalidMountId)
-    {
-        return kInvalidMountId;
-    }
-    g_mounts[id].read_only = read_only || smb2_ro;
-    return id;
+    return MountPinnedImpl(mount_point, FsType::Smb2, smb2_handle, /*expected_block_gen=*/0u,
+                           /*expected_mount_incarnation=*/0u, read_only || smb2_ro);
 }
 
 MountId VfsMountNfsExport(const char* mount_point, u32 nfs_handle, bool read_only)
@@ -334,30 +409,43 @@ MountId VfsMountNfsExport(const char* mount_point, u32 nfs_handle, bool read_onl
     {
         return kInvalidMountId;
     }
-    const MountId id = VfsMount(mount_point, FsType::Nfs3, nfs_handle);
-    if (id == kInvalidMountId)
-    {
-        return kInvalidMountId;
-    }
-    g_mounts[id].read_only = read_only || m->read_only;
-    return id;
+    return MountPinnedImpl(mount_point, FsType::Nfs3, nfs_handle, /*expected_block_gen=*/0u,
+                           /*expected_mount_incarnation=*/0u, read_only || m->read_only);
 }
 
 bool VfsUmount(MountId id)
 {
-    if (id >= kMaxMounts || !g_mounts[id].in_use)
+    if (id >= kMaxMounts)
     {
         return false;
     }
-    KLOG_INFO_S("fs/mount", "unregistered", "mount_point", g_mounts[id].mount_point);
-    g_mounts[id] = MountEntry{};
-    --g_mount_count;
-    return true;
+    char mp_copy[sizeof(MountEntry::mount_point)] = {};
+    bool removed = false;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_table_lock);
+        if (__atomic_load_n(&g_mounts[id].in_use, __ATOMIC_ACQUIRE))
+        {
+            StrCopyCapped(mp_copy, sizeof(mp_copy), g_mounts[id].mount_point);
+            __atomic_store_n(&g_mounts[id].in_use, false, __ATOMIC_RELEASE);
+            g_mounts[id] = MountEntry{};
+            --g_mount_count;
+            removed = true;
+        }
+        sync::SpinLockRelease(g_mount_table_lock, flags);
+    }
+    if (removed)
+    {
+        KLOG_INFO_S("fs/mount", "unregistered", "mount_point", mp_copy);
+    }
+    return removed;
 }
 
 u32 VfsMountCount()
 {
-    return g_mount_count;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_table_lock);
+    const u32 count = g_mount_count;
+    sync::SpinLockRelease(g_mount_table_lock, flags);
+    return count;
 }
 
 void VfsMountEnumerate(VfsMountEnumCb cb, void* cookie)
@@ -366,17 +454,46 @@ void VfsMountEnumerate(VfsMountEnumCb cb, void* cookie)
     {
         return;
     }
-    for (u32 i = 0; i < kMaxMounts; ++i)
+    MountEntry snap[kMaxMounts] = {};
+    MountId ids[kMaxMounts] = {};
+    u32 count = 0;
     {
-        if (!g_mounts[i].in_use)
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_table_lock);
+        for (u32 i = 0; i < kMaxMounts; ++i)
         {
-            continue;
+            if (__atomic_load_n(&g_mounts[i].in_use, __ATOMIC_ACQUIRE))
+            {
+                snap[count] = g_mounts[i];
+                ids[count] = i;
+                ++count;
+            }
         }
-        if (!cb(g_mounts[i], i, cookie))
+        sync::SpinLockRelease(g_mount_table_lock, flags);
+    }
+    for (u32 k = 0; k < count; ++k)
+    {
+        if (!cb(snap[k], ids[k], cookie))
         {
             break;
         }
     }
+}
+
+const MountEntry* VfsMountEntryById(MountId id, u32 expected_mount_seq)
+{
+    if (id >= kMaxMounts)
+    {
+        return nullptr;
+    }
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_table_lock);
+    const MountEntry* res = nullptr;
+    if (__atomic_load_n(&g_mounts[id].in_use, __ATOMIC_ACQUIRE) &&
+        (expected_mount_seq == 0u || g_mounts[id].mount_seq == expected_mount_seq))
+    {
+        res = &g_mounts[id];
+    }
+    sync::SpinLockRelease(g_mount_table_lock, flags);
+    return res;
 }
 
 const MountEntry* VfsMountFind(const char* mount_point)
@@ -385,18 +502,22 @@ const MountEntry* VfsMountFind(const char* mount_point)
     {
         return nullptr;
     }
+    const MountEntry* hit = nullptr;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_table_lock);
     for (u32 i = 0; i < kMaxMounts; ++i)
     {
-        if (!g_mounts[i].in_use)
+        if (!__atomic_load_n(&g_mounts[i].in_use, __ATOMIC_ACQUIRE))
         {
             continue;
         }
         if (StrEqual(g_mounts[i].mount_point, mount_point))
         {
-            return &g_mounts[i];
+            hit = &g_mounts[i];
+            break;
         }
     }
-    return nullptr;
+    sync::SpinLockRelease(g_mount_table_lock, flags);
+    return hit;
 }
 
 const MountEntry* VfsMountResolve(const char* path, const char** out_subpath)
@@ -412,44 +533,48 @@ const MountEntry* VfsMountResolve(const char* path, const char** out_subpath)
     const u32 path_len = StrLen(path);
     const MountEntry* best = nullptr;
     u32 best_len = 0;
-    for (u32 i = 0; i < kMaxMounts; ++i)
     {
-        if (!g_mounts[i].in_use)
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_table_lock);
+        for (u32 i = 0; i < kMaxMounts; ++i)
         {
-            continue;
-        }
-        const char* mp = g_mounts[i].mount_point;
-        const u32 mp_len = StrLen(mp);
-        if (mp_len == 0 || mp_len > path_len)
-        {
-            continue;
-        }
-        // Byte-for-byte prefix match on [0..mp_len).
-        bool prefix_ok = true;
-        for (u32 k = 0; k < mp_len; ++k)
-        {
-            if (path[k] != mp[k])
+            if (!__atomic_load_n(&g_mounts[i].in_use, __ATOMIC_ACQUIRE))
             {
-                prefix_ok = false;
-                break;
+                continue;
+            }
+            const char* mp = g_mounts[i].mount_point;
+            const u32 mp_len = StrLen(mp);
+            if (mp_len == 0 || mp_len > path_len)
+            {
+                continue;
+            }
+            // Byte-for-byte prefix match on [0..mp_len).
+            bool prefix_ok = true;
+            for (u32 k = 0; k < mp_len; ++k)
+            {
+                if (path[k] != mp[k])
+                {
+                    prefix_ok = false;
+                    break;
+                }
+            }
+            if (!prefix_ok)
+            {
+                continue;
+            }
+            // Component boundary: either path ends here, or the next
+            // byte is '/'. Otherwise "/disk/0" would falsely match
+            // "/disk/01/foo".
+            if (path[mp_len] != '\0' && path[mp_len] != '/')
+            {
+                continue;
+            }
+            if (mp_len > best_len)
+            {
+                best = &g_mounts[i];
+                best_len = mp_len;
             }
         }
-        if (!prefix_ok)
-        {
-            continue;
-        }
-        // Component boundary: either path ends here, or the next
-        // byte is '/'. Otherwise "/disk/0" would falsely match
-        // "/disk/01/foo".
-        if (path[mp_len] != '\0' && path[mp_len] != '/')
-        {
-            continue;
-        }
-        if (mp_len > best_len)
-        {
-            best = &g_mounts[i];
-            best_len = mp_len;
-        }
+        sync::SpinLockRelease(g_mount_table_lock, flags);
     }
     if (best == nullptr)
     {
@@ -525,19 +650,23 @@ bool CopyBoundedSubpath(const char* src, u64 max_len, char* dst, u64 dst_cap)
     return true;
 }
 
-bool Fat32Lookup(u32 block_handle, const char* subpath, void* out_node)
+bool Fat32LookupPinned(u32 volume_idx, u32 expected_block_gen, u64 expected_incarnation, const char* subpath,
+                       void* out_node)
 {
     if (subpath == nullptr || out_node == nullptr)
-    {
         return false;
-    }
-    const auto* v = fat32::Fat32Volume(block_handle);
+    const auto* v = fat32::Fat32Volume(volume_idx);
     if (v == nullptr)
-    {
         return false;
-    }
     fat32::DirEntry entry{};
-    if (!fat32::Fat32LookupPath(v, subpath, &entry))
+    if (expected_incarnation != 0u || expected_block_gen != 0u)
+    {
+        const u64 inc = (expected_incarnation != 0u) ? expected_incarnation : fat32::Fat32VolumeMountIncarnation(v);
+        fat32::Fat32PinnedVolumeGuard pin(v, drivers::storage::kBlockHandleInvalid, expected_block_gen, inc);
+        if (!pin.Valid() || !fat32::Fat32LookupPath(v, subpath, &entry))
+            return false;
+    }
+    else if (!fat32::Fat32LookupPath(v, subpath, &entry))
     {
         return false;
     }
@@ -545,10 +674,17 @@ bool Fat32Lookup(u32 block_handle, const char* subpath, void* out_node)
     *out = VfsNode{};
     out->backend = VfsBackend::Fat32;
     out->ramfs = nullptr;
-    out->fat32_volume_idx = block_handle;
+    out->fat32_volume_idx = volume_idx;
     out->fat32_entry = entry;
+    out->expected_block_generation = expected_block_gen;
+    out->expected_mount_incarnation = expected_incarnation;
     SetBackendPathCanonical(out, subpath);
     return true;
+}
+
+bool Fat32Lookup(u32 block_handle, const char* subpath, void* out_node)
+{
+    return Fat32LookupPinned(block_handle, /*expected_block_gen=*/0u, /*expected_incarnation=*/0u, subpath, out_node);
 }
 
 bool Fat32LookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel_path_max, void* out_node)
@@ -571,85 +707,103 @@ bool Fat32LookupFromNode(const void* root_node_ptr, const char* rel_path, u64 re
     {
         return false;
     }
-    auto* out = static_cast<VfsNode*>(out_node);
-    if (VfsPathIsRootOrDotOnly(rel_path, rel_path_max))
+    auto do_lookup = [&]() -> bool
     {
-        *out = *root;
-        return true;
-    }
+        auto* out = static_cast<VfsNode*>(out_node);
+        if (VfsPathIsRootOrDotOnly(rel_path, rel_path_max))
+        {
+            *out = *root;
+            return true;
+        }
 
-    // Fast path: when root->backend_path is populated (or root is volume root),
-    // strictly join within root's subtree and delegate to Fat32LookupPath.
-    const char* base = nullptr;
-    if (root->backend_path[0] == '/')
-    {
-        base = root->backend_path;
-    }
-    else if (root->fat32_entry.first_cluster == v->root_cluster)
-    {
-        base = "/";
-    }
-    if (base != nullptr)
-    {
-        char joined[sizeof(VfsNode::backend_path)];
-        if (!VfsJoinSubtreePath(base, rel_path, rel_path_max, joined, sizeof(joined)))
+        // Fast path: when root->backend_path is populated (or root is volume root),
+        // strictly join within root's subtree and delegate to Fat32LookupPath.
+        const char* base = nullptr;
+        if (root->backend_path[0] == '/')
+        {
+            base = root->backend_path;
+        }
+        else if (root->fat32_entry.first_cluster == v->root_cluster)
+        {
+            base = "/";
+        }
+        if (base != nullptr)
+        {
+            char joined[sizeof(VfsNode::backend_path)];
+            if (!VfsJoinSubtreePath(base, rel_path, rel_path_max, joined, sizeof(joined)))
+            {
+                return false;
+            }
+            fat32::DirEntry entry{};
+            if (!fat32::Fat32LookupPath(v, joined, &entry))
+            {
+                return false;
+            }
+            *out = VfsNode{};
+            out->backend = VfsBackend::Fat32;
+            out->fat32_volume_idx = root->fat32_volume_idx;
+            out->fat32_entry = entry;
+            out->expected_block_generation = root->expected_block_generation;
+            out->expected_mount_incarnation = root->expected_mount_incarnation;
+            StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
+            return true;
+        }
+
+        // Fallback for synthetic FAT32 directory nodes without backend_path:
+        // walk child directories starting strictly at root->fat32_entry.first_cluster.
+        char bounded[256];
+        if (!CopyBoundedSubpath(rel_path, rel_path_max, bounded, sizeof(bounded)))
         {
             return false;
         }
-        fat32::DirEntry entry{};
-        if (!fat32::Fat32LookupPath(v, joined, &entry))
+        fat32::DirEntry cur = root->fat32_entry;
+        const char* p = bounded;
+        while (*p != '\0')
         {
-            return false;
+            char comp[kVfsNameMax + 1];
+            u32 ci = 0;
+            if (!VfsExtractPathComponent(&p, comp, &ci))
+            {
+                return false;
+            }
+            if (ci == 0)
+            {
+                break;
+            }
+            if (ci == 1 && comp[0] == '.')
+            {
+                continue;
+            }
+            if ((ci == 2 && comp[0] == '.' && comp[1] == '.') || (cur.attributes & 0x10) == 0)
+            {
+                return false;
+            }
+            fat32::DirEntry child{};
+            if (!fat32::Fat32FindInDirByCluster(v, cur.first_cluster, comp, &child))
+            {
+                return false;
+            }
+            cur = child;
         }
         *out = VfsNode{};
         out->backend = VfsBackend::Fat32;
         out->fat32_volume_idx = root->fat32_volume_idx;
-        out->fat32_entry = entry;
-        StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
+        out->fat32_entry = cur;
+        out->expected_block_generation = root->expected_block_generation;
+        out->expected_mount_incarnation = root->expected_mount_incarnation;
         return true;
-    }
-
-    // Fallback for synthetic FAT32 directory nodes without backend_path:
-    // walk child directories starting strictly at root->fat32_entry.first_cluster.
-    char bounded[256];
-    if (!CopyBoundedSubpath(rel_path, rel_path_max, bounded, sizeof(bounded)))
+    };
+    if (root->expected_mount_incarnation != 0u || root->expected_block_generation != 0u)
     {
-        return false;
+        const u64 inc = (root->expected_mount_incarnation != 0u) ? root->expected_mount_incarnation
+                                                                 : fat32::Fat32VolumeMountIncarnation(v);
+        fat32::Fat32PinnedVolumeGuard pin(v, drivers::storage::kBlockHandleInvalid, root->expected_block_generation,
+                                          inc);
+        if (!pin.Valid())
+            return false;
+        return do_lookup();
     }
-    fat32::DirEntry cur = root->fat32_entry;
-    const char* p = bounded;
-    while (*p != '\0')
-    {
-        char comp[kVfsNameMax + 1];
-        u32 ci = 0;
-        if (!VfsExtractPathComponent(&p, comp, &ci))
-        {
-            return false;
-        }
-        if (ci == 0)
-        {
-            break;
-        }
-        if (ci == 1 && comp[0] == '.')
-        {
-            continue;
-        }
-        if ((ci == 2 && comp[0] == '.' && comp[1] == '.') || (cur.attributes & 0x10) == 0)
-        {
-            return false;
-        }
-        fat32::DirEntry child{};
-        if (!fat32::Fat32FindInDirByCluster(v, cur.first_cluster, comp, &child))
-        {
-            return false;
-        }
-        cur = child;
-    }
-    *out = VfsNode{};
-    out->backend = VfsBackend::Fat32;
-    out->fat32_volume_idx = root->fat32_volume_idx;
-    out->fat32_entry = cur;
-    return true;
+    return do_lookup();
 }
 
 constinit VfsBackendOps g_fat32_ops = {&Fat32Lookup, &Fat32LookupFromNode};
@@ -785,21 +939,18 @@ bool ExfatLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 re
 
 constinit VfsBackendOps g_exfat_ops = {&ExfatLookup, &ExfatLookupFromNode};
 
-bool DuetFsLookup(u32 block_handle, const char* subpath, void* out_node)
+bool DuetFsLookupPinned(u32 block_handle, u32 expected_block_gen, const char* subpath, void* out_node)
 {
     if (subpath == nullptr || out_node == nullptr)
     {
         return false;
     }
-    const auto dev = duetos::fs::duetfs::DeviceForMountHandle(block_handle);
+    const auto dev = duetos::fs::duetfs::DeviceForMountHandleForGeneration(block_handle, expected_block_gen);
     if (dev.read == nullptr)
     {
         return false;
     }
     duetos::fs::duetfs::LookupResult res{};
-    // strlen-bounded path buffer is OK here: subpath comes from
-    // mount.cpp's resolver which already trims to a kernel-owned
-    // string; the FFI walks until NUL or path_max, whichever first.
     usize n = 0;
     while (subpath[n] != '\0')
     {
@@ -822,8 +973,14 @@ bool DuetFsLookup(u32 block_handle, const char* subpath, void* out_node)
     out->duetfs_child_count = res.child_count;
     out->duetfs_mode = res.mode;
     out->duetfs_mode_known = true;
+    out->expected_block_generation = expected_block_gen;
     SetBackendPathCanonical(out, subpath);
     return true;
+}
+
+bool DuetFsLookup(u32 block_handle, const char* subpath, void* out_node)
+{
+    return DuetFsLookupPinned(block_handle, /*expected_block_gen=*/0u, subpath, out_node);
 }
 
 bool DuetFsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel_path_max, void* out_node)
@@ -841,7 +998,8 @@ bool DuetFsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 r
     {
         return false;
     }
-    const auto dev = duetfs::DeviceForMountHandle(root->duetfs_block_handle);
+    const auto dev =
+        duetfs::DeviceForMountHandleForGeneration(root->duetfs_block_handle, root->expected_block_generation);
     if (dev.read == nullptr)
     {
         return false;
@@ -892,6 +1050,7 @@ bool DuetFsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 r
         out->duetfs_child_count = res.child_count;
         out->duetfs_mode = res.mode;
         out->duetfs_mode_known = true;
+        out->expected_block_generation = root->expected_block_generation;
         StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
         return true;
     }
@@ -1006,6 +1165,7 @@ bool DuetFsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 r
     out->duetfs_child_count = cur_children;
     out->duetfs_mode = cur_mode;
     out->duetfs_mode_known = cur_mode_known;
+    out->expected_block_generation = root->expected_block_generation;
     if (joined[0] == '/')
     {
         StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
@@ -1597,6 +1757,25 @@ bool Nfs3LookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel
 constinit VfsBackendOps g_nfs3_ops = {&Nfs3Lookup, &Nfs3LookupFromNode};
 
 } // namespace
+
+bool VfsMountLookupEntry(const MountEntry& me, const char* subpath, void* out_node)
+{
+    if (subpath == nullptr || out_node == nullptr)
+        return false;
+    if (me.fs_type == FsType::Fat32)
+    {
+        return Fat32LookupPinned(me.block_handle, me.expected_block_generation, me.expected_mount_incarnation, subpath,
+                                 out_node);
+    }
+    if (me.fs_type == FsType::DuetFs)
+    {
+        return DuetFsLookupPinned(me.block_handle, me.expected_block_generation, subpath, out_node);
+    }
+    const VfsBackendOps* ops = VfsBackendForFsType(me.fs_type);
+    if (ops == nullptr || ops->lookup == nullptr)
+        return false;
+    return ops->lookup(me.block_handle, subpath, out_node);
+}
 
 const VfsBackendOps* VfsBackendForFsType(FsType t)
 {

@@ -315,6 +315,39 @@ bool WaitCmdCompletion(Runtime& rt, u64 expect_phys, u32* out_status, u8* out_sl
     return true;
 }
 
+namespace
+{
+// 0 = none, 1 = a controller restart is pending (XhciRequestControllerReset).
+constinit volatile u32 g_reset_requested = 0;
+// Last reason, diagnostic only (a static string).
+constinit const char* volatile g_reset_reason = nullptr;
+
+u32 ExchangeAcqRel(volatile u32* p, u32 v)
+{
+#if defined(_MSC_VER)
+    return static_cast<u32>(_InterlockedExchange(reinterpret_cast<volatile long*>(p), static_cast<long>(v)));
+#else
+    return __atomic_exchange_n(p, v, __ATOMIC_ACQ_REL);
+#endif
+}
+} // namespace
+
+void XhciRequestControllerReset(const char* why)
+{
+    g_reset_reason = why;
+    if (ExchangeAcqRel(&g_reset_requested, 1u) == 0u)
+        KLOG_WARN_S("drivers/usb/xhci", "controller restart requested", "reason", why != nullptr ? why : "?");
+}
+
+bool XhciTakeControllerResetRequest(const char** out_why)
+{
+    if (ExchangeAcqRel(&g_reset_requested, 0u) == 0u)
+        return false;
+    if (out_why != nullptr)
+        *out_why = g_reset_reason;
+    return true;
+}
+
 bool XhciDisableSlot(Runtime& rt, u8 slot_id)
 {
     if (slot_id == 0 || XhciIsControllerGone(rt) || rt.cmd_ring == nullptr || slot_id > rt.max_slots)
@@ -329,10 +362,15 @@ bool XhciDisableSlot(Runtime& rt, u8 slot_id)
         // The controller may still own the slot's contexts and rings.
         // Keep DCBAA[slot] pointing at them: zeroing it would let the
         // controller fetch an output context from physical address 0.
-        // GAP: no controller reset / slot reclaim after a failed Disable
-        // Slot — the slot stays enabled until the next XhciInit.
-        KLOG_WARN_2V("drivers/usb/xhci", "Disable Slot failed — slot left enabled, contexts kept", "slot",
-                     static_cast<u64>(slot_id), "code", completed ? static_cast<u64>(code) : u64(0xFFFFu));
+        // The slot is reclaimed by a bounded whole-driver restart (the
+        // xhci-reset task, xhci_init.cpp): halting the controller retires
+        // every slot at once.
+        KLOG_WARN_2V("drivers/usb/xhci", "Disable Slot failed - contexts kept", "slot", static_cast<u64>(slot_id),
+                     "code", completed ? static_cast<u64>(code) : u64(0xFFFFu));
+        // A vanished controller is retired by surprise-removal handling, not
+        // by restarting every controller.
+        if (!XhciIsControllerGone(rt))
+            XhciRequestControllerReset("disable-slot-failed");
         return false;
     }
     if (rt.dcbaa != nullptr)

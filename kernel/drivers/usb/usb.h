@@ -26,19 +26,17 @@
  * Class drivers do NOT bind through this layer. The xHCI driver
  * (`xhci_enum.cpp`) parses each device's configuration descriptor
  * and attaches the matching class directly: HID boot keyboard /
- * mouse, hubs, USB Audio (`UsbAudioAttachFromConfig`) and MSC
- * Bulk-Only endpoint discovery. CDC-ECM, RNDIS and btusb are probed
- * on demand from the shell. There is deliberately no second
- * class-driver table here: the old one was never dispatched and
- * duplicated the xHCI binding.
+ * mouse, hubs and USB Audio (`UsbAudioAttachFromConfig`); it flags
+ * Mass Storage Bulk-Only interfaces (`msc_ready`), which the usb-msc
+ * worker (`msc_usb.cpp`) binds and registers as block devices.
+ * CDC-ECM, RNDIS and btusb are probed on demand from the shell.
+ * There is deliberately no second class-driver table here: the old
+ * one was never dispatched and duplicated the xHCI binding.
  *
  * Context: kernel. `UsbInit` runs once at boot after
  * `PciEnumerate`; the HC table is written only there and is
  * read-only afterwards, so readers need no lock.
  */
-
-// STUB: no USB mass-storage (Bulk-Only Transport) driver — xHCI records the Bulk-Only endpoints (`msc_ready`)
-// and msc_scsi builds CBW/CSW + SCSI CDBs, but nothing drives them or registers a block device.
 
 namespace duetos::drivers::usb
 {

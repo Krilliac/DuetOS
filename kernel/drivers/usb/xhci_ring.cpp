@@ -33,13 +33,38 @@ namespace duetos::drivers::usb::xhci::internal
 // pointer. Returns false on out-of-memory.
 bool AllocZeroPage(mm::PhysAddr* out_phys, void** out_virt)
 {
+    return AllocZeroPageForAc64(/*ac64=*/true, out_phys, out_virt);
+}
+
+bool AllocZeroPageForAc64(bool ac64, mm::PhysAddr* out_phys, void** out_virt)
+{
+    if (out_phys == nullptr || out_virt == nullptr)
+        return false;
+    *out_phys = 0;
+    *out_virt = nullptr;
+#if defined(DUETOS_HOST_TEST)
     auto phys_r = mm::AllocateFrame();
+#else
+    auto phys_r = mm::AllocateFrameInRange(ac64 ? mm::PhysAddr{0} : mm::PhysAddr{0x100000000ULL});
+#endif
     if (!phys_r)
         return false;
     const mm::PhysAddr phys = phys_r.value();
+    if (!XhciPhysRangeAllowed(phys, static_cast<u32>(mm::kPageSize), ac64))
+    {
+#if !defined(DUETOS_HOST_TEST)
+        mm::FreeFrame(phys);
+#endif
+        return false;
+    }
     void* virt = mm::PhysToVirt(phys);
     if (virt == nullptr)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        mm::FreeFrame(phys);
+#endif
         return false;
+    }
     auto* p = static_cast<volatile u8*>(virt);
     for (u64 i = 0; i < mm::kPageSize; ++i)
         p[i] = 0;

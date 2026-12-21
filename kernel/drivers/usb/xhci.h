@@ -267,6 +267,8 @@ struct ControllerInfo
     u32 hubs_enumerated;        // USB hubs brought up (depth 1..2)
     u32 hub_devices_enumerated; // downstream devices enumerated behind hubs
     u32 msc_devices_found;      // MSC Bulk-Only interfaces discovered
+    u64 scratch_array_phys;     // physical base of the scratchpad buffer array (0 = none)
+    u32 scratch_buf_count;      // scratchpad buffers allocated into that array
 };
 
 /// Walk drivers::usb::HostController() entries; for each xHCI run
@@ -275,17 +277,26 @@ struct ControllerInfo
 void XhciInit();
 
 /// Quiesce every brought-up controller: USBCMD.RS=0, wait for
-/// HCH=1, clear ring / DCBAA / ERST pointers so the next Init
-/// starts fresh. Does NOT free allocator pages — the physical
-/// frames stay held by the controller records until a subsequent
-/// Init re-uses them; re-init with a clean state is cheap.
-/// Returns Ok on full quiesce, BadState if any controller
-/// didn't halt within the deadline.
+/// HCH=1, join/stop the poll task, release controller-wide DMA
+/// frames (DCBAA, command/event rings, ERST, scratchpad array and
+/// buffers) when the controller halted and its poll task exited
+/// cleanly (otherwise quarantine them so live DMA never hits a
+/// recycled page), and clear controller pointers for a clean re-init.
+/// Returns Ok on full quiesce, BadState if any controller didn't
+/// halt within the deadline.
 ::duetos::core::Result<void> XhciShutdown();
 
 /// Shutdown + Init round-trip. Used by the fault-domain restart
 /// path and the `xhci restart` shell command.
 ::duetos::core::Result<void> XhciRestart();
+
+/// Opt-in boot self-test (`xhci-restart-selftest` on the cmdline, never in
+/// production cmdlines): counts the controller-wide DMA frames InitOne
+/// recorded, runs XhciRestart, and checks XhciShutdown returned exactly
+/// those frames to the allocator. Prints one
+/// "[xhci-restart-selftest] PASS freed=N" or FAIL line. Re-enumerates every
+/// USB device. Task context.
+void XhciRestartFrameSelfTest();
 
 /// Boot self-test for the xHCI surprise-removal predicates (runs
 /// unconditionally, no controller required).
@@ -338,6 +349,10 @@ const ControllerInfo* XhciControllerAt(u32 i);
 /// Returns 0 if no match. Safe to call after xHCI init.
 u8 XhciFindDeviceByClass(u8 class_code, u8 subclass);
 
+/// Token-addressed equivalent of XhciFindDeviceByClass (safe across multiple
+/// controllers with overlapping slot IDs). Returns 0 if no match.
+u64 XhciFindDeviceTokenByClass(u8 class_code, u8 subclass);
+
 /// Enumerate every addressed device's slot_id. `out[0..max)` is
 /// filled with the currently-live slot ids and the count returned.
 /// Useful for class probes that want to try-parse each device
@@ -367,6 +382,39 @@ constexpr u64 XhciMakeDeviceToken(u32 device_index, u32 device_gen)
 /// reaching whatever device the slot id names now. Task or IRQ context;
 /// lock-free snapshot of the device table.
 u64 XhciDeviceToken(u8 slot_id);
+
+/// True when `token` still names an in-use device record that XhciHealthPoll()
+/// marked gone while its host controller is still alive, so XhciHotplugPoll()
+/// will run XhciPortDetach() -> Disable Slot -> class detach callback.
+/// Lock-free snapshot of the device table; task context.
+bool XhciDeviceDetachPending(u64 token);
+
+/// Enumerate every live (in-use, not gone) device's globally unique token
+/// across all xHCI controllers (distinguishes identical slot IDs on different
+/// controllers). Returns count written.
+u32 XhciEnumerateDeviceTokens(u64* out, u32 max);
+
+/// True when `token` names a live (in-use, not gone) device on a live
+/// controller.
+bool XhciDeviceIsAlive(u64 token);
+
+/// True when `token` names a live device whose host controller advertises
+/// 64-bit DMA addressing (HCCPARAMS1.AC64). Returns false on unknown/gone
+/// devices so callers default to safe 32-bit-bounded DMA or fail closed.
+bool XhciDeviceAllows64BitDma(u64 token);
+
+/// Token-addressed equivalent of XhciSlotHasMassStorage (safe across multiple
+/// controllers with overlapping slot IDs). Optionally outputs the device's
+/// controller-local `slot_id`.
+bool XhciDeviceHasMassStorage(u64 token, bool* already_configured, u8* out_slot_id = nullptr);
+
+/// True when enumeration found a USB Mass Storage Bulk-Only interface on the
+/// live device in `slot_id` (DeviceState::msc_ready). `*already_configured`
+/// (may be null) reports whether SET_CONFIGURATION was already issued for
+/// the device (a composite whose HID function came up), so the MSC driver
+/// must not re-issue it. Read-only snapshot of the device table, same
+/// discipline as XhciFindDeviceByClass; no EP0 traffic. Task context.
+bool XhciSlotHasMassStorage(u8 slot_id, bool* already_configured);
 
 /// Translate a raw USB endpoint bInterval into the xHCI endpoint-context
 /// Interval field for a device running at PORTSC `speed`. Low/full
@@ -435,6 +483,51 @@ u64 XhciBulkSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len);
 /// Returns false on timeout or any error completion code.
 /// `timeout_us` is a coarse microsecond budget.
 bool XhciBulkPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us);
+
+struct XhciEndpointRecoverResult
+{
+    bool was_halted;          // endpoint had Halted (stall / babble / transaction error)
+    bool device_halt_cleared; // CLEAR_FEATURE(ENDPOINT_HALT) accepted (meaningful only when was_halted)
+    u8 failed_stage;          // 0 = none, 1 = StopFailed, 2 = ResetFailed, 3 = SetDequeueFailed
+};
+
+/// Reclaim a bulk or interrupt-IN endpoint whose transfer `stuck_trb` never
+/// completed (or whose completion was lost) or failed with the endpoint
+/// Halted. Issues Stop Endpoint / Reset Endpoint / Set TR Dequeue Pointer so
+/// the endpoint is Stopped at the ring's current enqueue position; once this
+/// returns true the controller no longer owns the abandoned TD's buffer and
+/// any cached completion for `stuck_trb` (0 = none) is discarded. When the
+/// endpoint had Halted it also sends CLEAR_FEATURE(ENDPOINT_HALT), so host
+/// and device toggles both restart (see `out`, may be null). The caller
+/// serialises transfers on the endpoint. Returns false on an unknown slot /
+/// endpoint, a gone device or controller, or a failed / timed-out command:
+/// note that if Stop Endpoint succeeded before Set TR Dequeue failed
+/// (`failed_stage == 3`), the host endpoint may now be Stopped, so callers
+/// must keep recovery pending and retry before submitting another TRB.
+/// Task context; spins on command completion; takes the endpoint's ring lock
+/// only to read the enqueue position (never across a command).
+bool XhciEndpointRecover(u8 slot_id, u8 ep_addr, u64 stuck_trb, XhciEndpointRecoverResult* out);
+
+/// Token-addressed transfer / endpoint configuration / recovery helpers.
+/// Route directly by `(device_index, device_gen)` so multiple controllers
+/// sharing slot IDs never collide and stale incarnations fail closed before
+/// touching any ring.
+u8 XhciDeviceSlotId(u64 token);
+u8 XhciDeviceSlotSpeed(u64 token);
+bool XhciControlInActualByToken(u64 token, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf, u16 len,
+                                u16* out_actual);
+bool XhciControlInByToken(u64 token, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf, u16 len);
+bool XhciControlOutByToken(u64 token, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, const void* buf, u16 len);
+bool XhciConfigureBulkEndpointByToken(u64 token, u8 ep_addr, u16 max_packet);
+u64 XhciBulkSubmitByToken(u64 token, u8 ep_addr, u64 buf_phys, u32 len);
+bool XhciBulkPollByToken(u64 token, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us);
+bool XhciConfigureInterruptInEndpointByToken(u64 token, u8 ep_addr, u16 max_packet, u8 xhci_interval);
+u64 XhciInterruptInSubmitByToken(u64 token, u8 ep_addr, u64 buf_phys, u32 len);
+bool XhciInterruptInPollByToken(u64 token, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us);
+bool XhciConfigureInterruptOutEndpointByToken(u64 token, u8 ep_addr, u16 max_packet, u8 xhci_interval);
+u64 XhciInterruptOutSubmitByToken(u64 token, u8 ep_addr, u64 buf_phys, u32 len);
+bool XhciInterruptOutPollByToken(u64 token, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us);
+bool XhciEndpointRecoverByToken(u64 token, u8 ep_addr, u64 stuck_trb, XhciEndpointRecoverResult* out);
 
 /// Configure an interrupt-IN endpoint. Independent of the bulk pair
 /// (a device may have bulk-IN + bulk-OUT + a separate interrupt-IN,

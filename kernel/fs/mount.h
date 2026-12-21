@@ -58,7 +58,9 @@ struct MountEntry
     u32 block_handle; // block-layer handle, 0 for ramfs / synth
     u32 mount_seq;    // monotonic sequence id (mount events ever recorded)
     bool in_use;
-    bool read_only; // true for explicit read-only interop mounts (e.g. foreign FAT32)
+    bool read_only;                 // true for explicit read-only interop mounts (e.g. foreign FAT32)
+    u32 expected_block_generation;  // non-zero: pinned block generation (FAT32 / DuetFS)
+    u64 expected_mount_incarnation; // non-zero: pinned FAT32 Volume::mount_incarnation
 };
 
 /// Register a new mount. Validates the mount point (must start with
@@ -75,6 +77,18 @@ MountId VfsMount(const char* mount_point, FsType fs_type, u32 block_handle);
 /// `VfsBackendTarget::read_only`.
 // GAP: no production caller (only fs::routing's SYS_FILE_SET_MODE boot self-test) and only SYS_FILE_SET_MODE and the Linux chmod path refuse a read-only DuetFS mapping - revisit with a `mount -o ro` front end and the other by-path DuetFS mutators.
 MountId VfsMountReadOnly(const char* mount_point, FsType fs_type, u32 block_handle);
+
+/// Generation- and incarnation-pinned sibling of `VfsMount`: validates that
+/// the live FAT32 volume or DuetFS block device matches the expected
+/// generation / mount_incarnation before registering the mount and records
+/// both pins on `MountEntry` so subsequent lookups fail closed on replacement.
+MountId VfsMountPinned(const char* mount_point, FsType fs_type, u32 block_handle, u32 expected_block_gen,
+                       u64 expected_mount_incarnation = 0u);
+
+/// Lookup `subpath` through a resolved `MountEntry`, enforcing any pinned
+/// `expected_mount_incarnation` / `expected_block_generation` on FAT32 and
+/// DuetFS mounts before dispatching to the filesystem backend.
+bool VfsMountLookupEntry(const MountEntry& me, const char* subpath, void* out_node);
 
 /// Explicit, opt-in, strictly READ-ONLY mount for a foreign FAT32
 /// block device (Windows ESP, Linux FAT, USB media). Probes the BPB
@@ -125,6 +139,11 @@ void VfsMountEnumerate(VfsMountEnumCb cb, void* cookie);
 /// "/mnt/disk" won't match "/mnt/disk/sub". Returns nullptr if
 /// no entry. Pointer is stable until the matching VfsUmount call.
 const MountEntry* VfsMountFind(const char* mount_point);
+
+/// Return the live mount-table entry pointer for `id`, or nullptr if invalid,
+/// unmounted, or (when `expected_mount_seq != 0`) replaced by a newer mount
+/// sequence. Prefer value snapshots via `VfsMountResolveVisibleCopy`.
+const MountEntry* VfsMountEntryById(MountId id, u32 expected_mount_seq = 0u);
 
 /// Resolve `path` to the longest mount-point that's a prefix of
 /// it. Sets `*out_subpath` to the path component _inside_ the

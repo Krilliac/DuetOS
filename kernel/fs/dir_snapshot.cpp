@@ -7,6 +7,7 @@
 #include "fs/dir_snapshot.h"
 
 #include "arch/x86_64/serial.h"
+#include "drivers/storage/block.h"
 #include "fs/duetfs.h"
 #include "fs/exfat.h"
 #include "fs/ext4.h"
@@ -161,10 +162,11 @@ i64 SnapshotRamVol(const char* abs_path, u32 cap, fat32::DirEntry*& out_entries,
     return 0;
 }
 
-i64 SnapshotDuetFs(u32 block_handle, u32 dir_node_id, u32 cap, fat32::DirEntry*& out_entries, u32& out_count)
+i64 SnapshotDuetFs(u32 block_handle, u32 expected_block_generation, u32 dir_node_id, u32 cap,
+                   fat32::DirEntry*& out_entries, u32& out_count)
 {
     using fat32::DirEntry;
-    const auto dev = duetfs::DeviceForMountHandle(block_handle);
+    const auto dev = duetfs::DeviceForMountHandleForGeneration(block_handle, expected_block_generation);
     if (dev.read == nullptr)
         return -1;
 
@@ -440,6 +442,22 @@ i64 FillNode(const VfsNode& dir, u32 cap, fat32::DirEntry*& out_entries, u32& ou
         const auto* v = fat32::Fat32Volume(dir.fat32_volume_idx);
         if (v == nullptr)
             return -1;
+        const u64 inc = (dir.expected_mount_incarnation != 0u) ? dir.expected_mount_incarnation
+                                                               : fat32::Fat32VolumeMountIncarnation(v);
+        if (inc == 0u)
+            return -1;
+        fat32::Fat32PinnedVolumeGuard pin(v, drivers::storage::kBlockHandleInvalid, dir.expected_block_generation, inc);
+        if (!pin.Valid())
+            return -1;
+        if (dir.fat32_entry.slot_pos != 0u)
+        {
+            fat32::DirEntry live{};
+            if (!fat32::Fat32EntryAtSlot(v, dir.fat32_entry.slot_pos, dir.fat32_entry.slot_gen, &live) ||
+                (live.attributes & 0x10u) == 0u || live.first_cluster != dir.fat32_entry.first_cluster)
+            {
+                return -1;
+            }
+        }
         return SnapshotFat32ByCluster(v, dir.fat32_entry.first_cluster, cap, out_entries, out_count);
     }
     case VfsBackend::RamVol:
@@ -454,7 +472,8 @@ i64 FillNode(const VfsNode& dir, u32 cap, fat32::DirEntry*& out_entries, u32& ou
         return SnapshotNtfsByRef(nv, dir.ntfs_mft_reference, cap, out_entries, out_count);
     }
     case VfsBackend::DuetFs:
-        return SnapshotDuetFs(dir.duetfs_block_handle, dir.duetfs_node_id, cap, out_entries, out_count);
+        return SnapshotDuetFs(dir.duetfs_block_handle, dir.expected_block_generation, dir.duetfs_node_id, cap,
+                              out_entries, out_count);
     case VfsBackend::Ramfs:
         return SnapshotRamfs(dir.ramfs, cap, out_entries, out_count);
     case VfsBackend::Ext4:
@@ -478,19 +497,23 @@ void FreeSnapshotEntries(fat32::DirEntry* entries)
 
 // The generation stored in a window cursor. A directory below the root carries
 // its slot generation; the root has no slot (slot_pos == 0), so it carries the
-// volume's block handle instead: Fat32ForgetVolume clears the registry slot in
-// place and a later mount can reuse the index, and a refill must never list a
-// different volume's root from a stored cursor.
+// volume's strictly monotonic mount_incarnation (preventing traversal across
+// replacement media even when both volume index and block handle are reused).
 u64 CursorGen(const fat32::Volume* v, const fat32::DirEntry& e)
 {
     if (e.slot_pos != 0)
         return e.slot_gen;
+    if (e.mount_incarnation != 0u)
+        return e.mount_incarnation;
+    const u64 inc = fat32::Fat32VolumeMountIncarnation(v);
+    if (inc != 0u)
+        return inc;
     return v != nullptr ? static_cast<u64>(v->block_handle) : 0;
 }
 
 // One window of a FAT32 directory listing: up to kDirSnapshotInitialCap
 // entries from raw record ordinal `start`. The directory is re-proven on every
-// window by its slot identity (the root by its volume's block handle, see
+// window by its slot identity (the root by its volume's mount incarnation, see
 // CursorGen) inside the same volume-lock hold as the walk
 // (Fat32ListDirWindowAtSlot), so an rmdir'ed directory whose clusters were
 // reused is never listed. False = open / refill fails (I/O error, corrupt
@@ -617,7 +640,7 @@ i32 OpenImpl(core::Process* proc, const char* path, bool allow_window)
     {
         char mount_point[16] = {};
         if (!VfsFormatDiskMountPoint(volume_idx, mount_point, sizeof(mount_point)) ||
-            !VfsMountVisibleFromRoot(proc->root, mount_point))
+            !VfsMountVisibleFromRoot(proc->root, mount_point) || VfsMountFind(mount_point) != nullptr)
         {
             is_disk = false;
             rest = nullptr;
@@ -632,45 +655,65 @@ i32 OpenImpl(core::Process* proc, const char* path, bool allow_window)
         const char* const disk_rel = rest;
         fat32::DirEntry probe{};
         // Refuse to interpret a regular file's data clusters as directory
-        // entries (0x10 = FAT32 ATTR_DIRECTORY).
-        if (v != nullptr && !allow_window)
+        // entries (0x10 = FAT32 ATTR_DIRECTORY). Hold a concrete live
+        // incarnation pin across lookup + initial snapshot/window read.
+        if (v != nullptr)
         {
-            if (fat32::Fat32LookupPath(v, disk_rel, &probe) && (probe.attributes & 0x10u) != 0)
+            const u64 live_inc = fat32::Fat32VolumeMountIncarnation(v);
+            if (live_inc != 0u)
             {
-                const u32 cluster = probe.first_cluster;
-                rc = DirSnapshotCollect([v, cluster](u32 cap, fat32::DirEntry*& e, u32& n)
-                                        { return SnapshotFat32ByCluster(v, cluster, cap, e, n); }, FreeSnapshotEntries,
-                                        entries, count);
+                fat32::Fat32PinnedVolumeGuard pin(v, drivers::storage::kBlockHandleInvalid, /*expected_block_gen=*/0u,
+                                                  live_inc);
+                if (pin.Valid() && !allow_window)
+                {
+                    if (fat32::Fat32LookupPath(v, disk_rel, &probe) && (probe.attributes & 0x10u) != 0)
+                    {
+                        const u32 cluster = probe.first_cluster;
+                        rc = DirSnapshotCollect([v, cluster](u32 cap, fat32::DirEntry*& e, u32& n)
+                                                { return SnapshotFat32ByCluster(v, cluster, cap, e, n); },
+                                                FreeSnapshotEntries, entries, count);
+                    }
+                }
+                else if (pin.Valid() && fat32::Fat32LookupPath(v, disk_rel, &probe) &&
+                         (probe.attributes & 0x10u) != 0 &&
+                         FillFat32Window(volume_idx, probe.first_cluster, probe.slot_pos, CursorGen(v, probe), 0,
+                                         entries, count, w_next, w_more))
+                {
+                    windowed = true;
+                    w_volume = volume_idx;
+                    w_dir = probe.first_cluster;
+                    w_pos = probe.slot_pos;
+                    w_gen = CursorGen(v, probe);
+                    rc = kDirSnapshotOk;
+                }
             }
-        }
-        else if (v != nullptr && fat32::Fat32LookupPath(v, disk_rel, &probe) && (probe.attributes & 0x10u) != 0 &&
-                 FillFat32Window(volume_idx, probe.first_cluster, probe.slot_pos, CursorGen(v, probe), 0, entries,
-                                 count, w_next, w_more))
-        {
-            windowed = true;
-            w_volume = volume_idx;
-            w_dir = probe.first_cluster;
-            w_pos = probe.slot_pos;
-            w_gen = CursorGen(v, probe);
-            rc = kDirSnapshotOk;
         }
     }
     else
     {
         const VfsNode resolved = VfsResolveForProcess(proc, path, 256);
-        if (allow_window && VfsNodeIsValid(resolved) && VfsNodeIsDir(resolved) &&
-            resolved.backend == VfsBackend::Fat32 &&
-            FillFat32Window(resolved.fat32_volume_idx, resolved.fat32_entry.first_cluster,
-                            resolved.fat32_entry.slot_pos,
-                            CursorGen(fat32::Fat32Volume(resolved.fat32_volume_idx), resolved.fat32_entry), 0, entries,
-                            count, w_next, w_more))
+        if (allow_window && VfsNodeIsValid(resolved) && VfsNodeIsDir(resolved) && resolved.backend == VfsBackend::Fat32)
         {
-            windowed = true;
-            w_volume = resolved.fat32_volume_idx;
-            w_dir = resolved.fat32_entry.first_cluster;
-            w_pos = resolved.fat32_entry.slot_pos;
-            w_gen = CursorGen(fat32::Fat32Volume(resolved.fat32_volume_idx), resolved.fat32_entry);
-            rc = kDirSnapshotOk;
+            const auto* v = fat32::Fat32Volume(resolved.fat32_volume_idx);
+            const u64 pin_inc = (resolved.expected_mount_incarnation != 0u)
+                                    ? resolved.expected_mount_incarnation
+                                    : (v != nullptr ? fat32::Fat32VolumeMountIncarnation(v) : 0u);
+            if (v != nullptr && pin_inc != 0u)
+            {
+                fat32::Fat32PinnedVolumeGuard pin(v, drivers::storage::kBlockHandleInvalid,
+                                                  resolved.expected_block_generation, pin_inc);
+                if (pin.Valid() && FillFat32Window(resolved.fat32_volume_idx, resolved.fat32_entry.first_cluster,
+                                                   resolved.fat32_entry.slot_pos, CursorGen(v, resolved.fat32_entry), 0,
+                                                   entries, count, w_next, w_more))
+                {
+                    windowed = true;
+                    w_volume = resolved.fat32_volume_idx;
+                    w_dir = resolved.fat32_entry.first_cluster;
+                    w_pos = resolved.fat32_entry.slot_pos;
+                    w_gen = CursorGen(v, resolved.fat32_entry);
+                    rc = kDirSnapshotOk;
+                }
+            }
         }
         else if (!allow_window || resolved.backend != VfsBackend::Fat32)
             rc = DirSnapshotCollectNode(resolved, entries, count);

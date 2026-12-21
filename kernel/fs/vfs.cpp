@@ -1,6 +1,7 @@
 #include "fs/vfs.h"
 
 #include "arch/x86_64/serial.h"
+#include "drivers/storage/block.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
 #include "fs/mount.h"
@@ -438,11 +439,13 @@ struct VisibleMountResolveState
     const RamfsNode* root;
     const char* path;
     u32 path_len;
-    const MountEntry* best;
+    MountEntry best_copy;
+    MountId best_id;
+    bool has_best;
     u32 best_len;
 };
 
-bool ConsiderVisibleMount(const MountEntry& entry, MountId, void* cookie)
+bool ConsiderVisibleMount(const MountEntry& entry, MountId id, void* cookie)
 {
     auto* st = static_cast<VisibleMountResolveState*>(cookie);
     const u32 mount_len = CStrLen(entry.mount_point);
@@ -458,12 +461,69 @@ bool ConsiderVisibleMount(const MountEntry& entry, MountId, void* cookie)
     {
         return true;
     }
-    st->best = &entry;
+    st->best_copy = entry;
+    st->best_id = id;
+    st->has_best = true;
     st->best_len = mount_len;
     return true;
 }
 
 } // namespace
+
+bool VfsMountResolveVisibleCopy(const RamfsNode* root, const char* path, u64 path_max, MountEntry* out_entry,
+                                const char** out_subpath)
+{
+    if (out_subpath != nullptr)
+    {
+        *out_subpath = nullptr;
+    }
+    if (out_entry != nullptr)
+    {
+        *out_entry = MountEntry{};
+    }
+    if (root == nullptr || path == nullptr || path[0] != '/' || path_max == 0)
+    {
+        return false;
+    }
+
+    VisibleMountResolveState st{};
+    st.root = root;
+    st.path = path;
+    st.best_id = kInvalidMountId;
+    if (!CStrLenBounded(path, path_max, &st.path_len))
+    {
+        return false;
+    }
+    // Reject any `..` traversal component BEFORE mount dispatch so mounted
+    // backends (ext4, FAT32, NTFS, exFAT, DuetFS, RamVol) never receive
+    // parent-directory escape components that bypass VfsLookup's check.
+    if (VfsPathHasTraversal(path, st.path_len))
+    {
+        return false;
+    }
+    VfsMountEnumerate(ConsiderVisibleMount, &st);
+    if (!st.has_best)
+    {
+        return false;
+    }
+    if (out_entry != nullptr)
+    {
+        *out_entry = st.best_copy;
+    }
+    if (out_subpath != nullptr)
+    {
+        if (st.best_len == st.path_len)
+        {
+            *out_subpath = "/";
+        }
+        else
+        {
+            const char* tail = path + st.best_len;
+            *out_subpath = (tail[0] == '\0') ? "/" : tail;
+        }
+    }
+    return true;
+}
 
 const MountEntry* VfsMountResolveVisible(const RamfsNode* root, const char* path, u64 path_max,
                                          const char** out_subpath)
@@ -480,19 +540,22 @@ const MountEntry* VfsMountResolveVisible(const RamfsNode* root, const char* path
     VisibleMountResolveState st{};
     st.root = root;
     st.path = path;
+    st.best_id = kInvalidMountId;
     if (!CStrLenBounded(path, path_max, &st.path_len))
     {
         return nullptr;
     }
-    // Reject any `..` traversal component BEFORE mount dispatch so mounted
-    // backends (ext4, FAT32, NTFS, exFAT, DuetFS, RamVol) never receive
-    // parent-directory escape components that bypass VfsLookup's check.
     if (VfsPathHasTraversal(path, st.path_len))
     {
         return nullptr;
     }
     VfsMountEnumerate(ConsiderVisibleMount, &st);
-    if (st.best == nullptr)
+    if (!st.has_best)
+    {
+        return nullptr;
+    }
+    const MountEntry* entry_ptr = VfsMountEntryById(st.best_id, st.best_copy.mount_seq);
+    if (entry_ptr == nullptr)
     {
         return nullptr;
     }
@@ -508,7 +571,7 @@ const MountEntry* VfsMountResolveVisible(const RamfsNode* root, const char* path
             *out_subpath = (tail[0] == '\0') ? "/" : tail;
         }
     }
-    return st.best;
+    return entry_ptr;
 }
 
 namespace
@@ -571,12 +634,35 @@ bool FillTargetFromMount(const MountEntry* me, const char* sub, VfsBackendTarget
     switch (me->fs_type)
     {
     case FsType::Fat32:
+        if (me->expected_mount_incarnation != 0u || me->expected_block_generation != 0u)
+        {
+            const fat32::Volume* vol = fat32::Fat32Volume(me->block_handle);
+            const u64 inc = (me->expected_mount_incarnation != 0u) ? me->expected_mount_incarnation
+                                                                   : fat32::Fat32VolumeMountIncarnation(vol);
+            if (vol == nullptr || inc == 0u ||
+                !fat32::Fat32VolumeMatchesIdentity(vol, drivers::storage::kBlockHandleInvalid,
+                                                   me->expected_block_generation, inc))
+            {
+                return false;
+            }
+        }
         out_target->backend = VfsBackend::Fat32;
         out_target->handle = me->block_handle;
+        out_target->expected_block_generation = me->expected_block_generation;
+        out_target->expected_mount_incarnation = me->expected_mount_incarnation;
         return VfsJoinSubtreePath("/", sub, 4096u, out_target->backend_path, sizeof(out_target->backend_path));
     case FsType::DuetFs:
+        if (me->expected_block_generation != 0u && me->block_handle != duetfs::kBootHandleSentinel)
+        {
+            if (!drivers::storage::BlockDeviceIsAlive(me->block_handle) ||
+                drivers::storage::BlockDeviceGeneration(me->block_handle) != me->expected_block_generation)
+            {
+                return false;
+            }
+        }
         out_target->backend = VfsBackend::DuetFs;
         out_target->handle = me->block_handle;
+        out_target->expected_block_generation = me->expected_block_generation;
         return VfsJoinSubtreePath("/", sub, 4096u, out_target->backend_path, sizeof(out_target->backend_path));
     case FsType::RamVol:
         out_target->backend = VfsBackend::RamVol;
@@ -1032,16 +1118,16 @@ VfsNode VfsResolve(const RamfsNode* root, const char* path, u64 path_max)
     if (path[0] == '/')
     {
         const char* sub = nullptr;
-        const MountEntry* me = VfsMountResolveVisible(root, path, path_max, &sub);
-        if (me != nullptr && sub != nullptr)
+        MountEntry me{};
+        if (VfsMountResolveVisibleCopy(root, path, path_max, &me, &sub) && sub != nullptr)
         {
-            if (me->fs_type == FsType::RamVol)
+            if (me.fs_type == FsType::RamVol)
             {
                 // Multi-mount RamVol resolution (/run, /tmp, ...): build the
                 // in-volume absolute path from the matched mount_point + sub.
                 char abspath[sizeof(out.ramvol_path)];
                 u32 w = 0;
-                const char* mp = me->mount_point;
+                const char* mp = me.mount_point;
                 while (mp[w] != '\0' && w + 1 < sizeof(abspath))
                 {
                     abspath[w] = mp[w];
@@ -1076,21 +1162,17 @@ VfsNode VfsResolve(const RamfsNode* root, const char* path, u64 path_max)
                 out.backend = VfsBackend::Invalid;
                 return out;
             }
-            const VfsBackendOps* ops = VfsBackendForFsType(me->fs_type);
-            if (ops != nullptr && ops->lookup != nullptr)
+            if (VfsMountLookupEntry(me, sub, &out))
             {
-                if (ops->lookup(me->block_handle, sub, &out))
+                if (me.fs_type == FsType::Smb2 && out.backend == VfsBackend::Smb2)
                 {
-                    if (me->fs_type == FsType::Smb2 && out.backend == VfsBackend::Smb2)
-                    {
-                        out.smb2_read_only = out.smb2_read_only || me->read_only;
-                    }
-                    else if (me->fs_type == FsType::Nfs3 && out.backend == VfsBackend::Nfs3)
-                    {
-                        out.nfs_read_only = out.nfs_read_only || me->read_only;
-                    }
-                    return out;
+                    out.smb2_read_only = out.smb2_read_only || me.read_only;
                 }
+                else if (me.fs_type == FsType::Nfs3 && out.backend == VfsBackend::Nfs3)
+                {
+                    out.nfs_read_only = out.nfs_read_only || me.read_only;
+                }
+                return out;
             }
             // A visible mount matched, but lookup missed / no backend
             // is wired. Falling through to ramfs here would let a
@@ -1244,10 +1326,10 @@ bool VfsMapPathFromNode(const VfsNode& root_node, const char* path, u64 path_max
             if (path[0] == '/')
             {
                 const char* sub = nullptr;
-                const MountEntry* me = VfsMountResolveVisible(root_node.ramfs, path, path_max, &sub);
-                if (me != nullptr && sub != nullptr)
+                MountEntry me{};
+                if (VfsMountResolveVisibleCopy(root_node.ramfs, path, path_max, &me, &sub) && sub != nullptr)
                 {
-                    return FillTargetFromMount(me, sub, out_target);
+                    return FillTargetFromMount(&me, sub, out_target);
                 }
             }
             VfsNode pivoted_root{};
@@ -1289,6 +1371,16 @@ bool VfsMapPathFromNode(const VfsNode& root_node, const char* path, u64 path_max
         {
             return false;
         }
+        if (root_node.expected_mount_incarnation != 0u || root_node.expected_block_generation != 0u)
+        {
+            const u64 inc = (root_node.expected_mount_incarnation != 0u) ? root_node.expected_mount_incarnation
+                                                                         : fat32::Fat32VolumeMountIncarnation(vol);
+            if (inc == 0u || !fat32::Fat32VolumeMatchesIdentity(vol, drivers::storage::kBlockHandleInvalid,
+                                                                root_node.expected_block_generation, inc))
+            {
+                return false;
+            }
+        }
         const char* base = (root_node.backend_path[0] == '/')
                                ? root_node.backend_path
                                : ((root_node.fat32_entry.first_cluster == vol->root_cluster) ? "/" : nullptr);
@@ -1298,10 +1390,21 @@ bool VfsMapPathFromNode(const VfsNode& root_node, const char* path, u64 path_max
         }
         out_target->handle = root_node.fat32_volume_idx;
         out_target->read_only = fat32::Fat32VolumeIsReadOnly(vol);
+        out_target->expected_block_generation = root_node.expected_block_generation;
+        out_target->expected_mount_incarnation = root_node.expected_mount_incarnation;
         return VfsJoinSubtreePath(base, path, path_max, out_target->backend_path, sizeof(out_target->backend_path));
     }
     if (root_node.backend == VfsBackend::DuetFs)
     {
+        if (root_node.expected_block_generation != 0u && root_node.duetfs_block_handle != duetfs::kBootHandleSentinel)
+        {
+            if (!drivers::storage::BlockDeviceIsAlive(root_node.duetfs_block_handle) ||
+                drivers::storage::BlockDeviceGeneration(root_node.duetfs_block_handle) !=
+                    root_node.expected_block_generation)
+            {
+                return false;
+            }
+        }
         const char* base = (root_node.backend_path[0] == '/')
                                ? root_node.backend_path
                                : ((root_node.duetfs_node_id == duetfs::kRootNodeId) ? "/" : nullptr);
@@ -1311,6 +1414,7 @@ bool VfsMapPathFromNode(const VfsNode& root_node, const char* path, u64 path_max
         }
         out_target->handle = root_node.duetfs_block_handle;
         out_target->read_only = false;
+        out_target->expected_block_generation = root_node.expected_block_generation;
         return VfsJoinSubtreePath(base, path, path_max, out_target->backend_path, sizeof(out_target->backend_path));
     }
     if (root_node.backend == VfsBackend::Exfat)
@@ -1429,10 +1533,10 @@ bool VfsMapPathForProcess(const core::Process* proc, const char* path, u64 path_
     if (path[0] == '/')
     {
         const char* sub = nullptr;
-        const MountEntry* me = VfsMountResolveVisible(ramfs_root, path, path_max, &sub);
-        if (me != nullptr && sub != nullptr)
+        MountEntry me{};
+        if (VfsMountResolveVisibleCopy(ramfs_root, path, path_max, &me, &sub) && sub != nullptr)
         {
-            return FillTargetFromMount(me, sub, out_target);
+            return FillTargetFromMount(&me, sub, out_target);
         }
     }
 
@@ -1560,8 +1664,8 @@ bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, con
     auto probe_symlink = [&](const char* candidate, char* target_out, u64 target_cap) -> bool
     {
         const char* sub = nullptr;
-        const MountEntry* me = VfsMountResolveVisible(root, candidate, kSymlinkPathBuf, &sub);
-        if (me == nullptr || sub == nullptr)
+        MountEntry me{};
+        if (!VfsMountResolveVisibleCopy(root, candidate, kSymlinkPathBuf, &me, &sub) || sub == nullptr)
         {
             if (root == RamfsTrustedRoot())
             {
@@ -1580,11 +1684,14 @@ bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, con
                     if (mapped.backend == VfsBackend::DuetFs)
                     {
                         const VfsNode node = VfsResolveFromNode(pivoted_root, candidate, kSymlinkPathBuf);
-                        if (node.backend != VfsBackend::DuetFs || node.duetfs_kind != duetfs::kKindSymlink)
+                        if (node.backend != VfsBackend::DuetFs || node.duetfs_kind != duetfs::kKindSymlink ||
+                            node.duetfs_block_handle != mapped.handle ||
+                            node.expected_block_generation != mapped.expected_block_generation)
                         {
                             return false;
                         }
-                        const auto dev = duetfs::DeviceForMountHandle(node.duetfs_block_handle);
+                        const auto dev =
+                            duetfs::DeviceForMountHandleForGeneration(mapped.handle, mapped.expected_block_generation);
                         if (dev.read == nullptr)
                         {
                             return false;
@@ -1606,13 +1713,13 @@ bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, con
             }
             return false;
         }
-        if (me->fs_type == FsType::RamVol)
+        if (me.fs_type == FsType::RamVol)
         {
             return RamVolReadlink(candidate, target_out, target_cap) >= 0;
         }
-        if (me->fs_type == FsType::DuetFs)
+        if (me.fs_type == FsType::DuetFs)
         {
-            const auto dev = duetfs::DeviceForMountHandle(me->block_handle);
+            const auto dev = duetfs::DeviceForMountHandleForGeneration(me.block_handle, me.expected_block_generation);
             if (dev.read == nullptr)
             {
                 return false;
@@ -1818,11 +1925,13 @@ bool VfsResolvePathFollowingSymlinksForProcess(const core::Process* proc, const 
         if (mapped.backend == VfsBackend::DuetFs)
         {
             const VfsNode node = VfsResolveForProcess(proc, candidate, kSymlinkPathBuf);
-            if (node.backend != VfsBackend::DuetFs || node.duetfs_kind != duetfs::kKindSymlink)
+            if (node.backend != VfsBackend::DuetFs || node.duetfs_kind != duetfs::kKindSymlink ||
+                node.duetfs_block_handle != mapped.handle ||
+                node.expected_block_generation != mapped.expected_block_generation)
             {
                 return false;
             }
-            const auto dev = duetfs::DeviceForMountHandle(node.duetfs_block_handle);
+            const auto dev = duetfs::DeviceForMountHandleForGeneration(mapped.handle, mapped.expected_block_generation);
             if (dev.read == nullptr)
             {
                 return false;

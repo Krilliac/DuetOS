@@ -34,89 +34,110 @@ i64 Fat32ReadFile(const Volume* v, const DirEntry* e, void* out, u64 max)
         KLOG_WARN_A(::duetos::core::LogArea::FS, "fs/fat32", "ReadFile: null arg");
         return -1;
     }
-    if (!ValidateGeometry(*v, kScratchBytes))
+    enum class ReadFileFail : u8
     {
-        KLOG_WARN_A(::duetos::core::LogArea::FS, "fs/fat32", "ReadFile: invalid volume geometry");
-        return -1;
-    }
-    // An identified entry is judged on its LIVE record below (the snapshot may
-    // be stale: an empty-at-lookup file can have grown, a deleted one must
-    // fail); only an entry without a slot identity is trusted as given.
-    if (max == 0 || (e->slot_pos == 0 && (e->size_bytes == 0 || e->first_cluster < 2)))
-        return 0;
-
+        None,
+        StaleOrUnmounted,
+        InvalidGeometry,
+        StaleEntry,
+        IoError,
+    };
+    ReadFileFail fail = ReadFileFail::None;
     u64 failed_lba = 0;
-    bool io_failed = false;
     u64 written = 0;
 
     {
         Fat32VolumeGuard guard(v);
-        u8* const scratch = VolumeScratch(v);
-
-        // `*e` is a snapshot taken under an EARLIER guard hold. A delete plus
-        // a create between then and now can hand its clusters to another
-        // file. For an identified entry (slot_pos != 0) resolve the file
-        // incarnation (slot_pos, slot_gen) again under THIS hold and read its
-        // LIVE chain and size; an incarnation that is gone fails the read
-        // (same rule as Fat32WriteInPlace). An entry without a slot identity
-        // is trusted as given.
-        DirEntry live{};
-        if (e->slot_pos != 0)
+        if (!VolumeIsLiveLocked(v) || !EntryMatchesVolumeMount(*v, *e))
         {
-            internal_write::RecordLoc loc{0, 0, internal_write::kNoOrphan};
-            if (!internal_write::Fat32TrackResolve(*v, e->slot_pos, e->slot_gen, &loc) ||
-                !internal_write::Fat32RecordLoad(*v, loc, &live))
-            {
-                KLOG_WARN_A(::duetos::core::LogArea::FS, "fs/fat32", "ReadFile: stale entry identity");
-                return -1;
-            }
-            e = &live;
-            if (e->size_bytes == 0 || e->first_cluster < 2)
-                return 0;
+            fail = ReadFileFail::StaleOrUnmounted;
         }
-
-        const u64 want = (e->size_bytes < max) ? u64(e->size_bytes) : max;
-        const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
-        u8* dst = static_cast<u8*>(out);
-        u32 cluster = e->first_cluster;
-
-        for (u32 step = 0; step < 65536; ++step)
+        else if (!ValidateGeometry(*v, kScratchBytes))
         {
-            if (cluster < 2 || cluster >= 0x0FFFFFF8u)
-                break;
-            const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
-            const u64 need = want - written;
-            if (need == 0)
-                break;
+            fail = ReadFileFail::InvalidGeometry;
+        }
+        else if (max != 0)
+        {
+            // `*e` is a snapshot taken under an EARLIER guard hold. A delete
+            // plus a create between then and now can hand its clusters to
+            // another file. For an identified entry (slot_pos != 0) resolve
+            // the file incarnation (slot_pos, slot_gen) again under THIS hold
+            // and read its LIVE chain and size; an incarnation that is gone
+            // fails the read (same rule as Fat32WriteInPlace). An entry
+            // without a slot identity is trusted as given.
+            DirEntry live{};
+            if (e->slot_pos != 0)
+            {
+                internal_write::RecordLoc loc{0, 0, internal_write::kNoOrphan};
+                if (!internal_write::Fat32TrackResolve(*v, e->slot_pos, e->slot_gen, &loc) ||
+                    !internal_write::Fat32RecordLoad(*v, loc, &live))
+                {
+                    fail = ReadFileFail::StaleEntry;
+                }
+                else
+                {
+                    e = &live;
+                }
+            }
+            if (fail == ReadFileFail::None && e->size_bytes != 0 && e->first_cluster >= 2)
+            {
+                u8* const scratch = VolumeScratch(v);
+                const u64 want = (e->size_bytes < max) ? u64(e->size_bytes) : max;
+                const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
+                u8* dst = static_cast<u8*>(out);
+                u32 cluster = e->first_cluster;
 
-            // Always stage DMA through direct-mapped per-volume `scratch`
-            // rather than passing caller `dst` directly to BlockDeviceRead.
-            const u64 take = (need < cluster_bytes) ? need : cluster_bytes;
-            if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
-            {
-                failed_lba = lba;
-                io_failed = true;
-                break;
+                for (u32 step = 0; step < 65536; ++step)
+                {
+                    if (cluster < 2 || cluster >= 0x0FFFFFF8u)
+                        break;
+                    const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
+                    const u64 need = want - written;
+                    if (need == 0)
+                        break;
+
+                    // Always stage DMA through direct-mapped per-volume `scratch`
+                    // rather than passing caller `dst` directly to BlockDeviceRead.
+                    const u64 take = (need < cluster_bytes) ? need : cluster_bytes;
+                    if (VolumeBlockRead(*v, lba, v->sectors_per_cluster, scratch) != 0)
+                    {
+                        failed_lba = lba;
+                        fail = ReadFileFail::IoError;
+                        break;
+                    }
+                    for (u64 i = 0; i < take; ++i)
+                        dst[written + i] = scratch[i];
+                    written += take;
+                    if (take < cluster_bytes)
+                        break;
+                    // A link read error fails the read (never a short file).
+                    u32 next = 0;
+                    const FatLink link = ReadFatLink(*v, cluster, &next);
+                    if (link == FatLink::Error)
+                    {
+                        failed_lba = 0;
+                        fail = ReadFileFail::IoError;
+                        break;
+                    }
+                    cluster = (link == FatLink::Next) ? next : 0x0FFFFFFFu;
+                }
             }
-            for (u64 i = 0; i < take; ++i)
-                dst[written + i] = scratch[i];
-            written += take;
-            if (take < cluster_bytes)
-                break;
-            // A link read error fails the read (never a short file).
-            u32 next = 0;
-            const FatLink link = ReadFatLink(*v, cluster, &next);
-            if (link == FatLink::Error)
-            {
-                failed_lba = 0;
-                io_failed = true;
-                break;
-            }
-            cluster = (link == FatLink::Next) ? next : 0x0FFFFFFFu;
         }
     }
 
-    if (io_failed)
+    if (fail == ReadFileFail::StaleOrUnmounted)
+        return -1;
+    if (fail == ReadFileFail::InvalidGeometry)
+    {
+        KLOG_WARN_A(::duetos::core::LogArea::FS, "fs/fat32", "ReadFile: invalid volume geometry");
+        return -1;
+    }
+    if (fail == ReadFileFail::StaleEntry)
+    {
+        KLOG_WARN_A(::duetos::core::LogArea::FS, "fs/fat32", "ReadFile: stale entry identity");
+        return -1;
+    }
+    if (fail == ReadFileFail::IoError)
     {
         KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32", "ReadFile: BlockDeviceRead failed at lba", failed_lba);
         return -1;
@@ -133,6 +154,7 @@ namespace
 struct ClusterCursorEntry
 {
     u64 gen;
+    u64 mount_incarnation;
     u32 block_handle;
     u32 first_cluster;
     u64 cluster_idx;
@@ -155,8 +177,9 @@ VolumeClusterCursorCache g_cluster_caches[kMaxVolumes] = {};
 constinit VolumeClusterCursorCache g_cluster_caches[kMaxVolumes] = {};
 #endif
 
-bool ClusterCursorLookup(const VolumeClusterCursorCache& cache, u32 block_handle, u32 first_cluster, u64 target_idx,
-                         u64 gen, u64* start_idx_out, u32* start_cluster_out, i32* matched_slot_out)
+bool ClusterCursorLookup(const VolumeClusterCursorCache& cache, u64 mount_incarnation, u32 block_handle,
+                         u32 first_cluster, u64 target_idx, u64 gen, u64* start_idx_out, u32* start_cluster_out,
+                         i32* matched_slot_out)
 {
     i32 best_slot = -1;
     u64 best_idx = 0;
@@ -165,7 +188,8 @@ bool ClusterCursorLookup(const VolumeClusterCursorCache& cache, u32 block_handle
     for (u32 i = 0; i < kClusterCursorSlots; ++i)
     {
         const auto& e = cache.slots[i];
-        if (e.gen != gen || e.block_handle != block_handle || e.first_cluster != first_cluster)
+        if (e.gen != gen || e.mount_incarnation != mount_incarnation || e.block_handle != block_handle ||
+            e.first_cluster != first_cluster)
             continue;
         if (e.cluster < 2 || e.cluster >= 0x0FFFFFF8u)
             continue;
@@ -183,8 +207,8 @@ bool ClusterCursorLookup(const VolumeClusterCursorCache& cache, u32 block_handle
     return best_slot >= 0;
 }
 
-void ClusterCursorStore(VolumeClusterCursorCache& cache, i32 matched_slot, u32 block_handle, u32 first_cluster,
-                        u64 final_idx, u32 final_cluster, u64 gen)
+void ClusterCursorStore(VolumeClusterCursorCache& cache, i32 matched_slot, u64 mount_incarnation, u32 block_handle,
+                        u32 first_cluster, u64 final_idx, u32 final_cluster, u64 gen)
 {
     if (final_idx == 0 || final_cluster < 2 || final_cluster >= 0x0FFFFFF8u)
         return;
@@ -193,7 +217,8 @@ void ClusterCursorStore(VolumeClusterCursorCache& cache, i32 matched_slot, u32 b
     if (matched_slot >= 0 && static_cast<u32>(matched_slot) < kClusterCursorSlots)
     {
         const auto& existing = cache.slots[matched_slot];
-        if (existing.gen == gen && existing.block_handle == block_handle && existing.first_cluster == first_cluster)
+        if (existing.gen == gen && existing.mount_incarnation == mount_incarnation &&
+            existing.block_handle == block_handle && existing.first_cluster == first_cluster)
             slot = static_cast<u32>(matched_slot);
     }
 
@@ -220,6 +245,7 @@ void ClusterCursorStore(VolumeClusterCursorCache& cache, i32 matched_slot, u32 b
 
     cache.slots[slot] = ClusterCursorEntry{
         .gen = gen,
+        .mount_incarnation = mount_incarnation,
         .block_handle = block_handle,
         .first_cluster = first_cluster,
         .cluster_idx = final_idx,
@@ -254,37 +280,13 @@ i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
         KLOG_WARN_A(::duetos::core::LogArea::FS, "fs/fat32", "ReadAt: null arg");
         return -1;
     }
-    if (len == 0)
-        return 0;
-    if (offset >= e->size_bytes || e->first_cluster < 2)
-        return 0;
-
-    if (!ValidateGeometry(*v, kScratchBytes))
-    {
-        KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32", "ReadAt: invalid volume geometry, sectors_per_cluster=",
-                      static_cast<u64>(v->sectors_per_cluster));
-        return -1;
-    }
-
-    const u64 max_readable = u64(e->size_bytes) - offset;
-    const u64 want = (max_readable < len) ? max_readable : len;
-    const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
-
-    constexpr u64 kHardMaxChainClusters = 1048576ULL;
-    const u32 vol_clusters = VolumeDataClusterCount(v->total_sectors, v->data_start_sector, v->sectors_per_cluster);
-    const u64 max_clusters =
-        (vol_clusters != 0 && u64(vol_clusters) < kHardMaxChainClusters) ? u64(vol_clusters) : kHardMaxChainClusters;
-    const u64 skip_clusters = offset / cluster_bytes;
-    if (skip_clusters >= max_clusters)
-    {
-        KLOG_WARN_AV(::duetos::core::LogArea::FS, "fs/fat32",
-                     "ReadAt: skip_clusters exceeds cap; skip_clusters=", skip_clusters);
-        return -1;
-    }
 
     enum class ReadAtFail : u8
     {
         None,
+        StaleOrUnmounted,
+        InvalidGeometry,
+        SkipExceedsCap,
         ChainEndedEarly,
         IoError,
     };
@@ -294,69 +296,57 @@ i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
 
     {
         Fat32VolumeGuard guard(v);
-        u8* const scratch = VolumeScratch(v);
-        VolumeClusterCursorCache& cache = g_cluster_caches[VolumeSlotIndex(v)];
-
-        const u64 gen_before = AtomicLoadAcquire(&cache.gen);
-        u64 cur_idx = 0;
-        u32 cluster = e->first_cluster;
-        i32 matched_slot = -1;
-        (void)ClusterCursorLookup(cache, v->block_handle, e->first_cluster, skip_clusters, gen_before, &cur_idx,
-                                  &cluster, &matched_slot);
-
-        while (cur_idx < skip_clusters)
+        if (!VolumeIsLiveLocked(v) || !EntryMatchesVolumeMount(*v, *e))
         {
-            if (cluster < 2 || cluster >= 0x0FFFFFF8u)
-            {
-                fail = ReadAtFail::ChainEndedEarly;
-                fail_val = static_cast<u64>(cluster);
-                break;
-            }
-            u32 next = 0;
-            const FatLink link = ReadFatLink(*v, cluster, &next);
-            if (link == FatLink::Error)
-            {
-                fail = ReadAtFail::IoError;
-                fail_val = 0;
-                break;
-            }
-            cluster = (link == FatLink::Next) ? next : 0x0FFFFFFFu;
-            ++cur_idx;
+            fail = ReadAtFail::StaleOrUnmounted;
         }
-
-        if (fail == ReadAtFail::None)
+        else if (len == 0 || offset >= e->size_bytes || e->first_cluster < 2)
         {
-            auto* dst = static_cast<u8*>(out);
-            u64 in_cluster_off = offset % cluster_bytes;
-            u64 last_valid_idx = cur_idx;
-            u32 last_valid_cluster = cluster;
-            bool have_valid_cursor = (cluster >= 2 && cluster < 0x0FFFFFF8u);
+            // Live mount, matched incarnation, nothing to read.
+        }
+        else if (!ValidateGeometry(*v, kScratchBytes))
+        {
+            fail = ReadAtFail::InvalidGeometry;
+            fail_val = static_cast<u64>(v->sectors_per_cluster);
+        }
+        else
+        {
+            const u64 max_readable = u64(e->size_bytes) - offset;
+            const u64 want = (max_readable < len) ? max_readable : len;
+            const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
 
-            for (u64 step = 0; step < max_clusters && written < want; ++step)
+            constexpr u64 kHardMaxChainClusters = 1048576ULL;
+            const u32 vol_clusters =
+                VolumeDataClusterCount(v->total_sectors, v->data_start_sector, v->sectors_per_cluster);
+            const u64 max_clusters = (vol_clusters != 0 && u64(vol_clusters) < kHardMaxChainClusters)
+                                         ? u64(vol_clusters)
+                                         : kHardMaxChainClusters;
+            const u64 skip_clusters = offset / cluster_bytes;
+            if (skip_clusters >= max_clusters)
             {
-                if (cluster < 2 || cluster >= 0x0FFFFFF8u)
-                    break;
-                last_valid_idx = cur_idx;
-                last_valid_cluster = cluster;
-                have_valid_cursor = true;
+                fail = ReadAtFail::SkipExceedsCap;
+                fail_val = skip_clusters;
+            }
+            else
+            {
+                u8* const scratch = VolumeScratch(v);
+                VolumeClusterCursorCache& cache = g_cluster_caches[VolumeSlotIndex(v)];
 
-                const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
-                const u64 avail_in_cluster = cluster_bytes - in_cluster_off;
-                const u64 need = want - written;
-                const u64 take = (avail_in_cluster < need) ? avail_in_cluster : need;
+                const u64 gen_before = AtomicLoadAcquire(&cache.gen);
+                u64 cur_idx = 0;
+                u32 cluster = e->first_cluster;
+                i32 matched_slot = -1;
+                (void)ClusterCursorLookup(cache, v->mount_incarnation, v->block_handle, e->first_cluster, skip_clusters,
+                                          gen_before, &cur_idx, &cluster, &matched_slot);
 
-                if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
+                while (cur_idx < skip_clusters)
                 {
-                    fail = ReadAtFail::IoError;
-                    fail_val = lba;
-                    break;
-                }
-                for (u64 i = 0; i < take; ++i)
-                    dst[written + i] = scratch[in_cluster_off + i];
-                written += take;
-                in_cluster_off = 0;
-                if (written < want)
-                {
+                    if (cluster < 2 || cluster >= 0x0FFFFFF8u)
+                    {
+                        fail = ReadAtFail::ChainEndedEarly;
+                        fail_val = static_cast<u64>(cluster);
+                        break;
+                    }
                     u32 next = 0;
                     const FatLink link = ReadFatLink(*v, cluster, &next);
                     if (link == FatLink::Error)
@@ -368,17 +358,78 @@ i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
                     cluster = (link == FatLink::Next) ? next : 0x0FFFFFFFu;
                     ++cur_idx;
                 }
-            }
 
-            if (fail == ReadAtFail::None && have_valid_cursor && last_valid_idx > 0 &&
-                AtomicLoadAcquire(&cache.gen) == gen_before)
-            {
-                ClusterCursorStore(cache, matched_slot, v->block_handle, e->first_cluster, last_valid_idx,
-                                   last_valid_cluster, gen_before);
+                if (fail == ReadAtFail::None)
+                {
+                    auto* dst = static_cast<u8*>(out);
+                    u64 in_cluster_off = offset % cluster_bytes;
+                    u64 last_valid_idx = cur_idx;
+                    u32 last_valid_cluster = cluster;
+                    bool have_valid_cursor = (cluster >= 2 && cluster < 0x0FFFFFF8u);
+
+                    for (u64 step = 0; step < max_clusters && written < want; ++step)
+                    {
+                        if (cluster < 2 || cluster >= 0x0FFFFFF8u)
+                            break;
+                        last_valid_idx = cur_idx;
+                        last_valid_cluster = cluster;
+                        have_valid_cursor = true;
+
+                        const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
+                        const u64 avail_in_cluster = cluster_bytes - in_cluster_off;
+                        const u64 need = want - written;
+                        const u64 take = (avail_in_cluster < need) ? avail_in_cluster : need;
+
+                        if (VolumeBlockRead(*v, lba, v->sectors_per_cluster, scratch) != 0)
+                        {
+                            fail = ReadAtFail::IoError;
+                            fail_val = lba;
+                            break;
+                        }
+                        for (u64 i = 0; i < take; ++i)
+                            dst[written + i] = scratch[in_cluster_off + i];
+                        written += take;
+                        in_cluster_off = 0;
+                        if (written < want)
+                        {
+                            u32 next = 0;
+                            const FatLink link = ReadFatLink(*v, cluster, &next);
+                            if (link == FatLink::Error)
+                            {
+                                fail = ReadAtFail::IoError;
+                                fail_val = 0;
+                                break;
+                            }
+                            cluster = (link == FatLink::Next) ? next : 0x0FFFFFFFu;
+                            ++cur_idx;
+                        }
+                    }
+
+                    if (fail == ReadAtFail::None && have_valid_cursor && last_valid_idx > 0 &&
+                        AtomicLoadAcquire(&cache.gen) == gen_before)
+                    {
+                        ClusterCursorStore(cache, matched_slot, v->mount_incarnation, v->block_handle, e->first_cluster,
+                                           last_valid_idx, last_valid_cluster, gen_before);
+                    }
+                }
             }
         }
     }
 
+    if (fail == ReadAtFail::StaleOrUnmounted)
+        return -1;
+    if (fail == ReadAtFail::InvalidGeometry)
+    {
+        KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32",
+                      "ReadAt: invalid volume geometry, sectors_per_cluster=", fail_val);
+        return -1;
+    }
+    if (fail == ReadAtFail::SkipExceedsCap)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::FS, "fs/fat32",
+                     "ReadAt: skip_clusters exceeds cap; skip_clusters=", fail_val);
+        return -1;
+    }
     if (fail == ReadAtFail::ChainEndedEarly)
     {
         KLOG_WARN_AV(::duetos::core::LogArea::FS, "fs/fat32",
@@ -401,62 +452,84 @@ bool Fat32ReadFileStream(const Volume* v, const DirEntry* e, ReadChunkCb cb, voi
         KLOG_WARN_A(::duetos::core::LogArea::FS, "fs/fat32", "ReadFileStream: null arg");
         return false;
     }
-    if (e->size_bytes == 0 || e->first_cluster < 2)
-        return true;
-    if (!ValidateGeometry(*v, kScratchBytes))
-    {
-        KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32",
-                      "ReadFileStream: invalid volume geometry; sectors=", static_cast<u64>(v->sectors_per_cluster));
-        return false;
-    }
 
-    u64 failed_lba = 0;
-    bool io_failed = false;
+    enum class StreamFail : u8
+    {
+        None,
+        StaleOrUnmounted,
+        InvalidGeometry,
+        IoError,
+    };
+    StreamFail fail = StreamFail::None;
+    u64 fail_val = 0;
 
     {
         Fat32VolumeGuard guard(v);
-        u8* const scratch = VolumeScratch(v);
-
-        const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
-        u64 remaining = e->size_bytes;
-        u32 cluster = e->first_cluster;
-
-        for (u32 step = 0; step < 65536; ++step)
+        if (!VolumeIsLiveLocked(v) || !EntryMatchesVolumeMount(*v, *e))
         {
-            if (cluster < 2 || cluster >= 0x0FFFFFF8u)
-                break;
-            if (remaining == 0)
-                break;
+            fail = StreamFail::StaleOrUnmounted;
+        }
+        else if (e->size_bytes == 0 || e->first_cluster < 2)
+        {
+            // Live mount, matched incarnation, empty file.
+        }
+        else if (!ValidateGeometry(*v, kScratchBytes))
+        {
+            fail = StreamFail::InvalidGeometry;
+            fail_val = static_cast<u64>(v->sectors_per_cluster);
+        }
+        else
+        {
+            u8* const scratch = VolumeScratch(v);
+            const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
+            u64 remaining = e->size_bytes;
+            u32 cluster = e->first_cluster;
 
-            const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
-            if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
+            for (u32 step = 0; step < 65536; ++step)
             {
-                failed_lba = lba;
-                io_failed = true;
-                break;
+                if (cluster < 2 || cluster >= 0x0FFFFFF8u)
+                    break;
+                if (remaining == 0)
+                    break;
+
+                const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
+                if (VolumeBlockRead(*v, lba, v->sectors_per_cluster, scratch) != 0)
+                {
+                    fail_val = lba;
+                    fail = StreamFail::IoError;
+                    break;
+                }
+                const u64 chunk = (remaining < cluster_bytes) ? remaining : cluster_bytes;
+                if (!cb(scratch, chunk, ctx))
+                    return true; // caller asked us to stop — not an error
+                remaining -= chunk;
+                if (remaining == 0)
+                    break;
+                u32 next = 0;
+                const FatLink link = ReadFatLink(*v, cluster, &next);
+                if (link == FatLink::Error)
+                {
+                    fail_val = 0;
+                    fail = StreamFail::IoError;
+                    break;
+                }
+                cluster = (link == FatLink::Next) ? next : 0x0FFFFFFFu;
             }
-            const u64 chunk = (remaining < cluster_bytes) ? remaining : cluster_bytes;
-            if (!cb(scratch, chunk, ctx))
-                return true; // caller asked us to stop — not an error
-            remaining -= chunk;
-            if (remaining == 0)
-                break;
-            u32 next = 0;
-            const FatLink link = ReadFatLink(*v, cluster, &next);
-            if (link == FatLink::Error)
-            {
-                failed_lba = 0;
-                io_failed = true;
-                break;
-            }
-            cluster = (link == FatLink::Next) ? next : 0x0FFFFFFFu;
         }
     }
 
-    if (io_failed)
+    if (fail == StreamFail::StaleOrUnmounted)
+        return false;
+    if (fail == StreamFail::InvalidGeometry)
+    {
+        KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32",
+                      "ReadFileStream: invalid volume geometry; sectors=", fail_val);
+        return false;
+    }
+    if (fail == StreamFail::IoError)
     {
         KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32", "ReadFileStream: BlockDeviceRead failed at lba",
-                      failed_lba);
+                      fail_val);
         return false;
     }
     return true;

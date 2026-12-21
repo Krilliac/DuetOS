@@ -951,6 +951,11 @@ struct Process
         const fs::RamfsNode* ramfs_node; // valid iff kind == Ramfs
         u32 fat32_volume_idx;            // valid iff kind == Fat32
         fs::fat32::DirEntry fat32_entry; // valid iff kind == Fat32 (snapshot at open time)
+        // Pinned mount identity captured at open / create time (0 = unpinned):
+        // validates FAT32 volume incarnation + block generation and DuetFS
+        // block generation on every subsequent handle operation.
+        u32 expected_block_gen;
+        u64 expected_mount_incarnation;
         // DuetFs-backed handle. `block_handle` indexes the kernel
         // block-device table (or kBootHandleSentinel for the boot
         // RAM volume); `node_id` is the resolved DuetFS inode id;

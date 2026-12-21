@@ -2294,6 +2294,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ring.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_event.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ep_recover.cpp"
 )
 
 # DirectInput8 gamepad enumeration, capabilities, and DIJOYSTATE/2 ABI mapping.
@@ -2708,6 +2709,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ring.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_event.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ep_recover.cpp"
 )
 target_link_libraries(test_storage_acpi_usb_hardening PRIVATE Threads::Threads)
 
@@ -6255,6 +6257,7 @@ host_kernel_function(w2k_installer_duetfs_probe fs/installer.cpp "const fat32::V
 host_kernel_function(w2k_boot_slot_accounting diag/heartbeat.cpp "::duetos::fs::updater::UpdateStatus BootSlotTransition" w2k_boot_slot_transition)
 host_kernel_function(w2k_boot_slot_accounting diag/heartbeat.cpp "bool BootSlotNoVolumeHandled" w2k_boot_slot_no_volume)
 host_kernel_function(w2k_boot_slot_accounting fs/installer.cpp "bool BootSlotLayoutPresent" w2k_boot_slot_layout_present)
+host_kernel_function(w2k_boot_slot_accounting fs/installer.cpp "bool BootSlotLayoutPresentBestEffort" w2k_boot_slot_layout_present_best_effort)
 
 # w2r: sealing lane slice 1 - the system-reserved path gate inside the FAT32
 # mutators (fs/system_reserved.{h,cpp}, fs/fat32_reserved.cpp). Real FAT32 on
@@ -6886,7 +6889,7 @@ host_kernel_function(
 # w3c-4: xHCI event router (B12 Command Completions reach WaitCmdCompletion from any consumer), side cache evicts oldest (B33), short control-IN copies only received bytes (B32), Disable Slot checks its completion (U24), RNDIS RX walker rejects wrapping msg_len (B17), reused command/transfer TRB slots ignore stale cached completions. Real xhci_{ring,event,xfer,control}.cpp + rndis_rx.h.
 add_host_test(xhci_event_router_w3c4)
 target_compile_definitions(test_xhci_event_router_w3c4 PRIVATE DUETOS_HOST_TEST=1)
-target_sources(test_xhci_event_router_w3c4 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ring.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_event.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_control.cpp")
+target_sources(test_xhci_event_router_w3c4 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ring.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_event.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_control.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ep_recover.cpp")
 # w3c-4 (cont.): USB-net drivers - free net-stack slot + bind back-out (B29), timed-out TX keeps its buffer (B30), RNDIS MaxTransferSize advertise/cap (B31), CDC Union comm iface (B47), half-allocated DMA pair freed (B48). Real cdc_ecm.cpp + rndis.cpp.
 add_host_test(usbnet_w3c4)
 target_compile_definitions(test_usbnet_w3c4 PRIVATE DUETOS_HOST_TEST=1)
@@ -9701,3 +9704,102 @@ host_kernel_function(
     "bool SetupPerThreadTlsCommitted"
     dlc_setup_per_thread_tls_committed
 )
+
+# L15 (block-cookie-leak): a partition view's cookie is a value, not a heap
+# object, so a full registry or an unregister leaks nothing (real block.cpp
+# with a counting KMalloc/KFree shim).
+if(NOT MSVC)
+add_host_test(block_partition_cookie)
+target_compile_definitions(test_block_partition_cookie PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1)
+target_sources(test_block_partition_cookie PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/block.cpp")
+host_kernel_function(block_partition_cookie fs/installer.cpp "Status PlanLayout" l15_installer_plan_layout)
+endif()
+
+# L15 (gpt-no-reprobe-after-settle): the frozen-selection tamper case runs in
+# its own process (the freeze is one-way and process-wide), built from the
+# system_volume_w2r source; the w2r binary runs the frozen contradiction case
+# last.
+add_executable(test_system_volume_frozen_tamper_l15 test_system_volume_w2r.cpp)
+target_link_libraries(test_system_volume_frozen_tamper_l15 PRIVATE host_test_helper Threads::Threads)
+add_test(NAME system_volume_frozen_tamper_l15 COMMAND test_system_volume_frozen_tamper_l15)
+target_compile_definitions(
+    test_system_volume_frozen_tamper_l15
+    PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1 DUETOS_L15_FROZEN_TAMPER=1
+)
+target_sources(
+    test_system_volume_frozen_tamper_l15
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_reserved.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_volume.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+)
+
+# L15 (bulk-out-timeout-no-reclaim, part a): xHCI endpoint reclaim sequencer
+# and XhciEndpointRecover over a fake command / event ring (Stop / Reset
+# Endpoint / Set TR Dequeue, orphan purge, CLEAR_FEATURE after a halt).
+add_host_test(xhci_ep_recover)
+target_compile_definitions(test_xhci_ep_recover PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_xhci_ep_recover
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ring.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_event.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_control.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ep_recover.cpp"
+)
+
+# L15 (xhci-disable-slot-and-shutdown-leaks): controller-wide frame visitor
+# (what XhciShutdown frees), the bounded auto-restart decision, and a failed
+# Disable Slot posting exactly one controller-reset request (none when the
+# controller vanished). Real xhci_{ring,event,xfer,control,ep_recover}.cpp.
+# GCC/Clang __atomic builtins in the test body, so skipped under cl.exe.
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+add_host_test(xhci_controller_frames)
+target_compile_definitions(test_xhci_controller_frames PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_xhci_controller_frames
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ring.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_event.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_control.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ep_recover.cpp"
+)
+endif()
+
+# L15 (usb-msc-unwired): USB mass storage Bulk-Only command engine over a
+# mocked BOT stick (identify, chunked READ/WRITE(10)/(16), CSW / data-phase
+# STALL, Reset Recovery, lost / wedged sessions fail closed, no-disk-write).
+add_host_test(usb_msc_bot)
+target_compile_definitions(test_usb_msc_bot PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_usb_msc_bot
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/msc_bot.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/msc_scsi.cpp"
+)
+
+# L15 (#33): real msc_usb.cpp lifecycle & race tests (timed-out detach frame
+# lifetime, early-unplug quarantine reclaim, bounded detach_pending fallback,
+# non-AC64 >4 GiB rejection, medium-change re-identify, multi-controller tokens).
+# GCC/Clang __atomic builtins in msc_usb.cpp, so skipped under cl.exe.
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+add_host_test(usb_msc_lifecycle)
+target_compile_definitions(test_usb_msc_lifecycle PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_usb_msc_lifecycle
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/msc_usb.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/msc_bot.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/msc_scsi.cpp"
+)
+target_link_libraries(test_usb_msc_lifecycle PRIVATE Threads::Threads)
+endif()

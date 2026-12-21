@@ -1247,8 +1247,8 @@ void CmdFatcat(u32 argc, char** argv)
         ConsoleWriteln("FATCAT: NO SUCH VOLUME");
         return;
     }
-    const fat::DirEntry* e = fat::Fat32FindInRoot(v, name);
-    if (e == nullptr)
+    fat::DirEntry e{};
+    if (!fat::Fat32FindInRootCopy(v, name, &e))
     {
         ConsoleWrite("FATCAT: NO SUCH FILE: ");
         ConsoleWriteln(name);
@@ -1261,7 +1261,7 @@ void CmdFatcat(u32 argc, char** argv)
     };
     StreamCtx ctx{0, false};
     const bool ok = fat::Fat32ReadFileStream(
-        v, e,
+        v, &e,
         [](const duetos::u8* data, duetos::u64 len, void* cx) -> bool
         {
             auto* s = static_cast<StreamCtx*>(cx);

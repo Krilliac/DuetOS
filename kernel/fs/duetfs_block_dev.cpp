@@ -141,7 +141,14 @@ i32 BlockHandleRead(void* cookie, u32 lba, u8* dst)
     {
         return -1;
     }
-    const u32 handle = static_cast<u32>(reinterpret_cast<uptr>(cookie));
+    const u64 raw = static_cast<u64>(reinterpret_cast<uptr>(cookie));
+    const u32 handle = static_cast<u32>(raw & 0xFFFFFFFFull);
+    const u32 expected_gen = static_cast<u32>(raw >> 32);
+    if (expected_gen != 0u && (!drivers::storage::BlockDeviceIsAlive(handle) ||
+                               drivers::storage::BlockDeviceGeneration(handle) != expected_gen))
+    {
+        return -1;
+    }
     const u32 ssz = drivers::storage::BlockDeviceSectorSize(handle);
     if (ssz == 0 || (kBlockSize % ssz) != 0)
     {
@@ -159,7 +166,10 @@ i32 BlockHandleRead(void* cookie, u32 lba, u8* dst)
     {
         return -1;
     }
-    const i32 rc = drivers::storage::BlockDeviceRead(handle, sector_lba, sectors_per_block, g_block_io_bounce);
+    const i32 rc = (expected_gen != 0u)
+                       ? drivers::storage::BlockDeviceReadForGeneration(handle, expected_gen, sector_lba,
+                                                                        sectors_per_block, g_block_io_bounce)
+                       : drivers::storage::BlockDeviceRead(handle, sector_lba, sectors_per_block, g_block_io_bounce);
     if (rc != 0)
     {
         return rc;
@@ -177,7 +187,14 @@ i32 BlockHandleWrite(void* cookie, u32 lba, const u8* src)
     {
         return -1;
     }
-    const u32 handle = static_cast<u32>(reinterpret_cast<uptr>(cookie));
+    const u64 raw = static_cast<u64>(reinterpret_cast<uptr>(cookie));
+    const u32 handle = static_cast<u32>(raw & 0xFFFFFFFFull);
+    const u32 expected_gen = static_cast<u32>(raw >> 32);
+    if (expected_gen != 0u && (!drivers::storage::BlockDeviceIsAlive(handle) ||
+                               drivers::storage::BlockDeviceGeneration(handle) != expected_gen))
+    {
+        return -1;
+    }
     const u32 ssz = drivers::storage::BlockDeviceSectorSize(handle);
     if (ssz == 0 || (kBlockSize % ssz) != 0)
     {
@@ -199,7 +216,10 @@ i32 BlockHandleWrite(void* cookie, u32 lba, const u8* src)
     {
         g_block_io_bounce[i] = src[i];
     }
-    return drivers::storage::BlockDeviceWrite(handle, sector_lba, sectors_per_block, g_block_io_bounce);
+    return (expected_gen != 0u)
+               ? drivers::storage::BlockDeviceWriteForGeneration(handle, expected_gen, sector_lba, sectors_per_block,
+                                                                 g_block_io_bounce)
+               : drivers::storage::BlockDeviceWrite(handle, sector_lba, sectors_per_block, g_block_io_bounce);
 }
 
 // ---- Metadata lock ----------------------------------------------------
@@ -299,8 +319,14 @@ Device MakeMemoryDevice(u8* buf, usize len, bool read_only)
     };
 }
 
-Device MakeBlockHandleDevice(u32 block_handle)
+Device MakeBlockHandleDeviceImpl(u32 block_handle, bool check_gen, u32 expected_generation)
 {
+    static_assert(sizeof(uptr) >= sizeof(u64), "block-handle cookie encodes (generation<<32)|handle");
+    if (check_gen && (expected_generation == 0u || !drivers::storage::BlockDeviceIsAlive(block_handle) ||
+                      drivers::storage::BlockDeviceGeneration(block_handle) != expected_generation))
+    {
+        return Device{nullptr, 0, 1, nullptr, nullptr};
+    }
     const u32 ssz = drivers::storage::BlockDeviceSectorSize(block_handle);
     const u64 sector_count = drivers::storage::BlockDeviceSectorCount(block_handle);
     if (ssz == 0 || (kBlockSize % ssz) != 0 || sector_count == 0)
@@ -316,13 +342,24 @@ Device MakeBlockHandleDevice(u32 block_handle)
     // Clamp to u32::MAX rather than silently truncating >16 TiB devices.
     const u32 block_count = (blocks64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<u32>(blocks64);
     const bool read_only = !drivers::storage::BlockDeviceIsWritable(block_handle);
+    const u64 cookie_val = (static_cast<u64>(check_gen ? expected_generation : 0u) << 32) | block_handle;
     return Device{
-        .cookie = reinterpret_cast<void*>(static_cast<uptr>(block_handle)),
+        .cookie = reinterpret_cast<void*>(static_cast<uptr>(cookie_val)),
         .block_count = block_count,
         .read_only = read_only ? 1u : 0u,
         .read = &BlockHandleRead,
         .write = &BlockHandleWrite,
     };
+}
+
+Device MakeBlockHandleDevice(u32 block_handle)
+{
+    return MakeBlockHandleDeviceImpl(block_handle, /*check_gen=*/false, 0u);
+}
+
+Device MakeBlockHandleDeviceForGeneration(u32 block_handle, u32 expected_generation)
+{
+    return MakeBlockHandleDeviceImpl(block_handle, /*check_gen=*/true, expected_generation);
 }
 
 bool ProbeBlockHandle(u32 block_handle)

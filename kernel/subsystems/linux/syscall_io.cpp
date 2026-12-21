@@ -574,6 +574,7 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
             // another holder meanwhile can never redirect this write.
             entry.slot_pos = snapshot.vfs_object;
             entry.slot_gen = snapshot.vfs_generation;
+            entry.mount_incarnation = fat_live.mount_incarnation;
         }
         // GAP: the size check above, this overwrite and the Fat32AppendAtSlot
         // below run in separate volume-lock holds, so a truncate by another

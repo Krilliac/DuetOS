@@ -420,9 +420,9 @@ call sites remain in `kernel/`).
   (3) physical-hardware cable pull/insert soak validation; (4) downstream
   USB hub status-change interrupt endpoint is configured but never primed or
   polled, so hotplug behind hubs is not detected (backlog:
-  `drivers-net-usb:hub-downstream-hotplug`). Also open: block cookie leak on
-  `BlockDeviceRegister` failure (backlog:
-  `gap-error-path-resource-leaks:block-cookie-leak`).
+  `drivers-net-usb:hub-downstream-hotplug`); (5) volumes the post-settle
+  storage watcher adopts are not mounted under `/disk/N` until the VFS mount
+  table takes a lock (`fs/system_volume.cpp` GAP).
 
 ### Ownership write-chokepoint — populate the registry + flip to Deny
 

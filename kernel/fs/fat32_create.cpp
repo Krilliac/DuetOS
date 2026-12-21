@@ -458,7 +458,7 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
                 for (u64 i = 0; i < chunk; ++i)
                     scratch[i] = src[written + i];
             }
-            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
+            if (VolumeBlockWrite(*v, lba, v->sectors_per_cluster, scratch) != 0)
             {
                 FreeClusterChain(*v, first_cluster);
                 return -1;
@@ -504,7 +504,7 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
     // All records live inside one sector (guaranteed by
     // FindFreeRunInDir for the common v0 case with ≤ 16 slots
     // per sector).
-    if (drivers::storage::BlockDeviceRead(v->block_handle, slot_lba, 1, scratch) != 0)
+    if (VolumeBlockRead(*v, slot_lba, 1, scratch) != 0)
     {
         if (first_cluster != 0)
             FreeClusterChain(*v, first_cluster);
@@ -556,7 +556,7 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
     {
         scratch[past_end] = 0x00;
     }
-    if (drivers::storage::BlockDeviceWrite(v->block_handle, slot_lba, 1, scratch) != 0)
+    if (VolumeBlockWrite(*v, slot_lba, 1, scratch) != 0)
     {
         // The failed write may still reach the media (a timeout): the record
         // may name the chain, so freeing it could alias a later file. Leak.
@@ -688,7 +688,7 @@ bool SeedDotEntries(const Volume& v, u32 new_dir_cluster, u32 parent_cluster)
     dotdot[20] = static_cast<u8>((dotdot_cluster >> 16) & 0xFF);
     dotdot[21] = static_cast<u8>((dotdot_cluster >> 24) & 0xFF);
 
-    return drivers::storage::BlockDeviceWrite(v.block_handle, lba, 1, scratch) == 0;
+    return VolumeBlockWrite(v, lba, 1, scratch) == 0;
 }
 
 // Write a directory-slot SFN (+ optional LFN fragments) that
@@ -745,7 +745,7 @@ bool PlantDirEntry(const Volume& v, u32 dir_cluster, const char* name, u32 first
     if (!ReserveRunInDir(v, dir_cluster, slots_needed, &slot_lba, &slot_off))
         return false;
     u8* const scratch = VolumeScratch(&v);
-    if (drivers::storage::BlockDeviceRead(v.block_handle, slot_lba, 1, scratch) != 0)
+    if (VolumeBlockRead(v, slot_lba, 1, scratch) != 0)
         return false;
     bool consumed_eod = false;
     for (u32 s = 0; s < slots_needed; ++s)
@@ -792,7 +792,7 @@ bool PlantDirEntry(const Volume& v, u32 dir_cluster, const char* name, u32 first
     }
     if (record_write_issued != nullptr)
         *record_write_issued = true;
-    return drivers::storage::BlockDeviceWrite(v.block_handle, slot_lba, 1, scratch) == 0;
+    return VolumeBlockWrite(v, slot_lba, 1, scratch) == 0;
 }
 
 // True if a directory's cluster chain contains ANY entry beyond
@@ -827,9 +827,11 @@ bool DirHasOnlyDots(const Volume& v, u32 dir_cluster)
 
 i64 Fat32CreateInRoot(const Volume* v, const char* name, const void* buf, u64 len)
 {
-    if (v == nullptr || v->read_only)
+    if (v == nullptr)
         return -1;
     Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v))
+        return -1;
     if (Fat32ReservedPathRefused(*v, name))
         return -1;
     internal::Fat32InvalidatePathCache(v);
@@ -841,9 +843,11 @@ i64 Fat32CreateInRoot(const Volume* v, const char* name, const void* buf, u64 le
 
 i64 Fat32CreateAtPath(const Volume* v, const char* path, const void* buf, u64 len)
 {
-    if (v == nullptr || v->read_only || path == nullptr)
+    if (v == nullptr || path == nullptr)
         return -1;
     Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v))
+        return -1;
     if (Fat32ReservedPathRefused(*v, path))
         return -1;
     internal::Fat32InvalidatePathCache(v);
@@ -859,9 +863,11 @@ i64 Fat32CreateAtPath(const Volume* v, const char* path, const void* buf, u64 le
 
 bool Fat32DeleteInRoot(const Volume* v, const char* name)
 {
-    if (v == nullptr || v->read_only)
+    if (v == nullptr)
         return false;
     Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v))
+        return false;
     if (Fat32ReservedPathRefused(*v, name))
         return false;
     internal::Fat32InvalidatePathCache(v);
@@ -874,9 +880,11 @@ bool Fat32DeleteInRoot(const Volume* v, const char* name)
 
 bool Fat32DeleteAtPath(const Volume* v, const char* path)
 {
-    if (v == nullptr || v->read_only || path == nullptr)
+    if (v == nullptr || path == nullptr)
         return false;
     Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v))
+        return false;
     if (Fat32ReservedPathRefused(*v, path))
         return false;
     internal::Fat32InvalidatePathCache(v);
@@ -895,11 +903,11 @@ bool Fat32DeleteAtPath(const Volume* v, const char* path)
 
 bool Fat32MkdirAtPath(const Volume* v, const char* path)
 {
-    if (v == nullptr || v->read_only || path == nullptr)
-        return false;
-    if (!ValidateGeometry(*v, kScratchBytes))
+    if (v == nullptr || path == nullptr)
         return false;
     Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v) || !ValidateGeometry(*v, kScratchBytes))
+        return false;
     if (Fat32ReservedPathRefused(*v, path))
         return false;
     internal::Fat32InvalidatePathCache(v);
@@ -941,11 +949,11 @@ bool Fat32MkdirAtPath(const Volume* v, const char* path)
 
 bool Fat32RmdirAtPath(const Volume* v, const char* path)
 {
-    if (v == nullptr || v->read_only || path == nullptr)
-        return false;
-    if (!ValidateGeometry(*v, kScratchBytes))
+    if (v == nullptr || path == nullptr)
         return false;
     Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v) || !ValidateGeometry(*v, kScratchBytes))
+        return false;
     if (Fat32ReservedPathRefused(*v, path))
         return false;
     internal::Fat32InvalidatePathCache(v);
@@ -970,10 +978,11 @@ bool Fat32RmdirAtPath(const Volume* v, const char* path)
 Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume* v, const char* final_path, const char* staging_path,
                                                    const void* buf, u64 len)
 {
-    if (v == nullptr || v->read_only || final_path == nullptr || staging_path == nullptr ||
-        (buf == nullptr && len != 0))
+    if (v == nullptr || final_path == nullptr || staging_path == nullptr || (buf == nullptr && len != 0))
         return Fat32ReplaceStatus::Invalid;
     Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v))
+        return Fat32ReplaceStatus::Invalid;
     // Nothing is touched yet, so a refusal reports the old final as preserved.
     if (Fat32ReservedPathRefused(*v, final_path) || Fat32ReservedPathRefused(*v, staging_path))
         return Fat32ReplaceStatus::OldPreserved;
@@ -1132,9 +1141,11 @@ bool PathIEqualTrimmed(const char* a, const char* b)
 // Fat32EntryAtSlot keeps resolving the identity they hold.
 bool Fat32RenameAtPathImpl(const Volume* v, const char* src_path, const char* dst_path, bool allow_overwrite)
 {
-    if (v == nullptr || v->read_only || src_path == nullptr || dst_path == nullptr)
+    if (v == nullptr || src_path == nullptr || dst_path == nullptr)
         return false;
     Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v))
+        return false;
     // Moving a reserved file away and moving anything onto a reserved name
     // (or into /boot) are both refused.
     if (Fat32ReservedPathRefused(*v, src_path) || Fat32ReservedPathRefused(*v, dst_path))
@@ -1281,11 +1292,13 @@ bool LookupRegularLocked(const Volume* v, const char* path, DirEntry* out)
 
 Fat32GuardedStatus Fat32DeleteAtPathIf(const Volume* v, const char* path, Fat32MutationAllowFn allow, void* ctx)
 {
-    if (v == nullptr || v->read_only || path == nullptr)
+    if (v == nullptr || path == nullptr)
         return Fat32GuardedStatus::Failed;
     // One hold across lookup, check and unlink (the nested calls re-enter the
     // guard recursively).
     Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v))
+        return Fat32GuardedStatus::Failed;
     DirEntry e{};
     if (allow != nullptr && LookupRegularLocked(v, path, &e) && !allow(v, e, ctx))
         return Fat32GuardedStatus::Vetoed;
@@ -1295,9 +1308,11 @@ Fat32GuardedStatus Fat32DeleteAtPathIf(const Volume* v, const char* path, Fat32M
 Fat32GuardedStatus Fat32RenameAtPathOverwriteIf(const Volume* v, const char* src_path, const char* dst_path,
                                                 Fat32MutationAllowFn allow, void* ctx)
 {
-    if (v == nullptr || v->read_only || src_path == nullptr || dst_path == nullptr)
+    if (v == nullptr || src_path == nullptr || dst_path == nullptr)
         return Fat32GuardedStatus::Failed;
     Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v))
+        return Fat32GuardedStatus::Failed;
     if (allow != nullptr)
     {
         DirEntry s{};

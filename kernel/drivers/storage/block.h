@@ -348,6 +348,12 @@ bool BlockDevicePartitionOf(u32 handle, u32* parent_out, u64* first_lba_out);
 /// count against sector_count before dispatch.
 i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf);
 
+/// Generation-checked read: atomically validates under the slot lock that
+/// `handle` is live at `expected_generation` (0 disables generation matching)
+/// before snapshotting the descriptor and bounds-checking. Returns -1 on any
+/// mismatch, detach, or I/O error.
+i32 BlockDeviceReadForGeneration(u32 handle, u32 expected_generation, u64 lba, u32 count, void* buf);
+
 /// Result-shaped sibling of `BlockDeviceRead`. Maps the legacy
 /// -1 return to `ErrorCode::IoError`; success is `Result<void>`.
 inline ::duetos::core::Result<void> TryBlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
@@ -362,6 +368,11 @@ inline ::duetos::core::Result<void> TryBlockDeviceRead(u32 handle, u64 lba, u32 
 /// dispatch: a write covering any sensitive LBA gets logged
 /// (Advisory mode) or refused with -1 (Deny mode).
 i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf);
+
+/// Generation-checked write: atomically validates `handle` is live at
+/// `expected_generation`, snapshots the descriptor, checks bounds, write-guard
+/// rules, install grant, and owned-region policy under one slot lock hold.
+i32 BlockDeviceWriteForGeneration(u32 handle, u32 expected_generation, u64 lba, u32 count, const void* buf);
 
 /// Result-shaped sibling of `BlockDeviceWrite`. `-1` becomes
 /// `IoError`. A more specific code (PermissionDenied when the
@@ -393,6 +404,7 @@ inline constexpr i32 kBlockFlushUnsupported = 1;
 /// Partition views and arrays pass the status through. Filesystem drivers
 /// call this at commit points and test `< 0` for failure.
 i32 BlockDeviceFlush(u32 handle);
+i32 BlockDeviceFlushForGeneration(u32 handle, u32 expected_generation);
 
 /// Hint to the device that sectors [lba, lba+count) no longer
 /// hold caller-meaningful data. Called when a filesystem frees
@@ -407,6 +419,7 @@ i32 BlockDeviceFlush(u32 handle);
 /// zero (NVMe DSM Deallocate may return either the old bytes
 /// or all-zeros, controller's choice; AHCI TRIM is similar).
 i32 BlockDeviceDiscard(u32 handle, u64 lba, u32 count);
+i32 BlockDeviceDiscardForGeneration(u32 handle, u32 expected_generation, u64 lba, u32 count);
 
 /// True iff the backend behind `handle` exposes a non-null
 /// discard hook. Filesystem drivers query this to decide whether
@@ -569,6 +582,66 @@ constexpr bool BlockCheckedTotalBytes(u32 sector_size, u64 sector_count, u64* ou
 }
 
 // -------------------------------------------------------------------
+// Partition-view cookie encoding.
+//
+// The block-layer cookie of a partition view IS its (parent_handle,
+// parent generation, first_lba) triple packed into the pointer value. It
+// is never dereferenced, so it needs no heap storage and nothing to free:
+// a failed register or a BlockDeviceUnregister cannot leak it. An op still
+// in flight across unregister keeps reading the geometry it started with
+// (same rule as the RAID cookie, drivers/storage/raid.cpp). The parent's
+// generation (low 16 bits) makes a view whose parent re-attached refuse
+// I/O instead of addressing the new disk.
+//   bit 0       always 1 (a cookie is never null)
+//   bits 1..6   parent block handle
+//   bits 7..22  parent BlockDeviceGeneration() & 0xFFFF
+//   bits 23..63 first_lba of the view on the parent (2^41 sectors = 1 PiB at 512 B)
+// -------------------------------------------------------------------
+inline constexpr u32 kPartitionCookieHandleBits = 6;
+inline constexpr u32 kPartitionCookieGenBits = 16;
+inline constexpr u32 kPartitionCookieGenShift = 1 + kPartitionCookieHandleBits;
+inline constexpr u32 kPartitionCookieLbaShift = kPartitionCookieGenShift + kPartitionCookieGenBits;
+inline constexpr u64 kPartitionCookieMaxFirstLba = ~0ULL >> kPartitionCookieLbaShift;
+static_assert(kBlockMaxDevices <= (1u << kPartitionCookieHandleBits),
+              "partition cookie handle field must cover every block handle");
+static_assert(sizeof(void*) == sizeof(u64), "partition cookie packs 64 bits into the pointer");
+
+struct PartitionCookieFields
+{
+    u32 parent_handle;
+    u32 parent_gen16;
+    u64 first_lba;
+};
+
+/// Pack a partition view's geometry. False (and *out_token untouched) on a
+/// null out pointer, a parent handle outside the registry, or a first_lba
+/// wider than the 41-bit field.
+constexpr bool PartitionCookieEncode(u32 parent_handle, u32 parent_generation, u64 first_lba, u64* out_token)
+{
+    if (out_token == nullptr || parent_handle >= kBlockMaxDevices || first_lba > kPartitionCookieMaxFirstLba)
+        return false;
+    const u64 gen16 = static_cast<u64>(parent_generation) & ((1ULL << kPartitionCookieGenBits) - 1);
+    *out_token = (first_lba << kPartitionCookieLbaShift) | (gen16 << kPartitionCookieGenShift) |
+                 (static_cast<u64>(parent_handle) << 1) | 1ULL;
+    return true;
+}
+
+/// Inverse of PartitionCookieEncode.
+constexpr PartitionCookieFields PartitionCookieDecode(u64 token)
+{
+    return PartitionCookieFields{
+        static_cast<u32>((token >> 1) & ((1ULL << kPartitionCookieHandleBits) - 1)),
+        static_cast<u32>((token >> kPartitionCookieGenShift) & ((1ULL << kPartitionCookieGenBits) - 1)),
+        token >> kPartitionCookieLbaShift};
+}
+
+/// True while the parent still has the incarnation the view was created on.
+constexpr bool PartitionCookieGenMatches(const PartitionCookieFields& f, u32 parent_generation)
+{
+    return f.parent_gen16 == (parent_generation & ((1u << kPartitionCookieGenBits) - 1u));
+}
+
+// -------------------------------------------------------------------
 // Owned-region write chokepoint (allow-list, the inverse of the
 // deny-list above).
 //
@@ -594,6 +667,11 @@ constexpr bool BlockCheckedTotalBytes(u32 sector_size, u64 sector_count, u64* ou
 /// (or kBlockHandleInvalid for "every device") as DuetOS-owned and thus
 /// writable. Up to 16 regions cached.
 void BlockOwnedRegionAdd(u32 handle, u64 first_lba, u64 count, const char* tag);
+
+/// Generation-checked sibling of `BlockOwnedRegionAdd`: atomically verifies
+/// `handle` is still live at `expected_generation` (0 = unchecked) and resolves
+/// any partition parent under the slot lock before adding owned regions.
+bool BlockOwnedRegionAddForGeneration(u32 handle, u32 expected_generation, u64 first_lba, u64 count, const char* tag);
 
 /// Snapshot the current owned-region count so a multi-step writer
 /// (e.g. the disk installer) can roll back speculative registrations
@@ -649,15 +727,37 @@ u32 RamBlockDeviceCreate(const char* name, u32 sector_size, u64 sector_count);
 /// is writable — the wrapper routes writes through without
 /// caching the flag.
 ///
-/// The partition view does NOT own the parent; the parent's
-/// lifetime must cover the view's (kernel lifetime in v0 —
-/// no deregistration). `name` must outlive the registered
-/// entry (typically a static string or the GPT parser's
-/// per-disk name table).
+/// The view does NOT own the parent. Unregistering the parent
+/// unregisters the view too (BlockDeviceUnregister), and a view whose
+/// parent re-attached with a new generation refuses I/O. The cookie is
+/// an encoded value (PartitionCookieEncode), not a heap object, so
+/// nothing is freed on any path. `name` must outlive the registered
+/// entry (static string or the GPT parser's per-disk name table).
 ///
 /// Constraints: first_lba <= last_lba, last_lba < parent's
-/// sector_count. Any violation returns kBlockHandleInvalid.
+/// sector_count, first_lba <= kPartitionCookieMaxFirstLba. Any
+/// violation returns kBlockHandleInvalid.
 u32 PartitionBlockDeviceCreate(const char* name, u32 parent_handle, u64 first_lba, u64 last_lba);
+
+/// Generation-checked unregister: atomically verifies under the slot lock that
+/// `handle` is live at `expected_generation` (must be non-zero) before
+/// unregistering it and any live child partition views. Returns false with zero
+/// side effects if `handle` was already unregistered or recycled.
+bool BlockDeviceUnregisterForGeneration(u32 handle, u32 expected_generation);
+
+/// Generation-checked sibling of `PartitionBlockDeviceCreate`: atomically
+/// validates under the slot lock that `parent_handle` is live at
+/// `expected_parent_generation` (must be non-zero), registers the child
+/// partition view in the same critical section, and optionally writes the
+/// newly assigned child generation to `*out_child_generation` (0 on failure).
+u32 PartitionBlockDeviceCreateForGeneration(const char* name, u32 parent_handle, u32 expected_parent_generation,
+                                            u64 first_lba, u64 last_lba, u32* out_child_generation = nullptr);
+
+#ifdef DUETOS_HOST_TEST
+/// Host-test hook exposing the real partition BlockOps vtable so tests can
+/// directly dispatch stale value-encoded cookies after parent reattach.
+const BlockOps* BlockTestPartitionOps();
+#endif
 
 /// Init: logs "[block] layer online" and resets the registry
 /// to empty. Safe to call multiple times; only the first call

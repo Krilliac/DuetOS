@@ -35,6 +35,12 @@ Device MakeMemoryDevice(u8* buf, usize len, bool read_only);
 /// sector_size divides 4096.
 Device MakeBlockHandleDevice(u32 block_handle);
 
+/// Generation-checked sibling of `MakeBlockHandleDevice`: routes every 4 KiB
+/// read/write through `BlockDevice{Read,Write}ForGeneration(...,
+/// expected_generation, ...)` and fails closed if `expected_generation == 0` or
+/// `block_handle` detaches / changes generation.
+Device MakeBlockHandleDeviceForGeneration(u32 block_handle, u32 expected_generation);
+
 /// Fast header check on raw block 0 bytes before invoking the full Rust
 /// superblock/layout/CRC validator. Verifies little-endian magic `"DuetFS01"`
 /// at offset 0 and version == `kVersion` at offset 8.
@@ -525,6 +531,12 @@ void SeedBootRootLayout(const Device& dev, const char* release_banner);
 /// For the boot sentinel, points at the .bss-resident boot image;
 /// for any other handle, wraps the kernel block-device.
 Device DeviceForMountHandle(u32 block_handle);
+
+/// Generation-pinned sibling of `DeviceForMountHandle`: for non-boot handles
+/// with non-zero `expected_generation`, returns a generation-pinned adapter via
+/// `MakeBlockHandleDeviceForGeneration` so replacement media behind the same
+/// handle fails closed.
+Device DeviceForMountHandleForGeneration(u32 block_handle, u32 expected_generation);
 
 // ---------------------------------------------------------------
 // Node generations (page-cache / fd identity).

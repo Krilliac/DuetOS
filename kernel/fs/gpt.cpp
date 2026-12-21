@@ -113,9 +113,9 @@ void ZeroBytes(u8* dst, u64 n)
         dst[i] = 0;
 }
 
-// Read `count` sectors starting at `lba` into `buf`, looping through the
-// block layer's per-call cap if needed. Returns true on success.
-bool ReadSectors(u32 handle, u32 sector_size, u64 lba, u32 count, u8* buf)
+// Read `count` sectors starting at `lba` into `buf` for a specific block
+// generation, looping through the block layer's per-call cap if needed.
+bool ReadSectorsForGeneration(u32 handle, u32 expected_generation, u32 sector_size, u64 lba, u32 count, u8* buf)
 {
     const u32 per_call_max = 4096 / sector_size; // NVMe PRP1-only = 4 KiB cap
     u32 remaining = count;
@@ -124,7 +124,7 @@ bool ReadSectors(u32 handle, u32 sector_size, u64 lba, u32 count, u8* buf)
     while (remaining > 0)
     {
         const u32 n = remaining < per_call_max ? remaining : per_call_max;
-        if (drivers::storage::BlockDeviceRead(handle, cur_lba, n, cur_buf) != 0)
+        if (drivers::storage::BlockDeviceReadForGeneration(handle, expected_generation, cur_lba, n, cur_buf) != 0)
         {
             return false;
         }
@@ -327,9 +327,14 @@ void LogPartitionLine(const Partition& p, u32 index)
 
 } // namespace
 
-bool GptProbe(u32 block_handle, u32* out_index)
+bool GptProbeImpl(u32 block_handle, bool check_gen, u32 expected_generation, u32* out_index)
 {
     KLOG_TRACE_SCOPE("fs/gpt", "GptProbe");
+    if (check_gen && expected_generation == 0u)
+    {
+        core::LogWithValue(core::LogLevel::Warn, "fs/gpt", "invalid expected block generation", block_handle);
+        return false;
+    }
     const u32 slot = PickDiskSlot(block_handle);
     if (slot >= kMaxDisks)
     {
@@ -341,10 +346,11 @@ bool GptProbe(u32 block_handle, u32* out_index)
         core::LogWithValue(core::LogLevel::Warn, "fs/gpt", "invalid block handle", block_handle);
         return false;
     }
-    const u32 generation = drivers::storage::BlockDeviceGeneration(block_handle);
+    const u32 generation = check_gen ? expected_generation : drivers::storage::BlockDeviceGeneration(block_handle);
     const u32 sector_size = drivers::storage::BlockDeviceSectorSize(block_handle);
     const u64 sector_count = drivers::storage::BlockDeviceSectorCount(block_handle);
-    if (generation == 0u || !drivers::storage::BlockDeviceIsAlive(block_handle))
+    if (generation == 0u || !drivers::storage::BlockDeviceIsAlive(block_handle) ||
+        drivers::storage::BlockDeviceGeneration(block_handle) != generation)
     {
         core::LogWithValue(core::LogLevel::Warn, "fs/gpt", "block handle not live", block_handle);
         return false;
@@ -367,8 +373,8 @@ bool GptProbe(u32 block_handle, u32* out_index)
         return false;
     }
 
-    // 1) Protective MBR at LBA 0.
-    if (!ReadSectors(block_handle, sector_size, 0, 1, sector))
+    // 1) Protective MBR at LBA 0 (pinned to `generation`).
+    if (!ReadSectorsForGeneration(block_handle, generation, sector_size, 0, 1, sector))
     {
         core::Log(core::LogLevel::Warn, "fs/gpt", "LBA 0 read failed");
         return false;
@@ -379,7 +385,7 @@ bool GptProbe(u32 block_handle, u32* out_index)
     }
 
     // 2) Primary GPT header at LBA 1.
-    if (!ReadSectors(block_handle, sector_size, 1, 1, sector))
+    if (!ReadSectorsForGeneration(block_handle, generation, sector_size, 1, 1, sector))
     {
         core::Log(core::LogLevel::Warn, "fs/gpt", "LBA 1 read failed");
         return false;
@@ -419,7 +425,8 @@ bool GptProbe(u32 block_handle, u32* out_index)
         core::Log(core::LogLevel::Warn, "fs/gpt", "usable LBA window overlaps GPT metadata");
         return false;
     }
-    if (!ReadSectors(block_handle, sector_size, hdr.partition_entry_lba, static_cast<u32>(array_sectors), entries))
+    if (!ReadSectorsForGeneration(block_handle, generation, sector_size, hdr.partition_entry_lba,
+                                  static_cast<u32>(array_sectors), entries))
     {
         core::Log(core::LogLevel::Warn, "fs/gpt", "partition entry array read failed");
         return false;
@@ -430,6 +437,15 @@ bool GptProbe(u32 block_handle, u32* out_index)
         core::LogWithValue(core::LogLevel::Warn, "fs/gpt", "entry array CRC mismatch; expected",
                            hdr.partition_entries_crc32);
         core::LogWithValue(core::LogLevel::Warn, "fs/gpt", "entry array CRC mismatch; computed", entries_crc);
+        return false;
+    }
+
+    // Abort cleanly before publishing disk metadata or partition views if the
+    // block handle vanished or was replaced mid-probe.
+    if (!drivers::storage::BlockDeviceIsAlive(block_handle) ||
+        drivers::storage::BlockDeviceGeneration(block_handle) != generation)
+    {
+        core::LogWithValue(core::LogLevel::Warn, "fs/gpt", "block handle changed mid-probe", block_handle);
         return false;
     }
 
@@ -540,20 +556,21 @@ bool GptProbe(u32 block_handle, u32* out_index)
         out[w++] = static_cast<char>('0' + n % 10);
         out[w] = 0;
 
-        const u32 ph = drivers::storage::PartitionBlockDeviceCreate(out, block_handle, disk.partitions[i].first_lba,
-                                                                    disk.partitions[i].last_lba);
+        u32 ph_gen = 0u;
+        const u32 ph = drivers::storage::PartitionBlockDeviceCreateForGeneration(
+            out, block_handle, generation, disk.partitions[i].first_lba, disk.partitions[i].last_lba, &ph_gen);
         disk.partition_block_handles[i] = ph;
-        disk.partition_block_generations[i] =
-            (ph == drivers::storage::kBlockHandleInvalid) ? 0u : drivers::storage::BlockDeviceGeneration(ph);
+        disk.partition_block_generations[i] = (ph == drivers::storage::kBlockHandleInvalid) ? 0u : ph_gen;
         if (ph == drivers::storage::kBlockHandleInvalid)
         {
             core::LogWithValue(core::LogLevel::Error, "fs/gpt", "partition-block register failed idx", i);
         }
 
         // Register DuetOS-owned crash-dump partitions with the block-layer
-        // owned-write chokepoint upon sane discovery, so panic-time dump
-        // writes on either the partition or parent handle succeed under
-        // ownedwrite=advisory|deny without touching foreign partitions.
+        // owned-write chokepoint upon sane discovery, pinned to the exact
+        // atomically returned child generation (or parent `generation` if view
+        // creation failed) so a replacement disk reusing the handle never
+        // inherits a grant.
         bool is_crash_dump = true;
         for (u32 g = 0; g < kGuidBytes; ++g)
         {
@@ -570,12 +587,13 @@ bool GptProbe(u32 block_handle, u32* out_index)
             {
                 if (ph != drivers::storage::kBlockHandleInvalid)
                 {
-                    drivers::storage::BlockOwnedRegionAdd(ph, 0, part_sectors, "gpt-crashdump");
+                    (void)drivers::storage::BlockOwnedRegionAddForGeneration(ph, ph_gen, 0, part_sectors,
+                                                                             "gpt-crashdump");
                 }
                 else
                 {
-                    drivers::storage::BlockOwnedRegionAdd(block_handle, disk.partitions[i].first_lba, part_sectors,
-                                                          "gpt-crashdump");
+                    (void)drivers::storage::BlockOwnedRegionAddForGeneration(
+                        block_handle, generation, disk.partitions[i].first_lba, part_sectors, "gpt-crashdump");
                 }
             }
         }
@@ -584,6 +602,16 @@ bool GptProbe(u32 block_handle, u32* out_index)
     if (out_index != nullptr)
         *out_index = index;
     return true;
+}
+
+bool GptProbe(u32 block_handle, u32* out_index)
+{
+    return GptProbeImpl(block_handle, /*check_gen=*/false, 0u, out_index);
+}
+
+bool GptProbeForGeneration(u32 block_handle, u32 expected_generation, u32* out_index)
+{
+    return GptProbeImpl(block_handle, /*check_gen=*/true, expected_generation, out_index);
 }
 
 u32 GptDiskCount()
@@ -598,7 +626,7 @@ const Disk* GptDisk(u32 index)
     return &g_disks[index];
 }
 
-bool GptPartitionBlockHandle(u32 disk_index, u32 part_index, u32* out_handle)
+bool GptPartitionBlockHandle(u32 disk_index, u32 part_index, u32* out_handle, u32* out_generation)
 {
     if (out_handle == nullptr)
         return false;
@@ -614,6 +642,8 @@ bool GptPartitionBlockHandle(u32 disk_index, u32 part_index, u32* out_handle)
     if (!drivers::storage::BlockDeviceIsAlive(h) || drivers::storage::BlockDeviceGeneration(h) != gen)
         return false;
     *out_handle = h;
+    if (out_generation != nullptr)
+        *out_generation = gen;
     return true;
 }
 
@@ -746,9 +776,15 @@ void BuildPmbr(u8 sector[512], u64 disk_sector_count)
 
 } // namespace
 
-bool GptInitDisk(u32 block_handle, u64 disk_sector_count, const u8 disk_guid[kGuidBytes], const PartitionSpec* parts,
-                 u32 part_count)
+bool GptInitDiskImpl(u32 block_handle, bool check_gen, u32 expected_generation, u64 disk_sector_count,
+                     const u8 disk_guid[kGuidBytes], const PartitionSpec* parts, u32 part_count)
 {
+    if (check_gen && (expected_generation == 0u || !drivers::storage::BlockDeviceIsAlive(block_handle) ||
+                      drivers::storage::BlockDeviceGeneration(block_handle) != expected_generation))
+    {
+        core::Log(core::LogLevel::Warn, "fs/gpt", "GptInitDisk: block handle generation changed");
+        return false;
+    }
     if (!drivers::storage::BlockDeviceIsWritable(block_handle))
     {
         core::Log(core::LogLevel::Warn, "fs/gpt", "GptInitDisk: handle not writable");
@@ -849,9 +885,15 @@ bool GptInitDisk(u32 block_handle, u64 disk_sector_count, const u8 disk_guid[kGu
 
     // Lay down the four regions. PMBR + headers each fit in one 512-byte
     // sector; entries arrays are 32 sectors.
+    auto write_sectors = [&](u64 lba, u32 count, const void* buf) -> i32
+    {
+        if (check_gen)
+            return drivers::storage::BlockDeviceWriteForGeneration(block_handle, expected_generation, lba, count, buf);
+        return drivers::storage::BlockDeviceWrite(block_handle, lba, count, buf);
+    };
     u8 sector[kSectorSize];
     BuildPmbr(sector, disk_sector_count);
-    if (drivers::storage::BlockDeviceWrite(block_handle, 0, 1, sector) < 0)
+    if (write_sectors(0, 1, sector) < 0)
     {
         mm::KFree(entries_buf);
         core::Log(core::LogLevel::Error, "fs/gpt", "GptInitDisk: PMBR write failed");
@@ -865,7 +907,7 @@ bool GptInitDisk(u32 block_handle, u64 disk_sector_count, const u8 disk_guid[kGu
             sector[i] = 0;
         for (u32 i = 0; i < kGptHeaderSize; ++i)
             sector[i] = reinterpret_cast<const u8*>(&hdr)[i];
-        return drivers::storage::BlockDeviceWrite(block_handle, lba, 1, sector) >= 0;
+        return write_sectors(lba, 1, sector) >= 0;
     };
     if (!write_header(1, primary))
     {
@@ -873,13 +915,13 @@ bool GptInitDisk(u32 block_handle, u64 disk_sector_count, const u8 disk_guid[kGu
         core::Log(core::LogLevel::Error, "fs/gpt", "GptInitDisk: primary header write failed");
         return false;
     }
-    if (drivers::storage::BlockDeviceWrite(block_handle, 2, kEntriesArraySectors, entries_buf) < 0)
+    if (write_sectors(2, kEntriesArraySectors, entries_buf) < 0)
     {
         mm::KFree(entries_buf);
         core::Log(core::LogLevel::Error, "fs/gpt", "GptInitDisk: primary entries write failed");
         return false;
     }
-    if (drivers::storage::BlockDeviceWrite(block_handle, backup_entries_lba, kEntriesArraySectors, entries_buf) < 0)
+    if (write_sectors(backup_entries_lba, kEntriesArraySectors, entries_buf) < 0)
     {
         mm::KFree(entries_buf);
         core::Log(core::LogLevel::Error, "fs/gpt", "GptInitDisk: backup entries write failed");
@@ -896,6 +938,19 @@ bool GptInitDisk(u32 block_handle, u64 disk_sector_count, const u8 disk_guid[kGu
     return true;
 }
 
+bool GptInitDisk(u32 block_handle, u64 disk_sector_count, const u8 disk_guid[kGuidBytes], const PartitionSpec* parts,
+                 u32 part_count)
+{
+    return GptInitDiskImpl(block_handle, /*check_gen=*/false, 0u, disk_sector_count, disk_guid, parts, part_count);
+}
+
+bool GptInitDiskForGeneration(u32 block_handle, u32 expected_generation, u64 disk_sector_count,
+                              const u8 disk_guid[kGuidBytes], const PartitionSpec* parts, u32 part_count)
+{
+    return GptInitDiskImpl(block_handle, /*check_gen=*/true, expected_generation, disk_sector_count, disk_guid, parts,
+                           part_count);
+}
+
 void GptProbeAllBlockDevices()
 {
     KLOG_TRACE_SCOPE("fs/gpt", "GptProbeAllBlockDevices");
@@ -904,10 +959,9 @@ void GptProbeAllBlockDevices()
         block_count = drivers::storage::kBlockMaxDevices;
     // Per handle, the block generation last attempted (0 = never). Keyed by
     // generation, not a sticky bit, so a disk that detached and re-attached
-    // on the same handle is probed again (C-U11). Serialised by the caller
-    // like GptProbe.
-    // GAP: nothing re-probes a disk re-attached after the system-volume settle
-    // window closed (fs/system_volume.h) -- revisit with a block-registry change notifier.
+    // on the same handle is probed again (C-U11) -- at boot, by the settle
+    // task's late passes, and after the settle window by the hotplug watcher
+    // (fs/system_volume.h). Serialised by the caller like GptProbe.
     static u32 s_attempted_gen[drivers::storage::kBlockMaxDevices] = {};
     auto needs_probe = [&](u32 h, u32* out_gen) -> bool
     {

@@ -558,13 +558,15 @@ void TestWindowAtSlotRefusesStaleIdentity()
     EXPECT_EQ(
         Fat32ListDirWindowAtSlot(v, file.first_cluster, file.slot_pos, file.slot_gen, 0, buf.data(), 8, &next, &end),
         -1);
-    // The root carries the volume's block handle: a different one is a
-    // different volume at the same index.
-    EXPECT_TRUE(Fat32ListDirWindowAtSlot(v, v->root_cluster, 0, static_cast<u64>(v->block_handle), 0, buf.data(), 8,
-                                         &next, &end) >= 2);
-    EXPECT_EQ(Fat32ListDirWindowAtSlot(v, v->root_cluster, 0, static_cast<u64>(v->block_handle) + 1, 0, buf.data(), 8,
-                                       &next, &end),
-              -1);
+    // The root carries the volume's strictly monotonic mount_incarnation: a
+    // different incarnation (including same-handle remount) is refused.
+    DirEntry root{};
+    REQUIRE(Fat32LookupPath(v, "/", &root));
+    REQUIRE(root.mount_incarnation != 0u);
+    EXPECT_TRUE(
+        Fat32ListDirWindowAtSlot(v, v->root_cluster, 0, root.mount_incarnation, 0, buf.data(), 8, &next, &end) >= 2);
+    EXPECT_EQ(
+        Fat32ListDirWindowAtSlot(v, v->root_cluster, 0, root.mount_incarnation + 1, 0, buf.data(), 8, &next, &end), -1);
 
     // rmdir, then a new directory under the same name: the old identity is
     // gone even if the new directory reuses the slot or the chain.

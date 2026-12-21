@@ -1058,6 +1058,19 @@ Device DeviceForMountHandle(u32 block_handle)
     return MakeBlockHandleDevice(block_handle);
 }
 
+Device DeviceForMountHandleForGeneration(u32 block_handle, u32 expected_generation)
+{
+    if (block_handle == kBootHandleSentinel)
+    {
+        return MakeMemoryDevice(g_boot_image, kBootImageBytes, false);
+    }
+    if (expected_generation != 0u)
+    {
+        return MakeBlockHandleDeviceForGeneration(block_handle, expected_generation);
+    }
+    return MakeBlockHandleDevice(block_handle);
+}
+
 u32 DuetFsBoot()
 {
     // 1. Wrap the .bss-resident 256 KiB boot RAM volume directly.

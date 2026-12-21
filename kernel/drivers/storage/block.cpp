@@ -122,57 +122,79 @@ constinit const BlockOps kRamBlockOps = {
 // on a parent handle. No buffering, no caching — every I/O is a pass-through
 // plus a pre-check that (lba + count) fits inside the partition span.
 //
-// The parent handle is resolved once at create time; if the caller passes a
-// stale parent (layout we don't do today) results are undefined. Kept tiny
-// on purpose: the block layer already validates bounds against the view's
-// declared sector_count before dispatch, so the wrapper only has to do the
-// LBA shift.
+// The cookie is the value-encoded (parent handle, parent generation,
+// first_lba) triple (block.h, PartitionCookieEncode); it is never
+// dereferenced, so nothing is allocated for a view and nothing leaks when
+// registration fails or the view is unregistered. A view whose parent
+// re-attached (generation moved) refuses I/O instead of addressing the new
+// disk. Kept tiny on purpose: the block layer already validates bounds
+// against the view's declared sector_count before dispatch, so the wrapper
+// only has to do the LBA shift.
 
-struct PartitionBlock
+// Internal generation-checked dispatchers (defined below); partition ops call
+// these directly with `gen_mask = 0xFFFFu` so generation check, descriptor
+// snapshot, bounds, and write-guard consultation execute under ONE g_slots_lock
+// hold with zero TOCTOU window against parent detach/reattach.
+i32 ReadChecked(u32 handle, bool check_gen, u32 expected_gen, u32 gen_mask, u64 lba, u32 count, void* buf);
+i32 WriteChecked(u32 handle, bool check_gen, u32 expected_gen, u32 gen_mask, u64 lba, u32 count, const void* buf);
+i32 FlushChecked(u32 handle, bool check_gen, u32 expected_gen, u32 gen_mask);
+i32 DiscardChecked(u32 handle, bool check_gen, u32 expected_gen, u32 gen_mask, u64 lba, u32 count);
+
+// Geometry of a partition view, decoded from its value cookie. Never
+// dereferences `cookie`.
+PartitionCookieFields PartitionFieldsOf(const void* cookie)
 {
-    u32 parent_handle;
-    u64 first_lba;
-};
+    return PartitionCookieDecode(static_cast<u64>(reinterpret_cast<uptr>(cookie)));
+}
+
+// False once the parent re-attached (generation moved) or vanished. Caller
+// holds g_slots_lock.
+bool PartitionParentCurrentLocked(const PartitionCookieFields& f)
+{
+    if (f.parent_handle >= g_slots.high_water || !g_slots.entries[f.parent_handle].alive)
+        return false;
+    return PartitionCookieGenMatches(f, g_slots.entries[f.parent_handle].generation);
+}
 
 i32 PartitionBlockRead(void* cookie, u64 lba, u32 count, void* buf)
 {
     if (cookie == nullptr)
         return -1;
-    auto* dev = static_cast<PartitionBlock*>(cookie);
-    return BlockDeviceRead(dev->parent_handle, dev->first_lba + lba, count, buf);
+    const PartitionCookieFields f = PartitionFieldsOf(cookie);
+    if (lba > ~0ULL - f.first_lba)
+        return -1;
+    return ReadChecked(f.parent_handle, /*check_gen=*/true, f.parent_gen16, /*gen_mask=*/0xFFFFu, f.first_lba + lba,
+                       count, buf);
 }
 
 i32 PartitionBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
 {
     if (cookie == nullptr)
         return -1;
-    auto* dev = static_cast<PartitionBlock*>(cookie);
-    return BlockDeviceWrite(dev->parent_handle, dev->first_lba + lba, count, buf);
+    const PartitionCookieFields f = PartitionFieldsOf(cookie);
+    if (lba > ~0ULL - f.first_lba)
+        return -1;
+    return WriteChecked(f.parent_handle, /*check_gen=*/true, f.parent_gen16, /*gen_mask=*/0xFFFFu, f.first_lba + lba,
+                        count, buf);
 }
 
 i32 PartitionBlockFlush(void* cookie)
 {
     if (cookie == nullptr)
         return -1;
-    auto* dev = static_cast<PartitionBlock*>(cookie);
-    // Forward to the parent — the parent owns the on-device cache.
-    // A partition's flush is a hint that "any of MY writes" reached
-    // media, which only the parent can honour. The block layer
-    // already collapses absent-flush-on-parent to no-op-success, so
-    // this wrapper inherits that behaviour for free.
-    return BlockDeviceFlush(dev->parent_handle);
+    const PartitionCookieFields f = PartitionFieldsOf(cookie);
+    return FlushChecked(f.parent_handle, /*check_gen=*/true, f.parent_gen16, /*gen_mask=*/0xFFFFu);
 }
 
 i32 PartitionBlockDiscard(void* cookie, u64 lba, u32 count)
 {
     if (cookie == nullptr)
         return -1;
-    auto* dev = static_cast<PartitionBlock*>(cookie);
-    // Translate (lba, count) onto the parent's LBA space — same
-    // shape as PartitionBlockRead/Write. The parent's discard hook
-    // (or its absence) is what determines whether the hint
-    // actually reaches the device.
-    return BlockDeviceDiscard(dev->parent_handle, dev->first_lba + lba, count);
+    const PartitionCookieFields f = PartitionFieldsOf(cookie);
+    if (lba > ~0ULL - f.first_lba)
+        return -1;
+    return DiscardChecked(f.parent_handle, /*check_gen=*/true, f.parent_gen16, /*gen_mask=*/0xFFFFu, f.first_lba + lba,
+                          count);
 }
 
 constinit const BlockOps kPartitionBlockOps = {
@@ -205,7 +227,7 @@ bool IsRamBackedHandleLocked(u32 handle)
             return true;
         if ((desc.ops == &kPartitionBlockOps || desc.ops == &kPartitionBlockOpsRO) && desc.cookie != nullptr)
         {
-            cur = static_cast<const PartitionBlock*>(desc.cookie)->parent_handle;
+            cur = PartitionFieldsOf(desc.cookie).parent_handle;
             continue;
         }
         return false;
@@ -283,9 +305,12 @@ u32 BlockDeviceRegister(const BlockDesc& desc)
     return h;
 }
 
-bool BlockDeviceUnregister(u32 handle)
+namespace
 {
-    if (handle >= kMaxDevices)
+
+bool BlockDeviceUnregisterImpl(u32 handle, bool check_gen, u32 expected_generation)
+{
+    if (handle >= kMaxDevices || (check_gen && expected_generation == 0u))
         return false;
 
     const char* name = nullptr;
@@ -294,6 +319,8 @@ bool BlockDeviceUnregister(u32 handle)
     {
         sync::SpinLockGuard guard(g_slots_lock);
         if (handle >= g_slots.high_water || !g_slots.entries[handle].alive)
+            return false;
+        if (check_gen && g_slots.entries[handle].generation != expected_generation)
             return false;
 
         // Detach any live child partition views referencing this parent handle
@@ -307,8 +334,7 @@ bool BlockDeviceUnregister(u32 handle)
             const BlockDesc& child_desc = g_slots.entries[i].desc;
             if (child_desc.ops != &kPartitionBlockOps && child_desc.ops != &kPartitionBlockOpsRO)
                 continue;
-            const auto* part = static_cast<const PartitionBlock*>(child_desc.cookie);
-            if (part != nullptr && part->parent_handle == handle)
+            if (child_desc.cookie != nullptr && PartitionFieldsOf(child_desc.cookie).parent_handle == handle)
             {
                 InvalidateGuardsForHandleLocked(i);
                 (void)g_slots.Unregister(i);
@@ -325,7 +351,9 @@ bool BlockDeviceUnregister(u32 handle)
         ReleaseDeviceBounceIfUnused(dma_device);
 
     {
+#ifndef DUETOS_HOST_TEST
         arch::SerialLineGuard line;
+#endif
         arch::SerialWrite("[block] unregistered name=");
         arch::SerialWrite(name ? name : "(unnamed)");
         arch::SerialWrite(" handle=");
@@ -335,6 +363,18 @@ bool BlockDeviceUnregister(u32 handle)
         arch::SerialWrite("\n");
     }
     return true;
+}
+
+} // namespace
+
+bool BlockDeviceUnregister(u32 handle)
+{
+    return BlockDeviceUnregisterImpl(handle, /*check_gen=*/false, 0u);
+}
+
+bool BlockDeviceUnregisterForGeneration(u32 handle, u32 expected_generation)
+{
+    return BlockDeviceUnregisterImpl(handle, /*check_gen=*/true, expected_generation);
 }
 
 u32 BlockDeviceReattach(u32 prev_handle, const BlockDesc& desc)
@@ -460,11 +500,11 @@ bool BlockDevicePartitionOf(u32 handle, u32* parent_out, u64* first_lba_out)
         return false;
     if (d.ops != &kPartitionBlockOps && d.ops != &kPartitionBlockOpsRO)
         return false;
-    const auto* p = static_cast<const PartitionBlock*>(d.cookie);
-    if (p == nullptr)
+    if (d.cookie == nullptr)
         return false;
-    *parent_out = p->parent_handle;
-    *first_lba_out = p->first_lba;
+    const PartitionCookieFields f = PartitionFieldsOf(d.cookie);
+    *parent_out = f.parent_handle;
+    *first_lba_out = f.first_lba;
     return true;
 }
 
@@ -758,27 +798,41 @@ i32 BouncedWrite(const BlockDesc& d, u64 lba, u32 count, const void* buf)
     return rc < 0 ? rc : 0;
 }
 
+i32 ReadChecked(u32 handle, bool check_gen, u32 expected_gen, u32 gen_mask, u64 lba, u32 count, void* buf)
+{
+    if (buf == nullptr || count == 0 || handle >= kMaxDevices)
+        return -1;
+    BlockDesc d{};
+    {
+        sync::SpinLockGuard guard(g_slots_lock);
+        if (handle >= g_slots.high_water || !g_slots.entries[handle].alive)
+            return -1;
+        if (check_gen && (g_slots.entries[handle].generation & gen_mask) != (expected_gen & gen_mask))
+            return -1;
+        d = g_slots.entries[handle].desc;
+        if (d.ops == nullptr || d.ops->read == nullptr)
+            return -1;
+        // Subtractive bound: `lba + count` wraps u64 if a caller passes lba near u64-max.
+        if (lba >= d.sector_count || count > d.sector_count - lba)
+            return -1;
+    }
+    if (BlockDescNeedsDmaBounce(d, buf, count))
+        return BouncedRead(d, lba, count, buf);
+    return d.ops->read(d.cookie, lba, count, buf);
+}
+
 } // namespace
 
 i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
 {
-    if (buf == nullptr || count == 0)
+    return ReadChecked(handle, /*check_gen=*/false, 0u, 0xFFFFFFFFu, lba, count, buf);
+}
+
+i32 BlockDeviceReadForGeneration(u32 handle, u32 expected_generation, u64 lba, u32 count, void* buf)
+{
+    if (expected_generation == 0u)
         return -1;
-    BlockDesc d{};
-    if (!SnapshotAliveDesc(handle, &d))
-        return -1;
-    if (d.ops == nullptr || d.ops->read == nullptr)
-        return -1;
-    // Subtractive bound: `lba + count` wraps u64 if a caller passes
-    // lba near u64-max. The backends (AHCI / NVMe) already use this
-    // form (fixed in batch 1); harmonise here too so the block layer
-    // can't be coerced into issuing an out-of-range LBA to a backend
-    // that trusts the layer above.
-    if (lba >= d.sector_count || count > d.sector_count - lba)
-        return -1;
-    if (BlockDescNeedsDmaBounce(d, buf, count))
-        return BouncedRead(d, lba, count, buf);
-    return d.ops->read(d.cookie, lba, count, buf);
+    return ReadChecked(handle, /*check_gen=*/true, expected_generation, 0xFFFFFFFFu, lba, count, buf);
 }
 
 namespace
@@ -1026,42 +1080,27 @@ static_assert(kOwnedWildcardHandle == kBlockHandleInvalid,
               "OwnedWriteRegistry wildcard must match kBlockHandleInvalid");
 constinit OwnedWriteRegistry g_owned_registry = {};
 
-// Resolve a partition handle down to its parent disk handle,
-// accumulating the LBA offset. A write to a partition device is
-// translated to (parent_handle, parent_first_lba + lba) by
-// PartitionBlockWrite BEFORE the owned-write chokepoint in
-// BlockDeviceWrite runs — so an owned region must be registered in
-// parent terms or it will never match. Bounded loop guards against a
-// pathological cycle. RAM / whole-disk handles are left unchanged.
-void ResolveToParent(u32& handle, u64& first_lba)
+// Caller holds g_slots_lock. Resolves a partition handle down to its parent
+// disk handle, accumulating the LBA offset. Returns false if any partition view
+// along the chain is stale (parent reattached / generation mismatch) or dead.
+bool ResolveToParentLocked(u32& handle, u64& first_lba)
 {
     for (int depth = 0; depth < 8; ++depth)
     {
-        BlockDesc d{};
-        if (!SnapshotAliveDesc(handle, &d))
-            return;
+        if (handle >= kMaxDevices || handle >= g_slots.high_water || !g_slots.entries[handle].alive)
+            return true; // synthetic / non-registry handle (e.g. selftest)
+        const BlockDesc& d = g_slots.entries[handle].desc;
         if (d.ops != &kPartitionBlockOps && d.ops != &kPartitionBlockOpsRO)
-            return;
-        const auto* p = static_cast<const PartitionBlock*>(d.cookie);
-        if (p == nullptr || first_lba > ~0ULL - p->first_lba)
-            return;
-        first_lba += p->first_lba;
-        handle = p->parent_handle;
+            return true;
+        if (d.cookie == nullptr)
+            return false;
+        const PartitionCookieFields f = PartitionFieldsOf(d.cookie);
+        if (!PartitionParentCurrentLocked(f) || first_lba > ~0ULL - f.first_lba)
+            return false; // stale view: never attach owned region to a new disk
+        first_lba += f.first_lba;
+        handle = f.parent_handle;
     }
-}
-
-// Append one owned region verbatim (no resolution). Internal helper.
-void AddOneRegion(u32 handle, u64 first_lba, u64 count, const char* tag)
-{
-    bool ok = false;
-    {
-        sync::SpinLockGuard guard(g_slots_lock);
-        ok = g_owned_registry.Add(handle, first_lba, count, tag);
-    }
-    if (!ok)
-    {
-        core::Log(core::LogLevel::Warn, "blockguard", "owned-region table full or invalid range — dropping new region");
-    }
+    return false;
 }
 
 // Drop owned regions [to, count) — append-only truncation. Lets the
@@ -1085,21 +1124,48 @@ void InvalidateGuardsForHandleLocked(u32 handle)
     (void)g_owned_registry.InvalidateHandle(handle);
     (void)g_install_grant.InvalidateHandle(handle);
 }
+bool BlockOwnedRegionAddImpl(u32 handle, bool check_gen, u32 expected_generation, u64 first_lba, u64 count,
+                             const char* tag)
+{
+    if (count == 0 || first_lba > ~0ULL - count)
+        return false;
+    if (check_gen && expected_generation == 0u)
+        return false;
+    bool ok = false;
+    {
+        sync::SpinLockGuard guard(g_slots_lock);
+        if (check_gen)
+        {
+            if (handle >= kMaxDevices || handle >= g_slots.high_water || !g_slots.entries[handle].alive ||
+                g_slots.entries[handle].generation != expected_generation)
+                return false;
+        }
+        u32 parent = handle;
+        u64 parent_lba = first_lba;
+        const bool resolved = ResolveToParentLocked(parent, parent_lba);
+        if (!resolved && check_gen)
+            return false;
+        // The chokepoint runs at BOTH the FS-facing handle and — because
+        // PartitionBlockWrite re-enters WriteChecked on the parent — the parent
+        // disk. Own the region in both terms atomically under g_slots_lock.
+        ok = g_owned_registry.Add(handle, first_lba, count, tag);
+        if (ok && resolved && parent != handle)
+            ok = g_owned_registry.Add(parent, parent_lba, count, tag);
+    }
+    if (!ok)
+        core::Log(core::LogLevel::Warn, "blockguard", "owned-region table full or invalid range — dropping new region");
+    return ok;
+}
 } // namespace
 
 void BlockOwnedRegionAdd(u32 handle, u64 first_lba, u64 count, const char* tag)
 {
-    if (count == 0 || first_lba > ~0ULL - count)
-        return;
-    // The chokepoint runs at BOTH the FS-facing handle and — because
-    // PartitionBlockWrite re-enters BlockDeviceWrite on the parent — the
-    // parent disk. Own the region in both terms so neither check trips.
-    AddOneRegion(handle, first_lba, count, tag);
-    u32 parent = handle;
-    u64 parent_lba = first_lba;
-    ResolveToParent(parent, parent_lba);
-    if (parent != handle)
-        AddOneRegion(parent, parent_lba, count, tag);
+    (void)BlockOwnedRegionAddImpl(handle, /*check_gen=*/false, 0u, first_lba, count, tag);
+}
+
+bool BlockOwnedRegionAddForGeneration(u32 handle, u32 expected_generation, u64 first_lba, u64 count, const char* tag)
+{
+    return BlockOwnedRegionAddImpl(handle, /*check_gen=*/true, expected_generation, first_lba, count, tag);
 }
 
 u64 BlockOwnedRegionSnapshot()
@@ -1195,35 +1261,39 @@ void BlockOwnedRegionSelfTest()
     arch::SerialWrite("[block-owned-selftest] PASS (containment + straddle + wildcard + Deny refusal)\n");
 }
 
-i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
+namespace
 {
-    if (buf == nullptr || count == 0)
-        return -1;
-    BlockDesc d{};
-    if (!SnapshotAliveDesc(handle, &d))
-        return -1;
-    if (d.ops == nullptr || d.ops->write == nullptr)
-        return -1;
-    if (core::BootNoDiskWrite() && !IsRamBackedHandle(handle))
-        return -1;
-    // Subtractive bound: mirror BlockDeviceRead / BlockDeviceDiscard's overflow guard.
-    if (lba >= d.sector_count || count > d.sector_count - lba)
-        return -1;
 
-    // Write-guard and owned-region consultation under g_slots_lock so
-    // concurrent hotplug dead-slot reclamation cannot expose torn rules or
-    // regions; serial logging runs strictly outside the spinlock.
+i32 WriteChecked(u32 handle, bool check_gen, u32 expected_gen, u32 gen_mask, u64 lba, u32 count, const void* buf)
+{
+    if (buf == nullptr || count == 0 || handle >= kMaxDevices)
+        return -1;
+    // The writer's identity, sampled outside g_slots_lock: an install grant
+    // waives the boot-sector rules only for the task that holds it.
+    const u64 writer_task = sched::CurrentTaskId();
+
+    BlockDesc d{};
     bool matched_rule = false;
     bool wg_denied = false;
     bool grant_authorized = false;
     u32 grant_generation = 0;
-    // The writer's identity, sampled outside g_slots_lock: an install grant
-    // waives the boot-sector rules only for the task that holds it.
-    const u64 writer_task = sched::CurrentTaskId();
     const char* matched_tag = "(untagged)";
     OwnedWriteVerdict owned_verdict = OwnedWriteVerdict::Allowed;
     {
         sync::SpinLockGuard guard(g_slots_lock);
+        if (handle >= g_slots.high_water || !g_slots.entries[handle].alive)
+            return -1;
+        const u32 cur_gen = g_slots.entries[handle].generation;
+        if (check_gen && (cur_gen & gen_mask) != (expected_gen & gen_mask))
+            return -1;
+        d = g_slots.entries[handle].desc;
+        if (d.ops == nullptr || d.ops->write == nullptr)
+            return -1;
+        if (core::BootNoDiskWrite() && !IsRamBackedHandleLocked(handle))
+            return -1;
+        if (lba >= d.sector_count || count > d.sector_count - lba)
+            return -1;
+
         const WriteGuardMode wg_mode = g_write_guard_mode;
         if (wg_mode != WriteGuardMode::Off)
         {
@@ -1232,16 +1302,11 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
             {
                 matched_rule = true;
                 matched_tag = (r->tag != nullptr) ? r->tag : "(untagged)";
-                if (g_install_grant.Covers(handle, g_slots.entries[handle].generation, writer_task) &&
-                    d.sector_size == 512u && OnlyBootSectorRulesMatch(handle, lba, count))
+                if (g_install_grant.Covers(handle, cur_gen, writer_task) && d.sector_size == 512u &&
+                    OnlyBootSectorRulesMatch(handle, lba, count))
                 {
-                    // The admin-authorized installer's own boot-sector / GPT
-                    // write to its one bound target, issued by the grant's
-                    // owner task. The hash of what lands is recorded below,
-                    // only once the write has succeeded. A non-512 sector
-                    // could not be marked, so it is not waived either.
                     grant_authorized = true;
-                    grant_generation = g_slots.entries[handle].generation;
+                    grant_generation = cur_gen;
                 }
                 else if (wg_mode == WriteGuardMode::Deny)
                 {
@@ -1289,12 +1354,6 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
                                                           : d.ops->write(d.cookie, lba, count, buf);
     if (rc >= 0 && grant_authorized)
     {
-        // Remember the exact sector now on disk at each guarded LBA this
-        // write covered, so the health checker can tell it from a later
-        // out-of-band change. A failed write leaves no mark. The hash is of
-        // the caller's buffer, not a read-back: a buffer mutated during the
-        // write yields a mismatch at the checker's read-back (reported, the
-        // fail-safe direction); GptInitDisk writes from a private buffer.
         const u8* bytes = static_cast<const u8*>(buf);
         for (u32 g = 0; g < kInstallGrantGuardedLbas; ++g)
         {
@@ -1306,6 +1365,20 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
         }
     }
     return rc;
+}
+
+} // namespace
+
+i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
+{
+    return WriteChecked(handle, /*check_gen=*/false, 0u, 0xFFFFFFFFu, lba, count, buf);
+}
+
+i32 BlockDeviceWriteForGeneration(u32 handle, u32 expected_generation, u64 lba, u32 count, const void* buf)
+{
+    if (expected_generation == 0u)
+        return -1;
+    return WriteChecked(handle, /*check_gen=*/true, expected_generation, 0xFFFFFFFFu, lba, count, buf);
 }
 
 namespace
@@ -1327,28 +1400,23 @@ void WarnFlushUnsupportedOnce(u32 handle, const char* name)
                         (name != nullptr) ? name : "(unnamed)");
 }
 
-} // namespace
-
-i32 BlockDeviceFlush(u32 handle)
+i32 FlushChecked(u32 handle, bool check_gen, u32 expected_gen, u32 gen_mask)
 {
+    if (handle >= kMaxDevices)
+        return -1;
     BlockDesc d{};
-    if (!SnapshotAliveDesc(handle, &d))
-        return -1;
-    if (d.ops == nullptr)
-        return -1;
-    if (core::BootNoDiskWrite() && !IsRamBackedHandle(handle))
-        return 0;
-    // Absent flush = nothing-to-flush success. Filesystem code
-    // that commits at every fsync doesn't need to special-case
-    // backends without a flush op (RAM disk, read-only mounts).
-    //
-    // CAUTION (per NVMe + SATA reliability audit, 2026-05-27):
-    // a backend that secretly has a volatile write cache but
-    // omits the flush hook silently turns this no-op-success
-    // path into data loss on power cut. Every backend with
-    // possible host-side caching MUST wire its flush hook; the
-    // partition wrapper, RAM disk, and read-only mounts are the
-    // only legitimate nullptr-flush backends today.
+    {
+        sync::SpinLockGuard guard(g_slots_lock);
+        if (handle >= g_slots.high_water || !g_slots.entries[handle].alive)
+            return -1;
+        if (check_gen && (g_slots.entries[handle].generation & gen_mask) != (expected_gen & gen_mask))
+            return -1;
+        d = g_slots.entries[handle].desc;
+        if (d.ops == nullptr)
+            return -1;
+        if (core::BootNoDiskWrite() && !IsRamBackedHandleLocked(handle))
+            return 0;
+    }
     if (d.ops->flush == nullptr)
         return 0;
     const i32 rc = d.ops->flush(d.cookie);
@@ -1356,6 +1424,20 @@ i32 BlockDeviceFlush(u32 handle)
     if (rc == kBlockFlushUnsupported && d.ops != &kPartitionBlockOps && d.ops != &kPartitionBlockOpsRO)
         WarnFlushUnsupportedOnce(handle, d.name);
     return rc;
+}
+
+} // namespace
+
+i32 BlockDeviceFlush(u32 handle)
+{
+    return FlushChecked(handle, /*check_gen=*/false, 0u, 0xFFFFFFFFu);
+}
+
+i32 BlockDeviceFlushForGeneration(u32 handle, u32 expected_generation)
+{
+    if (expected_generation == 0u)
+        return -1;
+    return FlushChecked(handle, /*check_gen=*/true, expected_generation, 0xFFFFFFFFu);
 }
 
 namespace
@@ -1370,36 +1452,29 @@ namespace
 constinit util::SatU64 g_discard_issued_count = 0;
 constinit util::SatU64 g_discard_sectors_hinted = 0;
 
-} // namespace
-
-i32 BlockDeviceDiscard(u32 handle, u64 lba, u32 count)
+i32 DiscardChecked(u32 handle, bool check_gen, u32 expected_gen, u32 gen_mask, u64 lba, u32 count)
 {
-    if (count == 0)
+    if (count == 0 || handle >= kMaxDevices)
         return -1;
     BlockDesc d{};
-    if (!SnapshotAliveDesc(handle, &d))
-        return -1;
-    if (d.ops == nullptr)
-        return -1;
-    if (core::BootNoDiskWrite() && !IsRamBackedHandle(handle))
-        return -1;
-    // Subtractive bound: mirror BlockDeviceRead's overflow guard.
-    if (lba >= d.sector_count || count > d.sector_count - lba)
-        return -1;
-
-    // Discard is a HINT, not a write — but it modifies on-disk
-    // state from the caller's perspective (deallocated bytes
-    // become controller-defined zeros or stale data). A bootkit
-    // that writes via discard would be just as effective at
-    // corrupting LBA 0/1 as one that writes; route the hint
-    // through the same write-guard and owned-region predicates
-    // under g_slots_lock, with serial logging strictly outside.
     bool matched_rule = false;
     bool wg_denied = false;
     const char* matched_tag = "(untagged)";
     OwnedWriteVerdict owned_verdict = OwnedWriteVerdict::Allowed;
     {
         sync::SpinLockGuard guard(g_slots_lock);
+        if (handle >= g_slots.high_water || !g_slots.entries[handle].alive)
+            return -1;
+        if (check_gen && (g_slots.entries[handle].generation & gen_mask) != (expected_gen & gen_mask))
+            return -1;
+        d = g_slots.entries[handle].desc;
+        if (d.ops == nullptr)
+            return -1;
+        if (core::BootNoDiskWrite() && !IsRamBackedHandleLocked(handle))
+            return -1;
+        if (lba >= d.sector_count || count > d.sector_count - lba)
+            return -1;
+
         const WriteGuardMode wg_mode = g_write_guard_mode;
         if (wg_mode != WriteGuardMode::Off)
         {
@@ -1449,15 +1524,26 @@ i32 BlockDeviceDiscard(u32 handle, u64 lba, u32 count)
             return -1;
     }
 
-    // Track every hint we accept, even when the backend will
-    // drop it on the floor — the FS layer's batch-trim path
-    // wants visibility into "did my fstrim actually try?"
     ++g_discard_issued_count;
     g_discard_sectors_hinted += static_cast<u64>(count);
 
     if (d.ops->discard == nullptr)
         return 0;
     return d.ops->discard(d.cookie, lba, count);
+}
+
+} // namespace
+
+i32 BlockDeviceDiscard(u32 handle, u64 lba, u32 count)
+{
+    return DiscardChecked(handle, /*check_gen=*/false, 0u, 0xFFFFFFFFu, lba, count);
+}
+
+i32 BlockDeviceDiscardForGeneration(u32 handle, u32 expected_generation, u64 lba, u32 count)
+{
+    if (expected_generation == 0u)
+        return -1;
+    return DiscardChecked(handle, /*check_gen=*/true, expected_generation, 0xFFFFFFFFu, lba, count);
 }
 
 bool BlockDeviceSupportsDiscard(u32 handle)
@@ -1507,6 +1593,9 @@ u32 RamBlockDeviceCreate(const char* name, u32 sector_size, u64 sector_count)
     BlockDesc desc{};
     desc.name = name;
     desc.ops = &kRamBlockOps;
+    // GAP: no RamBlockDeviceDestroy -- the RamBlock cookie and its backing bytes live for the
+    // kernel's lifetime (every caller is a boot self-test that never unregisters); revisit when a
+    // runtime RAM-disk user (shell ramdisk, NtfsCreateOwnedVolumeInRam outside self-tests) lands.
     desc.cookie = dev;
     desc.sector_size = sector_size;
     desc.sector_count = sector_count;
@@ -1525,42 +1614,128 @@ u32 RamBlockDeviceCreate(const char* name, u32 sector_size, u64 sector_count)
     return handle;
 }
 
-u32 PartitionBlockDeviceCreate(const char* name, u32 parent_handle, u64 first_lba, u64 last_lba)
+namespace
 {
-    BlockDesc parent{};
-    if (!SnapshotAliveDesc(parent_handle, &parent))
-    {
-        core::Log(core::LogLevel::Error, "block", "partition create: invalid parent handle");
-        return kBlockHandleInvalid;
-    }
+
+u32 PartitionBlockDeviceCreateImpl(const char* name, u32 parent_handle, bool check_gen, u32 expected_parent_generation,
+                                   u64 first_lba, u64 last_lba, u32* out_child_generation)
+{
+    if (out_child_generation != nullptr)
+        *out_child_generation = 0u;
+    if (!g_initialised)
+        BlockLayerInit();
     if (first_lba > last_lba)
     {
         core::Log(core::LogLevel::Error, "block", "partition create: first_lba > last_lba");
         return kBlockHandleInvalid;
     }
-    if (parent.ops == nullptr || last_lba >= parent.sector_count)
+    if (parent_handle >= kMaxDevices || (check_gen && expected_parent_generation == 0u))
     {
-        core::Log(core::LogLevel::Error, "block", "partition create: last_lba past end of parent");
+        core::Log(core::LogLevel::Error, "block", "partition create: invalid parent handle");
         return kBlockHandleInvalid;
     }
-    auto* dev = static_cast<PartitionBlock*>(mm::KMalloc(sizeof(PartitionBlock)));
-    if (dev == nullptr)
-    {
-        core::Log(core::LogLevel::Error, "block", "partition create: cookie KMalloc failed");
-        return kBlockHandleInvalid;
-    }
-    dev->parent_handle = parent_handle;
-    dev->first_lba = first_lba;
 
+    u32 h = kBlockHandleInvalid;
+    u32 gen = 0u;
     BlockDesc desc{};
-    desc.name = name;
-    desc.ops = (parent.ops->write != nullptr) ? &kPartitionBlockOps : &kPartitionBlockOpsRO;
-    desc.cookie = dev;
-    desc.sector_size = parent.sector_size;
-    desc.sector_count = (last_lba - first_lba) + 1;
-    desc.is_ram_backed = IsRamBackedHandle(parent_handle);
-    return BlockDeviceRegister(desc);
+    const char* err_msg = nullptr;
+    {
+        sync::SpinLockGuard guard(g_slots_lock);
+        if (parent_handle >= g_slots.high_water || !g_slots.entries[parent_handle].alive)
+        {
+            err_msg = "partition create: invalid parent handle";
+        }
+        else if (check_gen && g_slots.entries[parent_handle].generation != expected_parent_generation)
+        {
+            err_msg = "partition create: parent generation changed";
+        }
+        else
+        {
+            const BlockDesc& parent = g_slots.entries[parent_handle].desc;
+            const u32 parent_gen = g_slots.entries[parent_handle].generation;
+            if (parent.ops == nullptr || last_lba >= parent.sector_count)
+            {
+                err_msg = "partition create: last_lba past end of parent";
+            }
+            else
+            {
+                u64 token = 0;
+                if (!PartitionCookieEncode(parent_handle, parent_gen, first_lba, &token))
+                {
+                    err_msg = "partition create: geometry outside cookie encoding";
+                }
+                else
+                {
+                    desc.name = name;
+                    desc.ops = (parent.ops->write != nullptr) ? &kPartitionBlockOps : &kPartitionBlockOpsRO;
+                    desc.cookie = reinterpret_cast<void*>(static_cast<uptr>(token));
+                    desc.sector_size = parent.sector_size;
+                    desc.sector_count = (last_lba - first_lba) + 1;
+                    desc.is_ram_backed = IsRamBackedHandleLocked(parent_handle);
+                    if (!BlockSlotTable::ValidDesc(desc))
+                    {
+                        err_msg = "partition create: invalid BlockDesc";
+                    }
+                    else
+                    {
+                        h = g_slots.Register(desc);
+                        if (h != kBlockHandleInvalid)
+                            gen = g_slots.entries[h].generation;
+                        else
+                            err_msg = "registry full; cannot register device";
+                    }
+                }
+            }
+        }
+    }
+    if (err_msg != nullptr)
+    {
+        core::Log(core::LogLevel::Error, "block", err_msg);
+        return kBlockHandleInvalid;
+    }
+    if (out_child_generation != nullptr)
+        *out_child_generation = gen;
+    {
+#ifndef DUETOS_HOST_TEST
+        arch::SerialLineGuard line_guard;
+#endif
+        arch::SerialWrite("[block] registered name=");
+        arch::SerialWrite(desc.name ? desc.name : "(unnamed)");
+        arch::SerialWrite(" handle=");
+        arch::SerialWriteHex(h);
+        arch::SerialWrite(" gen=");
+        arch::SerialWriteHex(gen);
+        arch::SerialWrite(" sector_size=");
+        arch::SerialWriteHex(desc.sector_size);
+        arch::SerialWrite(" sector_count=");
+        arch::SerialWriteHex(desc.sector_count);
+        arch::SerialWrite(" writable=");
+        arch::SerialWrite(desc.ops->write != nullptr ? "yes" : "no");
+        arch::SerialWrite("\n");
+    }
+    return h;
 }
+
+} // namespace
+
+u32 PartitionBlockDeviceCreateForGeneration(const char* name, u32 parent_handle, u32 expected_parent_generation,
+                                            u64 first_lba, u64 last_lba, u32* out_child_generation)
+{
+    return PartitionBlockDeviceCreateImpl(name, parent_handle, /*check_gen=*/true, expected_parent_generation,
+                                          first_lba, last_lba, out_child_generation);
+}
+
+u32 PartitionBlockDeviceCreate(const char* name, u32 parent_handle, u64 first_lba, u64 last_lba)
+{
+    return PartitionBlockDeviceCreateImpl(name, parent_handle, /*check_gen=*/false, 0u, first_lba, last_lba, nullptr);
+}
+
+#ifdef DUETOS_HOST_TEST
+const BlockOps* BlockTestPartitionOps()
+{
+    return &kPartitionBlockOps;
+}
+#endif
 
 void BlockLayerSelfTest()
 {
@@ -1686,6 +1861,38 @@ void BlockLayerSelfTest()
     {
         SerialWrite("[block] self-test FAILED: sectors-hinted counter did not advance by 1\n");
         return;
+    }
+
+    // Partition view [8, 15] over the same RAM device: the value-encoded
+    // cookie must route view LBA 0 to parent LBA 8 and refuse view LBA 8.
+    // The view is unregistered afterwards; its cookie owns no storage.
+    {
+        const u64 owned_snap = BlockOwnedRegionSnapshot();
+        const u32 ph = PartitionBlockDeviceCreate("ramtest0p1", h, 8, 15);
+        if (ph == kBlockHandleInvalid)
+        {
+            SerialWrite("[block] self-test FAILED: partition view create\n");
+            return;
+        }
+        BlockOwnedRegionAdd(ph, 0, 8, "selftest-part");
+        const bool wrote_ok = BlockDeviceWrite(ph, 0, 1, write_b) == 0;
+        const bool read_ok = BlockDeviceRead(h, 8, 1, read_buf) == 0;
+        const bool oob_refused = BlockDeviceWrite(ph, 8, 1, write_a) == -1;
+        BlockOwnedRegionRollback(owned_snap);
+        (void)BlockDeviceUnregister(ph);
+        if (!wrote_ok || !read_ok || !oob_refused)
+        {
+            SerialWrite("[block] self-test FAILED: partition view I/O\n");
+            return;
+        }
+        for (u32 i = 0; i < 512; ++i)
+        {
+            if (read_buf[i] != write_b[i])
+            {
+                SerialWrite("[block] self-test FAILED: partition view LBA mapping\n");
+                return;
+            }
+        }
     }
 
     // Flush must succeed on any registered handle — RAM backend

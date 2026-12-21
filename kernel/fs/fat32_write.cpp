@@ -63,7 +63,7 @@ bool WriteFatEntry(const Volume& v, u32 cluster, u32 value)
     for (u32 copy = 0; copy < v.num_fats; ++copy)
     {
         const u64 lba = u64(v.reserved_sectors) + u64(copy) * u64(v.fat_size_sectors) + sec_off;
-        if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, scratch) != 0)
+        if (VolumeBlockRead(v, lba, 1, scratch) != 0)
             return false;
         const u32 existing = LeU32(scratch + byte_in_sec);
         const u32 merged = (existing & 0xF0000000u) | (value & 0x0FFFFFFFu);
@@ -71,7 +71,7 @@ bool WriteFatEntry(const Volume& v, u32 cluster, u32 value)
         scratch[byte_in_sec + 1] = static_cast<u8>((merged >> 8) & 0xFF);
         scratch[byte_in_sec + 2] = static_cast<u8>((merged >> 16) & 0xFF);
         scratch[byte_in_sec + 3] = static_cast<u8>((merged >> 24) & 0xFF);
-        if (drivers::storage::BlockDeviceWrite(v.block_handle, lba, 1, scratch) != 0)
+        if (VolumeBlockWrite(v, lba, 1, scratch) != 0)
             return false;
     }
     // The on-disk FAT sector just changed under us. Drop this volume's FAT
@@ -122,7 +122,7 @@ u32 AllocateFreeCluster(const Volume& v)
         const u64 byte_off = u64(cluster) * 4;
         const u64 sec_off = byte_off / v.bytes_per_sector;
         const u64 lba = u64(v.reserved_sectors) + sec_off;
-        if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, scratch) != 0)
+        if (VolumeBlockRead(v, lba, 1, scratch) != 0)
             return 0;
 
         // Walk every entry that lives in the sector just read.
@@ -168,7 +168,7 @@ bool ZeroCluster(const Volume& v, u32 cluster)
     u8* const scratch = VolumeScratch(&v);
     const u64 lba = u64(v.data_start_sector) + u64(cluster - 2) * u64(v.sectors_per_cluster);
     VZero(scratch, u64(v.sectors_per_cluster) * u64(v.bytes_per_sector));
-    return drivers::storage::BlockDeviceWrite(v.block_handle, lba, v.sectors_per_cluster, scratch) == 0;
+    return VolumeBlockWrite(v, lba, v.sectors_per_cluster, scratch) == 0;
 }
 
 // Walk every in-use SFN slot in the root and invoke `visit`.
@@ -246,7 +246,7 @@ bool WalkDirOnDisk(const Volume& v, u32 first_cluster, OnDiskSfnVisitor visit, v
             const u64 lba = u64(v.data_start_sector) + u64(cluster - 2) * u64(v.sectors_per_cluster) + sec;
             if (io_count != nullptr)
                 ++*io_count;
-            if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, scratch) != 0)
+            if (VolumeBlockRead(v, lba, 1, scratch) != 0)
                 return false;
             for (u32 off = 0; off + 32 <= v.bytes_per_sector; off += 32)
             {
@@ -335,6 +335,7 @@ bool WalkDirOnDisk(const Volume& v, u32 first_cluster, OnDiskSfnVisitor visit, v
                 // Slot identity, identical to WalkDirChain's for the same record.
                 decoded.slot_pos = Fat32SlotPosition(v, lba, off);
                 decoded.slot_gen = Fat32SlotGeneration(v, decoded.slot_pos);
+                decoded.mount_incarnation = v.mount_incarnation;
                 if (!visit(lba, off, e, decoded, ctx))
                     return true;
             }
@@ -369,7 +370,7 @@ bool FindFreeSlotInDir(const Volume& v, u32 first_cluster, u64* out_lba, u32* ou
         for (u32 sec = 0; sec < v.sectors_per_cluster; ++sec)
         {
             const u64 lba = u64(v.data_start_sector) + u64(cluster - 2) * u64(v.sectors_per_cluster) + sec;
-            if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, scratch) != 0)
+            if (VolumeBlockRead(v, lba, 1, scratch) != 0)
                 return false;
             for (u32 off = 0; off + 32 <= v.bytes_per_sector; off += 32)
             {
@@ -440,7 +441,7 @@ bool RetireRecordOnDisk(const Volume& v, u64 lba, u32 off)
     if (off + 32u > v.bytes_per_sector || !Fat32MarkDirty(v))
         return false;
     u8* const scratch = VolumeScratch(&v);
-    if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, scratch) != 0)
+    if (VolumeBlockRead(v, lba, 1, scratch) != 0)
         return false;
     const u8 sfn_chk = ComputeLfnChecksum(scratch + off);
     scratch[off] = 0xE5;
@@ -453,7 +454,7 @@ bool RetireRecordOnDisk(const Volume& v, u64 lba, u32 off)
             break;
         scratch[probe] = 0xE5;
     }
-    return drivers::storage::BlockDeviceWrite(v.block_handle, lba, 1, scratch) == 0;
+    return VolumeBlockWrite(v, lba, 1, scratch) == 0;
 }
 
 namespace
@@ -504,7 +505,7 @@ bool WriteCleanShutdownBit(const Volume& v, bool clean)
     for (u32 copy = 0; copy < v.num_fats; ++copy)
     {
         const u64 lba = u64(v.reserved_sectors) + u64(copy) * u64(v.fat_size_sectors);
-        if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, scratch) != 0)
+        if (VolumeBlockRead(v, lba, 1, scratch) != 0)
             return false;
         u32 entry = LeU32(scratch + 4);
         entry = clean ? (entry | kFatCleanShutdownBit) : (entry & ~kFatCleanShutdownBit);
@@ -512,7 +513,7 @@ bool WriteCleanShutdownBit(const Volume& v, bool clean)
         scratch[5] = static_cast<u8>((entry >> 8) & 0xFF);
         scratch[6] = static_cast<u8>((entry >> 16) & 0xFF);
         scratch[7] = static_cast<u8>((entry >> 24) & 0xFF);
-        if (drivers::storage::BlockDeviceWrite(v.block_handle, lba, 1, scratch) != 0)
+        if (VolumeBlockWrite(v, lba, 1, scratch) != 0)
             return false;
     }
     Fat32InvalidateFatCache(&v);
@@ -522,7 +523,7 @@ bool WriteCleanShutdownBit(const Volume& v, bool clean)
 bool ReadCleanShutdownBit(const Volume& v, bool* clean)
 {
     u8* const scratch = VolumeScratch(&v);
-    if (drivers::storage::BlockDeviceRead(v.block_handle, v.reserved_sectors, 1, scratch) != 0)
+    if (VolumeBlockRead(v, v.reserved_sectors, 1, scratch) != 0)
         return false;
     *clean = (LeU32(scratch + 4) & kFatCleanShutdownBit) != 0;
     return true;
@@ -532,7 +533,7 @@ bool ReadCleanShutdownBit(const Volume& v, bool* clean)
 
 bool Fat32Barrier(const Volume& v)
 {
-    const i32 rc = drivers::storage::BlockDeviceFlush(v.block_handle);
+    const i32 rc = VolumeBlockFlush(v);
     if (rc == 0)
         return true;
     DurabilityState& d = DurabilityFor(v);
@@ -612,7 +613,7 @@ void Fat32ReleaseChain(const Volume& v, u32 first_cluster)
             for (u32 i = 0; i < run_count; ++i)
             {
                 const u64 lba = u64(v.data_start_sector) + u64(runs[i].start - 2) * u64(v.sectors_per_cluster);
-                (void)drivers::storage::BlockDeviceDiscard(v.block_handle, lba, runs[i].len * v.sectors_per_cluster);
+                (void)VolumeBlockDiscard(v, lba, runs[i].len * v.sectors_per_cluster);
             }
         }
         run_count = 0;
@@ -1244,7 +1245,7 @@ FreeRun FindFreeRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_f
         for (u32 sec = 0; sec < v.sectors_per_cluster; ++sec)
         {
             const u64 lba = u64(v.data_start_sector) + u64(cluster - 2) * u64(v.sectors_per_cluster) + sec;
-            if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, scratch) != 0)
+            if (VolumeBlockRead(v, lba, 1, scratch) != 0)
                 return FreeRun::IoError;
             u32 first_zero = 0xFFFFFFFFu;
             u32 run_start = 0xFFFFFFFFu;
@@ -1297,7 +1298,7 @@ FreeRun FindFreeRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_f
                 }
                 if (dirtied)
                 {
-                    if (drivers::storage::BlockDeviceWrite(v.block_handle, lba, 1, scratch) != 0)
+                    if (VolumeBlockWrite(v, lba, 1, scratch) != 0)
                         return FreeRun::IoError;
                 }
             }
@@ -1644,11 +1645,11 @@ bool Fat32RecordLoad(const Volume& v, const RecordLoc& loc, DirEntry* out)
         out->attributes = o.attributes;
         out->first_cluster = o.first_cluster;
         out->size_bytes = o.size;
+        out->mount_incarnation = v.mount_incarnation;
         return true;
     }
     u8* const scratch = VolumeScratch(&v);
-    if (loc.off + 32u > v.bytes_per_sector ||
-        drivers::storage::BlockDeviceRead(v.block_handle, loc.lba, 1, scratch) != 0)
+    if (loc.off + 32u > v.bytes_per_sector || VolumeBlockRead(v, loc.lba, 1, scratch) != 0)
         return false;
     const u8* raw = scratch + loc.off;
     if (raw[0] == 0x00 || raw[0] == 0xE5 || raw[11] == 0x0F || (raw[11] & 0x08) != 0)
@@ -1660,6 +1661,7 @@ bool Fat32RecordLoad(const Volume& v, const RecordLoc& loc, DirEntry* out)
     out->size_bytes = LeU32(raw + 28);
     out->mtime_time = LeU16(raw + 22);
     out->mtime_date = LeU16(raw + 24);
+    out->mount_incarnation = v.mount_incarnation;
     return true;
 }
 
@@ -1679,8 +1681,7 @@ bool Fat32RecordStore(const Volume& v, const RecordLoc& loc, bool set_first, u32
     if (!Fat32MarkDirty(v))
         return false;
     u8* const scratch = VolumeScratch(&v);
-    if (loc.off + 32u > v.bytes_per_sector ||
-        drivers::storage::BlockDeviceRead(v.block_handle, loc.lba, 1, scratch) != 0)
+    if (loc.off + 32u > v.bytes_per_sector || VolumeBlockRead(v, loc.lba, 1, scratch) != 0)
         return false;
     u8* rec = scratch + loc.off;
     if (set_first)
@@ -1697,7 +1698,7 @@ bool Fat32RecordStore(const Volume& v, const RecordLoc& loc, bool set_first, u32
         rec[30] = static_cast<u8>((size >> 16) & 0xFF);
         rec[31] = static_cast<u8>((size >> 24) & 0xFF);
     }
-    return drivers::storage::BlockDeviceWrite(v.block_handle, loc.lba, 1, scratch) == 0;
+    return VolumeBlockWrite(v, loc.lba, 1, scratch) == 0;
 }
 
 } // namespace internal_write
@@ -1741,7 +1742,7 @@ bool UpdateEntrySizeInDir(const Volume& v, u32 first_cluster, const char* want, 
         return false;
 
     u8* const scratch = VolumeScratch(&v);
-    if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, scratch) != 0)
+    if (VolumeBlockRead(v, lba, 1, scratch) != 0)
     {
         return false;
     }
@@ -1750,7 +1751,7 @@ bool UpdateEntrySizeInDir(const Volume& v, u32 first_cluster, const char* want, 
     scratch[off + 29] = static_cast<u8>((new_size >> 8) & 0xFF);
     scratch[off + 30] = static_cast<u8>((new_size >> 16) & 0xFF);
     scratch[off + 31] = static_cast<u8>((new_size >> 24) & 0xFF);
-    return drivers::storage::BlockDeviceWrite(v.block_handle, lba, 1, scratch) == 0;
+    return VolumeBlockWrite(v, lba, 1, scratch) == 0;
 }
 
 // Find the sector LBA + offset of the root-dir SFN entry whose
@@ -1930,16 +1931,16 @@ i64 AppendAtLoc(const Volume* v, const RecordLoc& loc, const void* buf, u64 len)
         {
             for (u64 i = 0; i < chunk; ++i)
                 scratch[i] = src[written + i];
-            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
+            if (VolumeBlockWrite(*v, lba, v->sectors_per_cluster, scratch) != 0)
                 return -1;
         }
         else
         {
-            if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
+            if (VolumeBlockRead(*v, lba, v->sectors_per_cluster, scratch) != 0)
                 return -1;
             for (u64 i = 0; i < chunk; ++i)
                 scratch[tail_off + i] = src[written + i];
-            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
+            if (VolumeBlockWrite(*v, lba, v->sectors_per_cluster, scratch) != 0)
                 return -1;
         }
         written += chunk;
@@ -1969,8 +1970,7 @@ i64 AppendAtLoc(const Volume* v, const RecordLoc& loc, const void* buf, u64 len)
         return -1;
     if (!Fat32RecordStore(*v, loc, false, 0, true, new_size))
     {
-        if (KDBG_ON(Fat32Append) && loc.orphan == kNoOrphan &&
-            drivers::storage::BlockDeviceRead(v->block_handle, loc.lba, 1, scratch) == 0)
+        if (KDBG_ON(Fat32Append) && loc.orphan == kNoOrphan && VolumeBlockRead(*v, loc.lba, 1, scratch) == 0)
         {
             for (u32 slot = 0; slot < 16; ++slot)
             {
@@ -2140,11 +2140,12 @@ i64 TruncateInDir(const Volume* v, u32 dir_cluster, const char* name, u64 new_si
 
 i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void* buf, u64 len)
 {
-    if (v == nullptr || v->read_only || e == nullptr || buf == nullptr)
-        return -1;
-    if (!ValidateGeometry(*v, kScratchBytes))
+    if (v == nullptr || e == nullptr || buf == nullptr)
         return -1;
     Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v) || !EntryMatchesVolumeMount(*v, *e) ||
+        !ValidateGeometry(*v, kScratchBytes))
+        return -1;
     internal::Fat32InvalidatePathCache(v);
     if (len == 0)
         return 0;
@@ -2225,16 +2226,16 @@ i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
         {
             for (u64 i = 0; i < chunk; ++i)
                 scratch[i] = src[written + i];
-            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
+            if (VolumeBlockWrite(*v, lba, v->sectors_per_cluster, scratch) != 0)
                 return -1;
         }
         else
         {
-            if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
+            if (VolumeBlockRead(*v, lba, v->sectors_per_cluster, scratch) != 0)
                 return -1;
             for (u64 i = 0; i < chunk; ++i)
                 scratch[in_cluster_off + i] = src[written + i];
-            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
+            if (VolumeBlockWrite(*v, lba, v->sectors_per_cluster, scratch) != 0)
                 return -1;
         }
 
@@ -2255,7 +2256,7 @@ i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, c
 {
     if (v == nullptr || v->read_only || name == nullptr || buf == nullptr)
         return -1;
-    if (!ValidateGeometry(*v, kScratchBytes))
+    if (!ValidateGeometry(*v, kScratchBytes) || !VolumeBlockGenerationMatches(*v))
         return -1;
     if (len == 0)
         return 0;
@@ -2325,16 +2326,16 @@ i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, c
         {
             for (u64 i = 0; i < chunk; ++i)
                 scratch[i] = src[written + i];
-            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
+            if (VolumeBlockWrite(*v, lba, v->sectors_per_cluster, scratch) != 0)
                 return -1;
         }
         else
         {
-            if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
+            if (VolumeBlockRead(*v, lba, v->sectors_per_cluster, scratch) != 0)
                 return -1;
             for (u64 i = 0; i < chunk; ++i)
                 scratch[in_cluster_off + i] = src[written + i];
-            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
+            if (VolumeBlockWrite(*v, lba, v->sectors_per_cluster, scratch) != 0)
                 return -1;
         }
 
@@ -2391,9 +2392,11 @@ i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, c
 
 i64 Fat32AppendInRoot(const Volume* v, const char* name, const void* buf, u64 len)
 {
-    if (v == nullptr || v->read_only)
+    if (v == nullptr)
         return -1;
     Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v))
+        return -1;
     if (Fat32ReservedPathRefused(*v, name))
         return -1;
     internal::Fat32InvalidatePathCache(v);
@@ -2405,9 +2408,11 @@ i64 Fat32AppendInRoot(const Volume* v, const char* name, const void* buf, u64 le
 
 i64 Fat32AppendAtPath(const Volume* v, const char* path, const void* buf, u64 len)
 {
-    if (v == nullptr || v->read_only || path == nullptr)
+    if (v == nullptr || path == nullptr)
         return -1;
     Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v))
+        return -1;
     if (Fat32ReservedPathRefused(*v, path))
         return -1;
     internal::Fat32InvalidatePathCache(v);
@@ -2423,9 +2428,11 @@ i64 Fat32AppendAtPath(const Volume* v, const char* path, const void* buf, u64 le
 
 i64 Fat32WriteAtPath(const Volume* v, const char* path, u64 offset, const void* buf, u64 len)
 {
-    if (v == nullptr || v->read_only || path == nullptr)
+    if (v == nullptr || path == nullptr)
         return -1;
     Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v))
+        return -1;
     if (Fat32ReservedPathRefused(*v, path))
         return -1;
     internal::Fat32InvalidatePathCache(v);
@@ -2441,9 +2448,11 @@ i64 Fat32WriteAtPath(const Volume* v, const char* path, u64 offset, const void* 
 
 i64 Fat32TruncateInRoot(const Volume* v, const char* name, u64 new_size)
 {
-    if (v == nullptr || v->read_only)
+    if (v == nullptr)
         return -1;
     Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v))
+        return -1;
     if (Fat32ReservedPathRefused(*v, name))
         return -1;
     internal::Fat32InvalidatePathCache(v);
@@ -2458,9 +2467,11 @@ i64 Fat32TruncateInRoot(const Volume* v, const char* name, u64 new_size)
 
 i64 Fat32TruncateAtPath(const Volume* v, const char* path, u64 new_size)
 {
-    if (v == nullptr || v->read_only || path == nullptr)
+    if (v == nullptr || path == nullptr)
         return -1;
     Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v))
+        return -1;
     if (Fat32ReservedPathRefused(*v, path))
         return -1;
     internal::Fat32InvalidatePathCache(v);
@@ -2480,12 +2491,14 @@ i64 Fat32TruncateAtPath(const Volume* v, const char* path, u64 new_size)
 Fat32CheckedStatus Fat32TruncateChecked(const Volume* v, const char* path, u64 slot_pos, u64 slot_gen, u64 new_size,
                                         DirEntry* out_before, DirEntry* out_after)
 {
-    if (v == nullptr || v->read_only || path == nullptr)
+    if (v == nullptr || path == nullptr)
         return Fat32CheckedStatus::IoError;
     // One hold across check + truncate + read-back. Every nested Fat32* call
     // below re-enters this guard recursively (same owner), so no other task
     // can mutate the volume in between.
     Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v))
+        return Fat32CheckedStatus::IoError;
     DirEntry before{};
     if (!Fat32LookupPath(v, path, &before) || (before.attributes & 0x10) != 0)
         return Fat32CheckedStatus::Stale;
@@ -2537,15 +2550,18 @@ bool Fat32RegisterIdentityProbe(Fat32IdentityInUseFn fn)
 
 bool Fat32EntryAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, DirEntry* out)
 {
-    if (v == nullptr || out == nullptr || slot_pos == 0 || !ValidateGeometry(*v, kScratchBytes))
+    if (v == nullptr || out == nullptr || slot_pos == 0)
         return false;
     Fat32VolumeGuard guard(v);
+    if (!VolumeIsLiveLocked(v) || !ValidateGeometry(*v, kScratchBytes))
+        return false;
     RecordLoc loc{0, 0, kNoOrphan};
     DirEntry e{};
     if (!Fat32TrackResolve(*v, slot_pos, slot_gen, &loc) || !Fat32RecordLoad(*v, loc, &e))
         return false;
     e.slot_pos = slot_pos;
     e.slot_gen = slot_gen;
+    e.mount_incarnation = v->mount_incarnation;
     *out = e;
     return true;
 }
@@ -2557,12 +2573,14 @@ i64 Fat32ListDirWindowAtSlot(const Volume* v, u32 first_cluster, u64 dir_slot_po
         return -1;
     *out_next_slot = start_slot;
     *out_end = false;
-    if (v == nullptr || out == nullptr || cap == 0 || !ValidateGeometry(*v, kScratchBytes))
+    if (v == nullptr || out == nullptr || cap == 0)
         return -1;
     // One hold for the identity check AND the walk (the nested
     // Fat32ListDirWindow re-enters the recursive guard): between two holds an
     // rmdir could free the chain and a new file could take its clusters.
     Fat32VolumeGuard guard(v);
+    if (!VolumeIsLiveLocked(v) || !ValidateGeometry(*v, kScratchBytes))
+        return -1;
     if (dir_slot_pos != 0)
     {
         RecordLoc loc{0, 0, kNoOrphan};
@@ -2572,20 +2590,23 @@ i64 Fat32ListDirWindowAtSlot(const Volume* v, u32 first_cluster, u64 dir_slot_po
         if ((live.attributes & kAttrDirectory) == 0 || live.first_cluster != first_cluster)
             return -1;
     }
-    else if (dir_gen != static_cast<u64>(v->block_handle))
+    else if (v->mount_incarnation != 0u ? (dir_gen != v->mount_incarnation)
+                                        : (dir_gen != static_cast<u64>(v->block_handle)))
     {
-        return -1; // root: the volume at this index is not the one opened
+        return -1; // root: the volume at this index is not the mount incarnation opened
     }
     return Fat32ListDirWindow(v, first_cluster, start_slot, out, cap, out_next_slot, out_end);
 }
 
 i64 Fat32AppendAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, const void* buf, u64 len)
 {
-    if (v == nullptr || v->read_only || buf == nullptr || slot_pos == 0 || !ValidateGeometry(*v, kScratchBytes))
+    if (v == nullptr || buf == nullptr || slot_pos == 0)
+        return -1;
+    Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v) || !ValidateGeometry(*v, kScratchBytes))
         return -1;
     if (len == 0)
         return 0;
-    Fat32VolumeGuard guard(v);
     RecordLoc loc{0, 0, kNoOrphan};
     if (!Fat32TrackResolve(*v, slot_pos, slot_gen, &loc) || Fat32ReservedSlotRefused(*v, loc))
         return -1;
@@ -2605,9 +2626,11 @@ i64 Fat32AppendAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, const void* b
 
 i64 Fat32TruncateAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 new_size)
 {
-    if (v == nullptr || v->read_only || slot_pos == 0 || !ValidateGeometry(*v, kScratchBytes))
+    if (v == nullptr || slot_pos == 0)
         return -1;
     Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v) || !ValidateGeometry(*v, kScratchBytes))
+        return -1;
     RecordLoc loc{0, 0, kNoOrphan};
     if (!Fat32TrackResolve(*v, slot_pos, slot_gen, &loc) || Fat32ReservedSlotRefused(*v, loc))
         return -1;
@@ -2629,13 +2652,13 @@ i64 Fat32TruncateAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 new_siz
 i64 Fat32WriteAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 offset, const void* buf, u64 len,
                      Fat32SlotWriteMode mode, u64* out_size_before, DirEntry* out_after)
 {
-    if (v == nullptr || v->read_only || buf == nullptr || slot_pos == 0)
-        return -1;
-    if (!ValidateGeometry(*v, kScratchBytes))
+    if (v == nullptr || buf == nullptr || slot_pos == 0)
         return -1;
     // One hold for the whole sequence: every nested *AtSlot call below
     // re-enters the recursive guard, so no truncate can interleave.
     Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v) || !ValidateGeometry(*v, kScratchBytes))
+        return -1;
     DirEntry live{};
     if (!Fat32EntryAtSlot(v, slot_pos, slot_gen, &live) || (live.attributes & kAttrDirectory) != 0)
         return -1;
@@ -2660,6 +2683,7 @@ i64 Fat32WriteAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 offset, co
         DirEntry id{};
         id.slot_pos = slot_pos;
         id.slot_gen = slot_gen;
+        id.mount_incarnation = v->mount_incarnation;
         const i64 w = Fat32WriteInPlace(v, &id, offset, buf, in_file);
         if (w < 0)
             return -1;
@@ -2724,7 +2748,10 @@ Fat32SyncResult Fat32SyncStatus(const Volume* v)
 {
     if (v == nullptr)
         return Fat32SyncResult::Failed;
-    const i32 rc = drivers::storage::BlockDeviceFlush(v->block_handle);
+    Fat32VolumeGuard guard(v);
+    if (!VolumeIsLiveLocked(v))
+        return Fat32SyncResult::Failed;
+    const i32 rc = VolumeBlockFlush(*v);
     if (rc == 0)
         return Fat32SyncResult::Durable;
     // No flush command: nothing more can be committed (Fat32Barrier WARNs
@@ -2741,12 +2768,14 @@ bool Fat32Sync(const Volume* v)
 
 i64 Fat32Trim(const Volume* v)
 {
-    if (v == nullptr || v->read_only || !ValidateGeometry(*v, kScratchBytes))
+    if (v == nullptr)
+        return -1;
+
+    Fat32VolumeGuard guard(v);
+    if (v->read_only || !VolumeIsLiveLocked(v) || !ValidateGeometry(*v, kScratchBytes))
         return -1;
     if (!drivers::storage::BlockDeviceSupportsDiscard(v->block_handle))
         return 0;
-
-    Fat32VolumeGuard guard(v);
     // Walk the FAT. Coalesce contiguous runs of free clusters
     // (entry == 0) into one BlockDeviceDiscard per run. The
     // FAT is read via ReadFatEntry (which reuses g_scratch under
@@ -2769,7 +2798,7 @@ i64 Fat32Trim(const Volume* v)
         const u64 first_lba =
             static_cast<u64>(v->data_start_sector) + static_cast<u64>(run_start - 2) * v->sectors_per_cluster;
         const u32 sectors = run_len * v->sectors_per_cluster;
-        (void)drivers::storage::BlockDeviceDiscard(v->block_handle, first_lba, sectors);
+        (void)VolumeBlockDiscard(*v, first_lba, sectors);
         hinted += run_len;
         run_len = 0;
     };

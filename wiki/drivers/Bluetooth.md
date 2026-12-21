@@ -174,7 +174,10 @@ self-tested.
 btusb binds to the xHCI device token it brought up through a
 `UsbClassGate` (`usb_class_gate.h`, same model as the USB NIC drivers
 in [USB](USB.md#rndis)): both pumps, ACL TX (now serialised by a TX
-mutex, with a timed-out bulk-OUT keeping its buffer until reaped) and
+mutex; a timed-out or failed bulk-OUT is reclaimed with
+`XhciEndpointRecover` and the packet dropped, and only a failed reclaim
+keeps the buffer until a later send reclaims it; an error completion on
+either RX pump is reclaimed before the next submit) and
 every HCI command sender run inside the gate. On hot-unplug
 `XhciPortDetach` (and `XhciShutdown`) calls `BtusbDetachDevice`,
 which closes the gate, waits at most `kUsbClassGateDrainTicks` for the

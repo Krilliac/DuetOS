@@ -61,16 +61,22 @@ namespace
 
 constexpr duetos::u32 kSectorBytes = 512u;
 constexpr duetos::u64 kFormatSectors = 70000ull;
-// Handles 0..2: GPT partitions (0, 1 on disk A = handle 10; 2 on disk B =
-// handle 11). Handles 3, 4: whole-device FAT32 (no partition table).
-constexpr duetos::u32 kDisks = 5u;
-constexpr duetos::u32 kParentA = 10u;
-constexpr duetos::u32 kParentB = 11u;
+// Handles 0..2: GPT partitions (0, 1 on disk A = kParentA; 2 on disk B =
+// kParentB). Handles 3, 4: whole-device FAT32 (no partition table). Handles
+// 5..24: dynamic hotplug slots enabled only during the >kMaxVolumes sweep test.
+constexpr duetos::u32 kBaseDisks = 5u;
+constexpr duetos::u32 kDisks = 25u;
+constexpr duetos::u32 kParentA = 40u;
+constexpr duetos::u32 kParentB = 41u;
 
 std::vector<duetos::u8> g_disk[kDisks];
+std::atomic<duetos::u32> g_active_disk_count{kBaseDisks};
+std::atomic<bool> g_alive[kDisks] = {};
 std::atomic<bool> g_read_only[kDisks] = {};
 std::atomic<duetos::u32> g_generation[kDisks] = {};
 std::atomic<bool> g_ram_backed[kDisks] = {};
+std::atomic<duetos::u64> g_read_calls[kDisks] = {};
+std::atomic<duetos::u64> g_write_calls[kDisks] = {};
 std::atomic<int> g_warns{0};
 // Storage-pass serialisation probe: GPT scans in flight at once (the real
 // GptProbe uses static scratch, so more than one is a bug).
@@ -97,19 +103,19 @@ namespace duetos::drivers::storage
 
 u32 BlockDeviceCount()
 {
-    return kDisks;
+    return g_active_disk_count.load();
 }
 u32 BlockDeviceSectorSize(u32 handle)
 {
-    return handle < kDisks ? kSectorBytes : 0u;
+    return (handle < kDisks && g_alive[handle].load()) ? kSectorBytes : 0u;
 }
 u64 BlockDeviceSectorCount(u32 handle)
 {
-    return handle < kDisks ? g_disk[handle].size() / kSectorBytes : 0u;
+    return (handle < kDisks && g_alive[handle].load()) ? g_disk[handle].size() / kSectorBytes : 0u;
 }
 bool BlockDeviceIsWritable(u32 handle)
 {
-    return handle < kDisks && !g_disk[handle].empty() && !g_read_only[handle].load();
+    return handle < kDisks && g_alive[handle].load() && !g_disk[handle].empty() && !g_read_only[handle].load();
 }
 u32 BlockDeviceGeneration(u32 handle)
 {
@@ -121,7 +127,7 @@ bool BlockDeviceIsRamBacked(u32 handle)
 }
 bool BlockDeviceIsAlive(u32 handle)
 {
-    return handle < kDisks;
+    return handle < kDisks && g_alive[handle].load();
 }
 bool BlockDeviceIsPartition(u32 handle)
 {
@@ -141,6 +147,7 @@ i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
     const u64 sectors = BlockDeviceSectorCount(handle);
     if (handle >= kDisks || buf == nullptr || lba > sectors || count > sectors - lba)
         return -1;
+    g_read_calls[handle].fetch_add(1u, std::memory_order_relaxed);
     std::memcpy(buf, &g_disk[handle][static_cast<std::size_t>(lba) * kSectorBytes], std::size_t(count) * kSectorBytes);
     return 0;
 }
@@ -149,6 +156,7 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
     const u64 sectors = BlockDeviceSectorCount(handle);
     if (handle >= kDisks || buf == nullptr || lba > sectors || count > sectors - lba)
         return -1;
+    g_write_calls[handle].fetch_add(1u, std::memory_order_relaxed);
     std::memcpy(&g_disk[handle][static_cast<std::size_t>(lba) * kSectorBytes], buf, std::size_t(count) * kSectorBytes);
     return 0;
 }
@@ -299,18 +307,24 @@ void SetupGpt()
 void Reset()
 {
     (void)Fat32Shutdown();
+    g_active_disk_count.store(kBaseDisks);
     for (u32 h = 0; h < kDisks; ++h)
     {
         g_disk[h].clear();
+        g_disk[h].shrink_to_fit();
+        g_alive[h].store(h < kBaseDisks);
         g_read_only[h].store(false);
         g_generation[h].store(1u);
         g_ram_backed[h].store(false);
+        g_read_calls[h].store(0u);
+        g_write_calls[h].store(0u);
     }
     SetupGpt();
 }
 
 void Format(u32 handle)
 {
+    g_alive[handle].store(true);
     g_disk[handle].assign(static_cast<std::size_t>(kFormatSectors) * kSectorBytes, 0u);
     EXPECT_TRUE(Fat32Format(handle, kFormatSectors));
 }
@@ -1148,10 +1162,676 @@ void TestTrailingDotSpaceReserved()
     EXPECT_TRUE(Fat32MkdirAtPath(esp, "/EFIX"));
 }
 
+// L15 (#33 BLOCKING #6): replacing a disk behind the same block handle bumps
+// its generation. Stale Volume* handles must fail closed with zero writes to
+// the replacement disk, and re-probing the handle must retire the stale slot
+// (without reaping/writing to the replacement disk) and mount the new disk
+// cleanly.
+void TestFat32SameHandleReplacementRetiresStaleVolume()
+{
+    Reset();
+    Format(0);
+    const Volume* v_old = Probe(0);
+    EXPECT_TRUE(v_old != nullptr);
+    EXPECT_EQ(v_old->block_generation, 1u);
+    const char kOldData[] = "old-disk-payload";
+    EXPECT_EQ(Fat32CreateInRoot(v_old, "OLD.TXT", kOldData, sizeof(kOldData) - 1u),
+              static_cast<i64>(sizeof(kOldData) - 1u));
+    DirEntry old_ent{};
+    EXPECT_TRUE(Fat32LookupPath(v_old, "/OLD.TXT", &old_ent));
+    EXPECT_TRUE(Fat32FindInRoot(v_old, "OLD.TXT") != nullptr);
+    const Volume stale_copy = *v_old;
+
+    // Build a distinct formatted FAT32 disk image on scratch handle 4 with NEW.TXT.
+    Format(4);
+    const Volume* v_tmp = Probe(4);
+    const char kNewData[] = "replacement-disk";
+    EXPECT_EQ(Fat32CreateInRoot(v_tmp, "NEW.TXT", kNewData, sizeof(kNewData) - 1u),
+              static_cast<i64>(sizeof(kNewData) - 1u));
+    EXPECT_TRUE(Fat32ForgetVolume(4u));
+
+    // Swap replacement disk onto handle 0 and bump generation without calling
+    // Fat32ForgetVolume(0).
+    g_disk[0] = g_disk[4];
+    g_generation[0].store(3u);
+    g_read_calls[0].store(0u);
+    g_write_calls[0].store(0u);
+
+    // Before re-probe, every read/lookup/write/sync through the stale slot must
+    // fail closed and perform ZERO writes on the replacement disk.
+    char buf[32] = {};
+    EXPECT_TRUE(Fat32FindInRoot(v_old, "OLD.TXT") == nullptr);
+    EXPECT_FALSE(Fat32LookupPath(v_old, "/OLD.TXT", &old_ent));
+    EXPECT_EQ(Fat32ReadFile(v_old, &old_ent, buf, sizeof(buf)), -1);
+    EXPECT_EQ(Fat32ReadAt(v_old, &old_ent, 0, buf, sizeof(buf)), -1);
+    EXPECT_EQ(Fat32CreateInRoot(v_old, "CLOBBER.TXT", kOldData, 4), -1);
+    EXPECT_FALSE(Fat32DeleteAtPath(v_old, "/OLD.TXT"));
+    EXPECT_TRUE(Fat32SyncStatus(v_old) == Fat32SyncResult::Failed);
+    EXPECT_EQ(g_write_calls[0].load(), 0u);
+
+    // Re-probing handle 0 retires the stale slot cleanly (no orphan reap writes
+    // to the replacement disk) and mounts the new disk at generation 3.
+    u32 idx = 99u;
+    EXPECT_TRUE(Fat32Probe(0u, &idx));
+    const Volume* v_new = Fat32Volume(idx);
+    EXPECT_TRUE(v_new != nullptr);
+    EXPECT_EQ(v_new->block_generation, 3u);
+    EXPECT_EQ(g_write_calls[0].load(), 0u);
+    DirEntry new_ent{};
+    EXPECT_FALSE(Fat32LookupPath(v_new, "/OLD.TXT", &new_ent));
+    EXPECT_TRUE(Fat32LookupPath(v_new, "/NEW.TXT", &new_ent));
+    std::memset(buf, 0, sizeof(buf));
+    EXPECT_EQ(Fat32ReadFile(v_new, &new_ent, buf, sizeof(buf)), static_cast<i64>(sizeof(kNewData) - 1u));
+    EXPECT_EQ(std::memcmp(buf, kNewData, sizeof(kNewData) - 1u), 0);
+
+    // The saved stale Volume snapshot (gen 1) still fails closed with 0 writes.
+    g_write_calls[0].store(0u);
+    EXPECT_EQ(Fat32CreateInRoot(&stale_copy, "STALE.TXT", kOldData, 4), -1);
+    EXPECT_EQ(Fat32ReadAt(&stale_copy, &old_ent, 0, buf, sizeof(buf)), -1);
+    EXPECT_EQ(g_write_calls[0].load(), 0u);
+
+    // Replacing handle 0 with a non-FAT blank disk at gen 5 and re-probing
+    // retires the old volume instead of falsely returning AlreadyMounted.
+    g_disk[0].assign(static_cast<std::size_t>(kFormatSectors) * kSectorBytes, 0u);
+    g_generation[0].store(5u);
+    EXPECT_FALSE(Fat32Probe(0u, &idx));
+    EXPECT_TRUE(VolumeOn(0u) == nullptr);
+}
+
+// L15 r3 (B7): Reusing the EXACT same FAT32 registry slot (`&g_volumes[idx]`)
+// for a replacement disk must reject any DirEntry resolved from the retired
+// mount incarnation with zero I/O reaching the replacement media, while a fresh
+// lookup on that same `Volume*` reads the replacement cleanly.
+void TestFat32SameSlotReuseRejectsStaleEntry()
+{
+    Reset();
+    Format(0);
+    u32 idx_old = 99u;
+    EXPECT_TRUE(Fat32Probe(0u, &idx_old));
+    const Volume* const v_slot = Fat32Volume(idx_old);
+    EXPECT_TRUE(v_slot != nullptr);
+    const u64 inc_old = v_slot->mount_incarnation;
+    EXPECT_NE(inc_old, 0u);
+
+    constexpr char kOldData[] = "OLD-MEDIA-PAYLOAD";
+    constexpr char kNewData[] = "NEW-SECRET-MEDIA!";
+    EXPECT_EQ(Fat32CreateInRoot(v_slot, "OLD.TXT", kOldData, sizeof(kOldData) - 1u),
+              static_cast<i64>(sizeof(kOldData) - 1u));
+    DirEntry old_ent{};
+    EXPECT_TRUE(Fat32LookupPath(v_slot, "/OLD.TXT", &old_ent));
+    EXPECT_EQ(old_ent.mount_incarnation, inc_old);
+
+    // Prepare a completely separate replacement FAT32 image on handle 4, then
+    // swap it onto handle 0 at generation 3 and re-probe so the EXACT same
+    // registry slot pointer (`v_slot`) is reused for the replacement media.
+    Format(4);
+    const Volume* v_prep = Probe(4);
+    EXPECT_TRUE(v_prep != nullptr);
+    EXPECT_EQ(Fat32CreateInRoot(v_prep, "NEW.TXT", kNewData, sizeof(kNewData) - 1u),
+              static_cast<i64>(sizeof(kNewData) - 1u));
+    EXPECT_TRUE(Fat32ForgetVolume(4u));
+
+    g_disk[0] = g_disk[4];
+    g_generation[0].store(3u);
+    u32 idx_new = 99u;
+    EXPECT_TRUE(Fat32Probe(0u, &idx_new));
+    EXPECT_EQ(idx_new, idx_old);
+    EXPECT_EQ(Fat32Volume(idx_new), v_slot);
+    EXPECT_NE(v_slot->mount_incarnation, 0u);
+    EXPECT_NE(v_slot->mount_incarnation, inc_old);
+
+    // Every read/write entry point using the stale `old_ent` against the reused
+    // `v_slot` pointer must fail closed with ZERO I/O on the replacement disk.
+    g_read_calls[0].store(0u);
+    g_write_calls[0].store(0u);
+    char buf[64] = {};
+    EXPECT_EQ(Fat32ReadAt(v_slot, &old_ent, 0, buf, sizeof(buf)), -1);
+    EXPECT_EQ(Fat32ReadFile(v_slot, &old_ent, buf, sizeof(buf)), -1);
+    u32 stream_chunks = 0u;
+    auto count_cb = [](const u8*, u64, void* ctx) -> bool
+    {
+        ++(*static_cast<u32*>(ctx));
+        return true;
+    };
+    EXPECT_FALSE(Fat32ReadFileStream(v_slot, &old_ent, count_cb, &stream_chunks));
+    EXPECT_EQ(stream_chunks, 0u);
+    EXPECT_EQ(Fat32WriteInPlace(v_slot, &old_ent, 0, "XXXX", 4u), -1);
+    EXPECT_EQ(g_read_calls[0].load(), 0u);
+    EXPECT_EQ(g_write_calls[0].load(), 0u);
+
+    // Fresh lookup against the reused slot carries the new mount incarnation
+    // and reads the replacement file cleanly.
+    DirEntry new_ent{};
+    EXPECT_TRUE(Fat32LookupPath(v_slot, "/NEW.TXT", &new_ent));
+    EXPECT_EQ(new_ent.mount_incarnation, v_slot->mount_incarnation);
+    std::memset(buf, 0, sizeof(buf));
+    EXPECT_EQ(Fat32ReadAt(v_slot, &new_ent, 0, buf, sizeof(buf)), static_cast<i64>(sizeof(kNewData) - 1u));
+    EXPECT_EQ(std::memcmp(buf, kNewData, sizeof(kNewData) - 1u), 0);
+}
+
+// L15 r3 (I3): Plugging and removing > kMaxVolumes (16) distinct block handles
+// must sweep removed mounts on every changed-registry pass without hitting
+// RegistryFull and without writing orphan cleanup to removed media.
+void TestFat32DeadSlotSweepExceedsMaxVolumesWithoutRegistryFull()
+{
+    Reset();
+    g_active_disk_count.store(kDisks);
+
+    // Format one template FAT32 image on handle 0, then copy it into 20 fresh
+    // handles (5..24) one cycle at a time, unplugging the previous handle each
+    // cycle. That exceeds kMaxVolumes (16) without ever reusing a handle.
+    Format(0);
+    const std::vector<u8> template_img = g_disk[0];
+    g_disk[0].clear();
+    g_disk[0].shrink_to_fit();
+    g_alive[0].store(false);
+
+    for (u32 h = kBaseDisks; h < kDisks; ++h)
+    {
+        if (h > kBaseDisks)
+        {
+            const u32 prev = h - 1u;
+            g_write_calls[prev].store(0u);
+            g_alive[prev].store(false);
+        }
+        g_disk[h] = template_img;
+        g_generation[h].store(1u);
+        g_alive[h].store(true);
+        Fat32ProbeNewBlockDevices();
+        const Volume* v = VolumeOn(h);
+        EXPECT_TRUE(v != nullptr);
+        if (h > kBaseDisks)
+        {
+            const u32 prev = h - 1u;
+            EXPECT_TRUE(VolumeOn(prev) == nullptr);
+            EXPECT_EQ(g_write_calls[prev].load(), 0u);
+            g_disk[prev].clear();
+            g_disk[prev].shrink_to_fit();
+        }
+    }
+
+    // Final unplug-only pass with zero new handles must also sweep the last
+    // removed volume.
+    const u32 last_h = kDisks - 1u;
+    g_write_calls[last_h].store(0u);
+    g_alive[last_h].store(false);
+    Fat32ProbeNewBlockDevices();
+    EXPECT_TRUE(VolumeOn(last_h) == nullptr);
+    EXPECT_EQ(g_write_calls[last_h].load(), 0u);
+    EXPECT_EQ(Fat32VolumeCount(), 0u);
+    Reset();
+}
+
+// L15 r3 (I3): PackSelection must use `v->block_generation` (never the live
+// replacement generation), Candidate must reject stale mounted volumes, and
+// Fat32ForgetVolumeForGeneration must refuse mismatched generations.
+void TestPackSelectionAndCandidateRejectStaleMountedGeneration()
+{
+    Reset();
+    Format(0);
+    const Volume* v0 = Probe(0);
+    EXPECT_TRUE(v0 != nullptr);
+    EXPECT_EQ(v0->block_generation, 1u);
+    EXPECT_TRUE(duetos::fs::SystemVolumeRecordInstall(v0, nullptr));
+
+    // Generation-checked forget rejects 0 and mismatched generations.
+    EXPECT_FALSE(Fat32ForgetVolumeForGeneration(0u, 0u));
+    EXPECT_FALSE(Fat32ForgetVolumeForGeneration(0u, 99u));
+    EXPECT_TRUE(VolumeOn(0u) == v0);
+
+    // Simulate a replacement disk appearing on handle 0 (gen moved to 7)
+    // BEFORE reprobe/sweep: `v0` still has mounted `block_generation == 1`.
+    g_generation[0].store(7u);
+
+    // Publishing `v0` directly must fail closed (never pack live gen 7 under
+    // stale mounted geometry).
+    duetos::fs::fat32::internal::Fat32SetSelectedVolumes(v0, nullptr,
+                                                         duetos::fs::fat32::internal::Fat32SelectionState::Selected);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    EXPECT_TRUE(duetos::fs::fat32::internal::Fat32SelectionStateNow() ==
+                duetos::fs::fat32::internal::Fat32SelectionState::Unresolved);
+
+    // Selection pass must also ignore stale `v0` via Candidate().
+    EXPECT_TRUE(duetos::fs::SystemVolumeSelect(true) == SystemVolumeSelectResult::NoOwnedVolumes);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+
+    // Exact generation forget retires the stale volume cleanly.
+    EXPECT_TRUE(Fat32ForgetVolumeForGeneration(0u, 1u));
+    EXPECT_TRUE(VolumeOn(0u) == nullptr);
+}
+
+// L15 r4 (#134 B3 + I3): SystemVolumeLookupRootFile must check volume liveness
+// under guard and stamp `mount_incarnation` on the returned DirEntry so
+// subsequent Fat32ReadAt succeeds on a healthy mounted registry volume; also
+// verifies Fat32FindInRootCopy, Fat32EntryMatchesLiveVolume, and fail-closed
+// Fat32VolumeIsReadOnly on a forgotten volume.
+void TestSystemVolumeLookupRootFileAndGuardedReaders()
+{
+    Reset();
+    Format(0);
+    const Volume* v = Probe(0);
+    EXPECT_TRUE(v != nullptr);
+    const u64 inc = Fat32VolumeMountIncarnation(v);
+    EXPECT_NE(inc, 0u);
+    EXPECT_FALSE(Fat32VolumeIsReadOnly(v));
+
+    const u8 payload[16] = {'S', 'E', 'A', 'L', '-', 'O', 'K', '-', '1', '2', '3', '4', '5', '6', '7', '8'};
+    EXPECT_EQ(Fat32CreateInRoot(v, "ROOTREAD.BIN", payload, sizeof(payload)), static_cast<i64>(sizeof(payload)));
+
+    DirEntry ent{};
+    EXPECT_TRUE(duetos::fs::SystemVolumeLookupRootFile(v, "ROOTREAD.BIN", &ent) == duetos::fs::SystemFileLookup::Found);
+    EXPECT_EQ(ent.mount_incarnation, inc);
+    EXPECT_NE(ent.slot_pos, 0u);
+    u8 out[16] = {};
+    EXPECT_EQ(Fat32ReadAt(v, &ent, 0, out, sizeof(out)), static_cast<i64>(sizeof(payload)));
+    EXPECT_EQ(std::memcmp(out, payload, sizeof(payload)), 0);
+
+    // Fat32FindInRootCopy stamps mount_incarnation and returns caller-owned copy.
+    DirEntry copy{};
+    EXPECT_TRUE(Fat32FindInRootCopy(v, "ROOTREAD.BIN", &copy));
+    EXPECT_EQ(copy.mount_incarnation, inc);
+    EXPECT_TRUE(Fat32EntryMatchesLiveVolume(v, copy));
+
+    // Slotless entry with mount_incarnation == 0 must be rejected on a mounted
+    // registry volume (I3: RefreshFat32HandleEntry fails closed).
+    DirEntry zero_root{};
+    EXPECT_FALSE(Fat32EntryMatchesLiveVolume(v, zero_root));
+
+    // Forgotten volume: Fat32VolumeIsReadOnly fails closed (true) and
+    // SystemVolumeLookupRootFile returns Error.
+    EXPECT_TRUE(Fat32ForgetVolume(0u));
+    EXPECT_TRUE(Fat32VolumeIsReadOnly(v));
+    EXPECT_TRUE(duetos::fs::SystemVolumeLookupRootFile(v, "ROOTREAD.BIN", &ent) == duetos::fs::SystemFileLookup::Error);
+}
+
+// L15 r4 (#134 B4): a stale or zero Fat32ProbeForGeneration call must return
+// false WITHOUT evicting or mutating a healthy replacement mount on the same
+// block handle.
+void TestStaleFat32ProbeForGenerationDoesNotEvictReplacement()
+{
+    Reset();
+    Format(0);
+    g_generation[0].store(3u);
+    u32 idx = 99u;
+    u64 inc = 0u;
+    EXPECT_TRUE(Fat32ProbeForGeneration(0u, 3u, &idx, &inc));
+    EXPECT_NE(inc, 0u);
+    const Volume* v = Fat32Volume(idx);
+    EXPECT_TRUE(v != nullptr);
+    const u8 msg[4] = {'G', 'E', 'N', '3'};
+    EXPECT_EQ(Fat32CreateInRoot(v, "LIVE.TXT", msg, sizeof(msg)), 4);
+
+    // Stale old generation (1) and invalid generation (0) must both fail
+    // WITHOUT disturbing the healthy gen-3 mount.
+    u32 dummy_idx = 99u;
+    u64 dummy_inc = 0u;
+    EXPECT_FALSE(Fat32ProbeForGeneration(0u, 1u, &dummy_idx, &dummy_inc));
+    EXPECT_FALSE(Fat32ProbeForGeneration(0u, 0u, &dummy_idx, &dummy_inc));
+    EXPECT_TRUE(Fat32Volume(idx) == v);
+    EXPECT_EQ(Fat32VolumeMountIncarnation(v), inc);
+
+    DirEntry live{};
+    EXPECT_TRUE(Fat32LookupPath(v, "/LIVE.TXT", &live));
+    u8 rd[4] = {};
+    EXPECT_EQ(Fat32ReadAt(v, &live, 0, rd, sizeof(rd)), 4);
+    EXPECT_EQ(std::memcmp(rd, msg, sizeof(msg)), 0);
+}
+
+// L15 r4 (#134 B7 + I1 + I2):
+//   - Fat32ListDirWindowAtSlot root cursor uses mount_incarnation and rejects
+//     same-slot + same-handle remounts;
+//   - Fat32PinnedVolumeGuard & SystemVolumeRecordInstallPinned reject a volume
+//     whose slot was recycled to a newer mount_incarnation with 0 disk writes;
+//   - Fat32SetSelectedVolumesPinned rejects an outdated mount_incarnation even
+//     when the recycled slot now holds another live volume (selection ABA).
+void TestIncarnationPinningAcrossRootCursorInstallAndSelection()
+{
+    Reset();
+    Format(0);
+    u32 idx1 = 99u;
+    u64 inc1 = 0u;
+    EXPECT_TRUE(Fat32ProbeForGeneration(0u, 1u, &idx1, &inc1));
+    EXPECT_NE(inc1, 0u);
+    const Volume* v1 = Fat32Volume(idx1);
+    EXPECT_TRUE(v1 != nullptr);
+
+    DirEntry root1{};
+    EXPECT_TRUE(Fat32LookupPath(v1, "/", &root1));
+    EXPECT_EQ(root1.mount_incarnation, inc1);
+    DirEntry wbuf[4]{};
+    u64 wnext = 0;
+    bool wend = false;
+    EXPECT_TRUE(
+        Fat32ListDirWindowAtSlot(v1, v1->root_cluster, 0u, root1.mount_incarnation, 0u, wbuf, 4u, &wnext, &wend) >= 0);
+
+    // Verify pinned install record succeeds on matching (handle, gen, inc1).
+    EXPECT_TRUE(duetos::fs::SystemVolumeRecordInstallPinned(v1, 0u, 1u, inc1, nullptr, 0u, 0u, 0u));
+
+    // Replace media behind the EXACT SAME handle (0) and registry slot (idx1).
+    EXPECT_TRUE(Fat32ForgetVolumeForGeneration(0u, 1u));
+    Format(0);
+    g_generation[0].store(2u);
+    u32 idx2 = 99u;
+    u64 inc2 = 0u;
+    EXPECT_TRUE(Fat32ProbeForGeneration(0u, 2u, &idx2, &inc2));
+    EXPECT_EQ(idx2, idx1);
+    EXPECT_NE(inc2, inc1);
+    const Volume* v2 = Fat32Volume(idx2);
+    EXPECT_TRUE(v2 == v1);
+
+    // I2: stale root cursor from inc1 is rejected on same-slot/same-handle v2.
+    EXPECT_EQ(Fat32ListDirWindowAtSlot(v2, v2->root_cluster, 0u, root1.mount_incarnation, 0u, wbuf, 4u, &wnext, &wend),
+              -1);
+    EXPECT_TRUE(Fat32ListDirWindowAtSlot(v2, v2->root_cluster, 0u, inc2, 0u, wbuf, 4u, &wnext, &wend) >= 0);
+
+    // B7: Fat32PinnedVolumeGuard and SystemVolumeRecordInstallPinned fail
+    // closed against stale inc1 (0 writes to replacement media).
+    g_write_calls[0].store(0u);
+    {
+        Fat32PinnedVolumeGuard stale_pin(v2, 0u, 1u, inc1);
+        EXPECT_FALSE(stale_pin.Valid());
+    }
+    {
+        Fat32PinnedVolumeGuard stale_inc_only(v2, 0u, 2u, inc1);
+        EXPECT_FALSE(stale_inc_only.Valid());
+    }
+    EXPECT_FALSE(duetos::fs::SystemVolumeRecordInstallPinned(v2, 0u, 1u, inc1, nullptr, 0u, 0u, 0u));
+    EXPECT_EQ(g_write_calls[0].load(), 0u);
+
+    // I1: selection ABA — publishing v2 with stale inc1 from an earlier
+    // Decide() must fail closed (Unresolved) instead of publishing v2.
+    duetos::fs::fat32::internal::Fat32SetSelectedVolumesPinned(
+        v2, inc1, 1u, nullptr, 0u, 0u, duetos::fs::fat32::internal::Fat32SelectionState::Selected);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    EXPECT_TRUE(duetos::fs::fat32::internal::Fat32SelectionStateNow() ==
+                duetos::fs::fat32::internal::Fat32SelectionState::Unresolved);
+
+    // Matching (v2, inc2, 2u) publishes cleanly and resolves via locked ResolveSelection.
+    duetos::fs::fat32::internal::Fat32SetSelectedVolumesPinned(
+        v2, inc2, 2u, nullptr, 0u, 0u, duetos::fs::fat32::internal::Fat32SelectionState::Selected);
+    EXPECT_TRUE(Fat32SystemVolume() == v2);
+}
+
+// L15 (gpt-no-reprobe-after-settle): after the settle window the selection
+// is frozen. A hot-plugged volume carrying a second matching System record
+// must not contradict (revoke) the selection; a selected volume that
+// vanishes still revokes. Runs last: the freeze is one-way and process-wide.
+void TestFrozenSelectionAfterSettle()
+{
+    duetos::fs::fat32::internal::Fat32SetSelectionHook(&CountingHook);
+    Reset();
+    Format(0);
+    EXPECT_TRUE(duetos::fs::SystemVolumeRecordInstall(Probe(0), nullptr));
+    (void)Fat32Shutdown();
+    Fat32ProbeAllBlockDevices();
+    EXPECT_EQ(HandleOf(Fat32SystemVolume()), 0u);
+
+    duetos::fs::SystemVolumeFreezeSelection();
+    EXPECT_TRUE(duetos::fs::SystemVolumeSelectionFrozen());
+
+    // A self-consistent stick plugged in after the window: before the
+    // freeze this revoked the selection (denial of persistence by stick).
+    Format(2);
+    ForgeOwnRecord(Probe(2));
+    EXPECT_TRUE(duetos::fs::SystemVolumeSelect(true) == SystemVolumeSelectResult::Selected);
+    EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Selected);
+    EXPECT_EQ(HandleOf(Fat32SystemVolume()), 0u);
+    EXPECT_FALSE(duetos::fs::SystemVolumeUnavailable());
+
+    // The selected device is replaced behind its handle: still revokes.
+    g_generation[0].store(5u);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    EXPECT_TRUE(duetos::fs::SystemVolumeSelect(false) == SystemVolumeSelectResult::Revoked);
+    EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Revoked);
+    EXPECT_TRUE(duetos::fs::SystemVolumeUnavailable());
+    g_generation[0].store(1u);
+    duetos::fs::fat32::internal::Fat32SetSelectionHook(nullptr);
+}
+
+#if defined(DUETOS_L15_FROZEN_TAMPER)
+// L15: an ambiguous (tamper) decision latched before the freeze survives
+// it; a post-window volume can neither select nor clear the latch.
+void TestFrozenTamperLatchSurvives()
+{
+    duetos::fs::fat32::internal::Fat32SetSelectionHook(&CountingHook);
+    Reset();
+    Format(0);
+    EXPECT_TRUE(duetos::fs::SystemVolumeRecordInstall(Probe(0), nullptr));
+    Format(2);
+    ForgeOwnRecord(Probe(2));
+    (void)Fat32Shutdown();
+    Fat32ProbeAllBlockDevices();
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    EXPECT_TRUE(duetos::fs::SystemVolumeUnavailable());
+
+    duetos::fs::SystemVolumeFreezeSelection();
+    // The forged stick is forgotten after the window and a new volume
+    // probes: without the freeze the next full pass would select disk 0
+    // from its record and clear the tamper state.
+    EXPECT_TRUE(Fat32ForgetVolume(2u));
+    Format(3);
+    (void)Probe(3);
+    EXPECT_TRUE(duetos::fs::SystemVolumeSelect(true) == SystemVolumeSelectResult::Ambiguous);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    EXPECT_TRUE(duetos::fs::SystemVolumeUnavailable());
+
+    // Emptying the FAT32 registry completely (Fat32ForgetVolume on every
+    // remaining volume) AND calling Fat32Shutdown() must NEVER clear the
+    // permanently latched post-freeze tamper verdict.
+    EXPECT_TRUE(Fat32ForgetVolume(0u));
+    EXPECT_TRUE(Fat32ForgetVolume(3u));
+    EXPECT_EQ(Fat32VolumeCount(), 0u);
+    EXPECT_TRUE(duetos::fs::SystemVolumeUnavailable());
+    EXPECT_TRUE(duetos::fs::SystemVolumeSelect(true) == SystemVolumeSelectResult::Ambiguous);
+
+    (void)Fat32Shutdown();
+    EXPECT_TRUE(duetos::fs::SystemVolumeUnavailable());
+    EXPECT_TRUE(duetos::fs::SystemVolumeSelect(true) == SystemVolumeSelectResult::Ambiguous);
+    duetos::fs::fat32::internal::Fat32SetSelectionHook(nullptr);
+}
+#endif // DUETOS_L15_FROZEN_TAMPER
+
+// L15 r5 (#141 B1): Fat32TryAcquireEspVolume must acquire ONLY the actual
+// selected ESP's per-volume slot with a bound so kheartbeat never deadlocks
+// when a task wedges holding the ESP mutex (even on a non-zero slot where
+// slot 0 is uncontended).
+void TestTryAcquireEspVolumeBoundedOnNonZeroSlot()
+{
+    Reset();
+    Format(0); // slot 0: system
+    Format(1); // slot 1: ESP (non-zero slot!)
+    const Volume* sys = Probe(0);
+    const Volume* esp = Probe(1);
+    EXPECT_TRUE(sys != nullptr && esp != nullptr);
+    EXPECT_TRUE(esp != Fat32Volume(0));
+    EXPECT_TRUE(duetos::fs::SystemVolumeRecordInstall(esp, sys));
+    EXPECT_TRUE(duetos::fs::SystemVolumeSelect(true) == SystemVolumeSelectResult::Selected);
+    EXPECT_TRUE(Fat32EspVolume() == esp);
+
+    // Hold ONLY the selected ESP's slot mutex (slot 1) on another thread;
+    // slot 0 stays completely free.
+    std::atomic<bool> holding{false};
+    std::atomic<bool> release{false};
+    std::thread holder(
+        [&]()
+        {
+            EXPECT_TRUE(Fat32BeginBestEffortForVolume(esp, 50));
+            holding.store(true, std::memory_order_release);
+            while (!release.load(std::memory_order_acquire))
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            Fat32EndBestEffortForVolume(esp);
+        });
+    const auto wait_start = std::chrono::steady_clock::now();
+    while (!holding.load(std::memory_order_acquire))
+    {
+        if (std::chrono::steady_clock::now() - wait_start > std::chrono::seconds(5))
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(holding.load(std::memory_order_acquire));
+
+    const Volume* acquired = nullptr;
+    EXPECT_TRUE(Fat32TryAcquireEspVolume(/*timeout_ticks=*/5u, &acquired) == Fat32TryStatus::Busy);
+    EXPECT_TRUE(acquired == nullptr);
+
+    release.store(true, std::memory_order_release);
+    holder.join();
+
+    // Once the holder drops slot 1, Fat32TryAcquireEspVolume acquires it cleanly.
+    EXPECT_TRUE(Fat32TryAcquireEspVolume(/*timeout_ticks=*/5u, &acquired) == Fat32TryStatus::Ok);
+    EXPECT_TRUE(acquired == esp);
+    if (acquired != nullptr)
+        Fat32EndBestEffortForVolume(acquired);
+}
+
+// L15 r5 (#141 I5): SystemVolumeRecordInstallPinned must reject a split
+// install whose FAT32 system volume pointer vanished (system_fat32 == nullptr
+// with non-zero sys_incarnation) instead of silently writing a combined ESP.
+void TestRecordInstallPinnedRejectsMissingSplitSystemVolume()
+{
+    Reset();
+    Format(0);
+    Format(1);
+    u32 esp_idx = 99u;
+    u64 esp_inc = 0u;
+    EXPECT_TRUE(Fat32ProbeForGeneration(0u, 1u, &esp_idx, &esp_inc));
+    const Volume* esp = Fat32Volume(esp_idx);
+    EXPECT_TRUE(esp != nullptr && esp_inc != 0u);
+
+    EXPECT_FALSE(duetos::fs::SystemVolumeRecordInstallPinned(esp, 0u, 1u, esp_inc, /*system_fat32=*/nullptr, 1u, 1u,
+                                                             /*sys_incarnation=*/42u));
+    // Combined install (DuetFS system: system_fat32 == nullptr && sys_incarnation == 0) still succeeds.
+    EXPECT_TRUE(duetos::fs::SystemVolumeRecordInstallPinned(esp, 0u, 1u, esp_inc, /*system_fat32=*/nullptr, 1u, 1u,
+                                                            /*sys_incarnation=*/0u));
+}
+
+// L15 r5 (#141 I6): late ESP attachment when the optional ESP vanishes or
+// changes incarnation before publication must preserve the valid system
+// selection instead of clearing it to Unresolved while reporting Selected.
+void TestLateEspAttachPreservesValidSystemOnEspRace()
+{
+    Reset();
+    Format(0);
+    Format(1);
+    const Volume* sys = Probe(0);
+    const Volume* esp = Probe(1);
+    EXPECT_TRUE(sys != nullptr && esp != nullptr);
+    const u64 sys_inc = Fat32VolumeMountIncarnation(sys);
+    const u64 esp_inc = Fat32VolumeMountIncarnation(esp);
+    EXPECT_NE(sys_inc, 0u);
+    EXPECT_NE(esp_inc, 0u);
+    EXPECT_TRUE(duetos::fs::SystemVolumeRecordInstall(esp, sys));
+    // Forget ESP so initial selection picks system-only (no ESP yet).
+    EXPECT_TRUE(Fat32ForgetVolume(1u));
+    EXPECT_TRUE(duetos::fs::SystemVolumeSelect(true) == SystemVolumeSelectResult::Selected);
+    EXPECT_TRUE(Fat32SystemVolume() == sys);
+    EXPECT_TRUE(Fat32EspVolume() == nullptr);
+
+    // Re-probe ESP (new incarnation), then simulate stale ESP incarnation race:
+    // Fat32TryAttachSelectedEspPinned must return EspUnavailable AND leave the
+    // existing valid system selection intact (NEVER Unresolved!).
+    const Volume* esp2 = Probe(1);
+    EXPECT_TRUE(esp2 != nullptr);
+    const u64 esp2_inc = Fat32VolumeMountIncarnation(esp2);
+    EXPECT_NE(esp2_inc, esp_inc);
+    EXPECT_TRUE(duetos::fs::fat32::internal::Fat32TryAttachSelectedEspPinned(
+                    sys, sys_inc, 1u, esp2, /*stale esp_inc=*/esp_inc, 1u,
+                    duetos::fs::fat32::internal::Fat32SelectionState::Selected) ==
+                duetos::fs::fat32::internal::Fat32EspAttachStatus::EspUnavailable);
+    EXPECT_TRUE(Fat32SystemVolume() == sys);
+    EXPECT_TRUE(Fat32EspVolume() == nullptr);
+    EXPECT_TRUE(duetos::fs::fat32::internal::Fat32SelectionStateNow() ==
+                duetos::fs::fat32::internal::Fat32SelectionState::Selected);
+
+    // With the current incarnation, late ESP attaches cleanly.
+    EXPECT_TRUE(duetos::fs::fat32::internal::Fat32TryAttachSelectedEspPinned(
+                    sys, sys_inc, 1u, esp2, esp2_inc, 1u, duetos::fs::fat32::internal::Fat32SelectionState::Selected) ==
+                duetos::fs::fat32::internal::Fat32EspAttachStatus::Attached);
+    EXPECT_TRUE(Fat32SystemVolume() == sys);
+    EXPECT_TRUE(Fat32EspVolume() == esp2);
+
+    // Stale system incarnation returns SystemUnavailable.
+    EXPECT_TRUE(
+        duetos::fs::fat32::internal::Fat32TryAttachSelectedEspPinned(
+            sys, sys_inc + 99u, 1u, esp2, esp2_inc, 1u, duetos::fs::fat32::internal::Fat32SelectionState::Selected) ==
+        duetos::fs::fat32::internal::Fat32EspAttachStatus::SystemUnavailable);
+
+    // L15 r6 N1: Fat32TryAcquireEspVolume with null out_vol must fail closed
+    // BEFORE acquiring the volume lock (so a subsequent valid acquire succeeds
+    // and is never stranded or falsely Busy).
+    EXPECT_TRUE(duetos::fs::fat32::Fat32TryAcquireEspVolume(duetos::fs::fat32::kFat32BestEffortTicks, nullptr) ==
+                duetos::fs::fat32::Fat32TryStatus::None);
+    const Volume* acquired_esp = nullptr;
+    EXPECT_TRUE(duetos::fs::fat32::Fat32TryAcquireEspVolume(duetos::fs::fat32::kFat32BestEffortTicks, &acquired_esp) ==
+                duetos::fs::fat32::Fat32TryStatus::Ok);
+    EXPECT_TRUE(acquired_esp == esp2);
+    duetos::fs::fat32::Fat32EndBestEffortForVolume(acquired_esp);
+
+    // L15 r6/r7 I3: exercise BOTH post-ESP-validation revalidation branches
+    // (fat32.cpp:1770-1774 ESP-failure branch AND 1780-1785 pre-publish branch)
+    // by holding esp2's slot lock while the worker passes PackSelection(sys)
+    // and blocks on PackSelection(esp2), then forgetting sys before releasing
+    // esp2's lock.
+    // (a) Stale ESP + concurrent system disappearance -> SystemUnavailable (NOT EspUnavailable).
+    EXPECT_TRUE(duetos::fs::fat32::Fat32BeginBestEffortForVolume(esp2, duetos::fs::fat32::kFat32BestEffortTicks));
+    auto attach_st_a = duetos::fs::fat32::internal::Fat32EspAttachStatus::Attached;
+    std::thread worker_a(
+        [&]()
+        {
+            attach_st_a = duetos::fs::fat32::internal::Fat32TryAttachSelectedEspPinned(
+                sys, sys_inc, 1u, esp2, /*stale esp_inc=*/esp_inc, 1u,
+                duetos::fs::fat32::internal::Fat32SelectionState::Selected);
+        });
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    EXPECT_TRUE(Fat32ForgetVolume(0u));
+    duetos::fs::fat32::Fat32EndBestEffortForVolume(esp2);
+    worker_a.join();
+    EXPECT_TRUE(attach_st_a == duetos::fs::fat32::internal::Fat32EspAttachStatus::SystemUnavailable);
+    EXPECT_TRUE(duetos::fs::SystemVolumeSelect(false) == duetos::fs::SystemVolumeSelectResult::Revoked);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+
+    // (b) Valid ESP + concurrent system disappearance -> SystemUnavailable
+    // (pre-publish recheck prevents publishing an already-gone system).
+    Reset();
+    Format(0);
+    Format(1);
+    const Volume* sys2 = Probe(0);
+    const Volume* esp_init = Probe(1);
+    EXPECT_TRUE(sys2 != nullptr && esp_init != nullptr);
+    const u64 sys2_inc = Fat32VolumeMountIncarnation(sys2);
+    EXPECT_TRUE(duetos::fs::SystemVolumeRecordInstall(esp_init, sys2));
+    EXPECT_TRUE(Fat32ForgetVolume(1u));
+    EXPECT_TRUE(duetos::fs::SystemVolumeSelect(true) == SystemVolumeSelectResult::Selected);
+    const Volume* esp3 = Probe(1);
+    EXPECT_TRUE(esp3 != nullptr);
+    const u64 esp3_inc = Fat32VolumeMountIncarnation(esp3);
+    EXPECT_TRUE(duetos::fs::fat32::Fat32BeginBestEffortForVolume(esp3, duetos::fs::fat32::kFat32BestEffortTicks));
+    auto attach_st_b = duetos::fs::fat32::internal::Fat32EspAttachStatus::Attached;
+    std::thread worker_b(
+        [&]()
+        {
+            attach_st_b = duetos::fs::fat32::internal::Fat32TryAttachSelectedEspPinned(
+                sys2, sys2_inc, 1u, esp3, /*valid esp3_inc=*/esp3_inc, 1u,
+                duetos::fs::fat32::internal::Fat32SelectionState::Selected);
+        });
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    EXPECT_TRUE(Fat32ForgetVolume(0u));
+    duetos::fs::fat32::Fat32EndBestEffortForVolume(esp3);
+    worker_b.join();
+    EXPECT_TRUE(attach_st_b == duetos::fs::fat32::internal::Fat32EspAttachStatus::SystemUnavailable);
+    EXPECT_TRUE(Fat32EspVolume() == nullptr);
+}
+
 } // namespace
 
 int main()
 {
+    Reset();
+#if defined(DUETOS_L15_FROZEN_TAMPER)
+    TestFrozenTamperLatchSurvives();
+    (void)Fat32Shutdown();
+    return duetos_host_test::finish_main("system_volume_frozen_tamper_l15");
+#endif
     TestRecordCodec();
     TestIdentity();
     TestInstallSelectedAnyOrder();
@@ -1168,6 +1848,17 @@ int main()
     TestGenerationAndRamDisk();
     TestTrailingDotSpaceReserved();
     TestForeignForgetLeavesSystemSlot();
+    TestFat32SameHandleReplacementRetiresStaleVolume();
+    TestFat32SameSlotReuseRejectsStaleEntry();
+    TestFat32DeadSlotSweepExceedsMaxVolumesWithoutRegistryFull();
+    TestPackSelectionAndCandidateRejectStaleMountedGeneration();
+    TestSystemVolumeLookupRootFileAndGuardedReaders();
+    TestStaleFat32ProbeForGenerationDoesNotEvictReplacement();
+    TestIncarnationPinningAcrossRootCursorInstallAndSelection();
+    TestTryAcquireEspVolumeBoundedOnNonZeroSlot();
+    TestRecordInstallPinnedRejectsMissingSplitSystemVolume();
+    TestLateEspAttachPreservesValidSystemOnEspRace();
+    TestFrozenSelectionAfterSettle();
     (void)Fat32Shutdown();
     return duetos_host_test::finish_main("system_volume_w2r");
 }

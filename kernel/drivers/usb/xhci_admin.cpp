@@ -34,14 +34,35 @@ u8 XhciFindDeviceByClass(u8 class_code, u8 subclass)
 {
     for (u32 i = 0; i < kMaxDevicesTotal; ++i)
     {
-        const DeviceState& d = g_devices[i];
-        if (!d.in_use || XhciIsDeviceGone(d) || d.slot_id == 0)
+        const u32 gen = __atomic_load_n(&g_devices[i].device_gen, __ATOMIC_ACQUIRE);
+        DeviceOpScope pin(DeviceOpAcquireByToken(XhciMakeDeviceToken(i, gen)));
+        const DeviceState* d = pin.Get();
+        if (d == nullptr || d->slot_id == 0)
             continue;
-        if (class_code != 0xFF && d.dev_class != class_code)
+        if (class_code != 0xFF && __atomic_load_n(&d->dev_class, __ATOMIC_ACQUIRE) != class_code)
             continue;
-        if (subclass != 0xFF && d.dev_subclass != subclass)
+        if (subclass != 0xFF && __atomic_load_n(&d->dev_subclass, __ATOMIC_ACQUIRE) != subclass)
             continue;
-        return d.slot_id;
+        return d->slot_id;
+    }
+    return 0;
+}
+
+u64 XhciFindDeviceTokenByClass(u8 class_code, u8 subclass)
+{
+    for (u32 i = 0; i < kMaxDevicesTotal; ++i)
+    {
+        const u32 gen = __atomic_load_n(&g_devices[i].device_gen, __ATOMIC_ACQUIRE);
+        const u64 tok = XhciMakeDeviceToken(i, gen);
+        DeviceOpScope pin(DeviceOpAcquireByToken(tok));
+        const DeviceState* d = pin.Get();
+        if (d == nullptr || d->slot_id == 0)
+            continue;
+        if (class_code != 0xFF && __atomic_load_n(&d->dev_class, __ATOMIC_ACQUIRE) != class_code)
+            continue;
+        if (subclass != 0xFF && __atomic_load_n(&d->dev_subclass, __ATOMIC_ACQUIRE) != subclass)
+            continue;
+        return tok;
     }
     return 0;
 }
@@ -60,11 +81,31 @@ u32 XhciEnumerateDevices(u8* out, u32 max)
     u32 n = 0;
     for (u32 i = 0; i < kMaxDevicesTotal && n < max; ++i)
     {
-        const DeviceState& d = g_devices[i];
-        if (!d.in_use || XhciIsDeviceGone(d) || d.slot_id == 0)
+        const u32 gen = __atomic_load_n(&g_devices[i].device_gen, __ATOMIC_ACQUIRE);
+        DeviceOpScope pin(DeviceOpAcquireByToken(XhciMakeDeviceToken(i, gen)));
+        const DeviceState* d = pin.Get();
+        if (d == nullptr || d->slot_id == 0)
             continue;
         if (out != nullptr)
-            out[n] = d.slot_id;
+            out[n] = d->slot_id;
+        ++n;
+    }
+    return n;
+}
+
+u32 XhciEnumerateDeviceTokens(u64* out, u32 max)
+{
+    u32 n = 0;
+    for (u32 i = 0; i < kMaxDevicesTotal && n < max; ++i)
+    {
+        const u32 gen = __atomic_load_n(&g_devices[i].device_gen, __ATOMIC_ACQUIRE);
+        const u64 tok = XhciMakeDeviceToken(i, gen);
+        DeviceOpScope pin(DeviceOpAcquireByToken(tok));
+        const DeviceState* d = pin.Get();
+        if (d == nullptr || d->slot_id == 0)
+            continue;
+        if (out != nullptr)
+            out[n] = tok;
         ++n;
     }
     return n;
@@ -72,16 +113,9 @@ u32 XhciEnumerateDevices(u8* out, u32 max)
 
 u8 XhciSlotSpeed(u8 slot_id)
 {
-    if (slot_id == 0)
-        return 0;
-    for (u32 i = 0; i < kMaxDevicesTotal; ++i)
-    {
-        const DeviceState& d = g_devices[i];
-        if (!d.in_use || XhciIsDeviceGone(d) || d.slot_id != slot_id)
-            continue;
-        return d.speed;
-    }
-    return 0;
+    DeviceOpScope pin(DeviceOpAcquireBySlot(slot_id));
+    const DeviceState* d = pin.Get();
+    return d != nullptr ? d->speed : 0;
 }
 
 u32 XhciIntervalFromBInterval(u8 speed, u8 bInterval)

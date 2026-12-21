@@ -44,6 +44,7 @@
 - [IOMMU (VT-d + AMD-Vi)](drivers/IOMMU.md)
 - [Storage (NVMe + AHCI)](drivers/Storage.md)
 - [USB (xHCI + Class)](drivers/USB.md)
+- [USB Mass Storage](drivers/USB-Mass-Storage.md)
 - [Networking Drivers](drivers/Networking-Drivers.md)
 - [Wireless/GPU Firmware](drivers/Wireless-Firmware.md)
 - [Open Firmware Landscape 2026](drivers/Open-Firmware-Landscape-2026.md)

@@ -37,6 +37,9 @@ struct PathCacheEntry
     u64 write_seq;
     const Volume* v;
     u64 gen;
+    u64 mount_incarnation;
+    u32 block_handle;
+    u32 block_generation;
     bool valid;
     bool found;
     char path[kPathCacheKeyMax];
@@ -115,7 +118,8 @@ bool PathCacheGet(const Volume* v, const char* path, DirEntry* out, bool* found_
     VolumePathCache& cache = g_path_caches[VolumeSlotIndex(v)];
     const PathCacheEntry& e = cache.slots[PathHash(v, path) % kPathCacheSlots];
     const u64 cur_gen = AtomicLoadAcquire(&cache.gen);
-    if (!AtomicLoadRelaxed(&e.valid) || AtomicLoadRelaxed(&e.gen) != cur_gen || AtomicLoadRelaxed(&e.v) != v)
+    if (!AtomicLoadRelaxed(&e.valid) || AtomicLoadRelaxed(&e.gen) != cur_gen || AtomicLoadRelaxed(&e.v) != v ||
+        AtomicLoadRelaxed(&e.mount_incarnation) != v->mount_incarnation)
     {
         return false;
     }
@@ -148,6 +152,9 @@ bool PathCacheGetSeqlock(const Volume* v, const char* path, DirEntry* out, bool*
 
     const Volume* snap_v = AtomicLoadRelaxed(&e.v);
     const u64 snap_gen = AtomicLoadRelaxed(&e.gen);
+    const u64 snap_mount_inc = AtomicLoadRelaxed(&e.mount_incarnation);
+    const u32 snap_block_handle = AtomicLoadRelaxed(&e.block_handle);
+    const u32 snap_block_gen = AtomicLoadRelaxed(&e.block_generation);
     const bool snap_valid = AtomicLoadRelaxed(&e.valid);
     const bool snap_found = AtomicLoadRelaxed(&e.found);
     char snap_path[kPathCacheKeyMax];
@@ -169,6 +176,10 @@ bool PathCacheGetSeqlock(const Volume* v, const char* path, DirEntry* out, bool*
 
     const u64 vol_gen = AtomicLoadAcquire(&cache.gen);
     if (!snap_valid || snap_gen != vol_gen || snap_v != v || !PathStrEqual(snap_path, path))
+        return false;
+    if (!VolumeHandleGenerationMatches(snap_block_handle, snap_block_gen))
+        return false;
+    if (snap_found && snap_mount_inc != 0u && snap_entry.mount_incarnation != snap_mount_inc)
         return false;
 
     *found_out = snap_found;
@@ -199,6 +210,9 @@ void PathCachePut(const Volume* v, const char* path, bool found, const DirEntry*
     const u64 cur_gen = AtomicLoadAcquire(&cache.gen);
     AtomicStoreRelaxed(&e.v, v);
     AtomicStoreRelaxed(&e.gen, cur_gen);
+    AtomicStoreRelaxed(&e.mount_incarnation, v->mount_incarnation);
+    AtomicStoreRelaxed(&e.block_handle, v->block_handle);
+    AtomicStoreRelaxed(&e.block_generation, v->block_generation);
     AtomicStoreRelaxed(&e.valid, true);
     AtomicStoreRelaxed(&e.found, found);
     for (u32 i = 0; i <= n; ++i)
@@ -238,7 +252,9 @@ bool Fat32LookupPath(const Volume* v, const char* path, DirEntry* out)
         return false;
     }
 
-    // Lock-free per-volume fast path.
+    // Lock-free per-volume fast path (never reads non-atomic Volume fields;
+    // Forget/Probe/Shutdown bump cache.gen and block generation is checked via
+    // snapshotted entry fields).
     {
         bool cached_found = false;
         if (PathCacheGetSeqlock(v, path, out, &cached_found))
@@ -263,6 +279,8 @@ bool Fat32LookupPath(const Volume* v, const char* path, DirEntry* out)
 
     {
         Fat32VolumeGuard guard(v);
+        if (!VolumeIsLiveLocked(v))
+            return false;
 
         const char* const orig_path = path;
         {
@@ -278,6 +296,7 @@ bool Fat32LookupPath(const Volume* v, const char* path, DirEntry* out)
         cur.attributes = kAttrDirectory;
         cur.first_cluster = v->root_cluster;
         cur.size_bytes = 0;
+        cur.mount_incarnation = v->mount_incarnation;
 
         while (*path == '/')
             ++path;
@@ -387,6 +406,8 @@ bool Fat32FindInDirByCluster(const Volume* v, u32 dir_cluster, const char* name,
     if (v == nullptr || name == nullptr || out == nullptr)
         return false;
     Fat32VolumeGuard guard(v);
+    if (!VolumeIsLiveLocked(v))
+        return false;
     FindCtx ctx;
     ctx.want = name;
     ctx.found = false;

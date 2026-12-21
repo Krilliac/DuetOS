@@ -31,9 +31,12 @@
 #include "drivers/pci/pci.h"
 #include "drivers/usb/btusb.h"
 #include "drivers/usb/cdc_ecm.h"
+#include "drivers/usb/msc_usb.h"
 #include "drivers/usb/rndis.h"
 #include "drivers/usb/usb.h"
 #include "drivers/usb/xhci_internal.h"
+#include "drivers/usb/xhci_ep_recover.h"
+#include "sync/adaptive_mutex.h"
 
 namespace duetos::drivers::usb::xhci
 {
@@ -52,11 +55,138 @@ inline volatile u8* OpBase(const HostControllerInfo& h, u8 caplen)
     return static_cast<volatile u8*>(h.mmio_virt) + caplen;
 }
 
+// Serialises XhciInit / XhciShutdown / XhciRestart / XhciHotplugPoll /
+// XhciPortDetach / XhciPortReattach: the fault domain, heartbeat hotplug, and
+// the xhci-reset task can all touch controller/device lifecycle state.
+constinit ::duetos::sync::AdaptiveMutex g_xhci_life_mutex = {};
+
+// Controllers whose halt/poll/device drain failed stay quarantined by BOTH
+// runtime slot and physical PCI BDF so InitOne never rewrites their rings/MMIO
+// onto a new runtime index while stalled consumers may still touch them, while
+// healthy PCI controllers continue to restart normally.
+static_assert(kMaxControllers <= kXhciMaxControllersCap);
+constinit XhciControllerQuarantineTable g_ctrlr_quarantine = {};
+
+// Frames the last XhciShutdown returned to the allocator + independent
+// allocator free-count delta (after draining per-CPU warm pools) and exact
+// freed-frame identity proof (restart selftest). Capacity covers all
+// kMaxControllers controllers simultaneously holding 5 fixed frames + 512
+// scratchpad buffers each.
+constexpr u32 kShutdownFreedTrackCap = kXhciShutdownFreedTrackCap;
+constinit u32 g_last_shutdown_frames_freed = 0;
+constinit u64 g_last_shutdown_allocator_delta = 0;
+constinit u64 g_last_shutdown_freed_xor = 0;
+constinit u64 g_last_shutdown_freed_sum = 0;
+constinit u32 g_last_shutdown_freed_stored = 0;
+constinit u64 g_last_shutdown_freed_phys[kShutdownFreedTrackCap] = {};
+constinit u64 g_restart_selftest_recorded_phys[kShutdownFreedTrackCap] = {};
+
+// Return (controller halted, poll task gone) or quarantine the
+// controller-wide frames InitOne recorded on `c`, then forget them. When
+// `!poll_stuck`, the ring pointers are cleared under their locks first so a
+// late waiter sees an empty ring instead of a freed page; when `poll_stuck` is
+// true, `rt` pointers stay intact (frames quarantined) so the stuck poller
+// never dereferences nullptr or recycled memory. Returns the unique frames
+// freed (when `free_frames`) or quarantined (when `!free_frames`).
+u32 ReleaseControllerFrames(ControllerInfo& c, Runtime& rt, bool free_frames, bool poll_stuck)
+{
+    const ControllerFrames f{c.dcbaa_phys, c.cmd_ring_phys,      c.event_ring_phys,
+                             c.erst_phys,  c.scratch_array_phys, c.scratch_buf_count};
+    if (!poll_stuck)
+    {
+        {
+            XhciSpinLockGuard guard(rt.evt_lock);
+            rt.evt_ring = nullptr;
+            rt.evt_slots = 0;
+        }
+        {
+            XhciSpinLockGuard guard(rt.cmd_lock);
+            rt.cmd_ring = nullptr;
+            rt.cmd_slots = 0;
+        }
+        rt.dcbaa = nullptr;
+    }
+    const u64* scratch =
+        f.scratch_array_phys != 0 ? static_cast<const u64*>(mm::PhysToVirt(f.scratch_array_phys)) : nullptr;
+    u32 n = 0;
+    if (free_frames)
+    {
+        n = XhciControllerFramesForEach(f, scratch,
+                                        [](u64 phys)
+                                        {
+                                            mm::FreeFrame(phys);
+                                            g_last_shutdown_freed_xor ^= phys;
+                                            g_last_shutdown_freed_sum += phys;
+                                            if (g_last_shutdown_freed_stored < kShutdownFreedTrackCap)
+                                                g_last_shutdown_freed_phys[g_last_shutdown_freed_stored++] = phys;
+                                        });
+    }
+    else
+    {
+        n = XhciControllerFramesForEach(f, scratch, [](u64) {});
+        if (n != 0)
+            KLOG_WARN_V("drivers/usb/xhci", "controller did not halt - controller-wide DMA frames quarantined, frames",
+                        n);
+    }
+    c.dcbaa_phys = 0;
+    c.cmd_ring_phys = 0;
+    c.event_ring_phys = 0;
+    c.erst_phys = 0;
+    c.scratch_array_phys = 0;
+    c.scratch_buf_count = 0;
+    return n;
+}
+
+// The xhci-reset task: runs a whole-driver restart for a request a failed
+// Disable Slot posted (XhciRequestControllerReset), at most
+// kXhciMaxAutoResets per boot and kXhciAutoResetSpacingTicks apart. A
+// request inside the spacing window stays pending; only an exhausted
+// budget drops it.
+void XhciResetEntry(void*)
+{
+    u32 resets_done = 0;
+    u64 ticks_since_last = 0;
+    bool pending = false;
+    const char* why = nullptr;
+    for (;;)
+    {
+        ::duetos::sched::SchedSleepTicks(kXhciResetPollTicks);
+        ticks_since_last += kXhciResetPollTicks;
+        const char* w = nullptr;
+        if (XhciTakeControllerResetRequest(&w))
+        {
+            pending = true;
+            why = w;
+        }
+        if (!pending)
+            continue;
+        const XhciAutoResetDecision d = XhciAutoResetDecide(resets_done, ticks_since_last);
+        if (d == XhciAutoResetDecision::Defer)
+            continue; // the request stays pending until the spacing elapses
+        pending = false;
+        if (d == XhciAutoResetDecision::Exhausted)
+        {
+            // GAP: past kXhciMaxAutoResets a slot whose Disable Slot failed stays
+            // enabled until a manual fault-domain restart or reboot -- revisit
+            // with per-slot recovery (Reset Device + Disable Slot retry).
+            KLOG_WARN_V("drivers/usb/xhci", "restart budget exhausted, request dropped, resets done", resets_done);
+            continue;
+        }
+        ++resets_done;
+        ticks_since_last = 0;
+        KLOG_WARN_S("drivers/usb/xhci", "restarting xHCI driver", "reason", why != nullptr ? why : "?");
+        (void)XhciRestart();
+    }
+}
+
 
 // Attempt MSI-X bring-up for one controller. On success the
 // controller fires IRQs at `vector` whenever an event is posted
 // to interrupter 0. On failure the caller falls back to
 // tick-cadence polling.
+// GAP: every re-init (XhciRestart) binds a fresh vector without
+// releasing the previous one; the auto-restart budget
+// (kXhciMaxAutoResets) bounds the loss -- revisit with an MSI-X unbind.
 bool XhciBindMsix(Runtime& rt, const HostControllerInfo& h, u32 ctrlr_idx, u8* out_vector)
 {
     using namespace duetos::drivers::pci;
@@ -353,17 +483,21 @@ void HidPollEntry(void* raw)
             duetos::sched::SchedSleepTicks(1);
         }
     }
+    // Past here this task never touches `rt` again: XhciShutdown may free
+    // the rings and a later InitOne may rewrite *arg.
+    __atomic_store_n(&arg->running, 0u, __ATOMIC_RELEASE);
 }
 
 bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
 {
+    // Clear every field (including ports[] and counters) so a restarted
+    // controller never inherits stale slot_ok/slot_id/hid_* state.
+    ZeroBytes(&out, sizeof(out));
     out.bus = h.bus;
     out.device = h.device;
     out.function = h.function;
     out.vendor_id = h.vendor_id;
     out.device_id = h.device_id;
-    out.init_ok = false;
-    out.noop_ok = false;
 
     const XhciControllerQuirks quirks = XhciClassifyControllerQuirks(h.vendor_id, h.device_id);
     out.quirks = quirks.flags;
@@ -519,22 +653,53 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
     }
 
     // Allocate DCBAA, command ring, event ring, ERST (enforcing AC64).
+    // Record every frame onto `out` immediately so unwind_allocs frees every
+    // already-allocated frame on any partial failure before RS=1 starts DMA.
+    auto unwind_allocs = [&](bool free_frames)
+    {
+        const ControllerFrames f{out.dcbaa_phys, out.cmd_ring_phys,      out.event_ring_phys,
+                                 out.erst_phys,  out.scratch_array_phys, out.scratch_buf_count};
+        const u64* scratch =
+            f.scratch_array_phys != 0 ? static_cast<const u64*>(mm::PhysToVirt(f.scratch_array_phys)) : nullptr;
+        if (free_frames)
+            (void)XhciControllerFramesForEach(f, scratch, [](u64 phys) { mm::FreeFrame(phys); });
+        out.dcbaa_phys = 0;
+        out.cmd_ring_phys = 0;
+        out.event_ring_phys = 0;
+        out.erst_phys = 0;
+        out.scratch_array_phys = 0;
+        out.scratch_buf_count = 0;
+    };
+
     mm::PhysAddr dcbaa_phys = 0;
     void* dcbaa_virt = nullptr;
-    if (!AllocZeroPage(&dcbaa_phys, &dcbaa_virt) || !XhciPhysAddressAllowed(dcbaa_phys, out.ac64))
+    if (!AllocZeroPageForAc64(out.ac64, &dcbaa_phys, &dcbaa_virt))
         return false;
+    out.dcbaa_phys = dcbaa_phys;
     mm::PhysAddr cmd_phys = 0;
     void* cmd_virt = nullptr;
-    if (!AllocZeroPage(&cmd_phys, &cmd_virt) || !XhciPhysAddressAllowed(cmd_phys, out.ac64))
+    if (!AllocZeroPageForAc64(out.ac64, &cmd_phys, &cmd_virt))
+    {
+        unwind_allocs(/*free_frames=*/true);
         return false;
+    }
+    out.cmd_ring_phys = cmd_phys;
     mm::PhysAddr evt_phys = 0;
     void* evt_virt = nullptr;
-    if (!AllocZeroPage(&evt_phys, &evt_virt) || !XhciPhysAddressAllowed(evt_phys, out.ac64))
+    if (!AllocZeroPageForAc64(out.ac64, &evt_phys, &evt_virt))
+    {
+        unwind_allocs(/*free_frames=*/true);
         return false;
+    }
+    out.event_ring_phys = evt_phys;
     mm::PhysAddr erst_phys = 0;
     void* erst_virt = nullptr;
-    if (!AllocZeroPage(&erst_phys, &erst_virt) || !XhciPhysAddressAllowed(erst_phys, out.ac64))
+    if (!AllocZeroPageForAc64(out.ac64, &erst_phys, &erst_virt))
+    {
+        unwind_allocs(/*free_frames=*/true);
         return false;
+    }
+    out.erst_phys = erst_phys;
 
     // Allocate xHCI scratchpad buffers when requested by real hardware
     // (xHCI 1.2 §4.20): DCBAA[0] points to the array of scratchpad page
@@ -543,24 +708,27 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
     {
         mm::PhysAddr sp_arr_phys = 0;
         void* sp_arr_virt = nullptr;
-        if (!AllocZeroPage(&sp_arr_phys, &sp_arr_virt) || !XhciPhysAddressAllowed(sp_arr_phys, out.ac64))
+        if (!AllocZeroPageForAc64(out.ac64, &sp_arr_phys, &sp_arr_virt))
+        {
+            unwind_allocs(/*free_frames=*/true);
             return false;
+        }
         auto* sp_arr = static_cast<u64*>(sp_arr_virt);
+        out.scratch_array_phys = sp_arr_phys;
         for (u32 sp = 0u; sp < out.max_scratchpad; ++sp)
         {
             mm::PhysAddr buf_p = 0;
             void* buf_v = nullptr;
-            if (!AllocZeroPage(&buf_p, &buf_v) || !XhciPhysAddressAllowed(buf_p, out.ac64))
+            if (!AllocZeroPageForAc64(out.ac64, &buf_p, &buf_v))
+            {
+                unwind_allocs(/*free_frames=*/true);
                 return false;
+            }
             sp_arr[sp] = buf_p;
+            out.scratch_buf_count = sp + 1u;
         }
         static_cast<u64*>(dcbaa_virt)[0] = sp_arr_phys;
     }
-
-    out.dcbaa_phys = dcbaa_phys;
-    out.cmd_ring_phys = cmd_phys;
-    out.event_ring_phys = evt_phys;
-    out.erst_phys = erst_phys;
 
     // Command ring: install a Link TRB at the last slot pointing
     // back to ring base, with Toggle Cycle = 1 so the controller
@@ -611,6 +779,17 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
     if (!PollUntil(op, kOpUsbSts, kStsHcHalted, 0, 1'000'000))
     {
         arch::SerialWrite("[xhci] HCH never cleared after RS=1\n");
+        WriteMmio32(op, kOpUsbCmd, ReadMmio32(op, kOpUsbCmd) & ~kCmdRunStop);
+        const bool halted_now = PollUntil(op, kOpUsbSts, kStsHcHalted, kStsHcHalted, 100'000);
+        if (halted_now)
+        {
+            WriteMmio64(op, kOpDcbaap, 0);
+            WriteMmio64(op, kOpCrcr, 0);
+            WriteMmio32(intr0, kIntrErstSz, 0);
+            WriteMmio64(intr0, kIntrErdpLo, 0);
+            WriteMmio64(intr0, kIntrErstBaLo, 0);
+        }
+        unwind_allocs(/*free_frames=*/halted_now);
         return false;
     }
     out.init_ok = true;
@@ -852,7 +1031,8 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
         if (rec.device_class == kIfaceClassHub)
         {
             ++out.hubs_enumerated;
-            EnumerateHubDownstream(rt, out, rec, DeviceForSlot(rec.slot_id), /*depth=*/0u);
+            EnumerateHubDownstream(rt, out, rec, DeviceForControllerSlot(ControllerIndexOf(rt), rec.slot_id),
+                                   /*depth=*/0u);
             continue;
         }
         // Bring up EVERY claimed HID interface on this port, not just
@@ -1004,7 +1184,9 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
             }
 
             g_hid_recover_fn = WakeHidPollTask;
-            duetos::sched::SchedCreate(HidPollEntry, &g_poll_args[idx], "xhci-hid-poll");
+            __atomic_store_n(&g_poll_args[idx].running, 1u, __ATOMIC_RELEASE);
+            if (!duetos::sched::SchedCreate(HidPollEntry, &g_poll_args[idx], "xhci-hid-poll").created)
+                __atomic_store_n(&g_poll_args[idx].running, 0u, __ATOMIC_RELEASE);
         }
     }
 
@@ -1053,10 +1235,12 @@ void XhciHealthPoll()
             continue;
         for (u32 d = 0; d < kMaxDevicesTotal; ++d)
         {
-            DeviceState& dev = g_devices[d];
-            if (!dev.in_use || XhciIsDeviceGone(dev) || dev.ctrlr_idx != i || dev.port_num == 0)
+            const u32 gen = __atomic_load_n(&g_devices[d].device_gen, __ATOMIC_ACQUIRE);
+            DeviceOpScope pin(DeviceOpAcquireByToken(XhciMakeDeviceToken(d, gen)));
+            DeviceState* dev = pin.Get();
+            if (dev == nullptr || dev->ctrlr_idx != i || dev->port_num == 0)
                 continue;
-            const u64 portsc_off = 0x400 + u64(dev.port_num - 1) * 0x10;
+            const u64 portsc_off = 0x400 + u64(dev->port_num - 1) * 0x10;
             const u32 portsc = ReadMmio32(rt.op, portsc_off);
             if (portsc == kXhciMmioGone)
             {
@@ -1064,68 +1248,78 @@ void XhciHealthPoll()
                 break;
             }
             if (XhciPortDeviceGone(portsc))
-                XhciMarkDeviceGone(dev, portsc, "poll");
+                XhciMarkDeviceGone(*dev, portsc, "poll");
         }
     }
 }
 
-void XhciInit()
+namespace
 {
-    KLOG_TRACE_SCOPE("drivers/usb/xhci", "XhciInit");
-    XhciDescriptorSelfTest();
-    XhciSurpriseRemovalSelfTest();
+
+void XhciInitLocked()
+{
     if (g_init_done)
         return;
     g_init_done = true;
+    // One xhci-reset task per boot (survives restarts): it turns a failed
+    // Disable Slot into a bounded whole-driver restart.
+    static bool s_reset_task_spawned = false;
+    if (!s_reset_task_spawned)
+        s_reset_task_spawned = duetos::sched::SchedCreate(XhciResetEntry, nullptr, "xhci-reset").created;
 
     const u64 n = HostControllerCount();
+    u32 brought_up = 0;
     for (u64 i = 0; i < n && g_controller_count < kMaxControllers; ++i)
     {
         const HostControllerInfo& h = HostController(i);
         if (h.kind != HciKind::Xhci)
             continue;
-        ControllerInfo& slot = g_controllers[g_controller_count];
+        u32 rt_slot = kMaxControllers;
+        u32 next_count = g_controller_count;
+        if (!g_ctrlr_quarantine.AllocateRuntimeSlotForPci(h.bus, h.device, h.function, &next_count, &rt_slot))
+            continue;
+        ControllerInfo& slot = g_controllers[rt_slot];
         if (InitOne(h, slot))
-            ++g_controller_count;
+        {
+            g_controller_count = rt_slot + 1u;
+            ++brought_up;
+        }
     }
-    if (g_controller_count == 0)
+    if (brought_up == 0)
     {
         arch::SerialWrite("[xhci] no controllers brought up\n");
     }
     else
     {
         arch::SerialWrite("[xhci] controllers brought up: ");
-        arch::SerialWriteHex(g_controller_count);
+        arch::SerialWriteHex(brought_up);
         arch::SerialWrite("\n");
     }
 }
 
-::duetos::core::Result<void> XhciShutdown()
+::duetos::core::Result<void> XhciShutdownLocked()
 {
-    KLOG_TRACE_SCOPE("drivers/usb/xhci", "XhciShutdown");
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
     // For each live controller: clear RUN/STOP, wait for HCH=1,
     // write CRCR / DCBAAP / ERSTBA to 0 so the hardware forgets
     // our ring addresses. Per-device pages (contexts, transfer rings,
-    // class buffers) are freed below for a controller that latched
-    // HCH and quarantined for one that did not. GAP: the
-    // controller-wide frames (DCBAA, command ring, event ring + ERST,
-    // scratchpad array) stay leaked across a restart — revisit by
-    // recording them on ControllerInfo at init. g_controller_count
-    // resets so the next Init starts with fresh slot indices.
+    // class buffers) and the controller-wide frames InitOne recorded
+    // (DCBAA, command ring, event ring + ERST, scratchpad array and
+    // buffers) are freed below for a controller that latched HCH and
+    // whose poll task exited, and quarantined otherwise.
+    const u32 shut_count = g_controller_count;
     bool any_stuck = false;
-    // Controllers that latched HCH: they no longer touch their device
-    // contexts, rings or buffers, so those pages can go back to the
-    // allocator. Every other controller's pages are quarantined.
     bool halted[kMaxControllers] = {};
-    for (u32 i = 0; i < g_controller_count; ++i)
+    bool had_live_ctrlr[kMaxControllers] = {};
+    for (u32 i = 0; i < shut_count && i < kMaxControllers; ++i)
     {
+        if (g_ctrlr_quarantine.IsRuntimeQuarantined(i))
+            continue;
         ControllerInfo& c = g_controllers[i];
         if (!c.init_ok)
             continue;
-        // Re-derive MMIO base from the USB-driver record so we
-        // don't have to cache a volatile pointer on ControllerInfo.
+        had_live_ctrlr[i] = true;
         const u64 pci_n = HostControllerCount();
         volatile u8* mmio = nullptr;
         for (u64 k = 0; k < pci_n; ++k)
@@ -1146,6 +1340,7 @@ void XhciInit()
         const u8 caplen = u8(cap_word & 0xFF);
         if (XhciIsControllerGone(g_poll_rt[i]) || cap_word == kXhciMmioGone)
         {
+            had_live_ctrlr[i] = false;
             c.init_ok = false;
             c.noop_ok = false;
             continue;
@@ -1156,9 +1351,6 @@ void XhciInit()
             continue;
         }
         volatile u8* op = mmio + caplen;
-        // Clear RUN/STOP then wait for HCH. Spec says this
-        // completes within 16 ms; cap at 1M iterations (~tens of ms
-        // on QEMU).
         u32 cmd = ReadMmio32(op, kOpUsbCmd);
         WriteMmio32(op, kOpUsbCmd, cmd & ~kCmdRunStop);
         if (!PollUntil(op, kOpUsbSts, kStsHcHalted, kStsHcHalted, 1'000'000))
@@ -1174,11 +1366,8 @@ void XhciInit()
             continue;
         }
         halted[i] = true;
-        // Zero out the ring-pointer registers. New init will
-        // repopulate them with fresh frames.
         WriteMmio64(op, kOpDcbaap, 0);
         WriteMmio64(op, kOpCrcr, 0);
-        // Interrupter 0's ERSTBA / ERDP / ERSTSZ.
         const u32 rtsoff = ReadMmio32(mmio, kCapRtsOff) & ~0x1Fu;
         volatile u8* intr0 = mmio + rtsoff + 0x20;
         WriteMmio32(intr0, /*kIntrErstSz=*/0x08, 0);
@@ -1190,45 +1379,120 @@ void XhciInit()
     g_hid_recover_fn = nullptr;
     for (u32 i = 0; i < kMaxControllers; ++i)
     {
+        if (g_ctrlr_quarantine.IsRuntimeQuarantined(i))
+            continue;
         __atomic_store_n(&g_poll_rt[i].gone, true, __ATOMIC_RELEASE);
         duetos::sched::WaitQueueWakeOne(&g_poll_args[i].wait);
     }
+    constexpr u32 kPollExitWaitTicks = 200; // 2 s
+    bool poll_stuck[kMaxControllers] = {};
+    for (u32 i = 0; i < kMaxControllers; ++i)
+    {
+        if (g_ctrlr_quarantine.IsRuntimeQuarantined(i))
+            continue;
+        u32 waited = 0;
+        while (__atomic_load_n(&g_poll_args[i].running, __ATOMIC_ACQUIRE) != 0u && waited < kPollExitWaitTicks)
+        {
+            duetos::sched::WaitQueueWakeOne(&g_poll_args[i].wait);
+            duetos::sched::SchedSleepTicks(1);
+            ++waited;
+        }
+        poll_stuck[i] = __atomic_load_n(&g_poll_args[i].running, __ATOMIC_ACQUIRE) != 0u;
+        if (poll_stuck[i])
+        {
+            KLOG_WARN_V("drivers/usb/xhci", "shutdown: event poll task did not exit, ctrlr", i);
+            any_stuck = true;
+        }
+    }
+    XhciResetHotplugPrimed();
     g_controller_count = 0;
     g_init_done = false;
-    // Reset the device table so a subsequent XhciInit re-allocates
-    // slots cleanly. Each live device is retired the way XhciPortDetach
-    // retires one: the class drivers bound to that exact incarnation
-    // close their gates, unbind and release (or quarantine) their buffers,
-    // then TeardownDeviceState frees the record's DMA pages when its
-    // controller halted and quarantines them otherwise.
-    // Gamepad devices also release their drivers/input slot here —
-    // GamepadConnect at bring-up pairs with this disconnect, so a
-    // Shutdown/Restart cycle never leaves the connected mask
-    // advertising a pad whose endpoint is gone.
+    bool dev_stuck[kMaxControllers] = {};
     for (u32 i = 0; i < kMaxDevicesTotal; ++i)
     {
         DeviceState& dev = g_devices[i];
-        if (!__atomic_load_n(&dev.in_use, __ATOMIC_ACQUIRE))
+        const u8 dev_ctrlr = dev.ctrlr_idx;
+        if (dev_ctrlr < kMaxControllers && g_ctrlr_quarantine.IsRuntimeQuarantined(dev_ctrlr))
+            continue;
+        if (IsDeviceDrainQuarantined(dev))
         {
-            ResetDeviceState(dev, /*keep_gone=*/true);
+            const bool dma_released = dev_ctrlr < kMaxControllers && halted[dev_ctrlr] && !poll_stuck[dev_ctrlr];
+            u64 saved_token = 0u;
+            if (!TryReclaimDrainQuarantinedDevice(dev, dma_released, /*keep_gone=*/true, &saved_token))
+            {
+                if (dev_ctrlr < kMaxControllers)
+                    dev_stuck[dev_ctrlr] = true;
+                any_stuck = true;
+            }
+            else if (saved_token != 0u)
+            {
+                // Deliver the exact pre-bump token that was quarantined at
+                // detach time so class drivers can reclaim their quarantined
+                // DMA slots once controller DMA release is proven.
+                (void)CdcEcmDetachDevice(saved_token, dma_released);
+                (void)RndisDetachDevice(saved_token, dma_released);
+                (void)BtusbDetachDevice(saved_token, dma_released);
+                (void)::duetos::drivers::usb::msc::MscDetachDevice(saved_token, dma_released);
+            }
             continue;
         }
-        // Every gamepad endpoint on the device, not just the
-        // first — a composite can register more than one.
+        if (!__atomic_load_n(&dev.in_use, __ATOMIC_ACQUIRE))
+        {
+            if (!ResetDeviceState(dev, /*keep_gone=*/true))
+            {
+                if (dev_ctrlr < kMaxControllers)
+                    dev_stuck[dev_ctrlr] = true;
+                any_stuck = true;
+            }
+            continue;
+        }
         for (u32 e = 0; e < dev.hid_ep_count && e < kMaxHidInterfacesPerPort; ++e)
         {
             if (dev.hid_eps[e].is_gamepad)
                 duetos::drivers::input::GamepadDisconnect(dev.hid_eps[e].gamepad_slot);
         }
         const u64 device_token = XhciMakeDeviceToken(i, __atomic_load_n(&dev.device_gen, __ATOMIC_ACQUIRE));
-        const bool dma_released = dev.ctrlr_idx < kMaxControllers && halted[dev.ctrlr_idx];
+        const bool dma_released = dev_ctrlr < kMaxControllers && halted[dev_ctrlr] && !poll_stuck[dev_ctrlr];
         __atomic_store_n(&dev.gone, true, __ATOMIC_RELEASE);
         (void)CdcEcmDetachDevice(device_token, dma_released);
         (void)RndisDetachDevice(device_token, dma_released);
         (void)BtusbDetachDevice(device_token, dma_released);
-        TeardownDeviceState(dev, dma_released, /*keep_gone=*/true);
+        (void)::duetos::drivers::usb::msc::MscDetachDevice(device_token, dma_released);
+        if (!TeardownDeviceState(dev, dma_released, /*keep_gone=*/true))
+        {
+            if (dev_ctrlr < kMaxControllers)
+                dev_stuck[dev_ctrlr] = true;
+            any_stuck = true;
+        }
     }
     g_device_count = 0;
+    mm::FrameAllocatorDrainPools();
+    const u64 free_before = mm::FreeFramesCount();
+    g_last_shutdown_freed_xor = 0;
+    g_last_shutdown_freed_sum = 0;
+    g_last_shutdown_freed_stored = 0;
+    u32 frames_freed = 0;
+    for (u32 i = 0; i < shut_count && i < kMaxControllers; ++i)
+    {
+        if (g_ctrlr_quarantine.IsRuntimeQuarantined(i))
+            continue;
+        const bool rt_stuck = poll_stuck[i] || dev_stuck[i] || (had_live_ctrlr[i] && !halted[i]);
+        if (rt_stuck)
+        {
+            g_controllers[i].init_ok = false;
+            g_controllers[i].noop_ok = false;
+            g_ctrlr_quarantine.QuarantineSlot(i, g_controllers[i].bus, g_controllers[i].device,
+                                              g_controllers[i].function);
+        }
+        const bool free_frames = halted[i] && !rt_stuck;
+        const u32 n = ReleaseControllerFrames(g_controllers[i], g_poll_rt[i], free_frames, rt_stuck);
+        if (free_frames)
+            frames_freed += n;
+    }
+    mm::FrameAllocatorDrainPools();
+    const u64 free_after = mm::FreeFramesCount();
+    g_last_shutdown_frames_freed = frames_freed;
+    g_last_shutdown_allocator_delta = (free_after > free_before) ? (free_after - free_before) : 0u;
     arch::SerialWrite(any_stuck ? "[xhci] shutdown partial (some controllers wouldn't halt)\n"
                                 : "[xhci] shutdown ok — all controllers quiesced\n");
     if (any_stuck)
@@ -1236,12 +1500,160 @@ void XhciInit()
     return {};
 }
 
+} // namespace
+
+namespace internal
+{
+
+void XhciLifeLockAcquire()
+{
+    ::duetos::sync::AdaptiveMutexLock(g_xhci_life_mutex);
+}
+
+void XhciLifeLockRelease()
+{
+    ::duetos::sync::AdaptiveMutexUnlock(g_xhci_life_mutex);
+}
+
+} // namespace internal
+
+namespace
+{
+
+void RunBootSelfTestsOnce()
+{
+    static bool s_tested = false;
+    if (s_tested)
+        return;
+    s_tested = true;
+    XhciDescriptorSelfTest();
+    XhciSurpriseRemovalSelfTest();
+    eprecover::SelfTest();
+}
+
+} // namespace
+
+void XhciInit()
+{
+    KLOG_TRACE_SCOPE("drivers/usb/xhci", "XhciInit");
+    RunBootSelfTestsOnce();
+    XhciLifeLock life;
+    XhciInitLocked();
+}
+
+::duetos::core::Result<void> XhciShutdown()
+{
+    KLOG_TRACE_SCOPE("drivers/usb/xhci", "XhciShutdown");
+    XhciLifeLock life;
+    return XhciShutdownLocked();
+}
+
+void XhciRestartFrameSelfTest()
+{
+    u32 recorded = 0;
+    u64 recorded_xor = 0;
+    u64 recorded_sum = 0;
+    u32 recorded_stored = 0;
+    bool restarted = false;
+    u32 freed = 0;
+    u64 alloc_delta = 0;
+    bool identities_match = false;
+    u32 controllers_after = 0;
+    {
+        // Hold XhciLifeLock across the entire snapshot -> shutdown -> init ->
+        // accounting check so no competing XhciRestart / xhci-reset request
+        // can interleave and corrupt the recorded/freed frame sets.
+        XhciLifeLock life;
+        for (u32 i = 0; i < g_controller_count && i < kMaxControllers; ++i)
+        {
+            if (g_ctrlr_quarantine.IsRuntimeQuarantined(i))
+                continue;
+            const ControllerInfo& c = g_controllers[i];
+            const ControllerFrames f{c.dcbaa_phys, c.cmd_ring_phys,      c.event_ring_phys,
+                                     c.erst_phys,  c.scratch_array_phys, c.scratch_buf_count};
+            const u64* scratch =
+                f.scratch_array_phys != 0 ? static_cast<const u64*>(mm::PhysToVirt(f.scratch_array_phys)) : nullptr;
+            recorded += XhciControllerFramesForEach(f, scratch,
+                                                    [&](u64 phys)
+                                                    {
+                                                        recorded_xor ^= phys;
+                                                        recorded_sum += phys;
+                                                        if (recorded_stored < kShutdownFreedTrackCap)
+                                                            g_restart_selftest_recorded_phys[recorded_stored++] = phys;
+                                                    });
+        }
+        if (recorded == 0 || recorded > kShutdownFreedTrackCap)
+        {
+            arch::SerialLineGuard line;
+            arch::SerialWrite(recorded == 0
+                                  ? "[xhci-restart-selftest] FAIL (no controller-wide frames recorded)\n"
+                                  : "[xhci-restart-selftest] FAIL (controller frames exceed exact track cap)\n");
+            KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x74C5u);
+            return;
+        }
+        const bool shut_ok = XhciShutdownLocked().has_value();
+        XhciInitLocked();
+        restarted = shut_ok;
+        freed = g_last_shutdown_frames_freed;
+        alloc_delta = g_last_shutdown_allocator_delta;
+        controllers_after = g_controller_count;
+        identities_match = (freed == recorded) && (g_last_shutdown_freed_xor == recorded_xor) &&
+                           (g_last_shutdown_freed_sum == recorded_sum) &&
+                           (g_last_shutdown_freed_stored == recorded_stored);
+        if (identities_match)
+        {
+            for (u32 i = 0; i < recorded_stored; ++i)
+            {
+                bool found = false;
+                for (u32 j = 0; j < g_last_shutdown_freed_stored; ++j)
+                {
+                    if (g_last_shutdown_freed_phys[j] == g_restart_selftest_recorded_phys[i])
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found)
+                {
+                    identities_match = false;
+                    break;
+                }
+            }
+        }
+    }
+    if (!restarted || !identities_match || alloc_delta < recorded || controllers_after == 0)
+    {
+        {
+            arch::SerialLineGuard line;
+            arch::SerialWrite("[xhci-restart-selftest] FAIL recorded=");
+            arch::SerialWriteHex(recorded);
+            arch::SerialWrite(" freed=");
+            arch::SerialWriteHex(freed);
+            arch::SerialWrite(" delta=");
+            arch::SerialWriteHex(alloc_delta);
+            arch::SerialWrite("\n");
+        }
+        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x74C6u);
+        return;
+    }
+    arch::SerialLineGuard line;
+    arch::SerialWrite("[xhci-restart-selftest] PASS freed=");
+    arch::SerialWriteHex(freed);
+    arch::SerialWrite(" delta=");
+    arch::SerialWriteHex(alloc_delta);
+    arch::SerialWrite("\n");
+}
+
 ::duetos::core::Result<void> XhciRestart()
 {
-    if (auto r = XhciShutdown(); !r)
-        return r;
-    XhciInit();
-    return {};
+    XhciLifeLock life;
+    const auto shut = XhciShutdownLocked();
+    // Always re-initialize healthy non-quarantined PCI controllers: stuck
+    // controllers are quarantined by PCI BDF and runtime index by
+    // XhciShutdownLocked so healthy controllers never suffer collateral
+    // permanent blackout.
+    XhciInitLocked();
+    return shut;
 }
 
 } // namespace duetos::drivers::usb::xhci

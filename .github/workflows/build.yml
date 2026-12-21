@@ -1347,6 +1347,13 @@ jobs:
     #     restarts raced against scanout flush, modeset and DPMS (-smp 4).
     #   virtio-gpu-multihead-smoke.sh: virtio-vga,max_outputs=2; both scanouts
     #     reach the display-connector topology.
+    #   usb-msc-smoke.sh: a usb-storage stick on qemu-xhci binds as usbmsc0, its
+    #     LBA 0 CRC32 matches the image, and QMP device_del (after the
+    #     ui-ticker starts) retires it via MscDetachDevice.
+    #   usb-msc-early-unplug-smoke.sh: unplugs a usb-storage stick early before
+    #     ui-ticker and verifies clean detach/reclaim without leak or panic.
+    #   xhci-restart-smoke.sh: bringup profile + xhci-restart-selftest; one
+    #     XhciRestart returns every controller-wide DMA frame and re-enumerates.
     # installer-uefi-boot-smoke.sh needs a kernel built with
     # DUETOS_INSTALLER_KERNEL_EMBED=ON, so it has its own job below.
     # Every smoke exits 2 when a prerequisite is missing. This job installs
@@ -1380,6 +1387,9 @@ jobs:
           - sak-smoke.sh
           - gpu-restart-stress-smoke.sh
           - virtio-gpu-multihead-smoke.sh
+          - usb-msc-smoke.sh
+          - usb-msc-early-unplug-smoke.sh
+          - xhci-restart-smoke.sh
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/build-cache

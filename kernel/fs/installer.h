@@ -235,6 +235,13 @@ const fat32::Volume* FindBootSlotVolume();
 /// best-effort bound (it does I/O); task context.
 bool BootSlotLayoutPresent();
 
+/// Bounded, watchdog-safe sibling of `BootSlotLayoutPresent`: acquires each
+/// registered volume's own per-volume mutex with `timeout_ticks` before
+/// probing `/boot/duetos-slot.cfg`. Returns false (and leaves `*out_present`
+/// false) if any volume lock is contended so `kheartbeat` retries next beat
+/// without blocking `HungTaskTick()`.
+bool BootSlotLayoutPresentBestEffort(u64 timeout_ticks, bool* out_present);
+
 /// True when `/boot/grub/grub.cfg` on `vol` is exactly what
 /// `PersistSlotState(vol, state)` would write (or the volume manages no
 /// grub.cfg), and -- when `state` has no live loader counter -- so is
