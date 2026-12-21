@@ -117,6 +117,14 @@ of boot. See [Attack Simulation](../security/Attack-Simulation.md).
   no `gen_<name>_seeds.py` or a generator writes nothing, and `fuzz-all.sh` fails a
   harness whose generator exits non-zero or leaves an empty corpus.
 
+## Host-test sanitizers
+
+The ASan+UBSan lane (`DUETOS_HOST_TESTS_SANITIZERS`, on by default) builds with
+`-fno-sanitize-recover=undefined`, so any UBSan report ends the test.
+`ubsan_reports_are_fatal` fails if that flag is lost. Turn a check off only for
+the code that breaks it by design, with a comment saying why: the D3D11 harnesses
+mark just their type-erased IUnknown helpers `no_sanitize("function")`.
+
 ## Coverage
 
 There is no coverage report yet. KASAN-equivalent in the kernel and
