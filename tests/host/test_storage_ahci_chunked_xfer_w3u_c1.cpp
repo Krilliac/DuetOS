@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 //
 // Hosted regression test for deep-pass finding C-B18 (lane w3u-c1): an AHCI
-// READ/WRITE DMA EXT command carries at most kMaxSectorsPerXfer (8) sectors,
-// a driver limit the block layer does not know. AhciBlockRead / AhciBlockWrite
-// used to return -1 for any longer request, so the GPT installer's 32-sector
-// entries write failed on SATA and a RAID-1 member write marked a healthy
-// AHCI member Faulted. They now split the request into 8-sector commands.
+// READ/WRITE DMA EXT command has a driver limit the block layer does not know.
+// AhciBlockRead / AhciBlockWrite used to return -1 for any longer request, so
+// the GPT installer's 32-sector entries write failed on SATA and a RAID-1
+// member write marked a healthy AHCI member Faulted. They split the request
+// into commands of at most kAhciMaxXferBytes (1 MiB; it was 8 sectors).
 //
 // Compiled verbatim from kernel/drivers/storage/ahci.cpp via
 // host_kernel_function: AhciBlockRead, AhciBlockWrite and (optional, so the
@@ -67,7 +67,6 @@ namespace
 // ---- mirrored constants / types from ahci.cpp -------------------------------
 constexpr u8 kAtaCmdReadDmaExt = 0x25;
 constexpr u8 kAtaCmdWriteDmaExt = 0x35;
-[[maybe_unused]] constexpr u32 kMaxSectorsPerXfer = 8u;
 constexpr u32 kPrdtMaxBytes = 0x400000u; // one PRDT entry: 4 MiB
 
 constexpr u64 kMaxPorts = 32;
@@ -138,8 +137,9 @@ bool IssueSlot0(Port& p, bool)
     const Cmd& c = g_cmds.back();
     if (g_cmds.size() - 1u == g_fail_on_cmd)
         return false;
-    // One PRDT entry, bytes consistent with sectors.
-    if (c.sectors == 0u || c.bytes > kPrdtMaxBytes || c.bytes != c.sectors * p.sector_size)
+    // One PRDT entry, at most the per-command cap, bytes consistent with sectors.
+    if (c.sectors == 0u || c.bytes > kPrdtMaxBytes || c.bytes > kAhciMaxXferBytes ||
+        c.bytes != c.sectors * p.sector_size)
         return false;
     u8* host = reinterpret_cast<u8*>(c.phys);
     u8* media = g_disk.data() + c.lba * p.sector_size;
@@ -189,13 +189,13 @@ void TestGptEntriesWrite32Sectors()
     for (std::size_t i = 0; i < buf.size(); ++i)
         buf[i] = static_cast<u8>(i * 7u + 3u);
     EXPECT_EQ(AhciBlockWrite(cookie, 2u, 32u, buf.data()), 0);
-    EXPECT_EQ(g_cmds.size(), 4u);
-    for (std::size_t i = 0; i < g_cmds.size(); ++i)
+    EXPECT_EQ(g_cmds.size(), 1u);
+    if (!g_cmds.empty())
     {
-        EXPECT_EQ(g_cmds[i].ata_cmd, kAtaCmdWriteDmaExt);
-        EXPECT_EQ(g_cmds[i].lba, 2u + i * 8u);
-        EXPECT_EQ(g_cmds[i].sectors, 8u);
-        EXPECT_EQ(g_cmds[i].phys, reinterpret_cast<u64>(buf.data()) + i * 8u * 512u);
+        EXPECT_EQ(g_cmds[0].ata_cmd, kAtaCmdWriteDmaExt);
+        EXPECT_EQ(g_cmds[0].lba, 2u);
+        EXPECT_EQ(g_cmds[0].sectors, 32u);
+        EXPECT_EQ(g_cmds[0].phys, reinterpret_cast<u64>(buf.data()));
     }
     EXPECT_EQ(std::memcmp(g_disk.data() + 2u * 512u, buf.data(), buf.size()), 0);
 
@@ -203,38 +203,60 @@ void TestGptEntriesWrite32Sectors()
     std::vector<u8> back(buf.size(), 0u);
     g_cmds.clear();
     EXPECT_EQ(AhciBlockRead(cookie, 2u, 32u, back.data()), 0);
-    EXPECT_EQ(g_cmds.size(), 4u);
+    EXPECT_EQ(g_cmds.size(), 1u);
     if (!g_cmds.empty())
         EXPECT_EQ(g_cmds[0].ata_cmd, kAtaCmdReadDmaExt);
     EXPECT_EQ(std::memcmp(back.data(), buf.data(), buf.size()), 0);
 }
 
-// A count that is not a multiple of 8, on a 4Kn disk: the tail command is short.
-void TestOddCountOn4Kn()
+// A count that is not a multiple of the cap: full commands, then a short tail,
+// contiguous on the disk and in memory. 4Kn and 512-byte drives.
+void TestOddCountSplits(u32 ss)
 {
-    void* cookie = MakePort(4096u, 64u);
-    std::vector<u8> buf(13u * 4096u);
+    const u32 cap = AhciMaxSectorsPerXfer(ss);
+    EXPECT_EQ(cap, 1024u * 1024u / ss);
+    const u32 count = 2u * cap + 5u;
+    void* cookie = MakePort(ss, count + 64u);
+    std::vector<u8> buf(static_cast<std::size_t>(count) * ss);
     for (std::size_t i = 0; i < buf.size(); ++i)
-        buf[i] = static_cast<u8>(i ^ 0x5Au);
-    EXPECT_EQ(AhciBlockWrite(cookie, 5u, 13u, buf.data()), 0);
-    EXPECT_EQ(g_cmds.size(), 2u);
-    if (g_cmds.size() == 2u)
+        buf[i] = static_cast<u8>(i ^ (i >> 11) ^ 0x5Au);
+    EXPECT_EQ(AhciBlockWrite(cookie, 5u, count, buf.data()), 0);
+    EXPECT_EQ(g_cmds.size(), 3u);
+    u32 done = 0;
+    for (const Cmd& c : g_cmds)
     {
-        EXPECT_EQ(g_cmds[0].sectors, 8u);
-        EXPECT_EQ(g_cmds[1].sectors, 5u);
-        EXPECT_EQ(g_cmds[1].lba, 13u);
-        EXPECT_EQ(g_cmds[1].bytes, 5u * 4096u);
+        const u32 want = (count - done < cap) ? count - done : cap;
+        EXPECT_EQ(c.sectors, want);
+        EXPECT_EQ(c.lba, 5u + done);
+        EXPECT_EQ(c.bytes, want * ss);
+        EXPECT_EQ(c.phys, reinterpret_cast<u64>(buf.data()) + static_cast<u64>(done) * ss);
+        done += want;
     }
-    EXPECT_EQ(std::memcmp(g_disk.data() + 5u * 4096u, buf.data(), buf.size()), 0);
+    EXPECT_EQ(done, count);
+    EXPECT_EQ(std::memcmp(g_disk.data() + 5u * ss, buf.data(), buf.size()), 0);
+}
+
+// The FIS count field is 16 bits and 0 there means 65536: no sector size may
+// yield a cap that truncates.
+void TestSectorCapFitsTheCountField()
+{
+    EXPECT_EQ(AhciMaxSectorsPerXfer(0u), 0u);
+    for (u32 ss = 1u; ss <= kAhciMaxSectorBytes; ss *= 2u)
+    {
+        EXPECT_TRUE(AhciMaxSectorsPerXfer(ss) >= 1u);
+        EXPECT_TRUE(AhciMaxSectorsPerXfer(ss) <= 0xFFFFu);
+        EXPECT_TRUE(static_cast<u64>(AhciMaxSectorsPerXfer(ss)) * ss <= kPrdtMaxBytes);
+    }
 }
 
 // A failed command stops the transfer and reports -1; later chunks are never issued.
 void TestFailureStopsTransfer()
 {
-    void* cookie = MakePort(512u, 1024u);
-    std::vector<u8> buf(24u * 512u, 0xA5u);
+    const u32 cap = AhciMaxSectorsPerXfer(512u);
+    void* cookie = MakePort(512u, 3u * cap);
+    std::vector<u8> buf(3u * static_cast<std::size_t>(cap) * 512u, 0xA5u);
     g_fail_on_cmd = 1u;
-    EXPECT_EQ(AhciBlockWrite(cookie, 0u, 24u, buf.data()), -1);
+    EXPECT_EQ(AhciBlockWrite(cookie, 0u, 3u * cap, buf.data()), -1);
     EXPECT_EQ(g_cmds.size(), 2u);
 }
 
@@ -276,7 +298,9 @@ void TestOneMiBTakesAtMostTwoCommands(u32 sector_size)
 int main()
 {
     TestGptEntriesWrite32Sectors();
-    TestOddCountOn4Kn();
+    TestOddCountSplits(512u);
+    TestOddCountSplits(4096u);
+    TestSectorCapFitsTheCountField();
     TestFailureStopsTransfer();
     TestWholeRequestBounds();
     TestOneMiBTakesAtMostTwoCommands(512u);

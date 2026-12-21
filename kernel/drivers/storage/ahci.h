@@ -197,6 +197,22 @@ constexpr bool AhciLba48RangeValid(u64 lba, u64 count, u64 sector_count)
     return true;
 }
 
+/// Most bytes one READ/WRITE DMA EXT carries; longer requests are split. One
+/// PRDT entry can describe 4 MiB; 1 MiB already makes the per-command overhead
+/// small and keeps one command far inside the 30 s command budget.
+inline constexpr u32 kAhciMaxXferBytes = 1024u * 1024u;
+
+/// Sectors per command for a drive with `sector_size`-byte logical sectors:
+/// the byte cap, and never more than the 16-bit FIS count field can say
+/// without reaching its "0 means 65536" encoding. 0 for a bad sector size.
+constexpr u32 AhciMaxSectorsPerXfer(u32 sector_size)
+{
+    if (sector_size == 0u)
+        return 0u;
+    const u32 sectors = kAhciMaxXferBytes / sector_size;
+    return (sectors > 0xFFFFu) ? 0xFFFFu : sectors;
+}
+
 // AHCI 1.3.1 sec 3.1: Generic Host Control spans 0x00..0x2B (44 bytes); port
 // register banks begin at 0x100 with 0x80 stride (up to 32 ports).
 inline constexpr u64 kAhciBar5MinHeaderBytes = 0x2Cu;

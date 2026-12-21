@@ -236,7 +236,6 @@ constexpr u8 kAtaCmdDataSetManagement = 0x06;
 constexpr u8 kAtaDsmFeatureTrim = 0x01;
 constexpr u16 kAtaDsmRangeBytes = 8;
 constexpr u32 kAtaDsmSectorBytes = 512u;
-constexpr u32 kMaxSectorsPerXfer = 8u;
 constexpr u32 kPrdtIocBit = 1u << 31;
 constexpr u64 kCmdListOffset = 0;
 constexpr u64 kFisOffset = 1024;

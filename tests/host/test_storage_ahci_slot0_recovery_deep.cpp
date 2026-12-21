@@ -166,7 +166,6 @@ constexpr u32 kSstsDetReady = 0x3u;
 constexpr u8 kFisH2dRegister = 0x27;
 constexpr u8 kAtaCmdReadDmaExt = 0x25;
 constexpr u8 kAtaCmdWriteDmaExt = 0x35;
-constexpr u32 kMaxSectorsPerXfer = 8u;
 constexpr u32 kPrdtIocBit = 1u << 31;
 constexpr u64 kCmdListOffset = 0;
 constexpr u64 kCmdTableOffset = 1280;
@@ -409,9 +408,12 @@ struct CachedCtrl
 {
     pci::DeviceAddress addr;
 };
-[[maybe_unused]] CachedCtrl g_ctrls[4] = {};
+CachedCtrl g_ctrls[4] = {};
+Port g_ports[3] = {};
+u32 g_port_count = 0;
+sync::SpinLock g_ahci_bme_lock = {};
 int g_bus_master_offs = 0;
-[[maybe_unused]] bool DisableControllerBusMasterVerified(pci::DeviceAddress)
+bool DisableControllerBusMasterVerified(pci::DeviceAddress)
 {
     ++g_bus_master_offs;
     return true;
@@ -429,6 +431,13 @@ enum class Slot0Recovery : u8
     Stuck,
 };
 #include "asr_slot0_recover.inc"
+int g_bus_master_ons = 0;
+void EnableMmioAndBusMaster(pci::DeviceAddress)
+{
+    ++g_bus_master_ons;
+}
+#include "storage_io_stop_stuck_hba.inc"
+#include "storage_io_enable_bme.inc"
 #include "asr_slot0_failed.inc"
 #include "asr_issue_slot0.inc"
 #include "asr_build_cmd.inc"
@@ -702,13 +711,46 @@ void TestStuckEngineMarksSlotOwned()
     g_comreset_frees_engine = false;
     TBuildWrite(g_port, 10, 1, g_data, 512);
     g_bus_master_offs = 0;
+    // Two other ports: one on the same HBA, one on another.
+    g_ports[0] = Port{};
+    g_ports[0].ctrl_idx = g_port.ctrl_idx;
+    g_ports[0].online = true;
+    g_ports[1] = Port{};
+    g_ports[1].ctrl_idx = g_port.ctrl_idx + 1u;
+    g_ports[1].online = true;
+    g_port_count = 2u;
     EXPECT_FALSE(TIssue(g_port));
+    EXPECT_FALSE(g_ports[0].online); // cannot DMA any more: fail its requests at once
+    EXPECT_TRUE(g_ports[1].online);
+    g_port_count = 0u;
     EXPECT_EQ(g_comresets, 1);
     EXPECT_TRUE(g_port.hba_owns_slot0);
     // Bus mastering is off before the caller gets its buffer back.
     EXPECT_EQ(g_bus_master_offs, 1);
     EXPECT_FALSE(__atomic_load_n(&g_port.online, __ATOMIC_ACQUIRE));
     EXPECT_EQ(g_detaches, 1);
+}
+
+// Bus mastering comes back only once the stuck engine is seen stopped.
+void TestBusMasterStaysOffWhileStuck()
+{
+    Setup(512, HbaMode::Hang);
+    g_ports[0] = Port{};
+    g_ports[0].regs = g_regs;
+    g_ports[0].hba_owns_slot0 = true;
+    g_port_count = 1u;
+    g_bus_master_ons = 0;
+    Raw(g_regs, kPortRegCmd) = Raw(g_regs, kPortRegCmd) | kCmdCr;
+    g_hba.cr_stops = false;
+    EXPECT_FALSE(EnableBusMasterUnlessStuck(0u));
+    EXPECT_EQ(g_bus_master_ons, 0);
+    EXPECT_TRUE(EnableBusMasterUnlessStuck(1u)); // another HBA is not affected
+    EXPECT_EQ(g_bus_master_ons, 1);
+    g_hba.cr_stops = true;
+    Raw(g_regs, kPortRegCmd) = Raw(g_regs, kPortRegCmd) & ~(kCmdCr | kCmdSt);
+    EXPECT_TRUE(EnableBusMasterUnlessStuck(0u));
+    EXPECT_EQ(g_bus_master_ons, 2);
+    g_port_count = 0u;
 }
 
 // S8: the panic writer persists exactly `len` payload bytes and zero-fills
@@ -887,6 +929,7 @@ int main()
     TestTfesRecoversInPlace();
     TestTfesBusyComresetsAndDetaches();
     TestStuckEngineMarksSlotOwned();
+    TestBusMasterStaysOffWhileStuck();
     TestPanicWriterNoOverread512();
     TestPanicWriterNoOverread4096();
     TestRing3MinidumpWriteTakesPortLock();

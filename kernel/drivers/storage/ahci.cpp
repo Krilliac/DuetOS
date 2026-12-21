@@ -121,10 +121,10 @@ constexpr u16 kAtaDsmRangeBytes = 8;
 
 constexpr u32 kAtaIdentifyBytes = 512u;  // IDENTIFY payload is always 512 B
 constexpr u32 kAtaDsmSectorBytes = 512u; // DSM TRIM range block is always 512 B
-constexpr u32 kMaxSectorsPerXfer = 8u;   // 4 KiB at 512 B, 32 KiB at 4Kn
 constexpr u32 kPrdtMaxBytes = 0x400000u; // 4 MiB AHCI PRDT single-entry limit
 // Every command AhciTransferChunked issues fits one PRDT entry.
-static_assert(kMaxSectorsPerXfer * kAhciMaxSectorBytes <= kPrdtMaxBytes, "AHCI chunk exceeds one PRDT entry");
+static_assert(kAhciMaxXferBytes <= kPrdtMaxBytes, "AHCI chunk exceeds one PRDT entry");
+static_assert(AhciMaxSectorsPerXfer(kAhciMaxSectorBytes) != 0u, "AHCI byte cap is below one sector");
 constexpr u32 kPrdtIocBit = 1u << 31;
 
 constexpr u64 kCmdListOffset = 0;     // bytes 0..1023   (1 KiB)
@@ -264,6 +264,9 @@ constinit bool g_ahci_no_disk_write = false;
 constinit u32 g_ahci_in_flight = 0;
 constinit u32 g_ahci_cookie_gen = 0;
 constinit CachedCtrl g_ctrls[kMaxControllers] = {};
+// Makes "mark a port's engine stuck, clear bus mastering" and "no engine is
+// stuck, set bus mastering" exclude each other. Leaf lock.
+constinit sync::SpinLock g_ahci_bme_lock = {};
 // Global AHCI lifecycle mutex serializing Init / Teardown / Hotplug / Health /
 // Suspend / Shutdown against concurrent MMIO dereferences. Lock order:
 // g_ahci_lifecycle_lock -> p.lock -> g_slots_lock. Heartbeat polls use
@@ -1096,6 +1099,38 @@ Slot0Recovery Slot0RecoverLocked(Port& p)
     return Slot0Recovery::Restarted;
 }
 
+// Slot 0's command engine will not halt, so the HBA may still write into the
+// caller's buffer after IssueSlot0 returns. Clear PCI bus mastering, which
+// stops all DMA of the HBA, before the caller gets that buffer back. The HBA's
+// other ports cannot transfer either: they go offline so new requests fail at
+// once instead of after the 30 s command budget. ReattachPortLocked brings
+// them back once no engine is stuck (EnableBusMasterUnlessStuck). Caller holds
+// p.lock; takes the leaf g_ahci_bme_lock. Not for the panic writer, whose only
+// buffer is static.
+void StopStuckHbaDma(Port& p)
+{
+    bool stopped = false;
+    {
+        sync::SpinLockGuard bme_guard(g_ahci_bme_lock);
+        p.hba_owns_slot0 = true;
+        stopped = DisableControllerBusMasterVerified(g_ctrls[p.ctrl_idx].addr);
+    }
+    for (u32 i = 0u; i < g_port_count; ++i)
+    {
+        if (g_ports[i].ctrl_idx == p.ctrl_idx && &g_ports[i] != &p)
+        {
+            __atomic_store_n(&g_ports[i].online, false, __ATOMIC_SEQ_CST);
+        }
+    }
+    if (!stopped)
+    {
+        // A vanished HBA also reads back wrong, and cannot DMA; one that still
+        // answers config cycles but keeps bus mastering on cannot be stopped.
+        core::LogWithValue(core::LogLevel::Error, "drivers/ahci",
+                           "HBA engine stuck and bus mastering not confirmed off; port", p.port_idx);
+    }
+}
+
 // Slot 0 failed (TFES or timeout). Recover the port before IssueSlot0 returns
 // so no later command reuses slot 0 while the HBA may still run the old one.
 // If the engine could not simply be restarted, close admission: the port goes
@@ -1117,6 +1152,10 @@ void Slot0FailedLocked(Port& p)
         __atomic_store_n(&p.online, false, __ATOMIC_SEQ_CST);
         return;
     }
+    if (r == Slot0Recovery::Stuck)
+    {
+        StopStuckHbaDma(p);
+    }
     core::LogWith2Values(core::LogLevel::Error, "drivers/ahci", "slot0 recovery failed; port offline", "port_idx",
                          p.port_idx, "engine_stuck", (r == Slot0Recovery::Stuck) ? 1u : 0u);
     if (__atomic_load_n(&p.online, __ATOMIC_ACQUIRE) || p.block_handle != kBlockHandleInvalid)
@@ -1129,8 +1168,9 @@ void Slot0FailedLocked(Port& p)
 // interrupt path (`allow_irq == true` and controller MSI active) or polling
 // fallback. Clears PxSERR RW1C before issue. On TFES or timeout the port is
 // recovered (Slot0FailedLocked) before returning false, so a false return
-// means the HBA no longer owns slot 0 or the PRDT buffer -- except when
-// p.hba_owns_slot0 is set, in which case the port is offline for good.
+// means the HBA no longer owns slot 0 or the PRDT buffer -- or, when
+// p.hba_owns_slot0 is set, that its bus mastering was cleared and the port is
+// offline until its engine is seen stopped.
 bool IssueSlot0(Port& p, bool allow_irq)
 {
     volatile u8* port = p.regs;
@@ -1358,10 +1398,10 @@ const char* SignatureName(u32 sig)
     }
 }
 
-// Issue a validated transfer as kMaxSectorsPerXfer-sector READ/WRITE DMA EXT
-// commands on slot 0 (C-B18): the per-command cap is a driver limit the
-// block layer does not know, so a 32-sector GPT entries write (or a RAID-1
-// member write) must not fail on it. `buf_phys` covers count * sector_size
+// Issue a validated transfer as READ/WRITE DMA EXT commands of at most
+// AhciMaxSectorsPerXfer sectors (1 MiB) on slot 0 (C-B18): the per-command cap
+// is a driver limit the block layer does not know, so a longer request must
+// not fail on it. `buf_phys` covers count * sector_size
 // contiguous bytes (direct map, already range-checked by the caller). Stops
 // at the first failed command; a failed write may have written the earlier
 // chunks, as any failed multi-sector write may. Caller holds p.lock.
@@ -1371,10 +1411,13 @@ i32 AhciTransferChunked(Port& p, bool write, u64 lba, u32 count, mm::PhysAddr bu
         return -1;
     const u8 ata_cmd = write ? kAtaCmdWriteDmaExt : kAtaCmdReadDmaExt;
     const bool ioc = ControllerUsesMsi(p.ctrl_idx);
+    const u32 max_chunk = AhciMaxSectorsPerXfer(p.sector_size);
+    if (max_chunk == 0u)
+        return -1;
     u32 done = 0u;
     while (done < count)
     {
-        const u32 chunk = (count - done < kMaxSectorsPerXfer) ? (count - done) : kMaxSectorsPerXfer;
+        const u32 chunk = (count - done < max_chunk) ? (count - done) : max_chunk;
         const u64 offset = static_cast<u64>(done) * p.sector_size;
         const u32 chunk_bytes = chunk * p.sector_size;
         BuildCmd(p, ata_cmd, lba + done, static_cast<u16>(chunk), buf_phys + offset, chunk_bytes, write, ioc);
@@ -1848,6 +1891,25 @@ void EnableMmioAndBusMaster(pci::DeviceAddress addr)
         const u32 new_dword = (dword & 0xFFFF0000u) | new_cmd;
         pci::PciConfigWrite32(addr, 0x04, new_dword);
     }
+}
+
+// EnableMmioAndBusMaster for an HBA that was already in use: refused while a
+// port's engine that would not stop is still running, because its last command
+// may still point at memory that was handed back (StopStuckHbaDma).
+bool EnableBusMasterUnlessStuck(u32 ctrl_idx)
+{
+    sync::SpinLockGuard bme_guard(g_ahci_bme_lock);
+    for (u32 i = 0u; i < g_port_count; ++i)
+    {
+        const Port& p = g_ports[i];
+        if (p.ctrl_idx == ctrl_idx && p.hba_owns_slot0 && p.regs != nullptr &&
+            (Reg(p.regs, kPortRegCmd) & kCmdCr) != 0u)
+        {
+            return false;
+        }
+    }
+    EnableMmioAndBusMaster(g_ctrls[ctrl_idx].addr);
+    return true;
 }
 
 // DP-20: claim the HBA's DMA identity before bus mastering is enabled and
@@ -2541,7 +2603,17 @@ void AhciSuspendResume()
                 pci::PciConfigWrite32(cc.addr, 0x24, lo);
             }
         }
-        EnableMmioAndBusMaster(cc.addr);
+        if (!EnableBusMasterUnlessStuck(c))
+        {
+            // Its ports stay offline; the hotplug poll retries them.
+            KLOG_WARN_V("drivers/ahci", "resume: port engine still stuck, HBA stays without bus mastering; ctrl", c);
+            for (u32 i = 0u; i < g_port_count; ++i)
+            {
+                if (g_ports[i].ctrl_idx == c)
+                    g_ports[i].suspended_online = false;
+            }
+            continue;
+        }
         if (Reg(cc.mmio, kHbaRegCap) != kMmioGone)
         {
             Reg(cc.mmio, kHbaRegGhc) = (Reg(cc.mmio, kHbaRegGhc) | kGhcAe) & ~kGhcIe;
@@ -2791,6 +2863,12 @@ bool ReattachPortLocked(Port& p)
             return true;
         (void)DetachPortLocked(p, "reattach-stale");
     }
+    else if (p.block_handle != kBlockHandleInvalid)
+    {
+        // Taken offline without a detach (StopStuckHbaDma, a failed resume):
+        // retire the old handle, or the reattach below would register a second.
+        (void)DetachPortLocked(p, "reattach-offline");
+    }
     if (p.regs == nullptr)
     {
         if (p.ctrl_idx < kMaxControllers && g_ctrls[p.ctrl_idx].active && g_ctrls[p.ctrl_idx].mmio != nullptr &&
@@ -2833,6 +2911,10 @@ bool ReattachPortLocked(Port& p)
         return false;
     }
     p.hba_owns_slot0 = false;
+    if (!EnableBusMasterUnlessStuck(p.ctrl_idx))
+    {
+        return false; // another port of this HBA is still stuck: no DMA yet
+    }
     if (!AhciDmaReachable(p, p.scratch_phys, mm::kPageSize))
     {
         core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "reattach: scratch page not in the DMA domain idx",
@@ -3135,12 +3217,7 @@ u64 PanicWriteChunked(Port& p, u64 base_lba, const u8* bytes, u64 len, u64 reser
         return 0;
     }
     const u32 ss = p.sector_size;
-    u32 sectors_per_cmd = kPanicBounceBytes / ss;
-    if (sectors_per_cmd > kMaxSectorsPerXfer)
-    {
-        sectors_per_cmd = kMaxSectorsPerXfer;
-    }
-    const u32 max_chunk_bytes = sectors_per_cmd * ss;
+    const u32 max_chunk_bytes = (kPanicBounceBytes / ss) * ss;
     const mm::PhysAddr bounce_phys = mm::VirtToPhys(g_panic_bounce);
     if (!AhciDmaAddrSupported(bounce_phys, kPanicBounceBytes, ControllerSupports64BitDma(p.ctrl_idx)) ||
         !AhciDmaReachable(p, bounce_phys, kPanicBounceBytes))

@@ -152,12 +152,20 @@ needed for "files survive a power cut" — that bar is cleared.
   (6-byte LBA + 2-byte count, up to 64 per 512-byte payload
   sector) and issues the command on slot 0. ACS-4 §7.11.
 - **Any transfer length (C-B18).** One READ/WRITE DMA EXT command
-  carries at most 8 sectors (`kMaxSectorsPerXfer`); `AhciBlockRead` /
-  `AhciBlockWrite` split a longer request into 8-sector commands on
-  slot 0 (`AhciTransferChunked`) instead of failing it, so the GPT
-  installer's 32-sector entries writes and RAID member I/O work on SATA.
-  A failed write may have written its earlier chunks. Host test:
+  carries at most 1 MiB (`kAhciMaxXferBytes`; it was 8 sectors), in one
+  PRDT entry; `AhciBlockRead` / `AhciBlockWrite` split a longer request
+  into such commands on slot 0 (`AhciTransferChunked`). A failed write
+  may have written its earlier chunks. A buffer the block layer has to
+  bounce still arrives in 64 KiB pieces. Host test:
   `tests/host/test_storage_ahci_chunked_xfer_w3u_c1.cpp`.
+- **Stuck engine.** The PRDT points at the caller's memory, so a command
+  whose engine will not halt (PxCMD.CR stays set after a COMRESET) must
+  not outlive the request. `StopStuckHbaDma` clears PCI bus mastering
+  before `IssueSlot0` returns and takes the HBA's other ports offline;
+  the hotplug poll and resume turn bus mastering back on only once no
+  engine on that HBA is stuck (`EnableBusMasterUnlessStuck`). Proven on a
+  model only: QEMU has no way to wedge the engine. Host test:
+  `tests/host/test_storage_ahci_slot0_recovery_deep.cpp`.
 
 **Shutdown and suspend (L03).** `AhciShutdownPrepare` (a `ControllerOff`
 shutdown hook) takes each online port offline under its port lock (a 2 s

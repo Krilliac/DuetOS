@@ -21,4 +21,7 @@ if(NOT MSVC)
     # QuiesceDevice wakes the slot owners; hand its two older harnesses the body.
     host_kernel_function(virtio_blk_dp19 drivers/virtio/virtio_blk.cpp "void WakeSlotOwners" vbd_wake_slot_owners)
     host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "void WakeSlotOwners" w3uc2_wake_slot_owners)
+    # An HBA whose engine will not halt loses bus mastering until it does.
+    host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "void StopStuckHbaDma" storage_io_stop_stuck_hba)
+    host_kernel_function(storage_ahci_slot0_recovery_deep drivers/storage/ahci.cpp "bool EnableBusMasterUnlessStuck" storage_io_enable_bme)
 endif()
