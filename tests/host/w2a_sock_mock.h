@@ -15,6 +15,9 @@
 #define W2A_SOP_RECVFROM 7
 #define W2A_SOP_CLOSE 9
 #define W2A_SOP_RESOLVE_A 12
+#define W2A_SOP_SETOPT 19
+
+#define W2A_SEG_MAX 64
 
 typedef struct
 {
@@ -31,7 +34,18 @@ typedef struct
     const char* reply;
     unsigned long reply_len;
     unsigned long reply_pos;
+    /* segmented reply (used when seg_count > 0): each recv returns at most
+     * one segment, and once all are drained recv returns recv_end (0 = the
+     * peer closed, negative = the kernel's errno). */
+    const char* seg[W2A_SEG_MAX];
+    int seg_count;
+    int seg_idx;
+    unsigned long seg_off;
+    long long recv_end;
     /* observations */
+    int setopt_count;
+    long long setopt_name[16];
+    long long setopt_value[16];
     char wire[8192];
     unsigned long wire_len;
     unsigned char last_sockaddr[16];
@@ -56,10 +70,27 @@ static inline void w2a_sock_set_reply(const char* reply)
     g_w2a_sock.reply_pos = 0;
 }
 
+static inline void w2a_sock_add_segment(const char* seg)
+{
+    if (g_w2a_sock.seg_count < W2A_SEG_MAX)
+        g_w2a_sock.seg[g_w2a_sock.seg_count++] = seg;
+}
+
+/* Last value set for Winsock option `name`, or -1 when it was never set. */
+static inline long long w2a_sock_option(long long name)
+{
+    long long v = -1;
+    for (int i = 0; i < g_w2a_sock.setopt_count && i < 16; ++i)
+    {
+        if (g_w2a_sock.setopt_name[i] == name)
+            v = g_w2a_sock.setopt_value[i];
+    }
+    return v;
+}
+
 static inline long long w2a_sock_op(long long op, long long a1, long long a2, long long a3, long long a4, long long a5)
 {
     (void)a1;
-    (void)a4;
     (void)a5;
     if (op >= 0 && op < 32)
         ++g_w2a_sock.op_count[op];
@@ -92,8 +123,35 @@ static inline long long w2a_sock_op(long long op, long long a1, long long a2, lo
         g_w2a_sock.wire[g_w2a_sock.wire_len] = 0;
         return (long long)n;
     }
+    case W2A_SOP_SETOPT:
+        if (g_w2a_sock.setopt_count < 16)
+        {
+            g_w2a_sock.setopt_name[g_w2a_sock.setopt_count] = a3;
+            g_w2a_sock.setopt_value[g_w2a_sock.setopt_count] = a4;
+            ++g_w2a_sock.setopt_count;
+        }
+        return 0;
     case W2A_SOP_RECVFROM:
     {
+        if (g_w2a_sock.seg_count > 0)
+        {
+            if (g_w2a_sock.seg_idx >= g_w2a_sock.seg_count)
+                return g_w2a_sock.recv_end;
+            const char* seg = g_w2a_sock.seg[g_w2a_sock.seg_idx] + g_w2a_sock.seg_off;
+            unsigned long n_seg = (unsigned long)strlen(seg);
+            if (n_seg > (unsigned long)a3)
+            {
+                n_seg = (unsigned long)a3;
+                g_w2a_sock.seg_off += n_seg;
+            }
+            else
+            {
+                ++g_w2a_sock.seg_idx;
+                g_w2a_sock.seg_off = 0;
+            }
+            memcpy((void*)(unsigned long long)a2, seg, n_seg);
+            return (long long)n_seg;
+        }
         if (!g_w2a_sock.reply)
             return 0;
         unsigned long room = (unsigned long)a3;

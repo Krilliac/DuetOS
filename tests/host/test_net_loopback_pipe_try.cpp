@@ -17,6 +17,7 @@
 #include "ipc/pipe_pool.h"
 #include "net/socket.h"
 #include "net/stack.h"
+#include "time/tick.h"
 
 #include <cstdio>
 #include <cstring>
@@ -288,6 +289,23 @@ void TestRecvNeverParks()
     ClosePair(pr);
 }
 
+// DP-03: SO_RCVTIMEO bounds a loopback recv too (it parked in the blocking
+// pipe read and never came back).
+void TestRecvTimeoutBoundsLoopback()
+{
+    const Pair pr = MakePair(40603);
+    if (pr.server < 0)
+        return;
+    u8 buf[16] = {};
+    Reset();
+    SocketSetRecvTimeout(static_cast<u32>(pr.server), 20);
+    duetos::time::g_host_tick_step = 1;
+    CHECK(SocketRecvStream(static_cast<u32>(pr.server), buf, sizeof(buf)) == -110);
+    CHECK(g_blocking_parks == 0u);
+    duetos::time::g_host_tick_step = 0;
+    ClosePair(pr);
+}
+
 } // namespace
 
 int main()
@@ -295,6 +313,7 @@ int main()
     NetStackInit();
     TestSendNeverParks();
     TestRecvNeverParks();
+    TestRecvTimeoutBoundsLoopback();
     if (g_failures != 0)
     {
         std::fprintf(stderr, "test_net_loopback_pipe_try: %d failure(s)\n", g_failures);

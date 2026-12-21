@@ -10795,7 +10795,7 @@ if(NOT MSVC)
     if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         list(APPEND _dp_win32_c_flags -Wno-builtin-declaration-mismatch)
     endif()
-    foreach(_dpw advapi32 advapi32_32 ntdll_32 winhttp kernel32_32 steam steam_32
+    foreach(_dpw advapi32 advapi32_32 ntdll_32 winhttp wininet kernel32_32 steam steam_32
                  kernel32_sync kernel32_locale kernel32_io kernel32_fs kernel32_core kernel32_mod)
         add_executable(test_dp_win32_${_dpw} test_dp_win32_${_dpw}.c)
         target_compile_options(test_dp_win32_${_dpw} PRIVATE ${_dp_win32_c_flags})
@@ -10830,6 +10830,9 @@ if(NOT MSVC)
         target_compile_options(test_dp_${_dpn} PRIVATE ${_dp_win32_c_flags})
         add_test(NAME dp_${_dpn} COMMAND test_dp_${_dpn})
     endforeach()
+    # DP-03: the handle-allocation cases run threads.
+    target_link_libraries(test_dp_win32_winhttp PRIVATE Threads::Threads)
+    target_link_libraries(test_dp_win32_wininet PRIVATE Threads::Threads)
 endif()
 
 # Wave 9 LG-native-libc (B36/U18 + B39/U16/U17): kernel ProcessExitTimeSnapshot,

@@ -35,14 +35,18 @@ static int ws2op3(int op, int a1, int a2, int a3)
     (void)a3;
     return g_next_rv;
 }
+static int g_setopt_name;
+static int g_setopt_value;
 static int ws2op5(int op, int a1, int a2, int a3, int a4, int a5)
 {
-    (void)op;
     (void)a1;
     (void)a2;
-    (void)a3;
-    (void)a4;
     (void)a5;
+    if (op == 19) /* kSockOpSetOpt: level, name, value */
+    {
+        g_setopt_name = a3;
+        g_setopt_value = a4;
+    }
     return g_next_rv;
 }
 static void ws2_sleep_ms(unsigned int ms)
@@ -129,6 +133,14 @@ static void test_datagram_failures(void)
     W2A_EXPECT(recvfrom(3, (void*)0, 4, 0, (void*)0, (INT*)0) == 4);
 }
 
+static void test_timeout_options(void)
+{
+    DWORD ms = 200;
+    g_next_rv = 0;
+    W2A_EXPECT(setsockopt(3, 0xFFFF, 0x1006, &ms, sizeof(ms)) == 0);
+    W2A_EXPECT(g_setopt_name == 0x1006 && g_setopt_value == 200);
+}
+
 static void test_iphlpapi(void)
 {
     ULONG size = 15000;
@@ -143,6 +155,7 @@ int main(void)
     test_fd_isset();
     test_select();
     test_datagram_failures();
+    test_timeout_options();
     test_iphlpapi();
     return w2a_finish("dp_ws2_32_32_layout");
 }

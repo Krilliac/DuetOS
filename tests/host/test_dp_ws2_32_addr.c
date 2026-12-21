@@ -9,12 +9,20 @@
 #define DUETOS_WS2_32_HOST_HEAP 1
 
 static unsigned int g_resolve_calls;
+static long long g_setopt_name;
+static long long g_setopt_value;
 static long long ws2_op(long long op, long long a1, long long a2, long long a3, long long a4, long long a5)
 {
     (void)a1;
-    (void)a3;
-    (void)a4;
     (void)a5;
+    if (op == 19) /* kSockOpSetOpt: level, name, value */
+    {
+        g_setopt_name = a3;
+        g_setopt_value = a4;
+        return 0;
+    }
+    if (op == 20) /* kSockOpGetOpt */
+        return 250;
     if (op == 12) /* kSockOpResolveA: answer 93.184.216.34 */
     {
         static const unsigned char ip[4] = {93, 184, 216, 34};
@@ -127,8 +135,24 @@ static void test_wsadata_and_fdset(void)
     W2A_EXPECT(__WSAFDIsSet(5, &set) == 0);
 }
 
+/* SO_RCVTIMEO / SO_SNDTIMEO reach the kernel socket (they used to be
+ * accepted and dropped, so a silent peer hung recv for good). */
+static void test_timeout_options(void)
+{
+    DWORD ms = 200;
+    W2A_EXPECT(setsockopt(3, 0xFFFF, 0x1006, &ms, sizeof(ms)) == 0);
+    W2A_EXPECT(g_setopt_name == 0x1006 && g_setopt_value == 200);
+    ms = 300;
+    W2A_EXPECT(setsockopt(3, 0xFFFF, 0x1005, &ms, sizeof(ms)) == 0);
+    W2A_EXPECT(g_setopt_name == 0x1005 && g_setopt_value == 300);
+    INT out = 0;
+    INT len = sizeof(out);
+    W2A_EXPECT(getsockopt(3, 0xFFFF, 0x1006, &out, &len) == 0 && out == 250);
+}
+
 int main(void)
 {
+    test_timeout_options();
     test_inet_addr();
     test_inet_pton_ntop();
     test_getaddrinfo();
