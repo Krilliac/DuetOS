@@ -111,7 +111,9 @@ typedef struct
     duet_http_body body;
     int rxlen;
     int rxpos;
-    unsigned char rxbuf[4096];
+    /* One recv returns at most 1500 bytes (the kernel's stage buffer); a larger
+     * buffer only pushes the image past its 64 KiB preferred-base window. */
+    unsigned char rxbuf[2048];
 } WinHttpSlot;
 
 static WinHttpSlot g_whttp_pool[WHTTP_POOL_SIZE];
