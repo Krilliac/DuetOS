@@ -198,8 +198,10 @@ live `DrawFn` / mouse routing in
 - **`TabStrip`** (`tab_strip.*`) — Chrome-style tabs with shrink-fit
   layout, dual-accent favicon chips, and new-tab/close hit-testing. One
   live page at a time (real per-tab render contexts are Phase 3).
-- **`Omnibox`** (`omnibox.*`) — the unified URL/search field + the toolbar
-  control geometry (nav / pill / Ask / Library / menu). A typed URL without a
+- **`Omnibox`** (`omnibox.*`) — the toolbar control geometry (nav / pill /
+  Ask / Library / menu) of the unified URL/search field. The text in it is
+  edited through `apps/text_edit_core.h` (see **Address bar and keys** below).
+  A typed URL without a
   scheme is fetched over HTTPS (port 443) via `OmniboxNormalizeUrl`
   (`omnibox_classify.h`); `localhost`, IPv4 literals and an explicit `:80` use
   HTTP; type `http://` for a cleartext site. A TLS failure is reported, never
@@ -220,7 +222,63 @@ live `DrawFn` / mouse routing in
 - **`tokens.h`** — the "DuetOS touch" motif set (corner radii, soft-shadow
   tiers, dual-accent palette).
 
-**GAPs (Phase 1):** ASCII glyph fallbacks (no `✦`/`◁`/`▤` glyphs yet); a
+### Address bar and keys
+
+The address bar is a one-line editor over `g_state.url`:
+[`kernel/apps/text_edit_core.h`](../../kernel/apps/text_edit_core.h)
+(`LineEdit`) holds the caret, the selection and the scroll position; it is
+header-only and has no browser dependency, so other one-line fields can use it.
+It accepts printable ASCII only, so a pasted line break or tab never reaches
+the buffer, and it stops at the buffer's capacity (`kUrlCap`).
+
+| Key | In the address bar |
+|-----|--------------------|
+| Left / Right / Home / End | move the caret; with Shift, extend the selection |
+| Backspace / Delete | remove the selection, else the character before / after the caret |
+| Ctrl+A / Ctrl+C / Ctrl+X / Ctrl+V | select all / copy / cut / paste (the desktop clipboard) |
+| Enter | navigate, search, or ask the Assistant |
+| Esc | put back the address the bar showed before the edit; stops a page that is still loading |
+
+A click on the bar, Ctrl+L, Tab / U, Ctrl+T and the `+` button focus it with the
+whole address selected, so typing replaces the address. A second click places
+the caret. Outside the bar, Ctrl+C copies the page address and Esc stops a
+load.
+
+Every key first goes through `RouteBrowserKey`
+([`key_route.h`](../../kernel/apps/browser/key_route.h)), one pure decision
+taken before the older per-mode code: a focused text field gets the text keys,
+the start page has no one-letter shortcuts (a character typed there starts an
+address), and a Ctrl chord never types its letter. The one-letter shortcuts
+(`b` `f` `r` `h` `l` `m` `s` `t` `w` `j` `k` `n`) work on a loaded page and on
+the error page only. The key loop in `kernel/core/boot_tasks.cpp` hands the
+Browser every Ctrl chord plus Left / Right / Delete through `BrowserFeedKey`.
+
+Chrome text is drawn with the 8 px console font and the framebuffer has no
+clip rectangle, so every string is cut to its box first
+([`text_fit.h`](../../kernel/apps/browser/text_fit.h)): one line is elided
+with `..`, a block (the address on the error and loading pages) is wrapped.
+
+### Page canvas
+
+A page is painted on its own canvas, not on the browser's window colour: white
+with the engine's black default text, unless the page sets a background on
+`<html>` or, when `<html>` has none, on `<body>`
+([`page_canvas.h`](../../kernel/apps/browser/page_canvas.h)). That colour
+covers the whole canvas, below the end of the content too. `RelayoutFromDoc`
+computes it with the display list and keeps it per tab. The CSS colour function
+`light-dark(a, b)` resolves to `a`: the browser always renders the light
+scheme.
+
+Tests: `test_text_edit_core`, `test_browser_omnibox_keys`,
+`test_browser_page_canvas`, and check 1 of `OmniboxSelfTest` at boot. Home and
+End reach the bar from a USB keyboard through the HID navigation-key mapping
+([Input](../drivers/Input.md), `test_hid_keyboard_nav_keys`).
+
+**GAPs (Phase 1):** the Assistant's question line has no caret or selection
+(paste appends; Ctrl+A / C / X do nothing there); the address bar has no mouse
+drag selection, word jumps or undo; there is no framebuffer clip rectangle, so
+the privileged-origin dialog (fixed 520 px) can still extend past a narrower
+window. ASCII glyph fallbacks (no `✦`/`◁`/`▤` glyphs yet); a
 docked surface overlays the content instead of reflowing it, and the
 drag/snap gesture + ghost preview aren't wired (the `DockSurface` model
 supports both); no real multi-tab engine. The assistant dock now has a
@@ -258,9 +316,7 @@ Tests: `test_browser_assistant_fixes`, `test_apps_browser_wave12`,
 
 Known limits: the summary reads the fetched source, not the script-modified
 DOM. Web engine, seen in a VM on 2026-12-21: a large page opened in a second tab
-painted blank (those tabs get 512 KiB render arenas, the likely cause), and the
-default black text is hard to read on the dark canvas when a page sets no
-background.
+painted blank (those tabs get 512 KiB render arenas, the likely cause).
 
 ## Known limits (greppable `// GAP:`)
 

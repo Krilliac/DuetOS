@@ -173,7 +173,8 @@ void TestFitTextNeverExceedsItsCells()
 // The address is wrapped: every line fits, and no character is lost.
 void TestWrapKeepsEveryLineInsideAndLosesNothing()
 {
-    const char url[] = "https://example.comen.wikipedia.org/wiki/Operating_systemen.wikipedia.org/wiki/Operating_system";
+    const char url[] =
+        "https://example.comen.wikipedia.org/wiki/Operating_systemen.wikipedia.org/wiki/Operating_system";
     for (u32 cells : {1u, 7u, 20u, 77u, 200u})
     {
         std::string joined;

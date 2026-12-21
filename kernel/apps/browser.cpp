@@ -34,14 +34,18 @@
 #include "apps/browser/assistant_backend.h"
 #include "apps/browser/dock_surface.h"
 #include "apps/browser/favicon.h"
+#include "apps/browser/key_route.h"
 #include "apps/browser/omnibox.h"
 #include "apps/browser/omnibox_classify.h"
+#include "apps/browser/page_canvas.h"
 #include "apps/browser/page_source.h"
 #include "apps/browser/priv_exec.h"
 #include "apps/browser/privileged/origin_predicate.h"
 #include "apps/browser/start_page.h"
 #include "apps/browser/tab_strip.h"
+#include "apps/browser/text_fit.h"
 #include "apps/browser/tokens.h"
+#include "apps/text_edit_core.h"
 #include "apps/user_scope.h"
 #include "crypto/asn1.h"
 #include "crypto/sha256.h"
@@ -168,6 +172,9 @@ struct State
     // re-lays the page out when the live body band no longer matches.
     u32 render_layout_w;
     u32 render_layout_h;
+    // Colour behind the page (0x00RRGGBB): white unless <html> / <body> set
+    // one (apps/browser/page_canvas.h). Set with render_dl by RelayoutFromDoc.
+    u32 render_canvas_rgb;
     volatile bool render_ready;
 
     // True when the most recent fetch ENDED IN FAILURE (bad URL, DNS,
@@ -362,6 +369,13 @@ TabStrip g_tabs;
 // Unified omnibox + the two dockable surfaces (Assistant / Library) + the
 // new-tab start page (shell redesign Phase 1).
 Omnibox g_omni;
+// Address bar editing: caret, selection and scroll over g_state.url
+// (apps/text_edit_core.h). CompositorLock-protected, like g_state.
+constinit duetos::apps::LineEdit g_url_edit{};
+// What the bar showed when it took focus; Esc puts it back.
+constinit char g_url_before_edit[kUrlCap] = {};
+// The address text starts this far into the pill (after the lock / globe).
+constexpr u32 kPillTextInset = 28U;
 DockSurface g_assistant;
 DockSurface g_library;
 StartPage g_startpage;
@@ -429,6 +443,7 @@ struct TabRuntime
     u32 render_viewport_w = 0;
     u32 render_layout_w = 0;
     u32 render_layout_h = 0;
+    u32 render_canvas_rgb = 0x00FFFFFFu;
     bool render_ready = false;
     bool last_fetch_failed = false;
 
@@ -470,6 +485,7 @@ struct TabRuntime
         render_viewport_w = 0;
         render_layout_w = 0;
         render_layout_h = 0;
+        render_canvas_rgb = 0x00FFFFFFu;
         render_ready = false;
         last_fetch_failed = false;
         page_ctx = nullptr;
@@ -598,6 +614,7 @@ void SaveActiveTabRuntime(u32 tab_id)
     tr->render_viewport_w = g_state.render_viewport_w;
     tr->render_layout_w = g_state.render_layout_w;
     tr->render_layout_h = g_state.render_layout_h;
+    tr->render_canvas_rgb = g_state.render_canvas_rgb;
     tr->render_ready = g_state.render_ready;
     tr->last_fetch_failed = g_state.last_fetch_failed;
     tr->page_ctx = g_state.page_ctx;
@@ -638,6 +655,7 @@ bool RestoreTabRuntime(u32 tab_id)
     g_state.render_viewport_w = tr->render_viewport_w;
     g_state.render_layout_w = tr->render_layout_w;
     g_state.render_layout_h = tr->render_layout_h;
+    g_state.render_canvas_rgb = tr->render_canvas_rgb;
     g_state.render_ready = tr->render_ready;
     g_state.last_fetch_failed = tr->last_fetch_failed;
     g_state.page_ctx = tr->page_ctx;
@@ -958,6 +976,28 @@ void StrAppend(char* dst, u32 cap, const char* src)
 void StatusSet(const char* msg)
 {
     StrCopyCap(g_state.status, kStatusCap, msg);
+}
+
+// The address bar's edit state, attached to g_state.url. Navigation, a tab
+// switch and logout rewrite that buffer directly, so the length is re-read and
+// the caret / selection pulled back inside the text on every use.
+duetos::apps::LineEdit& UrlBar()
+{
+    u32 len = 0;
+    while (len + 1 < kUrlCap && g_state.url[len] != '\0')
+        ++len;
+    g_state.url_len = len;
+    g_url_edit.text = g_state.url;
+    g_url_edit.cap = kUrlCap;
+    g_url_edit.len = len;
+    g_url_edit.Clamp();
+    return g_url_edit;
+}
+
+// Publish an edit: the rest of the browser reads g_state.url_len.
+void UrlBarCommit()
+{
+    g_state.url_len = g_url_edit.len;
 }
 
 // ---------------------------------------------------------------
@@ -4175,6 +4215,8 @@ bool RelayoutFromDoc(duetos::web::Node* doc, u32 viewport_w, ImagePrewarm images
     }
 
     duetos::web::JsDomContextSetLayout(geo_ctx, dl, &styles, g_state.scroll_y);
+    const duetos::web::Color canvas = PageCanvasColor(doc, styles);
+    g_state.render_canvas_rgb = (static_cast<u32>(canvas.r) << 16) | (static_cast<u32>(canvas.g) << 8) | canvas.b;
     g_state.render_dl = dl;
     g_state.render_total_h = DisplayListHeight(*dl);
     g_state.render_viewport_w = viewport_w;
@@ -4190,6 +4232,7 @@ bool RelayoutFromDoc(duetos::web::Node* doc, u32 viewport_w, ImagePrewarm images
     tr->render_viewport_w = g_state.render_viewport_w;
     tr->render_layout_w = g_state.render_layout_w;
     tr->render_layout_h = g_state.render_layout_h;
+    tr->render_canvas_rgb = g_state.render_canvas_rgb;
     tr->render_ready = true;
     tr->link_count = g_state.link_count;
     for (u32 i = 0u; i < g_state.link_count && i < kLinkRectCap; ++i)
@@ -4829,6 +4872,49 @@ void FetchAndStoreActiveTabFavicon(u32 epoch, const char* page_url)
 // DrawFn). RefreshUrlBarText composes the URL bar text from
 // g_state.url + the mode-driven '_' caret each frame.
 
+// Chrome text, bounded. The framebuffer has no clip rectangle, so a string
+// longer than its box would run over the window edge onto the desktop: every
+// console-font string the browser draws is cut to its cells first
+// (apps/browser/text_fit.h). `right` / `bottom` are the first pixels the text
+// may not touch.
+constexpr u32 kChromeLineCap = 128U; // cells; wider boxes elide at this
+
+// One line at (x, y), elided with ".." before `right`.
+void DrawTextFit(u32 x, u32 y, const char* s, u32 right, u32 bottom, u32 fg, u32 bg)
+{
+    if (y + duetos::drivers::video::kGlyphHeight > bottom)
+        return;
+    char line[kChromeLineCap];
+    if (FitText(s, CellsBetween(x, right), line, sizeof(line)) > 0)
+        FramebufferDrawString(x, y, line, fg, bg);
+}
+
+// A block at (x, y): wrapped before `right` (a URL breaks mid-run), at most
+// `maxLines` lines `lineH` apart, the last one elided when text is left over.
+// Returns the y below the last line drawn.
+u32 DrawTextWrapped(u32 x, u32 y, const char* s, u32 right, u32 bottom, u32 maxLines, u32 lineH, u32 fg, u32 bg)
+{
+    const u32 cells = CellsBetween(x, right);
+    u32 pos = 0;
+    for (u32 n = 0; n < maxLines && s[pos] != '\0' && y + duetos::drivers::video::kGlyphHeight <= bottom; ++n)
+    {
+        char line[kChromeLineCap];
+        u32 next = pos;
+        if (n + 1 == maxLines)
+            FitText(s + pos, cells, line, sizeof(line));
+        else
+            next = WrapNextLine(s, pos, cells, line, sizeof(line));
+        if (line[0] == '\0')
+            break;
+        FramebufferDrawString(x, y, line, fg, bg);
+        y += lineH;
+        if (next == pos)
+            break;
+        pos = next;
+    }
+    return y;
+}
+
 void DrawBody(u32 cx, u32 cy, u32 cw, u32 ch, u32 fg, u32 bg)
 {
     // DrawBody now receives the reflowed content rect (below tab strip /
@@ -4851,30 +4937,36 @@ void DrawBody(u32 cx, u32 cy, u32 cw, u32 ch, u32 fg, u32 bg)
 
     if (!g_state.render_ready || g_state.render_dl == nullptr)
     {
+        // Text stays inside the body band: 8 px short of its right edge
+        // and above the footer.
+        const u32 text_right = (cw > 16u) ? cx + cw - 8u : cx;
+        const u32 text_bottom = cy + top_reserved + view_h;
+        constexpr u32 kLineH = 14u;
         if (g_state.fetch_in_flight)
         {
             const u32 lx = cx + 8;
-            const u32 ly = cy + top_reserved + 8;
-            FramebufferDrawString(lx, ly, "Loading...", fg, bg);
-            FramebufferDrawString(lx, ly + 18, g_state.url, fg, bg);
-            FramebufferDrawString(lx, ly + 36, g_state.status, fg, bg);
+            u32 ly = cy + top_reserved + 8;
+            DrawTextFit(lx, ly, "Loading...", text_right, text_bottom, fg, bg);
+            ly = DrawTextWrapped(lx, ly + 18, g_state.url, text_right, text_bottom, 4u, kLineH, fg, bg);
+            DrawTextWrapped(lx, ly + 4, g_state.status, text_right, text_bottom, 3u, kLineH, fg, bg);
         }
         else if (g_state.last_fetch_failed)
         {
             // Clear, in-page failure state instead of a blank "(no content)"
             // or a silent revert to the start page. g_state.status already
-            // carries the specific reason (DNS / TCP / TLS-cert / HTTP).
+            // carries the specific reason (DNS / TCP / TLS-cert / HTTP). The
+            // address is wrapped: it can be far longer than the window is wide.
             const u32 ex = cx + 8;
-            const u32 ey = cy + top_reserved + 8;
-            FramebufferDrawString(ex, ey, "Couldn't load this page", fg, bg);
-            FramebufferDrawString(ex, ey + 18, g_state.url, fg, bg);
-            FramebufferDrawString(ex, ey + 36, g_state.status, fg, bg);
-            FramebufferDrawString(ex, ey + 60, "Press R to retry, or edit the address bar to try another site.", fg,
-                                  bg);
+            u32 ey = cy + top_reserved + 8;
+            DrawTextFit(ex, ey, "Couldn't load this page", text_right, text_bottom, fg, bg);
+            ey = DrawTextWrapped(ex, ey + 18, g_state.url, text_right, text_bottom, 4u, kLineH, fg, bg);
+            ey = DrawTextWrapped(ex, ey + 4, g_state.status, text_right, text_bottom, 3u, kLineH, fg, bg);
+            DrawTextWrapped(ex, ey + 10, "Press R to retry, or edit the address bar to try another site.", text_right,
+                            text_bottom, 3u, kLineH, fg, bg);
         }
         else
         {
-            FramebufferDrawString(cx + 4, cy + top_reserved + 4, "(no content)", fg, bg);
+            DrawTextFit(cx + 4, cy + top_reserved + 4, "(no content)", text_right, text_bottom, fg, bg);
         }
         duetos::drivers::video::WindowScrollbarSurface s{};
         s.present = false;
@@ -4903,8 +4995,9 @@ void DrawBody(u32 cx, u32 cy, u32 cw, u32 ch, u32 fg, u32 bg)
     pm.glyphH = 16;
     pm.baseFontPx = 16;
 
-    // Background = the browser client tone (0xRRGGBBAA, opaque).
-    const u32 bg_rgba = (bg << 8) | 0xFFu;
+    // Background = the page's own canvas colour (0xRRGGBBAA, opaque), never
+    // the browser's window tone: the engine's default text is black.
+    const u32 bg_rgba = (g_state.render_canvas_rgb << 8) | 0xFFu;
     // Lookup-only provider: DrawBody runs under CompositorLock.
     duetos::web::PaintToWindow(*g_state.render_dl, g_canvas, canvas_w, canvas_h, g_state.scroll_y, pm, ImageLookupFn,
                                nullptr, cx, cy + top_reserved, bg_rgba);
@@ -4979,10 +5072,12 @@ void DrawList(u32 cx, u32 cy, u32 cw, u32 ch, const char* title, char list[][kUr
               u32 bg)
 {
     const auto pal = ActiveBrowserPalette();
-    FramebufferDrawString(cx + 4, cy + 4, title, fg, bg);
+    const u32 right = (cw > 8u) ? cx + cw - 4u : cx;
+    const u32 bottom = cy + ch;
+    DrawTextFit(cx + 4, cy + 4, title, right, bottom, fg, bg);
     if (count == 0)
     {
-        FramebufferDrawString(cx + 4, cy + 4 + kRowH * 2, "(empty)", dim, bg);
+        DrawTextFit(cx + 4, cy + 4 + kRowH * 2, "(empty)", right, bottom, dim, bg);
         return;
     }
     const u32 top = cy + 4 + kRowH * 2;
@@ -4997,11 +5092,11 @@ void DrawList(u32 cx, u32 cy, u32 cw, u32 ch, const char* title, char list[][kUr
         if (idx == g_state.list_selection)
         {
             FramebufferFillRect(cx, y, cw, kRowH, pal.row_sel);
-            FramebufferDrawString(cx + 4, y + 1, list[idx], pal.ink_bright, pal.row_sel);
+            DrawTextFit(cx + 4, y + 1, list[idx], right, bottom, pal.ink_bright, pal.row_sel);
         }
         else
         {
-            FramebufferDrawString(cx + 4, y + 1, list[idx], fg, bg);
+            DrawTextFit(cx + 4, y + 1, list[idx], right, bottom, fg, bg);
         }
     }
 }
@@ -5420,30 +5515,9 @@ void DrawGlyphDockToggle(i32 cx, i32 cy, bool docked, u32 rgb, u32 bg)
 // truncated) so text inside tabs and pills never spills past its container.
 void DrawClippedString(u32 x, u32 y, const char* s, u32 max_chars, u32 fg, u32 bg)
 {
-    if (s == nullptr || max_chars == 0)
-        return;
     char buf[96];
-    const u32 cap = (max_chars < sizeof(buf) - 1U) ? max_chars : (sizeof(buf) - 1U);
-    const u32 len = StrLen(s);
-    if (len <= cap)
-    {
-        FramebufferDrawString(x, y, s, fg, bg);
-        return;
-    }
-    const u32 copy = (cap >= 3U) ? (cap - 2U) : cap;
-    for (u32 i = 0; i < copy; ++i)
-        buf[i] = s[i];
-    if (cap >= 3U)
-    {
-        buf[copy] = '.';
-        buf[copy + 1] = '.';
-        buf[copy + 2] = '\0';
-    }
-    else
-    {
-        buf[copy] = '\0';
-    }
-    FramebufferDrawString(x, y, buf, fg, bg);
+    if (FitText(s, max_chars, buf, sizeof(buf)) > 0)
+        FramebufferDrawString(x, y, buf, fg, bg);
 }
 
 // Dedicated Home button carved cleanly from the left edge of Omnibox::PillRect
@@ -5701,7 +5775,7 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
     else
         DrawGlyphGlobe(iconX, midY, urlFocused ? pal.accent_teal : pal.ink_dim);
 
-    const u32 textX = pill.x + 28U;
+    const u32 textX = pill.x + kPillTextInset;
     const bool showArm = PrivArmAffordanceVisible();
     const Rect armChip = showArm ? PrivArmChipRect(pill, pillY, pillH) : Rect{0, 0, 0, 0};
     const u32 textRight = showArm ? ((armChip.x > 6U) ? armChip.x - 6U : pill.x + pill.w)
@@ -5713,21 +5787,46 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
 
     if (urlFocused)
     {
-        // Tail-scroll so the caret and most-recently-typed characters stay visible.
-        const u32 ulen = g_state.url_len;
-        const u32 visCap = (maxChars > 1U) ? (maxChars - 1U) : maxChars;
-        const u32 start = (ulen > visCap) ? (ulen - visCap) : 0U;
-        const char* slice = g_state.url + start;
-        const u32 sliceLen = ulen - start;
-        if (sliceLen > 0)
-            FramebufferDrawString(textX, textY, slice, urlFg, pillBg);
-        else if (maxChars > 0)
-            DrawClippedString(textX + 4U, textY, "Type a URL or search...",
-                              (maxChars > 1U) ? (maxChars - 1U) : maxChars, pal.ink_dim, pillBg);
-        const u32 caretX = (sliceLen == 0U) ? textX : (textX + sliceLen * 8U + 1U);
-        if (caretX + 2U <= textRight)
-            FramebufferFillRect(caretX, pillY + 6U, 2U, (pillH > 12U) ? (pillH - 12U) : pillH,
-                                armed ? 0x00FFFFFFU : pal.accent_teal);
+        // The edit view: text from the bar's scroll position, the selection
+        // on a highlight, and the caret at its real place (kept in view).
+        duetos::apps::LineEdit& bar = UrlBar();
+        bar.ScrollToCaret(maxChars);
+        const u32 caretH = (pillH > 12U) ? (pillH - 12U) : pillH;
+        const u32 shown = (bar.len - bar.first < maxChars) ? (bar.len - bar.first) : maxChars;
+        if (bar.len == 0)
+        {
+            if (maxChars > 1U)
+                DrawClippedString(textX + 4U, textY, "Type a URL or search...", maxChars - 1U, pal.ink_dim, pillBg);
+        }
+        else if (shown > 0)
+        {
+            // Three runs: before, inside and after the selection.
+            const u32 end = bar.first + shown;
+            const u32 selA = (bar.SelStart() < bar.first) ? bar.first : ((bar.SelStart() > end) ? end : bar.SelStart());
+            const u32 selB = (bar.SelEnd() < bar.first) ? bar.first : ((bar.SelEnd() > end) ? end : bar.SelEnd());
+            const u32 selBg = armed ? 0x00FFFFFFU : pal.accent_teal;
+            const u32 selFg = armed ? pal.accent_danger : pal.canvas;
+            const u32 edges[4] = {bar.first, selA, selB, end};
+            for (u32 run = 0; run < 3U; ++run)
+            {
+                const u32 from = edges[run];
+                const u32 count = edges[run + 1U] - from;
+                if (count == 0)
+                    continue;
+                char piece[kUrlCap];
+                for (u32 i = 0; i < count; ++i)
+                    piece[i] = bar.text[from + i];
+                piece[count] = '\0';
+                const u32 px = textX + (from - bar.first) * 8U;
+                const bool selected = (run == 1U);
+                if (selected)
+                    FramebufferFillRect(px, pillY + 6U, count * 8U, caretH, selBg);
+                FramebufferDrawString(px, textY, piece, selected ? selFg : urlFg, selected ? selBg : pillBg);
+            }
+        }
+        const u32 caretX = textX + (bar.caret - bar.first) * 8U;
+        if (!bar.HasSelection() && caretX + 2U <= textRight)
+            FramebufferFillRect(caretX, pillY + 6U, 2U, caretH, armed ? 0x00FFFFFFU : pal.accent_teal);
     }
     else
     {
@@ -5802,8 +5901,9 @@ void DrawPrivRibbon(u32 cx, u32 cy, u32 cw)
     char ribbon[160];
     StrCopyCap(ribbon, sizeof(ribbon), "[!] PRIVILEGED SYSTEM ACCESS ARMED - ");
     StrAppend(ribbon, sizeof(ribbon), g_priv_bind.origin);
-    FramebufferDrawString(cx + 10U, cy + kPrivRibbonH / 2U - 4U, ribbon, 0x00FFFFFFU, pal.accent_danger);
     const Rect db = PrivDisarmBtnRect(cx, cy, cw);
+    DrawTextFit(cx + 10U, cy + kPrivRibbonH / 2U - 4U, ribbon, (db.x > 8U) ? db.x - 8U : cx, cy + kPrivRibbonH,
+                0x00FFFFFFU, pal.accent_danger);
     duetos::drivers::video::FramebufferFillRoundRect(db.x, db.y, db.w, db.h, tokens::kRadBtn, 0x00FFFFFFU);
     FramebufferDrawString(db.x + 8U, db.y + db.h / 2U - 4U, "Disarm", pal.accent_danger, 0x00FFFFFFU);
 }
@@ -5842,25 +5942,9 @@ u32 DrawWrappedLines(u32 x, u32 y, const char* text, u32 maxChars, u32 maxLines,
     u32 pos = 0;
     for (u32 n = 0; n < maxLines && text[pos] != '\0'; ++n)
     {
-        u32 len = 0;
-        while (len < maxChars && text[pos + len] != '\0')
-            ++len;
-        if (text[pos + len] != '\0')
-        {
-            u32 brk = len;
-            while (brk > 0U && text[pos + brk] != ' ')
-                --brk;
-            if (brk > 0U)
-                len = brk;
-        }
-        for (u32 i = 0; i < len; ++i)
-            line[i] = text[pos + i];
-        line[len] = '\0';
+        pos = WrapNextLine(text, pos, maxChars, line, sizeof(line));
         FramebufferDrawString(x, y, line, fg, bg);
         y += kLineH;
-        pos += len;
-        while (text[pos] == ' ')
-            ++pos;
     }
     return y;
 }
@@ -6418,7 +6502,8 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 
     if (g_state.fetch_in_flight)
     {
-        FramebufferDrawString(contentRect.x + 4, contentRect.y + 4, "Fetching... please wait.", dim, bg);
+        DrawTextFit(contentRect.x + 4, contentRect.y + 4, "Fetching... please wait.", contentRect.x + contentRect.w,
+                    contentRect.y + contentRect.h, dim, bg);
     }
     else if (g_state.mode == Mode::History)
     {
@@ -7113,9 +7198,16 @@ void BookmarkRemoveSelected()
     SaveBookmarks();
 }
 
+// Focus the address bar (a click on it, Ctrl+L, Tab / U, a new tab). The whole
+// address is selected, so typing replaces it instead of adding to its end.
 void EnterUrlEdit()
 {
+    if (g_state.mode != Mode::UrlEdit)
+        StrCopyCap(g_url_before_edit, kUrlCap, g_state.url);
     g_state.mode = Mode::UrlEdit;
+    duetos::apps::LineEdit& bar = UrlBar();
+    bar.first = 0;
+    bar.SelectAll();
 }
 
 // ----- Pass D click trampolines --------------------------------
@@ -7191,83 +7283,98 @@ void SummonAssistantPanel(const Rect& body)
     g_state.mode = Mode::AssistantEdit;
 }
 
-void HandleUrlEditChar(char c)
+// Enter in the address bar: navigate, search, or ask the Assistant.
+void SubmitUrlBar()
 {
-    const u8 uc = static_cast<u8>(c);
-    if (uc == 0x0A) // Enter
+    g_state.mode = Mode::View;
+    if (g_state.url_len == 0)
+        return;
+    if (StrEqI(g_state.url, "duet://welcome"))
     {
-        g_state.mode = Mode::View;
-        if (g_state.url_len == 0)
-            return;
-        if (StrEqI(g_state.url, "duet://welcome"))
-        {
-            if (!g_state.fetch_in_flight)
-                RenderWelcomePage();
-            return;
-        }
-        if (OmniboxShouldRouteToAssistant(g_state.url))
-        {
-            char askQuery[kAssistantInputMax] = {};
-            StrCopyCap(askQuery, sizeof(askQuery), g_state.url);
-            // Put the active tab's committed URL back (empty on the Start Page).
-            const PageSource* page = g_pages.Find(ActiveTabHandleId());
-            StrCopyCap(g_state.url, kUrlCap, (page != nullptr) ? page->url : "");
-            g_state.url_len = StrLen(g_state.url);
-            u32 bcx = 0, bcy = 0, bcw = 0, bch = 0;
-            Rect body{0U, 0U, 800U, 500U};
-            if (BrowserClientRect(&bcx, &bcy, &bcw, &bch))
-            {
-                const u32 top_band = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
-                body = Rect{bcx, bcy + top_band, bcw, (bch > top_band) ? (bch - top_band) : 0U};
-            }
-            SummonAssistantPanel(body);
-            SubmitAssistantAction(askQuery);
-            return;
-        }
-        // Omnibox routing: a URL/host (explicit scheme, dotted host,
-        // localhost, IP) navigates as typed; anything else (a bare word
-        // or a multi-word phrase) becomes a search query instead of
-        // being mis-fetched as a hostname -> DNS-fail -> blank page.
-        if (OmniboxLooksLikeUrl(g_state.url))
-        {
-            // A typed bare host defaults to HTTPS (no cleartext first hop).
-            // ParseUrl's own http default is left for internal callers
-            // (redirect / relative resolution).
-            char normalized[kUrlCap];
-            if (!OmniboxNormalizeUrl(g_state.url, normalized, kUrlCap))
-            {
-                StatusSet("URL too long");
-                return;
-            }
-            StartFetch(normalized);
-        }
-        else
-        {
-            char search[kUrlCap];
-            OmniboxBuildSearchUrl(g_state.url, search, kUrlCap);
-            StartFetch(search);
-        }
+        if (!g_state.fetch_in_flight)
+            RenderWelcomePage();
         return;
     }
-    if (uc == 0x1B) // Esc
+    if (OmniboxShouldRouteToAssistant(g_state.url))
     {
-        g_state.mode = Mode::View;
-        return;
-    }
-    if (uc == 0x08) // Backspace
-    {
-        if (g_state.url_len > 0)
+        char askQuery[kAssistantInputMax] = {};
+        StrCopyCap(askQuery, sizeof(askQuery), g_state.url);
+        // Put the active tab's committed URL back (empty on the Start Page).
+        const PageSource* page = g_pages.Find(ActiveTabHandleId());
+        StrCopyCap(g_state.url, kUrlCap, (page != nullptr) ? page->url : "");
+        g_state.url_len = StrLen(g_state.url);
+        u32 bcx = 0, bcy = 0, bcw = 0, bch = 0;
+        Rect body{0U, 0U, 800U, 500U};
+        if (BrowserClientRect(&bcx, &bcy, &bcw, &bch))
         {
-            --g_state.url_len;
-            g_state.url[g_state.url_len] = '\0';
+            const u32 top_band = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
+            body = Rect{bcx, bcy + top_band, bcw, (bch > top_band) ? (bch - top_band) : 0U};
         }
+        SummonAssistantPanel(body);
+        SubmitAssistantAction(askQuery);
         return;
     }
-    if (uc >= 0x20 && uc <= 0x7E && g_state.url_len + 1 < kUrlCap)
+    // Omnibox routing: a URL/host (explicit scheme, dotted host,
+    // localhost, IP) navigates as typed; anything else (a bare word
+    // or a multi-word phrase) becomes a search query instead of
+    // being mis-fetched as a hostname -> DNS-fail -> blank page.
+    if (OmniboxLooksLikeUrl(g_state.url))
     {
-        g_state.url[g_state.url_len++] = c;
-        g_state.url[g_state.url_len] = '\0';
+        // A typed bare host defaults to HTTPS (no cleartext first hop).
+        // ParseUrl's own http default is left for internal callers
+        // (redirect / relative resolution).
+        char normalized[kUrlCap];
+        if (!OmniboxNormalizeUrl(g_state.url, normalized, kUrlCap))
+        {
+            StatusSet("URL too long");
+            return;
+        }
+        StartFetch(normalized);
     }
+    else
+    {
+        char search[kUrlCap];
+        OmniboxBuildSearchUrl(g_state.url, search, kUrlCap);
+        StartFetch(search);
+    }
+}
+
+// Esc in the address bar: put back what it showed before the edit and leave
+// it. A page that is still loading is stopped too (same as the toolbar's X).
+void CancelUrlBar()
+{
+    StrCopyCap(g_state.url, kUrlCap, g_url_before_edit);
+    g_state.url_len = StrLen(g_state.url);
+    g_state.mode = Mode::View;
+    if (g_state.fetch_in_flight)
+        g_state.stop_requested = true;
+}
+
+// Ctrl+C / Ctrl+X in the address bar. With nothing selected the clipboard is
+// left as it was.
+void UrlBarCopy(bool cut)
+{
+    duetos::apps::LineEdit& bar = UrlBar();
+    char clip[kUrlCap];
+    if (bar.CopySelection(clip, sizeof(clip)) == 0)
+        return;
+    duetos::drivers::video::WindowClipboardSetText(clip);
+    if (cut)
+    {
+        bar.DeleteSelection();
+        UrlBarCommit();
+    }
+}
+
+// Ctrl+V in the address bar: the clipboard's printable ASCII, cut to the room
+// left in the bar (LineEdit::InsertText), replaces the selection.
+void UrlBarPaste()
+{
+    char clip[kUrlCap];
+    const u32 n = duetos::drivers::video::WindowClipboardGetText(clip, sizeof(clip));
+    duetos::apps::LineEdit& bar = UrlBar();
+    bar.InsertText(clip, n);
+    UrlBarCommit();
 }
 
 // Off-compositor worker thread for RemoteLlm queries so DNS/TLS never blocks
@@ -7390,6 +7497,98 @@ void HandleAssistantEditChar(char c)
         return;
     }
     (void)g_assist_session.FeedChar(c);
+}
+
+// What the key router (apps/browser/key_route.h) needs to know about the
+// browser right now.
+BrowserKeyState CurrentKeyState()
+{
+    BrowserKeyState s;
+    s.barFocused = g_state.mode == Mode::UrlEdit;
+    s.assistantFocused = g_state.mode == Mode::AssistantEdit;
+    s.listMode = g_state.mode == Mode::History || g_state.mode == Mode::Bookmarks;
+    s.startPage = g_state.mode == Mode::View && ShowStartPage();
+    s.loading = g_state.fetch_in_flight;
+    return s;
+}
+
+// Carry out a routed key. False only for BrowserKeyRoute::Legacy: the caller's
+// older per-mode code handles the key.
+bool RunKeyRoute(BrowserKeyRoute route, u16 keycode, u8 modifiers)
+{
+    using namespace duetos::drivers::input;
+    const bool shift = (modifiers & kKeyModShift) != 0;
+    switch (route)
+    {
+    case BrowserKeyRoute::Legacy:
+        return false;
+    case BrowserKeyRoute::BarFocusType:
+        EnterUrlEdit();
+        [[fallthrough]];
+    case BrowserKeyRoute::BarEdit:
+    {
+        duetos::apps::LineEdit& bar = UrlBar();
+        if (keycode == kKeyArrowLeft)
+            bar.MoveLeft(shift);
+        else if (keycode == kKeyArrowRight)
+            bar.MoveRight(shift);
+        else if (keycode == kKeyHome)
+            bar.MoveHome(shift);
+        else if (keycode == kKeyEnd)
+            bar.MoveEnd(shift);
+        else if (keycode == kKeyDelete)
+            bar.DeleteForward();
+        else if (keycode == kKeyBackspace)
+            bar.Backspace();
+        else
+            bar.Insert(static_cast<char>(keycode));
+        UrlBarCommit();
+        return true;
+    }
+    case BrowserKeyRoute::BarSubmit:
+        SubmitUrlBar();
+        return true;
+    case BrowserKeyRoute::BarCancel:
+        CancelUrlBar();
+        return true;
+    case BrowserKeyRoute::BarSelectAll:
+        UrlBar().SelectAll();
+        return true;
+    case BrowserKeyRoute::BarCopy:
+        UrlBarCopy(/*cut=*/false);
+        return true;
+    case BrowserKeyRoute::BarCut:
+        UrlBarCopy(/*cut=*/true);
+        return true;
+    case BrowserKeyRoute::BarPaste:
+        UrlBarPaste();
+        return true;
+    case BrowserKeyRoute::CopyPageUrl:
+        if (g_state.url[0] != '\0')
+            duetos::drivers::video::WindowClipboardSetText(g_state.url);
+        return true;
+    case BrowserKeyRoute::AssistantPaste:
+    {
+        // GAP: the Assistant's question line has no caret or selection, so a
+        // paste appends and Ctrl+A / C / X do nothing there - revisit when it
+        // moves onto apps/text_edit_core.h.
+        char clip[kAssistantInputMax];
+        const u32 n = duetos::drivers::video::WindowClipboardGetText(clip, sizeof(clip));
+        for (u32 i = 0; i < n; ++i)
+        {
+            if (duetos::apps::LineEdit::IsPrintable(clip[i]))
+                (void)g_assist_session.FeedChar(clip[i]);
+        }
+        return true;
+    }
+    case BrowserKeyRoute::StopLoad:
+        // Same request as the toolbar's stop X (ClickReload).
+        g_state.stop_requested = true;
+        return true;
+    case BrowserKeyRoute::Swallow:
+        return true;
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------
@@ -7790,6 +7989,7 @@ void BrowserInit(WindowHandle handle)
     g_state.render_viewport_h = 0;
     g_state.render_layout_w = 0;
     g_state.render_layout_h = 0;
+    g_state.render_canvas_rgb = 0x00FFFFFFu;
     g_state.link_count = 0;
     g_state.focus_link = kNoLink;
     g_state.history_count = 0;
@@ -7960,6 +8160,8 @@ void BrowserNewTab()
     g_state.history_idx = 0;
     EnsureActiveTabVisible();
     ShowBlankTab();
+    // A new tab is for going somewhere: the address bar has the keyboard.
+    EnterUrlEdit();
 }
 
 void BrowserCloseTab()
@@ -8058,6 +8260,15 @@ bool BrowserFeedKey(duetos::u16 keycode, duetos::u8 modifiers)
     const bool alt = (modifiers & kKeyModAlt) != 0;
     const bool shift = (modifiers & kKeyModShift) != 0;
 
+    // The Assistant dock may have been closed while its question line still
+    // had the keyboard (BrowserFeedChar heals the same way).
+    if (g_state.mode == Mode::AssistantEdit && g_assistant.mode == DockMode::Hidden)
+        g_state.mode = Mode::View;
+
+    // Text fields, the start page and Esc-while-loading are decided first.
+    if (RunKeyRoute(RouteBrowserKey(CurrentKeyState(), keycode, modifiers), keycode, modifiers))
+        return true;
+
     if (ctrl && !alt)
     {
         if (!shift && (keycode == 't' || keycode == 'T'))
@@ -8137,7 +8348,10 @@ bool BrowserFeedKey(duetos::u16 keycode, duetos::u8 modifiers)
     if (keycode == kKeyTab)
         return BrowserFeedChar('\t');
     if (keycode >= 0x20 && keycode <= 0x7E)
-        return BrowserFeedChar(static_cast<char>(keycode));
+    {
+        // A chord that matched nothing above is dropped, never typed.
+        return ctrl ? true : BrowserFeedChar(static_cast<char>(keycode));
+    }
     return false;
 }
 
@@ -8360,11 +8574,12 @@ bool BrowserFeedChar(char c)
         return true;
     }
 
-    if (g_state.mode == Mode::UrlEdit)
-    {
-        HandleUrlEditChar(c);
+    // Enter, Backspace, Tab and Esc arrive here as the bytes that are also
+    // their key codes; a plain character has no modifiers.
+    if (RunKeyRoute(RouteBrowserKey(CurrentKeyState(), uc, 0), uc, 0))
         return true;
-    }
+    if (g_state.mode == Mode::UrlEdit)
+        return true; // nothing else may act on a key while the bar has focus
 
     if (g_state.mode == Mode::History || g_state.mode == Mode::Bookmarks)
     {
@@ -9839,7 +10054,18 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
                     ClickReload();
                 break;
             case OmniHitKind::Pill:
-                EnterUrlEdit();
+                if (g_state.mode != Mode::UrlEdit)
+                {
+                    EnterUrlEdit(); // first click: focus and select the whole address
+                }
+                else
+                {
+                    // Already editing: the click places the caret at the
+                    // nearest character boundary.
+                    const u32 textX = EffectivePillRect(tb).x + kPillTextInset;
+                    duetos::apps::LineEdit& bar = UrlBar();
+                    bar.MoveTo(bar.IndexAtCell((cx + 4U > textX) ? (cx + 4U - textX) / 8U : 0U), /*extend=*/false);
+                }
                 break;
             case OmniHitKind::Ask:
                 // ✦ toggles the Assistant dock surface + focuses its query line.
@@ -10187,6 +10413,9 @@ void CompleteDeferredLogoutTeardownLocked()
     g_pages.Clear();
     ScrubBytes(g_state.url, sizeof(g_state.url));
     g_state.url_len = 0;
+    // The address bar's undo text and caret are the previous user's too.
+    ScrubBytes(g_url_before_edit, sizeof(g_url_before_edit));
+    g_url_edit = duetos::apps::LineEdit{};
     ScrubBytes(g_state.status, sizeof(g_state.status));
     g_state.status_code = 0;
     ScrubBytes(g_state.link_rects, sizeof(g_state.link_rects));
@@ -10238,6 +10467,9 @@ void BrowserResetForLogout()
     g_state.history_idx = 0;
     ScrubBytes(g_state.url, sizeof(g_state.url));
     g_state.url_len = 0;
+    // The address bar's undo text and caret are the previous user's too.
+    ScrubBytes(g_url_before_edit, sizeof(g_url_before_edit));
+    g_url_edit = duetos::apps::LineEdit{};
     ScrubBytes(g_state.status, sizeof(g_state.status));
     g_state.status_code = 0;
     ScrubBytes(g_state.bookmarks, sizeof(g_state.bookmarks));

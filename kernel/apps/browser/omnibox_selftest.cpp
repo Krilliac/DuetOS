@@ -1,5 +1,6 @@
 #include "apps/browser/omnibox.h"
 
+#include "apps/text_edit_core.h"
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
 
@@ -18,13 +19,24 @@ void OmniboxSelfTest()
     const Rect toolbar{0, 0, 800, 38};
     Omnibox o;
 
-    // 1: edit transitions — insert "abc", backspace to "ab".
-    o.BeginEdit();
-    o.InsertChar('a');
-    o.InsertChar('b');
-    o.InsertChar('c');
-    o.Backspace();
-    if (o.len != 2 || o.caret != 2 || o.text[0] != 'a' || o.text[1] != 'b' || o.text[2] != '\0')
+    // 1: the address bar's edit core - type "gogle.com", fix it at the caret,
+    // then select all and type over it.
+    char buf[16] = {};
+    duetos::apps::LineEdit e;
+    e.Attach(buf, sizeof(buf));
+    for (const char* p = "gogle.com"; *p != '\0'; ++p)
+        e.Insert(*p);
+    e.MoveHome(false);
+    e.MoveRight(false);
+    e.MoveRight(false);
+    e.Insert('o');
+    const char want[] = "google.com";
+    bool fixed = (e.len == 10 && e.caret == 3);
+    for (duetos::u32 i = 0; fixed && i < sizeof(want); ++i)
+        fixed = (buf[i] == want[i]);
+    e.SelectAll();
+    e.Insert('x');
+    if (!fixed || e.len != 1 || buf[0] != 'x' || buf[1] != '\0' || e.HasSelection())
     {
         fail(1);
         return;
@@ -76,7 +88,7 @@ void OmniboxSelfTest()
         return;
     }
 
-    arch::SerialWrite("[omnibox-selftest] PASS (edit insert/backspace, nav tile, pill no-overlap, ask/menu/nav "
+    arch::SerialWrite("[omnibox-selftest] PASS (edit at caret/select-all, nav tile, pill no-overlap, ask/menu/nav "
                       "hit-test)\n");
 }
 

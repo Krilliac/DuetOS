@@ -2381,6 +2381,22 @@ void KbdReaderTask(void*)
             }
         }
 
+        // Ctrl+C in the Browser copies (the address-bar selection, or the
+        // page address) and must not interrupt the kernel shell.
+        if (ctrl && !alt && !shift && (ev.code == 'c' || ev.code == 'C'))
+        {
+            duetos::drivers::video::CompositorLock();
+            const auto active = duetos::drivers::video::WindowActive();
+            if (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::browser::BrowserWindow())
+            {
+                duetos::apps::browser::BrowserFeedKey(static_cast<duetos::u16>(ev.code), ev.modifiers);
+                duetos::drivers::video::CompositorUnlock();
+                SerialWrite("[ui] ^C browser copy\n");
+                continue;
+            }
+            duetos::drivers::video::CompositorUnlock();
+        }
+
         // Ctrl+C latches the shell interrupt flag. No
         // DesktopCompose here — the long-running command
         // holding the shell will notice next time it polls.
@@ -3830,7 +3846,8 @@ void KbdReaderTask(void*)
                     app_consumed = duetos::apps::imageview::ImageViewFeedArrow(static_cast<duetos::u16>(ev.code));
                 }
                 else if (active == duetos::apps::browser::BrowserWindow() &&
-                         (ev.code == kKeyEsc || ev.code == kKeyArrowUp || ev.code == kKeyArrowDown ||
+                         (ctrl || ev.code == kKeyEsc || ev.code == kKeyArrowUp || ev.code == kKeyArrowDown ||
+                          ev.code == kKeyArrowLeft || ev.code == kKeyArrowRight || ev.code == kKeyDelete ||
                           ev.code == kKeyPageUp || ev.code == kKeyPageDown || ev.code == kKeyHome ||
                           ev.code == kKeyEnd || ev.code == kKeyF5))
                 {

@@ -160,7 +160,8 @@ void TestBodyAndHtmlBackgroundsCoverTheCanvas()
     EXPECT_TRUE(Is(Page("<html><body>x</body></html>", "html{background:#0a0b0c}body{background:#102030}").Canvas(),
                    0x0A, 0x0B, 0x0C));
     // A body with no <html> around it, and an inline style.
-    EXPECT_TRUE(Is(Page("<body style=\"background-color:#eef2f8\"><p>x</p></body>", nullptr).Canvas(), 0xEE, 0xF2, 0xF8));
+    EXPECT_TRUE(
+        Is(Page("<body style=\"background-color:#eef2f8\"><p>x</p></body>", nullptr).Canvas(), 0xEE, 0xF2, 0xF8));
     // A translucent root colour is laid over white; the canvas stays opaque.
     const Color half = Page("<html><body>x</body></html>", "html{background:rgba(0,0,0,0.5)}").Canvas();
     EXPECT_TRUE(half.a == 255 && half.r == half.g && half.g == half.b && (half.r == 127 || half.r == 128));

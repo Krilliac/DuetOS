@@ -18973,3 +18973,17 @@ Rejected:
 - Attaching the page to every non-local prompt (the previous behaviour): page text, title and address left the machine without being asked for.
 - Matching command phrases ("shell commands", "page status") in the omnibox without a prefix: they are also ordinary searches.
 - `raw.githubusercontent.com` for Docs: in a VM the Markdown file loaded and painted nothing.
+
+### Browser address bar: shared edit core, one key router, a canvas per page (2026-12-21, fx-browser)
+
+- The address bar edits `g_state.url` through `kernel/apps/text_edit_core.h` (`LineEdit`: caret, selection, bounded printable-ASCII insert, scroll). It lives in `kernel/apps/`, not `kernel/apps/browser/`, so other one-line fields can adopt it.
+- `RouteBrowserKey` (`apps/browser/key_route.h`) decides every key before the per-mode code: text fields get text keys, the start page has no one-letter shortcuts, a Ctrl chord never types its letter, Esc stops a load.
+- Focusing the bar (click, Ctrl+L, new tab) selects the whole address. Esc restores the text the bar had when it took focus.
+- A page is painted on its own canvas: white, or the `<html>` / `<body>` background. `light-dark(a, b)` resolves to `a`; the browser renders the light scheme only.
+
+Rejected:
+- Wiring the orphaned text model in `Omnibox` (`text` / `caret` / `InsertChar`): it had no selection and would have been a second buffer beside `g_state.url`, which the fetch, tab and logout code all write. It is deleted; `Omnibox` is geometry only.
+- Removing the one-letter page shortcuts altogether: they are the documented keyboard navigation on a loaded page. They are off wherever typing is expected instead.
+- Painting pages on the window colour and lightening the default text: a page that sets only a text colour, or only a background, would still be unreadable. Pages are authored against a white canvas.
+- Following the desktop theme for `light-dark()` / `color-scheme`: the engine has no dark user-agent defaults (text, links, form controls), so a dark canvas would pair with black default text.
+- Restoring the committed page address on Esc: after a failed load the bar's address is the failed one (the error page prints it and R retries it), which the page record does not hold.
