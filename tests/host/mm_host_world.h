@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <string>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -75,6 +76,13 @@ struct HostPanic
 // Where the fake Multiboot2 info block sits. The allocator reads it through
 // the raw "physical" pointer, so the page is really mapped at this address.
 inline constexpr std::uintptr_t kInfoPhys = 0x90000;
+
+// Frames the machine-check path has tagged as failing RAM.
+inline std::set<u64>& BadFrames()
+{
+    static std::set<u64> frames;
+    return frames;
+}
 
 inline std::vector<duetos::mm::MultibootMmapEntry>& MemoryMap()
 {
@@ -429,9 +437,13 @@ PhysAddr VirtToPhys(const void* virt)
     }
     return static_cast<PhysAddr>(p - mm_world::RamBase());
 }
-bool IsFramePoisoned(u64)
+bool IsFramePoisoned(u64 phys)
 {
-    return false;
+    return mm_world::BadFrames().count(phys) != 0;
+}
+u32 PoisonedFrameCount()
+{
+    return static_cast<u32>(mm_world::BadFrames().size());
 }
 } // namespace duetos::mm
 
