@@ -6,6 +6,7 @@
 // save must load the old or the new document, and a save must never replace a
 // file whose contents the in-memory table does not hold.
 
+#include "apps/calendar.h"
 #include "apps/user_scope.h"
 #include "drivers/video/notify.h"
 #include "fs/fat32.h"
@@ -109,7 +110,6 @@ void NotifyShowKind(const char* text, NotifyKind)
     g_toast = text;
 }
 void CompositorUnlock() {}
-inline constexpr u32 kWindowInvalid = 0xFFFFFFFFu;
 } // namespace duetos::drivers::video
 
 namespace duetos::fs::fat32
@@ -200,25 +200,26 @@ namespace duetos::apps::calendar
 
 namespace fat = duetos::fs::fat32;
 
-constexpr u32 kEventTextCap = 47;
-constexpr u32 kMaxEvents = 64;
+// kMaxEvents and kEventTextCap are the shipped ones, from apps/calendar.h.
+#include "calendar_persist_stored_event.inc"
 
-struct StoredEvent
+struct
 {
-    u32 year;
-    u8 month;
-    u8 day;
-    u8 _pad[2];
-    char text[kEventTextCap + 1];
-};
+    u32 sel_year, sel_month, sel_day;
+    bool initialised;
+} g_state = {};
 
 StoredEvent g_events[kMaxEvents] = {};
 u32 g_event_count = 0;
 bool g_table_from_file = false;
 char g_kept_aside = 0;
+bool g_aside_full = false;
+char g_missing_kept = 0;
+char g_footer_text[96] = {};
 
 #include "calendar_persist_valid_date.inc"
 #include "calendar_persist_add_event.inc"
+#include "calendar_persist_first_event_text.inc"
 
 namespace
 {
@@ -230,9 +231,14 @@ namespace
 #include "calendar_persist_read_document.inc"
 #include "calendar_persist_parse_document.inc"
 #include "calendar_persist_load_path.inc"
+#include "calendar_persist_aside_name.inc"
 #include "calendar_persist_set_aside.inc"
 #include "calendar_persist_prepare_save.inc"
+#include "calendar_persist_scrub_slot.inc"
+#include "calendar_persist_footer.inc"
 } // namespace
+
+#include "calendar_persist_reset.inc"
 
 #include "calendar_persist_save.inc"
 #include "calendar_persist_load.inc"
@@ -296,6 +302,13 @@ void CtrlSOnCalendar()
 #include "calendar_persist_ctrl_s.inc"
     }
 }
+}
+
+// What the calendar window shows under the month grid.
+bool FooterSays(const char* text)
+{
+    duetos::apps::calendar::RefreshFooterText();
+    return std::string(duetos::apps::calendar::g_footer_text).find(text) != std::string::npos;
 }
 
 bool ToastSays(const char* text)
@@ -415,6 +428,61 @@ void NoFreeAsideNameRefusesTheSave()
     AddOne();
     EXPECT_FALSE(CalendarSave());
     EXPECT_TRUE(Contents(UserFile(false)) == damaged);
+    // The user has to clean something up, so the toast has to say what.
+    CtrlSOnCalendar();
+    EXPECT_TRUE(ToastSays("too many kept .BD files"));
+    // With a name free again the reason is gone.
+    g_files.erase(Upper(Sibling("BD3").c_str()));
+    CtrlSOnCalendar();
+    EXPECT_TRUE(ToastSays("calendar saved"));
+    EXPECT_FALSE(ToastSays("too many"));
+}
+
+// Power loss (or a full disk) after the document was set aside: an empty
+// calendar has to say where the earlier file went.
+void MissingDocumentNamesTheKeptFile()
+{
+    ResetVolume();
+    NewSession();
+    EXPECT_FALSE(CalendarLoad()); // a user with no calendar at all
+    EXPECT_FALSE(FooterSays(".BD"));
+
+    Seed(Sibling("BD0"), "older");
+    Seed(Sibling("BD1"), kOld);
+    EXPECT_FALSE(CalendarLoad());
+    EXPECT_TRUE(FooterSays("KEPT AS .BD1")); // the newest one
+
+    duetos::apps::calendar::CalendarResetForLogout(); // not the next user's news
+    EXPECT_FALSE(FooterSays(".BD"));
+
+    EXPECT_FALSE(CalendarLoad());
+    AddOne();
+    EXPECT_TRUE(CalendarSave()); // there is a document again
+    EXPECT_FALSE(FooterSays(".BD"));
+    EXPECT_TRUE(CalendarLoad());
+    EXPECT_FALSE(FooterSays(".BD"));
+}
+
+// Every slot used, every text at the cap: the whole table must come back,
+// and the file must count as the table's own (no set-aside copy).
+void FullTableOfLongestEventsRoundTrips()
+{
+    using duetos::apps::calendar::kEventTextCap;
+    using duetos::apps::calendar::kMaxEvents;
+    ResetVolume();
+    NewSession();
+    const std::string longest(kEventTextCap, 'x');
+    for (u32 i = 0; i < kMaxEvents; ++i)
+        EXPECT_TRUE(duetos::apps::calendar::CalendarAddEvent(2027, static_cast<u8>(1 + i / 28),
+                                                             static_cast<u8>(1 + i % 28), longest.c_str()));
+    EXPECT_TRUE(CalendarSave());
+    NewSession();
+    EXPECT_TRUE(CalendarLoad());
+    EXPECT_EQ(g_event_count, kMaxEvents);
+    EXPECT_TRUE(longest == g_events[kMaxEvents - 1].text);
+    EXPECT_TRUE(CalendarSave());
+    // CALENDAR/ and the document: no temp, backup or set-aside file.
+    EXPECT_EQ(g_files.size(), 2u);
 }
 
 } // namespace
@@ -429,5 +497,7 @@ int main()
     UnloadedFileSurvivesSaves();
     NoFreeAsideNameRefusesTheSave();
     CtrlSTellsTheUserWhereTheOldFileWent();
+    MissingDocumentNamesTheKeptFile();
+    FullTableOfLongestEventsRoundTrips();
     return ::duetos_host_test::finish_main("calendar_persist");
 }
