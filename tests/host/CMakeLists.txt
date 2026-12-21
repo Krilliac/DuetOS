@@ -7447,6 +7447,8 @@ add_test(NAME pkg_release_no_demo_key_contract COMMAND "${Python3_EXECUTABLE}" "
 add_test(NAME grub_heap_headroom_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-grub-heap-headroom-contract.py")
 # boot-05: the release boot serial byte budget checker (run by autologin-release-gate-smoke.sh).
 add_test(NAME boot_serial_budget_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-serial-budget.py")
+# boot-07: a boot with no smoke profile still emits one [boot-report].
+add_test(NAME boot_report_normal_boot_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-report-normal-boot-contract.py")
 # L11 C3 (Owner #9): cgroup memory.max/memory.high + io.max wiring and observed-page reconciliation.
 add_test(NAME cgroup_mem_io_wiring_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-cgroup-mem-io-wiring-contract.py")
 # L11 C4 (U10): cgroup cpu.max tick charge + return-to-ring-3 checkpoint wiring.
