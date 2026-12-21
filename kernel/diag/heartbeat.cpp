@@ -151,7 +151,7 @@ bool BootSlotStep(bool confirm_healthy)
     const bs::Slot cmdline_slot = bs::BootRunningSlot();
 
     // The heartbeat must not block on the filesystem: every other periodic
-    // health duty waits behind it. That is not hypothetical — on 2026-08-03 a
+    // health duty waits behind it. That is not hypothetical - on 2026-08-03 a
     // wedged FAT32 write stopped the heartbeat at t=18.2s and the
     // hung-task detector never ran again for the remaining 455 seconds,
     // so a task hung for 459 s produced zero warnings and CI saw only an

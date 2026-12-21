@@ -2302,7 +2302,7 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     // PE32 (i386) recognition trio — always on, including under
     // emulator: tiny images, microseconds of CPU, and CI catches any
     // regression in the Layer 1..3 PE32 recognition path.
-    //   pe32_smoke — registry / environment / COM / WoW64 checks; prints
+    //   pe32_smoke - registry / environment / COM / WoW64 checks; prints
     //                [pe32] lines but no verdict line (counts as skipped).
     //   pe32_rich  — one import per preloaded i386 DLL; runs for real.
     //   pe32_miss  — deliberately exits 0xDEAD0042 through an
