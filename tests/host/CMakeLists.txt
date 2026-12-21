@@ -10332,3 +10332,39 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/assistant_remote.cpp"
 )
 target_link_libraries(test_dp_browser_logout_tsan PRIVATE Threads::Threads)
+
+# L10b (flock-noop): pure fs/locks rules + OFD final-release hook + TSan, plus
+# handler-level DoFlock / DoFcntl / linux_file_locks.cpp compiled verbatim.
+add_host_test(linux_file_locks)
+target_compile_definitions(test_linux_file_locks PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_linux_file_locks
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/locks.cpp"
+)
+target_link_libraries(test_linux_file_locks PRIVATE Threads::Threads)
+
+add_host_test(linux_file_locks_handlers)
+target_compile_definitions(test_linux_file_locks_handlers PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_linux_file_locks_handlers
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/locks.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/linux_file_locks.cpp"
+)
+host_kernel_function(linux_file_locks_handlers subsystems/linux/syscall_fd.cpp "i64 FcntlHandleSeals" lfl_fcntl_seals)
+host_kernel_function(linux_file_locks_handlers subsystems/linux/syscall_fd.cpp "i64 DoFcntl" lfl_do_fcntl)
+host_kernel_function(linux_file_locks_handlers subsystems/linux/syscall_misc.cpp "i64 DoFlock" lfl_do_flock)
+
+# L10b (vfork + membarrier): pure rules + verbatim DoMembarrier and vfork
+# completion-table primitives with TSan stress.
+add_host_test(linux_membarrier_rules)
+
+add_host_test(linux_membarrier_handler_l10b)
+target_compile_definitions(test_linux_membarrier_handler_l10b PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_linux_membarrier_handler_l10b PRIVATE Threads::Threads)
+host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_mm.cpp "i64 DoMembarrier" lmb_do_membarrier)
+host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clone.cpp "i32 VforkReserve" lmb_vfork_reserve)
+host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clone.cpp "bool VforkReleased" lmb_vfork_released)
+host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clone.cpp "void VforkFree" lmb_vfork_free)
+host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clone.cpp "void LinuxVforkRelease" lmb_vfork_release)

@@ -1901,18 +1901,16 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         break;
     }
 
-    // Batch 69 — process control. v0 implements CLONE_THREAD
-    // same-AS thread create only; full fork (CLONE_THREAD clear)
-    // and execve stay -ENOSYS pending §11.10 follow-ups.
+    // Process control (syscall_clone.cpp): CLONE_THREAD threads, COW fork,
+    // vfork with parent suspension; execve below.
     case kSysClone:
         rv = DoClone(frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8);
         break;
     case kSysFork:
-    case kSysVfork:
-        // Both forward to the same DoFork. vfork's "child runs
-        // in parent's AS until execve" semantics are not
-        // honoured in v0 — vfork is treated as fork. Sub-GAP.
         rv = DoFork();
+        break;
+    case kSysVfork:
+        rv = DoVfork();
         break;
     case kSysClone3:
         rv = DoClone3(frame->rdi, frame->rsi);
@@ -1933,11 +1931,11 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         }
         if (exec_committed)
         {
-            // Success (or fatal post-commit failure): frame already targets
-            // the new image or cooperative task exit is armed. Still enforce
-            // any pending cgroup cpu.max throttle before returning to ring 3
-            // (returns immediately if KillPending is armed); do not overwrite
-            // frame->rax with rv or deliver stale signals.
+            if (core::Process* self = core::CurrentProcess(); self != nullptr)
+            {
+                __atomic_store_n(&self->linux_membarrier_registered, 0u, __ATOMIC_RELEASE);
+                LinuxVforkRelease(self->pid);
+            }
             sched::SchedCgroupCpuThrottleCheckpoint();
             return;
         }

@@ -21,6 +21,7 @@
 #include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/linux/linux_exit_work.h"
+#include "subsystems/linux/linux_file_locks.h"
 
 #include "proc/process.h"
 #include "util/nospec.h"
@@ -1374,20 +1375,18 @@ i64 DoPause()
     return kEINTR;
 }
 
-// flock(fd, op): advisory file lock. Real per-fd flag tracking via
-// a small global pool — sufficient for single-process callers that
-// rely on flock to coordinate against themselves (lock-then-fork
-// patterns) and for cross-process callers if the lock model later
-// gains contention. Bit-set tracks LOCK_SH / LOCK_EX / LOCK_NB.
-// LOCK_UN clears the entry. v0 doesn't actually block contending
-// callers (no real cross-process waiting); LOCK_NB always succeeds.
+// flock(fd, op): whole-file advisory lock owned by the open file description
+// (kernel/fs/locks.h via linux_file_locks.h). LOCK_SH / LOCK_EX / LOCK_UN,
+// optionally | LOCK_NB. A conflicting request with LOCK_NB fails -EAGAIN
+// (EWOULDBLOCK); without it the caller waits (a handled signal ends the wait
+// with -EINTR). dup'd and fork-inherited fds share the lock; it is released
+// by LOCK_UN or when the last reference to the OFD is dropped.
 i64 DoFlock(u64 fd, u64 op)
 {
     constexpr u64 kLockSh = 1;
     constexpr u64 kLockEx = 2;
-    constexpr u64 kLockUn = 8;
     constexpr u64 kLockNb = 4;
-    (void)kLockNb;
+    constexpr u64 kLockUn = 8;
     core::Process* p = core::CurrentProcess();
     if (p == nullptr || fd >= 16)
         return kEBADF;
@@ -1397,16 +1396,15 @@ i64 DoFlock(u64 fd, u64 op)
     if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 0, &acquired))
         return kEBADF;
     const u64 cmd = op & ~kLockNb;
-    if (cmd != kLockSh && cmd != kLockEx && cmd != kLockUn)
+    i64 rc = kEINVAL;
+    if (cmd == kLockSh || cmd == kLockEx || cmd == kLockUn)
     {
-        core::LinuxFdAcquiredRelease(&acquired);
-        return kEINVAL;
+        const u8 type =
+            cmd == kLockUn ? fs::locks::kLockUnlock : (cmd == kLockEx ? fs::locks::kLockWrite : fs::locks::kLockRead);
+        rc = LinuxFlockAcquired(p, acquired, type, (op & kLockNb) != 0);
     }
-    // We don't currently store flock state per-fd; just accept the
-    // call. Sub-GAP: real cross-process flock would need a global
-    // (path, holder-pid, mode) table that survives close-on-fork.
     core::LinuxFdAcquiredRelease(&acquired);
-    return 0;
+    return rc;
 }
 
 // personality(persona): query/set the process's execution

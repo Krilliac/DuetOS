@@ -468,7 +468,7 @@
     "number": 58,
     "name": "vfork",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall_clone.cpp::DoFork",
+    "owner": "kernel/subsystems/linux/syscall_clone.cpp::DoVfork",
     "fallback": "none (handled in linux dispatcher)"
   },
   {

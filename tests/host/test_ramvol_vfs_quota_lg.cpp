@@ -735,21 +735,56 @@ core::Result<void> NtfsReadFile(const Volume&, const u8*, const DataLocation&, u
 
 namespace exfat
 {
+u32 g_exfat_pinned_calls = 0;
+u32 g_exfat_unpinned_calls = 0;
+u32 g_exfat_pinned_index = 0;
+u64 g_exfat_pinned_epoch = 0;
+char g_exfat_pinned_path[128] = {};
+u64 g_exfat_pinned_offset = 0;
+u64 g_exfat_pinned_len = 0;
+i64 g_exfat_pinned_rc = 0;
+
 const Volume* ExfatVolumeByIndex(u32)
 {
+    ++g_exfat_unpinned_calls;
     return nullptr;
 }
 u64 ExfatVolumeEpoch(u32)
 {
+    ++g_exfat_unpinned_calls;
     return 0;
 }
 bool ExfatFindByPath(const Volume*, const char*, DirEntry*)
 {
+    ++g_exfat_unpinned_calls;
     return false;
 }
 i64 ExfatReadAt(const Volume*, const DirEntry*, u64, void*, u64)
 {
+    ++g_exfat_unpinned_calls;
     return -1;
+}
+i64 ExfatReadPathPinned(u32 index, u64 expected_epoch, const char* rel_path, u64 offset, void* out, u64 len)
+{
+    ++g_exfat_pinned_calls;
+    g_exfat_pinned_index = index;
+    g_exfat_pinned_epoch = expected_epoch;
+    g_exfat_pinned_path[0] = '\0';
+    if (rel_path != nullptr)
+    {
+        usize i = 0;
+        for (; i + 1 < sizeof(g_exfat_pinned_path) && rel_path[i] != '\0'; ++i)
+            g_exfat_pinned_path[i] = rel_path[i];
+        g_exfat_pinned_path[i] = '\0';
+    }
+    g_exfat_pinned_offset = offset;
+    g_exfat_pinned_len = len;
+    if (g_exfat_pinned_rc > 0 && out != nullptr)
+    {
+        const u64 n = static_cast<u64>(g_exfat_pinned_rc) < len ? static_cast<u64>(g_exfat_pinned_rc) : len;
+        std::memset(out, 'X', static_cast<usize>(n));
+    }
+    return g_exfat_pinned_rc;
 }
 } // namespace exfat
 
@@ -793,6 +828,7 @@ bool LinuxTtySerialWriteAllowed(const core::Process*)
     return true;
 }
 void LinuxPageCacheNoteWrite(const core::Process::LinuxFd&, u64, const void*, u64) {}
+void LinuxFileLocksRekeyFat32(u32, const char*, u64, u64) {}
 void LinuxPageCacheNoteTruncate(const core::Process::LinuxFd&, u64) {}
 i64 LinuxCgroupReadKernel(const core::Process::LinuxFd&, u64, void*, u64)
 {
@@ -1811,6 +1847,43 @@ void TestConcurrentRamVolNodeAndQuotaStress()
     EXPECT_EQ(RamUsed(), base_used);
 }
 
+void TestDualS22ExfatReadPathPinned()
+{
+    using namespace subsystems::linux::internal;
+    fs::exfat::g_exfat_pinned_calls = 0;
+    fs::exfat::g_exfat_unpinned_calls = 0;
+    fs::exfat::g_exfat_pinned_index = 0;
+    fs::exfat::g_exfat_pinned_epoch = 0;
+    fs::exfat::g_exfat_pinned_path[0] = '\0';
+    fs::exfat::g_exfat_pinned_offset = 0;
+    fs::exfat::g_exfat_pinned_len = 0;
+    fs::exfat::g_exfat_pinned_rc = 3;
+
+    core::Process::LinuxFd snap{};
+    snap.state = 2;
+    snap.vfs_backing = core::Process::kLinuxFdBackingExfat;
+    snap.vfs_volume = 2;
+    snap.vfs_generation = 0x123456789ull;
+    std::strcpy(snap.path, "/SUB/FILE.TXT");
+
+    u8 buf[8] = {};
+    const i64 ok_rc = LinuxReadRegularVfsBytes(nullptr, snap, 7, buf, 3);
+    EXPECT_EQ(ok_rc, 3);
+    EXPECT_EQ(fs::exfat::g_exfat_pinned_calls, 1u);
+    EXPECT_EQ(fs::exfat::g_exfat_unpinned_calls, 0u);
+    EXPECT_EQ(fs::exfat::g_exfat_pinned_index, 2u);
+    EXPECT_EQ(fs::exfat::g_exfat_pinned_epoch, 0x123456789ull);
+    EXPECT_STREQ(fs::exfat::g_exfat_pinned_path, "/SUB/FILE.TXT");
+    EXPECT_EQ(fs::exfat::g_exfat_pinned_offset, 7ull);
+    EXPECT_EQ(fs::exfat::g_exfat_pinned_len, 3ull);
+    EXPECT_EQ(buf[0], 'X');
+
+    fs::exfat::g_exfat_pinned_rc = -1;
+    EXPECT_EQ(LinuxReadRegularVfsBytes(nullptr, snap, 0, buf, 3), kEIO);
+    EXPECT_EQ(fs::exfat::g_exfat_pinned_calls, 2u);
+    EXPECT_EQ(fs::exfat::g_exfat_unpinned_calls, 0u);
+}
+
 } // namespace
 
 int main()
@@ -1828,5 +1901,6 @@ int main()
     TestFc1SingleLockStatCreateAndDuetNodeSizeFailClosed();
     TestFc2Fat32PendingCreateQuota();
     TestConcurrentRamVolNodeAndQuotaStress();
+    TestDualS22ExfatReadPathPinned();
     return duetos_host_test::finish_main("ramvol_vfs_quota_lg");
 }

@@ -16,6 +16,7 @@
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/linux_file_mmap.h"
+#include "subsystems/linux/linux_membarrier_rules.h"
 #include "subsystems/linux/signal_deliver.h"
 
 #include "arch/x86_64/serial.h"
@@ -1529,21 +1530,53 @@ i64 DoMunlockall()
 // membarrier + mlock2 — small mm-adjacent calls.
 // =============================================================
 
-// membarrier(cmd, flags) — synchronise memory barriers across
-// threads. cmd=0 is MEMBARRIER_CMD_QUERY which reports the
-// bitmask of supported commands. v0 supports none, so QUERY
-// returns 0 (which IS the documented "no commands" response).
-// Other commands: -EINVAL. musl's membarrier emulation then
-// falls back to signal-based barriers of its own.
+namespace
+{
+
+// Ticks slept by a membarrier grace period. Every CPU takes its periodic
+// scheduler tick IRQ (OnTimerTick / OnApTimerTick) and an interrupt is a full
+// barrier (iretq to ring 3 serialises), so after a full tick period every CPU
+// running a thread of the caller has executed one. SchedSleepTicks(n)
+// guarantees at least n-1 full periods; 3 leaves margin for AP timer drift.
+constexpr u64 kMembarrierGraceTicks = 3;
+
+void MembarrierGracePeriod()
+{
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    // GAP: PRIVATE_EXPEDITED waits out this tick grace period (~20-30 ms)
+    // instead of IPIing the CPUs running the caller's threads -- revisit with
+    // a per-process IPI helper.
+    // GAP: dynamic-musl smoke does not yet cover dlopen TLS install while a
+    // second thread is alive (the real consumer of PRIVATE_EXPEDITED).
+    sched::SchedSleepTicks(kMembarrierGraceTicks);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+} // namespace
+
+// membarrier(cmd, flags): QUERY reports the supported mask (25), GLOBAL and a
+// registered PRIVATE_EXPEDITED wait for a grace period, REGISTER_PRIVATE_
+// EXPEDITED records the registration (inherited on fork, reset on exec).
+// Rules: linux_membarrier_rules.h.
 i64 DoMembarrier(u64 cmd, u64 flags)
 {
-    // GAP: no MEMBARRIER_CMD_* beyond QUERY (an empty mask) - add an IPI-backed
-    // barrier when a caller needs one. musl's dlopen TLS install uses it only while
-    // other threads are alive; the dynamic-musl smoke does not cover that path.
-    (void)flags;
-    if (cmd == 0)
+    core::Process* p = core::CurrentProcess();
+    const bool registered = p != nullptr && __atomic_load_n(&p->linux_membarrier_registered, __ATOMIC_ACQUIRE) != 0;
+    const LinuxMembarrierDecision d = LinuxMembarrierDecide(cmd, flags, registered);
+    switch (d.action)
+    {
+    case LinuxMembarrierAction::Register:
+        if (p == nullptr)
+            return kEPERM;
+        __atomic_store_n(&p->linux_membarrier_registered, 1u, __ATOMIC_RELEASE);
         return 0;
-    return kEINVAL;
+    case LinuxMembarrierAction::GracePeriod:
+        MembarrierGracePeriod();
+        return 0;
+    case LinuxMembarrierAction::Return:
+    default:
+        return d.rc;
+    }
 }
 
 // mlock2(addr, len, flags) — pin pages. v0 doesn't swap, so

@@ -729,6 +729,11 @@ struct Process
     static constexpr u64 kCompatAutoVmLimit = 0x40000000ULL;
     u64 linux_mmap_cursor;
 
+    // membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED) state for this
+    // address space (0/1). Atomic accesses only; inherited across fork
+    // (matching Linux dup_mm) and cleared on exec commit (syscall.cpp).
+    u32 linux_membarrier_registered;
+
     // Linux vDSO mapping. linux_vdso_base is the user VA where
     // the kernel painted the embedded vDSO blob at spawn time
     // (one R-X page); the per-export VAs are
@@ -3267,6 +3272,9 @@ bool LinuxFdBindPairLowest(Process* p, u32 lo, LinuxFdPrepared* first, LinuxFdPr
 bool LinuxFdAcquire(Process* p, u32 fd, u8 expected_state, LinuxFdAcquired* acquired);
 bool LinuxFdAcquiredClone(const LinuxFdAcquired* source, LinuxFdAcquired* clone_out);
 void LinuxFdAcquiredRelease(LinuxFdAcquired* acquired);
+/// Return the monotonic non-zero OFD incarnation id (used as flock owner key)
+/// for a retained receipt, or 0 for boot-time tty descriptors / invalid receipts.
+u64 LinuxFdOfdLockKey(const LinuxFdAcquired* acquired);
 /// Re-snapshot descriptor-local bits plus authoritative shared OFD metadata
 /// after waiting for an I/O guard. The retained identity must still match the
 /// same fd generation/state/OFD/KFile; close+reuse fails without exposing

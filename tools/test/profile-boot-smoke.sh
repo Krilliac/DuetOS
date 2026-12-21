@@ -237,6 +237,9 @@ forbidden=(
     # or userland/ emits "] FAILED" / "] FAILURE" to collide with.
     "] FAIL"
     "self-test FAILED"
+    "[synfs] flock FAIL"
+    "VFORK-FAIL"
+    "MEMBAR-FAIL"
 )
 
 # `scenario` = the per-profile scenario output (NOT covered by the
@@ -528,6 +531,9 @@ case "${PROFILE}" in
             "[pe-elf-interop] linux-to-win32: PASS"
             "[pe-elf-interop] win32-to-linux: PASS"
             "[pe-elf-interop] RESULT PASS"
+            "[synfs] flock PASS"
+            "VFORK-OK"
+            "MEMBAR-OK"
         )
         ;;
     browser)

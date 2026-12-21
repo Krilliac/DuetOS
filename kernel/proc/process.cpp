@@ -23,6 +23,7 @@
 #include "drivers/video/widget.h"
 #include "fs/file_route.h"
 #include "fs/io_uring.h"
+#include "fs/locks.h"
 #include "fs/ramfs.h"
 #include "fs/win32_fat32_holds.h"
 #include "mm/address_space.h"
@@ -3318,6 +3319,11 @@ void ProcessCompleteExitFromReaper(Process* process)
         sched::WaitQueueWakeAll(&parent_to_wake->linux_wait_wq);
         ProcessRelease(parent_to_wake);
     }
+    // Release POSIX fcntl record locks now rather than waiting for wait4: a
+    // zombie stays findable by SchedFindProcessByPidRetained, so lazy reaping
+    // alone would let exited children block live callers.
+    ::duetos::fs::locks::ReleasePosixOwner(process->pid);
+    ::duetos::subsystems::linux::internal::LinuxVforkRelease(process->pid);
     ::duetos::subsystems::linux::internal::LinuxPidfdExitWake();
 }
 
@@ -5843,6 +5849,7 @@ using linux_ofd::OpenFileDescription;
 
 constinit OpenFileDescription g_ofd_pool[kOfdPoolCap] = {};
 sync::SpinLock g_ofd_lock{};
+u64 g_ofd_next_lock_gen = 1;
 
 // Allocate a fresh description with refcount 1. Returns the
 // 1-based pool index, or 0 if the pool is exhausted. Caller holds
@@ -5850,8 +5857,16 @@ sync::SpinLock g_ofd_lock{};
 u16 OfdAllocLocked(u64 offset, u32 status_flags, u8 regular_flags, u32 first_cluster, u32 size, u64 vfs_object,
                    u64 vfs_generation, u32 fat32_volume_tag)
 {
-    return linux_ofd::OfdAllocLocked(g_ofd_pool, kOfdPoolCap, offset, status_flags, regular_flags, first_cluster, size,
-                                     vfs_object, vfs_generation, fat32_volume_tag);
+    const u16 idx =
+        linux_ofd::OfdAllocLocked(g_ofd_pool, kOfdPoolCap, offset, status_flags, regular_flags, first_cluster, size,
+                                  vfs_object, vfs_generation, fat32_volume_tag, g_ofd_next_lock_gen);
+    if (idx != 0)
+    {
+        ++g_ofd_next_lock_gen;
+        if (g_ofd_next_lock_gen == 0)
+            g_ofd_next_lock_gen = 1;
+    }
+    return idx;
 }
 
 // Checked retain for an existing description. Caller holds g_ofd_lock.
@@ -5961,7 +5976,7 @@ namespace
 // linux_ofd::OfdReleaseAndReap).
 void LinuxFdReleaseOfd(u16 ofd)
 {
-    linux_ofd::OfdReleaseAndReap(g_ofd_pool, kOfdPoolCap, g_ofd_lock, ofd);
+    linux_ofd::OfdReleaseAndReap(g_ofd_pool, kOfdPoolCap, g_ofd_lock, ofd, &::duetos::fs::locks::ReleaseFlockOwner);
 }
 
 void LinuxFdOverlayOfdSnapshotLocked(const OpenFileDescription& description, Process::LinuxFd* snapshot)
@@ -6513,6 +6528,17 @@ void LinuxFdAcquiredRelease(LinuxFdAcquired* acquired)
     LinuxFdReleaseOfd(ofd);
     if (release_devpts)
         ::duetos::subsystems::linux::LinuxDevPtsOnFdClose(snap);
+}
+
+u64 LinuxFdOfdLockKey(const LinuxFdAcquired* acquired)
+{
+    if (acquired == nullptr || !acquired->owns_ofd_ref || acquired->snapshot.ofd == 0)
+        return 0;
+    sync::SpinLockGuard guard(g_ofd_lock);
+    const u16 ofd = acquired->snapshot.ofd;
+    if (ofd == 0 || ofd > kOfdPoolCap || g_ofd_pool[ofd - 1].refcount == 0)
+        return 0;
+    return g_ofd_pool[ofd - 1].lock_gen;
 }
 
 bool LinuxFdIoGuardEnter(const LinuxFdAcquired* acquired, LinuxFdIoGuard* guard)

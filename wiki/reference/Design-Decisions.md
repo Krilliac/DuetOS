@@ -18767,3 +18767,22 @@ Rejected:
 - Destroying `JsDomContext` inside `PrivFetchUnparkLocked`: `MNetFetch` still constructs its JS return value after `PrivFetchExec` returns `false`, so teardown must run only after the locked call unwinds.
 - Auto-migrating legacy FNV-1a 32 user files on login: ambiguous when two valid usernames share a 32-bit hash.
 - Nesting `auth_lock` inside `g_jar_lock` in `cookies.cpp`: bumping `g_jar_epoch` in `CookieJarClear` closes the check-to-insert race with zero new lock ordering.
+
+### Linux advisory locks in `kernel/fs/locks.{h,cpp}`, monotonic OFD `lock_gen`, and lazy POSIX reap (2026-12-21, L10b)
+
+Placed the single global 64-row advisory-lock table and its pure rules in `kernel/fs/locks.{h,cpp}` (`namespace duetos::fs::locks`) rather than inside `kernel/subsystems/linux/`, avoiding a `proc -> subsystems/linux` call edge and preparing a shared authority for future Win32 `LockFileEx` / `UnlockFileEx` / `NtLockFile` (verified currently as stubs). Assigned each OFD a monotonic non-zero `u64 lock_gen` in `OfdAllocLocked` and passed `&fs::locks::ReleaseFlockOwner` to `OfdReleaseAndReap` after dropping `g_ofd_lock`, preventing recycled-slot aliasing and covering every OFD teardown path. POSIX record locks are owned by thread-group `pid` and reaped lazily when `SchedFindProcessByPidRetained` returns null (looped to table capacity in `F_GETLK`).
+
+Rejected:
+- Linux-private lock table: prevents future Win32 `LockFileEx` sharing and introduces a `proc -> subsystems/linux` dependency.
+- Path-keyed table: aliases across mounts/renames and unrelated anonymous objects.
+- Per-fd `flock` ownership: breaks `dup` / `fork` sharing.
+- Exit-hook-only POSIX release: zombies awaiting `wait4` would retain locks until reaped.
+
+### Linux `vfork` parent suspension and `membarrier` tick grace period (2026-12-21, L10b)
+
+`vfork(2)` and `clone(CLONE_VFORK)` keep copy-on-write fork and suspend the calling thread on a 64-row completion table (`syscall_clone.cpp`) released authoritatively by `LinuxVforkRelease(pid)` on both exec commit (`syscall.cpp`) and child exit (`process.cpp`, right after publishing `Exited`), with `SchedFindProcessByPidRetained` as a secondary fallback. The wait is killable, not signal-interruptible (`SchedSleepTicks(1)` when a handled signal keeps `LinuxInterruptibleWait` returning immediately). `membarrier(2)` registers per-process state (inherited across `fork` matching `dup_mm`, reset on `exec`) and implements `GLOBAL` / `PRIVATE_EXPEDITED` using a 3-tick scheduler grace period fenced with `__ATOMIC_SEQ_CST`.
+
+Rejected:
+- Shared-address-space `vfork`: in-place `execve` replaces the address space and would destroy the parent's image; refactoring `execve` for shared AS is deferred behind a GAP.
+- Liveness-probe-only child-exit detection: risks deadlock if a zombie remains findable before `wait4`.
+- IPI-expedited `membarrier` in this slice: deferred behind a GAP until a per-process IPI helper is exported from `sched`.

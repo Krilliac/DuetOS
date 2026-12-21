@@ -27,6 +27,7 @@
 #include "subsystems/linux/fs_modify_notify.h"
 #include "subsystems/linux/inotify.h"
 #include "subsystems/linux/linux_append_section.h"
+#include "subsystems/linux/linux_file_locks.h"
 #include "subsystems/linux/linux_file_mmap.h"
 #include "subsystems/linux/linux_stat_times.h"
 #include "subsystems/linux/linux_tty_gate.h"
@@ -856,10 +857,12 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
                 {
                     update_first_cluster = true;
                     first_cluster = created.first_cluster;
-                    // The file exists now: adopt its slot identity.
+                    // The file exists now: adopt its slot identity and migrate
+                    // any locks taken while the fd was still PendingCreate.
                     update_identity = true;
                     noted.vfs_object = created.slot_pos;
                     noted.vfs_generation = created.slot_gen;
+                    LinuxFileLocksRekeyFat32(snapshot.vfs_volume, snapshot.path, created.slot_pos, created.slot_gen);
                 }
             }
         }

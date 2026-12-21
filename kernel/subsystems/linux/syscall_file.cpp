@@ -20,6 +20,7 @@
 #include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/fanotify.h"
 #include "subsystems/linux/inotify.h"
+#include "subsystems/linux/linux_file_locks.h"
 #include "subsystems/linux/linux_stat_times.h"
 #include "subsystems/linux/linux_tty_gate.h"
 #include "subsystems/linux/syscall_async_io.h"
@@ -1150,13 +1151,8 @@ i64 LinuxReadRegularVfsBytes(core::Process* p, const core::Process::LinuxFd& sna
 
     case core::Process::kLinuxFdBackingExfat:
     {
-        const fs::exfat::Volume* vol = fs::exfat::ExfatVolumeByIndex(snap.vfs_volume);
-        if (vol == nullptr || fs::exfat::ExfatVolumeEpoch(snap.vfs_volume) != snap.vfs_generation)
-            return kEIO;
-        fs::exfat::DirEntry entry{};
-        if (!fs::exfat::ExfatFindByPath(vol, snap.path, &entry))
-            return kEIO;
-        const i64 got = fs::exfat::ExfatReadAt(vol, &entry, offset, kernel_dst, len);
+        const i64 got =
+            fs::exfat::ExfatReadPathPinned(snap.vfs_volume, snap.vfs_generation, snap.path, offset, kernel_dst, len);
         return (got < 0) ? kEIO : got;
     }
 
@@ -2132,6 +2128,7 @@ i64 DoClose(u64 fd)
             core::LinuxFdAcquiredRelease(&acquired);
             return 0;
         }
+        LinuxFileLocksOnClose(p, acquired);
         core::LinuxFdDetached detached{};
         const bool unbound = core::LinuxFdUnbindAcquired(p, static_cast<u32>(fd), &acquired, &detached);
         core::LinuxFdAcquiredRelease(&acquired);
@@ -2142,6 +2139,14 @@ i64 DoClose(u64 fd)
         return 0;
     }
 
+    {
+        core::LinuxFdAcquired closing{};
+        if (core::LinuxFdAcquire(p, static_cast<u32>(fd), 0, &closing))
+        {
+            LinuxFileLocksOnClose(p, closing);
+            core::LinuxFdAcquiredRelease(&closing);
+        }
+    }
     core::LinuxFdDetached detached{};
     if (!core::LinuxFdUnbind(p, static_cast<u32>(fd), &detached))
         return kEBADF;
