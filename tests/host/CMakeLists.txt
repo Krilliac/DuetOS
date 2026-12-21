@@ -11361,3 +11361,53 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
 )
+
+# b1-usb-input-net: USB absolute pointers, AltGr layouts, keyboard LEDs and
+# USB class auto-bind. The real usbhid Rust crate is built once (same rlib +
+# panic=abort staticlib recipe as duetos_exfat above).
+set(DUETOS_USBHID_RLIB "${DUETOS_HOST_RUST_DIR}/libusbhid.rlib")
+set(DUETOS_USBHID_HOST_STATICLIB "${DUETOS_HOST_RUST_DIR}/usbhid_host${CMAKE_STATIC_LIBRARY_SUFFIX}")
+set(DUETOS_USBHID_SOURCE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/hid_rust/src/lib.rs")
+set(DUETOS_USBHID_HOST_SHIM "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/usbhid_fuzz_shim.rs")
+add_custom_command(
+    OUTPUT "${DUETOS_USBHID_RLIB}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${DUETOS_HOST_RUST_DIR}"
+    COMMAND "${DUETOS_HOST_RUSTC_EXECUTABLE}" --edition=2021 -C panic=abort --crate-type=rlib --crate-name usbhid -O
+            "${DUETOS_USBHID_SOURCE}" -o "${DUETOS_USBHID_RLIB}"
+    DEPENDS "${DUETOS_USBHID_SOURCE}"
+    COMMENT "Building hosted usbhid rlib"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${DUETOS_USBHID_HOST_STATICLIB}"
+    COMMAND "${DUETOS_HOST_RUSTC_EXECUTABLE}" --edition=2021 -C panic=abort --crate-type=staticlib
+            --extern "usbhid=${DUETOS_USBHID_RLIB}" "${DUETOS_USBHID_HOST_SHIM}" -o "${DUETOS_USBHID_HOST_STATICLIB}"
+    DEPENDS "${DUETOS_USBHID_HOST_SHIM}" "${DUETOS_USBHID_RLIB}"
+    COMMENT "Building hosted usbhid static library"
+    VERBATIM
+)
+add_custom_target(duetos_usbhid_host_rust DEPENDS "${DUETOS_USBHID_HOST_STATICLIB}")
+
+# hw-usb-abs-pointer: QEMU usb-tablet positions through the real descriptor
+# walk, HidMouseInjectWithLayout and the packet coalescer.
+add_host_test(hid_absolute_pointer)
+target_compile_definitions(test_hid_absolute_pointer PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(
+    test_hid_absolute_pointer PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/hid_rust/include"
+)
+target_sources(
+    test_hid_absolute_pointer
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/hid_descriptor.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_input.cpp"
+)
+add_dependencies(test_hid_absolute_pointer duetos_usbhid_host_rust)
+target_link_libraries(test_hid_absolute_pointer PRIVATE "${DUETOS_USBHID_HOST_STATICLIB}")
+set_property(TARGET test_hid_absolute_pointer APPEND PROPERTY LINK_DEPENDS "${DUETOS_USBHID_HOST_STATICLIB}")
+# The Rust crate's own unit tests (descriptor fields, limits).
+add_test(
+    NAME usbhid_rust_unit
+    COMMAND "${CMAKE_COMMAND}" -E chdir "${DUETOS_HOST_RUST_DIR}" "${CMAKE_COMMAND}"
+            "-DRUSTC=${DUETOS_HOST_RUSTC_EXECUTABLE}" "-DSRC=${DUETOS_USBHID_SOURCE}"
+            -P "${CMAKE_SOURCE_DIR}/run_rust_unit_tests.cmake"
+)
