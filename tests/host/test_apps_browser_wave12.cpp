@@ -26,6 +26,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 namespace duetos_host_test
 {
@@ -722,6 +723,14 @@ void TestFaviconDiscoveryAndDecode()
     const char* htmlUnsafe = "<html><head><link rel=\"icon\" href=\"javascript:alert(1)\"></head></html>";
     EXPECT_FALSE(FaviconExtractLinkHref(htmlUnsafe, ::duetos_host_test::StrLen32(htmlUnsafe), href, sizeof(href)));
 
+    // An href that does not fit is no href: a cut one names another file.
+    const std::string longIcon = "<link rel=icon href=/" + std::string(sizeof(href) - 2, 'i') + ">";
+    EXPECT_TRUE(FaviconExtractLinkHref(longIcon.c_str(), ::duetos_host_test::StrLen32(longIcon.c_str()), href,
+                                       sizeof(href)));
+    const std::string cutIcon = "<link rel=icon href=/" + std::string(sizeof(href) - 1, 'i') + ">";
+    EXPECT_FALSE(
+        FaviconExtractLinkHref(cutIcon.c_str(), ::duetos_host_test::StrLen32(cutIcon.c_str()), href, sizeof(href)));
+
     // Fallback /favicon.ico URL derivation.
     char defUrl[128] = {};
     EXPECT_TRUE(FaviconDefaultUrl("https://example.com:8443/docs/page?x=1", defUrl, sizeof(defUrl)));
@@ -1279,6 +1288,10 @@ void TestAssistantGroundedEngineAndSession()
     EXPECT_TRUE(::duetos_host_test::StrContains(out, "local mode"));
     EXPECT_TRUE(AssistantRespond("open https://claude.ai/code", out, sizeof(out)));
     EXPECT_STREQ(out, "navigate:https://claude.ai/code");
+    // A search that does not fit in a URL is refused, not searched in part.
+    const std::string longSearch = "search " + std::string(100, '&');
+    EXPECT_TRUE(AssistantRespond(longSearch.c_str(), out, sizeof(out)));
+    EXPECT_FALSE(::duetos_host_test::StrContains(out, "navigate:"));
     EXPECT_TRUE(AssistantRespond("status", out, sizeof(out)));
     EXPECT_STREQ(out, "status:requested");
     EXPECT_TRUE(AssistantRespond("arm?", out, sizeof(out)));
