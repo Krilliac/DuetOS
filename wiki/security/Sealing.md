@@ -236,8 +236,8 @@ walks the root directory itself and keeps three answers apart: found,
 absent, and could-not-tell. Absent means the walk reached a real 0x00
 end-of-directory slot or a real on-disk end-of-chain marker. A failed
 cluster or FAT-sector read, a free, bad or out-of-range chain link, and a
-root chain longer than 64 clusters (`kRootChainMaxClusters`, at most
-256 KiB at the 4 KiB maximum cluster size) are all errors (locked or
+root chain longer than 64 clusters (`kRootChainMaxClusters`, 256 KiB of
+root at 4 KiB clusters) are all errors (locked or
 RAM-only), never "no key file" (which would provision over the real one) or
 "no store" (which would migrate the default accounts over an unbound store).
 The generic FAT32 walker (`WalkDirChain`) is bounded at the 2 MiB FAT
