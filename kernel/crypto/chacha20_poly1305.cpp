@@ -413,14 +413,14 @@ void Poly1305Mac(const u8 otk[kPoly1305KeyBytes], const u8* msg, u64 msg_len, u8
 bool ChaCha20Poly1305Seal(const u8 key[kChaCha20KeyBytes], const u8 nonce[kChaCha20NonceBytes], const u8* aad,
                           u64 aad_len, const u8* pt, u64 pt_len, u8* ct_out, u8 tag_out[kPoly1305TagBytes])
 {
-    if (key == nullptr || nonce == nullptr || tag_out == nullptr)
+    if (tag_out == nullptr)
         return false;
-    if (aad_len > 0 && aad == nullptr)
+    if (key == nullptr || nonce == nullptr || (aad_len > 0 && aad == nullptr) ||
+        (pt_len > 0 && (pt == nullptr || ct_out == nullptr)) || pt_len > kMaxAeadBytes)
+    {
+        VolatileZero(tag_out, kPoly1305TagBytes);
         return false;
-    if (pt_len > 0 && (pt == nullptr || ct_out == nullptr))
-        return false;
-    if (pt_len > kMaxAeadBytes)
-        return false;
+    }
 
     if (pt_len > 0)
         ChaCha20Xor(key, 1u, nonce, pt, ct_out, pt_len);
@@ -456,8 +456,13 @@ bool ChaCha20Poly1305Open(const u8 key[kChaCha20KeyBytes], const u8 nonce[kChaCh
 bool XChaCha20Poly1305Seal(const u8 key[kChaCha20KeyBytes], const u8 nonce[kXChaCha20NonceBytes], const u8* aad,
                            u64 aad_len, const u8* pt, u64 pt_len, u8* ct_out, u8 tag_out[kPoly1305TagBytes])
 {
-    if (key == nullptr || nonce == nullptr || tag_out == nullptr)
+    if (tag_out == nullptr)
         return false;
+    if (key == nullptr || nonce == nullptr)
+    {
+        VolatileZero(tag_out, kPoly1305TagBytes);
+        return false;
+    }
 
     u8 subkey[kChaCha20KeyBytes];
     u8 ietf_nonce[kChaCha20NonceBytes];

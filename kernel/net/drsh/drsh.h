@@ -10,11 +10,12 @@
  * that multiplexes interactive shell access and full-desktop access —
  * but is NOT bit-compatible with SSH-2:
  *
- *   - No big-int crypto in v0 (no RSA / DH / curve25519). The kernel
- *     currently exposes AES-128, HMAC-SHA256, PBKDF2-HMAC-SHA256;
- *     that's enough for a pre-shared-secret design and not enough for
- *     public-key auth. When a big-int + curve subsystem lands, an
- *     ECDHE handshake variant can plug in alongside the PSK one.
+ *   - v3 handshake uses RFC 9383 SPAKE2+ (P-256, SHA-256, HKDF-SHA256,
+ *     HMAC-SHA256) so passive eavesdroppers and active MITMs have no
+ *     offline dictionary oracle, and the server holds only a verifier
+ *     { salt, iterations, w0, L = w1 * G } instead of the plaintext password
+ *     (or w1). Legacy v2 (0x0002) is disabled by default and requires an
+ *     explicit DrshSetLegacyV2Enabled(true) opt-in.
  *   - One channel per accepted session. The TCP v1 stack and DRSH
  *     service can host several bounded, independent authenticated
  *     sessions; each accepted connection gets its own task and key
@@ -39,22 +40,19 @@
  *   reflection and drop end the session. This is straightforward
  *   encrypt-then-MAC framing — same shape used by IPsec / SSH BCS.
  *
- * Handshake (peer roles are server S / client C):
+ * Handshake v3 (RFC 9383 SPAKE2+-P256-SHA256-HKDF-SHA256-HMAC-SHA256):
  *
- *     C -> S : DrshHello   { magic, version, nonce_c[16] }
- *     S -> C : DrshHello   { magic, version, nonce_s[16] }
- *     S -> C : DrshChallenge { challenge[32] }   (random)
- *     C -> S : DrshAuth     { hmac_response[32] }
- *           hmac_response = HMAC-SHA256(pmk, "DRSH-AUTH" || nonce_s || nonce_c || challenge)
- *           pmk           = PBKDF2-HMAC-SHA256(password, "DRSH-PMK" || nonce_s, 4096, 32)
- *     S verifies; on success derives session keys:
- *           kdf_in       = nonce_s || nonce_c
- *           session_enc_key  = HMAC-SHA256(pmk, "DRSH-ENC" || kdf_in)[:16]
- *           session_mac_s2c  = HMAC-SHA256(pmk, "DRSH-MSC" || kdf_in)[:32]
- *           session_mac_c2s  = HMAC-SHA256(pmk, "DRSH-MCS" || kdf_in)[:32]
- *           session_ctr_s2c  = HMAC-SHA256(pmk, "DRSH-IVS" || kdf_in)[:16]
- *           session_ctr_c2s  = HMAC-SHA256(pmk, "DRSH-IVC" || kdf_in)[:16]
- *     S -> C : DrshAuthOk
+ *     C -> S : DrshHello    { magic, version=0x0003, nonce_c[16] }
+ *     S -> C : DrshHello    { magic, version=0x0003, nonce_s[16] }
+ *     S -> C : DrshSpake2pS { salt[16], iters_be32, shareV[65] }
+ *     C -> S : DrshSpake2pC { shareP[65] }
+ *     C -> S : DrshAuth     { confirmP[32] }
+ *     S verifies confirmP (constant-time); on mismatch sends AuthFail.
+ *     On success derives session keys from K_shared (via DeriveSessionKeys)
+ *     and sends authenticated AuthOk { confirmV[32] } at s2c seq 0.
+ *
+ *     Legacy v2 (disabled by default): HelloC(0x0002) -> HelloS ->
+ *     Challenge -> Auth(HMAC(PBKDF2(pw, salt, 100000), ...)) -> AuthOk.
  *
  * Channels (after auth):
  *
@@ -82,41 +80,49 @@ namespace duetos::net::drsh
 // ---------------------------------------------------------------
 
 inline constexpr u32 kDrshMagic = 0x44525348; // "DRSH"
-// v2: the frame MAC binds a direction label and a per-direction sequence
-// number and keys are split per direction (a v1 client fails cleanly at HELLO).
-inline constexpr u16 kDrshVersion = 0x0002;
+// v3: RFC 9383 SPAKE2+ augmented PAKE over P-256 (OD #8). Legacy v2 (0x0002)
+// is disabled by default; v1 (0x0001) is always rejected.
+inline constexpr u16 kDrshVersion = 0x0003;
+inline constexpr u16 kDrshVersionLegacyV2 = 0x0002;
 inline constexpr u16 kDrshDefaultPort = 4322;
 inline constexpr u32 kDrshMaxSessions = 8;
 
 inline constexpr u32 kDrshMaxPayload = 4096; // per-frame ciphertext cap
 inline constexpr u32 kDrshNonceBytes = 16;
-inline constexpr u32 kDrshChallengeBytes = 32;
-inline constexpr u32 kDrshHmacTagBytes = 16; // truncated HMAC-SHA256 for frame MAC
-inline constexpr u32 kDrshEncKeyBytes = 16;  // AES-128
+inline constexpr u32 kDrshChallengeBytes = 32; // legacy v2 only
+inline constexpr u32 kDrshHmacTagBytes = 16;   // truncated HMAC-SHA256 for frame MAC
+inline constexpr u32 kDrshEncKeyBytes = 16;    // AES-128
 inline constexpr u32 kDrshMacKeyBytes = 32;
 inline constexpr u32 kDrshCtrBytes = 16; // AES-CTR initial counter
 
-inline constexpr u32 kDrshPbkdfIters = 4096;
+inline constexpr u32 kDrshPbkdfIters = 100000;
+inline constexpr u32 kDrshMinPbkdfIters = 100000;
+inline constexpr u32 kDrshSpake2pSaltBytes = 16;
+inline constexpr u32 kDrshSpake2pPointBytes = 65;
+inline constexpr u32 kDrshSpake2pConfirmBytes = 32;
 inline constexpr u32 kDrshPmkBytes = 32;
 
 inline constexpr u32 kDrshMaxPasswordBytes = 64;
 
-// Brute-force lockout policy — mirrors the local-login lockout in
-// security/auth.h (kAuthLockoutThreshold / kAuthLockoutDurationNs) so
-// a remote attacker faces the same wall the console login already
-// puts up. After kDrshLockoutThreshold consecutive handshakes that
-// complete the AUTH step with a WRONG password, the listener refuses
-// ALL new connections — without running any crypto — for
-// kDrshLockoutDurationNs. A successful handshake, a password
-// rotation, or `drshd unlock` clears the streak.
+// Brute-force lockout policy, keyed PER PEER IPv4 address (see
+// net/drsh/drsh_lockout.h). After kDrshLockoutThreshold consecutive
+// handshakes from one address that complete AUTH with a WRONG password,
+// that address is refused (no crypto run) for kDrshLockoutDurationNs; other
+// addresses are unaffected. A looser global cap bounds guessing spread over
+// many addresses: kDrshGlobalLockoutThreshold bad credentials inside one
+// kDrshGlobalWindowNs window refuse every address that has NOT completed a
+// good handshake under the current password, for kDrshLockoutDurationNs.
+// An address that authenticated is never subject to the global lock (only
+// to its own per-address lock), so a flood cannot lock the admin out.
 //
-// Only genuine bad-credential handshakes feed the streak: malformed
+// Only genuine bad-credential handshakes feed the counters: malformed
 // frames, version mismatches, and bare TCP connects that drop before
-// AUTH do NOT count. Counting raw connection noise would let a port
-// scanner lock the admin out of their own box (a self-DoS) — the
-// opposite of what the wall is for.
+// AUTH do NOT count.
 inline constexpr u32 kDrshLockoutThreshold = 5;
+inline constexpr u32 kDrshGlobalLockoutThreshold = 20;
+inline constexpr u64 kDrshGlobalWindowNs = 60ull * 1000ull * 1000ull * 1000ull;    // 60 s
 inline constexpr u64 kDrshLockoutDurationNs = 60ull * 1000ull * 1000ull * 1000ull; // 60 s
+inline constexpr u32 kDrshLockoutPeerSlots = 16;
 
 // Channel identifiers — 0 reserved for control.
 inline constexpr u8 kDrshChannelControl = 0;
@@ -126,12 +132,14 @@ inline constexpr u8 kDrshChannelDesktop = 2;
 // Frame types (the `type` byte on the wire).
 enum DrshFrameType : u8
 {
-    kDrshFrameHelloC = 1, // client hello
-    kDrshFrameHelloS = 2, // server hello
-    kDrshFrameChallenge = 3,
+    kDrshFrameHelloC = 1,    // client hello
+    kDrshFrameHelloS = 2,    // server hello
+    kDrshFrameChallenge = 3, // legacy v2 only
     kDrshFrameAuth = 4,
     kDrshFrameAuthOk = 5,
     kDrshFrameAuthFail = 6,
+    kDrshFrameSpake2pC = 7, // client SPAKE2+ shareP[65]
+    kDrshFrameSpake2pS = 8, // server salt[16] || iters_be32 || shareV[65]
     kDrshFrameChannelOpen = 10,
     kDrshFrameChannelOpenAck = 11,
     kDrshFrameChannelDenied = 12,
@@ -177,10 +185,10 @@ struct DrshStatus
     u64 bytes_rx;
     u64 bytes_tx;
     // Brute-force throttle state (see kDrshLockoutThreshold).
-    u64 throttled_total; // connections refused while the lockout was armed
-    u64 locked_until_ns; // 0 = not locked; else MonotonicNs at which the lockout lifts
-    u32 failed_streak;   // consecutive bad-credential handshakes since last success / unlock
-    u32 _pad4;
+    u64 throttled_total; // connections refused while a peer or global lockout was armed
+    u64 locked_until_ns; // 0 = global lock not armed; else MonotonicNs at which it lifts
+    u32 failed_streak;   // bad-credential handshakes in the current global window
+    u32 locked_peers;    // peers currently holding a per-address lock
 };
 
 /// One-time module init. Idempotent. Wires the service into the
@@ -192,6 +200,12 @@ void DrshInit();
 /// (after which connect attempts are rejected outright). Caps at
 /// kDrshMaxPasswordBytes; returns false on overflow.
 bool DrshSetPassword(const char* password);
+
+/// Enable or disable legacy DRSH v2 (0x0002) compatibility. Disabled by default
+/// per OD #8. Refuses while the listener or a session is active, and refuses
+/// enabling if a password is already stored without plaintext (call
+/// DrshSetPassword after enabling if legacy v2 is intentionally required).
+bool DrshSetLegacyV2Enabled(bool enabled);
 
 /// Start the listener on `port` (or kDrshDefaultPort if 0). By default
 /// only loopback peers are admitted. `allow_external=true` opts into

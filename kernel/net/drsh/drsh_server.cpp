@@ -3,6 +3,7 @@
 #include "net/drsh/drsh_internal.h"
 
 #include "arch/x86_64/serial.h"
+#include "crypto/spake2plus.h"
 #include "crypto/wipe.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
@@ -11,6 +12,7 @@
 #include "sched/sched.h"
 #include "security/event_ring.h"
 #include "time/timekeeper.h"
+#include "util/random.h"
 
 /*
  * DRSH — service orchestration.
@@ -70,70 +72,59 @@ void ResetSessionKeys(DrshSession& sess)
 }
 
 // ----------------------------------------------------------------
-// Brute-force lockout — the same shape as security/auth.cpp's
-// per-account lockout, applied to the system-wide DRSH pre-shared key.
-// State lives in DrshGlobal and is shared by the listener, session workers,
-// and admin shell commands under the state lock.
+// Brute-force lockout — per-peer IPv4 streaks plus a looser global
+// cap for untrusted peers (net/drsh/drsh_lockout.h). State lives in
+// DrshGlobal::lockout under g_global.state_lock; events are published
+// outside the lock.
 // ----------------------------------------------------------------
 
-// True iff the listener is currently refusing connections because the
-// failure threshold was crossed. Side effect (mirrors auth.cpp's
-// AccountIsLocked): an expired lockout auto-thaws — the streak and
-// timer are cleared and an unlock event is published — so the next
-// accept boundary that runs past the threshold window re-opens the
-// door without a separate sweep.
-bool LockoutActiveLocked(u64 now_ns)
+bool LockoutRefusesPeer(Ipv4Address peer_ip, u64 now_ns)
 {
-    if (g_global.locked_until_ns == 0)
-        return false;
-    if (now_ns < g_global.locked_until_ns)
-        return true;
-    g_global.locked_until_ns = 0;
-    g_global.failed_streak = 0;
-    duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthAccountUnlocked, 0, 0 /*expired*/, 0,
-                                           "drshd");
-    return false;
-}
-
-bool LockoutActive(u64 now_ns)
-{
-    sync::SpinLockGuard guard(g_global.state_lock);
-    return LockoutActiveLocked(now_ns);
-}
-
-// A successful handshake clears the streak — the legitimate admin just
-// proved they hold the key, so an attacker's prior misses shouldn't
-// keep them on the brink.
-void RegisterAuthSuccess()
-{
-    sync::SpinLockGuard guard(g_global.state_lock);
-    g_global.failed_streak = 0;
-    g_global.locked_until_ns = 0;
-}
-
-// A genuine wrong-credential handshake bumps the streak and, on
-// crossing the threshold, arms the timed lockout.
-void RegisterAuthFailure(u64 now_ns)
-{
-    u32 streak = 0;
-    bool locked_now = false;
+    bool thawed = false;
+    bool refused = false;
     {
         sync::SpinLockGuard guard(g_global.state_lock);
-        if (g_global.failed_streak < 0xFFFFFFFFu)
-            ++g_global.failed_streak;
-        streak = g_global.failed_streak;
-        if (g_global.failed_streak >= kDrshLockoutThreshold && g_global.locked_until_ns == 0)
-        {
-            g_global.locked_until_ns = now_ns + kDrshLockoutDurationNs;
-            locked_now = true;
-        }
+        const u32 ip = lockout::PackIp(peer_ip.octets);
+        refused = (lockout::Check(g_global.lockout, ip, now_ns, &thawed) != lockout::Admit::Ok);
     }
-    duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthLoginFailure, 0, 0, streak, "drshd");
-    if (locked_now)
+    if (thawed)
     {
-        duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthAccountLocked, 0, streak,
+        duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthAccountUnlocked, 0, 0 /*expired*/, 0,
+                                               "drshd");
+    }
+    return refused;
+}
+
+// A successful handshake clears that peer's streak and marks it trusted
+// (exempt from the global cap under the current password).
+void RegisterAuthSuccess(Ipv4Address peer_ip, u64 now_ns)
+{
+    sync::SpinLockGuard guard(g_global.state_lock);
+    lockout::RegisterSuccess(g_global.lockout, lockout::PackIp(peer_ip.octets), now_ns);
+}
+
+// A genuine wrong-credential handshake updates the peer streak and global
+// window; publishes events outside state_lock.
+void RegisterAuthFailure(Ipv4Address peer_ip, u64 now_ns)
+{
+    lockout::FailureResult res{};
+    {
+        sync::SpinLockGuard guard(g_global.state_lock);
+        res = lockout::RegisterFailure(g_global.lockout, lockout::PackIp(peer_ip.octets), now_ns);
+    }
+    duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthLoginFailure, 0, 0, res.peer_streak,
+                                           "drshd");
+    if (res.peer_locked_now)
+    {
+        duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthAccountLocked, 0, res.peer_streak,
                                                kDrshLockoutDurationNs, "drshd");
-        KLOG_WARN("net/drsh", "listener locked (consecutive bad-credential handshakes)");
+        KLOG_WARN("net/drsh", "peer locked (consecutive bad-credential handshakes)");
+    }
+    if (res.global_locked_now)
+    {
+        duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthAccountLocked, 0,
+                                               kDrshGlobalLockoutThreshold, kDrshLockoutDurationNs, "drshd");
+        KLOG_WARN("net/drsh", "global untrusted lockout armed (distributed bad credentials)");
     }
 }
 
@@ -146,7 +137,7 @@ bool ListenerRunning()
 bool PasswordConfigured()
 {
     sync::SpinLockGuard guard(g_global.state_lock);
-    return g_global.password_len != 0;
+    return g_global.password_set;
 }
 
 bool PeerAllowed(Ipv4Address peer_ip)
@@ -253,35 +244,52 @@ void ReleaseShellChannel()
     g_global.shell_channel_active = false;
 }
 
-bool TryEnterPreAuth(u64 now_ns, u8 out_pw[kDrshMaxPasswordBytes], u32* out_pw_len)
+bool TryEnterPreAuth(Ipv4Address peer_ip, u64 now_ns, crypto::Spake2pVerifier& out_verifier,
+                     u8 out_pw[kDrshMaxPasswordBytes], u32* out_pw_len, bool* out_allow_legacy)
 {
-    sync::SpinLockGuard guard(g_global.state_lock);
-    if (LockoutActiveLocked(now_ns))
+    bool thawed = false;
+    bool entered = false;
     {
-        ++g_global.throttled_total;
-        return false;
+        sync::SpinLockGuard guard(g_global.state_lock);
+        if (!g_global.password_set)
+        {
+            ++g_global.throttled_total;
+        }
+        else if (lockout::TryEnter(g_global.lockout, lockout::PackIp(peer_ip.octets), now_ns, &thawed) !=
+                 lockout::Admit::Ok)
+        {
+            ++g_global.throttled_total;
+        }
+        else
+        {
+            out_verifier = g_global.verifier;
+            *out_allow_legacy = g_global.allow_legacy_v2;
+            if (g_global.allow_legacy_v2)
+            {
+                *out_pw_len = g_global.password_len;
+                for (u32 i = 0; i < g_global.password_len && i < kDrshMaxPasswordBytes; ++i)
+                    out_pw[i] = g_global.password[i];
+            }
+            else
+            {
+                *out_pw_len = 0;
+                crypto::VolatileZero(out_pw, kDrshMaxPasswordBytes);
+            }
+            entered = true;
+        }
     }
-    // Cap simultaneous pre-auth handshakes at the remaining lockout headroom
-    // so parallel connections cannot overshoot kDrshLockoutThreshold guesses.
-    const u32 remaining =
-        (g_global.failed_streak < kDrshLockoutThreshold) ? (kDrshLockoutThreshold - g_global.failed_streak) : 0u;
-    if (g_global.preauth_in_flight >= remaining || g_global.password_len == 0)
+    if (thawed)
     {
-        ++g_global.throttled_total;
-        return false;
+        duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthAccountUnlocked, 0, 0 /*expired*/, 0,
+                                               "drshd");
     }
-    ++g_global.preauth_in_flight;
-    *out_pw_len = g_global.password_len;
-    for (u32 i = 0; i < g_global.password_len && i < kDrshMaxPasswordBytes; ++i)
-        out_pw[i] = g_global.password[i];
-    return true;
+    return entered;
 }
 
-void LeavePreAuth()
+void LeavePreAuth(Ipv4Address peer_ip)
 {
     sync::SpinLockGuard guard(g_global.state_lock);
-    if (g_global.preauth_in_flight > 0)
-        --g_global.preauth_in_flight;
+    lockout::Leave(g_global.lockout, lockout::PackIp(peer_ip.octets));
 }
 
 bool HandleSessionFrames(DrshTransport& t, DrshSession& sess, volatile bool* stop_requested)
@@ -377,9 +385,14 @@ void RunOneSession(DrshClientSession& client)
         return;
     }
 
-    u8 local_pw[kDrshMaxPasswordBytes];
+    crypto::Spake2pVerifier local_ver{};
+    u8 local_pw[kDrshMaxPasswordBytes]{};
     u32 local_pw_len = 0;
-    if (!TryEnterPreAuth(duetos::time::MonotonicNs(), local_pw, &local_pw_len))
+    bool local_allow_legacy = false;
+    crypto::ScopeWipe wipe_local_ver(&local_ver, sizeof(local_ver));
+    crypto::ScopeWipe wipe_local_pw(local_pw, sizeof(local_pw));
+    if (!TryEnterPreAuth(client.peer_ip, duetos::time::MonotonicNs(), local_ver, local_pw, &local_pw_len,
+                         &local_allow_legacy))
     {
         if (t.Close != nullptr)
             t.Close(t.ctx);
@@ -388,15 +401,17 @@ void RunOneSession(DrshClientSession& client)
         return;
     }
 
-    const HandshakeOutcome outcome = ServerHandshake(t, local_pw, local_pw_len, client.session);
-    for (u32 i = 0; i < kDrshMaxPasswordBytes; ++i)
-        reinterpret_cast<volatile u8*>(local_pw)[i] = 0;
-    LeavePreAuth();
+    const HandshakeOutcome outcome =
+        ServerHandshake(t, local_ver, client.session, local_allow_legacy ? local_pw : nullptr,
+                        local_allow_legacy ? local_pw_len : 0u, local_allow_legacy);
+    crypto::VolatileZero(local_pw, sizeof(local_pw));
+    crypto::Spake2pWipeVerifier(local_ver);
+    LeavePreAuth(client.peer_ip);
 
     if (outcome == HandshakeOutcome::Ok)
     {
         MarkSessionAuthenticated(client);
-        RegisterAuthSuccess();
+        RegisterAuthSuccess(client.peer_ip, duetos::time::MonotonicNs());
         TransportMarkAuthenticated(t);
         duetos::net::SocketSetRecvTimeout(accepted_idx, kAuthenticatedRecvTimeoutTicks);
         (void)HandleSessionFrames(t, client.session, &client.stop_requested);
@@ -413,7 +428,7 @@ void RunOneSession(DrshClientSession& client)
             ++g_global.auth_failures_total;
         }
         if (outcome == HandshakeOutcome::BadCredentials)
-            RegisterAuthFailure(duetos::time::MonotonicNs());
+            RegisterAuthFailure(client.peer_ip, duetos::time::MonotonicNs());
         KLOG_WARN("net/drsh", "handshake refused");
     }
 
@@ -472,11 +487,10 @@ void ServerTaskEntry(void* /*arg*/)
             duetos::net::SocketRelease(static_cast<u32>(accepted));
             continue;
         }
-        if (LockoutActive(duetos::time::MonotonicNs()))
+        if (LockoutRefusesPeer(peer_ip, duetos::time::MonotonicNs()))
         {
-            // Brute-force wall is up: drop the connection before any
-            // crypto runs, so a flood of attempts during the lockout
-            // window costs the box a SocketRelease, not a PBKDF2.
+            // Brute-force wall is up for this peer (or globally for untrusted
+            // peers): drop before reserving a worker or running auth crypto.
             {
                 sync::SpinLockGuard guard(g_global.state_lock);
                 ++g_global.throttled_total;
@@ -529,53 +543,48 @@ DrshGlobal& Globals()
 
 bool RunLockoutSelfTest()
 {
-    // Snapshot the live lockout fields so the boot self-test is
-    // non-destructive — the service is off at boot, but the streak /
-    // timer are real global state and we must hand them back intact.
-    const u32 saved_streak = g_global.failed_streak;
-    const u64 saved_until = g_global.locked_until_ns;
+    const lockout::State saved_lockout = g_global.lockout;
     const u64 saved_throttled = g_global.throttled_total;
 
     bool ok = true;
-    const u64 t0 = 1'000'000'000ull; // arbitrary synthetic clock base
+    const u64 t0 = 1'000'000'000ull;
+    const Ipv4Address peer_a = {{10, 0, 0, 1}};
+    const Ipv4Address peer_b = {{10, 0, 0, 2}};
 
-    g_global.failed_streak = 0;
-    g_global.locked_until_ns = 0;
+    g_global.lockout = lockout::State{};
 
     // Below threshold: no lock.
     for (u32 i = 0; i + 1 < kDrshLockoutThreshold; ++i)
-        RegisterAuthFailure(t0);
-    if (LockoutActive(t0))
+        RegisterAuthFailure(peer_a, t0);
+    if (LockoutRefusesPeer(peer_a, t0))
         ok = false;
 
-    // Crossing the threshold arms the timed lockout.
-    RegisterAuthFailure(t0);
-    if (!LockoutActive(t0))
+    // Crossing the threshold locks peer A, NOT peer B.
+    RegisterAuthFailure(peer_a, t0);
+    if (!LockoutRefusesPeer(peer_a, t0))
         ok = false;
-    // A wrong attempt while locked must still be refused by the clock,
-    // not re-armed past the original window.
-    if (!LockoutActive(t0 + kDrshLockoutDurationNs - 1))
+    if (LockoutRefusesPeer(peer_b, t0))
         ok = false;
-
-    // Past expiry: auto-thaw clears both the timer and the streak.
-    if (LockoutActive(t0 + kDrshLockoutDurationNs))
-        ok = false;
-    if (g_global.locked_until_ns != 0 || g_global.failed_streak != 0)
+    if (!LockoutRefusesPeer(peer_a, t0 + kDrshLockoutDurationNs - 1))
         ok = false;
 
-    // Re-arm, then confirm the manual clear path drops the lock.
+    // Past expiry: auto-thaw clears peer A.
+    if (LockoutRefusesPeer(peer_a, t0 + kDrshLockoutDurationNs))
+        ok = false;
+    if (lockout::LockedPeerCount(g_global.lockout, t0 + kDrshLockoutDurationNs) != 0)
+        ok = false;
+
+    // Re-arm, then confirm manual Reset clears it.
     for (u32 i = 0; i < kDrshLockoutThreshold; ++i)
-        RegisterAuthFailure(t0);
-    if (!LockoutActive(t0))
+        RegisterAuthFailure(peer_a, t0);
+    if (!LockoutRefusesPeer(peer_a, t0))
         ok = false;
-    g_global.failed_streak = 0;
-    g_global.locked_until_ns = 0;
-    if (LockoutActive(t0))
+    if (!lockout::Reset(g_global.lockout, /*forget_trust=*/true))
+        ok = false;
+    if (LockoutRefusesPeer(peer_a, t0))
         ok = false;
 
-    // Restore.
-    g_global.failed_streak = saved_streak;
-    g_global.locked_until_ns = saved_until;
+    g_global.lockout = saved_lockout;
     g_global.throttled_total = saved_throttled;
     return ok;
 }
@@ -591,7 +600,9 @@ void DrshInit()
     g.password_set = false;
     g.listener_running = false;
     g.allow_external = false;
+    g.allow_legacy_v2 = false;
     g.listen_port = kDrshDefaultPort;
+    crypto::Spake2pWipeVerifier(g.verifier);
     g.password_len = 0;
     g.active_sessions = 0;
     g.authenticated_sessions = 0;
@@ -605,9 +616,7 @@ void DrshInit()
     g.frames_tx_total = 0;
     g.bytes_rx_total = 0;
     g.bytes_tx_total = 0;
-    g.failed_streak = 0;
-    g.preauth_in_flight = 0;
-    g.locked_until_ns = 0;
+    g.lockout = lockout::State{};
     g.throttled_total = 0;
     g.shell_channel_active = false;
     for (u32 i = 0; i < kDrshMaxSessions; ++i)
@@ -633,27 +642,63 @@ bool DrshSetPassword(const char* password)
     if (password[len] != '\0' && len == kDrshMaxPasswordBytes)
         return false; // overflow
 
+    // Derive the SPAKE2+ verifier outside state_lock so PBKDF2-100k never
+    // blocks accept/status readers.
+    crypto::Spake2pVerifier new_ver{};
+    crypto::ScopeWipe wipe_new_ver(&new_ver, sizeof(new_ver));
+    if (len > 0)
+    {
+        if (!duetos::core::RandomIsSeeded())
+            return false;
+        u8 salt[kDrshSpake2pSaltBytes];
+        duetos::core::RandomFillBytes(salt, sizeof(salt));
+        if (!crypto::Spake2pDeriveVerifier(reinterpret_cast<const u8*>(password), len, salt, kDrshPbkdfIters, new_ver))
+            return false;
+    }
+
     sync::SpinLockGuard guard(g.state_lock);
     if (g.listener_running || g.active_sessions != 0)
     {
         // Refuse to rotate while the listener or a worker is in flight; the
-        // KDF binds the password into the session keys, and a
-        // rotation now would break an in-flight handshake without
-        // any way for the client to learn it should retry.
+        // verifier binds the password into the session keys, and a rotation
+        // now would break an in-flight handshake without letting the client retry.
         return false;
     }
-    for (u32 i = 0; i < kDrshMaxPasswordBytes; ++i)
-        g.password[i] = 0;
-    for (u32 i = 0; i < len; ++i)
-        g.password[i] = static_cast<u8>(password[i]);
-    g.password_len = len;
+    crypto::Spake2pWipeVerifier(g.verifier);
+    crypto::VolatileZero(g.password, sizeof(g.password));
+    g.password_len = 0;
+    if (len > 0)
+    {
+        g.verifier = new_ver;
+        if (g.allow_legacy_v2)
+        {
+            for (u32 i = 0; i < len; ++i)
+                g.password[i] = static_cast<u8>(password[i]);
+            g.password_len = len;
+        }
+    }
     g.password_set = (len > 0);
     // A key rotation is a clean slate, mirroring AuthChangePassword:
-    // lift any standing lockout and zero the failure streak so the
-    // admin who just set a new secret isn't left locked out by the
-    // attempts that prompted the rotation.
-    g.failed_streak = 0;
-    g.locked_until_ns = 0;
+    // lift any standing lockout and drop prior peer trust.
+    (void)lockout::Reset(g.lockout, /*forget_trust=*/true);
+    return true;
+}
+
+bool DrshSetLegacyV2Enabled(bool enabled)
+{
+    DrshInit();
+    auto& g = internal::g_global;
+    sync::SpinLockGuard guard(g.state_lock);
+    if (g.listener_running || g.active_sessions != 0)
+        return false;
+    if (enabled && g.password_set && g.password_len == 0)
+        return false; // password was set while legacy v2 was off (no plaintext kept)
+    g.allow_legacy_v2 = enabled;
+    if (!enabled)
+    {
+        crypto::VolatileZero(g.password, sizeof(g.password));
+        g.password_len = 0;
+    }
     return true;
 }
 
@@ -708,13 +753,10 @@ void DrshServerStop()
 
 void DrshUnlock()
 {
-    auto& g = internal::g_global;
     bool was_locked = false;
     {
-        sync::SpinLockGuard guard(g.state_lock);
-        was_locked = g.locked_until_ns != 0;
-        g.failed_streak = 0;
-        g.locked_until_ns = 0;
+        sync::SpinLockGuard guard(internal::Globals().state_lock);
+        was_locked = lockout::Reset(internal::Globals().lockout, /*forget_trust=*/false);
     }
     if (was_locked)
     {
@@ -725,10 +767,11 @@ void DrshUnlock()
 
 DrshStatus DrshServerStatus()
 {
-    auto& g = internal::g_global;
+    auto& g = internal::Globals();
     DrshStatus s{};
     {
         sync::SpinLockGuard guard(g.state_lock);
+        const u64 now_ns = duetos::time::MonotonicNs();
         s.running = g.listener_running;
         s.listening = g.listener_running;
         s.session_active = g.active_sessions != 0;
@@ -748,8 +791,9 @@ DrshStatus DrshServerStatus()
         s.bytes_rx = g.bytes_rx_total;
         s.bytes_tx = g.bytes_tx_total;
         s.throttled_total = g.throttled_total;
-        s.locked_until_ns = g.locked_until_ns;
-        s.failed_streak = g.failed_streak;
+        s.locked_until_ns = g.lockout.global_locked_until_ns;
+        s.failed_streak = g.lockout.global_failures;
+        s.locked_peers = lockout::LockedPeerCount(g.lockout, now_ns);
     }
     return s;
 }
@@ -951,8 +995,13 @@ void DrshSelfTest()
         arch::SerialWrite("[net/drsh-selftest] FAIL (lockout)\n");
         return;
     }
+    if (!internal::RunSpake2pSelfTest())
+    {
+        arch::SerialWrite("[net/drsh-selftest] FAIL (spake2p)\n");
+        return;
+    }
 
-    arch::SerialWrite("[net/drsh-selftest] PASS (frame round-trip + integrity + lockout)\n");
+    arch::SerialWrite("[net/drsh-selftest] PASS (frame round-trip + integrity + lockout + spake2p)\n");
 }
 
 } // namespace duetos::net::drsh

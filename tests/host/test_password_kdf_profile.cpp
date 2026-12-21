@@ -101,7 +101,7 @@ void TestProductionImageUnderVmmGetsProductionCost()
     sec::PasswordHashRecordV2 rec{};
     sec::PasswordHashCreateV2("vm-install", 10u, &rec);
     EXPECT_TRUE(rec.algorithm == sec::PasswordAlgorithm::Argon2id);
-    EXPECT_EQ(rec.params.argon2id.memory_kib, 512u);
+    EXPECT_EQ(rec.params.argon2id.memory_kib, 65536u);
     EXPECT_EQ(rec.params.argon2id.time_cost, 3u);
     EXPECT_EQ(rec.params.argon2id.parallelism, 1u);
     EXPECT_TRUE(sec::PasswordDefaultIterations() == sec::kPasswordDefaultIterations);
@@ -137,7 +137,7 @@ void TestWeakArgon2idRecordIsRehashed()
     bool upgraded = false;
     EXPECT_TRUE(sec::PasswordHashVerifyAndMigrateV2(pw, len, &rec, &upgraded));
     EXPECT_TRUE(upgraded);
-    EXPECT_EQ(rec.params.argon2id.memory_kib, 512u);
+    EXPECT_EQ(rec.params.argon2id.memory_kib, 65536u);
     EXPECT_EQ(rec.params.argon2id.time_cost, 3u);
     EXPECT_TRUE(sec::PasswordHashVerifyV2(pw, len, rec));
 
@@ -159,7 +159,7 @@ void TestWeakArgon2idRecordIsRehashed()
 void TestBelowDefaultsTruthTable()
 {
     const sec::Argon2idParams d = sec::PasswordArgon2idDefaults();
-    EXPECT_EQ(d.memory_kib, 512u);
+    EXPECT_EQ(d.memory_kib, 65536u);
     EXPECT_EQ(d.time_cost, 3u);
 
     sec::PasswordHashRecordV2 pb{};
@@ -178,6 +178,10 @@ void TestBelowDefaultsTruthTable()
     a.params.argon2id = d;
     a.params.argon2id.time_cost = d.time_cost - 1u;
     EXPECT_TRUE(sec::PasswordHashBelowDefaults(a)); // lower time
+    a.params.argon2id = d;
+    a.params.argon2id.memory_kib = d.memory_kib / 2u;
+    a.params.argon2id.time_cost = d.time_cost + 1u;
+    EXPECT_FALSE(sec::PasswordHashBelowDefaults(a)); // higher time is not strictly dominated
     a.params.argon2id.memory_kib = d.memory_kib * 2u;
     a.params.argon2id.time_cost = d.time_cost + 1u;
     EXPECT_FALSE(sec::PasswordHashBelowDefaults(a)); // stronger is never re-hashed down

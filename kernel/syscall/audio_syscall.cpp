@@ -6,26 +6,19 @@
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "subsystems/audio/audio_backend.h"
+#include "syscall/audio_capture_policy.h"
 
 namespace duetos::core
 {
 
-namespace
-{
-
 // Microphone capture policy, shared by SYS_AUDIO_READ and the capture half
-// of SYS_AUDIO_DEVICE_INFO. Capture is an eavesdropping surface like global
-// key/cursor polling, so it needs kCapInput.
-// GAP: microphone shares kCapInput; a dedicated capture cap is pending -
-// revisit when the capability model gains one (roles that hold kCapInput
-// for input polling, e.g. auditor/developer in rbac.cpp, can also record).
-bool CallerMayCapture()
+// of SYS_AUDIO_DEVICE_INFO. Requires the dedicated kCapAudioCapture bit so
+// global key/cursor polling (kCapInput) does not implicitly grant recording.
+bool CallerMayCaptureAudio()
 {
     const Process* proc = CurrentProcess();
-    return proc != nullptr && ProcessHasCap(proc, kCapInput);
+    return proc != nullptr && ProcessHasCap(proc, kCapAudioCapture);
 }
-
-} // namespace
 
 void DoAudioDeviceInfo(arch::TrapFrame* frame)
 {
@@ -45,11 +38,11 @@ void DoAudioDeviceInfo(arch::TrapFrame* frame)
             ++hda_count;
     }
     // Capture presence, format and position (ops 4..7, 9) are reported only
-    // to callers that may record (CallerMayCapture). A capless caller sees
+    // to callers that may record (CallerMayCaptureAudio). A capless caller sees
     // the same "no capture device" shape it gets from SYS_AUDIO_READ, so a
     // well-behaved app (winmm waveInOpen, WASAPI capture) never starts a
     // read loop it will be refused on.
-    const bool may_capture = CallerMayCapture();
+    const bool may_capture = CallerMayCaptureAudio();
     const bool cap_active = may_capture && ab::CaptureIsActive();
     switch (frame->rdi)
     {
@@ -142,20 +135,21 @@ void DoAudioWrite(arch::TrapFrame* frame)
 }
 
 // SYS_AUDIO_READ is a Dynamic syscall (no generated gate row), so this
-// handler is the policy point: capture requires kCapInput (CallerMayCapture),
-// checked before CaptureStart so a capless caller never switches the
-// microphone on or reads the capture ring. The refusal returns 0
-// frames, the same "no capture device" shape SYS_AUDIO_DEVICE_INFO ops 4..7
-// report to that caller. It is deliberately NOT counted with
+// handler is the policy point: capture requires kCapAudioCapture
+// (CallerMayCaptureAudio), checked before CaptureStart so a capless caller
+// never switches the microphone on or reads the capture ring. The refusal
+// returns 0 frames, the same "no capture device" shape SYS_AUDIO_DEVICE_INFO
+// ops 4..7 report to that caller. It is deliberately NOT counted with
 // RecordSandboxDenial (and the row is not a static SyscallGate row, which
 // would count every call): capture APIs poll, so a per-call count would let
 // the 100-denial threshold kill an ordinary capless app within seconds.
 void DoAudioRead(arch::TrapFrame* frame)
 {
     namespace ab = ::duetos::subsystems::audio;
-    if (!CallerMayCapture())
+    if (!CallerMayCaptureAudio())
     {
-        KLOG_ONCE_WARN("syscall/audio", "SYS_AUDIO_READ refused: caller lacks kCapInput (reported as no device)");
+        KLOG_ONCE_WARN("syscall/audio",
+                       "SYS_AUDIO_READ refused: caller lacks kCapAudioCapture (reported as no device)");
         frame->rax = 0;
         return;
     }

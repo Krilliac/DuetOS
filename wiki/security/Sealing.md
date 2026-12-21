@@ -53,7 +53,7 @@ through a `SealPlatform` ops table, which is what the host tests fake.
 IRK (32 B, CSPRNG)
  |-- TPM mode:        TPM2 seal under PolicyPCR {0,2,4,7,10}
  |-- passphrase mode: ChaCha20-Poly1305 wrap, KEK = Argon2id(passphrase,
- |                    salt 16 B, 1024 KiB, t=8, p=1), AD = SEALKEY.DAT[0,112)
+ |                    salt 16 B, 64 MiB / 16 MiB floor, t=3, p=1), AD = SEALKEY.DAT[0,112)
  |
  |-- K_meta = HKDF-SHA256(salt = install_id, IKM = IRK, "duetos/seal/v1/meta")
  |            HMAC-SHA256 over SEALKEY.DAT[0,936)
@@ -301,10 +301,11 @@ boot`.
 
 - GAP: a system disk that registers after the boot pass is not attached
   until the next boot (no late attach).
-- GAP: a machine with no RDRAND/RDSEED, no TPM and no virtio-rng never
-  seeds the entropy pool (no jitter collector, `kernel/util/random.h`), so
-  it never provisions or saves a sealed store: accounts stay RAM-only -
-  revisit with the jitter source or a boot-loader RNG handoff.
+- GAP: a machine with no RDRAND/RDSEED, no TPM and no virtio-rng falls
+  back to `RandomCollectJitter()` (`kernel/util/random_jitter.cpp`); if
+  its TSC jitter fails the SP 800-90B health tests (coarse or virtualized
+  TSC), it stays unseeded and accounts stay RAM-only until a boot-loader
+  RNG handoff lands.
 - GAP: only a PS/2 (or i8042-emulated) keyboard or COM1 can answer the
   passphrase prompt, and only that keyboard can confirm a re-provision: USB
   HID is not up at this boot stage. A USB-only TPM-less machine times out to
@@ -354,12 +355,12 @@ boot`.
   the two installs then share the counter, so each one's saves read as a
   rollback on the other (RAM-only, fail closed) - revisit with a
   per-install NV index derived from the install id.
-- GAP: the passphrase KDF runs Argon2id at 1 MiB (the in-tree cap,
-  `kArgon2idMaxMemKib`), far below RFC 9106's 64 MiB+ recommendation, so
-  an offline attacker holding a copy of `SEALKEY.DAT` can guess
-  passphrases cheaply on GPUs; the 5-attempts-per-boot limit does nothing
-  offline. Choose a long passphrase - revisit when `argon2id.cpp` gets a
-  larger memory cap.
+- Passphrase KDF (Owner Decision #7): new provisions and unlock-time
+  re-wraps use Argon2id at 64 MiB (`kPassKdfMemoryKib = 65536`, t=3, p=1)
+  via the page-backed frame matrix in `argon2id.cpp`, with a 16 MiB floor
+  (`kPassKdfFloorMemoryKib = 16384`) under boot-self-test hypervisor builds
+  or low RAM (< 128 MiB free). Legacy 1 MiB (`1024 KiB`) files still
+  unlock and are best-effort re-wrapped on unlock with fresh salt/nonce.
 - GAP: the TPM path (PolicyPCR seal / unseal, the `PermissionDenied` ->
   policy-mismatch mapping, NV counter ordering) has only run against the
   host-test fake; the swtpm two-boot QEMU test the design calls for has

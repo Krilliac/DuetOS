@@ -2,6 +2,7 @@
 
 #include "crypto/aes.h"
 #include "crypto/hmac.h"
+#include "crypto/wipe.h"
 
 /*
  * DRSH — encryption + integrity primitives for the on-wire framer.
@@ -133,14 +134,7 @@ void ComputeFrameMac(const u8 mac_key[kDrshMacKeyBytes], u8 direction, u64 seq, 
 
 bool ConstantTimeEquals(const u8* a, const u8* b, u32 len)
 {
-    // Branch-free compare. Diff stays 0 iff every byte matches.
-    // Important against MAC-tag oracle attacks: an early-exit
-    // memcmp leaks the prefix length, which an adversary can
-    // amplify into a forgery over many trials.
-    u32 diff = 0;
-    for (u32 i = 0; i < len; ++i)
-        diff |= static_cast<u32>(a[i] ^ b[i]);
-    return diff == 0;
+    return crypto::ConstTimeEqual(a, b, len);
 }
 
 namespace

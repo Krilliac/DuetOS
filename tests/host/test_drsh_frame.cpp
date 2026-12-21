@@ -33,6 +33,10 @@ duetos::u64 NextRand64()
 
 namespace duetos::core
 {
+bool RandomIsSeeded()
+{
+    return true;
+}
 void RandomFillBytes(void* buf, u64 len)
 {
     auto* p = static_cast<u8*>(buf);

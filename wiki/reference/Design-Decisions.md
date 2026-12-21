@@ -18697,3 +18697,61 @@ Rejected:
 - Making `RamVolWriteNode` extend past EOF: breaks the page-cache writeback invariant that a dirty page cannot undo a concurrent truncate.
 - Falling back to `snap.path` when `vfs_object == 0`: allows any missed open path to silently redirect fd I/O onto a recreated file.
 - Including `fs/quota_bridge.h` from `fs/vfs.h`: introduces a circular include (`quota_bridge.h` includes `vfs.h`).
+
+### Tooling credentials and TLS default (2026-12-21, L20-crypto-auth-hardening)
+
+Dev scripts never discover secrets by globbing shared or other-user paths (e.g. `/mnt/c/Users/*/Desktop`). Tokens come from env (`GH_TOKEN`/`GITHUB_TOKEN`), an explicitly named caller-owned regular file (`DUETOS_GH_PAT_FILE`, checked with `-f`/`-r`/`-O`), `gh auth token`, or the user's own `git credential fill` (with `GIT_TERMINAL_PROMPT=0`). Missing credentials fail closed (`exit 2`); TLS verification is on by default (`curl -sS`, empty API response exits 2 with a `CURL_CA_BUNDLE` hint) and `-k` is opt-in per run via `DUETOS_CIWATCH_INSECURE=1` with a warning; tokens reach `curl` via a process-substitution header fd instead of argv, and temporary outputs use `mktemp` / `DUETOS_CIWATCH_OUT` instead of fixed `/tmp/ciwatch_*` paths.
+
+Rejected:
+- Re-adding convenience PAT globs across user directories.
+- Hard-coding `curl -k` for proxy environments or passing bearer tokens on process argv.
+
+### One AEAD core, fail-closed `[[nodiscard]] bool` adapter (2026-12-21, L20-crypto-auth-hardening)
+
+`security::ChaCha20Poly1305Encrypt` and `Decrypt` are now `[[nodiscard]] bool` adapters forwarding to `crypto::ChaCha20Poly1305Seal` / `Open`; the duplicate ChaCha20/Poly1305 core in `kernel/security/chacha20_poly1305.cpp` is deleted. Refusal zeroes the 16-byte tag in both `crypto::ChaCha20Poly1305Seal` and `security::ChaCha20Poly1305Encrypt`. `persistence.cpp` wipes KEKs with `crypto::ScopeWipe` on every exit and wipes partial output on KEK or AEAD refusal; `seal_store.cpp` and `seal_key.cpp` wipe partial output and return failure on AEAD refusal. `[[nodiscard]]` under `-Werror` plus `aead_caller_contract` enforce checked call sites.
+
+Rejected:
+- Keeping a second ChaCha20/Poly1305 implementation in `kernel/security/`.
+- Leaving `security::ChaCha20Poly1305Encrypt` returning `void` or wiping KEKs via elidable plain loops.
+
+### Per-peer DRSH brute-force lockout with trusted exemption (2026-12-21, L20-crypto-auth-hardening)
+
+Replaced the single global DRSH lockout counter with a pure `lockout::State` (`kernel/net/drsh/drsh_lockout.{h,cpp}`): 5 consecutive bad-credential handshakes lock only that IPv4 address for 60 s (`kDrshLockoutThreshold`); a looser global window (20 bad credentials per 60 s, `kDrshGlobalLockoutThreshold`) locks only peers that have not yet authenticated successfully under the current password. Locked or busy entries in the 16-slot table are never evicted (fail-closed `TableFull`); idle untrusted entries are evicted before trusted ones; `DrshSetPassword` clears trust (`forget_trust=true`), while `DrshUnlock` lifts locks and keeps trust.
+
+Rejected:
+- Keeping a single global streak where one remote attacker with `--external` locks out the admin every minute.
+- Evicting locked slots when the 16-slot table fills (would lift an active lockout).
+
+### Dedicated `kCapAudioCapture` capability (2026-12-21, L20-crypto-auth-hardening)
+
+Split microphone capture (`SYS_AUDIO_READ`, `SYS_AUDIO_DEVICE_INFO` ops 4..7 and 9) off `kCapInput` onto dedicated `kCapAudioCapture = 14` (`"AudioCapture"`), bumping `kCapCount` to 15 (`CallerMayCaptureAudio()` / `AudioCaptureAllowedForCaps()`). Only `root` / `CapSetTrusted()` receives it via the `[1..kCapCount)` loop; `developer`, `auditor`, `CapSetUserLaunch()`, and `ServiceManifest v1` do not. `rbac.cpp` bumps `kRbacSnapshotFormatVersion` to 3 (64-byte role records fit 15 grace slots) while keeping read support for v2 (14 grace slots, missing slot 14 set to `RolePolicy::kUseDefault`, stored `cap_mask` never widened).
+
+Rejected:
+- Auto-migrating existing `kCapInput` holders (`developer`/`auditor` or manifests) to `kCapAudioCapture`.
+- Widening `ServiceManifest v1` implicitly to grant microphone capture.
+
+### Health-tested TSC-jitter entropy collector (2026-12-21, L20-crypto-auth-hardening)
+
+Added `kernel/util/random_jitter.cpp::RandomCollectJitter()` (once per boot, after `VirtioInit` and before `PersistenceFlushDeferredSeals`), timing a 256-access data-dependent walk over a 64 KiB buffer (> L1D) with RDTSC. Applies SP 800-90B section 4.4 RCT (91) + APT (458 over window 512) at modeled `H = 1/3` bit/sample (`osr = 3`, `alpha = 2^-30`), minimum 1024 consecutive start-up samples, and a 1st/2nd/3rd-derivative stuck filter; SHA-256-conditions >= 960 non-stuck samples into 32 bytes handed to `RandomMix` only after both refusal gates pass. No-op when already seeded.
+
+Rejected:
+- A 16 KiB fixed-stride L1D-resident buffer (fixed cache-line hits lack variance).
+- Crediting unconditioned or health-unchecked RDTSC draws directly into `credited_bytes`.
+
+### Page-backed Argon2id at 64 MiB default / 16 MiB floor (2026-12-21, L20-crypto-auth-hardening)
+
+Owner Decision #7. Raised `kArgon2idMaxMemKib` from 1024 KiB to 65536 KiB (64 MiB) by backing `argon2id.cpp`'s block matrix with individual 4 KiB physical frames (`mm::AllocateFrame` / `PhysToVirt`, 4 blocks/page, wiped with `VolatileZero` and freed on exit/OOM unwind; `KMalloc` on host tests). Default V2 password and `SEALKEY.DAT` passphrase KDFs are 64 MiB / t=3 / p=1; boot-self-test hypervisor builds and low-RAM systems (< 128 MiB free) drop only to the 16 MiB (16384 KiB) floor — never lower. Fixed `PasswordHashBelowDefaults()` dominance so records stronger on either axis are never re-hashed down, added best-effort `SEALKEY.DAT` re-wrap on unlock of legacy 1 MiB files, and pinned parameters + docs via `check-kdf-doc-params.py`.
+
+Rejected:
+- Keeping `kArgon2idMaxMemKib = 1024` or the 64 KiB hypervisor downgrade.
+- Contiguous 64 MiB `KMalloc` (fragments/exhausts the shared kernel heap).
+- Re-hashing down records stronger on either `(memory_kib, time_cost)`.
+
+### DRSH v3 RFC 9383 SPAKE2+ handshake (2026-12-21, L20-crypto-auth-hardening)
+
+Owner Decision #8. Replaced DRSH v2's passive-crackable PBKDF2-4096 challenge-response handshake with DRSH v3 (`0x0003`) using RFC 9383 `SPAKE2+-P256-SHA256-HKDF-SHA256-HMAC-SHA256` (`kernel/crypto/spake2plus.{h,cpp}`, reusing constant-time complete projective P-256 arithmetic in `kernel/crypto/p256.{h,cpp}`). `DrshSetPassword` derives `{ salt, iterations=100000, w0, L = w1 * G }` outside `state_lock` and wipes both plaintext password and `w1`. Legacy v2 (`0x0002`, raised to `kDrshPbkdfIters = 100000`) is disabled by default (`DrshSetLegacyV2Enabled(false)`); v1 (`0x0001`) is always rejected. `confirmV` rides inside the authenticated `AuthOk` frame at s2c seq 0, and `tools/security/drsh_wire.py` rejects `iters < kDrshMinPbkdfIters`.
+
+Rejected:
+- Keeping v2's challenge-response handshake or enabling legacy v2 fallback by default.
+- Adding a separate X25519 + Elligator2 CPace implementation when RFC 9383 P-256 SPAKE2+ reuses the existing constant-time P-256 core.
+- Storing plaintext passwords or `w1` in `DrshGlobal` under the default v3 mode.

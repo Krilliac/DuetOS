@@ -5,6 +5,9 @@
 #include "core/panic.h"
 #include "crypto/pbkdf2.h"
 #include "crypto/wipe.h"
+#if !defined(DUETOS_HOST_TEST)
+#include "mm/frame_allocator.h"
+#endif
 #include "security/argon2id.h"
 #include "util/build_config.h"
 #include "util/random.h"
@@ -28,15 +31,7 @@ u32 PasswordDefaultIterations()
 
 bool ConstantTimeEqual(const u8* a, const u8* b, u32 len)
 {
-    // OR-accumulate the byte differences across the whole buffer
-    // so the loop runs unconditionally to `len`. The compiler is
-    // free to vectorise the load + xor + or; what we forbid is an
-    // early-out branch on the running diff, which would leak how
-    // many leading bytes matched.
-    u32 diff = 0;
-    for (u32 i = 0; i < len; ++i)
-        diff |= static_cast<u32>(a[i] ^ b[i]);
-    return diff == 0;
+    return crypto::ConstTimeEqual(a, b, len);
 }
 
 void PasswordHashCreateExplicit(const char* password, u32 password_len, const u8 salt[kPasswordSaltBytes],
@@ -101,36 +96,37 @@ bool PasswordHashVerify(const char* password, u32 password_len, const PasswordHa
 namespace
 {
 
-// Argon2id parameters for newly-created V2 records. Production
-// (every image except a boot-self-test build under a VMM) is held to
-// 512 KiB / t=3 by `kArgon2idMaxMemKib` (1 MiB, argon2id.h) and by the
-// cost of a contiguous KMalloc of that size per login and per decoy
-// verify out of the shared kheap (`mm::kKernelHeapBytes` = 128 MiB,
-// which also hosts an SxS cache of up to 80 MiB); the
-// cheap profile (boot-self-test builds under a VMM only; see
-// PasswordKdfCheapProfile) drops further so QEMU boot self-tests stay
-// quick. Tag length is the same 32 bytes used by the V1 record.
+// Argon2id parameters for newly-created V2 records (Owner Decision #7).
+// Default is 64 MiB (65536 KiB) / t=3 / p=1 using the page-backed matrix in
+// argon2id.cpp. Under a boot-self-test hypervisor build
+// (PasswordKdfCheapProfile()) or low free physical RAM (< 128 MiB free),
+// memory drops to the 16 MiB (16384 KiB) floor — NEVER lower.
 //
-// These are runtime cost knobs, NOT an ABI — each stored V2 record
-// carries its own (memory, time, parallelism) triple in
-// params.argon2id, so bumping the defaults only affects newly-
-// created hashes. Older records still verify with whatever
-// parameters they were created with.
-//
-// Owner decision 7 (64 MiB, floor 16 MiB under a hypervisor) is blocked
-// on the L20 kdf-memory-cap item: raise kArgon2idMaxMemKib in argon2id.h
-// and give the 16-64 MiB working set a dedicated page-backed arena
-// instead of a contiguous KMalloc. Then bump `memory_kib` here. The cap
-// (kArgon2idMaxMemKib = 1024 KiB) is the hard ceiling today.
-constexpr u32 kArgon2idMemKibProd = 512;
+// Each stored V2 record carries its own (memory, time, parallelism) triple
+// in params.argon2id, so bumping the defaults only affects newly-created
+// hashes. Older records still verify and upgrade on the next successful
+// verify via PasswordHashBelowDefaults().
+constexpr u32 kArgon2idMemKibProd = 65536;
 constexpr u32 kArgon2idTimeCostProd = 3;
-constexpr u32 kArgon2idMemKibEmu = 64;
+constexpr u32 kArgon2idMemKibEmu = 16384; // OD #7 floor: never lower than 16 MiB
 constexpr u32 kArgon2idTimeCostEmu = 2;
 constexpr u32 kArgon2idParallelism = 1;
+#if !defined(DUETOS_HOST_TEST)
+constexpr u64 kLowRamFreeFramesThreshold = (128ULL * 1024ULL * 1024ULL) / 4096ULL;
+#endif
+
+bool LowRamKdfProfile()
+{
+#if !defined(DUETOS_HOST_TEST)
+    return duetos::mm::FreeFramesCount() < kLowRamFreeFramesThreshold;
+#else
+    return false;
+#endif
+}
 
 void FillArgon2idDefaults(Argon2idParams& p)
 {
-    if (PasswordKdfCheapProfile())
+    if (PasswordKdfCheapProfile() || LowRamKdfProfile())
     {
         p.memory_kib = kArgon2idMemKibEmu;
         p.time_cost = kArgon2idTimeCostEmu;
@@ -158,7 +154,11 @@ bool PasswordHashBelowDefaults(const PasswordHashRecordV2& record)
     if (record.algorithm != PasswordAlgorithm::Argon2id)
         return true;
     const Argon2idParams d = PasswordArgon2idDefaults();
-    return record.params.argon2id.memory_kib < d.memory_kib || record.params.argon2id.time_cost < d.time_cost;
+    const Argon2idParams& have = record.params.argon2id;
+    // Dominance rule: never re-hash down a record stronger on either axis.
+    if (have.memory_kib > d.memory_kib || have.time_cost > d.time_cost)
+        return false;
+    return have.memory_kib < d.memory_kib || have.time_cost < d.time_cost;
 }
 
 void PasswordHashCreateDecoyV2(PasswordHashRecordV2* out)

@@ -18,6 +18,10 @@
 #include "crypto/wipe.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
+#if !defined(DUETOS_HOST_TEST)
+#include "mm/frame_allocator.h"
+#include "mm/page.h"
+#endif
 #include "security/blake2b.h"
 #include "util/compiler.h"
 #include "util/types.h"
@@ -54,12 +58,117 @@ DUETOS_NO_SANITIZE_WRAP inline void StoreLE64(u8* p, u64 v)
         p[i] = static_cast<u8>(v >> (8u * i));
 }
 
-// 1024-byte block = 128 u64s.
+// 1024-byte block = 128 u64s (4 blocks per 4 KiB physical page).
 constexpr u32 kQWordsPerBlock = kArgon2idBlockBytes / 8;
+constexpr u32 kBlocksPerPage = 4;
 
 struct Block
 {
     u64 v[kQWordsPerBlock];
+};
+
+// Page-backed block matrix on the kernel (zero contiguous-64 MiB requirement);
+// single KMalloc buffer in hosted unit tests. Non-elidably wiped on destruct.
+class BlockMatrix
+{
+  public:
+    BlockMatrix() = default;
+    BlockMatrix(const BlockMatrix&) = delete;
+    BlockMatrix& operator=(const BlockMatrix&) = delete;
+
+    ~BlockMatrix() { Release(); }
+
+    bool Allocate(u32 block_count)
+    {
+        if (block_count == 0)
+            return false;
+#if !defined(DUETOS_HOST_TEST)
+        const u32 page_count = (block_count + kBlocksPerPage - 1u) / kBlocksPerPage;
+        auto** pages = static_cast<Block**>(duetos::mm::KMalloc(static_cast<u64>(page_count) * sizeof(Block*)));
+        if (pages == nullptr)
+            return false;
+        for (u32 i = 0; i < page_count; ++i)
+            pages[i] = nullptr;
+        pages_ = pages;
+        page_count_ = page_count;
+        block_count_ = block_count;
+        for (u32 i = 0; i < page_count; ++i)
+        {
+            auto fr = duetos::mm::AllocateFrame();
+            if (!fr.has_value())
+            {
+                Release();
+                return false;
+            }
+            pages_[i] = static_cast<Block*>(duetos::mm::PhysToVirt(fr.value()));
+        }
+        return true;
+#else
+        const u64 alloc_bytes = static_cast<u64>(block_count) * sizeof(Block);
+        auto* buf = static_cast<Block*>(duetos::mm::KMalloc(alloc_bytes));
+        if (buf == nullptr)
+            return false;
+        buf_ = buf;
+        block_count_ = block_count;
+        return true;
+#endif
+    }
+
+    Block& At(u32 idx)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        return pages_[idx / kBlocksPerPage][idx % kBlocksPerPage];
+#else
+        return buf_[idx];
+#endif
+    }
+
+    const Block& At(u32 idx) const
+    {
+#if !defined(DUETOS_HOST_TEST)
+        return pages_[idx / kBlocksPerPage][idx % kBlocksPerPage];
+#else
+        return buf_[idx];
+#endif
+    }
+
+  private:
+    void Release()
+    {
+#if !defined(DUETOS_HOST_TEST)
+        if (pages_ != nullptr)
+        {
+            for (u32 i = 0; i < page_count_; ++i)
+            {
+                if (pages_[i] != nullptr)
+                {
+                    crypto::VolatileZero(pages_[i], kBlocksPerPage * sizeof(Block));
+                    duetos::mm::FreeFrame(duetos::mm::VirtToPhys(pages_[i]));
+                    pages_[i] = nullptr;
+                }
+            }
+            duetos::mm::KFree(pages_);
+            pages_ = nullptr;
+        }
+        page_count_ = 0;
+#else
+        if (buf_ != nullptr)
+        {
+            crypto::VolatileZero(buf_, static_cast<u64>(block_count_) * sizeof(Block));
+            duetos::mm::KFree(buf_);
+            buf_ = nullptr;
+        }
+#endif
+        block_count_ = 0;
+    }
+
+#if !defined(DUETOS_HOST_TEST)
+    Block** pages_ = nullptr;
+    u32 page_count_ = 0;
+#else
+    Block* buf_ = nullptr;
+#endif
+    u32 block_count_ = 0;
 };
 
 inline void BlockZero(Block& b)
@@ -482,12 +591,10 @@ bool Argon2idDerive(const u8* password, u32 password_len, const u8* salt, u32 sa
     const u32 segment_length = lane_length / 4u;
 
     // -------------- Allocate the memory matrix --------------
-    // Single contiguous Block array of m_prime entries.
-    const u64 alloc_bytes = static_cast<u64>(m_prime) * sizeof(Block);
-    Block* memory = static_cast<Block*>(duetos::mm::KMalloc(alloc_bytes));
-    if (memory == nullptr)
+    BlockMatrix memory;
+    if (!memory.Allocate(m_prime))
     {
-        KLOG_WARN("argon2id", "KMalloc failed for memory matrix");
+        KLOG_WARN("argon2id", "frame/heap allocation failed for memory matrix");
         return false;
     }
 
@@ -510,11 +617,11 @@ bool Argon2idDerive(const u8* password, u32 password_len, const u8* salt, u32 sa
         StoreLE32(seed + kArgon2idMaxTagBytes + 0, 0);
         StoreLE32(seed + kArgon2idMaxTagBytes + 4, lane);
         VarHash(seed, sizeof(seed), block_bytes, kArgon2idBlockBytes);
-        BytesToBlock(block_bytes, memory[lane * lane_length + 0]);
+        BytesToBlock(block_bytes, memory.At(lane * lane_length + 0));
         // ord = 1
         StoreLE32(seed + kArgon2idMaxTagBytes + 0, 1);
         VarHash(seed, sizeof(seed), block_bytes, kArgon2idBlockBytes);
-        BytesToBlock(block_bytes, memory[lane * lane_length + 1]);
+        BytesToBlock(block_bytes, memory.At(lane * lane_length + 1));
     }
 
     // -------------- Main mixing loop --------------
@@ -547,7 +654,7 @@ bool Argon2idDerive(const u8* password, u32 password_len, const u8* salt, u32 sa
                 {
                     const u32 cur_index = slice * segment_length + j;
                     const u32 prev_lane_pos = (cur_index == 0) ? (lane_length - 1u) : (cur_index - 1u);
-                    const Block& prev = memory[lane * lane_length + prev_lane_pos];
+                    const Block& prev = memory.At(lane * lane_length + prev_lane_pos);
 
                     u32 j1 = 0, j2 = 0;
                     if (data_independent)
@@ -576,8 +683,8 @@ bool Argon2idDerive(const u8* password, u32 password_len, const u8* salt, u32 sa
                     ComputeReference(j1, j2, pass, lane, slice, j, segment_length, lane_length, parallelism, ref_lane,
                                      ref_index);
 
-                    const Block& ref = memory[ref_lane * lane_length + ref_index];
-                    Block& cur = memory[lane * lane_length + cur_index];
+                    const Block& ref = memory.At(ref_lane * lane_length + ref_index);
+                    Block& cur = memory.At(lane * lane_length + cur_index);
                     if (pass == 0)
                     {
                         Compress(cur, prev, ref);
@@ -596,19 +703,14 @@ bool Argon2idDerive(const u8* password, u32 password_len, const u8* salt, u32 sa
     // C = XOR of last blocks of every lane.
     Block c;
     crypto::ScopeWipe wipe_c{&c, sizeof(c)};
-    BlockCopy(c, memory[0 * lane_length + (lane_length - 1u)]);
+    BlockCopy(c, memory.At(0 * lane_length + (lane_length - 1u)));
     for (u32 lane = 1; lane < parallelism; ++lane)
     {
-        BlockXor(c, memory[lane * lane_length + (lane_length - 1u)]);
+        BlockXor(c, memory.At(lane * lane_length + (lane_length - 1u)));
     }
 
     BlockToBytes(c, block_bytes);
     VarHash(block_bytes, kArgon2idBlockBytes, out, params.tag_len);
-
-    // Wipe and free.
-    for (u32 i = 0; i < m_prime; ++i)
-        BlockZero(memory[i]);
-    duetos::mm::KFree(memory);
     return true;
 }
 

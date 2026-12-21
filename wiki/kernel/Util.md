@@ -141,10 +141,15 @@ no credit, with one WARN per boot. The boot log shows the transition as
 `core/random : pool seeded from hardware RNG` (TPM / virtio-rng path).
 TPM init pulls 64 bytes with up to three attempts; neither driver logs
 the credited bytes. `RandomCurrentTier()` is
-diagnostic only. Known limit (`// GAP:` in `random.h`): no
-jitter-entropy collector credits timing, and Multiboot2 has no entropy
-tag, so a pre-RDRAND box with no TPM and no virtio-rng stays unseeded
-and cannot seal secrets (see [Persistence](../security/Persistence.md)).
+diagnostic only. On a CPU without RDRAND/RDSEED, TPM or virtio-rng,
+`RandomCollectJitter()` (`kernel/util/random_jitter.cpp`) runs a
+data-dependent 256-access walk over a 64 KiB buffer (larger than typical
+L1D), applies SP 800-90B RCT + APT (`H = 1/3`, `alpha = 2^-30`, `W = 512`,
+`RCT = 91`, `APT = 458`, >= 1024 start-up samples, stuck filter on 1st/2nd/3rd
+derivatives), SHA-256-conditions 960+ non-stuck deltas, and credits 32 bytes
+through `RandomMix`. Residual limit (`// GAP:` in `random.h`): a coarse or
+virtualized TSC that fails the health test stays unseeded until an
+`EFI_RNG_PROTOCOL` handoff lands (see [Persistence](../security/Persistence.md)).
 The early stack canary (`security/stack_canary.cpp`) has the same
 limit: on such a CPU it carries only RDTSC entropy and cannot be
 re-rotated once live frames hold it.

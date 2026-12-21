@@ -7388,7 +7388,7 @@
         "mode": "dynamic",
         "capabilities": [],
         "owner": "kernel/syscall/audio_syscall.cpp",
-        "rationale": "Playback ops (0-3, 8) are open. Capture ops (4-7, 9) report capture presence, format and position only to callers holding kCapInput (the SYS_AUDIO_READ capture gate); other callers see no capture device."
+        "rationale": "Playback ops (0-3, 8) are open. Capture ops (4-7, 9) report capture presence, format and position only to callers holding kCapAudioCapture (the SYS_AUDIO_READ capture gate); other callers see no capture device."
       },
       "object_rights": {
         "mode": "none",
@@ -8875,7 +8875,7 @@
     {
       "name": "SYS_AUDIO_READ",
       "number": 235,
-      "summary": "SYS_AUDIO_READ — read captured interleaved S16LE-stereo PCM frames from the in-kernel HDA capture ring. rdi = i16* user destination buffer, rsi = u64 byte capacity. Requires kCapInput (handler-enforced, before the capture stream is started); reads through the calling process's own capture cursor (acquired on its first read at the current write position, released at process exit), so concurrent recorders each receive the whole stream; bounded-copies available frames via CopyToUser and returns frames read (0 if the caller lacks kCapInput, inactive, empty, all capture cursors taken, bad args, or fault).",
+      "summary": "SYS_AUDIO_READ — read captured interleaved S16LE-stereo PCM frames from the in-kernel HDA capture ring. rdi = i16* user destination buffer, rsi = u64 byte capacity. Requires kCapAudioCapture (handler-enforced, before the capture stream is started); reads through the calling process's own capture cursor (acquired on its first read at the current write position, released at process exit), so concurrent recorders each receive the whole stream; bounded-copies available frames via CopyToUser and returns frames read (0 if the caller lacks kCapAudioCapture, inactive, empty, all capture cursors taken, bad args, or fault).",
       "status": "implemented",
       "arguments": [
         {
@@ -8889,12 +8889,12 @@
           "description": "byte capacity of the destination buffer"
         }
       ],
-      "returns": "number of captured S16LE-stereo frames copied into rdi, or 0 on inactive/empty/fault or when the caller lacks kCapInput",
+      "returns": "number of captured S16LE-stereo frames copied into rdi, or 0 on inactive/empty/fault or when the caller lacks kCapAudioCapture",
       "authorization": {
         "mode": "dynamic",
         "capabilities": [],
         "owner": "kernel/syscall/audio_syscall.cpp",
-        "rationale": "Capture gate: DoAudioRead requires kCapInput before CaptureStart and reports no capture device (0 frames) otherwise, matching SYS_AUDIO_DEVICE_INFO ops 4-7. Kept dynamic, not a static gate row, because capture APIs poll and a static row would count every capless poll toward the sandbox-denial kill threshold."
+        "rationale": "Capture gate: DoAudioRead requires kCapAudioCapture before CaptureStart and reports no capture device (0 frames) otherwise, matching SYS_AUDIO_DEVICE_INFO ops 4-7. Kept dynamic, not a static gate row, because capture APIs poll and a static row would count every capless poll toward the sandbox-denial kill threshold."
       },
       "object_rights": {
         "mode": "none",

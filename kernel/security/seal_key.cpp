@@ -139,6 +139,61 @@ bool DeriveKek(const char* passphrase, u32 len, const u8* salt, u32 mem, u32 tim
                           params, out);
 }
 
+// OD #7: 64 MiB default; platform callback may lower to the 16 MiB floor
+// under boot-self-test hypervisors or low free RAM, never lower.
+u32 PassphraseTargetMemoryKib(const SealPlatform& p)
+{
+    if (p.pass_kdf_target_memory_kib == nullptr)
+        return kPassKdfMemoryKib;
+    const u32 target = p.pass_kdf_target_memory_kib(p.ctx);
+    if (target < kPassKdfFloorMemoryKib)
+        return kPassKdfFloorMemoryKib;
+    if (target > kArgon2idMaxMemKib)
+        return kArgon2idMaxMemKib;
+    return target;
+}
+
+// Best-effort re-wrap of an unlocked legacy passphrase SEALKEY.DAT onto the
+// current target KDF parameters using fresh salt and nonce. Failure leaves the
+// on-disk file intact and does not fail the already-authenticated unlock.
+void MaybeRewrapPassphraseKeyFile(const SealPlatform& p, const u8 old_file[kSealKeyFileBytes], const u8 irk[kIrkBytes],
+                                  const char* passphrase, u32 passphrase_len)
+{
+    const u32 target_mem = PassphraseTargetMemoryKib(p);
+    const u32 stored_mem = GetU32(old_file + kOffKdfMemory);
+    const u32 stored_time = GetU32(old_file + kOffKdfTime);
+    if (stored_mem > target_mem || (stored_mem == target_mem && stored_time >= kPassKdfTimeCost))
+        return;
+
+    u8 salt[kPassSaltBytes];
+    u8 nonce[kNonceBytes];
+    u8 kek[kKeyBytes];
+    u8 rewrapped[kSealKeyFileBytes];
+    crypto::ScopeWipe wipe_salt{salt, sizeof(salt)};
+    crypto::ScopeWipe wipe_nonce{nonce, sizeof(nonce)};
+    crypto::ScopeWipe wipe_kek{kek, sizeof(kek)};
+    crypto::ScopeWipe wipe_file{rewrapped, sizeof(rewrapped)};
+    if (p.random == nullptr || p.write_file == nullptr || p.rename_over == nullptr)
+        return;
+    if (!p.random(p.ctx, salt, sizeof(salt)) || !p.random(p.ctx, nonce, sizeof(nonce)))
+        return;
+    Copy(rewrapped, old_file, kSealKeyFileBytes);
+    PutU32(rewrapped + kOffKdfMemory, target_mem);
+    PutU32(rewrapped + kOffKdfTime, kPassKdfTimeCost);
+    PutU32(rewrapped + kOffKdfLanes, kPassKdfParallelism);
+    Copy(rewrapped + kOffSalt, salt, kPassSaltBytes);
+    Copy(rewrapped + kOffNonce, nonce, kNonceBytes);
+    if (!DeriveKek(passphrase, passphrase_len, rewrapped + kOffSalt, target_mem, kPassKdfTimeCost, kPassKdfParallelism,
+                   kek))
+        return;
+    if (!ChaCha20Poly1305Encrypt(kek, rewrapped + kOffNonce, rewrapped, kOffWrapped, irk, kIrkBytes,
+                                 rewrapped + kOffWrapped, rewrapped + kOffWrapTag))
+        return;
+    ComputeMac(irk, rewrapped, rewrapped + kOffMac);
+    (void)(p.write_file(p.ctx, kSealKeyStaging, rewrapped, kSealKeyFileBytes) &&
+           p.rename_over(p.ctx, kSealKeyStaging, kSealKeyPath));
+}
+
 bool PassphraseLengthOk(const char* passphrase, u32 len)
 {
     return passphrase != nullptr && len >= kPassphraseMinChars && len <= kPassphraseMaxChars;
@@ -311,7 +366,8 @@ SealUnlockResult RecoverIrk(const SealPlatform& p, const u8 file[kSealKeyFileByt
 // Unlock a well-formed key file that passed CheckAnchor. Writes `out` only
 // on Unlocked; the IRK is wiped on every path.
 SealUnlockResult UnlockChecked(const SealPlatform& p, const u8 file[kSealKeyFileBytes], const char* passphrase,
-                               u32 passphrase_len, const SealBinding& binding, SealUnlocked* out)
+                               u32 passphrase_len, const SealBinding& binding, SealUnlocked* out,
+                               u8 out_irk[kIrkBytes] = nullptr)
 {
     u8 irk[kIrkBytes];
     const SealUnlockResult r = RecoverIrk(p, file, passphrase, passphrase_len, irk);
@@ -339,6 +395,8 @@ SealUnlockResult UnlockChecked(const SealPlatform& p, const u8 file[kSealKeyFile
     SealDeriveKey(irk, meta.binding.install_id, SealKeyPurpose::RbacStore, out->k_rbac);
     out->epoch = 0;
     out->epoch_known = false;
+    if (out_irk != nullptr)
+        Copy(out_irk, irk, kIrkBytes);
     crypto::VolatileZero(irk, sizeof(irk));
     return SealUnlockResult::Unlocked;
 }
@@ -512,18 +570,20 @@ SealProvisionResult SealKeyProvision(const SealPlatform& p, SealMode mode, const
     }
     else
     {
-        PutU32(file + kOffKdfMemory, kPassKdfMemoryKib);
+        const u32 target_mem = PassphraseTargetMemoryKib(p);
+        PutU32(file + kOffKdfMemory, target_mem);
         PutU32(file + kOffKdfTime, kPassKdfTimeCost);
         PutU32(file + kOffKdfLanes, kPassKdfParallelism);
         Copy(file + kOffSalt, salt, kPassSaltBytes);
         Copy(file + kOffNonce, nonce, kNonceBytes);
         u8 kek[kKeyBytes];
-        if (DeriveKek(passphrase, passphrase_len, file + kOffSalt, kPassKdfMemoryKib, kPassKdfTimeCost,
-                      kPassKdfParallelism, kek))
+        if (DeriveKek(passphrase, passphrase_len, file + kOffSalt, target_mem, kPassKdfTimeCost, kPassKdfParallelism,
+                      kek))
         {
-            ChaCha20Poly1305Encrypt(kek, file + kOffNonce, file, kOffWrapped, irk, kIrkBytes, file + kOffWrapped,
-                                    file + kOffWrapTag);
-            sealed = true;
+            sealed = ChaCha20Poly1305Encrypt(kek, file + kOffNonce, file, kOffWrapped, irk, kIrkBytes,
+                                             file + kOffWrapped, file + kOffWrapTag);
+            if (!sealed)
+                crypto::VolatileZero(file, sizeof(file));
         }
         crypto::VolatileZero(kek, sizeof(kek));
     }
@@ -594,6 +654,8 @@ SealUnlockResult SealKeyUnlock(const SealPlatform& p, const SealBinding& binding
 
     SealUnlockResult last = SealUnlockResult::NeedPassphrase;
     char pass[kPassphraseMaxChars + 1];
+    u8 irk[kIrkBytes];
+    crypto::ScopeWipe wipe_irk{irk, sizeof(irk)};
     for (u32 attempt = 1; attempt <= kPassphraseMaxAttempts; ++attempt)
     {
         u32 pass_len = 0;
@@ -607,7 +669,9 @@ SealUnlockResult SealKeyUnlock(const SealPlatform& p, const SealBinding& binding
             *out_attempts = attempt;
         // Over-long input is a wrong attempt (never truncated into a prefix).
         last = (pass_len > kPassphraseMaxChars) ? SealUnlockResult::WrongPassphrase
-                                                : UnlockChecked(p, file, pass, pass_len, binding, out);
+                                                : UnlockChecked(p, file, pass, pass_len, binding, out, irk);
+        if (last == SealUnlockResult::Unlocked)
+            MaybeRewrapPassphraseKeyFile(p, file, irk, pass, pass_len);
         crypto::VolatileZero(pass, sizeof(pass));
         if (last != SealUnlockResult::WrongPassphrase)
             break; // unlocked, or a failure another passphrase cannot fix

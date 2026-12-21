@@ -11,6 +11,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "crypto/wipe.h"
 #include "log/klog.h"
 #include "security/argon2id.h"
 #include "security/chacha20_poly1305.h"
@@ -200,19 +201,23 @@ bool EncodeWithMaterial(const u8* records, u32 record_count, u32 record_size, co
     PackHeader(out, record_count, record_size, salt, kdf_params, nonce);
 
     u8 kek[kKekBytes];
+    crypto::ScopeWipe wipe_kek{kek, sizeof(kek)};
     if (!DeriveKek(password, password_len, salt, kdf_params, kek))
     {
+        crypto::VolatileZero(out, total);
         KLOG_WARN("persistence", "encode: KEK derivation failed");
         return false;
     }
 
     u8* ct = out + kPersistenceHeaderBytes;
     u8* mac = ct + payload_bytes;
-    ChaCha20Poly1305Encrypt(kek, nonce, out, kPersistenceHeaderBytes, records, payload_bytes, ct, mac);
-
-    // Wipe KEK from stack.
-    for (u32 i = 0; i < kKekBytes; ++i)
-        kek[i] = 0;
+    if (!ChaCha20Poly1305Encrypt(kek, nonce, out, kPersistenceHeaderBytes, records, payload_bytes, ct, mac))
+    {
+        // Never hand back a header with an unwritten ciphertext / tag.
+        crypto::VolatileZero(out, total);
+        KLOG_WARN("persistence", "encode: AEAD rejected its arguments");
+        return false;
+    }
 
     if (out_len != nullptr)
         *out_len = total;
@@ -273,8 +278,8 @@ bool PersistenceEncode(const u8* records, u32 record_count, u32 record_size, con
             if (ExchangeWarnedUnseeded(1u) == 0u)
             {
                 KLOG_WARN("persistence",
-                          "encode refused: entropy pool not seeded (no CPU RNG, no TPM/virtio-rng credit "
-                          "yet); secret-store changes stay RAM-only until a hardware RNG seeds the pool "
+                          "encode refused: entropy pool not seeded (no CPU RNG, no jitter, no TPM/virtio-rng credit "
+                          "yet); secret-store changes stay RAM-only until a credited entropy source seeds the pool "
                           "and the stores are re-sealed");
             }
             else
@@ -320,6 +325,7 @@ bool PersistenceDecode(const u8* in, u32 in_len, const char* password, u32 passw
         return false;
 
     u8 kek[kKekBytes];
+    crypto::ScopeWipe wipe_kek{kek, sizeof(kek)};
     if (!DeriveKek(password, password_len, salt, p, kek))
     {
         KLOG_WARN("persistence", "decode: KEK derivation failed");
@@ -328,14 +334,11 @@ bool PersistenceDecode(const u8* in, u32 in_len, const char* password, u32 passw
 
     const u8* ct = in + kPersistenceHeaderBytes;
     const u8* mac = ct + payload_bytes;
-    const bool ok =
-        ChaCha20Poly1305Decrypt(kek, nonce, in, kPersistenceHeaderBytes, ct, payload_bytes, mac, records_out);
-
-    for (u32 i = 0; i < kKekBytes; ++i)
-        kek[i] = 0;
-
-    if (!ok)
+    if (!ChaCha20Poly1305Decrypt(kek, nonce, in, kPersistenceHeaderBytes, ct, payload_bytes, mac, records_out))
+    {
+        crypto::VolatileZero(records_out, payload_bytes);
         return false;
+    }
     if (records_out_count != nullptr)
         *records_out_count = record_count;
     if (record_size_out != nullptr)
