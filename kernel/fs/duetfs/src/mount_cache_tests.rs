@@ -30,39 +30,42 @@ use crate::journal;
 use crate::meta_lock::MetaLockGuard;
 use crate::test_support::VecBlockDev;
 
-const STATUS_OK: u32 = 0;
+pub(crate) const STATUS_OK: u32 = 0;
 const STATUS_NOT_FOUND: u32 = 2;
 
-type Block = [u8; BLOCK_SIZE];
+pub(crate) type Block = [u8; BLOCK_SIZE];
 
 /// In-memory medium that counts device calls, logs writes and fails on demand.
-struct Medium {
-    blocks: RefCell<Vec<Block>>,
-    reads: Cell<u64>,
-    writes: Cell<u64>,
+pub(crate) struct Medium {
+    pub(crate) blocks: RefCell<Vec<Block>>,
+    pub(crate) reads: Cell<u64>,
+    pub(crate) writes: Cell<u64>,
+    /// Largest multi-block call it accepts; 0 = offers none.
+    pub(crate) max_run: Cell<u32>,
     log: RefCell<Option<Vec<(u32, Block)>>>,
     /// Writes and flushes still allowed before every later one fails.
     budget: Cell<Option<u64>>,
 }
 
 impl Medium {
-    fn from_blocks(blocks: Vec<Block>) -> Self {
+    pub(crate) fn from_blocks(blocks: Vec<Block>) -> Self {
         Self {
             blocks: RefCell::new(blocks),
             reads: Cell::new(0),
             writes: Cell::new(0),
+            max_run: Cell::new(16),
             log: RefCell::new(None),
             budget: Cell::new(None),
         }
     }
 
-    fn formatted(count: usize) -> Self {
+    pub(crate) fn formatted(count: usize) -> Self {
         let mut dev = VecBlockDev::new(count);
         crate::mkfs::format(&mut dev).expect("mkfs");
         Self::from_blocks(dev.blocks)
     }
 
-    fn desc(&self, cache_id: u64) -> DuetFsDevice {
+    pub(crate) fn desc(&self, cache_id: u64) -> DuetFsDevice {
         DuetFsDevice {
             cookie: (self as *const Self).cast_mut().cast::<c_void>(),
             block_count: self.blocks.borrow().len() as u32,
@@ -71,6 +74,8 @@ impl Medium {
             write: Some(write_cb),
             flush: Some(flush_cb),
             cache_id,
+            read_many: (self.max_run.get() != 0).then_some(read_many_cb as _),
+            write_many: (self.max_run.get() != 0).then_some(write_many_cb as _),
         }
     }
 
@@ -94,6 +99,40 @@ unsafe extern "C" fn read_cb(cookie: *mut c_void, lba: u32, dst: *mut u8) -> i32
         return -1;
     };
     unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, BLOCK_SIZE) };
+    0
+}
+
+unsafe extern "C" fn read_many_cb(cookie: *mut c_void, lba: u32, count: u32, dst: *mut u8) -> i32 {
+    let m = unsafe { &*(cookie as *const Medium) };
+    m.reads.set(m.reads.get() + 1);
+    let blocks = m.blocks.borrow();
+    let Some(src) = blocks.get(lba as usize..(lba + count) as usize) else {
+        return -1;
+    };
+    if count > m.max_run.get() {
+        return -1;
+    }
+    for (i, block) in src.iter().enumerate() {
+        unsafe { core::ptr::copy_nonoverlapping(block.as_ptr(), dst.add(i * BLOCK_SIZE), BLOCK_SIZE) };
+    }
+    0
+}
+
+/// One call, but the blocks land one by one: a cut or failure can fall
+/// between any two of them.
+unsafe extern "C" fn write_many_cb(cookie: *mut c_void, lba: u32, count: u32, src: *const u8) -> i32 {
+    let m = unsafe { &*(cookie as *const Medium) };
+    m.writes.set(m.writes.get() + 1);
+    if count > m.max_run.get() {
+        return -1;
+    }
+    let calls = m.writes.get();
+    for i in 0..count {
+        if unsafe { write_cb(cookie, lba + i, src.add(i as usize * BLOCK_SIZE)) } != 0 {
+            return -1;
+        }
+    }
+    m.writes.set(calls);
     0
 }
 
@@ -125,13 +164,13 @@ unsafe extern "C" fn flush_cb(cookie: *mut c_void) -> i32 {
     }
 }
 
-fn cstr(path: &str) -> Vec<u8> {
+pub(crate) fn cstr(path: &str) -> Vec<u8> {
     let mut p = path.as_bytes().to_vec();
     p.push(0);
     p
 }
 
-fn stat(desc: &DuetFsDevice, path: &str) -> (u32, DuetFsLookupResult) {
+pub(crate) fn stat(desc: &DuetFsDevice, path: &str) -> (u32, DuetFsLookupResult) {
     let mut lr = DuetFsLookupResult {
         kind: 0,
         node_id: 0,
@@ -144,14 +183,14 @@ fn stat(desc: &DuetFsDevice, path: &str) -> (u32, DuetFsLookupResult) {
     (st, lr)
 }
 
-fn create(desc: &DuetFsDevice, path: &str, kind: u32) -> (u32, u32) {
+pub(crate) fn create(desc: &DuetFsDevice, path: &str, kind: u32) -> (u32, u32) {
     let p = cstr(path);
     let mut id = 0u32;
     let st = unsafe { duetfs_create_path(desc, p.as_ptr(), p.len(), kind, &mut id) };
     (st, id)
 }
 
-fn write(desc: &DuetFsDevice, id: u32, offset: u32, data: &[u8]) -> u32 {
+pub(crate) fn write(desc: &DuetFsDevice, id: u32, offset: u32, data: &[u8]) -> u32 {
     let mut n = 0usize;
     unsafe { duetfs_write_at(desc, id, offset, data.as_ptr().cast(), data.len(), &mut n) }
 }
@@ -194,9 +233,9 @@ fn view(blocks: &[Block]) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-fn pattern(len: usize, salt: u8) -> Vec<u8> {
+pub(crate) fn pattern(len: usize, salt: u8) -> Vec<u8> {
     (0..len)
-        .map(|i| (i as u8).wrapping_mul(31) ^ (i >> 8) as u8 ^ salt)
+        .map(|i| (i as u8).wrapping_mul(31) ^ (i >> 8) as u8 ^ ((i >> 16) as u8).wrapping_mul(97) ^ salt)
         .collect()
 }
 

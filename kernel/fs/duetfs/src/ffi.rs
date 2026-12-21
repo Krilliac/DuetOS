@@ -98,6 +98,10 @@ pub struct DuetFsDevice {
     /// 0 when it has none: only a device with an identity may be cached
     /// between calls (mount_cache.rs).
     pub cache_id: u64,
+    /// Optional: `count` (1..=MAX_RUN_BLOCKS) consecutive blocks in one call.
+    /// None, or a refusal, makes the crate move them one by one.
+    pub read_many: Option<unsafe extern "C" fn(cookie: *mut c_void, lba: u32, count: u32, dst: *mut u8) -> i32>,
+    pub write_many: Option<unsafe extern "C" fn(cookie: *mut c_void, lba: u32, count: u32, src: *const u8) -> i32>,
 }
 
 #[cfg(test)]
@@ -111,6 +115,8 @@ impl DuetFsDevice {
         write: None,
         flush: None,
         cache_id: 0,
+        read_many: None,
+        write_many: None,
     };
 }
 
@@ -1382,7 +1388,7 @@ pub struct DuetFsFsckReport {
 }
 
 const _: () = {
-    assert!(size_of::<DuetFsDevice>() == 48);
+    assert!(size_of::<DuetFsDevice>() == 64);
     assert!(align_of::<DuetFsDevice>() == 8);
     assert!(size_of::<DuetFsLookupResult>() == 20);
     assert!(align_of::<DuetFsLookupResult>() == 4);

@@ -65,6 +65,8 @@ mod mode_tests;
 #[cfg(test)]
 mod mount_cache_tests;
 #[cfg(test)]
+mod multiblock_tests;
+#[cfg(test)]
 mod test_support;
 
 pub mod ffi;

@@ -141,11 +141,17 @@ inline constexpr u32 kProbeRefused = 2;
 // ----------------------------------------------------------------
 // Device descriptor
 // ----------------------------------------------------------------
+/// Most blocks one read_many / write_many call carries (64 KiB). Mirrors
+/// MAX_RUN_BLOCKS in block_dev.rs.
+inline constexpr u32 kMaxRunBlocks = 16;
+
 extern "C"
 {
     using BlockReadFn = i32 (*)(void* cookie, u32 lba, u8* dst);
     using BlockWriteFn = i32 (*)(void* cookie, u32 lba, const u8* src);
     using BlockFlushFn = i32 (*)(void* cookie);
+    using BlockReadManyFn = i32 (*)(void* cookie, u32 lba, u32 count, u8* dst);
+    using BlockWriteManyFn = i32 (*)(void* cookie, u32 lba, u32 count, const u8* src);
 }
 
 struct Device
@@ -162,8 +168,12 @@ struct Device
     /// two media must never share one, and every write to such a medium must
     /// go through this API.
     u64 cache_id = 0;
+    /// Optional: move `count` (1..=kMaxRunBlocks) consecutive blocks in one
+    /// call. Null, or a refusal (non-zero), makes DuetFS move them one by one.
+    BlockReadManyFn read_many = nullptr;
+    BlockWriteManyFn write_many = nullptr;
 };
-static_assert(sizeof(Device) == 48);
+static_assert(sizeof(Device) == 64);
 static_assert(alignof(Device) == 8);
 
 // ----------------------------------------------------------------
