@@ -78,6 +78,16 @@ inline u8 AtlasAlphaBilinearQ8(u32 ax_q8, u32 ay_q8)
     return static_cast<u8>((res > 255U) ? 255U : res);
 }
 
+// Falloff alpha `k` pixels out from the window edge for a bloom of
+// `radius` pixels: the atlas's edge profile (its y = 0 row), stretched to
+// `radius` and filtered. The straight strips and the corner pieces all
+// take the falloff along their seam from this one expression, so the
+// strips meet the corners without a step at any radius.
+inline u8 EdgeFalloffAlpha(u32 k, u32 radius)
+{
+    return AtlasAlphaBilinearQ8((k * (kShadowAtlasSize << 8)) / radius, 0U);
+}
+
 // Paint one of the four corner quadrants. (qx, qy) selects the
 // direction: (-1, -1) = TL, (+1, -1) = TR, (-1, +1) = BL,
 // (+1, +1) = BR. (cx, cy) is the corner-pixel anchor (just
@@ -131,9 +141,9 @@ void PaintCorner(i32 cx, i32 cy, u32 radius, u8 opacity, u32 colour, int qx, int
     }
 }
 
-// Paint a vertical edge strip (left or right of the window) by
-// sampling the atlas y=0 row — the "edge alpha" curve. qx = -1
-// paints to the left of `ex`, +1 to the right.
+// Paint a vertical edge strip (left or right of the window) from the
+// edge falloff profile (`EdgeFalloffAlpha`). qx = -1 paints to the left
+// of `ex`, +1 to the right.
 void PaintVEdge(i32 ex, i32 y0, u32 h, u32 radius, u8 opacity, u32 colour, int qx, u32 fb_w, u32 fb_h)
 {
     if (h == 0 || fb_w == 0 || fb_h == 0)
@@ -152,8 +162,7 @@ void PaintVEdge(i32 ex, i32 y0, u32 h, u32 radius, u8 opacity, u32 colour, int q
 
     for (u32 dx = 0; dx < radius; ++dx)
     {
-        const u32 ax = (dx * kShadowAtlasSize) / radius;
-        const u32 argb = ShadowArgb(AtlasAlpha(ax, 0), opacity, colour);
+        const u32 argb = ShadowArgb(EdgeFalloffAlpha(dx, radius), opacity, colour);
         if (argb == 0)
         {
             continue;
@@ -167,8 +176,8 @@ void PaintVEdge(i32 ex, i32 y0, u32 h, u32 radius, u8 opacity, u32 colour, int q
     }
 }
 
-// Horizontal edge strip (top or bottom). Symmetric to
-// PaintVEdge — samples the atlas x=0 column.
+// Horizontal edge strip (top or bottom). Symmetric to PaintVEdge, and
+// drawn from the same profile.
 void PaintHEdge(i32 x0, i32 ey, u32 w, u32 radius, u8 opacity, u32 colour, int qy, u32 fb_w, u32 fb_h)
 {
     if (w == 0 || fb_w == 0 || fb_h == 0)
@@ -187,8 +196,7 @@ void PaintHEdge(i32 x0, i32 ey, u32 w, u32 radius, u8 opacity, u32 colour, int q
 
     for (u32 dy = 0; dy < radius; ++dy)
     {
-        const u32 ay = (dy * kShadowAtlasSize) / radius;
-        const u32 argb = ShadowArgb(AtlasAlpha(0, ay), opacity, colour);
+        const u32 argb = ShadowArgb(EdgeFalloffAlpha(dy, radius), opacity, colour);
         if (argb == 0)
         {
             continue;
@@ -205,9 +213,10 @@ void PaintHEdge(i32 x0, i32 ey, u32 w, u32 radius, u8 opacity, u32 colour, int q
 // Paint one rounded corner quadrant of size `(cr + radius) x (cr + radius)`
 // around arc centre `(arc_cx, arc_cy)` in direction `(qx, qy)` in {-1, +1}^2.
 // Pixels inside the rounded interior (`dx^2 + dy^2 <= (cr - 1)^2`) are left
-// untouched; pixels outside sample radial falloff from `AtlasAlpha(d, 0)`
-// so the shadow joins `PaintVEdge` and `PaintHEdge` seamlessly with zero
-// square corner artefacts.
+// untouched; pixels outside take the same edge falloff profile the strips
+// use, by their distance from the arc, filtered the same way. On the row
+// and column where a corner piece touches `PaintVEdge` / `PaintHEdge` the
+// two give identical alphas (tests/host/test_shadow_edge_join.cpp).
 void PaintRoundedCorner(i32 arc_cx, i32 arc_cy, u32 cr, u32 radius, u8 opacity, u32 colour, int qx, int qy, u32 fb_w,
                         u32 fb_h)
 {
