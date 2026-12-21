@@ -52,6 +52,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1767,13 +1768,41 @@ void TestLateEspAttachPreservesValidSystemOnEspRace()
     EXPECT_TRUE(acquired_esp == esp2);
     duetos::fs::fat32::Fat32EndBestEffortForVolume(acquired_esp);
 
+    // Hold esp's slot lock on a dedicated blocker thread so the main thread
+    // never holds esp's slot lock across Fat32ForgetVolume(0u) (which takes
+    // Fat32MountGuard -> slot 0; holding slot 1 -> Fat32MountGuard on one
+    // thread inverts Fat32Shutdown's lock order and trips TSan).
+    auto hold_esp_on_thread =
+        [](const Volume* esp_vol, std::atomic<bool>& release, std::atomic<bool>& acquired, std::atomic<bool>& done)
+    {
+        const bool ok =
+            duetos::fs::fat32::Fat32BeginBestEffortForVolume(esp_vol, duetos::fs::fat32::kFat32BestEffortTicks);
+        acquired.store(ok, std::memory_order_release);
+        done.store(true, std::memory_order_release);
+        if (!ok)
+            return;
+        while (!release.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        duetos::fs::fat32::Fat32EndBestEffortForVolume(esp_vol);
+    };
+    auto wait_esp_held = [](const std::atomic<bool>& done)
+    {
+        while (!done.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+
     // L15 r6/r7 I3: exercise BOTH post-ESP-validation revalidation branches
     // (fat32.cpp:1770-1774 ESP-failure branch AND 1780-1785 pre-publish branch)
     // by holding esp2's slot lock while the worker passes PackSelection(sys)
     // and blocks on PackSelection(esp2), then forgetting sys before releasing
     // esp2's lock.
     // (a) Stale ESP + concurrent system disappearance -> SystemUnavailable (NOT EspUnavailable).
-    EXPECT_TRUE(duetos::fs::fat32::Fat32BeginBestEffortForVolume(esp2, duetos::fs::fat32::kFat32BestEffortTicks));
+    std::atomic<bool> release_a{false};
+    std::atomic<bool> acquired_a{false};
+    std::atomic<bool> done_a{false};
+    std::thread blocker_a(hold_esp_on_thread, esp2, std::ref(release_a), std::ref(acquired_a), std::ref(done_a));
+    wait_esp_held(done_a);
+    EXPECT_TRUE(acquired_a.load(std::memory_order_acquire));
     auto attach_st_a = duetos::fs::fat32::internal::Fat32EspAttachStatus::Attached;
     std::thread worker_a(
         [&]()
@@ -1784,7 +1813,8 @@ void TestLateEspAttachPreservesValidSystemOnEspRace()
         });
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
     EXPECT_TRUE(Fat32ForgetVolume(0u));
-    duetos::fs::fat32::Fat32EndBestEffortForVolume(esp2);
+    release_a.store(true, std::memory_order_release);
+    blocker_a.join();
     worker_a.join();
     EXPECT_TRUE(attach_st_a == duetos::fs::fat32::internal::Fat32EspAttachStatus::SystemUnavailable);
     EXPECT_TRUE(duetos::fs::SystemVolumeSelect(false) == duetos::fs::SystemVolumeSelectResult::Revoked);
@@ -1805,7 +1835,12 @@ void TestLateEspAttachPreservesValidSystemOnEspRace()
     const Volume* esp3 = Probe(1);
     EXPECT_TRUE(esp3 != nullptr);
     const u64 esp3_inc = Fat32VolumeMountIncarnation(esp3);
-    EXPECT_TRUE(duetos::fs::fat32::Fat32BeginBestEffortForVolume(esp3, duetos::fs::fat32::kFat32BestEffortTicks));
+    std::atomic<bool> release_b{false};
+    std::atomic<bool> acquired_b{false};
+    std::atomic<bool> done_b{false};
+    std::thread blocker_b(hold_esp_on_thread, esp3, std::ref(release_b), std::ref(acquired_b), std::ref(done_b));
+    wait_esp_held(done_b);
+    EXPECT_TRUE(acquired_b.load(std::memory_order_acquire));
     auto attach_st_b = duetos::fs::fat32::internal::Fat32EspAttachStatus::Attached;
     std::thread worker_b(
         [&]()
@@ -1816,7 +1851,8 @@ void TestLateEspAttachPreservesValidSystemOnEspRace()
         });
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
     EXPECT_TRUE(Fat32ForgetVolume(0u));
-    duetos::fs::fat32::Fat32EndBestEffortForVolume(esp3);
+    release_b.store(true, std::memory_order_release);
+    blocker_b.join();
     worker_b.join();
     EXPECT_TRUE(attach_st_b == duetos::fs::fat32::internal::Fat32EspAttachStatus::SystemUnavailable);
     EXPECT_TRUE(Fat32EspVolume() == nullptr);

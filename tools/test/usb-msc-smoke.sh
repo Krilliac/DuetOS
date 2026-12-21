@@ -47,13 +47,19 @@ EARLY_TIMEOUT="${MSC_EARLY_TIMEOUT:-20}"
 LOG="${MSC_LOG:-$(mktemp "${TMPDIR:-/tmp}/usb-msc-XXXX.log")}"
 IMG="$(mktemp "${TMPDIR:-/tmp}/usb-msc-stick-XXXX.img")"
 
+MY_PGID="$(ps -o pgid= "$$" 2>/dev/null | tr -d ' ')"
+GUEST_PID=""
 GUEST_PGID=""
 cleanup()
 {
-    if [[ -n "${GUEST_PGID}" ]]; then
+    if [[ -n "${GUEST_PGID}" && "${GUEST_PGID}" != "${MY_PGID}" ]]; then
         kill -TERM "-${GUEST_PGID}" 2>/dev/null || true
         sleep 1
         kill -KILL "-${GUEST_PGID}" 2>/dev/null || true
+    elif [[ -n "${GUEST_PID}" ]]; then
+        kill -TERM "${GUEST_PID}" 2>/dev/null || true
+        sleep 1
+        kill -KILL "${GUEST_PID}" 2>/dev/null || true
     fi
     rm -f "${IMG}"
 }
@@ -100,8 +106,17 @@ setsid env DUETOS_PRESET="${PRESET}" DUETOS_QMP=1 \
     -drive "if=none,id=stick,format=raw,file=${IMG}" \
     -device "usb-storage,bus=xhci.0,drive=stick,id=stickdev" >"${LOG}" 2>&1 &
 GUEST_PID=$!
-GUEST_PGID="$(ps -o pgid= "${GUEST_PID}" 2>/dev/null | tr -d ' ')"
-[[ -n "${GUEST_PGID}" ]] || fail "could not determine the guest process group"
+# Wait (up to ~5s) until setsid(2) moves the child into its own process group
+# so cleanup never captures our own PGID and SIGTERMs the script (exit 143) after PASS.
+for _ in $(seq 1 50); do
+    cand="$(ps -o pgid= "${GUEST_PID}" 2>/dev/null | tr -d ' ')"
+    if [[ "${cand}" == "${GUEST_PID}" ]]; then
+        GUEST_PGID="${cand}"
+        break
+    fi
+    sleep 0.1
+done
+[[ -n "${GUEST_PGID}" ]] || fail "guest did not become its own process group leader within 5s (child=${GUEST_PID}, self_pgid=${MY_PGID})"
 
 has() { grep -qF -- "$1" "${LOG}" 2>/dev/null; }
 alive() { kill -0 "${GUEST_PID}" 2>/dev/null; }
