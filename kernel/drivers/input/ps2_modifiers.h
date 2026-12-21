@@ -44,6 +44,8 @@ struct Ps2ModifierState
     constexpr bool Shift() const { return (held & (kPs2ModLShift | kPs2ModRShift)) != 0; }
     constexpr bool Ctrl() const { return (held & (kPs2ModLCtrl | kPs2ModRCtrl)) != 0; }
     constexpr bool Alt() const { return (held & (kPs2ModLAlt | kPs2ModRAlt)) != 0; }
+    constexpr bool LeftAlt() const { return (held & kPs2ModLAlt) != 0; }
+    constexpr bool RightAlt() const { return (held & kPs2ModRAlt) != 0; }
     constexpr bool Meta() const { return (held & (kPs2ModLMeta | kPs2ModRMeta)) != 0; }
 };
 

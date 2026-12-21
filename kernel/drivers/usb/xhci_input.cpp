@@ -224,17 +224,9 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
     if (decoded.rollover_error)
         return;
 
-    const u8 mods = HidKeyboardTranslateModifiers(decoded.modifiers);
-    const bool shift = (mods & kKeyModShift) != 0u;
-
     if (decoded.modifiers != ep.prev_nkro_mod)
     {
-        KeyEvent ev{};
-        ev.code = kKeyNone;
-        ev.modifiers = mods;
-        ev.is_release = false;
-        ev.source = duetos::drivers::input::InputSource::Local;
-        KeyboardInjectEvent(ev);
+        KeyboardInjectEvent(HidKeyboardMakeEvent(0u, decoded.modifiers, false));
     }
 
     for (u8 i = 0u; i < ep.prev_nkro_count; ++i)
@@ -242,15 +234,9 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
         const u8 usage = ep.prev_nkro_usages[i];
         if (UsageListContains(decoded.usages, decoded.usage_count, usage))
             continue;
-        const u16 code = HidKeyboardTranslateUsage(usage, shift);
-        if (code == kKeyNone)
-            continue;
-        KeyEvent ev{};
-        ev.code = code;
-        ev.modifiers = mods;
-        ev.is_release = true;
-        ev.source = duetos::drivers::input::InputSource::Local;
-        KeyboardInjectEvent(ev);
+        const KeyEvent ev = HidKeyboardMakeEvent(usage, decoded.modifiers, true);
+        if (ev.code != kKeyNone)
+            KeyboardInjectEvent(ev);
     }
 
     for (u8 i = 0u; i < decoded.usage_count; ++i)
@@ -258,15 +244,9 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
         const u8 usage = decoded.usages[i];
         if (UsageListContains(ep.prev_nkro_usages, ep.prev_nkro_count, usage))
             continue;
-        const u16 code = HidKeyboardTranslateUsage(usage, shift);
-        if (code == kKeyNone)
-            continue;
-        KeyEvent ev{};
-        ev.code = code;
-        ev.modifiers = mods;
-        ev.is_release = false;
-        ev.source = duetos::drivers::input::InputSource::Local;
-        KeyboardInjectEvent(ev);
+        const KeyEvent ev = HidKeyboardMakeEvent(usage, decoded.modifiers, false);
+        if (ev.code != kKeyNone)
+            KeyboardInjectEvent(ev);
     }
 
     ep.prev_nkro_mod = decoded.modifiers;

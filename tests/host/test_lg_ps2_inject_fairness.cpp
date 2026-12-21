@@ -77,8 +77,8 @@ constinit duetos::sched::WaitQueue g_readers{};
 
 char g_test_lower[kKeymapSize] = {};
 char g_test_upper[kKeymapSize] = {};
-const char* g_keymap_lower = g_test_lower;
-const char* g_keymap_upper = g_test_upper;
+Keymap g_test_keymap{KeyboardLayout::US, g_test_lower, g_test_upper, nullptr};
+const Keymap* g_keymap = &g_test_keymap;
 
 bool g_capslock_on = false;
 bool g_extended_pending = false;
@@ -121,6 +121,7 @@ u64 InjectDepth()
 namespace
 {
 #include "lg_fair_current_modifiers.inc"
+#include "lg_fair_delete_modifiers.inc"
 #include "lg_fair_translate_ext.inc"
 #include "lg_fair_translate_fkey.inc"
 } // namespace

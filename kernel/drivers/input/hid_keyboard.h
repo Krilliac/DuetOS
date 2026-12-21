@@ -26,8 +26,8 @@
  * truth per resource" rule 6).
  *
  * Layout: printable keys route through the active PS/2 keymap
- * (`Ps2KeyboardActiveLowerMap` / `…UpperMap`) so a runtime layout
- * switch (US/UK/Dvorak/DE/FR/Colemak) applies to every HID keyboard
+ * (`Ps2KeyboardActiveKeymap`) so a runtime layout
+ * switch (keymaps.h) applies to every HID keyboard
  * regardless of transport. Non-printable keys map to the `KeyCode`
  * enum.
  *
@@ -47,15 +47,22 @@ inline constexpr u32 kHidKbMaxEventsPerDiff = 16;
 /// Translate a USB-HID Keyboard/Keypad page usage ID (HUT 1.4 §10)
 /// to a `KeyEvent.code`. Printable keys honour the active PS/2
 /// layout; specials map to `KeyCode`. `shift` selects the
-/// upper/lower keymap. Returns `kKeyNone` for unmapped usages.
+/// upper/lower keymap and `altgr` the third level on a layout that has
+/// one. Returns `kKeyNone` for unmapped usages.
 /// Delete Forward (0x4C) is `kKeyDelete`; Keypad . / Del (0x63) is
 /// `kKeyKeypadDelete`, which only the Secure Attention filter resolves
 /// (secure_attention_key.h).
-u16 HidKeyboardTranslateUsage(u8 usage, bool shift);
+u16 HidKeyboardTranslateUsage(u8 usage, bool shift, bool altgr = false);
 
 /// Translate the HID modifier byte (report[0]) to a `KeyModifier`
 /// bitmask.
 u8 HidKeyboardTranslateModifiers(u8 hid_mod);
+
+/// Pure: the KeyEvent for one usage edge under the HID modifier byte
+/// `hid_mod` (usage 0: a modifier-only event). Right Alt is AltGr on a
+/// layout with a third level: it selects the glyph and is not reported as
+/// Alt, except on a Delete key, where it still completes Ctrl+Alt+Del.
+KeyEvent HidKeyboardMakeEvent(u8 usage, u8 hid_mod, bool is_release);
 
 /// Pure: diff `prev`→`curr` (two 8-byte boot reports) into ordered
 /// KeyEvents written to `out` (capacity `max`). Emits a

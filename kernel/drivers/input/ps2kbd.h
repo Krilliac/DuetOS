@@ -1,6 +1,7 @@
 #pragma once
 
 #include "drivers/input/input_source.h"
+#include "drivers/input/keymaps.h"
 #include "util/result.h"
 #include "util/types.h"
 
@@ -235,20 +236,6 @@ Ps2Stats Ps2KeyboardStats();
 /// injected event.
 void KeyboardInjectEvent(const KeyEvent& ev);
 
-/// Selectable scancode → ASCII keymap. Affects the PS/2
-/// translator only — xHCI HID keyboards already deliver
-/// decoded events via KeyboardInjectEvent and bypass this
-/// layout. Default is US.
-enum class KeyboardLayout : u8
-{
-    US = 0,
-    UK = 1,
-    Dvorak = 2,
-    DE = 3, // German QWERTZ — ASCII subset (umlauts collapse to base letter)
-    FR = 4, // French AZERTY — ASCII subset (accented letters collapse)
-    Colemak = 5,
-};
-
 /// Switch the active layout. Returns true if the id was
 /// known. Idempotent — repeated calls with the same id no-op.
 bool Ps2KeyboardSetLayout(KeyboardLayout layout);
@@ -264,12 +251,17 @@ KeyboardLayout Ps2KeyboardLayout();
 const char* Ps2KeyboardActiveLowerMap();
 const char* Ps2KeyboardActiveUpperMap();
 
-/// The 128-entry scancode -> ASCII lower / upper maps of any layout
+/// The active layout with all its levels (keymaps.h). [any context, no locks]
+const Keymap& Ps2KeyboardActiveKeymap();
+
+/// The 128-entry scancode -> ASCII lower / upper / AltGr maps of any layout
 /// the translator supports (not just the active one), so the Win32
 /// MapVirtualKeyEx surface can answer for an explicit HKL. Returns
-/// false for an unknown id and leaves the outputs untouched. The
-/// arrays are static rodata. [any context, no locks]
-bool Ps2KeyboardLayoutMaps(KeyboardLayout layout, const char** lower_out, const char** upper_out);
+/// false for an unknown id and leaves the outputs untouched. The AltGr
+/// map is nullptr for a layout without that level. The arrays are static
+/// rodata. [any context, no locks]
+bool Ps2KeyboardLayoutMaps(KeyboardLayout layout, const char** lower_out, const char** upper_out,
+                           const char** altgr_out = nullptr);
 
 /// Program the PS/2 keyboard typematic rate + delay via the 0xF3
 /// "Set Typematic Rate/Delay" command.

@@ -74,15 +74,17 @@ bool UsageInReport(u8 usage, const u8 report[8])
 
 } // namespace
 
-u16 HidKeyboardTranslateUsage(u8 usage, bool shift)
+u16 HidKeyboardTranslateUsage(u8 usage, bool shift, bool altgr)
 {
     const u8 scan = kHidUsageToScancode[usage];
     if (scan != 0)
     {
-        const char* table = shift ? Ps2KeyboardActiveUpperMap() : Ps2KeyboardActiveLowerMap();
-        const char ch = table[scan];
+        const Keymap& map = Ps2KeyboardActiveKeymap();
+        const char ch = KeymapGlyph(map, scan, shift, altgr, /*caps=*/false);
         if (ch != 0)
             return u16(static_cast<u8>(ch));
+        if (altgr && map.altgr != nullptr)
+            return u16(kKeyNone); // no third-level glyph on this key
         // Active layout has no glyph for this scancode (e.g. DE
         // layout umlaut positions). Fall through to the US table
         // so the user still sees something printable.
@@ -178,6 +180,21 @@ u8 HidKeyboardTranslateModifiers(u8 hid_mod)
     return m;
 }
 
+KeyEvent HidKeyboardMakeEvent(u8 usage, u8 hid_mod, bool is_release)
+{
+    constexpr u8 kHidRAlt = 0x40u;
+    const bool altgr = (hid_mod & kHidRAlt) != 0 && Ps2KeyboardActiveKeymap().altgr != nullptr;
+    KeyEvent ev{};
+    ev.code = (usage == 0) ? u16(kKeyNone) : HidKeyboardTranslateUsage(usage, (hid_mod & 0x22u) != 0, altgr);
+    // AltGr picks a glyph and is not the Alt modifier, except for a Delete
+    // key: either Alt completes the Secure Attention chord on every layout.
+    const bool is_delete = ev.code == kKeyDelete || ev.code == kKeyKeypadDelete;
+    ev.modifiers = HidKeyboardTranslateModifiers((altgr && !is_delete) ? u8(hid_mod & ~kHidRAlt) : hid_mod);
+    ev.is_release = is_release;
+    ev.source = InputSource::Local;
+    return ev;
+}
+
 bool HidKeyboardReportIsRollover(const u8 report[8])
 {
     if (report == nullptr)
@@ -201,8 +218,6 @@ u32 HidKeyboardDiffEvents(const u8 prev[8], const u8 curr[8], KeyEvent* out, u32
 
     const u8 prev_mod = prev[0];
     const u8 curr_mod = curr[0];
-    const bool shift = (curr_mod & 0x22u) != 0;
-    const u8 kernel_mods = HidKeyboardTranslateModifiers(curr_mod);
     u32 n = 0;
 
     // Modifier-only event on any modifier-byte change — mirrors the
@@ -210,11 +225,7 @@ u32 HidKeyboardDiffEvents(const u8 prev[8], const u8 curr[8], KeyEvent* out, u32
     // polling.
     if (prev_mod != curr_mod && n < max)
     {
-        KeyEvent ev{};
-        ev.code = kKeyNone;
-        ev.modifiers = kernel_mods;
-        ev.is_release = false;
-        out[n++] = ev;
+        out[n++] = HidKeyboardMakeEvent(0, curr_mod, false);
     }
 
     // Release edges — usages in prev that aren't in curr.
@@ -225,11 +236,7 @@ u32 HidKeyboardDiffEvents(const u8 prev[8], const u8 curr[8], KeyEvent* out, u32
             continue;
         if (UsageInReport(u, curr))
             continue;
-        KeyEvent ev{};
-        ev.code = HidKeyboardTranslateUsage(u, shift);
-        ev.modifiers = kernel_mods;
-        ev.is_release = true;
-        out[n++] = ev;
+        out[n++] = HidKeyboardMakeEvent(u, curr_mod, true);
     }
     // Press edges — usages in curr that weren't in prev.
     for (u32 i = 2; i < 8 && n < max; ++i)
@@ -239,11 +246,7 @@ u32 HidKeyboardDiffEvents(const u8 prev[8], const u8 curr[8], KeyEvent* out, u32
             continue;
         if (UsageInReport(u, prev))
             continue;
-        KeyEvent ev{};
-        ev.code = HidKeyboardTranslateUsage(u, shift);
-        ev.modifiers = kernel_mods;
-        ev.is_release = false;
-        out[n++] = ev;
+        out[n++] = HidKeyboardMakeEvent(u, curr_mod, false);
     }
     return n;
 }
