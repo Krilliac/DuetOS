@@ -114,6 +114,28 @@ int main()
     Paint(s, 2 * kPad + 40 * kCellW, 2 * kPad + 10 * kCellH, false);
     EXPECT_TRUE(s.cols == 40 && s.rows == 10 && s.cur_y == 9);
 
+    // A window that gets shorter keeps the cursor's line: the lines above it go
+    // to the scrollback, and the prompt is not moved onto older text.
+    for (const bool paint : {true, false})
+    {
+        EXPECT_TRUE(TerminalResizeSession(sid, 80, 30, 0, 0));
+        for (u32 y = 0; y < 30; ++y)
+            At(s, 0, y).cp = 'A' + y;
+        s.cur_x = 1;
+        s.cur_y = 25;
+        const u32 retired = s.scrollback_count;
+        if (paint)
+            Paint(s, 2 * kPad + 80 * kCellW, 2 * kPad + 10 * kCellH, false);
+        else
+            EXPECT_TRUE(TerminalResizeSession(sid, 80, 10, 0, 0));
+        EXPECT_TRUE(s.rows == 10 && s.cur_y == 9);
+        EXPECT_TRUE(At(s, 0, 9).cp == 'A' + 25);
+        EXPECT_TRUE(At(s, 0, 0).cp == 'A' + 16);
+        EXPECT_TRUE(s.scrollback_count == retired + 16);
+        EXPECT_TRUE(ScrollbackRow(s, 0) != nullptr && ScrollbackRow(s, 0)[0].cp == 'A' + 15);
+    }
+
+
     // rows - 1 with rows == 0 is the address the race produced.
     EXPECT_TRUE(InGrid(s, At(s, 0, 0)));
     EXPECT_TRUE(InGrid(s, At(s, kMaxCols - 1, kMaxRows - 1)));
