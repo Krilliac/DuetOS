@@ -300,7 +300,11 @@ bool ShellSpawnExternalStage(ShellExternalKind kind, u32 argc, char** argv,
     if (out_pid == nullptr || out_retained_proc == nullptr || argc < 2)
         return false;
 
-    const duetos::core::CapSet caps = ShellPeerLaunchCaps();
+    // SEC-008: piped PE stages use CapSetUserLaunch() (excluding kCapFsWrite)
+    // to match standalone CmdPeexec; pipe stdio handles attach directly via
+    // SpawnAttachPipeStdio without granting filesystem write authority.
+    const duetos::core::CapSet caps =
+        (kind == ShellExternalKind::PeExec) ? duetos::core::CapSetUserLaunch() : ShellPeerLaunchCaps();
     ShellPipePrepareContext prep_ctx;
     prep_ctx.stdio = &stdio;
 
@@ -1129,10 +1133,17 @@ void CmdReadelf(u32 argc, char** argv)
     }
     ConsoleWriteln("-- PROGRAM HEADERS --");
     ConsoleWriteln("   TYPE       FLAGS  OFFSET           VADDR            FILESZ    MEMSZ     ALIGN");
+    const u64 n64 = static_cast<u64>(n);
     for (u16 i = 0; i < e_phnum; ++i)
     {
-        const u64 off = e_phoff + static_cast<u64>(i) * e_phentsize;
-        if (off + 56 > n)
+        const u64 step = static_cast<u64>(i) * static_cast<u64>(e_phentsize);
+        if (e_phoff > n64 || step > n64 - e_phoff)
+        {
+            ConsoleWriteln("  <TRUNCATED>");
+            break;
+        }
+        const u64 off = e_phoff + step;
+        if (n64 - off < 56u)
         {
             ConsoleWriteln("  <TRUNCATED>");
             break;

@@ -252,6 +252,8 @@ rows and the dispatcher's branches differ.
 
 ## Filesystem (read)
 
+Outside the pre-login boot seed window, shell file-reading and directory-listing commands require `kCapFsRead` (an admin line or a line-bound `elevate FsRead` lease; `sandbox` / `guest` accounts have a zero capability mask and cannot read mounted volumes). Single-source text filters operating on the calling chain's private builtin pipe file (`/tmp/__pipeDD__`) stay usable in pipelines without `kCapFsRead`.
+
 | Command | Synopsis | Notes |
 |---|---|---|
 | `ls [path]` | List directory contents | tmpfs + cross-mount `VfsResolve` (ramfs, FAT32 `/disk/<n>`, DuetFS); `ls /` enumerates every registered mount |
@@ -300,8 +302,8 @@ All write-side FAT operations are admin-gated.
 
 | Command | Synopsis |
 |---|---|
-| `fatls [vol]` | List root directory of a FAT32 volume |
-| `fatcat [vol] <name>` | Read file from a FAT32 volume to console |
+| `fatls [vol]` | List root directory of a FAT32 volume (`kCapFsRead`) |
+| `fatcat [vol] <name>` | Read file from a FAT32 volume to console (`kCapFsRead`) |
 | `fatwrite <path> <off> <bytes>` | Overwrite existing bytes in-place (admin) |
 | `fatappend <name> <bytes>` | Append bytes to an existing file (admin) |
 | `fatnew <name> [bytes...]` | Create a new file in root, 8.3 name (admin) |
@@ -360,7 +362,7 @@ All write-side FAT operations are admin-gated.
 | `exec <path>` | Dry-run ELF64 load plan (admin) | |
 | `readelf <path>` | Parse an ELF64 header + program headers | |
 | `linuxexec <path>` | Load ELF as a Linux-ABI process (admin) | |
-| `peexec <path>` | Load Windows PE/COFF `.exe` from FAT32 as a Win32 process (admin) | |
+| `peexec <path>` | Load Windows PE/COFF `.exe` from FAT32 as a Win32 process (admin; both standalone and pipeline stages use least-privilege `CapSetUserLaunch()` without `kCapFsWrite`) | |
 | `update apply <esp-path>` | Apply a DUPK bundle read from the ESP: Ed25519-verified against the compiled-in release keys, epoch checked against the durable anti-rollback floor, staged to the inactive slot. Admin. `NoReleaseKey` on a build with no release key | |
 | `update floor-reset confirm [epoch]` | Repair a tampered/rolled-back anti-rollback floor record (UPDFLOOR.DAT). Admin session on the local console, then the admin password is typed again on the hardware keyboard; refused on COM1 / drsh, while a drsh desktop channel is open, and when any prompt key was remote-injected. Never lowers below an older authentic record's floor | |
 | `tpm baseline reseal confirm` | Re-seal the measured-boot baseline to this boot (deletes TPMBASE.DAT, advances the NV epoch counter). Admin session on the local console, then the admin password is typed again on the hardware keyboard; refused on COM1 / drsh, while a drsh desktop channel is open, and when any prompt key was remote-injected | |
@@ -410,9 +412,9 @@ All write-side FAT operations are admin-gated.
 | `hdajacks` | Intel HDA codec pin widgets and jack presence state |
 | `mei`, `heci`, `amt`, `vpro` | Intel MEI / HECI / AMT management engine controller status |
 | `mepsp` | Combined Intel CSME / AMD PSP platform security processor status |
-| `autonomic`, `auto` | Autonomic self-tuning controller status and mode control |
+| `autonomic`, `auto` | Autonomic self-tuning controller status and mode control (`mode <arg>`, `shields <arg>`, and `weights reset` are admin-gated; read-only queries stay unprivileged) |
 | `fstrim` | Issue TRIM / discard across mounted block volumes (admin) |
-| `fbdump [scaled]` | Dump framebuffer as base64 PPM over serial (^C aborts) |
+| `fbdump [scaled]` | Dump 32-bpp framebuffer as base64 PPM over serial in bounded 1020-px strips (admin; ^C aborts) |
 | `gfx` | Graphics-stack overview (ICD counters + display info + render stats) |
 | `gfx stats` | Read-only frame counters (`frames composed`, `frames presented`, clean/partial/full); ungated, so a COM1 line can read them. Used by `tools/test/gfx-frames-clean-smoke.sh` |
 | `gfx reset` | Reset render-stats counters (frames composed/presented, dirty pixels) |
@@ -463,7 +465,7 @@ All write-side FAT operations are admin-gated.
 | `logarea [args...]` | Per-area klog enable (admin) | |
 | `logclock [on\|off]` | Get / set klog wall-clock prefix | |
 | `kdbg [args...]` | KDBG channel toggles (admin) | |
-| `tracer [args...]` | Tracer ring controls | |
+| `tracer [args...]` | Tracer ring controls (`dump`, `kind <name>`, `reset`; admin; heap-backed snapshot) | |
 | `trace [on\|off]` | Toggle trace threshold + show in-flight scopes | |
 | `metrics` | Log resource snapshot | |
 | `health`, `checkup` | Runtime invariant scan (heap/frames/sched/CRX) | |
@@ -489,7 +491,7 @@ All write-side FAT operations are admin-gated.
 | `module dump <name>` | Emit a per-domain crash record on serial without halting (admin) | Also stored in the recent-dumps ring. |
 | `module dumps <name>` | Replay every retained dump record for the named module (admin) | Last 8 records per domain. Also visible via `cat /proc/dumps`. |
 | `flushtlb`, `flush-tlb` | Reload CR3 (admin) | |
-| `perf <args>` | Perf-counter shell front-end | |
+| `perf <args>` | Perf-counter shell front-end (`perf dump`; admin) | |
 | `loadtest`, `stress` | Stress CPU and/or kernel heap to test stability under load (admin) | Subcommands: `spin [SECS]`, `cpu [SECS] [N]`, `mem [MIB] [SECS]`, `mix [SECS] [N] [MIB]`, `status`. Defaults SECS=5, N=2, MIB=4; no caps (KMalloc / SchedCreate failure is the ceiling). ^C aborts. One cpu/mix run at a time (shared with the boot stress driver): a second is refused with `$?`=1. Each run's bookkeeping is reference-counted by its workers, so a worker still stopping after the cleanup wait frees it on exit. |
 | `bench` | Microbenchmark kernel hot paths — cycles/op, ns/op, ops/sec (admin) | Subcommands: `kmalloc [ITERS]` (KMalloc(64) round-trip), `mutex [ITERS]` (uncontended `sched::Mutex`), `syscall [ITERS]` (`SyscallDispatch(SYS_GETPID)` — measures dispatcher path minus trap entry/exit), `wakeup [ITERS]` (`KEvent` set/wait, worker pinned to peer CPU on SMP; same-CPU on UP). `bench all [ITERS]` runs every benchmark. ns/op reads 0 if TSC calibration didn't run at boot — header line warns. Complement to `loadtest`: stress vs measure. |
 
@@ -559,7 +561,7 @@ existing kernel API.
 | `du <path>` | File size in bytes | `shell_extra.cpp` |
 | `sha256sum <path>`, `shasum <path>` | Streamed SHA-256 digest of a file | `shell_wget.cpp` |
 | `crc32 <path>` | IEEE 802.3 CRC-32 checksum of a file | `shell_wget.cpp` |
-| `base64 [-d] <path>` | Base64 encode or decode a file | `shell_wget.cpp` |
+| `base64 [-d] <src> [<dst>]` | Base64 encode or decode a file (`kCapFsRead` for console read; admin + destination-path validation when `<dst>` writes to FAT32) | `shell_wget.cpp` |
 | `xxd <path>` | Hex + ASCII dump of a file | `shell_wget.cpp` |
 | `tr <set1> <set2> <path>` | Translate characters in a file | `shell_wget.cpp` |
 | `dd <src> <dst> [bs] [count]` | Bounded block copy between paths | `shell_wget.cpp` |

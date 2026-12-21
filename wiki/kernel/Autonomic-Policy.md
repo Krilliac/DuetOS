@@ -98,9 +98,11 @@ kselfthink tick → feedback::Tick() → classify outcome → NeuralPolicyReward
   merely *trending* toward suppression (one record per experiment). Flows
   ring → FAT32 `KERNEL.FIX` → offline patch generator → human/Claude review.
 - **Shell surface.** `autonomic mode <off|shadow|live>`, `autonomic shields
-  <on|off>`, `autonomic weights` (the learned output layer), `autonomic
-  proposals` (current learned-away gates). No-arg `autonomic` shows
-  `policy=` and `shields=` state.
+  <on|off>`, and `autonomic weights reset` require an admin line
+  (`RequireAdmin` inside `CmdAutonomic`); read-only `autonomic`, `autonomic
+  mode`, `autonomic shields`, `autonomic weights` (the learned output layer),
+  and `autonomic proposals` (current learned-away gates) stay accessible on any
+  line. No-arg `autonomic` shows `policy=` and `shields=` state.
 - **Boot self-tests** still green end-to-end under `autonomic=live`:
   `[sched-activebalance-selftest] PASS` + the env/policy quartet; host tests
   cover the learning dynamics (reward moves weights, clamp/decay hold,

@@ -25,6 +25,7 @@
 
 #include "shell/shell.h"
 #include "shell/shell_depth.h"
+#include "shell/shell_fs_gate.h"
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/rtc.h"
@@ -1946,6 +1947,11 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "dmesg"))
     {
+        if (argc >= 2 && argv[1] != nullptr && (argv[1][0] == 'f' || argv[1][0] == 'F'))
+        {
+            if (!ShellRequireFsRead("DMESG"))
+                return;
+        }
         CmdDmesg(argc, argv);
         return;
     }
@@ -1966,16 +1972,22 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "cp"))
     {
+        if (!ShellRequireFsRead("CP"))
+            return;
         CmdCp(argc, argv);
         return;
     }
     if (StrEq(cmd, "mv"))
     {
+        if (!ShellRequireFsRead("MV"))
+            return;
         CmdMv(argc, argv);
         return;
     }
     if (StrEq(cmd, "wc"))
     {
+        if (!ShellRequireFsReadForWc(argc, argv))
+            return;
         CmdWc(argc, argv);
         return;
     }
@@ -2011,6 +2023,8 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "source") || StrEq(cmd, "."))
     {
+        if (!ShellRequireFsRead("SOURCE"))
+            return;
         CmdSource(argc, argv);
         return;
     }
@@ -2480,6 +2494,9 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "autonomic") || StrEq(cmd, "auto"))
     {
+        // Read-only status/mode/shields/weights/proposals queries stay
+        // accessible; mutating verbs (mode <arg>, shields <arg>, weights reset)
+        // enforce RequireAdmin inside CmdAutonomic.
         CmdAutonomic(argc, argv);
         return;
     }
@@ -2652,11 +2669,19 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "tracer"))
     {
+        // Event trace records carry syscall args, CR2 fault addresses, and
+        // mutex pointers, and `tracer reset` wipes forensic evidence.
+        if (!RequireAdmin("TRACER"))
+            return;
         CmdTracer(argc, argv);
         return;
     }
     if (StrEq(cmd, "perf"))
     {
+        // Sample dumps disclose kernel RIPs, resolved symbols, caller stacks,
+        // CPU IDs, and PIDs (KASLR / memory-layout info leak).
+        if (!RequireAdmin("PERF"))
+            return;
         CmdPerf(argc, argv);
         return;
     }
@@ -3114,6 +3139,8 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "readelf"))
     {
+        if (!ShellRequireFsRead("READELF"))
+            return;
         CmdReadelf(argc, argv);
         return;
     }
@@ -3149,21 +3176,29 @@ void Dispatch(char* line)
         // multi-MiB files don't allocate; ramfs paths fall
         // back to the 512-byte scratch with a `(ramfs; cap=...)`
         // annotation so truncation is visible to the user.
+        if (!ShellRequireFsReadForSinglePath("SHA256SUM", argc, argv, 1u))
+            return;
         CmdSha256Sum(argc, argv);
         return;
     }
     if (StrEq(cmd, "base64"))
     {
+        if (!ShellBase64Authorize(argc, argv))
+            return;
         CmdBase64(argc, argv);
         return;
     }
     if (StrEq(cmd, "xxd"))
     {
+        if (!ShellRequireFsReadForSinglePath("XXD", argc, argv, 1u))
+            return;
         CmdXxd(argc, argv);
         return;
     }
     if (StrEq(cmd, "tr"))
     {
+        if (!ShellRequireFsReadForSinglePath("TR", argc, argv, 3u))
+            return;
         CmdTr(argc, argv);
         return;
     }
@@ -3174,11 +3209,15 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "crc32"))
     {
+        if (!ShellRequireFsReadForSinglePath("CRC32", argc, argv, 1u))
+            return;
         CmdCrc32(argc, argv);
         return;
     }
     if (StrEq(cmd, "cmp"))
     {
+        if (!ShellRequireFsRead("CMP"))
+            return;
         CmdCmp(argc, argv);
         return;
     }
@@ -3216,11 +3255,15 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "hexdump"))
     {
+        if (!ShellRequireFsReadForSinglePath("HEXDUMP", argc, argv, 1u))
+            return;
         CmdHexdump(argc, argv);
         return;
     }
     if (StrEq(cmd, "stat"))
     {
+        if (!ShellRequireFsRead("STAT"))
+            return;
         CmdStat(argc, argv);
         return;
     }
@@ -3251,16 +3294,22 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "tac"))
     {
+        if (!ShellRequireFsReadForSinglePath("TAC", argc, argv, 1u))
+            return;
         CmdTac(argc, argv);
         return;
     }
     if (StrEq(cmd, "nl"))
     {
+        if (!ShellRequireFsReadForSinglePath("NL", argc, argv, 1u))
+            return;
         CmdNl(argc, argv);
         return;
     }
     if (StrEq(cmd, "rev"))
     {
+        if (!ShellRequireFsReadForSinglePath("REV", argc, argv, 1u))
+            return;
         CmdRev(argc, argv);
         return;
     }
@@ -3291,6 +3340,8 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "checksum"))
     {
+        if (!ShellRequireFsReadForSinglePath("CHECKSUM", argc, argv, 1u))
+            return;
         CmdChecksum(argc, argv);
         return;
     }
@@ -3387,6 +3438,8 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "du"))
     {
+        if (!ShellRequireFsRead("DU"))
+            return;
         CmdDu(argc, argv);
         return;
     }

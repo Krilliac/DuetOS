@@ -10710,3 +10710,55 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/sco.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/btusb.cpp"
 )
+
+# FIX-dp-kshell: Deep Pass kernel shell security & memory-safety regressions
+# (db:s37:00..02, gm:s37:00..06, gm:s38:01). Production handlers compiled
+# verbatim against fakes under ASan+UBSan, plus structural wiring contract.
+add_host_test(shell_dp_kshell)
+target_compile_definitions(test_shell_dp_kshell PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_shell_dp_kshell PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-function)
+endif()
+host_kernel_function(shell_dp_kshell shell/shell_pathutil.cpp "const char* TmpLeaf" dp_ks_tmp_leaf)
+host_kernel_function(shell_dp_kshell shell/shell_pathutil.cpp "const char* FatLeaf" dp_ks_fat_leaf)
+host_kernel_function(shell_dp_kshell shell/shell_pathutil.cpp "const char* DiskAliasPath" dp_ks_disk_alias)
+host_kernel_function(shell_dp_kshell shell/shell_pathutil.cpp "bool ParseU64Str" dp_ks_parse_u64)
+host_kernel_function(shell_dp_kshell shell/shell_display.cpp "void CmdAutonomic" dp_ks_cmd_autonomic)
+host_kernel_function(shell_dp_kshell shell/shell_display.cpp "void B64EncodeTriple" dp_ks_b64_triple)
+host_kernel_function(shell_dp_kshell shell/shell_display.cpp "bool EmitBase64Serial" dp_ks_emit_b64)
+host_kernel_function(shell_dp_kshell shell/shell_display.cpp "u32 BuildPpmHeader" dp_ks_build_ppm)
+host_kernel_function(shell_dp_kshell shell/shell_display.cpp "void CmdFbdump" dp_ks_cmd_fbdump)
+host_kernel_function(shell_dp_kshell shell/shell_exec.cpp "u16 LeU16" dp_ks_le_u16)
+host_kernel_function(shell_dp_kshell shell/shell_exec.cpp "u32 LeU32" dp_ks_le_u32)
+host_kernel_function(shell_dp_kshell shell/shell_exec.cpp "u64 LeU64" dp_ks_le_u64)
+host_kernel_function(shell_dp_kshell shell/shell_exec.cpp "const char* ElfTypeName" dp_ks_elf_type_name)
+host_kernel_function(shell_dp_kshell shell/shell_exec.cpp "const char* ElfMachineName" dp_ks_elf_machine_name)
+host_kernel_function(shell_dp_kshell shell/shell_exec.cpp "const char* ElfPtypeName" dp_ks_elf_ptype_name)
+host_kernel_function(shell_dp_kshell shell/shell_exec.cpp "void CmdReadelf" dp_ks_cmd_readelf)
+host_kernel_function(shell_dp_kshell shell/shell_exec.cpp "duetos::core::CapSet ShellPeerLaunchCaps" dp_ks_peer_launch_caps)
+host_kernel_function(shell_dp_kshell shell/shell_exec.cpp "const char* StripFatVolumePrefix" dp_ks_strip_fat_prefix)
+host_kernel_function(shell_dp_kshell shell/shell_exec.cpp "void FormatShellPeCmdline" dp_ks_format_pe_cmdline)
+host_kernel_function(shell_dp_kshell shell/shell_exec.cpp "bool ShellSpawnExternalStage" dp_ks_spawn_external_stage)
+host_kernel_function(shell_dp_kshell shell/shell_filesystem.cpp "void CmdCat" dp_ks_cmd_cat)
+host_kernel_function(shell_dp_kshell shell/shell_filesystem.cpp "void CmdFatcat" dp_ks_cmd_fatcat)
+host_kernel_function(shell_dp_kshell shell/shell_debug.cpp "void CmdTracerDump" dp_ks_cmd_tracer_dump)
+host_kernel_function(shell_dp_kshell shell/shell_debug.cpp "u32 ParseTracerKind" dp_ks_parse_tracer_kind)
+host_kernel_function(shell_dp_kshell shell/shell_debug.cpp "void CmdTracerKind" dp_ks_cmd_tracer_kind)
+host_kernel_function(shell_dp_kshell shell/shell_debug.cpp "void CmdTracer" dp_ks_cmd_tracer)
+host_kernel_function(shell_dp_kshell shell/shell_debug.cpp "void CmdPerfDump" dp_ks_cmd_perf_dump)
+host_kernel_function(shell_dp_kshell shell/shell_debug.cpp "void CmdPerf" dp_ks_cmd_perf)
+host_kernel_function(shell_dp_kshell shell/shell_complete.cpp "void ExtendLine" dp_ks_extend_line)
+host_kernel_function(shell_dp_kshell shell/shell_complete.cpp "bool NamePrefixMatch" dp_ks_name_prefix_match)
+fuvm_extract_span(
+    shell_dp_kshell
+    shell/shell_complete.cpp
+    "struct CompleteCandidate\n{"
+    "    Prompt();\n    ShellEchoInputMasked();\n}"
+    dp_ks_complete_path
+)
+
+add_test(
+    NAME shell_dp_kshell_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-shell-dp-kshell-contract.py"
+)

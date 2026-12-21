@@ -165,6 +165,7 @@ constexpr u32 kCompleteMax = 24;
 struct CompleteCollector
 {
     CompleteCandidate items[kCompleteMax];
+    char owned_names[kCompleteMax][duetos::fs::kTmpFsNameMax];
     u32 count;
     const char* leaf;
     u32 leaf_len;
@@ -236,7 +237,16 @@ void CompletePath(const char* line, u32 len, u32 partial_start)
                 return;
             if (!NamePrefixMatch(name, c->leaf, c->leaf_len))
                 return;
-            c->items[c->count].name = name;
+            // TmpFsEnumerate passes pointers into its local stack snapshot:
+            // copy each candidate into owned storage before it returns.
+            char* dst = c->owned_names[c->count];
+            u32 n = 0;
+            for (; n + 1u < duetos::fs::kTmpFsNameMax && name[n] != '\0'; ++n)
+            {
+                dst[n] = name[n];
+            }
+            dst[n] = '\0';
+            c->items[c->count].name = dst;
             c->items[c->count].is_dir = false;
             ++c->count;
         };

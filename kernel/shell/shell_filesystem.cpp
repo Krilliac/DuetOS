@@ -23,6 +23,7 @@
  */
 
 #include "shell/shell_internal.h"
+#include "shell/shell_fs_gate.h"
 
 #include "drivers/video/console.h"
 #include "fs/duetfs.h"
@@ -691,6 +692,8 @@ void CmdMv(u32 argc, char** argv)
 
 void CmdHead(u32 argc, char** argv)
 {
+    if (!ShellRequireFsReadForHeadTail("HEAD", argc, argv))
+        return;
     u32 path_idx = 1;
     const u32 want = ParseLineCount(argc, argv, 5, &path_idx);
     if (path_idx >= argc)
@@ -725,6 +728,8 @@ void CmdHead(u32 argc, char** argv)
 
 void CmdTail(u32 argc, char** argv)
 {
+    if (!ShellRequireFsReadForHeadTail("TAIL", argc, argv))
+        return;
     u32 path_idx = 1;
     const u32 want = ParseLineCount(argc, argv, 5, &path_idx);
     if (path_idx >= argc)
@@ -779,6 +784,8 @@ void CmdTail(u32 argc, char** argv)
 
 void CmdSort(u32 argc, char** argv)
 {
+    if (!ShellRequireFsReadForSinglePath("SORT", argc, argv, 1u))
+        return;
     if (argc < 2)
     {
         ShellSetExit(2);
@@ -829,6 +836,8 @@ void CmdSort(u32 argc, char** argv)
 
 void CmdUniq(u32 argc, char** argv)
 {
+    if (!ShellRequireFsReadForSinglePath("UNIQ", argc, argv, 1u))
+        return;
     if (argc < 2)
     {
         ShellSetExit(2);
@@ -876,6 +885,8 @@ void CmdUniq(u32 argc, char** argv)
 
 void CmdGrep(u32 argc, char** argv)
 {
+    if (!ShellRequireFsReadForSinglePath("GREP", argc, argv, 2u))
+        return;
     if (argc < 3)
     {
         ShellSetExit(2);
@@ -923,6 +934,8 @@ void CmdGrep(u32 argc, char** argv)
 
 void CmdFind(u32 argc, char** argv)
 {
+    if (!ShellRequireFsRead("FIND"))
+        return;
     if (argc < 2)
     {
         ShellSetExit(2);
@@ -986,6 +999,8 @@ void CmdFind(u32 argc, char** argv)
 
 void CmdLs(u32 argc, char** argv)
 {
+    if (!ShellRequireFsRead("LS"))
+        return;
     const char* path = (argc >= 2) ? argv[1] : "/";
 
     // Writable /tmp takes priority. "ls /tmp" lists the flat
@@ -1067,6 +1082,8 @@ void CmdLs(u32 argc, char** argv)
 
 void CmdCat(u32 argc, char** argv)
 {
+    if (!ShellRequireFsReadForSinglePath("CAT", argc, argv, 1u))
+        return;
     if (argc < 2)
     {
         ShellSetExit(2);
@@ -1184,6 +1201,8 @@ void CmdRm(u32 argc, char** argv)
 
 void CmdFatls(u32 argc, char** argv)
 {
+    if (!ShellRequireFsRead("FATLS"))
+        return;
     namespace fat = duetos::fs::fat32;
     u32 vol_idx = 0;
     if (argc >= 2)
@@ -1224,6 +1243,8 @@ void CmdFatls(u32 argc, char** argv)
 
 void CmdFatcat(u32 argc, char** argv)
 {
+    if (!ShellRequireFsRead("FATCAT"))
+        return;
     namespace fat = duetos::fs::fat32;
     if (argc < 2)
     {
