@@ -16,6 +16,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smp.h"
 #include "cpu/percpu.h"
+#include "diag/soft_lockup.h"
 #include "sched/sched.h"
 
 namespace duetos::sched
@@ -341,6 +342,20 @@ void SchedWakeIdleSelfTest()
     arch::SerialWrite("\n");
 }
 
+// True if `cpu_id` spent nearly all of the next ten ticks idle, so a task pinned
+// there will have the CPU to itself.
+static bool CpuIsFree(u32 cpu_id)
+{
+    u64 total0 = 0;
+    u64 idle0 = 0;
+    u64 total1 = 0;
+    u64 idle1 = 0;
+    const bool before = SchedStatsReadCpu(cpu_id, &total0, &idle0);
+    SchedSleepTicks(10);
+    const bool after = SchedStatsReadCpu(cpu_id, &total1, &idle1);
+    return before && after && (idle1 - idle0) * 10 >= (total1 - total0) * 7;
+}
+
 void SchedTickPassSelfTest()
 {
     const u32 cpu_id = OnlineCpuBelow(arch::SmpCpuIdLimit());
@@ -350,6 +365,13 @@ void SchedTickPassSelfTest()
         return;
     }
     constexpr u32 kWindow = 50;
+    if (!CpuIsFree(cpu_id))
+    {
+        // Under `stress=` every CPU has queued work and a pass on every tick is
+        // right, so "alone on a CPU" cannot be arranged.
+        arch::SerialWrite("[sched-tickpass-selftest] SKIP (the CPU has other work)\n");
+        return;
+    }
 
     // 1. One hog alone on a CPU: there is nothing to switch to, so the tick
     // must leave the scheduler alone apart from its safety pass.
@@ -374,13 +396,22 @@ void SchedTickPassSelfTest()
         return;
     }
 
+    // 3. A hog alone on the boot CPU, the one the soft-lockup detector watches,
+    // is not stuck: the scheduler gets in and finds nothing else to run. Its
+    // streak must not grow with the time it runs.
+    started = StartPinned(&SpinUntilStopped, "ticktest-c", 0) != 0;
+    SchedSleepTicks(kWindow);
+    const u64 streak = ::duetos::diag::SoftLockupCpuStreak(0);
+    StopWorkers();
+
     const u64 share_a = (a + b == 0) ? 0 : (a * 100) / (a + b);
-    const bool ok = alone <= kWindow / 4 && share_a >= 35 && share_a <= 65;
+    const bool ok = alone <= kWindow / 4 && share_a >= 35 && share_a <= 65 && started && streak <= kWindow / 2;
     arch::SerialLineGuard line;
     arch::SerialWrite(ok ? "[sched-tickpass-selftest] PASS" : "[sched-tickpass-selftest] FAIL");
     WriteField(" ticks=", kWindow);
     WriteField(" passes_alone=", alone);
     WriteField(" share_of_two_pct=", share_a);
+    WriteField(" lockup_streak=", streak);
     arch::SerialWrite("\n");
 }
 
