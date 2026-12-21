@@ -72,7 +72,9 @@ if(MSVC AND DUETOS_HOST_TESTS_TSAN)
 endif()
 if(NOT MSVC)
     if(DUETOS_HOST_TESTS_SANITIZERS)
-        add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+        # UBSan recovers by default: it prints the report and the test still
+        # exits 0. Make every report fatal (test_ubsan_reports_are_fatal).
+        add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
         add_link_options(-fsanitize=address,undefined)
     elseif(DUETOS_HOST_TESTS_TSAN)
         add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
@@ -422,6 +424,14 @@ set_tests_properties(host_test_helper_selftest PROPERTIES WILL_FAIL TRUE)
 # the define. D9025 is a command-line warning that /WX does not promote: cl
 # 19.44 and clang-cl 22 both compile `/W4 /WX /DNDEBUG /UNDEBUG` with NDEBUG
 # undefined.
+# Guard for -fno-sanitize-recover=undefined above: the program commits signed
+# overflow and returns 0, so it "passes" WILL_FAIL only if UBSan stopped it.
+if(NOT MSVC AND DUETOS_HOST_TESTS_SANITIZERS)
+    add_executable(test_ubsan_reports_are_fatal test_ubsan_reports_are_fatal.cpp)
+    add_test(NAME ubsan_reports_are_fatal COMMAND test_ubsan_reports_are_fatal)
+    set_tests_properties(ubsan_reports_are_fatal PROPERTIES WILL_FAIL TRUE)
+endif()
+
 add_host_test(host_asserts_live)
 target_compile_definitions(test_host_asserts_live PRIVATE NDEBUG)
 add_host_test(drsh_desktop_wire)
@@ -10343,6 +10353,89 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/assistant_remote.cpp"
 )
 target_link_libraries(test_dp_browser_logout_tsan PRIVATE Threads::Threads)
+
+# The navigation worker renders only a buffer it owns, with the fetch token and
+# CompositorLock held after the logout-epoch check (DoFetch's publish block and
+# FetchWorker, lifted), and the real parser keeps no pointer into that buffer.
+add_host_test(browser_fetch_publish)
+target_sources(
+    test_browser_fetch_publish
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/dom.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/entities.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/html.cpp"
+)
+fuvm_extract_span(
+    browser_fetch_publish
+    apps/browser.cpp
+    "    // Everything the worker writes from here to the end of the navigation is"
+    "FetchAndStoreActiveTabFavicon(epoch, effective_url);"
+    browser_fetch_publish_span
+)
+host_kernel_function(browser_fetch_publish apps/browser.cpp "void FetchWorker" browser_fetch_worker)
+
+# AssistantWorker commits its reply only under CompositorLock after the logout
+# epoch check of that same hold.
+add_host_test(browser_assistant_commit)
+fuvm_extract_span(
+    browser_assistant_commit
+    apps/browser.cpp
+    "constexpr u32 kAssistRemotePromptCap"
+    "    sched::SchedExit();\n}"
+    browser_assistant_worker
+)
+
+# Shell submit from the palette, the quake dropdown and the Terminal app never
+# runs with CompositorLock held (commands take it themselves).
+add_host_test(compositor_submit_unlocked)
+fuvm_extract_span(
+    compositor_submit_unlocked
+    core/boot_tasks.cpp
+    "    case QuickLaunchCommand::RunShellCommand:\n    {"
+    "SerialWrite(\"[ui] palette run-shell\\n\");\n        break;\n    }"
+    submit_palette_case
+)
+fuvm_extract_span(
+    compositor_submit_unlocked
+    core/boot_tasks.cpp
+    "        if (duetos::drivers::video::QuakeShellIsTargetOpen())\n        {"
+    "                if (consumed)\n                {\n                    continue;\n                }\n            }\n        }"
+    submit_quake_block
+)
+fuvm_extract_span(
+    compositor_submit_unlocked
+    core/boot_tasks.cpp
+    "                if (active == duetos::apps::terminal::TerminalWindow())\n                {"
+    "return duetos::apps::terminal::TerminalFeedChar(ch);\n                }"
+    submit_terminal_route
+)
+fuvm_extract_span(
+    compositor_submit_unlocked
+    core/boot_tasks.cpp
+    "            duetos::drivers::video::CompositorUnlock();\n            if (defer_terminal_submit)"
+    "(void)duetos::apps::terminal::TerminalFeedChar('\\n');\n            }"
+    submit_terminal_after_unlock
+)
+
+# A task waiting on its own console-stdin queue is not reported as hung; every
+# other wait still is.
+add_host_test(sched_hung_task_stdin_exempt)
+target_compile_definitions(test_sched_hung_task_stdin_exempt PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(sched_hung_task_stdin_exempt sched/sched.cpp "u64 SchedSnapshotBlockedTasks" sched_snapshot_blocked)
+
+# KERNEL.FIX is rewritten by the 1 Hz tick only when the journal changed,
+# including the audited bit (real journal + sink over an in-memory FAT32).
+if(NOT MSVC)
+add_host_test(fix_journal_dirty_skip)
+target_compile_definitions(test_fix_journal_dirty_skip PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_fix_journal_dirty_skip
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/diag/fix_journal.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/diag/fix_journal_persist.cpp"
+)
+target_compile_options(test_fix_journal_dirty_skip PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
 
 # L10b (flock-noop): pure fs/locks rules + OFD final-release hook + TSan, plus
 # handler-level DoFlock / DoFcntl / linux_file_locks.cpp compiled verbatim.

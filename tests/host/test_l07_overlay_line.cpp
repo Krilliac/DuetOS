@@ -36,6 +36,8 @@
 #include "drivers/video/menu.h"
 #include "drivers/video/quick_launcher.h"
 #include "drivers/video/start_menu_apps.h"
+#include "drivers/video/taskbar.h"
+#include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
 #include "security/login.h"
 #include "subsystems/win32/window_syscall.h"
@@ -51,6 +53,10 @@ bool g_bind_fails = false;
 // TrackPopupMenu completions the menu dispatch delivered to ring 3.
 duetos::u32 g_track_popup_completes = 0;
 duetos::u32 g_track_popup_result = 0;
+// Shell chrome reserves MenuOpen / MenuOpenSubmenu clamp against. Zero unless
+// a clamp case sets them, so the line-taint cases keep the raw anchors.
+duetos::u32 g_taskbar_height = 0;
+duetos::u32 g_top_strip_height = 0;
 } // namespace
 
 namespace duetos::subsystems::win32
@@ -135,6 +141,14 @@ bool WindowIsVisible(WindowHandle)
 }
 void StartMenuAppsAppendTo(MenuItem*, u32*, u32) {}
 void FramebufferDropSnapshot() {}
+u32 TaskbarHeight()
+{
+    return g_taskbar_height;
+}
+u32 ShellTopStripHeight() noexcept
+{
+    return g_top_strip_height;
+}
 FramebufferInfo FramebufferGet()
 {
     FramebufferInfo fb{};
@@ -344,6 +358,8 @@ void ResetAll()
     core::g_menu_exec_line = AuthChannel::Local;
     g_track_popup_completes = 0;
     g_track_popup_result = 0;
+    g_taskbar_height = 0;
+    g_top_strip_height = 0;
     video::MenuClose();
 }
 
@@ -891,10 +907,73 @@ void TestTrackPopupAlwaysCompletes()
     EXPECT_EQ(core::g_menu_execs, 0u);
 }
 
+// Popup menus stay inside the work area: below the top strip and above the
+// taskbar (plus its 4-px gap), not merely inside the framebuffer. 1024x768,
+// 36-px taskbar, 28-px strip: the work area is y 28..728.
+const video::MenuItem kEightItems[] = {
+    {"A", 1u, 0u, nullptr, 0u}, {"B", 2u, 0u, nullptr, 0u}, {"C", 3u, 0u, nullptr, 0u}, {"D", 4u, 0u, nullptr, 0u},
+    {"E", 5u, 0u, nullptr, 0u}, {"F", 6u, 0u, nullptr, 0u}, {"G", 7u, 0u, nullptr, 0u}, {"H", 8u, 0u, nullptr, 0u},
+};
+const video::MenuItem kTallSubRoot[] = {
+    {"X", 9u, 0u, nullptr, 0u},
+    {"MORE", 0u, video::kMenuItemFlagSubmenu, kEightItems, 8u},
+};
+const video::MenuItem kTopSubRoot[] = {
+    {"MORE", 0u, video::kMenuItemFlagSubmenu, kEightItems, 8u},
+};
+constexpr u32 kEightH = 8u * 22u + 4u; // 180
+constexpr u32 kBottomLimit = 768u - 36u - 4u;
+
+u32 OpenedRootY(u32 ay)
+{
+    video::MenuClose();
+    video::MenuOpen(kEightItems, 8u, 100u, ay, 0u);
+    return video::g_panels[0].anchor_y;
+}
+
+void TestMenuClampsToWorkArea()
+{
+    ResetAll();
+    g_taskbar_height = 36u;
+    g_top_strip_height = 28u;
+
+    // Exactly fits above the taskbar: not moved.
+    EXPECT_EQ(OpenedRootY(kBottomLimit - kEightH), kBottomLimit - kEightH);
+    // Would cover the taskbar: flips to open upwards from the anchor.
+    EXPECT_EQ(OpenedRootY(560u), 560u - kEightH);
+    // Anchor inside the taskbar itself: pinned to the work-area bottom.
+    EXPECT_EQ(OpenedRootY(750u), kBottomLimit - kEightH);
+    // Anchor under the top strip: pushed below it; on the edge: not moved.
+    EXPECT_EQ(OpenedRootY(10u), 28u);
+    EXPECT_EQ(OpenedRootY(28u), 28u);
+    // The right edge is still the framebuffer edge.
+    video::MenuClose();
+    video::MenuOpen(kEightItems, 8u, 1000u, 100u, 0u);
+    EXPECT_EQ(video::g_panels[0].anchor_x, 1024u - 240u);
+
+    // A submenu near the bottom is lifted to end at the work-area bottom.
+    video::MenuClose();
+    video::MenuOpen(kTallSubRoot, 2u, 100u, 700u, 0u);
+    video::MenuOpenSubmenu(1u);
+    EXPECT_EQ(video::MenuStackDepth(), 2u);
+    EXPECT_EQ(video::g_panels[1].anchor_y, kBottomLimit - kEightH);
+
+    // A submenu whose parent sits above the strip is pushed below it.
+    g_top_strip_height = 0u;
+    video::MenuClose();
+    video::MenuOpen(kTopSubRoot, 1u, 100u, 5u, 0u);
+    g_top_strip_height = 28u;
+    video::MenuOpenSubmenu(0u);
+    EXPECT_EQ(video::MenuStackDepth(), 2u);
+    EXPECT_EQ(video::g_panels[1].anchor_y, 28u);
+    ResetAll();
+}
+
 } // namespace
 
 int main()
 {
+    TestMenuClampsToWorkArea();
     TestTaintRule();
     TestLocalQueryRunsLocal();
     TestRemoteQueryLocalEnterRunsRemote();

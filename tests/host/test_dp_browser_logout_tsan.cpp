@@ -89,13 +89,6 @@ bool Has(const std::string& s, const char* needle)
     return s.find(needle) != std::string::npos;
 }
 
-bool Before(const std::string& s, const char* a, const char* b)
-{
-    const std::size_t pa = s.find(a);
-    const std::size_t pb = s.find(b);
-    return pa != std::string::npos && pb != std::string::npos && pa < pb;
-}
-
 bool FakeTransport(const duetos::apps::browser::RemoteLlmRequest& req, char* respBuf, duetos::u32 respCap,
                    duetos::u32* respLen, duetos::u32* httpStatus, void*)
 {
@@ -184,11 +177,8 @@ void TestBrowserLogoutAndDownloadContracts()
     const std::string do_fetch = FuncBody(b, "void DoFetch(const char* url_arg)");
     EXPECT_TRUE(Has(do_fetch, "code >= 200u && code < 300u"));
     EXPECT_TRUE(Has(do_fetch, "QueueDownloadConfirm("));
-
-    const std::string assist = FuncBody(b, "void AssistantWorker(void* arg_v)");
-    EXPECT_TRUE(!assist.empty());
-    EXPECT_TRUE(Has(assist, "FetchEpochCurrentLocked("));
-    EXPECT_TRUE(Before(assist, "CompositorLock()", "StrCopyCap(g_state.assistant_reply"));
+    // gm:s02:03 AssistantWorker's lock + epoch fence on the reply is checked by
+    // behaviour in test_browser_assistant_commit.
 }
 
 } // namespace

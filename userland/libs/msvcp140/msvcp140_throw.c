@@ -851,10 +851,10 @@ static void exc_destroy_members(ExcObj* o)
     o->do_free = 0;
 }
 
-/* ThrowInfo.pmfnUnwind: ~T(). */
-static void exc_dtor(ExcObj* o)
+/* ThrowInfo.pmfnUnwind: ~T(), called through a `void (*)(void*)`. */
+static void exc_dtor(void* self)
 {
-    exc_destroy_members(o);
+    exc_destroy_members((ExcObj*)self);
 }
 
 /* Slot 0: the scalar deleting destructor (flags & 1 = also free). */
@@ -905,21 +905,27 @@ static void exc_copy_common(ExcObj* dst, const ExcObj* src)
     }
 }
 
-static ExcObj* exc_copy24(ExcObj* dst, const ExcObj* src)
+/* CatchableType.copy_function targets: the ABI copy constructor, which returns
+ * `this`. The signature must be exactly the one clone_thrown calls through. */
+static void* exc_copy24(void* self, const void* other)
 {
-    exc_copy_common(dst, src);
-    return dst;
+    exc_copy_common((ExcObj*)self, (const ExcObj*)other);
+    return self;
 }
 
-static ExcObj* exc_copy32(ExcObj* dst, const ExcObj* src)
+static void* exc_copy32(void* self, const void* other)
 {
+    ExcObj* dst = (ExcObj*)self;
+    const ExcObj* src = (const ExcObj*)other;
     exc_copy_common(dst, src);
     dst->err = src->err;
     return dst;
 }
 
-static ExcObj* exc_copy40(ExcObj* dst, const ExcObj* src)
+static void* exc_copy40(void* self, const void* other)
 {
+    ExcObj* dst = (ExcObj*)self;
+    const ExcObj* src = (const ExcObj*)other;
     exc_copy_common(dst, src);
     dst->err = src->err;
     dst->pad2 = 0;
@@ -1283,6 +1289,8 @@ static int rec_is_cxx(const ExRecord* r)
  * catch-by-value would: the first CatchableType is the thrown type
  * itself, and its copy function (or a plain byte copy for simple
  * types) is authoritative. Returns the object size. */
+#define CT_HAS_VIRTUAL_BASE 0x4u /* ehdata_values.h CT_HasVirtualBase */
+
 static u32 clone_thrown(void* dst, const void* src, const ThrowInfo* ti, u64 base)
 {
     const i32* arr = (const i32*)rva_resolve(base, ti->catchable_array);
@@ -1292,10 +1300,16 @@ static u32 clone_thrown(void* dst, const void* src, const ThrowInfo* ti, u64 bas
     }
     const CatchableType* ct = (const CatchableType*)rva_resolve(base, arr[1]);
     const u32 size = (u32)ct->size_or_offset;
-    if (ct->copy_function)
+    if (ct->copy_function && (ct->properties & CT_HAS_VIRTUAL_BASE))
     {
-        typedef void (*CopyFn)(void*, const void*, int);
-        ((CopyFn)rva_resolve(base, ct->copy_function))(dst, src, 1);
+        /* The extra argument says "construct the virtual bases too". */
+        typedef void* (*CopyVbFn)(void*, const void*, int);
+        ((CopyVbFn)rva_resolve(base, ct->copy_function))(dst, src, 1);
+    }
+    else if (ct->copy_function)
+    {
+        typedef void* (*CopyFn)(void*, const void*);
+        ((CopyFn)rva_resolve(base, ct->copy_function))(dst, src);
     }
     else
     {

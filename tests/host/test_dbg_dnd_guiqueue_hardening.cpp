@@ -451,6 +451,8 @@ void FramebufferBlendFill(u32, u32, u32, u32, u32)
 {
     ++g_blend_fill_calls;
 }
+// Anti-aliased corner pixels of the icon hover / selection plate.
+void FramebufferBlendPixel(u32, u32, u32) {}
 bool FramebufferApplyBackdropBlur(u32, u32, u32, u32, u32, u32, u32, u32)
 {
     ++g_backdrop_blur_calls;
