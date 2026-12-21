@@ -641,10 +641,8 @@ void CyclicSelfTestStart()
     constexpr u64 kLockInterval = 3;
     constexpr u64 kLowInterval = 5;
 
-    g_selftest_high_id =
-        CyclicRegister(CyclicLevel::High, kHighInterval, &SelftestHighFn, nullptr, "selftest-high");
-    g_selftest_lock_id =
-        CyclicRegister(CyclicLevel::Lock, kLockInterval, &SelftestLockFn, nullptr, "selftest-lock");
+    g_selftest_high_id = CyclicRegister(CyclicLevel::High, kHighInterval, &SelftestHighFn, nullptr, "selftest-high");
+    g_selftest_lock_id = CyclicRegister(CyclicLevel::Lock, kLockInterval, &SelftestLockFn, nullptr, "selftest-lock");
     g_selftest_low_id = CyclicRegister(CyclicLevel::Low, kLowInterval, &SelftestLowFn, nullptr, "selftest-low");
 
     if (g_selftest_high_id == kInvalidCyclicId || g_selftest_lock_id == kInvalidCyclicId ||

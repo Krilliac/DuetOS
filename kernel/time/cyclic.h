@@ -177,8 +177,8 @@ inline constexpr u32 kCyclicSelfTestFires = 3;
 /// cyclics. `now` and `deadline` are scheduler ticks.
 constexpr bool CyclicSelfTestKeepWaiting(u32 high_fires, u32 lock_fires, u32 low_fires, u64 now, u64 deadline)
 {
-    const bool all_fired = high_fires >= kCyclicSelfTestFires && lock_fires >= kCyclicSelfTestFires &&
-                           low_fires >= kCyclicSelfTestFires;
+    const bool all_fired =
+        high_fires >= kCyclicSelfTestFires && lock_fires >= kCyclicSelfTestFires && low_fires >= kCyclicSelfTestFires;
     return !all_fired && now < deadline;
 }
 

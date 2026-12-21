@@ -930,8 +930,8 @@ bool ArpCacheSelfTest()
     const Ipv4Address gateway_ip{{10, 0, 2, 2}};  // QEMU default gateway
     const Ipv4Address stranger_ip{{10, 0, 2, 3}}; // sender of the rejected reply
     NetInterfaceBinding cache_test_binding = kInvalidNetInterfaceBinding;
-    KASSERT(NetStackBindInterfaceOwned(/*iface_index=*/2, cache_test_mac, cache_test_ip, &CacheSelfTestTx::Fn,
-                                       nullptr, &cache_test_binding),
+    KASSERT(NetStackBindInterfaceOwned(/*iface_index=*/2, cache_test_mac, cache_test_ip, &CacheSelfTestTx::Fn, nullptr,
+                                       &cache_test_binding),
             "net/arp", "cache self-test interface bind failed");
     const u32 iface = cache_test_binding.iface_index;
 
@@ -964,16 +964,14 @@ bool ArpCacheSelfTest()
 
     ArpEntry entry{};
     build_reply(stranger_ip, Ipv4Address{{10, 0, 2, 99}});
-    const bool rejected =
-        !ArpHandleIncoming(iface, frame, sizeof(frame)) && !ArpLookup(iface, stranger_ip, &entry);
+    const bool rejected = !ArpHandleIncoming(iface, frame, sizeof(frame)) && !ArpLookup(iface, stranger_ip, &entry);
 
     build_reply(gateway_ip, cache_test_ip);
     bool cached = ArpHandleIncoming(iface, frame, sizeof(frame)) && ArpLookup(iface, gateway_ip, &entry);
     for (u32 i = 0; cached && i < 6; ++i)
         cached = entry.mac.octets[i] == peer_mac.octets[i];
 
-    KASSERT(NetStackUnbindInterface(cache_test_binding, /*drain_timeout_ticks=*/0) ==
-                NetInterfaceUnbindResult::Unbound,
+    KASSERT(NetStackUnbindInterface(cache_test_binding, /*drain_timeout_ticks=*/0) == NetInterfaceUnbindResult::Unbound,
             "net/arp", "cache self-test interface unbind failed");
 
     const bool passed = rejected && cached;
