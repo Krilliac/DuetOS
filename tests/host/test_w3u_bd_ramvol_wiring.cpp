@@ -423,7 +423,7 @@ namespace duetfs
 Device DeviceForMountHandle(u32 handle)
 {
     if (handle == 1)
-        return Device{nullptr, 64, g_duet_dev_ro ? 1u : 0u, &FakeDuetBlockRead, nullptr};
+        return Device{nullptr, 64, g_duet_dev_ro ? 1u : 0u, &FakeDuetBlockRead, nullptr, nullptr};
     return Device{};
 }
 Device DeviceForMountHandleForGeneration(u32 handle, u32 expected_generation)

@@ -297,12 +297,12 @@ i32 FakeDuetRead(void*, u32, u8*)
 } // namespace
 Device DeviceForMountHandle(u32)
 {
-    return Device{nullptr, 0, 1, &FakeDuetRead, nullptr};
+    return Device{nullptr, 0, 1, &FakeDuetRead, nullptr, nullptr};
 }
 Device DeviceForMountHandleForGeneration(u32 block_handle, u32 expected_generation)
 {
     if (block_handle != kBootHandleSentinel && expected_generation == 0u)
-        return Device{nullptr, 0, 1, nullptr, nullptr};
+        return Device{nullptr, 0, 1, nullptr, nullptr, nullptr};
     return DeviceForMountHandle(block_handle);
 }
 // Reads the one DuetFS symlink; the file and the directory are not links.
