@@ -18429,7 +18429,7 @@ Rejected:
 
 ### Multi-head v0 is mirror-only, hot-plug is polled on the ui-ticker (2026-12-20, L17-gpu-display)
 
-Secondary virtio-gpu scanouts are bound to the primary's resource, so one flush presents to every head and the compositor is unchanged. The existing display-connector topology is the only head table. Topology changes run on the ui-ticker under `CompositorLock` (the topology has no lock of its own); a driver restart only raises a resync request. The host's display event is polled every 50 ms slice (one MMIO read).
+Secondary virtio-gpu scanouts are bound to the primary's resource, so one flush presents to every head and the compositor is unchanged. The existing display-connector topology is the only head table. Topology changes run on the ui-ticker under `CompositorLock` (the topology has no lock of its own); a driver restart only raises a resync request. The host's display event is polled in the 1 Hz ui-ticker pass (one MMIO read).
 
 Rejected:
 - Extended / span desktop now: it needs a per-head framebuffer or one wide resource with per-head rects, plus window-to-head placement in the compositor. Kept as a Roadmap residual and a GAP marker at the mirror bind.

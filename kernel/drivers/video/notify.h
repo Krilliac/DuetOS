@@ -29,7 +29,7 @@ namespace duetos::drivers::video
 {
 
 inline constexpr u32 kNotifyMaxText = 80;
-inline constexpr u32 kNotifyDefaultTtlTicks = 3; // seconds at 1 Hz compose
+inline constexpr u32 kNotifyDefaultTtlTicks = 3; // seconds
 
 /// Severity classification for a toast. Drives the panel
 /// background colour so an operator can distinguish a passive

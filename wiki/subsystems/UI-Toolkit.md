@@ -66,7 +66,7 @@ and the compositor flushes through damage rects.
 | [`menu.h`](../../kernel/drivers/video/menu.h) / `.cpp` | Context / start menu. |
 | [`dialog.h`](../../kernel/drivers/video/dialog.h) / `.cpp` | Modal dialogs — OK/Cancel, text input. |
 | [`modal_input.h`](../../kernel/drivers/video/modal_input.h) / `.cpp` | Focus + input routing for modal panes. |
-| [`notify.h`](../../kernel/drivers/video/notify.h) / `.cpp` | Toast notifications with TTL (default 3 sec at 1 Hz compose). |
+| [`notify.h`](../../kernel/drivers/video/notify.h) / `.cpp` | Toast notifications with TTL (default 3 seconds). |
 | [`scrollbar.h`](../../kernel/drivers/video/scrollbar.h) / `.cpp` | Generic scroll bar widget. |
 | [`dnd.h`](../../kernel/drivers/video/dnd.h) / `.cpp` | Drag-and-drop with per-window drop targets and preview. |
 | [`magnifier.h`](../../kernel/drivers/video/magnifier.h) / `.cpp` | Zoom-and-pan accessibility overlay. |
