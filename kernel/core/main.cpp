@@ -968,6 +968,27 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
                                                   duetos::sched::SchedApTickSelfTest();
                                                   return duetos::core::Result<void>{};
                                               });
+        // Active balancing on the APs, with real tasks on real CPUs.
+        duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "sched-apbalance-selftest",
+                                              []()
+                                              {
+                                                  duetos::sched::SchedApBalanceSelfTest();
+                                                  return duetos::core::Result<void>{};
+                                              });
+        // Wake placement prefers an idle CPU over the busy waker's own.
+        duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "sched-wakeidle-selftest",
+                                              []()
+                                              {
+                                                  duetos::sched::SchedWakeIdleSelfTest();
+                                                  return duetos::core::Result<void>{};
+                                              });
+        // The tick enters the scheduler only when it could change something.
+        duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "sched-tickpass-selftest",
+                                              []()
+                                              {
+                                                  duetos::sched::SchedTickPassSelfTest();
+                                                  return duetos::core::Result<void>{};
+                                              });
         // MWAIT-idle feature-gate test. PASSes on every guest
         // (reports mwait vs hlt-fallback) — a real green signal.
         duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "idle-power-selftest",

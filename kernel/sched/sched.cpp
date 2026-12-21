@@ -7243,6 +7243,13 @@ u32 SchedGetAffinityMask(Task* t)
     return (t->affinity_mask == kAffinityAll) ? OnlineCpuMask() : t->affinity_mask;
 }
 
+u32 SchedLastCpuByTid(u64 target_tid)
+{
+    sync::SpinLockGuard guard(g_sched_lock);
+    const Task* target = FindTaskByTidLocked(target_tid);
+    return (target == nullptr || target->state == TaskState::Dead) ? ~0u : target->last_cpu;
+}
+
 AffinityResult SchedSetAffinityMaskByTid(u64 target_tid, u32 mask)
 {
     const u32 online_bits = OnlineCpuMask();

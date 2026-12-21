@@ -1,0 +1,370 @@
+/*
+ * DuetOS - scheduler self-tests that need several running CPUs.
+ *
+ * The decision-function tests in sched.cpp feed synthetic queue lengths to one
+ * function at a time. The tests here start real tasks on real CPUs and check
+ * what the scheduler then does, which is the only way to notice a step that
+ * exists but is never reached on some CPU.
+ *
+ * Context: boot task, Phase::Userland (every AP online). Each test starts
+ * pinned CPU-bound tasks, waits a bounded number of ticks, stops them and waits
+ * until they are gone. A verdict is one `[<name>] PASS` / `FAIL` / `SKIP` line;
+ * nothing here panics.
+ */
+
+#include "acpi/acpi.h"
+#include "arch/x86_64/serial.h"
+#include "arch/x86_64/smp.h"
+#include "cpu/percpu.h"
+#include "sched/sched.h"
+
+namespace duetos::sched
+{
+
+namespace
+{
+
+constexpr u32 kNoCpu = ~0u;
+
+struct SmpTestState
+{
+    u32 stop; // workers leave when set
+    u32 live; // workers that have not left yet
+};
+constinit SmpTestState g_smp_test = {};
+
+void SpinUntilStopped(void*)
+{
+    while (__atomic_load_n(&g_smp_test.stop, __ATOMIC_ACQUIRE) == 0)
+    {
+        asm volatile("pause");
+    }
+    __atomic_fetch_sub(&g_smp_test.live, 1u, __ATOMIC_RELEASE);
+    SchedExit();
+}
+
+void PinTo(Task* task, void* cpu_id)
+{
+    (void)SchedSetAffinity(task, *static_cast<const u32*>(cpu_id));
+}
+
+// Start one worker pinned to `cpu_id` from its first instruction. Returns its
+// tid, 0 on failure.
+u64 StartPinned(TaskEntry entry, const char* name, u32 cpu_id)
+{
+    __atomic_fetch_add(&g_smp_test.live, 1u, __ATOMIC_RELAXED);
+    const TaskCreateResult r = SchedCreatePrepared(entry, nullptr, name, &PinTo, &cpu_id);
+    if (!r.created)
+    {
+        __atomic_fetch_sub(&g_smp_test.live, 1u, __ATOMIC_RELAXED);
+        return 0;
+    }
+    return r.tid;
+}
+
+void StopWorkers()
+{
+    __atomic_store_n(&g_smp_test.stop, 1u, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&g_smp_test.live, __ATOMIC_ACQUIRE) != 0)
+    {
+        SchedSleepTicks(1);
+    }
+    __atomic_store_n(&g_smp_test.stop, 0u, __ATOMIC_RELEASE);
+}
+
+bool CpuOnline(u32 cpu_id)
+{
+    const cpu::PerCpu* p = (cpu_id < arch::SmpCpuIdLimit()) ? arch::SmpGetPercpu(cpu_id) : nullptr;
+    return p != nullptr && p->online;
+}
+
+// Highest online CPU id below `below`, kNoCpu if there is none.
+u32 OnlineCpuBelow(u32 below)
+{
+    for (u32 id = below; id > 0; --id)
+    {
+        if (CpuOnline(id - 1))
+        {
+            return id - 1;
+        }
+    }
+    return kNoCpu;
+}
+
+cpu::SchedCpuCounters CountersOf(u32 cpu_id)
+{
+    cpu::SchedCpuCounters c = {};
+    (void)SchedCpuCountersRead(cpu_id, &c);
+    return c;
+}
+
+// Print `label` followed by a decimal value, for the FAIL lines.
+void WriteField(const char* label, u64 value)
+{
+    arch::SerialWrite(label);
+    char buf[21];
+    u32 i = sizeof(buf) - 1;
+    buf[i] = '\0';
+    do
+    {
+        buf[--i] = static_cast<char>('0' + value % 10);
+        value /= 10;
+    } while (value != 0);
+    arch::SerialWrite(&buf[i]);
+}
+
+} // namespace
+
+void SchedApBalanceSelfTest()
+{
+    const u32 light = OnlineCpuBelow(arch::SmpCpuIdLimit());
+    const u32 heavy = (light == kNoCpu) ? kNoCpu : OnlineCpuBelow(light);
+    if (heavy == kNoCpu || light == 0)
+    {
+        arch::SerialWrite("[sched-apbalance-selftest] SKIP (needs an online AP)\n");
+        return;
+    }
+
+    // 1. The periodic pass runs on every online CPU. 40 ticks is five periods.
+    u64 passes_before[acpi::kMaxCpus] = {};
+    for (u32 id = 0; id < acpi::kMaxCpus; ++id)
+    {
+        passes_before[id] = CountersOf(id).balance_passes;
+    }
+    SchedSleepTicks(40);
+    u32 cpus_without_pass = 0;
+    for (u32 id = 0; id < acpi::kMaxCpus; ++id)
+    {
+        if (CpuOnline(id) && CountersOf(id).balance_passes == passes_before[id])
+        {
+            ++cpus_without_pass;
+        }
+    }
+
+    // 2. A pull lands on an AP. `light` and `heavy` each run a pinned hog, so
+    // neither goes idle and steals; six more hogs wait on `heavy`. Letting them
+    // run on `light` too and asking for a forced pass in the same breath leaves
+    // the next tick of `light` as the first thing that can move one.
+    constexpr u32 kBacklog = 6;
+    constexpr u32 kRounds = 5;
+    u64 backlog[kBacklog] = {};
+    bool started = StartPinned(&SpinUntilStopped, "baltest-light", light) != 0;
+    started = StartPinned(&SpinUntilStopped, "baltest-heavy", heavy) != 0 && started;
+    for (u64& tid : backlog)
+    {
+        tid = StartPinned(&SpinUntilStopped, "baltest-queue", heavy);
+        started = started && tid != 0;
+    }
+    u64 pulls = 0;
+    u32 pending = 0;
+    for (u32 round = 0; started && round < kRounds && pulls == 0; ++round)
+    {
+        for (const u64 tid : backlog)
+        {
+            (void)SchedSetAffinityMaskByTid(tid, 1u << heavy);
+        }
+        SchedSleepTicks(10); // whatever sat on `light` goes back to `heavy`
+        const u64 before = CountersOf(light).balance_pulls;
+        for (const u64 tid : backlog)
+        {
+            (void)SchedSetAffinityMaskByTid(tid, (1u << heavy) | (1u << light));
+        }
+        SchedRequestActiveBalance();
+        // A tick or two is enough; the rest is slack for a stalled vCPU.
+        for (u32 t = 0; t < 20; ++t)
+        {
+            SchedSleepTicks(1);
+            pending = SchedActiveBalancePending();
+            if (pending == 0)
+            {
+                break;
+            }
+        }
+        pulls = CountersOf(light).balance_pulls - before;
+    }
+    StopWorkers();
+
+    if (!started)
+    {
+        arch::SerialWrite("[sched-apbalance-selftest] SKIP (could not start workers)\n");
+        return;
+    }
+    if (cpus_without_pass == 0 && pending == 0 && pulls != 0)
+    {
+        arch::SerialWrite("[sched-apbalance-selftest] PASS (every CPU balances, forced pass consumed, AP pulled)\n");
+        return;
+    }
+    arch::SerialLineGuard line;
+    arch::SerialWrite("[sched-apbalance-selftest] FAIL");
+    WriteField(" cpus_without_pass=", cpus_without_pass);
+    WriteField(" forced_mask_left=", pending);
+    WriteField(" ap_pulls=", pulls);
+    arch::SerialWrite("\n");
+}
+
+namespace
+{
+
+constexpr u32 kWakeRounds = 20;
+
+// Hand-shake between the pinned waker and the task it wakes.
+struct WakeIdleState
+{
+    WaitQueue wq;
+    u64 seq;
+    u64 wakee_tid;
+    u32 waker_cpu;
+    u32 parked;    // rounds the wakee has announced it is about to block
+    u32 resumed;   // rounds the wakee has come back from
+    u32 elsewhere; // wakes placed on a CPU other than the waker's
+};
+constinit WakeIdleState g_wake_idle = {};
+
+void WakeIdleWakee(void*)
+{
+    Task* self = CurrentTask();
+    for (u32 round = 1; round <= kWakeRounds; ++round)
+    {
+        // Come home to the waker's CPU, then drop the pin: the wake below is
+        // free to choose, and its hint names a CPU that is busy.
+        (void)SchedSetAffinity(self, g_wake_idle.waker_cpu);
+        SchedSleepTicks(1);
+        (void)SchedSetAffinityMask(self, ~0u);
+        const u64 seen = __atomic_load_n(&g_wake_idle.seq, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&g_wake_idle.parked, round, __ATOMIC_RELEASE);
+        (void)WaitQueueBlockIfSequenceUnchanged(&g_wake_idle.wq, &g_wake_idle.seq, seen);
+        __atomic_store_n(&g_wake_idle.resumed, round, __ATOMIC_RELEASE);
+    }
+    __atomic_fetch_sub(&g_smp_test.live, 1u, __ATOMIC_RELEASE);
+    SchedExit();
+}
+
+void WakeIdleWaker(void*)
+{
+    for (u32 round = 1; round <= kWakeRounds; ++round)
+    {
+        while (__atomic_load_n(&g_wake_idle.parked, __ATOMIC_ACQUIRE) != round)
+        {
+            asm volatile("pause");
+        }
+        __atomic_fetch_add(&g_wake_idle.seq, 1u, __ATOMIC_ACQ_REL);
+        if (WaitQueueWakeOne(&g_wake_idle.wq) != nullptr &&
+            SchedLastCpuByTid(g_wake_idle.wakee_tid) != g_wake_idle.waker_cpu)
+        {
+            ++g_wake_idle.elsewhere;
+        }
+        while (__atomic_load_n(&g_wake_idle.resumed, __ATOMIC_ACQUIRE) != round)
+        {
+            asm volatile("pause");
+        }
+    }
+    __atomic_fetch_sub(&g_smp_test.live, 1u, __ATOMIC_RELEASE);
+    SchedExit();
+}
+
+struct CountingHog
+{
+    u64 units;
+};
+constinit CountingHog g_hogs[2] = {};
+
+template <u32 kIndex> void CountUntilStopped(void*)
+{
+    while (__atomic_load_n(&g_smp_test.stop, __ATOMIC_ACQUIRE) == 0)
+    {
+        for (u32 i = 0; i < 64; ++i)
+        {
+            asm volatile("pause");
+        }
+        __atomic_store_n(&g_hogs[kIndex].units, g_hogs[kIndex].units + 1, __ATOMIC_RELAXED);
+    }
+    __atomic_fetch_sub(&g_smp_test.live, 1u, __ATOMIC_RELEASE);
+    SchedExit();
+}
+
+} // namespace
+
+void SchedWakeIdleSelfTest()
+{
+    const u32 busy = OnlineCpuBelow(arch::SmpCpuIdLimit());
+    // With two CPUs the other one runs this test and the rest of the boot, so
+    // "an idle CPU exists" cannot be arranged.
+    const u32 second = (busy == kNoCpu) ? kNoCpu : OnlineCpuBelow(busy);
+    if (second == kNoCpu || OnlineCpuBelow(second) == kNoCpu)
+    {
+        arch::SerialWrite("[sched-wakeidle-selftest] SKIP (needs 3 CPUs)\n");
+        return;
+    }
+    g_wake_idle.waker_cpu = busy;
+    g_wake_idle.wakee_tid = StartPinned(&WakeIdleWakee, "waketest-wakee", busy);
+    // The waker reads the tid only after the first hand-shake, and it is
+    // started after the store above.
+    if (g_wake_idle.wakee_tid == 0 || StartPinned(&WakeIdleWaker, "waketest-waker", busy) == 0)
+    {
+        while (__atomic_load_n(&g_smp_test.live, __ATOMIC_ACQUIRE) != 0)
+        {
+            __atomic_fetch_add(&g_wake_idle.seq, 1u, __ATOMIC_ACQ_REL);
+            (void)WaitQueueWakeOne(&g_wake_idle.wq);
+            SchedSleepTicks(1);
+        }
+        arch::SerialWrite("[sched-wakeidle-selftest] SKIP (could not start workers)\n");
+        return;
+    }
+    while (__atomic_load_n(&g_smp_test.live, __ATOMIC_ACQUIRE) != 0)
+    {
+        SchedSleepTicks(1);
+    }
+
+    // Boot work may fill the other CPUs for a moment, so a majority decides.
+    const bool ok = g_wake_idle.elsewhere * 2 > kWakeRounds;
+    arch::SerialLineGuard line;
+    arch::SerialWrite(ok ? "[sched-wakeidle-selftest] PASS" : "[sched-wakeidle-selftest] FAIL");
+    WriteField(" wakes=", kWakeRounds);
+    WriteField(" placed_off_busy_cpu=", g_wake_idle.elsewhere);
+    arch::SerialWrite("\n");
+}
+
+void SchedTickPassSelfTest()
+{
+    const u32 cpu_id = OnlineCpuBelow(arch::SmpCpuIdLimit());
+    if (cpu_id == kNoCpu || cpu_id == 0)
+    {
+        arch::SerialWrite("[sched-tickpass-selftest] SKIP (needs an online AP)\n");
+        return;
+    }
+    constexpr u32 kWindow = 50;
+
+    // 1. One hog alone on a CPU: there is nothing to switch to, so the tick
+    // must leave the scheduler alone apart from its safety pass.
+    bool started = StartPinned(&CountUntilStopped<0>, "ticktest-a", cpu_id) != 0;
+    SchedSleepTicks(5);
+    const u64 before = CountersOf(cpu_id).tick_entries;
+    SchedSleepTicks(kWindow);
+    const u64 alone = CountersOf(cpu_id).tick_entries - before;
+
+    // 2. A second hog arrives: now the tick must keep dividing the CPU.
+    started = StartPinned(&CountUntilStopped<1>, "ticktest-b", cpu_id) != 0 && started;
+    SchedSleepTicks(5);
+    const u64 a0 = __atomic_load_n(&g_hogs[0].units, __ATOMIC_RELAXED);
+    const u64 b0 = __atomic_load_n(&g_hogs[1].units, __ATOMIC_RELAXED);
+    SchedSleepTicks(kWindow);
+    const u64 a = __atomic_load_n(&g_hogs[0].units, __ATOMIC_RELAXED) - a0;
+    const u64 b = __atomic_load_n(&g_hogs[1].units, __ATOMIC_RELAXED) - b0;
+    StopWorkers();
+    if (!started)
+    {
+        arch::SerialWrite("[sched-tickpass-selftest] SKIP (could not start workers)\n");
+        return;
+    }
+
+    const u64 share_a = (a + b == 0) ? 0 : (a * 100) / (a + b);
+    const bool ok = alone <= kWindow / 4 && share_a >= 35 && share_a <= 65;
+    arch::SerialLineGuard line;
+    arch::SerialWrite(ok ? "[sched-tickpass-selftest] PASS" : "[sched-tickpass-selftest] FAIL");
+    WriteField(" ticks=", kWindow);
+    WriteField(" passes_alone=", alone);
+    WriteField(" share_of_two_pct=", share_a);
+    arch::SerialWrite("\n");
+}
+
+} // namespace duetos::sched

@@ -783,6 +783,10 @@ enum class AffinityResult : u8
     InvalidMask,
 };
 
+/// CPU the task was last placed on or ran on, ~0 if there is no such live task.
+/// A snapshot: the task may move as soon as this returns.
+u32 SchedLastCpuByTid(u64 target_tid);
+
 /// Set/get affinity by immutable TID while holding the scheduler lifetime
 /// lock across lookup and Task access. The setter intersects `mask` with
 /// online CPUs and returns InvalidMask if the effective set is empty. The
@@ -980,6 +984,23 @@ void SchedReaperRaceSelfTest();
 /// grep for it. The cross-CPU IPI delivery path is confirmed on a live
 /// VirtualBox boot.
 void SchedApTickSelfTest();
+
+/// Boot self-test: active balancing on the application processors, with real
+/// tasks. Passes when every online CPU ran a periodic pass within 40 ticks, a
+/// forced request was consumed by every CPU, and a busy AP pulled a task from a
+/// busier peer. Sleeps; needs SMP online (Phase::Userland). Non-panicking;
+/// emits one `[sched-apbalance-selftest] PASS`/`FAIL`/`SKIP` line.
+void SchedApBalanceSelfTest();
+
+/// Boot self-test: a task woken by a busy CPU goes to an idle one instead of
+/// waiting behind the waker. Same context and verdict rules as above;
+/// `[sched-wakeidle-selftest]`, SKIPs below 3 CPUs.
+void SchedWakeIdleSelfTest();
+
+/// Boot self-test: the timer tick does not enter the scheduler while one task
+/// has a CPU to itself, and still shares the CPU evenly between two.
+/// Same context and verdict rules; `[sched-tickpass-selftest]`.
+void SchedTickPassSelfTest();
 
 /// Verifies the MWAIT-idle feature gate: the cached MONITOR
 /// feature bit must agree with a fresh CPUID.1:ECX[3], and
