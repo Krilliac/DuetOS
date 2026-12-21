@@ -342,7 +342,15 @@ constexpr u64 kTooltipArmTicks = 100; // ~1 second at 100Hz
 constinit u64 g_tooltip_due_tick = kUiNoDeadline;
 constinit bool g_tooltip_painted = false;
 
-void CadenceKickLocked();
+// Set when an earlier deadline was armed under the compositor lock (a timer, a
+// tween, a caret, a tooltip). CompositorUnlock turns it into a wake-up of the
+// win-timer thread; see g_cadence_wq.
+constinit bool g_cadence_kick_pending = false;
+
+void CadenceKickLocked()
+{
+    g_cadence_kick_pending = true;
+}
 
 // Plan the tooltip's next compose after its target changed or went away.
 void TooltipSchedule(bool armed)
@@ -1094,17 +1102,11 @@ constinit duetos::u64 g_msg_event_sequence = 1;
 constinit bool g_msg_wake_pending = false;
 
 // Wake transport of the win-timer thread, which sleeps until the earliest
-// deadline it knows. Arming an earlier one (a timer, a tween, a caret) under
-// the compositor lock records a kick; CompositorUnlock publishes the sequence
-// and wakes the thread after the lock is dropped, like g_msg_wake_pending.
+// deadline it knows. When g_cadence_kick_pending is set, CompositorUnlock
+// publishes the sequence and wakes the thread after the lock is dropped, like
+// g_msg_wake_pending.
 constinit duetos::sched::WaitQueue g_cadence_wq{};
 constinit duetos::u64 g_cadence_sequence = 1;
-constinit bool g_cadence_kick_pending = false;
-
-void CadenceKickLocked()
-{
-    g_cadence_kick_pending = true;
-}
 
 constexpr duetos::u32 kMaxPendingPresentFrees = 64;
 constinit void* g_pending_present_free[kMaxPendingPresentFrees] = {};
