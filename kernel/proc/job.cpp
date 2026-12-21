@@ -18,6 +18,9 @@
 
 #include "core/panic.h"
 #include "proc/process.h"
+#if !defined(DUETOS_HOST_TEST)
+#include "sync/lockdep.h"
+#endif
 #include "sync/spinlock.h"
 
 namespace duetos::core
@@ -59,7 +62,12 @@ struct JobRow
 };
 
 JobRow g_job_pool[kJobPoolCapacity]{};
+#if defined(DUETOS_HOST_TEST)
 sync::SpinLock g_job_lock{};
+#else
+constinit sync::SpinLock g_job_lock{
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassJob};
+#endif
 u64 g_next_job_ticket = 1;
 
 u64 MintTicketLocked()

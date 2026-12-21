@@ -1663,7 +1663,7 @@ ServiceEndpointIngressStatus ServiceEndpointIngressInitialize(ServiceEndpointIng
     state->lock.next_ticket = 0;
     state->lock.now_serving = 0;
     state->lock.owner_cpu = 0xFFFFFFFFU;
-    state->lock.class_id = sync::kLockClassUnclassified;
+    state->lock.class_id = sync::kLockClassServiceEndpointIngress;
 #endif
     state->receipts[0].state = ServiceEndpointIngressReceiptState::Retired;
     state->next_receipt_hint = 1;

@@ -54,10 +54,11 @@
  *     /// hardware release here ///
  *
  * THREADING
- *   The graph is mutated under a single SpinLock (in lockdep.cpp).
- *   Lockdep itself uses raw `arch::Cli/Sti` for its critical
- *   section to avoid recursion through SpinLockAcquire when the
- *   primitives are eventually instrumented.
+ *   Hooks run with interrupts disabled (`arch::Cli`) and a per-CPU
+ *   `in_lockdep` re-entrancy flag. Edge bits are set with atomic
+ *   `fetch_or`; class names/kinds are published with release stores.
+ *   Held sets are per-CPU for spin classes and per-task for sleep
+ *   classes.
  */
 
 namespace duetos::sync
@@ -137,6 +138,8 @@ inline constexpr LockClass kLockClassMax = 256;
 ///   2.  kLockClassCompositor    (UI compositor — runs from kernel task)
 ///   2a. kLockClassGuiSendService (GUI send endpoint/call/wait state)
 ///   2b. kLockClassGuiSendTransaction (nested GUI send transition table)
+///   2c. kLockClassNamedKObjects (named-object namespace; acquired BEFORE
+///       kLockClassKObject: Find/Register retain under it)
 ///   3.  kLockClassKObject       (IPC object refcount ledger)
 ///   3a. kLockClassPipePool      (IPC shared pipe pool)
 ///   4.  kLockClassKStack        (kernel-stack arena)
@@ -150,6 +153,19 @@ inline constexpr LockClass kLockClassMax = 256;
 ///   7.  kLockClassBreakpoints   (kernel-debug breakpoint table)
 ///   8.  kLockClassCleanroomTrace (cleanroom-mode trace ring)
 ///   9.  kLockClassPciConfig     (PCI configuration access)
+///
+///   Sleep classes: kLockClassProcDllLoad, kLockClassProcWin32Heap,
+///   kLockClassWorkPoolLane -> kLockClassWorkPoolInner (nested in that
+///   order only). No sleep class is ever acquired with a spin class held.
+///   Spin IPC/ingress classes (provisional order: service-control-ingress
+///   > service-endpoint-ingress > service-directory > service-endpoint-owner
+///   > channel-core > object-transfer > message-ring > handle-table >
+///   named-kobjects > kobject): HandleTable (never nests KObject),
+///   ObjectTransfer, ChannelCore, ChannelEpoch, MessageRing,
+///   ServiceDirectory, ServiceEndpointOwner, ServiceEndpointIngress,
+///   ServiceControlIngress.
+///   Leaves: Job, Cgroup, ThreadGroup, ResourceDomain, ProcLinuxSigqueue,
+///   ProcLinuxCwd, ProcSecurityState.
 ///
 /// ABSOLUTE RULES (do not violate even with lockdep off):
 ///
@@ -312,6 +328,54 @@ inline constexpr LockClass kLockClassCgroup = 0x1C;
 /// Virtual cgroupfs subtree-control sidecar lock (`proc/cgroup_fs.cpp`).
 /// Pure leaf spinlock: may be acquired inside `kLockClassCgroup`, never calls out.
 inline constexpr LockClass kLockClassCgroupSidecar = 0x1D;
+/// ---- IPC / process / service-ingress / workpool locks -------------
+/// Per-instance locks share ONE class per lock TYPE. lockdep skips
+/// same-class nesting (lockdep.cpp `held == id`), so ordering against
+/// OTHER classes is validated, but two instances of one type nested
+/// together are not; the owning subsystems forbid that nesting by
+/// contract (e.g. handle_table.h: no two table locks held together).
+/// Per-process HandleTable::lock. Never nests KObject (handle_table.h).
+inline constexpr LockClass kLockClassHandleTable = 0x1E;
+/// ObjectTransferTable::lock (ipc/object_transfer.cpp).
+inline constexpr LockClass kLockClassObjectTransfer = 0x1F;
+/// ChannelCore::lock (ipc/channel_core.cpp).
+inline constexpr LockClass kLockClassChannelCore = 0x20;
+/// ipc/channel_core.cpp g_channel_epoch_lock (leaf).
+inline constexpr LockClass kLockClassChannelEpoch = 0x21;
+/// MessageRing::lock (ipc/message_ring.cpp).
+inline constexpr LockClass kLockClassMessageRing = 0x22;
+/// ServiceDirectory::lock (core/service_directory.cpp).
+inline constexpr LockClass kLockClassServiceDirectory = 0x23;
+/// ServiceEndpointOwner::lock (core/service_endpoint.cpp).
+inline constexpr LockClass kLockClassServiceEndpointOwner = 0x24;
+/// ServiceEndpointIngressState::lock (syscall/service_endpoint_ingress.cpp).
+inline constexpr LockClass kLockClassServiceEndpointIngress = 0x25;
+/// ServiceControlIngressState::lock (syscall/service_control_ingress.cpp).
+inline constexpr LockClass kLockClassServiceControlIngress = 0x26;
+/// proc/job.cpp g_job_lock.
+inline constexpr LockClass kLockClassJob = 0x27;
+/// proc/thread_group.cpp g_thread_group_lock.
+inline constexpr LockClass kLockClassThreadGroup = 0x28;
+/// proc/resource_domain.cpp g_resource_domain_lock.
+inline constexpr LockClass kLockClassResourceDomain = 0x29;
+/// ipc/named_kobjects.cpp g_table_lock. Nests ABOVE kLockClassKObject.
+inline constexpr LockClass kLockClassNamedKObjects = 0x2A;
+/// Process::dll_load_lock (sched::Mutex, may sleep).
+inline constexpr LockClass kLockClassProcDllLoad = 0x2B;
+/// Process::win32_heap_lock (sched::Mutex, may sleep).
+inline constexpr LockClass kLockClassProcWin32Heap = 0x2C;
+/// Process::linux_sigqueue_lock (leaf SpinLock).
+inline constexpr LockClass kLockClassProcLinuxSigqueue = 0x2D;
+/// Process::linux_cwd_lock (leaf SpinLock).
+inline constexpr LockClass kLockClassProcLinuxCwd = 0x2E;
+/// Process::security_state_lock (leaf SpinLock).
+inline constexpr LockClass kLockClassProcSecurityState = 0x2F;
+/// sched::WorkPool per-lane ring lock (sched::Mutex). Nests ABOVE inner.
+inline constexpr LockClass kLockClassWorkPoolLane = 0x30;
+/// sched::WorkPool::inner (sched::Mutex). Never takes a lane lock.
+inline constexpr LockClass kLockClassWorkPoolInner = 0x31;
+static_assert(kLockClassWorkPoolInner < 0x40,
+              "canonical lock classes must stay below the lockdep self-test scratch range");
 
 static_assert(kLockClassGuiSendService != kLockClassGuiSendTransaction);
 static_assert(kLockClassGuiSendService != kLockClassUnclassified);
@@ -384,6 +448,11 @@ const char* LockdepClassName(LockClass id);
 /// `LockKind::Sleep` if `id` was never explicitly registered with
 /// a kind (matches the `LockdepRegisterClass` default).
 LockKind LockdepClassKind(LockClass id);
+
+/// True iff the edge `from -> to` ("from was held while to was acquired")
+/// has been recorded this boot. Unclassified / out-of-range ids return
+/// false. Lock-free read; for self-tests and diagnostics.
+bool LockdepHasEdge(LockClass from, LockClass to);
 
 /// Call BEFORE acquiring a lock with class `id`. Walks the held
 /// stack:

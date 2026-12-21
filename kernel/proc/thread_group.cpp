@@ -14,6 +14,9 @@
 
 #include "proc/thread_group.h"
 
+#if !defined(DUETOS_HOST_TEST)
+#include "sync/lockdep.h"
+#endif
 #include "sync/spinlock.h"
 
 namespace duetos::core
@@ -34,7 +37,12 @@ struct ThreadGroupRow
 };
 
 constinit ThreadGroupRow g_thread_groups[kThreadGroupCapacity]{};
+#if defined(DUETOS_HOST_TEST)
 constinit sync::SpinLock g_thread_group_lock{};
+#else
+constinit sync::SpinLock g_thread_group_lock{
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassThreadGroup};
+#endif
 
 ThreadGroupRow* ResolveExactLocked(ThreadGroupKey key)
 {

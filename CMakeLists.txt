@@ -363,10 +363,11 @@ if(DUETOS_BOOT_RUNNERS)
     add_compile_definitions(DUETOS_BOOT_RUNNERS=1)
 endif()
 
-# Lock-order auditor. When ON, every spinlock/mutex acquire records the
-# (lock, owner_cpu) pair into a per-CPU stack; releases pop it. A
-# subsequent acquire that would create a back-edge in the lock-order
-# graph triggers a one-shot warn (not a panic — the audit is advisory).
+# Lock-order auditor. When ON, every spinlock/mutex acquire records its
+# class on the per-CPU/per-task held stack; releases pop it.
+# Advisory at runtime (warn and keep booting, so one run collects every
+# pair); CI-gated by tools/test/lockdep-pairs.sh, which fails any smoke
+# leg whose log carries a record outside tools/test/lockdep-allowlist.txt.
 # Compiles away to a no-op when OFF.
 option(DUETOS_LOCK_ORDER_AUDIT
     "Track lock acquire/release order; warn on inversions"

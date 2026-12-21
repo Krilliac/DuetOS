@@ -141,7 +141,7 @@ class Win32HeapVmSafetyContractTests(unittest.TestCase):
             "p->win32_heap_lock.owner = nullptr",
             "p->win32_heap_lock.waiters.head = nullptr",
             "p->win32_heap_lock.waiters.tail = nullptr",
-            "p->win32_heap_lock.class_id = sync::kLockClassUnclassified",
+            "p->win32_heap_lock.class_id = sync::kLockClassProcWin32Heap",
         ):
             self.assertIn(initialization, create)
         self.assertNotIn("SpinLock", code_only(self.heap))

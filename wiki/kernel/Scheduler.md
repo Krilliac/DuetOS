@@ -390,9 +390,16 @@ invariants:
   would otherwise hand-roll a one-shot `SchedCreate` per request
   use `WorkPoolSubmit` instead — items run concurrently across
   CPUs, back-pressure on a full queue is automatic, and the
-  pool's `Drain` / `Shutdown` give a clean quiescence point. Boot
-  self-test (`workpool-selftest`, Phase::Sched) exercises Submit
-  blocking, Drain, and worker join.
+  pool's `Drain` / `Shutdown` give a clean quiescence point.
+  `TryPushToLane` / `TryPopFromLane` hold `lane.lock -> inner`
+  (lockdep classes `workpool-lane -> workpool-inner`) across
+  `count_total` updates (PR #503 fix), dead per-lane `not_full`
+  was removed, and `WorkPool` is currently retained as a documented
+  kernel library backing the `percpu-counter` SMP self-test (no
+  production consumer yet). Boot self-test (`workpool-selftest`,
+  Phase::Sched) emits `[workpool-selftest] PASS` and verifies the
+  `workpool-lane -> workpool-inner` lockdep edge; host coverage runs
+  in `tests/host/test_workpool_ubsan.cpp`.
 
 The contract: every block-yields-to-scheduler primitive must clear
 `Running` before pushing onto a wait list, and the corresponding wake

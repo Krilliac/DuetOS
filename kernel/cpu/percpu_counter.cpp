@@ -211,7 +211,7 @@ void PercpuCounterSelfTest()
         // hand out worker tasks — log and skip the SMP half. The
         // BSP-only block above already validated the core algorithm.
         KLOG_WARN("cpu/percpu_counter", "self-test: workpool unavailable, SMP half skipped");
-        arch::SerialWrite("[percpu-counter] self-test OK\n");
+        arch::SerialWrite("[percpu-counter] self-test OK (SMP half skipped)\n");
         return;
     }
 

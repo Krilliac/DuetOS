@@ -555,7 +555,7 @@ void InitializeDirectoryLock(ServiceDirectory& directory)
     directory.lock.now_serving = 0;
 #if !defined(DUETOS_HOST_TEST)
     directory.lock.owner_cpu = 0xFFFFFFFFu;
-    directory.lock.class_id = sync::kLockClassUnclassified;
+    directory.lock.class_id = sync::kLockClassServiceDirectory;
 #endif
 }
 

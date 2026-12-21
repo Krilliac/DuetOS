@@ -740,12 +740,12 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     p->dll_load_lock.owner = nullptr;
     p->dll_load_lock.waiters.head = nullptr;
     p->dll_load_lock.waiters.tail = nullptr;
-    p->dll_load_lock.class_id = sync::kLockClassUnclassified;
+    p->dll_load_lock.class_id = sync::kLockClassProcDllLoad;
     p->dll_load_lock.ownership_class = sched::Mutex::OwnershipClass::Internal;
     p->win32_heap_lock.owner = nullptr;
     p->win32_heap_lock.waiters.head = nullptr;
     p->win32_heap_lock.waiters.tail = nullptr;
-    p->win32_heap_lock.class_id = sync::kLockClassUnclassified;
+    p->win32_heap_lock.class_id = sync::kLockClassProcWin32Heap;
     p->win32_heap_lock.ownership_class = sched::Mutex::OwnershipClass::Internal;
     p->heap_base = 0;  // PeLoad fills these when the PE has
     p->heap_pages = 0; // imports — see subsystems/win32/heap.cpp
@@ -920,7 +920,7 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     p->linux_sigqueue_lock.next_ticket = 0;
     p->linux_sigqueue_lock.now_serving = 0;
     p->linux_sigqueue_lock.owner_cpu = 0xFFFFFFFFu;
-    p->linux_sigqueue_lock.class_id = sync::kLockClassUnclassified;
+    p->linux_sigqueue_lock.class_id = sync::kLockClassProcLinuxSigqueue;
     __atomic_store_n(&p->linux_rlimit_sigpending_cur, 0xFFFFFFFFFFFFFFFFull, __ATOMIC_RELEASE);
     // Rlimit soft caps default to "no cap below kernel hard
     // ceiling"; setrlimit/prlimit64 lower these and fd-alloc /
@@ -951,11 +951,14 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     p->linux_cwd_lock.next_ticket = 0;
     p->linux_cwd_lock.now_serving = 0;
     p->linux_cwd_lock.owner_cpu = 0xFFFFFFFFu;
-    p->linux_cwd_lock.class_id = sync::kLockClassUnclassified;
+    p->linux_cwd_lock.class_id = sync::kLockClassProcLinuxCwd;
     p->security_state_lock.next_ticket = 0;
     p->security_state_lock.now_serving = 0;
     p->security_state_lock.owner_cpu = 0xFFFFFFFFu;
-    p->security_state_lock.class_id = sync::kLockClassUnclassified;
+    p->security_state_lock.class_id = sync::kLockClassProcSecurityState;
+    // Shared per-type class: lockdep validates handle-table vs every other
+    // class; two tables are never held together (handle_table.h contract).
+    p->kobj_handles.lock.class_id = sync::kLockClassHandleTable;
     if (spawn_parent != nullptr)
     {
         ProcessInheritLinuxSecurityState(spawn_parent, p);
@@ -1004,6 +1007,8 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
         arch::SerialWrite("\n");
     }
 
+    KASSERT(p->kobj_handles.lock.class_id == sync::kLockClassHandleTable, "core/process",
+            "kobj_handles lock lost its lockdep class during ProcessCreate");
     KBP_PROBE_V(::duetos::debug::ProbeId::kProcessCreate, p->pid);
     return p;
 }

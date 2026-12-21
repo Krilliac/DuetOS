@@ -9513,6 +9513,7 @@ endif()
 # Production workpool.cpp uses GCC/Clang __atomic_fetch_add, so keep this target under NOT MSVC.
 if(NOT MSVC)
 add_host_test(workpool_ubsan)
+target_compile_definitions(test_workpool_ubsan PRIVATE DUETOS_HOST_TEST=1)
 target_sources(
     test_workpool_ubsan
     PRIVATE
@@ -10073,3 +10074,13 @@ set_property(
     TARGET test_exfat_slot_reuse_tsan
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
 )
+
+# Static lockdep gate contract (repo-text + synthetic-log checks; needs bash).
+find_program(DUETOS_BASH bash)
+if(DUETOS_BASH)
+    add_test(NAME lockdep_gate_contract
+             COMMAND ${DUETOS_BASH} ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test/lockdep-gate-test.sh)
+    add_test(NAME lockdep_class_contract
+             COMMAND ${DUETOS_BASH} ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test/lockdep-class-contract.sh
+                     ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+endif()

@@ -1,0 +1,17 @@
+# Lockdep records a clean DuetOS boot may emit. Consumed by
+# tools/test/lockdep-pairs.sh (the CI lock-order gate).
+#
+# Pair entry:       <newly-acquired> <already-held>   (class names exactly as printed)
+# Kind-cross entry: kind-cross <sleep-class> <spin-class>   (exact pair)
+#
+# Rules: '?' (unregistered class) is rejected mechanically. Every entry
+# carries a justification comment. Only DELIBERATE self-test records
+# belong here; a real kernel lock pair is fixed, never allowlisted.
+#
+# LockdepSelfTest (boot self-test builds) takes scratch A then B, then B
+# then A, to prove the detector fires. Only the orientation it prints is
+# listed (verified with `lockdep-pairs.sh --list` on an x86_64-debug boot).
+selftest-A selftest-B
+# LockdepKindClassSelfTest (boot self-test builds) acquires scratch
+# Spin C then Sleep D to prove the cross-kind rule fires once.
+kind-cross selftest-sleep-D selftest-spin-C

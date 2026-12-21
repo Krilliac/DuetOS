@@ -23,7 +23,7 @@
 #include "debug/probes.h"
 #include "log/klog.h"
 #include "util/saturating.h"
-#include "util/symbols.h" // TEMP: inversion-site diagnostic
+#include "util/symbols.h"
 #include "util/types.h"
 
 namespace duetos::sync
@@ -40,15 +40,15 @@ constinit u8 g_edges[kLockClassMax][kLockClassMax / 8] = {};
 // pointers; nullptr means "not registered".
 constinit const char* g_class_names[kLockClassMax] = {};
 
-// Per-class kind tag — parallel array to `g_class_names`. The
-// default is `LockKind::Sleep` because that's the most permissive
-// classification (a Sleep lock is acquirable in any context), so a
-// class that was registered before the kind argument landed (or
-// passes the default-Sleep argument) never gets a false-positive
-// kind-cross violation. Spin / Irq classes opt in by passing their
-// kind explicitly. Stored as the underlying u8 of the enum class
-// so loads are intrinsically atomic on x86_64 — the read path on
-// every acquire is unsynchronised.
+// Per-class lock kind - parallel array to `g_class_names`.
+// Value-initialised to 0 == `LockKind::Spin` for every slot;
+// `LockdepRegisterClass` stores the real kind. Every canonical class
+// is registered with an explicit kind (enforced by
+// `tools/test/lockdep-class-contract.sh`), so the default only
+// applies to unregistered classes, which print as '?' and are
+// rejected by the CI gate. Stored as the underlying u8 of the enum
+// class so loads are intrinsically atomic on x86_64 - the read path
+// on every acquire is unsynchronised.
 constinit u8 g_class_kinds[kLockClassMax] = {};
 
 // Held-class stack — per-CPU storage indexed by current-CPU id.
@@ -227,6 +227,55 @@ void MaybeDumpInversionStack(LockClass held, LockClass id)
     }
 }
 
+// Lockdep serial records are parsed by the CI lock-order gate
+// (tools/test/lockdep-pairs.sh). Each record MUST reach serial in ONE
+// SerialWrite so a peer CPU's output cannot land mid-line (same contract
+// as the `[smp] online=` sentinel). Truncation only drops the tail; the
+// gate then sees a malformed line and fails closed. noinline+cold keeps
+// the 192-byte buffer out of the LockdepBeforeAcquire hot frame.
+constexpr const char kInversionPrefix[] = "[W] lockdep : inversion detected newly-acquired=";
+constexpr const char kInversionMid[] = " vs already-held=";
+
+__attribute__((noinline, cold)) void WriteLockdepLine(const char* a, const char* b, const char* c = nullptr,
+                                                      const char* d = nullptr, const char* e = nullptr,
+                                                      const char* f = nullptr)
+{
+    constexpr u32 kCap = 192;
+    char line[kCap];
+    u32 len = 0;
+    const char* const parts[] = {a, b, c, d, e, f};
+    for (const char* s : parts)
+    {
+        while (s != nullptr && *s != '\0' && len + 2 < kCap)
+        {
+            line[len] = *s;
+            ++len;
+            ++s;
+        }
+    }
+    line[len] = '\n';
+    ++len;
+    line[len] = '\0';
+    arch::SerialWrite(line);
+}
+
+// Bounded compare for lock-class names (short string literals).
+bool NamesEqual(const char* a, const char* b)
+{
+    for (u32 i = 0; i < 64; ++i)
+    {
+        if (a[i] != b[i])
+        {
+            return false;
+        }
+        if (a[i] == '\0')
+        {
+            return true;
+        }
+    }
+    return true;
+}
+
 // IF bit in RFLAGS; if set on entry, restore-on-exit re-enables.
 inline constexpr u64 kRflagsIf = 0x200ULL;
 
@@ -288,6 +337,13 @@ void LockdepRegisterClass(LockClass id, const char* name, LockKind kind)
         return;
     }
     LockdepCriticalSection cs;
+    const char* prev = __atomic_load_n(&g_class_names[id], __ATOMIC_ACQUIRE);
+    if (prev != nullptr && name != nullptr && !NamesEqual(prev, name))
+    {
+        // Two LockClass constants share one id: their edges would silently
+        // merge (lost-slot collision). The CI gate fails on this line.
+        WriteLockdepLine("[W] lockdep : class id collision old=", prev, " new=", name);
+    }
     __atomic_store_n(&g_class_names[id], name, __ATOMIC_RELEASE);
     __atomic_store_n(&g_class_kinds[id], static_cast<u8>(kind), __ATOMIC_RELEASE);
 }
@@ -309,6 +365,15 @@ LockKind LockdepClassKind(LockClass id)
         return LockKind::Sleep;
     }
     return static_cast<LockKind>(__atomic_load_n(&g_class_kinds[id], __ATOMIC_ACQUIRE));
+}
+
+bool LockdepHasEdge(LockClass from, LockClass to)
+{
+    if (!ValidClass(from) || !ValidClass(to))
+    {
+        return false;
+    }
+    return HasEdge(from, to);
 }
 
 void LockdepBeforeAcquire(LockClass id)
@@ -345,13 +410,8 @@ void LockdepBeforeAcquire(LockClass id)
             if (held_kind == LockKind::Spin || held_kind == LockKind::Irq)
             {
                 (void)util::SatAtomicAdd<u64>(&g_kind_violations, 1);
-                const char* id_name = LockdepClassName(id);
-                const char* held_name = LockdepClassName(held);
-                arch::SerialWrite("[W] lockdep : kind-cross violation acquiring sleep-class=");
-                arch::SerialWrite(id_name != nullptr ? id_name : "<unnamed>");
-                arch::SerialWrite(" while holding spin-class=");
-                arch::SerialWrite(held_name != nullptr ? held_name : "<unnamed>");
-                arch::SerialWrite("\n");
+                WriteLockdepLine("[W] lockdep : kind-cross violation acquiring sleep-class=", LockdepClassName(id),
+                                 " while holding spin-class=", LockdepClassName(held));
                 break; // one report per acquire; the held set may
                        // hold several spin locks but the offence
                        // and the fix are the same.
@@ -388,13 +448,7 @@ void LockdepBeforeAcquire(LockClass id)
             // lock the inversion is being reported against. The diag
             // stays visible without re-entering any lock-taking
             // subsystem.
-            const char* id_name = LockdepClassName(id);
-            const char* held_name = LockdepClassName(held);
-            arch::SerialWrite("[W] lockdep : inversion detected newly-acquired=");
-            arch::SerialWrite(id_name != nullptr ? id_name : "<unnamed>");
-            arch::SerialWrite(" vs already-held=");
-            arch::SerialWrite(held_name != nullptr ? held_name : "<unnamed>");
-            arch::SerialWrite("\n");
+            WriteLockdepLine(kInversionPrefix, LockdepClassName(id), kInversionMid, LockdepClassName(held));
             // One-shot-per-class-pair symbolized backtrace. An
             // inversion's class names alone rarely identify the
             // offending path (many call sites take the same lock);
@@ -723,6 +777,27 @@ void LockdepRegisterCanonicalClasses()
     LockdepRegisterClass(kLockClassFat32, "fat32", LockKind::Sleep);
     LockdepRegisterClass(kLockClassExfat, "exfat", LockKind::Sleep);
     LockdepRegisterClass(kLockClassCompositor, "compositor", LockKind::Sleep);
+    // IPC / process / service-ingress / workpool classes.
+    LockdepRegisterClass(kLockClassHandleTable, "handle-table", LockKind::Spin);
+    LockdepRegisterClass(kLockClassObjectTransfer, "object-transfer", LockKind::Spin);
+    LockdepRegisterClass(kLockClassChannelCore, "channel-core", LockKind::Spin);
+    LockdepRegisterClass(kLockClassChannelEpoch, "channel-epoch", LockKind::Spin);
+    LockdepRegisterClass(kLockClassMessageRing, "message-ring", LockKind::Spin);
+    LockdepRegisterClass(kLockClassServiceDirectory, "service-directory", LockKind::Spin);
+    LockdepRegisterClass(kLockClassServiceEndpointOwner, "service-endpoint-owner", LockKind::Spin);
+    LockdepRegisterClass(kLockClassServiceEndpointIngress, "service-endpoint-ingress", LockKind::Spin);
+    LockdepRegisterClass(kLockClassServiceControlIngress, "service-control-ingress", LockKind::Spin);
+    LockdepRegisterClass(kLockClassJob, "job", LockKind::Spin);
+    LockdepRegisterClass(kLockClassThreadGroup, "thread-group", LockKind::Spin);
+    LockdepRegisterClass(kLockClassResourceDomain, "resource-domain", LockKind::Spin);
+    LockdepRegisterClass(kLockClassNamedKObjects, "named-kobjects", LockKind::Spin);
+    LockdepRegisterClass(kLockClassProcLinuxSigqueue, "proc-linux-sigqueue", LockKind::Spin);
+    LockdepRegisterClass(kLockClassProcLinuxCwd, "proc-linux-cwd", LockKind::Spin);
+    LockdepRegisterClass(kLockClassProcSecurityState, "proc-security-state", LockKind::Spin);
+    LockdepRegisterClass(kLockClassProcDllLoad, "proc-dll-load", LockKind::Sleep);
+    LockdepRegisterClass(kLockClassProcWin32Heap, "proc-win32-heap", LockKind::Sleep);
+    LockdepRegisterClass(kLockClassWorkPoolLane, "workpool-lane", LockKind::Sleep);
+    LockdepRegisterClass(kLockClassWorkPoolInner, "workpool-inner", LockKind::Sleep);
 }
 
 void LockdepReset()

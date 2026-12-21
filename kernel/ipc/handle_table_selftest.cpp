@@ -4,10 +4,12 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "debug/probes.h"
 #include "ipc/kevent.h"
 #include "log/klog.h"
 #include "proc/process.h"
 #include "sched/sched.h"
+#include "sync/lockdep.h"
 #include "util/types.h"
 
 namespace duetos::ipc
@@ -46,6 +48,15 @@ void Init(SelfTestObject* object, KObjectType type = KObjectType::Test)
 {
     *object = SelfTestObject{};
     KObjectInit(&object->base, type, &DestroySelfTestObject);
+}
+
+inline void ClassifyHandleTable(HandleTable& table)
+{
+#if !defined(DUETOS_HOST_TEST)
+    table.lock.class_id = sync::kLockClassHandleTable;
+#else
+    (void)table;
+#endif
 }
 
 Handle InsertFull(HandleTable& table, SelfTestObject* object)
@@ -199,6 +210,8 @@ void HandleTableSelfTest()
 
     HandleTable table_a{};
     HandleTable table_b{};
+    ClassifyHandleTable(table_a);
+    ClassifyHandleTable(table_b);
     SelfTestObject original{};
     Init(&original);
 
@@ -257,6 +270,7 @@ void HandleTableSelfTest()
     // may publish; abort and drain consume the invisible row without touching
     // caller-owned KObject references.
     HandleTable publication_table{};
+    ClassifyHandleTable(publication_table);
     auto reserved = HandleTableReserve(publication_table, KObjectType::Test, kHandleRightRead | kHandleRightDestroy);
     Expect(reserved.has_value() && HandleTableReservationIsValid(reserved.value()), "publication reservation failed");
     const HandleTableReservation publication_ticket = reserved.value();
@@ -275,6 +289,7 @@ void HandleTableSelfTest()
     Expect(!HandleTablePublish(publication_table, wrong_nonce, &publication_object.base).has_value(),
            "wrong reservation nonce published");
     HandleTable other_table{};
+    ClassifyHandleTable(other_table);
     Expect(!HandleTablePublish(other_table, publication_ticket, &publication_object.base).has_value(),
            "cross-table reservation published");
     Expect(!HandleTablePublish(publication_table, publication_ticket, &wrong_type.base).has_value() &&
@@ -306,6 +321,7 @@ void HandleTableSelfTest()
            "reservation abort was not exact and single-use");
 
     HandleTable terminal_reservation{};
+    ClassifyHandleTable(terminal_reservation);
     terminal_reservation.slots[1].generation = kHandleGenerationMax - 1;
     terminal_reservation.next_free_hint = 0;
     auto terminal_reserved = HandleTableReserve(terminal_reservation, KObjectType::Test, kHandleRightDestroy);
@@ -316,6 +332,7 @@ void HandleTableSelfTest()
            "terminal reservation generation did not retire");
 
     HandleTable drain_reservation{};
+    ClassifyHandleTable(drain_reservation);
     auto drain_ticket = HandleTableReserve(drain_reservation, KObjectType::Test, kHandleRightDestroy);
     SelfTestObject drain_object{};
     Init(&drain_object);
@@ -330,6 +347,8 @@ void HandleTableSelfTest()
     // Retain saturation must not publish an unbacked destination slot.
     HandleTable saturated_src{};
     HandleTable saturated_dst{};
+    ClassifyHandleTable(saturated_src);
+    ClassifyHandleTable(saturated_dst);
     SelfTestObject saturated{};
     Init(&saturated);
     const Handle saturated_handle = InsertFull(saturated_src, &saturated);
@@ -343,6 +362,7 @@ void HandleTableSelfTest()
 
     // Terminal generations retire rather than wrap.
     HandleTable terminal{};
+    ClassifyHandleTable(terminal);
     terminal.slots[1].generation = kHandleGenerationMax - 1;
     terminal.next_free_hint = 0;
     SelfTestObject terminal_obj{};
@@ -354,6 +374,7 @@ void HandleTableSelfTest()
 
     // Fixed-capacity and terminal drain behavior.
     HandleTable full{};
+    ClassifyHandleTable(full);
     SelfTestObject objects[kHandleTableCapacity]{};
     for (u32 i = 1; i < kHandleTableCapacity; ++i)
     {
@@ -379,6 +400,18 @@ void HandleTableSelfTest()
            "post-drain insert succeeded");
     KObjectRelease(&after_drain.base);
     HandleTableDrain(full); // idempotent
+
+#if defined(DUETOS_LOCK_ORDER_AUDIT)
+    // handle_table.h contract: no KObject retain/release/destroy under
+    // table.lock. Lockdep only reports cycles, so pin the forbidden
+    // one-direction edge explicitly.
+    if (sync::LockdepHasEdge(sync::kLockClassHandleTable, sync::kLockClassKObject))
+    {
+        arch::SerialWrite("[selftest:handle-table] FAIL lockdep edge handle-table->kobject recorded\n");
+        KBP_PROBE_V(debug::ProbeId::kBootSelftestFail, 0x48544B4FULL);
+        return;
+    }
+#endif
 
     arch::SerialWrite("[ipc] handle-table v2 self-test OK\n");
 }
@@ -429,6 +462,7 @@ void HandleRightsSelfTest()
     Expect(KObjectTypeName(KObjectType::ServiceEndpoint)[0] == 's', "ServiceEndpoint type name missing");
 
     HandleTable port_table{};
+    ClassifyHandleTable(port_table);
     SelfTestObject port{};
     Init(&port, KObjectType::MessagePort);
     auto port_insert = HandleTableInsert(port_table, &port.base, port_empty);
@@ -458,6 +492,8 @@ void HandleRightsSelfTest()
     // without Duplicate cannot be duplicated or generation-replaced.
     HandleTable endpoint_table{};
     HandleTable endpoint_destination{};
+    ClassifyHandleTable(endpoint_table);
+    ClassifyHandleTable(endpoint_destination);
     SelfTestObject endpoint{};
     Init(&endpoint, KObjectType::ServiceEndpoint);
     auto endpoint_forbidden_insert =
@@ -515,6 +551,7 @@ void HandleRightsSelfTest()
     Expect(endpoint.destroyed == 1, "ServiceEndpoint rights test did not destroy exactly once");
 
     HandleTable file_table{};
+    ClassifyHandleTable(file_table);
     SelfTestObject file{};
     Init(&file, KObjectType::File);
     auto file_insert = HandleTableInsert(file_table, &file.base, user_file);
@@ -528,6 +565,7 @@ void HandleRightsSelfTest()
     Expect(HandleTableRemove(file_table, file_handle).has_value(), "File rights cleanup failed");
 
     HandleTable table{};
+    ClassifyHandleTable(table);
     SelfTestObject event{};
     Init(&event, KObjectType::Event);
     const u64 initial = kHandleRightDuplicate | kHandleRightDestroy | kHandleRightWait | kHandleRightSignal;
@@ -574,6 +612,8 @@ void HandleTableContentionSelfTest()
 {
     arch::SerialWrite("[ipc] handle-table contention self-test: close/reuse/lookup/duplicate\n");
     g_contention = HandleContentionState{};
+    ClassifyHandleTable(g_contention.source);
+    ClassifyHandleTable(g_contention.duplicates);
 
     // Force every allocation through row 1 so each of the 1000 closes
     // immediately reuses the same physical row with a new generation.
@@ -619,6 +659,7 @@ void HandleTableContentionSelfTest()
     // callback open and prove a follower cannot return merely because the
     // owner detached all rows; Closed is published only after callbacks end.
     g_drain_contention = DrainContentionState{};
+    ClassifyHandleTable(g_drain_contention.table);
     KObjectInit(&g_drain_contention.object.base, KObjectType::Test, &DrainContentionDestroy);
     Expect(HandleTableInsert(g_drain_contention.table, &g_drain_contention.object.base,
                              TypeAllowedRights(KObjectType::Test))

@@ -18638,3 +18638,25 @@ Rejected:
 Rejected:
 - Accepting `fat_offset == 1` or missing sector 11 checksums for synthetic test disks: would keep real malformed VBRs mountable.
 - Editing `kernel/subsystems/linux/syscall_file.cpp` in this lane: reserved for Wave 7B `L10b`, which should switch `kLinuxFdBackingExfat` reads to `ExfatReadPathPinned`.
+### Host-side lockdep allowlist gate over `lockdep panic on` (2026-12-21, L31-lockdep)
+
+Keep the in-kernel lockdep detector advisory (`g_promote_to_panic = false`) and emit inversion, kind-cross, and class-id collision records in a single `SerialWrite` (`WriteLockdepLine`, `__attribute__((noinline, cold))`). Enforce them host-side through one shared parser (`tools/test/lockdep-pairs.sh`) and allowlist (`tools/test/lockdep-allowlist.txt`, containing only `selftest-A selftest-B` and `kind-cross selftest-sleep-D selftest-spin-C`), wired into `profile-boot-smoke.sh`, `ctest-boot-smoke.sh`, `boot-log-analyze.sh`, `boot-determinism-sweep.sh`, and `fat32-concurrent.sh`, with `--require "selftest-A selftest-B"` on `+selftests` boots that reach `bringup-complete`. Rejects torn inversion lines, unregistered `'?'` allowlist entries, unallowlisted kind-cross pairs, and class-id collisions; pinned by `tools/test/lockdep-gate-test.sh` in `ci-guards` and `tests/host/CMakeLists.txt`.
+
+Rejected:
+- Flipping `g_promote_to_panic = true` in CI smoke flavors: halts on the first pair (hiding subsequent pairs in the same run) and breaks deliberate self-test inversions unless special-cased in-kernel.
+- Leaving `kind-cross` violations advisory: sleep-under-spin is the same deadlock class as an AB-BA cycle and is now gated with exact `(sleep, spin)` pair matching.
+
+### Per-type shared lockdep classes for per-instance IPC/service/WorkPool locks (2026-12-21, L31-lockdep)
+
+Allocate canonical class IDs `0x1E..0x31` (below the `0x40..0xFF` self-test scratch range; `kLockClassCgroup = 0x1C` already landed) for IPC, process, service-ingress, and WorkPool locks, using one shared class per per-instance lock type (`HandleTable`, `ObjectTransferTable`, `ChannelCore`, `MessageRing`, `ServiceDirectory`, `ServiceEndpointOwner`, `ServiceEndpointIngressState`, `ServiceControlIngressState`, `WorkPoolLane`, `WorkPoolInner`) plus per-process locks (`dll_load_lock`, `win32_heap_lock`, `linux_sigqueue_lock`, `linux_cwd_lock`, `security_state_lock`). Enforced by `tools/test/lockdep-class-contract.sh` (unique IDs `< 0x40`, registered in `lockdep.cpp`, referenced by owning TU, no `kLockClassUnclassified` regressions at covered init sites) and runtime `LockdepHasEdge` checks in `NamedKObjectSelfTest`, `HandleTableSelfTest`, and `WorkPoolSelfTest`.
+
+Rejected:
+- Per-instance dynamic class ID allocation: `kLockClassMax = 256` cannot hold one class per live handle table, channel, or ring. Same-class nesting is skipped by `lockdep.cpp`, so cross-instance ordering stays enforced by subsystem contract (documented in `lockdep.h`).
+
+### Keep `sched::WorkPool` as a documented kernel library (2026-12-21, L31-lockdep)
+
+Retain `sched::WorkPool` (`kernel/sched/workpool.{h,cpp}`) as a documented, lockdep-classified kernel library backing the `percpu-counter` SMP self-test, preserving the PR #503 `lane.lock -> inner` nesting fix in `TryPushToLane` / `TryPopFromLane` and its host sanitizer coverage (`tests/host/test_workpool_ubsan.cpp`). Remove the dead `WorkPoolLane::not_full` condvar, fix the inverted `head`/`tail` invariant comment, emit `[workpool-selftest] PASS` (gated by `boot-log-analyze.sh`), and report `(SMP half skipped)` when `percpu_counter` skips the SMP half.
+
+Rejected:
+- Deleting `WorkPool`: breaks the `percpu-counter` SMP self-test and removes a tested, lockdep-verified SMP work-queue primitive.
+- Wiring an unrelated production consumer (e.g. `klog-persist` offload) inside L31: expands blast radius outside the lane's owned files.

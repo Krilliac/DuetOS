@@ -15,10 +15,12 @@
 // registry core alone (DUETOS_HOST_TEST), against KObject + SpinLock shims.
 #if !defined(DUETOS_HOST_TEST)
 #include "arch/x86_64/serial.h"
+#include "debug/probes.h"
 #include "ipc/kevent.h"
 #include "ipc/kmutex.h"
 #include "ipc/ksemaphore.h"
 #include "log/klog.h"
+#include "sync/lockdep.h"
 #endif
 
 namespace duetos::ipc
@@ -28,7 +30,12 @@ namespace
 {
 
 constinit NamedKObjectTable<KObject*> g_table = {};
+#if defined(DUETOS_HOST_TEST)
 constinit ::duetos::sync::SpinLock g_table_lock = {};
+#else
+constinit ::duetos::sync::SpinLock g_table_lock = {
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = ::duetos::sync::kLockClassNamedKObjects};
+#endif
 
 u8 ToTypeTag(KObjectType type)
 {
@@ -151,6 +158,20 @@ void NamedKObjectSelfTest()
         KObjectRelease(obj);
         return;
     }
+
+#if defined(DUETOS_LOCK_ORDER_AUDIT)
+    // Register/Find retain the object while g_table_lock is held, so the
+    // named-kobjects -> kobject edge MUST be in the lockdep graph. If it is
+    // missing, the namespace lock has fallen out of lockdep coverage again.
+    if (!::duetos::sync::LockdepHasEdge(::duetos::sync::kLockClassNamedKObjects, ::duetos::sync::kLockClassKObject))
+    {
+        ::duetos::arch::SerialWrite("[selftest:named-kobj] FAIL lockdep edge named-kobjects->kobject not recorded\n");
+        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x4E4B4C44ULL);
+        KObjectRelease(found);
+        KObjectRelease(obj);
+        return;
+    }
+#endif
 
     // 3. Cross-domain and global isolation: sibling scope and the Global\ namespace
     //    must not observe scope A's local registration.

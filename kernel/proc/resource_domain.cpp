@@ -12,6 +12,9 @@
 
 #include "proc/resource_domain.h"
 
+#if !defined(DUETOS_HOST_TEST)
+#include "sync/lockdep.h"
+#endif
 #include "sync/spinlock.h"
 
 namespace duetos::core
@@ -71,7 +74,12 @@ struct ResourceChannelChargeRow
 constinit ResourceDomainRow g_resource_domains[kResourceDomainCapacity]{};
 constinit ResourceSectionChargeRow g_section_charges[kResourceSectionChargeCapacity]{};
 constinit ResourceChannelChargeRow g_channel_charges[kResourceChannelChargeCapacity]{};
+#if defined(DUETOS_HOST_TEST)
 constinit sync::SpinLock g_resource_domain_lock{};
+#else
+constinit sync::SpinLock g_resource_domain_lock{
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassResourceDomain};
+#endif
 
 ResourceDomainRow* ResolveDomainExactLocked(ResourceDomainKey key)
 {

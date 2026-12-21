@@ -224,6 +224,19 @@ if [[ ${timed_out} -eq 1 ]]; then
     echo "smoke: observation window closed at the ${DUETOS_TIMEOUT:-${DEFAULT_INNER_TIMEOUT}} s budget (expected: this boot has no completion sentinel)"
 fi
 
+# Lock-order gate (shared with profile-boot-smoke.sh). An inversion /
+# kind-cross / class collision on a clean boot path is a real bug:
+# exit 1, never retried.
+LOCKDEP_GATE_ARGS=()
+LOCKDEP_BANNER="$(grep -aF '[boot] DuetOS build flavor:' "${SERIAL_LOG}" | head -1 || true)"
+if [[ "${LOCKDEP_BANNER}" == *"+selftests"* ]] && grep -aqF 'boot : metrics bringup-complete' "${SERIAL_LOG}"; then
+    LOCKDEP_GATE_ARGS=(--require "selftest-A selftest-B")
+fi
+if ! bash "${REPO_ROOT}/tools/test/lockdep-pairs.sh" --check "${SERIAL_LOG}" ${LOCKDEP_GATE_ARGS[@]+"${LOCKDEP_GATE_ARGS[@]}"}; then
+    echo "FAIL: lockdep gate (non-allowlisted inversion / kind-cross / class collision) log=${SERIAL_LOG}" >&2
+    exit 1
+fi
+
 # Expected signatures — every ring3 smoke probe prints its own
 # line. See kernel/proc/ring3_smoke.cpp.
 expected=(

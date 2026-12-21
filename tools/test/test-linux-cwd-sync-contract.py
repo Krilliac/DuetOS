@@ -137,7 +137,7 @@ class LinuxCwdSyncContractTests(unittest.TestCase):
             "p->linux_cwd_lock.next_ticket = 0",
             "p->linux_cwd_lock.now_serving = 0",
             "p->linux_cwd_lock.owner_cpu = 0xFFFFFFFFu",
-            "p->linux_cwd_lock.class_id = sync::kLockClassUnclassified",
+            "p->linux_cwd_lock.class_id = sync::kLockClassProcLinuxCwd",
             "p->linux_cwd[0] =",
             "return p",
         )
