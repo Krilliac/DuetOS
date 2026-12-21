@@ -10,6 +10,7 @@
 #include "proc/credentials.h"
 #include "proc/linux_sigqueue.h"
 #include "proc/resource_domain.h"
+#include "proc/tls_layout_gate.h"
 #include "proc/user_stack.h"
 #include "sched/sched.h"
 #include "subsystems/linux/linux_caps.h"
@@ -627,6 +628,13 @@ struct Process
         // NUL-terminated. Widened from 64 to 256 bytes so real Linux library
         // paths (/lib/x86_64-linux-gnu/..., /tmp/...) never truncate.
         char path[256];
+
+        // Canonical root-jailed Linux path as resolved at open (always starts
+        // with '/' when set), used to key fs::file_times overlays on backends
+        // whose `path` holds a volume-relative or backend-translated string
+        // (FAT32 leaf, custom-root RamVol, exFAT/ext4/NTFS). Empty for legacy
+        // descriptors or backends whose `path` is already canonical.
+        char times_path[256];
 
         // Per-slot identity epoch. Every publish and detach advances this
         // counter while `linux_fd_lock` is held; zero is never published and
@@ -1555,6 +1563,14 @@ struct Process
     u32 tls_module_count;
     u32 _static_tls_pad;
     TlsModuleDesc tls_modules[kTlsMaxModules];
+    // Runtime static-TLS layout gate (proc/tls_layout_gate.h) and, per
+    // Win32 thread slot, the row `generation` whose TEB/TLS build last
+    // committed through it. Both guarded by static_tls_lock, NOT
+    // win32_thread_lock: the gate code takes the two one after the other and
+    // never nests them. A commit gen that differs from the row's current
+    // generation (slot reused, or not yet committed) means "not committed".
+    TlsLayoutGate tls_layout;
+    u64 win32_thread_tls_commit_gen[kWin32ThreadCap];
 
     // Win32 VirtualAlloc arena — backs VirtualAlloc /
     // VirtualFree / VirtualProtect / SYS_VMAP / fiber stacks.
@@ -1985,6 +2001,13 @@ struct Process
     static constexpr u64 kLinuxShmArenaBase = 0x70000000ULL;
     u64 linux_shm_cursor;
 
+    // Linux umask(2): 0 = never set (= 022), else kLinuxUmaskStoredBit |
+    // (mask & 0777). Access only via LinuxProcessUmask / LinuxUmaskExchange
+    // (subsystems/linux/syscall_internal.h). CLONE_THREAD siblings share it,
+    // fork copies it, execve keeps it. No default initializer: ProcessCreate
+    // zero-fills the struct.
+    u32 linux_umask_raw;
+
     // Unified per-process kernel-object handle table (plan A3).
     // Replaces the per-type `win32_*` arrays incrementally — for
     // now the table is empty by default and the existing arrays
@@ -2136,6 +2159,14 @@ struct Process
     // no manifest present, AsInvoker, DPI-unaware). The canonical
     // type lives in `kernel/loader/manifest.h`.
     ManifestInfo manifest;
+
+    // Win32 DPI awareness (subsystems/win32/dpi_awareness_policy.h): low 2
+    // bits = value (0 unaware, 1 system, 2 per-monitor, 3 per-monitor V2),
+    // 0x80 = locked (fixed by the manifest or the first Set* API). Seeded in
+    // SpawnPeCommon from `manifest` before the process is published; after
+    // that it is read and CASed only through SYS_WIN32_DPI_AWARENESS
+    // (dpi_syscall.cpp), with __atomic builtins.
+    u8 win32_dpi_state = 0;
 
     u64 refcount;
 };
@@ -2637,9 +2668,15 @@ u32 ProcessWin32SectionViewCount(const Process* owner);
 /// holds `owner->vm_transaction_lock`; the preceding sole-Task scheduler gate
 /// also excludes a concurrent current-process SysV syscall. Any non-Free
 /// Section view transaction blocks exec, as does every live SysV SHM
-/// attachment; whole-AS owned-page
-/// replacement must never leave either owner's PTEs or lifetime records behind.
+/// attachment, Vulkan borrowed mapping, or memfd MAP_SHARED mapping; whole-AS
+/// owned-page replacement must never leave any owner's PTEs or lifetime records
+/// behind.
 bool ProcessHasBorrowedUserMappings(const Process* owner);
+
+/// Same as ProcessHasBorrowedUserMappings, excluding Linux memfd MAP_SHARED
+/// claims. Used by Linux DoExecve, which explicitly tears down memfd mappings
+/// inside its exec transaction.
+bool ProcessHasNonMemfdBorrowedUserMappings(const Process* owner);
 
 /// Encode/decode the positive, generation-tagged Win32 Process handle ABI.
 /// Decode validates the exact low-tag band before applying a nospec mask.

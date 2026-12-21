@@ -59,13 +59,13 @@ struct LinuxPosixClock
 // before the request is read. MONOTONIC_RAW, the COARSE clocks,
 // THREAD_CPUTIME_ID (clock_thread has no nsleep) and clock fds
 // (clock_posix_dynamic has no nsleep) have no nsleep op; the alarm clocks
-// report -EOPNOTSUPP without an RTC wake device. The dynamic CPU-time clocks
-// reach posix_cpu_nsleep after the request is read (LinuxCpuClockNanosleepRc).
+// report -EOPNOTSUPP without an RTC wake device. PROCESS_CPUTIME_ID
+// (process_cpu_nsleep) sleeps on the caller's process CPU clock; the dynamic
+// CPU-time clocks reach posix_cpu_nsleep after the request is read
+// (LinuxCpuClockNanosleepRc). Both sleep until the clock reaches the
+// deadline (LinuxCpuSleepLoop).
 // (glibc's clock_nanosleep wrapper itself answers EINVAL for
 // CLOCK_THREAD_CPUTIME_ID; the raw syscall is -EOPNOTSUPP.)
-// GAP: sleeping on PROCESS_CPUTIME_ID reports -EOPNOTSUPP (Linux
-// process_cpu_nsleep arms a CPU timer) — revisit when a caller needs CPU-time
-// sleeps; timer_create already covers that clock axis.
 inline LinuxPosixClock LinuxClassifyPosixClock(u64 raw_clockid)
 {
     const i64 clockid = static_cast<i64>(static_cast<i32>(static_cast<u32>(raw_clockid)));
@@ -93,7 +93,7 @@ inline LinuxPosixClock LinuxClassifyPosixClock(u64 raw_clockid)
     }
     const LinuxCpuClockId cpu = LinuxDecodeCpuClock(raw_clockid);
     if (cpu.kind == LinuxClockKind::ProcessCpu)
-        return LinuxPosixClock{LinuxClockAxis::ProcessCpu, cpu, 0, clockid >= 0 ? kEOPNOTSUPP : 0, clockid < 0};
+        return LinuxPosixClock{LinuxClockAxis::ProcessCpu, cpu, 0, 0, clockid < 0};
     if (cpu.kind == LinuxClockKind::ThreadCpu)
         return LinuxPosixClock{LinuxClockAxis::ThreadCpu, cpu, 0, clockid >= 0 ? kEOPNOTSUPP : 0, clockid < 0};
     // Negative ids that decode to no CPU clock are clock fds (low bits 3).
@@ -103,18 +103,17 @@ inline LinuxPosixClock LinuxClassifyPosixClock(u64 raw_clockid)
 
 // clock_nanosleep on a dynamic CPU-time clock (Linux posix_cpu_nsleep), once
 // the request has been read. A per-thread clock naming pid 0 or the caller's
-// own tid is -EINVAL first; then a clock naming no live target the caller may
-// use (`target_ok` false: a missing pid / tid, or a thread outside the
-// caller's thread group) is -EINVAL.
-// GAP: a valid process or sibling-thread CPU clock reports -EOPNOTSUPP
-// (Linux arms a CPU timer and sleeps) — revisit with CPU-time sleeps.
+// own tid is -EINVAL first (it cannot advance while its thread sleeps); then
+// a clock naming no live target the caller may use (`target_ok` false) is
+// -EINVAL. Otherwise 0: the caller sleeps until that clock reaches the
+// deadline.
 inline i64 LinuxCpuClockNanosleepRc(const LinuxCpuClockId& cpu, u64 caller_tid, bool target_ok)
 {
     if (cpu.kind == LinuxClockKind::ThreadCpu && (cpu.id == 0 || cpu.id == caller_tid))
         return kEINVAL;
     if (!target_ok)
         return kEINVAL;
-    return kEOPNOTSUPP;
+    return 0;
 }
 
 // struct timespec -> ns, saturating at ~0. Precondition: the caller already
@@ -143,6 +142,101 @@ inline u64 LinuxNsToTicksCeil(u64 ns, u64 tick_ns)
 inline u64 LinuxAbsSleepRemainingNs(u64 abs_ns, u64 now_ns)
 {
     return abs_ns > now_ns ? abs_ns - now_ns : 0;
+}
+
+// CPU-clock sleep deadline on the clock's own axis: TIMER_ABSTIME takes the
+// request as is; a relative request starts at the reading `now_ns`
+// (saturating, so a huge request sleeps until a signal instead of wrapping).
+inline u64 LinuxCpuSleepDeadlineNs(u64 req_ns, u64 now_ns, bool abstime)
+{
+    if (abstime)
+        return req_ns;
+    constexpr u64 kMax = ~static_cast<u64>(0);
+    return req_ns > kMax - now_ns ? kMax : now_ns + req_ns;
+}
+
+// Wall ns a CPU-clock sleep blocks before re-reading the clock. A clock that
+// advances at most `max_rate` CPU ns per wall ns cannot pass the deadline
+// during (deadline - now) / max_rate wall ns. At least one tick (CPU time is
+// charged per tick); 0 = deadline reached; max_rate 0 counts as 1.
+inline u64 LinuxCpuSleepStepNs(u64 deadline_ns, u64 now_ns, u64 max_rate, u64 tick_ns)
+{
+    if (now_ns >= deadline_ns)
+        return 0;
+    const u64 rate = max_rate == 0 ? 1 : max_rate;
+    const u64 step = (deadline_ns - now_ns) / rate;
+    return step < tick_ns ? tick_ns : step;
+}
+
+enum class LinuxCpuClockSample : u8
+{
+    Alive = 0,  // target is live; *out holds current CPU ns
+    Exited = 1, // target exited; *out holds final terminal CPU ns
+    Gone = 2,   // target vanished with no terminal sample available
+};
+
+// Coherent terminal sampling for a process CPU clock: read counters, then
+// acquire-load lifecycle; if Exited is observed, re-read counters AFTER that
+// acquire load so final ticks accumulated before Exited publication are never
+// missed and mislabeled terminal.
+template <typename ReadClockNs, typename IsExited>
+LinuxCpuClockSample LinuxSampleProcessCpuClock(ReadClockNs read_ns, IsExited is_exited, u64* out_v)
+{
+    u64 v = read_ns();
+    if (is_exited())
+    {
+        v = read_ns();
+        *out_v = v;
+        return LinuxCpuClockSample::Exited;
+    }
+    *out_v = v;
+    return LinuxCpuClockSample::Alive;
+}
+
+struct LinuxCpuSleepOutcome
+{
+    i64 rc;     // 0 = clock reached the deadline; kEINTR = signal / cancellation first
+    u64 rem_ns; // CPU ns still to sleep when rc == kEINTR
+};
+
+// Linux do_cpu_nanosleep loop. sleep_wall(ns) blocks ~ns of wall time and
+// returns true when a signal / cancellation ended it early; read_clock(&v)
+// returns Alive with current reading, Exited with the target's final terminal
+// reading (so a target that crossed the deadline and exited before the next
+// poll still completes with 0, and one that exited early reports an exact
+// remainder instead of a stale pre-exit value), or Gone if no terminal sample
+// exists. A signal after the clock crossed the deadline still reports 0.
+template <typename ReadClock, typename SleepWall, typename WaitSignal>
+LinuxCpuSleepOutcome LinuxCpuSleepLoop(u64 now, u64 deadline, u64 max_rate, u64 tick_ns, ReadClock read_clock,
+                                       SleepWall sleep_wall, WaitSignal wait_signal)
+{
+    for (;;)
+    {
+        const u64 step = LinuxCpuSleepStepNs(deadline, now, max_rate, tick_ns);
+        if (step == 0)
+            return LinuxCpuSleepOutcome{0, 0};
+        bool interrupted = sleep_wall(step);
+        u64 after = 0;
+        const LinuxCpuClockSample sample = read_clock(&after);
+        if (sample == LinuxCpuClockSample::Alive || sample == LinuxCpuClockSample::Exited)
+        {
+            if (after > now)
+                now = after;
+        }
+        if (now >= deadline)
+            return LinuxCpuSleepOutcome{0, 0};
+        if (sample != LinuxCpuClockSample::Alive)
+        {
+            if (!interrupted)
+            {
+                wait_signal();
+                interrupted = true;
+            }
+            return LinuxCpuSleepOutcome{kEINTR, deadline - now};
+        }
+        if (interrupted)
+            return LinuxCpuSleepOutcome{kEINTR, deadline - now};
+    }
 }
 
 } // namespace duetos::subsystems::linux::internal

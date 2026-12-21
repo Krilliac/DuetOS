@@ -508,7 +508,7 @@ void FramebufferTeardown()
     // Present hook + the init guard. Re-init re-arms the hook
     // through whatever backend (virtio-gpu, etc.) registers
     // again on its own restart path.
-    g_present_hook = nullptr;
+    __atomic_store_n(&g_present_hook, static_cast<FramebufferPresentFn>(nullptr), __ATOMIC_RELEASE);
     g_init_called = false;
     SerialWrite("[video/fb] teardown — surface offline\n");
 }
@@ -678,7 +678,7 @@ constinit FramebufferPresentFn g_present_hook = nullptr;
 
 void FramebufferSetPresentHook(FramebufferPresentFn fn)
 {
-    g_present_hook = fn;
+    __atomic_store_n(&g_present_hook, fn, __ATOMIC_RELEASE);
 }
 
 void FramebufferPresent()
@@ -708,7 +708,8 @@ void FramebufferPresent()
             dirty_pixels = static_cast<u64>(d.w) * d.h;
         }
     }
-    if (g_present_hook != nullptr)
+    const FramebufferPresentFn present_hook = __atomic_load_n(&g_present_hook, __ATOMIC_ACQUIRE);
+    if (present_hook != nullptr)
     {
         if (g_damage_rect_count > 0)
         {
@@ -717,14 +718,14 @@ void FramebufferPresent()
             // near-fullscreen host transfer (the D1 flicker).
             for (u32 i = 0; i < g_damage_rect_count; ++i)
             {
-                g_present_hook(g_bands.bands[i]);
+                present_hook(g_bands.bands[i]);
             }
         }
         else
         {
             // Single-rect path: first frame, coalesced large repaint,
             // or a clean frame (d.valid == false -> hook skips).
-            g_present_hook(d);
+            present_hook(d);
         }
     }
     // Stats track every present pass — including the no-hook case

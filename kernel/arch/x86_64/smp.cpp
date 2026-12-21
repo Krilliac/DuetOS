@@ -164,11 +164,10 @@ inline void WriteMsrKernelGsBase(u64 value)
 
 // Forward decl from subsystems/linux/syscall_entry.S. The SYSCALL
 // instruction's MSR_LSTAR (0xC0000082) must point at this stub on
-// every CPU that can issue a SYSCALL. The native-ABI retarget
-// (`arch::SyscallRetargetForAbi`) flips LSTAR between this and
-// `native_syscall_entry` on a per-task ABI-crossing context switch;
-// the initial value is the Linux entry to match the BSP-side
-// `linux::SyscallInit` ordering.
+// every CPU that can issue a SYSCALL. LSTAR is never retargeted:
+// SYSCALL is a Linux-ABI-only gate (`arch::SyscallInstrAbiPermitted`
+// refuses every other process), and the value matches the BSP-side
+// `linux::SyscallInit` so the runtime checker's LSTAR baseline holds.
 extern "C" void linux_syscall_entry();
 
 // Mirror of `linux::SyscallInit`'s per-CPU SYSCALL/SYSRET MSR setup
@@ -183,7 +182,7 @@ extern "C" void linux_syscall_entry();
 //                                so SYSRET derives user CS = 0x10+16 = 0x1B
 //                                with RPL=3 and SS = 0x10+8  = 0x18 with RPL=3.
 //   IA32_LSTAR   (0xC0000082) — 64-bit SYSCALL entry RIP. Linux
-//                                stub by default; retargeted per task.
+//                                stub on every CPU; never retargeted.
 //   IA32_SFMASK  (0xC0000084) — RFLAGS bits cleared on SYSCALL entry:
 //                                IF (bit 9) so the entry runs with
 //                                interrupts off, DF (bit 10) for SysV

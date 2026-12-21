@@ -209,14 +209,19 @@ VkResult VkAllocateDescriptorSets(VkDevice dev, VkDescriptorPool pool, u32 count
             return VkResult::ErrorOutOfHostMemory;
         }
         DescriptorSetRecord& dsr = g_desc_set_data[slot];
+        dsr = DescriptorSetRecord{};
         dsr.pool = pool;
         dsr.layout = layouts[i];
-        dsr.writes = 0;
-        for (u32 b = 0; b < kMaxDescriptorBindings; ++b)
+        const auto& lrec = g_desc_set_layout_data[SlotOf(layouts[i], kDescSetLayoutBase)];
+        for (u32 lb = 0; lb < lrec.binding_count && lb < kMaxDescriptorBindings; ++lb)
         {
-            dsr.bindings[b].type = 0;
-            dsr.bindings[b].handle = 0;
-            dsr.bindings[b].sampler_handle = 0;
+            const u32 bidx = lrec.bindings[lb].binding;
+            if (bidx < kMaxDescriptorBindings && lrec.bindings[lb].count > 0u)
+            {
+                dsr.declared_mask |= (1u << bidx);
+                dsr.declared_types[bidx] = static_cast<u32>(lrec.bindings[lb].type);
+                dsr.bindings[bidx].type = static_cast<u32>(lrec.bindings[lb].type);
+            }
         }
         out[i] = HandleFor(kDescSetBase, slot);
         ++pool_rec.sets_allocated;
@@ -292,24 +297,73 @@ VkResult VkUpdateDescriptorSet(VkDescriptorSet set, u32 binding, VkDescriptorTyp
 }
 
 VkResult VkUpdateDescriptorSets(VkDevice dev, u32 write_count, const VkWriteDescriptorSet* writes, u32 copy_count,
-                                const void* copies)
+                                const VkCopyDescriptorSet* copies)
 {
     (void)dev;
-    (void)copies;
     if (write_count == 0 && copy_count == 0)
         return VkResult::Success;
-    if (write_count > 0 && writes == nullptr)
+    if ((write_count > 0 && writes == nullptr) || (copy_count > 0 && copies == nullptr))
         return VkResult::ErrorInitializationFailed;
-    // Copy-from-set (VkCopyDescriptorSet) is accepted but not
-    // tracked — there's no shader-visible state to copy.  This
-    // matches the spec's "no observable side effect" path for a
-    // copy that the implementation chooses to no-op.
+    // Vulkan applies every write first, then every copy, in array order.
     for (u32 i = 0; i < write_count; ++i)
     {
         const VkResult r = VkUpdateDescriptorSetSampled(writes[i].dstSet, writes[i].dstBinding, writes[i].type,
                                                         writes[i].resourceHandle, writes[i].samplerHandle);
         if (r != VkResult::Success)
             return r;
+    }
+    const u64 caller = CurrentOwnerPid();
+    for (u32 i = 0; i < copy_count; ++i)
+    {
+        const VkCopyDescriptorSet& c = copies[i];
+        if (!HandleInRange(c.srcSet, kDescSetBase) || !HandleInRange(c.dstSet, kDescSetBase))
+            return VkResult::ErrorInitializationFailed;
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        const u32 src_slot = SlotOf(c.srcSet, kDescSetBase);
+        const u32 dst_slot = SlotOf(c.dstSet, kDescSetBase);
+        // Validate the whole range (live sets, bounds, declared bindings and
+        // matching descriptor types) before touching the destination so a bad
+        // copy never leaves it half-written. The subtractions cannot wrap:
+        // the `>=` binding checks short-circuit first.
+        if (!PoolIsLiveForCaller(g_desc_set_pool, src_slot, caller) ||
+            !PoolIsLiveForCaller(g_desc_set_pool, dst_slot, caller) || c.srcBinding >= kMaxDescriptorBindings ||
+            c.dstBinding >= kMaxDescriptorBindings || c.descriptorCount > kMaxDescriptorBindings - c.srcBinding ||
+            c.descriptorCount > kMaxDescriptorBindings - c.dstBinding)
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return VkResult::ErrorInitializationFailed;
+        }
+        if (c.descriptorCount == 0u)
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            continue;
+        }
+        const auto& src_rec = g_desc_set_data[src_slot];
+        auto& dst_rec = g_desc_set_data[dst_slot];
+        for (u32 k = 0; k < c.descriptorCount; ++k)
+        {
+            const u32 sb = c.srcBinding + k;
+            const u32 db = c.dstBinding + k;
+            if ((src_rec.declared_mask & (1u << sb)) == 0u || (dst_rec.declared_mask & (1u << db)) == 0u ||
+                src_rec.declared_types[sb] != dst_rec.declared_types[db])
+            {
+                sync::SpinLockRelease(g_vk_lock, flags);
+                return VkResult::ErrorInitializationFailed;
+            }
+        }
+        // Stage through a local copy so an overlapping range inside one set
+        // behaves like memmove.
+        DescriptorBinding staged[kMaxDescriptorBindings];
+        for (u32 k = 0; k < c.descriptorCount; ++k)
+        {
+            staged[k] = src_rec.bindings[c.srcBinding + k];
+            staged[k].type = dst_rec.declared_types[c.dstBinding + k];
+        }
+        for (u32 k = 0; k < c.descriptorCount; ++k)
+            dst_rec.bindings[c.dstBinding + k] = staged[k];
+        ++dst_rec.writes;
+        ++g_descriptor_writes;
+        sync::SpinLockRelease(g_vk_lock, flags);
     }
     return VkResult::Success;
 }

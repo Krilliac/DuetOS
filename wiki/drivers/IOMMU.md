@@ -342,6 +342,9 @@ is eligible (Intel, `iommu=off`, failed enable).
   (`kVtdFaultIrqBurstPerPoll`): past the burst `VtdHandleFaultIrq` sets the
   unit's FECTL.IM and stops draining it, and `VtdFaultPoll` unmasks and
   drains (`[vtd] fault irq storm: ...`, `VtdFaultIrqThrottleCount`).
+  `VtdArmFaultIrqOnMmio` holds `g_fectl_lock` across its full arm sequence
+  (mask -> `FEADDR`/`FEUADDR`/`FEDATA` -> drain -> clear throttle & unmask)
+  so a concurrent `VtdFaultPoll` cannot unmask `FECTL.IM` mid-arm.
   Host test: `tests/host/test_vtd_fault_irq_ratelimit.cpp`.
 - Proof: `tests/host/test_amdvi_event_irq.cpp` and
   `IOMMU_VENDOR=amd IOMMU_STRICT=1 IOMMU_FAULT_PROBE=1 tools/test/iommu-smoke.sh`
@@ -407,11 +410,13 @@ resolved over the device table by `pci::PciDmaAlias`).
 - A detach that fails keeps the claim (ids reserved, re-attach `Busy`), so
   a retried detach finds it and releases it once both domains are gone (a
   domain already destroyed counts as gone). When the own domain was
-  destroyed and only the alias destroy failed, the claim stops answering to
-  the handle as a live DMA handle (the value is kept only for the retry):
-  the 16-bit domain-id cursor may hand that id to another function, whose
-  maps must not be mirrored into the leftover alias domain and whose detach
-  must release its own claim. The retry then destroys the alias domain only.
+  destroyed and only the alias destroy failed (or the post-detach flush
+  failed after releasing the unified slot), the claim stops answering to
+  the handle as a live DMA handle (`handle = 0`, saved in `retry_handle`),
+  and `AllocUnifiedDomainIdLocked` (under `g_alias_lock -> g_domain_registry_lock`)
+  keeps every pending `retry_handle` out of rotation until that claim is
+  retired. No unrelated attach can collide with the pending handle, and the
+  retry resolves unambiguously to the pending claim.
 - A fault on an alias id is reported under the owning function's driver tag,
   and `IommuLastFaultFor(<own id>)` also finds a fault on the claimed alias
   id (the AHCI DMA fault probe looks faults up by the HBA's own id).

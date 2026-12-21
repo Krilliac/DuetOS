@@ -150,6 +150,18 @@ const GpuInfo& Gpu(u64 index)
     return g_mock_gpus[static_cast<usize>(index)];
 }
 
+// GpuSnapshot is the lock-checked reader the kernel uses outside GpuInit;
+// here it reads the same fake table.
+bool GpuSnapshot(u64 index, GpuInfo* out, u64* count_out)
+{
+    if (count_out != nullptr)
+        *count_out = GpuCount();
+    if (out == nullptr || index >= GpuCount())
+        return false;
+    *out = Gpu(index);
+    return true;
+}
+
 void ProbeFirmwareBlob(const char*, const char*, const char*) {}
 
 } // namespace duetos::drivers::gpu

@@ -265,6 +265,18 @@ the closest existing smoke before adding a new one.
 | `mini_browser` | composite HTTP + UI demo (uses winhttp + windowing) |
 | `windows_kill` | real-world MSVC PE (~80 KB, 52 imports across 6 DLLs, SEH + TLS + resources) |
 
+### virtio-gpu display smokes (own ISO, `-vga virtio`)
+
+These build a single-entry ISO around the built kernel with their own
+cmdline and boot QEMU with a virtio display device (the default boot
+smoke uses Bochs VBE, which never reaches the virtio-gpu driver). Run by
+hand or from a lane; they are not part of `ctest-boot-smoke.sh`.
+
+| Script | Proves |
+|---|---|
+| `tools/test/gpu-restart-stress-smoke.sh` | cmdline `gpu-restart-stress=1`: 16 `drivers/gpu` domain restarts while one task flushes under `CompositorLock` and another switches mode and DPMS. Expects `[gpu-domain-selftest] PASS (... DPMS replayed ...)` and `[gpu-restart-stress] PASS ... scanout=virtio`; fails on `controlq poisoned`, a panic, or a FAIL / SKIP line. |
+| `tools/test/virtio-gpu-multihead-smoke.sh` | `-device virtio-vga,max_outputs=2`: expects `[display] heads=2 connected=1 primary=virtio-0`. A headless QEMU enables one output, so the second head's connect / mirror path is host-tested only. |
+
 ## Adding a New Smoke
 
 There is no `userland/apps/CMakeLists.txt`. Smokes are compiled by
@@ -396,10 +408,10 @@ dedicated script:
   `userland/apps/top_page_probe` checks the user VA ceiling through Linux
   `mmap`/`mremap`, runs a `syscall` that ends exactly at the ceiling
   (`[smoke] top-page-syscall OK`) and then falls through to
-  `0x7FFFFFFFF000` once (one expected ring-3 #PF kill); the Linux and the
-  native syscall stubs' return gates each meet an injected
-  `frame->rip = 2^47` (SIGSEGV `SI_KERNEL` to a ring-3 handler, and a
-  cancelled task). `tools/test/top-page-verdict.py` drops only the
+  `0x7FFFFFFFF000` once (one expected ring-3 #PF kill); the Linux SYSCALL
+  stub and shared IDT (`isr_common` / `int 0x80`) return gates each meet
+  an injected `frame->rip = 2^47` (SIGSEGV `SI_KERNEL` to a ring-3
+  handler, and a cancelled native task). `tools/test/top-page-verdict.py` drops only the
   announced kill record (task `top-page-probe`, `#PF`,
   rip = cr2 = `0x7ffffffff000`), runs the unchanged strict verifier on the
   rest, and requires every leg's evidence line. CI: the `tool-smokes`

@@ -51,6 +51,7 @@
 #include "diag/kdbg.h"
 #include "diag/kpath.h"
 #include "diag/soft_lockup.h"
+#include "sched/exited_task_cpu_table.h"
 #include "sched/loadavg.h"
 #include "sched/mlfq_policy.h"
 #include "sched/pi_policy.h"
@@ -332,6 +333,13 @@ struct Task
     // Written by the owning CPU's tick handler; read with relaxed atomics.
     u64 utime_ticks;
     u64 stime_ticks;
+    // Terminal CPU-clock publication flag: 0 while live, release-stored to 1
+    // in SchedExitTerminal after arch::Cli() freezes utime_ticks/stime_ticks
+    // (never mutated non-atomically). Acquire-loaded by
+    // SchedTaskCpuTicksForOwner before reading utime_ticks/stime_ticks so
+    // terminal samples are data-race-free without mixing atomic and non-atomic
+    // accesses on Task::state.
+    u8 cpu_clock_exited;
     u32 syscall_service_depth;
     // Exit-to-user work bits (kTaskUserWork*): set by this CPU's timer tick
     // for the task it interrupted, consumed (atomic exchange) by the task's
@@ -5278,6 +5286,17 @@ u64 SchedNowTicks()
 namespace
 {
 
+constinit ExitedTaskCpuTable g_exited_task_cpu_table = {};
+
+void RecordExitedTaskCpuTicksLocked(const Task* task)
+{
+    if (task == nullptr || task->process == nullptr)
+        return;
+    const u64 ut = __atomic_load_n(&task->utime_ticks, __ATOMIC_ACQUIRE);
+    const u64 st = __atomic_load_n(&task->stime_ticks, __ATOMIC_ACQUIRE);
+    g_exited_task_cpu_table.RecordExit(task->id, task->process->pid, ut, st);
+}
+
 [[noreturn]] void SchedExitTerminal(TaskTerminalContext context)
 {
     KLOG_INFO("sched", "SchedExitTerminal: task entering termination path");
@@ -5339,6 +5358,10 @@ namespace
     // safe for a user-mode SYS_EXIT that recorded the same code earlier.
     core::ProcessPublishWin32ThreadExit(self->process, self->id, PendingKillExitCode(self));
     self->state = TaskState::Dead;
+    // Interrupts are masked (arch::Cli above), so utime_ticks / stime_ticks are
+    // frozen. Release-publish cpu_clock_exited so SchedTaskCpuTicksForOwner's
+    // acquire load establishes happens-before with the final CPU counters.
+    __atomic_store_n(&self->cpu_clock_exited, u8{1}, __ATOMIC_RELEASE);
     __atomic_fetch_add(&g_tasks_exited, 1, __ATOMIC_RELAXED);
     SchedCpuDecLive();
     KBP_PROBE_V(::duetos::debug::ProbeId::kThreadExit, self->id);
@@ -5371,6 +5394,7 @@ namespace
     // any subsequent switch), so no cross-CPU race on the slot
     // itself.
     sync::IrqFlags exit_flags = sync::SpinLockAcquire(g_sched_lock);
+    RecordExitedTaskCpuTicksLocked(self);
     cpu::PerCpu* pcpu = cpu::CurrentCpu();
     KASSERT(pcpu != nullptr && pcpu->ctxsw_dying_task_to_zombie == nullptr, "sched",
             "SchedExitTerminal found null PerCpu or occupied ctxsw_dying_task_to_zombie slot");
@@ -9370,6 +9394,55 @@ bool SchedTaskCpuTicksById(u64 target_tid, u64* utime_out, u64* stime_out)
     if (stime_out != nullptr)
         *stime_out = __atomic_load_n(&hit->stime_ticks, __ATOMIC_RELAXED);
     return true;
+}
+
+void SchedCpuClockWaiterRegister(ExitedTaskCpuWaiter* waiter, u64 target_tid, const core::Process* owner)
+{
+    if (!cpu::BspInstalled() || waiter == nullptr || owner == nullptr)
+        return;
+    sync::SpinLockGuard guard(g_sched_lock);
+    g_exited_task_cpu_table.RegisterWaiter(waiter, target_tid, owner->pid);
+}
+
+void SchedCpuClockWaiterUnregister(ExitedTaskCpuWaiter* waiter)
+{
+    if (!cpu::BspInstalled() || waiter == nullptr)
+        return;
+    sync::SpinLockGuard guard(g_sched_lock);
+    g_exited_task_cpu_table.UnregisterWaiter(waiter);
+}
+
+bool SchedTaskCpuTicksForOwner(u64 target_tid, const core::Process* owner, u64* utime_out, u64* stime_out,
+                               bool* alive_out, const ExitedTaskCpuWaiter* waiter)
+{
+    if (!cpu::BspInstalled() || owner == nullptr)
+    {
+        return false;
+    }
+    sync::SpinLockGuard guard(g_sched_lock);
+    const Task* hit = FindTaskByTidLocked(target_tid);
+    if (hit != nullptr)
+    {
+        if (hit->process != owner)
+            return false;
+        // Acquire-load terminal flag BEFORE reading counters so observing
+        // exited synchronizes-with SchedExitTerminal's release store after Cli().
+        const bool dead = (__atomic_load_n(&hit->cpu_clock_exited, __ATOMIC_ACQUIRE) != 0);
+        if (utime_out != nullptr)
+            *utime_out = __atomic_load_n(&hit->utime_ticks, __ATOMIC_ACQUIRE);
+        if (stime_out != nullptr)
+            *stime_out = __atomic_load_n(&hit->stime_ticks, __ATOMIC_ACQUIRE);
+        if (alive_out != nullptr)
+            *alive_out = !dead;
+        return true;
+    }
+    if (g_exited_task_cpu_table.LookupExited(target_tid, owner->pid, waiter, utime_out, stime_out))
+    {
+        if (alive_out != nullptr)
+            *alive_out = false;
+        return true;
+    }
+    return false;
 }
 
 bool SchedThreadExistsByTid(u64 target_tid)

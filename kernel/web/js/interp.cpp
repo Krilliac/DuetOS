@@ -665,20 +665,7 @@ Result<JsValue> EvalBinaryOp(Interp& I, Op op, JsValue a, JsValue b)
         int cmp = 0;
         if (a.type == JsType::String && b.type == JsType::String)
         {
-            const JsString* x = a.as.str;
-            const JsString* y = b.as.str;
-            const u32 m = x->len < y->len ? x->len : y->len;
-            cmp = 0;
-            for (u32 i = 0; i < m; ++i)
-            {
-                if (x->data[i] != y->data[i])
-                {
-                    cmp = static_cast<unsigned char>(x->data[i]) < static_cast<unsigned char>(y->data[i]) ? -1 : 1;
-                    break;
-                }
-            }
-            if (cmp == 0)
-                cmp = x->len < y->len ? -1 : (x->len > y->len ? 1 : 0);
+            cmp = CompareStringsUtf16(a.as.str, b.as.str);
         }
         else
         {

@@ -565,8 +565,11 @@ void TestReinitWiring()
     EXPECT_FALSE(Contains(quiesce, "reinit_attempts, kBlkReinitMaxAttempts"));
     EXPECT_TRUE(Contains(reinit, "reset_unconfirmed"));
     EXPECT_FALSE(Contains(submit, "reset_unconfirmed"));
-    const std::string detach = FunctionBody(src, "bool VirtioBlkDetach(");
+    const std::string detach = FunctionBody(src, "VirtioDetachResult VirtioBlkDetach(");
     EXPECT_TRUE(Contains(detach, "reinit_busy"));
+    EXPECT_FALSE(Contains(detach, "WaitQueueBlockTimeout("));
+    EXPECT_TRUE(Contains(detach, "QuiesceDevice(&g_blk, /*wait_for_quiesced=*/false)"));
+    EXPECT_TRUE(Contains(detach, "VirtioDetachResult::Busy"));
 }
 
 // DP-19c: the polling branch of the completion wait must not spin on `pause`.

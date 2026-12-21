@@ -195,12 +195,21 @@ void DisplayBodyBounds(u32 y, u32 h, u32* body_y0, u32* body_y1, u32* view_h)
     *view_h = (*body_y1 > *body_y0) ? (*body_y1 - *body_y0) : 0U;
 }
 
+// Head list under the DPMS line: a caption plus one row per registered
+// display connector (0 px when the topology has none). Read live, so the
+// sections below move when a display is plugged or unplugged.
+u32 DisplayHeadListHeight()
+{
+    const u32 heads = duetos::drivers::gpu::DisplayConnectorCount();
+    return (heads == 0U) ? 0U : (14U + heads * 12U);
+}
+
 u32 AeroStudioVirtualY()
 {
     using duetos::drivers::gpu::DisplayModeCount;
     using duetos::drivers::gpu::DisplayModesetAvailable;
     const u32 mode_rows = DisplayModesetAvailable() ? (DisplayModeCount() + 2U) : 1U;
-    return kModeListVirtualY + mode_rows * 12U + 28U;
+    return kModeListVirtualY + mode_rows * 12U + 28U + DisplayHeadListHeight();
 }
 
 u32 LangA11yVirtualY()
@@ -945,6 +954,42 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
     AppendStr(line, sizeof(line), &o, "  (B blank / W wake / Y standby / U suspend)");
     line[o] = '\0';
     draw_scrolled_line(cur_vy, ChromeTextRole::Caption, x, line, dim);
+    cur_vy += 14U;
+
+    // Connected displays, from the kernel connector topology (fed live by
+    // the virtio-gpu head bridge). Read-only: secondary heads mirror the
+    // primary; there is no per-head layout to edit yet.
+    {
+        const duetos::drivers::gpu::DisplayTopologySnapshot topo = duetos::drivers::gpu::DisplayGetTopologySnapshot();
+        if (topo.registered_count != 0U)
+        {
+            o = 0;
+            AppendStr(line, sizeof(line), &o, "DISPLAYS: ");
+            AppendDec(line, sizeof(line), &o, topo.connected_count);
+            AppendStr(line, sizeof(line), &o, " connected");
+            if (topo.connected_count > 1U)
+                AppendStr(line, sizeof(line), &o, " (mirrored)");
+            line[o] = '\0';
+            draw_scrolled_line(cur_vy, ChromeTextRole::Caption, x, line, dim);
+            cur_vy += 14U;
+            u32 ordinal = 0U;
+            for (u32 i = 0U; i < duetos::drivers::gpu::kDisplayMaxConnectors; ++i)
+            {
+                const duetos::drivers::gpu::DisplayConnector* conn =
+                    duetos::drivers::gpu::DisplayTopologyGetConnector(duetos::drivers::gpu::DisplayTopologyGlobal(), i);
+                if (conn == nullptr || !conn->registered)
+                    continue;
+                ++ordinal;
+                duetos::drivers::gpu::DisplayConnectorTiming active{};
+                const bool connected = duetos::drivers::gpu::DisplayConnectorModeInfo(i, &active, nullptr);
+                (void)duetos::drivers::gpu::DisplayFormatHeadLine(line, sizeof(line), ordinal, connected,
+                                                                  connected && topo.primary_index == i, active.width,
+                                                                  active.height, "Display", "disconnected", "primary");
+                draw_scrolled_line(cur_vy, ChromeTextRole::Body, x + 8U, line, connected ? fg : dim);
+                cur_vy += 12U;
+            }
+        }
+    }
 
     // Scrollable Duet Aero Studio section below DPMS: 2 Aero preset cards + 4 ShellStyleConfig toggles.
     {
@@ -1471,7 +1516,8 @@ bool Key(char c)
     using duetos::drivers::gpu::DisplayModeAt;
     using duetos::drivers::gpu::DisplayModeCount;
     using duetos::drivers::gpu::DisplayModesetAvailable;
-    using duetos::drivers::gpu::DisplaySetMode;
+    using duetos::drivers::gpu::DisplaySetModeDetailed;
+    using duetos::drivers::gpu::DisplaySetModeResult;
     using duetos::drivers::gpu::DpmsSetState;
     using duetos::drivers::gpu::DpmsState;
 
@@ -1511,12 +1557,15 @@ bool Key(char c)
             // still live (reset-scanout is allocation-safe).
             g_prev_w = fb.width;
             g_prev_h = fb.height;
-            if (DisplaySetMode(m.width, m.height))
+            const DisplaySetModeResult mode_res = DisplaySetModeDetailed(m.width, m.height);
+            if (mode_res == DisplaySetModeResult::kApplied || mode_res == DisplaySetModeResult::kAppliedDegradedMirrors)
             {
                 g_pending = true;
                 g_revert_deadline_ticks =
                     ::duetos::arch::TimerTicks() + kRevertSeconds * ::duetos::arch::kTickFrequencyHz;
-                duetos::drivers::video::NotifyShow("resolution applied — press K to keep");
+                duetos::drivers::video::NotifyShow(mode_res == DisplaySetModeResult::kAppliedDegradedMirrors
+                                                       ? "resolution applied (mirror degraded) — press K to keep"
+                                                       : "resolution applied — press K to keep");
             }
             else
             {

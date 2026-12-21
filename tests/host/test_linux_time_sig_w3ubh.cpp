@@ -31,6 +31,7 @@
 #include "fs/duetfs.h"
 #include "fs/fat32.h"
 #include "proc/process.h"
+#include "sched/exited_task_cpu_table.h"
 #include "sched/sched.h"
 #include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/linux_time_rules.h"
@@ -63,6 +64,20 @@ u64 g_mono_ns = 0;
 u64 g_wall_ns = 0;
 // Interruptible-wait model.
 u32 g_wait_calls = 0;
+// Extra fake CPU ticks every CPU clock reads (C1 sleeps).
+u64 g_cpu_bonus_ticks = 0;
+// LinuxInterruptibleWait advances the fake CPU clocks too.
+bool g_cpu_follow_wait = false;
+bool g_sib_alive = true;
+bool g_other_proc_exited = false;
+u64 g_sib_exit_bonus_ticks = 0;
+bool g_sib_exit_on_wait = false;
+bool g_other_proc_exit_on_wait = false;
+bool g_other_proc_race_on_lifecycle = false;
+u64 g_other_proc_race_bonus = 0;
+u32 g_sib_exit_intervening_exits = 0;
+u32 g_legacy_tid_clock_calls = 0;
+duetos::sched::ExitedTaskCpuTable g_exit_table{};
 u64 g_last_wait_ticks = 0;       // deadline - now of the last wait
 i64 g_wall_step_once = 0;        // added to the wall clock during the next wait
 u64 g_interrupt_after = 0;       // != 0: the wait ends Interrupted after this many ticks
@@ -134,6 +149,18 @@ void ResetAll()
     g_mono_ns = 100 * kSec;
     g_wall_ns = 1000 * kSec;
     g_wait_calls = 0;
+    g_cpu_bonus_ticks = 0;
+    g_cpu_follow_wait = false;
+    g_sib_alive = true;
+    g_other_proc_exited = false;
+    g_sib_exit_bonus_ticks = 0;
+    g_sib_exit_on_wait = false;
+    g_other_proc_exit_on_wait = false;
+    g_other_proc_race_on_lifecycle = false;
+    g_other_proc_race_bonus = 0;
+    g_sib_exit_intervening_exits = 0;
+    g_legacy_tid_clock_calls = 0;
+    g_exit_table = duetos::sched::ExitedTaskCpuTable{};
     g_last_wait_ticks = 0;
     g_wall_step_once = 0;
     g_interrupt_after = 0;
@@ -251,24 +278,59 @@ u64 CurrentTaskId()
 // another process (e.g. a Win32 or native task). CPU ticks: 5 user + 1 system.
 void SchedCurrentTaskCpuTicks(u64* utime_out, u64* stime_out)
 {
-    *utime_out = 5;
+    *utime_out = 5 + g_cpu_bonus_ticks;
     *stime_out = 1;
 }
 bool SchedTaskBelongsToProcessByTid(u64 target_tid, const core::Process* process)
 {
+    ++g_legacy_tid_clock_calls;
+    if (target_tid == 8 && !g_sib_alive)
+        return false;
     return process == &g_proc && (target_tid == 7 || target_tid == 8);
 }
 bool SchedTaskCpuTicksById(u64 target_tid, u64* utime_out, u64* stime_out)
 {
+    ++g_legacy_tid_clock_calls;
+    if (target_tid == 8 && !g_sib_alive)
+        return false;
     if (target_tid != 7 && target_tid != 8 && target_tid != 99)
         return false;
-    *utime_out = 5;
+    *utime_out = 5 + g_cpu_bonus_ticks;
     *stime_out = 1;
+    return true;
+}
+void SchedCpuClockWaiterRegister(ExitedTaskCpuWaiter* waiter, u64 target_tid, const core::Process* owner)
+{
+    if (waiter == nullptr || owner == nullptr)
+        return;
+    g_exit_table.RegisterWaiter(waiter, target_tid, owner->pid);
+}
+void SchedCpuClockWaiterUnregister(ExitedTaskCpuWaiter* waiter)
+{
+    g_exit_table.UnregisterWaiter(waiter);
+}
+bool SchedTaskCpuTicksForOwner(u64 target_tid, const core::Process* owner, u64* utime_out, u64* stime_out,
+                               bool* alive_out, const ExitedTaskCpuWaiter* waiter)
+{
+    if (owner != &g_proc || (target_tid != 7 && target_tid != 8))
+        return false;
+    if (target_tid == 8 && !g_sib_alive)
+    {
+        if (!g_exit_table.LookupExited(target_tid, owner->pid, waiter, utime_out, stime_out))
+            return false;
+        if (alive_out != nullptr)
+            *alive_out = false;
+        return true;
+    }
+    *utime_out = 5 + g_cpu_bonus_ticks;
+    *stime_out = 1;
+    if (alive_out != nullptr)
+        *alive_out = true;
     return true;
 }
 core::Process* SchedFindProcessByPidRetained(u64 target_pid)
 {
-    return target_pid == 42 ? &g_other_proc : nullptr;
+    return (target_pid == 42 && !g_other_proc_exited) ? &g_other_proc : nullptr;
 }
 u64 SchedKillByProcess(core::Process*, u32)
 {
@@ -325,10 +387,26 @@ bool ProcessMayDebug(const Process*, const Process*)
     return true;
 }
 void ProcessRelease(Process*) {}
+ProcessLifecycleState ProcessLifecycleLoad(const Process* p)
+{
+    if (p == &g_other_proc && g_other_proc_race_on_lifecycle && g_wait_calls >= 1)
+    {
+        // Deterministic B3 race: target advances final CPU ticks AND publishes
+        // Exited BETWEEN SleepCpuClock's first ProcessLinuxCpuTimes read and
+        // this acquire lifecycle load.
+        g_other_proc_race_on_lifecycle = false;
+        g_cpu_bonus_ticks += g_other_proc_race_bonus;
+        g_other_proc_exited = true;
+        return ProcessLifecycleState::Exited;
+    }
+    if (p == &g_other_proc && g_other_proc_exited)
+        return ProcessLifecycleState::Exited;
+    return ProcessLifecycleState::Published;
+}
 void ProcessLinuxCpuTimes(const Process*, LinuxCpuTimes* out)
 {
     *out = LinuxCpuTimes{};
-    out->utime_ticks = 5;
+    out->utime_ticks = 5 + g_cpu_bonus_ticks;
     out->stime_ticks = 1;
 }
 i64 ProcessLinuxSignalSend(Process*, const LinuxSigInfo& info, u64 target_tid, bool, bool* queued_out)
@@ -518,6 +596,23 @@ LinuxWaitResult LinuxInterruptibleWait(core::Process*, u64 deadline_tick)
         result = LinuxWaitResult::Interrupted;
     }
     g_ticks += advance;
+    if (g_cpu_follow_wait)
+        g_cpu_bonus_ticks += advance;
+    if (g_sib_exit_on_wait)
+    {
+        g_sib_exit_on_wait = false;
+        g_cpu_bonus_ticks += g_sib_exit_bonus_ticks;
+        g_sib_alive = false;
+        g_exit_table.RecordExit(8, g_proc.pid, 5 + g_cpu_bonus_ticks, 1);
+        for (u32 i = 0; i < g_sib_exit_intervening_exits; ++i)
+            g_exit_table.RecordExit(1000ULL + i, 999ULL, 1, 0);
+    }
+    if (g_other_proc_exit_on_wait)
+    {
+        g_other_proc_exit_on_wait = false;
+        g_cpu_bonus_ticks += g_sib_exit_bonus_ticks;
+        g_other_proc_exited = true;
+    }
     g_mono_ns += advance * kTick;
     g_wall_ns += advance * kTick;
     g_wall_ns = static_cast<u64>(static_cast<i64>(g_wall_ns) + g_wall_step_once);
@@ -608,7 +703,10 @@ void LinuxAlarmCheckAndRaise(core::Process*)
 #include "bh_boottime_now.inc"
 #include "bh_sleep_relative.inc"
 #include "bh_read_sleep_request.inc"
+#include "bh_copy_rem_out.inc"
 #include "bh_sleep_relative_rem.inc"
+#include "bh_cpu_clock_max_rate.inc"
+#include "bh_sleep_cpu_clock.inc"
 #include "bh_clock_gettime.inc"
 #include "bh_nanosleep.inc"
 #include "bh_clock_getres.inc"
@@ -682,7 +780,7 @@ void TestTimeRules()
     const Row rows[] = {
         {0, LinuxClockAxis::Wall, 0, 0},
         {1, LinuxClockAxis::Monotonic, 0, 0},
-        {2, LinuxClockAxis::ProcessCpu, 0, kEOPNOTSUPP},
+        {2, LinuxClockAxis::ProcessCpu, 0, 0},
         {3, LinuxClockAxis::ThreadCpu, 0, kEOPNOTSUPP}, // clock_thread has no nsleep op
         {4, LinuxClockAxis::Monotonic, 0, kEOPNOTSUPP},
         {5, LinuxClockAxis::Wall, 0, kEOPNOTSUPP},
@@ -798,7 +896,6 @@ void TestClockNanosleep()
     EXPECT_EQ(DoClockNanosleep(4, 0, U(&rel), 0), kEOPNOTSUPP);
     EXPECT_EQ(DoClockNanosleep(5, 0, U(&rel), 0), kEOPNOTSUPP);
     EXPECT_EQ(DoClockNanosleep(8, kLinuxTimerAbstime, U(&rel), 0), kEOPNOTSUPP);
-    EXPECT_EQ(DoClockNanosleep(2, 0, U(&rel), 0), kEOPNOTSUPP);
     EXPECT_EQ(g_wait_calls, 0u);
     EXPECT_EQ(DoClockNanosleep(1, 0, U(kBadUser), 0), kEFAULT);
     Ts neg{-1, 0};
@@ -807,7 +904,7 @@ void TestClockNanosleep()
     // Dynamic CPU clocks (posix_cpu_nsleep): the request is read first; a
     // per-thread clock naming pid 0 or the caller's own tid (7) is -EINVAL; a
     // thread outside the caller's group (99) or a missing pid is -EINVAL; a
-    // valid process / sibling-thread clock is the documented -EOPNOTSUPP GAP.
+    // valid process / sibling-thread clock sleeps (TestCpuClockSleep).
     ResetAll();
     const auto cpu = [](u64 id, bool perthread)
     { return static_cast<u64>(static_cast<i64>(LinuxMakeCpuClockId(id, perthread, 2))); };
@@ -816,11 +913,307 @@ void TestClockNanosleep()
     EXPECT_EQ(DoClockNanosleep(cpu(7, true), 0, U(&rel), 0), kEINVAL);
     EXPECT_EQ(DoClockNanosleep(cpu(99, true), 0, U(&rel), 0), kEINVAL);
     EXPECT_EQ(DoClockNanosleep(cpu(1234, true), 0, U(&rel), 0), kEINVAL);
-    EXPECT_EQ(DoClockNanosleep(cpu(8, true), 0, U(&rel), 0), kEOPNOTSUPP);
     EXPECT_EQ(DoClockNanosleep(cpu(777, false), 0, U(&rel), 0), kEINVAL);
-    EXPECT_EQ(DoClockNanosleep(cpu(42, false), 0, U(&rel), 0), kEOPNOTSUPP);
-    EXPECT_EQ(DoClockNanosleep(cpu(0, false), 0, U(&rel), 0), kEOPNOTSUPP);
     EXPECT_EQ(g_wait_calls, 0u);
+}
+
+// C1: clock_nanosleep on CPU-time clocks sleeps until the clock reaches the
+// deadline instead of reporting -EOPNOTSUPP.
+void TestCpuClockSleep()
+{
+    const Ts canary{0x5A5A, 0x5A5A};
+    Ts rel{0, 35'000'000};
+    Ts rem = canary;
+    // PROCESS_CPUTIME_ID (static id 2), relative: polls once per tick until the
+    // process clock (which advances with wall time here) passes 35 ms.
+    ResetAll();
+    g_cpu_follow_wait = true;
+    EXPECT_EQ(DoClockNanosleep(2, 0, U(&rel), U(&rem)), 0);
+    EXPECT_EQ(g_wait_calls, 4u);
+    EXPECT_EQ(rem.sec, canary.sec); // rem is written only when interrupted
+
+    // A sibling thread's CPU clock advances at most 1 CPU ns per wall ns, so a
+    // single wall sleep of the whole remainder (4 ticks) suffices.
+    ResetAll();
+    g_cpu_follow_wait = true;
+    const u64 sib = static_cast<u64>(static_cast<i64>(LinuxMakeCpuClockId(8, true, 2)));
+    EXPECT_EQ(DoClockNanosleep(sib, 0, U(&rel), 0), 0);
+    EXPECT_EQ(g_wait_calls, 1u);
+    EXPECT_EQ(g_last_wait_ticks, 4u);
+
+    // A dynamic process clock naming this process.
+    ResetAll();
+    g_cpu_follow_wait = true;
+    const u64 self_proc = static_cast<u64>(static_cast<i64>(LinuxMakeCpuClockId(0, false, 2)));
+    EXPECT_EQ(DoClockNanosleep(self_proc, 0, U(&rel), 0), 0);
+    EXPECT_EQ(g_wait_calls, 4u);
+
+    // Interrupted relative sleep: -EINTR, rem = CPU time still to sleep.
+    ResetAll();
+    g_cpu_follow_wait = true;
+    g_interrupt_after = 1;
+    rem = canary;
+    EXPECT_EQ(DoClockNanosleep(sib, 0, U(&rel), U(&rem)), kEINTR);
+    EXPECT_EQ(rem.sec, 0);
+    EXPECT_EQ(rem.nsec, 25'000'000);
+
+    // TIMER_ABSTIME: a deadline the clock already passed returns 0 at once;
+    // a later one sleeps; rem is never written.
+    ResetAll();
+    Ts passed{0, 60'000'000};
+    rem = canary;
+    EXPECT_EQ(DoClockNanosleep(2, kLinuxTimerAbstime, U(&passed), U(&rem)), 0);
+    EXPECT_EQ(g_wait_calls, 0u);
+    EXPECT_EQ(rem.sec, canary.sec);
+    g_cpu_follow_wait = true;
+    Ts later{0, 100'000'000};
+    EXPECT_EQ(DoClockNanosleep(2, kLinuxTimerAbstime, U(&later), U(&rem)), 0);
+    EXPECT_EQ(g_wait_calls, 4u);
+    EXPECT_EQ(rem.sec, canary.sec);
+    // Interrupted absolute sleep: -EINTR, rem untouched.
+    ResetAll();
+    g_interrupt_after = 1;
+    EXPECT_EQ(DoClockNanosleep(sib, kLinuxTimerAbstime, U(&later), U(&rem)), kEINTR);
+    EXPECT_EQ(rem.sec, canary.sec);
+
+    // The raw THREAD_CPUTIME_ID stays -EOPNOTSUPP; the caller's own thread
+    // clock stays -EINVAL.
+    ResetAll();
+    EXPECT_EQ(DoClockNanosleep(3, 0, U(&rel), 0), kEOPNOTSUPP);
+    EXPECT_EQ(DoClockNanosleep(static_cast<u64>(static_cast<i64>(LinuxMakeCpuClockId(7, true, 2))), 0, U(&rel), 0),
+              kEINVAL);
+    EXPECT_EQ(g_wait_calls, 0u);
+
+    // Sibling thread crosses deadline AND exits during sleep_wall (independent
+    // of wall-time coupling): terminal ticks satisfy deadline -> returns 0
+    // immediately without falling into wait_signal() indefinitely!
+    ResetAll();
+    g_sib_exit_bonus_ticks = 4; // +40 ms > 35 ms relative request
+    g_sib_exit_on_wait = true;
+    EXPECT_EQ(DoClockNanosleep(sib, 0, U(&rel), U(&rem)), 0);
+    EXPECT_EQ(g_wait_calls, 1u); // only the single bounded sleep step; NO infinite wait_signal
+
+    // Sibling thread advances +20 ms and exits BEFORE reaching 35 ms deadline:
+    // first wait finishes normally (4 ticks < 10), then dead-target wait_signal()
+    // is interrupted and reports exact terminal remainder 15 ms (not stale 35 ms).
+    ResetAll();
+    g_sib_exit_bonus_ticks = 2; // +20 ms < 35 ms
+    g_sib_exit_on_wait = true;
+    g_interrupt_after = 10;
+    rem = canary;
+    EXPECT_EQ(DoClockNanosleep(sib, 0, U(&rel), U(&rem)), kEINTR);
+    EXPECT_EQ(g_wait_calls, 2u);
+    EXPECT_EQ(rem.sec, 0);
+    EXPECT_EQ(rem.nsec, 15'000'000);
+
+    // Foreign process clock (pid 42): target crosses deadline and exits during
+    // sleep_wall -> retained Process still exposes terminal CPU ticks -> returns 0!
+    ResetAll();
+    g_sib_exit_bonus_ticks = 4; // +40 ms > 35 ms
+    g_other_proc_exit_on_wait = true;
+    const u64 other_proc = static_cast<u64>(static_cast<i64>(LinuxMakeCpuClockId(42, false, 2)));
+    EXPECT_EQ(DoClockNanosleep(other_proc, 0, U(&rel), U(&rem)), 0);
+    EXPECT_EQ(g_wait_calls, 1u);
+
+    // B3: Process CPU-clock exit race — target advances final ticks past
+    // deadline and publishes Exited BETWEEN SleepCpuClock's first
+    // ProcessLinuxCpuTimes read and ProcessLifecycleLoad -> re-read captures
+    // terminal ticks and returns 0 without entering wait_signal()!
+    ResetAll();
+    g_other_proc_race_on_lifecycle = true;
+    g_other_proc_race_bonus = 4; // +40 ms > 35 ms
+    EXPECT_EQ(DoClockNanosleep(other_proc, 0, U(&rel), U(&rem)), 0);
+    EXPECT_EQ(g_wait_calls, 1u);
+
+    // B4: >64 intervening unrelated thread exits overwrite the entire global
+    // 64-entry ring while the sleeper is in sleep_wall -> registered waiter
+    // still delivers the target's exact terminal sample (no Gone / hang)!
+    ResetAll();
+    g_sib_exit_bonus_ticks = 4; // +40 ms > 35 ms
+    g_sib_exit_on_wait = true;
+    g_sib_exit_intervening_exits = 80; // > kRingCap (64)
+    EXPECT_EQ(DoClockNanosleep(sib, 0, U(&rel), U(&rem)), 0);
+    EXPECT_EQ(g_wait_calls, 1u);
+    EXPECT_EQ(g_exit_table.ActiveWaiterCount(), 0u); // cleanly unregistered on exit
+    // Confirm the ring really evicted tid 8 (unregistered lookup returns false).
+    {
+        u64 u_tmp = 0;
+        u64 s_tmp = 0;
+        EXPECT_TRUE(!g_exit_table.LookupExited(8, g_proc.pid, nullptr, &u_tmp, &s_tmp));
+    }
+
+    // B4 early-exit remainder across >64 intervening exits: exact terminal
+    // remainder (15 ms), never stale 35 ms!
+    ResetAll();
+    g_sib_exit_bonus_ticks = 2; // +20 ms < 35 ms
+    g_sib_exit_on_wait = true;
+    g_sib_exit_intervening_exits = 80; // > kRingCap (64)
+    g_interrupt_after = 10;
+    rem = canary;
+    EXPECT_EQ(DoClockNanosleep(sib, 0, U(&rel), U(&rem)), kEINTR);
+    EXPECT_EQ(g_wait_calls, 2u);
+    EXPECT_EQ(rem.sec, 0);
+    EXPECT_EQ(rem.nsec, 15'000'000);
+    EXPECT_EQ(g_exit_table.ActiveWaiterCount(), 0u);
+
+    // L10 r4 B2: sibling CPU-clock reads (clock_gettime and clock_nanosleep
+    // initial check) MUST route through SchedTaskCpuTicksForOwner without
+    // touching the legacy SchedTaskBelongsToProcessByTid / SchedTaskCpuTicksById
+    // helpers, and MUST reject an already-exited sibling even when its terminal
+    // ticks remain in g_exit_table.
+    ResetAll();
+    Ts ts_out{};
+    EXPECT_EQ(DoClockGetTime(sib, U(&ts_out)), 0);
+    EXPECT_EQ(g_legacy_tid_clock_calls, 0u);
+    g_sib_alive = false;
+    g_exit_table.RecordExit(8, g_proc.pid, 9, 2);
+    EXPECT_EQ(DoClockGetTime(sib, U(&ts_out)), kEINVAL);
+    EXPECT_EQ(DoClockNanosleep(sib, 0, U(&rel), 0), kEINVAL);
+    EXPECT_EQ(g_legacy_tid_clock_calls, 0u);
+
+    // L10 r4 B4: intrusive stack-owned waiter list supports >32 concurrent
+    // sleepers with zero fixed cap and preserves every waiter's terminal ticks
+    // across >64 intervening exits that completely overwrite the recent ring.
+    ResetAll();
+    constexpr u32 kManyWaiters = 48;
+    duetos::sched::ExitedTaskCpuWaiter many[kManyWaiters]{};
+    for (u32 i = 0; i < kManyWaiters; ++i)
+        g_exit_table.RegisterWaiter(&many[i], 100ULL + i, g_proc.pid);
+    EXPECT_EQ(g_exit_table.ActiveWaiterCount(), kManyWaiters);
+    for (u32 i = 0; i < kManyWaiters; ++i)
+        g_exit_table.RecordExit(100ULL + i, g_proc.pid, 10ULL + i, 20ULL + i);
+    for (u32 i = 0; i < 80; ++i)
+        g_exit_table.RecordExit(2000ULL + i, 999ULL, 1, 1);
+    for (u32 i = 0; i < kManyWaiters; ++i)
+    {
+        u64 u_got = 0;
+        u64 s_got = 0;
+        EXPECT_TRUE(g_exit_table.LookupExited(100ULL + i, g_proc.pid, &many[i], &u_got, &s_got));
+        EXPECT_EQ(u_got, 10ULL + i);
+        EXPECT_EQ(s_got, 20ULL + i);
+    }
+    // Unregister in mixed order (even indices then odd indices) to exercise head/mid/tail unlink.
+    for (u32 i = 0; i < kManyWaiters; i += 2)
+        g_exit_table.UnregisterWaiter(&many[i]);
+    EXPECT_EQ(g_exit_table.ActiveWaiterCount(), kManyWaiters / 2);
+    for (u32 i = 1; i < kManyWaiters; i += 2)
+        g_exit_table.UnregisterWaiter(&many[i]);
+    EXPECT_EQ(g_exit_table.ActiveWaiterCount(), 0u);
+}
+
+void TestCpuSleepArithmetic()
+{
+    constexpr u64 kT = 10'000'000;
+    constexpr u64 kMax = ~static_cast<u64>(0);
+    EXPECT_EQ(LinuxCpuSleepDeadlineNs(5'000, 1'000, false), 6'000u);
+    EXPECT_EQ(LinuxCpuSleepDeadlineNs(5'000, 1'000, true), 5'000u);
+    EXPECT_EQ(LinuxCpuSleepDeadlineNs(kMax - 10, 100, false), kMax);
+    EXPECT_EQ(LinuxCpuSleepStepNs(100, 100, 1, kT), 0u);
+    EXPECT_EQ(LinuxCpuSleepStepNs(35'000'000, 0, 1, kT), 35'000'000u);
+    EXPECT_EQ(LinuxCpuSleepStepNs(80'000'000, 0, 4, kT), 20'000'000u);
+    EXPECT_EQ(LinuxCpuSleepStepNs(35'000'000, 0, 4, kT), kT);
+    EXPECT_EQ(LinuxCpuSleepStepNs(35'000'000, 0, 0, kT), 35'000'000u);
+    EXPECT_EQ(LinuxCpuSleepStepNs(kMax, 0, kMax, kT), kT);
+}
+
+void TestCpuSleepLoop()
+{
+    constexpr u64 kT = 10'000'000;
+    {
+        u64 clk = 0;
+        int steps = 0;
+        const LinuxCpuSleepOutcome o = LinuxCpuSleepLoop(
+            0, 35'000'000, ~u64{0}, kT,
+            [&](u64* v)
+            {
+                *v = clk;
+                return LinuxCpuClockSample::Alive;
+            },
+            [&](u64)
+            {
+                clk += kT;
+                ++steps;
+                return false;
+            },
+            [] {});
+        EXPECT_EQ(o.rc, 0);
+        EXPECT_EQ(steps, 4);
+    }
+    {
+        u64 clk = 0;
+        int steps = 0;
+        const LinuxCpuSleepOutcome o = LinuxCpuSleepLoop(
+            0, 35'000'000, 1, kT,
+            [&](u64* v)
+            {
+                *v = clk;
+                return LinuxCpuClockSample::Alive;
+            },
+            [&](u64)
+            {
+                clk += kT;
+                return ++steps == 2;
+            },
+            [] {});
+        EXPECT_EQ(o.rc, kEINTR);
+        EXPECT_EQ(o.rem_ns, 15'000'000u);
+    }
+    {
+        u64 clk = 0;
+        const LinuxCpuSleepOutcome o = LinuxCpuSleepLoop(
+            0, 5'000'000, 1, kT,
+            [&](u64* v)
+            {
+                *v = clk;
+                return LinuxCpuClockSample::Alive;
+            },
+            [&](u64)
+            {
+                clk += kT;
+                return true;
+            },
+            [] {});
+        EXPECT_EQ(o.rc, 0); // a signal after the deadline was crossed still reports 0
+    }
+    {
+        // Target exited AFTER crossing deadline: returns 0 without wait_signal().
+        int waited = 0;
+        const LinuxCpuSleepOutcome o = LinuxCpuSleepLoop(
+            3'000'000, 13'000'000, 1, kT,
+            [](u64* v)
+            {
+                *v = 15'000'000;
+                return LinuxCpuClockSample::Exited;
+            },
+            [](u64) { return false; }, [&] { ++waited; });
+        EXPECT_EQ(waited, 0);
+        EXPECT_EQ(o.rc, 0);
+    }
+    {
+        // Target advanced from 3ms to 8ms and exited BEFORE 13ms deadline:
+        // waits for signal, reports exact remainder 5ms (not stale 10ms).
+        int waited = 0;
+        const LinuxCpuSleepOutcome o = LinuxCpuSleepLoop(
+            3'000'000, 13'000'000, 1, kT,
+            [](u64* v)
+            {
+                *v = 8'000'000;
+                return LinuxCpuClockSample::Exited;
+            },
+            [](u64) { return false; }, [&] { ++waited; });
+        EXPECT_EQ(waited, 1);
+        EXPECT_EQ(o.rc, kEINTR);
+        EXPECT_EQ(o.rem_ns, 5'000'000u);
+    }
+    {
+        int waited = 0;
+        const LinuxCpuSleepOutcome o = LinuxCpuSleepLoop(
+            3'000'000, 13'000'000, 1, kT, [](u64*) { return LinuxCpuClockSample::Gone; }, [](u64) { return false; },
+            [&] { ++waited; });
+        EXPECT_EQ(waited, 1);
+        EXPECT_EQ(o.rc, kEINTR);
+        EXPECT_EQ(o.rem_ns, 10'000'000u);
+    }
 }
 
 // B54: clock_getres validates the id like clock_gettime (even with res NULL).
@@ -1481,6 +1874,9 @@ int main()
     TestTimeRules();
     TestNanosleepNoWrap();
     TestClockNanosleep();
+    TestCpuClockSleep();
+    TestCpuSleepArithmetic();
+    TestCpuSleepLoop();
     TestClockGetres();
     TestClockGettime();
     TestBoottimeNowNs();

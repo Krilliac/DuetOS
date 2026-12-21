@@ -23,7 +23,9 @@ WHY
           answer. Every caller now holds a DnsQueryReceipt (browser.cpp too),
           and the receipt-less overloads plus the caller-less
           SocketFdRetain are deleted so they cannot come back.
-    B-S21 F_ADD_SEALS returned success without enforcing any seal.
+    B-S21 F_ADD_SEALS must never fake success on non-memfd descriptors (L10
+          enforces real memfd seals via MemfdAddSeals / MemfdGetSeals and
+          rejects non-memfd fds with -EPERM/-EINVAL).
 
     The behavioural halves live in tests/host/test_net_socket_ownership_deep,
     test_linux_scm_rights_generation_deep and test_linux_memfd_lifetime_deep.
@@ -152,12 +154,28 @@ class SocketOwnershipDnsReceiptContract(unittest.TestCase):
 
     def test_memfd_seals_are_not_claimed(self) -> None:
         fcntl = read("subsystems/linux/syscall_fd.cpp")
-        m = re.search(r"case 1033:.*?return finish\((\w+)\);", fcntl, re.S)
-        self.assertIsNotNone(m)
-        self.assertEqual(m.group(1), "kEINVAL")
-        m = re.search(r"case 1034:.*?return finish\((\w+)\);", fcntl, re.S)
-        self.assertIsNotNone(m)
-        self.assertEqual(m.group(1), "kEINVAL")
+        m_case = re.search(r"case 1033:.*?case 1034:(.*?)default:", fcntl, re.S)
+        self.assertIsNotNone(m_case)
+        case_body = m_case.group(1)
+        self.assertIn("return finish(FcntlHandleSeals(&acquired, cmd, arg));", case_body)
+        self.assertNotRegex(case_body, r"\breturn\s+(?:finish\s*\(\s*)?0\b")
+
+        m_fn = re.search(r"i64 FcntlHandleSeals\([^)]*\)\s*\{(.*?)\n\}", fcntl, re.S)
+        self.assertIsNotNone(m_fn)
+        body = m_fn.group(1)
+        # Non-memfd descriptors must default to -EINVAL (or -EPERM for read-only
+        # F_ADD_SEALS) and never receive fake success; only state == 14 memfds
+        # delegate to MemfdGetSeals / MemfdAddSeals while keeping the OFD guard.
+        self.assertNotRegex(body, r"\breturn\s+0\s*;")
+        self.assertRegex(body, r"if\s*\(\s*!fd_writable\s*\)\s*\{[^}]*return\s+kEPERM\s*;", re.S)
+        self.assertIn("i64 rc = kEINVAL;", body)
+        self.assertRegex(
+            body,
+            r"if\s*\(\s*acquired->snapshot\.state\s*==\s*14\s*\)\s*\{[^}]*"
+            r"rc\s*=\s*\(\s*cmd\s*==\s*1034\s*\)\s*\?\s*MemfdGetSeals\(memfd_idx\)\s*:\s*"
+            r"MemfdAddSeals\(memfd_idx,\s*arg,\s*fd_writable\)\s*;",
+            re.S,
+        )
 
 
 if __name__ == "__main__":

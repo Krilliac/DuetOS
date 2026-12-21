@@ -764,7 +764,7 @@
     "number": 95,
     "name": "umask",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysUmask), inline",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoUmask",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -4923,6 +4923,14 @@
     "abi": "native",
     "number": 245,
     "name": "SYS_FILE_SET_MODE",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 246,
+    "name": "SYS_WIN32_DPI_AWARENESS",
     "status": "implemented",
     "owner": "kernel/syscall/syscall.h::SyscallNumber",
     "fallback": "none (native syscall entry)"

@@ -1,9 +1,11 @@
 /*
  * DuetOS — Linux-ABI syscall entry stub.
  *
- * Target of MSR_LSTAR. Entered by the `syscall` instruction from
- * ring 3 in a task whose Process::abi_flavor is kAbiLinux. On
- * entry:
+ * Target of MSR_LSTAR on every CPU (never retargeted). Entered by
+ * the `syscall` instruction from ring 3. Only a task whose
+ * Process::abi_flavor is kAbiLinux gets a handler: LinuxSyscallDispatch
+ * returns -ENOSYS to everyone else (arch::SyscallInstrAbiPermitted).
+ * On entry:
  *   - CS/SS have been swapped to kernel selectors.
  *   - RFLAGS has been saved to R11 (with SFMASK bits cleared).
  *   - User RIP has been saved to RCX.
@@ -48,6 +50,11 @@
 .align 16
 .global linux_syscall_entry
 linux_syscall_entry:
+    /* IBT landing pad. SYSCALL is a far transfer into ring 0: with
+     * IA32_S_CET.ENDBR_EN set the CPU requires ENDBR64 at the LSTAR
+     * target, like at every IDT stub. A 4-byte NOP without CET.
+     * CetAuditKernelEntryLandingPads (arch/x86_64/cet.cpp) checks it. */
+    endbr64
     /* Swap to kernel GS so we can reach PerCpu. CPU entered with
      * user GS still loaded. */
     swapgs

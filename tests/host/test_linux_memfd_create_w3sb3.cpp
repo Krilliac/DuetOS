@@ -21,6 +21,7 @@
 #include "mm/kheap.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "subsystems/linux/memfd_seal_rules.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "sync/spinlock.h"
 
@@ -129,6 +130,8 @@ struct Memfd
     u32 refs;
     u32 page_count;
     u32 map_count;
+    u32 seals;
+    u32 maywrite_maps;
     u64 size_bytes;
     mm::PhysAddr* frames;
     char name[32];

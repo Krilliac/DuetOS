@@ -28,9 +28,12 @@
  * kIrqFlagsPmr; IrqRestore puts back exactly that state (DAIF first, so a
  * restore never opens a window with I clear and the PMR already
  * unmasked). Exception entry still sets PSTATE.I in hardware, so handlers
- * run fully masked either way. Writes to ICC_PMR_EL1 are
- * self-synchronising for masking (GICv3 spec 12.1.6): no interrupt below
- * the new mask is taken after the MSR.
+ * run fully masked either way. Per ARM IHI 0069H section 12.1.6, writes to
+ * ICC_PMR_EL1 are locally self-synchronising for masking (no interrupt below
+ * the new mask is taken after the MSR), while Redistributor / CPU-interface
+ * observation (unmasking, pre-WFI, pre-daifclr, restore) requires context
+ * synchronisation followed by a data synchronisation barrier
+ * (`MSR ICC_PMR_EL1 -> ISB -> DSB SY`).
  */
 
 namespace duetos::arch::aarch64::hw
@@ -122,6 +125,8 @@ inline void IrqRestore(u64 flags)
     {
         DUETOS_A64_WRITE_SYSREG(daif, flags & kDaifMask);
         DUETOS_A64_WRITE_SYSREG(icc_pmr_el1, (flags >> 32) & 0xFFu);
+        Isb();
+        DsbSy();
         return;
     }
     DUETOS_A64_WRITE_SYSREG(daif, flags);
@@ -132,6 +137,8 @@ inline void IrqEnable()
     if (IrqPmrMasking())
     {
         DUETOS_A64_WRITE_SYSREG(icc_pmr_el1, kPmrUnmasked);
+        Isb();
+        DsbSy();
     }
     asm volatile("msr daifclr, #2" ::: "memory");
 }
@@ -145,6 +152,8 @@ inline void IrqMaskForEret()
     if (IrqPmrMasking())
     {
         DUETOS_A64_WRITE_SYSREG(icc_pmr_el1, kPmrUnmasked);
+        Isb();
+        DsbSy();
     }
 }
 
@@ -168,6 +177,8 @@ inline void IrqMaskNmiable()
     if (IrqPmrMasking())
     {
         DUETOS_A64_WRITE_SYSREG(icc_pmr_el1, kPmrIrqMasked);
+        Isb();
+        DsbSy();
         asm volatile("msr daifclr, #2" ::: "memory");
         return;
     }
@@ -187,6 +198,8 @@ inline u64 NmiWindowOpen()
     }
     const u64 pmr = DUETOS_A64_READ_SYSREG(icc_pmr_el1);
     DUETOS_A64_WRITE_SYSREG(icc_pmr_el1, kPmrIrqMasked);
+    Isb();
+    DsbSy();
     asm volatile("msr daifclr, #2" ::: "memory");
     return pmr;
 }
@@ -199,6 +212,8 @@ inline void NmiWindowClose(u64 pmr)
     {
         asm volatile("msr daifset, #2" ::: "memory");
         DUETOS_A64_WRITE_SYSREG(icc_pmr_el1, pmr);
+        Isb();
+        DsbSy();
     }
 }
 

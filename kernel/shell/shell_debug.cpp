@@ -509,16 +509,16 @@ void CmdInspectDomains()
     SerialWrite("\n");
     for (u32 i = 0; i < total_count; ++i)
     {
-        const auto* d = duetos::core::FaultDomainGet(i);
-        if (d == nullptr || d->name == nullptr)
+        duetos::core::FaultDomainStatusSnapshot snap{};
+        if (!duetos::core::FaultDomainReadStatus(i, &snap) || snap.name == nullptr)
             continue;
         SerialWrite("[inspect-domains] id=");
         duetos::arch::SerialWriteHex(i);
         SerialWrite(" name=");
-        SerialWrite(d->name);
+        SerialWrite(snap.name);
         SerialWrite(" restarts=");
-        duetos::arch::SerialWriteHex(d->restart_count);
-        SerialWrite(d->alive ? " alive" : " dead");
+        duetos::arch::SerialWriteHex(snap.restart_count);
+        SerialWrite(snap.alive ? " alive" : " dead");
         SerialWrite("\n");
     }
     ConsoleWrite("INSPECT DOMAINS: total=");
@@ -944,7 +944,6 @@ void CmdModule(u32 argc, char** argv)
 {
     using ::duetos::core::FaultDomainCount;
     using ::duetos::core::FaultDomainFind;
-    using ::duetos::core::FaultDomainGet;
     using ::duetos::core::FaultDomainId;
     using ::duetos::core::kFaultDomainInvalid;
     using ::duetos::core::ModuleState;
@@ -953,7 +952,6 @@ void CmdModule(u32 argc, char** argv)
     using ::duetos::security::ModuleRestart;
     using ::duetos::security::ModuleStart;
     using ::duetos::security::ModuleStateName;
-    using ::duetos::security::ModuleStateOf;
     using ::duetos::security::ModuleStop;
     using ::duetos::security::RecentDumpCount;
 
@@ -993,16 +991,17 @@ void CmdModule(u32 argc, char** argv)
 
     if (StrEq(sub, "status"))
     {
-        const auto* d = FaultDomainGet(id);
-        const auto state = ModuleStateOf(id);
+        duetos::core::FaultDomainStatusSnapshot snap{};
+        if (!duetos::core::FaultDomainReadStatus(id, &snap))
+            return;
         ConsoleWrite("MODULE ");
         ConsoleWrite(name);
         ConsoleWrite(": state=");
-        ConsoleWrite(ModuleStateName(state));
+        ConsoleWrite(ModuleStateName(snap.state));
         ConsoleWrite(" restarts=");
-        WriteU64Dec(d->restart_count);
+        WriteU64Dec(snap.restart_count);
         ConsoleWrite(" alive=");
-        ConsoleWrite(d->alive ? "true" : "false");
+        ConsoleWrite(snap.alive ? "true" : "false");
         ConsoleWrite(" dumps=");
         WriteU64Dec(RecentDumpCount(id));
         ConsoleWriteln("");

@@ -23,7 +23,7 @@ constinit sync::SpinLock g_lock{};
 constinit Row g_rows[kFileTimesCap] = {};
 constinit u64 g_stamp = 0;
 
-bool PathEq(const char* a, const char* b)
+bool PathEq(const char* a, const char* b, bool case_sensitive)
 {
     for (u32 i = 0; i < kFileTimesPathCap; ++i)
     {
@@ -32,9 +32,9 @@ bool PathEq(const char* a, const char* b)
         // file never get two rows.
         char ca = a[i];
         char cb = b[i];
-        if (ca >= 'A' && ca <= 'Z')
+        if (!case_sensitive && ca >= 'A' && ca <= 'Z')
             ca = static_cast<char>(ca + ('a' - 'A'));
-        if (cb >= 'A' && cb <= 'Z')
+        if (!case_sensitive && cb >= 'A' && cb <= 'Z')
             cb = static_cast<char>(cb + ('a' - 'A'));
         if (ca != cb)
             return false;
@@ -58,7 +58,7 @@ bool KeyWellFormed(const FileTimesKey& key)
 
 bool KeyEq(const FileTimesKey& a, const FileTimesKey& b)
 {
-    return a.kind == b.kind && a.volume == b.volume && a.id == b.id && PathEq(a.path, b.path);
+    return a.kind == b.kind && a.volume == b.volume && a.id == b.id && PathEq(a.path, b.path, a.kind == kKindLinuxPath);
 }
 
 u32 FindLocked(const FileTimesKey& key)
@@ -127,6 +127,99 @@ bool Set(const FileTimesKey& key, const FileTimes& in, const FileTimes& base)
         row.times.last_write = in.last_write;
     row.stamp = ++g_stamp;
     return true;
+}
+
+bool Replace(const FileTimesKey& key, const FileTimes& all)
+{
+    if (!KeyWellFormed(key))
+        return false;
+    sync::SpinLockGuard guard(g_lock);
+    u32 slot = FindLocked(key);
+    if (slot == kFileTimesCap)
+    {
+        u64 oldest = ~0ULL;
+        for (u32 i = 0; i < kFileTimesCap; ++i)
+        {
+            if (!g_rows[i].in_use)
+            {
+                slot = i;
+                break;
+            }
+            if (g_rows[i].stamp < oldest)
+            {
+                oldest = g_rows[i].stamp;
+                slot = i;
+            }
+        }
+        g_rows[slot].in_use = true;
+        CopyKey(g_rows[slot].key, key);
+    }
+    g_rows[slot].times = all;
+    g_rows[slot].stamp = ++g_stamp;
+    return true;
+}
+
+void Rename(const FileTimesKey& from, const FileTimesKey& to, bool exchange, u64 ctime_now)
+{
+    if (!KeyWellFormed(from) || !KeyWellFormed(to))
+        return;
+    sync::SpinLockGuard guard(g_lock);
+    if (KeyEq(from, to))
+    {
+        const u32 slot = FindLocked(from);
+        if (slot != kFileTimesCap && ctime_now != 0)
+        {
+            g_rows[slot].times.creation = ctime_now;
+            g_rows[slot].stamp = ++g_stamp;
+        }
+        return;
+    }
+    const u32 from_slot = FindLocked(from);
+    const u32 to_slot = FindLocked(to);
+    if (exchange)
+    {
+        if (from_slot != kFileTimesCap && to_slot != kFileTimesCap)
+        {
+            FileTimes tmp = g_rows[from_slot].times;
+            g_rows[from_slot].times = g_rows[to_slot].times;
+            g_rows[to_slot].times = tmp;
+            if (ctime_now != 0)
+            {
+                g_rows[from_slot].times.creation = ctime_now;
+                g_rows[to_slot].times.creation = ctime_now;
+            }
+            g_rows[from_slot].stamp = ++g_stamp;
+            g_rows[to_slot].stamp = ++g_stamp;
+        }
+        else if (from_slot != kFileTimesCap)
+        {
+            CopyKey(g_rows[from_slot].key, to);
+            if (ctime_now != 0)
+                g_rows[from_slot].times.creation = ctime_now;
+            g_rows[from_slot].stamp = ++g_stamp;
+        }
+        else if (to_slot != kFileTimesCap)
+        {
+            CopyKey(g_rows[to_slot].key, from);
+            if (ctime_now != 0)
+                g_rows[to_slot].times.creation = ctime_now;
+            g_rows[to_slot].stamp = ++g_stamp;
+        }
+        return;
+    }
+    if (from_slot != kFileTimesCap)
+    {
+        if (to_slot != kFileTimesCap)
+            g_rows[to_slot].in_use = false;
+        CopyKey(g_rows[from_slot].key, to);
+        if (ctime_now != 0)
+            g_rows[from_slot].times.creation = ctime_now;
+        g_rows[from_slot].stamp = ++g_stamp;
+    }
+    else if (to_slot != kFileTimesCap)
+    {
+        g_rows[to_slot].in_use = false;
+    }
 }
 
 bool Get(const FileTimesKey& key, FileTimes* out)

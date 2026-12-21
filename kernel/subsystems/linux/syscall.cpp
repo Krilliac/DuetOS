@@ -63,6 +63,7 @@
 
 #include "arch/x86_64/hpet.h"
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/syscall_msr.h"
 #include "arch/x86_64/timer.h"
 #include "arch/x86_64/traps.h"
 #include "diag/kdbg.h"
@@ -125,8 +126,11 @@ inline constexpr bool kTraceLinuxSyscallDispatch = true;
 // Linux x86_64 MSR numbers.
 constexpr u32 kMsrStar = 0xC0000081;  // CS selectors for syscall/sysret
 constexpr u32 kMsrLstar = 0xC0000082; // entry RIP for 64-bit syscall
-// MSR_CSTAR (0xC0000083) is the compat-mode entry; we don't
-// plan to run 32-bit code, so leave it unprogrammed.
+// MSR_CSTAR (0xC0000083) is the compat-mode SYSCALL entry (AMD; Intel
+// raises #UD). GAP: never programmed, yet PE32 processes run in
+// compatibility mode, so on AMD a compat-mode `syscall` enters ring 0
+// at RIP 0 on the caller's stack. See Roadmap "Compat-mode SYSCALL
+// (IA32_CSTAR) has no entry".
 // kMsrFsBase moved with DoArchPrctl into syscall_misc.cpp.
 constexpr u32 kMsrSfmask = 0xC0000084;       // RFLAGS mask applied at entry
 constexpr u32 kMsrKernelGsBase = 0xC0000102; // swapgs source for kernel GS
@@ -971,7 +975,7 @@ i64 DoLinuxExecve(arch::TrapFrame* frame, i64 dirfd, u64 user_path, u64 user_arg
         mm::KFree(img_buf);
         return kEAGAIN;
     }
-    if (core::ProcessHasBorrowedUserMappings(caller))
+    if (core::ProcessHasNonMemfdBorrowedUserMappings(caller) || MemfdHasBusyMappings(caller))
     {
         if (interp_buf != nullptr)
             mm::KFree(interp_buf);
@@ -981,7 +985,8 @@ i64 DoLinuxExecve(arch::TrapFrame* frame, i64 dirfd, u64 user_path, u64 user_arg
 
     // Point of no return — close FD_CLOEXEC descriptors, clear any POSIX
     // mq_notify registrations (including on non-O_CLOEXEC mqdes per POSIX),
-    // reset caught signal dispositions and clear_child_tid, tear down old AS mappings.
+    // reset caught signal dispositions and clear_child_tid, tear down memfd
+    // borrowed mappings with confirmed PTE removal, then clear owned AS pages.
     core::LinuxFdCloseOnExec(caller);
     PosixMqClearNotifyForProcess(caller->pid);
     LinuxMsealReleaseProcess(caller->pid);
@@ -989,6 +994,18 @@ i64 DoLinuxExecve(arch::TrapFrame* frame, i64 dirfd, u64 user_path, u64 user_arg
     LinuxSignalResetForExec(caller);
     sched::SchedDropCurrentOwnedUserStack();
     caller->stack = {};
+    if (!MemfdTeardownProcessMappings(caller))
+    {
+        KLOG_ERROR_V("linux/execve", "MemfdTeardownProcessMappings failed past point of no return — terminating pid",
+                     caller->pid);
+        if (interp_buf != nullptr)
+            mm::KFree(interp_buf);
+        mm::KFree(img_buf);
+        vm_transaction.Unlock();
+        *committed_out = true;
+        sched::SchedRequestCurrentExit(sched::KillReason::ProtocolViolation);
+        return 0;
+    }
     mm::AddressSpaceClearUserMappings(caller->as);
 
     core::ElfLoadOptions opts{};
@@ -1191,6 +1208,15 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
     const u64 nr = frame->rax;
     const core::Process* proc = core::CurrentProcess();
     const u64 pid = (proc != nullptr) ? proc->pid : 0;
+    // SYSCALL is a Linux-ABI-only gate (LSTAR is never retargeted; native
+    // and Win32 code use int 0x80). Refuse every other caller before any
+    // handler runs, so foreign syscall numbers never alias Linux ones.
+    if (!arch::SyscallInstrAbiPermitted(proc))
+    {
+        KLOG_ONCE_WARN_V("linux/syscall", "SYSCALL from a non-Linux-ABI process refused (-ENOSYS), pid", pid);
+        frame->rax = static_cast<u64>(kENOSYS);
+        return;
+    }
     core::CleanroomTraceRecord("syscall", "linux-dispatch", nr, pid, frame->rip);
     i64 rv = kENOSYS;
     switch (nr)
@@ -1901,12 +1927,9 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         rv = kEPERM;
         break;
     case kSysUmask:
-        // Most v0 callers want the "old umask" return — Linux
-        // contract is "always returns the previous value, never
-        // -1". Default umask is 022, which matches what musl's
-        // CRT expects on a fresh system. The create paths of filesystems
-        // that store modes (DuetFS) apply the same mask (kLinuxUmask).
-        rv = kLinuxUmask;
+        // umask(2): stores mask & 0777 per process and returns the previous
+        // one, never an error (DoUmask). Creates apply it (LinuxProcessUmask).
+        rv = DoUmask(frame->rdi);
         break;
     // SysV shared memory + semaphores — real implementations in
     // sysv_ipc.cpp.

@@ -5387,6 +5387,7 @@ add_host_test(linux_mseal_fork_wave26b)
 target_compile_definitions(test_linux_mseal_fork_wave26b PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(linux_mseal_fork_wave26b subsystems/linux/extra_syscalls.cpp "bool LinuxMsealInheritForFork" lmf_mseal_inherit)
 host_kernel_function(linux_mseal_fork_wave26b subsystems/linux/syscall_clone.cpp "i64 DoFork" lmf_do_fork)
+host_kernel_function(linux_mseal_fork_wave26b proc/process.cpp "void TeardownProcessRuntimeResources" lmf_teardown_runtime_resources)
 
 # Wave 26b FL-21: shmdt on an mseal'd range is refused (-EPERM) and leaves the
 # attach ledger, segment refcount and page tables untouched. sysv_ipc.cpp is
@@ -5647,7 +5648,10 @@ add_host_test(virtio_gpu_scanout_lifetime)
 target_compile_definitions(test_virtio_gpu_scanout_lifetime PRIVATE DUETOS_HOST_TEST=1)
 target_sources(
     test_virtio_gpu_scanout_lifetime
-    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/virtio_gpu.cpp"
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/virtio_gpu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/display_power.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/dpms.cpp"
 )
 
 # w2d (C-S4): virtio-balloon PFN batches the device never acknowledged keep
@@ -6812,6 +6816,7 @@ target_sources(
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/display_power.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/dpms.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/display_info.cpp"
 )
 # w3d-h8: web rendering/parsing - cascade keeps every matching rule + wide order key (BS40), raw-text close needs a delimiter (BS52), PNG 16-bit tRNS (BS54), APNG ancillary chunk after fcTL (BS55), fixed/sticky scroll anchors (US7), viewport height into layout (US8), iterative browser DOM walks (BS39 source contract).
 add_host_test(web_render_h8)
@@ -7097,12 +7102,18 @@ target_compile_definitions(test_fuvm_vmap_foreign_jit PRIVATE DUETOS_HOST_TEST=1
 fuvm_extract_span(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "constexpr u64 kMemCommit = " "constexpr u64 kPageGuard = 0x100;" fuvm_vmap_constants)
 host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool TryCeilPagesForVmap" fuvm_try_ceil_pages_for_vmap)
 host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool Win32ProtToPageFlags" fuvm_win32_prot_to_page_flags)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool ApplyWin32LeafFlags" fuvm_apply_win32_leaf_flags)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool MapWin32CommitPage" fuvm_map_win32_commit_page)
 host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool ProcessAllowsJitWx" fuvm_process_allows_jit_wx)
 host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool IsWin32ExecProt" fuvm_is_win32_exec_prot)
 host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool Win32JitProtToInitialState" fuvm_win32_jit_prot_to_initial_state)
 host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool TryReserveJitPages" fuvm_try_reserve_jit_pages)
 host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "void ReleaseJitPages" fuvm_release_jit_pages)
 host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "u64 FindRegionContaining" fuvm_find_region_containing)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool CommitPages" fuvm_commit_pages)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool CommitLargeRange" fuvm_commit_large_range)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool DecommitLargeRange" fuvm_decommit_large_range)
+host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "bool ProtectJitRegionPage" fuvm_protect_jit_region_page)
 host_kernel_function(fuvm_vmap_foreign_jit subsystems/win32/vmap_syscall.cpp "Win32VmapTrackedResult Win32VmapProtectTracked" fuvm_win32_vmap_protect_tracked)
 host_kernel_function(runtime_dll_lifecycle loader/pe_loader.cpp "void UnwindRuntimeTlsSlotBlocks" dlc_unwind_runtime_tls_slot_blocks)
 # w3e-g3: kernel diagnostics - trap mailbox protocol (diag/trap_mailbox.h), fix-journal trap records drained every tick + per-CPU (U19), ereport ring per-slot sequence (B44), GDB stop snapshot published only after the claim (B22), software-breakpoint reinsert slots owned by the stepping context, with GDB step-over delivered after the re-patch and no stray int3 after z0 (B55), selfthink prior-boot tag NUL-terminated on load (B58), PMU samples bridged into the profiler default session (U20), crprobe borrows a free Wi-Fi iface (U21), FaultReact/Heal causal producers (B67), BSOD backtrace slot bound (B57), non-blocking heap stats (B56), and the stop-safe / lock fixes for `monitor duet reg` (B23), the sysmon tick (B42), runtime-checker scans (B47) and the fix-journal periodic flush (B48). Verbatim kernel bodies against fakes. Skipped under cl.exe (GCC/Clang __atomic builtins); clang-cl builds them.
@@ -7562,15 +7573,18 @@ host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "voi
 host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "u32 StatModeOf" w3ubd_stat_mode_of)
 host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 ChmodUnstoredError" w3ubd_chmod_unstored_error)
 host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 ChownRequestError" w3ubd_chown_request_error)
-host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 UtimensTimespecError" w3ubd_utimens_timespec_error)
-host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 UtimesTimevalError" w3ubd_utimes_timeval_error)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 ReadUtimensRequest" w3ubd_utimens_timespec_error)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 ReadUtimesRequest" w3ubd_utimes_timeval_error)
 host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 RamVolChmodErrno" w3ubd_ramvol_chmod_errno)
 host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 ChmodCanonicalAt" w3ubd_chmod_canonical_at)
 host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 ChownCanonicalAt" w3ubd_chown_canonical_at)
-host_kernel_function_optional(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 TouchCanonicalAt" w3ubd_touch_canonical_at)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 TouchCanonicalAt" w3ubd_touch_canonical_at)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 TouchFd" l10_touch_fd)
+target_sources(test_w3u_bd_fs_metadata PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/file_times.cpp")
 host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoFchmodat" w3ubd_do_fchmodat)
 host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoFchmodat2" w3ubd_do_fchmodat2)
 host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoChmod" w3ubd_do_chmod)
+host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoUmask" l10_do_umask)
 host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoFchmod" w3ubd_do_fchmod)
 host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoFchownat" w3ubd_do_fchownat)
 host_kernel_function(w3u_bd_fs_metadata subsystems/linux/syscall_fs_mut.cpp "i64 DoChown" w3ubd_do_chown)
@@ -7663,6 +7677,9 @@ host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "u64
 host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "u64 BoottimeNowNs" bh_boottime_now)
 host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "i64 SleepRelativeNs" bh_sleep_relative)
 host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "i64 ReadSleepRequestNs" bh_read_sleep_request)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "bool CopyRemOut" bh_copy_rem_out)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "u64 CpuClockMaxRate" bh_cpu_clock_max_rate)
+host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "i64 SleepCpuClock" bh_sleep_cpu_clock)
 host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "i64 SleepRelativeWithRem" bh_sleep_relative_rem)
 host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "i64 DoClockGetTime" bh_clock_gettime)
 host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_time.cpp "i64 DoNanosleep" bh_nanosleep)
@@ -7740,7 +7757,7 @@ host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "bool ParkKeepi
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "void QuiesceDevice" w3uc2_quiesce_device)
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "bool UnwindFailedProbe" w3uc2_unwind_failed_probe)
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "bool VirtioBlkIsAttached" w3uc2_blk_is_attached)
-host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "bool VirtioBlkDetach" w3uc2_blk_detach)
+host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "VirtioDetachResult VirtioBlkDetach" w3uc2_blk_detach)
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio.cpp "VirtioDetachResult VirtioPciDetachDevice" w3uc2_pci_detach_device)
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio.cpp "::duetos::core::Result<void> VirtioShutdown" w3uc2_virtio_shutdown)
 host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_balloon.cpp "void VirtioBalloonQuiesce" w3uc2_balloon_quiesce)
@@ -7773,7 +7790,9 @@ add_host_test(w3u_bd_ramvol_wiring)
 target_compile_definitions(test_w3u_bd_ramvol_wiring PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "void FillStatRaw" w3ubd_wire_fill_stat_raw)
 host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "u32 LinuxDirFdPerm" w3ubd_wire_dir_fd_perm)
+host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "static bool FillStatFromSnapshotUntimed" w3ubd_wire_fill_stat_snap_untimed)
 host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "bool LinuxFillStatFromSnapshot" w3ubd_wire_fill_stat_snap)
+host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "static i64 StatCanonicalPathUntimed" w3ubd_wire_stat_canon_untimed)
 host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "i64 LinuxStatCanonicalPath" w3ubd_wire_stat_canon)
 host_kernel_function(w3u_bd_ramvol_wiring subsystems/linux/syscall_file.cpp "i64 OpenCanonicalPath" w3ubd_wire_open_canon)
 host_kernel_function(w3u_bd_ramvol_wiring fs/file_route.cpp "u64 CreateForProcess" w3ubd_wire_create_for_process)
@@ -9294,3 +9313,371 @@ if(DUETOS_HOST_TESTS_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 endif()
 set_tests_properties(workpool_ubsan PROPERTIES TIMEOUT 60)
 endif()
+
+# LG-clr-diagnostic: a managed (.NET) PE (non-empty COM descriptor, directory 14) is refused by name
+# (PeStatus::ManagedClrImage) via the real ClassifyPeDataDirs from loader/pe_loader.cpp.
+add_host_test(pe_clr_diagnostic)
+host_kernel_function(pe_clr_diagnostic loader/pe_loader.cpp "PeStatus ClassifyPeDataDirs" classify_pe_data_dirs)
+# The call sites that make it user-visible: PeValidate / PeStreamValidate opt in, PeStatusName names it,
+# and the spawn reject block prints the CLR line; every other ParseHeaders caller stays native.
+add_test(
+    NAME pe_clr_diagnostic_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-pe-clr-diagnostic-contract.py"
+)
+
+# LG-x86-entry-cet: SYSCALL is a Linux-ABI-only gate (syscall_msr.cpp, U17),
+# only vector 0x80 may carry a DPL=3 IDT gate (0x2E stays DPL0, U21), and the
+# ring-0 entries open with ENDBR64 (CET landing pads).
+add_host_test(x86_entry_gates)
+target_compile_definitions(test_x86_entry_gates PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+# LG-x86-entry-cet (U17): Win32 DLLs and native userland never issue
+# syscall/sysenter (SYSCALL is the Linux-ABI gate; they use int 0x80).
+add_test(
+    NAME win32_dll_no_syscall_instr_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-win32-dll-no-syscall-instr-contract.py"
+)
+
+# LG-web-dom-css: event dispatch (BS38/BS49/BS50), timers/listeners with
+# bound or builtin callbacks (US9/US10), <template>.content (US11), UTF-16
+# string compare (BS53) and the page-wide CSS match budget (S12).
+add_host_test(web_lg_dom_css)
+target_sources(
+    test_web_lg_dom_css
+    PRIVATE
+        ${DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES}
+)
+if(NOT MSVC)
+    target_compile_options(test_web_lg_dom_css PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# L17-gpu-display: Vulkan ICD fence-wait core (kernel/subsystems/graphics/
+# vk_fence_wait.h): poll/yield loop with timeout and wait-any, per-syscall
+# slice budget, SYS_VK_CALL WaitForFences r10 decode and return codes, plus
+# direct execution of the verbatim ring-3 vkWaitForFences thunk extracted from
+# userland/libs/vulkan_1/vulkan_1.c against a recording vk_syscall5 stub.
+set(VK_WAIT_THUNK_INC "${CMAKE_BINARY_DIR}/gen_vk_wait_thunk.inc")
+execute_process(
+    COMMAND "${Python3_EXECUTABLE}" -c
+            "import re, pathlib, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')
+defs = re.findall(r'^#define\\s+DUET_VK_WAIT_\\w+\\s+.+$', src, re.M)
+ops = []
+for name in ('VkOp_GetDeviceQueue', 'VkOp_WaitForFences', 'VkOp_GetFenceStatus', 'VkOp_QueueSubmitWithFence'):
+    m_op = re.search(rf'^\\s*({name}\\s*=\\s*[^,]+),', src, re.M)
+    assert m_op, f'missing {name} in vulkan_1.c'
+    ops.append(m_op.group(1))
+def extract_fn(sig_re):
+    m = re.search(sig_re, src)
+    assert m, f'missing {sig_re} in vulkan_1.c'
+    start = m.start()
+    brace = src.index('{', m.end())
+    depth = 0
+    for i in range(brace, len(src)):
+        if src[i] == '{': depth += 1
+        elif src[i] == '}':
+            depth -= 1
+            if depth == 0:
+                return src[start:i + 1]
+    raise AssertionError('unterminated function')
+assert defs, 'failed to extract DUET_VK_WAIT_* from vulkan_1.c'
+out = (
+    '\\n'.join(defs)
+    + '\\nenum { ' + ', '.join(ops) + ' };\\n'
+    + extract_fn(r'\\bVkResult\\s+vkWaitForFences\\s*\\(') + '\\n'
+    + extract_fn(r'\\bVkResult\\s+vkAcquireNextImageKHR\\s*\\(') + '\\n'
+)
+pathlib.Path(sys.argv[2]).write_text(out, encoding='utf-8')"
+            "${CMAKE_SOURCE_DIR}/../../userland/libs/vulkan_1/vulkan_1.c"
+            "${VK_WAIT_THUNK_INC}"
+    RESULT_VARIABLE VK_WAIT_THUNK_RC
+)
+if(NOT VK_WAIT_THUNK_RC EQUAL 0)
+    message(FATAL_ERROR "Failed to extract vkWaitForFences from vulkan_1.c")
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/../../userland/libs/vulkan_1/vulkan_1.c")
+add_host_test(vk_fence_wait)
+target_include_directories(test_vk_fence_wait PRIVATE "${CMAKE_BINARY_DIR}")
+# L17-gpu-display: the kernel and vulkan-1.dll copies of the WaitForFences ABI
+# agree, and the thunk maps a timeout to VK_TIMEOUT and re-issues slices.
+add_test(
+    NAME vk_wait_fences_abi_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-vk-wait-fences-abi.py"
+            --root "${CMAKE_SOURCE_DIR}/../.."
+)
+
+# L17-gpu-display: drivers/gpu domain ownership word
+# (kernel/drivers/gpu/gpu_domain_lock.h): recursion, the non-recursive panic
+# acquire, the bounded wait, and a restart thread vs flush threads on the
+# real core (also under TSan).
+add_host_test(gpu_domain_lock)
+target_link_libraries(test_gpu_domain_lock PRIVATE Threads::Threads)
+# L17-gpu-display: the tests below link TUs that now take the drivers/gpu
+# domain lock (virtio_gpu.cpp, gpu.cpp, modeset.cpp); gpu_domain.cpp is its
+# one instance (host branch: thread tokens, steady clock).
+foreach(_l17_domain_user IN ITEMS
+        virtio_gpu_scanout_lifetime
+        display_power_veto
+        gpu_safety_wave23
+        amd_ip_pm4_sdma_wave24
+        amd_pm4_sdma_live_wave25
+        intel_guc_modeset_live_wave25)
+    target_sources(
+        test_${_l17_domain_user}
+        PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/gpu_domain.cpp"
+    )
+    target_link_libraries(test_${_l17_domain_user} PRIVATE Threads::Threads)
+endforeach()
+
+# L17-gpu-display: virtio-gpu multi-head -> display-connector topology
+# bridge. Real virtio_gpu_heads.cpp + display_connector.cpp + modeset.cpp
+# against a fake virtio-gpu device (num_scanouts, enabled bits, display
+# event, GET_EDID, mirror SET_SCANOUT).
+add_host_test(virtio_gpu_heads)
+target_compile_definitions(test_virtio_gpu_heads PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_virtio_gpu_heads
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/virtio_gpu_heads.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/display_connector.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/modeset.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/gpu_domain.cpp"
+)
+target_link_libraries(test_virtio_gpu_heads PRIVATE Threads::Threads)
+
+# L17-gpu-display: FaultDomain + Module lifecycle contracts (stop precedence
+# over pending watchdog restart, init-Busy requeue, and seqlock-synchronized
+# lifecycle status snapshots + ModuleRestart probe capture under concurrency).
+add_host_test(fault_domain_lifecycle)
+target_compile_definitions(test_fault_domain_lifecycle PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_fault_domain_lifecycle
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/fault_domain.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/module.cpp"
+)
+target_link_libraries(test_fault_domain_lifecycle PRIVATE Threads::Threads)
+
+# L10 (stat-no-timestamps): the real fs/file_times.cpp overlay driven through
+# linux_stat_times.h (FILETIME/timespec, utimensat request rules, root-scoped
+# case-sensitive keys, write/create/rename/forget, the 256-row cap) and the
+# verbatim Stat144ToStatx (statx now carries the stat times).
+add_host_test(linux_stat_times_l10)
+target_compile_definitions(test_linux_stat_times_l10 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_linux_stat_times_l10 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/file_times.cpp")
+host_kernel_function(linux_stat_times_l10 subsystems/linux/extra_syscalls.cpp "void Stat144ToStatx" l10_stat144_to_statx)
+host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "void PutStatU64" l10_put_stat_u64)
+host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "void PutStatU32" l10_put_stat_u32)
+host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "void FillStatRaw" l10_fill_stat_raw)
+host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "void FillStatFromEntry" l10_fill_stat_from_entry)
+host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "bool LinuxFillStatFromSnapshot" l10_fill_stat_snapshot)
+host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "i64 LinuxStatCanonicalPath" l10_stat_canonical)
+host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "i64 DoNewFstatat" l10_do_newfstatat)
+host_kernel_function(linux_stat_times_l10 subsystems/linux/extra_syscalls.cpp "i64 DoStatx" l10_do_statx)
+host_kernel_function(linux_stat_times_l10 subsystems/linux/extra_syscalls.cpp "i64 DoOpenByHandleAt" l10_do_open_by_handle_at)
+
+# L10 (memfd-seals): the pure seal rules (memfd_seal_rules.h) and the real memfd
+# pool functions of extra_syscalls.cpp (F_ADD_SEALS / F_GET_SEALS, write /
+# resize / MAP_SHARED enforcement, claim accounting, reaper, fork inheritance)
+# compiled verbatim over fake frames, process refcounts and borrowed maps.
+add_host_test(linux_memfd_seal_rules_l10)
+add_host_test(linux_memfd_seal_state_l10)
+target_compile_definitions(test_linux_memfd_seal_state_l10 PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "void MemfdReapExitedOwners" l10_memfd_reap)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "i32 MemfdAlloc" l10_memfd_alloc)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "bool MemfdPagesForSize" l10_memfd_pages)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "void MemfdRetain" l10_memfd_retain)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "void MemfdRelease" l10_memfd_release)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "u64 MemfdSize" l10_memfd_size)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "bool MemfdEnsureCapacity" l10_memfd_ensure_cap)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "bool MemfdResize" l10_memfd_resize)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "i64 MemfdRead" l10_memfd_read)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "i64 MemfdWrite" l10_memfd_write)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "i64 MemfdReserveMapShared" l10_memfd_reserve_map)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "void MemfdAbortMapShared" l10_memfd_abort_map)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "i64 MemfdCommitMapShared" l10_memfd_commit_map)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "i64 MemfdMapShared" l10_memfd_map)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "i64 MemfdUnmapRangeWithSplitReserve" l10_memfd_unmap_split)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "i64 MemfdUnmapRange" l10_memfd_unmap)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "void MemfdAllowSealing" l10_memfd_allow)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "i64 MemfdAddSeals" l10_memfd_add)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "i64 MemfdGetSeals" l10_memfd_get)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "bool MemfdRangeDeniesWrite" l10_memfd_denies)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "bool MemfdRangeOverlaps" l10_memfd_overlaps)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "bool MemfdHasBorrowedUserMappings" l10_memfd_has_borrowed)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "bool MemfdHasBusyMappings" l10_memfd_has_busy)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "i64 MemfdProtectPage" l10_memfd_protect)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "bool MemfdTeardownProcessMappings" l10_memfd_teardown)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "void MemfdDropProcessClaimsAfterAsDestroy" l10_memfd_drop_after_as)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/extra_syscalls.cpp "bool MemfdInheritClaimsForFork" l10_memfd_inherit)
+host_kernel_function(linux_memfd_seal_state_l10 subsystems/linux/syscall_fd.cpp "i64 FcntlHandleSeals" l10_fcntl_handle_seals)
+
+# L09 (C1): shared PE base-relocation block walker (kernel/loader/pe_reloc_block.h).
+# The all-zero terminator must end the walk even when DataDirectory[5].Size covers padding.
+add_host_test(pe_reloc_block)
+
+# L09 (C2): test_thunk_retirement_policy scans the real thunk table text for
+# fail-open access-decision / RNG fallback rows.
+target_compile_definitions(
+    test_thunk_retirement_policy
+    PRIVATE "DUETOS_THUNKS_TABLE_INC=\"${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/thunks_table.inc\""
+)
+
+# L09 (C3): one __C_specific_handler — every CRT host DLL forwards it to ntdll.
+add_test(
+    NAME seh_handler_routing
+    COMMAND bash "${CMAKE_SOURCE_DIR}/../../tools/test/check-seh-handler-routing.sh" "${CMAKE_SOURCE_DIR}/../.."
+)
+
+# L09 (C4a): Win32 static-TLS layout gate (kernel/proc/tls_layout_gate.h).
+# Exhaustive interleavings of one loader vs two creating threads: the ungated
+# (pre-fix) protocol must show the backfill race, the gated one none.
+add_host_test(tls_layout_gate)
+
+# L09 (C7, OD-15): with no FAT32 volume 0 the registry hive persists on the
+# DuetFS system volume (kernel/subsystems/win32/registry_hive_store.h), and
+# RegFlushKey fails while the registry is volatile. Real registry_hive.cpp
+# with no FAT32 volume and a fault-injecting in-memory system-volume store.
+add_host_test(registry_hive_sysvol)
+target_compile_definitions(test_registry_hive_sysvol PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_registry_hive_sysvol
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/registry_hive.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/registry_hive_sysvol.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+)
+
+# L09 (C5): Win32 protection -> page-access policy (kernel/subsystems/win32/win32_page_prot.h).
+# PAGE_NOACCESS and every PAGE_GUARD combination must deny ring-3 reads, not only writes.
+add_host_test(win32_page_prot)
+
+# L09 (C6): Win32 DPI awareness is one kernel-held per-process value
+# (SYS_WIN32_DPI_AWARENESS). The pure policy, the verbatim DoDpiAwareness
+# handler against a real core::Process (incl. a SET race and PE32 upper-half
+# truncation), and the duet_dpi.h mirror; then the real shcore.c compiled
+# against a fake syscall (fails on the old DLL-private default of 2).
+add_host_test(win32_dpi_awareness)
+target_compile_definitions(test_win32_dpi_awareness PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(win32_dpi_awareness subsystems/win32/dpi_syscall.cpp "void DoDpiAwareness" w09_dpi_do_dpi_awareness)
+target_link_libraries(test_win32_dpi_awareness PRIVATE Threads::Threads)
+add_host_test(win32_shcore_dpi)
+
+# L09 (C4b): runtime_dll_lifecycle extracts PeSetupRuntimeDllTls /
+# PeRollbackRuntimeDllTls / UnwindRuntimeTlsSlotBlocks, plus the thread-create
+# static-TLS setup path from thread_syscall.cpp for slot-0 rollback hole +
+# concurrent TSan/ASan integration testing.
+target_link_libraries(test_runtime_dll_lifecycle PRIVATE Threads::Threads)
+fuvm_extract_span(
+    runtime_dll_lifecycle
+    loader/pe_loader.cpp
+    "class TlsLayoutChangeScope\n{"
+    "\n};"
+    dlc_tls_layout_change_scope
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    loader/pe_loader.cpp
+    "void SnapshotTlsFixupThreads"
+    dlc_snapshot_tls_fixup_threads
+)
+fuvm_extract_span(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "constexpr u64 kPerThreadTlsBase ="
+    "constexpr u64 kTebOffTlsPtr = 0x58;"
+    dlc_thread_tls_constants
+)
+fuvm_extract_span(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "struct ThreadSetupPages\n{"
+    "\n};"
+    dlc_thread_setup_pages
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "bool UserRangeIsValid"
+    dlc_user_range_is_valid
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "bool ReadUserRange"
+    dlc_read_user_range
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "mm::PhysAddr AllocateInitializedFrame"
+    dlc_allocate_initialized_frame
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "bool ReplaceOwnedUserPageFromKernel"
+    dlc_replace_owned_user_page_from_kernel
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "void ZeroPage"
+    dlc_zero_page
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "bool SetupPerThreadTebPage"
+    dlc_setup_per_thread_teb_page
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "bool LoadTlsPresent"
+    dlc_load_tls_present
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "u32 SnapshotTlsModules"
+    dlc_snapshot_tls_modules
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "bool HasActiveTlsModule"
+    dlc_has_active_tls_module
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "void FillTlsSlotPointers"
+    dlc_fill_tls_slot_pointers
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "bool SetupPerThreadTlsBlocks"
+    dlc_setup_per_thread_tls_blocks
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "bool HasAnyTlsCallbacks"
+    dlc_has_any_tls_callbacks
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "bool SetupPerThreadTls"
+    dlc_setup_per_thread_tls
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    subsystems/win32/thread_syscall.cpp
+    "bool SetupPerThreadTlsCommitted"
+    dlc_setup_per_thread_tls_committed
+)

@@ -1,6 +1,7 @@
 #include "web/js/object.h"
 
 #include "util/string.h"
+#include "web/js/utf16.h"
 
 /*
  * DuetOS — kernel/web/js: object / array / environment storage.
@@ -16,22 +17,16 @@ namespace duetos::web::js
 
 static bool KeyEq(const char* a, u32 an, const char* b, u32 bn)
 {
-    if (an != bn)
-        return false;
-    for (u32 i = 0; i < an; ++i)
-        if (a[i] != b[i])
-            return false;
-    return true;
+    return EqualWtf8Bytes(a, an, b, bn);
 }
 
-static const char* DupKey(Arena& a, const char* key, u32 keyLen)
+static const char* DupKey(Arena& a, const char* key, u32 keyLen, u32& outLen)
 {
     char* p = static_cast<char*>(a.Alloc(keyLen + 1, 1));
     if (!p)
         return nullptr;
-    for (u32 i = 0; i < keyLen; ++i)
-        p[i] = key[i];
-    p[keyLen] = '\0';
+    outLen = CanonicalizeWtf8Copy(key, keyLen, p);
+    p[outLen] = '\0';
     return p;
 }
 
@@ -115,11 +110,12 @@ static bool ChunkSetImpl(PropChunk** head, u32* count, Arena& a, const char* key
     }
     if (!found)
     {
-        const char* dk = DupKey(a, key, keyLen);
+        u32 canonLen = 0;
+        const char* dk = DupKey(a, key, keyLen, canonLen);
         if (!dk)
             return false;
         slot->key = dk;
-        slot->keyLen = keyLen;
+        slot->keyLen = canonLen;
         slot->symId = 0;
         slot->used = true;
         slot->attrs = 0;

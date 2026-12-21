@@ -19,18 +19,22 @@ namespace
 {
 
 constexpr u64 kHoldMs = 30;
+constexpr u64 kHandshakeTimeoutMs = 1000;
+constexpr u64 kPostUnlockTimeoutMs = 500;
 
 struct NmiTest
 {
-    u32 cpu;            // CPU of the critical thread
-    u32 in_section;     // 1 while it spins with IRQs masked (atomic)
-    u32 hits_inside;    // NMIs handled on `cpu` while in_section (atomic)
-    u64 pmr_at_nmi;     // ICC_PMR_EL1 as the handler saw it
-    u64 pmr_in_section; // ... and as the section saw it
+    u32 cpu;             // CPU of the critical thread
+    u32 expected;        // expected NMI count (2 on SMP: self + cross-CPU; 1 on UP)
+    u32 in_section;      // 1 while it spins with IRQs masked (atomic)
+    u32 ready_for_cross; // 1 once self-SGI landed, 2 if self-SGI timed out (atomic)
+    u32 hits_inside;     // NMIs handled on `cpu` while in_section (atomic)
+    u64 pmr_at_nmi;      // ICC_PMR_EL1 as the handler saw it
+    u64 pmr_in_section;  // ... and as the section saw it
     u64 daif_in_section;
     u64 ticks_before;   // that CPU's timer ticks entering the section
     u64 ticks_end;      // ... leaving it
-    u64 ticks_after;    // ... kHoldMs after the unlock
+    u64 ticks_after;    // ... after unlock once a held-back tick arrives
     u32 masked_entries; // IRQ entries from a PMR-masked context on `cpu`
 };
 
@@ -38,13 +42,15 @@ NmiTest g_t{};
 IrqSpinLock g_section_lock;
 u32 g_masked_entries[kMaxCpus] = {};
 
-void SpinMs(u64 ms)
+u64 ReadCounterOrdered()
 {
-    const u64 end = DUETOS_A64_READ_SYSREG(cntvct_el0) + DUETOS_A64_READ_SYSREG(cntfrq_el0) * ms / 1000u;
-    while (DUETOS_A64_READ_SYSREG(cntvct_el0) < end)
-    {
-        asm volatile("yield" ::: "memory");
-    }
+    Isb();
+    return DUETOS_A64_READ_SYSREG(cntvct_el0);
+}
+
+u64 MsToTicks(u64 ms)
+{
+    return DUETOS_A64_READ_SYSREG(cntfrq_el0) * ms / 1000u;
 }
 
 void CriticalMain(void* /*arg*/)
@@ -55,14 +61,62 @@ void CriticalMain(void* /*arg*/)
     g_t.pmr_in_section = DUETOS_A64_READ_SYSREG(icc_pmr_el1);
     g_t.daif_in_section = DUETOS_A64_READ_SYSREG(daif);
     g_t.ticks_before = __atomic_load_n(&c->ticks, __ATOMIC_RELAXED);
+    const u64 hold_ticks = MsToTicks(kHoldMs);
+    const u64 handshake_ticks = MsToTicks(kHandshakeTimeoutMs);
+    const u64 hold_start = ReadCounterOrdered();
     __atomic_store_n(&g_t.in_section, 1u, __ATOMIC_RELEASE);
-    GicSendSgi(c->index, kSgiNmiTest); // to itself, from inside the section
-    SpinMs(kHoldMs);                   // CPU 0 sends the second one meanwhile
+
+    // 1. Self-SGI inside the masked section. Wait until it has been handled
+    //    before signalling CPU 0 so CPU 0's cross-CPU SGI on the same INTID
+    //    cannot coalesce with a still-pending self-SGI.
+    GicSendSgi(c->index, kSgiNmiTest);
+    const u64 self_start = ReadCounterOrdered();
+    while (__atomic_load_n(&g_t.hits_inside, __ATOMIC_ACQUIRE) < 1u &&
+           (ReadCounterOrdered() - self_start) < handshake_ticks)
+    {
+        asm volatile("yield" ::: "memory");
+    }
+
+    // 2. Release CPU 0 to send the cross-CPU NMI, then remain masked until both
+    //    expected NMIs have landed (bounded) and at least kHoldMs have elapsed
+    //    so normal timer-tick suppression is still proved.
+    const bool self_ok = __atomic_load_n(&g_t.hits_inside, __ATOMIC_ACQUIRE) >= 1u;
+    if (g_t.expected > 1u)
+    {
+        __atomic_store_n(&g_t.ready_for_cross, self_ok ? 1u : 2u, __ATOMIC_RELEASE);
+    }
+    if (self_ok)
+    {
+        const u64 cross_start = ReadCounterOrdered();
+        while ((__atomic_load_n(&g_t.hits_inside, __ATOMIC_ACQUIRE) < g_t.expected &&
+                (ReadCounterOrdered() - cross_start) < handshake_ticks) ||
+               (ReadCounterOrdered() - hold_start) < hold_ticks)
+        {
+            asm volatile("yield" ::: "memory");
+        }
+    }
+    else
+    {
+        while ((ReadCounterOrdered() - hold_start) < hold_ticks)
+        {
+            asm volatile("yield" ::: "memory");
+        }
+    }
+
     __atomic_store_n(&g_t.in_section, 0u, __ATOMIC_RELEASE);
     g_t.ticks_end = __atomic_load_n(&c->ticks, __ATOMIC_RELAXED);
     g_t.masked_entries = __atomic_load_n(&g_masked_entries[c->index], __ATOMIC_RELAXED) - entries0;
     g_section_lock.UnlockIrqRestore(flags);
-    SpinMs(kHoldMs); // IRQs on: the held-back timer ticks arrive now
+
+    // IRQs on: poll up to 500 ms for a held-back timer tick to arrive (matching
+    // SpinLockSelfTest rather than relying on a fixed 30 ms sleep).
+    const u64 tick_ticks = MsToTicks(kPostUnlockTimeoutMs);
+    const u64 tick_start = ReadCounterOrdered();
+    while (__atomic_load_n(&c->ticks, __ATOMIC_RELAXED) <= g_t.ticks_end &&
+           (ReadCounterOrdered() - tick_start) < tick_ticks)
+    {
+        asm volatile("yield" ::: "memory");
+    }
     g_t.ticks_after = __atomic_load_n(&c->ticks, __ATOMIC_RELAXED);
 }
 
@@ -74,7 +128,7 @@ void NmiTestSgiHandler(void* /*ctx*/, u32 /*intid*/)
     if (c->index == g_t.cpu && __atomic_load_n(&g_t.in_section, __ATOMIC_ACQUIRE) != 0)
     {
         g_t.pmr_at_nmi = DUETOS_A64_READ_SYSREG(icc_pmr_el1);
-        __atomic_fetch_add(&g_t.hits_inside, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_t.hits_inside, 1u, __ATOMIC_RELEASE);
     }
 }
 
@@ -92,8 +146,10 @@ bool NmiSelfTest()
         return true;
     }
     const u32 ncpu = CpuCountOnline();
+    const u32 expected = (ncpu > 1) ? 2u : 1u;
     g_t = NmiTest{};
     g_t.cpu = (ncpu > 1) ? 1u : 0u;
+    g_t.expected = expected;
     Thread* t = ThreadCreate("nmi-section", &CriticalMain, nullptr, g_t.cpu);
     if (t == nullptr)
     {
@@ -101,21 +157,25 @@ bool NmiSelfTest()
         return false;
     }
     ThreadStart(t);
-    u32 expected = 1;
     if (ncpu > 1)
     {
-        // Cross-CPU NMI while the other CPU sits in its masked section.
-        const u64 deadline = DUETOS_A64_READ_SYSREG(cntvct_el0) + DUETOS_A64_READ_SYSREG(cntfrq_el0);
-        while (__atomic_load_n(&g_t.in_section, __ATOMIC_ACQUIRE) == 0 && DUETOS_A64_READ_SYSREG(cntvct_el0) < deadline)
+        // Cross-CPU NMI once the critical thread has handled its self-SGI inside
+        // the masked section (atomic handshake, no blind sleep or coalescing).
+        const u64 wait_ticks = MsToTicks(2u * kHandshakeTimeoutMs);
+        const u64 wait_start = ReadCounterOrdered();
+        u32 ready = 0;
+        while ((ready = __atomic_load_n(&g_t.ready_for_cross, __ATOMIC_ACQUIRE)) == 0 &&
+               (ReadCounterOrdered() - wait_start) < wait_ticks)
         {
             asm volatile("yield" ::: "memory");
         }
-        SpinMs(5);
-        GicSendSgi(g_t.cpu, kSgiNmiTest);
-        expected = 2;
+        if (ready == 1u)
+        {
+            GicSendSgi(g_t.cpu, kSgiNmiTest);
+        }
     }
     (void)Join(t);
-    const u32 hits = __atomic_load_n(&g_t.hits_inside, __ATOMIC_RELAXED);
+    const u32 hits = __atomic_load_n(&g_t.hits_inside, __ATOMIC_ACQUIRE);
     const bool masked_ok = g_t.pmr_in_section == kPmrIrqMasked && (g_t.daif_in_section & kDaifIBit) == 0;
     const bool ok = hits == expected && masked_ok && g_t.pmr_at_nmi == kPmrIrqMasked &&
                     g_t.masked_entries >= expected && g_t.ticks_end == g_t.ticks_before &&

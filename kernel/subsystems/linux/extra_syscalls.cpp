@@ -36,6 +36,7 @@
 #include "subsystems/linux/fs_modify_notify.h"
 #include "subsystems/linux/io_uring_enter_args.h"
 #include "subsystems/linux/linux_exit_work.h"
+#include "subsystems/linux/memfd_seal_rules.h"
 #include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
@@ -63,7 +64,7 @@ namespace
 {
 
 constexpr u32 kMemfdPoolCap = 32;
-constexpr u32 kMemfdMaxPages = 1024; // 4 MiB / memfd cap (matches kMaxBorrowedRangePages)
+constexpr u32 kMemfdMaxPages = 1024; // 4 MiB / memfd cap (within mm::kMaxBorrowedRangePages = 4096)
 constexpr u32 kMemfdMapCap = 64;
 
 constexpr u64 kPage = 4096ull;
@@ -79,6 +80,8 @@ struct Memfd
     u32 refs;
     u32 page_count;
     u32 map_count;
+    u32 seals;         // F_SEAL_* bits; F_SEAL_SEAL until MFD_ALLOW_SEALING clears it
+    u32 maywrite_maps; // live MAP_SHARED claims created while not write-sealed (VM_MAYWRITE)
     u64 size_bytes;
     mm::PhysAddr* frames; // KMalloc'd page_count entries
     char name[32];
@@ -88,11 +91,13 @@ struct MemfdSharedMap
 {
     bool in_use;
     bool publishing;
-    u8 _pad[2];
+    bool deny_write; // created while write-sealed: mprotect may not add PROT_WRITE
+    u8 _pad[1];
     u32 memfd_idx;
     u32 page_offset;
     u32 page_count;
     u64 base_va;
+    u64 pte_flags;
     core::Process* owner;
 };
 
@@ -130,6 +135,8 @@ void MemfdReapExitedOwners()
             ++item_count;
             if (midx < kMemfdPoolCap && g_memfd_pool[midx].map_count > 0)
                 --g_memfd_pool[midx].map_count;
+            if (midx < kMemfdPoolCap && !entry.deny_write && g_memfd_pool[midx].maywrite_maps > 0)
+                --g_memfd_pool[midx].maywrite_maps;
             entry = {};
         }
     }
@@ -161,6 +168,8 @@ i32 MemfdAlloc(const char* name, u64 page_count)
             m.refs = 1;
             m.page_count = 0;
             m.map_count = 0;
+            m.seals = kFSealSeal; // MFD_ALLOW_SEALING clears it (MemfdAllowSealing)
+            m.maywrite_maps = 0;
             m.size_bytes = 0;
             m.frames = nullptr;
             for (u32 j = 0; j < sizeof(m.name); ++j)
@@ -254,7 +263,8 @@ i64 MemfdCreateFlagsError(u64 flags)
     if ((f & kMfdHugetlb) != 0)
         return kEINVAL;
     // GAP: no F_SEAL_EXEC / exec-mode tracking (MFD_NOEXEC_SEAL, MFD_EXEC are
-    // Linux 6.3+); fail as a pre-6.3 kernel does — revisit with memfd seals.
+    // Linux 6.3+); fail as a pre-6.3 kernel does — revisit with exec-mode
+    // tracking (F_SEAL_SHRINK/GROW/WRITE/FUTURE_WRITE are enforced).
     if ((f & (kMfdNoexecSeal | kMfdExec)) != 0)
         return kEINVAL;
     return 0;
@@ -317,6 +327,8 @@ void MemfdRelease(u32 idx)
             m.frames = nullptr;
             m.page_count = 0;
             m.map_count = 0;
+            m.seals = 0;
+            m.maywrite_maps = 0;
             m.size_bytes = 0;
             m.in_use = false;
         }
@@ -359,13 +371,14 @@ u64 MemfdSize(u32 idx)
     return m.in_use ? m.size_bytes : 0;
 }
 
-bool MemfdResize(u32 idx, u64 new_size)
+// Grow backing page capacity to at least `needed_pages` WITHOUT changing
+// logical `size_bytes`. Keeps `m.frames` pinned immutable while `map_count > 0`
+// and refuses growth while F_SEAL_GROW is set (`*out_sealed = true`).
+bool MemfdEnsureCapacity(u32 idx, u32 needed_pages, bool* out_sealed = nullptr)
 {
-    MemfdReapExitedOwners();
-    if (idx >= kMemfdPoolCap)
-        return false;
-    u32 needed_pages = 0;
-    if (!MemfdPagesForSize(new_size, &needed_pages))
+    if (out_sealed != nullptr)
+        *out_sealed = false;
+    if (idx >= kMemfdPoolCap || needed_pages == 0 || needed_pages > kMemfdMaxPages)
         return false;
 
     u32 old_pages = 0;
@@ -375,27 +388,12 @@ bool MemfdResize(u32 idx, u64 new_size)
         if (!m.in_use || m.frames == nullptr)
             return false;
         if (needed_pages <= m.page_count)
-        {
-            if (new_size < m.size_bytes)
-            {
-                u64 pos = new_size;
-                while (pos < m.size_bytes)
-                {
-                    const u32 pg = static_cast<u32>(pos / kPage);
-                    if (pg >= m.page_count)
-                        break;
-                    const u64 pg_off = pos % kPage;
-                    u64 chunk = kPage - pg_off;
-                    if (chunk > m.size_bytes - pos)
-                        chunk = m.size_bytes - pos;
-                    auto* dst = reinterpret_cast<u8*>(mm::PhysToVirt(m.frames[pg])) + pg_off;
-                    for (u64 b = 0; b < chunk; ++b)
-                        dst[b] = 0;
-                    pos += chunk;
-                }
-            }
-            m.size_bytes = new_size;
             return true;
+        if ((m.seals & kFSealGrow) != 0)
+        {
+            if (out_sealed != nullptr)
+                *out_sealed = true;
+            return false;
         }
         if (m.map_count > 0)
             return false; // Frame vector is pinned immutable while borrowed mappings exist.
@@ -428,22 +426,32 @@ bool MemfdResize(u32 idx, u64 new_size)
     }
 
     mm::PhysAddr* old_frames = nullptr;
-    bool ok = false;
+    bool installed = false;
+    bool satisfied = false;
+    bool sealed_hit = false;
     {
         sync::SpinLockGuard guard(g_memfd_lock);
         Memfd& m = g_memfd_pool[idx];
-        if (m.in_use && m.frames != nullptr && m.page_count == old_pages && m.map_count == 0)
+        if (m.in_use && m.frames != nullptr && m.page_count >= needed_pages)
+        {
+            satisfied = true;
+        }
+        else if (m.in_use && m.frames != nullptr && (m.seals & kFSealGrow) != 0)
+        {
+            sealed_hit = true;
+        }
+        else if (m.in_use && m.frames != nullptr && m.page_count == old_pages && m.map_count == 0)
         {
             for (u32 i = 0; i < old_pages; ++i)
                 new_frames[i] = m.frames[i];
             old_frames = m.frames;
             m.frames = new_frames;
             m.page_count = needed_pages;
-            m.size_bytes = new_size;
-            ok = true;
+            installed = true;
+            satisfied = true;
         }
     }
-    if (!ok)
+    if (!installed)
     {
         for (u32 i = 0; i < extra; ++i)
             mm::FreeFrame(new_frames[old_pages + i]);
@@ -454,7 +462,78 @@ bool MemfdResize(u32 idx, u64 new_size)
         mm::KFree(old_frames);
     }
     MemfdRelease(idx);
-    return ok;
+    if (sealed_hit && out_sealed != nullptr)
+        *out_sealed = true;
+    return satisfied;
+}
+
+bool MemfdResize(u32 idx, u64 new_size, bool* out_sealed)
+{
+    MemfdReapExitedOwners();
+    if (out_sealed != nullptr)
+        *out_sealed = false;
+    if (idx >= kMemfdPoolCap)
+        return false;
+    u32 needed_pages = 0;
+    if (!MemfdPagesForSize(new_size, &needed_pages))
+        return false;
+
+    bool need_cap = false;
+    {
+        sync::SpinLockGuard guard(g_memfd_lock);
+        const Memfd& m = g_memfd_pool[idx];
+        if (!m.in_use || m.frames == nullptr)
+            return false;
+        // F_SEAL_SHRINK / F_SEAL_GROW (shmem_setattr); F_SEAL_WRITE alone
+        // does not block a resize.
+        if (MemfdSealsDenyResize(m.seals, m.size_bytes, new_size))
+        {
+            if (out_sealed != nullptr)
+                *out_sealed = true;
+            return false;
+        }
+        if (needed_pages > m.page_count)
+            need_cap = true;
+    }
+
+    if (need_cap && !MemfdEnsureCapacity(idx, needed_pages, out_sealed))
+        return false;
+
+    sync::SpinLockGuard guard(g_memfd_lock);
+    Memfd& m = g_memfd_pool[idx];
+    if (!m.in_use || m.frames == nullptr)
+        return false;
+    // Re-check seals after unlocked capacity allocation: F_ADD_SEALS may have
+    // raced with frame allocation. Because MemfdEnsureCapacity never mutates
+    // size_bytes, failing here leaves logical size untouched.
+    if (MemfdSealsDenyResize(m.seals, m.size_bytes, new_size))
+    {
+        if (out_sealed != nullptr)
+            *out_sealed = true;
+        return false;
+    }
+    if (needed_pages > m.page_count)
+        return false;
+    if (new_size < m.size_bytes)
+    {
+        u64 pos = new_size;
+        while (pos < m.size_bytes)
+        {
+            const u32 pg = static_cast<u32>(pos / kPage);
+            if (pg >= m.page_count)
+                break;
+            const u64 pg_off = pos % kPage;
+            u64 chunk = kPage - pg_off;
+            if (chunk > m.size_bytes - pos)
+                chunk = m.size_bytes - pos;
+            auto* dst = reinterpret_cast<u8*>(mm::PhysToVirt(m.frames[pg])) + pg_off;
+            for (u64 b = 0; b < chunk; ++b)
+                dst[b] = 0;
+            pos += chunk;
+        }
+    }
+    m.size_bytes = new_size;
+    return true;
 }
 
 i64 MemfdRead(u32 idx, u64 offset, void* dst, u64 len)
@@ -504,37 +583,72 @@ i64 MemfdWrite(u32 idx, u64 offset, const void* src, u64 len)
     if (end_pos > static_cast<u64>(kMemfdMaxPages) * kPage)
         return kEFBIG;
 
-    // Grow backing pages if the write extends beyond the current allocation.
-    bool need_grow = false;
+    // Decide required backing capacity WITHOUT changing logical size_bytes.
+    // Under F_SEAL_GROW, never attempt to grow capacity past size_bytes: chunks
+    // inside existing logical size still commit as a short write independent of
+    // how many backing pages happened to be allocated already.
+    u32 needed_pages = 0;
+    bool need_cap = false;
     {
         sync::SpinLockGuard guard(g_memfd_lock);
         const Memfd& m = g_memfd_pool[idx];
         if (!m.in_use || m.frames == nullptr)
             return kEBADF;
-        if (end_pos > static_cast<u64>(m.page_count) * kPage)
-            need_grow = true;
+        if (MemfdSealsDenyWrite(m.seals))
+            return kEPERM;
+        u64 target_end = end_pos;
+        if ((m.seals & kFSealGrow) != 0)
+        {
+            const u64 pg_off = offset % kPage;
+            u64 first_chunk = kPage - pg_off;
+            if (first_chunk > len)
+                first_chunk = len;
+            if (MemfdSealsDenyChunk(m.seals, offset + first_chunk, m.size_bytes))
+                return kEPERM;
+            if (target_end > m.size_bytes)
+                target_end = m.size_bytes;
+        }
+        if (!MemfdPagesForSize(target_end, &needed_pages))
+            return kEFBIG;
+        if (needed_pages > m.page_count)
+            need_cap = true;
     }
-    if (need_grow && !MemfdResize(idx, end_pos))
+    if (need_cap && !MemfdEnsureCapacity(idx, needed_pages))
         return kENOSPC;
 
+    // The seal re-check, copy, and size_bytes publication all run under one
+    // g_memfd_lock hold, so F_ADD_SEALS cannot interleave and a rejected write
+    // never alters size_bytes.
     sync::SpinLockGuard guard(g_memfd_lock);
     Memfd& m = g_memfd_pool[idx];
     if (!m.in_use || m.frames == nullptr)
         return kEBADF;
-    if (end_pos > static_cast<u64>(m.page_count) * kPage)
-        return kENOSPC;
+    if (MemfdSealsDenyWrite(m.seals))
+        return kEPERM;
     const auto* in = static_cast<const u8*>(src);
     u64 written = 0;
     while (written < len)
     {
         const u64 pos = offset + written;
-        const u32 pg = static_cast<u32>(pos / kPage);
-        if (pg >= m.page_count)
-            break;
         const u64 pg_off = pos % kPage;
         u64 chunk = kPage - pg_off;
         if (chunk > len - written)
             chunk = len - written;
+        // F_SEAL_GROW: check chunk boundary BEFORE page_count so behavior depends
+        // strictly on logical size_bytes, never on incidental backing capacity.
+        if (MemfdSealsDenyChunk(m.seals, pos + chunk, m.size_bytes))
+        {
+            if (written == 0)
+                return kEPERM;
+            break;
+        }
+        const u32 pg = static_cast<u32>(pos / kPage);
+        if (pg >= m.page_count)
+        {
+            if (written == 0)
+                return kENOSPC;
+            break;
+        }
         auto* dst = reinterpret_cast<u8*>(mm::PhysToVirt(m.frames[pg])) + pg_off;
         for (u64 b = 0; b < chunk; ++b)
             dst[b] = in[written + b];
@@ -545,10 +659,28 @@ i64 MemfdWrite(u32 idx, u64 offset, const void* src, u64 len)
     return static_cast<i64>(written);
 }
 
-i64 MemfdMapShared(core::Process* p, u32 idx, u64 base, u64 aligned_len, u64 file_off, u64 pte_flags)
+// Reserve a MAP_SHARED memfd claim (and, for MAP_FIXED replacements that split
+// an existing claim in two, a dedicated split slot) BEFORE destructive
+// MAP_FIXED destination teardown. Linearizes seal eligibility, capacity
+// allocation, slot reservation, and map_count/maywrite_maps publication under
+// g_memfd_lock so neither a concurrent F_ADD_SEALS(F_SEAL_WRITE) nor a
+// middle-split slot shortage can fail after PrepareFixedTargetRange unmaps
+// destination pages. Because DuetOS installs borrowed PTEs eagerly (without
+// lazy SIGBUS past-EOF faulting), mappings beyond the current backing page
+// count (`MemfdPagesForSize(size_bytes)`, minimum 1 page so a 0-byte sealed
+// memfd still permits a 1-page read-only MAP_SHARED) are refused while
+// F_SEAL_GROW, F_SEAL_WRITE, or F_SEAL_FUTURE_WRITE is set.
+i64 MemfdReserveMapShared(core::Process* p, u32 idx, u64 base, u64 aligned_len, u64 file_off, u64 pte_flags,
+                          bool is_fixed_replace, MemfdMapReservation* out_res)
 {
+    if (out_res == nullptr)
+        return kEINVAL;
+    *out_res = {};
+    out_res->map_slot = -1;
+    out_res->split_slot = -1;
+
     MemfdReapExitedOwners();
-    if (p == nullptr || p->as == nullptr || idx >= kMemfdPoolCap || aligned_len == 0)
+    if (p == nullptr || p->as == nullptr || idx >= kMemfdPoolCap || aligned_len == 0 || base + aligned_len < base)
         return kEINVAL;
     if ((file_off & (kPage - 1)) != 0 || (aligned_len & (kPage - 1)) != 0)
         return kEINVAL;
@@ -561,75 +693,202 @@ i64 MemfdMapShared(core::Process* p, u32 idx, u64 base, u64 aligned_len, u64 fil
     }
     const u32 page_off = static_cast<u32>(page_off_u64);
     const u32 page_count = static_cast<u32>(page_count_u64);
+    const u32 needed_pages = page_off + page_count;
+    const bool writable = (pte_flags & mm::kPageWritable) != 0;
 
-    // Ensure backing frames exist up to file_off + aligned_len before pinning.
-    bool need_grow = false;
+    auto past_eof_denied = [&](const Memfd& m) -> bool
+    {
+        if ((m.seals & (kFSealGrow | kFSealWrite | kFSealFutureWrite)) == 0)
+            return false;
+        u32 logical_pages = 1;
+        (void)MemfdPagesForSize(m.size_bytes, &logical_pages);
+        return needed_pages > logical_pages;
+    };
+
+    bool need_cap = false;
     {
         sync::SpinLockGuard guard(g_memfd_lock);
         const Memfd& m = g_memfd_pool[idx];
         if (!m.in_use || m.frames == nullptr)
             return kEBADF;
-        if (page_off + page_count > m.page_count)
-            need_grow = true;
+        if (MemfdSealsDenyWritableMap(m.seals, writable) || past_eof_denied(m))
+            return kEPERM;
+        if (needed_pages > m.page_count)
+            need_cap = true;
     }
-    if (need_grow && !MemfdResize(idx, static_cast<u64>(page_off + page_count) * kPage))
-        return kENOMEM;
+    if (need_cap)
+    {
+        bool cap_sealed = false;
+        if (!MemfdEnsureCapacity(idx, needed_pages, &cap_sealed))
+            return cap_sealed ? kEPERM : kENOMEM;
+    }
 
-    i32 map_slot = -1;
-    const mm::PhysAddr* frames_slice = nullptr;
+    const u64 req_end = base + aligned_len;
     {
         sync::SpinLockGuard guard(g_memfd_lock);
         Memfd& m = g_memfd_pool[idx];
-        if (!m.in_use || m.frames == nullptr || page_off + page_count > m.page_count)
+        if (!m.in_use || m.frames == nullptr)
+            return kEBADF;
+        // Re-validate seals atomically with claim & maywrite_maps publication.
+        if (MemfdSealsDenyWritableMap(m.seals, writable) || past_eof_denied(m))
+            return kEPERM;
+        if (needed_pages > m.page_count)
             return kENOMEM;
+
+        bool needs_split = false;
+        if (is_fixed_replace)
+        {
+            for (u32 i = 0; i < kMemfdMapCap; ++i)
+            {
+                const MemfdSharedMap& entry = g_memfd_maps[i];
+                if (!entry.in_use || entry.owner != p || entry.page_count == 0)
+                    continue;
+                const u64 entry_end = entry.base_va + static_cast<u64>(entry.page_count) * kPage;
+                if (entry.base_va >= req_end || base >= entry_end)
+                    continue;
+                if (entry.publishing)
+                    return kMemfdEBUSY;
+                if (base > entry.base_va && req_end < entry_end)
+                    needs_split = true;
+            }
+        }
+
+        i32 map_slot = -1;
+        i32 split_slot = -1;
         for (u32 i = 0; i < kMemfdMapCap; ++i)
         {
-            if (!g_memfd_maps[i].in_use)
+            if (g_memfd_maps[i].in_use)
+                continue;
+            if (map_slot < 0)
             {
                 map_slot = static_cast<i32>(i);
-                g_memfd_maps[i].in_use = true;
-                g_memfd_maps[i].publishing = true;
-                g_memfd_maps[i].memfd_idx = idx;
-                g_memfd_maps[i].page_offset = page_off;
-                g_memfd_maps[i].page_count = page_count;
-                g_memfd_maps[i].base_va = base;
-                g_memfd_maps[i].owner = p;
+                if (!needs_split)
+                    break;
+            }
+            else
+            {
+                split_slot = static_cast<i32>(i);
                 break;
             }
         }
-        if (map_slot < 0)
+        if (map_slot < 0 || (needs_split && split_slot < 0))
             return kENOMEM;
+
+        const bool claim_deny_write = MemfdSealsDenyWrite(m.seals);
+        // Reserve the claim slot with base_va=0, page_count=0 so
+        // PrepareFixedTargetRange's MemfdUnmapRange never collides with our
+        // own in-flight reservation while still pinning the slot and
+        // blocking concurrent F_ADD_SEALS(F_SEAL_WRITE) via maywrite_maps.
+        MemfdSharedMap& slot = g_memfd_maps[map_slot];
+        slot = {};
+        slot.in_use = true;
+        slot.publishing = true;
+        slot.deny_write = claim_deny_write;
+        slot.memfd_idx = idx;
+        slot.page_offset = page_off;
+        slot.page_count = 0;
+        slot.base_va = 0;
+        slot.pte_flags = pte_flags;
+        slot.owner = p;
+
+        if (split_slot >= 0)
+        {
+            MemfdSharedMap& sp = g_memfd_maps[split_slot];
+            sp = {};
+            sp.in_use = true;
+            sp.publishing = true;
+        }
+
         ++m.refs;
         ++m.map_count;
-        frames_slice = m.frames + page_off;
+        if (!claim_deny_write)
+            ++m.maywrite_maps;
+
+        out_res->active = true;
+        out_res->deny_write = claim_deny_write;
+        out_res->map_slot = map_slot;
+        out_res->split_slot = split_slot;
+        out_res->memfd_idx = idx;
+        out_res->page_offset = page_off;
+        out_res->page_count = page_count;
+        out_res->base_va = base;
+        out_res->pte_flags = pte_flags;
+        out_res->owner = p;
+        out_res->frames_slice = m.frames + page_off;
     }
 
     core::ProcessRetain(p);
-    if (!mm::AddressSpaceMapBorrowedRange(p->as, base, frames_slice, page_count, pte_flags))
-    {
-        {
-            sync::SpinLockGuard guard(g_memfd_lock);
-            g_memfd_maps[map_slot] = {};
-            if (g_memfd_pool[idx].map_count > 0)
-                --g_memfd_pool[idx].map_count;
-        }
-        MemfdRelease(idx);
-        core::ProcessRelease(p);
-        return kENOMEM;
-    }
-
-    {
-        sync::SpinLockGuard guard(g_memfd_lock);
-        g_memfd_maps[map_slot].publishing = false;
-    }
     return 0;
 }
 
-u64 MemfdUnmapRange(core::Process* p, u64 addr, u64 aligned_len)
+void MemfdAbortMapShared(MemfdMapReservation* res)
+{
+    if (res == nullptr || !res->active)
+        return;
+    const u32 idx = res->memfd_idx;
+    core::Process* owner = res->owner;
+    {
+        sync::SpinLockGuard guard(g_memfd_lock);
+        if (res->map_slot >= 0 && static_cast<u32>(res->map_slot) < kMemfdMapCap)
+            g_memfd_maps[res->map_slot] = {};
+        if (res->split_slot >= 0 && static_cast<u32>(res->split_slot) < kMemfdMapCap)
+            g_memfd_maps[res->split_slot] = {};
+        if (idx < kMemfdPoolCap)
+        {
+            if (g_memfd_pool[idx].map_count > 0)
+                --g_memfd_pool[idx].map_count;
+            if (!res->deny_write && g_memfd_pool[idx].maywrite_maps > 0)
+                --g_memfd_pool[idx].maywrite_maps;
+        }
+    }
+    res->active = false;
+    res->map_slot = -1;
+    res->split_slot = -1;
+    MemfdRelease(idx);
+    if (owner != nullptr)
+        core::ProcessRelease(owner);
+}
+
+i64 MemfdCommitMapShared(MemfdMapReservation* res)
+{
+    if (res == nullptr || !res->active || res->owner == nullptr || res->owner->as == nullptr)
+        return kEINVAL;
+    if (!mm::AddressSpaceMapBorrowedRange(res->owner->as, res->base_va, res->frames_slice, res->page_count,
+                                          res->pte_flags))
+    {
+        MemfdAbortMapShared(res);
+        return kENOMEM;
+    }
+    {
+        sync::SpinLockGuard guard(g_memfd_lock);
+        MemfdSharedMap& slot = g_memfd_maps[res->map_slot];
+        slot.base_va = res->base_va;
+        slot.page_count = res->page_count;
+        slot.publishing = false;
+        if (res->split_slot >= 0 && static_cast<u32>(res->split_slot) < kMemfdMapCap)
+            g_memfd_maps[res->split_slot] = {};
+    }
+    res->active = false;
+    res->map_slot = -1;
+    res->split_slot = -1;
+    return 0;
+}
+
+i64 MemfdMapShared(core::Process* p, u32 idx, u64 base, u64 aligned_len, u64 file_off, u64 pte_flags)
+{
+    MemfdMapReservation res{};
+    if (const i64 rc = MemfdReserveMapShared(p, idx, base, aligned_len, file_off, pte_flags, false, &res); rc < 0)
+        return rc;
+    return MemfdCommitMapShared(&res);
+}
+
+i64 MemfdUnmapRangeWithSplitReserve(core::Process* p, u64 addr, u64 aligned_len, i32* reserved_split_slot)
 {
     MemfdReapExitedOwners();
     if (p == nullptr || p->as == nullptr || aligned_len == 0)
         return 0;
+    if (addr > ~u64{0} - aligned_len)
+        return kEINVAL;
     if (LinuxIsRangeSealed(p->pid, addr, aligned_len))
         return 0;
     const u64 req_end = addr + aligned_len;
@@ -637,55 +896,656 @@ u64 MemfdUnmapRange(core::Process* p, u64 addr, u64 aligned_len)
 
     for (;;)
     {
-        MemfdSharedMap claimed{};
+        i32 hit_slot = -1;
+        i32 split_slot = -1;
+        bool split_from_reserve = false;
+        MemfdSharedMap snap{};
         const mm::PhysAddr* frames_slice = nullptr;
-        bool found_full = false;
+        u64 ov_lo = 0;
+        u64 ov_hi = 0;
+        bool busy_overlap = false;
         {
             sync::SpinLockGuard guard(g_memfd_lock);
             for (u32 i = 0; i < kMemfdMapCap; ++i)
             {
                 MemfdSharedMap& entry = g_memfd_maps[i];
-                if (!entry.in_use || entry.publishing || entry.owner != p)
+                if (!entry.in_use || entry.owner != p || entry.page_count == 0)
                     continue;
                 const u64 entry_end = entry.base_va + static_cast<u64>(entry.page_count) * kPage;
-                if (entry.base_va >= addr && entry_end <= req_end)
+                if (entry.base_va >= req_end || addr >= entry_end)
+                    continue;
+                if (entry.publishing)
                 {
-                    claimed = entry;
-                    entry = {};
-                    if (claimed.memfd_idx < kMemfdPoolCap)
-                    {
-                        const Memfd& m = g_memfd_pool[claimed.memfd_idx];
-                        if (m.in_use && m.frames != nullptr && claimed.page_offset + claimed.page_count <= m.page_count)
-                            frames_slice = m.frames + claimed.page_offset;
-                    }
-                    found_full = true;
+                    busy_overlap = true;
                     break;
+                }
+                ov_lo = (addr > entry.base_va) ? addr : entry.base_va;
+                ov_hi = (req_end < entry_end) ? req_end : entry_end;
+                const bool is_middle_split = (ov_lo > entry.base_va && ov_hi < entry_end);
+                if (is_middle_split)
+                {
+                    if (reserved_split_slot != nullptr && *reserved_split_slot >= 0 &&
+                        static_cast<u32>(*reserved_split_slot) < kMemfdMapCap)
+                    {
+                        split_slot = *reserved_split_slot;
+                        *reserved_split_slot = -1;
+                        split_from_reserve = true;
+                    }
+                    else
+                    {
+                        for (u32 s = 0; s < kMemfdMapCap; ++s)
+                        {
+                            if (!g_memfd_maps[s].in_use)
+                            {
+                                split_slot = static_cast<i32>(s);
+                                break;
+                            }
+                        }
+                    }
+                    if (split_slot < 0)
+                        return kENOMEM;
+                    g_memfd_maps[split_slot] = {};
+                    g_memfd_maps[split_slot].in_use = true;
+                    g_memfd_maps[split_slot].publishing = true;
+                }
+                if (entry.memfd_idx < kMemfdPoolCap)
+                {
+                    const Memfd& m = g_memfd_pool[entry.memfd_idx];
+                    if (m.in_use && m.frames != nullptr && entry.page_offset + entry.page_count <= m.page_count)
+                        frames_slice = m.frames + entry.page_offset;
+                }
+                if (frames_slice == nullptr)
+                {
+                    if (split_slot >= 0)
+                    {
+                        if (split_from_reserve)
+                            *reserved_split_slot = split_slot;
+                        else
+                            g_memfd_maps[split_slot] = {};
+                    }
+                    return kMemfdEBUSY;
+                }
+                // Keep claim and accounting live (marked publishing) until the
+                // exact expected-frame unmap is confirmed.
+                entry.publishing = true;
+                snap = entry;
+                hit_slot = static_cast<i32>(i);
+                break;
+            }
+        }
+        if (busy_overlap)
+            return kMemfdEBUSY;
+        if (hit_slot < 0)
+            break;
+
+        const u64 entry_end = snap.base_va + static_cast<u64>(snap.page_count) * kPage;
+        const u32 left_pages = static_cast<u32>((ov_lo - snap.base_va) / kPage);
+        const u32 cut_pages = static_cast<u32>((ov_hi - ov_lo) / kPage);
+        const u32 right_pages = static_cast<u32>((entry_end - ov_hi) / kPage);
+
+        const bool unmapped =
+            mm::AddressSpaceUnmapBorrowedRangeExpected(p->as, ov_lo, frames_slice + left_pages, cut_pages);
+        if (!unmapped)
+        {
+            sync::SpinLockGuard guard(g_memfd_lock);
+            g_memfd_maps[hit_slot].publishing = false;
+            if (split_slot >= 0)
+            {
+                if (split_from_reserve)
+                    *reserved_split_slot = split_slot;
+                else
+                    g_memfd_maps[split_slot] = {};
+            }
+            return kMemfdEBUSY;
+        }
+
+        unmapped_pages += cut_pages;
+
+        if (left_pages == 0 && right_pages == 0)
+        {
+            // Full claim removed: release accounting and references only now.
+            {
+                sync::SpinLockGuard guard(g_memfd_lock);
+                g_memfd_maps[hit_slot] = {};
+                if (snap.memfd_idx < kMemfdPoolCap && g_memfd_pool[snap.memfd_idx].map_count > 0)
+                    --g_memfd_pool[snap.memfd_idx].map_count;
+                if (snap.memfd_idx < kMemfdPoolCap && !snap.deny_write &&
+                    g_memfd_pool[snap.memfd_idx].maywrite_maps > 0)
+                    --g_memfd_pool[snap.memfd_idx].maywrite_maps;
+            }
+            MemfdRelease(snap.memfd_idx);
+            core::ProcessRelease(snap.owner);
+        }
+        else if (left_pages == 0)
+        {
+            // Prefix trimmed: same single claim remains for the right suffix.
+            sync::SpinLockGuard guard(g_memfd_lock);
+            MemfdSharedMap& entry = g_memfd_maps[hit_slot];
+            entry.base_va = ov_hi;
+            entry.page_offset += cut_pages;
+            entry.page_count = right_pages;
+            entry.publishing = false;
+        }
+        else if (right_pages == 0)
+        {
+            // Suffix trimmed: same single claim remains for the left prefix.
+            sync::SpinLockGuard guard(g_memfd_lock);
+            MemfdSharedMap& entry = g_memfd_maps[hit_slot];
+            entry.page_count = left_pages;
+            entry.publishing = false;
+        }
+        else
+        {
+            // Middle punched out: left claim shrinks, right claim takes split_slot
+            // with balanced memfd/owner references and map/maywrite counts.
+            core::ProcessRetain(snap.owner);
+            sync::SpinLockGuard guard(g_memfd_lock);
+            MemfdSharedMap& left = g_memfd_maps[hit_slot];
+            left.page_count = left_pages;
+            left.publishing = false;
+            MemfdSharedMap& right = g_memfd_maps[split_slot];
+            right = snap;
+            right.in_use = true;
+            right.publishing = false;
+            right.base_va = ov_hi;
+            right.page_offset = snap.page_offset + left_pages + cut_pages;
+            right.page_count = right_pages;
+            if (snap.memfd_idx < kMemfdPoolCap)
+            {
+                Memfd& m = g_memfd_pool[snap.memfd_idx];
+                ++m.refs;
+                ++m.map_count;
+                if (!snap.deny_write)
+                    ++m.maywrite_maps;
+            }
+        }
+    }
+
+    return static_cast<i64>(unmapped_pages);
+}
+
+i64 MemfdUnmapRange(core::Process* p, u64 addr, u64 aligned_len)
+{
+    return MemfdUnmapRangeWithSplitReserve(p, addr, aligned_len, nullptr);
+}
+
+// MFD_ALLOW_SEALING: a memfd created without it keeps F_SEAL_SEAL for good
+// (Linux: it can never be sealed).
+void MemfdAllowSealing(u32 idx)
+{
+    if (idx >= kMemfdPoolCap)
+        return;
+    sync::SpinLockGuard guard(g_memfd_lock);
+    Memfd& m = g_memfd_pool[idx];
+    if (m.in_use)
+        m.seals &= ~kFSealSeal;
+}
+
+// fcntl(F_ADD_SEALS). Dead owners' claims are reaped first so a mapper that
+// exited does not leave F_SEAL_WRITE -EBUSY forever. The whole check-and-set
+// runs under g_memfd_lock, the lock MemfdWrite copies under and
+// MemfdResize/MemfdMapShared publish under, so it cannot race them.
+i64 MemfdAddSeals(u32 idx, u64 raw_seals, bool fd_writable)
+{
+    MemfdReapExitedOwners();
+    if (idx >= kMemfdPoolCap)
+        return kEINVAL;
+    sync::SpinLockGuard guard(g_memfd_lock);
+    Memfd& m = g_memfd_pool[idx];
+    if (!m.in_use)
+        return kEINVAL;
+    if (const i64 rc = MemfdAddSealsError(m.seals, raw_seals, fd_writable, m.maywrite_maps); rc != 0)
+        return rc;
+    m.seals |= static_cast<u32>(raw_seals);
+    return 0;
+}
+
+// fcntl(F_GET_SEALS): the seal bits, or a negative errno.
+i64 MemfdGetSeals(u32 idx)
+{
+    if (idx >= kMemfdPoolCap)
+        return kEINVAL;
+    sync::SpinLockGuard guard(g_memfd_lock);
+    const Memfd& m = g_memfd_pool[idx];
+    return m.in_use ? static_cast<i64>(m.seals) : kEINVAL;
+}
+
+// True when [addr, addr+len) overlaps a MAP_SHARED memfd claim of `p` that was
+// made while write-sealed: mprotect(PROT_WRITE) over it is -EACCES (Linux
+// cleared VM_MAYWRITE on that VMA).
+bool MemfdRangeDeniesWrite(core::Process* p, u64 addr, u64 len)
+{
+    if (p == nullptr || len == 0 || addr + len < addr)
+        return false;
+    sync::SpinLockGuard guard(g_memfd_lock);
+    for (u32 i = 0; i < kMemfdMapCap; ++i)
+    {
+        const MemfdSharedMap& entry = g_memfd_maps[i];
+        if (!entry.in_use || entry.owner != p || !entry.deny_write || entry.page_count == 0)
+            continue;
+        const u64 entry_end = entry.base_va + static_cast<u64>(entry.page_count) * kPage;
+        if (entry.base_va < addr + len && addr < entry_end)
+            return true;
+    }
+    return false;
+}
+
+bool MemfdRangeOverlaps(core::Process* p, u64 addr, u64 len)
+{
+    if (p == nullptr || len == 0 || addr + len < addr)
+        return false;
+    sync::SpinLockGuard guard(g_memfd_lock);
+    for (u32 i = 0; i < kMemfdMapCap; ++i)
+    {
+        const MemfdSharedMap& entry = g_memfd_maps[i];
+        if (!entry.in_use || entry.owner != p || entry.page_count == 0)
+            continue;
+        const u64 entry_end = entry.base_va + static_cast<u64>(entry.page_count) * kPage;
+        if (entry.base_va < addr + len && addr < entry_end)
+            return true;
+    }
+    return false;
+}
+
+bool MemfdHasBorrowedUserMappings(const core::Process* p)
+{
+    if (p == nullptr)
+        return false;
+    sync::SpinLockGuard guard(g_memfd_lock);
+    for (u32 i = 0; i < kMemfdMapCap; ++i)
+    {
+        if (g_memfd_maps[i].in_use && g_memfd_maps[i].owner == p)
+            return true;
+    }
+    return false;
+}
+
+bool MemfdHasBusyMappings(core::Process* p)
+{
+    if (p == nullptr || p->as == nullptr)
+        return false;
+    struct RangeSnap
+    {
+        u64 base_va;
+        u32 page_count;
+    };
+    RangeSnap ranges[kMemfdMapCap]{};
+    u32 count = 0;
+    {
+        sync::SpinLockGuard guard(g_memfd_lock);
+        for (u32 i = 0; i < kMemfdMapCap; ++i)
+        {
+            const MemfdSharedMap& entry = g_memfd_maps[i];
+            if (!entry.in_use || entry.owner != p)
+                continue;
+            if (entry.publishing)
+                return true;
+            ranges[count].base_va = entry.base_va;
+            ranges[count].page_count = entry.page_count;
+            ++count;
+        }
+    }
+    for (u32 i = 0; i < count; ++i)
+    {
+        if (mm::AddressSpaceRangeBusyForBorrowedOp(p->as, ranges[i].base_va, ranges[i].page_count))
+            return true;
+    }
+    return false;
+}
+
+// Protect one page belonging to a MAP_SHARED memfd claim of `p`. Returns:
+//   0        : `va` is not covered by a memfd claim (caller uses owned path)
+//   1        : memfd borrowed PTE updated cleanly
+//   kEACCES  : deny_write (sealed at map time) or sticky W^X violation
+//   kENOMEM  : busy/unmapped/failed borrowed protect
+i64 MemfdProtectPage(core::Process* p, u64 va, u64 new_flags)
+{
+    if (p == nullptr || p->as == nullptr || (va & (kPage - 1)) != 0)
+        return 0;
+    i32 hit_slot = -1;
+    mm::PhysAddr expected_frame = mm::kNullFrame;
+    {
+        sync::SpinLockGuard guard(g_memfd_lock);
+        for (u32 i = 0; i < kMemfdMapCap; ++i)
+        {
+            MemfdSharedMap& entry = g_memfd_maps[i];
+            if (!entry.in_use || entry.owner != p || entry.page_count == 0)
+                continue;
+            const u64 entry_end = entry.base_va + static_cast<u64>(entry.page_count) * kPage;
+            if (va < entry.base_va || va >= entry_end)
+                continue;
+            if (entry.publishing)
+                return kENOMEM;
+            if ((new_flags & mm::kPageWritable) != 0 && entry.deny_write)
+                return kEACCES;
+            if (entry.memfd_idx >= kMemfdPoolCap)
+                return kENOMEM;
+            const Memfd& m = g_memfd_pool[entry.memfd_idx];
+            const u32 rel_pg = static_cast<u32>((va - entry.base_va) / kPage);
+            if (!m.in_use || m.frames == nullptr || entry.page_offset + rel_pg >= m.page_count)
+                return kENOMEM;
+            expected_frame = m.frames[entry.page_offset + rel_pg];
+            entry.publishing = true;
+            hit_slot = static_cast<i32>(i);
+            break;
+        }
+    }
+    if (hit_slot < 0)
+        return 0;
+
+    const bool ok = mm::AddressSpaceProtectBorrowedRangeExpected(p->as, va, &expected_frame, 1, new_flags);
+    {
+        sync::SpinLockGuard guard(g_memfd_lock);
+        g_memfd_maps[hit_slot].publishing = false;
+        if (ok && g_memfd_maps[hit_slot].page_count == 1)
+            g_memfd_maps[hit_slot].pte_flags = new_flags;
+    }
+    if (!ok)
+    {
+        if ((new_flags & mm::kPageNoExecute) == 0 && mm::UserPteEverWritable(mm::AddressSpaceProbePteRaw(p->as, va)))
+            return kEACCES;
+        return kENOMEM;
+    }
+    return 1;
+}
+
+// Tear down every MAP_SHARED memfd claim owned by `p` with confirmed PTE
+// removal and balanced claim/reference release outside g_memfd_lock. Used by
+// both failed-fork rollback and execve teardown.
+bool MemfdTeardownProcessMappings(core::Process* p)
+{
+    if (p == nullptr)
+        return true;
+    for (;;)
+    {
+        i32 hit_slot = -1;
+        MemfdSharedMap snap{};
+        const mm::PhysAddr* frames_slice = nullptr;
+        bool busy = false;
+        {
+            sync::SpinLockGuard guard(g_memfd_lock);
+            for (u32 i = 0; i < kMemfdMapCap; ++i)
+            {
+                MemfdSharedMap& entry = g_memfd_maps[i];
+                if (!entry.in_use || entry.owner != p)
+                    continue;
+                if (entry.publishing)
+                {
+                    busy = true;
+                    break;
+                }
+                if (entry.memfd_idx < kMemfdPoolCap)
+                {
+                    const Memfd& m = g_memfd_pool[entry.memfd_idx];
+                    if (m.in_use && m.frames != nullptr && entry.page_offset + entry.page_count <= m.page_count)
+                        frames_slice = m.frames + entry.page_offset;
+                }
+                if (frames_slice == nullptr)
+                {
+                    busy = true;
+                    break;
+                }
+                entry.publishing = true;
+                snap = entry;
+                hit_slot = static_cast<i32>(i);
+                break;
+            }
+        }
+        if (busy)
+            return false;
+        if (hit_slot < 0)
+            return true;
+
+        const bool unmapped = (p->as != nullptr) && mm::AddressSpaceUnmapBorrowedRangeExpected(
+                                                        p->as, snap.base_va, frames_slice, snap.page_count);
+        if (!unmapped)
+        {
+            sync::SpinLockGuard guard(g_memfd_lock);
+            g_memfd_maps[hit_slot].publishing = false;
+            return false;
+        }
+        {
+            sync::SpinLockGuard guard(g_memfd_lock);
+            g_memfd_maps[hit_slot] = {};
+            if (snap.memfd_idx < kMemfdPoolCap && g_memfd_pool[snap.memfd_idx].map_count > 0)
+                --g_memfd_pool[snap.memfd_idx].map_count;
+            if (snap.memfd_idx < kMemfdPoolCap && !snap.deny_write && g_memfd_pool[snap.memfd_idx].maywrite_maps > 0)
+                --g_memfd_pool[snap.memfd_idx].maywrite_maps;
+        }
+        MemfdRelease(snap.memfd_idx);
+        core::ProcessRelease(snap.owner);
+    }
+}
+
+// Belt-and-braces claim reclamation invoked by TeardownProcessRuntimeResources
+// only AFTER AddressSpaceRelease(p->as) has destroyed the sole-owned
+// AddressSpace inline, releasing any non-publishing claims whose explicit
+// pre-AS-destroy unmap failed.
+void MemfdDropProcessClaimsAfterAsDestroy(core::Process* p)
+{
+    if (p == nullptr)
+        return;
+    struct DropItem
+    {
+        u32 memfd_idx;
+        core::Process* owner;
+    };
+    DropItem items[kMemfdMapCap]{};
+    u32 item_count = 0;
+
+    {
+        sync::SpinLockGuard guard(g_memfd_lock);
+        for (u32 i = 0; i < kMemfdMapCap; ++i)
+        {
+            MemfdSharedMap& entry = g_memfd_maps[i];
+            if (!entry.in_use || entry.publishing || entry.owner != p)
+                continue;
+            const u32 midx = entry.memfd_idx;
+            items[item_count].memfd_idx = midx;
+            items[item_count].owner = entry.owner;
+            ++item_count;
+            if (midx < kMemfdPoolCap && g_memfd_pool[midx].map_count > 0)
+                --g_memfd_pool[midx].map_count;
+            if (midx < kMemfdPoolCap && !entry.deny_write && g_memfd_pool[midx].maywrite_maps > 0)
+                --g_memfd_pool[midx].maywrite_maps;
+            entry = {};
+        }
+    }
+
+    for (u32 i = 0; i < item_count; ++i)
+    {
+        MemfdRelease(items[i].memfd_idx);
+        core::ProcessRelease(items[i].owner);
+    }
+}
+
+// fork(2): MAP_SHARED memfd mappings stay shared in the child, so both the
+// borrowed PTEs (with the parent's current per-page protections) AND their
+// accounting claims are installed in `child` as one failure-atomic operation.
+// Without PTE installation the child gets phantom claims over unmapped VAs;
+// without claims a parent munmap would let F_SEAL_WRITE succeed while the child
+// still writes through its inherited PTEs. All ProcessRetain/Release and
+// MemfdRelease calls occur outside g_memfd_lock.
+bool MemfdInheritClaimsForFork(core::Process* parent, core::Process* child)
+{
+    MemfdReapExitedOwners();
+    if (parent == nullptr || child == nullptr)
+        return false;
+
+    struct ForkPlan
+    {
+        u32 child_slot;
+        u32 memfd_idx;
+        u32 page_offset;
+        u32 page_count;
+        u64 base_va;
+        u64 fallback_flags;
+        bool deny_write;
+        const mm::PhysAddr* frames_slice;
+    };
+    ForkPlan plans[kMemfdMapCap]{};
+    u32 plan_count = 0;
+
+    {
+        sync::SpinLockGuard guard(g_memfd_lock);
+        u32 src[kMemfdMapCap];
+        u32 src_count = 0;
+        u32 free_count = 0;
+        for (u32 i = 0; i < kMemfdMapCap; ++i)
+        {
+            if (!g_memfd_maps[i].in_use)
+                ++free_count;
+            else if (!g_memfd_maps[i].publishing && g_memfd_maps[i].owner == parent)
+                src[src_count++] = i;
+        }
+        if (src_count == 0)
+            return true;
+        if (parent->as == nullptr || child->as == nullptr || src_count > free_count)
+            return false;
+        u32 next_free = 0;
+        for (u32 s = 0; s < src_count; ++s)
+        {
+            const MemfdSharedMap& src_map = g_memfd_maps[src[s]];
+            if (src_map.memfd_idx >= kMemfdPoolCap)
+                return false;
+            const Memfd& m_chk = g_memfd_pool[src_map.memfd_idx];
+            if (!m_chk.in_use || m_chk.frames == nullptr || src_map.page_offset + src_map.page_count > m_chk.page_count)
+                return false;
+        }
+        for (u32 s = 0; s < src_count; ++s)
+        {
+            while (g_memfd_maps[next_free].in_use)
+                ++next_free;
+            MemfdSharedMap& dst = g_memfd_maps[next_free];
+            dst = g_memfd_maps[src[s]];
+            dst.owner = child;
+            dst.publishing = true;
+            Memfd& m = g_memfd_pool[dst.memfd_idx];
+            ++m.refs;
+            ++m.map_count;
+            if (!dst.deny_write)
+                ++m.maywrite_maps;
+            plans[plan_count].child_slot = next_free;
+            plans[plan_count].memfd_idx = dst.memfd_idx;
+            plans[plan_count].page_offset = dst.page_offset;
+            plans[plan_count].page_count = dst.page_count;
+            plans[plan_count].base_va = dst.base_va;
+            plans[plan_count].fallback_flags = dst.pte_flags;
+            plans[plan_count].deny_write = dst.deny_write;
+            plans[plan_count].frames_slice = m.frames + dst.page_offset;
+            ++plan_count;
+            ++next_free;
+        }
+    }
+
+    // Retain child once per reserved claim outside g_memfd_lock, then map every
+    // borrowed page into child->as preserving the parent's current PTE flags.
+    constexpr u64 kForkPteFlagMask =
+        mm::kPagePresent | mm::kPageUser | mm::kPageWritable | mm::kPageNoExecute | mm::kPageUserEverWritable;
+    u32 mapped_claims = 0;
+    u32 partial_mapped_pages = 0;
+    bool map_ok = true;
+
+    for (u32 i = 0; i < plan_count; ++i)
+        core::ProcessRetain(child);
+
+    for (u32 i = 0; i < plan_count && map_ok; ++i)
+    {
+        const ForkPlan& pl = plans[i];
+        u32 pg = 0;
+        while (pg < pl.page_count)
+        {
+            auto resolve_flags = [&](u32 p_idx) -> u64
+            {
+                const u64 va = pl.base_va + static_cast<u64>(p_idx) * kPage;
+                const u64 raw = mm::AddressSpaceProbePteRaw(parent->as, va);
+                u64 fl = ((raw & mm::kPagePresent) != 0) ? (raw & kForkPteFlagMask) : pl.fallback_flags;
+                if ((fl & mm::kPageUser) == 0)
+                    fl |= mm::kPageUser;
+                fl |= mm::kPagePresent;
+                if (pl.deny_write)
+                    fl &= ~mm::kPageWritable;
+                return fl;
+            };
+            const u64 run_flags = resolve_flags(pg);
+            u32 run_len = 1;
+            while (pg + run_len < pl.page_count && resolve_flags(pg + run_len) == run_flags)
+                ++run_len;
+            const u64 run_va = pl.base_va + static_cast<u64>(pg) * kPage;
+            if (!mm::AddressSpaceMapBorrowedRange(child->as, run_va, pl.frames_slice + pg, run_len, run_flags))
+            {
+                partial_mapped_pages = pg;
+                map_ok = false;
+                break;
+            }
+            pg += run_len;
+        }
+        if (map_ok)
+            ++mapped_claims;
+    }
+
+    if (!map_ok)
+    {
+        // Only release claims whose borrowed PTEs were confirmed unmapped (or
+        // were never installed). Any claim whose expected unmap fails stays
+        // pinned so backing frames can never be freed beneath surviving PTEs.
+        bool release_claim[kMemfdMapCap]{};
+        for (u32 i = 0; i < plan_count; ++i)
+        {
+            const ForkPlan& pl = plans[i];
+            if (i < mapped_claims)
+            {
+                release_claim[i] =
+                    mm::AddressSpaceUnmapBorrowedRangeExpected(child->as, pl.base_va, pl.frames_slice, pl.page_count);
+            }
+            else if (i == mapped_claims && partial_mapped_pages > 0)
+            {
+                release_claim[i] = mm::AddressSpaceUnmapBorrowedRangeExpected(child->as, pl.base_va, pl.frames_slice,
+                                                                              partial_mapped_pages);
+            }
+            else
+            {
+                release_claim[i] = true;
+            }
+        }
+        {
+            sync::SpinLockGuard guard(g_memfd_lock);
+            for (u32 i = 0; i < plan_count; ++i)
+            {
+                const ForkPlan& pl = plans[i];
+                if (release_claim[i])
+                {
+                    g_memfd_maps[pl.child_slot] = {};
+                    if (g_memfd_pool[pl.memfd_idx].map_count > 0)
+                        --g_memfd_pool[pl.memfd_idx].map_count;
+                    if (!pl.deny_write && g_memfd_pool[pl.memfd_idx].maywrite_maps > 0)
+                        --g_memfd_pool[pl.memfd_idx].maywrite_maps;
+                }
+                else
+                {
+                    g_memfd_maps[pl.child_slot].publishing = false;
+                    if (i == mapped_claims && partial_mapped_pages > 0)
+                        g_memfd_maps[pl.child_slot].page_count = partial_mapped_pages;
                 }
             }
         }
-        if (!found_full)
-            break;
-
-        bool unmapped = false;
-        if (frames_slice != nullptr)
-            unmapped =
-                mm::AddressSpaceUnmapBorrowedRangeExpected(p->as, claimed.base_va, frames_slice, claimed.page_count);
-        if (!unmapped)
+        for (u32 i = 0; i < plan_count; ++i)
         {
-            for (u32 pg = 0; pg < claimed.page_count; ++pg)
-                (void)mm::AddressSpaceUnmapBorrowedPage(p->as, claimed.base_va + static_cast<u64>(pg) * kPage);
+            if (release_claim[i])
+            {
+                MemfdRelease(plans[i].memfd_idx);
+                core::ProcessRelease(child);
+            }
         }
-        unmapped_pages += claimed.page_count;
-        {
-            sync::SpinLockGuard guard(g_memfd_lock);
-            if (claimed.memfd_idx < kMemfdPoolCap && g_memfd_pool[claimed.memfd_idx].map_count > 0)
-                --g_memfd_pool[claimed.memfd_idx].map_count;
-        }
-        MemfdRelease(claimed.memfd_idx);
-        core::ProcessRelease(claimed.owner);
+        return false;
     }
 
-    return unmapped_pages;
+    {
+        sync::SpinLockGuard guard(g_memfd_lock);
+        for (u32 i = 0; i < plan_count; ++i)
+            g_memfd_maps[plans[i].child_slot].publishing = false;
+    }
+    return true;
 }
 
 i64 DoMemfdCreate(u64 user_name, u64 flags)
@@ -707,6 +1567,8 @@ i64 DoMemfdCreate(u64 user_name, u64 flags)
     const i32 idx = MemfdAlloc(name, 1);
     if (idx < 0)
         return kENOMEM;
+    if ((flags & 0x2u) != 0) // MFD_ALLOW_SEALING
+        MemfdAllowSealing(static_cast<u32>(idx));
 
     auto kfile_result = ipc::KFileCreate(ipc::KFileKind::Memfd, static_cast<u32>(idx), &MemfdRelease, nullptr, 0);
     if (!kfile_result.has_value())
@@ -818,6 +1680,13 @@ void Stat144ToStatx(const u8* sbuf, Statx* out)
     const u64 dev = get_u64(0);
     out->stx_dev_major = static_cast<u32>((dev >> 8) & 0xFFFu);
     out->stx_dev_minor = static_cast<u32>(dev & 0xFFu);
+    // st_atim / st_mtim / st_ctim (stat offsets 72 / 88 / 104: {sec, nsec}).
+    out->stx_atime_sec = static_cast<i64>(get_u64(72));
+    out->stx_atime_nsec = static_cast<u32>(get_u64(80));
+    out->stx_mtime_sec = static_cast<i64>(get_u64(88));
+    out->stx_mtime_nsec = static_cast<u32>(get_u64(96));
+    out->stx_ctime_sec = static_cast<i64>(get_u64(104));
+    out->stx_ctime_nsec = static_cast<u32>(get_u64(112));
 }
 
 } // namespace
@@ -832,6 +1701,8 @@ i64 DoStatx(u64 dirfd, u64 user_path, u64 flags, u64 mask, u64 user_buf)
     if (p == nullptr)
         return kEPERM;
 
+    if (user_path == 0 && (flags & kAtEmptyPath) == 0)
+        return kEFAULT;
     bool empty_path = (user_path == 0);
     if (!empty_path && (flags & kAtEmptyPath) != 0)
     {
@@ -846,11 +1717,14 @@ i64 DoStatx(u64 dirfd, u64 user_path, u64 flags, u64 mask, u64 user_buf)
     {
         if (sdir == kAtFdCwd)
         {
-            out.stx_mask = 0x07ff;
-            out.stx_blksize = 4096;
-            out.stx_nlink = 1;
-            out.stx_mode = 0x41ED;
-            out.stx_ino = 1;
+            core::LinuxCwdSnapshot cwd_snap{};
+            const char* cwd_path =
+                (core::ProcessSnapshotLinuxCwd(p, &cwd_snap) && cwd_snap.path[0] == '/') ? cwd_snap.path : "/";
+            u8 sbuf[144];
+            const i64 stat_rc = LinuxStatCanonicalPath(p, cwd_path, true, sbuf);
+            if (stat_rc < 0)
+                return stat_rc;
+            Stat144ToStatx(sbuf, &out);
         }
         else
         {
@@ -1294,6 +2168,8 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
         mm::KFree(stage);
         ::duetos::core::RecordFsWrite(p, total);
         destination_modified = total > 0;
+        // GAP: no mtime stamp -- this copy path is FAT32-only and the output fd carries a volume-relative path,
+        // not the canonical Linux path the timestamp overlay is keyed by (revisit with canonical paths on FAT32 fds).
         if (same_ofd)
         {
             // When both arguments share one OFD, advance the shared OFD offset
@@ -2081,7 +2957,8 @@ i64 DoOpenByHandleAt(u64 mount_fd, u64 user_handle, u64 flags)
     {
         u32 cluster;
         u32 depth;
-        char prefix[64];
+        bool prefix_overflow;
+        char prefix[256];
     };
     constexpr u32 kMaxWalkDirs = 16;
     constexpr u32 kMaxWalkDepth = 4;
@@ -2090,6 +2967,7 @@ i64 DoOpenByHandleAt(u64 mount_fd, u64 user_handle, u64 flags)
     u32 q_tail = 0;
     queue[q_tail].cluster = root.first_cluster;
     queue[q_tail].depth = 0;
+    queue[q_tail].prefix_overflow = false;
     queue[q_tail].prefix[0] = '\0';
     ++q_tail;
 
@@ -2102,14 +2980,34 @@ i64 DoOpenByHandleAt(u64 mount_fd, u64 user_handle, u64 flags)
             return kEIO;
         for (u32 i = 0; i < n; ++i)
         {
-            char full[64];
+            char full[256];
             u32 pi = 0;
-            for (u32 c = 0; cur.prefix[c] != '\0' && pi + 1 < sizeof(full); ++c)
+            bool path_overflow = cur.prefix_overflow;
+            for (u32 c = 0; !path_overflow && cur.prefix[c] != '\0'; ++c)
+            {
+                if (pi + 1 >= sizeof(full))
+                {
+                    path_overflow = true;
+                    break;
+                }
                 full[pi++] = cur.prefix[c];
-            if (pi + 1 < sizeof(full))
-                full[pi++] = '/';
-            for (u32 c = 0; entries[i].name[c] != '\0' && pi + 1 < sizeof(full); ++c)
+            }
+            if (!path_overflow)
+            {
+                if (pi + 1 >= sizeof(full))
+                    path_overflow = true;
+                else
+                    full[pi++] = '/';
+            }
+            for (u32 c = 0; !path_overflow && entries[i].name[c] != '\0'; ++c)
+            {
+                if (pi + 1 >= sizeof(full))
+                {
+                    path_overflow = true;
+                    break;
+                }
                 full[pi++] = entries[i].name[c];
+            }
             full[pi] = '\0';
 
             const bool is_dir = (entries[i].attributes & 0x10) != 0;
@@ -2120,8 +3018,16 @@ i64 DoOpenByHandleAt(u64 mount_fd, u64 user_handle, u64 flags)
                 {
                     queue[q_tail].cluster = entries[i].first_cluster;
                     queue[q_tail].depth = cur.depth + 1;
-                    for (u32 c = 0; c <= pi && c < sizeof(queue[q_tail].prefix); ++c)
-                        queue[q_tail].prefix[c] = full[c];
+                    queue[q_tail].prefix_overflow = path_overflow;
+                    if (!path_overflow)
+                    {
+                        for (u32 c = 0; c <= pi; ++c)
+                            queue[q_tail].prefix[c] = full[c];
+                    }
+                    else
+                    {
+                        queue[q_tail].prefix[0] = '\0';
+                    }
                     ++q_tail;
                 }
                 continue;
@@ -2129,16 +3035,33 @@ i64 DoOpenByHandleAt(u64 mount_fd, u64 user_handle, u64 flags)
 
             if (entries[i].first_cluster == want_cluster && entries[i].size_bytes == want_size)
             {
+                constexpr char kFat0Prefix[] = "/disk/0";
+                constexpr u32 kFat0PrefixLen = sizeof(kFat0Prefix) - 1;
+                const char* leaf = (full[0] == '/') ? (full + 1) : full;
+                const u32 leaf_len = (full[0] == '/') ? (pi - 1) : pi;
+                if (path_overflow || leaf_len >= sizeof(core::Process::LinuxFd::path) ||
+                    kFat0PrefixLen + pi >= sizeof(core::Process::LinuxFd::times_path))
+                {
+                    return kENAMETOOLONG;
+                }
                 core::Process::LinuxFd payload{};
                 payload.state = 2;
+                payload.vfs_backing = core::Process::kLinuxFdBackingFat32;
+                payload.vfs_volume = 0;
                 payload.first_cluster = entries[i].first_cluster;
                 payload.size = entries[i].size_bytes;
                 // Slot identity of the entry (page cache / fd liveness).
                 payload.vfs_object = entries[i].slot_pos;
                 payload.vfs_generation = entries[i].slot_gen;
 
-                for (u32 c = 0; c < sizeof(payload.path); ++c)
-                    payload.path[c] = (c < pi) ? full[c] : '\0';
+                for (u32 c = 0; c < leaf_len; ++c)
+                    payload.path[c] = leaf[c];
+                payload.path[leaf_len] = '\0';
+                for (u32 c = 0; c < kFat0PrefixLen; ++c)
+                    payload.times_path[c] = kFat0Prefix[c];
+                for (u32 c = 0; c < pi; ++c)
+                    payload.times_path[kFat0PrefixLen + c] = full[c];
+                payload.times_path[kFat0PrefixLen + pi] = '\0';
 
                 if (::duetos::security::CanaryMatchesPath(full))
                     payload.flags |= core::Process::kLinuxFdFlagCanary;

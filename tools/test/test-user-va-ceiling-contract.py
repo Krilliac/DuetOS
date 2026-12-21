@@ -170,7 +170,6 @@ GATE = re.compile(
 class ReturnStubsGateTheRip(unittest.TestCase):
     STUBS = {
         "kernel/subsystems/linux/syscall_entry.S": "LinuxSyscallDispatch",
-        "kernel/arch/x86_64/native_syscall_entry.S": "NativeSyscallEntry",
         "kernel/subsystems/win32/nt_syscall_entry.S": "NtSyscallEntryDispatch",
     }
 
@@ -222,28 +221,58 @@ class DebuggerRegisterWriteValidates(unittest.TestCase):
 
 class ReturnGateRuntimeProbe(unittest.TestCase):
     """DP-18: the gate's slow path has a runtime probe (va_probe=top-page)
-    that enters the real Linux and native stub gates with frame->rip = 2^47."""
+    that enters the live Linux SYSCALL (`syscall_entry.S`) and shared IDT
+    (`exceptions.S` `isr_common`) return gates with frame->rip = 2^47."""
 
     def test_stub_gates_export_the_probe_entry_labels(self) -> None:
-        for rel, local, label in (
-            ("kernel/subsystems/linux/syscall_entry.S", ".Llinux_return_gate:", "linux_syscall_return_gate"),
-            ("kernel/arch/x86_64/native_syscall_entry.S", ".Lnative_return_gate:", "native_syscall_return_gate"),
-        ):
-            with self.subTest(stub=rel):
-                code = strip_comments((ROOT / rel).read_text(encoding="utf-8"))
-                at = code.index(local)
-                gate = GATE.search(code, at)
-                self.assertIsNotNone(gate)
-                between = code[at : gate.start()]
-                self.assertIn(f".global {label}", between)
-                self.assertIn(f"{label}:", between, "the alias must sit on the gate itself")
-                self.assertNotRegex(between.replace(f"{label}:", "").replace(local, ""),
-                                    r"(?m)^\s*[a-z]+\s", "no instruction between the alias and the gate")
+        # 1. Linux SYSCALL return gate: alias sits directly on GATE.
+        lx_code = strip_comments((ROOT / "kernel/subsystems/linux/syscall_entry.S").read_text(encoding="utf-8"))
+        at = lx_code.index(".Llinux_return_gate:")
+        gate = GATE.search(lx_code, at)
+        self.assertIsNotNone(gate)
+        between = lx_code[at : gate.start()]
+        self.assertIn(".global linux_syscall_return_gate", between)
+        self.assertIn("linux_syscall_return_gate:", between, "the alias must sit on the gate itself")
+        self.assertNotRegex(
+            between.replace("linux_syscall_return_gate:", "").replace(".Llinux_return_gate:", ""),
+            r"(?m)^\s*[a-z]+\s",
+            "no instruction between the alias and the gate",
+        )
+
+        # 2. Shared IDT / native `int 0x80` return gate (`exceptions.S`):
+        # alias sits immediately before the ring-3 CS.RPL test, which falls
+        # directly into GATE (`mov rax, [rsp + 136] / shr rax, 47 / jz`).
+        exc_code = strip_comments((KERNEL / "arch/x86_64/exceptions.S").read_text(encoding="utf-8"))
+        isr_at = exc_code.index(".Lisr_user_return_gate:")
+        rpl_match = re.search(
+            r"test\s+qword\s+ptr\s+\[rsp \+ 144\],\s*3\n\s*jz\s+\S+\n\s*(?:\d+:)?\s*\n?",
+            exc_code[isr_at:],
+        )
+        self.assertIsNotNone(rpl_match, "isr_user_return_gate must precede the CS.RPL == 3 check")
+        assert rpl_match is not None
+        before_rpl = exc_code[isr_at : isr_at + rpl_match.start()]
+        self.assertIn(".global isr_user_return_gate", before_rpl)
+        self.assertIn("isr_user_return_gate:", before_rpl, "the alias must sit on the CS.RPL test")
+        self.assertNotRegex(
+            before_rpl.replace("isr_user_return_gate:", "").replace(".Lisr_user_return_gate:", ""),
+            r"(?m)^\s*[a-z]+\s",
+            "no instruction between isr_user_return_gate and the CS.RPL check",
+        )
+        after_rpl = isr_at + rpl_match.end()
+        isr_gate = GATE.search(exc_code, after_rpl)
+        self.assertIsNotNone(isr_gate, "CS.RPL check must lead directly into the canonical-RIP gate")
+        assert isr_gate is not None
+        between_rpl_and_gate = exc_code[after_rpl : isr_gate.start()]
+        self.assertNotRegex(
+            between_rpl_and_gate,
+            r"(?m)^\s*[a-z]+\s",
+            "no unrelated instruction between the CS.RPL check and the canonical-RIP gate",
+        )
 
     def test_probe_jumps_to_both_gates_with_a_full_frame(self) -> None:
         code = strip_comments((KERNEL / "arch/x86_64/va_ceiling_probe.S").read_text(encoding="utf-8"))
         self.assertIn("jmp     linux_syscall_return_gate", code)
-        self.assertIn("jmp     native_syscall_return_gate", code)
+        self.assertIn("jmp     isr_user_return_gate", code)
         self.assertIn(".rept 15", code, "15 GPR slots, as the stubs push")
         self.assertIn("push    0x80", code, "vector slot, as the stubs push")
         self.assertIn("shl     rax, 47", code, "the linux-leg handler checks uc rip == 2^47")

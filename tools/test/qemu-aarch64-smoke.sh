@@ -62,8 +62,10 @@ PCI_IRQ_MASK="$(printf '0x%016x' $((1 << PCI_IRQ_CPU)))"
 # kernel maps through the ITS (MAPD/MAPTI/INV/SYNC) on GICv3. The rng
 # function sits at 00:01.0, so its requester ID / DeviceID is 8.
 # GICv3: IRQ masking through ICC_PMR_EL1 and a real pseudo-NMI; GICv2: DAIF.
+NMI_EXPECTED=$((SMP > 1 ? 2 : 1))
+NMI_CPU=$((SMP > 1 ? 1 : 0))
 case "${MACHINE}" in
-*gic-version=3*) NMI_LINE="[nmi] pseudo-NMI PASS: SGI 3 at priority 0x0000000000000020 handled 2/2 time(s) on CPU 1 inside an IrqSpinLock section (ICC_PMR_EL1=0x0000000000000080, PSTATE.I clear; handler saw PMR=0x0000000000000080); timer ticks during the 30 ms hold: 0, after it: " ;;
+*gic-version=3*) NMI_LINE="[nmi] pseudo-NMI PASS: SGI 3 at priority 0x0000000000000020 handled ${NMI_EXPECTED}/${NMI_EXPECTED} time(s) on CPU ${NMI_CPU} inside an IrqSpinLock section (ICC_PMR_EL1=0x0000000000000080, PSTATE.I clear; handler saw PMR=0x0000000000000080); timer ticks during the 30 ms hold: 0, after it: " ;;
 *) NMI_LINE="[nmi] GICv2: no priority masking; IRQs are masked with PSTATE.I (DAIF fallback), the NMI-class SGIs 2/3 run at the normal priority" ;;
 esac
 case "${MACHINE}" in
@@ -78,7 +80,7 @@ HEADROOM_MB=$((VM_MEM_MB + 512))
 LOG_DIR="${BUILD_DIR}/smoke"
 LOG="${LOG_DIR}/qemu-aarch64-serial.log"
 
-# Markers (keep in sync with kernel/arch/aarch64/hw/main.cpp).
+# Markers (keep in exact boot order with kernel/arch/aarch64/hw/main.cpp).
 NEEDLES=(
     "DuetOS aarch64 kernel - QEMU virt bring-up tier"
     "[boot] entered at EL"
@@ -87,29 +89,27 @@ NEEDLES=(
     "[neutral] arch-neutral crypto/util on aarch64: SHA-256(abc) and CRC-32 check value OK"
     "[dtb] memory size: "
     "[mmu] final 4K-granule tables live"
+    "[pmm] selftest: sparse layout 3 ranges -> 2 regions"
+    "[pmm] selftest PASS: live frees of kernel/DTB/bitmap frames -> reserved"
     "[pmm] handed out pages: "
     "[dma] dcache line="
     "[trap] tpidrro_el0 clear after EL1 sync PASS"
     "[trap] vector table self-check PASS"
-    "[pmm] selftest: sparse layout 3 ranges -> 2 regions"
-    "[pmm] selftest PASS: live frees of kernel/DTB/bitmap frames -> reserved"
     "[mmu] direct-map alias of kernel text/rodata is RO+XN"
     "[spinlock] selftest PASS: 0 ticks during a 30 ms IRQ-masked hold"
     "[heap] selftest PASS: 512 allocs over 8 size classes"
     "[timer] timer ticks: "
+    "[smp] ${SMP} CPUs online"
     "[sched] "
     " preemptions, "
+    " switches on ${SMP} CPU(s)"
     "wakeups; Wake() ended a 1000-tick sleep in "
     "a pending wake cut a 1000-tick sleep to "
     "a stale wake left a 20-tick deadline sleep at "
-    "[smp] ${SMP} CPUs online"
-    "[smp] spinlock contention PASS: ${SMP} CPUs"
-    " switches on ${SMP} CPU(s)"
     "[kstack] selftest PASS: guard page below thread 'overflow'"
+    "[smp] spinlock contention PASS: ${SMP} CPUs"
     "[sched] balance PASS: 8 CPU-bound threads created on CPU 0 ran on "
     "[heap] per-class locks PASS: ${SMP} CPUs x "
-    ") routed to CPU $((SMP - 1)) via GICD_"
-    "(taken on CPU mask ${IRQ_CPU_MASK})"
     "[el0] user program printed \"hello from EL0 via SVC write\" and exited 0"
     ") killed on DATA_ABORT_LOWER reading FAR=0xffffff8000000000; kernel survived"
     "[el0] address spaces torn down"
@@ -133,20 +133,6 @@ NEEDLES=(
     "[el0] exec vs exiting sibling PASS: 24 execve(s) right after 48 sibling thread exit(s), 0 exit(s) published with the old root still in TTBR0; execve waited for "
     ", frames/kernel stacks/open files back to baseline"
     "${NMI_LINE}"
-    "[virtio] slot "
-    "[virtio-blk] sector 0 read OK: \"DUETOS-AARCH64-VIRTIO-BLK-SECTOR0\" sig=0x00000000000055aa"
-    "[virtio-net] MAC ${NET_MAC}"
-    "[virtio-blk] IRQ-driven multi-sector PASS: wrote LBA 8-15 (4096 B, status 0), read back identical"
-    "[virtio-net] ARP reply: 10.0.2.2 is-at 52:55:0a:00:02:02"
-    "[virtio-blk] queue depth 8 PASS: 8 x 4 KiB writes (LBA 16-79) in flight together on one notify, then 8 reads in flight; data identical"
-    "[virtio-net] DHCP ACK: leased 10.0.2.15 from server 10.0.2.2 (mask 255.255.255.0, router 10.0.2.2, dns 10.0.2.3"
-    "IPv4 header checksum verified, UDP checksum verified"
-    "[virtio-net] ICMP echo reply from 10.0.2.2: 32-byte payload intact"
-    "[pci] 00:00.0 1b36:0008 class "
-    " virtio-pci rng (1af4:1044): caps common@BAR"
-    "virtio-pci device(s) up alongside 2 virtio-mmio device(s) - both transports live"
-    "[virtio-pci] rng virtqueue PASS: 2 x 64-byte entropy requests completed by interrupt ${PCI_IRQ_PATH}, routed to CPU ${PCI_IRQ_CPU}; 2 IRQs on CPU mask ${PCI_IRQ_MASK}, buffers differ"
-    "DUETOS-AARCH64-SMOKE: PASS"
 )
 case "${MACHINE}" in
 *gic-version=3*)
@@ -156,6 +142,24 @@ case "${MACHINE}" in
     )
     ;;
 esac
+NEEDLES+=(
+    "[virtio] slot "
+    ") routed to CPU $((SMP - 1)) via GICD_"
+    "[virtio-blk] sector 0 read OK: \"DUETOS-AARCH64-VIRTIO-BLK-SECTOR0\" sig=0x00000000000055aa"
+    "(taken on CPU mask ${IRQ_CPU_MASK})"
+    "[virtio-blk] IRQ-driven multi-sector PASS: wrote LBA 8-15 (4096 B, status 0), read back identical"
+    "[virtio-blk] queue depth 8 PASS: 8 x 4 KiB writes (LBA 16-79) in flight together on one notify, then 8 reads in flight; data identical"
+    "[virtio-net] MAC ${NET_MAC}"
+    "[virtio-net] ARP reply: 10.0.2.2 is-at 52:55:0a:00:02:02"
+    "[virtio-net] DHCP ACK: leased 10.0.2.15 from server 10.0.2.2 (mask 255.255.255.0, router 10.0.2.2, dns 10.0.2.3"
+    "IPv4 header checksum verified, UDP checksum verified"
+    "[virtio-net] ICMP echo reply from 10.0.2.2: 32-byte payload intact"
+    "[pci] 00:00.0 1b36:0008 class "
+    " virtio-pci rng (1af4:1044): caps common@BAR"
+    "[virtio-pci] rng virtqueue PASS: 2 x 64-byte entropy requests completed by interrupt ${PCI_IRQ_PATH}, routed to CPU ${PCI_IRQ_CPU}; 2 IRQs on CPU mask ${PCI_IRQ_MASK}, buffers differ"
+    "virtio-pci device(s) up alongside 2 virtio-mmio device(s) - both transports live"
+    "DUETOS-AARCH64-SMOKE: PASS"
+)
 
 die_prereq() {
     echo "qemu-aarch64-smoke: PREREQ: $*" >&2
@@ -265,6 +269,17 @@ main_why=""
 [ "${qemu_rc}" -eq 0 ] || main_why="${main_why} qemu exit code ${qemu_rc} (124 = timeout, kernel never powered off);"
 if [ -n "${main_why}" ]; then
     echo "qemu-aarch64-smoke: main run FAIL:${main_why} ($((main_total - missing))/${main_total} markers present)" >&2
+    if [ "${missing}" -ne 0 ] || [ "${fail_lines}" -ne 0 ]; then
+        set +e
+        first_fail="$(grep -m 1 -F -- "FAIL" "${LOG}")"
+        grep_rc=$?
+        set -e
+        if [ "${grep_rc}" -eq 0 ] && [ -n "${first_fail}" ]; then
+            echo "qemu-aarch64-smoke: first FAIL line: ${first_fail}" >&2
+        elif [ "${grep_rc}" -gt 1 ]; then
+            echo "qemu-aarch64-smoke: warning: grep failed while scanning ${LOG} (rc=${grep_rc})" >&2
+        fi
+    fi
     echo "qemu-aarch64-smoke: last 40 serial lines follow" >&2
     tail -n 40 "${LOG}" >&2
     exit 1

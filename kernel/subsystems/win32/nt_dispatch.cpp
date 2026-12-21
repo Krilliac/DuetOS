@@ -13,11 +13,11 @@
  * ntdll callers expect when a syscall isn't backed by a kernel
  * handler.
  *
- * NB: This dispatcher is only reached when the IDT has been
- * configured to route vector 0x2E at this stub. The default IDT
- * leaves vector 0x2E routed to the generic spurious-vector stub;
- * flipping it requires a deliberate wiring step (e.g. when the
- * loader detects a binary that needs the legacy gate).
+ * NB: Nothing routes a vector here. Vector 0x2E is the remapped
+ * legacy IRQ14 slot and stays a DPL=0 gate by design (see
+ * Design-Decisions "IDT vector 0x2E stays DPL0"); wiring the NT gate
+ * needs a free vector, an allowlist entry in arch/x86_64/idt.h, and
+ * translation of the NT argument registers (r10, rdx, r8, r9, stack).
  */
 
 #include "arch/x86_64/traps.h"

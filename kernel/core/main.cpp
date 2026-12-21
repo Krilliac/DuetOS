@@ -97,6 +97,7 @@
 #include "drivers/gpu/dpms.h"
 #include "drivers/gpu/edid.h"
 #include "drivers/gpu/gpu.h"
+#include "drivers/gpu/gpu_domain.h"
 #include "drivers/gpu/amd_gpu.h"
 #include "drivers/gpu/gpu_resources.h"
 #include "drivers/gpu/intel_gpu.h"
@@ -794,6 +795,10 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     // `stress=cpu stress-workers=64 -smp 8` the boot had not reached
     // "Bringing up APs" at t=437s, so the whole run measured one CPU.
     duetos::core::diag::StressDriverArm(cmdline);
+    // Opt-in GPU driver-domain restart vs flush/modeset/DPMS stress
+    // (`gpu-restart-stress=1`). Armed post-SmpStartAps alongside
+    // StressDriverArm so all online CPUs exist before the storm starts.
+    duetos::drivers::gpu::GpuRestartStressStartIfRequested();
 
     // Telemetry query surface (kernel/diag/telemetry.h) — the CPU /
     // memory / NIC / graphics / board readers a Task Manager's

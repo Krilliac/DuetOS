@@ -1,5 +1,6 @@
 #pragma once
 
+#include "sched/exited_task_cpu_table.h"
 #include "sync/lockdep.h"
 #include "util/result.h"
 #include "util/types.h"
@@ -440,6 +441,23 @@ void SchedKickCpusRunningProcess(const core::Process* process);
 /// User / system CPU ticks of live process-backed task `tid`. False when no
 /// such live task exists. Takes g_sched_lock.
 bool SchedTaskCpuTicksById(u64 target_tid, u64* utime_out, u64* stime_out);
+
+/// Register / unregister a stack-owned intrusive waiter node for an active
+/// sibling-thread CPU-clock sleeper so its target's terminal CPU ticks are
+/// pinned across exited-task ring wrap without any fixed waiter-count cap.
+/// The caller must unregister `waiter` before its storage goes out of scope.
+/// Takes g_sched_lock.
+void SchedCpuClockWaiterRegister(ExitedTaskCpuWaiter* waiter, u64 target_tid, const core::Process* owner);
+void SchedCpuClockWaiterUnregister(ExitedTaskCpuWaiter* waiter);
+
+/// User / system CPU ticks of task `tid` owned by `owner`, preserving final
+/// terminal ticks across TaskState::Dead and reaper teardown (via an optional
+/// registered `waiter` node or the bounded recent-exit ring recorded under
+/// g_sched_lock on exit). Sets `*alive_out` to true iff the task is still
+/// live (synchronized via cpu_clock_exited acquire/release). Returns false
+/// only if `tid` is unknown / foreign or evicted from the exited ring.
+bool SchedTaskCpuTicksForOwner(u64 target_tid, const core::Process* owner, u64* utime_out, u64* stime_out,
+                               bool* alive_out, const ExitedTaskCpuWaiter* waiter = nullptr);
 
 /// Consume the one initial cancellation deferral owned by every user Task.
 /// All ring-0 -> ring-3 entry stubs call this before disabling interrupts or

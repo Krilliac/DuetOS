@@ -34,9 +34,49 @@ constinit u64 g_throttle_count = 0;
 // domain that hasn't restarted enough times to fill the ring
 // can't accidentally trip the throttle on a zero-valued slot
 // (relevant during early boot before SchedNowTicks() advances).
+ModuleState LoadStateAtomic(const FaultDomain& d)
+{
+    ModuleState s = ModuleState::Stopped;
+    __atomic_load(&d.state, &s, __ATOMIC_ACQUIRE);
+    return s;
+}
+
+bool LoadAliveAtomic(const FaultDomain& d)
+{
+    return __atomic_load_n(&d.alive, __ATOMIC_ACQUIRE);
+}
+
+u32 LoadRestartCountAtomic(const FaultDomain& d)
+{
+    return __atomic_load_n(&d.restart_count.value, __ATOMIC_ACQUIRE);
+}
+
+void BeginStatusPublish(FaultDomain& d)
+{
+    const u32 seq = __atomic_load_n(&d.status_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&d.status_seq, seq + 1u, __ATOMIC_RELEASE);
+    // Prevent subsequent relaxed payload stores from hoisting ahead of the
+    // odd-sequence publication under C++11 memory ordering.
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
+void EndStatusPublish(FaultDomain& d)
+{
+    const u32 seq = __atomic_load_n(&d.status_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&d.status_seq, seq + 1u, __ATOMIC_RELEASE);
+}
+
+void PublishStateAndAliveLocked(FaultDomain& d, bool alive, ModuleState state)
+{
+    BeginStatusPublish(d);
+    __atomic_store_n(&d.alive, alive, __ATOMIC_RELAXED);
+    __atomic_store(&d.state, &state, __ATOMIC_RELAXED);
+    EndStatusPublish(d);
+}
+
 bool RestartTooFast(const FaultDomain& d, u64 now_ticks)
 {
-    if (d.restart_count < kRestartHistoryDepth)
+    if (LoadRestartCountAtomic(d) < kRestartHistoryDepth)
         return false;
     u64 oldest = d.restart_history[0];
     for (u32 i = 1; i < kRestartHistoryDepth; ++i)
@@ -75,14 +115,15 @@ FaultDomainId FaultDomainRegister(const char* name, Result<void> (*init)(), Resu
 {
     if (name == nullptr || init == nullptr || teardown == nullptr)
         return kFaultDomainInvalid;
-    if (g_domain_count >= kMaxFaultDomains)
+    const u32 cur_count = __atomic_load_n(&g_domain_count, __ATOMIC_ACQUIRE);
+    if (cur_count >= kMaxFaultDomains)
     {
         arch::SerialWrite("[fault-domain] registry full; refused name=");
         arch::SerialWrite(name);
         arch::SerialWrite("\n");
         return kFaultDomainInvalid;
     }
-    const FaultDomainId id = g_domain_count++;
+    const FaultDomainId id = cur_count;
     FaultDomain& d = g_domains[id];
     d.name = name;
     d.init = init;
@@ -92,6 +133,11 @@ FaultDomainId FaultDomainRegister(const char* name, Result<void> (*init)(), Resu
     d.alive = true; // assume the subsystem's own Init ran already
     d.restart_pending = false;
     d.state = ModuleState::Running;
+    d.restart_history_next = 0;
+    d.restart_throttle_count = 0;
+    d.restarting = 0;
+    d.status_seq = 0;
+    __atomic_store_n(&g_domain_count, cur_count + 1u, __ATOMIC_RELEASE);
     arch::SerialWrite("[fault-domain] register id=");
     arch::SerialWriteHex(id);
     arch::SerialWrite(" name=");
@@ -102,35 +148,38 @@ FaultDomainId FaultDomainRegister(const char* name, Result<void> (*init)(), Resu
 
 u32 FaultDomainCount()
 {
-    return g_domain_count;
+    return __atomic_load_n(&g_domain_count, __ATOMIC_ACQUIRE);
 }
 
 const FaultDomain* FaultDomainGet(FaultDomainId id)
 {
-    if (id >= g_domain_count)
+    const u32 count = FaultDomainCount();
+    if (id >= count)
         return nullptr;
     // `g_domain_count` is monotonic-up via FaultDomainRegister, which
     // refuses past kMaxFaultDomains. A wild store to either counter
     // would make this load index past g_domains[]. Pin the table-
     // bound invariant once at every getter (instead of every site
     // that walks `g_domains` afterwards) — Get is the gate.
-    KASSERT_WITH_VALUE(g_domain_count <= kMaxFaultDomains, "security/fault_domain", "domain_count exceeds table cap",
-                       static_cast<u64>(g_domain_count));
+    KASSERT_WITH_VALUE(count <= kMaxFaultDomains, "security/fault_domain", "domain_count exceeds table cap",
+                       static_cast<u64>(count));
     return &g_domains[id];
 }
 
 FaultDomain* FaultDomainGetMutable(FaultDomainId id)
 {
-    if (id >= g_domain_count)
+    const u32 count = FaultDomainCount();
+    if (id >= count)
         return nullptr;
-    KASSERT_WITH_VALUE(g_domain_count <= kMaxFaultDomains, "security/fault_domain", "domain_count exceeds table cap",
-                       static_cast<u64>(g_domain_count));
+    KASSERT_WITH_VALUE(count <= kMaxFaultDomains, "security/fault_domain", "domain_count exceeds table cap",
+                       static_cast<u64>(count));
     return &g_domains[id];
 }
 
 FaultDomainId FaultDomainFind(const char* name)
 {
-    for (u32 i = 0; i < g_domain_count; ++i)
+    const u32 count = FaultDomainCount();
+    for (u32 i = 0; i < count; ++i)
     {
         if (StrEqual(g_domains[i].name, name))
             return i;
@@ -138,30 +187,107 @@ FaultDomainId FaultDomainFind(const char* name)
     return kFaultDomainInvalid;
 }
 
-Result<void> FaultDomainRestart(FaultDomainId id)
+bool FaultDomainTryBeginTransition(FaultDomainId id)
 {
-    if (id >= g_domain_count)
-        return Err{ErrorCode::NotFound};
-    FaultDomain& d = g_domains[id];
+    if (id >= FaultDomainCount())
+        return false;
+    u32 expected = 0u;
+    return __atomic_compare_exchange_n(&g_domains[id].restarting, &expected, 1u, /*weak=*/false, __ATOMIC_ACQ_REL,
+                                       __ATOMIC_ACQUIRE);
+}
 
+void FaultDomainEndTransition(FaultDomainId id)
+{
+    if (id >= FaultDomainCount())
+        return;
+    __atomic_store_n(&g_domains[id].restarting, 0u, __ATOMIC_RELEASE);
+}
+
+void FaultDomainPublishLifecycleState(FaultDomainId id, bool alive, ModuleState state)
+{
+    if (id >= FaultDomainCount())
+        return;
+    PublishStateAndAliveLocked(g_domains[id], alive, state);
+}
+
+bool FaultDomainReadStatus(FaultDomainId id, FaultDomainStatusSnapshot* out)
+{
+    if (out == nullptr || id >= FaultDomainCount())
+        return false;
+    const FaultDomain& d = g_domains[id];
+    for (u32 attempt = 0u; attempt < 64u; ++attempt)
+    {
+        const u32 seq0 = __atomic_load_n(&d.status_seq, __ATOMIC_ACQUIRE);
+        if ((seq0 & 1u) != 0u)
+            continue;
+        FaultDomainStatusSnapshot snap{};
+        snap.name = d.name;
+        __atomic_load(&d.state, &snap.state, __ATOMIC_RELAXED);
+        snap.alive = __atomic_load_n(&d.alive, __ATOMIC_RELAXED);
+        snap.restart_count = __atomic_load_n(&d.restart_count.value, __ATOMIC_RELAXED);
+        snap.restart_throttle_count = __atomic_load_n(&d.restart_throttle_count, __ATOMIC_RELAXED);
+        snap.last_restart_ticks = __atomic_load_n(&d.last_restart_ticks, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const u32 seq1 = __atomic_load_n(&d.status_seq, __ATOMIC_ACQUIRE);
+        if (seq0 == seq1)
+        {
+            // Sample trap-set / CAS flags independently outside the seqlock bracket.
+            snap.restart_pending = __atomic_load_n(&d.restart_pending, __ATOMIC_ACQUIRE);
+            snap.restarting = __atomic_load_n(&d.restarting, __ATOMIC_ACQUIRE) != 0u;
+            *out = snap;
+            return true;
+        }
+    }
+    // Bounded retries exhausted while a writer held an odd sequence or kept
+    // mutating: fail closed instead of returning an unvalidated torn snapshot.
+    return false;
+}
+
+namespace
+{
+
+struct TransitionGuard
+{
+    FaultDomainId id;
+    ~TransitionGuard() { FaultDomainEndTransition(id); }
+};
+
+Result<void> FaultDomainRestartLocked(FaultDomainId id, bool restore_pending_on_busy, ModuleState restore_state_on_busy)
+{
+    FaultDomain& d = g_domains[id];
+    const u32 prev_count = LoadRestartCountAtomic(d);
     arch::SerialWrite("[fault-domain] restart begin name=");
     arch::SerialWrite(d.name);
     arch::SerialWrite(" prev_count=");
-    arch::SerialWriteHex(d.restart_count);
+    arch::SerialWriteHex(prev_count);
     arch::SerialWrite("\n");
 
-    // Teardown phase — subsystem is considered dead the moment we
-    // call it, regardless of outcome. A half-tore-down domain is
-    // expected to land here on its next restart and self-heal.
-    d.alive = false;
+    const bool prev_alive = LoadAliveAtomic(d);
+    const ModuleState cur_state = LoadStateAtomic(d);
+
+    // Teardown phase — subsystem is considered dead while tearing down,
+    // except when teardown explicitly refuses with ErrorCode::Busy before
+    // modifying hardware (in which case prior alive/pre-tick state and any
+    // consumed restart_pending mark are preserved).
+    PublishStateAndAliveLocked(d, /*alive=*/false, cur_state);
     const auto td = d.teardown();
     if (!td)
     {
+        if (td.error() == ErrorCode::Busy)
+        {
+            PublishStateAndAliveLocked(d, prev_alive, restore_state_on_busy);
+            if (restore_pending_on_busy)
+                __atomic_store_n(&d.restart_pending, true, __ATOMIC_RELEASE);
+            arch::SerialWrite("[fault-domain] teardown busy name=");
+            arch::SerialWrite(d.name);
+            arch::SerialWrite(" (prior state preserved)\n");
+            return Err{td.error()};
+        }
         // Teardown failure leaves the domain in `Stopped`: the
         // subsystem will not be live again until a successful
         // restart pairs a teardown + init. The shell's
         // `module status` will reflect this.
-        d.state = ModuleState::Stopped;
+        PublishStateAndAliveLocked(d, /*alive=*/false, ModuleState::Stopped);
         arch::SerialWrite("[fault-domain] teardown failed name=");
         arch::SerialWrite(d.name);
         arch::SerialWrite(" err=");
@@ -174,10 +300,13 @@ Result<void> FaultDomainRestart(FaultDomainId id)
     const auto in = d.init();
     if (!in)
     {
-        // Init failure also lands in `Stopped`. An operator can
-        // retry via `module start` once the underlying issue
-        // (typically resource exhaustion) is resolved.
-        d.state = ModuleState::Stopped;
+        // Teardown already succeeded, so hardware is stopped (`alive=false`,
+        // `Stopped`). If init failed with retryable `ErrorCode::Busy` after we
+        // consumed a pending restart, re-arm `restart_pending` so the watchdog
+        // retries on the next beat instead of silently dropping recovery.
+        PublishStateAndAliveLocked(d, /*alive=*/false, ModuleState::Stopped);
+        if (in.error() == ErrorCode::Busy && restore_pending_on_busy)
+            __atomic_store_n(&d.restart_pending, true, __ATOMIC_RELEASE);
         arch::SerialWrite("[fault-domain] init failed name=");
         arch::SerialWrite(d.name);
         arch::SerialWrite(" err=");
@@ -186,16 +315,23 @@ Result<void> FaultDomainRestart(FaultDomainId id)
         return Err{in.error()};
     }
 
-    d.alive = true;
-    d.restart_pending = false;
-    d.state = ModuleState::Running;
-    ++d.restart_count;
-    d.last_restart_ticks = sched::SchedNowTicks();
-    RecordRestartTimestamp(d, d.last_restart_ticks);
+    // Do NOT clear d.restart_pending here: pending work was consumed atomically
+    // at restart entry so a new trap arriving during teardown/init survives
+    // for the next FaultDomainTick beat.
+    const u64 now_ticks = sched::SchedNowTicks();
+    const u32 next_count = util::SatAdd<u32>(prev_count, 1u);
+    ModuleState running = ModuleState::Running;
+    BeginStatusPublish(d);
+    __atomic_store_n(&d.alive, true, __ATOMIC_RELAXED);
+    __atomic_store(&d.state, &running, __ATOMIC_RELAXED);
+    __atomic_store_n(&d.restart_count.value, next_count, __ATOMIC_RELAXED);
+    __atomic_store_n(&d.last_restart_ticks, now_ticks, __ATOMIC_RELAXED);
+    EndStatusPublish(d);
+    RecordRestartTimestamp(d, now_ticks);
     arch::SerialWrite("[fault-domain] restart ok name=");
     arch::SerialWrite(d.name);
     arch::SerialWrite(" count=");
-    arch::SerialWriteHex(d.restart_count);
+    arch::SerialWriteHex(next_count);
     arch::SerialWrite("\n");
 
     // Cascade — propagate the restart to every registered
@@ -206,15 +342,53 @@ Result<void> FaultDomainRestart(FaultDomainId id)
     return {};
 }
 
+} // namespace
+
+Result<void> FaultDomainRestartWithStates(FaultDomainId id, ModuleState* before_out, ModuleState* after_out,
+                                          bool* transition_ran_out)
+{
+    if (transition_ran_out != nullptr)
+        *transition_ran_out = false;
+    if (id >= FaultDomainCount())
+        return Err{ErrorCode::NotFound};
+    // Serialize concurrent lifecycle transitions for the same domain.
+    if (!FaultDomainTryBeginTransition(id))
+        return Err{ErrorCode::Busy};
+    TransitionGuard guard{id};
+    if (transition_ran_out != nullptr)
+        *transition_ran_out = true;
+    const ModuleState before = LoadStateAtomic(g_domains[id]);
+    const bool was_pending = __atomic_exchange_n(&g_domains[id].restart_pending, false, __ATOMIC_ACQ_REL);
+    const Result<void> r = FaultDomainRestartLocked(id, was_pending, before);
+    const ModuleState after = LoadStateAtomic(g_domains[id]);
+    if (before_out != nullptr)
+        *before_out = before;
+    if (after_out != nullptr)
+        *after_out = after;
+    return r;
+}
+
+Result<void> FaultDomainRestart(FaultDomainId id)
+{
+    return FaultDomainRestartWithStates(id, nullptr, nullptr, nullptr);
+}
+
+bool FaultDomainIsRestarting(const char* name)
+{
+    const FaultDomainId id = FaultDomainFind(name);
+    if (id == kFaultDomainInvalid)
+        return false;
+    return __atomic_load_n(&g_domains[id].restarting, __ATOMIC_ACQUIRE) != 0u;
+}
+
 void FaultDomainMarkRestart(FaultDomainId id)
 {
-    if (id >= g_domain_count)
+    if (id >= FaultDomainCount())
         return;
-    // One bool write — explicitly NOT taking a lock or logging
-    // here. Trap-handler context only allows the cheapest
-    // possible bookkeeping; the watchdog drains this from a
-    // sane process context.
-    g_domains[id].restart_pending = true;
+    // One atomic release store — explicitly NOT taking a lock or logging
+    // here. Trap-handler context only allows the cheapest possible
+    // bookkeeping; the watchdog drains this from a sane process context.
+    __atomic_store_n(&g_domains[id].restart_pending, true, __ATOMIC_RELEASE);
 }
 
 bool FaultDomainAddDependency(FaultDomainId parent, FaultDomainId dependent)
@@ -266,26 +440,33 @@ u32 FaultDomainDependencyCount()
 
 u64 FaultDomainThrottleCount()
 {
-    return g_throttle_count;
+    return __atomic_load_n(&g_throttle_count, __ATOMIC_ACQUIRE);
 }
 
 void FaultDomainTick()
 {
-    // Linear scan; the registry is bounded at kMaxFaultDomains
-    // (16). The common-case cost is one branch per domain, so the
+    // Linear scan; the registry is bounded at kMaxFaultDomains.
+    // The common-case cost is one branch per domain, so the
     // beat-rate cost is negligible. We only emit a log line when
     // something actually fires.
     const u64 now = sched::SchedNowTicks();
-    for (u32 i = 0; i < g_domain_count; ++i)
+    const u32 count = FaultDomainCount();
+    for (u32 i = 0; i < count; ++i)
     {
-        if (!g_domains[i].restart_pending)
+        if (!__atomic_load_n(&g_domains[i].restart_pending, __ATOMIC_ACQUIRE))
             continue;
-        // Project the trap-set bool onto the operator-visible
-        // state field BEFORE clearing it. A `module status`
-        // running on this beat sees `Crashed`; the next beat
-        // (after the restart succeeds) sees `Running`. This
-        // is also the GDB hook point for `kModuleStateChange`.
-        g_domains[i].state = ModuleState::Crashed;
+        // Acquire the domain's lifecycle transition guard BEFORE mutating
+        // `state` or consuming `restart_pending`: if a manual restart /
+        // start / stop is already running, leave pending work untouched for
+        // the next beat instead of racing or dropping it.
+        if (!FaultDomainTryBeginTransition(i))
+            continue;
+        TransitionGuard guard{i};
+        if (!__atomic_exchange_n(&g_domains[i].restart_pending, false, __ATOMIC_ACQ_REL))
+            continue;
+        const ModuleState pre_tick_state = LoadStateAtomic(g_domains[i]);
+        // Project the trap-set bool onto the operator-visible state field.
+        PublishStateAndAliveLocked(g_domains[i], LoadAliveAtomic(g_domains[i]), ModuleState::Crashed);
         // Rate-throttle gate: if this domain has restarted too
         // often inside the rolling window, refuse the restart
         // and park the domain in `Stopped`. An operator must
@@ -294,26 +475,23 @@ void FaultDomainTick()
         // escalation rule a buggy driver can never demote.
         if (RestartTooFast(g_domains[i], now))
         {
-            g_domains[i].restart_pending = false;
-            g_domains[i].alive = false;
-            g_domains[i].state = ModuleState::Stopped;
-            ++g_domains[i].restart_throttle_count;
-            ++g_throttle_count;
+            ModuleState stopped = ModuleState::Stopped;
+            const u32 next_throttle = __atomic_load_n(&g_domains[i].restart_throttle_count, __ATOMIC_RELAXED) + 1u;
+            BeginStatusPublish(g_domains[i]);
+            __atomic_store_n(&g_domains[i].alive, false, __ATOMIC_RELAXED);
+            __atomic_store(&g_domains[i].state, &stopped, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_domains[i].restart_throttle_count, next_throttle, __ATOMIC_RELAXED);
+            EndStatusPublish(g_domains[i]);
+            __atomic_fetch_add(&g_throttle_count, 1u, __ATOMIC_RELEASE);
             arch::SerialWrite("[fault-domain-tick] THROTTLED name=");
             arch::SerialWrite(g_domains[i].name);
             arch::SerialWrite(" — too many restarts; parked in Stopped\n");
             continue;
         }
-        // Clear FIRST so a second trap landing during the
-        // restart's own teardown/init can re-arm us instead of
-        // being lost to a "already pending, ignore" race. The
-        // restart_pending field is reset again at the end of
-        // FaultDomainRestart on success.
-        g_domains[i].restart_pending = false;
         arch::SerialWrite("[fault-domain-tick] draining pending restart name=");
         arch::SerialWrite(g_domains[i].name);
         arch::SerialWrite("\n");
-        const auto r = FaultDomainRestart(i);
+        const auto r = FaultDomainRestartLocked(i, /*restore_pending_on_busy=*/true, pre_tick_state);
         if (!r)
         {
             arch::SerialWrite("[fault-domain-tick] restart FAILED name=");

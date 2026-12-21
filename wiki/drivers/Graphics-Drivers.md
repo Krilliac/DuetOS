@@ -41,8 +41,8 @@ primitives). See [Compositor and Window Manager](../subsystems/Compositor.md).
 - Establishes the virtio device, maps the framebuffer scanout
   resource. Bring-up (`VirtioGpuBringUp`) requires and accepts
   `VIRTIO_F_VERSION_1` (feature bit 32, mandatory on the modern PCI
-  transport, like every other DuetOS virtio driver) and accepts no
-  device-specific feature (no VIRGL/EDID). The controlq size is the
+  transport, like every other DuetOS virtio driver) and accepts
+  `VIRTIO_GPU_F_EDID` when the device offers it (no VIRGL). The controlq size is the
   largest power of two <= min(device cap, 32); a device whose cap is
   below 2 is refused, because every command is a desc 0 -> desc 1
   chain, and the driver wraps its ring indices at the size it
@@ -73,6 +73,32 @@ primitives). See [Compositor and Window Manager](../subsystems/Compositor.md).
   reset fails the teardown (`Timeout`, domain stays Stopped) and keeps
   every buffer it may still own. Intel / AMD / NVIDIA ring state stays
   live across a restart (their Bringup is once per boot).
+- **Restart serialisation (drivers/gpu domain lock).** One recursive,
+  owner-tracked lock (`kernel/drivers/gpu/gpu_domain.{h,cpp}`, core in
+  `gpu_domain_lock.h`) covers the whole domain. `GpuShutdown` and
+  `GpuInit` hold it for the entire restart; every public virtio-gpu
+  entry point, `DisplaySetMode`, `DpmsSetState` / `DpmsReapply` and
+  `GpuSnapshot` take it too, and `SubmitControlq` refuses a command from
+  a non-holder. Every acquire is bounded: a restart and `DisplaySetMode`
+  wait up to 1 s (`kGpuDomainRestartBudgetNs`) and then fail visibly
+  (`Busy` / `false`); flush, DPMS and `GpuSnapshot` wait up to 250 ms
+  (`kGpuDomainWaitBudgetNs`) and then fail visibly (a dropped flush queues
+  one full redraw for the next flush, a DPMS request is vetoed). Nothing waits without a bound, so a restart
+  and the compositor cannot deadlock. Lock order is `CompositorLock` ->
+  domain lock. In a kernel panic the acquire is one non-recursive
+  attempt, so the BSOD present never re-enters a command the panicking
+  CPU interrupted. Record readers use `GpuSnapshot(index, &copy)`
+  instead of `GpuCount()` + `Gpu(i)`, which could assert when a restart
+  dropped the table in between; `Gpu()` asserts the lock is held.
+  Proofs: `gpu_domain_lock` and `virtio_gpu_scanout_lifetime` host
+  tests, the boot `[gpu-domain-selftest]`, and
+  `tools/test/gpu-restart-stress-smoke.sh` (cmdline
+  `gpu-restart-stress=1`: 16 restarts against a flush task and a
+  modeset/DPMS task).
+- **DPMS survives a restart and a modeset.** Both re-create the scanout
+  enabled; the domain init and `DisplaySetMode` then call `DpmsReapply()`,
+  which pushes the bookkeeper's low-power state back into the backends
+  (see [DPMS](#dpms-display-power-management)).
 - **`GpuInit` never resizes a live framebuffer.** The boot desktop
   composes before `GpuInit` runs, and the compose shadow
   (`framebuffer.cpp`) is sized at the first compose and dropped only by
@@ -90,6 +116,7 @@ primitives). See [Compositor and Window Manager](../subsystems/Compositor.md).
   display on the bound one; a function whose controlq never came up is
   taken over. A re-probe of the bound function that finds no usable
   common_cfg resets nothing and changes nothing.
+- **Multi-head** — see [virtio-gpu multi-head](#virtio-gpu-multi-head).
 - Not the default smoke GPU: `tools/qemu/run.sh` boots QEMU's standard
   VGA (Bochs VBE). Exercise this driver with
   `tools/qemu/run.sh <iso> -vga none -device virtio-vga`.
@@ -102,6 +129,38 @@ timing, and CEA-861 extension blocks are decoded; mode-set
 negotiation against a vendor-specific (Intel/AMD/NVIDIA) GPU driver
 is roadmap work, but **runtime resolution change on virtio-gpu**
 landed 2026-06-08 (F-029) — see below.
+
+### virtio-gpu multi-head
+
+`kernel/drivers/gpu/virtio_gpu_heads.{h,cpp}` feeds the display-connector
+topology (`display_connector.cpp`, `modeset.h`) from the device:
+
+- Each scanout in `virtio_gpu_config.num_scanouts` (at most 4, the
+  topology's capacity) gets one `Virtual` connector, registered once and
+  kept across driver restarts. Head 0 adopts the connector `modeset.cpp`
+  synthesises for a live scanout, so that display is never listed twice.
+- Hot-plug: the ui-ticker polls `events_read` every 50 ms slice (one MMIO
+  read) and acks `VIRTIO_GPU_EVENT_DISPLAY` through `events_clear`. On an
+  event, or after a driver restart, it re-reads `GET_DISPLAY_INFO`, diffs
+  the enabled heads and calls `DisplayHandleHotplugEvent` for each change
+  with the head's `GET_EDID` bytes (CVT fallback when the host has none).
+- Secondary heads **mirror** the primary: `SET_SCANOUT` binds them to the
+  scanout-0 resource, and each `RESOURCE_FLUSH` presents to all of them.
+  Mirrors follow DPMS, are re-bound when a modeset re-creates the
+  resource, and are dropped by a completed device reset (the next sync
+  re-binds them). An extended desktop is not implemented (GAP: needs
+  per-head compositor outputs).
+- Threading: the topology has no lock, so every topology change runs in
+  `VirtioGpuHeadsPoll` on the ui-ticker under `CompositorLock`; `GpuInit`
+  and `GpuShutdown` only raise a resync request.
+- Sentinel: `[display] heads=N connected=M primary=virtio-K mirror=0x..`
+  on the first sync and on every change (N and M come from the topology).
+- Settings -> Display lists the heads ("Display 2: 1280 x 800").
+- Proofs: `virtio_gpu_heads` (real bridge + topology, fake device) and
+  `virtio_gpu_scanout_lifetime` (driver primitives, fake controlq) host
+  tests; `tools/test/virtio-gpu-multihead-smoke.sh` boots
+  `-device virtio-vga,max_outputs=2` and expects `heads=2 connected=1`
+  (a headless QEMU enables one output; a live second head needs a QEMU UI).
 
 ### Runtime modeset (virtio-gpu, F-029)
 
@@ -213,10 +272,17 @@ Each tier-1 vendor now has a dedicated driver TU under
   upload, `AmdCpWriteDataProbe` emits a PM4 `PACKET3(WRITE_DATA)` cookie
   to a Zone::Dma32 scratch page, polls RPTR with a bounded timeout,
   and verifies the read-back. GFX11+ remains PSP-gated.
-  `AmdCpRingSelfTest` hooked to `DUETOS_BOOT_SELFTEST` emits the
-  structural firmware-pending PASS, the real-hardware PM4 read-back
-  PASS, a FAIL probe, or `no AMD device — skipped`. QEMU's emulated
-  `-vga std` / `-vga virtio` boots take the "skipped" path.
+  `AmdCpRingSelfTest` hooked to `DUETOS_BOOT_SELFTEST` emits one of seven
+  exact sentinels (`kernel/drivers/gpu/amd_gpu.cpp:1078-1122`):
+  `[gpu/amd/cp] no AMD device — skipped` (QEMU `-vga std` / `-vga virtio`
+  boots), `[gpu/amd/cp] selftest PASS (safe-mode active; CP bringup skipped)`,
+  `[gpu/amd/cp] selftest PASS (<family> safety-gated; read-only GOP fallback)`
+  (GFX11/GFX12/pre-GFX9/unknown),
+  `[gpu/amd/cp] selftest PASS (registers programmed, firmware-pending)`,
+  `[gpu/amd/cp] selftest PASS (ring online, PM4 WRITE_DATA verified, scratch=0xC0DEC0DE)`,
+  or one of two FAIL sentinels (`kBootSelftestFail`):
+  `[gpu/amd/cp] selftest FAIL (PM4 WRITE_DATA readback=<hex>)` vs
+  `[gpu/amd/cp] selftest FAIL (AMD device present, CP not programmed)`.
 - `nvidia_gpu.{h,cpp}` — Turing+ scaffold. `Probe` reads
   `PMC_BOOT_0` / `PMC_BOOT_42` / `PMC_BOOT_8` (chip /
   SKU / stepping), `PMC_INTR_EN_0` / `PFIFO_INTR` /
@@ -564,8 +630,9 @@ Implemented:
   A v1 header walker then runs across every accepted blob and
   aggregates entry-point / capability / execution-mode /
   decoration counts; the result hangs off `VkGetShaderModuleInfoDuet`
-  (DuetOS-only diagnostic accessor — non-spec).  The bytecode
-  itself is still not executed.
+  (DuetOS-only diagnostic accessor — non-spec).  The bytecode is
+  run by the SPIR-V subset interpreter when a pipeline binds the
+  module (see Known Limits below and [Vulkan ICD](../subsystems/Vulkan-ICD.md)).
 - `vkCreatePipelineLayout`, `vkCreateGraphicsPipeline`,
   `vkCreateComputePipeline`.
 - `vkCreateCommandPool`, `vkAllocateCommandBuffers`,
@@ -617,15 +684,22 @@ Implemented:
     (ns) into the query pool slot.
   * `vkCmdEndQuery` writes a monotonic counter into the
     query pool slot (occlusion queries get ordering, not
-    pixel counts — no rasterizer to sample).
-  Other opcodes are recorded for stats but produce no
-  visible output (no SPIR-V execution yet).
+    pixel counts).
+  Other opcodes are recorded for stats and produce no
+  visible output.
 - `vkCreateFence` / `vkResetFences` / `vkGetFenceStatus` /
   `vkWaitForFences` — real `FenceRecord` backing. The create-info
   signalled bit is honoured; `VkQueueSubmit` flips the fence to
   signalled (synchronous v0 submits complete inline); `VkResetFences`
-  clears it; `VkWaitForFences` returns `Timeout` when any fence in
-  the array is still unsignalled. `vkCreateSemaphore` carries real
+  clears it. `VkWaitForFences(dev, n, fences, timeout_ns, wait_all)`
+  really waits: it polls the fences under the ICD lock and yields
+  between polls until they are signalled or the timeout passes
+  (`Success` / `Timeout`; `timeout 0` is a pure poll; wait-any is
+  honoured). The syscall waits in 10 ms slices and returns "slice
+  expired" so `vulkan-1.dll` re-issues it, which keeps a ring-3 wait
+  killable; the DLL maps a timeout to `VK_TIMEOUT`. GAP: the wait is
+  polled, not event-driven (no KEvent / timeline primitive yet).
+  `vkCreateSemaphore` carries real
   `SemaphoreRecord` state too — `VkAcquireNextImageKHR` flips the
   bit when the image becomes available (immediate in v0; a real-GPU
   backend would defer the signal to the page-flip completion event).
@@ -634,9 +708,10 @@ Implemented:
   `vkAllocateDescriptorSets`, `vkUpdateDescriptorSet` (DuetOS
   one-binding-at-a-time variant of `vkUpdateDescriptorSets`),
   `vkCmdBindDescriptorSets`, `vkFreeDescriptorSets`,
-  `vkResetDescriptorPool`.  Sets carry no resource state for
-  shaders to consume; the surface exists so a downstream
-  caller (DXVK, native compute) finds the full ladder today.
+  `vkResetDescriptorPool`, plus the array-form
+  `vkUpdateDescriptorSets`.  Bound sets feed the SPIR-V interpreter
+  (see [Vulkan ICD](../subsystems/Vulkan-ICD.md) for which descriptor
+  types it consumes).
 - Loader plumbing: `vkEnumerateInstanceVersion`,
   `vkGetInstanceProcAddr`, `vkGetDeviceProcAddr` (returns
   opaque token, 0 for unknown / instance-only-from-device).
@@ -662,7 +737,7 @@ Implemented:
   `VK_FORMAT_B8G8R8A8_UNORM` only; everything else reports
   zero features / `ErrorFormatNotSupported`).
 - Push descriptors: `vkCmdPushDescriptorSetKHR` records each
-  write as a tape op for stats; no shader to consume.
+  write as a tape op for stats.
 - Secondary command buffers: `VkAllocateCommandBuffers2`
   (level=Secondary), `vkCmdExecuteCommands` recurses into the
   secondary's tape during replay so its ops actually run.
@@ -701,13 +776,18 @@ Out of scope — deferred:
 
 - Real GPU command-ring submission (blocks on per-vendor
   driver bring-up: Intel GuC/HuC, AMD MEC/RLC, NVIDIA GSP).
-- SPIR-V execution / shader translation.
-- Descriptor sets, descriptor pools.
-- Swapchain, surface, WSI (`vkAcquireNextImageKHR`,
-  `vkQueuePresentKHR`).
-- Multi-queue, cross-queue sync that actually blocks.
-- `vkCmdBeginRenderPass` clear-attachment painting (needs
-  framebuffer → image-view back-mapping).
+- DXBC -> SPIR-V shader translation for D3D11/D3D12 (see
+  [GPU Implementation Notes](../reference/GPU-Implementation-Notes.md));
+  DXIL (SM6+) is out of scope.
+- Event-driven sync: fences and semaphores are bits polled by
+  `VkWaitForFences`; there is no timeline semaphore and no blocking
+  `vkAcquireNextImageKHR`.
+- Multi-queue, multi-device.
+- Present modes other than `Fifo`, surface formats other than
+  `B8G8R8A8_UNORM`, per-head swapchains.
+
+The current next-gate list is the
+[open gates index](../reference/GPU-Implementation-Notes.md#open-gates-index).
 
 The `gfx` shell command surfaces every per-kind `*_live`
 counter plus submit / record / replay totals plus the SPIR-V
@@ -762,9 +842,29 @@ the screensaver issues `DpmsSetState`. `DisplayPowerSelfTest`
 runs as a Drivers-phase boot self-test (after `RunPhase(Drivers)`)
 and drives one Off→On cycle through the hook, emitting the
 structural sentinel CI greps for —
-`[gpu/display-power] selftest PASS (hook commits On/Off,
-bookkeeper bumped)` — on success and
+`[gpu/display-power] selftest PASS (hook commits On/Off, reapply
+re-detaches, bookkeeper bumped)` — on success and
 `[gpu/display-power] selftest FAIL` on regression.
+
+**Replay after a restart or a modeset.** A drivers/gpu domain restart
+and a virtio-gpu modeset both re-create the scanout enabled, while the
+bookkeeper may say Off; and because `DpmsSetState` treats a request for
+the current state as done, the next Off would never reach a backend.
+`DpmsReapply()` closes that: the domain init (after `GpuInit`) and
+`DisplaySetMode` call it, and it drives the hook from On to the current
+state without moving the state or the counter (and `BindVirtioGpuDisplay`
+restores blanked scanouts without attaching or flushing pixels while DPMS
+is Off). If the domain lock stays busy past its budget, `DpmsReapply()`
+returns `false` leaving state and counters unchanged; only when a live
+backend refuses the low-power transition (and the hook rolls the others
+back on) does the bookkeeper move to On, count the transition, and log it.
+`DpmsSetState` and `DpmsReapply` run under the drivers/gpu domain lock,
+so a transition and a restart's replay cannot interleave. `DpmsSelfTest`
+runs after the backend hook is registered and used to leave the hook
+unregistered for the rest of the boot (its `DpmsInit` calls dropped
+it); it now saves and restores the live hook. Proofs:
+`display_power_veto` host test (replay through the production hook),
+and the boot `[gpu-domain-selftest]` DPMS leg on the live scanout.
 
 ## Themes
 
@@ -783,31 +883,17 @@ recompose. Four themes ship:
 
 ## Known Limits / GAPs
 
-- **GPU driver-domain restart is not quiesced against the compositor.**
-  `GpuShutdown` / `GpuInit` do not take `CompositorLock` (the shell can
-  run `domain restart` from a desktop terminal that already holds it,
-  and the heartbeat thread restarts a faulted domain on its own), so a
-  virtio-gpu flush or modeset already in flight on another CPU can race
-  the restart. No crash path is known for a racing flush, but the race is
-  not proven memory-safe until the restart is serialised. The controlq
-  pages are kept, the ring size and doorbell pointer are never cleared
-  (no divide by zero, no null doorbell), the pending `RESOURCE_UNREF`
-  record is claimed atomically so its backing is freed once, and the
-  framebuffer-mapped backing is re-adopted rather than freed. The racing
-  command and the restart's commands still share the descriptor and
-  request/response pages and the scanout fields are rewritten under the
-  reader, so the device can run a garbled command, which faults the new
-  queue or fails the restart's scanout setup (CPU framebuffer fallback
-  until the next restart). A modeset racing a restart that does not hold
-  `CompositorLock` (the heartbeat path) can end with the old backing owned twice, a double free or a scanout on
-  freed frames, because `VirtioGpuResetScanout` holds it by value across
-  its teardown; closing that needs a driver lock taken by every entry
-  point. After a restart the
-  DPMS state is not re-applied: the scanout comes back enabled even if
-  `dpms` reports a low-power state. Each `GpuInit` also re-maps BAR0
-  from the MMIO bump arena, which never reclaims virtual ranges. No
-  QEMU smoke drives the restart yet (it needs an admin shell); host tests
-  (`virtio_gpu_scanout_lifetime`, `gpu_safety_wave23`) cover it.
+- **GPU driver-domain restart: residuals.** The restart is serialised
+  by the drivers/gpu domain lock (see virtio-gpu above). What is left:
+  `VirtioGpuScanoutInfo()` and the cached display info are returned by
+  reference without the lock, so a reader of several fields can see a
+  torn snapshot (every action re-validates under the lock); a BSOD
+  whose panic lands while another CPU holds the domain skips the host
+  present (serial output is unaffected); the lock is hand-rolled and
+  invisible to lockdep; a `domain restart drivers/gpu` issued before
+  the boot's own `GpuInit` uses up that init (GpuInit is once per
+  start). Each `GpuInit` also re-maps BAR0 from the MMIO bump arena,
+  which never reclaims virtual ranges.
 - **Intel RCS executes `MI_NOOP` + `MI_STORE_DWORD_IMM`.** The
   Render Command Streamer ring is programmed, alive (head catches
   tail after a 64-NOOP batch), AND verified to actually execute

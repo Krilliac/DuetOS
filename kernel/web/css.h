@@ -604,6 +604,17 @@ void AppendUserAgentStyles(StyleSheet& sheet, Arena& arena);
 /// it are arena-allocated.
 StyleMap ComputeStyles(const Node* doc, const StyleSheet& sheet, Arena& arena);
 
+/// ComputeStyles with an explicit page-wide selector-matching step budget
+/// (`pageSteps`; ComputeStyles uses an internal default of 2^24). Combinator
+/// hops, `:is()`/`:where()`/`:has()`, structural pseudo-class scans, and
+/// sibling/anchor walks draw from this pool; when a selector needs a step
+/// after the pool reaches zero, the rule fails as a whole (including under
+/// `:not()`). Purely local compound rules (tag / `#id` / `.class` / `[attr]`,
+/// zero steps) and UA rules keep matching.
+/// `outStepsUsed` (optional) receives the steps actually spent.
+StyleMap ComputeStylesBudgeted(const Node* doc, const StyleSheet& sheet, Arena& arena, u32 pageSteps,
+                               u32* outStepsUsed);
+
 /// Parse a CSS color value (named / #rgb / #rrggbb / rgb() / rgba())
 /// into `out`. Returns true on success. Exposed for the self-test.
 bool ParseColor(const char* s, Color& out);
@@ -636,6 +647,17 @@ SimpleSelector* ParseSelector(const char* sel, u32 len, Arena& arena);
 /// (combinator chain, attribute selectors, structural pseudos, `:not(...)`,
 /// `:has(...)`, `:empty`).
 bool MatchesSelector(const SimpleSelector* sel, const Node* el);
+
+/// Per-call CSS selector step cap for JS query calls (`querySelector`,
+/// `querySelectorAll`, `matches`, `closest`): shared by every element visited
+/// in the call and also capped by / deducted from `Interp::stepBudget`.
+inline constexpr u32 kMaxQueryMatchSteps = 1u << 20;
+
+/// MatchesSelector drawing its matching steps from the caller-owned pool
+/// `steps` (at most 20000 per selector) and charging back what it spent.
+/// Spending the final available step can still produce a match; requesting
+/// another step after the pool reaches zero fails the selector closed.
+bool MatchesSelectorBudgeted(const SimpleSelector* sel, const Node* el, u32& steps);
 
 /// Return true iff element `el` matches ANY comma-separated complex
 /// selector in the selector list `selList` (`len` bytes). Uses `arena` as

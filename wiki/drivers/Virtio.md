@@ -114,9 +114,10 @@ resets its stream table, guest CID and TX flag on that path. The DMA identity
 is still released fail-closed, so an isolating IOMMU blocks whatever the
 device attempts. virtio-blk latches the result in `reset_unconfirmed` (set by
 a failed request's quiesce, a failed re-init or detach's own park). Detach
-waits for a quiesce already in flight before it reads the latch; on an
-unconfirmed park it then unregisters the block handle and drops the DMA
-identity but frees no vector, ring or scratch page. The kept ring stays set
+returns `VirtioDetachResult::Busy` without sleeping while any request slot,
+re-init, or quiesce is in flight; once idle or quiesced, an unconfirmed park
+causes detach to unregister the block handle and drop the DMA identity without
+freeing any vector, ring or scratch page. The kept ring stays set
 up, so `VirtioQueueSetup` refuses every later virtio-blk probe and the disk
 cannot re-attach until reboot (fail-safe; `GAP` marker in `VirtioBlkDetach`;
 vsock behaves the same way). A failed request
@@ -162,11 +163,15 @@ fails activation (virtio-net MAC / status).
   A `VIRTIO_BLK_F_RO` device registers `kBlkOpsRO` (no write op), so
   `BlockDeviceIsWritable` reports it read-only and filesystems mount it
   RO.
-- **Detach / failed probe**: `VirtioBlkDetach` unregisters the block
-  handle (and every partition view on it) before releasing the DMA
-  identity, so an old handle can never reach a re-probed disk; the next
-  successful probe registers a fresh handle. After a detach that kept the
-  DMA (a slot still owned by an unwinding request, or an unconfirmed park)
+- **Detach / failed probe**: `VirtioBlkDetach` runs in Device Manager UI
+  dispatch and never sleeps: when a re-init, an in-flight quiesce, or any
+  request slot is active it returns `VirtioDetachResult::Busy` and tears down
+  nothing (Device Manager shows `EJECT BUSY <bdf>: DRIVER BUSY, RETRY`,
+  mirroring `VirtioScsiDetach`). Once idle, it clears `up` under `vq_lock`,
+  parks inline without sleeping, and unregisters the block handle (and every
+  partition view on it) before releasing the DMA identity, so an old handle
+  can never reach a re-probed disk; the next successful probe registers a
+  fresh handle. After a detach that kept the DMA (an unconfirmed park)
   `g_blk.q` stays set up and every re-probe fails at `VirtioQueueSetup`, so
   virtio-blk stays detached until reboot. A probe that fails after queue setup
   (`UnwindFailedProbe`) parks the function first, then frees the MSI-X

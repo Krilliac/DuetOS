@@ -28,10 +28,15 @@ void FireStateChange(::duetos::core::FaultDomainId id, ::duetos::core::ModuleSta
 
 ::duetos::core::ModuleState ModuleStateOf(::duetos::core::FaultDomainId id)
 {
+    ::duetos::core::FaultDomainStatusSnapshot snap{};
+    if (::duetos::core::FaultDomainReadStatus(id, &snap))
+        return snap.state;
     const auto* d = ::duetos::core::FaultDomainGet(id);
     if (d == nullptr)
         return ::duetos::core::ModuleState::Stopped;
-    return d->state;
+    ::duetos::core::ModuleState s = ::duetos::core::ModuleState::Stopped;
+    __atomic_load(&d->state, &s, __ATOMIC_ACQUIRE);
+    return s;
 }
 
 const char* ModuleStateName(::duetos::core::ModuleState s)
@@ -53,24 +58,40 @@ const char* ModuleStateName(::duetos::core::ModuleState s)
     auto* d = ::duetos::core::FaultDomainGetMutable(id);
     if (d == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
-    if (d->state == ::duetos::core::ModuleState::Running)
+    if (!::duetos::core::FaultDomainTryBeginTransition(id))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
+    struct Guard
     {
-        KLOG_WARN_S("security/module", "start refused: module already running", "name", d->name);
+        ::duetos::core::FaultDomainId domain_id;
+        ~Guard() { ::duetos::core::FaultDomainEndTransition(domain_id); }
+    } guard{id};
+    ::duetos::core::FaultDomainStatusSnapshot snap{};
+    if (!::duetos::core::FaultDomainReadStatus(id, &snap))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
+    const auto before = snap.state;
+    if (before == ::duetos::core::ModuleState::Running || snap.alive)
+    {
+        KLOG_WARN_S("security/module", "start refused: module already running or live", "name", d->name);
         return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
     }
-    const auto before = d->state;
+    // Consume any pre-start pending restart (e.g. a queued retry after an
+    // earlier init-Busy) before running init(), restoring it only if init()
+    // itself fails with retryable Busy. Any new trap arriving during init()
+    // survives for the next watchdog beat.
+    const bool was_pending = __atomic_exchange_n(&d->restart_pending, false, __ATOMIC_ACQ_REL);
     const auto r = d->init();
     if (!r)
     {
+        if (r.error() == ::duetos::core::ErrorCode::Busy && was_pending)
+            __atomic_store_n(&d->restart_pending, true, __ATOMIC_RELEASE);
         KLOG_ERROR_S("security/module", "start: init failed", "name", d->name);
         // Init failed — leave state as-is (Stopped or Crashed)
         // so the operator can see the failure didn't change the
         // module's situation. The error code surfaces upstream.
         return ::duetos::core::Err{r.error()};
     }
-    d->alive = true;
-    d->state = ::duetos::core::ModuleState::Running;
-    FireStateChange(id, before, d->state);
+    ::duetos::core::FaultDomainPublishLifecycleState(id, /*alive=*/true, ::duetos::core::ModuleState::Running);
+    FireStateChange(id, before, ::duetos::core::ModuleState::Running);
     KLOG_INFO_S("security/module", "started", "name", d->name);
     return {};
 }
@@ -80,42 +101,65 @@ const char* ModuleStateName(::duetos::core::ModuleState s)
     auto* d = ::duetos::core::FaultDomainGetMutable(id);
     if (d == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
-    if (d->state == ::duetos::core::ModuleState::Stopped)
+    if (!::duetos::core::FaultDomainTryBeginTransition(id))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
+    struct Guard
+    {
+        ::duetos::core::FaultDomainId domain_id;
+        ~Guard() { ::duetos::core::FaultDomainEndTransition(domain_id); }
+    } guard{id};
+    ::duetos::core::FaultDomainStatusSnapshot snap{};
+    if (!::duetos::core::FaultDomainReadStatus(id, &snap))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
+    const auto before = snap.state;
+    if (before == ::duetos::core::ModuleState::Stopped)
     {
         KLOG_WARN_S("security/module", "stop refused: module already stopped", "name", d->name);
         return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
     }
-    const auto before = d->state;
     const auto r = d->teardown();
     if (!r)
     {
+        if (r.error() == ::duetos::core::ErrorCode::Busy)
+        {
+            // Teardown explicitly refused before modifying hardware: preserve
+            // the live Running state and any pending restart request rather
+            // than marking an active subsystem Stopped or dropping recovery.
+            KLOG_WARN_S("security/module", "stop busy: teardown refused before modifying hardware; state kept", "name",
+                        d->name);
+            return ::duetos::core::Err{r.error()};
+        }
         KLOG_ERROR_S("security/module", "stop: teardown failed", "name", d->name);
-        // Teardown failed — the subsystem is in an indeterminate
-        // state. Mark Stopped anyway so a subsequent start is
-        // legal; the alternative (leaving state Running) would
-        // imply teardown can be skipped, which it cannot.
-        d->alive = false;
-        d->state = ::duetos::core::ModuleState::Stopped;
-        FireStateChange(id, before, d->state);
+        // Operator stop takes precedence over any pre-stop watchdog restart
+        // request from the torn-down instance; clear pending work under the
+        // transition guard before publishing Stopped (genuinely subsequent
+        // FaultDomainMarkRestart calls after this guard releases survive).
+        __atomic_store_n(&d->restart_pending, false, __ATOMIC_RELEASE);
+        ::duetos::core::FaultDomainPublishLifecycleState(id, /*alive=*/false, ::duetos::core::ModuleState::Stopped);
+        FireStateChange(id, before, ::duetos::core::ModuleState::Stopped);
         return ::duetos::core::Err{r.error()};
     }
-    d->alive = false;
-    d->state = ::duetos::core::ModuleState::Stopped;
-    FireStateChange(id, before, d->state);
+    // Operator stop succeeded: invalidate any pre-stop pending watchdog
+    // restart under the transition guard so FaultDomainTick does not
+    // immediately restart an operator-stopped module.
+    __atomic_store_n(&d->restart_pending, false, __ATOMIC_RELEASE);
+    ::duetos::core::FaultDomainPublishLifecycleState(id, /*alive=*/false, ::duetos::core::ModuleState::Stopped);
+    FireStateChange(id, before, ::duetos::core::ModuleState::Stopped);
     KLOG_INFO_S("security/module", "stopped", "name", d->name);
     return {};
 }
 
 ::duetos::core::Result<void> ModuleRestart(::duetos::core::FaultDomainId id)
 {
-    // FaultDomainRestart already fires its own log lines and
-    // updates the state field on success/failure. Just forward.
-    auto* d = ::duetos::core::FaultDomainGetMutable(id);
-    const auto before = (d != nullptr) ? d->state : ::duetos::core::ModuleState::Stopped;
-    const auto r = ::duetos::core::FaultDomainRestart(id);
-    if (d != nullptr)
+    // Capture before/after states inside FaultDomainRestartWithStates's
+    // transition guard so ModuleRestart never reads `d->state` unlocked.
+    ::duetos::core::ModuleState before = ::duetos::core::ModuleState::Stopped;
+    ::duetos::core::ModuleState after = ::duetos::core::ModuleState::Stopped;
+    bool ran = false;
+    const auto r = ::duetos::core::FaultDomainRestartWithStates(id, &before, &after, &ran);
+    if (ran)
     {
-        FireStateChange(id, before, d->state);
+        FireStateChange(id, before, after);
     }
     return r;
 }

@@ -21,6 +21,11 @@ typedef unsigned long long ULONG64;
 typedef int BOOL;
 typedef void* HANDLE;
 
+/* Line prefix. build-seh-try-ucrt-pe.sh builds a second copy that binds
+ * __C_specific_handler from ucrtbase.dll and tags its lines differently. */
+#ifndef SEH_TRY_TAG
+#define SEH_TRY_TAG "[seh_try]"
+#endif
 #define STD_OUTPUT_HANDLE ((DWORD) - 11)
 #define EXCEPTION_EXECUTE_HANDLER 1
 #define EXCEPTION_ACCESS_VIOLATION 0xC0000005UL
@@ -109,21 +114,21 @@ __declspec(noinline) static int t_null_write(void)
     __try
     {
         *g_null = 0x1234;
-        Out("[seh_try] null-write: FAIL (no fault)\r\n");
+        Out(SEH_TRY_TAG " null-write: FAIL (no fault)\r\n");
     }
     __except ((code = _exception_code()), EXCEPTION_EXECUTE_HANDLER)
     {
         caught = 1;
-        Out("[seh_try] null-write __except code=");
+        Out(SEH_TRY_TAG " null-write __except code=");
         OutHex(code);
         Out("\r\n");
     }
     if (caught && code == EXCEPTION_ACCESS_VIOLATION)
     {
-        Out("[seh_try] except-null-write: PASS\r\n");
+        Out(SEH_TRY_TAG " except-null-write: PASS\r\n");
         return 0;
     }
-    Out("[seh_try] except-null-write: FAIL\r\n");
+    Out(SEH_TRY_TAG " except-null-write: FAIL\r\n");
     return 1;
 }
 
@@ -136,21 +141,21 @@ __declspec(noinline) static int t_div_zero(void)
     {
         int d = g_zero;
         g_sink = 100 / d;
-        Out("[seh_try] div-zero: FAIL (no fault)\r\n");
+        Out(SEH_TRY_TAG " div-zero: FAIL (no fault)\r\n");
     }
     __except ((code = _exception_code()), EXCEPTION_EXECUTE_HANDLER)
     {
         caught = 1;
-        Out("[seh_try] div-zero __except code=");
+        Out(SEH_TRY_TAG " div-zero __except code=");
         OutHex(code);
         Out("\r\n");
     }
     if (caught && code == EXCEPTION_INT_DIVIDE_BY_ZERO)
     {
-        Out("[seh_try] except-div-zero: PASS\r\n");
+        Out(SEH_TRY_TAG " except-div-zero: PASS\r\n");
         return 0;
     }
-    Out("[seh_try] except-div-zero: FAIL\r\n");
+    Out(SEH_TRY_TAG " except-div-zero: FAIL\r\n");
     return 1;
 }
 
@@ -180,10 +185,10 @@ __declspec(noinline) static int t_finally_on_unwind(void)
     }
     if (g_finally_ran)
     {
-        Out("[seh_try] finally-on-unwind: PASS\r\n");
+        Out(SEH_TRY_TAG " finally-on-unwind: PASS\r\n");
         return 0;
     }
-    Out("[seh_try] finally-on-unwind: FAIL\r\n");
+    Out(SEH_TRY_TAG " finally-on-unwind: FAIL\r\n");
     return 1;
 }
 
@@ -205,10 +210,10 @@ __declspec(noinline) static int t_repeatable(void)
     }
     if (hits == 3)
     {
-        Out("[seh_try] repeatable: PASS\r\n");
+        Out(SEH_TRY_TAG " repeatable: PASS\r\n");
         return 0;
     }
-    Out("[seh_try] repeatable: FAIL\r\n");
+    Out(SEH_TRY_TAG " repeatable: FAIL\r\n");
     return 1;
 }
 
@@ -230,35 +235,35 @@ __declspec(noinline) static int t_raise_exception(void)
     __try
     {
         RaiseException(RAISE_TEST_CODE, 0, 2, args);
-        Out("[seh_try] raise-exception: FAIL (returned)\r\n");
+        Out(SEH_TRY_TAG " raise-exception: FAIL (returned)\r\n");
     }
     __except ((code = _exception_code()), (nparams = ExFilterParams(GetExceptionInformation(), &seen0, &seen1)),
               EXCEPTION_EXECUTE_HANDLER)
     {
         caught = 1;
-        Out("[seh_try] raise __except code=");
+        Out(SEH_TRY_TAG " raise __except code=");
         OutHex(code);
         Out("\r\n");
     }
     if (caught && code == RAISE_TEST_CODE && nparams == 2 && seen0 == args[0] && seen1 == args[1])
     {
-        Out("[seh_try] raise-exception: PASS\r\n");
+        Out(SEH_TRY_TAG " raise-exception: PASS\r\n");
         return 0;
     }
-    Out("[seh_try] raise-exception: FAIL\r\n");
+    Out(SEH_TRY_TAG " raise-exception: FAIL\r\n");
     return 1;
 }
 
 void __cdecl mainCRTStartup(void)
 {
-    Out("[seh_try] starting\r\n");
+    Out(SEH_TRY_TAG " starting\r\n");
     int fail = 0;
     fail |= t_null_write();
     fail |= t_div_zero();
     fail |= t_finally_on_unwind();
     fail |= t_repeatable();
     fail |= t_raise_exception();
-    Out(fail ? "[seh_try] RESULT FAIL\r\n" : "[seh_try] RESULT PASS\r\n");
-    Out("[seh_try] done\r\n");
+    Out(fail ? SEH_TRY_TAG " RESULT FAIL\r\n" : SEH_TRY_TAG " RESULT PASS\r\n");
+    Out(SEH_TRY_TAG " done\r\n");
     ExitProcess(fail ? 1u : 0u);
 }

@@ -48,6 +48,7 @@
 #include "fs/duetfs.h"
 #include "fs/fat32.h"
 #include "fs/file_route.h"
+#include "fs/file_times.h"
 #include "fs/fs_watch.h"
 #include "fs/mount.h"
 #include "fs/tmpfs.h"
@@ -59,11 +60,13 @@
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "security/canary.h"
+#include "subsystems/linux/linux_stat_times.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "sync/spinlock.h"
 #include "util/nospec.h"
 
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -211,6 +214,30 @@ namespace duetos::arch
 void SerialWrite(const char*) {}
 } // namespace duetos::arch
 
+// L10: the vDSO-coherent realtime clock the timestamp stamps read.
+namespace
+{
+duetos::u64 g_realtime_ns = 1700000000ULL * 1000000000ULL;
+const char* g_cwd_path = "/fat/f";
+} // namespace
+
+namespace duetos::subsystems::linux::internal
+{
+duetos::u64 LinuxRealtimeVdsoNowNs()
+{
+    return g_realtime_ns;
+}
+} // namespace duetos::subsystems::linux::internal
+
+namespace duetos::core
+{
+[[noreturn]] void Panic(const char* sub, const char* msg)
+{
+    std::fprintf(stderr, "Panic(%s): %s\n", sub ? sub : "", msg ? msg : "");
+    std::abort();
+}
+} // namespace duetos::core
+
 namespace duetos::core
 {
 const char* FindBootCmdline(uptr)
@@ -236,6 +263,15 @@ u64 RecordSandboxDenial(Cap)
 bool ProcessHasCustomVfsRoot(const Process*)
 {
     return g_pivot_ramvol_root;
+}
+bool ProcessSnapshotLinuxCwd(const Process*, LinuxCwdSnapshot* out)
+{
+    if (out == nullptr)
+        return false;
+    std::memset(out, 0, sizeof(*out));
+    std::strncpy(out->path, g_cwd_path, sizeof(out->path) - 1);
+    out->length = static_cast<u32>(std::strlen(out->path));
+    return true;
 }
 bool LinuxFdAcquire(Process*, u32 fd, u8, LinuxFdAcquired* acquired)
 {
@@ -750,6 +786,7 @@ namespace
 #include "fumodes_mknod_canonical_at.inc"
 #include "w3ubd_chown_canonical_at.inc"
 #include "w3ubd_touch_canonical_at.inc"
+#include "l10_touch_fd.inc"
 
 // syscall_file.cpp's open(2) flag constants (file-local there, same values).
 [[maybe_unused]] constexpr u64 kO_CREAT = 0x40;
@@ -762,6 +799,7 @@ namespace
 #include "w3ubd_do_fchmodat.inc"
 #include "w3ubd_do_fchmodat2.inc"
 #include "w3ubd_do_chmod.inc"
+#include "l10_do_umask.inc"
 #include "w3ubd_do_fchmod.inc"
 #include "w3ubd_do_fchownat.inc"
 #include "w3ubd_do_chown.inc"
@@ -937,14 +975,29 @@ void TestRamVolChmodStores()
     g_has_fs_write = false;
     EXPECT_EQ(DoChmod(P("/tmp/m"), 0644), kEACCES);
     g_has_fs_write = true;
-    // fd form.
-    g_fd = core::Process::LinuxFd{};
-    g_fd.state = 2;
-    g_fd.vfs_backing = core::Process::kLinuxFdBackingRamVol;
-    std::strcpy(g_fd.path, "/tmp/m");
-    EXPECT_EQ(DoFchmod(3, 0640), 0);
-    EXPECT_TRUE(fs::RamVolMode("/tmp/m", &mode));
-    EXPECT_EQ(mode, 0640u);
+    // fd form: updates RamVol mode AND advances ctime while keeping atime/mtime.
+    {
+        fs::file_times::FileTimesKey k{};
+        EXPECT_TRUE(LinuxFileTimesKey(&g_proc, "/tmp/m", &k));
+        const u64 orig_a = LinuxTimespecToFiletime(1500000000, 0);
+        const u64 orig_m = LinuxTimespecToFiletime(1510000000, 0);
+        const u64 orig_c = LinuxTimespecToFiletime(1520000000, 0);
+        EXPECT_TRUE(fs::file_times::Replace(k, fs::file_times::FileTimes{orig_c, orig_a, orig_m}));
+        g_fd = core::Process::LinuxFd{};
+        g_fd.state = 2;
+        g_fd.vfs_backing = core::Process::kLinuxFdBackingRamVol;
+        std::strcpy(g_fd.path, "/tmp/m");
+        std::strcpy(g_fd.times_path, "/tmp/m");
+        EXPECT_EQ(DoFchmod(3, 0640), 0);
+        EXPECT_TRUE(fs::RamVolMode("/tmp/m", &mode));
+        EXPECT_EQ(mode, 0640u);
+        fs::file_times::FileTimes after{};
+        EXPECT_TRUE(fs::file_times::Get(k, &after));
+        EXPECT_EQ(after.last_access, orig_a);
+        EXPECT_EQ(after.last_write, orig_m);
+        EXPECT_EQ(after.creation, LinuxUnixNsToFiletime(g_realtime_ns));
+        LinuxFileTimesForget(&g_proc, "/tmp/m");
+    }
     g_fd = core::Process::LinuxFd{};
     EXPECT_TRUE(fs::RamVolUnlink("/tmp/l"));
     EXPECT_TRUE(fs::RamVolUnlink("/tmp/m"));
@@ -1028,8 +1081,22 @@ void TestDuetFsChmodStores()
     g_fd.vfs_volume = 1;
     g_fd.first_cluster = 7;
     std::strcpy(g_fd.path, "/duet/f");
-    EXPECT_EQ(DoFchmod(3, 0755), 0); // the reported mode, unchanged
-    EXPECT_EQ(DoFchmod(3, 0640), 0); // was EPERM
+    {
+        fs::file_times::FileTimesKey k{};
+        EXPECT_TRUE(LinuxFileTimesKey(&g_proc, "/duet/f", &k));
+        const u64 orig_a = LinuxTimespecToFiletime(1550000000, 0);
+        const u64 orig_m = LinuxTimespecToFiletime(1560000000, 0);
+        const u64 orig_c = LinuxTimespecToFiletime(1570000000, 0);
+        EXPECT_TRUE(fs::file_times::Replace(k, fs::file_times::FileTimes{orig_c, orig_a, orig_m}));
+        EXPECT_EQ(DoFchmod(3, 0755), 0); // the reported mode, unchanged
+        EXPECT_EQ(DoFchmod(3, 0640), 0); // was EPERM
+        fs::file_times::FileTimes after{};
+        EXPECT_TRUE(fs::file_times::Get(k, &after));
+        EXPECT_EQ(after.last_access, orig_a);
+        EXPECT_EQ(after.last_write, orig_m);
+        EXPECT_EQ(after.creation, LinuxUnixNsToFiletime(g_realtime_ns));
+        LinuxFileTimesForget(&g_proc, "/duet/f");
+    }
     EXPECT_EQ(StatModeAt("/duet/f"), 0100640u);
     // A node id the fd no longer owns (file unlinked, id retired) is never
     // touched.
@@ -1177,14 +1244,81 @@ void TestFchmodRemovedDirectoryFd()
 // masked by S_IALLUGO (mkdir: S_IRWXUGO | S_ISVTX) and by umask 022.
 void TestCreateModeBits()
 {
-    EXPECT_EQ(LinuxCreateModeBits(0666, false), 0644u);
-    EXPECT_EQ(LinuxCreateModeBits(0767, false), 0745u);
-    EXPECT_EQ(LinuxCreateModeBits(0100644, false), 0644u);
-    EXPECT_EQ(LinuxCreateModeBits(07777, false), 07755u);
-    EXPECT_EQ(LinuxCreateModeBits(07777, true), 01755u);
-    EXPECT_EQ(LinuxCreateModeBits(0700, true), 0700u);
-    EXPECT_EQ(LinuxCreateModeBits(0, false), 0u);
-    EXPECT_EQ(kLinuxUmask, 022u);
+    constexpr u32 kDef = kLinuxDefaultUmask;
+    EXPECT_EQ(LinuxCreateModeBits(0666, false, kDef), 0644u);
+    EXPECT_EQ(LinuxCreateModeBits(0767, false, kDef), 0745u);
+    EXPECT_EQ(LinuxCreateModeBits(0100644, false, kDef), 0644u);
+    EXPECT_EQ(LinuxCreateModeBits(07777, false, kDef), 07755u);
+    EXPECT_EQ(LinuxCreateModeBits(07777, true, kDef), 01755u);
+    EXPECT_EQ(LinuxCreateModeBits(0700, true, kDef), 0700u);
+    EXPECT_EQ(LinuxCreateModeBits(0, false, kDef), 0u);
+    EXPECT_EQ(LinuxCreateModeBits(0666, false, 077), 0600u);
+    EXPECT_EQ(LinuxCreateModeBits(0777, true, 077), 0700u);
+    EXPECT_EQ(kDef, 022u);
+}
+
+// umask(2) is per-process and reaches every DuetFS create path.
+void TestUmaskAppliesToCreates()
+{
+    ResetDuetVolume();
+    g_events.clear();
+    g_proc.linux_umask_raw = 0;
+    EXPECT_EQ(LinuxProcessUmask(&g_proc), 022u);
+    EXPECT_EQ(LinuxUmaskExchange(&g_proc, 077), 022u);
+    EXPECT_EQ(LinuxUmaskExchange(&g_proc, 077), 077u);
+    EXPECT_EQ(LinuxUmaskExchange(&g_proc, 0177777), 077u); // only 0777 kept
+    EXPECT_EQ(LinuxProcessUmask(&g_proc), 0777u);
+    EXPECT_EQ(LinuxUmaskExchange(&g_proc, 077), 0777u);
+    EXPECT_EQ(DoUmask(0177), 077); // the syscall handler uses the current process
+    EXPECT_EQ(DoUmask(077), 0177);
+
+    EXPECT_EQ(DoMknod(P("/duet/u1"), 0100666, 0), 0);
+    EXPECT_EQ(StatModeAt("/duet/u1"), 0100600u);
+    // MkdirCanonical (too many resolver dependencies to include here) stores
+    // LinuxCreateModeBits(mode, true, LinuxProcessUmask(p)).
+    EXPECT_EQ(LinuxCreateModeBits(0777, true, LinuxProcessUmask(&g_proc)), 0700u);
+
+    constexpr u64 kOWronly = 1;
+    fs::VfsBackendTarget rw{};
+    rw.backend = fs::VfsBackend::DuetFs;
+    rw.handle = 1;
+    rw.read_only = false;
+    std::strcpy(rw.backend_path, "/u3");
+    fs::VfsNode vnode{};
+    EXPECT_EQ(LinuxDuetFsOpenCreate(&g_proc, rw, kO_CREAT | kOWronly, 0666, &vnode), 0);
+    EXPECT_TRUE(vnode.duetfs_mode_known);
+    EXPECT_EQ(vnode.duetfs_mode, 0600u);
+
+    // umask 0: the requested bits survive.
+    EXPECT_EQ(LinuxUmaskExchange(&g_proc, 0), 077u);
+    EXPECT_EQ(LinuxProcessUmask(&g_proc), 0u);
+    EXPECT_EQ(DoMknod(P("/duet/u2"), 0100666, 0), 0);
+    EXPECT_EQ(StatModeAt("/duet/u2"), 0100666u);
+
+    g_proc.linux_umask_raw = 0;
+    ResetDuetVolume();
+}
+
+// A fork child copies the parent's mask, including an explicit 0.
+void TestUmaskForkInherit()
+{
+    core::Process parent{};
+    core::Process child{};
+    (void)LinuxUmaskExchange(&parent, 077);
+    LinuxUmaskInheritForFork(&parent, &child);
+    EXPECT_EQ(LinuxProcessUmask(&child), 077u);
+    (void)LinuxUmaskExchange(&parent, 002);
+    EXPECT_EQ(LinuxProcessUmask(&child), 077u); // a copy, not shared
+    (void)LinuxUmaskExchange(&parent, 0);
+    core::Process child0{};
+    LinuxUmaskInheritForFork(&parent, &child0);
+    EXPECT_EQ(LinuxProcessUmask(&child0), 0u); // explicit 0 kept
+    core::Process fresh_parent{};
+    core::Process child1{};
+    LinuxUmaskInheritForFork(&fresh_parent, &child1);
+    EXPECT_EQ(LinuxProcessUmask(&child1), 022u);
+    LinuxUmaskInheritForFork(nullptr, &child1); // no crash, unchanged
+    EXPECT_EQ(LinuxProcessUmask(&child1), 022u);
 }
 
 // fu-chmod: FAT32 / exFAT keep no mode or owner, so chmod and chown there
@@ -1379,6 +1513,171 @@ void TestUtimensValidates()
     EXPECT_EQ(DoUtime(P("/fat/f"), kBadUser), kEFAULT);
     EXPECT_EQ(DoUtime(P("/fat/f"), 0), 0);
 }
+// L10 (stat-no-timestamps): utimensat / utimes / utime / futimens are no longer
+// accepted-and-forgotten: the request lands in the overlay stat reads, an
+// omitted time keeps its value, ctime becomes now, and the NULL-path forms
+// fail in Linux's order.
+void TestUtimensatStoresTimes()
+{
+    namespace ftm = duetos::fs::file_times;
+    constexpr u64 kNowNs = 1700000000ULL * 1000000000ULL;
+    const u64 now_ft = LinuxUnixNsToFiletime(kNowNs);
+    u8 st[144];
+    ftm::FileTimes t{};
+    auto load = [&](const char* path) -> bool
+    {
+        std::memset(st, 0, sizeof(st));
+        const bool have = LinuxFileTimesApplyToStat(&g_proc, path, st);
+        t = LinuxStatGetTimes(st);
+        return have;
+    };
+
+    i64 both[4] = {1500000000, 5, 1600000000, 7};
+    EXPECT_EQ(DoUtimensat(kAtFdCwd, P("/fat/f"), P(reinterpret_cast<const char*>(both)), 0), 0);
+    EXPECT_TRUE(load("/fat/f")); // main: nothing stored
+    EXPECT_EQ(t.last_access, LinuxTimespecToFiletime(1500000000, 5));
+    EXPECT_EQ(t.last_write, LinuxTimespecToFiletime(1600000000, 7));
+    EXPECT_EQ(t.creation, now_ft); // ctime = now, never the requested time
+
+    // UTIME_OMIT keeps the stored value; UTIME_NOW is the clock.
+    i64 omit_m[4] = {0, kUtimeNow, 0, kUtimeOmit};
+    EXPECT_EQ(DoUtimensat(kAtFdCwd, P("/fat/f"), P(reinterpret_cast<const char*>(omit_m)), 0), 0);
+    EXPECT_TRUE(load("/fat/f"));
+    EXPECT_EQ(t.last_access, now_ft);
+    EXPECT_EQ(t.last_write, LinuxTimespecToFiletime(1600000000, 7));
+
+    // A NULL array is now for both.
+    EXPECT_EQ(DoUtimensat(kAtFdCwd, P("/fat/f"), 0, 0), 0);
+    EXPECT_TRUE(load("/fat/f"));
+    EXPECT_EQ(t.last_write, now_ft);
+
+    // A missing file stores nothing.
+    EXPECT_EQ(DoUtimensat(kAtFdCwd, P("/fat/none"), 0, 0), kENOENT);
+    EXPECT_FALSE(load("/fat/none"));
+
+    // B5: Production FAT32 regular fd stores volume-relative `path` (no leading
+    // '/') and canonical `times_path`; futimens / AT_EMPTY_PATH / futimesat
+    // MUST record under the canonical key so stat and fstat agree.
+    g_fd = core::Process::LinuxFd{};
+    g_fd.state = 2;
+    g_fd.vfs_backing = core::Process::kLinuxFdBackingFat32;
+    g_fd.vfs_volume = 0;
+    std::strncpy(g_fd.path, "g", sizeof(g_fd.path) - 1);
+    std::strncpy(g_fd.times_path, "/fat/g", sizeof(g_fd.times_path) - 1);
+    i64 fut[4] = {1300000000, 0, 1310000000, 0};
+    EXPECT_EQ(DoUtimensat(3, 0, P(reinterpret_cast<const char*>(fut)), 0), 0);
+    EXPECT_TRUE(load("/fat/g"));
+    EXPECT_EQ(t.last_write, LinuxTimespecToFiletime(1310000000, 0));
+    i64 fut2[4] = {1, 0, 1320000000, 0};
+    EXPECT_EQ(DoUtimensat(3, P(""), P(reinterpret_cast<const char*>(fut2)), kAtEmptyPath), 0);
+    EXPECT_TRUE(load("/fat/g"));
+    EXPECT_EQ(t.last_write, LinuxTimespecToFiletime(1320000000, 0));
+    // NULL path: AT_FDCWD is a bad address, flags are EINVAL, a bad fd EBADF.
+    EXPECT_EQ(DoUtimensat(kAtFdCwd, 0, 0, 0), kEFAULT);
+    EXPECT_EQ(DoUtimensat(3, 0, 0, kAtEmptyPath), kEINVAL);
+    g_fd = core::Process::LinuxFd{};
+    EXPECT_EQ(DoUtimensat(3, 0, 0, 0), kEBADF);
+
+    // Both UTIME_OMIT: succeeds without modifying stored times or ctime, and
+    // without requiring path lookup.
+    i64 omit_both[4] = {0, kUtimeOmit, 0, kUtimeOmit};
+    EXPECT_EQ(DoUtimensat(kAtFdCwd, P("/fat/none"), P(reinterpret_cast<const char*>(omit_both)), 0), 0);
+    EXPECT_FALSE(load("/fat/none"));
+    i64 init_ts[4] = {1500000000, 100, 1500000000, 200};
+    EXPECT_EQ(DoUtimensat(kAtFdCwd, P("/fat/f"), P(reinterpret_cast<const char*>(init_ts)), 0), 0);
+    EXPECT_TRUE(load("/fat/f"));
+    const u64 saved_ctime = t.creation;
+    const u64 saved_realtime_ns = g_realtime_ns;
+    g_realtime_ns += 5000000000ULL;
+    EXPECT_EQ(DoUtimensat(kAtFdCwd, P("/fat/f"), P(reinterpret_cast<const char*>(omit_both)), 0), 0);
+    g_realtime_ns = saved_realtime_ns;
+    EXPECT_TRUE(load("/fat/f"));
+    EXPECT_EQ(t.creation, saved_ctime);
+    // AT_EMPTY_PATH with "" and AT_FDCWD targets CWD (/fat/f in fixture).
+    i64 cwd_ts[4] = {1510000000, 0, 1520000000, 0};
+    EXPECT_EQ(DoUtimensat(kAtFdCwd, P(""), P(reinterpret_cast<const char*>(cwd_ts)), kAtEmptyPath), 0);
+    EXPECT_TRUE(load("/fat/f"));
+    EXPECT_EQ(t.last_write, LinuxTimespecToFiletime(1520000000, 0));
+    // futimesat(fd, NULL, tv) targets production FAT32 fd directly; AT_FDCWD + NULL is EFAULT.
+    g_fd = core::Process::LinuxFd{};
+    g_fd.state = 2;
+    g_fd.vfs_backing = core::Process::kLinuxFdBackingFat32;
+    g_fd.vfs_volume = 0;
+    std::strncpy(g_fd.path, "g", sizeof(g_fd.path) - 1);
+    std::strncpy(g_fd.times_path, "/fat/g", sizeof(g_fd.times_path) - 1);
+    i64 ftv[4] = {1530000000, 0, 1540000000, 0};
+    EXPECT_EQ(DoFutimesat(3, 0, P(reinterpret_cast<const char*>(ftv))), 0);
+    EXPECT_TRUE(load("/fat/g"));
+    EXPECT_EQ(t.last_write, LinuxTimespecToFiletime(1540000000, 0));
+    // L10 r4 I3: fchmod on a writable modeless FAT32 fd MUST advance ctime
+    // while preserving atime/mtime; read-only FAT32 fchmod returns -EROFS
+    // without modifying ctime.
+    {
+        const u64 prev_atime = t.last_access;
+        const u64 prev_mtime = t.last_write;
+        const u64 saved_rt = g_realtime_ns;
+        g_realtime_ns += 7000000000ULL;
+        const u64 expected_ctime = LinuxNowFiletime();
+        EXPECT_EQ(DoFchmod(3, 0600), 0);
+        EXPECT_TRUE(load("/fat/g"));
+        EXPECT_EQ(t.creation, expected_ctime);
+        EXPECT_EQ(t.last_access, prev_atime);
+        EXPECT_EQ(t.last_write, prev_mtime);
+        g_realtime_ns += 3000000000ULL;
+        g_fat_volumes[0].read_only = true;
+        EXPECT_EQ(DoFchmod(3, 0600), kEROFS);
+        g_fat_volumes[0].read_only = false;
+        EXPECT_TRUE(load("/fat/g"));
+        EXPECT_EQ(t.creation, expected_ctime);
+        g_realtime_ns = saved_rt;
+    }
+    EXPECT_EQ(DoFutimesat(kAtFdCwd, 0, P(reinterpret_cast<const char*>(ftv))), kEFAULT);
+    // Read-only FAT32 volume must reject utimensat / futimens with -EROFS.
+    g_fat_volumes[0].read_only = true;
+    EXPECT_EQ(DoUtimensat(kAtFdCwd, P("/fat/f"), 0, 0), kEROFS);
+    EXPECT_EQ(DoUtimensat(3, 0, 0, 0), kEROFS);
+    g_fat_volumes[0].read_only = false;
+
+    // I3: DuetFS device-level read_only (even with writable mapping /duet) MUST
+    // reject path, CWD AT_EMPTY_PATH, regular fd, AND directory fd with -EROFS.
+    ResetDuetVolume();
+    g_duet_device_ro = true;
+    EXPECT_EQ(DoUtimensat(kAtFdCwd, P("/duet/f"), 0, 0), kEROFS);
+    g_cwd_path = "/duet/d";
+    EXPECT_EQ(DoUtimensat(kAtFdCwd, P(""), 0, kAtEmptyPath), kEROFS);
+    g_cwd_path = "/fat/f";
+    g_fd = core::Process::LinuxFd{};
+    g_fd.state = 2;
+    g_fd.vfs_backing = core::Process::kLinuxFdBackingDuetFs;
+    g_fd.vfs_volume = 1;
+    std::strncpy(g_fd.path, "/duet/f", sizeof(g_fd.path) - 1);
+    EXPECT_EQ(DoUtimensat(3, 0, 0, 0), kEROFS);
+    g_fd = core::Process::LinuxFd{};
+    g_fd.state = 11;
+    std::strncpy(g_fd.path, "/duet/d", sizeof(g_fd.path) - 1);
+    EXPECT_EQ(DoUtimensat(3, 0, 0, 0), kEROFS);
+    // Read-only DuetFS mount (/duetro) directory fd also returns -EROFS.
+    g_duet_device_ro = false;
+    std::strncpy(g_fd.path, "/duetro/d", sizeof(g_fd.path) - 1);
+    EXPECT_EQ(DoUtimensat(3, 0, 0, 0), kEROFS);
+    g_fd = core::Process::LinuxFd{};
+
+    // utimes / futimesat (timevals) and utime (whole seconds).
+    i64 tv[4] = {1400000000, 250000, 1410000000, 500000};
+    EXPECT_EQ(DoUtimes(P("/fat/f"), P(reinterpret_cast<const char*>(tv))), 0);
+    EXPECT_TRUE(load("/fat/f"));
+    EXPECT_EQ(t.last_access, LinuxTimespecToFiletime(1400000000, 250000000));
+    EXPECT_EQ(t.last_write, LinuxTimespecToFiletime(1410000000, 500000000));
+    i64 ub[2] = {1200000000, 1210000000};
+    EXPECT_EQ(DoUtime(P("/fat/f"), P(reinterpret_cast<const char*>(ub))), 0);
+    EXPECT_TRUE(load("/fat/f"));
+    EXPECT_EQ(t.last_access, LinuxTimespecToFiletime(1200000000, 0));
+    EXPECT_EQ(t.last_write, LinuxTimespecToFiletime(1210000000, 0));
+
+    LinuxFileTimesForget(&g_proc, "/fat/f");
+    LinuxFileTimesForget(&g_proc, "/fat/g");
+}
+
 // The FAT32 / exFAT / DuetFS objects the metadata tests use. FAT32
 // volume 2 is read-only.
 // C3: custom/pivoted RamVol root must not map virtual /dev, /proc or
@@ -1500,11 +1799,14 @@ int main()
     TestDuetFsReadOnlyCreateOrder();
     TestFchmodRemovedDirectoryFd();
     TestCreateModeBits();
+    TestUmaskAppliesToCreates();
+    TestUmaskForkInherit();
     TestFatChmodChownQuiet();
     TestQuietIsFatOnly();
     TestPivotedRamVolVirtualPaths();
     TestReadOnlyTiersReturnErofs();
     TestChownOnlyReportedOwner();
     TestUtimensValidates();
+    TestUtimensatStoresTimes();
     return duetos_host_test::finish_main("w3u_bd_fs_metadata");
 }

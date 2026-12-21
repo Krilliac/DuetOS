@@ -67,6 +67,7 @@
 #include "loader/image_patch.h"
 #include "loader/pe_delay_import.h"
 #include "loader/pe_exports.h"
+#include "loader/pe_reloc_block.h"
 #include "proc/process.h"
 #include "sched/sched.h"
 #include "util/random.h"
@@ -122,6 +123,7 @@ constexpr u64 kDirEntryBaseReloc = 5;
 constexpr u64 kDirEntryTls = 9;
 constexpr u64 kDirEntryLoadConfig = 10;
 constexpr u64 kDirEntryDelayImport = 13;
+constexpr u64 kDirEntryComDescriptor = 14; // IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR (CLR header)
 constexpr u32 kImportDescriptorSize = 20;
 constexpr u32 kMaxImportDescriptors = 128;
 
@@ -405,7 +407,7 @@ PeDataDir ReadDataDir(const u8* file, u64 file_len, const PeHeaders& h, u64 idx)
     return {LeU32(e + 0), LeU32(e + 4)};
 }
 
-PeStatus ClassifyPeDataDirs(const u8* hdr, PeHeaders& out)
+PeStatus ClassifyPeDataDirs(const u8* hdr, PeHeaders& out, bool reject_managed)
 {
     const u8* opt = hdr + out.opt_base;
     const u32 num_dirs = out.number_of_rva_and_sizes;
@@ -425,6 +427,18 @@ PeStatus ClassifyPeDataDirs(const u8* hdr, PeHeaders& out)
             return 0;
         return LeU32(opt + dd_off + idx * kDataDirEntrySize + 4);
     };
+    // A non-empty COM descriptor (directory 14) is the CLR header: a managed
+    // (.NET) image whose entry stub hands control to mscoree. DuetOS hosts no
+    // CLR (Roadmap: .NET / CLR hosting, deferred), so refuse it by name before
+    // the import check, which would otherwise report only an ordinary import.
+    // Only the executable-validation entry points (PeValidate / PeStreamValidate)
+    // ask for this. Every other helper (import binding, TLS, import walks) keeps
+    // the native classification, so a mixed-mode DLL that DllLoad maps keeps
+    // native mapping/import-binding behavior (unresolved CLR imports hit generic
+    // miss handling returning 0 or load/init failure; neither a dedicated CLR
+    // diagnostic nor a fault is guaranteed) instead of being left unpatched.
+    if (reject_managed && dir_rva(kDirEntryComDescriptor) != 0 && dir_size(kDirEntryComDescriptor) != 0)
+        return PeStatus::ManagedClrImage;
     if (dir_rva(kDirEntryImport) != 0 || dir_size(kDirEntryImport) != 0 ||
         (dir_rva(kDirEntryDelayImport) != 0 && dir_size(kDirEntryDelayImport) != 0))
         return PeStatus::ImportsPresent;
@@ -450,7 +464,7 @@ void CopyValidatedPeImage(const ::duetos::loader::exec_meta::DuetosPeImage& imag
 }
 
 // Parse and validate from a full in-memory PE buffer.
-PeStatus ParseHeaders(const u8* file, u64 file_len, PeHeaders& out)
+PeStatus ParseHeaders(const u8* file, u64 file_len, PeHeaders& out, bool reject_managed = false)
 {
     using ::duetos::loader::exec_meta::duetos_exec_meta_pe_validate_image;
     using ::duetos::loader::exec_meta::DuetosPeImage;
@@ -460,12 +474,13 @@ PeStatus ParseHeaders(const u8* file, u64 file_len, PeHeaders& out)
     CopyValidatedPeImage(image, out);
     if (status != static_cast<u32>(PeStatus::Ok))
         return static_cast<PeStatus>(status);
-    return ClassifyPeDataDirs(file, out);
+    return ClassifyPeDataDirs(file, out, reject_managed);
 }
 
 // Parse and validate from a bounded header prefix (`hdr[0..hdr_len)`) while
 // validating section raw ranges against `total_file_len` (streaming PE loads).
-PeStatus ParseHeadersWithLen(const u8* hdr, u64 hdr_len, u64 total_file_len, PeHeaders& out)
+PeStatus ParseHeadersWithLen(const u8* hdr, u64 hdr_len, u64 total_file_len, PeHeaders& out,
+                             bool reject_managed = false)
 {
     using ::duetos::loader::exec_meta::duetos_exec_meta_pe_validate_headers;
     using ::duetos::loader::exec_meta::DuetosPeImage;
@@ -475,7 +490,7 @@ PeStatus ParseHeadersWithLen(const u8* hdr, u64 hdr_len, u64 total_file_len, PeH
     CopyValidatedPeImage(image, out);
     if (status != static_cast<u32>(PeStatus::Ok))
         return static_cast<PeStatus>(status);
-    return ClassifyPeDataDirs(hdr, out);
+    return ClassifyPeDataDirs(hdr, out, reject_managed);
 }
 
 // Map one section. Mirror of the ELF LoadSegment, adapted for
@@ -731,6 +746,8 @@ const char* PeStatusName(PeStatus s)
         return "ImageBaseOutOfRange";
     case PeStatus::Pe32ExecutionNotReady:
         return "Pe32ExecutionNotReady";
+    case PeStatus::ManagedClrImage:
+        return "ManagedClrImage";
     default:
         KLOG_ONCE_WARN("loader/pe", "PeStatusName: unrecognised PeStatus enumerator");
         return "?";
@@ -740,7 +757,7 @@ const char* PeStatusName(PeStatus s)
 PeStatus PeValidate(const u8* file, u64 file_len)
 {
     PeHeaders h{};
-    return ParseHeaders(file, file_len, h);
+    return ParseHeaders(file, file_len, h, /*reject_managed=*/true);
 }
 
 // IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE = 0x0040 (per the PE
@@ -1855,137 +1872,128 @@ bool ApplyRelocations(const u8* file, u64 file_len, const PeHeaders& h, duetos::
     }
     KDBG_2V(PeReloc, "pe-reloc", "reloc table mapped", "tbl_off", tbl_off, "size", br.size);
 
-    const u64 end = tbl_off + br.size;
-    u64 cursor = tbl_off;
-    u32 blocks_seen = 0;
     u32 entries_applied = 0;
+    // One block walker (loader/pe_reloc_block.h): the all-zero terminator
+    // is tested before the size checks, so a DataDirectory[5].Size that
+    // covers trailing zero padding ends the walk instead of failing it.
+    const PeRelocWalkResult walk =
+        PeWalkRelocBlocks(file + tbl_off, br.size,
+                          [&](u32 page_rva, u16 entry) -> bool
+                          {
+                              const u16 type = entry >> 12;
+                              const u16 offset = entry & 0x0FFF;
 
-    while (cursor + 8 <= end)
+                              if (type == 0) // IMAGE_REL_BASED_ABSOLUTE — pad entry.
+                                  return true;
+                              // Two real types we apply:
+                              //   3  IMAGE_REL_BASED_HIGHLOW — PE32 (i386), patches 4 bytes
+                              //   10 IMAGE_REL_BASED_DIR64   — PE32+ (AMD64), patches 8 bytes
+                              // PE32 images use HIGHLOW exclusively; PE32+ images use DIR64
+                              // exclusively. Mixing within one image is malformed.
+                              const bool is_highlow = (type == 3);
+                              const bool is_dir64 = (type == 10);
+                              if (!is_highlow && !is_dir64)
+                              {
+                                  // Surface the IMAGE_REL_BASED_* name so a reader doesn't
+                                  // have to look up `type=3` against the PE spec table.
+                                  const char* name = "unknown";
+                                  switch (type)
+                                  {
+                                  case 0:
+                                      name = "ABSOLUTE";
+                                      break;
+                                  case 1:
+                                      name = "HIGH";
+                                      break;
+                                  case 2:
+                                      name = "LOW";
+                                      break;
+                                  case 3:
+                                      name = "HIGHLOW";
+                                      break;
+                                  case 4:
+                                      name = "HIGHADJ";
+                                      break;
+                                  case 5:
+                                      name = "MIPS_JMPADDR/ARM_MOV32";
+                                      break;
+                                  case 7:
+                                      name = "ARM_MOV32T";
+                                      break;
+                                  case 9:
+                                      name = "MIPS_JMPADDR16";
+                                      break;
+                                  case 10:
+                                      name = "DIR64";
+                                      break;
+                                  default:
+                                      name = "unknown";
+                                      break;
+                                  }
+                                  SerialWrite("[pe-reloc] unsupported reloc type=");
+                                  SerialWriteHex(type);
+                                  SerialWrite(" (IMAGE_REL_BASED_");
+                                  SerialWrite(name);
+                                  SerialWrite(")\n");
+                                  return false;
+                              }
+
+                              if (delta == 0)
+                                  return true; // no-op apply — still validated the entry shape.
+
+                              const u64 patch_va = h.image_base + u64(page_rva) + u64(offset);
+                              // HIGHLOW = 4 bytes, DIR64 = 8 bytes. Read, add delta, write
+                              // back (page-straddle handled by the helpers).
+                              const u64 patch_bytes = is_highlow ? 4 : 8;
+                              // page_rva/offset come straight from the untrusted .reloc
+                              // blocks; bound the patch to the image's own mapped extent
+                              // (the helpers' frame check alone can't stop a direct-map
+                              // write — see loader/image_patch.h for the full rationale
+                              // and the single source of truth for this invariant).
+                              if (!loader::ImageRangeInBounds(u64(page_rva) + u64(offset), patch_bytes, h.image_size))
+                              {
+                                  SerialWrite("[pe-reloc] patch target outside image rva=");
+                                  SerialWriteHex(page_rva);
+                                  SerialWrite(" off=");
+                                  SerialWriteHex(offset);
+                                  SerialWrite("\n");
+                                  return false;
+                              }
+                              u64 orig = 0;
+                              if (!loader::ImageDirectReadLe(as, patch_va, patch_bytes, orig))
+                              {
+                                  SerialWrite("[pe-reloc] patch va unmapped rva=");
+                                  SerialWriteHex(page_rva);
+                                  SerialWrite(" off=");
+                                  SerialWriteHex(offset);
+                                  SerialWrite("\n");
+                                  return false;
+                              }
+                              // HIGHLOW only patches the low 32 bits; the delta itself for
+                              // a 32-bit image lives in the low 32 bits too (ImageBase is
+                              // u32). Truncating after the add matches what a 32-bit
+                              // Windows loader does.
+                              const u64 fixed = orig + delta;
+                              if (!loader::ImageDirectWriteLe(as, patch_va, patch_bytes, fixed))
+                              {
+                                  return false; // can't happen — just read these frames.
+                              }
+                              ++entries_applied;
+                              return true;
+                          });
+    if (walk.status == PeRelocWalkStatus::MalformedBlock)
     {
-        const u32 page_rva = LeU32(file + cursor + 0);
-        const u32 block_sz = LeU32(file + cursor + 4);
-        if (block_sz < 8 || cursor + block_sz > end)
-        {
-            // Block header smaller than the fixed 8-byte preamble
-            // OR its claimed size walks past the table end. Pin
-            // both the page_rva (locates the block in the image)
-            // and block_sz so a post-mortem can correlate against
-            // the offending image's reloc table.
-            KLOG_ERROR_2V("loader/pe-reloc", "malformed reloc block size", "page_rva", page_rva, "block_sz", block_sz);
-            return false;
-        }
-        // Terminator: an all-zero block ends the directory even if
-        // br.size covers trailing padding.
-        if (page_rva == 0 && block_sz == 0)
-            break;
-
-        const u32 entry_count = (block_sz - 8) / 2;
-        for (u32 i = 0; i < entry_count; ++i)
-        {
-            const u16 entry = LeU16(file + cursor + 8 + u64(i) * 2);
-            const u16 type = entry >> 12;
-            const u16 offset = entry & 0x0FFF;
-
-            if (type == 0) // IMAGE_REL_BASED_ABSOLUTE — pad entry.
-                continue;
-            // Two real types we apply:
-            //   3  IMAGE_REL_BASED_HIGHLOW — PE32 (i386), patches 4 bytes
-            //   10 IMAGE_REL_BASED_DIR64   — PE32+ (AMD64), patches 8 bytes
-            // PE32 images use HIGHLOW exclusively; PE32+ images use DIR64
-            // exclusively. Mixing within one image is malformed.
-            const bool is_highlow = (type == 3);
-            const bool is_dir64 = (type == 10);
-            if (!is_highlow && !is_dir64)
-            {
-                // Surface the IMAGE_REL_BASED_* name so a reader doesn't
-                // have to look up `type=3` against the PE spec table.
-                const char* name = "unknown";
-                switch (type)
-                {
-                case 0:
-                    name = "ABSOLUTE";
-                    break;
-                case 1:
-                    name = "HIGH";
-                    break;
-                case 2:
-                    name = "LOW";
-                    break;
-                case 3:
-                    name = "HIGHLOW";
-                    break;
-                case 4:
-                    name = "HIGHADJ";
-                    break;
-                case 5:
-                    name = "MIPS_JMPADDR/ARM_MOV32";
-                    break;
-                case 7:
-                    name = "ARM_MOV32T";
-                    break;
-                case 9:
-                    name = "MIPS_JMPADDR16";
-                    break;
-                case 10:
-                    name = "DIR64";
-                    break;
-                default:
-                    name = "unknown";
-                    break;
-                }
-                SerialWrite("[pe-reloc] unsupported reloc type=");
-                SerialWriteHex(type);
-                SerialWrite(" (IMAGE_REL_BASED_");
-                SerialWrite(name);
-                SerialWrite(")\n");
-                return false;
-            }
-
-            if (delta == 0)
-                continue; // no-op apply — still validated the entry shape.
-
-            const u64 patch_va = h.image_base + u64(page_rva) + u64(offset);
-            // HIGHLOW = 4 bytes, DIR64 = 8 bytes. Read, add delta, write
-            // back (page-straddle handled by the helpers).
-            const u64 patch_bytes = is_highlow ? 4 : 8;
-            // page_rva/offset come straight from the untrusted .reloc
-            // blocks; bound the patch to the image's own mapped extent
-            // (the helpers' frame check alone can't stop a direct-map
-            // write — see loader/image_patch.h for the full rationale
-            // and the single source of truth for this invariant).
-            if (!loader::ImageRangeInBounds(u64(page_rva) + u64(offset), patch_bytes, h.image_size))
-            {
-                SerialWrite("[pe-reloc] patch target outside image rva=");
-                SerialWriteHex(page_rva);
-                SerialWrite(" off=");
-                SerialWriteHex(offset);
-                SerialWrite("\n");
-                return false;
-            }
-            u64 orig = 0;
-            if (!loader::ImageDirectReadLe(as, patch_va, patch_bytes, orig))
-            {
-                SerialWrite("[pe-reloc] patch va unmapped rva=");
-                SerialWriteHex(page_rva);
-                SerialWrite(" off=");
-                SerialWriteHex(offset);
-                SerialWrite("\n");
-                return false;
-            }
-            // HIGHLOW only patches the low 32 bits; the delta itself for
-            // a 32-bit image lives in the low 32 bits too (ImageBase is
-            // u32). Truncating after the add matches what a 32-bit
-            // Windows loader does.
-            const u64 fixed = orig + delta;
-            if (!loader::ImageDirectWriteLe(as, patch_va, patch_bytes, fixed))
-            {
-                return false; // can't happen — just read these frames.
-            }
-            ++entries_applied;
-        }
-        ++blocks_seen;
-        cursor += block_sz;
+        // Block header smaller than the fixed 8-byte preamble, odd, or
+        // its claimed size walks past the table end. Pin both the
+        // page_rva (locates the block in the image) and block_sz so a
+        // post-mortem can correlate against the offending reloc table.
+        KLOG_ERROR_2V("loader/pe-reloc", "malformed reloc block size", "page_rva", walk.bad_page_rva, "block_sz",
+                      walk.bad_block_sz);
+        return false;
     }
+    if (walk.status != PeRelocWalkStatus::Ok)
+        return false; // entry rejected; the lambda logged why
+    const u32 blocks_seen = walk.blocks;
 
     SerialWrite("[pe-reloc] blocks=");
     SerialWriteHex(blocks_seen);
@@ -3501,9 +3509,10 @@ bool ApplyRelocationsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders& h
             return false;
         const u32 page_rva = LeU32(blk_hdr + 0);
         const u32 block_sz = LeU32(blk_hdr + 4);
-        if (page_rva == 0 && block_sz == 0)
+        const PeRelocBlockKind block_kind = ClassifyPeRelocBlock(page_rva, block_sz, cursor, br.size);
+        if (block_kind == PeRelocBlockKind::Terminator)
             break;
-        if (block_sz < 8 || (block_sz & 1) != 0 || cursor + block_sz > br.size)
+        if (block_kind == PeRelocBlockKind::Malformed)
         {
             KLOG_ERROR_2V("loader/pe-reloc", "malformed reloc block size", "page_rva", page_rva, "block_sz", block_sz);
             return false;
@@ -4009,7 +4018,7 @@ PeStatus PeStreamValidate(const u8* hdr, u64 hdr_len, u64 total_file_len)
     if (hdr == nullptr || hdr_len == 0 || total_file_len < hdr_len)
         return PeStatus::TooSmall;
     PeHeaders h{};
-    return ParseHeadersWithLen(hdr, hdr_len, total_file_len, h);
+    return ParseHeadersWithLen(hdr, hdr_len, total_file_len, h, /*reject_managed=*/true);
 }
 
 bool PeStreamIsDynamicBase(const u8* hdr, u64 hdr_len, u64 total_file_len)
@@ -5354,12 +5363,67 @@ void PeLoadDrainIatMisses(Process* proc)
 namespace
 {
 
+// Brackets one runtime static-TLS layout change (install or rollback). While
+// any scope is live no Win32 thread can commit a TLS build
+// (thread_syscall.cpp SetupPerThreadTlsCommitted), so the set of committed
+// threads the change must fix up is frozen; a thread still building TLS
+// rebuilds after the last scope ends and sees the final layout. Takes
+// static_tls_lock only briefly, never across mapping. Caller holds
+// dll_load_lock.
+class TlsLayoutChangeScope
+{
+  public:
+    explicit TlsLayoutChangeScope(Process* proc) : m_proc(proc)
+    {
+        sync::SpinLockGuard guard(m_proc->static_tls_lock);
+        TlsLayoutBegin(m_proc->tls_layout);
+    }
+
+    ~TlsLayoutChangeScope()
+    {
+        sync::SpinLockGuard guard(m_proc->static_tls_lock);
+        TlsLayoutEnd(m_proc->tls_layout);
+    }
+
+    TlsLayoutChangeScope(const TlsLayoutChangeScope&) = delete;
+    TlsLayoutChangeScope& operator=(const TlsLayoutChangeScope&) = delete;
+
+  private:
+    Process* m_proc;
+};
+
+// The secondary threads a layout change must fix up: live rows that either
+// committed their TLS build through the gate (commit gen == row generation)
+// or are no longer `creating` (published, or a create path that never needed
+// the gate). A row still `creating` and uncommitted cannot commit while the
+// caller's TlsLayoutChangeScope is live, so it rebuilds from the final
+// layout. The two locks are taken one after the other, never nested.
+void SnapshotTlsFixupThreads(Process* proc, bool (&live)[Process::kWin32ThreadCap])
+{
+    bool creating[Process::kWin32ThreadCap] = {};
+    u64 generation[Process::kWin32ThreadCap] = {};
+    {
+        sync::SpinLockGuard thread_guard(proc->win32_thread_lock);
+        for (u64 s = 0; s < Process::kWin32ThreadCap; ++s)
+        {
+            const auto& th = proc->win32_threads[s];
+            live[s] = th.in_use && !th.exited;
+            creating[s] = th.creating;
+            generation[s] = th.generation;
+        }
+    }
+    sync::SpinLockGuard tls_guard(proc->static_tls_lock);
+    for (u64 s = 0; s < Process::kWin32ThreadCap; ++s)
+        live[s] = live[s] && (!creating[s] || proc->win32_thread_tls_commit_gen[s] == generation[s]);
+}
+
 // Clear TLS slot `slot_idx`'s TEB-array pointer and unmap its data block
 // for the main thread, the calling thread and every live secondary thread.
 // `desc` sizes the block. Shared by PeRollbackRuntimeDllTls (slot already
 // unpublished) and PeSetupRuntimeDllTls's failure legs (slot never
-// published). Caller holds `proc->dll_load_lock`; takes
-// `proc->win32_thread_lock` only to snapshot the live-thread set.
+// published). Caller holds `proc->dll_load_lock` and a live
+// TlsLayoutChangeScope; takes `proc->win32_thread_lock` and
+// `proc->static_tls_lock` only to snapshot the fix-up set.
 void UnwindRuntimeTlsSlotBlocks(Process* proc, u32 slot_idx, const TlsModuleDesc& desc)
 {
     using namespace duetos::mm;
@@ -5406,14 +5470,7 @@ void UnwindRuntimeTlsSlotBlocks(Process* proc, u32 slot_idx, const TlsModuleDesc
     }
 
     bool live_slots[Process::kWin32ThreadCap] = {};
-    {
-        sync::SpinLockGuard thread_guard(proc->win32_thread_lock);
-        for (u64 s = 0; s < Process::kWin32ThreadCap; ++s)
-        {
-            const auto& th = proc->win32_threads[s];
-            live_slots[s] = th.in_use && !th.creating && !th.exited;
-        }
-    }
+    SnapshotTlsFixupThreads(proc, live_slots);
     for (u64 s = 0; s < Process::kWin32ThreadCap; ++s)
     {
         if (!live_slots[s])
@@ -5487,6 +5544,10 @@ bool PeSetupRuntimeDllTls(Process* proc, DllImage& img)
         arch::SerialWrite("[pe-tls] runtime FAIL static-TLS module cap reached\n");
         return false;
     }
+
+    // Freeze Win32 thread TLS commits for the whole install (see
+    // TlsLayoutChangeScope); the scope closes on every return below.
+    TlsLayoutChangeScope layout_scope(proc);
 
     // 1. Reserve & populate the main-thread TLS block for `slot_idx`, then
     //    ensure `kV0TlsArrayVa` (`proc->user_gs_base + 0x58`) points at it.
@@ -5572,26 +5633,20 @@ bool PeSetupRuntimeDllTls(Process* proc, DllImage& img)
         }
     }
 
-    // 4. Backfill private TLS blocks for any other already-running secondary
-    //    threads spawned before this LoadLibrary call.
-    // GAP: a thread still `creating` is skipped here. DoThreadCreate snapshots
-    // tls_modules once, without dll_load_lock, so a thread whose snapshot
-    // precedes the publish below and which turns live after this scan misses
-    // the slot. The callers' own later rollbacks (SxS batch bind failure,
-    // image-table full, PendingAttach batch retire) still run after publish,
-    // so a thread created in that later window can keep a rolled-back
-    // descriptor — revisit with a creation/loader lock design (holding
-    // dll_load_lock across SchedCreateUserPrepared would invert the loader's
-    // vm_transaction_lock -> dll_load_lock order).
+    // 4. Backfill private TLS blocks for every secondary thread that
+    //    committed its TLS build before `layout_scope` closed the gate (or is
+    //    already published). A thread still building TLS cannot commit while
+    //    the gate is busy: it rebuilds after the scope ends and picks up the
+    //    published descriptor itself.
+    // GAP: a caller's rollback that runs after this function returned (SxS
+    // batch bind failure, image-table full, PendingAttach batch retire or a
+    // DllMain FALSE in ring 3) can follow a thread that committed after the
+    // publish below. PeRollbackRuntimeDllTls unwinds that thread's block, but
+    // its start trampoline already carries this module's TLS callbacks;
+    // revisit by holding a TlsLayoutChangeScope across the caller's batch or
+    // gating DLL_THREAD_ATTACH on the user loader lock.
     bool live_slots[Process::kWin32ThreadCap] = {};
-    {
-        sync::SpinLockGuard thread_guard(proc->win32_thread_lock);
-        for (u64 s = 0; s < Process::kWin32ThreadCap; ++s)
-        {
-            const auto& th = proc->win32_threads[s];
-            live_slots[s] = th.in_use && !th.creating && !th.exited;
-        }
-    }
+    SnapshotTlsFixupThreads(proc, live_slots);
     for (u64 s = 0; s < Process::kWin32ThreadCap; ++s)
     {
         if (!live_slots[s])
@@ -5637,24 +5692,20 @@ bool PeSetupRuntimeDllTls(Process* proc, DllImage& img)
             proc->tls_cb_count = desc.cb_count;
             for (u32 i = 0; i < desc.cb_count && i < Process::kTlsMaxCallbacks; ++i)
                 proc->tls_callbacks[i] = desc.callbacks[i];
-#if defined(_MSC_VER) // same spelling as PeRollbackRuntimeDllTls; hosted tests build this on MSVC
-            if (proc->tls_module_count == 0)
-                std::atomic_ref<u32>(proc->tls_module_count).store(1u, std::memory_order_release);
-            std::atomic_ref<bool>(proc->tls_present).store(true, std::memory_order_release);
-#else
-            if (proc->tls_module_count == 0)
-                __atomic_store_n(&proc->tls_module_count, 1u, __ATOMIC_RELEASE);
-            __atomic_store_n(&proc->tls_present, true, __ATOMIC_RELEASE);
-#endif
         }
-        else if (slot_idx >= proc->tls_module_count)
+        if (slot_idx >= proc->tls_module_count)
         {
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) // same spelling as PeRollbackRuntimeDllTls; hosted tests build this on MSVC
             std::atomic_ref<u32>(proc->tls_module_count).store(slot_idx + 1u, std::memory_order_release);
 #else
             __atomic_store_n(&proc->tls_module_count, slot_idx + 1u, __ATOMIC_RELEASE);
 #endif
         }
+#if defined(_MSC_VER)
+        std::atomic_ref<bool>(proc->tls_present).store(true, std::memory_order_release);
+#else
+        __atomic_store_n(&proc->tls_present, true, __ATOMIC_RELEASE);
+#endif
         img.has_static_tls = true;
         img.pinned = true;
         img.tls_slot = static_cast<i16>(slot_idx);
@@ -5678,6 +5729,10 @@ void PeRollbackRuntimeDllTls(Process* proc, DllImage& img)
 {
     if (proc == nullptr || !img.has_static_tls)
         return;
+
+    // No Win32 thread may commit a TLS build while the slot is removed and
+    // its per-thread blocks are unwound.
+    TlsLayoutChangeScope layout_scope(proc);
 
     TlsModuleDesc removed{};
     u32 slot_idx = static_cast<u32>(Process::kTlsMaxModules);
@@ -5720,19 +5775,16 @@ void PeRollbackRuntimeDllTls(Process* proc, DllImage& img)
             proc->tls_cb_count = 0;
             for (u32 i = 0; i < Process::kTlsMaxCallbacks; ++i)
                 proc->tls_callbacks[i] = 0;
-#if defined(_MSC_VER)
-            std::atomic_ref<bool>(proc->tls_present).store(false, std::memory_order_release);
-#else
-            __atomic_store_n(&proc->tls_present, false, __ATOMIC_RELEASE);
-#endif
         }
         u32 trimmed = existing;
         while (trimmed > 0 && proc->tls_modules[trimmed - 1].active == 0)
             --trimmed;
 #if defined(_MSC_VER)
         std::atomic_ref<u32>(proc->tls_module_count).store(trimmed, std::memory_order_release);
+        std::atomic_ref<bool>(proc->tls_present).store(trimmed != 0u, std::memory_order_release);
 #else
         __atomic_store_n(&proc->tls_module_count, trimmed, __ATOMIC_RELEASE);
+        __atomic_store_n(&proc->tls_present, trimmed != 0u, __ATOMIC_RELEASE);
 #endif
     }
 
@@ -5933,10 +5985,8 @@ void ReportRelocs(const u8* file, u64 file_len, const PeHeaders& h)
     {
         const u32 page_rva = LeU32(file + cursor + 0);
         const u32 block_sz = LeU32(file + cursor + 4);
-        if (block_sz < 8 || cursor + block_sz > end)
-            break;
-        if (page_rva == 0 && block_sz == 0)
-            break;
+        if (ClassifyPeRelocBlock(page_rva, block_sz, cursor, end) != PeRelocBlockKind::Block)
+            break; // terminator (padding) or malformed: the report stops here
         ++blocks;
         entries += (block_sz - 8) / 2;
         cursor += block_sz;

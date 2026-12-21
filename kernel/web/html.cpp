@@ -1441,6 +1441,20 @@ void RunTreeBuilder(Builder& b, const char* html, u32 len)
             ++afterTag; // consume '>'
         }
 
+        if (TagEq(tag, "template"))
+        {
+            Node* frag = arena.AllocNode();
+            if (frag == nullptr)
+            {
+                break;
+            }
+            frag->kind = NodeKind::DocumentFragment;
+            frag->tag = nullptr;
+            frag->parent = nullptr;
+            frag->templateHost = el;
+            el->templateContent = frag;
+        }
+
         if (b.InTableFosterContext() && !IsAllowedInTableStructure(tag))
         {
             b.FosterParent(el);
@@ -1448,18 +1462,6 @@ void RunTreeBuilder(Builder& b, const char* html, u32 len)
         else
         {
             b.Append(el);
-        }
-
-        if (TagEq(tag, "template"))
-        {
-            Node* frag = arena.AllocNode();
-            if (frag != nullptr)
-            {
-                frag->kind = NodeKind::DocumentFragment;
-                frag->tag = nullptr;
-                frag->parent = nullptr;
-                el->templateContent = frag;
-            }
         }
 
         bool isVoid = IsVoidElement(tag);

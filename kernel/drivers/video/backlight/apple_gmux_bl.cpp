@@ -3,8 +3,9 @@
  *
  * Identity: only an ACPI device whose `_HID` is "APP000B" (string or EISAID)
  * and whose `_STA` (when present) reports "present" is probed; no port is
- * touched otherwise. Resource: the first I/O range of `_CRS` must cover
- * GMUX_MIN_IO_LEN (apple_gmux_detect()); an MMIO-only gmux is refused.
+ * touched otherwise. Resource (apple_gmux_detect()): the first I/O range of
+ * `_CRS` when it covers GMUX_MIN_IO_LEN (PIO / indexed); otherwise the first
+ * memory range (MMIO gmux, apple_gmux_mmio.h).
  *
  * Concurrency: process context (AML evaluation, udelay busy-waits). Serialised
  * by the backlight I/O mutex in kernel/drivers/power/backlight.cpp, which
@@ -13,10 +14,14 @@
 
 #include "drivers/video/backlight/apple_gmux_bl.h"
 
+#include "drivers/video/backlight/apple_gmux_mmio.h"
+
 #include "acpi/aml.h"
 #include "acpi/aml_eval.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
+#include "mm/frame_allocator.h"
+#include "mm/paging.h"
 #include "time/timekeeper.h"
 
 namespace duetos::drivers::video::backlight
@@ -43,11 +48,20 @@ static_assert(kGmuxEisaId == 0x0B001006u, "APP000B EISAID");
 struct GmuxState
 {
     GmuxPort port;
+    GmuxMmioPort mmio;
+    bool use_mmio; // true: Read32/Write32 go through `mmio`
     u32 max;
     bool ready;
 };
 
 constinit GmuxState g_gmux{};
+
+// The one mapped gmux window. MapMmio's arena never reclaims, so a re-probe
+// at the same base reuses this mapping instead of growing the arena; it
+// outlives AppleGmuxBacklightReset on purpose. Written only by the probe
+// (backlight I/O mutex).
+constinit volatile u8* g_mmio_va = nullptr;
+constinit u64 g_mmio_phys = 0u;
 
 u8 IoInb(void* /*ctx*/, u16 port)
 {
@@ -86,6 +100,82 @@ void IoUdelay(void* /*ctx*/, u32 us)
 }
 
 constexpr GmuxIoOps kGmuxIo = {IoInb, IoInl, IoOutb, IoUdelay, nullptr};
+
+volatile u8* MmioBase(void* ctx)
+{
+    return static_cast<volatile u8*>(ctx);
+}
+
+u8 MmioRead8(void* ctx, u32 off)
+{
+    if (off >= kGmuxMmioWindowLen)
+        return 0xFFu;
+    return MmioBase(ctx)[off];
+}
+
+u32 MmioRead32(void* ctx, u32 off)
+{
+    if ((off & 0x3u) != 0u || off > kGmuxMmioWindowLen - sizeof(u32))
+        return kGmuxMmioError;
+    return *reinterpret_cast<volatile u32*>(MmioBase(ctx) + off);
+}
+
+void MmioWrite8(void* ctx, u32 off, u8 v)
+{
+    if (off >= kGmuxMmioWindowLen)
+        return;
+    MmioBase(ctx)[off] = v;
+}
+
+void MmioWrite32(void* ctx, u32 off, u32 v)
+{
+    if ((off & 0x3u) != 0u || off > kGmuxMmioWindowLen - sizeof(u32))
+        return;
+    *reinterpret_cast<volatile u32*>(MmioBase(ctx) + off) = v;
+}
+
+// Map the `_CRS` memory resource (validated >= 16 bytes, 4-byte aligned,
+// untranslated) once and run apple_gmux_is_mmio(). Reads one byte; writes no
+// gmux register during detection.
+// GAP: the `_CRS` memory base is trusted as a device window. Linux's
+// ioremap refuses usable RAM; mm exposes no "is this range RAM" query here
+// -- revisit when it does (reject such a base before MapMmio).
+bool AttachMmio(u64 phys, u32 mem_len)
+{
+    u64 page = 0u;
+    u64 off = 0u;
+    u64 bytes = 0u;
+    if (!GmuxMmioMapPlan(phys, mem_len, mm::kPageSize, &page, &off, &bytes))
+        return false;
+    if (g_mmio_va == nullptr || g_mmio_phys != phys)
+    {
+        // MapMmio rounds the base down itself and returns the VA of the
+        // rounded page; add the window's offset in it.
+        void* va = mm::MapMmio(page, bytes);
+        if (va == nullptr)
+        {
+            arch::SerialWrite("[backlight/gmux] MMIO window map failed\n");
+            return false;
+        }
+        g_mmio_va = static_cast<volatile u8*>(va) + off;
+        g_mmio_phys = phys;
+    }
+    const GmuxMmioOps ops{MmioRead8, MmioRead32, MmioWrite8, MmioWrite32, IoUdelay, const_cast<u8*>(g_mmio_va)};
+    return g_gmux.mmio.Attach(ops);
+}
+
+u32 GmuxRead32(u16 port)
+{
+    return g_gmux.use_mmio ? g_gmux.mmio.Read32(port) : g_gmux.port.Read32(port);
+}
+
+bool GmuxWrite32(u16 port, u32 value)
+{
+    if (g_gmux.use_mmio)
+        return g_gmux.mmio.Write32(port, value);
+    g_gmux.port.Write32(port, value);
+    return true;
+}
 
 bool ChildPath(char* out, u32 cap, const char* parent, const char* leaf)
 {
@@ -166,7 +256,7 @@ bool GmuxGet(void* /*ctx*/, u32* raw)
 {
     if (!g_gmux.ready || raw == nullptr)
         return false;
-    const u32 v = g_gmux.port.Read32(kGmuxPortBrightness);
+    const u32 v = GmuxRead32(kGmuxPortBrightness);
     if (v == 0xFFFFFFFFu)
         return false;
     const u32 b = v & kGmuxBrightnessMask;
@@ -179,8 +269,7 @@ bool GmuxSet(void* /*ctx*/, u32 raw)
     if (!g_gmux.ready)
         return false;
     const u32 v = (raw > g_gmux.max) ? g_gmux.max : raw;
-    g_gmux.port.Write32(kGmuxPortBrightness, v); // gmux_update_status()
-    return true;
+    return GmuxWrite32(kGmuxPortBrightness, v); // gmux_update_status()
 }
 
 } // namespace
@@ -216,21 +305,30 @@ bool AppleGmuxBacklightProbe(BacklightDeviceDesc* out_desc, AppleGmuxProbeInfo* 
         info.io_len = res.io_len;
         info.type = g_gmux.port.Detect(kGmuxIo, res.io_base, res.io_len);
     }
-    else if (res.has_mem)
+    else if (res.has_mem && res.mem_len >= kGmuxMmioWindowLen)
     {
-        // GAP: MMIO gmux (APPLE_GMUX_TYPE_MMIO) backlight not implemented.
-        info.type = GmuxType::Mmio;
+        // APPLE_GMUX_TYPE_MMIO (T2-era Macs): apple_gmux_detect() falls back
+        // to the first memory resource when no usable I/O range exists, only
+        // when the firmware-declared window covers all 16 register bytes.
+        info.mem_base = res.mem_base;
+        info.mem_len = res.mem_len;
+        if (AttachMmio(res.mem_base, res.mem_len))
+        {
+            g_gmux.use_mmio = true;
+            info.type = GmuxType::Mmio;
+        }
     }
-    if (info.type != GmuxType::Pio && info.type != GmuxType::Indexed)
+    if (info.type != GmuxType::Pio && info.type != GmuxType::Indexed && info.type != GmuxType::Mmio)
     {
-        arch::SerialWrite(info.type == GmuxType::Mmio ? "[backlight/gmux] MMIO gmux refused (not implemented)\n"
-                                                      : "[backlight/gmux] APP000B present but no gmux detected\n");
+        arch::SerialWrite("[backlight/gmux] APP000B present but no gmux detected\n");
         if (out_info != nullptr)
             *out_info = info;
         return false;
     }
 
-    g_gmux.max = GmuxSanitizeMax(g_gmux.port.Read32(kGmuxPortMaxBrightness));
+    // gmux_probe(): every MMIO gmux gets MMIO_GMUX_MAX_BRIGHTNESS (some
+    // report a wrong GMUX_PORT_MAX_BRIGHTNESS); PIO / indexed read theirs.
+    g_gmux.max = g_gmux.use_mmio ? kGmuxMmioMaxBrightness : GmuxSanitizeMax(GmuxRead32(kGmuxPortMaxBrightness));
     if (g_gmux.max == 0u)
     {
         arch::SerialWrite("[backlight/gmux] max brightness 0: refused\n");
@@ -252,9 +350,17 @@ bool AppleGmuxBacklightProbe(BacklightDeviceDesc* out_desc, AppleGmuxProbeInfo* 
         *out_info = info;
 
     arch::SerialWrite("[backlight/gmux] type=");
-    arch::SerialWrite(info.type == GmuxType::Pio ? "classic" : "indexed");
-    arch::SerialWrite(" io=");
-    arch::SerialWriteHex(res.io_base);
+    if (info.type == GmuxType::Mmio)
+    {
+        arch::SerialWrite("mmio mem=");
+        arch::SerialWriteHex(res.mem_base);
+    }
+    else
+    {
+        arch::SerialWrite(info.type == GmuxType::Pio ? "classic" : "indexed");
+        arch::SerialWrite(" io=");
+        arch::SerialWriteHex(res.io_base);
+    }
     arch::SerialWrite(" max=");
     arch::SerialWriteHex(g_gmux.max);
     arch::SerialWrite("\n");

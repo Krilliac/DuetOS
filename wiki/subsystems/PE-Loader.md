@@ -60,13 +60,22 @@ thread, and only then publishes the slot; any failure before the publish
 (including one live thread whose block cannot be mapped) unwinds the
 unpublished slot through `UnwindRuntimeTlsSlotBlocks` and fails the load, so
 a thread created concurrently can never snapshot a descriptor that is then
-rolled back, and a retry reuses the slot cleanly. Known race (GAP in
-`pe_loader.cpp`): a secondary thread still being created is skipped by the
-backfill, because `DoThreadCreate` snapshots the TLS module table once without
-`dll_load_lock`; it can miss a slot published after its snapshot, and the
-callers' own rollbacks after a successful setup (SxS bind failure, image-table
-full, a `FALSE` `DllMain` batch) can still leave such a thread with a
-rolled-back descriptor. The `customdll2.dll` fixture imports
+rolled back, and a retry reuses the slot cleanly. Runtime static-TLS install
+and rollback run inside a `TlsLayoutChangeScope`, the busy half of a
+`{gen, busy}` layout gate (`proc/tls_layout_gate.h`) guarded by
+`static_tls_lock`. While a scope is live no Win32 thread can commit its TLS
+build: `DoThreadCreate` (`SetupPerThreadTlsCommitted`) snapshots `gen` with the
+gate idle, builds its TEB / TLS array / blocks / trampoline, and records the
+commit (the row generation) only if `gen` is unchanged; otherwise it unmaps the
+build and rebuilds. The loader therefore fixes up exactly the threads that
+committed before its change, plus published threads, and a thread still being
+created picks up the final layout itself. The model test
+`tests/host/test_tls_layout_gate.cpp` enumerates every interleaving of one
+loader against two creators. Remaining GAP (`pe_loader.cpp`): a caller's
+rollback after a successful setup (SxS bind failure, image-table full, a
+`FALSE` `DllMain` batch) cannot retract TLS callbacks already baked into the
+start trampoline of a thread that committed after the publish. PE32 processes
+never install a runtime static-TLS slot, so their thread path is ungated. The `customdll2.dll` fixture imports
 `kernel32!GetTickCount` and exercises attach/detach/`FALSE`-rollback;
 `module_smoke` calls that import through a dynamically resolved export, so a
 mapped-but-unbound DLL faults instead of printing the `runtime-dll-iat PASS`
@@ -130,13 +139,21 @@ layer does not expose yet.
 
 ## Load Sequence
 
-1. **Validate**: DOS magic `MZ`, e_lfanew bounds, NT magic `PE\0\0`,
-   PE32+ optional-header size, machine = `0x8664`.
-2. **`PeReport`**: walks every data directory, prints section table,
-   lists every imported DLL and function, counts base-relocation
-   blocks, counts TLS callbacks. Run for *every* spawn including ones
-   that will be rejected — this is the diagnostic that drove the
-   loader's evolution.
+1. **`PeReport`** (non-streaming / non-emulator spawns): walks every data
+   directory, prints section table, lists every imported DLL and function,
+   counts base-relocation blocks, counts TLS callbacks. Runs before
+   `PeValidate` on those spawns, including images that will be rejected —
+   this is the diagnostic that drove the loader's evolution.
+2. **Validate**: DOS magic `MZ`, e_lfanew bounds, NT magic `PE\0\0`,
+   PE32+ (`0x8664`) or PE32 (`0x014C`) optional-header size and machine.
+   A non-empty COM descriptor (data directory 14 with both RVA and size
+   non-zero, the CLR header of a managed .NET image) is refused, on the
+   executable path only, as `PeStatus::ManagedClrImage`, checked before the
+   import/TLS classification so it wins over the `mscoree` import such
+   images carry. Only `PeValidate`/`PeStreamValidate` callers see it: spawn
+   prints `[ring3] pe reject ... reason=ManagedClrImage` plus a "managed
+   .NET image ... no CLR is hosted" line, and the shell `PEEXEC` paths print
+   `PEEXEC: NOT A VALID PE: ManagedClrImage`.
 3. **Address space**: allocate `mm::AddressSpace`, mirror kernel half.
 4. **Preload set**: register every userland DLL into the per-process
    DLL table (`Process::dll_images[]`). All 44 production DLLs in
@@ -152,8 +169,18 @@ layer does not expose yet.
    flags from `Characteristics` (`MEM_EXECUTE`, `MEM_WRITE`,
    `MEM_READ`). W^X is enforced — a section requesting both write +
    execute is rejected at map time.
-6. **Apply relocations**: DIR64-style base relocations (only `IMAGE_REL_BASED_DIR64`
-   is honoured; others are inert in PE32+).
+6. **Apply relocations**: `IMAGE_REL_BASED_DIR64` (PE32+) and
+   `IMAGE_REL_BASED_HIGHLOW` (PE32) entries are applied; `ABSOLUTE` is padding;
+   any other type rejects the image. Every block header goes through one
+   classifier, `ClassifyPeRelocBlock` in `kernel/loader/pe_reloc_block.h`. The
+   two file-bytes walkers (pe_loader `ApplyRelocations`, dll_loader
+   `ApplyRelocations`) run the shared `PeWalkRelocBlocks` loop;
+   `ApplyRelocationsFromMappedAs` and `ReportRelocs` call the classifier from
+   their own loops. An all-zero header ends the list even when
+   `DataDirectory[5].Size` covers trailing zero padding. A block is rejected
+   when it is under 8 bytes, has an odd size, or overruns the directory, so
+   the streaming and in-memory paths accept exactly the same images
+   (host test `pe_reloc_block`).
 7. **Walk imports**: for each `(dll_name, func_name | ordinal)`:
    - Look up `dll_name` in the per-process DLL table.
    - Resolve the export by name (binary search) or by ordinal
@@ -346,6 +373,21 @@ false` because it dies by design).
 
 ## Known Limits / GAPs
 
+- **GAP: managed (.NET) images are refused, not run.** Directory 14 is
+  only checked on the executable-validation path (`PeValidate` /
+  `PeStreamValidate`, via `ClassifyPeDataDirs(..., reject_managed=true)`).
+  Every other helper (`PeResolveImportsForLoadedImage`, `PeEnumImportDlls`,
+  TLS setup, `PeIsPe32` and friends) deliberately keeps the native
+  classification, and `DllLoad` does not check directory 14 either, so a
+  mixed-mode (C++/CLI) DLL keeps native mapping and import-binding behavior
+  on the `LoadLibrary`, side-by-side and preload paths: unresolved CLR
+  imports hit generic miss handling returning `0` (logging `[win32-miss]`,
+  which may show `<unnamed>` for runtime-loaded DLLs) or fail during
+  load/init — neither a dedicated CLR diagnostic nor a fault is guaranteed.
+  The check is only "RVA and size both non-zero"; a
+  directory 14 with a zero field, or an image declaring fewer than 15
+  directories, is treated as native. No CLR is hosted (see Roadmap: .NET /
+  CLR hosting).
 - **Only the main thread's stack grows on demand.** Win32
   `CreateThread` stacks still come off the fixed-size thread-stack
   arena (`Process::thread_stack_cursor`, 0x68000000,

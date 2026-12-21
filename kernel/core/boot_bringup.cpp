@@ -80,6 +80,7 @@
 #include "drivers/gpu/dpms.h"
 #include "drivers/gpu/edid.h"
 #include "drivers/gpu/gpu.h"
+#include "drivers/gpu/gpu_domain.h"
 #include "drivers/gpu/amd_cp_ucode.h"
 #include "drivers/gpu/amd_gfx_fw.h"
 #include "drivers/gpu/amd_gpu.h"
@@ -441,6 +442,7 @@
 #include "subsystems/win32/gdi_objects.h"
 #include "subsystems/win32/nt_coverage.h"
 #include "subsystems/win32/registry.h"
+#include "subsystems/win32/registry_hive_store.h"
 #include "subsystems/win32/token_syscall.h"
 #include "subsystems/win32/win32_controls.h"
 #include "subsystems/win32/controls_dispatch.h"
@@ -2618,6 +2620,13 @@ void BootBringupDevices(bool force_net_smoke)
 
     SerialWrite("[boot] Detecting GPUs.\n");
     duetos::drivers::gpu::GpuInit();
+    // drivers/gpu domain lock, with the scanout live: every entry point
+    // fails closed while another owner (a driver-domain restart) holds the
+    // domain, and a re-created scanout is put back in the DPMS state.
+    DUETOS_BOOT_SELFTEST(duetos::drivers::gpu::GpuDomainSelfTest());
+    // Opt-in restart-vs-flush/modeset/DPMS stress (`gpu-restart-stress=1`) is
+    // armed post-SmpStartAps in main.cpp alongside StressDriverArm so all CPUs
+    // are online before the stress storm runs.
     // drivers/gpu fault domain self-registers via
     // KERNEL_INITCALL(Drivers, "drivers/gpu.module", ...) in
     // `kernel/drivers/gpu/gpu.cpp`.
@@ -3396,6 +3405,10 @@ void BootBringupDevices(bool force_net_smoke)
     // boot wrote (NtSetValueKey / NtDeleteValueKey targets land in
     // REGISTRY.HIV and are restored here). Self-test runs first so
     // a regression surfaces before the live load mutates the pool.
+    // With no FAT32 volume 0 the hive lives on the DuetFS system volume
+    // (OD-15); its store is registered first so the self-test and load see it.
+    duetos::subsystems::win32::registry::RegistryHiveSetSystemStore(
+        &duetos::subsystems::win32::registry::RegistryHiveResolveDuetFsSystemStore);
     DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::registry::RegistryHiveSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::registry::RegistryWatchSelfTest());
     duetos::subsystems::win32::registry::RegistryHiveLoad();

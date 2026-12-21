@@ -689,12 +689,12 @@ bool ParkKeepingDmaDomain(const VirtioPciLayout& layout)
 // buffer back: clear PCI bus mastering, reset the function
 // (ParkKeepingDmaDomain), mark the device down, and wake every waiter.
 // The first caller does the work. A later caller that is about to release
-// a request buffer, or (detach) to read the `reset_unconfirmed` latch and
-// free vectors, rings and pages on it, passes `wait_for_quiesced` and blocks
-// until `quiesced` is published: returning earlier would hand back a buffer
-// the device can still reach, or read the latch before the first caller's
-// park has set it. That wait makes it task context only. The first caller
-// never takes reinit_busy, so detach can wait while holding it. Idempotent.
+// a request buffer passes `wait_for_quiesced` and blocks until `quiesced`
+// is published: returning earlier would hand back a buffer the device can
+// still reach. That wait makes `wait_for_quiesced=true` task context only;
+// VirtioBlkDetach instead returns Busy while a quiesce is in flight and
+// only enters with `wait_for_quiesced=false` once idle or already quiesced.
+// Idempotent.
 void QuiesceDevice(DeviceState* dev, bool wait_for_quiesced)
 {
     if (!__atomic_exchange_n(&dev->quiesce_started, true, __ATOMIC_ACQ_REL))
@@ -1277,18 +1277,67 @@ bool VirtioBlkIsAttached(pci::DeviceAddress addr)
     return __atomic_load_n(&g_blk.attached, __ATOMIC_ACQUIRE) && virtio_irq_contract::SameBdf(g_blk.layout.addr, addr);
 }
 
-bool VirtioBlkDetach(pci::DeviceAddress addr)
+// Device Manager eject, called from UI dispatch: never sleeps on
+// WaitQueueBlockTimeout (FL-l18-virtio-blk-eject-blocks). While a re-init,
+// another detach, an in-flight quiesce, or any request slot is active,
+// nothing is torn down and Busy is returned so the caller can retry.
+VirtioDetachResult VirtioBlkDetach(pci::DeviceAddress addr)
 {
-    if (!VirtioBlkIsAttached(addr))
-        return false;
-    // Serialise with VirtioBlkTryReinit: it must not reprogram the queue
-    // this function is about to free.
-    while (__atomic_exchange_n(&g_blk.reinit_busy, 1u, __ATOMIC_ACQ_REL) != 0u)
-        (void)duetos::sched::WaitQueueBlockTimeout(&g_blk.cq_wait, kBlkWaitChunkTicks);
-    // Wait for a quiesce already in flight (a failing request won the
-    // election and is still parking): the latch below is final only once
-    // `quiesced` is published.
-    QuiesceDevice(&g_blk, /*wait_for_quiesced=*/true);
+    // Try-acquire `reinit_busy` to serialise with VirtioBlkTryReinit and any
+    // peer detach without sleeping.
+    if (__atomic_exchange_n(&g_blk.reinit_busy, 1u, __ATOMIC_ACQ_REL) != 0u)
+    {
+        auto flags = sync::SpinLockAcquire(g_blk.vq_lock);
+        const bool mine =
+            __atomic_load_n(&g_blk.attached, __ATOMIC_ACQUIRE) && virtio_irq_contract::SameBdf(g_blk.layout.addr, addr);
+        sync::SpinLockRelease(g_blk.vq_lock, flags);
+        return mine ? VirtioDetachResult::Busy : VirtioDetachResult::NotMine;
+    }
+
+    // Check ownership, in-flight quiesce, and in-flight slots atomically
+    // under vq_lock. Clearing `up` under the same lock guarantees ClaimSlot
+    // cannot admit a new request once every slot is observed idle.
+    VirtioDetachResult early = VirtioDetachResult::Detached;
+    {
+        auto flags = sync::SpinLockAcquire(g_blk.vq_lock);
+        if (!__atomic_load_n(&g_blk.attached, __ATOMIC_ACQUIRE) ||
+            !virtio_irq_contract::SameBdf(g_blk.layout.addr, addr))
+        {
+            early = VirtioDetachResult::NotMine;
+        }
+        else
+        {
+            const bool quiesce_in_flight = __atomic_load_n(&g_blk.quiesce_started, __ATOMIC_ACQUIRE) &&
+                                           !__atomic_load_n(&g_blk.quiesced, __ATOMIC_ACQUIRE);
+            bool any_in_use = false;
+            for (u8 i = 0u; i < g_blk.num_slots && i < kBlkSlots; ++i)
+            {
+                if (g_blk.slots[i].in_use != 0u)
+                {
+                    any_in_use = true;
+                    break;
+                }
+            }
+            if (quiesce_in_flight || any_in_use)
+                early = VirtioDetachResult::Busy;
+            else
+                __atomic_store_n(&g_blk.up, false, __ATOMIC_RELEASE);
+        }
+        sync::SpinLockRelease(g_blk.vq_lock, flags);
+    }
+    if (early != VirtioDetachResult::Detached)
+    {
+        __atomic_store_n(&g_blk.reinit_busy, 0u, __ATOMIC_RELEASE);
+        return early;
+    }
+
+    // All slots are idle, `up` is false (ClaimSlot refuses new requests), we
+    // hold `reinit_busy` (VirtioBlkTryReinit cannot revive the device), and
+    // no quiesce is in flight. If an earlier failed request already finished
+    // quiescing (`quiesce_started && quiesced`), QuiesceDevice is a no-op and
+    // `reset_unconfirmed` is already final; otherwise we park inline with no
+    // sleep.
+    QuiesceDevice(&g_blk, /*wait_for_quiesced=*/false);
     __atomic_store_n(&g_blk.attached, false, __ATOMIC_RELEASE);
     // A park that was never confirmed (BME did not read back clear, or the
     // reset was not acknowledged: here, in an earlier failed request's
@@ -1385,7 +1434,7 @@ bool VirtioBlkDetach(pci::DeviceAddress addr)
     }
     __atomic_store_n(&g_blk.reinit_busy, 0u, __ATOMIC_RELEASE);
     KLOG_WARN("drivers/virtio/blk", "detached (surprise removal / explicit detach)");
-    return true;
+    return VirtioDetachResult::Detached;
 }
 
 bool VirtioBlkProbe(const VirtioPciLayout& L)

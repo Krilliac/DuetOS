@@ -9,11 +9,12 @@
  * Windows ntdll, malware corpora, the WINE test suite) that issue
  * the legacy NT gate.
  *
- * Today the IDT does NOT install vector 0x2E (idt.cpp installs
- * isr_46 there as a generic spurious-vector stub). Wiring this
- * stub in is a separate slice — set the IDT entry's offset to
- * `nt_syscall_entry` instead of `isr_46`, with DPL=3 so user-mode
- * `int 0x2E` is legal.
+ * The IDT does NOT route vector 0x2E here, by design: 0x2E is
+ * also the remapped legacy IRQ14 vector (isr_46), it stays DPL=0
+ * (IdtVectorIsUserAbiGate in arch/x86_64/idt.h allows DPL=3 only
+ * on 0x80), and NtSyscallEntryDispatch translates the NT number
+ * but not the NT argument registers. See Design-Decisions "IDT
+ * vector 0x2E stays DPL0". The stub stays anchored for that work.
  *
  * Frame shape: identical to int-0x80 (and to the Linux SYSCALL
  * fast path), so `NtSyscallEntryDispatch` can introspect the same

@@ -348,7 +348,11 @@ TelemetryGraphics TelemetryGraphicsSample()
     out.adapter_count = static_cast<u32>(gpus);
     for (u64 i = 0; i < gpus; ++i)
     {
-        if (::duetos::drivers::gpu::Gpu(i).mmio_live)
+        // Snapshot, not Gpu(i): a driver-domain restart may drop the table mid-walk.
+        ::duetos::drivers::gpu::GpuInfo g{};
+        if (!::duetos::drivers::gpu::GpuSnapshot(i, &g))
+            break;
+        if (g.mmio_live)
         {
             out.any_adapter_mmio_live = true;
             break;

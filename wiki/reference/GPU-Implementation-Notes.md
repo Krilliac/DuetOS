@@ -12,6 +12,28 @@ sync model. Each section captures the key facts and the canonical
 upstream URL — the per-subsystem wiki pages own the *live* state;
 this page is the *prior-art* anchor.
 
+## Open gates (index)
+
+The current next-gate list for GPU work. It replaces the retired
+`docs/handoff/gpu-driver-next-session.md`. Each row names the code that
+owns the gate; prior art is in the sections below and scheduling is in
+the [Roadmap](Roadmap.md). Nothing below has run on real silicon: QEMU
+has no Intel / AMD / NVIDIA model.
+
+| Area | In tree | Next gate |
+|---|---|---|
+| Intel iGPU (Gen9-Xe2) | Forcewake + GT init (`intel_forcewake.cpp`), GGTT PTE programming (`intel_ggtt.cpp`), RCS ring kept for the whole boot with an `MI_STORE_DWORD_IMM` read-back self-test, BLT colour fill routed from the compositor fill (`framebuffer.cpp`), GuC CTB/ADS contracts (plan only), GMBUS / DP-AUX display detect (`intel_display.cpp`, probe/plan only). | Batch-buffer execution through the GGTT, then accelerated 2D copy for the compositor/GDI (T4-03). GuC/HuC firmware push (`IntelRingGucDoorbell` returns `Unsupported`). DDI / pipe programming for a real modeset. `intel_gsc_fw` is diagnostic only; HECI (`kernel/drivers/mei`) is not implemented. |
+| AMD (GFX9+) | CP_RB0 ring bring-up with a PM4 `WRITE_DATA` self-test, GFX9/GFX10 PFP/CE/ME and RLC-GPM microcode push (`amd_cp_ucode.cpp`), IP discovery, GPUVM PTE encoders (self-test only). | GFX11/12 are PSP-mediated and return `Unsupported` with no MMIO write; MEC firmware push; a live GPUVM. |
+| NVIDIA (Turing-Blackwell) | `PMC_BOOT_0` decode, GSP firmware staging and validation, bounded RPC ring model (`nvidia_gsp_rpc.cpp`). | `nvidia::Bringup` stops at its `// STUB:` (no GSP boot) and returns `Unsupported`; it never writes SEC2 / GSP / PFIFO. Booting GSP needs the signed SEC2/FWSEC booter; then PFIFO/HOST submission. |
+| virtio-gpu | 2D scanout, runtime modeset, driver-domain restart serialised by the drivers/gpu domain lock, DPMS replayed after a restart or modeset, multi-head mirror + hot-plug + EDID (`virtio_gpu_heads.cpp`). | Extended (span) desktop: per-head framebuffer and compositor outputs. Event-driven hot-plug (config-change IRQ instead of the 50 ms poll). |
+| Display topology | Connector / HPD topology (`display_connector.cpp`), EDID preferred-mode selection, DP/HDMI signal planning (`modeset.h`), fed live by virtio-gpu heads. | No real GPU feeds HPD events; `DisplaySetMode` is virtio-gpu only; per-head modeset waits on a vendor display engine. |
+| Vulkan ICD | CPU-only: tape replay, CPU rasterizer, SPIR-V subset interpreter (`graphics_vk_spirv_exec.cpp`, `graphics_vk_shaderraster.cpp`); fences and semaphores carry real bits and `VkWaitForFences` waits with a timeout. | `VkQueueSubmit` has no GPU routing. Waits are polled: see [Vulkan WSI](#vulkan-wsi--real-sync-primitives) for the u64-timeline primitive that should back fences, semaphores and acquire. DXBC -> SPIR-V translation. |
+| Cross-cutting | — | MSI / MSI-X for GPU devices (none in `kernel/drivers/gpu`). A `kCapGpuSubmit`-style capability before any userland submission path exists. |
+
+When a gate lands, edit its row here, the owning
+[Graphics Drivers](../drivers/Graphics-Drivers.md) section and the
+Roadmap. Do not bring back a standalone handoff prompt.
+
 ## Intel iGPU — from MI_STORE_DWORD_IMM to accelerated 2D (Gen9–Gen12)
 
 The Render ring at MMIO 0x2000 is already programmed (CTL / HEAD /
@@ -353,8 +375,24 @@ Primary sources: [DXVK src/dxbc](https://github.com/doitsujin/dxvk/tree/master/s
 
 ## Vulkan WSI — real sync primitives
 
-Today the WSI is degenerate: `vkAcquireNextImageKHR` doesn't
-block, semaphores are no-ops, fences signal immediately. The
+What is real today (`graphics_vk.cpp`, `graphics_vk_wsi.cpp`):
+
+- Submit is synchronous: `VkQueueSubmit` replays the tape on the calling
+  CPU and then sets the submit fence's signalled bit.
+- Fences keep a signalled bit (create-time flag, set by submit, cleared
+  by `VkResetFences`, read by `VkGetFenceStatus`).
+  `VkWaitForFences` waits with a timeout and honours wait-all /
+  wait-any, by polling under the ICD lock and yielding in between; the
+  syscall waits in 10 ms slices that `vulkan-1.dll` re-issues, and a
+  timeout reaches the application as `VK_TIMEOUT`.
+- Semaphores keep a binary bit: `vkAcquireNextImageKHR` signals it at
+  once (the image is always available). Nothing waits on a semaphore
+  yet; `ConsumeSemaphoreInternal` has no caller.
+- `vkAcquireNextImageKHR` never blocks.
+
+Open gates: event-driven waits (today's wait is a poll, so a waiter
+burns its time slice in yields), timeline semaphores, a blocking
+acquire tied to present completion, and incremental present. The
 kernel IPC subsystem already has `KEvent` / `KSemaphore` /
 `KWaitable` — the gap is wiring them through.
 

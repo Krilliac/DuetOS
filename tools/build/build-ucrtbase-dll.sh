@@ -89,6 +89,9 @@ set +e
     /export:strtoul \
     /export:terminate \
     /export:_invalid_parameter_noinfo_noreturn \
+    `# x64 SEH personality: PE forwarder to the one real walker (ntdll_dispatch.c),` \
+    `# same as vcruntime140/msvcrt. tools/test/check-seh-handler-routing.sh pins it.` \
+    /export:__C_specific_handler=ntdll.__C_specific_handler \
     /export:vsnprintf /export:snprintf /export:sprintf /export:_vsnprintf \
     /export:printf /export:puts /export:putchar \
     /export:vprintf /export:vfprintf /export:fprintf \

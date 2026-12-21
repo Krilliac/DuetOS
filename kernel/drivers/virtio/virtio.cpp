@@ -149,13 +149,11 @@ void VirtioInit()
 // workers of every other attached function. Each class Detach retires only
 // the matched function's worker through its own DriverWorkerLease.
 //
-// Called from the Device Manager's UI dispatch, so it should not sleep on a
-// driver's command gate: virtio-scsi try-acquires its gate and reports Busy
-// while a command is in flight (PciTryRescan's rule). Busy is returned only
-// when no class detached the function; nothing was torn down then.
-// GAP: VirtioBlkDetach still waits (in-flight request, quiesce ack), so an
-// eject of a virtio-blk function can sleep UI dispatch
-// (FL-l18-virtio-blk-eject-blocks).
+// Called from the Device Manager's UI dispatch, so it must not sleep on a
+// driver's command gate: virtio-scsi and virtio-blk try-acquire their gates
+// and report Busy while a command, quiesce, or re-init is in flight
+// (PciTryRescan's rule). Busy is returned only when no class detached the
+// function; nothing was torn down then.
 VirtioDetachResult VirtioPciDetachDevice(pci::DeviceAddress addr)
 {
     bool detached = false;
@@ -166,7 +164,8 @@ VirtioDetachResult VirtioPciDetachDevice(pci::DeviceAddress addr)
     const VirtioDetachResult scsi = VirtioScsiDetach(addr);
     detached = scsi == VirtioDetachResult::Detached || detached;
     detached = VirtioVsockDetach(addr) || detached;
-    detached = VirtioBlkDetach(addr) || detached;
+    const VirtioDetachResult blk = VirtioBlkDetach(addr);
+    detached = blk == VirtioDetachResult::Detached || detached;
     detached = VirtioNetDetach(addr) || detached;
     if (detached)
     {
@@ -175,7 +174,8 @@ VirtioDetachResult VirtioPciDetachDevice(pci::DeviceAddress addr)
                         static_cast<u64>(addr.function));
         return VirtioDetachResult::Detached;
     }
-    return scsi == VirtioDetachResult::Busy ? VirtioDetachResult::Busy : VirtioDetachResult::NotMine;
+    return (scsi == VirtioDetachResult::Busy || blk == VirtioDetachResult::Busy) ? VirtioDetachResult::Busy
+                                                                                 : VirtioDetachResult::NotMine;
 }
 
 void VirtioSelfTest()

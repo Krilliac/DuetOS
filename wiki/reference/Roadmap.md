@@ -138,10 +138,40 @@ landed.)
 ### Intel CET enable
 
 - **Remaining enablement:** the Phase 1+2 groundwork is in tree
-  (`kernel/arch/x86_64/cet.{h,cpp}`, `cet_asm.S`, `traps.cpp`) but nothing calls
-  `CetEnable` and the toolchain still sets `-fcf-protection=none`. Allocate
-  per-task shadow-stack pages, re-compile kernel with `-fcf-protection=branch`
-  + per-IDT-vector `ENDBR64` prologues, and flip CR4.CET on verified hardware.
+  (`kernel/arch/x86_64/cet.{h,cpp}`, `cet_asm.S`, `traps.cpp`), and every
+  ring-0 entry (all IDT stubs, the SYSCALL entry, the NT gate) opens with
+  `ENDBR64`, audited at boot by `CetAuditKernelEntryLandingPads`. Nothing
+  calls `CetEnable` and the toolchain still sets `-fcf-protection=none`.
+  Left: build the Rust leaf crates with `-Zcf-protection=branch` before
+  flipping `-fcf-protection=branch`; allocate per-task shadow-stack pages,
+  swap SSP tokens in the context switch, fill `IA32_INTERRUPT_SSP_TABLE` for
+  the IST vectors and keep extable fixups in step with the shadow stack; then
+  flip CR4.CET. Blocked on a CET-capable test host: the Node1 KVM guest has no
+  CET (QEMU 10.2.1), QEMU TCG implements none. See Design-Decisions "Intel
+  CET: entry landing pads now, the enable waits for CET hardware".
+
+### Compat-mode SYSCALL (IA32_CSTAR) has no entry
+
+- **Security gap (AMD):** nothing in `kernel/` writes IA32_CSTAR
+  (0xC0000083), so it reads 0; `diag/runtime_checker.cpp` records that 0 as
+  its baseline and heals back to it. EFER.SCE is set and GDT slot 7
+  (`kUserCode32Selector`, 0x3B) is a DPL3 32-bit code segment any ring-3
+  process can far-jump into. On AMD, including KVM on an AMD host, a
+  compat-mode `syscall` then enters ring 0 at RIP 0 with the user RSP and GS
+  live. #PF has no IST stack, so the fault frame is pushed on a stack the
+  caller chose: at best a #DF panic any user can trigger, and with KPTI off a
+  kernel write at a caller-chosen address. Intel raises #UD for compat-mode
+  SYSCALL. The Linux-ABI gate (`arch::SyscallInstrAbiPermitted`) covers the
+  LSTAR path only. Statically inferred, not yet reproduced.
+- **Fix:** point CSTAR at an ENDBR64 stub that swaps to the kernel stack (the
+  `linux_syscall_entry` prologue, KPTI-aware) and returns -ENOSYS by `iretq`
+  to `kUserCode32Selector` / `kUserData32Selector` (SYSRET cannot be used,
+  the GDT order does not match STAR). Program it in `linux::SyscallInit`
+  and `ProgramSyscallMsrsForCurrentCpu`, save/restore it across S3 in
+  `acpi_wakeup.{S,cpp}` (otherwise the runtime checker reads the reset value
+  as a hijack), and add it to `CetAuditKernelEntryLandingPads`. Prove it with
+  a ring-3 probe that far-jumps to 0x3B and executes `syscall` under KVM on
+  the AMD Node1.
 
 ### FAT32 — intra-volume I/O lock-drop (residual)
 
@@ -282,10 +312,9 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
   unverified on silicon. The only live BLT consumer is the compositor fill
   (`TryIntelComposeFill` in `framebuffer.cpp`, gated on the boot self-test
   verifying the BLT); GDI `FillRect`/`BitBlt` and copy blits are not
-  accelerated, and no primary-plane reprogram exists. A connector HPD
-  topology layer exists (`display_connector.cpp`) but is unwired (backlog:
-  `drivers-gpu-graphics:handoff-doc-stale`,
-  `ledger-roadmap:ddr-multimonitor-hotplug`).
+  accelerated, and no primary-plane reprogram exists. The connector HPD
+  topology layer (`display_connector.cpp`) is fed by virtio-gpu heads
+  only; no Intel display path drives it.
 - **Plan (research landed 2026-05-29 — see
   [`GPU-Implementation-Notes` §Intel](GPU-Implementation-Notes.md)):**
   five slices, in order (slices 1-3 and the slice-4 encoders are now in
@@ -320,11 +349,10 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
 
 - **Residual:** AMD native backlight (GAP in `power/backlight.h`; the DCN
   decoder offsets are UNVERIFIED), vendor WMI/EC interfaces, native ACPI
-  Fn-key scancodes, and Apple gmux MMIO backlight (refused, GAP in
-  `apple_gmux_bl.cpp`; backlog: `drivers-video:gmux-mmio-backlight-gap`) for
+  Fn-key scancodes, for
   laptops that do brightness outside ACPI `_BCM`. (Intel native panel
   backlight — Gen9+ PCH PWM + eDP DPCD AUX, `kernel/drivers/video/backlight/intel_backlight.cpp`
-  — and the Apple gmux PIO path landed, as did the ACPI `_BCL`/`_BQC`/`_BCM` path,
+  — and the Apple gmux PIO / indexed / MMIO paths landed (unverified on Apple hardware), as did the ACPI `_BCL`/`_BQC`/`_BCM` path,
   EC driver, freestanding `BacklightController`, Settings -> Display
   interactive brightness UI, `Ctrl+Alt+F5`/`F6` hotkeys, and
   `brightness` shell command all landed.)
@@ -531,13 +559,13 @@ bounded by "implement these functions"; this one is bounded by "implement
 another language runtime", and is a multi-session project of its own.
 
 Nothing else in the backlog depends on it, so deferring costs no ordering.
-A managed binary today should fail with a clear diagnostic naming the CLR
-header rather than a confusing loader error. Confirmed absent (2026-12-19):
-`pe_loader` ignores data directory 14 (`pe_loader.h` lists the COM descriptor
-under "Not handled") and there is no CLR-header diagnostic; add one (check
-`IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR != 0` and refuse with a named message)
-and a test when this is picked up.
 
+Diagnostics today: a managed executable (non-empty data directory 14) is
+refused by name at spawn / `PEEXEC` (`PeStatus::ManagedClrImage`). Mixed-mode
+DLLs on the `LoadLibrary` / side-by-side / preload paths keep native mapping
+and import-binding behavior (unresolved CLR imports hit generic miss handling
+returning `0` or load/init failure; neither a dedicated CLR diagnostic nor a
+fault is guaranteed — see the PE-Loader GAP).
 
 ### Run a real 32-bit application — PE32 game executable (failure ladder)
 
@@ -793,11 +821,9 @@ not done.
   shipped `/usr` tree (DuetFS root layout; `tools/build/`); (2) CPython
   built against musl, running a script that uses `os`, `threading`, `socket`
   and the `ctypes`-free stdlib; (3) only then ship glibc (`ld.so.cache`,
-  locale and NSS data, and the `/proc`/`/sys` surface it probes). Also needed before CPython: Linux
-  `stat` reports zero timestamps and `clock_nanosleep` on CPU-time clocks
-  returns `EOPNOTSUPP` (backlog: `linux-subsystem-syscalls:stat-no-timestamps`,
-  `linux-subsystem-syscalls:cpu-clock-nanosleep`,
-  `markers-sweep:linux-stat-timestamps-always-zero`).
+  locale and NSS data, and the `/proc`/`/sys` surface it probes). Linux `stat` timestamps are boot-session only and FAT32 fd writes, copy_file_range, splice,
+  non-RamVol fallocate, io_uring writes and MAP_SHARED writeback do not advance mtime (`GAP:` markers in
+  `syscall_io.cpp` and `extra_syscalls.cpp`; backlog: `linux-subsystem-syscalls:stat-no-timestamps` follow-up).
 - **Acceptance:** a boot smoke that runs `python3 -c "import sys, json,
   threading; print(...)"` and greps a PASS line; a host test pinning the
   loader fallback tables (`kMuslLdFallbacks` / `kGlibcLdFallbacks`) — the host
@@ -899,12 +925,6 @@ not done.
   `msvcp140` item above (the CLR is C++) and the registry item (the CLR reads
   `HKLM\SOFTWARE\Microsoft\.NET*`). COM (LANDED 2026-07-29) and SxS manifests
   (LANDED 2026-07-30) are no longer dependencies; see the Win32 backlog.
-- **Open check carried from that section:** a managed PE should fail with a
-  diagnostic naming the CLR header. Confirmed absent in code (2026-12-19):
-  `kernel/loader/pe_loader.h` notes data directory 14 as unhandled, and a
-  search of `kernel/loader/` and `kernel/subsystems/win32/` for a
-  COM-descriptor / CLR check finds none (static search, not a runtime test);
-  add the check and a test when this is picked up.
 
 ### GPU compute — real GPU driver, Vulkan compute, then PyTorch Vulkan
 
@@ -1188,11 +1208,11 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   hardware binding, live USB isochronous/bulk camera/printer transfers,
   bare-metal NIC/SDHCI/USB4 silicon bring-up, and fingerprint/sensors remain
   HW-gated.
-- **Multi-monitor + hotplug**, per-head modeset. Today: the topology/HPD
-  engine landed (`display_connector.cpp`, `modeset.cpp`) but is not wired to
-  virtio-gpu multi-scanout, a real HPD source, or the compositor (its only
-  caller outside its own files is the self-test) (backlog:
-  `ledger-roadmap:ddr-multimonitor-hotplug`).
+- **Multi-monitor (residual):** extended / span desktop (per-head
+  framebuffer + compositor outputs) and HPD + per-head modeset on real
+  GPUs. (virtio-gpu multi-head mirror, topology hot-plug, `GET_EDID` and
+  the Settings head list landed: see
+  [Graphics Drivers](../drivers/Graphics-Drivers.md#virtio-gpu-multi-head).)
 - **Real GPU engine-busy sampling:** periodic sampler for AMD `mmGRBM_STATUS`,
   Intel RC6/RING, and NVIDIA `NV_PGRAPH_STATUS` (virtual adapters must report
   NOT APPLICABLE, never 0%; requires bare-metal boot).
@@ -1235,7 +1255,8 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 [Diagnostics](../kernel/Diagnostics.md).)
 
 - **CET / shadow stacks, per-entry IBRS, KCFI:** compiler `-fcf-protection=branch`
-  + per-task shadow stacks + `CR4.CET` enable; per-entry IBRS; compiler
+  + per-task shadow stacks + `CR4.CET` enable (see "Intel CET enable" above;
+  entry `ENDBR64` landing pads landed); per-entry IBRS; compiler
   `-fsanitize=kcfi` build flag enablement (freestanding `cet.{h,cpp}` and
   `KcfiRegistry`/`KasanShadowWindow` landed).
 - **NUMA awareness (residual):** huge pages and memory compression (SRAT +
@@ -1386,3 +1407,9 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 
 - S14 boot-time seed: `Fat32OwnedRegistrySetEnforced`, `SetGenerationSource` and `Add` (`kernel/fs/fat32_reserved.cpp`) have no caller outside that file, so a disk that copies a DuetOS volume id and label still mounts as owned and writable. Seed the registry from the volumes DuetOS formatted or installed, turn enforcement on at boot, and add the forged-image-mounts-read-only test. Triage-B S14 stays OPEN until then.
 - S10 for the other readers: `Fat32ReadAt` and `Fat32ReadFileStream` (`kernel/fs/fat32_read.cpp`) still read a stale snapshot's first cluster and size with no slot identity recheck; both feed process loading (`kernel/proc/spawn.cpp`). Apply the same Fat32TrackResolve/Fat32RecordLoad recheck `Fat32ReadFile` does.
+
+### Vulkan dynamic state and descriptor copies follow-ups (LG-vulkan-d2d)
+
+- U22 stencil dynamic state: `VkCmdSetStencilCompareMask/WriteMask/Reference` (`kernel/subsystems/graphics/graphics_vk.cpp`) drop their values although the rasterizer reads `StencilOpState`. Carry the values in `CmdRecord` and apply them at `CmdOp::SetStencilState` replay with a host test. Depth bias, blend constants, line width and depth bounds also drop values (no rasterizer consumer yet).
+- Ring-3 descriptor copies: add a `kVkOp` for `VkCopyDescriptorSet` so `vkUpdateDescriptorSets` in `userland/libs/vulkan_1/vulkan_1.c` stops dropping `pDescriptorCopies` (`// GAP:` there).
+- Ring-3 swapchain image tracking (triage-B B56 for apps): `vkAcquireNextImageKHR` in `userland/libs/vulkan_1/vulkan_1.c` hands out `next_index` round-robin even when the app still holds that image, ignores `timeout` and never returns `NotReady`/`Timeout`, and `vkQueuePresentKHR` accepts an index that was never acquired (GAP there). Add an acquired mask to `dv_swapchain_rec` matching the kernel `VkAcquireNextImageKHR` (set on acquire, required and cleared on present, `NotReady`/`Timeout` with every image held) with a host test. The kernel acquired bitmask covers kernel-only scanout swapchains (boot self-test caller) only.

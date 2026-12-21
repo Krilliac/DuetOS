@@ -11,8 +11,9 @@
  *   2. rip-gate Linux leg: the Linux syscall stub's return gate meets an
  *      injected frame->rip = 2^47 and delivers SIGSEGV (SI_KERNEL) to a
  *      handler, which reports from ring 3.
- *   3. rip-gate native leg: the native stub's gate meets the same RIP in a
- *      process with no signal handler; the task is cancelled, never iretq'd.
+ *   3. rip-gate native leg: the shared IDT (`isr_common` / `int 0x80`)
+ *      return gate meets the same RIP in a native process with no signal
+ *      handler; the task is cancelled, never iretq'd.
  *
  * tools/test/top-page-syscall-smoke.sh boots with the flag and grades the
  * log with tools/test/top-page-verdict.py, which tolerates exactly the

@@ -376,6 +376,8 @@ i64 DoFork(u64 clone_flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 t
             }
             for (u64 i = 0; i < Process::kLinuxTaskNameCap; ++i)
                 child->linux_task_name[i] = parent->linux_task_name[i];
+            // fork(2): the child's fs state (umask, like the CWD) is a copy.
+            LinuxUmaskInheritForFork(parent, child);
             // Preserve monotonic no_new_privs and Linux prctl capability/securebits
             // state across fork/clone, bounded by the child's DuetOS cap_ceiling.
             core::ProcessInheritLinuxSecurityState(parent, child);
@@ -402,13 +404,45 @@ i64 DoFork(u64 clone_flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 t
             {
                 snapshot_error = kENOMEM;
             }
+            // MAP_SHARED memfd mappings stay shared in child_as: their claims
+            // (and F_SEAL_WRITE's maywrite accounting) must follow them.
+            else if (!MemfdInheritClaimsForFork(parent, child))
+            {
+                snapshot_error = kENOMEM;
+            }
         }
     }
+
+    auto rollback_fork_child_memfd = [](core::Process* c)
+    {
+        if (!MemfdTeardownProcessMappings(c))
+        {
+            // `c` is an unpublished private fork child whose AddressSpace has
+            // never been exposed to any task. If partial unmap failed, release
+            // its sole-owned AddressSpace inline so every borrowed PTE is gone
+            // before dropping the remaining memfd claims and Process refs.
+            if (c->as != nullptr && __atomic_load_n(&c->as->refcount.value, __ATOMIC_ACQUIRE) == 1)
+            {
+                mm::AddressSpaceRelease(c->as);
+                c->as = nullptr;
+                MemfdDropProcessClaimsAfterAsDestroy(c);
+            }
+            else
+            {
+                // Fail safe if AS is unexpectedly shared: keep claims and refs
+                // alive so backing frames are never freed below surviving PTEs.
+                arch::SerialWrite("[linux/fork] memfd teardown failed on fork abort; pinning child pid=");
+                arch::SerialWriteHex(c->pid);
+                arch::SerialWrite("\n");
+            }
+        }
+    };
 
     if (snapshot_error != 0)
     {
         if (child != nullptr)
         {
+            rollback_fork_child_memfd(child);
             core::ProcessRelease(child);
         }
         else if (child_as != nullptr)
@@ -431,8 +465,9 @@ i64 DoFork(u64 clone_flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 t
     auto* desc = static_cast<LinuxCloneDesc*>(mm::KMalloc(sizeof(LinuxCloneDesc)));
     if (desc == nullptr)
     {
-        // Process is mid-flight; release it. ProcessRelease does
-        // the AS release transitively.
+        // Roll back inherited memfd claims before releasing the child so
+        // claim-held ProcessRetain(child) refs do not pin the private Process.
+        rollback_fork_child_memfd(child);
         core::ProcessRelease(child);
         return kENOMEM;
     }
@@ -456,6 +491,7 @@ i64 DoFork(u64 clone_flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 t
     if (!LinuxCgroupAttachChildOnFork(static_cast<u32>(parent->pid), static_cast<u32>(child->pid)))
     {
         mm::KFree(desc);
+        rollback_fork_child_memfd(child);
         core::ProcessRelease(child);
         return kEAGAIN;
     }
@@ -464,19 +500,28 @@ i64 DoFork(u64 clone_flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 t
     {
         LinuxCgroupOnProcessExit(static_cast<u32>(child->pid));
         mm::KFree(desc);
+        rollback_fork_child_memfd(child);
         core::ProcessRelease(child);
         return kEAGAIN;
     }
 
     static char s_name[16] = {'l', 'x', '-', 'f', 'o', 'r', 'k', 0};
     const u64 child_pid = child->pid;
+    // Retain a local guard reference across SchedCreateUser so if creation
+    // fails (which consumes the creator's reference), `child` stays valid
+    // while we roll back any inherited memfd claims, then tears down cleanly
+    // when this guard releases.
+    core::ProcessRetain(child);
     const sched::TaskCreateResult result = sched::SchedCreateUser(&LinuxCloneEntry, desc, s_name, child);
     if (!result.created)
     {
         LinuxCgroupOnProcessExit(static_cast<u32>(child_pid));
         mm::KFree(desc);
+        rollback_fork_child_memfd(child);
+        core::ProcessRelease(child);
         return kENOMEM;
     }
+    core::ProcessRelease(child);
 
     if ((clone_flags & kCloneParentSettid) != 0 && ptid_user != 0)
     {

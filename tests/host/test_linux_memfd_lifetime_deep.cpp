@@ -88,7 +88,7 @@ void LinuxFdAcquiredRelease(LinuxFdAcquired* acquired)
 
 namespace duetos::subsystems::linux::internal
 {
-bool MemfdResize(u32 idx, u64 new_size)
+bool MemfdResize(u32 idx, u64 new_size, bool*)
 {
     ++g_resize_calls;
     if (idx != kMemfdSlot || g_slot_refs == 0)

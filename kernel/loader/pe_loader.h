@@ -53,7 +53,8 @@ struct Process;
  *
  *   - Bound imports (directory 11) and the delay-load bound IAT:
  *     both are prebind caches, ignored in favour of a real bind.
- *   - COM descriptor (directory 14) — no managed images.
+ *   - COM descriptor (directory 14) — no managed images; a non-empty
+ *     directory is rejected up front as PeStatus::ManagedClrImage.
  *
  * Stack handling honours the Optional Header: the image's
  * SizeOfStackReserve / SizeOfStackCommit (both clamped) lay out a
@@ -101,6 +102,9 @@ enum class PeStatus : u8
                            // set land. Distinct from NotPe32Plus so callers can tell "rejected
                            // because of format" (NotPe32Plus, malformed magic) apart from
                            // "rejected because of policy" (this).
+    ManagedClrImage,       // Data directory 14 (COM descriptor / CLR header) is non-empty:
+                           // a managed (.NET) image. No CLR is hosted, so it is refused by
+                           // name rather than failing later on its mscoree import.
 };
 
 const char* PeStatusName(PeStatus s);

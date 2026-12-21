@@ -10,6 +10,13 @@
 # ntdll DLL builds). No MSVC SDK, no CRT.
 #
 # Usage: build-seh-try-pe.sh <repo_root> <out_header>
+#
+# SEH_TRY_VARIANT=ucrt (set by build-seh-try-ucrt-pe.sh) builds the same
+# source as seh_try_ucrt_pe.exe: lines tagged "[seh_try_ucrt]" and
+# ucrtbase.lib linked ahead of ntdll.lib, so __C_specific_handler binds
+# through ucrtbase.dll's PE forwarder instead of ntdll directly. If that
+# forwarder is missing, the import falls to the kernel thunk fallback
+# (ContinueSearch) and every __except is skipped.
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
@@ -30,12 +37,31 @@ LLD_LINK="${LLD_LINK:-lld-link}"
 KDIR="$(dirname "${OUT_HEADER}")"
 KERNEL32_LIB="${KDIR}/kernel32/kernel32.lib"
 NTDLL_LIB="${KDIR}/ntdll/ntdll.lib"
-WORK_DIR="${KDIR}/seh_try_pe"
+VARIANT="${SEH_TRY_VARIANT:-}"
+case "${VARIANT}" in
+    "")
+        NAME=seh_try_pe
+        SYMBOL=kBinSehTryPeBytes
+        VARIANT_DEFS=()
+        PRE_LIBS=()
+        ;;
+    ucrt)
+        NAME=seh_try_ucrt_pe
+        SYMBOL=kBinSehTryUcrtPeBytes
+        VARIANT_DEFS=('-DSEH_TRY_TAG="[seh_try_ucrt]"')
+        PRE_LIBS=("${KDIR}/ucrtbase/ucrtbase.lib")
+        ;;
+    *)
+        echo "build-seh-try-pe.sh: unknown SEH_TRY_VARIANT=${VARIANT}" >&2
+        exit 2
+        ;;
+esac
+WORK_DIR="${KDIR}/${NAME}"
 mkdir -p "${WORK_DIR}"
-OBJ="${WORK_DIR}/seh_try_pe.obj"
-EXE="${WORK_DIR}/seh_try_pe.exe"
+OBJ="${WORK_DIR}/${NAME}.obj"
+EXE="${WORK_DIR}/${NAME}.exe"
 
-for lib in "${KERNEL32_LIB}" "${NTDLL_LIB}"; do
+for lib in "${KERNEL32_LIB}" "${NTDLL_LIB}" "${PRE_LIBS[@]}"; do
     if [[ ! -s "${lib}" ]]; then
         echo "build-seh-try-pe.sh: missing import lib ${lib}" >&2
         exit 1
@@ -52,7 +78,7 @@ done
 # nondeterministic stall: a fresh clang process re-rolls the
 # internal ordering and converges.
 CLANG_ARGS=(--target=x86_64-pc-windows-msvc -c -ffreestanding -nostdlib -fno-stack-protector -fno-builtin
-            -mno-red-zone -fasync-exceptions -O0 -Wall -Wextra "${SRC}" -o "${OBJ}")
+            -mno-red-zone -fasync-exceptions -O0 -Wall -Wextra "${VARIANT_DEFS[@]}" "${SRC}" -o "${OBJ}")
 
 _seh_try_ok=0
 for _attempt in 1 2 3 4; do
@@ -76,6 +102,7 @@ rm -f "${EXE}"
     /entry:mainCRTStartup \
     /nodefaultlib \
     "${OBJ}" \
+    "${PRE_LIBS[@]}" \
     "${KERNEL32_LIB}" \
     "${NTDLL_LIB}" \
     /out:"${EXE}"
@@ -88,7 +115,7 @@ fi
 python3 "${EMBED}" \
     "${EXE}" \
     "${OUT_HEADER}" \
-    kBinSehTryPeBytes \
+    "${SYMBOL}" \
     --namespace "duetos::fs::generated"
 
 echo "build-seh-try-pe.sh: wrote ${OUT_HEADER} (EXE $(stat -c%s "${EXE}") bytes)"

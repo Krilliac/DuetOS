@@ -704,6 +704,49 @@ static_assert(NoContradictoryDuplicateRows(),
               "two thunk-table rows name the same <dll>!<func> with different offsets; the later row is dead — "
               "delete it or reconcile the two bindings");
 
+// Access-decision and RNG fallbacks fail CLOSED. A constant thunk cannot
+// write *AccessStatus / *IsMember or fill an RNG buffer, so a row for a
+// BOOL-shaped security API may only return 0 (FALSE: the caller takes its
+// deny / failure path), and a row for an NTSTATUS-shaped RNG may never
+// return 0 (STATUS_SUCCESS). tests/host/test_thunk_retirement_policy.cpp
+// pins the same rule from the table text.
+constexpr const char* kBoolSecurityThunkNames[] = {
+    "AccessCheck",
+    "AccessCheckByType",
+    "AccessCheckByTypeResultList",
+    "AccessCheckAndAuditAlarmA",
+    "AccessCheckAndAuditAlarmW",
+    "CheckTokenMembership",
+    "PrivilegeCheck",
+    "SystemFunction036",
+    "RtlGenRandom",
+    "CryptGenRandom",
+};
+constexpr const char* kStatusRngThunkNames[] = {"BCryptGenRandom"};
+
+consteval bool SecurityFallbacksFailClosed()
+{
+    for (const ThunkEntry& e : kThunksTable)
+    {
+        for (const char* name : kBoolSecurityThunkNames)
+        {
+            if (ThunkRetirementStringEqual(e.func, name) && e.offset != kOffPinReturn0 && e.offset != kOffReturnZero)
+                return false;
+        }
+        for (const char* name : kStatusRngThunkNames)
+        {
+            if (ThunkRetirementStringEqual(e.func, name) &&
+                (e.offset == kOffPinReturn0 || e.offset == kOffReturnZero || e.offset == kOffPinHresultSOk))
+                return false;
+        }
+    }
+    return true;
+}
+
+static_assert(SecurityFallbacksFailClosed(),
+              "an access-decision or RNG thunk row reports success without writing its out-params — route BOOL "
+              "APIs to kOffPinReturn0 and NTSTATUS RNG to a non-zero failure status");
+
 // Case-insensitive strcmp for ASCII. Win32 DLL name
 // capitalisation is inconsistent (lld-link writes
 // "kernel32.dll", MSVC's linker writes "KERNEL32.dll"); we

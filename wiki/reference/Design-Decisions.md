@@ -17596,7 +17596,7 @@ Rejected:
 
 **Ceiling.** The last canonical user page `0x7FFFFFFFF000..0x7FFFFFFFFFFF` is never mappable (`mm::kUserVaTopExclusive`, the value of Linux `TASK_SIZE_MAX`). An instruction that ends at 2^47 (`syscall` at `0x7FFFFFFFFFFE`, `int 0x80`, `int3`, a single-step trap) would leave a non-canonical return RIP, and `iretq` would raise #GP at CPL0 after `swapgs`. `MapOwnedUserPage` refuses the page; every return stub also checks `frame->rip` (bits 63..47 clear) before `swapgs` and hands a bad frame to `UserReturnNonCanonicalRip` (SIGSEGV `SI_KERNEL` or cancel). Rejected: allowing the page and relying on the gate alone (every `syscall` from that page would then end in a signal or a kill, an ABI difference from Linux for no benefit); allowing the page and returning through `sysret`/`iretq` with a rewritten RIP (silently changes where user code resumes); a per-entry-path check instead of the mapping chokepoint (each new mapping path would have to remember it).
 
-**Runtime proof.** Nothing unprivileged can produce a non-canonical frame RIP, so the gate's slow path is proved by fault injection: `va_probe=top-page` on the cmdline makes `arch/x86_64/va_ceiling_probe.cpp` build a syscall TrapFrame with `rip = 2^47` and jump to the real Linux and native stub gates (exported labels), plus a ring-3 ELF that checks the ceiling through Linux `mmap`/`mremap` and runs a `syscall` that ends exactly at the ceiling. That ELF's last act is a fall-through to `0x7FFFFFFFF000`: an ordinary ring-3 #PF, which DuetOS answers with a `[task-kill]` for Linux processes. `tools/test/top-page-verdict.py` removes exactly that announced kill record (task `top-page-probe`, `#PF`, rip = cr2 = `0x7ffffffff000`, ending at its `reason=UserFault` finalization) and runs the unchanged strict verifier on the rest.
+**Runtime proof.** Nothing unprivileged can produce a non-canonical frame RIP, so the gate's slow path is proved by fault injection: `va_probe=top-page` on the cmdline makes `arch/x86_64/va_ceiling_probe.cpp` build a ring-3 TrapFrame with `rip = 2^47` and jump to both live ring-3 return gates (`linux_syscall_return_gate` in `subsystems/linux/syscall_entry.S` and `isr_user_return_gate` in `arch/x86_64/exceptions.S`), plus a ring-3 ELF that checks the ceiling through Linux `mmap`/`mremap` and runs a `syscall` that ends exactly at the ceiling. That ELF's last act is a fall-through to `0x7FFFFFFFF000`: an ordinary ring-3 #PF, which DuetOS answers with a `[task-kill]` for Linux processes. `tools/test/top-page-verdict.py` removes exactly that announced kill record (task `top-page-probe`, `#PF`, rip = cr2 = `0x7ffffffff000`, ending at its `reason=UserFault` finalization) and runs the unchanged strict verifier on the rest.
 
 Rejected:
 - Running the probe on every default boot. The expected kill fails `verify-boot-verdict.py`, which every profile uses; widening that verifier for all profiles would let a real kill through.
@@ -18337,3 +18337,179 @@ Rejected:
 - Tagging Local-line on-screen keys `Local` (L07's original output): an on-screen Ctrl+Alt+Del would then reach the SAK filter as a local keyboard chord, which is what LG ruled out.
 - Tagging every on-screen key `OnScreen` (LG's original sink): a key a drsh pointer pressed would then be dispatched on the Local line, which undoes L07's line attribution.
 - Keeping Ctrl+Alt+K and the v0 owner prompts open to Local-line on-screen keys: each side's check was the stricter one for its own path. A machine with only a pointer cannot lock the screen with the chord or type an elevation password on the on-screen keyboard; the taskbar/menu lock and a physical keyboard still work.
+
+### Managed (.NET) images are refused only on the executable path (2026-12-20, LG-clr-diagnostic)
+
+A non-empty COM descriptor (data directory 14) makes `PeValidate` / `PeStreamValidate` return `PeStatus::ManagedClrImage`, so spawn and `PEEXEC` name the reason instead of failing later on the `mscoree` import. `ParseHeaders` and `ParseHeadersWithLen` supply `reject_managed = false` (forwarded to `ClassifyPeDataDirs`), and only those two executable validators pass `true`. Import binding, TLS, the import walks and the DllLoad / SxS / preload paths keep native mapping and import-binding behavior: unresolved CLR imports hit generic miss handling returning `0` or load/init failure, and neither a dedicated CLR diagnostic nor a fault is guaranteed. This gap is tracked as a GAP in `wiki/subsystems/PE-Loader.md`. Pinned by `tests/host/test_pe_clr_diagnostic.cpp` and `tools/test/test-pe-clr-diagnostic-contract.py`.
+
+Rejected:
+- Rejecting managed images in every `ParseHeaders` caller: the bind, TLS and import-walk helpers then return early on a mixed-mode DLL that DllLoad has already mapped, which leaves its IAT unpatched instead of running the normal import-binding / miss-stub path.
+- Rejecting managed DLLs in DllLoad too: it turns a runtime/lazy CLR import miss into an immediate load failure for the whole importing process, a behaviour change to the DLL path that this executable diagnostic does not need.
+- Detecting managed images from the `mscoree.dll` import name: a native image may import `mscoree` (CLR hosting), so the import name is not a managed-image marker; directory 14 is.
+
+### D2D system reserve, swapchain image tracking, descriptor copies (2026-12-20, lane LG-vulkan-d2d)
+D2D: user-mode CreateTarget callers together may not take the last kD2dSystemReserveTargets (2) slots or kD2dSystemReservePixels (one 256x256 target) of the pool; only kernel-mode callers draw on it, and kernel-owned targets are not charged against the user cap. Rejected: raising the per-owner quota only, since two PIDs still fill the pool.
+Vulkan WSI: the kernel VkAcquireNextImageKHR keeps an acquired bitmask, so several images can be held at once; with all held it returns NotReady (timeout 0) or Timeout (GAP: there is no blocking wait for a present to free an image). This covers only the kernel-only scanout swapchains (VkCreateSwapchainKHR refuses any caller with a non-zero owner PID; the boot self-test is the only caller today). Apps use the ring-3 swapchain emulation in vulkan_1.c, which still hands out images round-robin with no tracking, ignores the timeout and accepts any present index (GAP there, Roadmap follow-up), so B56 is fixed for kernel swapchains only. VkUpdateDescriptorSets now applies VkCopyDescriptorSet entries (range-checked, all-or-nothing per copy) instead of ignoring them.
+Deferred (U22): the dynamic-state setters (depth bias, blend constants, line width, depth bounds, stencil masks) still drop their values. The soft rasterizer has no depth-bias or constant-colour-blend consumer, so recording the values alone would be dead state, and the setters live in graphics_vk.cpp, owned by lane L17.
+Correction on the stencil part: the stencil compare mask, write mask and reference DO have a live consumer (StencilOpState in vk_depth_rt.h, read by the raster paths), so those three setters are deferred only because of file ownership (L17), not for lack of a consumer. They now carry GAP markers and a Roadmap entry tracks the work; depth bias, blend constants, line width and depth bounds stay deferred for lack of a consumer.
+This entry supersedes the older w3s-b1 note that several processes together can still fill the D2D pool: user callers are now capped below a system reserve, and a user placement must leave a contiguous max-size run free of user targets so fragmentation cannot defeat the pixel reserve (the 14-slot user share is still global). The ring-3 vkUpdateDescriptorSets still drops copies (GAP in vulkan_1.c, no kVkOp carries them), so descriptor copies apply to kernel callers only. D2D kernel mode (user_mode=false) is used today only by D2dSyscallSelfTest. The VkUpdateDescriptorSets signature and VkCopyDescriptorSet live in graphics.h (owned by L17), so expect a merge conflict there.
+
+### SYSCALL is a Linux-ABI-only gate; LSTAR is never retargeted (2026-12-19, LG-x86-entry-cet)
+
+MSR_LSTAR holds `linux_syscall_entry` on every CPU. `SyscallRetargetForAbi` (meant to flip LSTAR to a second stub, `native_syscall_entry`, on ABI-crossing context switches) never had a caller, so a native or Win32 process that executed `syscall` ran the Linux dispatcher with Linux semantics: an NT system-call number in `rax` aliased a Linux one (0x55 is `creat`). Now `LinuxSyscallDispatch` asks `arch::SyscallInstrAbiPermitted(proc)` (kernel/arch/x86_64/syscall_msr.cpp) before any handler or trace and returns -ENOSYS to every process whose `abi_flavor` is not `kAbiLinux`. Native code and every Win32 DLL must enter through the DPL3 `int 0x80` gate instead. The x64 `user32.dll` did not: six calls (`SYS_GDI_CREATE_COMPAT_BITMAP`, `SYS_GDI_SET_DIBITS`, `SYS_GDI_DELETE_OBJECT`, `SYS_GDI_CREATE_CURSOR_RGBA`, `SYS_GDI_SET_CURSOR`, `SYS_GDI_CREATE_CURSOR`, used by LoadIcon/LoadCursor from `.rsrc`, SetCursor and DuetOsCreateCursor) issued `syscall` and so ran Linux handlers (174 = `create_module`, 175 = `init_module`); the gate would have turned them into -ENOSYS, so they now use `int $0x80`. `tools/test/test-win32-dll-no-syscall-instr-contract.py` fails on any `syscall` / `sysenter` instruction (or its raw `.byte` encoding) in an asm template or assembly file under `userland/libs`, `userland/libc`, `userland/native-apps` or `userland/shell`; the Linux ELF smokes under `userland/apps` are exempt. The retarget helper, the second stub and its C shim are deleted; the two stubs were byte-identical apart from the call target.
+
+Rejected:
+- Retargeting LSTAR per task on context switch: the runtime checker's LSTAR baseline reads any other value as a hijack and heals it, exec flips `abi_flavor` without a context switch (the next `syscall` would hit the wrong stub), and every CPU would need per-CPU "current LSTAR" state.
+- One common entry that dispatches native callers to `SyscallDispatch`: opens a second native ingress nobody uses. Fail-closed is reversible; that path can be added if a native fast path is ever wanted.
+- Killing the caller instead of -ENOSYS: a Linux kernel answers an unknown system call with -ENOSYS too, and the refusal has no side effect to contain.
+
+Scope: the gate covers 64-bit SYSCALL (IA32_LSTAR) only. Compat-mode SYSCALL goes through IA32_CSTAR, which DuetOS never programs (it reads 0). Intel raises #UD for SYSCALL outside 64-bit mode, but AMD (and KVM on an AMD host) jumps to CSTAR at CPL0 with the user RSP and GS still loaded, and any ring-3 process can reach compatibility mode by a far jump to the DPL3 32-bit code segment (`kUserCode32Selector`, 0x3B). That entry never reaches `LinuxSyscallDispatch`, so on AMD a compat-mode `syscall` is not refused with -ENOSYS: it faults at RIP 0 on a stack the caller chose. Open, see Roadmap "Compat-mode SYSCALL (IA32_CSTAR) has no entry".
+
+### IDT vector 0x2E stays DPL0; only 0x80 may carry a user gate (2026-12-19, LG-x86-entry-cet)
+
+`nt_syscall_entry` / `NtSyscallEntryDispatch` (the legacy NT `int 0x2E` path) stay unwired and vector 0x2E keeps its DPL0 gate, so a user `int 0x2E` takes #GP and the ring-3 fault path. `IdtVectorIsUserAbiGate` (kernel/arch/x86_64/idt.h) is the DPL3 allowlist, exactly {0x80}, and `IdtSetUserGate` asserts it. Reasons: 0x2E is also the remapped legacy IRQ14 vector (32 + 14), so a DPL3 gate there would let user code fake a device interrupt; the dispatcher translates the NT number but not the NT argument registers (r10, rdx, r8, r9, stack), so calls would run with wrong arguments; Microsoft's x64 ntdll uses `syscall` (Linux-only, see above), not `int 0x2E`, and DuetOS's own ntdll uses `int 0x80`; no in-tree binary issues it. Rejected: installing the NT stub at 0x2E with DPL3 (the IRQ14 collision alone rules it out), and deleting the NT stub (kept anchored for a future NT gate on a free vector with full argument translation).
+
+### Intel CET: entry landing pads now, the enable waits for CET hardware (2026-12-19, LG-x86-entry-cet)
+
+Every ring-0 entry the CPU reaches by a far transfer now opens with ENDBR64: all 256 IDT stubs and `nt_syscall_entry` already did, `linux_syscall_entry` (the LSTAR target) did not. `CetAuditKernelEntryLandingPads` (kernel/arch/x86_64/cet.cpp) checks all of them, `CetSelfTest` asserts the audit at boot (the `[cet] entry landing pads:` line reports 259 targets checked, 0 missing), `CetEnable` (and `mm/paging.cpp`'s compile-time-gated `DUETOS_KERNEL_HAS_ENDBR` IBT enablement path) refuse IBT when the audit finds a miss, and `IdtSetGate` / `IdtSetUserGate` refuse a handler without one.
+
+The kernel stays on `-fcf-protection=none` and `CetEnable` keeps no caller. Ruled out for now:
+- Flipping `-fcf-protection=branch` (+ `DUETOS_KERNEL_HAS_ENDBR`): the Rust leaf crates are built without `-Zcf-protection`, so a C++ indirect call into Rust has no landing pad and IBT would #CP; the flag alone only adds 4 bytes per function with nothing enforcing it.
+- Flipping CR4.CET with supervisor shadow stacks: kernel SS needs per-task SSP pages (shadow-stack PTE encoding), SSP save/restore tokens in the context switch, an `IA32_INTERRUPT_SSP_TABLE` for the IST vectors (2, 8, 18), extable fixups that keep the shadow stack in step with a rewritten RIP (an IRET to CPL0 checks the shadow-stack copy), and the KPTI exclusion (wiki/security/KPTI.md). None of it can be proven: the Node1 KVM guest reports `ss=absent ibt=absent` (QEMU 10.2.1 has no `cet-ss`/`cet-ibt` CPU features), QEMU TCG implements neither ("TCG doesn't support requested feature"), WHPX rejects the CET registers, and the AMD hosts have no IBT. Revisit on a CET-capable host (QEMU 11+ on a KVM with CET virtualization, or Intel Tiger Lake+ / AMD Zen 3+ hardware) and move the `DUETOS_KERNEL_HAS_ENDBR` block in `mm/paging.cpp` into `CetEnable` at the same time, so the IBT enable has one path with all its gates.
+
+### Web CSS match budget: page-wide pool, zero-step selectors keep matching, silent exhaustion (2026-12-20, LG-web-dom-css)
+
+Triage S12. Selector matching was budgeted per `Matches()` call only, so rules x elements x 20000 steps let a page peg the browser worker. `ComputeStylesBudgeted` now gives the author rules of one style pass a shared pool (`kMaxPageMatchSteps`, 2^24, hard-coded; measured ~134 ms `-O2` / ~534 ms `-O0` on host bench). Combinator hops, `:is()`/`:where()`/`:has()`, structural pseudo-class scans, and sibling/anchor walks draw from `MatchBudget`. A rule that requests a step after the pool reaches zero fails as a whole: `MatchBudget::exhausted` makes `Matches`/`MatchesPaged` return false, so a `:not(a b)` cannot fail open (spending the final available step can still match). Purely local compound rules (tag / `#id` / `.class` / `[attr]`, zero steps) keep matching after the pool is empty. UA rules never draw from it. The JS query family (`querySelector`, `querySelectorAll`, `matches`, `closest`) shares one `kMaxQueryMatchSteps` (2^20) pool per call, capped by and deducted from `Interp::stepBudget` (along with visited nodes) so JS query loops hit `ErrorCode::Timeout` instead of multiplying the CSS budget.
+
+Rejected:
+- The ledger's plan, "stop matching author selectors and fall back to UA styles, then log once": it would also drop the cheap simple rules that cost nothing, and css.cpp has no log channel, so exhaustion carries a `GAP:` marker instead of a log line.
+- A per-element budget: cost scales with the page's element count, which the page chooses.
+- A wall-clock limit: the style pass has no monotonic clock in host tests and a timer makes results nondeterministic.
+
+### vkWaitForFences polls with a timeout; the syscall waits in 10 ms slices (2026-12-20, L17-gpu-display)
+
+`VkWaitForFences` ignored its timeout and returned `Timeout` at once for an unsignalled fence, and `vulkan-1.dll` turned that into `VK_ERROR_INITIALIZATION_FAILED`. It now polls the fence bits under the ICD lock and yields between polls until the timeout, honours wait-all / wait-any, and the DLL returns `VK_TIMEOUT`. The syscall (op 62: `r10 = count | any << 32`, `rax = 0 error / 1 success / 2 timeout / 3 slice expired`) waits at most 10 ms per call and the DLL re-issues it, so a ring-3 waiter passes through the syscall return path (where a kill is delivered) at least every 10 ms.
+
+Rejected:
+- One kernel wait for the whole timeout: a `UINT64_MAX` wait would hold a task in the kernel where a kill cannot reach it.
+- A KEvent / timeline primitive now: it is the right end state (see GPU Implementation Notes, Vulkan WSI) but touches every signal site; submit is synchronous today, so a poll only matters across threads. Left as a GAP marker.
+- Keeping `Timeout` at once and fixing only the DLL mapping: a cross-thread waiter would spin in ring 3.
+
+### drivers/gpu restart serialisation: one bounded, recursive domain lock (2026-12-20, L17-gpu-display; owner decision #11)
+
+A driver-domain restart (`GpuShutdown` + `GpuInit`) ran with no lock while a compositor flush, a DPMS toggle or a modeset on another CPU drove the same controlq pages and scanout state. One owner-tracked recursive lock (`gpu_domain.{h,cpp}`) now covers the domain. Every acquire is bounded: the restart and `DisplaySetMode` wait up to 1 s (`kGpuDomainRestartBudgetNs`) and fail visibly; flush, DPMS and `GpuSnapshot` wait up to 250 ms (`kGpuDomainWaitBudgetNs`) and then fail visibly. Lock order is `CompositorLock` -> domain lock; nothing waits without a bound, so no deadlock is possible. In a panic the acquire is a single non-recursive attempt, and panic presentation skips retired-backing reclamation so halted peers cannot deadlock `g_frame_lock`. `Gpu(i)` must not be used after boot without the lock: readers use `GpuSnapshot`.
+
+Rejected:
+- Try-lock only on the compositor side (the first plan): a routine flush that loses the race by microseconds would drop a frame or veto a DPMS request; the owner asked for a bounded block instead.
+- A shared/exclusive rwlock with blocking readers: readers could starve the restart, and the restart would still need a bound.
+- Making the restart take `CompositorLock`: the heartbeat's restart would depend on the UI thread, and the shell's `domain restart` already holds it.
+- A per-call epoch counter: it cannot cover the modeset's multi-step teardown.
+- Letting the panic path steal the lock: the BSOD present would run over a half-written command; skipping the host present keeps serial output and loses only the on-screen copy.
+
+### DPMS is replayed after a restart or a modeset, not reset to On (2026-12-20, L17-gpu-display)
+
+A restart and a virtio-gpu modeset re-create the scanout enabled. `DpmsReapply()` pushes the bookkeeper's current low-power state back into the backends, so a display the user blanked stays blank. Only when a backend refuses does the bookkeeper move to On, because that is what the screen shows.
+
+Rejected:
+- Resetting the bookkeeper to On after every restart: the screen would light up on a background driver restart, and an idle-blanked display would silently wake.
+- Leaving the mismatch and special-casing "Off again" in `DpmsSetState`: every caller that reads `DpmsGet()` would still see a state the screen is not in.
+
+### Apple gmux MMIO backlight follows Linux, enabled by default (2026-12-20, L17-gpu-display; owner decision #20)
+
+The MMIO gmux (T2-era Macs) is implemented from Linux's `apple-gmux.c`: PORT_SELECT 0x0e, COMMAND_SEND 0x0f, big-endian data register, wait 200 x 100 us, and the fixed maximum 0xffff (Linux forces it for every MMIO gmux because some iMacs report a wrong value). Detection only reads; a write happens only through the clamped, floor-protected backlight set path. Host-tested against a fake window; not verified on Apple hardware.
+
+Rejected:
+- Reading the maximum from `GMUX_PORT_MAX_BRIGHTNESS` (the first plan): Linux documents that value as wrong on some machines.
+- A cmdline opt-in (`gmux.mmio=1`): the PIO and indexed flavours have none, and the probe writes nothing.
+- Requiring the `_CRS` memory length to be at least 16: Linux maps 16 bytes at the resource start whatever length the firmware declared, and a stricter check could refuse real machines.
+
+### Multi-head v0 is mirror-only, hot-plug is polled on the ui-ticker (2026-12-20, L17-gpu-display)
+
+Secondary virtio-gpu scanouts are bound to the primary's resource, so one flush presents to every head and the compositor is unchanged. The existing display-connector topology is the only head table. Topology changes run on the ui-ticker under `CompositorLock` (the topology has no lock of its own); a driver restart only raises a resync request. The host's display event is polled every 50 ms slice (one MMIO read).
+
+Rejected:
+- Extended / span desktop now: it needs a per-head framebuffer or one wide resource with per-head rects, plus window-to-head placement in the compositor. Kept as a Roadmap residual and a GAP marker at the mirror bind.
+- The config-change interrupt instead of a poll: virtio-gpu has no IRQ path in this driver yet (completion is polled too), and an IRQ handler must not take the domain lock.
+- A virtio-only head list beside the topology: two sources of truth for Settings and for primary election.
+- Syncing heads directly from `GpuInit` on a restart: the heartbeat thread would mutate the topology while the ui thread reads it.
+
+### GPU next-session handoff prompts retired (2026-12-20, L17-gpu-display)
+
+`docs/handoff/gpu-driver-next-session.md` is deleted. The next-gate list lives in the "Open gates (index)" section of GPU Implementation Notes, beside the prior art it refers to, and is edited when a gate lands.
+
+Rejected:
+- Keeping a refreshed handoff file: it had already gone stale once (a not-started driver, a dead branch), and a second copy of the gate list drifts from the wiki.
+
+## Linux file timestamps live in the fs::file_times overlay, path-keyed per process root
+
+Lane L10, `linux-subsystem-syscalls:stat-no-timestamps`. Linux `stat` reported 0 for every `st_*tim` and `utimensat` and its siblings validated and then forgot the request. The times now go into the existing `fs::file_times` overlay (the same table Win32 SetFileTime uses), which every stat entry point and `statx` read back; writes, creates, truncates and renames maintain it, and `kFileTimesCap` rose from 48 to 256 so a make tree's sources and objects stay resident.
+
+Rows use a new key kind, `kKindLinuxPath`: {process root identity, canonical root-jailed Linux path}, compared case-sensitively, with `creation` holding ctime. Rejected: (a) a backend-object key shared with the Win32 rows (`FileTimesForProcess` shape), which would make a Linux write visible to Win32 `GetFileTime` and remove root aliasing, because it needs a resolver from a canonical Linux path to the FAT32 / RamVol / DuetFS / NTFS identity that does not exist yet and each backend names its fd path differently (FAT32 fds carry a volume-relative leaf). The cost is the recorded GAP: Win32 and Linux times for one file are separate rows, hard links keep one row per name, and a directory rename does not carry its children. (b) Per-backend persistent times, which need on-disk format work for DuetFS and RamVol; the overlay is boot-session only. (c) Keying by (st_dev, st_ino), because FAT32 and RamVol inode numbers are not stable across the paths a file is reached by.
+
+Rejected for ctime: mirroring mtime (it moves backwards after `utimensat` to an old date, which breaks backup tools). The row's `creation` slot holds the change time, set to now on every store, write and create.
+
+### PE reloc block validation has one classifier and one walker (2026-12-20, L09-win32-loader-subsystem)
+
+`kernel/loader/pe_reloc_block.h` holds `ClassifyPeRelocBlock` and the file-bytes walker `PeWalkRelocBlocks`. Three of the four inline copies had drifted to testing the size before the all-zero terminator, so a `.reloc` directory whose size covered trailing zero padding was rejected on the file-bytes paths but accepted on the mapped path. Odd `SizeOfBlock` is rejected on every path. That is a deliberate deviation from Windows, which truncates the entry count; revisit only if a real image needs it.
+
+Rejected:
+- Per-walker inline checks: they drift, and a host test of a helper that the kernel loop does not call proves nothing.
+- Tolerating odd sizes by truncation (the Windows behaviour): the mapped path already rejected them, and one verdict across paths matters more than matching a malformed-image quirk.
+
+### Fallback thunks for access-decision and RNG APIs fail closed (2026-12-20, L09-win32-loader-subsystem)
+
+A thunk row for `AccessCheck*`, `CheckTokenMembership`, `PrivilegeCheck` or `SystemFunction036` / `RtlGenRandom` / `CryptGenRandom` may only route to a FALSE/0 returner, and an NTSTATUS-shaped RNG (`BCryptGenRandom`) may never route to 0 (STATUS_SUCCESS). A constant thunk cannot write the verdict or fill the buffer, so TRUE told the caller to trust uninitialised memory. Enforced at compile time (`SecurityFallbacksFailClosed` in `thunks.cpp`) and by `test_thunk_retirement_policy`, which scans the table text.
+
+Rejected:
+- Closest-shape success pins, even as dead fallbacks: the row is reachable whenever a PE64 spawns without advapi32.dll preloaded.
+- A new hand-assembled FALSE + `SetLastError(ERROR_ACCESS_DENIED)` thunk: wrong bytes there would corrupt every caller that reaches it; the missing last error is a recorded GAP instead.
+- Flipping `AdjustTokenPrivileges`: it grants nothing (kernel cap gates are authoritative) and SeDebugPrivilege-enabling apps rely on its success.
+
+### One __C_specific_handler (SEH) (2026-12-20, L09-win32-loader-subsystem)
+
+The x64 personality routine exists once, in ntdll (`ntdll_dispatch.c`). `vcruntime140.dll`, `msvcrt.dll` and `ucrtbase.dll` export it as PE forwarders (`/export:__C_specific_handler=ntdll.__C_specific_handler`). ucrtbase lacked the forwarder, so an image importing `ucrtbase.dll!__C_specific_handler` bound the kernel thunk fallback, which returns ExceptionContinueSearch and skips every `__except` and `__finally`. Thunk fallback rows for the name may only be `kOffPinReturn1`.
+
+Rejected:
+- Per-DLL walker copies: two walkers drift, and the ntdll one is the one the dispatcher is tested against.
+- A 0 pin (ExceptionContinueExecution): re-runs the faulting instruction forever.
+- Deleting the dead fallback rows: a miss would land on the miss-logger, whose return value is not a valid disposition. (The msvcrt rows were deleted earlier for loudness; the ucrtbase and api-set rows stay because those names are also reached by the api-set heuristic.)
+
+Enforced by `tools/test/check-seh-handler-routing.sh` (ctest `seh_handler_routing`) and the `seh_try_ucrt_pe` smoke.
+
+
+### Win32 runtime static TLS vs thread creation: a layout gate, not a lock (2026-12-20, L09-win32-loader-subsystem)
+
+`PeSetupRuntimeDllTls` and `PeRollbackRuntimeDllTls` bracket themselves with a seqlock-style `{gen, busy}` gate (`proc/tls_layout_gate.h`) under `Process::static_tls_lock`. A creating Win32 thread snapshots `gen` while the gate is idle, builds its TLS, and commits (stores its row generation in `win32_thread_tls_commit_gen`) only if `gen` is unchanged; otherwise it unmaps the build and rebuilds. The loader's fix-up set is `live and (committed or not creating)`. No lock is held across `SchedCreateUserPrepared`, and `static_tls_lock` and `win32_thread_lock` are taken one after the other, never nested.
+
+Rejected:
+- Holding `dll_load_lock` across `SchedCreateUserPrepared`: it inverts the loader's `vm_transaction_lock -> dll_load_lock` order.
+- Having the loader wait for `creating` threads: unbounded, and deadlock-prone when a creator waits on `vm_transaction_lock`.
+- Flipping `creating` inside the prepare callback with a fixed retry count: it nests `static_tls_lock -> win32_thread_lock` and still leaves the window between task publication and the flip.
+
+### Registry hive on the DuetFS system volume when there is no FAT32 volume 0 (2026-12-20, L09-win32-loader-subsystem)
+
+Owner decision OD-15. The hive store is FAT32 volume 0 when mounted, otherwise the DuetFS system volume: the single on-disk DuetFS mount that carries `/etc/installed`. The DuetFS backend sits behind a `HiveFileOps` table (`registry_hive_store.h`) registered at boot, and its replace (`HiveReplaceViaFileOps`) keeps the FAT32 contract: a staging file whose bytes differ is never truncated, an identical one is promoted without a rewrite, and the old hive is unlinked only after the staging copy verifies, so a crash before the rename leaves the recovery copy load already handles. Only the store kind is latched in `registry_hive.cpp`, while the DuetFS system-volume resolver (`registry_hive_sysvol.cpp`) additionally latches the resolved volume's `(mount_handle, BlockDeviceGeneration)` on first resolution and verifies it on every re-resolve and I/O operation so a replacement disk reusing the same numeric handle cannot substitute for the system volume. A store that appears after load is adopted only while it holds no hive file. With no store, `RegFlushKey` / `NtFlushKey` return `STATUS_REGISTRY_IO_FAILED`.
+
+Rejected:
+- DuetFS first with a FAT32 migration: a new migration path and test matrix for no gain on installs that already persist.
+- `STATUS_SUCCESS` from a flush on a volatile registry (Windows-like for volatile keys): it claims durability that does not exist. Risk accepted: an installer that checks the flush result fails on a ramfs-only live boot.
+- Picking the first of two installed DuetFS volumes: it could write one install's hive onto another; no store is chosen instead.
+- Caching the volume pointer for the boot: a removable FAT32 volume 0 that unmounts would leave it dangling.
+
+### Win32 PAGE_NOACCESS and armed PAGE_GUARD are supervisor-only present leaves (2026-12-20, L09-win32-loader-subsystem)
+
+x86-64 has no "not readable" PTE bit, so the old mapping (Present + User, Writable dropped) let ring 3 read both kinds of page. They are now a Present leaf with kPageUser and kPageWritable cleared and NX set (`mm::UserPteFlagsForNoAccess`, applied by `AddressSpaceProtectUserPageNoAccess`). The frame stays in the owned-frame ledger, so unmap, decommit and teardown are unchanged. Every ring-3 access faults with P=1. The user-fault resolver already returns NotHandled for a non-User leaf, so the leaf is never demand-filled, and stack growth only acts on not-present faults. The kernel's user-copy walkers require Present + User, so a syscall cannot read the page either. The #PF path already offers every ring-3 fault to `Win32VmapPageGuardClear`, so reads reach the one-shot guard clear without a traps.cpp change. The policy table lives in `subsystems/win32/win32_page_prot.h`.
+
+Rejected:
+- A not-present leaf carrying a software marker bit (the critique's plan): every one of the roughly 110 `kPagePresent` tests in `address_space.cpp` and `paging.cpp` would need an audit for "owns a frame" against "the CPU may cache it". The demand-fill, file-fill and stack-growth paths would treat the leaf as empty, and the Linux PROT_NONE path would have to be gated in traps.cpp. It also puts a live frame address in a not-present PTE.
+- Protection keys (PKU): not present on every target CPU, and they need per-thread PKRU switching.
+- Decommitting the page and stashing its contents: a copy on every arm and every clear.
+
+### Win32 DPI awareness is a kernel-held per-process value with its own syscall (2026-12-20, L09-win32-loader-subsystem)
+
+user32 and shcore must give the same answer, and Windows lets a process set its awareness once. A DLL-private global can model neither: shcore defaulted to per-monitor aware, so a manifest-less PE was told it was scaled, and user32's setter was invisible to shcore. The value is now one byte on `core::Process` (`win32_dpi_state`: value in the low two bits, locked bit 7). `SpawnPeCommon` seeds it from the parsed manifest. It is read and compare-and-swapped through the new `SYS_WIN32_DPI_AWARENESS` (246). The syscall is unprivileged because it touches only the caller's own state. The handler reads only the low 32 bits of op and value, since PE32 callers leave the upper halves undefined.
+
+Rejected:
+- New selectors on `SYS_COMPAT_QUERY` (206): that syscall is read-only and keyed to the app-compat sidecar, and set-once semantics would add write behaviour to a query.
+- A PEB or shared-page field written by userland: set-once across threads and across two DLLs needs an atomic compare-and-swap that the kernel owns. A userland flag lets a racing second Set* win.
+- Keeping the DLL globals and syncing them: two copies of one fact always drift (CLAUDE.md rule 6).

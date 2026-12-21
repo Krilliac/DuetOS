@@ -4,6 +4,8 @@
 #include "arch/x86_64/serial.h"
 #include "drivers/video/display_info.h"
 #include "log/klog.h"
+#include "sched/sched.h"
+#include "time/timekeeper.h"
 #include "util/soft_float.h"
 
 /*
@@ -98,6 +100,22 @@ bool SelftestFail(const char* what, u64 detail)
 {
     KLOG_WARN_V("subsystems/graphics", what, detail);
     return false;
+}
+
+// Cross-thread fence leg. The worker is a process-null kernel thread, so it
+// shares the boot self-test's owner PID (0) and may signal its fence. The
+// statics are written by the self-test before SchedCreate and read by the
+// worker; `done` is the only field the worker writes.
+VkQueue g_xthread_queue = 0;
+VkFence g_xthread_fence = 0;
+u32 g_xthread_done = 0;
+
+void CrossThreadSignalWorker(void*)
+{
+    // One 100 Hz tick (~10 ms): the waiter is already polling by then.
+    ::duetos::sched::SchedSleepTicks(1);
+    (void)VkQueueSubmit(g_xthread_queue, 0, nullptr, g_xthread_fence);
+    __atomic_store_n(&g_xthread_done, 1u, __ATOMIC_RELEASE);
 }
 
 bool RunCanonicalLifecycle()
@@ -353,6 +371,52 @@ bool RunCanonicalLifecycle()
         return SelftestFail("[selftest:graphics] vkCreateFence(signalled=true) failed", 0);
     if (VkGetFenceStatus(dev, pre_signalled) != VkResult::Success)
         return SelftestFail("[selftest:graphics] pre-signalled fence reported NotReady", 0);
+    // waitAll=false is satisfied by any one signalled fence; waitAll=true
+    // is not. `fence` is unsignalled here, `pre_signalled` is signalled.
+    {
+        const VkFence pair[2] = {fence, pre_signalled};
+        if (VkWaitForFences(dev, 2, pair, 0, /*wait_all=*/false) != VkResult::Success)
+            return SelftestFail("[selftest:graphics] wait-any with one signalled fence did not succeed", 0);
+        if (VkWaitForFences(dev, 2, pair, 0, /*wait_all=*/true) != VkResult::Timeout)
+            return SelftestFail("[selftest:graphics] wait-all with one unsignalled fence did not Timeout", 0);
+    }
+    // A finite timeout must actually be waited out, not answered at once.
+    // Skipped without a live clock: the iteration backstop is not a boot-time
+    // budget and the elapsed check could not be evaluated anyway.
+    if (const u64 t0 = ::duetos::time::MonotonicNs(); t0 != 0)
+    {
+        constexpr u64 kWaitNs = 20ull * 1000ull * 1000ull;
+        if (VkWaitForFences(dev, 1, &fence, kWaitNs) != VkResult::Timeout)
+            return SelftestFail("[selftest:graphics] timed wait on unsignalled fence did not Timeout", 0);
+        const u64 t1 = ::duetos::time::MonotonicNs();
+        if (t1 < t0 || (t1 - t0) < kWaitNs)
+            return SelftestFail("[selftest:graphics] timed fence wait returned before its timeout", t1 - t0);
+
+        // Cross-thread signal: a second kernel thread submits with `fence`
+        // about one tick from now; the waiter must see it well inside its
+        // timeout. A wait that never re-polls would report Timeout here.
+        constexpr u64 kCrossWaitNs = 2000ull * 1000ull * 1000ull;
+        g_xthread_queue = queue;
+        g_xthread_fence = fence;
+        __atomic_store_n(&g_xthread_done, 0u, __ATOMIC_RELEASE);
+        if (!::duetos::sched::SchedCreate(CrossThreadSignalWorker, nullptr, "vk-fence-signal").created)
+            return SelftestFail("[selftest:graphics] could not spawn the fence-signal worker", 0);
+        const u64 c0 = ::duetos::time::MonotonicNs();
+        const VkResult cross = VkWaitForFences(dev, 1, &fence, kCrossWaitNs);
+        const u64 c1 = ::duetos::time::MonotonicNs();
+        // Join the worker before any failure return: it holds `queue`/`fence`.
+        for (u32 i = 0; i < 500 && __atomic_load_n(&g_xthread_done, __ATOMIC_ACQUIRE) == 0; ++i)
+            ::duetos::sched::SchedSleepTicks(1);
+        if (__atomic_load_n(&g_xthread_done, __ATOMIC_ACQUIRE) == 0)
+            return SelftestFail("[selftest:graphics] fence-signal worker never finished", 0);
+        if (cross != VkResult::Success)
+            return SelftestFail("[selftest:graphics] fence signalled on another thread did not wake the waiter",
+                                static_cast<u64>(cross));
+        if (c1 < c0 || (c1 - c0) >= kCrossWaitNs)
+            return SelftestFail("[selftest:graphics] cross-thread fence wait used its whole timeout", c1 - c0);
+        if (VkResetFences(dev, 1, &fence) != VkResult::Success)
+            return SelftestFail("[selftest:graphics] vkResetFences after cross-thread wait failed", 0);
+    }
     VkDestroyFence(dev, pre_signalled);
     if (VkQueueWaitIdle(queue) != VkResult::Success)
         return SelftestFail("[selftest:graphics] vkQueueWaitIdle failed", 0);

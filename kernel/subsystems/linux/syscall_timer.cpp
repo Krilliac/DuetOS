@@ -45,7 +45,8 @@
  * CLOCK_BOOTTIME timer has the S3 sleep total subtracted
  * (LinuxTimerAbsBoottimeToMono); a BOOTTIME timer pending across a sleep is
  * not pulled earlier (GAP in signal_source_rules.h). A thread-CPU timer only advances while its thread runs,
- * so it is checked when that thread returns from a syscall.
+ * so it is checked when that thread returns to user mode: from a
+ * syscall, or from an IRQ once the tick path flags it (LinuxThreadCpuWorkDue).
  *
  * Notification: sigev_notify is validated like Linux good_sigevent().
  * SIGEV_NONE arms a timer that never raises a signal. SIGEV_THREAD is

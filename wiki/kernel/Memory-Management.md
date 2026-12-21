@@ -326,8 +326,8 @@ true, preserving `PagingSelfTest` before BSP per-CPU init):
   `tools/test/test-user-va-ceiling-contract.py` rejects a re-introduced
   literal copy of either limit.
 - **Ring-3 return gate (defence in depth):** every trap-frame return to
-  ring 3 (Linux `syscall_entry.S`, native `native_syscall_entry.S`, NT
-  `nt_syscall_entry.S`, `isr_common`) checks `frame->rip` bits 63..47
+  ring 3 (the SYSCALL entry `syscall_entry.S`, NT `nt_syscall_entry.S`,
+  `isr_common`) checks `frame->rip` bits 63..47
   before `swapgs` (`mm::IsCanonicalUserReturnRip`). A bad RIP goes to
   `UserReturnNonCanonicalRip` (`arch/x86_64/traps.cpp`): SIGSEGV with
   `SI_KERNEL` for a Linux process when its handler lands at a canonical
@@ -338,11 +338,13 @@ true, preserving `PagingSelfTest` before BSP per-CPU init):
   RSP outside the canonical user half with `BpError::InvalidAddress`).
   The slow path is exercised by fault injection instead: with
   `va_probe=top-page` on the cmdline, `arch/x86_64/va_ceiling_probe.cpp`
-  enters the Linux and the native syscall stubs' gates (exported as
-  `linux_syscall_return_gate` / `native_syscall_return_gate`) with
-  `frame->rip = 2^47`. The Linux leg must reach its SIGSEGV handler in
-  ring 3 (`si_code = SI_KERNEL`, `uc_mcontext.rip = 2^47`); the native leg
-  has no handler and must be cancelled (`reason=UserFault`). The same run
+  enters both live ring-3 return gates — the Linux SYSCALL stub
+  (`linux_syscall_return_gate` in `subsystems/linux/syscall_entry.S`) and
+  the shared IDT/native `int 0x80` return gate (`isr_user_return_gate` in
+  `arch/x86_64/exceptions.S`) — with `frame->rip = 2^47`. The Linux leg
+  must reach its SIGSEGV handler in ring 3 (`si_code = SI_KERNEL`,
+  `uc_mcontext.rip = 2^47`); the native leg has no handler and must be
+  cancelled (`reason=UserFault`). The same run
   puts a `syscall` in the last two bytes below the ceiling: the CPU's
   return RIP is `0x7FFFFFFFF000`, canonical, and the fall-through is an
   ordinary ring-3 #PF. The first-entry paths in `usermode.S` (`EnterUserMode*`)
@@ -499,18 +501,19 @@ slices land.
   reverse map (`// GAP:` in `PageCacheNoteFileTruncate`, deep-pass
   A-B22).
 - **Ring-3 return-gate slow path is runtime-tested only by an opt-in
-  probe, and only on two of the four stubs.** The canonical RIP check in
-  every return stub runs on every return (its fast path), but
-  `UserReturnNonCanonicalRip` runs only when a frame writer produces a
-  non-canonical RIP, and none can today. `va_probe=top-page`
-  (`tools/test/top-page-syscall-smoke.sh`, CI `tool-smokes`) injects one
-  on the Linux and the native syscall stubs; the NT stub
-  (`nt_syscall_entry.S`) and `isr_common` are covered statically only
+  probe, covering both live gates (`linux_syscall_entry` and `isr_common`).**
+  The canonical RIP check in every return path runs on every return (its
+  fast path), but `UserReturnNonCanonicalRip` runs only when a frame
+  writer produces a non-canonical RIP, and none can today.
+  `va_probe=top-page` (`tools/test/top-page-syscall-smoke.sh`, CI
+  `tool-smokes`) injects one on both live ring-3 return gates
+  (`linux_syscall_return_gate` and `isr_user_return_gate`); the unwired
+  DPL0 NT stub (`nt_syscall_entry.S`) is covered statically only
   (`tools/test/test-user-va-ceiling-contract.py`, the predicate host test
   `test_uaccess_pe32_bounds`). The probe is not part of the default boot,
   because its top-page leg ends in a deliberate `[task-kill]` that only
-  `tools/test/top-page-verdict.py` tolerates. Revisit with the NT and
-  `isr_common` legs when a new frame writer lands there.
+  `tools/test/top-page-verdict.py` tolerates. Revisit with an NT leg if
+  `nt_syscall_entry.S` is ever wired to a user-callable vector.
 - **A Linux process gets no SIGSEGV for a plain ring-3 #PF.** Only the
   return-RIP gate (SI_KERNEL) and the file-mapping SIGBUS path call
   `LinuxSignalForceFault`; any other ring-3 #PF kills the task, so a

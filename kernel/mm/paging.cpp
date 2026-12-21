@@ -42,6 +42,7 @@
 #include "mm/user_pte_walk.h"
 
 #include "acpi/acpi.h"
+#include "arch/x86_64/cet.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/cpu_info.h"
 #include "arch/x86_64/serial.h"
@@ -283,8 +284,10 @@ void EnableKernelProtectionBitsImpl(bool emit_log)
     //
     // IBT only, for now. Shadow stacks (CET_SS) need per-task
     // SHSTK allocation + context-switch plumbing; separate slice.
+    // Also require the ring-0 entry landing-pad audit to pass so
+    // flipping DUETOS_KERNEL_HAS_ENDBR can never bypass it.
 #if defined(DUETOS_KERNEL_HAS_ENDBR)
-    if ((leaf7_edx & kCpuidLeaf7Edx_CetIbt) != 0)
+    if ((leaf7_edx & kCpuidLeaf7Edx_CetIbt) != 0 && arch::CetAuditKernelEntryLandingPads().missing == 0)
     {
         const u64 s_cet = ReadMsr(kIa32_S_Cet);
         WriteMsr(kIa32_S_Cet, s_cet | kCetMsr_EndbrEn);

@@ -75,6 +75,10 @@ set(DUETOS_KERNEL_C_FLAGS
     # DUETOS_KERNEL_HAS_ENDBR define just below to opt the build
     # in; CetEnable's `#if defined(DUETOS_KERNEL_HAS_ENDBR)` gate
     # will then set ENDBR_EN safely.
+    # GAP: the Rust leaf crates (cmake/DuetOSRust.cmake) must get
+    # `-Zcf-protection=branch` in the same change, or every C++
+    # indirect call into Rust lacks a landing pad. The asm entries
+    # already carry ENDBR64 (CetAuditKernelEntryLandingPads).
     -fcf-protection=none
     # When the build flag above flips to `-fcf-protection=branch`,
     # also flip this define so CetEnable knows it can set

@@ -36,6 +36,7 @@
 #include "mm/page.h"
 #include "mm/paging.h"
 #include "proc/process.h"
+#include "sched/sched.h"
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/graphics/graphics_vk_internal.h"
 #include "subsystems/graphics/graphics_vk_spirv.h"
@@ -51,6 +52,7 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace
@@ -260,6 +262,17 @@ u64 MonotonicNs()
 
 } // namespace duetos::time
 
+// VkWaitForFences yields between polls.
+namespace duetos::sched
+{
+
+void SchedYield()
+{
+    std::this_thread::yield();
+}
+
+} // namespace duetos::sched
+
 namespace duetos::drivers::gpu
 {
 
@@ -272,6 +285,18 @@ const GpuInfo& Gpu(u64)
 {
     static const GpuInfo kEmpty{};
     return kEmpty;
+}
+
+// GpuSnapshot is the lock-checked reader the kernel uses outside GpuInit;
+// here it reads the same fake table.
+bool GpuSnapshot(u64 index, GpuInfo* out, u64* count_out)
+{
+    if (count_out != nullptr)
+        *count_out = GpuCount();
+    if (out == nullptr || index >= GpuCount())
+        return false;
+    *out = Gpu(index);
+    return true;
 }
 
 } // namespace duetos::drivers::gpu
@@ -1636,6 +1661,225 @@ void TestOutOfBoundsUboAndSamplerFailSafe()
     CheckZeroLeaks(live_before);
 }
 
+
+// ---------------------------------------------------------------------------
+// LG-vulkan-d2d: swapchain tracks every acquired image (B56) and
+// VkUpdateDescriptorSets applies descriptor copies (B57).
+// ---------------------------------------------------------------------------
+void TestSwapchainMultiAcquire()
+{
+    const int64_t live_before = g_live_kmallocs.load();
+    VkTestEnv env;
+    env.Init();
+    gfx::VkSurfaceKHR surface = 0;
+    EXPECT_TRUE(gfx::VkCreateDuetSurfaceKHR(env.inst, &surface) == gfx::VkResult::Success);
+    gfx::VkSwapchainKHR sc = 0;
+    EXPECT_TRUE(gfx::VkCreateSwapchainKHR(env.dev, surface, 3u, gfx::VkExtent2D{1, 1}, &sc) == gfx::VkResult::Success);
+
+    // Invalid sync handles must fail BEFORE committing acquired_mask or counters.
+    gfx::VkFence fence = 0;
+    gfx::VkSemaphore sem = 0;
+    EXPECT_TRUE(gfx::VkCreateFence(env.dev, false, &fence) == gfx::VkResult::Success);
+    EXPECT_TRUE(gfx::VkCreateSemaphore(env.dev, &sem) == gfx::VkResult::Success);
+    const u32 acq_before_bad = gfx::internal::g_swapchain_acquires;
+    u32 bad_idx = 77u;
+    EXPECT_TRUE(gfx::VkAcquireNextImageKHR(env.dev, sc, 0, 0, 0xDEADBEEFull, &bad_idx) ==
+                gfx::VkResult::ErrorInitializationFailed);
+    EXPECT_TRUE(gfx::VkAcquireNextImageKHR(env.dev, sc, 0, 0xDEADBEEFull, 0, &bad_idx) ==
+                gfx::VkResult::ErrorInitializationFailed);
+    EXPECT_EQ(bad_idx, 77u);
+    EXPECT_EQ(gfx::internal::g_swapchain_acquires, acq_before_bad);
+
+    // Acquire A, acquire B, present A, present B: both must succeed.
+    u32 a = 99, b = 99, c = 99;
+    EXPECT_TRUE(gfx::VkAcquireNextImageKHR(env.dev, sc, 0, sem, fence, &a) == gfx::VkResult::Success);
+    EXPECT_TRUE(gfx::VkGetFenceStatus(env.dev, fence) == gfx::VkResult::Success);
+    EXPECT_TRUE(gfx::internal::ConsumeSemaphoreInternal(sem));
+    EXPECT_TRUE(gfx::VkResetFences(env.dev, 1u, &fence) == gfx::VkResult::Success);
+    EXPECT_TRUE(gfx::VkAcquireNextImageKHR(env.dev, sc, 0, 0, 0, &b) == gfx::VkResult::Success);
+    EXPECT_TRUE(a != b);
+    EXPECT_TRUE(gfx::VkQueuePresentKHR(env.queue, sc, a) == gfx::VkResult::Success);
+    // A is released; presenting it again without a new acquire must fail.
+    EXPECT_TRUE(gfx::VkQueuePresentKHR(env.queue, sc, a) == gfx::VkResult::ErrorInitializationFailed);
+    EXPECT_TRUE(gfx::VkQueuePresentKHR(env.queue, sc, b) == gfx::VkResult::Success);
+
+    // Hold all three images: a fourth acquire has nothing to hand out and must
+    // leave output, fence, semaphore, and acquire counter unchanged.
+    u32 held[3] = {};
+    for (u32 i = 0; i < 3u; ++i)
+        EXPECT_TRUE(gfx::VkAcquireNextImageKHR(env.dev, sc, 0, 0, 0, &held[i]) == gfx::VkResult::Success);
+    EXPECT_TRUE(held[0] != held[1] && held[1] != held[2] && held[0] != held[2]);
+    const u32 acq_before_full = gfx::internal::g_swapchain_acquires;
+    c = 88u;
+    EXPECT_TRUE(gfx::VkAcquireNextImageKHR(env.dev, sc, 0, sem, fence, &c) == gfx::VkResult::NotReady);
+    EXPECT_EQ(c, 88u);
+    EXPECT_TRUE(gfx::VkGetFenceStatus(env.dev, fence) == gfx::VkResult::NotReady);
+    EXPECT_FALSE(gfx::internal::SemaphoreIsSignalled(sem));
+    EXPECT_EQ(gfx::internal::g_swapchain_acquires, acq_before_full);
+    EXPECT_TRUE(gfx::VkAcquireNextImageKHR(env.dev, sc, 1000000u, sem, fence, &c) == gfx::VkResult::Timeout);
+    EXPECT_EQ(c, 88u);
+    EXPECT_TRUE(gfx::VkGetFenceStatus(env.dev, fence) == gfx::VkResult::NotReady);
+    EXPECT_FALSE(gfx::internal::SemaphoreIsSignalled(sem));
+    EXPECT_EQ(gfx::internal::g_swapchain_acquires, acq_before_full);
+
+    // Presenting one frees exactly that image for the next acquire.
+    EXPECT_TRUE(gfx::VkQueuePresentKHR(env.queue, sc, held[1]) == gfx::VkResult::Success);
+    EXPECT_TRUE(gfx::VkAcquireNextImageKHR(env.dev, sc, 0, 0, 0, &c) == gfx::VkResult::Success);
+    EXPECT_EQ(c, held[1]);
+
+    // Destroying a swapchain while all 3 images are held and recreating it must
+    // start with a clean acquired_mask (all 3 images acquirable again).
+    gfx::VkDestroySwapchainKHR(env.dev, sc);
+    gfx::VkSwapchainKHR sc2 = 0;
+    EXPECT_TRUE(gfx::VkCreateSwapchainKHR(env.dev, surface, 3u, gfx::VkExtent2D{1, 1}, &sc2) == gfx::VkResult::Success);
+    for (u32 i = 0; i < 3u; ++i)
+        EXPECT_TRUE(gfx::VkAcquireNextImageKHR(env.dev, sc2, 0, 0, 0, &held[i]) == gfx::VkResult::Success);
+    EXPECT_TRUE(held[0] != held[1] && held[1] != held[2] && held[0] != held[2]);
+    gfx::VkDestroySwapchainKHR(env.dev, sc2);
+
+    gfx::VkDestroySemaphore(env.dev, sem);
+    gfx::VkDestroyFence(env.dev, fence);
+    gfx::VkDestroySurfaceKHR(env.inst, surface);
+    env.Destroy();
+    CheckZeroLeaks(live_before);
+}
+
+void TestDescriptorCopies()
+{
+    const int64_t live_before = g_live_kmallocs.load();
+    auto proc_a = std::make_unique<duetos::core::Process>();
+    auto proc_b = std::make_unique<duetos::core::Process>();
+    proc_a->pid = 41u;
+    proc_b->pid = 42u;
+    g_host_current_process = proc_a.get();
+
+    VkTestEnv env;
+    env.Init();
+    // Compatible layout: bindings 0,2 = UniformBuffer; bindings 1,3 = CombinedImageSampler.
+    const gfx::VkDescriptorSetLayoutBinding bind[4] = {
+        {0u, gfx::VkDescriptorType::UniformBuffer, 1u, 0xFFu},
+        {1u, gfx::VkDescriptorType::CombinedImageSampler, 1u, 0xFFu},
+        {2u, gfx::VkDescriptorType::UniformBuffer, 1u, 0xFFu},
+        {3u, gfx::VkDescriptorType::CombinedImageSampler, 1u, 0xFFu},
+    };
+    gfx::VkDescriptorSetLayout dsl = 0;
+    EXPECT_TRUE(gfx::VkCreateDescriptorSetLayout(env.dev, 4u, bind, &dsl) == gfx::VkResult::Success);
+    // Homogeneous UBO layout for overlapping self-copy (forward & backward).
+    const gfx::VkDescriptorSetLayoutBinding ubo_bind[3] = {
+        {0u, gfx::VkDescriptorType::UniformBuffer, 1u, 0xFFu},
+        {1u, gfx::VkDescriptorType::UniformBuffer, 1u, 0xFFu},
+        {2u, gfx::VkDescriptorType::UniformBuffer, 1u, 0xFFu},
+    };
+    gfx::VkDescriptorSetLayout ubo_dsl = 0;
+    EXPECT_TRUE(gfx::VkCreateDescriptorSetLayout(env.dev, 3u, ubo_bind, &ubo_dsl) == gfx::VkResult::Success);
+
+    const gfx::VkDescriptorPoolSize psz[2] = {{gfx::VkDescriptorType::UniformBuffer, 8u},
+                                              {gfx::VkDescriptorType::CombinedImageSampler, 8u}};
+    gfx::VkDescriptorPool dpool = 0;
+    EXPECT_TRUE(gfx::VkCreateDescriptorPool(env.dev, 4u, 2u, psz, &dpool) == gfx::VkResult::Success);
+    gfx::VkDescriptorSetLayout layouts[4] = {dsl, dsl, ubo_dsl, dsl};
+    gfx::VkDescriptorSet sets[4]{};
+    EXPECT_TRUE(gfx::VkAllocateDescriptorSets(env.dev, dpool, 4u, layouts, sets) == gfx::VkResult::Success);
+
+    // Destroy layouts after allocating sets: snapshotted metadata must remain valid.
+    gfx::VkDestroyDescriptorSetLayout(env.dev, dsl);
+    gfx::VkDestroyDescriptorSetLayout(env.dev, ubo_dsl);
+
+    // Combined writes + copies in ONE VkUpdateDescriptorSets call (writes run first):
+    // write bindings 0..1 of set 0, then copy 0..1 -> 2..3 of set 1 (matching types).
+    const gfx::VkWriteDescriptorSet writes[2] = {
+        {sets[0], 0u, gfx::VkDescriptorType::UniformBuffer, 0x111u, 0u},
+        {sets[0], 1u, gfx::VkDescriptorType::CombinedImageSampler, 0x222u, 0x333u},
+    };
+    const gfx::VkCopyDescriptorSet copy_ok{sets[0], 0u, sets[1], 2u, 2u};
+    EXPECT_TRUE(gfx::VkUpdateDescriptorSets(env.dev, 2u, writes, 1u, &copy_ok) == gfx::VkResult::Success);
+    const auto& dst = gfx::internal::g_desc_set_data[gfx::internal::SlotOf(sets[1], gfx::internal::kDescSetBase)];
+    EXPECT_EQ(dst.bindings[2].handle, 0x111u);
+    EXPECT_EQ(dst.bindings[2].type, static_cast<u32>(gfx::VkDescriptorType::UniformBuffer));
+    EXPECT_EQ(dst.bindings[3].handle, 0x222u);
+    EXPECT_EQ(dst.bindings[3].sampler_handle, 0x333u);
+    EXPECT_EQ(dst.bindings[3].type, static_cast<u32>(gfx::VkDescriptorType::CombinedImageSampler));
+    EXPECT_EQ(dst.bindings[0].handle, 0u);
+
+    // descriptorCount == 0 succeeds without bumping write counters.
+    const u32 set_writes_before = dst.writes;
+    const u32 global_writes_before = gfx::internal::g_descriptor_writes;
+    const gfx::VkCopyDescriptorSet zero_copy{sets[0], 0u, sets[1], 0u, 0u};
+    EXPECT_TRUE(gfx::VkUpdateDescriptorSets(env.dev, 0u, nullptr, 1u, &zero_copy) == gfx::VkResult::Success);
+    EXPECT_EQ(dst.writes, set_writes_before);
+    EXPECT_EQ(gfx::internal::g_descriptor_writes, global_writes_before);
+
+    // Type mismatch (0..1 [UBO, CIS] -> 1..2 [CIS, UBO]) must fail and leave
+    // destination bindings and write counters completely untouched.
+    const gfx::VkCopyDescriptorSet bad_type{sets[0], 0u, sets[1], 1u, 2u};
+    EXPECT_TRUE(gfx::VkUpdateDescriptorSets(env.dev, 0u, nullptr, 1u, &bad_type) ==
+                gfx::VkResult::ErrorInitializationFailed);
+    EXPECT_EQ(dst.bindings[1].handle, 0u);
+    EXPECT_EQ(dst.bindings[1].type, static_cast<u32>(gfx::VkDescriptorType::CombinedImageSampler));
+    EXPECT_EQ(dst.declared_types[1], static_cast<u32>(gfx::VkDescriptorType::CombinedImageSampler));
+    EXPECT_EQ(dst.bindings[2].handle, 0x111u);
+    EXPECT_EQ(dst.writes, set_writes_before);
+    EXPECT_EQ(gfx::internal::g_descriptor_writes, global_writes_before);
+
+    // Undeclared binding (binding 4 is not in layout) must fail and leave dst untouched.
+    const gfx::VkCopyDescriptorSet undeclared{sets[0], 0u, sets[1], 4u, 1u};
+    EXPECT_TRUE(gfx::VkUpdateDescriptorSets(env.dev, 0u, nullptr, 1u, &undeclared) ==
+                gfx::VkResult::ErrorInitializationFailed);
+    EXPECT_EQ(dst.bindings[4].handle, 0u);
+    EXPECT_EQ(dst.writes, set_writes_before);
+
+    // Overlapping self-copy (forward 0..1 -> 1..2, then backward 1..2 -> 0..1).
+    const gfx::VkWriteDescriptorSet ubo_w[3] = {
+        {sets[2], 0u, gfx::VkDescriptorType::UniformBuffer, 0xA0u, 0u},
+        {sets[2], 1u, gfx::VkDescriptorType::UniformBuffer, 0xB0u, 0u},
+        {sets[2], 2u, gfx::VkDescriptorType::UniformBuffer, 0xC0u, 0u},
+    };
+    EXPECT_TRUE(gfx::VkUpdateDescriptorSets(env.dev, 3u, ubo_w, 0u, nullptr) == gfx::VkResult::Success);
+    const gfx::VkCopyDescriptorSet self_fwd{sets[2], 0u, sets[2], 1u, 2u};
+    EXPECT_TRUE(gfx::VkUpdateDescriptorSets(env.dev, 0u, nullptr, 1u, &self_fwd) == gfx::VkResult::Success);
+    const auto& self_rec = gfx::internal::g_desc_set_data[gfx::internal::SlotOf(sets[2], gfx::internal::kDescSetBase)];
+    EXPECT_EQ(self_rec.bindings[0].handle, 0xA0u);
+    EXPECT_EQ(self_rec.bindings[1].handle, 0xA0u);
+    EXPECT_EQ(self_rec.bindings[2].handle, 0xB0u);
+    const gfx::VkWriteDescriptorSet ubo_w2{sets[2], 2u, gfx::VkDescriptorType::UniformBuffer, 0xD0u, 0u};
+    EXPECT_TRUE(gfx::VkUpdateDescriptorSets(env.dev, 1u, &ubo_w2, 0u, nullptr) == gfx::VkResult::Success);
+    const gfx::VkCopyDescriptorSet self_bwd{sets[2], 1u, sets[2], 0u, 2u};
+    EXPECT_TRUE(gfx::VkUpdateDescriptorSets(env.dev, 0u, nullptr, 1u, &self_bwd) == gfx::VkResult::Success);
+    EXPECT_EQ(self_rec.bindings[0].handle, 0xA0u);
+    EXPECT_EQ(self_rec.bindings[1].handle, 0xD0u);
+    EXPECT_EQ(self_rec.bindings[2].handle, 0xD0u);
+
+    // Out-of-bounds, UINT32_MAX overflow, null copies pointer, freed in-range
+    // handle, and cross-PID caller isolation must all fail closed.
+    const gfx::VkCopyDescriptorSet too_far{sets[0], 0u, sets[1], gfx::kMaxDescriptorBindings - 1u, 2u};
+    EXPECT_TRUE(gfx::VkUpdateDescriptorSets(env.dev, 0u, nullptr, 1u, &too_far) ==
+                gfx::VkResult::ErrorInitializationFailed);
+    const gfx::VkCopyDescriptorSet ovf_src{sets[0], 0xFFFFFFFFu, sets[1], 0u, 1u};
+    EXPECT_TRUE(gfx::VkUpdateDescriptorSets(env.dev, 0u, nullptr, 1u, &ovf_src) ==
+                gfx::VkResult::ErrorInitializationFailed);
+    const gfx::VkCopyDescriptorSet ovf_cnt{sets[0], 1u, sets[1], 1u, 0xFFFFFFFFu};
+    EXPECT_TRUE(gfx::VkUpdateDescriptorSets(env.dev, 0u, nullptr, 1u, &ovf_cnt) ==
+                gfx::VkResult::ErrorInitializationFailed);
+    EXPECT_TRUE(gfx::VkUpdateDescriptorSets(env.dev, 0u, nullptr, 1u, nullptr) ==
+                gfx::VkResult::ErrorInitializationFailed);
+
+    const gfx::VkDescriptorSet freed_set = sets[3];
+    EXPECT_TRUE(gfx::VkFreeDescriptorSets(env.dev, dpool, 1u, &freed_set) == gfx::VkResult::Success);
+    const gfx::VkCopyDescriptorSet from_freed{freed_set, 0u, sets[1], 0u, 1u};
+    EXPECT_TRUE(gfx::VkUpdateDescriptorSets(env.dev, 0u, nullptr, 1u, &from_freed) ==
+                gfx::VkResult::ErrorInitializationFailed);
+
+    // Foreign PID cannot copy from or into proc_a's descriptor sets.
+    g_host_current_process = proc_b.get();
+    EXPECT_TRUE(gfx::VkUpdateDescriptorSets(env.dev, 0u, nullptr, 1u, &copy_ok) ==
+                gfx::VkResult::ErrorInitializationFailed);
+    g_host_current_process = proc_a.get();
+
+    gfx::VkDestroyDescriptorPool(env.dev, dpool);
+    env.Destroy();
+    g_host_current_process = nullptr;
+    CheckZeroLeaks(live_before);
+}
 } // namespace
 
 int main()
@@ -1644,5 +1888,7 @@ int main()
     TestDescriptorSetUboTransformsAndMultiSet();
     TestTextureSamplingAndFormats();
     TestOutOfBoundsUboAndSamplerFailSafe();
+    TestSwapchainMultiAcquire();
+    TestDescriptorCopies();
     return duetos_host_test::finish_main("test_vulkan_varying_tex_wave24");
 }

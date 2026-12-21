@@ -21,8 +21,9 @@ Its job:
   equivalent), `NativeGapFill()` synthesises the right return-shape
   from neighbouring primitives. The Linux caller sees a successful
   result; the native ABI table did not have to grow a row.
-- When NT thunks reach the kernel (via `int 0x2E` on the Win32 NT
-  surface), `NtTranslateToLinux()` is available as a future bridge for
+- When NT thunks reach the kernel (the legacy `int 0x2E` gate is not
+  wired: vector 0x2E stays a DPL0 IRQ14 gate, see Design-Decisions "IDT
+  vector 0x2E stays DPL0"), `NtTranslateToLinux()` is available as a future bridge for
   paths where the NT shape is close enough to a Linux shape that
   routing through Linux is cheaper than building a dedicated native
   implementation.

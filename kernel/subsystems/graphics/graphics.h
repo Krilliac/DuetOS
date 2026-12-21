@@ -10,22 +10,18 @@ struct Process;
 /*
  * DuetOS — Graphics subsystem, v0.
  *
- * The native Vulkan ICD implements a CPU-side lifecycle for the
- * full Vulkan 1.3 happy path: Instance/Device creation succeeds,
- * physical-device queries return properties sourced from
+ * The native Vulkan ICD is a CPU-side implementation of the Vulkan
+ * 1.3 happy path: Instance/Device creation succeeds, physical-device
+ * queries return properties sourced from
  * `drivers/video/display_info::Query()`, command buffers record a
- * tape of opcodes that `VkQueueSubmit` replays, descriptor sets
- * pin resources for shaders that don't yet exist, and
- * `vkQueuePresentKHR` flushes the framebuffer through the
- * compositor's damage rect.  vkCmdClearColorImage is the one
- * tape opcode that produces visible output today — when the
- * image was created with the kImageScanoutBacked flag (which is
- * automatic for swapchain images), the submit forwards the
- * clear to `FramebufferFillRect`; otherwise the op is recorded
- * for stats and discarded.  No GPU command-ring submission, no
- * SPIR-V execution.  SPIR-V modules are validated (magic word)
- * + parsed (entry-point / capability / decoration counts via
- * `VkGetShaderModuleInfoDuet`).
+ * tape of opcodes that `VkQueueSubmit` replays synchronously on the
+ * calling CPU, and `vkQueuePresentKHR` flushes the framebuffer
+ * through the compositor's damage rect.  Clears, buffer->image
+ * copies and draws against images tagged kImageScanoutBacked
+ * (automatic for swapchain images) reach the framebuffer; draws run
+ * the CPU rasterizer, with bound SPIR-V shaders executed by the
+ * in-kernel SPIR-V subset interpreter.  No GPU command-ring
+ * submission.
  *
  * Where the pieces live in the final system:
  *
@@ -43,56 +39,41 @@ struct Process;
  *              v
  *            GPU
  *
- * Scope (v0):
- *   - Vulkan instance/device/queue lifecycle (Success-returning).
- *   - Physical-device properties / features / memory / queue-family
- *     queries; properties are sourced from display_info::Query().
- *   - Shader module create with SPIR-V magic validation
- *     (0x07230203 little-endian); blob is stored, not executed.
- *   - Graphics + compute pipeline create (state recorded only).
- *   - Render pass + framebuffer + image + image-view + buffer +
- *     device-memory create; all are tracked handles, no real
- *     storage layout.
- *   - Command pool + command buffer allocation.
- *   - Command tape: vkCmdClearColorImage, vkCmdBeginRenderPass,
- *     vkCmdEndRenderPass, vkCmdBindPipeline, vkCmdDraw recorded.
- *   - vkQueueSubmit replays the tape.  Clears against an image
- *     that was tagged with kImageScanoutBacked land on the
- *     framebuffer via FramebufferFillRect.
- *   - vkCmdDraw against a scanout-backed render target runs a
- *     CPU triangle rasterizer (edge-function, integer math,
- *     flat-shaded with the colour of vertex 0).  Vertex buffers
- *     bound at binding 0 are interpreted in the DuetOS v0 fixed
- *     vertex format: 8 bytes per vertex, packed as
- *     `{i16 x_px; i16 y_px; u32 argb;}` (0xAARRGGBB; alpha is
- *     recorded but not blended).  Three consecutive vertices
- *     form one triangle (TriangleList only).  The rasterizer is
- *     skipped — but `vk_triangles_drawn` still ticks — when the
- *     render target isn't scanout-backed or the vertex buffe
- *     isn't host-visible, so the dispatch chain is observable
- *     without painting pixels.
- *   - Fence + semaphore create/destroy (signalling is a no-op,
- *     vkWaitForFences returns Success immediately).
- *   - Self-test (`GraphicsIcdSelfTest`) runs the canonical
- *     CreateInstance -> CreateDevice -> CreateCommandPool ->
- *     AllocateCommandBuffers -> Begin -> CmdClearColorImage ->
- *     End -> Submit -> WaitIdle -> Free -> Destroy* pipeline and
+ * Scope (summary; the feature-by-feature list lives in
+ * wiki/subsystems/Vulkan-ICD.md and wiki/drivers/Graphics-Drivers.md
+ * so it is kept in one place):
+ *   - Instance / device / queue lifecycle, physical-device queries.
+ *   - Memory, buffers, images, views, render passes, framebuffers,
+ *     samplers, descriptor sets (single- and array-form updates),
+ *     pipelines, query pools, events.
+ *   - Shader modules: SPIR-V magic + header validation at create;
+ *     the module is parsed and run by the SPIR-V subset interpreter
+ *     when a pipeline binds it to a draw or dispatch.
+ *   - Command tape recorded per command buffer; `VkQueueSubmit`
+ *     replays it.  vkCmdDraw / vkCmdDrawIndexed against a
+ *     scanout-backed target run a CPU edge-function rasterizer
+ *     (list / strip / fan, 16- and 32-bit indices, interpolated
+ *     colour, src-over alpha, scissor, software 16-bit depth).
+ *   - Fences and semaphores carry real signalled bits.  A submit
+ *     signals its fence when the synchronous replay returns;
+ *     `VkWaitForFences` waits (polling) until its timeout.
+ *   - WSI: one surface on the kernel framebuffer, swapchains of
+ *     scanout-backed images, Fifo present.
+ *   - Self-test (`GraphicsIcdSelfTest`) drives the lifecycle and
  *     asserts every live handle counter returns to zero.
  *
- * Out of scope — deferred:
- *   - Real GPU command-ring submission (blocked on per-vendo
+ * Not implemented:
+ *   - Real GPU command-ring submission (blocked on per-vendor
  *     firmware bring-up: Intel GuC/HuC, AMD MEC/RLC, NVIDIA GSP).
- *   - SPIR-V execution / shader translation.
- *   - Multi-queue, multi-device, multi-pipeline.
- *   - Synchronization primitives that actually block.
- *   - WSI present modes other than Fifo, surface formats othe
- *     than B8G8R8A8_UNORM, multi-monitor swapchains.
- *   - VkUpdateDescriptorSets variants beyond the single-binding
- *     `VkUpdateDescriptorSet` we expose.
+ *   - Event-driven synchronisation (waits poll; no timeline
+ *     semaphores; vkAcquireNextImageKHR never blocks).
+ *   - Multi-queue, multi-device.
+ *   - WSI present modes other than Fifo, surface formats other
+ *     than B8G8R8A8_UNORM, per-head swapchains.
  *
- * D3D translation surface stays as it was (counters + E_FAIL
- * sentinels).  Wiring D3D11/D3D12 thunks into this Vulkan ICD is
- * a follow-on slice.
+ * D3D11 routes its clears and draws through this ICD
+ * (userland/libs/dx_vk.h); DXBC -> SPIR-V shader translation is
+ * not implemented.
  *
  * References to study when this becomes real work:
  *   ValveSoftware/wine (github)
@@ -100,9 +81,14 @@ struct Process;
  *     - dxvk/            — D3D9/10/11 -> Vulkan
  *     - vkd3d-proton/    — D3D12 -> Vulkan (used in Steam Play)
  *
- * Context: kernel.  No locking — boot-time ICD init plus a tiny
- * fixed-size handle table; concurrent vkQueueSubmit from multiple
- * tasks is a future slice's concern.
+ * Context: kernel, process context.  Handle pools, ownership
+ * checks and fence / semaphore bits are read and written under the
+ * ICD's IRQ-save lock (g_vk_lock in graphics_vk.cpp).  Tape replay
+ * runs without the lock; a submit pins the memory and shader slots
+ * it uses against teardown.
+ * GAP: two tasks replaying tapes that touch the same buffers or
+ * images are not serialised against each other -- revisit with a
+ * per-device replay lock.
  */
 
 namespace duetos::subsystems::graphics
@@ -516,10 +502,10 @@ void VkDestroyFramebuffer(VkDevice dev, VkFramebuffer fb);
 // -------------------------------------------------------------------
 
 /// Validates the SPIR-V magic word (0x07230203 LE) and stores
-/// the blob length.  The bytecode is not executed; a small
-/// header walker (see `VkGetShaderModuleInfoDuet`) runs at
-/// create time to extract entry points, capabilities, and
-/// decorations for diagnostics.
+/// the blob length.  Nothing runs at create time beyond a small
+/// header walker (see `VkGetShaderModuleInfoDuet`) that extracts
+/// entry points, capabilities, and decorations; the SPIR-V subset
+/// interpreter executes the module when a pipeline binds it.
 VkResult VkCreateShaderModule(VkDevice dev, const u32* code, u64 code_size_bytes, VkShaderModule* out);
 void VkDestroyShaderModule(VkDevice dev, VkShaderModule module);
 
@@ -933,7 +919,17 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
 VkResult VkCreateFence(VkDevice dev, bool signalled, VkFence* out);
 void VkDestroyFence(VkDevice dev, VkFence fence);
 VkResult VkResetFences(VkDevice dev, u32 count, const VkFence* fences);
-VkResult VkWaitForFences(VkDevice dev, u32 count, const VkFence* fences, u64 timeout_ns);
+/// Block until every fence (wait_all) or any fence (!wait_all) is signalled,
+/// or `timeout_ns` elapses (0 = poll once, ~0ull = no timeout). Returns
+/// Success / Timeout / ErrorInitializationFailed (bad or foreign handle,
+/// including a fence destroyed mid-wait). Must be called without g_vk_lock
+/// held, from a context that may yield.
+VkResult VkWaitForFences(VkDevice dev, u32 count, const VkFence* fences, u64 timeout_ns, bool wait_all = true);
+/// Same as `VkWaitForFences`, also reporting the forward monotonic nanoseconds
+/// measured across the wait loop (used by the sliced syscall handler to deduct
+/// real elapsed time including scheduler overshoot).
+VkResult VkWaitForFencesMeasured(VkDevice dev, u32 count, const VkFence* fences, u64 timeout_ns, bool wait_all,
+                                 u64* elapsed_ns_out);
 
 /// Poll a fence without blocking. Returns Success when signalled,
 /// NotReady when unsignalled, or ErrorInitializationFailed when
@@ -948,11 +944,11 @@ void VkDestroySemaphore(VkDevice dev, VkSemaphore sem);
 // -------------------------------------------------------------------
 //
 // Real Vulkan descriptor sets pin GPU-visible resources for a
-// shader pipeline.  Our v0 ICD records the layout + bindings as
-// stats only — there's no shader execution to feed yet.  The
-// surface is here so a downstream caller (DXVK, dxgi -> Vulkan
-// thunks, native compute path) finds a complete API ladde
-// today, with rendering plumbed in by a later slice.
+// shader pipeline.  Our ICD stores declared layout bindings and
+// per-binding resource/sampler handles (up to kMaxDescriptorBindings
+// per set), binds them into the SPIR-V software rasterizer/compute
+// executor at draw/dispatch time, and supports layout-checked
+// descriptor copies on kernel callers (`VkUpdateDescriptorSets`).
 
 enum class VkDescriptorType : u32
 {
@@ -1028,8 +1024,20 @@ struct VkWriteDescriptorSet
                         // which matches the prior single-handle behaviour.
 };
 
+/// Descriptor copy (VkCopyDescriptorSet). Copies `descriptorCount`
+/// consecutive bindings from (srcSet, srcBinding) to (dstSet, dstBinding),
+/// type + resource + sampler included.
+struct VkCopyDescriptorSet
+{
+    VkDescriptorSet srcSet;
+    u32 srcBinding;
+    VkDescriptorSet dstSet;
+    u32 dstBinding;
+    u32 descriptorCount;
+};
+
 VkResult VkUpdateDescriptorSets(VkDevice dev, u32 write_count, const VkWriteDescriptorSet* writes, u32 copy_count,
-                                const void* copies);
+                                const VkCopyDescriptorSet* copies);
 
 VkResult VkCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bind_point, VkPipelineLayout layout,
                                  u32 first_set, u32 set_count, const VkDescriptorSet* sets);
@@ -1053,6 +1061,7 @@ VkResult VkCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bind_po
 //   - Multi-monitor presentation (one display per ICD instance).
 
 inline constexpr u32 kMaxSwapchainImages = 4;
+static_assert(kMaxSwapchainImages <= 32, "swapchain acquired_mask is a u32 bitmask");
 
 enum class VkPresentModeKHR : u32
 {

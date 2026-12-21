@@ -125,10 +125,9 @@ into volatile register writes. Procedurally that means, per `wiki/security/Hardw
    "current state" table.
 4. Read `wiki/reference/GPU-Implementation-Notes.md` §Intel — the register-level prior art
    (i915-corroborated offsets, errata, proof ladder). It is the campaign's spec.
-5. `docs/handoff/gpu-driver-next-session.md` has useful vendor-comparison context but is
-   **stale where it matters**: it claims `Bringup` "frees the buffer and returns Unsupported"
-   (it no longer does — real ring programming landed) and references a dead branch. Mine it
-   for background only; trust the code and the wiki over it.
+5. The cross-vendor next-gate list is the "Open gates (index)" section of
+   `wiki/reference/GPU-Implementation-Notes.md` (it replaced the retired
+   `docs/handoff/gpu-driver-next-session.md`). Trust the code over any prose.
 
 ## Phase 1 — forcewake + GT-init (Roadmap slice 1)
 
@@ -287,7 +286,7 @@ PLL math)."*
 - Regressing virtio-gpu while touching `gpu.cpp`'s dispatch — the vendor `switch` in
   `RunVendorProbe` also owns the virtio framebuffer rebind path; every QEMU smoke must still
   show working scanout plus `[gpu/intel/rcs] no Intel device — skipped`.
-- Trusting the handoff doc's stale claims (gated-stub Bringup, old branch) over the code.
+- Trusting stale prose (an old handoff note, a wiki row) over the code.
 - Reporting a QEMU-green boot as driver validation (see untrustworthy signals).
 - Promoting probe PASS lines to `KLOG_INFO` — structural sentinels stay `arch::SerialWrite`,
   detail stays `KLOG_DEBUG_V` (per CLAUDE.md's diagnostic-logging contract).

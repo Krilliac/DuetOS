@@ -70,7 +70,26 @@ void DpmsRegisterHook(DpmsTransitionFn fn, void* ctx);
 /// Legal at any time after `DpmsInit`. Idempotent — transitioning
 /// to the current state always succeeds and does not call the
 /// driver hook.
+///
+/// Runs under the drivers/gpu domain lock (gpu_domain.h), so a transition
+/// and a driver-domain restart's DpmsReapply never interleave between the
+/// hook call and the state commit. When the domain stays busy past the
+/// wait budget the request is refused (false, state unchanged).
 bool DpmsSetState(DpmsState target);
+
+/// Re-apply the current DPMS state to the hardware after a backend was
+/// re-created in the On state: a drivers/gpu domain restart and a
+/// virtio-gpu modeset both bring the scanout back enabled. Runs under the
+/// drivers/gpu domain lock (gpu_domain.h): if the domain lock is busy past
+/// the wait budget, returns false without reading or modifying DPMS state.
+/// No-op returning true when the state is On or no hook is registered.
+/// Otherwise calls the hook with from=On, to=DpmsGet(); the state and the
+/// transition counter are unchanged on success. If the hook vetoes (a
+/// live backend refused, and the hook rolled the others back on), the
+/// screen is lit: the bookkeeper moves to On, the transition is counted,
+/// and false is returned. Callers: the drivers/gpu domain init (gpu.cpp)
+/// and DisplaySetMode (modeset.cpp), both already holding the domain lock.
+bool DpmsReapply();
 
 /// Query the currently recorded state.
 DpmsState DpmsGet();

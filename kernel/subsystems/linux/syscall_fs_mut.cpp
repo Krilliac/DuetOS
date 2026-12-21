@@ -18,6 +18,7 @@
 #include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/fs_modify_notify.h"
 #include "subsystems/linux/linux_file_mmap.h"
+#include "subsystems/linux/linux_stat_times.h"
 #include "subsystems/linux/syscall_internal.h"
 
 #include "fs/duetfs.h"
@@ -264,9 +265,12 @@ i64 TryFtruncateMemfd(core::Process* p, u32 fd, u64 length)
     // let a concurrent final close free the slot and a new memfd_create
     // reuse it, so the stale index resized another owner's memfd.
     const u32 memfd_idx = acquired.snapshot.first_cluster;
-    const bool resized = MemfdResize(memfd_idx, length);
+    bool sealed = false;
+    const bool resized = MemfdResize(memfd_idx, length, &sealed);
     core::LinuxFdAcquiredRelease(&acquired);
-    return resized ? 0 : kEINVAL;
+    if (resized)
+        return 0;
+    return sealed ? kEPERM : kEINVAL; // F_SEAL_SHRINK / F_SEAL_GROW
 }
 
 i64 UnlinkCanonical(core::Process* p, const char* canon)
@@ -350,6 +354,7 @@ i64 MkdirCanonical(core::Process* p, const char* canon, u64 mode)
         bool sealed = false;
         if (fs::RamVolStat(rv_abs, &sz, &is_dir, &sealed))
             return kEEXIST;
+        // GAP: RamVol creates ignore the requested mode and umask — revisit when RamVol create takes a mode.
         if (!fs::RamVolMkdir(rv_abs))
             return kEIO;
         PublishRamVolEvent(rv_abs, fs::FsWatchMask::kCreate | fs::FsWatchMask::kIsDir);
@@ -371,7 +376,7 @@ i64 MkdirCanonical(core::Process* p, const char* canon, u64 mode)
         u32 new_id = 0;
         const u32 st = fs::duetfs::duetfs_create_path_mode(
             &dev, reinterpret_cast<const u8*>(duet_sub), static_cast<usize>(MutPathLen(duet_sub) + 1),
-            fs::duetfs::kKindDir, LinuxCreateModeBits(mode, true), &new_id);
+            fs::duetfs::kKindDir, LinuxCreateModeBits(mode, true, LinuxProcessUmask(p)), &new_id);
         if (st == fs::duetfs::kStatusNameExists)
             return kEEXIST;
         if (st == fs::duetfs::kStatusNotFound)
@@ -742,9 +747,6 @@ constexpr u64 kAtSymlinkNofollow = 0x100;
 constexpr u64 kAtEmptyPath = 0x1000;
 // chown's "leave this id unchanged" value, (uid_t)-1.
 constexpr u32 kOwnerUnchanged = 0xFFFFFFFFu;
-// utimensat's special tv_nsec values (include/uapi/linux/stat.h).
-constexpr i64 kUtimeNow = (i64{1} << 30) - 1;
-constexpr i64 kUtimeOmit = (i64{1} << 30) - 2;
 // st_mode file-type bits.
 constexpr u32 kStatIfmt = 0170000;
 constexpr u32 kStatIflnk = 0120000;
@@ -785,41 +787,24 @@ i64 ChownRequestError(u64 uid, u64 gid)
 }
 
 // utimensat's times array: null ("now" for both), or two timespecs whose
-// tv_nsec is UTIME_NOW, UTIME_OMIT or in [0, 1e9) (Linux nsec_valid).
-i64 UtimensTimespecError(u64 user_times)
+// tv_nsec is UTIME_NOW, UTIME_OMIT or in [0, 1e9) (Linux nsec_valid). Reads
+// the array and resolves it against "now" into `*out`.
+i64 ReadUtimensRequest(u64 user_times, LinuxUtimeRequest* out)
 {
-    if (user_times == 0)
-        return 0;
     i64 ts[4] = {};
-    if (!mm::CopyFromUser(ts, reinterpret_cast<const void*>(user_times), sizeof(ts)))
+    if (user_times != 0 && !mm::CopyFromUser(ts, reinterpret_cast<const void*>(user_times), sizeof(ts)))
         return kEFAULT;
-    for (u32 i = 0; i < 2; ++i)
-    {
-        const i64 nsec = ts[i * 2 + 1];
-        if (nsec == kUtimeNow || nsec == kUtimeOmit)
-            continue;
-        if (nsec < 0 || nsec >= 1000000000)
-            return kEINVAL;
-    }
-    return 0;
+    return LinuxUtimeRequestFromTimespec(user_times != 0, ts, LinuxNowFiletime(), out) ? 0 : kEINVAL;
 }
 
 // utimes / futimesat's times array: null, or two timevals whose tv_usec is
 // in [0, 1e6) (Linux do_futimesat). No UTIME_NOW / UTIME_OMIT here.
-i64 UtimesTimevalError(u64 user_times)
+i64 ReadUtimesRequest(u64 user_times, LinuxUtimeRequest* out)
 {
-    if (user_times == 0)
-        return 0;
     i64 tv[4] = {};
-    if (!mm::CopyFromUser(tv, reinterpret_cast<const void*>(user_times), sizeof(tv)))
+    if (user_times != 0 && !mm::CopyFromUser(tv, reinterpret_cast<const void*>(user_times), sizeof(tv)))
         return kEFAULT;
-    for (u32 i = 0; i < 2; ++i)
-    {
-        const i64 usec = tv[i * 2 + 1];
-        if (usec < 0 || usec >= 1000000)
-            return kEINVAL;
-    }
-    return 0;
+    return LinuxUtimeRequestFromTimeval(user_times != 0, tv, LinuxNowFiletime(), out) ? 0 : kEINVAL;
 }
 
 // Little-endian u64 field of a 144-byte Linux struct stat: st_dev at 0,
@@ -990,6 +975,8 @@ bool ResolveDuetFsChmodTarget(const core::Process* p, const char* canon, const u
     const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(*out_handle);
     if (dev.read == nullptr)
         return false;
+    if (out_read_only != nullptr && dev.read_only != 0)
+        *out_read_only = true;
     fs::duetfs::LookupResult node{};
     if (fs::duetfs::duetfs_lookup_follow(&dev, reinterpret_cast<const u8*>(out_sub),
                                          static_cast<usize>(MutPathLen(out_sub) + 1), &node) != fs::duetfs::kStatusOk)
@@ -1084,14 +1071,31 @@ i64 ChmodCanonical(core::Process* p, const char* canon, u64 mode, bool follow_fi
     bool denied = false;
     char rv_abs[256];
     if (StatU64At(sbuf, 0) == kStatDevRamVol && ResolveRamVolForMutation(p, canon, rv_abs, &denied))
-        return denied ? kEACCES : RamVolChmodErrno(rv_abs, mode);
+    {
+        const i64 rc = denied ? kEACCES : RamVolChmodErrno(rv_abs, mode);
+        if (rc == 0)
+            LinuxFileTimesNoteCtime(p, canon, LinuxNowFiletime(), LinuxStatGetTimes(sbuf));
+        return rc;
+    }
     bool read_only = false;
     u32 duet_handle = 0;
     char duet_sub[256];
     if (ResolveDuetFsChmodTarget(p, canon, sbuf, &duet_handle, duet_sub, &read_only))
-        return read_only ? kEROFS : DuetFsChmodPath(duet_handle, duet_sub, mode);
+    {
+        if (read_only)
+            return kEROFS;
+        const i64 rc = DuetFsChmodPath(duet_handle, duet_sub, mode);
+        if (rc == 0)
+            LinuxFileTimesNoteCtime(p, canon, LinuxNowFiletime(), LinuxStatGetTimes(sbuf));
+        return rc;
+    }
     if (ResolveModelessFatForMutation(p, canon, sbuf, &read_only))
-        return read_only ? kEROFS : 0;
+    {
+        if (read_only)
+            return kEROFS;
+        LinuxFileTimesNoteCtime(p, canon, LinuxNowFiletime(), LinuxStatGetTimes(sbuf));
+        return 0;
+    }
     if (StatIsReadOnlyTier(sbuf))
         return kEROFS;
     // GAP: chmod through a /proc/self/fd/N link to a DuetFS file is judged
@@ -1148,7 +1152,7 @@ i64 MknodCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 mode)
     u32 new_id = 0;
     const u32 st = fs::duetfs::duetfs_create_path_mode(
         &dev, reinterpret_cast<const u8*>(duet_sub), static_cast<usize>(MutPathLen(duet_sub) + 1),
-        fs::duetfs::kKindFile, LinuxCreateModeBits(mode, false), &new_id);
+        fs::duetfs::kKindFile, LinuxCreateModeBits(mode, false, LinuxProcessUmask(p)), &new_id);
     if (st == fs::duetfs::kStatusNameExists)
         return kEEXIST;
     if (st == fs::duetfs::kStatusNotFound)
@@ -1160,6 +1164,7 @@ i64 MknodCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 mode)
     if (st != fs::duetfs::kStatusOk)
         return kEIO;
     PublishDuetFsEvent(duet_handle, duet_sub, fs::FsWatchMask::kCreate);
+    LinuxFileTimesNoteCreate(p, canon, LinuxNowFiletime());
     return 0;
 }
 
@@ -1188,13 +1193,18 @@ i64 ChownCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 uid, u64 gi
 }
 
 // utime / utimes / futimesat / utimensat by path, after the times array was
-// validated: the target must exist (stat).
-// GAP: Linux stat reports no timestamps (every st_*tim is 0), so a valid
-// request has nothing observable to update and succeeds -- revisit by
-// storing into the fs::file_times overlay (fs/file_times.h, today Win32
-// SetFileTime only) once Linux stat reads it.
-i64 TouchCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, bool follow_final)
+// validated and resolved: the target must exist (stat). The request lands in
+// the fs::file_times overlay (keyed by the canonical path, see
+// linux_stat_times.h), which the stat family reads back; a time the request
+// omits keeps the target's current value, and ctime becomes now.
+// GAP: the overlay is boot-session scoped (nothing is written to the
+// backend), so a time set here is lost at reboot -- revisit with per-backend
+// persistent times.
+i64 TouchCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, bool follow_final, const LinuxUtimeRequest& req)
 {
+    // Both UTIME_OMIT: Linux returns 0 without lookup or timestamp mutation.
+    if (!req.set_atime && !req.set_mtime)
+        return 0;
     if (!RequireFsWrite(p))
         return kEACCES;
     char canon[256];
@@ -1202,7 +1212,88 @@ i64 TouchCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, bool follow_fin
     if (prc < 0)
         return prc;
     u8 sbuf[144];
-    return LinuxStatCanonicalPath(p, canon, follow_final, sbuf);
+    const i64 src = LinuxStatCanonicalPath(p, canon, follow_final, sbuf);
+    if (src < 0)
+        return src;
+    bool read_only = false;
+    u32 duet_handle = 0;
+    char duet_sub[256];
+    if (ResolveDuetFsChmodTarget(p, canon, sbuf, &duet_handle, duet_sub, &read_only) && read_only)
+        return kEROFS;
+    if (ResolveModelessFatForMutation(p, canon, sbuf, &read_only) && read_only)
+        return kEROFS;
+    if (StatIsReadOnlyTier(sbuf))
+        return kEROFS;
+    (void)LinuxFileTimesStoreRequest(p, canon, req, LinuxNowFiletime(), LinuxStatGetTimes(sbuf));
+    return 0;
+}
+
+// futimens: the fd form, stored under the path the fd was opened with. An
+// fd with no filesystem path (pipe, socket, memfd) has nothing observable to
+// update and succeeds, as on Linux.
+i64 TouchFd(core::Process* p, i64 fd, const LinuxUtimeRequest& req)
+{
+    if (fd < 0 || fd >= 16)
+        return kEBADF;
+    const u64 masked_fd = util::MaskedIndex(static_cast<u64>(fd), 16);
+    core::LinuxFdAcquired acquired{};
+    if (!core::LinuxFdAcquire(p, static_cast<u32>(masked_fd), 0, &acquired))
+        return kEBADF;
+    // Both UTIME_OMIT: fd validated, return 0 without modifying timestamps/ctime.
+    if (!req.set_atime && !req.set_mtime)
+    {
+        core::LinuxFdAcquiredRelease(&acquired);
+        return 0;
+    }
+    if (!RequireFsWrite(p))
+    {
+        core::LinuxFdAcquiredRelease(&acquired);
+        return kEACCES;
+    }
+    const core::Process::LinuxFd& snap = acquired.snapshot;
+    const char* tpath = LinuxFdTimesPath(snap);
+    i64 rc = 0;
+    bool read_only = false;
+    if (ReadOnlyTierFd(p, snap))
+    {
+        rc = kEROFS;
+    }
+    else if (ModelessFatFd(p, snap, &read_only) && read_only)
+    {
+        rc = kEROFS;
+    }
+    else if (snap.state == 2 && snap.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
+    {
+        bool duet_ro = false;
+        fs::VfsBackendTarget mapped{};
+        if (tpath != nullptr && fs::VfsMapPathForProcess(p, tpath, 256, &mapped) &&
+            mapped.backend == fs::VfsBackend::DuetFs && mapped.handle == snap.vfs_volume && mapped.read_only)
+            duet_ro = true;
+        const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(snap.vfs_volume);
+        if (dev.read != nullptr && dev.read_only != 0)
+            duet_ro = true;
+        if (duet_ro)
+            rc = kEROFS;
+    }
+    else if (snap.state == 11 && tpath != nullptr)
+    {
+        fs::VfsBackendTarget mapped{};
+        if (fs::VfsMapPathForProcess(p, tpath, 256, &mapped) && mapped.backend == fs::VfsBackend::DuetFs)
+        {
+            const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(mapped.handle);
+            if (mapped.read_only || (dev.read != nullptr && dev.read_only != 0))
+                rc = kEROFS;
+        }
+    }
+    if (rc == 0 && tpath != nullptr)
+    {
+        u8 sbuf[144];
+        const bool have = LinuxFillStatFromSnapshot(p, snap, sbuf);
+        const fs::file_times::FileTimes base = have ? LinuxStatGetTimes(sbuf) : fs::file_times::FileTimes{};
+        (void)LinuxFileTimesStoreRequest(p, tpath, req, LinuxNowFiletime(), base);
+    }
+    core::LinuxFdAcquiredRelease(&acquired);
+    return rc;
 }
 
 } // namespace
@@ -1217,6 +1308,13 @@ i64 TouchCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, bool follow_fin
 i64 DoChmod(u64 user_path, u64 mode)
 {
     return ChmodCanonicalAt(core::CurrentProcess(), kAtFdCwd, user_path, mode, true);
+}
+
+// umask(2): never fails. Stores mask & 0777 for the calling process (shared
+// by its CLONE_THREAD siblings) and returns the previous mask.
+i64 DoUmask(u64 mask)
+{
+    return static_cast<i64>(LinuxUmaskExchange(core::CurrentProcess(), mask));
 }
 
 i64 DoFchmod(u64 fd, u64 mode)
@@ -1258,14 +1356,41 @@ i64 DoFchmod(u64 fd, u64 mode)
         // no node handle), so a file renamed or replaced since is missed or
         // hit in its place — revisit with RamVol fd node handles.
         rc = fs::routing::IsKernelPrivateRamVolPath(snap.path) ? kEACCES : RamVolChmodErrno(snap.path, mode);
+        if (rc == 0)
+        {
+            if (const char* tpath = LinuxFdTimesPath(snap); tpath != nullptr)
+            {
+                const bool have = LinuxFillStatFromSnapshot(p, snap, sbuf);
+                const fs::file_times::FileTimes base = have ? LinuxStatGetTimes(sbuf) : fs::file_times::FileTimes{};
+                LinuxFileTimesNoteCtime(p, tpath, LinuxNowFiletime(), base);
+            }
+        }
     }
     else if (snap.state == 2 && snap.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
     {
         rc = DuetFsChmodFd(p, snap, mode);
+        if (rc == 0)
+        {
+            if (const char* tpath = LinuxFdTimesPath(snap); tpath != nullptr)
+            {
+                const bool have = LinuxFillStatFromSnapshot(p, snap, sbuf);
+                const fs::file_times::FileTimes base = have ? LinuxStatGetTimes(sbuf) : fs::file_times::FileTimes{};
+                LinuxFileTimesNoteCtime(p, tpath, LinuxNowFiletime(), base);
+            }
+        }
     }
     else if (ModelessFatFd(p, snap, &read_only))
     {
         rc = read_only ? kEROFS : 0;
+        if (rc == 0)
+        {
+            if (const char* tpath = LinuxFdTimesPath(snap); tpath != nullptr)
+            {
+                const bool have = LinuxFillStatFromSnapshot(p, snap, sbuf);
+                const fs::file_times::FileTimes base = have ? LinuxStatGetTimes(sbuf) : fs::file_times::FileTimes{};
+                LinuxFileTimesNoteCtime(p, tpath, LinuxNowFiletime(), base);
+            }
+        }
     }
     else if (ReadOnlyTierFd(p, snap))
     {
@@ -1324,13 +1449,11 @@ i64 DoUtime(u64 user_path, u64 user_buf)
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEIO;
-    if (user_buf != 0)
-    {
-        i64 utimbuf[2] = {};
-        if (!mm::CopyFromUser(utimbuf, reinterpret_cast<const void*>(user_buf), sizeof(utimbuf)))
-            return kEFAULT;
-    }
-    return TouchCanonicalAt(p, kAtFdCwd, user_path, true);
+    i64 utimbuf[2] = {};
+    if (user_buf != 0 && !mm::CopyFromUser(utimbuf, reinterpret_cast<const void*>(user_buf), sizeof(utimbuf)))
+        return kEFAULT;
+    const LinuxUtimeRequest req = LinuxUtimeRequestFromUtimbuf(user_buf != 0, utimbuf, LinuxNowFiletime());
+    return TouchCanonicalAt(p, kAtFdCwd, user_path, true, req);
 }
 
 // mknod(path, mode, dev): create a filesystem node. `dev` matters only for
@@ -1370,6 +1493,7 @@ i64 DoTruncate(u64 user_path, u64 length)
         fs::PageCacheNoteBackingTruncate(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
                                          rv_abs, length);
         PublishRamVolEvent(rv_abs, fs::FsWatchMask::kModify);
+        LinuxFileTimesNoteWrite(p, canon, LinuxNowFiletime());
         return 0;
     }
 
@@ -1398,6 +1522,7 @@ i64 DoTruncate(u64 user_path, u64 length)
                                   fs::duetfs::DuetFsNodeGeneration(duet_handle, probe.node_id)),
             duet_sub, length);
         PublishDuetFsEvent(duet_handle, duet_sub, fs::FsWatchMask::kModify);
+        LinuxFileTimesNoteWrite(p, canon, LinuxNowFiletime());
         return 0;
     }
 
@@ -1426,6 +1551,7 @@ i64 DoTruncate(u64 user_path, u64 length)
         return kEIO;
     fs::PageCacheNoteBackingTruncate(fs::BackingIdentityFat32(Fat32VolumeIndexOf(v), before), leaf, length);
     PublishFat32Event(v, leaf, fs::FsWatchMask::kModify);
+    LinuxFileTimesNoteWrite(p, canon, LinuxNowFiletime());
     return 0;
 }
 
@@ -1581,6 +1707,8 @@ i64 DoFtruncate(u64 fd, u64 length)
     if (!committed)
         return kEIO;
     PublishLinuxFdModify(p, fresh);
+    if (const char* tpath = LinuxFdTimesPath(fresh); tpath != nullptr)
+        LinuxFileTimesNoteWrite(p, tpath, LinuxNowFiletime());
     return 0;
 }
 
@@ -1609,7 +1737,10 @@ i64 DoMkdirat(i64 dirfd, u64 user_path, u64 mode)
     const i64 prc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, false);
     if (prc < 0)
         return prc;
-    return MkdirCanonical(p, canon, mode);
+    const i64 mrc = MkdirCanonical(p, canon, mode);
+    if (mrc == 0)
+        LinuxFileTimesNoteCreate(p, canon, LinuxNowFiletime());
+    return mrc;
 }
 
 i64 DoRename(u64 user_old, u64 user_new)
@@ -1627,9 +1758,10 @@ i64 DoUnlinkat(i64 dirfd, u64 user_path, u64 flags)
     const i64 prc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, false);
     if (prc < 0)
         return prc;
-    if ((flags & kAtRemoveDir) != 0)
-        return RmdirCanonical(p, canon);
-    return UnlinkCanonical(p, canon);
+    const i64 urc = ((flags & kAtRemoveDir) != 0) ? RmdirCanonical(p, canon) : UnlinkCanonical(p, canon);
+    if (urc == 0)
+        LinuxFileTimesForget(p, canon);
+    return urc;
 }
 
 i64 DoLinkat(i64 olddirfd, u64 oldpath, i64 newdirfd, u64 newpath, u64 flags)
@@ -1683,6 +1815,7 @@ i64 DoSymlinkat(u64 target, i64 newdirfd, u64 linkpath)
         if (!fs::RamVolSymlink(rv_abs, target_buf))
             return kEIO;
         PublishRamVolEvent(rv_abs, fs::FsWatchMask::kCreate);
+        LinuxFileTimesNoteCreate(p, link_canon, LinuxNowFiletime());
         return 0;
     }
 
@@ -1708,6 +1841,7 @@ i64 DoSymlinkat(u64 target, i64 newdirfd, u64 linkpath)
         if (st != fs::duetfs::kStatusOk)
             return kEIO;
         PublishDuetFsEvent(duet_handle, duet_sub, fs::FsWatchMask::kCreate);
+        LinuxFileTimesNoteCreate(p, link_canon, LinuxNowFiletime());
         return 0;
     }
 
@@ -1737,7 +1871,13 @@ i64 DoRenameat2(i64 olddirfd, u64 oldpath, i64 newdirfd, u64 newpath, u64 flags)
     const i64 nrc = CopyAndCanonicalizeLinuxPathAt(p, newdirfd, newpath, new_canon, false);
     if (nrc < 0)
         return nrc;
-    return RenameCanonical(p, old_canon, new_canon, flags);
+    const i64 rrc = RenameCanonical(p, old_canon, new_canon, flags);
+    // The object keeps its times under the new name (an editor's atomic save
+    // keeps the new mtime); RENAME_EXCHANGE swaps the two rows.
+    // GAP: renaming a directory does not carry the rows of the files under it.
+    if (rrc == 0)
+        LinuxFileTimesRename(p, old_canon, new_canon, (flags & kRenameExchange) != 0, LinuxNowFiletime());
+    return rrc;
 }
 
 // fchownat(dirfd, path, uid, gid, flags). GAP: AT_EMPTY_PATH is accepted
@@ -1751,16 +1891,19 @@ i64 DoFchownat(i64 dirfd, u64 user_path, u64 uid, u64 gid, u64 flags)
     return ChownCanonicalAt(core::CurrentProcess(), dirfd, user_path, uid, gid, (flags & kAtSymlinkNofollow) == 0);
 }
 
-// futimesat(dirfd, path, struct timeval[2]): no flags.
+// futimesat(dirfd, path, struct timeval[2]): no flags; NULL path targets dirfd.
 i64 DoFutimesat(i64 dirfd, u64 user_path, u64 user_times)
 {
     dirfd = static_cast<i64>(static_cast<i32>(dirfd));
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEIO;
-    if (const i64 trc = UtimesTimevalError(user_times); trc != 0)
+    LinuxUtimeRequest req{};
+    if (const i64 trc = ReadUtimesRequest(user_times, &req); trc != 0)
         return trc;
-    return TouchCanonicalAt(p, dirfd, user_path, true);
+    if (user_path == 0)
+        return (dirfd == kAtFdCwd) ? kEFAULT : TouchFd(p, dirfd, req);
+    return TouchCanonicalAt(p, dirfd, user_path, true, req);
 }
 
 // fchmodat(dirfd, path, mode) takes no flags argument (Linux passes 0 to
@@ -1796,8 +1939,7 @@ i64 DoFaccessat2(i64 dirfd, u64 user_path, u64 mode, u64 flags)
 
 // utimensat(dirfd, path, struct timespec[2], flags); path == NULL is
 // futimens(dirfd). Flags and times are validated as Linux does before
-// anything is looked up. GAP: AT_EMPTY_PATH with an empty path is not
-// resolved to dirfd (see DoFchownat).
+// anything is looked up.
 i64 DoUtimensat(i64 dirfd, u64 user_path, u64 user_times, u64 flags)
 {
     dirfd = static_cast<i64>(static_cast<i32>(dirfd));
@@ -1806,25 +1948,55 @@ i64 DoUtimensat(i64 dirfd, u64 user_path, u64 user_times, u64 flags)
         return kEIO;
     if ((flags & ~(kAtSymlinkNofollow | kAtEmptyPath)) != 0)
         return kEINVAL;
-    if (const i64 trc = UtimensTimespecError(user_times); trc != 0)
+    LinuxUtimeRequest req{};
+    if (const i64 trc = ReadUtimensRequest(user_times, &req); trc != 0)
         return trc;
     if (user_path != 0)
-        return TouchCanonicalAt(p, dirfd, user_path, (flags & kAtSymlinkNofollow) == 0);
-    // futimens: Linux refuses AT_SYMLINK_NOFOLLOW without a path.
-    if ((flags & kAtSymlinkNofollow) != 0)
-        return kEINVAL;
+    {
+        // AT_EMPTY_PATH with "" names dirfd itself (or CWD when AT_FDCWD).
+        if ((flags & kAtEmptyPath) != 0)
+        {
+            char first = 'x';
+            if (!mm::CopyFromUser(&first, reinterpret_cast<const void*>(user_path), 1))
+                return kEFAULT;
+            if (first == '\0')
+            {
+                if (dirfd != kAtFdCwd)
+                    return TouchFd(p, dirfd, req);
+                if (!req.set_atime && !req.set_mtime)
+                    return 0;
+                if (!RequireFsWrite(p))
+                    return kEACCES;
+                core::LinuxCwdSnapshot cwd_snap{};
+                const char* cwd_path = "/";
+                if (core::ProcessSnapshotLinuxCwd(p, &cwd_snap) && cwd_snap.path[0] == '/')
+                    cwd_path = cwd_snap.path;
+                u8 sbuf[144];
+                const i64 src = LinuxStatCanonicalPath(p, cwd_path, true, sbuf);
+                if (src < 0)
+                    return src;
+                bool read_only = false;
+                u32 duet_handle = 0;
+                char duet_sub[256];
+                if (ResolveDuetFsChmodTarget(p, cwd_path, sbuf, &duet_handle, duet_sub, &read_only) && read_only)
+                    return kEROFS;
+                if (ResolveModelessFatForMutation(p, cwd_path, sbuf, &read_only) && read_only)
+                    return kEROFS;
+                if (StatIsReadOnlyTier(sbuf))
+                    return kEROFS;
+                (void)LinuxFileTimesStoreRequest(p, cwd_path, req, LinuxNowFiletime(), LinuxStatGetTimes(sbuf));
+                return 0;
+            }
+        }
+        return TouchCanonicalAt(p, dirfd, user_path, (flags & kAtSymlinkNofollow) == 0, req);
+    }
+    // futimens(fd, times) is utimensat(fd, NULL, times, 0): Linux refuses any
+    // flag without a path, and AT_FDCWD with no path is a bad address.
     if (dirfd == kAtFdCwd)
         return kEFAULT;
-    if (dirfd < 0 || dirfd >= 16)
-        return kEBADF;
-    if (!RequireFsWrite(p))
-        return kEACCES;
-    const u64 masked_dirfd = util::MaskedIndex(static_cast<u64>(dirfd), 16);
-    core::LinuxFdAcquired acquired{};
-    if (!core::LinuxFdAcquire(p, static_cast<u32>(masked_dirfd), 0, &acquired))
-        return kEBADF;
-    core::LinuxFdAcquiredRelease(&acquired);
-    return 0;
+    if (flags != 0)
+        return kEINVAL;
+    return TouchFd(p, dirfd, req);
 }
 
 i64 DoMknodat(i64 dirfd, u64 user_path, u64 mode, u64 dev)

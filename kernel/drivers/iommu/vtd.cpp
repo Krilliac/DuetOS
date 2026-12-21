@@ -109,8 +109,10 @@ constexpr u64 kMaxIrqSerialFaultLogs = 8;
 // interval. Past that the handler sets FECTL.IM and stops draining the unit;
 // the next VtdFaultPoll (heartbeat, 5 s) unmasks and drains it.
 // window: lock-free counter. masked / unmask: written under g_fectl_lock
-// (leaf lock, register access only, IRQ-disabling in the kernel); masked is
-// also read lock-free by the handler.
+// (IRQ-disabling in the kernel; register/MMIO access only, lock order
+// g_fectl_lock -> g_vtd_unit_locks[unit] in VtdArmFaultIrqOnMmio;
+// g_vtd_unit_locks never takes g_fectl_lock); masked is also read lock-free
+// by the handler.
 constinit u32 g_fault_irq_window[kMaxIommus]{};
 constinit bool g_fault_irq_masked[kMaxIommus]{};
 constinit bool g_fault_irq_unmask[kMaxIommus]{}; // FECTL.IM was clear when throttled
@@ -2161,6 +2163,14 @@ void VtdArmFaultIrqOnMmio(const VtdIommuInfo& info, u32 bsp_apic_id, u8 vector)
     if (mmio == nullptr)
         return;
 
+    // Hold g_fectl_lock for the entire arm sequence so a concurrent
+    // VtdFaultPoll -> RearmFaultIrq cannot unmask FECTL.IM between step 1
+    // and step 4 while FEADDR/FEUADDR/FEDATA are being programmed or stale
+    // faults are being drained (FL-l18-vtd-arm-fectl-window).
+    // Lock order: g_fectl_lock -> g_vtd_unit_locks[unit].
+    FectlLockGuard fectl_guard(g_fectl_lock);
+    const u32 unit = FindUnitIndex(info);
+
     // 1. Mask fault interrupts while reprogramming MSI address/data.
     WriteReg32(mmio, kRegFectl, kFectlIm);
 
@@ -2176,7 +2186,7 @@ void VtdArmFaultIrqOnMmio(const VtdIommuInfo& info, u32 bsp_apic_id, u8 vector)
     //    registered unit (self-test) owns no ring, so the same rule applies
     //    without a lock. Not called from IRQ context: blocking lock is fine.
     (void)VtdDrainFaultsOnMmio(info, nullptr, nullptr, /*log_serial=*/false);
-    if (const u32 unit = FindUnitIndex(info); unit < kMaxIommus)
+    if (unit < kMaxIommus)
     {
         VtdUnitLockGuard guard(g_vtd_unit_locks[unit]);
         ServiceQueueErrorsLocked(unit);
@@ -2190,8 +2200,7 @@ void VtdArmFaultIrqOnMmio(const VtdIommuInfo& info, u32 bsp_apic_id, u8 vector)
 
     // 4. Unmask primary fault event interrupt (IM bit 31 = 0). A rate-limit
     //    mask taken before this re-arm is void: the unit starts a new window.
-    FectlLockGuard guard(g_fectl_lock);
-    if (const u32 unit = FindUnitIndex(info); unit < kMaxIommus)
+    if (unit < kMaxIommus)
     {
         g_fault_irq_unmask[unit] = false;
         __atomic_store_n(&g_fault_irq_masked[unit], false, __ATOMIC_RELEASE);

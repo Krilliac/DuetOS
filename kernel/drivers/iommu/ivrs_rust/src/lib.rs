@@ -346,15 +346,20 @@ mod tests {
         buf[start + 16..start + 18].copy_from_slice(&segment.to_le_bytes());
     }
 
-    fn push_ivhd_extended(buf: &mut Vec<u8>, flags: u8, base: u64, efr: u64) {
+    fn push_ivhd_extended_with_type(buf: &mut Vec<u8>, ty: u8, flags: u8, base: u64, segment: u16, efr: u64) {
         let start = buf.len();
         buf.resize(start + IVRS_IVHD_EXTENDED_BYTES, 0);
-        buf[start] = IVRS_TYPE_IVHD_EXTENDED;
+        buf[start] = ty;
         buf[start + 1] = flags;
         buf[start + 2..start + 4].copy_from_slice(&(IVRS_IVHD_EXTENDED_BYTES as u16).to_le_bytes());
         buf[start + 8..start + 16].copy_from_slice(&base.to_le_bytes());
+        buf[start + 16..start + 18].copy_from_slice(&segment.to_le_bytes());
         // attributes at +20, EFR at +24
         buf[start + 24..start + 32].copy_from_slice(&efr.to_le_bytes());
+    }
+
+    fn push_ivhd_extended(buf: &mut Vec<u8>, flags: u8, base: u64, efr: u64) {
+        push_ivhd_extended_with_type(buf, IVRS_TYPE_IVHD_EXTENDED, flags, base, 0, efr);
     }
 
     fn push_ivmd(buf: &mut Vec<u8>, base: u64, length: u64) {
@@ -510,6 +515,39 @@ mod tests {
         assert!(parse_ivrs(&buf, &mut out));
         assert_eq!(out.n_ivhds, 24);
         assert_eq!(out.ivhds[23].efr_register_image, 24);
+    }
+
+    #[test]
+    fn interleaved_three_types_above_eight_iommus() {
+        // FL-l18-ivrs-ivhd-cap: 12 IOMMUs x 3 block types (0x10, 0x11, 0x40) =
+        // 36 interleaved IVHD blocks (>8 IOMMUs, >24 raw blocks). Parser keeps
+        // one entry per (segment, base) with the highest block type (0x40) in
+        // first-appearance order.
+        const UNITS: usize = 12;
+        assert!(IVRS_MAX_IVHDS >= 24);
+        let mut buf = make_header();
+        for i in 0..UNITS {
+            let base = 0xFEA0_0000u64 + (i as u64) * 0x1_0000;
+            push_ivhd_fixed(&mut buf, 0, base, 0);
+        }
+        for i in (0..UNITS).rev() {
+            let base = 0xFEA0_0000u64 + (i as u64) * 0x1_0000;
+            push_ivhd_extended_with_type(&mut buf, IVRS_TYPE_IVHD_EXTENDED, 0, base, 0, 0x1100 + i as u64);
+        }
+        for i in 0..UNITS {
+            let base = 0xFEA0_0000u64 + (i as u64) * 0x1_0000;
+            push_ivhd_extended_with_type(&mut buf, IVRS_TYPE_IVHD_FULL, 0, base, 0, 0x4000 + i as u64);
+        }
+        patch_len(&mut buf);
+        let mut out = DuetosIvrs::default();
+        assert!(parse_ivrs(&buf, &mut out));
+        assert_eq!(out.ok, 1);
+        assert_eq!(out.n_ivhds as usize, UNITS);
+        for i in 0..UNITS {
+            assert_eq!(out.ivhds[i].iommu_base_address, 0xFEA0_0000u64 + (i as u64) * 0x1_0000);
+            assert_eq!(out.ivhds[i].block_type, IVRS_TYPE_IVHD_FULL);
+            assert_eq!(out.ivhds[i].efr_register_image, 0x4000 + i as u64);
+        }
     }
 
     fn assert_rejected(buf: &[u8]) {

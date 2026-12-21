@@ -32,6 +32,7 @@
 #include "drivers/gpu/amd_cp_ucode.h"
 #include "drivers/gpu/amd_gfx_fw.h"
 #include "drivers/gpu/amd_gpu.h"
+#include "drivers/gpu/dpms.h"
 #include "drivers/gpu/amd_ip_discovery.h"
 #include "drivers/gpu/bochs_vbe.h"
 #include "drivers/gpu/gpu.h"
@@ -359,7 +360,7 @@ const VirtioDisplayInfo& VirtioGpuGetDisplayInfo()
     return g_vd.display;
 }
 
-bool VirtioGpuSetupScanout(u32 width, u32 height)
+bool VirtioGpuSetupScanout(u32 width, u32 height, bool)
 {
     ++g_vd.setup_calls;
     g_vd.setup_w = width;
@@ -378,7 +379,7 @@ bool VirtioGpuSetupScanout(u32 width, u32 height)
     return true;
 }
 
-VirtioGpuRestoreResult VirtioGpuRestoreScanout()
+VirtioGpuRestoreResult VirtioGpuRestoreScanout(bool)
 {
     ++g_vd.restore_calls;
     if (g_vd.restore == VirtioGpuRestoreResult::kRestored)
@@ -394,6 +395,11 @@ VirtioGpuRestoreResult VirtioGpuRestoreScanout()
         g_vd.scanout.backing_bytes = static_cast<u64>(g_vd.fb.pitch) * g_vd.fb.height;
     }
     return g_vd.restore;
+}
+
+DpmsState DpmsGet()
+{
+    return DpmsState::On;
 }
 
 const VirtioScanoutInfo& VirtioGpuScanoutInfo()

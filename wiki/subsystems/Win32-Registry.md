@@ -184,7 +184,28 @@ thread made in the window already persisted them. Rules for the key set:
 
 ## On-Disk Hive Format
 
-`REGISTRY.HIV` lives at the FAT32 root. Each file is a 16-byte header
+`REGISTRY.HIV` lives at the root of the hive store. The store is FAT32
+volume 0 when it is mounted (existing installs keep their hive there);
+otherwise it is the DuetFS system volume, the one mounted on-disk DuetFS
+volume (`/disks/duetfs<N>`) that carries the installer sentinel
+`/etc/installed` (owner decision OD-15). Two installed DuetFS volumes
+are ambiguous and give no store. The kernel registers the DuetFS
+backend (`registry_hive_sysvol.cpp`) through
+`RegistryHiveSetSystemStore` before the boot self-test and load; the
+seam and its replace protocol are in `registry_hive_store.h`. The store
+kind is latched at load, the DuetFS system-volume backend additionally
+latches the resolved volume's `(mount_handle, BlockDeviceGeneration)` on
+first resolution, and the volume is re-resolved and generation-checked on
+every load, save, and I/O operation: a store that vanishes or is replaced
+by a different device incarnation mid-boot makes saves report `NoVolume`
+and refuses I/O substitution, and saves never switch to another backend. A store that
+first appears after load is adopted only while it holds neither
+`REGISTRY.HIV` nor `REGISTRY.TMP`; otherwise persistence is blocked for
+the boot, so a hive this boot never applied is not overwritten. With no
+store at all the registry is volatile: load logs one WARN and
+`RegFlushKey` fails.
+
+Each file is a 16-byte header
 (magic `DHIV`, u32 version 1, u32 payload length, u32 CRC-32 of the
 payload, little-endian) followed by the payload, so a torn or corrupt
 file is detected instead of applied. Headerless files from earlier
@@ -231,7 +252,9 @@ ignore it (the in-RAM change stands, as on Windows); `NtFlushKey` /
 advapi32_32.dll) validate the handle (open key or predefined root),
 then — only for a caller holding `kCapFsWrite`, like every other path
 into the save — re-run the save, which retries one that failed earlier,
-and return `STATUS_REGISTRY_IO_FAILED` for `Blocked` / `Failed`. Without
+and return `STATUS_REGISTRY_IO_FAILED` for `NoVolume` (volatile
+registry: nothing durable to flush to), `Blocked` and `Failed`
+(`HiveFlushReportsSuccess` in `registry_hive_store.h`). Without
 the cap a valid handle gets `STATUS_ACCESS_DENIED` and nothing is
 written. Two rules keep the
 save cheap and safe:

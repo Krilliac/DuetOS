@@ -2,10 +2,9 @@
  * DuetOS — Intel CET probe, v0 (plan E1).
  *
  * Reads CPUID(7,0) for the SS / IBT support bits and stashes
- * them in a global. v0 ENABLE path is deliberately absent —
- * landing the probe first lets a future slice gate the
- * `IA32_S_CET` writes + shadow-stack allocations on a real
- * signal rather than a static config knob.
+ * them in a global. `CetEnable` exists but has no caller yet (see
+ * cet.h NOT IN SCOPE); it gates the `IA32_S_CET` writes on that
+ * probe, on the build flag, and on `CetAuditKernelEntryLandingPads`.
  */
 
 #include "arch/x86_64/cet.h"
@@ -15,6 +14,16 @@
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "util/string.h"
+
+// Ring-0 entry stubs (assembly). Declared exactly as their other C++
+// users declare them (idt.cpp, lapic.cpp, smp.cpp, asm_entry_table.cpp).
+extern "C"
+{
+    extern duetos::u64 isr_stub_table[256]; // arch/x86_64/exceptions.S
+    void isr_spurious();                    // arch/x86_64/exceptions.S
+    void linux_syscall_entry();             // subsystems/linux/syscall_entry.S
+    void nt_syscall_entry();                // subsystems/win32/nt_syscall_entry.S
+} // extern "C"
 
 namespace duetos::arch
 {
@@ -104,6 +113,45 @@ const CetStatus& CetGet()
 namespace
 {
 
+const u8* CodeBytes(void (*fn)())
+{
+    return reinterpret_cast<const u8*>(fn);
+}
+
+void NoteLandingPad(CetLandingPadReport& report, const u8* code, const char* name, u32 vector)
+{
+    ++report.checked;
+    if (CetIsEndbr64(code))
+    {
+        return;
+    }
+    if (report.missing == 0)
+    {
+        report.first_missing = name;
+        report.first_missing_vector = vector;
+    }
+    ++report.missing;
+}
+
+} // namespace
+
+CetLandingPadReport CetAuditKernelEntryLandingPads()
+{
+    CetLandingPadReport report{};
+    report.first_missing_vector = kCetNotAnIdtVector;
+    for (u32 vector = 0; vector < 256; ++vector)
+    {
+        NoteLandingPad(report, reinterpret_cast<const u8*>(isr_stub_table[vector]), "isr_stub_table", vector);
+    }
+    NoteLandingPad(report, CodeBytes(&isr_spurious), "isr_spurious", kCetNotAnIdtVector);
+    NoteLandingPad(report, CodeBytes(&linux_syscall_entry), "linux_syscall_entry", kCetNotAnIdtVector);
+    NoteLandingPad(report, CodeBytes(&nt_syscall_entry), "nt_syscall_entry", kCetNotAnIdtVector);
+    return report;
+}
+
+namespace
+{
+
 // Use the kernel-wide ReadCr4/ReadCr0 from arch/cpu.h — local copies
 // here would shadow the namespace versions. WriteCr4 isn't in cpu.h yet
 // so we keep it local with an explicit memory clobber.
@@ -113,6 +161,23 @@ using ::duetos::arch::ReadCr4;
 void WriteCr4(u64 v)
 {
     asm volatile("mov %0, %%cr4" : : "r"(v) : "memory");
+}
+
+// Why IBT stays off on a CPU that has it. Two causes: the C++ build has
+// no ENDBR64 (no -fcf-protection=branch), or the build has it and
+// CetAuditKernelEntryLandingPads found an asm ring-0 entry without one
+// (CetEnable already logged the first such entry).
+void WriteIbtSkipReason(bool build_has_endbr)
+{
+    if (build_has_endbr)
+    {
+        SerialWrite("[cpu] cet: skipping IBT enable - ring-0 entry landing-pad audit failed\n");
+    }
+    else
+    {
+        SerialWrite("[cpu] cet: skipping IBT enable - kernel not built with "
+                    "-fcf-protection=branch (DUETOS_KERNEL_HAS_ENDBR undef)\n");
+    }
 }
 
 } // namespace
@@ -137,12 +202,27 @@ void CetEnable(u64 kernel_ssp_top)
         probed.ss_supported = false;
     }
 #if defined(DUETOS_KERNEL_HAS_ENDBR)
-    constexpr bool kKernelHasEndbr = true;
+    constexpr bool kBuildHasEndbr = true;
 #else
-    constexpr bool kKernelHasEndbr = false;
+    constexpr bool kBuildHasEndbr = false;
 #endif
+    // The compiler flag covers C++ only. Every ring-0 entry the CPU reaches
+    // by a far transfer (IDT stubs, LSTAR, the NT gate) is hand-written asm,
+    // so IBT also needs each of those to open with ENDBR64. Fail closed.
+    bool kernel_has_endbr = kBuildHasEndbr;
+    if (kBuildHasEndbr && probed.ibt_supported)
+    {
+        const CetLandingPadReport pads = CetAuditKernelEntryLandingPads();
+        if (pads.missing != 0)
+        {
+            SerialWrite("[cpu] cet: IBT refused - ring-0 entry without ENDBR64: ");
+            SerialWrite(pads.first_missing);
+            SerialWrite("\n");
+            kernel_has_endbr = false;
+        }
+    }
 
-    const CetEnablePlan plan = CetComputeEnablePlan(probed, kernel_ssp_top, ReadCr0(), kKernelHasEndbr);
+    const CetEnablePlan plan = CetComputeEnablePlan(probed, kernel_ssp_top, ReadCr0(), kernel_has_endbr);
     if (!plan.should_enable)
     {
         if (plan.reason == CetPlanReason::kCr0WpDisabled)
@@ -151,10 +231,9 @@ void CetEnable(u64 kernel_ssp_top)
         }
         else if (plan.reason == CetPlanReason::kNothingToEnable)
         {
-            if (probed.ibt_supported && !kKernelHasEndbr)
+            if (probed.ibt_supported && !kernel_has_endbr)
             {
-                SerialWrite("[cpu] cet: skipping IBT enable — kernel not built with "
-                            "-fcf-protection=branch (DUETOS_KERNEL_HAS_ENDBR undef)\n");
+                WriteIbtSkipReason(kBuildHasEndbr);
             }
             if (probed.ss_supported && !CetIsValidKernelSsp(kernel_ssp_top))
             {
@@ -164,10 +243,9 @@ void CetEnable(u64 kernel_ssp_top)
         return;
     }
 
-    if (probed.ibt_supported && !kKernelHasEndbr)
+    if (probed.ibt_supported && !kernel_has_endbr)
     {
-        SerialWrite("[cpu] cet: skipping IBT enable — kernel not built with "
-                    "-fcf-protection=branch (DUETOS_KERNEL_HAS_ENDBR undef)\n");
+        WriteIbtSkipReason(kBuildHasEndbr);
     }
 
     // Program IA32_PL0_SSP before IA32_S_CET, and write CET MSRs while
@@ -242,6 +320,33 @@ void CetSelfTest()
     const CetEnablePlan plan = CetComputeEnablePlan(sim, seeded_top, kCetCr0WpBit, true);
     KASSERT(plan.should_enable && plan.enable_ss && plan.enable_ibt && plan.set_pl0_ssp, "arch/cet",
             "CetComputeEnablePlan failed on valid primed SSP");
+
+    // 5. ENDBR64 landing pads on every ring-0 entry. Pure read of kernel
+    //    text: IDT stubs, isr_spurious, the SYSCALL entry and the NT gate.
+    KASSERT(CetIsEndbr64(kCetEndbr64Bytes), "arch/cet", "ENDBR64 matcher rejects F3 0F 1E FA");
+    constexpr u8 kEndbr32[4] = {0xF3, 0x0F, 0x1E, 0xFB};
+    KASSERT(!CetIsEndbr64(kEndbr32) && !CetIsEndbr64(nullptr), "arch/cet", "ENDBR64 matcher accepts non-ENDBR64");
+    const CetLandingPadReport pads = CetAuditKernelEntryLandingPads();
+    {
+        SerialLineGuard guard;
+        SerialWrite("[cet] entry landing pads: checked=");
+        SerialWriteHex(pads.checked);
+        SerialWrite(" missing=");
+        SerialWriteHex(pads.missing);
+        if (pads.missing != 0)
+        {
+            SerialWrite(" first=");
+            SerialWrite(pads.first_missing);
+            if (pads.first_missing_vector != kCetNotAnIdtVector)
+            {
+                SerialWrite(" vector=");
+                SerialWriteHex(pads.first_missing_vector);
+            }
+        }
+        SerialWrite("\n");
+    }
+    KASSERT(pads.checked == 259u, "arch/cet", "entry landing-pad audit skipped a target");
+    KASSERT_WITH_VALUE(pads.missing == 0, "arch/cet", "ring-0 entry without ENDBR64 landing pad", pads.missing);
 
     SerialWrite("[cet-selftest] PASS\n");
 }

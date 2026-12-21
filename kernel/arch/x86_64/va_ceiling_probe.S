@@ -4,11 +4,12 @@
  * Companion of va_ceiling_probe.cpp (cmdline `va_probe=top-page`). No
  * unprivileged frame writer can hand a return stub a non-canonical RIP, so
  * the stubs' slow path (UserReturnNonCanonicalRip) never runs on a normal
- * boot. These entries build the TrapFrame a ring-3 `syscall` would have left
- * on the task's kernel stack, with frame->rip = 2^47, and jump straight to
- * the real return gate of the Linux or the native syscall stub. Expected:
- * the gate refuses the RIP and calls UserReturnNonCanonicalRip; iretq never
- * sees it.
+ * boot. These entries build the TrapFrame a ring-3 `syscall` or `int 0x80`
+ * would have left on the task's kernel stack, with frame->rip = 2^47, and
+ * jump straight to the real return gate of the Linux syscall stub
+ * (`linux_syscall_return_gate`) or the shared IDT/native return gate
+ * (`isr_user_return_gate` in `exceptions.S`). Expected: the gate refuses
+ * the RIP and calls UserReturnNonCanonicalRip; iretq never sees it.
  *
  * VaProbeEnterLinuxReturnGate / VaProbeEnterNativeReturnGate
  *   (user_rip = rdi, user_rsp = rsi, kernel_stack_top = rdx) - [[noreturn]].
@@ -58,7 +59,7 @@ VaProbeEnterLinuxReturnGate:
 .type VaProbeEnterNativeReturnGate, @function
 VaProbeEnterNativeReturnGate:
     VA_PROBE_BUILD_SYSCALL_FRAME
-    jmp     native_syscall_return_gate
+    jmp     isr_user_return_gate
 .size VaProbeEnterNativeReturnGate, . - VaProbeEnterNativeReturnGate
 
 /* -------------------------------------------------------------------------

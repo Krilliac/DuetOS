@@ -45,6 +45,8 @@
 #include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/fs_modify_notify.h"
 #include "subsystems/linux/linux_file_mmap.h"
+#include "fs/file_times.h"
+#include "subsystems/linux/linux_stat_times.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "sync/spinlock.h"
 #include "util/nospec.h"
@@ -54,6 +56,40 @@
 #include <map>
 #include <string>
 #include <vector>
+
+namespace
+{
+std::vector<std::string> g_times_set_paths;
+} // namespace
+
+// L10: the timestamp overlay and the vDSO realtime clock as recording fakes (the stat / write / open
+// handlers under test stamp and read them; the real store is covered by test_linux_stat_times_l10).
+namespace duetos::fs::file_times
+{
+bool Set(const FileTimesKey& key, const FileTimes&, const FileTimes&)
+{
+    g_times_set_paths.emplace_back(key.path);
+    return true;
+}
+bool Get(const FileTimesKey&, FileTimes*)
+{
+    return false;
+}
+void Forget(const FileTimesKey&) {}
+bool Replace(const FileTimesKey&, const FileTimes&)
+{
+    return true;
+}
+void Rename(const FileTimesKey&, const FileTimesKey&, bool, u64) {}
+} // namespace duetos::fs::file_times
+
+namespace duetos::subsystems::linux::internal
+{
+u64 LinuxRealtimeVdsoNowNs()
+{
+    return 1700000000ULL * 1000000000ULL;
+}
+} // namespace duetos::subsystems::linux::internal
 
 using namespace duetos;
 
@@ -634,6 +670,7 @@ void Reset()
     for (auto& t : g_fat)
         t.clear();
     g_events.clear();
+    g_times_set_paths.clear();
     g_duet_tracked_renames = 0;
     g_duet_device_ro = false;
     g_caps = core::CapSetEmpty();
@@ -964,6 +1001,37 @@ void TestDoFtruncate()
     EXPECT_EQ(DoFtruncate(3, 5), 0);
     EXPECT_EQ(g_duet[1]["/f"].size, 5ull);
     g_fd3_status_flags = 2;
+
+    // L10 r4 B1: production-shaped FAT32 fd (`path` is volume-relative with no
+    // leading '/', `times_path` is canonical) MUST stamp `times_path`, and a
+    // custom-root RamVol fd (`path` backend-translated, `times_path` jailed
+    // canonical) MUST stamp `times_path` rather than `path`.
+    g_times_set_paths.clear();
+    g_fd3 = core::Process::LinuxFd{};
+    g_fd3.state = 2;
+    g_fd3.vfs_backing = core::Process::kLinuxFdBackingFat32;
+    g_fd3.vfs_volume = 0;
+    g_fd3.vfs_object = 1;
+    g_fd3.vfs_generation = 1;
+    std::strncpy(g_fd3.path, "F.TXT", sizeof(g_fd3.path) - 1);
+    std::strncpy(g_fd3.times_path, "/fat/F.TXT", sizeof(g_fd3.times_path) - 1);
+    EXPECT_EQ(DoFtruncate(3, 4), 0);
+    EXPECT_EQ(g_times_set_paths.size(), 1u);
+    if (!g_times_set_paths.empty())
+        EXPECT_TRUE(g_times_set_paths.back() == "/fat/F.TXT");
+
+    PutRam("/tmp/ftrunc_ram", "abcdef");
+    g_times_set_paths.clear();
+    g_fd3 = core::Process::LinuxFd{};
+    g_fd3.state = 2;
+    g_fd3.vfs_backing = core::Process::kLinuxFdBackingRamVol;
+    std::strncpy(g_fd3.path, "/tmp/ftrunc_ram", sizeof(g_fd3.path) - 1);
+    std::strncpy(g_fd3.times_path, "/r.txt", sizeof(g_fd3.times_path) - 1);
+    EXPECT_EQ(DoFtruncate(3, 2), 0);
+    EXPECT_EQ(g_times_set_paths.size(), 1u);
+    if (!g_times_set_paths.empty())
+        EXPECT_TRUE(g_times_set_paths.back() == "/r.txt");
+    (void)fs::RamVolUnlink("/tmp/ftrunc_ram");
 }
 } // namespace
 

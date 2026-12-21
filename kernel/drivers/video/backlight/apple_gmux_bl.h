@@ -14,10 +14,9 @@
  *     GMUX_BRIGHTNESS_MASK (0x00ffffff), gmux_probe() max-brightness read and
  *     cap, gmux_get_brightness()/gmux_update_status().
  *
- * Only the I/O-port flavours (classic PIO and indexed) are implemented. The
- * MMIO gmux (T2-era Macs, APPLE_GMUX_TYPE_MMIO, GMUX_MMIO_*) is detected and
- * refused: GAP: MMIO gmux backlight (needs an MMIO resource mapping and the
- * GMUX_MMIO_PORT_SELECT/COMMAND_SEND protocol).
+ * All three flavours are implemented: classic PIO and indexed through
+ * `GmuxPort` here (I/O ports), and the MMIO gmux (T2-era Macs,
+ * APPLE_GMUX_TYPE_MMIO) through `GmuxMmioPort` in apple_gmux_mmio.h.
  *
  * Port I/O is abstracted by `GmuxIoOps` so the protocol is host-testable.
  */
@@ -94,7 +93,9 @@ struct GmuxCrsResources
 
 /// Parse an ACPI `_CRS` resource template (ACPI 6.5 6.4.2/6.4.3) for the
 /// first I/O range (I/O Port 0x47 / Fixed I/O 0x4B) and the first memory
-/// range (Memory32Fixed 0x86 / Memory32 0x85). Returns false on a truncated
+/// range (Memory32Fixed 0x86 / Memory32 0x85 / DWord 0x87 or QWord 0x8A
+/// address space with resource type 0 = memory; ACPI 6.5 6.4.3.5). A QWord
+/// length above 32 bits saturates `mem_len`. Returns false on a truncated
 /// or unterminated template.
 constexpr bool GmuxParseCrs(const u8* buf, u32 len, GmuxCrsResources* out)
 {
@@ -148,23 +149,94 @@ constexpr bool GmuxParseCrs(const u8* buf, u32 len, GmuxCrsResources* out)
                     base |= static_cast<u32>(buf[body + 1u + k]) << (8u * k);
                     mlen |= static_cast<u32>(buf[body + 5u + k]) << (8u * k);
                 }
-                out->mem_base = base;
-                out->mem_len = mlen;
-                out->has_mem = mlen != 0u;
+                if (mlen != 0u)
+                {
+                    if (static_cast<u64>(base) + static_cast<u64>(mlen) > 0x100000000ull)
+                        return false;
+                    out->mem_base = base;
+                    out->mem_len = mlen;
+                    out->has_mem = true;
+                }
             }
             else if (item == 0x05u && ilen == 17u && !out->has_mem)
             {
                 // Memory32: [0] info, [1..4] min, [5..8] max, [9..12] align, [13..16] length
-                u32 base = 0u;
+                u32 min_base = 0u;
+                u32 max_base = 0u;
                 u32 mlen = 0u;
                 for (u32 k = 0u; k < 4u; ++k)
                 {
-                    base |= static_cast<u32>(buf[body + 1u + k]) << (8u * k);
+                    min_base |= static_cast<u32>(buf[body + 1u + k]) << (8u * k);
+                    max_base |= static_cast<u32>(buf[body + 5u + k]) << (8u * k);
                     mlen |= static_cast<u32>(buf[body + 13u + k]) << (8u * k);
                 }
-                out->mem_base = base;
-                out->mem_len = mlen;
-                out->has_mem = mlen != 0u;
+                if (mlen != 0u)
+                {
+                    if (min_base != max_base || static_cast<u64>(min_base) + static_cast<u64>(mlen) > 0x100000000ull)
+                        return false;
+                    out->mem_base = min_base;
+                    out->mem_len = mlen;
+                    out->has_mem = true;
+                }
+            }
+            else if (item == 0x07u && ilen >= 23u && buf[body] == 0u && !out->has_mem)
+            {
+                // DWord Address Space, memory: [0] type, [1] flags, [2] type
+                // flags, [3..6] granularity, [7..10] min, [11..14] max,
+                // [15..18] translation, [19..22] length. Reject translated or
+                // non-fixed ranges instead of silently dropping `_TRA`.
+                const u8 gflags = buf[body + 1u];
+                const u8 tflags = buf[body + 2u];
+                u32 min_addr = 0u;
+                u32 max_addr = 0u;
+                u32 tra = 0u;
+                u32 mlen = 0u;
+                for (u32 k = 0u; k < 4u; ++k)
+                {
+                    min_addr |= static_cast<u32>(buf[body + 7u + k]) << (8u * k);
+                    max_addr |= static_cast<u32>(buf[body + 11u + k]) << (8u * k);
+                    tra |= static_cast<u32>(buf[body + 15u + k]) << (8u * k);
+                    mlen |= static_cast<u32>(buf[body + 19u + k]) << (8u * k);
+                }
+                if (mlen != 0u)
+                {
+                    if ((gflags & 0x0Cu) != 0x0Cu || (tflags & 0x20u) != 0u || tra != 0u || max_addr < min_addr ||
+                        static_cast<u64>(max_addr) - static_cast<u64>(min_addr) != static_cast<u64>(mlen) - 1ull ||
+                        static_cast<u64>(min_addr) + static_cast<u64>(mlen) > 0x100000000ull)
+                        return false;
+                    out->mem_base = min_addr;
+                    out->mem_len = mlen;
+                    out->has_mem = true;
+                }
+            }
+            else if (item == 0x0Au && ilen >= 43u && buf[body] == 0u && !out->has_mem)
+            {
+                // QWord Address Space, memory: [0] type, [1] flags, [2] type
+                // flags, [3..10] granularity, [11..18] min, [19..26] max,
+                // [27..34] translation, [35..42] length. Reject translated or
+                // non-fixed ranges instead of silently dropping `_TRA`.
+                const u8 gflags = buf[body + 1u];
+                const u8 tflags = buf[body + 2u];
+                u64 min_addr = 0u;
+                u64 max_addr = 0u;
+                u64 tra = 0u;
+                u64 mlen = 0u;
+                for (u32 k = 0u; k < 8u; ++k)
+                {
+                    min_addr |= static_cast<u64>(buf[body + 11u + k]) << (8u * k);
+                    max_addr |= static_cast<u64>(buf[body + 19u + k]) << (8u * k);
+                    tra |= static_cast<u64>(buf[body + 27u + k]) << (8u * k);
+                    mlen |= static_cast<u64>(buf[body + 35u + k]) << (8u * k);
+                }
+                if (mlen != 0u)
+                {
+                    if ((gflags & 0x0Cu) != 0x0Cu || (tflags & 0x20u) != 0u || tra != 0ull || max_addr < min_addr ||
+                        (max_addr - min_addr) != (mlen - 1ull))
+                        return false;
+                    out->mem_base = min_addr;
+                    out->mem_len = (mlen > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<u32>(mlen);
+                    out->has_mem = true;
+                }
             }
             pos += 3u + ilen;
         }
@@ -177,7 +249,7 @@ enum class GmuxType : u8
     None = 0,
     Pio = 1,     // APPLE_GMUX_TYPE_PIO ("classic")
     Indexed = 2, // APPLE_GMUX_TYPE_INDEXED
-    Mmio = 3,    // APPLE_GMUX_TYPE_MMIO (refused)
+    Mmio = 3,    // APPLE_GMUX_TYPE_MMIO (apple_gmux_mmio.h)
 };
 
 struct GmuxIoOps
@@ -324,13 +396,18 @@ constexpr u32 GmuxSanitizeMax(u32 raw_max)
 struct AppleGmuxProbeInfo
 {
     bool acpi_device; // an APP000B device was found
-    GmuxType type;    // detected flavour (Mmio is refused)
+    GmuxType type;    // detected flavour
     u16 io_base;
     u16 io_len;
+    u64 mem_base; // `_CRS` memory resource base (MMIO gmux only)
+    u32 mem_len;  // `_CRS` memory resource length (MMIO gmux only)
 };
 
-/// Find the APP000B ACPI device, parse `_CRS`, detect PIO/indexed gmux and
-/// fill a Platform-type descriptor. Process context (AML + port I/O).
+/// Find the APP000B ACPI device, parse `_CRS`, detect a PIO / indexed gmux
+/// on its I/O range or, with no usable I/O range, an MMIO gmux on its first
+/// memory range, and fill a Platform-type descriptor. Detection only reads;
+/// no gmux register is written until a brightness set. Process context
+/// (AML + port I/O / MMIO).
 bool AppleGmuxBacklightProbe(BacklightDeviceDesc* out_desc, AppleGmuxProbeInfo* out_info);
 
 void AppleGmuxBacklightReset();

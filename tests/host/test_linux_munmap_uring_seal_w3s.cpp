@@ -168,10 +168,12 @@ bool LinuxIsRangeSealed(u64 pid, u64 addr, u64 len)
         ++g_seal_checks_unlocked;
     return pid == g_proc_storage.pid && g_sealed && OverlapsRing(addr, len);
 }
-u64 MemfdUnmapRange(core::Process*, u64, u64)
+duetos::i64 g_memfd_unmap_rc = 0;
+
+i64 MemfdUnmapRange(core::Process*, u64, u64)
 {
     ++g_memfd_calls;
-    return 0;
+    return g_memfd_unmap_rc;
 }
 
 namespace
@@ -266,6 +268,19 @@ int main()
         EXPECT_EQ(g_uring_calls_unlocked, 0);
         EXPECT_TRUE(g_ring_mapped);
     }
+
+    // 7. A negative MemfdUnmapRange return (e.g. -EBUSY or -ENOMEM on split
+    //    exhaustion) propagates out of DoMunmap without tearing down user pages.
+    Reset();
+    duetos::subsystems::linux::internal::g_memfd_unmap_rc = -16; // -EBUSY
+    {
+        const duetos::i64 rv = DoMunmap(kRingBase + kRingLen, 4096);
+        EXPECT_EQ(rv, -16);
+        EXPECT_EQ(g_memfd_calls, 1);
+        EXPECT_EQ(g_page_unmaps, 0);
+        EXPECT_TRUE(!g_vm_locked);
+    }
+    duetos::subsystems::linux::internal::g_memfd_unmap_rc = 0;
 
     return duetos_host_test::finish_main("linux_munmap_uring_seal_w3s");
 }

@@ -83,7 +83,13 @@ void CmdGpu()
     bool saw_virtio = false;
     for (u64 i = 0; i < n; ++i)
     {
-        const auto& g = duetos::drivers::gpu::Gpu(i);
+        // Snapshot, not Gpu(i): a driver-domain restart may drop the table mid-walk.
+        duetos::drivers::gpu::GpuInfo g{};
+        if (!duetos::drivers::gpu::GpuSnapshot(i, &g))
+        {
+            ConsoleWriteln("GPU: (driver domain restarting; try again)");
+            break;
+        }
         ConsoleWrite("GPU ");
         WriteU64Dec(i);
         ConsoleWrite(": vid=");
@@ -132,8 +138,9 @@ void CmdGpu()
 
     if (saw_virtio)
     {
-        const auto v = duetos::drivers::gpu::VirtioGpuLastLayout();
-        if (v.present)
+        duetos::drivers::gpu::VirtioGpuLayout v{};
+        const bool layout_snap = duetos::drivers::gpu::VirtioGpuLastLayoutSnapshot(&v);
+        if (layout_snap && v.present)
         {
             ConsoleWriteln("virtio-gpu layout:");
             ConsoleWrite("  common_cfg phys=");
@@ -146,13 +153,17 @@ void CmdGpu()
             WriteU64Hex(v.device_status_after_reset, 2);
             ConsoleWriteChar('\n');
         }
+        else if (!layout_snap)
+        {
+            ConsoleWriteln("virtio-gpu: layout unavailable (GPU domain busy)");
+        }
         else
         {
             ConsoleWriteln("virtio-gpu: device present but probe incomplete (no common_cfg)");
         }
 
-        const auto& d = duetos::drivers::gpu::VirtioGpuLastDisplayInfo();
-        if (d.valid)
+        duetos::drivers::gpu::VirtioDisplayInfo d{};
+        if (duetos::drivers::gpu::VirtioGpuLastDisplayInfoSnapshot(&d) && d.valid)
         {
             ConsoleWrite("virtio-gpu displays: ");
             WriteU64Dec(d.active_scanouts);
@@ -179,8 +190,8 @@ void CmdGpu()
             ConsoleWriteln("virtio-gpu displays: GET_DISPLAY_INFO not issued or failed");
         }
 
-        const auto& sc = duetos::drivers::gpu::VirtioGpuScanoutInfo();
-        if (sc.ready)
+        duetos::drivers::gpu::VirtioScanoutInfo sc{};
+        if (duetos::drivers::gpu::VirtioGpuScanoutSnapshot(&sc) && sc.ready)
         {
             ConsoleWrite("virtio-gpu scanout ");
             WriteU64Dec(sc.scanout_id);
@@ -613,7 +624,10 @@ void CmdVbe(u32 argc, char** argv)
         const u64 gn = duetos::drivers::gpu::GpuCount();
         for (u64 i = 0; i < gn; ++i)
         {
-            const auto& g = duetos::drivers::gpu::Gpu(i);
+            // Snapshot, not Gpu(i): a driver-domain restart may drop the table mid-walk.
+            duetos::drivers::gpu::GpuInfo g{};
+            if (!duetos::drivers::gpu::GpuSnapshot(i, &g))
+                break;
             if (g.vendor_id == duetos::drivers::gpu::kVendorQemuBochs && g.mmio_phys != 0)
             {
                 lfb_phys = g.mmio_phys;

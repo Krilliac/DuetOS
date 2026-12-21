@@ -31,8 +31,9 @@
  *
  * Context: kernel (freestanding — no libc, no heap). Called from the
  * PE spawn path after PeLoad, using the raw PE file bytes that are
- * still in kernel memory. The result is copied onto Process and
- * consulted by Win32 thunks (IsProcessDPIAware, token queries, etc.).
+ * still in kernel memory. The result is copied onto Process.
+ * dpi_awareness seeds Process::win32_dpi_state, which user32 and shcore
+ * read through SYS_WIN32_DPI_AWARENESS (subsystems/win32/dpi_syscall.cpp).
  *
  * Thread safety: stateless pure function — safe from any context.
  */

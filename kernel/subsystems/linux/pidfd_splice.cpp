@@ -337,6 +337,7 @@ struct ScopedLinuxFdAcquired
 
 } // namespace
 
+// GAP: splice into a regular file does not advance its mtime / ctime (see DoFallocate).
 i64 DoSplice(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u64 len, u64 flags)
 {
     core::Process* p = core::CurrentProcess();

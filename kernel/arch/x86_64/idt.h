@@ -37,12 +37,30 @@ void IdtLoadForCurrent();
 /// interrupt gate.
 void IdtSetGate(u8 vector, u64 handler);
 
+/// The native/Win32 `int 0x80` syscall gate: the only vector user code may
+/// raise with `int N`.
+inline constexpr u8 kIdtUserSyscallVector = 0x80;
+
+/// User-gate allowlist. True only for vectors that are part of the
+/// user-kernel ABI, i.e. may carry a DPL=3 gate. Today that is exactly
+/// 0x80. Vector 0x2E (the legacy NT `int 0x2E` gate) is deliberately NOT
+/// on the list: it is also the remapped legacy IRQ14 vector (32 + 14), so a
+/// DPL=3 gate there would let user code fake a device interrupt. It stays a
+/// DPL=0 gate; user `int 0x2E` takes #GP and the ring-3 fault path (see
+/// wiki/reference/Design-Decisions.md "IDT vector 0x2E stays DPL0"). Pure;
+/// safe in any context.
+[[nodiscard]] inline constexpr bool IdtVectorIsUserAbiGate(u8 vector) noexcept
+{
+    return vector == kIdtUserSyscallVector;
+}
+
 /// Same as IdtSetGate, but installs a DPL=3 interrupt gate — which is what
 /// makes `int N` legal from ring 3. Used by the syscall gate at vector
 /// 0x80. A DPL=0 gate on a user-reachable vector would #GP(vector) on every
 /// `int` from ring 3, which is the correct posture for vectors the user
-/// has no business touching; flip to this variant only on vectors that are
-/// explicitly part of the user-kernel ABI.
+/// has no business touching. Panics (KASSERT) unless
+/// `IdtVectorIsUserAbiGate(vector)`: widening the user ABI means editing
+/// that allowlist, not calling this with a new vector.
 void IdtSetUserGate(u8 vector, u64 handler);
 
 /// Patch an existing gate's IST field so the CPU switches to the

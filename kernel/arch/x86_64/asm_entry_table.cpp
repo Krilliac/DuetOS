@@ -25,7 +25,6 @@
 #include "arch/x86_64/cet.h"
 #include "arch/x86_64/fpu.h"
 #include "arch/x86_64/serial.h"
-#include "arch/x86_64/syscall_msr.h"
 #include "arch/x86_64/traps.h"
 #include "subsystems/win32/seh_unwind.h"
 #include "util/types.h"
@@ -33,10 +32,8 @@
 extern "C"
 {
     /* Symbols defined in .S files this slice introduces. */
-    void native_syscall_entry();                           // arch/x86_64/native_syscall_entry.S
     void nt_syscall_entry();                               // subsystems/win32/nt_syscall_entry.S
     void Win32ThreadEntryThunk();                          // subsystems/win32/thread_thunk.S
-    void NativeSyscallEntry(duetos::arch::TrapFrame*);     // arch/x86_64/syscall_msr.cpp
     void NtSyscallEntryDispatch(duetos::arch::TrapFrame*); // subsystems/win32/nt_dispatch.cpp
 } // extern "C"
 
@@ -57,8 +54,6 @@ const AsmEntry kAsmEntryAnchor[] = {
     {"FpuSaveXState", reinterpret_cast<const void*>(&FpuSaveXState)},
     {"FpuRestoreXState", reinterpret_cast<const void*>(&FpuRestoreXState)},
     {"FpuInitState", reinterpret_cast<const void*>(&FpuInitState)},
-    {"native_syscall_entry", reinterpret_cast<const void*>(&native_syscall_entry)},
-    {"NativeSyscallEntry", reinterpret_cast<const void*>(&NativeSyscallEntry)},
     {"nt_syscall_entry", reinterpret_cast<const void*>(&nt_syscall_entry)},
     {"NtSyscallEntryDispatch", reinterpret_cast<const void*>(&NtSyscallEntryDispatch)},
     {"RtlCaptureContext", reinterpret_cast<const void*>(&RtlCaptureContext)},
@@ -68,7 +63,6 @@ const AsmEntry kAsmEntryAnchor[] = {
     {"CetSetPl0Ssp", reinterpret_cast<const void*>(&CetSetPl0Ssp)},
     {"CetGetSsp", reinterpret_cast<const void*>(&CetGetSsp)},
     {"CetSwitchSsp", reinterpret_cast<const void*>(&CetSwitchSsp)},
-    {"SyscallRetargetForAbi", reinterpret_cast<const void*>(&SyscallRetargetForAbi)},
 };
 
 } // namespace

@@ -198,8 +198,17 @@ target in one static kernel pool: 16 target slots and a pixel slab of
 four 256x256 targets. Each process may hold at most half of each
 (`kMaxD2dTargetsPerOwner = 8`, `kMaxD2dPixelsPerOwner` = two 256x256
 targets); `CreateTarget` past either returns `kD2dSyscallErrNoSpace`,
-and `D2dReapByOwner` refunds the share at process exit. Known limit:
-the pool is still global, so several processes together can fill it.
+and `D2dReapByOwner` refunds the share at process exit. System reserve:
+user-mode callers together stop short of the last 2 slots and are placed
+strictly inside the first three-quarters of the pixel slab
+(`[0, kD2dSyscallPixelSlabPixels - kD2dSystemReservePixels)`), leaving a
+dedicated contiguous 256x256 reserve region (`kD2dSystemReserveTargets`,
+`kD2dSystemReservePixels`) that user allocations can never fragment; only
+kernel-mode callers may allocate from the reserve (preferring the reserve
+tail first). Known limit: the 14-slot user share is still
+global, so several processes together can fill it. Today the only
+kernel-mode (`user_mode=false`) caller is `D2dSyscallSelfTest`; no
+production kernel client draws on the reserve yet.
 
 ## Canonical ABI alignment
 

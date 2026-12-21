@@ -31,6 +31,7 @@
 #include "drivers/gpu/amd_cp_ucode.h"
 #include "drivers/gpu/amd_gfx_fw.h"
 #include "drivers/gpu/amd_gpu.h"
+#include "drivers/gpu/dpms.h"
 #include "drivers/gpu/amd_gpu_cmds.h"
 #include "drivers/gpu/amd_ip_discovery.h"
 #include "drivers/gpu/bochs_vbe.h"
@@ -261,7 +262,7 @@ const VirtioDisplayInfo& VirtioGpuGetDisplayInfo()
     return info;
 }
 
-bool VirtioGpuSetupScanout(u32, u32)
+bool VirtioGpuSetupScanout(u32, u32, bool)
 {
     return false;
 }
@@ -282,9 +283,14 @@ bool VirtioGpuShutdown()
     return true;
 }
 
-VirtioGpuRestoreResult VirtioGpuRestoreScanout()
+VirtioGpuRestoreResult VirtioGpuRestoreScanout(bool)
 {
     return VirtioGpuRestoreResult::kNothingPreserved;
+}
+
+DpmsState DpmsGet()
+{
+    return DpmsState::On;
 }
 
 namespace intel

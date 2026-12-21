@@ -40,6 +40,12 @@ template <typename T> u64 CallD2d(D2dSyscallOp op, T* req) noexcept
     return D2dSyscallDispatch(static_cast<u64>(op), AddrOf(req), sizeof(T));
 }
 
+// Create a target as a kernel-mode caller, the only path that may use the system reserve.
+u64 KernelCreate(u64 pid, D2dCreateTargetReq* req) noexcept
+{
+    return D2dHostDispatchKernelMode(pid, static_cast<u64>(D2dSyscallOp::CreateTarget), AddrOf(req), sizeof(*req));
+}
+
 u64 ErrCode(i64 status) noexcept
 {
     return static_cast<u64>(status);
@@ -85,11 +91,13 @@ void TestTargetLifecyclePoolAndGenerationAba()
     EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &bad), ErrCode(kD2dSyscallErrInvalidArg));
     D2dHostSetCurrentPid(100ULL);
 
-    // Fill all 16 slots with 32x32 targets, split across PIDs 100 (even i)
-    // and 101 (odd i): one owner may hold only kMaxD2dTargetsPerOwner.
-    static_assert(kMaxD2dTargetsPerOwner * 2u == kMaxD2dSyscallTargets, "two owners fill the pool");
-    u64 handles[kMaxD2dSyscallTargets] = {};
-    for (u32 i = 0u; i < kMaxD2dSyscallTargets; ++i)
+    // Fill every user-reachable slot (the pool minus the system reserve) with
+    // 32x32 targets, split across PIDs 100 (even i) and 101 (odd i): one owner
+    // may hold only kMaxD2dTargetsPerOwner.
+    constexpr u32 kUserSlots = kMaxD2dSyscallTargets - kD2dSystemReserveTargets;
+    static_assert(kUserSlots <= kMaxD2dTargetsPerOwner * 2u, "two owners can reach the user cap");
+    u64 handles[kUserSlots] = {};
+    for (u32 i = 0u; i < kUserSlots; ++i)
     {
         D2dHostSetCurrentPid((i % 2u == 0u) ? 100ULL : 101ULL);
         D2dCreateTargetReq req{};
@@ -101,9 +109,10 @@ void TestTargetLifecyclePoolAndGenerationAba()
         EXPECT_EQ(req.out_stride, 32u);
         handles[i] = req.out_handle;
     }
-    EXPECT_EQ(D2dSyscallActiveTargetCount(), kMaxD2dSyscallTargets);
+    EXPECT_EQ(D2dSyscallActiveTargetCount(), kUserSlots);
 
-    // 17th target must fail with ErrNoSpace, even for a fresh owner.
+    // The next user target must fail with ErrNoSpace, even for a fresh owner:
+    // the remaining slots are the system reserve.
     D2dHostSetCurrentPid(102ULL);
     D2dCreateTargetReq overflow_req{};
     overflow_req.width = 8u;
@@ -115,7 +124,7 @@ void TestTargetLifecyclePoolAndGenerationAba()
     const u64 old_h0 = handles[0];
     D2dDestroyTargetReq dreq{old_h0, 0ULL};
     EXPECT_EQ(CallD2d(D2dSyscallOp::DestroyTarget, &dreq), 0ULL);
-    EXPECT_EQ(D2dSyscallActiveTargetCount(), kMaxD2dSyscallTargets - 1u);
+    EXPECT_EQ(D2dSyscallActiveTargetCount(), kUserSlots - 1u);
 
     // Double destroy fails cleanly.
     EXPECT_EQ(CallD2d(D2dSyscallOp::DestroyTarget, &dreq), ErrCode(kD2dSyscallErrNotFound));
@@ -134,14 +143,31 @@ void TestTargetLifecyclePoolAndGenerationAba()
     stale_batch.target_handle = old_h0;
     EXPECT_EQ(CallD2d(D2dSyscallOp::ExecuteBatch, &stale_batch), ErrCode(kD2dSyscallErrNotFound));
 
+    // Kernel-mode callers may draw on the system reserve, and only up to the pool.
+    for (u32 i = 0u; i < kD2dSystemReserveTargets; ++i)
+    {
+        D2dCreateTargetReq sys{};
+        sys.width = 8u;
+        sys.height = 8u;
+        EXPECT_EQ(KernelCreate(103ULL, &sys), 0ULL);
+    }
+    EXPECT_EQ(D2dSyscallActiveTargetCount(), kMaxD2dSyscallTargets);
+    D2dCreateTargetReq sys_over{};
+    sys_over.width = 8u;
+    sys_over.height = 8u;
+    EXPECT_EQ(KernelCreate(103ULL, &sys_over), ErrCode(kD2dSyscallErrNoSpace));
+
     // Clean up and test full 256x256 slab capacity + middle-hole reuse.
     D2dReapByOwner(100ULL);
     D2dReapByOwner(101ULL);
+    D2dReapByOwner(103ULL);
     EXPECT_EQ(D2dSyscallActiveTargetCount(), 0u);
 
-    // Two 256x256 targets per owner (each owner's full pixel share).
-    u64 big_h[4] = {};
-    for (u32 i = 0u; i < 4u; ++i)
+    // Max-size targets until the user pixel cap (slab minus the system reserve).
+    static_assert(kD2dSystemReservePixels == kMaxD2dSyscallPixels, "reserve is one max-size target");
+    constexpr u32 kUserBig = kD2dSyscallPixelSlabPixels / kMaxD2dSyscallPixels - 1u;
+    u64 big_h[kUserBig] = {};
+    for (u32 i = 0u; i < kUserBig; ++i)
     {
         D2dHostSetCurrentPid((i % 2u == 0u) ? 100ULL : 101ULL);
         D2dCreateTargetReq big{};
@@ -151,13 +177,14 @@ void TestTargetLifecyclePoolAndGenerationAba()
         EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &big), 0ULL);
         big_h[i] = big.out_handle;
     }
-    // Slab is now 100% full (4 * 256*256); even a 1x1 from a fresh owner
-    // must fail with ErrNoSpace.
+    // User slab share is full; even a 1x1 from a fresh owner must fail.
     D2dHostSetCurrentPid(102ULL);
     D2dCreateTargetReq tiny{};
     tiny.width = 1u;
     tiny.height = 1u;
     EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &tiny), ErrCode(kD2dSyscallErrNoSpace));
+    // A kernel-mode caller still gets it from the reserve.
+    EXPECT_EQ(KernelCreate(103ULL, &tiny), 0ULL);
 
     // Destroy slot 1 (PID 101) in the middle and verify a fresh 256x256 fits into its gap.
     D2dHostSetCurrentPid(101ULL);
@@ -172,6 +199,7 @@ void TestTargetLifecyclePoolAndGenerationAba()
 
     D2dReapByOwner(100ULL);
     D2dReapByOwner(101ULL);
+    D2dReapByOwner(103ULL);
     EXPECT_EQ(D2dSyscallActiveTargetCount(), 0u);
     D2dHostSetCurrentPid(100ULL);
 }
@@ -241,6 +269,89 @@ void TestPerOwnerQuota()
     EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &a_tiny), 0ULL);
     D2dReapByOwner(kPidA);
     EXPECT_EQ(D2dSyscallActiveTargetCount(), 0u);
+}
+
+// ===========================================================================
+// 1c. Slab fragmentation cannot defeat the pixel reserve
+// ===========================================================================
+// User callers split the free slab with small targets, stay under the user
+// pixel cap, then free the big ones: the last user create must be refused,
+// because it would leave no contiguous run for a kernel-mode max-size target.
+void TestFragmentationKeepsReserveContiguous()
+{
+    D2dHostResetAll();
+    auto user_create_rc = [](u64 pid, u32 w, u32 h, u64* out_handle) -> u64
+    {
+        D2dHostSetCurrentPid(pid);
+        D2dCreateTargetReq req{};
+        req.width = w;
+        req.height = h;
+        const u64 rc = CallD2d(D2dSyscallOp::CreateTarget, &req);
+        if (out_handle != nullptr)
+        {
+            *out_handle = (rc == 0ULL) ? req.out_handle : 0ULL;
+        }
+        return rc;
+    };
+    u64 a = 0ULL, b = 0ULL, tmp = 0ULL;
+    EXPECT_EQ(user_create_rc(100ULL, 255u, 256u, &a), 0ULL);
+    EXPECT_NE(a, 0ULL);
+    EXPECT_EQ(user_create_rc(101ULL, 16u, 16u, &tmp), 0ULL);
+    EXPECT_EQ(user_create_rc(102ULL, 255u, 256u, &b), 0ULL);
+    EXPECT_NE(b, 0ULL);
+    EXPECT_EQ(user_create_rc(101ULL, 16u, 16u, &tmp), 0ULL);
+    EXPECT_EQ(user_create_rc(103ULL, 255u, 256u, &tmp), 0ULL);
+    EXPECT_EQ(user_create_rc(101ULL, 16u, 16u, &tmp), 0ULL);
+
+    D2dHostSetCurrentPid(100ULL);
+    D2dDestroyTargetReq da{a, 0ULL};
+    EXPECT_EQ(CallD2d(D2dSyscallOp::DestroyTarget, &da), 0ULL);
+    D2dHostSetCurrentPid(102ULL);
+    D2dDestroyTargetReq db{b, 0ULL};
+    EXPECT_EQ(CallD2d(D2dSyscallOp::DestroyTarget, &db), 0ULL);
+
+    // Would spill past the user slab ceiling into the reserve tail: must fail
+    // specifically with kD2dSyscallErrNoSpace.
+    u64 denied = 0ULL;
+    EXPECT_EQ(user_create_rc(104ULL, kMaxD2dSyscallWidth, kMaxD2dSyscallHeight, &denied),
+              ErrCode(kD2dSyscallErrNoSpace));
+    EXPECT_EQ(denied, 0ULL);
+
+    // The kernel-mode max-size target still fits in the dedicated reserve tail.
+    D2dCreateTargetReq kreq{};
+    kreq.width = kMaxD2dSyscallWidth;
+    kreq.height = kMaxD2dSyscallHeight;
+    EXPECT_EQ(KernelCreate(105ULL, &kreq), 0ULL);
+
+    // Mixed-ownership boundary: destroy a kernel target and reuse its slot for
+    // a user target (verifying kernel_owned resets so user quota counts it).
+    D2dReapByOwner(105ULL);
+    for (u64 pid = 100ULL; pid <= 104ULL; ++pid)
+    {
+        D2dReapByOwner(pid);
+    }
+    EXPECT_EQ(D2dSyscallActiveTargetCount(), 0u);
+
+    // Create 1 kernel target (128x256 = 32768 px), destroy it, then fill the
+    // full user slot quota (14) to verify the destroyed kernel slot does not
+    // stay kernel_owned when reused by a user target.
+    D2dCreateTargetReq ksmall{};
+    ksmall.width = 128u;
+    ksmall.height = 256u;
+    EXPECT_EQ(KernelCreate(200ULL, &ksmall), 0ULL);
+    D2dReapByOwner(200ULL);
+    constexpr u32 kUserSlots = kMaxD2dSyscallTargets - kD2dSystemReserveTargets;
+    for (u32 i = 0u; i < kUserSlots; ++i)
+    {
+        EXPECT_EQ(user_create_rc(300ULL + (i / kMaxD2dTargetsPerOwner), 8u, 8u, &tmp), 0ULL);
+    }
+    EXPECT_EQ(user_create_rc(399ULL, 8u, 8u, &denied), ErrCode(kD2dSyscallErrNoSpace));
+    for (u64 pid = 300ULL; pid <= 302ULL; ++pid)
+    {
+        D2dReapByOwner(pid);
+    }
+    EXPECT_EQ(D2dSyscallActiveTargetCount(), 0u);
+    D2dHostSetCurrentPid(100ULL);
 }
 
 // ===========================================================================
@@ -890,6 +1001,7 @@ int main()
 {
     TestTargetLifecyclePoolAndGenerationAba();
     TestPerOwnerQuota();
+    TestFragmentationKeepsReserveContiguous();
     TestPidIsolationAndReap();
     TestBatchExecutionValidationAndReadback();
     TestUserCopyFaultSafety();

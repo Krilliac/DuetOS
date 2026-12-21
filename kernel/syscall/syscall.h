@@ -2600,6 +2600,19 @@ enum SyscallNumber : u64
     // (0xC00000BB), STATUS_ACCESS_DENIED (0xC0000022; read-only volume or a
     // canary / persistence wall), STATUS_UNSUCCESSFUL (0xC0000001).
     SYS_FILE_SET_MODE = 245,
+
+    // SYS_WIN32_DPI_AWARENESS - per-process Win32 DPI awareness, the one
+    // kernel-held source of truth user32 (IsProcessDPIAware,
+    // SetProcessDPIAware, SetProcessDpiAwarenessContext) and shcore
+    // (Get/SetProcessDpiAwareness) share.
+    //   rdi = op (low 32 bits): 0 GET, 1 SET
+    //   rsi = value for SET (low 32 bits): 0 unaware, 1 system,
+    //         2 per-monitor, 3 per-monitor V2
+    // Returns the state byte (value | 0x80 once locked by the manifest or the
+    // first SET), or -1 (invalid op / value) / -2 (already set). Unprivileged:
+    // it touches only the caller's own Process::win32_dpi_state
+    // (subsystems/win32/dpi_syscall.cpp, policy dpi_awareness_policy.h).
+    SYS_WIN32_DPI_AWARENESS = 246,
 };
 
 // Vulkan syscall op-codes. Used as the `rdi` value to SYS_VK_CALL
@@ -2706,14 +2719,15 @@ enum VkOp : u64
     kVkOpGetPhysicalDeviceProperties = 53,       // rdx=phys, r10=user VkPhysicalDeviceProperties*; rax=1/0
     kVkOpGetPhysicalDeviceMemoryProperties = 54, // rdx=phys, r10=user VkPhysicalDeviceMemoryProperties*; rax=1/0
     kVkOpGetPhysicalDeviceQueueFamilyProperties =
-        55,                               // rdx=phys, r10=count*, r8=out*; rax=VkResult+1 (0=err,1=ok,6=incomp)
-    kVkOpCreateImageView = 56,            // rdx=dev, r10=image; rax=VkImageView
-    kVkOpDestroyImageView = 57,           // rdx=dev, r10=view
-    kVkOpCreateFramebuffer = 58,          // rdx=dev, r10=rp, r8=att, r9=(w<<32)|h; rax=VkFramebuffer
-    kVkOpDestroyFramebuffer = 59,         // rdx=dev, r10=fb
-    kVkOpCreateFence = 60,                // rdx=dev, r10=signalled; rax=VkFence
-    kVkOpDestroyFence = 61,               // rdx=dev, r10=fence
-    kVkOpWaitForFences = 62,              // rdx=dev, r10=count, r8=fences*, r9=timeout; rax=1/0
+        55,                       // rdx=phys, r10=count*, r8=out*; rax=VkResult+1 (0=err,1=ok,6=incomp)
+    kVkOpCreateImageView = 56,    // rdx=dev, r10=image; rax=VkImageView
+    kVkOpDestroyImageView = 57,   // rdx=dev, r10=view
+    kVkOpCreateFramebuffer = 58,  // rdx=dev, r10=rp, r8=att, r9=(w<<32)|h; rax=VkFramebuffer
+    kVkOpDestroyFramebuffer = 59, // rdx=dev, r10=fb
+    kVkOpCreateFence = 60,        // rdx=dev, r10=signalled; rax=VkFence
+    kVkOpDestroyFence = 61,       // rdx=dev, r10=fence
+    kVkOpWaitForFences =
+        62, // rdx=dev, r10=count|any<<32, r8=fences*, r9=ns; rax=0..2, (elapsed_ns<<2)|3, or <0 err (vk_fence_wait.h)
     kVkOpResetFences = 63,                // rdx=dev, r10=fence; rax=1/0
     kVkOpGetFenceStatus = 64,             // rdx=dev, r10=fence; rax=VkResult (0=signalled, 1=unsignalled, <0 err)
     kVkOpCreateSemaphore = 65,            // rdx=dev; rax=VkSemaphore

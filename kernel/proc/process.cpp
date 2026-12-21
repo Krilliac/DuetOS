@@ -1993,7 +1993,7 @@ u32 ProcessWin32SectionViewCount(const Process* owner)
     return count;
 }
 
-bool ProcessHasBorrowedUserMappings(const Process* owner)
+bool ProcessHasNonMemfdBorrowedUserMappings(const Process* owner)
 {
     if (owner == nullptr)
         return false;
@@ -2019,6 +2019,15 @@ bool ProcessHasBorrowedUserMappings(const Process* owner)
             return true;
     }
     if (duetos::subsystems::graphics::VkHasBorrowedUserMappings(owner))
+        return true;
+    return false;
+}
+
+bool ProcessHasBorrowedUserMappings(const Process* owner)
+{
+    if (ProcessHasNonMemfdBorrowedUserMappings(owner))
+        return true;
+    if (duetos::subsystems::linux::internal::MemfdHasBorrowedUserMappings(owner))
         return true;
     return false;
 }
@@ -2667,7 +2676,8 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     KASSERT((observable_exit && lifecycle == ProcessLifecycleState::Exiting) ||
                 (!observable_exit && lifecycle == ProcessLifecycleState::Private),
             "core/process", "runtime teardown mode does not match lifecycle");
-    KASSERT(p->as != nullptr, "core/process", "Process runtime teardown repeated after AS release");
+    KASSERT(p->as != nullptr || (!observable_exit && lifecycle == ProcessLifecycleState::Private), "core/process",
+            "Process runtime teardown repeated after AS release");
     if (observable_exit)
         KBP_PROBE_V(::duetos::debug::ProbeId::kProcessDestroy, p->pid);
 
@@ -2789,7 +2799,7 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     for (u32 i = 0; i < section_drain.view_count; ++i)
     {
         const Process::Win32SectionViewClaim& view = section_drain.views[i];
-        if (!subsystems::win32::section::SectionUnmapAndReleaseView(view.key, p->as, view.base_va))
+        if (p->as == nullptr || !subsystems::win32::section::SectionUnmapAndReleaseView(view.key, p->as, view.base_va))
         {
             deferred_view_releases[deferred_view_release_count++] = view.key;
         }
@@ -2798,22 +2808,36 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     {
         subsystems::win32::section::SectionRelease(section_drain.handle_keys[i]);
     }
+#if !defined(DUETOS_HOST_TEST)
+    // Unmap borrowed MAP_SHARED memfd PTEs and release claim slots + Process
+    // refs before destroying the AddressSpace so sequential fork/exit never
+    // exhausts g_memfd_maps or pins exited Process allocations.
+    const bool memfd_torn_down =
+        observable_exit ? ::duetos::subsystems::linux::internal::MemfdTeardownProcessMappings(p) : true;
+#endif
 
     // Drop the AS reference we took at create. Tasks retain Process rather
     // than its AddressSpace, so Process remains the sole AS owner even when
     // it has multiple tasks. The AS destroy path therefore runs inline:
     // user-half tables freed, backing frames returned, PML4 frame returned.
-    const u64 section_teardown_as_refs = __atomic_load_n(&p->as->refcount.value, __ATOMIC_ACQUIRE);
-    const bool as_will_destroy = section_teardown_as_refs == 1;
-    if (!as_will_destroy && deferred_view_release_count != 0)
+    // An aborted private fork child may already have released its sole-owned
+    // AddressSpace inline during memfd rollback, leaving `p->as == nullptr`.
+    bool as_will_destroy = true;
+    if (p->as != nullptr)
     {
-        KLOG_CRITICAL_V("core/process", "shared AddressSpace during failed Section unmap; pinning deferred view refs",
-                        section_teardown_as_refs);
+        const u64 section_teardown_as_refs = __atomic_load_n(&p->as->refcount.value, __ATOMIC_ACQUIRE);
+        as_will_destroy = section_teardown_as_refs == 1;
+        if (!as_will_destroy && deferred_view_release_count != 0)
+        {
+            KLOG_CRITICAL_V("core/process",
+                            "shared AddressSpace during failed Section unmap; pinning deferred view refs",
+                            section_teardown_as_refs);
+        }
+        KASSERT_WITH_VALUE(as_will_destroy, "core/process",
+                           "deferred Section release requires sole AddressSpace ownership", section_teardown_as_refs);
+        mm::AddressSpaceRelease(p->as);
+        p->as = nullptr;
     }
-    KASSERT_WITH_VALUE(as_will_destroy, "core/process", "deferred Section release requires sole AddressSpace ownership",
-                       section_teardown_as_refs);
-    mm::AddressSpaceRelease(p->as);
-    p->as = nullptr;
 
     // AddressSpaceRetain currently has no callers: Process owns the sole AS
     // reference, so the release above destroys every remaining PTE inline.
@@ -2825,6 +2849,12 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
         {
             subsystems::win32::section::SectionRelease(deferred_view_releases[i]);
         }
+#if !defined(DUETOS_HOST_TEST)
+        if (observable_exit && !memfd_torn_down)
+        {
+            ::duetos::subsystems::linux::internal::MemfdDropProcessClaimsAfterAsDestroy(p);
+        }
+#endif
     }
     if (observable_exit)
         arch::SerialWrite("[proc] release: post-AS\n");

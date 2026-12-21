@@ -1,5 +1,6 @@
 #include "arch/x86_64/idt.h"
 
+#include "arch/x86_64/cet.h"
 #include "arch/x86_64/gdt.h"
 #include "arch/x86_64/kpti.h"
 
@@ -16,6 +17,8 @@
  * gate (re-installed DPL=3 by SyscallInit); slot 255 is the LAPIC
  * spurious vector (re-installed by LapicInit). Every IDT entry has
  * a real handler — a stray vector never cascades through #NP.
+ * Only 0x80 may carry DPL=3 (IdtVectorIsUserAbiGate in idt.h); slot
+ * 0x2E (IRQ14, also the legacy NT `int 0x2E` number) stays DPL=0.
  */
 extern "C" duetos::u64 isr_stub_table[256];
 
@@ -123,6 +126,11 @@ void IdtSetGate(u8 vector, u64 handler)
     // delivery on this vector into a #PF/triple-fault at boot with no
     // diagnostic. Require callers to pass a real ISR stub.
     KASSERT_WITH_VALUE(handler != 0, "arch/idt", "IdtSetGate null handler", static_cast<u64>(vector));
+    // Every IDT target is an IBT landing site (IA32_S_CET.ENDBR_EN makes the
+    // CPU demand ENDBR64 after event delivery). The stubs in exceptions.S
+    // all open with it; a late-bound handler must too.
+    KASSERT_WITH_VALUE(CetIsEndbr64(reinterpret_cast<const u8*>(handler)), "arch/idt",
+                       "IdtSetGate handler lacks ENDBR64 landing pad", static_cast<u64>(vector));
 
     KLOG_TRACE_V("arch/idt", "set kernel gate vector", static_cast<u64>(vector));
     SetGate(vector, handler, kGateInterruptDpl0);
@@ -131,6 +139,13 @@ void IdtSetGate(u8 vector, u64 handler)
 void IdtSetUserGate(u8 vector, u64 handler)
 {
     KASSERT_WITH_VALUE(handler != 0, "arch/idt", "IdtSetUserGate null handler", static_cast<u64>(vector));
+    // DPL=3 only on the user-ABI allowlist. 0x2E (legacy NT int gate) is
+    // refused by design: its dispatcher translates the number but not the NT
+    // argument registers, and x64 ntdll uses SYSCALL, which is Linux-only.
+    KASSERT_WITH_VALUE(IdtVectorIsUserAbiGate(vector), "arch/idt",
+                       "IdtSetUserGate vector not on the user-ABI allowlist", static_cast<u64>(vector));
+    KASSERT_WITH_VALUE(CetIsEndbr64(reinterpret_cast<const u8*>(handler)), "arch/idt",
+                       "IdtSetUserGate handler lacks ENDBR64 landing pad", static_cast<u64>(vector));
 
     KLOG_INFO_V("arch/idt", "set user-reachable gate vector", static_cast<u64>(vector));
     SetGate(vector, handler, kGateInterruptDpl3);

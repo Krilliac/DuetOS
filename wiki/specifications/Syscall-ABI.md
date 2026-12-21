@@ -293,6 +293,7 @@ function's result counts as implemented.
 | 243 | `SYS_FILE_WRITE_AT` |
 | 244 | `SYS_PTY_IOCTL` |
 | 245 | `SYS_FILE_SET_MODE` |
+| 246 | `SYS_WIN32_DPI_AWARENESS` |
 <!-- /AUTO:syscall_list -->
 
 ## Native Syscall Argument / Return Reference

@@ -66,7 +66,7 @@ void VirtioRngQuiesce();
 bool VirtioRngDetach(pci::DeviceAddress addr);
 bool VirtioBlkProbe(const VirtioPciLayout& L);
 bool VirtioBlkIsAttached(pci::DeviceAddress addr);
-bool VirtioBlkDetach(pci::DeviceAddress addr);
+VirtioDetachResult VirtioBlkDetach(pci::DeviceAddress addr);
 bool VirtioNetProbe(const VirtioPciLayout& L);
 bool VirtioNetIsStaged(pci::DeviceAddress addr);
 bool VirtioNetDetach(pci::DeviceAddress addr);
@@ -87,13 +87,12 @@ void VirtioVsockQuiesce();
 bool VirtioVsockDetach(pci::DeviceAddress addr);
 
 /// Detach a specific VirtIO PCI function by BDF (surprise removal or explicit
-/// hot-unplug). Bumps the VirtIO module generation and routes to the owning
-/// class driver's detach/quiesce path. Detached when an attached function
-/// matched `addr` and was released, Busy when its driver is mid-command
-/// (nothing was torn down; retry), NotMine otherwise. Only virtio-scsi
-/// reports Busy instead of waiting for an in-flight command; VirtioBlkDetach
-/// still waits for its in-flight request and the quiesce ack (GAP,
-/// FL-l18-virtio-blk-eject-blocks), so the call is not wait-free.
+/// hot-unplug). Routes to the owning class driver's detach/quiesce path
+/// without bumping the module-wide generation. Detached when an attached
+/// function matched `addr` and was released, Busy when its driver has an
+/// in-flight command, quiesce, or re-init (nothing was torn down; retry),
+/// NotMine otherwise. Both virtio-scsi and virtio-blk try-acquire and report
+/// Busy instead of sleeping on in-flight work.
 VirtioDetachResult VirtioPciDetachDevice(pci::DeviceAddress addr);
 
 /// Boot-time self-test for VirtIO multiport console, SCSI/vsock ring builders,

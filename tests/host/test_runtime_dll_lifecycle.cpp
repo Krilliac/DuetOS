@@ -17,7 +17,9 @@
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "mm/uaccess_bounds.h"
 #include "proc/process.h"
+#include "proc/tls_layout_gate.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 
@@ -30,6 +32,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -135,6 +138,46 @@ struct HostVmState
         }
         return val;
     }
+
+    bool ReadBytes(duetos::mm::AddressSpace* as, duetos::u64 va, void* dst, std::size_t len)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto as_it = mapped_pages.find(as);
+        if (as_it == mapped_pages.end())
+            return false;
+        auto* out = static_cast<duetos::u8*>(dst);
+        for (std::size_t i = 0; i < len; ++i)
+        {
+            auto p_it = as_it->second.find((va + i) & ~0xFFFULL);
+            if (p_it == as_it->second.end())
+                return false;
+            auto f_it = frames.find(p_it->second);
+            if (f_it == frames.end())
+                return false;
+            out[i] = f_it->second[(va + i) & 0xFFFULL];
+        }
+        return true;
+    }
+
+    bool WriteBytes(duetos::mm::AddressSpace* as, duetos::u64 va, const void* src, std::size_t len)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto as_it = mapped_pages.find(as);
+        if (as_it == mapped_pages.end())
+            return false;
+        const auto* in = static_cast<const duetos::u8*>(src);
+        for (std::size_t i = 0; i < len; ++i)
+        {
+            auto p_it = as_it->second.find((va + i) & ~0xFFFULL);
+            if (p_it == as_it->second.end())
+                return false;
+            auto f_it = frames.find(p_it->second);
+            if (f_it == frames.end())
+                return false;
+            f_it->second[(va + i) & 0xFFFULL] = in[i];
+        }
+        return true;
+    }
 };
 
 HostVmState g_vm;
@@ -156,6 +199,7 @@ duetos::u64 g_host_teb_va = 0;
 // the model decides. Stands in for a concurrent DoThreadCreate snapshotting
 // tls_modules at that instant (fu-vm TLS publish-order test).
 std::function<void(duetos::u64)> g_reserve_probe;
+std::function<void(duetos::u64, duetos::core::TlsModuleDesc*)> g_tls_desc_hook;
 
 void PutU16(std::vector<duetos::u8>& buf, std::size_t off, duetos::u16 v)
 {
@@ -287,6 +331,10 @@ namespace duetos::sched
 {
 void MutexLock(Mutex*) {}
 void MutexUnlock(Mutex*) {}
+void SchedYield()
+{
+    std::this_thread::yield();
+}
 u64 CurrentTaskId()
 {
     return g_host_tid;
@@ -429,6 +477,26 @@ bool AddressSpaceReleaseUserReservation(AddressSpace* as, const AddressSpaceRese
     return false;
 }
 
+bool AddressSpaceMapUserPage(AddressSpace* as, u64 virt, PhysAddr frame, u64)
+{
+    if (as == nullptr)
+        return false;
+    std::lock_guard<std::mutex> lock(g_vm.mutex);
+    auto& mapped = g_vm.mapped_pages[as];
+    const u64 aligned = virt & ~0xFFFULL;
+    if (mapped.contains(aligned))
+        return false;
+    mapped[aligned] = frame;
+    return true;
+}
+
+bool AddressSpaceReadUserMemory(AddressSpace* as, u64 user_va, void* kernel_dst, u64 len)
+{
+    if (as == nullptr || kernel_dst == nullptr)
+        return false;
+    return g_vm.ReadBytes(as, user_va, kernel_dst, static_cast<std::size_t>(len));
+}
+
 bool AddressSpaceUnmapUserPage(AddressSpace* as, u64 virt)
 {
     if (as == nullptr)
@@ -507,35 +575,17 @@ constexpr u64 kTebOffTlsPointer = 0x58;
 
 bool ReadUserSpan(duetos::mm::AddressSpace* as, u64 va, void* dst, u64 len)
 {
-    auto* out = static_cast<u8*>(dst);
-    for (u64 i = 0; i < len; ++i)
-    {
-        const u64 paddr = duetos::mm::AddressSpaceLookupUserFrame(as, va + i);
-        if (paddr == duetos::mm::kNullFrame)
-            return false;
-        const auto* src = static_cast<const u8*>(duetos::mm::PhysToVirt(paddr));
-        out[i] = src[(va + i) & 0xFFFULL];
-    }
-    return true;
+    return g_vm.ReadBytes(as, va, dst, static_cast<std::size_t>(len));
 }
 
 bool WriteUserSpan(duetos::mm::AddressSpace* as, u64 va, const void* src, u64 len)
 {
-    const auto* in = static_cast<const u8*>(src);
-    for (u64 i = 0; i < len; ++i)
-    {
-        const u64 paddr = duetos::mm::AddressSpaceLookupUserFrame(as, va + i);
-        if (paddr == duetos::mm::kNullFrame)
-            return false;
-        auto* dst = static_cast<u8*>(duetos::mm::PhysToVirt(paddr));
-        dst[(va + i) & 0xFFFULL] = in[i];
-    }
-    return true;
+    return g_vm.WriteBytes(as, va, src, static_cast<std::size_t>(len));
 }
 
 // PeSetupRuntimeDllTls runs against the real ReserveAndPopulateTlsBlock /
 // EnsureTlsArraySlotMapped; only PE parsing is stubbed, to a synthetic TLS
-// descriptor (zero-fill only, so no template read is needed).
+// descriptor (optionally customized via g_tls_desc_hook).
 constexpr u64 kDirEntryTls = 9;
 struct PeHeaders
 {
@@ -562,12 +612,17 @@ bool ParseMappedTlsDirectory(const u8*, u64, const PeHeaders&, u64 mod_base, u64
     *out_desc = TlsModuleDesc{};
     out_desc->module_base = mod_base;
     out_desc->tmpl_zerofill = 64u;
+    out_desc->active = 1u;
+    if (g_tls_desc_hook)
+        g_tls_desc_hook(mod_base, out_desc);
     return true;
 }
 void PatchModuleTlsIndex(duetos::mm::AddressSpace*, u64, u64, u64, u32) {}
 
 #include "dlc_reserve_and_populate_tls_block.inc"
 #include "dlc_ensure_tls_array_slot_mapped.inc"
+#include "dlc_tls_layout_change_scope.inc"
+#include "dlc_snapshot_tls_fixup_threads.inc"
 #include "dlc_unwind_runtime_tls_slot_blocks.inc"
 
 #include "dlc_ascii_to_lower.inc"
@@ -610,6 +665,40 @@ void PatchModuleTlsIndex(duetos::mm::AddressSpace*, u64, u64, u64, u32) {}
 #include "dlc_complete_unload.inc"
 
 } // namespace duetos::core
+
+namespace duetos::subsystems::win32
+{
+namespace
+{
+
+struct ScopedIrqEnableForUnmap
+{
+    ScopedIrqEnableForUnmap() {}
+    ~ScopedIrqEnableForUnmap() {}
+};
+
+#include "dlc_thread_tls_constants.inc"
+static_assert(kPerThreadExitStub32Off != 0, "extracted thread TLS constants");
+constexpr u64 kUserMaxExclusive = ::duetos::mm::kUserVaTopExclusive;
+
+#include "dlc_user_range_is_valid.inc"
+#include "dlc_read_user_range.inc"
+#include "dlc_allocate_initialized_frame.inc"
+#include "dlc_thread_setup_pages.inc"
+#include "dlc_replace_owned_user_page_from_kernel.inc"
+#include "dlc_zero_page.inc"
+#include "dlc_setup_per_thread_teb_page.inc"
+#include "dlc_load_tls_present.inc"
+#include "dlc_snapshot_tls_modules.inc"
+#include "dlc_has_active_tls_module.inc"
+#include "dlc_fill_tls_slot_pointers.inc"
+#include "dlc_setup_per_thread_tls_blocks.inc"
+#include "dlc_has_any_tls_callbacks.inc"
+#include "dlc_setup_per_thread_tls.inc"
+#include "dlc_setup_per_thread_tls_committed.inc"
+
+} // namespace
+} // namespace duetos::subsystems::win32
 
 namespace
 {
@@ -1101,6 +1190,317 @@ void TestPinPreloadAnd120CycleStress()
     EXPECT_EQ(ProcessFindDllBaseByNameForTid(proc.get(), "cycledll.dll", 101), pinned_img.base_va);
 }
 
+bool BytesContainLeU64(const u8* buf, std::size_t len, u64 needle)
+{
+    if (len < 8u)
+        return false;
+    u8 raw[8]{};
+    for (int i = 0; i < 8; ++i)
+        raw[i] = static_cast<u8>((needle >> (i * 8)) & 0xFFu);
+    for (std::size_t off = 0; off + 8u <= len; ++off)
+    {
+        if (std::memcmp(buf + off, raw, 8u) == 0)
+            return true;
+    }
+    return false;
+}
+
+// L09 C4b r2 (#56 B2 + I1): rolling back runtime slot 0 while slot 1 stays
+// active must keep proc->tls_present == true and tls_module_count == 2, and
+// SetupPerThreadTlsCommitted must skip the inactive slot-0 hole (leaving
+// TEB.TlsArray[0] == 0, slot-0 block unmapped, slot-0 callbacks absent) while
+// still wiring slot 1's block, template bytes, and callback trampoline.
+void TestSlot0RollbackPreservesSlot1AndSkipsHole()
+{
+    using namespace duetos::subsystems::win32;
+    g_vm.Reset();
+    g_host_teb_va = 0;
+    mm::AddressSpace as{};
+    auto proc = MakeTestProcess(&as);
+
+    const u64 main_teb = 0x70000000ULL;
+    const u64 tmpl_a_va = 0x10502000ULL;
+    const u64 tmpl_b_va = 0x10602000ULL;
+    const u64 cb_a = 0x10501111ULL;
+    const u64 cb_b = 0x10602222ULL;
+    const u8 pat_a[4] = {0xA1u, 0xA2u, 0xA3u, 0xA4u};
+    const u8 pat_b[4] = {0xB1u, 0xB2u, 0xB3u, 0xB4u};
+
+    g_vm.InstallPage(&as, main_teb);
+    g_vm.InstallPage(&as, tmpl_a_va);
+    g_vm.InstallPage(&as, tmpl_b_va);
+    g_vm.WriteValue(&as, tmpl_a_va, pat_a, sizeof(pat_a));
+    g_vm.WriteValue(&as, tmpl_b_va, pat_b, sizeof(pat_b));
+    proc->user_gs_base = main_teb;
+
+    const u64 base_a = 0x10500000ULL;
+    const u64 base_b = 0x10600000ULL;
+    g_tls_desc_hook = [&](u64 mod_base, TlsModuleDesc* desc)
+    {
+        if (mod_base == base_a)
+        {
+            desc->tmpl_src_va = tmpl_a_va;
+            desc->tmpl_raw = sizeof(pat_a);
+            desc->tmpl_zerofill = 60u;
+            desc->cb_count = 1u;
+            desc->callbacks[0] = cb_a;
+        }
+        else if (mod_base == base_b)
+        {
+            desc->tmpl_src_va = tmpl_b_va;
+            desc->tmpl_raw = sizeof(pat_b);
+            desc->tmpl_zerofill = 60u;
+            desc->cb_count = 1u;
+            desc->callbacks[0] = cb_b;
+        }
+    };
+
+    const u8 dummy_byte = 0;
+    DllImage img_a{};
+    img_a.file = &dummy_byte;
+    img_a.file_len = 1u;
+    img_a.base_va = base_a;
+    img_a.size = 0x4000u;
+    img_a.runtime_loaded = true;
+    img_a.tls_slot = -1;
+
+    DllImage img_b = img_a;
+    img_b.base_va = base_b;
+
+    EXPECT_TRUE(PeSetupRuntimeDllTls(proc.get(), img_a));
+    EXPECT_EQ(img_a.tls_slot, 0);
+    EXPECT_TRUE(LoadTlsPresent(proc.get()));
+    EXPECT_EQ(proc->tls_module_count, 1u);
+
+    EXPECT_TRUE(PeSetupRuntimeDllTls(proc.get(), img_b));
+    EXPECT_EQ(img_b.tls_slot, 1);
+    EXPECT_TRUE(LoadTlsPresent(proc.get()));
+    EXPECT_EQ(proc->tls_module_count, 2u);
+
+    // Roll back slot 0 while slot 1 stays active.
+    PeRollbackRuntimeDllTls(proc.get(), img_a);
+    EXPECT_FALSE(img_a.has_static_tls);
+    EXPECT_EQ(img_a.tls_slot, -1);
+    EXPECT_TRUE(LoadTlsPresent(proc.get()));
+    EXPECT_EQ(proc->tls_module_count, 2u);
+    EXPECT_EQ(proc->tls_modules[0].active, 0u);
+    EXPECT_EQ(proc->tls_modules[1].active, 1u);
+
+    // Create thread slot 4: must wire slot 1 and skip the slot-0 hole completely.
+    const u32 th_slot = 4u;
+    UserStackRange stack{};
+    stack.top = 0x69000000ULL;
+    stack.commit_lo = 0x68FF0000ULL;
+    ThreadSetupPages pages{};
+    u64 teb_va = 0;
+    u64 entry_va = 0;
+    const u64 real_start = 0x140001234ULL;
+    EXPECT_TRUE(SetupPerThreadTlsCommitted(proc.get(), th_slot, 1u, stack, real_start, pages, &teb_va, &entry_va));
+
+    const u64 region = Process::kPerThreadTlsBase + static_cast<u64>(th_slot) * Process::kPerThreadTlsStride;
+    const u64 arr_va = region + Process::kPerThreadArrOff;
+    const u64 slot0_blk = region + Process::kPerThreadBlkOff;
+    const u64 slot1_blk = slot0_blk + Process::kPerThreadModuleStride;
+    const u64 tr_va = region + Process::kPerThreadTrampOff;
+
+    EXPECT_EQ(teb_va, region + Process::kPerThreadTebOff);
+    EXPECT_EQ(g_vm.ReadU64(&as, teb_va + kTebOffTlsPointer), arr_va);
+    EXPECT_EQ(g_vm.ReadU64(&as, arr_va + 0u), 0ULL);
+    EXPECT_FALSE(g_vm.IsMapped(&as, slot0_blk));
+    EXPECT_EQ(g_vm.ReadU64(&as, arr_va + 8u), slot1_blk);
+    EXPECT_TRUE(g_vm.IsMapped(&as, slot1_blk));
+
+    u8 blk1_head[4]{};
+    EXPECT_TRUE(g_vm.ReadBytes(&as, slot1_blk, blk1_head, sizeof(blk1_head)));
+    EXPECT_EQ(std::memcmp(blk1_head, pat_b, sizeof(pat_b)), 0);
+
+    EXPECT_EQ(entry_va, tr_va);
+    u8 tramp_bytes[256]{};
+    EXPECT_TRUE(g_vm.ReadBytes(&as, tr_va, tramp_bytes, sizeof(tramp_bytes)));
+    EXPECT_TRUE(BytesContainLeU64(tramp_bytes, sizeof(tramp_bytes), cb_b));
+    EXPECT_FALSE(BytesContainLeU64(tramp_bytes, sizeof(tramp_bytes), cb_a));
+
+    pages.Unmap(&as);
+
+    // Rolling back slot 1 leaves zero active slots: tls_present clears and
+    // subsequent threads get TEB+0x58 == 0 and no TLS array/blocks.
+    PeRollbackRuntimeDllTls(proc.get(), img_b);
+    EXPECT_FALSE(LoadTlsPresent(proc.get()));
+    EXPECT_EQ(proc->tls_module_count, 0u);
+
+    const u32 th_slot2 = 5u;
+    ThreadSetupPages pages2{};
+    u64 teb_va2 = 0;
+    u64 entry_va2 = 0;
+    EXPECT_TRUE(SetupPerThreadTlsCommitted(proc.get(), th_slot2, 2u, stack, real_start, pages2, &teb_va2, &entry_va2));
+    const u64 region2 = Process::kPerThreadTlsBase + static_cast<u64>(th_slot2) * Process::kPerThreadTlsStride;
+    EXPECT_EQ(g_vm.ReadU64(&as, teb_va2 + kTebOffTlsPointer), 0ULL);
+    EXPECT_EQ(entry_va2, real_start);
+    EXPECT_FALSE(g_vm.IsMapped(&as, region2 + Process::kPerThreadArrOff));
+    EXPECT_FALSE(g_vm.IsMapped(&as, region2 + Process::kPerThreadBlkOff));
+    pages2.Unmap(&as);
+
+    g_tls_desc_hook = nullptr;
+}
+
+// L09 C4b r2 (#56 B1 + I1): concurrent runtime static-TLS install/rollback
+// (including slot-0 rollback while slot 1 is active) against parallel
+// CreateThread TLS builds (LoadTlsPresent + SetupPerThreadTlsCommitted).
+// Designed to run cleanly under both ASan+UBSan and Clang TSan.
+void TestConcurrentTlsSetupVsRuntimeInstallRollback()
+{
+    using namespace duetos::subsystems::win32;
+    g_vm.Reset();
+    g_host_teb_va = 0;
+    mm::AddressSpace as{};
+    auto proc = MakeTestProcess(&as);
+
+    const u64 main_teb = 0x70000000ULL;
+    const u64 tmpl_a_va = 0x10702000ULL;
+    const u64 tmpl_b_va = 0x10802000ULL;
+    const u64 base_a = 0x10700000ULL;
+    const u64 base_b = 0x10800000ULL;
+    const u8 pat_a[4] = {0x11u, 0x22u, 0x33u, 0x44u};
+    const u8 pat_b[4] = {0x55u, 0x66u, 0x77u, 0x88u};
+
+    g_vm.InstallPage(&as, main_teb);
+    g_vm.InstallPage(&as, tmpl_a_va);
+    g_vm.InstallPage(&as, tmpl_b_va);
+    g_vm.WriteValue(&as, tmpl_a_va, pat_a, sizeof(pat_a));
+    g_vm.WriteValue(&as, tmpl_b_va, pat_b, sizeof(pat_b));
+    proc->user_gs_base = main_teb;
+
+    // Keep one stationary live secondary thread (slot 8) so backfill and unwind
+    // run on every install/rollback cycle alongside the concurrent creators.
+    const u64 live_teb = Process::kPerThreadTlsBase + 8u * Process::kPerThreadTlsStride;
+    g_vm.InstallPage(&as, live_teb);
+    proc->win32_threads[8].in_use = true;
+    proc->win32_threads[8].creating = false;
+
+    g_tls_desc_hook = [&](u64 mod_base, TlsModuleDesc* desc)
+    {
+        if (mod_base == base_a)
+        {
+            desc->tmpl_src_va = tmpl_a_va;
+            desc->tmpl_raw = sizeof(pat_a);
+            desc->tmpl_zerofill = 60u;
+            desc->cb_count = 1u;
+            desc->callbacks[0] = base_a + 0x1010ULL;
+        }
+        else if (mod_base == base_b)
+        {
+            desc->tmpl_src_va = tmpl_b_va;
+            desc->tmpl_raw = sizeof(pat_b);
+            desc->tmpl_zerofill = 60u;
+            desc->cb_count = 1u;
+            desc->callbacks[0] = base_b + 0x1020ULL;
+        }
+    };
+
+    std::atomic<bool> stop{false};
+    std::atomic<u64> creator_builds{0};
+    std::atomic<u64> creator_failures{0};
+
+    auto creator_fn = [&](u32 slot)
+    {
+        UserStackRange stack{};
+        stack.top = 0x69000000ULL + static_cast<u64>(slot) * 0x100000ULL;
+        stack.commit_lo = stack.top - 0x10000ULL;
+        const u64 real_start = 0x140005000ULL;
+        u64 gen = 1u;
+        while (!stop.load(std::memory_order_acquire))
+        {
+            const bool present = LoadTlsPresent(proc.get());
+            (void)present;
+            const u64 cur_gen = gen++;
+            {
+                sync::SpinLockGuard g(proc->win32_thread_lock);
+                auto& row = proc->win32_threads[slot];
+                row.in_use = true;
+                row.creating = true;
+                row.generation = cur_gen;
+            }
+            ThreadSetupPages pages{};
+            u64 teb_va = 0;
+            u64 entry_va = 0;
+            if (!SetupPerThreadTlsCommitted(proc.get(), slot, cur_gen, stack, real_start, pages, &teb_va, &entry_va) ||
+                teb_va == 0 || entry_va == 0)
+            {
+                creator_failures.fetch_add(1u, std::memory_order_relaxed);
+            }
+            else
+            {
+                creator_builds.fetch_add(1u, std::memory_order_relaxed);
+            }
+            {
+                sync::SpinLockGuard g(proc->win32_thread_lock);
+                auto& row = proc->win32_threads[slot];
+                row.in_use = false;
+                row.creating = false;
+                row.generation = 0u;
+            }
+            {
+                sync::SpinLockGuard g(proc->static_tls_lock);
+                proc->win32_thread_tls_commit_gen[slot] = 0u;
+            }
+            for (;;)
+            {
+                bool idle = false;
+                {
+                    sync::SpinLockGuard g(proc->static_tls_lock);
+                    idle = (proc->tls_layout.busy == 0u);
+                }
+                if (idle)
+                    break;
+                sched::SchedYield();
+            }
+            pages.Unmap(&as);
+            const u64 region = Process::kPerThreadTlsBase + static_cast<u64>(slot) * Process::kPerThreadTlsStride;
+            (void)mm::AddressSpaceUnmapUserPage(&as, region + Process::kPerThreadArrOff);
+            (void)mm::AddressSpaceUnmapUserPage(&as, region + Process::kPerThreadBlkOff);
+            (void)mm::AddressSpaceUnmapUserPage(&as,
+                                                region + Process::kPerThreadBlkOff + Process::kPerThreadModuleStride);
+        }
+    };
+
+    std::thread c0(creator_fn, 6u);
+    std::thread c1(creator_fn, 7u);
+
+    const u8 dummy_byte = 0;
+    DllImage img_a{};
+    img_a.file = &dummy_byte;
+    img_a.file_len = 1u;
+    img_a.base_va = base_a;
+    img_a.size = 0x4000u;
+    img_a.runtime_loaded = true;
+    img_a.tls_slot = -1;
+
+    DllImage img_b = img_a;
+    img_b.base_va = base_b;
+
+    for (u32 iter = 0; iter < 120u; ++iter)
+    {
+        EXPECT_TRUE(PeSetupRuntimeDllTls(proc.get(), img_a));
+        EXPECT_TRUE(PeSetupRuntimeDllTls(proc.get(), img_b));
+        PeRollbackRuntimeDllTls(proc.get(), img_a);
+        EXPECT_TRUE(LoadTlsPresent(proc.get()));
+        EXPECT_TRUE(PeSetupRuntimeDllTls(proc.get(), img_a));
+        PeRollbackRuntimeDllTls(proc.get(), img_b);
+        PeRollbackRuntimeDllTls(proc.get(), img_a);
+        EXPECT_FALSE(LoadTlsPresent(proc.get()));
+    }
+
+    stop.store(true, std::memory_order_release);
+    c0.join();
+    c1.join();
+
+    EXPECT_EQ(creator_failures.load(std::memory_order_relaxed), 0u);
+    EXPECT_TRUE(creator_builds.load(std::memory_order_relaxed) > 0u);
+    EXPECT_EQ(proc->tls_module_count, 0u);
+    EXPECT_FALSE(LoadTlsPresent(proc.get()));
+    g_tls_desc_hook = nullptr;
+}
+
 } // namespace
 
 int main()
@@ -1114,5 +1514,7 @@ int main()
     TestRuntimeTlsCallerThreadFailureReleasesMainBlock();
     TestRuntimeTlsFailureNeverPublishesSlot();
     TestPinPreloadAnd120CycleStress();
+    TestSlot0RollbackPreservesSlot1AndSkipsHole();
+    TestConcurrentTlsSetupVsRuntimeInstallRollback();
     return ::duetos_host_test::finish_main("runtime_dll_lifecycle");
 }

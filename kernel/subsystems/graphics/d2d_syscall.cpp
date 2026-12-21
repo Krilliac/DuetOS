@@ -42,6 +42,7 @@ struct D2dTargetSlot
     u32 height;
     u32 slab_offset;
     u32 slab_count;
+    bool kernel_owned; // created by a kernel-mode caller; not charged against the user cap
     u64 total_pixels_blended;
 };
 
@@ -295,22 +296,52 @@ D2dTargetSlot* LookupOwnedSlotLocked(u64 handle, u64 owner_pid) noexcept
     return &slot;
 }
 
+// User-mode targets live strictly inside [0, kD2dUserSlabLimitPixels) so the
+// tail [kD2dUserSlabLimitPixels, kD2dSyscallPixelSlabPixels) — one full
+// 256x256 contiguous reserve — can never be fragmented by user allocations,
+// even while another kernel target is live.
+constexpr u32 kD2dUserSlabLimitPixels = kD2dSyscallPixelSlabPixels - kD2dSystemReservePixels;
+
 // Would one more target of `pixel_count` pixels keep `owner_pid` within its
 // share of the pool (kMaxD2dTargetsPerOwner slots, kMaxD2dPixelsPerOwner
 // pixels)? Caller holds g_d2d_target_mutex; O(kMaxD2dSyscallTargets) scan.
-// GAP: the pool is still global, so several cooperating processes can fill it
-// together; per-owner halves only stop one process starving the rest --
-// revisit if D2D targets move to per-process charged memory.
-bool OwnerQuotaFitsLocked(u64 owner_pid, u32 pixel_count) noexcept
+// User-mode callers are also held to the pool minus the system reserve
+// (kD2dSystemReserveTargets / kD2dSystemReservePixels), counted over every
+// user-mode owner, so cooperating PIDs cannot fill the whole pool, and user
+// placement is bounded to [0, kD2dUserSlabLimitPixels) in FindSlabOffsetLocked
+// so slab fragmentation never touches the reserve tail. Kernel-mode callers
+// (`user_mode == false`) may use the full slab (preferring the reserve tail).
+// GAP: the 14-slot user share is still global: cooperating PIDs can fill all
+// of it.
+bool OwnerQuotaFitsLocked(u64 owner_pid, u32 pixel_count, bool user_mode) noexcept
 {
     u32 owner_targets = 0u;
     u32 owner_pixels = 0u;
+    u32 all_targets = 0u;
+    u32 all_pixels = 0u;
     for (u32 i = 0u; i < kMaxD2dSyscallTargets; ++i)
     {
+        if (g_target_slots[i].active && !g_target_slots[i].kernel_owned)
+        {
+            ++all_targets;
+            all_pixels += g_target_slots[i].slab_count;
+        }
         if (g_target_slots[i].active && g_target_slots[i].owner_pid == owner_pid)
         {
             ++owner_targets;
             owner_pixels += g_target_slots[i].slab_count;
+        }
+    }
+    if (user_mode)
+    {
+        // Pool totals never exceed their constants, so these cannot wrap.
+        if (all_targets + kD2dSystemReserveTargets >= kMaxD2dSyscallTargets)
+        {
+            return false;
+        }
+        if (pixel_count > kD2dUserSlabLimitPixels || all_pixels > kD2dUserSlabLimitPixels - pixel_count)
+        {
+            return false;
         }
     }
     // The `pixel_count <= kMaxD2dPixelsPerOwner` term short-circuits first,
@@ -319,57 +350,103 @@ bool OwnerQuotaFitsLocked(u64 owner_pid, u32 pixel_count) noexcept
            owner_pixels <= kMaxD2dPixelsPerOwner - pixel_count;
 }
 
-bool FindSlabOffsetLocked(u32 pixel_count, u32* out_offset) noexcept
+// Insertion-sort slab ranges by offset (at most kMaxD2dSyscallTargets + 1).
+void SortRanges(SlabRange* ranges, u32 count) noexcept
 {
-    if (pixel_count == 0u || pixel_count > kD2dSyscallPixelSlabPixels || out_offset == nullptr)
+    for (u32 i = 1u; i < count; ++i)
+    {
+        const SlabRange key = ranges[i];
+        u32 j = i;
+        while (j > 0u && ranges[j - 1u].offset > key.offset)
+        {
+            ranges[j] = ranges[j - 1u];
+            --j;
+        }
+        ranges[j] = key;
+    }
+}
+
+// Collect the active slab ranges (all of them, or only user-owned ones).
+u32 CollectRangesLocked(SlabRange* out, bool user_only) noexcept
+{
+    u32 count = 0u;
+    for (u32 i = 0u; i < kMaxD2dSyscallTargets; ++i)
+    {
+        const D2dTargetSlot& s = g_target_slots[i];
+        if (s.active && s.slab_count > 0u && !(user_only && s.kernel_owned))
+        {
+            out[count++] = SlabRange{s.slab_offset, s.slab_count};
+        }
+    }
+    SortRanges(out, count);
+    return count;
+}
+
+// First-fit within [range_begin, range_end) over offset-sorted active ranges.
+bool FirstFitInRange(const SlabRange* used, u32 used_count, u32 pixel_count, u32 range_begin, u32 range_end,
+                     u32* out_offset) noexcept
+{
+    if (range_begin > range_end || pixel_count > (range_end - range_begin))
     {
         return false;
     }
-
-    SlabRange used[kMaxD2dSyscallTargets];
-    u32 used_count = 0u;
-    for (u32 i = 0u; i < kMaxD2dSyscallTargets; ++i)
-    {
-        if (g_target_slots[i].active && g_target_slots[i].slab_count > 0u)
-        {
-            used[used_count++] = SlabRange{g_target_slots[i].slab_offset, g_target_slots[i].slab_count};
-        }
-    }
-
-    // Insertion-sort active slab ranges by offset (at most 16 elements).
-    for (u32 i = 1u; i < used_count; ++i)
-    {
-        const SlabRange key = used[i];
-        u32 j = i;
-        while (j > 0u && used[j - 1u].offset > key.offset)
-        {
-            used[j] = used[j - 1u];
-            --j;
-        }
-        used[j] = key;
-    }
-
-    u32 cursor = 0u;
+    u32 cursor = range_begin;
     for (u32 i = 0u; i < used_count; ++i)
     {
-        if (used[i].offset >= cursor && (used[i].offset - cursor) >= pixel_count)
+        const u32 seg_start = used[i].offset;
+        const u32 seg_end = used[i].offset + used[i].count;
+        if (seg_end <= range_begin)
+        {
+            continue;
+        }
+        if (seg_start >= range_end)
+        {
+            break;
+        }
+        if (seg_start > cursor && (seg_start - cursor) >= pixel_count)
         {
             *out_offset = cursor;
             return true;
         }
-        const u32 end = used[i].offset + used[i].count;
-        if (end > cursor)
+        if (seg_end > cursor)
         {
-            cursor = end;
+            cursor = seg_end;
+            if (cursor >= range_end)
+            {
+                return false;
+            }
         }
     }
 
-    if (cursor <= kD2dSyscallPixelSlabPixels && (kD2dSyscallPixelSlabPixels - cursor) >= pixel_count)
+    if (cursor <= range_end && (range_end - cursor) >= pixel_count)
     {
         *out_offset = cursor;
         return true;
     }
     return false;
+}
+
+bool FindSlabOffsetLocked(u32 pixel_count, bool user_mode, u32* out_offset) noexcept
+{
+    if (pixel_count == 0u || pixel_count > kD2dSyscallPixelSlabPixels || out_offset == nullptr)
+    {
+        return false;
+    }
+    SlabRange used[kMaxD2dSyscallTargets];
+    const u32 used_count = CollectRangesLocked(used, false);
+    if (user_mode)
+    {
+        // User targets stay strictly inside [0, kD2dUserSlabLimitPixels) so the
+        // contiguous system-reserve tail can never be touched or fragmented.
+        return FirstFitInRange(used, used_count, pixel_count, 0u, kD2dUserSlabLimitPixels, out_offset);
+    }
+    // Kernel targets prefer the dedicated reserve tail first so they avoid
+    // eating user-region space unnecessarily, then fall back to the full slab.
+    if (FirstFitInRange(used, used_count, pixel_count, kD2dUserSlabLimitPixels, kD2dSyscallPixelSlabPixels, out_offset))
+    {
+        return true;
+    }
+    return FirstFitInRange(used, used_count, pixel_count, 0u, kD2dSyscallPixelSlabPixels, out_offset);
 }
 
 void ReleaseSlotLocked(D2dTargetSlot& slot) noexcept
@@ -390,6 +467,7 @@ void ReleaseSlotLocked(D2dTargetSlot& slot) noexcept
     slot.height = 0u;
     slot.slab_offset = 0u;
     slot.slab_count = 0u;
+    slot.kernel_owned = false;
     slot.total_pixels_blended = 0ULL;
 }
 
@@ -496,7 +574,7 @@ D2D_SYSCALL_NOINLINE i64 HandleCreateTarget(u64 owner_pid, u64 req_ptr, u64 req_
         D2dLockGuard target_guard(g_d2d_target_mutex);
 
         const u32 pixel_count = req.width * req.height;
-        if (!OwnerQuotaFitsLocked(owner_pid, pixel_count))
+        if (!OwnerQuotaFitsLocked(owner_pid, pixel_count, user_mode))
         {
             return kD2dSyscallErrNoSpace;
         }
@@ -516,7 +594,7 @@ D2D_SYSCALL_NOINLINE i64 HandleCreateTarget(u64 owner_pid, u64 req_ptr, u64 req_
         }
 
         u32 slab_offset = 0u;
-        if (!FindSlabOffsetLocked(pixel_count, &slab_offset))
+        if (!FindSlabOffsetLocked(pixel_count, user_mode, &slab_offset))
         {
             return kD2dSyscallErrNoSpace;
         }
@@ -538,6 +616,7 @@ D2D_SYSCALL_NOINLINE i64 HandleCreateTarget(u64 owner_pid, u64 req_ptr, u64 req_
         slot.height = req.height;
         slot.slab_offset = slab_offset;
         slot.slab_count = pixel_count;
+        slot.kernel_owned = !user_mode;
         slot.total_pixels_blended = 0ULL;
     }
 
@@ -1518,6 +1597,11 @@ void D2dHostSetFaultInject(bool fail_copy_from_user, bool fail_copy_to_user) noe
 {
     g_host_fail_copy_from_user = fail_copy_from_user;
     g_host_fail_copy_to_user = fail_copy_to_user;
+}
+
+u64 D2dHostDispatchKernelMode(u64 pid, u64 op, u64 req_ptr, u64 req_bytes) noexcept
+{
+    return DispatchInternal(pid, op, req_ptr, req_bytes, false);
 }
 
 #endif

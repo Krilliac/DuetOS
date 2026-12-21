@@ -1290,6 +1290,7 @@ duetos_embed_smoke_pe(sock_opt_smoke kBinSockOptSmokeBytes)
 duetos_embed_smoke_pe(prio_smoke     kBinPrioSmokeBytes)
 duetos_embed_smoke_pe(debug2_smoke   kBinDebug2SmokeBytes)
 duetos_embed_smoke_pe(guard_smoke    kBinGuardSmokeBytes)
+duetos_embed_smoke_pe(dpi_smoke      kBinDpiSmokeBytes)
 # DirectX v0 smoke suite — covers d3d{9,11,12} Clear+Present pipelines
 # plus the new dinput8/xinput/xaudio2/dsound/ddraw/d2d1/dwrite peripheral
 # DLLs through real COM vtable calls.
@@ -1641,6 +1642,20 @@ duetos_embed_blob(generated_seh_try_pe.h
         "${CMAKE_CURRENT_BINARY_DIR}/generated_kernel32_dll.h"
         "${CMAKE_CURRENT_BINARY_DIR}/generated_ntdll_dll.h"
     COMMENT "Compiling + embedding seh_try_pe.exe (clang-windows __try/__except)")
+
+# seh_try_ucrt_pe.exe — the same source with __C_specific_handler bound
+# from ucrtbase.dll (a PE forwarder to ntdll's walker) instead of ntdll.
+# Without the forwarder the import falls to the ContinueSearch thunk
+# fallback and every __except is skipped. Needs ucrtbase.lib.
+duetos_embed_blob(generated_seh_try_ucrt_pe.h
+    SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-seh-try-ucrt-pe.sh"
+    SRC     "${CMAKE_SOURCE_DIR}/userland/apps/seh_try_pe/seh_try_pe.c"
+    EXTRA_DEPS
+        "${CMAKE_SOURCE_DIR}/tools/build/build-seh-try-pe.sh"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_kernel32_dll.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_ntdll_dll.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_ucrtbase_dll.h"
+    COMMENT "Compiling + embedding seh_try_ucrt_pe.exe (__C_specific_handler via ucrtbase)")
 
 # cxxeh_pe.exe — real MSVC C++ throw/catch (clang-windows-msvc,
 # exceptions on). Exercises vcruntime140's __CxxFrameHandler3 +

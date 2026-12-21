@@ -94,7 +94,7 @@ linux,91,fchmod,implemented,kernel/subsystems/linux/syscall_fs_mut.cpp::DoFchmod
 linux,92,chown,implemented,kernel/subsystems/linux/syscall_fs_mut.cpp::DoChown,none (handled in linux dispatcher)
 linux,93,fchown,implemented,kernel/subsystems/linux/syscall_fs_mut.cpp::DoFchown,none (handled in linux dispatcher)
 linux,94,lchown,implemented,kernel/subsystems/linux/syscall_fs_mut.cpp::DoLchown,none (handled in linux dispatcher)
-linux,95,umask,implemented,"kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysUmask), inline",none (handled in linux dispatcher)
+linux,95,umask,implemented,kernel/subsystems/linux/syscall_fs_mut.cpp::DoUmask,none (handled in linux dispatcher)
 linux,96,gettimeofday,implemented,kernel/subsystems/linux/syscall_time.cpp::DoGettimeofday,none (handled in linux dispatcher)
 linux,97,getrlimit,implemented,kernel/subsystems/linux/syscall_rlimit.cpp::DoGetrlimit,none (handled in linux dispatcher)
 linux,98,getrusage,implemented,kernel/subsystems/linux/syscall_misc.cpp::DoGetrusage,none (handled in linux dispatcher)
@@ -615,6 +615,7 @@ native,242,SYS_FILE_READ_AT,implemented,kernel/syscall/syscall.h::SyscallNumber,
 native,243,SYS_FILE_WRITE_AT,implemented,kernel/syscall/syscall.h::SyscallNumber,none (native syscall entry)
 native,244,SYS_PTY_IOCTL,implemented,kernel/syscall/syscall.h::SyscallNumber,none (native syscall entry)
 native,245,SYS_FILE_SET_MODE,implemented,kernel/syscall/syscall.h::SyscallNumber,none (native syscall entry)
+native,246,SYS_WIN32_DPI_AWARENESS,implemented,kernel/syscall/syscall.h::SyscallNumber,none (native syscall entry)
 native,512,native_gapfill_0x200,translated,kernel/subsystems/translation/translate.cpp::NativeClockNs,linux-self:NowNs
 native,513,native_gapfill_0x201,translated,kernel/subsystems/translation/translate.cpp::NativeGetRandom,synthetic:xorshift-from-rdtsc
 native,528,native_gapfill_0x210,translated,kernel/subsystems/translation/translate.cpp::NativeWin32Alloc,win32:HeapAlloc

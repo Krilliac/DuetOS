@@ -9,7 +9,8 @@
  * WHAT
  *   Detects whether the running CPU advertises CET-SS (Shadow
  *   Stack) and CET-IBT (Indirect Branch Tracking), records the
- *   answer in a global, and logs a one-line boot summary.
+ *   answer in a global, logs a one-line boot summary, and audits
+ *   the ENDBR64 landing pads IBT would require.
  *
  *   CET-SS:  CPU maintains a kernel-protected shadow stack
  *            paralleling the regular call stack; mismatch on
@@ -20,16 +21,19 @@
  *            at every indirect-branch target with `-fcf-protection`.
  *
  * WHY
- *   The recommendations plan E1 calls for landing CET. v0 is
- *   the probe + status surface; the actual mitigation enable
- *   (writing `IA32_S_CET` / `IA32_PL0_SSP`, allocating shadow
- *   stacks, recompiling with `-fcf-protection=branch`) is a
- *   separate larger slice that depends on this signal.
+ *   The recommendations plan E1 calls for landing CET. In tree:
+ *   the probe + status surface, the pure enable planner, the
+ *   supervisor-token helpers, and an audit that every ring-0 entry
+ *   (all IDT stubs, SYSCALL, the NT int gate) starts with ENDBR64.
+ *   CetEnable refuses IBT unless that audit is clean.
  *
- * NOT IN SCOPE
- *   - Enabling CET. Requires shadow-stack page allocation,
- *     IDT-handler ENDBR64 prologues, kernel-image rebuild with
- *     `-fcf-protection=branch`. Tracked as E1-followup.
+ * NOT IN SCOPE (GAP, see wiki/reference/Roadmap.md "Intel CET enable")
+ *   - Turning CET on. `CetEnable` has no caller: kernel shadow
+ *     stacks need per-task SSP pages + context-switch tokens, an
+ *     IA32_INTERRUPT_SSP_TABLE for the IST vectors and extable
+ *     fixups that keep the shadow stack in step with a rewritten
+ *     RIP; IBT needs `-fcf-protection=branch` on C++ AND Rust. No
+ *     CET-capable test machine exists to prove either.
  *   - User-mode CET (PE / ELF binaries opting in).
  */
 
@@ -268,9 +272,41 @@ struct CetEnablePlan
     }
 }
 
+/// ENDBR64 encoding (Intel SDM Vol. 2A "ENDBR64": F3 0F 1E FA).
+inline constexpr duetos::u8 kCetEndbr64Bytes[4] = {0xF3, 0x0F, 0x1E, 0xFA};
+
+/// True when the 4 bytes at `code` are ENDBR64. Null-safe; reads exactly
+/// 4 bytes and nothing else.
+[[nodiscard]] inline constexpr bool CetIsEndbr64(const duetos::u8* code) noexcept
+{
+    return code != nullptr && code[0] == kCetEndbr64Bytes[0] && code[1] == kCetEndbr64Bytes[1] &&
+           code[2] == kCetEndbr64Bytes[2] && code[3] == kCetEndbr64Bytes[3];
+}
+
+/// Outcome of `CetAuditKernelEntryLandingPads`.
+struct CetLandingPadReport
+{
+    duetos::u32 checked;              ///< ring-0 entry targets inspected
+    duetos::u32 missing;              ///< targets that do not start with ENDBR64
+    const char* first_missing;        ///< name of the first miss, nullptr when none
+    duetos::u32 first_missing_vector; ///< its IDT vector, or kCetNotAnIdtVector
+};
+
+inline constexpr duetos::u32 kCetNotAnIdtVector = 0xFFFFFFFFu;
+
+/// Audit every ring-0 entry the CPU reaches by a far transfer, where
+/// IA32_S_CET.ENDBR_EN demands an ENDBR64 landing pad: all 256
+/// `isr_stub_table` targets, `isr_spurious` (LAPIC SVR vector), the
+/// SYSCALL entry `linux_syscall_entry` (MSR_LSTAR) and the NT entry
+/// `nt_syscall_entry`. Reads kernel text only; touches no MSR, CR or
+/// global state, so any CPU may call it at any time after the image is
+/// mapped. CetEnable refuses IBT unless `missing == 0`.
+[[nodiscard]] CetLandingPadReport CetAuditKernelEntryLandingPads();
+
 /// Boot-time self-test for CET enable planning, supervisor shadow-stack token
-/// priming, and `#CP` error-code decoding. Does not mutate live CR4/MSRs or
-/// `g_cet`. Emits `[cet-selftest] PASS`.
+/// priming, `#CP` error-code decoding and the ENDBR64 landing pads on every
+/// ring-0 entry. Does not mutate live CR4/MSRs or `g_cet`. Emits
+/// `[cet] entry landing pads: ...` then `[cet-selftest] PASS`.
 void CetSelfTest();
 
 /// Probe CET support once. Idempotent. Logs a boot-console
@@ -287,9 +323,10 @@ const CetStatus& CetGet();
 /// `CetSetPl0Ssp`. Idempotent. The status struct's `*_enabled`
 /// fields flip to true on success.
 ///
-/// Pass `kernel_ssp_top = 0` to defer SSP installation to a later
-/// per-CPU bring-up step (the AP path does this — each AP allocates
-/// its own shadow stack and calls CetEnable with that SSP).
+/// NOTE: `CetEnable` has no caller yet (see header GAP and Roadmap
+/// "Intel CET enable"). When wired, passing `kernel_ssp_top = 0` defers
+/// SSP installation to a later per-CPU bring-up step (each AP would
+/// allocate its own shadow stack and call `CetEnable` with that SSP).
 void CetEnable(u64 kernel_ssp_top);
 
 } // namespace duetos::arch

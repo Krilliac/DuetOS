@@ -1,5 +1,7 @@
 #include "subsystems/win32/vmap_syscall.h"
 
+#include "subsystems/win32/win32_page_prot.h"
+
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
@@ -221,6 +223,12 @@ constexpr u64 kPageExecute = 0x10;
 constexpr u64 kPageExecuteRead = 0x20;
 constexpr u64 kPageExecuteReadWrite = 0x40;
 constexpr u64 kPageGuard = 0x100;
+// The pure policy table (win32_page_prot.h) decodes the same values.
+static_assert(kPageNoAccess == kWin32PageNoAccess && kPageReadOnly == kWin32PageReadOnly &&
+                  kPageReadWrite == kWin32PageReadWrite && kPageExecute == kWin32PageExecute &&
+                  kPageExecuteRead == kWin32PageExecuteRead && kPageExecuteReadWrite == kWin32PageExecuteReadWrite &&
+                  kPageGuard == kWin32PageGuard,
+              "vmap_syscall.cpp and win32_page_prot.h disagree on a PAGE_* value");
 
 bool TryCeilPagesForVmap(u64 size_bytes, u64& out_pages)
 {
@@ -230,51 +238,32 @@ bool TryCeilPagesForVmap(u64 size_bytes, u64& out_pages)
     return out_pages > 0;
 }
 
-// Translate Win32 protection to AS page flags. Returns true on
-// success; out_flags receives kPagePresent + kPageUser plus the
-// matching read / write / execute bits. NOACCESS is mapped as
-// "Present + User + NX, no Writable" — caller traps on read too
-// because we can't fully clear Present without confusing the
-// region tracker. v0 enforces W^X: any *EXECUTE* protection is
-// rejected here (vmap pages stay NX).
+// Translate Win32 protection to AS page flags (policy: win32_page_prot.h).
+// Returns true on success. v0 enforces W^X: any *EXECUTE* protection is
+// rejected here (vmap pages stay NX); executable JIT pages go through
+// Win32JitProtToInitialState.
 //
-// PAGE_GUARD combos (e.g. PAGE_READWRITE | PAGE_GUARD) are
-// recognised: out_is_guard is set true and out_flags is forced
-// to the NOACCESS shape (no Writable) so the first touch traps.
-// The fault handler then strips the guard bit and re-applies the
-// base protection via `Win32VmapPageGuardClear` (see below).
+// PAGE_NOACCESS and every PAGE_GUARD combination (e.g. PAGE_READWRITE |
+// PAGE_GUARD) produce flags WITHOUT kPageUser: the supervisor-only
+// no-access leaf (mm::UserPteFlagsForNoAccess). The frame stays Present and
+// AS-owned, but every ring-3 access -- read as well as write -- faults.
+// Apply such flags with ApplyWin32LeafFlags / MapWin32CommitPage, never with
+// AddressSpaceProtectUserPage / AddressSpaceMapUserPage directly (both panic
+// on a missing kPageUser). out_is_guard reports PAGE_GUARD; the #PF path
+// then strips the guard bit and re-applies the base protection via
+// `Win32VmapPageGuardClear` (see below).
 bool Win32ProtToPageFlags(u64 prot, u64& out_flags, bool& out_is_guard)
 {
-    out_is_guard = (prot & kPageGuard) != 0;
-    const u64 base = prot & ~kPageGuard;
-    out_flags = mm::kPagePresent | mm::kPageUser | mm::kPageNoExecute;
-    switch (base)
-    {
-    case kPageNoAccess:
-        // Closest we can get without confusing the region tracker.
-        // A guard / NOACCESS region traps on write (no Writable),
-        // and a future slice can extend the AS layer to clear
-        // Present too.
-        return true;
-    case kPageReadOnly:
-        // If guard-armed, keep the no-Writable shape. Otherwise the
-        // user explicitly asked for read-only.
-        return true;
-    case kPageReadWrite:
-        // Guard-armed: drop the Writable bit so the first write
-        // faults. Otherwise install Writable as usual.
-        if (!out_is_guard)
-            out_flags |= mm::kPageWritable;
-        return true;
-    case kPageExecute:
-    case kPageExecuteRead:
-    case kPageExecuteReadWrite:
-        // W^X — refuse any executable mapping in the heap arena.
+    const Win32PageAccess access = Win32ProtToAccess(prot);
+    out_is_guard = access.guard;
+    if (!access.valid)
         return false;
-    default:
-        // Unrecognised protection bit combination.
-        return false;
-    }
+    out_flags = mm::kPagePresent | mm::kPageNoExecute;
+    if (access.user)
+        out_flags |= mm::kPageUser;
+    if (access.writable)
+        out_flags |= mm::kPageWritable;
+    return true;
 }
 
 // Back-compat shim for callers that don't need the guard bit.
@@ -282,6 +271,45 @@ bool Win32ProtToPageFlags(u64 prot, u64& out_flags)
 {
     bool unused = false;
     return Win32ProtToPageFlags(prot, out_flags, unused);
+}
+
+// Re-protect one AS-owned leaf with Win32ProtToPageFlags output. Flags
+// without kPageUser select the supervisor-only no-access shape. Returns the
+// mm result (false for an unmapped, borrowed, reserved or leased page).
+// Caller holds the process VM transaction and has IRQs enabled for the
+// confirmed shootdown (ScopedIrqEnableForVmapShootdown).
+bool ApplyWin32LeafFlags(::duetos::mm::AddressSpace* as, u64 va, u64 flags)
+{
+    if ((flags & mm::kPageUser) == 0)
+        return ::duetos::mm::AddressSpaceProtectUserPageNoAccess(as, va);
+    return ::duetos::mm::AddressSpaceProtectUserPage(as, va, flags);
+}
+
+// Map a freshly allocated frame `f` at `va` with Win32ProtToPageFlags
+// output. On false the frame has already been released (freed directly when
+// the map failed, or retired by the unmap when the no-access narrowing
+// failed), so the caller must NOT FreeFrame it. A no-access commit is mapped
+// read-only User first and narrowed before this returns: the frame is fresh
+// and zeroed, so a sibling thread racing on an already-reserved VA can only
+// observe zeroes (never foreign data or a write) instead of faulting in that
+// brief window; once this returns the confirmed shootdown has completed and
+// every ring-3 read and write faults.
+bool MapWin32CommitPage(::duetos::mm::AddressSpace* as, u64 va, ::duetos::mm::PhysAddr f, u64 flags)
+{
+    using namespace ::duetos::mm;
+    const bool no_access = (flags & kPageUser) == 0;
+    const u64 map_flags = no_access ? ((flags | kPageUser) & ~kPageWritable) : flags;
+    if (!AddressSpaceMapUserPage(as, va, f, map_flags))
+    {
+        FreeFrame(f);
+        return false;
+    }
+    if (no_access && !AddressSpaceProtectUserPageNoAccess(as, va))
+    {
+        (void)AddressSpaceUnmapUserPage(as, va);
+        return false;
+    }
+    return true;
 }
 
 bool ProcessAllowsJitWx(const ::duetos::core::Process* proc)
@@ -421,7 +449,8 @@ bool ProtectMappedRange(::duetos::core::Process* proc, u64 base_va, u64 size_byt
         ScopedIrqEnableForVmapShootdown irq_enable;
         for (u64 i = 0; i < pages; ++i)
         {
-            ::duetos::mm::AddressSpaceProtectUserPage(proc->as, first + i * mm::kPageSize, new_flags);
+            if (!ApplyWin32LeafFlags(proc->as, first + i * mm::kPageSize, new_flags))
+                return false;
         }
     }
     return true;
@@ -453,11 +482,14 @@ u64 FindFreeRegionSlot(const ::duetos::core::Process* proc)
 }
 
 // Allocate frames + map for the page indices in `commit_mask`.
-// Returns true on full success. On partial OOM, unmaps the pages
-// that were mapped and returns false; the region's
-// committed_bits stays unchanged on failure.
+// Allocate frames + map for the page indices in `commit_mask`.
+// Returns true on full success. On partial OOM or leaf refusal, unmaps the
+// newly mapped pages (keeping any page that refused unmap tracked so
+// MEM_RELEASE can never recycle its VA), restores non-JIT modified leaves
+// (syncing `r.guard_bits` for any leaf that could not be restored), releases
+// unused reserved JIT quota, and returns false.
 bool CommitPages(::duetos::core::Process* proc, ::duetos::core::Process::Win32VmapRegion& r, u32 commit_mask,
-                 u64 page_flags, bool mark_jit = false, bool initial_exec = false)
+                 u64 page_flags, bool mark_jit = false, bool initial_exec = false, bool is_guard = false)
 {
     using namespace ::duetos::mm;
     u32 jit_needed = 0;
@@ -471,7 +503,7 @@ bool CommitPages(::duetos::core::Process* proc, ::duetos::core::Process::Win32Vm
             {
                 ++jit_needed;
             }
-            else if (!UserPteIsJit(AddressSpaceProbePteRaw(proc->as, r.base_va + i * kPageSize)))
+            else if (!UserPteIsJit(AddressSpaceProbePteRaw(proc->as, r.base_va + static_cast<u64>(i) * kPageSize)))
             {
                 ++jit_needed;
             }
@@ -481,73 +513,161 @@ bool CommitPages(::duetos::core::Process* proc, ::duetos::core::Process::Win32Vm
     }
 
     u32 mapped_mask = 0;
+    u32 jit_tagged_new = 0;
+    u32 jit_tagged_existing = 0;
+    auto unwind_new_pages = [&](u32 unmap_mask)
+    {
+        u32 unmapped_jit = 0;
+        {
+            ScopedIrqEnableForVmapShootdown irq_enable;
+            for (u32 j = 0; j < r.pages; ++j)
+            {
+                if ((unmap_mask & (1u << j)) == 0)
+                    continue;
+                const u64 va_j = r.base_va + static_cast<u64>(j) * kPageSize;
+                const bool was_jit = (AddressSpaceProbePteRaw(proc->as, va_j) & kPageUserJit) != 0;
+                if (AddressSpaceUnmapUserPage(proc->as, va_j) && was_jit)
+                    ++unmapped_jit;
+                if (AddressSpaceProbePteRaw(proc->as, va_j) != 0)
+                {
+                    r.committed_bits |= (1u << j);
+                    if (is_guard)
+                        r.guard_bits |= (1u << j);
+                    else
+                        r.guard_bits &= ~(1u << j);
+                }
+            }
+        }
+        if (mark_jit)
+        {
+            const u32 live_tagged =
+                (jit_tagged_new >= unmapped_jit ? jit_tagged_new - unmapped_jit : 0u) + jit_tagged_existing;
+            if (jit_needed > live_tagged)
+                ReleaseJitPages(proc, jit_needed - live_tagged);
+        }
+    };
+
     for (u32 i = 0; i < r.pages; ++i)
     {
         if ((commit_mask & (1u << i)) == 0)
             continue;
         if ((r.committed_bits & (1u << i)) != 0)
             continue; // already committed — handled after all new allocations succeed
-        const u64 va = r.base_va + i * kPageSize;
+        const u64 va = r.base_va + static_cast<u64>(i) * kPageSize;
         auto f_r = AllocateFrame();
         if (!f_r)
         {
-            // Roll back.
-            ScopedIrqEnableForVmapShootdown irq_enable;
-            for (u32 j = 0; j < i; ++j)
-                if ((mapped_mask & (1u << j)) != 0)
-                    AddressSpaceUnmapUserPage(proc->as, r.base_va + j * kPageSize);
-            if (mark_jit)
-                ReleaseJitPages(proc, jit_needed);
+            unwind_new_pages(mapped_mask);
             return false;
         }
         const PhysAddr f = f_r.value();
-        if (!AddressSpaceMapUserPage(proc->as, va, f, page_flags))
+        if (!MapWin32CommitPage(proc->as, va, f, page_flags))
         {
-            FreeFrame(f);
-            ScopedIrqEnableForVmapShootdown irq_enable;
-            for (u32 j = 0; j < i; ++j)
-                if ((mapped_mask & (1u << j)) != 0)
-                    AddressSpaceUnmapUserPage(proc->as, r.base_va + j * kPageSize);
-            if (mark_jit)
-                ReleaseJitPages(proc, jit_needed);
+            unwind_new_pages(mapped_mask);
             return false;
         }
         mapped_mask |= (1u << i);
         if (mark_jit)
         {
             const bool marked = AddressSpaceMarkJitPage(proc->as, va);
+            if (marked)
+                ++jit_tagged_new;
             const bool flipped = marked && (!initial_exec || AddressSpaceFlipJitPage(proc->as, va, true));
             if (!flipped)
             {
-                ScopedIrqEnableForVmapShootdown irq_enable;
-                for (u32 j = 0; j <= i; ++j)
-                    if ((mapped_mask & (1u << j)) != 0)
-                        AddressSpaceUnmapUserPage(proc->as, r.base_va + j * kPageSize);
-                ReleaseJitPages(proc, jit_needed);
+                unwind_new_pages(mapped_mask);
                 return false;
             }
         }
     }
     if (mark_jit)
     {
+        u32 touched_existing_mask = 0;
+        ScopedIrqEnableForVmapShootdown irq_enable;
         for (u32 i = 0; i < r.pages; ++i)
         {
             if ((commit_mask & (1u << i)) == 0 || (r.committed_bits & (1u << i)) == 0)
                 continue;
-            const u64 va = r.base_va + i * kPageSize;
+            const u64 va = r.base_va + static_cast<u64>(i) * kPageSize;
             const u64 existing_pte = AddressSpaceProbePteRaw(proc->as, va);
+            if (existing_pte == 0)
+            {
+                r.guard_bits &= ~touched_existing_mask;
+                unwind_new_pages(mapped_mask);
+                return false;
+            }
             if (!UserPteIsJit(existing_pte))
             {
-                if ((existing_pte & kPageWritable) == 0 || (existing_pte & kPageNoExecute) == 0)
+                if ((existing_pte & kPageUser) == 0 || (existing_pte & kPageWritable) == 0 ||
+                    (existing_pte & kPageNoExecute) == 0)
                 {
-                    ScopedIrqEnableForVmapShootdown irq_enable;
-                    (void)AddressSpaceProtectUserPage(proc->as, va,
-                                                      kPagePresent | kPageUser | kPageWritable | kPageNoExecute);
+                    if (!AddressSpaceProtectUserPage(proc->as, va,
+                                                     kPagePresent | kPageUser | kPageWritable | kPageNoExecute))
+                    {
+                        r.guard_bits &= ~touched_existing_mask;
+                        unwind_new_pages(mapped_mask);
+                        return false;
+                    }
+                    touched_existing_mask |= (1u << i);
                 }
-                (void)AddressSpaceMarkJitPage(proc->as, va);
+                if (!AddressSpaceMarkJitPage(proc->as, va))
+                {
+                    r.guard_bits &= ~touched_existing_mask;
+                    unwind_new_pages(mapped_mask);
+                    return false;
+                }
+                ++jit_tagged_existing;
             }
-            if (initial_exec)
-                (void)AddressSpaceFlipJitPage(proc->as, va, true);
+            if (!AddressSpaceFlipJitPage(proc->as, va, initial_exec))
+            {
+                r.guard_bits &= ~touched_existing_mask;
+                unwind_new_pages(mapped_mask);
+                return false;
+            }
+            touched_existing_mask |= (1u << i);
+        }
+    }
+    else
+    {
+        u64 orig_ptes[::duetos::core::Process::kWin32VmapRegionPagesMax] = {};
+        u32 touched_existing_mask = 0;
+        ScopedIrqEnableForVmapShootdown irq_enable;
+        for (u32 i = 0; i < r.pages; ++i)
+        {
+            if ((commit_mask & (1u << i)) == 0 || (r.committed_bits & (1u << i)) == 0)
+                continue;
+            const u64 va = r.base_va + static_cast<u64>(i) * kPageSize;
+            const u64 existing_pte = AddressSpaceProbePteRaw(proc->as, va);
+            orig_ptes[i] = existing_pte;
+            const bool was_jit = (existing_pte & kPageUserJit) != 0;
+            constexpr u64 kProtectDiffMask = kPageWritable | kPageUser | kPageNoExecute;
+            if (existing_pte == 0 || was_jit || (existing_pte & kProtectDiffMask) != (page_flags & kProtectDiffMask))
+            {
+                if (!ApplyWin32LeafFlags(proc->as, va, page_flags))
+                {
+                    u32 unrestored_mask = touched_existing_mask;
+                    for (u32 k = 0; k < r.pages; ++k)
+                    {
+                        if ((touched_existing_mask & (1u << k)) == 0)
+                            continue;
+                        if ((orig_ptes[k] & kPageUserJit) != 0 || (orig_ptes[k] & kPageNoExecute) == 0)
+                            continue;
+                        const u64 restore_flags =
+                            (orig_ptes[k] & (kPageUser | kPageWritable | kPageNoExecute)) | kPagePresent;
+                        if (ApplyWin32LeafFlags(proc->as, r.base_va + static_cast<u64>(k) * kPageSize, restore_flags))
+                            unrestored_mask &= ~(1u << k);
+                    }
+                    if (is_guard)
+                        r.guard_bits |= unrestored_mask;
+                    else
+                        r.guard_bits &= ~unrestored_mask;
+                    unwind_new_pages(mapped_mask);
+                    return false;
+                }
+                if (was_jit)
+                    ReleaseJitPages(proc, 1);
+                touched_existing_mask |= (1u << i);
+            }
         }
     }
     r.committed_bits |= mapped_mask;
@@ -588,8 +708,9 @@ bool CommitLargeRange(::duetos::core::Process* proc, ::duetos::core::Process::Wi
                       u32 last_page, u64 page_flags, bool mark_jit = false, bool initial_exec = false)
 {
     using namespace ::duetos::mm;
-    if (last_page < first_page || last_page > r.pages ||
-        (last_page - first_page) > ::duetos::core::Process::kWin32VmapLargeCommitPagesMax)
+    constexpr u32 kMaxLargeCommit = ::duetos::core::Process::kWin32VmapLargeCommitPagesMax;
+    static_assert((kMaxLargeCommit % 64u) == 0, "large commit cap must be a multiple of 64");
+    if (last_page < first_page || last_page > r.pages || (last_page - first_page) > kMaxLargeCommit)
         return false;
     u32 jit_needed = 0;
     if (mark_jit)
@@ -604,7 +725,56 @@ bool CommitLargeRange(::duetos::core::Process* proc, ::duetos::core::Process::Wi
         if (!TryReserveJitPages(proc, jit_needed))
             return false;
     }
-    u32 mapped_end = first_page;
+
+    // Track ONLY the pages newly mapped by this call so rollback never unmaps
+    // pre-existing committed pages and never leaks newly mapped pages outside
+    // [committed_lo_page, committed_hi_page).
+    u64 newly_mapped[kMaxLargeCommit / 64u] = {};
+    auto mark_new = [&](u32 idx) { newly_mapped[idx / 64u] |= (1ULL << (idx % 64u)); };
+    auto is_new = [&](u32 idx) -> bool { return (newly_mapped[idx / 64u] & (1ULL << (idx % 64u))) != 0; };
+
+    u32 jit_tagged_new = 0;
+    u32 jit_tagged_existing = 0;
+    auto unwind_new_pages = [&]()
+    {
+        u32 unmapped_jit = 0;
+        u32 pinned_lo = r.pages;
+        u32 pinned_hi = 0;
+        {
+            ScopedIrqEnableForVmapShootdown irq_enable;
+            for (u32 j = first_page; j < last_page; ++j)
+            {
+                if (!is_new(j - first_page))
+                    continue;
+                const u64 va_j = r.base_va + static_cast<u64>(j) * kPageSize;
+                const bool was_jit = (AddressSpaceProbePteRaw(proc->as, va_j) & kPageUserJit) != 0;
+                if (AddressSpaceUnmapUserPage(proc->as, va_j) && was_jit)
+                    ++unmapped_jit;
+                if (AddressSpaceProbePteRaw(proc->as, va_j) != 0)
+                {
+                    if (j < pinned_lo)
+                        pinned_lo = j;
+                    if (j + 1u > pinned_hi)
+                        pinned_hi = j + 1u;
+                }
+            }
+        }
+        if (pinned_hi != 0)
+        {
+            if (r.committed_hi_page == 0 || pinned_lo < r.committed_lo_page)
+                r.committed_lo_page = pinned_lo;
+            if (pinned_hi > r.committed_hi_page)
+                r.committed_hi_page = pinned_hi;
+        }
+        if (mark_jit)
+        {
+            const u32 live_tagged =
+                (jit_tagged_new >= unmapped_jit ? jit_tagged_new - unmapped_jit : 0u) + jit_tagged_existing;
+            if (jit_needed > live_tagged)
+                ReleaseJitPages(proc, jit_needed - live_tagged);
+        }
+    };
+
     bool had_existing = false;
     for (u32 i = first_page; i < last_page; ++i)
     {
@@ -618,43 +788,36 @@ bool CommitLargeRange(::duetos::core::Process* proc, ::duetos::core::Process::Wi
         auto f_r = AllocateFrame();
         if (!f_r)
         {
-            ScopedIrqEnableForVmapShootdown irq_enable;
-            for (u32 j = first_page; j < mapped_end; ++j)
-                (void)AddressSpaceUnmapUserPage(proc->as, r.base_va + static_cast<u64>(j) * kPageSize);
-            if (mark_jit)
-                ReleaseJitPages(proc, jit_needed);
+            unwind_new_pages();
             return false;
         }
         const PhysAddr f = f_r.value();
-        if (!AddressSpaceMapUserPage(proc->as, va, f, page_flags))
+        if (!MapWin32CommitPage(proc->as, va, f, page_flags))
         {
-            FreeFrame(f);
-            ScopedIrqEnableForVmapShootdown irq_enable;
-            for (u32 j = first_page; j < mapped_end; ++j)
-                (void)AddressSpaceUnmapUserPage(proc->as, r.base_va + static_cast<u64>(j) * kPageSize);
-            if (mark_jit)
-                ReleaseJitPages(proc, jit_needed);
+            unwind_new_pages();
             return false;
         }
-        mapped_end = i + 1;
+        mark_new(i - first_page);
         if (mark_jit)
         {
             const bool marked = AddressSpaceMarkJitPage(proc->as, va);
+            if (marked)
+                ++jit_tagged_new;
             const bool flipped = marked && (!initial_exec || AddressSpaceFlipJitPage(proc->as, va, true));
             if (!flipped)
             {
-                ScopedIrqEnableForVmapShootdown irq_enable;
-                for (u32 j = first_page; j < mapped_end; ++j)
-                    (void)AddressSpaceUnmapUserPage(proc->as, r.base_va + static_cast<u64>(j) * kPageSize);
-                ReleaseJitPages(proc, jit_needed);
+                unwind_new_pages();
                 return false;
             }
         }
     }
     if (had_existing)
     {
+        ScopedIrqEnableForVmapShootdown irq_enable;
         for (u32 i = first_page; i < last_page; ++i)
         {
+            if (is_new(i - first_page))
+                continue;
             const u64 va = r.base_va + static_cast<u64>(i) * kPageSize;
             const u64 existing_pte = AddressSpaceProbePteRaw(proc->as, va);
             if (existing_pte == 0)
@@ -663,21 +826,43 @@ bool CommitLargeRange(::duetos::core::Process* proc, ::duetos::core::Process::Wi
             {
                 if (!UserPteIsJit(existing_pte))
                 {
-                    if ((existing_pte & kPageWritable) == 0 || (existing_pte & kPageNoExecute) == 0)
+                    if ((existing_pte & kPageUser) == 0 || (existing_pte & kPageWritable) == 0 ||
+                        (existing_pte & kPageNoExecute) == 0)
                     {
-                        ScopedIrqEnableForVmapShootdown irq_enable;
-                        (void)AddressSpaceProtectUserPage(proc->as, va,
-                                                          kPagePresent | kPageUser | kPageWritable | kPageNoExecute);
+                        if (!AddressSpaceProtectUserPage(proc->as, va,
+                                                         kPagePresent | kPageUser | kPageWritable | kPageNoExecute))
+                        {
+                            unwind_new_pages();
+                            return false;
+                        }
                     }
-                    (void)AddressSpaceMarkJitPage(proc->as, va);
+                    if (!AddressSpaceMarkJitPage(proc->as, va))
+                    {
+                        unwind_new_pages();
+                        return false;
+                    }
+                    ++jit_tagged_existing;
                 }
-                if (initial_exec)
-                    (void)AddressSpaceFlipJitPage(proc->as, va, true);
+                if (!AddressSpaceFlipJitPage(proc->as, va, initial_exec))
+                {
+                    unwind_new_pages();
+                    return false;
+                }
             }
-            else if ((existing_pte & kPageWritable) != (page_flags & kPageWritable))
+            else
             {
-                ScopedIrqEnableForVmapShootdown irq_enable;
-                (void)AddressSpaceProtectUserPage(proc->as, va, page_flags);
+                const bool was_jit = (existing_pte & kPageUserJit) != 0;
+                constexpr u64 kProtectDiffMask = kPageWritable | kPageUser | kPageNoExecute;
+                if (was_jit || (existing_pte & kProtectDiffMask) != (page_flags & kProtectDiffMask))
+                {
+                    if (!ApplyWin32LeafFlags(proc->as, va, page_flags))
+                    {
+                        unwind_new_pages();
+                        return false;
+                    }
+                    if (was_jit)
+                        ReleaseJitPages(proc, 1);
+                }
             }
         }
     }
@@ -774,12 +959,12 @@ bool TryRegionPageSpan(const ::duetos::core::Process::Win32VmapRegion& r, u64 ad
     return true;
 }
 
-void ProtectJitRegionPage(::duetos::core::Process* proc, u64 va, u64 new_prot, u64 new_flags, bool is_guard)
+bool ProtectJitRegionPage(::duetos::core::Process* proc, u64 va, u64 new_prot, u64 new_flags, bool is_guard)
 {
     using namespace ::duetos::mm;
     const u64 pte = AddressSpaceProbePteRaw(proc->as, va);
     if (pte == 0)
-        return;
+        return false;
     const u64 base_prot = new_prot & ~kPageGuard;
     const bool to_exec = (base_prot == kPageExecute || base_prot == kPageExecuteRead);
     const bool to_rw = (base_prot == kPageExecuteReadWrite || (base_prot == kPageReadWrite && !is_guard));
@@ -789,17 +974,23 @@ void ProtectJitRegionPage(::duetos::core::Process* proc, u64 va, u64 new_prot, u
         {
             if ((pte & kPageWritable) == 0 || (pte & kPageNoExecute) == 0)
             {
-                (void)AddressSpaceProtectUserPage(proc->as, va,
-                                                  kPagePresent | kPageUser | kPageWritable | kPageNoExecute);
+                if (!AddressSpaceProtectUserPage(proc->as, va,
+                                                 kPagePresent | kPageUser | kPageWritable | kPageNoExecute))
+                {
+                    return false;
+                }
             }
-            (void)AddressSpaceMarkJitPage(proc->as, va);
+            if (!AddressSpaceMarkJitPage(proc->as, va))
+                return false;
         }
-        (void)AddressSpaceFlipJitPage(proc->as, va, to_exec);
-        return;
+        return AddressSpaceFlipJitPage(proc->as, va, to_exec);
     }
     const bool was_jit = (pte & kPageUserJit) != 0;
-    if (AddressSpaceProtectUserPage(proc->as, va, new_flags) && was_jit)
+    if (!ApplyWin32LeafFlags(proc->as, va, new_flags))
+        return false;
+    if (was_jit)
         ReleaseJitPages(proc, 1);
+    return true;
 }
 
 } // namespace
@@ -898,7 +1089,7 @@ void DoVirtualAlloc(arch::TrapFrame* frame)
             u32 commit_mask = 0;
             for (u64 i = first_page; i < last_page; ++i)
                 commit_mask |= (1u << static_cast<u32>(i));
-            if (!CommitPages(proc, r, commit_mask, page_flags, commit_as_jit, req_exec && initial_exec))
+            if (!CommitPages(proc, r, commit_mask, page_flags, commit_as_jit, req_exec && initial_exec, is_guard))
             {
                 r.is_jit = prev_is_jit;
                 frame->rax = 0;
@@ -988,7 +1179,7 @@ void DoVirtualAlloc(arch::TrapFrame* frame)
             u32 mask = 0;
             for (u32 i = 0; i < pages; ++i)
                 mask |= (1u << i);
-            ok = CommitPages(proc, r, mask, page_flags, r.is_jit, initial_exec);
+            ok = CommitPages(proc, r, mask, page_flags, r.is_jit, initial_exec, is_guard);
             if (ok && is_guard)
                 r.guard_bits = mask;
         }
@@ -1035,7 +1226,9 @@ void DoVirtualAlloc(arch::TrapFrame* frame)
 
 u32 Win32ProtFromUserPte(u64 pte)
 {
-    if ((pte & mm::kPagePresent) == 0)
+    // A present leaf without kPageUser is the supervisor-only no-access
+    // shape (PAGE_NOACCESS / armed PAGE_GUARD, see ApplyWin32LeafFlags).
+    if ((pte & mm::kPagePresent) == 0 || (pte & mm::kPageUser) == 0)
         return kPageNoAccess;
     const bool writable = (pte & mm::kPageWritable) != 0;
     // Image code pages (and a JIT page currently flipped to X) are
@@ -1281,9 +1474,12 @@ Win32VmapTrackedResult Win32VmapProtectTracked(const ::duetos::core::Process* ca
 
     {
         ScopedIrqEnableForVmapShootdown irq_enable;
+        u32 jit_retagged = 0;
         if (r.pages <= Process::kWin32VmapRegionPagesMax)
         {
+            u64 orig_ptes[Process::kWin32VmapRegionPagesMax] = {};
             u32 touched_mask = 0;
+            bool all_ok = true;
             for (u32 i = 0; i < pages; ++i)
             {
                 const u32 page_idx = static_cast<u32>(first_page) + i;
@@ -1292,12 +1488,59 @@ Win32VmapTrackedResult Win32VmapProtectTracked(const ::duetos::core::Process* ca
                 // succeeds — revisit if a caller depends on that failure.
                 if ((r.committed_bits & (1u << page_idx)) == 0)
                     continue; // not committed — protection is a future-on-commit hint
-                const u64 va = r.base_va + page_idx * mm::kPageSize;
+                const u64 va = r.base_va + static_cast<u64>(page_idx) * mm::kPageSize;
+                const u64 prev_pte = ::duetos::mm::AddressSpaceProbePteRaw(proc->as, va);
+                orig_ptes[page_idx] = prev_pte;
                 if (use_jit)
-                    ProtectJitRegionPage(proc, va, new_prot, new_flags, is_guard);
-                else
-                    ::duetos::mm::AddressSpaceProtectUserPage(proc->as, va, new_flags);
+                {
+                    const bool was_jit = jit_needs_tag && ::duetos::mm::UserPteIsJit(prev_pte);
+                    const bool ok = ProtectJitRegionPage(proc, va, new_prot, new_flags, is_guard);
+                    if (jit_needs_tag && !was_jit &&
+                        ::duetos::mm::UserPteIsJit(::duetos::mm::AddressSpaceProbePteRaw(proc->as, va)))
+                    {
+                        ++jit_retagged;
+                    }
+                    if (!ok)
+                    {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                else if (!ApplyWin32LeafFlags(proc->as, va, new_flags))
+                {
+                    all_ok = false;
+                    break;
+                }
                 touched_mask |= (1u << page_idx);
+            }
+            if (!all_ok)
+            {
+                if (jit_retag_reserved > jit_retagged)
+                    ReleaseJitPages(proc, jit_retag_reserved - jit_retagged);
+                u32 unrestored_mask = touched_mask;
+                if (!use_jit)
+                {
+                    for (u32 k = 0; k < r.pages; ++k)
+                    {
+                        if ((touched_mask & (1u << k)) == 0)
+                            continue;
+                        if ((orig_ptes[k] & mm::kPageUserJit) != 0 || (orig_ptes[k] & mm::kPageNoExecute) == 0)
+                            continue;
+                        const u64 restore_flags =
+                            (orig_ptes[k] & (mm::kPageUser | mm::kPageWritable | mm::kPageNoExecute)) |
+                            mm::kPagePresent;
+                        if (ApplyWin32LeafFlags(proc->as, r.base_va + static_cast<u64>(k) * mm::kPageSize,
+                                                restore_flags))
+                        {
+                            unrestored_mask &= ~(1u << k);
+                        }
+                    }
+                }
+                if (is_guard)
+                    r.guard_bits |= unrestored_mask;
+                else
+                    r.guard_bits &= ~unrestored_mask;
+                return Win32VmapTrackedResult::Failed;
             }
             r.protection = static_cast<u32>(new_prot);
             if (is_guard)
@@ -1310,12 +1553,29 @@ Win32VmapTrackedResult Win32VmapProtectTracked(const ::duetos::core::Process* ca
             for (u64 i = 0; i < pages; ++i)
             {
                 const u64 va = r.base_va + (first_page + i) * mm::kPageSize;
-                if (::duetos::mm::AddressSpaceProbePteRaw(proc->as, va) == 0)
+                const u64 pte = ::duetos::mm::AddressSpaceProbePteRaw(proc->as, va);
+                if (pte == 0)
                     continue;
                 if (use_jit)
-                    ProtectJitRegionPage(proc, va, new_prot, new_flags, is_guard);
-                else
-                    ::duetos::mm::AddressSpaceProtectUserPage(proc->as, va, new_flags);
+                {
+                    const bool was_jit = jit_needs_tag && ::duetos::mm::UserPteIsJit(pte);
+                    const bool ok = ProtectJitRegionPage(proc, va, new_prot, new_flags, is_guard);
+                    if (jit_needs_tag && !was_jit &&
+                        ::duetos::mm::UserPteIsJit(::duetos::mm::AddressSpaceProbePteRaw(proc->as, va)))
+                    {
+                        ++jit_retagged;
+                    }
+                    if (!ok)
+                    {
+                        if (jit_retag_reserved > jit_retagged)
+                            ReleaseJitPages(proc, jit_retag_reserved - jit_retagged);
+                        return Win32VmapTrackedResult::Failed;
+                    }
+                }
+                else if (!ApplyWin32LeafFlags(proc->as, va, new_flags))
+                {
+                    return Win32VmapTrackedResult::Failed;
+                }
             }
             r.protection = static_cast<u32>(new_prot);
         }
@@ -1357,6 +1617,11 @@ void DoVirtualProtect(arch::TrapFrame* frame)
     frame->rax = tracked == Win32VmapTrackedResult::Ok ? 1 : 0;
 }
 
+// GAP: only a ring-3 #PF reaches this one-shot clear. A kernel-mode access to
+// an armed guard page (a syscall buffer inside it) is refused by the user-copy
+// walkers, which require Present|User, so the syscall fails without consuming
+// the guard -- revisit if a caller depends on Windows' probe-clears-guard
+// semantics (STATUS_GUARD_PAGE_VIOLATION from the syscall).
 bool Win32VmapPageGuardClear(u64 cr2)
 {
     using ::duetos::core::Process;
@@ -1385,8 +1650,12 @@ bool Win32VmapPageGuardClear(u64 cr2)
     if (!Win32ProtToPageFlags(base_prot, base_flags))
         return false;
     {
+        // A base of PAGE_NOACCESS (reachable through the per-region
+        // protection GAP in Win32VmapProtectTracked) re-applies the no-access
+        // shape: the guard is still consumed and the retry faults again with
+        // STATUS_ACCESS_VIOLATION, as on Windows.
         ScopedIrqEnableForVmapShootdown irq_enable;
-        ::duetos::mm::AddressSpaceProtectUserPage(proc->as, r.base_va + page_idx * mm::kPageSize, base_flags);
+        (void)ApplyWin32LeafFlags(proc->as, r.base_va + page_idx * mm::kPageSize, base_flags);
     }
     r.guard_bits &= ~(1u << page_idx);
     return true;

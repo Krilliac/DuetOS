@@ -28,8 +28,10 @@
 namespace duetos::web::js
 {
 
-// Byte length of the WTF-8 sequence starting at s[i] (1 for an
-// ill-formed byte); never runs past `len`.
+// Byte length of the WTF-8 sequence starting at s[i] (1 for an ill-formed,
+// overlong, or >U+10FFFF sequence); never runs past `len`. Legitimate WTF-8
+// lone surrogates (U+D800..U+DFFF, ED A0..BF 80..BF) are preserved as 3-byte
+// sequences.
 inline u32 Wtf8SeqLen(const char* s, u32 len, u32 i)
 {
     const u8 b = static_cast<u8>(s[i]);
@@ -40,8 +42,15 @@ inline u32 Wtf8SeqLen(const char* s, u32 len, u32 i)
         need = 3;
     else if (b >= 0xF0u && b <= 0xF4u)
         need = 4;
-    if (need == 1 || i + need > len)
+    if (need == 1 || need > len - i)
         return 1;
+    const u8 b1 = static_cast<u8>(s[i + 1]);
+    if (need == 3 && b == 0xE0u && b1 < 0xA0u)
+        return 1; // overlong 3-byte (< U+0800)
+    if (need == 4 && b == 0xF0u && b1 < 0x90u)
+        return 1; // overlong 4-byte (< U+10000)
+    if (need == 4 && b == 0xF4u && b1 > 0x8Fu)
+        return 1; // above U+10FFFF
     for (u32 k = 1; k < need; ++k)
         if ((static_cast<u8>(s[i + k]) & 0xC0u) != 0x80u)
             return 1;
@@ -194,6 +203,157 @@ inline u32 JsStrUnitAt(const JsString* s, u32 u)
         return cp;
     const u32 v = cp - 0x10000u;
     return mid ? (0xDC00u | (v & 0x3FFu)) : (0xD800u | (v >> 10));
+}
+
+// Streaming UTF-16 code-unit cursor over a WTF-8 JsString.
+struct Utf16Cursor
+{
+    u32 bytePos = 0;
+    u32 pendingLow = 0; // non-zero (0xDC00..0xDFFF) for the low half of an astral code point
+};
+
+// Advance `cur` by one UTF-16 code unit, returning 0..0xFFFF or -1 at end.
+inline i32 NextUtf16Unit(const JsString* s, Utf16Cursor& cur)
+{
+    if (cur.pendingLow != 0)
+    {
+        const u32 lo = cur.pendingLow;
+        cur.pendingLow = 0;
+        return static_cast<i32>(lo);
+    }
+    if (!s || cur.bytePos >= s->len)
+        return -1;
+    u32 cp = 0;
+    cur.bytePos += Wtf8Decode(s->data, s->len, cur.bytePos, cp);
+    if (cp < 0x10000u)
+        return static_cast<i32>(cp);
+    const u32 v = cp - 0x10000u;
+    cur.pendingLow = 0xDC00u | (v & 0x3FFu);
+    return static_cast<i32>(0xD800u | (v >> 10));
+}
+
+// Lexicographic UTF-16 code-unit comparison of two JS strings (ECMAScript
+// IsLessThan semantics, BS53). Returns -1, 0, or +1. Equivalent WTF-8
+// encodings (e.g. unfused ED A0 80 ED B0 80 vs fused F0 90 80 80) decode to
+// identical UTF-16 code-unit streams and return 0, and malformed bytes fall
+// back symmetrically to single-byte units.
+inline int CompareStringsUtf16(const JsString* x, const JsString* y)
+{
+    if (x == y)
+        return 0;
+    const u32 lx = x ? x->len : 0;
+    const u32 ly = y ? y->len : 0;
+    const u32 minLen = lx < ly ? lx : ly;
+    u32 i = 0;
+    // Fast path over any shared pure-ASCII prefix: ASCII bytes are always
+    // self-delimiting single UTF-16 units and cannot combine with neighbours.
+    while (i < minLen)
+    {
+        const u8 bx = static_cast<u8>(x->data[i]);
+        const u8 by = static_cast<u8>(y->data[i]);
+        if (bx >= 0x80u || by >= 0x80u)
+            break;
+        if (bx != by)
+            return bx < by ? -1 : 1;
+        ++i;
+    }
+    if (i == lx && i == ly)
+        return 0;
+    if (i == lx)
+        return -1;
+    if (i == ly)
+        return 1;
+    // Byte-identical non-ASCII tails are equal without decoding.
+    if (lx == ly)
+    {
+        bool same = true;
+        for (u32 k = i; k < lx; ++k)
+        {
+            if (x->data[k] != y->data[k])
+            {
+                same = false;
+                break;
+            }
+        }
+        if (same)
+            return 0;
+    }
+    Utf16Cursor cx{i, 0};
+    Utf16Cursor cy{i, 0};
+    for (;;)
+    {
+        const i32 ux = NextUtf16Unit(x, cx);
+        const i32 uy = NextUtf16Unit(y, cy);
+        if (ux != uy)
+            return ux < uy ? -1 : 1;
+        if (ux < 0)
+            return 0;
+    }
+}
+
+// Copy `src[0..len)` into `dst`, fusing adjacent 3-byte WTF-8 high+low
+// surrogate pairs (U+D800..U+DBFF followed by U+DC00..U+DFFF) into their
+// canonical 4-byte UTF-8 sequence. Safe for in-place use (`dst == src`)
+// because 6 -> 4 fusion never increases byte length. Returns output byte
+// length (<= len). Preserves lone surrogates and ill-formed bytes losslessly.
+inline u32 CanonicalizeWtf8Copy(const char* src, u32 len, char* dst)
+{
+    u32 i = 0;
+    u32 o = 0;
+    while (i < len)
+    {
+        const u8 b = static_cast<u8>(src[i]);
+        if (b < 0x80u)
+        {
+            dst[o++] = src[i++];
+            continue;
+        }
+        const u32 n = Wtf8SeqLen(src, len, i);
+        if (n == 3 && b == 0xEDu && i + 6 <= len)
+        {
+            u32 hi = 0;
+            Wtf8Decode(src, len, i, hi);
+            if (hi >= 0xD800u && hi <= 0xDBFFu && Wtf8SeqLen(src, len, i + 3) == 3)
+            {
+                u32 lo = 0;
+                Wtf8Decode(src, len, i + 3, lo);
+                if (lo >= 0xDC00u && lo <= 0xDFFFu)
+                {
+                    const u32 cp = 0x10000u + ((hi - 0xD800u) << 10) + (lo - 0xDC00u);
+                    o += Wtf8Encode(cp, dst + o);
+                    i += 6;
+                    continue;
+                }
+            }
+        }
+        for (u32 k = 0; k < n; ++k)
+            dst[o++] = src[i++];
+    }
+    return o;
+}
+
+// True iff two WTF-8 byte spans represent identical UTF-16 code-unit sequences
+// (matches JS `===` on strings, keeping object/env property-key identity in
+// sync with `StrEq` even across unfused vs canonical surrogate pairs).
+inline bool EqualWtf8Bytes(const char* a, u32 an, const char* b, u32 bn)
+{
+    if (an == bn)
+    {
+        bool same = true;
+        for (u32 i = 0; i < an; ++i)
+        {
+            if (a[i] != b[i])
+            {
+                same = false;
+                break;
+            }
+        }
+        if (same)
+            return true;
+    }
+    JsString sa{a, an, 0, 0};
+    JsString sb{b, bn, 0, 0};
+    return CompareStringsUtf16(&sa, &sb) == 0;
 }
 
 } // namespace duetos::web::js

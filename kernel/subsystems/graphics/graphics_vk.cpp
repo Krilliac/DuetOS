@@ -10,6 +10,8 @@
 #include "mm/page.h"
 #include "mm/paging.h"
 #include "proc/process.h"
+#include "sched/sched.h"
+#include "subsystems/graphics/vk_fence_wait.h"
 #include "time/timekeeper.h"
 #include "util/soft_float.h"
 #include "util/string.h"
@@ -31,10 +33,16 @@
  * disjoint so a Destroy can validate the input by range; the
  * slot index is the low 8 bits.
  *
- * No locking — this code runs at boot for the self-test, plus
- * (eventually) from the Win32 D3D thunks once those are wired
- * in.  Concurrent submission from multiple tasks is a future
- * slice's concern.
+ * Locking: `g_vk_lock` (IRQ-save spinlock) guards pool alloc/free,
+ * ownership checks and fence/semaphore bits.  VkQueueSubmit pins the
+ * caller's memory and shader slots under the lock, replays the tape
+ * without it, then unpins and drains deferred teardowns one slot at a
+ * time.  Replay itself is not serialised against another submit
+ * touching the same records (see the GAP in graphics.h).
+ * VkWaitForFences polls under the lock and yields with it released,
+ * so a fence signalled by VkQueueSubmit on another thread of the same
+ * process wakes the waiter; callers must not hold g_vk_lock and must
+ * be in a context that may yield.
  */
 
 namespace duetos::subsystems::graphics
@@ -229,6 +237,7 @@ QueueRecord g_queue_data[kPoolCapacity];
 PipelineRecord g_pipeline_data[kPoolCapacity];
 SamplerRecord g_sampler_data[kPoolCapacity];
 FenceRecord g_fence_data[kPoolCapacity];
+u32 g_fence_slot_gen[kPoolCapacity];
 SemaphoreRecord g_semaphore_data[kPoolCapacity];
 
 Pool g_instance_pool;
@@ -833,9 +842,11 @@ VkResult VkGetPhysicalDeviceProperties(VkPhysicalDevice phys, VkPhysicalDevicePr
     const auto di = drivers::video::Query();
     const char* vendor_str = nullptr;
     const char* family_str = nullptr;
-    if (gpu_index < drivers::gpu::GpuCount())
+    // Snapshot, not GpuCount() + Gpu(): a driver-domain restart may drop
+    // the table between the two.
+    drivers::gpu::GpuInfo g{};
+    if (drivers::gpu::GpuSnapshot(gpu_index, &g))
     {
-        const auto& g = drivers::gpu::Gpu(gpu_index);
         vendor_str = g.vendor;
         family_str = g.family;
         out->vendorID = g.vendor_id;
@@ -1154,6 +1165,11 @@ void VkDestroyDevice(VkDevice dev)
             g_queue_data[s] = QueueRecord{};
             (void)PoolFree(g_queue_pool, s);
         }
+        if (PoolIsLiveForCaller(g_fence_pool, s, caller) && g_fence_data[s].owning_device_slot == dev_slot)
+        {
+            g_fence_data[s] = FenceRecord{};
+            (void)PoolFree(g_fence_pool, s);
+        }
     }
     (void)PoolFree(g_device_pool, dev_slot);
     sync::SpinLockRelease(g_vk_lock, flags);
@@ -1170,6 +1186,20 @@ VkResult VkGetDeviceQueue(VkDevice dev, VkQueue* out)
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
+    }
+    // Reuse the canonical per-device default queue (matching Vulkan spec
+    // vkGetDeviceQueue(device, 0, 0) idempotence) so repeated callers such as
+    // fenced vkAcquireNextImageKHR never exhaust g_queue_pool.
+    for (u32 s = 0; s < kPoolCapacity; ++s)
+    {
+        if (PoolIsLiveForCaller(g_queue_pool, s, caller) && g_queue_data[s].owning_device_slot == dev_slot)
+        {
+            const VkQueue handle = HandleFor(kQueueBase, s);
+            sync::SpinLockRelease(g_vk_lock, flags);
+            if (out != nullptr)
+                *out = handle;
+            return VkResult::Success;
+        }
     }
     u32 slot = 0;
     if (!PoolAlloc(g_queue_pool, &slot, caller))
@@ -2508,6 +2538,7 @@ VkResult VkCmdEndRendering(VkCommandBuffer cb)
 
 VkResult VkCmdSetLineWidth(VkCommandBuffer cb, float line_width)
 {
+    // GAP (U22): value dropped; no dynamic line-width rasterizer consumer yet.
     (void)line_width;
     CmdRecord op{};
     op.op = CmdOp::SetLineWidth;
@@ -2516,6 +2547,7 @@ VkResult VkCmdSetLineWidth(VkCommandBuffer cb, float line_width)
 
 VkResult VkCmdSetDepthBias(VkCommandBuffer cb, float constant_factor, float clamp, float slope_factor)
 {
+    // GAP (U22): values dropped; no depth-bias rasterizer consumer yet.
     (void)constant_factor;
     (void)clamp;
     (void)slope_factor;
@@ -2526,6 +2558,7 @@ VkResult VkCmdSetDepthBias(VkCommandBuffer cb, float constant_factor, float clam
 
 VkResult VkCmdSetBlendConstants(VkCommandBuffer cb, const float blend_constants[4])
 {
+    // GAP (U22): value dropped; no blend-constant rasterizer consumer yet.
     (void)blend_constants;
     CmdRecord op{};
     op.op = CmdOp::SetBlendConstants;
@@ -2534,6 +2567,7 @@ VkResult VkCmdSetBlendConstants(VkCommandBuffer cb, const float blend_constants[
 
 VkResult VkCmdSetDepthBounds(VkCommandBuffer cb, float min_depth_bounds, float max_depth_bounds)
 {
+    // GAP (U22): values dropped; no depth-bounds rasterizer consumer yet.
     (void)min_depth_bounds;
     (void)max_depth_bounds;
     CmdRecord op{};
@@ -2543,6 +2577,9 @@ VkResult VkCmdSetDepthBounds(VkCommandBuffer cb, float min_depth_bounds, float m
 
 VkResult VkCmdSetStencilCompareMask(VkCommandBuffer cb, u32 face_mask, u32 compare_mask)
 {
+    // GAP (U22): value dropped; the rasterizer reads StencilOpState compare_mask,
+    // so a dynamic-stencil app gets the pipeline's static value. Needs the
+    // value carried in CmdRecord and applied at replay (CmdOp::SetStencilState).
     (void)face_mask;
     (void)compare_mask;
     CmdRecord op{};
@@ -2552,6 +2589,9 @@ VkResult VkCmdSetStencilCompareMask(VkCommandBuffer cb, u32 face_mask, u32 compa
 
 VkResult VkCmdSetStencilWriteMask(VkCommandBuffer cb, u32 face_mask, u32 write_mask)
 {
+    // GAP (U22): value dropped; the rasterizer reads StencilOpState write_mask,
+    // so a dynamic-stencil app gets the pipeline's static value. Needs the
+    // value carried in CmdRecord and applied at replay (CmdOp::SetStencilState).
     (void)face_mask;
     (void)write_mask;
     CmdRecord op{};
@@ -2561,6 +2601,9 @@ VkResult VkCmdSetStencilWriteMask(VkCommandBuffer cb, u32 face_mask, u32 write_m
 
 VkResult VkCmdSetStencilReference(VkCommandBuffer cb, u32 face_mask, u32 reference)
 {
+    // GAP (U22): value dropped; the rasterizer reads StencilOpState reference,
+    // so a dynamic-stencil app gets the pipeline's static value. Needs the
+    // value carried in CmdRecord and applied at replay (CmdOp::SetStencilState).
     (void)face_mask;
     (void)reference;
     CmdRecord op{};
@@ -3713,11 +3756,24 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
     if (!HandleInRange(q, kQueueBase) || (cbs == nullptr && cb_count != 0))
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
+    u32 q_dev_slot = 0u;
     u64 pinned_mem_mask[kPoolBitmapWords]{};
     u64 pinned_shader_mask[kPoolBitmapWords]{};
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-        if (!PoolIsLiveForCaller(g_queue_pool, SlotOf(q, kQueueBase), caller))
+        const u32 q_slot = SlotOf(q, kQueueBase);
+        if (!PoolIsLiveForCaller(g_queue_pool, q_slot, caller))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return VkResult::ErrorInitializationFailed;
+        }
+        q_dev_slot = g_queue_data[q_slot].owning_device_slot;
+        if (!PoolIsLiveForCaller(g_device_pool, q_dev_slot, caller))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return VkResult::ErrorInitializationFailed;
+        }
+        if (signal_fence != 0 && !FenceSlotLiveForDeviceLocked(signal_fence, caller, q_dev_slot, nullptr))
         {
             sync::SpinLockRelease(g_vk_lock, flags);
             return VkResult::ErrorInitializationFailed;
@@ -3768,12 +3824,9 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
             const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
             if (!fence_signalled)
             {
-                if (signal_fence != 0 && HandleInRange(signal_fence, kFenceBase))
-                {
-                    const u32 fslot = SlotOf(signal_fence, kFenceBase);
-                    if (PoolIsLiveForCaller(g_fence_pool, fslot, caller))
-                        g_fence_data[fslot].signalled = true;
-                }
+                u32 fslot = 0u;
+                if (signal_fence != 0 && FenceSlotLiveForDeviceLocked(signal_fence, caller, q_dev_slot, &fslot))
+                    g_fence_data[fslot].signalled = true;
                 fence_signalled = true;
             }
             for (; s < kPoolCapacity; ++s)
@@ -3846,19 +3899,23 @@ VkResult VkCreateFence(VkDevice dev, bool signalled, VkFence* out)
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-    if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller))
+    u32 dev_slot = 0u;
+    if (!DeviceSlotLiveForCallerLocked(dev, caller, &dev_slot))
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
     }
     u32 slot = 0;
-    if (!PoolAlloc(g_fence_pool, &slot, caller))
+    u32 gen = 0;
+    if (!FenceAllocSlotLocked(caller, &slot, &gen))
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
     }
     g_fence_data[slot].signalled = signalled;
-    const VkFence handle = HandleFor(kFenceBase, slot);
+    g_fence_data[slot].generation = gen;
+    g_fence_data[slot].owning_device_slot = dev_slot;
+    const VkFence handle = FenceHandleFor(slot, gen);
     sync::SpinLockRelease(g_vk_lock, flags);
     if (out != nullptr)
         *out = handle;
@@ -3867,13 +3924,14 @@ VkResult VkCreateFence(VkDevice dev, bool signalled, VkFence* out)
 
 void VkDestroyFence(VkDevice dev, VkFence fence)
 {
-    (void)dev;
-    if (fence == 0 || !HandleInRange(fence, kFenceBase))
+    if (fence == 0)
         return;
     const u64 caller = CurrentOwnerPid();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-    const u32 slot = SlotOf(fence, kFenceBase);
-    if (PoolIsLiveForCaller(g_fence_pool, slot, caller))
+    u32 dev_slot = 0u;
+    u32 slot = 0u;
+    if (DeviceSlotLiveForCallerLocked(dev, caller, &dev_slot) &&
+        FenceSlotLiveForDeviceLocked(fence, caller, dev_slot, &slot))
     {
         g_fence_data[slot] = FenceRecord{};
         (void)PoolFree(g_fence_pool, slot);
@@ -3883,18 +3941,28 @@ void VkDestroyFence(VkDevice dev, VkFence fence)
 
 VkResult VkResetFences(VkDevice dev, u32 count, const VkFence* fences)
 {
-    (void)dev;
     if (fences == nullptr && count != 0)
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    u32 dev_slot = 0u;
+    if (!DeviceSlotLiveForCallerLocked(dev, caller, &dev_slot))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
     for (u32 i = 0; i < count; ++i)
     {
-        const VkFence f = fences[i];
-        if (f == 0 || !HandleInRange(f, kFenceBase))
-            continue;
-        const u32 slot = SlotOf(f, kFenceBase);
-        if (PoolIsLiveForCaller(g_fence_pool, slot, caller))
+        if (fences[i] == 0 || !FenceSlotLiveForDeviceLocked(fences[i], caller, dev_slot, nullptr))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return VkResult::ErrorInitializationFailed;
+        }
+    }
+    for (u32 i = 0; i < count; ++i)
+    {
+        u32 slot = 0u;
+        if (FenceSlotLiveForDeviceLocked(fences[i], caller, dev_slot, &slot))
             g_fence_data[slot].signalled = false;
     }
     sync::SpinLockRelease(g_vk_lock, flags);
@@ -3903,13 +3971,14 @@ VkResult VkResetFences(VkDevice dev, u32 count, const VkFence* fences)
 
 VkResult VkGetFenceStatus(VkDevice dev, VkFence fence)
 {
-    (void)dev;
-    if (fence == 0 || !HandleInRange(fence, kFenceBase))
+    if (fence == 0)
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-    const u32 slot = SlotOf(fence, kFenceBase);
-    if (!PoolIsLiveForCaller(g_fence_pool, slot, caller))
+    u32 dev_slot = 0u;
+    u32 slot = 0u;
+    if (!DeviceSlotLiveForCallerLocked(dev, caller, &dev_slot) ||
+        !FenceSlotLiveForDeviceLocked(fence, caller, dev_slot, &slot))
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
@@ -3919,36 +3988,65 @@ VkResult VkGetFenceStatus(VkDevice dev, VkFence fence)
     return signalled ? VkResult::Success : VkResult::NotReady;
 }
 
-VkResult VkWaitForFences(VkDevice dev, u32 count, const VkFence* fences, u64 timeout_ns)
+VkResult VkWaitForFencesMeasured(VkDevice dev, u32 count, const VkFence* fences, u64 timeout_ns, bool wait_all,
+                                 u64* elapsed_ns_out)
 {
-    (void)dev;
-    (void)timeout_ns;
+    if (elapsed_ns_out != nullptr)
+        *elapsed_ns_out = 0;
     if (fences == nullptr && count != 0)
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
-    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-    for (u32 i = 0; i < count; ++i)
+
+    // One pass over the fence array under g_vk_lock. The lock is released
+    // before returning, so the loop can yield to the thread whose
+    // VkQueueSubmit will signal the fence. Generation-encoded handles ensure
+    // a fence destroyed and immediately reallocated in the same slot still
+    // fails validation as Invalid.
+    auto poll = [&]() -> FencePoll
     {
-        const VkFence f = fences[i];
-        if (f == 0 || !HandleInRange(f, kFenceBase))
+        u32 signalled = 0;
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        u32 dev_slot = 0u;
+        if (!DeviceSlotLiveForCallerLocked(dev, caller, &dev_slot))
         {
             sync::SpinLockRelease(g_vk_lock, flags);
-            return VkResult::ErrorInitializationFailed;
+            return FencePoll::Invalid;
         }
-        const u32 slot = SlotOf(f, kFenceBase);
-        if (!PoolIsLiveForCaller(g_fence_pool, slot, caller))
+        for (u32 i = 0; i < count; ++i)
         {
-            sync::SpinLockRelease(g_vk_lock, flags);
-            return VkResult::ErrorInitializationFailed;
+            u32 slot = 0u;
+            if (!FenceSlotLiveForDeviceLocked(fences[i], caller, dev_slot, &slot))
+            {
+                sync::SpinLockRelease(g_vk_lock, flags);
+                return FencePoll::Invalid;
+            }
+            if (g_fence_data[slot].signalled)
+                ++signalled;
         }
-        if (!g_fence_data[slot].signalled)
-        {
-            sync::SpinLockRelease(g_vk_lock, flags);
-            return VkResult::Timeout;
-        }
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkFencePollAggregate(count, signalled, wait_all);
+    };
+    auto now = []() -> u64 { return ::duetos::time::MonotonicNs(); };
+    auto yield = []() { ::duetos::sched::SchedYield(); };
+
+    // GAP: polled wait (yield loop), not a KEvent/timeline wait -- revisit
+    // when the drm_syncobj-shaped u64 timeline primitive from
+    // GPU-Implementation-Notes "Vulkan WSI -- real sync primitives" lands.
+    switch (VkFenceWaitLoop(timeout_ns, poll, now, yield, elapsed_ns_out))
+    {
+    case FenceWaitOutcome::Satisfied:
+        return VkResult::Success;
+    case FenceWaitOutcome::TimedOut:
+        return VkResult::Timeout;
+    case FenceWaitOutcome::Invalid:
+        break;
     }
-    sync::SpinLockRelease(g_vk_lock, flags);
-    return VkResult::Success;
+    return VkResult::ErrorInitializationFailed;
+}
+
+VkResult VkWaitForFences(VkDevice dev, u32 count, const VkFence* fences, u64 timeout_ns, bool wait_all)
+{
+    return VkWaitForFencesMeasured(dev, count, fences, timeout_ns, wait_all, nullptr);
 }
 
 VkResult VkCreateSemaphore(VkDevice dev, VkSemaphore* out)

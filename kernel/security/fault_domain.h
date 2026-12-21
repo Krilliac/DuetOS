@@ -126,6 +126,33 @@ struct FaultDomain
                                                // restarts. Diagnostic surface; nonzero
                                                // means an operator should investigate
                                                // why this domain keeps flapping.
+    u32 restarting;                            // atomic 0/1: serializes concurrent lifecycle transitions
+                                               // and lets pollers defer across teardown -> init.
+    u32 status_seq;                            // atomic seqlock counter (even = stable, odd = publishing)
+                                               // synchronizing status readers with lifecycle writers.
+};
+
+/// Point-in-time snapshot of a domain's lifecycle fields, read without racing
+/// concurrent writers (`FaultDomainRestart`, `FaultDomainTick`, `ModuleStart`,
+/// `ModuleStop`).
+///
+/// Consistency contract:
+///   - `state`, `alive`, `restart_count`, `restart_throttle_count`, and
+///     `last_restart_ticks` are published under the per-domain `status_seq`
+///     seqlock and are mutually consistent on a `true` return.
+///   - `restart_pending` (set lock-free from trap handlers) and `restarting`
+///     (CAS transition guard) are independently sampled atomic flags outside
+///     the `status_seq` seqlock bracket.
+struct FaultDomainStatusSnapshot
+{
+    const char* name;
+    ModuleState state;
+    bool alive;
+    bool restart_pending;
+    bool restarting;
+    u32 restart_count;
+    u32 restart_throttle_count;
+    u64 last_restart_ticks;
 };
 
 /// Register a domain. Returns the assigned id, or
@@ -151,11 +178,41 @@ FaultDomain* FaultDomainGetMutable(FaultDomainId id);
 /// not found.
 FaultDomainId FaultDomainFind(const char* name);
 
-/// Drive the named domain through teardown + re-init. On any
-/// step's failure the domain is left `alive=false` and the error
-/// propagates — the caller decides whether to retry. Logs each
-/// phase.
+/// Drive the named domain through teardown + re-init. Serializes concurrent
+/// restarts of the same domain (returns Busy if one is already running). If
+/// teardown refuses with Busy before modifying hardware, the prior alive/state
+/// is preserved instead of marking a live domain Stopped. If init refuses with
+/// Busy after teardown succeeded, the domain is left `Stopped` and any consumed
+/// `restart_pending` mark is restored for retry. On any other failure the
+/// domain is left `alive=false` / `Stopped` and the error propagates.
 Result<void> FaultDomainRestart(FaultDomainId id);
+
+/// Same as `FaultDomainRestart`, also capturing the pre- and post-transition
+/// `ModuleState` inside the transition guard (and whether the transition ran)
+/// so callers such as `ModuleRestart` never read `state` unlocked.
+Result<void> FaultDomainRestartWithStates(FaultDomainId id, ModuleState* before_out, ModuleState* after_out,
+                                          bool* transition_ran_out = nullptr);
+
+/// Read a seqlock-synchronized snapshot of `id`'s lifecycle status fields
+/// (`state`, `alive`, `restart_count`, `restart_throttle_count`,
+/// `last_restart_ticks`), plus independently sampled atomic `restart_pending`
+/// and `restarting` flags. Returns false (leaving `*out` unchanged) if `id` is
+/// out of range, `out` is nullptr, or bounded seqlock retries exhaust while a
+/// writer is actively publishing.
+bool FaultDomainReadStatus(FaultDomainId id, FaultDomainStatusSnapshot* out);
+
+/// Atomically publish `(alive, state)` for `id` under its seqlock bracket.
+/// Caller MUST hold `FaultDomainTryBeginTransition(id)`.
+void FaultDomainPublishLifecycleState(FaultDomainId id, bool alive, ModuleState state);
+
+/// True iff a lifecycle transition (restart, start, stop) is currently running
+/// for the named domain (atomic snapshot, safe from lock-free pollers).
+bool FaultDomainIsRestarting(const char* name);
+
+/// Acquire / release the per-domain atomic lifecycle transition guard used by
+/// `FaultDomainRestart`, `FaultDomainTick`, `ModuleStart`, and `ModuleStop`.
+bool FaultDomainTryBeginTransition(FaultDomainId id);
+void FaultDomainEndTransition(FaultDomainId id);
 
 /// Mark a domain for deferred restart. Cheap (one bool write)
 /// and safe to call from contexts that cannot take locks or
