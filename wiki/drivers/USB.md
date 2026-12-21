@@ -305,7 +305,9 @@ itself, at boot and on hot-plug:
 - The `usb-bind` task calls that driver's `*ProbeDevice(token)`; no control
   transfer goes to any other device. The task is created when the first such
   device appears and then sleeps until the next one.
-- The first attempt waits 0.5 s for enumeration to finish. A failed bring-up
+- Devices present at power-on bind when boot has finished: the boot self-tests
+  use fixed interface slots. After that the first attempt waits 0.5 s for
+  enumeration to finish. A failed bring-up
   is retried after 1, 2, 4 and 8 s and then given up until the device is
   plugged in again. A second device for a busy driver takes over when the
   first leaves.

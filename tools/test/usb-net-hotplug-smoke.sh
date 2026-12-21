@@ -141,8 +141,9 @@ def one_boot(index):
 
     try:
         wait("e1000e lease in 10.0.2.0/24", boot_timeout, lambda t: any(ip.startswith("10.0.2.") for ip in lease_ips(t)))
+        # The boot self-tests borrow network slots, so adapters bind after them.
+        wait("end of boot", boot_timeout, lambda t: "All subsystems online" in t)
         if not cold:
-            wait("ui-ticker (it sweeps the USB ports)", boot_timeout, lambda t: "ui-ticker spawned" in t)
             qmp("device_add", driver="usb-net", id="usbnic", bus="xhci.0", netdev="usbnet", mac=USB_MAC)
         started = time.monotonic()
         wait("'[usb-bind] rndis online' line", bind_timeout, lambda t: "[usb-bind] rndis online" in t)
@@ -173,7 +174,7 @@ def one_boot(index):
             qmp("device_del", id="usbnic")
             wait("RNDIS detach", bind_timeout, lambda t: "device detached - offline" in t)
         time.sleep(2)
-        wait("a quiet guest", 1, lambda t: True)
+        wait("a guest without a panic", 1, lambda t: True)
     finally:
         if guest.poll() is None:
             os.killpg(guest.pid, signal.SIGTERM)

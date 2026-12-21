@@ -6,6 +6,7 @@
 #include "drivers/usb/usb_class_bind.h"
 
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/timer.h"
 #include "drivers/usb/btusb.h"
 #include "drivers/usb/cdc_ecm.h"
 #include "drivers/usb/rndis.h"
@@ -157,7 +158,11 @@ u64 Scan(u64 now)
 
 void BindTask(void*)
 {
-    sched::SchedExemptCurrentFromHungTask(); // waits for a device or a key for as long as it takes
+    sched::SchedExemptCurrentFromHungTask(); // waits for a device for as long as it takes
+    // The boot self-tests use fixed interface slots (the simulated access point
+    // has the slot a USB NIC would take), so leave the table to them until then.
+    while (!arch::InitIsComplete())
+        sched::SchedSleepTicks(kSettleTicks);
     for (;;)
     {
         const u64 seen = __atomic_load_n(&g_arrivals, __ATOMIC_ACQUIRE);

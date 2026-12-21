@@ -401,6 +401,10 @@ void PciKeepsTheDefaultRoute()
 
 namespace duetos::arch
 {
+bool InitIsComplete()
+{
+    return true;
+}
 void SerialWrite(const char*) {}
 SerialLineGuard::SerialLineGuard() {}
 SerialLineGuard::~SerialLineGuard() {}

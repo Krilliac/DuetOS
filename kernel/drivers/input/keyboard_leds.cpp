@@ -48,7 +48,7 @@ bool Pass()
 
 void CommandTask(void*)
 {
-    sched::SchedExemptCurrentFromHungTask(); // waits for a device or a key for as long as it takes
+    sched::SchedExemptCurrentFromHungTask(); // waits for a key for as long as it takes
     for (;;)
     {
         const u64 seen = __atomic_load_n(&g_requests, __ATOMIC_ACQUIRE);

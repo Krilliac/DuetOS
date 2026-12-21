@@ -790,7 +790,12 @@ void LapicTimerStartOnCurrent()
 
 void MarkInitComplete()
 {
-    g_init_complete = true;
+    __atomic_store_n(&g_init_complete, true, __ATOMIC_RELEASE);
+}
+
+bool InitIsComplete()
+{
+    return __atomic_load_n(&g_init_complete, __ATOMIC_ACQUIRE);
 }
 
 void SetInitWedgePanicThreshold(u32 silent_heartbeats)
