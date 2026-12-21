@@ -1472,7 +1472,6 @@ void DesktopRelayoutAfterModeChange(u32 old_fb_w, u32 old_fb_h);
 /// PASS` / `FAIL ...`. Runs before the UI tasks exist; restores every other
 /// window's rectangles and closes its scratch windows.
 void DesktopRelayoutSelfTest();
-bool DesktopRelayoutSelfTestPassed();
 
 /// Cross-ABI Titlebar Tab-Stacking helpers under `CompositorLock()`.
 bool DesktopWindowPointInTabAddBox(WindowHandle h, u32 cx, u32 cy);

@@ -585,8 +585,8 @@ void CmdVbe(u32 argc, char** argv)
         ConsoleWrite("x");
         WriteU64Dec(c.max_bpp);
         ConsoleWriteChar('\n');
-        ConsoleWriteln("Usage: vbe <width> <height> [32]    — set mode (32 bpp only)");
-        ConsoleWriteln("       vbe                          — show current + max");
+        ConsoleWriteln("Usage: vbe <width> <height> [32]    - set mode (32 bpp only)");
+        ConsoleWriteln("       vbe                          - show current + max");
         ConsoleWriteln("NOTE: switches the way Settings > Display does (windows are re-laid");
         ConsoleWriteln("      out for the new size); the mode is not saved across reboots.");
         return;
@@ -647,7 +647,7 @@ void CmdVbe(u32 argc, char** argv)
     {
     case DisplaySetModeResult::kApplied:
     case DisplaySetModeResult::kAppliedDegradedMirrors:
-        ConsoleWrite("VBE: mode set OK — ");
+        ConsoleWrite("VBE: mode set OK: ");
         WriteU64Dec(width);
         ConsoleWrite("x");
         WriteU64Dec(height);

@@ -11397,3 +11397,7 @@ target_compile_definitions(test_session_display_mode PRIVATE DUETOS_HOST_TEST=1)
 # a mode that fails to apply.
 add_host_test(settings_saved_mode)
 target_compile_definitions(test_settings_saved_mode PRIVATE DUETOS_HOST_TEST=1)
+
+# fx-modeset: a runtime resolution change has one way in (DesktopSetResolution),
+# so no caller can skip the window relayout or the compositor lock.
+add_test(NAME modeset_single_path_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-modeset-single-path-contract.py")

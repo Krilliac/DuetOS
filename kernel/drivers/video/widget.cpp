@@ -6359,8 +6359,6 @@ void RelayoutDesktopForGeometry(u32 fb_w, u32 fb_h, u32 old_fb_w, u32 old_fb_h)
     CursorMove(0, 0);
 }
 
-bool s_desktop_relayout_selftest_passed = false;
-
 } // namespace
 
 void DesktopRelayoutAfterModeChange(u32 old_fb_w, u32 old_fb_h)
@@ -6382,7 +6380,6 @@ void DesktopRelayoutAfterModeChange(u32 old_fb_w, u32 old_fb_h)
 void DesktopRelayoutSelfTest()
 {
     using duetos::arch::SerialWrite;
-    s_desktop_relayout_selftest_passed = false;
 
     // The live screen when there is one (so no real window is disturbed:
     // they already fit it), else a synthetic one.
@@ -6543,14 +6540,8 @@ void DesktopRelayoutSelfTest()
         KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, fail_code);
         return;
     }
-    s_desktop_relayout_selftest_passed = true;
     SerialWrite(live ? "[desktop-relayout-selftest] PASS (live geometry)\n"
                      : "[desktop-relayout-selftest] PASS (synthetic 1024x768)\n");
-}
-
-bool DesktopRelayoutSelfTestPassed()
-{
-    return s_desktop_relayout_selftest_passed;
 }
 
 gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_geometry_changed)
