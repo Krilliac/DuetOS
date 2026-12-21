@@ -298,6 +298,11 @@ constinit char g_footer_text[96] = {};
 // edge detector only drives the new tab-strip widget chain.
 constinit bool g_self_test_passed = false;
 constinit bool g_prev_left_down = false;
+// The current left-button gesture began on a point Settings owned.
+constinit bool g_press_owned = false;
+// The last packet reached the controls with a real point, so the next
+// foreign packet must be delivered once (as "nowhere") to clear hover.
+constinit bool g_pointer_was_valid = false;
 
 // Forward-declared click trampolines — AppButton::on_click is a
 // plain `void (*)()` so the constinit g_settings below captures
@@ -1203,32 +1208,60 @@ void SettingsMouseInput(u32 cx, u32 cy, u8 button_mask)
         return;
     if (client_w == 0 || client_h == 0)
         return;
-    BindSettingsOnce();
-    ApplySettingsPalette();
-    RebindSettingsBounds(client_x, client_y, client_w, client_h);
 
     const bool left_down = (button_mask & kMouseButtonLeft) != 0;
     const bool press_edge = left_down && !g_prev_left_down;
     const bool release_edge = !left_down && g_prev_left_down;
     g_prev_left_down = left_down;
 
+    // Every packet comes here, whatever is on screen, and the client
+    // rectangle above exists for a hidden (closed) or covered window too.
+    // Settings owns the point only while it is the visible, topmost window
+    // there (WindowTopmostAt skips hidden windows) -- the same rule the
+    // widget table applies to window-owned buttons.
+    const bool owns_point = duetos::drivers::video::WindowTopmostAt(cx, cy) == g_state.handle;
     const bool inside_window =
-        (cx >= client_x && cx < client_x + client_w && cy >= client_y && cy < client_y + client_h);
-    if (inside_window)
+        owns_point && (cx >= client_x && cx < client_x + client_w && cy >= client_y && cy < client_y + client_h);
+
+    // A press belongs to Settings only when it lands in the client area
+    // Settings owns. That press latches the gesture: the drag that follows
+    // keeps its real coordinates even outside the window (the brightness
+    // bar is dragged that way). Anything else is routed to a point no
+    // control covers, so hover and pressed states clear and nothing fires.
+    if (press_edge)
+        g_press_owned = inside_window;
+    const bool gesture_owned = g_press_owned && (left_down || release_edge);
+    // The release that ends an owned gesture still has to land on a point
+    // Settings owns: a window that came up over the control meanwhile wins.
+    const bool point_valid = release_edge ? (g_press_owned && owns_point) : (inside_window || gesture_owned);
+    if (release_edge)
+        g_press_owned = false;
+    if (!point_valid && !release_edge && !g_pointer_was_valid)
+        return; // not ours and nothing left to clear: the common case for every other window
+    g_pointer_was_valid = point_valid;
+
+    constexpr u32 kNowhere = 0xFFFFFFFFU;
+    const u32 px = point_valid ? cx : kNowhere;
+    const u32 py = point_valid ? cy : kNowhere;
+
+    BindSettingsOnce();
+    ApplySettingsPalette();
+    RebindSettingsBounds(client_x, client_y, client_w, client_h);
+
     {
-        const Event m{EventKind::MouseMove, cx, cy, 0U, 0U};
+        const Event m{EventKind::MouseMove, px, py, 0U, 0U};
         g_settings.DispatchEvent(m);
     }
     if (press_edge && inside_window)
     {
-        const Event d{EventKind::MouseDown, cx, cy, 0U, 0U};
+        const Event d{EventKind::MouseDown, px, py, 0U, 0U};
         g_settings.DispatchEvent(d);
     }
     if (release_edge)
     {
         // Always dispatch MouseUp so a button pressed inside the
         // tab strip and dragged off clears its Pressed flag.
-        const Event u{EventKind::MouseUp, cx, cy, 0U, 0U};
+        const Event u{EventKind::MouseUp, px, py, 0U, 0U};
         g_settings.DispatchEvent(u);
     }
 
@@ -1240,7 +1273,7 @@ void SettingsMouseInput(u32 cx, u32 cy, u8 button_mask)
             u32 sx = 0, sy = 0, sw = 0, sh = 0;
             ComputeSubPanelRect(client_x, client_y, client_w, client_h, &sx, &sy, &sw, &sh);
             if (sw >= 24U && sh >= 24U)
-                s.mouse(sx, sy, sw, sh, cx, cy, press_edge, release_edge, left_down);
+                s.mouse(sx, sy, sw, sh, px, py, press_edge && inside_window, release_edge, left_down && gesture_owned);
         }
     }
 }

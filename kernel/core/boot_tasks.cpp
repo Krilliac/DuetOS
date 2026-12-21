@@ -379,13 +379,15 @@ void UiTickerTask(void*)
         const duetos::u64 tick_ms = duetos::time::MonotonicNs() / 1000000ULL;
         const bool heads_changed = duetos::drivers::gpu::VirtioGpuHeadsPoll(tick_ms);
         duetos::drivers::video::TopStripUpdateTelemetry(strip_tel);
-        // F-029: drive the Display panel's resolution revert-timeout
+        // F-029: drive the Display panel's timed resolution changes
         // here — OUTSIDE the compose pass (DesktopCompose below) but
         // under the compositor lock, so the framebuffer rebind +
-        // compose-shadow drop the revert performs can't race a live
-        // compose. No-op unless a resolution change is awaiting an
-        // unconfirmed Keep past its 10 s deadline.
-        duetos::apps::settings::SettingsDisplayRevertTick();
+        // compose-shadow drop they perform can't race a live compose.
+        // No-op unless a change is past its 10 s Keep deadline or the
+        // saved resolution is still to be restored after boot. When it
+        // changed the geometry the new surface holds no frame yet, so
+        // whichever branch below owns the screen must paint this tick.
+        const bool display_mode_changed = duetos::apps::settings::SettingsDisplayRevertTick();
         const duetos::u32 pty_pumped = duetos::apps::terminal::TerminalPumpPtySessions();
         // While the login gate is up the full-screen login
         // panel owns the framebuffer. Repaint it from its
@@ -393,7 +395,7 @@ void UiTickerTask(void*)
         // clobber the field bounds / title bar.
         if (duetos::core::LoginIsActive() && duetos::core::LoginCurrentMode() == duetos::core::LoginMode::Gui)
         {
-            if (telemetry_changed || heads_changed)
+            if (telemetry_changed || heads_changed || display_mode_changed)
             {
                 duetos::core::LoginRepaint();
             }
@@ -402,7 +404,7 @@ void UiTickerTask(void*)
         }
         if (duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty)
         {
-            if (telemetry_changed || heads_changed || pty_pumped > 0u)
+            if (telemetry_changed || heads_changed || pty_pumped > 0u || display_mode_changed)
             {
                 duetos::drivers::video::DesktopCompose(0x00000000, nullptr);
             }
@@ -432,7 +434,8 @@ void UiTickerTask(void*)
                     wallpaper_dirty = true;
                 }
             }
-            if (telemetry_changed || heads_changed || pty_pumped > 0u || live_window_visible || wallpaper_dirty)
+            if (telemetry_changed || heads_changed || pty_pumped > 0u || live_window_visible || wallpaper_dirty ||
+                display_mode_changed)
             {
                 duetos::drivers::video::CursorHide();
                 duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);

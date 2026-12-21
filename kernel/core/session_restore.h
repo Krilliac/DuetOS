@@ -33,6 +33,10 @@
  *   kbd.delay=1       ; PS/2 typematic delay idx (0..3)
  *   kbd.layout=us     ; us / uk / dvorak / de / fr / colemak
  *   sound.cues=1      ; SoundCueIsEnabled (0|1)
+ *   display.mode=1920x1080 ; resolution the user confirmed with Keep in
+ *                          ; Settings > Display (only emitted once one was
+ *                          ; kept); applied after boot when the mode list
+ *                          ; offers it and a runtime-modeset backend exists
  *   tz.minutes=-330   ; signed UTC offset in minutes
  *   calc.mem=42       ; calculator M register (only emitted when set)
  *   calc.memset=1     ; matching memset flag
@@ -217,6 +221,45 @@ inline constexpr i32 kSessionTzMinutesMax = 14 * 60;
         }
         *out = static_cast<i64>(v);
     }
+    return true;
+}
+
+/// Parse the value of `display.mode=` ("1920x1080"): two strict decimal
+/// numbers in 1..65535 joined by exactly one lowercase 'x', nothing else.
+/// Whether the display can show the mode is the caller's question (the
+/// Settings mode list), not this parser's.
+[[nodiscard]] inline bool SessionParseDisplayMode(const char* val, u32* out_w, u32* out_h)
+{
+    if (val == nullptr || out_w == nullptr || out_h == nullptr)
+    {
+        return false;
+    }
+    u32 sep = 0u;
+    while (val[sep] != '\0' && val[sep] != 'x')
+    {
+        ++sep;
+    }
+    if (val[sep] != 'x')
+    {
+        return false;
+    }
+    u32 tail = 0u;
+    while (val[sep + 1u + tail] != '\0')
+    {
+        ++tail;
+    }
+    u32 w = 0u;
+    u32 h = 0u;
+    if (!SessionParseU32(val, sep, &w) || !SessionParseU32(val + sep + 1u, tail, &h))
+    {
+        return false;
+    }
+    if (w == 0u || h == 0u || w > 0xFFFFu || h > 0xFFFFu)
+    {
+        return false;
+    }
+    *out_w = w;
+    *out_h = h;
     return true;
 }
 

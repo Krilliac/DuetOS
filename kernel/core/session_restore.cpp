@@ -384,6 +384,22 @@ void FormatPayload(char* dst, u64 cap, u64* len_out)
         }
     }
 
+    // Resolution confirmed with Keep in Settings > Display (or loaded from
+    // this file and not replaced since). Omitted until one was kept, so a
+    // machine that never changed resolution follows the boot default.
+    {
+        u32 mode_w = 0;
+        u32 mode_h = 0;
+        if (apps::settings::SettingsDisplaySavedMode(&mode_w, &mode_h))
+        {
+            Append(dst, &pos, cap, "display.mode=");
+            AppendU32(dst, &pos, cap, mode_w);
+            Append(dst, &pos, cap, "x");
+            AppendU32(dst, &pos, cap, mode_h);
+            Append(dst, &pos, cap, "\n");
+        }
+    }
+
     // Timezone offset in minutes (signed; range -720..+840).
     Append(dst, &pos, cap, "tz.minutes=");
     AppendI32(dst, &pos, cap, time::TimezoneOffsetMinutes());
@@ -545,6 +561,19 @@ bool ApplyOne(const char* key, const char* val)
             // Applied now if a backlight is already probed, else at the next
             // successful probe (floored at kBacklightRestoreFloorPct).
             drivers::power::BacklightPersistLoad(static_cast<u8>(num));
+        }
+        return true;
+    }
+    if (StrEqual(key, "display.mode"))
+    {
+        u32 mode_w = 0;
+        u32 mode_h = 0;
+        if (SessionParseDisplayMode(val, &mode_w, &mode_h))
+        {
+            // Not applied here: the switch belongs to the compositor thread.
+            // Settings keeps it and the ui-ticker applies it once the
+            // desktop is up (SettingsDisplayRevertTick).
+            apps::settings::SettingsDisplayLoadSavedMode(mode_w, mode_h);
         }
         return true;
     }

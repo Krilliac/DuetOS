@@ -11385,3 +11385,8 @@ target_link_libraries(test_grub_video_mode PRIVATE Threads::Threads)
 # fx-modeset (M6): where windows go when the screen geometry changes
 # (kernel/drivers/video/window_refit.h, DesktopRelayoutAfterModeChange).
 add_host_test(window_refit)
+
+# fx-modeset (appux-08): SESSION.CFG `display.mode=WxH` value parser and the
+# mode-list rule session restore applies to a saved resolution.
+add_host_test(session_display_mode)
+target_compile_definitions(test_session_display_mode PRIVATE DUETOS_HOST_TEST=1)
