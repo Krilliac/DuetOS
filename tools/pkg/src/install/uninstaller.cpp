@@ -2,6 +2,7 @@
 
 #include "registry/registry.hpp"
 #include "repo/package_manifest.hpp"
+#include "util/validation.hpp"
 
 #include <cstdio>
 #include <system_error>
@@ -51,6 +52,13 @@ Expected<UninstallReport> Uninstaller::Remove(std::string_view name, bool force)
 
     UninstallReport report;
     report.removed_version_dir = std::filesystem::path{entry->install_prefix};
+    std::error_code ec;
+    if (!duet::util::IsPathStrictlyUnder(report.removed_version_dir, m_paths.pkg_prefix) ||
+        std::filesystem::is_symlink(report.removed_version_dir, ec))
+    {
+        return std::unexpected(
+            MakeError(ErrorCode::InvalidArgument, "refusing to remove install_prefix outside pkg_prefix"));
+    }
 
     // Walk the version dir's manifest (if present) to find the
     // bin shims we wrote at install time. If the manifest is
@@ -67,13 +75,16 @@ Expected<UninstallReport> Uninstaller::Remove(std::string_view name, bool force)
     {
         bin_targets.push_back("bin/" + std::string{name});
     }
-    std::error_code ec;
     for (const auto& rel : bin_targets)
     {
+        if (!duet::util::IsValidRelativeInstallPath(rel))
+            continue;
         const auto leaf = std::filesystem::path{rel}.filename();
-        if (leaf.empty())
+        if (!duet::util::IsSafeSingleComponent(leaf.string()))
             continue;
         const auto link = m_paths.bin_prefix / leaf;
+        if (!duet::util::IsDirectChildPathNoFollow(link, m_paths.bin_prefix))
+            continue;
         if (std::filesystem::is_symlink(link))
         {
             std::filesystem::remove(link, ec);

@@ -78,6 +78,16 @@ i32 MemWrite(void* cookie, u32 lba, const u8* src)
     return 0;
 }
 
+i32 MemFlush(void* cookie)
+{
+    auto* c = static_cast<MemCookie*>(cookie);
+    if (c == nullptr || c->read_only)
+    {
+        return -1;
+    }
+    return 0;
+}
+
 // ---- Block-handle backend -------------------------------------------
 //
 // All block-device transfers from Rust pass through a page-aligned static
@@ -222,6 +232,28 @@ i32 BlockHandleWrite(void* cookie, u32 lba, const u8* src)
                : drivers::storage::BlockDeviceWrite(handle, sector_lba, sectors_per_block, g_block_io_bounce);
 }
 
+i32 BlockHandleFlush(void* cookie)
+{
+    const u64 raw = static_cast<u64>(reinterpret_cast<uptr>(cookie));
+    const u32 handle = static_cast<u32>(raw & 0xFFFFFFFFull);
+    const u32 expected_gen = static_cast<u32>(raw >> 32);
+    if (expected_gen != 0u && (!drivers::storage::BlockDeviceIsAlive(handle) ||
+                               drivers::storage::BlockDeviceGeneration(handle) != expected_gen))
+    {
+        return -1;
+    }
+    DuetFsIoGuard guard;
+    if (!guard.acquired())
+    {
+        return -1;
+    }
+    const i32 rc = (expected_gen != 0u) ? drivers::storage::BlockDeviceFlushForGeneration(handle, expected_gen)
+                                        : drivers::storage::BlockDeviceFlush(handle);
+    // kBlockFlushUnsupported (> 0) indicates no cache-flush command (e.g.
+    // virtio-blk without F_FLUSH); per block.h only negative values are errors.
+    return (rc < 0) ? rc : 0;
+}
+
 // ---- Metadata lock ----------------------------------------------------
 //
 // Held by the Rust crate (src/meta_lock.rs) across every FFI call that
@@ -281,7 +313,7 @@ Device MakeMemoryDevice(u8* buf, usize len, bool read_only)
     const usize blocks64 = len / kBlockSize;
     if (buf == nullptr || blocks64 == 0 || blocks64 > 0xFFFFFFFFull)
     {
-        return Device{nullptr, 0, 1, nullptr, nullptr};
+        return Device{nullptr, 0, 1, nullptr, nullptr, nullptr};
     }
     const u32 block_count = static_cast<u32>(blocks64);
 
@@ -308,7 +340,7 @@ Device MakeMemoryDevice(u8* buf, usize len, bool read_only)
     if (slot == nullptr)
     {
         // Out of cookie slots — return a Device the crate will reject.
-        return Device{nullptr, 0, 1, nullptr, nullptr};
+        return Device{nullptr, 0, 1, nullptr, nullptr, nullptr};
     }
     return Device{
         .cookie = slot,
@@ -316,6 +348,7 @@ Device MakeMemoryDevice(u8* buf, usize len, bool read_only)
         .read_only = read_only ? 1u : 0u,
         .read = &MemRead,
         .write = &MemWrite,
+        .flush = &MemFlush,
     };
 }
 
@@ -325,19 +358,19 @@ Device MakeBlockHandleDeviceImpl(u32 block_handle, bool check_gen, u32 expected_
     if (check_gen && (expected_generation == 0u || !drivers::storage::BlockDeviceIsAlive(block_handle) ||
                       drivers::storage::BlockDeviceGeneration(block_handle) != expected_generation))
     {
-        return Device{nullptr, 0, 1, nullptr, nullptr};
+        return Device{nullptr, 0, 1, nullptr, nullptr, nullptr};
     }
     const u32 ssz = drivers::storage::BlockDeviceSectorSize(block_handle);
     const u64 sector_count = drivers::storage::BlockDeviceSectorCount(block_handle);
     if (ssz == 0 || (kBlockSize % ssz) != 0 || sector_count == 0)
     {
-        return Device{nullptr, 0, 1, nullptr, nullptr};
+        return Device{nullptr, 0, 1, nullptr, nullptr, nullptr};
     }
     const u32 sectors_per_block = kBlockSize / ssz;
     const u64 blocks64 = sector_count / sectors_per_block;
     if (blocks64 == 0)
     {
-        return Device{nullptr, 0, 1, nullptr, nullptr};
+        return Device{nullptr, 0, 1, nullptr, nullptr, nullptr};
     }
     // Clamp to u32::MAX rather than silently truncating >16 TiB devices.
     const u32 block_count = (blocks64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<u32>(blocks64);
@@ -349,6 +382,7 @@ Device MakeBlockHandleDeviceImpl(u32 block_handle, bool check_gen, u32 expected_
         .read_only = read_only ? 1u : 0u,
         .read = &BlockHandleRead,
         .write = &BlockHandleWrite,
+        .flush = &BlockHandleFlush,
     };
 }
 

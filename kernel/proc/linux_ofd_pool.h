@@ -50,6 +50,10 @@ struct OpenFileDescription
     // a dup/fork sibling observes an identity refresh (FAT32 truncate-to-0).
     u64 vfs_object;
     u64 vfs_generation;
+    // Monotonic non-zero incarnation id assigned on allocation under g_ofd_lock.
+    // Used as the flock(2) owner key (fs/locks.h) so a recycled pool slot can
+    // never alias a prior OFD's lock row. Zero while the slot is free.
+    u64 lock_gen;
     // FAT32 volume index + 1 when this describes a FAT32 regular file (a
     // FAT32 holder), 0 for every other backing. Fixed at allocation: a
     // description never changes backing or volume.
@@ -72,7 +76,8 @@ inline u32 Fat32VolumeTag(const Process::LinuxFd& fd)
 /// Allocate a fresh description with refcount 1. Returns the 1-based pool
 /// index, or 0 if the pool is exhausted. Caller holds the pool lock.
 inline u16 OfdAllocLocked(OpenFileDescription* pool, u32 cap, u64 offset, u32 status_flags, u8 regular_flags,
-                          u32 first_cluster, u32 size, u64 vfs_object, u64 vfs_generation, u32 fat32_volume_tag)
+                          u32 first_cluster, u32 size, u64 vfs_object, u64 vfs_generation, u32 fat32_volume_tag,
+                          u64 lock_gen = 0)
 {
     for (u32 i = 0; i < cap; ++i)
     {
@@ -86,6 +91,7 @@ inline u16 OfdAllocLocked(OpenFileDescription* pool, u32 cap, u64 offset, u32 st
             pool[i].size = size;
             pool[i].vfs_object = vfs_object;
             pool[i].vfs_generation = vfs_generation;
+            pool[i].lock_gen = lock_gen;
             pool[i].fat32_volume_tag = fat32_volume_tag;
             return static_cast<u16>(i + 1);
         }
@@ -107,10 +113,13 @@ inline bool OfdRetainLocked(OpenFileDescription* pool, u32 cap, u16 ofd)
 
 /// Drop one reference; frees (refcount -> 0) the description on the last
 /// close. `ofd` is 1-based; 0 is a no-op. Returns the freed description's
-/// FAT32 tag (0 when it was not the last reference or not a FAT32 file).
+/// FAT32 tag (0 when it was not the last reference or not a FAT32 file) and
+/// optionally outputs its `lock_gen` incarnation id for flock(2) release.
 /// Caller holds the pool lock.
-inline u32 OfdReleaseLocked(OpenFileDescription* pool, u32 cap, u16 ofd)
+inline u32 OfdReleaseLockedWithLockKey(OpenFileDescription* pool, u32 cap, u16 ofd, u64* out_lock_gen)
 {
+    if (out_lock_gen != nullptr)
+        *out_lock_gen = 0;
     if (ofd == 0 || ofd > cap)
         return 0;
     OpenFileDescription& d = pool[ofd - 1];
@@ -124,6 +133,8 @@ inline u32 OfdReleaseLocked(OpenFileDescription* pool, u32 cap, u16 ofd)
     if (--d.refcount != 0)
         return 0;
     const u32 tag = d.fat32_volume_tag;
+    if (out_lock_gen != nullptr)
+        *out_lock_gen = d.lock_gen;
     d.offset = 0;
     d.status_flags = 0;
     d.regular_flags = 0;
@@ -131,8 +142,14 @@ inline u32 OfdReleaseLocked(OpenFileDescription* pool, u32 cap, u16 ofd)
     d.size = 0;
     d.vfs_object = 0;
     d.vfs_generation = 0;
+    d.lock_gen = 0;
     d.fat32_volume_tag = 0;
     return tag;
+}
+
+inline u32 OfdReleaseLocked(OpenFileDescription* pool, u32 cap, u16 ofd)
+{
+    return OfdReleaseLockedWithLockKey(pool, cap, ofd, nullptr);
 }
 
 /// FAT32 holder probe body: does a live FAT32 description carry the file
@@ -152,21 +169,24 @@ inline bool OfdReferencesFat32IdentityLocked(const OpenFileDescription* pool, u3
     return false;
 }
 
-/// Release funnel: drop one reference under `lock`; if it was the last one of
-/// a FAT32 description, reap that volume after dropping the lock (the file
-/// may have been unlinked or renamed while open: its orphan chain is freed /
-/// its forward dropped now instead of at some later, unrelated reap point).
-/// Caller holds no spinlock. Cost when nothing is tracked on the volume: one
-/// relaxed load (Fat32ReapUnreferenced's fast path).
-inline void OfdReleaseAndReap(OpenFileDescription* pool, u32 cap, sync::SpinLock& lock, u16 ofd)
+using OfdFinalReleaseFn = void (*)(u64 lock_key);
+
+/// Release funnel: drop one reference under `lock`; if it was the last one,
+/// invoke `on_final_release(lock_gen)` (for advisory flock release) and reap
+/// any FAT32 volume after dropping `lock`. Caller holds no spinlock.
+inline void OfdReleaseAndReap(OpenFileDescription* pool, u32 cap, sync::SpinLock& lock, u16 ofd,
+                              OfdFinalReleaseFn on_final_release = nullptr)
 {
     if (ofd == 0)
         return;
     u32 fat32_tag = 0;
+    u64 lock_gen = 0;
     {
         sync::SpinLockGuard guard(lock);
-        fat32_tag = OfdReleaseLocked(pool, cap, ofd);
+        fat32_tag = OfdReleaseLockedWithLockKey(pool, cap, ofd, &lock_gen);
     }
+    if (lock_gen != 0 && on_final_release != nullptr)
+        on_final_release(lock_gen);
     if (fat32_tag != 0)
         fs::fat32::Fat32ReapUnreferenced(fs::fat32::Fat32Volume(fat32_tag - 1U));
 }

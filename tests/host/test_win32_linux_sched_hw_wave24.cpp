@@ -863,6 +863,11 @@ void TestLinuxCgroupEventsIoMaxAndSplicePolicy()
     (void)w2;
 
     EXPECT_EQ(lx::LinuxCgroupMkdir(admin.get(), "/sys/fs/cgroup/w24"), 0);
+    const i64 w24_sc_fd = lx::LinuxCgroupOpen(admin.get(), "/sys/fs/cgroup/w24/cgroup.subtree_control", kO_RDWR);
+    EXPECT_TRUE(w24_sc_fd >= 3);
+    EXPECT_EQ(lx::LinuxCgroupWrite(admin.get(), admin->linux_fds[static_cast<std::size_t>(w24_sc_fd)],
+                                   UserAddrConst("+memory +pids\n"), 14ULL),
+              14);
     EXPECT_EQ(lx::LinuxCgroupMkdir(admin.get(), "/sys/fs/cgroup/w24/leaf"), 0);
 
     // 4A. memory.high / memory.max -> memory.events hierarchical pressure & OOM counters.

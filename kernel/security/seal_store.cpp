@@ -58,8 +58,12 @@ bool StoreEncodeWithMagic(const u8 magic[8], const u8 key[kKeyBytes], u64 epoch,
     PutU64(out + kStoreOffEpoch, epoch);
     Copy(out + kStoreOffNonce, nonce, kNonceBytes);
     PutU32(out + kStoreOffLen, len);
-    ChaCha20Poly1305Encrypt(key, out + kStoreOffNonce, out, kStoreHeaderBytes, plain, len, out + kStoreHeaderBytes,
-                            out + kStoreHeaderBytes + len);
+    if (!ChaCha20Poly1305Encrypt(key, out + kStoreOffNonce, out, kStoreHeaderBytes, plain, len, out + kStoreHeaderBytes,
+                                 out + kStoreHeaderBytes + len))
+    {
+        crypto::VolatileZero(out, kStoreHeaderBytes + len + kStoreTagBytes);
+        return false;
+    }
     *out_len = kStoreHeaderBytes + len + kStoreTagBytes;
     return true;
 }

@@ -51,6 +51,9 @@
  *   - Workers run at TaskPriority::Normal. A pool dedicated to
  *     idle-class background scans would have to plumb the
  *     priority through Create — not needed yet.
+ *   - No production consumer yet: retained as a documented kernel
+ *     library backing the percpu-counter SMP self-test, classified
+ *     under lockdep, and host-tested by `tests/host/test_workpool_ubsan.cpp`.
  */
 
 namespace duetos::sched

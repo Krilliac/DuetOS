@@ -7,11 +7,12 @@
 # intermittent symptoms."
 #
 # A deterministic kernel must produce byte-stable counts here:
-# self-test OK/FAIL/SKIP, AP-online count, panic count, and the
-# DISTINCT lockdep (held,id) pairs. Raw lockdep inversion COUNT is
-# legitimately timing-variable (global held-stack, documented) so
-# it is reported but not failed on; a NEW distinct pair across
-# runs is a real finding.
+# self-test OK/FAIL/SKIP, AP-online count, panic count, the DISTINCT
+# lockdep (newly-acquired, already-held) pairs and the lockdep gate
+# verdict, both from tools/test/lockdep-pairs.sh (the CI gate's parser).
+# The raw inversion COUNT varies with how often a path runs, so it is
+# reported but not failed on; a NEW distinct pair across runs is a real
+# finding, and any run whose gate verdict is FAIL fails the sweep.
 #
 # Usage:
 #   tools/test/boot-determinism-sweep.sh [runs] [per_boot_timeout_s]
@@ -30,8 +31,10 @@ TMO="${2:-120}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "$REPO_ROOT" || exit 1
+LOCKDEP_GATE="${SCRIPT_DIR}/lockdep-pairs.sh"
+gate_failed=0
 SUM="/tmp/sweep-summary.tsv"
-printf 'run\tverdict\tdone\taps\tselftest_ok\tselftest_fail\tselftest_skip\tpanic\tElines\tlockdep_n\tlockdep_pairs\n' > "$SUM"
+printf 'run\tverdict\tdone\taps\tselftest_ok\tselftest_fail\tselftest_skip\tpanic\tElines\tlockdep_n\tlockdep_pairs\tlockdep_gate\n' > "$SUM"
 
 for i in $(seq 1 "$RUNS"); do
     log="/tmp/sweep-${i}.log"
@@ -57,14 +60,18 @@ for i in $(seq 1 "$RUNS"); do
     panic=$(grep -aE 'PANIC|TRIPLE|kernel oops|task-kill|\[panic-summary\]|\*\* CPU EXCEPTION \*\*|#UD Invalid opcode|#GP General protection|#PF Page fault|\[panic\] CPU halted|recursive-panic' "$log" 2>/dev/null \
             | grep -acvE 'selftest|self-test|deliberately|injected|sanity line' 2>/dev/null)
     elines=$(printf '%s' "$rep" | sed -n 's/.*non-deliberate \[E\] lines: \([0-9]*\).*/\1/p' | head -1)
-    ldn=$(grep -acE 'inversion detected' "$log" 2>/dev/null)
-    ldp=$(grep -aA1 'inversion detected' "$log" 2>/dev/null \
-          | grep -aoE 'newly-acquired="[^"]*"|class="[^"]*"' | paste - - | sort -u \
-          | tr '\n' ';' | sed 's/[[:space:]]\+/ /g')
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    ldn=$(grep -acE 'lockdep : inversion detected' "$log" 2>/dev/null; true)
+    ldp=$(bash "${LOCKDEP_GATE}" --list "$log" 2>/dev/null | tr '\n' ';' | sed 's/;$//')
+    if bash "${LOCKDEP_GATE}" --check "$log" > /dev/null 2>&1; then
+        ldg=ok
+    else
+        ldg=FAIL
+        gate_failed=1
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$i" "${verdict:-?}" "$done" "${aps:-?}" "${ok:-?}" "${fail:-?}" \
-        "${skip:-?}" "${panic:-?}" "${elines:-?}" "${ldn:-?}" "${ldp:-none}" >> "$SUM"
-    echo "[sweep] run $i/$RUNS: verdict=${verdict:-?} done=${done} aps=${aps:-?} ok=${ok:-?} fail=${fail:-?} panic=${panic:-?} lockdep_n=${ldn:-?}"
+        "${skip:-?}" "${panic:-?}" "${elines:-?}" "${ldn:-?}" "${ldp:-none}" "${ldg}" >> "$SUM"
+    echo "[sweep] run $i/$RUNS: verdict=${verdict:-?} done=${done} aps=${aps:-?} ok=${ok:-?} fail=${fail:-?} panic=${panic:-?} lockdep_n=${ldn:-?} lockdep_gate=${ldg}"
 done
 
 echo
@@ -80,7 +87,7 @@ fi
 echo
 echo "=== determinism verdict ==="
 flag=0
-for col in verdict "done" aps selftest_ok selftest_fail selftest_skip panic Elines lockdep_pairs; do
+for col in verdict "done" aps selftest_ok selftest_fail selftest_skip panic Elines lockdep_pairs lockdep_gate; do
     cn=$(head -1 "$SUM" | tr '\t' '\n' | grep -nxF "$col" | cut -d: -f1)
     vals=$(tail -n +2 "$SUM" | cut -f"$cn" | sort -u)
     nv=$(printf '%s\n' "$vals" | grep -c .)
@@ -92,5 +99,9 @@ for col in verdict "done" aps selftest_ok selftest_fail selftest_skip panic Elin
 done
 ldn_spread=$(tail -n +2 "$SUM" | cut -f10 | sort -n | sed -n '1p;$p' | tr '\n' '-' | sed 's/-$//')
 echo "  (lockdep raw count spread: ${ldn_spread} — count variance is expected/known; pair-set variance is not)"
+if [ "${gate_failed}" -ne 0 ]; then
+    echo "FAIL: lockdep gate failed on at least one run (see lockdep_gate column)" >&2
+    exit 1
+fi
 [ "$flag" -eq 0 ] && echo "  OK — every determinism-critical signal is byte-stable across $RUNS boots"
 exit "$flag"

@@ -338,6 +338,186 @@ void _start(void)
     report_rc("link(HELLO.TXT,HELLO.LNK)", sc2(86, (u64) "HELLO.TXT", (u64) "HELLO.LNK"));
     report_rc("symlink(HELLO.TXT,HELLO.SLK)", sc2(88, (u64) "HELLO.TXT", (u64) "HELLO.SLK"));
 
+    // === flock + fcntl record locks (PendingCreate, two OFDs, dup/close, fork, zombie) ===
+    {
+        struct synfs_flock
+        {
+            short l_type;
+            short l_whence;
+            unsigned _pad0;
+            i64 l_start;
+            i64 l_len;
+            int l_pid;
+            unsigned _pad1;
+        };
+        const char* lock_path = "SYNFS.LCK";
+        int ok = 1;
+        const char* why = "ok";
+        sc1(87 /*unlink*/, (u64)lock_path);
+        i64 a = sc6(257, (u64)-100, (u64)lock_path, 0x42 /*O_RDWR|O_CREAT*/, 0644, 0, 0);
+        /* Lock while FAT32 entry is still PendingCreate (vfs_object == 0), then
+         * write 1 byte to materialize it so the second open sees the slot identity. */
+        i64 pending_lock_rc = (a >= 0) ? sc2(73 /*flock*/, (u64)a, 2 /*LOCK_EX*/) : -1;
+        if (a >= 0)
+            (void)sc3(1 /*write*/, (u64)a, (u64) "x", 1);
+        i64 b = sc6(257, (u64)-100, (u64)lock_path, 0x02 /*O_RDWR*/, 0, 0, 0);
+        if (a < 0 || b < 0)
+        {
+            report_rc("flock-open-a", a);
+            report_rc("flock-open-b", b);
+            if (a >= 0)
+                sc1(3, (u64)a);
+            if (b >= 0)
+                sc1(3, (u64)b);
+            ok = 0;
+            why = "open";
+        }
+        else if (pending_lock_rc != 0)
+        {
+            ok = 0;
+            why = "ex-a";
+        }
+        else
+        {
+            if (sc2(73, (u64)b, 6 /*LOCK_EX|LOCK_NB*/) != -11 /*-EAGAIN*/)
+            {
+                TAG("[synfs] flock FAIL pending-create\n");
+                ok = 0;
+                why = "pending-create";
+                /* b acquired LOCK_EX above; unlock it before re-locking via a. */
+                (void)sc2(73, (u64)b, 8 /*LOCK_UN*/);
+                (void)sc2(73, (u64)a, 2 /*LOCK_EX*/);
+            }
+            i64 c = sc1(32 /*dup*/, (u64)a);
+            sc1(3 /*close*/, (u64)a);
+            if (c < 0 || sc2(73, (u64)b, 6) != -11)
+            {
+                if (ok)
+                    why = "dup-keep";
+                ok = 0;
+            }
+            if (c >= 0)
+                sc1(3, (u64)c);
+            if (sc2(73, (u64)b, 6) != 0)
+            {
+                if (ok)
+                    why = "last-close";
+                ok = 0;
+            }
+            else
+            {
+                struct synfs_flock q = {1 /*F_WRLCK*/, 0 /*SEEK_SET*/, 0, 0, 0, 0, 0};
+                if (sc3(72 /*fcntl*/, (u64)b, 5 /*F_GETLK*/, (u64)&q) != 0 || q.l_type != 2 /*F_UNLCK*/)
+                {
+                    if (ok)
+                        why = "getlk";
+                    ok = 0;
+                }
+                struct synfs_flock p = {1, 0, 0, 0, 10, 0, 0};
+                if (sc3(72, (u64)b, 6 /*F_SETLK*/, (u64)&p) != 0)
+                {
+                    if (ok)
+                        why = "setlk-parent";
+                    ok = 0;
+                }
+                else
+                {
+                    i64 pid = sc1(57 /*fork*/, 0);
+                    if (pid == 0)
+                    {
+                        struct synfs_flock hit = {1, 0, 0, 5, 1, 0, 0};
+                        struct synfs_flock miss = {1, 0, 0, 10, 1, 0, 0};
+                        int cok = sc2(73, (u64)b, 6) == 0 && /* inherited OFD shares flock */
+                                  sc3(72, (u64)b, 6, (u64)&hit) == -11 && sc3(72, (u64)b, 6, (u64)&miss) == 0;
+                        sc1(231, cok ? 0 : 1);
+                        DUET_USER_TRAP_UNREACHABLE();
+                    }
+                    int status = -1;
+                    if (pid < 0 || sc6(61 /*wait4*/, (u64)pid, (u64)&status, 0, 0, 0, 0) != pid || status != 0)
+                    {
+                        if (ok)
+                            why = "fork-cross";
+                        ok = 0;
+                    }
+                    struct synfs_flock u = {2 /*F_UNLCK*/, 0, 0, 0, 0, 0, 0};
+                    sc3(72, (u64)b, 6, (u64)&u);
+                }
+                /* Exited-but-unreaped zombie child must NOT retain POSIX locks. */
+                {
+                    int pfds[2] = {-1, -1};
+                    i64 prc = sc1(22 /*pipe*/, (u64)pfds);
+                    i64 zpid = (prc == 0) ? sc1(57 /*fork*/, 0) : -1;
+                    if (zpid == 0)
+                    {
+                        sc1(3 /*close*/, (u64)pfds[0]);
+                        struct synfs_flock zl = {1, 0, 0, 20, 10, 0, 0};
+                        int zok = sc3(72, (u64)b, 6 /*F_SETLK*/, (u64)&zl) == 0;
+                        if (zok)
+                        {
+                            char b1 = 'L';
+                            (void)sc3(1 /*write*/, (u64)pfds[1], (u64)&b1, 1);
+                        }
+                        /* Leave pfds[1] open so EOF arrives only during kernel exit teardown. */
+                        sc1(231, zok ? 0 : 1);
+                        DUET_USER_TRAP_UNREACHABLE();
+                    }
+                    int got_l = 0;
+                    if (prc == 0)
+                    {
+                        sc1(3 /*close*/, (u64)pfds[1]);
+                        char ch = 0;
+                        for (;;)
+                        {
+                            i64 rn = sc3(0 /*read*/, (u64)pfds[0], (u64)&ch, 1);
+                            if (rn == -4 /*-EINTR*/)
+                                continue;
+                            if (rn == 1 && ch == 'L')
+                                got_l = 1;
+                            else if (rn <= 0)
+                                break;
+                        }
+                        sc1(3 /*close*/, (u64)pfds[0]);
+                    }
+                    struct synfs_flock ztake = {1, 0, 0, 20, 10, 0, 0};
+                    i64 zrc = (zpid > 0 && got_l) ? sc3(72, (u64)b, 6 /*F_SETLK*/, (u64)&ztake) : -1;
+                    int zstatus = -1;
+                    if (zpid > 0)
+                        (void)sc6(61 /*wait4*/, (u64)zpid, (u64)&zstatus, 0, 0, 0, 0);
+                    if (prc != 0 || zpid < 0 || !got_l || zstatus != 0 || zrc != 0)
+                    {
+                        TAG("[synfs] flock FAIL zombie-lock\n");
+                        if (ok)
+                            why = "zombie-lock";
+                        ok = 0;
+                    }
+                    struct synfs_flock zu = {2 /*F_UNLCK*/, 0, 0, 20, 10, 0, 0};
+                    sc3(72, (u64)b, 6, (u64)&zu);
+                }
+            }
+            sc2(73, (u64)b, 8 /*LOCK_UN*/);
+            sc1(3, (u64)b);
+        }
+        sc1(87, (u64)lock_path);
+        if (ok)
+        {
+            TAG("[synfs] flock PASS\n");
+        }
+        else
+        {
+            const char* pfx = "[synfs] flock FAIL ";
+            int n = 0;
+            while (pfx[n] && n < (int)sizeof(fsbuf) - 24)
+            {
+                fsbuf[n] = pfx[n];
+                ++n;
+            }
+            for (int k = 0; why[k] && n < (int)sizeof(fsbuf) - 2; ++k)
+                fsbuf[n++] = why[k];
+            fsbuf[n++] = '\n';
+            sc3(1, 1, (u64)fsbuf, n);
+        }
+    }
+
     TAG("[fs] all done, exit 0x60\n");
     sc1(231, 0x60);
     DUET_USER_TRAP_UNREACHABLE();

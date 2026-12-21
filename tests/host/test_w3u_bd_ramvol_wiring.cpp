@@ -210,9 +210,31 @@ bool RamVolMode(const char*, u32* mode_out)
     return true;
 }
 
-bool RamVolCreate(const char*)
+bool RamVolCreate(const char*, u64* node_out)
 {
     ++g_non_excl_create_calls;
+    if (node_out != nullptr)
+        *node_out = g_excl_node_id;
+    return true;
+}
+
+bool RamVolStatWithNode(const char*, u64* size_out, bool* is_dir_out, bool* sealed_out, u64* node_out)
+{
+    ++g_ramvol_stat_calls;
+    if (!g_ramvol_exists)
+    {
+        if (node_out != nullptr)
+            *node_out = 0;
+        return false;
+    }
+    if (size_out != nullptr)
+        *size_out = g_ramvol_size;
+    if (is_dir_out != nullptr)
+        *is_dir_out = g_ramvol_is_dir;
+    if (sealed_out != nullptr)
+        *sealed_out = false;
+    if (node_out != nullptr)
+        *node_out = g_ramvol_is_dir ? 0 : g_excl_node_id;
     return true;
 }
 
@@ -247,6 +269,30 @@ bool RamVolTruncate(const char*, u64, u64* node_out)
 {
     if (node_out != nullptr)
         *node_out = g_excl_node_id;
+    return true;
+}
+
+bool RamVolTruncateNode(u64, u64, i64* err_out, u64* old_size_out)
+{
+    if (err_out != nullptr)
+        *err_out = 0;
+    if (old_size_out != nullptr)
+        *old_size_out = g_ramvol_size;
+    return true;
+}
+
+bool RamVolStatNode(u64 node_id, u64* size_out, bool* is_dir_out, bool* sealed_out, u32* mode_out)
+{
+    if (node_id == 0 || !g_ramvol_exists)
+        return false;
+    if (size_out != nullptr)
+        *size_out = g_ramvol_size;
+    if (is_dir_out != nullptr)
+        *is_dir_out = g_ramvol_is_dir;
+    if (sealed_out != nullptr)
+        *sealed_out = false;
+    if (mode_out != nullptr)
+        *mode_out = g_ramvol_mode_present ? g_ramvol_stored_mode : RamVolDefaultMode(g_ramvol_is_dir, false);
     return true;
 }
 
@@ -316,6 +362,20 @@ u64 VfsNodeSize(const VfsNode&)
 {
     return 0;
 }
+bool VfsQuotaLockForWrite(VfsBackend, u32, VfsQuotaWriteState* out_state)
+{
+    if (out_state != nullptr)
+        *out_state = VfsQuotaWriteState{};
+    return false;
+}
+i64 VfsQuotaReserveLocked(const core::Process*, u64, u64, VfsQuotaWriteState*)
+{
+    return 0;
+}
+i64 VfsQuotaFinishWrite(VfsQuotaWriteState*, bool, u64, u64)
+{
+    return 0;
+}
 
 bool RamfsNodeRequiresDiagCap(const RamfsNode*)
 {
@@ -363,7 +423,7 @@ namespace duetfs
 Device DeviceForMountHandle(u32 handle)
 {
     if (handle == 1)
-        return Device{nullptr, 64, g_duet_dev_ro ? 1u : 0u, &FakeDuetBlockRead, nullptr};
+        return Device{nullptr, 64, g_duet_dev_ro ? 1u : 0u, &FakeDuetBlockRead, nullptr, nullptr};
     return Device{};
 }
 Device DeviceForMountHandleForGeneration(u32 handle, u32 expected_generation)
@@ -773,6 +833,7 @@ void TestLinuxStatReportsStoredRamVolMode()
     core::Process::LinuxFd snap{};
     snap.state = 2;
     snap.vfs_backing = core::Process::kLinuxFdBackingRamVol;
+    snap.vfs_object = 0x4242ull;
     std::strcpy(snap.path, "/tmp/exec.bin");
     std::memset(st, 0, sizeof(st));
     EXPECT_TRUE(duetos::subsystems::linux::internal::LinuxFillStatFromSnapshot(&proc, snap, st));

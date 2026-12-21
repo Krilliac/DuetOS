@@ -35,6 +35,9 @@ struct TrapFrame;
 namespace duetos::core
 {
 
+/// True iff the calling process holds kCapAudioCapture (may record from the mic).
+bool CallerMayCaptureAudio();
+
 void DoAudioDeviceInfo(arch::TrapFrame* frame);
 void DoAudioWrite(arch::TrapFrame* frame);
 void DoAudioRead(arch::TrapFrame* frame);

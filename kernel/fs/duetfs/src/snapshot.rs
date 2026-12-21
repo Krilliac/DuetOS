@@ -58,6 +58,10 @@ pub fn create<D: BlockDevice + ?Sized>(dev: &mut D, ts_ns: u64) -> FsResult<()> 
     let (mut sb, layout) = crate::fs::read_validated_superblock(&*dev)?;
     let slot = layout.snapshot_lba;
 
+    // 0. Replay any pending journal transaction so the snapshot captures a
+    //    consistent post-replay metadata image.
+    crate::journal::replay(dev, &layout)?;
+
     // 1. Copy each live metadata block into the corresponding
     //    snapshot slot. SB goes last so a partially-written
     //    snapshot doesn't claim PRESENT_YES.
@@ -95,11 +99,61 @@ pub fn create<D: BlockDevice + ?Sized>(dev: &mut D, ts_ns: u64) -> FsResult<()> 
     crc0[0..4].copy_from_slice(&new_sb_block_crc.to_le_bytes());
     dev.write_block(slot + SNAPSHOT_CRC_OFFSET, &*crc0)
         .map_err(|_| FsError::Io)?;
+    // Flush snapshot payload blocks before writing snapshot SB commit marker.
+    dev.flush().map_err(|_| FsError::Io)?;
     dev.write_block(slot + SNAPSHOT_SB_OFFSET, &*new_sb_block)
         .map_err(|_| FsError::Io)?;
+    dev.flush().map_err(|_| FsError::Io)?;
     dev.write_block(CRC_TABLE_LBA, &*crc0).map_err(|_| FsError::Io)?;
+    dev.flush().map_err(|_| FsError::Io)?;
     dev.write_block(SUPERBLOCK_LBA, &*new_sb_block)
         .map_err(|_| FsError::Io)?;
+    dev.flush().map_err(|_| FsError::Io)?;
+    Ok(())
+}
+
+/// Verify snapshot SB, bitmap, and every node-table block against the snapshot
+/// slot's CRC-table block 0 before overwriting any live metadata.
+fn verify_snapshot_slot_crcs<D: BlockDevice + ?Sized>(
+    dev: &D,
+    layout: &DiskLayout,
+    snap_sb_block: &[u8; crate::format::BLOCK_SIZE],
+) -> FsResult<()> {
+    let slot = layout.snapshot_lba;
+    let mut crc0 = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+    dev.read_block(slot + SNAPSHOT_CRC_OFFSET, &mut *crc0)
+        .map_err(|_| FsError::Io)?;
+    let crc_entry = |lba: u32| -> FsResult<u32> {
+        if lba >= CRC_ENTRIES_PER_BLOCK {
+            return Err(FsError::Corrupt);
+        }
+        let off = (lba as usize) * 4;
+        Ok(u32::from_le_bytes([
+            crc0[off],
+            crc0[off + 1],
+            crc0[off + 2],
+            crc0[off + 3],
+        ]))
+    };
+
+    if crc_entry(SUPERBLOCK_LBA)? != crc32(snap_sb_block) {
+        return Err(FsError::Corrupt);
+    }
+
+    let mut buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+    dev.read_block(slot + SNAPSHOT_BITMAP_OFFSET, &mut *buf)
+        .map_err(|_| FsError::Io)?;
+    if crc_entry(BITMAP_LBA)? != crc32(&*buf) {
+        return Err(FsError::Corrupt);
+    }
+
+    let nt_slot = slot + layout.snapshot_node_table_offset();
+    for i in 0..NODE_TABLE_BLOCKS {
+        dev.read_block(nt_slot + i, &mut *buf).map_err(|_| FsError::Io)?;
+        if crc_entry(layout.node_table_lba + i)? != crc32(&*buf) {
+            return Err(FsError::Corrupt);
+        }
+    }
     Ok(())
 }
 
@@ -111,11 +165,37 @@ pub fn restore<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<()> {
     if dev.is_read_only() {
         return Err(FsError::ReadOnly);
     }
-    // 1. Locate + verify the populated snapshot slot.
+    // 1. Locate + verify the populated snapshot slot and all metadata CRCs
+    //    before touching live state.
     let (layout, snap_sb_block) = locate_snapshot(&*dev)?;
+    verify_snapshot_slot_crcs(&*dev, &layout, &snap_sb_block)?;
     let slot = layout.snapshot_lba;
 
-    // 2. Copy each snapshot metadata block back to its live slot.
+    // 2. Persist a durable restore-in-progress marker in the live SB so a
+    //    power loss mid-restore is refused on read-only mounts and resumed
+    //    automatically on read-write mounts instead of exposing mixed epochs.
+    let mut restoring_sb =
+        unsafe { core::ptr::read_unaligned(snap_sb_block.as_ptr() as *const crate::format::Superblock) };
+    restoring_sb.snapshot_present = crate::format::SNAPSHOT_RESTORING;
+    restoring_sb.sb_crc32 = 0;
+    restoring_sb.sb_crc32 = crate::fs::compute_sb_crc(&restoring_sb);
+    let mut restoring_block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+    let raw = unsafe {
+        core::slice::from_raw_parts(
+            (&restoring_sb as *const crate::format::Superblock) as *const u8,
+            core::mem::size_of::<crate::format::Superblock>(),
+        )
+    };
+    restoring_block[..raw.len()].copy_from_slice(raw);
+    dev.write_block(SUPERBLOCK_LBA, &*restoring_block)
+        .map_err(|_| FsError::Io)?;
+    dev.flush().map_err(|_| FsError::Io)?;
+
+    // 3. Clear any pending journal transaction so stale pre-restore ops can
+    //    never replay on top of the restored metadata.
+    crate::journal::clear_for_restore(dev, &layout)?;
+
+    // 4. Copy each snapshot metadata block back to its live slot and flush.
     copy_blocks(dev, slot + SNAPSHOT_BITMAP_OFFSET, BITMAP_LBA, 1)?;
     copy_blocks(dev, slot + SNAPSHOT_CRC_OFFSET, CRC_TABLE_LBA, layout.crc_table_blocks)?;
     copy_blocks(
@@ -124,14 +204,13 @@ pub fn restore<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<()> {
         layout.node_table_lba,
         NODE_TABLE_BLOCKS,
     )?;
+    dev.flush().map_err(|_| FsError::Io)?;
 
-    // 3. Restore the live SB last — the commit barrier (a torn
-    //    write before this point leaves snapshot_present == YES,
-    //    so a re-mount + retry restore picks up where we left off).
-    //    Carry over the snapshot_present flag from the snapshot SB
-    //    itself (it stays YES — the slot remains populated).
+    // 5. Restore the live SB last - the commit barrier carrying
+    //    snapshot_present == SNAPSHOT_PRESENT_YES.
     dev.write_block(SUPERBLOCK_LBA, &*snap_sb_block)
         .map_err(|_| FsError::Io)?;
+    dev.flush().map_err(|_| FsError::Io)?;
     Ok(())
 }
 

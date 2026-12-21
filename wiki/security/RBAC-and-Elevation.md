@@ -74,9 +74,11 @@ This slice adds:
    `SE_PRIVILEGE_REMOVED` permanently lowers the Process ceiling, and
    enable-on-miss requests a positive-duration broker lease. ACL and
    integrity-level probes remain cosmetic facades.
-6. **Password hashing:** Argon2id (memory-hard, 64 MiB / t=3 / p=1)
-   alongside PBKDF2. New password sets use Argon2id; PBKDF2 records
-   migrate lazily on next successful verify.
+6. **Password hashing:** Argon2id (memory-hard; 64 MiB / t=3 / p=1 default,
+   16 MiB / t=2 floor under a boot-self-test hypervisor build or low RAM per
+   Owner Decision #7, never lower; hard cap `kArgon2idMaxMemKib = 65536`).
+   New password sets use Argon2id; PBKDF2 records and Argon2id records
+   dominated by the current profile migrate lazily on next successful verify.
 7. **Per-binary always-allow ("never ask for `git push` again"):
    NO.** Only per-cap grace duration is overridable. Forever-allow
    is what a role grants by default, not a one-off knob.
@@ -139,7 +141,7 @@ must use an explicit trusted elevation surface first.
 | Blake2b primitive                       | REAL — RFC 7693, KAT-verified at boot (foundation for Argon2id) |
 | Argon2id KDF                            | REAL — RFC 9106 §5.3 KAT-verified at boot + hosted CTest; V2 default for new pw |
 | Lazy V1→V2 (PBKDF2→Argon2id) migration  | REAL — fires on AuthVerify success; pinned by boot self-test + `test_auth_argon2_v2` |
-| ChaCha20-Poly1305 AEAD                  | REAL — RFC 8439 §2.8.2 KAT-verified at boot                    |
+| ChaCha20-Poly1305 AEAD                  | REAL — `security/chacha20_poly1305.{h,cpp}` is a `[[nodiscard]] bool` adapter over `crypto/chacha20_poly1305` (one AEAD core, RFC 8439 §2.8.2 KAT); Encrypt zeroes the tag on invalid arguments and every sealing caller checks it |
 | `DuetSecretsFile` envelope              | REAL — `security/persistence.{h,cpp}`, round-trip + tamper KATs |
 | Auth snapshot (export / import)         | REAL — `security/auth.{h,cpp}::Auth{Export,Import}Snapshot`     |
 | RBAC snapshot (export / import)         | REAL — `security/rbac.{h,cpp}::Rbac{Export,Import}Snapshot`     |
@@ -252,6 +254,8 @@ and the caller falls through to the legacy denial branch
 | `netop`       | Net, NetAdmin, FsRead                                            | `kCapNetAdmin = 30 sec`   |
 | `auditor`     | FsRead, SerialConsole, Input                                     | default 5 min             |
 | `sandbox`     | none — explicit deny role for untrusted PEs                      | n/a                       |
+
+`AudioCapture` (`kCapAudioCapture = 14`, microphone capture) is held only by `root` (and `CapSetTrusted()`); `developer`, `auditor`, `netop`, `sandbox`, and `ServiceManifest v1` do not receive it. Existing v2 `RBAC.DUE` snapshots (14 grace slots) still import under snapshot format v3 with slot 14 defaulted to `RolePolicy::kUseDefault` and no `cap_mask` widening.
 
 The role table is in-memory v0; persistence is a follow-up tied to a
 writable system filesystem (see *Persistence* below). Adding a role
@@ -509,9 +513,10 @@ struct PasswordHashRecordV2 {
 ```
 
 - `AuthAddUser`, `AuthChangePassword`, and `PasswordHashCreateV2` write
-  Argon2id (`512 KiB / t=3 / p=1` bare-metal, `64 KiB / t=2 / p=1`
-  emulator, bounded by `kArgon2idMaxMemKib = 1024`,
-  `kArgon2idMaxTimeCost = 64`, `kArgon2idMaxParallelism = 16`).
+  Argon2id (`64 MiB / t=3 / p=1` default, `16 MiB / t=2 / p=1` floor under
+  boot-self-test hypervisors or `< 128 MiB` free RAM per OD #7, bounded by
+  `kArgon2idMaxMemKib = 65536`, `kArgon2idMaxTimeCost = 64`,
+  `kArgon2idMaxParallelism = 16`).
 - `AuthVerify` / `PasswordHashVerifyV2` reads `algorithm`, validates
   non-zero reserved words and parameter bounds before deriving, and runs
   constant-time verification. `PasswordHashWrapV1AsV2` +

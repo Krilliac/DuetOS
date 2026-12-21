@@ -150,29 +150,6 @@ landed.)
   CET (QEMU 10.2.1), QEMU TCG implements none. See Design-Decisions "Intel
   CET: entry landing pads now, the enable waits for CET hardware".
 
-### Compat-mode SYSCALL (IA32_CSTAR) has no entry
-
-- **Security gap (AMD):** nothing in `kernel/` writes IA32_CSTAR
-  (0xC0000083), so it reads 0; `diag/runtime_checker.cpp` records that 0 as
-  its baseline and heals back to it. EFER.SCE is set and GDT slot 7
-  (`kUserCode32Selector`, 0x3B) is a DPL3 32-bit code segment any ring-3
-  process can far-jump into. On AMD, including KVM on an AMD host, a
-  compat-mode `syscall` then enters ring 0 at RIP 0 with the user RSP and GS
-  live. #PF has no IST stack, so the fault frame is pushed on a stack the
-  caller chose: at best a #DF panic any user can trigger, and with KPTI off a
-  kernel write at a caller-chosen address. Intel raises #UD for compat-mode
-  SYSCALL. The Linux-ABI gate (`arch::SyscallInstrAbiPermitted`) covers the
-  LSTAR path only. Statically inferred, not yet reproduced.
-- **Fix:** point CSTAR at an ENDBR64 stub that swaps to the kernel stack (the
-  `linux_syscall_entry` prologue, KPTI-aware) and returns -ENOSYS by `iretq`
-  to `kUserCode32Selector` / `kUserData32Selector` (SYSRET cannot be used,
-  the GDT order does not match STAR). Program it in `linux::SyscallInit`
-  and `ProgramSyscallMsrsForCurrentCpu`, save/restore it across S3 in
-  `acpi_wakeup.{S,cpp}` (otherwise the runtime checker reads the reset value
-  as a hijack), and add it to `CetAuditKernelEntryLandingPads`. Prove it with
-  a ring-3 probe that far-jumps to 0x3B and executes `syscall` under KVM on
-  the AMD Node1.
-
 ### FAT32 — intra-volume I/O lock-drop (residual)
 
 Per-volume locking (`VolumeLockState`, `PathCacheGetSeqlock`) is live — see
@@ -1269,8 +1246,9 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   950 ms / 1000 ms per-CPU RT budget), `LinuxCgroupOnTaskExit` with a lock-free
   zero-bound-charge fast path, and per-thread Linux signal masks landed in L11.
   Remaining residuals:
-  `cpu.weight` proportional scheduling shares, `cgroup.subtree_control`
-  delegation enforcement, cross-CPU RT push/pull migration, RT policy
+  `cpu.weight` proportional scheduling shares, `cgroup_linux.cpp` extended
+  control-file (`io.max`/`memory.events`/`pids.events`) delegation filtering,
+  cross-CPU RT push/pull migration, RT policy
   inheritance across `fork`/`clone`, and pre-attach thread accounting.
 - **Checkpoint / restore (residual):** live multi-thread process
   freeze/rehydrate (`DKCP` codec, A/B VFS stream, and `SYS_CHECKPOINT_OP = 238`
@@ -1374,10 +1352,10 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 
 - Authenticated time: SNTP is unauthenticated, so a forged step within `kNtpMaxStepSecs` (48 h) of a plausible RTC still lands (`// GAP:` in `kernel/apps/settings_datetime.cpp`). Fix: NTS (RFC 8915) over the in-tree TLS stack, or agreement across at least three SNTP servers. The release floor (`kernel/time/realtime_floor.h`) is a hand-bumped constant; bump it at every release, never backwards.
 - bcrypt AES-GCM / CCM (`BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO`) and `BCRYPT_BLOCK_PADDING` (PKCS#7): currently refused with `STATUS_NOT_SUPPORTED` (`// GAP:` in `userland/libs/bcrypt/bcrypt.c`).
-- Password KDF memory: new Argon2id records use 512 KiB / t=3 because `kArgon2idMaxMemKib` is 1 MiB (argon2id.h) and a contiguous 16-64 MiB `KMalloc` per login and per decoy verify is a risk in the 128 MiB kernel heap shared with an SxS cache of up to 80 MiB. Owner decision 7 targets 64 MiB (floor 16 MiB under a hypervisor or low RAM); it follows L20's kdf-memory-cap item (raise the cap, add a dedicated page-backed arena).
-- KDF cheap profile gate: `kBootSelfTests && IsEmulator()`. The published `duetos-debug.iso`, `duetos-debug-fast.iso` and `duetos-release-audit.iso` all build with `DUETOS_BOOT_SELFTESTS=ON`, so installing one under KVM, VMware or Hyper-V still persists 64 KiB / t=2 Argon2id and 1000-iteration PBKDF2 records (GAP). They are re-hashed on the first login under a production image (`PasswordHashBelowDefaults`). Fix: narrow the gate to TCG only or to the auth self-test window.
+- Password KDF memory: resolved by L20-crypto-auth-hardening (OD #7) — `kArgon2idMaxMemKib = 65536`, page-backed 4 KiB frame matrix in `argon2id.cpp`, default 64 MiB / t=3 with a 16 MiB / t=2 floor under boot-self-test hypervisors or `< 128 MiB` free RAM (never lower).
+- KDF cheap profile gate: `kBootSelfTests && IsEmulator()`. The published `duetos-debug.iso`, `duetos-debug-fast.iso` and `duetos-release-audit.iso` all build with `DUETOS_BOOT_SELFTESTS=ON`, so installing one under KVM, VMware or Hyper-V persists the 16 MiB / t=2 Argon2id floor and 1000-iteration PBKDF2 records (GAP). They are re-hashed on the first login under a production image (`PasswordHashBelowDefaults`). Fix: narrow the gate to TCG only or to the auth self-test window.
 - NTP residuals (LSEC-sec-crypto): the era pivot plus `NtpStepAllowed` runs when the time is applied, not in `NtpOnUdp`, so an on-path responder can win the race with a far-future reply and the genuine answer to that query is lost (one-shot, fail-closed denial of service). When the RTC is below the release floor `NtpStepAllowed` accepts anything up to floor+2^32 s (about year 2162); later SNTP steps are then outside 48 h, so the clock stays wrong and certificates read as expired until an admin sets it by hand. Neither is a trust bypass.
-- DRSH authentication: the PBKDF2-PSK handshake is still to be replaced by SPAKE2+ (owner decision 8); the frame layer is already v2 (direction + sequence bound into the MAC).
+- DRSH authentication: resolved by L20-crypto-auth-hardening (OD #8) — DRSH v3 (`0x0003`) uses RFC 9383 `SPAKE2+-P256-SHA256-HKDF-SHA256-HMAC-SHA256` with `kDrshPbkdfIters = 100000`, per-peer lockout, and legacy v2 disabled by default.
 
 ### Win32 userland follow-ups (LG-win32-userland-libs, added 2026-12-19)
 

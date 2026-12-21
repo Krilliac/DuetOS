@@ -523,8 +523,15 @@ void TestRefusalText()
 
 } // namespace
 
+namespace duetos::security
+{
+void SetHostTestArgon2idProfile(u32 memory_kib, u32 time_cost); // password_hash.cpp, DUETOS_HOST_TEST only
+}
+
 int main()
 {
+    // Exercises desktop logout channel/generation rules, not Argon2id cost policy.
+    duetos::security::SetHostTestArgon2idProfile(16u, 1u);
     TestSettingsLogoutRefusesSerialSession();
     TestSettingsLogoutRefusesRemoteSession();
     TestSettingsLogoutEndsLocalSession();

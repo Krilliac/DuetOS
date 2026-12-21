@@ -1627,28 +1627,37 @@ void TerminalReset()
 
 void TerminalResetForLogout()
 {
-    // GAP: only the visible state is scrubbed here. The shell task behind the
-    // desktop Terminal keeps its cwd across a user switch - revisit with a
-    // per-session shell task. Command history, the edit buffer and the
-    // session-owned env / aliases are wiped by login.cpp
-    // (ShellHistorySecureWipe) on every desktop handover, logout and
-    // Ctrl+Alt+K, not by this hook.
-    // GAP: a session bound to a PTY master or with a usershell attached
-    // (pty_master / usershell_*) keeps that binding and its process: the
-    // previous user's program stays attached to the tab and its later output
-    // is drawn for the next user - revisit by detaching and ending
-    // session-owned PTYs at handover.
+    // GAP: only the visible state and session PTY bindings are scrubbed here.
+    // The shared kernel shell task behind the desktop Terminal keeps its cwd
+    // across a user switch - revisit with a per-session shell task. Command
+    // history, the edit buffer and the session-owned env / aliases are wiped
+    // by login.cpp (ShellHistorySecureWipe) on every desktop handover, logout
+    // and Ctrl+Alt+K, not by this hook.
     for (u32 i = 0; i < kMaxTerminalSessions; ++i)
     {
         SessionState& s = g_sessions[i];
+        // Detach any usershell slave and close owned PTY masters so the next
+        // user never sees late output from or sends input to the prior user's
+        // PTY-backed program.
+        if (s.pty_master.IsValid() || s.usershell_attached || s.usershell_slave.IsValid())
+            ClearPtyBinding(s, /*close_if_owned=*/true);
         // Volatile byte stores: the compiler may not drop the scrub as dead,
-        // and the ring contents (not only its counters) are wiped.
+        // and the ring/parser buffers (not only their counters) are wiped.
         volatile u8* grid = reinterpret_cast<volatile u8*>(s.grid);
         for (u32 b = 0; b < sizeof(s.grid); ++b)
             grid[b] = 0;
         volatile u8* ring = reinterpret_cast<volatile u8*>(s.scrollback);
         for (u32 b = 0; b < sizeof(s.scrollback); ++b)
             ring[b] = 0;
+        volatile u8* osc = reinterpret_cast<volatile u8*>(s.parser.osc_buf);
+        for (u32 b = 0; b < sizeof(s.parser.osc_buf); ++b)
+            osc[b] = 0;
+        volatile u8* ubuf = reinterpret_cast<volatile u8*>(s.parser.utf8_buf);
+        for (u32 b = 0; b < sizeof(s.parser.utf8_buf); ++b)
+            ubuf[b] = 0;
+        volatile u8* params = reinterpret_cast<volatile u8*>(s.parser.params);
+        for (u32 b = 0; b < sizeof(s.parser.params); ++b)
+            params[b] = 0;
         ResetSessionState(s);
     }
 }

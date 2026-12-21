@@ -297,7 +297,8 @@ inline constexpr duetos::u32 kCetNotAnIdtVector = 0xFFFFFFFFu;
 /// Audit every ring-0 entry the CPU reaches by a far transfer, where
 /// IA32_S_CET.ENDBR_EN demands an ENDBR64 landing pad: all 256
 /// `isr_stub_table` targets, `isr_spurious` (LAPIC SVR vector), the
-/// SYSCALL entry `linux_syscall_entry` (MSR_LSTAR) and the NT entry
+/// SYSCALL entry `linux_syscall_entry` (MSR_LSTAR), the compat-mode SYSCALL
+/// refuse stub `cstar_compat_syscall_entry` (MSR_CSTAR) and the NT entry
 /// `nt_syscall_entry`. Reads kernel text only; touches no MSR, CR or
 /// global state, so any CPU may call it at any time after the image is
 /// mapped. CetEnable refuses IBT unless `missing == 0`.

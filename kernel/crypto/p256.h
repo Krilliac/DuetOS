@@ -30,4 +30,17 @@ bool P256PublicKey(const u8 priv[32], u8 pub[65]);
 /// curve point. Secret temporaries are wiped on every exit.
 bool P256Ecdh(const u8 priv[32], const u8 peer[65], u8 shared_x[32]);
 
+/// Constant-time reduction of a 40-byte big-endian integer modulo the group order n.
+void P256ScalarReduce40(const u8 in[40], u8 out[32]);
+
+/// out = scalar * point (uncompressed). Returns false when `scalar` is not in [1, n-1], `point` is invalid, or the
+/// result is the point at infinity. Secret temporaries are wiped on every exit.
+bool P256PointMul(const u8 scalar[32], const u8 point[65], u8 out[65]);
+
+/// out = a + b (uncompressed). Returns false if either point is invalid or the sum is the point at infinity.
+bool P256PointAdd(const u8 a[65], const u8 b[65], u8 out[65]);
+
+/// out = a - b (uncompressed). Returns false if either point is invalid or the difference is the point at infinity.
+bool P256PointSub(const u8 a[65], const u8 b[65], u8 out[65]);
+
 } // namespace duetos::crypto

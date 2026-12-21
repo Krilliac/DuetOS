@@ -51,8 +51,9 @@
  *     re-provision does it;
  *   - a missing AUTH.DUE with the counter past counter_base reads as
  *     RolledBack (SealEpochDecide), never as a fresh start.
- * Provisioning writes SEALKEY.DAT only when it is absent and nothing ever
- * rewrites it, so counter_bound cannot flip on a live install.
+ * Provisioning writes SEALKEY.DAT only when it is absent; best-effort
+ * passphrase KDF re-wrap preserves counter_bound (false in passphrase mode),
+ * so counter_bound cannot flip on a live install.
  * Limits (wiki/security/Sealing.md "Known limits"): with no TPM, or the TPM
  * disabled in firmware, nothing anchors the files. Anyone who can use this
  * TPM's owner hierarchy (an empty owner password: another OS booted here)
@@ -97,19 +98,19 @@ inline constexpr u32 kVolumeIdBytes = 16;
 /// it needs the slice-7 re-seal.
 inline constexpr u32 kSealPcrMask = (1u << 0) | (1u << 2) | (1u << 4) | (1u << 7) | (1u << 10);
 
-/// Passphrase KDF (Argon2id, RFC 9106). The kernel's Argon2id is capped at
-/// 1 MiB (argon2id.h kArgon2idMaxMemKib); with memory fixed at that cap the
-/// pass count carries the cost. Decode accepts the floors below and nothing
-/// above the ceilings, so a crafted file can neither weaken nor stall it.
-/// GAP: 1 MiB is far below RFC 9106's 64 MiB+ recommendation, so an offline
-/// attacker holding a copy of SEALKEY.DAT guesses passphrases cheaply on
-/// GPUs (the per-boot attempt limit does nothing offline) - revisit when
-/// argon2id.cpp gets a larger memory cap; the decode ceiling then follows.
-inline constexpr u32 kPassKdfMemoryKib = 1024;
-inline constexpr u32 kPassKdfTimeCost = 8;
+/// Passphrase KDF (Argon2id, RFC 9106; Owner Decision #7).
+/// Default is 64 MiB (65536 KiB) / t=3 / p=1 via the page-backed matrix in
+/// argon2id.cpp; under a boot-self-test hypervisor build or low RAM
+/// (< 128 MiB free) the floor is 16 MiB (16384 KiB), never lower.
+/// Decode accepts legacy 1024 KiB / t>=3 files so they still unlock and
+/// re-wrap upward on unlock via SealKeyUnlock; crafted files outside the
+/// [min, max] bounds are rejected.
+inline constexpr u32 kPassKdfMemoryKib = 65536;
+inline constexpr u32 kPassKdfFloorMemoryKib = 16384;
+inline constexpr u32 kPassKdfTimeCost = 3;
 inline constexpr u32 kPassKdfParallelism = 1;
 inline constexpr u32 kPassKdfMinMemoryKib = 1024;
-inline constexpr u32 kPassKdfMinTimeCost = 8;
+inline constexpr u32 kPassKdfMinTimeCost = 3;
 inline constexpr u32 kPassKdfMaxTimeCost = 32;
 inline constexpr u32 kPassSaltBytes = 16;
 inline constexpr u32 kPassphraseMinChars = 8;
@@ -211,6 +212,10 @@ struct SealPlatform
     /// refuses a downgraded key file lacking kFlagRbacCounterBound.
     drivers::tpm::TpmNvError (*rbac_counter_ensure)(void* ctx, u64* out_value) = nullptr;
     drivers::tpm::TpmNvError (*rbac_counter_read)(void* ctx, u64* out_value) = nullptr;
+    /// Optional: target Argon2id memory (KiB) for passphrase-mode provisioning
+    /// and re-wrap. Clamped to [kPassKdfFloorMemoryKib, kArgon2idMaxMemKib].
+    /// Defaults to kPassKdfMemoryKib when null.
+    u32 (*pass_kdf_target_memory_kib)(void* ctx) = nullptr;
 };
 
 // --- Key derivation -------------------------------------------------------

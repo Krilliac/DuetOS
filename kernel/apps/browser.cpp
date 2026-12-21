@@ -10,12 +10,14 @@
 #include "drivers/video/app_widgets/app_toolbar.h"
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/dialog.h"
 #include "drivers/video/font8x8.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
 #include "drivers/video/scrollbar.h"
 #include "drivers/video/theme.h"
 #include "fs/fat32.h"
+#include "fs/system_reserved.h"
 #include "mm/kheap.h"
 #include "net/cookies.h"
 #include "net/http.h"
@@ -705,6 +707,11 @@ constinit u32 g_priv_epoch = 0;
 // brokered fetch owned fetch_in_flight. CompositorLock-protected; BrowserTick
 // performs the reload once the token is free.
 constinit bool g_priv_reload_pending = false;
+// A logout that landed while fetch_in_flight was owned (e.g. a parked
+// privileged net.fetch). Authority and non-DOM user data are scrubbed at once,
+// while tab runtimes / JS contexts stay alive until the suspended call unwinds.
+constinit bool g_logout_teardown_pending = false;
+void CompleteDeferredLogoutTeardownLocked();
 // Full-width warning ribbon height, painted under the toolbar ONLY while
 // armed (no layout shift when disarmed — chrome is byte-for-byte as today).
 constexpr u32 kPrivRibbonH = 22U;
@@ -1346,15 +1353,6 @@ void HistoryPush(const char* url)
 // Bookmarks load / save.
 // ---------------------------------------------------------------
 
-// The session user's own bookmark file (or its .TMP sibling). False without
-// a Local desktop session.
-bool BookmarkPath(bool temp, char* out, u32 cap)
-{
-    char user[core::kAuthNameMax];
-    return user_scope::DesktopSessionUser(user, sizeof(user)) &&
-           user_scope::UserScopedPath(kBookmarkDir, user, temp, out, cap);
-}
-
 void RescanBookmarks()
 {
     namespace fat = fs::fat32;
@@ -1362,9 +1360,12 @@ void RescanBookmarks()
     if (v == nullptr)
         return;
     g_state.bookmark_count = 0;
+    char user[core::kAuthNameMax];
     char path[user_scope::kUserScopePathCap];
-    if (!BookmarkPath(false, path, sizeof(path)))
+    if (!user_scope::DesktopSessionUser(user, sizeof(user)) ||
+        !user_scope::UserScopedPath(kBookmarkDir, user, false, path, sizeof(path)))
         return; // no Local desktop session: no per-user file to read
+    (void)user_scope::RecoverFatBackup(path);
     fat::DirEntry e;
     if (!fat::Fat32LookupPath(v, path, &e))
         return;
@@ -1374,7 +1375,7 @@ void RescanBookmarks()
     // the kernel stack small. Cap reads to whatever the live
     // bookmark roster could possibly need plus slack for stray
     // newlines / comments.
-    constexpr u64 kBufBytes = static_cast<u64>(kBookmarkCap) * (kUrlCap + 4);
+    constexpr u64 kBufBytes = static_cast<u64>(kBookmarkCap) * (kUrlCap + 4) + 128u;
     char* tmp = static_cast<char*>(mm::KMalloc(kBufBytes));
     if (tmp == nullptr)
         return;
@@ -1385,19 +1386,28 @@ void RescanBookmarks()
         mm::KFree(tmp);
         return;
     }
-    u32 line_start = 0;
-    for (u32 i = 0; i < static_cast<u32>(n) && g_state.bookmark_count < kBookmarkCap; ++i)
+    const char* body = nullptr;
+    u32 body_len = 0u;
+    bool had_hdr = false;
+    if (!user_scope::VerifyAndStripDocOwner(user, tmp, static_cast<u32>(n), &body, &body_len, &had_hdr))
     {
-        if (tmp[i] == '\n' || i == static_cast<u32>(n) - 1)
+        KLOG_WARN("apps/browser", "bookmarks owner mismatch; refusing load");
+        mm::KFree(tmp);
+        return;
+    }
+    u32 line_start = 0;
+    for (u32 i = 0; i < body_len && g_state.bookmark_count < kBookmarkCap; ++i)
+    {
+        if (body[i] == '\n' || i == body_len - 1u)
         {
-            const u32 end = (tmp[i] == '\n') ? i : i + 1;
+            const u32 end = (body[i] == '\n') ? i : i + 1u;
             const u32 len = end - line_start;
             if (len > 0 && len + 1 < kUrlCap)
             {
                 u32 j = 0;
                 for (; j < len; ++j)
                 {
-                    g_state.bookmarks[g_state.bookmark_count][j] = tmp[line_start + j];
+                    g_state.bookmarks[g_state.bookmark_count][j] = body[line_start + j];
                 }
                 g_state.bookmarks[g_state.bookmark_count][j] = '\0';
                 if (g_state.bookmarks[g_state.bookmark_count][0] != '\0' &&
@@ -1436,17 +1446,29 @@ void SaveBookmarks()
         StatusSet("no desktop session; bookmarks not saved");
         return;
     }
-    // GAP: per-user files are separate, not private - FAT32 has no per-file
-    // owner, so any desktop user can open another user's BOOKMARK/<8 hex>.TXT
-    // from Files, and two account names with the same FNV-1a 32 hash share a
-    // file - revisit with a native FS that carries owners.
-    // 32 * 260 = ~8 KiB — heap-allocate so the kernel stack
-    // (which is intentionally small) doesn't carry it.
-    constexpr u64 kBufBytes = static_cast<u64>(kBookmarkCap) * (kUrlCap + 4);
+    if (!user_scope::RecoverFatBackup(dst))
+    {
+        StatusSet("bookmarks backup recovery failed; not saved");
+        return;
+    }
+    if (!user_scope::CheckExistingDocOwner(dst, user))
+    {
+        StatusSet("bookmarks owner mismatch; not saved");
+        return;
+    }
+    // 32 * 260 + owner header — heap-allocate so the kernel stack stays small.
+    constexpr u64 kBufBytes =
+        static_cast<u64>(kBookmarkCap) * (kUrlCap + 4) + user_scope::kOwnerHeaderPrefixLen + core::kAuthNameMax + 4u;
     char* buf = static_cast<char*>(mm::KMalloc(kBufBytes));
     if (buf == nullptr)
         return;
     u32 off = 0;
+    for (u32 i = 0; i < user_scope::kOwnerHeaderPrefixLen && off + 1 < kBufBytes; ++i)
+        buf[off++] = user_scope::kOwnerHeaderPrefix[i];
+    for (u32 i = 0; user[i] != '\0' && off + 1 < kBufBytes; ++i)
+        buf[off++] = user[i];
+    if (off + 1 < kBufBytes)
+        buf[off++] = '\n';
     for (u32 i = 0; i < g_state.bookmark_count; ++i)
     {
         const char* u = g_state.bookmarks[i];
@@ -1509,6 +1531,8 @@ u32 NextDownloadIndex(const fs::fat32::Volume* v)
     return (max_idx + 1 > 9999) ? 0 : (max_idx + 1);
 }
 
+bool SaveDownloadAs(const u8* data, u32 len, const char* filename, const char* source_url = nullptr);
+
 void SaveDownload()
 {
     namespace fat = fs::fat32;
@@ -1542,17 +1566,7 @@ void SaveDownload()
     path[8] = 'T';
     path[9] = 'M';
     path[10] = '\0';
-    const i64 rc = fat::Fat32CreateAtPath(v, path, g_state.body, g_state.body_len);
-    if (rc < 0)
-    {
-        StatusSet("save: write failed");
-    }
-    else
-    {
-        g_downloads.Record(path, g_state.url, g_state.body_len, true);
-        StatusSet("saved: ");
-        StrAppend(g_state.status, kStatusCap, path);
-    }
+    (void)SaveDownloadAs(reinterpret_cast<const u8*>(g_state.body), g_state.body_len, path, g_state.url);
 }
 
 // ---------------------------------------------------------------
@@ -1811,31 +1825,304 @@ void DeriveDownloadFilename(const char* url, const char* content_type, const cha
     out[o] = '\0';
 }
 
-// Write `len` raw response bytes to FAT32 root under `filename`.
-// Replaces an existing entry (the DLxxxx counter usually makes this a
-// fresh name, but a Content-Disposition / URL-derived name can repeat).
-// Returns true on success and sets g_state.status accordingly.
-bool SaveDownloadAs(const u8* data, u32 len, const char* filename)
+constexpr const char kDownloadDir[] = "DOWNLOAD";
+
+bool ReservedNameMatchCi(const char* name, const char* reserved)
+{
+    auto up = [](char c) { return (c >= 'a' && c <= 'z') ? static_cast<char>(c - ('a' - 'A')) : c; };
+    u32 i = 0;
+    while (reserved[i] != '\0')
+    {
+        if (name[i] == '\0' || up(name[i]) != up(reserved[i]))
+            return false;
+        ++i;
+    }
+    const char next = name[i];
+    return next == '\0' || next == '.' || next == '~' || next == ' ';
+}
+
+bool IsReservedDownloadLeaf(const char* name)
+{
+    if (name == nullptr || name[0] == '\0' || name[0] == '.' || name[0] == ' ')
+        return true;
+    u32 len = 0;
+    for (; name[len] != '\0'; ++len)
+    {
+        const u8 c = static_cast<u8>(name[len]);
+        if (c < 0x20u || c == 0x7Fu)
+            return true;
+        switch (name[len])
+        {
+        case '/':
+        case '\\':
+        case ':':
+        case '*':
+        case '?':
+        case '"':
+        case '<':
+        case '>':
+        case '|':
+            return true;
+        default:
+            break;
+        }
+    }
+    if (len == 0u || name[len - 1u] == '.' || name[len - 1u] == ' ')
+        return true;
+    static constexpr const char* kExtraReserved[] = {
+        "COOKIES.TXT", "COOKIES.TMP", "COOKIES.BAK", "SESSION.CFG", "SESSION.TMP", "SESSION.BAK", "COOKIES", "SESSION",
+    };
+    for (const char* r : kExtraReserved)
+    {
+        if (ReservedNameMatchCi(name, r))
+            return true;
+    }
+    for (const char* r : duetos::fs::kSystemReservedRootFiles)
+    {
+        if (ReservedNameMatchCi(name, r))
+            return true;
+    }
+    return false;
+}
+
+bool BuildUserDownloadDir(const char* user, char* out, u32 cap)
+{
+    if (user == nullptr || user[0] == '\0' || out == nullptr || cap < 26u)
+        return false;
+    u8 digest[duetos::crypto::kSha256DigestBytes] = {};
+    duetos::crypto::Sha256Hash(reinterpret_cast<const u8*>(user), StrLen(user), digest);
+    constexpr char kHex[] = "0123456789ABCDEF";
+    StrCopyCap(out, cap, "DOWNLOAD/");
+    u32 o = StrLen(out);
+    for (u32 i = 0u; i < 8u && o + 2u < cap; ++i)
+    {
+        out[o++] = kHex[(digest[i] >> 4u) & 0xFu];
+        out[o++] = kHex[digest[i] & 0xFu];
+    }
+    out[o] = '\0';
+    return true;
+}
+
+bool JoinDirAndLeaf(const char* dir, const char* leaf, char* out, u32 cap)
+{
+    const u32 dlen = StrLen(dir);
+    const u32 llen = StrLen(leaf);
+    if (dlen == 0u || llen == 0u || dlen + 1u + llen + 1u > cap)
+        return false;
+    u32 o = 0;
+    for (u32 i = 0; i < dlen; ++i)
+        out[o++] = dir[i];
+    out[o++] = '/';
+    for (u32 i = 0; i < llen; ++i)
+        out[o++] = leaf[i];
+    out[o] = '\0';
+    return true;
+}
+
+bool SaveDownloadToDir(const fs::fat32::Volume* v, const char* dir, const u8* data, u32 len, const char* filename,
+                       char* out_leaf, u32 leaf_cap)
 {
     namespace fat = fs::fat32;
+    if (v == nullptr || dir == nullptr || dir[0] == '\0' || IsReservedDownloadLeaf(filename) || out_leaf == nullptr ||
+        leaf_cap < 8u)
+        return false;
+    fat::DirEntry dir_probe{};
+    if (!fat::Fat32LookupPath(v, dir, &dir_probe) && !fat::Fat32MkdirAtPath(v, dir))
+        return false;
+
+    const u32 flen = StrLen(filename);
+    u32 dot = flen;
+    for (u32 i = 0; i < flen; ++i)
+        if (filename[i] == '.')
+            dot = i;
+    const u32 ext_len = (dot < flen) ? (flen - dot) : 0u;
+
+    char full[128];
+    char cand[68];
+    for (u32 attempt = 0u; attempt < 1000u; ++attempt)
+    {
+        if (attempt == 0u)
+        {
+            StrCopyCap(cand, sizeof(cand), filename);
+        }
+        else
+        {
+            char sfx[8];
+            u32 sn = 0;
+            sfx[sn++] = '-';
+            u32 tmp = attempt;
+            char digits[4];
+            u32 dn = 0;
+            do
+            {
+                digits[dn++] = static_cast<char>('0' + (tmp % 10u));
+                tmp /= 10u;
+            } while (tmp > 0u && dn < 4u);
+            while (dn > 0u)
+                sfx[sn++] = digits[--dn];
+            sfx[sn] = '\0';
+            if (sn + ext_len + 2u >= sizeof(cand))
+                return false;
+            const u32 max_stem = static_cast<u32>(sizeof(cand)) - 1u - sn - ext_len;
+            const u32 stem_keep = (dot < max_stem) ? dot : max_stem;
+            u32 o = 0;
+            for (u32 i = 0; i < stem_keep; ++i)
+                cand[o++] = filename[i];
+            for (u32 i = 0; i < sn; ++i)
+                cand[o++] = sfx[i];
+            for (u32 i = dot; i < flen; ++i)
+                cand[o++] = filename[i];
+            cand[o] = '\0';
+        }
+        if (IsReservedDownloadLeaf(cand) || !JoinDirAndLeaf(dir, cand, full, sizeof(full)))
+            return false;
+        fat::DirEntry probe{};
+        if (fat::Fat32LookupPath(v, full, &probe))
+            continue;
+        const i64 rc = fat::Fat32CreateAtPath(v, full, data, len);
+        if (rc >= 0)
+        {
+            StrCopyCap(out_leaf, leaf_cap, cand);
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool SaveDownloadAs(const u8* data, u32 len, const char* filename, const char* source_url)
+{
+    namespace fat = fs::fat32;
+    if (!core::AuthLocalConsoleIsAdmin())
+    {
+        StatusSet("download: admin required");
+        return false;
+    }
+    if (IsReservedDownloadLeaf(filename))
+    {
+        StatusSet("download: reserved filename refused");
+        return false;
+    }
+    char user[core::kAuthNameMax];
+    char user_dir[32];
+    if (!user_scope::DesktopSessionUserBound(user, sizeof(user)) ||
+        !BuildUserDownloadDir(user, user_dir, sizeof(user_dir)))
+    {
+        StatusSet("download: no desktop session");
+        return false;
+    }
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
     {
         StatusSet("download: no FAT32 volume");
         return false;
     }
-    fat::DirEntry probe;
-    if (fat::Fat32LookupPath(v, filename, &probe))
-        fat::Fat32DeleteAtPath(v, filename);
-    const i64 rc = fat::Fat32CreateAtPath(v, filename, data, len);
-    if (rc < 0)
+    if (!user_scope::EnsureFatDir(kDownloadDir))
+    {
+        StatusSet("download: cannot create DOWNLOAD dir");
+        return false;
+    }
+    char saved_leaf[68] = {};
+    if (!SaveDownloadToDir(v, user_dir, data, len, filename, saved_leaf, sizeof(saved_leaf)))
     {
         StatusSet("download: write failed");
         return false;
     }
-    g_downloads.Record(filename, g_state.url, len, true);
+    g_downloads.Record(saved_leaf, (source_url != nullptr) ? source_url : g_state.url, len, true);
     StatusSet("Downloaded: ");
-    StrAppend(g_state.status, kStatusCap, filename);
+    StrAppend(g_state.status, kStatusCap, saved_leaf);
+    return true;
+}
+
+struct PendingDownload
+{
+    u8* data;
+    u32 len;
+    u32 epoch;
+    char filename[68];
+    char url[kUrlCap];
+    bool active;
+};
+constinit PendingDownload g_pending_dl = {};
+constinit char g_pending_dl_body[128] = {};
+
+void CancelPendingDownloadLocked()
+{
+    const bool was_active = g_pending_dl.active;
+    if (g_pending_dl.data != nullptr)
+    {
+        duetos::crypto::VolatileZero(g_pending_dl.data, g_pending_dl.len);
+        mm::KFree(g_pending_dl.data);
+    }
+    duetos::crypto::VolatileZero(&g_pending_dl, sizeof(g_pending_dl));
+    duetos::crypto::VolatileZero(g_pending_dl_body, sizeof(g_pending_dl_body));
+    if (was_active)
+        duetos::drivers::video::DialogDismiss();
+}
+
+void OnDownloadConfirm(duetos::drivers::video::DialogResult r, const char* /*text*/, void* /*user*/)
+{
+    duetos::drivers::video::CompositorLock();
+    if (!g_pending_dl.active)
+    {
+        duetos::drivers::video::CompositorUnlock();
+        return;
+    }
+    PendingDownload pd = g_pending_dl;
+    duetos::crypto::VolatileZero(&g_pending_dl, sizeof(g_pending_dl));
+    duetos::crypto::VolatileZero(g_pending_dl_body, sizeof(g_pending_dl_body));
+    if (r == duetos::drivers::video::DialogResult::Ok && FetchEpochCurrentLocked(pd.epoch))
+    {
+        (void)SaveDownloadAs(pd.data, pd.len, pd.filename, pd.url);
+    }
+    else if (FetchEpochCurrentLocked(pd.epoch))
+    {
+        StatusSet("Download cancelled");
+    }
+    if (pd.data != nullptr)
+    {
+        duetos::crypto::VolatileZero(pd.data, pd.len);
+        mm::KFree(pd.data);
+    }
+    duetos::crypto::VolatileZero(&pd, sizeof(pd));
+    duetos::drivers::video::CompositorUnlock();
+}
+
+// Returns true iff ownership of `raw` was transferred to g_pending_dl.
+bool QueueDownloadConfirm(u8* raw, u32 got, const char* filename, u32 epoch, const char* source_url)
+{
+    if (!core::AuthLocalConsoleIsAdmin())
+    {
+        StatusSet("download refused: admin required");
+        return false;
+    }
+    if (IsReservedDownloadLeaf(filename))
+    {
+        StatusSet("download refused: reserved filename");
+        return false;
+    }
+    if (g_pending_dl.active)
+    {
+        StatusSet("download busy: confirm or cancel existing prompt");
+        return false;
+    }
+    StrCopyCap(g_pending_dl_body, sizeof(g_pending_dl_body), "Save download: ");
+    StrAppend(g_pending_dl_body, sizeof(g_pending_dl_body), filename);
+    g_pending_dl.data = raw;
+    g_pending_dl.len = got;
+    g_pending_dl.epoch = epoch;
+    StrCopyCap(g_pending_dl.filename, sizeof(g_pending_dl.filename), filename);
+    StrCopyCap(g_pending_dl.url, sizeof(g_pending_dl.url), (source_url != nullptr) ? source_url : "");
+    g_pending_dl.active = true;
+    if (!duetos::drivers::video::MessageBoxOpen("BROWSER DOWNLOAD", g_pending_dl_body, OnDownloadConfirm, nullptr,
+                                                "Save", "Cancel"))
+    {
+        duetos::crypto::VolatileZero(&g_pending_dl, sizeof(g_pending_dl));
+        duetos::crypto::VolatileZero(g_pending_dl_body, sizeof(g_pending_dl_body));
+        StatusSet("download blocked: dialog active");
+        return false;
+    }
+    StatusSet("Download awaiting confirmation...");
     return true;
 }
 
@@ -2424,21 +2711,20 @@ struct CookieCtx
     bool have_hop = false;
     bool hop_https = false;
     char hop_host[net::http::kMaxHostLen] = {};
+    u64 jar_epoch = 0;
 };
 
 void OnSetCookie(const char* header_value, void* ctx)
 {
     CookieCtx* cc = static_cast<CookieCtx*>(ctx);
     // A fetch the previous session started can finish after the desktop
-    // changed hands (gate admission or a shell `su` cleared the jar): its
-    // Set-Cookie belongs to that session, so it never reaches the jar the
-    // next session uses and FetchUrl persists.
-    // GAP: the check and the jar insert are not one step; a session change
-    // landing between them still keeps that one cookie - revisit with a
-    // per-session cookie jar in net/cookies.cpp.
+    // changed hands (gate admission or a shell `su` cleared the jar). Re-check
+    // auth generation and enforce the cookie jar epoch inside g_jar_lock so a
+    // session change between check and insert still drops the cookie.
     if (core::AuthCurrentSession().generation != cc->session_generation)
         return;
-    net::CookieSetFromHeader(cc->host, cc->path, header_value, cc->now, cc->https, cc->same_site, cc->top_level_nav);
+    (void)net::CookieSetFromHeaderIfEpoch(cc->jar_epoch, cc->host, cc->path, header_value, cc->now, cc->https,
+                                          cc->same_site, cc->top_level_nav);
 }
 
 // Per-hop Cookie provider (http.h HttpCookieProvider). HttpRequest calls
@@ -2552,6 +2838,9 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
     const i64 now = NowUnix();
     const u64 now_sec = (now > 0) ? static_cast<u64>(now) : 0u;
     const u64 session_generation = core::AuthCurrentSession().generation;
+    const u64 jar_epoch = net::CookieJarEpoch();
+    if (core::AuthCurrentSession().generation != session_generation)
+        return FetchStatus::HttpError;
 
     // The Cookie request header is built from the jar per hop by
     // BuildHopCookies. Secure cookies ride only over TLS; Strict/Lax
@@ -2559,6 +2848,7 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
     // navigation).
     const bool same_site = FetchIsSameSite(site, p);
     CookieCtx cookie_ctx{p.host, p.path, now, p.scheme_https, same_site, site.top_level_nav, session_generation};
+    cookie_ctx.jar_epoch = jar_epoch;
     RedirectTracker redirects{};
 
     net::http::HttpRequestSpec spec{};
@@ -2683,8 +2973,10 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
             StrCopyCap(cd_out, cd_cap, cd);
     }
 
-    // Persist any cookies the response set.
-    net::CookieJarSave();
+    // Persist any cookies the response set only if the session and cookie jar
+    // epoch did not change while this fetch ran.
+    if (core::AuthCurrentSession().generation == session_generation && net::CookieJarEpoch() == jar_epoch)
+        net::CookieJarSave();
     return FetchStatus::Ok;
 }
 
@@ -2697,6 +2989,8 @@ void ReleaseFetchInFlight()
 {
     duetos::drivers::video::CompositorLock();
     g_state.fetch_in_flight = false;
+    if (g_logout_teardown_pending)
+        CompleteDeferredLogoutTeardownLocked();
     duetos::drivers::video::CompositorUnlock();
 }
 
@@ -3794,6 +4088,8 @@ void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w,
         // millisecond clock BrowserTick is later fed with.
         duetos::web::JsDomContextSetClock(ctx, duetos::time::MonotonicNs() / 1000000ull);
         RunScripts(ctx, doc);
+        if (g_logout_teardown_pending)
+            return;
         duetos::web::JsDomContextConsumeDirty(ctx);
         g_state.page_ctx = ctx;
         g_state.page_doc = doc;
@@ -4077,22 +4373,26 @@ void DoFetch(const char* url_arg)
     // header-driven only, and the body is capped at kHttpResponseCap.
     if (ShouldDownload(content_type, content_disp))
     {
+        if (!(code >= 200u && code < 300u))
+        {
+            StatusSet("download skipped (non-2xx response)");
+            SaveActiveTabRuntime(active_tab_id);
+            duetos::drivers::video::CompositorUnlock();
+            mm::KFree(raw);
+            return;
+        }
         namespace fat = fs::fat32;
         const fat::Volume* dlv = fat::Fat32Volume(0);
         const u32 dl_index = (dlv != nullptr) ? NextDownloadIndex(dlv) : 0;
         char filename[68]; // room for long filenames (stem 52 + '.' + ext 12 + NUL)
         DeriveDownloadFilename(effective_url, content_type, content_disp, dl_index, filename, sizeof(filename));
-        // Still under the CompositorLock + epoch check taken above: the
-        // download is saved (and recorded against g_state.url) only while the
-        // navigation belongs to the live session.
-        SaveDownloadAs(raw, got, filename);
-        // Record the navigation; do NOT RenderPage (status already set
-        // by SaveDownloadAs to "Downloaded: <name>").
+        const bool queued = QueueDownloadConfirm(raw, got, filename, epoch, effective_url);
         if (!is_history_replay)
             HistoryPush(effective_url);
         SaveActiveTabRuntime(active_tab_id);
         duetos::drivers::video::CompositorUnlock();
-        mm::KFree(raw);
+        if (!queued)
+            mm::KFree(raw);
         return;
     }
 
@@ -4123,6 +4423,12 @@ void DoFetch(const char* url_arg)
         // nothing — it paints this display list at the live scroll offset.
         const u32 vw = (g_state.render_viewport_w != 0) ? g_state.render_viewport_w : 640;
         RenderPage(g_state.body, g_state.body_len, effective_url, vw, ImagePrewarm::Queue);
+        if (!FetchEpochCurrentLocked(epoch))
+        {
+            duetos::drivers::video::CompositorUnlock();
+            mm::KFree(raw);
+            return;
+        }
     }
     duetos::drivers::video::CompositorUnlock();
 
@@ -5996,7 +6302,14 @@ void ActivateTab(u32 idx, bool save_outgoing_scroll)
 {
     // Never mutate active tab selection or render state while a fetch worker
     // is in flight, preventing tab-strip / g_state / g_priv desync.
-    if (g_state.fetch_in_flight || g_tabs.count == 0 || idx >= g_tabs.count)
+    if (g_state.fetch_in_flight)
+        return;
+    if (g_logout_teardown_pending)
+    {
+        CompleteDeferredLogoutTeardownLocked();
+        return;
+    }
+    if (g_tabs.count == 0 || idx >= g_tabs.count)
         return;
     // Save outgoing tab's full per-tab state (URL, history, scroll offset,
     // layout display list, and JsDomContext) before switching away.
@@ -6060,6 +6373,8 @@ void StartFetch(const char* url)
     g_nav_initiator_pending = nullptr;
     if (g_state.fetch_in_flight)
         return;
+    if (g_logout_teardown_pending)
+        CompleteDeferredLogoutTeardownLocked();
     // A shell `su` / `login` since the cookie jar was bound to the session:
     // drop the previous session's cookies before this request reads them.
     (void)core::LoginDesktopFollowSession();
@@ -6552,16 +6867,33 @@ void HandleUrlEditChar(char c)
 // Off-compositor worker thread for RemoteLlm queries so DNS/TLS never blocks
 // the compositor lock. Remote replies are strictly passive text — they NEVER
 // trigger browser navigation ("navigate:<url>" is local-heuristic-only).
+struct AssistantJob
+{
+    char query[kAssistInputCap];
+    u32 epoch;
+};
+
 void AssistantWorker(void* arg_v)
 {
-    const char* query = static_cast<const char*>(arg_v);
+    AssistantJob* job = static_cast<AssistantJob*>(arg_v);
     char reply[kAssistReplyCap] = {};
-    if (!AssistantRemoteQuery(query, reply, sizeof(reply)))
+    if (!AssistantRemoteQuery(job->query, reply, sizeof(reply)))
     {
-        AssistantRespond(query, reply, sizeof(reply));
+        AssistantRespond(job->query, reply, sizeof(reply));
     }
-    StrCopyCap(g_state.assistant_reply, kAssistReplyCap, reply);
-    g_state.assistant_in_flight = false;
+    duetos::drivers::video::CompositorLock();
+    if (FetchEpochCurrentLocked(job->epoch))
+    {
+        StrCopyCap(g_state.assistant_reply, kAssistReplyCap, reply);
+        g_state.assistant_in_flight = false;
+    }
+    else
+    {
+        duetos::crypto::VolatileZero(reply, sizeof(reply));
+    }
+    duetos::drivers::video::CompositorUnlock();
+    duetos::crypto::VolatileZero(job, sizeof(*job));
+    mm::KFree(job);
     sched::SchedExit();
 }
 
@@ -6590,14 +6922,23 @@ void HandleAssistantEditChar(char c)
                                    g_state.assistant_input[3] == 'n' && g_state.assistant_input[4] == ' ');
         if (!local_intent && AssistantRemoteIsConfigured())
         {
-            StrCopyCap(g_state.assistant_query_buf, kAssistInputCap, g_state.assistant_input);
+            AssistantJob* job = static_cast<AssistantJob*>(mm::KMalloc(sizeof(AssistantJob)));
+            if (job == nullptr)
+            {
+                StrCopyCap(g_state.assistant_reply, kAssistReplyCap, "Error: out of memory starting assistant task.");
+                return;
+            }
+            StrCopyCap(job->query, sizeof(job->query), g_state.assistant_input);
+            job->epoch = g_reset_epoch;
             g_state.assistant_input[0] = '\0';
             g_state.assistant_input_len = 0;
             StrCopyCap(g_state.assistant_reply, kAssistReplyCap, "Thinking...");
             g_state.assistant_in_flight = true;
-            if (sched::SchedCreate(AssistantWorker, g_state.assistant_query_buf, "browser-assist") == nullptr)
+            if (sched::SchedCreate(AssistantWorker, job, "browser-assist") == nullptr)
             {
                 g_state.assistant_in_flight = false;
+                duetos::crypto::VolatileZero(job, sizeof(*job));
+                mm::KFree(job);
                 StrCopyCap(g_state.assistant_reply, kAssistReplyCap, "Error: failed to start assistant task.");
             }
             return;
@@ -7194,6 +7535,8 @@ void BrowserNewTab()
 {
     if (g_state.fetch_in_flight)
         return;
+    if (g_logout_teardown_pending)
+        CompleteDeferredLogoutTeardownLocked();
     if (g_tabs.count > 0 && g_tabs.active < g_tabs.count)
     {
         g_tabs.tabs[g_tabs.active].scrollY = g_state.scroll_y;
@@ -7216,6 +7559,8 @@ void BrowserCloseTab()
 {
     if (g_state.fetch_in_flight || g_tabs.count == 0)
         return;
+    if (g_logout_teardown_pending)
+        CompleteDeferredLogoutTeardownLocked();
     if (g_tabs.count <= 1)
     {
         // Never drop below one tab; reset the sole tab to Home if it has a page.
@@ -7242,6 +7587,8 @@ void BrowserCycleTab(bool reverse)
 {
     if (g_state.fetch_in_flight || g_tabs.count <= 1)
         return;
+    if (g_logout_teardown_pending)
+        CompleteDeferredLogoutTeardownLocked();
     if (g_tabs.active < g_tabs.count)
     {
         g_tabs.tabs[g_tabs.active].scrollY = g_state.scroll_y;
@@ -8175,18 +8522,34 @@ void BrowserSelfTest()
         const fat::Volume* dv = fat::Fat32Volume(0);
         if (dv != nullptr)
         {
-            const DownloadLog saved_downloads = g_downloads;
-            const bool saved = SaveDownloadAs(dlraw, dlgot, dlfn);
-            fat::DirEntry probe;
-            if (!saved || !fat::Fat32LookupPath(dv, dlfn, &probe))
+            // Reserved names and unauthenticated root saves must fail closed.
+            if (SaveDownloadAs(dlraw, dlgot, "COOKIES.TXT") || SaveDownloadAs(dlraw, dlgot, "SESSION.CFG") ||
+                SaveDownloadAs(dlraw, dlgot, "GUARD.DAT"))
                 pass = false;
-            // Status must read "Downloaded: HI.BIN".
-            if (g_state.status[0] != 'D' || g_state.status[1] != 'o' || g_state.status[2] != 'w')
-                pass = false;
-            // Clean up so the live desktop doesn't keep the synthetic file or log entry.
-            if (saved)
-                fat::Fat32DeleteAtPath(dv, dlfn);
-            g_downloads = saved_downloads;
+            fat::DirEntry pre_dl{};
+            const bool pre_dir = fat::Fat32LookupPath(dv, kDownloadDir, &pre_dl);
+            char p1[64] = {};
+            char p2[64] = {};
+            (void)JoinDirAndLeaf(kDownloadDir, dlfn, p1, sizeof(p1));
+            (void)JoinDirAndLeaf(kDownloadDir, "HI-1.BIN", p2, sizeof(p2));
+            if (!fat::Fat32LookupPath(dv, p1, &pre_dl) && !fat::Fat32LookupPath(dv, p2, &pre_dl))
+            {
+                char leaf1[68] = {};
+                char leaf2[68] = {};
+                const bool s1 = SaveDownloadToDir(dv, kDownloadDir, dlraw, dlgot, dlfn, leaf1, sizeof(leaf1));
+                const bool s2 = SaveDownloadToDir(dv, kDownloadDir, dlraw, dlgot, dlfn, leaf2, sizeof(leaf2));
+                fat::DirEntry probe1{};
+                fat::DirEntry probe2{};
+                if (!s1 || !s2 || !StrEqI(leaf1, "HI.BIN") || !StrEqI(leaf2, "HI-1.BIN") ||
+                    !fat::Fat32LookupPath(dv, p1, &probe1) || !fat::Fat32LookupPath(dv, p2, &probe2))
+                    pass = false;
+                if (s2)
+                    fat::Fat32DeleteAtPath(dv, p2);
+                if (s1)
+                    fat::Fat32DeleteAtPath(dv, p1);
+                if (!pre_dir)
+                    fat::Fat32RmdirAtPath(dv, kDownloadDir);
+            }
         }
     }
 
@@ -8842,6 +9205,8 @@ restore:
 void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
 {
     using duetos::drivers::input::kMouseButtonLeft;
+    if (!g_state.fetch_in_flight && g_logout_teardown_pending)
+        CompleteDeferredLogoutTeardownLocked();
     duetos::u32 client_x = 0, client_y = 0, client_w = 0, client_h = 0;
     if (!BrowserClientRect(&client_x, &client_y, &client_w, &client_h))
         return;
@@ -9168,9 +9533,23 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
                 {
                     duetos::web::Node* mutNode = const_cast<duetos::web::Node*>(n);
                     duetos::web::JsDomContextDispatchEvent(g_state.page_ctx, mutNode, "mousedown");
+                    if (g_logout_teardown_pending)
+                    {
+                        CompleteDeferredLogoutTeardownLocked();
+                        return;
+                    }
+                    if (g_state.page_ctx == nullptr)
+                        return;
                     // DispatchClick takes a mutable Node*; the back-ref is
                     // const only to keep layout from mutating it.
                     prevented = duetos::web::JsDomContextDispatchClick(g_state.page_ctx, mutNode);
+                    if (g_logout_teardown_pending)
+                    {
+                        CompleteDeferredLogoutTeardownLocked();
+                        return;
+                    }
+                    if (g_state.page_ctx == nullptr)
+                        return;
                     // If a listener mutated the DOM (textContent/innerHTML/
                     // setAttribute/classList), re-lay-out the retained doc so
                     // the change reaches the screen on the next compose. Safe
@@ -9228,7 +9607,12 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
                 {
                     duetos::web::JsDomContextDispatchEvent(g_state.page_ctx, const_cast<duetos::web::Node*>(n),
                                                            "mouseup");
-                    if (duetos::web::JsDomContextConsumeDirty(g_state.page_ctx))
+                    if (g_logout_teardown_pending)
+                    {
+                        CompleteDeferredLogoutTeardownLocked();
+                        return;
+                    }
+                    if (g_state.page_ctx != nullptr && duetos::web::JsDomContextConsumeDirty(g_state.page_ctx))
                     {
                         (void)RelayoutFromDoc(g_state.page_doc, g_state.render_viewport_w);
                         SaveActiveTabRuntime(ActiveTabHandleId());
@@ -9254,6 +9638,11 @@ bool BrowserTick(duetos::u64 now_ms)
     // it only touches the image cache, under this lock.)
     if (g_state.fetch_in_flight)
         return false;
+    if (g_logout_teardown_pending)
+    {
+        CompleteDeferredLogoutTeardownLocked();
+        return true;
+    }
     // A kill switch landed while fetch_in_flight was owned: re-render sandboxed now.
     if (g_priv_reload_pending)
     {
@@ -9269,13 +9658,25 @@ bool BrowserTick(duetos::u64 now_ms)
     if (MaybeReflowForDockChange())
         repaint = true;
     if (g_state.page_ctx != nullptr && g_state.page_doc != nullptr &&
-        duetos::web::JsDomContextRunTimers(g_state.page_ctx, now_ms) != 0 &&
-        duetos::web::JsDomContextConsumeDirty(g_state.page_ctx))
+        duetos::web::JsDomContextRunTimers(g_state.page_ctx, now_ms) != 0)
     {
-        // Deferred images: never network I/O under the compositor lock.
-        (void)RelayoutFromDoc(g_state.page_doc, g_state.render_viewport_w, ImagePrewarm::Defer);
-        SaveActiveTabRuntime(ActiveTabHandleId());
-        repaint = true;
+        if (g_logout_teardown_pending)
+        {
+            CompleteDeferredLogoutTeardownLocked();
+            return true;
+        }
+        if (duetos::web::JsDomContextConsumeDirty(g_state.page_ctx))
+        {
+            // Deferred images: never network I/O under the compositor lock.
+            (void)RelayoutFromDoc(g_state.page_doc, g_state.render_viewport_w, ImagePrewarm::Defer);
+            SaveActiveTabRuntime(ActiveTabHandleId());
+            repaint = true;
+        }
+    }
+    if (g_logout_teardown_pending)
+    {
+        CompleteDeferredLogoutTeardownLocked();
+        return true;
     }
     // Misses queued by the last paint (ImageLookupFn) go to the worker.
     KickImageFetch();
@@ -9315,22 +9716,10 @@ void ScrubBytes(void* p, u32 n)
         b[i] = 0;
 }
 
-} // namespace
-
-void BrowserResetForLogout()
+void CompleteDeferredLogoutTeardownLocked()
 {
-    // An in-flight navigation belongs to the previous session: ask the worker
-    // to drop its response (it checks stop_requested under the compositor
-    // lock before committing).
-    if (g_state.fetch_in_flight)
-        g_state.stop_requested = true;
-    // Fence every navigation worker that began before this point: its later
-    // status / history / favicon / download writes re-check the epoch under
-    // CompositorLock and are dropped (FetchEpochCurrentLocked).
-    ++g_reset_epoch;
-    // Drop queued image misses and invalidate any image batch still running,
-    // so a job cut for the previous user's page cannot publish after this.
-    ImageFetchCancelLocked();
+    g_logout_teardown_pending = false;
+    g_priv_reload_pending = false;
     // All tabs down to one start-page tab. Every per-tab runtime is wiped
     // (URL, status and history strings, link table), not only released.
     for (u32 i = 0; i < kMaxTabs; ++i)
@@ -9356,23 +9745,62 @@ void BrowserResetForLogout()
         g_tabs.ClearTabFavicon(0);
         g_tabs.tabs[0].scrollY = 0;
     }
-    // ShowBlankTab saves the live state into the surviving tab's runtime, so the
-    // previous user's history and page URL must already be gone by then.
     ScrubBytes(g_state.history, sizeof(g_state.history));
     g_state.history_count = 0;
     g_state.history_idx = 0;
     ScrubBytes(g_images.page_url, sizeof(g_images.page_url));
     ShowBlankTab();
-    // The live page, URL bar, history, bookmarks, links and assistant text.
     ScrubBytes(g_state.url, sizeof(g_state.url));
     g_state.url_len = 0;
     ScrubBytes(g_state.body, sizeof(g_state.body));
     g_state.body_len = 0;
     ScrubBytes(g_state.status, sizeof(g_state.status));
     g_state.status_code = 0;
+    ScrubBytes(g_state.link_rects, sizeof(g_state.link_rects));
+    g_state.link_count = 0;
+    g_state.focus_link = kNoLink;
+}
+
+} // namespace
+
+void BrowserResetForLogout()
+{
+    // Revoke privileged authority immediately regardless of fetch_in_flight.
+    g_priv.Disarm();
+    ++g_priv_epoch;
+    g_priv_confirm = false;
+    g_priv_reload_pending = false;
+    PrivBindingTeardownCurrent();
+
+    // An in-flight navigation or parked brokered fetch belongs to the previous
+    // session: ask the worker to drop its response and fence every later write.
+    if (g_state.fetch_in_flight)
+        g_state.stop_requested = true;
+    ++g_reset_epoch;
+    ImageFetchCancelLocked();
+    CancelPendingDownloadLocked();
+
+    // Scrub download history immediately (dual:s02:4+2).
+    ScrubBytes(&g_downloads, sizeof(g_downloads));
+    g_downloads.Clear();
+
+    // Scrub non-DOM session state immediately so the next user cannot see it
+    // even while a parked fetch unwinds.
+    for (u32 i = 0; i < kMaxTabs; ++i)
+    {
+        ScrubBytes(g_tab_runtimes[i].url, sizeof(g_tab_runtimes[i].url));
+        ScrubBytes(g_tab_runtimes[i].page_url, sizeof(g_tab_runtimes[i].page_url));
+        ScrubBytes(g_tab_runtimes[i].status, sizeof(g_tab_runtimes[i].status));
+        ScrubBytes(g_tab_runtimes[i].history, sizeof(g_tab_runtimes[i].history));
+        ScrubBytes(g_tab_runtimes[i].link_rects, sizeof(g_tab_runtimes[i].link_rects));
+    }
     ScrubBytes(g_state.history, sizeof(g_state.history));
     g_state.history_count = 0;
     g_state.history_idx = 0;
+    ScrubBytes(g_state.url, sizeof(g_state.url));
+    g_state.url_len = 0;
+    ScrubBytes(g_state.status, sizeof(g_state.status));
+    g_state.status_code = 0;
     ScrubBytes(g_state.bookmarks, sizeof(g_state.bookmarks));
     g_state.bookmark_count = 0;
     ScrubBytes(g_state.link_rects, sizeof(g_state.link_rects));
@@ -9382,15 +9810,16 @@ void BrowserResetForLogout()
     g_state.assistant_input_len = 0;
     ScrubBytes(g_state.assistant_reply, sizeof(g_state.assistant_reply));
     ScrubBytes(g_state.assistant_query_buf, sizeof(g_state.assistant_query_buf));
+    g_state.assistant_in_flight = false;
     ScrubBytes(g_state.fetch_url, sizeof(g_state.fetch_url));
     ScrubBytes(g_state.fetch_initiator, sizeof(g_state.fetch_initiator));
     g_state.list_selection = 0;
     g_state.scroll_row = 0;
     g_state.scroll_y = 0;
+    g_state.render_ready = false;
+    g_state.render_dl = nullptr;
+    g_state.render_total_h = 0;
     g_state.mode = Mode::View;
-    // Image cache: the decoded pixels of the previous user's pages live in the
-    // image arena, so scrub the used extent and re-initialise it exactly as
-    // RenderPage does, then empty every entry and the queued miss URLs.
     for (u32 i = 0; i < kImageCacheCap; ++i)
     {
         ScrubBytes(&g_images.entries[i], sizeof(g_images.entries[i]));
@@ -9405,6 +9834,16 @@ void BrowserResetForLogout()
         g_images.arena = duetos::web::PngArena(g_image_arena_buf, kImageArenaBytes);
     }
     ScrubBytes(g_images.page_url, sizeof(g_images.page_url));
+
+    // Do NOT destroy JS contexts or free per-tab DOM/layout arenas while a
+    // navigation or parked privileged net.fetch still holds fetch_in_flight:
+    // defer teardown until the suspended call unwinds (db:s02:00).
+    if (g_state.fetch_in_flight)
+    {
+        g_logout_teardown_pending = true;
+        return;
+    }
+    CompleteDeferredLogoutTeardownLocked();
 }
 
 void BrowserLogoutSelfTest()
@@ -9423,9 +9862,12 @@ void BrowserLogoutSelfTest()
     StrCopyCap(g_state.url, kUrlCap, kVictimUrl);
     g_state.url_len = StrLen(g_state.url);
     HistoryPush(kVictimUrl);
+    g_downloads.Record("SECRET.PDF", kVictimUrl, 123u, true);
     const u32 tab_id = ActiveTabHandleId();
     SaveActiveTabRuntime(tab_id);
     BrowserResetForLogout();
+    if (g_downloads.count != 0u || g_downloads.entries[0].filename[0] != '\0' || g_downloads.entries[0].url[0] != '\0')
+        fail |= 32768u;
 
     if (FetchPublishLandedLocked(worker_epoch, tab_id, kVictimUrl, "HTTP 200", false))
         fail |= 1u;

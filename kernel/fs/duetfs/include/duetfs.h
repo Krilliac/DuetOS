@@ -145,6 +145,7 @@ extern "C"
 {
     using BlockReadFn = i32 (*)(void* cookie, u32 lba, u8* dst);
     using BlockWriteFn = i32 (*)(void* cookie, u32 lba, const u8* src);
+    using BlockFlushFn = i32 (*)(void* cookie);
 }
 
 struct Device
@@ -154,8 +155,9 @@ struct Device
     u32 read_only; // 0 = writable, 1 = read-only
     BlockReadFn read;
     BlockWriteFn write;
+    BlockFlushFn flush;
 };
-static_assert(sizeof(Device) == 32);
+static_assert(sizeof(Device) == 40);
 static_assert(alignof(Device) == 8);
 
 // ----------------------------------------------------------------
@@ -474,15 +476,14 @@ extern "C"
     /// duetfs_snapshot_create. Idempotent.
     u32 duetfs_snapshot_restore(const Device* dev);
 
-    /// Snapshot presence. 0 = absent, 1 = present, 0xFFFFFFFFu =
-    /// read error / corrupt SB.
+    /// Snapshot presence. 0 = absent, 1 = present, 2 = restore in progress,
+    /// 0xFFFFFFFFu = read error / corrupt SB.
     u32 duetfs_snapshot_present(const Device* dev);
 
-    /// Set / replace `name`'s value on the node at `path`. Allocates
-    /// the per-node xattr block on first set; rewrites in place on
-    /// subsequent calls. `name_len` <= kXattrNameMax (255);
-    /// `value_len` <= kXattrValueMax (1024). Use a name like
-    /// "system.posix_acl_access" for an ACL.
+    /// Set / replace `name`'s value on the node at `path` using copy-on-write
+    /// and a single journal transaction committing node + bitmap + CRC table.
+    /// `name_len` <= kXattrNameMax (255); `value_len` <= kXattrValueMax (1024).
+    /// Use a name like "system.posix_acl_access" for an ACL.
     u32 duetfs_xattr_set(const Device* dev, const u8* path, usize path_max, const u8* name, usize name_len,
                          const u8* value, usize value_len);
 

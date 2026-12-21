@@ -364,7 +364,7 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   - `cpu.max` (period `1000..1000000` us, finite quota `>= 1000` us) is enforced by `ChargeCgroupCpuTick` on BSP + AP timer ticks (gated by `CgroupCpuAccountingArmed`) and `SchedCgroupCpuThrottleCheckpoint` at all three return-to-ring-3 boundaries (`traps.cpp`, `linux/syscall.cpp`, `syscall/syscall.cpp`). `g_cgroup_lock` and `g_sidecar_lock` carry dedicated lockdep classes (`kLockClassCgroup`, `kLockClassCgroupSidecar`).
   - `SCHED_FIFO`/`SCHED_RR` static priorities `1..99` order `kSchedBandHigh` descending via `rt::RtOrderKey` / `RtOrderedInsertAfter` (`kernel/sched/rt_policy.h`, `sched.cpp`), with PI RT-key inheritance, kernel-only task precedence (key `100`), a per-CPU 950 ms / 1000 ms RT runtime budget, `SCHED_RR` quantum rotation, and preempted-`SCHED_FIFO` head re-queue (`[sched-rt-order-selftest] PASS`).
   - Linux blocked signal masks and `rt_sigsuspend` saved masks live per-thread on `sched::Task` (`SchedLinuxSigBlocked*`, `SchedLinuxSignalTarget`), inherited by `fork`/`clone` inside `SchedCreateUserPrepared`, thread-directed for `ForceSigsegv`, and retargeted to siblings on unblock or thread exit (`ProcessLinuxSignalWakeWaiters`).
-  - Still `GAP:`-marked: `cpu.weight` proportional dispatch shares, `cgroup.subtree_control` delegation (read back only), threads that existed before a process's first `cgroup.procs` attach, cross-CPU RT push/pull migration, RT policy inheritance across `fork`/`clone` (matches tid-keyed `g_linux_rt_rq`), and narrowing `mkdir`/`rmdir` / empty-cgroup limit writes for `kCapDebug`-only callers. Write permission: `kCapServiceControl`, or `kCapDebug` narrowed by `ProcessMayDebug`: without `kCapServiceControl`, a `cgroup.procs` target and every process attached to the target cgroup's subtree (`cpu.weight`: the parent's subtree) must be ones the caller may debug, else `-EACCES` (also on the `sendfile`/`copy_file_range` path). For `cgroup.procs` the destination counts too: every process in the destination subtree and in the subtree of each ancestor that carries a limit must be debuggable, so a debugger cannot spend a budget shared with a stronger process.
+  - Still `GAP:`-marked: `cpu.weight` proportional dispatch shares, `cgroup_linux.cpp` extended control-file (`io.max`/`memory.events`/`pids.events`) delegation filtering, threads that existed before a process's first `cgroup.procs` attach, cross-CPU RT push/pull migration, RT policy inheritance across `fork`/`clone` (matches tid-keyed `g_linux_rt_rq`), and narrowing `mkdir`/`rmdir` / empty-cgroup limit writes for `kCapDebug`-only callers. Core `cgroup.subtree_control` delegation is enforced in `kernel/proc/cgroup_fs.cpp`: root delegates `cpu memory pids` by default (depth-1 compatibility), non-root defaults empty, lookup/stat/listdir/`cgroup.controllers` reflect ancestor masks (`-ENOENT` when disabled), enabling unavailable controllers returns `-ENOENT`, and disabling cascades down descendants. Write permission: `kCapServiceControl`, or `kCapDebug` narrowed by `ProcessMayDebug`: without `kCapServiceControl`, a `cgroup.procs` target and every process attached to the target cgroup's subtree (`cpu.weight`: the parent's subtree) must be ones the caller may debug, else `-EACCES` (also on the `sendfile`/`copy_file_range` path). For `cgroup.procs` the destination counts too: every process in the destination subtree and in the subtree of each ancestor that carries a limit must be debuggable, so a debugger cannot spend a budget shared with a stronger process.
 - **Dynamic linking** — the kernel honours `PT_INTERP`: spawn loads the
   interpreter from the guest filesystem and maps it with `AT_BASE` set
   (`kernel/proc/spawn.cpp`, `ElfLoadEx` in `kernel/loader/elf_loader.cpp`).
@@ -400,8 +400,47 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   that was not 16-byte aligned (`LinuxValidateCloneStack`), but musl's `__clone`
   passes `(top & -16) - 8`, so every `pthread_create` failed with `-EINVAL`.
   Linux has no alignment demand; only null and non-user addresses are refused
-  (`tests/host/test_linux_security_hardening.cpp`). GAP: `membarrier` supports
-  only `QUERY`; musl falls back.
+  (`tests/host/test_linux_security_hardening.cpp`).
+- **Advisory file locks (L10b)** — `flock(2)` and `fcntl` `F_GETLK` /
+  `F_SETLK` / `F_SETLKW` share one kernel-global 64-row table in
+  `kernel/fs/locks.{h,cpp}` (`namespace duetos::fs::locks`), wrapped by
+  `kernel/subsystems/linux/linux_file_locks.{h,cpp}`. `flock` locks are owned
+  by a monotonic non-zero OFD incarnation id (`linux_ofd::OpenFileDescription::lock_gen`),
+  so `dup` and `fork` share them, recycled OFD slots never alias, and the
+  final release hook in `OfdReleaseAndReap` drops them on last close / `dup2`
+  displacement / `close_range` / cloexec / exit. POSIX byte-range locks are
+  owned by thread-group `pid`, drop on `F_UNLCK`, `close()` of any fd on the
+  file, eagerly in `ProcessCompleteExitFromReaper` (so zombies never block live
+  callers before `wait4`), or via lazy dead-owner reaping (requiring
+  `ProcessLifecycleState::Published`, so `Exiting`/`Exited` tasks still in
+  `g_all_tasks_head` are treated as dead). Files are keyed by
+  `(st_dev, st_ino)` (with volume disambiguation, path hash for Ramfs constant
+  inode / `ino == 0` with non-empty path, and OFD key for anonymous objects;
+  deferred FAT32 `PendingCreate` locks rekey onto `(slot_pos, slot_gen)` when
+  the first write or `copy_file_range` materializes the entry). `F_OFD_*` (36/37/38)
+  return `-EINVAL` explicitly without warning. A full table returns `-ENOLCK`
+  atomically. GAP: waiters poll once per tick, no `EDEADLK`, no adjacent-range
+  coalescing, and `dup2`/`close_range`/exec-cloexec do not drop POSIX locks.
+  Host tests: `test_linux_file_locks`, `test_linux_file_locks_handlers`.
+  Smoke: `[synfs] flock PASS`.
+- **vfork and membarrier (L10b)** — `vfork(2)` and `clone(CLONE_VFORK)` create
+  a copy-on-write child; the calling thread sleeps (killable, not
+  signal-interruptible) until the child commits an `execve` or exits
+  (`LinuxVforkRelease` called from exec commit in `syscall.cpp` and
+  authoritative exit in `process.cpp`, with `SchedFindProcessByPidRetained` as
+  fallback). GAP: the vfork child still uses a COW copy rather than shared
+  memory (glibc `posix_spawn` exec-errno handoff reads 0). Pre-existing `mm`
+  defect found by `lx-vfork`: `mm::CopyToUser` (`kernel/mm/paging.cpp:872`)
+  checks `kPageWritable` without resolving `kPageUserCow`, so a raw syscall
+  writing to an untouched post-fork CoW stack/BSS page returns `-EFAULT` until
+  ring 3 writes that page (outside L10b ownership). `membarrier(2)`
+  supports `QUERY` (mask `25`), `GLOBAL`, `REGISTER_PRIVATE_EXPEDITED`, and
+  `PRIVATE_EXPEDITED` (`-EPERM` unless registered; registration is inherited
+  across `fork` and reset on `exec`); other commands return `-EINVAL`. The
+  barrier is a 3-tick scheduler grace period (~20-30 ms), not an IPI. GAP:
+  dynamic-musl smoke does not yet cover `dlopen` TLS install with a live
+  second thread. Host tests: `test_linux_membarrier_rules`,
+  `test_linux_membarrier_handler_l10b`. Smokes: `VFORK-OK`, `MEMBAR-OK`.
 - **Clocks, sleeps, signal waits (w3u-bh)** — clock ids are classified once (`linux_time_rules.h`, `LinuxClassifyPosixClock`): ids 10, 12 and up, clock fds and the alarm clocks (8, 9; no RTC wake alarm) are `-EINVAL` for `clock_gettime` / `clock_getres`; `CLOCK_TAI` reads `CLOCK_REALTIME` plus the adjtimex TAI offset; per-thread CPU clocks work only inside the caller's thread group (a foreign tid is `-EINVAL`, like a missing one). `clock_nanosleep` follows upstream: no nsleep op (`MONOTONIC_RAW`, the `COARSE` clocks, `THREAD_CPUTIME_ID`, clock fds, the alarm clocks) is `-EOPNOTSUPP` before the request is read; a dynamic per-thread clock naming pid 0 or the caller's own tid is `-EINVAL`; `PROCESS_CPUTIME_ID` and valid dynamic process / sibling-thread CPU clocks sleep in rate-bounded wall steps (`LinuxCpuSleepLoop`), re-reading terminal process counters after observing `Exited` and registering active sibling-thread CPU sleepers in an intrusive stack-owned scheduler waiter list (`exited_task_cpu_table.h`, backed by a 64-entry recent-exit ring) so a deadline met right before exit still returns 0 even across ring wrap with no fixed waiter cap. GAP: a forward `CLOCK_REALTIME` step during an absolute sleep is seen only when the current tick step ends. `TIMER_ABSTIME` is honoured (a passed deadline returns 0 at once, `rem` is never written). Requests saturate instead of wrapping. `rt_sigaction` / `rt_sigprocmask` / `rt_sigsuspend` / `epoll_pwait` / `ppoll` / `pselect6` need sigsetsize 8; `rt_sigpending` copies up to 8 bytes. `rt_sigtimedwait` takes one pending signal of the set (thread set first, never `SIGKILL` / `SIGSTOP`) with its siginfo, `-EAGAIN` on timeout, `-EINTR` for a handled signal outside the set. `epoll_pwait` / `epoll_pwait2` / `ppoll` / `pselect6` install the sigmask for the wait (GAP: one saved-mask slot per process); `epoll_wait` returns `-EINTR` for a pending handled signal, and a sent signal wakes poll / select / epoll waiters at once. `syslog` is `-EPERM` (`dmesg_restrict` model; GAP: no privileged reader), `acct` is `-ENOSYS`, `seccomp(GET_ACTION_AVAIL)` is `-EOPNOTSUPP` (no filter engine). Host tests: `test_linux_time_sig_w3ubh`, `test_linux_clone_w3ubh`.
 - **openat2 `RESOLVE_NO_XDEV`** (`GAP:` in `syscall_file.cpp` `DoOpenat2`): refused with `-EINVAL`, the answer of a kernel that predates the flag, until the VFS exposes a mount identity per path component. The `RESOLVE_*` walk expands the same symlink set as the VFS resolver (RamVol and DuetFS).
 - Re-derive the live per-handler inventory with

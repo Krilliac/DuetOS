@@ -154,7 +154,8 @@ void TestJitCapabilityAndBootWiringContract()
     using namespace duetos::core;
 
     EXPECT_EQ(static_cast<duetos::u32>(kCapJitCode), 13u);
-    EXPECT_EQ(static_cast<duetos::u32>(kCapCount), 14u);
+    EXPECT_EQ(static_cast<duetos::u32>(kCapAudioCapture), 14u);
+    EXPECT_EQ(static_cast<duetos::u32>(kCapCount), 15u);
     EXPECT_EQ(Process::kMaxJitPagesPerProcess, 16384u);
 
     // Default / sandbox / user-launch capability sets MUST NOT grant kCapJitCode.

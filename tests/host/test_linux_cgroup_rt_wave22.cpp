@@ -523,6 +523,12 @@ void TestCgroupCapabilityGatesAndErrors()
     CloseHostFd(serviced.get(), procs_fd);
 
     // Both `kCapServiceControl` and `kCapDebug` grant full cgroup management.
+    const i64 sc_fd = LinuxCgroupOpen(debugger.get(), "/sys/fs/cgroup/w22_caps/cgroup.subtree_control", kO_RDWR);
+    EXPECT_TRUE(sc_fd >= 3);
+    EXPECT_EQ(LinuxCgroupWrite(debugger.get(), debugger->linux_fds[static_cast<std::size_t>(sc_fd)],
+                               UserAddrConst("+cpu\n"), 5ULL),
+              5);
+    CloseHostFd(debugger.get(), sc_fd);
     EXPECT_EQ(LinuxCgroupMkdir(debugger.get(), "/sys/fs/cgroup/w22_caps/dbg_sub"), 0);
     const i64 dbg_fd =
         LinuxCgroupOpen(debugger.get(), "/sys/fs/cgroup/w22_caps/dbg_sub/cpu.weight", kO_RDWR | kO_CREAT | kO_TRUNC);
@@ -601,6 +607,7 @@ void TestCgroupDebugHolderNarrowedByMayDebug()
     auto peer = MakeHostProcess(33ULL, CapSet{kFsRead});                // strictly weaker
 
     EXPECT_EQ(LinuxCgroupMkdir(supervisor.get(), "/sys/fs/cgroup/svc"), 0);
+    EXPECT_EQ(WriteFile(supervisor.get(), "/sys/fs/cgroup/svc/cgroup.subtree_control", "+cpu +memory +pids\n"), 19);
     EXPECT_EQ(LinuxCgroupMkdir(supervisor.get(), "/sys/fs/cgroup/svc/inner"), 0);
     EXPECT_EQ(LinuxCgroupMkdir(supervisor.get(), "/sys/fs/cgroup/svc/sib"), 0);
     EXPECT_EQ(WriteFile(supervisor.get(), "/sys/fs/cgroup/svc/inner/cgroup.procs", "31\n"), 3);
@@ -673,6 +680,7 @@ void TestCgroupProcsDestinationGate()
 
     // /svc carries the limit; the trusted service sits in /svc/inner; /svc/sib is empty.
     EXPECT_EQ(LinuxCgroupMkdir(supervisor.get(), "/sys/fs/cgroup/svc"), 0);
+    EXPECT_EQ(WriteFile(supervisor.get(), "/sys/fs/cgroup/svc/cgroup.subtree_control", "+cpu +memory +pids\n"), 19);
     EXPECT_EQ(LinuxCgroupMkdir(supervisor.get(), "/sys/fs/cgroup/svc/inner"), 0);
     EXPECT_EQ(LinuxCgroupMkdir(supervisor.get(), "/sys/fs/cgroup/svc/sib"), 0);
     EXPECT_EQ(WriteFile(supervisor.get(), "/sys/fs/cgroup/svc/inner/cgroup.procs", "41\n"), 3);

@@ -34,13 +34,39 @@ def boot_sector():
     struct.pack_into("<I", s, 0x58, CLUSTER_HEAP_OFF)  # cluster_heap_offset
     struct.pack_into("<I", s, 0x5C, 32)             # cluster_count
     struct.pack_into("<I", s, 0x60, ROOT_CLUSTER)   # root_dir_first_cluster
-    struct.pack_into("<I", s, 0x64, 0x12345678)     # volume_serial
+    struct.pack_into("<I", s, 0x64, 0xCAFEBABE)     # volume_serial (kDuetOsVolumeSerial so ExfatProbe walks root dir)
     s[0x6C] = 9                                      # bytes_per_sector_shift (512)
     s[0x6D] = 0                                      # sectors_per_cluster_shift (1)
     s[0x6E] = 1                                      # number_of_fats
     s[510] = 0x55
     s[511] = 0xAA
     return bytes(s)
+
+
+def boot_checksum(sectors_0_to_10):
+    # Microsoft exFAT spec sec. 3.4 / kernel/fs/exfat_rust/src/lib.rs:
+    # 32-bit rotate-right-1 wrapping-add over sectors 0..=10, skipping
+    # VolumeFlags (bytes 106, 107) and PercentInUse (byte 112) in sector 0.
+    s = 0
+    for sec_idx in range(11):
+        sec = sectors_0_to_10[sec_idx * SS:(sec_idx + 1) * SS]
+        for i, b in enumerate(sec):
+            if sec_idx == 0 and i in (106, 107, 112):
+                continue
+            s = ((((s & 1) << 31) | (s >> 1)) + b) & 0xFFFFFFFF
+    return s
+
+
+def set_checksum(entries):
+    # Microsoft exFAT spec sec. 6.3.3 / kernel/fs/exfat_rust/src/lib.rs:
+    # 16-bit rotate-right-1 wrapping-add over the contiguous dirent set,
+    # skipping primary SetChecksum bytes 2 and 3.
+    s = 0
+    for i, b in enumerate(entries):
+        if i == 2 or i == 3:
+            continue
+        s = ((((s & 1) << 15) | (s >> 1)) + b) & 0xFFFF
+    return s
 
 
 def root_dirent_set():
@@ -61,9 +87,9 @@ def root_dirent_set():
     name_e = bytearray(32)
     name_e[0] = 0xC1           # EXFAT_DIRENT_FILE_NAME
     name_e[2:10] = "test".encode("utf-16-le")
-    blk[0:32] = file_e
-    blk[32:64] = stream_e
-    blk[64:96] = name_e
+    dirent_set = file_e + stream_e + name_e
+    struct.pack_into("<H", dirent_set, 2, set_checksum(dirent_set))
+    blk[0:96] = dirent_set
     # blk[96] stays 0x00 -> end of directory
     return bytes(blk)
 
@@ -71,6 +97,9 @@ def root_dirent_set():
 def build(rich):
     img = bytearray(NSEC * SS)
     img[0:SS] = boot_sector()
+    csum = boot_checksum(img[0:11 * SS])
+    csum_bytes = struct.pack("<I", csum)
+    img[11 * SS:12 * SS] = csum_bytes * (SS // 4)
     # Root dir lives at cluster_heap_offset + (root-2)*spc = sector
     # CLUSTER_HEAP_OFF. Empty (zero-filled) seed = EOD at byte 0;
     # the rich seed carries a real FILE/Stream/Name dirent set.

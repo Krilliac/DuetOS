@@ -887,6 +887,26 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
 
     SerialWrite("[boot] Exercising process / capability helpers.\n");
     DUETOS_BOOT_SELFTEST(duetos::core::ProcessSelfTest());
+    DUETOS_BOOT_SELFTEST((
+        []()
+        {
+            if (!duetos::core::AuthorizationSelfTest())
+            {
+                KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x2230u);
+                duetos::core::Panic("proc/authorization", "AuthorizationSelfTest failed");
+            }
+            SerialWrite("[authorization-selftest] PASS\n");
+        })());
+    DUETOS_BOOT_SELFTEST((
+        []()
+        {
+            if (!duetos::core::CredentialSelfTest())
+            {
+                KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x2231u);
+                duetos::core::Panic("proc/credentials", "CredentialSelfTest failed");
+            }
+            SerialWrite("[credentials-selftest] PASS\n");
+        })());
     DUETOS_BOOT_SELFTEST(duetos::proc::cgroup::RtCgroupSelfTest());
     duetos::proc::cgroup::CgroupFsInit();
     DUETOS_BOOT_SELFTEST(duetos::proc::cgroup::CgroupFsSelfTest());
@@ -2592,6 +2612,11 @@ void BootBringupDevices(bool force_net_smoke)
     duetos::drivers::virtio::VirtioInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::virtio::VirtioInputSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::virtio::VirtioSelfTest());
+
+    // No CPU RNG, TPM or virtio-rng credit yet (pre-RDRAND CPU): try the
+    // health-tested TSC-jitter source so deferred seals below and
+    // SealBootAttach can seal this boot. No-op once the pool is seeded.
+    (void)::duetos::core::RandomCollectJitter();
 
     // On a CPU without RDRAND the entropy pool is first seeded by TPM credit
     // (TpmInit, KernelServices) or the virtio-rng probe just above, both of

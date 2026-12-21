@@ -2513,8 +2513,17 @@ void TestSelfTestsAndLockContract()
 } // namespace
 
 #if !defined(DUETOS_W2G_AUTH_WINDOW_TEST)
+namespace duetos::security
+{
+void SetHostTestArgon2idProfile(u32 memory_kib, u32 time_cost); // password_hash.cpp, DUETOS_HOST_TEST only
+}
+
 int main()
 {
+    // This suite exercises persistence, RBAC purge races, and lock contracts,
+    // not Argon2id cost policy (covered un-overridden by password_kdf_profile,
+    // auth_argon2_v2, auth_decoy, seal_key_s4, and w2g_auth_window).
+    duetos::security::SetHostTestArgon2idProfile(16u, 1u);
     TestRamStoreNotSealedUnderPublicKey();
     TestLegacyPublicKeyStoreAdopted();
     TestDeletingSessionUserFiresWipeHook();

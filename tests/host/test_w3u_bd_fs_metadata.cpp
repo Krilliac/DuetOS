@@ -438,13 +438,13 @@ namespace duetos::fs::duetfs
 Device DeviceForMountHandle(u32 block_handle)
 {
     if (block_handle != 1)
-        return Device{nullptr, 0, 1, nullptr, nullptr};
-    return Device{&g_duet_nodes, 64, g_duet_device_ro ? 1u : 0u, &FakeDuetRead, nullptr};
+        return Device{nullptr, 0, 1, nullptr, nullptr, nullptr};
+    return Device{&g_duet_nodes, 64, g_duet_device_ro ? 1u : 0u, &FakeDuetRead, nullptr, nullptr};
 }
 Device DeviceForMountHandleForGeneration(u32 block_handle, u32 expected_generation)
 {
     if (block_handle != kBootHandleSentinel && expected_generation == 0u)
-        return Device{nullptr, 0, 1, nullptr, nullptr};
+        return Device{nullptr, 0, 1, nullptr, nullptr, nullptr};
     return DeviceForMountHandle(block_handle);
 }
 u64 DuetFsNodeGeneration(u32, u32)
@@ -994,6 +994,7 @@ void TestRamVolChmodStores()
         g_fd = core::Process::LinuxFd{};
         g_fd.state = 2;
         g_fd.vfs_backing = core::Process::kLinuxFdBackingRamVol;
+        g_fd.vfs_object = fs::RamVolNodeIdOf("/tmp/m");
         std::strcpy(g_fd.path, "/tmp/m");
         std::strcpy(g_fd.times_path, "/tmp/m");
         EXPECT_EQ(DoFchmod(3, 0640), 0);

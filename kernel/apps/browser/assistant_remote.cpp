@@ -2,6 +2,7 @@
 
 #include "crypto/wipe.h"
 #include "security/persistence.h"
+#include "sync/spinlock.h"
 
 namespace duetos::apps::browser
 {
@@ -21,9 +22,25 @@ struct RemoteLlmState
     RemoteLlmTransport transport = nullptr;
     void* transportCtx = nullptr;
     bool configured = false;
+    duetos::u64 configEpoch = 1u;
 };
 
 constinit RemoteLlmState g_remote{};
+constinit duetos::sync::SpinLock g_remote_lock = {
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = duetos::sync::kLockClassUnclassified};
+
+void WipeRemoteLocked()
+{
+    duetos::crypto::VolatileZero(g_remote.apiKey, sizeof(g_remote.apiKey));
+    g_remote.apiKeyLen = 0u;
+    g_remote.apiKeyLoaded = false;
+    duetos::crypto::VolatileZero(g_remote.endpointUrl, sizeof(g_remote.endpointUrl));
+    duetos::crypto::VolatileZero(g_remote.model, sizeof(g_remote.model));
+    g_remote.transport = nullptr;
+    g_remote.transportCtx = nullptr;
+    g_remote.configured = false;
+    ++g_remote.configEpoch;
+}
 
 u32 BoundedStrLen(const char* s, u32 maxLen)
 {
@@ -534,7 +551,8 @@ bool AssistantRemoteConfigure(const AssistantSecretRecord& rec, RemoteLlmTranspo
 {
     if (!ValidateSecretRecord(rec) || transport == nullptr)
         return false;
-    AssistantRemoteTeardown();
+    const auto irq = duetos::sync::SpinLockAcquire(g_remote_lock);
+    WipeRemoteLocked();
     for (u32 i = 0u; i < rec.apiKeyLen; ++i)
         g_remote.apiKey[i] = rec.apiKey[i];
     g_remote.apiKey[rec.apiKeyLen] = '\0';
@@ -545,6 +563,7 @@ bool AssistantRemoteConfigure(const AssistantSecretRecord& rec, RemoteLlmTranspo
     g_remote.transport = transport;
     g_remote.transportCtx = ctx;
     g_remote.configured = true;
+    duetos::sync::SpinLockRelease(g_remote_lock, irq);
     return true;
 }
 
@@ -572,19 +591,17 @@ bool AssistantRemoteConfigureFromSealed(const u8* envelope, u32 envLen, const ch
 
 void AssistantRemoteTeardown()
 {
-    duetos::crypto::VolatileZero(g_remote.apiKey, sizeof(g_remote.apiKey));
-    g_remote.apiKeyLen = 0u;
-    g_remote.apiKeyLoaded = false;
-    duetos::crypto::VolatileZero(g_remote.endpointUrl, sizeof(g_remote.endpointUrl));
-    duetos::crypto::VolatileZero(g_remote.model, sizeof(g_remote.model));
-    g_remote.transport = nullptr;
-    g_remote.transportCtx = nullptr;
-    g_remote.configured = false;
+    const auto irq = duetos::sync::SpinLockAcquire(g_remote_lock);
+    WipeRemoteLocked();
+    duetos::sync::SpinLockRelease(g_remote_lock, irq);
 }
 
 bool AssistantRemoteIsConfigured()
 {
-    return g_remote.configured && g_remote.apiKeyLoaded && g_remote.transport != nullptr;
+    const auto irq = duetos::sync::SpinLockAcquire(g_remote_lock);
+    const bool ok = g_remote.configured && g_remote.apiKeyLoaded && g_remote.transport != nullptr;
+    duetos::sync::SpinLockRelease(g_remote_lock, irq);
+    return ok;
 }
 
 bool AssistantRemoteQuery(const char* userMsg, char* out, u32 cap)
@@ -592,26 +609,67 @@ bool AssistantRemoteQuery(const char* userMsg, char* out, u32 cap)
     if (out == nullptr || cap == 0u)
         return false;
     out[0] = '\0';
-    if (!AssistantRemoteIsConfigured() || userMsg == nullptr || userMsg[0] == '\0')
+    if (userMsg == nullptr || userMsg[0] == '\0')
         return false;
+
+    // Snapshot credentials and transport under g_remote_lock into local wiped
+    // buffers so concurrent Configure / Teardown never tears the key or nulls
+    // the function pointer mid-call. Callers passing a non-null transportCtx
+    // must keep it alive until queries quiesce.
+    char localKey[kAssistantApiKeyMax] = {};
+    u32 localKeyLen = 0u;
+    char localEndpoint[kAssistantEndpointMax] = {};
+    char localModel[kAssistantModelMax] = {};
+    duetos::crypto::ScopeWipe wipeKey(localKey, sizeof(localKey));
+    duetos::crypto::ScopeWipe wipeEp(localEndpoint, sizeof(localEndpoint));
+    duetos::crypto::ScopeWipe wipeModel(localModel, sizeof(localModel));
+    RemoteLlmTransport transport = nullptr;
+    void* transportCtx = nullptr;
+    duetos::u64 startEpoch = 0u;
+    {
+        const auto irq = duetos::sync::SpinLockAcquire(g_remote_lock);
+        if (!g_remote.configured || !g_remote.apiKeyLoaded || g_remote.transport == nullptr)
+        {
+            duetos::sync::SpinLockRelease(g_remote_lock, irq);
+            return false;
+        }
+        localKeyLen = g_remote.apiKeyLen;
+        for (u32 i = 0u; i < localKeyLen && i + 1u < sizeof(localKey); ++i)
+            localKey[i] = g_remote.apiKey[i];
+        localKey[localKeyLen] = '\0';
+        CopyStr(localEndpoint, sizeof(localEndpoint), g_remote.endpointUrl);
+        CopyStr(localModel, sizeof(localModel), g_remote.model);
+        transport = g_remote.transport;
+        transportCtx = g_remote.transportCtx;
+        startEpoch = g_remote.configEpoch;
+        duetos::sync::SpinLockRelease(g_remote_lock, irq);
+    }
 
     char reqJson[kAssistantJsonReqCap] = {};
     u32 reqJsonLen = 0u;
-    if (!AssistantBuildLlmRequestJson(g_remote.model, userMsg, reqJson, sizeof(reqJson), &reqJsonLen))
+    if (!AssistantBuildLlmRequestJson(localModel, userMsg, reqJson, sizeof(reqJson), &reqJsonLen))
         return false;
 
     RemoteLlmRequest req{};
-    req.url = g_remote.endpointUrl;
-    req.apiKey = g_remote.apiKey;
-    req.apiKeyLen = g_remote.apiKeyLen;
+    req.url = localEndpoint;
+    req.apiKey = localKey;
+    req.apiKeyLen = localKeyLen;
     req.bodyJson = reqJson;
     req.bodyLen = reqJsonLen;
 
     char respBuf[4096] = {};
+    duetos::crypto::ScopeWipe wipeResp(respBuf, sizeof(respBuf));
     u32 respLen = 0u;
     u32 httpStatus = 0u;
-    if (!g_remote.transport(req, respBuf, sizeof(respBuf), &respLen, &httpStatus, g_remote.transportCtx))
+    if (!transport(req, respBuf, sizeof(respBuf), &respLen, &httpStatus, transportCtx))
         return false;
+    {
+        const auto irq = duetos::sync::SpinLockAcquire(g_remote_lock);
+        const bool stillCurrent = g_remote.configured && g_remote.configEpoch == startEpoch;
+        duetos::sync::SpinLockRelease(g_remote_lock, irq);
+        if (!stillCurrent)
+            return false;
+    }
     if (httpStatus < 200u || httpStatus >= 300u || respLen == 0u)
         return false;
 

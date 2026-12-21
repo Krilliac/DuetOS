@@ -29,6 +29,7 @@ from drsh_wire import (
     DRSH_HMAC_TAG_BYTES,
     DRSH_MAGIC,
     DRSH_NONCE_BYTES,
+    DRSH_SPAKE2P_SALT_BYTES,
     DRSH_VERSION,
     FRAME_AUTH,
     FRAME_AUTH_FAIL,
@@ -36,13 +37,17 @@ from drsh_wire import (
     FRAME_HELLO_C,
     FRAME_PING,
     FRAME_PONG,
+    FRAME_SPAKE2P_C,
+    _SPAKE2P_CTX_PREFIX,
     DrshDisconnected,
     DrshProtocolError,
     DrshSession,
     build_frame,
-    compute_auth_response,
-    derive_pmk,
     recv_frame,
+    spake2p_compute_share_p,
+    spake2p_derive_w0_w1,
+    spake2p_prover_keys,
+    spake2p_random_scalar,
     tcp_connect,
     wait_for_clean_close,
 )
@@ -132,9 +137,14 @@ def replay_auth(
         first.sendall(build_frame(FRAME_HELLO_C, CH_CONTROL, struct.pack(">IH", DRSH_MAGIC, DRSH_VERSION) + nonce_c))
         _type, _channel, payload, _mac, _header = recv_frame(first)
         nonce_s = payload[6:]
-        _type, _channel, challenge, _mac, _header = recv_frame(first)
-        pmk = derive_pmk(password, nonce_s)
-        auth = compute_auth_response(pmk, nonce_s, nonce_c, challenge)
+        _type, _channel, sp_s, _mac, _header = recv_frame(first)
+        salt = sp_s[:DRSH_SPAKE2P_SALT_BYTES]
+        iters = struct.unpack(">I", sp_s[DRSH_SPAKE2P_SALT_BYTES : DRSH_SPAKE2P_SALT_BYTES + 4])[0]
+        share_v = sp_s[DRSH_SPAKE2P_SALT_BYTES + 4 :]
+        w0, w1 = spake2p_derive_w0_w1(password, salt, iters)
+        x = spake2p_random_scalar()
+        share_p = spake2p_compute_share_p(x, w0)
+        _k_shared, auth, _confirm_v = spake2p_prover_keys(x, w0, w1, share_p, share_v, _SPAKE2P_CTX_PREFIX + nonce_s + nonce_c)
     finally:
         first.close()
     time.sleep(SETTLE_SECONDS)
@@ -143,13 +153,15 @@ def replay_auth(
     try:
         second.sendall(build_frame(FRAME_HELLO_C, CH_CONTROL, struct.pack(">IH", DRSH_MAGIC, DRSH_VERSION) + nonce_c))
         _type, _channel, _payload, _mac, _header = recv_frame(second)
-        _type, _channel, challenge2, _mac, _header = recv_frame(second)
+        _type, _channel, sp_s2, _mac, _header = recv_frame(second)
+        share_v2 = sp_s2[DRSH_SPAKE2P_SALT_BYTES + 4 :]
+        second.sendall(build_frame(FRAME_SPAKE2P_C, CH_CONTROL, share_p))
         second.sendall(build_frame(FRAME_AUTH, CH_CONTROL, auth))
         frame_type, _channel, _payload, _mac, _header = recv_frame(second)
     finally:
         second.close()
     time.sleep(SETTLE_SECONDS)
-    record(results, "replay_auth_rejected", frame_type == FRAME_AUTH_FAIL and challenge2 != challenge)
+    record(results, "replay_auth_rejected", frame_type == FRAME_AUTH_FAIL and share_v2 != share_v)
     health(results, "health_after_replay", host, port, password, connect_timeout)
 
 

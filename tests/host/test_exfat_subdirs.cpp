@@ -266,7 +266,7 @@ ExfatLayout BuildExfatDisk(u32 bps_shift, u32 spc_shift, u32 cluster_count, u32 
     lay.bps = 1u << bps_shift;
     lay.spc = 1u << spc_shift;
     lay.cluster_count = cluster_count;
-    lay.fat_lba = 1u;
+    lay.fat_lba = 24u;
     const u32 fat_bytes = (cluster_count + 2u) * 4u;
     lay.fat_len = (fat_bytes + lay.bps - 1u) / lay.bps;
     lay.heap_lba = lay.fat_lba + lay.fat_len;
@@ -291,6 +291,22 @@ ExfatLayout BuildExfatDisk(u32 bps_shift, u32 spc_shift, u32 cluster_count, u32 
     vbr[0x6E] = 1;
     vbr[510] = 0x55;
     vbr[511] = 0xAA;
+    // Stamp Main Boot Region checksum (spec sec. 3.4) in sector 11.
+    u32 boot_sum = 0;
+    for (u32 s = 0; s < 11u; ++s)
+    {
+        const u8* sec = d.bytes.data() + static_cast<std::size_t>(s) * lay.bps;
+        for (u32 i = 0; i < lay.bps; ++i)
+        {
+            if (s == 0u && (i == 106u || i == 107u || i == 112u))
+                continue;
+            boot_sum = ((boot_sum & 1u) ? 0x80000000u : 0u) | (boot_sum >> 1);
+            boot_sum += static_cast<u32>(sec[i]);
+        }
+    }
+    u8* csum_sec = d.bytes.data() + static_cast<std::size_t>(11u) * lay.bps;
+    for (u32 off = 0; off < lay.bps; off += 4u)
+        StoreLe32(csum_sec + off, boot_sum);
 
     u8* fat = d.bytes.data() + static_cast<std::size_t>(lay.fat_lba) * lay.bps;
     StoreLe32(fat + 0 * 4, 0xFFFFFFF8u);
@@ -1178,13 +1194,8 @@ void TestForeignReadOnlyAndUpcaseCollation()
     ResetDisks();
     // Build a foreign exFAT disk (non-DuetOS serial) with a compressed Up-case
     // Table (dirent 0x82) and non-ASCII UTF-16LE filenames.
-    const ExfatLayout lay = BuildExfatDisk(9, 0, 32);
+    const ExfatLayout lay = BuildExfatDisk(9, 0, 32, 0x12345678u);
     auto& img = g_disks[lay.handle].bytes;
-    // Stamp foreign VolumeSerialNumber at VBR offset 0x64.
-    img[0x64] = 0x78;
-    img[0x65] = 0x56;
-    img[0x66] = 0x34;
-    img[0x67] = 0x12;
 
     // ExfatProbe must refuse foreign volume.
     auto refused = ExfatProbe(lay.handle);

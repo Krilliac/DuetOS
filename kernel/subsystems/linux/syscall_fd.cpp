@@ -17,6 +17,7 @@
  */
 
 #include "subsystems/linux/syscall_internal.h"
+#include "subsystems/linux/linux_file_locks.h"
 
 #include "log/klog.h"
 #include "proc/process.h"
@@ -189,6 +190,9 @@ i64 DoDup3(u64 oldfd, u64 newfd, u64 flags)
 //   F_GETFL (3)             — returns shared OFD status flags.
 //   F_SETFL (4)             — changes the mutable status-flag subset.
 //   F_DUPFD_CLOEXEC (1030)  — F_DUPFD with atomic FD_CLOEXEC.
+//   F_GETLK / F_SETLK / F_SETLKW (5/6/7) -- POSIX record locks owned by the
+//                             thread group (linux_file_locks.h / fs/locks.h).
+//   F_ADD_SEALS / F_GET_SEALS (1033/1034) -- memfd seals.
 // Other cmds either accept-as-no-op or return -EINVAL per Linux.
 i64 DoFcntl(u64 fd, u64 cmd, u64 arg)
 {
@@ -268,15 +272,16 @@ i64 DoFcntl(u64 fd, u64 cmd, u64 arg)
         const i32 newfd = core::LinuxFdDuplicateLowest(p, static_cast<u32>(fd), lo, true);
         return finish(newfd < 0 ? kEMFILE : static_cast<i64>(newfd));
     }
-    case 5: // F_GETLK — record-locking query. v0 has no
-        // record locks; report "no conflict" (l_type
-        // F_UNLCK==2) by leaving the user-supplied
-        // struct alone. Return 0 = success.
-        return finish(0);
-    case 6: // F_SETLK — try to acquire lock without blocking.
-        return finish(0);
-    case 7: // F_SETLKW — acquire (blocking). v0 doesn't block.
-        return finish(0);
+    case 5: // F_GETLK
+    case 6: // F_SETLK
+    case 7: // F_SETLKW
+        return finish(LinuxFcntlLock(p, fd, acquired, cmd, arg));
+    case 36: // F_OFD_GETLK
+    case 37: // F_OFD_SETLK
+    case 38: // F_OFD_SETLKW
+        // GAP: no OFD-owned record locks (F_OFD_*) -- revisit when a guest
+        // needs them; callers fall back to F_SETLK.
+        return finish(kEINVAL);
     case 8: // F_SETOWN — async-IO recipient. Accepted no-op.
         return finish(0);
     case 9: // F_GETOWN

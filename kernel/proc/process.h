@@ -174,13 +174,8 @@ enum Cap : u32
     // GLOBAL polling surface that turns any process into a
     // keylogger.
     //
-    // Also gates microphone capture: SYS_AUDIO_READ and the
-    // capture ops (4..7, 9) of SYS_AUDIO_DEVICE_INFO
-    // (kernel/syscall/audio_syscall.cpp). Without it a caller
-    // sees "no capture device". Playback is not gated.
-    // GAP: microphone shares kCapInput; a dedicated capture cap
-    // is pending - revisit (every holder of input polling, e.g.
-    // the auditor / developer roles, can also record).
+    // Microphone capture moved to the dedicated kCapAudioCapture
+    // capability so input polling does not implicitly grant recording.
     kCapInput = 7,
 
     // Mutate the firewall rule table. Read access (snapshot the
@@ -249,11 +244,20 @@ enum Cap : u32
     // on an explicit `jit=1` launch.
     kCapJitCode = 13,
 
+    // Record from the microphone: SYS_AUDIO_READ and the capture half of
+    // SYS_AUDIO_DEVICE_INFO (ops 4..7 and 9). Split out of kCapInput so an
+    // app that polls keys or the cursor cannot also eavesdrop on the room.
+    // No built-in role except root holds it; grant it explicitly (for example
+    // `elevate AudioCapture` under root).
+    kCapAudioCapture = 14,
+
     // Sentinel: keep this as the last entry so kProfileTrusted can
     // be built by a loop that iterates [1 .. kCapCount). Do NOT
     // use kCapCount as a live cap — it's a boundary marker.
     kCapCount
 };
+
+static_assert(static_cast<u32>(kCapCount) <= 64, "Cap bitmask is a u64");
 
 struct CapSet
 {
@@ -724,6 +728,11 @@ struct Process
     static constexpr u64 kCompatAutoVmBase = 0x20000000ULL;
     static constexpr u64 kCompatAutoVmLimit = 0x40000000ULL;
     u64 linux_mmap_cursor;
+
+    // membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED) state for this
+    // address space (0/1). Atomic accesses only; inherited across fork
+    // (matching Linux dup_mm) and cleared on exec commit (syscall.cpp).
+    u32 linux_membarrier_registered;
 
     // Linux vDSO mapping. linux_vdso_base is the user VA where
     // the kernel painted the embedded vDSO blob at spawn time
@@ -3263,6 +3272,9 @@ bool LinuxFdBindPairLowest(Process* p, u32 lo, LinuxFdPrepared* first, LinuxFdPr
 bool LinuxFdAcquire(Process* p, u32 fd, u8 expected_state, LinuxFdAcquired* acquired);
 bool LinuxFdAcquiredClone(const LinuxFdAcquired* source, LinuxFdAcquired* clone_out);
 void LinuxFdAcquiredRelease(LinuxFdAcquired* acquired);
+/// Return the monotonic non-zero OFD incarnation id (used as flock owner key)
+/// for a retained receipt, or 0 for boot-time tty descriptors / invalid receipts.
+u64 LinuxFdOfdLockKey(const LinuxFdAcquired* acquired);
 /// Re-snapshot descriptor-local bits plus authoritative shared OFD metadata
 /// after waiting for an I/O guard. The retained identity must still match the
 /// same fd generation/state/OFD/KFile; close+reuse fails without exposing

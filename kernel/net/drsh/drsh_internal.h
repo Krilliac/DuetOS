@@ -1,8 +1,10 @@
 #pragma once
 
 #include "net/drsh/drsh.h"
+#include "net/drsh/drsh_lockout.h"
 #include "net/stack.h"
 #include "crypto/aes.h"
+#include "crypto/spake2plus.h"
 #include "sync/spinlock.h"
 #include "util/types.h"
 
@@ -155,7 +157,20 @@ enum class HandshakeOutcome : u8
 // and presented a wrong response; every other deviation (wrong magic,
 // version mismatch, short frame, link drop) returns ProtocolError so
 // the caller can refuse to count it against the lockout streak.
-HandshakeOutcome ServerHandshake(DrshTransport& t, const u8* password, u32 password_len, DrshSession& out_session);
+// Primary v3 SPAKE2+ server handshake. Legacy v2 (0x0002) is rejected with
+// ProtocolError unless allow_legacy_v2 is explicitly true and legacy_pw is set;
+// v1 (0x0001) is always rejected.
+HandshakeOutcome ServerHandshake(DrshTransport& t, const crypto::Spake2pVerifier& verifier, DrshSession& out_session,
+                                 const u8* legacy_pw = nullptr, u32 legacy_pw_len = 0, bool allow_legacy_v2 = false);
+
+// Compatibility / test wrapper taking a plaintext password. Computes a v3
+// verifier on the fly only if a client sends HelloC(v3); rejects v2 by default.
+HandshakeOutcome ServerHandshake(DrshTransport& t, const u8* password, u32 password_len, DrshSession& out_session,
+                                 bool allow_legacy_v2 = false);
+
+// drsh_auth.cpp -- boot self-test exercising RFC 9383 SPAKE2+ round trip and
+// wrong-password rejection with low iteration count.
+bool RunSpake2pSelfTest();
 
 // drsh_auth.cpp — derive the session key material (enc, one MAC key and one
 // CTR counter per direction) into `out_session` from the negotiated nonces
@@ -201,8 +216,11 @@ struct DrshGlobal
     bool password_set;
     bool listener_running;
     bool allow_external;
+    bool allow_legacy_v2;
+    u8 _pad_legacy;
     u16 listen_port;
-    u8 password[kDrshMaxPasswordBytes];
+    crypto::Spake2pVerifier verifier;
+    u8 password[kDrshMaxPasswordBytes]; // populated only when allow_legacy_v2 == true
     u32 password_len;
     u32 active_sessions;
     u32 authenticated_sessions;
@@ -214,10 +232,8 @@ struct DrshGlobal
     u64 frames_tx_total;
     u64 bytes_rx_total;
     u64 bytes_tx_total;
-    // Brute-force throttle (see kDrshLockoutThreshold in drsh.h).
-    u32 failed_streak;         // consecutive bad-credential handshakes since last success / unlock
-    u32 preauth_in_flight;     // concurrent pre-auth workers (caps parallel guessing <= threshold)
-    u64 locked_until_ns;       // 0 = unlocked; else MonotonicNs at which the lockout expires
+    // Brute-force throttle (per-peer + global cap; see drsh_lockout.h).
+    lockout::State lockout;
     u64 throttled_total;       // connections refused without crypto while locked out
     bool shell_channel_active; // serializes ShellChannelService / ConsoleBeginCapture / Dispatch
     u8 _pad_shell[7];

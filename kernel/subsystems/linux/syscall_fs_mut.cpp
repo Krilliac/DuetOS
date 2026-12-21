@@ -567,6 +567,8 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
             return kRenameEBUSY; // Linux: renaming a mount point
         case fs::RamVolRenameStatus::Sealed:
             return kEPERM; // Linux: renaming an immutable inode
+        case fs::RamVolRenameStatus::NoSpace:
+            return kENOSPC; // destination directory hit kRamVolMaxDirChildren
         case fs::RamVolRenameStatus::NotFound:
         default:
             return kENOENT;
@@ -1390,10 +1392,32 @@ i64 DoFchmod(u64 fd, u64 mode)
     }
     else if (snap.state == 2 && snap.vfs_backing == core::Process::kLinuxFdBackingRamVol)
     {
-        // GAP: addressed by the path the fd was opened with (RamVol fds carry
-        // no node handle), so a file renamed or replaced since is missed or
-        // hit in its place — revisit with RamVol fd node handles.
-        rc = fs::routing::IsKernelPrivateRamVolPath(snap.path) ? kEACCES : RamVolChmodErrno(snap.path, mode);
+        if (fs::routing::IsKernelPrivateRamVolPath(snap.path))
+        {
+            rc = kEACCES;
+        }
+        else if (::duetos::security::CanaryCheck(snap.path, "chmod") ||
+                 ::duetos::security::PersistenceCheck(snap.path, "chmod"))
+        {
+            rc = kEACCES;
+        }
+        else if (snap.vfs_object == 0)
+        {
+            rc = kENOENT;
+        }
+        else
+        {
+            i64 rv_err = 0;
+            if (!fs::RamVolChmodNode(snap.vfs_object, static_cast<u32>(mode), &rv_err))
+            {
+                rc = (rv_err == fs::kRamVolNodeSealed) ? kEPERM : kENOENT;
+            }
+            else
+            {
+                PublishRamVolEvent(snap.path, fs::FsWatchMask::kAttrib);
+                rc = 0;
+            }
+        }
         if (rc == 0)
         {
             if (const char* tpath = LinuxFdTimesPath(snap); tpath != nullptr)
@@ -1525,9 +1549,31 @@ i64 DoTruncate(u64 user_path, u64 length)
             return kEACCES;
         if (::duetos::security::PersistenceCheck(rv_abs, "truncate"))
             return kEACCES;
+        fs::VfsQuotaWriteGuard q_guard{};
+        (void)q_guard.Lock(fs::VfsBackend::RamVol, 0u);
+        u64 q_old = 0;
         u64 ram_node = 0;
-        if (!fs::RamVolTruncate(rv_abs, length, &ram_node))
-            return kEIO;
+        bool is_dir = false;
+        bool sealed = false;
+        if (!fs::RamVolStatWithNode(rv_abs, &q_old, &is_dir, &sealed, &ram_node))
+            return kENOENT;
+        if (is_dir)
+            return kEISDIR;
+        if (ram_node == 0)
+            return kENOENT;
+        if (q_guard.Locked())
+        {
+            if (const i64 q_err = q_guard.Reserve(p, q_old, length); q_err < 0)
+                return q_err;
+        }
+        i64 rv_err = 0;
+        u64 rv_old_sz = 0;
+        if (!fs::RamVolTruncateNode(ram_node, length, &rv_err, &rv_old_sz))
+        {
+            (void)q_guard.Abort();
+            return (rv_err == fs::kRamVolNodeGone) ? kENOENT : (rv_err == fs::kRamVolNodeSealed) ? kEROFS : kEIO;
+        }
+        (void)q_guard.Commit(length, rv_old_sz);
         fs::PageCacheNoteBackingTruncate(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
                                          rv_abs, length);
         PublishRamVolEvent(rv_abs, fs::FsWatchMask::kModify);
@@ -1652,18 +1698,46 @@ i64 DoFtruncate(u64 fd, u64 length)
     (void)core::LinuxFdRefreshRetainedRegular(&acquired, &guard, &fresh);
     if (acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingRamVol)
     {
-        u64 ram_node = 0;
-        if (fs::routing::IsKernelPrivateRamVolPath(acquired.snapshot.path) ||
-            !fs::RamVolTruncate(acquired.snapshot.path, length, &ram_node))
+        if (fs::routing::IsKernelPrivateRamVolPath(acquired.snapshot.path) || fresh.vfs_object == 0)
         {
             core::LinuxFdIoGuardExit(&guard);
             core::LinuxFdAcquiredRelease(&acquired);
             return kEIO;
         }
-        // By the node truncated; the shared LinuxPageCacheNoteTruncate below
-        // carries no RamVol node id and is a no-op for RamVol.
-        fs::PageCacheNoteBackingTruncate(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
-                                         acquired.snapshot.path, length);
+        fs::VfsQuotaWriteGuard q_guard{};
+        if (q_guard.Lock(fs::VfsBackend::RamVol, 0u))
+        {
+            u64 q_old = fresh.size;
+            bool is_dir = false;
+            bool sealed = false;
+            if (!fs::RamVolStatNode(fresh.vfs_object, &q_old, &is_dir, &sealed))
+            {
+                (void)q_guard.Abort();
+                core::LinuxFdIoGuardExit(&guard);
+                core::LinuxFdAcquiredRelease(&acquired);
+                return kENOENT;
+            }
+            if (const i64 q_err = q_guard.Reserve(p, q_old, length); q_err < 0)
+            {
+                (void)q_guard.Abort();
+                core::LinuxFdIoGuardExit(&guard);
+                core::LinuxFdAcquiredRelease(&acquired);
+                return q_err;
+            }
+        }
+        i64 rv_err = 0;
+        u64 rv_old_sz = 0;
+        if (!fs::RamVolTruncateNode(fresh.vfs_object, length, &rv_err, &rv_old_sz))
+        {
+            (void)q_guard.Abort();
+            core::LinuxFdIoGuardExit(&guard);
+            core::LinuxFdAcquiredRelease(&acquired);
+            return (rv_err == fs::kRamVolNodeGone) ? kENOENT : (rv_err == fs::kRamVolNodeSealed) ? kEROFS : kEIO;
+        }
+        (void)q_guard.Commit(length, rv_old_sz);
+        fs::PageCacheNoteBackingTruncate(
+            fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, fresh.vfs_object, 0), acquired.snapshot.path,
+            length);
     }
     else if (acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
     {
@@ -1674,15 +1748,38 @@ i64 DoFtruncate(u64 fd, u64 length)
         // A retired node id or replaced block device may belong to another file now: never touch it.
         const bool live = dev.read != nullptr && fs::duetfs::DuetFsNodeGeneration(
                                                      fresh.vfs_volume, fresh.first_cluster) == fresh.vfs_generation;
-        const u32 tst =
-            live ? fs::duetfs::duetfs_truncate(&dev, acquired.snapshot.first_cluster, static_cast<u32>(length))
-                 : fs::duetfs::kStatusIo;
+        fs::VfsQuotaWriteGuard q_guard{};
+        u64 q_old = fresh.size;
+        if (live && q_guard.Lock(fs::VfsBackend::DuetFs, fresh.vfs_volume))
+        {
+            // Fail closed when live size cannot be queried under enforced quota.
+            u32 live_duet_sz = 0;
+            if (fs::duetfs::duetfs_node_size(&dev, fresh.first_cluster, &live_duet_sz) != fs::duetfs::kStatusOk)
+            {
+                (void)q_guard.Abort();
+                core::LinuxFdIoGuardExit(&guard);
+                core::LinuxFdAcquiredRelease(&acquired);
+                return kEIO;
+            }
+            q_old = live_duet_sz;
+            if (const i64 q_err = q_guard.Reserve(p, q_old, length); q_err < 0)
+            {
+                (void)q_guard.Abort();
+                core::LinuxFdIoGuardExit(&guard);
+                core::LinuxFdAcquiredRelease(&acquired);
+                return q_err;
+            }
+        }
+        const u32 tst = live ? fs::duetfs::duetfs_truncate(&dev, fresh.first_cluster, static_cast<u32>(length))
+                             : fs::duetfs::kStatusIo;
         if (tst != fs::duetfs::kStatusOk)
         {
+            (void)q_guard.Abort();
             core::LinuxFdIoGuardExit(&guard);
             core::LinuxFdAcquiredRelease(&acquired);
             return DuetFsTruncateErrno(tst);
         }
+        (void)q_guard.Commit(length, q_old);
     }
     else if (acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingFat32)
     {
@@ -1692,6 +1789,38 @@ i64 DoFtruncate(u64 fd, u64 length)
             core::LinuxFdIoGuardExit(&guard);
             core::LinuxFdAcquiredRelease(&acquired);
             return kENOENT;
+        }
+        fs::VfsQuotaWriteGuard q_guard{};
+        u64 q_old = fresh.size;
+        if (q_guard.Lock(fs::VfsBackend::Fat32, acquired.snapshot.vfs_volume))
+        {
+            fs::fat32::DirEntry before{};
+            if (fresh.vfs_object != 0)
+            {
+                // Pinned fd: never fall back to path lookup on a retired slot.
+                if (!fs::fat32::Fat32EntryAtSlot(v, fresh.vfs_object, fresh.vfs_generation, &before))
+                {
+                    (void)q_guard.Abort();
+                    core::LinuxFdIoGuardExit(&guard);
+                    core::LinuxFdAcquiredRelease(&acquired);
+                    return kENOENT;
+                }
+            }
+            else if (!fs::fat32::Fat32LookupPath(v, fresh.path, &before))
+            {
+                (void)q_guard.Abort();
+                core::LinuxFdIoGuardExit(&guard);
+                core::LinuxFdAcquiredRelease(&acquired);
+                return kENOENT;
+            }
+            q_old = before.size_bytes;
+            if (const i64 q_err = q_guard.Reserve(p, q_old, length); q_err < 0)
+            {
+                (void)q_guard.Abort();
+                core::LinuxFdIoGuardExit(&guard);
+                core::LinuxFdAcquiredRelease(&acquired);
+                return q_err;
+            }
         }
         // Truncate the fd's file by its identity (slot + generation), never
         // by path: the file may have been renamed or unlinked while open
@@ -1713,10 +1842,12 @@ i64 DoFtruncate(u64 fd, u64 length)
         }
         if (!ok)
         {
+            (void)q_guard.Abort();
             core::LinuxFdIoGuardExit(&guard);
             core::LinuxFdAcquiredRelease(&acquired);
             return kEIO;
         }
+        (void)q_guard.Commit(length, q_old);
         // The identity is unchanged by a truncate (even to 0); refresh this
         // description's first-cluster mirror to the live chain (every other
         // description resolves the live entry on use).

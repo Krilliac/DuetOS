@@ -53,13 +53,12 @@ extern duetos::u32 g_save_epoch;
 // cannot prove the refusal fired.
 extern duetos::u32 g_save_refusals;
 
-// Per-user Notes documents: "NOTES/<8 hex>.TXT" on the FAT32 root
-// volume, the hex being FNV-1a 32 of the account name. 8.3 form so
-// v0 doesn't need LFN emission. `temp` selects the ".TMP" sibling the
-// atomic save writes first. False (and nothing written) for an empty
-// name or a buffer under kUserNotesPathCap.
+// Per-user Notes documents: "NOTES/<64 hex>.TXT" on the FAT32 root
+// volume, the hex being SHA-256 of the account name (user_scope.h). `temp`
+// selects the ".TMP" sibling the backup-rename save writes first. False
+// (and nothing written) for an empty name or a buffer under kUserNotesPathCap.
 inline constexpr char kUserNotesDir[] = "NOTES";
-constexpr duetos::u32 kUserNotesPathCap = 24;
+constexpr duetos::u32 kUserNotesPathCap = 80;
 bool UserNotesPath(const char* user, bool temp, char* out, duetos::u32 cap);
 
 // Copy the user name of the session the desktop acts for into `out`:

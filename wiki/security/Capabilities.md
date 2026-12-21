@@ -119,10 +119,11 @@ Some cap checks are argument- or call-pattern-dependent, so their
 syscalls stay **dynamic** rows in `abi/native_syscalls.json` (no
 `cap_table.def` row) and the handler enforces the cap:
 
-- **Microphone capture -> `kCapInput`.** `SYS_AUDIO_READ` and the
+- **Microphone capture -> `kCapAudioCapture`.** `SYS_AUDIO_READ` and the
   capture ops (4..7, 9) of `SYS_AUDIO_DEVICE_INFO`
-  (`kernel/syscall/audio_syscall.cpp`, `CallerMayCapture`) require
-  `kCapInput`, the cap that already gates global key/cursor polling.
+  (`kernel/syscall/audio_syscall.cpp`, `CallerMayCaptureAudio`) require
+  the dedicated `kCapAudioCapture` bit (14), split out of `kCapInput` so
+  callers that poll global keys/cursor cannot also record from the mic.
   The check runs before `CaptureStart`, so a capless caller never
   switches the microphone on or drains the capture ring. A capless
   caller sees a consistent "no capture device" (device info reports 0,
@@ -136,10 +137,8 @@ syscalls stay **dynamic** rows in `abi/native_syscalls.json` (no
   cannot drain another; the cursor is released, and the microphone
   stopped with the last recorder, at process exit. Playback is ungated
   by design: each process mixes only through its own producer cursor and
-  the per-process mixer volume / mute can silence it. GAP: the microphone
-  shares
-  `kCapInput`; a dedicated capture cap is pending, so every role that
-  holds input polling can also record.
+  the per-process mixer volume / mute can silence it. No built-in role
+  except `root` holds `kCapAudioCapture` (`developer`/`auditor` do not).
 - **Linux tty / COM1 output -> `kCapSerialConsole`.** Linux writes that
   reach COM1 (fd 1/2 on the reserved tty, `sendfile` to such an fd, and
   `open("/dev/tty")` + `write`) share one gate,
@@ -220,19 +219,20 @@ performs the authoritative cap check.
 <!-- AUTO:cap_list -->
 | # | Capability |
 |---|------------|
-| 1 | `kCapDebug` |
-| 2 | `kCapDiag` |
-| 3 | `kCapFsRead` |
-| 4 | `kCapFsWrite` |
-| 5 | `kCapInput` |
-| 6 | `kCapJitCode` |
-| 7 | `kCapNet` |
-| 8 | `kCapNetAdmin` |
-| 9 | `kCapPowerTune` |
-| 10 | `kCapSchedPriority` |
-| 11 | `kCapSerialConsole` |
-| 12 | `kCapServiceControl` |
-| 13 | `kCapSpawnThread` |
+| 1 | `kCapAudioCapture` |
+| 2 | `kCapDebug` |
+| 3 | `kCapDiag` |
+| 4 | `kCapFsRead` |
+| 5 | `kCapFsWrite` |
+| 6 | `kCapInput` |
+| 7 | `kCapJitCode` |
+| 8 | `kCapNet` |
+| 9 | `kCapNetAdmin` |
+| 10 | `kCapPowerTune` |
+| 11 | `kCapSchedPriority` |
+| 12 | `kCapSerialConsole` |
+| 13 | `kCapServiceControl` |
+| 14 | `kCapSpawnThread` |
 <!-- /AUTO:cap_list -->
 
 _The capability inventory above is auto-synced by

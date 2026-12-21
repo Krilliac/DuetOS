@@ -23,11 +23,10 @@
  * issuing direct NT system calls, whose numbers would otherwise alias
  * Linux ones) gets no side effect.
  *
- * GAP: this is the 64-bit (IA32_LSTAR) path only. IA32_CSTAR, the
- * compat-mode SYSCALL target, is never programmed; on AMD a ring-3
- * far jump to the 32-bit user code segment followed by `syscall`
- * enters ring 0 at CSTAR and never reaches this gate. See Roadmap
- * "Compat-mode SYSCALL (IA32_CSTAR) has no entry".
+ * Compat-mode SYSCALL (IA32_CSTAR, AMD; Intel raises #UD) routes to
+ * `cstar_compat_syscall_entry` (kernel/arch/x86_64/cstar_entry.S), a
+ * KPTI-safe ENDBR64 stub that unconditionally returns -ENOSYS via iretq
+ * to 0x3B / 0x43 without trusting caller RSP or GS.
  */
 
 #include "arch/x86_64/syscall_msr.h"

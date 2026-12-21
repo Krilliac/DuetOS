@@ -882,6 +882,7 @@ struct CookieCtx
     bool have_hop = false;
     bool hop_https = false;
     char hop_host[256] = {};
+    u64 jar_epoch = net::CookieJarEpoch();
 };
 #include "w3u_d5_browser_on_set_cookie.inc"
 #include "w3u_d5_browser_build_hop_cookies.inc"

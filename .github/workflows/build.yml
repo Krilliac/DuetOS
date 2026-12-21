@@ -721,7 +721,10 @@ jobs:
   # KVM and run TCG at ~1/50 native speed). The bringup profile
   # still exercises every compile-time flavor decision (cap-audit,
   # lockdep, asserts, klog floor, ubsan) up through driver init,
-  # which is what we care about validating per-flavor.
+  # which is what we care about validating per-flavor. Lockdep is
+  # gated, not just exercised: profile-boot-smoke.sh runs
+  # tools/test/lockdep-pairs.sh and fails the leg on any record outside
+  # tools/test/lockdep-allowlist.txt.
   #
   # Per-flavor timeouts are 480s — matches the main qemu-smoke job's
   # generous budget for TCG. The kernel exits well under that on a
@@ -1697,6 +1700,8 @@ jobs:
           python3 tools/test/check-smoke-line-atomicity.py --self-test
           python3 tools/test/check-smoke-line-atomicity.py --gate --max-verdict 539
           python3 tools/test/check-native-syscall-idl.py
+          bash tools/test/lockdep-gate-test.sh
+          bash tools/test/lockdep-class-contract.sh
 
   rust-host-tests:
     # Hosted #[test]s for every crate in tools/dev/cargo-host-test.sh

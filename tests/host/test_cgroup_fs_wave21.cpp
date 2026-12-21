@@ -378,6 +378,7 @@ void TestCgroupProcsAttachMigrateAndLimits()
     EXPECT_EQ(CgroupFsMkdir(table.get(), "/team", nullptr), 0);
     EXPECT_EQ(CgroupFsMkdir(table.get(), "/team/svc-a", nullptr), 0);
     EXPECT_EQ(CgroupFsMkdir(table.get(), "/team/svc-b", nullptr), 0);
+    EXPECT_EQ(WriteStr(table.get(), "/team/cgroup.subtree_control", "+memory +pids\n"), 14);
 
     // Attach 3 PIDs out of order -> serialized strictly ascending.
     EXPECT_EQ(WriteStr(table.get(), "/team/svc-a/cgroup.procs", "300\n"), 4);
@@ -555,6 +556,81 @@ void TestCgroupFsSelfTestPasses()
     EXPECT_TRUE(g_crypto_serial.find("FAIL") == std::string::npos);
 }
 
+// ===========================================================================
+// 8. cgroup.subtree_control delegation enforcement (U23)
+// ===========================================================================
+void TestSubtreeControlDelegationEnforcement()
+{
+    auto table = std::make_unique<CgroupTable>();
+    CgroupTableInit(table.get());
+    CgroupFsResetMetadata(table.get());
+
+    // Root delegates cpu, memory, and pids by default (depth-1 compatibility);
+    // non-root nodes default empty and enforce availability on descendants.
+    ExpectReadStr(table.get(), "/cgroup.controllers", "cpu memory pids\n");
+    ExpectReadStr(table.get(), "/cgroup.subtree_control", "cpu memory pids\n");
+
+    EXPECT_EQ(CgroupFsMkdir(table.get(), "/parent", nullptr), 0);
+    EXPECT_EQ(CgroupFsMkdir(table.get(), "/parent/child", nullptr), 0);
+    EXPECT_EQ(CgroupFsMkdir(table.get(), "/parent/child/grand", nullptr), 0);
+
+    ExpectReadStr(table.get(), "/parent/cgroup.controllers", "cpu memory pids\n");
+    ExpectReadStr(table.get(), "/parent/cgroup.subtree_control", "\n");
+
+    ExpectReadStr(table.get(), "/parent/child/cgroup.controllers", "\n");
+    CgroupFsResolvedPath res{};
+    EXPECT_EQ(CgroupFsResolvePath(table.get(), "/parent/child/cpu.max", &res), kCgroupFsErrNoEnt);
+    EXPECT_EQ(CgroupFsResolvePath(table.get(), "/parent/child/memory.max", &res), kCgroupFsErrNoEnt);
+    EXPECT_EQ(CgroupFsResolvePath(table.get(), "/parent/child/pids.max", &res), kCgroupFsErrNoEnt);
+    char buf[64];
+    EXPECT_EQ(CgroupFsRead(table.get(), "/parent/child/cpu.stat", 0u, buf, sizeof(buf)), kCgroupFsErrNoEnt);
+    EXPECT_EQ(WriteStr(table.get(), "/parent/child/cpu.max", "50000 100000\n"), kCgroupFsErrNoEnt);
+    CgroupFsStatInfo st{};
+    EXPECT_EQ(CgroupFsStat(table.get(), "/parent/child/memory.current", &st), kCgroupFsErrNoEnt);
+    EXPECT_EQ(CgroupFsStat(table.get(), "/parent/child", &st), 0);
+    EXPECT_EQ(st.size, 4u + 1u);
+    CgroupFsDirEntry entries[kCgroupFsMaxDirEntries];
+    u32 total = 0u;
+    EXPECT_EQ(CgroupFsListDir(table.get(), "/parent/child", entries, kCgroupFsMaxDirEntries, &total), 5);
+    EXPECT_EQ(total, 5u);
+    EXPECT_EQ(CgroupFsMkdir(table.get(), "/parent/child/cpu.max", nullptr), kCgroupFsErrExist);
+    EXPECT_EQ(WriteStr(table.get(), "/parent/child/cgroup.subtree_control", "+cpu\n"), kCgroupFsErrNoEnt);
+    ExpectReadStr(table.get(), "/parent/child/cgroup.subtree_control", "\n");
+    EXPECT_EQ(WriteStr(table.get(), "/parent/child/cgroup.subtree_control", "-cpu\n"), 5);
+
+    EXPECT_EQ(WriteStr(table.get(), "/parent/cgroup.subtree_control", "+cpu +pids\n"), 11);
+    ExpectReadStr(table.get(), "/parent/child/cgroup.controllers", "cpu pids\n");
+    EXPECT_EQ(WriteStr(table.get(), "/parent/child/cpu.max", "25000 100000\n"), 13);
+    ExpectReadStr(table.get(), "/parent/child/cpu.max", "25000 100000\n");
+    EXPECT_EQ(WriteStr(table.get(), "/parent/child/pids.max", "4\n"), 2);
+    EXPECT_EQ(CgroupFsResolvePath(table.get(), "/parent/child/memory.max", &res), kCgroupFsErrNoEnt);
+    EXPECT_EQ(CgroupFsStat(table.get(), "/parent/child", &st), 0);
+    EXPECT_EQ(st.size, 4u + 3u + 2u + 1u);
+    EXPECT_EQ(CgroupFsListDir(table.get(), "/parent/child", entries, kCgroupFsMaxDirEntries, &total), 10);
+    EXPECT_EQ(total, 10u);
+
+    EXPECT_EQ(WriteStr(table.get(), "/parent/child/cgroup.subtree_control", "+cpu\n"), 5);
+    ExpectReadStr(table.get(), "/parent/child/grand/cgroup.controllers", "cpu\n");
+    EXPECT_EQ(CgroupFsResolvePath(table.get(), "/parent/child/grand/cpu.max", &res), 0);
+    EXPECT_EQ(WriteStr(table.get(), "/parent/cgroup.subtree_control", "-cpu\n"), 5);
+    ExpectReadStr(table.get(), "/parent/child/cgroup.controllers", "pids\n");
+    ExpectReadStr(table.get(), "/parent/child/cgroup.subtree_control", "\n");
+    ExpectReadStr(table.get(), "/parent/child/grand/cgroup.controllers", "\n");
+    EXPECT_EQ(CgroupFsResolvePath(table.get(), "/parent/child/cpu.max", &res), kCgroupFsErrNoEnt);
+    EXPECT_EQ(CgroupFsResolvePath(table.get(), "/parent/child/grand/cpu.max", &res), kCgroupFsErrNoEnt);
+
+    EXPECT_EQ(WriteStr(table.get(), "/parent/cgroup.subtree_control", "+cpu\n"), 5);
+    ExpectReadStr(table.get(), "/parent/child/cgroup.subtree_control", "\n");
+    ExpectReadStr(table.get(), "/parent/child/grand/cgroup.controllers", "\n");
+
+    EXPECT_EQ(WriteStr(table.get(), "/cgroup.subtree_control", "-cpu\n"), 5);
+    ExpectReadStr(table.get(), "/cgroup.controllers", "cpu memory pids\n");
+    EXPECT_EQ(CgroupFsResolvePath(table.get(), "/cpu.max", &res), 0);
+    ExpectReadStr(table.get(), "/parent/cgroup.controllers", "memory pids\n");
+    EXPECT_EQ(CgroupFsResolvePath(table.get(), "/parent/cpu.max", &res), kCgroupFsErrNoEnt);
+    ExpectReadStr(table.get(), "/parent/cgroup.subtree_control", "pids\n");
+}
+
 } // namespace
 
 int main()
@@ -566,5 +642,6 @@ int main()
     TestDefaultKernelTableFacade();
     TestLinuxRtSchedulerAdapter();
     TestCgroupFsSelfTestPasses();
+    TestSubtreeControlDelegationEnforcement();
     return duetos_host_test::finish_main("cgroup_fs_wave21");
 }

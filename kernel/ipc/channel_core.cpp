@@ -28,7 +28,8 @@ std::mutex g_channel_epoch_lock;
 std::atomic<ChannelCoreHostInitializePreClaimHook> g_initialize_preclaim_hook{nullptr};
 std::atomic<void*> g_initialize_preclaim_context{nullptr};
 #else
-constinit sync::SpinLock g_channel_epoch_lock{};
+constinit sync::SpinLock g_channel_epoch_lock{
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassChannelEpoch};
 #endif
 constinit ChannelEpoch g_next_channel_epoch = 1;
 
@@ -332,7 +333,7 @@ void InitializeCoreLock(ChannelCore& core)
     core.lock.now_serving = 0;
 #if !defined(DUETOS_HOST_TEST)
     core.lock.owner_cpu = 0xFFFFFFFFu;
-    core.lock.class_id = sync::kLockClassUnclassified;
+    core.lock.class_id = sync::kLockClassChannelCore;
 #endif
 }
 

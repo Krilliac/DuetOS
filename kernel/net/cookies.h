@@ -105,6 +105,17 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
 void CookieSetFromHeader(const char* host, const char* req_path, const char* set_cookie_hv, duetos::i64 now_unix,
                          bool is_secure, bool is_same_site, bool is_top_level_nav);
 
+// Epoch-fenced variant: checks `CookieJarEpoch() == expected_epoch` and mutates
+// the jar under the same g_jar_lock hold so an in-flight Set-Cookie from a
+// prior session cannot land after CookieJarClear(). Returns true iff the
+// header passed validation and epoch matched (including deletion expiry).
+bool CookieSetFromHeaderIfEpoch(duetos::u64 expected_epoch, const char* host, const char* req_path,
+                                const char* set_cookie_hv, duetos::i64 now_unix, bool is_secure, bool is_same_site,
+                                bool is_top_level_nav);
+
+// Current jar generation epoch (monotonically incremented on CookieJarClear).
+duetos::u64 CookieJarEpoch();
+
 // RFC 6265bis section 5.2 schemeful same-site test: true iff both URLs use the same
 // scheme (`a_https == b_https`) and their hosts share a registrable domain
 // (eTLD+1 by the PSL algorithm; under an exception rule such as

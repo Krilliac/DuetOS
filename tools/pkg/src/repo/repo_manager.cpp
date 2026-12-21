@@ -2,6 +2,7 @@
 
 #include "crypto/verifier.hpp"
 #include "net/fetcher.hpp"
+#include "util/validation.hpp"
 
 #include <toml++/toml.hpp>
 
@@ -146,10 +147,10 @@ constexpr std::string_view kDefaultConfigDir = "/etc/duet-pkg";
     for (const auto& e : entries)
     {
         out << "\n[[repo]]\n";
-        out << "name               = \"" << e.name << "\"\n";
-        out << "url                = \"" << e.url << "\"\n";
-        out << "trust_fingerprint  = \"" << e.trust_fingerprint << "\"\n";
-        out << "last_synced        = \"" << e.last_synced << "\"\n";
+        out << "name               = " << duet::util::QuoteTomlString(e.name) << "\n";
+        out << "url                = " << duet::util::QuoteTomlString(e.url) << "\n";
+        out << "trust_fingerprint  = " << duet::util::QuoteTomlString(e.trust_fingerprint) << "\n";
+        out << "last_synced        = " << duet::util::QuoteTomlString(e.last_synced) << "\n";
         out << "package_count      = " << e.package_count << "\n";
     }
     return out.str();
@@ -221,6 +222,11 @@ constexpr std::string_view kDefaultConfigDir = "/etc/duet-pkg";
         {
             return std::unexpected(
                 MakeError(ErrorCode::ManifestMissingField, std::string{source_label} + ": [[repo]] missing name"));
+        }
+        if (!IsValidRepoName(e.name))
+        {
+            return std::unexpected(
+                MakeError(ErrorCode::InvalidArgument, std::string{source_label} + ": [[repo]] has invalid name"));
         }
         out.push_back(std::move(e));
     }
@@ -359,6 +365,10 @@ Expected<RepoIndexEntry> RepoManager::Add(std::string_view url, std::string_view
         return std::unexpected(MakeError(ErrorCode::KeyNotTrusted, "--trust-key must be 64 lowercase hex chars: " +
                                                                        std::string{trust_fingerprint}));
     }
+    if (duet::util::HasControlChar(url))
+    {
+        return std::unexpected(MakeError(ErrorCode::InvalidArgument, "repo URL contains control characters"));
+    }
     const std::string base = TrimUrl(url);
     const std::string body_url = base + "/repo.toml";
     const std::string sig_url = base + "/repo.toml.sig";
@@ -482,6 +492,10 @@ Expected<std::vector<RepoIndexEntry>> RepoManager::Sync(std::string_view only_na
     {
         if (!only_name.empty() && entry.name != only_name)
             continue;
+        if (!IsValidRepoName(entry.name) || duet::util::HasControlChar(entry.url))
+        {
+            return std::unexpected(MakeError(ErrorCode::InvalidArgument, "invalid repo index entry"));
+        }
         const std::string body_url = entry.url + "/repo.toml";
         const std::string sig_url = entry.url + "/repo.toml.sig";
         auto body = DownloadToBytes(body_url, allow_insecure);

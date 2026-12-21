@@ -336,7 +336,7 @@ void TestChaChaAndArgon2idGuards()
     u8 rt[8]{};
     u8 tag[sec::kPoly1305TagBytes]{};
 
-    sec::ChaCha20Poly1305Encrypt(key, nonce, ad, sizeof(ad), pt, sizeof(pt), ct, tag);
+    EXPECT_TRUE(sec::ChaCha20Poly1305Encrypt(key, nonce, ad, sizeof(ad), pt, sizeof(pt), ct, tag));
     EXPECT_TRUE(sec::ChaCha20Poly1305Decrypt(key, nonce, ad, sizeof(ad), ct, sizeof(ct), tag, rt));
     EXPECT_EQ(std::memcmp(rt, pt, sizeof(pt)), 0);
 

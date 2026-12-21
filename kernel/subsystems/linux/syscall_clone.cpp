@@ -17,10 +17,11 @@
  * remaining flags as anything other than the no-op default that
  * a single-AS / single-fd-table model already implements.
  *
- * fork() uses a separate copy-on-write address space (mm/cow.h; vfork and
- * CLONE_VM|CLONE_VFORK take the same COW fork; CLONE_VM alone, or CLONE_THREAD
- * without CLONE_VM, is -EINVAL). execve() performs an in-place transactional image
- * replacement through the shared loader path.
+ * fork() uses a separate copy-on-write address space (mm/cow.h). vfork and
+ * CLONE_VFORK take the same COW fork, and the calling thread sleeps until the
+ * child execs or exits (VforkWaitForChild). CLONE_VM alone, or CLONE_THREAD
+ * without CLONE_VM, is -EINVAL. execve() performs an in-place transactional
+ * image replacement through the shared loader path.
  *
  * Threading model: the new Task shares the calling Process —
  * same caps, same PID (in the Linux task-group sense), same AS,
@@ -34,6 +35,7 @@
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/linux/fanotify.h"
 #include "subsystems/linux/inotify.h"
+#include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_pipe.h"
@@ -50,6 +52,7 @@
 #include "proc/process.h"
 #include "util/string.h"
 #include "sched/sched.h"
+#include "sync/spinlock.h"
 
 namespace duetos::subsystems::linux::internal
 {
@@ -222,6 +225,92 @@ void InitForkChildSignalState(sched::Task* task, void* context)
     // sanitized RFLAGS, MSR_FS_BASE, MSR_GS_BASE) so both fork()
     // children and clone() threads preserve callee-saved GPRs and TLS.
     arch::EnterUserModeForkFrame(&d.frame);
+}
+
+// ---- CLONE_VFORK completion (Linux vfork_done) ----
+// One row per in-flight vfork: child pid and whether the child has exec'd or
+// exited (LinuxVforkRelease). Reserved before SchedCreateUserPrepared can run
+// and freed on every exit path by ScopedVforkSlot. Leaf lock only.
+constexpr u32 kVforkSlotCap = 64;
+
+struct VforkSlot
+{
+    u64 child_pid;
+    bool in_use;
+    bool released;
+};
+
+constinit VforkSlot g_vfork_slots[kVforkSlotCap] = {};
+
+constinit sync::SpinLock g_vfork_lock = {
+    .next_ticket = 0,
+    .now_serving = 0,
+    .owner_cpu = 0xFFFFFFFFu,
+    .class_id = sync::kLockClassUnclassified,
+};
+
+i32 VforkReserve(u64 child_pid)
+{
+    sync::SpinLockGuard guard(g_vfork_lock);
+    for (u32 i = 0; i < kVforkSlotCap; ++i)
+    {
+        if (g_vfork_slots[i].in_use)
+            continue;
+        g_vfork_slots[i] = VforkSlot{child_pid, true, false};
+        return static_cast<i32>(i);
+    }
+    return -1;
+}
+
+bool VforkReleased(u32 slot)
+{
+    sync::SpinLockGuard guard(g_vfork_lock);
+    return g_vfork_slots[slot].released;
+}
+
+void VforkFree(u32 slot)
+{
+    sync::SpinLockGuard guard(g_vfork_lock);
+    g_vfork_slots[slot] = VforkSlot{};
+}
+
+struct ScopedVforkSlot
+{
+    i32 slot = -1;
+    ScopedVforkSlot() = default;
+    ~ScopedVforkSlot()
+    {
+        if (slot >= 0)
+            VforkFree(static_cast<u32>(slot));
+    }
+    ScopedVforkSlot(const ScopedVforkSlot&) = delete;
+    ScopedVforkSlot& operator=(const ScopedVforkSlot&) = delete;
+};
+
+// Linux wait_for_vfork_done(): sleep until the child execs or exits
+// (authoritative LinuxVforkRelease, with SchedFindProcessByPidRetained as
+// secondary fallback). Killable, not signal-interruptible: a handled signal
+// stays pending until the vfork syscall returns.
+void VforkWaitForChild(core::Process* parent, u32 slot, u64 child_pid)
+{
+    for (;;)
+    {
+        if (VforkReleased(slot))
+            return;
+        {
+            core::ScopedProcessRef child(sched::SchedFindProcessByPidRetained(child_pid));
+            if (!child)
+                return;
+        }
+        // GAP: parent re-checks once per scheduler tick (no completion
+        // waitqueue), so release latency is up to 10 ms -- revisit with a
+        // per-child completion waitqueue.
+        const LinuxWaitResult r = LinuxInterruptibleWait(parent, sched::SchedNowTicks() + 1);
+        if (r == LinuxWaitResult::Cancelled)
+            return;
+        if (r == LinuxWaitResult::Interrupted)
+            sched::SchedSleepTicks(1); // avoid spinning when a handled signal is pending
+    }
 }
 
 } // namespace
@@ -398,6 +487,10 @@ i64 DoFork(u64 clone_flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 t
             core::ProcessInheritLinuxSecurityState(parent, child);
             // Snapshot automatic VM cursor while parent VM & siblings are quiesced.
             child->linux_mmap_cursor = ::duetos::core::ProcessMmapCursorSnapshot(parent);
+            // membarrier registration follows the copied mm (matching Linux
+            // dup_mm); exec clears it in syscall.cpp exec_committed.
+            __atomic_store_n(&child->linux_membarrier_registered,
+                             __atomic_load_n(&parent->linux_membarrier_registered, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
             // POSIX fork(2): the child inherits the parent's signal mask and
             // sigaction table; the pending-signal set is cleared.
             // The child's sigaltstack is inherited too; a full altstack table
@@ -465,6 +558,21 @@ i64 DoFork(u64 clone_flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 t
             mm::AddressSpaceRelease(child_as);
         }
         return snapshot_error;
+    }
+
+    // CLONE_VFORK: reserve the completion row before the child can run (it may
+    // exec or exit on another CPU before SchedCreateUserPrepared returns).
+    // ScopedVforkSlot frees the row on every exit path below, success included.
+    ScopedVforkSlot vfork_slot;
+    if ((clone_flags & kCloneVfork) != 0)
+    {
+        vfork_slot.slot = VforkReserve(child->pid);
+        if (vfork_slot.slot < 0)
+        {
+            rollback_fork_child_memfd(child);
+            core::ProcessRelease(child);
+            return kEAGAIN;
+        }
     }
 
     // Honor CLONE_CHILD_SETTID into child_as before publication so glibc's
@@ -551,12 +659,34 @@ i64 DoFork(u64 clone_flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 t
     arch::SerialWrite(" -> child pid=");
     arch::SerialWriteHex(child_pid);
     arch::SerialWrite("\n");
+    if (vfork_slot.slot >= 0)
+        VforkWaitForChild(parent, static_cast<u32>(vfork_slot.slot), child_pid);
     return static_cast<i64>(child_pid);
 }
 
 i64 DoFork()
 {
     return DoFork(0, 0, 0, 0, 0);
+}
+
+// vfork(2) == clone(CLONE_VM | CLONE_VFORK | SIGCHLD, 0, ...): COW child
+// (see DoClone's GAP) whose parent thread sleeps until it execs or exits.
+i64 DoVfork()
+{
+    constexpr u64 kSigchld = 17;
+    return DoFork(kCloneVm | kCloneVfork | kSigchld, 0, 0, 0, 0);
+}
+
+// Ends the wait of a vfork parent whose child `pid` has exec'd or exited
+// (Linux exec_mm_release / exit_mm -> complete_vfork_done). Idempotent.
+void LinuxVforkRelease(u64 pid)
+{
+    sync::SpinLockGuard guard(g_vfork_lock);
+    for (u32 i = 0; i < kVforkSlotCap; ++i)
+    {
+        if (g_vfork_slots[i].in_use && g_vfork_slots[i].child_pid == pid)
+            g_vfork_slots[i].released = true;
+    }
 }
 
 i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
@@ -600,8 +730,10 @@ i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
         // the caller's address space. Only the vfork shape (CLONE_VM |
         // CLONE_VFORK: posix_spawn, Go forkExec) is emulated, as a COW fork;
         // anything else would silently get a private copy (triage B36).
-        // GAP: vfork's parent suspension and shared memory are not modelled
-        // (COW fork) — revisit with a shared-address-space process.
+        // DoFork suspends the parent until the child execs or exits.
+        // GAP: the vfork child gets a COW copy, not the parent's memory (glibc
+        // posix_spawn's exec-errno handoff reads 0) -- revisit with a
+        // shared-address-space process.
         if ((flags & kCloneVm) != 0 && (flags & kCloneVfork) == 0)
             return kEINVAL;
         return DoFork(flags, child_stack, ptid_user, ctid_user, tls);

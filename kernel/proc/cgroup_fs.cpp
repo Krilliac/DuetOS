@@ -360,6 +360,40 @@ CgroupFsControlFile MatchControlFileName(const char* name)
     return CgroupFsControlFile::None;
 }
 
+u8 ControlFileControllerBit(CgroupFsControlFile cf)
+{
+    switch (cf)
+    {
+    case CgroupFsControlFile::CpuMax:
+    case CgroupFsControlFile::CpuWeight:
+    case CgroupFsControlFile::CpuStat:
+        return kCgroupCtrlCpu;
+    case CgroupFsControlFile::MemoryMax:
+    case CgroupFsControlFile::MemoryHigh:
+    case CgroupFsControlFile::MemoryCurrent:
+        return kCgroupCtrlMemory;
+    case CgroupFsControlFile::PidsMax:
+    case CgroupFsControlFile::PidsCurrent:
+        return kCgroupCtrlPids;
+    case CgroupFsControlFile::None:
+    case CgroupFsControlFile::CgroupProcs:
+    case CgroupFsControlFile::CgroupSubtreeControl:
+    case CgroupFsControlFile::CgroupControllers:
+    case CgroupFsControlFile::CgroupStat:
+        return 0u;
+    }
+    return 0u;
+}
+
+void ResetSidecarMasksLocked(SubtreeCtrlSidecar& sc, const CgroupTable* table)
+{
+    for (u32 n = 0u; n < kCgroupMaxNodes; ++n)
+    {
+        sc.masks[n] = (n == kCgroupRootId && table->nodes[n].in_use) ? kCgroupCtrlAll : 0u;
+        sc.node_seen_in_use[n] = table->nodes[n].in_use;
+    }
+}
+
 SubtreeCtrlSidecar* GetOrCreateSidecarLocked(const CgroupTable* table)
 {
     SubtreeCtrlSidecar* free_slot = nullptr;
@@ -372,11 +406,7 @@ SubtreeCtrlSidecar* GetOrCreateSidecarLocked(const CgroupTable* table)
             if (table->stats.nodes_created < sc.seen_nodes_created ||
                 table->stats.nodes_destroyed < sc.seen_nodes_destroyed)
             {
-                for (u32 n = 0u; n < kCgroupMaxNodes; ++n)
-                {
-                    sc.masks[n] = 0u;
-                    sc.node_seen_in_use[n] = table->nodes[n].in_use;
-                }
+                ResetSidecarMasksLocked(sc, table);
             }
             else
             {
@@ -389,7 +419,10 @@ SubtreeCtrlSidecar* GetOrCreateSidecarLocked(const CgroupTable* table)
                     }
                     else if (!sc.node_seen_in_use[n])
                     {
-                        sc.masks[n] = 0u;
+                        // Root delegates all built-in controllers by default so
+                        // depth-1 cgroups stay usable; non-root nodes default
+                        // closed (empty subtree_control).
+                        sc.masks[n] = (n == kCgroupRootId) ? kCgroupCtrlAll : 0u;
                         sc.node_seen_in_use[n] = true;
                     }
                 }
@@ -429,12 +462,108 @@ SubtreeCtrlSidecar* GetOrCreateSidecarLocked(const CgroupTable* table)
     free_slot->table_ptr = table;
     free_slot->seen_nodes_created = table->stats.nodes_created;
     free_slot->seen_nodes_destroyed = table->stats.nodes_destroyed;
-    for (u32 n = 0u; n < kCgroupMaxNodes; ++n)
-    {
-        free_slot->masks[n] = 0u;
-        free_slot->node_seen_in_use[n] = table->nodes[n].in_use;
-    }
+    ResetSidecarMasksLocked(*free_slot, table);
     return free_slot;
+}
+
+u8 AvailableControllersLocked(const SubtreeCtrlSidecar& sc, const CgroupTable* table, u32 cgroup_id)
+{
+    if (cgroup_id == kCgroupRootId)
+    {
+        return kCgroupCtrlAll;
+    }
+    if (cgroup_id >= kCgroupMaxNodes || !table->nodes[cgroup_id].in_use)
+    {
+        return 0u;
+    }
+
+    u8 mask = kCgroupCtrlAll;
+    u32 cur = table->nodes[cgroup_id].parent_id;
+    for (u32 step = 0u; step <= kCgroupMaxDepth + 1u; ++step)
+    {
+        if (cur >= kCgroupMaxNodes || !table->nodes[cur].in_use)
+        {
+            return 0u;
+        }
+        mask = static_cast<u8>(mask & sc.masks[cur]);
+        if (cur == kCgroupRootId)
+        {
+            return static_cast<u8>(mask & kCgroupCtrlAll);
+        }
+        cur = table->nodes[cur].parent_id;
+    }
+    return 0u;
+}
+
+void ClearBitsInDescendantsLocked(SubtreeCtrlSidecar& sc, const CgroupTable* table, u32 ancestor_id, u8 removed_bits)
+{
+    const u8 keep_mask = static_cast<u8>(~removed_bits);
+    for (u32 i = 1u; i < kCgroupMaxNodes; ++i)
+    {
+        if (i == ancestor_id || !table->nodes[i].in_use)
+        {
+            continue;
+        }
+        u32 cur = table->nodes[i].parent_id;
+        for (u32 step = 0u; step <= kCgroupMaxDepth + 1u; ++step)
+        {
+            if (cur == ancestor_id)
+            {
+                sc.masks[i] = static_cast<u8>(sc.masks[i] & keep_mask);
+                break;
+            }
+            if (cur == kCgroupRootId || cur >= kCgroupMaxNodes || !table->nodes[cur].in_use)
+            {
+                break;
+            }
+            cur = table->nodes[cur].parent_id;
+        }
+    }
+}
+
+u8 GetAvailableControllers(const CgroupTable* table, u32 cgroup_id)
+{
+    if (table == nullptr || cgroup_id >= kCgroupMaxNodes)
+    {
+        return 0u;
+    }
+    CgroupFsLockGuard guard(g_sidecar_lock);
+    const SubtreeCtrlSidecar* sc = GetOrCreateSidecarLocked(table);
+    return AvailableControllersLocked(*sc, table, cgroup_id);
+}
+
+bool IsControlFileEnabled(u8 available_mask, CgroupFsControlFile cf)
+{
+    const u8 bit = ControlFileControllerBit(cf);
+    return bit == 0u || (available_mask & bit) != 0u;
+}
+
+void EmitControllerNames(u8 mask, SliceWriter& w)
+{
+    bool first = true;
+    if ((mask & kCgroupCtrlCpu) != 0u)
+    {
+        w.PutStr("cpu");
+        first = false;
+    }
+    if ((mask & kCgroupCtrlMemory) != 0u)
+    {
+        if (!first)
+        {
+            w.PutChar(' ');
+        }
+        w.PutStr("memory");
+        first = false;
+    }
+    if ((mask & kCgroupCtrlPids) != 0u)
+    {
+        if (!first)
+        {
+            w.PutChar(' ');
+        }
+        w.PutStr("pids");
+    }
+    w.PutChar('\n');
 }
 
 u8 GetSubtreeMask(const CgroupTable* table, u32 cgroup_id)
@@ -457,6 +586,76 @@ void SetSubtreeMask(const CgroupTable* table, u32 cgroup_id, u8 mask)
     CgroupFsLockGuard guard(g_sidecar_lock);
     SubtreeCtrlSidecar* sc = GetOrCreateSidecarLocked(table);
     sc->masks[cgroup_id] = static_cast<u8>(mask & kCgroupCtrlAll);
+}
+
+i64 UpdateSubtreeMask(const CgroupTable* table, u32 cgroup_id, const char* data, usize data_len)
+{
+    if (table == nullptr || cgroup_id >= kCgroupMaxNodes)
+    {
+        return kCgroupFsErrInval;
+    }
+    CgroupFsLockGuard guard(g_sidecar_lock);
+    SubtreeCtrlSidecar* sc = GetOrCreateSidecarLocked(table);
+    const u8 available = AvailableControllersLocked(*sc, table, cgroup_id);
+    const u8 old_mask = sc->masks[cgroup_id];
+    u8 candidate = old_mask;
+    usize cursor = 0u;
+    const char* tok1 = nullptr;
+    usize tok1_len = 0u;
+    u32 token_count = 0u;
+    while (NextToken(data, data_len, &cursor, &tok1, &tok1_len))
+    {
+        if (tok1_len < 2u || (tok1[0] != '+' && tok1[0] != '-'))
+        {
+            return kCgroupFsErrInval;
+        }
+        const bool enable = (tok1[0] == '+');
+        const char* ctrl_name = tok1 + 1u;
+        const usize ctrl_len = tok1_len - 1u;
+        u8 bit = 0u;
+        if (SliceEq(ctrl_name, ctrl_len, "cpu"))
+        {
+            bit = kCgroupCtrlCpu;
+        }
+        else if (SliceEq(ctrl_name, ctrl_len, "memory"))
+        {
+            bit = kCgroupCtrlMemory;
+        }
+        else if (SliceEq(ctrl_name, ctrl_len, "pids"))
+        {
+            bit = kCgroupCtrlPids;
+        }
+        else
+        {
+            return kCgroupFsErrInval;
+        }
+
+        if (enable)
+        {
+            if ((available & bit) == 0u)
+            {
+                return kCgroupFsErrNoEnt;
+            }
+            candidate = static_cast<u8>(candidate | bit);
+        }
+        else
+        {
+            candidate = static_cast<u8>(candidate & static_cast<u8>(~bit));
+        }
+        ++token_count;
+    }
+    if (token_count == 0u)
+    {
+        return kCgroupFsErrInval;
+    }
+    const u8 masked = static_cast<u8>(candidate & kCgroupCtrlAll);
+    const u8 removed = static_cast<u8>(old_mask & static_cast<u8>(~masked));
+    sc->masks[cgroup_id] = masked;
+    if (removed != 0u)
+    {
+        ClearBitsInDescendantsLocked(*sc, table, cgroup_id, removed);
+    }
+    return static_cast<i64>(data_len);
 }
 
 i64 CgroupStatusToErrno(CgroupStatus status)
@@ -629,6 +828,10 @@ i64 ResolvePathOnTable(const CgroupTable* table, const char* path, CgroupFsResol
             {
                 return kCgroupFsErrNotDir; // trailing slash or extra components past a control file
             }
+            if (!IsControlFileEnabled(GetAvailableControllers(table, cur_id), cf))
+            {
+                return kCgroupFsErrNoEnt;
+            }
             out->type = CgroupFsNodeType::File;
             out->control_file = cf;
             out->cgroup_id = cur_id;
@@ -722,37 +925,11 @@ void SerializeControlFile(const CgroupTable* table, u32 cgroup_id, CgroupFsContr
     }
 
     case CgroupFsControlFile::CgroupSubtreeControl:
-    {
-        const u8 mask = GetSubtreeMask(table, cgroup_id);
-        bool first = true;
-        if ((mask & kCgroupCtrlCpu) != 0u)
-        {
-            w.PutStr("cpu");
-            first = false;
-        }
-        if ((mask & kCgroupCtrlMemory) != 0u)
-        {
-            if (!first)
-            {
-                w.PutChar(' ');
-            }
-            w.PutStr("memory");
-            first = false;
-        }
-        if ((mask & kCgroupCtrlPids) != 0u)
-        {
-            if (!first)
-            {
-                w.PutChar(' ');
-            }
-            w.PutStr("pids");
-        }
-        w.PutChar('\n');
+        EmitControllerNames(GetSubtreeMask(table, cgroup_id), w);
         break;
-    }
 
     case CgroupFsControlFile::CgroupControllers:
-        w.PutStr("cpu memory pids\n");
+        EmitControllerNames(GetAvailableControllers(table, cgroup_id), w);
         break;
 
     case CgroupFsControlFile::CgroupStat:
@@ -897,58 +1074,7 @@ i64 WriteControlFileOnTable(CgroupTable* table, u32 cgroup_id, CgroupFsControlFi
     }
 
     case CgroupFsControlFile::CgroupSubtreeControl:
-    {
-        // GAP: the mask is stored and read back only; child lookup, listing
-        // and cgroup.controllers ignore it, so every controller stays enabled
-        // in every cgroup — revisit with the delegation-default decision
-        // (Linux default-off would hide controller files in existing nested
-        // cgroups).
-        u8 candidate = GetSubtreeMask(table, cgroup_id);
-        u32 token_count = 0u;
-        while (NextToken(data, data_len, &cursor, &tok1, &tok1_len))
-        {
-            if (tok1_len < 2u || (tok1[0] != '+' && tok1[0] != '-'))
-            {
-                return kCgroupFsErrInval;
-            }
-            const bool enable = (tok1[0] == '+');
-            const char* ctrl_name = tok1 + 1u;
-            const usize ctrl_len = tok1_len - 1u;
-            u8 bit = 0u;
-            if (SliceEq(ctrl_name, ctrl_len, "cpu"))
-            {
-                bit = kCgroupCtrlCpu;
-            }
-            else if (SliceEq(ctrl_name, ctrl_len, "memory"))
-            {
-                bit = kCgroupCtrlMemory;
-            }
-            else if (SliceEq(ctrl_name, ctrl_len, "pids"))
-            {
-                bit = kCgroupCtrlPids;
-            }
-            else
-            {
-                return kCgroupFsErrInval;
-            }
-
-            if (enable)
-            {
-                candidate = static_cast<u8>(candidate | bit);
-            }
-            else
-            {
-                candidate = static_cast<u8>(candidate & static_cast<u8>(~bit));
-            }
-            ++token_count;
-        }
-        if (token_count == 0u)
-        {
-            return kCgroupFsErrInval;
-        }
-        SetSubtreeMask(table, cgroup_id, candidate);
-        return static_cast<i64>(data_len);
-    }
+        return UpdateSubtreeMask(table, cgroup_id, data, data_len);
 
     case CgroupFsControlFile::CpuMax:
     {
@@ -1272,8 +1398,13 @@ i64 ListDirOnTable(const CgroupTable* table, const char* path, CgroupFsDirEntry*
     u32 total = 0u;
     u32 written = 0u;
 
+    const u8 available_ctrls = GetAvailableControllers(table, resolved.cgroup_id);
     for (u32 i = 0u; i < kCgroupFsControlFileCount; ++i)
     {
+        if (!IsControlFileEnabled(available_ctrls, kControlFiles[i].id))
+        {
+            continue;
+        }
         if (written < max_entries)
         {
             CgroupFsDirEntry& ent = out_entries[written];
@@ -1333,8 +1464,17 @@ i64 StatOnTable(const CgroupTable* table, const char* path, CgroupFsStatInfo* ou
 
     if (resolved.type == CgroupFsNodeType::Directory)
     {
+        const u8 available_ctrls = GetAvailableControllers(table, resolved.cgroup_id);
+        u32 visible_files = 0u;
+        for (u32 i = 0u; i < kCgroupFsControlFileCount; ++i)
+        {
+            if (IsControlFileEnabled(available_ctrls, kControlFiles[i].id))
+            {
+                ++visible_files;
+            }
+        }
         out_stat->mode = kCgroupFsModeDir;
-        out_stat->size = kCgroupFsControlFileCount + table->nodes[resolved.cgroup_id].child_count;
+        out_stat->size = visible_files + table->nodes[resolved.cgroup_id].child_count;
         out_stat->writable = true;
     }
     else

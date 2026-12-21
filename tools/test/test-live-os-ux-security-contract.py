@@ -322,6 +322,7 @@ class LiveSuiteParserAndImageTests(unittest.TestCase):
             "[app-widgets-selftest] PASS\n"
             "[pass-d-selftest] PASS (widgets=ok, apps=28/28)\n"
             "[idiom-audit-selftest] PASS (wave-1)\n"
+            "[workpool-selftest] PASS\n"
             "  LOCKDEP ...  LOCK-ORDER VALIDATOR STATUS / PANIC MODE\n"
             "LOCKDEP: USAGE: LOCKDEP PANIC ON|OFF\n"
             "LOCKDEP PANIC: ARG MUST BE ON OR OFF\n"

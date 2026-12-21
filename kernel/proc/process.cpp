@@ -23,6 +23,7 @@
 #include "drivers/video/widget.h"
 #include "fs/file_route.h"
 #include "fs/io_uring.h"
+#include "fs/locks.h"
 #include "fs/ramfs.h"
 #include "fs/win32_fat32_holds.h"
 #include "mm/address_space.h"
@@ -156,7 +157,7 @@ CapSet ProcessCapsSnapshot(const Process* process)
     if (process == nullptr)
         return CapSetEmpty();
     AuthorizationContextSnapshot snapshot{};
-    return AuthorizationSnapshot(process->authorization, duetos::time::MonotonicNs(), &snapshot) &&
+    return AuthorizationSnapshotWithClock(process->authorization, &duetos::time::MonotonicNs, &snapshot) &&
                    snapshot.state == AuthorizationContextState::Live
                ? CapSet{snapshot.effective_bits}
                : CapSetEmpty();
@@ -187,7 +188,7 @@ bool ProcessInspectAuthorization(const Process* process, AuthorizationContextSna
         return false;
     *snapshot_out = {};
     return process != nullptr &&
-           AuthorizationSnapshot(process->authorization, duetos::time::MonotonicNs(), snapshot_out) &&
+           AuthorizationSnapshotWithClock(process->authorization, &duetos::time::MonotonicNs, snapshot_out) &&
            snapshot_out->state == AuthorizationContextState::Live;
 }
 
@@ -315,8 +316,8 @@ bool ProcessCapsGrantLease(Process* process, Cap cap, u64 deadline_ns, u64 gener
 {
     if (process == nullptr || ProcessGetNoNewPrivs(process))
         return false;
-    const u64 now = duetos::time::MonotonicNs();
-    return AuthorizationGrantLease(process->authorization, cap, now, deadline_ns, generation);
+    return AuthorizationGrantLeaseWithClock(process->authorization, cap, &duetos::time::MonotonicNs, deadline_ns,
+                                            generation);
 }
 
 bool ProcessCapsRevokeLease(Process* process, Cap cap, u64 expected_generation)
@@ -335,8 +336,8 @@ CapSet ProcessCapCeilingSnapshot(const Process* process)
 CapSet ProcessCapsDisableMask(Process* process, u64 disable_mask)
 {
     u64 before = 0;
-    return process != nullptr &&
-                   AuthorizationDisableMask(process->authorization, duetos::time::MonotonicNs(), disable_mask, &before)
+    return process != nullptr && AuthorizationDisableMaskWithClock(process->authorization, &duetos::time::MonotonicNs,
+                                                                   disable_mask, &before)
                ? CapSet{before}
                : CapSetEmpty();
 }
@@ -344,8 +345,8 @@ CapSet ProcessCapsDisableMask(Process* process, u64 disable_mask)
 CapSet ProcessCapsDropMask(Process* process, u64 drop_mask)
 {
     u64 before = 0;
-    return process != nullptr && AuthorizationDropIrreversiblyWithPrevious(
-                                     process->authorization, duetos::time::MonotonicNs(), drop_mask, &before)
+    return process != nullptr && AuthorizationDropIrreversiblyWithPreviousWithClock(
+                                     process->authorization, &duetos::time::MonotonicNs, drop_mask, &before)
                ? CapSet{before}
                : CapSetEmpty();
 }
@@ -647,10 +648,10 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     bool have_authorization = false;
     if (spawn_parent != nullptr)
     {
-        const u64 now_ns = duetos::time::MonotonicNs();
         have_authorization = AuthorizationContextKeyIsValid(spawn_parent->authorization) &&
-                             AuthorizationDeriveForSpawn(spawn_parent->authorization, now_ns, 0, bounded_caps,
-                                                         cap_ceiling, tick_budget, launch_profile, &p->authorization);
+                             AuthorizationDeriveForSpawnWithClock(
+                                 spawn_parent->authorization, &duetos::time::MonotonicNs, 0, bounded_caps, cap_ceiling,
+                                 tick_budget, launch_profile, &p->authorization);
     }
     else if (sandbox_launch)
     {
@@ -740,12 +741,12 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     p->dll_load_lock.owner = nullptr;
     p->dll_load_lock.waiters.head = nullptr;
     p->dll_load_lock.waiters.tail = nullptr;
-    p->dll_load_lock.class_id = sync::kLockClassUnclassified;
+    p->dll_load_lock.class_id = sync::kLockClassProcDllLoad;
     p->dll_load_lock.ownership_class = sched::Mutex::OwnershipClass::Internal;
     p->win32_heap_lock.owner = nullptr;
     p->win32_heap_lock.waiters.head = nullptr;
     p->win32_heap_lock.waiters.tail = nullptr;
-    p->win32_heap_lock.class_id = sync::kLockClassUnclassified;
+    p->win32_heap_lock.class_id = sync::kLockClassProcWin32Heap;
     p->win32_heap_lock.ownership_class = sched::Mutex::OwnershipClass::Internal;
     p->heap_base = 0;  // PeLoad fills these when the PE has
     p->heap_pages = 0; // imports — see subsystems/win32/heap.cpp
@@ -920,7 +921,7 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     p->linux_sigqueue_lock.next_ticket = 0;
     p->linux_sigqueue_lock.now_serving = 0;
     p->linux_sigqueue_lock.owner_cpu = 0xFFFFFFFFu;
-    p->linux_sigqueue_lock.class_id = sync::kLockClassUnclassified;
+    p->linux_sigqueue_lock.class_id = sync::kLockClassProcLinuxSigqueue;
     __atomic_store_n(&p->linux_rlimit_sigpending_cur, 0xFFFFFFFFFFFFFFFFull, __ATOMIC_RELEASE);
     // Rlimit soft caps default to "no cap below kernel hard
     // ceiling"; setrlimit/prlimit64 lower these and fd-alloc /
@@ -951,11 +952,14 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     p->linux_cwd_lock.next_ticket = 0;
     p->linux_cwd_lock.now_serving = 0;
     p->linux_cwd_lock.owner_cpu = 0xFFFFFFFFu;
-    p->linux_cwd_lock.class_id = sync::kLockClassUnclassified;
+    p->linux_cwd_lock.class_id = sync::kLockClassProcLinuxCwd;
     p->security_state_lock.next_ticket = 0;
     p->security_state_lock.now_serving = 0;
     p->security_state_lock.owner_cpu = 0xFFFFFFFFu;
-    p->security_state_lock.class_id = sync::kLockClassUnclassified;
+    p->security_state_lock.class_id = sync::kLockClassProcSecurityState;
+    // Shared per-type class: lockdep validates handle-table vs every other
+    // class; two tables are never held together (handle_table.h contract).
+    p->kobj_handles.lock.class_id = sync::kLockClassHandleTable;
     if (spawn_parent != nullptr)
     {
         ProcessInheritLinuxSecurityState(spawn_parent, p);
@@ -1004,6 +1008,8 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
         arch::SerialWrite("\n");
     }
 
+    KASSERT(p->kobj_handles.lock.class_id == sync::kLockClassHandleTable, "core/process",
+            "kobj_handles lock lost its lockdep class during ProcessCreate");
     KBP_PROBE_V(::duetos::debug::ProbeId::kProcessCreate, p->pid);
     return p;
 }
@@ -3313,6 +3319,11 @@ void ProcessCompleteExitFromReaper(Process* process)
         sched::WaitQueueWakeAll(&parent_to_wake->linux_wait_wq);
         ProcessRelease(parent_to_wake);
     }
+    // Release POSIX fcntl record locks now rather than waiting for wait4: a
+    // zombie stays findable by SchedFindProcessByPidRetained, so lazy reaping
+    // alone would let exited children block live callers.
+    ::duetos::fs::locks::ReleasePosixOwner(process->pid);
+    ::duetos::subsystems::linux::internal::LinuxVforkRelease(process->pid);
     ::duetos::subsystems::linux::internal::LinuxPidfdExitWake();
 }
 
@@ -3978,7 +3989,7 @@ i32 RecordFsWriteCheckLevel(Process* p, u64 bytes)
     if (p == nullptr || bytes == 0)
         return -1;
     const AuthorizationActionResult result =
-        AuthorizationRecordFsWrite(p->authorization, ::duetos::time::TickCount(), bytes);
+        AuthorizationRecordFsWriteWithClock(p->authorization, &::duetos::time::TickCount, bytes);
     if (!result.resolved)
     {
         KLOG_ONCE_WARN("proc", "RecordFsWrite: stale authorization owner; terminating fail-closed");
@@ -4074,6 +4085,8 @@ const char* CapName(Cap c)
         return "ServiceControl";
     case kCapJitCode:
         return "JitCode";
+    case kCapAudioCapture:
+        return "AudioCapture";
     case kCapCount:
         return "<sentinel>";
     default:
@@ -5044,6 +5057,7 @@ void ProcessSelfTest()
     Expect(StrEqual(CapName(kCapPowerTune), "PowerTune"), "CapName(PowerTune)");
     Expect(StrEqual(CapName(kCapServiceControl), "ServiceControl"), "CapName(ServiceControl)");
     Expect(StrEqual(CapName(kCapJitCode), "JitCode"), "CapName(JitCode)");
+    Expect(StrEqual(CapName(kCapAudioCapture), "AudioCapture"), "CapName(AudioCapture)");
     Expect(StrEqual(CapName(kCapCount), "<sentinel>"), "CapName(kCapCount) == <sentinel>");
 
     // Catches "added an enum value, forgot the switch arm" — every
@@ -5835,6 +5849,7 @@ using linux_ofd::OpenFileDescription;
 
 constinit OpenFileDescription g_ofd_pool[kOfdPoolCap] = {};
 sync::SpinLock g_ofd_lock{};
+u64 g_ofd_next_lock_gen = 1;
 
 // Allocate a fresh description with refcount 1. Returns the
 // 1-based pool index, or 0 if the pool is exhausted. Caller holds
@@ -5842,8 +5857,16 @@ sync::SpinLock g_ofd_lock{};
 u16 OfdAllocLocked(u64 offset, u32 status_flags, u8 regular_flags, u32 first_cluster, u32 size, u64 vfs_object,
                    u64 vfs_generation, u32 fat32_volume_tag)
 {
-    return linux_ofd::OfdAllocLocked(g_ofd_pool, kOfdPoolCap, offset, status_flags, regular_flags, first_cluster, size,
-                                     vfs_object, vfs_generation, fat32_volume_tag);
+    const u16 idx =
+        linux_ofd::OfdAllocLocked(g_ofd_pool, kOfdPoolCap, offset, status_flags, regular_flags, first_cluster, size,
+                                  vfs_object, vfs_generation, fat32_volume_tag, g_ofd_next_lock_gen);
+    if (idx != 0)
+    {
+        ++g_ofd_next_lock_gen;
+        if (g_ofd_next_lock_gen == 0)
+            g_ofd_next_lock_gen = 1;
+    }
+    return idx;
 }
 
 // Checked retain for an existing description. Caller holds g_ofd_lock.
@@ -5953,7 +5976,7 @@ namespace
 // linux_ofd::OfdReleaseAndReap).
 void LinuxFdReleaseOfd(u16 ofd)
 {
-    linux_ofd::OfdReleaseAndReap(g_ofd_pool, kOfdPoolCap, g_ofd_lock, ofd);
+    linux_ofd::OfdReleaseAndReap(g_ofd_pool, kOfdPoolCap, g_ofd_lock, ofd, &::duetos::fs::locks::ReleaseFlockOwner);
 }
 
 void LinuxFdOverlayOfdSnapshotLocked(const OpenFileDescription& description, Process::LinuxFd* snapshot)
@@ -6505,6 +6528,17 @@ void LinuxFdAcquiredRelease(LinuxFdAcquired* acquired)
     LinuxFdReleaseOfd(ofd);
     if (release_devpts)
         ::duetos::subsystems::linux::LinuxDevPtsOnFdClose(snap);
+}
+
+u64 LinuxFdOfdLockKey(const LinuxFdAcquired* acquired)
+{
+    if (acquired == nullptr || !acquired->owns_ofd_ref || acquired->snapshot.ofd == 0)
+        return 0;
+    sync::SpinLockGuard guard(g_ofd_lock);
+    const u16 ofd = acquired->snapshot.ofd;
+    if (ofd == 0 || ofd > kOfdPoolCap || g_ofd_pool[ofd - 1].refcount == 0)
+        return 0;
+    return g_ofd_pool[ofd - 1].lock_gen;
 }
 
 bool LinuxFdIoGuardEnter(const LinuxFdAcquired* acquired, LinuxFdIoGuard* guard)

@@ -284,10 +284,38 @@ button — the reclaim cadence is set by `RcuTick()` cadence.
 ## Lockdep
 
 [`Lockdep`](../../kernel/sync/lockdep.h) records the lock acquisition order
-the first time it sees a pair `(A, B)` and panics if a subsequent path
-tries `(B, A)`. The contract:
+the first time it sees a pair `(A, B)` and emits a single-write serial WARN
+if a subsequent path tries `(B, A)` (or acquires a `Sleep` class while
+holding a `Spin`/`Irq` class, or registers two distinct names on one ID).
+The runtime detector stays advisory so one boot collects every violation;
+[`tools/test/lockdep-pairs.sh`](../../tools/test/lockdep-pairs.sh) turns
+any inversion pair, torn inversion line, kind-cross violation, or class-id
+collision outside
+[`tools/test/lockdep-allowlist.txt`](../../tools/test/lockdep-allowlist.txt)
+into a CI failure across `profile-boot-smoke.sh`, `ctest-boot-smoke.sh`,
+`boot-log-analyze.sh`, `boot-determinism-sweep.sh`, and
+`fat32-concurrent.sh`. The contract:
 
-- **Register** each lock class on first use with `LockdepRegisterClass(name)`.
+- **Register** each lock class on first use with
+  `LockdepRegisterClass(id, name, kind)` (canonical IDs `0x01..0x3F`;
+  `0x40..0xFF` are reserved for self-test scratch classes).
+- **Classify IPC, process, service-ingress, and workpool locks**: IDs
+  `0x1E..0x31` cover `handle-table`, `object-transfer`, `channel-core`,
+  `channel-epoch`, `message-ring`, `service-directory`,
+  `service-endpoint-owner`, `service-endpoint-ingress`,
+  `service-control-ingress`, `job`, `thread-group`, `resource-domain`,
+  `named-kobjects`, `proc-dll-load`, `proc-win32-heap`,
+  `proc-linux-sigqueue`, `proc-linux-cwd`, `proc-security-state`,
+  `workpool-lane`, and `workpool-inner` (`cgroup` is `0x1C`). Enforced by
+  [`tools/test/lockdep-class-contract.sh`](../../tools/test/lockdep-class-contract.sh)
+  and [`tools/test/lockdep-gate-test.sh`](../../tools/test/lockdep-gate-test.sh)
+  in `ci-guards` and `tests/host/CMakeLists.txt`. Per-instance locks share
+  one class per type (same-class nesting is skipped by lockdep, so
+  cross-instance ordering stays enforced by subsystem contract).
+- **Edge queries**: `LockdepHasEdge(from, to)` lets self-tests verify
+  required edges (`named-kobjects -> kobject`,
+  `workpool-lane -> workpool-inner`) and forbidden one-direction edges
+  (`!handle-table -> kobject`, `!workpool-inner -> workpool-lane`).
 - **Bracket** real acquisitions with `LockdepBeforeAcquire()` /
   `LockdepAfterAcquire()` / `LockdepBeforeRelease()`. The spinlock and mutex
   primitives do this automatically; raw locks need manual brackets.

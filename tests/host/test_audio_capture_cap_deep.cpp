@@ -224,11 +224,20 @@ void TestNoProcessDenied()
 
 void TestInputCapAllowed()
 {
-    core::CapSet caps = core::CapSetEmpty();
-    core::CapSetAdd(caps, core::kCapInput);
-    Reset(caps);
+    // L20 (mic-shares-kcapinput): kCapInput alone must NOT grant mic capture.
+    core::CapSet input_only = core::CapSetEmpty();
+    core::CapSetAdd(input_only, core::kCapInput);
+    Reset(input_only);
     g_proc.pid = 0x4242;
     alignas(4) unsigned char buf[64] = {};
+    EXPECT_EQ(CallRead(buf, sizeof(buf)), 0ull);
+    EXPECT_EQ(g_capture_start_calls, 0u);
+    EXPECT_EQ(CallInfo(4), 0ull);
+
+    core::CapSet caps = core::CapSetEmpty();
+    core::CapSetAdd(caps, core::kCapAudioCapture);
+    Reset(caps);
+    g_proc.pid = 0x4242;
     EXPECT_EQ(CallRead(buf, sizeof(buf)), 4ull);
     EXPECT_EQ(g_capture_start_calls, 1u);
     // Capture is read through the calling process's own cursor.

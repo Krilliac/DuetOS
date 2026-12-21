@@ -97,6 +97,7 @@ add_library(duet-pkg-lib STATIC
     src/install/uninstaller.cpp
     src/build/builder.cpp
     src/cli/cli.cpp
+    src/util/tar_safe.cpp
 )
 target_include_directories(duet-pkg-lib PUBLIC src)
 target_link_libraries(duet-pkg-lib
@@ -164,5 +165,13 @@ add_executable(test_search tests/test_search.cpp)
 target_link_libraries(test_search PRIVATE duet-pkg-lib PkgConfig::SODIUM)
 add_test(NAME search COMMAND test_search WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 set_tests_properties(search PROPERTIES TIMEOUT 30)
+
+add_executable(test_security tests/test_security.cpp)
+target_link_libraries(test_security PRIVATE duet-pkg-lib PkgConfig::SODIUM)
+target_compile_definitions(test_security PRIVATE
+    DUET_PKG_PACK_BIN="$<TARGET_FILE:duet-pkg-pack>")
+add_dependencies(test_security duet-pkg-pack)
+add_test(NAME security COMMAND test_security)
+set_tests_properties(security PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
 message(STATUS "duet-pkg configured (C++${CMAKE_CXX_STANDARD}, sanitizers=${DUETOS_PKG_SANITIZERS})")

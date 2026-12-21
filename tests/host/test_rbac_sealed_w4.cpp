@@ -772,6 +772,51 @@ void TestW42cProbesAndTornSaves()
     }
 }
 
+void TestLegacyV2SnapshotImportCompatibility()
+{
+    // Build a v2 DRBC snapshot (14 grace slots, in_use at offset 24+8+14*2=60)
+    // and prove RbacImportSnapshot still decodes it with slot 14 defaulted.
+    constexpr u32 kSubHdr = 32;
+    constexpr u32 kRoleRec = 64;
+    constexpr u32 kV2Slots = 14;
+    std::vector<u8> payload(kSubHdr + kRoleRec, 0);
+    payload[0] = 'D';
+    payload[1] = 'R';
+    payload[2] = 'B';
+    payload[3] = 'C';
+    payload[4] = 2; // v2
+    payload[8] = 1; // role_count = 1
+    payload[12] = kRoleRec;
+    payload[20] = 40; // membership_record_size
+    const char* name = "legacy_role";
+    std::memcpy(payload.data() + kSubHdr, name, std::strlen(name));
+    // cap_mask = kCapFsRead (bit 2)
+    payload[kSubHdr + 24] = 1u << static_cast<u32>(duetos::core::kCapFsRead);
+    // grace_seconds[kCapFsRead] = 120
+    const u32 g_off = kSubHdr + 24 + 8 + static_cast<u32>(duetos::core::kCapFsRead) * 2;
+    payload[g_off] = 120;
+    payload[g_off + 1] = 0;
+    // in_use at v2 offset 24 + 8 + 14*2 = 60
+    payload[kSubHdr + 24 + 8 + kV2Slots * 2] = 1;
+
+    std::vector<u8> env(256, 0);
+    u32 written = 0;
+    PersistenceParams pp{32, 2, 1};
+    EXPECT_TRUE(PersistenceEncode(payload.data(), 1, static_cast<u32>(payload.size()), "rbac-v2", 7, pp, env.data(),
+                                  static_cast<u32>(env.size()), &written));
+    ResetRbacClean();
+    RbacInit();
+    EXPECT_TRUE(RbacImportSnapshot("rbac-v2", env.data(), written));
+    const RoleId id = RbacFindRole("legacy_role");
+    EXPECT_NE(id, kRbacRoleInvalid);
+    Role out{};
+    EXPECT_TRUE(RbacGetRole(id, &out));
+    EXPECT_EQ(out.policy.cap_mask, 1ULL << static_cast<u32>(duetos::core::kCapFsRead));
+    EXPECT_EQ(out.policy.grace_seconds[duetos::core::kCapFsRead], 120u);
+    EXPECT_EQ(out.policy.grace_seconds[duetos::core::kCapAudioCapture], RolePolicy::kUseDefault);
+    EXPECT_EQ(out.policy.cap_mask & (1ULL << static_cast<u32>(duetos::core::kCapAudioCapture)), 0ULL);
+}
+
 } // namespace
 
 int main()
@@ -782,5 +827,6 @@ int main()
     TestNoEntropyDeferredResealSucceeds();
     TestCrossInstallSwapAndTamper();
     TestW42cProbesAndTornSaves();
+    TestLegacyV2SnapshotImportCompatibility();
     return finish_main("rbac_sealed_w4");
 }

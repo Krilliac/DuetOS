@@ -471,7 +471,7 @@ bool HealSyscallMsrs()
     WriteMsr(kMsrIa32Cstar, g_baseline_cstar);
     WriteMsr(kMsrIa32SysenterEip, g_baseline_sysenter_eip);
     WriteMsr(kMsrIa32SysenterCs, g_baseline_sysenter_cs);
-    return ReadMsr(kMsrIa32Lstar) == g_baseline_lstar;
+    return ReadMsr(kMsrIa32Lstar) == g_baseline_lstar && ReadMsr(kMsrIa32Cstar) == g_baseline_cstar;
 }
 
 bool HealControlRegisters()

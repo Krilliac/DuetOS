@@ -137,7 +137,8 @@ static_assert(__builtin_offsetof(AcpiWakeContext, cs) == 118, "CTX_CS");
 static_assert(__builtin_offsetof(AcpiWakeContext, ss) == 120, "CTX_SS");
 static_assert(__builtin_offsetof(AcpiWakeContext, ds) == 122, "CTX_DS");
 static_assert(__builtin_offsetof(AcpiWakeContext, resume_count) == 124, "CTX_RESUME_COUNT");
-static_assert(sizeof(AcpiWakeContext) == 128, "AcpiWakeContext is 128 bytes");
+static_assert(__builtin_offsetof(AcpiWakeContext, cstar) == 128, "CTX_CSTAR");
+static_assert(sizeof(AcpiWakeContext) == 136, "AcpiWakeContext is 136 bytes");
 
 } // namespace
 

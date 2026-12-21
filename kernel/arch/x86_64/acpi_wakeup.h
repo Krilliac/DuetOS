@@ -78,6 +78,7 @@ struct [[gnu::packed]] AcpiWakeContext
     u16 ss;             // 120
     u16 ds;             // 122
     u32 resume_count;   // 124 incremented by the resume path — wake proof
+    u64 cstar;          // 128 compat-mode SYSCALL entry RIP (IA32_CSTAR)
 };
 #endif
 

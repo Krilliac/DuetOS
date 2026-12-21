@@ -52,6 +52,8 @@ mod crash_order_tests;
 #[cfg(test)]
 mod dirent_tests;
 #[cfg(test)]
+mod dp_s22_tests;
+#[cfg(test)]
 mod ffi_concurrency_tests;
 #[cfg(test)]
 mod indirect_tests;

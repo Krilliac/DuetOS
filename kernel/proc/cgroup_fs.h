@@ -24,8 +24,10 @@
  *        control files, traversal past files, and unknown cgroups.
  *      - Control files:
  *          * `cgroup.procs`           (RW, 0644) — local PID list / attach+migrate
- *          * `cgroup.subtree_control` (RW, 0644) — `+/-cpu|memory|pids` atomic toggle
- *          * `cgroup.controllers`     (RO, 0444) — `"cpu memory pids\n"`
+ *          * `cgroup.subtree_control` (RW, 0644) — `+/-cpu|memory|pids` atomic
+ *            delegation toggle (root defaults to `cpu memory pids`; non-root
+ *            defaults to empty and enforces availability in descendants)
+ *          * `cgroup.controllers`     (RO, 0444) — controllers delegated by parent
  *          * `cgroup.stat`            (RO, 0444) — `nr_descendants` / `nr_dying_descendants`
  *          * `cpu.max`                (RW, 0644) — `"<quota> <period>\n"` / `"max <period>\n"`
  *          * `cpu.weight`             (RW, 0644) — `1..10000`

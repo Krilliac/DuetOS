@@ -19,8 +19,8 @@ crypto that public-key auth needs.
 | Default TCP port | 4322 |
 | Symmetric cipher | AES-128-CTR |
 | Frame integrity | HMAC-SHA256, 16-byte tag |
-| Password KDF | PBKDF2-HMAC-SHA256, 4096 iters |
-| Auth | Mutual challenge-response over a pre-shared password |
+| Password KDF | PBKDF2-HMAC-SHA256, 100000 iters (SPAKE2+ verifier) |
+| Auth | RFC 9383 SPAKE2+ over P-256 (v3, `0x0003`); legacy v2 (`0x0002`) disabled by default |
 | Channels per session | 1 (shell **or** desktop), v0 |
 | Concurrent sessions | Up to 8 independent authenticated sessions, each with its own worker and key state. |
 
@@ -206,18 +206,22 @@ Specifically, DRSH provides:
 - **No password exfil**: the password never crosses the wire, only an
   HMAC-SHA256 response under a PBKDF2-derived PMK salted with the
   server's per-session nonce.
-- **Brute-force lockout**: after `kDrshLockoutThreshold` (5) consecutive
-  handshakes that complete the AUTH step with a wrong password, the
-  listener refuses **all** new connections — without running any crypto —
-  for `kDrshLockoutDurationNs` (60 s), auto-thawing on expiry. This
-  mirrors the console-login lockout in `security/auth.cpp`, so a remote
-  attacker faces the same wall the local login already puts up. Only
-  genuine wrong-password handshakes feed the streak: malformed frames,
-  version mismatches, and bare TCP connects that drop before AUTH do
-  **not** count, so a port scanner can't lock the admin out (self-DoS).
-  A successful handshake, a `drshd passwd` rotation, or `drshd unlock`
-  clears the streak; `drshd status` shows `lockout=`, `failed_streak`,
-  and `throttled` (connections refused while locked).
+- **Brute-force lockout**: keyed **per peer IPv4 address**
+  (`kernel/net/drsh/drsh_lockout.{h,cpp}`): after `kDrshLockoutThreshold`
+  (5) consecutive handshakes from one address that complete AUTH with a
+  wrong password, **that address** is refused — without running any
+  crypto — for `kDrshLockoutDurationNs` (60 s), auto-thawing on expiry;
+  other addresses are unaffected. A looser global cap
+  (`kDrshGlobalLockoutThreshold` = 20 bad credentials per
+  `kDrshGlobalWindowNs` = 60 s) locks only addresses that have not yet
+  completed a good handshake under the current password, so distributed
+  guessing cannot lock out an already-authenticated admin. Only genuine
+  wrong-password handshakes feed the counters: malformed frames, version
+  mismatches, and bare TCP connects that drop before AUTH do **not**
+  count. The 16-slot peer table never evicts locked or in-flight entries
+  (new peers fail closed when full). `drshd passwd` resets locks and
+  trust; `drshd unlock` lifts locks and keeps trust. `DrshStatus` reports
+  `locked_peers` alongside the global window fields.
 
 DRSH does **not** provide:
 
@@ -275,10 +279,12 @@ fails the receiver's MAC check.
 |---|---|---|
 | 1 | `kDrshFrameHelloC` | C → S |
 | 2 | `kDrshFrameHelloS` | S → C |
-| 3 | `kDrshFrameChallenge` | S → C |
+| 3 | `kDrshFrameChallenge` | S → C (legacy v2 only) |
 | 4 | `kDrshFrameAuth` | C → S |
 | 5 | `kDrshFrameAuthOk` | S → C |
 | 6 | `kDrshFrameAuthFail` | S → C |
+| 7 | `kDrshFrameSpake2pC` | C → S |
+| 8 | `kDrshFrameSpake2pS` | S → C |
 | 10 | `kDrshFrameChannelOpen` | C → S |
 | 11 | `kDrshFrameChannelOpenAck` | S → C |
 | 12 | `kDrshFrameChannelDenied` | S → C |
@@ -288,30 +294,43 @@ fails the receiver's MAC check.
 | 30 | `kDrshFramePing` | both |
 | 31 | `kDrshFramePong` | both |
 
-### Handshake
+### Handshake (v3, `0x0003`)
+
+DRSH v3 uses RFC 9383 `SPAKE2+-P256-SHA256-HKDF-SHA256-HMAC-SHA256` (Owner Decision #8).
+`DrshSetPassword` derives `{ salt[16], iterations=100000, w0[32], L = w1 * G }` and drops
+the plaintext password and `w1` unless legacy v2 is explicitly opted in via
+`DrshSetLegacyV2Enabled(true)`.
 
 ```
-C -> S : HELLO_C       { magic(4 BE) | version(2 BE) | nonce_c[16] }
-S -> C : HELLO_S       { magic(4 BE) | version(2 BE) | nonce_s[16] }
-S -> C : CHALLENGE     { challenge[32] }
-C -> S : AUTH          { hmac_response[32] }
+C -> S : HELLO_C       { magic(4 BE) | version=0x0003(2 BE) | nonce_c[16] }
+S -> C : HELLO_S       { magic(4 BE) | version=0x0003(2 BE) | nonce_s[16] }
+S -> C : SPAKE2P_S     { salt[16] | iters_be32(4) | shareV[65] }
+C -> S : SPAKE2P_C     { shareP[65] }
+C -> S : AUTH          { confirmP[32] }
 
-  hmac_response = HMAC-SHA256(pmk,
-                              "DRSH-AUTH" || nonce_s || nonce_c || challenge)
-  pmk           = PBKDF2-HMAC-SHA256(password,
-                                     "DRSH-PMK" || nonce_s,
-                                     4096, 32)
+  ctx       = "DRSH-v3-SPAKE2+-P256-SHA256-HKDF-SHA256-HMAC-SHA256" || nonce_s || nonce_c
+  idP / idV = "drsh-client" / "drsh-server"
+  K_main    = SHA-256(TT)
+  K_confirmP || K_confirmV = HKDF-SHA256(nil, K_main, "ConfirmationKeys", 64)
+  K_shared                 = HKDF-SHA256(nil, K_main, "SharedKey", 32)
+  confirmP  = HMAC-SHA256(K_confirmP, shareV)
+  confirmV  = HMAC-SHA256(K_confirmV, shareP)
 
-S verifies (constant-time compare). On success it derives:
+S verifies confirmP (constant-time compare). On success it derives session
+keys from K_shared (via DeriveSessionKeys, same DRSH-ENC/MSC/MCS/IVS/IVC labels):
 
-  session_enc_key  = HMAC-SHA256(pmk, "DRSH-ENC" || nonce_s || nonce_c)[:16]
-  session_mac_s2c  = HMAC-SHA256(pmk, "DRSH-MSC" || nonce_s || nonce_c)[:32]
-  session_mac_c2s  = HMAC-SHA256(pmk, "DRSH-MCS" || nonce_s || nonce_c)[:32]
-  session_ctr_s2c  = HMAC-SHA256(pmk, "DRSH-IVS" || nonce_s || nonce_c)[:16]
-  session_ctr_c2s  = HMAC-SHA256(pmk, "DRSH-IVC" || nonce_s || nonce_c)[:16]
+  session_enc_key  = HMAC-SHA256(K_shared, "DRSH-ENC" || nonce_s || nonce_c)[:16]
+  session_mac_s2c  = HMAC-SHA256(K_shared, "DRSH-MSC" || nonce_s || nonce_c)[:32]
+  session_mac_c2s  = HMAC-SHA256(K_shared, "DRSH-MCS" || nonce_s || nonce_c)[:32]
+  session_ctr_s2c  = HMAC-SHA256(K_shared, "DRSH-IVS" || nonce_s || nonce_c)[:16]
+  session_ctr_c2s  = HMAC-SHA256(K_shared, "DRSH-IVC" || nonce_s || nonce_c)[:16]
 
-S -> C : AUTH_OK       (first MAC'd frame in the session)
+S -> C : AUTH_OK { confirmV[32] }  (first authenticated frame, s2c seq 0)
 ```
+
+Clients reject `iters < kDrshMinPbkdfIters` (100000) to prevent KDF downgrade.
+Legacy v2 (`0x0002`, challenge-response with raised `kDrshPbkdfIters = 100000`) is
+disabled by default; v1 (`0x0001`) is always rejected.
 
 ### Channels
 

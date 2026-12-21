@@ -26,10 +26,12 @@
 #include "crypto/keying.hpp"
 #include "crypto/verifier.hpp"
 #include "error.hpp"
+#include "util/validation.hpp"
 
 #include <sodium.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -239,6 +241,29 @@ struct CliArgs
         std::fprintf(stderr, "duet-pkg-pack: --name, --version, and at least one --bin are required\n");
         return false;
     }
+    if (!duet::util::IsValidPackageName(out.name))
+    {
+        std::fprintf(stderr, "duet-pkg-pack: invalid --name\n");
+        return false;
+    }
+    if (!duet::util::IsValidPackageVersion(out.version))
+    {
+        std::fprintf(stderr, "duet-pkg-pack: invalid --version\n");
+        return false;
+    }
+    for (const auto& dep : out.deps)
+    {
+        if (!duet::util::IsValidPackageName(dep))
+        {
+            std::fprintf(stderr, "duet-pkg-pack: invalid --dep\n");
+            return false;
+        }
+    }
+    if (duet::util::HasControlChar(out.source_url) || !duet::util::IsValidRelativeUrlPath(out.repo_url))
+    {
+        std::fprintf(stderr, "duet-pkg-pack: invalid --source-url or --repo-url\n");
+        return false;
+    }
     if (out.key_path.empty())
     {
         std::fprintf(stderr, "duet-pkg-pack: --key <pem> or DUETOS_SIGNING_KEY env required\n");
@@ -285,7 +310,12 @@ struct CliArgs
         std::_Exit(127);
     }
     int st = 0;
-    ::waitpid(pid, &st, 0);
+    while (::waitpid(pid, &st, 0) < 0)
+    {
+        if (errno == EINTR)
+            continue;
+        return false;
+    }
     return WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
@@ -355,21 +385,21 @@ int Run(int argc, char** argv)
     // Write manifest.toml inside the stage.
     {
         std::ofstream m{stage / "manifest.toml"};
-        m << "name = \"" << a.name << "\"\n";
-        m << "version = \"" << a.version << "\"\n";
+        m << "name = " << duet::util::QuoteTomlString(a.name) << "\n";
+        m << "version = " << duet::util::QuoteTomlString(a.version) << "\n";
         m << "arch = \"x86_64\"\n";
         if (!a.desc.empty())
-            m << "description = \"" << a.desc << "\"\n";
+            m << "description = " << duet::util::QuoteTomlString(a.desc) << "\n";
         if (!a.license.empty())
-            m << "license = \"" << a.license << "\"\n";
+            m << "license = " << duet::util::QuoteTomlString(a.license) << "\n";
         if (!a.source_url.empty())
-            m << "source_url = \"" << a.source_url << "\"\n";
+            m << "source_url = " << duet::util::QuoteTomlString(a.source_url) << "\n";
         m << "deps = [";
         for (std::size_t i = 0; i < a.deps.size(); ++i)
         {
             if (i)
                 m << ", ";
-            m << "\"" << a.deps[i] << "\"";
+            m << duet::util::QuoteTomlString(a.deps[i]);
         }
         m << "]\n";
         m << "[install]\n";
@@ -380,7 +410,7 @@ int Run(int argc, char** argv)
             if (!first)
                 m << ", ";
             first = false;
-            m << "\"bin/" << std::filesystem::path{b}.filename().string() << "\"";
+            m << duet::util::QuoteTomlString("bin/" + std::filesystem::path{b}.filename().string());
         }
         m << "]\n";
         if (!a.libs.empty())
@@ -392,7 +422,7 @@ int Run(int argc, char** argv)
                 if (!first)
                     m << ", ";
                 first = false;
-                m << "\"lib/" << std::filesystem::path{l}.filename().string() << "\"";
+                m << duet::util::QuoteTomlString("lib/" + std::filesystem::path{l}.filename().string());
             }
             m << "]\n";
         }
@@ -405,7 +435,7 @@ int Run(int argc, char** argv)
                 if (!first)
                     m << ", ";
                 first = false;
-                m << "\"share/" << std::filesystem::path{s}.filename().string() << "\"";
+                m << duet::util::QuoteTomlString("share/" + std::filesystem::path{s}.filename().string());
             }
             m << "]\n";
         }
@@ -415,7 +445,13 @@ int Run(int argc, char** argv)
     std::filesystem::create_directories(a.out_dir);
     const std::filesystem::path tar_path =
         std::filesystem::path{a.out_dir} / (a.name + "-" + a.version + "-x86_64.tar.gz");
-    if (!RunCmd({"tar", "-czf", tar_path.string(), "-C", stage.string(), "."}, {}))
+    if (!duet::util::IsPathStrictlyUnder(tar_path, a.out_dir))
+    {
+        std::fprintf(stderr, "duet-pkg-pack: output tarball path escapes --out-dir\n");
+        std::filesystem::remove_all(stage);
+        return 1;
+    }
+    if (!RunCmd({"tar", "-cz", "--directory=" + stage.string(), "--file=" + tar_path.string(), "--", "."}, {}))
     {
         std::fprintf(stderr, "duet-pkg-pack: tar failed\n");
         std::filesystem::remove_all(stage);
@@ -453,25 +489,25 @@ int Run(int argc, char** argv)
         a.repo_url.empty() ? tar_path.filename().string() : a.repo_url + "/" + tar_path.filename().string();
     std::printf("\n# ---------- paste the block below into your repo.toml ----------\n");
     std::printf("[[packages]]\n");
-    std::printf("name        = \"%s\"\n", a.name.c_str());
-    std::printf("version     = \"%s\"\n", a.version.c_str());
+    std::printf("name        = %s\n", duet::util::QuoteTomlString(a.name).c_str());
+    std::printf("version     = %s\n", duet::util::QuoteTomlString(a.version).c_str());
     std::printf("arch        = \"x86_64\"\n");
     if (!a.desc.empty())
-        std::printf("description = \"%s\"\n", a.desc.c_str());
+        std::printf("description = %s\n", duet::util::QuoteTomlString(a.desc).c_str());
     if (!a.license.empty())
-        std::printf("license     = \"%s\"\n", a.license.c_str());
+        std::printf("license     = %s\n", duet::util::QuoteTomlString(a.license).c_str());
     if (!a.source_url.empty())
-        std::printf("source_url  = \"%s\"\n", a.source_url.c_str());
+        std::printf("source_url  = %s\n", duet::util::QuoteTomlString(a.source_url).c_str());
     std::printf("deps        = [");
     for (std::size_t i = 0; i < a.deps.size(); ++i)
     {
         if (i)
             std::printf(", ");
-        std::printf("\"%s\"", a.deps[i].c_str());
+        std::printf("%s", duet::util::QuoteTomlString(a.deps[i]).c_str());
     }
     std::printf("]\n");
-    std::printf("binary_url  = \"%s\"\n", binary_url.c_str());
-    std::printf("sha256      = \"%s\"\n", sha->c_str());
+    std::printf("binary_url  = %s\n", duet::util::QuoteTomlString(binary_url).c_str());
+    std::printf("sha256      = %s\n", duet::util::QuoteTomlString(*sha).c_str());
     std::printf("# ----------------------------------------------------------------\n\n");
     std::printf("# public-key fingerprint for --trust-key:\n");
     std::printf("#   %s\n", fp.c_str());

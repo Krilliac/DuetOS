@@ -89,7 +89,7 @@ to land for at-rest encryption.
 KEK = Argon2id(
     password=user_password,
     salt=16_byte_per_install_salt,
-    memory=64_MiB,             # production target; 4_MiB in emulator
+    memory=64_MiB,             # default (65536 KiB); 16 MiB floor under hypervisor/low RAM
     time_cost=3,
     parallelism=1,
     output=32_bytes
@@ -97,9 +97,12 @@ KEK = Argon2id(
 ```
 
 The salt is generated once at first-boot install, stored in
-`header.duet` (in cleartext — salts are not secret). Production
-memory is 64 MiB; the emulator profile drops to 4 MiB so QEMU
-boot stays fast.
+`header.duet` (in cleartext — salts are not secret). Default memory is
+64 MiB (`kArgon2idMaxMemKib = 65536`, page-backed 4 KiB frames in
+`argon2id.cpp`); under a boot-self-test hypervisor build or low RAM
+(< 128 MiB free) the floor is 16 MiB (`16384 KiB`), never lower (Owner
+Decision #7). The envelope decoder retains `kPersistenceMaxMemKib = 512`
+as its untrusted-header DoS cap.
 
 TPM sealing has landed for the account table (sealing slice 4, see
 [Sealed Auth Store](Sealing.md)): a random 32-byte install root key is
@@ -144,11 +147,11 @@ silently, and the next snapshot export carries the upgraded form. A
 re-hash that fell back to PBKDF2 (heap pressure) is never installed
 over an Argon2id record; the next login retries.
 
-The cheap KDF profile (64 KiB / t=2 Argon2id, 1000 PBKDF2 iterations)
+The floor KDF profile (16 MiB / t=2 Argon2id, 1000 PBKDF2 iterations)
 applies only to a boot-self-test build running under a hypervisor
-(`PasswordKdfCheapProfile`). A production image gets production costs
-whether it runs on bare metal or in a VM, so VM installs never persist
-cheap records.
+(`PasswordKdfCheapProfile`) or when free physical RAM is under 128 MiB
+(never below the 16 MiB floor, Owner Decision #7). A production image on
+normal RAM gets 64 MiB / t=3 whether it runs on bare metal or in a VM.
 
 Coverage: `kernel/security/auth.cpp::AuthLazyMigrationSelfTest`
 injects a PBKDF2 V2 record into a probe account, drives one
@@ -218,7 +221,7 @@ unlock the auth store (`WrongVolume`, accounts RAM-only).
 | Blake2b primitive                    | REAL — `kernel/security/blake2b.{h,cpp}`, KAT-verified                 |
 | Argon2id                             | REAL — `kernel/security/argon2id.{h,cpp}`, RFC 9106 §5.3 KAT-verified  |
 | `PasswordHashRecordV2`               | REAL — Argon2id is now the V2 default; PBKDF2 retained for migration   |
-| ChaCha20-Poly1305 AEAD               | REAL — `kernel/security/chacha20_poly1305.{h,cpp}`, RFC 8439 §2.8.2 KAT |
+| ChaCha20-Poly1305 AEAD               | REAL — `security/chacha20_poly1305.{h,cpp}` is a `[[nodiscard]] bool` adapter over `crypto/chacha20_poly1305` (one AEAD core, RFC 8439 §2.8.2 KAT); Encrypt zeroes the tag on invalid arguments and every sealing caller checks it |
 | `DuetSecretsFile` envelope           | REAL — `kernel/security/persistence.{h,cpp}`, round-trip + tamper KATs |
 | `AuthExportSnapshot` / Import        | REAL — `kernel/security/auth.{h,cpp}`, boot self-test pins the path    |
 | `RbacExportSnapshot` / Import        | REAL — `kernel/security/rbac.{h,cpp}`, boot self-test pins the path    |
@@ -227,6 +230,8 @@ unlock the auth store (`WrongVolume`, accounts RAM-only).
 | Installer flow                       | MISSING — needs the writable FS                                        |
 | TPM sealing (auth store)             | REAL — `SEALKEY.DAT` + `AUTH.DUE`, see [Sealed Auth Store](Sealing.md) |
 | Entropy-readiness gate               | REAL — `PersistenceEncode` fails closed until `core::RandomIsSeeded()` |
+
+AEAD failures are not silent: `EncodeWithMaterial`, `StoreEncodeWithMagic`, and the `SEALKEY.DAT` wrap wipe their partial output and fail. KEKs in `persistence.cpp` are wiped with `crypto::ScopeWipe`. Host tests: `chacha_aead_result`, `aead_caller_contract`.
 
 **Entropy readiness.** `PersistenceEncode` draws a fresh 16-byte salt
 and 12-byte nonce for every envelope. On a CPU without RDRAND/RDSEED
@@ -261,10 +266,10 @@ are not re-sealed by the handler). If either `AuthSyncPersisted()` or
 false so `PersistenceFlushDeferredSeals()` re-arms the deferred-seal
 marker for retry. Boot calls `PersistenceFlushDeferredSeals()` right
 after `VirtioInit` in `BootBringupDevices`, so TPM or virtio-rng credit
-brings the on-disk stores up to date in the same boot. The only
-`RandomMix` callers are `SeedKernelEntropy` (from `TpmInit`, called once
-in `BootBringupKernelServices`) and `PullEntropy` (from `VirtioRngProbe`
-in `VirtioInit`). `VirtioInit` has two call sites: `BootBringupDevices`
+brings the on-disk stores up to date in the same boot. The only `RandomMix` callers are `SeedKernelEntropy` (from `TpmInit`, called once
+in `BootBringupKernelServices`), `PullEntropy` (from `VirtioRngProbe`
+in `VirtioInit`), and `RandomCollectJitter` (called after `VirtioInit`
+in `BootBringupDevices`, only while unseeded). `VirtioInit` has two call sites: `BootBringupDevices`
 and the `drivers/virtio` fault-domain restart callback in
 `kernel/drivers/virtio/virtio.cpp`; both call
 `PersistenceFlushDeferredSeals()`, so if the boot-time virtio-rng pull
@@ -295,8 +300,8 @@ password changes, user removals and role changes stay RAM-only. The
 next boot reloads the older sealed store if one is on disk, which can
 bring back a credential revoked during that boot. The single per-boot
 WARN reads `encode refused: entropy pool not seeded (no CPU RNG, no
-TPM/virtio-rng credit yet); secret-store changes stay RAM-only until a
-hardware RNG seeds the pool and the stores are re-sealed`.
+jitter, no TPM/virtio-rng credit yet); secret-store changes stay RAM-only
+until a credited entropy source seeds the pool and the stores are re-sealed`.
 Host tests: `tests/host/test_entropy_seed_w3s_a7.cpp` (real `random.cpp`
 + `persistence.cpp`, plus the `entropy_seed_hw_w3s_a7` CPU-RNG leg) and
 the unseeded, weak-flag, deferred re-seal and Take/refuse

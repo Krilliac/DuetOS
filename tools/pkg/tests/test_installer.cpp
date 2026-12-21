@@ -373,14 +373,70 @@ void TestE2E(E2EFixture& fx)
     // Remove trunk first, then leaf succeeds.
     auto trunk_rm = un.Remove("trunk", /*force=*/false);
     EXPECT_TRUE(trunk_rm.has_value(), "trunk remove");
+    EXPECT_FALSE(std::filesystem::is_symlink(fx.bin_prefix / "trunk"), "trunk shim symlink gone");
     EXPECT_FALSE(std::filesystem::exists(fx.bin_prefix / "trunk"), "trunk shim gone");
 
     auto leaf_rm2 = un.Remove("leaf", /*force=*/false);
     EXPECT_TRUE(leaf_rm2.has_value(), "leaf remove after trunk");
+    EXPECT_FALSE(std::filesystem::is_symlink(fx.bin_prefix / "leaf"), "leaf shim symlink gone");
     EXPECT_FALSE(std::filesystem::exists(fx.bin_prefix / "leaf"), "leaf shim gone");
 
     auto entries_after = reg.LoadAll();
     EXPECT_TRUE(entries_after.has_value() && entries_after->empty(), "registry empty");
+}
+
+void TestUpgradeAndReinstallWithBinShim()
+{
+    const auto pkg_prefix = MakeTempDir("up-pkg");
+    const auto bin_prefix = MakeTempDir("up-bin");
+    const auto cache_dir = MakeTempDir("up-cache");
+    const auto reg_root = MakeTempDir("up-reg");
+    const auto cfg_dir = MakeTempDir("up-cfg");
+    const auto stage1 = MakeTempDir("up-s1");
+    const auto stage2 = MakeTempDir("up-s2");
+    const auto tar_dir = MakeTempDir("up-tar");
+
+    const auto tar1 = tar_dir / "shimapp-1.0.0-x86_64.tar.gz";
+    const auto tar2 = tar_dir / "shimapp-2.0.0-x86_64.tar.gz";
+    EXPECT_TRUE(BuildPackageTar(stage1, "shimapp", "1.0.0", {}, tar1), "build v1 tar");
+    EXPECT_TRUE(BuildPackageTar(stage2, "shimapp", "2.0.0", {}, tar2), "build v2 tar");
+
+    duet::repo::RepoManager mgr{cfg_dir};
+    duet::install::InstallPaths paths{pkg_prefix, bin_prefix, cache_dir, reg_root};
+    duet::install::Installer installer{paths, mgr};
+
+    EXPECT_TRUE(installer.InstallLocal(tar1).has_value(), "install v1");
+    const auto shim = bin_prefix / "shimapp";
+    const auto current = pkg_prefix / "shimapp" / "current";
+    EXPECT_TRUE(std::filesystem::is_symlink(shim), "v1 shim created");
+    EXPECT_TRUE(std::filesystem::exists(shim), "v1 shim target exists");
+
+    // Reinstall v1 over existing shim (must not mistake leaf symlink for escape).
+    EXPECT_TRUE(installer.InstallLocal(tar1).has_value(), "reinstall v1 over existing shim");
+    EXPECT_TRUE(std::filesystem::is_symlink(shim), "reinstall keeps shim");
+    EXPECT_TRUE(std::filesystem::exists(pkg_prefix / "shimapp" / "1.0.0" / "bin" / "shimapp"),
+                "reinstall keeps v1 dir");
+
+    // Upgrade v1 -> v2 over existing shim.
+    EXPECT_TRUE(installer.InstallLocal(tar2).has_value(), "upgrade v2 over existing shim");
+    EXPECT_TRUE(std::filesystem::read_symlink(current).filename() == "2.0.0", "current points to 2.0.0");
+    EXPECT_TRUE(std::filesystem::is_symlink(shim), "v2 shim present");
+    EXPECT_TRUE(std::filesystem::exists(shim), "v2 shim target exists");
+
+    duet::install::Uninstaller un{paths};
+    auto rm = un.Remove("shimapp", /*force=*/false);
+    EXPECT_TRUE(rm.has_value(), "uninstall upgraded package");
+    EXPECT_FALSE(std::filesystem::is_symlink(shim), "uninstall removes shim symlink itself");
+    EXPECT_FALSE(std::filesystem::exists(shim), "uninstall removes shim target path");
+
+    std::filesystem::remove_all(pkg_prefix);
+    std::filesystem::remove_all(bin_prefix);
+    std::filesystem::remove_all(cache_dir);
+    std::filesystem::remove_all(reg_root);
+    std::filesystem::remove_all(cfg_dir);
+    std::filesystem::remove_all(stage1);
+    std::filesystem::remove_all(stage2);
+    std::filesystem::remove_all(tar_dir);
 }
 
 } // namespace
@@ -422,6 +478,7 @@ int main()
     setenv("DUET_PKG_CACHE", fx.cache_dir.c_str(), 1);
 
     TestE2E(fx);
+    TestUpgradeAndReinstallWithBinShim();
 
     fx.srv.Stop();
     std::filesystem::remove_all(fx.serve_dir);

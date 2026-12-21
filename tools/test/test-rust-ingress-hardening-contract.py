@@ -245,7 +245,9 @@ class RustIngressHardeningContract(unittest.TestCase):
         ):
             self.assertIn(marker, validator)
         read_node = function_body(self.fs, "read_node")
-        assert_order(self, read_node, "read_node_raw(id)", "node_semantics_are_valid", "FsError::Corrupt")
+        assert_order(
+            self, read_node, "verify_node_block_crc", "node_semantics_are_valid", "FsError::Corrupt"
+        )
         self.assertIn("crafted_directory_child_count_is_rejected_before_indexing", self.fs)
         self.assertIn("pub const DIR_MAX_CHILDREN", self.format)
 
@@ -266,7 +268,7 @@ class RustIngressHardeningContract(unittest.TestCase):
 
     def test_duetfs_layout_and_resource_constants_are_paired(self) -> None:
         pairs = {
-            "DuetFsDevice": ("Device", 32, 8),
+            "DuetFsDevice": ("Device", 40, 8),
             "DuetFsLookupResult": ("LookupResult", 20, 4),  # + mode (fu-modes review)
             "DuetFsDirEntry": ("DirEntry", 80, 4),
             "DuetFsFsckReport": ("FsckReport", 32, 4),

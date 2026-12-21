@@ -47,19 +47,27 @@ constexpr u32 kChaCha20KeyBytes = 32;
 constexpr u32 kChaCha20NonceBytes = 12;
 constexpr u32 kPoly1305TagBytes = 16;
 
-/// AEAD encrypt. Writes `pt_len` ciphertext bytes to `ct` and 16
-/// tag bytes to `tag`. `ad` is authenticated but not encrypted;
-/// pass nullptr / 0 if unused. `ct` and `pt` may overlap (in-place
-/// encrypt) only if they are exactly equal.
-void ChaCha20Poly1305Encrypt(const u8 key[kChaCha20KeyBytes], const u8 nonce[kChaCha20NonceBytes], const u8* ad,
-                             u32 ad_len, const u8* pt, u32 pt_len, u8* ct, u8 tag[kPoly1305TagBytes]);
+/// AEAD encrypt (thin adapter over crypto::ChaCha20Poly1305Seal). Writes
+/// `pt_len` ciphertext bytes to `ct` and 16 tag bytes to `tag`. `ad` is
+/// authenticated but not encrypted; pass nullptr / 0 if unused. `ct` and
+/// `pt` may overlap (in-place encrypt) only if they are exactly equal.
+///
+/// Returns false on invalid arguments (null key / nonce / tag, null `ad`
+/// with `ad_len > 0`, null `pt` or `ct` with `pt_len > 0`). On failure the
+/// 16 tag bytes are zeroed when `tag` is non-null: the caller must discard
+/// (and wipe) its output.
+[[nodiscard]] bool ChaCha20Poly1305Encrypt(const u8 key[kChaCha20KeyBytes], const u8 nonce[kChaCha20NonceBytes],
+                                           const u8* ad, u32 ad_len, const u8* pt, u32 pt_len, u8* ct,
+                                           u8 tag[kPoly1305TagBytes]);
 
-/// AEAD decrypt with verification. Verifies `tag` against the
-/// recomputed Poly1305 over `pad16(ad) || pad16(ct) || LE64 ||
-/// LE64`. Returns false on mismatch — the caller's `pt` buffer is
-/// NOT written in that case. Returns true on a verified plaintext.
-bool ChaCha20Poly1305Decrypt(const u8 key[kChaCha20KeyBytes], const u8 nonce[kChaCha20NonceBytes], const u8* ad,
-                             u32 ad_len, const u8* ct, u32 ct_len, const u8 tag[kPoly1305TagBytes], u8* pt);
+/// AEAD decrypt with verification (adapter over crypto::ChaCha20Poly1305Open).
+/// Verifies `tag` against the recomputed Poly1305 over
+/// `pad16(ad) || pad16(ct) || LE64 || LE64`. Returns false on mismatch or
+/// invalid arguments — the caller's `pt` buffer is NOT written in that case.
+/// Returns true on a verified plaintext.
+[[nodiscard]] bool ChaCha20Poly1305Decrypt(const u8 key[kChaCha20KeyBytes], const u8 nonce[kChaCha20NonceBytes],
+                                           const u8* ad, u32 ad_len, const u8* ct, u32 ct_len,
+                                           const u8 tag[kPoly1305TagBytes], u8* pt);
 
 /// Boot KAT — RFC 8439 §2.8.2 test vector + tampered-tag /
 /// tampered-ct rejection paths. Panics on regression.

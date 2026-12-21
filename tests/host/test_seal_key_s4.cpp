@@ -17,6 +17,7 @@
 #include "host_test_helper.h"
 
 #include "crypto/hkdf.h"
+#include "crypto/hmac.h"
 #include "log/klog.h"
 #include "security/argon2id.h"
 #include "security/chacha20_poly1305.h"
@@ -172,8 +173,8 @@ void TestKnownVectors()
     const u32 n = static_cast<u32>(std::strlen(text));
     Bytes ct(n);
     u8 tag[16];
-    duetos::security::ChaCha20Poly1305Encrypt(key.data(), nonce.data(), aad.data(), 12,
-                                              reinterpret_cast<const u8*>(text), n, ct.data(), tag);
+    EXPECT_TRUE(duetos::security::ChaCha20Poly1305Encrypt(key.data(), nonce.data(), aad.data(), 12,
+                                                          reinterpret_cast<const u8*>(text), n, ct.data(), tag));
     EXPECT_TRUE(ct == FromHex("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69"
                               "da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675"
                               "945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"));
@@ -705,6 +706,84 @@ void TestPassphrase()
     EXPECT_FALSE(seal::SealPassphraseEqual("abcdefgh", 8, nullptr, 0));
 }
 
+void TestLegacyPassphraseRewrap()
+{
+    Fake f;
+    g_fake = &f;
+    f.tpm_present = false;
+    const seal::SealBinding b = Binding(12);
+    seal::SealUnlocked provisioned{};
+    REQUIRE(seal::SealKeyProvision(Platform(), seal::SealMode::Passphrase, kPass, sizeof(kPass) - 1, b, &provisioned) ==
+            seal::SealProvisionResult::Provisioned);
+
+    auto get_u32 = [](const Bytes& buf, std::size_t off) -> u32
+    {
+        return static_cast<u32>(buf[off]) | (static_cast<u32>(buf[off + 1]) << 8) |
+               (static_cast<u32>(buf[off + 2]) << 16) | (static_cast<u32>(buf[off + 3]) << 24);
+    };
+    auto put_u32 = [](Bytes& buf, std::size_t off, u32 v)
+    {
+        buf[off] = static_cast<u8>(v & 0xFFu);
+        buf[off + 1] = static_cast<u8>((v >> 8) & 0xFFu);
+        buf[off + 2] = static_cast<u8>((v >> 16) & 0xFFu);
+        buf[off + 3] = static_cast<u8>((v >> 24) & 0xFFu);
+    };
+
+    Bytes modern = f.files[seal::kSealKeyPath];
+    EXPECT_EQ(get_u32(modern, 64), seal::kPassKdfMemoryKib);
+    EXPECT_EQ(get_u32(modern, 68), seal::kPassKdfTimeCost);
+    EXPECT_EQ(get_u32(modern, 64), 65536u);
+    EXPECT_EQ(get_u32(modern, 68), 3u);
+
+    // Recover IRK from the provisioned file so we can forge a legacy
+    // 1024 KiB / t=8 file with the same IRK and binding.
+    u8 kek[32]{};
+    u8 irk[seal::kIrkBytes]{};
+    duetos::security::Argon2idParamsRuntime p_mod{get_u32(modern, 64), get_u32(modern, 68), get_u32(modern, 72), 32};
+    REQUIRE(duetos::security::Argon2idDerive(reinterpret_cast<const u8*>(kPass), sizeof(kPass) - 1, modern.data() + 80,
+                                             16, nullptr, 0, nullptr, 0, p_mod, kek));
+    REQUIRE(duetos::security::ChaCha20Poly1305Decrypt(kek, modern.data() + 96, modern.data(), 112, modern.data() + 112,
+                                                      seal::kIrkBytes, modern.data() + 144, irk));
+
+    Bytes legacy = modern;
+    put_u32(legacy, 64, 1024u);
+    put_u32(legacy, 68, 8u);
+    put_u32(legacy, 72, 1u);
+    duetos::security::Argon2idParamsRuntime p_leg{1024u, 8u, 1u, 32};
+    REQUIRE(duetos::security::Argon2idDerive(reinterpret_cast<const u8*>(kPass), sizeof(kPass) - 1, legacy.data() + 80,
+                                             16, nullptr, 0, nullptr, 0, p_leg, kek));
+    REQUIRE(duetos::security::ChaCha20Poly1305Encrypt(kek, legacy.data() + 96, legacy.data(), 112, irk, seal::kIrkBytes,
+                                                      legacy.data() + 112, legacy.data() + 144));
+    u8 k_meta[32]{};
+    seal::SealDeriveKey(irk, legacy.data() + 40, seal::SealKeyPurpose::Meta, k_meta);
+    duetos::crypto::HmacSha256(k_meta, sizeof(k_meta), legacy.data(), static_cast<u32>(legacy.size() - 32),
+                               legacy.data() + legacy.size() - 32);
+    f.files[seal::kSealKeyPath] = legacy;
+
+    seal::SealUnlocked u{};
+    u32 attempts = 0;
+    g_answers = {kPass};
+    g_prompt_calls = 0;
+    REQUIRE(seal::SealKeyUnlock(Platform(), b, ScriptPrompt, nullptr, &u, &attempts) ==
+            seal::SealUnlockResult::Unlocked);
+    EXPECT_EQ(std::memcmp(u.k_auth, provisioned.k_auth, 32), 0);
+
+    // On-disk file was best-effort re-wrapped onto 64 MiB / t=3 with fresh salt+nonce.
+    const Bytes& after = f.files[seal::kSealKeyPath];
+    EXPECT_EQ(get_u32(after, 64), 65536u);
+    EXPECT_EQ(get_u32(after, 68), 3u);
+    EXPECT_TRUE(std::memcmp(after.data() + 80, legacy.data() + 80, 16) != 0);
+    EXPECT_TRUE(std::memcmp(after.data() + 96, legacy.data() + 96, 12) != 0);
+    EXPECT_EQ(f.files.count(seal::kSealKeyStaging), 0u);
+
+    seal::SealUnlocked v{};
+    g_answers = {kPass};
+    g_prompt_calls = 0;
+    REQUIRE(seal::SealKeyUnlock(Platform(), b, ScriptPrompt, nullptr, &v, &attempts) ==
+            seal::SealUnlockResult::Unlocked);
+    EXPECT_EQ(std::memcmp(v.k_auth, provisioned.k_auth, 32), 0);
+}
+
 // The TPM anchor (seal_key.h): once this TPM holds the rollback counter, a
 // disk writer can neither swap in an unbound key file of his own nor delete
 // the files to get a silent fresh start.
@@ -943,6 +1022,7 @@ int main()
     TestStoreRoundTripAndReplay();
     TestCrashWindows();
     TestPassphrase();
+    TestLegacyPassphraseRewrap();
     TestTpmAnchor();
     TestWipe();
     TestNoEntropyFailsClosed();

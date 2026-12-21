@@ -13,6 +13,7 @@
 #include "fs/quota_bridge.h"
 #include "proc/credentials.h"
 #include "proc/process.h"
+#include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "time/tick.h"
 #include "util/saturating.h"
@@ -1016,6 +1017,155 @@ i64 VfsReadNode(const VfsNode& file_node, u64 offset, u8* out_buf, usize max_byt
     return -1;
 }
 
+namespace
+{
+constexpr u32 kVfsQuotaLockBuckets = 16u;
+constinit sched::Mutex g_vfs_quota_locks[kVfsQuotaLockBuckets] = {};
+} // namespace
+
+bool VfsQuotaIsEnforced(VfsBackend backend, u32 handle)
+{
+    u32 q_bs = 0u;
+    bool q_enforced = false;
+    const u32 q_vol = quota::QuotaBridgeLookupVolumeId(backend, handle, &q_bs, &q_enforced);
+    return q_vol != quota::kQuotaInvalidVolumeId && q_enforced;
+}
+
+bool VfsQuotaLockForWrite(VfsBackend backend, u32 handle, VfsQuotaWriteState* out_state)
+{
+    if (out_state == nullptr)
+    {
+        return false;
+    }
+    *out_state = VfsQuotaWriteState{};
+    u32 q_bs = 0u;
+    bool q_enforced = false;
+    u32 q_vol = quota::QuotaBridgeLookupVolumeId(backend, handle, &q_bs, &q_enforced);
+    if (q_vol == quota::kQuotaInvalidVolumeId || !q_enforced)
+    {
+        return false;
+    }
+    const u32 slot = q_vol % kVfsQuotaLockBuckets;
+    sched::MutexLock(&g_vfs_quota_locks[slot]);
+    // Re-check under the mutation lock in case the binding was removed or
+    // switched to unenforced (or rebound to a different slot) while waiting.
+    q_bs = 0u;
+    q_enforced = false;
+    q_vol = quota::QuotaBridgeLookupVolumeId(backend, handle, &q_bs, &q_enforced);
+    if (q_vol == quota::kQuotaInvalidVolumeId || !q_enforced || (q_vol % kVfsQuotaLockBuckets) != slot)
+    {
+        sched::MutexUnlock(&g_vfs_quota_locks[slot]);
+        if (q_vol != quota::kQuotaInvalidVolumeId && q_enforced)
+        {
+            const u32 retry_slot = q_vol % kVfsQuotaLockBuckets;
+            sched::MutexLock(&g_vfs_quota_locks[retry_slot]);
+            q_bs = 0u;
+            q_enforced = false;
+            const u32 q_vol2 = quota::QuotaBridgeLookupVolumeId(backend, handle, &q_bs, &q_enforced);
+            if (q_vol2 == quota::kQuotaInvalidVolumeId || !q_enforced || (q_vol2 % kVfsQuotaLockBuckets) != retry_slot)
+            {
+                sched::MutexUnlock(&g_vfs_quota_locks[retry_slot]);
+                return false;
+            }
+            out_state->volume_id = q_vol2;
+            out_state->block_size = q_bs;
+            out_state->lock_slot = retry_slot;
+            out_state->lock_held = true;
+            return true;
+        }
+        return false;
+    }
+    out_state->volume_id = q_vol;
+    out_state->block_size = q_bs;
+    out_state->lock_slot = slot;
+    out_state->lock_held = true;
+    return true;
+}
+
+i64 VfsQuotaReserveLocked(const core::Process* proc, u64 old_size_bytes, u64 new_size_bytes, VfsQuotaWriteState* state)
+{
+    if (state == nullptr)
+    {
+        return quota::QuotaMapStatusToErr(quota::QuotaStatus::InvalidArg);
+    }
+    if (!state->lock_held || state->volume_id == quota::kQuotaInvalidVolumeId || state->block_size == 0u)
+    {
+        return 0;
+    }
+    // GAP: RamVol and FAT32 carry no per-file owner UID, so quota charges and
+    // releases bill the calling process's fs_uid (uid 0 when unavailable).
+    u32 uid = 0u;
+    if (proc != nullptr)
+    {
+        core::CredentialSnapshot cred{};
+        if (core::CredentialInspectExact(proc->credentials, &cred))
+        {
+            uid = cred.security.fs_uid;
+        }
+    }
+    const u64 now_tick = time::TickCount();
+    quota::QuotaReservation q_res{};
+    const auto qst = quota::QuotaPreWrite(state->volume_id, uid, old_size_bytes, new_size_bytes, state->block_size,
+                                          now_tick, &q_res);
+    if (qst != quota::QuotaStatus::Ok)
+    {
+        return quota::QuotaMapStatusToErr(qst);
+    }
+    state->uid = q_res.uid;
+    state->reserved_blocks = q_res.reserved_blocks;
+    state->reserved_inodes = q_res.reserved_inodes;
+    state->now_tick = now_tick;
+    state->active = q_res.active;
+    return 0;
+}
+
+i64 VfsQuotaFinishWrite(VfsQuotaWriteState* state, bool succeeded, u64 final_size_bytes, u64 old_size_bytes)
+{
+    if (state == nullptr)
+    {
+        return 0;
+    }
+    i64 rc = 0;
+    if (state->active)
+    {
+        quota::QuotaReservation q_res{};
+        q_res.volume_id = state->volume_id;
+        q_res.uid = state->uid;
+        q_res.reserved_blocks = state->reserved_blocks;
+        q_res.reserved_inodes = state->reserved_inodes;
+        q_res.active = true;
+        quota::QuotaStatus qst = quota::QuotaStatus::Ok;
+        if (!succeeded)
+        {
+            qst = quota::QuotaAbortWrite(&q_res);
+            if (qst != quota::QuotaStatus::Ok)
+            {
+                KLOG_WARN_V("fs/vfs", "quota abort failed, status", static_cast<u64>(qst));
+                rc = quota::QuotaMapStatusToErr(qst);
+            }
+        }
+        else
+        {
+            qst = quota::QuotaCommitWrite(&q_res, final_size_bytes, old_size_bytes, state->block_size, state->now_tick);
+            if (qst != quota::QuotaStatus::Ok)
+            {
+                KLOG_WARN_V("fs/vfs", "quota commit failed, status", static_cast<u64>(qst));
+                rc = quota::QuotaMapStatusToErr(qst);
+            }
+        }
+        state->active = false;
+        state->reserved_blocks = 0u;
+        state->reserved_inodes = 0u;
+    }
+    if (state->lock_held)
+    {
+        const u32 slot = state->lock_slot % kVfsQuotaLockBuckets;
+        state->lock_held = false;
+        sched::MutexUnlock(&g_vfs_quota_locks[slot]);
+    }
+    return rc;
+}
+
 i64 VfsWriteNode(const VfsNode& file_node, u64 offset, const u8* data, usize len)
 {
     if (!VfsNodeIsValid(file_node) || !VfsNodeIsFile(file_node))
@@ -1054,30 +1204,16 @@ i64 VfsWriteNode(const VfsNode& file_node, u64 offset, const u8* data, usize len
     }
 
     const u64 write_end = offset + ulen;
-    u32 q_bs = 0u;
-    bool q_enforced = false;
-    const u32 q_vol = quota::QuotaBridgeLookupVolumeId(file_node.backend, backend_handle, &q_bs, &q_enforced);
-    quota::QuotaReservation q_res{};
+    VfsQuotaWriteGuard q_guard{};
     u64 old_sz = 0u;
-    u64 now_tick = 0u;
-    if (q_vol != quota::kQuotaInvalidVolumeId && q_enforced)
+    if (q_guard.Lock(file_node.backend, backend_handle))
     {
-        u32 uid = 0u;
-        if (const auto* proc = core::CurrentProcess(); proc != nullptr)
-        {
-            core::CredentialSnapshot cred{};
-            if (core::CredentialInspectExact(proc->credentials, &cred))
-            {
-                uid = cred.security.fs_uid;
-            }
-        }
-        now_tick = time::TickCount();
         old_sz = VfsNodeSize(file_node);
         const u64 end_sz = (write_end > old_sz) ? write_end : old_sz;
-        const auto qst = quota::QuotaPreWrite(q_vol, uid, old_sz, end_sz, q_bs, now_tick, &q_res);
-        if (qst != quota::QuotaStatus::Ok)
+        const i64 q_err = q_guard.Reserve(core::CurrentProcess(), old_sz, end_sz);
+        if (q_err < 0)
         {
-            return quota::QuotaMapStatusToErr(qst);
+            return q_err;
         }
     }
 
@@ -1085,18 +1221,14 @@ i64 VfsWriteNode(const VfsNode& file_node, u64 offset, const u8* data, usize len
         (file_node.backend == VfsBackend::Smb2)
             ? net::smb2::Smb2WriteFile(file_node.smb2_mount_handle, file_node.backend_path, offset, data, len, false)
             : net::nfs::NfsWriteFile(file_node.nfs_mount_handle, file_node.backend_path, offset, data, len, false);
-    if (q_res.active)
+    if (rc < 0)
     {
-        if (rc < 0)
-        {
-            (void)quota::QuotaAbortWrite(&q_res);
-        }
-        else
-        {
-            const u64 actual_end = offset + static_cast<u64>(rc);
-            const u64 final_size = (actual_end > old_sz) ? actual_end : old_sz;
-            (void)quota::QuotaCommitWrite(&q_res, final_size, old_sz, q_bs, now_tick);
-        }
+        (void)q_guard.Abort();
+    }
+    else
+    {
+        const u64 actual_end = offset + static_cast<u64>(rc);
+        (void)q_guard.Commit((actual_end > old_sz) ? actual_end : old_sz, old_sz);
     }
     return rc;
 }

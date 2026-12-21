@@ -49,9 +49,9 @@ constexpr u32 kSectorsPerCluster = 1u << kSpcShift;
 //   LBA 2 = heap   cluster 2 = allocation bitmap file
 //   LBA 3          cluster 3 = root directory
 //   LBA 4..        free data clusters for CRUD
-constexpr u32 kFatLba = 1;
+constexpr u32 kFatLba = 24;
 constexpr u32 kFatLength = 1;                            // sectors
-constexpr u32 kClusterHeapOffset = kFatLba + kFatLength; // LBA 2
+constexpr u32 kClusterHeapOffset = kFatLba + kFatLength; // LBA 25
 constexpr u32 kBitmapCluster = 2;
 constexpr u32 kRootCluster = 3;
 constexpr u32 kClusterCount = 64; // total data clusters
@@ -122,6 +122,29 @@ bool BuildSyntheticVolume(u32 handle, u32 volume_serial = kDuetOsVolumeSerial)
     sec[0x1FE] = 0x55;
     sec[0x1FF] = 0xAA;
     if (!PutSector(handle, 0, sec))
+        return false;
+
+    // Sectors 1..10: zeroed extended boot / OEM / reserved sectors, then
+    // sector 11: Main Boot Region checksum (spec sec. 3.4).
+    u32 boot_sum = 0;
+    for (u32 i = 0; i < kBytesPerSector; ++i)
+    {
+        if (i == 106u || i == 107u || i == 112u)
+            continue;
+        boot_sum = ((boot_sum & 1u) ? 0x80000000u : 0u) | (boot_sum >> 1);
+        boot_sum += u32(sec[i]);
+    }
+    Zero(sec, sizeof(sec));
+    for (u32 s = 1; s < 11u; ++s)
+    {
+        if (!PutSector(handle, s, sec))
+            return false;
+        for (u32 i = 0; i < kBytesPerSector; ++i)
+            boot_sum = ((boot_sum & 1u) ? 0x80000000u : 0u) | (boot_sum >> 1);
+    }
+    for (u32 off = 0; off < kBytesPerSector; off += 4u)
+        StoreLe32(sec + off, boot_sum);
+    if (!PutSector(handle, 11u, sec))
         return false;
 
     // ---- FAT (LBA 1). Entry 0 = media descriptor (0xFFFFFFF8), entry

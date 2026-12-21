@@ -169,6 +169,7 @@ inline void WriteMsrKernelGsBase(u64 value)
 // refuses every other process), and the value matches the BSP-side
 // `linux::SyscallInit` so the runtime checker's LSTAR baseline holds.
 extern "C" void linux_syscall_entry();
+extern "C" void cstar_compat_syscall_entry();
 
 // Mirror of `linux::SyscallInit`'s per-CPU SYSCALL/SYSRET MSR setup
 // for an AP that's just come online. Must be byte-for-byte identical
@@ -183,6 +184,9 @@ extern "C" void linux_syscall_entry();
 //                                with RPL=3 and SS = 0x10+8  = 0x18 with RPL=3.
 //   IA32_LSTAR   (0xC0000082) — 64-bit SYSCALL entry RIP. Linux
 //                                stub on every CPU; never retargeted.
+//   IA32_CSTAR   (0xC0000083) — compat-mode SYSCALL entry RIP (AMD;
+//                                Intel raises #UD). Points at the
+//                                KPTI-safe ENDBR64 -ENOSYS refuse stub.
 //   IA32_SFMASK  (0xC0000084) — RFLAGS bits cleared on SYSCALL entry:
 //                                IF (bit 9) so the entry runs with
 //                                interrupts off, DF (bit 10) for SysV
@@ -210,6 +214,7 @@ inline void ProgramSyscallMsrsForCurrentCpu()
 {
     constexpr u32 kMsrStar = 0xC0000081;
     constexpr u32 kMsrLstar = 0xC0000082;
+    constexpr u32 kMsrCstar = 0xC0000083;
     constexpr u32 kMsrSfmask = 0xC0000084;
     constexpr u32 kMsrEfer = 0xC0000080;
     constexpr u64 kEferSce = 1ULL << 0;
@@ -225,8 +230,14 @@ inline void ProgramSyscallMsrsForCurrentCpu()
     const u32 lstar_hi = static_cast<u32>(lstar >> 32);
     asm volatile("wrmsr" : : "c"(kMsrLstar), "a"(lstar_lo), "d"(lstar_hi));
 
-    // Clear IF (9), DF (10), TF (8), and AC (18) so user RFLAGS.AC cannot bypass SMAP.
-    constexpr u64 sfmask = (1u << 9) | (1u << 10) | (1u << 8) | (1u << 18);
+    // CSTAR layout matches linux::SyscallInit (compat-mode SYSCALL -> -ENOSYS).
+    const u64 cstar = reinterpret_cast<u64>(&cstar_compat_syscall_entry);
+    const u32 cstar_lo = static_cast<u32>(cstar & 0xFFFFFFFF);
+    const u32 cstar_hi = static_cast<u32>(cstar >> 32);
+    asm volatile("wrmsr" : : "c"(kMsrCstar), "a"(cstar_lo), "d"(cstar_hi));
+
+    // Clear IF (9), DF (10), TF (8), NT (14, prevents CPL0 iretq #GP(0)), and AC (18, SMAP).
+    constexpr u64 sfmask = (1u << 9) | (1u << 10) | (1u << 8) | (1u << 14) | (1u << 18);
     const u32 sfmask_lo = static_cast<u32>(sfmask & 0xFFFFFFFF);
     const u32 sfmask_hi = static_cast<u32>(sfmask >> 32);
     asm volatile("wrmsr" : : "c"(kMsrSfmask), "a"(sfmask_lo), "d"(sfmask_hi));
@@ -1153,7 +1164,7 @@ namespace
 
 ::duetos::core::Result<void> CpuhpStartSyscallMsrs(u32 /*cpu_id*/)
 {
-    // SYSCALL/SYSRET MSRs (STAR, LSTAR, SFMASK) + EFER.SCE. The BSP
+    // SYSCALL/SYSRET MSRs (STAR, LSTAR, CSTAR, SFMASK) + EFER.SCE. The BSP
     // programs these in linux::SyscallInit; the AP needs the same
     // setup before any ring-3 code on this CPU issues SYSCALL — and
     // before the runtime checker's heartbeat scan can land on this

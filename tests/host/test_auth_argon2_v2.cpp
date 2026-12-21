@@ -225,16 +225,17 @@ void TestCorruptedAndOversizedParamsRejected()
     expect_argon2_reject(0u, 2u, 1u);           // zero memory
     expect_argon2_reject(4u, 2u, 1u);           // memory < 8 * p
     expect_argon2_reject(16u, 2u, 4u);          // memory < 8 * 4
-    expect_argon2_reject(1025u, 2u, 1u);        // memory > kArgon2idMaxMemKib
+    expect_argon2_reject(65537u, 2u, 1u);       // memory > kArgon2idMaxMemKib
 
-    // Boot-seed latency budget check on emulator parameters.
+    // Boot-seed latency budget check on emulator floor (16 MiB / t=2, OD #7).
     const auto t0 = std::chrono::steady_clock::now();
     sec::PasswordHashRecordV2 timed{};
     sec::PasswordHashCreateV2("admin", 5u, &timed);
+    EXPECT_TRUE(timed.params.argon2id.memory_kib >= 16384u);
     EXPECT_TRUE(sec::PasswordHashVerifyV2("admin", 5u, timed));
     const auto elapsed_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-    EXPECT_TRUE(elapsed_ms < 2000);
+    EXPECT_TRUE(elapsed_ms < 15000); // generous ceiling for 16 MiB/t=2 under ASan+UBSan
 }
 
 } // namespace

@@ -121,6 +121,12 @@ bool TrashRestore(const fs::fat32::Volume* v, const char* name);
 /// FAT32 volume hold: it must not log or call into FAT32.
 using TreeScreenFn = bool (*)(const char* src_path, const char* dst_path, void* ctx);
 
+/// TrashMove with a veto on (`src_path`, `TRASH/<leaf>`) evaluated under the
+/// same FAT32 volume hold as the identity check and copy/move. Return true from
+/// `screen` to refuse with MoveResult::Blocked before touching /TRASH.
+MoveResult TrashMoveScreened(const fs::fat32::Volume* v, const char* src_path, const fs::fat32::DirEntry* expect,
+                             TreeScreenFn screen, void* screen_ctx = nullptr);
+
 /// TrashRestore with a veto on where the item would land. The target comes
 /// from the item's origin record, not from the caller, so `screen` is asked
 /// with (`TRASH/<name>`, target) under the same hold that then moves the
@@ -135,6 +141,12 @@ MoveResult TrashRestoreScreened(const fs::fat32::Volume* v, const char* name, Tr
 /// the file simply goes away). Returns true on success; false
 /// if the item isn't in the trash or the FAT32 delete fails.
 bool TrashPermDelete(const fs::fat32::Volume* v, const char* name);
+
+/// Identity-checked variant of TrashPermDelete: deletes `TRASH/<name>` only if
+/// it is still the same `(slot_pos, slot_gen)` incarnation as `*expect` under
+/// one FAT32 volume-guard hold. Fails closed when `expect` is null or has
+/// `slot_pos == 0`.
+bool TrashPermDeleteIf(const fs::fat32::Volume* v, const char* name, const fs::fat32::DirEntry* expect);
 
 /// Drop every regular file inside /TRASH. Returns the number of
 /// files actually deleted (so a caller can notify the user

@@ -54,6 +54,7 @@ inline constexpr i64 kEROFS = -30;
 inline constexpr i64 kEPIPE = -32;
 inline constexpr i64 kERANGE = -34;
 inline constexpr i64 kENAMETOOLONG = -36;
+inline constexpr i64 kENOLCK = -37;
 inline constexpr i64 kENOSYS = -38;
 inline constexpr i64 kELOOP = -40;
 inline constexpr i64 kEIDRM = -43;
@@ -275,26 +276,27 @@ i64 DoExitGroup(u64 status);
 i64 DoGetPid();
 i64 DoGetTid();
 
-// Linux clone(flags, stack, ptid, ctid, tls). v0 implements the
-// CLONE_THREAD subset only — same-AS thread create, equivalent
-// to pthread_create's flag bundle. flags missing CLONE_THREAD
-// or CLONE_VM return -ENOSYS so libc falls back without
-// pretending the call succeeded. Defined in syscall_clone.cpp.
-//
-// The full Linux signature carries ptid / ctid / tls — v0 honours
-// CLONE_PARENT_SETTID by writing the new TID through `ptid_user`
-// and CLONE_SETTLS by stamping `tls` into the new task's
-// fs_base. CLONE_CHILD_CLEARTID + futex-wake-on-exit are not
-// wired (no futex engine in v0); the call is accepted-but-ignored
-// for that flag.
+// Linux clone(flags, stack, ptid, ctid, tls) (syscall_clone.cpp).
+// CLONE_THREAD|CLONE_VM creates a same-AS thread (pthread_create). Without
+// CLONE_THREAD the call is a COW fork (DoFork) honouring ptid / ctid / tls /
+// stack. CLONE_VFORK additionally suspends the calling thread until the child
+// execs or exits. CLONE_VM without CLONE_VFORK, or CLONE_THREAD without
+// CLONE_VM, is -EINVAL.
 i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls);
 
-// Linux fork(2) — full process duplication (separate AS, deep
-// copy of every user page). vfork() forwards here too. Defined
-// in syscall_clone.cpp. CapsSpawnThread-gated. Sub-GAPs:
-// no COW (frame-by-frame deep copy), no fd inheritance, no
-// signal-handler inheritance.
+// Linux fork(2): copy-on-write address space, fd / signal / mseal / memfd
+// inheritance (syscall_clone.cpp). kCapSpawnThread-gated.
 i64 DoFork();
+
+// Linux vfork(2): DoFork with CLONE_VM | CLONE_VFORK | SIGCHLD -- COW child,
+// parent thread suspended until the child execs or exits.
+i64 DoVfork();
+
+// vfork completion (syscall_clone.cpp): call once child `pid` has committed an
+// execve (dispatcher) or has exited (process exit path, after Exited is
+// published). Releases a parent thread sleeping in DoFork(CLONE_VFORK).
+// Idempotent; safe from any context.
+void LinuxVforkRelease(u64 pid);
 
 i64 DoGetpgrp();
 i64 DoGetPpid();
@@ -527,10 +529,10 @@ i64 DoChdir(u64 user_path);
 i64 DoFchdir(u64 fd);
 i64 DoGetcwd(u64 user_buf, u64 size);
 
-// File-descriptor handlers (syscall_fd.cpp). v0 stores per-fd
-// state in core::Process::linux_fds[16]; dup / dup2 / dup3 / fcntl
-// manipulate the slot table without sharing file descriptions
-// (real Linux dup() shares; we don't yet).
+// File-descriptor handlers (syscall_fd.cpp). Per-fd state lives in
+// core::Process::linux_fds[16]; dup / dup2 / dup3 / F_DUPFD share the source's
+// open file description (offset, status flags, flock locks). fcntl record
+// locks route through linux_file_locks.cpp to kernel/fs/locks.cpp.
 i64 DoDup(u64 fd);
 i64 DoDup2(u64 oldfd, u64 newfd);
 i64 DoDup3(u64 oldfd, u64 newfd, u64 flags);

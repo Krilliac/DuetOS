@@ -7,28 +7,30 @@
  *
  * SHAPE
  *   The queue is split into N "lanes" (one per worker). Each lane
- *   has its own slots, lock, and not_full condvar. Submitters
- *   round-robin across lanes; workers prefer their own lane and
- *   steal from peers when their own is empty. The shared shutdown /
- *   drain / wake state is carried by a single `inner` mutex +
- *   condvars on the pool.
+ *   has its own slots and lock. Submitters round-robin across lanes;
+ *   workers prefer their own lane and steal from peers when their own
+ *   is empty. The shared shutdown / drain / wake state is carried by
+ *   a single `inner` mutex + condvars on the pool.
  *
  * STATE INVARIANTS
  *   (under `p->inner`)
- *     - count_total == sum of every lane's count
+ *     - count_total == sum of every lane's count whenever no lane
+ *       lock is held (push/pop update the lane AND count_total inside
+ *       one lane-lock critical section)
  *     - active <= worker_count
  *     - workers_alive <= worker_count
  *     - shutdown == true => no further Submit calls (KASSERT'd)
  *
  *   (under `lane.lock`)
  *     - lane.count <= lane.capacity
- *     - lane.head + count == lane.tail (mod capacity)
+ *     - lane.head == lane.tail + lane.count (mod capacity)
  *
  * LOCK ORDER
- *   `lane.lock` → `inner`. Submit and Worker both take a lane lock
- *   first (briefly) and then the inner lock for shared bookkeeping.
- *   Worker waits on `not_empty` under `inner` ONLY (no lane lock
- *   held while sleeping).
+ *   `lane.lock` -> `inner`, NESTED (lockdep classes workpool-lane ->
+ *   workpool-inner). TryPushToLane / TryPopFromLane take `inner` while
+ *   still holding the lane lock, so an item only becomes poppable after
+ *   its ++count_total has landed. Nothing that holds `inner` ever takes
+ *   a lane lock; workers wait on `not_empty` under `inner` only.
  */
 
 #include "sched/workpool.h"
@@ -39,6 +41,10 @@
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "sched/sched.h"
+#if !defined(DUETOS_HOST_TEST)
+#include "arch/x86_64/serial.h"
+#include "sync/lockdep.h"
+#endif
 #include "util/types.h"
 
 namespace duetos::sched
@@ -56,7 +62,6 @@ struct WorkItem
 struct WorkPoolLane
 {
     sched::Mutex lock;
-    sched::Condvar not_full; ///< Submitters wait here when THIS lane is full.
     WorkItem* slots;
     u32 capacity;
     u32 count;
@@ -137,7 +142,6 @@ bool TryPopFromLane(WorkPool* p, WorkPoolLane& l, WorkItem* out)
     sched::CondvarSignal(&p->space_avail);
     sched::MutexUnlock(&p->inner);
 
-    sched::CondvarSignal(&l.not_full);
     sched::MutexUnlock(&l.lock);
     return true;
 }
@@ -242,6 +246,9 @@ WorkPool* WorkPoolCreate(u32 worker_count, u32 queue_capacity, const char* name_
         return nullptr;
     }
     *p = WorkPool{};
+#if !defined(DUETOS_HOST_TEST)
+    p->inner.class_id = sync::kLockClassWorkPoolInner;
+#endif
     p->worker_count = worker_count;
     p->name_prefix = name_prefix;
 
@@ -262,6 +269,9 @@ WorkPool* WorkPoolCreate(u32 worker_count, u32 queue_capacity, const char* name_
     for (u32 i = 0; i < p->lane_count; ++i)
     {
         p->lanes[i] = WorkPoolLane{};
+#if !defined(DUETOS_HOST_TEST)
+        p->lanes[i].lock.class_id = sync::kLockClassWorkPoolLane;
+#endif
     }
     for (u32 i = 0; i < p->lane_count; ++i)
     {
@@ -507,7 +517,17 @@ void WorkPoolSelfTest()
 
     WorkPoolShutdown(p);
 
+#if defined(DUETOS_LOCK_ORDER_AUDIT) && !defined(DUETOS_HOST_TEST)
+    KASSERT(sync::LockdepHasEdge(sync::kLockClassWorkPoolLane, sync::kLockClassWorkPoolInner), "workpool",
+            "self-test: missing workpool-lane->workpool-inner edge");
+    KASSERT(!sync::LockdepHasEdge(sync::kLockClassWorkPoolInner, sync::kLockClassWorkPoolLane), "workpool",
+            "self-test: forbidden workpool-inner->workpool-lane edge");
+#endif
+
     KLOG_INFO_V("workpool", "self-test: passed", st.counter);
+#if !defined(DUETOS_HOST_TEST)
+    arch::SerialWrite("[workpool-selftest] PASS\n");
+#endif
 }
 
 } // namespace duetos::sched

@@ -21,7 +21,8 @@
  *      (both 0 that early) + a stack address, and every output
  *      block hashes a fresh RDTSC. Used on CPUs without RDRAND
  *      (pre-Ivy Bridge, QEMU `-cpu qemu64`). Its output is only
- *      unpredictable once a hardware RNG (TPM, virtio-rng) has
+ *      unpredictable once a hardware RNG (TPM, virtio-rng) or the
+ *      health-tested TSC-jitter source (RandomCollectJitter) has
  *      been credited through RandomMix — see RandomIsSeeded.
  *
  * Init logs the tier actually in use so a reader of the boot log
@@ -68,11 +69,13 @@ inline constexpr u64 kRandomSeedCreditBytes = 32;
 /// repeated salt+nonce pair under one password reuses the
 /// ChaCha20 keystream.
 ///
-/// GAP: no jitter-entropy collector credits interrupt / TSC timing,
-/// so a pre-RDRAND CPU with no TPM and no virtio-rng never becomes
-/// seeded — revisit with an SP 800-90B health-tested jitter source
-/// or a boot-loader RNG handoff (EFI_RNG_PROTOCOL via the direct UEFI
-/// loader; Multiboot2 defines no entropy tag).
+/// A pre-RDRAND CPU with no TPM and no virtio-rng is seeded by the
+/// health-tested TSC-jitter source (`RandomCollectJitter`).
+///
+/// GAP: such a CPU whose TSC jitter fails the SP 800-90B health tests
+/// (coarse or virtualised TSC) never becomes seeded — revisit with a
+/// boot-loader RNG handoff (EFI_RNG_PROTOCOL via the direct UEFI loader;
+/// Multiboot2 defines no entropy tag).
 bool RandomIsSeeded();
 
 /// Fill `buf` with `len` random bytes. Always succeeds — falls back
@@ -99,11 +102,12 @@ RandomStats RandomStatsRead();
 /// isn't all-zeros / all-0xFF / trivially monotonic. Logs result.
 void RandomSelfTest();
 
-/// Mix `len` bytes from a HARDWARE RNG (TPM2 GetRandom, virtio-rng)
-/// into the pool and credit them toward `RandomIsSeeded()`. Only
-/// true entropy sources may call this: every byte counts as one byte
-/// of credit. Timing jitter is folded in separately (each DRBG block
-/// hashes a fresh RDTSC) and is never credited. Calling with
+/// Mix `len` bytes from a HARDWARE RNG (TPM2 GetRandom, virtio-rng) or
+/// from `RandomCollectJitter`'s SHA-256-conditioned output (32 bytes from
+/// >= 320 assessed bits) into the pool and credit them toward
+/// `RandomIsSeeded()`. Only those sources may call this: every byte counts
+/// as one byte of credit. Timing jitter drawn inside DRBG blocks (each
+/// block hashes a fresh RDTSC) is never credited. Calling with
 /// `len == 0` or `buf == nullptr` is a safe no-op so callers don't
 /// need to guard.
 ///
@@ -115,6 +119,25 @@ void RandomSelfTest();
 /// stuck-at source, or a virtio-rng device that writes a few bytes but
 /// reports the full length. Such buffers are still mixed in.
 void RandomMix(const void* buf, u64 len);
+
+// TSC-jitter entropy source (util/random_jitter.cpp). SP 800-90B section 4.4
+// health-test parameters for an assessed H = 1/kRandomJitterOsr bit per
+// sample and alpha = 2^-30 (tests/host/test_entropy_jitter_l20.cpp re-derives
+// both cutoffs from the 90B formulas).
+inline constexpr u32 kRandomJitterOsr = 3;
+inline constexpr u32 kRandomJitterRctCutoff = 1u + 30u * kRandomJitterOsr; // 1 + ceil(30 / H)
+inline constexpr u32 kRandomJitterAptWindow = 512;
+inline constexpr u32 kRandomJitterAptCutoff = 458; // 1 + CRITBINOM(512, 2^-H, 1 - 2^-30)
+/// Non-stuck samples conditioned into one 256-bit credit (256 + 64 safety bits).
+inline constexpr u32 kRandomJitterRequiredSamples = kRandomJitterOsr * (256u + 64u);
+inline constexpr u32 kRandomJitterMaxSamples = 2u * kRandomJitterRequiredSamples;
+
+/// Collect TSC-jitter entropy and, if every sample passed the RCT/APT
+/// health tests and enough were non-stuck, credit 32 conditioned bytes via
+/// RandomMix. No-op (false) when the pool is already seeded or a previous
+/// call already ran this boot. Returns true iff the pool is seeded after the
+/// credit. Boot task only: spins for a few milliseconds.
+bool RandomCollectJitter();
 
 // -------------------------------------------------------------------
 // UUID v4 — RFC 4122 §4.4 "random-based" UUID.

@@ -316,8 +316,8 @@ MessageRingStatus MessageRingInitialize(MessageRing* ring, void* storage, u32 st
 #else
     ring->lock.next_ticket = 0;
     ring->lock.now_serving = 0;
-    ring->lock.owner_cpu = 0;
-    ring->lock.class_id = sync::kLockClassUnclassified;
+    ring->lock.owner_cpu = 0xFFFFFFFFu;
+    ring->lock.class_id = sync::kLockClassMessageRing;
 #endif
     ring->storage = static_cast<u8*>(storage);
     ring->capacity_bytes = storage_bytes;

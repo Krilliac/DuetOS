@@ -131,6 +131,16 @@ set_tests_properties(
     PROPERTIES TIMEOUT 90
 )
 
+# tools/test/duetos-ciwatch.sh: token discovery never scans shared paths,
+# no token => exit 2, TLS verified by default, token off curl's argv.
+if(NOT WIN32)
+    add_test(
+        NAME ciwatch_token_discovery
+        COMMAND Python3::Interpreter -B
+                "${CMAKE_SOURCE_DIR}/../../tools/test/test-ciwatch-token.py"
+    )
+endif()
+
 add_test(
     NAME cxxeh_context_contract
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/cxxeh-context-contract.py"
@@ -2556,6 +2566,9 @@ target_sources(test_security_pentest_hardening PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_auth.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_crypto.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_transport.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/spake2plus.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac_persist.cpp"
@@ -2564,6 +2577,7 @@ target_sources(test_security_pentest_hardening PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
@@ -2735,6 +2749,7 @@ target_sources(test_crypto_tpm_vboot_hardening PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/security/canary.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp"
 )
@@ -3855,6 +3870,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac_persist.cpp"
@@ -6070,6 +6086,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac_persist.cpp"
@@ -6533,10 +6550,25 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+add_host_test(chacha_aead_result)
+target_compile_definitions(test_chacha_aead_result PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_chacha_aead_result
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
+)
+add_test(
+    NAME aead_caller_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-aead-caller-contract.py"
+            --repo-root "${CMAKE_SOURCE_DIR}/../.."
 )
 add_host_test(auth_sealed_s4)
 target_compile_definitions(test_auth_sealed_s4 PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1)
@@ -6548,6 +6580,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac_persist.cpp"
@@ -6598,6 +6631,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
@@ -6619,6 +6653,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
@@ -6804,6 +6839,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac_persist.cpp"
@@ -7022,6 +7058,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac_persist.cpp"
@@ -7481,6 +7518,7 @@ host_kernel_function(w3s_e2_shell drivers/video/widget.cpp "bool WindowClipboard
 host_kernel_function(w3s_e2_shell core/menu_dispatch.cpp "void TerminalPasteClipboard" w3s_e2_terminal_paste_clipboard)
 # w3s-e3: desktop authority + per-user teardown (E-S6 Settings power, E-S13 RTC/NTP, E-S8 Files FAT, E-S7 Notes per-user file + session-bound desktop state (gate + shell su), E-S18 per-task SPKI record).
 add_host_test(w3s_e3_desktop_authz)
+target_sources(test_w3s_e3_desktop_authz PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp")
 target_include_directories(test_w3s_e3_desktop_authz PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
 host_kernel_function_optional(w3s_e3_desktop_authz apps/settings.cpp "bool PowerActionAllowed" w3s_e3_settings_power_allowed)
 host_kernel_function(w3s_e3_desktop_authz apps/settings.cpp "void DoShutdownShim" w3s_e3_settings_shutdown_shim)
@@ -7881,17 +7919,17 @@ target_compile_definitions(test_pci_ecam_segment_w3scf PRIVATE DUETOS_HOST_TEST=
 add_host_test(entropy_seed_w3s_a7)
 target_compile_definitions(test_entropy_seed_w3s_a7 PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1)
 target_link_libraries(test_entropy_seed_w3s_a7 PRIVATE Threads::Threads)
-target_sources(test_entropy_seed_w3s_a7 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp")
-add_executable(test_entropy_seed_hw_w3s_a7 test_entropy_seed_w3s_a7.cpp "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp")
+target_sources(test_entropy_seed_w3s_a7 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp")
+add_executable(test_entropy_seed_hw_w3s_a7 test_entropy_seed_w3s_a7.cpp "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp")
 target_compile_definitions(test_entropy_seed_hw_w3s_a7 PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1 W3S_A7_HW_TIER=1)
 target_link_libraries(test_entropy_seed_hw_w3s_a7 PRIVATE host_test_helper Threads::Threads)
 add_test(NAME entropy_seed_hw_w3s_a7 COMMAND test_entropy_seed_hw_w3s_a7)
 set_tests_properties(entropy_seed_hw_w3s_a7 PROPERTIES SKIP_RETURN_CODE 77)
-add_executable(test_entropy_seed_stuck_cpu_w3s_a7 test_entropy_seed_w3s_a7.cpp "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp")
+add_executable(test_entropy_seed_stuck_cpu_w3s_a7 test_entropy_seed_w3s_a7.cpp "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp")
 target_compile_definitions(test_entropy_seed_stuck_cpu_w3s_a7 PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1 DUETOS_RANDOM_HOST_CPU_STUB=1 W3S_A7_STUCK_CPU=1)
 target_link_libraries(test_entropy_seed_stuck_cpu_w3s_a7 PRIVATE host_test_helper Threads::Threads)
 add_test(NAME entropy_seed_stuck_cpu_w3s_a7 COMMAND test_entropy_seed_stuck_cpu_w3s_a7)
-add_executable(test_entropy_seed_repeat_word_cpu_w3s_a7 test_entropy_seed_w3s_a7.cpp "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp")
+add_executable(test_entropy_seed_repeat_word_cpu_w3s_a7 test_entropy_seed_w3s_a7.cpp "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp")
 target_compile_definitions(test_entropy_seed_repeat_word_cpu_w3s_a7 PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1 DUETOS_RANDOM_HOST_CPU_STUB=1 W3S_A7_REPEAT_WORD_CPU=1)
 target_link_libraries(test_entropy_seed_repeat_word_cpu_w3s_a7 PRIVATE host_test_helper Threads::Threads)
 add_test(NAME entropy_seed_repeat_word_cpu_w3s_a7 COMMAND test_entropy_seed_repeat_word_cpu_w3s_a7)
@@ -8386,6 +8424,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac_persist.cpp"
@@ -8406,11 +8445,68 @@ add_host_test(drsh_frame)
 target_sources(test_drsh_frame PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_auth.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_crypto.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/spake2plus.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+
+# L20: per-peer DRSH lockout state machine + peer-keyed server wiring contract.
+add_host_test(drsh_lockout)
+target_sources(test_drsh_lockout PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_lockout.cpp"
+)
+target_link_libraries(test_drsh_lockout PRIVATE Threads::Threads)
+add_test(
+    NAME drsh_lockout_wiring
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-drsh-lockout-wiring.py"
+            "${CMAKE_SOURCE_DIR}/../.."
+)
+
+# L20: dedicated kCapAudioCapture capability + policy + contract.
+add_host_test(audio_capture_cap)
+add_test(
+    NAME audio_capture_cap_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-audio-capture-cap-contract.py"
+            --repo-root "${CMAKE_SOURCE_DIR}/../.."
+)
+
+# L20: SP 800-90B TSC-jitter entropy collector (4 modes + wiring contract).
+foreach(_jmode 1 2 3 4)
+    set(_jtgt "entropy_jitter_l20_m${_jmode}")
+    add_executable("test_${_jtgt}"
+        test_entropy_jitter_l20.cpp
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/random_jitter.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+    )
+    target_compile_definitions("test_${_jtgt}" PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_RANDOM_HOST_JITTER_STUB=1
+        L20_JITTER_MODE=${_jmode}
+    )
+    target_link_libraries("test_${_jtgt}" PRIVATE host_test_helper Threads::Threads)
+    add_test(NAME "${_jtgt}" COMMAND "test_${_jtgt}")
+endforeach()
+add_test(
+    NAME jitter_entropy_wiring
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-jitter-entropy-wiring.py"
+            --repo-root "${CMAKE_SOURCE_DIR}/../.."
+)
+
+# L20 (OD #7): Argon2id 64 MiB default / 16 MiB floor code+doc contract.
+add_test(
+    NAME kdf_doc_params
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/check-kdf-doc-params.py"
+            --repo-root "${CMAKE_SOURCE_DIR}/../.."
 )
 
 # LSEC-sec-crypto: the trust-clock call sites (BrowserCertVerify, RevocationNowUnix,
@@ -8809,6 +8905,7 @@ add_test(
 # L07-user-isolation: per-user FAT document path scheme shared by Notes, Calendar and Browser bookmarks
 # (kernel/apps/user_scope.h); pins the Notes on-disk names across the refactor.
 add_host_test(user_scope)
+target_sources(test_user_scope PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp")
 
 # L07-user-isolation: desktop Terminal logout scrub (TerminalResetForLogout wipes grid + scrollback bytes).
 # terminal.cpp is #included by the test (it reads the session rings), so it is not listed in target_sources.
@@ -9513,6 +9610,7 @@ endif()
 # Production workpool.cpp uses GCC/Clang __atomic_fetch_add, so keep this target under NOT MSVC.
 if(NOT MSVC)
 add_host_test(workpool_ubsan)
+target_compile_definitions(test_workpool_ubsan PRIVATE DUETOS_HOST_TEST=1)
 target_sources(
     test_workpool_ubsan
     PRIVATE
@@ -10051,3 +10149,224 @@ host_kernel_function(duetfs_block_gen_pinning_w6 subsystems/linux/syscall_fs_mut
 target_link_libraries(test_duetfs_block_gen_pinning_w6 PRIVATE Threads::Threads)
 endif()
 target_link_libraries(test_gui_send_broker PRIVATE Threads::Threads)
+
+# Deep Pass s22 (dual:s22:10+1, db:s22:07, gm:s22:00, dual:s22:8+10):
+# exFAT epoch-pinned read/lookup under slot-reuse churn (TSan + ASan), VBR
+# geometry + boot checksum, and SetChecksum validation.
+if(NOT MSVC)
+add_host_test(exfat_slot_reuse_tsan)
+target_compile_definitions(test_exfat_slot_reuse_tsan PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_exfat_slot_reuse_tsan
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/exfat.cpp"
+)
+add_dependencies(test_exfat_slot_reuse_tsan duetos_exfat_host_rust)
+target_link_libraries(
+    test_exfat_slot_reuse_tsan
+    PRIVATE
+        "${DUETOS_EXFAT_HOST_STATICLIB}"
+        Threads::Threads
+)
+set_property(
+    TARGET test_exfat_slot_reuse_tsan
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
+)
+endif()
+
+# Static lockdep gate contract (repo-text + synthetic-log checks; needs bash).
+find_program(DUETOS_BASH bash)
+if(DUETOS_BASH)
+    add_test(NAME lockdep_gate_contract
+             COMMAND ${DUETOS_BASH} ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test/lockdep-gate-test.sh)
+    add_test(NAME lockdep_class_contract
+             COMMAND ${DUETOS_BASH} ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test/lockdep-class-contract.sh
+                     ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+endif()
+
+# Deep Pass FIX-dp-ci-tools: CI workflow, sync helpers, firmware kit,
+# repo-template validate.py, and bochs-run/gui-fuzz security contracts.
+add_test(NAME ci_tools_security_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-ci-tools-security-contract.py")
+
+# FL-cstar-compat-syscall: compat-mode SYSCALL (IA32_CSTAR) refuse stub,
+# KPTI/CET/S3/AP/runtime_checker wiring, and constant parity.
+add_host_test(cstar_compat)
+target_compile_definitions(test_cstar_compat PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+add_test(
+    NAME cstar_compat_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-cstar-compat-contract.py"
+)
+
+# LG-proc-authz-time (B5, B27): confirm process.cpp samples TickCount() and
+# MonotonicNs() inside g_authorization_lock using extracted production bodies.
+add_host_test(authz_time_sampling)
+target_link_libraries(test_authz_time_sampling PRIVATE Threads::Threads)
+host_kernel_function(authz_time_sampling proc/process.cpp "CapSet ProcessCapsSnapshot" ats_process_caps_snapshot)
+host_kernel_function(authz_time_sampling proc/process.cpp "bool ProcessInspectAuthorization" ats_process_inspect_authz)
+host_kernel_function(authz_time_sampling proc/process.cpp "bool ProcessCapsGrantLease" ats_process_grant_lease)
+host_kernel_function(authz_time_sampling proc/process.cpp "CapSet ProcessCapsDisableMask" ats_process_disable_mask)
+host_kernel_function(authz_time_sampling proc/process.cpp "CapSet ProcessCapsDropMask" ats_process_drop_mask)
+host_kernel_function(authz_time_sampling proc/process.cpp "i32 RecordFsWriteCheckLevel" ats_record_fs_write_level)
+
+# LG-ramvol-vfs-quota: S12 (RamNode + symlink-target quota charging & caps),
+# S17/B21 (shrink zeroes partial last frame), B10 (node-id-pinned Linux RamVol
+# fds), and B49/U9 (QuotaBridge enforced on live Linux write/fallocate/ftruncate).
+add_host_test(ramvol_vfs_quota_lg)
+target_compile_definitions(test_ramvol_vfs_quota_lg PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_ramvol_vfs_quota_lg
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_bridge.cpp"
+)
+target_link_libraries(test_ramvol_vfs_quota_lg PRIVATE Threads::Threads)
+host_kernel_function(ramvol_vfs_quota_lg fs/vfs.cpp "bool VfsQuotaIsEnforced" rvq_vfs_quota_enforced)
+host_kernel_function(ramvol_vfs_quota_lg fs/vfs.cpp "bool VfsQuotaLockForWrite" rvq_vfs_quota_lock)
+host_kernel_function(ramvol_vfs_quota_lg fs/vfs.cpp "i64 VfsQuotaReserveLocked" rvq_vfs_quota_reserve)
+host_kernel_function(ramvol_vfs_quota_lg fs/vfs.cpp "i64 VfsQuotaFinishWrite" rvq_vfs_quota_finish)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_io.cpp "i64 FinishRegularIo" rvq_finish_io)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_io.cpp "i64 FinishRegularWrite" rvq_finish_write)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_io.cpp "bool LinuxRegularWriteClamp" rvq_write_clamp)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_io.cpp "i64 WriteRegularAcquired" rvq_write_regular)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_io.cpp "i64 DoLseek" rvq_do_lseek)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_io.cpp "i64 DoFallocate" rvq_do_fallocate)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "void FillStatRaw" rvq_fill_stat_raw)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "u32 LinuxDirFdPerm" rvq_dir_fd_perm)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "static bool FillStatFromSnapshotUntimed" rvq_fill_stat_snap_untimed)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "bool LinuxFillStatFromSnapshot" rvq_fill_stat_snap)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "i64 LinuxReadRegularVfsBytes" rvq_read_backing)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "i64 OpenCanonicalPath" rvq_open_canon)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_fs_mut.cpp "i64 DoTruncate" rvq_do_truncate)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_fs_mut.cpp "i64 DoFtruncate" rvq_do_ftruncate)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_fs_mut.cpp "i64 DoFchmod" rvq_do_fchmod)
+
+# L20 (OD #7): argon2id.cpp, password_hash.cpp, and seal_key.cpp gate kernel
+# page-frame backing and low-RAM probing on !defined(DUETOS_HOST_TEST); ensure
+# every host test compiling them receives DUETOS_HOST_TEST=1.
+set_property(SOURCE
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_key.cpp"
+    APPEND PROPERTY COMPILE_DEFINITIONS DUETOS_HOST_TEST=1
+)
+
+# L20 (OD #8): RFC 9383 SPAKE2+ and DRSH v3 handshake + contract.
+add_host_test(drsh_spake2p_l20)
+target_sources(test_drsh_spake2p_l20 PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/spake2plus.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_auth.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_crypto.cpp"
+)
+target_link_libraries(test_drsh_spake2p_l20 PRIVATE Threads::Threads)
+add_test(
+    NAME drsh_spake2p_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-drsh-spake2p-contract.py"
+            "${CMAKE_SOURCE_DIR}/../.."
+)
+
+# FIX-w7-pr4-ci (FL-auth-persist-wave22-64mib-budget): optimize the pure
+# RFC 9106 Argon2id/Blake2b and PBKDF2-HMAC-SHA256 compute TUs under host
+# sanitizers (keeping ASan+UBSan/TSan and -UNDEBUG active) so real 64 MiB t=3
+# and 600k-iteration PBKDF2 tests stay well inside CTest TIMEOUT 300 and the
+# CI job budget without weakening KDF cost or caching away real derivations.
+if(NOT MSVC)
+    set_property(SOURCE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        APPEND PROPERTY COMPILE_OPTIONS -O2
+    )
+endif()
+
+# Deep Pass FIX-dp-apps-logout: apps data-loss, self-test safety, authz,
+# collision-resistant user_scope, backup-rename, and browser logout/TSan suites.
+add_host_test(dp_apps_regressions)
+target_sources(
+    test_dp_apps_regressions
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/user_scope.cpp"
+)
+target_include_directories(test_dp_apps_regressions PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+target_compile_definitions(test_dp_apps_regressions PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+host_kernel_function(dp_apps_regressions apps/notes.cpp "u32 NotesReplaceAll" dp_apps_notes_replace_all)
+host_kernel_function(dp_apps_regressions apps/files.cpp "bool TrashSelectedFat32" dp_apps_files_trash_selected)
+host_kernel_function(dp_apps_regressions apps/browser.cpp "void CancelPendingDownloadLocked" dp_apps_browser_cancel_dl)
+fuvm_extract_span(
+    dp_apps_regressions
+    apps/browser.cpp
+    "void ActivateTab(u32 idx, bool save_outgoing_scroll)\n{"
+    "    StartFetch(tmp);\n}"
+    dp_apps_browser_activate_tab
+)
+host_kernel_function(dp_apps_regressions apps/browser.cpp "bool BrowserTick" dp_apps_browser_tick)
+fuvm_extract_span(
+    dp_apps_regressions
+    apps/browser.cpp
+    "                if (n != nullptr)\n                {\n                    duetos::web::Node* mutNode"
+    "                if (!prevented && href != nullptr && href[0] != '\\0')\n                    FollowHref(href);"
+    dp_apps_browser_click_span
+)
+fuvm_extract_span(
+    dp_apps_regressions
+    apps/browser.cpp
+    "                if (n != nullptr)\n                {\n                    duetos::web::JsDomContextDispatchEvent(g_state.page_ctx, const_cast<duetos::web::Node*>(n),"
+    "                        SaveActiveTabRuntime(ActiveTabHandleId());\n                    }\n                }"
+    dp_apps_browser_mouseup_span
+)
+
+add_host_test(dp_browser_logout_tsan)
+target_compile_definitions(test_dp_browser_logout_tsan PRIVATE DUETOS_HOST_TEST=1 DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+target_sources(
+    test_dp_browser_logout_tsan
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/assistant_remote.cpp"
+)
+target_link_libraries(test_dp_browser_logout_tsan PRIVATE Threads::Threads)
+
+# L10b (flock-noop): pure fs/locks rules + OFD final-release hook + TSan, plus
+# handler-level DoFlock / DoFcntl / linux_file_locks.cpp compiled verbatim.
+add_host_test(linux_file_locks)
+target_compile_definitions(test_linux_file_locks PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_linux_file_locks
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/locks.cpp"
+)
+target_link_libraries(test_linux_file_locks PRIVATE Threads::Threads)
+
+add_host_test(linux_file_locks_handlers)
+target_compile_definitions(test_linux_file_locks_handlers PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_linux_file_locks_handlers
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/locks.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/linux_file_locks.cpp"
+)
+host_kernel_function(linux_file_locks_handlers subsystems/linux/syscall_fd.cpp "i64 FcntlHandleSeals" lfl_fcntl_seals)
+host_kernel_function(linux_file_locks_handlers subsystems/linux/syscall_fd.cpp "i64 DoFcntl" lfl_do_fcntl)
+host_kernel_function(linux_file_locks_handlers subsystems/linux/syscall_misc.cpp "i64 DoFlock" lfl_do_flock)
+
+# L10b (vfork + membarrier): pure rules + verbatim DoMembarrier and vfork
+# completion-table primitives with TSan stress.
+add_host_test(linux_membarrier_rules)
+
+add_host_test(linux_membarrier_handler_l10b)
+target_compile_definitions(test_linux_membarrier_handler_l10b PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_linux_membarrier_handler_l10b PRIVATE Threads::Threads)
+host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_mm.cpp "i64 DoMembarrier" lmb_do_membarrier)
+host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clone.cpp "i32 VforkReserve" lmb_vfork_reserve)
+host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clone.cpp "bool VforkReleased" lmb_vfork_released)
+host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clone.cpp "void VforkFree" lmb_vfork_free)
+host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clone.cpp "void LinuxVforkRelease" lmb_vfork_release)

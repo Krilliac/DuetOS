@@ -49,18 +49,19 @@ constexpr u32 kMontN0 = 1u;
 
 DUETOS_NO_SANITIZE_WRAP u32 MaskFromBit(u32 bit)
 {
-    return 0u - (bit & 1u);
+    return static_cast<u32>(ConstTimeBarrierU64(0u - (bit & 1u)));
 }
 
 // r = mask ? a : b  (mask is all-ones or all-zeros).
 void FeSelect(Fe& r, u32 mask, const Fe& a, const Fe& b)
 {
+    const u32 m = static_cast<u32>(ConstTimeBarrierU64(mask));
     for (u32 i = 0; i < 8; ++i)
-        r.w[i] = (a.w[i] & mask) | (b.w[i] & ~mask);
+        r.w[i] = (a.w[i] & m) | (b.w[i] & ~m);
 }
 
 // d = a - m. Returns the borrow (0 or 1).
-u32 SubLimbs(Fe& d, const Fe& a, const Fe& m)
+DUETOS_NO_SANITIZE_UWRAP u32 SubLimbs(Fe& d, const Fe& a, const Fe& m)
 {
     u64 borrow = 0;
     for (u32 i = 0; i < 8; ++i)
@@ -140,6 +141,8 @@ void FeMul(Fe& r, const Fe& a, const Fe& b)
     const u32 borrow = SubLimbs(d, v, kP);
     const u32 use_d = t[8] | (1u ^ borrow);
     FeSelect(r, MaskFromBit(use_d), d, v);
+    VolatileZero(&v, sizeof(v));
+    VolatileZero(&d, sizeof(d));
     VolatileZero(t, sizeof(t));
 }
 
@@ -163,13 +166,15 @@ void FeFromMont(Fe& r, const Fe& mont)
 void FeInv(Fe& r, const Fe& a)
 {
     Fe acc = kOneMont;
-    for (u32 bit = 256; bit-- > 0;)
+    for (u32 step = 0; step < 256; ++step)
     {
+        const u32 bit = 255u - step;
         FeSqr(acc, acc);
         if (((kPMinus2.w[bit / 32] >> (bit % 32)) & 1u) != 0)
             FeMul(acc, acc, a);
     }
     r = acc;
+    VolatileZero(&acc, sizeof(acc));
 }
 
 void FeFromBytes(Fe& r, const u8 be[32])
@@ -266,6 +271,9 @@ void PtAdd(Pt& r, const Pt& p, const Pt& q, const Fe& b)
     VolatileZero(&t2, sizeof(t2));
     VolatileZero(&t3, sizeof(t3));
     VolatileZero(&t4, sizeof(t4));
+    VolatileZero(&x3, sizeof(x3));
+    VolatileZero(&y3, sizeof(y3));
+    VolatileZero(&z3, sizeof(z3));
 }
 
 // RCB Algorithm 6 (doubling, a = -3).
@@ -313,6 +321,9 @@ void PtDbl(Pt& r, const Pt& p, const Fe& b)
     VolatileZero(&t1, sizeof(t1));
     VolatileZero(&t2, sizeof(t2));
     VolatileZero(&t3, sizeof(t3));
+    VolatileZero(&x3, sizeof(x3));
+    VolatileZero(&y3, sizeof(y3));
+    VolatileZero(&z3, sizeof(z3));
 }
 
 // k * P for a 32-byte big-endian scalar: 256 iterations of double then add-always, the add result selected by the
@@ -323,8 +334,9 @@ void PtMul(Pt& r, const u8 k[32], const Pt& p, const Fe& b)
     acc.x = Fe{};
     acc.y = kOneMont;
     acc.z = Fe{};
-    for (u32 i = 256; i-- > 0;)
+    for (u32 step = 0; step < 256; ++step)
     {
+        const u32 i = 255u - step;
         PtDbl(acc, acc, b);
         Pt sum;
         PtAdd(sum, acc, p, b);
@@ -351,6 +363,9 @@ bool PtToAffine(const Pt& p, Fe* out_x, Fe* out_y)
     FeFromMont(*out_x, xm);
     if (out_y != nullptr)
         FeFromMont(*out_y, ym);
+    VolatileZero(&zi, sizeof(zi));
+    VolatileZero(&xm, sizeof(xm));
+    VolatileZero(&ym, sizeof(ym));
     return true;
 }
 
@@ -451,6 +466,106 @@ bool P256Ecdh(const u8 priv[32], const u8 peer[65], u8 shared_x[32])
     if (!PtToAffine(r, &x, nullptr))
         return false;
     FeToBytes(shared_x, x);
+    return true;
+}
+
+void P256ScalarReduce40(const u8 in[40], u8 out[32])
+{
+    Fe r{};
+    ScopeWipe wipe_r(&r, sizeof(r));
+    for (u32 step = 0; step < 320; ++step)
+    {
+        const u32 bit = 319u - step;
+        const u32 in_bit = (static_cast<u32>(in[39u - bit / 8u]) >> (bit % 8u)) & 1u;
+        u32 carry = in_bit;
+        for (u32 i = 0; i < 8; ++i)
+        {
+            const u32 next_carry = r.w[i] >> 31;
+            r.w[i] = ((r.w[i] & 0x7FFFFFFFu) << 1) | carry;
+            carry = next_carry;
+        }
+        Fe d;
+        const u32 borrow = SubLimbs(d, r, kN);
+        const u32 use_d = carry | (1u ^ borrow);
+        FeSelect(r, MaskFromBit(use_d), d, r);
+        VolatileZero(&d, sizeof(d));
+    }
+    FeToBytes(out, r);
+}
+
+bool P256PointMul(const u8 scalar[32], const u8 point[65], u8 out[65])
+{
+    if (!P256PrivateIsValid(scalar))
+        return false;
+    Pt q;
+    ScopeWipe wipe_q(&q, sizeof(q));
+    if (!LoadPeer(point, &q))
+        return false;
+    u8 k[32];
+    ScopeWipe wipe_k(k, sizeof(k));
+    for (u32 i = 0; i < 32; ++i)
+        k[i] = scalar[i];
+    Fe bm;
+    FeToMont(bm, kB);
+    Pt r;
+    ScopeWipe wipe_r(&r, sizeof(r));
+    PtMul(r, k, q, bm);
+    Fe x, y;
+    ScopeWipe wipe_x(&x, sizeof(x));
+    ScopeWipe wipe_y(&y, sizeof(y));
+    if (!PtToAffine(r, &x, &y))
+        return false;
+    out[0] = 0x04;
+    FeToBytes(out + 1, x);
+    FeToBytes(out + 33, y);
+    return true;
+}
+
+bool P256PointAdd(const u8 a[65], const u8 b[65], u8 out[65])
+{
+    Pt pa, pb;
+    ScopeWipe wipe_pa(&pa, sizeof(pa));
+    ScopeWipe wipe_pb(&pb, sizeof(pb));
+    if (!LoadPeer(a, &pa) || !LoadPeer(b, &pb))
+        return false;
+    Fe bm;
+    FeToMont(bm, kB);
+    Pt r;
+    ScopeWipe wipe_r(&r, sizeof(r));
+    PtAdd(r, pa, pb, bm);
+    Fe x, y;
+    ScopeWipe wipe_x(&x, sizeof(x));
+    ScopeWipe wipe_y(&y, sizeof(y));
+    if (!PtToAffine(r, &x, &y))
+        return false;
+    out[0] = 0x04;
+    FeToBytes(out + 1, x);
+    FeToBytes(out + 33, y);
+    return true;
+}
+
+bool P256PointSub(const u8 a[65], const u8 b[65], u8 out[65])
+{
+    Pt pa, pb;
+    ScopeWipe wipe_pa(&pa, sizeof(pa));
+    ScopeWipe wipe_pb(&pb, sizeof(pb));
+    if (!LoadPeer(a, &pa) || !LoadPeer(b, &pb))
+        return false;
+    Fe zero{};
+    FeSub(pb.y, zero, pb.y);
+    Fe bm;
+    FeToMont(bm, kB);
+    Pt r;
+    ScopeWipe wipe_r(&r, sizeof(r));
+    PtAdd(r, pa, pb, bm);
+    Fe x, y;
+    ScopeWipe wipe_x(&x, sizeof(x));
+    ScopeWipe wipe_y(&y, sizeof(y));
+    if (!PtToAffine(r, &x, &y))
+        return false;
+    out[0] = 0x04;
+    FeToBytes(out + 1, x);
+    FeToBytes(out + 33, y);
     return true;
 }
 

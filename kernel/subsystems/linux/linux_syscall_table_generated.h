@@ -6,8 +6,8 @@
 //
 // Source data: tools/linux-compat/linux-syscalls-x86_64.csv
 // Total syscalls listed: 374
-// Implemented (Do<Name> body in some syscall_*.cpp): 268
-// Dispatched (kSys<Name> case, no Do<Name> in syscall*.cpp): 92
+// Implemented (Do<Name> body in some syscall_*.cpp): 269
+// Dispatched (kSys<Name> case, no Do<Name> in syscall*.cpp): 91
 // Effective coverage (Implemented + Dispatched): 360
 // Coverage (implemented): 71%
 // Coverage (effective): 96%
@@ -101,7 +101,7 @@ inline constexpr LinuxSyscallEntry kLinuxSyscalls[] = {
     {55, 5, HandlerState::Implemented, "getsockopt"},
     {56, 5, HandlerState::Implemented, "clone"},
     {57, 0, HandlerState::Implemented, "fork"},
-    {58, 0, HandlerState::Dispatched, "vfork"},
+    {58, 0, HandlerState::Implemented, "vfork"},
     {59, 3, HandlerState::Dispatched, "execve"},
     {60, 1, HandlerState::Implemented, "exit"},
     {61, 4, HandlerState::Implemented, "wait4"},
@@ -891,8 +891,8 @@ inline constexpr const LinuxSyscallEntry* kLinuxSyscallByNumber[] = {
     &kLinuxSyscalls[373],
 };
 
-inline constexpr u32 kLinuxSyscallHandlersImplemented = 267;
-inline constexpr u32 kLinuxSyscallHandlersImplementedPrimary = 267;
+inline constexpr u32 kLinuxSyscallHandlersImplemented = 269;
+inline constexpr u32 kLinuxSyscallHandlersImplementedPrimary = 269;
 inline constexpr u32 kLinuxSyscallHandlersImplementedEffective = 360;
 
 /// Look up `nr` in the dense by-number index. Returns nullptr if unknown.

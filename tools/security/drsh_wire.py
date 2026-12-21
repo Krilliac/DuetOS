@@ -20,7 +20,8 @@ from typing import Callable, Optional, Tuple
 
 
 DRSH_MAGIC = 0x44525348
-DRSH_VERSION = 0x0002
+DRSH_VERSION = 0x0003
+DRSH_VERSION_LEGACY_V2 = 0x0002
 DRSH_MAX_PAYLOAD = 4096
 DRSH_NONCE_BYTES = 16
 DRSH_CHALLENGE_BYTES = 32
@@ -28,18 +29,25 @@ DRSH_HMAC_TAG_BYTES = 16
 DRSH_ENC_KEY_BYTES = 16
 DRSH_MAC_KEY_BYTES = 32
 DRSH_CTR_BYTES = 16
-DRSH_PBKDF_ITERS = 4096
+DRSH_PBKDF_ITERS = 100000
+DRSH_MIN_PBKDF_ITERS = 100000
+DRSH_MAX_PBKDF_ITERS = 10_000_000
 DRSH_PMK_BYTES = 32
+DRSH_SPAKE2P_SALT_BYTES = 16
+DRSH_SPAKE2P_POINT_BYTES = 65
+DRSH_SPAKE2P_CONFIRM_BYTES = 32
 DRSH_FRAME_HDR = 4
 DIR_C2S = b"C"
 DIR_S2C = b"S"
 
 FRAME_HELLO_C = 1
 FRAME_HELLO_S = 2
-FRAME_CHALLENGE = 3
+FRAME_CHALLENGE = 3  # legacy v2 only
 FRAME_AUTH = 4
 FRAME_AUTH_OK = 5
 FRAME_AUTH_FAIL = 6
+FRAME_SPAKE2P_C = 7
+FRAME_SPAKE2P_S = 8
 FRAME_CHANNEL_OPEN = 10
 FRAME_CHANNEL_ACK = 11
 FRAME_CHANNEL_DENY = 12
@@ -123,7 +131,7 @@ def compute_auth_response(pmk: bytes, nonce_s: bytes, nonce_c: bytes, challenge:
 
 
 def derive_session_keys(pmk: bytes, nonce_s: bytes, nonce_c: bytes) -> Tuple[bytes, bytes, bytes, bytes, bytes]:
-    """Return (enc_key, mac_s2c, mac_c2s, ctr_s2c, ctr_c2s) per DRSH v2."""
+    """Return (enc_key, mac_s2c, mac_c2s, ctr_s2c, ctr_c2s) from session key material."""
 
     def kdf(tag: bytes) -> bytes:
         return hmac.new(pmk, tag + nonce_s + nonce_c, hashlib.sha256).digest()
@@ -135,6 +143,163 @@ def derive_session_keys(pmk: bytes, nonce_s: bytes, nonce_c: bytes) -> Tuple[byt
         kdf(b"DRSH-IVS")[:DRSH_CTR_BYTES],
         kdf(b"DRSH-IVC")[:DRSH_CTR_BYTES],
     )
+
+
+# NIST P-256 + RFC 9383 SPAKE2+ (SPAKE2+-P256-SHA256-HKDF-SHA256-HMAC-SHA256).
+_P256_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+_P256_A = _P256_P - 3
+_P256_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+_P256_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+_P256_G = (
+    0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
+    0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5,
+)
+_SPAKE2P_M = bytes.fromhex(
+    "04886e2f97ace46e55ba9dd7242579f2993b64e16ef3dcab95afd497333d8fa12f"
+    "5ff355163e43ce224e0b0e65ff02ac8e5c7be09419c785e0ca547d55a12e2d20"
+)
+_SPAKE2P_N = bytes.fromhex(
+    "04d8bbd6c639c62937b04d997f38c3770719c629d7014d49a24b4f98baa1292b49"
+    "07d60aa6bfade45008a636337f5168c64d9bd36034808cd564490b1e656edbe7"
+)
+_SPAKE2P_CTX_PREFIX = b"DRSH-v3-SPAKE2+-P256-SHA256-HKDF-SHA256-HMAC-SHA256"
+_SPAKE2P_ID_P = b"drsh-client"
+_SPAKE2P_ID_V = b"drsh-server"
+
+
+def _p256_point_valid(pt: Tuple[int, int]) -> bool:
+    x, y = pt
+    return 0 <= x < _P256_P and 0 <= y < _P256_P and (y * y - (x * x * x + _P256_A * x + _P256_B)) % _P256_P == 0
+
+
+def _p256_decode(raw: bytes) -> Tuple[int, int]:
+    if len(raw) != DRSH_SPAKE2P_POINT_BYTES or raw[0] != 0x04:
+        raise DrshProtocolError("invalid P-256 point encoding")
+    pt = (int.from_bytes(raw[1:33], "big"), int.from_bytes(raw[33:65], "big"))
+    if not _p256_point_valid(pt):
+        raise DrshProtocolError("P-256 point is not on curve")
+    return pt
+
+
+def _p256_encode(pt: Optional[Tuple[int, int]]) -> bytes:
+    if pt is None:
+        raise DrshProtocolError("P-256 point at infinity")
+    return b"\x04" + pt[0].to_bytes(32, "big") + pt[1].to_bytes(32, "big")
+
+
+def _p256_add(p1: Optional[Tuple[int, int]], p2: Optional[Tuple[int, int]]) -> Optional[Tuple[int, int]]:
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2:
+        if (y1 + y2) % _P256_P == 0:
+            return None
+        lam = (3 * x1 * x1 + _P256_A) * pow(2 * y1, _P256_P - 2, _P256_P) % _P256_P
+    else:
+        lam = (y2 - y1) * pow(x2 - x1, _P256_P - 2, _P256_P) % _P256_P
+    x3 = (lam * lam - x1 - x2) % _P256_P
+    y3 = (lam * (x1 - x3) - y1) % _P256_P
+    return (x3, y3)
+
+
+def _p256_neg(pt: Tuple[int, int]) -> Tuple[int, int]:
+    return (pt[0], (-pt[1]) % _P256_P)
+
+
+def _p256_mul(k: int, pt: Tuple[int, int]) -> Optional[Tuple[int, int]]:
+    k %= _P256_N
+    acc: Optional[Tuple[int, int]] = None
+    cur: Optional[Tuple[int, int]] = pt
+    while k:
+        if k & 1:
+            acc = _p256_add(acc, cur)
+        cur = _p256_add(cur, cur)
+        k >>= 1
+    return acc
+
+
+def _hkdf_sha256(salt: bytes, ikm: bytes, info: bytes, length: int) -> bytes:
+    prk = hmac.new(salt if salt else b"\x00" * 32, ikm, hashlib.sha256).digest()
+    out = bytearray()
+    block = b""
+    counter = 1
+    while len(out) < length:
+        block = hmac.new(prk, block + info + bytes([counter]), hashlib.sha256).digest()
+        out.extend(block)
+        counter += 1
+    return bytes(out[:length])
+
+
+def _lp(field: bytes) -> bytes:
+    return struct.pack("<Q", len(field)) + field
+
+
+def spake2p_derive_w0_w1(password: bytes, salt: bytes, iterations: int) -> Tuple[int, int]:
+    if len(salt) != DRSH_SPAKE2P_SALT_BYTES or iterations <= 0:
+        raise ValueError("invalid SPAKE2+ salt or iterations")
+    raw = hashlib.pbkdf2_hmac("sha256", password, salt, iterations, 80)
+    w0 = int.from_bytes(raw[:40], "big") % _P256_N
+    w1 = int.from_bytes(raw[40:], "big") % _P256_N
+    if w0 == 0 or w1 == 0:
+        raise DrshProtocolError("degenerate SPAKE2+ scalar")
+    return w0, w1
+
+
+def spake2p_compute_share_p(x: int, w0: int) -> bytes:
+    if not 1 <= x < _P256_N or not 1 <= w0 < _P256_N:
+        raise ValueError("SPAKE2+ scalar out of range")
+    return _p256_encode(_p256_add(_p256_mul(x, _P256_G), _p256_mul(w0, _p256_decode(_SPAKE2P_M))))
+
+
+def spake2p_prover_keys(
+    x: int,
+    w0: int,
+    w1: int,
+    share_p: bytes,
+    share_v: bytes,
+    ctx: bytes,
+    id_p: bytes = _SPAKE2P_ID_P,
+    id_v: bytes = _SPAKE2P_ID_V,
+) -> Tuple[bytes, bytes, bytes]:
+    """Return (k_shared, confirm_p, confirm_v) per RFC 9383 §3.4."""
+    pt_p = _p256_decode(share_p)
+    pt_v = _p256_decode(share_v)
+    w0n = _p256_mul(w0, _p256_decode(_SPAKE2P_N))
+    if w0n is None:
+        raise DrshProtocolError("degenerate w0*N point")
+    diff = _p256_add(pt_v, _p256_neg(w0n))
+    if diff is None:
+        raise DrshProtocolError("peer shareV cancels w0*N (point at infinity)")
+    z_pt = _p256_mul(x, diff)
+    v_pt = _p256_mul(w1, diff)
+    tt = (
+        _lp(ctx)
+        + _lp(id_p)
+        + _lp(id_v)
+        + _lp(_SPAKE2P_M)
+        + _lp(_SPAKE2P_N)
+        + _lp(_p256_encode(pt_p))
+        + _lp(_p256_encode(pt_v))
+        + _lp(_p256_encode(z_pt))
+        + _lp(_p256_encode(v_pt))
+        + _lp(w0.to_bytes(32, "big"))
+    )
+    k_main = hashlib.sha256(tt).digest()
+    confirm_keys = _hkdf_sha256(b"", k_main, b"ConfirmationKeys", 64)
+    k_shared = _hkdf_sha256(b"", k_main, b"SharedKey", 32)
+    confirm_p = hmac.new(confirm_keys[:32], _p256_encode(pt_v), hashlib.sha256).digest()
+    confirm_v = hmac.new(confirm_keys[32:], _p256_encode(pt_p), hashlib.sha256).digest()
+    return k_shared, confirm_p, confirm_v
+
+
+def spake2p_random_scalar() -> int:
+    while True:
+        val = int.from_bytes(os.urandom(32), "big")
+        if 1 <= val < _P256_N:
+            return val
 
 
 def increment_ctr(counter: bytes, blocks: int) -> bytes:
@@ -178,11 +343,31 @@ class DrshSession:
     closed: bool = False
 
     @classmethod
-    def connect(cls, host: str, port: int, password: bytes, timeout: float = 5.0) -> "DrshSession":
-        return cls.establish(tcp_connect(host, port, timeout), password)
+    def connect(
+        cls,
+        host: str,
+        port: int,
+        password: bytes,
+        timeout: float = 5.0,
+        min_iters: int = DRSH_MIN_PBKDF_ITERS,
+        max_iters: int = DRSH_MAX_PBKDF_ITERS,
+    ) -> "DrshSession":
+        return cls.establish(
+            tcp_connect(host, port, timeout),
+            password,
+            min_iters=min_iters,
+            max_iters=max_iters,
+        )
 
     @classmethod
-    def establish(cls, sock: socket.socket, password: bytes, nonce_c: Optional[bytes] = None) -> "DrshSession":
+    def establish(
+        cls,
+        sock: socket.socket,
+        password: bytes,
+        nonce_c: Optional[bytes] = None,
+        min_iters: int = DRSH_MIN_PBKDF_ITERS,
+        max_iters: int = DRSH_MAX_PBKDF_ITERS,
+    ) -> "DrshSession":
         require_crypto()
         nonce_c = os.urandom(DRSH_NONCE_BYTES) if nonce_c is None else nonce_c
         if len(nonce_c) != DRSH_NONCE_BYTES:
@@ -201,28 +386,48 @@ class DrshSession:
             raise DrshProtocolError("unsupported ServerHello magic or version")
         nonce_s = payload[6:]
 
-        frame_type, channel, challenge, mac, _ = recv_frame(sock)
-        if frame_type != FRAME_CHALLENGE or channel != CH_CONTROL or len(challenge) != DRSH_CHALLENGE_BYTES:
-            raise DrshProtocolError("invalid Challenge frame")
+        frame_type, channel, sp_s, mac, _ = recv_frame(sock)
+        if (
+            frame_type != FRAME_SPAKE2P_S
+            or channel != CH_CONTROL
+            or len(sp_s) != DRSH_SPAKE2P_SALT_BYTES + 4 + DRSH_SPAKE2P_POINT_BYTES
+        ):
+            raise DrshProtocolError("invalid Spake2pS frame")
         if mac != b"\x00" * DRSH_HMAC_TAG_BYTES:
-            raise DrshProtocolError("pre-auth Challenge has a nonzero MAC")
+            raise DrshProtocolError("pre-auth Spake2pS has a nonzero MAC")
+        salt = sp_s[:DRSH_SPAKE2P_SALT_BYTES]
+        iters = struct.unpack(">I", sp_s[DRSH_SPAKE2P_SALT_BYTES : DRSH_SPAKE2P_SALT_BYTES + 4])[0]
+        if iters < min_iters:
+            raise DrshProtocolError(f"server KDF iterations {iters} below minimum {min_iters}")
+        if iters > max_iters:
+            raise DrshProtocolError(f"server KDF iterations {iters} above maximum {max_iters}")
+        share_v = sp_s[DRSH_SPAKE2P_SALT_BYTES + 4 :]
 
-        pmk = derive_pmk(password, nonce_s)
-        auth = compute_auth_response(pmk, nonce_s, nonce_c, challenge)
-        sock.sendall(build_frame(FRAME_AUTH, CH_CONTROL, auth))
+        w0, w1 = spake2p_derive_w0_w1(password, salt, iters)
+        x = spake2p_random_scalar()
+        share_p = spake2p_compute_share_p(x, w0)
+        sock.sendall(build_frame(FRAME_SPAKE2P_C, CH_CONTROL, share_p))
 
-        enc_key, mac_s2c, mac_c2s, ctr_s2c, ctr_c2s = derive_session_keys(pmk, nonce_s, nonce_c)
+        ctx = _SPAKE2P_CTX_PREFIX + nonce_s + nonce_c
+        k_shared, confirm_p, confirm_v = spake2p_prover_keys(x, w0, w1, share_p, share_v, ctx)
+        sock.sendall(build_frame(FRAME_AUTH, CH_CONTROL, confirm_p))
+
+        enc_key, mac_s2c, mac_c2s, ctr_s2c, ctr_c2s = derive_session_keys(k_shared, nonce_s, nonce_c)
         frame_type, channel, ciphertext, mac, header = recv_frame(sock)
         if frame_type == FRAME_AUTH_FAIL:
             if channel != CH_CONTROL or ciphertext or mac != b"\x00" * DRSH_HMAC_TAG_BYTES:
                 raise DrshProtocolError("invalid AUTH_FAIL frame")
             raise DrshProtocolError("server rejected credentials")
-        # AUTH_OK is the server's first authenticated frame: s2c sequence 0.
+        # AUTH_OK carries confirmV encrypted inside the server's first authenticated frame (s2c seq 0).
         expected_mac = compute_frame_mac(mac_s2c, DIR_S2C, 0, header, ciphertext)
         if not hmac.compare_digest(mac, expected_mac):
             raise DrshProtocolError("authenticated AUTH_OK frame failed MAC validation")
-        if frame_type != FRAME_AUTH_OK or channel != CH_CONTROL or ciphertext:
+        if frame_type != FRAME_AUTH_OK or channel != CH_CONTROL or len(ciphertext) != DRSH_SPAKE2P_CONFIRM_BYTES:
             raise DrshProtocolError("invalid authenticated AUTH_OK frame")
+        rx_confirm_v = aes_ctr_xor(enc_key, ctr_s2c, ciphertext)
+        if not hmac.compare_digest(rx_confirm_v, confirm_v):
+            raise DrshProtocolError("server SPAKE2+ confirmV mismatch")
+        ctr_s2c = increment_ctr(ctr_s2c, (len(ciphertext) + 15) // 16)
         return cls(sock, enc_key, mac_c2s, mac_s2c, ctr_s2c, ctr_c2s, tx_seq=0, rx_seq=1)
 
     def _ensure_open(self) -> None:

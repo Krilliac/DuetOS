@@ -92,6 +92,7 @@
 // kernel/syscall/syscall.cpp, so the TU itself stays.
 
 extern "C" void linux_syscall_entry();
+extern "C" void cstar_compat_syscall_entry();
 
 namespace duetos::subsystems::linux
 {
@@ -126,11 +127,7 @@ inline constexpr bool kTraceLinuxSyscallDispatch = true;
 // Linux x86_64 MSR numbers.
 constexpr u32 kMsrStar = 0xC0000081;  // CS selectors for syscall/sysret
 constexpr u32 kMsrLstar = 0xC0000082; // entry RIP for 64-bit syscall
-// MSR_CSTAR (0xC0000083) is the compat-mode SYSCALL entry (AMD; Intel
-// raises #UD). GAP: never programmed, yet PE32 processes run in
-// compatibility mode, so on AMD a compat-mode `syscall` enters ring 0
-// at RIP 0 on the caller's stack. See Roadmap "Compat-mode SYSCALL
-// (IA32_CSTAR) has no entry".
+constexpr u32 kMsrCstar = 0xC0000083; // entry RIP for compat-mode syscall (AMD)
 // kMsrFsBase moved with DoArchPrctl into syscall_misc.cpp.
 constexpr u32 kMsrSfmask = 0xC0000084;       // RFLAGS mask applied at entry
 constexpr u32 kMsrKernelGsBase = 0xC0000102; // swapgs source for kernel GS
@@ -1904,18 +1901,16 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         break;
     }
 
-    // Batch 69 — process control. v0 implements CLONE_THREAD
-    // same-AS thread create only; full fork (CLONE_THREAD clear)
-    // and execve stay -ENOSYS pending §11.10 follow-ups.
+    // Process control (syscall_clone.cpp): CLONE_THREAD threads, COW fork,
+    // vfork with parent suspension; execve below.
     case kSysClone:
         rv = DoClone(frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8);
         break;
     case kSysFork:
-    case kSysVfork:
-        // Both forward to the same DoFork. vfork's "child runs
-        // in parent's AS until execve" semantics are not
-        // honoured in v0 — vfork is treated as fork. Sub-GAP.
         rv = DoFork();
+        break;
+    case kSysVfork:
+        rv = DoVfork();
         break;
     case kSysClone3:
         rv = DoClone3(frame->rdi, frame->rsi);
@@ -1936,11 +1931,11 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         }
         if (exec_committed)
         {
-            // Success (or fatal post-commit failure): frame already targets
-            // the new image or cooperative task exit is armed. Still enforce
-            // any pending cgroup cpu.max throttle before returning to ring 3
-            // (returns immediately if KillPending is armed); do not overwrite
-            // frame->rax with rv or deliver stale signals.
+            if (core::Process* self = core::CurrentProcess(); self != nullptr)
+            {
+                __atomic_store_n(&self->linux_membarrier_registered, 0u, __ATOMIC_RELEASE);
+                LinuxVforkRelease(self->pid);
+            }
             sched::SchedCgroupCpuThrottleCheckpoint();
             return;
         }
@@ -2569,12 +2564,18 @@ void SyscallInit()
     const u64 lstar = reinterpret_cast<u64>(&linux_syscall_entry);
     WriteMsr(kMsrLstar, lstar);
 
+    // CSTAR: compat-mode `syscall` entry (AMD; Intel raises #UD). Routes to
+    // the KPTI-safe ENDBR64 stub that returns -ENOSYS via iretq to 0x3B/0x43.
+    const u64 cstar = reinterpret_cast<u64>(&cstar_compat_syscall_entry);
+    WriteMsr(kMsrCstar, cstar);
+
     // SFMASK: RFLAGS bits cleared at syscall entry. Clear IF (bit 9)
     // so the entry stub runs with interrupts disabled, DF (bit 10)
     // for SysV ABI "direction flag = 0", TF (bit 8) so a stray trace
-    // flag doesn't single-step the kernel, and AC (bit 18) so user
-    // mode cannot leave SMAP bypassed across SYSCALL entry.
-    const u64 sfmask = (1u << 9) | (1u << 10) | (1u << 8) | (1u << 18);
+    // flag doesn't single-step the kernel, NT (bit 14) so CPL0 iretq
+    // cannot #GP(0) in 64-bit mode, and AC (bit 18) so user mode
+    // cannot leave SMAP bypassed across SYSCALL entry.
+    const u64 sfmask = (1u << 9) | (1u << 10) | (1u << 8) | (1u << 14) | (1u << 18);
     WriteMsr(kMsrSfmask, sfmask);
 
     // KERNEL_GS_BASE: what `swapgs` will install into GS_BASE on

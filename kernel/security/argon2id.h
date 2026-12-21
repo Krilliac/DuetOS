@@ -18,18 +18,17 @@
  *
  * Memory layout
  * -------------
- * Argon2id allocates `memory_kib` KiB up front. We obtain it from
- * the kernel heap (`mm::KMalloc`) on entry and free it on exit.
- * Production target (per wiki/security/Persistence.md) is 64 MiB;
- * v0 emulator profile is 16 KiB (cheap enough that the boot KAT
- * stays under a second). The kheap is currently sized at 2 MiB
- * (mm/kheap.h::kKernelHeapBytes), so callers MUST keep
- * `memory_kib` * 1024 strictly below the kheap budget — the v0
- * Argon2id call is the heaviest allocator in the kernel.
+ * Argon2id allocates `memory_kib` KiB up front. On the kernel it uses a
+ * page-backed matrix of 4 KiB physical frames (`mm::AllocateFrame`, 4 blocks
+ * per page) indexed through a small `KMalloc` page-pointer table, so 64 MiB
+ * derivations never require a single contiguous 64 MiB slab or heap run.
+ * Host tests (`DUETOS_HOST_TEST`) back the matrix with `mm::KMalloc`.
+ * Per Owner Decision #7, production default is 64 MiB (65536 KiB, t=3, p=1)
+ * and the floor under a hypervisor/boot-self-test build or low RAM is
+ * 16 MiB (16384 KiB) — never lower (see `password_hash.cpp` and `seal_key.h`).
  *
- * The function is pure (no globals, no I/O, no syscalls beyond
- * KMalloc / KFree). Safe to call from any task context. NOT safe
- * from IRQ context (the heap allocator is not IRQ-safe).
+ * The function is pure (no globals, no I/O, no syscalls beyond frame/heap
+ * alloc/free). Safe to call from any task context. NOT safe from IRQ context.
  *
  * Test coverage
  * -------------
@@ -49,14 +48,11 @@ constexpr u32 kArgon2idMinMemKib = 8; // RFC 9106 floor: 8p KiB; we pin p>=1 bel
 constexpr u32 kArgon2idMaxParallelism = 16;
 constexpr u32 kArgon2idMaxTimeCost = 64;
 
-// Sensible upper bound for kernel-mode use. 1024 KiB == 1 MiB.
-// Larger derivations need a bigger kheap (mm/kheap.h) or a direct
-// frame-allocator path; both are slated future work. Today's 2 MiB
-// kheap comfortably handles 1 MiB Argon2id allocations even with
-// other kernel data structures live; bumping this caps blast radius
-// on a wedged caller. Callers asking for more get a fail-closed
-// `false` return from `Argon2idDerive`.
-constexpr u32 kArgon2idMaxMemKib = 1024;
+// Upper bound for kernel-mode use: 65536 KiB == 64 MiB (OD #7).
+// Backed by individual 4 KiB frames on the kernel so large derivations do not
+// require contiguous heap or physical runs. Callers asking for more get a
+// fail-closed `false` return from `Argon2idDerive`.
+constexpr u32 kArgon2idMaxMemKib = 65536;
 
 struct Argon2idParamsRuntime
 {

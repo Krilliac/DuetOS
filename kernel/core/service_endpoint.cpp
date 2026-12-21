@@ -254,7 +254,7 @@ void InitializeOwnerLock(ServiceEndpointOwner& owner)
     owner.lock.now_serving = 0;
 #if !defined(DUETOS_HOST_TEST)
     owner.lock.owner_cpu = 0xFFFFFFFFu;
-    owner.lock.class_id = sync::kLockClassUnclassified;
+    owner.lock.class_id = sync::kLockClassServiceEndpointOwner;
 #endif
 }
 

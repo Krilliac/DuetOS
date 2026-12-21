@@ -22,8 +22,8 @@
 // constants: they domain-separate the seed per build but add NO
 // boot-to-boot entropy. The only varying seed inputs on a Splitmix-tier
 // CPU are RDTSC readings; that is why RandomIsSeeded stays false until
-// hardware-RNG bytes (CPU RDSEED/RDRAND at init, or TPM / virtio-rng via
-// RandomMix) are credited into the DRBG.
+// credited entropy (CPU RDSEED/RDRAND at init, TPM / virtio-rng, or the
+// health-tested TSC-jitter collector via RandomMix) is hashed into the DRBG.
 extern "C" char _kernel_start_phys[];
 extern "C" char _kernel_end_phys[];
 
@@ -46,9 +46,9 @@ struct DrbgState
     u64 counter;
     bool seeded;
     bool external_mixed;
-    // Bytes of hardware-RNG input hashed into `key` (saturating): the
-    // CPU RDSEED/RDRAND seed drawn in RandomInit plus whatever RandomMix
-    // credited. >= kRandomSeedCreditBytes makes RandomIsSeeded true.
+    // Bytes of credited entropy hashed into `key` (saturating): the CPU
+    // RDSEED/RDRAND seed drawn in RandomInit plus whatever RandomMix
+    // credited (TPM / virtio-rng / health-tested TSC jitter).
     // Keyed on the DRBG state, not on the CPU tier, so the DRBG fallback
     // in GenU64Locked (hardware retries exhausted later) is only ever
     // reported seeded when the DRBG itself holds hardware entropy.
@@ -562,7 +562,7 @@ void RandomMix(const void* buf, u64 len)
     }
     // Log outside g_rng_lock: klog takes its own locks.
     if (became_seeded)
-        KLOG_INFO_V("core/random", "pool seeded from hardware RNG; credited bytes", credited_total);
+        KLOG_INFO_V("core/random", "pool seeded from credited entropy source; credited bytes", credited_total);
     if (log_rejection)
         KLOG_WARN("core/random", "hardware RNG buffer failed the credit health check; mixed without credit");
 }

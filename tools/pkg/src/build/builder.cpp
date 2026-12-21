@@ -2,14 +2,18 @@
 
 #include "crypto/verifier.hpp"
 #include "net/fetcher.hpp"
+#include "util/tar_safe.hpp"
+#include "util/validation.hpp"
 
 #include <toml++/toml.hpp>
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <random>
 #include <sstream>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
@@ -110,8 +114,12 @@ namespace
         std::_Exit(127);
     }
     int status = 0;
-    if (::waitpid(pid, &status, 0) < 0)
+    while (::waitpid(pid, &status, 0) < 0)
+    {
+        if (errno == EINTR)
+            continue;
         return std::unexpected(MakeError(ErrorCode::InstallFailed, "waitpid for " + argv[0]));
+    }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
     {
         std::string joined;
@@ -128,10 +136,56 @@ namespace
     return {};
 }
 
-[[nodiscard]] bool ToolOnPath(const std::string& tool) noexcept
+[[nodiscard]] std::string ShellSingleQuote(std::string_view raw)
 {
-    const std::string cmd = "command -v " + tool + " > /dev/null 2>&1";
-    return std::system(cmd.c_str()) == 0;
+    std::string out;
+    out.reserve(raw.size() + 2);
+    out.push_back('\'');
+    for (char c : raw)
+    {
+        if (c == '\'')
+            out.append("'\\''");
+        else
+            out.push_back(c);
+    }
+    out.push_back('\'');
+    return out;
+}
+
+[[nodiscard]] bool ToolOnPath(std::string_view tool) noexcept
+{
+    if (!duet::util::IsValidToolName(tool))
+        return false;
+    const char* path_env = std::getenv("PATH");
+    if (path_env == nullptr || path_env[0] == '\0')
+        return false;
+    const std::string_view paths{path_env};
+    std::size_t pos = 0;
+    while (pos <= paths.size())
+    {
+        const std::size_t colon = paths.find(':', pos);
+        const std::size_t end = (colon == std::string_view::npos) ? paths.size() : colon;
+        const std::string_view dir = paths.substr(pos, end - pos);
+        // Require absolute PATH entries so empty/relative segments never probe cwd.
+        if (!dir.empty() && dir.front() == '/')
+        {
+            std::string candidate;
+            candidate.reserve(dir.size() + 1 + tool.size());
+            candidate.append(dir);
+            if (candidate.back() != '/')
+                candidate.push_back('/');
+            candidate.append(tool);
+            struct stat st
+            {
+            };
+            if (::stat(candidate.c_str(), &st) == 0 && S_ISREG(st.st_mode) && ::access(candidate.c_str(), X_OK) == 0)
+                return true;
+        }
+        if (colon == std::string_view::npos)
+            break;
+        pos = colon + 1;
+    }
+    return false;
 }
 
 // Walk the extracted source dir. Most upstream tarballs contain
@@ -233,6 +287,26 @@ Expected<Recipe> ParseRecipeFromString(std::string_view toml, std::string_view l
         r.deps.runtime = std::move(*rdeps);
     }
 
+    if (!duet::util::IsValidPackageName(r.name))
+        return std::unexpected(MakeError(ErrorCode::InvalidArgument, std::string{label} + ": invalid package name"));
+    if (!duet::util::IsValidPackageVersion(r.version))
+        return std::unexpected(MakeError(ErrorCode::InvalidArgument, std::string{label} + ": invalid package version"));
+    if (duet::util::HasControlChar(r.source_url) || duet::util::HasControlChar(r.source_sha256))
+        return std::unexpected(
+            MakeError(ErrorCode::InvalidArgument, std::string{label} + ": control characters forbidden in source"));
+    for (const auto& tool : r.deps.build)
+    {
+        if (!duet::util::IsValidToolName(tool))
+            return std::unexpected(
+                MakeError(ErrorCode::InvalidArgument, std::string{label} + ": invalid [deps].build tool name"));
+    }
+    for (const auto& dep : r.deps.runtime)
+    {
+        if (!duet::util::IsValidPackageName(dep))
+            return std::unexpected(
+                MakeError(ErrorCode::InvalidArgument, std::string{label} + ": invalid [deps].runtime package name"));
+    }
+
     return r;
 }
 
@@ -248,11 +322,24 @@ Expected<Recipe> ParseRecipeFromFile(const std::filesystem::path& path)
 
 Expected<std::string> Builder::Build(const Recipe& recipe, bool allow_insecure)
 {
+    if (!duet::util::IsValidPackageName(recipe.name))
+        return std::unexpected(MakeError(ErrorCode::InvalidArgument, "invalid recipe package name"));
+    if (!duet::util::IsValidPackageVersion(recipe.version))
+        return std::unexpected(MakeError(ErrorCode::InvalidArgument, "invalid recipe package version"));
+    for (const auto& dep : recipe.deps.runtime)
+    {
+        if (!duet::util::IsValidPackageName(dep))
+            return std::unexpected(MakeError(ErrorCode::InvalidArgument, "invalid runtime dep name"));
+    }
     // Build-deps gate: refuse if a declared build tool isn't on
     // PATH. Phase 6 doesn't auto-install build deps — that lands
     // when a real workload pulls a chain.
     for (const auto& tool : recipe.deps.build)
     {
+        if (!duet::util::IsValidToolName(tool))
+        {
+            return std::unexpected(MakeError(ErrorCode::InvalidArgument, "invalid build dep tool name"));
+        }
         if (!ToolOnPath(tool))
         {
             return std::unexpected(MakeError(ErrorCode::InstallFailed, "build dep '" + tool + "' not on PATH",
@@ -293,8 +380,7 @@ Expected<std::string> Builder::Build(const Recipe& recipe, bool allow_insecure)
     const auto extracted_root = scratch / "src";
     std::filesystem::create_directories(extracted_root);
     {
-        const std::vector<std::string> tar_argv{"tar", "-xzf", src_archive.string(), "-C", extracted_root.string()};
-        auto rc = RunProcess(tar_argv, {});
+        auto rc = duet::util::ExtractTarGzSafe(src_archive, extracted_root);
         if (!rc)
         {
             std::filesystem::remove_all(scratch);
@@ -358,7 +444,7 @@ Expected<std::string> Builder::Build(const Recipe& recipe, bool allow_insecure)
             // use shell features (pipes, vars). Expose
             // DUET_PKG_STAGE so the script knows where to
             // install.
-            const std::string with_env = "DUET_PKG_STAGE=" + stage_root.string() + " ; " + script;
+            const std::string with_env = "DUET_PKG_STAGE=" + ShellSingleQuote(stage_root.string()) + " ; " + script;
             if (auto rc = RunProcess({"sh", "-c", with_env}, src_root); !rc)
             {
                 std::filesystem::remove_all(scratch);
@@ -378,15 +464,15 @@ Expected<std::string> Builder::Build(const Recipe& recipe, bool allow_insecure)
     // executable files under stage/bin.
     {
         std::ostringstream m;
-        m << "name = \"" << recipe.name << "\"\n";
-        m << "version = \"" << recipe.version << "\"\n";
+        m << "name = " << duet::util::QuoteTomlString(recipe.name) << "\n";
+        m << "version = " << duet::util::QuoteTomlString(recipe.version) << "\n";
         m << "arch = \"x86_64\"\n";
         m << "deps = [";
         for (std::size_t i = 0; i < recipe.deps.runtime.size(); ++i)
         {
             if (i)
                 m << ", ";
-            m << "\"" << recipe.deps.runtime[i] << "\"";
+            m << duet::util::QuoteTomlString(recipe.deps.runtime[i]);
         }
         m << "]\n";
         m << "[install]\n";
@@ -408,7 +494,7 @@ Expected<std::string> Builder::Build(const Recipe& recipe, bool allow_insecure)
         {
             if (i)
                 m << ", ";
-            m << "\"" << bins[i] << "\"";
+            m << duet::util::QuoteTomlString(bins[i]);
         }
         m << "]\n";
         std::ofstream mf{stage_root / "manifest.toml", std::ios::trunc};
@@ -417,7 +503,14 @@ Expected<std::string> Builder::Build(const Recipe& recipe, bool allow_insecure)
 
     // 5. Tar the stage dir.
     const auto out_tar = scratch / (recipe.name + "-" + recipe.version + "-x86_64.tar.gz");
-    if (auto rc = RunProcess({"tar", "-czf", out_tar.string(), "-C", stage_root.string(), "."}, {}); !rc)
+    if (!duet::util::IsPathStrictlyUnder(out_tar, scratch))
+    {
+        std::filesystem::remove_all(scratch);
+        return std::unexpected(MakeError(ErrorCode::InvalidArgument, "output tarball path escapes scratch dir"));
+    }
+    if (auto rc = RunProcess(
+            {"tar", "-cz", "--directory=" + stage_root.string(), "--file=" + out_tar.string(), "--", "."}, {});
+        !rc)
     {
         std::filesystem::remove_all(scratch);
         return std::unexpected(rc.error());

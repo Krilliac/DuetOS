@@ -20,7 +20,7 @@ import hashlib
 import os
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 try:
     import tomllib  # 3.11+
@@ -74,6 +74,39 @@ def sha256_of(path: Path) -> str:
         for chunk in iter(lambda: fp.read(64 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def resolve_package_artifact(rel: object, packages_dir: Path, label: str) -> Path:
+    """Validate and resolve a package-relative artifact path strictly inside packages/."""
+    if not isinstance(rel, str) or not rel:
+        fail(f"{label}: binary_url must be a non-empty string")
+    if any(ch in rel for ch in ("\x00", "\r", "\n", "\\")):
+        fail(f"{label}: binary_url contains invalid characters: {rel!r}")
+    pure = PurePosixPath(rel)
+    if rel.startswith("/") or pure.is_absolute() or Path(rel).is_absolute():
+        fail(f"{label}: binary_url must be a relative path under packages/: {rel!r}")
+    parts = pure.parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        fail(f"{label}: binary_url contains forbidden path component: {rel!r}")
+    packages_root = packages_dir.resolve()
+    cur = packages_dir
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            fail(f"{label}: refusing symlink in package path: {rel!r}")
+    resolved = cur.resolve()
+    if resolved == packages_root or not resolved.is_relative_to(packages_root):
+        fail(f"{label}: binary_url escapes packages/: {rel!r}")
+    return cur
+
+
+def check_not_symlink_under(path: Path, packages_dir: Path, label: str) -> None:
+    if path.is_symlink():
+        fail(f"{label}: refusing symlink file: {path.name!r}")
+    packages_root = packages_dir.resolve()
+    resolved = path.resolve()
+    if resolved == packages_root or not resolved.is_relative_to(packages_root):
+        fail(f"{label}: artifact path escapes packages/: {path.name!r}")
 
 
 def main() -> int:
@@ -130,10 +163,10 @@ def main() -> int:
         seen_names.add(pkg["name"])
 
         rel = pkg["binary_url"]
-        # Resolve binary_url relative to packages/.
-        tar_path = PACKAGES_DIR / rel
+        # Resolve binary_url strictly relative to packages/ (no traversal or symlinks).
+        tar_path = resolve_package_artifact(rel, PACKAGES_DIR, label)
         if not tar_path.is_file():
-            fail(f"{label}: tarball not found at {tar_path.relative_to(REPO_ROOT)}")
+            fail(f"{label}: tarball not found under packages/: {rel!r}")
         actual_sha = sha256_of(tar_path)
         if actual_sha.lower() != pkg["sha256"].lower():
             fail(
@@ -141,8 +174,9 @@ def main() -> int:
                 f"manifest={pkg['sha256']} actual={actual_sha}"
             )
         sig_path = tar_path.with_suffix(tar_path.suffix + ".sig")
+        check_not_symlink_under(sig_path, PACKAGES_DIR, label)
         if not sig_path.is_file():
-            fail(f"{label}: missing signature file {sig_path.relative_to(REPO_ROOT)}")
+            fail(f"{label}: missing signature file for {rel!r}")
         verify_ed25519(tar_path, sig_path, KEY_PEM)
         print(f"  OK: {pkg['name']} {pkg['version']} ({tar_path.name})")
 

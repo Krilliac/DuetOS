@@ -92,6 +92,10 @@ pub const SNAPSHOT_CRC_OFFSET: u32 = 2;
 
 pub const SNAPSHOT_PRESENT_NO: u32 = 0;
 pub const SNAPSHOT_PRESENT_YES: u32 = 1;
+/// Durable restore-in-progress marker written to live SB before snapshot
+/// restore overwrites journal/bitmap/CRC-table/node-table blocks. Read-only
+/// opens refuse this state; read-write opens finish the restore first.
+pub const SNAPSHOT_RESTORING: u32 = 2;
 
 // Bitmap unchanged from v2: a single block, 32768 bits.
 pub const BITMAP_BITS: u32 = (BLOCK_SIZE as u32) * 8;

@@ -161,6 +161,11 @@ constexpr u64 kRamVolFrameBytes = 4096ULL;
 // RamEnsureFrames can never wrap 0x80000000u -> 0 and u64 -> u32 frame
 // counts can never truncate. 0x40000000u frames == 4 TiB per file.
 constexpr u32 kRamVolMaxFrames = 0x40000000u;
+// Per-node quota charge (covers RamNode + heap metadata overhead) and hard
+// bounds preventing unbounded empty-file kheap exhaustion / linear dir scans.
+constexpr u64 kRamVolNodeQuotaBytes = 256ULL;
+constexpr u32 kRamVolMaxNodes = 4096u;
+constexpr u32 kRamVolMaxDirChildren = 1024u;
 
 /// Pure path-component validator shared by RamVol and host tests.
 /// Rejects null/empty/over-cap names, embedded '/' or NUL, and the
@@ -253,8 +258,9 @@ void RamVolInit(uptr mb_info_phys);
 bool RamVolMkdir(const char* path);
 
 /// Create an empty regular file (parent must exist). Idempotent if
-/// the file already exists and is not a directory.
-bool RamVolCreate(const char* path);
+/// the file already exists and is not a directory. `node_out` (optional):
+/// receives the file's node id under the same lock hold (0 on failure).
+bool RamVolCreate(const char* path, u64* node_out = nullptr);
 
 enum class RamVolCreateStatus : u8
 {
@@ -363,6 +369,33 @@ i64 RamVolWriteNode(const char* path_hint, u64 node_id, u64 offset, const void* 
 /// kRamVolNodeGone or -1.
 i64 RamVolReadNode(const char* path_hint, u64 node_id, u64 offset, void* buf, u64 len);
 
+/// Extending / append counterpart of RamVolWriteNode for open file
+/// descriptors: addresses the live regular file `node_id` directly under
+/// g_ram_lock (never resolves a path, never creates a file). When `append`
+/// is true, writes at the file's live size atomically under g_ram_lock
+/// (ignoring `offset`). When `end_out` is non-null, writes the post-write
+/// end offset (`write_off + written`) on success. When `old_size_out` is
+/// non-null, writes the pre-write `f->size` captured under g_ram_lock.
+/// Returns bytes written, kRamVolNodeGone, kRamVolNodeSealed, or -1
+/// (bad args / overflow / quota).
+i64 RamVolWriteFileNode(u64 node_id, u64 offset, const void* buf, u64 len, bool append = false, u64* end_out = nullptr,
+                        u64* old_size_out = nullptr);
+
+/// Node-addressed counterpart of RamVolTruncate. Never resolves a path.
+/// On failure with `err_out != nullptr`, writes kRamVolNodeGone,
+/// kRamVolNodeSealed, or -1 (overflow / quota / OOM). When `old_size_out`
+/// is non-null, writes the pre-truncate `f->size` captured under g_ram_lock.
+bool RamVolTruncateNode(u64 node_id, u64 new_size, i64* err_out = nullptr, u64* old_size_out = nullptr);
+
+/// Node-addressed counterpart of RamVolStat / RamVolMode for an open regular
+/// file descriptor (false when the node id is retired or not a regular file).
+bool RamVolStatNode(u64 node_id, u64* size_out, bool* is_dir_out, bool* sealed_out, u32* mode_out = nullptr);
+
+/// Node-addressed counterpart of RamVolChmod for an open regular file
+/// descriptor. On failure with `err_out != nullptr`, writes kRamVolNodeGone
+/// or kRamVolNodeSealed.
+bool RamVolChmodNode(u64 node_id, u32 mode, i64* err_out = nullptr);
+
 /// Shrink/grow a file to `new_size` (frees frames on shrink, zero-
 /// fills on grow). Returns false if sealed / missing / a dir.
 /// `node_out` (optional): on success, the node id of the file truncated
@@ -405,6 +438,7 @@ enum class RamVolRenameStatus : u8
     NotDir,   ///< directory over a non-directory
     Busy,     ///< the RamVol root (its mount point) as source or destination
     Sealed,   ///< a sealed (immutable) node as source or destination
+    NoSpace,  ///< destination directory reached kRamVolMaxDirChildren
 };
 
 /// RamVolRename with an explicit mode. The existence check and the
@@ -432,6 +466,10 @@ bool RamVolSeal(const char* path);
 
 /// Stat. Any out-param may be null. Returns false if missing.
 bool RamVolStat(const char* path, u64* size_out, bool* is_dir_out, bool* sealed_out);
+
+/// Single-lock stat returning the regular file's node id in `*node_out`
+/// (0 for directories / symlinks / miss) under the same g_ram_lock hold.
+bool RamVolStatWithNode(const char* path, u64* size_out, bool* is_dir_out, bool* sealed_out, u64* node_out);
 
 using RamVolEnumCb = void (*)(const char* name, u64 size, bool is_dir, bool sealed, void* cookie);
 /// Enumerate the immediate children of a directory.

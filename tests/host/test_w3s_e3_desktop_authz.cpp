@@ -485,10 +485,23 @@ bool Ipv4ConfigForTargetRead(const Ipv4Address&, u32* iface, Ipv4InterfaceConfig
     *iface = 0;
     return true;
 }
+struct NtpQueryReceipt
+{
+    u64 transaction;
+};
+inline constexpr NtpQueryReceipt kInvalidNtpQueryReceipt{0};
+inline bool NtpQueryReceiptIsValid(NtpQueryReceipt r)
+{
+    return r.transaction != 0;
+}
 int g_ntp_queries = 0;
-bool NetNtpQuery(u32, const Ipv4Address&)
+NtpQueryReceipt g_ntp_last_receipt{0};
+bool NetNtpQuery(u32, const Ipv4Address&, NtpQueryReceipt* out_receipt = nullptr)
 {
     ++g_ntp_queries;
+    g_ntp_last_receipt = NtpQueryReceipt{static_cast<u64>(g_ntp_queries)};
+    if (out_receipt != nullptr)
+        *out_receipt = g_ntp_last_receipt;
     return true;
 }
 struct NtpResult
@@ -498,6 +511,12 @@ struct NtpResult
 };
 NtpResult NetNtpResultRead()
 {
+    return {true, 1800000000ull};
+}
+NtpResult NetNtpResultRead(NtpQueryReceipt r)
+{
+    if (r.transaction == 0 || r.transaction != g_ntp_last_receipt.transaction)
+        return {false, 0ull};
     return {true, 1800000000ull};
 }
 } // namespace duetos::net
@@ -642,6 +661,24 @@ i64 Fat32ReadFile(const Volume*, const DirEntry* e, void* out, u64 cap)
     }
     return -1;
 }
+i64 Fat32ReadAt(const Volume*, const DirEntry* e, u64 offset, void* out, u64 cap)
+{
+    for (const auto& slot : g_slots)
+    {
+        if (slot.second != e->slot_pos)
+            continue;
+        const auto it = g_files.find(slot.first);
+        if (it == g_files.end() || it->second == "<dir>")
+            return -1;
+        if (offset >= it->second.size())
+            return 0;
+        const u64 avail = it->second.size() - offset;
+        const u64 n = (avail < cap) ? avail : cap;
+        std::memcpy(out, it->second.data() + static_cast<size_t>(offset), static_cast<size_t>(n));
+        return static_cast<i64>(n);
+    }
+    return -1;
+}
 bool Fat32DeleteAtPath(const Volume*, const char* path)
 {
     ++g_fat_ops;
@@ -724,6 +761,11 @@ bool TrashPermDelete(const duetos::fs::fat32::Volume*, const char*)
     ++g_perm_deletes;
     return true;
 }
+bool TrashPermDeleteIf(const duetos::fs::fat32::Volume*, const char*, const duetos::fs::fat32::DirEntry*)
+{
+    ++g_perm_deletes;
+    return true;
+}
 // The verbs the Files worker runs (trash.h): every one reports g_job_rc.
 enum class MoveResult : u8
 {
@@ -761,6 +803,14 @@ MoveResult SawScreen(ScreenSeen* seen, TreeScreenFn fn)
 MoveResult TrashMove(const duetos::fs::fat32::Volume*, const char*, const duetos::fs::fat32::DirEntry*)
 {
     ++g_job_verbs;
+    return g_job_rc;
+}
+MoveResult TrashMoveScreened(const duetos::fs::fat32::Volume*, const char*, const duetos::fs::fat32::DirEntry*,
+                             TreeScreenFn screen, void* = nullptr)
+{
+    ++g_job_verbs;
+    if (screen != nullptr && screen(nullptr, nullptr, nullptr))
+        return MoveResult::Blocked;
     return g_job_rc;
 }
 MoveResult TrashRestoreScreened(const duetos::fs::fat32::Volume*, const char*, TreeScreenFn screen, void* = nullptr)
@@ -893,6 +943,10 @@ struct FilesState
     u32 trash_count;
     u32 trash_selection;
     u32 pending_idx;
+    Mode pending_mode;
+    char pending_name[sizeof(duetos::fs::fat32::DirEntry::name)];
+    u64 pending_slot_pos;
+    u64 pending_slot_gen;
     // Folder path stack and back / forward history (ForgetRemovedFat32Dir).
     u32 fat_path_clusters[kMaxDepth];
     struct Fat32HistEntry
@@ -904,6 +958,19 @@ struct FilesState
     u32 fat_hist_pos;
 };
 FilesState g_state{};
+int FilesNameCmpCi(const char* a, const char* b)
+{
+    auto lo = [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c; };
+    while (*a != '\0' && *b != '\0')
+    {
+        const int d = static_cast<int>(lo(*a)) - static_cast<int>(lo(*b));
+        if (d != 0)
+            return d;
+        ++a;
+        ++b;
+    }
+    return static_cast<int>(lo(*a)) - static_cast<int>(lo(*b));
+}
 int g_rescans = 0;
 void RescanTrash()
 {
@@ -1084,6 +1151,12 @@ void TestFilesPermDeleteNeedsAdmin()
     g_state.trash_count = 1;
     g_state.trash_selection = 0;
     g_state.pending_idx = 0;
+    g_state.pending_mode = Mode::Trash;
+    g_state.trash_entries[0].slot_pos = 42;
+    g_state.trash_entries[0].slot_gen = 7;
+    g_state.pending_slot_pos = 42;
+    g_state.pending_slot_gen = 7;
+    std::strcpy(g_state.pending_name, "OLD.TXT");
     std::strcpy(g_state.trash_entries[0].name, "OLD.TXT");
     AsGuest();
     EXPECT_TRUE(PermDeleteSelectedTrash()); // handled: refused with a toast
@@ -1093,6 +1166,17 @@ void TestFilesPermDeleteNeedsAdmin()
     AsLocalAdmin();
     EXPECT_TRUE(PermDeleteSelectedTrash());
     EXPECT_EQ(duetos::apps::trash::g_perm_deletes, 1);
+    // db:s03:02: slot_pos == 0 or out-of-range pending_idx must fail closed.
+    duetos::apps::trash::g_perm_deletes = 0;
+    g_state.pending_slot_pos = 0;
+    g_state.pending_slot_gen = 0;
+    EXPECT_TRUE(PermDeleteSelectedTrash());
+    EXPECT_EQ(duetos::apps::trash::g_perm_deletes, 0);
+    g_state.pending_slot_pos = 42;
+    g_state.pending_slot_gen = 7;
+    g_state.pending_idx = 5;
+    EXPECT_TRUE(PermDeleteSelectedTrash());
+    EXPECT_EQ(duetos::apps::trash::g_perm_deletes, 0);
 }
 
 void TestFilesCreateNeedsAdmin()
@@ -1721,9 +1805,49 @@ void TestFilesClipAndPasteRules()
 
 // The real per-user session lookup (user_scope.cpp), lifted: Notes' and
 // Calendar's DesktopSessionUser delegate to it.
+namespace duetos::core
+{
+[[noreturn]] void Panic(const char* msg, const char* detail)
+{
+    std::fprintf(stderr, "PANIC: %s (%s)\n", msg ? msg : "", detail ? detail : "");
+    std::abort();
+}
+} // namespace duetos::core
+
 namespace duetos::apps::user_scope
 {
 #include "w3s_e3_user_scope_session_user.inc"
+bool RecoverFatBackup(const char*)
+{
+    return true;
+}
+bool CheckExistingDocOwner(const char* path, const char* expected_user)
+{
+    namespace fat = duetos::fs::fat32;
+    const auto it = fat::g_files.find(path);
+    if (it == fat::g_files.end() || it->second == "<dir>")
+        return true;
+    const char* body = nullptr;
+    u32 body_len = 0;
+    bool had_hdr = false;
+    return VerifyAndStripDocOwner(expected_user, it->second.data(), static_cast<u32>(it->second.size()), &body,
+                                  &body_len, &had_hdr);
+}
+bool FatWriteAtomic(const char* tmp, const char* dst, const char* data, u32 len)
+{
+    namespace fat = duetos::fs::fat32;
+    const fat::Volume* v = fat::Fat32Volume(0);
+    if (v == nullptr)
+        return false;
+    fat::DirEntry e{};
+    if (fat::Fat32LookupPath(v, tmp, &e))
+        (void)fat::Fat32DeleteAtPath(v, tmp);
+    if (fat::Fat32CreateAtPath(v, tmp, data, len) != static_cast<i64>(len))
+        return false;
+    if (fat::Fat32LookupPath(v, dst, &e) && !fat::Fat32DeleteAtPath(v, dst))
+        return false;
+    return fat::Fat32RenameAtPath(v, tmp, dst);
+}
 } // namespace duetos::apps::user_scope
 
 namespace duetos::apps::notes
@@ -1835,15 +1959,13 @@ namespace
 {
 std::string ExpectedNotesPath(const char* user)
 {
-    u32 h = 0x811C9DC5u;
-    for (const char* p = user; *p != '\0'; ++p)
-    {
-        h ^= static_cast<u8>(*p);
-        h *= 0x01000193u;
-    }
-    char hex[9];
-    std::snprintf(hex, sizeof(hex), "%08X", h);
-    return std::string("NOTES/") + hex + ".TXT";
+    char out[duetos::apps::user_scope::kUserScopePathCap] = {};
+    (void)duetos::apps::user_scope::UserScopedPath("NOTES", user, false, out, sizeof(out));
+    return std::string(out);
+}
+std::string Owned(const char* user, const char* body)
+{
+    return std::string("#duetos-owner:") + user + "\n" + body;
 }
 
 void SetNotesText(const char* text)
@@ -1884,8 +2006,8 @@ void TestNotesSavesPerUser()
     EXPECT_TRUE(NotesSave());
     // Each user writes only their own file; the shared NOTES.TXT is gone.
     EXPECT_EQ(fat::g_files.count("NOTES.TXT"), static_cast<size_t>(0));
-    EXPECT_EQ(fat::g_files[ExpectedNotesPath("alice")], std::string("alice's notes"));
-    EXPECT_EQ(fat::g_files[ExpectedNotesPath("bob")], std::string("bob was here"));
+    EXPECT_EQ(fat::g_files[ExpectedNotesPath("alice")], Owned("alice", "alice's notes"));
+    EXPECT_EQ(fat::g_files[ExpectedNotesPath("bob")], Owned("bob", "bob was here"));
     EXPECT_EQ(fat::g_files[duetos::apps::notes::detail::kUserNotesDir], std::string("<dir>"));
     EXPECT_EQ(fat::g_files.size(), static_cast<size_t>(3)); // dir + two documents, no temp left
 
@@ -1925,13 +2047,13 @@ void TestNotesSavesPerUser()
     SetNotesText("alice secret");
     duetos::core::SetSession(true, AuthRole::Guest, AuthChannel::Local, "bob");
     EXPECT_FALSE(NotesSave());
-    EXPECT_EQ(fat::g_files[ExpectedNotesPath("bob")], std::string("bob was here"));
+    EXPECT_EQ(fat::g_files[ExpectedNotesPath("bob")], Owned("bob", "bob was here"));
     EXPECT_EQ(duetos::apps::notes::detail::g_len, 0u);
     EXPECT_EQ(duetos::apps::notes::detail::g_buf[0], '\0');
     // The document is bob's now: his next save goes through.
     SetNotesText("bob again");
     EXPECT_TRUE(NotesSave());
-    EXPECT_EQ(fat::g_files[ExpectedNotesPath("bob")], std::string("bob again"));
+    EXPECT_EQ(fat::g_files[ExpectedNotesPath("bob")], Owned("bob", "bob again"));
 }
 
 // L05: a file opened from Files (or a lossy load) is never written into the
@@ -1951,7 +2073,7 @@ void TestNotesNeverSavesAnOpenedFileIntoUserNotes()
     SetNotesText("alice's own notes");
     EXPECT_TRUE(NotesSave());
     const u32 epoch_after_own_save = nd::g_save_epoch;
-    EXPECT_EQ(fat::g_files[ExpectedNotesPath("alice")], std::string("alice's own notes"));
+    EXPECT_EQ(fat::g_files[ExpectedNotesPath("alice")], Owned("alice", "alice's own notes"));
 
     // Files opened README.TXT: the buffer now holds that file (External).
     fat::g_files["README.TXT"] = "readme body";
@@ -1962,7 +2084,7 @@ void TestNotesNeverSavesAnOpenedFileIntoUserNotes()
     EXPECT_FALSE(NotesSave());
     EXPECT_EQ(nd::g_save_refusals, refusals + 1);
     EXPECT_EQ(fat::g_fat_ops, ops); // refused before any FAT32 work
-    EXPECT_EQ(fat::g_files[ExpectedNotesPath("alice")], std::string("alice's own notes"));
+    EXPECT_EQ(fat::g_files[ExpectedNotesPath("alice")], Owned("alice", "alice's own notes"));
     EXPECT_EQ(fat::g_files["README.TXT"], std::string("readme body"));
     EXPECT_EQ(nd::g_save_epoch, epoch_after_own_save);
 
@@ -1974,7 +2096,7 @@ void TestNotesNeverSavesAnOpenedFileIntoUserNotes()
     EXPECT_FALSE(NotesSave());
     EXPECT_EQ(nd::g_save_refusals, refusals + 2);
     EXPECT_EQ(fat::g_fat_ops, ops);
-    EXPECT_EQ(fat::g_files[ExpectedNotesPath("alice")], std::string("alice's own notes"));
+    EXPECT_EQ(fat::g_files[ExpectedNotesPath("alice")], Owned("alice", "alice's own notes"));
     EXPECT_EQ(fat::g_files["README.TXT"], std::string("readme body"));
 
     // A truncated / filtered load of the user's own notes: refused too.
@@ -1982,13 +2104,13 @@ void TestNotesNeverSavesAnOpenedFileIntoUserNotes()
     SetNotesText("first 4 KiB only");
     EXPECT_FALSE(NotesSave());
     EXPECT_EQ(nd::g_save_refusals, refusals + 3);
-    EXPECT_EQ(fat::g_files[ExpectedNotesPath("alice")], std::string("alice's own notes"));
+    EXPECT_EQ(fat::g_files[ExpectedNotesPath("alice")], Owned("alice", "alice's own notes"));
 
     // Ctrl+N (a new user document) saves normally again.
     nd::SetDocState(&nd::g_doc, nd::DocOrigin::UserNotes, nullptr, false);
     SetNotesText("fresh");
     EXPECT_TRUE(NotesSave());
-    EXPECT_EQ(fat::g_files[ExpectedNotesPath("alice")], std::string("fresh"));
+    EXPECT_EQ(fat::g_files[ExpectedNotesPath("alice")], Owned("alice", "fresh"));
     EXPECT_EQ(nd::g_save_epoch, epoch_after_own_save + 1);
 
     // Logout scrubs the opened file's identity (live + every undo frame)
@@ -2297,7 +2419,7 @@ void TestNotesOpenedFileSaveBackNeedsAdmin()
     SetNotesText("bob's own");
     EXPECT_TRUE(NotesSaveAndAnnounce());
     EXPECT_EQ(video::g_box.opens, 0);
-    EXPECT_EQ(fat::g_files[ExpectedNotesPath("bob")], std::string("bob's own"));
+    EXPECT_EQ(fat::g_files[ExpectedNotesPath("bob")], Owned("bob", "bob's own"));
     EXPECT_EQ(fat::g_files[kOpened], std::string(kOpenedBody));
 
     nd::g_doc = nd::DocState{};
@@ -3117,9 +3239,17 @@ priv::SpkiPin g_last_verified_spki{};
 namespace net
 {
 int g_cookies_set = 0;
+u64 g_jar_epoch = 1;
 void CookieSetFromHeader(const char*, const char*, const char*, i64, bool, bool, bool)
 {
     ++g_cookies_set;
+}
+bool CookieSetFromHeaderIfEpoch(u64 expected_epoch, const char*, const char*, const char*, i64, bool, bool, bool)
+{
+    if (expected_epoch != g_jar_epoch)
+        return false;
+    ++g_cookies_set;
+    return true;
 }
 } // namespace net
 struct CookieCtx
@@ -3135,6 +3265,7 @@ struct CookieCtx
     bool have_hop = false;
     bool hop_https = false;
     char hop_host[256] = {};
+    u64 jar_epoch = 1;
 };
 #include "w3s_e3_browser_on_set_cookie.inc"
 } // namespace duetos::apps::browser

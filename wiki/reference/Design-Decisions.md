@@ -18367,7 +18367,7 @@ Rejected:
 - One common entry that dispatches native callers to `SyscallDispatch`: opens a second native ingress nobody uses. Fail-closed is reversible; that path can be added if a native fast path is ever wanted.
 - Killing the caller instead of -ENOSYS: a Linux kernel answers an unknown system call with -ENOSYS too, and the refusal has no side effect to contain.
 
-Scope: the gate covers 64-bit SYSCALL (IA32_LSTAR) only. Compat-mode SYSCALL goes through IA32_CSTAR, which DuetOS never programs (it reads 0). Intel raises #UD for SYSCALL outside 64-bit mode, but AMD (and KVM on an AMD host) jumps to CSTAR at CPL0 with the user RSP and GS still loaded, and any ring-3 process can reach compatibility mode by a far jump to the DPL3 32-bit code segment (`kUserCode32Selector`, 0x3B). That entry never reaches `LinuxSyscallDispatch`, so on AMD a compat-mode `syscall` is not refused with -ENOSYS: it faults at RIP 0 on a stack the caller chose. Open, see Roadmap "Compat-mode SYSCALL (IA32_CSTAR) has no entry".
+Scope: the `SyscallInstrAbiPermitted` gate covers 64-bit SYSCALL (IA32_LSTAR). Compat-mode SYSCALL (IA32_CSTAR, AMD; Intel raises #UD) is handled by `cstar_compat_syscall_entry` (see below, 2026-12-21 `FIX-cstar-compat-syscall`), which unconditionally returns -ENOSYS without trusting caller RSP or GS.
 
 ### IDT vector 0x2E stays DPL0; only 0x80 may carry a user gate (2026-12-19, LG-x86-entry-cet)
 
@@ -18375,7 +18375,7 @@ Scope: the gate covers 64-bit SYSCALL (IA32_LSTAR) only. Compat-mode SYSCALL goe
 
 ### Intel CET: entry landing pads now, the enable waits for CET hardware (2026-12-19, LG-x86-entry-cet)
 
-Every ring-0 entry the CPU reaches by a far transfer now opens with ENDBR64: all 256 IDT stubs and `nt_syscall_entry` already did, `linux_syscall_entry` (the LSTAR target) did not. `CetAuditKernelEntryLandingPads` (kernel/arch/x86_64/cet.cpp) checks all of them, `CetSelfTest` asserts the audit at boot (the `[cet] entry landing pads:` line reports 259 targets checked, 0 missing), `CetEnable` (and `mm/paging.cpp`'s compile-time-gated `DUETOS_KERNEL_HAS_ENDBR` IBT enablement path) refuse IBT when the audit finds a miss, and `IdtSetGate` / `IdtSetUserGate` refuse a handler without one.
+Every ring-0 entry the CPU reaches by a far transfer now opens with ENDBR64: all 256 IDT stubs and `nt_syscall_entry` already did, `linux_syscall_entry` (the LSTAR target) did not. `CetAuditKernelEntryLandingPads` (kernel/arch/x86_64/cet.cpp) checks all of them, `CetSelfTest` asserts the audit at boot (updated to 260 targets once `cstar_compat_syscall_entry` landed; originally 259), `CetEnable` (and `mm/paging.cpp`'s compile-time-gated `DUETOS_KERNEL_HAS_ENDBR` IBT enablement path) refuse IBT when the audit finds a miss, and `IdtSetGate` / `IdtSetUserGate` refuse a handler without one.
 
 The kernel stays on `-fcf-protection=none` and `CetEnable` keeps no caller. Ruled out for now:
 - Flipping `-fcf-protection=branch` (+ `DUETOS_KERNEL_HAS_ENDBR`): the Rust leaf crates are built without `-Zcf-protection`, so a C++ indirect call into Rust has no landing pad and IBT would #CP; the flag alone only adds 4 bytes per function with nothing enforcing it.
@@ -18626,3 +18626,163 @@ Closes B22 (`truncate` -> `SIGBUS`) without introducing a link dependency from `
 Rejected:
 - Direct `page_cache.cpp -> address_space.cpp` calls or holding `CacheLock` across `as->mutation_lock`: breaks standalone page-cache host tests and inverts the documented lock order.
 - A bounded fixed-capacity reverse-map table that silently overflows: a silent overflow drops revocation entries and lets truncated pages keep succeeding instead of raising `SIGBUS`; per-file `(owner, count)` subscriptions scale with unique mapping `AddressSpace`s and fail closed on OOM at `mmap`/`fork` time.
+
+### DuetFS flush barriers, metadata CRCs, xattr CoW, atomic snapshot restore, and exFAT VBR/SetChecksum/slot pinning (2026-12-21, FIX-dp-duetfs-exfat)
+
+- **DuetFS journal & device flush barriers (`db:s22:00`):** Added `flush()` to `BlockDevice`, `ExternBlockDeviceOps`, `DuetFsDevice` (`Device` grows from 32 to 40 bytes), and `duetfs_block_dev.cpp` (`BlockHandleFlush` preserves full 32-bit `expected_generation` pinning via `BlockDeviceFlushForGeneration`, mapping `kBlockFlushUnsupported > 0` to `0`). `journal::apply` flushes after payload staging, after `COMMITTED`, after target writes, and after `EMPTY`; `journal::replay` flushes after target writes and after `EMPTY`; writable `ExternBlockDevice` with `flush == None` fails closed.
+- **DuetFS bitmap & node-table CRCs and `fsck` guard (`db:s22:01`, `db:s22:02`, `db:s22:06`):** `Fs::open` rejects a mismatched `BITMAP_LBA` CRC (`Fs::open_for_fsck` keeps `duetfs_fsck` openable while latching `bitmap_corrupt` to block mutators until repair rebuilds CRCs). `alloc_run` and `free_run` now commit `BITMAP_LBA` and dirty CRC-table blocks atomically through the journal so a crash can never tear the bitmap from its CRC. `read_node`, `write_node`, `commit_node_and_bitmap_inner`, `commit_blocks_and_node_inner`, and `stage_fold` verify node-table block CRCs (`read_node_raw` stays raw for `fsck`). `read_node` checks `refuse_if_meta_stale()` first so a stale `crc_table` surfaces `Io`, never spurious `Corrupt`. `fsck(repair=true)` leaves bitmap, SB, and CRC table untouched (`repaired = 0`) whenever `report.bad_extents > 0`.
+- **DuetFS xattr CoW & journaled commit (`dual:s22:3+4`, `dual:s22:4+5`):** `xattr_set` and non-last `xattr_remove` write to a fresh unpinned block, flush, stage its CRC, mark any old block free in memory, and commit node + bitmap + CRC table in one `commit_node_and_bitmap` transaction. Last-xattr `xattr_remove` frees the block and clears `node.xattr_extent` in one `commit_node_and_bitmap` transaction. Eliminates snapshot-pinned overwrites, free-before-node-commit, and freeing newly committed blocks on post-commit errors.
+- **DuetFS crash-safe snapshot restore (`dual:s22:5+2`):** `snapshot::create` replays pending journal state and flushes snapshot blocks before publishing the SB marker. `snapshot::restore` verifies snapshot SB, bitmap, and node-table CRCs against the snapshot CRC table first, durably writes `SNAPSHOT_RESTORING = 2` to the live SB + flushes, clears the journal + flushes, copies snapshot metadata + flushes, and finally writes `SNAPSHOT_PRESENT_YES` + flushes. Read-only `Fs::open` refuses `SNAPSHOT_RESTORING`; read-write `Fs::open` resumes `snapshot::restore`.
+- **exFAT VBR, SetChecksum, and epoch-pinned locking (`db:s22:07`, `gm:s22:00`, `dual:s22:8+10`, `dual:s22:10+1`):** `parse_boot_sector` validates overflow-safe `fat_offset >= 24`, `fat_length > 0`, non-overlapping FATs, FAT entry capacity, `cluster_count` in `1..=0xFFFFFFF5`, heap within `volume_length`, and `root_dir_first_cluster` bounds; `ParseAndValidateVbr` validates `volume_length <= BlockDeviceSectorCount`, verifies the Main Boot Region checksum (sector 11, skipping bytes 106/107/112), stores `fat_length_sectors`/`number_of_fats` in `Volume`, and tightens `BlockOwnedRegionAdd` to `v.volume_length_sectors`. `ReadFatEntry`/`WriteFatEntry` enforce `byte_off / bps < fat_length_sectors`. `parse_file_dirent_set` verifies 16-bit `SetChecksum`, active secondary type bits, and non-truncated names. `ExfatGuard` acquires `g_exfat_mutex.owner` atomically; `ExfatVolumeByIndex`/`ExfatVolumeCount` and all `Volume*` reads/writes enter `ExfatGuard` before dereferencing `*v`; added `ExfatFindByPathPinned`, `ExfatReadAtPinned`, and `ExfatReadPathPinned`. Synthetic volumes in `exfat_selftest.cpp`, `test_exfat_multisector.cpp`, and `test_exfat_subdirs.cpp` now use `fat_lba = 24` with a valid sector 11 checksum.
+
+Rejected:
+- Accepting `fat_offset == 1` or missing sector 11 checksums for synthetic test disks: would keep real malformed VBRs mountable.
+- Editing `kernel/subsystems/linux/syscall_file.cpp` in this lane: reserved for Wave 7B `L10b`, which should switch `kLinuxFdBackingExfat` reads to `ExfatReadPathPinned`.
+### Host-side lockdep allowlist gate over `lockdep panic on` (2026-12-21, L31-lockdep)
+
+Keep the in-kernel lockdep detector advisory (`g_promote_to_panic = false`) and emit inversion, kind-cross, and class-id collision records in a single `SerialWrite` (`WriteLockdepLine`, `__attribute__((noinline, cold))`). Enforce them host-side through one shared parser (`tools/test/lockdep-pairs.sh`) and allowlist (`tools/test/lockdep-allowlist.txt`, containing only `selftest-A selftest-B` and `kind-cross selftest-sleep-D selftest-spin-C`), wired into `profile-boot-smoke.sh`, `ctest-boot-smoke.sh`, `boot-log-analyze.sh`, `boot-determinism-sweep.sh`, and `fat32-concurrent.sh`, with `--require "selftest-A selftest-B"` on `+selftests` boots that reach `bringup-complete`. Rejects torn inversion lines, unregistered `'?'` allowlist entries, unallowlisted kind-cross pairs, and class-id collisions; pinned by `tools/test/lockdep-gate-test.sh` in `ci-guards` and `tests/host/CMakeLists.txt`.
+
+Rejected:
+- Flipping `g_promote_to_panic = true` in CI smoke flavors: halts on the first pair (hiding subsequent pairs in the same run) and breaks deliberate self-test inversions unless special-cased in-kernel.
+- Leaving `kind-cross` violations advisory: sleep-under-spin is the same deadlock class as an AB-BA cycle and is now gated with exact `(sleep, spin)` pair matching.
+
+### Per-type shared lockdep classes for per-instance IPC/service/WorkPool locks (2026-12-21, L31-lockdep)
+
+Allocate canonical class IDs `0x1E..0x31` (below the `0x40..0xFF` self-test scratch range; `kLockClassCgroup = 0x1C` already landed) for IPC, process, service-ingress, and WorkPool locks, using one shared class per per-instance lock type (`HandleTable`, `ObjectTransferTable`, `ChannelCore`, `MessageRing`, `ServiceDirectory`, `ServiceEndpointOwner`, `ServiceEndpointIngressState`, `ServiceControlIngressState`, `WorkPoolLane`, `WorkPoolInner`) plus per-process locks (`dll_load_lock`, `win32_heap_lock`, `linux_sigqueue_lock`, `linux_cwd_lock`, `security_state_lock`). Enforced by `tools/test/lockdep-class-contract.sh` (unique IDs `< 0x40`, registered in `lockdep.cpp`, referenced by owning TU, no `kLockClassUnclassified` regressions at covered init sites) and runtime `LockdepHasEdge` checks in `NamedKObjectSelfTest`, `HandleTableSelfTest`, and `WorkPoolSelfTest`.
+
+Rejected:
+- Per-instance dynamic class ID allocation: `kLockClassMax = 256` cannot hold one class per live handle table, channel, or ring. Same-class nesting is skipped by `lockdep.cpp`, so cross-instance ordering stays enforced by subsystem contract (documented in `lockdep.h`).
+
+### Keep `sched::WorkPool` as a documented kernel library (2026-12-21, L31-lockdep)
+
+Retain `sched::WorkPool` (`kernel/sched/workpool.{h,cpp}`) as a documented, lockdep-classified kernel library backing the `percpu-counter` SMP self-test, preserving the PR #503 `lane.lock -> inner` nesting fix in `TryPushToLane` / `TryPopFromLane` and its host sanitizer coverage (`tests/host/test_workpool_ubsan.cpp`). Remove the dead `WorkPoolLane::not_full` condvar, fix the inverted `head`/`tail` invariant comment, emit `[workpool-selftest] PASS` (gated by `boot-log-analyze.sh`), and report `(SMP half skipped)` when `percpu_counter` skips the SMP half.
+
+Rejected:
+- Deleting `WorkPool`: breaks the `percpu-counter` SMP self-test and removes a tested, lockdep-verified SMP work-queue primitive.
+- Wiring an unrelated production consumer (e.g. `klog-persist` offload) inside L31: expands blast radius outside the lane's owned files.
+
+### Compat-mode SYSCALL (`IA32_CSTAR`) routes to a KPTI-safe `-ENOSYS` refuse stub (2026-12-21, FIX-cstar-compat-syscall)
+
+Reproduced live on AMD Ryzen 7 255 KVM (`cstar-red1`, `77eee7ebe`): with `IA32_CSTAR` left at 0, a ring-3 far jump to `kUserCode32Selector` (`0x3B`) followed by `syscall` entered CPL0 at RIP 0 and halted with `#DF` (`vector=0x8`, `err=0x0`, `rip=0x0`). `kernel/arch/x86_64/cstar_entry.S` now provides `cstar_compat_syscall_entry` in `.entry.text`: it opens with `endbr64`, executes `swapgs`, switches CR3 to the kernel root using only the KPTI entry-area slots (`KPTI_GS_SCRATCH`, `KPTI_GS_CNT_SYSCALL`, `CR3_ROOT_PCID_CLEAR`) when `g_kpti_active != 0`, fences with `lfence`, switches RSP to `PerCpu::kernel_rsp`, clears `RFLAGS.NT` (`btr r11, 14`) before pushing `r11`, zero-extends `ecx` to keep the saved RIP `< 2^32`, pushes an `iretq` frame to `0x3B` / `0x43`, loads `rax = -38` (`-ENOSYS`), and exits via `kpti_return_to_user` (KPTI on) or `swapgs; iretq` (KPTI off). `IA32_SFMASK` in both `linux::SyscallInit` (`syscall.cpp`) and `ProgramSyscallMsrsForCurrentCpu` (`smp.cpp`) now also clears `NT` (bit 14, `1u << 14`): live AMD KVM `cstar-red2` (`970a381ed`) reproduced a fatal CPL0 `#GP(0)` panic (`rflags=0x14046 [PF|ZF|NT|RF]`, `rip=cstar_compat_syscall_entry+0x4d`) on KPTI-off and a ring-3 `#GP` kill on KPTI-on when `NT=1` entered `syscall`, while non-canonical `RSP=0x0001000000000000` cleanly zero-extended to 32 bits (`zext32`) on `iretq` to compat mode. It is programmed in `linux::SyscallInit` (`syscall.cpp`) and `ProgramSyscallMsrsForCurrentCpu` (`smp.cpp`), saved/restored across S3 at `AcpiWakeContext::cstar` (offset 128, struct size 136) in `acpi_wakeup.{h,S,cpp}`, audited by `CetAuditKernelEntryLandingPads` (260 targets), and verified on heal in `runtime_checker.cpp::HealSyscallMsrs`.
+
+Rejected:
+- Returning via `sysret`: DuetOS's GDT order does not match `STAR[63:48]` selector arithmetic.
+- Dispatching compat-mode `syscall` through `LinuxSyscallDispatch`: DuetOS does not expose a 32-bit Linux `syscall` ABI; unconditionally refusing with `-ENOSYS` matches `!CONFIG_IA32_EMULATION` `ignore_sysret` and avoids building a TrapFrame or calling C code on the cold refuse path.
+- Conditioning the `IA32_CSTAR` write on `CpuVendorIsAmd()`: `IA32_CSTAR` is architectural when `CPUID.80000001H:EDX[11]` is set (matching `LSTAR`/`STAR`/`SFMASK`), and `runtime_checker.cpp` already reads and writes `0xC0000083` unconditionally on all x86_64 CPUs.
+
+### Lock-sampled `Authorization*WithClock` APIs for production callers (2026-12-21, LG-proc-authz-time)
+
+Keep the existing `now_ns` / `now_tick` `Authorization*` entry points for deterministic scripted-clock callers (`attack_sim.cpp`, `test_authorization_context.cpp`), and add `WithClock` variants taking a lock-free, IRQ-safe, non-blocking `AuthorizationClockFn` (`u64 (*)()`) sampled inside `g_authorization_lock` after verifying row liveness (`AuthorizationDeriveForSpawnWithClock`, `AuthorizationSnapshotWithClock`, `AuthorizationDisableMaskWithClock`, `AuthorizationDropIrreversiblyWithPreviousWithClock`, `AuthorizationGrantLeaseWithClock`, `AuthorizationRecordFsWriteWithClock`). Switch all seven production sampling sites in `kernel/proc/process.cpp` (`RecordFsWriteCheckLevel`, `ProcessCapsSnapshot`, `ProcessInspectAuthorization`, `ProcessCapsGrantLease`, `ProcessCapsDisableMask`, `ProcessCapsDropMask`, `ProcessCreate`) to pass `&duetos::time::TickCount` / `&duetos::time::MonotonicNs`. Null clocks fail closed without mutating rows, and genuine clock regressions observed inside the lock still fail closed.
+
+Rejected:
+- Ignoring small backward tick/ns deltas: masks genuine clock regressions and weakens the fail-closed contract.
+- Moving `time/` headers into `authorization_context.cpp`: couples the freestanding fixed-pool service to platform clock headers and complicates host testing.
+
+### `cgroup.subtree_control` delegation: root default-on, non-root default-off (2026-12-21, LG-proc-authz-time)
+
+Initialize the root cgroup's `cgroup.subtree_control` mask to `kCgroupCtrlAll` (`cpu memory pids`) and every non-root node's mask to `0`. `AvailableControllersLocked` intersects ancestor `subtree_control` masks up to root (`kCgroupCtrlAll` at root). `ResolvePathOnTable`, `ListDirOnTable`, `StatOnTable` (directory size), and `cgroup.controllers` consult it (`-ENOENT` when disabled; `MkdirOnTable` keeps `-EEXIST` name reservation). Writes to `cgroup.subtree_control` run atomically under `g_sidecar_lock`, reject enabling any controller absent from `cgroup.controllers` with `-ENOENT`, and cascade-clear disabled bits across descendants. Preserves `kLockClassCgroup -> kLockClassCgroupSidecar` leaf order.
+
+Rejected:
+- Root default-off: breaks every depth-1 caller including `CgroupLinuxSelfTest` (outside lane ownership) and `userland/apps/synfull/synfull.c`.
+- Returning `-EBUSY` on parent disable while a child delegates a controller: blocks immediate fail-closed revocation by a supervisor; cascading clear ensures `cgroup.subtree_control` stays honest and stale bits cannot resurrect when re-enabled.
+
+### RamVol metadata quota, partial-tail zeroing, node-id Linux fds, and live VFS quota chokepoints (2026-12-21, LG-ramvol-vfs-quota)
+
+- **RamVol metadata quota and caps (S12):** `RamAllocNode` charges `kRamVolNodeQuotaBytes` (256 B, `static_assert >= sizeof(RamNode)`) plus `target_len + 1` for symlinks against `g_ram_used_bytes` and refunds `n->charged_bytes` on destroy; `RamVolInit`'s 4 bootstrap skeleton dirs are exempt so init still works if quota clamps to 0. Hard caps (`kRamVolMaxNodes = 4096`, `kRamVolMaxDirChildren = 1024`) bound heap usage and linear directory scans; cross-directory replace-rename into a full directory fails with `RamVolRenameStatus::NoSpace` (`-ENOSPC`) while `RENAME_EXCHANGE` keeps parent counts unchanged.
+- **Partial last-frame zeroing on shrink (S17/B21):** `RamTruncateFileLocked` (shared by `RamVolTruncate` and `RamVolTruncateNode`) zeroes `[new_size % 4096, 4096)` in the retained last frame whenever `new_size < f->size` so regrows and writes past EOF never expose old bytes.
+- **Node-addressed Linux RamVol fds (B10):** Kept `RamVolWriteNode` in-place-only for mmap writeback and added `RamVolWriteFileNode` (extending + atomic `append` + `end_out`), `RamVolTruncateNode`, `RamVolStatNode`, and `RamVolChmodNode`. `OpenCanonicalPath` stores the node id in `payload.vfs_object`, and Linux read/write/lseek/fstat/fchmod/ftruncate/fallocate/cgroup-clamp address `vfs_object` directly and fail closed on `0` or `kRamVolNodeGone` (`-ENOENT`). Left unlinked-open retention (`kernel/proc/linux_ofd_pool.h`), Win32 `Win32FileHandle` (`kernel/proc/process.h` + `file_route.cpp`), and `linux_file_mmap.cpp:365` as documented GAPs to avoid touching `kernel/proc/*`.
+- **Shared VFS quota helpers (B49/U9):** Declared `VfsQuotaWriteState` and RAII `VfsQuotaWriteGuard` in `kernel/fs/vfs.h` without including `fs/quota_bridge.h` or `sched/sched.h` (avoiding circular headers) and implemented `VfsQuotaIsEnforced` / `VfsQuotaLockForWrite` / `VfsQuotaReserveLocked` / `VfsQuotaFinishWrite` in `vfs.cpp` using 16 `g_vfs_quota_locks` buckets (`position_lock -> g_linux_append_mutex -> g_vfs_quota_locks[slot] -> leaf/backend`). Reused across `VfsWriteNode` (SMB2/NFSv3), Linux `WriteRegularAcquired` (RamVol/DuetFS/FAT32), `OpenCanonicalPath` `O_TRUNC` (RamVol), `DoTruncate` (RamVol), `DoFallocate` (RamVol/FAT32), and `DoFtruncate` (RamVol/DuetFS/FAT32). Fix Cycle 1 added atomic `old_size_out` on `RamVolWriteFileNode`/`RamVolTruncateNode`, single-lock `RamVolCreate(..., node_out)` / `RamVolStatWithNode`, non-discarded `QuotaCommitWrite`/`QuotaAbortWrite` error logging (`KLOG_WARN_V`), fail-closed `duetfs_node_size` under enforced quota, and strict no-path-fallback on retired pinned FAT32 slots (`vfs_object != 0`). Documented GAP: RamVol and FAT32 store no per-file owner UID, so quota charges/releases use caller `fs_uid` (`uid 0` when unavailable); `DoTruncate` DuetFS/FAT32 branches remain unwired.
+
+Rejected:
+- Making `RamVolWriteNode` extend past EOF: breaks the page-cache writeback invariant that a dirty page cannot undo a concurrent truncate.
+- Falling back to `snap.path` when `vfs_object == 0`: allows any missed open path to silently redirect fd I/O onto a recreated file.
+- Including `fs/quota_bridge.h` from `fs/vfs.h`: introduces a circular include (`quota_bridge.h` includes `vfs.h`).
+
+### Tooling credentials and TLS default (2026-12-21, L20-crypto-auth-hardening)
+
+Dev scripts never discover secrets by globbing shared or other-user paths (e.g. `/mnt/c/Users/*/Desktop`). Tokens come from env (`GH_TOKEN`/`GITHUB_TOKEN`), an explicitly named caller-owned regular file (`DUETOS_GH_PAT_FILE`, checked with `-f`/`-r`/`-O`), `gh auth token`, or the user's own `git credential fill` (with `GIT_TERMINAL_PROMPT=0`). Missing credentials fail closed (`exit 2`); TLS verification is on by default (`curl -sS`, empty API response exits 2 with a `CURL_CA_BUNDLE` hint) and `-k` is opt-in per run via `DUETOS_CIWATCH_INSECURE=1` with a warning; tokens reach `curl` via a process-substitution header fd instead of argv, and temporary outputs use `mktemp` / `DUETOS_CIWATCH_OUT` instead of fixed `/tmp/ciwatch_*` paths.
+
+Rejected:
+- Re-adding convenience PAT globs across user directories.
+- Hard-coding `curl -k` for proxy environments or passing bearer tokens on process argv.
+
+### One AEAD core, fail-closed `[[nodiscard]] bool` adapter (2026-12-21, L20-crypto-auth-hardening)
+
+`security::ChaCha20Poly1305Encrypt` and `Decrypt` are now `[[nodiscard]] bool` adapters forwarding to `crypto::ChaCha20Poly1305Seal` / `Open`; the duplicate ChaCha20/Poly1305 core in `kernel/security/chacha20_poly1305.cpp` is deleted. Refusal zeroes the 16-byte tag in both `crypto::ChaCha20Poly1305Seal` and `security::ChaCha20Poly1305Encrypt`. `persistence.cpp` wipes KEKs with `crypto::ScopeWipe` on every exit and wipes partial output on KEK or AEAD refusal; `seal_store.cpp` and `seal_key.cpp` wipe partial output and return failure on AEAD refusal. `[[nodiscard]]` under `-Werror` plus `aead_caller_contract` enforce checked call sites.
+
+Rejected:
+- Keeping a second ChaCha20/Poly1305 implementation in `kernel/security/`.
+- Leaving `security::ChaCha20Poly1305Encrypt` returning `void` or wiping KEKs via elidable plain loops.
+
+### Per-peer DRSH brute-force lockout with trusted exemption (2026-12-21, L20-crypto-auth-hardening)
+
+Replaced the single global DRSH lockout counter with a pure `lockout::State` (`kernel/net/drsh/drsh_lockout.{h,cpp}`): 5 consecutive bad-credential handshakes lock only that IPv4 address for 60 s (`kDrshLockoutThreshold`); a looser global window (20 bad credentials per 60 s, `kDrshGlobalLockoutThreshold`) locks only peers that have not yet authenticated successfully under the current password. Locked or busy entries in the 16-slot table are never evicted (fail-closed `TableFull`); idle untrusted entries are evicted before trusted ones; `DrshSetPassword` clears trust (`forget_trust=true`), while `DrshUnlock` lifts locks and keeps trust.
+
+Rejected:
+- Keeping a single global streak where one remote attacker with `--external` locks out the admin every minute.
+- Evicting locked slots when the 16-slot table fills (would lift an active lockout).
+
+### Dedicated `kCapAudioCapture` capability (2026-12-21, L20-crypto-auth-hardening)
+
+Split microphone capture (`SYS_AUDIO_READ`, `SYS_AUDIO_DEVICE_INFO` ops 4..7 and 9) off `kCapInput` onto dedicated `kCapAudioCapture = 14` (`"AudioCapture"`), bumping `kCapCount` to 15 (`CallerMayCaptureAudio()` / `AudioCaptureAllowedForCaps()`). Only `root` / `CapSetTrusted()` receives it via the `[1..kCapCount)` loop; `developer`, `auditor`, `CapSetUserLaunch()`, and `ServiceManifest v1` do not. `rbac.cpp` bumps `kRbacSnapshotFormatVersion` to 3 (64-byte role records fit 15 grace slots) while keeping read support for v2 (14 grace slots, missing slot 14 set to `RolePolicy::kUseDefault`, stored `cap_mask` never widened).
+
+Rejected:
+- Auto-migrating existing `kCapInput` holders (`developer`/`auditor` or manifests) to `kCapAudioCapture`.
+- Widening `ServiceManifest v1` implicitly to grant microphone capture.
+
+### Health-tested TSC-jitter entropy collector (2026-12-21, L20-crypto-auth-hardening)
+
+Added `kernel/util/random_jitter.cpp::RandomCollectJitter()` (once per boot, after `VirtioInit` and before `PersistenceFlushDeferredSeals`), timing a 256-access data-dependent walk over a 64 KiB buffer (> L1D) with RDTSC. Applies SP 800-90B section 4.4 RCT (91) + APT (458 over window 512) at modeled `H = 1/3` bit/sample (`osr = 3`, `alpha = 2^-30`), minimum 1024 consecutive start-up samples, and a 1st/2nd/3rd-derivative stuck filter; SHA-256-conditions >= 960 non-stuck samples into 32 bytes handed to `RandomMix` only after both refusal gates pass. No-op when already seeded.
+
+Rejected:
+- A 16 KiB fixed-stride L1D-resident buffer (fixed cache-line hits lack variance).
+- Crediting unconditioned or health-unchecked RDTSC draws directly into `credited_bytes`.
+
+### Page-backed Argon2id at 64 MiB default / 16 MiB floor (2026-12-21, L20-crypto-auth-hardening)
+
+Owner Decision #7. Raised `kArgon2idMaxMemKib` from 1024 KiB to 65536 KiB (64 MiB) by backing `argon2id.cpp`'s block matrix with individual 4 KiB physical frames (`mm::AllocateFrame` / `PhysToVirt`, 4 blocks/page, wiped with `VolatileZero` and freed on exit/OOM unwind; `KMalloc` on host tests). Default V2 password and `SEALKEY.DAT` passphrase KDFs are 64 MiB / t=3 / p=1; boot-self-test hypervisor builds and low-RAM systems (< 128 MiB free) drop only to the 16 MiB (16384 KiB) floor — never lower. Fixed `PasswordHashBelowDefaults()` dominance so records stronger on either axis are never re-hashed down, added best-effort `SEALKEY.DAT` re-wrap on unlock of legacy 1 MiB files, and pinned parameters + docs via `check-kdf-doc-params.py`.
+
+Rejected:
+- Keeping `kArgon2idMaxMemKib = 1024` or the 64 KiB hypervisor downgrade.
+- Contiguous 64 MiB `KMalloc` (fragments/exhausts the shared kernel heap).
+- Re-hashing down records stronger on either `(memory_kib, time_cost)`.
+
+### DRSH v3 RFC 9383 SPAKE2+ handshake (2026-12-21, L20-crypto-auth-hardening)
+
+Owner Decision #8. Replaced DRSH v2's passive-crackable PBKDF2-4096 challenge-response handshake with DRSH v3 (`0x0003`) using RFC 9383 `SPAKE2+-P256-SHA256-HKDF-SHA256-HMAC-SHA256` (`kernel/crypto/spake2plus.{h,cpp}`, reusing constant-time complete projective P-256 arithmetic in `kernel/crypto/p256.{h,cpp}`). `DrshSetPassword` derives `{ salt, iterations=100000, w0, L = w1 * G }` outside `state_lock` and wipes both plaintext password and `w1`. Legacy v2 (`0x0002`, raised to `kDrshPbkdfIters = 100000`) is disabled by default (`DrshSetLegacyV2Enabled(false)`); v1 (`0x0001`) is always rejected. `confirmV` rides inside the authenticated `AuthOk` frame at s2c seq 0, and `tools/security/drsh_wire.py` rejects `iters < kDrshMinPbkdfIters`.
+
+Rejected:
+- Keeping v2's challenge-response handshake or enabling legacy v2 fallback by default.
+- Adding a separate X25519 + Elligator2 CPace implementation when RFC 9383 P-256 SPAKE2+ reuses the existing constant-time P-256 core.
+- Storing plaintext passwords or `w1` in `DrshGlobal` under the default v3 mode.
+
+### Desktop apps handover, safe replace, and download isolation (2026-12-21, FIX-dp-apps-logout)
+
+- **Browser logout & concurrency:** `BrowserResetForLogout` scrubs `g_downloads` immediately, revokes privileged origin state (`g_priv.Disarm()`, `++g_priv_epoch`, `PrivBindingTeardownCurrent()`), and defers `DestroyTabRuntime`/`ShowBlankTab` via `g_logout_teardown_pending` whenever `fetch_in_flight` is true so a parked `window.duetos.net.fetch` unwinds safely through `MNetFetch` before teardown runs in `ReleaseFetchInFlight`, `BrowserTick`, or the next locked entry point. `OnSetCookie` pairs `AuthCurrentSession().generation` with `net::CookieSetFromHeaderIfEpoch` under `g_jar_lock` (epoch bumped in `CookieJarClear`), and `FetchUrl` skips `CookieJarSave()` if either changed. `AssistantWorker` owns a heap-copied query+epoch checked under `CompositorLock`, and `assistant_remote.cpp` snapshots credentials/transport into `ScopeWipe`-backed locals under `g_remote_lock` and re-checks `configEpoch` after transport.
+- **Browser downloads:** auto-downloads require 2xx HTTP status and a `MessageBoxOpen` confirmation modal; `SaveDownloadAs` and `SaveDownload` require `AuthLocalConsoleIsAdmin()` + `DesktopSessionUserBound`, reject reserved filenames (incl. `COOKIES.*`, `SESSION.*`, `kSystemReservedRootFiles`), and allocate no-clobber names under per-user `DOWNLOAD/<16hex>/` without calling `Fat32DeleteAtPath`.
+- **Per-user documents:** `user_scope::UserScopedPath` switched from FNV-1a 32 to full 64-hex SHA-256 (`kUserScopePathCap = 80`) to eliminate collisions (`u2wzx`/`ud6cd`, `gwzx`/`16cd`); Notes and Bookmarks embed `#duetos-owner:<user>\n` and refuse owner mismatches. Legacy FNV-1a files are intentionally not auto-migrated because colliding names are ambiguous. `user_scope::FatWriteAtomic` (reused by `notes::detail::SaveAtomic`) uses a `.BAK` backup-rename protocol with rollback and startup recovery (`RecoverFatBackup`), falling back to `Fat32ReplaceAtPathPreservingOld` above FAT32's 64 KiB rename cap.
+- **Files, Trash & Terminal:** Files captures `(pending_mode, pending_name, pending_slot_pos, pending_slot_gen)` on arm, clears pending on `ClickSort()`, verifies identity on confirm, screens regular-file `TrashJobKind::Move` both at enqueue/drop and under `VolumeHold` via `TrashMoveScreened`, and calls `TrashPermDeleteIf`. `TrashEmpty` deletes only via `DeleteIfSame`. `TerminalResetForLogout` calls `ClearPtyBinding(s, true)` and volatile-zeroes `osc_buf`, `utf8_buf`, and `params`.
+
+Rejected:
+- Destroying `JsDomContext` inside `PrivFetchUnparkLocked`: `MNetFetch` still constructs its JS return value after `PrivFetchExec` returns `false`, so teardown must run only after the locked call unwinds.
+- Auto-migrating legacy FNV-1a 32 user files on login: ambiguous when two valid usernames share a 32-bit hash.
+- Nesting `auth_lock` inside `g_jar_lock` in `cookies.cpp`: bumping `g_jar_epoch` in `CookieJarClear` closes the check-to-insert race with zero new lock ordering.
+
+### Linux advisory locks in `kernel/fs/locks.{h,cpp}`, monotonic OFD `lock_gen`, and lazy POSIX reap (2026-12-21, L10b)
+
+Placed the single global 64-row advisory-lock table and its pure rules in `kernel/fs/locks.{h,cpp}` (`namespace duetos::fs::locks`) rather than inside `kernel/subsystems/linux/`, avoiding a `proc -> subsystems/linux` call edge and preparing a shared authority for future Win32 `LockFileEx` / `UnlockFileEx` / `NtLockFile` (verified currently as stubs). Assigned each OFD a monotonic non-zero `u64 lock_gen` in `OfdAllocLocked` and passed `&fs::locks::ReleaseFlockOwner` to `OfdReleaseAndReap` after dropping `g_ofd_lock`, preventing recycled-slot aliasing and covering every OFD teardown path. POSIX record locks are owned by thread-group `pid` and reaped lazily when `SchedFindProcessByPidRetained` returns null (looped to table capacity in `F_GETLK`).
+
+Rejected:
+- Linux-private lock table: prevents future Win32 `LockFileEx` sharing and introduces a `proc -> subsystems/linux` dependency.
+- Path-keyed table: aliases across mounts/renames and unrelated anonymous objects.
+- Per-fd `flock` ownership: breaks `dup` / `fork` sharing.
+- Exit-hook-only POSIX release: zombies awaiting `wait4` would retain locks until reaped.
+
+### Linux `vfork` parent suspension and `membarrier` tick grace period (2026-12-21, L10b)
+
+`vfork(2)` and `clone(CLONE_VFORK)` keep copy-on-write fork and suspend the calling thread on a 64-row completion table (`syscall_clone.cpp`) released authoritatively by `LinuxVforkRelease(pid)` on both exec commit (`syscall.cpp`) and child exit (`process.cpp`, right after publishing `Exited`), with `SchedFindProcessByPidRetained` as a secondary fallback. The wait is killable, not signal-interruptible (`SchedSleepTicks(1)` when a handled signal keeps `LinuxInterruptibleWait` returning immediately). `membarrier(2)` registers per-process state (inherited across `fork` matching `dup_mm`, reset on `exec`) and implements `GLOBAL` / `PRIVATE_EXPEDITED` using a 3-tick scheduler grace period fenced with `__ATOMIC_SEQ_CST`.
+
+Rejected:
+- Shared-address-space `vfork`: in-place `execve` replaces the address space and would destroy the parent's image; refactoring `execve` for shared AS is deferred behind a GAP.
+- Liveness-probe-only child-exit detection: risks deadlock if a zombie remains findable before `wait4`.
+- IPI-expedited `membarrier` in this slice: deferred behind a GAP until a per-process IPI helper is exported from `sched`.

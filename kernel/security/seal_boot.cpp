@@ -1,5 +1,6 @@
 #include "security/seal_boot.h"
 
+#include "arch/x86_64/hypervisor.h"
 #include "arch/x86_64/serial.h"
 #include "core/boot_cmdline.h"
 #include "core/boot_safety_policy.h"
@@ -10,6 +11,9 @@
 #include "fs/system_reserved.h"
 #include "fs/system_volume.h"
 #include "log/klog.h"
+#if !defined(DUETOS_HOST_TEST)
+#include "mm/frame_allocator.h"
+#endif
 #include "mm/kheap.h"
 #include "security/auth.h"
 #include "security/persistence.h"
@@ -17,6 +21,7 @@
 #include "security/seal_console.h"
 #include "security/seal_key.h"
 #include "security/seal_update_floor.h"
+#include "util/build_config.h"
 #include "util/random.h"
 
 /*
@@ -244,6 +249,16 @@ bool Random(void*, u8* out, u32 len)
     return true;
 }
 
+u32 PassKdfTargetMemoryKib(void*)
+{
+#if !defined(DUETOS_HOST_TEST)
+    constexpr u64 kLowRamFrames = (128ULL * 1024ULL * 1024ULL) / 4096ULL;
+    if ((core::kBootSelfTests && arch::IsEmulator()) || mm::FreeFramesCount() < kLowRamFrames)
+        return seal::kPassKdfFloorMemoryKib;
+#endif
+    return seal::kPassKdfMemoryKib;
+}
+
 SealPlatform MakePlatform()
 {
     SealPlatform p{};
@@ -261,6 +276,7 @@ SealPlatform MakePlatform()
     p.random = Random;
     p.rbac_counter_ensure = RbacCounterEnsure;
     p.rbac_counter_read = RbacCounterRead;
+    p.pass_kdf_target_memory_kib = PassKdfTargetMemoryKib;
     return p;
 }
 

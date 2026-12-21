@@ -179,6 +179,21 @@ EXIT_RECORD="smoke: qemu_rc=${QEMU_RC} exit_class=${EXIT_CLASS:-<unstructured>} 
 printf '%s\n' "${EXIT_RECORD}" >> "${SERIAL_LOG}"
 printf '%s\n' "${EXIT_RECORD}"
 
+# Lock-order gate. Lockdep only WARNs in-kernel (advisory); without this a
+# new inversion / kind-cross / class-id collision boots green. Runs for
+# every profile and is never retried (like a crash). When a build emits
+# +selftests and reached bringup-complete, the deliberate self-test pair
+# must also be present: proof the detector ran.
+LOCKDEP_GATE_ARGS=()
+LOCKDEP_BANNER="$(grep -aF '[boot] DuetOS build flavor:' "${SERIAL_LOG}" | head -1 || true)"
+if [[ "${LOCKDEP_BANNER}" == *"+selftests"* ]] && grep -aqF 'boot : metrics bringup-complete' "${SERIAL_LOG}"; then
+    LOCKDEP_GATE_ARGS=(--require "selftest-A selftest-B")
+fi
+if ! bash "${REPO_ROOT}/tools/test/lockdep-pairs.sh" --check "${SERIAL_LOG}" ${LOCKDEP_GATE_ARGS[@]+"${LOCKDEP_GATE_ARGS[@]}"}; then
+    echo "FAIL: lockdep gate (non-allowlisted inversion / kind-cross / class collision) profile=${PROFILE} log=${SERIAL_LOG}" >&2
+    exit 1
+fi
+
 # ----------------------------------------------------------------------
 # Per-profile signature lists. The kernel-built ring3 trio prints
 # "Hello from ring 3!" and a SYS_WRITE-deny line; the freestanding
@@ -213,6 +228,7 @@ forbidden=(
     "CurrentCpu LAPIC-resolved a non-kernel GSBASE"
     "[klog-persist] pending queue full"
     "[klog-persist] pending queue contention"
+    "lockdep : class id collision"
     # Any kernel selftest failure, from any subsystem. The kernel has
     # ~370 "[<tag>] FAIL" sites across 105 selftests and none of them
     # could fail a boot before this entry: expected[] names only a
@@ -221,6 +237,9 @@ forbidden=(
     # or userland/ emits "] FAILED" / "] FAILURE" to collide with.
     "] FAIL"
     "self-test FAILED"
+    "[synfs] flock FAIL"
+    "VFORK-FAIL"
+    "MEMBAR-FAIL"
 )
 
 # `scenario` = the per-profile scenario output (NOT covered by the
@@ -512,6 +531,9 @@ case "${PROFILE}" in
             "[pe-elf-interop] linux-to-win32: PASS"
             "[pe-elf-interop] win32-to-linux: PASS"
             "[pe-elf-interop] RESULT PASS"
+            "[synfs] flock PASS"
+            "VFORK-OK"
+            "MEMBAR-OK"
         )
         ;;
     browser)

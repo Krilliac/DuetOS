@@ -229,7 +229,7 @@ ObjectTransferStatus ObjectTransferTableInitialize(ObjectTransferTable* table, u
     table->lock.next_ticket = 0;
     table->lock.now_serving = 0;
     table->lock.owner_cpu = 0xFFFFFFFFu;
-    table->lock.class_id = sync::kLockClassUnclassified;
+    table->lock.class_id = sync::kLockClassObjectTransfer;
 #endif
 
     for (u32 index = 0; index < kObjectTransferTableCapacity; ++index)

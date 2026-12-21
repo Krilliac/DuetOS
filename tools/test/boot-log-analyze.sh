@@ -322,17 +322,30 @@ elif [ "$ia_wave1" -eq 0 ]; then
     rc=1
 fi
 
+wp_pass=$(gc '\[workpool-selftest\] PASS')
+if [ "$wp_pass" -eq 0 ] && [ "$selftests_built" -eq 0 ]; then
+    echo "  (workpool sentinel not expected: build flavor has no +selftests)"
+elif [ "$wp_pass" -eq 0 ]; then
+    echo "  !! [workpool-selftest] PASS sentinel missing (WorkPoolSelfTest regressed OR boot died before it)"
+    rc=1
+fi
+
 hr
 echo "LOCKDEP"
-invn=$(gc 'inversion detected')
+ANALYZE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+invn=$(gc 'lockdep : inversion detected')
 if [ "$invn" -gt 0 ]; then
-    echo "  $invn inversion warning(s); distinct ordered (held,id) pairs:"
-    grep -aA1 'inversion detected' "$LOG" \
-      | grep -aoE 'newly-acquired="[^"]*"|class="[^"]*"' | paste - - | sort | uniq -c | sed 's/^/   /'
-    echo "  (the selftest-A/B pair is the deliberate lockdep self-test; others: see"
-    echo "   wiki Roadmap 'Lockdep held-set must be per-task' — global held-stack false positives)"
+    echo "  $invn inversion warning(s); distinct ordered (newly-acquired already-held) pairs:"
+    bash "${ANALYZE_DIR}/lockdep-pairs.sh" --list "$LOG" | sed 's/^/    /'
 else
     echo "  no inversions recorded"
+fi
+
+hr
+echo "LOCKDEP GATE (same parser + allowlist as CI)"
+if ! bash "${ANALYZE_DIR}/lockdep-pairs.sh" --check "$LOG"; then
+    echo "  !! lockdep gate failed (inversion / kind-cross / class collision outside tools/test/lockdep-allowlist.txt)"
+    rc=1
 fi
 
 hr

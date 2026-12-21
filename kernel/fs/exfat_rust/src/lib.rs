@@ -161,8 +161,77 @@ fn parse_boot_sector(buf: &[u8], out: &mut DuetosExfatBootSector) -> bool {
     if out.number_of_fats != 1 && out.number_of_fats != 2 {
         return false;
     }
+    let bps = 1u64 << out.bytes_per_sector_shift;
+    let spc = 1u64 << out.sectors_per_cluster_shift;
+    // Main Boot Region is sectors 0..=11 and Backup Boot Region is 12..=23.
+    if out.fat_offset < 24 || out.fat_length == 0 {
+        return false;
+    }
+    let Some(fats_total) = u64::from(out.number_of_fats).checked_mul(u64::from(out.fat_length)) else {
+        return false;
+    };
+    let Some(fat_end) = u64::from(out.fat_offset).checked_add(fats_total) else {
+        return false;
+    };
+    if fat_end > u64::from(out.cluster_heap_offset) {
+        return false;
+    }
+    if out.cluster_count == 0 || out.cluster_count > 0xFFFF_FFF5 {
+        return false;
+    }
+    let Some(fat_entries_needed) = u64::from(out.cluster_count).checked_add(2) else {
+        return false;
+    };
+    let Some(fat_bytes_needed) = fat_entries_needed.checked_mul(4) else {
+        return false;
+    };
+    let Some(fat_bytes_avail) = u64::from(out.fat_length).checked_mul(bps) else {
+        return false;
+    };
+    if fat_bytes_needed > fat_bytes_avail {
+        return false;
+    }
+    let Some(heap_sectors) = u64::from(out.cluster_count).checked_mul(spc) else {
+        return false;
+    };
+    let Some(heap_end) = u64::from(out.cluster_heap_offset).checked_add(heap_sectors) else {
+        return false;
+    };
+    if heap_end > out.volume_length {
+        return false;
+    }
+    if out.root_dir_first_cluster < 2 || u64::from(out.root_dir_first_cluster) >= fat_entries_needed {
+        return false;
+    }
     out.ok = 1;
     true
+}
+
+/// Incremental 32-bit exFAT Main Boot Region checksum (spec sec. 3.4):
+/// skips VolumeFlags (bytes 106, 107) and PercentInUse (byte 112) in sector 0;
+/// rotates right by 1 bit and wrapping-adds every other byte across sectors 0..=10.
+fn boot_checksum_step(mut state: u32, sector_idx: u32, sector: &[u8]) -> u32 {
+    for (i, &b) in sector.iter().enumerate() {
+        if sector_idx == 0 && (i == 106 || i == 107 || i == 112) {
+            continue;
+        }
+        state = state.rotate_right(1).wrapping_add(u32::from(b));
+    }
+    state
+}
+
+/// Compute the 16-bit exFAT SetChecksum over a contiguous dirent set of
+/// `total_slots` 32-byte entries, skipping primary bytes 2..4 (spec sec. 6.3.3).
+fn compute_set_checksum(entries: &[u8], total_slots: u32) -> u16 {
+    let total_bytes = (total_slots as usize) * 32;
+    let mut sum: u16 = 0;
+    for (i, &b) in entries[..total_bytes].iter().enumerate() {
+        if i == 2 || i == 3 {
+            continue;
+        }
+        sum = sum.rotate_right(1).wrapping_add(u16::from(b));
+    }
+    sum
 }
 
 fn derive_geometry(bs: &DuetosExfatBootSector, out: &mut DuetosExfatGeometry) -> bool {
@@ -212,13 +281,27 @@ fn parse_file_dirent_set(buf: &[u8], start_idx: u32, buf_entries: u32, out: &mut
         return true;
     }
     let total_slots = u32::from(secondary_count) + 1;
-    if start_idx + total_slots > buf_entries {
+    if start_idx.checked_add(total_slots).is_none_or(|end| end > buf_entries) {
+        out.slots_consumed = 1;
+        return true;
+    }
+    let Some(total_bytes) = (total_slots as usize).checked_mul(32) else {
+        out.slots_consumed = 1;
+        return true;
+    };
+    if file_off.checked_add(total_bytes).is_none_or(|end| end > buf.len()) {
         out.slots_consumed = 1;
         return true;
     }
     let stream_off = file_off + 32;
     let stream = &buf[stream_off..stream_off + 32];
-    if (stream[0] & 0x7F) != (EXFAT_DIRENT_STREAM_EXT & 0x7F) {
+    if stream[0] != EXFAT_DIRENT_STREAM_EXT {
+        out.slots_consumed = total_slots as u8;
+        return true;
+    }
+    let stored_checksum = u16::from_le_bytes([primary[2], primary[3]]);
+    let computed_checksum = compute_set_checksum(&buf[file_off..file_off + total_bytes], total_slots);
+    if stored_checksum != computed_checksum {
         out.slots_consumed = total_slots as u8;
         return true;
     }
@@ -237,11 +320,12 @@ fn parse_file_dirent_set(buf: &[u8], start_idx: u32, buf_entries: u32, out: &mut
     let mut remaining = name_length;
     for k in 2..total_slots {
         let ent_off = file_off + (k as usize) * 32;
-        if ent_off + 32 > buf.len() {
-            break;
-        }
         let ent = &buf[ent_off..ent_off + 32];
-        if (ent[0] & 0x7F) != (EXFAT_DIRENT_FILE_NAME & 0x7F) {
+        if ent[0] != EXFAT_DIRENT_FILE_NAME {
+            if (ent[0] & 0x7F) == (EXFAT_DIRENT_FILE_NAME & 0x7F) {
+                out.slots_consumed = total_slots as u8;
+                return true;
+            }
             continue;
         }
         if !found_name_start {
@@ -255,7 +339,7 @@ fn parse_file_dirent_set(buf: &[u8], start_idx: u32, buf_entries: u32, out: &mut
             break;
         }
     }
-    if !found_name_start {
+    if !found_name_start || remaining > 0 {
         out.slots_consumed = total_slots as u8;
         return true;
     }
@@ -440,6 +524,27 @@ pub unsafe extern "C" fn duetos_exfat_parse_upcase_dirent(
 /// When `len > 0`, `buf` must be non-null and readable for `len` bytes for the
 /// duration of this call.
 #[no_mangle]
+pub unsafe extern "C" fn duetos_exfat_boot_checksum_step(
+    state: u32,
+    sector_idx: u32,
+    buf: *const u8,
+    len: usize,
+) -> u32 {
+    if len == 0 {
+        return state;
+    }
+    let buf_scope = ();
+    let Some(slice) = (unsafe { slice_from_raw(buf, len, &buf_scope) }) else {
+        return state;
+    };
+    boot_checksum_step(state, sector_idx, slice)
+}
+
+/// # Safety
+///
+/// When `len > 0`, `buf` must be non-null and readable for `len` bytes for the
+/// duration of this call.
+#[no_mangle]
 pub unsafe extern "C" fn duetos_exfat_upcase_checksum_step(state: u32, buf: *const u8, len: usize) -> u32 {
     if len == 0 {
         return state;
@@ -463,7 +568,7 @@ mod tests {
         buf[0x50..0x54].copy_from_slice(&0x800u32.to_le_bytes());
         buf[0x54..0x58].copy_from_slice(&0x100u32.to_le_bytes());
         buf[0x58..0x5C].copy_from_slice(&0x1000u32.to_le_bytes());
-        buf[0x5C..0x60].copy_from_slice(&0xFFFu32.to_le_bytes());
+        buf[0x5C..0x60].copy_from_slice(&0xFA0u32.to_le_bytes());
         buf[0x60..0x64].copy_from_slice(&5u32.to_le_bytes());
         buf[0x64..0x68].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
         buf[0x6C] = 9;
@@ -574,6 +679,8 @@ mod tests {
         for (i, u) in name.encode_utf16().take(15).enumerate() {
             buf[64 + 2 + i * 2..64 + 2 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
         }
+        let sum = compute_set_checksum(&buf, 3);
+        buf[2..4].copy_from_slice(&sum.to_le_bytes());
         buf
     }
 
@@ -620,6 +727,8 @@ mod tests {
         buf[96] = EXFAT_DIRENT_FILE_NAME;
         let u = name.encode_utf16().nth(15).unwrap();
         buf[96 + 2..96 + 4].copy_from_slice(&u.to_le_bytes());
+        let sum = compute_set_checksum(&buf, 4);
+        buf[2..4].copy_from_slice(&sum.to_le_bytes());
 
         let mut e = DuetosExfatDirEntry::default();
         assert!(parse_file_dirent_set(&buf, 0, 4, &mut e));
@@ -714,5 +823,123 @@ mod tests {
         let part1 = upcase_checksum_step(0, &data[..3]);
         let part2 = upcase_checksum_step(part1, &data[3..]);
         assert_eq!(full, part2);
+    }
+
+    // ---- Deep Pass s22 regression tests (db:s22:07, gm:s22:00, dual:s22:8+10) ----
+
+    fn stamp_set_checksum(buf: &mut [u8], total_slots: u32) {
+        let total_bytes = (total_slots as usize) * 32;
+        let mut sum: u16 = 0;
+        for (i, &b) in buf[..total_bytes].iter().enumerate() {
+            if i == 2 || i == 3 {
+                continue;
+            }
+            sum = sum.rotate_right(1).wrapping_add(u16::from(b));
+        }
+        buf[2..4].copy_from_slice(&sum.to_le_bytes());
+    }
+
+    #[test]
+    fn dp_s22_parse_boot_sector_rejects_bad_geometry() {
+        let mut out = DuetosExfatBootSector::default();
+
+        // fat_offset < 24 (overlaps Main/Backup Boot Regions)
+        let mut buf = make_exfat_vbr();
+        buf[0x50..0x54].copy_from_slice(&1u32.to_le_bytes());
+        assert!(!parse_boot_sector(&buf, &mut out), "fat_offset=1 must fail");
+        buf[0x50..0x54].copy_from_slice(&0u32.to_le_bytes());
+        assert!(!parse_boot_sector(&buf, &mut out), "fat_offset=0 must fail");
+
+        // fat_length == 0
+        let mut buf = make_exfat_vbr();
+        buf[0x54..0x58].copy_from_slice(&0u32.to_le_bytes());
+        assert!(!parse_boot_sector(&buf, &mut out), "fat_length=0 must fail");
+
+        // FAT overlaps cluster heap (number_of_fats = 2 pushes fat_end past heap)
+        let mut buf = make_exfat_vbr();
+        buf[0x50..0x54].copy_from_slice(&0xF00u32.to_le_bytes());
+        buf[0x54..0x58].copy_from_slice(&0x100u32.to_le_bytes());
+        buf[0x58..0x5C].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[0x6E] = 2;
+        assert!(!parse_boot_sector(&buf, &mut out), "overlapping 2nd FAT must fail");
+
+        // FAT too small for cluster_count + 2 entries
+        let mut buf = make_exfat_vbr();
+        buf[0x54..0x58].copy_from_slice(&1u32.to_le_bytes()); // 512B = 128 entries
+        buf[0x5C..0x60].copy_from_slice(&200u32.to_le_bytes());
+        assert!(!parse_boot_sector(&buf, &mut out), "undersized FAT must fail");
+
+        // cluster_count == 0 or > 0xFFFFFFF5
+        let mut buf = make_exfat_vbr();
+        buf[0x5C..0x60].copy_from_slice(&0u32.to_le_bytes());
+        assert!(!parse_boot_sector(&buf, &mut out), "cluster_count=0 must fail");
+        buf[0x5C..0x60].copy_from_slice(&0xFFFF_FFF6u32.to_le_bytes());
+        assert!(!parse_boot_sector(&buf, &mut out), "cluster_count>MAX must fail");
+
+        // cluster heap exceeds volume_length
+        let mut buf = make_exfat_vbr();
+        buf[0x48..0x50].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert!(!parse_boot_sector(&buf, &mut out), "heap past volume_length must fail");
+
+        // root_dir_first_cluster out of range
+        let mut buf = make_exfat_vbr();
+        buf[0x60..0x64].copy_from_slice(&1u32.to_le_bytes());
+        assert!(!parse_boot_sector(&buf, &mut out), "root_cluster=1 must fail");
+        buf[0x60..0x64].copy_from_slice(&(0xFA0u32 + 2).to_le_bytes());
+        assert!(!parse_boot_sector(&buf, &mut out), "root_cluster>=count+2 must fail");
+    }
+
+    #[test]
+    fn dp_s22_dirent_set_rejects_bad_checksum_and_invalid_secondaries() {
+        let mut valid = make_dirent_set_short("TEST.TXT", 0x20, 5, 1234);
+        stamp_set_checksum(&mut valid, 3);
+        let mut e = DuetosExfatDirEntry::default();
+        assert!(parse_file_dirent_set(&valid, 0, 3, &mut e));
+        assert_eq!(e.ok, 1, "valid checksummed dirent set must parse");
+
+        // Bit flip in first_cluster without updating SetChecksum.
+        let mut bad_cluster = valid;
+        bad_cluster[32 + 0x14] ^= 0x01;
+        let mut e = DuetosExfatDirEntry::default();
+        assert!(parse_file_dirent_set(&bad_cluster, 0, 3, &mut e));
+        assert_eq!(e.ok, 0, "tampered first_cluster must fail SetChecksum");
+
+        // Bit flip in size_bytes without updating SetChecksum.
+        let mut bad_size = valid;
+        bad_size[32 + 0x18] ^= 0x04;
+        let mut e = DuetosExfatDirEntry::default();
+        assert!(parse_file_dirent_set(&bad_size, 0, 3, &mut e));
+        assert_eq!(e.ok, 0, "tampered size_bytes must fail SetChecksum");
+
+        // Corrupted SetChecksum field directly.
+        let mut bad_sum = valid;
+        bad_sum[2] ^= 0xFF;
+        let mut e = DuetosExfatDirEntry::default();
+        assert!(parse_file_dirent_set(&bad_sum, 0, 3, &mut e));
+        assert_eq!(e.ok, 0, "corrupted SetChecksum must fail");
+
+        // Deleted Stream-Extension (bit 7 clear) even with recomputed checksum.
+        let mut del_stream = valid;
+        del_stream[32] &= 0x7F;
+        stamp_set_checksum(&mut del_stream, 3);
+        let mut e = DuetosExfatDirEntry::default();
+        assert!(parse_file_dirent_set(&del_stream, 0, 3, &mut e));
+        assert_eq!(e.ok, 0, "deleted StreamExt must be rejected");
+
+        // Deleted FileName (bit 7 clear) even with recomputed checksum.
+        let mut del_name = valid;
+        del_name[64] &= 0x7F;
+        stamp_set_checksum(&mut del_name, 3);
+        let mut e = DuetosExfatDirEntry::default();
+        assert!(parse_file_dirent_set(&del_name, 0, 3, &mut e));
+        assert_eq!(e.ok, 0, "deleted FileName must be rejected");
+
+        // Truncated name (claims 20 UTF-16 units with only 1 FileName slot = 15 units).
+        let mut trunc_name = valid;
+        trunc_name[32 + 3] = 20;
+        stamp_set_checksum(&mut trunc_name, 3);
+        let mut e = DuetosExfatDirEntry::default();
+        assert!(parse_file_dirent_set(&trunc_name, 0, 3, &mut e));
+        assert_eq!(e.ok, 0, "truncated name must be rejected");
     }
 }

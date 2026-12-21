@@ -24,7 +24,7 @@
 #   - total `fs/fat32 : lookup` lines      (driver entry-point hits)
 #   - distinct path strings observed
 #   - any `mutex` parking / waking sentinels
-#   - any `inversion detected` lockdep warnings tagging fat32
+#   - lockdep gate verdict via tools/test/lockdep-pairs.sh --check
 #   - any non-deliberate `[E]` lines from fs/fat32
 #
 # Usage:
@@ -37,9 +37,9 @@
 #                   (default 4,sockets=1,cores=2,threads=2)
 #   DUETOS_TIMEOUT  outer wallclock cap (default secs * 6 + 90)
 #
-# Exit status: 0 if no non-deliberate [E] fs/fat32 lines AND no
-# new inversion (beyond the deliberate selftest-A/B pair); non-zero
-# otherwise.
+# Exit status: 0 if no non-deliberate [E] fs/fat32 lines AND
+# tools/test/lockdep-pairs.sh --check passes (no inversion pair, kind-cross
+# or class collision outside tools/test/lockdep-allowlist.txt); non-zero otherwise.
 #
 # Reusable rig (CLAUDE.md "Reusable Tooling"): re-run after any
 # fs/fat32 locking change to compare contention numbers.
@@ -98,28 +98,27 @@ lookup_count=$(grep -ac "fs/fat32 : lookup" "${LOG}" 2>/dev/null; true)
 distinct_paths=$(grep -aoE 'fs/fat32 : lookup[^"]+"[^"]+"' "${LOG}" \
                  | grep -oE '"[^"]+"' | sort -u | wc -l)
 mutex_wait=$(grep -ac "mutex.*wait\|MutexLock.*block\|waiter" "${LOG}" 2>/dev/null; true)
-inv_count=$(grep -ac "inversion detected" "${LOG}" 2>/dev/null; true)
-# A clean boot emits TWO "inversion detected" lines, both benign and
-# stably present: (1) the deliberate selftest-A/B lockdep self-test,
-# and (2) the documented global-held-stack false positive (see wiki
-# Roadmap "Lockdep held-set must be per-task"). boot-log-analyze
-# confirms this baseline is stable at 2. Deducting only 1 left a
-# phantom inversion and failed this gate on a clean kernel.
-expected_selftest_inv=2
-real_inv=$((inv_count - expected_selftest_inv))
-[ "$real_inv" -lt 0 ] && real_inv=0
+inv_count=$(grep -ac "lockdep : inversion detected" "${LOG}" 2>/dev/null; true)
+# Allowlist-based and shared with the CI gate. The old "subtract 2
+# baseline lines" was stale (a clean boot emits only the deliberate
+# self-test pair since the per-task held set landed) and hid one real
+# inversion.
+lockdep_rc=0
+lockdep_report=$(bash "${SCRIPT_DIR}/lockdep-pairs.sh" --check "${LOG}" 2>&1) || lockdep_rc=$?
 err_fat32=$(grep -acE '\[E\] .*fs/fat32' "${LOG}" 2>/dev/null; true)
 
 echo "  fs/fat32 lookup line-rate:      ${lookup_count} over ${SECS}s = $(( lookup_count / (SECS > 0 ? SECS : 1) ))/sec"
 echo "  distinct path strings:          ${distinct_paths}"
 echo "  mutex-block / waiter sentinels: ${mutex_wait}"
-echo "  lockdep inversions (real):      ${real_inv} (after subtracting 2 baseline self-test/known-FP)"
+echo "  lockdep inversion lines (raw):  ${inv_count}"
+echo "  lockdep gate:                   $([ "${lockdep_rc}" -eq 0 ] && echo clean || echo "FAIL rc=${lockdep_rc}")"
 echo "  fs/fat32 [E] lines:             ${err_fat32}"
 echo
 
-if [ "${err_fat32}" -gt 0 ] || [ "${real_inv}" -gt 0 ]; then
+if [ "${err_fat32}" -gt 0 ] || [ "${lockdep_rc}" -ne 0 ]; then
     echo "[fat32-concurrent] non-clean: investigate above counters"
-    grep -aE '\[E\] .*fs/fat32|inversion detected' "${LOG}" | head -5
+    printf '%s\n' "${lockdep_report}"
+    grep -aE '\[E\] .*fs/fat32' "${LOG}" | head -5
     exit 1
 fi
 

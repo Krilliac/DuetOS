@@ -36,6 +36,7 @@
 #include "subsystems/linux/fs_modify_notify.h"
 #include "subsystems/linux/io_uring_enter_args.h"
 #include "subsystems/linux/linux_exit_work.h"
+#include "subsystems/linux/linux_file_locks.h"
 #include "subsystems/linux/memfd_seal_rules.h"
 #include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_async_io.h"
@@ -2134,10 +2135,12 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
                             output_first_cluster = de.first_cluster;
                             output_size = de.size_bytes;
                             output_cluster_dirty = true;
-                            // The output file exists now: adopt its slot identity.
+                            // The output file exists now: adopt its slot
+                            // identity and migrate any PendingCreate locks.
                             output_object = de.slot_pos;
                             output_generation = de.slot_gen;
                             output_identity_dirty = true;
+                            LinuxFileLocksRekeyFat32(0u, output_snapshot.path, de.slot_pos, de.slot_gen);
                         }
                         output_metadata_dirty = true;
                     }

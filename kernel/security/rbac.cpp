@@ -850,13 +850,15 @@ namespace
 {
 
 constexpr u8 kRbacMagic[4] = {'D', 'R', 'B', 'C'};
-// v2 (2026-07-29): kCapPowerTune took kCapCount from 11 to 12, which
-// pushed the role record from 55 to 57 bytes and past the old 56-byte
-// envelope. The record widened to 64 (headroom to kCapCount == 15) and
-// the version bumped with it, so a v1 snapshot is REFUSED by
-// RbacImportSnapshot rather than silently mis-parsed with every
-// grace_seconds entry shifted. Re-export after upgrading.
-constexpr u32 kRbacSnapshotFormatVersion = 2;
+// v2 (2026-07-29): kCapPowerTune took kCapCount from 11 to 12; record widened
+// to 64 bytes (headroom to kCapCount == 15).
+// v3 (2026-12-21): kCapCount grew from 14 to 15, shifting `in_use` by +2 bytes.
+// Export always writes v3; import accepts v2 (14 grace slots, missing slot 14
+// defaults to RolePolicy::kUseDefault) and v3 (15 grace slots) without
+// silently widening any role's cap_mask.
+constexpr u32 kRbacSnapshotFormatVersionV2 = 2;
+constexpr u32 kRbacSnapshotV2GraceSlots = 14;
+constexpr u32 kRbacSnapshotFormatVersion = 3;
 constexpr u32 kRoleRecordBytes = rbac_internal::kRoleRecordBytes;
 constexpr u32 kMembershipRecordBytes = rbac_internal::kMembershipRecordBytes;
 constexpr u32 kSubHeaderBytes = rbac_internal::kSubHeaderBytes;
@@ -949,16 +951,18 @@ void EncodeRole(const Role& r, u8 out[kRoleRecordBytes])
     out[kRbacRoleNameMax + 8 + duetos::core::kCapCount * 2] = r.in_use ? 1u : 0u;
 }
 
-bool DecodeRole(const u8 in[kRoleRecordBytes], Role& r)
+bool DecodeRole(const u8 in[kRoleRecordBytes], u32 grace_slots, Role& r)
 {
+    if (grace_slots != duetos::core::kCapCount && grace_slots != kRbacSnapshotV2GraceSlots)
+        return false;
     r = Role{};
     for (u32 i = 0; i < kRbacRoleNameMax; ++i)
         r.name[i] = static_cast<char>(in[i]);
     r.name[kRbacRoleNameMax - 1] = '\0';
-    r.policy.cap_mask = LoadU64LE(in + kRbacRoleNameMax);
-    for (u32 c = 0; c < duetos::core::kCapCount; ++c)
+    PolicyInitDefaults(r.policy, LoadU64LE(in + kRbacRoleNameMax));
+    for (u32 c = 0; c < grace_slots; ++c)
         r.policy.grace_seconds[c] = LoadU16LE(in + kRbacRoleNameMax + 8 + c * 2);
-    r.in_use = in[kRbacRoleNameMax + 8 + duetos::core::kCapCount * 2] != 0;
+    r.in_use = in[kRbacRoleNameMax + 8 + grace_slots * 2] != 0;
     return !r.in_use || r.name[0] != '\0';
 }
 
@@ -1055,7 +1059,12 @@ bool ImportPlainPayload(const u8* payload, u32 payload_len)
         if (payload[i] != kRbacMagic[i])
             return false;
     const u32 ver = LoadU32LE(payload + 4);
-    if (ver != kRbacSnapshotFormatVersion)
+    u32 stored_grace_slots = 0;
+    if (ver == kRbacSnapshotFormatVersion)
+        stored_grace_slots = duetos::core::kCapCount;
+    else if (ver == kRbacSnapshotFormatVersionV2)
+        stored_grace_slots = kRbacSnapshotV2GraceSlots;
+    else
         return false;
     const u32 rc = LoadU32LE(payload + 8);
     const u32 rs = LoadU32LE(payload + 12);
@@ -1074,7 +1083,7 @@ bool ImportPlainPayload(const u8* payload, u32 payload_len)
     u32 off = kSubHeaderBytes;
     for (u32 i = 0; i < rc; ++i)
     {
-        if (!DecodeRole(payload + off, scratch_roles[i]))
+        if (!DecodeRole(payload + off, stored_grace_slots, scratch_roles[i]))
             return false;
         off += kRoleRecordBytes;
     }
@@ -1300,7 +1309,7 @@ void RbacSelfTest()
 //
 //   struct RbacSnapshotPayload {
 //     u8  magic[4];                 // 'D','R','B','C'
-//     u32 format_version;           // = 1
+//     u32 format_version;           // = kRbacSnapshotFormatVersion (3; imports v2)
 //     u32 role_count;
 //     u32 role_record_size;         // = kRoleRecordBytes (64)
 //     u32 membership_count;

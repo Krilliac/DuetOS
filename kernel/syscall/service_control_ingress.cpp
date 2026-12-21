@@ -5,6 +5,7 @@
 #include "arch/x86_64/traps.h"
 #include "mm/address_space.h"
 #include "mm/paging.h"
+#include "sync/lockdep.h"
 #include "syscall/error.h"
 #include "util/defer.h"
 #endif
@@ -582,6 +583,13 @@ ServiceControlIngressStatus ServiceControlIngressInitialize(ServiceControlIngres
 {
     if (state == nullptr)
         return ServiceControlIngressStatus::InvalidArgument;
+#if !defined(DUETOS_HOST_TEST)
+    // Assign the shared class before StateGuard acquires state->lock so
+    // lockdep tracks acquire and release under the same class.
+    sync::LockClass expected_class = sync::kLockClassUnclassified;
+    __atomic_compare_exchange_n(&state->lock.class_id, &expected_class, sync::kLockClassServiceControlIngress, false,
+                                __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+#endif
     StateGuard guard(*state);
     if (state->initialized == kServiceControlIngressInitializedMarker)
         return ServiceControlIngressStatus::AlreadyInitialized;
