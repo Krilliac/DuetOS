@@ -383,6 +383,7 @@ void TestDnsHardening()
 
     auto run_case = [&](const char* hostname, std::vector<u8> (*builder)(u16, const u8*, u32), Ipv4Address* res_out)
     {
+        NetDnsCacheFlush(); // each case is about one reply, not about what an earlier case left behind
         DnsResponderState st{builder, 0};
         g_tx.hook = DnsTxResponderHook;
         g_tx.hook_user = &st;

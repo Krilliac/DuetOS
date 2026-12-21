@@ -18973,3 +18973,14 @@ Rejected:
 - Out-of-order segments in heap buffers: an allocation in the receive path chosen by the peer, and a second copy.
 - A large fixed ring: 256 TCBs at 512 KiB is the whole kernel heap.
 - Growing on received bytes rather than bytes read: a peer could then grow the ring of an application that does not read.
+
+### DNS answer cache in the kernel client (2026-12-21, a-tcp-dns)
+
+- One cache for the system, filled only from validated plain-DNS answers, keyed by name, resolver and interface generation. See [Network Stack](../networking/Network-Stack.md).
+- Eight query slots; the same question from several callers is one query with one receipt per principal.
+
+Rejected:
+- A cache per process: most lookups come from short-lived kernel callers, and the timing leak it avoids says only that some program looked a name up.
+- Caching the CNAME target or additional records under their own names: they were not asked for, and accepting them is the classic poisoning path.
+- A second query with a new id for a repeated question: each open id is one more target for a forger.
+- Hooking the auth session-change callback: it has one owner (`security/grace.cpp`); the resolver compares the session generation instead.

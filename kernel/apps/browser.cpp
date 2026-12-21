@@ -2157,9 +2157,8 @@ bool ResolveHost(const char* host, net::Ipv4Address* out)
     u32 ticks_since_send = 0;
     for (u32 i = 0; i < kDnsBudgetTicks; ++i)
     {
-        sched::SchedSleepTicks(1);
+        const net::DnsResult r = net::NetDnsResultWait(receipt, 1);
         ++ticks_since_send;
-        const net::DnsResult r = net::NetDnsResultRead(receipt);
         if (r.resolved)
         {
             *out = r.ip;

@@ -103,8 +103,8 @@ class SocketOwnershipDnsReceiptContract(unittest.TestCase):
     def test_dns_callers_use_their_own_receipt(self) -> None:
         resolve = case_body(self.block, "kSockOpResolveA")
         self.assertIn("NetDnsQueryA(iface_index, config.dns, host, caller_pid, &receipt)", resolve)
-        self.assertIn("NetDnsResultRead(receipt)", resolve)
-        receiptless_read = re.compile(r"NetDnsResultRead\(\s*\)")
+        self.assertIn("NetDnsResultWait(receipt, 1)", resolve)
+        receiptless_read = re.compile(r"NetDnsResult(?:Read|Wait)\(\s*\)")
         receiptless_query = re.compile(r"NetDnsQueryA\([^;()]*(\([^;()]*\)[^;()]*)*\)")
         for rel in (
             "syscall/syscall.cpp",

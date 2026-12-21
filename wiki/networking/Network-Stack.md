@@ -150,7 +150,7 @@ releases it. Process teardown (`SocketReleaseByOwner`) drops only the
 exiting process's own native-handle reference, so a socket a forked child
 still holds survives its parent's exit. `kSockOpResolveA` starts its query
 with a `DnsQueryReceipt` owned by the caller's PID and reads only that
-receipt's answer; a superseded query is retried (bounded) instead of
+receipt's answer; a dropped query is retried (bounded) instead of
 returning another caller's IP. Host tests:
 `tests/host/test_net_socket_ownership_deep.cpp`; source contract:
 `tools/test/test-socket-ownership-dns-receipt-contract.py`.
@@ -351,8 +351,10 @@ See [Shell Commands](../reference/Shell-Commands.md) for the full list.
   Concurrent/restartable callers use `DnsQueryReceipt` and the exact-result
   overload: the receipt carries both interface generation and monotonic query
   transaction, so a later answer can never satisfy an older caller. It also
-  carries the owner (a PID, or `kDnsOwnerKernel`), and a superseded receipt
-  reads back `superseded = true` so its caller stops waiting at once.
+  carries the owner (a PID, or `kDnsOwnerKernel`), and a receipt that can
+  no longer get an answer reads back `superseded = true` so its caller stops
+  waiting at once. Parallel lookups and the answer cache are described under
+  [DNS lookups and cache](#dns-lookups-and-cache-netstackcpp-netdns_cachecpp).
   Every caller, including the browser's `ResolveHost` (which re-issues a
   superseded query at most 3 times inside its 5 s budget), uses the receipt
   API; the receipt-less `NetDnsQueryA(iface, ip, name)` / `NetDnsResultRead()`
@@ -614,6 +616,35 @@ not probe or announce and sends with the default IP TTL instead of 255. DoQ uses
 QUIC v1 connection per query (`DOQ_NO_ERROR` close on completion) with no 0-RTT, Retry, key-phase
 rotation, or connection migration; live internet DoQ interop against a public resolver is PROOF
 pending (see Design Decisions).
+
+## DNS lookups and cache (`net/stack.cpp`, `net/dns_cache.cpp`)
+
+Plain DNS lookups (step 5 above) run in `kDnsSlots = 8` query slots, each with its own random port
+and transaction id.
+
+- **Identical lookups share a query.** Every principal gets its own receipt, and only its owner can
+  read it. This also keeps one id and port per question, so asking repeatedly gives a forger no more
+  chances (RFC 5452 5). A lookup repeated after 1 s without an answer sends the same packet again.
+- **Fairness.** A process holds at most 4 slots; its fifth name replaces its own oldest lookup.
+- **Waiting.** `NetDnsResultWait` parks until the lookup is decided instead of polling every tick.
+- **"No such name"** (RCODE 3, or no A record, with AA or RA set) ends the wait at once:
+  `superseded` with `no_such_name`. A server failure is not an answer about the name.
+
+`DnsCache` keeps 128 names with up to 4 addresses that take turns. An entry belongs to a lower-case
+name, a resolver, and one generation of one interface. It is filled only by `DnsOnUdp`, after the
+source, port, id and question checks, with the addresses of the asked name or its CNAME chain; other
+records in the message are ignored. The TTL is the shortest of the chain, clamped to 5 s to 1 h; 0
+is not cached; "no such name" lasts 5 s. mDNS, DoH and DoQ answers are never cached, and the cache
+is consulted only after the policy chose plain DNS, so it cannot answer around strict DoH.
+
+It is emptied by a DHCP lease, an interface unbind, any `resolver` policy change, a change of login
+session (checked at the next lookup), and `resolver flush`. A query on the wire at that moment still
+reaches its caller but is not cached. `resolver cache` lists the names; both commands need the admin
+role, because the names tell which sites other users visited. Processes share the cache, so a
+process with network access can tell by timing that a name was looked up recently, not by whom.
+
+A successful forgery now lasts up to the TTL cap instead of one lookup. The checks a forger must
+pass are unchanged; `net_dns_cache` covers wrong source, port, id, question and late replies.
 
 ## RDP listener (`net/rdp_listener.cpp`, `net/rdp_listener_service.cpp`)
 

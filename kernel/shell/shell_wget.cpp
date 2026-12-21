@@ -189,10 +189,9 @@ bool ResolveHost(const char* host, duetos::net::Ipv4Address* out_ip)
         return false;
     for (u32 i = 0; i < 200; ++i)
     {
-        duetos::sched::SchedSleepTicks(1);
-        const auto r = duetos::net::NetDnsResultRead(receipt);
+        const auto r = duetos::net::NetDnsResultWait(receipt, 1);
         if (r.superseded)
-            return false; // another lookup replaced ours; its answer is not ours
+            return false; // no such name, or our query was dropped
         if (r.resolved)
         {
             *out_ip = r.ip;

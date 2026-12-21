@@ -637,13 +637,12 @@ PingResult NetPingRead();
 // -------------------------------------------------------------------
 // DNS client (RFC 1035 subset — A-record queries only).
 //
-// Single in-flight query at a time. `NetDnsQueryA` sends a UDP
-// packet to the configured resolver and registers an ephemeral
-// port callback; the RX path parses the answer section for the
-// first A-record + stashes it. `NetDnsResultRead(receipt)` polls the
-// resolution state of exactly the caller's own query: a later query
-// supersedes an earlier one (its reader sees `superseded` and should
-// re-query), and can never hand its answer to the earlier caller.
+// `NetDnsQueryA` answers from the cache (net/dns_cache.h) or sends a
+// UDP packet to the configured resolver from its own random port; the
+// RX path validates the reply and stores its addresses. Up to
+// kDnsSlots queries run at once and identical ones share a packet.
+// `NetDnsResultRead(receipt)` reads exactly the caller's own lookup
+// and `NetDnsResultWait(receipt, ticks)` sleeps until it is decided.
 // -------------------------------------------------------------------
 
 inline constexpr u32 kDnsMaxName = 253;
@@ -652,11 +651,13 @@ struct DnsResult
 {
     bool resolved;
     Ipv4Address ip;
-    // True when the receipt's query is no longer the current one (a later
-    // query replaced it, it failed, or its interface was rebound): its
-    // answer will never be published, so a poller should stop waiting and
-    // re-query instead of timing out.
+    // True when no answer will ever come for this receipt: the name does not
+    // exist, other lookups pushed the query out, it failed, or its interface
+    // was rebound. A poller should stop waiting; asking again is allowed and,
+    // for a name that does not exist, costs no packet.
     bool superseded;
+    // With `superseded`: the resolver said that the name has no address.
+    bool no_such_name = false;
 };
 
 /// Owner tag for kernel-internal DNS callers (shell, smoke, TLS revocation).
@@ -668,11 +669,22 @@ inline constexpr u64 kDnsOwnerKernel = 0;
 /// the monotonic transaction id prevents a later query on the same binding
 /// from satisfying an earlier caller; the owner ties the answer to the
 /// principal that asked, so a receipt carrying another owner reads nothing.
+/// A lookup decided without a packet (literal, DoH, cache) carries its result
+/// in the receipt, so it takes no query slot.
+enum class DnsReceiptKind : u8
+{
+    Query = 0,  ///< the answer is, or will be, in the query slot of `transaction`
+    Answered,   ///< `answer` is final
+    NoSuchName, ///< cached "no such name"
+};
+
 struct DnsQueryReceipt
 {
     NetInterfaceBinding binding;
     u64 transaction;
     u64 owner;
+    DnsReceiptKind kind = DnsReceiptKind::Query;
+    Ipv4Address answer = {};
 };
 
 inline constexpr DnsQueryReceipt kInvalidDnsQueryReceipt{kInvalidNetInterfaceBinding, 0, kDnsOwnerKernel};
@@ -730,6 +742,27 @@ void NetDnsSetRouteHook(DnsRouteFn fn);
 /// returns an unresolved result and can never expose another caller's
 /// answer; `superseded` tells the caller its query will never complete.
 DnsResult NetDnsResultRead(DnsQueryReceipt receipt);
+
+/// NetDnsResultRead that first waits up to `max_ticks` for the lookup to be
+/// decided. Task context, no locks held. Returns early if the task is killed.
+DnsResult NetDnsResultWait(DnsQueryReceipt receipt, u64 max_ticks);
+
+/// Forget every cached answer. Answers to queries already on the wire still
+/// reach their callers but are not cached. Called when the network
+/// configuration, the resolver policy or the login session changes.
+void NetDnsCacheFlush();
+
+/// One cached name, for the shell listing.
+struct DnsCacheView
+{
+    char name[kDnsMaxName + 1];
+    u32 addr_count; ///< 0 = "no such name"
+    Ipv4Address addrs[4];
+    u32 ttl_secs;
+};
+
+/// Copy cache slot `index`; false when it holds nothing. `*out_slots` (optional) receives the number of slots.
+bool NetDnsCacheRead(u32 index, DnsCacheView* out, u32* out_slots);
 
 // -------------------------------------------------------------------
 // NTP client (RFC 5905 subset — one-shot Transmit Timestamp read).
@@ -798,7 +831,8 @@ NtpResult NetNtpResultRead(NtpQueryReceipt receipt);
 // but we always emit one for peers that require it).
 // -------------------------------------------------------------------
 
-inline constexpr u32 kUdpBindingsMax = 8;
+// DHCP, NTP and other kernel services, plus one ephemeral port per DNS query slot.
+inline constexpr u32 kUdpBindingsMax = 16;
 
 using UdpRxFn = void (*)(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, const void* payload, u64 len);
 

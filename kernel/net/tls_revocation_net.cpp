@@ -86,13 +86,14 @@ bool ResolveIpv4(const char* host, Ipv4Address* out)
         return false;
     for (u64 i = 0; i < kDnsPollTicks; ++i)
     {
-        sched::SchedSleepTicks(1);
-        const DnsResult r = NetDnsResultRead(receipt);
+        const DnsResult r = NetDnsResultWait(receipt, 1);
         if (r.resolved)
         {
             *out = r.ip;
             return true;
         }
+        if (r.superseded)
+            return false;
     }
     return false;
 }
