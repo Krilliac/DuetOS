@@ -994,6 +994,7 @@ void TestRamVolChmodStores()
         g_fd = core::Process::LinuxFd{};
         g_fd.state = 2;
         g_fd.vfs_backing = core::Process::kLinuxFdBackingRamVol;
+        g_fd.vfs_object = fs::RamVolNodeIdOf("/tmp/m");
         std::strcpy(g_fd.path, "/tmp/m");
         std::strcpy(g_fd.times_path, "/tmp/m");
         EXPECT_EQ(DoFchmod(3, 0640), 0);

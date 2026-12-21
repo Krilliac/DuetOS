@@ -143,7 +143,26 @@ and `kernel/net/nfs.cpp`. Both follow the same rules:
 - Reads and writes go in 32 KiB chunks. A chunk that fails after earlier
   chunks moved gives a short result (the bytes that moved); -1 only when
   nothing moved. `VfsWriteNode` commits `offset + rc` to quota for any
-  `rc >= 0`.
+  `rc >= 0` through the shared `VfsQuotaIsEnforced` / `VfsQuotaLockForWrite` /
+  `VfsQuotaReserveLocked` / `VfsQuotaFinishWrite` / `VfsQuotaWriteGuard`
+  helpers (per-volume `g_vfs_quota_locks` buckets serialize enforced
+  live-size read -> reserve -> mutate -> commit; lock order:
+  `position_lock -> g_linux_append_mutex -> g_vfs_quota_locks[slot] -> leaf`).
+  Wired into Linux `WriteRegularAcquired` (RamVol, DuetFS, FAT32),
+  `OpenCanonicalPath` `O_TRUNC` (RamVol), `DoTruncate` (RamVol), `DoFallocate`
+  (RamVol, FAT32), and `DoFtruncate` (RamVol, DuetFS, FAT32); returning
+  `-EDQUOT` / `-ENOSPC` on pre-write rejection, failing closed (`-EIO`) if
+  `duetfs_node_size` fails while quota is enforced, aborting on backend error,
+  logging non-`Ok` commit/abort statuses via `KLOG_WARN_V`, and releasing
+  blocks on short write or shrink. Pinned FAT32 fds (`vfs_object != 0`) never
+  fall back to `Fat32LookupPath` on a retired slot (`-ENOENT`).
+  `GAP:` RamVol and FAT32 carry no per-file owner UID so quota charges and
+  releases bill the calling process's `fs_uid` (`uid 0` when unavailable);
+  `QuotaBridgeRegisterMount` still has no boot-time/shell provisioning caller
+  outside `QuotaBridgeSelfTest`; `DoTruncate` DuetFS/FAT32 branches and Win32
+  `file_route.cpp` write/truncate paths are not yet wired; and
+  create/unlink/chown inode hooks (`QuotaPreCreate`/`QuotaOnUnlink`/
+  `QuotaOnChown`) remain unwired.
 - NFS writes ask for `FILE_SYNC` and count a chunk only when the reply's
   `committed` is `FILE_SYNC` (RFC 1813 3.3.7 requires it); an `UNSTABLE` or
   `DATA_SYNC` reply ends the write there.

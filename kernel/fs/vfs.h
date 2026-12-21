@@ -260,6 +260,81 @@ i64 VfsReadNode(const VfsNode& file_node, u64 offset, u8* out_buf, usize max_byt
 /// written, or `-1` on error / read-only / unsupported backend.
 i64 VfsWriteNode(const VfsNode& file_node, u64 offset, const u8* data, usize len);
 
+/// Two-phase quota write reservation state shared between `VfsWriteNode` and
+/// the live regular-file mutation paths (`syscall_io.cpp`, `syscall_file.cpp`,
+/// `syscall_fs_mut.cpp`). Defined here without including `fs/quota_bridge.h`
+/// or `sched/sched.h` to avoid circular headers.
+///
+/// Lock order (when enforced):
+///   `position_lock` -> `g_linux_append_mutex` -> `g_vfs_quota_locks[slot]`
+///   -> leaf/backend locks (`g_bridge_lock`, `g_quota_lock`, `g_ram_lock`,
+///   DuetFS / FAT32 / SMB2 / NFS mutexes).
+struct VfsQuotaWriteState
+{
+    u32 volume_id;
+    u32 uid;
+    u32 block_size;
+    u32 lock_slot;
+    u64 reserved_blocks;
+    u64 reserved_inodes;
+    u64 now_tick;
+    bool lock_held;
+    bool active;
+};
+
+/// True iff `(backend, handle)` has an active, enforced binding in QuotaBridge.
+bool VfsQuotaIsEnforced(VfsBackend backend, u32 handle);
+
+/// Acquire the per-volume quota mutation mutex iff `(backend, handle)` is
+/// bound and enforced (re-checked under the mutex). Returns true with
+/// `out_state->lock_held == true` when enforced; returns false with no lock
+/// held when unbound or unenforced. Caller must read live `old_size_bytes`
+/// strictly AFTER this returns true, then call `VfsQuotaReserveLocked` and
+/// settle with `VfsQuotaFinishWrite` (or `VfsQuotaWriteGuard`).
+bool VfsQuotaLockForWrite(VfsBackend backend, u32 handle, VfsQuotaWriteState* out_state);
+
+/// Reserve quota growth for a write/truncate while holding the lock acquired
+/// by `VfsQuotaLockForWrite`. Charges caller `fs_uid` (GAP: RamVol and FAT32
+/// store no per-file owner UID). Returns `0` when allowed, or a negative POSIX
+/// errno (`-EDQUOT`, `-ENOSPC`, `-ENOENT`, `-EINVAL`, etc.).
+i64 VfsQuotaReserveLocked(const core::Process* proc, u64 old_size_bytes, u64 new_size_bytes, VfsQuotaWriteState* state);
+
+/// Settle a reservation and release any lock held in `*state`. When
+/// `succeeded` is false, aborts and rolls back all reserved blocks; otherwise
+/// reconciles `final_size_bytes` against `old_size_bytes` (releasing unused
+/// blocks on short write or shrink). Logs non-Ok commit/abort statuses instead
+/// of discarding them. Safe and idempotent on unlocked/inactive state.
+i64 VfsQuotaFinishWrite(VfsQuotaWriteState* state, bool succeeded, u64 final_size_bytes, u64 old_size_bytes);
+
+/// RAII wrapper around `VfsQuotaWriteState` guaranteeing lock release and
+/// reservation abort on any early exit.
+class VfsQuotaWriteGuard
+{
+  public:
+    VfsQuotaWriteGuard() = default;
+    ~VfsQuotaWriteGuard() { (void)VfsQuotaFinishWrite(&state_, false, 0u, 0u); }
+
+    VfsQuotaWriteGuard(const VfsQuotaWriteGuard&) = delete;
+    VfsQuotaWriteGuard& operator=(const VfsQuotaWriteGuard&) = delete;
+    VfsQuotaWriteGuard(VfsQuotaWriteGuard&&) = delete;
+    VfsQuotaWriteGuard& operator=(VfsQuotaWriteGuard&&) = delete;
+
+    bool Lock(VfsBackend backend, u32 handle) { return VfsQuotaLockForWrite(backend, handle, &state_); }
+    bool Locked() const { return state_.lock_held; }
+    i64 Reserve(const core::Process* proc, u64 old_size_bytes, u64 new_size_bytes)
+    {
+        return VfsQuotaReserveLocked(proc, old_size_bytes, new_size_bytes, &state_);
+    }
+    i64 Commit(u64 final_size_bytes, u64 old_size_bytes)
+    {
+        return VfsQuotaFinishWrite(&state_, true, final_size_bytes, old_size_bytes);
+    }
+    i64 Abort() { return VfsQuotaFinishWrite(&state_, false, 0u, 0u); }
+
+  private:
+    VfsQuotaWriteState state_{};
+};
+
 /// Extract the next `/`-delimited path component starting at `*cursor` into
 /// `out_comp[0..kVfsNameMax]` (always NUL-terminated). Skips redundant `/`
 /// separators. On end-of-string, writes `out_comp[0] = '\0'`, sets

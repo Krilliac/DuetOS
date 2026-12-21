@@ -746,11 +746,16 @@ struct RamNode
     u32 map_refs;         // page-cache mappings holding the id (RamVolNodeAcquire / Release)
     bool orphan;          // unlinked while mapped: out of the tree, data kept until the last release
     u16 mode;             // permission bits (07777 mask); RamVolChmod / RamVolMode
+    u32 child_count;      // immediate children count (Dir only)
+    u64 charged_bytes;    // node (+ symlink target) quota bytes charged to g_ram_used_bytes
 };
+
+static_assert(kRamVolNodeQuotaBytes >= sizeof(RamNode), "kRamVolNodeQuotaBytes must cover RamNode");
 
 constinit RamNode* g_ram_root = nullptr;
 constinit u64 g_ram_quota_bytes = 0;
-constinit u64 g_ram_used_bytes = 0; // sum of backing-frame bytes
+constinit u64 g_ram_used_bytes = 0; // sum of backing-frame + node metadata bytes
+constinit u32 g_ram_node_count = 0; // total live nodes (incl. orphans and bootstrap dirs)
 constinit bool g_ram_inited = false;
 constinit sync::SpinLock g_ram_lock{};
 // Next RamNode::id. Under g_ram_lock. Starts at 1 (0 = "no node"); a u64
@@ -823,8 +828,30 @@ RamNode* RamChildLookup(RamNode* dir, const char* name, u64 name_len)
     return nullptr;
 }
 
-RamNode* RamAllocNode(RamKind kind, const char* name, u64 name_len, RamNode* parent)
+RamNode* RamAllocNode(RamKind kind, const char* name, u64 name_len, RamNode* parent, bool charge_quota = true,
+                      u64 extra_quota_bytes = 0)
 {
+    if (g_ram_node_count >= kRamVolMaxNodes)
+    {
+        return nullptr;
+    }
+    if (parent != nullptr && parent->child_count >= kRamVolMaxDirChildren)
+    {
+        return nullptr;
+    }
+    u64 charge = 0;
+    if (charge_quota)
+    {
+        if (extra_quota_bytes > (~u64(0)) - kRamVolNodeQuotaBytes)
+        {
+            return nullptr;
+        }
+        charge = kRamVolNodeQuotaBytes + extra_quota_bytes;
+        if (g_ram_used_bytes > g_ram_quota_bytes || charge > g_ram_quota_bytes - g_ram_used_bytes)
+        {
+            return nullptr;
+        }
+    }
     auto* n = static_cast<RamNode*>(mm::KMalloc(sizeof(RamNode)));
     if (n == nullptr)
     {
@@ -845,12 +872,20 @@ RamNode* RamAllocNode(RamKind kind, const char* name, u64 name_len, RamNode* par
     n->map_refs = 0;
     n->orphan = false;
     n->mode = RamVolDefaultMode(kind == RamKind::Dir, kind == RamKind::Symlink);
+    n->child_count = 0;
+    n->charged_bytes = charge;
     n->id_next = RamIdBucket(n->id);
     RamIdBucket(n->id) = n;
+    ++g_ram_node_count;
+    if (charge_quota)
+    {
+        g_ram_used_bytes += charge;
+    }
     if (parent != nullptr)
     {
         n->sibling = parent->child;
         parent->child = n;
+        ++parent->child_count;
     }
     return n;
 }
@@ -1018,6 +1053,10 @@ void RamUnlinkChild(RamNode* parent, RamNode* victim)
     if (*pp == victim)
     {
         *pp = victim->sibling;
+        if (parent->child_count > 0)
+        {
+            --parent->child_count;
+        }
     }
 }
 
@@ -1086,6 +1125,18 @@ void RamDestroyNodeLocked(RamNode* n)
         }
     }
     RamFreeFrames(n);
+    if (n->charged_bytes <= g_ram_used_bytes)
+    {
+        g_ram_used_bytes -= n->charged_bytes;
+    }
+    else
+    {
+        g_ram_used_bytes = 0;
+    }
+    if (g_ram_node_count > 0)
+    {
+        --g_ram_node_count;
+    }
     mm::KFree(n);
 }
 
@@ -1254,17 +1305,19 @@ void RamVolInit(uptr mb_info_phys)
     }
     g_ram_quota_bytes = quota;
     g_ram_used_bytes = 0;
-    g_ram_root = RamAllocNode(RamKind::Dir, "", 0, nullptr);
+    g_ram_node_count = 0;
+    g_ram_root = RamAllocNode(RamKind::Dir, "", 0, nullptr, false);
     g_ram_inited = (g_ram_root != nullptr);
     if (g_ram_inited)
     {
-        // Directory skeleton for services.
-        RamNode* run = RamAllocNode(RamKind::Dir, "run", 3, g_ram_root);
+        // Directory skeleton for services (exempt from byte quota so init
+        // still succeeds if ramfs-mib clamps to 0 on a tiny box).
+        RamNode* run = RamAllocNode(RamKind::Dir, "run", 3, g_ram_root, false);
         if (run != nullptr)
         {
-            RamAllocNode(RamKind::Dir, "lock", 4, run);
+            RamAllocNode(RamKind::Dir, "lock", 4, run, false);
         }
-        RamAllocNode(RamKind::Dir, "tmp", 3, g_ram_root);
+        RamAllocNode(RamKind::Dir, "tmp", 3, g_ram_root, false);
         KLOG_INFO_2V("fs/ramvol", "online", "quota_mib", quota / (1024ull * 1024ull), "free_mib",
                      free_bytes / (1024ull * 1024ull));
     }
@@ -1287,10 +1340,23 @@ bool RamVolMkdir(const char* path)
     return RamAllocNode(RamKind::Dir, leaf, leaf_len, parent) != nullptr;
 }
 
-bool RamVolCreate(const char* path)
+bool RamVolCreate(const char* path, u64* node_out)
 {
+    if (node_out != nullptr)
+    {
+        *node_out = 0;
+    }
     sync::SpinLockRecursiveGuard g(g_ram_lock);
-    return RamFileForWrite(path) != nullptr;
+    RamNode* f = RamFileForWrite(path);
+    if (f == nullptr)
+    {
+        return false;
+    }
+    if (node_out != nullptr)
+    {
+        *node_out = f->id;
+    }
+    return true;
 }
 
 RamVolCreateStatus RamVolCreateExclusive(const char* path, u64* node_out)
@@ -1450,6 +1516,195 @@ i64 RamVolReadNode(const char* path_hint, u64 node_id, u64 offset, void* buf, u6
     return RamReadFileLocked(f, offset, buf, len);
 }
 
+i64 RamVolWriteFileNode(u64 node_id, u64 offset, const void* buf, u64 len, bool append, u64* end_out, u64* old_size_out)
+{
+    if (end_out != nullptr)
+    {
+        *end_out = 0;
+    }
+    if (old_size_out != nullptr)
+    {
+        *old_size_out = 0;
+    }
+    if (len > 0 && buf == nullptr)
+    {
+        return -1;
+    }
+    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    RamNode* f = RamResolveNode(node_id);
+    if (f == nullptr)
+    {
+        return kRamVolNodeGone;
+    }
+    if (f->sealed)
+    {
+        return kRamVolNodeSealed;
+    }
+    if (old_size_out != nullptr)
+    {
+        *old_size_out = f->size;
+    }
+    if (len == 0)
+    {
+        if (end_out != nullptr)
+        {
+            *end_out = append ? f->size : offset;
+        }
+        return 0;
+    }
+    const u64 write_off = append ? f->size : offset;
+    const i64 wrote = RamWriteFileLocked(f, write_off, buf, len);
+    if (wrote >= 0 && end_out != nullptr)
+    {
+        *end_out = write_off + static_cast<u64>(wrote);
+    }
+    return wrote;
+}
+
+namespace
+{
+bool RamTruncateFileLocked(RamNode* f, u64 new_size)
+{
+    u32 need = 0;
+    u64 checked_size = 0;
+    if (!RamVolCheckedWriteRange(0, new_size, g_ram_quota_bytes, &need, &checked_size))
+    {
+        return false;
+    }
+    if (need < f->frame_count)
+    {
+        for (u32 k = need; k < f->frame_count; ++k)
+        {
+            mm::FreeFrame(f->frames[k]);
+            g_ram_used_bytes -= kRamFrameBytes;
+        }
+        f->frame_count = need;
+    }
+    else if (need > f->frame_count)
+    {
+        if (!RamEnsureFrames(f, need))
+        {
+            return false;
+        }
+    }
+    if (new_size < f->size && need > 0)
+    {
+        const u64 tail = new_size % kRamFrameBytes;
+        if (tail != 0 && need - 1 < f->frame_count)
+        {
+            auto* fv = static_cast<u8*>(mm::PhysToVirt(f->frames[need - 1]));
+            if (fv != nullptr)
+            {
+                for (u64 b = tail; b < kRamFrameBytes; ++b)
+                {
+                    fv[b] = 0;
+                }
+            }
+        }
+    }
+    f->size = new_size;
+    return true;
+}
+} // namespace
+
+bool RamVolTruncateNode(u64 node_id, u64 new_size, i64* err_out, u64* old_size_out)
+{
+    if (err_out != nullptr)
+    {
+        *err_out = 0;
+    }
+    if (old_size_out != nullptr)
+    {
+        *old_size_out = 0;
+    }
+    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    RamNode* f = RamResolveNode(node_id);
+    if (f == nullptr)
+    {
+        if (err_out != nullptr)
+        {
+            *err_out = kRamVolNodeGone;
+        }
+        return false;
+    }
+    if (f->sealed)
+    {
+        if (err_out != nullptr)
+        {
+            *err_out = kRamVolNodeSealed;
+        }
+        return false;
+    }
+    if (old_size_out != nullptr)
+    {
+        *old_size_out = f->size;
+    }
+    if (!RamTruncateFileLocked(f, new_size))
+    {
+        if (err_out != nullptr)
+        {
+            *err_out = -1;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool RamVolStatNode(u64 node_id, u64* size_out, bool* is_dir_out, bool* sealed_out, u32* mode_out)
+{
+    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    const RamNode* f = RamResolveNode(node_id);
+    if (f == nullptr)
+    {
+        return false;
+    }
+    if (size_out != nullptr)
+    {
+        *size_out = f->size;
+    }
+    if (is_dir_out != nullptr)
+    {
+        *is_dir_out = false;
+    }
+    if (sealed_out != nullptr)
+    {
+        *sealed_out = f->sealed;
+    }
+    if (mode_out != nullptr)
+    {
+        *mode_out = f->mode;
+    }
+    return true;
+}
+
+bool RamVolChmodNode(u64 node_id, u32 mode, i64* err_out)
+{
+    if (err_out != nullptr)
+    {
+        *err_out = 0;
+    }
+    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    RamNode* f = RamResolveNode(node_id);
+    if (f == nullptr)
+    {
+        if (err_out != nullptr)
+        {
+            *err_out = kRamVolNodeGone;
+        }
+        return false;
+    }
+    if (f->sealed)
+    {
+        if (err_out != nullptr)
+        {
+            *err_out = kRamVolNodeSealed;
+        }
+        return false;
+    }
+    f->mode = static_cast<u16>(mode & kRamVolModePermMask);
+    return true;
+}
+
 i64 RamVolAppend(const char* path, const void* buf, u64 len)
 {
     sync::SpinLockRecursiveGuard g(g_ram_lock);
@@ -1486,29 +1741,10 @@ bool RamVolTruncate(const char* path, u64 new_size, u64* node_out)
     {
         return false;
     }
-    u32 need = 0;
-    u64 checked_size = 0;
-    if (!RamVolCheckedWriteRange(0, new_size, g_ram_quota_bytes, &need, &checked_size))
+    if (!RamTruncateFileLocked(f, new_size))
     {
         return false;
     }
-    if (need < f->frame_count)
-    {
-        for (u32 k = need; k < f->frame_count; ++k)
-        {
-            mm::FreeFrame(f->frames[k]);
-            g_ram_used_bytes -= kRamFrameBytes;
-        }
-        f->frame_count = need;
-    }
-    else if (need > f->frame_count)
-    {
-        if (!RamEnsureFrames(f, need))
-        {
-            return false;
-        }
-    }
-    f->size = new_size;
     if (node_out != nullptr)
     {
         *node_out = f->id;
@@ -1597,9 +1833,11 @@ RamVolRenameStatus RamExchangeLocked(RamNode* a, RamNode* b)
     a->parent = b_parent;
     a->sibling = b_parent->child;
     b_parent->child = a;
+    ++b_parent->child_count;
     b->parent = a_parent;
     b->sibling = a_parent->child;
     a_parent->child = b;
+    ++a_parent->child_count;
     return RamVolRenameStatus::Ok;
 }
 
@@ -1679,6 +1917,10 @@ RamVolRenameStatus RamVolRenameExLocked(const char* src_path, const char* dst_pa
     {
         return RamVolRenameStatus::Invalid; // cannot move directory into its own subtree
     }
+    if (dst_existing == nullptr && dst_parent != src->parent && dst_parent->child_count >= kRamVolMaxDirChildren)
+    {
+        return RamVolRenameStatus::NoSpace;
+    }
     if (dst_existing != nullptr)
     {
         if (dst_existing == g_ram_root)
@@ -1718,6 +1960,7 @@ RamVolRenameStatus RamVolRenameExLocked(const char* src_path, const char* dst_pa
     src->parent = dst_parent;
     src->sibling = dst_parent->child;
     dst_parent->child = src;
+    ++dst_parent->child_count;
     return RamVolRenameStatus::Ok;
 }
 } // namespace
@@ -1746,9 +1989,15 @@ bool RamVolSymlink(const char* path, const char* target)
     {
         return false;
     }
+    RamNode* n = RamAllocNode(RamKind::Symlink, leaf, leaf_len, parent, true, tlen + 1);
+    if (n == nullptr)
+    {
+        return false;
+    }
     auto* copy = static_cast<char*>(mm::KMalloc(tlen + 1));
     if (copy == nullptr)
     {
+        RamUndoCreateLocked(n);
         return false;
     }
     for (u64 i = 0; i < tlen; ++i)
@@ -1756,12 +2005,6 @@ bool RamVolSymlink(const char* path, const char* target)
         copy[i] = target[i];
     }
     copy[tlen] = '\0';
-    RamNode* n = RamAllocNode(RamKind::Symlink, leaf, leaf_len, parent);
-    if (n == nullptr)
-    {
-        mm::KFree(copy);
-        return false;
-    }
     n->symlink_target = copy;
     n->size = tlen;
     return true;
@@ -1813,6 +2056,15 @@ bool RamVolSeal(const char* path)
 
 bool RamVolStat(const char* path, u64* size_out, bool* is_dir_out, bool* sealed_out)
 {
+    return RamVolStatWithNode(path, size_out, is_dir_out, sealed_out, nullptr);
+}
+
+bool RamVolStatWithNode(const char* path, u64* size_out, bool* is_dir_out, bool* sealed_out, u64* node_out)
+{
+    if (node_out != nullptr)
+    {
+        *node_out = 0;
+    }
     sync::SpinLockRecursiveGuard g(g_ram_lock);
     RamNode* n = RamWalk(path, false, nullptr, nullptr);
     if (n == nullptr)
@@ -1830,6 +2082,10 @@ bool RamVolStat(const char* path, u64* size_out, bool* is_dir_out, bool* sealed_
     if (sealed_out != nullptr)
     {
         *sealed_out = n->sealed;
+    }
+    if (node_out != nullptr)
+    {
+        *node_out = (n->kind == RamKind::File) ? n->id : 0;
     }
     return true;
 }

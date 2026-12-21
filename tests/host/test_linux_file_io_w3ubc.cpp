@@ -386,6 +386,22 @@ bool RamVolStat(const char*, u64* size_out, bool* is_dir_out, bool* sealed_out)
     *sealed_out = false;
     return true;
 }
+bool RamVolStatNode(u64 node_id, u64* size_out, bool* is_dir_out, bool* sealed_out, u32* mode_out)
+{
+    if (node_id == 0)
+        return false;
+    const u64 seen = g_ram.size();
+    RaceWindow(); // another appender may run between this probe and the write
+    if (size_out != nullptr)
+        *size_out = seen;
+    if (is_dir_out != nullptr)
+        *is_dir_out = false;
+    if (sealed_out != nullptr)
+        *sealed_out = false;
+    if (mode_out != nullptr)
+        *mode_out = 0644u;
+    return true;
+}
 i64 RamVolWrite(const char*, u64 offset, const void* buf, u64 len, u64* node_out)
 {
     ++g_ram_writes;
@@ -393,6 +409,37 @@ i64 RamVolWrite(const char*, u64 offset, const void* buf, u64 len, u64* node_out
     if (node_out != nullptr)
         *node_out = 7;
     return static_cast<i64>(len);
+}
+i64 RamVolWriteFileNode(u64 node_id, u64 offset, const void* buf, u64 len, bool append, u64* end_out, u64* old_size_out)
+{
+    if (node_id == 0)
+        return kRamVolNodeGone;
+    ++g_ram_writes;
+    if (old_size_out != nullptr)
+        *old_size_out = g_ram.size();
+    const u64 write_off = append ? g_ram.size() : offset;
+    WriteAt(&g_ram, write_off, buf, len);
+    if (end_out != nullptr)
+        *end_out = write_off + len;
+    return static_cast<i64>(len);
+}
+bool VfsQuotaIsEnforced(VfsBackend, u32)
+{
+    return false;
+}
+bool VfsQuotaLockForWrite(VfsBackend, u32, VfsQuotaWriteState* out_state)
+{
+    if (out_state != nullptr)
+        *out_state = VfsQuotaWriteState{};
+    return false;
+}
+i64 VfsQuotaReserveLocked(const core::Process*, u64, u64, VfsQuotaWriteState*)
+{
+    return 0;
+}
+i64 VfsQuotaFinishWrite(VfsQuotaWriteState*, bool, u64, u64)
+{
+    return 0;
 }
 const MountEntry* VfsMountResolve(const char*, const char**)
 {
@@ -509,6 +556,12 @@ extern "C" u32 duetfs_lookup(const Device*, const u8*, usize, LookupResult* out)
     out->node_id = g_duet_node;
     out->size_bytes = static_cast<u32>(g_duet.size());
     out->child_count = 0;
+    return kStatusOk;
+}
+extern "C" u32 duetfs_node_size(const Device*, u32, u32* out_size_bytes)
+{
+    if (out_size_bytes != nullptr)
+        *out_size_bytes = static_cast<u32>(g_duet.size());
     return kStatusOk;
 }
 extern "C" u32 duetfs_write_at(const Device*, u32, u32 offset, const void* src, usize src_max, usize* out_written)
@@ -808,6 +861,7 @@ void OpenRamVol(u32 fd, u32 flags)
 {
     g_fds[fd].state = 2;
     g_fds[fd].backing = core::Process::kLinuxFdBackingRamVol;
+    g_fds[fd].vfs_object = 7;
     g_fds[fd].status_flags = flags;
     g_fds[fd].path = "/tmp/log";
 }

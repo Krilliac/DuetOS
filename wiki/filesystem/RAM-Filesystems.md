@@ -205,6 +205,33 @@ Create, write and mode rules:
   and the other `Exists`. `NotFound` covers a bad name or a missing /
   non-directory parent. Both Linux `open(O_CREAT|O_EXCL)` (`syscall_file.cpp`)
   and Win32 `SYS_FILE_CREATE` (`file_route.cpp`) call it directly.
+- **Node-addressed Linux fd operations.** Open Linux RamVol regular-file
+  descriptors capture the file's node id in `vfs_object` at open time
+  (`RamVolCreateExclusive` `node_out`, `RamVolCreate` `node_out`, or
+  single-lock `RamVolStatWithNode`) and route read,
+  write (including atomic `O_APPEND`), `lseek(SEEK_END)`, `fstat`, `fchmod`,
+  `ftruncate`, `fallocate`, and cgroup read pre-clamps through
+  `RamVolReadNode`, `RamVolWriteFileNode`, `RamVolStatNode`,
+  `RamVolChmodNode`, and `RamVolTruncateNode` (leaving `RamVolWriteNode`
+  in-place-only for mmap writeback). A rename or recreate under the old path
+  never redirects an open fd. `GAP:` unlinked-while-open retention still
+  requires `RamVolNodeAcquire`/`RamVolNodeRelease` hooks in
+  `kernel/proc/linux_ofd_pool.h`, Win32 `Win32FileHandle` (`file_route.cpp`)
+  stays path-based without a node-id field, and `linux_file_mmap.cpp` still
+  calls `RamVolNodeAcquire(ctx->snap.path)`.
+- **Metadata quota and caps.** Every post-init RamVol node charges
+  `kRamVolNodeQuotaBytes` (256 B, plus `target_len + 1` for symlinks) to
+  `g_ram_used_bytes` and refunds it in `RamDestroyNodeLocked`. `RamVolInit`'s
+  four bootstrap skeleton directories (`/`, `/run`, `/run/lock`, `/tmp`) are
+  exempt so init succeeds if `ramfs-mib` clamps to 0. Hard caps bound total
+  live nodes (`kRamVolMaxNodes = 4096`) and immediate children per directory
+  (`kRamVolMaxDirChildren = 1024`; cross-dir rename into a full directory
+  returns `RamVolRenameStatus::NoSpace` / `-ENOSPC`, while `RENAME_EXCHANGE`
+  keeps both counts unchanged).
+- **Shrink zeroing.** Shrinking a file through `RamVolTruncate` or
+  `RamVolTruncateNode` (`RamTruncateFileLocked`) frees dropped whole frames
+  and zeroes `[new_size % 4096, 4096)` in the retained partial last frame so
+  subsequent regrows or writes past EOF never expose stale tail bytes.
 - **Failed writes roll back.** A write or grow that runs out of frames
   part-way frees the frames it took, so the file keeps exactly its old
   frames and quota charge (`RamEnsureFrames`). A `RamVolWrite` /

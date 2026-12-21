@@ -10109,3 +10109,35 @@ host_kernel_function(authz_time_sampling proc/process.cpp "bool ProcessCapsGrant
 host_kernel_function(authz_time_sampling proc/process.cpp "CapSet ProcessCapsDisableMask" ats_process_disable_mask)
 host_kernel_function(authz_time_sampling proc/process.cpp "CapSet ProcessCapsDropMask" ats_process_drop_mask)
 host_kernel_function(authz_time_sampling proc/process.cpp "i32 RecordFsWriteCheckLevel" ats_record_fs_write_level)
+
+# LG-ramvol-vfs-quota: S12 (RamNode + symlink-target quota charging & caps),
+# S17/B21 (shrink zeroes partial last frame), B10 (node-id-pinned Linux RamVol
+# fds), and B49/U9 (QuotaBridge enforced on live Linux write/fallocate/ftruncate).
+add_host_test(ramvol_vfs_quota_lg)
+target_compile_definitions(test_ramvol_vfs_quota_lg PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_ramvol_vfs_quota_lg
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/quota_bridge.cpp"
+)
+target_link_libraries(test_ramvol_vfs_quota_lg PRIVATE Threads::Threads)
+host_kernel_function(ramvol_vfs_quota_lg fs/vfs.cpp "bool VfsQuotaIsEnforced" rvq_vfs_quota_enforced)
+host_kernel_function(ramvol_vfs_quota_lg fs/vfs.cpp "bool VfsQuotaLockForWrite" rvq_vfs_quota_lock)
+host_kernel_function(ramvol_vfs_quota_lg fs/vfs.cpp "i64 VfsQuotaReserveLocked" rvq_vfs_quota_reserve)
+host_kernel_function(ramvol_vfs_quota_lg fs/vfs.cpp "i64 VfsQuotaFinishWrite" rvq_vfs_quota_finish)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_io.cpp "i64 FinishRegularIo" rvq_finish_io)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_io.cpp "i64 FinishRegularWrite" rvq_finish_write)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_io.cpp "bool LinuxRegularWriteClamp" rvq_write_clamp)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_io.cpp "i64 WriteRegularAcquired" rvq_write_regular)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_io.cpp "i64 DoLseek" rvq_do_lseek)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_io.cpp "i64 DoFallocate" rvq_do_fallocate)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "void FillStatRaw" rvq_fill_stat_raw)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "u32 LinuxDirFdPerm" rvq_dir_fd_perm)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "static bool FillStatFromSnapshotUntimed" rvq_fill_stat_snap_untimed)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "bool LinuxFillStatFromSnapshot" rvq_fill_stat_snap)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "i64 LinuxReadRegularVfsBytes" rvq_read_backing)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_file.cpp "i64 OpenCanonicalPath" rvq_open_canon)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_fs_mut.cpp "i64 DoTruncate" rvq_do_truncate)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_fs_mut.cpp "i64 DoFtruncate" rvq_do_ftruncate)
+host_kernel_function(ramvol_vfs_quota_lg subsystems/linux/syscall_fs_mut.cpp "i64 DoFchmod" rvq_do_fchmod)

@@ -286,6 +286,24 @@ bool VfsMapPathForProcess(const core::Process*, const char*, u64, VfsBackendTarg
 {
     return false;
 }
+bool VfsQuotaIsEnforced(VfsBackend, u32)
+{
+    return false;
+}
+bool VfsQuotaLockForWrite(VfsBackend, u32, VfsQuotaWriteState* out_state)
+{
+    if (out_state != nullptr)
+        *out_state = VfsQuotaWriteState{};
+    return false;
+}
+i64 VfsQuotaReserveLocked(const core::Process*, u64, u64, VfsQuotaWriteState*)
+{
+    return 0;
+}
+i64 VfsQuotaFinishWrite(VfsQuotaWriteState*, bool, u64, u64)
+{
+    return 0;
+}
 // Legacy path-only publisher (the pre-fix sites used it): no volume.
 void FsWatchPublish(const char* path, u32 mask)
 {
@@ -443,6 +461,17 @@ extern "C" u32 duetfs_rename_noreplace(const Device* dev, const u8* old_path, us
         return kStatusNameExists;
     FakeRename(t, DuetPath(old_path), DuetPath(new_path));
     return kStatusOk;
+}
+extern "C" u32 duetfs_node_size(const Device* dev, u32 node_id, u32* out_size_bytes)
+{
+    for (const auto& kv : DuetTree(dev))
+        if (kv.second.slot == node_id)
+        {
+            if (out_size_bytes != nullptr)
+                *out_size_bytes = static_cast<u32>(kv.second.size);
+            return kStatusOk;
+        }
+    return kStatusNotFound;
 }
 extern "C" u32 duetfs_truncate(const Device* dev, u32 node_id, u32 new_size)
 {
@@ -1034,6 +1063,7 @@ void TestDoFtruncate()
     g_fd3 = core::Process::LinuxFd{};
     g_fd3.state = 2;
     g_fd3.vfs_backing = core::Process::kLinuxFdBackingRamVol;
+    g_fd3.vfs_object = fs::RamVolNodeIdOf("/tmp/ftrunc_ram");
     std::strncpy(g_fd3.path, "/tmp/ftrunc_ram", sizeof(g_fd3.path) - 1);
     std::strncpy(g_fd3.times_path, "/r.txt", sizeof(g_fd3.times_path) - 1);
     EXPECT_EQ(DoFtruncate(3, 2), 0);

@@ -1056,7 +1056,11 @@ i64 LinuxReadRegularVfsBytes(core::Process* p, const core::Process::LinuxFd& sna
     {
         if (fs::routing::IsKernelPrivateRamVolPath(snap.path))
             return kEACCES;
-        const i64 got = fs::RamVolRead(snap.path, offset, kernel_dst, len);
+        if (snap.vfs_object == 0)
+            return kEIO;
+        const i64 got = fs::RamVolReadNode(snap.path, snap.vfs_object, offset, kernel_dst, len);
+        if (got == fs::kRamVolNodeGone)
+            return kENOENT;
         return (got < 0) ? kEIO : got;
     }
 
@@ -1249,13 +1253,15 @@ static bool FillStatFromSnapshotUntimed(core::Process* p, const core::Process::L
             return true;
         case core::Process::kLinuxFdBackingRamVol:
         {
+            if (snap.vfs_object == 0)
+                return false;
             u64 live_size = snap.size;
             bool is_dir = false;
             bool sealed = false;
-            (void)fs::RamVolStat(snap.path, &live_size, &is_dir, &sealed);
-            u32 perm = fs::RamVolDefaultMode(is_dir, false);
-            (void)fs::RamVolMode(snap.path, &perm);
-            FillStatRaw(out_stat_144, 0x300ull, (is_dir ? 0x4000u : 0x8000u) | perm, live_size, 0, 3);
+            u32 perm = fs::RamVolDefaultMode(false, false);
+            if (!fs::RamVolStatNode(snap.vfs_object, &live_size, &is_dir, &sealed, &perm))
+                return false;
+            FillStatRaw(out_stat_144, snap.vfs_object, (is_dir ? 0x4000u : 0x8000u) | perm, live_size, 0, 3);
             return true;
         }
         case core::Process::kLinuxFdBackingRamfs:
@@ -1739,9 +1745,10 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 return kELOOP;
 
             u64 sz = 0;
+            u64 ram_node_id = 0;
             bool is_dir = false;
             bool sealed = false;
-            bool exists = fs::RamVolStat(mapped.backend_path, &sz, &is_dir, &sealed);
+            bool exists = fs::RamVolStatWithNode(mapped.backend_path, &sz, &is_dir, &sealed, &ram_node_id);
             if (!exists)
             {
                 if ((flags & kO_CREAT) == 0)
@@ -1761,8 +1768,8 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 if ((flags & kO_EXCL) != 0)
                 {
                     // One RamVol lock hold: a file another task created since
-                    // the RamVolStat above is EEXIST, never adopted.
-                    const fs::RamVolCreateStatus cst = fs::RamVolCreateExclusive(mapped.backend_path, nullptr);
+                    // the RamVolStatWithNode above is EEXIST, never adopted.
+                    const fs::RamVolCreateStatus cst = fs::RamVolCreateExclusive(mapped.backend_path, &ram_node_id);
                     if (cst == fs::RamVolCreateStatus::Exists)
                         return kEEXIST;
                     if (cst == fs::RamVolCreateStatus::NotFound)
@@ -1770,9 +1777,10 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                     if (cst != fs::RamVolCreateStatus::Created)
                         return kENOMEM;
                 }
-                else if (!fs::RamVolCreate(mapped.backend_path))
+                else
                 {
-                    return kEIO;
+                    if (!fs::RamVolCreate(mapped.backend_path, &ram_node_id))
+                        return kEIO;
                 }
                 sz = 0;
                 is_dir = false;
@@ -1795,6 +1803,8 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
             }
             if ((flags & kO_DIRECTORY) != 0)
                 return kENOTDIR;
+            if (ram_node_id == 0)
+                return kENOENT;
 
             const bool open_canary = ::duetos::security::CanaryMatchesPath(mapped.backend_path);
             if ((flags & kO_TRUNC) != 0)
@@ -1811,11 +1821,29 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 }
                 if (::duetos::security::PersistenceCheck(mapped.backend_path, "open-O_TRUNC"))
                     return kEACCES;
-                u64 ram_node = 0;
-                if (!fs::RamVolTruncate(mapped.backend_path, 0, &ram_node))
-                    return kEIO;
+                fs::VfsQuotaWriteGuard q_guard{};
+                if (q_guard.Lock(fs::VfsBackend::RamVol, 0u))
+                {
+                    u64 q_old = 0;
+                    bool q_dir = false;
+                    bool q_sealed = false;
+                    if (!fs::RamVolStatNode(ram_node_id, &q_old, &q_dir, &q_sealed))
+                        return kENOENT;
+                    if (const i64 q_err = q_guard.Reserve(p, q_old, 0u); q_err < 0)
+                        return q_err;
+                }
+                i64 trunc_err = 0;
+                u64 rv_old_sz = 0;
+                if (!fs::RamVolTruncateNode(ram_node_id, 0, &trunc_err, &rv_old_sz))
+                {
+                    (void)q_guard.Abort();
+                    return (trunc_err == fs::kRamVolNodeGone)     ? kENOENT
+                           : (trunc_err == fs::kRamVolNodeSealed) ? kEROFS
+                                                                  : kEIO;
+                }
+                (void)q_guard.Commit(0u, rv_old_sz);
                 fs::PageCacheNoteBackingTruncate(
-                    fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0), mapped.backend_path,
+                    fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node_id, 0), mapped.backend_path,
                     0);
                 sz = 0;
                 LinuxFileTimesNoteWrite(p, canon, LinuxNowFiletime());
@@ -1824,6 +1852,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
             core::Process::LinuxFd payload{};
             payload.state = 2;
             payload.vfs_backing = core::Process::kLinuxFdBackingRamVol;
+            payload.vfs_object = ram_node_id;
             if (open_canary)
                 payload.flags = core::Process::kLinuxFdFlagCanary;
             payload.size = static_cast<u32>(sz);

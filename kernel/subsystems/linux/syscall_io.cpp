@@ -295,16 +295,17 @@ i64 ReadRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* a
         u64 charge_bytes = to_read;
         if (snapshot.vfs_backing == core::Process::kLinuxFdBackingRamVol)
         {
+            if (snapshot.vfs_object == 0)
+                return FinishRegularIo(&guard, acquired, kEIO);
             u64 live_size = 0;
             bool is_dir = false;
             bool sealed = false;
-            if (fs::RamVolStat(snapshot.path, &live_size, &is_dir, &sealed))
-            {
-                if (offset >= live_size)
-                    return FinishRegularIo(&guard, acquired, 0);
-                if (charge_bytes > live_size - offset)
-                    charge_bytes = live_size - offset;
-            }
+            if (!fs::RamVolStatNode(snapshot.vfs_object, &live_size, &is_dir, &sealed))
+                return FinishRegularIo(&guard, acquired, kENOENT);
+            if (offset >= live_size)
+                return FinishRegularIo(&guard, acquired, 0);
+            if (charge_bytes > live_size - offset)
+                charge_bytes = live_size - offset;
         }
         else if (snapshot.vfs_backing == core::Process::kLinuxFdBackingFat32)
         {
@@ -610,63 +611,61 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
 
     const bool append = force_append || (!positioned && (status_flags & kOAppend) != 0);
     const LinuxAppendSection append_section(append);
+    fs::VfsQuotaWriteGuard q_guard{};
 
     u64 size = snapshot.size;
-    if (snapshot.vfs_backing == core::Process::kLinuxFdBackingRamVol)
-    {
-        u64 live_size = size;
-        bool is_dir = false;
-        bool sealed = false;
-        if (fs::RamVolStat(snapshot.path, &live_size, &is_dir, &sealed))
-            size = live_size;
-    }
-    else if (append && snapshot.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
-    {
-        // Only an append needs the live end (a path lookup; a positioned
-        // DuetFS write addresses the node directly and keeps the mirror).
-        u64 live_size = size;
-        if (LinuxDuetFsLiveSize(process, snapshot, &live_size))
-            size = live_size;
-    }
-    // FAT32: name the file by its directory slot + slot generation, never by
-    // the fd's first-cluster / size mirrors -- a truncate or regrow through
-    // another description changes both (the identity stays). The live entry
-    // supplies them; a path that names another file now fails closed.
-    fs::fat32::DirEntry fat_live{};
-    const bool fat_have_live = snapshot.vfs_backing == core::Process::kLinuxFdBackingFat32 && snapshot.vfs_object != 0;
-    if (fat_have_live)
-    {
-        if (!fs::Fat32LiveEntryFor(fs::fat32::Fat32Volume(snapshot.vfs_volume), snapshot.path, snapshot.vfs_object,
-                                   snapshot.vfs_generation, &fat_live))
-            return FinishRegularIo(&guard, acquired, kEIO);
-        size = fat_live.size_bytes;
-    }
     u64 offset = position;
     if (!positioned && !core::LinuxFdIoGuardGetOffset(&guard, &offset))
         return FinishRegularIo(&guard, acquired, kEBADF);
-    if (append)
-        offset = size;
-    if (snapshot.vfs_backing == core::Process::kLinuxFdBackingFat32 && offset > size)
-        return FinishRegularIo(&guard, acquired, kEINVAL);
 
-    if (!LinuxRegularWriteClamp(offset, &to_copy, kLinuxMaxFileEnd))
-        return FinishRegularIo(&guard, acquired, kEFBIG);
+    fs::fat32::DirEntry fat_live{};
+    const bool fat_have_live = snapshot.vfs_backing == core::Process::kLinuxFdBackingFat32 && snapshot.vfs_object != 0;
 
     if (snapshot.vfs_backing == core::Process::kLinuxFdBackingRamVol)
     {
         if (fs::routing::IsKernelPrivateRamVolPath(snapshot.path))
             return FinishRegularIo(&guard, acquired, kEACCES);
-        u64 ram_node = 0;
-        const i64 rc = fs::RamVolWrite(snapshot.path, offset, kbuf, to_copy, &ram_node);
-        if (rc < 0)
+        if (snapshot.vfs_object == 0)
             return FinishRegularIo(&guard, acquired, kEIO);
+        // Acquire per-volume quota lock BEFORE reading live size so concurrent
+        // writes / truncates never compute deltas from a stale pre-size.
+        (void)q_guard.Lock(fs::VfsBackend::RamVol, 0u);
+        u64 live_size = size;
+        bool is_dir = false;
+        bool sealed = false;
+        if (!fs::RamVolStatNode(snapshot.vfs_object, &live_size, &is_dir, &sealed))
+            return FinishRegularIo(&guard, acquired, kENOENT);
+        size = live_size;
+        if (append)
+            offset = size;
+        if (!LinuxRegularWriteClamp(offset, &to_copy, kLinuxMaxFileEnd))
+            return FinishRegularIo(&guard, acquired, kEFBIG);
+        const u64 q_old = size;
+        const u64 q_new = (offset + to_copy > q_old) ? (offset + to_copy) : q_old;
+        if (q_guard.Locked())
+        {
+            if (const i64 q_err = q_guard.Reserve(process, q_old, q_new); q_err < 0)
+                return FinishRegularIo(&guard, acquired, q_err);
+        }
+        u64 ram_end = 0;
+        u64 ram_old_sz = 0;
+        const i64 rc =
+            fs::RamVolWriteFileNode(snapshot.vfs_object, offset, kbuf, to_copy, append, &ram_end, &ram_old_sz);
+        if (rc < 0)
+        {
+            (void)q_guard.Abort();
+            const i64 err = (rc == fs::kRamVolNodeGone) ? kENOENT : (rc == fs::kRamVolNodeSealed) ? kEROFS : kEIO;
+            return FinishRegularIo(&guard, acquired, err);
+        }
         const u64 written = static_cast<u64>(rc);
         io_reconciler.actual = written;
-        // Keep file mmaps coherent, by the node the write reached (a path
-        // lookup now could already name another file).
-        fs::PageCacheNoteBackingWrite(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
-                                      snapshot.path, offset, kbuf, written);
-        const u64 final_end = offset + written;
+        const u64 final_end = (append && ram_end >= written) ? ram_end : (offset + written);
+        const u64 write_off = (append && ram_end >= written) ? (ram_end - written) : offset;
+        (void)q_guard.Commit((final_end > ram_old_sz) ? final_end : ram_old_sz, ram_old_sz);
+        // Keep file mmaps coherent by the fd's pinned node id.
+        fs::PageCacheNoteBackingWrite(
+            fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, snapshot.vfs_object, 0), snapshot.path,
+            write_off, kbuf, written);
         core::LinuxFdRegularMetadataCommit commit{};
         commit.update_size = final_end > size;
         commit.size = static_cast<u32>(commit.update_size ? final_end : size);
@@ -690,6 +689,36 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         // A retired node id may belong to another file now: never write it.
         if (fs::duetfs::DuetFsNodeGeneration(snapshot.vfs_volume, snapshot.first_cluster) != snapshot.vfs_generation)
             return FinishRegularIo(&guard, acquired, kEIO);
+        (void)q_guard.Lock(fs::VfsBackend::DuetFs, snapshot.vfs_volume);
+        u64 q_old = size;
+        if (q_guard.Locked())
+        {
+            // Fail closed when live size cannot be queried under enforced quota.
+            u32 live_duet_sz = 0;
+            if (fs::duetfs::duetfs_node_size(&dev, snapshot.first_cluster, &live_duet_sz) != fs::duetfs::kStatusOk)
+                return FinishRegularIo(&guard, acquired, kEIO);
+            q_old = live_duet_sz;
+            if (append)
+                size = live_duet_sz;
+        }
+        else if (append)
+        {
+            // Only an append needs the live end (a positioned DuetFS write
+            // addresses the node directly and keeps the mirror).
+            u64 live_size = size;
+            if (LinuxDuetFsLiveSize(process, snapshot, &live_size))
+                size = live_size;
+        }
+        if (append)
+            offset = size;
+        if (!LinuxRegularWriteClamp(offset, &to_copy, kLinuxMaxFileEnd))
+            return FinishRegularIo(&guard, acquired, kEFBIG);
+        if (q_guard.Locked())
+        {
+            const u64 q_new = (offset + to_copy > q_old) ? (offset + to_copy) : q_old;
+            if (const i64 q_err = q_guard.Reserve(process, q_old, q_new); q_err < 0)
+                return FinishRegularIo(&guard, acquired, q_err);
+        }
         // LinuxRegularWriteClamp above already bounds offset + to_copy by
         // kMaxFileBytes (the u32 on-disk size), and to_copy <= kLinuxIoMax
         // is within one FFI transfer, so the narrowing below is exact.
@@ -697,18 +726,22 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         usize duet_written = 0;
         const u32 st = fs::duetfs::duetfs_write_at(&dev, snapshot.first_cluster, static_cast<u32>(offset), kbuf,
                                                    static_cast<usize>(to_copy), &duet_written);
-        if (st == fs::duetfs::kStatusHoleTooLarge)
-            return FinishRegularIo(&guard, acquired, kEFBIG); // hole past EOF over the fill cap
-        if (st == fs::duetfs::kStatusNoSpaceExtents)
-            return FinishRegularIo(&guard, acquired, kEFBIG); // the file cannot grow further
-        if (st == fs::duetfs::kStatusNoSpaceData)
-            return FinishRegularIo(&guard, acquired, kENOSPC);
         if (st != fs::duetfs::kStatusOk)
+        {
+            (void)q_guard.Abort();
+            if (st == fs::duetfs::kStatusHoleTooLarge)
+                return FinishRegularIo(&guard, acquired, kEFBIG); // hole past EOF over the fill cap
+            if (st == fs::duetfs::kStatusNoSpaceExtents)
+                return FinishRegularIo(&guard, acquired, kEFBIG); // the file cannot grow further
+            if (st == fs::duetfs::kStatusNoSpaceData)
+                return FinishRegularIo(&guard, acquired, kENOSPC);
             return FinishRegularIo(&guard, acquired, kEIO);
+        }
         const u64 written = static_cast<u64>(duet_written);
         io_reconciler.actual = written;
-        LinuxPageCacheNoteWrite(snapshot, offset, kbuf, written); // keep file mmaps coherent
         const u64 final_end = offset + written;
+        (void)q_guard.Commit((final_end > q_old) ? final_end : q_old, q_old);
+        LinuxPageCacheNoteWrite(snapshot, offset, kbuf, written); // keep file mmaps coherent
         core::LinuxFdRegularMetadataCommit commit{};
         commit.update_size = final_end > size;
         commit.size = static_cast<u32>(commit.update_size ? final_end : size);
@@ -726,6 +759,38 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         return FinishRegularIo(&guard, acquired, kEIO);
     if (fs::fat32::Fat32VolumeIsReadOnly(volume))
         return FinishRegularIo(&guard, acquired, kEROFS);
+
+    (void)q_guard.Lock(fs::VfsBackend::Fat32, snapshot.vfs_volume);
+    // FAT32: name the file by its directory slot + slot generation, never by
+    // the fd's first-cluster / size mirrors -- a truncate or regrow through
+    // another description changes both (the identity stays). The live entry
+    // supplies them; a path that names another file now fails closed.
+    if (fat_have_live)
+    {
+        if (!fs::Fat32LiveEntryFor(volume, snapshot.path, snapshot.vfs_object, snapshot.vfs_generation, &fat_live))
+            return FinishRegularIo(&guard, acquired, kEIO);
+        size = fat_live.size_bytes;
+    }
+    else if (q_guard.Locked() && (snapshot.flags & core::Process::kLinuxFdFlagPendingCreate) == 0)
+    {
+        fs::fat32::DirEntry live{};
+        if (!fs::fat32::Fat32LookupPath(volume, snapshot.path, &live))
+            return FinishRegularIo(&guard, acquired, kENOENT);
+        size = live.size_bytes;
+    }
+    if (append)
+        offset = size;
+    if (offset > size)
+        return FinishRegularIo(&guard, acquired, kEINVAL);
+    if (!LinuxRegularWriteClamp(offset, &to_copy, kLinuxMaxFileEnd))
+        return FinishRegularIo(&guard, acquired, kEFBIG);
+
+    if (q_guard.Locked())
+    {
+        const u64 fat_q_new = (offset + to_copy > size) ? (offset + to_copy) : size;
+        if (const i64 q_err = q_guard.Reserve(process, size, fat_q_new); q_err < 0)
+            return FinishRegularIo(&guard, acquired, q_err);
+    }
 
     // Live chain resolved above (fat_live) for slot-identified fds.
     const bool have_live = fat_have_live;
@@ -756,11 +821,16 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         // the pending-create and offset > size handling.
         const i64 count = fs::fat32::Fat32WriteInPlace(volume, &entry, offset, kbuf, in_bounds_len);
         if (count < 0)
+        {
+            (void)q_guard.Abort();
             return FinishRegularIo(&guard, acquired, kEIO);
+        }
         written = static_cast<u64>(count);
         if (written < in_bounds_len)
         {
-            if (!positioned && !core::LinuxFdIoGuardSetOffset(&guard, offset + written))
+            const u64 partial_end = offset + written;
+            (void)q_guard.Commit((partial_end > size) ? partial_end : size, size);
+            if (!positioned && !core::LinuxFdIoGuardSetOffset(&guard, partial_end))
                 return FinishRegularWrite(process, &guard, acquired, written, kEBADF);
             return FinishRegularWrite(process, &guard, acquired, written, static_cast<i64>(written));
         }
@@ -815,8 +885,13 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         }
         if (count < 0)
         {
+            const u64 partial_end = offset + written;
+            if (written > 0)
+                (void)q_guard.Commit((partial_end > size) ? partial_end : size, size);
+            else
+                (void)q_guard.Abort();
             io_reconciler.actual = written;
-            if (!positioned && !core::LinuxFdIoGuardSetOffset(&guard, offset + written))
+            if (!positioned && !core::LinuxFdIoGuardSetOffset(&guard, partial_end))
                 return FinishRegularWrite(process, &guard, acquired, written, kEBADF);
             const i64 result = written != 0 ? static_cast<i64>(written) : kEIO;
             return FinishRegularWrite(process, &guard, acquired, written, result);
@@ -825,8 +900,9 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
     }
 
     io_reconciler.actual = written;
-    LinuxPageCacheNoteWrite(noted, offset, kbuf, written); // keep file mmaps coherent
     const u64 final_end = offset + written;
+    (void)q_guard.Commit((final_end > size) ? final_end : size, size);
+    LinuxPageCacheNoteWrite(noted, offset, kbuf, written); // keep file mmaps coherent
     core::LinuxFdRegularMetadataCommit commit{};
     if (clear_pending_create)
     {
@@ -1548,10 +1624,13 @@ i64 DoLseek(u64 fd, i64 offset, u64 whence)
         }
         else if (snapshot.vfs_backing == core::Process::kLinuxFdBackingRamVol)
         {
+            if (snapshot.vfs_object == 0)
+                return FinishRegularIo(&guard, &acquired, kEIO);
             u64 live_size = snapshot.size;
             bool is_dir = false;
             bool sealed = false;
-            (void)fs::RamVolStat(snapshot.path, &live_size, &is_dir, &sealed);
+            if (!fs::RamVolStatNode(snapshot.vfs_object, &live_size, &is_dir, &sealed))
+                return FinishRegularIo(&guard, &acquired, kENOENT);
             base = live_size;
         }
         else if (snapshot.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
@@ -2468,23 +2547,73 @@ i64 DoFallocate(u64 fd, u64 mode, u64 offset, u64 len)
         return FinishRegularIo(&guard, &acquired, kEFBIG);
     if (snapshot.vfs_backing == core::Process::kLinuxFdBackingRamVol)
     {
-        u64 ram_node = 0;
-        if (fs::routing::IsKernelPrivateRamVolPath(snapshot.path) ||
-            !fs::RamVolTruncate(snapshot.path, want_end, &ram_node))
+        if (fs::routing::IsKernelPrivateRamVolPath(snapshot.path) || snapshot.vfs_object == 0)
             return FinishRegularIo(&guard, &acquired, kEIO);
-        // By the node truncated; the shared note below has no RamVol node
-        // id (the fd names the file by path) and is a no-op for RamVol.
-        fs::PageCacheNoteBackingTruncate(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
-                                         snapshot.path, want_end);
+        fs::VfsQuotaWriteGuard q_guard{};
+        (void)q_guard.Lock(fs::VfsBackend::RamVol, 0u);
+        u64 q_old = snapshot.size;
+        bool is_dir = false;
+        bool sealed = false;
+        if (!fs::RamVolStatNode(snapshot.vfs_object, &q_old, &is_dir, &sealed))
+            return FinishRegularIo(&guard, &acquired, kENOENT);
+        if (want_end <= q_old)
+            return FinishRegularIo(&guard, &acquired, 0);
+        if (q_guard.Locked())
+        {
+            if (const i64 q_err = q_guard.Reserve(p, q_old, want_end); q_err < 0)
+                return FinishRegularIo(&guard, &acquired, q_err);
+        }
+        i64 rv_err = 0;
+        u64 rv_old_sz = 0;
+        if (!fs::RamVolTruncateNode(snapshot.vfs_object, want_end, &rv_err, &rv_old_sz))
+        {
+            (void)q_guard.Abort();
+            const i64 err = (rv_err == fs::kRamVolNodeGone)     ? kENOENT
+                            : (rv_err == fs::kRamVolNodeSealed) ? kEROFS
+                                                                : kEIO;
+            return FinishRegularIo(&guard, &acquired, err);
+        }
+        (void)q_guard.Commit(want_end, rv_old_sz);
+        fs::PageCacheNoteBackingTruncate(
+            fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, snapshot.vfs_object, 0), snapshot.path,
+            want_end);
     }
     else
     {
         const auto* v = ::duetos::fs::fat32::Fat32Volume(snapshot.vfs_volume);
         if (v == nullptr)
             return FinishRegularIo(&guard, &acquired, kENOENT);
-        const i64 rc = ::duetos::fs::fat32::Fat32TruncateAtPath(v, snapshot.path, want_end);
+        fs::VfsQuotaWriteGuard q_guard{};
+        u64 q_old = snapshot.size;
+        if (q_guard.Lock(fs::VfsBackend::Fat32, snapshot.vfs_volume))
+        {
+            fs::fat32::DirEntry live{};
+            if (snapshot.vfs_object != 0)
+            {
+                // Pinned fd: never fall back to path lookup on a retired slot.
+                if (!fs::fat32::Fat32EntryAtSlot(v, snapshot.vfs_object, snapshot.vfs_generation, &live))
+                    return FinishRegularIo(&guard, &acquired, kENOENT);
+            }
+            else if (!fs::fat32::Fat32LookupPath(v, snapshot.path, &live))
+            {
+                return FinishRegularIo(&guard, &acquired, kENOENT);
+            }
+            q_old = live.size_bytes;
+            if (want_end <= q_old)
+                return FinishRegularIo(&guard, &acquired, 0);
+            if (const i64 q_err = q_guard.Reserve(p, q_old, want_end); q_err < 0)
+                return FinishRegularIo(&guard, &acquired, q_err);
+        }
+        const i64 rc =
+            (snapshot.vfs_object != 0)
+                ? ::duetos::fs::fat32::Fat32TruncateAtSlot(v, snapshot.vfs_object, snapshot.vfs_generation, want_end)
+                : ::duetos::fs::fat32::Fat32TruncateAtPath(v, snapshot.path, want_end);
         if (rc < 0)
+        {
+            (void)q_guard.Abort();
             return FinishRegularIo(&guard, &acquired, kEIO);
+        }
+        (void)q_guard.Commit(want_end, q_old);
     }
     LinuxPageCacheNoteTruncate(snapshot, want_end); // grown: mapped readers see the zeroed tail
 
