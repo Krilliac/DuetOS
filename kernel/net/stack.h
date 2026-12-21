@@ -410,6 +410,12 @@ struct ArpEntry
 /// caller's dereference.
 bool ArpLookup(u32 iface_index, Ipv4Address ip, ArpEntry* out_entry);
 
+/// Boot self-test of the ARP receive-to-cache path: binds a temporary
+/// interface (slot 2), feeds it a synthetic reply, checks the cache and
+/// unbinds. Returns true when the path behaved. NetStackInit runs it once;
+/// slot 2 must be vacant. Task context.
+bool ArpCacheSelfTest();
+
 /// Insert / refresh an ARP entry. Overwrites the matching slot if
 /// present; otherwise evicts the oldest entry on the same iface.
 void ArpInsert(u32 iface_index, Ipv4Address ip, MacAddress mac);
