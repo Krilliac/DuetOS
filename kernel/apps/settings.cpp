@@ -450,8 +450,8 @@ void RebindSettingsBounds(u32 cx, u32 cy, u32 cw, u32 ch)
     const u32 total_gaps = (kTabBtnCount > 1U) ? ((kTabBtnCount - 1U) * kTabBtnGap) : 0U;
     const u32 avail_w = (strip_w > 2U * kTabPadX + total_gaps) ? (strip_w - 2U * kTabPadX - total_gaps) : 0U;
     const u32 fitted_w = (kTabBtnCount > 0U && avail_w > 0U) ? (avail_w / kTabBtnCount) : kTabBtnW;
-    const u32 tab_w = (fitted_w < kTabBtnW) ? ((fitted_w >= 26U) ? fitted_w : 26U)
-                                            : ((fitted_w <= 48U) ? fitted_w : 48U);
+    const u32 tab_w =
+        (fitted_w < kTabBtnW) ? ((fitted_w >= 26U) ? fitted_w : 26U) : ((fitted_w <= 48U) ? fitted_w : 48U);
     const u32 tab_y = cy + 2U;
     const u32 tab_h = (kTabStripH > 4U) ? (kTabStripH - 4U) : kTabStripH;
     for (u32 i = 0; i < kTabBtnCount; ++i)

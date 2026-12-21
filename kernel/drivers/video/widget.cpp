@@ -306,6 +306,10 @@ bool WidgetCursorOverButton(u32 cx, u32 cy)
         {
             continue;
         }
+        if (b.owner != kWindowInvalid && WindowTopmostAt(cx, cy) != b.owner)
+        {
+            continue;
+        }
         if (cx >= bx && cx < bx + b.w && cy >= by && cy < by + b.h)
         {
             return true;
@@ -3326,8 +3330,9 @@ void WindowDrawAllOrdered()
         u32 title_pixel_w = 0;
         const u32 ttscale_raw = th.title_text_scale;
         const u32 ttscale = (ttscale_raw == 0) ? 1u : ttscale_raw;
-        const ChromeTextRole title_role =
-            (th.font_kind == Theme::FontKind::Bitmap8x8 && ttscale <= 1u) ? ChromeTextRole::Body : ChromeTextRole::Title;
+        const ChromeTextRole title_role = (th.font_kind == Theme::FontKind::Bitmap8x8 && ttscale <= 1u)
+                                              ? ChromeTextRole::Body
+                                              : ChromeTextRole::Title;
         const u32 title_h_px = ChromeTextRoleHeight(title_role);
         const u32 tbh_eff_for_title = EffectiveTitleHeight(drawn);
         const u32 title_y = drawn.y + ((tbh_eff_for_title > title_h_px) ? (tbh_eff_for_title - title_h_px) / 2u : 0u);

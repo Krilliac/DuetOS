@@ -1988,7 +1988,10 @@ void TaskbarRedraw()
     // selected (TTF Title vs scaled bitmap). Falling back to the
     // raw 5*8 bitmap math would leave the hit-rect undersized on
     // TTF themes the moment the clock rendered wider than 40 px.
-    const bool compact_bitmap_clock = (g_h < 34u && ThemeCurrent().font_kind == Theme::FontKind::Bitmap8x8);
+    // ComputeTaskbarClockRows places bitmap rows 9 px apart (mid_y-8 / mid_y+1),
+    // so Bitmap8x8 themes must render HH:MM at 8-px Body scale instead of 16-px
+    // Title scale regardless of bar height to prevent vertical overlap.
+    const bool compact_bitmap_clock = (ThemeCurrent().font_kind == Theme::FontKind::Bitmap8x8);
     const ChromeTextRole clk_role = compact_bitmap_clock ? ChromeTextRole::Body : ChromeTextRole::Title;
     const u32 clk_text_w = ChromeTextMeasure(clk_role, clk);
 
