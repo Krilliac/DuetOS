@@ -58,13 +58,15 @@ typedef enum NetdStep
     NETD_STEP_CLOSE = 3 /* close the client */
 } NetdStep;
 
-/* The IPv4 address netd listens on, in network byte order. */
+/* The IPv4 address netd listens on, in network byte order: loopback. netd
+ * echoes anything to anyone and its only clients are on this machine, so it
+ * must not be reachable from the network. */
 static inline void NetdListenAddr(unsigned char addr[4])
 {
-    addr[0] = 0;
+    addr[0] = 127;
     addr[1] = 0;
     addr[2] = 0;
-    addr[3] = 0;
+    addr[3] = 1;
 }
 
 /* Decide one client's next step from its poll result. */

@@ -21,12 +21,28 @@ namespace duetos::core
 inline constexpr const char* kTestBootServices[] = {"hello_native", "nat_calc",   "nat_sysinfo", "duet-pkg",
                                                     "netd",         "netd_probe", "pty_probe"};
 
+/// NUL-terminated string equality usable in a constant expression.
+constexpr bool BootNameEquals(const char* a, const char* b)
+{
+    while (*a != '\0' && *a == *b)
+    {
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+
 /// Whether ServiceManagerStartAll may start the autostart service `name`.
 /// `svc start <name>` is not gated by this.
 constexpr bool BootServiceAutostartEnabled(const char* name, bool boot_selftests)
 {
-    (void)name;
-    (void)boot_selftests;
+    if (boot_selftests)
+        return true;
+    for (const char* test_service : kTestBootServices)
+    {
+        if (BootNameEquals(name, test_service))
+            return false;
+    }
     return true;
 }
 
