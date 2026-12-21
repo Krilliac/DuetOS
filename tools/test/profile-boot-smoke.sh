@@ -573,6 +573,12 @@ case "${PROFILE}" in
             "[thread3_smoke] foreign close/reuse      = PASS"
             "[thread3_smoke] exited context quiescent= PASS"
             "[ring3-thread3-smoke] PASS"
+            'pe spawn name="ring3-wait-smoke"'
+            "[wait_smoke] infinite-wait-uses-no-cpu = PASS"
+            "[ring3-wait-smoke] PASS"
+            'pe spawn name="ring3-pe32-wait"'
+            "[pe32_wait] any-second-handle = PASS"
+            "[ring3-pe32-wait] PASS"
             'pe spawn name="ring3-syscall-stress"'
             "[syscall-stress] main: FreeLibraryAndExitThread(childB)"
             "[syscall-stress] main: PASS"

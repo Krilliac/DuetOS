@@ -241,6 +241,8 @@
 #include "generated_paths2_smoke_pe.h"
 #include "generated_reg2_smoke_pe.h"
 #include "generated_thread3_smoke_pe.h"
+#include "generated_wait_smoke_pe.h"
+#include "generated_pe32_wait_pe.h"
 #include "generated_console3_smoke_pe.h"
 #include "generated_console4_smoke_pe.h"
 #include "generated_disp_smoke_pe.h"
@@ -2477,6 +2479,8 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     PE_COMPAT("ring3-advapi-smoke", kBinAdvapiSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-heap3-smoke", kBinHeap3SmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-thread3-smoke", kBinThread3SmokeBytes, BareMetal, true),
+    PE_COMPAT("ring3-wait-smoke", kBinWaitSmokeBytes, BareMetal, true),
+    PE_COMPAT("ring3-pe32-wait", kBinPe32WaitBytes, BareMetal, true),
     PE_COMPAT("ring3-wstr-smoke", kBinWstrSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-intl-smoke", kBinIntlSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-disp-smoke", kBinDispSmokeBytes, BareMetal, true),
@@ -3443,6 +3447,12 @@ void StartRing3SmokeTask()
             SpawnPeFile("ring3-thread3-smoke", fs::generated::kBinThread3SmokeBytes,
                         fs::generated::kBinThread3SmokeBytes_len, CapSetTrusted(), fs::RamfsTrustedRoot(),
                         mm::kFrameBudgetTrusted, kTickBudgetTrusted);
+            // WaitForMultipleObjects contract, 64-bit and 32-bit builds of
+            // the same checks.
+            SpawnPeFile("ring3-wait-smoke", fs::generated::kBinWaitSmokeBytes, fs::generated::kBinWaitSmokeBytes_len,
+                        CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
+            SpawnPeFile("ring3-pe32-wait", fs::generated::kBinPe32WaitBytes, fs::generated::kBinPe32WaitBytes_len,
+                        CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
         }
         // Syscall-stress PE: coverage — OutputDebugStringA,
         // ExitThread, GetProcessTimes/GetThreadTimes/GetSystemTimes,
