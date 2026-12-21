@@ -44,6 +44,7 @@
 
 #include "mm/paging.h"
 #include "proc/process.h"
+#include "util/nospec.h"
 
 namespace duetos::subsystems::linux::internal
 {
@@ -167,18 +168,37 @@ i64 DoSetMempolicyHomeNode(u64 start, u64 len, u64 home_node, u64 flags)
     return kEINVAL;
 }
 
-// cachestat(fd, range, cstat, flags) — per-fd page-cache
-// residency. We don't track a page cache; report "everything
-// resident, nothing dirty" via a zeroed cstat buffer (safe v0
-// lie since FAT32 reads land in buffer cache and writes flush
-// synchronously).
+// cachestat(fd, range, cstat, flags) -- per-fd page-cache
+// residency (Linux 6.5+, struct cachestat = 5 x u64 = 40 bytes).
+// Validate flags == 0, regular/memfd fd, and readable 16-byte range
+// before copying out exact 40 zero bytes (gm:s40:03).
 i64 DoCachestat(u64 fd, u64 user_range, u64 user_cstat, u64 flags)
 {
-    (void)fd;
-    (void)flags;
-    if (user_range == 0 || user_cstat == 0)
+    if (flags != 0)
         return kEINVAL;
-    u8 zeros[48] = {0};
+    if (user_range == 0 || user_cstat == 0)
+        return kEFAULT;
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr || fd >= 16)
+        return kEBADF;
+    fd = util::MaskedIndex(fd, 16);
+    core::LinuxFdAcquired acquired{};
+    if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 0, &acquired))
+        return kEBADF;
+    const u8 state = acquired.snapshot.state;
+    core::LinuxFdAcquiredRelease(&acquired);
+    if (state != 2 && state != 14)
+        return kEBADF;
+    struct UserCachestatRange
+    {
+        u64 off;
+        u64 len;
+    };
+    static_assert(sizeof(UserCachestatRange) == 16);
+    UserCachestatRange range{};
+    if (!mm::CopyFromUser(&range, reinterpret_cast<const void*>(user_range), sizeof(range)))
+        return kEFAULT;
+    u8 zeros[40] = {};
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_cstat), zeros, sizeof(zeros)))
         return kEFAULT;
     return 0;

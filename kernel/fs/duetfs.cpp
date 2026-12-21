@@ -1254,6 +1254,52 @@ u32 DuetFsSetModeTracked(const Device* dev, u32 mount_handle, u32 node_id, u64 g
     return st;
 }
 
+u32 DuetFsWriteInPlaceTracked(const Device* dev, u32 mount_handle, u32 node_id, u64 generation, u32 offset,
+                              const void* src, usize src_max, usize* out_written)
+{
+    if (out_written != nullptr)
+        *out_written = 0;
+    sched::MutexLock(&g_tracked_unlink_lock);
+    u32 st = kStatusIo;
+    if (DuetFsNodeGeneration(mount_handle, node_id) == generation)
+        st = duetfs_write_in_place(dev, node_id, offset, src, src_max, out_written);
+    sched::MutexUnlock(&g_tracked_unlink_lock);
+    return st;
+}
+
+u32 DuetFsGrowTracked(const Device* dev, u32 mount_handle, u32 node_id, u64 generation, u32 min_size, u32* out_old_size,
+                      u32* out_new_size)
+{
+    if (out_old_size != nullptr)
+        *out_old_size = 0;
+    if (out_new_size != nullptr)
+        *out_new_size = 0;
+    sched::MutexLock(&g_tracked_unlink_lock);
+    u32 st = kStatusIo;
+    if (DuetFsNodeGeneration(mount_handle, node_id) == generation)
+    {
+        u32 live_size = 0;
+        st = duetfs_node_size(dev, node_id, &live_size);
+        if (st == kStatusOk)
+        {
+            if (out_old_size != nullptr)
+                *out_old_size = live_size;
+            if (min_size > live_size)
+            {
+                st = duetfs_truncate(dev, node_id, min_size);
+                if (st == kStatusOk && out_new_size != nullptr)
+                    *out_new_size = min_size;
+            }
+            else if (out_new_size != nullptr)
+            {
+                *out_new_size = live_size;
+            }
+        }
+    }
+    sched::MutexUnlock(&g_tracked_unlink_lock);
+    return st;
+}
+
 void DuetFsSelfTest()
 {
     ZeroBytes(g_scratch_image, kBootImageBytes);

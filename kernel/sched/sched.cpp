@@ -72,6 +72,7 @@
 #include "cpu/critical.h"
 #include "cpu/percpu.h"
 #include "cpu/topology.h"
+#include "debug/breakpoints.h"
 #include "debug/probes.h"
 #include "arch/x86_64/user_gs_base.h"
 #include "drivers/video/widget.h"
@@ -469,6 +470,12 @@ struct Task
     // reads outside the scheduler are racy by design
     // (a snapshot for diagnostics is fine).
     u32 suspend_count;
+
+    // Fork-sibling quiescence hold count (gm:s35:00). Kept strictly separate
+    // from NT user `suspend_count` so SignalTaskLocked() killing a task mid-
+    // fork never clears fork quiescence or pushes a sibling onto the runqueue
+    // before SchedResumeForkSiblings() runs. Mutated under g_sched_lock only.
+    u32 fork_quiesce_count;
 
     // CPU this task most recently ran on (or, for never-yet-run
     // tasks, the CPU that spawned them). Used by the wake path to
@@ -3187,7 +3194,7 @@ Task* RunqueuePopRunnable(bool allow_escape_valve = true, bool* out_used_escape_
             // for a validated mask) — fall through and run it here
             // rather than drop the task on the floor.
         }
-        if (t->suspend_count == 0)
+        if (t->suspend_count == 0 && t->fork_quiesce_count == 0)
         {
             if (out_used_escape_valve != nullptr)
             {
@@ -3204,14 +3211,14 @@ Task* RunqueuePopRunnable(bool allow_escape_valve = true, bool* out_used_escape_
 
 // Wake-path counterpart to RunqueuePush: route a newly-runnable
 // task to either the runqueue (typical) or the suspended list
-// (when its suspend_count is non-zero). Used by every site that
-// transitions Sleeping/Blocked → Ready (timer wake, WaitQueue
+// (when its suspend_count or fork_quiesce_count is non-zero). Used by every
+// site that transitions Sleeping/Blocked -> Ready (timer wake, WaitQueue
 // wake, the resume path's complement). The Ready vs. Blocked
 // state is set inside this helper so callers don't have to
 // branch on suspend_count themselves.
 void RunqueueOrSuspendPush(Task* t, bool prefer_head = false)
 {
-    if (t->suspend_count != 0)
+    if (t->suspend_count != 0 || t->fork_quiesce_count != 0)
     {
         t->state = TaskState::Blocked;
         SuspendedListPush(t);
@@ -3674,6 +3681,7 @@ void SchedInit()
     boot_task->published = true;                     // task 0 is live immediately
     boot_task->zombie_queued = false;                // never queued onto g_zombies
     boot_task->suspend_count = 0;                    // boot/kernel tasks never get suspended
+    boot_task->fork_quiesce_count = 0;               // boot/kernel tasks are never fork-quiesced
     boot_task->win32_last_error = 0;                 // ERROR_SUCCESS, per-thread Win32 slot
     boot_task->last_cpu = cpu::CurrentCpu()->cpu_id; // BSP pin — boot task only ever runs here
     boot_task->affinity_mask = kAffinityAll;         // unrestricted by default
@@ -3904,7 +3912,7 @@ bool PublishCreatedTask(Task* task)
     }
 
     task->published = true;
-    if (task->suspend_count != 0)
+    if (task->suspend_count != 0 || task->fork_quiesce_count != 0)
     {
         task->state = TaskState::Blocked;
         SuspendedListPush(task);
@@ -4065,6 +4073,7 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
     t->dr3 = 0;
     t->dr7 = 0;
     t->suspend_count = 0;
+    t->fork_quiesce_count = 0;
     // Default affinity: spawn on the spawning CPU. The wake path
     // routes via this field; first ContextSwitch into the task
     // updates it to whichever CPU actually picks the task off the
@@ -4948,7 +4957,8 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
     }
     if (next == nullptr)
     {
-        if (Current()->state != TaskState::Running || Current()->suspend_count != 0)
+        if (Current()->state != TaskState::Running || Current()->suspend_count != 0 ||
+            Current()->fork_quiesce_count != 0)
         {
             // Last-resort fallback: this CPU's idle task is always
             // available, even when the runqueue's Idle band has
@@ -5066,8 +5076,8 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
     SyncTaskRrQuantumOnCpu(prev);
     const bool prev_was_running = (prev->state == TaskState::Running);
     if (prev_was_running && !is_yield && !is_s3_ap_parking && !prev->no_requeue && prev->suspend_count == 0 &&
-        prev->priority != TaskPriority::Idle && prev->process != nullptr && park_self != nullptr &&
-        TaskAllowedOn(prev, park_self->cpu_id))
+        prev->fork_quiesce_count == 0 && prev->priority != TaskPriority::Idle && prev->process != nullptr &&
+        park_self != nullptr && TaskAllowedOn(prev, park_self->cpu_id))
     {
         for (;;)
         {
@@ -5210,7 +5220,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
         fp_in.is_s3_ap_parking = is_s3_ap_parking;
         fp_in.current_is_running = prev_was_running;
         fp_in.current_no_requeue = prev->no_requeue;
-        fp_in.current_suspended = (prev->suspend_count != 0u);
+        fp_in.current_suspended = (prev->suspend_count != 0u || prev->fork_quiesce_count != 0u);
         fp_in.local_runq_normal_len = local_normal_before_pop;
         fp_in.has_local_idle = (pcpu != nullptr && pcpu->idle_task != nullptr);
 
@@ -5306,23 +5316,12 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
     arch::IrqNestDepthSet(next->irq_depth);
     arch::HardIrqNestDepthSet(next->hard_irq_depth);
 
-    // Debug-register handoff. Save outgoing task's DR0..DR3 + DR7
-    // from the CPU, then write the incoming task's values in.
-    // Tasks that never set a breakpoint leave these at zero (no
-    // slots enabled in DR7) so the load is a harmless "disable
-    // all four and clear addresses" sequence. See
-    // kernel/debug/breakpoints.h for the manager that drives
-    // the install path.
-    asm volatile("mov %%dr0, %0" : "=r"(prev->dr0));
-    asm volatile("mov %%dr1, %0" : "=r"(prev->dr1));
-    asm volatile("mov %%dr2, %0" : "=r"(prev->dr2));
-    asm volatile("mov %%dr3, %0" : "=r"(prev->dr3));
-    asm volatile("mov %%dr7, %0" : "=r"(prev->dr7));
-    asm volatile("mov %0, %%dr0" : : "r"(next->dr0));
-    asm volatile("mov %0, %%dr1" : : "r"(next->dr1));
-    asm volatile("mov %0, %%dr2" : : "r"(next->dr2));
-    asm volatile("mov %0, %%dr3" : : "r"(next->dr3));
-    asm volatile("mov %0, %%dr7" : : "r"(next->dr7));
+    // Debug-register handoff (gm:s09:00): load this CPU's DR0..DR3 + DR7
+    // from the breakpoint manager's lock-free snapshot scoped to `next`'s
+    // process (kernel watches + next's own watches only). Never carry stale
+    // per-task DR snapshots across processes or after BpRemove/exit.
+    const u64 next_bp_owner_pid = (next->process != nullptr) ? next->process->pid : 0ULL;
+    ::duetos::debug::BpSyncCurrentCpuDrs(next_bp_owner_pid);
 
     KBP_PROBE_V(::duetos::debug::ProbeId::kSchedContextSwitch, next->id);
     // D2 instrumentation. arg0 = prev tid, arg1 = next tid.
@@ -9205,6 +9204,9 @@ KillResult SignalTaskLocked(Task* target, KillReason reason, u32 exit_code)
 
     // Termination overrides NT-style suspension. This is scheduler-owned
     // parking, not a live subsystem call frame, so resuming it is safe.
+    // Fork-sibling quiescence (`fork_quiesce_count`) is NOT cleared here:
+    // a concurrent fork holds the sibling off-CPU until DoFork finishes and
+    // calls SchedResumeForkSiblings().
     target->suspend_count = 0;
 
     if (target->state == TaskState::Blocked)
@@ -9219,9 +9221,17 @@ KillResult SignalTaskLocked(Task* target, KillReason reason, u32 exit_code)
                 // ordinary wait, which a repeated signal must not detach.
                 target->wake_by_cancel = true;
                 target->wait_cancellable = false;
-                target->state = TaskState::Ready;
-                MlfqBoostOnVoluntaryWakeLocked(target);
-                RunqueuePush(target);
+                if (target->fork_quiesce_count != 0u)
+                {
+                    target->state = TaskState::Blocked;
+                    SuspendedListPush(target);
+                }
+                else
+                {
+                    target->state = TaskState::Ready;
+                    MlfqBoostOnVoluntaryWakeLocked(target);
+                    RunqueuePush(target);
+                }
                 return KillResult::Signaled;
             }
 
@@ -9235,6 +9245,12 @@ KillResult SignalTaskLocked(Task* target, KillReason reason, u32 exit_code)
 
         // A lazily suspended Ready task uses TaskState::Blocked but has no
         // WaitQueue owner. It lives on the scheduler-owned suspended list.
+        // If fork-sibling quiescence is still active, keep it parked there
+        // until SchedResumeForkSiblings() releases it.
+        if (target->fork_quiesce_count != 0u)
+        {
+            return KillResult::Signaled;
+        }
         if (SuspendedListRemove(target))
         {
             target->state = TaskState::Ready;
@@ -9249,15 +9265,24 @@ KillResult SignalTaskLocked(Task* target, KillReason reason, u32 exit_code)
     }
 
     // Plain sleepers are only on g_sleep_head. Lift them immediately so
-    // termination does not wait for an arbitrary deadline.
+    // termination does not wait for an arbitrary deadline, while still
+    // honoring an active fork-sibling quiescence hold.
     if (target->state == TaskState::Sleeping)
     {
         SleepQueueRemove(target);
         target->wake_tick = 0;
         target->block_start_tick = 0;
-        target->state = TaskState::Ready;
-        MlfqBoostOnVoluntaryWakeLocked(target);
-        RunqueuePush(target);
+        if (target->fork_quiesce_count != 0u)
+        {
+            target->state = TaskState::Blocked;
+            SuspendedListPush(target);
+        }
+        else
+        {
+            target->state = TaskState::Ready;
+            MlfqBoostOnVoluntaryWakeLocked(target);
+            RunqueuePush(target);
+        }
     }
 
     // Ready / Running tasks need no relocation. A Ready task executes its
@@ -9495,7 +9520,7 @@ SuspendResult SchedResumeByTid(u64 target_tid, u32* prev_count_out)
     if (target->suspend_count == 0)
         return SuspendResult::Signaled;
     --target->suspend_count;
-    if (target->suspend_count == 0 && SuspendedListRemove(target))
+    if (target->suspend_count == 0 && target->fork_quiesce_count == 0 && SuspendedListRemove(target))
     {
         target->state = TaskState::Ready;
         RunqueuePush(target);
@@ -10282,9 +10307,9 @@ ForkQuiesceStatus SchedQuiesceForkSiblings(const core::Process* process, ForkSib
             for (u32 i = 0; i < out_set->count; ++i)
             {
                 Task* t = FindTaskByTidLocked(out_set->tids[i]);
-                if (t != nullptr && t->suspend_count > 0)
+                if (t != nullptr && t->fork_quiesce_count > 0)
                 {
-                    --t->suspend_count;
+                    --t->fork_quiesce_count;
                 }
             }
             *out_set = ForkSiblingQuiesceSet{};
@@ -10301,13 +10326,13 @@ ForkQuiesceStatus SchedQuiesceForkSiblings(const core::Process* process, ForkSib
                 rollback_locked();
                 return ForkQuiesceStatus::TooManySiblings;
             }
-            if (task->suspend_count == ~u32{0})
+            if (task->fork_quiesce_count == ~u32{0})
             {
                 rollback_locked();
                 return ForkQuiesceStatus::SuspendOverflow;
             }
             out_set->tids[out_set->count++] = task->id;
-            ++task->suspend_count;
+            ++task->fork_quiesce_count;
 
             if (__atomic_load_n(&task->on_cpu, __ATOMIC_ACQUIRE) != 0)
             {
@@ -10696,10 +10721,10 @@ void SchedResumeForkSiblings(ForkSiblingQuiesceSet* set)
             {
                 continue;
             }
-            if (target->suspend_count > 0)
+            if (target->fork_quiesce_count > 0)
             {
-                --target->suspend_count;
-                if (target->suspend_count == 0 && SuspendedListRemove(target))
+                --target->fork_quiesce_count;
+                if (target->fork_quiesce_count == 0 && target->suspend_count == 0 && SuspendedListRemove(target))
                 {
                     target->state = TaskState::Ready;
                     RunqueuePush(target);

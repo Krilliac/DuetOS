@@ -339,18 +339,28 @@ enum class ThreadOwnerAccess : u8
 // when the TID has no live user owner so an exited thread behind a valid
 // handle surfaces as STATUS_INVALID_HANDLE / already-dead rather than as an
 // authority denial.
-ThreadOwnerAccess ThreadOwnerMayBeDebugged(Process* caller, u64 tid)
+ThreadOwnerAccess ThreadOwnerMayBeDebugged(Process* caller, u64 tid, Process** out_owner = nullptr)
 {
+    if (out_owner != nullptr)
+        *out_owner = nullptr;
     ScopedProcessRef owner_ref(sched::SchedFindProcessByTidRetained(tid));
     Process* owner = owner_ref.Get();
     if (owner == nullptr)
         return ThreadOwnerAccess::Gone;
     if (owner == caller)
+    {
+        if (out_owner != nullptr)
+            *out_owner = owner_ref.Detach();
         return ThreadOwnerAccess::Allowed;
+    }
     ScopedProcessRuntimeAccess owner_runtime(owner);
     if (!owner_runtime)
         return ThreadOwnerAccess::Denied;
-    return ProcessMayDebug(caller, owner) ? ThreadOwnerAccess::Allowed : ThreadOwnerAccess::Denied;
+    if (!ProcessMayDebug(caller, owner))
+        return ThreadOwnerAccess::Denied;
+    if (out_owner != nullptr)
+        *out_owner = owner_ref.Detach();
+    return ThreadOwnerAccess::Allowed;
 }
 
 // Win32 NTSTATUS values used by the cross-process VM family.
@@ -620,6 +630,11 @@ bool SyscallEntryStackPivotDenied(const Process* proc, u64 user_rsp)
 // can write that slot, or who issues SYS_THREAD_CREATE directly without the r8 magic
 // and an rdi outside the main image, is not seen - revisit by having the kernel own
 // the start address and enter a kernel-known trampoline.
+} // namespace
+
+// Public within duetos::core so Win32 APC delivery (apc_syscall.cpp) and
+// syscall handlers can validate entry targets against the TARGET Process's
+// GuardCF table (gm:s44:01, gm:s44:02).
 bool ThreadStartCfgDenied(const Process* proc, u64 start_va)
 {
     if (proc == nullptr || !proc->eg_cfg_enforce)
@@ -640,6 +655,9 @@ bool ThreadStartCfgDenied(const Process* proc, u64 start_va)
             return ::duetos::security::GuardMode() == ::duetos::security::Mode::Enforce;
         });
 }
+
+namespace
+{
 
 // SYS_THREAD_CREATE: validate the address the thread will really run (r10 when kernel32 sent
 // its trampoline in rdi), and rdi itself.
@@ -1160,11 +1178,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
         ::duetos::subsystems::win32::DoWin32CreatePipe(frame);
         return;
     case SYS_QUEUE_USER_APC:
-        if (ThreadStartCfgDenied(CurrentProcess(), frame->rsi))
-        {
-            frame->rax = static_cast<u64>(-1);
-            return;
-        }
+        // CFG enforcement runs inside DoQueueUserApc against the resolved
+        // TARGET Process (not unconditionally against CurrentProcess(), gm:s44:02).
         ::duetos::subsystems::win32::DoQueueUserApc(frame);
         return;
     case SYS_DRAIN_USER_APC:
@@ -4367,7 +4382,10 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = kStatusInvalidHandle;
             return;
         }
-        const ThreadOwnerAccess owner_access = ThreadOwnerMayBeDebugged(caller, target_tid);
+        Process* target_owner_raw = nullptr;
+        const ThreadOwnerAccess owner_access = ThreadOwnerMayBeDebugged(caller, target_tid, &target_owner_raw);
+        ScopedProcessRef target_owner_ref(target_owner_raw);
+        Process* target_owner = target_owner_ref.Get();
         if (owner_access == ThreadOwnerAccess::Gone)
         {
             // Valid handle to an exited thread: same status the
@@ -4479,7 +4497,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 frame->rax = kStatusInvalidParameter;
                 return;
             }
-            if (ThreadStartCfgDenied(caller, ctx.Rip))
+            if (ThreadStartCfgDenied(target_owner, ctx.Rip))
             {
                 frame->rax = kStatusAccessDenied;
                 return;

@@ -3008,6 +3008,13 @@ inline constexpr u64 kWinTitleMax = 64;
 /// human-readable.
 inline constexpr u64 kWinMsgBoxTextMax = 256;
 
+struct Process;
+
+/// True iff `start_va` is denied by `proc`'s active GuardCF target table.
+/// Cross-process thread/APC entry setters must pass the TARGET process so a
+/// non-CFG caller cannot bypass a CFG-enforcing target (gm:s44:01, gm:s44:02).
+bool ThreadStartCfgDenied(const Process* proc, u64 start_va);
+
 void SyscallInit();
 
 /// Called from arch::TrapDispatch when frame->vector == 0x80. Examines

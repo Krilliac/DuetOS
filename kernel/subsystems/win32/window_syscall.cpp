@@ -60,6 +60,8 @@
 #include "mm/kheap.h"
 #include "mm/paging.h"
 #include "sched/sched.h"
+#include "security/login.h"
+#include "security/secure_attention.h"
 #include "subsystems/graphics/font.h"
 #include "subsystems/win32/gdi_ext_abi.h"
 #include "subsystems/win32/foreground_policy.h"
@@ -1642,7 +1644,13 @@ void DoGdiBitBlt(arch::TrapFrame* frame)
         frame->rax = 0;
         return;
     }
-    const u64 bytes64 = static_cast<u64>(src_w) * static_cast<u64>(src_h) * 4;
+    constexpr u64 kMaxPresentPixels = kWinMaxPresentBytes / 4u;
+    if (static_cast<u64>(src_w) > kMaxPresentPixels / static_cast<u64>(src_h))
+    {
+        frame->rax = 0;
+        return;
+    }
+    const u64 bytes64 = static_cast<u64>(src_w) * static_cast<u64>(src_h) * 4u;
     if (bytes64 > kWinMaxPresentBytes)
     {
         frame->rax = 0;
@@ -1699,6 +1707,13 @@ void DoGdiBitBlt(arch::TrapFrame* frame)
 void DoWinGetKeyState(arch::TrapFrame* frame)
 {
     using namespace duetos::drivers::video;
+    // Never expose live key state to ring-3 while the login gate or
+    // Secure Attention Screen is collecting credentials.
+    if (duetos::core::LoginIsActive() || duetos::security::SecureAttentionScreenActive())
+    {
+        frame->rax = 0;
+        return;
+    }
     const u16 code = static_cast<u16>(frame->rdi & 0xFFFF);
     // Win32 layout: high bit of low word set iff currently
     // down; bit 0 set iff toggled (v1 doesn't track toggled —

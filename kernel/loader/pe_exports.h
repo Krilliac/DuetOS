@@ -90,7 +90,8 @@ struct PeExports
     u64 name_file_off;  // file offset of the DLL name string (NUL-terminated ASCII)
 
     u32 export_dir_lo; // Export Directory's RVA (inclusive)
-    u32 export_dir_hi; // export_dir_lo + directory size (exclusive) — forwarder detection range
+    u32 export_dir_hi; // export_dir_lo + directory size (exclusive) -- forwarder detection range
+    u32 size_of_image; // Optional Header SizeOfImage -- non-forwarder RVAs must be < size_of_image
 };
 
 /// Maximum number of exports we tolerate in a single image.

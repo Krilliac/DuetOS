@@ -218,21 +218,16 @@ i64 FileCtxWrite(void* opaque, u64 offset, const void* src, u64 len, u64 file_si
             return 0;
         if (len > file_size - offset)
             len = file_size - offset;
-        // A retired node id may belong to another file now: never write it.
-        // GAP: DuetFsNodeGeneration checks g_node_gens_lock before
-        // duetfs_write_in_place takes the DuetFS metadata lock, so an unlink
-        // plus node-id reuse in between can write into the new file within its
-        // live size — revisit by passing expected generation into the
-        // metadata-locked FFI.
-        if (fs::duetfs::DuetFsNodeGeneration(snap.vfs_volume, snap.first_cluster) != snap.vfs_generation)
-            return kEIO;
-        // In place against the node's LIVE size, checked under the DuetFS
-        // metadata lock: `file_size` is the cache's snapshot from the start
-        // of the writeback round, and a truncate since then must not be
-        // undone by re-extending the file (deep-pass A-B8).
+        // Verify node generation and write in place under DuetFS's tracked
+        // unlink lock so concurrent unlink + node-id reuse cannot redirect
+        // page-cache writeback into a newly allocated file (gm:s40:05), while
+        // duetfs_write_in_place still clamps to the node's live size.
         usize written = 0;
-        const u32 st = fs::duetfs::duetfs_write_in_place(&dev, snap.first_cluster, static_cast<u32>(offset), src,
-                                                         static_cast<usize>(len), &written);
+        const u32 st =
+            fs::duetfs::DuetFsWriteInPlaceTracked(&dev, snap.vfs_volume, snap.first_cluster, snap.vfs_generation,
+                                                  static_cast<u32>(offset), src, static_cast<usize>(len), &written);
+        if (st == fs::duetfs::kStatusReadOnly)
+            return kEROFS;
         return (st == fs::duetfs::kStatusOk) ? static_cast<i64>(written) : kEIO;
     }
     default:

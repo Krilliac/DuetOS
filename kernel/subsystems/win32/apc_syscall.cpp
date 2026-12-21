@@ -229,7 +229,7 @@ void DoQueueUserApc(arch::TrapFrame* frame)
     const u64 arg1 = frame->r10;
     const u64 arg2 = frame->r8;
 
-    if (pfn == 0 || !mm::IsUserAddressRangeForMode(pfn, 1, caller->user_is_pe32))
+    if (pfn == 0)
     {
         frame->rax = kBadResult;
         return;
@@ -258,8 +258,10 @@ void DoQueueUserApc(arch::TrapFrame* frame)
             frame->rax = kBadResult;
             return;
         }
-        // An APC runs code in the target thread with the target's authority.
-        if (!core::ProcessMayDebug(caller, target))
+        // An APC runs code in the target thread with the target's authority:
+        // enforce debug permission, target address-space bounds, AND target's
+        // GuardCF policy (gm:s44:02).
+        if (!core::ProcessMayDebug(caller, target) || core::ThreadStartCfgDenied(target, pfn))
         {
             core::ProcessRelease(target);
             frame->rax = kBadResult;
@@ -273,6 +275,12 @@ void DoQueueUserApc(arch::TrapFrame* frame)
         }
         core::ProcessRelease(target);
         frame->rax = queued ? 0 : kBadResult;
+        return;
+    }
+
+    if (!mm::IsUserAddressRangeForMode(pfn, 1, caller->user_is_pe32) || core::ThreadStartCfgDenied(caller, pfn))
+    {
+        frame->rax = kBadResult;
         return;
     }
 

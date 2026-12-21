@@ -146,7 +146,8 @@ void RotateChain(const fs::fat32::Volume* v)
         }
     }
 
-    // Finally, KERNEL.FIX -> KERNEL.F0.
+    // Finally, KERNEL.FIX -> KERNEL.F0 (or orphaned KERNEL.TMP if a prior
+    // crash landed between delete and rename).
     FormatRotPath(dst_path, 0);
     fat::DirEntry pre;
     if (fat::Fat32LookupPath(v, kFixJournalPath, &pre))
@@ -159,23 +160,24 @@ void RotateChain(const fs::fat32::Volume* v)
             KLOG_WARN("diag/fix-journal-persist", "rotate KERNEL.FIX -> KERNEL.F0 failed; dropping");
             fat::Fat32DeleteAtPath(v, kFixJournalPath);
         }
+        fat::DirEntry stale_tmp;
+        if (fat::Fat32LookupPath(v, "KERNEL.TMP", &stale_tmp))
+            (void)fat::Fat32DeleteAtPath(v, "KERNEL.TMP");
+    }
+    else if (fat::Fat32LookupPath(v, "KERNEL.TMP", &pre))
+    {
+        if (!fat::Fat32RenameAtPath(v, "KERNEL.TMP", dst_path))
+            (void)fat::Fat32DeleteAtPath(v, "KERNEL.TMP");
     }
 }
 
-// Write the current ring to KERNEL.FIX. Returns true on success.
-// On failure, leaves whatever partial state Fat32 left and emits a
-// warning — the next flush will retry.
+constexpr const char* kFixJournalTmpPath = "KERNEL.TMP";
+
+// Write the current ring to KERNEL.FIX without destroying the prior
+// snapshot if staging or creation fails. Returns true on success.
 bool WriteRingSnapshot(const fs::fat32::Volume* v)
 {
     namespace fat = fs::fat32;
-
-    // If a prior flush left the file around (mid-boot rewrite),
-    // delete it first so size is exact.
-    fat::DirEntry pre;
-    if (fat::Fat32LookupPath(v, kFixJournalPath, &pre))
-    {
-        fat::Fat32DeleteAtPath(v, kFixJournalPath);
-    }
 
     // Snapshot the entire ring into the static scratch up-front so
     // the header's record_count matches what we're about to write.
@@ -189,13 +191,7 @@ bool WriteRingSnapshot(const fs::fat32::Volume* v)
     hdr.record_count = static_cast<u32>(n);
     hdr.reserved = 0;
 
-    // Build one contiguous payload and create the file in a single
-    // FAT operation. This keeps the periodic heartbeat flush from
-    // repeatedly extending the cluster chain and then patching the
-    // directory size field, which is both slower and easier to leave
-    // inconsistent if a later append fails. g_snapshot_scratch[] is
-    // most-recent-first; the on-disk file is oldest-first so a
-    // streaming reader sees monotonically increasing sequence order.
+    // Build one contiguous payload before touching disk.
     auto* file = g_file_scratch;
     for (u64 i = 0; i < sizeof(hdr); ++i)
     {
@@ -212,14 +208,26 @@ bool WriteRingSnapshot(const fs::fat32::Volume* v)
         }
     }
 
-    const u64 file_len = sizeof(hdr) + n * sizeof(FixRecord);
-    if (fat::Fat32CreateAtPath(v, kFixJournalPath, file, file_len) < 0)
+    // If KERNEL.FIX is already present and a leftover KERNEL.TMP remains from
+    // an earlier CommittedStagingRetained or aborted write, clear the stale
+    // staging file first so Fat32ReplaceAtPathPreservingOld can stage cleanly.
+    fat::DirEntry live_e;
+    fat::DirEntry tmp_e;
+    if (fat::Fat32LookupPath(v, kFixJournalPath, &live_e) && fat::Fat32LookupPath(v, kFixJournalTmpPath, &tmp_e))
     {
-        // Only emit the WARN on the first few failures — repeated
+        (void)fat::Fat32DeleteAtPath(v, kFixJournalTmpPath);
+    }
+
+    const u64 file_len = sizeof(hdr) + n * sizeof(FixRecord);
+    const fat::Fat32ReplaceStatus st =
+        fat::Fat32ReplaceAtPathPreservingOld(v, kFixJournalPath, kFixJournalTmpPath, file, file_len);
+    if (st != fat::Fat32ReplaceStatus::Committed && st != fat::Fat32ReplaceStatus::CommittedStagingRetained)
+    {
+        // Only emit the WARN on the first few failures -- repeated
         // failures get swallowed once the back-off kicks in so the
         // boot log isn't flooded.
         if (g_consecutive_failures < kMaxConsecutiveFailures)
-            KLOG_WARN("diag/fix-journal-persist", "create KERNEL.FIX payload failed");
+            KLOG_WARN("diag/fix-journal-persist", "replace KERNEL.FIX payload failed");
         return false;
     }
     return true;

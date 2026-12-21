@@ -11006,3 +11006,159 @@ add_test(
     NAME xhci_dp_s18_contract
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-xhci-dp-s18-contract.py"
 )
+
+# Deep Pass FIX-dp-sec-core-diag: security/audit/diag, panic/hung-task,
+# PE/sched/breakpoints, Linux syscalls, and Win32 CFG/input/BitBlt regressions.
+add_host_test(dp_sec_audit_diag)
+target_compile_definitions(test_dp_sec_audit_diag PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_dp_sec_audit_diag
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/privilege/audit.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/privilege/scope.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/diag/fix_journal_persist.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/diag/introspect.cpp"
+)
+if(NOT MSVC)
+    set_source_files_properties(
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/privilege/audit.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/privilege/scope.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/diag/fix_journal_persist.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/diag/introspect.cpp"
+        PROPERTIES COMPILE_OPTIONS "-Wno-conversion;-Wno-sign-conversion"
+    )
+endif()
+
+add_host_test(dp_sec_panic_hung_task)
+target_compile_definitions(test_dp_sec_panic_hung_task PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_link_libraries(test_dp_sec_panic_hung_task PRIVATE Threads::Threads)
+if(NOT MSVC)
+    target_compile_options(test_dp_sec_panic_hung_task PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow)
+endif()
+host_kernel_function(dp_sec_panic_hung_task core/panic.cpp "void Panic" dp_sec_panic_fn)
+host_kernel_function(dp_sec_panic_hung_task core/panic.cpp "void PanicWithValue" dp_sec_panic_val_fn)
+fuvm_extract_span(
+    dp_sec_panic_hung_task
+    diag/hung_task.cpp
+    "struct SelfTestFixture"
+    "    arch::SerialWrite(\"[hung-task] self-test OK (threshold + rate limit + probe).\\n\");\n}"
+    dp_sec_hung_task_selftest
+)
+
+add_host_test(dp_sec_pe_sched_bp)
+target_compile_definitions(test_dp_sec_pe_sched_bp PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_dp_sec_pe_sched_bp
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/loader/dll_loader.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/loader/pe_exports.cpp"
+)
+if(NOT MSVC)
+    set_source_files_properties(
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/loader/dll_loader.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/loader/pe_exports.cpp"
+        PROPERTIES COMPILE_OPTIONS "-Wno-conversion;-Wno-sign-conversion"
+    )
+    target_compile_options(test_dp_sec_pe_sched_bp PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function -Wno-unused-variable)
+endif()
+host_kernel_function(dp_sec_pe_sched_bp loader/pe_loader.cpp "bool TryResolveViaPreloadedDllsImpl" dp_sec_pe_resolve_name)
+fuvm_extract_span(
+    dp_sec_pe_sched_bp
+    loader/pe_loader.cpp
+    "bool TryResolveViaPreloadedDllsByOrdinalImpl(const char* dll_name, u32 ordinal, const DllImage* dlls, u64 count,\n                                             u32 depth, u64* out_va)\n{"
+    "    const char* canon = CanonicalizeDllAlias(dll_name);\n    if (canon != nullptr && canon != dll_name)\n        return try_target(canon);\n    return false;\n}"
+    dp_sec_pe_resolve_ord
+)
+host_kernel_function(dp_sec_pe_sched_bp loader/pe_loader.cpp "bool MapSectionsStream" dp_sec_pe_map_stream)
+host_kernel_function(dp_sec_pe_sched_bp sched/sched.cpp "void RunqueueOrSuspendPush" dp_sec_sched_or_suspend)
+host_kernel_function(dp_sec_pe_sched_bp sched/sched.cpp "KillResult SignalTaskLocked" dp_sec_sched_signal)
+host_kernel_function(dp_sec_pe_sched_bp sched/sched.cpp "SuspendResult SchedSuspendByTid" dp_sec_sched_suspend)
+host_kernel_function(dp_sec_pe_sched_bp sched/sched.cpp "SuspendResult SchedResumeByTid" dp_sec_sched_resume)
+host_kernel_function(dp_sec_pe_sched_bp sched/sched.cpp "ForkQuiesceStatus SchedQuiesceForkSiblings" dp_sec_sched_fork_quiesce)
+host_kernel_function(dp_sec_pe_sched_bp sched/sched.cpp "void SchedResumeForkSiblings" dp_sec_sched_fork_resume)
+host_kernel_function(dp_sec_pe_sched_bp debug/breakpoints.cpp "BpEntry* FindHwBySlot" dp_sec_bp_find_hw_slot)
+host_kernel_function(dp_sec_pe_sched_bp debug/breakpoints.cpp "BpEntry* FindHwById" dp_sec_bp_find_hw_id)
+host_kernel_function(dp_sec_pe_sched_bp debug/breakpoints.cpp "int AllocHwSlot" dp_sec_bp_alloc_hw)
+host_kernel_function(dp_sec_pe_sched_bp debug/breakpoints.cpp "void WriteDrNumber" dp_sec_bp_write_dr)
+host_kernel_function_optional(dp_sec_pe_sched_bp debug/breakpoints.cpp "u64 ReadDrNumber" dp_sec_bp_read_dr)
+host_kernel_function(dp_sec_pe_sched_bp debug/breakpoints.cpp "u64 KindToRw" dp_sec_bp_kind_rw)
+host_kernel_function(dp_sec_pe_sched_bp debug/breakpoints.cpp "u64 LenToDr7" dp_sec_bp_len_dr7)
+host_kernel_function_optional(dp_sec_pe_sched_bp debug/breakpoints.cpp "void PublishHwDrSnapshotLocked" dp_sec_bp_publish_snap)
+host_kernel_function(dp_sec_pe_sched_bp debug/breakpoints.cpp "void ApplyDrSlot" dp_sec_bp_apply_dr)
+host_kernel_function(dp_sec_pe_sched_bp debug/breakpoints.cpp "void ClearDrSlot" dp_sec_bp_clear_dr)
+host_kernel_function(dp_sec_pe_sched_bp debug/breakpoints.cpp "void DropHwEntry" dp_sec_bp_drop_hw)
+host_kernel_function(dp_sec_pe_sched_bp debug/breakpoints.cpp "BreakpointId BpInstallHardware" dp_sec_bp_install_hw)
+host_kernel_function(dp_sec_pe_sched_bp debug/breakpoints.cpp "BpError BpRemove" dp_sec_bp_remove)
+host_kernel_function(dp_sec_pe_sched_bp debug/breakpoints.cpp "u32 BpRemoveAllForOwner" dp_sec_bp_remove_owner)
+host_kernel_function(dp_sec_pe_sched_bp debug/breakpoints.cpp "bool BpHandleDebug" dp_sec_bp_handle_debug)
+host_kernel_function(dp_sec_pe_sched_bp debug/bp_syscall.cpp "void DoBpInstall" dp_sec_bp_do_install)
+
+add_host_test(dp_sec_linux)
+target_compile_definitions(test_dp_sec_linux PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_dp_sec_linux
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/syscall_aux.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/keyrings.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/fanotify.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/inotify.cpp"
+)
+if(NOT MSVC)
+    set_source_files_properties(
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/syscall_aux.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/keyrings.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/fanotify.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/inotify.cpp"
+        PROPERTIES COMPILE_OPTIONS "-Wno-conversion;-Wno-sign-conversion"
+    )
+    target_compile_options(test_dp_sec_linux PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow)
+endif()
+host_kernel_function(dp_sec_linux subsystems/linux/linux_file_mmap.cpp "i64 FileCtxWrite" dp_sec_linux_file_ctx_write)
+host_kernel_function(dp_sec_linux subsystems/linux/syscall_io.cpp "i64 DoFallocate" dp_sec_linux_do_fallocate)
+
+add_host_test(dp_sec_win32_cfg_input)
+target_compile_definitions(test_dp_sec_win32_cfg_input PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_dp_sec_win32_cfg_input
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/apc_syscall.cpp"
+)
+if(NOT MSVC)
+    set_source_files_properties(
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/apc_syscall.cpp"
+        PROPERTIES COMPILE_OPTIONS "-Wno-conversion;-Wno-sign-conversion"
+    )
+    target_compile_options(test_dp_sec_win32_cfg_input PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
+endif()
+host_kernel_function(dp_sec_win32_cfg_input syscall/syscall.cpp "bool ThreadStartCfgDenied" dp_sec_cfg_denied)
+fuvm_extract_span(
+    dp_sec_win32_cfg_input
+    syscall/syscall.cpp
+    "    case SYS_THREAD_GET_CONTEXT:\n    case SYS_THREAD_SET_CONTEXT:"
+    "        result = sched::SchedWriteUserTrapFrameByTid(target_tid, &task_frame);\n        frame->rax = context_status(result);\n        return;\n    }"
+    dp_sec_case_thread_ctx
+)
+fuvm_extract_span(
+    dp_sec_win32_cfg_input
+    syscall/syscall.cpp
+    "    case SYS_QUEUE_USER_APC:"
+    "        ::duetos::subsystems::win32::DoQueueUserApc(frame);\n        return;"
+    dp_sec_case_queue_apc
+)
+host_kernel_function(dp_sec_win32_cfg_input subsystems/win32/window_syscall.cpp "void DoGdiBitBlt" dp_sec_win_bitblt)
+host_kernel_function(dp_sec_win32_cfg_input subsystems/win32/window_syscall.cpp "void DoWinGetKeyState" dp_sec_win_get_keystate)
+fuvm_extract_span(
+    dp_sec_win32_cfg_input
+    core/boot_tasks.cpp
+    "        // Track async keyboard state BEFORE the early"
+    "                    duetos::drivers::video::CompositorUnlock();\n                }\n            }\n            continue;\n        }"
+    dp_sec_boot_kbd_span
+)
+
+add_test(
+    NAME dp_sec_core_diag_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-dp-sec-core-diag-contract.py"
+)

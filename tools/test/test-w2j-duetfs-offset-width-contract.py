@@ -36,7 +36,10 @@ FILES = (
     "kernel/fs/file_route.cpp",
 )
 
-CALL_RE = re.compile(r"\bduetfs_(read_file|write_at|write_at_no_hole|write_in_place|truncate)\s*\(")
+CALL_RE = re.compile(
+    r"\b(?:duetfs_(read_file|write_at|write_at_no_hole|write_in_place|truncate)|"
+    r"DuetFs(WriteInPlaceTracked|GrowTracked))\s*\("
+)
 CAST_RE = re.compile(r"static_cast<u32>\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\)")
 GATES = ("LinuxRegularWriteClamp", "LinuxTruncateLengthError")
 
@@ -79,12 +82,14 @@ def check(root: Path) -> list[str]:
             line = text.count("\n", 0, m.start()) + 1
             for expr in CAST_RE.findall(args):
                 if not guarded(region, expr):
-                    findings.append(f"{rel}:{line}: duetfs_{m.group(1)} narrows unchecked `{expr}` to u32")
+                    call_name = f"duetfs_{m.group(1)}" if m.group(1) else f"DuetFs{m.group(2)}"
+                    findings.append(f"{rel}:{line}: {call_name} narrows unchecked `{expr}` to u32")
     if calls == 0:
         findings.append("no duetfs_read_file / write_at / truncate calls found: the contract checked nothing")
-    # Pin deep-pass A-B8: Linux page-cache writeback (FileCtxWrite DuetFS arm)
-    # must route through duetfs_write_in_place so a concurrent truncate is
-    # never undone by re-extending the file.
+    # Pin deep-pass A-B8 + gm:s40:05: Linux page-cache writeback (FileCtxWrite
+    # DuetFS arm) must route through DuetFsWriteInPlaceTracked (which wraps
+    # duetfs_write_in_place under g_tracked_unlink_lock) so neither a concurrent
+    # truncate nor an unlink + node-id reuse can corrupt or re-extend a file.
     mmap_text = (root / "kernel/subsystems/linux/linux_file_mmap.cpp").read_text(encoding="utf-8")
     fcw_pos = mmap_text.find("i64 FileCtxWrite(")
     if fcw_pos < 0:
@@ -97,10 +102,25 @@ def check(root: Path) -> list[str]:
             findings.append("kernel/subsystems/linux/linux_file_mmap.cpp: missing kLinuxFdBackingDuetFs arm in FileCtxWrite")
         else:
             duet_arm = fcw_body[duet_pos:]
-            if "duetfs_write_in_place(" not in duet_arm:
-                findings.append("kernel/subsystems/linux/linux_file_mmap.cpp: FileCtxWrite DuetFS arm must call duetfs_write_in_place")
+            if "DuetFsWriteInPlaceTracked(" not in duet_arm:
+                findings.append(
+                    "kernel/subsystems/linux/linux_file_mmap.cpp: FileCtxWrite DuetFS arm must call DuetFsWriteInPlaceTracked"
+                )
             if "duetfs_write_at(" in duet_arm:
                 findings.append("kernel/subsystems/linux/linux_file_mmap.cpp: FileCtxWrite DuetFS arm must not call extending duetfs_write_at")
+    duetfs_text = (root / "kernel/fs/duetfs.cpp").read_text(encoding="utf-8")
+    wip_pos = duetfs_text.find("u32 DuetFsWriteInPlaceTracked(")
+    if wip_pos < 0:
+        findings.append("kernel/fs/duetfs.cpp: missing DuetFsWriteInPlaceTracked")
+    else:
+        wip_end = duetfs_text.find("\n}\n", wip_pos)
+        wip_body = duetfs_text[wip_pos : wip_end if wip_end > 0 else len(duetfs_text)]
+        if "g_tracked_unlink_lock" not in wip_body or "duetfs_write_in_place(" not in wip_body:
+            findings.append(
+                "kernel/fs/duetfs.cpp: DuetFsWriteInPlaceTracked must hold g_tracked_unlink_lock and call duetfs_write_in_place"
+            )
+        if "duetfs_write_at(" in wip_body:
+            findings.append("kernel/fs/duetfs.cpp: DuetFsWriteInPlaceTracked must not call extending duetfs_write_at")
     return findings
 
 

@@ -2494,9 +2494,7 @@ i64 DoFallocate(u64 fd, u64 mode, u64 offset, u64 len)
         return kEBADF;
     // Overflow-safe end computation. Without this, a caller passing
     // offset near u64-max with a small len would wrap `want_end` to
-    // a tiny value, bypass the cached-size check, and truncate
-    // the file via Fat32TruncateAtPath(..., wrapped_end). Reject
-    // before the add.
+    // a tiny value, bypass the live-size check, and truncate the file.
     if (len > 0 && offset > (~u64(0)) - len)
         return kEINVAL;
     const u64 want_end = offset + len;
@@ -2510,10 +2508,13 @@ i64 DoFallocate(u64 fd, u64 mode, u64 offset, u64 len)
         core::LinuxFdAcquiredRelease(&acquired);
         return kEBADF;
     }
-    if (acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingDevPts ||
-        acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingCgroup ||
-        acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingVirtualDev ||
-        acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingVirtualProc)
+    // Explicit backend allowlist (gm:s41:00): only RamVol, Fat32, and DuetFs
+    // support fallocate(mode=0). Read-only / virtual / unsupported backings
+    // (Ramfs, Ext4, Ntfs, DevPts, Cgroup, VirtualDev, VirtualProc) return
+    // -EOPNOTSUPP instead of falling into the FAT32 path.
+    const u8 backing = acquired.snapshot.vfs_backing;
+    if (backing != core::Process::kLinuxFdBackingRamVol && backing != core::Process::kLinuxFdBackingFat32 &&
+        backing != core::Process::kLinuxFdBackingDuetFs)
     {
         core::LinuxFdAcquiredRelease(&acquired);
         return kEOPNOTSUPP;
@@ -2521,6 +2522,11 @@ i64 DoFallocate(u64 fd, u64 mode, u64 offset, u64 len)
     if ((acquired.snapshot.flags & core::Process::kLinuxFdFlagCanary) != 0)
     {
         ::duetos::security::CanaryTrip(acquired.snapshot.path, "fallocate-existing");
+        core::LinuxFdAcquiredRelease(&acquired);
+        return kEACCES;
+    }
+    if (::duetos::security::PersistenceCheck(acquired.snapshot.path, "fallocate"))
+    {
         core::LinuxFdAcquiredRelease(&acquired);
         return kEACCES;
     }
@@ -2544,21 +2550,27 @@ i64 DoFallocate(u64 fd, u64 mode, u64 offset, u64 len)
         return FinishRegularIo(&guard, &acquired, kEBADF);
     if ((status_flags & kOAccmode) == 0)
         return FinishRegularIo(&guard, &acquired, kEBADF);
-    if (want_end <= snapshot.size)
-        return FinishRegularIo(&guard, &acquired, 0);
-    if (want_end > static_cast<u64>(~u32(0)))
+    if (want_end > 0xFFFFFFFFULL)
         return FinishRegularIo(&guard, &acquired, kEFBIG);
+
+    core::Process::LinuxFd noted = snapshot;
+    core::LinuxFdRegularMetadataCommit commit{};
+    u64 old_live_size = snapshot.size;
+    u64 final_size = want_end;
+    bool did_mutate = false;
+
     if (snapshot.vfs_backing == core::Process::kLinuxFdBackingRamVol)
     {
         if (fs::routing::IsKernelPrivateRamVolPath(snapshot.path) || snapshot.vfs_object == 0)
             return FinishRegularIo(&guard, &acquired, kEIO);
         fs::VfsQuotaWriteGuard q_guard{};
         (void)q_guard.Lock(fs::VfsBackend::RamVol, 0u);
-        u64 q_old = snapshot.size;
+        u64 q_old = 0;
         bool is_dir = false;
         bool sealed = false;
         if (!fs::RamVolStatNode(snapshot.vfs_object, &q_old, &is_dir, &sealed))
             return FinishRegularIo(&guard, &acquired, kENOENT);
+        old_live_size = q_old;
         if (want_end <= q_old)
             return FinishRegularIo(&guard, &acquired, 0);
         if (q_guard.Locked())
@@ -2580,16 +2592,112 @@ i64 DoFallocate(u64 fd, u64 mode, u64 offset, u64 len)
         fs::PageCacheNoteBackingTruncate(
             fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, snapshot.vfs_object, 0), snapshot.path,
             want_end);
+        final_size = want_end;
+        did_mutate = true;
+    }
+    else if (snapshot.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
+    {
+        if (snapshot.first_cluster == 0)
+            return FinishRegularIo(&guard, &acquired, kEIO);
+        const fs::duetfs::Device dev =
+            fs::duetfs::DeviceForMountHandleForGeneration(snapshot.vfs_volume, snapshot.vfs_block_gen);
+        if (dev.read == nullptr)
+            return FinishRegularIo(&guard, &acquired, kEIO);
+        if (dev.read_only != 0 || dev.write == nullptr)
+            return FinishRegularIo(&guard, &acquired, kEROFS);
+        fs::VfsQuotaWriteGuard q_guard{};
+        (void)q_guard.Lock(fs::VfsBackend::DuetFs, snapshot.vfs_volume);
+        if (q_guard.Locked())
+        {
+            if (fs::duetfs::DuetFsNodeGeneration(snapshot.vfs_volume, snapshot.first_cluster) !=
+                snapshot.vfs_generation)
+                return FinishRegularIo(&guard, &acquired, kEIO);
+            u32 pre_sz = 0;
+            const u32 sz_st = fs::duetfs::duetfs_node_size(&dev, snapshot.first_cluster, &pre_sz);
+            if (sz_st != fs::duetfs::kStatusOk)
+                return FinishRegularIo(&guard, &acquired, kEIO);
+            if (want_end <= pre_sz)
+                return FinishRegularIo(&guard, &acquired, 0);
+            if (const i64 q_err = q_guard.Reserve(p, pre_sz, want_end); q_err < 0)
+                return FinishRegularIo(&guard, &acquired, q_err);
+        }
+        u32 duet_old = 0;
+        u32 duet_new = 0;
+        const u32 st =
+            fs::duetfs::DuetFsGrowTracked(&dev, snapshot.vfs_volume, snapshot.first_cluster, snapshot.vfs_generation,
+                                          static_cast<u32>(want_end), &duet_old, &duet_new);
+        if (st != fs::duetfs::kStatusOk)
+        {
+            (void)q_guard.Abort();
+            const i64 err = (st == fs::duetfs::kStatusReadOnly) ? kEROFS
+                            : (st == fs::duetfs::kStatusNoSpaceData || st == fs::duetfs::kStatusNoSpaceNodes ||
+                               st == fs::duetfs::kStatusNoSpaceExtents)
+                                ? kENOSPC
+                            : (st == fs::duetfs::kStatusNotFound) ? kENOENT
+                                                                  : kEIO;
+            return FinishRegularIo(&guard, &acquired, err);
+        }
+        old_live_size = duet_old;
+        final_size = duet_new;
+        if (duet_new <= duet_old)
+        {
+            (void)q_guard.Abort();
+            return FinishRegularIo(&guard, &acquired, 0);
+        }
+        (void)q_guard.Commit(duet_new, duet_old);
+        did_mutate = true;
     }
     else
     {
         const auto* v = ::duetos::fs::fat32::Fat32Volume(snapshot.vfs_volume);
         if (v == nullptr)
             return FinishRegularIo(&guard, &acquired, kENOENT);
+        if (::duetos::fs::fat32::Fat32VolumeIsReadOnly(v))
+            return FinishRegularIo(&guard, &acquired, kEROFS);
         fs::VfsQuotaWriteGuard q_guard{};
-        u64 q_old = snapshot.size;
-        if (q_guard.Lock(fs::VfsBackend::Fat32, snapshot.vfs_volume))
+        (void)q_guard.Lock(fs::VfsBackend::Fat32, snapshot.vfs_volume);
+        if ((snapshot.flags & core::Process::kLinuxFdFlagPendingCreate) != 0)
         {
+            old_live_size = 0;
+            if (q_guard.Locked())
+            {
+                if (const i64 q_err = q_guard.Reserve(p, 0u, want_end); q_err < 0)
+                    return FinishRegularIo(&guard, &acquired, q_err);
+            }
+            if (::duetos::fs::fat32::Fat32CreateAtPath(v, snapshot.path, "", 0) < 0)
+            {
+                (void)q_guard.Abort();
+                return FinishRegularIo(&guard, &acquired, kEIO);
+            }
+            if (want_end > 0 && ::duetos::fs::fat32::Fat32TruncateAtPath(v, snapshot.path, want_end) < 0)
+            {
+                (void)q_guard.Abort();
+                return FinishRegularIo(&guard, &acquired, kEIO);
+            }
+            (void)q_guard.Commit(want_end, 0u);
+            commit.flags_mask = core::Process::kLinuxFdFlagPendingCreate;
+            commit.flags_value = 0;
+            fs::fat32::DirEntry created{};
+            if (::duetos::fs::fat32::Fat32LookupPath(v, snapshot.path, &created))
+            {
+                commit.update_first_cluster = true;
+                commit.first_cluster = created.first_cluster;
+                commit.update_identity = true;
+                commit.vfs_object = created.slot_pos;
+                commit.vfs_generation = created.slot_gen;
+                noted.first_cluster = created.first_cluster;
+                noted.vfs_object = created.slot_pos;
+                noted.vfs_generation = created.slot_gen;
+                LinuxFileLocksRekeyFat32(snapshot.vfs_volume, snapshot.path, created.slot_pos, created.slot_gen);
+            }
+            final_size = want_end;
+            did_mutate = true;
+        }
+        else
+        {
+            // Always consult LIVE size (regardless of whether quota is locked)
+            // so a stale snapshot.size can never shrink a concurrently grown
+            // file or skip extending a concurrently shrunk file (gm:s41:00).
             fs::fat32::DirEntry live{};
             if (snapshot.vfs_object != 0)
             {
@@ -2601,29 +2709,35 @@ i64 DoFallocate(u64 fd, u64 mode, u64 offset, u64 len)
             {
                 return FinishRegularIo(&guard, &acquired, kENOENT);
             }
-            q_old = live.size_bytes;
+            const u64 q_old = live.size_bytes;
+            old_live_size = q_old;
             if (want_end <= q_old)
                 return FinishRegularIo(&guard, &acquired, 0);
-            if (const i64 q_err = q_guard.Reserve(p, q_old, want_end); q_err < 0)
-                return FinishRegularIo(&guard, &acquired, q_err);
+            if (q_guard.Locked())
+            {
+                if (const i64 q_err = q_guard.Reserve(p, q_old, want_end); q_err < 0)
+                    return FinishRegularIo(&guard, &acquired, q_err);
+            }
+            const i64 rc = (snapshot.vfs_object != 0)
+                               ? ::duetos::fs::fat32::Fat32TruncateAtSlot(v, snapshot.vfs_object,
+                                                                          snapshot.vfs_generation, want_end)
+                               : ::duetos::fs::fat32::Fat32TruncateAtPath(v, snapshot.path, want_end);
+            if (rc < 0)
+            {
+                (void)q_guard.Abort();
+                return FinishRegularIo(&guard, &acquired, kEIO);
+            }
+            (void)q_guard.Commit(want_end, q_old);
+            final_size = want_end;
+            did_mutate = true;
         }
-        const i64 rc =
-            (snapshot.vfs_object != 0)
-                ? ::duetos::fs::fat32::Fat32TruncateAtSlot(v, snapshot.vfs_object, snapshot.vfs_generation, want_end)
-                : ::duetos::fs::fat32::Fat32TruncateAtPath(v, snapshot.path, want_end);
-        if (rc < 0)
-        {
-            (void)q_guard.Abort();
-            return FinishRegularIo(&guard, &acquired, kEIO);
-        }
-        (void)q_guard.Commit(want_end, q_old);
     }
-    LinuxPageCacheNoteTruncate(snapshot, want_end); // grown: mapped readers see the zeroed tail
+    if (did_mutate)
+        LinuxPageCacheNoteTruncate(noted, final_size); // grown: mapped readers see the zeroed tail
 
-    core::LinuxFdRegularMetadataCommit commit{};
     commit.update_size = true;
-    commit.size = static_cast<u32>(want_end);
-    const u64 growth = want_end - snapshot.size;
+    commit.size = static_cast<u32>(final_size);
+    const u64 growth = (final_size > old_live_size) ? (final_size - old_live_size) : 0u;
     if (!core::LinuxFdCommitRegularMetadataAcquired(p, static_cast<u32>(fd), &acquired, &guard, &commit))
         return FinishRegularWrite(p, &guard, &acquired, growth, kEBADF);
     return FinishRegularWrite(p, &guard, &acquired, growth, 0);

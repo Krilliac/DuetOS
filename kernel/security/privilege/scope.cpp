@@ -11,15 +11,6 @@ char Lower(char c)
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
 }
 
-bool EqCI(const char* a, const char* b)
-{
-    u32 i = 0;
-    for (; a[i] != '\0' && b[i] != '\0'; ++i)
-        if (Lower(a[i]) != Lower(b[i]))
-            return false;
-    return a[i] == b[i];
-}
-
 // A byte legal in a privileged path: printable ASCII only, and never a
 // backslash (FAT/NTFS separator confusion) or colon (NTFS ADS / drive letter).
 // Rejecting >=0x80 conservatively closes NFD/NFC + homoglyph aliasing.
@@ -110,6 +101,19 @@ const char* Basename(const char* p)
     return b;
 }
 
+bool IsRefusedAuditBasename(const char* base)
+{
+    static constexpr char kAuditName[] = "audit.log";
+    u32 i = 0;
+    for (; kAuditName[i] != '\0'; ++i)
+    {
+        if (base[i] == '\0' || Lower(base[i]) != kAuditName[i])
+            return false;
+    }
+    // Refuse exact "audit.log" and staging/backup siblings ("audit.log.*", "audit.log~*").
+    return base[i] == '\0' || base[i] == '.' || base[i] == '~';
+}
+
 bool IsRefused(const char* canon)
 {
     if (canon[0] == '/' && canon[1] == '\0')
@@ -117,7 +121,7 @@ bool IsRefused(const char* canon)
     if (UnderOrEqualCI(canon, "/dev") || UnderOrEqualCI(canon, "/proc") || UnderOrEqualCI(canon, "/sys") ||
         UnderOrEqualCI(canon, "/boot"))
         return true;
-    if (EqCI(Basename(canon), "audit.log")) // case-insensitive; trailing-dot/colon already refused upstream
+    if (IsRefusedAuditBasename(Basename(canon)))
         return true;
     return false;
 }

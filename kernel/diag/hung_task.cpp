@@ -23,6 +23,7 @@
 #include "diag/fma/ereport.h"
 #include "fs/fat32.h"
 #include "log/klog.h"
+#include "mm/kheap.h"
 #include "sched/sched.h"
 #include "security/fault_domain.h"
 #include "util/types.h"
@@ -356,9 +357,21 @@ namespace
 struct SelfTestFixture
 {
     sched::WaitQueue wq;
-    volatile bool entered_block;
-    volatile bool please_exit;
+    u32 entered_block;
+    u32 please_exit;
+    u32 exited;
+    u32 refs;
 };
+
+void ReleaseSelfTestFixture(SelfTestFixture* fx)
+{
+    if (fx == nullptr)
+        return;
+    if (__atomic_sub_fetch(&fx->refs, 1u, __ATOMIC_ACQ_REL) == 0u)
+    {
+        mm::KFree(fx);
+    }
+}
 
 constexpr const char* kSelfTestTaskName = "hung-task-selftest-victim";
 
@@ -366,25 +379,27 @@ constexpr const char* kSelfTestTaskName = "hung-task-selftest-victim";
 {
     auto* fx = static_cast<SelfTestFixture*>(arg);
     // Block UNTIMED on the fixture's wait queue. Untimed is
-    // crucial — a timed wait would have the victim flipping
-    // Blocked↔Ready repeatedly, racing with the test driver's
+    // crucial -- a timed wait would have the victim flipping
+    // Blocked<->Ready repeatedly, racing with the test driver's
     // snapshot + rewind. With untimed blocking, the victim
     // stays in Blocked state until the driver explicitly calls
     // `WaitQueueWakeAll(&fx->wq)` during teardown. The Cli/Sti
     // bracket is the standard WaitQueue "check condition then
     // block" race closer.
-    while (!fx->please_exit)
+    while (__atomic_load_n(&fx->please_exit, __ATOMIC_ACQUIRE) == 0u)
     {
         arch::Cli();
-        if (fx->please_exit)
+        if (__atomic_load_n(&fx->please_exit, __ATOMIC_ACQUIRE) != 0u)
         {
             arch::Sti();
             break;
         }
-        fx->entered_block = true;
+        __atomic_store_n(&fx->entered_block, 1u, __ATOMIC_RELEASE);
         sched::WaitQueueBlock(&fx->wq);
         arch::Sti();
     }
+    __atomic_store_n(&fx->exited, 1u, __ATOMIC_RELEASE);
+    ReleaseSelfTestFixture(fx);
     sched::SchedExit();
 }
 
@@ -397,7 +412,7 @@ void HungTaskSelfTest()
     g_self_test_in_progress = true;
 
     // Snapshot the warnings counter so we can assert on the
-    // delta — other subsystems writing to it would otherwise
+    // delta -- other subsystems writing to it would otherwise
     // make the asserts brittle.
     const u64 saved_warnings = __atomic_load_n(&g_warnings_total, __ATOMIC_RELAXED);
 
@@ -411,19 +426,33 @@ void HungTaskSelfTest()
         g_slots[i].warned_at_tick = 0;
     }
 
+    // Heap-allocate the shared fixture with an explicit 2-owner refcount
+    // (driver + victim) so even if the victim is slow to wake/exit on a
+    // busy system, it can never touch a freed stack frame.
+    auto* fx = static_cast<SelfTestFixture*>(mm::KMalloc(sizeof(SelfTestFixture)));
+    if (fx == nullptr)
+    {
+        g_self_test_in_progress = false;
+        arch::SerialWrite("[hung-task] self-test: SKIPPED (KMalloc failed)\n");
+        return;
+    }
+    fx->wq = sched::WaitQueue{};
+    fx->entered_block = 0u;
+    fx->please_exit = 0u;
+    fx->exited = 0u;
+    fx->refs = 2u;
+
     // Spawn the victim. SchedCreate puts it on the runqueue Ready;
     // we yield until it actually reaches the Blocked state.
-    SelfTestFixture fx = {};
-    fx.entered_block = false;
-    fx.please_exit = false;
-    const sched::TaskCreateResult victim = sched::SchedCreate(&SelfTestVictimMain, &fx, kSelfTestTaskName);
+    const sched::TaskCreateResult victim = sched::SchedCreate(&SelfTestVictimMain, fx, kSelfTestTaskName);
     if (!victim.created)
     {
         // SchedCreate logs its own failure; bail without panic so
         // a release build under memory pressure doesn't take the
         // box down for a self-test miss. Self-test contract is
-        // "panic on the gating-logic-wrong path" — a resource
+        // "panic on the gating-logic-wrong path" -- a resource
         // failure here is not a gating bug.
+        mm::KFree(fx);
         g_self_test_in_progress = false;
         arch::SerialWrite("[hung-task] self-test: SKIPPED (SchedCreate failed)\n");
         return;
@@ -551,32 +580,17 @@ void HungTaskSelfTest()
         core::Panic("diag/hung-task", "self-test: rate limit failed (re-warned)");
     }
 
-    // Tell the victim to exit, kick its wait queue, and yield
-    // until it's actually gone so we don't leak. The reaper
-    // does the actual cleanup; we just need the task off the
-    // wait queue and through Schedule() so it transitions to
-    // Dead.
-    fx.please_exit = true;
+    // Tell the victim to exit, kick its wait queue, and wait (bounded) for
+    // the victim to observe please_exit and release its fixture reference.
+    // Even if the victim lags past the yield bound, the refcounted heap
+    // fixture stays valid until the victim exits and drops its own ref.
+    __atomic_store_n(&fx->please_exit, 1u, __ATOMIC_RELEASE);
+    for (u32 i = 0; i < 1024u && __atomic_load_n(&fx->exited, __ATOMIC_ACQUIRE) == 0u; ++i)
     {
-        u64 woken = 0;
-        for (u32 i = 0; i < 64 && woken == 0; ++i)
-        {
-            woken = sched::WaitQueueWakeAll(&fx.wq);
-            sched::SchedYield();
-        }
-    }
-
-    // Give the scheduler several rounds to let the victim
-    // observe please_exit and call SchedExit. Bounded — if it
-    // never exits, the next boot's hung-task detector will
-    // flag the lingering victim itself, which is at least
-    // self-consistent. We do NOT panic on lingering exit
-    // because the timing depends on heartbeat-aligned races
-    // that aren't part of what the self-test asserts.
-    for (u32 i = 0; i < 256; ++i)
-    {
+        (void)sched::WaitQueueWakeAll(&fx->wq);
         sched::SchedYield();
     }
+    ReleaseSelfTestFixture(fx);
 
     // Clear the slot table so the per-TID rate limit doesn't
     // carry forward into the production walker — production
