@@ -11361,3 +11361,29 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
 )
+
+# fx-net: browser fetch path against a hostile server (critical headers, 304 /
+# 200 cache eviction, body checksums, render-or-save decision, fetch deadline).
+add_host_test(http_fetch_hardening)
+target_compile_definitions(test_http_fetch_hardening PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(test_http_fetch_hardening BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+target_sources(
+    test_http_fetch_hardening
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/http_pool.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/http_content.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/adler32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/deflate.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/gzip.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
+)
+target_link_libraries(test_http_fetch_hardening PRIVATE Threads::Threads)
+
+# fx-net: browser ResolveHost and revocation ResolveIpv4, compiled verbatim,
+# against a model of the single global DNS query slot.
+add_host_test(dns_retry_callers)
+target_compile_definitions(test_dns_retry_callers PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(dns_retry_callers apps/browser.cpp "bool ResolveHost" fx_net_resolve_host)
+host_kernel_function(dns_retry_callers net/tls_revocation_net.cpp "bool ResolveIpv4" fx_net_resolve_ipv4)
