@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
-"""Contract for the gfx-clean smoke: it must use a command COM1 may run.
+"""Contract for the gfx-clean smoke: its commands, their gates and its verdict.
 
 WHY
     tools/test/gfx-frames-clean-smoke.sh drives the kernel serial shell.
-    COM1 is never an admin line (ShellLineIsAdmin), and bare `gfx` was
-    RequireAdmin("GFX")-gated, so the smoke exited 4 on every run. The
-    read-only `gfx stats` arm is ungated. Also, `RC=$?` after a `python3 -
-    <<PY` heredoc never ran under `set -e`, so the serial-log path line was
-    lost on failure; both smoke scripts must capture with `|| RC=$?`.
+    COM1 is never an admin line (ShellLineIsAdmin) and bare `gfx` is
+    RequireAdmin("GFX")-gated, so both commands the smoke sends must be
+    dispatched before that gate. The ui-ticker composes only when something
+    changed, so the smoke cannot wait for an unchanged recompose: it asks
+    for one with `gfx recompose` and reads a ticker pass counter. Also,
+    `RC=$?` after a `python3 - <<PY` heredoc never ran under `set -e`, so
+    both smoke scripts must capture with `|| RC=$?`.
 
 CHECKS
-    (a) the script sends `gfx stats`
-    (b) shell_dispatch.cpp's gfx arm tests argv[1] == "stats" BEFORE RequireAdmin("GFX")
-    (c) 'frames composed:' and 'clean=' literals exist in kernel/shell/*.cpp
-    (d) gfx-frames-clean-smoke.sh and desktop-frame-diff.sh use `|| RC=$?`
+    (a) the script sends `gfx stats` and `gfx recompose`, nothing else of `gfx`
+    (b) shell_dispatch.cpp's gfx arm handles "stats" and "recompose" BEFORE RequireAdmin("GFX")
+    (c) the literals the script parses exist in kernel/shell/*.cpp
+    (d) `gfx recompose` is bounded, refuses the login gate, and prints nothing under CompositorLock
+    (e) UiTickerTask counts its passes
+    (f) gfx-frames-clean-smoke.sh and desktop-frame-diff.sh use `|| RC=$?`
+    (g) the script's verdict() (executed here) passes a healthy run and fails each failure mode
 """
 
 from __future__ import annotations
@@ -24,16 +29,48 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
+# Healthy run: 8 recomposes of which 7 elided; 65 s idle, 55 ticker passes, 50 composes.
+HEALTHY = {"burst": 8, "re_composed": 8, "re_clean": 7, "re_full": 0,
+           "idle": 65, "elapsed": 66.0, "passes": 55, "composed": 50, "full": 0}
+# failure mode -> (changed numbers, text the message must carry)
+BROKEN = {
+    "content diff off": ({"re_clean": 0, "re_full": 8}, "content diff"),
+    "nothing elided": ({"re_clean": 0}, "content diff"),
+    "no compose on demand": ({"re_composed": 0, "re_clean": 0}, "did not compose"),
+    "ticker stopped": ({"passes": 0, "composed": 0}, "ui-ticker"),
+    "frozen": ({"composed": 0}, "frozen"),
+    "compose per slice": ({"composed": 220}, "needless"),
+    "compose too fast": ({"passes": 220, "composed": 200}, "once a second"),
+    "full frame": ({"full": 1}, "full frame"),
+}
+
+
+def check_verdict(script: str) -> list[str]:
+    found = re.search(r"^# --- verdict begin\n(.*?)^# --- verdict end$", script, re.M | re.S)
+    if not found:
+        return ["gfx-frames-clean-smoke.sh has no '# --- verdict begin/end' block"]
+    scope: dict = {}
+    exec(compile(found.group(1), "verdict", "exec"), scope)  # noqa: S102 - our own tracked script
+    errs = []
+    got = scope["verdict"](**HEALTHY)
+    if got:
+        errs.append(f"verdict() fails a healthy run: {got}")
+    for name, (change, needle) in BROKEN.items():
+        got = scope["verdict"](**{**HEALTHY, **change})
+        if not any(needle in msg for msg in got):
+            errs.append(f"verdict() does not name the failure '{name}' (want {needle!r}, got {got})")
+    return errs
+
 
 def check(root: Path) -> list[str]:
     errs: list[str] = []
     script = (root / "tools/test/gfx-frames-clean-smoke.sh").read_text(encoding="utf-8")
-    sent = re.findall(r'sendall\(b"(gfx[^"]*?)\\n"\)', script)
-    if sent != ["gfx stats"]:
-        errs.append(f"gfx-frames-clean-smoke.sh must send exactly `gfx stats`, sends {sent}")
+    sent = set(re.findall(r'command\("(gfx(?: [a-z]+)?)', script))
+    if sent != {"gfx stats", "gfx recompose"}:
+        errs.append(f"gfx-frames-clean-smoke.sh must send `gfx stats` and `gfx recompose`, sends {sorted(sent)}")
 
     if "motion=off" not in script:
-        errs.append("gfx-frames-clean-smoke.sh must boot with motion=off (the animated wallpaper makes every idle recompose partial, never clean)")
+        errs.append("gfx-frames-clean-smoke.sh must boot with motion=off (an animated wallpaper composes on its own)")
 
     disp = (root / "kernel/shell/shell_dispatch.cpp").read_text(encoding="utf-8")
     start = disp.find('StrEq(cmd, "gfx")')
@@ -41,16 +78,36 @@ def check(root: Path) -> list[str]:
         errs.append('shell_dispatch.cpp has no StrEq(cmd, "gfx") arm')
     else:
         arm = disp[start:start + 1200]
-        stats = arm.find('StrEq(argv[1], "stats")')
         admin = arm.find('RequireAdmin("GFX")')
-        if stats < 0 or admin < 0 or stats > admin:
-            errs.append('gfx arm must test argv[1] == "stats" before RequireAdmin("GFX")')
+        for sub in ("stats", "recompose"):
+            at = arm.find(f'StrEq(argv[1], "{sub}")')
+            if at < 0 or admin < 0 or at > admin:
+                errs.append(f'gfx arm must test argv[1] == "{sub}" before RequireAdmin("GFX")')
 
     shell_src = "".join(p.read_text(encoding="utf-8", errors="replace")
                         for p in sorted((root / "kernel/shell").glob("*.cpp")))
-    for lit in ("frames composed:", "clean="):
+    for lit in ("frames composed:", "clean=", "ui-ticker passes:", "recompose: composed="):
         if lit not in shell_src:
             errs.append(f"kernel/shell/*.cpp no longer prints {lit!r}")
+
+    display = (root / "kernel/shell/shell_display.cpp").read_text(encoding="utf-8")
+    body = re.search(r"^void GfxRecompose\(.*?^}", display, re.M | re.S)
+    if not body:
+        errs.append("shell_display.cpp has no GfxRecompose()")
+    else:
+        text = body.group(0)
+        if "kGfxRecomposeMax = 16" not in display or "n > kGfxRecomposeMax" not in text:
+            errs.append("GfxRecompose must bound its count to 16")
+        if "LoginIsActive()" not in text:
+            errs.append("GfxRecompose must refuse while the login gate is up (COM1 is unauthenticated)")
+        held = text[text.find("CompositorLock();"):text.find("CompositorUnlock();")]
+        if not held or "ConsoleWrite" in held:
+            errs.append("GfxRecompose must take CompositorLock and print nothing while holding it")
+
+    ticker = (root / "kernel/core/boot_tasks.cpp").read_text(encoding="utf-8")
+    at = ticker.find("void UiTickerTask(")
+    if at < 0 or "RenderStatsOnUiTickerPass()" not in ticker[at:at + 12000]:
+        errs.append("UiTickerTask must count its passes (RenderStatsOnUiTickerPass)")
 
     for rel in ("tools/test/gfx-frames-clean-smoke.sh", "tools/test/desktop-frame-diff.sh"):
         text = (root / rel).read_text(encoding="utf-8")
@@ -58,7 +115,7 @@ def check(root: Path) -> list[str]:
             errs.append(f"{rel}: heredoc python must be captured with `|| RC=$?`")
         if re.search(r"^RC=\$\?$", text, re.M):
             errs.append(f"{rel}: bare `RC=$?` after a set -e heredoc never runs")
-    return errs
+    return errs + check_verdict(script)
 
 
 def main() -> int:
