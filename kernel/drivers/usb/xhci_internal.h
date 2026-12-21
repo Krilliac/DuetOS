@@ -585,6 +585,9 @@ struct DeviceState
     u8 msc_bulk_out_ep;
     u16 msc_bulk_out_mps;
     u8 class_driver; // UsbClassDriver that can run the device; the binder reads it lock-free
+    // Set by XhciEnumerationFinished. Until then enumeration alone owns EP0, the
+    // scratch page and the input context; its transfers do not take Ep0Scope.
+    bool enumerated;
     // Bitmask indexed by DCI (bits 1..31): set when ResetEndpoint succeeded on
     // a Halted endpoint whose SetTrDequeue or CLEAR_FEATURE(ENDPOINT_HALT)
     // failed, cleared only once CLEAR_FEATURE(ENDPOINT_HALT) succeeds.
@@ -957,6 +960,15 @@ inline bool XhciIsDeviceGone(const DeviceState& dev)
 #endif
 }
 
+inline bool XhciIsEnumerated(const DeviceState& dev)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    return dev.enumerated;
+#else
+    return __atomic_load_n(&dev.enumerated, __ATOMIC_ACQUIRE);
+#endif
+}
+
 void XhciMarkControllerGone(Runtime& rt, u32 usbsts, const char* where);
 
 // Check live USBSTS if not already latched; returns true iff gone.
@@ -1049,6 +1061,12 @@ bool ResetRootPortWithWarmFallback(Runtime& rt, u64 portsc_off, u32* out_portsc,
 
 // Bounded depth-1..2 USB Hub bring-up and downstream port enumeration.
 void EnumerateHubDownstream(Runtime& rt, ControllerInfo& info, PortRecord& hub_port, DeviceState* hub_dev, u8 depth);
+
+// Enumeration is done with every device below root port `port_num` (0 = all
+// ports) of a published controller: hand them to the class drivers and the
+// keyboard lights. Every path that enumerates must end here. Task context,
+// caller holds the life lock.
+void XhciEnumerationFinished(u32 ctrlr_idx, u8 port_num);
 
 // GET_DESCRIPTOR(Device) on EP0; populates port->dev_class / etc.
 bool FetchDeviceDescriptor(Runtime& rt, PortRecord& port);

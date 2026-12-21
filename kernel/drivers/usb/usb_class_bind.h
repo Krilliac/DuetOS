@@ -11,15 +11,22 @@
  *   extra control transfer.
  *
  * WHEN
+ *   A device is offered once enumeration has sent its last control transfer
+ *   to it (xhci::XhciDeviceClassDriver answers None before that). While the
+ *   sign-in screen is up nothing new starts: a device plugged into an
+ *   unattended PC waits, at no cost in attempts, until someone signs in. A
+ *   running adapter keeps running.
+ *
  *   The task is created when the first claimable device is enumerated (at
  *   boot or on hot-plug) and then sleeps until the next one arrives; a
  *   machine without such a device never has it.
  *
  * CONTEXT / LOCKING
- *   UsbClassBindArrived: task context, never blocks, safe under the xHCI
- *   port locks. The bring-up itself runs only in the "usb-bind" task, with
- *   no lock of this file held; each class driver serialises on its own
- *   lifetime mutex against the shell commands and against detach.
+ *   UsbClassBindArrived / UsbClassBindSignedIn: task context, never block,
+ *   safe under the xHCI life lock and the compositor lock. The bring-up
+ *   itself runs only in the "usb-bind" task, with no lock of this file held;
+ *   each class driver serialises on its own lifetime mutex against the shell
+ *   commands and against detach.
  */
 
 #include "drivers/usb/usb_class_gate.h"
@@ -53,17 +60,18 @@ constexpr bool UsbIsRndisControl(u8 iface_class, u8 subclass, u8 protocol)
            (iface_class == 0xE0 && subclass == 0x01 && protocol == 0x03);
 }
 
-/// Name the driver for a configuration descriptor tree of `len` bytes, or
-/// None. Asks for the same interfaces and endpoints the drivers need, so a
-/// match is a device the driver can open; NCM, modems and vendor-specific
-/// adapters are not matches. Malformed or truncated trees end the walk.
+/// Name the driver for a device of class `device_class` with a configuration
+/// descriptor tree of `len` bytes, or None. Asks for the same interfaces and
+/// endpoints the drivers need, so a match is a device the driver can open; NCM,
+/// modems and vendor-specific adapters are not matches, and a hub never is
+/// (enumeration keeps using it). Malformed or truncated trees end the walk.
 // GAP: a device that also has an audio, HID or storage function is left to
 // `usbnet probe` / `bt probe` - those functions select the configuration on
 // their own, and selecting it again resets their endpoints; revisit when
 // SET_CONFIGURATION has one owner per device.
-constexpr UsbClassDriver UsbClassMatchConfig(const u8* cfg, u32 len)
+constexpr UsbClassDriver UsbClassMatchConfig(u8 device_class, const u8* cfg, u32 len)
 {
-    if (cfg == nullptr || len < 9 || cfg[0] < 9 || cfg[1] != 0x02)
+    if (device_class == 0x09 || cfg == nullptr || len < 9 || cfg[0] < 9 || cfg[1] != 0x02)
         return UsbClassDriver::None;
     const u32 declared = u32(cfg[2]) | (u32(cfg[3]) << 8);
     const u32 total = declared < len ? declared : len;
@@ -93,7 +101,7 @@ constexpr UsbClassDriver UsbClassMatchConfig(const u8* cfg, u32 len)
             iface_class = d[5];
             const u8 sub = d[6];
             const u8 proto = d[7];
-            if (iface_class == 0x01 || iface_class == 0x03 || iface_class == 0x08)
+            if (iface_class == 0x01 || iface_class == 0x03 || iface_class == 0x08 || iface_class == 0x09)
                 return UsbClassDriver::None;
             in_bt = iface_class == 0xE0 && sub == 0x01 && proto == 0x01;
             ecm_control = ecm_control || (iface_class == 0x02 && sub == 0x06);
@@ -142,9 +150,12 @@ inline UsbClassBindResult UsbClassBindOutcome(const UsbClassGate& gate, u64 devi
     return UsbClassGateToken(gate) == device_token ? UsbClassBindResult::Bound : UsbClassBindResult::Busy;
 }
 
-/// Enumeration recorded a device some class driver can run: create the bind
-/// task if needed and wake it. Task context, does not block.
+/// Enumeration finished with a device some class driver can run: create the
+/// bind task if needed and wake it. Task context, does not block.
 void UsbClassBindArrived();
+
+/// The sign-in screen went away: start the devices that waited for it.
+void UsbClassBindSignedIn();
 
 #if defined(DUETOS_HOST_TEST)
 /// One pass of the bind task at tick `now`; returns the tick of the next

@@ -400,12 +400,17 @@ bool XhciDeviceDetachPending(u64 token);
 u32 XhciEnumerateDeviceTokens(u64* out, u32 max);
 
 /// The network or Bluetooth driver that can run the live device `token`, as
-/// enumeration read it from the configuration descriptor; None otherwise.
+/// enumeration read it from the configuration descriptor. None for other
+/// devices and while enumeration still talks to the device.
 UsbClassDriver XhciDeviceClassDriver(u64 token);
 
 /// True when `token` names a live (in-use, not gone) device on a live
 /// controller.
 bool XhciDeviceIsAlive(u64 token);
+
+/// True when `token` names a live device that enumeration has finished with.
+/// Control transfers to any other device are refused.
+bool XhciDeviceIsEnumerated(u64 token);
 
 /// True when `token` names a live device whose host controller advertises
 /// 64-bit DMA addressing (HCCPARAMS1.AC64). Returns false on unknown/gone

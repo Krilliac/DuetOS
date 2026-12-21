@@ -11446,6 +11446,8 @@ target_sources(
 )
 host_kernel_function(usb_class_match net/stack.cpp "bool ActiveIpv4ConfigRead" ucm_active_config)
 host_kernel_function(usb_class_match net/stack.cpp "bool Ipv4ConfigForTargetRead" ucm_target_config)
+host_kernel_function(usb_class_match drivers/usb/xhci_admin.cpp "u32 XhciEnumerateDeviceTokens" ucm_device_tokens)
+host_kernel_function(usb_class_match drivers/usb/xhci_admin.cpp "UsbClassDriver XhciDeviceClassDriver" ucm_device_class_driver)
 if(TARGET test_xhci_lifecycle_w3sc2)
     host_kernel_function(xhci_lifecycle_w3sc2 drivers/usb/xhci_admin.cpp "UsbClassDriver XhciDeviceClassDriver" xlc_device_class_driver)
 endif()

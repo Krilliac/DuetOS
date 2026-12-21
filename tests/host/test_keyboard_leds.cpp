@@ -393,7 +393,13 @@ void UsbLightsFollowCapsLock()
     pad.hid_eps[0].ready = true;
     pad.hid_eps[0].is_gamepad = true;
 
+    // Enumeration still talks to both keyboards: no report, and no retry.
     PressUsb(kUsageCaps);
+    EXPECT_FALSE(KeyboardCommandsTestPass());
+    EXPECT_TRUE(g_usb_reports.empty());
+    for (xi::DeviceState* d : {&boot, &combo, &pad})
+        d->enumerated = true;
+    g_sent.clear();
     EXPECT_FALSE(KeyboardCommandsTestPass());
     EXPECT_EQ(g_usb_reports.size(), size_t(2));
     if (g_usb_reports.size() == 2)

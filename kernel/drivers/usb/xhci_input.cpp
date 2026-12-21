@@ -274,7 +274,7 @@ bool XhciKeyboardsSetLeds(u8 mask)
         {
             DeviceOpScope pin(DeviceOpAcquireByToken(token));
             const DeviceState* dev = pin.Get();
-            if (dev == nullptr)
+            if (dev == nullptr || !XhciIsEnumerated(*dev)) // XhciEnumerationFinished asks again
                 continue;
             for (const HidEndpoint& ep : dev->hid_eps)
             {

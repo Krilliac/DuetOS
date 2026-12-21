@@ -5,8 +5,9 @@
 //                                         driver, retries, one device at a time
 //   kernel/drivers/usb/usb_net.h and the route selection of net/stack.cpp:
 //                                         a PCI NIC keeps the default route
-// The drivers' ProbeDevice calls, the device table, the scheduler and the
-// toast are recording fakes.
+//   kernel/drivers/usb/xhci_admin.cpp     which devices the task is offered
+// The drivers' ProbeDevice calls, the scheduler and the toast are recording
+// fakes.
 
 #include "host_test_helper.h"
 
@@ -17,9 +18,11 @@
 #include "drivers/usb/usb_class_bind.h"
 #include "drivers/usb/usb_net.h"
 #include "drivers/usb/xhci.h"
+#include "drivers/usb/xhci_internal.h"
 #include "drivers/video/notify.h"
 #include "log/klog.h"
 #include "net/ipv4_parse.h"
+#include "net/removable_iface.h"
 #include "net/stack.h"
 #include "sched/sched.h"
 #include "security/login.h"
@@ -39,10 +42,14 @@ using Bytes = std::vector<u8>;
 
 struct Dev
 {
-    u64 token;
+    u32 index; // in the xHCI device table
     UsbClassDriver driver;
+    bool enumerated = true;
 };
-std::vector<Dev> g_devices;
+constexpr u64 Tok(u32 index)
+{
+    return xhci::XhciMakeDeviceToken(index, 1);
+}
 std::map<u64, UsbClassBindResult> g_result; // answer per token, Failed when absent
 std::vector<std::pair<UsbClassDriver, u64>> g_probes;
 std::vector<std::string> g_toasts;
@@ -77,6 +84,10 @@ bool InterfaceIsBound(u32 index)
 {
     return index < kMaxNetInterfaces && g_ifaces[index].bound;
 }
+u64 InterfaceGenerationRead(u32)
+{
+    return 1; // what the bind below hands out; the PCI slots are never marked
+}
 Ipv4InterfaceConfig InterfaceIpv4ConfigRead(u32 index)
 {
     return g_ifaces[index].config;
@@ -107,21 +118,21 @@ UsbClassBindResult BtusbProbeDevice(u64 token)
 }
 namespace xhci
 {
-u32 XhciEnumerateDeviceTokens(u64* out, u32 max)
+namespace internal
 {
-    u32 n = 0;
-    for (const Dev& d : g_devices)
-        if (n < max)
-            out[n++] = d.token;
-    return n;
-}
-UsbClassDriver XhciDeviceClassDriver(u64 token)
+constinit DeviceState g_devices[kMaxDevicesTotal] = {};
+DeviceState* DeviceOpAcquireByToken(u64 token)
 {
-    for (const Dev& d : g_devices)
-        if (d.token == token)
-            return d.driver;
-    return UsbClassDriver::None;
+    for (u32 i = 0; i < kMaxDevicesTotal; ++i)
+        if (g_devices[i].in_use && XhciMakeDeviceToken(i, g_devices[i].device_gen) == token)
+            return &g_devices[i];
+    return nullptr;
 }
+void DeviceOpRelease(DeviceState&) {}
+} // namespace internal
+using namespace internal;
+#include "ucm_device_tokens.inc"
+#include "ucm_device_class_driver.inc"
 } // namespace xhci
 } // namespace duetos::drivers::usb
 
@@ -154,9 +165,9 @@ Bytes Config(const Bytes& body)
     c.insert(c.end(), body.begin(), body.end());
     return c;
 }
-UsbClassDriver Match(const Bytes& c)
+UsbClassDriver Match(const Bytes& c, u8 device_class = 0)
 {
-    return UsbClassMatchConfig(c.data(), static_cast<u32>(c.size()));
+    return UsbClassMatchConfig(device_class, c.data(), static_cast<u32>(c.size()));
 }
 
 // QEMU usb-net's first configuration (hw/usb/dev-network.c).
@@ -231,6 +242,7 @@ void Ignores()
     EXPECT_TRUE(Match(CdcEthernet(6, false)) == UsbClassDriver::None);       // no address descriptor
     EXPECT_TRUE(Match(CdcEthernet(6, true, 2)) == UsbClassDriver::None);     // data not on setting 1
     EXPECT_TRUE(Match(RndisWithControl(2, 2, 1)) == UsbClassDriver::None);   // a serial modem
+    EXPECT_TRUE(Match(QemuRndis(), 9) == UsbClassDriver::None);              // a hub, whatever else it says
     EXPECT_TRUE(Match(OneInterface(3, 1, 1)) == UsbClassDriver::None);       // keyboard
     EXPECT_TRUE(Match(OneInterface(8, 6, 0x50)) == UsbClassDriver::None);    // stick
     EXPECT_TRUE(Match(OneInterface(0x0E, 1, 0)) == UsbClassDriver::None);    // camera
@@ -253,13 +265,13 @@ void Ignores()
 // and a cut that loses an endpoint is not a match.
 void Malformed()
 {
-    EXPECT_TRUE(UsbClassMatchConfig(nullptr, 64) == UsbClassDriver::None);
+    EXPECT_TRUE(UsbClassMatchConfig(0, nullptr, 64) == UsbClassDriver::None);
     for (const Bytes& whole : {QemuRndis(), CdcEthernet(6), Bluetooth()})
     {
         for (size_t n = 0; n + 7 < whole.size(); ++n)
         {
             const Bytes cut(whole.begin(), whole.begin() + static_cast<long>(n));
-            const UsbClassDriver got = UsbClassMatchConfig(cut.data(), static_cast<u32>(cut.size()));
+            const UsbClassDriver got = UsbClassMatchConfig(0, cut.data(), static_cast<u32>(cut.size()));
             EXPECT_TRUE(got == UsbClassDriver::None || got == UsbClassDriver::Bluetooth);
         }
         for (size_t at = 0; at < whole.size(); ++at)
@@ -274,10 +286,26 @@ void Malformed()
     }
 }
 
+// The devices on the bus from now on.
+void Plug(const std::vector<Dev>& devices)
+{
+    for (xhci::internal::DeviceState& d : xhci::internal::g_devices)
+        d = {};
+    for (const Dev& dev : devices)
+    {
+        xhci::internal::DeviceState& d = xhci::internal::g_devices[dev.index];
+        d.in_use = true;
+        d.slot_id = 1;
+        d.device_gen = 1;
+        d.class_driver = static_cast<u8>(dev.driver);
+        d.enumerated = dev.enumerated;
+    }
+}
+
 void Reset()
 {
     UsbClassBindTestReset();
-    g_devices.clear();
+    Plug({});
     g_result.clear();
     g_probes.clear();
     g_toasts.clear();
@@ -290,14 +318,12 @@ void Reset()
 void BindsOnlyTheMatchingDevice()
 {
     Reset();
-    g_devices = {{1, UsbClassDriver::None}, {2, UsbClassDriver::Rndis}, {3, UsbClassDriver::Bluetooth}};
-    g_result = {{2, UsbClassBindResult::Bound}, {3, UsbClassBindResult::Bound}};
-    const u64 due = UsbClassBindTestScan(1000);
-    EXPECT_TRUE(due > 1000);
-    EXPECT_TRUE(g_probes.empty()); // enumeration may still be busy with it
+    Plug({{1, UsbClassDriver::None}, {2, UsbClassDriver::Rndis}, {3, UsbClassDriver::Bluetooth}});
+    g_result = {{Tok(2), UsbClassBindResult::Bound}, {Tok(3), UsbClassBindResult::Bound}};
+    const u64 due = 1000;
     EXPECT_EQ(UsbClassBindTestScan(due), u64(0));
-    const std::vector<std::pair<UsbClassDriver, u64>> want = {{UsbClassDriver::Rndis, 2},
-                                                              {UsbClassDriver::Bluetooth, 3}};
+    const std::vector<std::pair<UsbClassDriver, u64>> want = {{UsbClassDriver::Rndis, Tok(2)},
+                                                              {UsbClassDriver::Bluetooth, Tok(3)}};
     EXPECT_TRUE(g_probes == want);
     EXPECT_EQ(g_toasts.size(), size_t(2));
     EXPECT_TRUE(g_toasts[0] == "USB network adapter ready"); // no lease yet
@@ -305,17 +331,31 @@ void BindsOnlyTheMatchingDevice()
     EXPECT_EQ(UsbClassBindTestScan(due + 5000), u64(0));
     EXPECT_EQ(g_probes.size(), size_t(2));
     // Re-plugged: a new token starts over.
-    g_devices = {{12, UsbClassDriver::Rndis}};
-    g_result = {{12, UsbClassBindResult::Bound}};
+    Plug({{12, UsbClassDriver::Rndis}});
+    g_result = {{Tok(12), UsbClassBindResult::Bound}};
     (void)UsbClassBindTestScan(due + 6000);
-    (void)UsbClassBindTestScan(due + 7000);
     EXPECT_EQ(g_probes.size(), size_t(3));
+}
+
+// Enumeration sends its transfers on the same endpoint-0 ring a driver would
+// use. However long it takes, no pass touches the device before it is done.
+void EnumerationKeepsTheDeviceToItself()
+{
+    Reset();
+    g_result = {{Tok(4), UsbClassBindResult::Bound}};
+    Plug({{4, UsbClassDriver::Rndis, false}});
+    for (u64 now = 0; now < 1'000'000; now += 1000)
+        EXPECT_EQ(UsbClassBindTestScan(now), u64(0));
+    EXPECT_TRUE(g_probes.empty());
+    Plug({{4, UsbClassDriver::Rndis}});
+    EXPECT_EQ(UsbClassBindTestScan(1'000'000), u64(0));
+    EXPECT_EQ(g_probes.size(), size_t(1));
 }
 
 void FailureBacksOffAndEnds()
 {
     Reset();
-    g_devices = {{7, UsbClassDriver::CdcEcm}};
+    Plug({{7, UsbClassDriver::CdcEcm}});
     u64 now = 100;
     u64 last_gap = 0;
     u32 passes = 0;
@@ -336,14 +376,14 @@ void FailureBacksOffAndEnds()
 void SecondDeviceTakesOverWhenTheFirstLeaves()
 {
     Reset();
-    g_devices = {{1, UsbClassDriver::Rndis}, {2, UsbClassDriver::Rndis}};
-    g_result = {{1, UsbClassBindResult::Bound}, {2, UsbClassBindResult::Busy}};
+    Plug({{1, UsbClassDriver::Rndis}, {2, UsbClassDriver::Rndis}});
+    g_result = {{Tok(1), UsbClassBindResult::Bound}, {Tok(2), UsbClassBindResult::Busy}};
     u64 now = UsbClassBindTestScan(0);
     for (int i = 0; i < 20; ++i) // far more than the failure limit
         now = UsbClassBindTestScan(now);
     EXPECT_TRUE(now != 0);
-    g_devices = {{2, UsbClassDriver::Rndis}};
-    g_result[2] = UsbClassBindResult::Bound;
+    Plug({{2, UsbClassDriver::Rndis}});
+    g_result[Tok(2)] = UsbClassBindResult::Bound;
     EXPECT_EQ(UsbClassBindTestScan(now), u64(0));
     EXPECT_EQ(g_toasts.size(), size_t(2));
 }
@@ -352,8 +392,8 @@ void SecondDeviceTakesOverWhenTheFirstLeaves()
 void WaitsForSignIn()
 {
     Reset();
-    g_devices = {{1, UsbClassDriver::Rndis}};
-    g_result = {{1, UsbClassBindResult::Bound}};
+    Plug({{1, UsbClassDriver::Rndis}});
+    g_result = {{Tok(1), UsbClassBindResult::Bound}};
     u64 now = 1000;
     const auto pass = [&now]
     {
@@ -361,13 +401,12 @@ void WaitsForSignIn()
         now = next != 0 ? next : now + 10000;
         return next;
     };
-    (void)pass();
     (void)pass(); // an image without a sign-in starts it at once
     EXPECT_EQ(g_probes.size(), size_t(1));
 
     // The running adapter stays; a new one waits, for free.
     g_sign_in_screen = true;
-    g_devices.push_back({2, UsbClassDriver::CdcEcm}); // refuses to start
+    Plug({{1, UsbClassDriver::Rndis}, {2, UsbClassDriver::CdcEcm}}); // the new one refuses to start
     for (int i = 0; i < 20; ++i)
         (void)pass();
     EXPECT_EQ(g_probes.size(), size_t(1));
@@ -379,7 +418,7 @@ void WaitsForSignIn()
     EXPECT_EQ(g_probes.size(), size_t(1 + 5)); // all five attempts were left
 
     // Locked between two attempts: the retry waits as well.
-    g_devices = {{3, UsbClassDriver::CdcEcm}};
+    Plug({{3, UsbClassDriver::CdcEcm}});
     while (g_probes.size() < 1 + 5 + 2)
         (void)pass();
     g_sign_in_screen = true;
@@ -399,6 +438,9 @@ void OneTaskOnFirstArrival()
     UsbClassBindArrived();
     EXPECT_EQ(g_tasks, 1u);
     EXPECT_EQ(g_wakes, 1u);
+    UsbClassBindSignedIn();
+    EXPECT_EQ(g_tasks, 1u);
+    EXPECT_EQ(g_wakes, 2u);
 }
 
 net::Ipv4InterfaceConfig Lease(u8 subnet)
@@ -546,6 +588,7 @@ int main()
     Ignores();
     Malformed();
     BindsOnlyTheMatchingDevice();
+    EnumerationKeepsTheDeviceToItself();
     FailureBacksOffAndEnds();
     SecondDeviceTakesOverWhenTheFirstLeaves();
     WaitsForSignIn();

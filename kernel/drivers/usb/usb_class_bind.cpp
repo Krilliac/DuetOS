@@ -14,6 +14,7 @@
 #include "drivers/video/notify.h"
 #include "log/klog.h"
 #include "sched/sched.h"
+#include "security/login.h"
 
 namespace duetos::drivers::usb
 {
@@ -22,9 +23,8 @@ namespace
 {
 
 constexpr u32 kMaxDevices = 16;
-// Ticks (100 Hz). The first attempt waits until enumeration has finished with
-// the device; during boot also until its controller is published.
-constexpr u64 kSettleTicks = 50;
+// Ticks (100 Hz).
+constexpr u64 kBootPollTicks = 50;
 constexpr u64 kRetryTicks = 100; // doubles per failure
 constexpr u64 kBusyTicks = 500;
 constexpr u8 kMaxAttempts = 5;
@@ -87,7 +87,7 @@ Pending* FindOrAdd(u64 token, u64 now)
             free_slot = &p;
     }
     if (free_slot != nullptr)
-        *free_slot = Pending{.token = token, .due = now + kSettleTicks, .attempts = 0, .settled = false};
+        *free_slot = Pending{.token = token, .due = now, .attempts = 0, .settled = false};
     return free_slot;
 }
 
@@ -104,7 +104,8 @@ void Attempt(Pending& p, UsbClassDriver driver, u64 now)
             arch::SerialWrite(DriverName(driver));
             arch::SerialWrite(" online\n");
         }
-        video::NotifyShow(driver == UsbClassDriver::Bluetooth ? "Bluetooth adapter ready" : "USB network connected");
+        video::NotifyShow(driver == UsbClassDriver::Bluetooth ? "Bluetooth adapter ready"
+                                                              : "USB network adapter ready");
         return;
     }
     case UsbClassBindResult::Busy:
@@ -146,7 +147,7 @@ u64 Scan(u64 now)
         if (driver == UsbClassDriver::None)
             continue;
         Pending* p = FindOrAdd(tokens[i], now);
-        if (p == nullptr || p->settled)
+        if (p == nullptr || p->settled || ::duetos::core::LoginIsActive()) // UsbClassBindSignedIn wakes us
             continue;
         if (now >= p->due)
             Attempt(*p, driver, now);
@@ -162,7 +163,7 @@ void BindTask(void*)
     // The boot self-tests use fixed interface slots (the simulated access point
     // has the slot a USB NIC would take), so leave the table to them until then.
     while (!arch::InitIsComplete())
-        sched::SchedSleepTicks(kSettleTicks);
+        sched::SchedSleepTicks(kBootPollTicks);
     for (;;)
     {
         const u64 seen = __atomic_load_n(&g_arrivals, __ATOMIC_ACQUIRE);
@@ -193,6 +194,12 @@ void UsbClassBindArrived()
         }
         return;
     }
+    (void)sched::WaitQueueWakeOne(&g_wait);
+}
+
+void UsbClassBindSignedIn()
+{
+    __atomic_add_fetch(&g_arrivals, 1, __ATOMIC_RELEASE);
     (void)sched::WaitQueueWakeOne(&g_wait);
 }
 

@@ -116,8 +116,16 @@ UsbClassDriver XhciDeviceClassDriver(u64 token)
 {
     DeviceOpScope pin(DeviceOpAcquireByToken(token));
     const DeviceState* d = pin.Get();
-    return d != nullptr ? static_cast<UsbClassDriver>(__atomic_load_n(&d->class_driver, __ATOMIC_ACQUIRE))
-                        : UsbClassDriver::None;
+    return d != nullptr && XhciIsEnumerated(*d)
+               ? static_cast<UsbClassDriver>(__atomic_load_n(&d->class_driver, __ATOMIC_ACQUIRE))
+               : UsbClassDriver::None;
+}
+
+bool XhciDeviceIsEnumerated(u64 token)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    const DeviceState* d = pin.Get();
+    return d != nullptr && XhciIsEnumerated(*d);
 }
 
 u8 XhciSlotSpeed(u8 slot_id)
