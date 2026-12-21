@@ -67,6 +67,15 @@ namespace duetos::core
 namespace
 {
 
+// Per-exit teardown breadcrumbs, printed only with the serial trace on.
+void TraceRelease(const char* line)
+{
+    if (SerialTraceEnabled())
+    {
+        arch::SerialWrite(line);
+    }
+}
+
 // Monotonic PID generator. Never reuses — matches the Task id
 // discipline in the scheduler. PID 0 is reserved for "no process"
 // (the kernel's implicit, never-allocated init-context), so the
@@ -2873,7 +2882,7 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
 #endif
     }
     if (observable_exit)
-        arch::SerialWrite("[proc] release: post-AS\n");
+        TraceRelease("[proc] release: post-AS\n");
 
     // Emit the recorded diagnostic data to serial before the
     // state is freed. No-op when the process has no custom state
@@ -2884,7 +2893,7 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     if (observable_exit)
     {
         subsystems::win32::custom::DumpExitDiagnostics(p);
-        arch::SerialWrite("[proc] release: post-exit-diagnostics\n");
+        TraceRelease("[proc] release: post-exit-diagnostics\n");
     }
 
     // Free the Win32 custom-diagnostics state if any was allocated.
@@ -2892,7 +2901,7 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     // feature (the common path).
     subsystems::win32::custom::CleanupProcess(p);
     if (observable_exit)
-        arch::SerialWrite("[proc] release: post-CleanupProcess\n");
+        TraceRelease("[proc] release: post-CleanupProcess\n");
 
     // Close every Linux fd slot BEFORE the KObject drain below.
     //
@@ -2938,7 +2947,7 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     // (raw FindFirstFile callers without an attached Linux fd).
     ::duetos::ipc::HandleTableDrain(p->kobj_handles);
     if (observable_exit)
-        arch::SerialWrite("[proc] release: post-HandleTableDrain\n");
+        TraceRelease("[proc] release: post-HandleTableDrain\n");
 
     // Drop the native (SYS_SOCKET_OP) socket handles this process left
     // open. Without this, a networked process that exits (or crashes)
@@ -3014,7 +3023,7 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     }
 
     if (observable_exit)
-        arch::SerialWrite("[proc] release: post-win32_dirs\n");
+        TraceRelease("[proc] release: post-win32_dirs\n");
 
     // Drop the stdin focus if this process held it. Without this,
     // kbd-reader would keep pushing into the freed ring's head
@@ -3037,7 +3046,7 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     ReleaseProcessResourceDomainOwner(p, "resource-domain final release failed");
 
     if (observable_exit)
-        arch::SerialWrite("[proc] release: done\n");
+        TraceRelease("[proc] release: done\n");
 }
 } // namespace
 

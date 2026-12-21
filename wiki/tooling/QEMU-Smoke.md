@@ -186,7 +186,8 @@ Under QEMU TCG (no `/dev/kvm`) the wall:guest ratio is ~9:1, so a
 prioritise interactive use on emulators:
 
 - The raw-serial `[tick-irq]` wedge-detection heartbeat in
-  `kernel/arch/x86_64/timer.cpp` fires every 5 s instead of every
+  `kernel/arch/x86_64/timer.cpp` fires every 5 s (a release boot:
+  once at 5 s, then every 60 s; see [Boot](../kernel/Boot.md)) instead of every
   1 s. Serial is the dominant slow path; the kheartbeat scheduler
   thread already provides the higher-resolution stats view.
 - `boot=desktop` under an emulator skips the Ring3 / PE smoke

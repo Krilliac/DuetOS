@@ -479,7 +479,9 @@ jobs:
       - name: Release ELF carries no demo package key
         run: python3 tools/test/test-pkg-release-no-demo-key.py --elf build/x86_64-release/kernel/duetos-kernel.elf
       - name: Boot shipped kernel with autologin=1
-        run: DUETOS_TIMEOUT=120 bash tools/test/autologin-release-gate-smoke.sh build/x86_64-release
+        run: DUETOS_GATE_LOG=build/x86_64-release/autologin-gate.log DUETOS_TIMEOUT=120 bash tools/test/autologin-release-gate-smoke.sh build/x86_64-release
+      - name: Release boot serial byte budget
+        run: python3 tools/test/boot-serial-budget.py build/x86_64-release/autologin-gate.log
 
   # Idle-desktop frame-elision smoke: boots the DEBUG kernel under TCG (it
   # relies on autologin=1, which owner decision 2 compiles out of release

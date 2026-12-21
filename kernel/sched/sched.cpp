@@ -4157,6 +4157,7 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
     // (observed under SMP=8 stress as
     // `[sched] created task id=[sched] created task id=0x...0x...
     // name="" name=""`).
+    if (core::SerialTraceEnabled())
     {
         arch::SerialLineGuard guard;
         SerialWrite("[sched] created task id=");

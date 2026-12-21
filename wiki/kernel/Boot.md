@@ -105,6 +105,22 @@ boot brings the machine up and nothing else. The decisions are pure functions in
 | Live internet probe (DNS, ping, HTTP GET) | bare metal; `netsmoke=force` under a hypervisor | `netsmoke=force` |
 | NIC test broadcast frame | on | off |
 
+### Serial trace and the byte budget
+
+A release boot logs at Warn, and the routine raw serial breadcrumbs follow
+the same setting (`core::SerialTraceEnabled`): `[sched] created task`, the
+`[as]` and `[proc] release:` teardown lines, `[acpi] step=` and the RSDP
+walk, the PCI device table, fault-domain registrations, the FAT32 directory
+listing and the CMOS dump. The `[tick-irq]` heartbeat prints at 5 s and
+then every 60 s instead of every 5 s. `loglevel=d` on the boot command line
+brings all of it back (`t`, `d`, `i`, `w`, `e` or the full word); use it
+first when a release boot wedges early.
+
+`tools/test/boot-serial-budget.py <serial.log>` fails when the bytes from
+the kernel's first line to "All subsystems online" exceed the budget
+(50 KB); the `autologin refused on release kernel` CI job runs it on the
+shipped kernel's boot log.
+
 ## Boot stack high-VMA alias
 
 The boot stack is mapped twice during early boot — once at the

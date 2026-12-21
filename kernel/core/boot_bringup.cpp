@@ -655,6 +655,19 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     }
 
     duetos::core::BootSafetyPolicyInit(duetos::core::FindBootCmdline(mb_info_phys));
+    // `loglevel=` takes effect from here, so `loglevel=d` brings the raw
+    // serial trace (SerialTraceEnabled) back on a release boot.
+    {
+        const char* cmdline = duetos::core::FindBootCmdline(mb_info_phys);
+        for (duetos::u32 level = 0; level < 5; ++level)
+        {
+            if (duetos::core::CmdlineMatches(cmdline, "loglevel", duetos::core::kBootLogLevelShort[level]) ||
+                duetos::core::CmdlineMatches(cmdline, "loglevel", duetos::core::kBootLogLevelLong[level]))
+            {
+                duetos::core::SetLogThreshold(static_cast<duetos::core::LogLevel>(level));
+            }
+        }
+    }
     {
         const auto policy = duetos::core::BootSafetyPolicyGet();
         if (policy.nomodeset)
@@ -1928,8 +1941,12 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // stashes BIOS setup + POST diagnostic codes + (on some
     // laptops) battery / thermal hints here. Dump it once at boot
     // for observability — the hex grid is enough for a reader to
-    // cross-reference against vendor docs.
-    duetos::arch::CmosDump();
+    // cross-reference against vendor docs. Trace only: the firmware's
+    // settings do not belong in every release serial log.
+    if (duetos::core::SerialTraceEnabled())
+    {
+        duetos::arch::CmosDump();
+    }
 
     SerialWrite("[boot] Installing BSP per-CPU struct.\n");
     duetos::cpu::PerCpuInitBsp();
@@ -3003,9 +3020,9 @@ void BootBringupDevices(bool force_net_smoke)
     // Mock "DuetOS-ISP" Wi-Fi backend, for test builds and `mockisp=1`
     // only: a user's `wifi scan` must not list a network that does not
     // exist. Needs WifiInit + the IP stack, both up by here.
-    if (duetos::core::BootMockIspEnabled(duetos::core::kBootSelfTests,
-                                         duetos::core::CmdlineMatches(duetos::core::FindBootCmdline(0), "mockisp",
-                                                                      "1")))
+    if (duetos::core::BootMockIspEnabled(
+            duetos::core::kBootSelfTests,
+            duetos::core::CmdlineMatches(duetos::core::FindBootCmdline(0), "mockisp", "1")))
     {
         duetos::net::wireless::MockIspInit();
         DUETOS_BOOT_SELFTEST(duetos::net::wireless::MockIspSelfTest());

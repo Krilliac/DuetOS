@@ -69,11 +69,19 @@ constexpr bool BootNicTestFrameEnabled(bool boot_selftests)
 }
 
 /// Whether the timer IRQ prints its raw `[tick-irq]` liveness line at tick
-/// `ticks` of a `tick_hz` clock.
+/// `ticks` of a `tick_hz` clock: every 5 s with the serial trace on; without
+/// it at 5 s (iommu-smoke.sh waits for that one) and then every 60 s.
 constexpr bool BootTickHeartbeatDue(u64 ticks, u64 tick_hz, bool serial_trace)
 {
-    (void)serial_trace;
-    return ticks % (5 * tick_hz) == 0;
+    const u64 fast = 5 * tick_hz;
+    if (serial_trace || ticks == fast)
+        return ticks % fast == 0;
+    return ticks % (60 * tick_hz) == 0;
 }
+
+/// Spellings `loglevel=` accepts on the boot command line, in LogLevel
+/// order (trace first).
+inline constexpr const char* kBootLogLevelShort[] = {"t", "d", "i", "w", "e"};
+inline constexpr const char* kBootLogLevelLong[] = {"trace", "debug", "info", "warn", "error"};
 
 } // namespace duetos::core
