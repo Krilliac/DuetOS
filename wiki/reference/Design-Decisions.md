@@ -19019,3 +19019,14 @@ Rejected:
   marker would describe the wrong kernel.
 - Dropping the signatures whenever the host has no mingw: it describes the host
   running the test, not the kernel under it.
+
+## 2026-12-21 - duet-pkg temp files are named per process (LG-08)
+
+`duet-pkg install` stages into `<dest>.<pid>.part`, so the leftover of a killed
+install cannot make `CREATE_NEW` fail on every retry.
+
+Rejected:
+- Unlinking a fixed `<dest>.part` before create: two installs of one
+  destination could then delete each other's temp, and the first would rename
+  the second's half-written file over `<dest>` after verifying only its own
+  buffer.

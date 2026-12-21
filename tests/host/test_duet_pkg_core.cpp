@@ -10,7 +10,7 @@
 //   3. Live `duet-pkg.c` `verify` and `install` subcommands:
 //      - exact 64 KiB boundary (no grow), 64 KiB + 1 byte (grows to 4 MiB),
 //        and > 4 MiB rejection (3-way overflow probe).
-//      - atomic `<dest>.part` -> rename install, cleanup on write/rename error,
+//      - atomic `<dest>.<pid>.part` -> rename install, cleanup on write/rename error,
 //        overlong dest path rejection, tamper rejection without touching `<dest>`.
 //      - zero leaked file handles or VM allocations across every path.
 //   4. End-to-end `CmdSelftest()` with `/bin/duet-pkg-fixture.toml`.
@@ -321,6 +321,16 @@ void TestSha256AndPinParsing()
               DUETPKG_VERIFY_OK);
 }
 
+bool NoTempLeft()
+{
+    for (const auto& kv : g_vfs.files)
+    {
+        if (kv.first.size() >= 5u && kv.first.compare(kv.first.size() - 5u, 5u, ".part") == 0)
+            return false;
+    }
+    return true;
+}
+
 void TestCliVerifyInstallAndBoundaries()
 {
     g_vfs.Reset();
@@ -386,11 +396,11 @@ void TestCliVerifyInstallAndBoundaries()
         g_vfs.files.erase("/tmp/huge.bin");
     }
 
-    // 7. Atomic install creates `.part`, renames to dest, and leaves no `.part` behind.
+    // 7. Atomic install creates a temp, renames to dest, and leaves none behind.
     {
         EXPECT_EQ(RunCli({"duet-pkg", "install", "/bin/duet-pkg-fixture.toml", g_fixture_pin_storage, "/tmp/out.toml"}),
                   0);
-        EXPECT_TRUE(g_vfs.files.find("/tmp/out.toml.part") == g_vfs.files.end());
+        EXPECT_TRUE(NoTempLeft());
         EXPECT_TRUE(g_vfs.files.find("/tmp/out.toml") != g_vfs.files.end());
         if (g_vfs.files.find("/tmp/out.toml") != g_vfs.files.end())
             EXPECT_EQ(g_vfs.files["/tmp/out.toml"], fixture);
@@ -398,7 +408,7 @@ void TestCliVerifyInstallAndBoundaries()
         EXPECT_EQ(g_vfs.vm_allocs.size(), 0u);
     }
 
-    // 8. Install write error mid-write cleans up `.part` and preserves existing `<dest>`.
+    // 8. Install write error mid-write cleans up the temp and preserves existing `<dest>`.
     {
         const std::vector<uint8_t> original = {'k', 'e', 'e', 'p'};
         g_vfs.files["/tmp/existing.toml"] = original;
@@ -407,13 +417,13 @@ void TestCliVerifyInstallAndBoundaries()
             RunCli({"duet-pkg", "install", "/bin/duet-pkg-fixture.toml", g_fixture_pin_storage, "/tmp/existing.toml"}),
             1);
         g_vfs.fail_write_after = -1;
-        EXPECT_TRUE(g_vfs.files.find("/tmp/existing.toml.part") == g_vfs.files.end());
+        EXPECT_TRUE(NoTempLeft());
         EXPECT_EQ(g_vfs.files["/tmp/existing.toml"], original);
         EXPECT_EQ(g_vfs.handles.size(), 0u);
         EXPECT_EQ(g_vfs.vm_allocs.size(), 0u);
     }
 
-    // 9. Install rename error cleans up `.part` and preserves existing `<dest>`.
+    // 9. Install rename error cleans up the temp and preserves existing `<dest>`.
     {
         const std::vector<uint8_t> original = {'s', 'a', 'f', 'e'};
         g_vfs.files["/tmp/existing.toml"] = original;
@@ -422,7 +432,7 @@ void TestCliVerifyInstallAndBoundaries()
             RunCli({"duet-pkg", "install", "/bin/duet-pkg-fixture.toml", g_fixture_pin_storage, "/tmp/existing.toml"}),
             1);
         g_vfs.fail_rename = false;
-        EXPECT_TRUE(g_vfs.files.find("/tmp/existing.toml.part") == g_vfs.files.end());
+        EXPECT_TRUE(NoTempLeft());
         EXPECT_EQ(g_vfs.files["/tmp/existing.toml"], original);
         EXPECT_EQ(g_vfs.handles.size(), 0u);
         EXPECT_EQ(g_vfs.vm_allocs.size(), 0u);
