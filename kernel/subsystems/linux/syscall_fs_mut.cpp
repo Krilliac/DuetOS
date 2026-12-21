@@ -1315,7 +1315,13 @@ i64 TouchFd(core::Process* p, i64 fd, const LinuxUtimeRequest& req)
     else if (snap.state == 11 && tpath != nullptr)
     {
         fs::VfsBackendTarget mapped{};
-        if (fs::VfsMapPathForProcess(p, tpath, 256, &mapped) && mapped.backend == fs::VfsBackend::DuetFs)
+        if (!fs::VfsMapPathForProcess(p, tpath, 256, &mapped))
+        {
+            // Propagate stale block generation / unmounted target rejection
+            // instead of falling through to stamp file times (FL-w6-pr3-merge-followups).
+            rc = kEIO;
+        }
+        else if (mapped.backend == fs::VfsBackend::DuetFs)
         {
             const fs::duetfs::Device dev =
                 fs::duetfs::DeviceForMountHandleForGeneration(mapped.handle, mapped.expected_block_generation);

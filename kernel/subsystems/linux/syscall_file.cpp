@@ -2139,16 +2139,14 @@ i64 DoClose(u64 fd)
         return 0;
     }
 
-    {
-        core::LinuxFdAcquired closing{};
-        if (core::LinuxFdAcquire(p, static_cast<u32>(fd), 0, &closing))
-        {
-            LinuxFileLocksOnClose(p, closing);
-            core::LinuxFdAcquiredRelease(&closing);
-        }
-    }
+    core::LinuxFdAcquired closing{};
+    if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 0, &closing))
+        return kEBADF;
+    LinuxFileLocksOnClose(p, closing);
     core::LinuxFdDetached detached{};
-    if (!core::LinuxFdUnbind(p, static_cast<u32>(fd), &detached))
+    const bool unbound = core::LinuxFdUnbindAcquired(p, static_cast<u32>(fd), &closing, &detached);
+    core::LinuxFdAcquiredRelease(&closing);
+    if (!unbound)
         return kEBADF;
     // Dropping the last reference to a FAT32 description reaps its volume
     // (the chain of a file unlinked while open is freed) inside the release:

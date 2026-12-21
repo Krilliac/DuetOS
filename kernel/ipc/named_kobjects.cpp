@@ -42,6 +42,45 @@ u8 ToTypeTag(KObjectType type)
     return static_cast<u8>(type);
 }
 
+// Caller holds g_table_lock. Count active entries belonging to `scope`.
+u32 CountScopeSlotsLocked(const NamedKObjectScope& scope)
+{
+    u32 count = 0u;
+    for (u32 i = 0u; i < kNamedKObjectSlots; ++i)
+    {
+        if (g_table.entries[i].valid && g_table.entries[i].scope == scope)
+            ++count;
+    }
+    return count;
+}
+
+// Caller holds g_table_lock (which nests above kLockClassKObject, matching
+// KObjectAcquire in Find/Register). Find the LRU non-global slot whose sole
+// remaining owner is the registry itself (`refcount == 1`): while g_table_lock
+// is held, no concurrent NamedKObjectFind can bump refcount from 1 -> 2, and
+// no external handle exists, so evicting this slot and releasing its ref after
+// dropping g_table_lock is race-free and never disturbs live handles or
+// Global\ objects (gm:s25:00).
+u32 PickOrphanedNonGlobalLruLocked()
+{
+    u32 victim = kNamedKObjectSlots;
+    u64 oldest = static_cast<u64>(-1);
+    for (u32 i = 0u; i < kNamedKObjectSlots; ++i)
+    {
+        const auto& e = g_table.entries[i];
+        if (!e.valid || e.scope.is_global || e.obj == nullptr)
+            continue;
+        if (KObjectRefcount(e.obj) != 1u)
+            continue;
+        if (e.last_used_tick < oldest)
+        {
+            oldest = e.last_used_tick;
+            victim = i;
+        }
+    }
+    return victim;
+}
+
 } // namespace
 
 KObject* NamedKObjectFind(const NamedKObjectScope& scope, KObjectType type, const char* name)
@@ -77,10 +116,21 @@ bool NamedKObjectRegister(const NamedKObjectScope& scope, KObjectType type, cons
         return true;
     }
 
-    // No existing entry — pick an eligible victim slot within our
-    // scope's quota/isolation rules. Fail closed if no slot is
-    // eligible without evicting another domain or Global\ entry.
-    const u32 slot = g_table.PickSlotForScope(scope);
+    // No existing entry -- pick an eligible victim slot within our
+    // scope's quota/isolation rules. When the table has no empty slots and
+    // this caller is below its own per-domain cap (or Global\), reclaim an
+    // orphaned non-global slot (`refcount == 1`, zero external handles)
+    // LRU-first so exited domains cannot permanently exhaust the table
+    // (gm:s25:00). Fail closed if every non-global slot is still live.
+    const u32 same_scope_count = scope.is_global ? 0u : CountScopeSlotsLocked(scope);
+    u32 slot = g_table.PickSlotForScope(scope);
+    const bool need_full_reclaim = (slot >= kNamedKObjectSlots) || g_table.entries[slot].valid;
+    if (need_full_reclaim && (scope.is_global || same_scope_count < kNamedKObjectPerDomainCap))
+    {
+        const u32 orphan = PickOrphanedNonGlobalLruLocked();
+        if (orphan < kNamedKObjectSlots)
+            slot = orphan;
+    }
     if (slot >= kNamedKObjectSlots)
     {
         ::duetos::sync::SpinLockRelease(g_table_lock, flags);
@@ -104,6 +154,53 @@ bool NamedKObjectRegister(const NamedKObjectScope& scope, KObjectType type, cons
     if (evicted != nullptr)
         KObjectRelease(evicted);
     return true;
+}
+
+bool NamedKObjectUnregister(const NamedKObjectScope& scope, KObjectType type, const char* name)
+{
+    if (!NamedKObjectTable<KObject*>::IsValidName(name))
+        return false;
+
+    KObject* removed = nullptr;
+    auto flags = ::duetos::sync::SpinLockAcquire(g_table_lock);
+    const u32 slot = g_table.FindSlotIndex(scope, ToTypeTag(type), name);
+    if (slot < kNamedKObjectSlots)
+    {
+        removed = g_table.entries[slot].obj;
+        g_table.entries[slot] = NamedKObjectTable<KObject*>::Entry{};
+    }
+    ::duetos::sync::SpinLockRelease(g_table_lock, flags);
+
+    if (removed != nullptr)
+    {
+        KObjectRelease(removed);
+        return true;
+    }
+    return false;
+}
+
+u32 NamedKObjectPurgeScope(const NamedKObjectScope& scope)
+{
+    KObject* removed[kNamedKObjectSlots] = {};
+    u32 removed_count = 0u;
+
+    auto flags = ::duetos::sync::SpinLockAcquire(g_table_lock);
+    for (u32 i = 0u; i < kNamedKObjectSlots; ++i)
+    {
+        if (g_table.entries[i].valid && g_table.entries[i].scope == scope)
+        {
+            removed[removed_count++] = g_table.entries[i].obj;
+            g_table.entries[i] = NamedKObjectTable<KObject*>::Entry{};
+        }
+    }
+    ::duetos::sync::SpinLockRelease(g_table_lock, flags);
+
+    for (u32 i = 0u; i < removed_count; ++i)
+    {
+        if (removed[i] != nullptr)
+            KObjectRelease(removed[i]);
+    }
+    return removed_count;
 }
 
 #if !defined(DUETOS_HOST_TEST)
@@ -188,6 +285,17 @@ void NamedKObjectSelfTest()
     if (NamedKObjectFind(kSelfTestScopeA, KObjectType::Mutex, "selftest-named-kobj") != nullptr)
     {
         ::duetos::arch::SerialWrite("[selftest:named-kobj] FAIL type-mismatch Find\n");
+        KObjectRelease(found);
+        KObjectRelease(obj);
+        return;
+    }
+
+    // 5. Unregister drops the table ref and leaves 0 slots leaked at boot.
+    if (!NamedKObjectUnregister(kSelfTestScopeA, KObjectType::Event, "selftest-named-kobj") ||
+        NamedKObjectFind(kSelfTestScopeA, KObjectType::Event, "selftest-named-kobj") != nullptr ||
+        KObjectRefcount(obj) != ref_before + 1)
+    {
+        ::duetos::arch::SerialWrite("[selftest:named-kobj] FAIL Unregister\n");
         KObjectRelease(found);
         KObjectRelease(obj);
         return;

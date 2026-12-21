@@ -10938,3 +10938,28 @@ host_kernel_function(dp_file_route_security fs/file_route.cpp "bool RmdirForProc
 host_kernel_function(dp_file_route_security fs/file_route.cpp "bool TruncateForProcess" dpfr_truncate_path)
 host_kernel_function(dp_file_route_security fs/file_route.cpp "bool SymlinkForProcess" dpfr_symlink_for_process)
 host_kernel_function(dp_file_route_security fs/file_route.cpp "bool LinkForProcess" dpfr_link_for_process)
+
+# FIX-w8-followup-hardening (gm:s25:00..01, FL-w7-pr4-merge-followups,
+# FL-w6-pr3-merge-followups #4/#5, FL-x86-rflags-nt-exceptions, FL-ci-pci-rescan-gate-flake).
+add_host_test(w8_vfs_mount_snapshot)
+target_compile_definitions(test_w8_vfs_mount_snapshot PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_w8_vfs_mount_snapshot PRIVATE Threads::Threads)
+host_kernel_function(w8_vfs_mount_snapshot fs/vfs.cpp "bool ConsiderVisibleMount" w8_vfs_consider_visible_mount)
+host_kernel_function(w8_vfs_mount_snapshot fs/vfs.cpp "bool VfsMountResolveVisibleCopy" w8_vfs_resolve_visible_copy)
+
+add_host_test(w8_runtime_checker_sfmask)
+target_compile_definitions(test_w8_runtime_checker_sfmask PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(w8_runtime_checker_sfmask diag/runtime_checker.cpp "bool HealSyscallMsrs" w8_rc_heal_syscall_msrs)
+host_kernel_function(w8_runtime_checker_sfmask diag/runtime_checker.cpp "bool CheckSyscallMsrs" w8_rc_check_syscall_msrs)
+
+add_host_test(w8_linux_followup_handlers)
+target_compile_definitions(test_w8_linux_followup_handlers PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(w8_linux_followup_handlers subsystems/linux/syscall_file.cpp "i64 DoClose" w8_linux_do_close)
+host_kernel_function(w8_linux_followup_handlers subsystems/linux/syscall_fs_mut.cpp "i64 TouchFd" w8_linux_touch_fd)
+
+if(Python3_FOUND)
+    add_test(
+        NAME w8_followup_hardening_contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-w8-followup-hardening-contract.py"
+    )
+endif()

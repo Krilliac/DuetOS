@@ -374,8 +374,22 @@ inline constexpr LockClass kLockClassProcSecurityState = 0x2F;
 inline constexpr LockClass kLockClassWorkPoolLane = 0x30;
 /// sched::WorkPool::inner (sched::Mutex). Never takes a lane lock.
 inline constexpr LockClass kLockClassWorkPoolInner = 0x31;
-static_assert(kLockClassWorkPoolInner < 0x40,
+/// Per-volume VFS quota mutation mutex buckets (`fs/vfs.cpp::g_vfs_quota_locks`).
+/// Acquires strictly BELOW `position_lock` / `g_linux_append_mutex` and ABOVE
+/// backend / quota leaf locks (`LockKind::Sleep`).
+inline constexpr LockClass kLockClassVfsQuota = 0x32;
+/// Global advisory file-lock table spinlock (`fs/locks.cpp::g_file_lock_lock`).
+/// Pure leaf spinlock (`LockKind::Spin`): never nests any other lock.
+inline constexpr LockClass kLockClassFileLocks = 0x33;
+/// Linux `CLONE_VFORK` completion table spinlock
+/// (`subsystems/linux/syscall_clone.cpp::g_vfork_lock`). Pure leaf spinlock
+/// (`LockKind::Spin`): never nests any other lock.
+inline constexpr LockClass kLockClassLinuxVfork = 0x34;
+static_assert(kLockClassLinuxVfork < 0x40,
               "canonical lock classes must stay below the lockdep self-test scratch range");
+static_assert(kLockClassVfsQuota != kLockClassUnclassified);
+static_assert(kLockClassFileLocks != kLockClassUnclassified);
+static_assert(kLockClassLinuxVfork != kLockClassUnclassified);
 
 static_assert(kLockClassGuiSendService != kLockClassGuiSendTransaction);
 static_assert(kLockClassGuiSendService != kLockClassUnclassified);

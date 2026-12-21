@@ -246,7 +246,7 @@ constinit sync::SpinLock g_vfork_lock = {
     .next_ticket = 0,
     .now_serving = 0,
     .owner_cpu = 0xFFFFFFFFu,
-    .class_id = sync::kLockClassUnclassified,
+    .class_id = sync::kLockClassLinuxVfork,
 };
 
 i32 VforkReserve(u64 child_pid)

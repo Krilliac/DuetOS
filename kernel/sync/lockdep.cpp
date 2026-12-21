@@ -798,6 +798,9 @@ void LockdepRegisterCanonicalClasses()
     LockdepRegisterClass(kLockClassProcWin32Heap, "proc-win32-heap", LockKind::Sleep);
     LockdepRegisterClass(kLockClassWorkPoolLane, "workpool-lane", LockKind::Sleep);
     LockdepRegisterClass(kLockClassWorkPoolInner, "workpool-inner", LockKind::Sleep);
+    LockdepRegisterClass(kLockClassVfsQuota, "vfs-quota", LockKind::Sleep);
+    LockdepRegisterClass(kLockClassFileLocks, "file-locks", LockKind::Spin);
+    LockdepRegisterClass(kLockClassLinuxVfork, "linux-vfork", LockKind::Spin);
 }
 
 void LockdepReset()

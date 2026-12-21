@@ -162,14 +162,23 @@ void WriterCycle(u64 tag)
 
 void TestSeqcountNeverTorn()
 {
+    g_stop.store(false, std::memory_order_relaxed);
     WriterCycle(1);
     std::atomic<u64> accepted{0};
+    std::atomic<u64> reader_accepted[2]{0, 0};
     std::atomic<u64> torn{0};
     std::atomic<u64> absent_after_stable{0};
-    auto reader = [&](u32 seed)
+    std::atomic<u32> readers_ready{0};
+    std::atomic<bool> go{false};
+    auto reader = [&](u32 seed, u32 slot)
     {
+        readers_ready.fetch_add(1u, std::memory_order_release);
+        while (!go.load(std::memory_order_acquire))
+        {
+            std::this_thread::yield();
+        }
         u32 idx = seed;
-        while (!g_stop.load(std::memory_order_relaxed))
+        while (!g_stop.load(std::memory_order_acquire))
         {
             idx = (idx * 1103515245u + 12345u) % kSlots;
             Rec copy{};
@@ -187,29 +196,46 @@ void TestSeqcountNeverTorn()
             {
                 continue;
             }
-            accepted.fetch_add(1);
+            accepted.fetch_add(1u, std::memory_order_release);
+            reader_accepted[slot].fetch_add(1u, std::memory_order_release);
             if (copy.b != ~copy.a || copy.a == 0u)
             {
-                torn.fetch_add(1);
+                torn.fetch_add(1u, std::memory_order_relaxed);
             }
             if (live != kSlots)
             {
-                absent_after_stable.fetch_add(1);
+                absent_after_stable.fetch_add(1u, std::memory_order_relaxed);
             }
         }
     };
-    std::thread r1(reader, 7u);
-    std::thread r2(reader, 11u);
+    std::thread r1(reader, 7u, 0u);
+    std::thread r2(reader, 11u, 1u);
+    while (readers_ready.load(std::memory_order_acquire) < 2u)
+    {
+        std::this_thread::yield();
+    }
+    go.store(true, std::memory_order_release);
     for (u64 tag = 2; tag < 20000u; ++tag)
     {
         WriterCycle(tag);
+        if ((tag & 0x3FFu) == 0u)
+        {
+            std::this_thread::yield();
+        }
     }
-    g_stop.store(true);
+    while (reader_accepted[0].load(std::memory_order_acquire) == 0u ||
+           reader_accepted[1].load(std::memory_order_acquire) == 0u)
+    {
+        std::this_thread::yield();
+    }
+    g_stop.store(true, std::memory_order_release);
     r1.join();
     r2.join();
     EXPECT_EQ(torn.load(), 0u);
     EXPECT_EQ(absent_after_stable.load(), 0u);
     EXPECT_TRUE(accepted.load() > 0u);
+    EXPECT_TRUE(reader_accepted[0].load() > 0u);
+    EXPECT_TRUE(reader_accepted[1].load() > 0u);
 }
 
 void TestSeqcountWriterInFlightFailsClosed()

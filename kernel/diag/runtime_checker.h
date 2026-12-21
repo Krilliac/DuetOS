@@ -387,6 +387,22 @@ constexpr bool RuntimeCheckerEferNxeIntact(u64 baseline_efer, u64 observed_efer)
     return (baseline_efer & kRuntimeCheckerEferNxeBit) == 0ULL || (observed_efer & kRuntimeCheckerEferNxeBit) != 0ULL;
 }
 
+/// Pure detector and heal helpers for `IA32_SFMASK` (0xC0000084) drift and
+/// `RFLAGS.NT` (bit 14) enforcement (FL-x86-rflags-nt-exceptions). Shared by
+/// `CheckSyscallMsrs()`, `HealSyscallMsrs()`, and host unit tests.
+inline constexpr u32 kRuntimeCheckerMsrIa32Sfmask = 0xC0000084u;
+inline constexpr u64 kRuntimeCheckerRflagsNtBit = 1ULL << 14;
+
+constexpr u64 RuntimeCheckerSfmaskHealValue(u64 baseline_sfmask)
+{
+    return baseline_sfmask | kRuntimeCheckerRflagsNtBit;
+}
+
+constexpr bool RuntimeCheckerSfmaskIntact(u64 baseline_sfmask, u64 observed_sfmask)
+{
+    return observed_sfmask == RuntimeCheckerSfmaskHealValue(baseline_sfmask);
+}
+
 /// Exercise the real `EFER.NXE` defang detector on a supplied MSR value
 /// without clearing live hardware `IA32_EFER.NXE` while NX-marked kernel
 /// stacks/data PTEs (bit 63 = 1) are loaded in CR3 (which would trigger
