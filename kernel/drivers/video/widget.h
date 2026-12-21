@@ -73,6 +73,11 @@ bool WidgetRegisterButton(const ButtonWidget& button);
 /// the cursor is rendered. Idempotent.
 void WidgetDrawAll();
 
+/// Re-colour all registered window-owned button widgets after a runtime
+/// theme change so legacy ButtonWidgets (e.g. Settings action column)
+/// never stay stuck in boot-time palette colours.
+void WidgetRethemeAll(u32 normal, u32 pressed, u32 border, u32 label);
+
 /// Feed a mouse state sample to the router. If any widget changes
 /// visual state (press or release edge), the router returns that
 /// widget's id; otherwise returns `kWidgetInvalid`. Only one

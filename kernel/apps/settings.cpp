@@ -446,10 +446,18 @@ void RebindSettingsBounds(u32 cx, u32 cy, u32 cw, u32 ch)
     auto& toolbar = g_settings.chain.head;
     toolbar.bounds = Rect{strip_x, cy, strip_w, kTabStripH};
 
+    // Fit all 6 tabs inside strip_w without clipping the rightmost tab ("DT").
+    const u32 total_gaps = (kTabBtnCount > 1U) ? ((kTabBtnCount - 1U) * kTabBtnGap) : 0U;
+    const u32 avail_w = (strip_w > 2U * kTabPadX + total_gaps) ? (strip_w - 2U * kTabPadX - total_gaps) : 0U;
+    const u32 fitted_w = (kTabBtnCount > 0U && avail_w > 0U) ? (avail_w / kTabBtnCount) : kTabBtnW;
+    const u32 tab_w = (fitted_w < kTabBtnW) ? ((fitted_w >= 26U) ? fitted_w : 26U)
+                                            : ((fitted_w <= 48U) ? fitted_w : 48U);
+    const u32 tab_y = cy + 2U;
+    const u32 tab_h = (kTabStripH > 4U) ? (kTabStripH - 4U) : kTabStripH;
     for (u32 i = 0; i < kTabBtnCount; ++i)
     {
-        const u32 bx = strip_x + kTabPadX + i * (kTabBtnW + kTabBtnGap);
-        TabButton(i)->bounds = Rect{bx, cy, kTabBtnW, kTabStripH};
+        const u32 bx = strip_x + kTabPadX + i * (tab_w + kTabBtnGap);
+        TabButton(i)->bounds = Rect{bx, tab_y, tab_w, tab_h};
         // Bold the active tab so the visual selection state is
         // unambiguous (legacy UX had no distinction at all).
         TabButton(i)->weight =
@@ -483,11 +491,11 @@ void RefreshSettingsFooter()
     // The digit map holds wherever the active panel does not bind the
     // digit itself (its own hint line says which it binds); Tab always
     // steps to the next panel.
-    FooterAppend(g_footer_text, sizeof(g_footer_text), &o, "TAB:next 0:GEN 1:DSP 2:SND 3:KBD 4:MSE 5:DT (");
+    FooterAppend(g_footer_text, sizeof(g_footer_text), &o, "TAB:next  0-5:panel  [");
     static const char* const kShortName[kTabBtnCount] = {"GEN", "DSP", "SND", "KBD", "MSE", "DT"};
     const u32 idx = static_cast<u32>(g_active_panel);
     FooterAppend(g_footer_text, sizeof(g_footer_text), &o, (idx < kTabBtnCount) ? kShortName[idx] : "?");
-    FooterAppend(g_footer_text, sizeof(g_footer_text), &o, ")");
+    FooterAppend(g_footer_text, sizeof(g_footer_text), &o, "]");
     if (o < sizeof(g_footer_text))
         g_footer_text[o] = '\0';
     else

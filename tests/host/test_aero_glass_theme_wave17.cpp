@@ -10,6 +10,7 @@
 #include "drivers/video/blend_math.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/theme.h"
+#include "drivers/video/wallpaper.h"
 #include "host_test_helper.h"
 
 namespace
@@ -47,6 +48,8 @@ using duetos::drivers::video::ShellTilingMode;
 using duetos::drivers::video::ShellTopStripReservedHeight;
 using duetos::drivers::video::ThemeDisplayName;
 using duetos::drivers::video::ThemeId;
+using duetos::drivers::video::WallpaperIsLightAurora;
+using duetos::drivers::video::WallpaperUsesAuroraBackdrop;
 
 void TestThemeIdStabilityAndHelpers()
 {
@@ -318,6 +321,34 @@ void TestAeroShadowProfiles()
     EXPECT_EQ(li.radius, kAeroLightInactiveShadowProfile.radius);
 }
 
+void TestAeroWallpaperDispatchAndLightPalette()
+{
+    // Both Wave 17 Aero themes declare aurora_wallpaper=true and MUST be
+    // dispatched through the Aurora/Aero full-screen backdrop path so
+    // DesktopCompose never leaves the shadow buffer un-cleared (which caused
+    // black backgrounds, un-erased windows, and infinite cursor trails).
+    EXPECT_TRUE(WallpaperUsesAuroraBackdrop(ThemeId::Duet));
+    EXPECT_TRUE(WallpaperUsesAuroraBackdrop(ThemeId::DuetLight));
+    EXPECT_TRUE(WallpaperUsesAuroraBackdrop(ThemeId::DuetBlue));
+    EXPECT_TRUE(WallpaperUsesAuroraBackdrop(ThemeId::DuetViolet));
+    EXPECT_TRUE(WallpaperUsesAuroraBackdrop(ThemeId::DuetGreen));
+    EXPECT_TRUE(WallpaperUsesAuroraBackdrop(ThemeId::DuetClassic));
+    EXPECT_TRUE(WallpaperUsesAuroraBackdrop(ThemeId::DuetAero));
+    EXPECT_TRUE(WallpaperUsesAuroraBackdrop(ThemeId::DuetAeroLight));
+
+    EXPECT_FALSE(WallpaperUsesAuroraBackdrop(ThemeId::Classic));
+    EXPECT_FALSE(WallpaperUsesAuroraBackdrop(ThemeId::Slate10));
+    EXPECT_FALSE(WallpaperUsesAuroraBackdrop(ThemeId::Amber));
+    EXPECT_FALSE(WallpaperUsesAuroraBackdrop(ThemeId::HighContrast));
+
+    // Light backdrop palette selection covers BOTH DuetLight and DuetAeroLight.
+    EXPECT_TRUE(WallpaperIsLightAurora(ThemeId::DuetLight));
+    EXPECT_TRUE(WallpaperIsLightAurora(ThemeId::DuetAeroLight));
+    EXPECT_FALSE(WallpaperIsLightAurora(ThemeId::Duet));
+    EXPECT_FALSE(WallpaperIsLightAurora(ThemeId::DuetAero));
+    EXPECT_FALSE(WallpaperIsLightAurora(ThemeId::HighContrast));
+}
+
 } // namespace
 
 int main()
@@ -328,5 +359,6 @@ int main()
     TestPreblurredGlassBlending();
     TestAeroSpecularHelpers();
     TestAeroShadowProfiles();
+    TestAeroWallpaperDispatchAndLightPalette();
     return ::duetos_host_test::finish_main(__FILE__);
 }

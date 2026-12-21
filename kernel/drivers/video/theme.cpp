@@ -5,6 +5,7 @@
 #include "drivers/video/calendar.h"
 #include "drivers/video/console.h"
 #include "drivers/video/cursor.h"
+#include "drivers/video/framebuffer.h"
 #include "drivers/video/menu.h"
 #include "drivers/video/netpanel.h"
 #include "drivers/video/taskbar.h"
@@ -1427,13 +1428,15 @@ void ThemeApplyToAll()
         WindowSetColours(h, t.window_border, t.role_title[i], t.role_client[i], t.window_close);
     }
 
-    // Taskbar colours + console ink / bg + cursor backing all get
-    // refreshed. The caller triggers DesktopCompose afterwards —
-    // these calls only update state, they don't paint.
+    // Taskbar colours + console ink / bg + cursor backing + legacy button
+    // widgets all get refreshed. Drop the presented snapshot so the next
+    // DesktopCompose publishes a clean full-surface frame on theme switch.
+    WidgetRethemeAll(t.taskbar_tab_inactive, t.taskbar_accent, t.window_border, t.banner_fg);
     TaskbarSetColours(t.taskbar_bg, t.taskbar_fg, t.taskbar_accent, t.taskbar_tab_inactive, t.taskbar_border);
     ConsoleSetColours(t.console_fg, t.console_bg);
     CursorSetDesktopBackground(t.desktop_bg);
     CursorSetColours(t.cursor_outline, t.cursor_fill);
+    FramebufferDropSnapshot();
 
     // Start menu / popup palette: body = inactive-tab recess panel
     // (taskbar's "darkest" surface so the menu reads as a deeper

@@ -1,6 +1,7 @@
 #include "apps/sysmon.h"
 
 #include "apps/files_filter.h"
+#include "apps/settings.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smp.h"
 #include "drivers/input/ps2kbd.h"
@@ -431,14 +432,48 @@ AppLabel& SmFooterLabel()
     return g_sysmon.chain.tail.tail.tail.tail.tail.head;
 }
 
+using duetos::apps::settings::AppThemeSurface;
+using duetos::apps::settings::ResolveAppThemeSurface;
+using duetos::drivers::video::ThemeRole;
+
+AppThemeSurface SysmonSurface()
+{
+    const auto& th = ThemeCurrent();
+    const u32 raw_bg = th.role_client[static_cast<u32>(ThemeRole::Sysmon)];
+    return ResolveAppThemeSurface(raw_bg, th.desktop_bg, th.console_fg, th.taskbar_accent, th.accent_peer,
+                                  th.taskbar_bg, th.glass_alpha, th.aurora_wallpaper);
+}
+
+void ApplySysmonPalette(const AppThemeSurface& surf)
+{
+    auto& toolbar = g_sysmon.chain.head;
+    toolbar.bg_rgb = surf.toolbar_bg;
+
+    for (u32 i = 0; i < kSmActionBtnCount; ++i)
+    {
+        AppButton* btn = SmActionButton(i);
+        btn->bg_rgb = surf.aurora ? 0U : surf.surface_recess;
+        btn->fg_rgb = surf.aurora ? surf.fg_muted : surf.fg;
+    }
+
+    auto& header = SmHeaderLabel();
+    header.fg_rgb = surf.fg;
+    header.bg_rgb = surf.bg;
+
+    auto& detail = SmDetailLabel();
+    detail.fg_rgb = surf.fg_muted;
+    detail.bg_rgb = surf.bg;
+
+    auto& footer = SmFooterLabel();
+    footer.fg_rgb = surf.footer_fg;
+    footer.bg_rgb = surf.footer_bg;
+}
+
 void BindSysmonOnce()
 {
     if (g_sysmon_bound)
         return;
     g_sysmon_bound = true;
-
-    auto& toolbar = g_sysmon.chain.head;
-    toolbar.bg_rgb = 0; // theme.taskbar_bg
 
     static const char* const kBtnLabels[kSmActionBtnCount] = {"SAMPLE", "CLEAR"};
     static void (*const kBtnHandlers[kSmActionBtnCount])() = {ClickSample, ClickClear};
@@ -448,38 +483,27 @@ void BindSysmonOnce()
         btn->label = kBtnLabels[i];
         btn->on_click = kBtnHandlers[i];
         btn->weight = ChromeTextWeight::Regular;
-        btn->bg_rgb = 0; // theme role default
-        btn->fg_rgb = 0x00101828U;
     }
-
-    const auto& th = ThemeCurrent();
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
-    constexpr u32 kBg = 0x00101828U;
 
     auto& header = SmHeaderLabel();
     header.text = g_header_text;
     header.role = ChromeTextRole::Body;
     header.weight = ChromeTextWeight::Bold;
-    header.fg_rgb = fg;
-    header.bg_rgb = kBg;
     header.align_left = true;
 
     auto& detail = SmDetailLabel();
     detail.text = g_detail_text;
     detail.role = ChromeTextRole::Body;
     detail.weight = ChromeTextWeight::Regular;
-    detail.fg_rgb = dim;
-    detail.bg_rgb = kBg;
     detail.align_left = true;
 
     auto& footer = SmFooterLabel();
     footer.text = g_footer_text;
     footer.role = ChromeTextRole::Caption;
     footer.weight = ChromeTextWeight::Regular;
-    footer.fg_rgb = dim;
-    footer.bg_rgb = kBg;
     footer.align_left = true;
+
+    ApplySysmonPalette(SysmonSurface());
 }
 
 // Re-anchor the toolbar + buttons + labels to the live client
@@ -581,7 +605,7 @@ void RefreshSysmonFooter()
     else
     {
         ux::AppendLiteral(g_footer_text, sizeof(g_footer_text), &o,
-                          "UP/DN:PANEL  ENTER:ZOOM  WHEEL:HIST  /:FILTER  R:SAMPLE  C:CLEAR");
+                          "UP/DN:PANEL  ENTER:ZOOM  /:FILTER  R:SAMPLE  C:CLEAR");
     }
 }
 
@@ -617,11 +641,9 @@ void ClickClear()
 // CPU, laid out horizontally. Each badge is a fixed-width cell so the
 // row looks tabular regardless of the digit count. Height = kRowH.
 // Called inside PaintSysmonContent after the CPU sparkline chart.
-void PaintPerCoreBars(u32 x, u32 y, u32 w, const Sample& latest, u32 bg)
+void PaintPerCoreBars(u32 x, u32 y, u32 w, const Sample& latest, const AppThemeSurface& surf)
 {
     constexpr u32 kCoreColW = 56; // px per core cell (label + 3-digit % + gap)
-    const auto& th = ThemeCurrent();
-    const u32 dim = th.banner_fg;
 
     const u32 n = (latest.core_count < kSysmonMaxCores) ? latest.core_count : kSysmonMaxCores;
     if (n == 0)
@@ -641,14 +663,13 @@ void PaintPerCoreBars(u32 x, u32 y, u32 w, const Sample& latest, u32 bg)
         cell[cp++] = '%';
         cell[(cp < sizeof(cell)) ? cp : sizeof(cell) - 1] = '\0';
 
-        // Colour: green if <30%, amber if <70%, red if >=70% — gives a
-        // quick at-a-glance read without needing per-core sparklines.
-        u32 fg = (pct >= 70) ? 0x00F06060U : (pct >= 30) ? 0x00E0A040U : 0x0050C050U;
-        // Dim cores that show 0% (offline or never ticked) to grey.
+        // Colour: green if <30%, amber if <70%, red if >=70% — contrast-tuned
+        // per light/dark theme via AppThemeSurface.
+        u32 fg = (pct >= 70) ? surf.danger_fg : (pct >= 30) ? surf.warn_fg : surf.ok_fg;
         if (pct == 0)
-            fg = dim;
+            fg = surf.fg_dim;
 
-        FramebufferDrawString(col_x, y, cell, fg, bg);
+        FramebufferDrawString(col_x, y, cell, fg, surf.bg);
         col_x += kCoreColW;
     }
 }
@@ -656,17 +677,16 @@ void PaintPerCoreBars(u32 x, u32 y, u32 w, const Sample& latest, u32 bg)
 // Paint the raw sparkline content (carve-out) inside the band
 // DrawFn carves out between the detail label at the top and the
 // AppLabel footer at the bottom.
-void PaintSysmonContent(u32 cx, u32 cy, u32 cw, u32 ch)
+void PaintSysmonContent(u32 cx, u32 cy, u32 cw, u32 ch, const AppThemeSurface& surf)
 {
-    constexpr u32 kBg = 0x00101828U;
-    const auto& th = ThemeCurrent();
-    const u32 dim = th.banner_fg;
-    const u32 axis_rgb = 0x00404858;
-    const u32 active_axis_rgb = 0x0060A8F0;
-    const u32 trace_cpu = 0x0040A0F0;  // blue — CPU-busy trace (the headline metric)
-    const u32 trace_used = 0x0050C050; // green — heap-used trace
-    const u32 trace_frag = 0x00E0A040; // amber — fragmentation trace
-    FramebufferFillRect(cx, cy, cw, ch, kBg);
+    const u32 bg = surf.bg;
+    const u32 dim = surf.fg_muted;
+    const u32 axis_rgb = surf.surface_line;
+    const u32 active_axis_rgb = surf.header_fg;
+    const u32 trace_cpu = surf.is_light ? 0x000284C7U : 0x0040A0F0U;
+    const u32 trace_used = surf.ok_fg;
+    const u32 trace_frag = surf.warn_fg;
+    FramebufferFillRect(cx, cy, cw, ch, bg);
 
     const u32 panels_w = (cw > 2 * kPad) ? cw - 2 * kPad : cw;
     const u32 off = (g_state.history_offset < g_state.count) ? g_state.history_offset : 0U;
@@ -683,31 +703,34 @@ void PaintSysmonContent(u32 cx, u32 cy, u32 cw, u32 ch)
         AppendU64(cpu_cap, &cp, sizeof(cpu_cap), latest.cpu_pct);
         AppendStr(cpu_cap, &cp, sizeof(cpu_cap), "%");
         cpu_cap[(cp < sizeof(cpu_cap)) ? cp : sizeof(cpu_cap) - 1] = '\0';
-        FramebufferDrawString(cx + kPad, top, cpu_cap, focused ? active_axis_rgb : dim, kBg);
+        FramebufferDrawString(cx + kPad, top, cpu_cap, focused ? active_axis_rgb : dim, bg);
         const u32 core_row_y = top + kRowH;
-        PaintPerCoreBars(cx + kPad, core_row_y, panels_w, latest, kBg);
+        PaintPerCoreBars(cx + kPad, core_row_y, panels_w, latest, surf);
         const u32 sparkline_y = core_row_y + kRowH;
         const u32 sparkline_h = (h > 2 * kRowH) ? h - 2 * kRowH : 0;
         if (sparkline_h > 0)
         {
+            FramebufferFillRect(cx + kPad, sparkline_y, panels_w, sparkline_h, surf.surface_recess);
             PaintSparkline(cx + kPad, sparkline_y, panels_w, sparkline_h, trace_cpu,
                            focused ? active_axis_rgb : axis_rgb, [](const Sample& s) -> u8 { return s.cpu_pct; });
         }
     };
     auto paint_heap = [&](u32 top, u32 h, bool focused)
     {
-        FramebufferDrawString(cx + kPad, top, "HEAP USED %", focused ? active_axis_rgb : dim, kBg);
+        FramebufferDrawString(cx + kPad, top, "HEAP USED %", focused ? active_axis_rgb : dim, bg);
         if (h > kRowH)
         {
+            FramebufferFillRect(cx + kPad, top + kRowH, panels_w, h - kRowH, surf.surface_recess);
             PaintSparkline(cx + kPad, top + kRowH, panels_w, h - kRowH, trace_used,
                            focused ? active_axis_rgb : axis_rgb, [](const Sample& s) -> u8 { return s.heap_used_pct; });
         }
     };
     auto paint_frag = [&](u32 top, u32 h, bool focused)
     {
-        FramebufferDrawString(cx + kPad, top, "FRAGMENTATION", focused ? active_axis_rgb : dim, kBg);
+        FramebufferDrawString(cx + kPad, top, "FRAGMENTATION", focused ? active_axis_rgb : dim, bg);
         if (h > kRowH)
         {
+            FramebufferFillRect(cx + kPad, top + kRowH, panels_w, h - kRowH, surf.surface_recess);
             PaintSparkline(cx + kPad, top + kRowH, panels_w, h - kRowH, trace_frag,
                            focused ? active_axis_rgb : axis_rgb, [](const Sample& s) -> u8 { return s.frag_score; });
         }
@@ -742,15 +765,19 @@ void PaintSysmonContent(u32 cx, u32 cy, u32 cw, u32 ch)
 
 void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 {
-    constexpr u32 kBg = 0x00101828U;
-    FramebufferFillRect(cx, cy, cw, ch, kBg);
+    const AppThemeSurface surf = SysmonSurface();
+    FramebufferFillRect(cx, cy, cw, ch, surf.bg);
+    const u32 footer_band_y = (ch > kSmFooterH + 2U) ? (cy + ch - kSmFooterH - 2U) : cy;
+    FramebufferFillRect(cx, footer_band_y, cw, kSmFooterH + 2U, surf.footer_bg);
+    FramebufferFillRect(cx, footer_band_y, cw, 1U, surf.surface_line);
 
     // Pass D chrome: refresh the header / detail / footer text
     // from live state, re-anchor the toolbar / labels to the
-    // current client rect, and paint the WidgetGroup. The raw
-    // sparkline panels (carve-out) sit in the band between the
-    // detail label and the AppLabel footer.
+    // current client rect, refresh live theme colours, and paint
+    // the WidgetGroup. The raw sparkline panels (carve-out) sit
+    // in the band between the detail label and the AppLabel footer.
     BindSysmonOnce();
+    ApplySysmonPalette(surf);
     RefreshSysmonHeader();
     RefreshSysmonDetail();
     RefreshSysmonFooter();
@@ -769,7 +796,7 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     const u32 list_h = (ch > top_band + bot_band) ? (ch - top_band - bot_band) : 0;
     if (list_h > 0)
     {
-        PaintSysmonContent(list_x, list_y, list_w, list_h);
+        PaintSysmonContent(list_x, list_y, list_w, list_h, surf);
     }
 }
 

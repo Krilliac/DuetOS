@@ -158,6 +158,7 @@ bool PointInButton(const ButtonWidget& b, u32 x, u32 y)
 // Buttons want the same "lifted top, settled bottom" gradient
 // look as the rest of the chrome.
 u32 LightenRgb(u32 rgb, u32 amount);
+u32 DarkenRgb(u32 rgb, u32 amount);
 
 // Resolve a window's effective title-bar height: explicit
 // per-window value wins; otherwise sample the active theme's
@@ -195,30 +196,47 @@ void PaintButton(const ButtonWidget& b)
     CursorPosition(&cur_x, &cur_y);
     const bool hovered = PointInButton(b, cur_x, cur_y);
     const bool active_control = b.pressed || hovered;
-    if (active_control && b.w > 0 && b.h > 0)
+    const Theme& theme = ThemeCurrent();
+    const bool rounded_modern = (theme.surface_radius > 0U && ThemeTactilityEffective());
+
+    if (active_control && b.w > 0 && b.h > 0 && !rounded_modern)
     {
         WindowPaintFocusGlow(bx, by, b.w, b.h, /*is_pe_window=*/false);
     }
-    const u32 fill = b.pressed ? b.colour_pressed : (hovered ? LightenRgb(b.colour_normal, 18) : b.colour_normal);
-    // Vertical gradient: lifted shade at the top fading to the
-    // registered fill at the bottom. Pressed buttons skip the
-    // gradient (a pressed button looks "settled" without the
-    // lifted highlight band) so the press transition reads
-    // visibly as a state change.
-    if (b.pressed)
+    const bool light_btn = (ChromeRgbLuma(b.colour_normal) > 128U);
+    const u32 hover_fill = light_btn ? DarkenRgb(b.colour_normal, 14) : LightenRgb(b.colour_normal, 18);
+    const u32 fill = b.pressed ? b.colour_pressed : (hovered ? hover_fill : b.colour_normal);
+
+    if (rounded_modern)
     {
-        FramebufferFillRect(bx, by, b.w, b.h, fill);
+        const u32 shortest = (b.w < b.h) ? b.w : b.h;
+        const u32 radius = (shortest / 3U < 6U) ? (shortest / 3U) : 6U;
+        FramebufferFillRoundRect(bx, by, b.w, b.h, radius, fill);
+        const u32 stroke = active_control ? theme.taskbar_accent : b.colour_border;
+        FramebufferDrawRoundRect(bx, by, b.w, b.h, radius, stroke);
     }
     else
     {
-        FramebufferFillRectGradient(bx, by, b.w, b.h, LightenRgb(fill, 22), fill);
-    }
-    FramebufferDrawRect(bx, by, b.w, b.h, b.colour_border, 2);
-    // 1-px ridge highlight along the inside of the top edge —
-    // matches the window-chrome / taskbar / popup ridge.
-    if (!b.pressed && b.w > 6 && b.h > 4)
-    {
-        FramebufferFillRect(bx + 2, by + 2, b.w - 4, 1, LightenRgb(fill, 50));
+        // Vertical gradient: lifted shade at the top fading to the
+        // registered fill at the bottom. Pressed buttons skip the
+        // gradient (a pressed button looks "settled" without the
+        // lifted highlight band) so the press transition reads
+        // visibly as a state change.
+        if (b.pressed)
+        {
+            FramebufferFillRect(bx, by, b.w, b.h, fill);
+        }
+        else
+        {
+            FramebufferFillRectGradient(bx, by, b.w, b.h, LightenRgb(fill, 22), fill);
+        }
+        FramebufferDrawRect(bx, by, b.w, b.h, b.colour_border, 2);
+        // 1-px ridge highlight along the inside of the top edge —
+        // matches the window-chrome / taskbar / popup ridge.
+        if (!b.pressed && b.w > 6 && b.h > 4)
+        {
+            FramebufferFillRect(bx + 2, by + 2, b.w - 4, 1, LightenRgb(fill, 50));
+        }
     }
     if (b.label != nullptr)
     {
@@ -226,11 +244,19 @@ void PaintButton(const ButtonWidget& b)
         // from the chrome-text dispatcher so the centring math is
         // correct under both TTF and bitmap themes; the per-role
         // height keeps the vertical anchor stable across themes.
+        u32 ink = b.colour_label;
+        const u32 luma_fill = ChromeRgbLuma(fill);
+        const u32 luma_ink = ChromeRgbLuma(ink);
+        const u32 diff = (luma_fill >= luma_ink) ? (luma_fill - luma_ink) : (luma_ink - luma_fill);
+        if (diff < 64U)
+        {
+            ink = (luma_fill > 128U) ? 0x000F172AU : 0x00FFFFFFU;
+        }
         const u32 text_w = ChromeTextMeasure(ChromeTextRole::Body, b.label);
         const u32 text_h = ChromeTextRoleHeight(ChromeTextRole::Body);
         const u32 cx = (text_w < b.w) ? bx + (b.w - text_w) / 2 : bx + 4;
         const u32 cy = (b.h > text_h) ? by + (b.h - text_h) / 2 : by + 2;
-        ChromeTextDraw(ChromeTextRole::Body, cx, cy, b.label, b.colour_label, fill);
+        ChromeTextDraw(ChromeTextRole::Body, cx, cy, b.label, ink, fill);
     }
 }
 
@@ -253,6 +279,20 @@ void WidgetDrawAll()
     for (u32 i = 0; i < g_widget_count; ++i)
     {
         PaintButton(g_widgets[i]);
+    }
+}
+
+void WidgetRethemeAll(u32 normal, u32 pressed, u32 border, u32 label)
+{
+    for (u32 i = 0; i < g_widget_count; ++i)
+    {
+        if (g_widgets[i].owner != kWindowInvalid)
+        {
+            g_widgets[i].colour_normal = normal;
+            g_widgets[i].colour_pressed = pressed;
+            g_widgets[i].colour_border = border;
+            g_widgets[i].colour_label = label;
+        }
     }
 }
 
@@ -1614,13 +1654,13 @@ void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover,
                     const TitlebarGlyphBox add_g = ComputeTitlebarGlyphBox(aero_btns.tab_add);
                     if (add_g.drawable)
                     {
-                        const u32 add_ink = theme.desktop_bg < 0x00808080U ? 0x00CBE7FFU : 0x001E293BU;
-                        const u32 cx = add_g.x + add_g.w / 2u;
-                        const u32 cy = add_g.y + add_g.h / 2u;
-                        const u32 span = (add_g.glyph_side >= 8u) ? add_g.glyph_side : 8u;
+                        const u32 add_ink = (ChromeRgbLuma(title_rgb) > 128U) ? 0x001E293BU : 0x00CBE7FFU;
+                        const u32 cx = aero_btns.tab_add.x + aero_btns.tab_add.w / 2u;
+                        const u32 cy = aero_btns.tab_add.y + aero_btns.tab_add.h / 2u;
+                        const u32 span = (add_g.w >= 10u) ? 10u : ((add_g.w >= 6u) ? add_g.w : 6u);
                         const u32 hs = span / 2u;
-                        FramebufferFillRect(cx - hs, cy, span, 2u, add_ink);
-                        FramebufferFillRect(cx, cy - hs, 2u, span, add_ink);
+                        FramebufferFillRect(cx - hs, cy, span, 1u, add_ink);
+                        FramebufferFillRect(cx, cy - hs, 1u, span, add_ink);
                     }
                 }
             }

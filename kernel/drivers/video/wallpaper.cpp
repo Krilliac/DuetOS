@@ -476,7 +476,16 @@ void WallpaperPaint(u32 desktop_rgb)
     }
     const auto info = FramebufferGet();
 
-    switch (ThemeCurrentId())
+    const ThemeId tid = ThemeCurrentId();
+    const Theme& cur_theme = ThemeCurrent();
+    auto paint_fallback_gradient = [&]()
+    {
+        const u32 top = LightenRgb(desktop_rgb, 18);
+        const u32 bot = DarkenRgb(desktop_rgb, 22);
+        FramebufferFillRectGradient(0, 0, info.width, info.height, top, bot);
+    };
+
+    switch (tid)
     {
     case ThemeId::Duet:
     case ThemeId::DuetLight:
@@ -484,21 +493,27 @@ void WallpaperPaint(u32 desktop_rgb)
     case ThemeId::DuetViolet:
     case ThemeId::DuetGreen:
     case ThemeId::DuetClassic:
-        // Aurora backdrop (docs/aurora-theme/README.md §1). The six
+    case ThemeId::DuetAero:
+    case ThemeId::DuetAeroLight:
+        // Aurora / Aero backdrop (docs/aurora-theme/README.md §1). The six
         // static layers come out of the cached surface in one blit;
         // the arcs watermark rides the ambient-motion phase and so is
         // painted live on top. Palettes that don't opt in — and a boot
         // where the cache allocation failed — fall through to the
-        // pre-Aurora topo + arcs + brand-strap painter below.
-        if (ThemeCurrent().aurora_wallpaper)
+        // pre-Aurora topo + arcs + brand-strap painter below after ensuring
+        // the shadow surface is freshly filled.
+        if (cur_theme.aurora_wallpaper)
         {
-            const Theme& theme = ThemeCurrent();
-            const u32 peer = (theme.accent_peer != 0) ? theme.accent_peer : theme.taskbar_accent;
-            if (AuroraWallpaperPaint(theme.taskbar_accent, peer, ThemeCurrentId() == ThemeId::DuetLight))
+            const u32 peer = (cur_theme.accent_peer != 0) ? cur_theme.accent_peer : cur_theme.taskbar_accent;
+            if (AuroraWallpaperPaint(cur_theme.taskbar_accent, peer, WallpaperIsLightAurora(tid)))
             {
-                PaintAuroraArcs(theme.taskbar_accent, desktop_rgb, info.width, info.height, g_motion.arc_rot_deg);
+                PaintAuroraArcs(cur_theme.taskbar_accent, desktop_rgb, info.width, info.height, g_motion.arc_rot_deg);
                 break;
             }
+            // DesktopCompose skipped the base gradient because
+            // aurora_wallpaper == true; fill it now on OOM fallback so
+            // prior frames / cursor sprites never smear.
+            paint_fallback_gradient();
         }
         // Refined Duet wallpaper:
         //   1. Concentric partial arcs in teal + amber, mirroring
@@ -607,6 +622,13 @@ void WallpaperPaint(u32 desktop_rgb)
         PaintAmberScanlines(desktop_rgb, info.width, info.height);
         break;
     default:
+        // Structural guard: if a future theme sets aurora_wallpaper == true
+        // without adding a case above, still clear the shadow surface so
+        // cursor sprites and closed windows can never trail.
+        if (cur_theme.aurora_wallpaper)
+        {
+            paint_fallback_gradient();
+        }
         break;
     }
 }

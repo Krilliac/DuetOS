@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/video/theme.h"
 #include "util/types.h"
 
 /*
@@ -35,6 +36,34 @@
 
 namespace duetos::drivers::video
 {
+
+/// True iff `WallpaperPaint` dispatches `id` through the Aurora/Aero
+/// full-screen backdrop pipeline (must cover every theme with
+/// `Theme::aurora_wallpaper == true` so `DesktopCompose` never leaves
+/// the offscreen shadow buffer un-cleared).
+[[nodiscard]] constexpr bool WallpaperUsesAuroraBackdrop(ThemeId id) noexcept
+{
+    switch (id)
+    {
+    case ThemeId::Duet:
+    case ThemeId::DuetLight:
+    case ThemeId::DuetBlue:
+    case ThemeId::DuetViolet:
+    case ThemeId::DuetGreen:
+    case ThemeId::DuetClassic:
+    case ThemeId::DuetAero:
+    case ThemeId::DuetAeroLight:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/// True iff `id` uses the daylight/light Aurora or Aero backdrop palette.
+[[nodiscard]] constexpr bool WallpaperIsLightAurora(ThemeId id) noexcept
+{
+    return id == ThemeId::DuetLight || id == ThemeId::DuetAeroLight;
+}
 
 /// Paint the active theme's wallpaper backdrop over the
 /// framebuffer. Caller has already painted the desktop fill /

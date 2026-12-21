@@ -4697,10 +4697,10 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // about readout. Hidden by default; raised from the Start
     // menu's SETTINGS entry.
     duetos::drivers::video::WindowChrome settings_chrome = theme_chrome(Role::Settings);
-    settings_chrome.x = 320;
-    settings_chrome.y = 100;
-    settings_chrome.w = 380;
-    settings_chrome.h = 340;
+    settings_chrome.x = 290;
+    settings_chrome.y = 90;
+    settings_chrome.w = 450;
+    settings_chrome.h = 360;
     const duetos::drivers::video::WindowHandle settings_handle =
         duetos::drivers::video::WindowRegister(settings_chrome, "Settings");
     duetos::drivers::video::ThemeRegisterWindow(Role::Settings, settings_handle);
@@ -4926,10 +4926,10 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // fragmentation, sampled once per ui-ticker tick. About
     // shows a snapshot; Sysmon shows the trend.
     duetos::drivers::video::WindowChrome sysmon_chrome = theme_chrome(Role::Sysmon);
-    sysmon_chrome.x = 320;
-    sysmon_chrome.y = 100;
-    sysmon_chrome.w = 380;
-    sysmon_chrome.h = 280;
+    sysmon_chrome.x = 285;
+    sysmon_chrome.y = 95;
+    sysmon_chrome.w = 460;
+    sysmon_chrome.h = 310;
     const duetos::drivers::video::WindowHandle sysmon_handle =
         duetos::drivers::video::WindowRegister(sysmon_chrome, "System Monitor");
     duetos::drivers::video::ThemeRegisterWindow(Role::Sysmon, sysmon_handle);

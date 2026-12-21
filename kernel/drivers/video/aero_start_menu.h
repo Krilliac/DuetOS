@@ -325,10 +325,10 @@ struct AeroStartMenuLayout
     const u32 btn_h = 24u;
     const u32 btn_y = footer_y + (kFooterH - btn_h) / 2u;
     constexpr u32 kBtnGap = 5u;
-    constexpr u32 kShutW = 66u;
-    constexpr u32 kSleepW = 60u;
-    constexpr u32 kRestartW = 58u;
-    constexpr u32 kLockW = 46u;
+    constexpr u32 kShutW = 74u;
+    constexpr u32 kSleepW = 64u;
+    constexpr u32 kRestartW = 62u;
+    constexpr u32 kLockW = 48u;
 
     u32 rx = panel_x + panel_w - kPad;
     if (rx >= kShutW)
