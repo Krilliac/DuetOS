@@ -5991,6 +5991,10 @@ add_tcp_wire_test(tcp_stream_wait DUETOS_NET_STUBS_EXTERNAL_SCHED=1 DUETOS_NET_S
 
 # Receive window scaling, buffer growth, and reassembly over the whole window.
 add_tcp_wire_test(tcp_rwin_scale)
+
+# DNS answer cache and parallel lookups, over the same wire harness.
+add_tcp_wire_test(net_dns_cache)
+set_tests_properties(net_dns_cache PROPERTIES TIMEOUT 60)
 endif()
 
 # w2h (U7): HPET disable paths zero the period with the MMIO window, and the
