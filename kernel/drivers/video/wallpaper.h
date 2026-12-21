@@ -80,8 +80,9 @@ void WallpaperPaint(u32 desktop_rgb);
 /// safe to call from any boot phase after `FramebufferInit`.
 void WallpaperSvgInit();
 
-/// Per-frame ambient motion tick. Called from the compositor tick
-/// scheduler at ~15 FPS. Mutates internal motion state (arc rotation
+/// Per-frame ambient motion tick. Called at 25 FPS by the win-timer
+/// thread while `motion=on` (ThemeMotionRequested), and per boot stage
+/// by the splash; a still wallpaper is the default. Mutates internal motion state (arc rotation
 /// phase, pulse phase, topo drift offset) and marks the corresponding
 /// dirty rects on the framebuffer so the compositor recomposes only
 /// the moving regions. Cheap when `ThemeEffectiveMotionIntensity() == 0`

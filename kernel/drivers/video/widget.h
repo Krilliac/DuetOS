@@ -363,9 +363,9 @@ void WindowSnapLeft(WindowHandle h);
 // `WindowSnap*` family route their rect change through
 // `WindowAnimate` so the user sees the window slide / scale to
 // its new position over ~100 ms instead of jumping in one frame.
-// `WindowAnimateStepAll` is driven by the 100 Hz `WinTimerTicker`
-// task; each tick advances every armed window one step toward
-// its target and snaps to the exact target rect on completion.
+// `WindowAnimateAdvance` is driven by the `WinTimerTicker` task; each
+// elapsed tick advances every armed window one step toward its
+// target and snaps to the exact target rect on completion.
 //
 // Drag-move (`WindowMoveTo` per motion packet) does NOT route
 // through this primitive — animating live input would lag the
@@ -379,8 +379,8 @@ enum class WindowAnimEase : u8
 };
 
 /// Arm an animation from `h`'s current bounds to (target_x,
-/// target_y, target_w, target_h) spread across `ticks` compose
-/// ticks. `ease` picks the interpolation curve. Skipped (no-op)
+/// target_y, target_w, target_h) spread across `ticks` scheduler
+/// ticks (10 ms). `ease` picks the interpolation curve. Skipped (no-op)
 /// when the source and target rects are already identical, when
 /// the handle is invalid, OR when an animation is already in
 /// flight for `h` (the in-flight one is allowed to complete; the
@@ -391,13 +391,15 @@ void WindowAnimate(WindowHandle h, u32 target_x, u32 target_y, u32 target_w, u32
 /// True iff `h` currently has an animation in flight.
 bool WindowAnimateActive(WindowHandle h);
 
-/// Advance every armed window's animation by one tick. Called
-/// from the 100 Hz `WinTimerTicker` task under the compositor
-/// lock. Returns true iff at least one window was stepped this
-/// call (the caller can use this to gate a follow-up
-/// `DesktopCompose` — no animations active means no extra
-/// recompose work is needed).
+/// Advance every armed window's animation by one step, whatever the
+/// time. For callers that drain a tween at once (Alt+Tab commit, drag
+/// restore). Returns true iff at least one window was stepped.
 bool WindowAnimateStepAll();
+
+/// Advance the animations by the ticks elapsed since the last call, one
+/// step on the first call after idle. Returns true iff a tween moved.
+/// [win-timer thread, compositor lock held]
+bool WindowAnimateAdvance(u64 now_ticks);
 
 /// Snap `h` to the right half. Mirrors Win10's Win+Right.
 void WindowSnapRight(WindowHandle h);
@@ -536,6 +538,17 @@ const char* WindowTitle(WindowHandle h);
 /// cookie is passed back unchanged.
 using WindowContentFn = void (*)(u32 x, u32 y, u32 w, u32 h, void* cookie);
 void WindowSetContentDraw(WindowHandle handle, WindowContentFn fn, void* cookie);
+
+/// Ask for a repaint every `period_ms` while the window is visible, for
+/// content that changes with time and not with input (a clock, an uptime, a
+/// countdown, live statistics). 0 = none, the default. The 1 Hz ui-ticker
+/// serves it, so a shorter period means once a second.
+/// [compositor lock held or boot]
+void WindowSetRepaintPeriod(WindowHandle handle, u32 period_ms);
+
+/// True when a visible window's repaint period has elapsed; marks it served,
+/// so the caller must compose. [ui-ticker, compositor lock held]
+bool WindowRepaintDue(u64 now_ticks);
 
 /// Per-window mouse-wheel callback. `dz` is the signed wheel-tick
 /// delta (positive = scroll up / away from user) clamped to ±8 by
@@ -1160,12 +1173,38 @@ bool WindowThreadTimerKill(u64 pid, u32 timer_id);
 /// [compositor lock held]
 void WindowThreadTimerReap(u64 pid, u64 tid);
 
-/// Advance every registered timer by one scheduler tick. Posts
-/// WM_TIMER into the target window's queue when a timer's
-/// remaining counter reaches 0 and resets it to `interval`.
-/// Intended to be called from a dedicated timer-ticker thread
-/// under the compositor lock.
-void WindowTimerTick();
+/// Post WM_TIMER for every timer whose due tick is at or before
+/// `now_ticks` (sched::SchedNowTicks). The caller may come at any
+/// interval: a late pass keeps the timer's phase, a stall gives one
+/// message, and a timer whose last WM_TIMER is still queued gets no
+/// second one. [win-timer thread, compositor lock held]
+void WindowTimerTick(u64 now_ticks);
+
+// --- win-timer schedule ---
+//
+// The win-timer thread sleeps until the earliest deadline of the things it
+// drives: timers, window tweens, the quake-console slide, the tooltip delay
+// and the caret blink. Arming an earlier one wakes it (CompositorUnlock).
+
+/// Serve everything due at `now_ticks`. True when the caller must compose.
+/// `desktop_visible` is DesktopOwnsScreen(); without it only timers and tween
+/// geometry advance. [win-timer thread, compositor lock held]
+bool WindowCadenceStep(u64 now_ticks, bool desktop_visible);
+
+/// Tick of the earliest deadline, or kUiNoDeadline (ui_cadence.h).
+/// [win-timer thread, compositor lock held]
+u64 WindowCadenceNextDue(u64 now_ticks, bool desktop_visible);
+
+/// Read under the compositor lock together with WindowCadenceNextDue, then
+/// pass to WindowCadenceWait, which returns after `ticks` or as soon as the
+/// schedule changed since that read. [task context, no lock held for the wait]
+u64 WindowCadenceSequence();
+void WindowCadenceWait(u64 observed_sequence, u64 ticks);
+
+/// True while DesktopCompose paints the desktop, i.e. no login gate, security
+/// prompt, Secure Attention screen or TTY has the framebuffer.
+/// [compositor lock held]
+bool DesktopOwnsScreen();
 
 // ---------------------------------------------------------------
 // Per-window user-data slot + dirty region for WM_PAINT.
@@ -1243,8 +1282,8 @@ bool WindowShowDesktopActive();
 // focus without raising to top use the distinction.
 //
 // Caret: a single global blinking rectangle. Drawn by the
-// compositor at the caret's (x, y) when visible; blink is
-// driven by the ui-ticker's 1 Hz compose.
+// compositor at the caret's (x, y) when visible; the win-timer
+// thread flips it between composes (WindowCaretTick).
 // ---------------------------------------------------------------
 
 /// Set a window's parent. Pass `kWindowInvalid` to clear.
@@ -1350,6 +1389,12 @@ bool WindowCaretSetBlinkTime(u32 msec);
 
 /// Read the caret state for the compositor's paint path.
 const Caret& WindowCaretGet();
+
+/// Flip the caret if its blink phase changed, writing only the caret's
+/// pixels. True when that is not possible (moved or hidden since the last
+/// compose, covered, or under the mouse pointer) and a compose is needed.
+/// [win-timer thread, compositor lock held]
+bool WindowCaretTick(u64 now_ticks);
 
 /// Paint every registered window in z-order (bottom first, top
 /// last) + render the stored title string across each title bar

@@ -90,17 +90,14 @@ struct MotionState
 };
 static MotionState g_motion = {0, 0, 0, 0.0, 0.0};
 
-// Motion cadences — tuned for the observed VBox compose rate (~4 Hz
-// effective, since each DesktopCompose ~25-30 ms on VBox and the
-// WinTimerTickerTask sub-divider only fires WallpaperTick every Nth
-// 10 ms iteration). Per-frame deltas must be visible at the actual
-// frame rate, not the nominal one: previous rates were tuned for an
-// optimistic 14 Hz target and looked like a slideshow when the system
-// only delivered 4-5 Hz.
+// Motion periods. The phases come from the clock, so the speed does not
+// depend on the frame rate. WallpaperTick runs at 25 FPS from the win-timer
+// thread, and only with `motion=on` (ThemeMotionRequested): the wallpaper is
+// still by default. The boot splash also ticks it once per boot stage.
 constexpr u64 kArcRotPeriodMs = 10000; // ±5° sweep over 10 s (1°/sec)
 constexpr u64 kPulsePeriodMs = 6000;   // 6 s breath (slightly snappier)
 constexpr double kPulsePeak = 0.20;    // alpha boost at peak (~2.5× the original)
-constexpr i32 kTopoDriftPxPerSec = 15; // 15 px/s — ~4 px per 4-Hz frame, clearly visible
+constexpr i32 kTopoDriftPxPerSec = 15; // 15 px/s — under a pixel per frame at 25 FPS
 
 // Triangular sweep −5 → +5 → −5 over period_ms.
 // Matches tests/host/test_motion_math.cpp ArcRotationDegrees exactly.
@@ -720,7 +717,7 @@ void WallpaperTick()
         FramebufferAddDamage(0U, 200U, info.width, 400U);
     }
 
-    // Clock-minute roll check — runs at every tick (~15 FPS) but the
+    // Clock-minute roll check — runs at every tick (25 FPS) but the
     // comparison is a single integer divide + compare, cost ≈ 0.07 ms.
     // Fires at most once per minute: calls LoginRefreshClock which is a
     // no-op when the login gate is inactive or in TTY mode.

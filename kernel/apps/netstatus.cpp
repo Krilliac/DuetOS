@@ -684,6 +684,7 @@ void NetStatusInit(duetos::drivers::video::WindowHandle handle)
 {
     g_handle = handle;
     duetos::drivers::video::WindowSetContentDraw(handle, DrawFn, nullptr);
+    duetos::drivers::video::WindowSetRepaintPeriod(handle, 1000U);
     duetos::drivers::video::WindowSetWheelHandler(handle, OnWheel);
     BindNetstatusOnce();
 }

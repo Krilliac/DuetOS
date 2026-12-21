@@ -18960,3 +18960,17 @@ Rejected:
 - Keeping the H:4 `0x04` prefix inside `hci_rust`: forced `hci.cpp` to duplicate event parsing because `btusb` and `BtUartHciLink` both deliver transport-stripped event buffers.
 - Leaving `BtUartHciLink` without shared PB START+CONT ACL reassembly: fragmented LE L2CAP PDUs (SMP Public Key, GATT Read Blob) over UART would misroute differently from `btusb`.
 - Registering a stubbed `ath9k_htc` `WirelessDevice` whose `Up` op returns `Unsupported`: would advertise a non-functional interface instead of tracking the HTC/WMI slice honestly in the Roadmap.
+
+### Desktop periodic work is deadline-driven; the wallpaper is still by default (2026-12-21, fx-ticker)
+
+- **Elapsed ticks, not passes.** `win-timer` and `ui-ticker` sleep a varying time, so every period they drive is an absolute due tick (`kernel/drivers/video/ui_cadence.h`). `WM_TIMER` counted passes and ran five times too slow once the idle sleep became 5 ticks; toasts, the quake slide and the Gfx Demo auto-cycle counted composes.
+- **`win-timer` sleeps to the next deadline** and is woken by `CompositorUnlock` when an earlier one is armed, instead of polling at 20 or 100 Hz.
+- **One queued `WM_TIMER` per timer**, checked and posted in one queue-lock transaction (`GuiMessagePostTimer`).
+- **Wallpaper motion needs `motion=on`** and then runs at 25 FPS. `auto` is still: one jump every 2 s looks like a fault, and smooth motion costs a full software compose per frame.
+- **The Terminal grid has its own leaf spinlock**, so `ShellSubmit` can stay outside the compositor lock while a compose resizes the grid.
+
+Rejected:
+- Holding the compositor lock across `ShellSubmit`: a command that needs the compositor, or a long one, freezes the desktop.
+- A sleeping mutex for the grid: console output reaches the VT parser from contexts that cannot sleep.
+- A full compose per caret flip: two software frames a second for a 2-pixel bar.
+- A list of live windows in `ui-ticker`: Settings, About and the Display countdown were missing from it. The window now asks (`WindowSetRepaintPeriod`).

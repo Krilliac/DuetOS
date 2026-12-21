@@ -4483,6 +4483,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // straight to a codepoint. Writing the character literally in this
     // UTF-8 source would emit C2 B7 and render as "Â·".
     duetos::drivers::video::WindowSetSubtitle(logview_handle, "/sys/klog | live");
+    duetos::drivers::video::WindowSetRepaintPeriod(logview_handle, 1000U);
 
     duetos::drivers::video::WindowSetContentDraw(
         logview_handle,
@@ -4692,6 +4693,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // WindowRegister using a Slate-10-friendly chrome, so we
     // don't pre-register one here.
     duetos::apps::dbg::DbgInit();
+    duetos::drivers::video::WindowSetRepaintPeriod(duetos::apps::dbg::DbgWindow(), 1000U);
     DUETOS_BOOT_SELFTEST(duetos::apps::dbg::DbgSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::apps::dbg::render::DbgRenderSelfTest());
 

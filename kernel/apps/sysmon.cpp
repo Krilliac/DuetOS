@@ -819,6 +819,7 @@ void SysmonInit(WindowHandle handle)
     g_state.panel_expanded = false;
     g_state.initted = true;
     WindowSetContentDraw(handle, DrawFn, nullptr);
+    duetos::drivers::video::WindowSetRepaintPeriod(handle, 1000U);
     duetos::drivers::video::WindowSetWheelHandler(handle, &SysmonOnWheel);
     BindSysmonOnce();
 }

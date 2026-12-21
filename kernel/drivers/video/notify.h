@@ -225,7 +225,8 @@ constexpr NotifyToastLayout ComputeNotifyToastLayout(u32 fb_w, u32 fb_h, u32 tas
 /// Equivalent to `NotifyShowKind(text, NotifyKind::Info)`.
 void NotifyShow(const char* text);
 
-/// Display `text` for `ttl_ticks` compose ticks (≈ seconds).
+/// Display `text` for `ttl_ticks` seconds, however often the desktop
+/// composes in the meantime.
 /// `ttl_ticks == 0` dismisses any active toast. Equivalent to
 /// `NotifyShowKindFor(text, NotifyKind::Info, ttl_ticks)`.
 void NotifyShowFor(const char* text, u32 ttl_ticks);
@@ -245,8 +246,8 @@ bool NotifyIsActive();
 
 /// Paint the active toast at the bottom-right of the desktop.
 /// Called by DesktopCompose between NetPanelRedraw and the
-/// caret. Decrements the TTL on every call; when TTL reaches
-/// 0 the toast self-clears and the next call is a no-op.
+/// caret. The first call after the toast's deadline clears it and
+/// later calls are no-ops; the ui-ticker composes for that.
 void NotifyRedraw();
 
 /// One-shot self-test: shows + dismisses a toast through the

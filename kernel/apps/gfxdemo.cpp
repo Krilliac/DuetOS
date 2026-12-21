@@ -29,10 +29,11 @@ constinit Mode g_mode = Mode::Plasma;
 constinit duetos::u32 g_frame = 0;
 constinit duetos::u32 g_seed = 0x12345678u;
 constinit bool g_auto_cycle = true;
-constinit duetos::u32 g_mode_frames = 0;
-// Auto-cycle period: 12 frames at the 1 Hz ui-ticker == 12 s per
-// effect. Long enough to read each one before the next snaps in.
-constexpr duetos::u32 kAutoCyclePeriod = 12;
+constinit duetos::u64 g_mode_start_tick = 0;
+// Auto-cycle period: 12 s per effect, long enough to read each one
+// before the next snaps in. Measured in ticks, not in draws: any
+// compose draws this window.
+constexpr duetos::u64 kAutoCycleTicks = 12u * duetos::arch::kTickFrequencyHz;
 
 // ---------------------------------------------------------------
 // Pass D chrome: GFX DEMO window. Static header (Title Bold)
@@ -345,10 +346,10 @@ void DrawFn(duetos::u32 cx, duetos::u32 cy, duetos::u32 cw, duetos::u32 ch, void
     ++g_frame;
     if (g_auto_cycle)
     {
-        ++g_mode_frames;
-        if (g_mode_frames >= kAutoCyclePeriod)
+        const duetos::u64 now = duetos::arch::TimerTicks();
+        if (now - g_mode_start_tick >= kAutoCycleTicks)
         {
-            g_mode_frames = 0;
+            g_mode_start_tick = now;
             const duetos::u32 next = (static_cast<duetos::u32>(g_mode) + 1) % static_cast<duetos::u32>(Mode::Count);
             g_mode = static_cast<Mode>(next);
         }
@@ -362,11 +363,12 @@ void GfxDemoInit(duetos::drivers::video::WindowHandle handle)
     g_handle = handle;
     g_mode = Mode::Plasma;
     g_frame = 0;
-    g_mode_frames = 0;
+    g_mode_start_tick = duetos::arch::TimerTicks();
     g_auto_cycle = true;
     g_seed = 0x12345678u;
     ResetAllModeState();
     duetos::drivers::video::WindowSetContentDraw(handle, DrawFn, nullptr);
+    duetos::drivers::video::WindowSetRepaintPeriod(handle, 1000U);
 }
 
 duetos::drivers::video::WindowHandle GfxDemoWindow()
@@ -379,14 +381,14 @@ bool GfxDemoFeedChar(char c)
     if (c >= '0' && c < '0' + static_cast<int>(Mode::Count))
     {
         g_mode = static_cast<Mode>(static_cast<duetos::u32>(c - '0'));
-        g_mode_frames = 0;
+        g_mode_start_tick = duetos::arch::TimerTicks();
         return true;
     }
     if (c == 'n' || c == 'N' || c == ' ')
     {
         const duetos::u32 next = (static_cast<duetos::u32>(g_mode) + 1) % static_cast<duetos::u32>(Mode::Count);
         g_mode = static_cast<Mode>(next);
-        g_mode_frames = 0;
+        g_mode_start_tick = duetos::arch::TimerTicks();
         return true;
     }
     if (c == 'p' || c == 'P')
@@ -394,13 +396,13 @@ bool GfxDemoFeedChar(char c)
         const duetos::u32 cur = static_cast<duetos::u32>(g_mode);
         const duetos::u32 prev = (cur == 0) ? static_cast<duetos::u32>(Mode::Count) - 1 : cur - 1;
         g_mode = static_cast<Mode>(prev);
-        g_mode_frames = 0;
+        g_mode_start_tick = duetos::arch::TimerTicks();
         return true;
     }
     if (c == 'a' || c == 'A')
     {
         g_auto_cycle = !g_auto_cycle;
-        g_mode_frames = 0;
+        g_mode_start_tick = duetos::arch::TimerTicks();
         return true;
     }
     if (c == 'r' || c == 'R')

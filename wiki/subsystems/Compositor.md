@@ -845,16 +845,47 @@ Overlays (phase ticker, login card, desktop chrome) paint on top
 without recomposing the backdrop — the arcs centroid at (512, 384)
 never moves between scenes.
 
-**Ambient motion** (~15 FPS via WinTimerTickerTask): arcs rotate ±5° / 60s
-(via `FramebufferStrokeArcFloat` for sub-degree smoothness), soft pulse
-glow (8s breath via smoothstep), topo curves drift 1 px/s horizontally
-(theme-tinted via the new `SvgRender(..., tint_argb)` parameter), login
-clock refreshes on minute roll. Gated by `Theme::motion_intensity` (new
-field) and the existing `tactility_enabled` master gate — HighContrast
-opts out entirely; Classic runs at 30% intensity; others run full.
-Runtime override via `motion=on|off|auto` cmdline (mirrors Pass A's
-`tactility=` pattern, with `tactility_enabled` as the unbypassable
-master gate).
+**Ambient motion** is off on the desktop by default: the wallpaper is
+still, because moving it costs a full compose per frame. With
+`motion=on` on the kernel command line the win-timer thread calls
+`WallpaperTick` and composes at 25 FPS: the arcs swing ±5° in 10 s
+(`FramebufferStrokeArcFloat` for sub-degree smoothness), the topo curves
+drift 15 px/s (non-Aurora themes) with a 6 s pulse. The phases come from
+the clock, so the speed does not depend on the frame rate. There is no
+in-between rate: motion is smooth or absent. The boot splash ticks the
+same phases once per boot stage under `motion=auto`, scaled by
+`Theme::motion_intensity`. `tactility_enabled` stays the unbypassable
+master gate (HighContrast never moves); `motion=off` also stills the
+splash.
+
+### Periodic work: elapsed ticks, not passes
+
+Two kernel threads drive everything on the desktop that changes without
+input. Both sleep a varying number of ticks and can be late by a compose,
+so nothing they call may count calls. Every period is an absolute due
+tick; the arithmetic is in `kernel/drivers/video/ui_cadence.h`.
+
+| Thread | Runs | Drives |
+|---|---|---|
+| `win-timer` | at the earliest deadline of `WindowCadenceNextDue`, at most 1 s apart | `WM_TIMER`, window tweens, quake-console slide, tooltip delay, caret blink, `motion=on` wallpaper |
+| `ui-ticker` | a 1 Hz pass at a fixed phase; 50 ms slices while the Browser is visible | telemetry, log / session flush, health polls, display hot-plug, `BrowserTick`, periodic window repaints, toast expiry |
+
+- **`WM_TIMER`.** `WindowTimerTick(now)` posts when the due tick is
+  reached and moves it on by whole periods: no drift from late passes, one
+  message after a stall. `GuiMessagePostTimer` keeps at most one
+  `WM_TIMER` per timer in the queue, as on Windows.
+- **Wake-up.** Arming a timer, tween, tooltip or caret under the
+  compositor lock records a kick; `CompositorUnlock` wakes `win-timer`
+  after dropping the lock. An idle desktop costs one wake-up a second.
+- **Caret.** `DesktopCompose` saves the pixels below the caret;
+  `WindowCaretTick` flips it by writing only those pixels. It falls back to
+  a compose when the caret moved, is covered, or is under the pointer.
+- **Live windows.** A window whose content follows the clock calls
+  `WindowSetRepaintPeriod(handle, 1000)` in its init (Clock, Task Manager,
+  System Monitor, Kernel Log, Network, Debugger, Settings, About, Gfx
+  Demo). The ui-ticker composes while such a window is visible; there is no
+  list of app names.
+- **Toasts** end at a tick deadline, whatever composes in between.
 
 **Files:**
 

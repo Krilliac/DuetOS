@@ -644,7 +644,8 @@ void ThemeSetTactilityOverride(i8 v);
 
 // ----- Motion runtime override (Pass B) -----
 //
-// Three-state: kAuto = honour active theme's motion_intensity,
+// Three-state: kAuto = honour active theme's motion_intensity (splash
+// only; the desktop wallpaper stays still, see ThemeMotionRequested),
 // kOff = force 0 (no motion), kOn = force 255 (full motion).
 // tactility_enabled is the master gate — kOn under HighContrast
 // still produces zero motion (see spec §7). Set via the `motion=`
@@ -661,6 +662,11 @@ void ThemeSetMotionOverride(MotionOverride o);
 /// runtime override and the tactility_enabled master gate.
 /// Use this from every motion-aware paint path.
 u8 ThemeEffectiveMotionIntensity();
+
+/// True when `motion=on` asked for motion and the theme allows it. Continuous
+/// desktop motion needs this explicit request; under kAuto the wallpaper is
+/// still, because animating it costs a full compose per frame.
+bool ThemeMotionRequested();
 
 /// Resolved tactility setting for the active theme. Equivalent to
 /// `(override == -1) ? current_theme.tactility_enabled
