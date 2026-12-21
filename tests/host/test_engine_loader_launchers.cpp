@@ -480,6 +480,44 @@ void TestSourceWiringAndSec008Contracts()
     EXPECT_FALSE(duetos::core::CapSetHas(user_caps, duetos::core::kCapDiag));
 }
 
+using ::duetos::u32;
+using ::duetos::u64;
+using ::duetos::u8;
+using ::duetos::core::PeStatus;
+
+#include "ell_pe_status_from_exec_meta.inc"
+
+void TestPeStatusExecMetaBijection()
+{
+    static_assert(static_cast<u8>(PeStatus::Ok) == 0u);
+    static_assert(static_cast<u8>(PeStatus::SectionOutOfBounds) == 11u);
+    static_assert(static_cast<u8>(PeStatus::ImageBaseOutOfRange) == 16u);
+    static_assert(static_cast<u8>(PeStatus::Pe32ExecutionNotReady) == 17u);
+    static_assert(static_cast<u8>(PeStatus::ManagedClrImage) == 18u);
+
+    EXPECT_TRUE(PeStatusFromExecMeta(0u) == PeStatus::Ok);
+    EXPECT_TRUE(PeStatusFromExecMeta(1u) == PeStatus::TooSmall);
+    EXPECT_TRUE(PeStatusFromExecMeta(2u) == PeStatus::BadDosMagic);
+    EXPECT_TRUE(PeStatusFromExecMeta(3u) == PeStatus::BadLfanewBounds);
+    EXPECT_TRUE(PeStatusFromExecMeta(4u) == PeStatus::BadNtSignature);
+    EXPECT_TRUE(PeStatusFromExecMeta(5u) == PeStatus::BadMachine);
+    EXPECT_TRUE(PeStatusFromExecMeta(6u) == PeStatus::NotPe32Plus);
+    EXPECT_TRUE(PeStatusFromExecMeta(7u) == PeStatus::SectionAlignUnsup);
+    EXPECT_TRUE(PeStatusFromExecMeta(8u) == PeStatus::FileAlignUnsup);
+    EXPECT_TRUE(PeStatusFromExecMeta(9u) == PeStatus::SectionCountZero);
+    EXPECT_TRUE(PeStatusFromExecMeta(10u) == PeStatus::OptHeaderOutOfBounds);
+    EXPECT_TRUE(PeStatusFromExecMeta(11u) == PeStatus::SectionOutOfBounds);
+    EXPECT_TRUE(PeStatusFromExecMeta(16u) == PeStatus::ImageBaseOutOfRange);
+
+    // Wire values not emitted by exec_meta_rust (e.g. stale 17 = Pe32ExecutionNotReady,
+    // 18 = ManagedClrImage, or out-of-range values) must fail closed and never
+    // alias Pe32ExecutionNotReady or Ok.
+    EXPECT_TRUE(PeStatusFromExecMeta(17u) != PeStatus::Ok);
+    EXPECT_TRUE(PeStatusFromExecMeta(17u) != PeStatus::Pe32ExecutionNotReady);
+    EXPECT_TRUE(PeStatusFromExecMeta(18u) != PeStatus::ManagedClrImage);
+    EXPECT_TRUE(PeStatusFromExecMeta(0xFFFFu) == PeStatus::OptHeaderOutOfBounds);
+}
+
 void TestConcurrentPureHelpersTsan()
 {
     std::atomic<bool> failed{false};
@@ -526,6 +564,7 @@ int main()
     if (const int rc = TestStartMenuAppsArgsAndExtendedResolve(); rc != 0)
         return rc;
     TestSourceWiringAndSec008Contracts();
+    TestPeStatusExecMetaBijection();
     TestConcurrentPureHelpersTsan();
     return ::duetos_host_test::finish_main("test_engine_loader_launchers");
 }

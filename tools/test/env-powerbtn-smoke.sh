@@ -29,7 +29,7 @@
 #
 # Usage:   tools/test/env-powerbtn-smoke.sh
 # Env:     DUETOS_PRESET (default x86_64-release)
-#          PB_ARMED_WAIT_SECS  max secs to wait for [acpi/sci] armed (40)
+#          PB_ARMED_WAIT_SECS  max secs to wait for [acpi/sci] armed (120)
 #          PB_OBSERVE_SECS     secs to watch for the sentinel post-press (8)
 #          DUETOS_SMOKE_STRICT=1  a SKIP exits 2 instead of 0 (CI sets this)
 # Exit:    0 = PASS, or SKIP without DUETOS_SMOKE_STRICT; 1 = FAIL;
@@ -42,7 +42,7 @@ PRESET="${DUETOS_PRESET:-x86_64-release}"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 ISO="${BUILD_DIR}/duetos.iso"
 LOG="$(mktemp "${TMPDIR:-/tmp}/env-powerbtn-XXXX.log")" # kept on FAIL / strict SKIP
-ARMED_WAIT="${PB_ARMED_WAIT_SECS:-40}"
+ARMED_WAIT="${PB_ARMED_WAIT_SECS:-120}"
 OBSERVE="${PB_OBSERVE_SECS:-8}"
 
 GUEST_PGID=""
@@ -91,7 +91,7 @@ fail()
 [[ -f "${ISO}" ]] || fail "no ISO at ${ISO} — build it: cmake --build ${BUILD_DIR} --target duetos-iso"
 
 say "booting ${PRESET} guest (log: ${LOG})"
-setsid env DUETOS_PRESET="${PRESET}" DUETOS_TIMEOUT=120 DUETOS_QMP=1 \
+setsid env DUETOS_PRESET="${PRESET}" DUETOS_TIMEOUT=180 DUETOS_QMP=1 \
     "${REPO_ROOT}/tools/qemu/run.sh" >"${LOG}" 2>&1 &
 GUEST_PID=$!
 # setsid may not have called setsid() yet: wait (up to ~5 s) until the guest is

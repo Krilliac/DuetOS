@@ -2865,6 +2865,12 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
 )
 target_link_libraries(test_engine_loader_launchers PRIVATE Threads::Threads)
+host_kernel_function(
+    engine_loader_launchers
+    loader/pe_loader.cpp
+    "PeStatus PeStatusFromExecMeta"
+    ell_pe_status_from_exec_meta
+)
 
 # Wave 6 FAT32 LFN mkdir/create, raw-SFN collision avoidance (1..999 tails),
 # >64-char basenames / >128-char nested paths, 0xE5 interior slot reuse,
@@ -9325,6 +9331,11 @@ add_test(
     COMMAND Python3::Interpreter -B
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-pe-clr-diagnostic-contract.py"
 )
+add_test(
+    NAME pe_status_enum_bijection_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-pe-status-enum-bijection-contract.py"
+)
 
 # LG-x86-entry-cet: SYSCALL is a Linux-ABI-only gate (syscall_msr.cpp, U17),
 # only vector 0x80 may carry a DPL=3 IDT gate (0x2E stays DPL0, U21), and the
@@ -9451,33 +9462,39 @@ target_link_libraries(test_virtio_gpu_heads PRIVATE Threads::Threads)
 # L17-gpu-display: FaultDomain + Module lifecycle contracts (stop precedence
 # over pending watchdog restart, init-Busy requeue, and seqlock-synchronized
 # lifecycle status snapshots + ModuleRestart probe capture under concurrency).
-add_host_test(fault_domain_lifecycle)
-target_compile_definitions(test_fault_domain_lifecycle PRIVATE DUETOS_HOST_TEST=1)
-target_sources(
-    test_fault_domain_lifecycle
-    PRIVATE
-        "${CMAKE_SOURCE_DIR}/../../kernel/security/fault_domain.cpp"
-        "${CMAKE_SOURCE_DIR}/../../kernel/security/module.cpp"
-)
-target_link_libraries(test_fault_domain_lifecycle PRIVATE Threads::Threads)
+# Uses GCC/Clang __atomic_* builtins in fault_domain.cpp / module.cpp.
+if(NOT MSVC)
+    add_host_test(fault_domain_lifecycle)
+    target_compile_definitions(test_fault_domain_lifecycle PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(
+        test_fault_domain_lifecycle
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/security/fault_domain.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/security/module.cpp"
+    )
+    target_link_libraries(test_fault_domain_lifecycle PRIVATE Threads::Threads)
+endif()
 
 # L10 (stat-no-timestamps): the real fs/file_times.cpp overlay driven through
 # linux_stat_times.h (FILETIME/timespec, utimensat request rules, root-scoped
 # case-sensitive keys, write/create/rename/forget, the 256-row cap) and the
 # verbatim Stat144ToStatx (statx now carries the stat times).
-add_host_test(linux_stat_times_l10)
-target_compile_definitions(test_linux_stat_times_l10 PRIVATE DUETOS_HOST_TEST=1)
-target_sources(test_linux_stat_times_l10 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/file_times.cpp")
-host_kernel_function(linux_stat_times_l10 subsystems/linux/extra_syscalls.cpp "void Stat144ToStatx" l10_stat144_to_statx)
-host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "void PutStatU64" l10_put_stat_u64)
-host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "void PutStatU32" l10_put_stat_u32)
-host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "void FillStatRaw" l10_fill_stat_raw)
-host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "void FillStatFromEntry" l10_fill_stat_from_entry)
-host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "bool LinuxFillStatFromSnapshot" l10_fill_stat_snapshot)
-host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "i64 LinuxStatCanonicalPath" l10_stat_canonical)
-host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "i64 DoNewFstatat" l10_do_newfstatat)
-host_kernel_function(linux_stat_times_l10 subsystems/linux/extra_syscalls.cpp "i64 DoStatx" l10_do_statx)
-host_kernel_function(linux_stat_times_l10 subsystems/linux/extra_syscalls.cpp "i64 DoOpenByHandleAt" l10_do_open_by_handle_at)
+# Uses GCC/Clang __attribute__((packed)) and kernel atomic headers.
+if(NOT MSVC)
+    add_host_test(linux_stat_times_l10)
+    target_compile_definitions(test_linux_stat_times_l10 PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(test_linux_stat_times_l10 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/file_times.cpp")
+    host_kernel_function(linux_stat_times_l10 subsystems/linux/extra_syscalls.cpp "void Stat144ToStatx" l10_stat144_to_statx)
+    host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "void PutStatU64" l10_put_stat_u64)
+    host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "void PutStatU32" l10_put_stat_u32)
+    host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "void FillStatRaw" l10_fill_stat_raw)
+    host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "void FillStatFromEntry" l10_fill_stat_from_entry)
+    host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "bool LinuxFillStatFromSnapshot" l10_fill_stat_snapshot)
+    host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "i64 LinuxStatCanonicalPath" l10_stat_canonical)
+    host_kernel_function(linux_stat_times_l10 subsystems/linux/syscall_file.cpp "i64 DoNewFstatat" l10_do_newfstatat)
+    host_kernel_function(linux_stat_times_l10 subsystems/linux/extra_syscalls.cpp "i64 DoStatx" l10_do_statx)
+    host_kernel_function(linux_stat_times_l10 subsystems/linux/extra_syscalls.cpp "i64 DoOpenByHandleAt" l10_do_open_by_handle_at)
+endif()
 
 # L10 (memfd-seals): the pure seal rules (memfd_seal_rules.h) and the real memfd
 # pool functions of extra_syscalls.cpp (F_ADD_SEALS / F_GET_SEALS, write /
@@ -9559,10 +9576,13 @@ add_host_test(win32_page_prot)
 # handler against a real core::Process (incl. a SET race and PE32 upper-half
 # truncation), and the duet_dpi.h mirror; then the real shcore.c compiled
 # against a fake syscall (fails on the old DLL-private default of 2).
-add_host_test(win32_dpi_awareness)
-target_compile_definitions(test_win32_dpi_awareness PRIVATE DUETOS_HOST_TEST=1)
-host_kernel_function(win32_dpi_awareness subsystems/win32/dpi_syscall.cpp "void DoDpiAwareness" w09_dpi_do_dpi_awareness)
-target_link_libraries(test_win32_dpi_awareness PRIVATE Threads::Threads)
+# DoDpiAwareness uses GCC/Clang __atomic_* builtins; shcore test is pure C++.
+if(NOT MSVC)
+    add_host_test(win32_dpi_awareness)
+    target_compile_definitions(test_win32_dpi_awareness PRIVATE DUETOS_HOST_TEST=1)
+    host_kernel_function(win32_dpi_awareness subsystems/win32/dpi_syscall.cpp "void DoDpiAwareness" w09_dpi_do_dpi_awareness)
+    target_link_libraries(test_win32_dpi_awareness PRIVATE Threads::Threads)
+endif()
 add_host_test(win32_shcore_dpi)
 
 # L09 (C4b): runtime_dll_lifecycle extracts PeSetupRuntimeDllTls /

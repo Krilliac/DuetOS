@@ -73,39 +73,43 @@ namespace duetos::core
 enum class PeStatus : u8
 {
     Ok = 0,
-    TooSmall,              // Buffer can't hold a DOS stub.
-    BadDosMagic,           // First two bytes are not "MZ".
-    BadLfanewBounds,       // e_lfanew points past end-of-file.
-    BadNtSignature,        // Not "PE\0\0".
-    BadMachine,            // Not IMAGE_FILE_MACHINE_AMD64.
-    NotPe32Plus,           // OptionalHeader.Magic != 0x20B.
-    SectionAlignUnsup,     // SectionAlignment != 4096.
-    FileAlignUnsup,        // FileAlignment not a power-of-2 in [512, 4096].
-    SectionCountZero,      // No sections to load.
-    OptHeaderOutOfBounds,  // SizeOfOptionalHeader shorter than required.
-    SectionOutOfBounds,    // Section raw data extends past end-of-file.
-    ImportsPresent,        // Imports non-empty AND at least one unresolved stub.
-    RelocsNonEmpty,        // Base Reloc Directory is non-empty (v0 unsupported).
-    TlsPresent,            // TLS Directory is non-empty. Not a reject reason:
-                           // PeLoad copies the .tls template, wires
-                           // TEB.ThreadLocalStoragePointer, writes _tls_index,
-                           // and runs AddressOfCallBacks through a generated
-                           // ring-3 trampoline before the entry point.
-    StubsPageAllocFail,    // Could not allocate the Win32 stubs page during load.
-    ImageBaseOutOfRange,   // ImageBase or ImageBase+SizeOfImage lands outside the canonical
-                           // user low half (>0x00007FFFFFFFFFFF). A malicious PE with a
-                           // kernel-half ImageBase would otherwise drive AddressSpaceMapUserPage
-                           // into PanicAs and DoS the kernel from any execve-style spawn path.
-    Pe32ExecutionNotReady, // OptionalHeader.Magic == 0x10B (PE32 / i386). The image parses
-                           // and PeReport can walk it (diagnostic-load), but actual MapAndRun
-                           // is gated until the 32-bit user-CS, syscall-ABI, and i386 DLL
-                           // set land. Distinct from NotPe32Plus so callers can tell "rejected
-                           // because of format" (NotPe32Plus, malformed magic) apart from
-                           // "rejected because of policy" (this).
-    ManagedClrImage,       // Data directory 14 (COM descriptor / CLR header) is non-empty:
-                           // a managed (.NET) image. No CLR is hosted, so it is refused by
-                           // name rather than failing later on its mscoree import.
+    TooSmall = 1,               // Buffer can't hold a DOS stub.
+    BadDosMagic = 2,            // First two bytes are not "MZ".
+    BadLfanewBounds = 3,        // e_lfanew points past end-of-file.
+    BadNtSignature = 4,         // Not "PE\0\0".
+    BadMachine = 5,             // Not IMAGE_FILE_MACHINE_AMD64.
+    NotPe32Plus = 6,            // OptionalHeader.Magic != 0x20B.
+    SectionAlignUnsup = 7,      // SectionAlignment != 4096.
+    FileAlignUnsup = 8,         // FileAlignment not a power-of-2 in [512, 4096].
+    SectionCountZero = 9,       // No sections to load.
+    OptHeaderOutOfBounds = 10,  // SizeOfOptionalHeader shorter than required.
+    SectionOutOfBounds = 11,    // Section raw data extends past end-of-file.
+    ImportsPresent = 12,        // Imports non-empty AND at least one unresolved stub.
+    RelocsNonEmpty = 13,        // Base Reloc Directory is non-empty (v0 unsupported).
+    TlsPresent = 14,            // TLS Directory is non-empty. Not a reject reason:
+                                // PeLoad copies the .tls template, wires
+                                // TEB.ThreadLocalStoragePointer, writes _tls_index,
+                                // and runs AddressOfCallBacks through a generated
+                                // ring-3 trampoline before the entry point.
+    StubsPageAllocFail = 15,    // Could not allocate the Win32 stubs page during load.
+    ImageBaseOutOfRange = 16,   // ImageBase or ImageBase+SizeOfImage lands outside the canonical
+                                // user low half (>0x00007FFFFFFFFFFF). A malicious PE with a
+                                // kernel-half ImageBase would otherwise drive AddressSpaceMapUserPage
+                                // into PanicAs and DoS the kernel from any execve-style spawn path.
+    Pe32ExecutionNotReady = 17, // OptionalHeader.Magic == 0x10B (PE32 / i386). The image parses
+                                // and PeReport can walk it (diagnostic-load), but actual MapAndRun
+                                // is gated until the 32-bit user-CS, syscall-ABI, and i386 DLL
+                                // set land. Distinct from NotPe32Plus so callers can tell "rejected
+                                // because of format" (NotPe32Plus, malformed magic) apart from
+                                // "rejected because of policy" (this).
+    ManagedClrImage = 18,       // Data directory 14 (COM descriptor / CLR header) is non-empty:
+                                // a managed (.NET) image. No CLR is hosted, so it is refused by
+                                // name rather than failing later on its mscoree import.
 };
+
+static_assert(static_cast<u8>(PeStatus::ImageBaseOutOfRange) == 16u);
+static_assert(static_cast<u8>(PeStatus::Pe32ExecutionNotReady) == 17u);
+static_assert(static_cast<u8>(PeStatus::ManagedClrImage) == 18u);
 
 const char* PeStatusName(PeStatus s);
 

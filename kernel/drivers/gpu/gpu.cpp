@@ -547,7 +547,7 @@ void GpuInit()
     g_init_done = true;
 
     const u64 n = pci::PciDeviceCount();
-    for (u64 i = 0; i < n && g_gpu_count < kMaxGpus; ++i)
+    for (u64 i = 0; i < n && __atomic_load_n(&g_gpu_count, __ATOMIC_RELAXED) < kMaxGpus; ++i)
     {
         const pci::Device& d = pci::PciDevice(i);
         if (d.class_code != kPciClassDisplay)

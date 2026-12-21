@@ -463,6 +463,44 @@ void CopyValidatedPeImage(const ::duetos::loader::exec_meta::DuetosPeImage& imag
     out.number_of_rva_and_sizes = image.number_of_rva_and_sizes;
 }
 
+// Translate a Rust exec_meta_rust wire status (`DuetosPeImageStatus`) into the
+// matching C++ PeStatus enumerator. Explicit switch prevents silent enum
+// aliasing if discriminants ever drift; unknown wire values fail closed.
+PeStatus PeStatusFromExecMeta(u32 status)
+{
+    switch (status)
+    {
+    case 0u:
+        return PeStatus::Ok;
+    case 1u:
+        return PeStatus::TooSmall;
+    case 2u:
+        return PeStatus::BadDosMagic;
+    case 3u:
+        return PeStatus::BadLfanewBounds;
+    case 4u:
+        return PeStatus::BadNtSignature;
+    case 5u:
+        return PeStatus::BadMachine;
+    case 6u:
+        return PeStatus::NotPe32Plus;
+    case 7u:
+        return PeStatus::SectionAlignUnsup;
+    case 8u:
+        return PeStatus::FileAlignUnsup;
+    case 9u:
+        return PeStatus::SectionCountZero;
+    case 10u:
+        return PeStatus::OptHeaderOutOfBounds;
+    case 11u:
+        return PeStatus::SectionOutOfBounds;
+    case 16u:
+        return PeStatus::ImageBaseOutOfRange;
+    default:
+        return PeStatus::OptHeaderOutOfBounds;
+    }
+}
+
 // Parse and validate from a full in-memory PE buffer.
 PeStatus ParseHeaders(const u8* file, u64 file_len, PeHeaders& out, bool reject_managed = false)
 {
@@ -472,8 +510,9 @@ PeStatus ParseHeaders(const u8* file, u64 file_len, PeHeaders& out, bool reject_
     u32 status = 0;
     duetos_exec_meta_pe_validate_image(file, static_cast<usize>(file_len), &image, &status);
     CopyValidatedPeImage(image, out);
-    if (status != static_cast<u32>(PeStatus::Ok))
-        return static_cast<PeStatus>(status);
+    const PeStatus mapped = PeStatusFromExecMeta(status);
+    if (mapped != PeStatus::Ok)
+        return mapped;
     return ClassifyPeDataDirs(file, out, reject_managed);
 }
 
@@ -488,8 +527,9 @@ PeStatus ParseHeadersWithLen(const u8* hdr, u64 hdr_len, u64 total_file_len, PeH
     u32 status = 0;
     duetos_exec_meta_pe_validate_headers(hdr, static_cast<usize>(hdr_len), total_file_len, &image, &status);
     CopyValidatedPeImage(image, out);
-    if (status != static_cast<u32>(PeStatus::Ok))
-        return static_cast<PeStatus>(status);
+    const PeStatus mapped = PeStatusFromExecMeta(status);
+    if (mapped != PeStatus::Ok)
+        return mapped;
     return ClassifyPeDataDirs(hdr, out, reject_managed);
 }
 

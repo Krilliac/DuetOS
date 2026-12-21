@@ -2384,6 +2384,41 @@ void TestCanonicalDeviceQueueBoundedAndCrossDeviceFenceIsolation()
     EXPECT_EQ(idx, 0u);
     EXPECT_TRUE(gfx::VkGetFenceStatus(env.dev, acq_fence) == gfx::VkResult::Success);
 
+    // WSI device-ownership symmetry: cross-device GetSwapchainImages, QueuePresent,
+    // and DestroySwapchain fail closed while owning device/queue operations succeed.
+    u32 sc_img_count = 0u;
+    EXPECT_TRUE(gfx::VkGetSwapchainImagesKHR(dev2, sc, &sc_img_count, nullptr) ==
+                gfx::VkResult::ErrorInitializationFailed);
+    EXPECT_TRUE(gfx::VkGetSwapchainImagesKHR(env.dev, sc, &sc_img_count, nullptr) == gfx::VkResult::Success);
+    EXPECT_EQ(sc_img_count, 2u);
+    EXPECT_TRUE(gfx::VkQueuePresentKHR(queue2, sc, idx) == gfx::VkResult::ErrorInitializationFailed);
+    gfx::VkDestroySwapchainKHR(dev2, sc); // wrong device: must NOT destroy sc
+    sc_img_count = 0u;
+    EXPECT_TRUE(gfx::VkGetSwapchainImagesKHR(env.dev, sc, &sc_img_count, nullptr) == gfx::VkResult::Success);
+    EXPECT_EQ(sc_img_count, 2u);
+
+    // Acquire the remaining second image so the swapchain is completely exhausted.
+    // Fence/semaphore validation MUST precede exhaustion NotReady/Timeout:
+    // invalid, cross-device, or already-signalled fences return ErrorInitializationFailed
+    // even when 0 images are free; a valid unsignalled fence still reports NotReady/Timeout.
+    u32 idx2 = 99u;
+    EXPECT_TRUE(gfx::VkAcquireNextImageKHR(env.dev, sc, 0u, 0u, 0u, &idx2) == gfx::VkResult::Success);
+    EXPECT_EQ(idx2, 1u);
+    u32 full_idx = 77u;
+    EXPECT_TRUE(gfx::VkAcquireNextImageKHR(env.dev, sc, 0u, 0u, dev2_fence, &full_idx) ==
+                gfx::VkResult::ErrorInitializationFailed);
+    EXPECT_TRUE(gfx::VkAcquireNextImageKHR(env.dev, sc, 0u, 0u, acq_fence, &full_idx) ==
+                gfx::VkResult::ErrorInitializationFailed); // acq_fence is still signalled
+    EXPECT_TRUE(gfx::VkAcquireNextImageKHR(env.dev, sc, 1000u, 0xDEADBEEFull, 0u, &full_idx) ==
+                gfx::VkResult::ErrorInitializationFailed);
+    EXPECT_EQ(full_idx, 77u);
+    EXPECT_TRUE(gfx::VkResetFences(env.dev, 1u, &acq_fence) == gfx::VkResult::Success);
+    EXPECT_TRUE(gfx::VkAcquireNextImageKHR(env.dev, sc, 0u, 0u, acq_fence, &full_idx) == gfx::VkResult::NotReady);
+    EXPECT_TRUE(gfx::VkAcquireNextImageKHR(env.dev, sc, 1000u, 0u, acq_fence, &full_idx) == gfx::VkResult::Timeout);
+    EXPECT_TRUE(gfx::VkGetFenceStatus(env.dev, acq_fence) == gfx::VkResult::NotReady);
+    EXPECT_TRUE(gfx::VkQueuePresentKHR(env.queue, sc, idx) == gfx::VkResult::Success);
+    EXPECT_TRUE(gfx::VkQueuePresentKHR(env.queue, sc, idx2) == gfx::VkResult::Success);
+
     gfx::VkDestroySwapchainKHR(env.dev, sc);
     gfx::VkDestroySurfaceKHR(env.inst, surf);
     gfx::VkDestroyFence(dev2, dev2_fence);

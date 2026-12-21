@@ -47,11 +47,12 @@ pub enum DuetosPePrefixStatus {
     BadMachine = 5,
 }
 
-/// Extension of DuetosPePrefixStatus: values 6..11 + 17 of the C++
+/// Extension of DuetosPePrefixStatus: values 6..11 + 16 of the C++
 /// `duetos::core::PeStatus` enum. Returned by
-/// `duetos_exec_meta_pe_validate_image`. Values 12..16 are NOT
-/// emitted here (they cover data-directory checks / OOM, which
-/// still live in the C++ loader for now).
+/// `duetos_exec_meta_pe_validate_image`. Values 12..15 (ImportsPresent,
+/// RelocsNonEmpty, TlsPresent, StubsPageAllocFail) and 17..18
+/// (Pe32ExecutionNotReady, ManagedClrImage) are NOT emitted here — they
+/// live in the C++ loader (`kernel/loader/pe_loader.cpp`).
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DuetosPeImageStatus {
@@ -67,7 +68,7 @@ pub enum DuetosPeImageStatus {
     SectionCountZero = 9,
     OptHeaderOutOfBounds = 10,
     SectionOutOfBounds = 11,
-    ImageBaseOutOfRange = 17,
+    ImageBaseOutOfRange = 16,
 }
 
 // ---------- helpers ----------
@@ -1068,5 +1069,53 @@ mod tests {
             pe_validate_image_with_len(&hdr, (hdr.len() - 1) as u64, &mut image),
             DuetosPeImageStatus::TooSmall
         );
+    }
+
+    #[test]
+    fn pe_image_status_discriminants_match_cpp_pe_status() {
+        assert_eq!(DuetosPePrefixStatus::Ok as u32, 0);
+        assert_eq!(DuetosPePrefixStatus::TooSmall as u32, 1);
+        assert_eq!(DuetosPePrefixStatus::BadDosMagic as u32, 2);
+        assert_eq!(DuetosPePrefixStatus::BadLfanewBounds as u32, 3);
+        assert_eq!(DuetosPePrefixStatus::BadNtSignature as u32, 4);
+        assert_eq!(DuetosPePrefixStatus::BadMachine as u32, 5);
+
+        assert_eq!(DuetosPeImageStatus::Ok as u32, 0);
+        assert_eq!(DuetosPeImageStatus::TooSmall as u32, 1);
+        assert_eq!(DuetosPeImageStatus::BadDosMagic as u32, 2);
+        assert_eq!(DuetosPeImageStatus::BadLfanewBounds as u32, 3);
+        assert_eq!(DuetosPeImageStatus::BadNtSignature as u32, 4);
+        assert_eq!(DuetosPeImageStatus::BadMachine as u32, 5);
+        assert_eq!(DuetosPeImageStatus::NotPe32Plus as u32, 6);
+        assert_eq!(DuetosPeImageStatus::SectionAlignUnsup as u32, 7);
+        assert_eq!(DuetosPeImageStatus::FileAlignUnsup as u32, 8);
+        assert_eq!(DuetosPeImageStatus::SectionCountZero as u32, 9);
+        assert_eq!(DuetosPeImageStatus::OptHeaderOutOfBounds as u32, 10);
+        assert_eq!(DuetosPeImageStatus::SectionOutOfBounds as u32, 11);
+        // Must equal C++ PeStatus::ImageBaseOutOfRange (16), never 17 (Pe32ExecutionNotReady).
+        assert_eq!(DuetosPeImageStatus::ImageBaseOutOfRange as u32, 16);
+
+        // Verify both C FFI entry points emit wire value 16 on kernel-half ImageBase.
+        let mut bad_buf = make_min_pe_image();
+        bad_buf[0x70..0x78].copy_from_slice(&0xFFFF_8000_0000_0000u64.to_le_bytes());
+        let mut image = DuetosPeImage::default();
+        let mut status = 0u32;
+        let ok_img =
+            unsafe { duetos_exec_meta_pe_validate_image(bad_buf.as_ptr(), bad_buf.len(), &mut image, &mut status) };
+        assert!(!ok_img);
+        assert_eq!(status, 16u32);
+
+        status = 0u32;
+        let ok_hdr = unsafe {
+            duetos_exec_meta_pe_validate_headers(
+                bad_buf.as_ptr(),
+                bad_buf.len(),
+                bad_buf.len() as u64,
+                &mut image,
+                &mut status,
+            )
+        };
+        assert!(!ok_hdr);
+        assert_eq!(status, 16u32);
     }
 }

@@ -216,13 +216,14 @@ VkResult VkCreateSwapchainKHR(VkDevice dev, VkSurfaceKHR surface, u32 min_image_
 
 void VkDestroySwapchainKHR(VkDevice dev, VkSwapchainKHR sc)
 {
-    (void)dev;
     if (sc == 0 || !HandleInRange(sc, kSwapchainBase))
         return;
     const u64 caller = CurrentOwnerPid();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    u32 dev_slot = 0u;
     const u32 slot = SlotOf(sc, kSwapchainBase);
-    if (!PoolIsLiveForCaller(g_swapchain_pool, slot, caller))
+    if (!DeviceSlotLiveForCallerLocked(dev, caller, &dev_slot) ||
+        !PoolIsLiveForCaller(g_swapchain_pool, slot, caller) || g_swapchain_data[slot].owning_device_slot != dev_slot)
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         return;
@@ -258,13 +259,14 @@ void VkDestroySwapchainKHR(VkDevice dev, VkSwapchainKHR sc)
 
 VkResult VkGetSwapchainImagesKHR(VkDevice dev, VkSwapchainKHR sc, u32* count, VkImage* images)
 {
-    (void)dev;
     if (count == nullptr || !HandleInRange(sc, kSwapchainBase))
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    u32 dev_slot = 0u;
     const u32 slot = SlotOf(sc, kSwapchainBase);
-    if (!PoolIsLiveForCaller(g_swapchain_pool, slot, caller))
+    if (!DeviceSlotLiveForCallerLocked(dev, caller, &dev_slot) ||
+        !PoolIsLiveForCaller(g_swapchain_pool, slot, caller) || g_swapchain_data[slot].owning_device_slot != dev_slot)
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
@@ -310,27 +312,10 @@ VkResult VkAcquireNextImageKHR(VkDevice dev, VkSwapchainKHR sc, u64 timeout_ns, 
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorDeviceLost;
     }
-    // Hand out the first image, scanning from next_image, that the app does
-    // not already hold. With every image held there is nothing to give: we
-    // have no blocking wait, so a zero timeout reports NotReady and any other
-    // timeout reports Timeout (GAP: no real wait for a present to free one).
-    u32 acquired = rec.image_count;
-    for (u32 i = 0; i < rec.image_count; ++i)
-    {
-        const u32 cand = (rec.next_image + i) % rec.image_count;
-        if ((rec.acquired_mask & (1u << cand)) == 0u)
-        {
-            acquired = cand;
-            break;
-        }
-    }
-    if (acquired >= rec.image_count)
-    {
-        sync::SpinLockRelease(g_vk_lock, flags);
-        return (timeout_ns == 0u) ? VkResult::NotReady : VkResult::Timeout;
-    }
-    // Validate optional sync handles BEFORE committing acquired_mask / counters
-    // so an invalid fence or semaphore never leaks an acquired image bit.
+    // Validate optional sync handles BEFORE checking swapchain exhaustion or
+    // committing acquired_mask / counters so an invalid, cross-device, or
+    // already-signalled fence (or invalid semaphore) always returns
+    // ErrorInitializationFailed rather than being masked as NotReady/Timeout.
     u32 fslot = 0u;
     if (signal_fence != 0)
     {
@@ -350,6 +335,25 @@ VkResult VkAcquireNextImageKHR(VkDevice dev, VkSwapchainKHR sc, u64 timeout_ns, 
             return VkResult::ErrorInitializationFailed;
         }
         sslot = SlotOf(signal_semaphore, kSemaphoreBase);
+    }
+    // Hand out the first image, scanning from next_image, that the app does
+    // not already hold. With every image held there is nothing to give: we
+    // have no blocking wait, so a zero timeout reports NotReady and any other
+    // timeout reports Timeout (GAP: no real wait for a present to free one).
+    u32 acquired = rec.image_count;
+    for (u32 i = 0; i < rec.image_count; ++i)
+    {
+        const u32 cand = (rec.next_image + i) % rec.image_count;
+        if ((rec.acquired_mask & (1u << cand)) == 0u)
+        {
+            acquired = cand;
+            break;
+        }
+    }
+    if (acquired >= rec.image_count)
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return (timeout_ns == 0u) ? VkResult::NotReady : VkResult::Timeout;
     }
     rec.acquired_mask |= (1u << acquired);
     rec.next_image = (acquired + 1) % rec.image_count;
@@ -372,8 +376,15 @@ VkResult VkQueuePresentKHR(VkQueue q, VkSwapchainKHR sc, u32 image_index)
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
     }
+    const u32 qslot = SlotOf(q, kQueueBase);
+    if (!HandleInRange(sc, kSwapchainBase))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
     const u32 slot = SlotOf(sc, kSwapchainBase);
-    if (!HandleInRange(sc, kSwapchainBase) || !PoolIsLiveForCaller(g_swapchain_pool, slot, caller))
+    if (!PoolIsLiveForCaller(g_swapchain_pool, slot, caller) ||
+        g_queue_data[qslot].owning_device_slot != g_swapchain_data[slot].owning_device_slot)
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
