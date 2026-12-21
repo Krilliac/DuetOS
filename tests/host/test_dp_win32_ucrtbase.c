@@ -245,8 +245,38 @@ static void test_ucrt_in_place_truncate_and_relative_paths(void)
     W2A_EXPECT(g_open_calls == 0 && g_create_calls == 0 && g_unlink_calls == 0);
 }
 
+/* exit, _exit, abort and terminate end the process, not just the thread. */
+#include <setjmp.h>
+static jmp_buf g_exit_jmp;
+static int g_exit_calls = 0;
+static unsigned int g_exit_code = 0;
+
+void dp_ucrt_mock_process_exit(unsigned int code)
+{
+    ++g_exit_calls;
+    g_exit_code = code;
+    longjmp(g_exit_jmp, 1);
+}
+
+extern void dp_ucrt_call_exit(int which, int code);
+
+static void test_crt_exit_ends_the_process(void)
+{
+    static const unsigned int want[4] = {7u, 7u, 3u, 3u};
+    setvbuf(stdout, (char*)0, _IONBF, 0);
+    for (volatile int which = 0; which < 4; ++which)
+    {
+        g_exit_code = 0;
+        if (setjmp(g_exit_jmp) == 0)
+            dp_ucrt_call_exit(which, 7);
+        W2A_EXPECT(g_exit_calls == which + 1);
+        W2A_EXPECT(g_exit_code == want[which]);
+    }
+}
+
 int main(void)
 {
     test_ucrt_in_place_truncate_and_relative_paths();
+    test_crt_exit_ends_the_process();
     return w2a_finish("dp_win32_ucrtbase");
 }

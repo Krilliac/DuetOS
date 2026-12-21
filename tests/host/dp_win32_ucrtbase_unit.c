@@ -48,9 +48,27 @@ static long long ucrt_sys_query_attrs_raw(const char* p, long long len, void* in
     return dp_ucrt_mock_query_attrs(p, len, info, cap);
 }
 
+void dp_ucrt_mock_process_exit(unsigned int code) __attribute__((noreturn));
+__attribute__((unused, noreturn)) static void ucrt_sys_process_exit(unsigned int code)
+{
+    dp_ucrt_mock_process_exit(code);
+}
+
 #define __declspec(x) static
 #include "../../userland/libs/ucrtbase/ucrtbase.c"
 #undef __declspec
+
+/* which: 0 exit, 1 _exit, 2 abort, 3 terminate */
+void dp_ucrt_call_exit(int which, int code)
+{
+    if (which == 0)
+        exit(code);
+    if (which == 1)
+        _exit(code);
+    if (which == 2)
+        abort();
+    terminate();
+}
 
 void* dp_ucrt_fopen(const char* path, const char* mode)
 {

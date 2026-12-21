@@ -58,6 +58,18 @@ static long long k32_sys_virtual_protect(void* addr, unsigned long long sz, unsi
     return 1LL;
 }
 
+/* ExitProcess must take the whole-process exit path; the hook longjmps back. */
+#include <setjmp.h>
+static jmp_buf g_exit_jmp;
+static int g_exit_calls = 0;
+static unsigned int g_exit_code = 0;
+__attribute__((unused, noreturn)) static void k32_sys_process_exit(unsigned int code)
+{
+    ++g_exit_calls;
+    g_exit_code = code;
+    longjmp(g_exit_jmp, 1);
+}
+
 #define __declspec(x)
 #include "../../userland/libs/kernel32/kernel32.c"
 #include "../../userland/libs/kernel32/kernel32_strmem.c"
@@ -187,9 +199,21 @@ static void test_threadpool_timer_hardening(void)
     CloseThreadpoolTimer(t);
 }
 
+/* SYS_EXIT ends only the calling thread: a process with a worker thread would
+ * never exit, and its exit code would be whatever the last thread passed. */
+static void test_exit_process_ends_the_process(void)
+{
+    setvbuf(stdout, (char*)0, _IONBF, 0);
+    if (setjmp(g_exit_jmp) == 0)
+        ExitProcess(7u);
+    W2A_EXPECT(g_exit_calls == 1);
+    W2A_EXPECT(g_exit_code == 7u);
+}
+
 int main(void)
 {
     test_foreign_process_handle_fail_closed();
     test_threadpool_timer_hardening();
+    test_exit_process_ends_the_process();
     return w2a_finish("dp_win32_kernel32_core");
 }
