@@ -583,6 +583,7 @@ struct DeviceState
     u16 msc_bulk_in_mps;
     u8 msc_bulk_out_ep;
     u16 msc_bulk_out_mps;
+    u8 class_driver; // UsbClassDriver that can run the device; the binder reads it lock-free
     // Bitmask indexed by DCI (bits 1..31): set when ResetEndpoint succeeded on
     // a Halted endpoint whose SetTrDequeue or CLEAR_FEATURE(ENDPOINT_HALT)
     // failed, cleared only once CLEAR_FEATURE(ENDPOINT_HALT) succeeds.

@@ -6,10 +6,9 @@
 #
 #   1. boot tools/qemu/run.sh with its e1000e NIC (10.0.2.0/24) and a second
 #      user-mode network (10.0.3.0/24) for the USB adapter;
-#   2. wait for the kernel's own network check to ping its gateway through the
-#      e1000e, then QMP device_add a usb-net device (USBNET_COLD=1: the
-#      adapter is present from power-on instead, the order in which a probe
-#      inside USB init once stopped e1000 reception);
+#   2. wait for the e1000e's DHCP lease, then QMP device_add a usb-net device
+#      (USBNET_COLD=1: the adapter is present from power-on instead, the order
+#      in which a probe inside USB init once stopped e1000 reception);
 #   3. expect "[usb-bind] rndis online" and a DHCP lease in 10.0.3.0/24, with
 #      no shell command typed;
 #   4. open connections to a forwarded port of the e1000e network and expect
@@ -23,12 +22,12 @@
 # Env:     DUETOS_PRESET        build preset to boot (default x86_64-debug)
 #          USBNET_BOOTS         boots to run, all must pass (default 1)
 #          USBNET_COLD          1 = adapter attached from power-on
-#          USBNET_BOOT_TIMEOUT  secs to the network check (default 240)
+#          USBNET_BOOT_TIMEOUT  secs to the e1000e lease (default 240)
 #          USBNET_BIND_TIMEOUT  secs from device_add to the lease (default 45)
 #          USBNET_LOG_DIR       where logs and captures go (default: mktemp)
 # Exit:    0 PASS, 1 FAIL, 2 setup problem.
 # Quick analysis:
-#   grep -nE '\[usb-bind\]|\[rndis\]|\[cdc-ecm\]|\[dhcp\]|\[net-smoke\]' boot-1.log
+#   grep -nE '\[usb-bind\]|\[rndis\]|\[cdc-ecm\]|\[dhcp\]' boot-1.log
 
 set -uo pipefail
 
@@ -141,10 +140,7 @@ def one_boot(index):
             time.sleep(0.5)
 
     try:
-        wait("e1000 gateway ping", boot_timeout, lambda t: "[net-smoke] step 1: PASS" in t)
-        route = re.search(r"\[net-smoke\] IPv4 OK iface=(\S+)", text())
-        if route is None or int(route.group(1), 16) != 0:
-            raise Fail(f"the PCI NIC does not carry the default route: {route and route.group(0)}")
+        wait("e1000e lease in 10.0.2.0/24", boot_timeout, lambda t: any(ip.startswith("10.0.2.") for ip in lease_ips(t)))
         if not cold:
             wait("ui-ticker (it sweeps the USB ports)", boot_timeout, lambda t: "ui-ticker spawned" in t)
             qmp("device_add", driver="usb-net", id="usbnic", bus="xhci.0", netdev="usbnet", mac=USB_MAC)
@@ -196,7 +192,7 @@ for index in range(1, boots + 1):
     except (Fail, OSError) as error:
         say(f"boot {index}: FAIL: {error}")
         log = open(os.path.join(log_dir, f"boot-{index}.log"), "rb").read().decode("utf-8", "replace").splitlines()
-        for line in [l for l in log if re.search(r"usb-bind|rndis|cdc-ecm|\[dhcp\]|\[net-smoke\]", l)][-25:]:
+        for line in [l for l in log if re.search(r"usb-bind|rndis|cdc-ecm|\[dhcp\]", l)][-25:]:
             print("    " + line)
 say(f"{'PASS' if passed == boots else 'FAIL'}: {passed} of {boots} boots ({'cold' if cold else 'hot'} plug), logs in {log_dir}")
 sys.exit(0 if passed == boots else 1)

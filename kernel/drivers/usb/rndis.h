@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/usb/usb_class_bind.h"
 #include "util/types.h"
 
 /*
@@ -39,9 +40,7 @@
  *     incoming control-plane notifications.
  *   - No interrupt-IN notification endpoint polling — we do
  *     blocking GET_ENCAPSULATED_RESPONSE after each command.
- *   - Manual invocation only — `RndisProbe()` must be called
- *     by a kernel thread or shell command, NOT from kernel_main
- *     (same auto-probe regression as CDC-ECM; see knowledge).
+ *   - One RNDIS device at a time.
  */
 
 namespace duetos::drivers::usb
@@ -49,10 +48,13 @@ namespace duetos::drivers::usb
 
 /// Walk every xHCI-enumerated device and try to bring up the first
 /// one that responds to RNDIS INITIALIZE. Returns true iff a device
-/// came online. Caller is responsible for ensuring the xHCI HID
-/// poll task isn't actively draining the event ring (use
-/// XhciPauseEventConsumer, now a compatibility no-op).
+/// came online. For the `usbnet probe` shell command; devices bind by
+/// themselves through RndisProbeDevice.
 bool RndisProbe();
+
+/// Bring the driver up on this one device (the "usb-bind" task,
+/// usb_class_bind.h). Task context.
+UsbClassBindResult RndisProbeDevice(u64 device_token);
 
 struct RndisStats
 {

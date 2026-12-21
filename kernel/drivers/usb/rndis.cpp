@@ -355,14 +355,7 @@ bool RndisParseConfig(const u8* buf, u32 total, RndisState& s)
             cur_iface_class = buf[off + 5];
             const u8 sub = buf[off + 6];
             const u8 prot = buf[off + 7];
-            // RNDIS comm interface: class 0x02 / sub 0x02 / proto
-            // 0xFF (msft-specific) — that's how QEMU's usb-net and
-            // the Linux gadget advertise. Some devices use class
-            // 0xEF / sub 0x04 / proto 0x01 (USB-IF Wireless Mobile
-            // Communications RNDIS) — also accept.
-            const bool match_a = cur_iface_class == 0x02 && sub == 0x02 && prot == 0xFF;
-            const bool match_b = cur_iface_class == 0xEF && sub == 0x04 && prot == 0x01;
-            if ((match_a || match_b) && cur_iface_alt == 0)
+            if (UsbIsRndisControl(cur_iface_class, sub, prot) && cur_iface_alt == 0)
             {
                 s.ctrl_iface = cur_iface;
                 got_ctrl_iface = true;
@@ -1008,7 +1001,8 @@ bool BringUp(u64 device_token)
     return true;
 }
 
-bool ProbeLocked()
+// `only_token` limits the probe to that device; 0 tries every live one.
+bool ProbeLocked(u64 only_token)
 {
     ReapRetiredBuffersLocked(/*allow_net_unbind=*/false);
     if (UsbClassGateIsOpen(g_gate))
@@ -1044,8 +1038,8 @@ bool ProbeLocked()
 
     // The xHCI event-ring consumer routes completions by TRB, so the
     // control / bulk transfers below need no pause of the poll task.
-    u64 tokens[16];
-    const u32 n = xhci::XhciEnumerateDeviceTokens(tokens, 16);
+    u64 tokens[16] = {only_token};
+    const u32 n = only_token != 0 ? 1u : xhci::XhciEnumerateDeviceTokens(tokens, 16);
     for (u32 i = 0; i < n; ++i)
     {
         if (tokens[i] == 0)
@@ -1065,9 +1059,20 @@ bool RndisProbe()
 {
     KLOG_TRACE_SCOPE("drivers/usb/rndis", "Probe");
     ::duetos::sched::MutexLock(&g_life_mutex);
-    const bool ok = ProbeLocked();
+    const bool ok = ProbeLocked(/*only_token=*/0);
     ::duetos::sched::MutexUnlock(&g_life_mutex);
     return ok;
+}
+
+UsbClassBindResult RndisProbeDevice(u64 device_token)
+{
+    if (device_token == 0)
+        return UsbClassBindResult::Failed;
+    ::duetos::sched::MutexLock(&g_life_mutex);
+    (void)ProbeLocked(device_token);
+    const UsbClassBindResult result = UsbClassBindOutcome(g_gate, device_token);
+    ::duetos::sched::MutexUnlock(&g_life_mutex);
+    return result;
 }
 
 bool RndisDetachDevice(u64 device_token, bool dma_released)

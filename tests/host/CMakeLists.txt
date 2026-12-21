@@ -11436,3 +11436,13 @@ host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "u8 DeleteM
 host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" altgr_translate_ext)
 host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "u16 TranslateFKey" altgr_translate_fkey)
 host_kernel_function(keyboard_altgr_layouts drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" altgr_read_event)
+
+# hw-usb-net-bt-autobind: the matcher over configuration descriptors, the bind
+# task's pass, and the route choice between a PCI and a USB NIC.
+add_host_test(usb_class_match)
+target_compile_definitions(test_usb_class_match PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_usb_class_match PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_class_bind.cpp"
+)
+host_kernel_function(usb_class_match net/stack.cpp "bool ActiveIpv4ConfigRead" ucm_active_config)
+host_kernel_function(usb_class_match net/stack.cpp "bool Ipv4ConfigForTargetRead" ucm_target_config)

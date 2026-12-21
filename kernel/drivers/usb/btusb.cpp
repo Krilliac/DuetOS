@@ -2198,7 +2198,8 @@ void BtusbTransportSetRxSinks(void*, duetos::net::bluetooth::BtHostEventSink on_
 constexpr duetos::net::bluetooth::BtHciTransport kBtusbHciTransport{"btusb", nullptr, &BtusbTransportSendCmd,
                                                                     &BtusbTransportSendAcl, &BtusbTransportSetRxSinks};
 
-bool ProbeLocked()
+// `only_token` limits the probe to that device; 0 tries every live one.
+bool ProbeLocked(u64 only_token)
 {
     ReapRetiredBuffersLocked();
     if (UsbClassGateIsOpen(g_gate))
@@ -2237,12 +2238,13 @@ bool ProbeLocked()
     // doesn't own go to the side cache our waits read), so bring-up needs
     // no pause of the poll task.
     bool ok = false;
-    const u64 class_token = xhci::XhciFindDeviceTokenByClass(kUsbClassWireless, kUsbWirelessSubclassRf);
+    const u64 class_token =
+        only_token != 0 ? only_token : xhci::XhciFindDeviceTokenByClass(kUsbClassWireless, kUsbWirelessSubclassRf);
     if (class_token != 0 && BringUp(class_token))
     {
         ok = true;
     }
-    else
+    else if (only_token == 0)
     {
         u64 tokens[16];
         const u32 cnt = xhci::XhciEnumerateDeviceTokens(tokens, 16);
@@ -2278,9 +2280,20 @@ bool ProbeLocked()
 bool BtusbProbe()
 {
     ::duetos::sched::MutexLock(&g_life_mutex);
-    const bool ok = ProbeLocked();
+    const bool ok = ProbeLocked(/*only_token=*/0);
     ::duetos::sched::MutexUnlock(&g_life_mutex);
     return ok;
+}
+
+UsbClassBindResult BtusbProbeDevice(u64 device_token)
+{
+    if (device_token == 0)
+        return UsbClassBindResult::Failed;
+    ::duetos::sched::MutexLock(&g_life_mutex);
+    (void)ProbeLocked(device_token);
+    const UsbClassBindResult result = UsbClassBindOutcome(g_gate, device_token);
+    ::duetos::sched::MutexUnlock(&g_life_mutex);
+    return result;
 }
 
 bool BtusbDetachDevice(u64 device_token, bool dma_released)

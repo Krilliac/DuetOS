@@ -32,6 +32,7 @@
 #include "drivers/usb/rndis.h"
 #include "drivers/usb/usb_audio.h"
 #include "drivers/usb/usb_audio_isoch.h"
+#include "drivers/usb/usb_class_bind.h"
 #include "drivers/input/hid_gamepad.h"
 
 namespace duetos::drivers::usb::xhci::internal
@@ -876,6 +877,14 @@ bool FetchAndParseConfig(Runtime& rt, PortRecord& port)
             __atomic_store_n(&dev->dev_protocol, kIfaceProtocolBbb, __ATOMIC_RELEASE);
             __atomic_store_n(&dev->dev_class, kIfaceClassMsc, __ATOMIC_RELEASE);
         }
+    }
+
+    // USB network and Bluetooth: the "usb-bind" task starts the driver.
+    const UsbClassDriver class_driver = UsbClassMatchConfig(dev->scratch_virt, want);
+    if (class_driver != UsbClassDriver::None)
+    {
+        __atomic_store_n(&dev->class_driver, static_cast<u8>(class_driver), __ATOMIC_RELEASE);
+        UsbClassBindArrived();
     }
 
     return ParseConfigForHidBoot(dev->scratch_virt, want, port);

@@ -57,6 +57,11 @@
  * time self-tests log.
  */
 
+namespace duetos::drivers::usb
+{
+enum class UsbClassDriver : u8; // usb_class_bind.h
+}
+
 namespace duetos::drivers::usb::xhci
 {
 
@@ -393,6 +398,10 @@ bool XhciDeviceDetachPending(u64 token);
 /// across all xHCI controllers (distinguishes identical slot IDs on different
 /// controllers). Returns count written.
 u32 XhciEnumerateDeviceTokens(u64* out, u32 max);
+
+/// The network or Bluetooth driver that can run the live device `token`, as
+/// enumeration read it from the configuration descriptor; None otherwise.
+UsbClassDriver XhciDeviceClassDriver(u64 token);
 
 /// True when `token` names a live (in-use, not gone) device on a live
 /// controller.

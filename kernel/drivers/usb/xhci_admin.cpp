@@ -23,6 +23,7 @@
 #include "drivers/storage/ahci.h"
 #include "drivers/storage/block.h"
 #include "drivers/storage/nvme.h"
+#include "drivers/usb/usb_class_bind.h"
 #include "drivers/usb/xhci_internal.h"
 
 namespace duetos::drivers::usb::xhci
@@ -109,6 +110,14 @@ u32 XhciEnumerateDeviceTokens(u64* out, u32 max)
         ++n;
     }
     return n;
+}
+
+UsbClassDriver XhciDeviceClassDriver(u64 token)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    const DeviceState* d = pin.Get();
+    return d != nullptr ? static_cast<UsbClassDriver>(__atomic_load_n(&d->class_driver, __ATOMIC_ACQUIRE))
+                        : UsbClassDriver::None;
 }
 
 u8 XhciSlotSpeed(u8 slot_id)

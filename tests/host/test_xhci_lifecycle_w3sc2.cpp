@@ -39,6 +39,7 @@
 #include "drivers/usb/rndis.h"
 #include "drivers/usb/usb_audio.h"
 #include "drivers/usb/usb_audio_isoch.h"
+#include "drivers/usb/usb_class_bind.h"
 #include "drivers/usb/xhci.h"
 #include "drivers/usb/xhci_internal.h"
 #include "log/klog.h"
@@ -227,6 +228,7 @@ bool UsbAudioAttachFromConfig(u8, const u8*, u32)
     return false;
 }
 void UsbAudioIsochStartDrainTask() {}
+void UsbClassBindArrived() {}
 bool UsbAudioIsochDetachDevice(u64 device_token, bool dma_released)
 {
     g_audio_isoch_detaches.push_back(DetachCall{device_token, dma_released, FramesInUse()});
