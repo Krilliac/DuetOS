@@ -419,6 +419,7 @@ u64 SchedNowTicks()
     return 0;
 }
 void SchedSleepTicks(u64) {}
+void SchedExemptCurrentFromHungTask() {}
 TaskCreateResult SchedCreate(TaskEntry, void*, const char*, TaskPriority)
 {
     if (g_refuse_task)

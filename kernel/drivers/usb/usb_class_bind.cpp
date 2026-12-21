@@ -157,6 +157,7 @@ u64 Scan(u64 now)
 
 void BindTask(void*)
 {
+    sched::SchedExemptCurrentFromHungTask(); // waits for a device or a key for as long as it takes
     for (;;)
     {
         const u64 seen = __atomic_load_n(&g_arrivals, __ATOMIC_ACQUIRE);

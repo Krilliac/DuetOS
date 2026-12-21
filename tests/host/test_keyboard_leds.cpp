@@ -183,6 +183,7 @@ void SchedSleepTicks(u64 ticks)
     if (!g_no_controller && !g_output.empty())
         drivers::input::IrqHandler();
 }
+void SchedExemptCurrentFromHungTask() {}
 TaskCreateResult SchedCreate(TaskEntry, void*, const char*, TaskPriority)
 {
     ++g_tasks;
