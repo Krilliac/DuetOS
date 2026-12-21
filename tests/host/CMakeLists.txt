@@ -7157,6 +7157,8 @@ host_kernel_function(linux_pipe_try_callsites subsystems/linux/pidfd_splice.cpp 
 # net_loopback_pipe_try links the hosted Rust parser staticlib (defined only off MSVC): Unix/Clang only.
 if(NOT MSVC)
 add_host_test(net_loopback_pipe_try)
+# A lost socket deadline must fail the test, not hang the suite.
+set_tests_properties(net_loopback_pipe_try PROPERTIES TIMEOUT 60)
 target_compile_definitions(test_net_loopback_pipe_try PRIVATE DUETOS_HOST_TEST=1 DUETOS_NET_STUBS_EXTERNAL_PIPES=1)
 target_compile_options(test_net_loopback_pipe_try PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-variable -Wno-unused-parameter)
 target_include_directories(test_net_loopback_pipe_try BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")

@@ -8,6 +8,8 @@
  * syscall are exercised: the DLL truncates pointers to 32 bits. */
 #include "w2a_c_check.h"
 
+#include "../../kernel/net/socket_timeout.h"
+
 #define DUETOS_WS2_32_32_HOST_TEST 1
 
 static long long g_poll_ready[64]; /* kSockOpPollEvents answer per socket */
@@ -37,6 +39,7 @@ static int ws2op3(int op, int a1, int a2, int a3)
 }
 static int g_setopt_name;
 static int g_setopt_value;
+static unsigned long long g_timeout_ticks;
 static int ws2op5(int op, int a1, int a2, int a3, int a4, int a5)
 {
     (void)a1;
@@ -46,7 +49,13 @@ static int ws2op5(int op, int a1, int a2, int a3, int a4, int a5)
     {
         g_setopt_name = a3;
         g_setopt_value = a4;
+        const long long ticks = DuetSockTimeoutTicks((unsigned int)a4, 100);
+        if (ticks < 0)
+            return (int)ticks;
+        g_timeout_ticks = (unsigned long long)ticks;
     }
+    if (op == 20) /* kSockOpGetOpt: the low 32 bits reach EAX */
+        return (int)DuetSockTimeoutMs(g_timeout_ticks, 100);
     return g_next_rv;
 }
 static void ws2_sleep_ms(unsigned int ms)
@@ -139,6 +148,17 @@ static void test_timeout_options(void)
     g_next_rv = 0;
     W2A_EXPECT(setsockopt(3, 0xFFFF, 0x1006, &ms, sizeof(ms)) == 0);
     W2A_EXPECT(g_setopt_name == 0x1006 && g_setopt_value == 200);
+
+    /* The option is a DWORD: INFINITE and other large values are accepted,
+     * and a large read-back is not mistaken for -errno. */
+    ms = 0xFFFFFFFFu;
+    W2A_EXPECT(setsockopt(3, 0xFFFF, 0x1006, &ms, sizeof(ms)) == 0);
+    W2A_EXPECT(g_timeout_ticks == 0);
+    ms = 0x80000001u;
+    W2A_EXPECT(setsockopt(3, 0xFFFF, 0x1005, &ms, sizeof(ms)) == 0);
+    INT out = 0;
+    INT len = sizeof(out);
+    W2A_EXPECT(getsockopt(3, 0xFFFF, 0x1005, &out, &len) == 0 && (DWORD)out == 0x8000000Au);
 }
 
 static void test_iphlpapi(void)

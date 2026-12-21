@@ -201,6 +201,77 @@ static void test_control_characters_refused(void)
     close_chain(&c);
 }
 
+static Chain g_blocked;
+static HANDLE g_reopened;
+
+static void close_blocked_request(void)
+{
+    InternetCloseHandle(g_blocked.request);
+}
+
+/* The freed slot is taken again before the blocked call returns. */
+static void reopen_blocked_request(void)
+{
+    InternetCloseHandle(g_blocked.request);
+    g_reopened = HttpOpenRequestA(g_blocked.connect, "GET", "/", (const char*)0, (const char*)0, (const char**)0, 0, 0);
+}
+
+/* The handle is closed while HttpSendRequest or InternetReadFile is blocked
+ * in recv: the call fails as cancelled, closes no socket it does not own and
+ * leaves the freed (or reused) slot alone. recv_end is what that recv then
+ * returns. */
+static void cancel_in_head(long long recv_end, void (*hook)(void))
+{
+    w2a_sock_reset();
+    w2a_sock_add_segment("");
+    g_w2a_sock.seg_idx = 1;
+    g_w2a_sock.recv_end = recv_end;
+    g_blocked = open_get();
+    g_w2a_sock.on_recv = hook;
+    g_w2a_last_error = 0;
+    W2A_EXPECT(HttpSendRequestA(g_blocked.request, (const char*)0, 0, (void*)0, 0) == 0);
+    W2A_EXPECT(g_w2a_last_error == 12017u); /* ERROR_INTERNET_OPERATION_CANCELLED */
+    W2A_EXPECT(g_w2a_sock.stray_closes == 0);
+}
+
+static void cancel_in_body(long long recv_end)
+{
+    char body[32];
+    DWORD got = 0;
+    w2a_sock_reset();
+    w2a_sock_add_segment("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello");
+    g_w2a_sock.recv_end = recv_end;
+    g_blocked = open_get();
+    W2A_EXPECT(HttpSendRequestA(g_blocked.request, (const char*)0, 0, (void*)0, 0) == 1);
+    W2A_EXPECT(InternetReadFile(g_blocked.request, body, sizeof(body), &got) == 1 && got == 5);
+    g_w2a_sock.on_recv = close_blocked_request;
+    g_w2a_last_error = 0;
+    W2A_EXPECT(InternetReadFile(g_blocked.request, body, sizeof(body), &got) == 0);
+    W2A_EXPECT(g_w2a_last_error == 12017u);
+    W2A_EXPECT(g_w2a_sock.stray_closes == 0);
+    close_chain(&g_blocked);
+}
+
+static void test_close_while_blocked(void)
+{
+    cancel_in_head(-9, close_blocked_request);
+    close_chain(&g_blocked);
+    cancel_in_head(0, close_blocked_request);
+    close_chain(&g_blocked);
+
+    cancel_in_head(-9, reopen_blocked_request);
+    W2A_EXPECT(g_reopened != (HANDLE)0);
+    g_blocked.request = g_reopened;
+    /* The new request carries no error from the cancelled one. */
+    w2a_sock_reset();
+    w2a_sock_add_segment("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    W2A_EXPECT(HttpSendRequestA(g_blocked.request, (const char*)0, 0, (void*)0, 0) == 1);
+    close_chain(&g_blocked);
+
+    cancel_in_body(0);
+    cancel_in_body(-9);
+}
+
 static int g_slot_owner[256];
 static int g_slot_shared;
 
@@ -238,6 +309,7 @@ int main(void)
     test_data_available_after_buffer_drains();
     test_timeouts();
     test_control_characters_refused();
+    test_close_while_blocked();
     test_concurrent_handle_allocation();
     return w2a_finish("dp_win32_wininet");
 }

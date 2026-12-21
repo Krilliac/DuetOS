@@ -49,6 +49,10 @@ typedef struct
     char wire[8192];
     unsigned long wire_len;
     unsigned char last_sockaddr[16];
+    /* runs once, inside the next recv: stands for another thread acting while
+     * the call is blocked */
+    void (*on_recv)(void);
+    int stray_closes; /* close of a socket create never returned */
 } W2aSockMock;
 
 static W2aSockMock g_w2a_sock;
@@ -90,7 +94,6 @@ static inline long long w2a_sock_option(long long name)
 
 static inline long long w2a_sock_op(long long op, long long a1, long long a2, long long a3, long long a4, long long a5)
 {
-    (void)a1;
     (void)a5;
     if (op >= 0 && op < 32)
         ++g_w2a_sock.op_count[op];
@@ -133,6 +136,12 @@ static inline long long w2a_sock_op(long long op, long long a1, long long a2, lo
         return 0;
     case W2A_SOP_RECVFROM:
     {
+        if (g_w2a_sock.on_recv)
+        {
+            void (*hook)(void) = g_w2a_sock.on_recv;
+            g_w2a_sock.on_recv = 0;
+            hook();
+        }
         if (g_w2a_sock.seg_count > 0)
         {
             if (g_w2a_sock.seg_idx >= g_w2a_sock.seg_count)
@@ -162,6 +171,8 @@ static inline long long w2a_sock_op(long long op, long long a1, long long a2, lo
         return (long long)n;
     }
     case W2A_SOP_CLOSE:
+        if (a1 != g_w2a_sock.create_rc)
+            ++g_w2a_sock.stray_closes;
         return 0;
     default:
         return -1;

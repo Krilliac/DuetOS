@@ -5,12 +5,15 @@
  * the heap calls replaced by mocks. */
 #include "w2a_c_check.h"
 
+#include "../../kernel/net/socket_timeout.h"
+
 #define DUETOS_WS2_32_HOST_TEST 1
 #define DUETOS_WS2_32_HOST_HEAP 1
 
 static unsigned int g_resolve_calls;
 static long long g_setopt_name;
 static long long g_setopt_value;
+static unsigned long long g_timeout_ticks;
 static long long ws2_op(long long op, long long a1, long long a2, long long a3, long long a4, long long a5)
 {
     (void)a1;
@@ -19,10 +22,14 @@ static long long ws2_op(long long op, long long a1, long long a2, long long a3, 
     {
         g_setopt_name = a3;
         g_setopt_value = a4;
+        const long long ticks = DuetSockTimeoutTicks((unsigned int)a4, 100);
+        if (ticks < 0)
+            return ticks;
+        g_timeout_ticks = (unsigned long long)ticks;
         return 0;
     }
     if (op == 20) /* kSockOpGetOpt */
-        return 250;
+        return DuetSockTimeoutMs(g_timeout_ticks, 100);
     if (op == 12) /* kSockOpResolveA: answer 93.184.216.34 */
     {
         static const unsigned char ip[4] = {93, 184, 216, 34};
@@ -147,7 +154,16 @@ static void test_timeout_options(void)
     W2A_EXPECT(g_setopt_name == 0x1005 && g_setopt_value == 300);
     INT out = 0;
     INT len = sizeof(out);
-    W2A_EXPECT(getsockopt(3, 0xFFFF, 0x1006, &out, &len) == 0 && out == 250);
+    W2A_EXPECT(getsockopt(3, 0xFFFF, 0x1006, &out, &len) == 0 && out == 300);
+
+    /* The option is a DWORD: INFINITE and other large values are accepted. */
+    ms = 0xFFFFFFFFu;
+    g_wsa_last_error = 0;
+    W2A_EXPECT(setsockopt(3, 0xFFFF, 0x1006, &ms, sizeof(ms)) == 0);
+    W2A_EXPECT(g_wsa_last_error == 0 && g_timeout_ticks == 0);
+    ms = 0x80000001u;
+    W2A_EXPECT(setsockopt(3, 0xFFFF, 0x1005, &ms, sizeof(ms)) == 0);
+    W2A_EXPECT(getsockopt(3, 0xFFFF, 0x1005, &out, &len) == 0 && (DWORD)out == 0x8000000Au);
 }
 
 int main(void)

@@ -667,27 +667,6 @@ bool ThreadCreateCfgDenied(const Process* proc, const arch::TrapFrame* frame)
                                                      [proc](u64 va) { return ThreadStartCfgDenied(proc, va); });
 }
 
-
-// SO_SNDTIMEO / SO_RCVTIMEO for kSockOpSetOpt / GetOpt: Winsock counts in
-// milliseconds (0 = none), the socket layer in scheduler ticks, rounded up so
-// a short timeout never becomes "none". The caller holds the socket's pin.
-i64 SockOpTimeout(u32 idx, bool set, bool send, i32 ms)
-{
-    if (!set)
-    {
-        const u64 ticks = send ? ::duetos::net::SocketGetSendTimeout(idx) : ::duetos::net::SocketGetRecvTimeout(idx);
-        return static_cast<i64>(ticks * 1000 / ::duetos::time::kTickHz);
-    }
-    if (ms < 0)
-        return -22; // -EINVAL
-    const u64 ticks = (static_cast<u64>(ms) * ::duetos::time::kTickHz + 999) / 1000;
-    if (send)
-        ::duetos::net::SocketSetSendTimeout(idx, ticks);
-    else
-        ::duetos::net::SocketSetRecvTimeout(idx, ticks);
-    return 0;
-}
-
 } // namespace
 
 void SyscallDispatch(arch::TrapFrame* frame)
@@ -3715,8 +3694,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 KeepAlive,
                 ReuseAddr,
                 TcpNodelay,
-                SendTimeout,
-                RecvTimeout,
+                Timeout,
             } which = Opt::None;
             if (level == kWinSolSocket && name == 0x0008)
                 which = Opt::KeepAlive;
@@ -3724,18 +3702,17 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 which = Opt::ReuseAddr;
             else if (level == kWinIpprotoTcp && name == 0x0001)
                 which = Opt::TcpNodelay;
-            else if (level == kWinSolSocket && name == 0x1005)
-                which = Opt::SendTimeout;
-            else if (level == kWinSolSocket && name == 0x1006)
-                which = Opt::RecvTimeout;
+            else if (level == kWinSolSocket &&
+                     (name == ::duetos::net::kSocketOptSndTimeo || name == ::duetos::net::kSocketOptRcvTimeo))
+                which = Opt::Timeout;
             // GAP: other options (SO_LINGER, SO_RCVBUF, SIO_KEEPALIVE_VALS, ...) are accepted and
             // ignored; get returns 0.
             rv = 0;
             if (which == Opt::None)
                 break;
-            if (which == Opt::SendTimeout || which == Opt::RecvTimeout)
+            if (which == Opt::Timeout)
             {
-                rv = SockOpTimeout(idx, set, which == Opt::SendTimeout, static_cast<i32>(frame->r8));
+                rv = ::duetos::net::SocketTimeoutOption(idx, set, name, static_cast<u32>(frame->r8));
                 break;
             }
             if (set)

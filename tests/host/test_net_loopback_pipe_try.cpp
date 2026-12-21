@@ -306,6 +306,82 @@ void TestRecvTimeoutBoundsLoopback()
     ClosePair(pr);
 }
 
+// SO_SNDTIMEO bounds a loopback send into a full ring the same way.
+void TestSendTimeoutBoundsLoopback()
+{
+    const Pair pr = MakePair(40604);
+    if (pr.server < 0)
+        return;
+    const u8 fill[kFakeRingCap] = {};
+    CHECK(SocketSendStreamNonblocking(static_cast<u32>(pr.client), fill, sizeof(fill)) ==
+          static_cast<i64>(kFakeRingCap));
+    Reset();
+    CHECK(SocketTimeoutOption(static_cast<u32>(pr.client), true, kSocketOptSndTimeo, 200) == 0);
+    duetos::time::g_host_tick_step = 1;
+    CHECK(SocketSendStream(static_cast<u32>(pr.client), fill, sizeof(fill)) == -110);
+    CHECK(g_blocking_parks == 0u);
+    duetos::time::g_host_tick_step = 0;
+    ClosePair(pr);
+}
+
+// SO_RCVTIMEO bounds a datagram recv on an empty queue, IPv4 and IPv6. A
+// missing deadline check spins here until the ctest timeout.
+void TestRecvTimeoutBoundsDatagram()
+{
+    const i32 v4 = SocketAlloc(kSocketDomainInet, kSocketTypeDgram);
+    const i32 v6 = SocketAlloc(kSocketDomainInet6, kSocketTypeDgram);
+    CHECK(v4 >= 0 && v6 >= 0);
+    if (v4 < 0 || v6 < 0)
+        return;
+    u8 buf[16] = {};
+    CHECK(SocketTimeoutOption(static_cast<u32>(v4), true, kSocketOptRcvTimeo, 200) == 0);
+    CHECK(SocketTimeoutOption(static_cast<u32>(v6), true, kSocketOptRcvTimeo, 200) == 0);
+    duetos::time::g_host_tick_step = 1;
+    CHECK(SocketRecvDgramEx(static_cast<u32>(v4), buf, sizeof(buf), nullptr, nullptr, nullptr, nullptr, nullptr,
+                            false) == -110);
+    CHECK(SocketRecvDgramExV6(static_cast<u32>(v6), buf, sizeof(buf), nullptr, nullptr, nullptr, false) == -110);
+    duetos::time::g_host_tick_step = 0;
+    SocketRelease(static_cast<u32>(v4));
+    SocketRelease(static_cast<u32>(v6));
+}
+
+// The setsockopt / getsockopt mapping: which direction each name sets, DWORD
+// milliseconds in, ticks stored (rounded up), milliseconds back.
+void TestTimeoutOptionMapping()
+{
+    const i32 sock = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+    CHECK(sock >= 0);
+    if (sock < 0)
+        return;
+    const u32 idx = static_cast<u32>(sock);
+    CHECK(SocketTimeoutOption(idx, false, kSocketOptSndTimeo, 0) == 0);
+    CHECK(SocketTimeoutOption(idx, false, kSocketOptRcvTimeo, 0) == 0);
+
+    CHECK(SocketTimeoutOption(idx, true, kSocketOptSndTimeo, 1) == 0); // 1 ms is 1 tick, not "none"
+    CHECK(SocketGetSendTimeout(idx) == 1u);
+    CHECK(SocketGetRecvTimeout(idx) == 0u);
+    CHECK(SocketTimeoutOption(idx, false, kSocketOptSndTimeo, 0) == 10);
+
+    CHECK(SocketTimeoutOption(idx, true, kSocketOptRcvTimeo, 25) == 0);
+    CHECK(SocketGetRecvTimeout(idx) == 3u);
+    CHECK(SocketGetSendTimeout(idx) == 1u);
+    CHECK(SocketTimeoutOption(idx, false, kSocketOptRcvTimeo, 0) == 30);
+
+    CHECK(SocketTimeoutOption(idx, true, kSocketOptRcvTimeo, 0) == 0);
+    CHECK(SocketGetRecvTimeout(idx) == 0u);
+
+    // The option is a DWORD: INFINITE is "none", other large values are kept.
+    CHECK(SocketTimeoutOption(idx, true, kSocketOptSndTimeo, 0xFFFFFFFFu) == 0);
+    CHECK(SocketGetSendTimeout(idx) == 0u);
+    CHECK(SocketTimeoutOption(idx, true, kSocketOptRcvTimeo, 0x80000001u) == 0);
+    CHECK(SocketGetRecvTimeout(idx) == 214748365u);
+    CHECK(SocketTimeoutOption(idx, false, kSocketOptRcvTimeo, 0) == 2147483650LL);
+    // Read-back stays below the range a PE32 caller would take for -errno.
+    CHECK(SocketTimeoutOption(idx, true, kSocketOptRcvTimeo, 0xFFFFFFFEu) == 0);
+    CHECK(SocketTimeoutOption(idx, false, kSocketOptRcvTimeo, 0) == 0xFFFFF000LL);
+    SocketRelease(idx);
+}
+
 } // namespace
 
 int main()
@@ -314,6 +390,9 @@ int main()
     TestSendNeverParks();
     TestRecvNeverParks();
     TestRecvTimeoutBoundsLoopback();
+    TestSendTimeoutBoundsLoopback();
+    TestRecvTimeoutBoundsDatagram();
+    TestTimeoutOptionMapping();
     if (g_failures != 0)
     {
         std::fprintf(stderr, "test_net_loopback_pipe_try: %d failure(s)\n", g_failures);

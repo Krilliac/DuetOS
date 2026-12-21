@@ -14,6 +14,7 @@
 #include "net/ip_fragment.h"
 #include "net/ipv6.h"
 #include "net/ndp_resolve.h"
+#include "net/socket_timeout.h"
 #include "net/tcp.h"
 
 #include "core/panic.h"
@@ -2455,6 +2456,24 @@ u64 SocketGetSendTimeout(u32 idx)
         return 0;
     sync::SpinLockGuard guard(g_sock_lock);
     return pin.mutable_socket().send_timeout_ticks;
+}
+
+i64 SocketTimeoutOption(u32 idx, bool set, u64 name, u32 ms)
+{
+    const bool send = (name == kSocketOptSndTimeo);
+    if (!set)
+    {
+        const u64 ticks = send ? SocketGetSendTimeout(idx) : SocketGetRecvTimeout(idx);
+        return static_cast<i64>(DuetSockTimeoutMs(ticks, ::duetos::time::kTickHz));
+    }
+    const i64 ticks = DuetSockTimeoutTicks(ms, ::duetos::time::kTickHz);
+    if (ticks < 0)
+        return ticks;
+    if (send)
+        SocketSetSendTimeout(idx, static_cast<u64>(ticks));
+    else
+        SocketSetRecvTimeout(idx, static_cast<u64>(ticks));
+    return 0;
 }
 
 bool SocketShutdown(u32 idx, u32 how)
