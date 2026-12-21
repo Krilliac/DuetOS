@@ -43,6 +43,10 @@ struct Edge
 constinit Edge g_edges[kMaxEdges]{};
 constinit u32 g_edge_count = 0;
 
+// Raster work counters behind `TtfRasterStatsRead`. Plain u64: bumped only
+// on the paint path, read racily by diagnostics.
+constinit TtfRasterStats g_stats{};
+
 // Map a Q16.16 coordinate to the nearest supersample row. Truncating with
 // `>> 16` biased every edge upward by as much as one complete 4x subrow;
 // at 13 px that promoted a 0.08 px cap overshoot into 25% coverage on an
@@ -229,6 +233,10 @@ void RasterizeEdgesIntoCoverage(u8* dst, u32 width, u32 height)
 
     constinit static i32 isect[256];
     const u32 max_isect = sizeof(isect) / sizeof(isect[0]);
+
+    // Every sub-scanline below visits every edge.
+    ++g_stats.glyphs_rasterised;
+    g_stats.edge_tests += static_cast<u64>(height) * kSS * g_edge_count;
 
     for (u32 y = 0; y < height; ++y)
     {
@@ -588,6 +596,7 @@ bool TtfDrawStringFont(const TtfFont& font, u32 x, u32 y, const char* text, u32 
             text += used;
             continue;
         }
+        ++g_stats.glyphs_drawn;
         if (rg.width != 0 && rg.height != 0)
         {
             CompositeCoverage(pen_x, baseline_y - rg.ascent, rg.pixels, rg.width, rg.height, fg);
@@ -637,6 +646,7 @@ bool TtfDrawGlyphInCell(u32 x, u32 y, u32 cell_w, u32 cell_h, u32 codepoint, u32
                         sizeof(g_glyph_pts) / sizeof(g_glyph_pts[0]), g_glyph_endpoints,
                         sizeof(g_glyph_endpoints) / sizeof(g_glyph_endpoints[0]), &rg))
         return false;
+    ++g_stats.glyphs_drawn;
     if (rg.width == 0 || rg.height == 0)
         return true; // a space: nothing to paint
     // The em box is the cell. The baseline sits one eighth of the cell above
@@ -650,6 +660,16 @@ bool TtfDrawGlyphInCell(u32 x, u32 y, u32 cell_w, u32 cell_h, u32 codepoint, u32
     const i32 pad_x = (ink_w < cell_w) ? static_cast<i32>((cell_w - ink_w) / 2u) : 0;
     CompositeCoverage(static_cast<i32>(x) + pad_x, baseline_y - rg.ascent, rg.pixels, rg.width, rg.height, fg);
     return true;
+}
+
+TtfRasterStats TtfRasterStatsRead()
+{
+    return g_stats;
+}
+
+void TtfRasterStatsReset()
+{
+    g_stats = TtfRasterStats{};
 }
 
 bool TtfDrawString(u32 x, u32 y, const char* text, u32 fg, u32 pixel_height)

@@ -157,4 +157,20 @@ bool TtfAnyFontCanDraw(u32 codepoint);
 /// callers would corrupt each other's glyph and can overrun the edge count.
 bool TtfDrawGlyphInCell(u32 x, u32 y, u32 cell_w, u32 cell_h, u32 codepoint, u32 fg);
 
+/// Text raster work since boot (or the last `TtfRasterStatsReset`).
+/// Debug observability only: the paint path bumps these without a lock and
+/// `gfx stats` reads them, so a concurrent read may be one glyph behind.
+struct TtfRasterStats
+{
+    u64 glyphs_drawn;      // glyphs the string / cell draws composited
+    u64 glyphs_rasterised; // outline -> coverage runs (decode, flatten, scan)
+    u64 edge_tests;        // edge visits, summed over every sub-scanline
+};
+
+/// Snapshot the counters. Any context.
+TtfRasterStats TtfRasterStatsRead();
+
+/// Zero the counters (`gfx reset`). Any context.
+void TtfRasterStatsReset();
+
 } // namespace duetos::drivers::video

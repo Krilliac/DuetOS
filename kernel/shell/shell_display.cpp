@@ -52,6 +52,7 @@
 #include "drivers/video/display_info.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/render_stats.h"
+#include "drivers/video/ttf_raster.h"
 #include "mm/kheap.h"
 #include "mm/page.h"
 #include "mm/paging.h"
@@ -229,6 +230,16 @@ void CmdGfxStats()
     ConsoleWrite(" full=");
     WriteU64Dec(rs.frames_full);
     ConsoleWrite(")\n");
+    // TrueType raster work. Divide a delta by the frames-composed delta for
+    // the cost of one compose.
+    const auto ts = duetos::drivers::video::TtfRasterStatsRead();
+    ConsoleWrite("  glyphs drawn:      ");
+    WriteU64Dec(ts.glyphs_drawn);
+    ConsoleWrite("  (rasterised=");
+    WriteU64Dec(ts.glyphs_rasterised);
+    ConsoleWrite(" edge-tests=");
+    WriteU64Dec(ts.edge_tests);
+    ConsoleWrite(")\n");
 }
 
 void CmdGfx(u32 argc, char** argv)
@@ -243,6 +254,7 @@ void CmdGfx(u32 argc, char** argv)
         if (StrEq(argv[1], "reset"))
         {
             duetos::drivers::video::RenderStatsReset();
+            duetos::drivers::video::TtfRasterStatsReset();
             ConsoleWriteln("gfx: render stats reset");
             return;
         }
