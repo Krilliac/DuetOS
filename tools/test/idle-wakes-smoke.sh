@@ -82,6 +82,9 @@ grub-mkrescue --compress=xz -o "${WORK}/idle.iso" "${WORK}/iso" >/dev/null 2>&1 
     exit 2
 }
 
+# klog-drain exists only with a FAT32 volume to write to.
+python3 "${REPO_ROOT}/tools/qemu/make-gpt-image.py" "${WORK}/nvme0.img" >/dev/null
+
 mkdir -p "$(dirname -- "${LOG}")"
 : > "${LOG}"
 : > "${WORK}/vcon"
@@ -95,6 +98,8 @@ timeout "${TIMEOUT_SECS}" qemu-system-x86_64 \
     -netdev user,id=net1 -device virtio-net-pci,netdev=net1,disable-legacy=on \
     -device virtio-serial-pci,disable-legacy=on \
     -chardev "file,id=vc0,path=${WORK}/vcon" -device virtconsole,chardev=vc0 \
+    -drive "file=${WORK}/nvme0.img,if=none,id=nvme0,format=raw,cache=unsafe" \
+    -device nvme,serial=cafebabe,drive=nvme0 \
     -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
     -drive "if=pflash,format=raw,file=${WORK}/vars.fd" \
     -drive "file=${WORK}/idle.iso,index=2,media=cdrom,readonly=on,format=raw" \
@@ -121,13 +126,19 @@ import os, re, sys
 text = open(sys.argv[1], errors="replace").read()
 tasks, limit = os.environ["TASKS"].split(), int(os.environ["MAX"])
 beats, settle = int(os.environ["BEATS"]), int(os.environ["SETTLE"])
-# A task counts only if its device really attached and bound its interrupt.
+# A task counts only if it exists and its device bound its interrupt.
 ATTACHED = {
     "xhci-hid-poll": r"\[xhci\] MSI-X bound",
     "virtio-input-evt-poll": r"drivers/virtio/input.*MSI-X bound",
     "virtio-net-rx-poll": r"drivers/virtio/net.*MSI-X bound",
     "virtio-console-rx": r"drivers/virtio/console.*MSI-X bound",
+    "serial-input": r'created task .*name="serial-input"',
+    "klog-drain": r'created task .*name="klog-drain"',
+    "tcp-timer": r'created task .*name="tcp-timer"',
 }
+# The console mirror has real work even at idle: it carries the log lines the
+# heartbeat itself writes, in 20 ms batches. A poller would be at 250.
+LIMITS = {"virtio-console-rx": max(limit, 40)}
 rows = [dict((k, int(v)) for k, v in re.findall(r"([\w.-]+)=(\d+)", line.split("wakes", 2)[-1]))
         for line in re.findall(r"task_wakes_top.*", text)]
 if len(rows) < settle + beats:
@@ -141,14 +152,17 @@ bad = 0
 for t in tasks:
     marker = ATTACHED.get(t)
     if marker and not re.search(marker, text):
-        print(f"idle-wakes: FAIL {t}: its device did not attach with an interrupt (no /{marker}/)")
+        print(f"idle-wakes: FAIL {t}: it did not come up as expected (no /{marker}/)")
         bad += 1
         continue
-    best = min(r.get(t, min(r.values(), default=0)) for r in rows)
-    listed = any(t in r for r in rows)
-    ok = best <= limit
+    # The worst beat counts. The line lists only the busiest tasks, so in a
+    # beat that leaves this one out it woke at most as often as the last listed.
+    worst = max(r.get(t, min(r.values(), default=0)) for r in rows)
+    listed = all(t in r for r in rows)
+    cap = LIMITS.get(t, limit)
+    ok = worst <= cap
     bad += not ok
-    print(f"idle-wakes: {'ok  ' if ok else 'FAIL'} {t}: {'' if listed else 'at most '}{best} wakes per 5 s (limit {limit})")
+    print(f"idle-wakes: {'ok  ' if ok else 'FAIL'} {t}: {'' if listed else 'at most '}{worst} wakes per 5 s (limit {cap})")
 lost = re.findall(r".*interrupt lost.*", text)
 for line in lost:
     print("idle-wakes: FAIL a driver lost an interrupt:", line.strip())

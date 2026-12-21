@@ -379,7 +379,9 @@ lock and must not wake a task, so a timer callback (`KlogMirrorDoorbell`,
 every 2 ticks) wakes the worker when lines are queued.
 
 `tools/test/idle-wakes-smoke.sh` boots with all four devices and fails when a
-task wakes more than 15 times in a 5 s heartbeat (it was about 500);
+task wakes more than 15 times in a 5 s heartbeat (it was about 500). The
+console worker is allowed 40: it wakes about 20 times to mirror the lines the
+heartbeat itself logs.
 `tests/host/test_irq_poll_gate.cpp` covers the policy and the lost-wake window.
 
 ### virtio-input — Keyboard + Pointer

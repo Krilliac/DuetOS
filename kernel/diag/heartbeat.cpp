@@ -406,7 +406,7 @@ void ReportWakeRate()
                           { wr::Feed(*static_cast<wr::Table*>(cookie), info.id, info.name, info.wakeups); },
                           &g_wake_rate);
     const u64 total = wr::End(g_wake_rate);
-    char top[192];
+    char top[320]; // the rest of a 384-byte klog line is its prefix
     wr::FormatTop(g_wake_rate, top, sizeof(top));
     LogWithValue(LogLevel::Info, "kheartbeat", "task_wakes_delta", total);
     LogWithString(LogLevel::Info, "kheartbeat", "task_wakes_top", "wakes", top);

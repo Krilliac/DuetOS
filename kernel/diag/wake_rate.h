@@ -19,7 +19,7 @@ namespace duetos::diag::wake_rate
 
 inline constexpr u32 kMaxTasks = 256;
 inline constexpr u32 kNameBytes = 24;
-inline constexpr u32 kTopTasks = 8;
+inline constexpr u32 kTopTasks = 16;
 
 struct Row
 {
