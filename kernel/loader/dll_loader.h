@@ -1,5 +1,6 @@
 #pragma once
 
+#include "loader/dll_base_picker.h"
 #include "loader/pe_exports.h"
 #include "util/types.h"
 
@@ -149,6 +150,21 @@ struct DllLoadResult
 /// for the DLL's OWN imports is still unresolved; a later slice recursively
 /// resolves it.
 DllLoadResult DllLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, u64 aslr_delta);
+
+struct DllPlacement
+{
+    DllLoadResult load; // status MapFailed when no base exists
+    u64 delta;          // applied relocation delta
+    bool no_base;       // true: no free range could hold the image, nothing was mapped
+};
+
+/// `DllLoad` at a base from `loader::PickDllBase`: clear of `images`, of the
+/// EXE image `exe` (empty if unknown) and of everything already mapped in
+/// `as`. The one entry point for every loader that maps into a process.
+/// Both arrays are borrowed. The caller serialises loads into `as` (private AS
+/// at spawn, `Process::dll_load_lock` at runtime). Task context only.
+DllPlacement DllLoadAtFreeBase(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, const DllImage* images,
+                               u64 image_count, loader::DllBaseRange exe, loader::DllRollShape roll);
 
 /// Unmap all header and section user pages belonging to a previously loaded
 /// `DllImage` from `as` using `AddressSpaceUnmapUserPage`. Safe to call on

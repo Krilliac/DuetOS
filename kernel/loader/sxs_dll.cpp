@@ -8,7 +8,6 @@
 #include "mm/kheap.h"
 #include "security/guard.h"
 #include "sync/spinlock.h"
-#include "util/random.h"
 
 namespace duetos::loader
 {
@@ -319,11 +318,7 @@ bool ReadCached(u32 volume, const char* path, const u8** out_bytes, u64* out_len
     return inserted_or_hit;
 }
 
-// Map `bytes` into `as` with a collision-avoiding ASLR roll and
-// append it to `set`. Mirrors the roll loop the preload path in
-// spawn.cpp uses — two DLLs whose preferred bases are close would
-// otherwise land on top of each other after jitter, and the LATER
-// load silently overwrites the EARLIER one's pages.
+// Map `bytes` into `as` at a free base and append it to `set`.
 u64 MapAndAppend(const char* label, const u8* bytes, u64 len, duetos::mm::AddressSpace* as, const DllSet& set)
 {
     // Refuse cross-bitness SxS loads (e.g. a 64-bit DLL in /LIB while
@@ -334,87 +329,11 @@ u64 MapAndAppend(const char* label, const u8* bytes, u64 len, duetos::mm::Addres
         if (core::PeIsPe32(bytes, len) != core::PeIsPe32(set.images[0].file, set.images[0].file_len))
             return 0;
     }
-    const bool dyn = core::PeIsDynamicBase(bytes, len);
-    const u64 size = core::PeImageSizeOf(bytes, len);
-    const u64 pref = core::PePreferredBaseOf(bytes, len);
-    u64 delta = 0;
-    core::DllLoadResult loaded{};
-    loaded.status = core::DllLoadStatus::HeaderParseFailed;
-    constexpr u32 kMaxRolls = 32;
-    constexpr u64 kSubsysStart = 0x50000000ull; // Win32 heap/stubs/proc-env/TEB/stack block
-    constexpr u64 kSubsysEnd = 0x80000000ull;
-    const u64 limit = core::PeIsPe32(bytes, len) ? 0x100000000ull : 0x00007FFF00000000ull;
-    // Return base if the complete image fits, the next candidate on a
-    // collision, or limit if there is no room left in user space.
-    auto next_candidate = [&](u64 base) -> u64
-    {
-        if (base >= limit || size > limit - base)
-            return limit;
-        const u64 end = base + size;
-        if (kSubsysStart < end && base < kSubsysEnd)
-            return kSubsysEnd;
-        for (u64 j = 0; j < *set.count; ++j)
-        {
-            const u64 a_start = set.images[j].base_va;
-            if (a_start >= end)
-                continue;
-            if (set.images[j].size > limit - a_start)
-                return limit;
-            const u64 a_end = a_start + set.images[j].size;
-            if (base < a_end)
-                return (a_end + 0xFFFFull) & ~0xFFFFull; // limit is 64 KiB aligned
-        }
-        return base;
-    };
-    if (size == 0 || pref == 0)
-    {
-        // Unparseable extents — let DllLoad re-detect and reject.
-        delta = dyn ? (core::RandomU64() & 0x3FFu) * 0x10000ull : 0ull;
-        loaded = core::DllLoad(bytes, len, as, delta);
-    }
-    else if (!dyn)
-    {
-        delta = 0;
-        if (pref < limit && next_candidate(pref) == pref)
-            loaded = core::DllLoad(bytes, len, as, delta);
-        else
-            loaded.status = core::DllLoadStatus::MapFailed;
-    }
-    else
-    {
-        bool found = false;
-        const u64 span_mask = 0x3FFu; // up to 64 MiB in 64 KiB steps
-        for (u32 attempt = 0; attempt < kMaxRolls; ++attempt)
-        {
-            const u64 trial = (core::RandomU64() & span_mask) * 0x10000ull;
-            if (pref < limit && trial < limit - pref && next_candidate(pref + trial) == pref + trial)
-            {
-                delta = trial;
-                found = true;
-                break;
-            }
-        }
-        if (!found)
-        {
-            // Deterministic fallback scan past occupied images & subsystem band.
-            u64 cand = pref;
-            while (cand < limit)
-            {
-                const u64 next_cand = next_candidate(cand);
-                if (next_cand == cand)
-                {
-                    delta = cand - pref;
-                    found = true;
-                    break;
-                }
-                cand = next_cand;
-            }
-        }
-        if (found)
-            loaded = core::DllLoad(bytes, len, as, delta);
-        else
-            loaded.status = core::DllLoadStatus::MapFailed;
-    }
+    const core::DllPlacement placed =
+        core::DllLoadAtFreeBase(bytes, len, as, set.images, *set.count, set.exe, kDllRollSxs);
+    const core::DllLoadResult& loaded = placed.load;
+    if (set.map_failed != nullptr && loaded.status == core::DllLoadStatus::MapFailed)
+        *set.map_failed = true;
     if (loaded.status != core::DllLoadStatus::Ok)
     {
         SerialLineGuard guard;
@@ -442,7 +361,7 @@ u64 MapAndAppend(const char* label, const u8* bytes, u64 len, duetos::mm::Addres
         SerialWrite(" size=");
         SerialWriteHex(loaded.image.size);
         SerialWrite(" aslr_delta=");
-        SerialWriteHex(delta);
+        SerialWriteHex(placed.delta);
         SerialWrite("\n");
     }
     return loaded.image.base_va;

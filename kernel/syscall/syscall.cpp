@@ -5886,7 +5886,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
                         staged[i] = proc->dll_images[i];
                 }
                 u64 staged_count = first_new_image;
-                const ::duetos::loader::DllSet set{staged, &staged_count, Process::kDllImageCap};
+                bool map_failed = false;
+                const ::duetos::loader::DllSet set{staged,
+                                                   &staged_count,
+                                                   Process::kDllImageCap,
+                                                   {proc->pe_image_base, proc->pe_image_size},
+                                                   &map_failed};
                 const u64 base = (!has_subdir || subdir_in_src)
                                      ? ::duetos::loader::SxsLoadNamed(src, kname, proc->as, set)
                                      : ::duetos::loader::SxsLoadNamed(exe_src, raw_path, proc->as, set);
@@ -5953,6 +5958,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                         arch::SerialWrite("[dll-load] side-by-side import bind FAIL name=\"");
                         arch::SerialWrite(has_subdir ? raw_path : kname);
                         arch::SerialWrite("\"\n");
+                        (void)sched::SetCurrentTaskWin32LastError(127); // ERROR_PROC_NOT_FOUND
                         frame->rax = 0;
                         return;
                     }
@@ -5999,6 +6005,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                                 PeRollbackRuntimeDllTls(proc, bad);
                             (void)DllUnload(proc->as, bad);
                         }
+                        (void)sched::SetCurrentTaskWin32LastError(8); // ERROR_NOT_ENOUGH_MEMORY
                         frame->rax = 0;
                         return;
                     }
@@ -6012,6 +6019,16 @@ void SyscallDispatch(arch::TrapFrame* frame)
                     arch::SerialWriteHex(base);
                     arch::SerialWrite("\n");
                     frame->rax = base;
+                    return;
+                }
+                if (map_failed)
+                {
+                    arch::SerialWrite("[dll-load] no room in the address space (side-by-side) name=\"");
+                    arch::SerialWrite(has_subdir ? raw_path : kname);
+                    arch::SerialWrite("\"\n");
+                    constexpr u32 kErrorNotEnoughMemory = 8;
+                    (void)sched::SetCurrentTaskWin32LastError(kErrorNotEnoughMemory);
+                    frame->rax = 0;
                     return;
                 }
             }
@@ -6071,11 +6088,6 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
 
-        // Pick an ASLR delta avoiding overlap with already-loaded
-        // DLLs in the process. Mirrors the same loop in spawn.cpp's
-        // preload path. The check uses `dll_images[]` directly
-        // because ProcessRegisterDllImage just appends to that
-        // array.
         const u8* bytes = n->file_bytes;
         const u64 len = n->file_size;
         // A-S13: the /lib copy is bound by the host's Exploit Guard rule too,
@@ -6094,46 +6106,22 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = 0;
             return;
         }
-        const bool dyn = PeIsDynamicBase(bytes, len);
-        const u64 want_size = PeImageSizeOf(bytes, len);
-        const u64 want_pref = PePreferredBaseOf(bytes, len);
-        u64 aslr_delta = 0;
-        constexpr u32 kMaxRolls = 32;
-        for (u32 attempt = 0; attempt < kMaxRolls; ++attempt)
-        {
-            const u64 entropy = RandomU64();
-            const u64 trial = dyn ? (entropy & 0xFF) * 4096ULL : 0ULL;
-            if (want_size == 0 || want_pref == 0)
-            {
-                aslr_delta = trial;
-                break;
-            }
-            const u64 trial_base = want_pref + trial;
-            bool collides = false;
-            for (u64 j = 0; j < proc->dll_image_count; ++j)
-            {
-                const u64 a_start = proc->dll_images[j].base_va;
-                const u64 a_end = a_start + proc->dll_images[j].size;
-                if (a_start < trial_base + want_size && trial_base < a_end)
-                {
-                    collides = true;
-                    break;
-                }
-            }
-            if (collides && dyn && attempt + 1 < kMaxRolls)
-                continue;
-            aslr_delta = trial;
-            break;
-        }
-
-        DllLoadResult dl = DllLoad(bytes, len, proc->as, aslr_delta);
+        // dll_images[] is stable here: loads and unloads hold dll_load_lock.
+        DllPlacement placed =
+            DllLoadAtFreeBase(bytes, len, proc->as, proc->dll_images, proc->dll_image_count,
+                              {proc->pe_image_base, proc->pe_image_size}, ::duetos::loader::kDllRollBuiltin);
+        DllLoadResult& dl = placed.load;
         if (dl.status != DllLoadStatus::Ok)
         {
             arch::SerialWrite("[dll-load] DllLoad FAIL status=");
             arch::SerialWrite(DllLoadStatusName(dl.status));
-            arch::SerialWrite(" path=\"");
+            arch::SerialWrite(placed.no_base ? " reason=no free base path=\"" : " path=\"");
             arch::SerialWrite(kpath);
             arch::SerialWrite("\"\n");
+            constexpr u32 kErrorNotEnoughMemory = 8;
+            constexpr u32 kErrorBadExeFormat = 193;
+            (void)sched::SetCurrentTaskWin32LastError(dl.status == DllLoadStatus::MapFailed ? kErrorNotEnoughMemory
+                                                                                            : kErrorBadExeFormat);
             frame->rax = 0;
             return;
         }
@@ -6149,6 +6137,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             arch::SerialWrite("[dll-load] import bind FAIL path=\"");
             arch::SerialWrite(kpath);
             arch::SerialWrite("\"\n");
+            (void)sched::SetCurrentTaskWin32LastError(127); // ERROR_PROC_NOT_FOUND
             frame->rax = 0;
             return;
         }
@@ -6158,6 +6147,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             arch::SerialWrite("[dll-load] static-TLS setup FAIL path=\"");
             arch::SerialWrite(kpath);
             arch::SerialWrite("\"\n");
+            (void)sched::SetCurrentTaskWin32LastError(8); // ERROR_NOT_ENOUGH_MEMORY
             frame->rax = 0;
             return;
         }
@@ -6174,6 +6164,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             arch::SerialWrite("[dll-load] image-table FULL pid=");
             arch::SerialWriteHex(proc->pid);
             arch::SerialWrite("\n");
+            (void)sched::SetCurrentTaskWin32LastError(8); // ERROR_NOT_ENOUGH_MEMORY
             frame->rax = 0;
             return;
         }
@@ -6190,7 +6181,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         arch::SerialWrite(" size=");
         arch::SerialWriteHex(dl.image.size);
         arch::SerialWrite(" aslr_delta=");
-        arch::SerialWriteHex(aslr_delta);
+        arch::SerialWriteHex(placed.delta);
         arch::SerialWrite("\n");
         frame->rax = dl.image.base_va;
         return;

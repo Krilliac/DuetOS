@@ -4021,6 +4021,58 @@ bool AddressSpaceRangeBusyForBorrowedOp(AddressSpace* as, u64 virt, u64 count)
     return RangeOverlapsReservation(as, virt, range_hi) || RangeOverlapsWriteLease(as, virt, range_hi);
 }
 
+u64 AddressSpaceUserOccupantEnd(AddressSpace* as, u64 lo, u64 hi)
+{
+    if (as == nullptr || lo >= hi || hi > kUserVaTopExclusive)
+    {
+        return hi;
+    }
+    const u64 first = lo & ~(kPageSize - 1);
+    const u64 last = (hi + kPageSize - 1) & ~(kPageSize - 1);
+    if (last - first > kMaxUserVmRegionsPerAs * kPageSize)
+    {
+        return hi;
+    }
+
+    AddressSpaceMutationGuard mutation(*as);
+    u64 end = 0;
+    auto note = [&](u64 taken_lo, u64 taken_hi)
+    {
+        if (taken_lo < last && first < taken_hi && taken_hi > end)
+        {
+            end = taken_hi;
+        }
+    };
+    for (u16 i = 0; i < as->reservation_count; ++i)
+    {
+        note(as->reservations[i].lo, as->reservations[i].hi);
+    }
+    for (u16 i = 0; i < as->file_vma_count; ++i)
+    {
+        note(as->file_vmas[i].lo, as->file_vmas[i].hi);
+    }
+    {
+        sync::SpinLockGuard guard(as->regions_lock);
+        for (u16 i = 0; i < as->region_count; ++i)
+        {
+            note(as->regions[i].vaddr, as->regions[i].vaddr + kPageSize);
+        }
+    }
+    // Borrowed views have no ledger row: probe the PTEs from the top, down to
+    // what the ledgers already found.
+    for (u64 va = last; va > first && va > end;)
+    {
+        va -= kPageSize;
+        const u64* pte = WalkToPteIn(as->pml4_virt, va, nullptr);
+        if (pte != nullptr && (*pte & kPagePresent) != 0)
+        {
+            end = va + kPageSize;
+            break;
+        }
+    }
+    return end;
+}
+
 void AddressSpaceActivate(AddressSpace* as)
 {
     // One pin across the whole check-and-switch. The CR3 write, current_as
@@ -4967,6 +5019,24 @@ void AddressSpaceSelfTest()
     {
         PanicAs("self-test: user-VA reservation setup failed", kReservedVa);
     }
+
+    // The occupant query (DLL placement) sees an empty reservation and a
+    // borrowed view, which has no ledger row, and nothing beside them.
+    constexpr u64 kViewVa = 0x0000000053000000ULL;
+    PhysAddr view_frame = AllocateFrame().value_or(kNullFrame);
+    if (view_frame == kNullFrame ||
+        !AddressSpaceMapBorrowedPage(a, kViewVa, view_frame, kPagePresent | kPageUser | kPageNoExecute))
+    {
+        PanicAs("self-test: occupant-query view setup failed", kViewVa);
+    }
+    if (AddressSpaceUserOccupantEnd(a, kReservedVa - kPageSize, kReservedVa + 1) != kReservedHi ||
+        AddressSpaceUserOccupantEnd(a, kReservedHi, kViewVa) != 0 ||
+        AddressSpaceUserOccupantEnd(a, kViewVa - kPageSize, kViewVa + 4 * kPageSize) != kViewVa + kPageSize ||
+        !AddressSpaceUnmapBorrowedPage(a, kViewVa) || AddressSpaceUserOccupantEnd(a, kViewVa, kViewVa + kPageSize) != 0)
+    {
+        PanicAs("self-test: occupant query is wrong", kViewVa);
+    }
+    FreeFrame(view_frame);
 
     PhysAddr rejected_owned = AllocateFrame().value_or(kNullFrame);
     if (rejected_owned == kNullFrame ||

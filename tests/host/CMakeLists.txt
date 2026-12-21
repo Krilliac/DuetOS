@@ -2190,6 +2190,7 @@ host_kernel_function(fpu_task_area sched/sched.cpp "bool AllocFpuState" alloc_fp
 
 add_host_test(sxs_reloc)
 host_kernel_function(sxs_reloc loader/sxs_dll.cpp "u64 MapAndAppend" sxs_map_and_append)
+target_sources(test_sxs_reloc PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/dll_place.cpp")
 add_host_test(fat32_write_bounds)
 add_host_test(fat32_geometry)
 add_host_test(owned_write_registry)

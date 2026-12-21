@@ -1,0 +1,40 @@
+// core::DllLoadAtFreeBase (declared in loader/dll_loader.h): choose a base with
+// loader/dll_base_picker.h, then DllLoad there. A TU of its own so DllLoad
+// stays linkable without the PE parser and the random source.
+#include "loader/dll_loader.h"
+
+#include "loader/pe_loader.h"
+#include "mm/address_space.h"
+#include "util/random.h"
+
+namespace duetos::core
+{
+
+DllPlacement DllLoadAtFreeBase(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, const DllImage* images,
+                               u64 image_count, loader::DllBaseRange exe, loader::DllRollShape roll)
+{
+    DllPlacement placed{};
+    const u64 size = PeImageSizeOf(file, file_len);
+    const u64 preferred = PePreferredBaseOf(file, file_len);
+    // With unparseable extents there is nothing to place: DllLoad says why.
+    if (size != 0 && preferred != 0)
+    {
+        const loader::DllBaseRequest request{
+            size, preferred, PeIsDynamicBase(file, file_len), PeIsPe32(file, file_len), roll.step, roll.slots};
+        const loader::DllBasePick pick = loader::PickDllBase(
+            request, image_count + 1,
+            [&](u64 i) { return i < image_count ? loader::DllBaseRange{images[i].base_va, images[i].size} : exe; },
+            [] { return RandomU64(); }, [&](u64 lo, u64 hi) { return mm::AddressSpaceUserOccupantEnd(as, lo, hi); });
+        if (!pick.found)
+        {
+            placed.load.status = DllLoadStatus::MapFailed;
+            placed.no_base = true;
+            return placed;
+        }
+        placed.delta = pick.base - preferred;
+    }
+    placed.load = DllLoad(file, file_len, as, placed.delta);
+    return placed;
+}
+
+} // namespace duetos::core

@@ -92,6 +92,8 @@ struct DllSet
     core::DllImage* images;
     u64* count;
     u64 cap;
+    DllBaseRange exe{};         // the EXE image, which no DLL may overlap; empty if unknown
+    bool* map_failed = nullptr; // set when a DLL was read but could not be mapped
 };
 
 /// How deep a side-by-side dependency chain may go: the .exe is

@@ -1,7 +1,10 @@
-// MapAndAppend chooses a VA before calling DllLoad. Supply parsed image
-// metadata, deterministic ASLR rolls, and a mapper that records its input.
+// MapAndAppend asks DllLoadAtFreeBase for a VA before DllLoad runs. Supply
+// parsed image metadata, deterministic ASLR rolls, and a mapper that records
+// its input.
 #include "host_test_helper.h"
+#include "loader/pe_loader.h"
 #include "loader/sxs_dll.h"
+#include "mm/address_space.h"
 
 #include <initializer_list>
 
@@ -20,6 +23,7 @@ struct Candidate
 Candidate incoming;
 u64 roll;
 unsigned maps;
+Extent mapped{}; // what the address space reports beside the set
 } // namespace
 
 namespace duetos::core
@@ -66,6 +70,14 @@ bool PeResolveImportsForLoadedImage(const u8*, u64, mm::AddressSpace*, u64, cons
 }
 } // namespace duetos::core
 
+namespace duetos::mm
+{
+u64 AddressSpaceUserOccupantEnd(AddressSpace*, u64 lo, u64 hi)
+{
+    return mapped.size != 0 && mapped.base < hi && lo < mapped.base + mapped.size ? mapped.base + mapped.size : 0;
+}
+} // namespace duetos::mm
+
 namespace duetos::loader
 {
 namespace
@@ -103,6 +115,9 @@ void Check(Candidate candidate, std::initializer_list<Extent> occupied, u64 expe
 int main()
 {
     using duetos::loader::Check;
+    namespace core = duetos::core;
+    using duetos::u64;
+    using duetos::u8;
     constexpr auto preferred = 0x10000000ull;
     const std::initializer_list<Extent> os = {{0x10200000, 0x1f0100}, {preferred, 0x200000}};
     Check({{preferred, 0x20000}, true, false}, os, 0x10400000);
@@ -123,5 +138,20 @@ int main()
     Check({{~0ull - 0xffff, 0x20000}, true, false}, {}, 0, 2);
     Check({{preferred, ~0ull}, true, false}, {}, 0);
     Check({{preferred, 0x10000}, true, false}, {{preferred, ~0ull}}, 0);
+    // Placement also keeps clear of the EXE image and of other mappings, and
+    // says so when it cannot.
+    core::DllImage images[2]{};
+    u64 count = 0;
+    bool map_failed = false;
+    const u8 file[] = {0};
+    incoming = {{preferred, 0x20000}, true, false};
+    roll = 0;
+    mapped = {preferred + 0x40000, 0x1000};
+    const duetos::loader::DllSet set{images, &count, 2, {preferred, 0x40000}, &map_failed};
+    EXPECT_EQ(duetos::loader::MapAndAppend("test.dll", file, sizeof(file), nullptr, set), preferred + 0x50000);
+    EXPECT_FALSE(map_failed);
+    incoming = {{preferred, 0x20000}, false, false};
+    EXPECT_EQ(duetos::loader::MapAndAppend("test.dll", file, sizeof(file), nullptr, set), u64{0});
+    EXPECT_TRUE(map_failed);
     return duetos_host_test::finish_main("sxs_reloc");
 }
