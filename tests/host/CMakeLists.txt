@@ -11383,6 +11383,8 @@ if(UNIX AND NOT MSVC)
     host_mm_world(mm_frame_fill frame_allocator.cpp)
     # MEM-17: empty slab blocks go back to the kernel heap.
     host_mm_world(mm_slab_trim frame_allocator.cpp kheap.cpp slab.cpp)
+    # MEM-03: the kernel heap grows on demand and gives memory back.
+    host_mm_world(mm_kheap_growth frame_allocator.cpp kheap.cpp slab.cpp)
 endif()
 
 # MEM-06: Win32 memory-status functions report the kernel's figures (32/64-bit).
