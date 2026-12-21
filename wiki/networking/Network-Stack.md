@@ -210,6 +210,35 @@ latch are protected by lockdep-registered spinlocks (`kLockClassNetHttpPool`,
 `kLockClassNetHttpCache`, `kLockClassBrowserHttpGen`) never held across
 network I/O, `on_close`, or `body_sink`.
 
+Limits against a hostile server:
+
+- **Headers.** `Content-Length`, `Transfer-Encoding`, `Location`, `Connection`,
+  `Content-Type`, `Content-Encoding` and `Content-Disposition` are critical. An
+  oversized one fails the response. When the 32-slot table is full, a late
+  framing header fails the response and any other critical header takes the slot
+  of a non-critical one. Other oversized or surplus headers are dropped and set
+  `had_truncated_header`; such a response is never cached, never refreshes a
+  cached entry, and evicts the entry it would have replaced, because the
+  dropped header may have been `Cache-Control: no-store`.
+- **Body size.** `HttpRequestSpec::stop_at_cap` returns the prefix that fits
+  (`body_truncated`) and stops reading; the connection is then closed, not
+  pooled. The browser uses it for pages (384 KiB). A file longer than that is
+  refused, never saved as a prefix.
+- **Body coding.** `net/http_content.cpp` decodes gzip and deflate and checks the
+  CRC-32 / ISIZE or Adler-32. A page that stays encoded (`br`, `zstd`, damaged,
+  cut off, over the cap) is neither rendered nor saved.
+- **Time.** `apps/browser/fetch_guard.h` gives each fetch one deadline that covers
+  DNS, redirects, handshakes and body: 60 s for a navigation, 20 s for an image
+  or favicon. Socket reads wake every 250 ms (`net/stream_poll.h`) and ask the
+  guard, so Stop and logout also end a fetch that is waiting for data. The TLS
+  layer asks through `TlsSocketSetInterruptCheck`. A TCP connect in progress is
+  not interruptible; it ends at the TCP stack's own timeout.
+- **URLs.** A host, path or landed URL that does not fit its buffer is refused,
+  never cut: a cut host would be compared as another site.
+- **Stack.** `HttpResult` is 37 KiB. Reset one with `HttpResultReset`; never
+  assign `HttpResult{}`. `kernel/CMakeLists.txt` refuses frames over 16 KiB in
+  the files of the fetch call chain.
+
 ## Cookie Jar
 
 `kernel/net/cookies.cpp` is the per-host cookie jar consumed by the HTTP
@@ -353,9 +382,11 @@ See [Shell Commands](../reference/Shell-Commands.md) for the full list.
   transaction, so a later answer can never satisfy an older caller. It also
   carries the owner (a PID, or `kDnsOwnerKernel`), and a superseded receipt
   reads back `superseded = true` so its caller stops waiting at once.
-  Every caller, including the browser's `ResolveHost` (which re-issues a
-  superseded query at most 3 times inside its 5 s budget), uses the receipt
-  API; the receipt-less `NetDnsQueryA(iface, ip, name)` / `NetDnsResultRead()`
+  Every caller uses the receipt API. The browser's `ResolveHost` and the
+  revocation fetcher share `net/dns_retry.h`: a superseded query is re-sent
+  after 150 ms, so the lookup that took the slot can finish first, and the
+  browser re-sends a silent query twice (1.2 s apart), then waits 5 s. The
+  receipt-less `NetDnsQueryA(iface, ip, name)` / `NetDnsResultRead()`
   pair (which returned whichever query was latest, even another PID's) no
   longer exists, and the contract test fails if one is reintroduced.
   (Security audit ML-03, CWE-290.)

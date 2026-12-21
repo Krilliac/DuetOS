@@ -6,14 +6,19 @@
 //   - a 304 or 200 whose oversized Cache-Control could not be read never keeps
 //     (or refreshes) a cached entry;
 //   - DecompressHttpBody checks the gzip CRC-32 / ISIZE and zlib Adler-32;
+//   - a page longer than the buffer stops the download at the buffer;
+//   - a trickling server is ended by the fetch deadline, Stop and logout;
 //   - a cut-off download and an undecodable body are refused, not shown/saved.
 
+#include "apps/browser/fetch_guard.h"
 #include "apps/browser/fetch_policy.h"
 #include "debug/probes.h"
 #include "host_test_helper.h"
+#include "net/host_once.h"
 #include "net/http.h"
 #include "net/http_content.h"
 #include "net/http_pool.h"
+#include "net/stream_poll.h"
 
 #include <cstring>
 #include <memory>
@@ -167,7 +172,8 @@ struct CacheRig
     }
 };
 
-const char kCacheable[] = "HTTP/1.1 200 OK\r\nCache-Control: max-age=100\r\nETag: \"v1\"\r\nContent-Length: 3\r\n\r\nold";
+const char kCacheable[] =
+    "HTTP/1.1 200 OK\r\nCache-Control: max-age=100\r\nETag: \"v1\"\r\nContent-Length: 3\r\n\r\nold";
 
 void TestOversized304CacheControlDropsTheEntry()
 {
@@ -290,6 +296,159 @@ void TestRenderOrSaveDecision()
     EXPECT_TRUE(decide(true, true, false, true) != FetchBodyAction::Download);
 }
 
+// stop_at_cap: the prefix is a success, nothing much past it is downloaded and
+// the half-read connection is not pooled.
+void TestStopAtCap(bool chunked)
+{
+    CacheRig rig;
+    const std::string big(200000, 'q');
+    std::string resp = "HTTP/1.1 200 OK\r\n";
+    if (chunked)
+        resp += "Transfer-Encoding: chunked\r\n\r\n30d40\r\n" + big + "\r\n0\r\n\r\n";
+    else
+        resp += "Content-Length: 200000\r\n\r\n" + big;
+    rig.server.responses = {resp, resp};
+    bool cached = false;
+    EXPECT_EQ(rig.Fetch(1, &cached), std::string("<failed>")); // without it: BodyOverflow
+    EXPECT_EQ(static_cast<int>(rig.res->error), static_cast<int>(HttpError::BodyOverflow));
+
+    rig.server.bytes_read = 0;
+    rig.spec->stop_at_cap = true;
+    EXPECT_EQ(rig.Fetch(2, &cached), std::string(sizeof(rig.body), 'q'));
+    EXPECT_TRUE(rig.res->body_truncated);
+    EXPECT_FALSE(rig.res->body_framing_complete);
+    EXPECT_TRUE(rig.server.bytes_read < 20000u);
+    EXPECT_EQ(rig.pool->LiveCount(), 0u);
+    EXPECT_EQ(rig.cache->LiveCount(), 0u);
+}
+
+void TestBodyExactlyAtCapIsComplete()
+{
+    CacheRig rig;
+    const std::string full(sizeof(rig.body), 'q');
+    rig.server.responses = {"HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(full.size()) + "\r\n\r\n" + full};
+    rig.spec->stop_at_cap = true;
+    bool cached = false;
+    EXPECT_EQ(rig.Fetch(1, &cached), full);
+    EXPECT_FALSE(rig.res->body_truncated);
+    EXPECT_TRUE(rig.res->body_framing_complete);
+}
+
+void TestResultResetMatchesTheDefaults()
+{
+    static HttpResult defaults{};
+    auto dirty = std::make_unique<HttpResult>();
+    std::memset(static_cast<void*>(dirty.get()), 0xA5, sizeof(HttpResult));
+    HttpResultReset(dirty.get());
+    EXPECT_EQ(std::memcmp(dirty.get(), &defaults, sizeof(HttpResult)), 0);
+}
+
+// One byte every 29 s (the peer never trips the 30 s idle limit).
+struct Trickle
+{
+    u64 now = 0;
+    u64 next_byte = 2900;
+    i64 Recv()
+    {
+        if (now + duetos::net::kStreamRecvPollTicks < next_byte)
+        {
+            now += duetos::net::kStreamRecvPollTicks;
+            return duetos::net::kStreamRecvTimedOut;
+        }
+        now = next_byte;
+        next_byte += 2900;
+        return 1;
+    }
+};
+
+void TestTricklingServerIsEnded()
+{
+    using namespace duetos::apps::browser;
+    using namespace duetos::net;
+    constexpr u64 kTask = 7;
+    constexpr u64 kBudget = 6000;
+
+    // The overall deadline ends it although every single read succeeds.
+    FetchGuardTable guards;
+    Trickle peer;
+    u32 seq = 1;
+    const auto outer = guards.Enter(kTask, peer.now, kBudget, seq);
+    const auto stopped = [&] { return guards.Check(kTask, peer.now, seq) != FetchStop::None; };
+    const auto recv = [&] { return peer.Recv(); };
+    u32 reads = 0;
+    i64 n = 0;
+    while (reads < 1000u && (n = StreamRecvPolled(recv, stopped)) == 1)
+        ++reads;
+    EXPECT_EQ(n, kStreamRecvInterrupted);
+    EXPECT_EQ(reads, 2u);
+    EXPECT_TRUE(peer.now <= kBudget + kStreamRecvPollTicks);
+    EXPECT_TRUE(guards.Check(kTask, peer.now, seq) == FetchStop::TimedOut);
+    guards.Leave(outer);
+    EXPECT_TRUE(guards.Check(kTask, peer.now, seq) == FetchStop::None);
+
+    // Stop / logout in the middle of a wait is noticed within one poll.
+    peer = Trickle{};
+    const auto again = guards.Enter(kTask, peer.now, kBudget, seq);
+    const auto stop_at_500 = [&]
+    {
+        if (peer.now >= 500u)
+            seq = 2;
+        return stopped();
+    };
+    EXPECT_EQ(StreamRecvPolled(recv, stop_at_500), kStreamRecvInterrupted);
+    EXPECT_TRUE(peer.now <= 500u + kStreamRecvPollTicks);
+    EXPECT_TRUE(guards.Check(kTask, peer.now, seq) == FetchStop::Cancelled);
+    guards.Leave(again);
+
+    // A silent peer still ends in a timeout, not in an endless poll.
+    Trickle silent;
+    silent.next_byte = ~0ull;
+    EXPECT_EQ(StreamRecvPolled([&] { return silent.Recv(); }, [] { return false; }), kStreamRecvTimedOut);
+    EXPECT_EQ(silent.now, kStreamRecvIdleTicks);
+}
+
+void TestGuardTable()
+{
+    using namespace duetos::apps::browser;
+    FetchGuardTable t;
+    // Nesting only ever tightens, and leaving restores the outer deadline.
+    const auto nav = t.Enter(1, 100, 1000, 5);
+    const auto icon = t.Enter(1, 200, 300, 6);
+    EXPECT_TRUE(t.Check(1, 499, 5) == FetchStop::None);
+    EXPECT_TRUE(t.Check(1, 500, 5) == FetchStop::TimedOut);
+    EXPECT_TRUE(t.Check(1, 300, 6) == FetchStop::Cancelled); // the outer start point holds
+    t.Leave(icon);
+    EXPECT_TRUE(t.Check(1, 1099, 5) == FetchStop::None);
+    const auto longer = t.Enter(1, 200, 100000, 5);
+    EXPECT_TRUE(t.Check(1, 1100, 5) == FetchStop::TimedOut);
+    t.Leave(longer);
+    // Other tasks are never affected.
+    EXPECT_TRUE(t.Check(2, 1u << 30, 99) == FetchStop::None);
+    // A full table says so; leaving an unarmed entry is harmless.
+    for (u64 task = 10; task < 10 + FetchGuardTable::kSlots - 1; ++task)
+        EXPECT_TRUE(t.Enter(task, 0, 1, 0).slot != FetchGuardTable::kNoSlot);
+    const auto none = t.Enter(99, 0, 1, 0);
+    EXPECT_EQ(none.slot, FetchGuardTable::kNoSlot);
+    t.Leave(none);
+    t.Leave(nav);
+    EXPECT_TRUE(t.Enter(99, 0, 1, 0).slot != FetchGuardTable::kNoSlot);
+}
+
+void TestHostOnce()
+{
+    duetos::net::HostOnceTable t{};
+    EXPECT_TRUE(t.First("a.test"));
+    EXPECT_FALSE(t.First("A.TEST"));
+    EXPECT_TRUE(t.First("b.test"));
+    EXPECT_TRUE(t.First(nullptr));
+    EXPECT_FALSE(t.First(""));
+    // Flooding the table never silences a host that was not reported.
+    for (u32 i = 0; i < 100; ++i)
+        (void)t.First(("h" + std::to_string(i)).c_str());
+    EXPECT_TRUE(t.First("late.test"));
+    EXPECT_FALSE(t.First("late.test"));
+}
+
 } // namespace
 
 int main()
@@ -302,5 +461,12 @@ int main()
     TestDecompressRefusals();
     TestDecompressChecksTheTrailer();
     TestRenderOrSaveDecision();
+    TestStopAtCap(/*chunked=*/false);
+    TestStopAtCap(/*chunked=*/true);
+    TestBodyExactlyAtCapIsComplete();
+    TestResultResetMatchesTheDefaults();
+    TestTricklingServerIsEnded();
+    TestGuardTable();
+    TestHostOnce();
     return duetos_host_test::finish_main("http_fetch_hardening");
 }

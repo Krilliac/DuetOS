@@ -20,17 +20,26 @@ namespace duetos::net
 
 struct DnsRetryPolicy
 {
-    u32 resend_ticks; // re-send a silent query after this long (lost datagram)
-    u32 max_sends;    // datagrams sent in total, the first one included
-    u32 total_ticks;  // hard limit for the whole lookup
+    u32 resend_ticks;    // re-send a silent query after this long (lost datagram)
+    u32 max_resends;     // ... at most this often: a re-send discards the pending answer
+    u32 answer_ticks;    // wait this long for the answer to the last query
+    u32 supersede_ticks; // another lookup took the slot: let it finish first
+    u32 max_supersedes;  // ... and take the slot back at most this often
+    u32 total_ticks;     // hard limit for the whole lookup
 };
 
-inline constexpr DnsRetryPolicy kDnsRetryBrowser{120, 3, 500};
+// 5 s for the last answer, as a resolver that is slow but alive needs.
+inline constexpr DnsRetryPolicy kDnsRetryBrowser{120, 2, 500, 15, 4, 900};
+// Runs inside a TLS handshake and soft-fails, so it only covers being
+// superseded and stays close to its 3 s wait.
+inline constexpr DnsRetryPolicy kDnsRetryRevocation{300, 0, 300, 15, 4, 450};
 
 struct DnsRetryState
 {
-    u32 sends = 1; // the caller already sent the first query
     u32 since_send = 0;
+    u32 resends = 0;
+    u32 superseded_for = 0;
+    u32 supersedes = 0;
     u32 total = 0;
 };
 
@@ -43,18 +52,30 @@ enum class DnsRetryStep : u8
 
 constexpr DnsRetryStep DnsRetryTick(const DnsRetryPolicy& policy, DnsRetryState& st, bool superseded)
 {
-    ++st.since_send;
     if (++st.total >= policy.total_ticks)
         return DnsRetryStep::GiveUp;
-    if (superseded || (st.since_send >= policy.resend_ticks && st.sends < policy.max_sends))
+    if (superseded)
     {
-        if (st.sends >= policy.max_sends)
+        // Re-sending at once would displace the other lookup in turn, and the
+        // two would trade the slot until both ran out of attempts.
+        if (++st.superseded_for < policy.supersede_ticks)
+            return DnsRetryStep::Wait;
+        if (st.supersedes >= policy.max_supersedes)
             return DnsRetryStep::GiveUp;
-        ++st.sends;
-        st.since_send = 0;
-        return DnsRetryStep::Resend;
+        ++st.supersedes;
     }
-    return DnsRetryStep::Wait;
+    else
+    {
+        ++st.since_send;
+        if (st.resends >= policy.max_resends)
+            return (st.since_send >= policy.answer_ticks) ? DnsRetryStep::GiveUp : DnsRetryStep::Wait;
+        if (st.since_send < policy.resend_ticks)
+            return DnsRetryStep::Wait;
+        ++st.resends;
+    }
+    st.since_send = 0;
+    st.superseded_for = 0;
+    return DnsRetryStep::Resend;
 }
 
 } // namespace duetos::net

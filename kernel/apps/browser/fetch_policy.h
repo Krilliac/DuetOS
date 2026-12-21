@@ -24,14 +24,20 @@ enum class FetchBodyAction : u8
 {
     Render,
     Download,
-    SkipDownloadStatus, // an error page is never saved as the file
+    SkipDownloadStatus,      // an error page is never saved as the file
+    RefuseUndecodable,       // still compressed: neither readable nor the file asked for
+    RefuseTruncatedDownload, // a prefix is never saved as if it were the file
 };
 
 constexpr FetchBodyAction DecideFetchBody(const FetchBodyFacts& f)
 {
+    if (f.download && !f.status_ok)
+        return FetchBodyAction::SkipDownloadStatus;
+    if (f.undecodable)
+        return FetchBodyAction::RefuseUndecodable;
     if (!f.download)
         return FetchBodyAction::Render;
-    return f.status_ok ? FetchBodyAction::Download : FetchBodyAction::SkipDownloadStatus;
+    return f.truncated ? FetchBodyAction::RefuseTruncatedDownload : FetchBodyAction::Download;
 }
 
 } // namespace duetos::apps::browser

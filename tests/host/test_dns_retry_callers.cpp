@@ -103,8 +103,7 @@ bool ParseDottedQuad(const char*, Ipv4Address*)
 {
     return false;
 }
-[[maybe_unused]] constexpr u64 kDnsPollTicks = 300;
-[[maybe_unused]] bool TlsSocketInterrupted()
+bool TlsSocketInterrupted()
 {
     return g.interrupted;
 }
@@ -118,7 +117,7 @@ bool TryParseDottedQuad(const char*, net::Ipv4Address*)
 {
     return false;
 }
-[[maybe_unused]] bool BrowserFetchInterrupted()
+bool BrowserFetchInterrupted()
 {
     return g.interrupted;
 }
@@ -205,6 +204,18 @@ void TestRevocationLookup()
     EXPECT_TRUE(g.now <= 500u);
 }
 
+// Stop, logout or the fetch deadline end a lookup at once.
+void TestInterrupted()
+{
+    Model m;
+    m.drop_first = 1000;
+    m.interrupted = true;
+    EXPECT_FALSE(Browser(m));
+    EXPECT_TRUE(g.now <= 1u);
+    EXPECT_FALSE(Revocation(m));
+    EXPECT_TRUE(g.now <= 1u);
+}
+
 } // namespace
 
 int main()
@@ -212,5 +223,6 @@ int main()
     TestBrowserResolve();
     TestRivalLookupIsNotDisplaced();
     TestRevocationLookup();
+    TestInterrupted();
     return duetos_host_test::finish_main("dns_retry_callers");
 }

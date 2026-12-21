@@ -4,6 +4,8 @@
 
 #include "net/http_content.h"
 
+#include "util/adler32.h"
+#include "util/crc32.h"
 #include "util/deflate.h"
 
 namespace duetos::net::http
@@ -23,6 +25,18 @@ bool StrEqI(const char* a, const char* b)
         if (ca == '\0')
             return true;
     }
+}
+
+u32 LoadLe32(const u8* p)
+{
+    return static_cast<u32>(p[0]) | (static_cast<u32>(p[1]) << 8) | (static_cast<u32>(p[2]) << 16) |
+           (static_cast<u32>(p[3]) << 24);
+}
+
+u32 LoadBe32(const u8* p)
+{
+    return (static_cast<u32>(p[0]) << 24) | (static_cast<u32>(p[1]) << 16) | (static_cast<u32>(p[2]) << 8) |
+           static_cast<u32>(p[3]);
 }
 
 } // namespace
@@ -81,27 +95,29 @@ bool DecompressHttpBody(const char* content_encoding, const u8* src, u32 src_len
         const auto res = util::DeflateInflate(src + off, body_end - off, dst, dst_cap);
         if (!res.has_value())
             return false;
+        const u8* const trailer = src + body_end;
+        if (LoadLe32(trailer) != util::Crc32(dst, res.value()) || LoadLe32(trailer + 4) != res.value())
+            return false;
         *out_len = res.value();
         return true;
     }
 
     if (StrEqI(content_encoding, "deflate"))
     {
-        // RFC 1950 zlib wrapper (2-byte header + optional 4-byte FDICT + 4-byte Adler32)
+        // RFC 1950 zlib wrapper (2-byte header + 4-byte Adler-32)
         // when valid, falling back to raw RFC 1951 DEFLATE for servers that omit zlib.
         if (src_len >= 6u && (src[0] & 0x0Fu) == 8u && ((src[0] >> 4) & 0x0Fu) <= 7u &&
             (((static_cast<u32>(src[0]) << 8) | src[1]) % 31u) == 0u)
         {
-            const u32 off = ((src[1] & 0x20u) != 0u) ? 6u : 2u;
-            if (off + 4u <= src_len)
-            {
-                const auto zres = util::DeflateInflate(src + off, src_len - off - 4u, dst, dst_cap);
-                if (zres.has_value())
-                {
-                    *out_len = zres.value();
-                    return true;
-                }
-            }
+            // FDICT names a preset dictionary HTTP has no way to supply. No
+            // fallback to raw DEFLATE from here: that would skip the checksum.
+            if ((src[1] & 0x20u) != 0u)
+                return false;
+            const auto zres = util::DeflateInflate(src + 2, src_len - 6u, dst, dst_cap);
+            if (!zres.has_value() || LoadBe32(src + src_len - 4u) != util::Adler32(dst, zres.value()))
+                return false;
+            *out_len = zres.value();
+            return true;
         }
         const auto raw_res = util::DeflateInflate(src, src_len, dst, dst_cap);
         if (!raw_res.has_value())

@@ -18960,3 +18960,18 @@ Rejected:
 - Keeping the H:4 `0x04` prefix inside `hci_rust`: forced `hci.cpp` to duplicate event parsing because `btusb` and `BtUartHciLink` both deliver transport-stripped event buffers.
 - Leaving `BtUartHciLink` without shared PB START+CONT ACL reassembly: fragmented LE L2CAP PDUs (SMP Public Key, GATT Read Blob) over UART would misroute differently from `btusb`.
 - Registering a stubbed `ath9k_htc` `WirelessDevice` whose `Up` op returns `Unsupported`: would advertise a non-functional interface instead of tracking the HTC/WMI slice honestly in the Roadmap.
+
+### Browser fetches: bounded in time, size and stack; nothing cut silently (2026-12-21, fx-net)
+
+- **One deadline per fetch, keyed by task.** `FetchGuardTable` (`apps/browser/fetch_guard.h`) holds the deadline and the cancel counter of the fetch each task runs. DNS polling, the plain and TLS socket reads and the revocation fetch ask it every 250 ms, so a server that trickles bytes, the Stop button and a logout all end the fetch. Before, the 30 s receive timeout restarted on every byte and `stop_requested` was read only after the fetch.
+- **Critical headers fail closed or displace.** `Content-Type`, `Content-Disposition` and `Content-Encoding` join `Location` and `Connection`: oversized ones fail the response, late ones take a non-critical slot. A response with any dropped header evicts the cached entry for its URL.
+- **A prefix is a page, never a file.** Over 384 KiB the browser stops reading and renders the prefix; a download is refused. A body whose `Content-Encoding` could not be undone, checksum included, is refused.
+- **`HttpResultReset`, plus `-Wframe-larger-than=16384` on the call chain.** The debug chain `DoFetch` to `HttpPooledRequest` measured 132,272 bytes against a 131,072-byte stack, because four `HttpResult{}` temporaries were built in frames; it is 42,688 bytes down to `DoOne` now.
+- **DNS pollers share `net/dns_retry.h`.** There is one global query slot, so a superseded caller waits 150 ms before it takes the slot back.
+
+Rejected:
+- A guard pointer in the transport or `TlsSocketState`: pooled connections outlive the fetch that opened them, so the pointer would dangle or have to be re-pointed on every reuse.
+- Draining the rest of an over-cap page (the previous 2 MiB discard sink): it downloads data nobody reads, and pages over the drain limit failed after all of it.
+- Raising `kMaxHeaders`: it moves the limit an attacker has to pad past.
+- Cutting a long host, path or landed URL to the buffer: `http.cpp` connects to the full name, so the page was compared as another site for `SameSite`.
+- Blocking public pages that redirect to loopback or private addresses is not decided here; mainstream browsers allow the navigation, and local pages need it.

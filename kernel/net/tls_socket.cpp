@@ -26,7 +26,9 @@
 #include "debug/probes.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
+#include "net/host_once.h"
 #include "net/socket.h"
+#include "net/stream_poll.h"
 #include "sync/lockdep.h"
 #include "sync/spinlock.h"
 #include "time/tick.h"
@@ -46,6 +48,13 @@ void* g_cert_verify_ctx = nullptr;
 // Process-wide revocation checker (guarded by g_cert_verify_lock). nullptr ->
 // no revocation checking and no status_request offered (legacy behaviour).
 const TlsRevocationChecker* g_revocation_checker = nullptr;
+// Read-interrupt hook; atomic because every poll of every TLS read loads it.
+TlsInterruptFn g_interrupt_fn = nullptr;
+
+// Hosts already reported at WARN for a revocation soft-fail.
+constinit sync::SpinLock g_soft_fail_lock = {
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
+constinit HostOnceTable g_soft_fail_hosts = {};
 
 // Bounded hostname-keyed TLS 1.3 session resumption ticket cache.
 constexpr u32 kTicketCacheSlots = 8;
@@ -457,6 +466,15 @@ bool RunRevocationDecision(TlsSocketState* s, HandshakeVerifyCtx* vctx)
     }
     if (info.state != TlsRevocationState::Good)
     {
+        // Once per host at WARN: a certificate nobody could check must be
+        // visible at the default log level, without a line per connection.
+        bool first = false;
+        {
+            sync::SpinLockGuard guard(g_soft_fail_lock);
+            first = g_soft_fail_hosts.First(s->hostname);
+        }
+        if (first)
+            KLOG_WARN_S("net/tls-sock", "revocation not checked (connection allowed)", "host", s->hostname);
         KLOG_DEBUG_S("net/tls-sock", "revocation soft-fail (connection allowed)", "reason",
                      info.reason != nullptr ? info.reason : TlsRevocationStateName(info.state));
     }
@@ -551,6 +569,17 @@ void TlsSocketSetVerifier(CertVerifyFn fn, void* ctx)
     sync::SpinLockGuard guard(g_cert_verify_lock);
     g_cert_verify_fn = fn;
     g_cert_verify_ctx = ctx;
+}
+
+void TlsSocketSetInterruptCheck(TlsInterruptFn fn)
+{
+    __atomic_store_n(&g_interrupt_fn, fn, __ATOMIC_RELEASE);
+}
+
+bool TlsSocketInterrupted()
+{
+    const TlsInterruptFn fn = __atomic_load_n(&g_interrupt_fn, __ATOMIC_ACQUIRE);
+    return fn != nullptr && fn();
 }
 
 bool TlsSocketSetRevocationChecker(const TlsRevocationChecker* checker)
@@ -1490,7 +1519,7 @@ namespace
 i64 SocketTransportRead(void* ctx, u8* buf, u32 len)
 {
     const u32 idx = static_cast<u32>(reinterpret_cast<u64>(ctx));
-    return SocketRecvStream(idx, buf, len);
+    return StreamRecvPolled([&] { return SocketRecvStream(idx, buf, len); }, TlsSocketInterrupted);
 }
 
 i64 SocketTransportWrite(void* ctx, const u8* buf, u32 len)
@@ -1552,10 +1581,9 @@ i32 TlsSocketConnect(TlsSocketState* s, const char* host, u32 ip_be, u16 port)
     // Bound every blocking recv on this socket — the handshake below AND
     // later record reads — so an established-but-silent peer (common when
     // reaching a real host through a VM's NAT) can't hang the caller
-    // forever. 30 s at the 100 Hz scheduler tick: generous for a slow
-    // handshake, finite for a black-holed one.
-    constexpr u64 kTlsRecvTimeoutTicks = 30U * 100U;
-    SocketSetRecvTimeout(static_cast<u32>(idx), kTlsRecvTimeoutTicks);
+    // forever: SocketTransportRead gives up after kStreamRecvIdleTicks
+    // (30 s) of silence and asks the interrupt hook at every short wake-up.
+    SocketSetRecvTimeout(static_cast<u32>(idx), kStreamRecvPollTicks);
 
     TlsTransport t{};
     t.read = SocketTransportRead;

@@ -97,7 +97,8 @@ of boot. See [Attack Simulation](../security/Attack-Simulation.md).
   that overruns the image end inside its last page hits ASan's redzone.
   `fuzz_http` also asserts that a successful framed response never carries both
   `Content-Length` and `Transfer-Encoding`, that no stored trailer is forbidden, and
-  feeds `ParseKeepAliveHeader` / `ParseCacheControl` (`http_pool.cpp` is linked).
+  feeds `ParseKeepAliveHeader` / `ParseCacheControl` (`http_pool.cpp` is linked). Flag
+  bit 4 turns on `stop_at_cap`, and buffered bodies go through `DecompressHttpBody`.
   Seeds must sit one step past each bound, not on it: `fuzz_mdns` carries `chain16`
   (exactly `kMdnsMaxCompressionJumps`, accepted) and `chain17` (one more, refused), and
   only `chain17` reaches the code past the jump cap, so only it kills a mutant that drops
