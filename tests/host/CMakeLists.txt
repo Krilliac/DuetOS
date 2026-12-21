@@ -7451,6 +7451,10 @@ add_test(NAME boot_serial_budget_contract COMMAND "${Python3_EXECUTABLE}" "${CMA
 add_test(NAME boot_report_normal_boot_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-report-normal-boot-contract.py")
 # boot-13: jitter entropy is collected before AuthInit draws the first-boot password.
 add_test(NAME boot_entropy_before_auth_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-entropy-before-auth-contract.py")
+# boot-12: boot-log-analyze.sh --strict-warnings (warning allow list).
+if(NOT WIN32)
+    add_test(NAME boot_log_warn_allowlist_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-log-warn-allowlist.py")
+endif()
 # L11 C3 (Owner #9): cgroup memory.max/memory.high + io.max wiring and observed-page reconciliation.
 add_test(NAME cgroup_mem_io_wiring_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-cgroup-mem-io-wiring-contract.py")
 # L11 C4 (U10): cgroup cpu.max tick charge + return-to-ring-3 checkpoint wiring.

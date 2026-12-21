@@ -1,0 +1,9 @@
+# Warnings a healthy QEMU boot of a fresh disk may print, one extended regex
+# per line, matched against the line with colour codes removed. Used by
+# `boot-log-analyze.sh --strict-warnings`. An entry needs a reason: anything
+# that is only an expected state belongs at Info in the kernel instead.
+
+# No TPM and no boot passphrase: the user loses account changes at reboot.
+\[W\] seal : no TPM and no boot passphrase: accounts are NOT saved to disk
+# Hypervisor timing jitter; the BSP calibration is used instead.
+\[W\] arch/timer : AP LAPIC re-measurement failed or noisy
