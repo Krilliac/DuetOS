@@ -92,6 +92,7 @@
 #include "drivers/gpu/intel_gpu.h"
 #include "drivers/gpu/intel_gpu_cmds.h"
 #include "drivers/gpu/intel_gsc_fw.h"
+#include "drivers/gpu/modeset.h"
 #include "drivers/gpu/nvidia_gpu.h"
 #include "drivers/gpu/nvidia_gsp_fw.h"
 #include "drivers/input/hid_gamepad.h"
@@ -1196,15 +1197,28 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
         });
     // Linear framebuffer — the firmware-handoff direct-pixel
     // surface every console / splash / compositor path lowers
-    // onto. Restart is useful after a virtio-gpu mode-set
-    // attempt left the surface in a half-configured state, or
-    // when an operator wants to re-snapshot the boot-time
-    // baseline without a reboot.
+    // onto. Restart is useful after a mode-set attempt left the
+    // surface in a half-configured state.
+    //
+    // FramebufferReinit replays the boot-time Multiboot2 geometry.
+    // After a runtime Bochs modeset the controller is in another
+    // mode, so the re-init alone would shear the screen and leave
+    // Settings comparing against a geometry nothing displays;
+    // DisplayResyncFramebufferAfterRestart binds the framebuffer
+    // back to the mode the controller shows. Both run under
+    // CompositorLock so no compose ever sees the boot geometry in
+    // between (its shadow would be sized for the wrong surface).
+    // The restart runs in task context with the lock free: shell
+    // commands are submitted outside it, and the boot probe runs
+    // before the UI threads exist.
     duetos::security::RegisterDriverDomain(
         "framebuffer",
         []() -> ::duetos::core::Result<void>
         {
+            duetos::drivers::video::CompositorLock();
             duetos::drivers::video::FramebufferReinit();
+            (void)duetos::drivers::gpu::DisplayResyncFramebufferAfterRestart();
+            duetos::drivers::video::CompositorUnlock();
             return {};
         },
         []() -> ::duetos::core::Result<void>

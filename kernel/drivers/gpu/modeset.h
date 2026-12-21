@@ -7,30 +7,36 @@
 /*
  * DuetOS — runtime display modeset coordinator.
  *
- * The boot path elects a framebuffer geometry once (virtio-gpu
- * scanout sized to the GET_DISPLAY_INFO default, capped to
- * 1024x768) and the compositor paints into it forever. This module
- * lets a user change resolution at runtime from the Settings ▸
- * Display panel.
+ * The boot path elects a framebuffer geometry once (the mode GRUB set,
+ * 1280x800 by default, or a virtio-gpu scanout) and the compositor paints
+ * into it. This module lets a user change resolution at runtime from the
+ * Settings ▸ Display panel.
  *
- * Backend: the autologin desktop boots under QEMU `-vga virtio`, so
- * the modeset path drives virtio-gpu — tear the old 2D resource +
- * backing down, build a new one at the requested size, rebind the
- * framebuffer to the new backing, drop the (old-sized) compose
- * shadow so the compositor re-allocates at the new geometry, and
- * force a full recompose. The window manager reads `FramebufferGet()`
- * fresh on every compose pass, so the desktop re-lays-out (taskbar
- * Y, wallpaper extent, window clamps) automatically once the new
- * geometry is live.
+ * Backends:
+ *   - virtio-gpu (`-vga virtio`): tear the old 2D resource + backing down,
+ *     build a new one at the requested size and rebind the framebuffer to
+ *     the new backing.
+ *   - Bochs VBE (QEMU `-vga std`, the default VGA; PCI 1234:1111): program
+ *     the mode through the VBE ports and rebind the framebuffer to the same
+ *     linear aperture at the new geometry (modeset_bochs.h). Refused when
+ *     the live framebuffer is not inside that device's BAR0, in safe mode
+ *     and under `nomodeset`.
+ * Either way the (old-sized) compose shadow is dropped so the compositor
+ * re-allocates at the new geometry.
  *
- * On a non-virtio backend (Bochs VBE direct, firmware passthrough)
- * `DisplayModesetAvailable()` returns false and `DisplaySetMode`
- * is a no-op returning false — the Settings panel then shows the
+ * What this module does NOT do: move windows. A caller that changed the
+ * geometry must call `video::DesktopRelayoutAfterModeChange` (widget.h)
+ * before the next compose, so windows stay reachable and maximized /
+ * snapped windows fit the new work area.
+ *
+ * On any other backend (firmware framebuffer passthrough, a vendor GPU)
+ * `DisplayModesetAvailable()` returns false and `DisplaySetMode` returns
+ * false without touching anything; the Settings panel then shows the
  * read-only info it always did.
  *
  * Context: kernel. `DisplaySetMode` must be called from the
- * compositor-owning thread (the ui-ticker / settings key handler)
- * so it doesn't race an in-flight compose.
+ * compositor-owning thread (the ui-ticker / settings key handler) with
+ * CompositorLock held and outside a compose pass.
  */
 
 namespace duetos::drivers::gpu
@@ -43,20 +49,31 @@ struct DisplayMode
     const char* label; // e.g. "1024 x 768"
 };
 
-/// The short, safe list of selectable modes. Bounded to sizes whose
-/// BGRA backing is a reasonable contiguous allocation and that the
-/// virtio-gpu host accepts. Index 0..DisplayModeCount()-1.
+/// The short, safe list of selectable modes (`kDisplayStandardModes`
+/// below). Bounded to sizes whose BGRA backing is a reasonable contiguous
+/// allocation and that the virtio-gpu host and Bochs VBE accept.
+/// Index 0..DisplayModeCount()-1.
 const DisplayMode& DisplayModeAt(u32 index);
 u32 DisplayModeCount();
 
 /// Index of the mode matching the live framebuffer geometry, or
-/// DisplayModeCount() if the current geometry isn't in the list
-/// (e.g. a boot default like 1280x800 that we don't offer to set).
+/// DisplayModeCount() if the current geometry isn't in the list (a
+/// firmware mode such as 1152x864 that we don't offer to set).
 u32 DisplayCurrentModeIndex();
 
-/// True iff a runtime resolution change is possible on this boot —
-/// i.e. a live virtio-gpu scanout owns the framebuffer.
+/// True iff a runtime resolution change is possible on this boot: a live
+/// virtio-gpu scanout owns the framebuffer, or the framebuffer is the
+/// linear aperture of a Bochs VBE device. Cheap enough to poll per frame;
+/// false (not cached) while the GPU driver domain is restarting.
 bool DisplayModesetAvailable();
+
+/// Call once after the "framebuffer" driver domain re-initialised, with
+/// CompositorLock held. The restart replays the boot-time geometry, but a
+/// Bochs controller stays in the mode a runtime modeset programmed; this
+/// binds the framebuffer back to that mode so both agree and the user's
+/// resolution survives the restart. True iff the framebuffer was re-bound.
+/// No-op when no runtime modeset happened this boot.
+bool DisplayResyncFramebufferAfterRestart();
 
 /// Outcome of a runtime resolution change attempt. Distinguishes a committed
 /// primary geometry change with degraded secondary mirrors from a true
@@ -75,10 +92,11 @@ enum class DisplaySetModeResult : u8
 DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height);
 
 /// Change the live display resolution to (width, height).
-///   1. virtio-gpu reset-scanout (new resource + backing)
-///   2. rebind the framebuffer to the new backing
-///   3. drop the old-sized compose shadow + snapshot
-///   4. force a full recompose so the desktop relayouts + repaints
+///   1. virtio-gpu reset-scanout (new resource + backing), or a Bochs VBE
+///      mode write
+///   2. rebind the framebuffer to the new backing / geometry
+///   3. drop the old-sized compose shadow + snapshot, so the next compose
+///      repaints in full
 /// Returns true whenever the live primary geometry moved to (width, height)
 /// (`kApplied` or `kAppliedDegradedMirrors`), or false when the prior mode was
 /// kept/recovered or modeset failed.
@@ -94,6 +112,18 @@ inline constexpr DisplayMode kDisplayStandardModes[] = {
 
 inline constexpr u32 kDisplayStandardModeCount =
     static_cast<u32>(sizeof(kDisplayStandardModes) / sizeof(kDisplayStandardModes[0]));
+
+/// Index of width x height in `kDisplayStandardModes`, or
+/// `kDisplayStandardModeCount` when the list does not offer it. Pure.
+constexpr u32 DisplayModeIndexFor(u32 width, u32 height)
+{
+    for (u32 i = 0u; i < kDisplayStandardModeCount; ++i)
+    {
+        if (kDisplayStandardModes[i].width == width && kDisplayStandardModes[i].height == height)
+            return i;
+    }
+    return kDisplayStandardModeCount;
+}
 
 // Pure connector-aware mode-list builder. Places the connector's EDID/CVT
 // preferred mode first (when connected), followed by standard safe modes

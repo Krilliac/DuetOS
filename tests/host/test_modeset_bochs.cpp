@@ -272,10 +272,104 @@ void TestBusyProbeIsNotCached()
     EXPECT_EQ(be.find_pci_calls, 2u);
 }
 
+// M4: the "framebuffer" driver domain restart replays the boot-time
+// geometry while the controller keeps the mode a runtime switch programmed.
+void TestResyncAfterFramebufferRestart()
+{
+    // Never switched: the boot geometry is the truth, nothing to do.
+    {
+        FakeBochs be;
+        BochsVbeState st{};
+        (void)BochsProbe(be, st);
+        EXPECT_FALSE(BochsResyncFramebuffer(be, st));
+        EXPECT_EQ(be.rebind_calls, 0u);
+    }
+    // Switched to 1920x1080, then the restart put the framebuffer back on
+    // 1280x800: it must follow the controller again.
+    {
+        FakeBochs be;
+        BochsVbeState st{};
+        (void)BochsProbe(be, st);
+        EXPECT_TRUE(BochsApplyMode(be, st, 1920u, 1080u, nullptr) == DisplaySetModeResult::kApplied);
+        be.fb = BochsFramebuffer{kBar0, 1280u, 800u, 1280u * 4u}; // FramebufferReinit
+        const u32 drops_before = be.drop_calls;
+        EXPECT_TRUE(BochsResyncFramebuffer(be, st));
+        EXPECT_EQ(be.fb.width, 1920u);
+        EXPECT_EQ(be.fb.height, 1080u);
+        EXPECT_EQ(be.fb.pitch, 1920u * 4u);
+        EXPECT_EQ(be.ctrl_w, 1920u); // the controller is not touched
+        EXPECT_EQ(be.set_mode_calls, 1u);
+        EXPECT_EQ(be.drop_calls, drops_before + 1u);
+        // In step: a second call changes nothing.
+        EXPECT_FALSE(BochsResyncFramebuffer(be, st));
+    }
+    // A rollback leaves the controller on the prior mode, and the resync
+    // follows that mode, not the one that was refused.
+    {
+        FakeBochs be;
+        BochsVbeState st{};
+        (void)BochsProbe(be, st);
+        EXPECT_TRUE(BochsApplyMode(be, st, 1920u, 1080u, nullptr) == DisplaySetModeResult::kApplied);
+        be.fail_rebind_on = be.rebind_calls + 1u;
+        EXPECT_TRUE(BochsApplyMode(be, st, 1600u, 900u, nullptr) == DisplaySetModeResult::kRecoveredPrior);
+        be.fb = BochsFramebuffer{kBar0, 1280u, 800u, 1280u * 4u};
+        EXPECT_TRUE(BochsResyncFramebuffer(be, st));
+        EXPECT_EQ(be.fb.width, 1920u);
+        EXPECT_EQ(be.fb.height, 1080u);
+    }
+    // The restarted framebuffer is somewhere the Bochs BAR is not: leave it.
+    {
+        FakeBochs be;
+        BochsVbeState st{};
+        (void)BochsProbe(be, st);
+        EXPECT_TRUE(BochsApplyMode(be, st, 1920u, 1080u, nullptr) == DisplaySetModeResult::kApplied);
+        be.fb = BochsFramebuffer{kOtherGpuFb, 1280u, 800u, 1280u * 4u};
+        const u32 rebinds = be.rebind_calls;
+        EXPECT_FALSE(BochsResyncFramebuffer(be, st));
+        EXPECT_EQ(be.rebind_calls, rebinds);
+    }
+}
+
+void TestPureChecks()
+{
+    static_assert(BochsRangeInBar(kBar0, 1ull, kBar0, kBar0Size));
+    static_assert(BochsRangeInBar(kBar0, kBar0Size, kBar0, kBar0Size));
+    static_assert(!BochsRangeInBar(kBar0, kBar0Size + 1ull, kBar0, kBar0Size));
+    static_assert(!BochsRangeInBar(kBar0 - 1ull, 2ull, kBar0, kBar0Size));
+    static_assert(!BochsRangeInBar(kBar0 + kBar0Size, 1ull, kBar0, kBar0Size));
+    static_assert(!BochsRangeInBar(kBar0, 0ull, kBar0, kBar0Size));
+    static_assert(!BochsRangeInBar(kBar0, 1ull, kBar0, 0ull));
+    // No wrap: a range that would overflow 64 bits is outside.
+    static_assert(!BochsRangeInBar(~0ull - 4ull, 16ull, ~0ull - 1024ull, 1024ull));
+
+    BochsVbeState st{};
+    st.available = true;
+    st.max_xres = 2560u;
+    st.max_yres = 1600u;
+    st.bar0_phys = kBar0;
+    st.bar0_size = kBar0Size;
+    EXPECT_TRUE(BochsCheckMode(st, kBar0, 1920u, 1080u) == BochsModeCheck::kOk);
+    EXPECT_TRUE(BochsCheckMode(st, kBar0, 2561u, 1080u) == BochsModeCheck::kOutsideCaps);
+    EXPECT_TRUE(BochsCheckMode(st, kBar0, 1920u, 1601u) == BochsModeCheck::kOutsideCaps);
+    EXPECT_TRUE(BochsCheckMode(st, kOtherGpuFb, 1920u, 1080u) == BochsModeCheck::kNotBochsFramebuffer);
+    EXPECT_TRUE(BochsCheckMode(st, 0ull, 1920u, 1080u) == BochsModeCheck::kNotBochsFramebuffer);
+    // 2560x1600x32 is 15.6 MiB: it fits a 16 MiB BAR from its start only.
+    EXPECT_TRUE(BochsCheckMode(st, kBar0, 2560u, 1600u) == BochsModeCheck::kOk);
+    EXPECT_TRUE(BochsCheckMode(st, kBar0 + 4096ull * 256ull, 2560u, 1600u) == BochsModeCheck::kExceedsVram);
+
+    // The mode table Settings offers and the lookup session restore uses.
+    EXPECT_EQ(DisplayModeIndexFor(1280u, 800u), 3u);
+    EXPECT_EQ(DisplayModeIndexFor(1920u, 1080u), kDisplayStandardModeCount - 1u);
+    EXPECT_EQ(DisplayModeIndexFor(1280u, 1024u), kDisplayStandardModeCount);
+    EXPECT_EQ(DisplayModeIndexFor(0u, 0u), kDisplayStandardModeCount);
+}
+
 } // namespace
 
 int main()
 {
+    TestResyncAfterFramebufferRestart();
+    TestPureChecks();
     TestProbeAndApply();
     TestProbeRefusals();
     TestCapsAndVramRefusals();
