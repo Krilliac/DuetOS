@@ -67,11 +67,13 @@
 .set CTX_SS,           120
 .set CTX_DS,           122
 .set CTX_RESUME_COUNT, 124
+.set CTX_CSTAR,         128
 
 /* MSR numbers. */
 .set MSR_EFER,          0xC0000080
 .set MSR_STAR,          0xC0000081
 .set MSR_LSTAR,         0xC0000082
+.set MSR_CSTAR,         0xC0000083
 .set MSR_SFMASK,        0xC0000084
 .set MSR_FS_BASE,       0xC0000100
 .set MSR_GS_BASE,       0xC0000101
@@ -284,6 +286,12 @@ AcpiSuspendEnter:
     or      rax, rdx
     mov     [rdi + CTX_LSTAR], rax
 
+    mov     ecx, MSR_CSTAR
+    rdmsr
+    shl     rdx, 32
+    or      rax, rdx
+    mov     [rdi + CTX_CSTAR], rax
+
     mov     ecx, MSR_SFMASK
     rdmsr
     shl     rdx, 32
@@ -426,6 +434,12 @@ AcpiWakeResume64:
     mov     rdx, rax
     shr     rdx, 32
     mov     ecx, MSR_LSTAR
+    wrmsr
+
+    mov     rax, [rdi + CTX_CSTAR]
+    mov     rdx, rax
+    shr     rdx, 32
+    mov     ecx, MSR_CSTAR
     wrmsr
 
     mov     rax, [rdi + CTX_SFMASK]

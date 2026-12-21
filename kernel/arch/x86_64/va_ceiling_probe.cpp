@@ -19,6 +19,7 @@
 
 #include "arch/x86_64/va_ceiling_probe.h"
 
+#include "arch/x86_64/cstar_compat_probe.h"
 #include "arch/x86_64/serial.h"
 #include "core/boot_cmdline.h"
 #include "core/panic.h"
@@ -282,6 +283,7 @@ bool RunLeg(const char* label, u64 pid)
 
 void VaCeilingProbeRunIfRequested()
 {
+    CstarCompatProbeRunIfRequested();
     char value[16] = {};
     const char* cmdline = core::FindBootCmdline(0);
     if (!core::CmdlineValue(cmdline, "va_probe", value, sizeof(value)) || !core::StrEqual(value, "top-page"))

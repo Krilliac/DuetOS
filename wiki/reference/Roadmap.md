@@ -150,29 +150,6 @@ landed.)
   CET (QEMU 10.2.1), QEMU TCG implements none. See Design-Decisions "Intel
   CET: entry landing pads now, the enable waits for CET hardware".
 
-### Compat-mode SYSCALL (IA32_CSTAR) has no entry
-
-- **Security gap (AMD):** nothing in `kernel/` writes IA32_CSTAR
-  (0xC0000083), so it reads 0; `diag/runtime_checker.cpp` records that 0 as
-  its baseline and heals back to it. EFER.SCE is set and GDT slot 7
-  (`kUserCode32Selector`, 0x3B) is a DPL3 32-bit code segment any ring-3
-  process can far-jump into. On AMD, including KVM on an AMD host, a
-  compat-mode `syscall` then enters ring 0 at RIP 0 with the user RSP and GS
-  live. #PF has no IST stack, so the fault frame is pushed on a stack the
-  caller chose: at best a #DF panic any user can trigger, and with KPTI off a
-  kernel write at a caller-chosen address. Intel raises #UD for compat-mode
-  SYSCALL. The Linux-ABI gate (`arch::SyscallInstrAbiPermitted`) covers the
-  LSTAR path only. Statically inferred, not yet reproduced.
-- **Fix:** point CSTAR at an ENDBR64 stub that swaps to the kernel stack (the
-  `linux_syscall_entry` prologue, KPTI-aware) and returns -ENOSYS by `iretq`
-  to `kUserCode32Selector` / `kUserData32Selector` (SYSRET cannot be used,
-  the GDT order does not match STAR). Program it in `linux::SyscallInit`
-  and `ProgramSyscallMsrsForCurrentCpu`, save/restore it across S3 in
-  `acpi_wakeup.{S,cpp}` (otherwise the runtime checker reads the reset value
-  as a hijack), and add it to `CetAuditKernelEntryLandingPads`. Prove it with
-  a ring-3 probe that far-jumps to 0x3B and executes `syscall` under KVM on
-  the AMD Node1.
-
 ### FAT32 — intra-volume I/O lock-drop (residual)
 
 Per-volume locking (`VolumeLockState`, `PathCacheGetSeqlock`) is live — see

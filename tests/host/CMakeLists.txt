@@ -10088,3 +10088,13 @@ endif()
 # Deep Pass FIX-dp-ci-tools: CI workflow, sync helpers, firmware kit,
 # repo-template validate.py, and bochs-run/gui-fuzz security contracts.
 add_test(NAME ci_tools_security_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-ci-tools-security-contract.py")
+
+# FL-cstar-compat-syscall: compat-mode SYSCALL (IA32_CSTAR) refuse stub,
+# KPTI/CET/S3/AP/runtime_checker wiring, and constant parity.
+add_host_test(cstar_compat)
+target_compile_definitions(test_cstar_compat PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+add_test(
+    NAME cstar_compat_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-cstar-compat-contract.py"
+)

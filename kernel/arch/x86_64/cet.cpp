@@ -22,6 +22,7 @@ extern "C"
     extern duetos::u64 isr_stub_table[256]; // arch/x86_64/exceptions.S
     void isr_spurious();                    // arch/x86_64/exceptions.S
     void linux_syscall_entry();             // subsystems/linux/syscall_entry.S
+    void cstar_compat_syscall_entry();      // arch/x86_64/cstar_entry.S
     void nt_syscall_entry();                // subsystems/win32/nt_syscall_entry.S
 } // extern "C"
 
@@ -145,6 +146,7 @@ CetLandingPadReport CetAuditKernelEntryLandingPads()
     }
     NoteLandingPad(report, CodeBytes(&isr_spurious), "isr_spurious", kCetNotAnIdtVector);
     NoteLandingPad(report, CodeBytes(&linux_syscall_entry), "linux_syscall_entry", kCetNotAnIdtVector);
+    NoteLandingPad(report, CodeBytes(&cstar_compat_syscall_entry), "cstar_compat_syscall_entry", kCetNotAnIdtVector);
     NoteLandingPad(report, CodeBytes(&nt_syscall_entry), "nt_syscall_entry", kCetNotAnIdtVector);
     return report;
 }
@@ -322,7 +324,7 @@ void CetSelfTest()
             "CetComputeEnablePlan failed on valid primed SSP");
 
     // 5. ENDBR64 landing pads on every ring-0 entry. Pure read of kernel
-    //    text: IDT stubs, isr_spurious, the SYSCALL entry and the NT gate.
+    //    text: IDT stubs, isr_spurious, LSTAR/CSTAR SYSCALL entries and NT gate.
     KASSERT(CetIsEndbr64(kCetEndbr64Bytes), "arch/cet", "ENDBR64 matcher rejects F3 0F 1E FA");
     constexpr u8 kEndbr32[4] = {0xF3, 0x0F, 0x1E, 0xFB};
     KASSERT(!CetIsEndbr64(kEndbr32) && !CetIsEndbr64(nullptr), "arch/cet", "ENDBR64 matcher accepts non-ENDBR64");
@@ -345,7 +347,7 @@ void CetSelfTest()
         }
         SerialWrite("\n");
     }
-    KASSERT(pads.checked == 259u, "arch/cet", "entry landing-pad audit skipped a target");
+    KASSERT(pads.checked == 260u, "arch/cet", "entry landing-pad audit skipped a target");
     KASSERT_WITH_VALUE(pads.missing == 0, "arch/cet", "ring-0 entry without ENDBR64 landing pad", pads.missing);
 
     SerialWrite("[cet-selftest] PASS\n");

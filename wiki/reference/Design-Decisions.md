@@ -18367,7 +18367,7 @@ Rejected:
 - One common entry that dispatches native callers to `SyscallDispatch`: opens a second native ingress nobody uses. Fail-closed is reversible; that path can be added if a native fast path is ever wanted.
 - Killing the caller instead of -ENOSYS: a Linux kernel answers an unknown system call with -ENOSYS too, and the refusal has no side effect to contain.
 
-Scope: the gate covers 64-bit SYSCALL (IA32_LSTAR) only. Compat-mode SYSCALL goes through IA32_CSTAR, which DuetOS never programs (it reads 0). Intel raises #UD for SYSCALL outside 64-bit mode, but AMD (and KVM on an AMD host) jumps to CSTAR at CPL0 with the user RSP and GS still loaded, and any ring-3 process can reach compatibility mode by a far jump to the DPL3 32-bit code segment (`kUserCode32Selector`, 0x3B). That entry never reaches `LinuxSyscallDispatch`, so on AMD a compat-mode `syscall` is not refused with -ENOSYS: it faults at RIP 0 on a stack the caller chose. Open, see Roadmap "Compat-mode SYSCALL (IA32_CSTAR) has no entry".
+Scope: the `SyscallInstrAbiPermitted` gate covers 64-bit SYSCALL (IA32_LSTAR). Compat-mode SYSCALL (IA32_CSTAR, AMD; Intel raises #UD) is handled by `cstar_compat_syscall_entry` (see below, 2026-12-21 `FIX-cstar-compat-syscall`), which unconditionally returns -ENOSYS without trusting caller RSP or GS.
 
 ### IDT vector 0x2E stays DPL0; only 0x80 may carry a user gate (2026-12-19, LG-x86-entry-cet)
 
@@ -18375,7 +18375,7 @@ Scope: the gate covers 64-bit SYSCALL (IA32_LSTAR) only. Compat-mode SYSCALL goe
 
 ### Intel CET: entry landing pads now, the enable waits for CET hardware (2026-12-19, LG-x86-entry-cet)
 
-Every ring-0 entry the CPU reaches by a far transfer now opens with ENDBR64: all 256 IDT stubs and `nt_syscall_entry` already did, `linux_syscall_entry` (the LSTAR target) did not. `CetAuditKernelEntryLandingPads` (kernel/arch/x86_64/cet.cpp) checks all of them, `CetSelfTest` asserts the audit at boot (the `[cet] entry landing pads:` line reports 259 targets checked, 0 missing), `CetEnable` (and `mm/paging.cpp`'s compile-time-gated `DUETOS_KERNEL_HAS_ENDBR` IBT enablement path) refuse IBT when the audit finds a miss, and `IdtSetGate` / `IdtSetUserGate` refuse a handler without one.
+Every ring-0 entry the CPU reaches by a far transfer now opens with ENDBR64: all 256 IDT stubs and `nt_syscall_entry` already did, `linux_syscall_entry` (the LSTAR target) did not. `CetAuditKernelEntryLandingPads` (kernel/arch/x86_64/cet.cpp) checks all of them, `CetSelfTest` asserts the audit at boot (updated to 260 targets once `cstar_compat_syscall_entry` landed; originally 259), `CetEnable` (and `mm/paging.cpp`'s compile-time-gated `DUETOS_KERNEL_HAS_ENDBR` IBT enablement path) refuse IBT when the audit finds a miss, and `IdtSetGate` / `IdtSetUserGate` refuse a handler without one.
 
 The kernel stays on `-fcf-protection=none` and `CetEnable` keeps no caller. Ruled out for now:
 - Flipping `-fcf-protection=branch` (+ `DUETOS_KERNEL_HAS_ENDBR`): the Rust leaf crates are built without `-Zcf-protection`, so a C++ indirect call into Rust has no landing pad and IBT would #CP; the flag alone only adds 4 bytes per function with nothing enforcing it.
@@ -18660,3 +18660,12 @@ Retain `sched::WorkPool` (`kernel/sched/workpool.{h,cpp}`) as a documented, lock
 Rejected:
 - Deleting `WorkPool`: breaks the `percpu-counter` SMP self-test and removes a tested, lockdep-verified SMP work-queue primitive.
 - Wiring an unrelated production consumer (e.g. `klog-persist` offload) inside L31: expands blast radius outside the lane's owned files.
+
+### Compat-mode SYSCALL (`IA32_CSTAR`) routes to a KPTI-safe `-ENOSYS` refuse stub (2026-12-21, FIX-cstar-compat-syscall)
+
+Reproduced live on AMD Ryzen 7 255 KVM (`cstar-red1`, `77eee7ebe`): with `IA32_CSTAR` left at 0, a ring-3 far jump to `kUserCode32Selector` (`0x3B`) followed by `syscall` entered CPL0 at RIP 0 and halted with `#DF` (`vector=0x8`, `err=0x0`, `rip=0x0`). `kernel/arch/x86_64/cstar_entry.S` now provides `cstar_compat_syscall_entry` in `.entry.text`: it opens with `endbr64`, executes `swapgs`, switches CR3 to the kernel root using only the KPTI entry-area slots (`KPTI_GS_SCRATCH`, `KPTI_GS_CNT_SYSCALL`, `CR3_ROOT_PCID_CLEAR`) when `g_kpti_active != 0`, fences with `lfence`, switches RSP to `PerCpu::kernel_rsp`, clears `RFLAGS.NT` (`btr r11, 14`) before pushing `r11`, zero-extends `ecx` to keep the saved RIP `< 2^32`, pushes an `iretq` frame to `0x3B` / `0x43`, loads `rax = -38` (`-ENOSYS`), and exits via `kpti_return_to_user` (KPTI on) or `swapgs; iretq` (KPTI off). `IA32_SFMASK` in both `linux::SyscallInit` (`syscall.cpp`) and `ProgramSyscallMsrsForCurrentCpu` (`smp.cpp`) now also clears `NT` (bit 14, `1u << 14`): live AMD KVM `cstar-red2` (`970a381ed`) reproduced a fatal CPL0 `#GP(0)` panic (`rflags=0x14046 [PF|ZF|NT|RF]`, `rip=cstar_compat_syscall_entry+0x4d`) on KPTI-off and a ring-3 `#GP` kill on KPTI-on when `NT=1` entered `syscall`, while non-canonical `RSP=0x0001000000000000` cleanly zero-extended to 32 bits (`zext32`) on `iretq` to compat mode. It is programmed in `linux::SyscallInit` (`syscall.cpp`) and `ProgramSyscallMsrsForCurrentCpu` (`smp.cpp`), saved/restored across S3 at `AcpiWakeContext::cstar` (offset 128, struct size 136) in `acpi_wakeup.{h,S,cpp}`, audited by `CetAuditKernelEntryLandingPads` (260 targets), and verified on heal in `runtime_checker.cpp::HealSyscallMsrs`.
+
+Rejected:
+- Returning via `sysret`: DuetOS's GDT order does not match `STAR[63:48]` selector arithmetic.
+- Dispatching compat-mode `syscall` through `LinuxSyscallDispatch`: DuetOS does not expose a 32-bit Linux `syscall` ABI; unconditionally refusing with `-ENOSYS` matches `!CONFIG_IA32_EMULATION` `ignore_sysret` and avoids building a TrapFrame or calling C code on the cold refuse path.
+- Conditioning the `IA32_CSTAR` write on `CpuVendorIsAmd()`: `IA32_CSTAR` is architectural when `CPUID.80000001H:EDX[11]` is set (matching `LSTAR`/`STAR`/`SFMASK`), and `runtime_checker.cpp` already reads and writes `0xC0000083` unconditionally on all x86_64 CPUs.

@@ -125,8 +125,11 @@ u64 SpawnPeFile  (const char* name, const u8* pe_bytes,  u64 pe_len,  ...);  // 
   Win32 process that executes it in 64-bit mode gets -ENOSYS and no
   handler runs (`arch::SyscallInstrAbiPermitted`), so native code and the
   Win32 DLLs use `int 0x80`
-  (`tools/test/test-win32-dll-no-syscall-instr-contract.py`). GAP:
-  compat-mode SYSCALL (IA32_CSTAR, AMD only) has no entry; see Roadmap.
+  (`tools/test/test-win32-dll-no-syscall-instr-contract.py`). Compat-mode
+  SYSCALL (`IA32_CSTAR`, AMD; Intel raises `#UD`) routes to
+  `cstar_compat_syscall_entry` (`arch/x86_64/cstar_entry.S`), which
+  switches stacks KPTI-safely and unconditionally returns `-ENOSYS` via
+  `iretq` to `0x3B` / `0x43`.
 - **`SpawnPeFile`** loads a PE/COFF image via the v0 PE loader. It
   pre-loads the standard Win32 DLL set into the new AS before `PeLoad`
   runs so `ResolveImports` can consult their export tables.
