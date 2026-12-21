@@ -11,7 +11,7 @@
  *     - its own recursive `sched::Mutex` (tagged `kLockClassFat32`),
  *     - its own tear-free seqlock lock-owner breadcrumb `(tid, acquire_rip)`,
  *     - its own direct-mapped 4 KiB I/O staging buffer `io_scratch[4096]`,
- *     - its own single-sector FAT cache with atomic generation invalidation,
+ *     - its own one-window (4 KiB) FAT cache with atomic generation invalidation,
  *     - its own free-cluster allocation rover hint.
  *   A separate tiny `g_mount_table_mutex` (`Fat32MountGuard`,
  *   `kLockClassFat32Mount`) and `g_mount_lock.io_scratch[4096]` protect ONLY
@@ -101,7 +101,7 @@ constinit u32 g_volume_count = 0;
 constinit u64 g_next_mount_incarnation = 0;
 #endif
 
-// Per-volume single-entry FAT sector cache. Protected for writes by that
+// Per-volume cache of one FAT window (ReadFatWindow). Protected for writes by that
 // volume's mutex; invalidated in O(1) via an atomic generation counter so
 // mount/format/shutdown paths can drop stale entries without taking the
 // volume mutex.
@@ -112,7 +112,8 @@ struct FatSectorCache
     u64 mount_incarnation = 0;
     u32 block_handle = 0;
     u32 block_generation = 0;
-    u64 lba = 0;
+    u64 first = 0;   // offset in the FAT of the first cached sector
+    u32 sectors = 0; // cached sectors
     u32 sector_bytes = 0;
     u8 data[internal::kScratchBytes] = {};
 };
@@ -614,37 +615,34 @@ bool ReadFatRaw(const Volume& v, u32 cluster, u32* out)
     // from data sectors: refuse it instead (mirrors WriteFatEntry).
     if (sec_off >= v.fat_size_sectors)
         return false;
-    const u64 lba = v.reserved_sectors + sec_off;
 
     VolumeLockState& state = g_volume_locks[ResolveVolumeSlot(&v)];
     FatSectorCache& cache = state.fat_cache;
     const u64 cur_gen = AtomicLoadAcquire(&cache.gen);
 
     if (cache.cached_gen == cur_gen && cache.mount_incarnation == v.mount_incarnation &&
-        cache.block_handle == v.block_handle && cache.block_generation == v.block_generation && cache.lba == lba &&
-        cache.sector_bytes == v.bytes_per_sector)
+        cache.block_handle == v.block_handle && cache.block_generation == v.block_generation &&
+        cache.sector_bytes == v.bytes_per_sector && sec_off >= cache.first && sec_off - cache.first < cache.sectors)
     {
-        *out = LeU32(cache.data + byte_in_sec) & 0x0FFFFFFFu;
+        *out = LeU32(cache.data + (sec_off - cache.first) * v.bytes_per_sector + byte_in_sec) & 0x0FFFFFFFu;
         return true;
     }
 
-    if (VolumeBlockRead(v, lba, 1, state.io_scratch) != 0)
+    u64 first = 0;
+    const u32 sectors = ReadFatWindow(v, sec_off, state.io_scratch, &first);
+    if (sectors == 0)
         return false;
 
-    const u32 cache_bytes = (v.bytes_per_sector <= kScratchBytes) ? v.bytes_per_sector : kScratchBytes;
-#ifdef DUETOS_HOST_TEST
-    std::memcpy(cache.data, state.io_scratch, cache_bytes);
-#else
-    memcpy(cache.data, state.io_scratch, cache_bytes);
-#endif
+    CopyBytes(cache.data, state.io_scratch, u64(sectors) * v.bytes_per_sector);
     cache.mount_incarnation = v.mount_incarnation;
     cache.block_handle = v.block_handle;
     cache.block_generation = v.block_generation;
-    cache.lba = lba;
+    cache.first = first;
+    cache.sectors = sectors;
     cache.sector_bytes = v.bytes_per_sector;
-    cache.cached_gen = (cache_bytes == v.bytes_per_sector && AtomicLoadAcquire(&cache.gen) == cur_gen) ? cur_gen : 0u;
+    cache.cached_gen = AtomicLoadAcquire(&cache.gen) == cur_gen ? cur_gen : 0u;
 
-    *out = LeU32(state.io_scratch + byte_in_sec) & 0x0FFFFFFFu;
+    *out = LeU32(cache.data + (sec_off - first) * v.bytes_per_sector + byte_in_sec) & 0x0FFFFFFFu;
     return true;
 }
 

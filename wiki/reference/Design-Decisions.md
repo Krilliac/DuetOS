@@ -18979,3 +18979,12 @@ Rejected:
 - Retiring the old record first: a cut leaves neither name.
 - Letting `Fat32RenameAtPath` take folders: the Linux and Win32 rename calls use it and check only two paths, so a program could prepare a tree and move it over protected paths. They stay refused until they check every entry.
 - Carrying on after the device failed both the move and its undo: two records own one folder, and deleting either empties the other. The volume turns read-only until it is mounted again.
+
+### FAT32 file data is staged in a heap block of up to 64 KiB (2026-12-21, a-fat32)
+
+Reads used one disk command per 4 KiB. Clusters that are adjacent on disk are now read with one command of up to 64 KiB, through a heap block that lives as long as the call (`StagingBuffer`), with the 4 KiB volume scratch as the fallback when the heap is full. The FAT cache holds a 4 KiB window instead of one sector.
+
+Rejected:
+- Reading straight into the caller's buffer: saves one memory copy, but a stack or vmap buffer is bounced by the block layer anyway, and an odd address would go to AHCI, whose data address must be even.
+- A permanent 64 KiB buffer per volume: 1 MiB of static memory for 16 slots, almost always idle.
+- Commands over 64 KiB: that is the block layer's bounce size and what the NVMe driver stages in one command; the gain beyond it is small.

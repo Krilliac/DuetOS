@@ -31,7 +31,7 @@ struct Commands
 {
     u64 all = 0;
     u64 data = 0;    // commands that touch the data area
-    u64 longest = 0; // sectors in the longest one
+    u64 longest = 0; // sectors in the longest of those
 };
 
 template <typename Fn> Commands Count(Fn&& fn)
@@ -45,7 +45,9 @@ template <typename Fn> Commands Count(Fn&& fn)
     for (const auto& [lba, count] : g_disk.read_trace)
     {
         ++c.all;
-        c.data += lba >= data_start ? 1u : 0u;
+        if (lba < data_start)
+            continue;
+        ++c.data;
         c.longest = std::max(c.longest, u64{count});
     }
     return c;
@@ -68,7 +70,7 @@ bool Collect(const u8* data, u64 len, void* ctx)
 
 void Report(const char* what, u32 spc, u64 bytes, const Commands& c)
 {
-    std::printf("%-14s %2u KiB clusters: %llu read commands for %llu KiB (%llu in the data area)\n", what, spc / 2u,
+    std::printf("%-14s %3u sectors per cluster: %llu read commands for %llu KiB (%llu in the data area)\n", what, spc,
                 static_cast<unsigned long long>(c.all), static_cast<unsigned long long>(bytes / 1024u),
                 static_cast<unsigned long long>(c.data));
 }
@@ -82,6 +84,8 @@ void ContiguousFileTakesOneCommandPerRun(u32 spc)
     DirEntry e{};
     REQUIRE(Fat32LookupPath(v, "BIG.BIN", &e));
 
+    // The FAT comes in 4 KiB windows, each good for 1024 clusters.
+    const u64 fat = spc == 1u ? 3u : 1u;
     std::vector<u8> got(want.size());
     internal::Fat32InvalidateFatCache(v);
     Commands c = Count([&] { EXPECT_EQ(Fat32ReadFile(v, &e, got.data(), got.size()), static_cast<i64>(got.size())); });
@@ -89,7 +93,7 @@ void ContiguousFileTakesOneCommandPerRun(u32 spc)
     EXPECT_TRUE(got == want);
     // 16 runs of 64 KiB, plus the directory record it checks the entry against.
     EXPECT_TRUE(c.data <= 17u);
-    EXPECT_TRUE(c.all <= 19u);
+    EXPECT_TRUE(c.all <= 17u + fat);
 
     std::fill(got.begin(), got.end(), u8{0});
     internal::Fat32InvalidateFatCache(v);
@@ -97,7 +101,7 @@ void ContiguousFileTakesOneCommandPerRun(u32 spc)
     Report("Fat32ReadAt", spc, got.size(), c);
     EXPECT_TRUE(got == want);
     EXPECT_TRUE(c.data <= 16u);
-    EXPECT_TRUE(c.all <= 17u);
+    EXPECT_TRUE(c.all <= 16u + fat);
 
     StreamSink sink;
     internal::Fat32InvalidateFatCache(v);
@@ -106,7 +110,7 @@ void ContiguousFileTakesOneCommandPerRun(u32 spc)
     EXPECT_TRUE(sink.bytes == want);
     EXPECT_TRUE(sink.longest <= 4096u); // the callback contract (fat32.h)
     EXPECT_TRUE(c.data <= 16u);
-    EXPECT_TRUE(c.all <= 17u);
+    EXPECT_TRUE(c.all <= 16u + fat);
 
     // A syscall-sized read in the middle of the file is one command.
     c = Count([&] { EXPECT_EQ(Fat32ReadAt(v, &e, 512u * 1024u, got.data(), 65536u), i64{65536}); });

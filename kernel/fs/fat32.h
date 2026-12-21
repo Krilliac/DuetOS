@@ -399,7 +399,8 @@ i64 Fat32ListDirWindowAtSlot(const Volume* v, u32 first_cluster, u64 dir_slot_po
 /// the number of bytes actually written (0..file.size_bytes), or
 /// -1 on any I/O failure. Safe to call with max==0 (trivially
 /// returns 0). Follows the cluster chain through the FAT; no
-/// caching, no prefetch — a fresh BlockDeviceRead per cluster.
+/// caching, no prefetch. Clusters that are adjacent on disk are
+/// read with one command per 64 KiB.
 ///
 /// Bounded: caps at 65536 clusters (256 MiB at 4 KiB cluster), so
 /// a corrupt chain that self-loops can't spin forever. Bounded
@@ -424,7 +425,8 @@ using ReadChunkCb = bool (*)(const u8* data, u64 len, void* ctx);
 /// Stream a file's contents in order, calling `cb` with chunks of at
 /// most 4 KiB, each starting at a 4 KiB boundary of its cluster (one
 /// chunk per cluster when clusters are 4 KiB or smaller; the last one
-/// is trimmed to the file's size). Good for piping to the console or
+/// is trimmed to the file's size). `cb` may call back into this
+/// driver on the same volume. Good for piping to the console or
 /// a network socket without needing to allocate a size-of-file
 /// buffer. Returns true on clean completion OR when cb stops the
 /// walk; false on I/O error.

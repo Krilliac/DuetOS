@@ -258,8 +258,9 @@ filenames from a corrupted directory.
 ## Cluster Walking
 
 Cluster chains are walked through the FAT (file allocation table) one
-link at a time, through a per-volume single-sector FAT cache
-(`internal::ReadFatLink`, `kernel/fs/fat32.cpp`). A link read has three
+link at a time, through a per-volume cache of one 4 KiB FAT window, 1024
+links (`internal::ReadFatLink`, `kernel/fs/fat32.cpp`; when the window cannot be
+read, the one sector that holds the link is tried alone). A link read has three
 outcomes: `Next` (a data cluster inside the volume), `End` (an
 end-of-chain mark, 0x0FFFFFF8..0x0FFFFFFF) and `Error`. `Error` covers a
 failed FAT sector read, a source cluster that is not a data cluster, and
@@ -307,11 +308,12 @@ bytes up to 260 MiB, 4 KiB up to 8 GiB, 8 KiB up to 16 GiB, 16 KiB up to
 The per-volume scratch is 4 KiB (`kScratchBytes`): one sector always fits, a
 cluster may not. **Never move cluster contents by `sectors_per_cluster`.**
 Every path that touches them takes `ClusterPiece`s, which cannot be larger
-than the scratch by construction (`NextClusterPiece`, `fat32_geometry.h`):
+than the buffer in use by construction (`NextClusterPiece`, `fat32_geometry.h`):
 
 | Path | Helper |
 |---|---|
-| `Fat32ReadFile`, `Fat32ReadAt`, `Fat32ReadFileStream`, `WalkDirChainFrom`, `SystemVolumeLookupRootFile` | `ReadClusterPiece` (reads only the sectors asked for) |
+| `Fat32ReadFile`, `Fat32ReadAt`, `Fat32ReadFileStream` | `ReadChain` (runs, see below) |
+| `WalkDirChainFrom`, `SystemVolumeLookupRootFile` | `ReadClusterPiece` (reads only the sectors asked for) |
 | create, append, `Fat32WriteInPlace`, `Fat32WriteAtPath` | `StoreInCluster` |
 | new file / directory clusters | `ZeroCluster` |
 | FAT links, directory records, the clean bit | one sector at a time |
@@ -339,6 +341,33 @@ reader of the format; its scratch is a 4 KiB heap block, so ASan traps any
 overrun. `test_fat32_geometry` walks `NextClusterPiece` over every sector and
 cluster size. `tools/test/installer-uefi-boot-smoke.sh` installs to a sparse
 20 GiB disk.
+
+## Runs: one command for adjacent clusters
+
+File data goes through a `StagingBuffer` (`fat32_internal.h`): the 4 KiB scratch
+for a transfer that fits, else one heap block of up to 64 KiB (`kRunBytes`) for
+the length of the call. Caller memory is never handed to a block driver: it may
+be outside the direct map, and an odd address is not a valid DMA address
+everywhere. When the heap is full the scratch is used again: more commands, the
+same result.
+
+**Reads.** `ReadChain` (`fat32_read.cpp`) is the one loop behind the three read
+calls. `ChainRunLength` extends a run while the next link is the adjacent
+cluster; every link is still checked by `ReadFatLink`, so a damaged chain is
+caught at the same cluster as before. A contiguous 1 MiB file is 16 data
+commands plus one per FAT window (4 KiB clusters: 1024 links); it was 256 plus
+one per FAT sector. A small `Fat32ReadAt` still transfers only the sectors that
+hold the bytes. `Fat32ReadFileStream` keeps its callback contract: at most one
+cluster and 4 KiB per call, and the callback may use the volume.
+
+| Read commands for 1 MiB, contiguous | 512 B clusters | 4 KiB | 16 KiB | 64 KiB |
+|---|---|---|---|---|
+| before | 2065 | 259 | 257 | 257 |
+| now | 19 | 17 | 17 | 17 |
+
+(`Fat32ReadAt` with a cold FAT cache; `Fat32ReadFile` adds one for the directory
+record.) Host test: `test_fat32_read_runs` counts the commands and compares
+fragmented, damaged and unreadable files with a model, with and without heap.
 
 ## Geometry Validation & Foreign-FAT Read-Only Interop Mount
 
