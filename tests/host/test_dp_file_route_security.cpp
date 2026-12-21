@@ -844,6 +844,7 @@ class HandleOperation final
 } // namespace
 
 #include "dpfr_open_for_process.inc"
+#include "dpfr_file_write_cap_kind.inc"
 #include "dpfr_write_for_process_impl.inc"
 #include "dpfr_write_for_process.inc"
 #include "dpfr_write_at_for_process.inc"

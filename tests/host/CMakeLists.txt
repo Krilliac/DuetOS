@@ -10924,6 +10924,7 @@ host_kernel_function(dp_file_route_security fs/file_route.cpp "bool ParseRamVolP
 host_kernel_function(dp_file_route_security fs/file_route.cpp "bool ParseNtfsPath" dpfr_parse_ntfs_path)
 host_kernel_function(dp_file_route_security fs/file_route.cpp "bool AllowRenameEndpoints" dpfr_allow_rename_endpoints)
 host_kernel_function(dp_file_route_security fs/file_route.cpp "u64 OpenForProcess" dpfr_open_for_process)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "bool FileWriteKindRequiresFsWriteCap" dpfr_file_write_cap_kind)
 host_kernel_function(dp_file_route_security fs/file_route.cpp "static u64 WriteForProcessImpl" dpfr_write_for_process_impl)
 host_kernel_function(dp_file_route_security fs/file_route.cpp "u64 WriteForProcess" dpfr_write_for_process)
 host_kernel_function(dp_file_route_security fs/file_route.cpp "u64 WriteAtForProcess" dpfr_write_at_for_process)
