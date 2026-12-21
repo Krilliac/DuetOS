@@ -10413,6 +10413,20 @@ add_host_test(sched_hung_task_stdin_exempt)
 target_compile_definitions(test_sched_hung_task_stdin_exempt PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(sched_hung_task_stdin_exempt sched/sched.cpp "u64 SchedSnapshotBlockedTasks" sched_snapshot_blocked)
 
+# KERNEL.FIX is rewritten by the 1 Hz tick only when the journal changed,
+# including the audited bit (real journal + sink over an in-memory FAT32).
+if(NOT MSVC)
+add_host_test(fix_journal_dirty_skip)
+target_compile_definitions(test_fix_journal_dirty_skip PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_fix_journal_dirty_skip
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/diag/fix_journal.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/diag/fix_journal_persist.cpp"
+)
+target_compile_options(test_fix_journal_dirty_skip PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
 # L10b (flock-noop): pure fs/locks rules + OFD final-release hook + TSan, plus
 # handler-level DoFlock / DoFcntl / linux_file_locks.cpp compiled verbatim.
 add_host_test(linux_file_locks)
