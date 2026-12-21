@@ -18,6 +18,7 @@
 #include "core/boot_safety_policy.h"
 #include "drivers/gpu/bochs_vbe.h"
 #include "drivers/gpu/gpu.h"
+#include "drivers/gpu/modeset_bochs.h"
 #endif
 
 namespace duetos::drivers::gpu
@@ -124,64 +125,53 @@ void SyncVirtualConnectorFromScanout()
 }
 
 #ifndef DUETOS_HOST_TEST
-struct BochsVbeCache
+constinit BochsVbeState g_bochs_vbe{};
+
+// The device side of modeset_bochs.h. Confirms a Bochs PCI display device
+// (0x1234) through GpuSnapshot() before anything touches legacy ports
+// 0x1CE/0x1CF, so non-Bochs hardware never sees them.
+struct KernelBochsBackend
 {
-    bool probed = false;
-    bool available = false;
-    u16 max_xres = 0u;
-    u16 max_yres = 0u;
-    u64 lfb_phys = 0ull;
-    u64 lfb_size = 0ull;
+    static bool ModesetBlocked() { return ::duetos::core::BootIsSafeMode() || ::duetos::core::BootNoModeset(); }
+
+    static BochsPciBar FindPci()
+    {
+        GpuInfo g{};
+        for (u64 i = 0; GpuSnapshot(i, &g); ++i)
+        {
+            if (g.vendor_id == kVendorQemuBochs)
+                return BochsPciBar{BochsPciStatus::kFound, g.mmio_phys, g.mmio_size};
+        }
+        return BochsPciBar{BochsPciStatus::kAbsent, 0ull, 0ull};
+    }
+
+    static VbeCaps QueryCaps() { return VbeQuery(); }
+
+    static BochsFramebuffer Framebuffer()
+    {
+        const auto fb = ::duetos::drivers::video::FramebufferGet();
+        return BochsFramebuffer{fb.phys, fb.width, fb.height, fb.pitch};
+    }
+
+    static bool SetMode(u16 width, u16 height) { return VbeSetMode(width, height, 32u); }
+
+    static bool Rebind(u64 phys, u32 width, u32 height, u32 pitch)
+    {
+        return ::duetos::drivers::video::FramebufferRebind(phys, width, height, pitch, 32u);
+    }
+
+    static void EnableWriteCombining() { (void)::duetos::drivers::video::FramebufferEnableWriteCombining(); }
+    static void DropComposeBuffers() { ::duetos::drivers::video::FramebufferDropComposeBuffers(); }
+    static void Log(const char* line) { arch::SerialWrite(line); }
 };
 
-constinit BochsVbeCache g_bochs_vbe{};
-
-// Probe QEMU Bochs VBE once and cache capabilities. Confirm a Bochs PCI
-// display device (0x1234) is present via GpuSnapshot() first so non-Bochs
-// hardware never touches legacy ports 0x1CE/0x1CF, and VbeQuery() (which
+// Probe QEMU Bochs VBE once and cache capabilities, so VbeQuery() (which
 // toggles GETCAPS and drops the compositor snapshot) never runs inside
 // per-frame Settings Draw() polls.
-const BochsVbeCache& ProbeBochsVbeOnce()
+const BochsVbeState& ProbeBochsVbeOnce()
 {
-    if (g_bochs_vbe.probed)
-        return g_bochs_vbe;
-    g_bochs_vbe.probed = true;
-
-    if (::duetos::core::BootIsSafeMode() || ::duetos::core::BootNoModeset())
-        return g_bochs_vbe;
-
-    bool found_bochs = false;
-    u64 bar0_phys = 0ull;
-    u64 bar0_size = 0ull;
-    GpuInfo g{};
-    for (u64 i = 0; GpuSnapshot(i, &g); ++i)
-    {
-        if (g.vendor_id == kVendorQemuBochs)
-        {
-            found_bochs = true;
-            bar0_phys = g.mmio_phys;
-            bar0_size = g.mmio_size;
-            break;
-        }
-    }
-    if (!found_bochs)
-        return g_bochs_vbe;
-
-    const VbeCaps caps = VbeQuery();
-    if (!caps.present || caps.max_bpp < 32u)
-        return g_bochs_vbe;
-
-    const auto fb = ::duetos::drivers::video::FramebufferGet();
-    const u64 lfb_phys = (fb.phys != 0ull) ? fb.phys : bar0_phys;
-    if (lfb_phys == 0ull)
-        return g_bochs_vbe;
-
-    g_bochs_vbe.available = true;
-    g_bochs_vbe.max_xres = caps.max_xres;
-    g_bochs_vbe.max_yres = caps.max_yres;
-    g_bochs_vbe.lfb_phys = lfb_phys;
-    g_bochs_vbe.lfb_size = bar0_size;
-    return g_bochs_vbe;
+    KernelBochsBackend backend;
+    return BochsProbe(backend, g_bochs_vbe);
 }
 #endif
 
@@ -227,7 +217,7 @@ DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
 #ifndef DUETOS_HOST_TEST
     // Warm the one-shot Bochs VBE cache before taking GpuDomainScope because
     // ProbeBochsVbeOnce() queries GpuSnapshot() which acquires the GPU domain.
-    const BochsVbeCache& bochs = ProbeBochsVbeOnce();
+    const BochsVbeState& bochs = ProbeBochsVbeOnce();
 #endif
 
     // Held across the scanout reset, the framebuffer rebind and the
@@ -249,64 +239,13 @@ DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
 #ifndef DUETOS_HOST_TEST
     if (!virtio_ready && bochs.available)
     {
-        if (width == 0u || height == 0u || width > 0xFFFFu || height > 0xFFFFu ||
-            (bochs.max_xres != 0u && width > bochs.max_xres) || (bochs.max_yres != 0u && height > bochs.max_yres))
-        {
-            arch::SerialWrite("[modeset] bochs-vbe: requested mode outside controller caps\n");
-            return DisplaySetModeResult::kFailed;
-        }
-        const u64 pitch64 = static_cast<u64>(width) * 4ull;
-        const u64 bytes64 = pitch64 * static_cast<u64>(height);
-        if (pitch64 > 0xFFFFFFFFull || (bochs.lfb_size != 0ull && bytes64 > bochs.lfb_size))
-        {
-            arch::SerialWrite("[modeset] bochs-vbe: requested mode exceeds VRAM aperture\n");
-            return DisplaySetModeResult::kFailed;
-        }
+        KernelBochsBackend backend;
+        bool mode_changed = false;
+        const DisplaySetModeResult res = BochsApplyMode(backend, g_bochs_vbe, width, height, &mode_changed);
+        if (res != DisplaySetModeResult::kApplied)
+            return res;
 
-        const auto fb = ::duetos::drivers::video::FramebufferGet();
-        const u32 prev_width = fb.width;
-        const u32 prev_height = fb.height;
-        const u32 prev_pitch = fb.pitch;
-        const u64 lfb_phys = (fb.phys != 0ull) ? fb.phys : bochs.lfb_phys;
-        if (prev_width == width && prev_height == height)
-        {
-            SyncVirtualConnectorFromScanout();
-            DisplayTopologyManager& mgr = DisplayTopologyGlobal();
-            const u32 primary = DisplayTopologyGetSnapshot(mgr).primary_index;
-            if (primary != kDisplayInvalidConnector)
-                RefreshConnectorSignalPlan(mgr, primary, 0ull, /*update_hpd_ms=*/false);
-            return DisplaySetModeResult::kApplied;
-        }
-
-        if (!VbeSetMode(static_cast<u16>(width), static_cast<u16>(height), 32u))
-        {
-            if (prev_width > 0u && prev_height > 0u && prev_width <= 0xFFFFu && prev_height <= 0xFFFFu &&
-                VbeSetMode(static_cast<u16>(prev_width), static_cast<u16>(prev_height), 32u))
-            {
-                (void)::duetos::drivers::video::FramebufferRebind(lfb_phys, prev_width, prev_height, prev_pitch, 32u);
-                ::duetos::drivers::video::FramebufferDropComposeBuffers();
-                return DisplaySetModeResult::kRecoveredPrior;
-            }
-            return DisplaySetModeResult::kFailed;
-        }
-
-        const u32 new_pitch = static_cast<u32>(pitch64);
-        if (!::duetos::drivers::video::FramebufferRebind(lfb_phys, width, height, new_pitch, 32u))
-        {
-            arch::SerialWrite("[modeset] bochs-vbe: framebuffer rebind failed, restoring prior mode\n");
-            if (prev_width > 0u && prev_height > 0u && prev_width <= 0xFFFFu && prev_height <= 0xFFFFu &&
-                VbeSetMode(static_cast<u16>(prev_width), static_cast<u16>(prev_height), 32u))
-            {
-                (void)::duetos::drivers::video::FramebufferRebind(lfb_phys, prev_width, prev_height, prev_pitch, 32u);
-                ::duetos::drivers::video::FramebufferDropComposeBuffers();
-                return DisplaySetModeResult::kRecoveredPrior;
-            }
-            return DisplaySetModeResult::kFailed;
-        }
-
-        (void)::duetos::drivers::video::FramebufferEnableWriteCombining();
-        ::duetos::drivers::video::FramebufferDropComposeBuffers();
-        if (!DpmsReapply())
+        if (mode_changed && !DpmsReapply())
             arch::SerialWrite(
                 "[modeset] DPMS low-power state refused after bochs-vbe modeset; bookkeeper reset to On\n");
 
@@ -315,10 +254,13 @@ DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
         const u32 primary = DisplayTopologyGetSnapshot(mgr).primary_index;
         if (primary != kDisplayInvalidConnector)
         {
-            (void)DisplayTopologySetConnectorMode(&mgr, primary, static_cast<u16>(width), static_cast<u16>(height),
-                                                  kDisplayFallbackRefreshMhz);
+            if (mode_changed)
+                (void)DisplayTopologySetConnectorMode(&mgr, primary, static_cast<u16>(width), static_cast<u16>(height),
+                                                      kDisplayFallbackRefreshMhz);
             RefreshConnectorSignalPlan(mgr, primary, 0ull, /*update_hpd_ms=*/false);
         }
+        if (!mode_changed)
+            return DisplaySetModeResult::kApplied; // already there
 
         arch::SerialWrite("[modeset] bochs-vbe resolution changed to ");
         arch::SerialWriteHex(width);
