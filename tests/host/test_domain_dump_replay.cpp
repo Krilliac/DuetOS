@@ -138,7 +138,8 @@ int main()
 
     // Each retained record replays as exactly itself: one END marker each,
     // and the leftover tail of the evicted long record is gone.
-    EXPECT_EQ(Occurrences(g_serial, "=== DUETOS DOMAIN DUMP END ==="), size_t{duetos::security::kRecentDumpRingCapacity});
+    EXPECT_EQ(Occurrences(g_serial, "=== DUETOS DOMAIN DUMP END ==="),
+              size_t{duetos::security::kRecentDumpRingCapacity});
     EXPECT_EQ(Occurrences(g_serial, "BEGIN ==="), size_t{duetos::security::kRecentDumpRingCapacity});
     EXPECT_EQ(Occurrences(g_serial, long_name), size_t{duetos::security::kRecentDumpRingCapacity - 1});
 

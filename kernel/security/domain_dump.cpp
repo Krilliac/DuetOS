@@ -242,6 +242,10 @@ void EndDomainDump()
     }
     DumpEmit("=== DUETOS DOMAIN DUMP END ===\n\n");
 
+    // The replay prints the body as a C string and the slot is reused, so
+    // end it here. RecordAppend keeps length below the capacity.
+    g_active->body[g_active->length] = '\0';
+
     // Bump the ring cursor before clearing g_active so a shell
     // walker that races with us either sees the prior set of
     // records or the new one — never a half-finalised record.
