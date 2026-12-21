@@ -112,7 +112,8 @@ static u32 BuildOptionsWithAccEcn(const Tcb& t, u8 flags, u8* opts, u32 opt_budg
         opts[i++] = kOptSackPermitted;
         opts[i++] = 2;
     }
-    if (t.peer_supports_timestamps || syn)
+    // Offered on our SYN; on a SYN+ACK and later only when the peer offered it too (RFC 7323 3.2).
+    if (t.peer_supports_timestamps || (syn && (flags & kFlagAck) == 0))
     {
         // 12-byte timestamp option, NOP+NOP-padded.
         opts[i++] = kOptNop;
@@ -1396,6 +1397,36 @@ static void NoteKeepAliveActivity(Tcb& t)
     t.keepalive_deadline = NowTicks() + MsToTicks(kKeepAliveIdleMs);
 }
 
+// Active open: settle every option the peer's SYN (or SYN+ACK) carries. Options are decided here once; a later segment
+// can no longer switch one on, which would change the size of segments already queued for retransmit.
+static void AbsorbPeerSynOptions(Tcb& t, const ParsedOptions& po)
+{
+    t.peer_supports_timestamps = po.has_timestamp;
+    if (po.has_timestamp)
+    {
+        t.ts_recent = po.tsval;
+        t.ts_recent_age_ticks = NowTicks();
+    }
+    t.peer_supports_wscale = po.has_wscale;
+    t.snd_wscale = po.has_wscale ? po.wscale : 0;
+    t.peer_supports_sack = po.sack_permitted;
+    if (po.mss > 0)
+    {
+        constexpr u16 kMinPeerMss = 536;
+        u16 clamped = (po.mss < t.mss_send) ? po.mss : t.mss_send;
+        if (clamped < kMinPeerMss)
+            clamped = kMinPeerMss;
+        t.mss_send = clamped;
+    }
+}
+
+// RFC 9293 3.10.7.3 / 3.10.7.4: an ACK that does not acknowledge our SYN belongs to some other incarnation of the
+// connection. Tell its sender with <SEQ=SEG.ACK><CTL=RST> and leave our half-open TCB alone.
+static void ResetUnacceptableHandshakeAck(Tcb& t, u32 ack)
+{
+    SendSegment(t, kFlagRst, ack, 0, nullptr, 0);
+}
+
 void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len, u8 ip_ecn,
                     bool* out_woke_accept)
 {
@@ -1474,20 +1505,18 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
     // SYN_SENT → ESTABLISHED on SYN+ACK.
     if (t.state == State::SynSent)
     {
-        if ((flags & kFlagSyn) != 0 && (flags & kFlagAck) != 0 && AckInWindow(ack, t.snd_una, t.snd_nxt))
+        // Our SYN is the only thing in flight, so SND.NXT is the one valid acknowledgement.
+        if ((flags & kFlagAck) != 0 && ack != t.snd_nxt)
+        {
+            ResetUnacceptableHandshakeAck(t, ack);
+            return;
+        }
+        if ((flags & kFlagSyn) != 0 && (flags & kFlagAck) != 0)
         {
             t.peer_mac = peer_mac;
-            if (po.has_timestamp)
-            {
-                t.peer_supports_timestamps = true;
-                t.ts_recent = po.tsval;
-                t.ts_recent_age_ticks = NowTicks();
-            }
+            AbsorbPeerSynOptions(t, po);
             t.irs = seq;
             t.rcv_nxt = seq + 1;
-            t.peer_supports_wscale = po.has_wscale;
-            t.snd_wscale = po.has_wscale ? po.wscale : 0;
-            t.peer_supports_sack = po.sack_permitted;
             // RFC 9768 §3.1.2 Table 2 + RFC 3168 §6.1.1 fallback:
             //   - AccECN SYN-ACK (010/011/100/110) -> AccECN mode
             //   - Classic ECN SYN-ACK (001: ECE=1, CWR=0, AE=0) -> Classic ECN
@@ -1504,14 +1533,6 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
                 t.ecn_ok = (flags & kFlagEce) != 0 && (flags & kFlagCwr) == 0 && (tcp[12] & kTcpFlagAe) == 0;
                 t.accecn.mode = t.ecn_ok ? AccEcnMode::Classic : AccEcnMode::Off;
                 t.accecn.handshake = AccEcnHandshake::Established;
-            }
-            if (po.mss > 0)
-            {
-                constexpr u16 kMinPeerMss = 536;
-                u16 clamped = (po.mss < t.mss_send) ? po.mss : t.mss_send;
-                if (clamped < kMinPeerMss)
-                    clamped = kMinPeerMss;
-                t.mss_send = clamped;
             }
             // Mark our SYN as acked.
             t.snd_una = ack;
@@ -1536,12 +1557,7 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
         {
             // Simultaneous open. Move to SYN_RCVD.
             t.peer_mac = peer_mac;
-            if (po.has_timestamp)
-            {
-                t.peer_supports_timestamps = true;
-                t.ts_recent = po.tsval;
-                t.ts_recent_age_ticks = NowTicks();
-            }
+            AbsorbPeerSynOptions(t, po);
             t.irs = seq;
             t.rcv_nxt = seq + 1;
             t.state = State::SynRcvd;
@@ -1572,9 +1588,10 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
 
     // Refresh peer MAC and timestamp state only after acceptability.
     t.peer_mac = peer_mac;
-    if (po.has_timestamp)
+    // RFC 7323 4.3 (2): only a segment at or below the left window edge, with a TSval that does not run backwards, moves
+    // TS.Recent. Taking it from an out-of-order segment would make PAWS drop the older segment that fills the gap.
+    if (po.has_timestamp && t.peer_supports_timestamps && SeqGeq(t.rcv_nxt, seq) && SeqGeq(po.tsval, t.ts_recent))
     {
-        t.peer_supports_timestamps = true;
         t.ts_recent = po.tsval;
         t.ts_recent_age_ticks = NowTicks();
     }
@@ -1583,7 +1600,12 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
     bool handshake_ack = false;
     if (t.state == State::SynRcvd)
     {
-        if ((flags & kFlagAck) != 0 && AckInWindow(ack, t.snd_una, t.snd_nxt))
+        if ((flags & kFlagAck) != 0 && ack != t.snd_nxt)
+        {
+            ResetUnacceptableHandshakeAck(t, ack);
+            return;
+        }
+        if ((flags & kFlagAck) != 0)
         {
             handshake_ack = true;
             if (t.accecn.mode == AccEcnMode::Accurate)

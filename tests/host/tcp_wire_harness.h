@@ -112,8 +112,8 @@ inline u16 TcpChecksum(Ipv4Address src_ip, Ipv4Address dst_ip, const u8* tcp, u3
 
 // Inject one peer -> host IPv4/TCP segment. `opts` length must be a multiple
 // of 4. The TCP checksum is filled so the stack's verification runs.
-inline void InjectTcp(Ipv4Address src_ip, u16 src_port, u16 dst_port, u32 seq, u32 ack, u8 flags, u16 window, const u8* opts,
-               u32 opts_len, const u8* payload, u32 payload_len, Ipv4Address dst_ip = kHostIp)
+inline void InjectTcp(Ipv4Address src_ip, u16 src_port, u16 dst_port, u32 seq, u32 ack, u8 flags, u16 window,
+                      const u8* opts, u32 opts_len, const u8* payload, u32 payload_len, Ipv4Address dst_ip = kHostIp)
 {
     std::vector<u8> f(14 + 20 + 20 + opts_len + payload_len, 0);
     for (u32 i = 0; i < 6; ++i)

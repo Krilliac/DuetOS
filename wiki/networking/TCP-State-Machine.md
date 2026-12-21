@@ -85,6 +85,15 @@ SYN_SENT ─SYN+ACK──> ESTABLISHED  <──ACK── ┘
 ```
 
 Simultaneous close: `FIN_WAIT_1` + peer FIN → `CLOSING` → `TIME_WAIT`.
+Simultaneous open: `SYN_SENT` + peer SYN → `SYN_RCVD` → `ESTABLISHED`.
+
+### Handshake acknowledgements
+
+Our SYN is the only thing in flight in `SYN_SENT` and `SYN_RCVD`, so the
+only acceptable acknowledgement is `ack == snd_nxt` (`iss + 1`). Any other
+ACK is answered with `<SEQ=SEG.ACK><CTL=RST>` and the half-open TCB is left
+as it was (RFC 9293 3.10.7.3 and 3.10.7.4). An old duplicate or a blind
+SYN+ACK therefore cannot open the connection.
 
 ### Close, the deferred FIN, and leaving the FIN states
 
@@ -243,7 +252,7 @@ silently.
 | Window scale (RFC 7323) | SYN | Yes — we advertise wscale=0, accept peer's. |
 | SACK-permitted (RFC 2018) | SYN | Yes — `peer_supports_sack` captured both sides; SACK blocks emitted from the OoO reassembly queue on every ACK that carries OoO state. |
 | SACK (RFC 2018 / RFC 6675) | Any non-SYN ACK | Yes, both directions — RX emits up to 4 blocks per ACK, most-recent-first; TX consumes inbound blocks into the per-segment `sacked` bits + the RFC 6675 hole scoreboard that drives pipe-based fast recovery (see Congestion control below). |
-| Timestamps (RFC 7323) | SYN, every seg | Yes — drives RTT estimation + PAWS. |
+| Timestamps (RFC 7323) | SYN, every seg | Yes — drives RTT estimation + PAWS. Settled in the handshake only: the option on a connection that did not negotiate it is ignored, and our SYN+ACK carries it only if the SYN did. `ts_recent` moves only for a segment at or below `rcv_nxt` whose TSval is not older (4.3), so reordered data is not mistaken for an old duplicate. |
 | ECN (RFC 3168) | SYN flag bits + IP TOS | Yes (negotiation **and** data plane) — connector sends SYN with ECE+CWR, listener echoes ECE; on `ecn_ok` connections data segments leave with ECT(0), an inbound CE mark schedules the ECE echo, and an inbound ECE halves cwnd through the CA hooks + announces CWR. AccECN (RFC 9768) is negotiated and carried too (see the `rfc9768 accecn` self-test). |
 
 The selftest covers the option-encoder/decoder round-trip and
