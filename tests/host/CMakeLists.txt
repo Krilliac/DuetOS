@@ -11389,8 +11389,13 @@ host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void WidgetTo
 host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void WidgetTooltipRender" sog_tooltip_render)
 
 # fx-shell review: a path chosen in the start menu or the Quick Launcher is split into the folder names Files walks
-# (kernel/apps/files_path.h); anything the breadcrumb cannot hold exactly is refused.
+# (kernel/apps/files_path.h); anything the breadcrumb cannot hold exactly is refused. The walk is the kernel's own
+# FilesOpenPath and its helpers, run over a fake volume served through duetfs_readdir.
 add_host_test(files_open_path)
+host_kernel_function(files_open_path apps/files.cpp "void RescanDuetFs" fop_rescan_duetfs)
+host_kernel_function(files_open_path apps/files.cpp "void EnterDriveRoot" fop_enter_drive_root)
+host_kernel_function(files_open_path apps/files.cpp "bool DuetFsEnter" fop_duetfs_enter)
+host_kernel_function(files_open_path apps/files.cpp "bool FilesOpenPath" fop_files_open_path)
 
 # fx-shell: static guard that the kernel still calls the pieces above (start routing and its input line, popup, dock,
 # stats, wallpaper, the shared overlay predicate, FilesOpenPath). Runs without a build.

@@ -6000,22 +6000,8 @@ void FilesSelfTest()
                 pass = false;
         }
     }
-    // A path chosen in the start menu or the Quick Launcher lands in its
-    // folder (the boot volume is seeded with /etc). A folder that does not
-    // exist leaves the view in the deepest one that does, and a path
-    // outside the drive leaves Files alone.
-    if (!FilesOpenPath("/duetfs/etc") || g_state.mode != Mode::DuetFs || g_state.duet_depth != 2 ||
-        g_state.duet_names[1][0] != 'e' || g_state.duet_names[1][1] != 't' || g_state.duet_names[1][2] != 'c' ||
-        g_state.duet_names[1][3] != '\0')
-        pass = false;
-    if (FilesOpenPath("/duetfs/etc/no-such-folder") || g_state.duet_depth != 2)
-        pass = false;
-    if (!FilesOpenPath("/duetfs") || g_state.duet_depth != 1)
-        pass = false;
     SwitchToRam();
     if (g_state.mode != Mode::Ramfs)
-        pass = false;
-    if (FilesOpenPath("/etc") || g_state.mode != Mode::Ramfs)
         pass = false;
 
     // Writable ramfs delete self-test:
@@ -6416,10 +6402,9 @@ void FilesSelfTest()
     g_self_test_passed = pass;
     if (pass)
     {
-        SerialWrite(
-            "[files] self-test OK (ramfs descend+back, mode toggle, fat32 subdir descent+back, "
-            "duetfs descend+back, open-path, ctx-dispatch, home/end, ext match, delete-disarm, f4-restore-noop, "
-            "widget-click, footer-refresh, typeahead, date-format, list-geometry round-trip)\n");
+        SerialWrite("[files] self-test OK (ramfs descend+back, mode toggle, fat32 subdir descent+back, "
+                    "duetfs descend+back, ctx-dispatch, home/end, ext match, delete-disarm, f4-restore-noop, "
+                    "widget-click, footer-refresh, typeahead, date-format, list-geometry round-trip)\n");
         SerialWrite("[files-selftest] PASS\n");
     }
     else

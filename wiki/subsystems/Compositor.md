@@ -620,9 +620,9 @@ ring is shared with the desktop gadget column so the two surfaces report
 the same CPU answer. The pill's right half was the README's "fps" until
 2026-12-21: a true number (`RenderFpsSample`) that reads as a fault on a
 compositor that only repaints on change. No chrome surface shows a frame
-rate now; `gfx stats` in the shell keeps the frame counters and bare
-`gfx` prints the present rate since the previous `gfx` (the sampler's
-one remaining caller).
+rate now; `gfx stats` in the shell keeps the frame counters and prints
+the present rate since the previous reading (the sampler's one
+remaining caller).
 
 The island's surface treatment follows its rounded outline
 (`taskbar_island.h`, shared with `tests/host/test_shell_chrome_layout.cpp`):

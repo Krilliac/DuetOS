@@ -71,10 +71,11 @@ using duetos::drivers::video::ConsoleWrite;
 using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
 
-// Present-rate window for the bare `gfx` readout. It has to outlive one
+// Present-rate window for the `gfx stats` readout. It has to outlive one
 // command (RenderFpsSample refuses a window shorter than a second), and
-// more than one shell can run `gfx`, so a leaf spinlock guards it. Nothing
-// is called with the lock held but the sampler's integer arithmetic.
+// more than one shell can run the command, so a leaf spinlock guards it.
+// Nothing is called with the lock held but the sampler's integer
+// arithmetic.
 constinit ::duetos::sync::SpinLock g_gfx_rate_lock{};
 constinit ::duetos::drivers::video::RenderFpsWindow g_gfx_rate_window{};
 
@@ -220,9 +221,10 @@ void CmdGpu()
 
 void CmdGfxStats()
 {
-    // Read-only frame counters: no address, pixel or device content.
-    // The one format source for `gfx stats` and the head of `gfx`;
-    // tools/test/gfx-frames-clean-smoke.sh parses these two lines.
+    // Frame counters and the present rate: no address, pixel or device
+    // content. The one format source for `gfx stats` and the head of
+    // `gfx`; tools/test/gfx-frames-clean-smoke.sh parses the two counter
+    // lines by pattern, so lines may follow them.
     const auto rs = duetos::drivers::video::RenderStatsRead();
     ConsoleWriteln("Render stats (since boot)");
     ConsoleWrite("  frames composed:   ");
@@ -237,6 +239,30 @@ void CmdGfxStats()
     ConsoleWrite(" full=");
     WriteU64Dec(rs.frames_full);
     ConsoleWrite(")\n");
+
+    // Present rate since the previous reading (any shell's `gfx` or
+    // `gfx stats`). The desktop repaints on change, so a figure near zero
+    // on an idle desktop is the compositor doing nothing, not a slow
+    // machine; that is why it is printed here and not in the dock. The
+    // first call only seeds the window.
+    ::duetos::drivers::video::RenderFps rate{};
+    {
+        ::duetos::sync::SpinLockGuard guard(g_gfx_rate_lock);
+        rate = ::duetos::drivers::video::RenderFpsSample(g_gfx_rate_window, ::duetos::arch::TimerTicks(),
+                                                         static_cast<u32>(::duetos::arch::kTickFrequencyHz));
+    }
+    ConsoleWrite("  present rate:      ");
+    if (rate.valid)
+    {
+        WriteU64Dec(rate.fps_x10 / 10U);
+        ConsoleWriteChar('.');
+        WriteU64Dec(rate.fps_x10 % 10U);
+        ConsoleWriteln(" frames/s since the last reading");
+    }
+    else
+    {
+        ConsoleWriteln("n/a (read again in a second)");
+    }
 }
 
 void CmdGfx(u32 argc, char** argv)
@@ -500,30 +526,6 @@ void CmdGfx(u32 argc, char** argv)
     // RenderStatsReset). Reads as a one-shot snapshot, no
     // side effects.
     CmdGfxStats();
-    // Present rate since the previous `gfx`. The desktop repaints on
-    // change, so a figure near zero on an idle desktop is the compositor
-    // doing nothing, not a slow machine; that is why this lives here and
-    // not in the dock. The first call only seeds the window.
-    {
-        ::duetos::drivers::video::RenderFps rate{};
-        {
-            ::duetos::sync::SpinLockGuard guard(g_gfx_rate_lock);
-            rate = ::duetos::drivers::video::RenderFpsSample(g_gfx_rate_window, ::duetos::arch::TimerTicks(),
-                                                             static_cast<u32>(::duetos::arch::kTickFrequencyHz));
-        }
-        ConsoleWrite("  present rate:      ");
-        if (rate.valid)
-        {
-            WriteU64Dec(rate.fps_x10 / 10U);
-            ConsoleWriteChar('.');
-            WriteU64Dec(rate.fps_x10 % 10U);
-            ConsoleWriteln(" frames/s since the last `gfx`");
-        }
-        else
-        {
-            ConsoleWriteln("n/a (run `gfx` again in a second)");
-        }
-    }
     const auto rs = duetos::drivers::video::RenderStatsRead();
     if (rs.surface_pixels_total != 0)
     {
