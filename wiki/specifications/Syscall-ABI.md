@@ -351,7 +351,7 @@ function's result counts as implemented.
 | 27 | `SYS_MUTEX_RELEASE` | `rdi` = mutex handle | 0 on success, u64(-1) on bad handle or non-owner release (ERROR_NOT_OWNER) |
 | 28 | `SYS_VMAP` | `rdi` = byte size (rounded up to next page) | the base VA of the allocation on success, or 0 on failure (arena exhausted / ... |
 | 29 | `SYS_VUNMAP` | `rdi` = VA; `rsi` = size | 0 on success, u64(-1) on failure |
-| 30 | `SYS_EVENT_CREATE` | `rdi` = bManualReset (0 or 1); `rsi` = bInitialState (0 or 1) | Process::kWin32EventBase + slot (= 0x300 |
+| 30 | `SYS_EVENT_CREATE` | `rdi` = bManualReset (0 or 1); `rsi` = bInitialState (0 or 1) | event handle: generation in bits 12 and up, `Process::kWin32EventBase` (0x300) + 2 * slot below, so bit 0 is clear |
 | 31 | `SYS_EVENT_SET` | `rdi` = event handle | 0 on success, u64(-1) on bad handle |
 | 32 | `SYS_EVENT_RESET` | `rdi` = event handle | 0 on success, u64(-1) on bad handle |
 | 33 | `SYS_EVENT_WAIT` | `rdi` = event handle; `rsi` = timeout_ms | WAIT_OBJECT_0 (0) on success, WAIT_TIMEOUT (0x102) on timeout, or u64(-1) on ... |
@@ -369,7 +369,7 @@ function's result counts as implemented.
 | 45 | `SYS_THREAD_CREATE` | `rdi` = user-mode start VA (thread proc); `rsi` = user-mode parameter (passed as RCX on thread entry per Wi... | a Win32 pseudo-handle (kWin32ThreadBase + slot_idx, i |
 | 46 | `SYS_DEBUG_PRINT` | `rdi` = user pointer to NUL-terminated ASCII string | — |
 | 47 | `SYS_MEM_STATUS` | `rdi` = user pointer to a 64-byte Win32 MEMORYSTATUSEX struct | — |
-| 48 | `SYS_WAIT_MULTI` | `rdi` = count; `rsi` = user pointer to handle array; `rdx` = bWaitAll; `r10` = timeout_ms | WAIT_OBJECT_0+i / WAIT_TIMEOUT / WAIT_FAILED |
+| 48 | `SYS_WAIT_MULTI` | `rdi` = count; `rsi` = user pointer to handle array; `rdx` = 0 any, 1 all, bit 30 = alertable (count 0 then sleeps); `r10` = timeout_ms | WAIT_OBJECT_0+i / WAIT_ABANDONED_0+i / WAIT_IO_COMPLETION / STATUS_ALERTED / WAIT_TIMEOUT / WAIT_FAILED |
 | 49 | `SYS_SYSTEM_INFO` | `rdi` = user pointer to Win32 SYSTEM_INFO (48 bytes) | — |
 | 50 | `SYS_DEBUG_PRINTW` | `rdi` = user pointer to NUL-terminated UTF-16LE string | — |
 | 51 | `SYS_SEM_CREATE` | `rdi` = initial count; `rsi` = max count | Win32SemaphoreHandle (0x500 |

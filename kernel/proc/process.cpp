@@ -300,6 +300,7 @@ void ProcessPublishWin32ThreadExit(Process* process, u64 tid, u32 exit_code)
     sync::SpinLockRelease(process->win32_thread_lock, flags);
     if (waiters_to_wake != nullptr)
         sched::WaitQueueWakeAll(waiters_to_wake);
+    ipc::KWaitListSignal(&process->exit_waiters);
 }
 
 bool ProcessHasCap(const Process* process, Cap cap)
@@ -5615,6 +5616,19 @@ void StdinFocusClearIf(Process* process)
 
 } // namespace
 
+void ProcessClaimStdinFocus(Process* process)
+{
+    StdinFocusClaimIfEmpty(process);
+}
+
+bool ProcessStdinHasInput(Process* process)
+{
+    if (process == nullptr)
+        return false;
+    sync::SpinLockGuard ring_guard(process->stdin_ring.lock);
+    return process->stdin_ring.head != process->stdin_ring.tail;
+}
+
 i64 ProcessReadStdinBlocking(Process* proc, void* dst_user, u64 cap)
 {
     if (proc == nullptr || dst_user == nullptr || cap == 0)
@@ -5747,6 +5761,7 @@ bool ProcessFeedStdinFocusChar(char c)
     // Wake after publishing and after dropping the ring lock: waiter enqueue
     // and this wake serialize on the scheduler lock without a lock inversion.
     sched::WaitQueueWakeOne(&r.waiters);
+    ipc::KWaitListSignal(&r.wait_list);
     return true;
 }
 

@@ -3836,8 +3836,17 @@ above and are deliberately absent from this list.
   — STUB.
 - **APC delivery** — `QueueUserAPC` / `WaitForSingleObjectEx`
   alertable wait: REAL through the kernel queue (see Waitable
-  timers for the timer-completion consumer); only
+  timers for the timer-completion consumer). `WaitForMultipleObjectsEx`,
+  `SleepEx`, `NtWaitForSingleObject`, `NtWaitForMultipleObjects` and
+  `NtDelayExecution` honour the alertable flag too: the kernel ends the
+  wait as soon as the APC is queued; only
   `KiUserApcDispatcher` push delivery stays a GAP.
+- **Multi-object waits** — `WaitForMultipleObjects(Ex)` (PE64 and PE32) and
+  `NtWaitForMultipleObjects` (PE64) are REAL through one blocking kernel wait
+  (`kernel/ipc/kwait_multi.cpp`): wait-any and wait-all over events,
+  semaphores, mutexes (with `WAIT_ABANDONED_0`), threads and processes. Proof:
+  host test `kwait_multi`; `wait_smoke` and `pe32_wait` in the `pe-threads`
+  profile. GAP: `MsgWaitForMultipleObjects(Ex)` does not wait on handles.
 - **CreateProcessAsUser** / `CreateProcessWithLogon` — STUB.
 - **Conditional variables** — `SleepConditionVariableSRW` (both
   exclusive and `CONDITION_VARIABLE_LOCKMODE_SHARED`),
@@ -4408,8 +4417,7 @@ implementations:
     is a no-op (no
     `int3` — the trap would be unhandled and kill the guest, which
     is also what the x86_64 thunk table chose);
-    `WaitForSingleObjectEx` ignores `bAlertable` (no 32-bit
-    `QueueUserAPC` exists to be alerted by); `_vsnwprintf` consumes
+    `_vsnwprintf` consumes
     but does not render `%f` / `%e` / `%g`.
 
   **i386 struct-layout hazard, stated for the whole `_32` set.**

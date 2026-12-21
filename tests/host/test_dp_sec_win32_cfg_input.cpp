@@ -42,6 +42,7 @@ bool g_login_active = false;
 bool g_sak_active = false;
 bool g_key_down = true;
 u32 g_kmalloc_calls = 0;
+const void* g_signalled_wait_list = nullptr;
 u32 g_bitblt_calls = 0;
 u32 g_track_key_calls = 0;
 u32 g_post_msg_calls = 0;
@@ -68,6 +69,7 @@ void ResetAll()
     g_sak_active = false;
     g_key_down = true;
     g_kmalloc_calls = 0;
+    g_signalled_wait_list = nullptr;
     g_bitblt_calls = 0;
     g_track_key_calls = 0;
     g_post_msg_calls = 0;
@@ -117,6 +119,14 @@ IrqFlags SpinLockAcquire(SpinLock&)
 }
 void SpinLockRelease(SpinLock&, IrqFlags) {}
 } // namespace duetos::sync
+
+namespace duetos::ipc
+{
+void KWaitListSignal(KWaitList* list)
+{
+    g_signalled_wait_list = list;
+}
+} // namespace duetos::ipc
 
 namespace duetos::mm
 {
@@ -584,6 +594,7 @@ void TestGmS4402QueueUserApcTargetCfg()
     core::DispatchQueueUserApcSyscall(&tf);
     EXPECT_EQ(tf.rax, static_cast<u64>(-1));
     EXPECT_EQ(g_target.apc_slots[0].in_use, 0u);
+    EXPECT_TRUE(g_signalled_wait_list == nullptr);
 
     // Valid target CFG pfn succeeds (even if caller has DIFFERENT CFG enforcement)!
     g_caller.eg_cfg_enforce = true;
@@ -599,6 +610,8 @@ void TestGmS4402QueueUserApcTargetCfg()
     EXPECT_EQ(tf.rax, 0ULL);
     EXPECT_EQ(g_target.apc_slots[0].in_use, 1u);
     EXPECT_EQ(g_target.apc_slots[0].pfn, kTargetBase + kTargetValidRva);
+    // The target may be parked in an alertable wait.
+    EXPECT_TRUE(g_signalled_wait_list == &g_target.alert_waiters);
 }
 
 } // namespace

@@ -18977,3 +18977,20 @@ Rejected:
 - Keeping the Wu line and special-casing 45 degrees: the staircase is a property of the algorithm (no fractional part to shade with), and thick strokes needed a distance rule regardless. One rule for every angle and thickness.
 - Deciding from `Theme::aurora_wallpaper` whether a wallpaper tick changed anything visible: an Aurora theme whose backdrop cache could not be allocated is drawn by the pre-Aurora painter, which does show the pulse and the drift. `WallpaperPaint` records what it drew and `WallpaperTick` reports from that.
 - Keeping the wallpaper arcs rocking at the two-second wallpaper tick, or adding a Q8-degree arc entry point for it now: at that rate the motion is a jump of about 11 px, not motion. A fractional-angle entry point has no caller until a region compose can step the arcs at 10 Hz or more; it belongs to that change.
+
+### One blocking multi-object wait, no safety re-check (2026-12-21, a-waits)
+
+- **Decision:** `SYS_WAIT_MULTI` blocks in `KMultiWait` (`kernel/ipc/kwait_multi.cpp`). Every waitable object embeds a `KWaitList`; a source changes state, then signals the list; the waiter links stack-resident blocks, samples a sequence, reads the state and sleeps only while the sequence is unchanged. Objects are consumed under their own locks, a wait-all in one step or not at all. Bit 30 of the mode argument makes the wait alertable; mode 0 and other non-zero modes keep their old meaning.
+- **Why:** the poll-and-yield loop kept waking for as long as an INFINITE wait lasted, woke 100 times a second for a timed one, and tested and consumed in two steps, so one auto-reset event could release two threads and a semaphore count never dropped.
+- **Revisit when:** sockets signal a `KWaitList` on every readiness change; `SockIocpWaitEvents` can then drop its one-tick slices for bound sockets.
+
+Rejected:
+- A slow periodic re-check as a safety net against a missed signal: it adds idle wakeups and turns a lost-wake bug into an invisible delay. Host test `kwait_multi` waits INFINITE under real concurrency instead, so a missing signal fails it.
+- Building wait-all out of single waits with roll-back: another thread can observe, and be starved by, the partial acquisition.
+
+### Win32 event handles keep bit 0 clear (2026-12-21, a-waits)
+
+- **Decision:** `HandleEncodeTagged` gives the event band (0x300) two values per slot, so event handles run 0x302..0x37E in their low 12 bits and are always even. All other bands keep one value per slot.
+- **Why:** Win32 defines bit 0 of `OVERLAPPED.hEvent` as "do not post a completion packet". With one value per slot, every event in an odd slot looked tagged: its I/O never reached the completion port, and clearing the tag of an even one hit the wrong event.
+- **Rules out:** guessing in user mode whether bit 0 is a tag or part of the handle, and more than 127 event slots in this band (the thread band starts at 0x400).
+- **Revisit when:** `kHandleTableCapacity` grows past 127.

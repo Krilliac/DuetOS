@@ -1597,6 +1597,11 @@ void MutexLock(Mutex* m);
 void MutexUnlock(Mutex* m);
 /// Non-blocking acquire. Returns true on success, false if already held.
 bool MutexTryLock(Mutex* m);
+/// Take all `count` mutexes in one scheduler-lock transaction, or none.
+/// Never blocks and never leaves a partial set behind, so two callers that
+/// want overlapping sets cannot livelock. The entries must be distinct and
+/// none may be owned by the caller. O(count) under g_sched_lock.
+bool MutexTryLockAll(Mutex* const* mutexes, u32 count);
 /// Timed acquire. Identical to MutexLock on the uncontended fast
 /// path; on contention, blocks at most `ticks` timer ticks via
 /// `WaitQueueBlockTimeout`. Returns true if the lock is held on

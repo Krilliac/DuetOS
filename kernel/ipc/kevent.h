@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ipc/kobject.h"
+#include "ipc/kwait_list.h"
 #include "sched/sched.h"
 #include "util/result.h"
 #include "util/types.h"
@@ -75,6 +76,8 @@ struct KEvent
     /// Set that was already undone by a Reset (PulseEvent) by the time
     /// it reacquired the mutex -- see KEventWaitTimedSince.
     u64 set_epoch;
+    /// Multi-object waits (kwait_multi.h) that include this event.
+    KWaitList waiters;
 };
 
 /// Allocate + zero-init + KObjectInit a fresh KEvent. Caller
@@ -130,19 +133,11 @@ u64 KEventSetEpoch(KEvent* e);
 /// SignalObjectAndWait path in SYS_WIN32_EXT_OP.
 KEventWaitResult KEventWaitTimedSince(KEvent* e, u64 ticks, bool infinite, u64 epoch_snapshot);
 
-/// Non-blocking peek at the signaled state. Locks the inner
-/// mutex briefly. Returns the current value of `signaled` —
-/// race-prone by design (caller is expected to be a poll loop
-/// such as WaitForMultipleObjects that re-tests). Does not
-/// consume the signal even on auto-reset events.
+/// Non-blocking peek at the signaled state. Locks the inner mutex
+/// briefly and does not consume the signal. The answer can be stale by
+/// the time the caller uses it, so never build a wait on it: use
+/// KEventWait* or KMultiWait, which test and consume in one step.
 bool KEventIsSignaled(KEvent* e);
-
-/// If `e` is auto-reset, atomically clear `signaled`; if
-/// manual-reset, no-op. Locks the inner mutex briefly. Used by
-/// WaitForMultipleObjects after the wait set is satisfied to
-/// claim the wakeup on auto-reset slots while leaving manual-
-/// reset slots latched (Win32 contract).
-void KEventClearAutoReset(KEvent* e);
 
 /// Boot-time self-test. Allocates one auto-reset and one
 /// manual-reset KEvent on the heap, inserts both into a synthetic

@@ -247,6 +247,7 @@ EXPORTS
     SuspendThread
     TerminateThread
     WaitForMultipleObjects
+    WaitForMultipleObjectsEx
     SetConsoleCtrlHandler
     SetStdHandle
     RtlUnwind

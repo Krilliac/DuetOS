@@ -273,6 +273,8 @@ void DoQueueUserApc(arch::TrapFrame* frame)
             ::duetos::sync::SpinLockGuard guard(ApcLockFor(target));
             queued = AppendApcLocked(target, target_tid, pfn, data, arg1, arg2);
         }
+        if (queued)
+            ipc::KWaitListSignal(&target->alert_waiters);
         core::ProcessRelease(target);
         frame->rax = queued ? 0 : kBadResult;
         return;
@@ -287,17 +289,16 @@ void DoQueueUserApc(arch::TrapFrame* frame)
     // Compact any holes left by earlier drains and append at the tail so
     // per-thread delivery order is strictly FIFO even across interleaved
     // multi-thread enqueues and drains.
+    bool queued = false;
     {
         ::duetos::sync::SpinLockGuard guard(ApcLockFor(caller));
-        if (AppendApcLocked(caller, target_tid, pfn, data, arg1, arg2))
-        {
-            frame->rax = 0;
-            return;
-        }
+        queued = AppendApcLocked(caller, target_tid, pfn, data, arg1, arg2);
     }
+    if (queued)
+        ipc::KWaitListSignal(&caller->alert_waiters);
 
     // Queue full. The user-space queue acts as overflow buffer for self-APCs.
-    frame->rax = kBadResult;
+    frame->rax = queued ? 0 : kBadResult;
 }
 
 void DoDrainUserApc(arch::TrapFrame* frame)

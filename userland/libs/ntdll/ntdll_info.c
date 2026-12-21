@@ -15,7 +15,7 @@
  * class every malware-shape PE uses to confirm a handle's
  * underlying type. The implementation lives entirely in userland:
  * generation-tagged KObject handles are classified by their low 12-bit tag
- * (0x201..0x23f = Mutant, 0x301..0x33f = Event, 0x501..0x53f =
+ * (0x201..0x23f = Mutant, 0x302..0x37e = Event, 0x501..0x53f =
  *  Semaphore), while 0x400..0x417 = Thread, 0x600..0x608 = Key,
  *  0x700..0x708 low tag = Process, 0x800..0x808 = Thread (foreign),
  *  0x900..0x908 low tag = Section). Process and Section handles additionally
@@ -41,7 +41,7 @@ static const wchar_t16* HandleRangeToTypeName(unsigned long long handle)
     const int opaque_kobj = handle <= 0x7FFFFFFFULL && (handle >> 12) != 0;
     if (opaque_kobj && low_tag > 0x200ULL && low_tag < 0x240ULL)
         return mutant;
-    if (opaque_kobj && low_tag > 0x300ULL && low_tag < 0x340ULL)
+    if (opaque_kobj && low_tag > 0x300ULL && low_tag < 0x380ULL)
         return event;
     if (opaque_kobj && low_tag > 0x500ULL && low_tag < 0x540ULL)
         return semaphore;

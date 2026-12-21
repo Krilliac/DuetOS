@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ipc/kobject.h"
+#include "ipc/kwait_list.h"
 #include "sched/sched.h"
 #include "util/result.h"
 #include "util/types.h"
@@ -68,6 +69,8 @@ struct KSemaphore
     sched::Condvar cv;
     u32 count;     ///< Current available permits.
     u32 max_count; ///< Hard cap; Release that would exceed this panics.
+    /// Multi-object waits (kwait_multi.h) that include this semaphore.
+    KWaitList waiters;
 };
 
 /// Allocate + zero-init + KObjectInit a fresh KSemaphore. Caller

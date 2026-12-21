@@ -137,6 +137,7 @@ the closest existing smoke before adding a new one.
 | Smoke | What it checks |
 |-------|----------------|
 | `thread2_smoke`, `thread3_smoke`, `thread_stress` | `CreateThread`, `WaitForSingleObject`, thread-exit, stress |
+| `wait_smoke` (PE64), `pe32_wait` (PE32) | `WaitForMultipleObjects(Ex)`: wait-any / wait-all, consumption, abandoned mutex, close during the wait, APC alert, and that an INFINITE wait uses no CPU. Shared checks in `wait_smoke/wait_tests.h` |
 | `tls_smoke` | TLS slot allocation + thread-local fetch |
 | `fiber_smoke` | `CreateFiber`, `SwitchToFiber` |
 | `critsec_smoke` | `EnterCriticalSection`, `LeaveCriticalSection` |
@@ -346,7 +347,8 @@ catalogue:
 - `Bringup` — run the bring-up suite (no app spawn)
 - `Ring3` — spawn the ring-3 verification harness
 - `PeHello` / `PeWinapi` / `PeWinkill` — single named PE smoke
-- `PeThreads` — `thread_stress`, `thread2_smoke`, `thread3_smoke` and the
+- `PeThreads` — `thread_stress`, `thread2_smoke`, `thread3_smoke`,
+  `wait_smoke`, `pe32_wait` and the
   syscall-stress rows
 - `Linux` — Linux ABI verification harness
 - `Browser` — `browser_pe` + `mini_browser` (`PASS outcome=` gate)

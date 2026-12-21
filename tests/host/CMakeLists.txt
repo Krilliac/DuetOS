@@ -6970,7 +6970,20 @@ add_test(
 # w3a-h10: KEvent auto-reset ResetEvent (B28) against the shipping kevent.cpp; advapi32 + advapi32_32 ignore_etw (U26).
 add_host_test(kevent_reset_auto)
 target_compile_definitions(test_kevent_reset_auto PRIVATE DUETOS_HOST_TEST=1)
-target_sources(test_kevent_reset_auto PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kevent.cpp")
+target_sources(
+    test_kevent_reset_auto PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kevent.cpp"
+                                   "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kwait_list.cpp"
+)
+# a-waits: SYS_WAIT_MULTI's engine and the objects it waits on, against threads as tasks.
+add_host_test(kwait_multi)
+target_compile_definitions(test_kwait_multi PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_kwait_multi
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kwait_multi.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kwait_list.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kevent.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/ipc/ksemaphore.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kmutex.cpp"
+)
+target_link_libraries(test_kwait_multi PRIVATE Threads::Threads)
 if(NOT MSVC)
     add_executable(test_w2a_advapi32_ignore_etw test_w2a_advapi32_ignore_etw.c)
     target_compile_options(
