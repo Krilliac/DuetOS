@@ -491,7 +491,9 @@ bool Key(char c)
             u32 iface_index = duetos::net::kInvalidNetInterfaceIndex;
             duetos::net::Ipv4InterfaceConfig config{};
             const bool has_route = duetos::net::Ipv4ConfigForTargetRead(srv, &iface_index, &config);
-            const bool sent = has_route && duetos::net::NetNtpQuery(iface_index, srv);
+            duetos::net::NtpQueryReceipt receipt = duetos::net::kInvalidNtpQueryReceipt;
+            const bool sent = has_route && duetos::net::NetNtpQuery(iface_index, srv, &receipt) &&
+                              duetos::net::NtpQueryReceiptIsValid(receipt);
             if (!sent)
             {
                 // ARP miss / iface not bound — record but don't crash.
@@ -508,7 +510,7 @@ bool Key(char c)
                 for (u32 i = 0; i < 100; ++i)
                 {
                     duetos::sched::SchedSleepTicks(1);
-                    const auto r = duetos::net::NetNtpResultRead();
+                    const auto r = duetos::net::NetNtpResultRead(receipt);
                     if (r.synced)
                     {
                         // SNTP is unauthenticated: an on-path responder that saw
@@ -613,7 +615,7 @@ bool Key(char c)
                     }
                 }
                 // If still not synced after poll window, status already says "querying".
-                const auto r2 = duetos::net::NetNtpResultRead();
+                const auto r2 = duetos::net::NetNtpResultRead(receipt);
                 if (!r2.synced)
                 {
                     SetNtpStatusOn("timeout");

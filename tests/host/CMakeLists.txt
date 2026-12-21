@@ -7518,6 +7518,7 @@ host_kernel_function(w3s_e2_shell drivers/video/widget.cpp "bool WindowClipboard
 host_kernel_function(w3s_e2_shell core/menu_dispatch.cpp "void TerminalPasteClipboard" w3s_e2_terminal_paste_clipboard)
 # w3s-e3: desktop authority + per-user teardown (E-S6 Settings power, E-S13 RTC/NTP, E-S8 Files FAT, E-S7 Notes per-user file + session-bound desktop state (gate + shell su), E-S18 per-task SPKI record).
 add_host_test(w3s_e3_desktop_authz)
+target_sources(test_w3s_e3_desktop_authz PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp")
 target_include_directories(test_w3s_e3_desktop_authz PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
 host_kernel_function_optional(w3s_e3_desktop_authz apps/settings.cpp "bool PowerActionAllowed" w3s_e3_settings_power_allowed)
 host_kernel_function(w3s_e3_desktop_authz apps/settings.cpp "void DoShutdownShim" w3s_e3_settings_shutdown_shim)
@@ -8904,6 +8905,7 @@ add_test(
 # L07-user-isolation: per-user FAT document path scheme shared by Notes, Calendar and Browser bookmarks
 # (kernel/apps/user_scope.h); pins the Notes on-disk names across the refactor.
 add_host_test(user_scope)
+target_sources(test_user_scope PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp")
 
 # L07-user-isolation: desktop Terminal logout scrub (TerminalResetForLogout wipes grid + scrollback bytes).
 # terminal.cpp is #included by the test (it reads the session rings), so it is not listed in target_sources.
@@ -10284,3 +10286,49 @@ if(NOT MSVC)
         APPEND PROPERTY COMPILE_OPTIONS -O2
     )
 endif()
+
+# Deep Pass FIX-dp-apps-logout: apps data-loss, self-test safety, authz,
+# collision-resistant user_scope, backup-rename, and browser logout/TSan suites.
+add_host_test(dp_apps_regressions)
+target_sources(
+    test_dp_apps_regressions
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/user_scope.cpp"
+)
+target_include_directories(test_dp_apps_regressions PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+target_compile_definitions(test_dp_apps_regressions PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+host_kernel_function(dp_apps_regressions apps/notes.cpp "u32 NotesReplaceAll" dp_apps_notes_replace_all)
+host_kernel_function(dp_apps_regressions apps/files.cpp "bool TrashSelectedFat32" dp_apps_files_trash_selected)
+host_kernel_function(dp_apps_regressions apps/browser.cpp "void CancelPendingDownloadLocked" dp_apps_browser_cancel_dl)
+fuvm_extract_span(
+    dp_apps_regressions
+    apps/browser.cpp
+    "void ActivateTab(u32 idx, bool save_outgoing_scroll)\n{"
+    "    StartFetch(tmp);\n}"
+    dp_apps_browser_activate_tab
+)
+host_kernel_function(dp_apps_regressions apps/browser.cpp "bool BrowserTick" dp_apps_browser_tick)
+fuvm_extract_span(
+    dp_apps_regressions
+    apps/browser.cpp
+    "                if (n != nullptr)\n                {\n                    duetos::web::Node* mutNode"
+    "                if (!prevented && href != nullptr && href[0] != '\\0')\n                    FollowHref(href);"
+    dp_apps_browser_click_span
+)
+fuvm_extract_span(
+    dp_apps_regressions
+    apps/browser.cpp
+    "                if (n != nullptr)\n                {\n                    duetos::web::JsDomContextDispatchEvent(g_state.page_ctx, const_cast<duetos::web::Node*>(n),"
+    "                        SaveActiveTabRuntime(ActiveTabHandleId());\n                    }\n                }"
+    dp_apps_browser_mouseup_span
+)
+
+add_host_test(dp_browser_logout_tsan)
+target_compile_definitions(test_dp_browser_logout_tsan PRIVATE DUETOS_HOST_TEST=1 DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+target_sources(
+    test_dp_browser_logout_tsan
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/assistant_remote.cpp"
+)
+target_link_libraries(test_dp_browser_logout_tsan PRIVATE Threads::Threads)

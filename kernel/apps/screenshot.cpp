@@ -765,51 +765,72 @@ void ScreenshotSelfTest()
         fat::DirEntry pre;
         if (fat::Fat32LookupPath(v, kTestPath, &pre))
         {
-            // Stale test file from a previous run; don't trust it.
-            fat::Fat32DeleteAtPath(v, kTestPath);
+            // Never trample a pre-existing file under the fixture name.
+            SerialWrite("[shot] self-test SKIP: SHOTTEST.BMP exists\n");
+            fs_skip = true;
         }
-
-        // 4×4 synthetic test pattern: a deterministic gradient so
-        // a future tooling pass can byte-compare. 16 pixels × 4
-        // bytes = 64 bytes of pixel data; total file size = 54 +
-        // 64 = 118.
-        constexpr u32 kW = 4;
-        constexpr u32 kH = 4;
-        u8 row_data[kH][kW * 4];
-        for (u32 y = 0; y < kH; ++y)
+        else
         {
-            for (u32 x = 0; x < kW; ++x)
+            // 4x4 synthetic test pattern: a deterministic gradient so
+            // a future tooling pass can byte-compare. 16 pixels x 4
+            // bytes = 64 bytes of pixel data; total file size = 54 +
+            // 64 = 118.
+            constexpr u32 kW = 4;
+            constexpr u32 kH = 4;
+            u8 row_data[kH][kW * 4];
+            for (u32 y = 0; y < kH; ++y)
             {
-                row_data[y][x * 4 + 0] = static_cast<u8>(0x10 * (x + 1));
-                row_data[y][x * 4 + 1] = static_cast<u8>(0x10 * (y + 1));
-                row_data[y][x * 4 + 2] = 0x80;
-                row_data[y][x * 4 + 3] = 0x00;
+                for (u32 x = 0; x < kW; ++x)
+                {
+                    row_data[y][x * 4 + 0] = static_cast<u8>(0x10 * (x + 1));
+                    row_data[y][x * 4 + 1] = static_cast<u8>(0x10 * (y + 1));
+                    row_data[y][x * 4 + 2] = 0x80;
+                    row_data[y][x * 4 + 3] = 0x00;
+                }
             }
+            const u8* rows[kH];
+            for (u32 y = 0; y < kH; ++y)
+            {
+                rows[y] = row_data[y];
+            }
+
+            u8* test_scratch = static_cast<u8*>(mm::KMalloc(kScratchBytes));
+            bool wrote = false;
+            u8 want_header[kBmpHeaderBytes];
+            duetos::util::BmpWriteHeader32(want_header, kW, kH, /*top_down=*/true);
+            if (test_scratch != nullptr)
+            {
+                duetos::util::BmpWriteHeader32(test_scratch, kW, kH, /*top_down=*/true);
+                wrote = StreamRows(v, kTestPath, kW, kH, test_scratch, kBmpHeaderBytes, rows);
+            }
+
+            // Verify the file reads back byte for byte: the size, the
+            // BMP header and all 64 pixel bytes.
+            fat::DirEntry created{};
+            const bool created_ok = wrote && fat::Fat32LookupPath(v, kTestPath, &created);
+            const bool bytes_ok =
+                created_ok && ShotFileMatches(v, kTestPath, want_header, kBmpHeaderBytes, kW, kH, rows);
+
+            if (created_ok)
+            {
+                struct IdCtx
+                {
+                    u64 pos;
+                    u64 gen;
+                } id{created.slot_pos, created.slot_gen};
+                (void)fat::Fat32DeleteAtPathIf(
+                    v, kTestPath,
+                    [](const fat::Volume*, const fat::DirEntry& e, void* ctx)
+                    {
+                        const auto* want = static_cast<const IdCtx*>(ctx);
+                        return want->pos != 0u && e.slot_pos == want->pos && e.slot_gen == want->gen;
+                    },
+                    &id);
+            }
+
+            if (!wrote || !bytes_ok)
+                ok = false;
         }
-        const u8* rows[kH];
-        for (u32 y = 0; y < kH; ++y)
-        {
-            rows[y] = row_data[y];
-        }
-
-        u8* test_scratch = static_cast<u8*>(mm::KMalloc(kScratchBytes));
-        bool wrote = false;
-        u8 want_header[kBmpHeaderBytes];
-        duetos::util::BmpWriteHeader32(want_header, kW, kH, /*top_down=*/true);
-        if (test_scratch != nullptr)
-        {
-            duetos::util::BmpWriteHeader32(test_scratch, kW, kH, /*top_down=*/true);
-            wrote = StreamRows(v, kTestPath, kW, kH, test_scratch, kBmpHeaderBytes, rows);
-        }
-
-        // Verify the file reads back byte for byte: the size, the
-        // BMP header and all 64 pixel bytes.
-        const bool bytes_ok = wrote && ShotFileMatches(v, kTestPath, want_header, kBmpHeaderBytes, kW, kH, rows);
-
-        fat::Fat32DeleteAtPath(v, kTestPath);
-
-        if (!wrote || !bytes_ok)
-            ok = false;
     }
 
     g_screenshot_self_test_passed = ok;

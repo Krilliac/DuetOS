@@ -432,6 +432,10 @@ struct State
     // compaction between arm and Y-confirm cannot unlink a shifted row.
     Pending pending;
     u32 pending_idx;
+    Mode pending_mode;
+    char pending_name[sizeof(duetos::fs::fat32::DirEntry::name)];
+    u64 pending_slot_pos;
+    u64 pending_slot_gen;
     char pending_ramfs_name[duetos::fs::kRamfsDynamicNameMax];
 
     // Type-ahead prefix buffer. Accumulates alphanumeric key presses
@@ -470,7 +474,24 @@ void ClearPending()
 {
     g_state.pending = Pending::None;
     g_state.pending_idx = 0;
+    g_state.pending_mode = Mode::Ramfs;
+    g_state.pending_name[0] = '\0';
+    g_state.pending_slot_pos = 0;
+    g_state.pending_slot_gen = 0;
     g_state.pending_ramfs_name[0] = '\0';
+}
+
+void ArmPendingEntry(Pending kind, Mode mode, u32 raw_idx, const duetos::fs::fat32::DirEntry& e)
+{
+    g_state.pending = kind;
+    g_state.pending_idx = raw_idx;
+    g_state.pending_mode = mode;
+    g_state.pending_slot_pos = e.slot_pos;
+    g_state.pending_slot_gen = e.slot_gen;
+    u32 i = 0;
+    for (; i + 1u < sizeof(g_state.pending_name) && e.name[i] != '\0'; ++i)
+        g_state.pending_name[i] = e.name[i];
+    g_state.pending_name[i] = '\0';
 }
 
 // ---- Pass D chrome: AppToolbar header + 6 mode/action buttons +
@@ -3696,7 +3717,7 @@ void TrashJobWorker(void* /*arg*/)
         switch (job.kind)
         {
         case TrashJobKind::Move:
-            rc = trash::TrashMove(v, job.path, &job.expect);
+            rc = trash::TrashMoveScreened(v, job.path, &job.expect, TreeScreenBothPaths);
             break;
         case TrashJobKind::Restore:
             // The target comes from the item's origin record, so it gets the
@@ -4047,11 +4068,22 @@ bool PasteFat32()
 bool TrashSelectedFat32()
 {
     namespace fat = fs::fat32;
-    const u32 raw_idx =
-        (g_state.pending_idx < g_state.fat_count) ? g_state.pending_idx : FilteredToRaw(g_state.fat_selection);
-    if (raw_idx >= g_state.fat_count)
+    if (g_state.pending_mode != Mode::Fat32)
         return false;
-    const auto& e = g_state.fat_entries[raw_idx];
+    if (g_state.pending_idx >= g_state.fat_count || g_state.pending_slot_pos == 0u)
+    {
+        duetos::drivers::video::NotifyShowKind("delete cancelled: selection changed",
+                                               duetos::drivers::video::NotifyKind::Warning);
+        return true;
+    }
+    const auto& e = g_state.fat_entries[g_state.pending_idx];
+    if (e.slot_pos != g_state.pending_slot_pos || e.slot_gen != g_state.pending_slot_gen ||
+        FilesNameCmpCi(e.name, g_state.pending_name) != 0)
+    {
+        duetos::drivers::video::NotifyShowKind("delete cancelled: selection changed",
+                                               duetos::drivers::video::NotifyKind::Warning);
+        return true;
+    }
     if ((e.attributes & 0x10) != 0)
     {
         // Folders never go to /TRASH (it holds regular files only): the
@@ -4085,9 +4117,14 @@ bool TrashSelectedFat32()
                                                duetos::drivers::video::NotifyKind::Error);
         return true;
     }
-    // Pass the listed entry so TrashMove moves only that incarnation:
-    // if the path now resolves to a different file, nothing is touched.
-    // The move runs on a worker, off this CompositorLock hold.
+    if (FatTargetProtected(src_path))
+    {
+        duetos::drivers::video::NotifyShowKind("trash blocked: protected or canary file",
+                                               duetos::drivers::video::NotifyKind::Error);
+        return true;
+    }
+    // Pass the listed entry so TrashMoveScreened moves only that incarnation
+    // and screens canary/persistence protection under the volume hold.
     KickTrashJob(TrashJobKind::Move, src_path, &e);
     return true;
 }
@@ -4125,23 +4162,35 @@ bool RestoreSelectedTrash()
 bool PermDeleteSelectedTrash()
 {
     namespace fat = fs::fat32;
-    const u32 raw_idx =
-        (g_state.pending_idx < g_state.trash_count) ? g_state.pending_idx : FilteredToRaw(g_state.trash_selection);
-    if (raw_idx >= g_state.trash_count)
+    if (g_state.pending_mode != Mode::Trash)
         return false;
+    if (g_state.pending_idx >= g_state.trash_count || g_state.pending_slot_pos == 0u)
+    {
+        duetos::drivers::video::NotifyShowKind("perm-delete cancelled: selection changed",
+                                               duetos::drivers::video::NotifyKind::Warning);
+        return true;
+    }
+    const auto& e = g_state.trash_entries[g_state.pending_idx];
+    if (e.slot_pos != g_state.pending_slot_pos || e.slot_gen != g_state.pending_slot_gen ||
+        FilesNameCmpCi(e.name, g_state.pending_name) != 0)
+    {
+        duetos::drivers::video::NotifyShowKind("perm-delete cancelled: selection changed",
+                                               duetos::drivers::video::NotifyKind::Warning);
+        return true;
+    }
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
         return false;
     if (!FatMutationAllowed(true))
         return true;
     // A name that fills the decoder buffer may be cut and name a sibling.
-    if (fpath::NameMayBeTruncated(g_state.trash_entries[raw_idx].name, sizeof(g_state.trash_entries[raw_idx].name)))
+    if (fpath::NameMayBeTruncated(e.name, sizeof(e.name)))
     {
         duetos::drivers::video::NotifyShowKind(PathStatusMessage(fpath::PathStatus::InexactName, ""),
                                                duetos::drivers::video::NotifyKind::Error);
         return true;
     }
-    const bool ok = duetos::apps::trash::TrashPermDelete(v, g_state.trash_entries[raw_idx].name);
+    const bool ok = duetos::apps::trash::TrashPermDeleteIf(v, e.name, &e);
     if (ok)
     {
         duetos::drivers::video::NotifyShow("permanently deleted");
@@ -4510,6 +4559,7 @@ void ClickSort()
             }
         }
     }
+    ClearPending();
     TypeaheadReset();
     char msg[32];
     u32 mo = 0;
@@ -4919,8 +4969,16 @@ void FilesInit(duetos::drivers::video::WindowHandle handle)
             bool queued = false;
             if (known)
             {
-                const fat::DirEntry expect = g_drag_entry;
-                queued = KickTrashJob(TrashJobKind::Move, p.text, &expect);
+                if (FatTargetProtected(p.text))
+                {
+                    duetos::drivers::video::NotifyShowKind("trash blocked: protected or canary file",
+                                                           duetos::drivers::video::NotifyKind::Error);
+                }
+                else
+                {
+                    const fat::DirEntry expect = g_drag_entry;
+                    queued = KickTrashJob(TrashJobKind::Move, p.text, &expect);
+                }
             }
             else
             {
@@ -5052,8 +5110,7 @@ bool FilesFeedListKey(duetos::u16 code)
                     duetos::drivers::video::NotifyShow("cannot trash directories");
                     return true;
                 }
-                g_state.pending = Pending::DeleteToTrash;
-                g_state.pending_idx = raw_idx;
+                ArmPendingEntry(Pending::DeleteToTrash, Mode::Fat32, raw_idx, e);
                 duetos::drivers::video::NotifyShow("press Y to move to trash");
             }
         }
@@ -5062,8 +5119,7 @@ bool FilesFeedListKey(duetos::u16 code)
             const u32 raw_idx = FilteredToRaw(g_state.trash_selection);
             if (raw_idx < g_state.trash_count)
             {
-                g_state.pending = Pending::PermDeleteFromTrash;
-                g_state.pending_idx = raw_idx;
+                ArmPendingEntry(Pending::PermDeleteFromTrash, Mode::Trash, raw_idx, g_state.trash_entries[raw_idx]);
                 duetos::drivers::video::NotifyShow("press Y to perm-delete");
             }
         }
@@ -5224,10 +5280,11 @@ bool FilesFeedChar(char c)
             default:
                 break;
             }
+            ClearPending();
         }
         else
         {
-            g_state.pending_ramfs_name[0] = '\0';
+            ClearPending();
             duetos::drivers::video::NotifyShow("cancelled");
         }
         return true;
@@ -6729,8 +6786,7 @@ void FilesDispatchContextAction(duetos::u32 action, duetos::u32 ctx)
         // action == 46: DELETE FOREVER. Re-arm the existing
         // Y-confirm prompt so the menu and the X keybind share
         // exactly one confirmation flow.
-        g_state.pending = Pending::PermDeleteFromTrash;
-        g_state.pending_idx = ctx;
+        ArmPendingEntry(Pending::PermDeleteFromTrash, Mode::Trash, ctx, g_state.trash_entries[ctx]);
         duetos::drivers::video::NotifyShow("press Y to delete forever");
         duetos::arch::SerialWrite("[files] trash perm-delete armed via context menu\n");
         return;
@@ -6899,8 +6955,7 @@ void FilesDispatchContextAction(duetos::u32 action, duetos::u32 ctx)
         duetos::u32 vis_idx = 0;
         if (RawToFiltered(ctx, &vis_idx))
             g_state.fat_selection = vis_idx;
-        g_state.pending = Pending::DeleteToTrash;
-        g_state.pending_idx = ctx;
+        ArmPendingEntry(Pending::DeleteToTrash, Mode::Fat32, ctx, g_state.fat_entries[ctx]);
         duetos::drivers::video::NotifyShow("press Y to confirm delete");
         duetos::arch::SerialWrite("[files] delete-to-trash armed via context menu\n");
         break;

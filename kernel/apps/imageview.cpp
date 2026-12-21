@@ -689,6 +689,9 @@ struct DecodeCtx
     u32 src_y;         // next source row index to be filled
     u32 dst_w;
     u32 dst_h;
+    u32 expected_width;
+    u32 expected_height;
+    u64 row_buf_cap;
     u32* dst;   // points into State::pixels
     bool fatal; // hard error mid-stream — abort the walker
 };
@@ -752,7 +755,19 @@ bool ConsumeBytes(DecodeCtx* c, const u8* data, u64 len)
             c->fatal = true;
             return false;
         }
-        c->src_row_bytes = c->info.width * 4;
+        if (c->expected_width != 0u && (c->info.width != c->expected_width || c->info.height != c->expected_height))
+        {
+            c->fatal = true;
+            return false;
+        }
+        const u64 row_bytes64 = duetos::util::SatMul(static_cast<u64>(c->info.width), static_cast<u64>(4));
+        if (row_bytes64 == 0u || row_bytes64 == 0xFFFFFFFFFFFFFFFFull ||
+            (c->row_buf_cap != 0u && row_bytes64 > c->row_buf_cap))
+        {
+            c->fatal = true;
+            return false;
+        }
+        c->src_row_bytes = static_cast<u32>(row_bytes64);
         if (c->info.pixel_offset > kBmpHeaderBytes)
         {
             c->src_pixel_off = c->info.pixel_offset - static_cast<u32>(kBmpHeaderBytes);
@@ -892,6 +907,9 @@ bool DecodeBmp(const fs::fat32::Volume* v, const fs::fat32::DirEntry* e, const c
     ctx.dst = g_state.pixels;
     ctx.dst_w = dst_w;
     ctx.dst_h = dst_h;
+    ctx.expected_width = info.width;
+    ctx.expected_height = info.height;
+    ctx.row_buf_cap = row_bytes;
     const bool stream_ok = fat::Fat32ReadFileStream(v, e, DecodeChunkCb, &ctx);
 
     mm::KFree(row_alloc);

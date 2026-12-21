@@ -72,7 +72,8 @@ struct CookieEntry
 // -----------------------------------------------------------------
 
 static CookieEntry g_jar[kCookieJarCap];
-static duetos::u32 g_next_seq = 1; // monotonic slot sequence counter
+static duetos::u32 g_next_seq = 1;  // monotonic slot sequence counter
+static duetos::u64 g_jar_epoch = 1; // bumped on CookieJarClear under g_jar_lock
 static constinit sync::SpinLock g_jar_lock = {
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
 
@@ -865,7 +866,16 @@ void CookieJarClear()
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_jar_lock);
     JarClear();
+    ++g_jar_epoch;
     sync::SpinLockRelease(g_jar_lock, flags);
+}
+
+duetos::u64 CookieJarEpoch()
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_jar_lock);
+    const duetos::u64 epoch = g_jar_epoch;
+    sync::SpinLockRelease(g_jar_lock, flags);
+    return epoch;
 }
 
 bool CookieIsSameSite(bool a_https, const char* a_host, bool b_https, const char* b_host)
@@ -925,17 +935,18 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
                         /*is_top_level_nav=*/true);
 }
 
-void CookieSetFromHeader(const char* host, const char* req_path, const char* set_cookie_hv, duetos::i64 now_unix,
-                         bool is_secure, bool is_same_site, bool is_top_level_nav)
+static bool CookieSetFromHeaderImpl(bool check_epoch, duetos::u64 expected_epoch, const char* host,
+                                    const char* req_path, const char* set_cookie_hv, duetos::i64 now_unix,
+                                    bool is_secure, bool is_same_site, bool is_top_level_nav)
 {
     if (host == nullptr || req_path == nullptr || set_cookie_hv == nullptr)
     {
-        return;
+        return false;
     }
     if (HasForbiddenCookieChars(host, /*forbid_space=*/true) ||
         HasForbiddenCookieChars(req_path, /*forbid_space=*/false))
     {
-        return;
+        return false;
     }
 
     const char* p = set_cookie_hv;
@@ -983,7 +994,7 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
     if (name[0] == '\0' || HasForbiddenCookieChars(name, /*forbid_space=*/true) ||
         HasForbiddenCookieChars(value, /*forbid_space=*/false))
     {
-        return; // unnamed cookie or control/tab/CRLF injection — drop
+        return false; // unnamed cookie or control/tab/CRLF injection — drop
     }
 
     // Parse attributes.
@@ -1094,13 +1105,13 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
     // set a Secure cookie.
     if (secure && !is_secure)
     {
-        return;
+        return false;
     }
 
     // RFC 6265bis §5.4.7: SameSite=None MUST also carry the Secure attribute.
     if (same_site == CookieSameSite::None && !secure)
     {
-        return;
+        return false;
     }
 
     // RFC 6265bis section 5.7 storage model (same-site-flag step): a response to a
@@ -1108,7 +1119,7 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
     // Lax or Strict cookie (an absent SameSite attribute counts as Lax).
     if (same_site != CookieSameSite::None && !is_same_site && !is_top_level_nav)
     {
-        return;
+        return false;
     }
 
     // RFC 6265bis §4.1.3: case-sensitive cookie name prefix invariants.
@@ -1116,14 +1127,14 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
     {
         if (!secure || !is_secure)
         {
-            return;
+            return false;
         }
     }
     else if (StartsWithExact(name, "__Host-"))
     {
         if (!secure || !is_secure || saw_domain_attr || !saw_path_attr || !StrEqual(attr_path, "/"))
         {
-            return;
+            return false;
         }
     }
 
@@ -1141,7 +1152,7 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
     {
         if (IsIpLiteral(host) || IsIpLiteral(attr_domain) || !IsValidCookieDomainAttr(attr_domain))
         {
-            return;
+            return false;
         }
         if (StrEqualCaseInsensitive(attr_domain, host) && CookieIsPublicSuffix(attr_domain))
         {
@@ -1150,11 +1161,11 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
         }
         else if (!SameRegistrableDomain(attr_domain, host))
         {
-            return;
+            return false;
         }
         if (has_domain && !DomainMatches(attr_domain, /*host_only=*/false, host))
         {
-            return;
+            return false;
         }
     }
 
@@ -1175,6 +1186,11 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
     bool upserted = false;
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_jar_lock);
+        if (check_epoch && g_jar_epoch != expected_epoch)
+        {
+            sync::SpinLockRelease(g_jar_lock, flags);
+            return false;
+        }
         // If expiry is in the past (or Max-Age=0), delete the matching entry and return.
         if (expiry != kExpirySession && expiry <= now_unix)
         {
@@ -1184,7 +1200,7 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
                 existing->m_slot_seq = 0;
             }
             sync::SpinLockRelease(g_jar_lock, flags);
-            return;
+            return true;
         }
 
         // Upsert (refusing insecure overwrite of an existing Secure cookie).
@@ -1192,7 +1208,7 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
         if (slot != nullptr && slot->m_secure && !is_secure)
         {
             sync::SpinLockRelease(g_jar_lock, flags);
-            return;
+            return false;
         }
         if (slot == nullptr)
         {
@@ -1218,6 +1234,22 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
     {
         KLOG_DEBUG_S("net/cookies", "set-cookie upserted", "name", name);
     }
+    return upserted;
+}
+
+void CookieSetFromHeader(const char* host, const char* req_path, const char* set_cookie_hv, duetos::i64 now_unix,
+                         bool is_secure, bool is_same_site, bool is_top_level_nav)
+{
+    (void)CookieSetFromHeaderImpl(false, 0u, host, req_path, set_cookie_hv, now_unix, is_secure, is_same_site,
+                                  is_top_level_nav);
+}
+
+bool CookieSetFromHeaderIfEpoch(duetos::u64 expected_epoch, const char* host, const char* req_path,
+                                const char* set_cookie_hv, duetos::i64 now_unix, bool is_secure, bool is_same_site,
+                                bool is_top_level_nav)
+{
+    return CookieSetFromHeaderImpl(true, expected_epoch, host, req_path, set_cookie_hv, now_unix, is_secure,
+                                   is_same_site, is_top_level_nav);
 }
 
 // -----------------------------------------------------------------

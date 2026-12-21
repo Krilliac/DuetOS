@@ -937,13 +937,15 @@ template <typename Body> MoveResult RunTree(const fat::Volume* v, const char* op
 
 // ---- trash verbs ---------------------------------------------------------
 Why TrashMoveHeld(const fat::Volume* v, const char* src_path, const char* leaf, const fat::DirEntry* expect,
-                  bool* origin_saved)
+                  TreeScreenFn screen, void* screen_ctx, bool* origin_saved)
 {
-    if (!TrashEnsureDir(v))
-        return Why::NoTrashDir;
     char dst_path[kPathCap];
     if (!BuildTrashPath(dst_path, leaf))
         return Why::PathTooLong;
+    if (screen != nullptr && screen(src_path, dst_path, screen_ctx))
+        return Why::Blocked;
+    if (!TrashEnsureDir(v))
+        return Why::NoTrashDir;
     // An existing trash entry with the same name is the v0 "user must
     // empty first" case (MoveRegularHeld reports it as Collision).
     const Why why = MoveRegularHeld(v, src_path, dst_path, expect);
@@ -1017,7 +1019,8 @@ bool TrashEnsureDir(const fat::Volume* v)
     return fat::Fat32MkdirAtPath(v, kTrashDir);
 }
 
-MoveResult TrashMove(const fat::Volume* v, const char* src_path, const fat::DirEntry* expect)
+MoveResult TrashMoveScreened(const fat::Volume* v, const char* src_path, const fat::DirEntry* expect,
+                             TreeScreenFn screen, void* screen_ctx)
 {
     if (v == nullptr || src_path == nullptr || src_path[0] == '\0')
         return MoveResult::Failed;
@@ -1026,7 +1029,8 @@ MoveResult TrashMove(const fat::Volume* v, const char* src_path, const fat::DirE
         return MoveResult::Failed;
     bool origin_saved = false;
     const MoveResult rc =
-        RunHeld(v, "move", src_path, [&] { return TrashMoveHeld(v, src_path, leaf, expect, &origin_saved); });
+        RunHeld(v, "move", src_path,
+                [&] { return TrashMoveHeld(v, src_path, leaf, expect, screen, screen_ctx, &origin_saved); });
     if (rc == MoveResult::Ok && !origin_saved)
     {
         arch::SerialWrite("[trash] move: origin record not written, restore lands in the volume root: ");
@@ -1034,6 +1038,11 @@ MoveResult TrashMove(const fat::Volume* v, const char* src_path, const fat::DirE
         arch::SerialWrite("\n");
     }
     return rc;
+}
+
+MoveResult TrashMove(const fat::Volume* v, const char* src_path, const fat::DirEntry* expect)
+{
+    return TrashMoveScreened(v, src_path, expect, nullptr, nullptr);
 }
 
 MoveResult TrashRestoreScreened(const fat::Volume* v, const char* name, TreeScreenFn screen, void* screen_ctx)
@@ -1059,6 +1068,20 @@ bool TrashRestore(const fat::Volume* v, const char* name)
     return TrashRestoreScreened(v, name, nullptr) == MoveResult::Ok;
 }
 
+bool TrashPermDeleteIf(const fat::Volume* v, const char* name, const fat::DirEntry* expect)
+{
+    if (v == nullptr || name == nullptr || name[0] == '\0' || expect == nullptr || expect->slot_pos == 0u)
+        return false;
+    char path[kPathCap];
+    if (!BuildTrashPath(path, name))
+        return false;
+    // Lookup, identity check, and unlink run under one FAT32 volume-guard hold.
+    const bool ok = DeleteIfSame(v, path, FileIdentity{expect->slot_pos, expect->slot_gen});
+    if (ok)
+        DropOrigin(v, name);
+    return ok;
+}
+
 bool TrashPermDelete(const fat::Volume* v, const char* name)
 {
     if (v == nullptr || name == nullptr || name[0] == '\0')
@@ -1066,13 +1089,10 @@ bool TrashPermDelete(const fat::Volume* v, const char* name)
     char path[kPathCap];
     if (!BuildTrashPath(path, name))
         return false;
-    // No VolumeHold: Files calls this under CompositorLock, and each FAT32
-    // call serialises itself. A record left behind by a failed drop is
-    // harmless: the next same-named move drops it before writing its own.
-    const bool ok = fat::Fat32DeleteAtPath(v, path);
-    if (ok)
-        DropOrigin(v, name);
-    return ok;
+    fat::DirEntry e{};
+    if (!fat::Fat32LookupPath(v, path, &e) || e.slot_pos == 0u)
+        return false;
+    return TrashPermDeleteIf(v, name, &e);
 }
 
 MoveResult FileCopy(const fat::Volume* v, const char* src_path, const fat::DirEntry* expect, const char* dst_path)
@@ -1200,7 +1220,8 @@ u32 TrashEmpty(const fat::Volume* v)
     for (u32 i = 0; i < n; ++i)
     {
         char path[kPathCap];
-        if (BuildTrashPath(path, list[i].name) && fat::Fat32DeleteAtPath(v, path))
+        if (list[i].slot_pos != 0u && BuildTrashPath(path, list[i].name) &&
+            DeleteIfSame(v, path, FileIdentity{list[i].slot_pos, list[i].slot_gen}))
         {
             DropOrigin(v, list[i].name); // FAT32 serialises each call itself
             ++deleted;
@@ -1216,7 +1237,7 @@ namespace
 // round trip whose content is checked by digest at every hop. This
 // is the path that used to write zeros into /TRASH and then delete
 // the original (E-B6). Returns true on success.
-bool StreamedRoundTrip(const fat::Volume* v)
+bool StreamedRoundTrip(const fat::Volume* v, bool* skipped)
 {
     constexpr const char kName[] = "TRSTRM.BIN";
     constexpr u64 kSize = 64 * 1024 + 3 * 4096 + 17;
@@ -1224,8 +1245,12 @@ bool StreamedRoundTrip(const fat::Volume* v)
     char trash_path[kPathCap];
     if (!BuildTrashPath(trash_path, kName))
         return false;
-    fat::Fat32DeleteAtPath(v, kName);
-    fat::Fat32DeleteAtPath(v, trash_path);
+    fat::DirEntry pre;
+    if (fat::Fat32LookupPath(v, kName, &pre) || fat::Fat32LookupPath(v, trash_path, &pre))
+    {
+        *skipped = true;
+        return true;
+    }
 
     u8* const buf = static_cast<u8*>(mm::KMalloc(kStep));
     if (buf == nullptr)
@@ -1422,12 +1447,14 @@ void TrashSelfTest()
     constexpr u8 kPayload[] = {0xDE, 0xAD, 0xBE, 0xEF, 0x55, 0xAA, 0x42, 0x00};
     constexpr u32 kPayloadLen = sizeof(kPayload);
 
-    // Pre-clean any leftovers from a previous run (in either
-    // location). Tests must be idempotent.
-    fat::Fat32DeleteAtPath(v, kTestName);
     char trash_path[kPathCap];
     (void)BuildTrashPath(trash_path, kTestName); // fixed short name: always fits
-    fat::Fat32DeleteAtPath(v, trash_path);
+    fat::DirEntry pre;
+    if (fat::Fat32LookupPath(v, kTestName, &pre) || fat::Fat32LookupPath(v, trash_path, &pre))
+    {
+        SerialWrite("[trash] self-test SKIP: scratch name exists\n");
+        return;
+    }
 
     // Plant the source file.
     if (fat::Fat32CreateAtPath(v, kTestName, kPayload, kPayloadLen) < 0)
@@ -1479,7 +1506,8 @@ void TrashSelfTest()
     fat::Fat32DeleteAtPath(v, kTestName);
     fat::Fat32DeleteAtPath(v, trash_path);
 
-    if (pass && !StreamedRoundTrip(v))
+    bool stream_skipped = false;
+    if (pass && !StreamedRoundTrip(v, &stream_skipped))
     {
         SerialWrite("[trash] self-test FAILED (streamed copy content)\n");
         pass = false;
@@ -1501,8 +1529,8 @@ void TrashSelfTest()
 
     if (!pass)
         SerialWrite("[trash] self-test FAILED\n");
-    else if (ops_skipped || tree_skipped)
-        SerialWrite("[trash] self-test OK (move + restore + perm-delete round-trip, streamed; origin/copy/folders "
+    else if (stream_skipped || ops_skipped || tree_skipped)
+        SerialWrite("[trash] self-test OK (move + restore + perm-delete round-trip; some legs "
                     "SKIP: scratch name exists)\n");
     else
         SerialWrite("[trash] self-test OK (move + restore + perm-delete round-trip, streamed, origin, copy, "

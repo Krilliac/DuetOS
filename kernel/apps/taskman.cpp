@@ -2095,7 +2095,7 @@ void DrawAbiPeers(duetos::u32 cx, duetos::u32 cy, duetos::u32 cw, duetos::u32 ch
         }
 
         char foot[24];
-        FmtU64Right(listed, foot, 1);
+        FmtU64Plain(listed, foot, sizeof(foot));
         char line[40];
         duetos::u32 o = 0;
         StatusAppend(line, sizeof(line), &o, foot);
@@ -2381,14 +2381,9 @@ void OpenKillDialogForSelected()
             body[o++] = *s++;
     };
     append("Kill PID ");
-    char num[16];
-    FmtU64Right(r.owner_pid, num, 1);
-    // FmtU64Right left-pads — strip the lead spaces for the body.
-    for (duetos::u32 i = 0; num[i] != '\0'; ++i)
-    {
-        if (num[i] != ' ' && o + 1 < sizeof(body))
-            body[o++] = num[i];
-    }
+    char num[24];
+    FmtU64Plain(r.owner_pid, num, sizeof(num));
+    append(num);
     append(" (");
     append(r.name);
     append(") ?");

@@ -138,6 +138,17 @@ int finish_main(const char* suite)
 // Pull the pure, arch-neutral kernel TUs into this single standalone TU so
 // `add_host_test(apps_browser_wave12)` compiles cleanly without extra CMake
 // target_sources wiring on both Clang ASan+UBSan and MSVC /W4 /WX.
+#include "sync/spinlock.h"
+
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    return IrqFlags{0u};
+}
+void SpinLockRelease(SpinLock&, IrqFlags) {}
+} // namespace duetos::sync
+
 #include "apps/browser/assistant_remote.cpp"
 #include "apps/browser/dock_surface.cpp"
 #include "apps/browser/favicon.cpp"

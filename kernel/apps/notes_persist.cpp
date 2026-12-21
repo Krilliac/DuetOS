@@ -65,52 +65,8 @@ bool DesktopSessionUser(char* out, duetos::u32 cap)
 
 bool SaveAtomic(const char* tmp_path, const char* dst_path)
 {
-    namespace fat = duetos::fs::fat32;
-    using duetos::arch::SerialWrite;
-    const fat::Volume* v = fat::Fat32Volume(0);
-    if (v == nullptr)
-    {
-        SerialWrite("[notes] save: no FAT32 volume mounted\n");
+    if (!duetos::apps::user_scope::FatWriteAtomic(tmp_path, dst_path, g_buf, g_len))
         return false;
-    }
-    // Atomic save via a temp file + rename. Window of vulnerability
-    // shrinks from "delete-then-create" (where a power loss between
-    // the two leaves no file at all) to "rename" (where a power
-    // loss before the rename leaves the previous content intact and
-    // a stale temp that the next save will overwrite). Real
-    // crash safety requires a journaling FS — that's out of scope
-    // for v0 — but the rename is enough to defeat the common case.
-    fat::DirEntry tmp_existing;
-    if (fat::Fat32LookupPath(v, tmp_path, &tmp_existing))
-    {
-        // Stale temp from a previous interrupted save. Drop it so
-        // the create below succeeds.
-        fat::Fat32DeleteAtPath(v, tmp_path);
-    }
-    const i64 rc = fat::Fat32CreateAtPath(v, tmp_path, g_buf, g_len);
-    if (rc < 0)
-    {
-        SerialWrite("[notes] save: create temp failed\n");
-        return false;
-    }
-    // Now swap the temp into place. Delete-target is required by
-    // Fat32RenameAtPath's no-overwrite contract.
-    fat::DirEntry existing;
-    if (fat::Fat32LookupPath(v, dst_path, &existing))
-    {
-        if (!fat::Fat32DeleteAtPath(v, dst_path))
-        {
-            // Couldn't make room for the rename — leave the temp
-            // around so the user / next save can recover by hand.
-            SerialWrite("[notes] save: delete-existing failed; temp retained\n");
-            return false;
-        }
-    }
-    if (!fat::Fat32RenameAtPath(v, tmp_path, dst_path))
-    {
-        SerialWrite("[notes] save: rename temp -> document failed\n");
-        return false;
-    }
     g_dirty = false;
     return true;
 }
@@ -168,10 +124,30 @@ bool NotesSave()
         SerialWrite("[notes] save: cannot create NOTES directory\n");
         return false;
     }
-    if (!detail::SaveAtomic(tmp, dst))
+    if (v != nullptr && !duetos::apps::user_scope::RecoverFatBackup(dst))
+    {
+        SerialWrite("[notes] save: failed to recover backup; refused\n");
         return false;
+    }
+    if (!duetos::apps::user_scope::CheckExistingDocOwner(dst, user))
+    {
+        SerialWrite("[notes] save: existing document belongs to another account; refused\n");
+        return false;
+    }
+    char framed[duetos::apps::user_scope::kOwnerHeaderPrefixLen + duetos::core::kAuthNameMax + 1u + detail::kBufCap];
+    u32 fpos = 0;
+    for (u32 i = 0; i < duetos::apps::user_scope::kOwnerHeaderPrefixLen; ++i)
+        framed[fpos++] = duetos::apps::user_scope::kOwnerHeaderPrefix[i];
+    for (u32 i = 0; user[i] != '\0' && fpos + 1u < sizeof(framed); ++i)
+        framed[fpos++] = user[i];
+    framed[fpos++] = '\n';
+    for (u32 i = 0; i < detail::g_len && fpos < sizeof(framed); ++i)
+        framed[fpos++] = detail::g_buf[i];
+    if (!duetos::apps::user_scope::FatWriteAtomic(tmp, dst, framed, fpos))
+        return false;
+    detail::g_dirty = false;
     ++detail::g_save_epoch;
-    SerialWrite("[notes] save: user document written (atomic via temp)\n");
+    SerialWrite("[notes] save: user document written (backup-rename + owner header)\n");
     return true;
 }
 
@@ -753,7 +729,57 @@ bool NotesLoad()
         detail::AnnounceLoad(false, false, detail::g_doc, nullptr);
         return false;
     }
-    return LoadFromPath(path, detail::DocOrigin::UserNotes, "loaded your notes");
+    (void)duetos::apps::user_scope::RecoverFatBackup(path);
+    {
+        namespace fat = duetos::fs::fat32;
+        const fat::Volume* v = fat::Fat32Volume(0);
+        if (v == nullptr)
+        {
+            detail::AnnounceLoad(false, false, detail::g_doc, nullptr);
+            return false;
+        }
+        fat::DirEntry e{};
+        if (!fat::Fat32LookupPath(v, path, &e) || (e.attributes & 0x10u) != 0u)
+        {
+            detail::AnnounceLoad(false, false, detail::g_doc, nullptr);
+            return false;
+        }
+        char hdr[duetos::apps::user_scope::kOwnerHeaderPrefixLen + duetos::core::kAuthNameMax + 4u] = {};
+        const u64 hdr_want = (e.size_bytes < sizeof(hdr)) ? e.size_bytes : sizeof(hdr);
+        const i64 hdr_n = fat::Fat32ReadAt(v, &e, 0u, hdr, hdr_want);
+        if (hdr_n < 0)
+        {
+            detail::AnnounceLoad(false, false, detail::g_doc, nullptr);
+            return false;
+        }
+        const char* after_hdr = nullptr;
+        u32 after_len = 0;
+        bool had_hdr = false;
+        if (!duetos::apps::user_scope::VerifyAndStripDocOwner(user, hdr, static_cast<u32>(hdr_n), &after_hdr,
+                                                              &after_len, &had_hdr))
+        {
+            duetos::arch::SerialWrite("[notes] load: document owner mismatch; refused\n");
+            detail::AnnounceLoad(false, false, detail::g_doc, nullptr);
+            return false;
+        }
+        const u64 body_off = had_hdr ? static_cast<u64>(after_hdr - hdr) : 0u;
+        const u64 body_total = (e.size_bytes >= body_off) ? (e.size_bytes - body_off) : 0u;
+        char raw[detail::kBufCap];
+        const u64 read_cap = (body_total < detail::kBufCap) ? body_total : detail::kBufCap;
+        const i64 n = (read_cap > 0u) ? fat::Fat32ReadAt(v, &e, body_off, raw, read_cap) : 0;
+        if (n < 0)
+        {
+            detail::AnnounceLoad(false, false, detail::g_doc, nullptr);
+            return false;
+        }
+        char filtered[detail::kBufCap];
+        u32 out_len = 0;
+        const bool lossy =
+            detail::FilterLoadedText(raw, static_cast<u64>(n), body_total, filtered, detail::kBufCap, &out_len);
+        detail::DocState doc;
+        detail::SetDocState(&doc, detail::DocOrigin::UserNotes, path, lossy);
+        return detail::ReplaceOrAsk(filtered, out_len, doc, "loaded your notes") == detail::ReplaceResult::Committed;
+    }
 }
 
 bool NotesLoadFile(const char* path)
@@ -818,11 +844,13 @@ void NotesPersistSelfTest()
     // no desktop session, and must never touch a real user's notes.
     constexpr const char kTestFile[] = "NOTESST.TXT";
     constexpr const char kTestTmp[] = "NOTESST.TMP";
+    constexpr const char kTestBak[] = "NOTESST.BAK";
     fat::DirEntry pre;
-    if (fat::Fat32LookupPath(v, kTestFile, &pre))
+    if (fat::Fat32LookupPath(v, kTestFile, &pre) || fat::Fat32LookupPath(v, kTestTmp, &pre) ||
+        fat::Fat32LookupPath(v, kTestBak, &pre))
     {
-        // Don't trample whatever is on disk under that name.
-        SerialWrite("[notes] persist self-test SKIP: NOTESST.TXT exists\n");
+        // Don't trample whatever is on disk under any fixture name.
+        SerialWrite("[notes] persist self-test SKIP: fixture file exists\n");
         return;
     }
 
@@ -851,6 +879,8 @@ void NotesPersistSelfTest()
     }
 
     const bool save_ok = detail::SaveAtomic(kTestTmp, kTestFile);
+    fat::DirEntry test_entry{};
+    const bool have_test_entry = save_ok && fat::Fat32LookupPath(v, kTestFile, &test_entry);
     detail::g_len = 0;
     detail::g_cursor = 0;
     const bool load_ok = LoadFromPath(kTestFile, detail::DocOrigin::UserNotes, nullptr);
@@ -866,8 +896,24 @@ void NotesPersistSelfTest()
         (void)NotesUndo(); // pop the frame that load pushed: the boot undo ring is unchanged
     }
 
-    // Clean up the test file regardless of outcome.
-    fat::Fat32DeleteAtPath(v, kTestFile);
+    // Clean up the test file regardless of outcome (identity-checked so a
+    // concurrent replacement is never deleted).
+    if (have_test_entry && test_entry.slot_pos != 0u)
+    {
+        struct IdCtx
+        {
+            u64 pos;
+            u64 gen;
+        } id{test_entry.slot_pos, test_entry.slot_gen};
+        (void)fat::Fat32DeleteAtPathIf(
+            v, kTestFile,
+            [](const fat::Volume*, const fat::DirEntry& e, void* ctx)
+            {
+                const auto* want = static_cast<const IdCtx*>(ctx);
+                return want->pos != 0u && e.slot_pos == want->pos && e.slot_gen == want->gen;
+            },
+            &id);
+    }
 
     // ---- open / lossy policy --------------------------------------------
     // The unasked save never writes an opened file (the file and the user's

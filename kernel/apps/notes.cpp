@@ -2389,10 +2389,12 @@ u32 NotesReplaceAll(const char* query, const char* replacement)
         }
         if (match)
         {
-            // Bail out cleanly if the replacement would push the
-            // scratch buffer past kBufCap. Whatever has been
-            // committed so far is preserved.
-            if (sout + rlen > kBufCap)
+            // Bail out cleanly before applying any replacement whose expansion
+            // would leave insufficient room for the untouched tail. That keeps
+            // sout + (g_len - sin) <= kBufCap across the whole loop, so the
+            // trailing copy below preserves 100% of the remaining document.
+            const u64 rem_after = static_cast<u64>(g_len - (sin + qlen));
+            if (static_cast<u64>(sout) + rlen + rem_after > kBufCap)
                 break;
             for (u32 k = 0; k < rlen; ++k)
                 scratch[sout++] = repl[k];
