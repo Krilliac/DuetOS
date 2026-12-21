@@ -17,13 +17,15 @@ bool ThemeDrawsFocusRing(const Theme& theme)
     return ThemeTactilityEffective() && theme.focus_glow_colour != 0U;
 }
 
-} // namespace
-
+// Corner radius a field drawn now gets: the theme's window radius when the
+// theme draws a focus ring, else 0.
 u32 FieldFrameRadius()
 {
     const Theme& theme = ThemeCurrent();
     return ThemeDrawsFocusRing(theme) ? theme.window_radius : 0U;
 }
+
+} // namespace
 
 void FieldFramePaint(u32 x, u32 y, u32 w, u32 h, const FieldFrameColours& colours, bool focused)
 {

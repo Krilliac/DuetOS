@@ -29,12 +29,10 @@ struct FieldFrameColours
     u32 focus;  // 2 px outline with focus, on a theme without a focus ring
 };
 
-/// Corner radius a field drawn now gets: the theme's window radius when the
-/// theme draws a focus ring (tactility on and a glow colour set), else 0.
-u32 FieldFrameRadius();
-
 /// Paint the field at (x, y, w, h): the body, then the focus ring (or the
 /// plain `focus` outline) when `focused`, else the `border` outline. The
+/// corners take the theme's window radius when the theme draws a focus ring
+/// (tactility on and a glow colour set) and are square otherwise. The
 /// caller draws the text and caret on top. No-op for an empty rect.
 void FieldFramePaint(u32 x, u32 y, u32 w, u32 h, const FieldFrameColours& colours, bool focused);
 
