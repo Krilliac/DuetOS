@@ -60,11 +60,45 @@ DUETOS_NO_SANITIZE_WRAP inline void StoreLE64(u8* p, u64 v)
 
 // 1024-byte block = 128 u64s (4 blocks per 4 KiB physical page).
 constexpr u32 kQWordsPerBlock = kArgon2idBlockBytes / 8;
+#if !defined(DUETOS_HOST_TEST)
 constexpr u32 kBlocksPerPage = 4;
+#endif
 
 struct Block
 {
     u64 v[kQWordsPerBlock];
+};
+
+// Non-elidable 64-bit-word wipe for 8-byte-aligned Block and u64[] buffers.
+// Avoids crypto::VolatileZero's byte-by-byte volatile loop (8x fewer stores
+// and 8x fewer ASan/TSan shadow checks across Argon2id's 64 MiB matrix and
+// per-block Compress scratch).
+inline void VolatileZeroQwords(u64* ptr, u64 count)
+{
+    if (ptr == nullptr || count == 0)
+        return;
+    volatile u64* p = ptr;
+    for (u64 i = 0; i < count; ++i)
+        p[i] = 0;
+}
+
+struct ScopeWipeBlock
+{
+    Block& blk;
+    explicit ScopeWipeBlock(Block& b) : blk(b) {}
+    ~ScopeWipeBlock() { VolatileZeroQwords(blk.v, kQWordsPerBlock); }
+    ScopeWipeBlock(const ScopeWipeBlock&) = delete;
+    ScopeWipeBlock& operator=(const ScopeWipeBlock&) = delete;
+};
+
+struct ScopeWipeQwords
+{
+    u64* ptr;
+    u64 count;
+    ScopeWipeQwords(u64* p, u64 n) : ptr(p), count(n) {}
+    ~ScopeWipeQwords() { VolatileZeroQwords(ptr, count); }
+    ScopeWipeQwords(const ScopeWipeQwords&) = delete;
+    ScopeWipeQwords& operator=(const ScopeWipeQwords&) = delete;
 };
 
 // Page-backed block matrix on the kernel (zero contiguous-64 MiB requirement);
@@ -142,7 +176,8 @@ class BlockMatrix
             {
                 if (pages_[i] != nullptr)
                 {
-                    crypto::VolatileZero(pages_[i], kBlocksPerPage * sizeof(Block));
+                    for (u32 b = 0; b < kBlocksPerPage; ++b)
+                        VolatileZeroQwords(pages_[i][b].v, kQWordsPerBlock);
                     duetos::mm::FreeFrame(duetos::mm::VirtToPhys(pages_[i]));
                     pages_[i] = nullptr;
                 }
@@ -154,7 +189,8 @@ class BlockMatrix
 #else
         if (buf_ != nullptr)
         {
-            crypto::VolatileZero(buf_, static_cast<u64>(block_count_) * sizeof(Block));
+            for (u32 b = 0; b < block_count_; ++b)
+                VolatileZeroQwords(buf_[b].v, kQWordsPerBlock);
             duetos::mm::KFree(buf_);
             buf_ = nullptr;
         }
@@ -328,9 +364,9 @@ DUETOS_NO_SANITIZE_WRAP void Compress(Block& dst, const Block& x, const Block& y
     Block r;
     Block q;
     u64 v[16];
-    crypto::ScopeWipe wipe_r{&r, sizeof(r)};
-    crypto::ScopeWipe wipe_q{&q, sizeof(q)};
-    crypto::ScopeWipe wipe_v{v, sizeof(v)};
+    ScopeWipeBlock wipe_r{r};
+    ScopeWipeBlock wipe_q{q};
+    ScopeWipeQwords wipe_v{v, 16};
     for (u32 i = 0; i < kQWordsPerBlock; ++i)
         r.v[i] = x.v[i] ^ y.v[i];
 
@@ -368,7 +404,7 @@ DUETOS_NO_SANITIZE_WRAP void Compress(Block& dst, const Block& x, const Block& y
 DUETOS_NO_SANITIZE_WRAP void CompressXor(Block& dst, const Block& x, const Block& y)
 {
     Block tmp;
-    crypto::ScopeWipe wipe_tmp{&tmp, sizeof(tmp)};
+    ScopeWipeBlock wipe_tmp{tmp};
     Compress(tmp, x, y);
     BlockXor(dst, tmp);
 }
@@ -464,7 +500,7 @@ void NextAddresses(IdxState& s)
     static const Block kZeroBlock = {};
     s.input.v[6] += 1;
     Block tmp;
-    crypto::ScopeWipe wipe_tmp{&tmp, sizeof(tmp)};
+    ScopeWipeBlock wipe_tmp{tmp};
     Compress(tmp, kZeroBlock, s.input);
     Compress(s.addresses, kZeroBlock, tmp);
 }
@@ -637,7 +673,9 @@ bool Argon2idDerive(const u8* password, u32 password_len, const u8* salt, u32 sa
             for (u32 lane = 0; lane < parallelism; ++lane)
             {
                 IdxState idx;
-                crypto::ScopeWipe wipe_idx{&idx, sizeof(idx)};
+                crypto::ScopeWipe wipe_flag{&idx.data_independent, sizeof(idx.data_independent)};
+                ScopeWipeBlock wipe_addr{idx.addresses};
+                ScopeWipeBlock wipe_input{idx.input};
                 InitIdxState(idx, data_independent, pass, lane, slice, m_prime, params.time_cost);
 
                 const u32 starting_index = (pass == 0 && slice == 0) ? 2u : 0u;
@@ -702,7 +740,7 @@ bool Argon2idDerive(const u8* password, u32 password_len, const u8* salt, u32 sa
     // -------------- Final tag --------------
     // C = XOR of last blocks of every lane.
     Block c;
-    crypto::ScopeWipe wipe_c{&c, sizeof(c)};
+    ScopeWipeBlock wipe_c{c};
     BlockCopy(c, memory.At(0 * lane_length + (lane_length - 1u)));
     for (u32 lane = 1; lane < parallelism; ++lane)
     {

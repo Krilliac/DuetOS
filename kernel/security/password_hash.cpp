@@ -12,6 +12,10 @@
 #include "util/build_config.h"
 #include "util/random.h"
 
+#if defined(DUETOS_HOST_TEST) && defined(_MSC_VER)
+#include <atomic>
+#endif
+
 namespace duetos::security
 {
 
@@ -124,8 +128,46 @@ bool LowRamKdfProfile()
 #endif
 }
 
+#if defined(DUETOS_HOST_TEST)
+// Host-test-only override for (memory_kib, time_cost) packed into one u64
+// (high 32 bits = memory_kib, low 32 bits = time_cost). Disabled (0) by
+// default; compiled out of the kernel build. Never called by KDF-profile
+// suites (password_kdf_profile, auth_argon2_v2, auth_decoy, seal_key_s4,
+// seal_boot_s4, rbac_sealed_w4, w2g_auth_window, security_pentest_hardening).
+constinit u64 g_host_test_argon2id_profile = 0;
+
+u64 LoadHostTestArgon2idProfile()
+{
+#if defined(_MSC_VER)
+    return std::atomic_ref<u64>(g_host_test_argon2id_profile).load(std::memory_order_relaxed);
+#else
+    return __atomic_load_n(&g_host_test_argon2id_profile, __ATOMIC_RELAXED);
+#endif
+}
+
+void StoreHostTestArgon2idProfile(u64 packed)
+{
+#if defined(_MSC_VER)
+    std::atomic_ref<u64>(g_host_test_argon2id_profile).store(packed, std::memory_order_relaxed);
+#else
+    __atomic_store_n(&g_host_test_argon2id_profile, packed, __ATOMIC_RELAXED);
+#endif
+}
+#endif
+
 void FillArgon2idDefaults(Argon2idParams& p)
 {
+#if defined(DUETOS_HOST_TEST)
+    const u64 host_ov = LoadHostTestArgon2idProfile();
+    if (host_ov != 0)
+    {
+        p.memory_kib = static_cast<u32>(host_ov >> 32);
+        p.time_cost = static_cast<u32>(host_ov & 0xFFFFFFFFu);
+        p.parallelism = kArgon2idParallelism;
+        p.reserved = 0;
+        return;
+    }
+#endif
     if (PasswordKdfCheapProfile() || LowRamKdfProfile())
     {
         p.memory_kib = kArgon2idMemKibEmu;
@@ -141,6 +183,23 @@ void FillArgon2idDefaults(Argon2idParams& p)
 }
 
 } // namespace
+
+#if defined(DUETOS_HOST_TEST)
+void SetHostTestArgon2idProfile(u32 memory_kib, u32 time_cost)
+{
+    if (memory_kib == 0 && time_cost == 0)
+    {
+        StoreHostTestArgon2idProfile(0);
+        return;
+    }
+    if (memory_kib < kArgon2idMinMemKib || memory_kib > kArgon2idMaxMemKib || time_cost == 0 ||
+        time_cost > kArgon2idMaxTimeCost)
+    {
+        return;
+    }
+    StoreHostTestArgon2idProfile((static_cast<u64>(memory_kib) << 32) | static_cast<u64>(time_cost));
+}
+#endif
 
 Argon2idParams PasswordArgon2idDefaults()
 {

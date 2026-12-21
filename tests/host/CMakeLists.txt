@@ -10268,3 +10268,19 @@ add_test(
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-drsh-spake2p-contract.py"
             "${CMAKE_SOURCE_DIR}/../.."
 )
+
+# FIX-w7-pr4-ci (FL-auth-persist-wave22-64mib-budget): optimize the pure
+# RFC 9106 Argon2id/Blake2b and PBKDF2-HMAC-SHA256 compute TUs under host
+# sanitizers (keeping ASan+UBSan/TSan and -UNDEBUG active) so real 64 MiB t=3
+# and 600k-iteration PBKDF2 tests stay well inside CTest TIMEOUT 300 and the
+# CI job budget without weakening KDF cost or caching away real derivations.
+if(NOT MSVC)
+    set_property(SOURCE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        APPEND PROPERTY COMPILE_OPTIONS -O2
+    )
+endif()

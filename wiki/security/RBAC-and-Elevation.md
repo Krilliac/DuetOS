@@ -253,7 +253,6 @@ and the caller falls through to the legacy denial branch
 | `developer`   | FsRead, FsWrite, SpawnThread, Debug, SerialConsole, Input        | `kCapFsWrite = 30 min`    |
 | `netop`       | Net, NetAdmin, FsRead                                            | `kCapNetAdmin = 30 sec`   |
 | `auditor`     | FsRead, SerialConsole, Input                                     | default 5 min             |
-
 | `sandbox`     | none — explicit deny role for untrusted PEs                      | n/a                       |
 
 `AudioCapture` (`kCapAudioCapture = 14`, microphone capture) is held only by `root` (and `CapSetTrusted()`); `developer`, `auditor`, `netop`, `sandbox`, and `ServiceManifest v1` do not receive it. Existing v2 `RBAC.DUE` snapshots (14 grace slots) still import under snapshot format v3 with slot 14 defaulted to `RolePolicy::kUseDefault` and no `cap_mask` widening.
