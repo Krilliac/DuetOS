@@ -150,9 +150,8 @@ bool BootSlotStep(bool confirm_healthy)
     // heartbeat, `update commit` and slotinfo).
     const bs::Slot cmdline_slot = bs::BootRunningSlot();
 
-    // The heartbeat drives HungTaskTick(), so it must never block on the
-    // filesystem: an I/O hang here silences the detector whose entire job
-    // is to report I/O hangs. That is not hypothetical — on 2026-08-03 a
+    // The heartbeat must not block on the filesystem: every other periodic
+    // health duty waits behind it. That is not hypothetical — on 2026-08-03 a
     // wedged FAT32 write stopped the heartbeat at t=18.2s and the
     // hung-task detector never ran again for the remaining 455 seconds,
     // so a task hung for 459 s produced zero warnings and CI saw only an
@@ -160,7 +159,10 @@ bool BootSlotStep(bool confirm_healthy)
     //
     // Resolve the selected ESP and take ONLY its actual volume slot mutex
     // with a bound, retrying on the next beat if it is contended. Delaying
-    // a boot-slot update is cheap; losing the watchdog is not.
+    // a boot-slot update is cheap; losing the heartbeat is not. The reads
+    // under that lock can still wedge (USB mass storage has no timeout on
+    // its session lock), which is why the hung-task detector has a task of
+    // its own (HungTaskWatchMain).
     const ::duetos::fs::fat32::Volume* vol = nullptr;
     const auto esp_st = ::duetos::fs::fat32::Fat32TryAcquireEspVolume(::duetos::fs::fat32::kFat32BestEffortTicks, &vol);
     if (esp_st == ::duetos::fs::fat32::Fat32TryStatus::Busy)
@@ -524,12 +526,6 @@ void RegisterHeartbeatKstats()
             DeltaClampMonotonic("heap_free_count", heap_stats.free_count, prev_heap_stats.free_count);
         const u64 ctx_switches_per_sec = (beat_ticks > 0) ? (ctx_switches_delta * kTimerHz) / beat_ticks : 0;
 
-        // Hung-task detector FIRST, before any Info-level logging or
-        // status work below. Running the watchdog at the top of the beat
-        // ensures it fires even if a downstream diagnostic call stalls;
-        // HungTaskTick() takes no filesystem locks and allocates nothing.
-        ::duetos::diag::HungTaskTick();
-
         // One compound line per stat category. Keeping each line short
         // enough that grep extracts one field cleanly, and keeping the
         // category on the left so log reading is predictable.
@@ -576,8 +572,6 @@ void RegisterHeartbeatKstats()
         const auto& h = RuntimeCheckerStatusRead();
         LogWithValue(LogLevel::Info, "kheartbeat", "health_last_scan_issues", h.last_scan_issues);
         LogWithValue(LogLevel::Info, "kheartbeat", "health_issues_total", h.issues_found_total);
-
-        // (Hung-task detector runs at the top of the beat — see there.)
 
         // Drain any deferred fault-react reports recorded from
         // the trap handler since the previous beat. Each pending
@@ -669,6 +663,18 @@ void RegisterHeartbeatKstats()
     }
 }
 
+// The hung-task detector on its own task. Nothing here touches storage: the
+// heartbeat does (boot-slot record, boot-sector health scan), and a read
+// that never returns must not silence the detector that reports it.
+[[noreturn]] void HungTaskWatchMain(void* /*arg*/)
+{
+    for (;;)
+    {
+        sched::SchedSleepTicks(kHeartbeatTicks);
+        ::duetos::diag::HungTaskTick();
+    }
+}
+
 } // namespace
 
 void BootSlotChargeEarly()
@@ -691,6 +697,7 @@ void StartHeartbeatThread()
     s_started = true;
 
     sched::SchedCreate(&HeartbeatMain, nullptr, "kheartbeat");
+    sched::SchedCreate(&HungTaskWatchMain, nullptr, "khungtask");
 }
 
 } // namespace duetos::core

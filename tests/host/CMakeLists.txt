@@ -11404,4 +11404,4 @@ host_kernel_function(calendar_persist apps/calendar.cpp "bool CalendarLoad" cale
 add_host_test(hung_task_watch)
 target_include_directories(test_hung_task_watch PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
 host_kernel_function(hung_task_watch diag/heartbeat.cpp "void StartHeartbeatThread" hung_task_watch_start)
-file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/hung_task_watch_main.inc" CONTENT "\n")
+host_kernel_function(hung_task_watch diag/heartbeat.cpp "[[noreturn]] void HungTaskWatchMain" hung_task_watch_main)

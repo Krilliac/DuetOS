@@ -276,8 +276,8 @@ const Volume* Fat32EspVolume();
 /// That distinction is not academic. On 2026-08-03 a FAT32 write wedged
 /// while holding the volume lock; the kheartbeat task then blocked
 /// acquiring it inside PersistBootSlotState and never beat again for 455
-/// seconds. Because HungTaskTick() runs from inside the heartbeat beat,
-/// the hung-task detector went with it — so a task hung for 459 s
+/// seconds. HungTaskTick() then ran from inside the heartbeat beat (it has
+/// its own task now), so the detector went with it — a task hung for 459 s
 /// produced zero warnings and the whole thing surfaced only as an opaque
 /// `qemu_timeout`. A watchdog that the watched subsystem can block is not
 /// a watchdog.

@@ -18993,3 +18993,16 @@ Rejected:
   without repairing the file by hand.
 - Promoting the orphaned `.TMP` to the document: `FatWriteAtomic` treats a temp
   with no document as unverified, and it can be a partial write.
+
+## 2026-12-21 - The hung-task detector has its own task, off the heartbeat (LG-05)
+
+`HungTaskTick` runs on `khungtask`, which only sleeps and ticks. `kheartbeat`
+reads block devices (the ESP boot-slot record, LBA 0/1 of every disk in the
+health scan), and a wedged USB stick can hold such a read for ever.
+
+Rejected:
+- Moving only the boot-slot step to a worker task: the health scan's sector
+  reads stay on the heartbeat, so the detector could still be silenced, and the
+  next disk-touching heartbeat duty would reopen the hole.
+- A timeout on the USB mass-storage session lock alone: it bounds one driver,
+  not the detector's dependence on whatever the heartbeat calls.

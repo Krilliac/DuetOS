@@ -79,7 +79,7 @@ namespace duetos::core
 namespace
 {
 
-[[maybe_unused]] constexpr u64 kHeartbeatTicks = 500;
+constexpr u64 kHeartbeatTicks = 500;
 
 // The heartbeat, blocked inside a block read: it never comes back to do
 // anything else.
