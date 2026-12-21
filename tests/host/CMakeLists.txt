@@ -11423,3 +11423,23 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/apps/trash.cpp"
 )
 target_link_libraries(test_fat32_dir_move PRIVATE Threads::Threads)
+
+# a-fat32: file reads fetch contiguous clusters with one command per 64 KiB
+# (command counts, fragmented and damaged chains, bad sectors, full heap).
+add_host_test(fat32_read_runs)
+target_compile_definitions(test_fat32_read_runs PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_fat32_read_runs
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_reserved.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_volume.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+)
+target_link_libraries(test_fat32_read_runs PRIVATE Threads::Threads)

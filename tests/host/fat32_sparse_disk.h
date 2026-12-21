@@ -6,9 +6,11 @@
 //
 //   - Any size: absent sectors read as zeros, so a 16 GiB disk costs only the
 //     sectors a test writes.
-//   - Every transfer is checked: the driver stages all its I/O through a
-//     kScratchBytes buffer, so a longer transfer (or one that would run past
-//     the end of a scratch buffer) is counted in `bad_transfers`.
+//   - Every transfer is checked: the driver stages its I/O through its
+//     kScratchBytes scratch, or through one KMalloc block of at most
+//     kMaxTransferBytes. A longer transfer, or one over 4 KiB that is not
+//     inside a live KMalloc block (caller memory, or past the end of the
+//     scratch), is refused and counted in `bad_transfers`.
 //   - Every write is journalled with the flush epoch it was issued in, so a
 //     test can rebuild what a power cut leaves behind (PowerCutImages).
 
@@ -24,6 +26,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -38,6 +41,9 @@ using duetos::u64;
 using duetos::u8;
 
 inline constexpr u32 kSectorBytes = 512u;
+// Longest single command the driver may issue (the block layer's bounce chunk
+// and the NVMe staging buffer are this long).
+inline constexpr u64 kMaxTransferBytes = 64u * 1024u;
 using Sector = std::array<u8, kSectorBytes>;
 using Media = std::unordered_map<u64, Sector>;
 
@@ -61,6 +67,10 @@ struct Disk
     u64 read_calls = 0;
     u64 write_calls = 0;
     u64 sectors_written = 0;
+    bool trace_on = false; // record every read command as (lba, sectors)
+    std::vector<std::pair<u64, u32>> read_trace;
+    u64 fail_read_lba = ~u64{0}; // every read that covers this sector fails
+    bool fail_kmalloc = false;   // KMalloc returns nullptr
     u32 bad_transfers = 0;
     std::string log;               // every WARN / ERROR line, newline separated
     u32 fail_flush_at = 0;         // the n-th flush from now fails (0 = none)
@@ -438,10 +448,25 @@ inline bool DumpImage(const char* path)
     return std::fclose(f) == 0 && ok;
 }
 
-// The transfer must fit the driver's staging buffer.
+// Live KMalloc blocks (address -> bytes).
+inline std::map<const u8*, u64> g_heap_blocks;
+inline std::mutex g_heap_lock;
+
+// The transfer must fit one of the driver's staging buffers.
 inline bool TransferFits(const void* buf, u32 count)
 {
-    return count != 0 && u64(count) * kSectorBytes <= duetos::fs::fat32::internal::kScratchBytes && buf != nullptr;
+    const u64 bytes = u64(count) * kSectorBytes;
+    if (count == 0 || buf == nullptr || bytes > kMaxTransferBytes)
+        return false;
+    if (bytes <= duetos::fs::fat32::internal::kScratchBytes)
+        return true;
+    const std::lock_guard<std::mutex> lock(g_heap_lock);
+    auto it = g_heap_blocks.upper_bound(static_cast<const u8*>(buf));
+    if (it == g_heap_blocks.begin())
+        return false;
+    --it;
+    const u64 at = static_cast<u64>(static_cast<const u8*>(buf) - it->first);
+    return at < it->second && bytes <= it->second - at;
 }
 
 } // namespace fat32_sparse
@@ -495,7 +520,11 @@ i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
         ++g_disk.bad_transfers;
         return -1;
     }
+    if (g_disk.trace_on)
+        g_disk.read_trace.emplace_back(lba, count);
     ++g_disk.read_calls;
+    if (g_disk.fail_read_lba >= lba && g_disk.fail_read_lba - lba < count)
+        return -1;
     for (u32 i = 0; i < count; ++i)
         LoadSector(g_disk.media, lba + i, static_cast<u8*>(buf) + std::size_t(i) * kSectorBytes);
     return 0;
@@ -550,10 +579,19 @@ namespace duetos::mm
 {
 void* KMalloc(u64 bytes)
 {
-    return std::malloc(static_cast<std::size_t>(bytes == 0 ? 1 : bytes));
+    if (fat32_sparse::g_disk.fail_kmalloc)
+        return nullptr;
+    void* const p = std::malloc(static_cast<std::size_t>(bytes == 0 ? 1 : bytes));
+    const std::lock_guard<std::mutex> lock(fat32_sparse::g_heap_lock);
+    fat32_sparse::g_heap_blocks[static_cast<const u8*>(p)] = bytes;
+    return p;
 }
 void KFree(void* ptr)
 {
+    {
+        const std::lock_guard<std::mutex> lock(fat32_sparse::g_heap_lock);
+        fat32_sparse::g_heap_blocks.erase(static_cast<const u8*>(ptr));
+    }
     std::free(ptr);
 }
 } // namespace duetos::mm
