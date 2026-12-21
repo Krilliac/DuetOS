@@ -801,7 +801,10 @@ KernelHeapStats KernelHeapStatsRead()
 SystemMemoryStats SystemMemoryStatsRead()
 {
     const KernelHeapStats heap = KernelHeapStatsRead();
-    return ComputeSystemMemoryStats(TotalFrames(), FreeFramesCount(), HwReservedFrames(), KernelImageFrames(), heap);
+    SystemMemoryStats stats =
+        ComputeSystemMemoryStats(TotalFrames(), FreeFramesCount(), HwReservedFrames(), KernelImageFrames(), heap);
+    stats.installed_bytes = InstalledFrames() * kPageSize;
+    return stats;
 }
 
 bool KernelHeapStatsTryRead(KernelHeapStats* out)

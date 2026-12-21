@@ -18960,3 +18960,11 @@ Rejected:
 - Keeping the H:4 `0x04` prefix inside `hci_rust`: forced `hci.cpp` to duplicate event parsing because `btusb` and `BtUartHciLink` both deliver transport-stripped event buffers.
 - Leaving `BtUartHciLink` without shared PB START+CONT ACL reassembly: fragmented LE L2CAP PDUs (SMP Public Key, GATT Read Blob) over UART would misroute differently from `btusb`.
 - Registering a stubbed `ath9k_htc` `WirelessDevice` whose `Up` op returns `Unsupported`: would advertise a non-functional interface instead of tracking the HTC/WMI slice honestly in the Roadmap.
+
+### Total RAM means usable RAM; fitted RAM is a separate figure (2026-12-21, a-memory)
+
+`TotalFrames()` used to be the bitmap size, an address bound that spans the PCI hole (4 GiB fitted read as 6 GiB), and `FreeFramesCount()` included RAM above the 1 GiB direct map that no allocation can return. Pressure checks compare the two, so they could not fire on a machine with more than 1 GiB. Both now describe only RAM the allocator manages, and `InstalledFrames()` reports what is fitted. Windows (`GlobalMemoryStatusEx` against `GetPhysicallyInstalledSystemMemory`) and Linux (`MemTotal`) make the same split.
+
+Rejected:
+- Reporting all fitted RAM as the total: programs size caches and pools from it and would plan for memory they can never get, and `total - free` would show gigabytes "in use" on an idle machine.
+- Leaving unreachable frames marked free and clamping in each reader: about 15 callers read the pair, and one missed clamp brings the wrong pressure figure back.

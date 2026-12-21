@@ -80,6 +80,21 @@ void TestPressureIsVisibleOnLargeMachines()
     }
     EXPECT_TRUE((mm::FreeFramesCount() * 100) / mm::TotalFrames() < 10);
 }
+
+// What is fitted is still reported, on its own: holes left out, RAM above the
+// direct map included. QEMU keeps a few hundred KiB below 1 MiB and at the top.
+void ExpectFittedRamReported(u64 mib)
+{
+    Boot(mib);
+    const u64 fitted = mm::InstalledFrames() * kPage;
+    EXPECT_TRUE(fitted <= mib * kMiB);
+    EXPECT_TRUE(fitted + 2 * kMiB >= mib * kMiB);
+    EXPECT_TRUE(mm::TotalFrames() <= mm::InstalledFrames());
+    if (mib <= 1024)
+    {
+        EXPECT_EQ(mm::TotalFrames(), mm::InstalledFrames());
+    }
+}
 } // namespace
 
 int main()
@@ -87,5 +102,9 @@ int main()
     TestHoleAndHighRamAreNotUsed();
     RunIsolated("free means allocatable", TestFreeMeansAllocatable);
     RunIsolated("pressure is visible on large machines", TestPressureIsVisibleOnLargeMachines);
+    for (u64 mib : {u64{512}, u64{1024}, u64{4096}, u64{8192}})
+    {
+        RunIsolated("fitted ram reported", [mib] { ExpectFittedRamReported(mib); });
+    }
     return ::duetos_host_test::finish_main("mm_ram_accounting");
 }

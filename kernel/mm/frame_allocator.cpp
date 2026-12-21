@@ -92,7 +92,12 @@ constinit u64 g_bitmap_bytes = 0;
 constinit u64 g_alloc_ceiling_frames = 0;
 constinit u64 g_next_hint = 0; // search hint for AllocateFrame
 constinit u64 g_free_count = 0;
+// RAM the allocator manages: RAM frames below g_alloc_ceiling_frames. Holes in
+// the physical address space and RAM above the ceiling are not in it, so
+// total - free is always memory something is really using.
 constinit u64 g_total_frames = 0;
+// All RAM in the machine, including what lies above the ceiling.
+constinit u64 g_installed_frames = 0;
 constinit u64 g_peak_used_frames = 0;
 constinit u64 g_hw_reserved_frames = 0;
 constinit u64 g_kernel_image_frames = 0;
@@ -679,18 +684,55 @@ void FreeAvailableMmapEntry(const MultibootMmapEntry& entry)
         return;
     }
 
-    // Overflow-free page bounds clamped to the bitmap ceiling (gm:s27:01).
+    // Overflow-free page bounds clamped to the bitmap (gm:s27:01) and to the
+    // allocation ceiling: a frame the allocator can never hand out stays
+    // "used" in the bitmap, so it is never counted as free memory.
     const u64 first = FrameCountCeil(entry.base_addr);
     const u64 end = entry.base_addr + entry.length;
     u64 last = end >> kPageSizeLog2;
-    if (last > g_bitmap_frames)
+    const u64 limit = (g_alloc_ceiling_frames < g_bitmap_frames) ? g_alloc_ceiling_frames : g_bitmap_frames;
+    if (last > limit)
     {
-        last = g_bitmap_frames;
+        last = limit;
     }
     for (u64 f = first; f < last; ++f)
     {
         BitmapMarkFree(f);
     }
+}
+
+// RAM frames the memory map describes below `limit_frames`. ACPI tables and
+// NVS live in RAM, so they count; holes, MMIO and reserved ranges do not.
+// Entries are rounded inwards exactly like FreeAvailableMmapEntry, and the sum
+// is capped at the limit, so the result is never below the number of frames
+// that function frees, even for a map whose entries overlap.
+u64 CountRamFramesBelow(uptr info_phys, u64 limit_frames)
+{
+    u64 frames = 0;
+    ForEachMmapEntry(info_phys,
+                     [&](const MultibootMmapEntry& entry)
+                     {
+                         if (entry.type != kMmapTypeAvailable && entry.type != kMmapTypeAcpiReclaimable &&
+                             entry.type != kMmapTypeAcpiNvs)
+                         {
+                             return;
+                         }
+                         if (entry.length == 0 || entry.length > (~0ULL - entry.base_addr))
+                         {
+                             return;
+                         }
+                         const u64 first = FrameCountCeil(entry.base_addr);
+                         u64 last = (entry.base_addr + entry.length) >> kPageSizeLog2;
+                         if (last > limit_frames)
+                         {
+                             last = limit_frames;
+                         }
+                         if (last > first)
+                         {
+                             frames += last - first;
+                         }
+                     });
+    return (frames < limit_frames) ? frames : limit_frames;
 }
 
 } // namespace
@@ -829,12 +871,14 @@ void FrameAllocatorInit(uptr multiboot_info_phys, const FrameAllocatorBootLayout
     {
         g_bitmap[i] = 0xFF;
     }
-    g_total_frames = g_bitmap_frames;
+    // Not g_bitmap_frames: that is an address bound and spans the PCI hole.
+    g_total_frames = CountRamFramesBelow(multiboot_info_phys, g_alloc_ceiling_frames);
+    g_installed_frames = CountRamFramesBelow(multiboot_info_phys, g_bitmap_frames);
     g_free_count = 0;
 
     ForEachMmapEntry(multiboot_info_phys, [&](const MultibootMmapEntry& entry) { FreeAvailableMmapEntry(entry); });
 
-    // Hardware/firmware reserved holes already excluded by the Multiboot2 map.
+    // RAM the firmware keeps (ACPI tables and NVS).
     u64 hw_reserved = (g_total_frames > g_free_count) ? (g_total_frames - g_free_count) : 0ULL;
     u64 kernel_image = 0ULL;
     auto charge_delta = [](u64 free_before, u64* bucket)
@@ -2033,6 +2077,11 @@ u64 TotalFrames()
     return g_total_frames;
 }
 
+u64 InstalledFrames()
+{
+    return g_installed_frames;
+}
+
 u64 FreeFramesCount()
 {
     return g_free_count;
@@ -2048,8 +2097,8 @@ u64 KernelImageFrames()
     return g_kernel_image_frames;
 }
 
-// Counts free bitmap bits strictly below `max_phys` against `g_bitmap_frames`;
-// intentionally does not clamp to `g_alloc_ceiling_frames`.
+// Counts free bitmap bits strictly below `max_phys`. Frames above
+// `g_alloc_ceiling_frames` are never marked free, so none are counted.
 u64 FreeFramesInRange(PhysAddr max_phys)
 {
     sync::SpinLockRecursiveGuard g_lock(g_frame_lock);

@@ -561,6 +561,14 @@ void RefreshSysmonHeader()
     AppendStr(g_header_text, &lp, sizeof(g_header_text), "M  AVAIL ");
     AppendU64(g_header_text, &lp, sizeof(g_header_text), mem.available_bytes >> 20);
     AppendStr(g_header_text, &lp, sizeof(g_header_text), "M");
+    if (mem.installed_bytes > mem.total_bytes)
+    {
+        // The machine has RAM the kernel cannot use yet: say so, or the
+        // total above looks like a mistake.
+        AppendStr(g_header_text, &lp, sizeof(g_header_text), "  FITTED ");
+        AppendU64(g_header_text, &lp, sizeof(g_header_text), mem.installed_bytes >> 20);
+        AppendStr(g_header_text, &lp, sizeof(g_header_text), "M");
+    }
     g_header_text[(lp < sizeof(g_header_text)) ? lp : sizeof(g_header_text) - 1] = '\0';
 }
 

@@ -133,20 +133,29 @@ void FreeFrame(PhysAddr frame);
 /// frames outside the original run will be marked free silently.
 void FreeContiguousFrames(PhysAddr base, u64 count);
 
-/// Diagnostic counters; cheap enough to read at any time.
+/// Memory counters; cheap enough to read at any time.
+///
+/// `TotalFrames()` is the RAM this allocator manages and `FreeFramesCount()`
+/// the part of it an allocation can get right now, so total - free is memory
+/// in use and free / total is a true pressure figure. Neither counts holes in
+/// the physical address space (the PCI hole) nor RAM above the 1 GiB direct
+/// map, which the allocator cannot hand out.
+///
+/// `InstalledFrames()` is all RAM in the machine, reachable or not. Use it
+/// only to tell the user what is fitted, never as a budget.
 u64 TotalFrames();
 u64 FreeFramesCount();
+u64 InstalledFrames();
 /// Boot-time frame-breakdown counters captured by `FrameAllocatorInit`.
-/// `HwReservedFrames()` covers firmware/ACPI/low-1MiB/MMIO/bitmap/MBI
+/// `HwReservedFrames()` covers firmware/ACPI/low-1MiB/bitmap/MBI RAM
 /// reservations; `KernelImageFrames()` covers the kernel ELF image
 /// (`.text`/`.rodata`/`.data`/`.bss` and optional embedded blob).
 u64 HwReservedFrames();
 u64 KernelImageFrames();
 /// Count free 4 KiB frames in the bitmap whose physical address is strictly
 /// less than `max_phys` (`max_phys == 0` returns `FreeFramesCount()`).
-/// Note: counts directly against `g_bitmap_frames` without clamping to
-/// `g_alloc_ceiling_frames` (unlike `AllocateFrameInRange`, which caps
-/// allocations to the direct-map ceiling).
+/// Frames above the direct-map ceiling are never free, so a `max_phys` above
+/// it counts the same frames as `AllocateFrameInRange` could return.
 u64 FreeFramesInRange(PhysAddr max_phys);
 u64 PeakUsedFrames();
 

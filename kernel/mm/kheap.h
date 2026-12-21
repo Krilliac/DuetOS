@@ -83,7 +83,8 @@ struct KernelHeapStats
 /// (up to any sub-page rounding when pool_bytes is not page-aligned).
 struct SystemMemoryStats
 {
-    u64 total_bytes;        ///< Total hardware RAM covered by PMM (TotalFrames * 4 KiB).
+    u64 installed_bytes;    ///< All RAM fitted (InstalledFrames * 4 KiB). Not part of the partition.
+    u64 total_bytes;        ///< RAM the PMM can hand out (TotalFrames * 4 KiB).
     u64 hw_reserved_bytes;  ///< Firmware/BIOS/UEFI/ACPI/low-1MiB/MMIO/bitmap reservations.
     u64 kernel_image_bytes; ///< Kernel ELF (.text/.rodata/.data/.bss + optional blob).
     u64 heap_pool_bytes;    ///< Total contiguous PMM pool carved for kheap (e.g. 128 MiB).
@@ -121,6 +122,7 @@ struct SystemMemoryStats
     const u64 available_bytes = free_frames_bytes + heap_cached_bytes;
 
     return SystemMemoryStats{
+        .installed_bytes = total_bytes,
         .total_bytes = total_bytes,
         .hw_reserved_bytes = hw_reserved_bytes,
         .kernel_image_bytes = kernel_image_bytes,

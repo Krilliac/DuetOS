@@ -159,6 +159,15 @@ void CmdMem()
     ConsoleWrite(" FRAMES (");
     WriteU64Dec(total * kPageKiB);
     ConsoleWriteln(" KIB)");
+    const u64 installed = duetos::mm::InstalledFrames();
+    if (installed > total)
+    {
+        ConsoleWrite("FITTED ");
+        WriteU64Dec(installed);
+        ConsoleWrite(" FRAMES (");
+        WriteU64Dec(installed * kPageKiB);
+        ConsoleWriteln(" KIB), ONLY TOTAL IS USABLE");
+    }
     ConsoleWrite("USED   ");
     WriteU64Dec(used);
     ConsoleWrite(" FRAMES (");

@@ -1298,6 +1298,14 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     SerialWrite("  total frames : ");
     SerialWriteHex(TotalFrames());
     SerialWrite("\n");
+    if (InstalledFrames() > TotalFrames())
+    {
+        // GAP: RAM above the 1 GiB direct map is not used; revisit with the
+        // full physical map (MEM-02).
+        SerialWrite("  installed    : ");
+        SerialWriteHex(InstalledFrames());
+        SerialWrite(" (only the total above is usable)\n");
+    }
     SerialWrite("  free frames  : ");
     SerialWriteHex(FreeFramesCount());
     SerialWrite("\n");

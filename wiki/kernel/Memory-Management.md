@@ -42,6 +42,21 @@ Bitmap-backed, one bit per 4 KiB frame.
 - `AllocateContiguousFrames(count)` for the heap and any future caller
   that needs N consecutive frames.
 
+### What total and free mean
+
+| Counter | Meaning |
+|---------|---------|
+| `TotalFrames()` | RAM the allocator manages: below the 1 GiB direct-map ceiling, holes in the address space left out |
+| `FreeFramesCount()` | the part of it an allocation can get right now |
+| `InstalledFrames()` | all RAM fitted, reachable or not. For showing the user only, never a budget |
+
+`total - free` is therefore always memory in use, and `free / total` a true
+pressure figure. On a 4 GiB machine the total is 1023 MiB and the fitted figure
+4091 MiB; System Monitor and `mem` show the fitted figure when it is larger.
+`SystemMemoryStatsRead()` (`kheap.h`) is the byte-level view built on the same
+three counters. Host test: `test_mm_ram_accounting`, which runs the real
+allocator on fake 512 MiB to 8 GiB maps through `tests/host/mm_host_world.h`.
+
 Highest usable address ignores reserved MMIO (otherwise QEMU q35's
 1 TiB pflash region would balloon the bitmap to 32 MiB).
 
@@ -49,8 +64,8 @@ The allocator gained `AllocateFrameInRange(PhysAddr max_phys)` for zone-clamped
 allocations (a bitmap search that clamps the highest frame considered to
 `max_phys >> kPageSizeLog2`, capped at `g_alloc_ceiling_frames`) and
 `FreeFramesInRange(PhysAddr max_phys)` (a bitmap counter of free frames
-strictly below `max_phys` against `g_bitmap_frames`, without clamping to
-`g_alloc_ceiling_frames`). `kernel/mm/zone.cpp`'s `AllocateZoneFrame` picks
+strictly below `max_phys`; frames above `g_alloc_ceiling_frames` are never
+marked free, so it counts only frames that can be allocated). `kernel/mm/zone.cpp`'s `AllocateZoneFrame` picks
 the ceiling per zone (`kZoneDmaCeiling` = 16 MiB for `Zone::Dma`,
 `kZoneDma32Ceiling` = 4 GiB for `Zone::Dma32`, no ceiling for `Zone::Normal`)
 and routes through this API.
