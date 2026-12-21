@@ -11,11 +11,13 @@
 //     (kernel/fs/duetfs_kernel_block_dev.cpp) builds one of these
 //     from a `BlockDeviceRead/Write(handle, …)` pair.
 //
-// All I/O is fixed at BLOCK_SIZE (4 KiB) per call. Sector-translation
-// (when the underlying device's sector_size != BLOCK_SIZE) lives in
-// the C++ adapter — Rust always sees 4 KiB blocks.
+// I/O is in whole BLOCK_SIZE (4 KiB) blocks: one per call, or a run of
+// consecutive ones for file data. Sector-translation (when the underlying
+// device's sector_size != BLOCK_SIZE) lives in the C++ adapter — Rust always
+// sees 4 KiB blocks.
 
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::ops::{Deref, DerefMut};
 
@@ -28,6 +30,10 @@ pub enum BlockError {
     ReadOnly,
     NoMemory,
 }
+
+/// Most blocks one multi-block device call carries (64 KiB, the largest
+/// command every storage backend takes). Mirrors kMaxRunBlocks in duetfs.h.
+pub(crate) const MAX_RUN_BLOCKS: usize = 16;
 
 pub type BlockResult<T> = Result<T, BlockError>;
 
@@ -74,9 +80,35 @@ pub trait BlockDevice {
     fn is_read_only(&self) -> bool;
     fn read_block(&self, lba: u32, dst: &mut [u8]) -> BlockResult<()>;
     fn write_block(&mut self, lba: u32, src: &[u8]) -> BlockResult<()>;
+    /// Read the consecutive blocks from `lba` that fill `dst` (a multiple of
+    /// BLOCK_SIZE). After an error the contents of `dst` are unspecified.
+    fn read_blocks(&self, lba: u32, dst: &mut [u8]) -> BlockResult<()> {
+        for (i, block) in run_lbas(lba, dst.len())?.zip(dst.chunks_exact_mut(BLOCK_SIZE)) {
+            self.read_block(i, block)?;
+        }
+        Ok(())
+    }
+    /// Write `src` to the consecutive blocks from `lba`. Not atomic: after an
+    /// error any of them may hold old or new contents.
+    fn write_blocks(&mut self, lba: u32, src: &[u8]) -> BlockResult<()> {
+        for (i, block) in run_lbas(lba, src.len())?.zip(src.chunks_exact(BLOCK_SIZE)) {
+            self.write_block(i, block)?;
+        }
+        Ok(())
+    }
     fn flush(&mut self) -> BlockResult<()> {
         Ok(())
     }
+}
+
+/// The LBAs a run of `bytes` bytes from `lba` covers. OutOfRange for a partial
+/// block or a run past the end of the LBA space.
+pub(crate) fn run_lbas(lba: u32, bytes: usize) -> BlockResult<core::ops::Range<u32>> {
+    if !bytes.is_multiple_of(BLOCK_SIZE) {
+        return Err(BlockError::OutOfRange);
+    }
+    let count = u32::try_from(bytes / BLOCK_SIZE).map_err(|_| BlockError::OutOfRange)?;
+    Ok(lba..lba.checked_add(count).ok_or(BlockError::OutOfRange)?)
 }
 
 /// In-memory backend over a borrowed byte buffer. The crate never
@@ -155,6 +187,8 @@ pub struct ExternBlockDeviceOps {
     pub read: Option<unsafe extern "C" fn(cookie: *mut c_void, lba: u32, dst: *mut u8) -> i32>,
     pub write: Option<unsafe extern "C" fn(cookie: *mut c_void, lba: u32, src: *const u8) -> i32>,
     pub flush: Option<unsafe extern "C" fn(cookie: *mut c_void) -> i32>,
+    pub read_many: Option<unsafe extern "C" fn(cookie: *mut c_void, lba: u32, count: u32, dst: *mut u8) -> i32>,
+    pub write_many: Option<unsafe extern "C" fn(cookie: *mut c_void, lba: u32, count: u32, src: *const u8) -> i32>,
 }
 
 pub struct ExternBlockDevice {
@@ -162,6 +196,9 @@ pub struct ExternBlockDevice {
     pub block_count: u32,
     pub ops: ExternBlockDeviceOps,
     pub read_only: bool,
+    /// Set once the device refused a multi-block call: move single blocks for
+    /// the rest of this FFI call instead of offering every run again.
+    pub single_only: Cell<bool>,
 }
 
 impl BlockDevice for ExternBlockDevice {
@@ -200,6 +237,54 @@ impl BlockDevice for ExternBlockDevice {
         } else {
             Ok(())
         }
+    }
+
+    fn read_blocks(&self, lba: u32, dst: &mut [u8]) -> BlockResult<()> {
+        if run_lbas(lba, dst.len())?.end > self.block_count {
+            return Err(BlockError::OutOfRange);
+        }
+        let mut at = lba;
+        for run in dst.chunks_mut(MAX_RUN_BLOCKS * BLOCK_SIZE) {
+            let count = (run.len() / BLOCK_SIZE) as u32;
+            let many = self.ops.read_many.filter(|_| count > 1 && !self.single_only.get());
+            // SAFETY: `run` is `count` whole blocks and in range; the callback
+            // writes exactly those bytes.
+            let moved = many.is_some_and(|f| unsafe { f(self.cookie, at, count, run.as_mut_ptr()) } == 0);
+            if !moved {
+                // No such callback, too large for this controller, or a bad
+                // block somewhere in the run: single blocks tell which.
+                self.single_only.set(self.single_only.get() || many.is_some());
+                for (i, block) in (at..).zip(run.chunks_exact_mut(BLOCK_SIZE)) {
+                    self.read_block(i, block)?;
+                }
+            }
+            at += count;
+        }
+        Ok(())
+    }
+
+    fn write_blocks(&mut self, lba: u32, src: &[u8]) -> BlockResult<()> {
+        if self.read_only {
+            return Err(BlockError::ReadOnly);
+        }
+        if run_lbas(lba, src.len())?.end > self.block_count {
+            return Err(BlockError::OutOfRange);
+        }
+        let mut at = lba;
+        for run in src.chunks(MAX_RUN_BLOCKS * BLOCK_SIZE) {
+            let count = (run.len() / BLOCK_SIZE) as u32;
+            let many = self.ops.write_many.filter(|_| count > 1 && !self.single_only.get());
+            // SAFETY: as in read_blocks; the callback only reads `run`.
+            let moved = many.is_some_and(|f| unsafe { f(self.cookie, at, count, run.as_ptr()) } == 0);
+            if !moved {
+                self.single_only.set(self.single_only.get() || many.is_some());
+                for (i, block) in (at..).zip(run.chunks_exact(BLOCK_SIZE)) {
+                    self.write_block(i, block)?;
+                }
+            }
+            at += count;
+        }
+        Ok(())
     }
 
     fn flush(&mut self) -> BlockResult<()> {

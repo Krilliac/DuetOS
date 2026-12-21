@@ -167,11 +167,11 @@ struct Device
     /// validated mount state of a device with an identity between calls, so
     /// two media must never share one, and every write to such a medium must
     /// go through this API.
-    u64 cache_id = 0;
+    u64 cache_id;
     /// Optional: move `count` (1..=kMaxRunBlocks) consecutive blocks in one
     /// call. Null, or a refusal (non-zero), makes DuetFS move them one by one.
-    BlockReadManyFn read_many = nullptr;
-    BlockWriteManyFn write_many = nullptr;
+    BlockReadManyFn read_many;
+    BlockWriteManyFn write_many;
 };
 static_assert(sizeof(Device) == 64);
 static_assert(alignof(Device) == 8);

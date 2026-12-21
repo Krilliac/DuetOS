@@ -324,8 +324,11 @@ unsafe fn make_dev_or_refused(desc: *const DuetFsDevice, dev_use: DevUse) -> Dev
             read: d.read,
             write: d.write,
             flush: d.flush,
+            read_many: d.read_many,
+            write_many: d.write_many,
         },
         read_only: d.read_only != 0,
+        single_only: Cell::new(false),
     };
     let key = MediumKey {
         cache_id: d.cache_id,
@@ -409,6 +412,21 @@ impl FfiDev {
                 .is_some_and(|(nodes, data_lba)| nodes.contains(&lba) || lba >= *data_lba)
     }
 
+    /// Every write starts here: refuse the call's writes if the volume is not
+    /// the one its kept state came from.
+    fn before_write(&mut self) -> BlockResult<()> {
+        if self.sb_unchecked {
+            self.sb_unchecked = false;
+            self.wrong_volume = !self.is_same_volume();
+        }
+        if self.wrong_volume {
+            self.failed.set(true);
+            return Err(BlockError::Io);
+        }
+        self.wrote = true;
+        Ok(())
+    }
+
     fn note(&self, r: BlockResult<()>) -> BlockResult<()> {
         if r.is_err() {
             self.failed.set(true);
@@ -477,20 +495,29 @@ impl BlockDevice for FfiDev {
     }
 
     fn write_block(&mut self, lba: u32, src: &[u8]) -> BlockResult<()> {
-        if self.sb_unchecked {
-            self.sb_unchecked = false;
-            self.wrong_volume = !self.is_same_volume();
-        }
-        if self.wrong_volume {
-            self.failed.set(true);
-            return Err(BlockError::Io);
-        }
-        self.wrote = true;
+        self.before_write()?;
         let r = self.dev.write_block(lba, src);
         self.note(r)?;
         self.blocks.borrow_mut().wrote(lba, src);
         if lba == SUPERBLOCK_LBA && self.ticket.is_some() {
             self.sb_crc.set(Some(crc32(src)));
+        }
+        Ok(())
+    }
+
+    /// Runs are file data: they go past `blocks`, whose copies never differ
+    /// from the device, and leave its room to metadata.
+    fn read_blocks(&self, lba: u32, dst: &mut [u8]) -> BlockResult<()> {
+        self.note(self.dev.read_blocks(lba, dst))
+    }
+
+    fn write_blocks(&mut self, lba: u32, src: &[u8]) -> BlockResult<()> {
+        self.before_write()?;
+        let r = self.dev.write_blocks(lba, src);
+        self.note(r)?;
+        let mut blocks = self.blocks.borrow_mut();
+        for (i, block) in (lba..).zip(src.chunks_exact(BLOCK_SIZE)) {
+            blocks.wrote(i, block);
         }
         Ok(())
     }

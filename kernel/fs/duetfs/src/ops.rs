@@ -917,6 +917,15 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             let (ext_idx, in_ext) = locate_in_extents(extents, cur).ok_or(FsError::Corrupt)?;
             let lba = extents[ext_idx].block + in_ext / (BLOCK_SIZE as u32);
             let in_block = (in_ext as usize) % BLOCK_SIZE;
+            // Whole blocks go straight to the caller, a run of them at a time.
+            let left_in_ext = extents[ext_idx].blocks - in_ext / (BLOCK_SIZE as u32);
+            let whole = left_in_ext.min((want - copied) / (BLOCK_SIZE as u32));
+            if in_block == 0 && whole != 0 {
+                let bytes = whole * (BLOCK_SIZE as u32);
+                self.read_data_run(lba, &mut dst[copied as usize..(copied + bytes) as usize])?;
+                copied += bytes;
+                continue;
+            }
             self.read_data_block(lba, &mut *block_buf)?;
             let chunk = ((BLOCK_SIZE - in_block) as u32).min(want - copied);
             let dst_off = copied as usize;
@@ -1519,6 +1528,15 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         )
     }
 
+    /// Write a run gathered by `mutate_file_cow`'s phase 2: `(first LBA, byte
+    /// range in data)`, whole blocks.
+    fn write_pending(&mut self, run: Option<(u32, usize, usize)>, data: &[u8]) -> FsResult<()> {
+        match run {
+            Some((lba, from, to)) => self.dev.write_blocks(lba, &data[from..to]).map_err(|_| FsError::Io),
+            None => Ok(()),
+        }
+    }
+
     /// Execute a file-data mutation (`write_at` or `truncate`) using journaled
     /// Copy-on-Write across inline and optional indirect extents:
     ///
@@ -1618,6 +1636,11 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             let mut block_buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
             let mut old_cur = ExtentCursor::new(old_exts);
             let mut new_cur = ExtentCursor::new(new_exts);
+            // Blocks the caller's data covers whole are written from it
+            // directly: `pending` = first LBA and byte range in write_data of
+            // a run not written yet. The blocks are all new and unreachable
+            // until phase 3 commits, so their order does not matter.
+            let mut pending: Option<(u32, usize, usize)> = None;
             for lb in 0..m.target_blocks {
                 let new_lba = new_cur.next_lba().ok_or(FsError::Corrupt)?;
                 let old_lba = if lb < old_total_blocks {
@@ -1643,6 +1666,22 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                 let full_overwrite = (has_write && w_lo == blk_start && w_hi == blk_end)
                     || (has_zero && z_lo == blk_start && z_hi == blk_end)
                     || (has_zero && has_write && z_hi == w_lo && z_lo == blk_start && w_hi == blk_end);
+
+                if has_write && w_lo == blk_start && w_hi == blk_end {
+                    let src0 = (blk_start - write_start) as usize;
+                    let src1 = src0 + BLOCK_SIZE;
+                    self.crc_table.set(new_lba, crc32(&m.write_data[src0..src1]));
+                    pending = Some(match pending {
+                        Some((lba, from, to)) if to == src0 && lba + ((to - from) / BLOCK_SIZE) as u32 == new_lba => {
+                            (lba, from, src1)
+                        }
+                        other => {
+                            self.write_pending(other, m.write_data)?;
+                            (new_lba, src0, src1)
+                        }
+                    });
+                    continue;
+                }
 
                 if let Some(src_lba) = old_lba {
                     if !full_overwrite {
@@ -1670,6 +1709,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                 self.dev.write_block(new_lba, &*block_buf).map_err(|_| FsError::Io)?;
                 self.crc_table.set(new_lba, crc32(&*block_buf));
             }
+            self.write_pending(pending, m.write_data)?;
 
             if allocated_indirect {
                 if !IndirectExtentBlock::encode_into(&new_exts[MAX_INLINE_EXTENTS..], &mut block_buf) {

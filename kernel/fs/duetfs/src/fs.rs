@@ -11,7 +11,7 @@
 use alloc::vec::Vec;
 
 use crate::alloc_bitmap::BitmapAllocator;
-use crate::block_dev::{BlockBuf, BlockDevice};
+use crate::block_dev::{run_lbas, BlockBuf, BlockDevice};
 use crate::crc32::crc32;
 use crate::crc_table::{CrcTable, CrcTableError};
 use crate::format::{
@@ -1299,6 +1299,28 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             return Err(FsError::Corrupt);
         }
         Ok(())
+    }
+
+    /// `read_data_block` for a run of consecutive data blocks, moved in as
+    /// few device calls as it allows. Every block's CRC is checked; on any
+    /// error `dst` is zeroed, so no unverified byte reaches the caller.
+    pub(crate) fn read_data_run(&self, lba: u32, dst: &mut [u8]) -> FsResult<()> {
+        let run = run_lbas(lba, dst.len()).map_err(|_| FsError::Invalid)?;
+        if run.start < self.sb.data_lba || run.end > self.sb.total_blocks {
+            return Err(FsError::Invalid);
+        }
+        let mut r = self.dev.read_blocks(lba, dst).map_err(|_| FsError::Io);
+        if r.is_ok()
+            && !run
+                .zip(dst.chunks_exact(BLOCK_SIZE))
+                .all(|(i, block)| self.crc_table.get(i) == Some(crc32(block)))
+        {
+            r = Err(FsError::Corrupt);
+        }
+        if r.is_err() {
+            dst.fill(0);
+        }
+        r
     }
 
     /// Write a *data* block (LBA >= data_lba). Updates the CRC
