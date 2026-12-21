@@ -166,8 +166,9 @@ void FeFromMont(Fe& r, const Fe& mont)
 void FeInv(Fe& r, const Fe& a)
 {
     Fe acc = kOneMont;
-    for (u32 bit = 256; bit-- > 0;)
+    for (u32 step = 0; step < 256; ++step)
     {
+        const u32 bit = 255u - step;
         FeSqr(acc, acc);
         if (((kPMinus2.w[bit / 32] >> (bit % 32)) & 1u) != 0)
             FeMul(acc, acc, a);
@@ -333,8 +334,9 @@ void PtMul(Pt& r, const u8 k[32], const Pt& p, const Fe& b)
     acc.x = Fe{};
     acc.y = kOneMont;
     acc.z = Fe{};
-    for (u32 i = 256; i-- > 0;)
+    for (u32 step = 0; step < 256; ++step)
     {
+        const u32 i = 255u - step;
         PtDbl(acc, acc, b);
         Pt sum;
         PtAdd(sum, acc, p, b);
@@ -471,8 +473,9 @@ void P256ScalarReduce40(const u8 in[40], u8 out[32])
 {
     Fe r{};
     ScopeWipe wipe_r(&r, sizeof(r));
-    for (u32 bit = 320; bit-- > 0;)
+    for (u32 step = 0; step < 320; ++step)
     {
+        const u32 bit = 319u - step;
         const u32 in_bit = (static_cast<u32>(in[39u - bit / 8u]) >> (bit % 8u)) & 1u;
         u32 carry = in_bit;
         for (u32 i = 0; i < 8; ++i)
