@@ -140,6 +140,8 @@ struct FakeMscDevice
     u32 block_count = 64;
     BotPhase phase = BotPhase::Cbw;
     std::vector<u8> data_in;
+    u32 data_done = 0; // bytes of the current data phase already moved
+    u32 data_len = 0;  // dCBWDataTransferLength of the current command
     u64 out_lba = 0;
     u32 tag = 0;
     u8 status = 0;
@@ -150,6 +152,7 @@ struct FakeMscDevice
     bool timeout_next_bulk_in = false;
     bool recover_ok = true;
     u32 cbw_count = 0;
+    u32 data_submits = 0; // doorbells rung for data phases
 
     // Last submitted bulk TRB state (one in-flight per device).
     u64 active_trb = 0;
@@ -544,6 +547,8 @@ u64 XhciBulkSubmitByToken(u64 token, u8 ep_addr, u64 buf_phys, u32 len)
     FakeMscDevice* d = FindDevLocked(token);
     if (d == nullptr || !d->alive)
         return 0;
+    if (d->phase == BotPhase::DataIn || d->phase == BotPhase::DataOut)
+        ++d->data_submits;
     const u64 trb = (g_next_trb += 0x10);
     d->active_trb = trb;
     d->active_buf_phys = buf_phys;
@@ -588,6 +593,8 @@ bool XhciBulkPollByToken(u64 token, u8, u64 trb_phys, u32* out_bytes, u64)
             const bool in = (virt[12] & 0x80u) != 0;
             const u8* cdb = virt + 15;
             ExecCdb(*d, cdb, data_len);
+            d->data_done = 0;
+            d->data_len = data_len;
             if (cdb[0] == msc::kScsiWrite10)
                 d->phase = BotPhase::DataOut;
             else
@@ -605,8 +612,10 @@ bool XhciBulkPollByToken(u64 token, u8, u64 trb_phys, u32* out_bytes, u64)
                     *out_bytes = 0;
                 return false; // Bulk-OUT STALL on Check Condition -> BOT clears halt & reads CSW
             }
-            std::memcpy(d->image.data() + d->out_lba * 512u, virt, d->active_len);
-            d->phase = BotPhase::Csw;
+            std::memcpy(d->image.data() + d->out_lba * 512u + d->data_done, virt, d->active_len);
+            d->data_done += d->active_len;
+            if (d->data_done >= d->data_len)
+                d->phase = BotPhase::Csw;
             if (out_bytes != nullptr)
                 *out_bytes = d->active_len;
             return true;
@@ -628,9 +637,13 @@ bool XhciBulkPollByToken(u64 token, u8, u64 trb_phys, u32* out_bytes, u64)
                 *out_bytes = 0;
             return false; // Stall
         }
-        const u32 n = d->active_len < u32(d->data_in.size()) ? d->active_len : u32(d->data_in.size());
-        std::memcpy(virt, d->data_in.data(), n);
-        d->phase = BotPhase::Csw;
+        const u32 left = u32(d->data_in.size()) - d->data_done;
+        const u32 n = d->active_len < left ? d->active_len : left;
+        std::memcpy(virt, d->data_in.data() + d->data_done, n);
+        d->data_done += n;
+        // A short packet or the last byte ends the data phase.
+        if (n < d->active_len || d->data_done == d->data_in.size())
+            d->phase = BotPhase::Csw;
         if (out_bytes != nullptr)
             *out_bytes = n;
         return true;
@@ -687,6 +700,38 @@ void TestCleanBindAndDetachFreesFrame()
 
     EXPECT_TRUE(msc::MscDetachDevice(tok, /*dma_released=*/true));
     EXPECT_FALSE(g_disks[0].active);
+    EXPECT_EQ(FramesInUse(), 0u);
+    EXPECT_EQ(g_bad_frees, 0u);
+}
+
+// A 64 KiB command is one transfer to the controller: one doorbell, one
+// completion wait. Each wait costs up to a scheduler tick, so sixteen 4 KiB
+// transfers per command are what made sticks crawl.
+void TestLargeTransferRingsOneDoorbell()
+{
+    ResetAll();
+    const u64 tok = duetos::drivers::usb::xhci::XhciMakeDeviceToken(0, 7);
+    g_devs.push_back(MakeStick(tok, 1, 512, 0x31));
+    BindScan();
+    EXPECT_EQ(g_disks.size(), size_t(1));
+    const duetos::drivers::storage::BlockDesc desc = g_disks[0].desc;
+
+    constexpr u32 kSectors = 128; // 64 KiB, one BOT command
+    std::vector<u8> rd(kSectors * 512u, 0);
+    g_devs[0].data_submits = 0;
+    EXPECT_EQ(desc.ops->read(desc.cookie, 3, kSectors, rd.data()), 0);
+    EXPECT_EQ(std::memcmp(rd.data(), g_devs[0].image.data() + 3u * 512u, rd.size()), 0);
+    EXPECT_EQ(g_devs[0].data_submits, 1u);
+
+    std::vector<u8> wr(kSectors * 512u);
+    for (size_t i = 0; i < wr.size(); ++i)
+        wr[i] = static_cast<u8>((i * 13u + (i >> 12)) & 0xFFu);
+    g_devs[0].data_submits = 0;
+    EXPECT_EQ(desc.ops->write(desc.cookie, 200, kSectors, wr.data()), 0);
+    EXPECT_EQ(std::memcmp(wr.data(), g_devs[0].image.data() + 200u * 512u, wr.size()), 0);
+    EXPECT_EQ(g_devs[0].data_submits, 1u);
+
+    EXPECT_TRUE(msc::MscDetachDevice(tok, /*dma_released=*/true));
     EXPECT_EQ(FramesInUse(), 0u);
     EXPECT_EQ(g_bad_frees, 0u);
 }
@@ -1038,6 +1083,7 @@ void TestMultiControllerOverlappingSlotIds()
 int main()
 {
     TestCleanBindAndDetachFreesFrame();
+    TestLargeTransferRingsOneDoorbell();
     TestTimedOutDetachKeepsStagingFrameValidUntilWorkerExits();
     TestRetireDeadTimedOutDrainQuarantinesLateWedgedTransfer();
     TestEmptyCardReaderRetriesAfterMediaChange();
