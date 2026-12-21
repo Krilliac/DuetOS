@@ -11382,6 +11382,50 @@ host_kernel_function_optional(ui_cadence drivers/video/widget.cpp "bool WindowCa
 host_kernel_function_optional(ui_cadence drivers/video/widget.cpp "void WindowSetRepaintPeriod" uic_set_repaint_period)
 host_kernel_function_optional(ui_cadence drivers/video/widget.cpp "bool WindowRepaintDue" uic_repaint_due)
 
+# fx-ticker: the whole win-timer loop on a virtual clock (kicks, deadlines and
+# the pointer in each frame), and the pointer across a compose.
+add_host_test(win_timer_loop)
+host_kernel_function(win_timer_loop core/boot_tasks.cpp "void WinTimerTickerTask" wtl_task)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void CadenceKickLocked" wtl_kick)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void TooltipSchedule" wtl_tooltip_schedule)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WidgetTooltipTrack" wtl_tooltip_track)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WidgetTooltipRender" wtl_tooltip_render)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WindowAnimate" wtl_animate)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool WindowAnimateStepOne" wtl_animate_step_one)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool WindowAnimateStepAll" wtl_animate_step_all)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool AnyWindowAnimating" wtl_any_animating)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool WindowAnimateAdvance" wtl_animate_advance)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void CompositorUnlock" wtl_unlock)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool CaretLiveRect" wtl_caret_live_rect)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void CaretComposePaint" wtl_caret_compose_paint)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool CaretFlipDirect" wtl_caret_flip_direct)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool QuakeShellAnimating" wtl_quake_animating)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void QuakeShellAdvance" wtl_quake_advance)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "u32 FindTimerSlot" wtl_find_timer_slot)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "u32 AllocTimerSlot" wtl_alloc_timer_slot)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool WindowTimerSet" wtl_timer_set)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "u32 WindowThreadTimerSet" wtl_thread_timer_set)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WindowTimerTick" wtl_timer_tick)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void CaretChanged" wtl_caret_changed)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WindowCaretCreate" wtl_caret_create)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WindowCaretSetPos" wtl_caret_set_pos)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WindowCaretShow" wtl_caret_show)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WindowCaretDestroy" wtl_caret_destroy)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "u64 CaretNextDue" wtl_caret_next_due)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool WindowCaretTick" wtl_caret_tick)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "u64 WindowCadenceNextDue" wtl_next_due)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool WindowCadenceStep" wtl_step)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "u64 WindowCadenceSequence" wtl_sequence)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void WindowCadenceWait" wtl_wait)
+add_host_test(cursor_compose)
+target_compile_definitions(test_cursor_compose PRIVATE DUETOS_HOST_TEST=1)
+add_host_test(gfxdemo_cycle)
+target_sources(
+    test_gfxdemo_cycle
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_label.cpp"
+)
+
 # fx-ticker: shell output outside the compositor lock versus a grid resize.
 add_host_test(terminal_grid_race)
 host_kernel_function(terminal_grid_race apps/terminal.cpp "void RecomputeGridSize" tgr_recompute_grid_size)
