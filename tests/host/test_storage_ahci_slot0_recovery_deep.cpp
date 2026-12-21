@@ -31,6 +31,7 @@
 
 #include "host_test_helper.h"
 
+#include "drivers/pci/pci.h"
 #include "drivers/storage/ahci.h"
 #include "drivers/storage/block.h"
 #include "log/klog.h"
@@ -402,6 +403,20 @@ bool DetachPortLocked(Port& p, const char*)
     return true;
 }
 
+// Clearing PCI bus mastering is the last way to stop an HBA whose engine will
+// not halt from writing into a buffer the caller is about to reuse.
+struct CachedCtrl
+{
+    pci::DeviceAddress addr;
+};
+[[maybe_unused]] CachedCtrl g_ctrls[4] = {};
+int g_bus_master_offs = 0;
+[[maybe_unused]] bool DisableControllerBusMasterVerified(pci::DeviceAddress)
+{
+    ++g_bus_master_offs;
+    return true;
+}
+
 #include "asr_poll_mmio.inc"
 #include "asr_clear_serr.inc"
 #include "asr_port_vanished.inc"
@@ -655,6 +670,7 @@ void TestTfesRecoversInPlace()
     EXPECT_EQ(Raw(g_regs, kPortRegIe), 0x40000025u);
     EXPECT_EQ(g_comresets, 0);
     EXPECT_EQ(g_detaches, 0);
+    EXPECT_EQ(g_bus_master_offs, 0); // the other ports of the HBA keep working
     EXPECT_TRUE(__atomic_load_n(&g_port.online, __ATOMIC_ACQUIRE));
 
     g_hba.mode = HbaMode::Normal;
@@ -685,9 +701,12 @@ void TestStuckEngineMarksSlotOwned()
     g_hba.cr_stops = false;
     g_comreset_frees_engine = false;
     TBuildWrite(g_port, 10, 1, g_data, 512);
+    g_bus_master_offs = 0;
     EXPECT_FALSE(TIssue(g_port));
     EXPECT_EQ(g_comresets, 1);
     EXPECT_TRUE(g_port.hba_owns_slot0);
+    // Bus mastering is off before the caller gets its buffer back.
+    EXPECT_EQ(g_bus_master_offs, 1);
     EXPECT_FALSE(__atomic_load_n(&g_port.online, __ATOMIC_ACQUIRE));
     EXPECT_EQ(g_detaches, 1);
 }

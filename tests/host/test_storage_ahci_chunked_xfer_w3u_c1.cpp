@@ -67,8 +67,8 @@ namespace
 // ---- mirrored constants / types from ahci.cpp -------------------------------
 constexpr u8 kAtaCmdReadDmaExt = 0x25;
 constexpr u8 kAtaCmdWriteDmaExt = 0x35;
-constexpr u32 kMaxSectorsPerXfer = 8u;
-[[maybe_unused]] constexpr u32 kPrdtMaxBytes = 0x400000u; // used by the pre-fix source
+[[maybe_unused]] constexpr u32 kMaxSectorsPerXfer = 8u;
+constexpr u32 kPrdtMaxBytes = 0x400000u; // one PRDT entry: 4 MiB
 
 constexpr u64 kMaxPorts = 32;
 
@@ -138,8 +138,8 @@ bool IssueSlot0(Port& p, bool)
     const Cmd& c = g_cmds.back();
     if (g_cmds.size() - 1u == g_fail_on_cmd)
         return false;
-    // One PRDT entry, at most the per-command cap, bytes consistent with sectors.
-    if (c.sectors == 0u || c.sectors > kMaxSectorsPerXfer || c.bytes != c.sectors * p.sector_size)
+    // One PRDT entry, bytes consistent with sectors.
+    if (c.sectors == 0u || c.bytes > kPrdtMaxBytes || c.bytes != c.sectors * p.sector_size)
         return false;
     u8* host = reinterpret_cast<u8*>(c.phys);
     u8* media = g_disk.data() + c.lba * p.sector_size;
@@ -251,6 +251,26 @@ void TestWholeRequestBounds()
     EXPECT_EQ(g_cmds.size(), 1u);
     EXPECT_EQ(g_ahci_in_flight, 0u);
 }
+
+// A 1 MiB transfer is one or two commands, not one per 8 sectors.
+void TestOneMiBTakesAtMostTwoCommands(u32 sector_size)
+{
+    constexpr u32 kMiB = 1024u * 1024u;
+    void* cookie = MakePort(sector_size, 4u * kMiB / sector_size);
+    std::vector<u8> buf(kMiB);
+    for (std::size_t i = 0; i < buf.size(); ++i)
+        buf[i] = static_cast<u8>(i * 13u + (i >> 9));
+    EXPECT_EQ(AhciBlockWrite(cookie, 3u, kMiB / sector_size, buf.data()), 0);
+    EXPECT_FALSE(g_cmds.empty());
+    EXPECT_TRUE(g_cmds.size() <= 2u);
+    EXPECT_EQ(std::memcmp(g_disk.data() + 3u * sector_size, buf.data(), buf.size()), 0);
+    std::vector<u8> back(buf.size(), 0u);
+    g_cmds.clear();
+    EXPECT_EQ(AhciBlockRead(cookie, 3u, kMiB / sector_size, back.data()), 0);
+    EXPECT_FALSE(g_cmds.empty());
+    EXPECT_TRUE(g_cmds.size() <= 2u);
+    EXPECT_EQ(std::memcmp(back.data(), buf.data(), buf.size()), 0);
+}
 } // namespace
 
 int main()
@@ -259,5 +279,7 @@ int main()
     TestOddCountOn4Kn();
     TestFailureStopsTransfer();
     TestWholeRequestBounds();
+    TestOneMiBTakesAtMostTwoCommands(512u);
+    TestOneMiBTakesAtMostTwoCommands(4096u);
     return ::duetos_host_test::finish_main("storage_ahci_chunked_xfer_w3u_c1");
 }
