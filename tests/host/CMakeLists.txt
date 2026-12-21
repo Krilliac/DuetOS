@@ -11367,3 +11367,30 @@ target_sources(
 add_host_test(sound_cue)
 target_sources(test_sound_cue PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/sound_cue.cpp")
 target_include_directories(test_sound_cue PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+
+# LG-03: the per-user calendar file survives interrupted saves and is never
+# replaced while it holds something the event table does not.
+add_host_test(calendar_persist)
+target_sources(
+    test_calendar_persist
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/user_scope.cpp"
+)
+target_include_directories(test_calendar_persist PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+host_kernel_function(calendar_persist apps/calendar.cpp "bool ValidDate" calendar_persist_valid_date)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool CalendarAddEvent" calendar_persist_add_event)
+fuvm_extract_span(
+    calendar_persist
+    apps/calendar.cpp
+    "constexpr const char kUserCalendarDir[]"
+    "constexpr u32 kFileBufCap = kMaxEvents * (kLineMax + 1) + 16;"
+    calendar_persist_constants
+)
+host_kernel_function(calendar_persist apps/calendar.cpp "void EmitU32" calendar_persist_emit)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool ParseU32" calendar_persist_parse_u32)
+host_kernel_function(calendar_persist apps/calendar.cpp "u32 SerialiseEvents" calendar_persist_serialise)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool SaveToPaths" calendar_persist_save_paths)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool LoadFromPath" calendar_persist_load_path)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool CalendarSave" calendar_persist_save)
+host_kernel_function(calendar_persist apps/calendar.cpp "bool CalendarLoad" calendar_persist_load)
