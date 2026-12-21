@@ -528,6 +528,13 @@ slices land.
   `sched::Mutex`, and an irqsave-spinlock mode
   (`SlabCacheCreateIrqSafe`) for caches that must stay legal in
   IRQ context.
+- **Empty slabs go back to the heap under memory pressure.**
+  `SlabCacheTrim` drains the magazines, finds the slabs whose every
+  object is on the freelist, unlinks them under the cache lock, checks
+  their freed-object poison and returns them with `KFree`, keeping one
+  spare per cache. `KernelHeapDrainBins` (the autonomic `MemReclaim`
+  action) trims the eight `kmalloc-N` caches. Normal alloc / free never
+  looks for empty slabs. Host test: `test_mm_slab_trim`.
 - **Automatic KMalloc→slab routing landed (2026-06-10)** —
   `KMalloc` calls ≤512 B route through eight `kmalloc-N` irq-safe
   caches (32…512, ×16 steps) ahead of the kheap freelist; >512 B

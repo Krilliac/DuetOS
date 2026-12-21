@@ -104,6 +104,13 @@ u64 RoundUp(u64 v, u64 align)
     return (v + align - 1) & ~(align - 1);
 }
 
+// Offset of the first object in a slab: after the Slab struct, rounded up to a
+// multiple of the object size.
+u64 FirstObjectOffset(u64 obj_size)
+{
+    return RoundUp(sizeof(Slab), obj_size);
+}
+
 constexpr u64 kRflagsIfBit = 1ULL << 9;
 
 inline u64 ReadRflagsLocal()
@@ -228,10 +235,7 @@ DUETOS_NO_SANITIZE_WRAP SlabFreeNode* GrowOneSlab(SlabCache* c)
     slab->base = block;
     slab->obj_count = c->objects_per_slab;
 
-    // The first `kFirstObjOffset` bytes of the block hold the
-    // Slab struct; objects start after that, aligned up.
-    constexpr u64 kFirstObjOffsetUnaligned = sizeof(Slab);
-    const u64 first_obj = RoundUp(kFirstObjOffsetUnaligned, c->obj_size);
+    const u64 first_obj = FirstObjectOffset(c->obj_size);
 
     // Re-derive how many objects actually fit after the slab
     // header. Build the freelist top-down so the FIRST object in
@@ -354,7 +358,7 @@ SlabCache* SlabCacheCreateCommon(const char* name, u32 obj_size, u32 alignment, 
     // Compute objects_per_slab. Each slab spends `sizeof(Slab)`
     // bytes on bookkeeping; the rest, after rounding the object
     // start up to obj_size, is the usable object area.
-    const u64 first_obj_offset = RoundUp(sizeof(Slab), padded);
+    const u64 first_obj_offset = FirstObjectOffset(padded);
     c->objects_per_slab = static_cast<u32>((kSlabBytes - first_obj_offset) / padded);
     if (c->objects_per_slab < 2)
     {
@@ -707,6 +711,186 @@ u64 SlabCacheDrainAllMagazines(SlabCache* c)
     return total_drained;
 }
 
+namespace
+{
+
+// Slabs examined per lock hold while trimming. Bounds the on-stack table to
+// 1 KiB and splits the work on a very large cache into several lock holds.
+constexpr u32 kTrimWindow = 64;
+
+struct TrimEntry
+{
+    Slab* slab;
+    u32 free_objects;
+    bool release;
+};
+
+// Entry whose block contains `addr`, or nullptr. `window` is sorted by slab
+// address.
+TrimEntry* FindTrimEntry(TrimEntry* window, u32 count, const void* addr)
+{
+    const u64 a = reinterpret_cast<u64>(addr);
+    u32 lo = 0;
+    u32 hi = count;
+    while (lo < hi) // find the last slab that starts at or below `a`
+    {
+        const u32 mid = lo + (hi - lo) / 2;
+        if (reinterpret_cast<u64>(window[mid].slab) <= a)
+        {
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+    if (lo == 0 || a - reinterpret_cast<u64>(window[lo - 1].slab) >= kSlabBytes)
+    {
+        return nullptr;
+    }
+    return &window[lo - 1];
+}
+
+// Examine up to kTrimWindow slabs, starting `*skip` slabs into the chain, and
+// unlink the wholly free ones together with their objects. Returns them as a
+// chain through Slab::next; advances `*skip` past the slabs that stay, and
+// sets `*more` if the chain goes on. `*spare_kept` records that one free slab
+// has been left in place for the next burst.
+//
+// The whole freelist is walked under the slow-path lock. An object that is not
+// on it is live or in a magazine, so a slab whose every object was seen there
+// has no other user, and none can appear before the slab is unlinked.
+Slab* UnlinkFreeSlabs(SlabCache* c, u64* skip, bool* spare_kept, bool* more)
+{
+    TrimEntry window[kTrimWindow];
+    u32 count = 0;
+    Slab* released = nullptr;
+
+    SlowLockGuard guard(c);
+    Slab* s = c->slab_head;
+    for (u64 i = 0; i < *skip && s != nullptr; ++i)
+    {
+        s = s->next;
+    }
+    for (; s != nullptr && count < kTrimWindow; s = s->next)
+    {
+        u32 at = count++; // insertion sort by address
+        for (; at > 0 && window[at - 1].slab > s; --at)
+        {
+            window[at] = window[at - 1];
+        }
+        window[at] = TrimEntry{s, 0, false};
+    }
+    *more = s != nullptr;
+
+    for (const SlabFreeNode* n = c->free_head; n != nullptr; n = n->next)
+    {
+        if (TrimEntry* e = FindTrimEntry(window, count, n); e != nullptr)
+        {
+            ++e->free_objects;
+        }
+    }
+
+    u32 release_count = 0;
+    for (u32 i = 0; i < count; ++i)
+    {
+        TrimEntry& e = window[i];
+        KASSERT(e.free_objects <= e.slab->obj_count, "slab", "trim: object on the freelist twice (double free?)");
+        if (e.free_objects != e.slab->obj_count)
+        {
+            continue;
+        }
+        if (!*spare_kept)
+        {
+            *spare_kept = true;
+            continue;
+        }
+        e.release = true;
+        ++release_count;
+    }
+    *skip += count - release_count;
+    if (release_count == 0)
+    {
+        return nullptr;
+    }
+
+    for (SlabFreeNode** link = &c->free_head; *link != nullptr;)
+    {
+        const TrimEntry* e = FindTrimEntry(window, count, *link);
+        if (e != nullptr && e->release)
+        {
+            *link = (*link)->next;
+        }
+        else
+        {
+            link = &(*link)->next;
+        }
+    }
+    for (Slab** link = &c->slab_head; *link != nullptr;)
+    {
+        Slab* slab = *link;
+        const TrimEntry* e = FindTrimEntry(window, count, slab);
+        if (e != nullptr && e->release)
+        {
+            *link = slab->next;
+            slab->next = released;
+            released = slab;
+        }
+        else
+        {
+            link = &slab->next;
+        }
+    }
+    __atomic_sub_fetch(&c->slabs, release_count, __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&c->obj_free, static_cast<u64>(release_count) * c->objects_per_slab, __ATOMIC_RELAXED);
+    return released;
+}
+
+// Stop if anything wrote to a freed object: the same check SlabAlloc makes,
+// which would otherwise be lost with the slab.
+void VerifySlabPoison(const SlabCache* c, const Slab* slab)
+{
+    const u8* first = static_cast<const u8*>(slab->base) + FirstObjectOffset(c->obj_size);
+    for (u64 i = 0; i < slab->obj_count; ++i)
+    {
+        if (CheckSlabFreedObjectPoison(first + i * c->obj_size, c->obj_size, sizeof(SlabFreeNode)) != c->obj_size)
+        {
+            KLOG_WARN_S("slab", "freed-object poison mismatch", "cache", c->name);
+            KASSERT(false, "slab", "use-after-free in slab object");
+        }
+    }
+}
+
+} // namespace
+
+u64 SlabCacheTrim(SlabCache* c)
+{
+    if (c == nullptr)
+    {
+        return 0;
+    }
+    (void)SlabCacheDrainAllMagazines(c);
+
+    u64 released = 0;
+    u64 skip = 0;
+    bool spare_kept = false;
+    for (bool more = true; more;)
+    {
+        // Nobody else can reach these slabs any more, so checking them and
+        // the KFree (which takes the heap lock) need no cache lock.
+        Slab* slab = UnlinkFreeSlabs(c, &skip, &spare_kept, &more);
+        while (slab != nullptr)
+        {
+            Slab* next = slab->next;
+            VerifySlabPoison(c, slab);
+            KFree(slab->base);
+            ++released;
+            slab = next;
+        }
+    }
+    return released;
+}
+
 SlabStats SlabCacheStatsRead(const SlabCache* c)
 {
     SlabStats s{};
@@ -826,6 +1010,19 @@ void SlabSelfTest()
     {
         SlowLockGuard guard(c);
         SlabCheckInvariants(c);
+    }
+
+    // Everything is free again: a trim keeps one slab and releases the rest,
+    // and the cache still works from the one it kept.
+    {
+        const u64 before = SlabCacheStatsRead(c).slabs;
+        const u64 released = SlabCacheTrim(c);
+        const auto s = SlabCacheStatsRead(c);
+        KASSERT(released == before - 1 && s.slabs == 1, "slab", "self-test: trim did not release the empty slabs");
+        KASSERT(s.obj_free == per_slab, "slab", "self-test: trim left a wrong free count");
+        void* again = SlabAlloc(c);
+        KASSERT(again != nullptr && SlabCacheStatsRead(c).slabs == 1, "slab", "self-test: spare slab not reused");
+        SlabFree(c, again);
     }
 
     SlabCacheDestroy(c);

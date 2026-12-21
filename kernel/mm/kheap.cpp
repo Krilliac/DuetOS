@@ -860,14 +860,14 @@ void KMallocRouteDrain()
     }
     for (u32 i = 0; i < kSlabRouteClassCount; ++i)
     {
-        (void)SlabCacheDrainAllMagazines(g_route_caches[i]);
+        (void)SlabCacheTrim(g_route_caches[i]);
     }
 }
 
 void KernelHeapDrainBins()
 {
-    // Drain the route caches' magazines across all CPUs first, and BEFORE the
-    // kheap lock (route-cache -> kheap order, same as the alloc path).
+    // Trim the route caches first, and BEFORE the kheap lock (route-cache ->
+    // kheap order, same as the alloc path): empty slabs come back as chunks.
     // Existing memory-pressure call sites (env/autonomic MemReclaim)
     // thereby reclaim both layers with their one existing call.
     KMallocRouteDrain();
