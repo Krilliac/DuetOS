@@ -70,6 +70,26 @@ the ceiling per zone (`kZoneDmaCeiling` = 16 MiB for `Zone::Dma`,
 `kZoneDma32Ceiling` = 4 GiB for `Zone::Dma32`, no ceiling for `Zone::Normal`)
 and routes through this API.
 
+### Page fills and the frame lock
+
+Every frame is zeroed before a caller sees it and poisoned with `0xDE` when it
+is freed. Neither 4 KiB fill runs under `g_frame_lock`:
+
+- **Allocate:** take the frame and charge it under the lock, drop the lock,
+  zero it. The frame is already marked used, so nobody else can reach it.
+- **Free:** check the whole run under the lock (reserved ranges, live page
+  tables, already free, parked in any CPU's pool), drop the lock, poison it,
+  take the lock again, re-check that nobody freed it meanwhile, and give it
+  back. A refused free panics before a byte is written.
+
+Frames the machine-check path tagged as failing (`IsFramePoisoned`) are neither
+written to nor returned, for single frames and for runs. Contiguous runs are
+not zeroed on allocation, except `count == 1`.
+
+One alloc / free pair on a release-lab VM (WHPX, 2026-12-21, 20,000 pairs per
+sample, 6 samples each) went from 634-784 / 685-866 cycles to 175-223 /
+393-566, fills included. Host test: `test_mm_frame_fill`.
+
 ### Memory zones and `Zone::Dma` on x86_64
 
 On standard x86_64 builds, the kernel image extends well past the 16 MiB

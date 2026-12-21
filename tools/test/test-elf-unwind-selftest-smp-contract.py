@@ -188,16 +188,29 @@ class AllocatorAccounting(unittest.TestCase):
             self.assertEqual(body.count("AccountFrames("), 1, signature)
 
     def test_charge_is_in_the_same_critical_section_as_the_count_change(self) -> None:
-        # The wrapper's own guard, declared first, spans the body call and
-        # the charge, so the charge happens before the unlock (and its sti).
+        # The wrapper's one guard spans the body call and the charge, so the
+        # charge happens before the unlock (and its sti). The block the guard
+        # lives in must not close between the two.
         guard = "sync::SpinLockRecursiveGuard g_lock(g_frame_lock);"
         for signature, impl in self.PUBLIC:
             body = function_body(ALLOC, "\n" + signature)
-            first_stmt = body[1:].lstrip().split("\n", 1)[0]
-            self.assertEqual(first_stmt, guard, signature + " must take g_frame_lock first")
+            self.assertEqual(body.count(guard), 1, signature + " must take g_frame_lock once")
             self.assertLess(body.index(guard), body.index(impl + "("), signature)
             self.assertLess(body.index(impl + "("), body.index("AccountFrames("), signature)
+            depth = 0
+            for ch in body[body.index(guard) : body.index("AccountFrames(")]:
+                depth += {"{": 1, "}": -1}.get(ch, 0)
+                self.assertGreaterEqual(depth, 0, signature + " drops g_frame_lock before the charge")
             self.assertNotIn("SpinLockRelease", body, signature)
+
+    def test_page_fills_run_outside_the_allocator_lock(self) -> None:
+        # Zeroing or poisoning 4 KiB while holding the one global lock stalls
+        # every other CPU's allocations (MEM-10).
+        for signature, impl in self.PUBLIC:
+            sig = re.search(r"\nstatic [^\n]*\b" + impl + r"\([^\n]*\)\n\{", ALLOC)
+            body = function_body(ALLOC, sig.group(0))
+            for fill in ("memset(", "ZeroFrame(", "PoisonFreedPage("):
+                self.assertNotIn(fill, body, impl)
 
     def test_window_samples_are_taken_under_the_allocator_lock(self) -> None:
         guard = "sync::SpinLockRecursiveGuard g_lock(g_frame_lock);"

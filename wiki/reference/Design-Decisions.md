@@ -18968,3 +18968,12 @@ Rejected:
 Rejected:
 - Reporting all fitted RAM as the total: programs size caches and pools from it and would plan for memory they can never get, and `total - free` would show gigabytes "in use" on an idle machine.
 - Leaving unreachable frames marked free and clamping in each reader: about 15 callers read the pair, and one missed clamp brings the wrong pressure figure back.
+
+### Page zeroing and freed-page poison run outside the frame lock (2026-12-21, a-memory)
+
+Each allocation zeroed 4 KiB, and each free poisoned 4 KiB, with the one global frame lock held and interrupts off. Both fills now run with the lock dropped, through `memset` (`rep stosb`). A free takes the lock twice: once to validate the run before anything is written, once to give it back after a second already-free check.
+
+Rejected:
+- A per-CPU pool of frames zeroed ahead of time by the idle task: a free frame would then hold zeros instead of the `0xDE` poison, and a use-after-free read would look like valid empty data.
+- Poisoning before the ownership checks to save a lock round trip: a bad free would overwrite a live page table or another owner's page before the panic.
+- Skipping the zero fill for callers that overwrite the page: one wrong caller leaks another process's memory.
