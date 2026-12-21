@@ -11361,3 +11361,23 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
 )
+
+# fx-modeset (M5): the Bochs VBE runtime-modeset logic
+# (kernel/drivers/gpu/modeset_bochs.h) against a fake controller: probe,
+# caps and VRAM refusals, apply, both rollbacks, the framebuffer-in-BAR
+# check (M3) and the probe that must not cache a busy GPU table (M8).
+add_host_test(modeset_bochs)
+target_compile_definitions(test_modeset_bochs PRIVATE DUETOS_HOST_TEST=1)
+
+# fx-modeset (M1, T6): the video mode the kernel is handed, from the order
+# of statements in boot/grub/grub.cfg and in the grub.cfg the real
+# kernel/fs/boot_slot.cpp generator writes for installed disks.
+add_host_test(grub_video_mode)
+target_sources(test_grub_video_mode PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/boot_slot.cpp")
+target_compile_definitions(
+    test_grub_video_mode
+    PRIVATE
+        FXM_GRUB_CFG="${CMAKE_SOURCE_DIR}/../../boot/grub/grub.cfg"
+        FXM_BOOT_S="${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/boot.S"
+)
+target_link_libraries(test_grub_video_mode PRIVATE Threads::Threads)

@@ -1122,6 +1122,57 @@ void SettingsSelfTest()
     ok = ok && (StepSettingsTabByWheel(Panel::General, -1) == Panel::Display);
     ok = ok && (StepSettingsTabByWheel(Panel::Display, 1) == Panel::General);
 
+    // A closed Settings window is only hidden, and its client rectangle is
+    // still where it was: a click there belongs to whatever is on screen at
+    // that point, never to Settings. Drive a full click on the Display tab
+    // through the real pointer entry while the window is hidden.
+    if (g_state.handle != kWindowInvalid)
+    {
+        using duetos::drivers::input::kMouseButtonLeft;
+        u32 wx = 0, wy = 0, ww = 0, wh = 0;
+        if (duetos::drivers::video::WindowGetClientRect(g_state.handle, &wx, &wy, &ww, &wh) && ww != 0U && wh != 0U)
+        {
+            const u32 tab_x = wx + kReadoutX + kTabPadX + 1U * (kTabBtnW + kTabBtnGap) + kTabBtnW / 2U;
+            const u32 tab_y = wy + kTabStripH / 2U;
+            const bool was_visible = duetos::drivers::video::WindowIsVisible(g_state.handle);
+            const auto was_active = duetos::drivers::video::WindowActive();
+            const bool saved_prev_left = g_prev_left_down;
+
+            duetos::drivers::video::WindowSetVisible(g_state.handle, false);
+            g_active_panel = Panel::General;
+            g_prev_left_down = false;
+            SettingsMouseInput(tab_x, tab_y, kMouseButtonLeft);
+            SettingsMouseInput(tab_x, tab_y, 0U);
+            if (g_active_panel != Panel::General)
+            {
+                ok = false;
+                SerialWrite("[settings] self-test: a hidden Settings window took a click\n");
+            }
+
+            duetos::drivers::video::WindowSetVisible(g_state.handle, true);
+            if (duetos::drivers::video::WindowTopmostAt(tab_x, tab_y) == g_state.handle)
+            {
+                g_active_panel = Panel::General;
+                SettingsMouseInput(tab_x, tab_y, kMouseButtonLeft);
+                SettingsMouseInput(tab_x, tab_y, 0U);
+                if (g_active_panel != Panel::Display)
+                {
+                    ok = false;
+                    SerialWrite("[settings] self-test: a visible, topmost Settings window lost a click\n");
+                }
+                SerialWrite("[settings] self-test: pointer gate legs ran (hidden + topmost)\n");
+            }
+            else
+            {
+                SerialWrite("[settings] self-test: pointer gate legs ran (hidden only; window is covered)\n");
+            }
+
+            duetos::drivers::video::WindowSetVisible(g_state.handle, was_visible);
+            duetos::drivers::video::WindowRestoreActive(was_active);
+            g_prev_left_down = saved_prev_left;
+        }
+    }
+
     g_active_panel = saved_panel;
 
     g_self_test_passed = ok;

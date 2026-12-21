@@ -1971,6 +1971,61 @@ void SettingsDisplaySelfTest()
         RefreshLocalizedChromeLabels();
     }
 
+    // Resolution rows act on a click, not on a bare release: a release that
+    // no press on the row preceded (a click that began on another window, a
+    // brightness drag let go over the list) must not select a mode, and a
+    // second one must not apply it. No leg here releases twice on one row,
+    // so the self-test never switches the display mode.
+    if (duetos::drivers::gpu::DisplayModesetAvailable())
+    {
+        const u32 saved_sel = g_sel;
+        const bool saved_sel_init = g_sel_init;
+        const u32 mode_cnt = duetos::drivers::gpu::DisplayModeCount();
+        const u32 base_row = 0U;
+        const u32 row_a = 1U % mode_cnt;
+        const u32 row_b = 2U % mode_cnt;
+        SettingsSetPanelScrollY(Panel::Display, kModeListVirtualY);
+        const auto row_y = [&](u32 row) { return body_y0 + 12U + row * 12U + 6U; };
+        const u32 row_x = 40U;
+
+        g_sel_init = true;
+        g_sel = base_row;
+        (void)Mouse(0U, 0U, 264U, 270U, row_x, row_y(row_a), false, true, false);
+        if (g_sel != base_row)
+        {
+            ok = false;
+            SerialWrite("[settings-display-selftest] release without a press selected a mode row\n");
+        }
+
+        g_sel = base_row;
+        (void)Mouse(0U, 0U, 264U, 270U, row_x, row_y(row_a), true, false, true);
+        (void)Mouse(0U, 0U, 264U, 270U, row_x, row_y(row_b), false, true, false);
+        if (g_sel != base_row)
+        {
+            ok = false;
+            SerialWrite("[settings-display-selftest] press on one row, release on another selected a mode\n");
+        }
+
+        g_sel = base_row;
+        (void)Mouse(0U, 0U, 264U, 270U, row_x, row_y(row_b), true, false, true);
+        (void)Mouse(0U, 0U, 264U, 270U, row_x, row_y(row_b), false, true, false);
+        if (g_sel != row_b)
+        {
+            ok = false;
+            SerialWrite("[settings-display-selftest] click on a mode row did not select it\n");
+        }
+
+        g_sel = saved_sel;
+        g_sel_init = saved_sel_init;
+        g_hovered_mode = 0xFFFFFFFFU;
+        g_hovered_mode_action = false;
+        SerialWrite("[settings-display-selftest] mode-row click legs ran\n");
+    }
+    else
+    {
+        SerialWrite("[settings-display-selftest] mode-row click legs skipped: no runtime modeset on this boot\n");
+    }
+
     g_hovered_swatch = kThemeSwatchCount;
     g_pressed_swatch = kThemeSwatchCount;
     g_hovered_bright_btn = BrightnessBtn::None;
