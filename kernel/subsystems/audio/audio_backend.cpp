@@ -234,11 +234,9 @@ constinit AudioCaptureRingState g_cap_ring = {};
 // (audio_capture_readers.h). Guarded by g_capture_lock.
 constinit AudioCaptureReaderTable g_cap_readers = {};
 
-// Value snapshot of the primary USB Audio device so audio_backend never caches
-// a raw UsbAudioDevice* across calls.
-// Note: once w8-l16 merges UsbAudioPrimaryGetInfo(UsbAudioPrimaryInfo*) in
-// usb_audio.{h,cpp}, this single helper swaps cleanly onto that lock-protected
-// getter with zero other call sites to touch.
+// Value snapshot of the primary USB Audio device obtained through the
+// lock-protected UsbAudioPrimaryGetInfo() getter so audio_backend never
+// dereferences a raw UsbAudioDevice* outside g_usb_audio_lock (gm:s38:02).
 struct UsbPrimarySnapshot
 {
     bool attached;
@@ -256,17 +254,17 @@ bool ReadUsbPrimarySnapshot(UsbPrimarySnapshot* out)
     if (out == nullptr)
         return false;
     *out = {};
-    const drivers::usb::UsbAudioDevice* dev = drivers::usb::UsbAudioPrimaryDevice();
-    if (dev == nullptr || !dev->attached)
+    drivers::usb::UsbAudioPrimaryInfo info{};
+    if (!drivers::usb::UsbAudioPrimaryGetInfo(&info) || !info.attached)
         return false;
     out->attached = true;
-    out->sample_rate_hz = dev->sample_rate_hz;
-    out->channels = dev->channels;
-    out->bit_resolution = dev->bit_resolution;
-    out->version = dev->info.version;
-    out->has_volume = dev->info.feature_unit.present && dev->info.feature_unit.has_volume;
-    out->has_mute = dev->info.feature_unit.present && dev->info.feature_unit.has_mute;
-    out->has_uac2_clock = (dev->info.version == drivers::usb::UsbAudioVersion::Uac2 && dev->info.clock_source_id != 0u);
+    out->sample_rate_hz = info.sample_rate_hz;
+    out->channels = info.channels;
+    out->bit_resolution = info.bit_resolution;
+    out->version = info.version;
+    out->has_volume = info.has_volume;
+    out->has_mute = info.has_mute;
+    out->has_uac2_clock = info.has_uac2_clock;
     return true;
 }
 
