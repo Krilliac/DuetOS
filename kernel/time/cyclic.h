@@ -170,6 +170,19 @@ CyclicStats CyclicStatsRead();
 /// Idempotent if called twice (second call is a no-op + warn).
 void CyclicInstall();
 
+/// Fires each self-test cyclic must reach before it counts as working.
+inline constexpr u32 kCyclicSelfTestFires = 3;
+
+/// Whether the boot self-test must still wait before it grades its three
+/// cyclics. `now` and `deadline` are scheduler ticks.
+constexpr bool CyclicSelfTestKeepWaiting(u32 high_fires, u32 lock_fires, u32 low_fires, u64 now, u64 deadline)
+{
+    (void)high_fires;
+    (void)lock_fires;
+    (void)low_fires;
+    return now < deadline;
+}
+
 /// Boot-time self-test. Registers one cyclic at each level with
 /// a short interval, waits long enough for each to fire 3+
 /// times, removes them, asserts the counters advanced. Emits

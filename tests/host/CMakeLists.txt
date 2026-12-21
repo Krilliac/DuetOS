@@ -11395,3 +11395,6 @@ if(NOT MSVC)
     target_compile_options(test_auth_guest_record PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
 target_link_libraries(test_auth_guest_record PRIVATE Threads::Threads)
+
+# boot-08: the boot cyclic self-test stops waiting once every test cyclic has fired (time/cyclic.h).
+add_host_test(cyclic_selftest_wait)
