@@ -66,4 +66,9 @@ bool WalkDirOnDisk(const Volume&, u32, OnDiskSfnVisitor, void*, u64*)
 {
     abort();
 }
+// Shutdown closes out writable volumes only.
+bool Fat32CloseOutLocked(const Volume&, bool)
+{
+    abort();
+}
 } // namespace duetos::fs::fat32::internal_write
