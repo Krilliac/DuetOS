@@ -1934,11 +1934,10 @@ void SyscallDispatch(arch::TrapFrame* frame)
             //   return 0 (callers that need STILL_ACTIVE detection use ExitTime).
             // ExitTime: 0 while running; strictly positive 100-ns timestamp once
             //   ProcessLifecycleState::Exited is published.
-            // KernelTime: ticks_used × (10ms / tick) in 100-ns units.
-            //   100 Hz tick → 10ms per tick → 100,000 × 100-ns intervals per tick.
-            //   All CPU time is attributed as kernel time in v0; we don't split
-            //   ring-0 vs ring-3 accounting yet.
-            // UserTime: 0 (sub-GAP; same reason as KernelTime approximation).
+            // KernelTime / UserTime: the per-process split the scheduler charges
+            //   on every CPU, 10 ms per tick. The tick-budget counter is no
+            //   substitute: only the boot CPU charges it, so a process spinning
+            //   on any other CPU looked idle here.
             struct KernelUserTimes
             {
                 i64 create_time;
@@ -1950,8 +1949,10 @@ void SyscallDispatch(arch::TrapFrame* frame)
             KernelUserTimes info{};
             info.create_time = 0;
             info.exit_time = core::ProcessExitTimeSnapshot(target);
-            info.kernel_time = static_cast<i64>(ProcessTicksUsedSnapshot(target) * kHundredNsPerTick);
-            info.user_time = 0;
+            info.kernel_time = static_cast<i64>(__atomic_load_n(&target->linux_cpu_stime_ticks, __ATOMIC_RELAXED) *
+                                                kHundredNsPerTick);
+            info.user_time = static_cast<i64>(__atomic_load_n(&target->linux_cpu_utime_ticks, __ATOMIC_RELAXED) *
+                                              kHundredNsPerTick);
             WriteInfo(&info, sizeof(info));
             return;
         }
