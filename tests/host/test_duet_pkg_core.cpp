@@ -200,6 +200,11 @@ int duet_file_rename(const char* src, const char* dst)
     return 0;
 }
 
+int getpid()
+{
+    return 7;
+}
+
 void* duet_vm_alloc_rw(unsigned long bytes)
 {
     ++g_vfs.vm_alloc_calls;
@@ -441,11 +446,32 @@ void TestCliVerifyInstallAndBoundaries()
                 std::string::npos);
 }
 
+// An install killed mid-write leaves its temp file behind, and CREATE refuses
+// an existing path. Retrying (or upgrading) must still work, whether the
+// leftover carries this process's PID or not.
+void TestLeftoverTempDoesNotBlockInstall()
+{
+    g_vfs.Reset();
+    const std::string payload = "new contents";
+    g_vfs.files["/tmp/src"] = std::vector<uint8_t>(payload.begin(), payload.end());
+    const std::string pin = Sha256HexOf(payload.data(), payload.size());
+    g_vfs.files["/tmp/out"] = {'o', 'l', 'd'};
+    g_vfs.files["/tmp/out.part"] = {'t', 'o', 'r', 'n'};
+    g_vfs.files["/tmp/out.7.part"] = {'t', 'o', 'r', 'n'};
+
+    EXPECT_EQ(RunCli({"duet-pkg", "install", "/tmp/src", pin, "/tmp/out"}), 0);
+    EXPECT_TRUE(g_vfs.files["/tmp/out"] == std::vector<uint8_t>(payload.begin(), payload.end()));
+    // Another install's temp (a different name) is never deleted blindly.
+    EXPECT_TRUE(g_vfs.files.count("/tmp/out.part") == 1u);
+    EXPECT_TRUE(g_vfs.files.count("/tmp/out.7.part") == 0u);
+}
+
 } // namespace
 
 int main()
 {
     TestSha256AndPinParsing();
     TestCliVerifyInstallAndBoundaries();
+    TestLeftoverTempDoesNotBlockInstall();
     return duetos_host_test::finish_main("duet_pkg_core");
 }
