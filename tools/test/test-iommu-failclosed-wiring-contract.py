@@ -6,9 +6,10 @@ WHY
     IommuApplyFirmwareTableVerdict, VtdPagingBuildWithOps). These checks pin
     the kernel call sites, which no host test reaches:
     1. boot_bringup resolves `iommu=off` through BootIommuEnableSkipped and
-       feeds DmarTableRejected/IvrsTableRejected into
+       feeds DmarTableRejected/IvrsTableRejected/IommuTableMaybeHidden into
        IommuApplyFirmwareTableVerdict, panicking on a refusal.
-    2. DmarInit/IvrsInit mark g_table_rejected on a mapping or parse failure.
+    2. DmarInit/IvrsInit mark g_table_rejected on a mapping or parse failure
+       and never use the lookup that reads "unusable" as "absent".
     3. VtdPagingBuildWithOps refuses a hardware with neither SLLPS size
        (Unsupported) and VtdPagingSelfTest, which runs at boot in debug
        builds, skips on exactly that error instead of panicking: init and
@@ -51,7 +52,8 @@ class IommuFailClosedWiring(unittest.TestCase):
         self.assertNotRegex(src, r'(?:strstr|Contains|HasToken)\w*\([^)]*"iommu=off"')
         m = re.search(
             r"IommuApplyFirmwareTableVerdict\(\s*[\w:]*IommuRequireEffective\(\),\s*"
-            r"[\w:]*DmarTableRejected\(\),\s*[\w:]*IvrsTableRejected\(\)\s*\)\s*"
+            r"[\w:]*DmarTableRejected\(\),\s*[\w:]*IvrsTableRejected\(\),\s*"
+            r"[\w:]*IommuTableMaybeHidden\(\)\s*\)\s*"
             r"\.has_value\(\)\s*\)\s*\{\s*[\w:]*Panic\(",
             src,
         )
@@ -61,7 +63,8 @@ class IommuFailClosedWiring(unittest.TestCase):
         for name, fn in (("dmar.cpp", "void DmarInit"), ("ivrs.cpp", "void IvrsInit")):
             src = (IOMMU / name).read_text(encoding="utf-8")
             fbody = body(src, fn)
-            self.assertGreaterEqual(fbody.count("g_table_rejected = true;"), 2, name)
+            self.assertGreaterEqual(fbody.count("g_table_rejected = true;"), 3, name)
+            self.assertNotIn("AcpiFindTablePhys", fbody, name)
             self.assertRegex(fbody, r"mapped == nullptr \|\| len == 0u\)\s*\{\s*g_table_rejected = true;", name)
             self.assertRegex(fbody, r"if \(!\w+::duetos_\w+_parse\([^\n]*\)\)\s*\{\s*g_table_rejected = true;", name)  # nested parens in the call
 

@@ -98,9 +98,19 @@ Firmware tables are input, not trusted code (host test
 `tests/host/test_acpi_hostile_tables.cpp`):
 
 - An XSDT/RSDT **entry** that is null, unmappable or has a bad length is
-  skipped with a WARN by every walker (`TryPhysToHeader`). Only the RSDP,
-  the root table itself and the MADT are required; a defect there still
-  panics. A bad FADT, HPET or MCFG is ignored like a missing one.
+  skipped by every walker (`MatchRootEntry`). The one-time boot walk
+  (`AcpiDiagDumpRoot`) logs a WARN for each such entry, with its signature
+  when the header can be read; a search that wants exactly that table logs
+  another. Only the RSDP, the root table itself and the MADT are required; a
+  defect there still panics. A bad FADT, HPET or MCFG is ignored like a
+  missing one.
+- Skipped is not the same as absent. `AcpiLookupTable` answers `Absent`,
+  `Found`, `Unusable` (listed, but the length is bad or it cannot be mapped)
+  or `Unreadable` (not seen, but some entry's header could not be read). The
+  IOMMU code uses it for DMAR and IVRS, so a `DUETOS_IOMMU_REQUIRE` build
+  refuses to boot on the last two (see [IOMMU](../drivers/IOMMU.md)).
+  `AcpiFindTablePhys` is the short form for tables whose loss only turns a
+  feature off (TPM2, FACP).
 - FADT port blocks (PM1a/b event and control, PM timer, GPE0/1, `SMI_CMD`,
   an I/O `RESET_REG`) must lie wholly inside the 16-bit port space
   (`AcpiIoPortSpanValid`), or the block counts as absent. They are never

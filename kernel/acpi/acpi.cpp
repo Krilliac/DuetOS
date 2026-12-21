@@ -675,11 +675,16 @@ void* AcpiMapPhys(u64 phys, u64 len)
 }
 
 // Map the table at `phys`, or return nullptr when the address is null or
-// unmappable or the header length is out of bounds. Every walk over the
-// XSDT / RSDT ENTRIES uses this: firmware ships null and stale entries, and
-// one odd entry must not stop the boot while the tables we need are fine.
-const SdtHeader* TryPhysToHeader(u64 phys)
+// unmappable or the header length is out of bounds. `out_header` (optional)
+// gets the 36-byte header whenever that much can be read, so a caller can tell
+// what an unusable table was meant to be. Mappings live for the kernel's
+// lifetime. Silent: AcpiDiagDumpRoot logs every bad entry once per boot.
+const SdtHeader* TryPhysToHeader(u64 phys, const SdtHeader** out_header = nullptr)
 {
+    if (out_header != nullptr)
+    {
+        *out_header = nullptr;
+    }
     if (phys == 0)
     {
         return nullptr;
@@ -688,13 +693,56 @@ const SdtHeader* TryPhysToHeader(u64 phys)
     // validate it, then ensure the whole table is mapped. AcpiTryMapPhys
     // picks the direct map or an MMIO fallback depending on where the
     // firmware placed the table.
-    const auto* probe = static_cast<const SdtHeader*>(AcpiTryMapPhys(phys, sizeof(SdtHeader)));
-    if (probe == nullptr || !AcpiTableLengthValid(probe->length))
+    const auto* header = static_cast<const SdtHeader*>(AcpiTryMapPhys(phys, sizeof(SdtHeader)));
+    if (out_header != nullptr)
     {
-        KLOG_ONCE_WARN_V("acpi", "root table entry unmappable or with a bad length; skipped", phys);
+        *out_header = header;
+    }
+    if (header == nullptr || !AcpiTableLengthValid(header->length))
+    {
         return nullptr;
     }
-    return static_cast<const SdtHeader*>(AcpiTryMapPhys(phys, probe->length));
+    return static_cast<const SdtHeader*>(AcpiTryMapPhys(phys, header->length));
+}
+
+// The table signature as printable text: firmware controls these bytes.
+void SignatureText(const SdtHeader& header, char (&out)[5])
+{
+    for (u32 i = 0; i < 4; ++i)
+    {
+        const char c = header.signature[i];
+        out[i] = (c >= ' ' && c <= '~') ? c : '.';
+    }
+    out[4] = '\0';
+}
+
+// Is the root-table entry `phys` a table with signature `sig4`? Every search
+// over the XSDT / RSDT entries uses this: firmware ships null and stale
+// entries, and one odd entry must not stop the boot while the tables we need
+// are fine. The signature is compared before the length is trusted, so a
+// malformed `sig4` table is Unusable, never "some other table". `*out` is set
+// only for Found.
+AcpiTableLookup MatchRootEntry(u64 phys, const char* sig4, const SdtHeader** out)
+{
+    const SdtHeader* header = nullptr;
+    const SdtHeader* table = TryPhysToHeader(phys, &header);
+    if (header == nullptr)
+    {
+        return phys == 0 ? AcpiTableLookup::Absent : AcpiTableLookup::Unreadable;
+    }
+    if (!BytesEqual(header->signature, sig4, 4))
+    {
+        return AcpiTableLookup::Absent;
+    }
+    if (table == nullptr)
+    {
+        char sig[5];
+        SignatureText(*header, sig);
+        KLOG_WARN_S("acpi", "table present but unusable (bad length or unmappable)", "sig", sig);
+        return AcpiTableLookup::Unusable;
+    }
+    *out = table;
+    return AcpiTableLookup::Found;
 }
 
 // Same for the root tables themselves (XSDT / RSDT): nothing can be found
@@ -778,13 +826,8 @@ const SdtHeader* FindTable(const Rsdp& rsdp, const char* sig4)
         const u64 count = (xsdt->length >= sizeof(SdtHeader)) ? (xsdt->length - sizeof(SdtHeader)) / sizeof(u64) : 0;
         for (u64 i = 0; i < count; ++i)
         {
-            const u64 entry = XsdtEntryAt(xsdt, i);
-            const auto* h = TryPhysToHeader(entry);
-            if (h == nullptr)
-            {
-                continue;
-            }
-            if (BytesEqual(h->signature, sig4, 4))
+            const SdtHeader* h = nullptr;
+            if (MatchRootEntry(XsdtEntryAt(xsdt, i), sig4, &h) == AcpiTableLookup::Found)
             {
                 return h;
             }
@@ -813,13 +856,8 @@ const SdtHeader* FindTable(const Rsdp& rsdp, const char* sig4)
     const u64 count = (rsdt->length >= sizeof(SdtHeader)) ? (rsdt->length - sizeof(SdtHeader)) / sizeof(u32) : 0;
     for (u64 i = 0; i < count; ++i)
     {
-        const u32 entry = RsdtEntryAt(rsdt, i);
-        const auto* h = TryPhysToHeader(entry);
-        if (h == nullptr)
-        {
-            continue;
-        }
-        if (BytesEqual(h->signature, sig4, 4))
+        const SdtHeader* h = nullptr;
+        if (MatchRootEntry(RsdtEntryAt(rsdt, i), sig4, &h) == AcpiTableLookup::Found)
         {
             return h;
         }
@@ -866,13 +904,23 @@ void AcpiDiagDumpRoot(const char* tag, u64 root_phys, bool entries_are_64bit)
         {
             ep = RsdtEntryAt(root, i);
         }
-        const auto* th = TryPhysToHeader(ep);
-        if (th == nullptr)
+        // The searches skip a bad entry silently unless it is the table they
+        // want, so this walk is where each one is reported.
+        const SdtHeader* header = nullptr;
+        const bool usable = TryPhysToHeader(ep, &header) != nullptr;
+        if (header == nullptr)
         {
-            KLOG_INFO_2V("acpi", "diag entry unreadable; skipped", "idx", i, "phys", ep);
+            KLOG_WARN_2V("acpi", "root entry null or unreadable; skipped", "idx", i, "phys", ep);
             continue;
         }
-        char s[5] = {th->signature[0], th->signature[1], th->signature[2], th->signature[3], 0};
+        char s[5];
+        SignatureText(*header, s);
+        if (!usable)
+        {
+            KLOG_WARN_2V("acpi", "root entry unusable; skipped", "phys", ep, "length", header->length);
+            KLOG_WARN_S("acpi", "unusable root entry signature", "sig", s);
+            continue;
+        }
         KLOG_INFO_2V("acpi", "diag entry", "idx", i, "phys", ep);
         KLOG_INFO_S("acpi", "diag entry signature", "sig", s);
     }
@@ -1211,12 +1259,8 @@ void CollectSsdts(const Rsdp& rsdp)
         for (u64 i = 0; i < count; ++i)
         {
             const u64 entry = XsdtEntryAt(xsdt, i);
-            const auto* h = TryPhysToHeader(entry);
-            if (h == nullptr)
-            {
-                continue;
-            }
-            if (BytesEqual(h->signature, "SSDT", 4))
+            const SdtHeader* h = nullptr;
+            if (MatchRootEntry(entry, "SSDT", &h) == AcpiTableLookup::Found)
             {
                 if (!ChecksumOk(h, h->length))
                 {
@@ -1238,12 +1282,8 @@ void CollectSsdts(const Rsdp& rsdp)
     for (u64 i = 0; i < count; ++i)
     {
         const u32 entry = RsdtEntryAt(rsdt, i);
-        const auto* h = TryPhysToHeader(entry);
-        if (h == nullptr)
-        {
-            continue;
-        }
-        if (BytesEqual(h->signature, "SSDT", 4))
+        const SdtHeader* h = nullptr;
+        if (MatchRootEntry(entry, "SSDT", &h) == AcpiTableLookup::Found)
         {
             if (!ChecksumOk(h, h->length))
             {
@@ -2463,57 +2503,72 @@ void AcpiMadtX2ApicSelfTest()
     arch::SerialWrite("[acpi/madt-x2apic-selftest] PASS (x2apic, short-entry skip)\n");
 }
 
-bool AcpiFindTablePhys(const char* sig4, u64* out_phys, u32* out_len)
+AcpiTableLookup AcpiLookupTable(const char* sig4, u64* out_phys, u32* out_len)
 {
     if (sig4 == nullptr || out_phys == nullptr || out_len == nullptr || g_rsdp == nullptr)
-        return false;
+        return AcpiTableLookup::Absent;
     *out_phys = 0;
     *out_len = 0;
+
+    // A usable table wins; otherwise the worst thing seen is the answer.
+    AcpiTableLookup result = AcpiTableLookup::Absent;
+    const auto visit = [&](u64 phys) -> bool
+    {
+        const SdtHeader* h = nullptr;
+        const AcpiTableLookup match = MatchRootEntry(phys, sig4, &h);
+        if (match == AcpiTableLookup::Found)
+        {
+            *out_phys = phys;
+            *out_len = h->length;
+            result = match;
+            return true;
+        }
+        if (match == AcpiTableLookup::Unusable || result == AcpiTableLookup::Absent)
+            result = match;
+        return false;
+    };
 
     // XSDT entry array carries 64-bit physical pointers — that's
     // what we surface to the caller, who then maps the region
     // itself via AcpiMapTable. Mirror FindTable's XSDT-then-RSDT
     // walk so a firmware that hides DMAR in the legacy RSDT (rare
     // but observed on hybrid pre-2.0 boards) is still discoverable.
+    // A root table that fails its checksum may list anything.
     if (g_rsdp->revision >= 2 && g_rsdp->xsdt_address != 0)
     {
         const auto* xsdt = PhysToHeader(g_rsdp->xsdt_address);
         if (BytesEqual(xsdt->signature, "XSDT", 4) && ChecksumOk(xsdt, xsdt->length))
         {
-            const u64 count =
-                (xsdt->length >= sizeof(SdtHeader)) ? (xsdt->length - sizeof(SdtHeader)) / sizeof(u64) : 0;
+            const u64 count = (xsdt->length - sizeof(SdtHeader)) / sizeof(u64);
             for (u64 i = 0; i < count; ++i)
             {
-                const u64 phys = XsdtEntryAt(xsdt, i);
-                const auto* h = TryPhysToHeader(phys);
-                if (h != nullptr && BytesEqual(h->signature, sig4, 4))
-                {
-                    *out_phys = phys;
-                    *out_len = h->length;
-                    return true;
-                }
+                if (visit(XsdtEntryAt(xsdt, i)))
+                    return result;
             }
+        }
+        else
+        {
+            result = AcpiTableLookup::Unreadable;
         }
     }
 
     if (g_rsdp->rsdt_address == 0)
-        return false;
+        return result;
     const auto* rsdt = PhysToHeader(g_rsdp->rsdt_address);
     if (!BytesEqual(rsdt->signature, "RSDT", 4) || !ChecksumOk(rsdt, rsdt->length))
-        return false;
-    const u64 count = (rsdt->length >= sizeof(SdtHeader)) ? (rsdt->length - sizeof(SdtHeader)) / sizeof(u32) : 0;
+        return result == AcpiTableLookup::Unusable ? result : AcpiTableLookup::Unreadable;
+    const u64 count = (rsdt->length - sizeof(SdtHeader)) / sizeof(u32);
     for (u64 i = 0; i < count; ++i)
     {
-        const u32 phys = RsdtEntryAt(rsdt, i);
-        const auto* h = TryPhysToHeader(phys);
-        if (h != nullptr && BytesEqual(h->signature, sig4, 4))
-        {
-            *out_phys = phys;
-            *out_len = h->length;
-            return true;
-        }
+        if (visit(RsdtEntryAt(rsdt, i)))
+            return result;
     }
-    return false;
+    return result;
+}
+
+bool AcpiFindTablePhys(const char* sig4, u64* out_phys, u32* out_len)
+{
+    return AcpiLookupTable(sig4, out_phys, out_len) == AcpiTableLookup::Found;
 }
 
 } // namespace duetos::acpi

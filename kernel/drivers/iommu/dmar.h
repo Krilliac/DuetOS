@@ -23,7 +23,7 @@
  *     including apertures above 512 GiB on 48-bit-AGAW hardware.
  *
  * Context: kernel. DmarInit() runs once after AcpiInit() — the
- * DMAR table address is fetched via acpi::AcpiFindTablePhys.
+ * DMAR table address is fetched via acpi::AcpiLookupTable.
  */
 
 namespace duetos::drivers::iommu
@@ -84,10 +84,15 @@ struct DmarRmrrRange
 /// the end so the boot log records whether VT-d is reported.
 void DmarInit();
 
-/// True when a DMAR table exists in ACPI but could not be mapped or was
-/// refused by the parser (malformed, truncated, overflowed). The kernel then
-/// runs with no usable DMAR; DUETOS_IOMMU_REQUIRE builds must fail closed.
+/// True when a DMAR table exists in ACPI but its length is bad, it could not be
+/// mapped or it was refused by the parser (malformed, truncated, overflowed).
+/// The kernel then runs with no usable DMAR; DUETOS_IOMMU_REQUIRE builds must
+/// fail closed.
 bool DmarTableRejected();
+
+/// True when no DMAR was seen but an XSDT / RSDT entry could not be read, so
+/// one may exist. See IommuTableMaybeHidden.
+bool DmarTableUnreadable();
 
 /// True when firmware reported a DMAR AND the parse succeeded.
 /// False on machines without VT-d (QEMU-default, VirtualBox), and

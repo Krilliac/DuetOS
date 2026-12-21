@@ -75,15 +75,18 @@ void TestIommuOffLastTokenWins()
 
 void TestFirmwareTableVerdict()
 {
-    EXPECT_FALSE(IommuApplyFirmwareTableVerdict(true, true, false).has_value());
-    EXPECT_FALSE(IommuApplyFirmwareTableVerdict(true, false, true).has_value());
-    EXPECT_FALSE(IommuApplyFirmwareTableVerdict(true, true, true).has_value());
-    auto r = IommuApplyFirmwareTableVerdict(true, true, false);
+    EXPECT_FALSE(IommuApplyFirmwareTableVerdict(true, true, false, false).has_value());
+    EXPECT_FALSE(IommuApplyFirmwareTableVerdict(true, false, true, false).has_value());
+    EXPECT_FALSE(IommuApplyFirmwareTableVerdict(true, true, true, false).has_value());
+    auto r = IommuApplyFirmwareTableVerdict(true, true, false, false);
     EXPECT_TRUE(!r.has_value() && r.error() == ErrorCode::BadState);
-    EXPECT_TRUE(IommuApplyFirmwareTableVerdict(true, false, false).has_value());
+    EXPECT_TRUE(IommuApplyFirmwareTableVerdict(true, false, false, false).has_value());
+    // No table seen, but a root entry that may be one could not be read.
+    EXPECT_FALSE(IommuApplyFirmwareTableVerdict(true, false, false, true).has_value());
+    EXPECT_TRUE(IommuApplyFirmwareTableVerdict(false, false, false, true).has_value());
     // Without REQUIRE a rejected table only means "no IOMMU".
-    EXPECT_TRUE(IommuApplyFirmwareTableVerdict(false, true, true).has_value());
-    EXPECT_TRUE(IommuApplyFirmwareTableVerdict(false, false, false).has_value());
+    EXPECT_TRUE(IommuApplyFirmwareTableVerdict(false, true, true, false).has_value());
+    EXPECT_TRUE(IommuApplyFirmwareTableVerdict(false, false, false, false).has_value());
 }
 
 struct BigPool

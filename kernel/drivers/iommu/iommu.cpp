@@ -659,13 +659,24 @@ bool IommuRequireEffective()
     return {};
 }
 
-::duetos::core::Result<void> IommuApplyFirmwareTableVerdict(bool require, bool dmar_rejected, bool ivrs_rejected)
+bool IommuTableMaybeHidden()
 {
-    if (require && (dmar_rejected || ivrs_rejected))
+#if !defined(DUETOS_HOST_TEST)
+    return IommuDetectedVendor() == IommuVendor::None && (DmarTableUnreadable() || IvrsTableUnreadable());
+#else
+    return false;
+#endif
+}
+
+::duetos::core::Result<void> IommuApplyFirmwareTableVerdict(bool require, bool dmar_rejected, bool ivrs_rejected,
+                                                            bool maybe_hidden)
+{
+    if (require && (dmar_rejected || ivrs_rejected || maybe_hidden))
     {
         // A table that exists but was refused (malformed, truncated, overflowed)
-        // leaves no usable remapping unit; DUETOS_IOMMU_REQUIRE promises a boot
-        // that never runs without the protection it asked for.
+        // or cannot even be read leaves no usable remapping unit;
+        // DUETOS_IOMMU_REQUIRE promises a boot that never runs without the
+        // protection it asked for.
         return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
     }
     return {};
