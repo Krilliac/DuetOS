@@ -3101,6 +3101,7 @@ Task* BalancePullOnce(cpu::PerCpu* self)
         }
     }
     __atomic_add_fetch(&g_b2_try_balance_successes, 1, __ATOMIC_RELAXED);
+    ++self->sched_counters.balance_pulls;
     RunqueuePushOn(self, victim_task, /*preserve_wait_age=*/true);
     return victim_task;
 }
@@ -3133,6 +3134,7 @@ void PeriodicBalanceTick()
     {
         return;
     }
+    ++self->sched_counters.balance_passes;
     sync::SpinLockGuard guard(g_sched_lock);
     (void)BalancePullOnce(self);
 }
@@ -3538,7 +3540,10 @@ extern "C" void SchedFinishTaskSwitch(u64 resumed_lock_rflags)
             }
             ::duetos::sync::LockdepHeldRestore(restored, restored_depth);
             if (self->fpu_state != nullptr)
+            {
                 ::FpuRestoreXState(self->fpu_state, arch::FpuXFeatureMask());
+                ++pcpu->sched_counters.fpu_restores;
+            }
         }
         if (self != nullptr)
             self->first_run = false;
@@ -4920,6 +4925,10 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
     // BSP (CPU 0) and force a switch to this AP's idle task so IdleMain enters
     // SmpApEnterS3ParkLoop (`cli; wbinvd; hlt`) with no live tasks stranded.
     cpu::PerCpu* park_self = cpu::CurrentCpu();
+    if (park_self != nullptr)
+    {
+        ++park_self->sched_counters.entries;
+    }
     const u32 local_normal_before_pop = (park_self != nullptr) ? park_self->runq_normal_len : 0u;
     const bool is_s3_ap_parking = (park_self != nullptr && park_self->cpu_id != 0 && arch::SmpApShouldParkForS3());
     if (is_s3_ap_parking)
@@ -5195,6 +5204,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
     next->last_cpu = cpu::CurrentCpu()->cpu_id; // pin affinity to this CPU for next wake
     CurrentSlotIrqOff() = next;                 // g_sched_lock held, IF=0
     ++g_context_switches;
+    ++cpu::CurrentCpu()->sched_counters.switches;
 
     // Cross-CPU diagnostic on-CPU handoff. Cleared on the outgoing
     // task BEFORE ContextSwitch (it is about to stop running on this
@@ -5631,7 +5641,10 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
     }
 
     if (prev->fpu_state != nullptr && prev->state != TaskState::Dead)
+    {
         ::FpuSaveXState(prev->fpu_state, arch::FpuXFeatureMask());
+        ++cpu::CurrentCpu()->sched_counters.fpu_saves;
+    }
     ContextSwitch(&prev->rsp, next->rsp);
     // When we return here, we're executing on a DIFFERENT task's
     // stack — whichever task got switched in to run us. The local
@@ -6095,6 +6108,7 @@ void OnApTimerTick()
     // Request preemption on this CPU. The whole point of the AP tick:
     // tasks here are now time-sliced instead of running until they
     // block. The IRQ dispatcher's post-EOI check calls Schedule().
+    ++cpu::CurrentCpu()->sched_counters.tick_entries;
     SetNeedResched();
 }
 
@@ -9029,6 +9043,24 @@ bool SchedStatsReadCpu(u32 cpu_id, u64* total_ticks, u64* idle_ticks)
     return true;
 }
 
+bool SchedCpuCountersRead(u32 cpu_id, cpu::SchedCpuCounters* out)
+{
+    const cpu::PerCpu* p = (cpu_id < arch::SmpCpuIdLimit()) ? arch::SmpGetPercpu(cpu_id) : nullptr;
+    if (p == nullptr || out == nullptr)
+    {
+        return false;
+    }
+    const cpu::SchedCpuCounters& c = p->sched_counters;
+    out->entries = __atomic_load_n(&c.entries, __ATOMIC_RELAXED);
+    out->tick_entries = __atomic_load_n(&c.tick_entries, __ATOMIC_RELAXED);
+    out->switches = __atomic_load_n(&c.switches, __ATOMIC_RELAXED);
+    out->balance_passes = __atomic_load_n(&c.balance_passes, __ATOMIC_RELAXED);
+    out->balance_pulls = __atomic_load_n(&c.balance_pulls, __ATOMIC_RELAXED);
+    out->fpu_saves = __atomic_load_n(&c.fpu_saves, __ATOMIC_RELAXED);
+    out->fpu_restores = __atomic_load_n(&c.fpu_restores, __ATOMIC_RELAXED);
+    return true;
+}
+
 const char* SchedPowerBiasName(PowerBias b)
 {
     switch (b)
@@ -9071,6 +9103,11 @@ void SchedRequestActiveBalance()
     // counter, then the flag self-clears. Safe from any task context;
     // it only sets a relaxed atomic flag — no lock, no allocation.
     ArmForcedActiveBalance();
+}
+
+u32 SchedActiveBalancePending()
+{
+    return __atomic_load_n(&g_sched_force_balance_mask, __ATOMIC_RELAXED);
 }
 
 namespace

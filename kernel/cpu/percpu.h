@@ -60,6 +60,22 @@ inline constexpr u32 kSchedBands = 4;
 // `SchedFinishTaskSwitch`.
 inline constexpr u32 kCtxswLockStackMax = 2;
 
+// Lifetime scheduler event counts for one CPU. Written only by the owning
+// CPU with IRQs off (plain increments); read by peers with relaxed loads, so
+// a reader may be one event behind but never sees a torn value. They exist so
+// a scheduler change can be measured in the guest (`bench sched`,
+// `stress=sched`), not for any scheduling decision.
+struct SchedCpuCounters
+{
+    u64 entries;        // passes through the scheduler core (each one holds g_sched_lock)
+    u64 tick_entries;   // timer ticks that asked for one of those passes
+    u64 switches;       // passes that changed the running task
+    u64 balance_passes; // active-balance passes, periodic and forced
+    u64 balance_pulls;  // tasks this CPU pulled from a busier peer while balancing
+    u64 fpu_saves;      // XSAVE / FXSAVE of an outgoing task
+    u64 fpu_restores;   // XRSTOR / FXRSTOR of an incoming task
+};
+
 struct PerCpu
 {
     u32 cpu_id;                   // 0 = BSP; APs number 1..N in bring-up order
@@ -409,6 +425,9 @@ struct PerCpu
     u64 ctxsw_lock_flags_stack[kCtxswLockStackMax] = {};
     u32 ctxsw_lock_depth = 0;
     u32 _pad_ctxsw_stack = 0;
+
+    // Event counts for measurements. See SchedCpuCounters above.
+    SchedCpuCounters sched_counters = {};
 
     // Everything below this line will grow as SMP matures:
     //   - per-CPU runqueue spinlock (today: shared g_sched_lock)

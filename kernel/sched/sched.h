@@ -16,6 +16,11 @@ namespace duetos::arch
 struct TrapFrame; // forward decl; defined in kernel/arch/x86_64/traps.h
 }
 
+namespace duetos::cpu
+{
+struct SchedCpuCounters; // forward decl; defined in kernel/cpu/percpu.h
+}
+
 namespace duetos::core
 {
 struct Process;        // forward decl; defined in kernel/proc/process.h
@@ -1102,6 +1107,11 @@ bool SchedStatsLatestSample(SchedStatsSample* out);
 /// returns false, to build a per-core display.
 bool SchedStatsReadCpu(u32 cpu_id, u64* total_ticks, u64* idle_ticks);
 
+/// Copy CPU `cpu_id`'s lifetime scheduler event counts into `*out`. Same
+/// return value and staleness rules as SchedStatsReadCpu: false (and `*out`
+/// untouched) for an unknown CPU, no lock, a peer's count may be one behind.
+bool SchedCpuCountersRead(u32 cpu_id, cpu::SchedCpuCounters* out);
+
 /// Runtime power/performance bias for the scheduler. A hint, not a
 /// correctness input: it only scales how often the *active* load
 /// balancer fires (PowerSave balances less aggressively → fewer
@@ -1142,6 +1152,10 @@ const char* SchedPowerBiasName(PowerBias b);
 /// pass is purely additive). Cheap and lock-free (one relaxed atomic
 /// store); safe from any task context.
 void SchedRequestActiveBalance();
+
+/// CPUs that still owe the pass asked for by SchedRequestActiveBalance (bit N =
+/// CPU N). Diagnostics only.
+u32 SchedActiveBalancePending();
 
 // `SchedTaskInfo::abi` values. A u8 rather than an enum class so the
 // struct's layout stays a plain POD snapshot (it is memcpy'd into

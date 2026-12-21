@@ -783,7 +783,7 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
         duetos::power::PowerSuspendVetoSelfTest();
     }
 
-    // `stress=cpu|mem|mix|spin` arms the stress driver in
+    // `stress=cpu|mem|mix|spin|sched` arms the stress driver in
     // kernel/diag/stress_driver.cpp. No-op when the token is absent, so a
     // normal boot pays nothing. Tunables come from the same cmdline:
     // stress-secs=N, stress-workers=N, stress-mib=N.

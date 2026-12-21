@@ -274,6 +274,7 @@ void TimerHandler()
     // Request a reschedule on every tick. The IRQ dispatcher consults this
     // flag (and clears it) AFTER sending EOI, so we don't context-switch
     // away with the LAPIC in-service bit still set for this vector.
+    ++cpu::CurrentCpu()->sched_counters.tick_entries;
     sched::SetNeedResched();
 }
 
