@@ -206,7 +206,8 @@ u32 WorstError(const ArcCase& c)
     {
         for (i32 x = 0; x < static_cast<i32>(c.surface); ++x)
         {
-            const double want = 255.0 * ModelCoverage(x, y, c.cx, c.cy, c.radius, c.start_deg, c.sweep_deg, c.thickness);
+            const double want =
+                255.0 * ModelCoverage(x, y, c.cx, c.cy, c.radius, c.start_deg, c.sweep_deg, c.thickness);
             const double got = Cov(x, y);
             const double diff = std::fabs(want - got);
             if (diff > worst)
@@ -261,13 +262,13 @@ int main()
     // that hang off the surface.
     {
         const ArcCase cases[] = {
-            {700u, 350, 350, 300, 18, 168, 2u},   {700u, 350, 350, 230, 198, 168, 2u},
-            {700u, 350, 350, 160, 177, 168, 1u},  {700u, 350, 350, 250, -90, 150, 2u},
-            {128u, 64, 64, 6, -140, 100, 1u},     {128u, 64, 64, 3, -50, 100, 1u},
-            {128u, 64, 64, 5, -20, 290, 2u},      {128u, 64, 64, 40, 0, 360, 3u},
-            {128u, 64, 64, 20, 0, 180, 1u},       {128u, 64, 64, 30, 300, -200, 4u},
-            {128u, 10, 10, 40, 0, 360, 3u},       {128u, 120, 64, 50, 90, 200, 2u},
-            {128u, 64, -20, 60, 20, 140, 5u},     {128u, 64, 64, 90, 0, 360, 1u},
+            {700u, 350, 350, 300, 18, 168, 2u},  {700u, 350, 350, 230, 198, 168, 2u},
+            {700u, 350, 350, 160, 177, 168, 1u}, {700u, 350, 350, 250, -90, 150, 2u},
+            {128u, 64, 64, 6, -140, 100, 1u},    {128u, 64, 64, 3, -50, 100, 1u},
+            {128u, 64, 64, 5, -20, 290, 2u},     {128u, 64, 64, 40, 0, 360, 3u},
+            {128u, 64, 64, 20, 0, 180, 1u},      {128u, 64, 64, 30, 300, -200, 4u},
+            {128u, 10, 10, 40, 0, 360, 3u},      {128u, 120, 64, 50, 90, 200, 2u},
+            {128u, 64, -20, 60, 20, 140, 5u},    {128u, 64, 64, 90, 0, 360, 1u},
         };
         for (const ArcCase& c : cases)
         {

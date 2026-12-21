@@ -71,13 +71,19 @@ u32 AmbientStrokeRgb(u32 bg, u32 amount)
 // -----------------------------------------------------------------------
 // Pass B — ambient motion state + phase-math helpers.
 //
-// All three helpers mirror tests/host/test_motion_math.cpp exactly for
-// ArcRotationDegrees and TopoDriftOffsetPx. PulseAlphaBoost uses a
-// smoothstep approximation (3u²-2u³) instead of 0.5-0.5*cos(2πt)
-// because the kernel has no <math.h>. Both forms are bounded [0, peak],
-// both reach 0 at t=0 and t=1, both peak at midperiod — the max curve
-// deviation vs the true cosine is ~1.5 %, invisible at the 8 % alpha
-// amplitude this drives.
+// TopoDriftOffsetPx mirrors tests/host/test_motion_math.cpp exactly.
+// PulseAlphaBoost uses a smoothstep approximation (3u²-2u³) instead of
+// 0.5-0.5*cos(2πt) because the kernel has no <math.h>. Both forms are
+// bounded [0, peak], both reach 0 at t=0 and t=1, both peak at midperiod —
+// the max curve deviation vs the true cosine is ~1.5 %, invisible at the
+// 8 % alpha amplitude this drives.
+//
+// The arcs themselves do not move. They used to rock by ±5 degrees, but
+// the wallpaper only ticks every couple of seconds (boot_tasks.cpp), so the
+// motion showed as a jump of about two degrees, 11 px at the outer ring,
+// each time. A rotation that reads as motion needs 10 or more steps a
+// second, which needs a compose that repaints only the arcs' region. Until
+// one exists they are drawn at a fixed angle.
 // -----------------------------------------------------------------------
 
 struct MotionState
@@ -85,10 +91,9 @@ struct MotionState
     u64 base_ms;        // monotonic base captured on first tick
     u64 last_minute;    // minute of last clock-roll detection (login path)
     i32 topo_drift_px;  // current horizontal drift offset, [0, fb_w)
-    double arc_rot_deg; // current rotation, [-5, +5]
     double pulse_boost; // current pulse alpha boost, [0, kPulsePeak]
 };
-static MotionState g_motion = {0, 0, 0, 0.0, 0.0};
+static MotionState g_motion = {0, 0, 0, 0.0};
 
 // Motion cadences — tuned for the observed VBox compose rate (~4 Hz
 // effective, since each DesktopCompose ~25-30 ms on VBox and the
@@ -97,21 +102,9 @@ static MotionState g_motion = {0, 0, 0, 0.0, 0.0};
 // frame rate, not the nominal one: previous rates were tuned for an
 // optimistic 14 Hz target and looked like a slideshow when the system
 // only delivered 4-5 Hz.
-constexpr u64 kArcRotPeriodMs = 10000; // ±5° sweep over 10 s (1°/sec)
 constexpr u64 kPulsePeriodMs = 6000;   // 6 s breath (slightly snappier)
 constexpr double kPulsePeak = 0.20;    // alpha boost at peak (~2.5× the original)
 constexpr i32 kTopoDriftPxPerSec = 15; // 15 px/s — ~4 px per 4-Hz frame, clearly visible
-
-// Triangular sweep −5 → +5 → −5 over period_ms.
-// Matches tests/host/test_motion_math.cpp ArcRotationDegrees exactly.
-inline double ArcRotationDegrees(u64 now_ms, u64 period_ms)
-{
-    if (period_ms == 0)
-        return 0.0;
-    const double t = double(now_ms % period_ms) / double(period_ms);
-    const double phase = t < 0.5 ? (t * 4.0) - 1.0 : 3.0 - (t * 4.0);
-    return 5.0 * phase;
-}
 
 // Smoothstep breath [0..peak..0] over period_ms.
 // Kernel approximation of the sine breath in the hosted test — no
@@ -259,12 +252,10 @@ void PaintAmberScanlines(u32 desktop_rgb, u32 fb_w, u32 fb_h)
 // flips automatically on light themes via AmbientStrokeRgb, so
 // DuetLight gets soft slate-on-cream arcs while slate Duet gets
 // pale-on-deep arcs.
-// rot_deg: added to each arc's start angle for ambient rotation
-//          ([-5, +5] from WallpaperTick; 0.0 when motion is off).
 // pulse:   fractional extra brightness boost [0, kPulsePeak] applied
 //          to the stroke colours, giving the arcs a slow breathing
 //          presence. 0.0 when motion is off.
-void PaintDuetArcs(u32 desktop_rgb, u32 fb_w, u32 fb_h, double rot_deg, double pulse)
+void PaintDuetArcs(u32 desktop_rgb, u32 fb_w, u32 fb_h, double pulse)
 {
     const u32 short_side = (fb_w < fb_h) ? fb_w : fb_h;
     if (short_side < 96U)
@@ -307,7 +298,7 @@ void PaintDuetArcs(u32 desktop_rgb, u32 fb_w, u32 fb_h, double rot_deg, double p
     constexpr u32 kRings = 6;
     const u32 step = (short_side * 8u) / 100u;
     const u32 r0 = (short_side * 14u) / 100u;
-    constexpr double kSweepD = 150.0;
+    constexpr i32 kSweepDeg = 150;
     // Horizontal centre offset: shift the arc origin slightly
     // off-centre so the sweep wraps around the shared anchor.
     const i32 offset = static_cast<i32>(short_side / 32u);
@@ -315,14 +306,12 @@ void PaintDuetArcs(u32 desktop_rgb, u32 fb_w, u32 fb_h, double rot_deg, double p
     for (u32 i = 0; i < kRings; ++i)
     {
         const i32 r = static_cast<i32>(r0 + i * step);
-        const double wobble = static_cast<double>(i) * 3.0;
-        // Teal arc: rotate roughly -90° + per-ring wobble + ambient rotation.
-        // Float variant gives continuous sub-degree rotation so the ±5°
-        // sweep doesn't step visibly at the 11 integer positions the int
-        // variant would produce.
-        FramebufferStrokeArcFloat(cx - offset, cy, r, -90.0 - wobble + rot_deg, kSweepD, 2u, teal);
-        // Amber arc: rotate +90° + wobble + ambient rotation.
-        FramebufferStrokeArcFloat(cx + offset, cy, r, 90.0 + wobble + rot_deg, kSweepD, 2u, amber);
+        const i32 wobble = static_cast<i32>(i) * 3;
+        // Teal arc: starts near -90° and steps 3° further back per ring.
+        // Anti-aliased integer arcs, like every other arc on screen.
+        FramebufferStrokeArc(cx - offset, cy, r, -90 - wobble, kSweepDeg, 2u, teal);
+        // Amber arc: the same from +90°, stepping forward.
+        FramebufferStrokeArc(cx + offset, cy, r, 90 + wobble, kSweepDeg, 2u, amber);
     }
 
     // Centre dots — small filled disks at each arc anchor. The
@@ -374,7 +363,7 @@ void PaintDuetBrandText(u32 desktop_rgb, u32 fb_w, u32 fb_h)
 // watermark only ever sits over the smooth part of the base gradient,
 // where the true backdrop is within a couple of levels of that
 // mid-tone, so the two agree to well under one 8-bit step.
-void PaintAuroraArcs(u32 accent, u32 backdrop, u32 fb_w, u32 fb_h, double rot_deg)
+void PaintAuroraArcs(u32 accent, u32 backdrop, u32 fb_w, u32 fb_h)
 {
     const u32 short_side = (fb_w < fb_h) ? fb_w : fb_h;
     if (short_side < 240U)
@@ -394,9 +383,9 @@ void PaintAuroraArcs(u32 accent, u32 backdrop, u32 fb_w, u32 fb_h, double rot_de
     {
         const u32 ink_a = BlendOver(backdrop, accent, alpha_a[i]);
         const u32 ink_b = BlendOver(backdrop, accent, alpha_b[i]);
-        const double wobble = static_cast<double>(i) * 7.0;
-        FramebufferStrokeArcFloat(cx, cy, radii[i], 18.0 + wobble + rot_deg, 168.0, thickness[i], ink_a);
-        FramebufferStrokeArcFloat(cx, cy, radii[i], 198.0 - wobble - rot_deg, 168.0, thickness[i], ink_b);
+        const i32 wobble = static_cast<i32>(i) * 7;
+        FramebufferStrokeArc(cx, cy, radii[i], 18 + wobble, 168, thickness[i], ink_a);
+        FramebufferStrokeArc(cx, cy, radii[i], 198 - wobble, 168, thickness[i], ink_b);
     }
 }
 
@@ -496,9 +485,11 @@ void WallpaperPaint(u32 desktop_rgb)
     case ThemeId::DuetAero:
     case ThemeId::DuetAeroLight:
         // Aurora / Aero backdrop (docs/aurora-theme/README.md §1). The six
-        // static layers come out of the cached surface in one blit;
-        // the arcs watermark rides the ambient-motion phase and so is
-        // painted live on top. Palettes that don't opt in — and a boot
+        // static layers come out of the cached surface in one blit; the
+        // arcs watermark is stroked on top each compose (anti-aliased, and
+        // only the ring's own pixels are visited). It no longer moves, so
+        // it could join the cached layers; it has not been moved there
+        // yet. Palettes that don't opt in — and a boot
         // where the cache allocation failed — fall through to the
         // pre-Aurora topo + arcs + brand-strap painter below after ensuring
         // the shadow surface is freshly filled.
@@ -507,7 +498,7 @@ void WallpaperPaint(u32 desktop_rgb)
             const u32 peer = (cur_theme.accent_peer != 0) ? cur_theme.accent_peer : cur_theme.taskbar_accent;
             if (AuroraWallpaperPaint(cur_theme.taskbar_accent, peer, WallpaperIsLightAurora(tid)))
             {
-                PaintAuroraArcs(cur_theme.taskbar_accent, desktop_rgb, info.width, info.height, g_motion.arc_rot_deg);
+                PaintAuroraArcs(cur_theme.taskbar_accent, desktop_rgb, info.width, info.height);
                 break;
             }
             // DesktopCompose skipped the base gradient because
@@ -559,7 +550,7 @@ void WallpaperPaint(u32 desktop_rgb)
                 SvgRender(g_svg_topo, i32(info.width) - drift, 0, info.width, info.height, tint_argb);
             }
         }
-        PaintDuetArcs(desktop_rgb, info.width, info.height, g_motion.arc_rot_deg, g_motion.pulse_boost);
+        PaintDuetArcs(desktop_rgb, info.width, info.height, g_motion.pulse_boost);
         PaintDuetBrandText(desktop_rgb, info.width, info.height);
         // Live kernel-stats footer used to paint syscall / DLL / export
         // counts in the bottom-right of the wallpaper. With the chrome
@@ -663,18 +654,15 @@ void WallpaperTick()
         g_motion.base_ms = now_ms;
     const u64 t_ms = now_ms - g_motion.base_ms;
 
-    // Scale animation periods by motion intensity (0..255):
-    //   intensity=255 (Duet/Slate10/Amber) → full speed (60 s rotation)
-    //   intensity=77  (Classic) → ~3× slower rotation (~197 s)
-    // Pulse period is fixed at kPulsePeriodMs regardless of intensity
-    // (the breath already scales via pulse_peak_eff).
+    // Scale the motion by its intensity (0..255): the breath's depth and
+    // the drift speed. The pulse period is fixed at kPulsePeriodMs
+    // regardless of intensity (the breath already scales via
+    // pulse_peak_eff).
     const u32 intensity_nz = motion; // motion != 0 is guaranteed above
-    const u64 rot_period_ms = (kArcRotPeriodMs * 255ULL) / intensity_nz;
     const double pulse_peak_eff = kPulsePeak * (double(intensity_nz) / 255.0);
     const i32 drift_speed_eff = (kTopoDriftPxPerSec * i32(intensity_nz)) / 255;
 
     // Compute the new phase values.
-    g_motion.arc_rot_deg = ArcRotationDegrees(t_ms, rot_period_ms);
     g_motion.pulse_boost = PulseAlphaBoost(t_ms, kPulsePeriodMs, pulse_peak_eff);
 
     const auto info = FramebufferGet();
@@ -685,30 +673,29 @@ void WallpaperTick()
     if (topo_moved)
         g_motion.topo_drift_px = new_drift;
 
-    // Dirty-rect notifications. The arc bbox is a 340×340 region
-    // centred on the Duet arc anchor (~48 % down from the top).
+    // Dirty-rect notifications. The pre-Aurora arcs breathe with the
+    // pulse, so their box is marked: 340×340, centred on the Duet arc
+    // anchor (~48 % down from the top). The Aurora watermark is drawn at
+    // a fixed angle in a fixed colour and needs no mark.
     // Skip the dirty-mark entirely when an opaque window fully covers
-    // the arc region — no wallpaper pixel is visible, so the motion
-    // math and damage bookkeeping are both wasted work. The check uses
-    // the public window registry API (WindowIsAlive / WindowIsVisible /
-    // WindowGetOpacity / WindowGetBounds) so no widget internals leak
-    // into this module. When the region IS visible the dirty-mark fires
-    // and the compositor's content-diff layer (Pass A) still elides the
-    // actual blit if the pixels didn't change.
-    // Under the Aurora backdrop the watermark moves to 56 % / 46 % and
-    // grows to a radius of 0.245 * width, so its damage box has to
-    // follow it — the pre-Aurora 340x340 box centred on the midline
-    // would leave the outer ring smearing across the desktop.
-    const bool aurora = ThemeCurrent().aurora_wallpaper;
-    const u32 arcs_half = aurora ? ((info.width * 250U) / 1000U) : 170U;
-    const u32 arcs_cx = aurora ? (info.width * 56U) / 100U : info.width / 2U;
-    const u32 arcs_cy = (info.height * (aurora ? 46U : 48U)) / 100U;
-    const u32 arcs_x = (arcs_cx > arcs_half) ? arcs_cx - arcs_half : 0U;
-    const u32 arcs_y = (arcs_cy > arcs_half) ? arcs_cy - arcs_half : 0U;
-    const u32 arcs_side = 2U * arcs_half;
-    if (!AnyOpaqueWindowCoversRect(arcs_x, arcs_y, arcs_side, arcs_side))
+    // the arc region — no wallpaper pixel is visible, so the damage
+    // bookkeeping is wasted work. The check uses the public window
+    // registry API (WindowIsAlive / WindowIsVisible / WindowGetOpacity /
+    // WindowGetBounds) so no widget internals leak into this module. When
+    // the region IS visible the dirty-mark fires and the compositor's
+    // content-diff layer (Pass A) still elides the actual blit if the
+    // pixels didn't change.
+    if (!ThemeCurrent().aurora_wallpaper)
     {
-        FramebufferAddDamage(arcs_x, arcs_y, arcs_side, arcs_side);
+        constexpr u32 kArcsHalf = 170U;
+        const u32 arcs_cx = info.width / 2U;
+        const u32 arcs_cy = (info.height * 48U) / 100U;
+        const u32 arcs_x = (arcs_cx > kArcsHalf) ? arcs_cx - kArcsHalf : 0U;
+        const u32 arcs_y = (arcs_cy > kArcsHalf) ? arcs_cy - kArcsHalf : 0U;
+        if (!AnyOpaqueWindowCoversRect(arcs_x, arcs_y, 2U * kArcsHalf, 2U * kArcsHalf))
+        {
+            FramebufferAddDamage(arcs_x, arcs_y, 2U * kArcsHalf, 2U * kArcsHalf);
+        }
     }
 
     if (topo_moved && info.height > 280U)
@@ -756,19 +743,9 @@ void WallpaperMotionSelfTest()
         }
     };
 
-    // 1. ArcRotationDegrees stays within [-5, +5] degrees over a full
-    //    60-second rotation period.  Sample every ~67 ms (≈ 900 ticks).
-    for (u64 ms = 0; ms <= 60000; ms += 67)
-    {
-        const double d = ArcRotationDegrees(ms, 60000);
-        if (d < -5.001 || d > 5.001)
-        {
-            SerialWrite("[wallpaper-motion-selftest] FAIL arc rotation out of bounds\n");
-            KBP_PROBE_V(debug::ProbeId::kBootSelftestFail, 0xB3);
-            mark_fail(1);
-            break;
-        }
-    }
+    // (Step 1 checked the arc rotation, which is gone: the arcs are drawn
+    // at a fixed angle. The step numbers below are kept as they were so an
+    // old "FAIL at step N" line still means the same thing.)
 
     // 2. PulseAlphaBoost stays within [0, kPulsePeak] over a full
     //    8-second pulse period.  Sample every 50 ms (161 ticks).
@@ -802,7 +779,7 @@ void WallpaperMotionSelfTest()
 
     if (pass)
     {
-        SerialWrite("[wallpaper-motion-selftest] PASS (rotation/pulse/wrap)\n");
+        SerialWrite("[wallpaper-motion-selftest] PASS (pulse/wrap)\n");
         g_wallpaper_motion_selftest_passed = true;
     }
     else
