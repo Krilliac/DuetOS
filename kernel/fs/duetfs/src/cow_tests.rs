@@ -819,6 +819,7 @@ fn ffi_snapshot_cow_roundtrip_matches_boot_selftest() {
         read: Some(vec_read),
         write: Some(vec_write),
         flush: Some(crate::test_support::noop_flush),
+        ..crate::ffi::DuetFsDevice::NONE
     };
     let pre_path = b"/snap_pre.bin\0";
     let post_path = b"/snap_post.bin\0";
@@ -1018,6 +1019,7 @@ fn ffi_write_in_place_clamps_and_enforces_ingress_bounds() {
         read: Some(vec_read),
         write: Some(vec_write),
         flush: Some(crate::test_support::noop_flush),
+        ..crate::ffi::DuetFsDevice::NONE
     };
     let path = b"/mapped_ffi.bin\0";
     let init = pattern(2 * BLOCK_SIZE, 0x33);

@@ -90,6 +90,24 @@ pub struct DuetFsDevice {
     pub read: Option<unsafe extern "C" fn(cookie: *mut c_void, lba: u32, dst: *mut u8) -> i32>,
     pub write: Option<unsafe extern "C" fn(cookie: *mut c_void, lba: u32, src: *const u8) -> i32>,
     pub flush: Option<unsafe extern "C" fn(cookie: *mut c_void) -> i32>,
+    /// Identity of the medium behind `cookie` (block handle + generation), or
+    /// 0 when it has none: only a device with an identity may be cached
+    /// between calls (mount_cache.rs).
+    pub cache_id: u64,
+}
+
+#[cfg(test)]
+impl DuetFsDevice {
+    /// No device: hosted tests fill in the callbacks they need.
+    pub(crate) const NONE: Self = Self {
+        cookie: core::ptr::null_mut(),
+        block_count: 0,
+        read_only: 1,
+        read: None,
+        write: None,
+        flush: None,
+        cache_id: 0,
+    };
 }
 
 #[repr(C)]
@@ -1128,7 +1146,7 @@ pub struct DuetFsFsckReport {
 }
 
 const _: () = {
-    assert!(size_of::<DuetFsDevice>() == 40);
+    assert!(size_of::<DuetFsDevice>() == 48);
     assert!(align_of::<DuetFsDevice>() == 8);
     assert!(size_of::<DuetFsLookupResult>() == 20);
     assert!(align_of::<DuetFsLookupResult>() == 4);

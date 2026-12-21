@@ -62,6 +62,8 @@ mod layout_tests;
 #[cfg(test)]
 mod mode_tests;
 #[cfg(test)]
+mod mount_cache_tests;
+#[cfg(test)]
 mod test_support;
 
 pub mod ffi;

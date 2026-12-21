@@ -156,8 +156,14 @@ struct Device
     BlockReadFn read;
     BlockWriteFn write;
     BlockFlushFn flush;
+    /// Identity of the medium behind `cookie`: (generation << 32) | block
+    /// handle, or 0 when there is none (memory images). DuetFS keeps the
+    /// validated mount state of a device with an identity between calls, so
+    /// two media must never share one, and every write to such a medium must
+    /// go through this API.
+    u64 cache_id = 0;
 };
-static_assert(sizeof(Device) == 40);
+static_assert(sizeof(Device) == 48);
 static_assert(alignof(Device) == 8);
 
 // ----------------------------------------------------------------
