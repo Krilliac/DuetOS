@@ -202,6 +202,24 @@ bool SettingsDisplaySavedMode(duetos::u32* width, duetos::u32* height);
 /// mode that then fails to apply is forgotten, so it cannot fail on every
 /// boot.
 void SettingsDisplayLoadSavedMode(duetos::u32 width, duetos::u32 height);
+
+/// True from the moment SESSION.CFG handed over a saved mode until the
+/// ui-ticker applied it or gave up for this boot (console owns the screen:
+/// still pending). While it is true the windows are laid out for the boot
+/// geometry, not for the saved one: session restore holds the saved window
+/// rectangles back and does not write the clamped ones over them.
+/// Changes under CompositorLock; a caller without it gets a value that may
+/// be one tick old.
+bool SettingsDisplaySavedModeRestorePending();
+
+/// Self-test support (core/session_restore.cpp): copy the saved-mode state
+/// out and put a copy back, so a test that loads a synthetic
+/// `display.mode=` can leave the user's state as it found it. Caller holds
+/// CompositorLock, which is what keeps the ui-ticker from acting on the
+/// synthetic value in between.
+struct SavedDisplayMode; // apps/settings_saved_mode.h
+void SettingsDisplaySavedModeSnapshot(SavedDisplayMode* out);
+void SettingsDisplaySavedModePut(const SavedDisplayMode& state);
 void SettingsKeyboardSelfTest();
 bool SettingsKeyboardSelfTestPassed();
 void SettingsMouseSelfTest();

@@ -4381,6 +4381,9 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::WindowDisplayListSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::WindowMessageIdentitySelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::WindowForegroundLockSelfTest());
+    // Windows stay reachable when the resolution changes: the relayout
+    // every mode change runs (DesktopSetResolution), on scratch windows.
+    DUETOS_BOOT_SELFTEST(duetos::drivers::video::DesktopRelayoutSelfTest());
     // Pass D — app-widget framework. AppWidgetsSelfTest constructs
     // each concrete widget (button/listrow/label/panel), drives
     // synthetic mouse events, and verifies state-flag transitions

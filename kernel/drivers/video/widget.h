@@ -1466,6 +1466,14 @@ gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_
 /// outside a compose pass. No allocation.
 void DesktopRelayoutAfterModeChange(u32 old_fb_w, u32 old_fb_h);
 
+/// Boot self-test of the relayout wiring: a normal window with a running
+/// tween, a maximized and a snapped scratch window laid out for a screen
+/// twice the size, then the relayout. Emits `[desktop-relayout-selftest]
+/// PASS` / `FAIL ...`. Runs before the UI tasks exist; restores every other
+/// window's rectangles and closes its scratch windows.
+void DesktopRelayoutSelfTest();
+bool DesktopRelayoutSelfTestPassed();
+
 /// Cross-ABI Titlebar Tab-Stacking helpers under `CompositorLock()`.
 bool DesktopWindowPointInTabAddBox(WindowHandle h, u32 cx, u32 cy);
 bool DesktopWindowTabGroupAttachNext(WindowHandle host);

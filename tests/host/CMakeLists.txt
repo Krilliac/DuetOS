@@ -11390,3 +11390,10 @@ add_host_test(window_refit)
 # mode-list rule session restore applies to a saved resolution.
 add_host_test(session_display_mode)
 target_compile_definitions(test_session_display_mode PRIVATE DUETOS_HOST_TEST=1)
+
+# fx-modeset (appux-08): the saved-resolution rules Settings > Display runs
+# (kernel/apps/settings_saved_mode.h): Keep saves, an unlisted mode is
+# dropped, the after-boot restore waits / retries / applies once and forgets
+# a mode that fails to apply.
+add_host_test(settings_saved_mode)
+target_compile_definitions(test_settings_saved_mode PRIVATE DUETOS_HOST_TEST=1)

@@ -4,6 +4,7 @@
 #include "apps/calculator.h"
 #include "apps/imageview.h"
 #include "apps/settings.h"
+#include "apps/settings_saved_mode.h"
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
 #include "drivers/power/backlight.h"
@@ -875,6 +876,78 @@ bool I18nA11yKnobSelfCheck()
     return ok;
 }
 
+// True iff the payload FormatPayload builds right now has a line starting
+// with `line` (include the trailing "\n" to match a whole line).
+bool LivePayloadHasLine(const char* line)
+{
+    char buf[kPayloadCap];
+    u64 len = 0;
+    FormatPayload(buf, kPayloadCap, &len);
+    return PayloadHasLine(buf, len, line);
+}
+
+// `display.mode=WxH`, through the real FormatPayload / ApplyOne and the real
+// Settings state: no key while nothing was kept; a listed mode is loaded,
+// owed a restore and written back; an unlisted or malformed value changes
+// nothing. Needs no disk. CompositorLock keeps the ui-ticker from applying
+// the synthetic mode, the session mutex keeps the autosave from writing it,
+// and the user's state is put back before either is released.
+bool DisplayModeKeySelfCheck()
+{
+    namespace v = drivers::video;
+    namespace st = apps::settings;
+    const bool have_task = sched::CurrentTask() != nullptr;
+    if (have_task)
+    {
+        v::CompositorLock();
+    }
+    const char* failed = nullptr;
+    {
+        SessionGuard guard;
+        st::SavedDisplayMode orig{};
+        st::SettingsDisplaySavedModeSnapshot(&orig);
+        u32 w = 0;
+        u32 h = 0;
+
+        st::SettingsDisplaySavedModePut(st::SavedDisplayMode{});
+        if (LivePayloadHasLine("display.mode="))
+        {
+            failed = "display.mode written although no resolution was kept";
+        }
+        if (failed == nullptr && (!ApplyOne("display.mode", "1440x900") || !st::SettingsDisplaySavedMode(&w, &h) ||
+                                  w != 1440 || h != 900 || !st::SettingsDisplaySavedModeRestorePending()))
+        {
+            failed = "display.mode=1440x900 was not loaded as the saved resolution";
+        }
+        if (failed == nullptr && !LivePayloadHasLine("display.mode=1440x900\n"))
+        {
+            failed = "the saved resolution is not written as display.mode=WxH";
+        }
+        if (failed == nullptr)
+        {
+            st::SettingsDisplaySavedModePut(st::SavedDisplayMode{});
+            (void)ApplyOne("display.mode", "1280x1024"); // well-formed, not in the mode list
+            (void)ApplyOne("display.mode", "1440x");
+            (void)ApplyOne("display.mode", "");
+            if (st::SettingsDisplaySavedMode(&w, &h) || LivePayloadHasLine("display.mode="))
+            {
+                failed = "an unlisted or malformed display.mode was kept";
+            }
+        }
+        st::SettingsDisplaySavedModePut(orig);
+    }
+    if (have_task)
+    {
+        v::CompositorUnlock();
+    }
+    if (failed != nullptr)
+    {
+        KLOG_WARN("session", "self-test: display.mode sub-check FAILED");
+        KLOG_WARN("session", failed);
+    }
+    return failed == nullptr;
+}
+
 } // namespace
 
 void SessionRestoreApply()
@@ -1004,6 +1077,15 @@ void SessionRestoreSelfTest()
     {
         SerialWrite("[session] a11y/locale self-test FAILED\n");
         KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x08u);
+    }
+    if (DisplayModeKeySelfCheck())
+    {
+        SerialWrite("[session] display.mode self-test OK (absent / load / write / unlisted dropped)\n");
+    }
+    else
+    {
+        SerialWrite("[session] display.mode self-test FAILED\n");
+        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x10u);
     }
     const fat::Volume* vol = fat::Fat32Volume(0);
     if (vol == nullptr)
