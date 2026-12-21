@@ -95,6 +95,12 @@ struct MotionState
 };
 static MotionState g_motion = {0, 0, 0, 0.0};
 
+// True when the last WallpaperPaint drew the Aurora backdrop. That backdrop
+// shows neither the pulse nor the drift, so WallpaperTick has nothing to
+// report while it is up. Written by the paint and read by the tick, both
+// under the compositor lock.
+static bool g_aurora_backdrop_painted = false;
+
 // Motion cadences — tuned for the observed VBox compose rate (~4 Hz
 // effective, since each DesktopCompose ~25-30 ms on VBox and the
 // WinTimerTickerTask sub-divider only fires WallpaperTick every Nth
@@ -464,6 +470,7 @@ void WallpaperPaint(u32 desktop_rgb)
         return;
     }
     const auto info = FramebufferGet();
+    g_aurora_backdrop_painted = false;
 
     const ThemeId tid = ThemeCurrentId();
     const Theme& cur_theme = ThemeCurrent();
@@ -499,6 +506,7 @@ void WallpaperPaint(u32 desktop_rgb)
             if (AuroraWallpaperPaint(cur_theme.taskbar_accent, peer, WallpaperIsLightAurora(tid)))
             {
                 PaintAuroraArcs(cur_theme.taskbar_accent, desktop_rgb, info.width, info.height);
+                g_aurora_backdrop_painted = true;
                 break;
             }
             // DesktopCompose skipped the base gradient because
@@ -624,14 +632,14 @@ void WallpaperPaint(u32 desktop_rgb)
     }
 }
 
-void WallpaperTick()
+bool WallpaperTick()
 {
     if (!FramebufferAvailable())
-        return;
+        return false;
 
     const u8 motion = ThemeEffectiveMotionIntensity();
     if (motion == 0)
-        return; // master gate: cmdline motion=off or theme opts out
+        return false; // master gate: cmdline motion=off or theme opts out
 
     // Derive monotonic time in milliseconds. Prefer the clocksource
     // (high-resolution, e.g. TSC-deadline / HPET) when it's registered;
@@ -645,7 +653,7 @@ void WallpaperTick()
     const u64 now_ns = time::MonotonicNs();
     const u64 now_ms = (now_ns != 0) ? (now_ns / 1'000'000ULL) : (duetos::arch::TimerTicks() * 10ULL);
     if (now_ms == 0)
-        return; // both sources cold — extremely early boot
+        return false; // both sources cold — extremely early boot
 
     // Capture the monotonic base on the first tick that actually runs.
     // The phase wraps at its period, so theme switches don't reset motion —
@@ -673,20 +681,23 @@ void WallpaperTick()
     if (topo_moved)
         g_motion.topo_drift_px = new_drift;
 
-    // Dirty-rect notifications. The pre-Aurora arcs breathe with the
-    // pulse, so their box is marked: 340×340, centred on the Duet arc
-    // anchor (~48 % down from the top). The Aurora watermark is drawn at
-    // a fixed angle in a fixed colour and needs no mark.
-    // Skip the dirty-mark entirely when an opaque window fully covers
-    // the arc region — no wallpaper pixel is visible, so the damage
-    // bookkeeping is wasted work. The check uses the public window
-    // registry API (WindowIsAlive / WindowIsVisible / WindowGetOpacity /
-    // WindowGetBounds) so no widget internals leak into this module. When
-    // the region IS visible the dirty-mark fires and the compositor's
-    // content-diff layer (Pass A) still elides the actual blit if the
-    // pixels didn't change.
-    if (!ThemeCurrent().aurora_wallpaper)
+    // Dirty-rect notifications, for the painters that draw the two motions:
+    // every wallpaper but the Aurora backdrop, which is a cached picture
+    // with arcs at a fixed angle. An Aurora theme whose backdrop could not
+    // be produced is drawn by the pre-Aurora painter and counts as one.
+    const bool motion_shown = !g_aurora_backdrop_painted;
+    if (motion_shown)
     {
+        // The pre-Aurora arcs breathe with the pulse: 340x340, centred on
+        // the Duet arc anchor (~48 % down from the top).
+        // Skip the mark when an opaque window fully covers the arc region:
+        // no wallpaper pixel is visible, so the damage bookkeeping is
+        // wasted work. The check uses the public window registry API
+        // (WindowIsAlive / WindowIsVisible / WindowGetOpacity /
+        // WindowGetBounds) so no widget internals leak into this module.
+        // When the region IS visible the mark fires and the compositor's
+        // content-diff layer (Pass A) still elides the actual blit if the
+        // pixels didn't change.
         constexpr u32 kArcsHalf = 170U;
         const u32 arcs_cx = info.width / 2U;
         const u32 arcs_cy = (info.height * 48U) / 100U;
@@ -696,19 +707,20 @@ void WallpaperTick()
         {
             FramebufferAddDamage(arcs_x, arcs_y, 2U * kArcsHalf, 2U * kArcsHalf);
         }
+
+        if (topo_moved && info.height > 280U)
+        {
+            // Topo contour band: rows 200-600 (or top-half of screen if
+            // smaller). Marking the full width ensures the wrap-around
+            // copy pass in WallpaperPaint covers its strip too.
+            // Fires for all themes that render topo (Duet*, Slate10, Amber).
+            FramebufferAddDamage(0U, 200U, info.width, 400U);
+        }
     }
 
-    if (topo_moved && info.height > 280U)
-    {
-        // Topo contour band: rows 200–600 (or top-half of screen if
-        // smaller). Marking the full width ensures the wrap-around
-        // copy pass in WallpaperPaint covers its strip too.
-        // Fires for all themes that render topo (Duet*, Slate10, Amber).
-        FramebufferAddDamage(0U, 200U, info.width, 400U);
-    }
-
-    // Clock-minute roll check — runs at every tick (~15 FPS) but the
-    // comparison is a single integer divide + compare, cost ≈ 0.07 ms.
+    // Clock-minute roll check: runs at every tick (one every two seconds
+    // from the UI ticker); the comparison is a single integer divide +
+    // compare.
     // Fires at most once per minute: calls LoginRefreshClock which is a
     // no-op when the login gate is inactive or in TTY mode.
     // NOTE: t_ms is elapsed since base_ms, not wall-clock minutes —
@@ -724,6 +736,7 @@ void WallpaperTick()
         g_motion.last_minute = minute_index;
         duetos::core::LoginRefreshClock();
     }
+    return motion_shown;
 }
 
 void WallpaperMotionSelfTest()

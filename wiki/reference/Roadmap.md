@@ -650,10 +650,9 @@ wallpaper arcs are landed and documented in
 
 - **Wallpaper arcs:** they are stroked on every compose and do not move.
   Bake the Aurora watermark into the cached backdrop
-  (`wallpaper_aurora.cpp`), and stop the wallpaper tick from forcing a
-  full recompose when nothing on the wallpaper changed (`boot_tasks.cpp`).
-  Rotation can return, with a fractional-angle arc entry point, once a
-  compose can repaint just the arcs' region at 10 Hz or more.
+  (`wallpaper_aurora.cpp`). Rotation can return, with a fractional-angle
+  arc entry point, once a compose can repaint just the arcs' region at
+  10 Hz or more.
 - **Stroke joints:** fringe pixels shared by two pieces of a stroked path
   are blended twice (`// GAP:` at `StrokeThickLine`); needs a per-path
   coverage pass.

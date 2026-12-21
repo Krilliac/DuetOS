@@ -848,7 +848,11 @@ never moves between scenes.
 **Ambient motion** (ticked by the desktop pump in `boot_tasks.cpp`, about
 every two seconds): soft pulse glow (breath via smoothstep), topo curves
 drift horizontally (theme-tinted via the new `SvgRender(..., tint_argb)`
-parameter), login clock refreshes on minute roll. The arcs do not move:
+parameter), login clock refreshes on minute roll. `WallpaperTick` returns
+whether the wallpaper on screen shows any of this; the cached Aurora
+backdrop does not, so on the Aurora and Aero themes the pump does not
+recompose the desktop for the tick and no region is marked as damaged.
+The arcs do not move:
 they used to rock by ±5°, which at this tick rate showed as jumps of
 about 11 px at the outer ring, so they are drawn at a fixed angle with
 the anti-aliased integer `FramebufferStrokeArc` (see
@@ -1055,9 +1059,10 @@ the 32-texel atlas evenly.
 | `aa_arc_pixels` | `FramebufferStrokeArc` against a floating-point model, far-side marks, wallpaper arcs |
 | `field_frame_corners` | `AppInput` body and outline against the focus ring |
 | `shadow_edge_join` | `RenderSoftShadow` / `RenderSoftShadowRounded` seams, overlap, clipping |
+| `wallpaper_tick_damage` | what `WallpaperTick` reports and marks, per wallpaper |
 
-The line, arc and shadow tests compile the production function bodies
-against an in-memory surface.
+The line, arc, shadow and wallpaper-tick tests compile the production
+function bodies against an in-memory surface.
 
 ## App Widgets (Pass D)
 
