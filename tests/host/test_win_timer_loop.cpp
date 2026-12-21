@@ -559,6 +559,9 @@ int main()
                          WidgetTooltipTrack(10, 10, g_now);
                          EXPECT_TRUE(g_cadence_kick_pending);
                      }},
+                    // An unrelated wake-up, so that the loop's longest sleep does not
+                    // end on the tooltip's tick by chance.
+                    {armed + 40, [] { EXPECT_TRUE(WindowTimerSet(7, 1, 1, 10'000)); }},
                     {armed + 230, []
                      {
                          WidgetTooltipTrack(500, 500, g_now);
