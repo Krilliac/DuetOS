@@ -105,6 +105,6 @@ bool KeyboardCommandsTestPass()
 }
 #endif
 
-KERNEL_INITCALL(Drivers, "drivers/input.caps-lock", RegisterCapsLockListener)
+KERNEL_INITCALL(Drivers, "drivers/input.kbd-leds", RegisterCapsLockListener)
 
 } // namespace duetos::drivers::input
