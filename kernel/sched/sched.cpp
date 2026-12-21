@@ -4884,6 +4884,11 @@ void RestoreResumedUserSegmentBases()
         {
             refused_gs = (cur->user_gs_base_override != 0) ? cur->user_gs_base_override : process_gs;
         }
+        // DS/ES/FS are per-CPU too, and no trap path restores them. A CPU that
+        // never entered 32-bit user mode still has the kernel selector there;
+        // IRETQ nulls it, and a migrated PE32 task faults on its next load.
+        if (cur->process != nullptr && cur->process->user_is_pe32)
+            arch::LoadPe32DataSegments();
         arch::WriteMsr(kMsrFsBaseRestore, cur->fs_base);
         arch::WriteMsr(kMsrKernelGsBase, gs);
     }
