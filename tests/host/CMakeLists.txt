@@ -11436,11 +11436,21 @@ target_sources(test_shadow_edge_join PRIVATE
 )
 target_include_directories(test_shadow_edge_join PRIVATE "${_fx_aa_shadow_atlas_dir}")
 
+# fx-aa-glyph: what WallpaperTick reports to the UI ticker and which regions
+# it marks (AAG-3). The tick returned nothing before it reported; the fragment
+# for the signature a tree does not have is empty.
+add_host_test(wallpaper_tick_damage)
+host_kernel_function(wallpaper_tick_damage drivers/video/wallpaper.cpp "inline double PulseAlphaBoost" wp_tick_pulse_boost)
+host_kernel_function(wallpaper_tick_damage drivers/video/wallpaper.cpp "inline i32 TopoDriftOffsetPx" wp_tick_topo_drift)
+host_kernel_function_optional(wallpaper_tick_damage drivers/video/wallpaper.cpp "void WallpaperTick" wp_tick_void)
+host_kernel_function_optional(wallpaper_tick_damage drivers/video/wallpaper.cpp "bool WallpaperTick" wp_tick_bool)
+
 # The fixtures above compile kernel bodies that the kernel build checks with
 # its own warning set; the host harness's extra conversion / shadow warnings
 # are relaxed for them, as for the other verbatim-body fixtures.
 if(NOT MSVC)
-    foreach(_fx_aa_target test_aa_line_pixels test_aa_arc_pixels test_field_frame_corners test_shadow_edge_join)
+    foreach(_fx_aa_target test_aa_line_pixels test_aa_arc_pixels test_field_frame_corners test_shadow_edge_join
+            test_wallpaper_tick_damage)
         target_compile_options(${_fx_aa_target} PRIVATE
             -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
     endforeach()
