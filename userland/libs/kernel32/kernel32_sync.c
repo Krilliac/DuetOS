@@ -2633,25 +2633,22 @@ __declspec(dllexport) void GetSystemTimePreciseAsFileTime(long long* lpSystemTim
     GetSystemTimeAsFileTime(lpSystemTimeAsFileTime);
 }
 
+static long long k32_sys_mem_status(void* status)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)47) /* SYS_MEM_STATUS */, "D"(status) : "memory");
+    return rv;
+}
+
+/* The kernel fills the whole MEMORYSTATUSEX from its frame counters, or
+ * leaves the buffer alone and fails. */
 __declspec(dllexport) BOOL GlobalMemoryStatusEx(void* lpBuffer)
 {
-    if (!lpBuffer)
-        return 0;
-    unsigned char* b = (unsigned char*)lpBuffer;
-    DWORD sz = *(DWORD*)b;
-    if (sz < 64u)
+    if (!lpBuffer || *(const DWORD*)lpBuffer != 64u /* sizeof(MEMORYSTATUSEX) */ || k32_sys_mem_status(lpBuffer) != 0)
     {
         SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    *(DWORD*)(b + 4) = 20u;                                     /* dwMemoryLoad */
-    *(ULONGLONG*)(b + 8) = 4ULL * 1024ULL * 1024ULL * 1024ULL;  /* ullTotalPhys = 4 GiB */
-    *(ULONGLONG*)(b + 16) = 3ULL * 1024ULL * 1024ULL * 1024ULL; /* ullAvailPhys = 3 GiB */
-    *(ULONGLONG*)(b + 24) = 4ULL * 1024ULL * 1024ULL * 1024ULL; /* ullTotalPageFile */
-    *(ULONGLONG*)(b + 32) = 3ULL * 1024ULL * 1024ULL * 1024ULL; /* ullAvailPageFile */
-    *(ULONGLONG*)(b + 40) = 128ULL * 1024ULL * 1024ULL * 1024ULL;
-    *(ULONGLONG*)(b + 48) = 127ULL * 1024ULL * 1024ULL * 1024ULL;
-    *(ULONGLONG*)(b + 56) = 0ULL;
     return 1;
 }
 

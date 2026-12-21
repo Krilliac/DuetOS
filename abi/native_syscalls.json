@@ -6827,7 +6827,7 @@
         {
           "register": "rsi",
           "kind": "user_buffer",
-          "description": "byte capacity, must be >= sizeof(SystemPerformanceInfo) Returns 0 on success, -1 on bad pointer / short buffer"
+          "description": "byte capacity, must be >= sizeof(SystemPerformanceInfo); with room for SystemPerformanceInfoEx that is written instead. Returns 0 on success, -1 on bad pointer / short buffer"
         }
       ],
       "returns": "0 on success, -1 on bad pointer / short buffer",

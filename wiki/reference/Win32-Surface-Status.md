@@ -362,6 +362,11 @@ syscall routing shows up immediately.
 > back to legacy kernel thunk rows.
 
 **Real implementations:**
+- Memory status: `GlobalMemoryStatusEx` (64-bit and 32-bit) repeats
+  `SYS_MEM_STATUS`: RAM the kernel can use, and a 2 GiB address space for
+  32-bit programs. The 32-bit `GlobalMemoryStatus` caps sizes at 2 GiB - 1.
+  `GetPhysicallyInstalledSystemMemory` reports the RAM fitted, which can be
+  more than `ullTotalPhys`.
 - File: `CreateFileA/W`, `ReadFile`, `WriteFile`,
   `SetFilePointer{,Ex}`, `GetFileSize{,Ex}`, `GetFileAttributes{A,W}`,
   `CloseHandle`, `FindFirstFileA/W`, `FindNextFileA/W`, `FindClose`,

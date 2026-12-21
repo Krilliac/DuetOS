@@ -56,6 +56,15 @@ struct SystemPerformanceInfo
 };
 static_assert(sizeof(SystemPerformanceInfo) == 104, "x64 PERFORMANCE_INFORMATION-compatible size");
 
+// The same snapshot followed by figures PERFORMANCE_INFORMATION has no field
+// for. A caller asks for it by passing its size; new fields go at the end.
+struct SystemPerformanceInfoEx
+{
+    SystemPerformanceInfo base;
+    u64 InstalledPages; // all RAM fitted; PhysicalTotal is the usable part
+};
+static_assert(sizeof(SystemPerformanceInfoEx) == 112, "published ABI size");
+
 enum SyscallNumber : u64
 {
     SYS_EXIT = 0,
@@ -1827,7 +1836,8 @@ enum SyscallNumber : u64
     // SYS_SYSTEM_PERFORMANCE_INFO — fills SystemPerformanceInfo
     // with kernel-owned scheduler + frame-allocator counters.
     //   rdi = user SystemPerformanceInfo*
-    //   rsi = byte capacity, must be >= sizeof(SystemPerformanceInfo)
+    //   rsi = byte capacity, must be >= sizeof(SystemPerformanceInfo);
+    //         with room for SystemPerformanceInfoEx that is written instead
     // Returns 0 on success, -1 on bad pointer / short buffer.
     SYS_SYSTEM_PERFORMANCE_INFO = 184,
 
