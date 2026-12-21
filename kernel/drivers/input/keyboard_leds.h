@@ -6,11 +6,10 @@
  *
  * Talking to a keyboard means waiting: a PS/2 keyboard acknowledges each byte
  * through its interrupt, a USB keyboard completes a control transfer. The
- * "kbd-cmd" task does that waiting; the decoders only wake it. It is created
- * by the first request.
+ * "kbd-cmd" task does that waiting; the decoders only wake it.
  *
- * Context: every function is safe from any task and does not block; none may
- * be called from an interrupt handler.
+ * Context: every function is safe from any task, also under a spinlock, and
+ * does not block; none may be called from an interrupt handler.
  */
 
 #include "util/types.h"

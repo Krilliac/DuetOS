@@ -18,12 +18,11 @@ namespace
 {
 
 constexpr u32 kNoTypematic = 0x100;
-constexpr u32 kUsbRetries = 3; // a keyboard still being enumerated refuses the first report
+constexpr u32 kUsbRetries = 3; // a transfer can fail once; the light is worth another try
 constexpr u64 kRetryTicks = 50;
 
 constinit sched::WaitQueue g_wait{};
 constinit u64 g_requests = 0; // bumped before each wake
-constinit u32 g_started = 0;
 constinit u32 g_typematic = kNoTypematic;
 
 // Touched only by the task.
@@ -66,20 +65,16 @@ void CommandTask(void*)
 void Request()
 {
     __atomic_add_fetch(&g_requests, 1, __ATOMIC_RELEASE);
-    if (__atomic_exchange_n(&g_started, 1u, __ATOMIC_ACQ_REL) != 0u)
-    {
-        (void)sched::WaitQueueWakeOne(&g_wait);
-        return;
-    }
-    if (!sched::SchedCreate(CommandTask, nullptr, "kbd-cmd").created)
-    {
-        __atomic_store_n(&g_started, 0u, __ATOMIC_RELEASE); // the next request tries again
-        KLOG_ERROR("drivers/kbd-cmd", "task create failed - keyboard lights stay as they are");
-    }
+    (void)sched::WaitQueueWakeOne(&g_wait);
 }
 
-::duetos::core::Result<void> RegisterCapsLockListener()
+// Created here and not by the first request: a Bluetooth keyboard toggles Caps
+// Lock under a spinlock. A request from before this point is served when the
+// task starts.
+::duetos::core::Result<void> StartCommandTask()
 {
+    if (!sched::SchedCreate(CommandTask, nullptr, "kbd-cmd").created)
+        KLOG_ERROR("drivers/kbd-cmd", "task create failed - keyboard lights stay as they are");
     CapsLockOnChange(&Request);
     return {};
 }
@@ -105,6 +100,6 @@ bool KeyboardCommandsTestPass()
 }
 #endif
 
-KERNEL_INITCALL(Drivers, "drivers/input.kbd-leds", RegisterCapsLockListener)
+KERNEL_INITCALL(Drivers, "drivers/input.kbd-leds", StartCommandTask)
 
 } // namespace duetos::drivers::input
