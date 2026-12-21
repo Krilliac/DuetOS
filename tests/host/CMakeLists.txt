@@ -10612,3 +10612,46 @@ host_kernel_function(dp_present_overflow drivers/video/widget.cpp "u32* WindowSw
 host_kernel_function(dp_present_overflow drivers/video/widget.cpp "void WindowClientBitBlt" dp_window_client_bitblt)
 host_kernel_function(dp_present_overflow drivers/video/widget.cpp "bool WindowClientBitBltRop" dp_window_client_bitblt_rop)
 host_kernel_function(dp_present_overflow drivers/video/framebuffer.cpp "void FramebufferBlit" dp_framebuffer_blit)
+
+# FIX-dp-iommu-dma (db:s13:00..03, gm:s13:00..02, gm:s27:00..01, FL-mm-copytouser-cow)
+add_test(
+    NAME dp_iommu_dma_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-dp-iommu-dma-contract.py"
+)
+
+add_host_test(dp_iommu_amdvi_hardening)
+target_compile_definitions(test_dp_iommu_amdvi_hardening PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_dp_iommu_amdvi_hardening
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/iommu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd_paging.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/amdvi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/dmar.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/ivrs.cpp"
+)
+target_link_libraries(test_dp_iommu_amdvi_hardening PRIVATE Threads::Threads)
+
+add_host_test(dp_dma_detach_race)
+target_compile_definitions(test_dp_dma_detach_race PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_dp_dma_detach_race
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/mm/dma.cpp"
+)
+target_link_libraries(test_dp_dma_detach_race PRIVATE Threads::Threads)
+
+add_host_test(dp_frame_allocator_wrap)
+target_compile_definitions(test_dp_frame_allocator_wrap PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(dp_frame_allocator_wrap mm/frame_allocator.cpp "inline u64 FrameCountCeil" dp_fa_frame_count_ceil)
+host_kernel_function(dp_frame_allocator_wrap mm/frame_allocator.cpp "inline void ReserveRange" dp_fa_reserve_range)
+host_kernel_function(dp_frame_allocator_wrap mm/frame_allocator.cpp "u64 ComputeHighestUsableAddr" dp_fa_compute_highest)
+host_kernel_function(dp_frame_allocator_wrap mm/frame_allocator.cpp "bool SlidBlobRange" dp_fa_slid_blob_range)
+host_kernel_function(dp_frame_allocator_wrap mm/frame_allocator.cpp "u64 FindBitmapHome" dp_fa_find_bitmap_home)
+host_kernel_function(dp_frame_allocator_wrap mm/frame_allocator.cpp "void FreeAvailableMmapEntry" dp_fa_free_avail_entry)
+host_kernel_function(dp_frame_allocator_wrap mm/frame_allocator.cpp "void FrameAllocatorBuildNumaRanges" dp_fa_build_numa)
+
+add_host_test(dp_copytouser_cow)
+target_compile_definitions(test_dp_copytouser_cow PRIVATE DUETOS_HOST_TEST=1)

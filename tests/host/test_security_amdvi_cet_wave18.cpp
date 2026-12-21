@@ -350,16 +350,78 @@ void TestAmdViMmioAndWalkProductionTu()
     EXPECT_TRUE(prog_again.has_value());
     EXPECT_EQ(read64(kRegCmdTail), 32ULL);
 
-    // 3. Program MMIO with ia_sup=false (fallback path: DevtabEntry + IommuPages + CompletionWait).
+    // 3. Program MMIO with ia_sup=false (gm:s13:02):
+    //    (a) wait_hw_ready=false must fail closed because the 256-slot ring
+    //        cannot hold the full DTE + 65,536-domain invalidation without
+    //        hardware progress.
     write64(kRegControl, 0ULL);
     info.enabled = false;
     info.ia_sup = false;
-    auto prog_legacy = AmdViProgramOneMmio(info, paging, /*wait_hw_ready=*/false);
+    auto prog_legacy_nowait = AmdViProgramOneMmio(info, paging, /*wait_hw_ready=*/false);
+    EXPECT_FALSE(prog_legacy_nowait.has_value());
+    EXPECT_FALSE(info.enabled);
+    EXPECT_EQ(read64(kRegControl) & kCtrlIommuEn, 0ULL);
+
+    //    (b) With a simulated hardware CmdTail responder and wait_hw_ready=true,
+    //        ia_sup=false completes batched DTE + all-domain invalidation.
+    struct LegacySimState
+    {
+        void* mmio = nullptr;
+        AmdViCommandRing4K* ring = nullptr;
+        volatile u64* cw = nullptr;
+        u32 devtab_cmds = 0u;
+        u32 page_cmds = 0u;
+        u32 cw_cmds = 0u;
+    };
+    static LegacySimState g_leg_sim{};
+    g_leg_sim = LegacySimState{mmio.data(), &cmd_ring, &cw_word, 0u, 0u, 0u};
+    AmdViSetHostMmioWriteHookForHostTest(
+        [](void* base, u32 off, u64 val)
+        {
+            if (base != g_leg_sim.mmio)
+                return;
+            if (off == kRegControl)
+            {
+                u64 st = 0ULL;
+                if ((val & kCtrlCmdBufEn) != 0ULL)
+                    st |= kStatusCmdBufRun;
+                if ((val & kCtrlEventLogEn) != 0ULL)
+                    st |= kStatusEventLogRun;
+                std::memcpy(static_cast<u8*>(base) + kRegStatus, &st, sizeof(st));
+                return;
+            }
+            if (off != kRegCmdTail)
+                return;
+            u64 head = 0ULL;
+            std::memcpy(&head, static_cast<u8*>(base) + kRegCmdHead, sizeof(head));
+            u32 h = static_cast<u32>(head & kRingPtrMask);
+            const u32 t = static_cast<u32>(val & kRingPtrMask);
+            while (h != t)
+            {
+                const AmdViCommand& c = g_leg_sim.ring->entries[h / kRingEntryBytes];
+                const u8 op = CommandOpcode(c);
+                if (op == static_cast<u8>(AmdViCmdOpcode::InvalidateDevtabEntry))
+                    ++g_leg_sim.devtab_cmds;
+                else if (op == static_cast<u8>(AmdViCmdOpcode::InvalidateIommuPages))
+                    ++g_leg_sim.page_cmds;
+                else if (op == static_cast<u8>(AmdViCmdOpcode::CompletionWait))
+                {
+                    ++g_leg_sim.cw_cmds;
+                    if ((c.qword[0] & kCmdCwStore) != 0ULL)
+                        *g_leg_sim.cw = c.qword[1];
+                }
+                h = RingAdvanceOffset(h, kRing4KBytes);
+            }
+            const u64 new_head = static_cast<u64>(h);
+            std::memcpy(static_cast<u8*>(base) + kRegCmdHead, &new_head, sizeof(new_head));
+        });
+    auto prog_legacy = AmdViProgramOneMmio(info, paging, /*wait_hw_ready=*/true);
+    AmdViSetHostMmioWriteHookForHostTest(nullptr);
     EXPECT_TRUE(prog_legacy.has_value());
-    EXPECT_EQ(CommandOpcode(cmd_ring.entries[0]), static_cast<u8>(AmdViCmdOpcode::InvalidateDevtabEntry));
-    EXPECT_EQ(CommandOpcode(cmd_ring.entries[1]), static_cast<u8>(AmdViCmdOpcode::InvalidateIommuPages));
-    EXPECT_EQ(CommandOpcode(cmd_ring.entries[2]), static_cast<u8>(AmdViCmdOpcode::CompletionWait));
-    EXPECT_EQ(read64(kRegCmdTail), 48ULL);
+    EXPECT_TRUE(info.enabled);
+    EXPECT_EQ(g_leg_sim.devtab_cmds, paging.dev_table_entries);
+    EXPECT_EQ(g_leg_sim.page_cmds, 65536u);
+    EXPECT_TRUE(g_leg_sim.cw_cmds >= 260u);
 
     // 4. Command ring wrap-around + full-ring backpressure.
     write64(kRegCmdHead, 0ULL);

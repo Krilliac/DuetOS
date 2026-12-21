@@ -41,7 +41,30 @@ constexpr u32 kDevTableFallbackPages = 16u; // 64 KiB = 2048 DTEs (buses 0..7)
 
 constinit AmdViIommuInfo g_iommus[kMaxAmdViIommus]{};
 constinit u32 g_iommu_count = 0u;
+constinit u32 g_skipped_units = 0u;
 constinit bool g_initialized = false;
+
+// Per-unit lock serialising command-buffer slot reservation, descriptor
+// writes, CmdTail doorbell, completion-wait cookie storage, and completion
+// polling (db:s13:00, gm:s13:00). Leaf lock; lock order:
+// g_amd_ioapic_lock -> g_cmd_unit_locks[i]. Never held with g_domain_lock or
+// g_ctrl_lock. Fallback lock guards unregistered/synthetic AmdViIommuInfo
+// instances in self-tests and host tests.
+#if defined(DUETOS_HOST_TEST)
+std::mutex g_cmd_unit_locks[kMaxAmdViIommus];
+std::mutex g_cmd_fallback_lock;
+using CmdLockType = std::mutex;
+using CmdLockGuard = std::lock_guard<std::mutex>;
+AmdViHostMmioWriteHook g_host_mmio_write_hook = nullptr;
+#else
+constinit sync::SpinLock g_cmd_unit_locks[kMaxAmdViIommus]{};
+constinit sync::SpinLock g_cmd_fallback_lock{};
+using CmdLockType = sync::SpinLock;
+using CmdLockGuard = sync::SpinLockGuard;
+#endif
+
+// Monotonic non-zero completion-wait cookie counter (gm:s13:00).
+constinit u64 g_completion_seq = kCompletionMagic;
 
 constinit AmdViPagingState g_paging{};
 constinit bool g_paging_initialized = false;
@@ -212,6 +235,174 @@ inline u64 ReadReg64(void* base, u32 offset)
 inline void WriteReg64(void* base, u32 offset, u64 value)
 {
     *reinterpret_cast<volatile u64*>(reinterpret_cast<u8*>(base) + offset) = value;
+#if defined(DUETOS_HOST_TEST)
+    if (const AmdViHostMmioWriteHook hook = __atomic_load_n(&g_host_mmio_write_hook, __ATOMIC_ACQUIRE); hook != nullptr)
+    {
+        hook(base, offset, value);
+    }
+#endif
+}
+
+inline void WriteCompletionSlot(volatile u64* slot, u64 value)
+{
+#if defined(DUETOS_HOST_TEST)
+    __atomic_store_n(const_cast<u64*>(slot), value, __ATOMIC_RELEASE);
+#else
+    __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+#endif
+}
+
+inline u64 ReadCompletionSlot(volatile u64* slot)
+{
+#if defined(DUETOS_HOST_TEST)
+    return __atomic_load_n(const_cast<u64*>(slot), __ATOMIC_ACQUIRE);
+#else
+    return __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+#endif
+}
+
+CmdLockType& CmdLockForUnit(const AmdViIommuInfo& info)
+{
+    const u32 count = __atomic_load_n(&g_iommu_count, __ATOMIC_ACQUIRE);
+    for (u32 i = 0u; i < count && i < kMaxAmdViIommus; ++i)
+    {
+        if (&g_iommus[i] == &info || (info.register_mmio != nullptr && g_iommus[i].register_mmio == info.register_mmio))
+        {
+            return g_cmd_unit_locks[i];
+        }
+    }
+    return g_cmd_fallback_lock;
+}
+
+u64 NextCompletionCookie()
+{
+    u64 c = __atomic_add_fetch(&g_completion_seq, 1ULL, __ATOMIC_RELAXED);
+    if (c == 0ULL)
+        c = __atomic_add_fetch(&g_completion_seq, 1ULL, __ATOMIC_RELAXED);
+    return c;
+}
+
+inline u32 RingFreeSlots(u32 head, u32 tail)
+{
+    using namespace amdvi;
+    constexpr u32 kRing4KOffsetMask = (kRing4KBytes - 1u) & ~(kRingEntryBytes - 1u);
+    const u32 used_bytes = ((tail & kRing4KOffsetMask) - (head & kRing4KOffsetMask)) & (kRing4KBytes - 1u);
+    const u32 used_slots = used_bytes / kRingEntryBytes;
+    constexpr u32 kMaxQueued = kRing4KEntries - 1u;
+    return (used_slots >= kMaxQueued) ? 0u : (kMaxQueued - used_slots);
+}
+
+// Caller holds CmdLockForUnit(info). Reserves space for the entire batch
+// (plus optional COMPLETION_WAIT) before writing any descriptor, emits a full
+// fence before ringing kRegCmdTail once, clears Status.ComWaitInt before
+// submitting COMPLETION_WAIT, and polls ONLY the per-command monotonic cookie
+// when use_store is true (db:s13:00, gm:s13:00, gm:s13:01).
+::duetos::core::Result<void> SubmitCommandBatchLocked(AmdViIommuInfo& info, const amdvi::AmdViCommand* cmds,
+                                                      u32 cmd_count, bool with_completion_wait, bool wait_hw_ready)
+{
+    using namespace amdvi;
+    void* mmio = info.register_mmio;
+    if (mmio == nullptr || info.cmd_buf_virt == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (cmd_count > 0u && cmds == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    const u32 total = cmd_count + (with_completion_wait ? 1u : 0u);
+    if (total == 0u || total > (kRing4KEntries - 1u))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    constexpr u32 kRing4KOffsetMask = (kRing4KBytes - 1u) & ~(kRingEntryBytes - 1u);
+    const u32 start_tail = info.cmd_tail_offset & kRing4KOffsetMask;
+    u32 head = static_cast<u32>(ReadReg64(mmio, kRegCmdHead) & kRing4KOffsetMask);
+    if (RingFreeSlots(head, start_tail) < total)
+    {
+        if (!wait_hw_ready)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+        bool space_ok = false;
+        for (u32 spin = 0u; spin < 100000u; ++spin)
+        {
+            head = static_cast<u32>(ReadReg64(mmio, kRegCmdHead) & kRing4KOffsetMask);
+            if (RingFreeSlots(head, start_tail) >= total)
+            {
+                space_ok = true;
+                break;
+            }
+        }
+        if (!space_ok)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+    }
+
+    const bool use_store = with_completion_wait && (info.completion_virt != nullptr && info.completion_phys != 0ULL);
+    u64 cookie = 0ULL;
+    AmdViCommand cw{};
+    if (with_completion_wait)
+    {
+        cookie = NextCompletionCookie();
+        if (use_store)
+            WriteCompletionSlot(info.completion_virt, 0ULL);
+        // Clear any stale Status.ComWaitInt (W1C) BEFORE ringing CmdTail (gm:s13:01).
+        WriteReg64(mmio, kRegStatus, kStatusComWaitInt);
+        // Request hardware memory store when a completion slot is available, or
+        // ComWaitInt when falling back to register-only status polling.
+        cw = MakeCmdCompletionWait(info.completion_phys, cookie, use_store, /*interrupt=*/!use_store,
+                                   /*flush_queue=*/true);
+    }
+
+    auto* ring = static_cast<volatile u64*>(info.cmd_buf_virt);
+    u32 cur_tail = start_tail;
+    for (u32 i = 0u; i < cmd_count; ++i)
+    {
+        const u32 slot = cur_tail / kRingEntryBytes;
+        ring[slot * 2u + 0u] = cmds[i].qword[0];
+        ring[slot * 2u + 1u] = cmds[i].qword[1];
+        cur_tail = RingAdvanceOffset(cur_tail, kRing4KBytes);
+    }
+    if (with_completion_wait)
+    {
+        const u32 slot = cur_tail / kRingEntryBytes;
+        ring[slot * 2u + 0u] = cw.qword[0];
+        ring[slot * 2u + 1u] = cw.qword[1];
+        cur_tail = RingAdvanceOffset(cur_tail, kRing4KBytes);
+    }
+
+    // Ensure every ring descriptor (and cleared completion slot) is globally
+    // visible before ringing kRegCmdTail once (gm:s13:00).
+#if !defined(DUETOS_HOST_TEST)
+    asm volatile("mfence" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+    info.cmd_tail_offset = cur_tail;
+    WriteReg64(mmio, kRegCmdTail, static_cast<u64>(cur_tail));
+
+    if (with_completion_wait && wait_hw_ready)
+    {
+        bool completed = false;
+        for (u32 i = 0u; i < 100000u; ++i)
+        {
+            if (use_store)
+            {
+                // Require the exact monotonic store cookie; never OR with
+                // Status.ComWaitInt (gm:s13:01).
+                if (ReadCompletionSlot(info.completion_virt) == cookie)
+                {
+                    completed = true;
+                    break;
+                }
+            }
+            else if ((ReadReg64(mmio, kRegStatus) & kStatusComWaitInt) != 0ULL)
+            {
+                completed = true;
+                break;
+            }
+        }
+        if (!completed)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+        if (!use_store)
+            WriteReg64(mmio, kRegStatus, kStatusComWaitInt);
+    }
+
+    return {};
 }
 
 bool SpinUntilReg64(void* mmio, u32 offset, u64 mask, u64 expected, u32 iter_cap = 100000u)
@@ -658,37 +849,72 @@ void AmdViInit()
         return;
 
     // One unit per IOMMU register file: of the IVHD blocks (10h/11h/40h)
-    // that share a base, only the highest type is registered.
+    // that share a base, only the highest type is registered. Count every
+    // malformed/unmappable/overflowed distinct unit so Strict enable can fail
+    // closed instead of leaving devices behind a skipped unit unprotected (db:s13:02).
     u32 ivhd_index[kMaxAmdViIommus] = {};
     amdvi::AmdViIvhdUnitKey keys[kMaxAmdViIommus] = {};
     u32 key_count = 0u;
     const u32 n = IvrsIvhdCount();
-    for (u32 i = 0; i < n && key_count < kMaxAmdViIommus; ++i)
+    for (u32 i = 0u; i < n; ++i)
     {
         const auto* ivhd = IvrsIvhd(i);
         if (ivhd == nullptr || ivhd->iommu_base_address == 0ULL)
+        {
+            ++g_skipped_units;
             continue;
+        }
+        // Deduplicate by base address in-place before checking capacity so
+        // multiple IVHD block types (10h/11h/40h) for one physical IOMMU never
+        // crowd out another unit or count as skipped.
+        bool merged = false;
+        for (u32 k = 0u; k < key_count; ++k)
+        {
+            if (keys[k].base == ivhd->iommu_base_address)
+            {
+                if (ivhd->block_type > keys[k].type)
+                {
+                    keys[k].type = ivhd->block_type;
+                    ivhd_index[k] = i;
+                }
+                merged = true;
+                break;
+            }
+        }
+        if (merged)
+            continue;
+        if (key_count >= kMaxAmdViIommus)
+        {
+            arch::SerialWrite("[amdvi] iommu[");
+            SerialWriteDec(i);
+            arch::SerialWrite("] skipped (exceeds kMaxAmdViIommus, base=");
+            SerialWriteHex64(ivhd->iommu_base_address);
+            arch::SerialWrite(")\n");
+            ++g_skipped_units;
+            continue;
+        }
         keys[key_count] = amdvi::AmdViIvhdUnitKey{ivhd->iommu_base_address, ivhd->block_type};
         ivhd_index[key_count] = i;
         ++key_count;
     }
-    u32 selected[kMaxAmdViIommus] = {};
-    const u32 units = amdvi::AmdViSelectIvhdUnits(keys, key_count, selected, kMaxAmdViIommus);
-    if (units < key_count)
+    if (key_count < n && g_skipped_units == 0u)
     {
         arch::SerialLineGuard line;
         arch::SerialWrite("[amdvi] ivhd blocks=");
-        SerialWriteDec(key_count);
+        SerialWriteDec(n);
         arch::SerialWrite(" units=");
-        SerialWriteDec(units);
+        SerialWriteDec(key_count);
         arch::SerialWrite(" (lower-type blocks for the same IOMMU ignored)\n");
     }
-    for (u32 sel = 0; sel < units && g_iommu_count < kMaxAmdViIommus; ++sel)
+    for (u32 sel = 0u; sel < key_count && g_iommu_count < kMaxAmdViIommus; ++sel)
     {
-        const u32 i = ivhd_index[selected[sel]];
+        const u32 i = ivhd_index[sel];
         const auto* ivhd = IvrsIvhd(i);
         if (ivhd == nullptr)
+        {
+            ++g_skipped_units;
             continue;
+        }
 
         void* mmio = mm::MapMmio(ivhd->iommu_base_address, amdvi::kMmioWindowBytes);
         if (mmio == nullptr)
@@ -698,6 +924,7 @@ void AmdViInit()
             arch::SerialWrite("] map failed (base=");
             SerialWriteHex64(ivhd->iommu_base_address);
             arch::SerialWrite(")\n");
+            ++g_skipped_units;
             continue;
         }
 
@@ -715,6 +942,11 @@ void AmdViInit()
         ++g_iommu_count;
     }
 #endif
+}
+
+u32 AmdViSkippedUnitCount()
+{
+    return __atomic_load_n(&g_skipped_units, __ATOMIC_ACQUIRE);
 }
 
 bool AmdViAvailable()
@@ -973,27 +1205,9 @@ amdvi::AmdViDteConfig AmdViBuildDefaultDteConfig(IommuPolicyMode policy, u64 pml
 
 bool AmdViEnqueueCommand(AmdViIommuInfo& info, const amdvi::AmdViCommand& cmd)
 {
-    using namespace amdvi;
-    if (info.register_mmio == nullptr || info.cmd_buf_virt == nullptr)
-        return false;
-
-    const u32 head = static_cast<u32>(ReadReg64(info.register_mmio, kRegCmdHead) & kRingPtrMask);
-    const u32 tail = info.cmd_tail_offset & static_cast<u32>(kRingPtrMask);
-    const u32 next_tail = RingAdvanceOffset(tail, kRing4KBytes);
-    if (next_tail == head)
-        return false;
-
-    const u32 slot = tail / kRingEntryBytes;
-    if (slot >= kRing4KEntries)
-        return false;
-
-    auto* ring = static_cast<volatile u64*>(info.cmd_buf_virt);
-    ring[slot * 2u + 0u] = cmd.qword[0];
-    ring[slot * 2u + 1u] = cmd.qword[1];
-
-    info.cmd_tail_offset = next_tail;
-    WriteReg64(info.register_mmio, kRegCmdTail, static_cast<u64>(next_tail));
-    return true;
+    CmdLockGuard guard(CmdLockForUnit(info));
+    return SubmitCommandBatchLocked(info, &cmd, 1u, /*with_completion_wait=*/false, /*wait_hw_ready=*/false)
+        .has_value();
 }
 
 namespace
@@ -1439,57 +1653,29 @@ u32 AmdViArmEventIrq()
                                                  bool invalidate_devtab, bool all_pages, bool wait_hw_ready)
 {
     using namespace amdvi;
-    void* mmio = info.register_mmio;
-    if (mmio == nullptr || info.cmd_buf_virt == nullptr)
+    if (info.register_mmio == nullptr || info.cmd_buf_virt == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
 
+    AmdViCommand cmds[2]{};
+    u32 n = 0u;
     if (invalidate_devtab)
-    {
-        if (!AmdViEnqueueCommand(info, MakeCmdInvalidateDevtabEntry(devid)))
-            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
-    }
+        cmds[n++] = MakeCmdInvalidateDevtabEntry(devid);
 
     const u64 inv_addr = all_pages ? kCmdInvPagesAllAddr : (iova & ~0xFFFULL);
-    if (!AmdViEnqueueCommand(info, MakeCmdInvalidateIommuPages(domain_id, inv_addr, all_pages, /*pde_bit=*/true)))
-        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    cmds[n++] = MakeCmdInvalidateIommuPages(domain_id, inv_addr, all_pages, /*pde_bit=*/true);
 
-    const bool use_store = (info.completion_virt != nullptr && info.completion_phys != 0ULL);
-    if (use_store)
-        *info.completion_virt = 0ULL;
-
-    const AmdViCommand cw = MakeCmdCompletionWait(info.completion_phys, kCompletionMagic, use_store,
-                                                  /*interrupt=*/true, /*flush_queue=*/true);
-    if (!AmdViEnqueueCommand(info, cw))
-        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
-
-    if (wait_hw_ready)
-    {
-        bool completed = false;
-        for (u32 i = 0u; i < 100000u; ++i)
-        {
-            const bool store_done = use_store && (*info.completion_virt == kCompletionMagic);
-            const bool int_done = (ReadReg64(mmio, kRegStatus) & kStatusComWaitInt) != 0ULL;
-            if (store_done || int_done)
-            {
-                completed = true;
-                break;
-            }
-        }
-        if (!completed)
-            return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
-        WriteReg64(mmio, kRegStatus, kStatusComWaitInt);
-    }
-
-    return {};
+    CmdLockGuard guard(CmdLockForUnit(info));
+    return SubmitCommandBatchLocked(info, cmds, n, /*with_completion_wait=*/true, wait_hw_ready);
 }
 
 namespace
 {
 
 // Bring-up step 5 (AmdViProgramOneMmio): wait for the command buffer and event
-// log to run, then a global invalidation + COMPLETION_WAIT barrier (or the
-// per-domain flush when INVALIDATE_IOMMU_ALL is not supported).
-::duetos::core::Result<void> AmdViInvalidateAfterEnable(AmdViIommuInfo& info, bool wait_hw_ready)
+// log to run, then issue INVALIDATE_IOMMU_ALL + COMPLETION_WAIT (or, when
+// EFR.IASup == 0, wait-batched INVALIDATE_DEVTAB_ENTRY for every active DTE
+// and INVALIDATE_IOMMU_PAGES(ALL) for every 16-bit DomainID; gm:s13:02).
+::duetos::core::Result<void> AmdViInvalidateAfterEnable(AmdViIommuInfo& info, u32 dte_entries, bool wait_hw_ready)
 {
     using namespace amdvi;
     void* mmio = info.register_mmio;
@@ -1501,33 +1687,58 @@ namespace
             return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
         }
     }
-    if (!info.ia_sup)
+    if (info.ia_sup)
     {
-        return AmdViCompletePaging(info, 0u, kAmdViDefaultDomainId, 0ULL, /*invalidate_devtab=*/true,
-                                   /*all_pages=*/true, wait_hw_ready);
+        const AmdViCommand inv_all = MakeCmdInvalidateIommuAll();
+        CmdLockGuard guard(CmdLockForUnit(info));
+        return SubmitCommandBatchLocked(info, &inv_all, 1u, /*with_completion_wait=*/true, wait_hw_ready);
     }
-    if (!AmdViEnqueueCommand(info, MakeCmdInvalidateIommuAll()))
-        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
-    const bool use_store = (info.completion_virt != nullptr && info.completion_phys != 0ULL);
-    if (use_store)
-        *info.completion_virt = 0ULL;
-    const AmdViCommand cw = MakeCmdCompletionWait(info.completion_phys, kCompletionMagic, use_store,
-                                                  /*interrupt=*/true, /*flush_queue=*/true);
-    if (!AmdViEnqueueCommand(info, cw))
-        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+
+    // Legacy silicon without EFR.IASup (gm:s13:02): every active DTE and every
+    // 16-bit DomainID must be invalidated in ring-bounded batches. Without
+    // hardware progress (`!wait_hw_ready`), the 256-slot ring cannot hold the
+    // full invalidation set, so fail closed before mutating the ring.
+    if (dte_entries == 0u || dte_entries > 65536u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
     if (!wait_hw_ready)
-        return {};
-    for (u32 i = 0u; i < 100000u; ++i)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+
+    constexpr u32 kMaxBatch = kRing4KEntries - 2u; // 254 invalidations + 1 COMPLETION_WAIT = 255
+    AmdViCommand batch[kMaxBatch]{};
+    u32 batch_n = 0u;
+
+    CmdLockGuard guard(CmdLockForUnit(info));
+    auto flush_batch = [&]() -> ::duetos::core::Result<void>
     {
-        const bool store_done = use_store && (*info.completion_virt == kCompletionMagic);
-        const bool int_done = (ReadReg64(mmio, kRegStatus) & kStatusComWaitInt) != 0ULL;
-        if (store_done || int_done)
-        {
-            WriteReg64(mmio, kRegStatus, kStatusComWaitInt);
+        if (batch_n == 0u)
             return {};
+        auto r = SubmitCommandBatchLocked(info, batch, batch_n, /*with_completion_wait=*/true, /*wait_hw_ready=*/true);
+        batch_n = 0u;
+        return r;
+    };
+
+    for (u32 devid = 0u; devid < dte_entries; ++devid)
+    {
+        batch[batch_n++] = MakeCmdInvalidateDevtabEntry(static_cast<u16>(devid));
+        if (batch_n == kMaxBatch)
+        {
+            auto r = flush_batch();
+            if (!r.has_value())
+                return r;
         }
     }
-    return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+    for (u32 dom = 0u; dom <= 0xFFFFu; ++dom)
+    {
+        batch[batch_n++] = MakeCmdInvalidateIommuPages(static_cast<u16>(dom), kCmdInvPagesAllAddr, /*size_bit=*/true,
+                                                       /*pde_bit=*/true);
+        if (batch_n == kMaxBatch)
+        {
+            auto r = flush_batch();
+            if (!r.has_value())
+                return r;
+        }
+    }
+    return flush_batch();
 }
 
 } // namespace
@@ -1608,7 +1819,7 @@ namespace
     }
     if ((ReadReg64(mmio, kRegControl) & kCtrlIommuEn) == 0ULL)
         return ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
-    auto ready_r = AmdViInvalidateAfterEnable(info, wait_hw_ready);
+    auto ready_r = AmdViInvalidateAfterEnable(info, paging.dev_table_entries, wait_hw_ready);
     if (!ready_r.has_value())
     {
         (void)AmdViDisableOnMmio(info, wait_hw_ready);
@@ -1684,6 +1895,8 @@ namespace
             SerialWriteDec(i);
             arch::SerialWrite("] program FAILED — leaving translation off\n");
             KLOG_WARN_V("iommu/amdvi", "MMIO program failed, error", static_cast<u64>(r.error()));
+            for (u32 j = 0u; j < i; ++j)
+                (void)AmdViDisableOnMmio(g_iommus[j], /*wait_hw_ready=*/true);
             return r;
         }
         if (disabled_preenabled)
@@ -2800,54 +3013,33 @@ amdvi::AmdViCommand AmdViMakeCmdInvalidateIntTable(u16 device_id)
 
 ::duetos::core::Result<void> AmdViInvalidateInterruptTable(AmdViIommuInfo& info, u16 device_id, bool wait_hw_ready)
 {
-    using namespace amdvi;
-    void* mmio = info.register_mmio;
-    if (mmio == nullptr || info.cmd_buf_virt == nullptr)
+    if (info.register_mmio == nullptr || info.cmd_buf_virt == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
 
-    if (!AmdViEnqueueCommand(info, AmdViMakeCmdInvalidateIntTable(device_id)))
-        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
-
-    const bool use_store = (info.completion_virt != nullptr && info.completion_phys != 0ULL);
-    if (use_store)
-        *info.completion_virt = 0ULL;
-
-    const AmdViCommand cw = MakeCmdCompletionWait(info.completion_phys, kCompletionMagic, use_store,
-                                                  /*interrupt=*/true, /*flush_queue=*/true);
-    if (!AmdViEnqueueCommand(info, cw))
-        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
-
-    if (wait_hw_ready)
-    {
-        bool completed = false;
-        for (u32 i = 0u; i < 100000u; ++i)
-        {
-            const bool store_done = use_store && (*info.completion_virt == kCompletionMagic);
-            const bool int_done = (ReadReg64(mmio, kRegStatus) & kStatusComWaitInt) != 0ULL;
-            if (store_done || int_done)
-            {
-                completed = true;
-                break;
-            }
-        }
-        if (!completed)
-            return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
-        WriteReg64(mmio, kRegStatus, kStatusComWaitInt);
-    }
-
-    return {};
+    const amdvi::AmdViCommand cmd = AmdViMakeCmdInvalidateIntTable(device_id);
+    CmdLockGuard guard(CmdLockForUnit(info));
+    return SubmitCommandBatchLocked(info, &cmd, 1u, /*with_completion_wait=*/true, wait_hw_ready);
 }
 
-void AmdViFlushAllInterruptTables(u16 device_id, bool wait_hw_ready)
+::duetos::core::Result<void> AmdViFlushAllInterruptTablesChecked(u16 device_id, bool wait_hw_ready)
 {
+    ::duetos::core::Result<void> first{};
     if (!AmdViAvailable())
-        return;
+        return first;
     for (u32 i = 0u; i < g_iommu_count; ++i)
     {
         if (!g_iommus[i].enabled)
             continue;
-        (void)AmdViInvalidateInterruptTable(g_iommus[i], device_id, wait_hw_ready);
+        auto r = AmdViInvalidateInterruptTable(g_iommus[i], device_id, wait_hw_ready);
+        if (!r.has_value() && first.has_value())
+            first = r;
     }
+    return first;
+}
+
+void AmdViFlushAllInterruptTables(u16 device_id, bool wait_hw_ready)
+{
+    (void)AmdViFlushAllInterruptTablesChecked(device_id, wait_hw_ready);
 }
 
 u32 AmdViEncodeMsiAddress(u32 apic_base)
@@ -3157,15 +3349,21 @@ namespace
 {
 
 // Re-issue INVALIDATE_DEVTAB_ENTRY + INVALIDATE_INTERRUPT_TABLE +
-// COMPLETION_WAIT for `device_id` on one unit after its DTE was restored, so
-// the IOMMU drops any cached copy of the rolled-back DTE and its IRTEs.
-// Returns true iff every command was queued and (with `wait_hw_ready`) the
-// completion wait fired.
+// COMPLETION_WAIT atomically for `device_id` on one unit after its DTE was
+// updated or restored (db:s13:00, gm:s13:00).
+::duetos::core::Result<void> FlushDevtabAndIntTable(AmdViIommuInfo& info, u16 device_id, bool wait_hw_ready)
+{
+    const amdvi::AmdViCommand cmds[2] = {
+        amdvi::MakeCmdInvalidateDevtabEntry(device_id),
+        AmdViMakeCmdInvalidateIntTable(device_id),
+    };
+    CmdLockGuard guard(CmdLockForUnit(info));
+    return SubmitCommandBatchLocked(info, cmds, 2u, /*with_completion_wait=*/true, wait_hw_ready);
+}
+
 bool ReflushRestoredDte(AmdViIommuInfo& info, u16 device_id, bool wait_hw_ready)
 {
-    if (!AmdViEnqueueCommand(info, amdvi::MakeCmdInvalidateDevtabEntry(device_id)))
-        return false;
-    return AmdViInvalidateInterruptTable(info, device_id, wait_hw_ready).has_value();
+    return FlushDevtabAndIntTable(info, device_id, wait_hw_ready).has_value();
 }
 
 // Free an IRT frame only when the hardware provably dropped every reference
@@ -3232,16 +3430,12 @@ void ReleaseOrQuarantineIrt(u64 irt_phys, u16 device_id, bool quiesced)
         return dte_r;
     }
 
-    // 4. Flush cached DTE + Interrupt Remapping Table via Command Buffer
-    //    (INVALIDATE_DEVTAB_ENTRY + INVALIDATE_INTERRUPT_TABLE + COMPLETION_WAIT).
-    //    The IOMMU may fetch the new DTE from memory at any time after the
-    //    write above, so every failure path restores the DTE AND re-issues the
-    //    invalidations before the caller may reuse `irt_phys`.
-    ::duetos::core::Result<void> inv_r{};
-    if (!AmdViEnqueueCommand(info, MakeCmdInvalidateDevtabEntry(device_id)))
-        inv_r = ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
-    else
-        inv_r = AmdViInvalidateInterruptTable(info, device_id, wait_hw_ready);
+    // 4. Flush cached DTE + Interrupt Remapping Table atomically via Command
+    //    Buffer (INVALIDATE_DEVTAB_ENTRY + INVALIDATE_INTERRUPT_TABLE +
+    //    COMPLETION_WAIT). The IOMMU may fetch the new DTE from memory at any
+    //    time after the write above, so every failure path restores the DTE
+    //    AND re-issues the invalidations before the caller may reuse `irt_phys`.
+    auto inv_r = FlushDevtabAndIntTable(info, device_id, wait_hw_ready);
 
     if (!inv_r.has_value())
     {
@@ -3328,38 +3522,24 @@ void ReleaseOrQuarantineIrt(u64 irt_phys, u16 device_id, bool quiesced)
 
     for (u32 i = 1u; i < g_iommu_count; ++i)
     {
-        ::duetos::core::ErrorCode fail_err = ::duetos::core::ErrorCode::Ok;
-        // Unit i "received a command" once INVALIDATE_DEVTAB_ENTRY was queued:
-        // from then on it may have refetched the new DTE and must be re-flushed.
-        bool unit_i_received = false;
-        if (!AmdViEnqueueCommand(g_iommus[i], MakeCmdInvalidateDevtabEntry(device_id)))
-        {
-            fail_err = ::duetos::core::ErrorCode::BadState;
-        }
-        else
-        {
-            unit_i_received = true;
-            auto extra_r = AmdViInvalidateInterruptTable(g_iommus[i], device_id, wait_hw_ready);
-            if (!extra_r.has_value())
-                fail_err = extra_r.error();
-        }
-        if (fail_err != ::duetos::core::ErrorCode::Ok)
+        auto extra_r = FlushDevtabAndIntTable(g_iommus[i], device_id, wait_hw_ready);
+        if (!extra_r.has_value())
         {
             dte_table[device_id] = saved_dte;
             g_live_amd_ir_tables[slot].Reset();
-            // Re-invalidate the restored DTE on every unit that saw a command
-            // (0..i-1, plus i itself if its devtab invalidation was queued)
-            // before releasing `irt_phys`; if any re-invalidation fails,
-            // quarantine the frame rather than risk a hardware UAF.
+            // Re-invalidate the restored DTE on every unit 0..i (unit i may
+            // have seen the batch if it timed out after ringing CmdTail) before
+            // releasing `irt_phys`; if any re-invalidation fails, quarantine the
+            // frame rather than risk a hardware UAF.
             bool all_flushed = true;
-            const u32 last = unit_i_received ? i : i - 1u;
+            const u32 last = (extra_r.error() == ::duetos::core::ErrorCode::Timeout) ? i : (i - 1u);
             for (u32 u = 0u; u <= last; ++u)
             {
                 if (!ReflushRestoredDte(g_iommus[u], device_id, wait_hw_ready))
                     all_flushed = false;
             }
             ReleaseOrQuarantineIrt(irt_phys, device_id, all_flushed);
-            return ::duetos::core::Err{fail_err};
+            return ::duetos::core::Err{extra_r.error()};
         }
     }
 
@@ -3909,11 +4089,23 @@ void AmdViResetForHostTest()
         g_amd_ioapic_wait_hw = true;
     }
     g_amd_irt_quarantined = 0u;
+    __atomic_store_n(&g_skipped_units, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_host_mmio_write_hook, nullptr, __ATOMIC_RELEASE);
     g_host_dte_table = nullptr;
     g_host_dte_entries = 0u;
     std::atomic_ref<u64>(g_events_drained_total).store(0ULL, std::memory_order_relaxed);
     std::atomic_ref<u64>(g_event_overflows_total).store(0ULL, std::memory_order_relaxed);
     StoreLastEvent(amdvi::AmdViEvent{});
+}
+
+void AmdViSetHostMmioWriteHookForHostTest(AmdViHostMmioWriteHook hook)
+{
+    __atomic_store_n(&g_host_mmio_write_hook, hook, __ATOMIC_RELEASE);
+}
+
+void AmdViSetSkippedUnitCountForHostTest(u32 count)
+{
+    __atomic_store_n(&g_skipped_units, count, __ATOMIC_RELEASE);
 }
 
 void AmdViEventIrqResetForHostTest()

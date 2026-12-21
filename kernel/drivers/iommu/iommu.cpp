@@ -671,6 +671,60 @@ bool IommuRequireEffective()
     return {};
 }
 
+::duetos::core::Result<void> IommuApplyUnitCoverageVerdict(IommuPolicyMode policy, bool require, u32 skipped_units)
+{
+    if (skipped_units == 0u)
+        return {};
+    if (policy == IommuPolicyMode::Strict || require)
+    {
+        // A firmware-listed IOMMU unit was skipped (null/zero base, MMIO map
+        // failure, or unit table overflow): devices behind that unit would be
+        // untranslated. Refuse Strict / DUETOS_IOMMU_REQUIRE enable fail-closed
+        // (db:s13:02).
+        __atomic_store_n(&g_strict_default_domain_unsafe, true, __ATOMIC_RELEASE);
+#if !defined(DUETOS_HOST_TEST)
+        arch::SerialWrite("[iommu] strict enable REFUSED: skipped_units=");
+        SerialWriteDec(skipped_units);
+        arch::SerialWrite(" firmware IOMMU unit(s) could not be initialized\n");
+        KLOG_WARN_V("iommu", "strict enable refused: skipped firmware IOMMU units", skipped_units);
+#endif
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    }
+#if !defined(DUETOS_HOST_TEST)
+    arch::SerialWrite("[iommu] WARN: skipped_units=");
+    SerialWriteDec(skipped_units);
+    arch::SerialWrite(" firmware IOMMU unit(s) could not be initialized (non-strict)\n");
+#endif
+    return {};
+}
+
+namespace
+{
+
+u32 SkippedUnitsForVendor(IommuVendor v)
+{
+    u32 skipped = 0u;
+    if (v == IommuVendor::Intel || v == IommuVendor::Both)
+        skipped += VtdSkippedUnitCount();
+    if (v == IommuVendor::Amd || v == IommuVendor::Both)
+        skipped += AmdViSkippedUnitCount();
+    return skipped;
+}
+
+void LogLegacyIdentityDevicesSummary(u32 count)
+{
+#if !defined(DUETOS_HOST_TEST)
+    arch::SerialLineGuard line;
+    arch::SerialWrite("[iommu] legacy-identity devices=");
+    SerialWriteDec(count);
+    arch::SerialWrite("\n");
+#else
+    (void)count;
+#endif
+}
+
+} // namespace
+
 ::duetos::core::Result<void> IommuEnableAtBoot()
 {
     const IommuPolicyMode policy = IommuGetPolicyMode();
@@ -689,6 +743,10 @@ bool IommuRequireEffective()
         arch::SerialWrite("[iommu] no IOMMU present — nothing to enable\n");
         return {};
     }
+
+    auto cov_r = IommuApplyUnitCoverageVerdict(policy, IommuRequireEffective(), SkippedUnitsForVendor(v));
+    if (!cov_r.has_value())
+        return cov_r;
 
     arch::SerialWrite("[iommu] enabling IOMMU policy=");
     arch::SerialWrite(IommuPolicyModeName(policy));
@@ -736,17 +794,11 @@ bool IommuRequireEffective()
         if (unity_only)
         {
             arch::SerialWrite("[iommu] strict: default domain unity-only\n");
-            // Assign first, then print the summary: the assignment prints one
-            // `[iommu] legacy-identity bdf=` line per device, and printing the
-            // summary prefix first glued the first device line onto it, hiding
-            // that device from iommu-smoke.sh's line-anchored class gate.
+            // Boot-time PCI-class scan grants 0 legacy-identity domains
+            // (db:s13:01); unconverted drivers opt in explicitly after binding
+            // via IommuRequestLegacyIdentity.
             const u32 legacy_devices = IommuAssignLegacyIdentityDevices();
-            {
-                arch::SerialLineGuard line;
-                arch::SerialWrite("[iommu] legacy-identity devices=");
-                SerialWriteDec(legacy_devices);
-                arch::SerialWrite("\n");
-            }
+            LogLegacyIdentityDevicesSummary(legacy_devices);
         }
     }
 
@@ -764,8 +816,12 @@ bool IommuRequireEffective()
 
     return {};
 #else
-    if (IommuDetectedVendor() == IommuVendor::None)
+    const IommuVendor v = IommuDetectedVendor();
+    if (v == IommuVendor::None)
         return {};
+    auto cov_r = IommuApplyUnitCoverageVerdict(policy, IommuRequireEffective(), SkippedUnitsForVendor(v));
+    if (!cov_r.has_value())
+        return cov_r;
     bool ok = false;
     {
         std::lock_guard<std::mutex> guard(g_ir_lock);
@@ -2102,13 +2158,47 @@ bool IommuDetachAmdViIntrRemapTable(u16 device_id)
 
     if (allocated_amd)
     {
+        ::duetos::core::Result<void> flush_r{};
 #if defined(DUETOS_HOST_TEST)
-        std::lock_guard<std::mutex> bguard(g_host_backend_lock);
-        if (g_host_amd.flush_iommu != nullptr)
-            (void)AmdViInvalidateInterruptTable(*g_host_amd.flush_iommu, req.source_id, /*wait_hw_ready=*/false);
+        {
+            std::lock_guard<std::mutex> bguard(g_host_backend_lock);
+            if (g_host_amd.flush_iommu != nullptr)
+                flush_r = AmdViInvalidateInterruptTable(*g_host_amd.flush_iommu, req.source_id,
+                                                        /*wait_hw_ready=*/false);
+        }
 #else
-        AmdViFlushAllInterruptTables(req.source_id, /*wait_hw_ready=*/true);
+        flush_r = AmdViFlushAllInterruptTablesChecked(req.source_id, /*wait_hw_ready=*/true);
 #endif
+        if (!flush_r.has_value())
+        {
+            {
+#if defined(DUETOS_HOST_TEST)
+                std::lock_guard<std::mutex> guard(g_ir_lock);
+#else
+                sync::SpinLockGuard guard(g_ir_lock);
+#endif
+                for (u32 i = 0u; i < kMaxAttachedAmdIrTables; ++i)
+                {
+                    if (g_amd_ir_tables[i] != nullptr && g_amd_ir_tables[i]->Initialized() &&
+                        g_amd_ir_tables[i]->DeviceId() == req.source_id)
+                    {
+                        (void)g_amd_ir_tables[i]->FreeSlot(out.handle);
+                        break;
+                    }
+                }
+            }
+#if defined(DUETOS_HOST_TEST)
+            {
+                std::lock_guard<std::mutex> bguard(g_host_backend_lock);
+                if (g_host_amd.flush_iommu != nullptr)
+                    (void)AmdViInvalidateInterruptTable(*g_host_amd.flush_iommu, req.source_id,
+                                                        /*wait_hw_ready=*/false);
+            }
+#else
+            (void)AmdViFlushAllInterruptTablesChecked(req.source_id, /*wait_hw_ready=*/true);
+#endif
+            return ::duetos::core::Err{flush_r.error()};
+        }
         return out;
     }
 
@@ -2155,18 +2245,19 @@ bool IommuDetachAmdViIntrRemapTable(u16 device_id)
                 }
             }
         }
+        if (!free_r.has_value())
+            return free_r;
 #if defined(DUETOS_HOST_TEST)
-        if (free_r.has_value())
         {
             std::lock_guard<std::mutex> bguard(g_host_backend_lock);
             if (g_host_amd.flush_iommu != nullptr)
-                (void)AmdViInvalidateInterruptTable(*g_host_amd.flush_iommu, entry.source_id, /*wait_hw_ready=*/false);
+                return AmdViInvalidateInterruptTable(*g_host_amd.flush_iommu, entry.source_id,
+                                                     /*wait_hw_ready=*/false);
         }
+        return {};
 #else
-        if (free_r.has_value())
-            AmdViFlushAllInterruptTables(entry.source_id, /*wait_hw_ready=*/true);
+        return AmdViFlushAllInterruptTablesChecked(entry.source_id, /*wait_hw_ready=*/true);
 #endif
-        return free_r;
     }
 
     return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
@@ -2389,13 +2480,22 @@ struct DmaIdClaim
 
 constinit DmaIdClaim g_dma_id_claims[kIommuMaxDeviceDomains]{};
 
-// Ids the legacy-identity walk gave identity (unconverted functions and their
-// aliases). They have no unified domain behind them, so the registry cannot
-// refuse a later converted attach at the same id: this table does. Appended
-// by the walk before drivers bind; read under g_alias_lock.
+// Ids explicitly granted legacy identity by trusted drivers
+// (IommuRequestLegacyIdentity) and their bridge aliases. They have no unified
+// domain behind them, so the registry cannot refuse a later converted attach at
+// the same id: this table does. Written and read under g_alias_lock.
 constexpr u32 kMaxLegacyIdentityIds = 32u;
 constinit u16 g_legacy_identity_ids[kMaxLegacyIdentityIds]{};
 constinit u32 g_legacy_identity_count = 0u;
+
+struct LegacyIdentityGrant
+{
+    bool used;
+    u16 bdf;
+    const char* driver_tag;
+};
+constinit LegacyIdentityGrant g_legacy_grants[kMaxLegacyIdentityIds]{};
+constinit u32 g_legacy_grant_count = 0u;
 
 struct AliasLockGuard
 {
@@ -2421,6 +2521,12 @@ constexpr u32 kHostAliasBridgeSlots = 16u;
 pci::DmaAliasBridge g_host_alias_bridges[kHostAliasBridgeSlots]{};
 u32 g_host_alias_bridge_count = 0u;
 bool g_host_alias_topology_busy = false;
+constexpr u32 kHostAliasSiblingSlots = 16u;
+IommuHostAliasSibling g_host_alias_siblings[kHostAliasSiblingSlots]{};
+u32 g_host_alias_sibling_count = 0u;
+constexpr u32 kHostPciFunctionSlots = 16u;
+IommuHostPciFunction g_host_pci_functions[kHostPciFunctionSlots]{};
+u32 g_host_pci_function_count = 0u;
 #endif
 
 enum class AliasLookup : u8
@@ -2643,9 +2749,9 @@ u16 ClaimedAliasOf(u16 segment, u16 bdf)
     return bdf;
 }
 
+#if defined(DUETOS_HOST_TEST)
 // Record an id the legacy-identity walk gave identity. False when it is
-// already recorded or claimed, or the table is full (the walk then leaves an
-// alias without identity rather than share it).
+// already recorded or claimed, or the table is full (host test helper).
 bool RecordLegacyAlias(u16 id)
 {
     AliasLockGuard g;
@@ -2653,6 +2759,141 @@ bool RecordLegacyAlias(u16 id)
         return false;
     g_legacy_identity_ids[g_legacy_identity_count++] = id;
     return true;
+}
+#endif
+
+// Fence every sibling PCI function sharing `alias_bdf` with `bdf` before
+// creating or exposing an alias domain (db:s13:03): clear PCI Command Bus
+// Master Enable (bit 2 at offset 0x04) and read-back verify BME == 0.
+// Ancestor type-1 bridges that forward `bdf`'s own DMA are excluded. Fails
+// closed if topology is truncated/busy, config space is unreadable, or any
+// sibling refuses to drop BME.
+::duetos::core::Result<void> FenceAliasSiblings(u16 segment, u16 bdf, u16 alias_bdf)
+{
+    constexpr u32 kPciCmdBusMaster = 1u << 2u;
+    if (alias_bdf == bdf)
+        return {};
+#if defined(DUETOS_HOST_TEST)
+    (void)segment;
+    for (u32 i = 0u; i < g_host_alias_sibling_count; ++i)
+    {
+        IommuHostAliasSibling& sib = g_host_alias_siblings[i];
+        if (sib.bdf == bdf)
+            continue;
+        if (sib.alias_bdf != alias_bdf && sib.bdf != alias_bdf)
+            continue;
+        if (sib.is_ancestor_bridge)
+            continue;
+        if (sib.unreadable || (sib.cmd_reg & 0xFFFFu) == 0xFFFFu)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+        if ((sib.cmd_reg & kPciCmdBusMaster) != 0u)
+        {
+            if (!sib.sticky_bme)
+                sib.cmd_reg = (sib.cmd_reg & 0xFFFFu) & ~kPciCmdBusMaster;
+            if ((sib.cmd_reg & kPciCmdBusMaster) != 0u)
+                return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+        }
+    }
+    return {};
+#else
+    if (segment != 0u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    const u8 target_bus = static_cast<u8>(bdf >> 8u);
+    const u64 dev_count = pci::PciDeviceCount();
+    if (dev_count >= pci::kMaxDevices)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+
+    auto fence_one = [&](const pci::DeviceAddress& addr, u16 other_bdf, bool is_bridge) -> ::duetos::core::Result<void>
+    {
+        if (other_bdf == bdf)
+            return {};
+        if (is_bridge)
+        {
+            const pci::DmaAliasBridge br = pci::PciDescribeDmaAliasBridge(addr);
+            if (br.secondary_bus <= target_bus && target_bus <= br.subordinate_bus)
+                return {}; // ancestor bridge forwards `bdf`'s own DMA
+        }
+        const u32 cmd_status = pci::PciConfigRead32(addr, 0x04u);
+        if ((cmd_status & 0xFFFFu) == 0xFFFFu)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+        if ((cmd_status & kPciCmdBusMaster) != 0u)
+        {
+            // Upper 16 bits are Status (RW1C); write 0 there so we do not clear
+            // unrelated status latches while dropping BME.
+            pci::PciConfigWrite32(addr, 0x04u, (cmd_status & 0xFFFFu) & ~kPciCmdBusMaster);
+            const u32 rb = pci::PciConfigRead32(addr, 0x04u);
+            if ((rb & 0xFFFFu) == 0xFFFFu || (rb & kPciCmdBusMaster) != 0u)
+                return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+            arch::SerialLineGuard line;
+            arch::SerialWrite("[iommu] alias sibling BME fenced bdf=");
+            SerialWriteBdf(other_bdf);
+            arch::SerialWrite(" alias=");
+            SerialWriteBdf(alias_bdf);
+            arch::SerialWrite(" for bdf=");
+            SerialWriteBdf(bdf);
+            arch::SerialWrite("\n");
+        }
+        return {};
+    };
+
+    // Pass 1: every enumerated function that resolves to `alias_bdf` (covers
+    // multi-bus subordinate chains behind a conventional bridge).
+    for (u64 i = 0u; i < dev_count; ++i)
+    {
+        pci::Device d{};
+        if (!pci::PciDeviceSnapshot(i, &d))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
+        const u16 other_bdf = EncodeBdf(d.addr.bus, d.addr.device, d.addr.function);
+        if (other_bdf == bdf)
+            continue;
+        bool shares = (other_bdf == alias_bdf);
+        if (!shares)
+        {
+            pci::DeviceAddress other_alias{};
+            const auto res = pci::PciDmaAlias(d.addr, &other_alias);
+            if (res == pci::PciDmaAliasResult::Busy)
+                return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
+            if (res == pci::PciDmaAliasResult::Untrusted)
+                return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+            if (res == pci::PciDmaAliasResult::Alias &&
+                EncodeBdf(other_alias.bus, other_alias.device, other_alias.function) == alias_bdf)
+            {
+                shares = true;
+            }
+        }
+        if (!shares)
+            continue;
+        const bool is_bridge = (d.header_type & 0x7Fu) == pci::kDmaAliasHeaderTypeBridge;
+        auto fr = fence_one(d.addr, other_bdf, is_bridge);
+        if (!fr.has_value())
+            return fr;
+    }
+
+    // Pass 2: direct single-bus config scan of `target_bus` so a sibling
+    // arriving after PciEnumerate (or hidden multifunction peer) on the same
+    // conventional bus cannot escape fencing.
+    for (u8 dev = 0u; dev < 32u; ++dev)
+    {
+        const pci::DeviceAddress f0{target_bus, dev, 0u, 0u};
+        if ((pci::PciConfigRead32(f0, 0x00u) & 0xFFFFu) == 0xFFFFu)
+            continue;
+        const bool multi = (pci::PciConfigRead8(f0, 0x0Eu) & 0x80u) != 0u;
+        for (u8 func = 0u; func < (multi ? 8u : 1u); ++func)
+        {
+            const pci::DeviceAddress a{target_bus, dev, func, 0u};
+            if ((pci::PciConfigRead32(a, 0x00u) & 0xFFFFu) == 0xFFFFu)
+                continue;
+            const u16 other_bdf = EncodeBdf(target_bus, dev, func);
+            if (other_bdf == bdf)
+                continue;
+            const bool is_bridge = (pci::PciConfigRead8(a, 0x0Eu) & 0x7Fu) == pci::kDmaAliasHeaderTypeBridge;
+            auto fr = fence_one(a, other_bdf, is_bridge);
+            if (!fr.has_value())
+                return fr;
+        }
+    }
+    return {};
+#endif
 }
 
 #if defined(DUETOS_HOST_TEST)
@@ -2664,12 +2905,22 @@ void ResetDmaAliasStateForHostTest()
         b = pci::DmaAliasBridge{};
     g_host_alias_bridge_count = 0u;
     g_host_alias_topology_busy = false;
+    for (IommuHostAliasSibling& s : g_host_alias_siblings)
+        s = IommuHostAliasSibling{};
+    g_host_alias_sibling_count = 0u;
+    for (IommuHostPciFunction& f : g_host_pci_functions)
+        f = IommuHostPciFunction{};
+    g_host_pci_function_count = 0u;
     AliasLockGuard g;
     for (DmaIdClaim& c : g_dma_id_claims)
         c = DmaIdClaim{};
     for (u32 i = 0u; i < kMaxLegacyIdentityIds; ++i)
+    {
         g_legacy_identity_ids[i] = 0u;
+        g_legacy_grants[i] = LegacyIdentityGrant{};
+    }
     g_legacy_identity_count = 0u;
+    g_legacy_grant_count = 0u;
 }
 #endif
 
@@ -2721,6 +2972,21 @@ void LogDmaRefusal(const char* what, u16 bdf, u16 alias_bdf, const char* tag)
         LogDmaRefusal("[iommu] domain REFUSED (requester id shared with another function) bdf=", bdf, alias_bdf, tag);
 #endif
         return ::duetos::core::Err{why};
+    }
+
+    // Fence every other function sharing `alias_bdf` (clear + verify BME=0)
+    // BEFORE creating or exposing the mirrored alias domain (db:s13:03).
+    if (alias_bdf != bdf)
+    {
+        auto fence_r = FenceAliasSiblings(segment, bdf, alias_bdf);
+        if (!fence_r.has_value())
+        {
+            DropDmaIds(segment, bdf);
+#if !defined(DUETOS_HOST_TEST)
+            LogDmaRefusal("[iommu] domain REFUSED (alias sibling could not be BME-fenced) bdf=", bdf, alias_bdf, tag);
+#endif
+            return ::duetos::core::Err{fence_r.error()};
+        }
     }
 
     u16 domain_id = 0u;
@@ -3171,123 +3437,212 @@ bool IommuStrictIsolationActive()
 
 u32 IommuAssignLegacyIdentityDevices()
 {
-#if !defined(DUETOS_HOST_TEST)
-    if (!IommuStrictIsolationActive())
-        return 0u;
-    const IommuVendor v = IommuDetectedVendor();
-    const bool use_vtd = (v == IommuVendor::Intel) || (v == IommuVendor::Both && VtdAvailable());
-    u32 assigned = 0u;
-    // Pass 1: every type-1 function of the segment, whatever its class.
-    // DmaAliasResolve refuses a bus with two claimants, so it needs the whole
-    // table before any function is resolved (an ascending one-pass walk
-    // would accept a lower-numbered hostile claimant before the real parent
-    // is seen). Past kMaxDevices the table is incomplete: no alias identity.
-    pci::DmaAliasBridge bridges[pci::kMaxDevices] = {};
-    u32 bridge_count = 0u;
-    bool bridges_complete = true;
-    for (u32 bus = 0u; bus < 256u; ++bus)
-    {
-        for (u8 dev = 0u; dev < 32u; ++dev)
-        {
-            const pci::DeviceAddress f0{static_cast<u8>(bus), dev, 0u, 0u};
-            if ((pci::PciConfigRead32(f0, 0x00u) & 0xFFFFu) == 0xFFFFu)
-                continue;
-            const bool multi = (pci::PciConfigRead8(f0, 0x0Eu) & 0x80u) != 0u;
-            for (u8 func = 0u; func < (multi ? 8u : 1u); ++func)
-            {
-                const pci::DeviceAddress a{static_cast<u8>(bus), dev, func, 0u};
-                if ((pci::PciConfigRead32(a, 0x00u) & 0xFFFFu) == 0xFFFFu)
-                    continue;
-                if ((pci::PciConfigRead8(a, 0x0Eu) & 0x7Fu) != pci::kDmaAliasHeaderTypeBridge)
-                    continue;
-                if (bridge_count < pci::kMaxDevices)
-                    bridges[bridge_count++] = pci::PciDescribeDmaAliasBridge(a);
-                else
-                    bridges_complete = false;
-            }
-        }
-    }
-    // Pass 2: identity for the unconverted functions.
-    for (u32 bus = 0u; bus < 256u; ++bus)
-    {
-        for (u8 dev = 0u; dev < 32u; ++dev)
-        {
-            const pci::DeviceAddress f0{static_cast<u8>(bus), dev, 0u, 0u};
-            if ((pci::PciConfigRead32(f0, 0x00u) & 0xFFFFu) == 0xFFFFu)
-                continue;
-            const bool multi = (pci::PciConfigRead8(f0, 0x0Eu) & 0x80u) != 0u;
-            for (u8 func = 0u; func < (multi ? 8u : 1u); ++func)
-            {
-                const pci::DeviceAddress a{static_cast<u8>(bus), dev, func, 0u};
-                if ((pci::PciConfigRead32(a, 0x00u) & 0xFFFFu) == 0xFFFFu)
-                    continue;
-                const u16 vendor_id = static_cast<u16>(pci::PciConfigRead32(a, 0x00u) & 0xFFFFu);
-                const u32 cls = pci::PciConfigRead32(a, 0x08u);
-                const u8 class_code = static_cast<u8>(cls >> 24u);
-                const u8 subclass = static_cast<u8>(cls >> 16u);
-                const u8 prog_if = static_cast<u8>(cls >> 8u);
-                if (!IommuLegacyIdentityCandidate(vendor_id, class_code, subclass, prog_if))
-                    continue;
-                const u16 bdf = EncodeBdf(static_cast<u8>(bus), dev, func);
-                auto r = use_vtd ? vtd_paging::VtdAssignLegacyIdentity(static_cast<u8>(bus), dev, func)
-                                 : AmdViAssignLegacyIdentity(bdf);
-                {
-                    arch::SerialLineGuard line;
-                    arch::SerialWrite(r.has_value() ? "[iommu] legacy-identity bdf="
-                                                    : "[iommu] legacy-identity FAILED bdf=");
-                    SerialWriteBdf(bdf);
-                    arch::SerialWrite(" class=");
-                    SerialWriteHex8(class_code);
-                    arch::SerialWrite("/");
-                    SerialWriteHex8(subclass);
-                    arch::SerialWrite("/");
-                    SerialWriteHex8(prog_if);
-                    arch::SerialWrite(r.has_value() ? " (driver not converted to a per-device domain)\n"
-                                                    : " -- device stays in the unity-only default domain\n");
-                }
-                if (r.has_value())
-                {
-                    KLOG_WARN_V("iommu", "legacy identity domain for unconverted driver, bdf", bdf);
-                    ++assigned;
-                    // Reserve the id against converted attaches, then give the
-                    // bridge alias the same identity: that is the id the
-                    // function's DMA really carries.
-                    if (!RecordLegacyAlias(bdf))
-                        KLOG_WARN_V("iommu", "legacy identity id not reserved (table full or shared), bdf", bdf);
-                    u16 alias = bdf;
-                    const bool trusted = bridges_complete && pci::DmaAliasResolve(bdf, bridges, bridge_count, &alias) ==
-                                                                 pci::DmaAliasStatus::Resolved;
-                    if (!trusted)
-                    {
-                        // Fail closed: no identity at an id a device-controlled
-                        // bus-number register may have named.
-                        arch::SerialLineGuard line;
-                        arch::SerialWrite("[iommu] legacy-identity alias REFUSED (untrusted bridge topology) bdf=");
-                        SerialWriteBdf(bdf);
-                        arch::SerialWrite("\n");
-                    }
-                    else if (alias != bdf && RecordLegacyAlias(alias))
-                    {
-                        auto ar = use_vtd ? vtd_paging::VtdAssignLegacyIdentity(static_cast<u8>(alias >> 8u),
-                                                                                static_cast<u8>((alias >> 3u) & 0x1Fu),
-                                                                                static_cast<u8>(alias & 0x7u))
-                                          : AmdViAssignLegacyIdentity(alias);
-                        arch::SerialLineGuard line;
-                        arch::SerialWrite(ar.has_value() ? "[iommu] legacy-identity alias="
-                                                         : "[iommu] legacy-identity alias FAILED alias=");
-                        SerialWriteBdf(alias);
-                        arch::SerialWrite(" for bdf=");
-                        SerialWriteBdf(bdf);
-                        arch::SerialWrite("\n");
-                    }
-                }
-            }
-        }
-    }
-    return assigned;
-#else
+    // db:s13:01: self-reported PCI class/vendor bytes must never auto-grant a
+    // full 512 GiB identity DMA domain at boot under Strict policy. Unconverted
+    // drivers explicitly opt in after binding via IommuRequestLegacyIdentity.
     return 0u;
+}
+
+::duetos::core::Result<void> IommuRequestLegacyIdentity(u16 segment, u8 bus, u8 dev, u8 func, const char* driver_tag)
+{
+    if (!IommuStrictIsolationActive())
+        return {};
+    if (segment != 0u || dev >= 32u || func >= 8u || driver_tag == nullptr || driver_tag[0] == '\0')
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    const u16 bdf = EncodeBdf(bus, dev, func);
+    u16 vendor_id = 0xFFFFu;
+    u8 class_code = 0u;
+    u8 subclass = 0u;
+    u8 prog_if = 0u;
+#if !defined(DUETOS_HOST_TEST)
+    const pci::DeviceAddress addr{bus, dev, func, 0u};
+    vendor_id = static_cast<u16>(pci::PciConfigRead32(addr, 0x00u) & 0xFFFFu);
+    if (vendor_id == 0xFFFFu)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NoDevice};
+    const u32 cls = pci::PciConfigRead32(addr, 0x08u);
+    class_code = static_cast<u8>(cls >> 24u);
+    subclass = static_cast<u8>(cls >> 16u);
+    prog_if = static_cast<u8>(cls >> 8u);
+#else
+    bool found_fn = false;
+    for (u32 i = 0u; i < g_host_pci_function_count; ++i)
+    {
+        if (g_host_pci_functions[i].bdf == bdf)
+        {
+            vendor_id = g_host_pci_functions[i].vendor_id;
+            class_code = g_host_pci_functions[i].class_code;
+            subclass = g_host_pci_functions[i].subclass;
+            prog_if = g_host_pci_functions[i].prog_if;
+            found_fn = true;
+            break;
+        }
+    }
+    if (!found_fn || vendor_id == 0xFFFFu)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NoDevice};
 #endif
+
+    if (!IommuLegacyIdentityDriverAllowed(driver_tag, vendor_id, class_code, subclass, prog_if))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
+
+    // Idempotent for driver restarts (e.g. xHCI fault-domain restart): the same
+    // driver re-requesting legacy identity for its already-granted BDF succeeds
+    // without double-counting or double-logging.
+    {
+        AliasLockGuard g;
+        for (u32 i = 0u; i < g_legacy_grant_count; ++i)
+        {
+            if (g_legacy_grants[i].used && g_legacy_grants[i].bdf == bdf)
+            {
+                if (detail::StrEq(g_legacy_grants[i].driver_tag, driver_tag))
+                    return {};
+                return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+            }
+        }
+    }
+
+    u16 alias = bdf;
+    const AliasLookup lookup = ResolveDmaAlias(segment, bus, dev, func, &alias);
+    if (lookup == AliasLookup::Busy)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
+    if (lookup == AliasLookup::Untrusted)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[iommu] legacy-identity alias REFUSED (untrusted bridge topology) bdf=");
+        SerialWriteBdf(bdf);
+        arch::SerialWrite("\n");
+#endif
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+    }
+    if (lookup == AliasLookup::OwnId)
+        alias = bdf;
+
+    // Reserve requester IDs before assigning the identity domain so no
+    // converted attach can collide with them.
+    {
+        AliasLockGuard g;
+        if (IdClaimedLocked(segment, bdf) || RegistryHasDomainAt(segment, bdf))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+        if (alias != bdf && (IdClaimedLocked(segment, alias) || RegistryHasDomainAt(segment, alias)))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+        const u32 need = (alias != bdf) ? 2u : 1u;
+        if (g_legacy_identity_count + need > kMaxLegacyIdentityIds || g_legacy_grant_count >= kMaxLegacyIdentityIds)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+        g_legacy_identity_ids[g_legacy_identity_count++] = bdf;
+        if (alias != bdf)
+            g_legacy_identity_ids[g_legacy_identity_count++] = alias;
+    }
+
+    auto erase_identity_id_locked = [](u16 target)
+    {
+        for (u32 i = 0u; i < g_legacy_identity_count; ++i)
+        {
+            if (g_legacy_identity_ids[i] == target)
+            {
+                --g_legacy_identity_count;
+                g_legacy_identity_ids[i] = g_legacy_identity_ids[g_legacy_identity_count];
+                g_legacy_identity_ids[g_legacy_identity_count] = 0u;
+                return;
+            }
+        }
+    };
+    auto rollback_ids = [&]()
+    {
+        AliasLockGuard g;
+        erase_identity_id_locked(bdf);
+        if (alias != bdf)
+            erase_identity_id_locked(alias);
+    };
+
+    if (alias != bdf)
+    {
+        auto fence_r = FenceAliasSiblings(segment, bdf, alias);
+        if (!fence_r.has_value())
+        {
+            rollback_ids();
+            return fence_r;
+        }
+    }
+
+    auto assign_id = [&](u16 target_bdf) -> ::duetos::core::Result<void>
+    {
+        const u8 tb = static_cast<u8>(target_bdf >> 8u);
+        const u8 td = static_cast<u8>((target_bdf >> 3u) & 0x1Fu);
+        const u8 tf = static_cast<u8>(target_bdf & 0x7u);
+        const IommuVendor v = IommuDetectedVendor();
+#if !defined(DUETOS_HOST_TEST)
+        const bool use_vtd = (v == IommuVendor::Intel) || (v == IommuVendor::Both && VtdAvailable());
+        return use_vtd ? vtd_paging::VtdAssignLegacyIdentity(tb, td, tf) : AmdViAssignLegacyIdentity(target_bdf);
+#else
+        std::lock_guard<std::mutex> bguard(g_host_backend_lock);
+        const bool use_vtd = (v == IommuVendor::Intel) || (v == IommuVendor::Both && g_host_vtd.attached);
+        if (use_vtd)
+        {
+            if (!g_host_vtd.attached || g_host_vtd.state == nullptr)
+                return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+            return vtd_paging::VtdAssignLegacyIdentityWithOps(g_host_vtd.ops, *g_host_vtd.state, tb, td, tf, nullptr);
+        }
+        if (!g_host_amd.attached || g_host_amd.dte_table == nullptr || g_host_amd.state == nullptr)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+        return AmdViAssignLegacyIdentityWithOps(g_host_amd.dte_table, g_host_amd.dte_entries, *g_host_amd.state,
+                                                target_bdf);
+#endif
+    };
+
+    auto r = assign_id(bdf);
+#if !defined(DUETOS_HOST_TEST)
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite(r.has_value() ? "[iommu] legacy-identity bdf=" : "[iommu] legacy-identity FAILED bdf=");
+        SerialWriteBdf(bdf);
+        arch::SerialWrite(" class=");
+        SerialWriteHex8(class_code);
+        arch::SerialWrite("/");
+        SerialWriteHex8(subclass);
+        arch::SerialWrite("/");
+        SerialWriteHex8(prog_if);
+        arch::SerialWrite(" driver=");
+        arch::SerialWrite(driver_tag);
+        arch::SerialWrite(r.has_value() ? " (driver not converted to a per-device domain)\n"
+                                        : " -- device stays in the unity-only default domain\n");
+    }
+#endif
+    if (!r.has_value())
+    {
+        rollback_ids();
+        return r;
+    }
+
+    if (alias != bdf)
+    {
+        auto ar = assign_id(alias);
+#if !defined(DUETOS_HOST_TEST)
+        {
+            arch::SerialLineGuard line;
+            arch::SerialWrite(ar.has_value() ? "[iommu] legacy-identity alias="
+                                             : "[iommu] legacy-identity alias FAILED alias=");
+            SerialWriteBdf(alias);
+            arch::SerialWrite(" for bdf=");
+            SerialWriteBdf(bdf);
+            arch::SerialWrite("\n");
+        }
+#endif
+        if (!ar.has_value())
+            return ar;
+    }
+
+    u32 total_grants = 0u;
+    {
+        AliasLockGuard g;
+        g_legacy_grants[g_legacy_grant_count++] = LegacyIdentityGrant{true, bdf, driver_tag};
+        total_grants = g_legacy_grant_count;
+    }
+#if !defined(DUETOS_HOST_TEST)
+    KLOG_WARN_V("iommu", "driver-requested legacy identity domain, bdf", bdf);
+#endif
+    LogLegacyIdentityDevicesSummary(total_grants);
+    return {};
 }
 
 #if defined(DUETOS_HOST_TEST)
@@ -3308,6 +3663,48 @@ void IommuSetDmaAliasBridgesForHostTest(const pci::DmaAliasBridge* bridges, u32 
     g_host_alias_bridge_count = 0u;
     for (u32 i = 0u; bridges != nullptr && i < count && i < kHostAliasBridgeSlots; ++i)
         g_host_alias_bridges[g_host_alias_bridge_count++] = bridges[i];
+}
+
+void IommuAddHostAliasSiblingForHostTest(const IommuHostAliasSibling& sib)
+{
+    for (u32 i = 0u; i < g_host_alias_sibling_count; ++i)
+    {
+        if (g_host_alias_siblings[i].bdf == sib.bdf)
+        {
+            g_host_alias_siblings[i] = sib;
+            return;
+        }
+    }
+    if (g_host_alias_sibling_count < kHostAliasSiblingSlots)
+        g_host_alias_siblings[g_host_alias_sibling_count++] = sib;
+}
+
+bool IommuGetHostAliasSiblingCmdForHostTest(u16 bdf, u32* cmd_out)
+{
+    for (u32 i = 0u; i < g_host_alias_sibling_count; ++i)
+    {
+        if (g_host_alias_siblings[i].bdf == bdf)
+        {
+            if (cmd_out != nullptr)
+                *cmd_out = g_host_alias_siblings[i].cmd_reg;
+            return true;
+        }
+    }
+    return false;
+}
+
+void IommuRegisterHostPciFunctionForHostTest(const IommuHostPciFunction& fn)
+{
+    for (u32 i = 0u; i < g_host_pci_function_count; ++i)
+    {
+        if (g_host_pci_functions[i].bdf == fn.bdf)
+        {
+            g_host_pci_functions[i] = fn;
+            return;
+        }
+    }
+    if (g_host_pci_function_count < kHostPciFunctionSlots)
+        g_host_pci_functions[g_host_pci_function_count++] = fn;
 }
 
 void IommuSetDmaAliasTopologyBusyForHostTest(bool busy)

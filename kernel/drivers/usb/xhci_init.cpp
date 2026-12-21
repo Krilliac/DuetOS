@@ -28,6 +28,7 @@
 #include "mm/page.h"
 #include "sched/sched.h"
 #include "drivers/input/hid_gamepad.h"
+#include "drivers/iommu/iommu.h"
 #include "drivers/pci/pci.h"
 #include "drivers/usb/btusb.h"
 #include "drivers/usb/cdc_ecm.h"
@@ -649,6 +650,17 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
     {
         KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "DBOFF exceeds mapped BAR0 aperture",
                      static_cast<u64>(dboff));
+        return false;
+    }
+
+    // Explicit trusted-driver legacy-identity opt-in under Strict IOMMU
+    // (db:s13:01): self-reported PCI class no longer auto-grants identity at
+    // boot. Only request it after BAR0, capability, handoff, and reset checks
+    // succeed, before allocating/programming DMA rings.
+    if (auto leg_r = ::duetos::drivers::iommu::IommuRequestLegacyIdentity(0u, h.bus, h.device, h.function, "xhci");
+        !leg_r.has_value())
+    {
+        arch::SerialWrite("[xhci] IOMMU legacy-identity request refused, skipping\n");
         return false;
     }
 

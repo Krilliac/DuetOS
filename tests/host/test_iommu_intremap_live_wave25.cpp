@@ -1356,26 +1356,28 @@ void TestAmdViMultiUnitIntrRemapRollback()
         EXPECT_EQ(AmdViQuarantinedIrtFrameCount(), 0u);
     }
 
-    // B. Unit 1 accepts INVALIDATE_DEVTAB_ENTRY but not INVALIDATE_INTERRUPT_TABLE:
-    //    it received a command, so it must be re-flushed too; its ring is still
-    //    full, the re-flush cannot be proven, and the IRT frame is quarantined.
+    // B. Atomic batch reservation (gm:s13:00) + quarantine when re-flush fails:
+    //    Unit 1 only has 1 free slot (head=32) -> the 3-command enable batch is
+    //    rejected atomically (CmdTail stays 0, zero partial enqueue). Giving
+    //    unit 0 exactly 3 free slots (head=64) means unit 0's enable batch fills
+    //    its ring, so rollback cannot re-flush unit 0 and quarantines the IRT.
     {
         ASSERT_TRUE(setup(/*unit1_cmd_head=*/32ULL));
+        WriteU64(mmio0.data(), kRegCmdHead, 64ULL); // 3 free slots on unit 0
         AmdViAttachHostDteTableForHostTest(dte_tab.data(), 64u);
         const AmdViDte snap = dte_tab[kDev];
         auto r = AmdViEnableIntrRemapForDevice(kDev, 256u, /*wait_hw_ready=*/false);
         EXPECT_FALSE(r.has_value());
         EXPECT_EQ(std::memcmp(&dte_tab[kDev], &snap, sizeof(AmdViDte)), 0);
-        EXPECT_EQ(ReadU64(mmio0.data(), kRegCmdTail), 96ULL);
-        EXPECT_EQ(ReadU64(mmio1.data(), kRegCmdTail), 16ULL);
-        EXPECT_EQ(CommandOpcode(ring1.entries[0]), static_cast<u8>(AmdViCmdOpcode::InvalidateDevtabEntry));
+        EXPECT_EQ(ReadU64(mmio0.data(), kRegCmdTail), 48ULL); // 3 enable cmds filled ring; re-flush failed
+        EXPECT_EQ(ReadU64(mmio1.data(), kRegCmdTail), 0ULL);  // atomic reject: zero partial enqueue
         EXPECT_EQ(AmdViQuarantinedIrtFrameCount(), 1u);
         EXPECT_EQ(AmdViLiveIntrRemapTableCount(), 0u);
     }
 
-    // C. Single-unit WithOps: DTE written, INVALIDATE_INTERRUPT_TABLE cannot be
-    //    queued -> DTE restored, devtab re-invalidation attempted, and the caller
-    //    is told the IRT is NOT quiesced.
+    // C. Single-unit WithOps: DTE written, ring has only 1 free slot -> 3-cmd
+    //    flush batch rejected atomically (tail stays 0), DTE restored, re-flush
+    //    also fails, and the caller is told the IRT is NOT quiesced.
     {
         ASSERT_TRUE(setup(/*unit1_cmd_head=*/0ULL));
         alignas(4096) static std::array<AmdViIrte16B, kAmdViDefaultIrteEntries> irt{};
@@ -1397,7 +1399,7 @@ void TestAmdViMultiUnitIntrRemapRollback()
         EXPECT_FALSE(quiesced);
         EXPECT_FALSE(tbl.Initialized());
         EXPECT_EQ(std::memcmp(&dte_tab[kDev], &snap, sizeof(AmdViDte)), 0);
-        EXPECT_EQ(solo.cmd_tail_offset, 16u); // only the first devtab invalidation fit
+        EXPECT_EQ(solo.cmd_tail_offset, 0u); // atomic batch: zero partial enqueue
     }
 
     ResetAllHostState();
