@@ -81,6 +81,25 @@ constinit u64 g_last_len = 0;
 constexpr u16 kNoSavedBrightness = 0xFFFF;
 constinit u16 g_loaded_brightness = kNoSavedBrightness;
 
+// Window rectangles held back for the kept resolution (session_restore.h,
+// SessionRestoreApplyHeldWindows). ApplyOne fills the table; ApplyPayload
+// arms it when the payload also left a saved resolution pending, and
+// otherwise forgets it. While armed the table is read-only:
+//   - FormatPayload (any saver, under g_session_mutex) writes it instead of
+//     the live rectangles;
+//   - the ui-ticker (under CompositorLock) applies it and disarms.
+// The flag is the only shared word, stored last when arming, so neither
+// reader needs the other's lock. ApplyPayload itself runs on the boot thread
+// before the UI tasks exist, or in a self-test under CompositorLock.
+constexpr u32 kHeldWinRoles = static_cast<u32>(drivers::video::ThemeRole::kCount);
+constinit SessionHeldWinRect g_held_win[kHeldWinRoles] = {};
+constinit u8 g_held_win_armed = 0;
+
+bool HeldWinArmed()
+{
+    return __atomic_load_n(&g_held_win_armed, __ATOMIC_ACQUIRE) != 0;
+}
+
 constinit sched::Mutex g_session_mutex = {
     .owner = nullptr, .waiters = {}, .class_id = duetos::sync::kLockClassUnclassified};
 
@@ -281,6 +300,7 @@ void FormatPayload(char* dst, u64 cap, u64* len_out)
     Append(dst, &pos, cap, v::ThemeIdName(v::ThemeCurrentId()));
     Append(dst, &pos, cap, "\n");
 
+    const bool held = HeldWinArmed();
     for (u32 i = 0; i < static_cast<u32>(v::ThemeRole::kCount); ++i)
     {
         const v::WindowHandle h = v::ThemeRoleWindow(static_cast<v::ThemeRole>(i));
@@ -295,6 +315,12 @@ void FormatPayload(char* dst, u64 cap, u64* len_out)
         if (!v::WindowGetBounds(h, &x, &y, &w, &hgt))
         {
             continue;
+        }
+        if (held)
+        {
+            // Not the live rectangle: it is the boot screen's clamp of this
+            // one, and writing it would lose the layout for good.
+            SessionHeldWinOverlay(g_held_win[i], &x, &y, &w, &hgt);
         }
         Append(dst, &pos, cap, "win.");
         AppendU32(dst, &pos, cap, i);
@@ -710,6 +736,13 @@ bool ApplyOne(const char* key, const char* val)
         {
             return false;
         }
+        // Also remembered, in case this payload turns out to carry a kept
+        // resolution the screen is not at yet (ApplyPayload decides). The
+        // move below then only gives a sane layout for the boot screen.
+        if (!HeldWinArmed())
+        {
+            SessionHeldWinRecord(g_held_win[role], axis, num);
+        }
         const v::WindowHandle h = v::ThemeRoleWindow(static_cast<v::ThemeRole>(role));
         if (h == v::kWindowInvalid)
         {
@@ -748,9 +781,29 @@ bool ApplyOne(const char* key, const char* val)
     return false;
 }
 
+void HeldWinForget()
+{
+    __atomic_store_n(&g_held_win_armed, static_cast<u8>(0), __ATOMIC_RELEASE);
+    for (SessionHeldWinRect& r : g_held_win)
+    {
+        r = SessionHeldWinRect{};
+    }
+}
+
 void ApplyPayload(const char* buf, u64 len)
 {
+    HeldWinForget();
     SessionForEachLine(buf, len, [](const char* key, const char* val) { (void)ApplyOne(key, val); });
+    // `display.mode=` comes after the win.* lines in the file, so only now
+    // is it known whether those rectangles were for another screen size.
+    if (apps::settings::SettingsDisplaySavedModeRestorePending())
+    {
+        __atomic_store_n(&g_held_win_armed, static_cast<u8>(1), __ATOMIC_RELEASE);
+    }
+    else
+    {
+        HeldWinForget();
+    }
 }
 
 bool BytewiseEqual(const char* a, u64 la, const char* b, u64 lb)
@@ -1018,7 +1071,32 @@ bool HeldWindowRectsSelfCheck()
             {
                 failed = "a save before the kept resolution is live replaced the saved window position";
             }
+            // Still pending: nothing is applied yet.
+            SessionRestoreApplyHeldWindows();
+            u32 nx = 0;
+            u32 ny = 0;
+            if (failed == nullptr && (!v::WindowGetBounds(win, &nx, &ny, nullptr, nullptr) || nx != 20 || ny != 30))
+            {
+                failed = "held window position applied while the kept resolution was still pending";
+            }
+            // The switch happened (or was given up): the saved position
+            // goes on the screen, and saves follow the live window again.
+            st::SavedDisplayMode settled{};
+            st::SettingsDisplaySavedModeSnapshot(&settled);
+            settled.restore_tries = 0;
+            st::SettingsDisplaySavedModePut(settled);
+            SessionRestoreApplyHeldWindows();
+            if (failed == nullptr && (!v::WindowGetBounds(win, &nx, &ny, nullptr, nullptr) || nx != 60 || ny != 70))
+            {
+                failed = "held window position not applied once the kept resolution settled";
+            }
+            v::WindowMoveTo(win, 20, 30);
+            if (failed == nullptr && (LivePayloadHasLine(x_line) || LivePayloadHasLine(y_line)))
+            {
+                failed = "saves still write the held window position after it was applied";
+            }
 
+            HeldWinForget();
             st::SettingsDisplaySavedModePut(orig);
             v::WindowMoveTo(win, ox, oy);
         }
@@ -1106,6 +1184,41 @@ void SessionRestoreApply()
     {
         KLOG_INFO("session", "applied SESSION.CFG");
     }
+}
+
+void SessionRestoreApplyHeldWindows()
+{
+    namespace v = drivers::video;
+    if (!HeldWinArmed() || apps::settings::SettingsDisplaySavedModeRestorePending())
+    {
+        return;
+    }
+    for (u32 role = 0; role < kHeldWinRoles; ++role)
+    {
+        const SessionHeldWinRect& r = g_held_win[role];
+        const v::WindowHandle h = v::ThemeRoleWindow(static_cast<v::ThemeRole>(role));
+        if (r.have == 0 || h == v::kWindowInvalid)
+        {
+            continue;
+        }
+        // Size first: the move clamps with the size the window then has.
+        // WindowResizeTo reads 0 as "leave this axis".
+        if ((r.have & (kSessionHeldW | kSessionHeldH)) != 0)
+        {
+            v::WindowResizeTo(h, (r.have & kSessionHeldW) != 0 ? r.w : 0u, (r.have & kSessionHeldH) != 0 ? r.h : 0u);
+        }
+        u32 x = 0;
+        u32 y = 0;
+        if ((r.have & (kSessionHeldX | kSessionHeldY)) != 0 && v::WindowGetBounds(h, &x, &y, nullptr, nullptr))
+        {
+            SessionHeldWinOverlay(r, &x, &y, nullptr, nullptr);
+            v::WindowMoveTo(h, x, y);
+        }
+    }
+    // Disarm only: the table is left as it is, because a saver may be in
+    // the middle of reading it. From here on saves write the live rects.
+    __atomic_store_n(&g_held_win_armed, static_cast<u8>(0), __ATOMIC_RELEASE);
+    KLOG_INFO("session", "window layout restored for the kept resolution");
 }
 
 void SessionRestoreSave()

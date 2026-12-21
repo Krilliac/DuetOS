@@ -388,6 +388,9 @@ void UiTickerTask(void*)
         // changed the geometry the new surface holds no frame yet, so
         // whichever branch below owns the screen must paint this tick.
         const bool display_mode_changed = duetos::apps::settings::SettingsDisplayRevertTick();
+        // Window rectangles saved for the kept resolution go on screen once
+        // that resolution is live (one atomic load when none are held).
+        duetos::core::SessionRestoreApplyHeldWindows();
         const duetos::u32 pty_pumped = duetos::apps::terminal::TerminalPumpPtySessions();
         // While the login gate is up the full-screen login
         // panel owns the framebuffer. Repaint it from its
