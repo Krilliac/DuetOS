@@ -10344,6 +10344,37 @@ target_sources(
 )
 target_link_libraries(test_dp_browser_logout_tsan PRIVATE Threads::Threads)
 
+# The navigation worker renders only a buffer it owns, with the fetch token and
+# CompositorLock held after the logout-epoch check (DoFetch's publish block and
+# FetchWorker, lifted), and the real parser keeps no pointer into that buffer.
+add_host_test(browser_fetch_publish)
+target_sources(
+    test_browser_fetch_publish
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/dom.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/entities.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/html.cpp"
+)
+fuvm_extract_span(
+    browser_fetch_publish
+    apps/browser.cpp
+    "    // Everything the worker writes from here to the end of the navigation is"
+    "FetchAndStoreActiveTabFavicon(epoch, effective_url);"
+    browser_fetch_publish_span
+)
+host_kernel_function(browser_fetch_publish apps/browser.cpp "void FetchWorker" browser_fetch_worker)
+
+# AssistantWorker commits its reply only under CompositorLock after the logout
+# epoch check of that same hold.
+add_host_test(browser_assistant_commit)
+fuvm_extract_span(
+    browser_assistant_commit
+    apps/browser.cpp
+    "constexpr u32 kAssistRemotePromptCap"
+    "    sched::SchedExit();\n}"
+    browser_assistant_worker
+)
+
 # L10b (flock-noop): pure fs/locks rules + OFD final-release hook + TSan, plus
 # handler-level DoFlock / DoFcntl / linux_file_locks.cpp compiled verbatim.
 add_host_test(linux_file_locks)
