@@ -9,7 +9,9 @@
 #include "i18n/locale_table.h"
 #include "util/vt_parser.h"
 
-#if !defined(DUETOS_HOST_TEST)
+#if defined(DUETOS_HOST_TEST)
+#include <mutex>
+#else
 #include "drivers/video/app_widgets/app_label.h"
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/chrome_text.h"
@@ -17,6 +19,7 @@
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
 #include "shell/shell.h"
+#include "sync/spinlock.h"
 #endif
 
 namespace duetos::apps::terminal
@@ -162,6 +165,35 @@ struct SessionState
     void* usershell_resize_ctx;
 };
 
+// Leaf lock over every session's grid state: cols / rows, cells, scrollback,
+// scroll offset, cursor, attributes and VT parser. The compositor lock is not
+// enough, because shell output reaches the parser from tasks that do not hold
+// it (ShellSubmit runs unlocked, and console output may come from an IRQ).
+// Hence a spinlock with interrupts off, taken last: nothing is called and no
+// other lock is taken while it is held, so it cannot deadlock with the console
+// mux or a compose. PTY calls and drawing happen outside it.
+#if defined(DUETOS_HOST_TEST)
+std::mutex g_grid_lock;
+class GridGuard
+{
+  public:
+    GridGuard() : m_guard(g_grid_lock) {}
+
+  private:
+    std::lock_guard<std::mutex> m_guard;
+};
+#else
+constinit ::duetos::sync::SpinLock g_grid_lock{};
+class GridGuard
+{
+  public:
+    GridGuard() : m_guard(g_grid_lock) {}
+
+  private:
+    ::duetos::sync::SpinLockGuard m_guard;
+};
+#endif
+
 constinit WindowHandle g_term_window = kWindowInvalid;
 constinit SessionState g_sessions[kMaxTerminalSessions] = {};
 constinit u32 g_active_slot = 0u;
@@ -270,17 +302,25 @@ void RebindTerminalChromeBounds(u32 cx, u32 cy, u32 cw, u32 ch)
 
 // ---- Grid primitives -------------------------------------------
 
-Cell& At(SessionState& s, u32 x, u32 y)
-{
-    return s.grid[y * kMaxCols + x];
-}
-
 void ClearCell(Cell& c)
 {
     c.cp = 0;
     c.attr = 0;
     c.fg = kColorDefault;
     c.bg = kColorDefault;
+}
+
+// Cell (x, y), or a blank throw-away cell when the address is outside the
+// array, so a cursor bug writes nowhere. Under g_grid_lock.
+Cell& At(SessionState& s, u32 x, u32 y)
+{
+    if (x >= kMaxCols || y >= kMaxRows)
+    {
+        static constinit Cell outside{};
+        ClearCell(outside);
+        return outside;
+    }
+    return s.grid[y * kMaxCols + x];
 }
 
 void ClearRow(SessionState& s, u32 y)
@@ -843,6 +883,24 @@ void VtFeed(util::vt::Parser& p, const u8* bytes, u32 len)
 #endif
 }
 
+// Feed a session from a caller that does not hold the grid lock. The chunk
+// bounds the time with interrupts off (a newline scrolls the whole grid) and
+// lets a resize in between; the parser keeps its state across chunks.
+void FeedSession(SessionState& s, const u8* bytes, u32 len)
+{
+    constexpr u32 kFeedChunk = 16;
+    if (bytes == nullptr)
+    {
+        return;
+    }
+    for (u32 at = 0; at < len; at += kFeedChunk)
+    {
+        const u32 left = len - at;
+        const GridGuard guard;
+        VtFeed(s.parser, bytes + at, (left < kFeedChunk) ? left : kFeedChunk);
+    }
+}
+
 void InitSessionParser(SessionState& s)
 {
     util::vt::Callbacks cb = {};
@@ -1058,23 +1116,33 @@ void RefreshTerminalHeader(u32 locale_session_id = g_term_locale_session_id)
 }
 
 #if !defined(DUETOS_HOST_TEST)
-void RecomputeGridSize(SessionState& s, u32 cw, u32 ch)
+// A window tween (minimise, snap) passes through tiny client sizes. Those are
+// not a resize: following them moved the cursor to the top row and sent a PTY
+// one window-size change per frame.
+void RecomputeGridSize(SessionState& s, u32 cw, u32 ch, bool tweening)
 {
-    if (cw < (2 * kPad + kCellW) || ch < (2 * kPad + kCellH))
-    {
-        s.cols = 0;
-        s.rows = 0;
+    if (tweening && s.cols != 0)
         return;
+    {
+        const GridGuard guard;
+        if (cw < (2 * kPad + kCellW) || ch < (2 * kPad + kCellH))
+        {
+            s.cols = 0;
+            s.rows = 0;
+            return;
+        }
+        const u32 cols = (cw - 2 * kPad) / kCellW;
+        const u32 rows = (ch - 2 * kPad) / kCellH;
+        s.cols = (cols > kMaxCols) ? kMaxCols : cols;
+        s.rows = (rows > kMaxRows) ? kMaxRows : rows;
+        if (s.cur_x >= s.cols && s.cols > 0)
+            s.cur_x = s.cols - 1;
+        if (s.cur_y >= s.rows && s.rows > 0)
+            s.cur_y = s.rows - 1;
     }
-    const u32 cols = (cw - 2 * kPad) / kCellW;
-    const u32 rows = (ch - 2 * kPad) / kCellH;
-    s.cols = (cols > kMaxCols) ? kMaxCols : cols;
-    s.rows = (rows > kMaxRows) ? kMaxRows : rows;
-    if (s.cur_x >= s.cols && s.cols > 0)
-        s.cur_x = s.cols - 1;
-    if (s.cur_y >= s.rows && s.rows > 0)
-        s.cur_y = s.rows - 1;
 
+    // cols and rows change only under the compositor lock, which this caller
+    // holds; the PTY call must not run under the grid lock.
     if (s.pty_master.IsValid() && s.cols > 0u && s.rows > 0u)
     {
         const u16 cols16 = static_cast<u16>(s.cols);
@@ -1087,6 +1155,46 @@ void RecomputeGridSize(SessionState& s, u32 cw, u32 ch)
             (void)ForwardPtyWinsize(s, cols16, rows16, xpx, ypx);
         }
     }
+}
+
+// What the window shows now: live grid, or a mix with scrollback. Copied under
+// the grid lock so that painting (slow, takes other locks) runs without it.
+struct ViewportCopy
+{
+    u32 cols;
+    u32 rows;
+    u32 cur_x;
+    u32 cur_y;
+    bool cursor_shown;
+    Cell cells[kMaxRows * kMaxCols];
+};
+
+// Guarded by the compositor lock, which the painter and the clipboard copy
+// both hold. Too large for a kernel stack.
+constinit ViewportCopy g_viewport = {};
+
+const ViewportCopy& CopyViewport(SessionState& s)
+{
+    ViewportCopy& v = g_viewport;
+    const GridGuard guard;
+    v.cols = s.cols;
+    v.rows = s.rows;
+    v.cur_x = s.cur_x;
+    v.cur_y = s.cur_y;
+    // k rows of history on top (the most recent retired row just above the
+    // live section), then live rows 0..rows-1-k. A scrolled-back view hides
+    // the cursor, matching xterm.
+    const u32 k = s.scroll_offset;
+    v.cursor_shown = (k == 0) && s.cur_visible;
+    for (u32 y = 0; y < v.rows; ++y)
+    {
+        const Cell* history = (y < k) ? ScrollbackRow(s, k - y - 1) : nullptr;
+        for (u32 x = 0; x < v.cols; ++x)
+        {
+            v.cells[y * kMaxCols + x] = (history != nullptr) ? history[x] : At(s, x, (y < k) ? y : y - k);
+        }
+    }
+    return v;
 }
 
 void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
@@ -1121,40 +1229,21 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 
     const u32 inner_y = have_chrome ? (cy + kTermHeaderH) : cy;
     const u32 inner_h = have_chrome ? (ch - chrome_band) : ch;
-    RecomputeGridSize(s, cw, inner_h);
+    RecomputeGridSize(s, cw, inner_h, duetos::drivers::video::WindowAnimateActive(g_term_window));
+    // Mid-tween the grid is larger than the client area: draw what fits.
+    const u32 fit_cols = (cw > 2 * kPad) ? (cw - 2 * kPad) / kCellW : 0;
+    const u32 fit_rows = (inner_h > 2 * kPad) ? (inner_h - 2 * kPad) / kCellH : 0;
 
     const u32 grid_x0 = cx + kPad;
     const u32 grid_y0 = inner_y + kPad;
 
-    const u32 k = s.scroll_offset;
-    // Cursor only displays when the viewport is live (k == 0); a
-    // scrolled-back view hides it, matching xterm.
-    const bool cursor_eligible = (k == 0) && s.cur_visible;
-    for (u32 y = 0; y < s.rows; ++y)
+    const ViewportCopy& v = CopyViewport(s);
+    for (u32 y = 0; y < v.rows && y < fit_rows; ++y)
     {
         const u32 row_y = grid_y0 + y * kCellH;
-        // Resolve the cell source for this viewport row. With
-        // k == 0 the entire viewport is the live grid. With k > 0
-        // viewport rows 0..k-1 are drawn from the scrollback ring
-        // (deepest history at the top, most recent retired row
-        // just above the live section); rows k..rows-1 come from
-        // live grid rows 0..rows-1-k.
-        const Cell* row_src = nullptr;
-        u32 grid_y = 0;
-        if (y < k)
+        for (u32 x = 0; x < v.cols && x < fit_cols; ++x)
         {
-            const u32 lines_back = k - y - 1;
-            row_src = ScrollbackRow(s, lines_back);
-        }
-        else
-        {
-            grid_y = y - k;
-            if (grid_y >= s.rows)
-                continue;
-        }
-        for (u32 x = 0; x < s.cols; ++x)
-        {
-            const Cell& c = row_src ? row_src[x] : At(s, x, grid_y);
+            const Cell& c = v.cells[y * kMaxCols + x];
             const bool has_fg = (c.fg != kColorDefault);
             const bool has_bg = (c.bg != kColorDefault);
             // Bold on a palette-indexed fg promotes 0..7 → 8..15
@@ -1166,10 +1255,7 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
                 fg_idx = static_cast<u8>(fg_idx + 8);
             u32 fg = has_fg ? kPalette[fg_idx] : ((c.attr & kAttrBold) ? ink_default_bold : ink_default);
             u32 bg = has_bg ? kPalette[c.bg] : bg_default;
-            // Cursor lives at grid (cur_x, cur_y); only paint it
-            // when the viewport is live AND we're rendering from
-            // the live grid (row_src == nullptr).
-            const bool is_cursor = cursor_eligible && (row_src == nullptr) && (x == s.cur_x && grid_y == s.cur_y);
+            const bool is_cursor = v.cursor_shown && x == v.cur_x && y == v.cur_y;
             if (c.attr & kAttrReverse)
             {
                 const u32 tmp = fg;
@@ -1212,11 +1298,13 @@ u32 ScrollOffsetMax(const SessionState& s)
 // keystroke snaps the viewport to the live grid, matching xterm.
 void ScrollSnapLive(SessionState& s)
 {
+    const GridGuard guard;
     s.scroll_offset = 0;
 }
 
 void ScrollAdjust(SessionState& s, i32 delta)
 {
+    const GridGuard guard;
     const u32 max_off = ScrollOffsetMax(s);
     i32 next = static_cast<i32>(s.scroll_offset) + delta;
     if (next < 0)
@@ -1234,6 +1322,7 @@ void OnWheel(i32 dz, u8 modifiers)
 {
     SessionState& s = Active();
     const u32 step = (modifiers & duetos::drivers::input::kKeyModShift) ? 1U : ux::kSmoothWheelRowsPerNotch;
+    const GridGuard guard;
     s.scroll_offset = ux::WheelStepBackOffset(s.scroll_offset, ScrollOffsetMax(s), dz, step);
 }
 
@@ -1254,31 +1343,18 @@ void CopyVisibleViewport()
     SessionState& s = Active();
     char out[kWindowClipboardMax + 1];
     u32 out_len = 0;
-    const u32 k = s.scroll_offset;
-    for (u32 y = 0; y < s.rows; ++y)
+    const ViewportCopy& v = CopyViewport(s);
+    for (u32 y = 0; y < v.rows; ++y)
     {
-        const Cell* row_src = nullptr;
-        u32 grid_y = 0;
-        if (y < k)
-        {
-            const u32 lines_back = k - y - 1;
-            row_src = ScrollbackRow(s, lines_back);
-        }
-        else
-        {
-            grid_y = y - k;
-            if (grid_y >= s.rows)
-                continue;
-        }
         // Collect printable ASCII per cell, then strip trailing
         // spaces / NUL cells. This keeps the clipboard payload
         // close to what the user "sees as text" rather than a
         // dense rectangular grid full of padding.
         u32 row_end = 0;
         char row[kMaxCols + 1];
-        for (u32 x = 0; x < s.cols; ++x)
+        for (u32 x = 0; x < v.cols; ++x)
         {
-            const Cell& c = row_src ? row_src[x] : At(s, x, grid_y);
+            const Cell& c = v.cells[y * kMaxCols + x];
             char ch = (c.cp == 0) ? ' ' : CpToAscii(c.cp);
             row[x] = ch;
             if (ch != ' ')
@@ -1310,7 +1386,7 @@ void MuxSinkCallback(duetos::drivers::video::ConsoleSessionId /*sid*/, const cha
     {
         return;
     }
-    VtFeed(s->parser, reinterpret_cast<const u8*>(data), len);
+    FeedSession(*s, reinterpret_cast<const u8*>(data), len);
 }
 
 #if !defined(DUETOS_HOST_TEST)
@@ -1332,10 +1408,10 @@ void SeedFromConsole(SessionState& s)
         {
             const char ch = duetos::drivers::video::ConsoleShellCharAt(r, c);
             const u8 byte = static_cast<u8>(ch);
-            VtFeed(s.parser, &byte, 1);
+            FeedSession(s, &byte, 1);
         }
         const u8 nl[] = {'\r', '\n'};
-        VtFeed(s.parser, nl, 2);
+        FeedSession(s, nl, 2);
     }
 }
 #endif // !defined(DUETOS_HOST_TEST)
@@ -1588,6 +1664,7 @@ bool TerminalFeedArrow(u16 keycode)
     if (keycode == duetos::drivers::input::kKeyHome)
     {
         // Jump to oldest available scrollback line.
+        const GridGuard guard;
         s.scroll_offset = ScrollOffsetMax(s);
         return true;
     }
@@ -1608,21 +1685,24 @@ void TerminalCopyVisibleViewport()
 
 void TerminalFeedBytes(const u8* bytes, u32 len)
 {
-    VtFeed(Active().parser, bytes, len);
+    FeedSession(Active(), bytes, len);
 }
 
 void TerminalClearScreen()
 {
     SessionState& s = Active();
+    const GridGuard guard;
     ClearAll(s);
     s.cur_x = 0;
     s.cur_y = 0;
-    ScrollSnapLive(s);
+    s.scroll_offset = 0;
 }
 
 void TerminalReset()
 {
-    ResetSessionState(Active());
+    SessionState& s = Active();
+    const GridGuard guard;
+    ResetSessionState(s);
 }
 
 void TerminalResetForLogout()
@@ -1641,6 +1721,7 @@ void TerminalResetForLogout()
         // PTY-backed program.
         if (s.pty_master.IsValid() || s.usershell_attached || s.usershell_slave.IsValid())
             ClearPtyBinding(s, /*close_if_owned=*/true);
+        const GridGuard guard;
         // Volatile byte stores: the compiler may not drop the scrub as dead,
         // and the ring/parser buffers (not only their counters) are wiped.
         volatile u8* grid = reinterpret_cast<volatile u8*>(s.grid);
@@ -2152,6 +2233,7 @@ u32 TerminalSnapshotRecentLines(char* out_buf, u32 max_lines, u32 line_stride)
 #endif
     }
 
+    const GridGuard guard;
     // Live grid has rows [0 .. active_rows-1] plus scrollback_count retired rows.
     const u32 active_rows = (s.cur_y + 1u <= s.rows) ? (s.cur_y + 1u) : s.rows;
     const u32 total_avail = s.scrollback_count + active_rows;
@@ -2212,6 +2294,7 @@ u32 TerminalCommandCount()
 bool TerminalGetCursor(u32* out_col, u32* out_row)
 {
     const SessionState& s = Active();
+    const GridGuard guard;
     if (s.rows == 0u || s.cols == 0u)
     {
         return false;
@@ -2281,8 +2364,11 @@ duetos::drivers::video::ConsoleSessionId TerminalCreateSession(const char* name)
     s.cols = (cur.cols > 0u) ? cur.cols : duetos::drivers::video::kConsoleCols;
     s.rows = (cur.rows > 0u) ? cur.rows : kMaxRows;
     s.cur_visible = true;
-    InitSessionParser(s);
-    ResetSessionState(s);
+    {
+        const GridGuard guard;
+        InitSessionParser(s);
+        ResetSessionState(s);
+    }
     (void)duetos::drivers::video::ConsoleMuxRegisterSink(sid, &MuxSinkCallback, &s);
     return sid;
 }
@@ -2377,7 +2463,7 @@ bool TerminalFeedBytesSession(duetos::drivers::video::ConsoleSessionId sid, cons
     {
         return false;
     }
-    VtFeed(g_sessions[slot].parser, bytes, len);
+    FeedSession(g_sessions[slot], bytes, len);
     return true;
 }
 
@@ -2541,15 +2627,18 @@ bool TerminalResizeSession(duetos::drivers::video::ConsoleSessionId sid, duetos:
     SessionState& s = g_sessions[slot];
     const u32 clamped_cols = (cols > kMaxCols) ? kMaxCols : cols;
     const u32 clamped_rows = (rows > kMaxRows) ? kMaxRows : rows;
-    s.cols = clamped_cols;
-    s.rows = clamped_rows;
-    if (s.cur_x >= s.cols)
     {
-        s.cur_x = s.cols - 1u;
-    }
-    if (s.cur_y >= s.rows)
-    {
-        s.cur_y = s.rows - 1u;
+        const GridGuard guard;
+        s.cols = clamped_cols;
+        s.rows = clamped_rows;
+        if (s.cur_x >= s.cols)
+        {
+            s.cur_x = s.cols - 1u;
+        }
+        if (s.cur_y >= s.rows)
+        {
+            s.cur_y = s.rows - 1u;
+        }
     }
 
     if (s.pty_master.IsValid())
