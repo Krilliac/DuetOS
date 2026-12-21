@@ -568,12 +568,20 @@ constinit char g_cache_busy = 0;
 // Take the cache for one draw, without waiting.
 //
 // Text is drawn under the compositor lock, so in normal operation this
-// always succeeds and costs one exchange. It is here for what that lock
-// cannot cover: a context that draws text without it, or a panic that
-// interrupts a compose and draws afterwards. Such a caller loses the claim
-// and rasterises into the scratch, exactly as every draw did before the
-// cache existed. It never reads a half-built entry and it never waits, so no
-// text path depends on the cache or on a lock to get its glyphs.
+// always succeeds and costs one exchange. Beyond that it covers one case: a
+// draw that starts while another is in progress and never returns to it,
+// which is a panic that interrupts a compose. That draw loses the claim,
+// rasterises into the scratch as every draw did before the cache existed,
+// and neither reads nor changes the cache. So no text path waits on a lock
+// or depends on the cache to get its glyphs.
+//
+// It does NOT make two contexts drawing at the same moment safe. They share
+// the raster scratch (g_glyph_pts, g_edges, g_glyph_cover) unprotected: the
+// loser and the owner overwrite each other's glyph and can read past the
+// point buffer, and the owner copies whatever the scratch holds into the
+// cache, where a damaged glyph stays until fonts are registered again. The
+// same goes for an interrupting draw that does return. Concurrent text
+// draws need CompositorLock().
 class CacheClaim
 {
   public:

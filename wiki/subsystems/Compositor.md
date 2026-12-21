@@ -976,12 +976,20 @@ after that.
   `TtfChromeFontGeneration()`. The next draw sees the change and drops the
   whole cache, so a font loaded into the same storage as an older one is
   never drawn from the older one's entries.
-- **Contexts:** text is drawn under `CompositorLock()`, the login screen
-  included. The cache takes no lock and never waits. A draw claims it with
-  one atomic exchange; a caller that cannot (a context drawing text
-  without the lock, or a panic that interrupted a compose) rasterises into
-  the scratch buffer exactly as before the cache existed. The BSOD and the
-  TTY console draw with the 8x8 ROM font and never reach the TTF code.
+- **Contexts:** text is drawn under `CompositorLock()`, and that lock is
+  what makes it safe: the rasteriser has one unprotected scratch (points,
+  edges, coverage). The cache takes no lock and never waits. A draw claims
+  it with one atomic exchange; a draw that cannot rasterises into the
+  scratch exactly as before the cache existed and neither reads nor
+  changes the cache. That covers a draw which interrupts another and never
+  returns to it: a panic in the middle of a compose.
+  It does **not** cover two contexts drawing text at the same moment
+  without the lock. They overwrite each other's scratch and can read past
+  it, and the owner copies what the scratch holds into the cache, where a
+  damaged glyph stays until fonts are registered again. The boot splash
+  and the first login paint do run without the lock, before the UI tasks
+  exist. The BSOD and the TTY console draw with the 8x8 ROM font and never
+  reach the TTF code.
 - **Output** is byte-identical with and without the cache
   (`tests/host/test_glyph_cache.cpp`, every role size, both weights, the
   fallback faces).
@@ -1053,7 +1061,7 @@ the 32-texel atlas evenly.
 
 | Host test | Covers |
 |---|---|
-| `glyph_cache` | cache through the text entry points with the real fonts |
+| `glyph_cache` | cache through the text entry points with the real fonts; a draw nested inside another stays off the cache |
 | `glyph_cache_unit` | the cache alone: bounds, eviction order, exact bytes across arena wraps |
 | `aa_line_pixels` | `FramebufferDrawLine` / `FramebufferStrokePath` pixels |
 | `aa_arc_pixels` | `FramebufferStrokeArc` against a floating-point model, far-side marks, wallpaper arcs |

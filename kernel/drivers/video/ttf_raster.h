@@ -115,11 +115,15 @@ bool TtfRasterSelfTest();
 ///
 /// Thread affinity: the paint path, under `CompositorLock()`, like every
 /// TTF draw (one shared raster scratch). The cache adds no lock and no
-/// wait: a draw claims it with one atomic exchange, and a caller that
-/// cannot (another context drawing text at the same moment, or a panic
-/// that interrupted a compose) rasterises into the scratch as if there
-/// were no cache. The BSOD and the TTY console use the 8x8 ROM font and
-/// never get here at all.
+/// wait: a draw claims it with one atomic exchange. A draw that cannot,
+/// because it interrupted another one, rasterises into the scratch as if
+/// there were no cache and leaves the cache alone; that is safe only when
+/// it never returns to the draw it interrupted (a panic). The claim does
+/// not protect the scratch. Two contexts drawing text at the same moment
+/// without the lock corrupt each other's glyphs and can read past the
+/// point buffer, and a glyph damaged that way stays in the cache until
+/// fonts are registered again. The BSOD and the TTY console use the 8x8
+/// ROM font and never get here at all.
 bool TtfDrawString(u32 x, u32 y, const char* text, u32 fg, u32 pixel_height);
 
 /// Like `TtfDrawString`, but routes through the caller-supplied
