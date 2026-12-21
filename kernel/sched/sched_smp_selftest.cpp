@@ -214,9 +214,11 @@ struct WakeIdleState
     u64 seq;
     u64 wakee_tid;
     u32 waker_cpu;
-    u32 parked;    // rounds the wakee has announced it is about to block
-    u32 resumed;   // rounds the wakee has come back from
-    u32 elsewhere; // wakes placed on a CPU other than the waker's
+    u32 parked;   // rounds the wakee has announced it is about to block
+    u32 resumed;  // rounds the wakee has come back from
+    u32 choice;   // wakes that found an idle CPU to go to
+    u32 taken;    // of those, the ones placed off the waker's CPU
+    u32 unmarked; // wakes that found an idle CPU placement did not know about
 };
 constinit WakeIdleState g_wake_idle = {};
 
@@ -247,11 +249,17 @@ void WakeIdleWaker(void*)
         {
             asm volatile("pause");
         }
+        u32 marked = 0;
+        u32 halted = 0;
+        SchedIdleCpuSnapshot(&marked, &halted);
         __atomic_fetch_add(&g_wake_idle.seq, 1u, __ATOMIC_ACQ_REL);
-        if (WaitQueueWakeOne(&g_wake_idle.wq) != nullptr &&
-            SchedLastCpuByTid(g_wake_idle.wakee_tid) != g_wake_idle.waker_cpu)
+        const bool woke = WaitQueueWakeOne(&g_wake_idle.wq) != nullptr;
+        const bool moved = SchedLastCpuByTid(g_wake_idle.wakee_tid) != g_wake_idle.waker_cpu;
+        if (woke && halted != 0)
         {
-            ++g_wake_idle.elsewhere;
+            ++g_wake_idle.choice;
+            g_wake_idle.taken += moved ? 1u : 0u;
+            g_wake_idle.unmarked += ((halted & ~marked) != 0) ? 1u : 0u;
         }
         while (__atomic_load_n(&g_wake_idle.resumed, __ATOMIC_ACQUIRE) != round)
         {
@@ -315,12 +323,21 @@ void SchedWakeIdleSelfTest()
         SchedSleepTicks(1);
     }
 
-    // Boot work may fill the other CPUs for a moment, so a majority decides.
-    const bool ok = g_wake_idle.elsewhere * 2 > kWakeRounds;
+    // The rest of the boot may keep every CPU busy, and then staying put is
+    // right: only wakes that had an idle CPU to go to are judged. One in ten
+    // may lose it to another wake between the look and the placement.
+    if (g_wake_idle.choice == 0)
+    {
+        arch::SerialWrite("[sched-wakeidle-selftest] SKIP (no CPU was idle at any wake)\n");
+        return;
+    }
+    const bool ok = g_wake_idle.taken * 10 >= g_wake_idle.choice * 9;
     arch::SerialLineGuard line;
     arch::SerialWrite(ok ? "[sched-wakeidle-selftest] PASS" : "[sched-wakeidle-selftest] FAIL");
     WriteField(" wakes=", kWakeRounds);
-    WriteField(" placed_off_busy_cpu=", g_wake_idle.elsewhere);
+    WriteField(" idle_cpu_available=", g_wake_idle.choice);
+    WriteField(" idle_cpu_taken=", g_wake_idle.taken);
+    WriteField(" idle_cpu_unmarked=", g_wake_idle.unmarked);
     arch::SerialWrite("\n");
 }
 

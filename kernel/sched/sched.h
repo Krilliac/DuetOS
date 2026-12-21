@@ -538,6 +538,12 @@ void Schedule();
 /// Flag set by the timer IRQ (or any preemption source) to request that
 /// the IRQ dispatcher call Schedule() before iretq.
 void SetNeedResched();
+
+/// Last step of every CPU's timer tick: request a scheduler pass if one could
+/// change what the CPU runs (sched_load_policy.h, TickWantsPass). Timer IRQ
+/// context, no locks; reads peers' queue lengths without one, so an answer can
+/// be one tick late.
+void SchedTickRequestPass();
 bool TakeNeedResched(); // read-and-clear
 
 /// Timer IRQ hook. Called exactly once per timer tick from interrupt
@@ -997,6 +1003,13 @@ void SchedApTickSelfTest();
 /// busier peer. Sleeps; needs SMP online (Phase::Userland). Non-panicking;
 /// emits one `[sched-apbalance-selftest] PASS`/`FAIL`/`SKIP` line.
 void SchedApBalanceSelfTest();
+
+/// Which CPUs could take a wake right now, bit N = CPU N, read in one step under
+/// g_sched_lock. `*marked` is the set wake placement uses. `*halted` is worked
+/// out afresh from what each CPU runs and has queued, to check the first
+/// against. A CPU whose queued task was just stolen is halted but not marked
+/// until its next scheduler pass. Diagnostic; both pointers must be non-null.
+void SchedIdleCpuSnapshot(u32* marked, u32* halted);
 
 /// Boot self-test: a task woken by a busy CPU goes to an idle one instead of
 /// waiting behind the waker. Same context and verdict rules as above;

@@ -163,11 +163,53 @@ void TestPickIdleCpu()
     EXPECT_EQ(cores, 0b1110u);
 }
 
+void TestTickWantsPass()
+{
+    // Every combination, against the rule written out the long way.
+    for (u32 bits = 0; bits < 16; ++bits)
+    {
+        const bool idle = (bits & 1) != 0;
+        const bool must_leave = (bits & 2) != 0;
+        const bool local_work = (bits & 4) != 0;
+        const bool peer_work = (bits & 8) != 0;
+        bool want = false;
+        if (must_leave)
+        {
+            want = true;
+        }
+        if (local_work)
+        {
+            want = true;
+        }
+        if (idle && peer_work)
+        {
+            want = true;
+        }
+        EXPECT_EQ(load::TickWantsPass({idle, must_leave, local_work, peer_work, 1}), want);
+        EXPECT_TRUE(load::TickWantsPass({idle, must_leave, local_work, peer_work, load::kTickSafetyPeriod}));
+    }
+
+    // One task alone on a CPU: the safety pass is all that is left.
+    u32 since = 0;
+    u32 passes = 0;
+    for (u32 tick = 0; tick < 100; ++tick)
+    {
+        ++since;
+        if (load::TickWantsPass({false, false, false, true, since}))
+        {
+            ++passes;
+            since = 0;
+        }
+    }
+    EXPECT_EQ(passes, 100 / load::kTickSafetyPeriod);
+}
+
 } // namespace
 
 int main()
 {
     TestBalanceCadence();
     TestPickIdleCpu();
+    TestTickWantsPass();
     return duetos_host_test::finish_main("sched_load_policy");
 }

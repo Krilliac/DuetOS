@@ -67,7 +67,7 @@ previous `Schedule()` return address (for a resumed task) or
 The IRQ dispatcher's order is fixed:
 
 ```cpp
-handler();                                  // TimerHandler sets need_resched
+handler();                                  // may set need_resched
 if (vector != 0xFF) LapicEoi();             // ack THIS IRQ first
 if (sched::TakeNeedResched()) Schedule();   // may context-switch
 ```
@@ -75,6 +75,27 @@ if (sched::TakeNeedResched()) Schedule();   // may context-switch
 EOI **must** come before `Schedule()`. Otherwise the LAPIC's in-service
 bit for vector 0x20 stays set across the switch, the next timer tick
 on this CPU is suppressed, and the kernel hangs after a single tick.
+
+## When a Tick Enters the Scheduler
+
+Every CPU ticks at 100 Hz, but a tick asks for a scheduler pass only if
+the pass could change what the CPU runs (`SchedTickRequestPass`, rule in
+`load::TickWantsPass`, `kernel/sched/sched_load_policy.h`):
+
+- a task is queued on this CPU, so tasks that share a CPU still take
+  turns every tick;
+- this CPU is idle and a task is queued on another one, which it may
+  steal;
+- the current task may not go on here: suspended, quiesced for a fork,
+  moved off this CPU by its affinity, or this CPU is parking for S3;
+- `kTickSafetyPeriod` (10) ticks went by without a pass. This bounds the
+  delay if a wake is ever queued without a reschedule request.
+
+MLFQ demotion, SCHED_RR expiry, the RT budget and the CPU-time budget
+request their own pass. A pass that finds nothing queued keeps the
+current task instead of switching to the idle task and back. `SchedYield`
+still lets the idle task in, because kernel code that polls with it
+relies on the CPU resting between two looks.
 
 ## First-run IF=0 Trap
 
@@ -354,8 +375,11 @@ verifies the balancer decision function — same-cluster scoping, margin
 threshold, UP short-circuit. `sched-apbalance-selftest` runs real tasks
 on two APs: every CPU must run a periodic pass and consume a forced one,
 and a busy AP must pull a task from a busier peer.
-`sched-wakeidle-selftest` wakes a task from a busy CPU 20 times and
-counts how often it lands on another one; it SKIPs below 3 CPUs. The pure decisions
+`sched-wakeidle-selftest` wakes a task from a busy CPU 20 times; of the
+wakes that had an idle CPU to go to, 9 in 10 must take it. It SKIPs below
+3 CPUs, or when no CPU was idle at any wake.
+`sched-tickpass-selftest` pins one hog to a CPU and expects almost no
+tick passes, then adds a second and expects an even split. The pure decisions
 are tabled in `tests/host/test_sched_load_policy.cpp`. `smt-placement-selftest` verifies the
 `EffectiveLoad` sibling penalty, that `PickClusterPlacement` prefers a
 fully-idle physical core over an SMT sibling of a busy core, the

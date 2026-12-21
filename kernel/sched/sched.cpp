@@ -1926,6 +1926,19 @@ void SchedPlacementInit()
 namespace
 {
 
+// True when `cur`, running on `self`, has to make room at the next scheduler
+// pass even if nothing else is queued: a boot context that runs only until the
+// first pass, a task suspended or quiesced from another CPU, or one whose
+// affinity no longer includes this CPU. Those fields are written under
+// g_sched_lock; the timer tick reads them without it and catches a missed
+// change one tick later.
+inline bool CurrentMustLeaveCpu(const Task* cur, const cpu::PerCpu* self)
+{
+    return cur->no_requeue || __atomic_load_n(&cur->suspend_count, __ATOMIC_RELAXED) != 0 ||
+           __atomic_load_n(&cur->fork_quiesce_count, __ATOMIC_RELAXED) != 0 ||
+           ((__atomic_load_n(&cur->affinity_mask, __ATOMIC_RELAXED) >> self->cpu_id) & 1u) == 0;
+}
+
 // `t` (when non-null) lets the placement honor a hard affinity
 // mask — peers the task may not run on are skipped. Callers that
 // don't carry a task (e.g. the SMT self-test) pass nullptr and get
@@ -5036,6 +5049,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
     if (park_self != nullptr)
     {
         ++park_self->sched_counters.entries;
+        park_self->ticks_since_sched_pass = 0;
     }
     const u32 local_normal_before_pop = (park_self != nullptr) ? park_self->runq_normal_len : 0u;
     const bool is_s3_ap_parking = (park_self != nullptr && park_self->cpu_id != 0 && arch::SmpApShouldParkForS3());
@@ -5082,6 +5096,24 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags, bool is_yield)
             }
             idle->state = TaskState::Ready;
             next = idle;
+        }
+    }
+
+    // Nothing else is queued here and the current task may go on: keep it. The
+    // pop below would hand back this CPU's idle task, and a task alone on a CPU
+    // would then lose every other tick to it. A yield does let the idle task
+    // in: callers that poll with SchedYield count on the CPU resting between
+    // two looks.
+    if (next == nullptr && !is_yield && !is_s3_ap_parking && park_self != nullptr && park_self->runq_normal_len == 0)
+    {
+        Task* cur = Current();
+        if (cur->state == TaskState::Running && cur->priority != TaskPriority::Idle &&
+            !CurrentMustLeaveCpu(cur, park_self))
+        {
+            cur->linux_rt_rr_expired = false;
+            NoteCpuRuns(park_self, /*normal_task=*/true, /*accepts_wakes=*/false);
+            sync::SpinLockRelease(g_sched_lock, lock_flags);
+            return;
         }
     }
 
@@ -6163,6 +6195,36 @@ static inline void ChargeTaskCpuTick(Task* cur)
         __atomic_fetch_or(&cur->user_work_pending, kTaskUserWorkTimers, __ATOMIC_RELAXED);
 }
 
+void SchedTickRequestPass()
+{
+    cpu::PerCpu* self = cpu::CurrentCpu();
+    if (self == nullptr)
+    {
+        SetNeedResched();
+        return;
+    }
+    const Task* cur = self->current_task;
+    load::TickView view = {};
+    view.idle = (cur != nullptr && cur->priority == TaskPriority::Idle);
+    view.must_leave = (cur == nullptr) || CurrentMustLeaveCpu(cur, self) || arch::SmpApShouldParkForS3();
+    view.local_work = (__atomic_load_n(&self->runq_normal_len, __ATOMIC_RELAXED) != 0);
+    if (view.idle && !view.local_work)
+    {
+        const u32 limit = arch::SmpCpuIdLimit();
+        for (u32 i = 0; i < limit && !view.peer_work; ++i)
+        {
+            const cpu::PerCpu* peer = (i == self->cpu_id) ? nullptr : arch::SmpGetPercpu(i);
+            view.peer_work = (peer != nullptr && __atomic_load_n(&peer->runq_normal_len, __ATOMIC_RELAXED) != 0);
+        }
+    }
+    view.ticks_since_pass = ++self->ticks_since_sched_pass;
+    if (load::TickWantsPass(view))
+    {
+        ++self->sched_counters.tick_entries;
+        SetNeedResched();
+    }
+}
+
 // Active-balance step of the timer tick, run by EVERY CPU: from OnTimerTick on
 // the boot CPU and from OnApTimerTick on the others. The pass pulls work toward
 // the CPU it runs on, so a CPU that never ran it never got help from the
@@ -6228,8 +6290,11 @@ void OnApTimerTick()
         {
             core::Process* proc = cur->process;
             const core::AuthorizationActionResult charge = core::ProcessChargeExecutionTicks(proc, 1);
-            if (!charge.resolved || charge.action == core::AuthorizationAction::TickBudgetExceeded)
-                (void)PublishKillIntent(cur, KillReason::TickBudget, 1);
+            if ((!charge.resolved || charge.action == core::AuthorizationAction::TickBudgetExceeded) &&
+                PublishKillIntent(cur, KillReason::TickBudget, 1))
+            {
+                SetNeedResched();
+            }
         }
     }
     // Report this AP's quiescent state to per-CPU RCU grace-period tracking.
@@ -6251,11 +6316,9 @@ void OnApTimerTick()
         }
     }
     BalanceOnTick(__atomic_load_n(&g_tick_now, __ATOMIC_RELAXED));
-    // Request preemption on this CPU. The whole point of the AP tick:
-    // tasks here are now time-sliced instead of running until they
-    // block. The IRQ dispatcher's post-EOI check calls Schedule().
-    ++cpu::CurrentCpu()->sched_counters.tick_entries;
-    SetNeedResched();
+    // Time-slice this CPU's tasks. The IRQ dispatcher's post-EOI check calls
+    // Schedule() if this asks for a pass.
+    SchedTickRequestPass();
 }
 
 // Boot self-test for OnApTimerTick's per-CPU accounting. Runs the tick
@@ -6293,6 +6356,9 @@ void SchedApTickSelfTest()
     const u64 before_self = self->sched_total_ticks;
     const bool prev_resched = self->need_resched;
     self->need_resched = false; // prove OnApTimerTick sets it
+    // This task may be alone on the CPU, where a tick asks for nothing. Make
+    // the safety pass due so that one has to be requested.
+    self->ticks_since_sched_pass = load::kTickSafetyPeriod;
 
     OnApTimerTick();
 
@@ -6396,7 +6462,6 @@ void OnTimerTick(u64 now_ticks)
         }
     }
 
-    bool woke_any = false;
     {
         sync::SpinLockGuard guard(g_sched_lock);
         while (g_sleep_head != nullptr && TickReached(now_ticks, g_sleep_head->wake_tick))
@@ -6446,7 +6511,6 @@ void OnTimerTick(u64 now_ticks)
             // interactive boost back to the task's base priority band.
             MlfqBoostOnVoluntaryWakeLocked(woken);
             RunqueueOrSuspendPush(woken);
-            woke_any = true;
         }
         // Bounded per-CPU starvation-aging sweep on the BSP's demotable bands
         // (bands 1..3), reusing this g_sched_lock hold.
@@ -6455,16 +6519,8 @@ void OnTimerTick(u64 now_ticks)
             RunqHasDemotableWorkRelaxed(age_cpu))
         {
             sync::SpinLockGuard rq(RunqLockFor(age_cpu));
-            if (AgeRunqueueBandsOn(age_cpu, now_ticks) != 0)
-            {
-                woke_any = true;
-            }
+            (void)AgeRunqueueBandsOn(age_cpu, now_ticks);
         }
-    }
-
-    if (woke_any)
-    {
-        SetNeedResched();
     }
 
     BalanceOnTick(now_ticks);
@@ -7357,6 +7413,23 @@ u32 SchedGetAffinityMask(Task* t)
     // set so callers (the Linux sched_getaffinity thunk) see the
     // CPUs the task can actually land on, not 0xFFFFFFFF.
     return (t->affinity_mask == kAffinityAll) ? OnlineCpuMask() : t->affinity_mask;
+}
+
+void SchedIdleCpuSnapshot(u32* marked, u32* halted)
+{
+    sync::SpinLockGuard guard(g_sched_lock);
+    *marked = g_cpus_idle;
+    *halted = 0;
+    const u32 limit = arch::SmpCpuIdLimit();
+    for (u32 i = 0; i < limit; ++i)
+    {
+        const cpu::PerCpu* p = arch::SmpGetPercpu(i);
+        if (p != nullptr && p->online && p->runq_normal_len == 0 && p->current_task != nullptr &&
+            p->current_task->priority == TaskPriority::Idle)
+        {
+            *halted |= 1u << i;
+        }
+    }
 }
 
 u32 SchedLastCpuByTid(u64 target_tid)

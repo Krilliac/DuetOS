@@ -5,7 +5,8 @@
 /*
  * DuetOS - scheduler load decisions, as pure functions.
  *
- * When a CPU runs its balance pass, and which idle CPU a woken task goes to. No kernel state, no locks, no libc:
+ * When a CPU runs its balance pass, which idle CPU a woken task goes to, and
+ * whether a timer tick has to enter the scheduler. No kernel state, no locks, no libc:
  * sched.cpp feeds these from per-CPU data and tests/host/test_sched_load_policy.cpp
  * drives them with tables.
  */
@@ -91,6 +92,28 @@ constexpr u32 PickIdleCpu(const WakePlacement& w)
         }
     }
     return kNoIdleCpu;
+}
+
+/// Ticks after which a tick enters the scheduler whatever the state says. It
+/// bounds the delay if a wake was ever queued without a reschedule request.
+inline constexpr u32 kTickSafetyPeriod = 10;
+
+/// What a CPU's timer tick sees when it decides about a scheduler pass.
+struct TickView
+{
+    bool idle;            // the CPU runs its idle task
+    bool must_leave;      // the current task may not go on running here
+    bool local_work;      // a task is queued on this CPU
+    bool peer_work;       // a task is queued on some other CPU
+    u32 ticks_since_pass; // ticks since this CPU last entered the scheduler
+};
+
+/// True when a scheduler pass could change what the CPU runs. Queued local work
+/// always counts, so tasks sharing a CPU still take turns every tick. Queued
+/// work elsewhere counts for an idle CPU only: that one may steal it.
+constexpr bool TickWantsPass(const TickView& v)
+{
+    return v.must_leave || v.local_work || (v.idle && v.peer_work) || v.ticks_since_pass >= kTickSafetyPeriod;
 }
 
 } // namespace duetos::sched::load

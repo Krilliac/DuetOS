@@ -430,6 +430,9 @@ struct PerCpu
     // (sched_load_policy.h). Owner CPU only, from its timer tick.
     u64 balance_period_index = 0;
 
+    // Timer ticks since this CPU last entered the scheduler. Owner CPU only.
+    u32 ticks_since_sched_pass = 0;
+
     // Event counts for measurements. See SchedCpuCounters above.
     SchedCpuCounters sched_counters = {};
 
