@@ -11361,3 +11361,39 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
 )
+
+# fx-ticker: clocks driven from the win-timer and ui-ticker threads follow
+# elapsed ticks (WM_TIMER rate, toast, caret, periodic window repaint).
+add_host_test(win_timer_cadence)
+host_kernel_function(win_timer_cadence drivers/video/widget.cpp "u32 FindTimerSlot" wtc_find_timer_slot)
+host_kernel_function(win_timer_cadence drivers/video/widget.cpp "u32 AllocTimerSlot" wtc_alloc_timer_slot)
+host_kernel_function(win_timer_cadence drivers/video/widget.cpp "bool WindowTimerSet" wtc_window_timer_set)
+host_kernel_function(win_timer_cadence drivers/video/widget.cpp "u32 WindowThreadTimerSet" wtc_thread_timer_set)
+host_kernel_function(win_timer_cadence drivers/video/widget.cpp "void WindowTimerTick" wtc_window_timer_tick)
+add_host_test(ui_cadence)
+target_sources(
+    test_ui_cadence
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_label.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_panel.cpp"
+)
+host_kernel_function_optional(ui_cadence drivers/video/widget.cpp "u64 CaretNextDue" uic_caret_next_due)
+host_kernel_function_optional(ui_cadence drivers/video/widget.cpp "bool WindowCaretTick" uic_caret_tick)
+host_kernel_function_optional(ui_cadence drivers/video/widget.cpp "void WindowSetRepaintPeriod" uic_set_repaint_period)
+host_kernel_function_optional(ui_cadence drivers/video/widget.cpp "bool WindowRepaintDue" uic_repaint_due)
+
+# fx-ticker: shell output outside the compositor lock versus a grid resize.
+add_host_test(terminal_grid_race)
+target_compile_definitions(test_terminal_grid_race PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_terminal_grid_race PRIVATE Threads::Threads)
+target_sources(
+    test_terminal_grid_race
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/ime.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/devpts.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tty/pty.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/i18n/locale_table.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/screen_reader.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/accessibility/a11y_compositor.cpp"
+)

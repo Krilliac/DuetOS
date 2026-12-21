@@ -1,0 +1,105 @@
+// Terminal cell grid versus a concurrent resize. The keyboard thread submits a
+// shell line without the compositor lock, so shell output runs through the
+// session's VT parser while a compose resizes the same grid. Checked with the
+// real terminal.cpp: a resize cannot land inside a feed, and a cell address
+// outside the grid never leaves the array.
+#include "host_test_helper.h"
+
+#include "crypto_host_shims.h"
+#include "sync/spinlock.h"
+
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    return IrqFlags{0u};
+}
+void SpinLockRelease(SpinLock&, IrqFlags) {}
+} // namespace duetos::sync
+
+#include "apps/terminal.cpp"
+
+#include <atomic>
+#include <chrono>
+#include <thread>
+
+using namespace duetos;
+using namespace duetos::apps::terminal;
+
+namespace
+{
+
+std::atomic<int> g_stage{0}; // 1 = inside a feed, 2 = the resize returned
+u32 g_rows_before = 0;
+u32 g_rows_after = 0;
+void (*g_real_print)(void*, u32) = nullptr;
+
+// Stands in for "the parser is half way through a buffer".
+void PausingPrint(void* cookie, u32 cp)
+{
+    SessionState& s = StateFromCookie(cookie);
+    if (g_stage.load() == 0)
+    {
+        g_rows_before = s.rows;
+        g_stage.store(1);
+        for (int i = 0; i < 300 && g_stage.load() != 2; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        g_rows_after = s.rows;
+    }
+    g_real_print(cookie, cp);
+}
+
+bool InGrid(const SessionState& s, const Cell& c)
+{
+    const auto at = reinterpret_cast<uintptr_t>(&c);
+    const auto lo = reinterpret_cast<uintptr_t>(&s.grid[0]);
+    return at >= lo && at < lo + sizeof(s.grid);
+}
+
+} // namespace
+
+int main()
+{
+    TerminalInit(0u);
+    SessionState& s = Active();
+    const auto sid = s.session_id;
+    EXPECT_TRUE(TerminalResizeSession(sid, 80, 30, 0, 0));
+
+    // A resize that arrives during a feed waits for the feed.
+    g_real_print = s.parser.cb.print;
+    s.parser.cb.print = &PausingPrint;
+    std::thread feeder([] { TerminalFeedBytes(reinterpret_cast<const u8*>("x"), 1); });
+    while (g_stage.load() == 0)
+        std::this_thread::yield();
+    EXPECT_TRUE(TerminalResizeSession(sid, 10, 2, 0, 0));
+    g_stage.store(2);
+    feeder.join();
+    s.parser.cb.print = g_real_print;
+    std::printf("rows seen by one feed: %u then %u\n", g_rows_before, g_rows_after);
+    EXPECT_TRUE(g_rows_before == 30);
+    EXPECT_TRUE(g_rows_after == 30);
+    EXPECT_TRUE(s.rows == 2);
+
+    // rows - 1 with rows == 0 is the address the race produced.
+    EXPECT_TRUE(InGrid(s, At(s, 0, 0)));
+    EXPECT_TRUE(InGrid(s, At(s, kMaxCols - 1, kMaxRows - 1)));
+    EXPECT_FALSE(InGrid(s, At(s, 0, 0xFFFFFFFFu)));
+    EXPECT_FALSE(InGrid(s, At(s, kMaxCols, 0)));
+
+    // Output and resizes from two threads keep the cursor inside the grid.
+    std::atomic<bool> stop{false};
+    std::thread writer(
+        [&]
+        {
+            const char text[] = "line of shell output that wraps\r\n\x1b[2;5Hmoved\x1b[K\n";
+            while (!stop.load())
+                TerminalFeedBytes(reinterpret_cast<const u8*>(text), sizeof(text) - 1);
+        });
+    for (u32 i = 0; i < 4000; ++i)
+        EXPECT_TRUE(TerminalResizeSession(sid, (i % 2) ? 3 : kMaxCols, (i % 2) ? 1 : kMaxRows, 0, 0));
+    stop.store(true);
+    writer.join();
+    EXPECT_TRUE(s.cur_x < s.cols && s.cur_y < s.rows);
+
+    return duetos_host_test::finish_main("test_terminal_grid_race");
+}
