@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Contract: the first things a person sees on the desktop are wired the way
+they were fixed.
+
+WHY
+    Five defects were visible on the first boot of the default theme, and
+    none of them failed a build, a host test or a smoke boot, because each
+    was "the wrong thing is drawn" rather than "something crashed":
+
+      1. The Start button and Ctrl+Esc opened the classic popup menu (ALL
+         CAPS rows, no search, typing did nothing) on every theme that is
+         not Duet Aero. They must open the Duet start menu, whose actions
+         go through the Quick Launcher's executor and its input-line rule.
+      2. Context menus: labels sat on the separator lines (a fixed offset
+         under a TTF baseline), square corners, ALL CAPS, no shortcut
+         column. The popup must centre on the font's cap height, follow
+         the theme radius, and kernel-authored labels must be sentence case.
+      3. The dock: a rectangular 6 px shadow strip above a rounded island,
+         a gloss band with square ends, 1 px outline icons. The island
+         must take a rounded shadow, a gloss clipped to its outline, and
+         the shared 2 px icon set.
+      4. "FPS" in the dock and the Kernel gadget showed 0.4 to 7 (the
+         desktop repaints on change) and read as a broken machine. Neither
+         may show a frame rate.
+      5. The wallpaper's hex-dump band ran under the desktop icons and read
+         as stray debug text. It must not be painted.
+
+    The behaviour is proven by tests/host/test_duet_start_menu.cpp,
+    test_shell_chrome_layout.cpp and test_l07_overlay_line.cpp and by live
+    screenshots; this script is the cheap static guard that the kernel
+    still calls those pieces, and it runs without a build.
+
+USAGE
+    python3 tools/test/test-shell-first-impression-contract.py [--root DIR]
+
+EXIT
+    0 every check holds, 1 otherwise (each failure is printed).
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def strip_comments(src: str) -> str:
+    """Drop // and /* */ comments, keeping string and char literals."""
+    out = []
+    i = 0
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if c == '"' or c == "'":
+            j = i + 1
+            while j < n and src[j] != c:
+                j += 2 if src[j] == "\\" else 1
+            out.append(src[i : j + 1])
+            i = j + 1
+        elif src.startswith("//", i):
+            j = src.find("\n", i)
+            i = n if j < 0 else j
+        elif src.startswith("/*", i):
+            j = src.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def function_body(src: str, signature: str) -> str | None:
+    """Text of the column-0 function that starts with `signature`."""
+    start = src.find("\n" + signature)
+    if start < 0:
+        return None
+    end = src.find("\n}\n", start)
+    return src[start:] if end < 0 else src[start : end + 3]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root", type=Path, default=ROOT)
+    root = ap.parse_args().root
+
+    failures: list[str] = []
+
+    def need(cond: bool, msg: str) -> None:
+        if not cond:
+            failures.append(msg)
+
+    def code(rel: str) -> str:
+        path = root / rel
+        if not path.is_file():
+            failures.append(f"{rel}: file missing")
+            return ""
+        return strip_comments(path.read_text(encoding="utf-8"))
+
+    boot = code("kernel/core/boot_tasks.cpp")
+    menu = code("kernel/drivers/video/menu.cpp")
+    taskbar = code("kernel/drivers/video/taskbar.cpp")
+    gadgets = code("kernel/drivers/video/desktop_gadgets.cpp")
+    aurora = code("kernel/drivers/video/wallpaper_aurora.cpp")
+    files = code("kernel/apps/files.cpp")
+    duet = code("kernel/drivers/video/duet_start_menu.cpp")
+
+    # --- 1. start menu routing ------------------------------------------
+    toggle = function_body(boot, "void StartMenuToggleLocked(")
+    need(toggle is not None, "boot_tasks.cpp: StartMenuToggleLocked() is gone")
+    if toggle is not None:
+        need("DuetStartMenuOpen()" in toggle, "StartMenuToggleLocked does not open the Duet start menu")
+        need("AeroStartMenuToggle(" in toggle, "StartMenuToggleLocked lost the Duet Aero start menu")
+        need(re.search(r"(?<![A-Za-z])MenuOpen\(", toggle) is None, "StartMenuToggleLocked opens the classic popup")
+    need(
+        "StartMenuRebuildAndOpen" not in boot and "g_start_menu_root" not in boot,
+        "boot_tasks.cpp: the classic popup start menu is back",
+    )
+    # Both entry points share the one toggle.
+    need(len(re.findall(r"\bStartMenuToggleLocked\(\);", boot)) == 2, "Start button and Ctrl+Esc must both call StartMenuToggleLocked()")
+    kbd = boot[boot.find("DuetStartMenuFeedKey(") :]
+    need(kbd.startswith("DuetStartMenuFeedKey("), "boot_tasks.cpp: the kbd reader does not feed the Duet start menu")
+    for probe, what in (
+        ("DuetStartMenuFeedChar(", "typing"),
+        ("DuetStartMenuTakePendingAction()", "the pending action"),
+        ("DuetStartMenuNeedsRemoteLine()", "the input-line mark"),
+        ("DuetStartMenuHandleMouse(cx, cy, true)", "the click"),
+        ("DuetStartMenuHandleMouse(cx, cy, false)", "the hover"),
+        ("DuetStartMenuWheel(", "the wheel"),
+    ):
+        need(probe in boot, f"boot_tasks.cpp: the Duet start menu is not wired for {what} ({probe})")
+    # Its actions run through the launcher's line-binding helper, never
+    # straight into the executor.
+    need(
+        "ExecuteQuickLaunchActionOnItsLine(duet_start_mouse_action, duet_start_mouse_remote);" in boot,
+        "boot_tasks.cpp: a Duet start menu click does not run on its line",
+    )
+    need(
+        re.findall(r"\bExecuteQuickLaunchAction\(([^)]*)\);", boot) == ["act"],
+        "ExecuteQuickLaunchAction is called outside its OnItsLine helper",
+    )
+    need("DuetStartMenuRedraw();" in (function_body(menu, "void MenuRedraw(") or ""), "menu.cpp: MenuRedraw does not paint the Duet start menu")
+    need("ShellIconDraw(" in duet and "ChromeTextCenterY(" in duet, "duet_start_menu.cpp: no app icons / no metric text centring")
+    need("FramebufferApplyBackdropBlur(" in duet and "RenderSoftShadowRounded(" in duet, "duet_start_menu.cpp: not styled as a Duet glass surface")
+
+    # --- 2. context menus -----------------------------------------------
+    need("ChromeTextCenterY(" in menu, "menu.cpp: rows are not centred on the font's cap height")
+    need("kTextOffsetY" not in menu, "menu.cpp: the fixed text offset is back")
+    need("RenderSoftShadowRounded(" in menu and "FramebufferFillRoundRect(" in menu, "menu.cpp: the panel is not rounded with the theme")
+    need("MenuCornerRadius(ThemeCurrent().surface_radius)" in menu, "menu.cpp: the corner radius does not come from the theme")
+    need("MenuSplitLabel(" in menu, "menu.cpp: no right-aligned shortcut column")
+    for probe, what in (("is_disabled", "disabled"), ("open_row", "submenu-open"), ("hover_fill", "hover")):
+        need(probe in menu, f"menu.cpp: no {what} row state")
+
+    def shouting_labels(src: str) -> list[str]:
+        found = []
+        for m in re.finditer(r'\{"((?:[^"\\]|\\.)*)",\s*[A-Za-z0-9_:]+,\s*(?:0|[A-Za-z_:| ]+),\s*nullptr,\s*0\}', src):
+            label = m.group(1).split("\\t")[0]
+            letters = [c for c in label if c.isalpha()]
+            if len(letters) >= 2 and not any(c.islower() for c in letters):
+                found.append(label)
+        return found
+
+    for rel, src in (("kernel/core/boot_tasks.cpp", boot), ("kernel/apps/files.cpp", files)):
+        loud = shouting_labels(src)
+        need(not loud, f"{rel}: ALL CAPS menu labels {loud[:6]}")
+    need(re.search(r'\{"[A-Z][a-z][^"]*",\s*\d+, 0, nullptr, 0\}', boot) is not None, "boot_tasks.cpp: no menu tables found (label check ran on nothing)")
+    need(re.search(r'\{"[A-Z][a-z][^"]*",\s*\d+, 0, nullptr, 0\}', files) is not None, "files.cpp: no menu tables found (label check ran on nothing)")
+    need(re.search(r'\{"[^"]*\\t(?:Ctrl|Alt|F\d)[^"]*",', boot) is not None, "boot_tasks.cpp: no menu row carries a shortcut")
+
+    # --- 3. the dock ------------------------------------------------------
+    redraw = function_body(taskbar, "void TaskbarRedraw(") or ""
+    need(redraw != "", "taskbar.cpp: TaskbarRedraw() not found")
+    need(
+        re.search(r"RenderSoftShadowRounded\([^;]*bar_radius\);", redraw, re.S) is not None,
+        "taskbar.cpp: the island's shadow does not follow its rounding",
+    )
+    strip = re.search(r"RenderSoftShadow\(static_cast<i32>\(bar_x\), static_cast<i32>\(g_y\) - 6", redraw)
+    if strip is not None:
+        before = redraw[: strip.start()]
+        need(
+            before.rstrip().endswith("{") and "else if (g_y >= 6U" in before[-200:],
+            "taskbar.cpp: the 6 px shadow strip is painted for the island too",
+        )
+    need("TaskbarIslandInnerSpan(" in redraw and "TaskbarIslandGlossAlpha(" in redraw, "taskbar.cpp: the gloss wash is not clipped to the island's outline")
+    need("DrawTaskbarGlyph" not in taskbar, "taskbar.cpp: the 1 px outline glyphs are back")
+    need(taskbar.count("ShellIconDraw(") >= 4, "taskbar.cpp: dock and tray icons do not come from the shared icon set")
+
+    # --- 4. no frame rate in the chrome ----------------------------------
+    for rel, src in (("kernel/drivers/video/taskbar.cpp", taskbar), ("kernel/drivers/video/desktop_gadgets.cpp", gadgets)):
+        need("RenderFps" not in src, f"{rel}: samples the present rate")
+        need(re.search(r'"[^"\n]*\bFPS\b[^"\n]*"', src) is None, f"{rel}: draws an FPS label")
+    need('"MEM"' in taskbar and "MemoryUsedPercent(" in taskbar, "taskbar.cpp: the stats pill shows no memory figure")
+    need("FormatUptime(" in gadgets, "desktop_gadgets.cpp: the Kernel gadget shows no uptime")
+
+    # --- 5. wallpaper hex band -------------------------------------------
+    need("PaintHexBand" not in aurora and "Font8x8Lookup" not in aurora, "wallpaper_aurora.cpp: the hex-dump band is painted again")
+    need(aurora.count("PaintGrid(w, h, pal);") == 2, "wallpaper_aurora.cpp: the grid layer calls moved (check ran on nothing)")
+
+    if failures:
+        for f in failures:
+            print(f"FAIL: {f}")
+        print(f"{len(failures)} check(s) failed")
+        return 1
+    print("PASS: shell first-impression contract")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
