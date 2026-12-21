@@ -528,7 +528,7 @@ __declspec(dllexport) NTSTATUS NtWaitForSingleObject(HANDLE h, BOOL bAlertable, 
      * full value for the syscall; classify only valid positive opaque tokens. */
     if (opaque_kobj && low_tag > 0x200ULL && low_tag < 0x240ULL)
         syscall_num = 26; /* SYS_MUTEX_WAIT */
-    else if (opaque_kobj && low_tag > 0x300ULL && low_tag < 0x340ULL)
+    else if (opaque_kobj && low_tag > 0x300ULL && low_tag < 0x380ULL)
         syscall_num = 33; /* SYS_EVENT_WAIT */
     else if (opaque_kobj && low_tag > 0x500ULL && low_tag < 0x540ULL)
         syscall_num = 53; /* SYS_SEM_WAIT */

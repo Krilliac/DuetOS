@@ -84,7 +84,7 @@ __declspec(dllexport) NTSTATUS NtSignalAndWaitForSingleObject(HANDLE ObjectToSig
                          : "=a"(sig_status)
                          : "a"((long long)27), "D"((long long)ObjectToSignal)
                          : "memory");
-    else if (sig_is_opaque && sig_low_tag > 0x300u && sig_low_tag < 0x340u)
+    else if (sig_is_opaque && sig_low_tag > 0x300u && sig_low_tag < 0x380u)
         __asm__ volatile("int $0x80"
                          : "=a"(sig_status)
                          : "a"((long long)31), "D"((long long)ObjectToSignal)

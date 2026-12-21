@@ -124,6 +124,11 @@ surface:
 - `HandleTableDrain(table)` — used by process tear-down to release
   every live handle.
 
+Win32 handles carry a type band in the low 12 bits (`HandleEncodeTagged`).
+Event handles step by two, so **bit 0 of an event handle is always clear**:
+`OVERLAPPED.hEvent` uses that bit to say "signal, but post no completion
+packet". Any code may therefore clear bit 0 of an `hEvent` to get the handle.
+
 `kHandleInvalid = 0` is reserved so a zeroed `HandleTable` is in the
 "all-empty" state and any code that mistakenly treats `0` as valid
 hits the invalid-handle return path.

@@ -18970,3 +18970,10 @@ Rejected:
 Rejected:
 - A slow periodic re-check as a safety net against a missed signal: it adds idle wakeups and turns a lost-wake bug into an invisible delay. Host test `kwait_multi` waits INFINITE under real concurrency instead, so a missing signal fails it.
 - Building wait-all out of single waits with roll-back: another thread can observe, and be starved by, the partial acquisition.
+
+### Win32 event handles keep bit 0 clear (2026-12-21, a-waits)
+
+- **Decision:** `HandleEncodeTagged` gives the event band (0x300) two values per slot, so event handles run 0x302..0x37E in their low 12 bits and are always even. All other bands keep one value per slot.
+- **Why:** Win32 defines bit 0 of `OVERLAPPED.hEvent` as "do not post a completion packet". With one value per slot, every event in an odd slot looked tagged: its I/O never reached the completion port, and clearing the tag of an even one hit the wrong event.
+- **Rules out:** guessing in user mode whether bit 0 is a tag or part of the handle, and more than 127 event slots in this band (the thread band starts at 0x400).
+- **Revisit when:** `kHandleTableCapacity` grows past 127.

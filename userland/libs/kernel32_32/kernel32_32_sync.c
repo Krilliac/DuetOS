@@ -58,10 +58,13 @@ static Duet32ApcSlot g_apc32_queue[DUET32_APC_QUEUE_SLOTS];
 
 static int duet32_is_kobject_handle(unsigned handle, unsigned tag_base)
 {
+    /* Event handles take two values per slot: bit 0 stays clear for the
+     * OVERLAPPED.hEvent tag (kHandleEventTagBase in the kernel). */
+    const unsigned span = WIN32_HANDLE_CAP_PER_TYPE * (tag_base == 0x300u ? 2u : 1u);
     const unsigned low_tag = handle & DUET_KOBJECT_TAG_MASK;
     const unsigned generation = handle >> 12;
     return handle != 0 && handle <= DUET_KOBJECT_POSITIVE_MAX && generation != 0 && low_tag > tag_base &&
-           low_tag < tag_base + WIN32_HANDLE_CAP_PER_TYPE;
+           low_tag < tag_base + span;
 }
 
 static inline unsigned duet32_tid(void)

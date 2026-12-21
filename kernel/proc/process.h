@@ -1134,11 +1134,11 @@ struct Process
     // `kobj_handles` (kernel/ipc/) alongside mutexes; the legacy
     // `Win32EventHandle win32_events[]` array was removed at the
     // same time. Its public value carries the unified slot in the low tag
-    // and that slot's generation in the high bits. The cap stays disjoint
-    // from kWin32MutexBase (0x200)
-    // and kWin32ThreadBase (0x400) so CloseHandle / WFMO can
+    // and that slot's generation in the high bits. Event values step by
+    // two (see ipc::kHandleEventTagBase) and stay between kWin32MutexBase
+    // (0x200) and kWin32ThreadBase (0x400), so CloseHandle / WFMO can
     // continue to dispatch by range.
-    static constexpr u64 kWin32EventBase = 0x300;
+    static constexpr u64 kWin32EventBase = ::duetos::ipc::kHandleEventTagBase;
     static constexpr u64 kWin32EventCap = ::duetos::ipc::kHandleTableCapacity;
 
     // Win32 thread table — backs CreateThread. Each slot carries

@@ -819,7 +819,7 @@ __declspec(dllexport) BOOL ReleaseSemaphore(HANDLE h, long releaseCount, long* l
  * WaitForSingleObject — dispatch by opaque handle type tag
  *
  * Mutex low tag (0x201..0x23F)     -> SYS_MUTEX_WAIT (26)
- * Event low tag (0x301..0x33F)     -> SYS_EVENT_WAIT (33)
+ * Event low tag (0x302..0x37E)     -> SYS_EVENT_WAIT (33)
  * Semaphore low tag (0x501..0x53F) -> SYS_SEM_WAIT (53)
  * Thread (0x400..0x43F)   -> SYS_THREAD_WAIT (54)
  * Process, foreign thread, -1, -2 -> SYS_WAIT_MULTI (48)
@@ -840,13 +840,16 @@ __declspec(dllexport) BOOL ReleaseSemaphore(HANDLE h, long releaseCount, long* l
 
 static int duet_is_kobject_handle(unsigned long long handle, unsigned tag_base)
 {
+    /* Event handles take two values per slot: bit 0 stays clear for the
+     * OVERLAPPED.hEvent tag (kHandleEventTagBase in the kernel). */
+    const unsigned span = WIN32_HANDLE_CAP_PER_TYPE * (tag_base == 0x300u ? 2u : 1u);
     unsigned low_tag;
     unsigned generation;
     if (handle == 0 || handle > DUET_KOBJECT_POSITIVE_MAX)
         return 0;
     low_tag = (unsigned)handle & DUET_KOBJECT_TAG_MASK;
     generation = (unsigned)handle >> 12;
-    return generation != 0 && low_tag > tag_base && low_tag < tag_base + WIN32_HANDLE_CAP_PER_TYPE;
+    return generation != 0 && low_tag > tag_base && low_tag < tag_base + span;
 }
 
 #define ERROR_INVALID_HANDLE_ 6UL
