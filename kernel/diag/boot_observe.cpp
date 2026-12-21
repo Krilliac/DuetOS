@@ -356,10 +356,13 @@ void BootReportEmit()
     const u64 total_ms = total_known ? (now - g_boot_first_ms) : 0;
     const char* result_str = BootReportResultString(summary);
     // Measured from the first phase's TSC: the compose happens before the
-    // clocksource is up, so there is no millisecond stamp for it.
+    // clocksource is up, so there is no millisecond stamp for it. The rate is
+    // the LAPIC-timer bring-up's; the timekeeper registers none without an
+    // invariant TSC.
     const u64 first_tsc = g_slots[static_cast<u32>(core::Phase::Earlycon)].enter_tsc;
-    const bool compose_known = first_tsc != 0 && g_first_compose_tsc > first_tsc && time::TscCalibrated();
-    const u64 compose_ms = compose_known ? time::TscToNanos(g_first_compose_tsc - first_tsc) / 1'000'000 : 0;
+    const u64 tsc_khz = arch::TimerTscFrequencyHz() / 1000;
+    const bool compose_known = first_tsc != 0 && g_first_compose_tsc > first_tsc && tsc_khz != 0;
+    const u64 compose_ms = compose_known ? (g_first_compose_tsc - first_tsc) / tsc_khz : 0;
 
     {
         arch::SerialLineGuard guard;
