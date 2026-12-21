@@ -27,6 +27,9 @@ CausalEntry g_prior_ring[kCausalRingCap] = {};
 u32 g_prior_count = 0;
 bool g_installed = false;
 bool g_prior_loaded = false;
+// CausalRingTotal() of the ring state KERNEL.THK holds. 0 is the empty
+// image Install writes. Touched by Install, then by kselfthink only.
+u64 g_written_total = 0;
 
 // Serialisation scratch buffer — header + every live ring entry.
 // Sized once; reused for every flush. Lives in .bss for
@@ -41,6 +44,19 @@ const ::duetos::fs::fat32::Volume* RootVolume()
     return ::duetos::fs::fat32::Fat32Volume(0);
 }
 
+// Put `len` bytes at KERNEL.THK with a verified copy on disk at every
+// moment.
+bool ReplaceOnDisk(const ::duetos::fs::fat32::Volume* vol, const void* buf, u64 len)
+{
+    using ::duetos::fs::fat32::Fat32ReplaceStatus;
+    // A staging copy left by an interrupted replace blocks the next one, and
+    // its bytes are older than the ones in hand.
+    (void)::duetos::fs::fat32::Fat32DeleteAtPath(vol, kStagingPath);
+    const Fat32ReplaceStatus status =
+        ::duetos::fs::fat32::Fat32ReplaceAtPathPreservingOld(vol, kPersistPath, kStagingPath, buf, len);
+    return status == Fat32ReplaceStatus::Committed || status == Fat32ReplaceStatus::CommittedStagingRetained;
+}
+
 // Read the existing KERNEL.THK into g_prior_ring. Best-effort:
 // any failure (no volume, file missing, header invalid, version
 // mismatch, truncated payload) leaves g_prior_count = 0.
@@ -51,7 +67,8 @@ void LoadPriorFromDisk()
         return;
 
     ::duetos::fs::fat32::DirEntry entry = {};
-    if (!::duetos::fs::fat32::Fat32LookupPath(vol, kPersistPath, &entry))
+    if (!::duetos::fs::fat32::Fat32LookupPath(vol, kPersistPath, &entry) &&
+        !::duetos::fs::fat32::Fat32LookupPath(vol, kStagingPath, &entry))
         return;
 
     // Read up to the scratch capacity. Anything larger has been
@@ -133,12 +150,9 @@ void Install()
     }
 
     // Step 2: replace the on-disk file with a fresh-but-empty header
-    // so the periodic flush starts from a known state. Delete first
-    // (FAT32 Fat32CreateAtPath does not implicitly overwrite).
-    (void)::duetos::fs::fat32::Fat32DeleteAtPath(vol, kPersistPath);
-
+    // so the periodic flush starts from a known state.
     DiskHeader empty_hdr = {kPersistMagic, kPersistVersion, 0, 0};
-    (void)::duetos::fs::fat32::Fat32CreateAtPath(vol, kPersistPath, &empty_hdr, sizeof(empty_hdr));
+    (void)ReplaceOnDisk(vol, &empty_hdr, sizeof(empty_hdr));
 
     g_installed = true;
 }
@@ -149,6 +163,11 @@ void Flush()
         return;
     const auto* vol = RootVolume();
     if (vol == nullptr)
+        return;
+
+    // Read before the walk: a record added during it is written next time.
+    const u64 ring_total = CausalRingTotal();
+    if (ring_total == g_written_total)
         return;
 
     // Header first.
@@ -162,9 +181,8 @@ void Flush()
 
     const u64 total_bytes = sizeof(DiskHeader) + ctx.written * sizeof(CausalEntry);
 
-    // Rewrite: delete then create. Same pattern as FixJournalFlush.
-    (void)::duetos::fs::fat32::Fat32DeleteAtPath(vol, kPersistPath);
-    (void)::duetos::fs::fat32::Fat32CreateAtPath(vol, kPersistPath, g_scratch, total_bytes);
+    if (ReplaceOnDisk(vol, g_scratch, total_bytes))
+        g_written_total = ring_total;
 }
 
 bool PriorAvailable()
