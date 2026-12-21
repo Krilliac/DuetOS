@@ -1349,9 +1349,10 @@ HttpError ReadChunkedBody(Reader& r, const HttpRequestSpec& spec, HttpResult* ou
 
 // Drive ONE request/response over `transport`. Fills *out. Returns
 // the parsed error (None on success). Redirect handling lives in the
-// caller (HttpRequest).
-HttpError DoOne(const HttpRequestSpec& spec, bool https, const char* host, u16 port, const char* path,
-                HttpTransport* transport, HttpResult* out)
+// caller (HttpRequest). Not inlined: its 13 KiB of buffers must be off the
+// stack again while HttpRequest connects (TLS, X.509, OCSP) to a redirect.
+[[gnu::noinline]] HttpError DoOne(const HttpRequestSpec& spec, bool https, const char* host, u16 port, const char* path,
+                                  HttpTransport* transport, HttpResult* out)
 {
     out->body_framing_complete = false;
     out->stale_eof_before_status = false;

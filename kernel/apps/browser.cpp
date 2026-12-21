@@ -4695,7 +4695,6 @@ void DoFetch(const char* url_arg)
         }
         else if (action == FetchBodyAction::RefuseUndecodable)
         {
-            g_state.last_fetch_failed = true;
             StatusSet("Unsupported or damaged compressed page");
         }
         else if (action == FetchBodyAction::RefuseTruncatedDownload)
@@ -4705,6 +4704,9 @@ void DoFetch(const char* url_arg)
         }
         if (action != FetchBodyAction::Download)
         {
+            // The status text is drawn on the failure page only, so without
+            // this a refusal would look like nothing happened.
+            g_state.last_fetch_failed = true;
             SaveActiveTabRuntime(active_tab_id);
             duetos::drivers::video::CompositorUnlock();
             mm::KFree(raw);
@@ -4716,6 +4718,7 @@ void DoFetch(const char* url_arg)
         char filename[68]; // room for long filenames (stem 52 + '.' + ext 12 + NUL)
         DeriveDownloadFilename(effective_url, content_type, content_disp, dl_index, filename, sizeof(filename));
         const bool queued = QueueDownloadConfirm(raw, got, filename, epoch, effective_url);
+        g_state.last_fetch_failed = !queued; // shows why the save was refused
         if (!is_history_replay)
             HistoryPush(effective_url);
         SaveActiveTabRuntime(active_tab_id);
