@@ -86,3 +86,114 @@ int dp_u32_chsize_s(int fd, long long size)
 {
     return _chsize_s(fd, size);
 }
+
+int dp_u32_open(const char* path, int oflag)
+{
+    return _open(path, oflag);
+}
+
+int dp_u32_close(int fd)
+{
+    return _close(fd);
+}
+
+int dp_u32_read(int fd, void* buf, unsigned cnt)
+{
+    return _read(fd, buf, cnt);
+}
+
+int dp_u32_write(int fd, const void* buf, unsigned cnt)
+{
+    return _write(fd, buf, cnt);
+}
+
+long long dp_u32_lseek(int fd, long long off, int origin)
+{
+    return _lseek(fd, (long)off, origin);
+}
+
+int dp_u32_remove(const char* path)
+{
+    return remove(path);
+}
+
+int dp_u32_rename(const char* from, const char* to)
+{
+    return rename(from, to);
+}
+
+int dp_u32_stat64(const char* path, void* st)
+{
+    return _stat64(path, st);
+}
+
+int dp_u32_stat64i32(const char* path, void* st)
+{
+    return _stat64i32(path, st);
+}
+
+int dp_u32_fstat64(int fd, void* st)
+{
+    return _fstat64(fd, st);
+}
+
+int dp_u32_fstat64i32(int fd, void* st)
+{
+    return _fstat64i32(fd, st);
+}
+
+void* dp_u32_fopen(const char* path, const char* mode)
+{
+    return fopen(path, mode);
+}
+
+int dp_u32_fclose(void* f)
+{
+    return fclose(f);
+}
+
+unsigned dp_u32_fwrite(const void* p, unsigned n, void* f)
+{
+    return (unsigned)fwrite(p, 1, n, f);
+}
+
+int dp_u32_errno(void)
+{
+    return *_errno();
+}
+
+int dp_u32_snprintf_s(char* buf, unsigned cap, unsigned maxc, const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = __stdio_common_vsnprintf_s(0, buf, cap, maxc, fmt, (void*)0, ap);
+    va_end(ap);
+    return n;
+}
+
+int dp_u32_sprintf_s(char* buf, unsigned cap, const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = __stdio_common_vsprintf_s(0, buf, cap, fmt, (void*)0, ap);
+    va_end(ap);
+    return n;
+}
+
+int dp_u32_swprintf(unsigned short* buf, unsigned cap, const unsigned short* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = __stdio_common_vswprintf(0, buf, cap, fmt, (void*)0, ap);
+    va_end(ap);
+    return n;
+}
+
+int dp_u32_snwprintf_s(unsigned short* buf, unsigned cap, unsigned maxc, const unsigned short* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = __stdio_common_vsnwprintf_s(0, buf, cap, maxc, fmt, (void*)0, ap);
+    va_end(ap);
+    return n;
+}

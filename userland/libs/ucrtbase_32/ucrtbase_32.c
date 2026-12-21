@@ -1373,10 +1373,10 @@ __declspec(dllexport) int _open(const char* path, int oflag, ...)
     if (!ucrt32_norm_path(path, kpath, sizeof(kpath)))
         return -1;
     int create = (oflag & 0x0100) != 0; /* _O_CREAT */
-    int h = create ? duet_syscall2(44 /* SYS_FILE_CREATE */, (ULONG)kpath, 0u)
-                   : duet_syscall2(20 /* SYS_FILE_OPEN */, (ULONG)kpath, 0u);
+    int h = create ? duet_syscall2(44 /* SYS_FILE_CREATE */, (ucrt32_uarg_t)(unsigned long)kpath, 0u)
+                   : duet_syscall2(20 /* SYS_FILE_OPEN */, (ucrt32_uarg_t)(unsigned long)kpath, 0u);
     if (h < 0 && create)
-        h = duet_syscall2(20 /* SYS_FILE_OPEN */, (ULONG)kpath, 0u);
+        h = duet_syscall2(20 /* SYS_FILE_OPEN */, (ucrt32_uarg_t)(unsigned long)kpath, 0u);
     if (h < 0)
     {
         g_errno = 2;
@@ -1415,7 +1415,7 @@ __declspec(dllexport) int _read(int fd, void* buf, unsigned cnt)
         return 0;
     if (g_fd_handles[fd] == 0)
         return -1;
-    return duet_syscall3(21 /* SYS_FILE_READ */, g_fd_handles[fd], (ULONG)buf, cnt);
+    return duet_syscall3(21 /* SYS_FILE_READ */, g_fd_handles[fd], (ucrt32_uarg_t)(unsigned long)buf, cnt);
 }
 
 __declspec(dllexport) int _write(int fd, const void* buf, unsigned cnt)
@@ -1423,10 +1423,10 @@ __declspec(dllexport) int _write(int fd, const void* buf, unsigned cnt)
     if (fd < 0 || fd >= 32 || !buf)
         return -1;
     if (fd == 1 || fd == 2)
-        return duet_syscall3(2 /* SYS_WRITE */, 1u, (ULONG)buf, cnt);
+        return duet_syscall3(2 /* SYS_WRITE */, 1u, (ucrt32_uarg_t)(unsigned long)buf, cnt);
     if (g_fd_handles[fd] == 0)
         return -1;
-    return duet_syscall3(43 /* SYS_FILE_WRITE */, g_fd_handles[fd], (ULONG)buf, cnt);
+    return duet_syscall3(43 /* SYS_FILE_WRITE */, g_fd_handles[fd], (ucrt32_uarg_t)(unsigned long)buf, cnt);
 }
 
 __declspec(dllexport) int _close(int fd)
@@ -1532,7 +1532,7 @@ __declspec(dllexport) int _fstat64(int fd, void* st)
     if (fd >= 3 && g_fd_handles[fd] != 0)
     {
         unsigned sz_pair[2] = {0u, 0u};
-        (void)duet_syscall2(24 /* SYS_FILE_FSTAT */, g_fd_handles[fd], (ULONG)sz_pair);
+        (void)duet_syscall2(24 /* SYS_FILE_FSTAT */, g_fd_handles[fd], (ucrt32_uarg_t)(unsigned long)sz_pair);
         *(unsigned short*)((unsigned char*)st + 6) = 0x81B6u; /* _S_IFREG */
         *(unsigned*)((unsigned char*)st + 24) = sz_pair[0];
         *(unsigned*)((unsigned char*)st + 28) = sz_pair[1];
@@ -1556,7 +1556,7 @@ __declspec(dllexport) int _stat64(const char* path, void* st)
     char kpath[256];
     if (!ucrt32_norm_path(path, kpath, sizeof(kpath)))
         return -1;
-    int attr = duet_syscall1(151 /* SYS_FILE_QUERY_ATTRIBUTES */, (ULONG)kpath);
+    int attr = duet_syscall1(151 /* SYS_FILE_QUERY_ATTRIBUTES */, (ucrt32_uarg_t)(unsigned long)kpath);
     if (attr < 0)
         return -1;
     memset(st, 0, 56);
@@ -1793,7 +1793,7 @@ __declspec(dllexport) int remove(const char* path)
     char kpath[256];
     if (!ucrt32_norm_path(path, kpath, sizeof(kpath)))
         return -1;
-    return duet_syscall1(143 /* SYS_FILE_UNLINK */, (ULONG)kpath) < 0 ? -1 : 0;
+    return duet_syscall1(143 /* SYS_FILE_UNLINK */, (ucrt32_uarg_t)(unsigned long)kpath) < 0 ? -1 : 0;
 }
 
 __declspec(dllexport) int rename(const char* oldp, const char* newp)
@@ -1801,7 +1801,7 @@ __declspec(dllexport) int rename(const char* oldp, const char* newp)
     char ko[256], kn[256];
     if (!ucrt32_norm_path(oldp, ko, sizeof(ko)) || !ucrt32_norm_path(newp, kn, sizeof(kn)))
         return -1;
-    return duet_syscall2(144 /* SYS_FILE_RENAME */, (ULONG)ko, (ULONG)kn) < 0 ? -1 : 0;
+    return duet_syscall2(144 /* SYS_FILE_RENAME */, (ucrt32_uarg_t)(unsigned long)ko, (ucrt32_uarg_t)(unsigned long)kn) < 0 ? -1 : 0;
 }
 
 __declspec(dllexport) char* strerror(int e)
