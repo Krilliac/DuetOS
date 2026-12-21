@@ -131,6 +131,21 @@ set_source_files_properties(
     PROPERTIES COMPILE_OPTIONS "-fno-stack-protector"
 )
 
+# Optimize pure RFC 9106 Argon2id/Blake2b and PBKDF2-HMAC-SHA256 compute TUs in
+# Debug kernel builds (matching tests/host/CMakeLists.txt). Keeps KASAN, UBSan,
+# -fstack-protector-all, KASSERT, and real OD #7 64 MiB / 16 MiB KDF costs active
+# while cutting single-vCPU TCG boot-selftest time back inside CI smoke budgets.
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set_property(SOURCE
+        security/argon2id.cpp
+        security/blake2b.cpp
+        crypto/pbkdf2.cpp
+        crypto/hmac.cpp
+        crypto/sha256.cpp
+        APPEND PROPERTY COMPILE_OPTIONS -O2
+    )
+endif()
+
 # ----------------------------------------------------------------------------
 # Embedded-blob plumbing.
 #
