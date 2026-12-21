@@ -55,7 +55,7 @@ connected through the `WirelessDeviceOps` vtable.
 | [`ccmp.h`](../../kernel/net/wireless/ccmp.h) / `.cpp` | CCMP-128 MPDU protect/unprotect (IEEE 802.11-2020 12.5.3, AES-128-CCM, masked AAD + 13-byte nonce, Annex J KAT) |
 | [`gcmp.h`](../../kernel/net/wireless/gcmp.h) / `.cpp` | GCMP-128 MPDU protect/unprotect (AES-GCM AEAD) for the data plane |
 | [`wnetif.h`](../../kernel/net/wireless/wnetif.h) / `.cpp` | Cipher-selectable 802.3 ↔ 802.11 (CCMP-128 default / GCMP-128) conversion + IP-stack netif binding |
-| [`mock_isp.h`](../../kernel/net/wireless/mock_isp.h) / `.cpp` | Live "mock ISP" `WifiBackendOps` — makes the SSID scannable + joinable on a normal boot, with a pump thread |
+| [`mock_isp.h`](../../kernel/net/wireless/mock_isp.h) / `.cpp` | Live "mock ISP" `WifiBackendOps` — makes the SSID scannable + joinable on a test build or with `mockisp=1`, with a pump thread |
 | [`inventory.h`](../../kernel/net/wireless/inventory.h) / `.cpp` | Hardware inventory — walks PCI + USB NICs to emit a boot-log block |
 | [`wifi_diag.h`](../../kernel/net/wireless/wifi_diag.h) / `.cpp` | Wi-Fi diagnostic ring (state transitions, RX/TX, errors) |
 | [`wifi80211_rust/`](../../kernel/net/wifi80211_rust/) | Rust crate for fixed-shape decoders (see [Rust Subsystems](../tooling/Rust-Subsystems.md)) |
@@ -263,7 +263,9 @@ cannot scan or connect; elevation is required (see
   `wdev` registration are tracked in
   [Roadmap](../reference/Roadmap.md#ath9k_htc--htc-service-negotiation).
 - **Live mock-ISP backend is one WPA2-PSK network.** `mock_isp`
-  registers `WifiBackendOps` at boot so `wifi scan` lists
+  registers `WifiBackendOps` at boot in a test build (boot self-tests on)
+  or with `mockisp=1` on the cmdline (`core/boot_optins.h`), never on a
+  plain release boot; then `wifi scan` lists
   `DuetOS-ISP` and `wifi connect DuetOS-ISP <psk>` runs the real
   4-way handshake + DHCP over CCMP-128 (wrong PSK is rejected). Open /
   multi-SSID live association is a follow-up — the data plane is

@@ -90,6 +90,21 @@ MMU before scheduler context switches
 -> core services before Win32 translator workloads
 ```
 
+## What a release boot does not do
+
+Probe programs, demo listeners and test traffic belong to test builds (boot
+self-tests on: the debug, `debug-fast` and `release-audit` presets). A release
+boot brings the machine up and nothing else. The decisions are pure functions in
+`kernel/core/boot_optins.h`, pinned by `tests/host/test_boot_optins.cpp`.
+
+| Work | Test build | Release build |
+|------|------------|---------------|
+| Probe programs (`hello_native`, `nat_calc`, `nat_sysinfo`, `duet-pkg`, `netd_probe`, `pty_probe`) | autostart | `svc start <name>` |
+| `netd` echo daemon (127.0.0.1:7777) | autostart | `svc start netd`; the service-manifest launch still runs it |
+| Mock `DuetOS-ISP` Wi-Fi backend | on | `mockisp=1` |
+| Live internet probe (DNS, ping, HTTP GET) | bare metal; `netsmoke=force` under a hypervisor | `netsmoke=force` |
+| NIC test broadcast frame | on | off |
+
 ## Boot stack high-VMA alias
 
 The boot stack is mapped twice during early boot — once at the

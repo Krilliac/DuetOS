@@ -24,6 +24,7 @@
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
+#include "core/boot_optins.h"
 #include "core/init.h"
 #include "core/panic.h"
 #include "debug/probes.h"
@@ -48,6 +49,7 @@
 #include "sched/sched.h"
 #include "security/driver_domain.h"
 #include "sync/spinlock.h"
+#include "util/build_config.h"
 
 namespace duetos::drivers::net
 {
@@ -1133,7 +1135,9 @@ bool E1000BringUp(NicInfo& n, u32 iface_index)
     arch::SerialWrite(" mode=poll\n");
     core::CleanroomTraceRecord("e1000", "poll-worker-online", n.device_id, iface_index, worker_generation);
 
-    E1000SelfTestTx(*ctx, n);
+    // A broadcast onto the user's LAN: test builds only.
+    if (core::BootNicTestFrameEnabled(core::kBootSelfTests))
+        E1000SelfTestTx(*ctx, n);
     return true;
 }
 
