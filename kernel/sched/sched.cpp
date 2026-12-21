@@ -354,6 +354,8 @@ struct Task
     // how SchedIdleTicks() can report system-wide idle fraction.
     u64 ticks_run;
     u64 schedin_tick;
+    // Wakes out of Sleeping / Blocked. Written under g_sched_lock.
+    u64 wakeups;
     // User/system split of `ticks_run` for process-backed tasks (Linux
     // utime/stime, CLOCK_THREAD_CPUTIME_ID). A tick is "system" while the
     // task is inside a syscall service scope (`syscall_service_depth` > 0,
@@ -1451,6 +1453,7 @@ inline void MlfqBoostOnVoluntaryWakeLocked(Task* t)
     {
         return;
     }
+    ++t->wakeups; // every genuine wake passes here, and only here
     (void)mlfq::SyncBaseBand(t->mlfq, SchedBandForTask(t));
     (void)mlfq::OnVoluntaryBlockWake(t->mlfq);
     if (t->pi_owned_head != nullptr)
@@ -4044,6 +4047,7 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
     t->stats_process_counted = false;
     t->zombie_queued = false;
     t->ticks_run = 0;
+    t->wakeups = 0;
     t->schedin_tick = 0;
     t->utime_ticks = 0;
     t->stime_ticks = 0;
@@ -9086,6 +9090,7 @@ void EmitTask(const Task* t, SchedEnumCb cb, void* cookie, bool is_running)
     info.wake_tick = t->wake_tick;
     info.stack_size = t->stack_size;
     info.ticks_run = t->ticks_run;
+    info.wakeups = t->wakeups;
     info.owner_pid = (t->process != nullptr) ? t->process->pid : 0;
     info.state = static_cast<u8>(t->state);
     info.priority = static_cast<u8>(t->priority);
@@ -9756,6 +9761,7 @@ core::ErrorCode SchedSnapshotTasksStopped(SchedTaskInfo* out, u32 capacity, u32*
             info.wake_tick = t->wake_tick;
             info.stack_size = t->stack_size;
             info.ticks_run = t->ticks_run;
+            info.wakeups = t->wakeups;
             info.owner_pid = t->process != nullptr ? t->process->pid : 0;
             info.state = static_cast<u8>(t->state);
             info.priority = static_cast<u8>(t->priority);

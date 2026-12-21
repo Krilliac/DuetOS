@@ -11361,3 +11361,5 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
 )
+# a-pollers: per-task wake-up rate table behind the heartbeat's task_wakes_top line (kernel/diag/wake_rate.h).
+add_host_test(wake_rate)

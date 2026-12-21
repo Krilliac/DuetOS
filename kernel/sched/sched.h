@@ -1165,6 +1165,10 @@ struct SchedTaskInfo
     // creation. Divide by `SchedTotalTicks()` for a since-boot
     // CPU-%; a `top`-style periodic delta is built by the shell.
     u64 ticks_run;
+    // Times this task was woken from a sleep or a wait since creation
+    // (timer expiry, explicit wake or cancellation). The heartbeat turns
+    // two snapshots into the per-task idle wake-up rate.
+    u64 wakeups;
     // Owning process's pid, or 0 if this is a kernel-only task
     // (the boot task, idle, workers, the keyboard reader, etc.).
     // Lets `dbg ps` walk SchedEnumerate + dedupe by pid instead of

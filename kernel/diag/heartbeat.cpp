@@ -28,6 +28,7 @@
 #include "diag/perf_profile.h"
 #include "diag/perf_report.h"
 #include "diag/runtime_checker.h"
+#include "diag/wake_rate.h"
 
 namespace duetos::core
 {
@@ -394,6 +395,23 @@ u32 BridgePmuSamplesToProfiler()
     return prof::ProfilerIngestPerfSamples(prof::ProfilerDefaultSession(), g_pmu_bridge_buf, got);
 }
 
+// Per-task wake-ups since the previous beat (heartbeat thread only).
+constinit ::duetos::diag::wake_rate::Table g_wake_rate = {};
+
+void ReportWakeRate()
+{
+    namespace wr = ::duetos::diag::wake_rate;
+    wr::Begin(g_wake_rate);
+    sched::SchedEnumerate([](const sched::SchedTaskInfo& info, void* cookie)
+                          { wr::Feed(*static_cast<wr::Table*>(cookie), info.id, info.name, info.wakeups); },
+                          &g_wake_rate);
+    const u64 total = wr::End(g_wake_rate);
+    char top[192];
+    wr::FormatTop(g_wake_rate, top, sizeof(top));
+    LogWithValue(LogLevel::Info, "kheartbeat", "task_wakes_delta", total);
+    LogWithString(LogLevel::Info, "kheartbeat", "task_wakes_top", "wakes", top);
+}
+
 // One-shot registration of every heartbeat-observed counter into
 // the kstat registry. Called from the first heartbeat beat — the
 // scheduler / heap / frame-allocator surfaces all exist by then
@@ -551,6 +569,7 @@ void RegisterHeartbeatKstats()
         LogWithValue(LogLevel::Info, "kheartbeat", "heap_frees_delta", heap_frees_delta);
         LogWithValue(LogLevel::Info, "kheartbeat", "frames_free", mm::FreeFramesCount());
         LogWithValue(LogLevel::Info, "kheartbeat", "heartbeat_beat_ticks", beat_ticks);
+        ReportWakeRate();
         // Translator overhead snapshot. Match the Info-level kheartbeat
         // telemetry above: emit only when the runtime log threshold allows
         // Info (debug builds or explicit `loglevel i`/`d`), preventing
