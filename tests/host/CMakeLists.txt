@@ -11411,6 +11411,7 @@ host_kernel_function(aa_arc_pixels drivers/video/wallpaper.cpp "void PaintAurora
 add_host_test(field_frame_corners)
 target_sources(test_field_frame_corners PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_input.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/field_frame.cpp"
 )
 
 # fx-aa-glyph: soft-shadow pixels, real shadow.cpp against the baked atlas
