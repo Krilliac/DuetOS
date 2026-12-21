@@ -19006,3 +19006,16 @@ Rejected:
   next disk-touching heartbeat duty would reopen the hole.
 - A timeout on the USB mass-storage session lock alone: it bounds one driver,
   not the detector's dependence on whatever the heartbeat calls.
+
+## 2026-12-21 - PE32 smoke signatures are skipped only on the booted kernel's word (LG-06)
+
+The kernel prints `[pe-compat-smoke] not built: <label>` for an empty fixture
+blob, and `profile-boot-smoke.sh ring3` drops that fixture's lines with a SKIP
+line each, except under `CI` / `GITHUB_ACTIONS`.
+
+Rejected:
+- A marker written by CMake into the build tree: the CI smoke job re-runs
+  `cmake --preset` on a runner without mingw around a prebuilt kernel, so the
+  marker would describe the wrong kernel.
+- Dropping the signatures whenever the host has no mingw: it describes the host
+  running the test, not the kernel under it.

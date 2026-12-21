@@ -17,7 +17,9 @@ sudo apt-get update
 sudo apt-get install -y qemu-system-x86 grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools ovmf
 # PE smoke fixtures: mingw cross-toolchains (otherwise the kernel
 # build emits the smoke PE blobs as _len=0 stubs and ring3-* PE
-# tests can't actually load).
+# tests can't actually load). Without the i686 one the kernel prints
+# "[pe-compat-smoke] not built: <label>" for each PE32 fixture and the ring3
+# smoke profile skips their signatures with a SKIP line (never under CI).
 sudo apt-get install -y gcc-mingw-w64-x86-64 gcc-mingw-w64-i686
 # Linux dynamic-runtime fixtures: musl-gcc builds the dynamically linked
 # test ELF and supplies the loader/libc staged as /lib/ld-musl-x86_64.so.1
