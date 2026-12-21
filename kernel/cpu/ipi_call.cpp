@@ -792,6 +792,7 @@ void IpiCallSelfTest()
         KLOG_WARN_V("cpu/ipi-call", "invocations counter advanced by less than expected", invs_delta);
     }
 
+    arch::SerialLineGuard line;
     arch::SerialWrite("[ipi-call] self-test OK (cpus=");
     WriteHexDecimal(static_cast<u64>(each_hit_cpus));
     arch::SerialWrite(", invocations=");

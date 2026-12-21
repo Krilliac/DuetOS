@@ -1112,6 +1112,7 @@ bool E1000BringUp(NicInfo& n, u32 iface_index)
     n.wireless_fw_state = NicInfo::WirelessFwState::NotApplicable;
     duetos::net::DhcpStart(iface_index);
 
+    arch::SerialLineGuard line;
     arch::SerialWrite("[e1000] online iface=");
     arch::SerialWriteHex(iface_index);
     arch::SerialWrite(" pci=");

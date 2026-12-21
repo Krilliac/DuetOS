@@ -13,7 +13,7 @@ size_t print_fmt(const char* fmt, ...);
 size_t print_int(long v);
 ssize_t duet_stdio_host_write(int fd, const void* buf, size_t len);
 
-static char g_out[256];
+static char g_out[512];
 static size_t g_len;
 static size_t g_cap = sizeof(g_out) - 1u;
 static int g_failures;
@@ -96,7 +96,20 @@ int main(void)
     reset();
     g_cap = 2u;
     r = print_fmt("ab%lu", ULONG_MAX);
-    expect("write failure excluded", r, "ab");
+    expect("write failure excluded", r, "");
+
+    /* Longer than the internal buffer: everything still goes out, in order. */
+    {
+        char long_arg[400];
+        char want[405];
+        memset(long_arg, 'a', sizeof(long_arg) - 1u);
+        long_arg[sizeof(long_arg) - 1u] = '\0';
+        snprintf(want, sizeof(want), "<%s>\n", long_arg);
+        reset();
+        g_cap = sizeof(g_out) - 1u;
+        r = print_fmt("<%s>\n", long_arg);
+        expect("longer than the buffer", r, want);
+    }
 
     /* One write per call: each write is a separate serial line fragment, and
      * another process's output can land between two of them. */

@@ -1200,6 +1200,7 @@ core::Result<AddressSpace*> AddressSpaceCreate(u64 frame_budget)
 
     if (core::SerialTraceEnabled())
     {
+        arch::SerialLineGuard line;
         arch::SerialWrite("[as] created pml4_phys=");
         arch::SerialWriteHex(pml4_frame);
         arch::SerialWrite(" as=");
@@ -4668,6 +4669,7 @@ void AddressSpaceRelease(AddressSpace* as)
 
         if (core::SerialTraceEnabled())
         {
+            arch::SerialLineGuard line;
             arch::SerialWrite("[as] destroying pml4_phys=");
             arch::SerialWriteHex(as->pml4_phys);
             arch::SerialWrite(" regions=");

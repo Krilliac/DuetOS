@@ -436,17 +436,21 @@ bool ExecuteStart(const StartReservation& reservation)
     if (result == StartCommitResult::Failed)
     {
         KLOG_WARN("svc", "service spawn failed");
+        arch::SerialLineGuard line;
         arch::SerialWrite("[svc] ");
         arch::SerialWrite(d.name);
         arch::SerialWrite(" FAILED (load/spawn)\n");
         return false;
     }
 
-    arch::SerialWrite("[svc] ");
-    arch::SerialWrite(d.name);
-    arch::SerialWrite(" pid=");
-    arch::SerialWriteHex(spawn.process.pid);
-    arch::SerialWrite("\n");
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[svc] ");
+        arch::SerialWrite(d.name);
+        arch::SerialWrite(" pid=");
+        arch::SerialWriteHex(spawn.process.pid);
+        arch::SerialWrite("\n");
+    }
     return true;
 }
 
