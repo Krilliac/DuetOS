@@ -56,7 +56,7 @@ filter.
   (`ntfs.h`) resolve and stream regular-file `$DATA` — resident values, plus
   multi-run and sparse non-resident streams of arbitrary size (up to
   `kMaxDataRuns = 32` runs, zero-filling sparse holes and uninitialized tails
-  past `initialized_size`). Compressed and encrypted streams are rejected
+  past `initialized_size`, which may be 0). Compressed and encrypted streams are rejected
   fail-closed.
 - **Per-volume registry.** Up to `kMaxVolumes = 8` volumes; look
   up by index via `NtfsVolumeByIndex`.

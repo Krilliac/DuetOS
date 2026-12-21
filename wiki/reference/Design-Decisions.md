@@ -18992,3 +18992,11 @@ Rejected:
 - Growing a file in chunks under separate lock holds: a grow that fails half-way would be visible to readers.
 - Keeping one lock hold per console write and shortening the syscall's maximum instead: programs would see short writes, and the kernel's own long writes would still block.
 - Dropping the package hash altogether: a service must never start from changed bytes.
+
+### Unwritten file ranges read as zeros on exFAT and NTFS (2026-12-21, DP-17)
+
+exFAT reads stop at ValidDataLength and NTFS reads at the initialized size, also when that is 0; the rest of the file is returned as zeros. An exFAT append zeroes an old unwritten tail on disk before it publishes the new length; growing or shrinking such a file keeps its valid length. `ExfatWriteInPlace` refuses a span past the valid length, because it has no dirent to move that length with. An NTFS record that claims an initialized size but no data size is an empty file.
+
+Rejected:
+- Zeroing the whole unwritten tail when a file grows: a large preallocated file would cost a long write for bytes that already read as zeros.
+- Keeping "0 means unknown" for the NTFS initialized size: the attribute parser always sets it, so the special case only exposed old disk contents.
