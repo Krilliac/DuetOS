@@ -6180,6 +6180,7 @@ AssistantPageContext BuildAssistantPageContext(AssistantLinkItem* outLinks, u32 
     ctx.lastFetchFailed = g_state.last_fetch_failed;
     ctx.renderReady = g_state.render_ready;
     // The tab's committed page, not the URL bar (which may hold half-typed text).
+    // GAP: the source as fetched, not the script-modified DOM -- revisit if pages that build their text in JS matter.
     const PageSource* page = g_pages.Find(ActiveTabHandleId());
     const char* url = (page != nullptr) ? page->url : "";
     ctx.truncated = page != nullptr && page->truncatedKib > 0u;

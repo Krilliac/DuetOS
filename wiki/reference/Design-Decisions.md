@@ -18960,3 +18960,16 @@ Rejected:
 - Keeping the H:4 `0x04` prefix inside `hci_rust`: forced `hci.cpp` to duplicate event parsing because `btusb` and `BtUartHciLink` both deliver transport-stripped event buffers.
 - Leaving `BtUartHciLink` without shared PB START+CONT ACL reassembly: fragmented LE L2CAP PDUs (SMP Public Key, GATT Read Blob) over UART would misroute differently from `btusb`.
 - Registering a stubbed `ath9k_htc` `WirelessDevice` whose `Up` op returns `Unsupported`: would advertise a non-functional interface instead of tracking the HTC/WMI slice honestly in the Roadmap.
+
+### Browser Assistant: per-tab page source, explicit page sharing, narrow omnibox routing (2026-12-21, fx-browser)
+
+- The browser keeps each tab's committed URL and fetched source (`page_source.h`), sized to the page, instead of one shared body buffer.
+- A remote model receives the question only; the page leaves the machine only for a line starting `@page `.
+- The omnibox sends a line to the Assistant only on an explicit prefix or when the whole line is a calculation or conversion.
+- The Docs destination is `wiki/Home.md` on github.com: the repository's GitHub wiki tab is disabled and there is no Pages site.
+
+Rejected:
+- Keeping only a digest per tab: Save needs the source, and a second copy of the text would have to be kept in step with it.
+- Attaching the page to every non-local prompt (the previous behaviour): page text, title and address left the machine without being asked for.
+- Matching command phrases ("shell commands", "page status") in the omnibox without a prefix: they are also ordinary searches.
+- `raw.githubusercontent.com` for Docs: in a VM the Markdown file loaded and painted nothing.

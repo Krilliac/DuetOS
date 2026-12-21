@@ -205,8 +205,18 @@ live `DrawFn` / mouse routing in
   HTTP; type `http://` for a cleartext site. A TLS failure is reported, never
   silently retried over HTTP. Old bookmarks holding a bare host still replay
   through `ParseUrl`'s http default.
+  A typed line goes to the Assistant instead only when it is `?...`,
+  `@page ...`, `ask <calculation or page command>`, `= ...`, or the whole line
+  is a calculation or unit/base conversion (`OmniboxShouldRouteToAssistant`).
+  Dates, ranges, ratios, phone numbers, model names, bare literals and plain
+  command words are searches.
 - **`StartPage`** (`start_page.*`) — the new-tab command-center (wordmark,
-  Ask/URL prompt, dual-accent shortcut tiles).
+  Ask/URL prompt, dual-accent shortcut tiles). Home is `duet://welcome`; Docs
+  is the in-tree wiki on GitHub (`kBrowserDocsUrl`).
+- **`PageStore`** (`page_source.h`) — per-tab committed URL and fetched source.
+  The Assistant, Save and the favicon lookup read the active tab's record, so
+  they follow tab switches and ignore half-typed URL-bar text. Closing a tab or
+  logging out wipes the record.
 - **`tokens.h`** — the "DuetOS touch" motif set (corner radii, soft-shadow
   tiers, dual-accent palette).
 
@@ -214,30 +224,43 @@ live `DrawFn` / mouse routing in
 docked surface overlays the content instead of reflowing it, and the
 drag/snap gesture + ghost preview aren't wired (the `DockSurface` model
 supports both); no real multi-tab engine. The assistant dock now has a
-live v1 backend (see **Assistant dock backend** below); the remaining
-Phase 2 work is the RemoteLlm path + [Privileged-Origin
-Mode](Privileged-Origin.md). Pixel layout is verified by VM screenshot, not
+live v1 backend (see **Assistant dock backend** below). See also
+[Privileged-Origin Mode](Privileged-Origin.md). Pixel layout is verified by VM screenshot, not
 the headless self-tests.
 
 ## Assistant dock backend
 
-The Assistant dock (`✦`) is no longer a placeholder. The backend
-contract is one method —
-[`AssistantRespond`](../../kernel/apps/browser/assistant_backend.h)
-(`assistant_backend.h:20`), which maps a user message to a reply.
-v1 ships a deterministic **LocalHeuristic**
-([`assistant_heuristic.cpp`](../../kernel/apps/browser/assistant_heuristic.cpp)):
-a small fixed intent set plus a graceful catch-all fallback, with no
-external dependency. A reply that begins `navigate:<url>` is an
-**intent** the dock host acts on (it performs the navigation); all
-other replies are display text. The path is CI-testable —
-`AssistantHeuristicSelfTest` (`assistant_heuristic_selftest.cpp`)
-runs the intent set at boot.
+The dock runs an on-device **LocalHeuristic**
+([`assistant_heuristic.cpp`](../../kernel/apps/browser/assistant_heuristic.cpp),
+contract in
+[`assistant_backend.h`](../../kernel/apps/browser/assistant_backend.h)): page
+summary / links / headings / status / error explanation, DuetOS shortcuts and
+commands, a calculator and unit conversions, and `navigate:<url>` intents the
+dock host acts on.
 
-A `RemoteLlm` direction (POST through the privileged `net.fetch`
-executor) exists in the contract but is **inert in v1** — there is
-no secret-store for an API key yet, so the heuristic is the only
-live path.
+- **Page reading.** One bounded pass over the tab's fetched source. Raw-text
+  elements (`script`, `style`, `textarea`, `title`, ...) and comments end only
+  at their own terminator; text is decoded as UTF-8; links resolve like the
+  page loader's and only `http`, `https` and `duet` are listed.
+- **Calculator.** One typed value (64-bit integer, exact fraction, or error)
+  with checked arithmetic; the output form depends only on the final value.
+- **Remote model** ([`assistant_remote.cpp`](../../kernel/apps/browser/assistant_remote.cpp);
+  off unless configured, and nothing in the shipped UI configures it). Only the
+  question is sent. A line starting `@page ` also sends the page's title,
+  address (without userinfo, query or fragment) and an excerpt. The transcript
+  states which was sent. If the request fails, the on-device answer computed
+  from the same page at submit time is shown. Replies are display text only and
+  never navigate.
+
+Tests: `test_browser_assistant_fixes`, `test_apps_browser_wave12`,
+`test_browser_page_store`, `test-browser-assistant-context-contract.py`, and
+`AssistantHeuristicSelfTest` at boot.
+
+Known limits: the summary reads the fetched source, not the script-modified
+DOM. Web engine, seen in a VM on 2026-12-21: a large page opened in a second tab
+painted blank (those tabs get 512 KiB render arenas, the likely cause), and the
+default black text is hard to read on the dark canvas when a page sets no
+background.
 
 ## Known limits (greppable `// GAP:`)
 
