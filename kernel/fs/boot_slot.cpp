@@ -30,7 +30,7 @@ bool IEqRange(const char* a, const u8* b, u64 len)
     return a[i] == '\0';
 }
 
-Slot SlotFromText(const u8* val, u64 len)
+bool ParseSlotStrict(const u8* val, u64 len, bool allow_invalid, Slot* out_slot)
 {
     if (len == 1)
     {
@@ -38,13 +38,239 @@ Slot SlotFromText(const u8* val, u64 len)
         if (c >= 'A' && c <= 'Z')
             c = char(c - 'A' + 'a');
         if (c == 'a')
-            return Slot::kA;
+        {
+            *out_slot = Slot::kA;
+            return true;
+        }
         if (c == 'b')
-            return Slot::kB;
+        {
+            *out_slot = Slot::kB;
+            return true;
+        }
+        if (c == '?' && allow_invalid)
+        {
+            *out_slot = Slot::kInvalid;
+            return true;
+        }
+        return false;
     }
-    if (IEqRange("invalid", val, len) || IEqRange("none", val, len))
-        return Slot::kInvalid;
-    return Slot::kInvalid;
+    if (allow_invalid && (IEqRange("invalid", val, len) || IEqRange("none", val, len)))
+    {
+        *out_slot = Slot::kInvalid;
+        return true;
+    }
+    return false;
+}
+
+void SecureWipe(u8* p, u64 n)
+{
+    volatile u8* vp = p;
+    for (u64 i = 0; i < n; ++i)
+        vp[i] = 0u;
+}
+
+inline u32 Rotr32(u32 x, u32 n)
+{
+    return (x >> n) | (x << (32u - n));
+}
+
+// Self-contained freestanding SHA-256 (FIPS 180-4) and HMAC-SHA256 (RFC 2104)
+// so boot_slot.cpp carries zero extra link dependencies for minimal host tests.
+constexpr u32 kSha256K[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+};
+
+struct Sha256Ctx
+{
+    u32 h[8];
+    u8 block[64];
+    u32 block_len;
+    u64 total_len;
+};
+
+void Sha256Compress(Sha256Ctx* ctx, const u8 blk[64])
+{
+    u32 w[64];
+    for (u32 i = 0; i < 16; ++i)
+    {
+        w[i] = (static_cast<u32>(blk[i * 4u + 0u]) << 24u) | (static_cast<u32>(blk[i * 4u + 1u]) << 16u) |
+               (static_cast<u32>(blk[i * 4u + 2u]) << 8u) | static_cast<u32>(blk[i * 4u + 3u]);
+    }
+    for (u32 i = 16; i < 64; ++i)
+    {
+        const u32 s0 = Rotr32(w[i - 15], 7u) ^ Rotr32(w[i - 15], 18u) ^ (w[i - 15] >> 3u);
+        const u32 s1 = Rotr32(w[i - 2], 17u) ^ Rotr32(w[i - 2], 19u) ^ (w[i - 2] >> 10u);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    u32 a = ctx->h[0];
+    u32 b = ctx->h[1];
+    u32 c = ctx->h[2];
+    u32 d = ctx->h[3];
+    u32 e = ctx->h[4];
+    u32 f = ctx->h[5];
+    u32 g = ctx->h[6];
+    u32 h = ctx->h[7];
+    for (u32 i = 0; i < 64; ++i)
+    {
+        const u32 s1 = Rotr32(e, 6u) ^ Rotr32(e, 11u) ^ Rotr32(e, 25u);
+        const u32 ch = (e & f) ^ ((~e) & g);
+        const u32 t1 = h + s1 + ch + kSha256K[i] + w[i];
+        const u32 s0 = Rotr32(a, 2u) ^ Rotr32(a, 13u) ^ Rotr32(a, 22u);
+        const u32 maj = (a & b) ^ (a & c) ^ (b & c);
+        const u32 t2 = s0 + maj;
+        h = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
+    }
+    ctx->h[0] += a;
+    ctx->h[1] += b;
+    ctx->h[2] += c;
+    ctx->h[3] += d;
+    ctx->h[4] += e;
+    ctx->h[5] += f;
+    ctx->h[6] += g;
+    ctx->h[7] += h;
+}
+
+void Sha256Init(Sha256Ctx* ctx)
+{
+    ctx->h[0] = 0x6a09e667u;
+    ctx->h[1] = 0xbb67ae85u;
+    ctx->h[2] = 0x3c6ef372u;
+    ctx->h[3] = 0xa54ff53au;
+    ctx->h[4] = 0x510e527fu;
+    ctx->h[5] = 0x9b05688cu;
+    ctx->h[6] = 0x1f83d9abu;
+    ctx->h[7] = 0x5be0cd19u;
+    ctx->block_len = 0u;
+    ctx->total_len = 0u;
+}
+
+void Sha256Update(Sha256Ctx* ctx, const u8* data, u64 len)
+{
+    for (u64 i = 0; i < len; ++i)
+    {
+        ctx->block[ctx->block_len++] = data[i];
+        ++ctx->total_len;
+        if (ctx->block_len == 64u)
+        {
+            Sha256Compress(ctx, ctx->block);
+            ctx->block_len = 0u;
+        }
+    }
+}
+
+void Sha256Final(Sha256Ctx* ctx, u8 out[kAuthMacBytes])
+{
+    const u64 bit_len = ctx->total_len * 8u;
+    ctx->block[ctx->block_len++] = 0x80u;
+    if (ctx->block_len > 56u)
+    {
+        while (ctx->block_len < 64u)
+            ctx->block[ctx->block_len++] = 0u;
+        Sha256Compress(ctx, ctx->block);
+        ctx->block_len = 0u;
+    }
+    while (ctx->block_len < 56u)
+        ctx->block[ctx->block_len++] = 0u;
+    for (u32 i = 0; i < 8u; ++i)
+        ctx->block[56u + i] = static_cast<u8>((bit_len >> ((7u - i) * 8u)) & 0xFFu);
+    Sha256Compress(ctx, ctx->block);
+    for (u32 i = 0; i < 8u; ++i)
+    {
+        out[i * 4u + 0u] = static_cast<u8>((ctx->h[i] >> 24u) & 0xFFu);
+        out[i * 4u + 1u] = static_cast<u8>((ctx->h[i] >> 16u) & 0xFFu);
+        out[i * 4u + 2u] = static_cast<u8>((ctx->h[i] >> 8u) & 0xFFu);
+        out[i * 4u + 3u] = static_cast<u8>(ctx->h[i] & 0xFFu);
+    }
+    SecureWipe(ctx->block, sizeof(ctx->block));
+}
+
+constexpr char kBootSlotMacDomain[] = "duetos-boot-slot-v1\n";
+
+void ComputeSlotMac(const u8* key, u64 key_len, const u8* body, u64 body_len, u8 out[kAuthMacBytes])
+{
+    u8 k_block[64] = {};
+    if (key_len > 64u)
+    {
+        Sha256Ctx kctx{};
+        Sha256Init(&kctx);
+        Sha256Update(&kctx, key, key_len);
+        Sha256Final(&kctx, k_block);
+    }
+    else
+    {
+        for (u64 i = 0; i < key_len; ++i)
+            k_block[i] = key[i];
+    }
+
+    u8 ipad[64];
+    u8 opad[64];
+    for (u32 i = 0; i < 64u; ++i)
+    {
+        ipad[i] = static_cast<u8>(k_block[i] ^ 0x36u);
+        opad[i] = static_cast<u8>(k_block[i] ^ 0x5cu);
+    }
+
+    u8 inner[kAuthMacBytes];
+    Sha256Ctx ictx{};
+    Sha256Init(&ictx);
+    Sha256Update(&ictx, ipad, sizeof(ipad));
+    Sha256Update(&ictx, reinterpret_cast<const u8*>(kBootSlotMacDomain), sizeof(kBootSlotMacDomain) - 1u);
+    Sha256Update(&ictx, body, body_len);
+    Sha256Final(&ictx, inner);
+
+    Sha256Ctx octx{};
+    Sha256Init(&octx);
+    Sha256Update(&octx, opad, sizeof(opad));
+    Sha256Update(&octx, inner, sizeof(inner));
+    Sha256Final(&octx, out);
+
+    SecureWipe(k_block, sizeof(k_block));
+    SecureWipe(ipad, sizeof(ipad));
+    SecureWipe(opad, sizeof(opad));
+    SecureWipe(inner, sizeof(inner));
+}
+
+bool DecodeHexByte(u8 hi, u8 lo, u8* out)
+{
+    auto nibble = [](u8 c, u8* v) -> bool
+    {
+        if (c >= '0' && c <= '9')
+        {
+            *v = static_cast<u8>(c - '0');
+            return true;
+        }
+        if (c >= 'a' && c <= 'f')
+        {
+            *v = static_cast<u8>(c - 'a' + 10u);
+            return true;
+        }
+        if (c >= 'A' && c <= 'F')
+        {
+            *v = static_cast<u8>(c - 'A' + 10u);
+            return true;
+        }
+        return false;
+    };
+    u8 a = 0;
+    u8 b = 0;
+    if (!nibble(hi, &a) || !nibble(lo, &b))
+        return false;
+    *out = static_cast<u8>((a << 4u) | b);
+    return true;
 }
 
 bool ParseUint(const u8* val, u64 len, u64* out)
@@ -200,8 +426,19 @@ bool Parse(const u8* buf, u64 buf_len, State* out)
     }
 
     bool saw_active = false;
+    bool saw_pending = false;
+    bool saw_last_healthy = false;
+    bool saw_tries = false;
+    bool saw_epoch = false;
+    bool saw_pending_epoch = false;
     const u8* p = buf;
     const u8* end = buf + buf_len;
+    auto fail = [&]() -> bool
+    {
+        *out = Default();
+        out->valid = false;
+        return false;
+    };
     while (p < end)
     {
         const u8* line_start = p;
@@ -241,43 +478,51 @@ bool Parse(const u8* buf, u64 buf_len, State* out)
 
         if (IEqRange("active", line_start, k_len))
         {
-            out->active = SlotFromText(v_start, v_len);
+            if (saw_active || !ParseSlotStrict(v_start, v_len, /*allow_invalid=*/false, &out->active))
+                return fail();
             saw_active = true;
         }
         else if (IEqRange("pending", line_start, k_len))
         {
-            out->pending = SlotFromText(v_start, v_len);
+            if (saw_pending || !ParseSlotStrict(v_start, v_len, /*allow_invalid=*/true, &out->pending))
+                return fail();
+            saw_pending = true;
         }
         else if (IEqRange("last_healthy", line_start, k_len))
         {
-            out->last_healthy = SlotFromText(v_start, v_len);
+            if (saw_last_healthy || !ParseSlotStrict(v_start, v_len, /*allow_invalid=*/true, &out->last_healthy))
+                return fail();
+            saw_last_healthy = true;
         }
         else if (IEqRange("tries_remaining", line_start, k_len))
         {
             u64 v = 0;
-            if (ParseUint(v_start, v_len, &v))
-                out->tries_remaining = (v > 255) ? 255 : static_cast<u8>(v);
+            if (saw_tries || !ParseUint(v_start, v_len, &v))
+                return fail();
+            out->tries_remaining = (v > 255) ? 255 : static_cast<u8>(v);
+            saw_tries = true;
         }
         else if (IEqRange("epoch", line_start, k_len))
         {
             u64 v = 0;
-            if (ParseUint(v_start, v_len, &v))
-                out->installed_epoch = v;
+            if (saw_epoch || !ParseUint(v_start, v_len, &v))
+                return fail();
+            out->installed_epoch = v;
+            saw_epoch = true;
         }
         else if (IEqRange("pending_epoch", line_start, k_len))
         {
             u64 v = 0;
-            if (ParseUint(v_start, v_len, &v))
-                out->pending_epoch = v;
+            if (saw_pending_epoch || !ParseUint(v_start, v_len, &v))
+                return fail();
+            out->pending_epoch = v;
+            saw_pending_epoch = true;
         }
         // Unknown keys are ignored — forward-compatible with
         // future fields a future installer might add.
     }
     if (!saw_active || out->active == Slot::kInvalid)
-    {
-        out->valid = false;
-        return false;
-    }
+        return fail();
     out->valid = true;
     return true;
 }
@@ -330,6 +575,13 @@ State BeginInstall(const State& cur, Slot target)
 State BeginInstallWithEpoch(const State& cur, Slot target, u64 target_epoch)
 {
     State next = BeginInstall(cur, target);
+    if (target_epoch != 0u && cur.installed_epoch != 0u && target_epoch < cur.installed_epoch)
+    {
+        next.pending = Slot::kInvalid;
+        next.pending_epoch = 0u;
+        next.valid = false;
+        return next;
+    }
     next.pending_epoch = target_epoch;
     return next;
 }
@@ -830,6 +1082,98 @@ i32 GrubEnvLoaderTries(const u8* buf, u64 buf_len)
     return -1;
 }
 
+u64 SerialiseAuthenticated(const State& state, const u8* key, u64 key_len, u8* buf, u64 buf_cap)
+{
+    if (key == nullptr || key_len < kAuthKeyBytes || buf == nullptr || buf_cap < 128u)
+        return 0u;
+    const u64 body_len = Serialise(state, buf, buf_cap);
+    if (body_len == 0u)
+        return 0u;
+    constexpr u64 kMacFooterLen = 4u + (kAuthMacBytes * 2u) + 1u; // "mac=" + 64 hex + "\n"
+    if (body_len > buf_cap || buf_cap - body_len < kMacFooterLen)
+        return 0u;
+
+    u8 tag[kAuthMacBytes];
+    ComputeSlotMac(key, key_len, buf, body_len, tag);
+
+    static constexpr char kHex[] = "0123456789abcdef";
+    u64 pos = body_len;
+    pos = AppendStr(buf, buf_cap, pos, "mac=");
+    for (u32 i = 0; i < kAuthMacBytes; ++i)
+    {
+        pos = AppendCh(buf, buf_cap, pos, kHex[(tag[i] >> 4u) & 0xFu]);
+        pos = AppendCh(buf, buf_cap, pos, kHex[tag[i] & 0xFu]);
+    }
+    pos = AppendCh(buf, buf_cap, pos, '\n');
+    SecureWipe(tag, sizeof(tag));
+    return (pos > buf_cap || pos != body_len + kMacFooterLen) ? 0u : pos;
+}
+
+bool ParseAuthenticated(const u8* buf, u64 buf_len, const u8* key, u64 key_len, State* out)
+{
+    if (out == nullptr)
+        return false;
+    *out = Default();
+    out->valid = false;
+    constexpr u64 kMacFooterLen = 4u + (kAuthMacBytes * 2u) + 1u; // "mac=" + 64 hex + "\n"
+    if (buf == nullptr || key == nullptr || key_len < kAuthKeyBytes || buf_len <= kMacFooterLen ||
+        buf_len > kAuthRecordCapacity)
+        return false;
+
+    const u64 mac_start = buf_len - kMacFooterLen;
+    if (buf[mac_start - 1u] != '\n' || buf[mac_start + 0u] != 'm' || buf[mac_start + 1u] != 'a' ||
+        buf[mac_start + 2u] != 'c' || buf[mac_start + 3u] != '=' || buf[buf_len - 1u] != '\n')
+        return false;
+
+    u8 expected[kAuthMacBytes];
+    for (u32 i = 0; i < kAuthMacBytes; ++i)
+    {
+        if (!DecodeHexByte(buf[mac_start + 4u + i * 2u], buf[mac_start + 4u + i * 2u + 1u], &expected[i]))
+        {
+            SecureWipe(expected, sizeof(expected));
+            return false;
+        }
+    }
+
+    u8 computed[kAuthMacBytes];
+    ComputeSlotMac(key, key_len, buf, mac_start, computed);
+    u8 diff = 0u;
+    for (u32 i = 0; i < kAuthMacBytes; ++i)
+        diff = static_cast<u8>(diff | (computed[i] ^ expected[i]));
+    SecureWipe(expected, sizeof(expected));
+    SecureWipe(computed, sizeof(computed));
+    if (diff != 0u)
+        return false;
+
+    return Parse(buf, mac_start, out);
+}
+
+bool LoadAuthenticatedVia(LoadFn fn, void* ctx, const u8* key, u64 key_len, State* out)
+{
+    if (out == nullptr)
+        return false;
+    *out = Default();
+    out->valid = false;
+    if (fn == nullptr || key == nullptr || key_len < kAuthKeyBytes)
+        return false;
+    u8 buf[kAuthRecordCapacity];
+    const i64 n = fn(ctx, buf, sizeof(buf));
+    if (n <= 0)
+        return false;
+    return ParseAuthenticated(buf, static_cast<u64>(n), key, key_len, out);
+}
+
+bool SaveAuthenticatedVia(SaveFn fn, void* ctx, const u8* key, u64 key_len, const State& state)
+{
+    if (fn == nullptr || key == nullptr || key_len < kAuthKeyBytes || state.active == Slot::kInvalid)
+        return false;
+    u8 buf[kAuthRecordCapacity];
+    const u64 n = SerialiseAuthenticated(state, key, key_len, buf, sizeof(buf));
+    if (n == 0u)
+        return false;
+    return fn(ctx, buf, n);
+}
+
 bool LoadVia(LoadFn fn, void* ctx, State* out)
 {
     if (out == nullptr)
@@ -1072,6 +1416,24 @@ void SelfTest()
         const State steady = BeginBootAttempt(Default(), Slot::kA);
         if (steady.tries_remaining != Default().tries_remaining || steady.active != Slot::kA)
             ::duetos::core::Panic("fs/boot_slot", "self-test: BeginBootAttempt touched steady state");
+    }
+
+    // 12. Authenticated HMAC-SHA256 round-trip and tamper rejection.
+    {
+        static constexpr u8 kTestKey[kAuthKeyBytes] = {
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe,
+            0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00,
+        };
+        u8 auth_buf[kAuthRecordCapacity];
+        const State src = BeginInstallWithEpoch(Default(), Slot::kB, 42u);
+        const u64 an = SerialiseAuthenticated(src, kTestKey, sizeof(kTestKey), auth_buf, sizeof(auth_buf));
+        State dst{};
+        if (an == 0u || !ParseAuthenticated(auth_buf, an, kTestKey, sizeof(kTestKey), &dst) || !dst.valid ||
+            dst.pending != Slot::kB || dst.pending_epoch != 42u)
+            ::duetos::core::Panic("fs/boot_slot", "self-test: authenticated boot-slot round-trip failed");
+        auth_buf[0] ^= 0x01u;
+        if (ParseAuthenticated(auth_buf, an, kTestKey, sizeof(kTestKey), &dst) || dst.valid)
+            ::duetos::core::Panic("fs/boot_slot", "self-test: authenticated boot-slot accepted tampered payload");
     }
 
     KLOG_INFO("fs/boot_slot", "self-test PASS");

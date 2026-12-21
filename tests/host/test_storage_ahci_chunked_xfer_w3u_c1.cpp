@@ -70,15 +70,20 @@ constexpr u8 kAtaCmdWriteDmaExt = 0x35;
 constexpr u32 kMaxSectorsPerXfer = 8u;
 [[maybe_unused]] constexpr u32 kPrdtMaxBytes = 0x400000u; // used by the pre-fix source
 
+constexpr u64 kMaxPorts = 32;
+
 struct Port
 {
     volatile u8* regs;
     u32 ctrl_idx;
     u64 sector_count;
     u32 sector_size;
+    u32 cookie_gen;
     bool online;
     sched::Mutex lock;
 };
+
+Port g_ports[kMaxPorts];
 
 u32 g_ahci_in_flight = 0;
 struct AhciIoFlightScope
@@ -161,28 +166,29 @@ using duetos::u32;
 using duetos::u64;
 using duetos::u8;
 
-Port MakePort(u32 sector_size, u64 sectors)
+void* MakePort(u32 sector_size, u64 sectors)
 {
     static duetos::u8 regs[0x80] = {};
-    Port p{};
-    p.regs = regs;
-    p.sector_size = sector_size;
-    p.sector_count = sectors;
-    p.online = true;
+    g_ports[0] = Port{};
+    g_ports[0].regs = regs;
+    g_ports[0].sector_size = sector_size;
+    g_ports[0].sector_count = sectors;
+    g_ports[0].cookie_gen = 1u;
+    g_ports[0].online = true;
     g_disk.assign(static_cast<std::size_t>(sector_size * sectors), 0u);
     g_cmds.clear();
     g_fail_on_cmd = 0xFFFFFFFFu;
-    return p;
+    return reinterpret_cast<void*>(static_cast<duetos::uptr>(AhciPortCookieEncode(0u, 1u)));
 }
 
 // The GPT installer writes the 128-entry array as one 32-sector write.
 void TestGptEntriesWrite32Sectors()
 {
-    Port p = MakePort(512u, 4096u);
+    void* cookie = MakePort(512u, 4096u);
     std::vector<u8> buf(32u * 512u);
     for (std::size_t i = 0; i < buf.size(); ++i)
         buf[i] = static_cast<u8>(i * 7u + 3u);
-    EXPECT_EQ(AhciBlockWrite(&p, 2u, 32u, buf.data()), 0);
+    EXPECT_EQ(AhciBlockWrite(cookie, 2u, 32u, buf.data()), 0);
     EXPECT_EQ(g_cmds.size(), 4u);
     for (std::size_t i = 0; i < g_cmds.size(); ++i)
     {
@@ -196,7 +202,7 @@ void TestGptEntriesWrite32Sectors()
     // Read it back as one 32-sector read.
     std::vector<u8> back(buf.size(), 0u);
     g_cmds.clear();
-    EXPECT_EQ(AhciBlockRead(&p, 2u, 32u, back.data()), 0);
+    EXPECT_EQ(AhciBlockRead(cookie, 2u, 32u, back.data()), 0);
     EXPECT_EQ(g_cmds.size(), 4u);
     if (!g_cmds.empty())
         EXPECT_EQ(g_cmds[0].ata_cmd, kAtaCmdReadDmaExt);
@@ -206,11 +212,11 @@ void TestGptEntriesWrite32Sectors()
 // A count that is not a multiple of 8, on a 4Kn disk: the tail command is short.
 void TestOddCountOn4Kn()
 {
-    Port p = MakePort(4096u, 64u);
+    void* cookie = MakePort(4096u, 64u);
     std::vector<u8> buf(13u * 4096u);
     for (std::size_t i = 0; i < buf.size(); ++i)
         buf[i] = static_cast<u8>(i ^ 0x5Au);
-    EXPECT_EQ(AhciBlockWrite(&p, 5u, 13u, buf.data()), 0);
+    EXPECT_EQ(AhciBlockWrite(cookie, 5u, 13u, buf.data()), 0);
     EXPECT_EQ(g_cmds.size(), 2u);
     if (g_cmds.size() == 2u)
     {
@@ -225,23 +231,23 @@ void TestOddCountOn4Kn()
 // A failed command stops the transfer and reports -1; later chunks are never issued.
 void TestFailureStopsTransfer()
 {
-    Port p = MakePort(512u, 1024u);
+    void* cookie = MakePort(512u, 1024u);
     std::vector<u8> buf(24u * 512u, 0xA5u);
     g_fail_on_cmd = 1u;
-    EXPECT_EQ(AhciBlockWrite(&p, 0u, 24u, buf.data()), -1);
+    EXPECT_EQ(AhciBlockWrite(cookie, 0u, 24u, buf.data()), -1);
     EXPECT_EQ(g_cmds.size(), 2u);
 }
 
 // Bounds and argument checks still apply to the whole request.
 void TestWholeRequestBounds()
 {
-    Port p = MakePort(512u, 100u);
+    void* cookie = MakePort(512u, 100u);
     std::vector<u8> buf(32u * 512u);
-    EXPECT_EQ(AhciBlockWrite(&p, 80u, 32u, buf.data()), -1); // past the end
-    EXPECT_EQ(AhciBlockRead(&p, 0u, 0u, buf.data()), -1);    // zero count
-    EXPECT_EQ(AhciBlockRead(&p, 0u, 8u, nullptr), -1);       // null buffer
+    EXPECT_EQ(AhciBlockWrite(cookie, 80u, 32u, buf.data()), -1); // past the end
+    EXPECT_EQ(AhciBlockRead(cookie, 0u, 0u, buf.data()), -1);    // zero count
+    EXPECT_EQ(AhciBlockRead(cookie, 0u, 8u, nullptr), -1);       // null buffer
     EXPECT_TRUE(g_cmds.empty());
-    EXPECT_EQ(AhciBlockRead(&p, 0u, 8u, buf.data()), 0); // the old single-command case
+    EXPECT_EQ(AhciBlockRead(cookie, 0u, 8u, buf.data()), 0); // the old single-command case
     EXPECT_EQ(g_cmds.size(), 1u);
     EXPECT_EQ(g_ahci_in_flight, 0u);
 }

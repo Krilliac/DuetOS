@@ -1124,7 +1124,9 @@ void QuiesceController(Controller& ctrl, const char* why)
         {
             const u16 cmd = static_cast<u16>((cmd_status & 0xFFFFu) & ~static_cast<u32>(kPciCmdBusMaster));
             pci::PciConfigWrite32(ctrl.pci_addr, 0x04, static_cast<u32>(cmd));
-            quiesced = true;
+            const u32 rb = pci::PciConfigRead32(ctrl.pci_addr, 0x04);
+            if (rb != 0xFFFFFFFFu && (rb & kPciCmdBusMaster) == 0u)
+                quiesced = true;
         }
     }
     if (!quiesced)
@@ -2260,7 +2262,8 @@ void StopControllerDma(Controller& ctrl)
             {
                 pci::PciConfigWrite32(ctrl.pci_addr, 0x04, static_cast<u32>(static_cast<u16>(cmd & ~kPciCmdBusMaster)));
             }
-            bus_master_off = true;
+            const u32 rb = pci::PciConfigRead32(ctrl.pci_addr, 0x04);
+            bus_master_off = (rb != 0xFFFFFFFFu) && ((rb & kPciCmdBusMaster) == 0u);
         }
     }
     if (ctrl.irq_vector != 0u)
@@ -2357,9 +2360,9 @@ bool BringUpControllerBound(const pci::Device& dev, u32 ctrl_idx)
     ctrl.pci_device_id = dev.device_id;
 
     const pci::Bar bar0 = pci::PciReadBar(dev.addr, 0);
-    if (bar0.size == 0 || bar0.is_io)
+    if (bar0.size == 0 || bar0.is_io || !NvmeBar0InitialSizeValid(bar0.size))
     {
-        core::Log(core::LogLevel::Error, "drivers/nvme", "BAR0 missing or I/O — not a valid NVMe controller");
+        core::LogWithValue(core::LogLevel::Error, "drivers/nvme", "BAR0 missing, I/O, or undersized; bytes", bar0.size);
         AbortBringUp(ctrl);
         return false;
     }
@@ -2396,8 +2399,21 @@ bool BringUpControllerBound(const pci::Device& dev, u32 ctrl_idx)
 
     ctrl.cap = Reg64(ctrl, kRegCap);
     ctrl.version = Reg32(ctrl, kRegVs);
+    if (ctrl.cap == ~0ULL || ctrl.version == kMmioGone)
+    {
+        core::Log(core::LogLevel::Error, "drivers/nvme", "BAR0 reads all-ones (CAP/VS absent)");
+        AbortBringUp(ctrl);
+        return false;
+    }
     ctrl.max_queue_entries = static_cast<u32>((ctrl.cap & 0xFFFFu) + 1u);
     const u32 dstrd = static_cast<u32>((ctrl.cap >> 32u) & 0xFu);
+    if (!NvmeBar0DoorbellSizeValid(bar0.size, dstrd, /*max_qid=*/1u))
+    {
+        core::LogWith2Values(core::LogLevel::Error, "drivers/nvme", "BAR0 too small for CAP.DSTRD doorbells",
+                             "bar0_size", bar0.size, "dstrd", dstrd);
+        AbortBringUp(ctrl);
+        return false;
+    }
     ctrl.doorbell_stride_bytes = 4U << dstrd;
     ctrl.cap_to_ms = ((ctrl.cap >> 24u) & 0xFFu) * 500u;
     ctrl.mps_min = static_cast<u32>((ctrl.cap >> 48u) & 0xFu);

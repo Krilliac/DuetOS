@@ -108,13 +108,12 @@ struct Disk
 /// missing "EFI PART" magic, CRC mismatch, out-of-range LBAs — the
 /// function logs a diagnostic and returns false.
 ///
-/// Not idempotent: probing the same handle twice registers a second
-/// Disk record; the newest record of a handle describes its current
-/// table. Callers decide whether to retry. A new record is appended; when
-/// the registry is full it reuses a stale record's slot (see `Disk::
-/// block_generation`) that no newer live record of the same handle follows,
-/// so "newest index wins" still holds. Serialised by the caller (the
-/// storage-pass mutex, fs/system_volume.h): static scratch, no lock.
+/// Reprobing an already-probed handle validates the new GPT first, then
+/// retires all prior disk records and unregisters their live partition views
+/// for `block_handle` before publishing the replacement record in place, so no
+/// duplicate live partition views survive and repeated reprobes never exhaust
+/// `kMaxDisks`. Serialised by the caller (the storage-pass mutex,
+/// fs/system_volume.h): static scratch, no lock.
 bool GptProbe(u32 block_handle, u32* out_index);
 
 /// Generation-checked sibling of `GptProbe`: pins all reads, partition-view
@@ -245,11 +244,12 @@ inline constexpr u8 kDuetFsTypeGuid[kGuidBytes] = {
     0x4F, 0x53, 0x44, 0x55, 0x45, 0x54, // u8[6] BE:           ("OSDUET")
 };
 
-/// Search every probed Disk for a partition whose type_guid
-/// matches kDuetCrashDumpTypeGuid AND whose block_handle equals
-/// `block_handle`. On hit, fills *first_lba_out and *sector_count_out
-/// with the partition's inclusive LBA range expressed as base + count
-/// and returns true. On miss returns false.
+/// Search the newest probed Disk record for `block_handle` matching the
+/// handle's current live generation (verified via the lock-free panic-safe
+/// `BlockDeviceLiveGenerationPanic` snapshot) for a partition whose type_guid
+/// matches `kDuetCrashDumpTypeGuid`. Stops at the newest record for
+/// `block_handle` -- never falls through to an older disk's record when a
+/// replacement disk has no crash-dump partition.
 ///
 /// There is deliberately NO "tail of namespace" fallback: the crash-
 /// dump persist path writes ONLY into a region DuetOS positively owns
@@ -258,6 +258,12 @@ inline constexpr u8 kDuetFsTypeGuid[kGuidBytes] = {
 /// the serial/debugcon copy of the dump still emits. See the storage
 /// drivers' DumpReservedLba functions.
 bool GptFindCrashDumpRegion(u32 block_handle, u64* first_lba_out, u64* sector_count_out);
+
+/// Explicit-generation sibling of `GptFindCrashDumpRegion`: requires
+/// `expected_generation != 0` and checks only the newest record of
+/// `block_handle` against `expected_generation`.
+bool GptFindCrashDumpRegionForGeneration(u32 block_handle, u32 expected_generation, u64* first_lba_out,
+                                         u64* sector_count_out);
 
 /// Sanity-bound a crash-dump reservation before a driver trusts it for
 /// a panic write. Returns true iff [first_lba, first_lba+sector_count)

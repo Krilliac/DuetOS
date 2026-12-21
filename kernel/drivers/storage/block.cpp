@@ -27,6 +27,17 @@ constexpr u32 kMaxDevices = kBlockMaxDevices;
 constinit BlockSlotTable g_slots = {};
 constinit sync::SpinLock g_slots_lock = {};
 constinit bool g_initialised = false;
+// Lock-free atomic mirror of each live slot's generation (0 when dead/unused),
+// updated under g_slots_lock on every register/reattach/unregister/init so
+// panic-time callers (e.g. GptFindCrashDumpRegion) can verify live generation
+// without acquiring g_slots_lock.
+constinit u32 g_panic_live_gen[kMaxDevices] = {};
+
+inline void PublishPanicLiveGenLocked(u32 handle, u32 live_gen)
+{
+    if (handle < kMaxDevices)
+        __atomic_store_n(&g_panic_live_gen[handle], live_gen, __ATOMIC_RELEASE);
+}
 
 bool ValidHandle(u32 handle)
 {
@@ -59,13 +70,38 @@ struct RamBlock
     u8* bytes; // KMalloc-backed; sector_size * sector_count bytes
     u32 sector_size;
     u64 sector_count;
+    // Reference count: 1 held by the live registry slot plus 1 per in-flight
+    // ReadChecked / WriteChecked / FlushChecked / DiscardChecked invocation.
+    // Reclaimed outside g_slots_lock when the last reference drops.
+    u32 refcount;
+    // Leaf lock serializing concurrent Read / Write / Discard over `bytes`.
+    // Always taken outside g_slots_lock.
+    sync::SpinLock io_lock;
 };
+
+void RamBlockRef(RamBlock* dev)
+{
+    if (dev != nullptr)
+        __atomic_fetch_add(&dev->refcount, 1u, __ATOMIC_RELAXED);
+}
+
+void RamBlockUnref(RamBlock* dev)
+{
+    if (dev == nullptr)
+        return;
+    if (__atomic_fetch_sub(&dev->refcount, 1u, __ATOMIC_ACQ_REL) == 1u)
+    {
+        mm::KFree(dev->bytes);
+        mm::KFree(dev);
+    }
+}
 
 i32 RamBlockRead(void* cookie, u64 lba, u32 count, void* buf)
 {
     if (cookie == nullptr)
         return -1;
     auto* dev = static_cast<RamBlock*>(cookie);
+    sync::SpinLockGuard guard(dev->io_lock);
     const u64 off = lba * dev->sector_size;
     const u64 n = u64(count) * dev->sector_size;
     const u8* src = dev->bytes + off;
@@ -80,6 +116,7 @@ i32 RamBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
     if (cookie == nullptr)
         return -1;
     auto* dev = static_cast<RamBlock*>(cookie);
+    sync::SpinLockGuard guard(dev->io_lock);
     const u64 off = lba * dev->sector_size;
     const u64 n = u64(count) * dev->sector_size;
     u8* dst = dev->bytes + off;
@@ -101,6 +138,7 @@ i32 RamBlockDiscard(void* cookie, u64 lba, u32 count)
     // — callers don't depend on it, but a backend that DOES zero
     // makes the hint testable.
     auto* dev = static_cast<RamBlock*>(cookie);
+    sync::SpinLockGuard guard(dev->io_lock);
     const u64 off = lba * dev->sector_size;
     const u64 n = u64(count) * dev->sector_size;
     u8* dst = dev->bytes + off;
@@ -114,6 +152,23 @@ constinit const BlockOps kRamBlockOps = {
     /*.write = */ &RamBlockWrite,
     /*.flush = */ nullptr, // RAM disk is immediately durable; nothing to flush.
     /*.discard = */ &RamBlockDiscard,
+};
+
+struct RamBlockRefGuard
+{
+    RamBlock* dev = nullptr;
+    RamBlockRefGuard() = default;
+    ~RamBlockRefGuard() { RamBlockUnref(dev); }
+    RamBlockRefGuard(const RamBlockRefGuard&) = delete;
+    RamBlockRefGuard& operator=(const RamBlockRefGuard&) = delete;
+    void TakeLocked(const BlockDesc& desc)
+    {
+        if (desc.ops == &kRamBlockOps && desc.cookie != nullptr)
+        {
+            dev = static_cast<RamBlock*>(desc.cookie);
+            RamBlockRef(dev);
+        }
+    }
 };
 
 // --- Partition-view block device -----------------------------------------
@@ -277,6 +332,8 @@ void BlockLayerInit()
             return;
         g_initialised = true;
         g_slots.Reset();
+        for (u32 i = 0u; i < kMaxDevices; ++i)
+            PublishPanicLiveGenLocked(i, 0u);
     }
     core::Log(core::LogLevel::Info, "block", "layer online");
 }
@@ -296,7 +353,10 @@ u32 BlockDeviceRegister(const BlockDesc& desc)
         sync::SpinLockGuard guard(g_slots_lock);
         h = g_slots.Register(desc);
         if (h != kBlockHandleInvalid)
+        {
             gen = g_slots.entries[h].generation;
+            PublishPanicLiveGenLocked(h, gen);
+        }
     }
     if (h == kBlockHandleInvalid)
     {
@@ -318,6 +378,7 @@ bool BlockDeviceUnregisterImpl(u32 handle, bool check_gen, u32 expected_generati
 
     const char* name = nullptr;
     mm::DmaDevice* dma_device = nullptr;
+    RamBlock* ram_to_release = nullptr;
     u32 gen = 0u;
     {
         sync::SpinLockGuard guard(g_slots_lock);
@@ -326,30 +387,50 @@ bool BlockDeviceUnregisterImpl(u32 handle, bool check_gen, u32 expected_generati
         if (check_gen && g_slots.entries[handle].generation != expected_generation)
             return false;
 
-        // Detach any live child partition views referencing this parent handle
-        // first so no partition wrapper can dispatch against a reclaimed slot.
-        // Keep `desc` immutable until slot reuse so concurrent snapshots never
-        // observe a torn `{ops != nullptr, cookie == nullptr}` descriptor.
-        for (u32 i = 0u; i < g_slots.high_water; ++i)
+        // Transitively detach every descendant partition view referencing
+        // `handle` (children, grandchildren, ...) to a fixed point so nested
+        // views never outlive their root disk or alias reused slots, regardless
+        // of slot-index order. Keep `desc` immutable until slot reuse so
+        // concurrent snapshots never observe torn `{ops, cookie}` descriptors.
+        bool detached[kMaxDevices] = {};
+        detached[handle] = true;
+        bool progress = true;
+        while (progress)
         {
-            if (i == handle || !g_slots.entries[i].alive)
-                continue;
-            const BlockDesc& child_desc = g_slots.entries[i].desc;
-            if (child_desc.ops != &kPartitionBlockOps && child_desc.ops != &kPartitionBlockOpsRO)
-                continue;
-            if (child_desc.cookie != nullptr && PartitionFieldsOf(child_desc.cookie).parent_handle == handle)
+            progress = false;
+            for (u32 i = 0u; i < g_slots.high_water; ++i)
             {
-                InvalidateGuardsForHandleLocked(i);
-                (void)g_slots.Unregister(i);
+                if (detached[i] || !g_slots.entries[i].alive)
+                    continue;
+                const BlockDesc& child_desc = g_slots.entries[i].desc;
+                if (child_desc.ops != &kPartitionBlockOps && child_desc.ops != &kPartitionBlockOpsRO)
+                    continue;
+                if (child_desc.cookie == nullptr)
+                    continue;
+                const u32 parent_h = PartitionFieldsOf(child_desc.cookie).parent_handle;
+                if (parent_h < kMaxDevices && detached[parent_h])
+                {
+                    InvalidateGuardsForHandleLocked(i);
+                    (void)g_slots.Unregister(i);
+                    PublishPanicLiveGenLocked(i, 0u);
+                    detached[i] = true;
+                    progress = true;
+                }
             }
         }
 
-        name = g_slots.entries[handle].desc.name;
-        dma_device = g_slots.entries[handle].desc.dma_device;
+        const BlockDesc& self_desc = g_slots.entries[handle].desc;
+        name = self_desc.name;
+        dma_device = self_desc.dma_device;
+        if (self_desc.ops == &kRamBlockOps && self_desc.cookie != nullptr)
+            ram_to_release = static_cast<RamBlock*>(self_desc.cookie);
         InvalidateGuardsForHandleLocked(handle);
         (void)g_slots.Unregister(handle);
+        PublishPanicLiveGenLocked(handle, 0u);
         gen = g_slots.entries[handle].generation;
     }
+    if (ram_to_release != nullptr)
+        RamBlockUnref(ram_to_release);
     if (dma_device != nullptr)
         ReleaseDeviceBounceIfUnused(dma_device);
 
@@ -393,7 +474,10 @@ u32 BlockDeviceReattach(u32 prev_handle, const BlockDesc& desc)
         sync::SpinLockGuard guard(g_slots_lock);
         h = g_slots.Reattach(prev_handle, desc);
         if (h != kBlockHandleInvalid)
+        {
             gen = g_slots.entries[h].generation;
+            PublishPanicLiveGenLocked(h, gen);
+        }
     }
     if (h == kBlockHandleInvalid)
     {
@@ -439,6 +523,13 @@ u32 BlockDeviceGeneration(u32 handle)
 {
     sync::SpinLockGuard guard(g_slots_lock);
     return g_slots.Generation(handle);
+}
+
+u32 BlockDeviceLiveGenerationPanic(u32 handle)
+{
+    if (handle >= kMaxDevices)
+        return 0u;
+    return __atomic_load_n(&g_panic_live_gen[handle], __ATOMIC_ACQUIRE);
 }
 
 const char* BlockDeviceName(u32 handle)
@@ -804,6 +895,7 @@ i32 ReadChecked(u32 handle, bool check_gen, u32 expected_gen, u32 gen_mask, u64 
     if (buf == nullptr || count == 0 || handle >= kMaxDevices)
         return -1;
     BlockDesc d{};
+    RamBlockRefGuard ram_ref;
     {
         sync::SpinLockGuard guard(g_slots_lock);
         if (handle >= g_slots.high_water || !g_slots.entries[handle].alive)
@@ -816,6 +908,7 @@ i32 ReadChecked(u32 handle, bool check_gen, u32 expected_gen, u32 gen_mask, u64 
         // Subtractive bound: `lba + count` wraps u64 if a caller passes lba near u64-max.
         if (lba >= d.sector_count || count > d.sector_count - lba)
             return -1;
+        ram_ref.TakeLocked(d);
     }
     if (BlockDescNeedsDmaBounce(d, buf, count))
         return BouncedRead(d, lba, count, buf);
@@ -1274,6 +1367,7 @@ i32 WriteChecked(u32 handle, bool check_gen, u32 expected_gen, u32 gen_mask, u64
     const u64 writer_task = sched::CurrentTaskId();
 
     BlockDesc d{};
+    RamBlockRefGuard ram_ref;
     bool matched_rule = false;
     bool wg_denied = false;
     bool grant_authorized = false;
@@ -1320,6 +1414,8 @@ i32 WriteChecked(u32 handle, bool check_gen, u32 expected_gen, u32 gen_mask, u64
         {
             owned_verdict = g_owned_registry.CheckWrite(handle, lba, static_cast<u64>(count));
         }
+        if (!wg_denied && owned_verdict != OwnedWriteVerdict::DeniedUnowned)
+            ram_ref.TakeLocked(d);
     }
 
     if (matched_rule)
@@ -1406,6 +1502,7 @@ i32 FlushChecked(u32 handle, bool check_gen, u32 expected_gen, u32 gen_mask)
     if (handle >= kMaxDevices)
         return -1;
     BlockDesc d{};
+    RamBlockRefGuard ram_ref;
     {
         sync::SpinLockGuard guard(g_slots_lock);
         if (handle >= g_slots.high_water || !g_slots.entries[handle].alive)
@@ -1417,6 +1514,7 @@ i32 FlushChecked(u32 handle, bool check_gen, u32 expected_gen, u32 gen_mask)
             return -1;
         if (core::BootNoDiskWrite() && !IsRamBackedHandleLocked(handle))
             return 0;
+        ram_ref.TakeLocked(d);
     }
     if (d.ops->flush == nullptr)
         return 0;
@@ -1458,6 +1556,7 @@ i32 DiscardChecked(u32 handle, bool check_gen, u32 expected_gen, u32 gen_mask, u
     if (count == 0 || handle >= kMaxDevices)
         return -1;
     BlockDesc d{};
+    RamBlockRefGuard ram_ref;
     bool matched_rule = false;
     bool wg_denied = false;
     const char* matched_tag = "(untagged)";
@@ -1495,6 +1594,8 @@ i32 DiscardChecked(u32 handle, bool check_gen, u32 expected_gen, u32 gen_mask, u
         {
             owned_verdict = g_owned_registry.CheckWrite(handle, lba, static_cast<u64>(count));
         }
+        if (!wg_denied && owned_verdict != OwnedWriteVerdict::DeniedUnowned)
+            ram_ref.TakeLocked(d);
     }
 
     if (matched_rule)
@@ -1549,10 +1650,13 @@ i32 BlockDeviceDiscardForGeneration(u32 handle, u32 expected_generation, u64 lba
 
 bool BlockDeviceSupportsDiscard(u32 handle)
 {
-    BlockDesc d{};
-    if (!SnapshotAliveDesc(handle, &d))
+    if (handle >= kMaxDevices)
         return false;
-    if (core::BootNoDiskWrite() && !IsRamBackedHandle(handle))
+    sync::SpinLockGuard guard(g_slots_lock);
+    if (handle >= g_slots.high_water || !g_slots.entries[handle].alive)
+        return false;
+    const BlockDesc& d = g_slots.entries[handle].desc;
+    if (core::BootNoDiskWrite() && !IsRamBackedHandleLocked(handle))
         return false;
     return d.ops != nullptr && d.ops->discard != nullptr;
 }
@@ -1590,13 +1694,12 @@ u32 RamBlockDeviceCreate(const char* name, u32 sector_size, u64 sector_count)
     dev->bytes = bytes;
     dev->sector_size = sector_size;
     dev->sector_count = sector_count;
+    dev->refcount = 1u;
+    dev->io_lock = {};
 
     BlockDesc desc{};
     desc.name = name;
     desc.ops = &kRamBlockOps;
-    // GAP: no RamBlockDeviceDestroy -- the RamBlock cookie and its backing bytes live for the
-    // kernel's lifetime (every caller is a boot self-test that never unregisters); revisit when a
-    // runtime RAM-disk user (shell ramdisk, NtfsCreateOwnedVolumeInRam outside self-tests) lands.
     desc.cookie = dev;
     desc.sector_size = sector_size;
     desc.sector_count = sector_count;
@@ -1681,7 +1784,10 @@ u32 PartitionBlockDeviceCreateImpl(const char* name, u32 parent_handle, bool che
                     {
                         h = g_slots.Register(desc);
                         if (h != kBlockHandleInvalid)
+                        {
                             gen = g_slots.entries[h].generation;
+                            PublishPanicLiveGenLocked(h, gen);
+                        }
                         else
                             err_msg = "registry full; cannot register device";
                     }

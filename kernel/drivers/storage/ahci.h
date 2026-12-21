@@ -180,6 +180,72 @@ struct AhciIdentifyGeometry
     bool valid;
 };
 
+inline constexpr u64 kAhciLba48Limit = 1ULL << 48u;
+
+/// Overflow-safe LBA48 transfer bounds check: requires `count > 0`,
+/// `sector_count` in `(0, kAhciLba48Limit]`, and `[lba, lba + count)` within
+/// both `sector_count` and `[0, kAhciLba48Limit)`. Prevents 48-bit FIS
+/// truncation from aliasing high LBAs onto low sectors (e.g. LBA 2^48 -> 0).
+constexpr bool AhciLba48RangeValid(u64 lba, u64 count, u64 sector_count)
+{
+    if (count == 0u || sector_count == 0u || sector_count > kAhciLba48Limit)
+        return false;
+    if (lba >= kAhciLba48Limit || count > kAhciLba48Limit - lba)
+        return false;
+    if (lba > sector_count || count > sector_count - lba)
+        return false;
+    return true;
+}
+
+// AHCI 1.3.1 sec 3.1: Generic Host Control spans 0x00..0x2B (44 bytes); port
+// register banks begin at 0x100 with 0x80 stride (up to 32 ports).
+inline constexpr u64 kAhciBar5MinHeaderBytes = 0x2Cu;
+inline constexpr u64 kAhciBar5PortsBase = 0x100ULL;
+inline constexpr u64 kAhciBar5PortStride = 0x80ULL;
+
+/// True iff ABAR (BAR5) covers the AHCI Generic Host Control register block.
+constexpr bool AhciBar5HeaderSizeValid(u64 bar5_size)
+{
+    return bar5_size >= kAhciBar5MinHeaderBytes;
+}
+
+/// True iff ABAR (BAR5) covers the complete 0x80-byte register bank for port
+/// `port_idx` (`0..31`).
+constexpr bool AhciBar5PortInRange(u64 bar5_size, u32 port_idx)
+{
+    if (port_idx >= 32u)
+        return false;
+    const u64 end = kAhciBar5PortsBase + (static_cast<u64>(port_idx) + 1ULL) * kAhciBar5PortStride;
+    return bar5_size >= end;
+}
+
+// Value-encoded AHCI block cookie: `(cookie_gen << 16) | (slot_idx << 8) | 0xA5`.
+// Bit 0 is always 1 (never nullptr or an aligned Port* pointer) so stale
+// cookies from before detach/teardown fail closed under p.lock.
+inline constexpr u64 kAhciPortCookieTag = 0xA5ULL;
+
+constexpr u64 AhciPortCookieEncode(u32 slot_idx, u32 cookie_gen)
+{
+    if (slot_idx >= 32u || cookie_gen == 0u)
+        return 0ULL;
+    return (static_cast<u64>(cookie_gen) << 16u) | (static_cast<u64>(slot_idx) << 8u) | kAhciPortCookieTag;
+}
+
+constexpr bool AhciPortCookieDecode(u64 raw, u32* out_slot_idx, u32* out_gen)
+{
+    if ((raw & 0xFFULL) != kAhciPortCookieTag)
+        return false;
+    const u32 slot_idx = static_cast<u32>((raw >> 8u) & 0xFFu);
+    const u32 gen = static_cast<u32>((raw >> 16u) & 0xFFFFFFFFu);
+    if (slot_idx >= 32u || gen == 0u)
+        return false;
+    if (out_slot_idx != nullptr)
+        *out_slot_idx = slot_idx;
+    if (out_gen != nullptr)
+        *out_gen = gen;
+    return true;
+}
+
 /// Parse ATA IDENTIFY DEVICE (256 x little-endian u16 words) per ACS-4 §7.13.6.
 /// Decodes LBA48/LBA28 sector count and Word 106 / Words 117..118 logical and
 /// physical sector geometry (512n, 512e, and 4Kn native 4096-byte sectors).
@@ -202,7 +268,7 @@ inline bool AhciParseIdentifyGeometry(const u16 words[kAhciIdentifyWords], AhciI
     const u64 lba28 = static_cast<u64>(words[60]) | (static_cast<u64>(words[61]) << 16u);
     const bool lba48_bit = (words[83] & (1u << 10u)) != 0u;
     const u64 sector_count = (lba48 != 0u) ? lba48 : lba28;
-    if (sector_count == 0u)
+    if (sector_count == 0u || sector_count > kAhciLba48Limit)
     {
         return false;
     }
@@ -300,7 +366,6 @@ inline constexpr u8 kAtaLogNcqCommandError = 0x10u;
 
 inline constexpr u32 kAhciCapSncq = 1u << 30u; // Supports Native Command Queuing
 inline constexpr u32 kAhciNcqMaxSlots = 32u;
-inline constexpr u64 kAhciLba48Limit = 1ULL << 48u;
 
 inline constexpr u32 kAhciSstsDetMask = 0x0Fu;
 inline constexpr u32 kAhciSstsDetNone = 0x0u;

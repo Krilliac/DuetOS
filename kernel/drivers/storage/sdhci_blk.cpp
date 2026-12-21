@@ -2,11 +2,41 @@
 
 #include "core/boot_safety_policy.h"
 
+#if !defined(DUETOS_HOST_TEST)
+#include "time/timekeeper.h"
+#endif
+
 namespace duetos::drivers::storage::sdhci
 {
 
 namespace
 {
+
+struct SdhciBlkPollBudget
+{
+#if !defined(DUETOS_HOST_TEST)
+    duetos::time::SpinDeadline deadline;
+    explicit SdhciBlkPollBudget(u64 timeout_ns) : deadline(duetos::time::SpinDeadlineAfterNs(timeout_ns)) {}
+    bool Expired() const { return duetos::time::SpinDeadlineExpired(deadline); }
+    void Pause()
+    {
+#if defined(__x86_64__)
+        asm volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#endif
+    }
+#else
+    u32 remaining;
+    explicit SdhciBlkPollBudget(u64) : remaining(kDefaultPollCap) {}
+    bool Expired() const { return remaining == 0u; }
+    void Pause()
+    {
+        if (remaining > 0u)
+            --remaining;
+    }
+#endif
+};
 
 void CopyBytes(u8* dst, const u8* src, u64 count)
 {
@@ -69,14 +99,56 @@ void DetachOnFault(SdhciBlockDevice* dev, bool controller_absent)
     dev->detached = true;
 }
 
+// Issue CMD+DAT software reset (SDHCI 3.0 sec 3.10) to abort any active ADMA2
+// transfer before releasing the caller or reusing a shared bounce window.
+// Returns true iff the reset bits self-cleared cleanly; on timeout or 0xFF
+// decode latches `dma_unquiesced = true` and detaches the device fail-closed.
+bool AbortDataTransfer(SdhciBlockDevice* dev)
+{
+    if (dev == nullptr || !ValidRegOps(dev->ctrl.ops))
+    {
+        return false;
+    }
+    const SdhciRegOps* ops = dev->ctrl.ops;
+    constexpr u8 kAbortMask = static_cast<u8>(sw_reset::kResetCmd | sw_reset::kResetDat);
+    ops->write8(ops->ctx, reg::kSoftwareReset, kAbortMask);
+    ++dev->abort_reset_count;
+
+    SdhciBlkPollBudget budget(kSdhciResetTimeoutNs);
+    for (;;)
+    {
+        const u8 v = ops->read8(ops->ctx, reg::kSoftwareReset);
+        if (v == 0xFFu)
+        {
+            dev->dma_unquiesced = true;
+            DetachOnFault(dev, true);
+            return false;
+        }
+        if ((v & kAbortMask) == 0u)
+        {
+            return true;
+        }
+        if (budget.Expired())
+        {
+            break;
+        }
+        budget.Pause();
+    }
+    dev->dma_unquiesced = true;
+    DetachOnFault(dev, false);
+    return false;
+}
+
 SdhciBlkStatus PollTransferComplete(SdhciBlockDevice* dev)
 {
     const SdhciRegOps* ops = dev->ctrl.ops;
-    for (u32 i = 0u; i < kDefaultPollCap; ++i)
+    SdhciBlkPollBudget budget(kSdhciXferTimeoutNs);
+    for (;;)
     {
         const u16 nist = ops->read16(ops->ctx, reg::kNormalIntStatus);
         if (nist == 0xFFFFu)
         {
+            dev->dma_unquiesced = true;
             DetachOnFault(dev, true);
             dev->last_sdhci_status = SdhciStatus::DeviceAbsent;
             dev->last_blk_status = SdhciBlkStatus::DeviceAbsent;
@@ -87,6 +159,7 @@ SdhciBlkStatus PollTransferComplete(SdhciBlockDevice* dev)
             const u16 eist = ops->read16(ops->ctx, reg::kErrorIntStatus);
             if (eist == 0xFFFFu)
             {
+                dev->dma_unquiesced = true;
                 DetachOnFault(dev, true);
                 dev->last_sdhci_status = SdhciStatus::DeviceAbsent;
                 dev->last_blk_status = SdhciBlkStatus::DeviceAbsent;
@@ -106,6 +179,11 @@ SdhciBlkStatus PollTransferComplete(SdhciBlockDevice* dev)
             ops->write16(ops->ctx, reg::kNormalIntStatus, static_cast<u16>(nist & clear_mask));
             return SdhciBlkStatus::Ok;
         }
+        if (budget.Expired())
+        {
+            break;
+        }
+        budget.Pause();
     }
     dev->last_blk_status = SdhciBlkStatus::TransferTimeout;
     return SdhciBlkStatus::TransferTimeout;
@@ -130,6 +208,11 @@ SdhciBlkStatus ExecuteSectorTransfer(SdhciBlockDevice* dev, bool is_write, u64 l
         ++dev->wp_refusal_count;
         dev->last_blk_status = SdhciBlkStatus::WriteProtected;
         return SdhciBlkStatus::WriteProtected;
+    }
+    if (dev->dma_unquiesced)
+    {
+        dev->last_blk_status = SdhciBlkStatus::DmaError;
+        return SdhciBlkStatus::DmaError;
     }
     if (!dev->mounted || dev->detached || !dev->ctrl.probed || !dev->ctrl.online ||
         dev->ctrl.state != SdhciCardState::Ready || !ValidRegOps(dev->ctrl.ops))
@@ -298,10 +381,12 @@ SdhciBlkStatus ExecuteSectorTransfer(SdhciBlockDevice* dev, bool is_write, u64 l
         {
             if (cmd_st == SdhciStatus::DeviceAbsent)
             {
+                dev->dma_unquiesced = true;
                 DetachOnFault(dev, true);
                 dev->last_blk_status = SdhciBlkStatus::DeviceAbsent;
                 return SdhciBlkStatus::DeviceAbsent;
             }
+            (void)AbortDataTransfer(dev);
             dev->last_blk_status = SdhciBlkStatus::ControllerError;
             return SdhciBlkStatus::ControllerError;
         }
@@ -315,10 +400,12 @@ SdhciBlkStatus ExecuteSectorTransfer(SdhciBlockDevice* dev, bool is_write, u64 l
             {
                 if (dma_st == SdhciStatus::DeviceAbsent)
                 {
+                    dev->dma_unquiesced = true;
                     DetachOnFault(dev, true);
                     dev->last_blk_status = SdhciBlkStatus::DeviceAbsent;
                     return SdhciBlkStatus::DeviceAbsent;
                 }
+                (void)AbortDataTransfer(dev);
                 dev->last_blk_status = SdhciBlkStatus::TransferError;
                 return SdhciBlkStatus::TransferError;
             }
@@ -327,6 +414,11 @@ SdhciBlkStatus ExecuteSectorTransfer(SdhciBlockDevice* dev, bool is_write, u64 l
         const SdhciBlkStatus xfer_st = PollTransferComplete(dev);
         if (xfer_st != SdhciBlkStatus::Ok)
         {
+            if (xfer_st != SdhciBlkStatus::DeviceAbsent)
+            {
+                (void)AbortDataTransfer(dev);
+            }
+            dev->last_blk_status = xfer_st;
             return xfer_st;
         }
 
@@ -1054,6 +1146,11 @@ SdhciBlkStatus HotReattach(SdhciBlockDevice* dev, const char* name)
     {
         return SdhciBlkStatus::InvalidArg;
     }
+    if (dev->dma_unquiesced)
+    {
+        dev->last_blk_status = SdhciBlkStatus::DmaError;
+        return SdhciBlkStatus::DmaError;
+    }
 
     const SdhciRegOps* reg_ops = dev->ctrl.ops;
     if (!dev->ctrl.probed || !dev->ctrl.online)
@@ -1164,6 +1261,11 @@ SdhciBlkStatus FlushDevice(SdhciBlockDevice* dev)
     {
         return SdhciBlkStatus::InvalidArg;
     }
+    if (dev->dma_unquiesced)
+    {
+        dev->last_blk_status = SdhciBlkStatus::DmaError;
+        return SdhciBlkStatus::DmaError;
+    }
     const SdhciBlkStatus presence = PollMediaPresence(dev);
     if (presence != SdhciBlkStatus::Ok)
     {
@@ -1199,7 +1301,8 @@ SdhciBlkStatus FlushDevice(SdhciBlockDevice* dev)
     // Verify DAT line is idle and controller did not vanish.
     const SdhciRegOps* ops = dev->ctrl.ops;
     bool dat_idle = false;
-    for (u32 i = 0u; i < kDefaultPollCap; ++i)
+    SdhciBlkPollBudget dat_budget(kSdhciXferTimeoutNs);
+    for (;;)
     {
         const u32 ps = ops->read32(ops->ctx, reg::kPresentState);
         if (ps == 0xFFFFFFFFu)
@@ -1214,6 +1317,11 @@ SdhciBlkStatus FlushDevice(SdhciBlockDevice* dev)
             dat_idle = true;
             break;
         }
+        if (dat_budget.Expired())
+        {
+            break;
+        }
+        dat_budget.Pause();
     }
     if (!dat_idle)
     {

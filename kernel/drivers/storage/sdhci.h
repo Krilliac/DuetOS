@@ -282,6 +282,12 @@ inline constexpr u32 kAdma2MaxChunkBytes = 65536u;
 inline constexpr u32 kDefaultPollCap = 1024u;
 inline constexpr u32 kMaxAcmd41Retries = 64u;
 
+// SDHCI / SD Physical Layer wall-clock polling budgets used on kernel builds
+// (host tests keep bounded `kDefaultPollCap` iterations for deterministic speed).
+inline constexpr u64 kSdhciResetTimeoutNs = 100ULL * 1000ULL * 1000ULL; // 100 ms: SW reset, clock stable, UHS DAT
+inline constexpr u64 kSdhciCmdTimeoutNs = 500ULL * 1000ULL * 1000ULL;   // 500 ms: CMD inhibit/complete/busy, CMD6
+inline constexpr u64 kSdhciXferTimeoutNs = 2000ULL * 1000ULL * 1000ULL; // 2000 ms: ADMA2 data transfer, DAT idle flush
+
 // ---------------------------------------------------------------------------
 // Types & Register Abstraction
 // ---------------------------------------------------------------------------

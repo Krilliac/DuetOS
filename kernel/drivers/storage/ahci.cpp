@@ -208,6 +208,10 @@ struct Port
     u32 physical_sector_size;
     u32 block_handle;
     u32 last_block_handle;
+    // Monotonic non-zero incarnation stamp embedded in the block-layer value
+    // cookie (`AhciPortCookieEncode`). Bumped on bringup, detach, reattach,
+    // and teardown under p.lock so stale cookies always fail closed.
+    u32 cookie_gen;
     char name[12];
     bool online;
     bool detached;
@@ -255,7 +259,58 @@ bool g_init_done = false;
 constinit bool g_ahci_suspended = false;
 constinit bool g_ahci_no_disk_write = false;
 constinit u32 g_ahci_in_flight = 0;
+constinit u32 g_ahci_cookie_gen = 0;
 constinit CachedCtrl g_ctrls[kMaxControllers] = {};
+// Global AHCI lifecycle mutex serializing Init / Teardown / Hotplug / Health /
+// Suspend / Shutdown against concurrent MMIO dereferences. Lock order:
+// g_ahci_lifecycle_lock -> p.lock -> g_slots_lock. Heartbeat polls use
+// non-blocking try-lock so the watchdog never stalls.
+constinit sched::Mutex g_ahci_lifecycle_lock = {};
+
+u32 NextAhciCookieGen()
+{
+    u32 next = __atomic_add_fetch(&g_ahci_cookie_gen, 1u, __ATOMIC_ACQ_REL);
+    if (next == 0u)
+        next = __atomic_add_fetch(&g_ahci_cookie_gen, 1u, __ATOMIC_ACQ_REL);
+    return next;
+}
+
+struct AhciLifecycleLockScope
+{
+    AhciLifecycleLockScope() { sched::MutexLock(&g_ahci_lifecycle_lock); }
+    ~AhciLifecycleLockScope() { sched::MutexUnlock(&g_ahci_lifecycle_lock); }
+    AhciLifecycleLockScope(const AhciLifecycleLockScope&) = delete;
+    AhciLifecycleLockScope& operator=(const AhciLifecycleLockScope&) = delete;
+};
+
+struct AhciLifecycleTryLockScope
+{
+    bool locked;
+    AhciLifecycleTryLockScope() : locked(sched::MutexTryLock(&g_ahci_lifecycle_lock)) {}
+    ~AhciLifecycleTryLockScope()
+    {
+        if (locked)
+            sched::MutexUnlock(&g_ahci_lifecycle_lock);
+    }
+    bool Acquired() const { return locked; }
+    AhciLifecycleTryLockScope(const AhciLifecycleTryLockScope&) = delete;
+    AhciLifecycleTryLockScope& operator=(const AhciLifecycleTryLockScope&) = delete;
+};
+
+struct PortTryLockScope
+{
+    sched::Mutex* m;
+    bool locked;
+    explicit PortTryLockScope(sched::Mutex& mu) : m(&mu), locked(sched::MutexTryLock(&mu)) {}
+    ~PortTryLockScope()
+    {
+        if (locked)
+            sched::MutexUnlock(m);
+    }
+    bool Acquired() const { return locked; }
+    PortTryLockScope(const PortTryLockScope&) = delete;
+    PortTryLockScope& operator=(const PortTryLockScope&) = delete;
+};
 
 // Panic-write bounce page. The payload is copied in (exactly the bytes the
 // caller owns, zero-filled up to the sector boundary) so the HBA never reads
@@ -409,7 +464,7 @@ bool AhciPortVanished(volatile u8* port)
     return (ssts & 0xFu) != kSstsDetReady;
 }
 
-void PortStop(volatile u8* port);
+[[nodiscard]] bool PortStop(volatile u8* port);
 
 void ClearPortSerrRw1c(volatile u8* port)
 {
@@ -431,9 +486,12 @@ bool DetachPortLocked(Port& p, const char* where)
     if (p.regs != nullptr && ssts != kMmioGone)
     {
         Reg(p.regs, kPortRegIe) = 0u;
-        PortStop(p.regs);
+        if (!PortStop(p.regs))
+            p.hba_owns_slot0 = true;
         ClearPortSerrRw1c(p.regs);
     }
+
+    p.cookie_gen = NextAhciCookieGen();
 
     if (p.block_handle != kBlockHandleInvalid)
     {
@@ -511,12 +569,37 @@ void VolatileZero(void* p, u64 n)
         b[i] = 0;
 }
 
-void PortStop(volatile u8* port)
+bool PortStop(volatile u8* port)
 {
-    Reg(port, kPortRegCmd) &= ~kCmdSt;
-    (void)AhciPollMmio(port, kPortRegCmd, kCmdCr, 0, /*budget_ms=*/500, /*max_pause_iters=*/10000);
-    Reg(port, kPortRegCmd) &= ~kCmdFre;
-    (void)AhciPollMmio(port, kPortRegCmd, kCmdFr, 0, /*budget_ms=*/500, /*max_pause_iters=*/10000);
+    if (port == nullptr)
+        return false;
+    const u32 init_cmd = Reg(port, kPortRegCmd);
+    if (init_cmd == kMmioGone)
+        return false;
+    Reg(port, kPortRegCmd) = init_cmd & ~kCmdSt;
+    const bool cr_off = AhciPollMmio(port, kPortRegCmd, kCmdCr, 0, /*budget_ms=*/500, /*max_pause_iters=*/10000);
+    const u32 mid_cmd = Reg(port, kPortRegCmd);
+    if (mid_cmd == kMmioGone)
+        return false;
+    Reg(port, kPortRegCmd) = mid_cmd & ~kCmdFre;
+    const bool fr_off = AhciPollMmio(port, kPortRegCmd, kCmdFr, 0, /*budget_ms=*/500, /*max_pause_iters=*/10000);
+    const u32 final_cmd = Reg(port, kPortRegCmd);
+    return cr_off && fr_off && final_cmd != kMmioGone && (final_cmd & (kCmdCr | kCmdFr)) == 0u;
+}
+
+bool DisableControllerBusMasterVerified(pci::DeviceAddress addr)
+{
+    const u32 cmd_status = pci::PciConfigRead32(addr, 0x04);
+    if (cmd_status == 0xFFFFFFFFu)
+        return false;
+    const u16 cmd = static_cast<u16>(cmd_status & 0xFFFFu);
+    if ((cmd & 0x4u) != 0u)
+    {
+        const u16 new_cmd = static_cast<u16>(cmd & ~0x4u);
+        pci::PciConfigWrite32(addr, 0x04, static_cast<u32>(new_cmd));
+    }
+    const u32 rb = pci::PciConfigRead32(addr, 0x04);
+    return rb != 0xFFFFFFFFu && (rb & 0x4u) == 0u;
 }
 
 // Busy-wait for AT LEAST `us` microseconds (a lower bound, never an
@@ -567,7 +650,7 @@ bool PortComreset(volatile u8* port)
     {
         return false;
     }
-    PortStop(port);
+    (void)PortStop(port);
     const u32 sctl = Reg(port, kPortRegSctl);
     Reg(port, kPortRegSctl) = (sctl & ~0x0Fu) | 0x01u;
     // Hold DET=1 for 2 ms (spec minimum is 1 ms) on a guaranteed lower-bound
@@ -686,9 +769,7 @@ bool PortErrorRecoverLocked(Port& p)
         return false;
     }
     Reg(port, kPortRegIe) = 0u;
-    PortStop(port);
-    const u32 cmd = Reg(port, kPortRegCmd);
-    if (cmd == kMmioGone || (cmd & (kCmdCr | kCmdFr)) != 0u)
+    if (!PortStop(port))
     {
         // Engine refused to stop within budget: only a port/HBA reset helps.
         return false;
@@ -870,22 +951,25 @@ bool ProgramControllerMsi(CachedCtrl& cc, u8 vector)
     return true;
 }
 
-void DisableControllerMsi(CachedCtrl& cc)
+bool DisableControllerMsi(CachedCtrl& cc)
 {
     if (cc.mmio != nullptr && Reg(cc.mmio, kHbaRegCap) != kMmioGone)
     {
         Reg(cc.mmio, kHbaRegGhc) &= ~kGhcIe;
     }
-    if (cc.msi_cap_offset != 0u)
+    if (cc.msi_cap_offset == 0u)
     {
-        const u32 hdr = pci::PciConfigRead32(cc.addr, cc.msi_cap_offset);
-        if (hdr != 0xFFFFFFFFu && (hdr & 0xFFu) == pci::kPciCapMsi)
-        {
-            const u16 msg_ctrl = static_cast<u16>(((hdr >> 16u) & 0xFFFFu) & ~0x1u);
-            pci::PciConfigWrite32(cc.addr, cc.msi_cap_offset,
-                                  (hdr & 0x0000FFFFu) | (static_cast<u32>(msg_ctrl) << 16u));
-        }
+        return cc.msi_vector == 0u;
     }
+    const u32 hdr = pci::PciConfigRead32(cc.addr, cc.msi_cap_offset);
+    if (hdr == 0xFFFFFFFFu || (hdr & 0xFFu) != pci::kPciCapMsi)
+    {
+        return false;
+    }
+    const u16 msg_ctrl = static_cast<u16>(((hdr >> 16u) & 0xFFFFu) & ~0x1u);
+    pci::PciConfigWrite32(cc.addr, cc.msi_cap_offset, (hdr & 0x0000FFFFu) | (static_cast<u32>(msg_ctrl) << 16u));
+    const u32 rb = pci::PciConfigRead32(cc.addr, cc.msi_cap_offset);
+    return rb != 0xFFFFFFFFu && (rb & 0xFFu) == pci::kPciCapMsi && (((rb >> 16u) & 0x1u) == 0u);
 }
 
 void TryBindControllerMsi(CachedCtrl& cc, u32 ctrl_idx)
@@ -1278,6 +1362,8 @@ const char* SignatureName(u32 sig)
 // chunks, as any failed multi-sector write may. Caller holds p.lock.
 i32 AhciTransferChunked(Port& p, bool write, u64 lba, u32 count, mm::PhysAddr buf_phys)
 {
+    if (!AhciLba48RangeValid(lba, count, p.sector_count))
+        return -1;
     const u8 ata_cmd = write ? kAtaCmdWriteDmaExt : kAtaCmdReadDmaExt;
     const bool ioc = ControllerUsesMsi(p.ctrl_idx);
     u32 done = 0u;
@@ -1304,14 +1390,19 @@ i32 AhciTransferChunked(Port& p, bool write, u64 lba, u32 count, mm::PhysAddr bu
 i32 AhciBlockRead(void* cookie, u64 lba, u32 count, void* buf)
 {
     KDBG_2V(Storage, "drivers/ahci", "AhciBlockRead", "lba", lba, "count", count);
+    u32 slot_idx = 0u;
+    u32 expected_gen = 0u;
+    if (!AhciPortCookieDecode(static_cast<u64>(reinterpret_cast<uptr>(cookie)), &slot_idx, &expected_gen) ||
+        slot_idx >= kMaxPorts)
+        return -1;
     AhciIoFlightScope flight;
-    auto* p = static_cast<Port*>(cookie);
+    Port* p = &g_ports[slot_idx];
     PortLockScope guard(p->lock);
-    if (!__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
+    if (p->cookie_gen != expected_gen || !__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
         return -1;
     if (count == 0u || p->sector_size == 0u || buf == nullptr)
         return -1;
-    if (lba > p->sector_count || count > p->sector_count - lba)
+    if (!AhciLba48RangeValid(lba, count, p->sector_count))
         return -1;
 
     const u64 total_bytes_64 = static_cast<u64>(count) * static_cast<u64>(p->sector_size);
@@ -1348,14 +1439,19 @@ i32 AhciBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
     {
         return -1;
     }
+    u32 slot_idx = 0u;
+    u32 expected_gen = 0u;
+    if (!AhciPortCookieDecode(static_cast<u64>(reinterpret_cast<uptr>(cookie)), &slot_idx, &expected_gen) ||
+        slot_idx >= kMaxPorts)
+        return -1;
     AhciIoFlightScope flight;
-    auto* p = static_cast<Port*>(cookie);
+    Port* p = &g_ports[slot_idx];
     PortLockScope guard(p->lock);
-    if (!__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
+    if (p->cookie_gen != expected_gen || !__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
         return -1;
     if (count == 0u || p->sector_size == 0u || buf == nullptr)
         return -1;
-    if (lba > p->sector_count || count > p->sector_count - lba)
+    if (!AhciLba48RangeValid(lba, count, p->sector_count))
         return -1;
 
     const u64 total_bytes_64 = static_cast<u64>(count) * static_cast<u64>(p->sector_size);
@@ -1422,10 +1518,15 @@ i32 AhciBlockFlush(void* cookie)
     {
         return 0;
     }
+    u32 slot_idx = 0u;
+    u32 expected_gen = 0u;
+    if (!AhciPortCookieDecode(static_cast<u64>(reinterpret_cast<uptr>(cookie)), &slot_idx, &expected_gen) ||
+        slot_idx >= kMaxPorts)
+        return -1;
     AhciIoFlightScope flight;
-    auto* p = static_cast<Port*>(cookie);
+    Port* p = &g_ports[slot_idx];
     PortLockScope guard(p->lock);
-    if (!__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
+    if (p->cookie_gen != expected_gen || !__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
         return -1;
     if (!PortFlushCacheLocked(*p))
     {
@@ -1445,14 +1546,19 @@ i32 AhciBlockDiscard(void* cookie, u64 lba, u32 count)
     {
         return -1;
     }
+    u32 slot_idx = 0u;
+    u32 expected_gen = 0u;
+    if (!AhciPortCookieDecode(static_cast<u64>(reinterpret_cast<uptr>(cookie)), &slot_idx, &expected_gen) ||
+        slot_idx >= kMaxPorts)
+        return -1;
     AhciIoFlightScope flight;
-    auto* p = static_cast<Port*>(cookie);
+    Port* p = &g_ports[slot_idx];
     PortLockScope guard(p->lock);
-    if (!__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
+    if (p->cookie_gen != expected_gen || !__atomic_load_n(&p->online, __ATOMIC_SEQ_CST))
         return -1;
     if (count == 0u)
         return -1;
-    if (lba > p->sector_count || count > p->sector_count - lba)
+    if (!AhciLba48RangeValid(lba, count, p->sector_count))
         return -1;
 
     u8* payload = p->scratch_virt + kIdentOffset;
@@ -1555,6 +1661,12 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
     {
         return false;
     }
+    if (!AhciBar5PortInRange(g_ctrls[ctrl_idx].bar5_size, port_idx))
+    {
+        core::LogWith2Values(core::LogLevel::Warn, "drivers/ahci", "port window exceeds BAR5 size; skipping",
+                             "port_idx", port_idx, "bar5_size", g_ctrls[ctrl_idx].bar5_size);
+        return false;
+    }
     volatile u8* port_regs = hba_base + kHbaPortsBase + static_cast<u64>(port_idx) * kHbaPortStride;
 
     // AHCI 1.3.1 §10.1.1: perform staggered spin-up when CAP.SSS is advertised.
@@ -1573,7 +1685,8 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
         return false;
     }
 
-    Port& p = g_ports[g_port_count];
+    const u32 slot_idx = g_port_count;
+    Port& p = g_ports[slot_idx];
     p.regs = port_regs;
     p.port_idx = port_idx;
     p.ctrl_idx = ctrl_idx;
@@ -1585,6 +1698,7 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
     p.physical_sector_size = 0;
     p.block_handle = kBlockHandleInvalid;
     p.last_block_handle = kBlockHandleInvalid;
+    p.cookie_gen = NextAhciCookieGen();
     p.online = false;
     p.detached = false;
     p.suspended_online = false;
@@ -1624,7 +1738,15 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
         return false;
     }
 
-    PortStop(port_regs);
+    if (!PortStop(port_regs))
+    {
+        core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "port stop before CLB/FB failed idx", port_idx);
+        mm::FreeDmaCoherent(p.scratch_dma);
+        p.scratch_dma = {};
+        p.scratch_phys = 0;
+        p.scratch_virt = nullptr;
+        return false;
+    }
 
     const bool s64a = ControllerSupports64BitDma(ctrl_idx);
     const mm::PhysAddr clb_phys = p.scratch_phys + kCmdListOffset;
@@ -1640,15 +1762,19 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
     if (!PortStart(port_regs))
     {
         core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "port start (BSY/DRQ stuck) idx", port_idx);
-        mm::FreeDmaCoherent(p.scratch_dma);
+        if (PortStop(port_regs))
+            mm::FreeDmaCoherent(p.scratch_dma);
+        p.scratch_dma = {};
+        p.scratch_phys = 0;
+        p.scratch_virt = nullptr;
         return false;
     }
 
     if (!IdentifyDevice(p))
     {
         core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "IDENTIFY DEVICE failed idx", port_idx);
-        PortStop(port_regs);
-        if (p.hba_owns_slot0)
+        const bool stopped = PortStop(port_regs);
+        if (!stopped || p.hba_owns_slot0)
         {
             // The engine never stopped: the HBA may still write the IDENTIFY
             // buffer or received-FIS area. Leak the page rather than recycle it.
@@ -1662,13 +1788,14 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
         p.scratch_dma = {};
         p.scratch_phys = 0;
         p.scratch_virt = nullptr;
+        p.hba_owns_slot0 = false;
         return false;
     }
 
     BlockDesc desc{};
     desc.name = p.name;
     desc.ops = &kAhciOps;
-    desc.cookie = &p;
+    desc.cookie = reinterpret_cast<void*>(static_cast<uptr>(AhciPortCookieEncode(slot_idx, p.cookie_gen)));
     desc.sector_size = p.sector_size;
     desc.sector_count = p.sector_count;
     desc.requires_direct_map_buffer = true;  // single PRD from VirtToPhys(buf)
@@ -1677,8 +1804,16 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
     if (p.block_handle == kBlockHandleInvalid)
     {
         core::Log(core::LogLevel::Error, "drivers/ahci", "block registry full");
-        PortStop(port_regs);
-        mm::FreeDmaCoherent(p.scratch_dma);
+        const bool stopped = PortStop(port_regs);
+        if (stopped && !p.hba_owns_slot0)
+            mm::FreeDmaCoherent(p.scratch_dma);
+        else
+            core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "scratch page leaked on register fail idx",
+                               port_idx);
+        p.scratch_dma = {};
+        p.scratch_phys = 0;
+        p.scratch_virt = nullptr;
+        p.hba_owns_slot0 = false;
         return false;
     }
     p.last_block_handle = p.block_handle;
@@ -1757,9 +1892,9 @@ void BringUpController(const pci::Device& dev, u32 ctrl_idx)
         return;
     }
     const pci::Bar bar5 = pci::PciReadBar(dev.addr, 5);
-    if (bar5.size == 0 || bar5.is_io)
+    if (bar5.size == 0 || bar5.is_io || !AhciBar5HeaderSizeValid(bar5.size))
     {
-        core::Log(core::LogLevel::Error, "drivers/ahci", "BAR5 missing or I/O");
+        core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "BAR5 missing, I/O, or undersized; bytes", bar5.size);
         return;
     }
     CachedCtrl& cc = g_ctrls[ctrl_idx];
@@ -1798,8 +1933,19 @@ void BringUpController(const pci::Device& dev, u32 ctrl_idx)
     cc.msi_vector = 0u;
     cc.msi_64bit = false;
 
+    const u32 init_cap = Reg(hba, kHbaRegCap);
+    const u32 init_ghc = Reg(hba, kHbaRegGhc);
+    if (init_cap == kMmioGone || init_ghc == kMmioGone)
+    {
+        core::Log(core::LogLevel::Error, "drivers/ahci", "HBA MMIO reads all-ones before GHC enable; aborting");
+        cc.active = false;
+        (void)DisableControllerBusMasterVerified(dev.addr);
+        AhciDmaDetach(cc);
+        return;
+    }
+
     // Force AHCI-mode operation (GHC.AE=1); keep GHC.IE disabled until ports are up.
-    Reg(hba, kHbaRegGhc) = (Reg(hba, kHbaRegGhc) | kGhcAe) & ~kGhcIe;
+    Reg(hba, kHbaRegGhc) = (init_ghc | kGhcAe) & ~kGhcIe;
 
     const u32 cap = Reg(hba, kHbaRegCap);
     const u32 vs = Reg(hba, kHbaRegVs);
@@ -1902,6 +2048,12 @@ void BringUpController(const pci::Device& dev, u32 ctrl_idx)
     {
         if ((pi & (1U << i)) == 0)
         {
+            continue;
+        }
+        if (!AhciBar5PortInRange(bar5.size, i))
+        {
+            core::LogWith2Values(core::LogLevel::Warn, "drivers/ahci", "port outside BAR5; skipping", "port_idx", i,
+                                 "bar5_size", bar5.size);
             continue;
         }
         BringUpPort(hba, i, ctrl_idx);
@@ -2063,6 +2215,7 @@ bool AhciNoDiskWriteEnabled()
 void AhciInit()
 {
     KLOG_TRACE_SCOPE("drivers/ahci", "AhciInit");
+    AhciLifecycleLockScope life_guard;
     if (g_init_done)
     {
         return;
@@ -2100,29 +2253,49 @@ void AhciInit()
 void AhciTeardown()
 {
     KLOG_TRACE_SCOPE("drivers/ahci", "AhciTeardown");
+    AhciLifecycleLockScope life_guard;
     if (!g_init_done)
     {
         return;
     }
+    bool ctrl_msi_disabled[kMaxControllers] = {};
+    bool ctrl_bme_off[kMaxControllers] = {};
+    bool port_stopped[kMaxPorts] = {};
+
     // Pass 1: disable controller MSI + GHC.IE first so no IRQ fires during teardown.
     for (u32 c = 0; c < kMaxControllers; ++c)
     {
         if (g_ctrls[c].active)
         {
-            DisableControllerMsi(g_ctrls[c]);
+            ctrl_msi_disabled[c] = DisableControllerMsi(g_ctrls[c]);
         }
     }
-    // Pass 2: per port under p.lock, mark offline and stop port DMA.
-    for (u32 i = 0; i < g_port_count; ++i)
+    // Pass 2: per port under p.lock, mark offline, bump cookie_gen, and stop port DMA.
+    const u32 count = g_port_count;
+    for (u32 i = 0; i < count; ++i)
     {
         Port& p = g_ports[i];
         PortLockScope guard(p.lock);
         __atomic_store_n(&p.online, false, __ATOMIC_RELEASE);
-        if (p.regs != nullptr && Reg(p.regs, kPortRegSsts) != kMmioGone)
+        p.cookie_gen = NextAhciCookieGen();
+        if (p.regs == nullptr)
+        {
+            port_stopped[i] = !p.hba_owns_slot0;
+        }
+        else if (Reg(p.regs, kPortRegSsts) == kMmioGone)
+        {
+            // Absent/all-ones MMIO cannot confirm the command engine stopped;
+            // require verified controller BME-off before freeing scratch_dma.
+            port_stopped[i] = false;
+        }
+        else
         {
             Reg(p.regs, kPortRegIe) = 0u;
-            PortStop(p.regs);
+            const bool stopped = PortStop(p.regs);
             ClearPortSerrRw1c(p.regs);
+            if (!stopped)
+                p.hba_owns_slot0 = true;
+            port_stopped[i] = stopped && !p.hba_owns_slot0;
         }
         if (p.block_handle != kBlockHandleInvalid)
         {
@@ -2131,38 +2304,46 @@ void AhciTeardown()
         }
         p.regs = nullptr;
     }
-    // Pass 3: disable PCI Bus Master Enable across active controllers.
+    // Pass 3: disable PCI Bus Master Enable across active controllers with readback.
     for (u32 c = 0; c < kMaxControllers; ++c)
     {
         if (!g_ctrls[c].active)
         {
             continue;
         }
-        const u32 cmd_status = pci::PciConfigRead32(g_ctrls[c].addr, 0x04);
-        if (cmd_status != 0xFFFFFFFFu)
-        {
-            const u16 cmd = static_cast<u16>(cmd_status & 0xFFFFu);
-            if ((cmd & 0x4u) != 0)
-            {
-                const u16 new_cmd = static_cast<u16>(cmd & ~0x4u);
-                pci::PciConfigWrite32(g_ctrls[c].addr, 0x04, static_cast<u32>(new_cmd));
-            }
-        }
-        // Pass 1 disabled MSI, so the HBA can no longer signal the vector.
+        ctrl_bme_off[c] = DisableControllerBusMasterVerified(g_ctrls[c].addr);
         if (g_ctrls[c].msi_vector != 0u)
-            arch::IrqFreeVector(g_ctrls[c].msi_vector);
+        {
+            if (ctrl_bme_off[c] && ctrl_msi_disabled[c])
+                arch::IrqFreeVector(g_ctrls[c].msi_vector);
+            else
+                core::LogWithValue(core::LogLevel::Error, "drivers/ahci",
+                                   "teardown: MSI/BME disable unverified; quarantining vector", g_ctrls[c].msi_vector);
+        }
         g_ctrls[c].msi_vector = 0u;
         g_ctrls[c].msi_cap_offset = 0u;
         g_ctrls[c].active = false;
     }
-    // Pass 4: per port under p.lock, free scratch_dma and reset non-lock fields.
-    for (u32 i = 0; i < g_port_count; ++i)
+    // Pass 4: per port under p.lock, free scratch_dma only when both port stop
+    // (!hba_owns_slot0) and controller BME-off are verified, and reset all
+    // non-lock fields.
+    for (u32 i = 0; i < count; ++i)
     {
         Port& p = g_ports[i];
         PortLockScope guard(p.lock);
+        const bool can_free =
+            (port_stopped[i] && !p.hba_owns_slot0) && (p.ctrl_idx < kMaxControllers && ctrl_bme_off[p.ctrl_idx]);
         if (p.scratch_dma.virt != nullptr)
         {
-            mm::FreeDmaCoherent(p.scratch_dma);
+            if (can_free)
+            {
+                mm::FreeDmaCoherent(p.scratch_dma);
+            }
+            else
+            {
+                core::LogWithValue(core::LogLevel::Error, "drivers/ahci",
+                                   "teardown: DMA stop unverified; retaining scratch page idx", p.port_idx);
+            }
         }
         p.port_idx = 0;
         p.ctrl_idx = 0;
@@ -2177,6 +2358,7 @@ void AhciTeardown()
         p.name[0] = '\0';
         p.online = false;
         p.detached = false;
+        p.hba_owns_slot0 = false;
         p.irq_seq = 0;
         p.irq_status_latched = 0;
     }
@@ -2242,6 +2424,7 @@ void AhciPowerSentinel(const char* head, const SentinelField* fields, u32 count)
 
 ::duetos::power::SuspendVerdict AhciSuspendPrepare()
 {
+    AhciLifecycleLockScope life_guard;
     if (!g_init_done || g_port_count == 0u)
         return ::duetos::power::SuspendVerdict::Ready;
     if (__atomic_load_n(&g_ahci_in_flight, __ATOMIC_ACQUIRE) != 0u)
@@ -2308,7 +2491,7 @@ void AhciPowerSentinel(const char* head, const SentinelField* fields, u32 count)
     {
         if (g_ctrls[c].active)
         {
-            DisableControllerMsi(g_ctrls[c]);
+            (void)DisableControllerMsi(g_ctrls[c]);
         }
     }
     for (u32 i = 0u; i < g_port_count; ++i)
@@ -2317,23 +2500,15 @@ void AhciPowerSentinel(const char* head, const SentinelField* fields, u32 count)
         if (p.suspended_online && p.regs != nullptr && Reg(p.regs, kPortRegSsts) != kMmioGone)
         {
             Reg(p.regs, kPortRegIe) = 0u;
-            PortStop(p.regs);
+            if (!PortStop(p.regs))
+                p.hba_owns_slot0 = true;
         }
     }
     for (u32 c = 0u; c < kMaxControllers; ++c)
     {
         if (!g_ctrls[c].active)
             continue;
-        const u32 cmd_status = pci::PciConfigRead32(g_ctrls[c].addr, 0x04);
-        if (cmd_status != 0xFFFFFFFFu)
-        {
-            const u16 cmd = static_cast<u16>(cmd_status & 0xFFFFu);
-            if ((cmd & 0x4u) != 0u)
-            {
-                const u16 new_cmd = static_cast<u16>(cmd & ~0x4u);
-                pci::PciConfigWrite32(g_ctrls[c].addr, 0x04, static_cast<u32>(new_cmd));
-            }
-        }
+        (void)DisableControllerBusMasterVerified(g_ctrls[c].addr);
     }
     g_ahci_suspended = true;
     return ::duetos::power::SuspendVerdict::Ready;
@@ -2341,6 +2516,7 @@ void AhciPowerSentinel(const char* head, const SentinelField* fields, u32 count)
 
 void AhciSuspendResume()
 {
+    AhciLifecycleLockScope life_guard;
     if (!g_ahci_suspended)
         return;
     g_ahci_suspended = false;
@@ -2382,7 +2558,8 @@ void AhciSuspendResume()
         }
         if (AhciPortVanished(p.regs))
             continue;
-        PortStop(p.regs);
+        if (!PortStop(p.regs))
+            continue;
         const bool s64a = ControllerSupports64BitDma(p.ctrl_idx);
         const mm::PhysAddr clb_phys = p.scratch_phys + kCmdListOffset;
         const mm::PhysAddr fb_phys = p.scratch_phys + kFisOffset;
@@ -2441,6 +2618,15 @@ bool AhciShutdownTryLock(sched::Mutex& m)
 
 void AhciShutdownPrepare(::duetos::power::ShutdownKind kind)
 {
+    if (!AhciShutdownTryLock(g_ahci_lifecycle_lock))
+    {
+        KLOG_WARN("drivers/ahci", "shutdown: lifecycle lock busy past budget; skipping quiesce");
+        return;
+    }
+    struct UnlockLife
+    {
+        ~UnlockLife() { sched::MutexUnlock(&g_ahci_lifecycle_lock); }
+    } unlock_life;
     if (!g_init_done || g_ahci_suspended)
         return;
     const bool allow_flush = AhciWriteMutationAllowed(AhciNoDiskWriteEnabled());
@@ -2484,7 +2670,7 @@ void AhciShutdownPrepare(::duetos::power::ShutdownKind kind)
             if (!p.hba_owns_slot0 && Reg(p.regs, kPortRegSsts) != kMmioGone)
             {
                 Reg(p.regs, kPortRegIe) = 0u;
-                PortStop(p.regs);
+                (void)PortStop(p.regs);
             }
         }
         sched::MutexUnlock(&p.lock);
@@ -2562,14 +2748,17 @@ void AhciSelfTest()
 
 void AhciHealthPoll()
 {
-    if (g_ahci_suspended)
+    AhciLifecycleTryLockScope life_guard;
+    if (!life_guard.Acquired() || g_ahci_suspended || !g_init_done)
         return;
     for (u32 i = 0; i < g_port_count; ++i)
     {
         Port& p = g_ports[i];
+        PortTryLockScope port_guard(p.lock);
+        if (!port_guard.Acquired())
+            continue;
         if (__atomic_load_n(&p.online, __ATOMIC_ACQUIRE) && p.regs != nullptr && AhciPortVanished(p.regs))
         {
-            PortLockScope guard(p.lock);
             (void)DetachPortLocked(p, "poll");
         }
     }
@@ -2599,7 +2788,8 @@ bool ReattachPortLocked(Port& p)
     }
     if (p.regs == nullptr)
     {
-        if (p.ctrl_idx < kMaxControllers && g_ctrls[p.ctrl_idx].active && g_ctrls[p.ctrl_idx].mmio != nullptr)
+        if (p.ctrl_idx < kMaxControllers && g_ctrls[p.ctrl_idx].active && g_ctrls[p.ctrl_idx].mmio != nullptr &&
+            AhciBar5PortInRange(g_ctrls[p.ctrl_idx].bar5_size, p.port_idx))
             p.regs = g_ctrls[p.ctrl_idx].mmio + kHbaPortsBase + static_cast<u64>(p.port_idx) * kHbaPortStride;
         else
             return false;
@@ -2631,8 +2821,7 @@ bool ReattachPortLocked(Port& p)
     }
     // AHCI 1.3.1 sec 3.3.1/3.3.3: PxCLB/PxFB may only be re-programmed (and
     // the command list rewritten) once PxCMD.CR and FR read 0.
-    PortStop(p.regs);
-    if ((Reg(p.regs, kPortRegCmd) & (kCmdCr | kCmdFr)) != 0u)
+    if (!PortStop(p.regs))
     {
         core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "reattach: command engine still running idx",
                            port_idx);
@@ -2666,14 +2855,17 @@ bool ReattachPortLocked(Port& p)
     if (!IdentifyDevice(p))
     {
         core::LogWithValue(core::LogLevel::Error, "drivers/ahci", "reattach: IDENTIFY failed idx", port_idx);
-        PortStop(p.regs);
+        if (!PortStop(p.regs))
+            p.hba_owns_slot0 = true;
         return false;
     }
 
+    const u32 slot_idx = static_cast<u32>(&p - g_ports);
+    p.cookie_gen = NextAhciCookieGen();
     BlockDesc desc{};
     desc.name = p.name;
     desc.ops = &kAhciOps;
-    desc.cookie = &p;
+    desc.cookie = reinterpret_cast<void*>(static_cast<uptr>(AhciPortCookieEncode(slot_idx, p.cookie_gen)));
     desc.sector_size = p.sector_size;
     desc.sector_count = p.sector_count;
     desc.requires_direct_map_buffer = true; // single PRD from VirtToPhys(buf)
@@ -2682,7 +2874,8 @@ bool ReattachPortLocked(Port& p)
     if (h == kBlockHandleInvalid)
     {
         core::Log(core::LogLevel::Error, "drivers/ahci", "reattach: block registry full");
-        PortStop(p.regs);
+        if (!PortStop(p.regs))
+            p.hba_owns_slot0 = true;
         return false;
     }
     p.block_handle = h;
@@ -2759,6 +2952,7 @@ bool RecoverPortSlot(u32 slot_idx)
 
 bool AhciHandlePortDetach(u32 port_idx)
 {
+    AhciLifecycleLockScope life_guard;
     for (u32 i = 0; i < g_port_count; ++i)
     {
         if (g_ports[i].port_idx != port_idx)
@@ -2770,6 +2964,7 @@ bool AhciHandlePortDetach(u32 port_idx)
 
 bool AhciReattachPort(u32 port_idx)
 {
+    AhciLifecycleLockScope life_guard;
     if (g_ahci_suspended || !g_init_done)
         return false;
 
@@ -2788,6 +2983,8 @@ bool AhciReattachPort(u32 port_idx)
             continue;
         if ((g_ctrls[c].pi & (1u << port_idx)) == 0u)
             continue;
+        if (!AhciBar5PortInRange(g_ctrls[c].bar5_size, port_idx))
+            continue;
         if (Reg(g_ctrls[c].mmio, kHbaRegCap) == kMmioGone)
             continue;
         return BringUpPort(g_ctrls[c].mmio, port_idx, c);
@@ -2797,26 +2994,39 @@ bool AhciReattachPort(u32 port_idx)
 
 void AhciHotplugPoll()
 {
-    if (g_ahci_suspended || !g_init_done)
+    AhciLifecycleTryLockScope life_guard;
+    if (!life_guard.Acquired() || g_ahci_suspended || !g_init_done)
         return;
 
     for (u32 i = 0; i < g_port_count; ++i)
     {
         Port& p = g_ports[i];
-        if (p.regs == nullptr)
-            continue;
-        const bool was_online = __atomic_load_n(&p.online, __ATOMIC_ACQUIRE);
-        const u32 ssts = Reg(p.regs, kPortRegSsts);
-        const u32 serr = (ssts == kMmioGone) ? kMmioGone : Reg(p.regs, kPortRegSerr);
-        const u32 in_flight = (ssts == kMmioGone) ? 0u : (Reg(p.regs, kPortRegCi) | Reg(p.regs, kPortRegSact));
-        const AhciPortLinkEvent link_ev = AhciEvaluatePortLinkEvent(was_online, ssts, serr, in_flight);
-        if (link_ev.action == AhciPortRecoveryAction::AbortAndComreset)
+        bool need_recover = false;
+        AhciHotplugAction action = AhciHotplugAction::None;
+        {
+            PortTryLockScope port_guard(p.lock);
+            if (!port_guard.Acquired() || p.regs == nullptr)
+                continue;
+            const bool was_online = __atomic_load_n(&p.online, __ATOMIC_ACQUIRE);
+            const u32 ssts = Reg(p.regs, kPortRegSsts);
+            const u32 serr = (ssts == kMmioGone) ? kMmioGone : Reg(p.regs, kPortRegSerr);
+            const u32 in_flight = (ssts == kMmioGone) ? 0u : (Reg(p.regs, kPortRegCi) | Reg(p.regs, kPortRegSact));
+            const AhciPortLinkEvent link_ev = AhciEvaluatePortLinkEvent(was_online, ssts, serr, in_flight);
+            if (link_ev.action == AhciPortRecoveryAction::AbortAndComreset)
+            {
+                need_recover = true;
+            }
+            else
+            {
+                const u32 sig = (ssts == kMmioGone) ? kMmioGone : Reg(p.regs, kPortRegSig);
+                action = AhciEvaluateHotplugTransition(was_online, ssts, sig);
+            }
+        }
+        if (need_recover)
         {
             (void)RecoverPortSlot(i);
             continue;
         }
-        const u32 sig = (ssts == kMmioGone) ? kMmioGone : Reg(p.regs, kPortRegSig);
-        const AhciHotplugAction action = AhciEvaluateHotplugTransition(was_online, ssts, sig);
         if (action == AhciHotplugAction::Detach)
         {
             (void)DetachPortSlot(i, "hot-unplug");
@@ -2837,6 +3047,8 @@ void AhciHotplugPoll()
         for (u32 pi_idx = 0; pi_idx < limit; ++pi_idx)
         {
             if ((g_ctrls[c].pi & (1u << pi_idx)) == 0u)
+                continue;
+            if (!AhciBar5PortInRange(g_ctrls[c].bar5_size, pi_idx))
                 continue;
             bool tracked = false;
             for (u32 k = 0; k < g_port_count; ++k)
@@ -2941,7 +3153,7 @@ u64 PanicWriteChunked(Port& p, u64 base_lba, const u8* bytes, u64 len, u64 reser
         {
             break;
         }
-        if (cur_lba + sectors > reserved_last)
+        if (cur_lba + sectors > reserved_last || !AhciLba48RangeValid(cur_lba, sectors, p.sector_count))
         {
             break;
         }

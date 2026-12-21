@@ -71,26 +71,51 @@ bool DiskRecordLive(const Disk& d)
     return d.block_generation != 0u && drivers::storage::BlockDeviceGeneration(d.block_handle) == d.block_generation;
 }
 
-// Slot for a new record of `block_handle`: append while there is room, else
-// the highest stale slot after which no live record of the same handle
-// exists (so the newest index of a handle stays its current table). A stale
-// record's partition views died with its parent's generation, so its slot
-// and g_part_names row are free. kMaxDisks when nothing can be reused.
+// Slot for a new record of `block_handle`: reuse an existing record for the
+// same handle first (so reprobing never grows the registry or leaves duplicate
+// live records behind), else append while there is room, else reuse the highest
+// stale slot. Returns kMaxDisks only when all kMaxDisks slots hold live records
+// for other handles.
 u32 PickDiskSlot(u32 block_handle)
 {
+    for (u32 i = g_disk_count; i-- > 0;)
+    {
+        if (g_disks[i].block_handle == block_handle && g_disks[i].block_generation != 0u)
+            return i;
+    }
     if (g_disk_count < kMaxDisks)
         return g_disk_count;
     for (u32 i = kMaxDisks; i-- > 0;)
     {
-        if (DiskRecordLive(g_disks[i]))
-        {
-            if (g_disks[i].block_handle == block_handle)
-                return kMaxDisks; // every lower slot would precede this live record
-            continue;
-        }
-        return i;
+        if (!DiskRecordLive(g_disks[i]))
+            return i;
     }
     return kMaxDisks;
+}
+
+// Retire all prior Disk records for `block_handle` and unregister their live
+// partition views so reprobing a live handle never leaves duplicate views
+// addressing the same LBAs or stale crash-dump records behind. Called only
+// after the replacement GPT has passed full validation (steps 1-3).
+void RetirePriorDiskRecords(u32 block_handle)
+{
+    for (u32 di = 0u; di < g_disk_count; ++di)
+    {
+        Disk& old = g_disks[di];
+        if (old.block_handle != block_handle || old.block_generation == 0u)
+            continue;
+        for (u32 pi = 0u; pi < old.partition_count && pi < kMaxPartitionsPerDisk; ++pi)
+        {
+            const u32 ph = old.partition_block_handles[pi];
+            const u32 pgen = old.partition_block_generations[pi];
+            if (ph != drivers::storage::kBlockHandleInvalid && pgen != 0u)
+                (void)drivers::storage::BlockDeviceUnregisterForGeneration(ph, pgen);
+            old.partition_block_handles[pi] = drivers::storage::kBlockHandleInvalid;
+            old.partition_block_generations[pi] = 0u;
+        }
+        old.block_generation = 0u;
+        old.partition_count = 0u;
+    }
 }
 
 bool IsZeroGuid(const u8* guid)
@@ -355,9 +380,9 @@ bool GptProbeImpl(u32 block_handle, bool check_gen, u32 expected_generation, u32
         core::LogWithValue(core::LogLevel::Warn, "fs/gpt", "block handle not live", block_handle);
         return false;
     }
-    if (sector_size < 512 || sector_count < 34)
+    if (sector_size < 512 || (sector_size & (sector_size - 1u)) != 0u || sector_count < 34)
     {
-        core::Log(core::LogLevel::Warn, "fs/gpt", "disk too small or sector_size < 512");
+        core::Log(core::LogLevel::Warn, "fs/gpt", "disk too small or non-power-of-two sector_size < 512");
         return false;
     }
 
@@ -401,7 +426,17 @@ bool GptProbeImpl(u32 block_handle, bool check_gen, u32 expected_generation, u32
     // or 4 × 4096-byte sectors. Also in .bss — see rationale on `sector`.
     constexpr u64 kEntriesBytes = u64(kGptEntryCountStd) * kGptEntrySizeStd;
     static u8 entries[kEntriesBytes];
-    const u64 array_sectors = (kEntriesBytes + sector_size - 1) / sector_size;
+    if ((kEntriesBytes % sector_size) != 0u)
+    {
+        core::Log(core::LogLevel::Warn, "fs/gpt", "sector_size does not divide GPT entry array");
+        return false;
+    }
+    const u64 array_sectors = kEntriesBytes / sector_size;
+    if (array_sectors == 0u || array_sectors > sizeof(entries) / sector_size)
+    {
+        core::Log(core::LogLevel::Warn, "fs/gpt", "GPT entry array exceeds scratch buffer");
+        return false;
+    }
     // Overflow-safe extent check (subtractive form): a crafted
     // partition_entry_lba near U64_MAX would wrap `lba + array_sectors`
     // below sector_count and pass a naive `>` test. The downstream
@@ -449,7 +484,9 @@ bool GptProbeImpl(u32 block_handle, bool check_gen, u32 expected_generation, u32
         return false;
     }
 
-    // 4) Register the disk and collect non-empty partitions.
+    // 4) Retire any previous records and live partition views for this handle
+    // now that the new table is validated, then publish the replacement disk.
+    RetirePriorDiskRecords(block_handle);
     Disk& disk = g_disks[slot];
     ZeroBytes(reinterpret_cast<u8*>(&disk), sizeof(disk));
     disk.block_handle = block_handle;
@@ -647,30 +684,31 @@ bool GptPartitionBlockHandle(u32 disk_index, u32 part_index, u32* out_handle, u3
     return true;
 }
 
-bool GptFindCrashDumpRegion(u32 block_handle, u64* first_lba_out, u64* sector_count_out)
+bool GptFindCrashDumpRegionForGeneration(u32 block_handle, u32 expected_generation, u64* first_lba_out,
+                                         u64* sector_count_out)
 {
-    if (first_lba_out == nullptr || sector_count_out == nullptr)
+    if (first_lba_out == nullptr || sector_count_out == nullptr || expected_generation == 0u)
     {
         return false;
     }
-    // Newest record first: an install re-probes the disk in-session and a
-    // re-attached disk is re-probed, so the newest record of the handle is
-    // its current table. (No generation check here: this runs on the panic
-    // path, which must not take the block-registry lock.)
+    // Inspect ONLY the newest live/active record for `block_handle`. If it
+    // does not match `expected_generation` or carries no crash-dump partition,
+    // fail closed immediately -- never fall through to an older disk's record.
     for (u32 remaining = g_disk_count; remaining > 0; --remaining)
     {
         const u32 di = remaining - 1;
         const Disk& d = g_disks[di];
-        if (d.block_handle != block_handle)
+        if (d.block_handle != block_handle || d.block_generation == 0u)
         {
             continue;
         }
-        for (u32 pi = 0; pi < d.partition_count; ++pi)
+        if (d.block_generation != expected_generation)
+        {
+            return false;
+        }
+        for (u32 pi = 0; pi < d.partition_count && pi < kMaxPartitionsPerDisk; ++pi)
         {
             const Partition& p = d.partitions[pi];
-            // Byte-wise compare against our private dump-type GUID.
-            // Both buffers are 16 bytes; no early-out micro-opt
-            // because the hit count is tiny.
             bool match = true;
             for (u32 i = 0; i < kGuidBytes; ++i)
             {
@@ -692,8 +730,19 @@ bool GptFindCrashDumpRegion(u32 block_handle, u64* first_lba_out, u64* sector_co
             *sector_count_out = (p.last_lba - p.first_lba) + 1;
             return true;
         }
+        return false;
     }
     return false;
+}
+
+bool GptFindCrashDumpRegion(u32 block_handle, u64* first_lba_out, u64* sector_count_out)
+{
+    const u32 live_gen = drivers::storage::BlockDeviceLiveGenerationPanic(block_handle);
+    if (live_gen == 0u)
+    {
+        return false;
+    }
+    return GptFindCrashDumpRegionForGeneration(block_handle, live_gen, first_lba_out, sector_count_out);
 }
 
 bool GptCrashDumpRegionSane(u64 first_lba, u64 sector_count, u64 device_sectors, u64 min_sectors)

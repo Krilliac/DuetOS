@@ -11166,3 +11166,96 @@ add_test(
     COMMAND Python3::Interpreter -B
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-dp-sec-core-diag-contract.py"
 )
+
+# FIX-dp-storage-virtio: Deep Pass storage/virtio/gpt/boot_slot hardening suites
+# (dual:s16:6+4, db:s16:00..03, gm:s16:00..03/05/06, gm:s21:00..02, db:s23:01..02,
+# gm:s23:03, FL-block-raw-cookie-ahci). Uses GNU __atomic / verbatim kernel
+# extractions, so built on non-MSVC toolchains (Linux Clang ASan+UBSan & TSan).
+if(NOT MSVC)
+    add_host_test(dp_block_ram_cascade)
+    target_compile_definitions(test_dp_block_ram_cascade PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(
+        test_dp_block_ram_cascade
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/block.cpp"
+    )
+    target_link_libraries(test_dp_block_ram_cascade PRIVATE Threads::Threads)
+
+    add_host_test(dp_ahci_hardening)
+    target_compile_definitions(test_dp_ahci_hardening PRIVATE DUETOS_HOST_TEST=1)
+    target_link_libraries(test_dp_ahci_hardening PRIVATE Threads::Threads)
+    host_kernel_function_optional(dp_ahci_hardening drivers/storage/ahci.cpp "bool PortStop" dpa_port_stop_new)
+    host_kernel_function_optional(dp_ahci_hardening drivers/storage/ahci.cpp "bool DisableControllerMsi" dpa_disable_msi_new)
+    host_kernel_function_optional(dp_ahci_hardening drivers/storage/ahci.cpp "bool DisableControllerBusMasterVerified" dpa_disable_bme_verified)
+    host_kernel_function_optional(dp_ahci_hardening drivers/storage/ahci.cpp "u32 NextAhciCookieGen" dpa_next_cookie_gen)
+    host_kernel_function(dp_ahci_hardening drivers/storage/ahci.cpp "i32 AhciTransferChunked" dpa_ahci_chunked)
+    host_kernel_function(dp_ahci_hardening drivers/storage/ahci.cpp "i32 AhciBlockRead" dpa_ahci_read)
+    host_kernel_function(dp_ahci_hardening drivers/storage/ahci.cpp "i32 AhciBlockWrite" dpa_ahci_write)
+    host_kernel_function(dp_ahci_hardening drivers/storage/ahci.cpp "i32 AhciBlockDiscard" dpa_ahci_discard)
+    host_kernel_function(dp_ahci_hardening drivers/storage/ahci.cpp "bool BringUpPort" dpa_bringup_port)
+    host_kernel_function(dp_ahci_hardening drivers/storage/ahci.cpp "void BringUpController" dpa_bringup_controller)
+    host_kernel_function(dp_ahci_hardening drivers/storage/ahci.cpp "void AhciTeardown" dpa_ahci_teardown)
+    host_kernel_function(dp_ahci_hardening drivers/storage/ahci.cpp "void AhciHealthPoll" dpa_ahci_health_poll)
+    host_kernel_function(dp_ahci_hardening drivers/storage/ahci.cpp "void AhciHotplugPoll" dpa_ahci_hotplug_poll)
+
+    add_host_test(dp_nvme_hardening)
+    target_compile_definitions(test_dp_nvme_hardening PRIVATE DUETOS_HOST_TEST=1)
+    host_kernel_function(dp_nvme_hardening drivers/storage/nvme.cpp "bool WaitControllerNotReady" dpn_wait_not_ready)
+    host_kernel_function(dp_nvme_hardening drivers/storage/nvme.cpp "void QuiesceController" dpn_quiesce)
+    host_kernel_function(dp_nvme_hardening drivers/storage/nvme.cpp "void FreeControllerDmaResources" dpn_free_dma)
+    host_kernel_function(dp_nvme_hardening drivers/storage/nvme.cpp "void StopControllerDma" dpn_stop_dma)
+    host_kernel_function(dp_nvme_hardening drivers/storage/nvme.cpp "void AbortBringUp" dpn_abort_bringup)
+    host_kernel_function(dp_nvme_hardening drivers/storage/nvme.cpp "bool BringUpControllerBound" dpn_bringup_bound)
+
+    add_host_test(dp_sdhci_hardening)
+    target_compile_definitions(
+        test_dp_sdhci_hardening
+        PRIVATE
+            DUETOS_HOST_TEST=1
+            DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+    )
+    target_sources(
+        test_dp_sdhci_hardening
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/sdhci.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/sdhci_blk.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/sdhci_pci.cpp"
+    )
+
+    add_host_test(dp_virtio_net_hardening)
+    target_compile_definitions(test_dp_virtio_net_hardening PRIVATE DUETOS_HOST_TEST=1)
+    target_link_libraries(test_dp_virtio_net_hardening PRIVATE Threads::Threads)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "StartDisposition TryBeginStart" dpvn_try_begin_start)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "bool TryBeginStop" dpvn_try_begin_stop)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "void SetPhase" dpvn_set_phase)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "bool CompleteStart" dpvn_complete_start)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "void ClearRuntimeFields" dpvn_clear_runtime)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "bool SetBusMaster" dpvn_set_bme)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "u8 ReadDeviceStatus" dpvn_read_status)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "void WriteDeviceStatus" dpvn_write_status)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "bool ResetDevice" dpvn_reset_device)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "void FreeDmaStorage" dpvn_free_dma)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "void MarkDeviceFaulted" dpvn_mark_faulted)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "bool WaitForJoins" dpvn_wait_joins)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "bool UnbindStack" dpvn_unbind_stack)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "bool RetireUnstartedWorker" dpvn_retire_unstarted)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "void ReleaseIrqVector" dpvn_release_irq)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "contract::TeardownProof StopHardwareAndDisarm" dpvn_stop_hw)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "bool AbortBringUp" dpvn_abort_bringup)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "bool QuiesceStartedContext" dpvn_quiesce_started)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "void DropStagedTransport" dpvn_drop_staged)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "bool VirtioNetIsStaged" dpvn_is_staged)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "bool VirtioNetQuiesce" dpvn_quiesce)
+    host_kernel_function(dp_virtio_net_hardening drivers/virtio/virtio_net.cpp "bool VirtioNetDetach" dpvn_detach)
+
+    add_host_test(dp_gpt_bootslot_hardening)
+    target_compile_definitions(test_dp_gpt_bootslot_hardening PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(
+        test_dp_gpt_bootslot_hardening
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/block.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/gpt.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/boot_slot.cpp"
+    )
+endif()

@@ -2,6 +2,8 @@
 
 #include "util/types.h"
 
+#define DUETOS_BOOT_SLOT_HAS_AUTH_MAC 1
+
 /*
  * DuetOS — A/B kernel boot slots.
  *
@@ -298,6 +300,34 @@ i32 GrubEnvLoaderTries(const u8* buf, u64 buf_len);
 // ---------------------------------------------------------------
 using LoadFn = i64 (*)(void* ctx, u8* buf, u64 cap);
 using SaveFn = bool (*)(void* ctx, const u8* buf, u64 len);
+
+/// Buffer capacity sufficient for an authenticated boot-slot record
+/// (canonical state fields + `mac=<64-hex>\n`).
+inline constexpr u64 kAuthRecordCapacity = 384;
+
+/// Minimum HMAC-SHA256 authentication key size in bytes (256-bit key).
+inline constexpr u64 kAuthKeyBytes = 32;
+
+/// HMAC-SHA256 tag size in bytes.
+inline constexpr u64 kAuthMacBytes = 32;
+
+/// Serialise `state` with a domain-separated HMAC-SHA256 `mac=<64-hex>` footer
+/// keyed by `key[0..key_len)` (`key_len >= kAuthKeyBytes`). Returns bytes
+/// written, or 0 on invalid arguments / invalid `state.active` / overflow.
+/// Note: caller wiring into `updater.cpp` / `installer.cpp` and TPM-backed
+/// monotonic storage (preventing offline replay/deletion on TPM-less systems)
+/// live outside `boot_slot.{h,cpp}`.
+u64 SerialiseAuthenticated(const State& state, const u8* key, u64 key_len, u8* buf, u64 buf_cap);
+
+/// Verify the `mac=<64-hex>` footer over `buf[0..buf_len)` in constant time
+/// using `key[0..key_len)` (`key_len >= kAuthKeyBytes`) and parse the verified
+/// body into `*out`. Rejects unsigned, truncated, trailing-garbage, or
+/// tampered records fail-closed (`*out = Default()`, `out->valid = false`).
+bool ParseAuthenticated(const u8* buf, u64 buf_len, const u8* key, u64 key_len, State* out);
+
+/// Authenticated callback-based persistence helpers matching `LoadVia`/`SaveVia`.
+bool LoadAuthenticatedVia(LoadFn fn, void* ctx, const u8* key, u64 key_len, State* out);
+bool SaveAuthenticatedVia(SaveFn fn, void* ctx, const u8* key, u64 key_len, const State& state);
 
 /// Read + parse the state file through `fn`. On success writes
 /// the parsed state into `*out` and returns true. On any error

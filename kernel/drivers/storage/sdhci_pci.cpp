@@ -80,6 +80,15 @@ i32 SdhciPciBounceRead(SdhciBlockDevice* dev, SdhciPciDmaWindow* win, u64 lba, u
     {
         return -1;
     }
+    // Refuse before touching the shared DMA bounce window if a prior transfer
+    // failed to confirm ADMA2 quiescence or the device is already detached.
+    if (!dev->mounted || dev->detached || dev->dma_unquiesced)
+    {
+        dev->last_blk_status = dev->dma_unquiesced
+                                   ? SdhciBlkStatus::DmaError
+                                   : (dev->detached ? SdhciBlkStatus::CardEjected : SdhciBlkStatus::NotMounted);
+        return -1;
+    }
     u8* out = static_cast<u8*>(buf);
     while (count > 0u)
     {
@@ -110,6 +119,13 @@ i32 SdhciPciBounceWrite(SdhciBlockDevice* dev, SdhciPciDmaWindow* win, u64 lba, 
     {
         ++dev->wp_refusal_count;
         dev->last_blk_status = SdhciBlkStatus::WriteProtected;
+        return -1;
+    }
+    if (!dev->mounted || dev->detached || dev->dma_unquiesced)
+    {
+        dev->last_blk_status = dev->dma_unquiesced
+                                   ? SdhciBlkStatus::DmaError
+                                   : (dev->detached ? SdhciBlkStatus::CardEjected : SdhciBlkStatus::NotMounted);
         return -1;
     }
     const u8* in = static_cast<const u8*>(buf);
@@ -374,7 +390,7 @@ i32 OpRead(void* cookie, u64 lba, u32 count, void* buf)
         return -1;
     }
     sched::MutexLock(&s->io_lock);
-    const i32 rc = s->in_use ? SdhciPciBounceRead(&s->dev, &s->win, lba, count, buf) : -1;
+    const i32 rc = (s->in_use && !s->dev.dma_unquiesced) ? SdhciPciBounceRead(&s->dev, &s->win, lba, count, buf) : -1;
     sched::MutexUnlock(&s->io_lock);
     return rc;
 }
@@ -387,7 +403,7 @@ i32 OpWrite(void* cookie, u64 lba, u32 count, const void* buf)
         return -1;
     }
     sched::MutexLock(&s->io_lock);
-    const i32 rc = s->in_use ? SdhciPciBounceWrite(&s->dev, &s->win, lba, count, buf) : -1;
+    const i32 rc = (s->in_use && !s->dev.dma_unquiesced) ? SdhciPciBounceWrite(&s->dev, &s->win, lba, count, buf) : -1;
     sched::MutexUnlock(&s->io_lock);
     return rc;
 }
@@ -400,7 +416,7 @@ i32 OpFlush(void* cookie)
         return -1;
     }
     sched::MutexLock(&s->io_lock);
-    const i32 rc = (s->in_use && FlushDevice(&s->dev) == SdhciBlkStatus::Ok) ? 0 : -1;
+    const i32 rc = (s->in_use && !s->dev.dma_unquiesced && FlushDevice(&s->dev) == SdhciBlkStatus::Ok) ? 0 : -1;
     sched::MutexUnlock(&s->io_lock);
     return rc;
 }
@@ -674,7 +690,7 @@ void SdhciPciTeardown()
     sched::MutexLock(&g_life_lock);
     for (Slot& s : g_slots)
     {
-        if (!s.in_use)
+        if (!s.in_use && !s.window_live)
         {
             continue;
         }
