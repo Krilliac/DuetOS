@@ -11379,3 +11379,27 @@ add_test(
     COMMAND Python3::Interpreter -B
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-browser-assistant-context-contract.py"
 )
+
+# Single-line text editing core (apps/text_edit_core.h): caret, selection, paste, bounds.
+add_host_test(text_edit_core)
+
+# Browser key routing and chrome text fitting (appux-01-browser-omnibox-editing).
+add_host_test(browser_omnibox_keys)
+
+# The colour behind a web page: white by default, <html>/<body> backgrounds, light-dark().
+add_host_test(browser_page_canvas)
+target_sources(
+    test_browser_page_canvas
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/dom.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/entities.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/html.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_parse.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_apply.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_values.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/css_ua.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_browser_page_canvas PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
