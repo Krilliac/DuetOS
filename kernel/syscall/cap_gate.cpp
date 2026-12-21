@@ -326,6 +326,4 @@ void SyscallGateSelfTest()
     arch::SerialWrite("[cap-gate] self-test: empty fails, trusted passes, nullptr respects mask. OK.\n");
 }
 
-constinit bool g_in_self_test = false;
-
 } // namespace duetos::core

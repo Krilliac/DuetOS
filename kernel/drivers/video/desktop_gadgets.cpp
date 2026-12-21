@@ -393,7 +393,16 @@ void DesktopGadgetsPaint()
     char fps_val[8];
     FormatCpuPct(cpu_val, sizeof(cpu_val), cpu_pct);
     {
-        const auto mem = mm::SystemMemoryStatsRead();
+        // The read walks the heap free list under the heap lock, so it runs at
+        // most once a second and not on every compose of a drag.
+        static mm::SystemMemoryStats mem{};
+        static u64 mem_tick = 0;
+        const u64 now = arch::TimerTicks();
+        if (mem.total_bytes == 0 || now - mem_tick >= arch::kTickFrequencyHz)
+        {
+            mem = mm::SystemMemoryStatsRead();
+            mem_tick = now;
+        }
         u32 rat = 0;
         ram_val[0] = '\0';
         AppendU64(ram_val, &rat, sizeof(ram_val), mem.active_used_bytes >> 20);
