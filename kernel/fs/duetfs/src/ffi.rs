@@ -4,9 +4,10 @@
 // block-handle backends; the C++ side fills in the read/write
 // callbacks and DuetFS doesn't have to know which is which.
 //
-// Every call constructs a fresh `Fs` from the descriptor, performs
-// the op, and lets the `Fs` drop. The bitmap auto-flushes inside
-// each mutation, so a successful return leaves the device
+// Every call builds an `Fs` for the descriptor (a full mount, or the
+// state an earlier call left for the same medium: mount_cache.rs),
+// performs the op, and lets the `Fs` drop. The bitmap auto-flushes
+// inside each mutation, so a successful return leaves the device
 // consistent. A panic inside the crate routes through
 // `duetos_rust_panic` (panic.rs) — never UB on the C++ side.
 
@@ -282,7 +283,7 @@ unsafe fn make_dev(desc: *const DuetFsDevice) -> Option<FfiDev> {
 /// `make_dev` for the calls that work on the medium itself (format, fsck,
 /// snapshots, journal, raw reads): any kept mount state is dropped first and
 /// none is left behind.
-unsafe fn make_raw_dev(desc: *const DuetFsDevice) -> Option<FfiDev> {
+unsafe fn make_dev_raw(desc: *const DuetFsDevice) -> Option<FfiDev> {
     match unsafe { make_dev_or_refused(desc, DevUse::Raw) } {
         DevOpen::Ready(dev) => Some(dev),
         DevOpen::BadDescriptor | DevOpen::LockRefused => None,
@@ -648,7 +649,7 @@ pub unsafe extern "C" fn duetfs_probe(desc: *const DuetFsDevice) -> c_uint {
 /// for the duration of the call; DuetFS never retains them after returning.
 #[no_mangle]
 pub unsafe extern "C" fn duetfs_mkfs(desc: *const DuetFsDevice) -> c_uint {
-    let Some(mut dev) = (unsafe { make_raw_dev(desc) }) else {
+    let Some(mut dev) = (unsafe { make_dev_raw(desc) }) else {
         return STATUS_INVALID;
     };
     match mkfs::format(&mut dev) {
@@ -1435,7 +1436,7 @@ pub unsafe extern "C" fn duetfs_fsck(desc: *const DuetFsDevice, repair: u32, out
     {
         return STATUS_INVALID;
     }
-    let Some(mut dev) = (unsafe { make_raw_dev(desc) }) else {
+    let Some(mut dev) = (unsafe { make_dev_raw(desc) }) else {
         return STATUS_INVALID;
     };
     let mut fs = match Fs::open_for_fsck(&mut dev) {
@@ -1722,7 +1723,7 @@ pub unsafe extern "C" fn duetfs_block_read(desc: *const DuetFsDevice, lba: u32, 
     if !ffi_output_ranges_disjoint(&[ffi_range(desc, 1), ffi_range(dst, BLOCK_SIZE)]) {
         return STATUS_INVALID;
     }
-    let Some(dev) = (unsafe { make_raw_dev(desc) }) else {
+    let Some(dev) = (unsafe { make_dev_raw(desc) }) else {
         return STATUS_INVALID;
     };
     if lba >= dev.block_count() {
@@ -1751,7 +1752,7 @@ pub unsafe extern "C" fn duetfs_journal_apply(
     target_lba: u32,
     payload: *const u8,
 ) -> c_uint {
-    let Some(mut dev) = (unsafe { make_raw_dev(desc) }) else {
+    let Some(mut dev) = (unsafe { make_dev_raw(desc) }) else {
         return STATUS_INVALID;
     };
     let payload_scope = ();
@@ -1789,7 +1790,7 @@ pub unsafe extern "C" fn duetfs_journal_inject_for_test(
     target_lba: u32,
     payload: *const u8,
 ) -> c_uint {
-    let Some(mut dev) = (unsafe { make_raw_dev(desc) }) else {
+    let Some(mut dev) = (unsafe { make_dev_raw(desc) }) else {
         return STATUS_INVALID;
     };
     let payload_scope = ();
@@ -1816,7 +1817,7 @@ pub unsafe extern "C" fn duetfs_journal_inject_for_test(
 /// for the duration of the call; DuetFS never retains them after returning.
 #[no_mangle]
 pub unsafe extern "C" fn duetfs_journal_state(desc: *const DuetFsDevice) -> c_uint {
-    let Some(mut dev) = (unsafe { make_raw_dev(desc) }) else {
+    let Some(mut dev) = (unsafe { make_dev_raw(desc) }) else {
         return c_uint::MAX;
     };
     let layout = match read_validated_superblock(&dev) {
@@ -1975,7 +1976,7 @@ pub unsafe extern "C" fn duetfs_mkfs_encrypted(
     if salt_len != SALT_BYTES || !crypto::argon2id_params_valid(m_cost_kib, t_cost, p_cost) {
         return STATUS_INVALID;
     }
-    let Some(mut dev) = (unsafe { make_raw_dev(desc) }) else {
+    let Some(mut dev) = (unsafe { make_dev_raw(desc) }) else {
         return STATUS_INVALID;
     };
     let mut salt_arr = [0u8; SALT_BYTES];
@@ -2141,7 +2142,7 @@ pub unsafe extern "C" fn duetfs_lz4_compress_bound(n: usize) -> usize {
 /// for the duration of the call; DuetFS never retains them after returning.
 #[no_mangle]
 pub unsafe extern "C" fn duetfs_snapshot_create(desc: *const DuetFsDevice, ts_ns: u64) -> c_uint {
-    let Some(mut dev) = (unsafe { make_raw_dev(desc) }) else {
+    let Some(mut dev) = (unsafe { make_dev_raw(desc) }) else {
         return STATUS_INVALID;
     };
     match snapshot::create(&mut dev, ts_ns) {
@@ -2159,7 +2160,7 @@ pub unsafe extern "C" fn duetfs_snapshot_create(desc: *const DuetFsDevice, ts_ns
 /// for the duration of the call; DuetFS never retains them after returning.
 #[no_mangle]
 pub unsafe extern "C" fn duetfs_snapshot_restore(desc: *const DuetFsDevice) -> c_uint {
-    let Some(mut dev) = (unsafe { make_raw_dev(desc) }) else {
+    let Some(mut dev) = (unsafe { make_dev_raw(desc) }) else {
         return STATUS_INVALID;
     };
     match snapshot::restore(&mut dev) {
@@ -2399,7 +2400,7 @@ pub unsafe extern "C" fn duetfs_xattr_remove(
 /// for the duration of the call; DuetFS never retains them after returning.
 #[no_mangle]
 pub unsafe extern "C" fn duetfs_snapshot_present(desc: *const DuetFsDevice) -> c_uint {
-    let Some(dev) = (unsafe { make_raw_dev(desc) }) else {
+    let Some(dev) = (unsafe { make_dev_raw(desc) }) else {
         return c_uint::MAX;
     };
     let mut block = [0u8; BLOCK_SIZE];
@@ -2445,7 +2446,7 @@ pub unsafe extern "C" fn duetfs_read_encryption_meta(
     ]) {
         return STATUS_INVALID;
     }
-    let Some(dev) = (unsafe { make_raw_dev(desc) }) else {
+    let Some(dev) = (unsafe { make_dev_raw(desc) }) else {
         return STATUS_INVALID;
     };
     if salt_buf_len < SALT_BYTES {

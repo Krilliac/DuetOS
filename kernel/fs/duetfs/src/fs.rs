@@ -129,7 +129,7 @@ pub struct Fs<'d, D: BlockDevice + ?Sized + 'd> {
     /// bitmap or CRC-table flush, or a txn carrying those blocks) would
     /// persist state that never committed. Every metadata write refuses
     /// with Io while it is set (`refuse_if_meta_stale`); the next mount
-    /// reloads from disk (each FFI call opens a fresh `Fs`).
+    /// reloads from disk (state with this set is never kept between calls).
     pub(crate) meta_stale: bool,
     /// Set when the on-disk allocation bitmap failed its stored CRC entry
     /// (possible only via `Fs::open_for_fsck`; normal `Fs::open` rejects it).

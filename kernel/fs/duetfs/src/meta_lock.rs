@@ -1,7 +1,8 @@
 // DuetFS metadata lock — serializes every FFI entry that touches a device.
 //
-// Each FFI call opens its own `Fs` (superblock, bitmap, node table read
-// fresh from the device) and mutates on-disk metadata through it. Two
+// Each FFI call has its own `Fs` (superblock, bitmap, CRC table: read from
+// the device, or taken from the state the last call left, mount_cache.rs,
+// which this lock guards too) and mutates on-disk metadata through it. Two
 // tasks running such calls at once each scan the node table / bitmap
 // privately, pick the same free inode or block, and publish over each
 // other: the per-block I/O mutex on the C++ side only keeps single 4 KiB
