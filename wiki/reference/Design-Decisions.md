@@ -18986,6 +18986,9 @@ else is renamed to a `.BD0`..`.BD9` sibling first; with no free name, or a
 failed rename, the save is refused. An orphaned `.TMP` from an interrupted
 first save is set aside the same way, so it cannot block later saves.
 
+A power cut or a failed write after the rename leaves neither `.TXT` nor `.BAK`.
+A load that finds no document names the newest `.BDn` in the window footer.
+
 Rejected:
 - Setting the file aside at load time: a transient read error would move a good
   calendar out of sight although nothing was about to replace it.
@@ -18993,6 +18996,9 @@ Rejected:
   without repairing the file by hand.
 - Promoting the orphaned `.TMP` to the document: `FatWriteAtomic` treats a temp
   with no document as unverified, and it can be a partial write.
+- Staging the new document before setting the old one aside: it needs a hook
+  inside `FatWriteAtomic` and still has a moment with no document.
+- A toast from the load: the welcome toast replaces it at the first sign-in.
 
 ## 2026-12-21 - The hung-task detector has its own task, off the heartbeat (LG-05)
 

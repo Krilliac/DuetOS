@@ -159,12 +159,13 @@ void CalendarResetForLogout();
 bool CalendarSave();
 
 /// Raise the one toast for the CalendarSave that returned `ok`, naming the
-/// file it set aside, if any. Caller MUST hold the compositor lock.
+/// file it set aside, if any, or why none could be. Caller MUST hold the compositor lock.
 void CalendarAnnounceSave(bool ok);
 
 /// Replace the in-RAM event table with the contents of the session user's
 /// `CALENDAR/<64 hex>.TXT`, restoring the .BAK of an interrupted save
-/// first. Lines that fail to parse are skipped; the live
+/// first. When there is no document but a ".BDn" sibling is kept, the
+/// window footer names the newest one. Lines that fail to parse are skipped; the live
 /// table is untouched on total I/O failure or with no Local session. The
 /// legacy shared root `CALENDAR.TXT` is ignored (its owner is unknown).
 /// Caller MUST hold the compositor lock.

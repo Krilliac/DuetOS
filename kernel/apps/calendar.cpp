@@ -191,6 +191,11 @@ constinit u32 g_event_count = 0;
 constinit bool g_table_from_file = false;
 // Digit of the ".BDn" file the last CalendarSave set aside, or 0.
 constinit char g_kept_aside = 0;
+// The last CalendarSave was refused because .BD0-.BD9 are all taken.
+constinit bool g_aside_full = false;
+// Digit of the newest ".BDn" file when the last CalendarLoad found no
+// document, or 0. The footer shows it until a document exists again.
+constinit char g_missing_kept = 0;
 
 // Volatile stores so the compiler cannot drop the scrub as a dead store.
 void ScrubSlot(StoredEvent& e)
@@ -430,6 +435,14 @@ void RefreshFooterText()
             g_footer_text[o++] = *lead++;
         for (u32 i = 0; ev_buf[i] != '\0' && o + 1 < sizeof(g_footer_text); ++i)
             g_footer_text[o++] = ev_buf[i];
+    }
+    else if (g_missing_kept != 0)
+    {
+        // An empty calendar after a power cut must say where the file went.
+        for (const char* m = "NO SAVED CALENDAR; EARLIER FILE KEPT AS .BD"; *m != '\0' && o + 2 < sizeof(g_footer_text);
+             ++m)
+            g_footer_text[o++] = *m;
+        g_footer_text[o++] = g_missing_kept;
     }
     else
     {
@@ -1437,6 +1450,7 @@ void CalendarResetForLogout()
         footer[k] = '\0';
     g_event_count = 0;
     g_table_from_file = false;
+    g_missing_kept = 0;
     g_state.sel_year = 0;
     g_state.sel_month = 0;
     g_state.sel_day = 0;
@@ -1614,30 +1628,44 @@ bool LoadFromPath(const char* path)
     return true;
 }
 
-// Rename `path` ("<stem>.ext") to the first free "<stem>.BD0".."BD9".
-// Never replaces a file; false when the rename fails or all ten are taken.
+// Write "<stem>.BD<digit>" for `path` ("<stem>.ext") into `out`.
+bool KeptAsideName(const char* path, char digit, char* out, u32 cap)
+{
+    u32 len = 0;
+    while (path[len] != '\0' && len + 1 < cap)
+    {
+        out[len] = path[len];
+        ++len;
+    }
+    out[len] = '\0';
+    if (len < 4)
+        return false;
+    out[len - 3] = 'B';
+    out[len - 2] = 'D';
+    out[len - 1] = digit;
+    return true;
+}
+
+// Rename `path` to the first free ".BD0".."BD9" sibling. Never replaces a
+// file; false when the rename fails or all ten are taken.
 bool SetAside(const char* path)
 {
     namespace fat = duetos::fs::fat32;
     const fat::Volume* v = fat::Fat32Volume(0);
     char aside[duetos::apps::user_scope::kUserScopePathCap];
-    u32 len = 0;
-    while (path[len] != '\0' && len + 1 < sizeof(aside))
-    {
-        aside[len] = path[len];
-        ++len;
-    }
-    aside[len] = '\0';
-    if (v == nullptr || len < 4)
+    if (v == nullptr)
         return false;
-    aside[len - 3] = 'B';
-    aside[len - 2] = 'D';
+    u32 taken = 0;
     for (char digit = '0'; digit <= '9'; ++digit)
     {
-        aside[len - 1] = digit;
+        if (!KeptAsideName(path, digit, aside, sizeof(aside)))
+            return false;
         fat::DirEntry e;
         if (fat::Fat32LookupPath(v, aside, &e))
+        {
+            ++taken;
             continue;
+        }
         if (!fat::Fat32RenameAtPath(v, path, aside))
             break;
         duetos::arch::SerialWrite("[calendar] save: earlier file kept aside at ");
@@ -1646,6 +1674,7 @@ bool SetAside(const char* path)
         g_kept_aside = digit;
         return true;
     }
+    g_aside_full = taken == 10;
     duetos::arch::SerialWrite("[calendar] save: cannot set the earlier file aside; save refused\n");
     return false;
 }
@@ -1686,6 +1715,7 @@ bool CalendarSave()
     using duetos::arch::SerialWrite;
     namespace us = duetos::apps::user_scope;
     g_kept_aside = 0;
+    g_aside_full = false;
     // GAP: per-user files are separate, not private - FAT32 has no per-file
     // owner, so any desktop user can open another user's CALENDAR/<64 hex>.TXT
     // from Files. The pre-per-user root CALENDAR.TXT stays on disk, unowned
@@ -1715,6 +1745,7 @@ bool CalendarSave()
     if (!PrepareSave(dst, tmp) || !SaveToPaths(tmp, dst))
         return false;
     g_table_from_file = true;
+    g_missing_kept = 0;
     SerialWrite("[calendar] save: user calendar written (atomic via temp)\n");
     return true;
 }
@@ -1726,7 +1757,8 @@ void CalendarAnnounceSave(bool ok)
     // Toasts do not stack, so the result and the set-aside name share one.
     if (g_kept_aside == 0)
     {
-        NotifyShowKind(ok ? "calendar saved" : "calendar save failed", ok ? NotifyKind::Success : NotifyKind::Error);
+        const char* failure = g_aside_full ? "calendar save failed; too many kept .BD files" : "calendar save failed";
+        NotifyShowKind(ok ? "calendar saved" : failure, ok ? NotifyKind::Success : NotifyKind::Error);
         return;
     }
     char saved[] = "calendar saved; earlier file kept as .BD0";
@@ -1751,6 +1783,26 @@ bool CalendarLoad()
     // A save interrupted between its two renames leaves only the .BAK.
     (void)us::RecoverFatBackup(path);
     g_table_from_file = LoadFromPath(path);
+    // Cut off after a set-aside, neither the document nor the .BAK exists.
+    // The highest digit is the newest, as SetAside takes the first free one.
+    g_missing_kept = 0;
+    namespace fat = duetos::fs::fat32;
+    const fat::Volume* v = fat::Fat32Volume(0);
+    fat::DirEntry e;
+    if (!g_table_from_file && v != nullptr && !fat::Fat32LookupPath(v, path, &e))
+    {
+        char aside[us::kUserScopePathCap];
+        for (char digit = '9'; digit >= '0' && g_missing_kept == 0; --digit)
+        {
+            if (KeptAsideName(path, digit, aside, sizeof(aside)) && fat::Fat32LookupPath(v, aside, &e))
+            {
+                g_missing_kept = digit;
+                duetos::arch::SerialWrite("[calendar] load: no document; an earlier file is kept at ");
+                duetos::arch::SerialWrite(aside);
+                duetos::arch::SerialWrite("\n");
+            }
+        }
+    }
     return g_table_from_file;
 }
 
