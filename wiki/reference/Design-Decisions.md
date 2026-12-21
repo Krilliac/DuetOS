@@ -18960,3 +18960,19 @@ Rejected:
 - Keeping the H:4 `0x04` prefix inside `hci_rust`: forced `hci.cpp` to duplicate event parsing because `btusb` and `BtUartHciLink` both deliver transport-stripped event buffers.
 - Leaving `BtUartHciLink` without shared PB START+CONT ACL reassembly: fragmented LE L2CAP PDUs (SMP Public Key, GATT Read Blob) over UART would misroute differently from `btusb`.
 - Registering a stubbed `ath9k_htc` `WirelessDevice` whose `Up` op returns `Unsupported`: would advertise a non-functional interface instead of tracking the HTC/WMI slice honestly in the Roadmap.
+
+### Glyph coverage cache, distance-based anti-aliased strokes, static wallpaper arcs (2026-12-21, fx-aa-glyph)
+
+- **Glyph cache (`glyph_cache.{h,cpp}`):** finished coverage bitmaps are kept in a fixed 1 MiB ring arena with 2048 entry records, keyed by font bytes (address and length), pixel height and glyph index, and evicted first in, first out. `ttf_raster.cpp` owns the one instance; a draw claims it with a single atomic exchange and falls back to the uncached rasteriser when it cannot. The cache is dropped whenever `TtfChromeFontGeneration()` moves. On the idle desktop this takes glyph rasterisations from 261 to 0.12 per compose.
+- **Strokes (`aa_stroke.h`):** lines and arcs take a pixel's coverage from its distance inside the stroke, the rule the rounded-rect and circle helpers already used. Integer only. Axis-aligned strokes stay crisp rectangles.
+- **Wallpaper arcs:** drawn at a fixed angle with the integer arc primitive. `FramebufferStrokeArcFloat` and the arc rotation are removed.
+- **Text fields (`field_frame.{h,cpp}`):** a field's body takes its corner radius from the same place as its focus ring.
+
+Rejected:
+- Least-recently-used or clock eviction for the glyph cache: bitmaps differ in size, so reusing a freed slot needs free lists or compaction inside the arena. A ring with first-in first-out eviction has no fragmentation and one obvious invariant, and the working set of a desktop (about 100 glyphs, 10 KiB measured) is a hundredth of the arena.
+- Clearing the whole cache when it fills: simpler still, but one burst of large glyphs would throw away every small one.
+- Guarding the cache with `CompositorLock()` or a spinlock of its own: the panic path must be able to draw without waiting on a lock an interrupted compose may hold. A claim that never waits, with the old rasteriser as the fallback, keeps every text path independent of the cache.
+- Keying on the `TtfFont` object's address: the same object can be loaded again with another font. The font bytes plus a registry generation cover that case.
+- Keying on the code point instead of the glyph index: two code points that map to one glyph would hold two copies, and the cmap lookup is needed anyway to pick the face.
+- Keeping the Wu line and special-casing 45 degrees: the staircase is a property of the algorithm (no fractional part to shade with), and thick strokes needed a distance rule regardless. One rule for every angle and thickness.
+- Keeping the wallpaper arcs rocking at the two-second wallpaper tick, or adding a Q8-degree arc entry point for it now: at that rate the motion is a jump of about 11 px, not motion. A fractional-angle entry point has no caller until a region compose can step the arcs at 10 Hz or more; it belongs to that change.
