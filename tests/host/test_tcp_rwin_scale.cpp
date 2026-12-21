@@ -9,6 +9,7 @@
 // A model sender sits 50 ms (5 ticks) away. It sends whatever the advertised window allows, with no congestion control
 // of its own, so the measured bytes in flight are exactly what our window permits.
 
+#include "net/tcp_internal.h"
 #include "tcp_wire_harness.h"
 #include "time/tick.h" // w2i_tick_shim: controllable TickCount()
 
@@ -368,6 +369,42 @@ int TestFirstSackBlockIsTheNewest()
     return 0;
 }
 
+// Remote peers decide how much growth is used, so all of it comes out of one budget. When that is spent a connection
+// works on with the 32 KiB it started with, and closing the others gives the budget back.
+int TestGrowthBudget()
+{
+    Prepare();
+    constexpr u32 kTotal = 4u * 1024u * 1024u;
+    const u32 before = tcp::internal::g_rcv_growth_bytes;
+    std::vector<tcp::TcbId> grown;
+    u32 starved = 0;
+    for (u32 i = 0; i < 24; ++i)
+    {
+        Download d;
+        ASSERT_TRUE(d.Open(u16(8300 + i), true));
+        (void)d.Run(kTotal, 5000);
+        EXPECT_EQ(d.read_total, kTotal);
+        EXPECT_FALSE(d.corrupt);
+        EXPECT_TRUE(tcp::internal::g_rcv_growth_bytes <= tcp::kRcvGrowthBudgetBytes);
+        if (d.max_window == tcp::kRcvBufBytes)
+            ++starved;
+        grown.push_back(d.id);
+    }
+    EXPECT_TRUE(starved > 0);
+    for (const tcp::TcbId id : grown)
+    {
+        tcp::Abort(id);
+        tcp::Release(id);
+    }
+    for (u32 i = 0; i < 2000 && tcp::internal::g_rcv_growth_bytes != before; ++i)
+    {
+        duetos::time::g_w2i_test_ticks += 5;
+        tcp::TimerTick();
+    }
+    EXPECT_EQ(tcp::internal::g_rcv_growth_bytes, before);
+    return 0;
+}
+
 // Hostile segmentation: random overlap, duplication, reordering, out-of-window and tiny segments. Whatever arrives, the
 // application must only ever see the true stream, and a clean resend must complete it.
 int TestRandomSegmentationKeepsTheStream()
@@ -423,6 +460,8 @@ int main()
     if (TestOneLossCostsOneRetransmit() != 0)
         return 1;
     if (TestFirstSackBlockIsTheNewest() != 0)
+        return 1;
+    if (TestGrowthBudget() != 0)
         return 1;
     if (TestRandomSegmentationKeepsTheStream() != 0)
         return 1;

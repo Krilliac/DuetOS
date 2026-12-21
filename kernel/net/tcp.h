@@ -42,9 +42,23 @@ namespace duetos::net::tcp
 inline constexpr u32 kTcbCap = 256;    ///< Max simultaneous TCBs.
 inline constexpr u32 kTcbBuckets = 64; ///< Hash buckets for the lookup table (power of two).
 inline constexpr u32 kListenBacklogMax = 32;
-inline constexpr u32 kReassQueueMax = 8; ///< Out-of-order seg queue depth per TCB.
-inline constexpr u32 kRtxQueueMax = 16;  ///< Retransmit queue depth per TCB.
+/// Separate runs of out-of-order data remembered per TCB. The bytes sit in the receive ring at their final place, so a
+/// run costs 8 bytes however long it is, and adjacent segments merge into one.
+inline constexpr u32 kReassRangesMax = 32;
+inline constexpr u32 kRtxQueueMax = 16; ///< Retransmit queue depth per TCB.
+/// Receive ring a connection starts with. It doubles up to kRcvBufMaxBytes while the reader keeps up with a sender that
+/// is limited by our window. The growth of all connections together stays under kRcvGrowthBudgetBytes, because a remote
+/// peer decides how much of it is used; past the budget a connection simply keeps the ring it has.
 inline constexpr u32 kRcvBufBytes = 32768;
+inline constexpr u32 kRcvBufMaxBytes = 512u * 1024u;
+inline constexpr u32 kRcvBufUnscaledMaxBytes = 65536; ///< All a peer without window scaling can be told about.
+inline constexpr u32 kRcvGrowthBudgetBytes = 8u * 1024u * 1024u;
+inline constexpr u8 kRcvWindowShift = 4; ///< RFC 7323 shift we offer: 65535 << 4 covers kRcvBufMaxBytes.
+static_assert((kRcvBufMaxBytes >> kRcvWindowShift) <= 0xFFFFu);
+/// Bytes one RecvNonblocking call may copy; bounds the time g_tcb_lock is held with interrupts off.
+inline constexpr u32 kRecvCopyMaxBytes = 64u * 1024u;
+/// Round-trip guess (100 ms) for receive-buffer growth when neither the handshake nor an ACK gave a sample.
+inline constexpr u32 kDefaultRcvRttTicks = 10;
 inline constexpr u32 kSndBufBytes = 32768;
 inline constexpr u32 kSegmentBytes = 1460; ///< One MSS-sized segment payload buffer.
 inline constexpr u32 kDefaultMss = 1460;

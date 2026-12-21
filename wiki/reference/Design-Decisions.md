@@ -18960,3 +18960,16 @@ Rejected:
 - Keeping the H:4 `0x04` prefix inside `hci_rust`: forced `hci.cpp` to duplicate event parsing because `btusb` and `BtUartHciLink` both deliver transport-stripped event buffers.
 - Leaving `BtUartHciLink` without shared PB START+CONT ACL reassembly: fragmented LE L2CAP PDUs (SMP Public Key, GATT Read Blob) over UART would misroute differently from `btusb`.
 - Registering a stubbed `ath9k_htc` `WirelessDevice` whose `Up` op returns `Unsupported`: would advertise a non-functional interface instead of tracking the HTC/WMI slice honestly in the Roadmap.
+
+### TCP receive path: event waits, a growing ring, reassembly in place (2026-12-21, a-tcp-dns)
+
+- **Blocking waits** park on the TCB's queues with a sequence check (`StreamWait`, `SignalTcb`) instead of sleeping ticks.
+- **Receive ring** starts at 32 KiB, doubles to at most 512 KiB while the reader keeps up, under one 8 MiB budget for all connections. We offer window shift 4.
+- **Out-of-order data** is stored at its final ring position; a TCB keeps 32 runs of 8 bytes.
+
+Rejected:
+- A bare `WaitQueueWakeAll` without a sequence: an event between the failed attempt and the park is lost.
+- Waiting on the global socket poll queue: every reader would wake for every connection's traffic.
+- Out-of-order segments in heap buffers: an allocation in the receive path chosen by the peer, and a second copy.
+- A large fixed ring: 256 TCBs at 512 KiB is the whole kernel heap.
+- Growing on received bytes rather than bytes read: a peer could then grow the ring of an application that does not read.
