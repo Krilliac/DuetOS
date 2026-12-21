@@ -741,7 +741,10 @@ namespace
 // Video mode. GRUB's `multiboot2` command overwrites `gfxpayload` with the
 // kernel's Multiboot2 framebuffer request (1024x768x32, boot.S), so the
 // default mode list has to be assigned after it; this is the only place that
-// runs there. 1024x768x32 stays last as the fallback.
+// runs there. The list ends with GRUB's own value for that request
+// ("1024x768x32,1024x768,auto"): a PC-BIOS GRUB appends ";text" at `boot`, so
+// without the generic tail a VBE that has none of the 32-bpp modes would leave
+// the kernel without a framebuffer.
 //
 // GRUB 2.12 x86_64-efi heap headroom. The multiboot2 `boot` path calls
 // ExitBootServices (OVMF clears SystemTable->BootServices) and only then
@@ -753,7 +756,7 @@ namespace
 // must carry both.
 constexpr const char kGrubHeapHeadroomFn[] =
     "function duetos_heap_headroom {\n"
-    "    set gfxpayload=1280x800x32,1280x720x32,1024x768x32\n"
+    "    set gfxpayload=1280x800x32,1280x720x32,1024x768x32,1024x768,auto\n"
     "    set duetos_heap_pad=\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"; "
     "for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; "
     "do set duetos_heap_pad=\"${duetos_heap_pad}${duetos_heap_pad}\"; done; "
@@ -767,7 +770,7 @@ constexpr const char kGrubHeapHeadroomFn[] =
 // tests/host/test_grub_video_mode.cpp runs this generator's output and the ISO
 // file through the same model of GRUB's statement order and compares them.
 constexpr const char kGrubVideoSetup[] = "insmod all_video\n"
-                                         "set gfxmode=1280x800x32,1280x720x32,1024x768x32\n";
+                                         "set gfxmode=1280x800x32,1280x720x32,1024x768x32,1024x768,auto\n";
 
 // Every generated menuentry ends with this tail: reserve the heap headroom
 // after `multiboot2`, then boot. The contract test requires that no other

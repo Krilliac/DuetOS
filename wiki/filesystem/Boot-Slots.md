@@ -340,7 +340,7 @@ the cfg is regenerated on every persist:
 
 ```
 insmod all_video         # video setup, the same statements as boot/grub/grub.cfg
-set gfxmode=1280x800x32,1280x720x32,1024x768x32
+set gfxmode=1280x800x32,1280x720x32,1024x768x32,1024x768,auto
 function duetos_heap_headroom { ... }   # after multiboot2: set gfxpayload=<the same list>,
                                         # then the GRUB 2.12 EFI 1 MiB heap pad
 set timeout=3
@@ -372,7 +372,9 @@ entry. Without it GRUB x86_64-efi can call through the NULL
 ~0x2129, no kernel banner), depending on the kernel image's size; the ISO
 config already carried the fix, the installed disk's generator did not.
 The same function assigns the default video mode list to `gfxpayload`
-(1280x800x32, 1280x720x32, 1024x768x32): GRUB's `multiboot2` command
+(1280x800x32, 1280x720x32, then GRUB's own `1024x768x32,1024x768,auto`,
+whose generic tail keeps a framebuffer on a BIOS VBE without 32-bpp
+modes): GRUB's `multiboot2` command
 overwrites `gfxpayload` with the kernel's 1024x768 framebuffer request, so
 an assignment anywhere before it has no effect
 (`tests/host/test_grub_video_mode.cpp` runs the generator's output and the

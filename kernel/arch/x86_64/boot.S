@@ -68,9 +68,11 @@ multiboot2_header_start:
      * `gfxpayload` ("1024x768x32,1024x768,auto"), replacing whatever
      * grub.cfg set before it. boot/grub/grub.cfg and the installed-disk
      * grub.cfg (kernel/fs/boot_slot.cpp) assign their own list after
-     * `multiboot2` (1280x800x32, 1280x720x32, then this mode), so they
-     * boot at 1280x800; every other grub.cfg (tools/) and any loader that
-     * only reads this tag gets the mode below.
+     * `multiboot2` (1280x800x32, 1280x720x32, then that same string), so
+     * they boot at 1280x800; every other grub.cfg (tools/) and any loader
+     * that only reads this tag gets the mode below. The ",1024x768,auto"
+     * part is what keeps a framebuffer on a PC BIOS whose VBE lacks the
+     * mode at 32 bpp (GRUB's last resort there is VGA text).
      *
      * A concrete, universally supported mode rather than 0/0/0 "any":
      * with "any", GRUB lands at 1024x768 on QEMU std-vga but at the

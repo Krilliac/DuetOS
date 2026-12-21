@@ -168,16 +168,27 @@ topology (`display_connector.cpp`, `modeset.h`) from the device:
 **Boot default.** The ISO and installed disks boot at **1280x800x32**,
 falling back to 1280x720x32 and then 1024x768x32, on BIOS and UEFI
 alike. GRUB's `multiboot2` command copies the kernel's Multiboot2
-framebuffer request (`boot.S`, 1024x768x32) into `gfxpayload`, replacing
-anything grub.cfg set before it, so the list is assigned again after
-every `multiboot2` line, in the `duetos_heap_headroom` function each
-entry already calls there (`boot/grub/grub.cfg`; `kernel/fs/boot_slot.cpp`
-writes the same for installed disks). The `boot.S` request stays at
-1024x768 as the fallback for every other grub.cfg (the generated ones in
-`tools/`, which is why the smokes still run at 1024x768).
-`tests/host/test_grub_video_mode.cpp` models that statement order for
-the ISO file and for the real generator's output and compares the two;
-the boot log line is `[video/fb] online ... 0x500x0x320`.
+framebuffer request (`boot.S`, 1024x768x32) into `gfxpayload` as
+`1024x768x32,1024x768,auto`, replacing anything grub.cfg set before it,
+so the list is assigned again after every `multiboot2` line, in the
+`duetos_heap_headroom` function each entry already calls there
+(`boot/grub/grub.cfg`; `kernel/fs/boot_slot.cpp` writes the same for
+installed disks). The assigned list is
+`1280x800x32,1280x720x32,1024x768x32,1024x768,auto`: the two better
+modes in front of GRUB's own value. The generic tail is required, not
+decoration. At `boot` a PC-BIOS GRUB sets `<gfxpayload>;text` (UEFI:
+`;auto`), so a list of 32-bpp modes only drops a VBE without them to VGA
+text and the kernel logs `[video/fb] unsupported framebuffer type=0x2`;
+QEMU `-vga cirrus` (24 bpp at most) did exactly that until the tail was
+restored, and now comes up at 1024x768 with `bpp=0x18` as it does from
+the bare `boot.S` request. That request stays at 1024x768 as the
+fallback for every other grub.cfg (the generated ones in `tools/`, which
+is why the smokes still run at 1024x768).
+`tests/host/test_grub_video_mode.cpp` models the statement order for the
+ISO file and for the real generator's output, compares the two, and
+models GRUB's choice per firmware and adapter (32-bpp VGA, a 24-bpp-only
+VBE, a panel with none of the named sizes); the boot log line is
+`[video/fb] online ... 0x500x0x320`.
 
 **virtio-gpu.** `VirtioGpuResetScanout(w, h)`
 (`kernel/drivers/gpu/virtio_gpu.cpp`)
