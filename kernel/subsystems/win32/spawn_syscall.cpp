@@ -292,13 +292,21 @@ struct ProcessSpawnThreadOut
 };
 
 // Publishes the new primary thread to the caller's foreign-thread table and
-// copies {handle, tid} to `user_out`. If the copy-out faults the claimed row
-// is released again, so a bad OutThread pointer neither leaks a slot nor
-// leaves the caller holding a handle it was never told about.
-bool PublishSpawnThreadOut(::duetos::core::Process* caller, u64 primary_tid, u64 user_out)
+// copies {handle, tid} to `user_out`, followed by `*process_handle` when the
+// caller asked for both handles. If the copy-out faults the claimed row is
+// released again, so a bad pointer neither leaks a slot nor leaves the caller
+// holding a handle it was never told about; the caller then closes the
+// process handle.
+bool PublishSpawnThreadOut(::duetos::core::Process* caller, u64 primary_tid, u64 user_out,
+                           const u64* process_handle = nullptr)
 {
     using ::duetos::core::Process;
-    ProcessSpawnThreadOut out_info{0, primary_tid};
+    struct
+    {
+        ProcessSpawnThreadOut thread;
+        u64 process_handle;
+    } out_info{{0, primary_tid}, process_handle != nullptr ? *process_handle : 0};
+    const u64 out_len = process_handle != nullptr ? sizeof(out_info) : sizeof(out_info.thread);
     u64 idx = Process::kWin32ForeignThreadCap;
     if (primary_tid != 0)
     {
@@ -309,6 +317,7 @@ bool PublishSpawnThreadOut(::duetos::core::Process* caller, u64 primary_tid, u64
             {
                 idx = i;
                 caller->win32_foreign_threads[idx].in_use = true;
+                caller->win32_foreign_threads[idx].spawned_child = true;
                 caller->win32_foreign_threads[idx].tid = primary_tid;
                 break;
             }
@@ -316,8 +325,8 @@ bool PublishSpawnThreadOut(::duetos::core::Process* caller, u64 primary_tid, u64
         ::duetos::sync::SpinLockRelease(caller->win32_thread_lock, lock_flags);
     }
     if (idx < Process::kWin32ForeignThreadCap)
-        out_info.thread_handle = Process::kWin32ForeignThreadBase + idx;
-    if (::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_out), &out_info, sizeof(out_info)))
+        out_info.thread.thread_handle = Process::kWin32ForeignThreadBase + idx;
+    if (::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_out), &out_info, out_len))
         return true;
     if (idx < Process::kWin32ForeignThreadCap)
     {
@@ -325,6 +334,7 @@ bool PublishSpawnThreadOut(::duetos::core::Process* caller, u64 primary_tid, u64
         if (caller->win32_foreign_threads[idx].in_use && caller->win32_foreign_threads[idx].tid == primary_tid)
         {
             caller->win32_foreign_threads[idx].in_use = false;
+            caller->win32_foreign_threads[idx].spawned_child = false;
             caller->win32_foreign_threads[idx].tid = 0;
         }
         ::duetos::sync::SpinLockRelease(caller->win32_thread_lock, lock_flags);
@@ -559,7 +569,8 @@ struct SpawnStdioPrepareContext
     bool start_suspended = false;
     bool want_process_handle = false;
     const char* cwd = nullptr;
-    ::duetos::core::ScopedProcessRef retained_child;
+    // Handle installed in `parent` for the new child; 0 until prepare ran.
+    u64 process_handle = 0;
 };
 
 bool PrepareChildStdio(::duetos::core::Process* child, void* raw_context)
@@ -648,10 +659,18 @@ bool PrepareChildStdio(::duetos::core::Process* child, void* raw_context)
             child->as, ::duetos::win32::kProcEnvVa + ::duetos::win32::kProcEnvCwdAOff, context->cwd, cwd_len + 1);
     }
 
+    // Install last, before the child is published: a full handle table aborts
+    // the spawn, so the caller never gets a running child it cannot wait on.
     if (context->want_process_handle)
     {
         ::duetos::core::ProcessRetain(child);
-        context->retained_child.Reset(child);
+        context->process_handle =
+            ::duetos::core::ProcessInstallWin32ProcessHandle(context->parent, child, /*creator=*/true);
+        if (context->process_handle == 0)
+        {
+            ::duetos::core::ProcessRelease(child);
+            return false;
+        }
     }
     return true;
 }
@@ -671,10 +690,18 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
         return -1;
     const bool want_thread_out = (flags & kProcessSpawnFlagOutThread) != 0;
     const bool want_process_out = (flags & kProcessSpawnFlagOutProcess) != 0;
-    if (want_thread_out && want_process_out)
-        return -1;
     if (want_process_out && user_out_thread == 0)
         return -1;
+    // Out layout: {thread_handle, thread_id} for OutThread, {process_handle}
+    // for OutProcess, {thread_handle, thread_id, process_handle} for both.
+    // Probe it with zeros now so a bad pointer fails before a child exists.
+    if ((want_thread_out || want_process_out) && user_out_thread != 0)
+    {
+        const u64 zeros[3] = {0, 0, 0};
+        const u64 out_words = (want_thread_out ? 2U : 0U) + (want_process_out ? 1U : 0U);
+        if (!::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_out_thread), zeros, out_words * sizeof(u64)))
+            return -1;
+    }
 
     ::duetos::core::CapSet child_caps = ::duetos::core::CapSetEmpty();
     ::duetos::core::CapSet child_ceiling = ::duetos::core::CapSetEmpty();
@@ -772,28 +799,33 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
         ::duetos::mm::KFree(bytes);
     }
 
-    if (pid == 0 || pid == static_cast<u64>(-1))
-        return -1;
-
-    if (want_process_out)
+    const u64 proc_handle = prepare_context.process_handle;
+    const auto close_proc_handle = [caller, proc_handle]()
     {
-        if (!prepare_context.retained_child)
-            return -1;
-        const u64 proc_handle =
-            ::duetos::core::ProcessInstallWin32ProcessHandle(caller, prepare_context.retained_child.Get());
-        if (proc_handle == 0)
-            return -1;
-        (void)prepare_context.retained_child.Detach();
-        if (!::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_out_thread), &proc_handle, sizeof(proc_handle)))
-        {
+        if (proc_handle != 0)
             (void)::duetos::core::ProcessCloseWin32ProcessHandle(caller, proc_handle);
+    };
+    if (pid == 0 || pid == static_cast<u64>(-1) || (want_process_out && proc_handle == 0))
+    {
+        close_proc_handle();
+        return -1;
+    }
+
+    if (want_thread_out && user_out_thread != 0)
+    {
+        if (!PublishSpawnThreadOut(caller, primary_tid, user_out_thread, want_process_out ? &proc_handle : nullptr))
+        {
+            close_proc_handle();
             return -1;
         }
     }
-    else if (want_thread_out && user_out_thread != 0)
+    else if (want_process_out)
     {
-        if (!PublishSpawnThreadOut(caller, primary_tid, user_out_thread))
+        if (!::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_out_thread), &proc_handle, sizeof(proc_handle)))
+        {
+            close_proc_handle();
             return -1;
+        }
     }
 
     arch::SerialWrite("[win32/spawn-ex] ok pid=");

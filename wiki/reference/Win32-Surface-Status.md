@@ -739,6 +739,17 @@ syscall routing shows up immediately.
   directory and creation flags remain gaps. `STARTUPINFO` is
   otherwise mostly ignored. `CreateProcessAsUserW` always fails (no token
   impersonation).
+- Process handles: `PROCESS_INFORMATION.hProcess` is a real handle
+  (`SYS_PROCESS_SPAWN_EX` with OutThread | OutProcess), as is the one from
+  `NtCreateUserProcess`. `WaitForSingleObject`, `WaitForMultipleObjects`,
+  `NtWaitForSingleObject`, `GetExitCodeProcess`, `GetProcessId`,
+  `TerminateProcess` and `CloseHandle` act on it; the creator needs no
+  `SeDebugPrivilege` while the child's capabilities stay within its own.
+  `ResumeThread` resumes a `CREATE_SUSPENDED` child through `hThread`
+  (`SuspendThread` is still a no-op). A process holds at most 32 open process
+  handles. `WaitForSingleObject(NULL)` fails; file, console, pipe, job, IOCP,
+  other-process thread and pseudo handles still report signaled at once
+  (`// GAP:` in `kernel32_sync.c`).
 - IPC: anonymous pipes (`CreatePipe`) + named pipes
   (`CreateNamedPipeA/W`, `CreateFileA/W` against `\\.\pipe\NAME`,
   `ConnectNamedPipe`, `DisconnectNamedPipe`, `WaitNamedPipeA/W`)
@@ -4636,7 +4647,7 @@ The 'no path API' statement in the GDI section above is out of date: the per-DC 
 - kernel32 `DeleteFileW` / `MoveFileW` / `CreateFileW` fail on a code unit above 0xFF instead of narrowing it. GAP: non-Latin-1 file names cannot be opened through the wide APIs.
 - kernel32 `WriteFile` with `OVERLAPPED` offset all-ones appends at EOF (GAP: not atomic against concurrent appenders); `CreateFile` CREATE_ALWAYS / TRUNCATE_EXISTING truncate in place.
 - vcruntime140_32 `_CxxThrowException` delivers the throw to the SEH chain. GAP: `__CxxFrameHandler3` still never matches a C++ `catch` or runs destructors.
-- OPEN: x64 `CreateProcess` returns the raw PID as `hProcess` (needs a kernel spawn change; `SYS_PROCESS_SPAWN_EX` cannot return a process handle and a thread handle together).
+- CLOSED 2026-12-21: x64 `CreateProcess` returned the raw PID as `hProcess`; it now returns a waitable process handle (see the process-handle bullet above).
 
 - Cycle 2 (LG-win32-userland-libs): wininet `InternetWriteFile` and `HttpSendRequestExA/W` are STUB and now fail with `ERROR_CALL_NOT_IMPLEMENTED` instead of reporting success. PE32 `WriteFile` EOF append and PE32 `CreateFileW` / `LoadImageW` wide narrowing (code unit above 0xFF fails) are fixed in kernel32_32. OPEN: `kernel32_fs.c` `NormalizePathW` / `GetFileAttributesW` / `GetTempFileNameW` still narrow with `& 0xFF` (L23); `NtWriteFile` swaps FILE_WRITE_TO_END_OF_FILE and FILE_USE_FILE_POINTER_POSITION in `ntdll_token.c` (ntdll owner).
 

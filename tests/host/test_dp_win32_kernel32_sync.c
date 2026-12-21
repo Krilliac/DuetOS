@@ -64,8 +64,8 @@ static unsigned long long g_resume_handle = 0;
 static long long g_resume_result = 0;
 
 __attribute__((unused)) static long long k32_sync_sys_wait_multi(unsigned long long count,
-                                                                const unsigned long long* handles, int wait_all,
-                                                                unsigned long timeout_ms)
+                                                                 const unsigned long long* handles, int wait_all,
+                                                                 unsigned long timeout_ms)
 {
     ++g_wait_multi_calls;
     g_wait_multi_handle = (count == 1 && !wait_all) ? handles[0] : 0;

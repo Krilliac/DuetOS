@@ -18960,3 +18960,25 @@ Rejected:
 - Keeping the H:4 `0x04` prefix inside `hci_rust`: forced `hci.cpp` to duplicate event parsing because `btusb` and `BtUartHciLink` both deliver transport-stripped event buffers.
 - Leaving `BtUartHciLink` without shared PB START+CONT ACL reassembly: fragmented LE L2CAP PDUs (SMP Public Key, GATT Read Blob) over UART would misroute differently from `btusb`.
 - Registering a stubbed `ath9k_htc` `WirelessDevice` whose `Up` op returns `Unsupported`: would advertise a non-functional interface instead of tracking the HTC/WMI slice honestly in the Roadmap.
+
+### Child process handles carry creator rights (2026-12-21, a-win32-crt)
+
+`SYS_PROCESS_SPAWN_EX` returns the thread and process handles together and marks
+both table rows as belonging to the creator. That mark lets the creator wait on,
+query (exit status and times), terminate and resume its own child without
+`kCapDebug`, as long as the child's effective capabilities and ceiling are still
+a subset of the creator's (`ProcessMayControlChild`). Handles from
+`SYS_PROCESS_OPEN` / `SYS_THREAD_OPEN` never carry it, and memory access, thread
+context and job assignment keep the debug gate. Waiting needs no capability: it
+reveals only whether the process has exited.
+
+Rejected:
+- Requiring `kCapDebug` to use one's own child handle: ordinary launchers and
+  installers do not hold it, so `CreateProcess` + wait + exit code would fail.
+- Letting the creator mark bypass the subset rule: a child elevated through the
+  broker after spawn would stay killable by a weaker parent.
+- Returning success when the handle table is full: the caller would get a
+  running process it can never wait on, so the spawn fails before publication.
+- Failing `WaitForSingleObject` for every handle kind without a wait object:
+  only `NULL` fails now; file, console, pipe, job and IOCP handles keep the old
+  immediate success until they gain wait objects.

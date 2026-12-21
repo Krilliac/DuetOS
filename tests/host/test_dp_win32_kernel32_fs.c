@@ -128,6 +128,17 @@ long long syscall_get_tid(void)
 {
     return 1LL;
 }
+/* GetProcessId queries a process handle; this test only spawns. */
+unsigned long NtQueryInformationProcess(void* handle, unsigned long info_class, void* info, unsigned long len,
+                                        unsigned long* got)
+{
+    (void)handle;
+    (void)info_class;
+    (void)info;
+    (void)len;
+    (void)got;
+    return 0xC0000008ul;
+}
 DWORD GetEnvironmentVariableW(const wchar_t16* n, wchar_t16* b, DWORD s)
 {
     (void)n;

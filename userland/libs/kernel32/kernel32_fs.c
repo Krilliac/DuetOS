@@ -1004,10 +1004,12 @@ struct ProcessSpawnStdio_t
     unsigned long long stderr_handle;
 };
 
+/* SYS_PROCESS_SPAWN_EX out layout with OutThread | OutProcess. */
 struct ProcessSpawnThreadOut_t
 {
     unsigned long long thread_handle;
     unsigned long long thread_id;
+    unsigned long long process_handle;
 };
 
 static char g_win32_cwd[260];
@@ -1088,12 +1090,14 @@ __declspec(dllexport) BOOL CreateProcessA(const char* lpApplicationName, char* l
     long long cmdline_arg = has_cmdline ? (long long)lpCommandLine : 0LL;
     long long create_suspended = (dwCreationFlags & 0x00000004u) ? 2LL : 0LL;
     long long has_cwd = (cwd_ptr != (const char*)0 && cwd_ptr[0] != '\0') ? 4LL : 0LL;
-    long long want_thread = (lpProcessInformation != (void*)0) ? 8LL : 0LL;
+    /* OutThread | OutProcess: PROCESS_INFORMATION carries two real handles. */
+    long long want_thread = (lpProcessInformation != (void*)0) ? (8LL | 16LL) : 0LL;
     long long spawn_flags = has_cmdline | create_suspended | has_cwd | want_thread;
 
     struct ProcessSpawnThreadOut_t thread_out;
     thread_out.thread_handle = 0;
     thread_out.thread_id = 0;
+    thread_out.process_handle = 0;
 
     long long pid;
 #ifdef DUETOS_K32_FS_HOST_TEST
@@ -1127,7 +1131,7 @@ __declspec(dllexport) BOOL CreateProcessA(const char* lpApplicationName, char* l
     if (lpProcessInformation != (void*)0)
     {
         struct ProcessInformation_t* pi = (struct ProcessInformation_t*)lpProcessInformation;
-        pi->hProcess = (HANDLE)(long long)pid;
+        pi->hProcess = (HANDLE)(unsigned long long)thread_out.process_handle;
         pi->hThread = (HANDLE)(unsigned long long)thread_out.thread_handle;
         pi->dwProcessId = (DWORD)pid;
         pi->dwThreadId = (DWORD)(thread_out.thread_id != 0 ? thread_out.thread_id : (unsigned long long)pid);
@@ -2997,9 +3001,26 @@ __declspec(dllexport) BOOL CheckRemoteDebuggerPresent(HANDLE p, BOOL* present)
  * == self. The correct paths are SYS_GETPROCID (= 8) for the pid
  * and SYS_GETPID (= 1) for the scheduler task id, mirroring
  * GetCurrentProcessId / GetCurrentThreadId. */
+extern unsigned long NtQueryInformationProcess(HANDLE ProcessHandle, ULONG ProcessInformationClass,
+                                               void* ProcessInformation, ULONG ProcessInformationLength,
+                                               ULONG* ReturnLength);
+
 __declspec(dllexport) DWORD GetProcessId(HANDLE p)
 {
-    (void)p;
+    /* A process handle is (generation << 12) | (0x700 + slot): report the
+     * pid it refers to. Anything else reports the caller's own pid. */
+    const unsigned long long h = (unsigned long long)p;
+    if (h <= 0x7FFFFFFFULL && (h >> 12) != 0 && (h & 0xFFFULL) >= 0x700ULL && (h & 0xFFFULL) < 0x720ULL)
+    {
+        unsigned long long info[6]; /* PROCESS_BASIC_INFORMATION; [4] = UniqueProcessId */
+        ULONG got = 0;
+        if (NtQueryInformationProcess(p, 0, info, (ULONG)sizeof(info), &got) != 0)
+        {
+            SetLastError(6u /* ERROR_INVALID_HANDLE */);
+            return 0;
+        }
+        return (DWORD)info[4];
+    }
     long long rv;
     __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)8) : "memory");
     return (DWORD)rv;

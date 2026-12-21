@@ -494,6 +494,7 @@ __declspec(dllexport) NTSTATUS NtWaitForSingleObject(HANDLE h, BOOL bAlertable, 
     const unsigned long long low_tag = handle & 0xFFFULL;
     const int opaque_kobj = handle <= 0x7FFFFFFFULL && (handle >> 12) != 0;
     long long syscall_num;
+    const int process_handle = opaque_kobj && low_tag >= 0x700ULL && low_tag < 0x720ULL;
     /* Mutex / event / semaphore handles carry a non-zero generation in
      * bits 12..30 and a type+identity tag in the low 12 bits. Preserve the
      * full value for the syscall; classify only valid positive opaque tokens. */
@@ -505,6 +506,8 @@ __declspec(dllexport) NTSTATUS NtWaitForSingleObject(HANDLE h, BOOL bAlertable, 
         syscall_num = 53; /* SYS_SEM_WAIT */
     else if (handle >= 0x400 && handle < 0x440)
         syscall_num = 54; /* SYS_THREAD_WAIT */
+    else if (process_handle)
+        syscall_num = 48; /* SYS_WAIT_MULTI over this one handle */
     else
         return NTSTATUS_SUCCESS; /* Unknown — pseudo-signal. */
     /* Convert 100 ns units to ms. Negative = relative; positive =
@@ -517,6 +520,17 @@ __declspec(dllexport) NTSTATUS NtWaitForSingleObject(HANDLE h, BOOL bAlertable, 
     else
         ms = 0;
     long long rv;
+    if (process_handle)
+    {
+        register long long r10_reg __asm__("r10") = (long long)ms;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"(syscall_num), "D"(1LL), "S"(&handle), "d"(0LL), "r"(r10_reg)
+                         : "memory");
+        if ((unsigned int)rv == 0xFFFFFFFFu)
+            return (NTSTATUS)0xC0000008; /* STATUS_INVALID_HANDLE */
+        return (NTSTATUS)rv;
+    }
     __asm__ volatile("int $0x80" : "=a"(rv) : "a"(syscall_num), "D"((long long)h), "S"((long long)ms) : "memory");
     return (NTSTATUS)rv;
 }

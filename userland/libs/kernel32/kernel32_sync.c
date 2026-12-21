@@ -848,11 +848,46 @@ static int duet_is_kobject_handle(unsigned long long handle, unsigned tag_base)
     return generation != 0 && low_tag > tag_base && low_tag < tag_base + WIN32_HANDLE_CAP_PER_TYPE;
 }
 
+/* Process handle: (generation << 12) | (0x700 + slot), from CreateProcess or
+ * OpenProcess. */
+static int duet_is_process_handle(unsigned long long handle)
+{
+    const unsigned low_tag = (unsigned)handle & DUET_KOBJECT_TAG_MASK;
+    return handle <= DUET_KOBJECT_POSITIVE_MAX && (handle >> 12) != 0 && low_tag >= 0x700u && low_tag < 0x720u;
+}
+
+#ifndef DUETOS_K32_SYNC_HOST_TEST
+static long long k32_sync_sys_wait_multi(unsigned long long count, const unsigned long long* handles, int wait_all,
+                                         unsigned long timeout_ms)
+{
+    long long rv;
+    register long long r10_reg __asm__("r10") = (long long)timeout_ms;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)48), /* SYS_WAIT_MULTI */
+                       "D"((long long)count), "S"((long long)handles), "d"((long long)wait_all), "r"(r10_reg)
+                     : "memory");
+    return rv;
+}
+#endif
+
 __declspec(dllexport) DWORD WaitForSingleObject(HANDLE h, DWORD timeout_ms)
 {
     unsigned long long handle = (unsigned long long)h;
     long long rv;
     long long syscall_num;
+    if (handle == 0)
+    {
+        SetLastError(6u /* ERROR_INVALID_HANDLE */);
+        return 0xFFFFFFFFu; /* WAIT_FAILED */
+    }
+    if (duet_is_process_handle(handle))
+    {
+        rv = k32_sync_sys_wait_multi(1, &handle, 0, timeout_ms);
+        if ((DWORD)rv == 0xFFFFFFFFu)
+            SetLastError(6u /* ERROR_INVALID_HANDLE */);
+        return (DWORD)rv;
+    }
     if (duet_is_kobject_handle(handle, 0x200u))
         syscall_num = 26; /* SYS_MUTEX_WAIT */
     else if (duet_is_kobject_handle(handle, 0x300u))
@@ -862,7 +897,10 @@ __declspec(dllexport) DWORD WaitForSingleObject(HANDLE h, DWORD timeout_ms)
     else if (handle >= 0x400 && handle < 0x400 + WIN32_HANDLE_CAP_PER_TYPE)
         syscall_num = 54; /* SYS_THREAD_WAIT */
     else
-        return WAIT_OBJECT_0; /* Unknown handle — pseudo-signal. */
+        /* GAP: file, console, pipe, job, IOCP, foreign-thread and pseudo
+         * handles have no wait object and report signaled at once — revisit
+         * when each gains one. */
+        return WAIT_OBJECT_0;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"(syscall_num), "D"((long long)h), "S"((long long)timeout_ms)
@@ -1763,9 +1801,8 @@ __declspec(dllexport) BOOL InitOnceComplete(void* InitOnce, unsigned long dwFlag
  * SYS_THREAD_EXIT_CODE = 55 (rdi=handle) -> exit code
  * SYS_EXIT = 0 (rdi=code, [[noreturn]])
  *
- * ResumeThread is registered as kOffReturnZero in the flat
- * stubs (we don't pause threads at create time today, so
- * Resume is a no-op). Same here.
+ * CreateThread never creates a suspended thread, so ResumeThread only
+ * reaches the kernel for the 0x800 band (spawned children).
  * ------------------------------------------------------------------ */
 
 typedef DWORD (*ThreadStartFn)(void*);
@@ -1866,12 +1903,36 @@ __declspec(dllexport) HANDLE CreateThread(void* lpThreadAttributes, SIZE_T dwSta
     return (HANDLE)rv;
 }
 
+#ifndef DUETOS_K32_SYNC_HOST_TEST
+static long long k32_sync_sys_thread_resume(unsigned long long handle)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)136), /* SYS_THREAD_RESUME */
+                       "D"((long long)handle)
+                     : "memory");
+    return rv;
+}
+#endif
+
 __declspec(dllexport) DWORD ResumeThread(HANDLE hThread)
 {
-    (void)hThread;
-    /* No suspended-thread state in v0 — every CreateThread runs
-     * immediately. Return 0 (= "thread was not previously
-     * suspended"), matching the flat stub's behaviour. */
+    const unsigned long long handle = (unsigned long long)hThread;
+    /* The 0x800 band holds threads of other processes, including the primary
+     * thread CreateProcess(CREATE_SUSPENDED) returns. */
+    if (handle >= 0x800ULL && handle < 0x820ULL)
+    {
+        const long long previous = k32_sync_sys_thread_resume(handle);
+        if (previous < 0)
+        {
+            SetLastError(5u /* ERROR_ACCESS_DENIED */);
+            return 0xFFFFFFFFu;
+        }
+        return (DWORD)previous;
+    }
+    /* Local threads are never created suspended in v0, so there is nothing to
+     * resume: report "was not suspended". */
     return 0;
 }
 

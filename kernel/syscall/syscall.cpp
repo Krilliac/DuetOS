@@ -314,6 +314,24 @@ u64 LookupThreadHandleTid(Process* caller, u64 handle)
     return 0;
 }
 
+// TID behind a foreign-thread handle that the spawn syscall minted for the
+// caller's own child; 0 for any other handle. Reads the row and its flag under
+// one lock hold so a concurrent close/reopen cannot mix the two.
+u64 SpawnedChildThreadTid(Process* caller, u64 handle)
+{
+    if (caller == nullptr || handle < Process::kWin32ForeignThreadBase ||
+        handle >= Process::kWin32ForeignThreadBase + Process::kWin32ForeignThreadCap)
+    {
+        return 0;
+    }
+    const u64 idx = util::MaskedIndex(handle - Process::kWin32ForeignThreadBase, Process::kWin32ForeignThreadCap);
+    const sync::IrqFlags flags = sync::SpinLockAcquire(caller->win32_thread_lock);
+    const auto& row = caller->win32_foreign_threads[idx];
+    const u64 tid = (row.in_use && row.spawned_child) ? row.tid : 0;
+    sync::SpinLockRelease(caller->win32_thread_lock, flags);
+    return tid;
+}
+
 // Result of re-checking debug authority over the Process that owns a TID.
 //   Allowed - owner is the caller, or ProcessMayDebug(caller, owner) holds.
 //   Denied  - owner is live but the subset rule refuses, or the owner is
@@ -339,7 +357,8 @@ enum class ThreadOwnerAccess : u8
 // when the TID has no live user owner so an exited thread behind a valid
 // handle surfaces as STATUS_INVALID_HANDLE / already-dead rather than as an
 // authority denial.
-ThreadOwnerAccess ThreadOwnerMayBeDebugged(Process* caller, u64 tid, Process** out_owner = nullptr)
+ThreadOwnerAccess ThreadOwnerMayBeDebugged(Process* caller, u64 tid, Process** out_owner = nullptr,
+                                           bool own_child = false)
 {
     if (out_owner != nullptr)
         *out_owner = nullptr;
@@ -356,7 +375,8 @@ ThreadOwnerAccess ThreadOwnerMayBeDebugged(Process* caller, u64 tid, Process** o
     ScopedProcessRuntimeAccess owner_runtime(owner);
     if (!owner_runtime)
         return ThreadOwnerAccess::Denied;
-    if (!ProcessMayDebug(caller, owner))
+    // A creator resuming its own child needs the subset rule, not kCapDebug.
+    if (!(own_child ? ProcessMayControlChild(caller, owner) : ProcessMayDebug(caller, owner)))
         return ThreadOwnerAccess::Denied;
     if (out_owner != nullptr)
         *out_owner = owner_ref.Detach();
@@ -1669,13 +1689,16 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = kStatusSuccess;
             return;
         }
-        if (!ProcessHasCap(caller, kCapDebug))
+        // The handle CreateProcess returned for the caller's own child needs no
+        // debug capability; every other handle does.
+        bool creator = false;
+        ScopedProcessRef target_ref(ProcessLookupWin32ProcessHandleRetained(caller, handle, &creator));
+        if (!creator && !ProcessHasCap(caller, kCapDebug))
         {
             RecordSandboxDenial(kCapDebug);
             frame->rax = kStatusAccessDenied;
             return;
         }
-        ScopedProcessRef target_ref(ProcessLookupWin32ProcessHandleRetained(caller, handle));
         Process* target = target_ref.Get();
         if (target == nullptr)
         {
@@ -1683,7 +1706,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
         // Killing a more-privileged process is a privileged effect.
-        if (!ProcessMayDebug(caller, target))
+        if (!(creator ? ProcessMayControlChild(caller, target) : ProcessMayDebug(caller, target)))
         {
             frame->rax = kStatusAccessDenied;
             return;
@@ -1805,28 +1828,38 @@ void SyscallDispatch(arch::TrapFrame* frame)
         const u64 user_retlen = frame->r8;
         constexpr u64 kCurrentProcess = static_cast<u64>(-1);
         constexpr u64 kProcessBasicInformation = 0;
+        constexpr u64 kProcessTimesClass = 4;
         ScopedProcessRef target_ref;
         Process* target = caller;
+        bool expose_peb = true;
         if (handle != kCurrentProcess)
         {
-            if (!ProcessHasCap(caller, kCapDebug))
+            bool creator = false;
+            target_ref.Reset(ProcessLookupWin32ProcessHandleRetained(caller, handle, &creator));
+            target = target_ref.Get();
+            // A creator may read its child's exit status and times without
+            // kCapDebug; every other class and handle keeps the debug gate.
+            const bool creator_class =
+                creator && (info_class == kProcessBasicInformation || info_class == kProcessTimesClass);
+            const bool has_debug = ProcessHasCap(caller, kCapDebug);
+            if (!has_debug && !creator_class)
             {
                 RecordSandboxDenial(kCapDebug);
                 frame->rax = kStatusAccessDenied;
                 return;
             }
-            target_ref.Reset(ProcessLookupWin32ProcessHandleRetained(caller, handle));
-            target = target_ref.Get();
             if (target == nullptr)
             {
                 frame->rax = kStatusInvalidHandle;
                 return;
             }
-            if (!ProcessMayDebug(caller, target))
+            const bool may_debug = has_debug && ProcessMayDebug(caller, target);
+            if (!may_debug && !creator_class)
             {
                 frame->rax = kStatusAccessDenied;
                 return;
             }
+            expose_peb = may_debug;
         }
         // NT ProcessInformationClass constants.
         constexpr u64 kProcessTimes = 4;
@@ -1916,7 +1949,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             };
             ProcessBasicInfo info{};
             info.exit_status = core::ProcessWin32ExitCodeSnapshot(target);
-            info.peb_base = target->user_gs_base;
+            info.peb_base = expose_peb ? target->user_gs_base : 0;
             info.affinity_mask = 1; // single-CPU v0
             info.base_priority = 8; // NORMAL_PRIORITY_CLASS midpoint
             info.unique_pid = target->pid;
@@ -4302,6 +4335,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 {
                     idx = i;
                     caller->win32_foreign_threads[idx].in_use = true;
+                    caller->win32_foreign_threads[idx].spawned_child = false;
                     caller->win32_foreign_threads[idx].tid = target_tid;
                     break;
                 }
@@ -4329,8 +4363,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // foreign-thread path is the dangerous one, but gating on
         // the local-only path is harmless (a process can already
         // self-DoS by other means).
+        // Exception: resuming the primary thread of a child the caller spawned
+        // (CreateProcess CREATE_SUSPENDED + ResumeThread) needs no kCapDebug.
         Process* caller = CurrentProcess();
-        if (caller == nullptr || !ProcessHasCap(caller, kCapDebug))
+        const u64 child_tid = num == SYS_THREAD_RESUME ? SpawnedChildThreadTid(caller, frame->rdi) : 0;
+        if (caller == nullptr || (child_tid == 0 && !ProcessHasCap(caller, kCapDebug)))
         {
             if (caller != nullptr)
             {
@@ -4339,13 +4376,13 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = static_cast<u64>(-1);
             return;
         }
-        const u64 target_tid = LookupThreadHandleTid(caller, frame->rdi);
+        const u64 target_tid = child_tid != 0 ? child_tid : LookupThreadHandleTid(caller, frame->rdi);
         if (target_tid == 0)
         {
             frame->rax = static_cast<u64>(-1);
             return;
         }
-        if (ThreadOwnerMayBeDebugged(caller, target_tid) != ThreadOwnerAccess::Allowed)
+        if (ThreadOwnerMayBeDebugged(caller, target_tid, nullptr, child_tid != 0) != ThreadOwnerAccess::Allowed)
         {
             frame->rax = static_cast<u64>(-1);
             return;
@@ -4861,6 +4898,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
             }
         }
 
+        // A process exit can be arbitrarily far off, so such waits sleep a
+        // tick per poll instead of yield-spinning.
+        bool waits_on_process = false;
+        for (u64 i = 0; i < count; ++i)
+            waits_on_process = waits_on_process || IsWin32ProcessHandle(handles[i]);
+
         // Poll-and-yield loop. Budget: kMaxIterations iterations of
         // SchedYield for infinite waits, or deadline_ticks for timed
         // waits. 10 ms per tick means a 100-ms wait is ~10 iters.
@@ -4875,6 +4918,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
             //   * Events (0x300..): query Process.win32_events[slot].signaled
             //   * Mutexes (0x200..): try a non-blocking acquire
             //   * Threads (0x400..): signaled iff the task is Dead
+            //   * Processes (0x700 tag): signaled once exited; a closed or
+            //     stale process handle fails the whole wait
             //   * Anything else: never signaled → contributes FALSE
             u64 signaled_count = 0;
             u64 first_signaled = u64(-1);
@@ -4930,6 +4975,19 @@ void SyscallDispatch(arch::TrapFrame* frame)
                             ipc::KObjectRelease(obj);
                         }
                     }
+                    else if (IsWin32ProcessHandle(h))
+                    {
+                        // debug-access: not-required (a wait learns only whether
+                        // the process has exited, which is SYNCHRONIZE; the handle
+                        // came from spawn or the kCapDebug-gated SYS_PROCESS_OPEN)
+                        ScopedProcessRef target(ProcessLookupWin32ProcessHandleRetained(proc, h));
+                        if (target.Get() == nullptr)
+                        {
+                            frame->rax = static_cast<u64>(-1);
+                            return;
+                        }
+                        sig = ProcessExitTimeSnapshot(target.Get()) != 0;
+                    }
                     // Mutex handles: v0 doesn't try-acquire here —
                     // would need to thread the owner through. Skip
                     // for now; callers wait on events + threads
@@ -4982,10 +5040,17 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 return;
             }
 
+            // A killed waiter must unwind; an infinite wait never would.
+            if (sched::SchedCurrentTaskKillPending())
+            {
+                frame->rax = static_cast<u64>(-1);
+                return;
+            }
+
             // Give up a slice. SchedYield if no timeout pressure;
             // SchedSleepTicks(1) for a timed wait so we don't
             // re-enter the loop faster than the timer tick.
-            if (timeout_ms == kInfinite)
+            if (timeout_ms == kInfinite && !waits_on_process)
                 sched::SchedYield();
             else
                 sched::SchedSleepTicks(1);

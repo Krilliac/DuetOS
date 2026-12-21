@@ -339,6 +339,7 @@ void DoFileClose(arch::TrapFrame* frame)
         if (h.in_use)
         {
             h.in_use = false;
+            h.spawned_child = false;
             h.tid = 0;
         }
         sync::SpinLockRelease(proc->win32_thread_lock, flags);

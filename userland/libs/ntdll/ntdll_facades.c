@@ -896,15 +896,17 @@ __declspec(dllexport) NTSTATUS NtCreateUserProcess(HANDLE* ProcessHandle, HANDLE
     {
         unsigned long long thread_handle;
         unsigned long long thread_id;
+        unsigned long long process_handle;
     } thread_out;
     thread_out.thread_handle = 0;
     thread_out.thread_id = 0;
+    thread_out.process_handle = 0;
 
     /* SYS_PROCESS_SPAWN_EX = 190: rdi = path, rsi = flags (bit0 cmdline,
-     * bit1 suspended, bit2 cwd, bit3 out-thread), rdx = stdio bundle
-     * (none), r10 = cmdline, r8 = cwd, r9 = out-thread struct. */
+     * bit1 suspended, bit2 cwd, bit3 out-thread, bit4 out-process),
+     * rdx = stdio bundle (none), r10 = cmdline, r8 = cwd, r9 = out struct. */
     const long long spawn_flags =
-        (have_cmdline ? 1LL : 0LL) | ((ThreadFlags & 0x1u) ? 2LL : 0LL) | (have_cwd ? 4LL : 0LL) | 8LL;
+        (have_cmdline ? 1LL : 0LL) | ((ThreadFlags & 0x1u) ? 2LL : 0LL) | (have_cwd ? 4LL : 0LL) | 8LL | 16LL;
     register long long r10_reg __asm__("r10") = have_cmdline ? (long long)cmdline : 0LL;
     register long long r8_reg __asm__("r8") = have_cwd ? (long long)cwd : 0LL;
     register long long r9_reg __asm__("r9") = (long long)&thread_out;
@@ -917,7 +919,7 @@ __declspec(dllexport) NTSTATUS NtCreateUserProcess(HANDLE* ProcessHandle, HANDLE
     if (pid < 0)
         return (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED — most likely cap miss */
 
-    *ProcessHandle = (HANDLE)pid;
+    *ProcessHandle = (HANDLE)thread_out.process_handle;
     *ThreadHandle = thread_out.thread_handle != 0 ? (HANDLE)thread_out.thread_handle : (HANDLE)-1;
     return NTSTATUS_SUCCESS;
 }
