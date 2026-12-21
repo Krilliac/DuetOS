@@ -279,12 +279,13 @@ u64 LinuxWaitClampTicks(const ::duetos::core::Process* p, u64 deadline_tick, u64
 /// before now. Lock-free summary read; process or IRQ context.
 bool LinuxRealTimerDue(const ::duetos::core::Process* p);
 
-/// rt_sigsuspend: install `temp_mask` for `tid`, remembering the original
-/// mask. The next handler frame delivered to `tid` records the ORIGINAL mask
-/// (sigreturn restores it); LinuxSigsuspendRestoreIfPending puts it back at
-/// syscall exit when nothing was delivered. False if another thread of the
-/// process is already inside rt_sigsuspend (the process-wide mask has one
-/// saved-original slot).
+/// rt_sigsuspend: install `temp_mask` for `tid`, remembering this thread's
+/// original mask on its own `Task`. The next handler frame delivered to `tid`
+/// records the ORIGINAL mask (sigreturn restores it);
+/// LinuxSigsuspendRestoreIfPending puts it back at syscall exit when nothing
+/// was delivered. Sibling threads have independent per-thread saved slots;
+/// a nested call preserves the original saved mask and returns true, returning
+/// false only when `p` or the current task is invalid.
 bool LinuxSigsuspendBegin(::duetos::core::Process* p, u64 tid, u64 temp_mask);
 void LinuxSigsuspendRestoreIfPending(::duetos::core::Process* p, u64 tid);
 

@@ -391,6 +391,27 @@ GuiSendReplyResult GuiSendTransactionTable::CommitReply(const GuiSendDispatchTok
     return GuiSendReplyResult::Committed;
 }
 
+GuiSendCancelResult GuiSendTransactionTable::AbortDispatch(const GuiSendDispatchToken& token,
+                                                           const GuiSendPrincipalSnapshot& dispatcher)
+{
+    if (!GuiSendDispatchTokenIsCanonical(token) || !GuiSendPrincipalSnapshotIsCanonical(dispatcher))
+        return GuiSendCancelResult::Rejected;
+
+    sync::SpinLockGuard guard(m_lock);
+    Row* row = FindExactLocked(token.call);
+    if (row == nullptr || row->phase == GuiSendTransactionPhase::Retired)
+        return GuiSendCancelResult::Stale;
+    if (!GuiSendPrincipalSnapshotIsCanonical(row->dispatcher) || !PrincipalMatches(row->dispatcher, dispatcher) ||
+        !PrincipalMatches(row->dispatcher, token.dispatcher) || row->call.request_sequence != token.request_sequence)
+    {
+        return GuiSendCancelResult::WrongPrincipal;
+    }
+    if (row->phase != GuiSendTransactionPhase::Dispatching)
+        return GuiSendCancelResult::TooLate;
+    (void)CancelWithDescendantsLocked(token.call, GuiSendTransactionPhase::Cancelled);
+    return GuiSendCancelResult::Cancelled;
+}
+
 GuiSendCancelResult GuiSendTransactionTable::CancelByCaller(GuiSendCallIdentity identity,
                                                             const GuiSendPrincipalSnapshot& caller)
 {

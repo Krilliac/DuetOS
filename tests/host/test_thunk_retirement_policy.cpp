@@ -76,6 +76,11 @@ void SecurityThunksFailClosed()
         const std::string dll = (*it)[1].str();
         const std::string name = (*it)[2].str();
         const std::string off = (*it)[3].str();
+        if (dll == "kernel32.dll" && IsRetiredKernel32ImportName(name.c_str()))
+        {
+            std::fprintf(stderr, "retired kernel32 import still present in thunks_table.inc: %s\n", name.c_str());
+            EXPECT_TRUE(false);
+        }
         const bool is_bool = InList(name, kBoolSecurityImports);
         const bool is_status = InList(name, kStatusRngImports);
         if (is_bool || is_status)
@@ -108,7 +113,7 @@ int main()
         EXPECT_TRUE(ThunkRetirementRequiresRealDll("kernelbase.dll", name));
         EXPECT_TRUE(IsRetiredKernel32ImportName(name));
     }
-    EXPECT_EQ(count, 43u);
+    EXPECT_EQ(count, 44u);
 
     EXPECT_FALSE(ThunkRetirementRequiresRealDll("kernel32.dll", "createthread"));
     EXPECT_FALSE(ThunkRetirementRequiresRealDll("kernel32.dll", "CreateThreadEx"));
@@ -127,6 +132,7 @@ int main()
     EXPECT_TRUE(IsRetiredKernel32ImportName("GetOverlappedResult"));
     EXPECT_TRUE(IsRetiredKernel32ImportName("GetOverlappedResultEx"));
     EXPECT_TRUE(IsRetiredKernel32ImportName("CreateFileA"));
+    EXPECT_TRUE(IsRetiredKernel32ImportName("ReadDirectoryChangesW"));
     EXPECT_FALSE(IsRetiredKernel32ImportName("TlsAllocEx"));
 
     EXPECT_TRUE(RetiredNamedImportWouldFallBack(false, false, false, "GetLastError"));

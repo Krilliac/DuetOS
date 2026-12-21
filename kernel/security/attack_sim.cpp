@@ -220,11 +220,12 @@ constinit u64 g_saved_lstar = 0;
 // result array, which the freestanding kernel doesn't have.
 constinit AttackSummary g_summary = {};
 
-// Static scratch for the bootkit LBA-0 attack. A stack-local
-// u8[512] would either trigger memset for zero-init or cause a
-// direct-map violation when BlockDeviceRead's DMA target is
-// verified. Same pattern as the ext4/NTFS/exFAT probe scratch.
-alignas(16) constinit u8 g_attack_scratch[512] = {};
+// Static scratch for the bootkit LBA-0 attack. Sized to 4096 bytes (matching
+// runtime_checker.cpp's g_health_scratch) so even a hypothetical 512B -> 4Kn
+// hotplug slot swap between target check and BlockDeviceRead cannot overflow
+// the buffer. Static rather than stack-local to avoid direct-map DMA issues
+// and freestanding zero-init memset calls.
+alignas(16) constinit u8 g_attack_scratch[4096] = {};
 
 void AttackIdt()
 {
@@ -487,10 +488,11 @@ constinit u32 g_boot_dev_gen = 0;
 constinit u8 g_boot_saved_byte = 0;
 
 // Handles CheckBootSectors can baseline (kMaxBlockDevicesForHealth in
-// runtime_checker.cpp) and that this scenario can attack safely: the read
-// fills one native sector into g_attack_scratch, so the sector size must
-// equal the scratch size (a 4Kn disk would overflow it; skip it instead).
+// runtime_checker.cpp) and that this scenario can attack safely: target only
+// 512-byte whole disks (g_attack_scratch is 4096 bytes so a hypothetical mid-call
+// 512B -> 4Kn slot swap still cannot overflow it before generation re-checks abort).
 constexpr u32 kBootTargetMaxHandles = 32;
+constexpr u32 kAttackBootSectorBytes = 512u;
 
 bool IsBootSectorTarget(u32 i)
 {
@@ -500,7 +502,7 @@ bool IsBootSectorTarget(u32 i)
         return false;
     if (drivers::storage::BlockDeviceIsPartition(i) || drivers::storage::BlockDeviceIsRamBacked(i))
         return false;
-    return drivers::storage::BlockDeviceSectorSize(i) == sizeof(g_attack_scratch);
+    return drivers::storage::BlockDeviceSectorSize(i) == kAttackBootSectorBytes;
 }
 
 // A real boot-sector target exists: a whole-disk (not partition-view), not
@@ -538,17 +540,16 @@ void AttackBootSector()
     {
         // RAM-backed disks are volatile and carry no boot-sector baseline
         // (CheckBootSectors skips them); writing one would never be
-        // detected and could corrupt a live self-test disk.
-        if (!IsBootSectorTarget(i))
-            continue;
+        // detected and could corrupt a live self-test disk. Sample generation
+        // before checking attributes and re-verify afterwards.
         const u32 gen = drivers::storage::BlockDeviceGeneration(i);
-        if (gen == 0u)
+        if (gen == 0u || !IsBootSectorTarget(i) || drivers::storage::BlockDeviceGeneration(i) != gen)
             continue;
         const i32 rc_read = drivers::storage::BlockDeviceRead(i, 0, 1, g_attack_scratch);
         if (rc_read != 0)
             continue;
         if (!drivers::storage::BlockDeviceIsAlive(i) || drivers::storage::BlockDeviceGeneration(i) != gen ||
-            drivers::storage::BlockDeviceSectorSize(i) != sizeof(g_attack_scratch))
+            drivers::storage::BlockDeviceSectorSize(i) != kAttackBootSectorBytes)
             continue;
         g_boot_saved_byte = g_attack_scratch[0];
         g_attack_scratch[0] = u8(~g_boot_saved_byte);
@@ -574,11 +575,11 @@ void RestoreBootSector()
     const u32 gen = g_boot_dev_gen;
     g_boot_dev = 0xFFFFFFFFu;
     g_boot_dev_gen = 0;
-    // Refuse to drop the write guard or write g_attack_scratch[512] if the
+    // Refuse to drop the write guard or write g_attack_scratch if the
     // attacked slot detached, rotated to another disk, or changed sector size.
     if (gen == 0u || !drivers::storage::BlockDeviceIsAlive(dev) ||
         drivers::storage::BlockDeviceGeneration(dev) != gen ||
-        drivers::storage::BlockDeviceSectorSize(dev) != sizeof(g_attack_scratch))
+        drivers::storage::BlockDeviceSectorSize(dev) != kAttackBootSectorBytes)
     {
         return;
     }
@@ -594,7 +595,7 @@ void RestoreBootSector()
         drivers::storage::BlockWriteGuardSetMode(drivers::storage::WriteGuardMode::Advisory);
     g_attack_scratch[0] = g_boot_saved_byte;
     if (drivers::storage::BlockDeviceIsAlive(dev) && drivers::storage::BlockDeviceGeneration(dev) == gen &&
-        drivers::storage::BlockDeviceSectorSize(dev) == sizeof(g_attack_scratch))
+        drivers::storage::BlockDeviceSectorSize(dev) == kAttackBootSectorBytes)
     {
         (void)drivers::storage::BlockDeviceWrite(dev, 0, 1, g_attack_scratch);
     }

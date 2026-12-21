@@ -22,7 +22,8 @@
  * Scope:
  *   - Encode CBW for TEST UNIT READY, INQUIRY, REQUEST SENSE,
  *     READ CAPACITY(10), READ CAPACITY(16), READ(10), READ(12),
- *     READ(16), WRITE(16), SYNCHRONIZE CACHE(10), and MMC optical ops.
+ *     READ(16), WRITE(10), WRITE(16), SYNCHRONIZE CACHE(10), and MMC
+ *     optical ops.
  *   - Decode a CSW and extract status + residue, plus BBB CSW stall
  *     recovery state tracking.
  *   - Decode INQUIRY, READ CAPACITY(10)/(16), REQUEST SENSE
@@ -303,6 +304,14 @@ bool MscBuildCbwRead16(u8* out, u32 out_size, u32 tag, u8 lun, u64 lba, u32 num_
 /// Build a CBW for WRITE(16) (SBC-3, opcode 0x8A) supporting 64-bit LBAs (>2 TiB LUNs).
 /// Uses `kCbwFlagOut` data direction.
 bool MscBuildCbwWrite16(u8* out, u32 out_size, u32 tag, u8 lun, u64 lba, u32 num_blocks, u32 block_size);
+
+/// Build a CBW for WRITE(10) (SBC-3, opcode 0x2A): 32-bit LBA, 16-bit block
+/// count, `kCbwFlagOut`. Many USB sticks reject 16-byte CDBs, so the block
+/// write path uses this below 2^32 LBAs. Returns false on a null / short
+/// buffer, `num_blocks == 0`, `block_size == 0`, a data length over 32 bits,
+/// or while `core::BootNoDiskWrite()` is active (queried here, like
+/// MscUasBuildWrite16, so a caller cannot fail open).
+bool MscBuildCbwWrite10(u8* out, u32 out_size, u32 tag, u8 lun, u32 lba, u16 num_blocks, u32 block_size);
 
 /// Build a CBW for READ CAPACITY(16) (SERVICE ACTION IN(16) 0x9E / SA 0x10).
 /// `alloc_len` must be >= 12 (32 recommended for full SBC-3 response).

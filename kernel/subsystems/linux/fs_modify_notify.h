@@ -21,6 +21,7 @@
  * Thread affinity: any task context; takes no lock of its own.
  */
 
+#include "fs/duetfs.h"
 #include "fs/fs_watch.h"
 #include "fs/vfs.h"
 #include "proc/process.h"
@@ -51,9 +52,12 @@ inline void PublishLinuxFdModify(const core::Process* process, const core::Proce
     }
     else if (snap.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
     {
+        if (snap.vfs_volume != fs::duetfs::kBootHandleSentinel && snap.vfs_block_gen == 0u)
+            return;
         fs::VfsBackendTarget mapped{};
         if (!fs::VfsMapPathForProcess(process, snap.path, sizeof(snap.path), &mapped) ||
-            mapped.backend != fs::VfsBackend::DuetFs || mapped.handle != snap.vfs_volume)
+            mapped.backend != fs::VfsBackend::DuetFs || mapped.handle != snap.vfs_volume ||
+            mapped.expected_block_generation != snap.vfs_block_gen)
             return;
         fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(fs::VfsBackend::DuetFs), mapped.handle},
                                    mapped.backend_path, fs::FsWatchMask::kModify);

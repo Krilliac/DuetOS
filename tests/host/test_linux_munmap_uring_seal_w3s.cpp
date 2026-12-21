@@ -159,6 +159,11 @@ bool AddressSpaceUnmapUserPage(AddressSpace*, u64)
 }
 } // namespace duetos::mm
 
+namespace duetos::subsystems::linux
+{
+void LinuxCgroupUnchargePidMemoryClamped(u32, u64) {}
+} // namespace duetos::subsystems::linux
+
 namespace duetos::subsystems::linux::internal
 {
 bool LinuxIsRangeSealed(u64 pid, u64 addr, u64 len)

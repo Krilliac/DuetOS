@@ -110,7 +110,12 @@ class CgroupFsLockGuard
     CgroupFsSpinLock& m_lock;
 };
 #else
-constinit sync::SpinLock g_sidecar_lock = {};
+constinit sync::SpinLock g_sidecar_lock = {
+    .next_ticket = 0u,
+    .now_serving = 0u,
+    .owner_cpu = 0xFFFFFFFFu,
+    .class_id = sync::kLockClassCgroupSidecar,
+};
 using CgroupFsLockGuard = sync::SpinLockGuard;
 #endif
 

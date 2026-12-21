@@ -22,6 +22,7 @@
 #include "fs/mount.h"
 #include "fs/page_cache_identity.h"
 #include "fs/tmpfs.h"
+#include "fs/vfs.h"
 #include "log/klog.h"
 #include "mm/address_space.h"
 #include "mm/kheap.h"
@@ -76,17 +77,11 @@ mm::PageCacheFileIdentity IdentityOf(const core::Process::LinuxFd& snap)
 
 bool DuetFsDevice(const core::Process::LinuxFd& snap, fs::duetfs::Device* out)
 {
-    fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(snap.vfs_volume);
+    if (snap.vfs_volume != fs::duetfs::kBootHandleSentinel && snap.vfs_block_gen == 0u)
+        return false;
+    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandleForGeneration(snap.vfs_volume, snap.vfs_block_gen);
     if (dev.read == nullptr)
-    {
-        const char* sub = nullptr;
-        const fs::MountEntry* me = fs::VfsMountResolve(snap.path, &sub);
-        if (me == nullptr || me->fs_type != fs::FsType::DuetFs)
-            return false;
-        dev = fs::duetfs::DeviceForMountHandle(me->block_handle);
-        if (dev.read == nullptr)
-            return false;
-    }
+        return false;
     *out = dev;
     return true;
 }
@@ -271,7 +266,7 @@ void FileCtxDestroy(void* opaque)
 constexpr mm::PageCacheFileOps kReadOnlyOps = {&FileCtxRead, nullptr, &FileCtxDestroy};
 constexpr mm::PageCacheFileOps kWritableOps = {&FileCtxRead, &FileCtxWrite, &FileCtxDestroy};
 
-u64 LiveSize(const core::Process::LinuxFd& snap)
+u64 LiveSize(const core::Process* p, const core::Process::LinuxFd& snap)
 {
     u64 size = snap.size;
     if (snap.vfs_backing == core::Process::kLinuxFdBackingRamVol)
@@ -281,6 +276,46 @@ u64 LiveSize(const core::Process::LinuxFd& snap)
         bool sealed = false;
         if (fs::RamVolStat(snap.path, &live, &is_dir, &sealed))
             size = live;
+    }
+    else if (snap.vfs_backing == core::Process::kLinuxFdBackingFat32)
+    {
+        const fs::fat32::Volume* v = fs::fat32::Fat32Volume(snap.vfs_volume);
+        if (v != nullptr)
+        {
+            fs::fat32::DirEntry live{};
+            if (snap.vfs_object != 0)
+            {
+                if (fs::fat32::Fat32EntryAtSlot(v, snap.vfs_object, snap.vfs_generation, &live))
+                    size = live.size_bytes;
+            }
+            else if (fs::fat32::Fat32LookupPath(v, snap.path, &live) &&
+                     (snap.first_cluster == 0 || live.first_cluster == snap.first_cluster))
+            {
+                size = live.size_bytes;
+            }
+        }
+    }
+    else if (snap.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
+    {
+        fs::duetfs::Device dev{};
+        fs::VfsBackendTarget mapped{};
+        if (DuetFsDevice(snap, &dev) &&
+            fs::duetfs::DuetFsNodeGeneration(snap.vfs_volume, snap.first_cluster) == snap.vfs_generation &&
+            fs::VfsMapPathForProcess(p, snap.path, sizeof(snap.path), &mapped) &&
+            mapped.backend == fs::VfsBackend::DuetFs && mapped.handle == snap.vfs_volume &&
+            mapped.expected_block_generation == snap.vfs_block_gen)
+        {
+            usize path_len = 0;
+            while (path_len < sizeof(mapped.backend_path) - 1 && mapped.backend_path[path_len] != '\0')
+                ++path_len;
+            fs::duetfs::LookupResult probe{};
+            if (fs::duetfs::duetfs_lookup(&dev, reinterpret_cast<const u8*>(mapped.backend_path), path_len + 1,
+                                          &probe) == fs::duetfs::kStatusOk &&
+                probe.kind == fs::duetfs::kKindFile && probe.node_id == snap.first_cluster)
+            {
+                size = probe.size_bytes;
+            }
+        }
     }
     return size;
 }
@@ -334,10 +369,21 @@ i64 LinuxMmapFilePageCached(core::Process* p, const core::Process::LinuxFd& snap
             return kENOENT;
         }
     }
+    else if (ctx->snap.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
+    {
+        // Pre-validate the fd's pinned DuetFS block generation before creating
+        // a page-cache entry or VMA so stale/unpinned fds fail closed at mmap.
+        fs::duetfs::Device dev{};
+        if (!DuetFsDevice(ctx->snap, &dev))
+        {
+            mm::KFree(ctx);
+            return kEIO;
+        }
+    }
     const mm::PageCacheFileIdentity id = IdentityOf(ctx->snap);
     // The cache owns ctx from here on, on every path.
     mm::PageCacheFile* file =
-        mm::PageCacheFileOpen(id, LiveSize(snap), writable_backing ? &kWritableOps : &kReadOnlyOps, ctx);
+        mm::PageCacheFileOpen(id, LiveSize(p, snap), writable_backing ? &kWritableOps : &kReadOnlyOps, ctx);
     if (file == nullptr)
         return kENOMEM;
 

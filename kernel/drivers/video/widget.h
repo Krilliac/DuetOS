@@ -728,6 +728,10 @@ u64 WindowMsgSequenceSnapshot();
 /// A saturated sequence never blocks, preventing wraparound ABA.
 WindowMsgWaitResult WindowMsgWaitIfSequenceUnchangedCancellable(u64 observed_sequence);
 
+/// Bounded-timeout twin of WindowMsgWaitIfSequenceUnchangedCancellable.
+/// Returns SequenceChanged on timeout so callers re-probe deadlines cleanly.
+WindowMsgWaitResult WindowMsgWaitIfSequenceUnchangedTimeoutCancellable(u64 observed_sequence, u64 timeout_ticks);
+
 /// Publish a message event and wake every blocked message pump. Preserves the
 /// caller's IF state. If the current task owns the compositor mutex, records a
 /// single pending broadcast that CompositorUnlock delivers after dropping the

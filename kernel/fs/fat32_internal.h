@@ -18,6 +18,7 @@
 // for the driver's own TUs only — never include this header from
 // outside kernel/fs/. The public API lives in fat32.h.
 
+#include "drivers/storage/block.h"
 #include "fs/fat32.h"
 #include "util/types.h"
 
@@ -166,6 +167,9 @@ struct HostVolumeOps
     u32 (*slot_index)(const Volume* v) = nullptr;
     u32* (*alloc_rover)(const Volume* v) = nullptr;
     void (*invalidate_fat_cache)(const Volume* v) = nullptr;
+    bool (*gen_matches)(const Volume* v) = nullptr;
+    bool (*vol_is_live)(const Volume* v) = nullptr;
+    bool (*handle_gen_matches)(u32 handle, u32 gen) = nullptr;
 };
 
 inline HostVolumeOps g_host_volume_ops{};
@@ -281,6 +285,12 @@ u32* VolumeAllocRover(const Volume* v);
 // generation bumps; when `v == nullptr`, invalidates all volume slots.
 void Fat32InvalidateFatCache(const Volume* v = nullptr);
 
+// True iff `v` is non-null, still represents a live mount (for registry slots,
+// `v->mount_incarnation != 0`), and its backing block device is still live at
+// `v->block_generation` (or `v->block_generation == 0` for unbound test volumes).
+// Caller holds `Fat32VolumeGuard(v)`.
+bool VolumeIsLiveLocked(const Volume* v);
+
 #endif
 
 // Tiny mount-table lock (`g_mount_table_mutex`, tagged `kLockClassFat32`)
@@ -315,6 +325,116 @@ u32 LeU32(const u8* p);
 
 // Render an 11-byte FAT 8.3 record into "NAME.EXT\0" form.
 void FormatShortName(const u8* name, char* out);
+
+// Generation-pinned block I/O for a mounted Volume. Kernel builds dispatch
+// through BlockDevice*ForGeneration so device liveness and generation are
+// verified atomically under the block registry's lock; standalone host tests
+// that omit block.cpp check generation through HostVolumeOps::gen_matches
+// (populated by fat32.cpp) before calling the mock block layer.
+inline bool VolumeHandleGenerationMatches(u32 block_handle, u32 block_generation)
+{
+    if (block_generation == 0u)
+        return true;
+#ifdef DUETOS_HOST_TEST
+    if (g_host_volume_ops.handle_gen_matches != nullptr)
+        return g_host_volume_ops.handle_gen_matches(block_handle, block_generation);
+    return true;
+#else
+    return drivers::storage::BlockDeviceIsAlive(block_handle) &&
+           drivers::storage::BlockDeviceGeneration(block_handle) == block_generation;
+#endif
+}
+
+inline bool VolumeBlockGenerationMatches(const Volume& v)
+{
+    if (v.block_generation == 0u)
+        return true;
+#ifdef DUETOS_HOST_TEST
+    if (g_host_volume_ops.gen_matches != nullptr)
+        return g_host_volume_ops.gen_matches(&v);
+    return true;
+#else
+    return drivers::storage::BlockDeviceIsAlive(v.block_handle) &&
+           drivers::storage::BlockDeviceGeneration(v.block_handle) == v.block_generation;
+#endif
+}
+
+#ifdef DUETOS_HOST_TEST
+inline bool VolumeIsLiveLocked(const Volume* v)
+{
+    if (v == nullptr)
+        return false;
+    if (g_host_volume_ops.vol_is_live != nullptr)
+        return g_host_volume_ops.vol_is_live(v);
+    return VolumeBlockGenerationMatches(*v);
+}
+#endif
+
+// Verify that `e` belongs to `v`'s current mount incarnation. Caller holds
+// `Fat32VolumeGuard(&v)`. Unbound / stack-allocated test volumes have
+// `v.mount_incarnation == 0`. Every entry resolved from a mounted registry
+// volume carries that mount's non-zero incarnation, so reusing the registry
+// slot for replacement media causes any stale entry to fail closed.
+inline bool EntryMatchesVolumeMount(const Volume& v, const DirEntry& e)
+{
+    if (v.mount_incarnation == 0u)
+        return true;
+    if (e.mount_incarnation != 0u)
+        return e.mount_incarnation == v.mount_incarnation;
+    return e.slot_pos == 0u;
+}
+
+inline i32 VolumeBlockRead(const Volume& v, u64 lba, u32 count, void* buf)
+{
+#ifdef DUETOS_HOST_TEST
+    if (!VolumeBlockGenerationMatches(v))
+        return -1;
+    return drivers::storage::BlockDeviceRead(v.block_handle, lba, count, buf);
+#else
+    if (v.block_generation != 0u)
+        return drivers::storage::BlockDeviceReadForGeneration(v.block_handle, v.block_generation, lba, count, buf);
+    return drivers::storage::BlockDeviceRead(v.block_handle, lba, count, buf);
+#endif
+}
+
+inline i32 VolumeBlockWrite(const Volume& v, u64 lba, u32 count, const void* buf)
+{
+#ifdef DUETOS_HOST_TEST
+    if (!VolumeBlockGenerationMatches(v))
+        return -1;
+    return drivers::storage::BlockDeviceWrite(v.block_handle, lba, count, buf);
+#else
+    if (v.block_generation != 0u)
+        return drivers::storage::BlockDeviceWriteForGeneration(v.block_handle, v.block_generation, lba, count, buf);
+    return drivers::storage::BlockDeviceWrite(v.block_handle, lba, count, buf);
+#endif
+}
+
+inline i32 VolumeBlockFlush(const Volume& v)
+{
+#ifdef DUETOS_HOST_TEST
+    if (!VolumeBlockGenerationMatches(v))
+        return -1;
+    return drivers::storage::BlockDeviceFlush(v.block_handle);
+#else
+    if (v.block_generation != 0u)
+        return drivers::storage::BlockDeviceFlushForGeneration(v.block_handle, v.block_generation);
+    return drivers::storage::BlockDeviceFlush(v.block_handle);
+#endif
+}
+
+inline i32 VolumeBlockDiscard(const Volume& v, u64 lba, u32 count)
+{
+#ifdef DUETOS_HOST_TEST
+    if (!VolumeBlockGenerationMatches(v))
+        return -1;
+    return drivers::storage::BlockDeviceDiscard(v.block_handle, lba, count);
+#else
+    if (v.block_generation != 0u)
+        return drivers::storage::BlockDeviceDiscardForGeneration(v.block_handle, v.block_generation, lba, count);
+    return drivers::storage::BlockDeviceDiscard(v.block_handle, lba, count);
+#endif
+}
 
 // One-sector read into an explicit caller-provided direct-mapped buffer, and
 // one-cluster read into `VolumeScratch(&v)`.
@@ -388,7 +508,21 @@ enum class Fat32SelectionState : u8
     Revoked = 3,
 };
 using Fat32SelectionHook = void (*)(bool full_pass);
+enum class Fat32EspAttachStatus : u8
+{
+    Attached = 0,          // Both system and late ESP validated and published atomically
+    EspUnavailable = 1,    // System still live, late ESP vanished/changed; existing selection preserved
+    SystemUnavailable = 2, // System itself vanished/changed; caller must revoke
+};
+
 void Fat32SetSelectedVolumes(const Volume* system, const Volume* esp, Fat32SelectionState state);
+void Fat32SetSelectedVolumesPinned(const Volume* system, u64 sys_incarnation, u32 sys_gen, const Volume* esp,
+                                   u64 esp_incarnation, u32 esp_gen, Fat32SelectionState state);
+Fat32EspAttachStatus Fat32TryAttachSelectedEspPinned(const Volume* system, u64 sys_incarnation, u32 sys_gen,
+                                                     const Volume* esp, u64 esp_incarnation, u32 esp_gen,
+                                                     Fat32SelectionState state);
+bool Fat32SelectedSystemIdentity(const Volume** out_vol, u64* out_incarnation, u32* out_gen);
+bool Fat32SelectedEspIdentity(const Volume** out_vol, u64* out_incarnation, u32* out_gen);
 Fat32SelectionState Fat32SelectionStateNow();
 // An ESP was published with the current selection (it may no longer resolve).
 bool Fat32SelectionHasEsp();

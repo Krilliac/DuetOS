@@ -420,9 +420,10 @@ call sites remain in `kernel/`).
   (3) physical-hardware cable pull/insert soak validation; (4) downstream
   USB hub status-change interrupt endpoint is configured but never primed or
   polled, so hotplug behind hubs is not detected (backlog:
-  `drivers-net-usb:hub-downstream-hotplug`). Also open: block cookie leak on
-  `BlockDeviceRegister` failure (backlog:
-  `gap-error-path-resource-leaks:block-cookie-leak`).
+  `drivers-net-usb:hub-downstream-hotplug`); (5) volumes the post-settle
+  storage watcher adopts are not yet auto-mounted under `/disk/N`
+  (`g_mount_table_lock` landed in L15; post-settle auto-mount wiring and slot
+  naming remain in `fs/system_volume.cpp` GAP).
 
 ### Ownership write-chokepoint — populate the registry + flip to Deny
 
@@ -1226,14 +1227,15 @@ disk quotas, and NFSv3 client have all landed — see owning pages under
 
 - **In-place FAT32 folder move.** Files renames and moves a folder by copying the whole tree and then removing the source (`trash.cpp` `DirMove`), so it costs time and free space in proportion to the folder and leaves both trees if interrupted; copies carry no timestamps or attribute bits; trees deeper than 16 levels or folders with 128 or more entries are refused; a folder rename that changes letter case only is refused (`GAP:` in `files.cpp` `TrashJobWorker`). An in-place directory-entry move with a `..` rewrite in `kernel/fs/fat32` would make it constant-time (`GAP:` in `trash.cpp` above `TreeWork`). Also open: ImageView opening images from memory (RAM / DuetFS / Trash images open in HexView).
 - **Notes save off the compositor lock.** `notes_persist.cpp` `SaveConfirmed` / `NotesSave` make FAT32 calls under the compositor lock, and those wait for the volume without a bound; while the Files worker holds the volume for a folder-tree copy / move / delete, Ctrl+S in Notes freezes every window until the job ends. Run the save on a worker like the Files job (or take a short bounded volume hold, which needs the save path's serial lines moved out of the hold); a single-file Files copy / move is also screened before the volume hold, not under it (`files.cpp` `TrashJobWorker`).
-- **Memory-mapped file completeness.** (e.g. past-EOF mapped pages are not
-  unmapped on truncate, no frame->PTE reverse map; backlog:
-  `mm-proc-sched:truncate-mapped-sigbus`)
+- **Memory-mapped file completeness (residual).** Past-EOF revocation ->
+  `SIGBUS` landed in L11 (`PageCacheMappingCallbacks` + `truncate_seq` TOCTOU
+  guard); COW-broken `MAP_PRIVATE` copies and write-leased pages stay intact
+  across truncate (late past-EOF stores discarded at writeback, A-B22).
 - **NFSv3 physical server integration tests** (loopback/wire transport landed).
 
 ### Tier 5 — networking
 
-(TLS 1.3 + mTLS/PSK/OCSP, dual-stack IPv6 + NDP/SLAAC, and `http_pool` have landed; WireGuard is wired to a UDP transport (`wg up`, off by default; live interop against a reference peer and a two-node QEMU smoke are PROOF pending); DoH and mDNS are wired into name resolution (`resolver`: `.local` via one-shot mDNS, opt-in strict DoH, opt-in mDNS responder; AAAA and a boot-time TLS verifier for DoH remain open); the RDP TCP listener exists, off by default, behind an access-key pre-handshake (server-side TLS/CredSSP and stock-client interop remain open); QUIC is still a codec library with no caller: owner decision 12 requires one, and follow-up lane L13b-quic-caller builds it — see [Network Stack](../networking/Network-Stack.md) and [WireGuard](../networking/WireGuard.md).)
+(TLS 1.3 + mTLS/PSK/OCSP, dual-stack IPv6 + NDP/SLAAC, and `http_pool` have landed; WireGuard is wired to a UDP transport (`wg up`, off by default; live interop against a reference peer and a two-node QEMU smoke are PROOF pending); DoQ, DoH, and mDNS are wired into name resolution (`resolver`: `.local` via one-shot mDNS, opt-in strict DoQ over real QUIC v1 / TLS 1.3 / X.509 (`resolver doq`), opt-in strict DoH, opt-in mDNS responder; AAAA in `NetDnsQueryA`, a boot-time TLS verifier for DoH, and live internet DoQ interop remain open); the RDP TCP listener exists, off by default, behind an access-key pre-handshake (server-side TLS/CredSSP and stock-client interop remain open) — see [Network Stack](../networking/Network-Stack.md) and [WireGuard](../networking/WireGuard.md).)
 
 - **IPv6 deferred items:** MLD multicast and IPv6 fragment reassembly.
 - **NAT + bridging.** (The firewall / packet filter and WPA3-SAE
@@ -1261,14 +1263,15 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   `KcfiRegistry`/`KasanShadowWindow` landed).
 - **NUMA awareness (residual):** huge pages and memory compression (SRAT +
   SLIT distance-weighted balancing landed).
-- **Real-time scheduling class & cgroup v2 enforcement (residual):** (backlog:
-  `mm-proc-sched:cgroup-cpu-unwired`, `mm-proc-sched:cgroup-memory-io-unwired`,
-  `mm-proc-sched:rt-priority-no-preempt`,
-  `linux-subsystem-syscalls:cgroup-limits-unenforced`) full RT
-  runqueue preemption inside `sched.cpp`, scheduler/mm/IO enforcement of
-  `cpu.max`/`memory.max`/`io.max`, and `cgroup.subtree_control` delegation
-  (freestanding RT policy, `/sys/fs/cgroup` engine, and Linux syscall bridge
-  landed).
+- **Real-time scheduling class & cgroup v2 enforcement (residual):** `cpu.max`,
+  `memory.max`/`memory.high`, `io.max`, `SCHED_FIFO`/`SCHED_RR` in-band
+  priority ordering (with PI RT-key inheritance, kernel-100 precedence, and
+  950 ms / 1000 ms per-CPU RT budget), `LinuxCgroupOnTaskExit` with a lock-free
+  zero-bound-charge fast path, and per-thread Linux signal masks landed in L11.
+  Remaining residuals:
+  `cpu.weight` proportional scheduling shares, `cgroup.subtree_control`
+  delegation enforcement, cross-CPU RT push/pull migration, RT policy
+  inheritance across `fork`/`clone`, and pre-attach thread accounting.
 - **Checkpoint / restore (residual):** live multi-thread process
   freeze/rehydrate (`DKCP` codec, A/B VFS stream, and `SYS_CHECKPOINT_OP = 238`
   landed). Until it lands, `SYS_CHECKPOINT_OP` stores only a caller-supplied
@@ -1396,7 +1399,7 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 ### Foreground grant minted only for user-action launches
 
 - `ProcessCreate` mints the one-shot foreground grant for every spawn by a kernel task and every child of a `kCapInput` holder, so a process (re)spawned while the user is idle can take the foreground once. Carry a launch-context token on user-action spawns (Files, desktop, shell, launcher) and mint from it; the same token gives the child of a foreground untrusted parent its grant. `// GAP:` in `ProcessCreate` (`kernel/proc/process.cpp`).
-- Crypto KDF result checks (LG-crypto-kat-ct): `Pbkdf2HmacSha1/256` and `HkdfSha256Extract` return `bool` but are not `[[nodiscard]]`, and these callers ignore it: security/password_hash.cpp (create/verify/migrate paths), net/drsh/drsh_auth.cpp, net/tls13.cpp, net/quic.cpp, net/wireless/wpa3_sae.cpp, and `WpaPmkDerive` (void cast). Today the verify paths pre-check iterations and nulls so nothing is exploitable; add `[[nodiscard]]` and make each caller fail closed (a dropped pre-check would otherwise compare an uninitialised buffer). Once callers check results, latch a failed HKDF boot KAT like `RsaPrimitiveTrusted` in rsa.cpp (HkdfSha256Extract/Expand return false) with a forced-failure host test (`GAP` in hkdf.cpp).
+- Crypto KDF result checks (LG-crypto-kat-ct): `Pbkdf2HmacSha1/256` and `HkdfSha256Extract` return `bool` but are not `[[nodiscard]]`, and these callers ignore it: security/password_hash.cpp (create/verify/migrate paths), net/drsh/drsh_auth.cpp, net/tls13.cpp, net/wireless/wpa3_sae.cpp, and `WpaPmkDerive` (void cast). Today the verify paths pre-check iterations and nulls so nothing is exploitable; add `[[nodiscard]]` and make each caller fail closed (a dropped pre-check would otherwise compare an uninitialised buffer). Once callers check results, latch a failed HKDF boot KAT like `RsaPrimitiveTrusted` in rsa.cpp (HkdfSha256Extract/Expand return false) with a forced-failure host test (`GAP` in hkdf.cpp).
 - tls13.cpp HKDF-Expand fallback (L12): `kernel/net/tls13.cpp` (about lines 193-223) keeps a hand-rolled HKDF-Expand for info > 256 and a stale comment about `HkdfSha256Expand`'s 256-byte cap. `HkdfSha256Expand` now has no info limit, so delete the fallback and call it directly.
 - Table-based AES on secret keys: `kernel/net/wireless/eapol.cpp` (about lines 50-88, KCK S-box lookups, L12) and `userland/libs/bcrypt/bcrypt.c` (about lines 219-282, LSEC-sec-crypto) still index an S-box by secret data (cache-timing). Move eapol.cpp onto `crypto/aes.cpp` + `aes_cmac.cpp` (host targets and fuzz Makefile need the sources added); bcrypt.c is userland C and needs its own constant-time AES. Also tracked in `docs/handoff/deep-pass-2026-12-10-ledger.md`.
 - IOMMU REQUIRE bypass (LG-iommu-hardening): under DUETOS_IOMMU_REQUIRE, `iommu=off` or the `hw-safe=1` default still takes the skip branch in boot_bringup.cpp before the firmware-table verdict, and an absent or checksum-hidden DMAR leaves the vendor None (unprotected boot). Fix: make the skip branch fail closed under REQUIRE and checksum-validate the DMAR in AcpiFindTablePhys consumers. Also: AMD strict + FAULT_PROBE iommu-smoke fails at base and HEAD (untracked until now).

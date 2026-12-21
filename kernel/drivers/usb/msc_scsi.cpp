@@ -264,6 +264,32 @@ bool MscBuildCbwWrite16(u8* out, u32 out_size, u32 tag, u8 lun, u64 lba, u32 num
     return true;
 }
 
+bool MscBuildCbwWrite10(u8* out, u32 out_size, u32 tag, u8 lun, u32 lba, u16 num_blocks, u32 block_size)
+{
+    if (out == nullptr || out_size < kCbwSize || num_blocks == 0u || block_size == 0u)
+        return false;
+    if (::duetos::core::BootNoDiskWrite())
+        return false;
+    const u64 data_len_u64 = static_cast<u64>(num_blocks) * static_cast<u64>(block_size);
+    if (data_len_u64 > 0xFFFFFFFFULL)
+        return false;
+    CbwHeader(out, tag, static_cast<u32>(data_len_u64), kCbwFlagOut, lun, /*cb_length=*/10u);
+    // WRITE(10) 10-byte CDB (SBC-3 §5.31), mirrors READ(10):
+    //   0:    opcode 0x2A
+    //   1:    WRPROTECT/DPO/FUA (0)
+    //   2..5: BE u32 LBA
+    //   6:    group number (0)
+    //   7..8: BE u16 transfer length (num_blocks)
+    //   9:    control (0)
+    out[15] = kScsiWrite10;
+    out[16] = 0u;
+    WriteBeU32(out + 17, lba);
+    out[21] = 0u;
+    WriteBeU16(out + 22, num_blocks);
+    out[24] = 0u;
+    return true;
+}
+
 bool MscBuildCbwReadCapacity16(u8* out, u32 out_size, u32 tag, u8 lun, u32 alloc_len)
 {
     if (out == nullptr || out_size < kCbwSize || alloc_len < 12u)
@@ -1383,6 +1409,19 @@ void MscSelfTest()
         ExpectEq(cbw[12], kCbwFlagOut, "W16 dir OUT");
         ExpectEq(cbw[15], kScsiWrite16, "W16 opcode");
 
+        // WRITE(10) refuses under no-disk-write by design; check the bytes
+        // only when writes are allowed on this boot.
+        if (!::duetos::core::BootNoDiskWrite())
+        {
+            ExpectEq(u64(MscBuildCbwWrite10(cbw, sizeof(cbw), 0x14u, 0u, 0x01020304u, 2u, 512u)), 1u, "W10 build");
+            ExpectEq(cbw[12], kCbwFlagOut, "W10 dir OUT");
+            ExpectEq(ReadLeU32(cbw + 8u), 1024u, "W10 data length");
+            ExpectEq(cbw[14], 10u, "W10 CDB length");
+            ExpectEq(cbw[15], kScsiWrite10, "W10 opcode");
+            ExpectEq(ReadBeU32(cbw + 17u), 0x01020304u, "W10 LBA");
+            ExpectEq(ReadBeU16(cbw + 22u), 2u, "W10 blocks");
+        }
+
         ExpectEq(u64(MscBuildCbwReadCapacity16(cbw, sizeof(cbw), 0x13u, 0u, 32u)), 1u, "RC16 build");
         ExpectEq(cbw[15], kScsiServiceActionIn16, "RC16 opcode");
         ExpectEq(cbw[16], kSaiReadCapacity16, "RC16 SA");
@@ -1412,7 +1451,7 @@ void MscSelfTest()
                  static_cast<u64>(BbbRecoveryStep::ClearFeatureBulkIn), "BBB stall -> ClearFeature");
     }
 
-    arch::SerialWrite("[msc-selftest] PASS (CBW build + CSW parse + INQUIRY + RC10/16 + R/W16 + SENSE + MMC)\n");
+    arch::SerialWrite("[msc-selftest] PASS (CBW build + CSW parse + INQUIRY + RC10/16 + R/W16 + W10 + SENSE + MMC)\n");
 }
 
 #else

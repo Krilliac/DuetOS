@@ -27,6 +27,11 @@
  *   - Global facade functions (`Cgroup*`) synchronize via an internal IRQ-safe
  *     spinlock (`sync::SpinLockGuard` in kernel builds; atomic spinlock in
  *     hosted tests). Logging is NEVER performed while any spinlock is held.
+ *   - `g_cgroup_lock` (`kLockClassCgroup`) is a leaf relative to scheduler,
+ *     process, and Linux-bridge locks: it is taken from the scheduler tick
+ *     (after `g_sched_lock` is released) and nothing taken while holding it
+ *     may acquire `g_sched_lock`, a runqueue lock, a process lock, or
+ *     `g_ext_lock` (only `g_sidecar_lock` may nest inside it).
  *   - Pure table functions (`CgroupTable*`) operate on a caller-owned
  *     `CgroupTable*` (must live in static or heap storage — not on a small
  *     kernel stack).
@@ -214,11 +219,25 @@ CgroupStatus CgroupTableChargeMemory(CgroupTable* table, u32 cgroup_id, u64 byte
 CgroupStatus CgroupTableUnchargeMemory(CgroupTable* table, u32 cgroup_id, u64 bytes);
 CgroupStatus CgroupTableChargePidMemory(CgroupTable* table, u32 pid, u64 bytes, bool* out_high_pressure = nullptr);
 CgroupStatus CgroupTableUnchargePidMemory(CgroupTable* table, u32 pid, u64 bytes);
+/// Clamped pid memory uncharge: releases `min(bytes, pid_entry.memory_bytes)`
+/// up the ancestor chain. Returns `NotFound` when `pid` is unattached; `Ok`
+/// otherwise (never fails with `InvalidArg` when `bytes` exceeds the current
+/// charge). Writes the actual bytes released to `*out_uncharged` if non-null.
+CgroupStatus CgroupTableUnchargePidMemoryClamped(CgroupTable* table, u32 pid, u64 bytes, u64* out_uncharged = nullptr);
 
 CgroupStatus CgroupTableChargeCpu(CgroupTable* table, u32 cgroup_id, u64 delta_us, u64 now_us);
 bool CgroupTableIsCpuThrottled(CgroupTable* table, u32 cgroup_id, u64 now_us);
 bool CgroupTableReplenishCpu(CgroupTable* table, u32 cgroup_id, u64 now_us);
 u32 CgroupTableEffectiveCpuSharePpm(const CgroupTable* table, u32 cgroup_id);
+/// Charge `delta_us` of CPU time run by `pid` at `now_us` against its cgroup
+/// (cpu.max accounting up the ancestor chain). `NotFound` when `pid` is not
+/// attached; `CpuThrottled` when any ancestor is throttled after the charge
+/// (including one that was already throttled); `Ok` otherwise.
+CgroupStatus CgroupTableChargePidCpu(CgroupTable* table, u32 pid, u64 delta_us, u64 now_us);
+/// 0 when `pid` is unattached or its cgroup chain is not throttled at
+/// `now_us` (lazily replenishing due periods); otherwise the earliest time
+/// (> now_us) at which every throttled ancestor's current period has ended.
+u64 CgroupTablePidCpuResumeUs(CgroupTable* table, u32 pid, u64 now_us);
 
 bool CgroupTableGetNodeSnapshot(const CgroupTable* table, u32 cgroup_id, CgroupNodeSnapshot* out);
 CgroupStats CgroupTableGetStats(const CgroupTable* table);
@@ -251,11 +270,18 @@ CgroupStatus CgroupChargeMemory(u32 cgroup_id, u64 bytes, bool* out_high_pressur
 CgroupStatus CgroupUnchargeMemory(u32 cgroup_id, u64 bytes);
 CgroupStatus CgroupChargePidMemory(u32 pid, u64 bytes, bool* out_high_pressure = nullptr);
 CgroupStatus CgroupUnchargePidMemory(u32 pid, u64 bytes);
+CgroupStatus CgroupUnchargePidMemoryClamped(u32 pid, u64 bytes, u64* out_uncharged = nullptr);
 
 CgroupStatus CgroupChargeCpu(u32 cgroup_id, u64 delta_us, u64 now_us);
 bool CgroupIsCpuThrottled(u32 cgroup_id, u64 now_us);
 bool CgroupReplenishCpu(u32 cgroup_id, u64 now_us);
 u32 CgroupEffectiveCpuSharePpm(u32 cgroup_id);
+CgroupStatus CgroupChargePidCpu(u32 pid, u64 delta_us, u64 now_us);
+u64 CgroupPidCpuResumeUs(u32 pid, u64 now_us);
+/// Lock-free: true once any pid has been attached to the global table through
+/// any path (facades or CgroupWithDefaultTableLocked). Latched, never cleared;
+/// lets the scheduler tick skip the cgroup lock on systems that never use cgroups.
+bool CgroupCpuAccountingArmed();
 
 bool CgroupGetNodeSnapshot(u32 cgroup_id, CgroupNodeSnapshot* out);
 CgroupStats CgroupGetStats();

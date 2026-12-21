@@ -118,7 +118,7 @@ bool ParsePort(const char* s, u16* out)
 void PrintUsage()
 {
     OutLn("RESOLVER: usage: resolver status | lookup NAME | mdns on|off | mdns respond on [LABEL]|off |");
-    OutLn("          doh on IPV4 HOST [PORT] [fallback] | doh off");
+    OutLn("          doh on IPV4 HOST [PORT] [fallback] | doh off | doq on IPV4 HOST [PORT] [fallback] | doq off");
 }
 
 bool RequireAdmin()
@@ -166,6 +166,21 @@ void CmdStatus()
     {
         OutLn("off");
     }
+    Out("  doq           : ");
+    if (p.doq_enabled)
+    {
+        Out("on ");
+        OutIpv4(p.doq_server_ipv4);
+        Out(":");
+        OutDec(p.doq_port);
+        Out(" host ");
+        Out(p.doq_host);
+        OutLn(p.doq_fallback_udp ? " (fallback to UDP on failure)" : " (strict: no plaintext fallback)");
+    }
+    else
+    {
+        OutLn("off");
+    }
     Out("  counters      : literal=");
     OutDec(c.literal);
     Out(" mdns=");
@@ -180,6 +195,14 @@ void CmdStatus()
     OutDec(c.doh_failed);
     Out(" doh_fallback=");
     OutDec(c.doh_fallback);
+    Out(" doq_ok=");
+    OutDec(c.doq_ok);
+    Out(" doq_negative=");
+    OutDec(c.doq_negative);
+    Out(" doq_failed=");
+    OutDec(c.doq_failed);
+    Out(" doq_fallback=");
+    OutDec(c.doq_fallback);
     Out(" refused=");
     OutDec(c.refused);
     Out("\n");
@@ -209,6 +232,8 @@ const char* RouteName(duetos::net::resolver::ResolveRoute r)
         return "literal";
     case ResolveRoute::Mdns:
         return "mdns";
+    case ResolveRoute::Doq:
+        return "doq";
     case ResolveRoute::Doh:
         return "doh";
     case ResolveRoute::Udp:
@@ -376,6 +401,53 @@ void CmdResolver(u32 argc, char** argv)
             }
             OutLn(fallback ? "RESOLVER: doh on (fallback to UDP on failure)"
                            : "RESOLVER: doh on (strict: a DoH failure fails the lookup)");
+            SetExit(0);
+            return;
+        }
+        PrintUsage();
+        SetExit(2);
+        return;
+    }
+    if (TokEq(sub, "doq"))
+    {
+        if (!RequireAdmin())
+            return;
+        if (argc == 3 && TokEq(argv[2], "off"))
+        {
+            res::PolicyClearDoq();
+            OutLn("RESOLVER: doq off");
+            SetExit(0);
+            return;
+        }
+        if (argc >= 5 && argc <= 7 && TokEq(argv[2], "on"))
+        {
+            u8 server[4] = {};
+            u16 port = res::kResolverDefaultDoqPort;
+            bool fallback = false;
+            bool ok = res::ParseIpv4Literal(argv[3], server);
+            for (u32 i = 5; ok && i < argc; ++i)
+            {
+                if (TokEq(argv[i], "fallback") && !fallback)
+                    fallback = true;
+                else if (i == 5 && ParsePort(argv[i], &port))
+                    continue;
+                else
+                    ok = false;
+            }
+            if (!ok)
+            {
+                OutLn("RESOLVER: doq on: usage resolver doq on IPV4 HOST [PORT] [fallback]");
+                SetExit(2);
+                return;
+            }
+            if (!res::PolicySetDoq(server, port, argv[4], fallback))
+            {
+                OutLn("RESOLVER: doq on: rejected (zero address, or host name empty, invalid, or too long)");
+                SetExit(2);
+                return;
+            }
+            OutLn(fallback ? "RESOLVER: doq on (fallback to UDP on failure)"
+                           : "RESOLVER: doq on (strict: a DoQ failure fails the lookup)");
             SetExit(0);
             return;
         }

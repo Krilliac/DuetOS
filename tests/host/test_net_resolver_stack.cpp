@@ -20,6 +20,7 @@
 //     another host's name, replies rate limited, unbound again after stop;
 //   - `resolver`: status open to everyone, every change and the responder admin-only.
 
+#include "doq_test_server.h"
 #include "wg_host_rig.h"
 
 #include "net/firewall.h"
@@ -29,6 +30,7 @@
 #include "net/name_resolver.h"
 #include "net/tls_socket.h"
 #include "shell/shell_resolver.h"
+#include "time/timekeeper.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -75,6 +77,57 @@ struct Sent
     u16 dport;
     std::vector<u8> payload;
 };
+
+struct DoqWireBridge
+{
+    doq_test::DoqTestServer* server = nullptr;
+    Ipv4Address server_ip = kDohIp;
+    u16 server_port = res::kResolverDefaultDoqPort;
+    u32 packets_to_server = 0;
+};
+DoqWireBridge g_doq_bridge;
+
+void WireUdp(MacAddress dst_mac, Ipv4Address src, Ipv4Address dst, u16 sport, u16 dport,
+             const std::vector<u8>& payload);
+
+void DoqOnTxFrame(const u8* frame, u64 len)
+{
+    if (g_doq_bridge.server == nullptr)
+        return;
+    if (len < 42 || frame[12] != 0x08 || frame[13] != 0x00 || frame[14 + 9] != 17)
+        return;
+    const u8* ip = frame + 14;
+    const u64 ihl = static_cast<u64>(ip[0] & 0x0F) * 4;
+    if (ihl < 20 || len < 14 + ihl + 8)
+        return;
+    if (std::memcmp(ip + 16, g_doq_bridge.server_ip.octets, 4) != 0)
+        return;
+    const u8* u = ip + ihl;
+    const u16 sport = Be16(u);
+    const u16 dport = Be16(u + 2);
+    const u16 ulen = Be16(u + 4);
+    if (dport != g_doq_bridge.server_port || ulen < 8 || 14 + ihl + ulen > len)
+        return;
+    ++g_doq_bridge.packets_to_server;
+    (void)g_doq_bridge.server->OnClientDatagram(u + 8, static_cast<usize>(ulen - 8));
+    while (!g_doq_bridge.server->outbox.empty())
+    {
+        const doq_test::Bytes reply = std::move(g_doq_bridge.server->outbox.front());
+        g_doq_bridge.server->outbox.pop_front();
+        WireUdp(kOurMac, g_doq_bridge.server_ip, kOurIp, g_doq_bridge.server_port, sport, reply);
+    }
+}
+
+u32 CountUdpPort(const std::vector<Sent>& sent, u16 dport)
+{
+    u32 n = 0;
+    for (const Sent& s : sent)
+    {
+        if (s.dport == dport)
+            ++n;
+    }
+    return n;
+}
 
 // Every UDP datagram the node put on the wire since the last ClearWire().
 std::vector<Sent> SentUdp()
@@ -445,6 +498,209 @@ void TestDohStrictAndFallback()
     EXPECT_EQ(SentUdp().size(), 1u);
 }
 
+struct DoqNestedLookupCtx
+{
+    bool ran = false;
+    bool result = true;
+};
+
+bool DoqNestedLookupHook(void* ctx)
+{
+    auto* c = static_cast<DoqNestedLookupCtx*>(ctx);
+    if (!c->ran)
+    {
+        c->ran = true;
+        DnsQueryReceipt nested = kInvalidDnsQueryReceipt;
+        c->result = NetDnsQueryA(0, kResolverIp, "ocsp-doq.example", &nested);
+    }
+    return true;
+}
+
+void TestDoqStrictAndFallback()
+{
+    const u8 server[4] = {10, 0, 0, 9};
+    const u8 zero[4] = {0, 0, 0, 0};
+    const u8 mcast[4] = {224, 0, 0, 1};
+
+    // Off by default, strict by default, default port 853, zero listening sockets.
+    EXPECT_FALSE(res::PolicySnapshot().doq_enabled);
+    EXPECT_FALSE(res::PolicySnapshot().doq_fallback_udp);
+    EXPECT_EQ(res::PolicySnapshot().doq_port, 853u);
+    EXPECT_FALSE(NetUdpPortBoundByKernel(853));
+
+    // Rejected configurations leave DoQ off (including RFC 9250 port 53 and RFC 6066 IP/trailing-dot SNI).
+    EXPECT_FALSE(res::PolicySetDoq(zero, 853, "tls13-ec.duetos.test", false));
+    EXPECT_FALSE(res::PolicySetDoq(mcast, 853, "tls13-ec.duetos.test", false));
+    EXPECT_FALSE(res::PolicySetDoq(server, 0, "tls13-ec.duetos.test", false));
+    EXPECT_FALSE(res::PolicySetDoq(server, 53, "tls13-ec.duetos.test", false));
+    EXPECT_FALSE(res::PolicySetDoq(server, 853, "", false));
+    EXPECT_FALSE(res::PolicySetDoq(server, 853, "bad host.test", false));
+    EXPECT_FALSE(res::PolicySetDoq(server, 853, "9.9.9.9", false));
+    EXPECT_FALSE(res::PolicySetDoq(server, 853, "01.02.03.04", false));
+    EXPECT_FALSE(res::PolicySetDoq(server, 853, "-bad.example", false));
+    EXPECT_FALSE(res::PolicySetDoq(server, 853, "tls13-ec.duetos.test.", false));
+    const std::string too_long(res::kResolverHostCap, 'a');
+    EXPECT_FALSE(res::PolicySetDoq(server, 853, too_long.c_str(), false));
+    EXPECT_FALSE(res::PolicySnapshot().doq_enabled);
+
+    g_rig.on_tx_frame = &DoqOnTxFrame;
+
+    // 1. Default verifier (no host test override): self-signed test cert fails real x509::Verify
+    //    against the embedded root store, strict refuses lookup, and zero UDP/53 packets leave.
+    res::SetDoqHostTestVerifier(nullptr, nullptr);
+    EXPECT_TRUE(res::PolicySetDoq(server, 853, "tls13-ec.duetos.test", false));
+    {
+        doq_test::DoqTestServer srv{};
+        srv.Reset();
+        g_doq_bridge = DoqWireBridge{&srv, kDohIp, 853, 0};
+        const res::ResolverCounters before = res::CountersRead();
+        EXPECT_FALSE(Query("untrusted-root.example"));
+        EXPECT_EQ(CountUdpPort(SentUdp(), 53), 0u);
+        EXPECT_TRUE(CountUdpPort(SentUdp(), 853) >= 1u);
+        EXPECT_EQ(res::CountersRead().doq_failed, before.doq_failed + 1);
+        EXPECT_EQ(res::CountersRead().refused, before.refused + 1);
+        EXPECT_FALSE(NetDnsResultRead(g_receipt).resolved);
+    }
+
+    // Install real X.509 anchor verifier for the test server's EC cert.
+    doq_test::AnchorVerifyCtx vctx{};
+    vctx.anchor_der = doq_test::kTestRootCaDer;
+    vctx.anchor_len = sizeof(doq_test::kTestRootCaDer);
+    vctx.now_unix = doq_test::kTestNowUnix;
+    res::SetDoqHostTestVerifier(&doq_test::RealX509AnchorVerify, &vctx);
+
+    // 2. Strict timeout: silent server refuses lookup, zero UDP/53 packets, zero listening sockets.
+    {
+        doq_test::DoqTestServer srv{};
+        srv.cfg.silent = true;
+        g_doq_bridge = DoqWireBridge{&srv, kDohIp, 853, 0};
+        const res::ResolverCounters before = res::CountersRead();
+        EXPECT_FALSE(Query("silent-doq.example"));
+        EXPECT_EQ(CountUdpPort(SentUdp(), 53), 0u);
+        EXPECT_TRUE(CountUdpPort(SentUdp(), 853) >= 1u);
+        EXPECT_EQ(res::CountersRead().doq_failed, before.doq_failed + 1);
+        EXPECT_EQ(res::CountersRead().refused, before.refused + 1);
+        EXPECT_FALSE(NetDnsResultRead(g_receipt).resolved);
+        EXPECT_FALSE(NetUdpPortBoundByKernel(853));
+    }
+
+    // 3. Strict hostname mismatch: real X.509 VerifyWithAnchor rejects wrong hostname, zero UDP/53.
+    EXPECT_TRUE(res::PolicySetDoq(server, 853, "wrong-host.duetos.test", false));
+    {
+        doq_test::DoqTestServer srv{};
+        vctx.calls = 0;
+        g_doq_bridge = DoqWireBridge{&srv, kDohIp, 853, 0};
+        const res::ResolverCounters before = res::CountersRead();
+        EXPECT_FALSE(Query("bad-host-doq.example"));
+        EXPECT_TRUE(vctx.calls >= 1u);
+        EXPECT_EQ(CountUdpPort(SentUdp(), 53), 0u);
+        EXPECT_EQ(res::CountersRead().doq_failed, before.doq_failed + 1);
+        EXPECT_EQ(res::CountersRead().refused, before.refused + 1);
+    }
+
+    // 4. Full real RFC 9250 DoQ exchange over the real UDP/IPv4/Ethernet stack.
+    EXPECT_TRUE(res::PolicySetDoq(server, 853, "tls13-ec.duetos.test", false));
+    {
+        doq_test::DoqTestServer srv{};
+        vctx.calls = 0;
+        g_doq_bridge = DoqWireBridge{&srv, kDohIp, 853, 0};
+        const res::ResolverCounters before = res::CountersRead();
+        EXPECT_TRUE(Query("secret-doq.example"));
+        EXPECT_EQ(CountUdpPort(SentUdp(), 53), 0u);
+        EXPECT_TRUE(CountUdpPort(SentUdp(), 853) >= 2u);
+        EXPECT_EQ(vctx.calls, 1u);
+        EXPECT_TRUE(srv.close_received);
+        EXPECT_EQ(srv.close_error_code, 0u);
+        const DnsResult r = NetDnsResultRead(g_receipt);
+        EXPECT_TRUE(r.resolved);
+        EXPECT_EQ(std::memcmp(r.ip.octets, srv.cfg.answer_ipv4, 4), 0);
+        EXPECT_EQ(res::CountersRead().doq_ok, before.doq_ok + 1);
+        EXPECT_FALSE(NetUdpPortBoundByKernel(853));
+    }
+
+    // 5. Precedence: with both DoQ and DoH enabled, DoQ wins and DoH is never contacted.
+    EXPECT_TRUE(res::PolicySetDoh(server, 8443, "dns.example", false));
+    {
+        doq_test::DoqTestServer srv{};
+        g_tls = FakeTls{};
+        g_doq_bridge = DoqWireBridge{&srv, kDohIp, 853, 0};
+        const res::ResolverCounters before = res::CountersRead();
+        EXPECT_TRUE(Query("precedence.example"));
+        EXPECT_EQ(g_tls.connects, 0u);
+        EXPECT_EQ(CountUdpPort(SentUdp(), 53), 0u);
+        EXPECT_EQ(res::CountersRead().doq_ok, before.doq_ok + 1);
+    }
+    res::PolicyClearDoh();
+
+    // 6. Valid negative DoQ answer (NXDOMAIN) is final, even with fallback enabled.
+    EXPECT_TRUE(res::PolicySetDoq(server, 853, "tls13-ec.duetos.test", true));
+    {
+        doq_test::DoqTestServer srv{};
+        srv.cfg.answer_nxdomain = true;
+        g_doq_bridge = DoqWireBridge{&srv, kDohIp, 853, 0};
+        const res::ResolverCounters before = res::CountersRead();
+        EXPECT_FALSE(Query("missing-doq.example"));
+        EXPECT_EQ(CountUdpPort(SentUdp(), 53), 0u);
+        EXPECT_EQ(res::CountersRead().doq_negative, before.doq_negative + 1);
+        EXPECT_EQ(res::CountersRead().doq_fallback, before.doq_fallback);
+    }
+
+    // 7. Explicit fallback policy: a transport timeout falls back to UDP/53.
+    {
+        doq_test::DoqTestServer srv{};
+        srv.cfg.silent = true;
+        g_doq_bridge = DoqWireBridge{&srv, kDohIp, 853, 0};
+        const res::ResolverCounters before = res::CountersRead();
+        EXPECT_TRUE(Query("public-doq.example"));
+        EXPECT_EQ(CountUdpPort(SentUdp(), 53), 1u);
+        EXPECT_EQ(res::CountersRead().doq_fallback, before.doq_fallback + 1);
+    }
+
+    // 8. .local and IPv4 literals bypass DoQ completely.
+    {
+        doq_test::DoqTestServer srv{};
+        g_doq_bridge = DoqWireBridge{&srv, kDohIp, 853, 0};
+        EXPECT_TRUE(Query("printer.local"));
+        EXPECT_EQ(CountUdpPort(SentUdp(), 5353), 1u);
+        EXPECT_EQ(CountUdpPort(SentUdp(), 853), 0u);
+        EXPECT_TRUE(Query("192.0.2.1"));
+        EXPECT_EQ(SentUdp().size(), 0u);
+    }
+
+    // 9. Nested lookup made during DoQ cert verification is refused under BOTH strict AND
+    //    fallback policies: no recursion and no UDP/53 leak, while the outer DoQ exchange succeeds.
+    for (int mode = 0; mode < 2; ++mode)
+    {
+        const bool allow_fallback = (mode == 1);
+        EXPECT_TRUE(res::PolicySetDoq(server, 853, "tls13-ec.duetos.test", allow_fallback));
+        doq_test::DoqTestServer srv{};
+        srv.Reset();
+        DoqNestedLookupCtx nctx{};
+        vctx.on_verify_hook = &DoqNestedLookupHook;
+        vctx.hook_ctx = &nctx;
+        g_doq_bridge = DoqWireBridge{&srv, kDohIp, 853, 0};
+        EXPECT_TRUE(Query(allow_fallback ? "nested-fallback-outer.example" : "nested-outer.example"));
+        vctx.on_verify_hook = nullptr;
+        vctx.hook_ctx = nullptr;
+        EXPECT_TRUE(nctx.ran);
+        EXPECT_FALSE(nctx.result);
+        EXPECT_EQ(CountUdpPort(SentUdp(), 53), 0u);
+        const DnsResult r = NetDnsResultRead(g_receipt);
+        EXPECT_TRUE(r.resolved);
+        EXPECT_EQ(std::memcmp(r.ip.octets, srv.cfg.answer_ipv4, 4), 0);
+    }
+
+    // 10. PolicyClearDoq restores plain UDP/53.
+    g_doq_bridge.server = nullptr;
+    g_rig.on_tx_frame = nullptr;
+    res::SetDoqHostTestVerifier(nullptr, nullptr);
+    res::PolicyClearDoq();
+    EXPECT_FALSE(res::PolicySnapshot().doq_enabled);
+    EXPECT_EQ(res::PolicySnapshot().doq_host[0], '\0');
+    EXPECT_TRUE(Query("host.example"));
+    EXPECT_EQ(CountUdpPort(SentUdp(), 53), 1u);
+}
+
 std::vector<u8> MdnsQueryFor(const char* name)
 {
     u8 q[256];
@@ -600,6 +856,7 @@ void TestShellResolver()
     EXPECT_TRUE(Has("mdns routing  : on"));
     EXPECT_TRUE(Has("mdns responder: off (no listener)"));
     EXPECT_TRUE(Has("doh           : off"));
+    EXPECT_TRUE(Has("doq           : off"));
 
     // Every change is refused for a non-admin line and changes nothing.
     EXPECT_EQ(Resolver("mdns", "off"), 1);
@@ -607,6 +864,8 @@ void TestShellResolver()
     EXPECT_TRUE(res::PolicySnapshot().mdns_enabled);
     EXPECT_EQ(Resolver("doh", "on", "10.0.0.9", "dns.example"), 1);
     EXPECT_FALSE(res::PolicySnapshot().doh_enabled);
+    EXPECT_EQ(Resolver("doq", "on", "10.0.0.9", "tls13-ec.duetos.test"), 1);
+    EXPECT_FALSE(res::PolicySnapshot().doq_enabled);
     EXPECT_EQ(Resolver("mdns", "respond", "on"), 1);
     EXPECT_FALSE(mdns::MdnsServiceActive());
     EXPECT_FALSE(NetUdpPortBoundByKernel(mdns::kMdnsPort));
@@ -647,6 +906,49 @@ void TestShellResolver()
 
     EXPECT_EQ(Resolver("doh", "off"), 0);
     EXPECT_FALSE(res::PolicySnapshot().doh_enabled);
+
+    // DoQ CLI validation, strict default, custom port + fallback, live lookup, off.
+    EXPECT_EQ(Resolver("doq", "on", "10.0.0", "tls13-ec.duetos.test"), 2);
+    EXPECT_EQ(Resolver("doq", "on", "10.0.0.9", "tls13-ec.duetos.test", "0"), 2);
+    EXPECT_EQ(Resolver("doq", "on", "10.0.0.9", "tls13-ec.duetos.test", "853", "sometimes"), 2);
+    EXPECT_EQ(Resolver("doq", "on", "0.0.0.0", "tls13-ec.duetos.test"), 2);
+    EXPECT_FALSE(res::PolicySnapshot().doq_enabled);
+
+    EXPECT_EQ(Resolver("doq", "on", "10.0.0.9", "tls13-ec.duetos.test"), 0);
+    EXPECT_TRUE(Has("strict"));
+    p = res::PolicySnapshot();
+    EXPECT_TRUE(p.doq_enabled);
+    EXPECT_FALSE(p.doq_fallback_udp);
+    EXPECT_EQ(p.doq_port, 853u);
+    EXPECT_STREQ(p.doq_host, "tls13-ec.duetos.test");
+    EXPECT_EQ(Resolver("doq", "on", "10.0.0.9", "tls13-ec.duetos.test", "8853", "fallback"), 0);
+    p = res::PolicySnapshot();
+    EXPECT_TRUE(p.doq_fallback_udp);
+    EXPECT_EQ(p.doq_port, 8853u);
+    EXPECT_EQ(Resolver("status"), 0);
+    EXPECT_TRUE(Has("doq           : on 10.0.0.9:8853 host tls13-ec.duetos.test (fallback to UDP on failure)"));
+
+    {
+        doq_test::AnchorVerifyCtx vctx{};
+        vctx.anchor_der = doq_test::kTestRootCaDer;
+        vctx.anchor_len = sizeof(doq_test::kTestRootCaDer);
+        vctx.now_unix = doq_test::kTestNowUnix;
+        res::SetDoqHostTestVerifier(&doq_test::RealX509AnchorVerify, &vctx);
+        doq_test::DoqTestServer srv{};
+        g_doq_bridge = DoqWireBridge{&srv, kDohIp, 8853, 0};
+        g_rig.on_tx_frame = &DoqOnTxFrame;
+        ClearWire();
+        EXPECT_EQ(Resolver("lookup", "www.example"), 0);
+        EXPECT_TRUE(Has("RESOLVER LOOKUP OK www.example -> 93.184.216.34 (via doq)"));
+        EXPECT_EQ(CountUdpPort(SentUdp(), 53), 0u);
+        EXPECT_TRUE(CountUdpPort(SentUdp(), 8853) >= 2u);
+        g_rig.on_tx_frame = nullptr;
+        g_doq_bridge.server = nullptr;
+        res::SetDoqHostTestVerifier(nullptr, nullptr);
+    }
+
+    EXPECT_EQ(Resolver("doq", "off"), 0);
+    EXPECT_FALSE(res::PolicySnapshot().doq_enabled);
 
     EXPECT_EQ(Resolver("mdns", "off"), 0);
     EXPECT_FALSE(res::PolicySnapshot().mdns_enabled);
@@ -740,6 +1042,14 @@ void TlsSocketClose(TlsSocketState*)
 
 } // namespace duetos::net::tls
 
+namespace duetos::time
+{
+u64 RealtimeUnixFloored()
+{
+    return doq_test::kTestNowUnix;
+}
+} // namespace duetos::time
+
 int main()
 {
     SetupStack();
@@ -754,6 +1064,7 @@ int main()
     TestMdnsRoutingOffUsesDns();
     TestLiteralNeedsNoPacket();
     TestDohStrictAndFallback();
+    TestDoqStrictAndFallback();
     TestMdnsResponder();
     TestQuerierAcceptsOwnResponderFormat();
     TestShellResolver();

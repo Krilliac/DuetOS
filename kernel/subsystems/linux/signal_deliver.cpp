@@ -38,6 +38,9 @@ void LinuxAlarmCheckAndRaise(core::Process* p);
 // Defined in syscall_sig.cpp (declared in syscall_internal.h): the signal's
 // default action terminates the process.
 bool LinuxSignalIsFatalDefault(u32 signum);
+// Defined in pidfd_splice.cpp (declared in syscall_internal.h): wake
+// poll/select/epoll waiters when a shared pending signal is retargeted.
+void LinuxPollEventWake();
 
 namespace
 {
@@ -168,18 +171,20 @@ constinit ::duetos::sync::SpinLock g_signal_deliver_lock = {
 void ForceSigsegv(::duetos::core::Process* p, u32 failed_sig, bool use_base_mask, u64 base_mask)
 {
     const u64 segv_bit = ::duetos::core::ProcessLinuxSignalBit(kSIGSEGV);
+    ::duetos::sched::Task* self = ::duetos::sched::CurrentTask();
     const ::duetos::sync::IrqFlags flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
-    const u64 mask = use_base_mask ? base_mask : p->linux_signal_mask;
+    const u64 mask = use_base_mask ? base_mask : ::duetos::sched::SchedLinuxSigBlocked(self);
     auto& segv_action = p->linux_sigactions[kSIGSEGV];
     if (failed_sig == kSIGSEGV || segv_action.handler_va == kSigIgn || (mask & segv_bit) != 0)
         segv_action = ::duetos::core::Process::LinuxSigAction{};
-    p->linux_signal_mask = mask & ~segv_bit;
+    ::duetos::sched::SchedLinuxSigBlockedStore(self, mask & ~segv_bit);
     ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, flags);
-    // Linux force_sig(SIGSEGV) is SEND_SIG_PRIV: si_code SI_KERNEL, no sender.
+    // Linux force_sig(SIGSEGV): SEND_SIG_PRIV, si_code SI_KERNEL, aimed at the
+    // faulting thread itself (never a sibling).
     ::duetos::core::LinuxSigInfo info{};
     info.signo = kSIGSEGV;
     info.code = ::duetos::core::kLinuxSiKernelCode;
-    (void)LinuxSignalDeliverInfo(p, info, 0, true, nullptr);
+    (void)LinuxSignalDeliverInfo(p, info, ::duetos::sched::CurrentTaskId(), true, nullptr);
 }
 
 // Load the architectural init FPU state (Linux fpu__clear_user_states):
@@ -214,7 +219,7 @@ u32 PickEligible(::duetos::core::Process* p, u64 tid, u64& dropped_no_restorer_m
     fatal_out = false;
     const u64 thread_pending = ::duetos::core::ProcessLinuxThreadSignalPendingSnapshot(p, tid);
     const u64 pending = ::duetos::core::ProcessLinuxSignalPendingSnapshot(p) | thread_pending;
-    const u64 deliverable = pending & ~p->linux_signal_mask;
+    const u64 deliverable = pending & ~::duetos::sched::SchedLinuxSigBlocked(::duetos::sched::CurrentTask());
     if (deliverable == 0)
         return 0;
     for (u32 sig = 1; sig < ::duetos::core::Process::kLinuxSignalCount; ++sig)
@@ -265,6 +270,28 @@ u32 PickEligible(::duetos::core::Process* p, u64 tid, u64& dropped_no_restorer_m
 }
 
 } // namespace
+
+void LinuxCloneInitThreadSignalState(::duetos::sched::Task* child, u64 creator_blocked)
+{
+    ::duetos::sched::SchedLinuxSigBlockedStore(child, creator_blocked);
+    ::duetos::sched::SchedLinuxSigSavedBlockedStore(child, 0);
+    ::duetos::sched::SchedLinuxSigSavedActiveStore(child, false);
+}
+
+void LinuxSignalRetargetOnThreadExit(::duetos::core::Process* p, u64 tid)
+{
+    (void)tid;
+    if (p == nullptr)
+        return;
+    ::duetos::sched::Task* self = ::duetos::sched::CurrentTask();
+    ::duetos::sched::SchedLinuxSigBlockedStore(self, ~u64{0});
+    ::duetos::sched::SchedLinuxSigSavedActiveStore(self, false);
+    if (::duetos::core::ProcessLinuxSignalPendingSnapshot(p) != 0)
+    {
+        ::duetos::core::ProcessLinuxSignalNotifyWaiters(p);
+        LinuxPollEventWake();
+    }
+}
 
 bool LinuxClaimSignal(::duetos::core::Process* p, u64 tid, u64 set, LinuxClaimedSignal* out)
 {
@@ -354,6 +381,7 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
     LinuxClaimedSignal claimed{};
     LinuxStackT alt_stack = LinuxAltStackDisabled();
     const u64 tid = ::duetos::sched::CurrentTaskId();
+    ::duetos::sched::Task* self_task = ::duetos::sched::CurrentTask();
     constexpr u64 kUnblockable =
         ::duetos::core::ProcessLinuxSignalBit(kSIGKILL) | ::duetos::core::ProcessLinuxSignalBit(kSIGSTOP);
     const ::duetos::sync::IrqFlags select_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
@@ -384,14 +412,14 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
         restorer_va =
             ((sa.flags & kSaRestorer) != 0 && sa.restorer_va != 0) ? sa.restorer_va : p->linux_vdso_rt_sigreturn_va;
         const u64 sa_mask = sa.mask;
-        prev_mask = p->linux_signal_mask;
+        prev_mask = ::duetos::sched::SchedLinuxSigBlocked(self_task);
         // rt_sigsuspend: the handler runs on top of the temporary mask, but
-        // the frame (and so sigreturn) restores the caller's ORIGINAL mask.
+        // the frame (and so sigreturn) restores this thread's ORIGINAL mask.
         u64 base_mask = prev_mask;
-        if (p->linux_sigsuspend_tid != 0 && p->linux_sigsuspend_tid == tid)
+        if (::duetos::sched::SchedLinuxSigSavedActive(self_task))
         {
-            prev_mask = p->linux_sigsuspend_saved_mask;
-            p->linux_sigsuspend_tid = 0;
+            prev_mask = ::duetos::sched::SchedLinuxSigSavedBlocked(self_task);
+            ::duetos::sched::SchedLinuxSigSavedActiveStore(self_task, false);
         }
         alt_stack = LinuxAltStackLookup(&g_altstack_table, p->pid, tid);
 
@@ -400,7 +428,7 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
         // SIGKILL/SIGSTOP remain unblockable.
         const u64 self_bit =
             ((sa_flags & kLinuxSaNodeferFlag) != 0) ? 0ULL : ::duetos::core::ProcessLinuxSignalBit(sig);
-        p->linux_signal_mask = (base_mask | self_bit | sa_mask) & ~kUnblockable;
+        ::duetos::sched::SchedLinuxSigBlockedStore(self_task, (base_mask | self_bit | sa_mask) & ~kUnblockable);
     }
     ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, select_flags);
 
@@ -443,7 +471,7 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
     if (!LinuxIsCanonicalUserVa(handler_va) || !LinuxIsCanonicalUserVa(restorer_va))
     {
         const ::duetos::sync::IrqFlags rollback_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
-        p->linux_signal_mask = prev_mask;
+        ::duetos::sched::SchedLinuxSigBlockedStore(self_task, prev_mask);
         ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, rollback_flags);
         LinuxUnclaimSignal(p, claimed);
         ::duetos::arch::SerialWrite("[linux/signal] non-canonical handler/restorer VA; deferring\n");
@@ -471,7 +499,7 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
         // Only reachable if fpu.cpp enables components beyond x87/SSE/AVX
         // whose area exceeds the staging buffer; never deliver without state.
         const ::duetos::sync::IrqFlags rollback_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
-        p->linux_signal_mask = prev_mask;
+        ::duetos::sched::SchedLinuxSigBlockedStore(self_task, prev_mask);
         ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, rollback_flags);
         LinuxUnclaimSignal(p, claimed);
         ::duetos::arch::SerialWrite("[linux/signal] xstate area exceeds signal staging buffer; deferring\n");
@@ -500,7 +528,7 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
             return false;
         }
         const ::duetos::sync::IrqFlags rollback_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
-        p->linux_signal_mask = prev_mask;
+        ::duetos::sched::SchedLinuxSigBlockedStore(self_task, prev_mask);
         ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, rollback_flags);
         LinuxUnclaimSignal(p, claimed);
         ::duetos::arch::SerialWrite("[linux/signal] invalid caller_rsp for signal frame; deferring\n");
@@ -572,7 +600,7 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
         // lock, then re-set the pending bit outside the lock so
         // signalfd can still drain it without nesting g_sched_lock.
         const ::duetos::sync::IrqFlags rollback_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
-        p->linux_signal_mask = prev_mask;
+        ::duetos::sched::SchedLinuxSigBlockedStore(self_task, prev_mask);
         ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, rollback_flags);
         LinuxUnclaimSignal(p, claimed);
         ::duetos::arch::SerialWrite("[linux/signal] CopyToUser frame failed; deferring\n");
@@ -582,7 +610,7 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
     if (!::duetos::mm::CopyToUser(reinterpret_cast<void*>(retaddr_va), &restorer_va, sizeof(restorer_va)))
     {
         const ::duetos::sync::IrqFlags rollback_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
-        p->linux_signal_mask = prev_mask;
+        ::duetos::sched::SchedLinuxSigBlockedStore(self_task, prev_mask);
         ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, rollback_flags);
         LinuxUnclaimSignal(p, claimed);
         ::duetos::arch::SerialWrite("[linux/signal] CopyToUser retaddr failed; deferring\n");
@@ -604,7 +632,7 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
     const bool pushed = SlotPush(p, tid, frame_va);
     if (!pushed)
     {
-        p->linux_signal_mask = prev_mask;
+        ::duetos::sched::SchedLinuxSigBlockedStore(self_task, prev_mask);
     }
     else
     {
@@ -660,16 +688,18 @@ bool LinuxSignalForceFault(::duetos::arch::TrapFrame* frame, u32 signum, i32 si_
         !LinuxIsFaultSignal(signum))
         return false;
     const u64 bit = ::duetos::core::ProcessLinuxSignalBit(signum);
+    ::duetos::sched::Task* self = ::duetos::sched::CurrentTask();
     u64 handler = kSigDfl;
     {
         const ::duetos::sync::IrqFlags flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
         auto& action = p->linux_sigactions[signum];
+        const u64 blocked = ::duetos::sched::SchedLinuxSigBlocked(self);
         // force_sig_info_to_task(): a blocked or ignored synchronous fault
         // cannot be deferred or dropped -- reset to SIG_DFL and unblock.
-        if ((p->linux_signal_mask & bit) != 0 || action.handler_va == kSigIgn)
+        if ((blocked & bit) != 0 || action.handler_va == kSigIgn)
         {
             action = Process::LinuxSigAction{};
-            p->linux_signal_mask &= ~bit;
+            ::duetos::sched::SchedLinuxSigBlockedStore(self, blocked & ~bit);
         }
         handler = action.handler_va;
         ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, flags);
@@ -878,7 +908,7 @@ bool LinuxSignalRestoreFrame(::duetos::arch::TrapFrame* frame)
     constexpr u64 kUnblockable =
         ::duetos::core::ProcessLinuxSignalBit(kSIGKILL) | ::duetos::core::ProcessLinuxSignalBit(kSIGSTOP);
     const ::duetos::sync::IrqFlags mask_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
-    p->linux_signal_mask = stage.saved_signal_mask & ~kUnblockable;
+    ::duetos::sched::SchedLinuxSigBlockedStore(::duetos::sched::CurrentTask(), stage.saved_signal_mask & ~kUnblockable);
     // SS_AUTODISARM disabled this thread's altstack at delivery; re-arm it
     // from the saved uc_stack. The stack_t is user-editable, so this is
     // exactly a sigaltstack(2) call (same validation); errors are ignored.
@@ -921,10 +951,12 @@ bool LinuxSignalUpdateMask(core::Process* p, u64 how, bool apply_new, u64 set, u
     constexpr u64 kSigSetMask = 2;
     constexpr u64 kUnblockable =
         ::duetos::core::ProcessLinuxSignalBit(kSIGKILL) | ::duetos::core::ProcessLinuxSignalBit(kSIGSTOP);
+    ::duetos::sched::Task* self = ::duetos::sched::CurrentTask();
     const ::duetos::sync::IrqFlags flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
-    const u64 prev = p->linux_signal_mask;
+    const u64 prev = ::duetos::sched::SchedLinuxSigBlocked(self);
     if (old_mask_out != nullptr)
         *old_mask_out = prev;
+    u64 next = prev;
     bool ok = true;
     if (apply_new)
     {
@@ -932,20 +964,29 @@ bool LinuxSignalUpdateMask(core::Process* p, u64 how, bool apply_new, u64 set, u
         switch (how)
         {
         case kSigBlock:
-            p->linux_signal_mask = prev | masked_set;
+            next = prev | masked_set;
             break;
         case kSigUnblock:
-            p->linux_signal_mask = prev & ~masked_set;
+            next = prev & ~masked_set;
             break;
         case kSigSetMask:
-            p->linux_signal_mask = masked_set;
+            next = masked_set;
             break;
         default:
             ok = false;
             break;
         }
+        if (ok)
+            ::duetos::sched::SchedLinuxSigBlockedStore(self, next);
     }
     ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, flags);
+    // Linux retarget_shared_pending(): if this thread newly blocked a shared
+    // pending signal, wake/kick siblings so an unblocked sibling can claim it.
+    if (ok && apply_new && ((next & ~prev) & ::duetos::core::ProcessLinuxSignalPendingSnapshot(p)) != 0)
+    {
+        ::duetos::core::ProcessLinuxSignalNotifyWaiters(p);
+        LinuxPollEventWake();
+    }
     return ok;
 }
 
@@ -955,7 +996,6 @@ bool LinuxSignalInheritForFork(const core::Process* parent, core::Process* child
         return false;
     const u64 tid = ::duetos::sched::CurrentTaskId();
     const ::duetos::sync::IrqFlags flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
-    child->linux_signal_mask = parent->linux_signal_mask;
     for (u32 i = 0; i < core::Process::kLinuxSignalCount; ++i)
     {
         child->linux_sigactions[i] = parent->linux_sigactions[i];
@@ -971,16 +1011,19 @@ void LinuxSignalResetForExec(core::Process* p)
 {
     if (p == nullptr)
         return;
+    ::duetos::sched::Task* self = ::duetos::sched::CurrentTask();
     const ::duetos::sync::IrqFlags flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
     for (u32 i = 0; i < core::Process::kLinuxSignalCount; ++i)
     {
         // POSIX execve(2): caught signal handlers reset to SIG_DFL;
-        // SIG_IGN dispositions and linux_signal_mask are preserved.
+        // SIG_IGN dispositions and the calling thread's blocked mask survive.
         if (p->linux_sigactions[i].handler_va != kSigIgn)
         {
             p->linux_sigactions[i] = core::Process::LinuxSigAction{};
         }
     }
+    ::duetos::sched::SchedLinuxSigSavedActiveStore(self, false);
+    ::duetos::sched::SchedLinuxSigSavedBlockedStore(self, 0);
     p->linux_signal_frame_depth = 0;
     for (u64 i = 0; i < core::Process::kLinuxSignalFrameDepth; ++i)
     {
@@ -1085,7 +1128,7 @@ bool LinuxWaitInterrupted(::duetos::core::Process* p)
         return false;
     bool interrupt = false;
     const ::duetos::sync::IrqFlags flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
-    const u64 live = pending & ~p->linux_signal_mask;
+    const u64 live = pending & ~::duetos::sched::SchedLinuxSigBlocked(::duetos::sched::CurrentTask());
     for (u32 sig = 1; sig < ::duetos::core::Process::kLinuxSignalCount && live != 0; ++sig)
     {
         if ((live & ::duetos::core::ProcessLinuxSignalBit(sig)) == 0)
@@ -1144,32 +1187,30 @@ bool LinuxSigsuspendBegin(::duetos::core::Process* p, u64 tid, u64 temp_mask)
         return false;
     constexpr u64 kUnblockable =
         ::duetos::core::ProcessLinuxSignalBit(kSIGKILL) | ::duetos::core::ProcessLinuxSignalBit(kSIGSTOP);
+    ::duetos::sched::Task* self = ::duetos::sched::CurrentTask();
     const ::duetos::sync::IrqFlags flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
-    // A nested begin by the same thread cannot happen (the syscall blocks);
-    // another thread's suspend keeps its own original mask record.
-    const bool ok = p->linux_sigsuspend_tid == 0 || p->linux_sigsuspend_tid == tid;
-    if (ok)
+    if (!::duetos::sched::SchedLinuxSigSavedActive(self))
     {
-        if (p->linux_sigsuspend_tid == 0)
-            p->linux_sigsuspend_saved_mask = p->linux_signal_mask;
-        p->linux_sigsuspend_tid = tid;
-        p->linux_signal_mask = temp_mask & ~kUnblockable;
+        ::duetos::sched::SchedLinuxSigSavedBlockedStore(self, ::duetos::sched::SchedLinuxSigBlocked(self));
+        ::duetos::sched::SchedLinuxSigSavedActiveStore(self, true);
     }
+    ::duetos::sched::SchedLinuxSigBlockedStore(self, temp_mask & ~kUnblockable);
     ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, flags);
-    return ok;
+    return true;
 }
 
 void LinuxSigsuspendRestoreIfPending(::duetos::core::Process* p, u64 tid)
 {
     if (p == nullptr || tid == 0)
         return;
+    ::duetos::sched::Task* self = ::duetos::sched::CurrentTask();
     const ::duetos::sync::IrqFlags flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
-    if (p->linux_sigsuspend_tid == tid)
+    if (::duetos::sched::SchedLinuxSigSavedActive(self))
     {
         // No handler frame took ownership of the original mask (the waking
         // signal was claimed elsewhere, or the wait was cancelled).
-        p->linux_signal_mask = p->linux_sigsuspend_saved_mask;
-        p->linux_sigsuspend_tid = 0;
+        ::duetos::sched::SchedLinuxSigBlockedStore(self, ::duetos::sched::SchedLinuxSigSavedBlocked(self));
+        ::duetos::sched::SchedLinuxSigSavedActiveStore(self, false);
     }
     ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, flags);
 }
@@ -1185,7 +1226,7 @@ void LinuxExitToUserMode(::duetos::arch::TrapFrame* frame)
     const bool real_due = LinuxRealTimerDue(p);
     const u64 tid = ::duetos::sched::CurrentTaskId();
     const u64 pending = PendingForThread(p, tid);
-    const u64 blocked = __atomic_load_n(&p->linux_signal_mask, __ATOMIC_RELAXED);
+    const u64 blocked = ::duetos::sched::SchedLinuxSigBlocked(::duetos::sched::CurrentTask());
     const u32 work = LinuxExitToUserWork(true, true, (task_work & ::duetos::sched::kTaskUserWorkTimers) != 0, real_due,
                                          pending, blocked);
     if ((work & kLinuxExitWorkTimers) != 0)

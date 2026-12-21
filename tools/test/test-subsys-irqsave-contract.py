@@ -390,7 +390,7 @@ class SubsystemIrqsaveContractTests(unittest.TestCase):
             "SpinLockRelease(g_signal_deliver_lock",
             "CopyFromUser",
             "SpinLockAcquire(g_signal_deliver_lock)",
-            "p->linux_signal_mask = stage.saved_signal_mask",
+            "SchedLinuxSigBlockedStore(",
             "SpinLockRelease(g_signal_deliver_lock",
         )
 

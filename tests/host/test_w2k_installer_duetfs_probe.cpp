@@ -74,6 +74,10 @@ const Volume* Fat32EspVolume()
 {
     return g_selected_esp;
 }
+bool Fat32VolumeIsReadOnly(const Volume* v)
+{
+    return v == nullptr || v->read_only;
+}
 u32 Fat32VolumeCount()
 {
     return 1;

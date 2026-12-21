@@ -389,6 +389,8 @@ bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBacken
         out->backend = m.backend;
         out->handle = m.handle;
         out->read_only = m.read_only;
+        if (m.backend == VfsBackend::DuetFs && m.handle != duetfs::kBootHandleSentinel)
+            out->expected_block_generation = 1u;
         const char* rel = (m.backend == VfsBackend::RamVol) ? path : (path[n] == '\0' ? "/" : path + n);
         std::strncpy(out->backend_path, rel, sizeof(out->backend_path) - 1);
         return true;
@@ -438,6 +440,12 @@ Device DeviceForMountHandle(u32 block_handle)
     if (block_handle != 1)
         return Device{nullptr, 0, 1, nullptr, nullptr};
     return Device{&g_duet_nodes, 64, g_duet_device_ro ? 1u : 0u, &FakeDuetRead, nullptr};
+}
+Device DeviceForMountHandleForGeneration(u32 block_handle, u32 expected_generation)
+{
+    if (block_handle != kBootHandleSentinel && expected_generation == 0u)
+        return Device{nullptr, 0, 1, nullptr, nullptr};
+    return DeviceForMountHandle(block_handle);
 }
 u64 DuetFsNodeGeneration(u32, u32)
 {
@@ -1079,6 +1087,7 @@ void TestDuetFsChmodStores()
     g_fd.state = 2;
     g_fd.vfs_backing = core::Process::kLinuxFdBackingDuetFs;
     g_fd.vfs_volume = 1;
+    g_fd.vfs_block_gen = 1;
     g_fd.first_cluster = 7;
     std::strcpy(g_fd.path, "/duet/f");
     {
@@ -1192,6 +1201,7 @@ void TestDuetFsReadOnlyCreateOrder()
     fs::VfsBackendTarget ro{};
     ro.backend = fs::VfsBackend::DuetFs;
     ro.handle = 1;
+    ro.expected_block_generation = 1;
     ro.read_only = true;
     fs::VfsNode vnode{};
     std::strcpy(ro.backend_path, "/new");
@@ -1282,6 +1292,7 @@ void TestUmaskAppliesToCreates()
     fs::VfsBackendTarget rw{};
     rw.backend = fs::VfsBackend::DuetFs;
     rw.handle = 1;
+    rw.expected_block_generation = 1;
     rw.read_only = false;
     std::strcpy(rw.backend_path, "/u3");
     fs::VfsNode vnode{};
@@ -1650,6 +1661,7 @@ void TestUtimensatStoresTimes()
     g_fd.state = 2;
     g_fd.vfs_backing = core::Process::kLinuxFdBackingDuetFs;
     g_fd.vfs_volume = 1;
+    g_fd.vfs_block_gen = 1;
     std::strncpy(g_fd.path, "/duet/f", sizeof(g_fd.path) - 1);
     EXPECT_EQ(DoUtimensat(3, 0, 0, 0), kEROFS);
     g_fd = core::Process::LinuxFd{};

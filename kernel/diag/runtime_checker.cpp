@@ -878,6 +878,13 @@ void CaptureMissingDiskBaselines(bool ensure_advisory_mode)
         // exFAT "ramexfat" disk keeps its FAT at LBA 1) legitimately
         // rewrite LBA 0/1 right after creating them. A scan landing in
         // that window would otherwise report a phantom bootkit.
+        // Sample the slot generation BEFORE reading device attributes
+        // (IsPartition / IsRamBacked / IsAlive / SectorSize) and re-verify it
+        // afterwards so a concurrent hotplug swap cannot pair an old occupant's
+        // attributes with a replacement occupant's generation.
+        const u32 gen = drivers::storage::BlockDeviceGeneration(i);
+        if (gen == 0u)
+            continue;
         if (drivers::storage::BlockDeviceIsPartition(i) || drivers::storage::BlockDeviceIsRamBacked(i))
             continue;
         // A detached slot has no device to baseline; leave its state for the
@@ -887,8 +894,7 @@ void CaptureMissingDiskBaselines(bool ensure_advisory_mode)
         const u32 sector_size = drivers::storage::BlockDeviceSectorSize(i);
         if (sector_size < 512u || sector_size > sizeof(g_health_scratch))
             continue;
-        const u32 gen = drivers::storage::BlockDeviceGeneration(i);
-        if (gen == 0u)
+        if (drivers::storage::BlockDeviceGeneration(i) != gen)
             continue;
         auto clear_slot = [&]()
         {

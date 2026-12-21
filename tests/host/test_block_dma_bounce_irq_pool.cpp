@@ -537,7 +537,7 @@ void TestBounceStackAndHeapBuffers()
     const u32 part = PartitionBlockDeviceCreate("fakedma0p1", h, 400, 499);
     EXPECT_NE(part, kBlockHandleInvalid);
     const std::size_t live_with_part = LiveAllocs();
-    EXPECT_EQ(live_with_part, live_before + 1); // only the partition cookie
+    EXPECT_EQ(live_with_part, live_before); // partition cookie is value-encoded (no heap alloc)
     EXPECT_EQ(BlockDeviceWrite(part, 2, 1, sector), 0);
     EXPECT_EQ(std::memcmp(disk.media.data() + 402 * 512, sector, 512), 0);
     EXPECT_EQ(disk.bad_buffers, 0u);

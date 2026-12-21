@@ -101,12 +101,31 @@ their per-device `Fat32Probe` retries (`SystemVolumeStorageProbeAll`).
 The window is checked before each pass, so no pass starts after it
 closes. Each settle pass also notices a selected device that vanished
 without any new adoption (the block layer does not notify the FS) and
-revokes it. GAP: the installer's own `GptProbe`
-(`fs/installer.cpp`) does not take that mutex yet. GAP: there is no
-hot-plug notification (no block-registration callback, and the AHCI / NVMe
-/ SD reattach paths never call `Fat32Probe`), so a device registered after
-the settle window counts only when something probes it (shell `mount`,
-the installer). The state machine (`Fat32SelectionState`) works like
+revokes it. The installer's own `GptProbe` (`fs/installer.cpp`) holds the
+same mutex.
+
+**After the settle window.** When the window closes the task freezes
+selection (`SystemVolumeFreezeSelection`) and becomes the hotplug watcher
+(serial line `[sysvol] hotplug watcher armed`):
+
+- New-volume transitions are frozen: a volume that appears later can never
+  select, contradict (revoke) or fill in the ESP, even on a full pass, and
+  the latched decision (including the Ambiguous / NoMatch tamper state that
+  `SystemVolumeUnavailable` reports) is returned unchanged.
+- Vanish-revocation stays live: a selected system volume or ESP that is
+  forgotten or whose block generation moved still revokes.
+- Every second (`kSystemVolumeHotplugPollTicks`) the watcher compares the
+  non-RAM block registry fingerprint (handles plus generations) and, when it
+  moved, runs `SystemVolumeLateStoragePass` under the storage-pass mutex: a
+  GPT probe of new whole disks, then `Fat32ProbeNewBlockDevices`. A
+  re-attached NVMe / AHCI disk or a USB stick gets its partition views and
+  FAT32 volumes.
+- GAP: those volumes are not mounted under `/disk/N`; the VFS mount table has
+  no lock, so a background mount would race boot-time readers.
+
+Host tests: `TestFrozenSelectionAfterSettle` in
+`tests/host/test_system_volume_w2r.cpp` and the
+`system_volume_frozen_tamper_l15` binary built from the same file. The state machine (`Fat32SelectionState`) works like
 this:
 
 - **Unresolved:** the decision is made again on the next adoption.

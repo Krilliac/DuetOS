@@ -2264,14 +2264,66 @@ Result<void> DispatchEvent(Interp& I, DomCtx& ctx, Node* target, const char* typ
     for (Node* cur = target->parent; cur && nAnc < Arena::kMaxNodes; cur = cur->parent)
         ++nAnc;
     // Typical pages stay within the inline buffer (no arena allocation per
-    // dispatch); only a deeper path takes a JS-arena array.
+    // dispatch); deeper paths reuse a pinned scratch buffer on DomCtx so
+    // repeated deep dispatches do not accumulate in the retained tab arena.
+    // A stack-like watermark (`ancScratchUsed`) keeps nested re-entrant deep
+    // dispatches from clobbering an outer dispatch's snapshot.
+    struct AncScratchGuard
+    {
+        DomCtx& c;
+        u32 savedUsed;
+        bool active;
+        ~AncScratchGuard()
+        {
+            if (active)
+                c.ancScratchUsed = savedUsed;
+        }
+    } ancGuard{ctx, ctx.ancScratchUsed, false};
+
     Node* inlineAncestors[kInlinePath];
     Node** ancestors = inlineAncestors;
     if (nAnc > kInlinePath)
     {
-        ancestors = ctx.js->NewArray<Node*>(nAnc);
-        if (!ancestors)
-            return Err{ErrorCode::OutOfMemory};
+        if (ctx.ancScratch != nullptr && ctx.ancScratchUsed <= ctx.ancScratchCap &&
+            nAnc <= ctx.ancScratchCap - ctx.ancScratchUsed)
+        {
+            ancestors = ctx.ancScratch + ctx.ancScratchUsed;
+            ctx.ancScratchUsed += nAnc;
+            ancGuard.active = true;
+        }
+        else if (ctx.ancScratchUsed == 0)
+        {
+            u32 newCap = ctx.ancScratchCap ? ctx.ancScratchCap : kInlinePath * 2u;
+            while (newCap < nAnc && newCap < Arena::kMaxNodes / 2u)
+                newCap *= 2u;
+            if (newCap < nAnc)
+                newCap = nAnc;
+            if (newCap > Arena::kMaxNodes)
+                newCap = Arena::kMaxNodes;
+            // Preflight remaining capacity before speculative geometric growth
+            // so Arena::m_oom is not latched if exact-size `nAnc` still fits.
+            const u64 alignedUsed = (ctx.js->Used() + 15ULL) & ~15ULL;
+            const u64 avail = (alignedUsed <= ctx.js->Capacity()) ? (ctx.js->Capacity() - alignedUsed) : 0ULL;
+            if (static_cast<u64>(newCap) * sizeof(Node*) > avail)
+                newCap = nAnc;
+            Node** grown = ctx.js->NewArray<Node*>(newCap);
+            if (!grown)
+                return Err{ErrorCode::OutOfMemory};
+            ctx.js->Pin();
+            ctx.ancScratch = grown;
+            ctx.ancScratchCap = newCap;
+            ctx.ancScratchUsed = nAnc;
+            ancGuard.active = true;
+            ancestors = grown;
+        }
+        else
+        {
+            // Nested deep dispatch exceeded remaining scratch headroom; carve a
+            // separate slice so the active outer dispatch stays untouched.
+            ancestors = ctx.js->NewArray<Node*>(nAnc);
+            if (!ancestors)
+                return Err{ErrorCode::OutOfMemory};
+        }
     }
     if (nAnc != 0)
     {

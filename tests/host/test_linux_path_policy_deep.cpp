@@ -215,7 +215,10 @@ bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBacken
     if (HasPrefix(path, "/rom"))
         return false;
     if (HasPrefix(path, "/duet"))
+    {
         out->backend = VfsBackend::DuetFs;
+        out->expected_block_generation = 1;
+    }
     else if (HasPrefix(path, "/ext"))
         out->backend = VfsBackend::Ext4;
     else
@@ -252,6 +255,7 @@ VfsNode VfsResolveForProcess(const core::Process*, const char* path, u64)
     n.backend = VfsBackend::DuetFs;
     n.duetfs_node_id = id;
     n.duetfs_kind = kind;
+    n.expected_block_generation = 1;
     return n;
 }
 bool RamVolIsSymlink(const char* path)
@@ -284,9 +288,22 @@ bool RamVolStat(const char* path, u64* size_out, bool* is_dir_out, bool* sealed_
 
 namespace duetos::fs::duetfs
 {
+namespace
+{
+i32 FakeDuetRead(void*, u32, u8*)
+{
+    return 0;
+}
+} // namespace
 Device DeviceForMountHandle(u32)
 {
-    return Device{nullptr, 0, 1, nullptr, nullptr};
+    return Device{nullptr, 0, 1, &FakeDuetRead, nullptr};
+}
+Device DeviceForMountHandleForGeneration(u32 block_handle, u32 expected_generation)
+{
+    if (block_handle != kBootHandleSentinel && expected_generation == 0u)
+        return Device{nullptr, 0, 1, nullptr, nullptr};
+    return DeviceForMountHandle(block_handle);
 }
 // Reads the one DuetFS symlink; the file and the directory are not links.
 extern "C" u32 duetfs_readlink(const Device*, u32 node_id, void* dst, usize dst_max, usize* copied)

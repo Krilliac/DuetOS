@@ -117,6 +117,11 @@ struct Disk
 /// storage-pass mutex, fs/system_volume.h): static scratch, no lock.
 bool GptProbe(u32 block_handle, u32* out_index);
 
+/// Generation-checked sibling of `GptProbe`: pins all reads, partition-view
+/// registrations, and crash-dump ownership grants to `expected_generation`
+/// (must be non-zero). Fails closed if the handle detached or was replaced.
+bool GptProbeForGeneration(u32 block_handle, u32 expected_generation, u32* out_index);
+
 /// Record slots in use (live and stale). Indices `0 .. count-1` are valid
 /// arguments to `GptDisk`.
 u32 GptDiskCount();
@@ -140,7 +145,7 @@ const Disk* GptDisk(u32 index);
 /// caches, two allocation rovers) that both write the same sectors.
 /// Serialised like `GptProbe` (the storage-pass mutex, fs/system_volume.h);
 /// task context (reads the block registry under its spinlock).
-bool GptPartitionBlockHandle(u32 disk_index, u32 part_index, u32* out_handle);
+bool GptPartitionBlockHandle(u32 disk_index, u32 part_index, u32* out_handle, u32* out_generation = nullptr);
 
 /// Probe every currently-registered block device (captured up front so
 /// registered `<parent>p<N>` partitions are not recursively probed) for
@@ -194,6 +199,12 @@ struct PartitionSpec
 /// on any precondition violation or block-write failure.
 bool GptInitDisk(u32 block_handle, u64 disk_sector_count, const u8 disk_guid[kGuidBytes], const PartitionSpec* parts,
                  u32 part_count);
+
+/// Generation-checked sibling of `GptInitDisk`: routes every GPT sector write
+/// through `BlockDeviceWriteForGeneration(..., expected_generation, ...)` and
+/// fails closed if `expected_generation == 0` or the handle changed.
+bool GptInitDiskForGeneration(u32 block_handle, u32 expected_generation, u64 disk_sector_count,
+                              const u8 disk_guid[kGuidBytes], const PartitionSpec* parts, u32 part_count);
 
 inline constexpr u32 kCanonicalPartitionCount = 128;
 inline constexpr u32 kCanonicalEntryBytes = 128;

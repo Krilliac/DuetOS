@@ -144,8 +144,9 @@ void HidMouseInjectWithLayout(const u8* report, u32 len, const void* layout_opaq
 // drivers/input GamepadRumbleWriteFn for xHCI-attached gamepads. The
 // ctx is the HidRumbleTransport the bring-up path filled in; valid is
 // checked with acquire before and after snapshotting the fields, and
-// XhciSendHidOutputReportChecked verifies device_gen against the live
-// DeviceState so a concurrent teardown or slot reuse fails fast.
+// XhciSendHidOutputReportByToken verifies the controller-qualified
+// device_token against the live DeviceState (with legacy slot_id+gen
+// fallback only when device_token == 0) so teardown or reuse fails fast.
 bool HidGamepadRumbleSink(void* ctx, const u8* report, u32 len)
 {
     const auto* t = static_cast<const HidRumbleTransport*>(ctx);
@@ -158,8 +159,11 @@ bool HidGamepadRumbleSink(void* ctx, const u8* report, u32 len)
     const u8 int_out_ep = t->int_out_ep;
     const u8 report_id = t->report_id;
     const u32 device_gen = t->device_gen;
+    const u64 device_token = t->device_token;
     if (!__atomic_load_n(&t->valid, __ATOMIC_ACQUIRE) || device_gen == 0)
         return false;
+    if (device_token != 0u)
+        return XhciSendHidOutputReportByToken(device_token, interface_num, int_out_ep, report_id, report, len);
     return XhciSendHidOutputReportChecked(slot_id, device_gen, interface_num, int_out_ep, report_id, report, len);
 }
 

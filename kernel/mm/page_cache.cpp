@@ -71,6 +71,15 @@ struct PendingFill
     PendingFill* next;
 };
 
+struct PageCacheSubscriber
+{
+    void* owner;
+    u32 count;
+    // Highest `truncate_seq` whose past-EOF revocation has COMPLETED for this
+    // subscriber (updated under g_lock strictly after revoke_past_eof returns).
+    u64 last_revoked_seq;
+};
+
 struct PageCacheFile
 {
     u64 id;       // core file id, unique for the boot, never 0
@@ -78,19 +87,24 @@ struct PageCacheFile
     u64 size;     // bytes; under g_lock
     u64 dev;
     u64 ino;
-    u64 gen; // backend generation of `ino` (see PageCacheFileIdentity)
+    u64 gen;       // backend generation of `ino` (see PageCacheFileIdentity)
+    u32 block_gen; // pinned block-device generation (DuetFS non-boot mounts)
     const PageCacheFileOps* ops;
     void* ctx;
     PageCacheFile* next;
-    bool dying;                    // last release in progress (writeback running)
-    bool retained;                 // refcount 0, dirty pages kept for a retry; under g_lock
-    bool gone;                     // a write said the backing object is gone: no match, no write; under g_lock
-    bool write_failed_permanently; // a writeback error no retry can fix (sticky): never retain; under g_lock
-    u32 teardown_pins;             // writebacks in flight + the active teardown; under g_lock
-    u32 retain_rounds;             // teardowns that met dirty pages since the last open; under g_lock
-    u32 retained_pages;            // dirty pages counted in g_retained_pages while retained; under g_lock
-    u64 retain_seq;                // retention order (oldest retried / dropped first); under g_lock
-    PendingFill* fills;            // misses reading with no lock held (stack records); under g_lock
+    bool dying;                       // last release in progress (writeback running)
+    bool retained;                    // refcount 0, dirty pages kept for a retry; under g_lock
+    bool gone;                        // a write said the backing object is gone: no match, no write; under g_lock
+    bool write_failed_permanently;    // a writeback error no retry can fix (sticky): never retain; under g_lock
+    u32 teardown_pins;                // writebacks in flight + the active teardown; under g_lock
+    u32 retain_rounds;                // teardowns that met dirty pages since the last open; under g_lock
+    u32 retained_pages;               // dirty pages counted in g_retained_pages while retained; under g_lock
+    u64 retain_seq;                   // retention order (oldest retried / dropped first); under g_lock
+    u64 truncate_seq;                 // atomic shrink epoch bumped under g_lock on shrinking truncate
+    PageCacheSubscriber* subscribers; // subscribed mapping owners (AddressSpace*); under g_lock
+    u32 subscriber_count;             // under g_lock
+    u32 subscriber_cap;               // under g_lock
+    PendingFill* fills;               // misses reading with no lock held (stack records); under g_lock
     char name[kPageCacheNameMax];
 };
 
@@ -128,9 +142,10 @@ constinit pagecache::Core g_core = {};
 constinit PageCacheFile* g_files = nullptr;
 constinit u64 g_next_file_id = 1;
 constinit PageCacheStats g_stats = {};
-constinit u64 g_retained_files = 0; // files with `retained` set; under g_lock
-constinit u64 g_retained_pages = 0; // sum of retained_pages over retained files; under g_lock
-constinit u64 g_retain_seq = 0;     // next retain_seq; under g_lock
+constinit u64 g_retained_files = 0;                           // files with `retained` set; under g_lock
+constinit u64 g_retained_pages = 0;                           // sum of retained_pages over retained files; under g_lock
+constinit u64 g_retain_seq = 0;                               // next retain_seq; under g_lock
+constinit PageCacheMappingCallbacks g_mapping_callbacks = {}; // under g_lock
 
 class CacheLock
 {
@@ -186,7 +201,8 @@ PageCacheFile* FindByIdentityLocked(const PageCacheFileIdentity& id)
     for (PageCacheFile* f = g_files; f != nullptr; f = f->next)
     {
         // A gone file's identity names nothing any more: never revive it.
-        if (!f->gone && f->dev == id.dev && f->ino == id.ino && f->gen == id.gen && NameEquals(f->name, id.name))
+        if (!f->gone && f->dev == id.dev && f->ino == id.ino && f->gen == id.gen && f->block_gen == id.block_gen &&
+            NameEquals(f->name, id.name))
         {
             return f;
         }
@@ -398,12 +414,13 @@ PageCacheFile* PageCacheFileOpen(const PageCacheFileIdentity& id, u64 size, cons
             existing->retain_rounds = 0;
             // An open's size comes from its own description snapshot, which
             // can be stale (another description wrote or extended the file
-            // since). Never LOWER the shared size here: only the write(2)
-            // and truncate notes (PageCacheNoteFileWrite / ...Truncate) know
-            // the file really shrank. Lowering it would make the other
-            // opener's pages past it SIGBUS and drop their dirty data at
-            // writeback.
-            if (size > existing->size)
+            // since). Never LOWER the shared size here. Once a shrinking
+            // truncate has occurred on this live PageCacheFile (`truncate_seq
+            // != 0`), its tracked size is authoritative and a stale opener
+            // snapshot from before the truncate must not raise EOF back above
+            // the truncated boundary (later write(2) / growing ftruncate(2)
+            // update `existing->size` directly via their Note hooks).
+            if (size > existing->size && __atomic_load_n(&existing->truncate_seq, __ATOMIC_ACQUIRE) == 0u)
             {
                 existing->size = size;
             }
@@ -418,6 +435,7 @@ PageCacheFile* PageCacheFileOpen(const PageCacheFileIdentity& id, u64 size, cons
             fresh->dev = id.dev;
             fresh->ino = id.ino;
             fresh->gen = id.gen;
+            fresh->block_gen = id.block_gen;
             fresh->ops = ops;
             fresh->ctx = ctx;
             if (id.name != nullptr)
@@ -478,6 +496,98 @@ u64 PageCacheFileSize(const PageCacheFile* file)
 bool PageCacheFileWritable(const PageCacheFile* file)
 {
     return file != nullptr && file->ops != nullptr && file->ops->write != nullptr;
+}
+
+u64 PageCacheFileTruncateSeq(const PageCacheFile* file)
+{
+    if (file == nullptr)
+    {
+        return 0;
+    }
+    return __atomic_load_n(&file->truncate_seq, __ATOMIC_ACQUIRE);
+}
+
+void PageCacheSetMappingCallbacks(const PageCacheMappingCallbacks* callbacks)
+{
+    CacheLock lock;
+    if (callbacks == nullptr)
+    {
+        g_mapping_callbacks = PageCacheMappingCallbacks{};
+    }
+    else
+    {
+        g_mapping_callbacks = *callbacks;
+    }
+}
+
+bool PageCacheSubscribeMapping(PageCacheFile* file, void* owner)
+{
+    if (file == nullptr || owner == nullptr)
+    {
+        return false;
+    }
+    CacheLock lock;
+    for (u32 i = 0; i < file->subscriber_count; ++i)
+    {
+        if (file->subscribers[i].owner == owner)
+        {
+            if (file->subscribers[i].count == ~u32{0})
+            {
+                return false;
+            }
+            ++file->subscribers[i].count;
+            return true;
+        }
+    }
+    if (file->subscriber_count == file->subscriber_cap)
+    {
+        const u32 next_cap = (file->subscriber_cap == 0) ? 4u : (file->subscriber_cap * 2u);
+        if (next_cap <= file->subscriber_cap || next_cap > 65536u)
+        {
+            return false;
+        }
+        auto* grown = static_cast<PageCacheSubscriber*>(KMalloc(sizeof(PageCacheSubscriber) * next_cap));
+        if (grown == nullptr)
+        {
+            return false;
+        }
+        if (file->subscriber_count != 0)
+        {
+            memcpy(grown, file->subscribers, sizeof(PageCacheSubscriber) * file->subscriber_count);
+        }
+        KFree(file->subscribers);
+        file->subscribers = grown;
+        file->subscriber_cap = next_cap;
+    }
+    file->subscribers[file->subscriber_count++] =
+        PageCacheSubscriber{owner, 1u, __atomic_load_n(&file->truncate_seq, __ATOMIC_ACQUIRE)};
+    return true;
+}
+
+void PageCacheUnsubscribeMapping(PageCacheFile* file, void* owner)
+{
+    if (file == nullptr || owner == nullptr)
+    {
+        return;
+    }
+    CacheLock lock;
+    for (u32 i = 0; i < file->subscriber_count; ++i)
+    {
+        if (file->subscribers[i].owner == owner)
+        {
+            KASSERT(file->subscribers[i].count != 0, "mm/pagecache", "subscriber refcount underflow");
+            --file->subscribers[i].count;
+            if (file->subscribers[i].count == 0)
+            {
+                --file->subscriber_count;
+                if (i != file->subscriber_count)
+                {
+                    file->subscribers[i] = file->subscribers[file->subscriber_count];
+                }
+            }
+            return;
+        }
+    }
 }
 
 namespace
@@ -647,6 +757,10 @@ void TeardownPinned(PageCacheFile* file)
     // Unlinked under g_lock with refcount 0 and ours the only pin: nothing
     // can reach `file` any more.
     file->ops->destroy(file->ctx);
+    KFree(file->subscribers);
+    file->subscribers = nullptr;
+    file->subscriber_count = 0;
+    file->subscriber_cap = 0;
     KFree(file);
 }
 
@@ -800,7 +914,7 @@ namespace
 // attempt the copy is never published to the cache; it is handed out as a
 // private page if the caller accepts one, else the fault fails with IoError.
 PageCacheGetStatus GetPageAttempt(PageCacheFile* file, u64 index, bool require_cached, bool last_attempt,
-                                  PhysAddr* out_frame, bool* out_cached, bool* stale)
+                                  PhysAddr* out_frame, bool* out_cached, bool* stale, u64* out_truncate_seq)
 {
     u64 size = 0;
     PendingFill fill{index, false, nullptr};
@@ -821,6 +935,10 @@ PageCacheGetStatus GetPageAttempt(PageCacheFile* file, u64 index, bool require_c
             }
             pagecache::CoreTouch(g_core, hit);
             ++g_stats.hits;
+            if (out_truncate_seq != nullptr)
+            {
+                *out_truncate_seq = __atomic_load_n(&file->truncate_seq, __ATOMIC_ACQUIRE);
+            }
             *out_frame = frame;
             *out_cached = true;
             return PageCacheGetStatus::Ok;
@@ -851,14 +969,25 @@ PageCacheGetStatus GetPageAttempt(PageCacheFile* file, u64 index, bool require_c
     bool stale_exhausted = false;
     PhysAddr result_frame = kNullFrame;
     bool result_cached = false;
+    u64 captured_truncate_seq = 0;
     {
         CacheLock lock;
         UnlinkFillLocked(file, &fill);
+        captured_truncate_seq = __atomic_load_n(&file->truncate_seq, __ATOMIC_ACQUIRE);
         const bool have_copy = frame != kNullFrame && got >= 0;
-        const u32 raced = have_copy ? pagecache::CoreLookup(g_core, file->id, index) : pagecache::kNone;
+        const bool now_beyond_eof = (index * kPageSize >= file->size);
+        const u32 raced =
+            (have_copy && !now_beyond_eof) ? pagecache::CoreLookup(g_core, file->id, index) : pagecache::kNone;
         if (!have_copy)
         {
             // Allocation or read failed: nothing to publish (reported below).
+        }
+        else if (now_beyond_eof)
+        {
+            // A concurrent truncate shrunk the file past this page while our
+            // unlocked read ran: never publish or hand out a past-EOF page.
+            status = PageCacheGetStatus::BeyondEof;
+            victim_frame = frame;
         }
         else if (raced != pagecache::kNone)
         {
@@ -964,6 +1093,10 @@ PageCacheGetStatus GetPageAttempt(PageCacheFile* file, u64 index, bool require_c
         }
         // Cache full of pinned pages (or the fill kept going stale): hand
         // the caller its own filled copy.
+        if (out_truncate_seq != nullptr)
+        {
+            *out_truncate_seq = captured_truncate_seq;
+        }
         *out_frame = frame;
         *out_cached = false;
         return PageCacheGetStatus::Ok;
@@ -972,6 +1105,10 @@ PageCacheGetStatus GetPageAttempt(PageCacheFile* file, u64 index, bool require_c
     {
         return status;
     }
+    if (out_truncate_seq != nullptr)
+    {
+        *out_truncate_seq = captured_truncate_seq;
+    }
     *out_frame = result_frame;
     *out_cached = result_cached;
     return PageCacheGetStatus::Ok;
@@ -979,8 +1116,8 @@ PageCacheGetStatus GetPageAttempt(PageCacheFile* file, u64 index, bool require_c
 
 } // namespace
 
-PageCacheGetStatus PageCacheGetPage(PageCacheFile* file, u64 index, bool require_cached, PhysAddr* out_frame,
-                                    bool* out_cached)
+PageCacheGetStatus PageCacheGetPageWithSeq(PageCacheFile* file, u64 index, bool require_cached, PhysAddr* out_frame,
+                                           bool* out_cached, u64* out_truncate_seq)
 {
     if (file == nullptr || out_frame == nullptr || out_cached == nullptr)
     {
@@ -988,6 +1125,10 @@ PageCacheGetStatus PageCacheGetPage(PageCacheFile* file, u64 index, bool require
     }
     *out_frame = kNullFrame;
     *out_cached = false;
+    if (out_truncate_seq != nullptr)
+    {
+        *out_truncate_seq = 0;
+    }
     if (index > (~u64{0} >> kPageSizeLog2))
     {
         return PageCacheGetStatus::BeyondEof;
@@ -995,8 +1136,8 @@ PageCacheGetStatus PageCacheGetPage(PageCacheFile* file, u64 index, bool require
     for (u32 attempt = 0; attempt < kFillAttempts; ++attempt)
     {
         bool stale = false;
-        const PageCacheGetStatus status =
-            GetPageAttempt(file, index, require_cached, attempt + 1 == kFillAttempts, out_frame, out_cached, &stale);
+        const PageCacheGetStatus status = GetPageAttempt(file, index, require_cached, attempt + 1 == kFillAttempts,
+                                                         out_frame, out_cached, &stale, out_truncate_seq);
         if (!stale)
         {
             return status;
@@ -1004,6 +1145,12 @@ PageCacheGetStatus PageCacheGetPage(PageCacheFile* file, u64 index, bool require
         KLOG_DEBUG_V("mm/pagecache", "page fill raced a write; reading again, file id", file->id);
     }
     return PageCacheGetStatus::IoError; // unreachable: the last attempt never reports stale
+}
+
+PageCacheGetStatus PageCacheGetPage(PageCacheFile* file, u64 index, bool require_cached, PhysAddr* out_frame,
+                                    bool* out_cached)
+{
+    return PageCacheGetPageWithSeq(file, index, require_cached, out_frame, out_cached, nullptr);
 }
 
 void PageCacheNoteFrameDirty(PhysAddr frame)
@@ -1134,12 +1281,10 @@ i64 WritebackPinned(PageCacheFile* file)
             const u64 bytes = PageBytesAt(size, indexes[i]);
             if (bytes == 0)
             {
-                // Wholly past the end: a truncate cleared its dirty bit, but
-                // a mapping kept it mapped (see the GAP in
-                // PageCacheNoteFileTruncate) and stored to it since. Bytes
-                // past EOF are not file data, so the store is discarded and
-                // the page counts as clean -- not an I/O error, which would
-                // fail msync and mark the whole file unwritable (B22).
+                // Wholly past the end: a truncate cleared its dirty bit and
+                // revoked user mappings; a racing store before TLB shootdown
+                // or on a write-leased page is not file data, so discard it
+                // cleanly instead of failing msync (B22).
                 KLOG_DEBUG_V("mm/pagecache", "discarding a store past EOF, page index", indexes[i]);
                 ok[i] = true;
                 continue;
@@ -1297,10 +1442,91 @@ bool PageCacheFileIdentityInUse(u64 backing, u64 ino, u64 gen)
     return false;
 }
 
-void PageCacheNoteFileTruncate(const PageCacheFileIdentity& id, u64 new_size)
+namespace
+{
+
+// Drop every unmapped, non-writeback cached page of `file` lying wholly at or
+// past `file->size` (live size, checked under g_lock per batch). Caller holds a
+// teardown pin on `file` and NO locks.
+void DropIdlePastEofSlotsPinned(PageCacheFile* file)
 {
     PhysAddr released[kWritebackBatch];
-    u32 released_count = 0;
+    for (;;)
+    {
+        u32 released_count = 0;
+        {
+            CacheLock lock;
+            if (!g_core_ready)
+            {
+                return;
+            }
+            const u64 live_size = file->size;
+            const u64 first_past_eof = (live_size == 0) ? 0u : (((live_size - 1u) >> kPageSizeLog2) + 1u);
+            for (u32 s = 0; s < g_core.capacity && released_count < kWritebackBatch; ++s)
+            {
+                pagecache::Slot& slot = g_core.slots[s];
+                if (slot.file_id != file->id || slot.index < first_past_eof)
+                {
+                    continue;
+                }
+                if (slot.dirty != 0)
+                {
+                    if (g_stats.dirty_pages != 0)
+                    {
+                        --g_stats.dirty_pages;
+                    }
+                    slot.dirty = 0;
+                }
+                if (slot.writeback == 0 && !FrameIsMapped(slot.frame))
+                {
+                    released[released_count++] = slot.frame;
+                    pagecache::CoreRemove(g_core, s);
+                    if (g_stats.pages != 0)
+                    {
+                        --g_stats.pages;
+                    }
+                }
+            }
+        }
+        if (released_count == 0)
+        {
+            return;
+        }
+        for (u32 i = 0; i < released_count; ++i)
+        {
+            PageRefRelease(released[i]);
+        }
+    }
+}
+
+} // namespace
+
+void PageCacheDropIdlePastEof(PageCacheFile* file)
+{
+    if (file == nullptr)
+    {
+        return;
+    }
+    {
+        CacheLock lock;
+        if (!g_core_ready)
+        {
+            return;
+        }
+        ++file->teardown_pins;
+    }
+    DropIdlePastEofSlotsPinned(file);
+    DropTeardownPin(file);
+}
+
+void PageCacheNoteFileTruncate(const PageCacheFileIdentity& id, u64 new_size)
+{
+    constexpr u32 kStackOwnersCap = 16;
+    PageCacheFile* pinned_file = nullptr;
+    bool shrinking = false;
+    u64 target_seq = 0;
+    u64 first_past_eof_page = 0;
+
     {
         CacheLock lock;
         if (!g_core_ready)
@@ -1315,17 +1541,21 @@ void PageCacheNoteFileTruncate(const PageCacheFileIdentity& id, u64 new_size)
         // A shrink discards everything past the new end; a grow exposes the
         // old tail, which must read as zeros (bytes a mapping stored past
         // the old EOF never became file data).
-        const u64 zero_from = (new_size < file->size) ? new_size : file->size;
+        shrinking = (new_size < file->size);
+        const u64 zero_from = shrinking ? new_size : file->size;
         file->size = new_size;
+        if (shrinking)
+        {
+            target_seq = __atomic_add_fetch(&file->truncate_seq, 1u, __ATOMIC_ACQ_REL);
+        }
         // A fill reading a page this truncate zeroes or drops may publish
         // bytes the file no longer has.
         MarkFillsStaleLocked(file, zero_from >> kPageSizeLog2, ~u64{0});
-        // GAP: pages wholly past the new end that a mapping still holds stay
-        // mapped (zeroed, clean): a store there succeeds instead of raising
-        // SIGBUS and WritebackPinned discards it. Unmapping them needs a
-        // frame -> PTE reverse map the kernel does not have — revisit with
-        // that reverse map (deep-pass B22).
-        // Bounded by the cache capacity: one pass over the slot array.
+
+        first_past_eof_page = (new_size == 0) ? 0u : (((new_size - 1u) >> kPageSizeLog2) + 1u);
+
+        // Zero tail bytes in partially-retained pages and full past-EOF pages,
+        // and clear dirty bits past the new end (B22).
         for (u32 s = 0; s < g_core.capacity; ++s)
         {
             pagecache::Slot& slot = g_core.slots[s];
@@ -1333,18 +1563,20 @@ void PageCacheNoteFileTruncate(const PageCacheFileIdentity& id, u64 new_size)
             {
                 continue;
             }
-            const u64 page_start = slot.index * kPageSize;
-            if (page_start + kPageSize <= zero_from)
+            const u64 page_start = slot.index << kPageSizeLog2;
+            if (slot.index < first_past_eof_page)
             {
-                continue; // untouched file data
+                if (page_start + kPageSize <= zero_from)
+                {
+                    continue; // untouched file data
+                }
+                auto* page = static_cast<u8*>(PhysToVirt(slot.frame));
+                const u64 keep = (zero_from > page_start) ? (zero_from - page_start) : 0;
+                memset(page + keep, 0, kPageSize - keep);
+                continue;
             }
-            auto* page = static_cast<u8*>(PhysToVirt(slot.frame));
-            const u64 keep = (zero_from > page_start) ? (zero_from - page_start) : 0;
-            memset(page + keep, 0, kPageSize - keep);
-            if (page_start < new_size)
-            {
-                continue; // still (partly) inside the file: stays cached, dirty if it was
-            }
+            // Wholly past new EOF: zero and mark clean.
+            memset(PhysToVirt(slot.frame), 0, kPageSize);
             if (slot.dirty != 0)
             {
                 if (g_stats.dirty_pages != 0)
@@ -1353,23 +1585,101 @@ void PageCacheNoteFileTruncate(const PageCacheFileIdentity& id, u64 new_size)
                 }
                 slot.dirty = 0;
             }
-            // Drop idle pages past the end; mapped or in-flight ones stay
-            // (zeroed) until their mapping goes away.
-            if (slot.writeback == 0 && !FrameIsMapped(slot.frame) && released_count < kWritebackBatch)
+        }
+
+        // Pin `file` so post-lock batched revocation and idle drop see a live
+        // object across unlocked intervals.
+        ++file->teardown_pins;
+        pinned_file = file;
+    }
+
+    // Revoke past-EOF PTEs in fixed-size stack batches (zero heap allocation,
+    // OOM-immune) with NO page-cache lock held (preserves strict
+    // `as->mutation_lock -> g_lock` ordering). Each subscriber's
+    // `last_revoked_seq` is advanced strictly AFTER `revoke_past_eof` returns
+    // (while the retained reference still pins its pointer identity) and
+    // `cb.release` runs strictly outside `CacheLock`.
+    if (shrinking)
+    {
+        void* prev_batch[kStackOwnersCap];
+        u32 prev_count = 0;
+        PageCacheMappingCallbacks prev_cb{};
+        for (;;)
+        {
+            void* batch[kStackOwnersCap];
+            u32 batch_count = 0;
+            PageCacheMappingCallbacks cb{};
+            u64 revoke_first_past_eof = first_past_eof_page;
             {
-                released[released_count++] = slot.frame;
-                pagecache::CoreRemove(g_core, s);
-                if (g_stats.pages != 0)
+                CacheLock lock;
+                if (prev_count != 0)
                 {
-                    --g_stats.pages;
+                    for (u32 p = 0; p < prev_count; ++p)
+                    {
+                        for (u32 i = 0; i < pinned_file->subscriber_count; ++i)
+                        {
+                            PageCacheSubscriber& sub = pinned_file->subscribers[i];
+                            if (sub.owner == prev_batch[p] && sub.last_revoked_seq < target_seq)
+                            {
+                                sub.last_revoked_seq = target_seq;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (g_core_ready && g_mapping_callbacks.try_retain != nullptr &&
+                    g_mapping_callbacks.release != nullptr && g_mapping_callbacks.revoke_past_eof != nullptr)
+                {
+                    cb = g_mapping_callbacks;
+                    const u64 live_past_eof =
+                        (pinned_file->size == 0) ? 0u : (((pinned_file->size - 1u) >> kPageSizeLog2) + 1u);
+                    if (live_past_eof < revoke_first_past_eof)
+                    {
+                        revoke_first_past_eof = live_past_eof;
+                    }
+                    for (u32 i = 0; i < pinned_file->subscriber_count && batch_count < kStackOwnersCap; ++i)
+                    {
+                        PageCacheSubscriber& sub = pinned_file->subscribers[i];
+                        if (sub.owner == nullptr || sub.last_revoked_seq >= target_seq)
+                        {
+                            continue;
+                        }
+                        if (cb.try_retain(sub.owner))
+                        {
+                            batch[batch_count++] = sub.owner;
+                        }
+                        else
+                        {
+                            // Owner refcount already reached 0 (teardown in progress).
+                            sub.last_revoked_seq = target_seq;
+                        }
+                    }
+                    g_stats.truncate_revocations += batch_count;
                 }
             }
+            for (u32 p = 0; p < prev_count; ++p)
+            {
+                prev_cb.release(prev_batch[p]);
+            }
+            prev_count = 0;
+            if (batch_count == 0)
+            {
+                break;
+            }
+            for (u32 i = 0; i < batch_count; ++i)
+            {
+                cb.revoke_past_eof(batch[i], pinned_file, revoke_first_past_eof);
+                prev_batch[i] = batch[i];
+            }
+            prev_count = batch_count;
+            prev_cb = cb;
         }
     }
-    for (u32 i = 0; i < released_count; ++i)
-    {
-        PageRefRelease(released[i]);
-    }
+
+    // Reclaim every now-unmapped past-EOF cache slot (against live file->size)
+    // in bounded batches, then release our teardown pin.
+    DropIdlePastEofSlotsPinned(pinned_file);
+    DropTeardownPin(pinned_file);
 }
 
 PageCacheStats PageCacheStatsRead()

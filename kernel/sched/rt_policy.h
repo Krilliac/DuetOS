@@ -25,6 +25,13 @@
  *      consumed microseconds with saturation, throttles RT picks when budget
  *      is exhausted, and replenishes cleanly on period rollover.
  *
+ * Live use:
+ *   The kernel scheduler (`sched.cpp`) orders `kSchedBandHigh` with
+ *   `RtOrderKey`, `RtOrderedInsertAfter` / `RtOrderedInsertHeadAfter`, and
+ *   decides same-band wake/reposition preemption with `RtPreempts`. The
+ *   `RtRunqueueState` engine below stays the Linux `sched_*` policy record
+ *   (`syscall_sched.cpp`) and self-test model, not a parallel dispatch queue.
+ *
  * Threading:
  *   Callers synchronize access to an `RtRunqueueState` instance under their
  *   scheduler/runqueue spinlock. Functions in this module never allocate,
@@ -256,6 +263,83 @@ constexpr bool RtBitmapTest(const RtPriorityBitmap& bm, u8 priority)
 constexpr bool RtBitmapEmpty(const RtPriorityBitmap& bm)
 {
     return (bm.lo == 0u) && (bm.hi == 0u);
+}
+
+/// In-band ordering key above every Linux RT priority (1..99): kernel-only
+/// tasks (`process == nullptr`) so ring-3 SCHED_FIFO/RR tasks can never starve
+/// kernel threads sharing `kSchedBandHigh`.
+inline constexpr u8 kRtKernelOrderKey = 100u;
+
+/// Ordering key of a task inside `kSchedBandHigh`. `own` and `inherited` are
+/// Linux RT priorities 0..99 (`inherited` = highest key of any task blocked on
+/// a mutex this task owns). Kernel-only tasks always sort at `kRtKernelOrderKey`
+/// (100); while a CPU's per-CPU RT runtime budget (950 ms / 1000 ms) is
+/// exhausted, ring-3 RT tasks sort as key 0 so aged / non-RT work in the band
+/// cannot be starved.
+constexpr u8 RtOrderKey(bool kernel_task, u8 own, u8 inherited, bool rt_budget_exhausted)
+{
+    if (kernel_task)
+    {
+        return kRtKernelOrderKey;
+    }
+    const u8 key = (inherited > own) ? inherited : own;
+    return rt_budget_exhausted ? 0u : key;
+}
+
+/// Linux RT preemption rule between two tasks sharing `kSchedBandHigh`:
+/// a waking/promoted task preempts the running one only with a strictly higher
+/// effective ordering key (0..100; 0 = non-RT, never preempts).
+constexpr bool RtPreempts(u8 waking_key, u8 running_key)
+{
+    return waking_key > running_key;
+}
+
+/// Insertion point for a task with effective ordering key `key` in a singly
+/// linked list kept in descending key order (FIFO arrival order within equal
+/// keys — inserts at the tail of `key`'s priority group). Returns the node to
+/// insert AFTER, or nullptr to insert at the head. O(1) when the tail already
+/// has key >= `key`; never allocates, never logs; caller holds the list lock.
+template <typename Node, typename KeyOf, typename NextOf>
+constexpr Node* RtOrderedInsertAfter(Node* head, Node* tail, u8 key, KeyOf key_of, NextOf next_of)
+{
+    if (tail == nullptr)
+    {
+        return nullptr;
+    }
+    if (key_of(tail) >= key)
+    {
+        return tail;
+    }
+    Node* after = nullptr;
+    for (Node* cur = head; cur != nullptr && key_of(cur) >= key; cur = next_of(cur))
+    {
+        after = cur;
+    }
+    return after;
+}
+
+/// Head-of-group insertion point for a task with effective ordering key `key`
+/// in a descending-key singly linked list (places the task ahead of equal-key
+/// peers while remaining strictly behind higher-key nodes such as kernel tasks
+/// at key 100). Used for PI promotion and preempted SCHED_FIFO tasks. Returns
+/// the node to insert AFTER, or nullptr to insert at the head.
+template <typename Node, typename KeyOf, typename NextOf>
+constexpr Node* RtOrderedInsertHeadAfter(Node* head, Node* tail, u8 key, KeyOf key_of, NextOf next_of)
+{
+    if (tail == nullptr)
+    {
+        return nullptr;
+    }
+    if (key_of(tail) > key)
+    {
+        return tail;
+    }
+    Node* after = nullptr;
+    for (Node* cur = head; cur != nullptr && key_of(cur) > key; cur = next_of(cur))
+    {
+        after = cur;
+    }
+    return after;
 }
 
 /// O(1) lookup of the strictly highest set RT priority in `[1..99]`,

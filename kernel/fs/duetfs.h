@@ -35,6 +35,12 @@ Device MakeMemoryDevice(u8* buf, usize len, bool read_only);
 /// sector_size divides 4096.
 Device MakeBlockHandleDevice(u32 block_handle);
 
+/// Generation-checked sibling of `MakeBlockHandleDevice`: routes every 4 KiB
+/// read/write through `BlockDevice{Read,Write}ForGeneration(...,
+/// expected_generation, ...)` and fails closed if `expected_generation == 0` or
+/// `block_handle` detaches / changes generation.
+Device MakeBlockHandleDeviceForGeneration(u32 block_handle, u32 expected_generation);
+
 /// Fast header check on raw block 0 bytes before invoking the full Rust
 /// superblock/layout/CRC validator. Verifies little-endian magic `"DuetFS01"`
 /// at offset 0 and version == `kVersion` at offset 8.
@@ -526,6 +532,12 @@ void SeedBootRootLayout(const Device& dev, const char* release_banner);
 /// for any other handle, wraps the kernel block-device.
 Device DeviceForMountHandle(u32 block_handle);
 
+/// Generation-pinned sibling of `DeviceForMountHandle`: for `kBootHandleSentinel`
+/// returns the .bss boot image; for any non-boot handle returns a generation-pinned
+/// adapter via `MakeBlockHandleDeviceForGeneration` (failing closed when
+/// `expected_generation == 0` or the slot was unregistered/replaced).
+Device DeviceForMountHandleForGeneration(u32 block_handle, u32 expected_generation);
+
 // ---------------------------------------------------------------
 // Node generations (page-cache / fd identity).
 //
@@ -558,9 +570,10 @@ u64 DuetFsNodeGeneration(u32 mount_handle, u32 node_id);
 
 /// Permission bits (0..=kModePermMask) of `node_id` on mount `mount_handle`
 /// (duetfs_node_mode: the stored mode, else the kind's default), or
-/// `fallback` when the volume or node cannot be read. Takes the DuetFS
-/// metadata lock, so it may sleep: process context only.
-u32 DuetFsNodeModeOr(u32 mount_handle, u32 node_id, u32 fallback);
+/// `fallback` when the volume or node cannot be read (or `expected_block_gen`
+/// does not match a non-boot block handle). Takes the DuetFS metadata lock, so
+/// it may sleep: process context only.
+u32 DuetFsNodeModeOr(u32 mount_handle, u32 node_id, u32 fallback, u32 expected_block_gen = 0u);
 
 /// fchmod by node id: `duetfs_set_mode(dev, node_id, mode)` only while the
 /// node's generation is still `generation` (the incarnation an fd opened),

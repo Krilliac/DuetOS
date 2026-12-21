@@ -411,9 +411,9 @@ partition block devices, then probes FAT32 volumes and mounts `/esp` and
 after the creates and undoes whatever exists on every later failure: `VfsUmount`
 the mounts, `Fat32ForgetVolume` the volumes, then `BlockDeviceUnregister` the
 devices in reverse order, all before the owned-region guard rolls the
-allow-list back. `Commit()` releases it when the install is whole. GAP: the
-partition cookies from `PartitionBlockDeviceCreate` are not freed by
-`BlockDeviceUnregister` and leak until the block-cookie-leak lane lands. The
+allow-list back. `Commit()` releases it when the install is whole. The
+partition views own no heap cookie (a view's cookie is an encoded value), so
+the unregisters free everything. The
 guard itself is host-tested (`test_installer_partition_rollback_l02`); that
 `Install` arms and commits it is pinned by a source-shape scan, since the full
 function needs the GPT / auth / scheduler stack.

@@ -279,6 +279,7 @@ bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBacken
     {
         out->backend = VfsBackend::DuetFs;
         out->handle = 1;
+        out->expected_block_generation = 1;
         out->read_only = (std::strncmp(path, "/duetro/", 8) == 0);
         const char* sub = out->read_only ? (path + 7) : (path + 5);
         std::strncpy(out->backend_path, sub, sizeof(out->backend_path) - 1);
@@ -295,6 +296,7 @@ VfsNode VfsResolveForProcess(const core::Process*, const char* path, u64)
     {
         n.backend = VfsBackend::DuetFs;
         n.duetfs_block_handle = 1;
+        n.expected_block_generation = 1;
         n.duetfs_node_id = 7;
         n.duetfs_kind = duetfs::kKindFile;
         n.duetfs_size_bytes = 64;
@@ -350,6 +352,10 @@ bool Fat32DeleteAtPath(const Volume*, const char*)
 {
     return false;
 }
+u64 Fat32VolumeMountIncarnation(const Volume* v)
+{
+    return (v != nullptr) ? 1u : 0u;
+}
 } // namespace fat32
 
 namespace duetfs
@@ -360,6 +366,12 @@ Device DeviceForMountHandle(u32 handle)
         return Device{nullptr, 64, g_duet_dev_ro ? 1u : 0u, &FakeDuetBlockRead, nullptr};
     return Device{};
 }
+Device DeviceForMountHandleForGeneration(u32 handle, u32 expected_generation)
+{
+    if (handle != kBootHandleSentinel && expected_generation == 0u)
+        return Device{};
+    return DeviceForMountHandle(handle);
+}
 u64 DuetFsNodeGeneration(u32, u32)
 {
     return 1;
@@ -368,7 +380,7 @@ u32 DuetFsUnlinkPathTracked(const Device*, u32, const u8*, usize)
 {
     return 0;
 }
-u32 DuetFsNodeModeOr(u32, u32, u32 fallback)
+u32 DuetFsNodeModeOr(u32, u32, u32 fallback, u32)
 {
     ++g_unexpected_duetfs_calls;
     return fallback;
@@ -548,7 +560,7 @@ i64 StatFat32Path(u8, const char*, u8*)
 {
     return kENOENT;
 }
-void FillStatFromEntry(const fs::fat32::DirEntry&, u8*) {}
+void FillStatFromEntry(const fs::fat32::DirEntry&, u8*, u32 = 0u) {}
 i64 OpenOnFat32Volume(core::Process*, u8, const char*, const char*, u64)
 {
     return kENOENT;
@@ -654,7 +666,25 @@ class HandleReservation final
     u64 Publish(const core::Process::Win32FileHandle&) { return 11; }
 };
 
-bool ParseDuetFsPathForOp(const core::Process*, const char*, bool, u32*, char*)
+struct Fat32RoutePin
+{
+    u32 expected_block_gen = 0;
+    u64 expected_incarnation = 0;
+    bool IsPinned() const { return expected_block_gen != 0u || expected_incarnation != 0u; }
+};
+
+class Fat32RoutePinGuard final
+{
+  public:
+    Fat32RoutePinGuard(const fat32::Volume* vol, const Fat32RoutePin&) : m_valid(vol != nullptr) {}
+    bool Valid() const { return m_valid; }
+
+  private:
+    bool m_valid;
+};
+
+bool ParseDuetFsPathForOp(const core::Process*, const char*, bool, u32*, char*, char (*)[kPathMax] = nullptr,
+                          u32* = nullptr)
 {
     return false;
 }
@@ -662,7 +692,7 @@ bool ParseNtfsPath(const core::Process*, const char*, u32*, char*)
 {
     return false;
 }
-bool ParseDiskPath(const core::Process*, const char*, u32*, char*)
+bool ParseDiskPath(const core::Process*, const char*, u32*, char*, Fat32RoutePin* = nullptr)
 {
     return false;
 }
@@ -679,7 +709,7 @@ bool ParseRamVolPath(const core::Process*, const char* path, char* out, u64 cap)
     return false;
 }
 
-duetfs::Device DuetFsDeviceFor(u32)
+duetfs::Device DuetFsDeviceFor(u32, u32 = 0u)
 {
     return duetfs::Device{};
 }

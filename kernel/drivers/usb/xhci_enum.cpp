@@ -28,6 +28,7 @@
 #include "drivers/usb/xhci_internal.h"
 #include "drivers/usb/btusb.h"
 #include "drivers/usb/cdc_ecm.h"
+#include "drivers/usb/msc_usb.h"
 #include "drivers/usb/rndis.h"
 #include "drivers/usb/usb_audio.h"
 #include "drivers/input/hid_gamepad.h"
@@ -38,98 +39,63 @@ namespace duetos::drivers::usb::xhci::internal
 // struct lowers to a memset call the linker can't resolve. Keep
 // this local to the xHCI TU; a kernel-wide memset is a larger
 // design decision than "reset my driver's per-device record".
+constexpr u64 kDrainDeadlineNs = 500'000'000ULL; // 500 ms bounded teardown drain
+constexpr u32 kDrainFallbackIters = 50'000'000u;
+
+// Records whose teardown drain timed out while an EP0 / HID / int-OUT consumer
+// was still inside: permanently quarantined so AllocDeviceSlot never reuses the
+// slot and XhciPortDetach / XhciHotplugPoll never double-disable or double-free.
+// `g_device_drain_quarantined_token[i]` preserves the original pre-bump device
+// token passed to class drivers on detach so a later shutdown reclaim can
+// deliver exact-token `(token, dma_released=true)` cleanup instead of leaking
+// class-driver quarantine slots.
+constinit bool g_device_drain_quarantined[kMaxDevicesTotal] = {};
+constinit u64 g_device_drain_quarantined_token[kMaxDevicesTotal] = {};
+
+bool DeviceIndexOf(const DeviceState& dev, u32* out_idx)
+{
+    const auto* base = g_devices;
+    const auto* ptr = &dev;
+    if (ptr < base || ptr >= base + kMaxDevicesTotal)
+        return false;
+    if (out_idx != nullptr)
+        *out_idx = static_cast<u32>(ptr - base);
+    return true;
+}
+
+bool IsDeviceDrainQuarantined(const DeviceState& dev)
+{
+    u32 idx = 0;
+    return DeviceIndexOf(dev, &idx) && __atomic_load_n(&g_device_drain_quarantined[idx], __ATOMIC_ACQUIRE);
+}
+
+bool ControllerHasDrainQuarantinedDevice(u32 ctrlr_idx)
+{
+    if (ctrlr_idx >= kMaxControllers)
+        return false;
+    for (u32 i = 0u; i < kMaxDevicesTotal; ++i)
+    {
+        if (__atomic_load_n(&g_device_drain_quarantined[i], __ATOMIC_ACQUIRE) && g_devices[i].ctrlr_idx == ctrlr_idx)
+            return true;
+    }
+    return false;
+}
+
+void MarkDeviceDrainQuarantined(const DeviceState& dev, u64 detached_token)
+{
+    u32 idx = 0;
+    if (!DeviceIndexOf(dev, &idx))
+        return;
+    if (detached_token != 0u && __atomic_load_n(&g_device_drain_quarantined_token[idx], __ATOMIC_ACQUIRE) == 0u)
+        __atomic_store_n(&g_device_drain_quarantined_token[idx], detached_token, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_device_drain_quarantined[idx], true, __ATOMIC_RELEASE);
+}
+
 void ZeroBytes(void* p, u64 n)
 {
     auto* b = static_cast<volatile u8*>(p);
     for (u64 i = 0; i < n; ++i)
         b[i] = 0;
-}
-
-void ResetDeviceState(DeviceState& dev, bool keep_gone)
-{
-    __atomic_store_n(&dev.gone, true, __ATOMIC_RELEASE);
-    __atomic_store_n(&dev.in_use, false, __ATOMIC_RELEASE);
-    for (u32 e = 0; e < kMaxHidInterfacesPerPort; ++e)
-        __atomic_store_n(&dev.hid_eps[e].rumble.valid, false, __ATOMIC_RELEASE);
-    // Advance the monotonic generation immediately (skipping 0 on wrap) so any
-    // stale HidRumbleTransport snapshot fails fast even if the slot is reused.
-    if (__atomic_add_fetch(&dev.device_gen, 1u, __ATOMIC_ACQ_REL) == 0u)
-        (void)__atomic_add_fetch(&dev.device_gen, 1u, __ATOMIC_ACQ_REL);
-    {
-        XhciSpinLockGuard guard(dev.bulk_in_lock);
-        dev.bulk_in_ready = false;
-        dev.bulk_in_ring = nullptr;
-        dev.bulk_in_ring_slots = 0;
-    }
-    {
-        XhciSpinLockGuard guard(dev.bulk_out_lock);
-        dev.bulk_out_ready = false;
-        dev.bulk_out_ring = nullptr;
-        dev.bulk_out_ring_slots = 0;
-    }
-    {
-        XhciSpinLockGuard guard(dev.evt_in_lock);
-        dev.evt_in_ready = false;
-        dev.evt_in_ring = nullptr;
-        dev.evt_in_ring_slots = 0;
-    }
-    {
-        XhciSpinLockGuard guard(dev.int_out_lock);
-        dev.int_out_ready = false;
-        dev.int_out_ring = nullptr;
-        dev.int_out_ring_slots = 0;
-        dev.int_out_buf_virt = nullptr;
-        dev.int_out_buf_phys = 0;
-    }
-    while (__atomic_exchange_n(&dev.ep0_in_use, 1u, __ATOMIC_ACQUIRE) != 0u)
-    {
-#if !defined(DUETOS_HOST_TEST)
-        asm volatile("pause" : : : "memory");
-#endif
-    }
-    while (__atomic_exchange_n(&dev.int_out_busy, 1u, __ATOMIC_ACQUIRE) != 0u)
-    {
-#if !defined(DUETOS_HOST_TEST)
-        asm volatile("pause" : : : "memory");
-#endif
-    }
-    // The HID poll task holds hid_busy across one report hand-off and TRB
-    // re-queue (HidConsumerClaim). `gone` and the new generation are
-    // already published, so once we own it no later claim on this
-    // incarnation succeeds.
-    while (__atomic_exchange_n(&dev.hid_busy, 1u, __ATOMIC_ACQUIRE) != 0u)
-    {
-#if !defined(DUETOS_HOST_TEST)
-        asm volatile("pause" : : : "memory");
-#endif
-    }
-    ZeroBytes(&dev, __builtin_offsetof(DeviceState, ep0_in_use));
-    if (keep_gone)
-        __atomic_store_n(&dev.gone, true, __ATOMIC_RELEASE);
-    __atomic_store_n(&dev.hid_busy, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&dev.int_out_busy, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&dev.ep0_in_use, 0u, __ATOMIC_RELEASE);
-}
-
-bool HidConsumerClaim(DeviceState& dev, u32 expected_gen)
-{
-    // Try once: the only other holder is ResetDeviceState, and a record
-    // under reset is a dying (or not yet live) incarnation whose
-    // completion must be dropped anyway.
-    if (__atomic_exchange_n(&dev.hid_busy, 1u, __ATOMIC_ACQUIRE) != 0u)
-        return false;
-    if (!__atomic_load_n(&dev.in_use, __ATOMIC_ACQUIRE) || __atomic_load_n(&dev.gone, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&dev.device_gen, __ATOMIC_ACQUIRE) != expected_gen)
-    {
-        __atomic_store_n(&dev.hid_busy, 0u, __ATOMIC_RELEASE);
-        return false;
-    }
-    return true;
-}
-
-void HidConsumerRelease(DeviceState& dev)
-{
-    __atomic_store_n(&dev.hid_busy, 0u, __ATOMIC_RELEASE);
 }
 
 namespace
@@ -166,7 +132,160 @@ u32 CollectDevicePages(const DeviceState& dev, mm::PhysAddr (&pages)[kMaxDeviceP
     return n;
 }
 
+bool DrainAndHoldConsumersImpl(DeviceState& dev, bool allow_quarantined, bool non_blocking,
+                               u64 detached_token_override = 0u)
+{
+    if (!allow_quarantined && IsDeviceDrainQuarantined(dev))
+        return false;
+    u32 dev_idx = 0u;
+    const u64 pre_bump_token =
+        (detached_token_override != 0u)
+            ? detached_token_override
+            : ((!allow_quarantined && DeviceIndexOf(dev, &dev_idx))
+                   ? XhciMakeDeviceToken(dev_idx, __atomic_load_n(&dev.device_gen, __ATOMIC_ACQUIRE))
+                   : 0u);
+    __atomic_store_n(&dev.gone, true, __ATOMIC_RELEASE);
+    for (u32 e = 0; e < kMaxHidInterfacesPerPort; ++e)
+        __atomic_store_n(&dev.hid_eps[e].rumble.valid, false, __ATOMIC_RELEASE);
+    // Advance the monotonic generation immediately (skipping 0 on wrap) so any
+    // stale token or HidRumbleTransport snapshot fails fast even if reused.
+    if (__atomic_add_fetch(&dev.device_gen, 1u, __ATOMIC_ACQ_REL) == 0u)
+        (void)__atomic_add_fetch(&dev.device_gen, 1u, __ATOMIC_ACQ_REL);
+    // Block new DeviceOpAcquire* pins before draining active bulk/control/
+    // interrupt/recover operations; keep ring pointers intact until every
+    // active consumer has exited so a timed-out drain never causes a UAF.
+    (void)__atomic_fetch_or(&dev.op_inflight, kDeviceOpClosing, __ATOMIC_ACQ_REL);
+    const u64 start_ns = non_blocking ? 0u : ::duetos::time::MonotonicNs();
+    auto wait_op_drained = [&]() -> bool
+    {
+        if (non_blocking)
+            return (__atomic_load_n(&dev.op_inflight, __ATOMIC_ACQUIRE) & ~kDeviceOpClosing) == 0u;
+        for (u32 iter = 0; iter < kDrainFallbackIters; ++iter)
+        {
+            if ((__atomic_load_n(&dev.op_inflight, __ATOMIC_ACQUIRE) & ~kDeviceOpClosing) == 0u)
+                return true;
+            if ((iter & 0x3FFu) == 0x3FFu)
+            {
+                const u64 now_ns = ::duetos::time::MonotonicNs();
+                if (now_ns > start_ns && (now_ns - start_ns) >= kDrainDeadlineNs)
+                    return false;
+            }
+#if defined(__x86_64__) || defined(_M_X64)
+            asm volatile("pause" : : : "memory");
+#endif
+        }
+        return false;
+    };
+    auto acquire_bounded = [&](volatile u32& flag) -> bool
+    {
+        if (non_blocking)
+            return __atomic_exchange_n(&flag, 1u, __ATOMIC_ACQUIRE) == 0u;
+        for (u32 iter = 0; iter < kDrainFallbackIters; ++iter)
+        {
+            if (__atomic_exchange_n(&flag, 1u, __ATOMIC_ACQUIRE) == 0u)
+                return true;
+            if ((iter & 0x3FFu) == 0x3FFu)
+            {
+                const u64 now_ns = ::duetos::time::MonotonicNs();
+                if (now_ns > start_ns && (now_ns - start_ns) >= kDrainDeadlineNs)
+                    return false;
+            }
+#if defined(__x86_64__) || defined(_M_X64)
+            asm volatile("pause" : : : "memory");
+#endif
+        }
+        return false;
+    };
+    if (!wait_op_drained())
+    {
+        MarkDeviceDrainQuarantined(dev, pre_bump_token);
+        return false;
+    }
+    if (!acquire_bounded(dev.ep0_in_use))
+    {
+        MarkDeviceDrainQuarantined(dev, pre_bump_token);
+        return false;
+    }
+    if (!acquire_bounded(dev.int_out_busy))
+    {
+        __atomic_store_n(&dev.ep0_in_use, 0u, __ATOMIC_RELEASE);
+        MarkDeviceDrainQuarantined(dev, pre_bump_token);
+        return false;
+    }
+    // The HID poll task holds hid_busy across one report hand-off and TRB
+    // re-queue (HidConsumerClaim). `gone` and the new generation are
+    // already published, so once we own it no later claim on this
+    // incarnation succeeds.
+    if (!acquire_bounded(dev.hid_busy))
+    {
+        __atomic_store_n(&dev.int_out_busy, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&dev.ep0_in_use, 0u, __ATOMIC_RELEASE);
+        MarkDeviceDrainQuarantined(dev, pre_bump_token);
+        return false;
+    }
+    return true;
+}
+
+bool DrainAndHoldConsumers(DeviceState& dev, u64 detached_token_override = 0u)
+{
+    return DrainAndHoldConsumersImpl(dev, /*allow_quarantined=*/false, /*non_blocking=*/false, detached_token_override);
+}
+
+void FinalizeDrainedDeviceReset(DeviceState& dev, bool keep_gone, mm::PhysAddr (*out_pages)[kMaxDevicePages],
+                                u32* out_page_count)
+{
+    // Collect DMA pages STRICTLY AFTER every in-flight consumer has exited and
+    // while kDeviceOpClosing + ep0/int_out/hid locks prevent any concurrent
+    // Configure*Endpoint from publishing a new ring.
+    if (out_pages != nullptr && out_page_count != nullptr)
+        *out_page_count = CollectDevicePages(dev, *out_pages);
+    {
+        XhciSpinLockGuard guard(dev.bulk_in_lock);
+        dev.bulk_in_ready = false;
+        dev.bulk_in_ring = nullptr;
+        dev.bulk_in_ring_slots = 0;
+    }
+    {
+        XhciSpinLockGuard guard(dev.bulk_out_lock);
+        dev.bulk_out_ready = false;
+        dev.bulk_out_ring = nullptr;
+        dev.bulk_out_ring_slots = 0;
+    }
+    {
+        XhciSpinLockGuard guard(dev.evt_in_lock);
+        dev.evt_in_ready = false;
+        dev.evt_in_ring = nullptr;
+        dev.evt_in_ring_slots = 0;
+    }
+    {
+        XhciSpinLockGuard guard(dev.int_out_lock);
+        dev.int_out_ready = false;
+        dev.int_out_ring = nullptr;
+        dev.int_out_ring_slots = 0;
+        dev.int_out_buf_virt = nullptr;
+        dev.int_out_buf_phys = 0;
+    }
+    __atomic_store_n(&dev.in_use, false, __ATOMIC_RELEASE);
+    ZeroBytes(&dev, __builtin_offsetof(DeviceState, ep0_in_use));
+    if (keep_gone)
+        __atomic_store_n(&dev.gone, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&dev.hid_busy, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&dev.int_out_busy, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&dev.ep0_in_use, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&dev.op_inflight, 0u, __ATOMIC_RELEASE);
+}
+
+bool ResetDeviceStateCollecting(DeviceState& dev, bool keep_gone, mm::PhysAddr (*out_pages)[kMaxDevicePages],
+                                u32* out_page_count, u64 detached_token_override = 0u)
+{
+    if (!DrainAndHoldConsumers(dev, detached_token_override))
+        return false;
+    FinalizeDrainedDeviceReset(dev, keep_gone, out_pages, out_page_count);
+    return true;
+}
+
 constinit u64 g_quarantined_pages = 0;
+constinit u64 g_quarantined_devices = 0;
 
 // A page the controller may still reference (its Disable Slot / Configure
 // Endpoint never completed, or the controller vanished mid-teardown) must
@@ -180,28 +299,116 @@ void QuarantinePages(u32 count, const char* why)
     KLOG_WARN_2V("drivers/usb/xhci", why, "pages", static_cast<u64>(count), "total_quarantined", total);
 }
 
+// Account a timed-out drain WITHOUT walking mutable unlocked endpoint ring
+// fields (a stalled Configure*Endpoint inside DeviceOpScope may still publish
+// a ring address concurrently).
+void QuarantineTimedOutDevice(const char* why)
+{
+    const u64 total = __atomic_add_fetch(&g_quarantined_devices, 1u, __ATOMIC_RELAXED);
+    KLOG_WARN_V("drivers/usb/xhci", why, total);
+}
+
 } // namespace
+
+bool DrainDeviceConsumers(DeviceState& dev)
+{
+    if (!DrainAndHoldConsumers(dev))
+        return false;
+    // All consumers exited while gone=true, bumped device_gen, and
+    // kDeviceOpClosing stay latched so no new consumer can enter. Release the
+    // busy flags so TeardownDeviceState -> ResetDeviceStateCollecting can
+    // finalize cleanly after Disable Slot and class detach callbacks run.
+    __atomic_store_n(&dev.hid_busy, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&dev.int_out_busy, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&dev.ep0_in_use, 0u, __ATOMIC_RELEASE);
+    return true;
+}
+
+bool ResetDeviceState(DeviceState& dev, bool keep_gone)
+{
+    return ResetDeviceStateCollecting(dev, keep_gone, nullptr, nullptr);
+}
+
+bool HidConsumerClaim(DeviceState& dev, u32 expected_gen)
+{
+    // Try once: the only other holder is ResetDeviceState, and a record
+    // under reset is a dying (or not yet live) incarnation whose
+    // completion must be dropped anyway.
+    if (__atomic_exchange_n(&dev.hid_busy, 1u, __ATOMIC_ACQUIRE) != 0u)
+        return false;
+    if (!__atomic_load_n(&dev.in_use, __ATOMIC_ACQUIRE) || __atomic_load_n(&dev.gone, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&dev.device_gen, __ATOMIC_ACQUIRE) != expected_gen)
+    {
+        __atomic_store_n(&dev.hid_busy, 0u, __ATOMIC_RELEASE);
+        return false;
+    }
+    return true;
+}
+
+void HidConsumerRelease(DeviceState& dev)
+{
+    __atomic_store_n(&dev.hid_busy, 0u, __ATOMIC_RELEASE);
+}
 
 // Retire a device record. With `dma_released` (the slot was never handed
 // to the controller, or its Disable Slot completed) every DMA page goes
 // back to the frame allocator; otherwise the pages are quarantined.
-void TeardownDeviceState(DeviceState& dev, bool dma_released, bool keep_gone)
+bool TeardownDeviceState(DeviceState& dev, bool dma_released, bool keep_gone, u64 detached_token_override)
 {
-    mm::PhysAddr pages[kMaxDevicePages]; // [0, n) filled below; no aggregate init (no memset in the kernel)
-    const u32 n = CollectDevicePages(dev, pages);
-    // ResetDeviceState publishes `gone` and a new generation, nulls the
-    // bulk / interrupt rings under their locks, drains the EP0 and
-    // interrupt-OUT users (ep0_in_use / int_out_busy) and the HID poll
-    // task (hid_busy, see HidConsumerClaim) before it wipes the record,
-    // so no user of these pages is left when they are freed below.
-    ResetDeviceState(dev, keep_gone);
+    if (IsDeviceDrainQuarantined(dev))
+        return false;
+    mm::PhysAddr pages[kMaxDevicePages]; // [0, n) filled after drain succeeds
+    u32 n = 0u;
+    const bool drained = ResetDeviceStateCollecting(dev, keep_gone, &pages, &n, detached_token_override);
+    if (!drained)
+    {
+        QuarantineTimedOutDevice("device teardown drain timed out - record and DMA pages quarantined");
+        return false;
+    }
     if (!dma_released)
     {
         QuarantinePages(n, "device torn down while the controller may own its DMA pages - quarantined");
-        return;
+        return true;
     }
     for (u32 i = 0u; i < n; ++i)
         mm::FreeFrame(pages[i]);
+    return true;
+}
+
+bool TryReclaimDrainQuarantinedDevice(DeviceState& dev, bool dma_released, bool keep_gone, u64* out_reclaimed_token)
+{
+    if (out_reclaimed_token != nullptr)
+        *out_reclaimed_token = 0u;
+    u32 idx = 0u;
+    if (!DeviceIndexOf(dev, &idx))
+        return false;
+    if (!__atomic_load_n(&g_device_drain_quarantined[idx], __ATOMIC_ACQUIRE))
+        return true;
+    // Non-blocking quiescence check: only reclaim if every stalled consumer
+    // has already exited since the earlier timeout. Never walk mutable ring
+    // fields while any consumer remains inside.
+    if (!DrainAndHoldConsumersImpl(dev, /*allow_quarantined=*/true, /*non_blocking=*/true))
+        return false;
+    const u64 saved_token = __atomic_exchange_n(&g_device_drain_quarantined_token[idx], 0u, __ATOMIC_ACQ_REL);
+    mm::PhysAddr pages[kMaxDevicePages];
+    u32 n = 0u;
+    FinalizeDrainedDeviceReset(dev, keep_gone, &pages, &n);
+    __atomic_store_n(&g_device_drain_quarantined[idx], false, __ATOMIC_RELEASE);
+    if (out_reclaimed_token != nullptr)
+        *out_reclaimed_token = saved_token;
+    if (!dma_released)
+    {
+        QuarantinePages(n, "previously quarantined device quiesced without controller halt - DMA pages quarantined");
+        return true;
+    }
+    for (u32 i = 0u; i < n; ++i)
+        mm::FreeFrame(pages[i]);
+    return true;
+}
+
+u64 XhciQuarantinedDevicesCount()
+{
+    return __atomic_load_n(&g_quarantined_devices, __ATOMIC_ACQUIRE);
 }
 
 namespace
@@ -210,13 +417,12 @@ namespace
 // Park a record whose Address Device timed out or was refused. The
 // controller has seen its device context and the slot is still Enabled,
 // so its pages may be reused only once a Disable Slot for that slot
-// completes. The record stays in_use but `gone`, which hides it from
-// DeviceForSlot, the HID poll task and the class drivers, until
-// DisableSlotAndRetireParked or XhciPortDetach (which finds it by port)
-// tears it down with that Disable Slot's result.
+// completes. Publish `gone` BEFORE `in_use` so live readers never admit it
+// while DisableSlotAndRetireParked or XhciPortDetach still find it.
 void ParkDeviceRecord(DeviceState& dev)
 {
     __atomic_store_n(&dev.gone, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&dev.in_use, true, __ATOMIC_RELEASE);
 }
 
 } // namespace
@@ -230,9 +436,9 @@ bool DisableSlotAndRetireParked(Runtime& rt, u8 slot_id)
     for (u32 i = 0u; i < kMaxDevicesTotal; ++i)
     {
         DeviceState& dev = g_devices[i];
-        if (__atomic_load_n(&dev.in_use, __ATOMIC_ACQUIRE) && XhciIsDeviceGone(dev) && dev.ctrlr_idx == ctrlr_idx &&
-            dev.slot_id == slot_id)
-            TeardownDeviceState(dev, released);
+        if (!IsDeviceDrainQuarantined(dev) && __atomic_load_n(&dev.in_use, __ATOMIC_ACQUIRE) && XhciIsDeviceGone(dev) &&
+            dev.ctrlr_idx == ctrlr_idx && dev.slot_id == slot_id)
+            (void)TeardownDeviceState(dev, released);
     }
     return released;
 }
@@ -241,10 +447,15 @@ DeviceState* AllocDeviceSlot()
 {
     for (u32 i = 0; i < kMaxDevicesTotal; ++i)
     {
-        if (!g_devices[i].in_use)
+        if (!g_devices[i].reserved && !__atomic_load_n(&g_devices[i].in_use, __ATOMIC_ACQUIRE) &&
+            !IsDeviceDrainQuarantined(g_devices[i]))
         {
-            ResetDeviceState(g_devices[i], /*keep_gone=*/false);
-            __atomic_store_n(&g_devices[i].in_use, true, __ATOMIC_RELEASE);
+            if (!ResetDeviceState(g_devices[i], /*keep_gone=*/false))
+                continue;
+            // Reserve the record WITHOUT publishing in_use yet: callers fill
+            // ctrlr_idx / slot_id / port_num / rings first and release-store
+            // in_use once the record is ready.
+            g_devices[i].reserved = true;
             if (i >= g_device_count)
                 g_device_count = i + 1;
             return &g_devices[i];
@@ -431,15 +642,14 @@ bool AddressDeviceWithTopology(Runtime& rt, PortRecord& port, const XhciSlotTopo
     // be 64-byte aligned. One 4 KiB page covers both 32B and 64B
     // contexts with room to spare.
     void* devctx_virt = nullptr;
-    if (!AllocZeroPage(&dev->device_ctx_phys, &devctx_virt) || !XhciPhysAddressAllowed(dev->device_ctx_phys, rt.ac64))
+    if (!AllocZeroPageForAc64(rt.ac64, &dev->device_ctx_phys, &devctx_virt))
     {
         TeardownDeviceState(*dev, /*dma_released=*/true);
         return false;
     }
 
     // Input Context — 1 control + 32 context slots.
-    if (!AllocZeroPage(&dev->input_ctx_phys, &dev->input_ctx_virt) ||
-        !XhciPhysAddressAllowed(dev->input_ctx_phys, rt.ac64))
+    if (!AllocZeroPageForAc64(rt.ac64, &dev->input_ctx_phys, &dev->input_ctx_virt))
     {
         TeardownDeviceState(*dev, /*dma_released=*/true);
         return false;
@@ -447,7 +657,7 @@ bool AddressDeviceWithTopology(Runtime& rt, PortRecord& port, const XhciSlotTopo
 
     // EP0 transfer ring — one page of Trb entries.
     void* ep0_virt = nullptr;
-    if (!AllocZeroPage(&dev->ep0_ring_phys, &ep0_virt) || !XhciPhysAddressAllowed(dev->ep0_ring_phys, rt.ac64))
+    if (!AllocZeroPageForAc64(rt.ac64, &dev->ep0_ring_phys, &ep0_virt))
     {
         TeardownDeviceState(*dev, /*dma_released=*/true);
         return false;
@@ -467,7 +677,7 @@ bool AddressDeviceWithTopology(Runtime& rt, PortRecord& port, const XhciSlotTopo
 
     // Scratch page for descriptor reads.
     void* scratch_virt = nullptr;
-    if (!AllocZeroPage(&dev->scratch_phys, &scratch_virt) || !XhciPhysAddressAllowed(dev->scratch_phys, rt.ac64))
+    if (!AllocZeroPageForAc64(rt.ac64, &dev->scratch_phys, &scratch_virt))
     {
         TeardownDeviceState(*dev, /*dma_released=*/true);
         return false;
@@ -538,6 +748,9 @@ bool AddressDeviceWithTopology(Runtime& rt, PortRecord& port, const XhciSlotTopo
     // field names EP0 (DCI 1). Every later Configure Endpoint must
     // republish at least this much or it would disable EP0.
     dev->ctx_entries_high_water = 1;
+    // Publish the initialized DeviceState record with release ordering now
+    // that ctrlr_idx, slot_id, port_num, speed, rings, and DCBAA are live.
+    __atomic_store_n(&dev->in_use, true, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -549,7 +762,7 @@ bool AddressDevice(Runtime& rt, PortRecord& port)
 
 bool FetchDeviceDescriptor(Runtime& rt, PortRecord& port)
 {
-    DeviceState* dev = DeviceForSlot(port.slot_id);
+    DeviceState* dev = DeviceForControllerSlot(ControllerIndexOf(rt), port.slot_id);
     if (dev == nullptr)
         return false;
 
@@ -568,9 +781,9 @@ bool FetchDeviceDescriptor(Runtime& rt, PortRecord& port)
     port.device_subclass = d[5];
     port.device_protocol = d[6];
     port.descriptor_ok = true;
-    dev->dev_class = port.device_class;
-    dev->dev_subclass = port.device_subclass;
-    dev->dev_protocol = port.device_protocol;
+    __atomic_store_n(&dev->dev_class, port.device_class, __ATOMIC_RELEASE);
+    __atomic_store_n(&dev->dev_subclass, port.device_subclass, __ATOMIC_RELEASE);
+    __atomic_store_n(&dev->dev_protocol, port.device_protocol, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -581,7 +794,7 @@ bool FetchDeviceDescriptor(Runtime& rt, PortRecord& port)
 // populated with hid_* fields.
 bool FetchAndParseConfig(Runtime& rt, PortRecord& port)
 {
-    DeviceState* dev = DeviceForSlot(port.slot_id);
+    DeviceState* dev = DeviceForControllerSlot(ControllerIndexOf(rt), port.slot_id);
     if (dev == nullptr)
         return false;
 
@@ -613,8 +826,11 @@ bool FetchAndParseConfig(Runtime& rt, PortRecord& port)
     (void)UsbAudioAttachFromConfig(port.slot_id, dev->scratch_virt, want);
 
     // Record Mass Storage Class (Bulk-Only Transport) readiness so
-    // interface-level USB flash drives are immediately discoverable by
-    // XhciFindDeviceByClass(0x08, 0x06) and MSC class drivers.
+    // interface-level USB flash drives are discoverable by
+    // XhciFindDeviceByClass(0x08, 0x06). The usb-msc worker
+    // (msc_usb.cpp) binds slots with msc_ready set through
+    // XhciSlotHasMassStorage and re-parses the configuration itself
+    // (it also needs the config value and alternate setting).
     if (ParseConfigForMscBulk(dev->scratch_virt, want, port))
     {
         dev->msc_ready = true;
@@ -623,11 +839,11 @@ bool FetchAndParseConfig(Runtime& rt, PortRecord& port)
         dev->msc_bulk_in_mps = port.msc_bulk_in_mps;
         dev->msc_bulk_out_ep = port.msc_bulk_out_ep;
         dev->msc_bulk_out_mps = port.msc_bulk_out_mps;
-        if (dev->dev_class == 0u)
+        if (__atomic_load_n(&dev->dev_class, __ATOMIC_ACQUIRE) == 0u)
         {
-            dev->dev_class = kIfaceClassMsc;
-            dev->dev_subclass = kIfaceSubclassScsi;
-            dev->dev_protocol = kIfaceProtocolBbb;
+            __atomic_store_n(&dev->dev_subclass, kIfaceSubclassScsi, __ATOMIC_RELEASE);
+            __atomic_store_n(&dev->dev_protocol, kIfaceProtocolBbb, __ATOMIC_RELEASE);
+            __atomic_store_n(&dev->dev_class, kIfaceClassMsc, __ATOMIC_RELEASE);
         }
     }
 
@@ -742,19 +958,15 @@ bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, con
     // to the controller yet, so a failure frees whatever was allocated.
     mm::PhysAddr ring_phys = 0;
     void* ring_virt = nullptr;
-    if (!AllocZeroPage(&ring_phys, &ring_virt) || !XhciPhysAddressAllowed(ring_phys, rt.ac64))
+    if (!AllocZeroPageForAc64(rt.ac64, &ring_phys, &ring_virt))
     {
-        if (ring_phys != 0)
-            mm::FreeFrame(ring_phys);
         return false;
     }
     mm::PhysAddr buf_phys = 0;
     void* buf_virt = nullptr;
-    if (!AllocZeroPage(&buf_phys, &buf_virt) || !XhciPhysAddressAllowed(buf_phys, rt.ac64))
+    if (!AllocZeroPageForAc64(rt.ac64, &buf_phys, &buf_virt))
     {
         mm::FreeFrame(ring_phys);
-        if (buf_phys != 0)
-            mm::FreeFrame(buf_phys);
         return false;
     }
 
@@ -863,7 +1075,7 @@ bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, con
 // primed TRB.
 bool BringUpHidKeyboard(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
 {
-    DeviceState* dev = DeviceForSlot(port.slot_id);
+    DeviceState* dev = DeviceForControllerSlot(ControllerIndexOf(rt), port.slot_id);
     if (dev == nullptr)
         return false;
 
@@ -956,7 +1168,7 @@ bool FetchHidReportDescriptorRaw(Runtime& rt, DeviceState* dev, const HidInterfa
 // cleanly declining unrelated HID interfaces.
 bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
 {
-    DeviceState* dev = DeviceForSlot(port.slot_id);
+    DeviceState* dev = DeviceForControllerSlot(ControllerIndexOf(rt), port.slot_id);
     if (dev == nullptr)
         return false;
 
@@ -1075,11 +1287,18 @@ bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
     // right after its IN TRB is queued would have that Transfer Event
     // stashed away from the poll task, wedging the endpoint. A failed
     // configure just means output reports use HID SET_REPORT on EP0.
+    const u32 dev_gen = __atomic_load_n(&dev->device_gen, __ATOMIC_ACQUIRE);
+    u32 dev_idx = 0u;
+    const u64 dev_token = DeviceIndexOf(*dev, &dev_idx) ? XhciMakeDeviceToken(dev_idx, dev_gen) : 0u;
     u8 rumble_out_ep = 0;
     if (iface.out_ep_addr != 0 && iface.out_ep_max_packet != 0)
     {
         const u8 out_interval = u8(HidXhciInterval(dev->speed, iface.out_ep_interval));
-        if (XhciConfigureInterruptOutEndpoint(dev->slot_id, iface.out_ep_addr, iface.out_ep_max_packet, out_interval))
+        const bool cfg_ok = dev_token != 0u ? XhciConfigureInterruptOutEndpointByToken(
+                                                  dev_token, iface.out_ep_addr, iface.out_ep_max_packet, out_interval)
+                                            : XhciConfigureInterruptOutEndpoint(dev->slot_id, iface.out_ep_addr,
+                                                                                iface.out_ep_max_packet, out_interval);
+        if (cfg_ok)
         {
             rumble_out_ep = iface.out_ep_addr;
         }
@@ -1114,7 +1333,8 @@ bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
     ep->rumble.interface_num = iface.interface_num;
     ep->rumble.int_out_ep = rumble_out_ep;
     ep->rumble.report_id = layout.rumble_present ? layout.rumble_report_id : u8(0);
-    ep->rumble.device_gen = __atomic_load_n(&dev->device_gen, __ATOMIC_ACQUIRE);
+    ep->rumble.device_gen = dev_gen;
+    ep->rumble.device_token = dev_token;
     __atomic_store_n(&ep->rumble.valid, true, __ATOMIC_RELEASE);
     (void)input::GamepadBindRumbleSink(slot, HidGamepadRumbleSink, &ep->rumble);
     arch::SerialWrite("[xhci]   gamepad rumble transport: ");
@@ -1160,10 +1380,8 @@ bool ConfigureHubSlotContext(Runtime& rt, DeviceState* hub_dev, u8 int_ep_addr, 
     if (int_ep_addr != 0u && int_mps != 0u)
     {
         void* ring_virt = nullptr;
-        if (!AllocZeroPage(&ring_phys, &ring_virt) || !XhciPhysAddressAllowed(ring_phys, rt.ac64))
+        if (!AllocZeroPageForAc64(rt.ac64, &ring_phys, &ring_virt))
         {
-            if (ring_phys != 0u)
-                mm::FreeFrame(ring_phys);
             return false;
         }
         ring = static_cast<Trb*>(ring_virt);
@@ -1501,7 +1719,9 @@ void EnumerateHubDownstream(Runtime& rt, ControllerInfo& info, PortRecord& hub_p
         if (child_rec.device_class == kIfaceClassHub && static_cast<u8>(depth + 1u) < kXhciMaxHubDepth)
         {
             ++info.hubs_enumerated;
-            EnumerateHubDownstream(rt, info, child_rec, DeviceForSlot(child_rec.slot_id), static_cast<u8>(depth + 1u));
+            EnumerateHubDownstream(rt, info, child_rec,
+                                   DeviceForControllerSlot(ControllerIndexOf(rt), child_rec.slot_id),
+                                   static_cast<u8>(depth + 1u));
         }
     }
 }
@@ -1522,9 +1742,7 @@ void ClearPortRecord(PortRecord& rec, u8 port_num)
     rec.port_num = port_num;
 }
 
-} // namespace
-
-bool XhciPortDetach(u32 ctrlr_idx, u8 port_num)
+bool XhciPortDetachLocked(u32 ctrlr_idx, u8 port_num)
 {
     using namespace internal;
     if (ctrlr_idx >= g_controller_count || ctrlr_idx >= kMaxControllers)
@@ -1540,8 +1758,8 @@ bool XhciPortDetach(u32 ctrlr_idx, u8 port_num)
     bool slot_disable_failed = false;
     for (u32 i = 0u; i < kMaxDevicesTotal; ++i)
     {
-        if (!__atomic_load_n(&g_devices[i].in_use, __ATOMIC_ACQUIRE) || g_devices[i].ctrlr_idx != ctrlr_idx ||
-            g_devices[i].port_num != port_num)
+        if (IsDeviceDrainQuarantined(g_devices[i]) || !__atomic_load_n(&g_devices[i].in_use, __ATOMIC_ACQUIRE) ||
+            g_devices[i].ctrlr_idx != ctrlr_idx || g_devices[i].port_num != port_num)
             continue;
         any_dev_found = true;
         DeviceState* dev = &g_devices[i];
@@ -1561,10 +1779,24 @@ bool XhciPortDetach(u32 ctrlr_idx, u8 port_num)
         }
         if (slot_id != 0u)
             (void)UsbAudioDetachSlot(slot_id);
-        // The device's DMA pages (and its class drivers' buffers) may be
-        // reused only once the controller has dropped the slot: a slot that
-        // was never enabled, or whose Disable Slot completed. A failed
-        // Disable Slot or a vanished controller quarantines them instead.
+        // Close DeviceOpAcquire* admission and drain all in-flight xHCI
+        // consumers BEFORE issuing Disable Slot. If a pinned caller stalls
+        // past the drain deadline, leave the hardware slot reserved (skip
+        // Disable Slot), request a controller reset, and quarantine the
+        // device/pages so Enable Slot cannot hand the hardware slot to a
+        // replacement while the stalled caller could still issue SubmitCmd.
+        const bool consumers_drained = DrainDeviceConsumers(*dev);
+        if (!consumers_drained)
+        {
+            slot_disable_failed = true;
+            XhciRequestControllerReset("device-op-drain-timeout");
+            (void)CdcEcmDetachDevice(device_token, /*dma_released=*/false);
+            (void)RndisDetachDevice(device_token, /*dma_released=*/false);
+            (void)BtusbDetachDevice(device_token, /*dma_released=*/false);
+            (void)::duetos::drivers::usb::msc::MscDetachDevice(device_token, /*dma_released=*/false);
+            QuarantineTimedOutDevice("device teardown drain timed out - hardware slot and DMA pages quarantined");
+            continue;
+        }
         bool dma_released = (slot_id == 0u);
         if (slot_id != 0u && !XhciIsControllerGone(rt) && rt.cmd_ring != nullptr && slot_id <= rt.max_slots)
         {
@@ -1573,13 +1805,11 @@ bool XhciPortDetach(u32 ctrlr_idx, u8 port_num)
             else
                 slot_disable_failed = true;
         }
-        // Class drivers bound to this exact incarnation stop their workers,
-        // unbind, and release (or quarantine) their buffers before the
-        // record is reset and its slot id can be handed to a new device.
         (void)CdcEcmDetachDevice(device_token, dma_released);
         (void)RndisDetachDevice(device_token, dma_released);
         (void)BtusbDetachDevice(device_token, dma_released);
-        TeardownDeviceState(*dev, dma_released);
+        (void)::duetos::drivers::usb::msc::MscDetachDevice(device_token, dma_released);
+        (void)TeardownDeviceState(*dev, dma_released, /*keep_gone=*/false, device_token);
     }
 
     if (!any_dev_found && !rec.connected && !rec.slot_ok)
@@ -1593,7 +1823,6 @@ bool XhciPortDetach(u32 ctrlr_idx, u8 port_num)
             slot_disable_failed = true;
     }
 
-    // A slot whose Disable Slot failed is still enabled in the controller.
     if (rec.slot_ok && !slot_disable_failed && info.slots_enabled > 0u)
         --info.slots_enabled;
     for (u8 f = 0u; f < rec.hid_iface_count && f < kMaxHidInterfacesPerPort; ++f)
@@ -1611,7 +1840,6 @@ bool XhciPortDetach(u32 ctrlr_idx, u8 port_num)
 
     ClearPortRecord(rec, port_num);
 
-    // Acknowledge PORTSC.CSC without disturbing PED/other RW1C bits.
     if (!XhciIsControllerGone(rt) && rt.op != nullptr)
     {
         const u64 portsc_off = 0x400u + static_cast<u64>(port_num - 1u) * 0x10u;
@@ -1629,7 +1857,7 @@ bool XhciPortDetach(u32 ctrlr_idx, u8 port_num)
     return true;
 }
 
-bool XhciPortReattach(u32 ctrlr_idx, u8 port_num)
+bool XhciPortReattachLocked(u32 ctrlr_idx, u8 port_num)
 {
     using namespace internal;
     if (ctrlr_idx >= g_controller_count || ctrlr_idx >= kMaxControllers)
@@ -1640,6 +1868,10 @@ bool XhciPortReattach(u32 ctrlr_idx, u8 port_num)
     ControllerInfo& info = g_controllers[ctrlr_idx];
     Runtime& rt = g_poll_rt[ctrlr_idx];
     if (!info.init_ok || XhciIsControllerGone(rt) || rt.op == nullptr)
+        return false;
+    // Do not enumerate replacement devices on a controller with a drain-
+    // quarantined slot until controller reset/quiescence settles hardware state.
+    if (ControllerHasDrainQuarantinedDevice(ctrlr_idx))
         return false;
     if (XhciCheckControllerGone(rt, "hotplug-reattach"))
         return false;
@@ -1654,7 +1886,6 @@ bool XhciPortReattach(u32 ctrlr_idx, u8 port_num)
     if ((portsc & kPortScCcs) == 0u)
         return false;
 
-    // Acknowledge CSC before initiating port reset.
     if ((portsc & kPortScCsc) != 0u)
     {
         WriteMmio32(rt.op, portsc_off, (portsc & ~kPortScRw1cMask) | kPortScCsc);
@@ -1669,8 +1900,6 @@ bool XhciPortReattach(u32 ctrlr_idx, u8 port_num)
     PortRecord& rec = info.ports[port_num - 1u];
     ClearPortRecord(rec, port_num);
 
-    // Enable Slot command before marking the port connected so a failed
-    // EnableSlot leaves the port cleanly detached for subsequent hotplug retry.
     const u64 cmd_p = SubmitCmd(rt, kTrbTypeEnableSlot, 0u, 0u, 0u, 0u);
     u32 cs = 0u;
     u8 slot_id = 0u;
@@ -1690,14 +1919,14 @@ bool XhciPortReattach(u32 ctrlr_idx, u8 port_num)
 
     if (!AddressDevice(rt, rec))
     {
-        (void)XhciPortDetach(ctrlr_idx, port_num);
+        (void)XhciPortDetachLocked(ctrlr_idx, port_num);
         return false;
     }
     ++info.devices_addressed;
 
     if (!FetchDeviceDescriptor(rt, rec))
     {
-        (void)XhciPortDetach(ctrlr_idx, port_num);
+        (void)XhciPortDetachLocked(ctrlr_idx, port_num);
         return false;
     }
     ++info.descriptors_fetched;
@@ -1727,7 +1956,7 @@ bool XhciPortReattach(u32 ctrlr_idx, u8 port_num)
     if (rec.device_class == kIfaceClassHub)
     {
         ++info.hubs_enumerated;
-        EnumerateHubDownstream(rt, info, rec, DeviceForSlot(rec.slot_id), /*depth=*/0u);
+        EnumerateHubDownstream(rt, info, rec, DeviceForControllerSlot(ctrlr_idx, rec.slot_id), /*depth=*/0u);
     }
 
     KLOG_INFO_2V("drivers/usb/xhci", "port re-attached online", "port", static_cast<u64>(port_num), "slot",
@@ -1735,9 +1964,35 @@ bool XhciPortReattach(u32 ctrlr_idx, u8 port_num)
     return true;
 }
 
+} // namespace
+
+namespace internal
+{
+
+void XhciResetHotplugPrimed()
+{
+    for (u32 c = 0u; c < kMaxControllers; ++c)
+        g_hotplug_primed[c] = false;
+}
+
+} // namespace internal
+
+bool XhciPortDetach(u32 ctrlr_idx, u8 port_num)
+{
+    internal::XhciLifeLock life;
+    return XhciPortDetachLocked(ctrlr_idx, port_num);
+}
+
+bool XhciPortReattach(u32 ctrlr_idx, u8 port_num)
+{
+    internal::XhciLifeLock life;
+    return XhciPortReattachLocked(ctrlr_idx, port_num);
+}
+
 void XhciHotplugPoll()
 {
     using namespace internal;
+    XhciLifeLock life;
     for (u32 c = 0u; c < g_controller_count && c < kMaxControllers; ++c)
     {
         ControllerInfo& info = g_controllers[c];
@@ -1764,30 +2019,45 @@ void XhciHotplugPoll()
             }
             const PortRecord& rec = info.ports[p];
             const bool had_device = rec.connected || rec.slot_ok;
+            // If XhciHealthPoll() already marked an in-use device record on
+            // this port gone (e.g. disconnect+replug before the first hotplug
+            // poll), never swallow CSC in the first-poll priming branch:
+            // detach the stale incarnation and reattach if CCS is now set.
+            bool any_gone_on_port = false;
+            for (u32 d = 0u; d < kMaxDevicesTotal; ++d)
+            {
+                const DeviceState& dev = g_devices[d];
+                if (!IsDeviceDrainQuarantined(dev) && __atomic_load_n(&dev.in_use, __ATOMIC_ACQUIRE) &&
+                    dev.ctrlr_idx == c && dev.port_num == static_cast<u8>(p + 1u) && XhciIsDeviceGone(dev))
+                {
+                    any_gone_on_port = true;
+                    break;
+                }
+            }
 
-            // On the first hotplug poll after boot, clear any initial power-on
-            // CSC latch on already-enumerated devices without detaching them so
-            // boot-time QEMU USB HID stays completely undisturbed.
-            if (first_poll && had_device && (portsc & kPortScCcs) != 0u)
+            if (first_poll && had_device && (portsc & kPortScCcs) != 0u && !any_gone_on_port)
             {
                 if ((portsc & kPortScCsc) != 0u)
                     WriteMmio32(rt.op, portsc_off, (portsc & ~kPortScRw1cMask) | kPortScCsc);
                 continue;
             }
 
-            const XhciHotplugAction action = XhciEvaluatePortHotplug(had_device, portsc);
+            XhciHotplugAction action = XhciEvaluatePortHotplug(had_device, portsc);
+            if (any_gone_on_port)
+                action =
+                    ((portsc & kPortScCcs) != 0u) ? XhciHotplugAction::DetachThenReattach : XhciHotplugAction::Detach;
             if (action == XhciHotplugAction::Detach)
             {
-                (void)XhciPortDetach(c, static_cast<u8>(p + 1u));
+                (void)XhciPortDetachLocked(c, static_cast<u8>(p + 1u));
             }
             else if (action == XhciHotplugAction::Reattach)
             {
-                (void)XhciPortReattach(c, static_cast<u8>(p + 1u));
+                (void)XhciPortReattachLocked(c, static_cast<u8>(p + 1u));
             }
             else if (action == XhciHotplugAction::DetachThenReattach)
             {
-                (void)XhciPortDetach(c, static_cast<u8>(p + 1u));
-                (void)XhciPortReattach(c, static_cast<u8>(p + 1u));
+                (void)XhciPortDetachLocked(c, static_cast<u8>(p + 1u));
+                (void)XhciPortReattachLocked(c, static_cast<u8>(p + 1u));
             }
             else if ((portsc & kPortScCsc) != 0u)
             {

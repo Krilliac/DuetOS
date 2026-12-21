@@ -426,10 +426,11 @@ void RuntimeCheckerTeardown();
 /// Safe to invoke after late storage bring-up and on scans.
 void RuntimeCheckerCaptureMissingDiskBaselines();
 
-/// Non-blocking variant of RuntimeCheckerCaptureMissingDiskBaselines for the
-/// heartbeat thread right after hotplug polling: skips the capture if an
-/// install window currently holds g_boot_sector_lock instead of stalling the
-/// heartbeat behind block I/O.
+/// Non-blocking try-lock variant of RuntimeCheckerCaptureMissingDiskBaselines
+/// for the heartbeat thread right after hotplug polling: skips the capture if
+/// an install window currently holds g_boot_sector_lock instead of waiting on
+/// the mutex. Note: once the try-lock succeeds, any newly attached whole-disk
+/// LBA 0/1 read performed inside the capture is still synchronous block I/O.
 void RuntimeCheckerTryCaptureMissingDiskBaselines();
 
 /// Run the full battery of checks. Logs each failure via klog at

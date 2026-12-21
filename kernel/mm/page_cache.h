@@ -60,19 +60,22 @@ struct PageCacheFileOps
 
 inline constexpr u64 kPageCacheNameMax = 256;
 
-/// Identity of one backing file. Two opens with equal (dev, ino, gen, name)
-/// share a PageCacheFile. Callers must make the tuple unique per file
-/// incarnation (e.g. dev = backend + volume, ino = inode / MFT record /
-/// directory-slot position, gen = the backend's generation of that object,
+/// Identity of one backing file. Two opens with equal (dev, ino, gen,
+/// block_gen, name) share a PageCacheFile. Callers must make the tuple unique
+/// per file incarnation (e.g. dev = backend + volume, ino = inode / MFT record
+/// / directory-slot position, gen = the backend's generation of that object,
+/// block_gen = pinned block-device generation on DuetFS non-boot mounts,
 /// name = canonical path when the backend has no stable object id). A file
-/// object whose generation moved on is never matched again: it stays alive
-/// only for the mappings that already hold it (retired, never reused).
+/// object whose generation or block generation moved on is never matched again:
+/// it stays alive only for the mappings that already hold it (retired, never
+/// reused).
 struct PageCacheFileIdentity
 {
     u64 dev = 0;
     u64 ino = 0;
     u64 gen = 0;
     const char* name = nullptr; // NUL-terminated, may be empty / nullptr
+    u32 block_gen = 0;          // pinned block-device generation (DuetFS non-boot mounts; 0 = none/boot)
 };
 
 /// Find or create the file object for `id`. Ownership of `ctx` transfers to
@@ -102,6 +105,37 @@ void PageCacheFileRelease(PageCacheFile* file);
 u64 PageCacheFileSize(const PageCacheFile* file);
 bool PageCacheFileWritable(const PageCacheFile* file);
 
+/// Monotonic per-file shrink counter incremented on every shrinking
+/// PageCacheNoteFileTruncate before revoking user mappings. Fault paths read
+/// it lock-free (acquire) to reject frames fetched before a racing truncate.
+u64 PageCacheFileTruncateSeq(const PageCacheFile* file);
+
+/// Callbacks registered by address_space.cpp so shrinking truncates can revoke
+/// past-EOF PTEs without introducing a link dependency from page_cache.cpp to
+/// address_space.cpp or proc/.
+/// Lock contract (preserves strict `as->mutation_lock -> page-cache lock` order):
+/// - `try_retain` runs UNDER the page-cache mutex (`CacheLock`) and MUST be
+///   lock-free / non-blocking (atomic CAS only; never re-enter page_cache or
+///   acquire `as->mutation_lock`). Returns false when the owner is at refcount 0.
+/// - `revoke_past_eof` and `release` run with NO page-cache lock held.
+struct PageCacheMappingCallbacks
+{
+    bool (*try_retain)(void* owner);
+    void (*release)(void* owner);
+    void (*revoke_past_eof)(void* owner, PageCacheFile* file, u64 first_past_eof_page);
+};
+
+/// Install (or clear with nullptr) the mapping revocation callbacks.
+void PageCacheSetMappingCallbacks(const PageCacheMappingCallbacks* callbacks);
+
+/// Record / remove one file-VMA subscription for `owner` (`AddressSpace*`) on
+/// `file` so shrinking truncates know which address spaces hold mappings of
+/// `file`. Subscription counts nest per `(file, owner)`. Returns false on OOM
+/// when growing the subscriber array (incrementing an existing owner never
+/// allocates).
+bool PageCacheSubscribeMapping(PageCacheFile* file, void* owner);
+void PageCacheUnsubscribeMapping(PageCacheFile* file, void* owner);
+
 enum class PageCacheGetStatus : u8
 {
     Ok = 0,
@@ -118,6 +152,19 @@ enum class PageCacheGetStatus : u8
 /// private, already-filled copy). MAP_SHARED callers pass require_cached.
 PageCacheGetStatus PageCacheGetPage(PageCacheFile* file, u64 index, bool require_cached, PhysAddr* out_frame,
                                     bool* out_cached);
+
+/// Same as PageCacheGetPage, also writing the file's `truncate_seq` observed
+/// under the cache lock when the page was confirmed inside EOF (`out_truncate_seq`
+/// may be nullptr). Callers check `PageCacheFileTruncateSeq(file) == seq` under
+/// `as->mutation_lock` before installing the PTE to close the fault/truncate TOCTOU.
+PageCacheGetStatus PageCacheGetPageWithSeq(PageCacheFile* file, u64 index, bool require_cached, PhysAddr* out_frame,
+                                           bool* out_cached, u64* out_truncate_seq);
+
+/// Reclaim every unmapped, non-writeback cached page of `file` lying wholly at
+/// or past `file`'s live EOF. Safe to call from task context with NO
+/// page-cache lock held (used after deferred write-lease or post-fork past-EOF
+/// PTE revocation).
+void PageCacheDropIdlePastEof(PageCacheFile* file);
 
 /// A MAP_SHARED PTE naming `frame` was found hardware-dirty (unmap, msync,
 /// teardown). Marks the cache slot dirty; no-op if `frame` is not cached.
@@ -140,9 +187,11 @@ void PageCacheNoteFileWrite(const PageCacheFileIdentity& id, u64 offset, const v
 /// size change made outside the mappings) of the file named by `id`: set the
 /// cached size to `new_size` and zero every cached byte at or past it, so
 /// mapped readers never see truncated data and a later grow reads zeros.
-/// Pages wholly past the new end lose their dirty state (there is nothing
-/// left to write back); unmapped, idle ones leave the cache. Faults past the
-/// new size report BeyondEof (SIGBUS). No-op when the file is not cached.
+/// When shrinking, bumps `truncate_seq`, revokes still-mapped past-EOF pages
+/// from every subscribed AddressSpace via the registered mapping callbacks
+/// (with no cache lock held, preserving lock order) so subsequent user touches
+/// fault and receive SIGBUS, clears dirty state past the new end, and drops
+/// idle past-EOF cache slots. No-op when the file is not cached.
 void PageCacheNoteFileTruncate(const PageCacheFileIdentity& id, u64 new_size);
 
 /// True while a cached file object exists whose identity has backing class
@@ -161,9 +210,10 @@ struct PageCacheStats
     u64 evictions;
     u64 writebacks;
     u64 writeback_errors;
-    u64 retained_files;      // released files kept for a writeback retry (current)
-    u64 dropped_dirty_pages; // dirty pages lost after the retry budget ran out (gone files excluded)
-    u64 retained_evictions;  // retained files dropped because the backlog caps were hit (total)
+    u64 retained_files;       // released files kept for a writeback retry (current)
+    u64 dropped_dirty_pages;  // dirty pages lost after the retry budget ran out (gone files excluded)
+    u64 retained_evictions;   // retained files dropped because the backlog caps were hit (total)
+    u64 truncate_revocations; // per-owner past-EOF revoke callbacks invoked by shrinking truncates
 };
 PageCacheStats PageCacheStatsRead();
 

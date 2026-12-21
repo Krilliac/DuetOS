@@ -59,6 +59,7 @@
 #include "drivers/video/dnd.h"
 #include "drivers/video/font8x8.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/gui_send_service.h"
 #include "drivers/video/magnifier.h"
 #include "drivers/video/menu.h"
 #include "drivers/video/netpanel.h"
@@ -2909,6 +2910,11 @@ void WindowClose(WindowHandle h)
     if (notify_message_waiters)
     {
         (void)GuiMessagePurgeWindow(owner_pid, owner_tid, public_hwnd);
+        // Cancel any in-flight synchronous SendMessage calls targeting this
+        // exact HWND generation while CompositorLock serializes Begin().
+        // WindowMsgWakeAll() defers the wake until CompositorUnlock().
+        GuiSendServiceWakeAction send_wake{};
+        (void)GuiSendBrokerGlobal().OnWindowClose(owner_pid, owner_tid, public_hwnd, &send_wake);
         // Purge advances the queue epoch even when no message matched. The
         // wake is published only after every raw reference and owner field
         // below has been invalidated.
@@ -3953,6 +3959,10 @@ u32 WindowReapByTask(u64 pid, u64 tid)
     }
     WindowThreadTimerReap(pid, tid);
     (void)GuiMessageReapTask(pid, tid);
+    {
+        GuiSendServiceWakeAction send_wake{};
+        (void)GuiSendBrokerGlobal().OnTaskReap(pid, tid, &send_wake);
+    }
     // Reaping an active-but-empty queue is still a Gone transition.
     WindowMsgWakeAll();
     if (reaped > 0)
@@ -3981,6 +3991,10 @@ u32 WindowReapByOwner(u64 pid)
     }
     WindowThreadTimerReap(pid, 0);
     (void)GuiMessageReapProcess(pid);
+    {
+        GuiSendServiceWakeAction send_wake{};
+        (void)GuiSendBrokerGlobal().OnProcessReap(pid, &send_wake);
+    }
     // A process going away could have been holding a pump open
     // in a sibling thread. Wake any GetMessage blockers so they
     // re-check and either dequeue a pending WM_QUIT or exit
@@ -4021,6 +4035,27 @@ WindowMsgWaitResult WindowMsgWaitIfSequenceUnchangedCancellable(u64 observed_seq
         // The sequence primitive has no timer arm. Fail open to a re-probe if
         // a future scheduler refactor nevertheless surfaces this shared-enum
         // value; sleeping again would be the unsafe choice.
+        return WindowMsgWaitResult::SequenceChanged;
+    }
+    return WindowMsgWaitResult::SequenceChanged;
+}
+
+WindowMsgWaitResult WindowMsgWaitIfSequenceUnchangedTimeoutCancellable(u64 observed_sequence, u64 timeout_ticks)
+{
+    constexpr u64 kSaturated = ~static_cast<u64>(0);
+    if (observed_sequence == kSaturated)
+        return WindowMsgWaitResult::SequenceChanged;
+
+    const sched::WaitQueueBlockResult result = sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(
+        &g_msg_wq, &g_msg_event_sequence, observed_sequence, timeout_ticks);
+    switch (result)
+    {
+    case sched::WaitQueueBlockResult::Woken:
+        return WindowMsgWaitResult::Woken;
+    case sched::WaitQueueBlockResult::Cancelled:
+        return WindowMsgWaitResult::Cancelled;
+    case sched::WaitQueueBlockResult::SequenceChanged:
+    case sched::WaitQueueBlockResult::TimedOut:
         return WindowMsgWaitResult::SequenceChanged;
     }
     return WindowMsgWaitResult::SequenceChanged;

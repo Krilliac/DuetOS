@@ -272,6 +272,7 @@ class VerifyPeExportsTests(unittest.TestCase):
                 "GetOverlappedResult",
                 "GetOverlappedResultEx",
                 "CreateFileA",
+                "ReadDirectoryChangesW",
             ],
         )
 

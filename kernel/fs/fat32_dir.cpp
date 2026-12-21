@@ -438,6 +438,7 @@ bool WalkDirChainFrom(const Volume& v, u32 first_cluster, u64 start_slot, DirVis
             const u64 cluster_lba = u64(v.data_start_sector) + u64(cluster - 2) * u64(v.sectors_per_cluster);
             decoded.slot_pos = Fat32SlotPosition(v, cluster_lba + off / v.bytes_per_sector, off % v.bytes_per_sector);
             decoded.slot_gen = Fat32SlotGeneration(v, decoded.slot_pos);
+            decoded.mount_incarnation = v.mount_incarnation;
 
             if (out_resume_slot != nullptr)
                 *out_resume_slot = step * slots_per_cluster + off / 32u + 1u;
@@ -492,6 +493,8 @@ bool Fat32ListDirByClusterChecked(const Volume* v, u32 first_cluster, DirEntry* 
     if (v == nullptr || out == nullptr || cap == 0)
         return false;
     Fat32VolumeGuard guard(v);
+    if (!VolumeIsLiveLocked(v))
+        return false;
     struct Ctx
     {
         DirEntry* out;
@@ -537,6 +540,8 @@ i64 Fat32ListDirWindow(const Volume* v, u32 first_cluster, u64 start_slot, DirEn
     if (v == nullptr || out == nullptr || cap == 0)
         return -1;
     Fat32VolumeGuard guard(v);
+    if (!VolumeIsLiveLocked(v))
+        return -1;
     struct Ctx
     {
         DirEntry* out;
@@ -567,6 +572,9 @@ const DirEntry* Fat32FindInRoot(const Volume* v, const char* name)
 {
     if (v == nullptr || name == nullptr)
         return nullptr;
+    Fat32VolumeGuard guard(v);
+    if (!VolumeIsLiveLocked(v))
+        return nullptr;
     for (u32 i = 0; i < v->root_entry_count; ++i)
     {
         const DirEntry& e = v->root_entries[i];
@@ -593,6 +601,42 @@ const DirEntry* Fat32FindInRoot(const Volume* v, const char* name)
         }
     }
     return nullptr;
+}
+
+bool Fat32FindInRootCopy(const Volume* v, const char* name, DirEntry* out)
+{
+    if (v == nullptr || name == nullptr || out == nullptr)
+        return false;
+    Fat32VolumeGuard guard(v);
+    if (!VolumeIsLiveLocked(v))
+        return false;
+    for (u32 i = 0; i < v->root_entry_count; ++i)
+    {
+        const DirEntry& e = v->root_entries[i];
+        bool match = true;
+        u32 k = 0;
+        for (; e.name[k] != 0 && name[k] != 0; ++k)
+        {
+            char a = e.name[k];
+            char b = name[k];
+            if (a >= 'a' && a <= 'z')
+                a = static_cast<char>(a - 32);
+            if (b >= 'a' && b <= 'z')
+                b = static_cast<char>(b - 32);
+            if (a != b)
+            {
+                match = false;
+                break;
+            }
+        }
+        if (match && e.name[k] == 0 && name[k] == 0)
+        {
+            CopyEntry(*out, e);
+            out->mount_incarnation = v->mount_incarnation;
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace duetos::fs::fat32

@@ -63,6 +63,7 @@ struct BackingFileIdentity
     u32 volume = 0;
     u64 object = 0;
     u64 generation = 0;
+    u32 block_gen = 0;
 };
 
 inline bool PageCacheBackingIsCached(u8 backing)
@@ -88,13 +89,14 @@ inline u64 NtfsFullMftReference(u64 record, u16 sequence)
     return (record & 0x0000FFFFFFFFFFFFull) | (static_cast<u64>(sequence) << 48);
 }
 
-inline BackingFileIdentity BackingIdentityOf(u8 backing, u32 volume, u64 object, u64 generation)
+inline BackingFileIdentity BackingIdentityOf(u8 backing, u32 volume, u64 object, u64 generation, u32 block_gen = 0)
 {
     BackingFileIdentity id{};
     id.backing = backing;
     id.volume = volume;
     id.object = object;
     id.generation = generation;
+    id.block_gen = block_gen;
     return id;
 }
 
@@ -173,6 +175,7 @@ inline BackingFileIdentity BackingIdentityOfFd(const core::Process::LinuxFd& sna
         break;
     }
     id.generation = snap.vfs_generation;
+    id.block_gen = snap.vfs_block_gen;
     return id;
 }
 
@@ -194,6 +197,10 @@ inline mm::PageCacheFileIdentity PageCacheIdentityFor(const BackingFileIdentity&
         }
         break;
     case core::Process::kLinuxFdBackingDuetFs:
+        id.ino = file.object;
+        id.gen = file.generation;
+        id.block_gen = file.block_gen;
+        break;
     case core::Process::kLinuxFdBackingExt4:
     case core::Process::kLinuxFdBackingNtfs:
         id.ino = file.object;

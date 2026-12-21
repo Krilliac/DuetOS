@@ -27,6 +27,7 @@
 #include "fs/vfs.h"
 #include "mm/paging.h"
 #include "sched/sched.h"
+#include "sync/spinlock.h"
 
 namespace duetos::subsystems::win32
 {
@@ -403,7 +404,22 @@ void DoFileFstat(arch::TrapFrame* frame)
     }
     const u64 handle = frame->rdi;
     u64 size = 0;
-    if (fs::routing::FstatForProcess(proc, handle, &size) != 0)
+    if (handle >= core::Process::kWin32DirBase && handle < core::Process::kWin32DirBase + core::Process::kWin32DirCap)
+    {
+        // Live Win32 directory handles (0xA00..0xA07) are valid targets for
+        // handle-liveness queries (e.g. GetOverlappedResultEx after
+        // ReadDirectoryChangesW) without perturbing the enumeration cursor.
+        const u32 slot = static_cast<u32>(handle - core::Process::kWin32DirBase);
+        const sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_file_lock);
+        const bool live = proc->win32_dirs[slot].in_use && proc->win32_dirs[slot].entries != nullptr;
+        sync::SpinLockRelease(proc->win32_file_lock, flags);
+        if (!live)
+        {
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
+    }
+    else if (fs::routing::FstatForProcess(proc, handle, &size) != 0)
     {
         frame->rax = static_cast<u64>(-1);
         return;

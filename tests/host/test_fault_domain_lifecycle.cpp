@@ -269,6 +269,7 @@ void TestSynchronizedStatusSnapshotsAndModuleRestartProbes()
     // 3. Concurrent writer + reader stress: 1 writer cycling Stop/Start/Restart,
     //    3 readers hammering FaultDomainReadStatus & ModuleStateOf.
     std::atomic<bool> done{false};
+    std::atomic<u32> readers_ready{0u};
     std::atomic<u32> invalid_snapshots{0u};
     std::atomic<u32> total_reads{0u};
 
@@ -279,6 +280,7 @@ void TestSynchronizedStatusSnapshotsAndModuleRestartProbes()
             [&]()
             {
                 u32 prev_restarts = 0u;
+                readers_ready.fetch_add(1u, std::memory_order_release);
                 while (!done.load(std::memory_order_acquire))
                 {
                     FaultDomainStatusSnapshot s{};
@@ -297,12 +299,19 @@ void TestSynchronizedStatusSnapshotsAndModuleRestartProbes()
             });
     }
 
-    for (u32 i = 0; i < 400u; ++i)
+    while (readers_ready.load(std::memory_order_acquire) < 3u)
+        std::this_thread::yield();
+
+    u32 writer_iters = 0u;
+    while (writer_iters < 400u || (total_reads.load(std::memory_order_relaxed) == 0u && writer_iters < 4000u))
     {
         g_now_ticks.fetch_add(10000ull, std::memory_order_relaxed);
         EXPECT_TRUE(bool(ModuleRestart(id)));
         EXPECT_TRUE(bool(ModuleStop(id)));
         EXPECT_TRUE(bool(ModuleStart(id)));
+        ++writer_iters;
+        if (writer_iters >= 400u)
+            std::this_thread::yield();
     }
     done.store(true, std::memory_order_release);
     for (std::thread& r : readers)
@@ -314,7 +323,7 @@ void TestSynchronizedStatusSnapshotsAndModuleRestartProbes()
     EXPECT_TRUE(FaultDomainReadStatus(id, &final_snap));
     EXPECT_TRUE(final_snap.state == ModuleState::Running);
     EXPECT_TRUE(final_snap.alive);
-    EXPECT_EQ(final_snap.restart_count, 401u);
+    EXPECT_EQ(final_snap.restart_count, 1u + writer_iters);
 }
 
 // L17 r5 (B3): Watchdog teardown Busy must restore the pre-tick Running state

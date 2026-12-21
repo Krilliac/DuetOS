@@ -149,6 +149,25 @@ bool Fat32BeginBestEffort(u64)
     return !g_lock_busy;
 }
 void Fat32EndBestEffort() {}
+bool Fat32BeginBestEffortForVolume(const Volume*, u64)
+{
+    return !g_lock_busy;
+}
+void Fat32EndBestEffortForVolume(const Volume*) {}
+Fat32TryStatus Fat32TryAcquireEspVolume(u64, const Volume** out_vol)
+{
+    if (out_vol != nullptr)
+        *out_vol = nullptr;
+    if (g_selected_esp == nullptr)
+        return Fat32TryStatus::None;
+    if (g_lock_busy)
+        return Fat32TryStatus::Busy;
+    if (g_selected_esp->read_only)
+        return Fat32TryStatus::ReadOnly;
+    if (out_vol != nullptr)
+        *out_vol = g_selected_esp;
+    return Fat32TryStatus::Ok;
+}
 } // namespace duetos::fs::fat32
 
 
@@ -223,6 +242,7 @@ bool BootSlotGrubCfgCurrent(const fat32::Volume*, const boot_slot::State& state)
     return env_it != g_files.end() && env_it->second == std::vector<u8>(env, env + sizeof(env));
 }
 #include "w2k_boot_slot_layout_present.inc"
+#include "w2k_boot_slot_layout_present_best_effort.inc"
 } // namespace duetos::fs::installer
 
 namespace duetos::core
@@ -1096,6 +1116,11 @@ void TestUnselectedEspIsNotCharged()
     g_esp.read_only = true;
     fat::g_selected_esp = &g_esp;
     const int unselected_before = duetos::core::g_unselected_warns;
+    // Contended ESP volume lock must retry (false), never block or silently succeed.
+    fat::g_lock_busy = true;
+    EXPECT_FALSE(duetos::core::BootSlotNoVolumeHandled());
+    EXPECT_EQ(duetos::core::g_read_only_warns, 0);
+    fat::g_lock_busy = false;
     EXPECT_TRUE(duetos::core::BootSlotNoVolumeHandled());
     EXPECT_TRUE(duetos::core::BootSlotNoVolumeHandled());
     EXPECT_EQ(duetos::core::g_read_only_warns, 1);

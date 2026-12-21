@@ -60,19 +60,38 @@ static BOOL kernel32_is_file_handle(unsigned long long raw)
     return raw <= 0x7FFFFFFFULL && generation != 0 && tag >= 0x100ULL && tag < 0x110ULL;
 }
 
+static BOOL kernel32_is_dir_handle(unsigned long long raw)
+{
+    return raw >= 0xA00ULL && raw < 0xA08ULL;
+}
+
+static long long kernel32_raw_sys_file_fstat(unsigned long long raw, long long* size_out)
+{
+    long long status;
+    __asm__ volatile("int $0x80"
+                     : "=a"(status)
+                     : "a"((long long)24), /* SYS_FILE_FSTAT */
+                       "D"((long long)raw), "S"((long long)(UINT_PTR)size_out)
+                     : "memory");
+    return status;
+}
+
 static BOOL kernel32_is_live_file_handle(HANDLE handle)
 {
     const unsigned long long raw = (unsigned long long)(UINT_PTR)handle;
     if (!kernel32_is_file_handle(raw))
         return 0;
     long long size = 0;
-    long long status;
-    __asm__ volatile("int $0x80"
-                     : "=a"(status)
-                     : "a"((long long)24), /* SYS_FILE_FSTAT */
-                       "D"((long long)raw), "S"((long long)&size)
-                     : "memory");
-    return status == 0 ? 1 : 0;
+    return kernel32_raw_sys_file_fstat(raw, &size) == 0 ? 1 : 0;
+}
+
+static BOOL kernel32_is_live_overlapped_handle(HANDLE handle)
+{
+    const unsigned long long raw = (unsigned long long)(UINT_PTR)handle;
+    if (!kernel32_is_file_handle(raw) && !kernel32_is_dir_handle(raw))
+        return 0;
+    long long size = 0;
+    return kernel32_raw_sys_file_fstat(raw, &size) == 0 ? 1 : 0;
 }
 
 /* GetFileAttributesA/W live further down — they use SYS_FILE_QUERY_ATTRIBUTES
@@ -595,9 +614,11 @@ static long long kernel32_sock_bind_iocp(unsigned long long sock_idx, HANDLE ioc
     return rv;
 }
 
+#include "kernel32_dir_notify.h"
+
 static void kernel32_event_set_raw(unsigned long long ev_raw)
 {
-    const unsigned long long clean = ev_raw & ~1ULL;
+    const unsigned long long clean = kernel32_unmask_overlapped_event(ev_raw);
     if (clean == 0ULL)
         return;
     long long discard;
@@ -1067,7 +1088,7 @@ __declspec(dllexport) BOOL GetOverlappedResultEx(HANDLE hFile, void* lpOverlappe
         SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if (!kernel32_is_live_file_handle(hFile))
+    if (!kernel32_is_live_overlapped_handle(hFile))
     {
         SetLastError(ERROR_INVALID_HANDLE);
         return 0;
@@ -1079,7 +1100,7 @@ __declspec(dllexport) BOOL GetOverlappedResultEx(HANDLE hFile, void* lpOverlappe
     if (status == STATUS_PENDING)
     {
         const unsigned long long raw_event = win32_overlapped_read_u64(lpOverlapped, OVERLAPPED_OFF_HEVENT);
-        const HANDLE ev = (HANDLE)(UINT_PTR)(raw_event & ~1ULL);
+        const HANDLE ev = (HANDLE)(UINT_PTR)kernel32_unmask_overlapped_event(raw_event);
 
         if (dwMilliseconds == 0u)
         {
@@ -3722,12 +3743,42 @@ static int win32_normalize_create_path_a(const char* raw, char* out, int out_cap
     return kernel32_collapse_dot_segments(out);
 }
 
+static long long kernel32_raw_sys_dir_open(const char* path)
+{
+    long long dir_h = -1;
+    __asm__ volatile("int $0x80"
+                     : "=a"(dir_h)
+                     : "a"((long long)154) /* SYS_DIR_OPEN */, "D"((long long)path)
+                     : "memory");
+    return dir_h;
+}
+
+static HANDLE win32_try_open_dir_backup_semantics(const char* path, int path_len, int had_c_drive, DWORD disposition)
+{
+    if (path_len <= 0)
+        return (HANDLE)(long long)-1;
+    char disk_path[300];
+    int disk_len = 0;
+    if (path[0] != '/')
+        disk_len = kernel32_make_disk0_fallback(path, path_len, disk_path, (int)sizeof(disk_path));
+    else if (had_c_drive && path_len > 1)
+        disk_len = kernel32_make_disk0_fallback(path + 1, path_len - 1, disk_path, (int)sizeof(disk_path));
+    long long dir_h = kernel32_raw_sys_dir_open(path);
+    if (dir_h < 0 && disk_len > 0)
+        dir_h = kernel32_raw_sys_dir_open(disk_path);
+    if (dir_h >= 0)
+    {
+        SetLastError(disposition == 4UL ? ERROR_ALREADY_EXISTS : 0UL);
+        return (HANDLE)dir_h;
+    }
+    return (HANDLE)(long long)-1;
+}
+
 __declspec(dllexport) HANDLE CreateFileA(const char* lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
                                          void* lpSecurityAttributes, DWORD dwCreationDisposition,
                                          DWORD dwFlagsAndAttributes, HANDLE hTemplateFile)
 {
     (void)lpSecurityAttributes;
-    (void)dwFlagsAndAttributes;
     (void)hTemplateFile;
     if (lpFileName == (const char*)0)
     {
@@ -3742,6 +3793,14 @@ __declspec(dllexport) HANDLE CreateFileA(const char* lpFileName, DWORD dwDesired
     {
         SetLastError(ERROR_FILENAME_EXCED_RANGE);
         return (HANDLE)(long long)-1;
+    }
+    /* FILE_FLAG_BACKUP_SEMANTICS (0x02000000): allow opening an existing
+     * directory handle via SYS_DIR_OPEN (154) for ReadDirectoryChangesW. */
+    if ((dwFlagsAndAttributes & 0x02000000UL) != 0UL && (dwCreationDisposition == 3UL || dwCreationDisposition == 4UL))
+    {
+        HANDLE dir_h = win32_try_open_dir_backup_semantics(ascii, j, had_c_drive, dwCreationDisposition);
+        if (dir_h != (HANDLE)(long long)-1)
+            return dir_h;
     }
     HANDLE h = win32_create_file_normalized(ascii, j, dwCreationDisposition, had_c_drive, dwDesiredAccess, dwShareMode);
     if (h != (HANDLE)(long long)-1)
@@ -3967,6 +4026,11 @@ __declspec(dllexport) BOOL SetFilePointerEx(HANDLE h, long long liDistance, long
 
 __declspec(dllexport) BOOL GetFileSizeEx(HANDLE h, long long* lpFileSize)
 {
+    if (kernel32_is_dir_handle((unsigned long long)(UINT_PTR)h))
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
@@ -3983,6 +4047,11 @@ __declspec(dllexport) BOOL GetFileSizeEx(HANDLE h, long long* lpFileSize)
  * high 32 bits via lpFileSizeHigh if non-null. */
 __declspec(dllexport) DWORD GetFileSize(HANDLE h, DWORD* lpFileSizeHigh)
 {
+    if (kernel32_is_dir_handle((unsigned long long)(UINT_PTR)h))
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return 0xFFFFFFFFu; /* INVALID_FILE_SIZE */
+    }
     long long size = 0;
     long long rv;
     __asm__ volatile("int $0x80"
@@ -4077,4 +4146,68 @@ __declspec(dllexport) BOOL SetEndOfFile(HANDLE hFile)
         return 0;
     }
     return 1;
+}
+
+static long long kernel32_raw_sys_dir_notify(unsigned long long handle, unsigned int filter, int watch_subtree,
+                                             void* buf, unsigned int buf_len)
+{
+    long long rv;
+    register long long r10_buf __asm__("r10") = (long long)(UINT_PTR)buf;
+    register long long r8_len __asm__("r8") = (long long)(unsigned long long)buf_len;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)157) /* SYS_DIR_NOTIFY */, "D"((long long)handle),
+                       "S"((long long)(unsigned long long)filter), "d"((long long)(watch_subtree ? 1 : 0)),
+                       "r"(r10_buf), "r"(r8_len)
+                     : "memory");
+    return rv;
+}
+
+static long long kernel32_sys_dir_notify(unsigned long long handle, unsigned int filter, int watch_subtree, void* buf,
+                                         unsigned int buf_len, void* ctx)
+{
+    (void)ctx;
+    return kernel32_raw_sys_dir_notify(handle, filter, watch_subtree, buf, buf_len);
+}
+
+static void kernel32_raw_sys_dir_event_set(unsigned long long event_handle)
+{
+    long long ev_rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(ev_rv)
+                     : "a"((long long)31) /* SYS_EVENT_SET */, "D"((long long)event_handle)
+                     : "memory");
+    (void)ev_rv;
+}
+
+static void kernel32_sys_dir_event_set(unsigned long long event_handle, void* ctx)
+{
+    (void)ctx;
+    kernel32_raw_sys_dir_event_set(event_handle);
+}
+
+static void kernel32_dir_set_last_error(unsigned int err, void* ctx)
+{
+    (void)ctx;
+    SetLastError((DWORD)err);
+}
+
+/* ReadDirectoryChangesW — real directory-change notification backed by
+ * SYS_DIR_NOTIFY (= 157). Replaces the retired kOffPinReturn0 thunk (U14). */
+__declspec(dllexport) BOOL ReadDirectoryChangesW(HANDLE hDirectory, void* lpBuffer, DWORD nBufferLength,
+                                                 BOOL bWatchSubtree, DWORD dwNotifyFilter, DWORD* lpBytesReturned,
+                                                 void* lpOverlapped, FileIoCompletionRoutine_t lpCompletionRoutine)
+{
+    const struct Kernel32DirNotifyOps ops = {
+        &kernel32_sys_dir_notify,
+        &kernel32_sys_dir_event_set,
+        &kernel32_dir_set_last_error,
+        (void*)0,
+    };
+    return kernel32_read_directory_changes_core((unsigned long long)(UINT_PTR)hDirectory, lpBuffer,
+                                                (unsigned int)nBufferLength, bWatchSubtree ? 1 : 0,
+                                                (unsigned int)dwNotifyFilter, (unsigned int*)lpBytesReturned,
+                                                lpOverlapped, (Kernel32DirNotifyCompletionFn)lpCompletionRoutine, &ops)
+               ? 1
+               : 0;
 }

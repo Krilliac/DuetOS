@@ -31,6 +31,7 @@
 #include "mm/page.h"
 #include "sched/sched.h"
 #include "drivers/usb/xhci_internal.h"
+#include "drivers/usb/xhci_ep_recover.h"
 
 #if defined(_MSC_VER)
 #include <atomic>
@@ -91,6 +92,60 @@ void AtomicStoreReleaseBool(bool* ptr, bool value)
     std::atomic_ref<bool>(*ptr).store(value, std::memory_order_release);
 #else
     __atomic_store_n(ptr, value, __ATOMIC_RELEASE);
+#endif
+}
+
+bool AtomicLoadAcquireBool(const bool* ptr)
+{
+#if defined(_MSC_VER)
+    return std::atomic_ref<const bool>(*ptr).load(std::memory_order_acquire);
+#else
+    return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
+#endif
+}
+
+bool AtomicCompareExchangeWeakAcqRelU32(volatile u32* ptr, u32* expected, u32 desired)
+{
+#if defined(_MSC_VER)
+    static_assert(sizeof(long) == sizeof(u32));
+    const long prev = _InterlockedCompareExchange(reinterpret_cast<volatile long*>(ptr), static_cast<long>(desired),
+                                                  static_cast<long>(*expected));
+    if (static_cast<u32>(prev) == *expected)
+        return true;
+    *expected = static_cast<u32>(prev);
+    return false;
+#else
+    return __atomic_compare_exchange_n(ptr, expected, desired, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+#endif
+}
+
+u32 AtomicFetchSubReleaseU32(volatile u32* ptr, u32 delta)
+{
+#if defined(_MSC_VER)
+    static_assert(sizeof(long) == sizeof(u32));
+    return static_cast<u32>(_InterlockedExchangeAdd(reinterpret_cast<volatile long*>(ptr), -static_cast<long>(delta)));
+#else
+    return __atomic_fetch_sub(ptr, delta, __ATOMIC_RELEASE);
+#endif
+}
+
+u32 AtomicFetchOrAcqRelU32(volatile u32* ptr, u32 mask)
+{
+#if defined(_MSC_VER)
+    static_assert(sizeof(long) == sizeof(u32));
+    return static_cast<u32>(_InterlockedOr(reinterpret_cast<volatile long*>(ptr), static_cast<long>(mask)));
+#else
+    return __atomic_fetch_or(ptr, mask, __ATOMIC_ACQ_REL);
+#endif
+}
+
+u32 AtomicFetchAndAcqRelU32(volatile u32* ptr, u32 mask)
+{
+#if defined(_MSC_VER)
+    static_assert(sizeof(long) == sizeof(u32));
+    return static_cast<u32>(_InterlockedAnd(reinterpret_cast<volatile long*>(ptr), static_cast<long>(mask)));
+#else
+    return __atomic_fetch_and(ptr, mask, __ATOMIC_ACQ_REL);
 #endif
 }
 
@@ -161,10 +216,98 @@ DeviceState* DeviceForSlot(u8 slot_id)
 {
     for (u32 i = 0; i < kMaxDevicesTotal; ++i)
     {
-        if (g_devices[i].in_use && !XhciIsDeviceGone(g_devices[i]) && g_devices[i].slot_id == slot_id)
+        if (AtomicLoadAcquireBool(&g_devices[i].in_use) && !XhciIsDeviceGone(g_devices[i]) &&
+            g_devices[i].slot_id == slot_id)
             return &g_devices[i];
     }
     return nullptr;
+}
+
+DeviceState* DeviceForControllerSlot(u32 ctrlr_idx, u8 slot_id)
+{
+    if (slot_id == 0u || ctrlr_idx >= kMaxControllers)
+        return nullptr;
+    for (u32 i = 0; i < kMaxDevicesTotal; ++i)
+    {
+        if (AtomicLoadAcquireBool(&g_devices[i].in_use) && !XhciIsDeviceGone(g_devices[i]) &&
+            g_devices[i].ctrlr_idx == ctrlr_idx && g_devices[i].slot_id == slot_id)
+            return &g_devices[i];
+    }
+    return nullptr;
+}
+
+DeviceState* DeviceForToken(u64 token)
+{
+    if (token == 0)
+        return nullptr;
+    const u32 idx_plus_1 = static_cast<u32>(token >> 32);
+    if (idx_plus_1 == 0 || idx_plus_1 > kMaxDevicesTotal)
+        return nullptr;
+    const u32 idx = idx_plus_1 - 1u;
+    const u32 gen = static_cast<u32>(token & 0xFFFFFFFFu);
+    DeviceState& d = g_devices[idx];
+    if (!AtomicLoadAcquireBool(&d.in_use) || XhciIsDeviceGone(d) || AtomicLoadAcquireU32(&d.device_gen) != gen)
+        return nullptr;
+    if (d.ctrlr_idx >= kMaxControllers || XhciIsControllerGone(g_poll_rt[d.ctrlr_idx]))
+        return nullptr;
+    return &d;
+}
+
+DeviceState* DeviceOpAcquireByToken(u64 token)
+{
+    if (token == 0u)
+        return nullptr;
+    const u32 idx_plus_1 = static_cast<u32>(token >> 32);
+    if (idx_plus_1 == 0u || idx_plus_1 > kMaxDevicesTotal)
+        return nullptr;
+    const u32 idx = idx_plus_1 - 1u;
+    const u32 gen = static_cast<u32>(token & 0xFFFFFFFFu);
+    DeviceState& d = g_devices[idx];
+    u32 cur = AtomicLoadAcquireU32(&d.op_inflight);
+    for (;;)
+    {
+        if ((cur & kDeviceOpClosing) != 0u)
+            return nullptr;
+        if (!AtomicLoadAcquireBool(&d.in_use) || XhciIsDeviceGone(d) || AtomicLoadAcquireU32(&d.device_gen) != gen)
+            return nullptr;
+        if ((cur & ~kDeviceOpClosing) >= (kDeviceOpClosing - 1u))
+            return nullptr;
+        if (AtomicCompareExchangeWeakAcqRelU32(&d.op_inflight, &cur, cur + 1u))
+            break;
+    }
+    if (!AtomicLoadAcquireBool(&d.in_use) || XhciIsDeviceGone(d) || AtomicLoadAcquireU32(&d.device_gen) != gen ||
+        d.ctrlr_idx >= kMaxControllers || XhciIsControllerGone(g_poll_rt[d.ctrlr_idx]))
+    {
+        DeviceOpRelease(d);
+        return nullptr;
+    }
+    return &d;
+}
+
+DeviceState* DeviceOpAcquireBySlot(u8 slot_id)
+{
+    if (slot_id == 0u)
+        return nullptr;
+    for (u32 i = 0; i < kMaxDevicesTotal; ++i)
+    {
+        DeviceState& d = g_devices[i];
+        if (!AtomicLoadAcquireBool(&d.in_use) || XhciIsDeviceGone(d) || d.slot_id != slot_id)
+            continue;
+        const u32 gen = AtomicLoadAcquireU32(&d.device_gen);
+        DeviceState* pinned = DeviceOpAcquireByToken(XhciMakeDeviceToken(i, gen));
+        if (pinned != nullptr)
+        {
+            if (pinned->slot_id == slot_id)
+                return pinned;
+            DeviceOpRelease(*pinned);
+        }
+    }
+    return nullptr;
+}
+
+void DeviceOpRelease(DeviceState& dev)
+{
+    (void)AtomicFetchSubReleaseU32(&dev.op_inflight, 1u);
 }
 
 void XhciMarkDeviceGone(DeviceState& dev, u32 portsc, const char* where)
@@ -261,8 +404,11 @@ u64 HidEnqueueNormalTrb(HidEndpoint* ep, u64 buf_phys, u32 len)
 
 } // namespace internal
 
-bool XhciControlInActual(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf, u16 len,
-                         u16* out_actual)
+namespace
+{
+
+bool ControlInActualForDevice(DeviceState* dev, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf,
+                              u16 len, u16* out_actual)
 {
     if (out_actual != nullptr)
         *out_actual = 0;
@@ -280,13 +426,8 @@ bool XhciControlInActual(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, 
         KLOG_WARN_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ControlIn: null buf with non-zero len");
         return false;
     }
-    DeviceState* dev = DeviceForSlot(slot_id);
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
-    {
-        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ControlIn: unknown slot",
-                     static_cast<u64>(slot_id));
         return false;
-    }
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "control-in"))
         return false;
@@ -300,7 +441,7 @@ bool XhciControlInActual(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, 
     if (!DoControlInActual(rt, dev, bmRequestType, bRequest, wValue, wIndex, len, "user-control-IN", &actual))
     {
         KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ControlIn: DoControlIn failed; slot",
-                     static_cast<u64>(slot_id));
+                     static_cast<u64>(dev->slot_id));
         return false;
     }
     if (buf != nullptr && len > 0)
@@ -318,12 +459,8 @@ bool XhciControlInActual(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, 
     return true;
 }
 
-bool XhciControlIn(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf, u16 len)
-{
-    return XhciControlInActual(slot_id, bmRequestType, bRequest, wValue, wIndex, buf, len, nullptr);
-}
-
-bool XhciControlOut(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, const void* buf, u16 len)
+bool ControlOutForDevice(DeviceState* dev, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, const void* buf,
+                         u16 len)
 {
     if ((bmRequestType & 0x80) != 0 || len > mm::kPageSize)
     {
@@ -339,13 +476,8 @@ bool XhciControlOut(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 w
         KLOG_WARN_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ControlOut: null buf with non-zero len");
         return false;
     }
-    DeviceState* dev = DeviceForSlot(slot_id);
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
-    {
-        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ControlOut: unknown slot",
-                     static_cast<u64>(slot_id));
         return false;
-    }
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "control-out"))
         return false;
@@ -358,28 +490,28 @@ bool XhciControlOut(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 w
     return ControlOutWithData(rt, dev, bmRequestType, bRequest, wValue, wIndex, buf, len, "user-control-OUT");
 }
 
-bool XhciConfigureBulkEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet)
+bool ConfigureBulkEndpointForDevice(DeviceState* dev, u8 ep_addr, u16 max_packet)
 {
     KLOG_TRACE_SCOPE("drivers/usb/xhci", "XhciConfigureBulkEndpoint");
-    DeviceState* dev = DeviceForSlot(slot_id);
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || (ep_addr & 0x0Fu) == 0 || max_packet == 0)
-    {
-        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ConfigureBulkEndpoint: bad slot/ep",
-                     static_cast<u64>(slot_id));
         return false;
-    }
     const bool is_in = (ep_addr & 0x80) != 0;
     if (is_in && dev->bulk_in_ready)
         return ep_addr == dev->bulk_in_ep_addr;
     if (!is_in && dev->bulk_out_ready)
         return ep_addr == dev->bulk_out_ep_addr;
 
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    if (XhciCheckControllerGone(rt, "configure-bulk") || XhciIsDeviceGone(*dev) || dev->input_ctx_virt == nullptr)
+        return false;
+
+    const u8 slot_id = dev->slot_id;
     KLOG_INFO_A2V(::duetos::core::LogArea::USB, "drivers/usb/xhci", "configuring bulk endpoint", "slot",
                   static_cast<u64>(slot_id), "ep", static_cast<u64>(ep_addr));
 
     mm::PhysAddr ring_phys = 0;
     void* ring_virt = nullptr;
-    if (!AllocZeroPage(&ring_phys, &ring_virt))
+    if (!AllocZeroPageForAc64(rt.ac64, &ring_phys, &ring_virt))
     {
         KLOG_ERROR_A(::duetos::core::LogArea::USB, "drivers/usb/xhci",
                      "ConfigureBulkEndpoint: ring page allocation failed");
@@ -398,16 +530,14 @@ bool XhciConfigureBulkEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet)
     const u32 ep_type = is_in ? kEpTypeBulkIn : kEpTypeBulkOut;
     const u32 interval = 0; // bulk endpoints don't use the interval field
 
-    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "configure-bulk"))
     {
         ReleaseFailedRing(ring_phys);
         return false;
     }
-    if (dci > dev->ctx_entries_high_water)
-        dev->ctx_entries_high_water = dci;
+    const u8 next_hw = dci > dev->ctx_entries_high_water ? dci : dev->ctx_entries_high_water;
     BuildConfigureEndpointInputContext(dev->input_ctx_virt, rt.ctx_bytes, dev->port_num, dev->speed, dci, ep_type,
-                                       max_packet, interval, ring_phys, dev->ctx_entries_high_water);
+                                       max_packet, interval, ring_phys, next_hw);
     const u64 cmd_phys = SubmitCmd(rt, kTrbTypeConfigureEndpoint, u32(dev->input_ctx_phys),
                                    u32(dev->input_ctx_phys >> 32), 0, u32(slot_id) << 24);
     if (cmd_phys == 0)
@@ -443,6 +573,7 @@ bool XhciConfigureBulkEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet)
         return false;
     }
 
+    dev->ctx_entries_high_water = next_hw;
     if (is_in)
     {
         XhciSpinLockGuard guard(dev->bulk_in_lock);
@@ -472,21 +603,7 @@ bool XhciConfigureBulkEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet)
     return true;
 }
 
-u64 XhciDeviceToken(u8 slot_id)
-{
-    if (slot_id == 0)
-        return 0;
-    for (u32 i = 0; i < kMaxDevicesTotal; ++i)
-    {
-        const DeviceState& d = g_devices[i];
-        if (!d.in_use || XhciIsDeviceGone(d) || d.slot_id != slot_id)
-            continue;
-        return XhciMakeDeviceToken(i, AtomicLoadAcquireU32(&d.device_gen));
-    }
-    return 0;
-}
-
-u64 XhciBulkSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
+u64 BulkSubmitForDevice(DeviceState* dev, u8 ep_addr, u64 buf_phys, u32 len)
 {
     if (len == 0 || len > kMaxNormalTrbLen || buf_phys == 0)
     {
@@ -494,15 +611,17 @@ u64 XhciBulkSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
                      static_cast<u64>(len));
         return 0;
     }
-    DeviceState* dev = DeviceForSlot(slot_id);
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
-    {
-        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "BulkSubmit: unknown slot",
-                     static_cast<u64>(slot_id));
         return 0;
-    }
     const bool is_in = (ep_addr & 0x80) != 0;
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    if (!XhciPhysRangeAllowed(buf_phys, len, rt.ac64))
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci",
+                     "BulkSubmit: buffer exceeds controller DMA address width, phys", buf_phys);
+        return 0;
+    }
+    const u8 slot_id = dev->slot_id;
     if (XhciCheckControllerGone(rt, "bulk-submit") || rt.db_base == nullptr ||
         (rt.max_slots != 0 && slot_id > rt.max_slots))
         return 0;
@@ -544,9 +663,8 @@ u64 XhciBulkSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
     return trb_phys;
 }
 
-bool XhciBulkPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us)
+bool BulkPollForDevice(DeviceState* dev, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us)
 {
-    DeviceState* dev = DeviceForSlot(slot_id);
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || trb_phys == 0)
     {
         KLOG_WARN_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "BulkPoll: unknown slot or null trb");
@@ -599,6 +717,220 @@ bool XhciBulkPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 time
     return false;
 }
 
+} // namespace
+
+bool XhciControlInActual(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf, u16 len,
+                         u16* out_actual)
+{
+    if (out_actual != nullptr)
+        *out_actual = 0;
+    if ((bmRequestType & 0x80) == 0 || len > mm::kPageSize)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ControlIn: bad direction or oversize, len",
+                     static_cast<u64>(len));
+        return false;
+    }
+    if (buf == nullptr && len > 0)
+    {
+        KLOG_WARN_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ControlIn: null buf with non-zero len");
+        return false;
+    }
+    DeviceOpScope pin(DeviceOpAcquireBySlot(slot_id));
+    DeviceState* dev = pin.Get();
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ControlIn: unknown slot",
+                     static_cast<u64>(slot_id));
+        return false;
+    }
+    return ControlInActualForDevice(dev, bmRequestType, bRequest, wValue, wIndex, buf, len, out_actual);
+}
+
+bool XhciControlIn(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf, u16 len)
+{
+    return XhciControlInActual(slot_id, bmRequestType, bRequest, wValue, wIndex, buf, len, nullptr);
+}
+
+bool XhciControlOut(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, const void* buf, u16 len)
+{
+    if ((bmRequestType & 0x80) != 0 || len > mm::kPageSize)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ControlOut: bad direction or oversize, len",
+                     static_cast<u64>(len));
+        return false;
+    }
+    if (buf == nullptr && len > 0)
+    {
+        KLOG_WARN_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ControlOut: null buf with non-zero len");
+        return false;
+    }
+    DeviceOpScope pin(DeviceOpAcquireBySlot(slot_id));
+    DeviceState* dev = pin.Get();
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ControlOut: unknown slot",
+                     static_cast<u64>(slot_id));
+        return false;
+    }
+    return ControlOutForDevice(dev, bmRequestType, bRequest, wValue, wIndex, buf, len);
+}
+
+bool XhciConfigureBulkEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet)
+{
+    DeviceOpScope pin(DeviceOpAcquireBySlot(slot_id));
+    DeviceState* dev = pin.Get();
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || (ep_addr & 0x0Fu) == 0 || max_packet == 0)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ConfigureBulkEndpoint: bad slot/ep",
+                     static_cast<u64>(slot_id));
+        return false;
+    }
+    return ConfigureBulkEndpointForDevice(dev, ep_addr, max_packet);
+}
+
+u64 XhciDeviceToken(u8 slot_id)
+{
+    if (slot_id == 0)
+        return 0;
+    for (u32 i = 0; i < kMaxDevicesTotal; ++i)
+    {
+        const DeviceState& d = g_devices[i];
+        if (!d.in_use || XhciIsDeviceGone(d) || d.slot_id != slot_id)
+            continue;
+        return XhciMakeDeviceToken(i, AtomicLoadAcquireU32(&d.device_gen));
+    }
+    return 0;
+}
+
+bool XhciDeviceDetachPending(u64 token)
+{
+    if (token == 0)
+        return false;
+    for (u32 i = 0; i < kMaxDevicesTotal; ++i)
+    {
+        const DeviceState& d = g_devices[i];
+        if (!d.in_use || !XhciIsDeviceGone(d))
+            continue;
+        if (XhciMakeDeviceToken(i, AtomicLoadAcquireU32(&d.device_gen)) != token)
+            continue;
+        return d.ctrlr_idx < kMaxControllers && !XhciIsControllerGone(g_poll_rt[d.ctrlr_idx]);
+    }
+    return false;
+}
+
+bool XhciDeviceIsAlive(u64 token)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    return pin.Get() != nullptr;
+}
+
+u8 XhciDeviceSlotId(u64 token)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    return pin.Get() != nullptr ? pin.Get()->slot_id : 0u;
+}
+
+u8 XhciDeviceSlotSpeed(u64 token)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    return pin.Get() != nullptr ? pin.Get()->speed : 0u;
+}
+
+bool XhciDeviceAllows64BitDma(u64 token)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    const DeviceState* dev = pin.Get();
+    if (dev == nullptr)
+        return false;
+    return g_poll_rt[dev->ctrlr_idx].ac64;
+}
+
+bool XhciDeviceHasMassStorage(u64 token, bool* already_configured, u8* out_slot_id)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    const DeviceState* dev = pin.Get();
+    if (dev == nullptr || !dev->msc_ready)
+        return false;
+    if (already_configured != nullptr)
+        *already_configured = dev->config_set;
+    if (out_slot_id != nullptr)
+        *out_slot_id = dev->slot_id;
+    return true;
+}
+
+bool XhciSlotHasMassStorage(u8 slot_id, bool* already_configured)
+{
+    DeviceOpScope pin(DeviceOpAcquireBySlot(slot_id));
+    const DeviceState* dev = pin.Get();
+    if (dev == nullptr || !dev->msc_ready)
+        return false;
+    if (already_configured != nullptr)
+        *already_configured = dev->config_set;
+    return true;
+}
+
+u64 XhciBulkSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
+{
+    if (len == 0 || len > kMaxNormalTrbLen || buf_phys == 0)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "BulkSubmit: invalid buf/len, len",
+                     static_cast<u64>(len));
+        return 0;
+    }
+    DeviceOpScope pin(DeviceOpAcquireBySlot(slot_id));
+    DeviceState* dev = pin.Get();
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "BulkSubmit: unknown slot",
+                     static_cast<u64>(slot_id));
+        return 0;
+    }
+    return BulkSubmitForDevice(dev, ep_addr, buf_phys, len);
+}
+
+bool XhciBulkPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us)
+{
+    DeviceOpScope pin(DeviceOpAcquireBySlot(slot_id));
+    return BulkPollForDevice(pin.Get(), ep_addr, trb_phys, out_bytes, timeout_us);
+}
+
+bool XhciControlInActualByToken(u64 token, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf, u16 len,
+                                u16* out_actual)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    return ControlInActualForDevice(pin.Get(), bmRequestType, bRequest, wValue, wIndex, buf, len, out_actual);
+}
+
+bool XhciControlInByToken(u64 token, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf, u16 len)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    return ControlInActualForDevice(pin.Get(), bmRequestType, bRequest, wValue, wIndex, buf, len, nullptr);
+}
+
+bool XhciControlOutByToken(u64 token, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, const void* buf, u16 len)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    return ControlOutForDevice(pin.Get(), bmRequestType, bRequest, wValue, wIndex, buf, len);
+}
+
+bool XhciConfigureBulkEndpointByToken(u64 token, u8 ep_addr, u16 max_packet)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    return ConfigureBulkEndpointForDevice(pin.Get(), ep_addr, max_packet);
+}
+
+u64 XhciBulkSubmitByToken(u64 token, u8 ep_addr, u64 buf_phys, u32 len)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    return BulkSubmitForDevice(pin.Get(), ep_addr, buf_phys, len);
+}
+
+bool XhciBulkPollByToken(u64 token, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    return BulkPollForDevice(pin.Get(), ep_addr, trb_phys, out_bytes, timeout_us);
+}
+
 // ---------------------------------------------------------------------
 // Interrupt-IN transfer surface. Structurally identical to the bulk
 // trio (Normal TRBs on a per-endpoint transfer ring drained via the
@@ -609,10 +941,12 @@ bool XhciBulkPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 time
 // once, and so no existing bulk/HID caller is perturbed.
 // ---------------------------------------------------------------------
 
-bool XhciConfigureInterruptInEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u8 xhci_interval)
+namespace
+{
+
+bool ConfigureInterruptInEndpointForDevice(DeviceState* dev, u8 ep_addr, u16 max_packet, u8 xhci_interval)
 {
     KLOG_TRACE_SCOPE("drivers/usb/xhci", "XhciConfigureInterruptInEndpoint");
-    DeviceState* dev = DeviceForSlot(slot_id);
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || (ep_addr & 0x80) == 0 || (ep_addr & 0x0Fu) == 0 ||
         max_packet == 0)
     {
@@ -623,9 +957,14 @@ bool XhciConfigureInterruptInEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u8
     if (dev->evt_in_ready)
         return dev->evt_in_ep_addr == ep_addr;
 
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    if (XhciCheckControllerGone(rt, "configure-intr-in") || XhciIsDeviceGone(*dev) || dev->input_ctx_virt == nullptr)
+        return false;
+    const u8 slot_id = dev->slot_id;
+
     mm::PhysAddr ring_phys = 0;
     void* ring_virt = nullptr;
-    if (!AllocZeroPage(&ring_phys, &ring_virt))
+    if (!AllocZeroPageForAc64(rt.ac64, &ring_phys, &ring_virt))
     {
         KLOG_ERROR_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ConfigureInterruptIn: ring alloc failed");
         return false;
@@ -640,17 +979,14 @@ bool XhciConfigureInterruptInEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u8
     link.control = (kTrbTypeLink << 10) | (1u << 1) | 1u;
 
     const u8 dci = EndpointDci(ep_addr);
-    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "configure-intr-in"))
     {
         ReleaseFailedRing(ring_phys);
         return false;
     }
-    if (dci > dev->ctx_entries_high_water)
-        dev->ctx_entries_high_water = dci;
+    const u8 next_hw = dci > dev->ctx_entries_high_water ? dci : dev->ctx_entries_high_water;
     BuildConfigureEndpointInputContext(dev->input_ctx_virt, rt.ctx_bytes, dev->port_num, dev->speed, dci,
-                                       kEpTypeInterruptIn, max_packet, xhci_interval, ring_phys,
-                                       dev->ctx_entries_high_water);
+                                       kEpTypeInterruptIn, max_packet, xhci_interval, ring_phys, next_hw);
     const u64 cmd_phys = SubmitCmd(rt, kTrbTypeConfigureEndpoint, u32(dev->input_ctx_phys),
                                    u32(dev->input_ctx_phys >> 32), 0, u32(slot_id) << 24);
     if (cmd_phys == 0)
@@ -677,6 +1013,7 @@ bool XhciConfigureInterruptInEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u8
         return false;
     }
 
+    dev->ctx_entries_high_water = next_hw;
     {
         XhciSpinLockGuard guard(dev->evt_in_lock);
         dev->evt_in_ep_addr = ep_addr;
@@ -692,7 +1029,7 @@ bool XhciConfigureInterruptInEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u8
     return true;
 }
 
-u64 XhciInterruptInSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
+u64 InterruptInSubmitForDevice(DeviceState* dev, u8 ep_addr, u64 buf_phys, u32 len)
 {
     if (len == 0 || len > kMaxNormalTrbLen || buf_phys == 0)
     {
@@ -700,14 +1037,16 @@ u64 XhciInterruptInSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
                      static_cast<u64>(len));
         return 0;
     }
-    DeviceState* dev = DeviceForSlot(slot_id);
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
+        return 0;
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    if (!XhciPhysRangeAllowed(buf_phys, len, rt.ac64))
     {
-        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "InterruptInSubmit: unknown slot",
-                     static_cast<u64>(slot_id));
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci",
+                     "InterruptInSubmit: buffer exceeds controller DMA address width, phys", buf_phys);
         return 0;
     }
-    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    const u8 slot_id = dev->slot_id;
     if (XhciCheckControllerGone(rt, "intr-in-submit") || rt.db_base == nullptr ||
         (rt.max_slots != 0 && slot_id > rt.max_slots))
         return 0;
@@ -728,9 +1067,8 @@ u64 XhciInterruptInSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
     return trb_phys;
 }
 
-bool XhciInterruptInPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us)
+bool InterruptInPollForDevice(DeviceState* dev, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us)
 {
-    DeviceState* dev = DeviceForSlot(slot_id);
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || trb_phys == 0 || !dev->evt_in_ready ||
         ep_addr != dev->evt_in_ep_addr)
     {
@@ -772,6 +1110,44 @@ bool XhciInterruptInPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u
     return false;
 }
 
+} // namespace
+
+bool XhciConfigureInterruptInEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u8 xhci_interval)
+{
+    DeviceOpScope pin(DeviceOpAcquireBySlot(slot_id));
+    return ConfigureInterruptInEndpointForDevice(pin.Get(), ep_addr, max_packet, xhci_interval);
+}
+
+bool XhciConfigureInterruptInEndpointByToken(u64 token, u8 ep_addr, u16 max_packet, u8 xhci_interval)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    return ConfigureInterruptInEndpointForDevice(pin.Get(), ep_addr, max_packet, xhci_interval);
+}
+
+u64 XhciInterruptInSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
+{
+    DeviceOpScope pin(DeviceOpAcquireBySlot(slot_id));
+    return InterruptInSubmitForDevice(pin.Get(), ep_addr, buf_phys, len);
+}
+
+u64 XhciInterruptInSubmitByToken(u64 token, u8 ep_addr, u64 buf_phys, u32 len)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    return InterruptInSubmitForDevice(pin.Get(), ep_addr, buf_phys, len);
+}
+
+bool XhciInterruptInPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us)
+{
+    DeviceOpScope pin(DeviceOpAcquireBySlot(slot_id));
+    return InterruptInPollForDevice(pin.Get(), ep_addr, trb_phys, out_bytes, timeout_us);
+}
+
+bool XhciInterruptInPollByToken(u64 token, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    return InterruptInPollForDevice(pin.Get(), ep_addr, trb_phys, out_bytes, timeout_us);
+}
+
 // ---------------------------------------------------------------------
 // Interrupt-OUT transfer surface + HID output reports (gamepad rumble).
 // Same shape as the interrupt-IN trio above -- Normal TRBs on a
@@ -797,14 +1173,10 @@ constexpr u8 kHidReqTypeSetReport = 0x21;
 constexpr u8 kHidReqSetReport = 0x09;
 constexpr u8 kHidReportTypeOutput = 0x02;
 
-} // namespace
-
-bool XhciConfigureInterruptOutEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u8 xhci_interval)
+bool ConfigureInterruptOutEndpointPinned(DeviceState* dev, u8 ep_addr, u16 max_packet, u8 xhci_interval)
 {
-    KLOG_TRACE_SCOPE("drivers/usb/xhci", "XhciConfigureInterruptOutEndpoint");
-    DeviceState* dev = DeviceForSlot(slot_id);
-    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || (ep_addr & 0x80) != 0 || (ep_addr & 0x0Fu) == 0 ||
-        max_packet == 0)
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || dev->slot_id == 0 || (ep_addr & 0x80) != 0 ||
+        (ep_addr & 0x0Fu) == 0 || max_packet == 0)
     {
         KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ConfigureInterruptOut: bad slot/ep",
                      static_cast<u64>(ep_addr));
@@ -813,16 +1185,21 @@ bool XhciConfigureInterruptOutEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u
     if (dev->int_out_ready)
         return dev->int_out_ep_addr == ep_addr;
 
+    const u8 slot_id = dev->slot_id;
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    if (XhciCheckControllerGone(rt, "configure-intr-out") || XhciIsDeviceGone(*dev) || dev->input_ctx_virt == nullptr)
+        return false;
+
     mm::PhysAddr ring_phys = 0;
     void* ring_virt = nullptr;
-    if (!AllocZeroPage(&ring_phys, &ring_virt))
+    if (!AllocZeroPageForAc64(rt.ac64, &ring_phys, &ring_virt))
     {
         KLOG_ERROR_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ConfigureInterruptOut: ring alloc failed");
         return false;
     }
     mm::PhysAddr buf_phys = 0;
     void* buf_virt = nullptr;
-    if (!AllocZeroPage(&buf_phys, &buf_virt))
+    if (!AllocZeroPageForAc64(rt.ac64, &buf_phys, &buf_virt))
     {
         ReleaseFailedRing(ring_phys);
         KLOG_ERROR_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ConfigureInterruptOut: buffer alloc failed");
@@ -838,7 +1215,6 @@ bool XhciConfigureInterruptOutEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u
     link.control = (kTrbTypeLink << 10) | (1u << 1) | 1u;
 
     const u8 dci = EndpointDci(ep_addr);
-    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "configure-intr-out"))
     {
         ReleaseFailedRing(ring_phys);
@@ -896,7 +1272,7 @@ bool XhciConfigureInterruptOutEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u
     return true;
 }
 
-u64 XhciInterruptOutSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
+u64 InterruptOutSubmitPinned(DeviceState* dev, u8 ep_addr, u64 buf_phys, u32 len)
 {
     if (len == 0 || len > kMaxNormalTrbLen || buf_phys == 0)
     {
@@ -904,14 +1280,20 @@ u64 XhciInterruptOutSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
                      static_cast<u64>(len));
         return 0;
     }
-    DeviceState* dev = DeviceForSlot(slot_id);
-    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || dev->slot_id == 0)
     {
-        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "InterruptOutSubmit: unknown slot",
-                     static_cast<u64>(slot_id));
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci",
+                     "InterruptOutSubmit: invalid device/slot for ep, ep_addr", static_cast<u64>(ep_addr));
         return 0;
     }
+    const u8 slot_id = dev->slot_id;
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    if (!XhciPhysRangeAllowed(buf_phys, len, rt.ac64))
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci",
+                     "InterruptOutSubmit: buffer exceeds controller DMA address width, phys", buf_phys);
+        return 0;
+    }
     if (XhciIsDeviceGone(*dev) || XhciCheckControllerGone(rt, "intr-out-submit") || rt.db_base == nullptr ||
         (rt.max_slots != 0 && slot_id > rt.max_slots))
         return 0;
@@ -932,9 +1314,8 @@ u64 XhciInterruptOutSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
     return trb_phys;
 }
 
-bool XhciInterruptOutPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us)
+bool InterruptOutPollPinned(DeviceState* dev, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us)
 {
-    DeviceState* dev = DeviceForSlot(slot_id);
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || trb_phys == 0)
     {
         KLOG_WARN_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "InterruptOutPoll: bad slot/ep/trb");
@@ -985,21 +1366,9 @@ bool XhciInterruptOutPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, 
     return false;
 }
 
-namespace internal
+bool SendHidOutputReportPinned(DeviceState* dev, u64 device_token, u32 expected_gen, u8 iface_num, u8 int_out_ep,
+                               u8 report_id, const u8* data, u32 len)
 {
-
-bool XhciSendHidOutputReportChecked(u8 slot_id, u32 expected_gen, u8 iface_num, u8 int_out_ep, u8 report_id,
-                                    const u8* data, u32 len)
-{
-    if (data == nullptr || len == 0 || len > kXhciMaxHidOutputReportBytes)
-    {
-        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "SendHidOutputReport: bad buf/len, len",
-                     static_cast<u64>(len));
-        return false;
-    }
-    // DeviceForSlot skips gone devices, so a surprise-removed pad fails
-    // here without touching a ring that no longer has hardware behind it.
-    DeviceState* dev = DeviceForSlot(slot_id);
     if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
         return false;
     if (expected_gen != 0 && AtomicLoadAcquireU32(&dev->device_gen) != expected_gen)
@@ -1055,10 +1424,10 @@ bool XhciSendHidOutputReportChecked(u8 slot_id, u32 expected_gen, u8 iface_num, 
             {
                 for (u32 i = 0; i < len; ++i)
                     buf_virt[i] = data[i];
-                const u64 trb_phys = XhciInterruptOutSubmit(slot_id, int_out_ep, buf_phys, len);
+                const u64 trb_phys = InterruptOutSubmitPinned(dev, int_out_ep, buf_phys, len);
                 if (trb_phys == 0)
                     return false;
-                const bool ok = XhciInterruptOutPoll(slot_id, int_out_ep, trb_phys, nullptr, kHidOutputTimeoutUs);
+                const bool ok = InterruptOutPollPinned(dev, int_out_ep, trb_phys, nullptr, kHidOutputTimeoutUs);
                 if (!ok)
                 {
                     // After a timeout the Normal TRB referencing buf_phys may
@@ -1081,16 +1450,94 @@ bool XhciSendHidOutputReportChecked(u8 slot_id, u32 expected_gen, u8 iface_num, 
         return false;
 
     // No interrupt-OUT endpoint (or latched off): HID class SET_REPORT(Output)
-    // on EP0. wValue = report type << 8 | report ID; wIndex = interface number.
-    // The control wait drains the shared event ring and may stash HID
-    // interrupt-IN completions into the side cache; wake HidPollEntry so it
-    // recovers and re-arms all HID endpoints under its single-owner loop.
+    // on EP0 via exact device_token so multi-controller equal-slot setups stay
+    // isolated.
     const bool ok =
-        XhciControlOut(slot_id, kHidReqTypeSetReport, kHidReqSetReport,
-                       u16(u16(u16(kHidReportTypeOutput) << 8) | u16(report_id)), u16(iface_num), data, u16(len));
+        device_token != 0u
+            ? XhciControlOutByToken(device_token, kHidReqTypeSetReport, kHidReqSetReport,
+                                    u16(u16(u16(kHidReportTypeOutput) << 8) | u16(report_id)), u16(iface_num), data,
+                                    u16(len))
+            : XhciControlOut(dev->slot_id, kHidReqTypeSetReport, kHidReqSetReport,
+                             u16(u16(u16(kHidReportTypeOutput) << 8) | u16(report_id)), u16(iface_num), data, u16(len));
     if (g_hid_recover_fn != nullptr)
         g_hid_recover_fn(rt);
     return ok;
+}
+
+} // namespace
+
+bool XhciConfigureInterruptOutEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u8 xhci_interval)
+{
+    KLOG_TRACE_SCOPE("drivers/usb/xhci", "XhciConfigureInterruptOutEndpoint");
+    DeviceOpScope pin(DeviceOpAcquireBySlot(slot_id));
+    return ConfigureInterruptOutEndpointPinned(pin.Get(), ep_addr, max_packet, xhci_interval);
+}
+
+bool XhciConfigureInterruptOutEndpointByToken(u64 token, u8 ep_addr, u16 max_packet, u8 xhci_interval)
+{
+    KLOG_TRACE_SCOPE("drivers/usb/xhci", "XhciConfigureInterruptOutEndpointByToken");
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    return ConfigureInterruptOutEndpointPinned(pin.Get(), ep_addr, max_packet, xhci_interval);
+}
+
+u64 XhciInterruptOutSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
+{
+    DeviceOpScope pin(DeviceOpAcquireBySlot(slot_id));
+    return InterruptOutSubmitPinned(pin.Get(), ep_addr, buf_phys, len);
+}
+
+u64 XhciInterruptOutSubmitByToken(u64 token, u8 ep_addr, u64 buf_phys, u32 len)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    return InterruptOutSubmitPinned(pin.Get(), ep_addr, buf_phys, len);
+}
+
+bool XhciInterruptOutPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us)
+{
+    DeviceOpScope pin(DeviceOpAcquireBySlot(slot_id));
+    return InterruptOutPollPinned(pin.Get(), ep_addr, trb_phys, out_bytes, timeout_us);
+}
+
+bool XhciInterruptOutPollByToken(u64 token, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    return InterruptOutPollPinned(pin.Get(), ep_addr, trb_phys, out_bytes, timeout_us);
+}
+
+namespace internal
+{
+
+bool XhciSendHidOutputReportByToken(u64 device_token, u8 iface_num, u8 int_out_ep, u8 report_id, const u8* data,
+                                    u32 len)
+{
+    if (device_token == 0u || data == nullptr || len == 0 || len > kXhciMaxHidOutputReportBytes)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "SendHidOutputReportByToken: bad args, len",
+                     static_cast<u64>(len));
+        return false;
+    }
+    DeviceOpScope pin(DeviceOpAcquireByToken(device_token));
+    return SendHidOutputReportPinned(pin.Get(), device_token, static_cast<u32>(device_token & 0xFFFFFFFFu), iface_num,
+                                     int_out_ep, report_id, data, len);
+}
+
+bool XhciSendHidOutputReportChecked(u8 slot_id, u32 expected_gen, u8 iface_num, u8 int_out_ep, u8 report_id,
+                                    const u8* data, u32 len)
+{
+    if (data == nullptr || len == 0 || len > kXhciMaxHidOutputReportBytes)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "SendHidOutputReport: bad buf/len, len",
+                     static_cast<u64>(len));
+        return false;
+    }
+    // Pin the device across the HID output operation so teardown cannot free
+    // its staging page or rings while in flight.
+    DeviceOpScope pin(DeviceOpAcquireBySlot(slot_id));
+    DeviceState* dev = pin.Get();
+    if (dev == nullptr)
+        return false;
+    const u64 tok = XhciMakeDeviceToken(static_cast<u32>(dev - g_devices), AtomicLoadAcquireU32(&dev->device_gen));
+    return SendHidOutputReportPinned(dev, tok, expected_gen, iface_num, int_out_ep, report_id, data, len);
 }
 
 } // namespace internal
@@ -1098,6 +1545,180 @@ bool XhciSendHidOutputReportChecked(u8 slot_id, u32 expected_gen, u8 iface_num, 
 bool XhciSendHidOutputReport(u8 slot_id, u8 iface_num, u8 int_out_ep, u8 report_id, const u8* data, u32 len)
 {
     return XhciSendHidOutputReportChecked(slot_id, /*expected_gen=*/0, iface_num, int_out_ep, report_id, data, len);
+}
+
+// ---------------------------------------------------------------------
+// Endpoint reclaim (xhci_ep_recover.h): Stop / Reset Endpoint / Set TR
+// Dequeue for a bulk or interrupt-IN endpoint whose transfer never
+// completed or failed. The one reclaim primitive the class drivers use.
+// ---------------------------------------------------------------------
+
+static_assert(eprecover::kCcSuccess == kCompletionCodeSuccess, "completion code drift");
+
+namespace
+{
+
+struct EpRecoverCtx
+{
+    Runtime* rt;
+    u8 slot_id;
+    u8 dci;
+    u64 dequeue; // SetTrDequeueParam(...)
+};
+
+u32 IssueEpRecoverCmd(void* raw, eprecover::Cmd cmd)
+{
+    auto* c = static_cast<EpRecoverCtx*>(raw);
+    const u32 ids = eprecover::EpCmdControl(c->slot_id, c->dci);
+    u64 cmd_phys = 0;
+    switch (cmd)
+    {
+    case eprecover::Cmd::StopEndpoint:
+        cmd_phys = SubmitCmd(*c->rt, eprecover::kTrbTypeStopEndpoint, 0u, 0u, 0u, ids);
+        break;
+    case eprecover::Cmd::ResetEndpoint:
+        cmd_phys = SubmitCmd(*c->rt, eprecover::kTrbTypeResetEndpoint, 0u, 0u, 0u, ids); // TSP=0
+        break;
+    case eprecover::Cmd::SetTrDequeue:
+        cmd_phys = SubmitCmd(*c->rt, eprecover::kTrbTypeSetTrDequeue, u32(c->dequeue), u32(c->dequeue >> 32), 0u, ids);
+        break;
+    }
+    if (cmd_phys == 0)
+        return eprecover::kCmdNoCompletion;
+    u32 status = 0;
+    u8 slot_out = 0;
+    if (!WaitCmdCompletion(*c->rt, cmd_phys, &status, &slot_out))
+        return eprecover::kCmdNoCompletion;
+    return (status >> 24) & 0xFFu;
+}
+
+// The next TRB the driver will write on the ring carrying `ep_addr`, with
+// the producer cycle bit as DCS: Set TR Dequeue there skips every TD queued
+// before it (the class drivers keep at most one in flight per endpoint).
+bool EndpointRingEnqueue(DeviceState& dev, u8 ep_addr, u64* out_param)
+{
+    if ((ep_addr & 0x80u) != 0)
+    {
+        {
+            XhciSpinLockGuard guard(dev.bulk_in_lock);
+            if (dev.bulk_in_ready && dev.bulk_in_ep_addr == ep_addr)
+            {
+                *out_param =
+                    eprecover::SetTrDequeueParam(dev.bulk_in_ring_phys, dev.bulk_in_ring_idx, dev.bulk_in_ring_cycle);
+                return true;
+            }
+        }
+        XhciSpinLockGuard guard(dev.evt_in_lock);
+        if (dev.evt_in_ready && dev.evt_in_ep_addr == ep_addr)
+        {
+            *out_param = eprecover::SetTrDequeueParam(dev.evt_in_ring_phys, dev.evt_in_ring_idx, dev.evt_in_ring_cycle);
+            return true;
+        }
+        return false;
+    }
+    XhciSpinLockGuard guard(dev.bulk_out_lock);
+    if (!dev.bulk_out_ready || dev.bulk_out_ep_addr != ep_addr)
+        return false;
+    *out_param = eprecover::SetTrDequeueParam(dev.bulk_out_ring_phys, dev.bulk_out_ring_idx, dev.bulk_out_ring_cycle);
+    return true;
+}
+
+bool EndpointRecoverForDevice(DeviceState* dev, u8 ep_addr, u64 stuck_trb, XhciEndpointRecoverResult* out)
+{
+    if (out != nullptr)
+        *out = XhciEndpointRecoverResult{};
+    if (dev == nullptr || (ep_addr & 0x0Fu) == 0 || dev->ctrlr_idx >= kMaxControllers)
+        return false;
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    if (XhciIsControllerGone(rt) || XhciIsDeviceGone(*dev))
+        return false;
+    const u8 slot_id = dev->slot_id;
+    EpRecoverCtx ctx{&rt, slot_id, EndpointDci(ep_addr), 0};
+    if (!EndpointRingEnqueue(*dev, ep_addr, &ctx.dequeue))
+        return false;
+    const u32 dci_bit = (ctx.dci < 32u) ? (1u << ctx.dci) : 0u;
+    const eprecover::Outcome outcome = eprecover::Run(IssueEpRecoverCmd, &ctx);
+    if (!eprecover::Succeeded(outcome))
+    {
+        const bool failed_after_halt_reset = (outcome == eprecover::Outcome::SetDequeueFailedWasHalted);
+        if (failed_after_halt_reset && dci_bit != 0u)
+            (void)AtomicFetchOrAcqRelU32(&dev->ep_halt_clear_pending_mask, dci_bit);
+        if (out != nullptr)
+        {
+            switch (outcome)
+            {
+            case eprecover::Outcome::StopFailed:
+                out->failed_stage = 1;
+                break;
+            case eprecover::Outcome::ResetFailed:
+                out->failed_stage = 2;
+                break;
+            case eprecover::Outcome::SetDequeueFailed:
+            case eprecover::Outcome::SetDequeueFailedWasHalted:
+                out->failed_stage = 3;
+                break;
+            default:
+                out->failed_stage = 0;
+                break;
+            }
+            if (failed_after_halt_reset ||
+                (dci_bit != 0u && (AtomicLoadAcquireU32(&dev->ep_halt_clear_pending_mask) & dci_bit) != 0u))
+            {
+                out->was_halted = true;
+            }
+        }
+        // GAP: a reclaim whose command fails or times out leaves the endpoint
+        // unrecovered (note: SetDequeueFailed can leave it Stopped after Stop
+        // or Reset Endpoint succeeded); callers must keep recovery pending and
+        // retry before submitting another TRB.
+        KLOG_WARN_S("drivers/usb/xhci", "endpoint reclaim failed", "step", eprecover::OutcomeName(outcome));
+        KLOG_DEBUG_V("drivers/usb/xhci", "endpoint reclaim failed, ep", ep_addr);
+        return false;
+    }
+    // Stop Endpoint posts a Stopped event for the in-flight TD (ahead of its
+    // own Command Completion, so it is parked by now), or the TD completed
+    // meanwhile: either event is an orphan.
+    if (stuck_trb != 0)
+        (void)TrbEventCacheTake(stuck_trb, nullptr, nullptr, nullptr);
+    // Stop on an idle endpoint posts Stopped-Length-Invalid at the current
+    // dequeue == the slot the next submit uses; it must not satisfy that poll.
+    (void)TrbEventCacheTake(ctx.dequeue & ~0xFull, nullptr, nullptr, nullptr);
+    const bool halt_clear_needed =
+        (outcome == eprecover::Outcome::ReclaimedWasHalted) ||
+        (dci_bit != 0u && (AtomicLoadAcquireU32(&dev->ep_halt_clear_pending_mask) & dci_bit) != 0u);
+    if (halt_clear_needed)
+    {
+        if (dci_bit != 0u)
+            (void)AtomicFetchOrAcqRelU32(&dev->ep_halt_clear_pending_mask, dci_bit);
+        // USB 2.0 9.4.5: clear the device-side halt and data toggle too.
+        const bool cleared = ControlOutForDevice(dev, /*bmRequestType=*/0x02, /*CLEAR_FEATURE=*/0x01,
+                                                 /*ENDPOINT_HALT=*/0, u16(ep_addr), nullptr, 0);
+        if (cleared && dci_bit != 0u)
+            (void)AtomicFetchAndAcqRelU32(&dev->ep_halt_clear_pending_mask, ~dci_bit);
+        if (!cleared)
+            KLOG_DEBUG_V("drivers/usb/xhci", "CLEAR_FEATURE(ENDPOINT_HALT) failed, ep", ep_addr);
+        if (out != nullptr)
+        {
+            out->was_halted = true;
+            out->device_halt_cleared = cleared;
+        }
+    }
+    KLOG_DEBUG_V("drivers/usb/xhci", "endpoint reclaimed, ep", ep_addr);
+    return true;
+}
+
+} // namespace
+
+bool XhciEndpointRecover(u8 slot_id, u8 ep_addr, u64 stuck_trb, XhciEndpointRecoverResult* out)
+{
+    DeviceOpScope pin(DeviceOpAcquireBySlot(slot_id));
+    return EndpointRecoverForDevice(pin.Get(), ep_addr, stuck_trb, out);
+}
+
+bool XhciEndpointRecoverByToken(u64 token, u8 ep_addr, u64 stuck_trb, XhciEndpointRecoverResult* out)
+{
+    DeviceOpScope pin(DeviceOpAcquireByToken(token));
+    return EndpointRecoverForDevice(pin.Get(), ep_addr, stuck_trb, out);
 }
 
 } // namespace duetos::drivers::usb::xhci

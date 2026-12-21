@@ -288,10 +288,18 @@ void FillStatRaw(u8* out_144, u64 st_ino, u32 st_mode, u64 st_size, u64 st_rdev 
     PutStatU64(out_144, 64, (st_size + 511ull) / 512ull);
 }
 
-void FillStatFromEntry(const fs::fat32::DirEntry& e, u8* out_144)
+// Stable st_dev for FAT32 volumes: vol 0 -> 1, vol 1 -> 2, vol >= 2 -> 16 + vol
+// so multi-volume FAT32 never collides with RamVol (3)..exFAT (8) and agrees
+// with cgroup_linux.cpp::LinuxCgroupBackingToDev.
+u64 Fat32StDevForVolume(u32 vol_idx)
+{
+    return (vol_idx <= 1u) ? (static_cast<u64>(vol_idx) + 1ULL) : (16ULL + static_cast<u64>(vol_idx));
+}
+
+void FillStatFromEntry(const fs::fat32::DirEntry& e, u8* out_144, u32 vol_idx = 0u)
 {
     const u32 mode = (e.attributes & 0x10) ? 0x41EDu : 0x81A4u;
-    FillStatRaw(out_144, e.first_cluster, mode, e.size_bytes, 0, 1);
+    FillStatRaw(out_144, e.first_cluster, mode, e.size_bytes, 0, Fat32StDevForVolume(vol_idx));
     // The on-disk write time is the file's mtime (and, as FAT keeps no change
     // time, its ctime and atime).
     // GAP: ctime and atime mirror the FAT write time.
@@ -780,13 +788,13 @@ i64 StatFat32Path(u8 vol_idx, const char* leaf, u8* out_stat_144)
         return kENOENT;
     if (leaf == nullptr || leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0'))
     {
-        FillStatRaw(out_stat_144, v->root_cluster, 0x41EDu, 0, 0, static_cast<u64>(vol_idx) + 1);
+        FillStatRaw(out_stat_144, v->root_cluster, 0x41EDu, 0, 0, Fat32StDevForVolume(vol_idx));
         return 0;
     }
     fs::fat32::DirEntry entry{};
     if (!fs::fat32::Fat32LookupPath(v, leaf, &entry))
         return kENOENT;
-    FillStatFromEntry(entry, out_stat_144);
+    FillStatFromEntry(entry, out_stat_144, vol_idx);
     return 0;
 }
 
@@ -960,7 +968,12 @@ i64 LinuxResolveReadlink(core::Process* p, const char* path, char* out, u64 cap)
                 core::RecordSandboxDenial(core::kCapFsRead);
                 return kEACCES;
             }
-            fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(vnode.duetfs_block_handle);
+            if (vnode.duetfs_block_handle != fs::duetfs::kBootHandleSentinel && vnode.expected_block_generation == 0u)
+                return kEIO;
+            fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandleForGeneration(vnode.duetfs_block_handle,
+                                                                                   vnode.expected_block_generation);
+            if (dev.read == nullptr)
+                return kEIO;
             usize copied = 0;
             const u32 st = fs::duetfs::duetfs_readlink(&dev, vnode.duetfs_node_id, out, cap > 1 ? cap - 1 : 0, &copied);
             if (st == fs::duetfs::kStatusOk)
@@ -1066,17 +1079,12 @@ i64 LinuxReadRegularVfsBytes(core::Process* p, const core::Process::LinuxFd& sna
 
     case core::Process::kLinuxFdBackingDuetFs:
     {
-        fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(snap.vfs_volume);
+        if (snap.vfs_volume != fs::duetfs::kBootHandleSentinel && snap.vfs_block_gen == 0u)
+            return kEIO;
+        const fs::duetfs::Device dev =
+            fs::duetfs::DeviceForMountHandleForGeneration(snap.vfs_volume, snap.vfs_block_gen);
         if (dev.read == nullptr)
-        {
-            const char* sub = nullptr;
-            const fs::MountEntry* me = fs::VfsMountResolve(snap.path, &sub);
-            if (me == nullptr || me->fs_type != fs::FsType::DuetFs)
-                return kEIO;
-            dev = fs::duetfs::DeviceForMountHandle(me->block_handle);
-            if (dev.read == nullptr)
-                return kEIO;
-        }
+            return kEIO;
         // A retired node id may belong to another file now: never read it.
         if (fs::duetfs::DuetFsNodeGeneration(snap.vfs_volume, snap.first_cluster) != snap.vfs_generation)
             return kEIO;
@@ -1214,7 +1222,8 @@ u32 LinuxDirFdPerm(const core::Process* p, const char* dir_path)
     // The resolve's lookup carried the mode; ask by node id only when it did not.
     const u32 perm = vnode.duetfs_mode_known
                          ? vnode.duetfs_mode
-                         : fs::duetfs::DuetFsNodeModeOr(vnode.duetfs_block_handle, vnode.duetfs_node_id, kDirDefault);
+                         : fs::duetfs::DuetFsNodeModeOr(vnode.duetfs_block_handle, vnode.duetfs_node_id, kDirDefault,
+                                                        vnode.expected_block_generation);
     return perm & fs::duetfs::kModePermMask;
 }
 } // namespace
@@ -1258,11 +1267,12 @@ static bool FillStatFromSnapshotUntimed(core::Process* p, const core::Process::L
             // GAP: an fd whose file was unlinked (its node id retired)
             // reports the default 0644 -- DuetFS frees the node, so the mode
             // is gone; revisit with open-unlinked node retention.
-            const bool live =
-                fs::duetfs::DuetFsNodeGeneration(snap.vfs_volume, snap.first_cluster) == snap.vfs_generation;
-            const u32 perm =
-                live ? fs::duetfs::DuetFsNodeModeOr(snap.vfs_volume, snap.first_cluster, fs::duetfs::kModeDefaultFile)
-                     : fs::duetfs::kModeDefaultFile;
+            const bool pinned_ok = (snap.vfs_volume == fs::duetfs::kBootHandleSentinel) || (snap.vfs_block_gen != 0u);
+            const bool live = pinned_ok && fs::duetfs::DuetFsNodeGeneration(snap.vfs_volume, snap.first_cluster) ==
+                                               snap.vfs_generation;
+            const u32 perm = live ? fs::duetfs::DuetFsNodeModeOr(snap.vfs_volume, snap.first_cluster,
+                                                                 fs::duetfs::kModeDefaultFile, snap.vfs_block_gen)
+                                  : fs::duetfs::kModeDefaultFile;
             FillStatRaw(out_stat_144, snap.first_cluster, 0x8000u | (perm & fs::duetfs::kModePermMask), snap.size, 0,
                         5);
             return true;
@@ -1295,7 +1305,7 @@ static bool FillStatFromSnapshotUntimed(core::Process* p, const core::Process::L
             {
                 e = live;
             }
-            FillStatFromEntry(e, out_stat_144);
+            FillStatFromEntry(e, out_stat_144, snap.vfs_volume);
             return true;
         }
         }
@@ -1485,15 +1495,18 @@ static i64 StatCanonicalPathUntimed(core::Process* p, const char* canon, bool fo
                                      ? vnode.duetfs_mode
                                      : fs::duetfs::DuetFsNodeModeOr(vnode.duetfs_block_handle, vnode.duetfs_node_id,
                                                                     is_dir ? fs::duetfs::kModeDefaultDir
-                                                                           : fs::duetfs::kModeDefaultFile);
+                                                                           : fs::duetfs::kModeDefaultFile,
+                                                                    vnode.expected_block_generation);
                 const u32 mode = (is_dir ? 0x4000u : 0x8000u) | (perm & fs::duetfs::kModePermMask);
                 if (!follow_final_symlink && vnode.duetfs_kind == fs::duetfs::kKindSymlink)
                 {
-                    fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(vnode.duetfs_block_handle);
+                    fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandleForGeneration(
+                        vnode.duetfs_block_handle, vnode.expected_block_generation);
                     char target[256];
                     usize copied = 0;
-                    if (fs::duetfs::duetfs_readlink(&dev, vnode.duetfs_node_id, target, sizeof(target) - 1, &copied) ==
-                        fs::duetfs::kStatusOk)
+                    if (dev.read != nullptr &&
+                        fs::duetfs::duetfs_readlink(&dev, vnode.duetfs_node_id, target, sizeof(target) - 1, &copied) ==
+                            fs::duetfs::kStatusOk)
                     {
                         FillStatRaw(out_stat_144, vnode.duetfs_node_id, 0xA1FFu, copied, 0, 5);
                         return 0;
@@ -1608,14 +1621,17 @@ i64 LinuxDuetFsOpenCreate(core::Process* p, const fs::VfsBackendTarget& mapped, 
         core::RecordSandboxDenial(core::kCapFsWrite);
         return kEACCES;
     }
-    if (const i64 rorc = LinuxDuetFsReadOnlyCreateError(mapped.handle, mapped.backend_path, mapped.read_only, false);
+    if (const i64 rorc = LinuxDuetFsReadOnlyCreateError(mapped.handle, mapped.backend_path, mapped.read_only, false,
+                                                        mapped.expected_block_generation);
         rorc != 0)
         return rorc;
     if (::duetos::security::CanaryCheck(mapped.backend_path, "open-O_CREAT"))
         return kEACCES;
     if (::duetos::security::PersistenceCheck(mapped.backend_path, "open-O_CREAT"))
         return kEACCES;
-    const auto dev = fs::duetfs::DeviceForMountHandle(mapped.handle);
+    if (mapped.handle != fs::duetfs::kBootHandleSentinel && mapped.expected_block_generation == 0u)
+        return kEIO;
+    const auto dev = fs::duetfs::DeviceForMountHandleForGeneration(mapped.handle, mapped.expected_block_generation);
     if (dev.read == nullptr)
         return kEIO;
     u32 new_id = 0;
@@ -1632,6 +1648,7 @@ i64 LinuxDuetFsOpenCreate(core::Process* p, const fs::VfsBackendTarget& mapped, 
         return kEIO;
     vnode->backend = fs::VfsBackend::DuetFs;
     vnode->duetfs_block_handle = mapped.handle;
+    vnode->expected_block_generation = mapped.expected_block_generation;
     vnode->duetfs_node_id = new_id;
     vnode->duetfs_kind = fs::duetfs::kKindFile;
     vnode->duetfs_size_bytes = 0;
@@ -1837,9 +1854,16 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                         return crc;
                     LinuxFileTimesNoteCreate(p, canon, LinuxNowFiletime());
                 }
-                else if ((flags & kO_EXCL) != 0 && (flags & kO_CREAT) != 0)
+                else
                 {
-                    return kEEXIST;
+                    // Reject remount / slot-replacement between VfsMapPathForProcess
+                    // (`mapped`) and VfsResolveForProcess (`vnode`) before applying
+                    // `mapped.read_only` / `mapped.backend_path` checks or O_TRUNC.
+                    if (vnode.duetfs_block_handle != mapped.handle ||
+                        vnode.expected_block_generation != mapped.expected_block_generation)
+                        return kEIO;
+                    if ((flags & kO_EXCL) != 0 && (flags & kO_CREAT) != 0)
+                        return kEEXIST;
                 }
 
                 if (vnode.duetfs_kind == fs::duetfs::kKindDir)
@@ -1868,7 +1892,11 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                     }
                     if (::duetos::security::PersistenceCheck(mapped.backend_path, "open-O_TRUNC"))
                         return kEACCES;
-                    const auto dev = fs::duetfs::DeviceForMountHandle(vnode.duetfs_block_handle);
+                    if (vnode.duetfs_block_handle != fs::duetfs::kBootHandleSentinel &&
+                        vnode.expected_block_generation == 0u)
+                        return kEIO;
+                    const auto dev = fs::duetfs::DeviceForMountHandleForGeneration(vnode.duetfs_block_handle,
+                                                                                   vnode.expected_block_generation);
                     if (dev.read == nullptr)
                         return kEIO;
                     if (dev.read_only != 0)
@@ -1887,15 +1915,20 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                     fs::PageCacheNoteBackingTruncate(
                         fs::BackingIdentityOf(
                             core::Process::kLinuxFdBackingDuetFs, vnode.duetfs_block_handle, vnode.duetfs_node_id,
-                            fs::duetfs::DuetFsNodeGeneration(vnode.duetfs_block_handle, vnode.duetfs_node_id)),
+                            fs::duetfs::DuetFsNodeGeneration(vnode.duetfs_block_handle, vnode.duetfs_node_id),
+                            vnode.expected_block_generation),
                         canon, 0);
                     vnode.duetfs_size_bytes = 0;
                     LinuxFileTimesNoteWrite(p, canon, LinuxNowFiletime());
                 }
+                if (vnode.duetfs_block_handle != fs::duetfs::kBootHandleSentinel &&
+                    vnode.expected_block_generation == 0u)
+                    return kEIO;
                 core::Process::LinuxFd payload{};
                 payload.state = 2;
                 payload.vfs_backing = core::Process::kLinuxFdBackingDuetFs;
                 payload.vfs_volume = vnode.duetfs_block_handle;
+                payload.vfs_block_gen = vnode.expected_block_generation;
                 if (open_canary)
                     payload.flags = core::Process::kLinuxFdFlagCanary;
                 payload.first_cluster = vnode.duetfs_node_id;

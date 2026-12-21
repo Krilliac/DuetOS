@@ -90,8 +90,9 @@ enum class PeContractStatus : u8
     SectionCountZero = 9,
     OptHeaderOutOfBounds = 10,
     SectionOutOfBounds = 11,
-    ImageBaseOutOfRange = 17,
+    ImageBaseOutOfRange = 16,
 };
+static_assert(static_cast<u8>(PeContractStatus::ImageBaseOutOfRange) == 16u);
 
 struct PeParsedImage
 {

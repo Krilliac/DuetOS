@@ -75,6 +75,9 @@ struct HostModel
     u64 next_mmap = 0x50000000ULL;
     u64 unmap_calls = 0;
     u64 protect_calls = 0;
+    u64 no_access_protect_calls = 0;
+    u64 fail_protect_va = 0;
+    u64 fail_no_access_protect_va = 0;
     u64 denials = 0;
     duetos::core::Process* current = nullptr;
     duetos::core::Process* foreign = nullptr;
@@ -218,6 +221,8 @@ Win32VmapTrackedResult Win32VmapProtectTracked(const core::Process* caller, core
 
 u32 Win32ProtFromUserPte(u64 pte)
 {
+    if ((pte & mm::kPageUser) == 0)
+        return 0x01u;
     const bool writable = (pte & mm::kPageWritable) != 0;
     if ((pte & mm::kPageNoExecute) == 0)
         return writable ? 0x40u : 0x20u;
@@ -323,10 +328,17 @@ u64 AddressSpaceProbePteRaw(const AddressSpace* as, u64 virt)
 }
 
 // Mirrors AddressSpaceProtectUserPage's policy core: owned present mapping,
-// the sticky W^X refusal, then the merged-flags update (no COW in the model).
+// not inside an active reservation, the sticky W^X refusal, then merged flags.
 bool AddressSpaceProtectUserPage(AddressSpace* as, u64 virt, u64 new_flags)
 {
     ++g_m.protect_calls;
+    if (g_m.fail_protect_va != 0 && virt == g_m.fail_protect_va)
+        return false;
+    for (const auto& r : g_m.reservations[as])
+    {
+        if (r.active && virt >= r.lo && virt < r.hi)
+            return false;
+    }
     auto& pages = g_m.ptes[as];
     const auto it = pages.find(virt);
     if (it == pages.end())
@@ -334,6 +346,25 @@ bool AddressSpaceProtectUserPage(AddressSpace* as, u64 virt, u64 new_flags)
     if (UserProtectGrantsExecOnEverWritable(it->second, new_flags))
         return false;
     it->second = UserPteMergedFlagsForProtect(it->second, new_flags) | kPagePresent;
+    return true;
+}
+
+bool AddressSpaceProtectUserPageNoAccess(AddressSpace* as, u64 virt)
+{
+    ++g_m.no_access_protect_calls;
+    if (g_m.fail_no_access_protect_va != 0 && virt == g_m.fail_no_access_protect_va)
+        return false;
+    for (const auto& r : g_m.reservations[as])
+    {
+        if (r.active && virt >= r.lo && virt < r.hi)
+            return false;
+    }
+    auto& pages = g_m.ptes[as];
+    const auto it = pages.find(virt);
+    if (it == pages.end())
+        return false;
+    const u64 merged = UserPteMergedFlagsForProtect(it->second, kPagePresent | kPageUser | kPageNoExecute);
+    it->second = UserPteFlagsForNoAccess(merged | kPagePresent);
     return true;
 }
 
@@ -384,6 +415,7 @@ constexpr u64 kStAccessViolation = 0xC0000005ULL;
 constexpr u64 kStInvalidHandle = 0xC0000008ULL;
 constexpr u64 kStInvalidParameter = 0xC000000DULL;
 constexpr u64 kStAccessDenied = 0xC0000022ULL;
+constexpr u64 kStNoMemory = 0xC0000017ULL;
 constexpr u64 kStConflictingAddresses = 0xC0000018ULL;
 constexpr u64 kStProcessIsTerminating = 0xC000010AULL;
 
@@ -567,15 +599,41 @@ void TestAllocateRefusalsAndRollback()
     EXPECT_TRUE(zeroed);
 }
 
-// Item (5) of the reviewed commit claimed untracked SYS_VM_PROTECT allowed
-// RW -> RX. It does not: the sticky ever-writable bit refuses it directly and
-// through an RO hop. What remains is the asymmetry that a never-written page
-// may be allocated or protected executable without kCapJitCode.
+// Untracked W^X + kCapJitCode policy:
+//   - Callers without kCapJitCode cannot allocate or protect untracked pages
+//     executable (0x10 / 0x20), closing the never-writable RO -> RX gap.
+//   - Even with kCapJitCode, sticky kPageUserEverWritable refuses RW -> RX
+//     and RW -> RO -> RX laundering.
+//   - Foreign executable alloc/protect requires kCapJitCode on BOTH caller
+//     and target.
 void TestProtectUntrackedRwToRxRefused()
 {
     g_m.Reset();
     auto tp = MakeProc();
+    auto other = MakeProc();
     g_m.current = tp->proc.get();
+    g_m.foreign = other->proc.get();
+
+    // Without kCapJitCode: executable untracked alloc and RO -> RX protect are
+    // refused with STATUS_ACCESS_DENIED and counted as sandbox denials.
+    u64 rx_denied = 0;
+    EXPECT_EQ(Alloc(kSelf, 0, kPage, 0x20, reinterpret_cast<u64>(&rx_denied)), kStAccessDenied);
+    EXPECT_EQ(Alloc(kSelf, 0, kPage, 0x10, reinterpret_cast<u64>(&rx_denied)), kStAccessDenied);
+    EXPECT_EQ(rx_denied, 0u);
+    EXPECT_EQ(g_m.denials, 2u);
+
+    u64 ro_base = 0;
+    EXPECT_EQ(Alloc(kSelf, 0, kPage, 0x02, reinterpret_cast<u64>(&ro_base)), kStSuccess);
+    g_m.protect_calls = 0;
+    EXPECT_EQ(Protect(kSelf, ro_base, kPage, 0x20, 0), kStAccessDenied);
+    EXPECT_EQ(Protect(kSelf, ro_base, kPage, 0x10, 0), kStAccessDenied);
+    EXPECT_EQ(g_m.protect_calls, 0u);
+    EXPECT_EQ(g_m.denials, 4u);
+    EXPECT_TRUE((mm::AddressSpaceProbePteRaw(&tp->as, ro_base) & mm::kPageNoExecute) != 0);
+
+    // Grant kCapJitCode: sticky ever-writable STILL blocks RW -> RX and
+    // RW -> RO -> RX laundering, while never-writable pages may become RX.
+    g_m.caps[tp->proc.get()].insert(kCapJitCode);
     u64 base = 0;
     EXPECT_EQ(Alloc(kSelf, 0, kPage, 0x04, reinterpret_cast<u64>(&base)), kStSuccess);
     EXPECT_EQ(Protect(kSelf, base, kPage, 0x20 /* PAGE_EXECUTE_READ */, 0), kStInvalidParameter);
@@ -585,9 +643,145 @@ void TestProtectUntrackedRwToRxRefused()
     EXPECT_EQ(old, 0x04u);
     EXPECT_EQ(Protect(kSelf, base, kPage, 0x20, 0), kStInvalidParameter); // RW -> RO -> RX laundering
     EXPECT_TRUE((mm::AddressSpaceProbePteRaw(&tp->as, base) & mm::kPageNoExecute) != 0);
+    EXPECT_EQ(Protect(kSelf, ro_base, kPage, 0x20, reinterpret_cast<u64>(&old)), kStSuccess);
+    EXPECT_EQ(old, 0x02u);
+    EXPECT_EQ(mm::AddressSpaceProbePteRaw(&tp->as, ro_base) & (mm::kPageNoExecute | mm::kPageWritable), 0u);
     u64 rx = 0;
     EXPECT_EQ(Alloc(kSelf, 0, kPage, 0x20, reinterpret_cast<u64>(&rx)), kStSuccess);
     EXPECT_EQ(mm::AddressSpaceProbePteRaw(&tp->as, rx) & (mm::kPageNoExecute | mm::kPageWritable), 0u);
+
+    // Foreign executable alloc/protect: refused if target lacks kCapJitCode
+    // (counted as sandbox denials), permitted when both hold kCapJitCode.
+    g_m.caps[tp->proc.get()].insert(kCapDebug);
+    u64 foreign_ro = 0;
+    EXPECT_EQ(Alloc(kForeignHandle, 0, kPage, 0x02, reinterpret_cast<u64>(&foreign_ro)), kStSuccess);
+    u64 foreign_rx = 0;
+    const u64 denials_before_foreign = g_m.denials;
+    EXPECT_EQ(Alloc(kForeignHandle, 0, kPage, 0x20, reinterpret_cast<u64>(&foreign_rx)), kStAccessDenied);
+    EXPECT_EQ(Protect(kForeignHandle, foreign_ro, kPage, 0x20, 0), kStAccessDenied);
+    EXPECT_EQ(g_m.denials, denials_before_foreign + 2u);
+    EXPECT_TRUE((mm::AddressSpaceProbePteRaw(&other->as, foreign_ro) & mm::kPageNoExecute) != 0);
+    g_m.caps[other->proc.get()].insert(kCapJitCode);
+    EXPECT_EQ(Alloc(kForeignHandle, 0, kPage, 0x20, reinterpret_cast<u64>(&foreign_rx)), kStSuccess);
+    EXPECT_EQ(Protect(kForeignHandle, foreign_ro, kPage, 0x20, 0), kStSuccess);
+    EXPECT_EQ(mm::AddressSpaceProbePteRaw(&other->as, foreign_ro) & (mm::kPageNoExecute | mm::kPageWritable), 0u);
+}
+
+// B6: Multi-page untracked SYS_VM_PROTECT must be atomic against sticky-W^X
+// violations (refusing before writing *user_old or mutating page 0) and must
+// roll back already-mutated pages on mid-loop protect failures.
+void TestProtectUntrackedMultiPageAtomicityAndRollback()
+{
+    g_m.Reset();
+    auto tp = MakeProc();
+    g_m.current = tp->proc.get();
+    g_m.caps[tp->proc.get()].insert(kCapJitCode);
+
+    // 1. Two adjacent pages: page 0 is never-writable RO, page 1 is RW.
+    //    Protecting [page 0, page 1] -> PAGE_EXECUTE_READ (0x20) must fail
+    //    in the preliminary probe without writing *user_old or making page 0 RX.
+    const u64 pair_base = 0x54000000ULL;
+    EXPECT_EQ(Alloc(kSelf, pair_base, kPage, 0x02, 0), kStSuccess);
+    EXPECT_EQ(Alloc(kSelf, pair_base + kPage, kPage, 0x04, 0), kStSuccess);
+    g_m.protect_calls = 0;
+    u32 old_sentinel = 0x5A5A5A5Au;
+    EXPECT_EQ(Protect(kSelf, pair_base, 2 * kPage, 0x20, reinterpret_cast<u64>(&old_sentinel)), kStInvalidParameter);
+    EXPECT_EQ(g_m.protect_calls, 0u);
+    EXPECT_EQ(old_sentinel, 0x5A5A5A5Au);
+    EXPECT_TRUE((mm::AddressSpaceProbePteRaw(&tp->as, pair_base) & mm::kPageNoExecute) != 0);
+    EXPECT_TRUE((mm::AddressSpaceProbePteRaw(&tp->as, pair_base + kPage) & mm::kPageWritable) != 0);
+
+    // 2. Mid-loop protect failure on page 1 (e.g. borrowed mapping) rolls back
+    //    page 0 from RW back to its saved RO protection.
+    const u64 rb_base = 0x55000000ULL;
+    EXPECT_EQ(Alloc(kSelf, rb_base, 2 * kPage, 0x02, 0), kStSuccess);
+    g_m.fail_protect_va = rb_base + kPage;
+    EXPECT_EQ(Protect(kSelf, rb_base, 2 * kPage, 0x04, 0), kStInvalidParameter);
+    g_m.fail_protect_va = 0;
+    EXPECT_EQ(mm::AddressSpaceProbePteRaw(&tp->as, rb_base) & mm::kPageWritable, 0u);
+    EXPECT_TRUE((mm::AddressSpaceProbePteRaw(&tp->as, rb_base) & mm::kPageUser) != 0);
+
+    // 3. Mid-loop protect failure on page 1 rolls back page 0 from RW back to
+    //    its saved PAGE_NOACCESS (!kPageUser) protection.
+    const u64 na_base = 0x56000000ULL;
+    EXPECT_EQ(Alloc(kSelf, na_base, kPage, 0x01, 0), kStSuccess);
+    EXPECT_EQ(Alloc(kSelf, na_base + kPage, kPage, 0x02, 0), kStSuccess);
+    g_m.fail_protect_va = na_base + kPage;
+    EXPECT_EQ(Protect(kSelf, na_base, 2 * kPage, 0x04, 0), kStInvalidParameter);
+    g_m.fail_protect_va = 0;
+    EXPECT_EQ(mm::AddressSpaceProbePteRaw(&tp->as, na_base) & mm::kPageUser, 0u);
+
+    // 4. Unknown upper modifier bits are refused on both ALLOCATE and PROTECT.
+    EXPECT_EQ(Alloc(kSelf, 0, kPage, 0x204, 0), kStInvalidParameter);
+    EXPECT_EQ(Protect(kSelf, rb_base, kPage, 0x204, 0), kStInvalidParameter);
+}
+
+// FL-win32-untracked-noaccess: untracked SYS_VM_ALLOCATE and SYS_VM_PROTECT
+// with PAGE_NOACCESS (0x01) must clear kPageUser via
+// AddressSpaceProtectUserPageNoAccess (not map/protect RO+NX), reject
+// PAGE_GUARD on untracked allocations, unwind cleanly on narrow or out-pointer
+// failures, and preserve sticky kPageUserEverWritable across RW -> NOACCESS -> RX.
+void TestUntrackedPageNoAccessAllocateAndProtect()
+{
+    g_m.Reset();
+    auto tp = MakeProc();
+    g_m.current = tp->proc.get();
+
+    // Untracked SYS_VM_ALLOCATE rejects PAGE_GUARD.
+    EXPECT_EQ(Alloc(kSelf, 0, kPage, 0x104, 0), kStInvalidParameter);
+    EXPECT_TRUE(g_m.ptes[&tp->as].empty());
+
+    // Untracked PAGE_NOACCESS allocation clears kPageUser on every page without
+    // setting kPageUserEverWritable.
+    u64 base = 0;
+    EXPECT_EQ(Alloc(kSelf, 0, 2 * kPage, 0x01, reinterpret_cast<u64>(&base)), kStSuccess);
+    EXPECT_EQ(g_m.no_access_protect_calls, 2u);
+    for (u64 i = 0; i < 2; ++i)
+    {
+        const u64 pte = mm::AddressSpaceProbePteRaw(&tp->as, base + i * kPage);
+        EXPECT_TRUE((pte & mm::kPagePresent) != 0);
+        EXPECT_TRUE((pte & mm::kPageNoExecute) != 0);
+        EXPECT_EQ(pte & mm::kPageUser, 0u);
+        EXPECT_EQ(pte & mm::kPageWritable, 0u);
+        EXPECT_EQ(pte & mm::kPageUserEverWritable, 0u);
+    }
+
+    // Faulting out-pointer on PAGE_NOACCESS alloc unwinds every mapped page.
+    const std::size_t before_fault = g_m.ptes[&tp->as].size();
+    EXPECT_EQ(Alloc(kSelf, 0, 2 * kPage, 0x01, kFaultUserVa), kStAccessViolation);
+    EXPECT_EQ(g_m.ptes[&tp->as].size(), before_fault);
+
+    // Mid-range narrow failure unwinds the entire allocation and never writes *user_out.
+    const u64 fail_hint = 0x58000000ULL;
+    g_m.fail_no_access_protect_va = fail_hint + kPage;
+    u64 out_sentinel = 0xBEEFULL;
+    EXPECT_EQ(Alloc(kSelf, fail_hint, 2 * kPage, 0x01, reinterpret_cast<u64>(&out_sentinel)), kStNoMemory);
+    g_m.fail_no_access_protect_va = 0;
+    EXPECT_EQ(out_sentinel, 0xBEEFULL);
+    EXPECT_FALSE(Mapped(*tp, fail_hint));
+    EXPECT_FALSE(Mapped(*tp, fail_hint + kPage));
+
+    // Re-protect PAGE_NOACCESS -> PAGE_READWRITE reports OldProtect == 0x01,
+    // then PAGE_READWRITE -> PAGE_NOACCESS clears kPageUser while keeping
+    // sticky kPageUserEverWritable so a later RX transition (even with kCapJitCode) fails.
+    u32 old = 0;
+    EXPECT_EQ(Protect(kSelf, base, 2 * kPage, 0x04, reinterpret_cast<u64>(&old)), kStSuccess);
+    EXPECT_EQ(old, 0x01u);
+    EXPECT_TRUE((mm::AddressSpaceProbePteRaw(&tp->as, base) & (mm::kPageUser | mm::kPageWritable)) ==
+                (mm::kPageUser | mm::kPageWritable));
+    EXPECT_EQ(Protect(kSelf, base, 2 * kPage, 0x01, reinterpret_cast<u64>(&old)), kStSuccess);
+    EXPECT_EQ(old, 0x04u);
+    for (u64 i = 0; i < 2; ++i)
+    {
+        const u64 pte = mm::AddressSpaceProbePteRaw(&tp->as, base + i * kPage);
+        EXPECT_TRUE((pte & mm::kPagePresent) != 0);
+        EXPECT_EQ(pte & mm::kPageUser, 0u);
+        EXPECT_EQ(pte & mm::kPageWritable, 0u);
+        EXPECT_TRUE((pte & mm::kPageUserEverWritable) != 0);
+    }
+    g_m.caps[tp->proc.get()].insert(kCapJitCode);
+    EXPECT_EQ(Protect(kSelf, base, 2 * kPage, 0x20, 0), kStInvalidParameter);
+    EXPECT_EQ(mm::AddressSpaceProbePteRaw(&tp->as, base) & mm::kPageUser, 0u);
 }
 
 void TestProtectUntrackedRangeRules()
@@ -668,6 +862,8 @@ int main()
     TestFreeUnalignedBaseCoversTouchedPages();
     TestAllocateRefusalsAndRollback();
     TestProtectUntrackedRwToRxRefused();
+    TestProtectUntrackedMultiPageAtomicityAndRollback();
+    TestUntrackedPageNoAccessAllocateAndProtect();
     TestProtectUntrackedRangeRules();
     TestProtectUntrackedZeroSizeRefused();
     TestProtectTrackedResultsAndForeignCaller();

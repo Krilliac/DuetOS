@@ -911,7 +911,6 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
         p->linux_sigactions[i].restorer_va = 0;
         p->linux_sigactions[i].mask = 0;
     }
-    p->linux_signal_mask = 0;
     __atomic_store_n(&p->linux_pending_signals, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&p->linux_signal_event_sequence, 0, __ATOMIC_RELAXED);
     p->linux_signal_wq.head = nullptr;
@@ -3525,12 +3524,14 @@ void ProcessLinuxRecordThreadExit(Process* process, u32 exit_code)
 }
 
 i64 ProcessLinuxSignalSend(Process* target, const LinuxSigInfo& info, u64 target_tid, bool override_rlimit,
-                           bool* queued_out)
+                           bool* queued_out, bool* thread_directed_out)
 {
     constexpr i64 kEagain = -11;
     constexpr i64 kEinval = -22;
     if (queued_out != nullptr)
         *queued_out = false;
+    if (thread_directed_out != nullptr)
+        *thread_directed_out = false;
     const u64 bit = ProcessLinuxSignalBit(info.signo);
     if (target == nullptr || bit == 0)
         return kEinval;
@@ -3577,6 +3578,8 @@ i64 ProcessLinuxSignalSend(Process* target, const LinuxSigInfo& info, u64 target
         if (!thread_directed)
             __atomic_fetch_or(&target->linux_pending_signals, bit, __ATOMIC_RELEASE);
     }
+    if (thread_directed_out != nullptr)
+        *thread_directed_out = thread_directed;
     // Wakes (signalfd / epoll / sigwait readers) run with no spinlock held.
     // The thread set is not part of the process bitmap; its waiters still
     // need the publication sequence to advance, exactly like a bit raise.

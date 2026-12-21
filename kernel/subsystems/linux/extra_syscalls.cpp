@@ -2729,13 +2729,10 @@ i64 DoIoUringEnter(u64 fd, u64 to_submit, u64 min_complete, u64 flags, u64 user_
     if (!core::LinuxFdAcquire(p, masked_fd, fs::kLinuxFdStateIoUring, &acquired))
         return kEBADF;
 
-    // The caller's sigmask applies for the duration of the call: a handler
-    // frame delivered meanwhile records the original mask (sigreturn restores
-    // it), otherwise the syscall-exit path puts it back.
-    // GAP: the process-wide mask has one saved-original slot, so a concurrent
-    // rt_sigsuspend / masked wait in a sibling thread makes this call report
-    // -EINTR before it submits anything (the libc retry loop runs again) —
-    // revisit when the Linux layer keeps a per-thread saved sigmask.
+    // The caller's sigmask applies for the duration of the call (stored
+    // per-thread on Task, so sibling masked waits run independently): a
+    // handler frame delivered meanwhile records the original mask (sigreturn
+    // restores it), otherwise the syscall-exit path puts it back.
     if (args.have_mask && !LinuxSigsuspendBegin(p, sched::CurrentTaskId(), args.wait_mask))
     {
         core::LinuxFdAcquiredRelease(&acquired);

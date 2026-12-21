@@ -59,9 +59,14 @@ inline constexpr u8 kHandshakeCertificateVerify = 15;
 inline constexpr u8 kHandshakeKeyUpdate = 24;
 
 inline constexpr u16 kExtStatusRequest = 0x0005;
+inline constexpr u16 kExtAlpn = 0x0010;
 inline constexpr u16 kExtEarlyData = 0x002A;
 inline constexpr u16 kExtPreSharedKey = 0x0029;
 inline constexpr u16 kExtPskKeyExchangeModes = 0x002D;
+inline constexpr u16 kExtQuicTransportParams = 0x0039;
+
+inline constexpr u32 kTls13MaxAlpnBytes = 32;
+inline constexpr u32 kTls13MaxQuicTpBytes = 256;
 
 inline constexpr u32 kTls13HashBytes = 32;       // SHA-256
 inline constexpr u32 kTls13KeyBytes = 16;        // AES-128
@@ -353,6 +358,24 @@ bool Tls13ProcessNewSessionTicket(const u8 resumption_master_secret[kTls13HashBy
 bool Tls13ParseEncryptedExtensions(const u8* body, u32 len,
                                    u32 allowed_mask = kTls13EeServerName | kTls13EeSupportedGroups);
 
+/// Parsed QUIC EncryptedExtensions (RFC 9001 §8.1 / §8.2, RFC 7301).
+/// `alpn` and `quic_tp` alias the caller's `body` buffer.
+struct Tls13QuicEncryptedExtensions
+{
+    const u8* alpn;
+    u8 alpn_len;
+    bool has_alpn;
+    const u8* quic_tp;
+    u16 quic_tp_len;
+    bool has_quic_tp;
+    bool syntax_ok; // true iff every extension parsed cleanly with no duplicates/unsolicited types
+};
+
+/// Strict parser for QUIC EncryptedExtensions: rejects duplicate or unsolicited
+/// extensions, enforces single-protocol ALPN (0x0010), and requires non-empty
+/// quic_transport_parameters (0x0039).
+bool Tls13ParseQuicEncryptedExtensions(const u8* body, u32 len, Tls13QuicEncryptedExtensions* out);
+
 struct Tls13Certificate
 {
     const u8* leaf;
@@ -441,6 +464,15 @@ bool Tls13ParseClientPreSharedKey(const u8* ch_msg, u32 ch_len, Tls13OfferedPsk*
 
 /// Build an RFC 8446 §4.5 EndOfEarlyData handshake message (4 bytes: 05 00 00 00).
 u32 Tls13BuildEndOfEarlyData(u8 dst[4]);
+
+/// Build a TLS 1.3-only ClientHello handshake message (4-byte header + body) for
+/// QUIC CRYPTO frames (RFC 9001 §4.1.1 / §8.1 / §8.2 / §8.4): zero-length
+/// legacy_session_id, TLS_AES_128_GCM_SHA256 only, supported_versions {1.3},
+/// SNI, x25519 key_share, ALPN (`alpn_proto`), optional HRR `cookie`, and
+/// `quic_transport_parameters` (0x0039). Returns 0 on bad argument or small `cap`.
+u32 Tls13BuildQuicClientHello(const u8 client_random[kClientRandomBytes], const u8 x25519_public[kTls13X25519Bytes],
+                              const char* hostname, const char* alpn_proto, const u8* quic_tp, u16 quic_tp_len,
+                              const u8* cookie, u16 cookie_len, u8* dst, u32 cap);
 
 /// Build a TLS 1.3 client Certificate handshake message (type 11, header+body)
 /// echoing `request_context[0..context_len)`. When `cert_der == nullptr` or
@@ -581,6 +613,16 @@ struct Tls13Client
     u16 cert_req_sig_algs[kTls13MaxCertReqSigAlgs];
     Tls13ClientAuthConfig client_auth;
     bool client_cert_sent;
+    // RFC 9001 QUIC CRYPTO-frame mode (zero TLS record framing, no CCS).
+    bool quic_mode;
+    bool quic_alpn_verified;
+    bool quic_peer_tp_received;
+    u8 quic_expected_alpn_len;
+    char quic_expected_alpn[kTls13MaxAlpnBytes + 1];
+    u16 quic_local_tp_len;
+    u8 quic_local_tp[kTls13MaxQuicTpBytes];
+    u16 quic_peer_tp_len;
+    u8 quic_peer_tp[kTls13MaxQuicTpBytes];
     const char* err;
 };
 
@@ -647,6 +689,36 @@ enum class Tls13Result : u8
 /// the byte count in `*out_len` (0 when nothing is owed). On Established the
 /// application keys are in `c->session`.
 Tls13Result Tls13ClientFeedRecord(Tls13Client* c, const u8* rec, u32 rec_len, u8* out, u32 cap, u32* out_len);
+
+/// QUIC encryption levels for TLS 1.3 CRYPTO frames (RFC 9001 §4.1.3).
+enum class Tls13QuicLevel : u8
+{
+    Initial = 0,
+    Handshake = 1,
+    Application = 2,
+};
+
+/// Start a TLS 1.3 handshake in QUIC CRYPTO-frame mode (RFC 9001). Builds a
+/// TLS 1.3-only ClientHello carrying `hostname` (SNI), `alpn_proto` (e.g. "doq"),
+/// and `quic_tp[0..quic_tp_len)` into `ch_msg[0..cap)`. Fails closed (returns 0)
+/// when `verify == nullptr` or any required parameter is missing/invalid.
+u32 Tls13ClientStartQuic(Tls13Client* c, const u8 client_random[kClientRandomBytes],
+                         const u8 x25519_private[kTls13X25519Bytes], const char* hostname, const char* alpn_proto,
+                         const u8* quic_tp, u16 quic_tp_len, Tls13CertVerifyFn verify, void* verify_ctx, u8* ch_msg,
+                         u32 cap);
+
+/// Feed decrypted QUIC `CRYPTO` stream bytes at `level`. Enforces RFC 9001 §4.1.3
+/// level boundaries (ServerHello/HRR only at Initial with zero trailing bytes;
+/// EncryptedExtensions/Certificate/CertificateVerify/Finished only at Handshake
+/// with zero trailing bytes after Finished). On HRR or Established, writes raw
+/// TLS handshake message bytes (no 5-byte record header, no CCS) into `out`.
+Tls13Result Tls13ClientFeedQuicCrypto(Tls13Client* c, Tls13QuicLevel level, const u8* data, u32 len, u8* out, u32 cap,
+                                      u32* out_len);
+
+/// Copy the client and server TLS 1.3 handshake traffic secrets once ServerHello
+/// has been processed in QUIC mode (for deriving RFC 9001 Handshake packet keys).
+bool Tls13ClientGetQuicHandshakeSecrets(const Tls13Client* c, u8 client_hs[kTls13HashBytes],
+                                        u8 server_hs[kTls13HashBytes]);
 
 /// Wipe every secret held by the handshake context.
 void Tls13ClientWipe(Tls13Client* c);

@@ -106,8 +106,16 @@ constinit bool g_boot_attempt_charged = false;
 // the persist path: the heartbeat must never block on storage.
 bool BootSlotNoVolumeHandled()
 {
-    const auto* esp = ::duetos::fs::fat32::Fat32EspVolume();
-    if (esp != nullptr && ::duetos::fs::fat32::Fat32VolumeIsReadOnly(esp))
+    const ::duetos::fs::fat32::Volume* esp = nullptr;
+    const auto esp_st = ::duetos::fs::fat32::Fat32TryAcquireEspVolume(::duetos::fs::fat32::kFat32BestEffortTicks, &esp);
+    if (esp_st == ::duetos::fs::fat32::Fat32TryStatus::Busy)
+        return false;
+    if (esp_st == ::duetos::fs::fat32::Fat32TryStatus::Ok)
+    {
+        ::duetos::fs::fat32::Fat32EndBestEffortForVolume(esp);
+        return false;
+    }
+    if (esp_st == ::duetos::fs::fat32::Fat32TryStatus::ReadOnly)
     {
         static constinit bool s_read_only_logged = false;
         if (!s_read_only_logged)
@@ -117,10 +125,10 @@ bool BootSlotNoVolumeHandled()
         }
         return true;
     }
-    if (!::duetos::fs::fat32::Fat32BeginBestEffort(::duetos::fs::fat32::kFat32BestEffortTicks))
+    bool layout_present = false;
+    if (!::duetos::fs::installer::BootSlotLayoutPresentBestEffort(::duetos::fs::fat32::kFat32BestEffortTicks,
+                                                                  &layout_present))
         return false;
-    const bool layout_present = ::duetos::fs::installer::BootSlotLayoutPresent();
-    ::duetos::fs::fat32::Fat32EndBestEffort();
     if (!layout_present)
         return true;
     static constinit bool s_unselected_logged = false;
@@ -142,7 +150,6 @@ bool BootSlotStep(bool confirm_healthy)
     // heartbeat, `update commit` and slotinfo).
     const bs::Slot cmdline_slot = bs::BootRunningSlot();
 
-    const auto* vol = ::duetos::fs::installer::FindBootSlotVolume();
     // The heartbeat drives HungTaskTick(), so it must never block on the
     // filesystem: an I/O hang here silences the detector whose entire job
     // is to report I/O hangs. That is not hypothetical — on 2026-08-03 a
@@ -151,14 +158,17 @@ bool BootSlotStep(bool confirm_healthy)
     // so a task hung for 459 s produced zero warnings and CI saw only an
     // opaque qemu_timeout.
     //
-    // Take the volume lock with a bound and retry on the next beat if it
-    // is contended. Delaying a boot-slot update is cheap; losing the
-    // watchdog is not.
-    if (vol != nullptr && !::duetos::fs::fat32::Fat32BeginBestEffort(::duetos::fs::fat32::kFat32BestEffortTicks))
+    // Resolve the selected ESP and take ONLY its actual volume slot mutex
+    // with a bound, retrying on the next beat if it is contended. Delaying
+    // a boot-slot update is cheap; losing the watchdog is not.
+    const ::duetos::fs::fat32::Volume* vol = nullptr;
+    const auto esp_st = ::duetos::fs::fat32::Fat32TryAcquireEspVolume(::duetos::fs::fat32::kFat32BestEffortTicks, &vol);
+    if (esp_st == ::duetos::fs::fat32::Fat32TryStatus::Busy)
     {
         LogWithValue(LogLevel::Warn, "kheartbeat", "boot-slot step: volume busy, retry next beat", confirm_healthy);
         return false;
     }
+    const bool read_only_esp = (esp_st == ::duetos::fs::fat32::Fat32TryStatus::ReadOnly);
     if (vol == nullptr && !BootSlotNoVolumeHandled())
         return false;
     static constinit bool s_retry_pending = false;
@@ -169,7 +179,7 @@ bool BootSlotStep(bool confirm_healthy)
         BootSlotTransition(vol, cmdline_slot, confirm_healthy, &s_retry_pending, &s_retry_state, &st);
     if (vol != nullptr)
     {
-        ::duetos::fs::fat32::Fat32EndBestEffort();
+        ::duetos::fs::fat32::Fat32EndBestEffortForVolume(vol);
     }
     if (vol == nullptr)
     {
@@ -178,8 +188,6 @@ bool BootSlotStep(bool confirm_healthy)
         // read-only ESP also lands here; BootSlotNoVolumeHandled already
         // WARNed for it, so stay quiet.
         static constinit bool s_no_layout_logged = false;
-        const auto* selected_esp = ::duetos::fs::fat32::Fat32EspVolume();
-        const bool read_only_esp = selected_esp != nullptr && ::duetos::fs::fat32::Fat32VolumeIsReadOnly(selected_esp);
         if (!s_no_layout_logged && !read_only_esp)
         {
             s_no_layout_logged = true;

@@ -52,9 +52,11 @@
 #include "drivers/input/ps2mouse.h"
 #include "drivers/video/font8x8.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/gui_send_service.h"
 #include "drivers/video/menu.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
+#include "mm/address_space.h"
 #include "mm/kheap.h"
 #include "mm/paging.h"
 #include "sched/sched.h"
@@ -62,6 +64,7 @@
 #include "subsystems/win32/gdi_ext_abi.h"
 #include "subsystems/win32/foreground_policy.h"
 #include "subsystems/win32/gdi_objects.h"
+#include "subsystems/win32/gui_send_abi.h"
 #include "sync/spinlock.h"
 #include "time/tick.h"
 
@@ -622,6 +625,14 @@ void DoWinGetMsg(arch::TrapFrame* frame)
         // before waking; the scheduler then either observes the mismatch or
         // finds us fully enqueued under its own lock.
         const u64 observed_message_sequence = WindowMsgSequenceSnapshot();
+        if (GuiSendBrokerGlobal().HasInboundPending(proc->pid, tid))
+        {
+            // Cross-thread sent messages take priority over queued posted
+            // messages (standard Win32 semantics) and never drop a posted
+            // message because we have not claimed from the posted queue.
+            frame->rax = kWinGetMsgInboundSend;
+            return;
+        }
         GuiMessageClaim claim{};
         GuiMessageProbeToken ignored_probe_token{};
         const GuiMessageProbeResult probe = GuiMessageProbeQueue(proc->pid, tid, filter, &claim, &ignored_probe_token);
@@ -710,6 +721,371 @@ void DoWinPostMsg(arch::TrapFrame* frame)
         CompositorUnlock();
     }
     frame->rax = ok ? 1 : 0;
+}
+
+namespace
+{
+
+u32 MapGuiSendBeginResultToStatus(duetos::drivers::video::GuiSendServiceBeginResult r)
+{
+    using duetos::drivers::video::GuiSendServiceBeginResult;
+    switch (r)
+    {
+    case GuiSendServiceBeginResult::SameTaskDirectRequired:
+        return kGuiSendStatusSameTaskDirect;
+    case GuiSendServiceBeginResult::Created:
+        return kGuiSendStatusQueued;
+    case GuiSendServiceBeginResult::Cycle:
+        return kGuiSendStatusCycle;
+    case GuiSendServiceBeginResult::TableFull:
+    case GuiSendServiceBeginResult::CallerQuotaExceeded:
+    case GuiSendServiceBeginResult::DepthLimit:
+    case GuiSendServiceBeginResult::GenerationExhausted:
+    case GuiSendServiceBeginResult::SequenceExhausted:
+        return kGuiSendStatusBusy;
+    case GuiSendServiceBeginResult::CrossProcessDenied:
+    case GuiSendServiceBeginResult::InvalidTargetWindow:
+    case GuiSendServiceBeginResult::InvalidMessage:
+    case GuiSendServiceBeginResult::Rejected:
+    case GuiSendServiceBeginResult::CallerEndpointStale:
+    case GuiSendServiceBeginResult::TargetEndpointStale:
+        return kGuiSendStatusDenied;
+    case GuiSendServiceBeginResult::DeadlineElapsed:
+    case GuiSendServiceBeginResult::ParentUnavailable:
+    case GuiSendServiceBeginResult::ParentRequired:
+    case GuiSendServiceBeginResult::InvariantViolation:
+    default:
+        return kGuiSendStatusFailed;
+    }
+}
+
+u32 MapGuiSendReplyResultToStatus(duetos::drivers::video::GuiSendServiceReplyResult r)
+{
+    using duetos::drivers::video::GuiSendServiceReplyResult;
+    switch (r)
+    {
+    case GuiSendServiceReplyResult::Committed:
+        return kGuiSendStatusOk;
+    case GuiSendServiceReplyResult::ActiveChild:
+        return kGuiSendStatusActiveChild;
+    case GuiSendServiceReplyResult::WrongDispatcher:
+    case GuiSendServiceReplyResult::WrongClaim:
+    case GuiSendServiceReplyResult::Rejected:
+        return kGuiSendStatusDenied;
+    case GuiSendServiceReplyResult::DeadlineExpired:
+    case GuiSendServiceReplyResult::Terminal:
+    case GuiSendServiceReplyResult::Stale:
+    case GuiSendServiceReplyResult::EndpointStale:
+    case GuiSendServiceReplyResult::InvariantViolation:
+    default:
+        return kGuiSendStatusFailed;
+    }
+}
+
+u64 ComputeGuiSendDeadlineTicks(u64 now_ticks, u32 timeout_ms)
+{
+    u32 clamped_ms = (timeout_ms == 0u) ? kGuiSendDefaultTimeoutMs : timeout_ms;
+    if (clamped_ms > kGuiSendMaxTimeoutMs)
+        clamped_ms = kGuiSendMaxTimeoutMs;
+    // Derive ticks from duetos::time::TickHz(); enforce >= 2 ticks so deadline > now.
+    u64 delta_ticks = (static_cast<u64>(clamped_ms) * duetos::time::TickHz() + 999ULL) / 1000ULL;
+    if (delta_ticks < 2u)
+        delta_ticks = 2u;
+    if (now_ticks > (~0ULL - delta_ticks))
+        return ~0ULL;
+    return now_ticks + delta_ticks;
+}
+
+struct ScopedGuiSendWriteLease
+{
+    duetos::mm::AddressSpaceWriteLease* lease = nullptr;
+    ~ScopedGuiSendWriteLease()
+    {
+        if (lease != nullptr && lease->IsValid())
+            (void)duetos::mm::AddressSpaceReleaseWriteLease(lease);
+    }
+};
+
+} // namespace
+
+void DoWinSendMsg(arch::TrapFrame* frame)
+{
+    using namespace duetos::drivers::video;
+    constexpr u64 kErrInval = static_cast<u64>(-22);
+    constexpr u64 kErrFault = static_cast<u64>(-14);
+    constexpr u64 kErrIntr = static_cast<u64>(-4);
+
+    duetos::core::Process* proc = duetos::core::CurrentProcess();
+    const u64 tid = duetos::sched::CurrentTaskId();
+    const u32 op = static_cast<u32>(frame->rdi);
+    const u64 user_ptr = frame->rsi;
+    const u64 user_len = frame->rdx;
+
+    if (proc == nullptr || tid == 0 || user_ptr == 0 || user_len != sizeof(GuiSendPacketWire))
+    {
+        frame->rax = kErrInval;
+        return;
+    }
+
+    GuiSendPacketWire pkt{};
+    if (!duetos::mm::CopyFromUser(&pkt, reinterpret_cast<const void*>(user_ptr), sizeof(pkt)))
+    {
+        frame->rax = kErrFault;
+        return;
+    }
+    if (pkt.reserved != 0 || pkt.reserved2 != 0)
+    {
+        frame->rax = kErrInval;
+        return;
+    }
+
+    switch (op)
+    {
+    case kGuiSendOpBegin:
+    {
+        // Pin and validate the caller's writable output packet BEFORE acquiring
+        // CompositorLock or queuing/waking the receiver so a read-only or
+        // unmapped user_ptr fails with -EFAULT without ever dispatching WndProc.
+        duetos::mm::AddressSpaceWriteLease write_lease{};
+        if (proc->as == nullptr ||
+            duetos::mm::AddressSpaceAcquireWriteLease(proc->as, user_ptr, sizeof(GuiSendPacketWire), &write_lease) !=
+                duetos::mm::AddressSpaceWriteLeaseStatus::Ok)
+        {
+            frame->rax = kErrFault;
+            return;
+        }
+        ScopedGuiSendWriteLease lease_guard{&write_lease};
+
+        u32 public_hwnd = 0;
+        u64 target_tid = 0;
+        bool valid_hwnd = false;
+        u64 call_cookie = 0;
+        GuiSendServiceWakeAction wake{};
+        GuiSendServiceBeginResult begin_r = GuiSendServiceBeginResult::InvalidTargetWindow;
+
+        CompositorLock();
+        const u32 h_comp = HwndToCompositorHandleForCaller(pkt.hwnd, proc->pid);
+        if (h_comp != kWindowInvalid)
+        {
+            valid_hwnd = true;
+            public_hwnd = WindowPublicHandle(h_comp);
+            target_tid = WindowOwnerTid(h_comp);
+            if (target_tid == tid)
+            {
+                begin_r = GuiSendServiceBeginResult::SameTaskDirectRequired;
+            }
+            else if (target_tid != 0)
+            {
+                const u64 now = duetos::time::TickCount();
+                const u64 deadline = ComputeGuiSendDeadlineTicks(now, pkt.timeout_ms);
+                begin_r =
+                    GuiSendBrokerGlobal().BeginCrossTask(proc->pid, tid, target_tid, public_hwnd, pkt.message,
+                                                         pkt.wparam, pkt.lparam, now, deadline, &call_cookie, &wake);
+            }
+        }
+        CompositorUnlock();
+
+        GuiSendPacketWire resp{};
+        resp.hwnd = public_hwnd;
+        resp.wparam = pkt.wparam;
+        resp.lparam = pkt.lparam;
+        resp.message = pkt.message;
+        resp.cookie = (begin_r == GuiSendServiceBeginResult::Created) ? call_cookie : 0;
+        resp.status = valid_hwnd ? MapGuiSendBeginResultToStatus(begin_r) : kGuiSendStatusDenied;
+        const bool copied = duetos::mm::AddressSpaceCopyToWriteLease(write_lease, 0, &resp, sizeof(resp));
+        (void)duetos::mm::AddressSpaceReleaseWriteLease(&write_lease);
+        if (!copied)
+        {
+            if (begin_r == GuiSendServiceBeginResult::Created)
+            {
+                GuiSendServiceWakeAction cancel_wake{};
+                (void)GuiSendBrokerGlobal().CancelCallCookie(proc->pid, tid, call_cookie, &cancel_wake);
+                if (cancel_wake.wake_all != 0)
+                    WindowMsgWakeAll();
+            }
+            frame->rax = kErrFault;
+            return;
+        }
+        if (wake.wake_all != 0)
+            WindowMsgWakeAll();
+        frame->rax = resp.status;
+        return;
+    }
+
+    case kGuiSendOpWaitOrPump:
+    {
+        const u64 wait_cookie = pkt.cookie;
+        if (wait_cookie == 0)
+        {
+            GuiSendPacketWire resp{};
+            resp.status = kGuiSendStatusDenied;
+            if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(user_ptr), &resp, sizeof(resp)))
+            {
+                frame->rax = kErrFault;
+                return;
+            }
+            frame->rax = resp.status;
+            return;
+        }
+
+        for (;;)
+        {
+            const u64 observed_seq = WindowMsgSequenceSnapshot();
+            const u64 now = duetos::time::TickCount();
+            GuiSendBrokerDispatchOut disp{};
+            u64 reply_value = 0;
+            GuiSendServiceCompletionReason reason = GuiSendServiceCompletionReason::Invalid;
+            GuiSendServiceWakeAction wake{};
+            const GuiSendBrokerWaitOutcome outcome = GuiSendBrokerGlobal().PumpWaitingCall(
+                proc->pid, tid, wait_cookie, now, &disp, &reply_value, &reason, &wake);
+            if (wake.wake_all != 0)
+                WindowMsgWakeAll();
+
+            if (outcome == GuiSendBrokerWaitOutcome::Dispatch)
+            {
+                GuiSendPacketWire resp{};
+                resp.hwnd = disp.hwnd;
+                resp.wparam = disp.wparam;
+                resp.lparam = disp.lparam;
+                resp.cookie = disp.reply_cookie;
+                resp.message = disp.message;
+                resp.status = kGuiSendStatusDispatch;
+                if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(user_ptr), &resp, sizeof(resp)))
+                {
+                    GuiSendServiceWakeAction abort_wake{};
+                    GuiSendBrokerGlobal().AbortDispatchCookie(proc->pid, tid, disp.reply_cookie,
+                                                              duetos::time::TickCount(), &abort_wake);
+                    GuiSendServiceWakeAction cancel_wake{};
+                    (void)GuiSendBrokerGlobal().CancelCallCookie(proc->pid, tid, wait_cookie, &cancel_wake);
+                    if (abort_wake.wake_all != 0 || cancel_wake.wake_all != 0)
+                        WindowMsgWakeAll();
+                    frame->rax = kErrFault;
+                    return;
+                }
+                frame->rax = kGuiSendStatusDispatch;
+                return;
+            }
+
+            if (outcome == GuiSendBrokerWaitOutcome::Completed || outcome == GuiSendBrokerWaitOutcome::Failed ||
+                outcome == GuiSendBrokerWaitOutcome::InvalidCookie)
+            {
+                GuiSendPacketWire resp{};
+                resp.reply_value = (outcome == GuiSendBrokerWaitOutcome::Completed) ? reply_value : 0;
+                if (outcome == GuiSendBrokerWaitOutcome::Completed)
+                    resp.status = kGuiSendStatusCompleted;
+                else if (outcome == GuiSendBrokerWaitOutcome::InvalidCookie)
+                    resp.status = kGuiSendStatusDenied;
+                else
+                    resp.status = kGuiSendStatusFailed;
+                if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(user_ptr), &resp, sizeof(resp)))
+                {
+                    frame->rax = kErrFault;
+                    return;
+                }
+                frame->rax = resp.status;
+                return;
+            }
+
+            u64 deadline = 0;
+            if (!GuiSendBrokerGlobal().LookupCallDeadline(proc->pid, tid, wait_cookie, &deadline))
+                continue;
+            const u64 rem = (deadline > now) ? (deadline - now) : 1u;
+            const WindowMsgWaitResult wr = WindowMsgWaitIfSequenceUnchangedTimeoutCancellable(observed_seq, rem);
+            if (wr == WindowMsgWaitResult::Cancelled)
+            {
+                GuiSendServiceWakeAction cancel_wake{};
+                (void)GuiSendBrokerGlobal().CancelCallCookie(proc->pid, tid, wait_cookie, &cancel_wake);
+                if (cancel_wake.wake_all != 0)
+                    WindowMsgWakeAll();
+                frame->rax = kErrIntr;
+                return;
+            }
+        }
+    }
+
+    case kGuiSendOpReply:
+    {
+        GuiSendServiceWakeAction wake{};
+        const GuiSendServiceReplyResult rr = GuiSendBrokerGlobal().CommitReplyCookie(
+            proc->pid, tid, pkt.cookie, duetos::time::TickCount(), pkt.reply_value, &wake);
+        if (wake.wake_all != 0)
+            WindowMsgWakeAll();
+
+        GuiSendPacketWire resp{};
+        resp.status = MapGuiSendReplyResultToStatus(rr);
+        resp.cookie = (rr == GuiSendServiceReplyResult::ActiveChild) ? pkt.cookie : 0;
+        if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(user_ptr), &resp, sizeof(resp)))
+        {
+            frame->rax = kErrFault;
+            return;
+        }
+        frame->rax = resp.status;
+        return;
+    }
+
+    case kGuiSendOpCancel:
+    {
+        GuiSendServiceWakeAction wake{};
+        const bool ok = GuiSendBrokerGlobal().CancelCallCookie(proc->pid, tid, pkt.cookie, &wake);
+        if (wake.wake_all != 0)
+            WindowMsgWakeAll();
+
+        GuiSendPacketWire resp{};
+        resp.status = ok ? kGuiSendStatusOk : kGuiSendStatusDenied;
+        if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(user_ptr), &resp, sizeof(resp)))
+        {
+            frame->rax = kErrFault;
+            return;
+        }
+        frame->rax = resp.status;
+        return;
+    }
+
+    case kGuiSendOpPumpInbound:
+    {
+        GuiSendBrokerDispatchOut disp{};
+        GuiSendServiceWakeAction wake{};
+        const bool got = GuiSendBrokerGlobal().PumpInbound(proc->pid, tid, duetos::time::TickCount(), &disp, &wake);
+        if (wake.wake_all != 0)
+            WindowMsgWakeAll();
+
+        GuiSendPacketWire resp{};
+        if (got)
+        {
+            resp.hwnd = disp.hwnd;
+            resp.wparam = disp.wparam;
+            resp.lparam = disp.lparam;
+            resp.cookie = disp.reply_cookie;
+            resp.message = disp.message;
+            resp.status = kGuiSendStatusDispatch;
+            if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(user_ptr), &resp, sizeof(resp)))
+            {
+                GuiSendServiceWakeAction abort_wake{};
+                GuiSendBrokerGlobal().AbortDispatchCookie(proc->pid, tid, disp.reply_cookie, duetos::time::TickCount(),
+                                                          &abort_wake);
+                if (abort_wake.wake_all != 0)
+                    WindowMsgWakeAll();
+                frame->rax = kErrFault;
+                return;
+            }
+            frame->rax = kGuiSendStatusDispatch;
+            return;
+        }
+
+        resp.status = kGuiSendStatusIdle;
+        if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(user_ptr), &resp, sizeof(resp)))
+        {
+            frame->rax = kErrFault;
+            return;
+        }
+        frame->rax = kGuiSendStatusIdle;
+        return;
+    }
+
+    default:
+        frame->rax = kErrInval;
+        return;
+    }
 }
 
 void DoGdiFillRect(arch::TrapFrame* frame)

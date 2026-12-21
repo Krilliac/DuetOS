@@ -666,6 +666,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
     // VM transaction, and syscall-trail guard must unwind before a pending
     // task exit can publish Dead and orphan this kernel stack.
     sched::ScopedTaskCancellationDeferral cancellation_guard;
+    // cgroup cpu.max return-to-user checkpoint for native/Win32 syscalls;
+    // runs after syscall service accounting unwinds and before returning to ring 3.
+    struct CgroupThrottleReturnGuard
+    {
+        ~CgroupThrottleReturnGuard() { ::duetos::sched::SchedCgroupCpuThrottleCheckpoint(); }
+    } cgroup_throttle_return_guard;
     // Charge this syscall's CPU time as system time (utime/stime split).
     sched::ScopedSyscallServiceAccounting syscall_accounting;
     const u64 num = frame->rax;
@@ -2233,10 +2239,24 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         // Translate PAGE_* protect to AS PTE flags. W^X is silently
         // enforced — RWX/EXECUTE_WRITECOPY downgrade to RW + NX.
+        // PAGE_GUARD and unknown upper modifier bits are rejected on untracked
+        // allocations (guard arming is tracked-region only). PAGE_EXECUTE /
+        // PAGE_EXECUTE_READ require kCapJitCode on caller (and target when
+        // foreign) so never-writable untracked allocations cannot bypass the
+        // JIT capability gate.
+        if ((protect & ~0xFFu) != 0)
+        {
+            frame->rax = kStatusInvalidParameter;
+            return;
+        }
+        bool is_no_access = false;
+        bool wants_exec = false;
         u64 pte_flags = mm::kPageUser | mm::kPageNoExecute;
         switch (protect & 0xFF)
         {
-        case 0x01: // PAGE_NOACCESS — best effort: RO + NX
+        case 0x01: // PAGE_NOACCESS — mapped RO+NX under reservation, narrowed to !kPageUser before returning
+            is_no_access = true;
+            break;
         case 0x02: // PAGE_READONLY
             break;
         case 0x04: // PAGE_READWRITE
@@ -2247,11 +2267,27 @@ void SyscallDispatch(arch::TrapFrame* frame)
             break;
         case 0x10: // PAGE_EXECUTE
         case 0x20: // PAGE_EXECUTE_READ
+            wants_exec = true;
             pte_flags &= ~mm::kPageNoExecute;
             break;
         default:
             frame->rax = kStatusInvalidParameter;
             return;
+        }
+        if (wants_exec)
+        {
+            if (!ProcessHasCap(caller, kCapJitCode))
+            {
+                RecordSandboxDenial(kCapJitCode);
+                frame->rax = kStatusAccessDenied;
+                return;
+            }
+            if (target != caller && !ProcessHasCap(target, kCapJitCode))
+            {
+                RecordSandboxDenial(kCapJitCode);
+                frame->rax = kStatusAccessDenied;
+                return;
+            }
         }
         ScopedProcessRuntimeAccess target_runtime(target);
         if (!target_runtime)
@@ -2332,6 +2368,47 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 frame->rax = kStatusNoMemory;
                 return;
             }
+        }
+        if (is_no_access)
+        {
+            // Commit the reservation first so AddressSpaceProtectUserPageNoAccess
+            // can narrow every leaf to supervisor-only (!kPageUser) with confirmed
+            // TLB shootdown BEFORE exposing base_va to user_out. target_runtime
+            // serializes concurrent VM ops on target; frames were freshly zeroed
+            // and mapped RO+NX (never writable).
+            if (!mm::AddressSpaceCommitUserReservation(target->as, allocation_token, base_va, base_va + aligned_size))
+            {
+                const bool released = mm::AddressSpaceReleaseUserReservation(target->as, allocation_token, base_va,
+                                                                             base_va + aligned_size);
+                KASSERT(released, "syscall", "VM allocation commit lost exact reservation");
+                frame->rax = kStatusNoMemory;
+                return;
+            }
+            for (u64 va = base_va; va < base_va + aligned_size; va += page_size)
+            {
+                if (!mm::AddressSpaceProtectUserPageNoAccess(target->as, va))
+                {
+                    for (u64 u = base_va; u < base_va + aligned_size; u += page_size)
+                        (void)mm::AddressSpaceUnmapUserPage(target->as, u);
+                    frame->rax = kStatusNoMemory;
+                    return;
+                }
+            }
+            if (user_out != 0)
+            {
+                const UserAbiWordStatus copy_status =
+                    ProcessCopyUserAbiWordTo(caller, reinterpret_cast<void*>(user_out), base_va);
+                if (copy_status != UserAbiWordStatus::Ok)
+                {
+                    for (u64 u = base_va; u < base_va + aligned_size; u += page_size)
+                        (void)mm::AddressSpaceUnmapUserPage(target->as, u);
+                    frame->rax = copy_status == UserAbiWordStatus::ValueTooWide ? kStatusInvalidParameter
+                                                                                : kStatusAccessViolation;
+                    return;
+                }
+            }
+            frame->rax = kStatusSuccess;
+            return;
         }
         if (user_out != 0)
         {
@@ -2510,10 +2587,19 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 return;
             }
         }
+        if ((protect & ~0x1FFu) != 0)
+        {
+            frame->rax = kStatusInvalidParameter;
+            return;
+        }
+        bool is_no_access = false;
+        bool wants_exec = false;
         u64 pte_flags = mm::kPageUser | mm::kPageNoExecute;
         switch (protect & 0xFF)
         {
-        case 0x01:
+        case 0x01: // PAGE_NOACCESS — supervisor-only (!kPageUser) leaf
+            is_no_access = true;
+            break;
         case 0x02:
             break;
         case 0x04:
@@ -2524,6 +2610,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             break;
         case 0x10:
         case 0x20:
+            wants_exec = true;
             pte_flags &= ~mm::kPageNoExecute;
             break;
         default:
@@ -2582,15 +2669,65 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = kStatusInvalidParameter;
             return;
         }
+        if (wants_exec)
+        {
+            // Untracked executable transitions require kCapJitCode on caller
+            // (and target when foreign) in addition to sticky W^X enforcement
+            // in AddressSpaceProtectUserPage, closing the never-writable RO->RX
+            // privilege escalation gap.
+            if (!ProcessHasCap(caller, kCapJitCode))
+            {
+                RecordSandboxDenial(kCapJitCode);
+                frame->rax = kStatusAccessDenied;
+                return;
+            }
+            if (target != caller && !ProcessHasCap(target, kCapJitCode))
+            {
+                RecordSandboxDenial(kCapJitCode);
+                frame->rax = kStatusAccessDenied;
+                return;
+            }
+        }
         // Unlike VirtualFree, NtProtectVirtualMemory is NOT idempotent over
         // not-present pages: Win32 fails the whole call when any page in the
-        // range is uncommitted, and changes nothing. Probe every page first.
-        for (u64 va = aligned_base; va < aligned_base + aligned_size; va += page_size)
+        // range is uncommitted, and changes nothing. Probe every page first,
+        // also enforcing sticky W^X across the entire range BEFORE writing
+        // *user_old or mutating any PTE, and snapshot prior protections for
+        // rollback if a mid-loop protect call fails (e.g. borrowed mapping).
+        constexpr u64 kProtectRollbackCapPages = 4096;
+        // 2 bits per page (1 KiB on kernel stack):
+        //   0 = PAGE_NOACCESS, 1 = PAGE_READONLY, 2 = PAGE_READWRITE, 3 = PAGE_EXECUTE_READ
+        u8 prior_prot_bits[kProtectRollbackCapPages / 4] = {};
+        u64 first_raw_pte = 0;
+        u64 page_idx = 0;
+        for (u64 va = aligned_base; va < aligned_base + aligned_size; va += page_size, ++page_idx)
         {
-            if ((mm::AddressSpaceProbePteRaw(target->as, va) & mm::kPagePresent) == 0)
+            const u64 raw_pte = mm::AddressSpaceProbePteRaw(target->as, va);
+            if ((raw_pte & mm::kPagePresent) == 0)
             {
                 frame->rax = kStatusInvalidParameter;
                 return;
+            }
+            if (wants_exec && (raw_pte & (mm::kPageWritable | mm::kPageUserEverWritable)) != 0)
+            {
+                frame->rax = kStatusInvalidParameter;
+                return;
+            }
+            if (page_idx == 0)
+                first_raw_pte = raw_pte;
+            if (page_idx < kProtectRollbackCapPages)
+            {
+                u8 code = 0;
+                if ((raw_pte & mm::kPageUser) == 0)
+                    code = 0;
+                else if ((raw_pte & mm::kPageWritable) != 0)
+                    code = 2;
+                else if ((raw_pte & mm::kPageNoExecute) == 0)
+                    code = 3;
+                else
+                    code = 1;
+                const unsigned shift = static_cast<unsigned>(page_idx & 3u) * 2u;
+                prior_prot_bits[page_idx >> 2] |= static_cast<u8>(static_cast<unsigned>(code) << shift);
             }
         }
         if (user_old != 0)
@@ -2598,23 +2735,52 @@ void SyscallDispatch(arch::TrapFrame* frame)
             // *OldProtect is the first page's protection before the change,
             // delivered before anything is modified so a faulting out-pointer
             // leaves the range untouched.
-            const u32 first_old_protect =
-                subsystems::win32::Win32ProtFromUserPte(mm::AddressSpaceProbePteRaw(target->as, aligned_base));
+            const u32 first_old_protect = subsystems::win32::Win32ProtFromUserPte(first_raw_pte);
             if (!mm::CopyToUser(reinterpret_cast<void*>(user_old), &first_old_protect, sizeof(first_old_protect)))
             {
                 frame->rax = kStatusAccessViolation;
                 return;
             }
         }
-        bool any_protect_failed = false;
-        for (u64 va = aligned_base; va < aligned_base + aligned_size; va += page_size)
+        u64 failed_idx = ~u64{0};
+        u64 idx = 0;
+        for (u64 va = aligned_base; va < aligned_base + aligned_size; va += page_size, ++idx)
         {
-            if (!mm::AddressSpaceProtectUserPage(target->as, va, pte_flags | mm::kPagePresent))
+            const bool ok = is_no_access
+                                ? mm::AddressSpaceProtectUserPageNoAccess(target->as, va)
+                                : mm::AddressSpaceProtectUserPage(target->as, va, pte_flags | mm::kPagePresent);
+            if (!ok)
             {
-                any_protect_failed = true;
+                failed_idx = idx;
+                break;
             }
         }
-        frame->rax = any_protect_failed ? kStatusInvalidParameter : kStatusSuccess;
+        if (failed_idx != ~u64{0})
+        {
+            const u64 rollback_limit = failed_idx < kProtectRollbackCapPages ? failed_idx : kProtectRollbackCapPages;
+            for (u64 r = 0; r < rollback_limit; ++r)
+            {
+                const u64 rva = aligned_base + r * page_size;
+                const unsigned shift = static_cast<unsigned>(r & 3u) * 2u;
+                const u8 code = static_cast<u8>((static_cast<unsigned>(prior_prot_bits[r >> 2]) >> shift) & 3u);
+                if (code == 0)
+                {
+                    (void)mm::AddressSpaceProtectUserPageNoAccess(target->as, rva);
+                }
+                else
+                {
+                    u64 restore_flags = mm::kPagePresent | mm::kPageUser | mm::kPageNoExecute;
+                    if (code == 2)
+                        restore_flags |= mm::kPageWritable;
+                    else if (code == 3)
+                        restore_flags &= ~mm::kPageNoExecute;
+                    (void)mm::AddressSpaceProtectUserPage(target->as, rva, restore_flags);
+                }
+            }
+            frame->rax = kStatusInvalidParameter;
+            return;
+        }
+        frame->rax = kStatusSuccess;
         return;
     }
 
@@ -3735,6 +3901,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
         return;
     case SYS_WIN32_DPI_AWARENESS:
         subsystems::win32::DoDpiAwareness(frame);
+        return;
+    case SYS_WIN_SEND_MSG:
+        subsystems::win32::DoWinSendMsg(frame);
         return;
     case SYS_FILE_TRUNCATE:
         subsystems::win32::DoFileTruncate(frame);

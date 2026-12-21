@@ -211,6 +211,10 @@ struct VfsNode
     /// Populated by mount/VFS lookups so subtree-rooted path mapping and
     /// mutations stay strictly confined to this node's subtree.
     char backend_path[256];
+    /// Pinned mount identity carried from MountEntry into VfsNode (0 = unpinned):
+    /// block generation (FAT32 / DuetFS) and FAT32 Volume::mount_incarnation.
+    u32 expected_block_generation;
+    u64 expected_mount_incarnation;
 };
 
 /// True when `n` is a real resolved node (backend != Invalid).
@@ -643,10 +647,12 @@ inline VfsNode VfsNodeFromRamfs(const RamfsNode* node)
 struct VfsBackendTarget
 {
     VfsBackend backend;
-    u32 handle;             ///< Fat32 vol idx, DuetFs/Ext4/Ntfs block_handle, Exfat vol idx
-    bool read_only;         ///< true when the matched mount or backend is read-only
-    bool custom_root;       ///< true when resolved under a custom per-process VfsNode jail
-    char backend_path[256]; ///< Canonical volume-relative path (or full RamVol path)
+    u32 handle;                     ///< Fat32 vol idx, DuetFs/Ext4/Ntfs block_handle, Exfat vol idx
+    bool read_only;                 ///< true when the matched mount or backend is read-only
+    bool custom_root;               ///< true when resolved under a custom per-process VfsNode jail
+    u32 expected_block_generation;  ///< non-zero: pinned block generation (FAT32 / DuetFS)
+    u64 expected_mount_incarnation; ///< non-zero: pinned FAT32 Volume::mount_incarnation
+    char backend_path[256];         ///< Canonical volume-relative path (or full RamVol path)
 };
 
 /// Canonicalize `raw_path` (against `cwd` when relative) and expand symlinks
@@ -687,6 +693,12 @@ bool VfsFormatDiskMountPoint(u32 idx, char* dst, u64 dst_cap);
 /// tail (`/` when `path == mount_point`).
 const MountEntry* VfsMountResolveVisible(const RamfsNode* root, const char* path, u64 path_max,
                                          const char** out_subpath);
+
+/// Value-snapshot sibling of `VfsMountResolveVisible`: copies the matched
+/// `MountEntry` under synchronization so concurrent mount/unmount cannot race
+/// readers inspecting the returned entry.
+bool VfsMountResolveVisibleCopy(const RamfsNode* root, const char* path, u64 path_max, MountEntry* out_entry,
+                                const char** out_subpath);
 
 /// Cross-mount path resolver. Walks `path` starting from `root`
 /// (a ramfs root, typically `Process::root`). When the path's

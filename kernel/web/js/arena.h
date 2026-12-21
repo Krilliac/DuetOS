@@ -49,10 +49,15 @@
  *     Pin() taken mid-call can leave the result below the pin while the
  *     property tables / strings written into it later sit above it.
  * Anything the checks above cannot prove safe stays allocated, exactly as
- * before. The proof rests on the write-barrier audit (see the wiki GAP): a
- * future writer that bypasses the object.cpp primitives without calling
- * NoteMutation could cause a dangling read, so the guarantee is "audited
- * safe", not "safe by construction".
+ * before. In particular, reassigning a pointer-bearing `var` (hoisted to an
+ * enclosing var scope) or a pointer-bearing `for (let ...)` header binding
+ * inside a loop triggers NoteMutation on that outer slot so the surviving
+ * value stays live after the loop; use block-scoped `let`/`const` (or
+ * unchanged pointer bindings) for O(1) per-iteration reclamation. The proof
+ * rests on the write-barrier audit (see the wiki GAP): a future writer that
+ * bypasses the object.cpp primitives without calling NoteMutation could cause
+ * a dangling read, so the guarantee is "audited safe", not "safe by
+ * construction".
  *
  * Context: kernel, single-threaded per eval. No locking — one Arena
  * belongs to one JsEval invocation.

@@ -500,6 +500,12 @@ case "${PROFILE}" in
             # returns once the kernel reaped all of the child's tasks.
             "[full] exit_group-threads: PASS"
             "[full] sigchld-after-reap: PASS"
+            "[l11-sigmask-smoke] PASS"
+            "[l11-rt-smoke] PASS"
+            "[l11-cgroup-cpu-smoke] PASS"
+            "[l11-cgroup-mem-smoke] PASS"
+            "[l11-cgroup-io-smoke] PASS"
+            "[l11-truncate-sigbus-smoke] PASS"
             # Tier 7 differentiator: bidirectional Linux ELF64 <-> Windows PE64
             # communication over a single DuetOS kernel pipe (KPipe) with clean
             # EOF propagation and zero leaked handles/tasks.
@@ -591,6 +597,7 @@ selftest_sigs=(
     "[fs/route-setmode-selftest] PASS"
     "[ntfs-selftest] PASS"
     "[sched-pi-selftest] PASS"
+    "[sched-rt-order-selftest] PASS"
     "[net/tls-selftest] PASS"
     "[tls-socket-selftest] PASS"
 )

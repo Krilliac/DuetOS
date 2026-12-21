@@ -120,6 +120,7 @@ constexpr u64 kDiskSectors = 512u;
 struct FakeDisk
 {
     std::vector<u8> media;
+    u64 write_calls = 0;
 };
 
 i32 FakeRead(void* c, u64 lba, u32 count, void* buf)
@@ -131,6 +132,7 @@ i32 FakeRead(void* c, u64 lba, u32 count, void* buf)
 i32 FakeWrite(void* c, u64 lba, u32 count, const void* buf)
 {
     auto* d = static_cast<FakeDisk*>(c);
+    ++d->write_calls;
     std::memcpy(d->media.data() + lba * kSs, buf, static_cast<std::size_t>(count) * kSs);
     return 0;
 }
@@ -301,11 +303,85 @@ void TestPartitionViewAccessor()
     EXPECT_FALSE(fs::gpt::GptPartitionBlockHandle(idx, 0, &out));
     EXPECT_FALSE(fs::gpt::GptPartitionBlockHandle(idx, 2, &out));
 }
+
+// L15 r3 (B6): generation-checked GptInitDiskForGeneration and
+// GptProbeForGeneration must refuse zero or stale generations with zero writes
+// to replacement media, and accept the exact live generation (including
+// atomic child-generation crash-dump ownership registration).
+void TestGenerationCheckedGptInitAndProbe()
+{
+    FakeDisk disk_a;
+    FakeDisk disk_b;
+    disk_a.media.assign(static_cast<std::size_t>(kDiskSectors * kSs), 0u);
+    disk_b.media.assign(static_cast<std::size_t>(kDiskSectors * kSs), 0x5Au);
+
+    BlockDesc da{};
+    da.name = "gptgen_a";
+    da.ops = &kFakeOps;
+    da.cookie = &disk_a;
+    da.sector_size = kSs;
+    da.sector_count = kDiskSectors;
+    da.is_ram_backed = true;
+
+    BlockDesc db = da;
+    db.name = "gptgen_b";
+    db.cookie = &disk_b;
+
+    const u32 h = BlockDeviceRegister(da);
+    EXPECT_NE(h, kBlockHandleInvalid);
+    const u32 gen_a = BlockDeviceGeneration(h);
+    EXPECT_NE(gen_a, 0u);
+
+    static const u8 kUnique[16] = {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6};
+    static const u8 kName[72] = {'C', 0, 'r', 0, 'a', 0, 's', 0, 'h', 0};
+    const fs::gpt::PartitionSpec spec{fs::gpt::kDuetCrashDumpTypeGuid, kUnique, 34, 200, 0, kName};
+
+    // Zero generation must fail closed with zero writes.
+    EXPECT_FALSE(fs::gpt::GptInitDiskForGeneration(h, 0u, kDiskSectors, kUnique, &spec, 1));
+    EXPECT_EQ(disk_a.write_calls, 0u);
+
+    // Replace disk A with disk B on the same handle; stale gen_a must fail
+    // closed for both GptInitDiskForGeneration and GptProbeForGeneration with
+    // zero writes touching disk B.
+    EXPECT_TRUE(BlockDeviceUnregister(h));
+    EXPECT_EQ(BlockDeviceReattach(h, db), h);
+    const u32 gen_b = BlockDeviceGeneration(h);
+    EXPECT_NE(gen_b, gen_a);
+
+    EXPECT_FALSE(fs::gpt::GptInitDiskForGeneration(h, gen_a, kDiskSectors, kUnique, &spec, 1));
+    EXPECT_EQ(disk_b.write_calls, 0u);
+    u32 idx = 99u;
+    EXPECT_FALSE(fs::gpt::GptProbeForGeneration(h, 0u, &idx));
+    EXPECT_FALSE(fs::gpt::GptProbeForGeneration(h, gen_a, &idx));
+
+    // Exact live generation succeeds for both init and probe, creates the
+    // partition view, and registers the crash-dump owned region on that child.
+    EXPECT_TRUE(fs::gpt::GptInitDiskForGeneration(h, gen_b, kDiskSectors, kUnique, &spec, 1));
+    EXPECT_TRUE(disk_b.write_calls > 0u);
+    EXPECT_TRUE(fs::gpt::GptProbeForGeneration(h, gen_b, &idx));
+    EXPECT_EQ(LivePartitionsOf(h), 1u);
+
+    u32 child = kBlockHandleInvalid;
+    for (u32 c = 0; c < BlockDeviceCount(); ++c)
+    {
+        u32 p = kBlockHandleInvalid;
+        u64 first = 0;
+        if (BlockDeviceIsAlive(c) && BlockDeviceIsPartition(c) && BlockDevicePartitionOf(c, &p, &first) && p == h)
+        {
+            child = c;
+            break;
+        }
+    }
+    EXPECT_NE(child, kBlockHandleInvalid);
+    EXPECT_TRUE(DiskRegionIsOwned(child, 0u, 200u - 34u + 1u));
+    EXPECT_TRUE(BlockDeviceUnregisterForGeneration(h, gen_b));
+}
 } // namespace
 
 int main()
 {
     TestReattachRestoresPartitions();
     TestPartitionViewAccessor();
+    TestGenerationCheckedGptInitAndProbe();
     return ::duetos_host_test::finish_main("gpt_reattach_reprobe_w3u_c1");
 }

@@ -298,6 +298,17 @@ re-created. Before, cookies came from a 32-entry table that only grew, so
 the 33rd create failed, and destroy left the handle registered. Host test:
 `tests/host/test_storage_raid_destroy_w3u_c1.cpp`.
 
+**Partition views (`PartitionBlockDeviceCreate`).** A view's block-layer
+cookie is its `(parent handle, parent generation & 0xFFFF, first_lba)`
+packed into the pointer value (`PartitionCookieEncode` in `block.h`), the
+same rule as the RAID cookie: nothing is allocated, so a full registry or an
+unregister leaks nothing. Unregistering a parent unregisters its views, and
+a partition op whose cookie names an older parent generation returns -1
+instead of addressing the re-attached disk. `first_lba` is limited to 2^41
+sectors; larger geometry is refused. Known limit: RAM block devices have no
+destroy (every user is a boot self-test). Host test:
+`tests/host/test_block_partition_cookie.cpp`.
+
 ## FS-layer plumbing
 
 - `Fat32Sync(volume)` → `BlockDeviceFlush(handle)` — public API.

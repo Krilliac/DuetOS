@@ -6,6 +6,12 @@
 // those TUs only — never include this header from outside
 // kernel/drivers/usb/.
 //
+// Lock order: g_xhci_life_mutex (XhciInit / XhciShutdown bodies,
+// xhci_init.cpp) -> class-driver lifecycle mutexes (btusb, cdc_ecm,
+// rndis) -> xHCI spinlocks (leaf). Never take a sleeping mutex while
+// holding an xHCI spinlock, and never submit a command while holding a
+// ring spinlock.
+//
 // Slice 1 (this commit): completion-code → human-name lookup.
 // Future slices will lift the shared structs (Trb, ErstEntry,
 // Runtime, ControllerInfo, PortRecord, DeviceState) and the MMIO
@@ -21,6 +27,7 @@
 #include "drivers/usb/hid_descriptor.h"
 #include "drivers/usb/xhci.h"
 #include "drivers/usb/xhci_quirks.h"
+#include "drivers/usb/xhci_frames.h"
 #if defined(DUETOS_HOST_TEST) && defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #endif
@@ -341,6 +348,7 @@ struct HidRumbleTransport
     u8 int_out_ep;    // configured interrupt-OUT endpoint, 0 = use SET_REPORT
     u8 report_id;     // Output report ID (0 = none)
     u32 device_gen;   // DeviceState::device_gen captured at bring-up
+    u64 device_token; // globally unique (device_index+1, device_gen) token for multi-controller safety
 };
 
 // One live HID interrupt-IN endpoint. A composite HID device (a
@@ -381,13 +389,15 @@ struct HidEndpoint
     // this struct is the ctx bound into drivers/input via
     // GamepadBindRumbleSink; HidGamepadRumbleSink reads it. Lives in
     // the g_devices table so the pointer stays valid across a teardown
-    // (the sink re-validates the slot through DeviceForSlot).
+    // (the sink validates the controller-qualified device_token via
+    // XhciSendHidOutputReportByToken / DeviceOpAcquireByToken).
     HidRumbleTransport rumble;
 };
 
 struct DeviceState
 {
     bool in_use;
+    bool reserved; // claimed by AllocDeviceSlot before AddressDevice publishes in_use
     u8 slot_id;
     u8 port_num;
     u8 speed;
@@ -500,6 +510,10 @@ struct DeviceState
     u16 msc_bulk_in_mps;
     u8 msc_bulk_out_ep;
     u16 msc_bulk_out_mps;
+    // Bitmask indexed by DCI (bits 1..31): set when ResetEndpoint succeeded on
+    // a Halted endpoint whose SetTrDequeue or CLEAR_FEATURE(ENDPOINT_HALT)
+    // failed, cleared only once CLEAR_FEATURE(ENDPOINT_HALT) succeeds.
+    volatile u32 ep_halt_clear_pending_mask;
     bool gone; // latched true on device/controller unplug
     // Fields from ep0_in_use onward sit OUTSIDE the ZeroBytes prefix in
     // ResetDeviceState so teardown drains in-flight users and preserves
@@ -511,6 +525,11 @@ struct DeviceState
     // ResetDeviceState while it wipes the record. Teardown drains it
     // before any HID ring / buffer page goes back to the allocator.
     volatile u32 hid_busy;
+    // Generation-checked active device-operation claim (bulk/control/intr/
+    // recover). Bit 31 (kDeviceOpClosing) is set by ResetDeviceState before
+    // draining bits 0..30 to zero; if undrained, the record and its rings are
+    // permanently quarantined.
+    volatile u32 op_inflight;
     volatile u32 device_gen;
     XhciSpinLock bulk_in_lock;
     XhciSpinLock bulk_out_lock;
@@ -540,6 +559,10 @@ struct PollTaskArg
     ControllerInfo* info;
     duetos::sched::WaitQueue wait;
     u8 irq_vector; // 0 == MSI-X not bound, polling fallback
+    // 1 from InitOne's spawn until HidPollEntry leaves its loop (release
+    // store). XhciShutdown waits for 0 before it frees the controller's
+    // rings or a later InitOne rewrites this record.
+    volatile u32 running;
 };
 
 extern constinit PollTaskArg g_poll_args[kMaxControllers];
@@ -557,6 +580,29 @@ extern const ::duetos::arch::IrqHandler kXhciIrqStamps[kMaxControllers];
 // Allocate one zeroed 4 KiB frame; return both phys + kernel-virtual
 // pointer. False on out-of-memory.
 bool AllocZeroPage(mm::PhysAddr* out_phys, void** out_virt);
+
+// Allocate one zeroed 4 KiB frame obeying controller AC64 addressing limits
+// (strictly below 4 GiB when !ac64). Returns false on OOM or unaddressable
+// memory without leaking the frame.
+bool AllocZeroPageForAc64(bool ac64, mm::PhysAddr* out_phys, void** out_virt);
+
+// Serialise xHCI lifecycle transitions (Init / Shutdown / Restart /
+// HotplugPoll / PortDetach / PortReattach). Defined in xhci_init.cpp.
+void XhciLifeLockAcquire();
+void XhciLifeLockRelease();
+
+class XhciLifeLock
+{
+  public:
+    XhciLifeLock() { XhciLifeLockAcquire(); }
+    ~XhciLifeLock() { XhciLifeLockRelease(); }
+    XhciLifeLock(const XhciLifeLock&) = delete;
+    XhciLifeLock& operator=(const XhciLifeLock&) = delete;
+};
+
+// Reset per-controller hotplug first-poll priming flags (called under
+// XhciLifeLock on shutdown / restart).
+void XhciResetHotplugPrimed();
 
 // Wait for a u32 MMIO register to satisfy `(value & mask) == match`.
 // Returns true if the predicate held within `iters` polls.
@@ -621,6 +667,14 @@ bool WaitCmdCompletion(Runtime& rt, u64 expect_phys, u32* out_status, u8* out_sl
 // context pointer is left in place (the controller may still own it)
 // and false is returned.
 bool XhciDisableSlot(Runtime& rt, u8 slot_id);
+
+// A command the driver cannot recover from in place (a failed Disable
+// Slot) asks for a whole-driver restart, run by the xhci-reset task
+// (xhci_init.cpp) under a bounded budget (xhci_frames.h). Lock-free, any
+// task context; `why` must be a static string.
+void XhciRequestControllerReset(const char* why);
+// Consume a pending request: true once per request. xhci-reset task only.
+bool XhciTakeControllerResetRequest(const char** out_why);
 
 // Side cache for Transfer Events popped by a consumer that does not own
 // them (keyed by TRB pointer). Command Completions share the same array
@@ -714,6 +768,78 @@ bool ControlOutWithData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bReq
 // Returns nullptr on miss.
 DeviceState* DeviceForSlot(u8 slot_id);
 
+// Controller-qualified lookup of g_devices matching `(ctrlr_idx, slot_id)`.
+// Required during enumeration so two controllers allocating the same slot_id
+// never cross-route EP0 transfers.
+DeviceState* DeviceForControllerSlot(u32 ctrlr_idx, u8 slot_id);
+
+inline u32 ControllerIndexOf(const Runtime& rt)
+{
+    if (rt.info != nullptr && rt.info >= g_controllers && rt.info < g_controllers + kMaxControllers)
+        return static_cast<u32>(rt.info - g_controllers);
+    return 0u;
+}
+
+// O(1) lookup by globally unique device token `(index, device_gen)`.
+// Returns nullptr when index is out of range, not in_use, gone, or gen differs.
+DeviceState* DeviceForToken(u64 token);
+
+inline constexpr u32 kDeviceOpClosing = 0x80000000u;
+
+// Generation-validated operation pin covering bulk/control/interrupt/recover
+// transfers. Succeeds only while the record is in_use, not gone, not closing,
+// matches `token` (or live slot), and belongs to a live controller. Every
+// non-null return MUST be paired with DeviceOpRelease(*dev).
+DeviceState* DeviceOpAcquireByToken(u64 token);
+DeviceState* DeviceOpAcquireBySlot(u8 slot_id);
+void DeviceOpRelease(DeviceState& dev);
+
+class DeviceOpScope
+{
+  public:
+    explicit DeviceOpScope(DeviceState* dev) : m_dev(dev) {}
+    ~DeviceOpScope()
+    {
+        if (m_dev != nullptr)
+            DeviceOpRelease(*m_dev);
+    }
+    DeviceState* Get() const { return m_dev; }
+    DeviceOpScope(const DeviceOpScope&) = delete;
+    DeviceOpScope& operator=(const DeviceOpScope&) = delete;
+
+  private:
+    DeviceState* m_dev;
+};
+
+// True when a prior ResetDeviceState timed out draining a live consumer on
+// `dev`, so the slot and its DMA pages are permanently quarantined.
+bool IsDeviceDrainQuarantined(const DeviceState& dev);
+
+// True when any device slot belonging to `ctrlr_idx` is drain-quarantined
+// (hotplug must not enumerate replacement devices on that controller until a
+// controller reset/quiescence clears hardware state).
+bool ControllerHasDrainQuarantinedDevice(u32 ctrlr_idx);
+
+// Close new DeviceOpAcquire* admission on `dev` (gone=true, bump device_gen,
+// latch kDeviceOpClosing) and boundedly drain active op_inflight, ep0_in_use,
+// int_out_busy, and hid_busy holders BEFORE Disable Slot is issued. Returns
+// false (marking `dev` drain-quarantined) on timeout.
+bool DrainDeviceConsumers(DeviceState& dev);
+
+// Shutdown-time non-blocking quiescence retry for a previously drain-quarantined
+// device record: if every stalled consumer has now exited, clears quarantine,
+// collects and frees/quarantines pages cleanly, resets the record, and returns
+// true; if any consumer is still inside, leaves the record intact without
+// walking mutable endpoint fields and returns false. When non-null and reclaim
+// succeeds, `*out_reclaimed_token` receives the original pre-bump device token
+// so shutdown can deliver exact-token class-driver quarantine reclaim.
+bool TryReclaimDrainQuarantinedDevice(DeviceState& dev, bool dma_released, bool keep_gone = true,
+                                      u64* out_reclaimed_token = nullptr);
+
+// Number of device teardown / detach drains that timed out and were quarantined
+// without walking mutable endpoint page fields.
+u64 XhciQuarantinedDevicesCount();
+
 // Latch a controller offline on surprise-removal / fatal USBSTS (idempotent).
 inline bool XhciIsControllerGone(const Runtime& rt)
 {
@@ -763,7 +889,10 @@ void ZeroBytes(void* p, u64 n);
 
 // Reset all payload/ring fields of `dev` safely while holding each endpoint
 // lock so concurrent submitters never observe zeroed locks or torn state.
-void ResetDeviceState(DeviceState& dev, bool keep_gone);
+// Returns true iff every busy flag (ep0_in_use, int_out_busy, hid_busy)
+// drained within the bounded wait; on false, leaves `dev.gone = true` and
+// preserves pointers so live users cannot dereference freed/zeroed state.
+bool ResetDeviceState(DeviceState& dev, bool keep_gone);
 
 // HID consumer quiesce (pairs with ResetDeviceState's hid_busy drain).
 // The poll task calls HidConsumerClaim before it touches a HID endpoint's
@@ -775,11 +904,17 @@ void ResetDeviceState(DeviceState& dev, bool keep_gone);
 bool HidConsumerClaim(DeviceState& dev, u32 expected_gen);
 void HidConsumerRelease(DeviceState& dev);
 
-// Retire a device record: ResetDeviceState(dev, keep_gone), then return
-// every DMA page it owned to the frame allocator when `dma_released` (the
-// slot was never enabled, its Disable Slot completed, or the controller
-// halted) and quarantine them (counted, WARN) otherwise. Task context.
-void TeardownDeviceState(DeviceState& dev, bool dma_released, bool keep_gone = false);
+// Retire a device record: drain all active consumers, collect DMA pages AFTER
+// drain succeeds (before zeroing the record), then return them to the frame
+// allocator when `dma_released` (the slot was never enabled, its Disable Slot
+// completed, or the controller halted) and quarantine them otherwise. When
+// `detached_token_override` is non-zero (e.g., XhciPortDetachLocked already
+// bumped `device_gen` during a prior drain and delivered that original token
+// to class drivers), quarantine records preserve `detached_token_override` on
+// timeout instead of the post-bump generation. Returns true iff all consumers
+// drained cleanly (false = drain timed out and record was quarantined). Task
+// context.
+bool TeardownDeviceState(DeviceState& dev, bool dma_released, bool keep_gone = false, u64 detached_token_override = 0u);
 
 // Disable Slot for `slot_id` after a failed AddressDeviceWithTopology and
 // retire the record that call parked (in_use + gone, pages intact) with
@@ -859,6 +994,11 @@ bool HidGamepadRumbleSink(void* ctx, const u8* report, u32 len);
 // defeat ABA reuse of a slot across XhciRestart / ResetDeviceState.
 bool XhciSendHidOutputReportChecked(u8 slot_id, u32 expected_gen, u8 iface_num, u8 int_out_ep, u8 report_id,
                                     const u8* data, u32 len);
+
+// Multi-controller-safe token-addressed HID output report helper (interrupt-OUT
+// submission + polling + EP0 SET_REPORT fallback all pinned by device_token).
+bool XhciSendHidOutputReportByToken(u64 device_token, u8 iface_num, u8 int_out_ep, u8 report_id, const u8* data,
+                                    u32 len);
 
 // Hook run after an EP0 control transfer issued on behalf of the HID
 // output path (SET_REPORT fallback). Control-transfer completion waits

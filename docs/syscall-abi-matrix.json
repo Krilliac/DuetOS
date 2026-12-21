@@ -4937,6 +4937,14 @@
   },
   {
     "abi": "native",
+    "number": 247,
+    "name": "SYS_WIN_SEND_MSG",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
     "number": 512,
     "name": "native_gapfill_0x200",
     "status": "translated",

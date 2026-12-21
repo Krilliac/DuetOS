@@ -309,7 +309,7 @@ inline u32 CanonicalizeWtf8Copy(const char* src, u32 len, char* dst)
             continue;
         }
         const u32 n = Wtf8SeqLen(src, len, i);
-        if (n == 3 && b == 0xEDu && i + 6 <= len)
+        if (n == 3 && b == 0xEDu && len - i >= 6u)
         {
             u32 hi = 0;
             Wtf8Decode(src, len, i, hi);

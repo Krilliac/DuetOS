@@ -246,4 +246,5 @@ enum duet_native_syscall_number
     DUET_SYS_PTY_IOCTL = 244,
     DUET_SYS_FILE_SET_MODE = 245,
     DUET_SYS_WIN32_DPI_AWARENESS = 246,
+    DUET_SYS_WIN_SEND_MSG = 247,
 };

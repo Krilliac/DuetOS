@@ -36,8 +36,14 @@ HEARTBEAT = (ROOT / "kernel/diag/heartbeat.cpp").read_text(encoding="utf-8")
 KPATH = (ROOT / "kernel/diag/kpath_persist.cpp").read_text(encoding="utf-8")
 FAT32_H = (ROOT / "kernel/fs/fat32.h").read_text(encoding="utf-8")
 FAT32_C = (ROOT / "kernel/fs/fat32.cpp").read_text(encoding="utf-8")
+INSTALLER_C = (ROOT / "kernel/fs/installer.cpp").read_text(encoding="utf-8")
 
-BLOCKING_FAT32 = re.compile(r"Fat32(CreateAtPath|DeleteAtPath|WriteInPlace|LookupPath)\s*\(")
+COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
+
+
+def strip_comments(src: str) -> str:
+    """Remove C/C++ line and block comments while preserving line structure."""
+    return COMMENT_RE.sub("", src)
 
 
 def body(src: str, signature: str) -> str:
@@ -45,41 +51,168 @@ def body(src: str, signature: str) -> str:
     return src[start : src.index("\n}", start) + 2]
 
 
+def clean_body(src: str, signature: str) -> str:
+    return strip_comments(body(src, signature))
+
+
+def validate_try_acquire_esp(fn_code: str) -> None:
+    """Verify Fat32TryAcquireEspVolume bounds the actual ESP slot and pairs every error return with unlock."""
+    code = strip_comments(fn_code)
+    if re.search(r"\bMutexLock\s*\(", code) or re.search(r"\.lock\s*\(", code):
+        raise AssertionError("Fat32TryAcquireEspVolume must not fall back to a blocking lock")
+    m_null = re.search(r"if\s*\(\s*out_vol\s*==\s*nullptr\s*\)\s*return\s+Fat32TryStatus::None\s*;", code)
+    m_begin = re.search(r"BeginBestEffortSlot\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*,", code)
+    if not m_begin:
+        raise AssertionError("Fat32TryAcquireEspVolume must call BeginBestEffortSlot(<slot_var>, ...), not a literal")
+    slot_arg = m_begin.group(1)
+    if slot_arg in ("0", "0u", "0U"):
+        raise AssertionError("Fat32TryAcquireEspVolume must acquire snap.esp.slot, never hardcoded slot 0")
+    if not m_null or m_null.start() >= m_begin.start():
+        raise AssertionError("Fat32TryAcquireEspVolume must reject out_vol == nullptr before BeginBestEffortSlot")
+    if slot_arg != "snap.esp.slot":
+        assign_pat = rf"\b{re.escape(slot_arg)}\s*=\s*snap\.esp\.slot\s*;"
+        m_assign = re.search(assign_pat, code)
+        if not m_assign or m_assign.start() >= m_begin.start():
+            raise AssertionError(f"slot argument '{slot_arg}' must be loaded from snap.esp.slot before acquire")
+
+    # Every non-Ok return AFTER BeginBestEffortSlot succeeds (excluding the
+    # immediate Busy return for a failed acquire) must directly follow its own
+    # EndBestEffortSlot(slot_arg) inside the same block so no error branch can
+    # leak the acquired slot mutex.
+    m_busy_ret = re.search(r"return\s+Fat32TryStatus::Busy\s*;", code[m_begin.end() :])
+    if not m_busy_ret:
+        raise AssertionError("Fat32TryAcquireEspVolume must return Fat32TryStatus::Busy when acquire fails")
+    post_acquire = code[m_begin.end() + m_busy_ret.end() :]
+    err_returns = list(re.finditer(r"return\s+Fat32TryStatus::(None|ReadOnly)\s*;", post_acquire))
+    if len(err_returns) < 3:
+        raise AssertionError("Fat32TryAcquireEspVolume must keep post-acquire occupancy/identity/RO checks")
+    unlock_pat = re.compile(rf"EndBestEffortSlot\s*\(\s*{re.escape(slot_arg)}\s*\)\s*;\s*$")
+    for m_ret in err_returns:
+        # Look back to the enclosing `{` (or previous `;` outside EndBestEffortSlot)
+        prefix = post_acquire[: m_ret.start()]
+        last_brace = prefix.rfind("{")
+        stmt_window = prefix[last_brace + 1 :] if last_brace >= 0 else prefix
+        if not unlock_pat.search(stmt_window):
+            raise AssertionError(
+                f"post-acquire error return '{m_ret.group(0)}' is missing an immediately preceding EndBestEffortSlot({slot_arg})"
+            )
+
+
+def _assert_busy_returns_false(code: str, fn_name: str) -> None:
+    busy_branch = re.search(
+        r"if\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s*==\s*(?:::duetos::fs::fat32::)?Fat32TryStatus::Busy\s*\)\s*"
+        r"(?:\{[^{}]*?\breturn\s+false\s*;\s*\}|\breturn\s+false\s*;)",
+        code,
+        re.DOTALL,
+    )
+    if not busy_branch:
+        raise AssertionError(f"{fn_name} must bind Fat32TryStatus::Busy directly to `return false;`")
+
+
+def validate_boot_slot_step(fn_code: str) -> None:
+    """Verify BootSlotStep uses bounded ESP acquire + paired release and no unbounded helpers."""
+    code = strip_comments(fn_code)
+    for forbidden in ("FindBootSlotVolume", "Fat32EspVolume", "Fat32VolumeIsReadOnly", "Fat32BeginBestEffort"):
+        if re.search(rf"\b{forbidden}\s*\(", code):
+            raise AssertionError(f"BootSlotStep must not call {forbidden}()")
+    m_try = re.search(r"\bFat32TryAcquireEspVolume\s*\(", code)
+    if not m_try:
+        raise AssertionError("BootSlotStep must acquire ESP via Fat32TryAcquireEspVolume")
+    if not re.search(r"\bFat32EndBestEffortForVolume\s*\(", code):
+        raise AssertionError("BootSlotStep must release ESP via Fat32EndBestEffortForVolume")
+    m_trans = re.search(r"\bBootSlotTransition\s*\(", code)
+    if not m_trans or m_try.start() >= m_trans.start():
+        raise AssertionError("BootSlotStep must acquire ESP before BootSlotTransition")
+    between = code[m_try.start() : m_trans.start()]
+    _assert_busy_returns_false(between, "BootSlotStep")
+
+
+def validate_no_volume_handled(fn_code: str) -> None:
+    """Verify BootSlotNoVolumeHandled is bounded and releases an Ok ESP acquisition."""
+    code = strip_comments(fn_code)
+    for forbidden in ("BootSlotLayoutPresent", "Fat32EspVolume", "Fat32VolumeIsReadOnly", "FindBootSlotVolume"):
+        if re.search(rf"\b{forbidden}\s*\(", code):
+            raise AssertionError(f"BootSlotNoVolumeHandled must not call {forbidden}()")
+    m_try = re.search(r"\bFat32TryAcquireEspVolume\s*\(", code)
+    m_scan = re.search(r"\bBootSlotLayoutPresentBestEffort\s*\(", code)
+    if not m_try or not m_scan or m_try.start() >= m_scan.start():
+        raise AssertionError("BootSlotNoVolumeHandled must call Fat32TryAcquireEspVolume then BootSlotLayoutPresentBestEffort")
+    between = code[m_try.start() : m_scan.start()]
+    _assert_busy_returns_false(between, "BootSlotNoVolumeHandled")
+    ok_branch = re.search(
+        r"if\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s*==\s*(?:::duetos::fs::fat32::)?Fat32TryStatus::Ok\s*\)\s*"
+        r"\{[^{}]*?\bFat32EndBestEffortForVolume\s*\([^)]*\)\s*;[^{}]*?\}",
+        between,
+        re.DOTALL,
+    )
+    if not ok_branch:
+        raise AssertionError("BootSlotNoVolumeHandled must bind Fat32TryStatus::Ok directly to Fat32EndBestEffortForVolume")
+
+
 class BestEffortApiExists(unittest.TestCase):
     def test_bounded_acquire_is_declared(self) -> None:
-        self.assertIn("Fat32BeginBestEffort", FAT32_H)
-        self.assertIn("Fat32EndBestEffort", FAT32_H)
+        hdr = strip_comments(FAT32_H)
+        for sym in (
+            "Fat32BeginBestEffort",
+            "Fat32EndBestEffort",
+            "Fat32BeginBestEffortForVolume",
+            "Fat32EndBestEffortForVolume",
+            "Fat32TryAcquireEspVolume",
+        ):
+            self.assertRegex(hdr, rf"\b{sym}\s*\(")
 
     def test_acquire_is_actually_bounded(self) -> None:
         for sig in ("bool Fat32BeginBestEffort(", "bool Fat32BeginBestEffortForVolume("):
             with self.subTest(signature=sig):
-                wrapper = body(FAT32_C, sig)
-                self.assertIn("BeginBestEffortSlot(", wrapper)
+                wrapper = clean_body(FAT32_C, sig)
+                self.assertRegex(wrapper, r"\bBeginBestEffortSlot\s*\(")
                 self.assertNotRegex(wrapper, r"\bMutexLock\s*\(",
                                     "must not fall back to a blocking acquire")
+                self.assertNotRegex(wrapper, r"\.lock\s*\(",
+                                    "host-test path must not fall back to a blocking lock")
 
-        helper = body(FAT32_C, "bool BeginBestEffortSlot(")
-        self.assertIn("MutexLockTimed", helper,
-                      "an unbounded MutexLock here would defeat the whole point")
-        self.assertIn("try_lock()", helper,
-                      "host-test path must also use a non-blocking try_lock")
+        validate_try_acquire_esp(body(FAT32_C, "Fat32TryStatus Fat32TryAcquireEspVolume("))
+
+        helper = clean_body(FAT32_C, "bool BeginBestEffortSlot(")
+        self.assertRegex(helper, r"\bMutexLockTimed\s*\(",
+                         "an unbounded MutexLock here would defeat the whole point")
+        self.assertRegex(helper, r"\.try_lock\s*\(",
+                         "host-test path must also use a non-blocking try_lock")
         self.assertNotRegex(helper, r"\bMutexLock\s*\(",
                             "must not fall back to a blocking acquire")
         self.assertNotRegex(helper, r"\.lock\s*\(",
                             "host-test path must not fall back to a blocking lock")
 
+        probe = clean_body(INSTALLER_C, "bool BootSlotLayoutPresentBestEffort(")
+        self.assertRegex(probe, r"\bFat32BeginBestEffortForVolume\s*\(")
+        self.assertRegex(probe, r"\bFat32EndBestEffortForVolume\s*\(")
+        self.assertRegex(probe, r"\breturn\s+false\s*;",
+                         "contended volume scan must bail out, never block")
+        self.assertNotRegex(probe, r"\bMutexLock\s*\(",
+                            "must not fall back to a blocking acquire")
+
     def test_result_cannot_be_silently_ignored(self) -> None:
-        self.assertIn("[[nodiscard]]", FAT32_H,
-                      "ignoring the acquire result would fall through into blocking calls")
+        hdr = strip_comments(FAT32_H)
+        for decl in (
+            r"\[\[\s*nodiscard\s*\]\]\s+bool\s+Fat32BeginBestEffort\s*\(",
+            r"\[\[\s*nodiscard\s*\]\]\s+bool\s+Fat32BeginBestEffortForVolume\s*\(",
+            r"\[\[\s*nodiscard\s*\]\]\s+Fat32TryStatus\s+Fat32TryAcquireEspVolume\s*\(",
+        ):
+            self.assertRegex(hdr, decl,
+                             "ignoring a best-effort acquire result would fall through into blocking calls")
 
     def test_reentrant_call_is_refused(self) -> None:
         # Re-entering would make the paired End release a lock an outer
         # scope still owns.
-        for sig in ("bool Fat32BeginBestEffort(", "bool Fat32BeginBestEffortForVolume("):
+        for sig in (
+            "bool Fat32BeginBestEffort(",
+            "bool Fat32BeginBestEffortForVolume(",
+            "Fat32TryStatus Fat32TryAcquireEspVolume(",
+        ):
             with self.subTest(signature=sig):
-                self.assertIn("BeginBestEffortSlot(", body(FAT32_C, sig))
+                self.assertRegex(clean_body(FAT32_C, sig), r"\bBeginBestEffortSlot\s*\(")
 
-        helper = body(FAT32_C, "bool BeginBestEffortSlot(")
+        helper = clean_body(FAT32_C, "bool BeginBestEffortSlot(")
         self.assertIn("AtomicLoadAcquire(&state.mutex.owner) == me", helper)
         self.assertLess(
             helper.index("AtomicLoadAcquire(&state.mutex.owner) == me"),
@@ -98,44 +231,83 @@ class HeartbeatNeverBlocks(unittest.TestCase):
     # The boot-slot writer (formerly PersistBootSlotState) is BootSlotStep:
     # it loads and persists /boot/duetos-slot.cfg through the updater.
     def test_persist_takes_the_bounded_path(self) -> None:
-        fn = body(HEARTBEAT, "bool BootSlotStep(")
-        self.assertIn("Fat32BeginBestEffort", fn)
-        self.assertIn("Fat32EndBestEffort", fn)
-
-    def test_persist_returns_early_when_contended(self) -> None:
-        fn = body(HEARTBEAT, "bool BootSlotStep(")
-        i_try = fn.index("Fat32BeginBestEffort")
-        window = fn[i_try : i_try + 400]
-        self.assertIn("return false", window,
-                      "on a failed acquire the writer must skip, not continue")
-        # The ESP read/write must come after the guarded early-return. It
-        # runs through BootSlotTransition (transition or re-persist).
-        self.assertLess(i_try, fn.index("BootSlotTransition("))
-        transition = body(HEARTBEAT, "BootSlotTransition(")
+        validate_boot_slot_step(body(HEARTBEAT, "bool BootSlotStep("))
+        transition = clean_body(HEARTBEAT, "BootSlotTransition(")
         for call in ("UpdaterBeginBootAttempt", "UpdaterConfirmBootHealthy", "UpdaterPersistBootSlotState"):
-            self.assertIn(call, transition)
+            self.assertRegex(transition, rf"\b{call}\s*\(")
+
+    def test_no_volume_handler_is_also_bounded(self) -> None:
+        validate_no_volume_handled(body(HEARTBEAT, "bool BootSlotNoVolumeHandled("))
 
     def test_hung_task_tick_still_runs_from_the_beat(self) -> None:
         # If this moves, the rationale above changes and this contract
         # should be revisited rather than silently kept.
-        self.assertIn("HungTaskTick()", HEARTBEAT)
+        self.assertRegex(strip_comments(HEARTBEAT), r"\bHungTaskTick\s*\(")
 
 
 class KpathFlushNeverBlocks(unittest.TestCase):
     def test_flush_takes_the_bounded_path(self) -> None:
-        fn = body(KPATH, "void KPathPersistFlush()")
-        self.assertIn("Fat32BeginBestEffort", fn)
-        self.assertIn("Fat32EndBestEffort", fn)
+        fn = clean_body(KPATH, "void KPathPersistFlush()")
+        self.assertRegex(fn, r"\bFat32BeginBestEffort\s*\(")
+        self.assertRegex(fn, r"\bFat32EndBestEffort\s*\(")
 
     def test_flush_skips_rather_than_falling_through(self) -> None:
-        fn = body(KPATH, "void KPathPersistFlush()")
-        i_try = fn.index("Fat32BeginBestEffort")
-        guard_window = fn[i_try : i_try + 300]
-        self.assertIn("return", guard_window,
-                      "a contended volume must skip the TSV, never block the sentinel")
-        # The actual write must come after the guarded early-return.
-        i_write = fn.index("WriteScratchToVolume")
-        self.assertLess(i_try, i_write)
+        fn = clean_body(KPATH, "void KPathPersistFlush()")
+        m_try = re.search(r"\bFat32BeginBestEffort\s*\(", fn)
+        m_write = re.search(r"\bWriteScratchToVolume\s*\(", fn)
+        self.assertIsNotNone(m_try)
+        self.assertIsNotNone(m_write)
+        assert m_try is not None and m_write is not None
+        self.assertLess(m_try.start(), m_write.start())
+        self.assertRegex(fn[m_try.start() : m_write.start()], r"\breturn\b",
+                         "a contended volume must skip the TSV, never block the sentinel")
+
+
+class NegativeControlSelfTests(unittest.TestCase):
+    """Prove the contract validators catch real mutations and ignore comments."""
+
+    def test_rejects_slot_zero_regression(self) -> None:
+        mutated = body(FAT32_C, "Fat32TryStatus Fat32TryAcquireEspVolume(").replace(
+            "BeginBestEffortSlot(slot,", "BeginBestEffortSlot(0u,"
+        )
+        with self.assertRaises(AssertionError):
+            validate_try_acquire_esp(mutated)
+
+    def test_rejects_missing_unlock_on_single_error_branch(self) -> None:
+        mutated = body(FAT32_C, "Fat32TryStatus Fat32TryAcquireEspVolume(").replace(
+            "EndBestEffortSlot(slot);\n        return Fat32TryStatus::ReadOnly;",
+            "return Fat32TryStatus::ReadOnly;",
+        )
+        with self.assertRaises(AssertionError):
+            validate_try_acquire_esp(mutated)
+
+    def test_rejects_missing_return_false_in_busy_branch(self) -> None:
+        mutated = body(HEARTBEAT, "bool BootSlotStep(").replace(
+            'LogWithValue(LogLevel::Warn, "kheartbeat", "boot-slot step: volume busy, retry next beat", confirm_healthy);\n        return false;',
+            'LogWithValue(LogLevel::Warn, "kheartbeat", "boot-slot step: volume busy, retry next beat", confirm_healthy);',
+        )
+        with self.assertRaises(AssertionError):
+            validate_boot_slot_step(mutated)
+
+    def test_rejects_whitespace_obfuscated_unbounded_call(self) -> None:
+        mutated = body(HEARTBEAT, "bool BootSlotStep(").replace(
+            "return false;", "Fat32EspVolume (); return false;", 1
+        )
+        with self.assertRaises(AssertionError):
+            validate_boot_slot_step(mutated)
+
+    def test_rejects_missing_paired_release_in_no_volume_handler(self) -> None:
+        mutated = body(HEARTBEAT, "bool BootSlotNoVolumeHandled(").replace(
+            "Fat32EndBestEffortForVolume(esp);", "// leaked lock"
+        )
+        with self.assertRaises(AssertionError):
+            validate_no_volume_handled(mutated)
+
+    def test_ignores_harmless_comment_mentioning_unbounded_helper(self) -> None:
+        commented = body(HEARTBEAT, "bool BootSlotStep(").replace(
+            "const bs::Slot cmdline_slot", "// Note: never call Fat32EspVolume() here.\n    const bs::Slot cmdline_slot", 1
+        )
+        validate_boot_slot_step(commented)
 
 
 if __name__ == "__main__":

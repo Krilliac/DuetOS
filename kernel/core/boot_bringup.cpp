@@ -191,6 +191,7 @@
 #include "drivers/usb/usb4.h"
 #include "drivers/usb/usb4_pci.h"
 #include "drivers/usb/msc_scsi.h"
+#include "drivers/usb/msc_usb.h"
 #include "drivers/usb/usb.h"
 #include "drivers/usb/xhci.h"
 #include "net/net_smoke.h"
@@ -527,6 +528,9 @@ constinit bool g_expensive_selftests = false;
 // boot never makes it. Set in BootBringupKernelServices, consumed by the
 // UEFI telemetry probe in BootBringupDevices.
 constinit bool g_uefi_read_vars = false;
+// `xhci-restart-selftest` on the cmdline: restart the xHCI driver once after
+// bring-up and check the controller-wide frames come back (QEMU smoke only).
+constinit bool g_xhci_restart_selftest = false;
 
 // Resolved physical address of the Multiboot2 info structure populated during
 // `BootBringupEarly`: raw handoff pointer on GRUB/Multiboot2 boots, or
@@ -1581,6 +1585,7 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // cluster in BootBringupDevices, which has no cmdline of its own.
     g_expensive_selftests = CmdlineEnablesExpensiveSelfTests(cmdline);
     g_uefi_read_vars = CmdlineContains(cmdline, "uefi-getvar");
+    g_xhci_restart_selftest = CmdlineContains(cmdline, "xhci-restart-selftest");
 
     // P-state control unlock. Off by default: without this token no
     // code path in the kernel can write IA32_PERF_CTL / IA32_HWP_REQUEST
@@ -2803,6 +2808,13 @@ void BootBringupDevices(bool force_net_smoke)
         auto xhci_teardown = []() -> duetos::core::Result<void> { return duetos::drivers::usb::xhci::XhciShutdown(); };
         duetos::security::RegisterDriverDomain("drivers/usb/xhci", xhci_init, xhci_teardown);
     }
+    if (g_xhci_restart_selftest)
+        duetos::drivers::usb::xhci::XhciRestartFrameSelfTest();
+    // USB mass storage: the "usb-msc" worker binds Bulk-Only sticks / disks
+    // enumerated above (and ones enumerated later), registers each as a
+    // block device, and the sysvol-settle task's storage passes (or, after
+    // the settle window, its hotplug watcher) GPT / FAT32 probe them.
+    duetos::drivers::usb::msc::MscInit();
     // Probe USB-Ethernet adapters now that xHCI enumeration is
     // complete. CDC-ECM is the USB standard — works with QEMU's
     // `-device usb-net` emulation, premium USB-Ethernet dongles,
@@ -3559,11 +3571,11 @@ void BootBringupDevices(bool force_net_smoke)
     duetos::diag::introspect::IntrospectComputeAndLog();
 
     // Storage that registers after the FAT32 probe above (late controllers,
-    // a USB root disk once mass storage registers block devices) still
-    // reaches system-volume selection: one late pass now, then the
-    // "sysvol-settle" task repeats it every 0.5 s until 30 s after the last
-    // block registration (at most 5 min), so it can contradict or complete
-    // the selection (fs/system_volume.h).
+    // a re-attached NVMe / AHCI disk, a USB stick) still reaches the storage
+    // stack: one late pass now, then the "sysvol-settle" task repeats it every
+    // 0.5 s until 30 s after the last block registration (at most 5 min), then
+    // freezes new-volume selection and keeps GPT / FAT32-probing every later
+    // registry change (fs/system_volume.h).
     duetos::fs::SystemVolumeSettleStart();
 
     // Sanity-check the tmpfs log sink — by now enough Info+ lines

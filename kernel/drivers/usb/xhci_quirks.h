@@ -194,6 +194,15 @@ constexpr bool XhciPhysAddressAllowed(u64 phys, bool ac64)
     return ac64 || (phys <= 0xFFFFFFFFULL);
 }
 
+constexpr bool XhciPhysRangeAllowed(u64 phys, u32 len, bool ac64)
+{
+    if (len == 0u)
+        return XhciPhysAddressAllowed(phys, ac64);
+    if (phys > ~0ULL - static_cast<u64>(len - 1u))
+        return false;
+    return XhciPhysAddressAllowed(phys + static_cast<u64>(len - 1u), ac64);
+}
+
 constexpr u64 XhciExtCapInitialOffset(u32 hccparams1)
 {
     const u64 xecp_dwords = static_cast<u64>((hccparams1 >> kHccParams1XecpShift) & kHccParams1XecpMask);

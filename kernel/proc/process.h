@@ -641,7 +641,12 @@ struct Process
         // wrap is forbidden. A closed slot at kLinuxFdGenerationExhausted is
         // permanently retired so no stale receipt can become current again.
         u32 generation;
-        u32 _identity_pad;
+        // Pinned block-device generation at open time for block-backed fds
+        // (DuetFS non-boot mounts; 0 for kBootHandleSentinel / non-block
+        // backings). Copied across dup/fork/transfer with LinuxFd and carried
+        // into BackingFileIdentity / PageCacheFileIdentity so block-slot reuse
+        // cannot alias cached pages or write onto replacement media.
+        u32 vfs_block_gen;
 
         // Regular files on page-cached backends: the backing file object's
         // full identity (fs/page_cache_identity.h BackingFileIdentity), never
@@ -951,6 +956,11 @@ struct Process
         const fs::RamfsNode* ramfs_node; // valid iff kind == Ramfs
         u32 fat32_volume_idx;            // valid iff kind == Fat32
         fs::fat32::DirEntry fat32_entry; // valid iff kind == Fat32 (snapshot at open time)
+        // Pinned mount identity captured at open / create time (0 = unpinned):
+        // validates FAT32 volume incarnation + block generation and DuetFS
+        // block generation on every subsequent handle operation.
+        u32 expected_block_gen;
+        u64 expected_mount_incarnation;
         // DuetFs-backed handle. `block_handle` indexes the kernel
         // block-device table (or kBootHandleSentinel for the boot
         // RAM volume); `node_id` is the resolved DuetFS inode id;
@@ -1664,11 +1674,6 @@ struct Process
         u64 mask; // blocked-signals bitmask during handler
     };
     LinuxSigAction linux_sigactions[kLinuxSignalCount];
-    // GAP: Linux blocks signals per thread; this mask (and
-    // linux_sigsuspend_saved_mask) is shared by every thread of the process
-    // and a clone child does not get its own copy — revisit with per-thread
-    // signal state plus process-directed target-thread selection.
-    u64 linux_signal_mask; // per-process blocked-signal bitmask (rt_sigprocmask)
 
     // Per-process rlimit soft caps. Only the ones the kernel can
     // actually enforce live here; everything else stays at the
@@ -1863,13 +1868,15 @@ struct Process
     u64 linux_timer_thread_cpu_tid[kLinuxTimerCap];
     u64 linux_timer_thread_cpu_deadline_ns[kLinuxTimerCap];
     u8 linux_timer_thread_cpu_which[kLinuxTimerCap];
-    // rt_sigsuspend: tid whose temporary mask is installed (0 = none) and
-    // the mask to restore -- by the next delivered handler frame (so
-    // sigreturn restores it) or at that syscall's exit when nothing was
-    // delivered. Guarded by signal_deliver.cpp's g_signal_deliver_lock.
-    u32 _linux_sigsuspend_pad;
-    u64 linux_sigsuspend_tid;
-    u64 linux_sigsuspend_saved_mask;
+    // cgroup cpu.max throttle state (bit 0 = throttled active flag; bits 1..31 =
+    // never-zeroed monotonic generation, incremented by +2u per throttle tick).
+    // ChargeCgroupCpuTick CAS-sets `((cur & ~1u) + 2u) | 1u` (release);
+    // sched::SchedCgroupCpuThrottleCheckpoint fast-skips when `(epoch & 1u) == 0u`
+    // and clears ONLY bit 0 (`epoch -> epoch & ~1u`) via CAS strictly after
+    // CgroupPidCpuResumeUs returns 0 — preventing both sibling escape and
+    // 1->0->1 ABA races. Atomic access only; 0 at ProcessCreate; never copied
+    // to a fork child.
+    u32 cgroup_cpu_throttle_epoch;
 
     // Linux parent / wait infrastructure — backs wait4 / waitid /
     // SIGCHLD reaping. A fork reserves one fixed parent-owned relation
@@ -2782,8 +2789,11 @@ u64 ProcessLinuxRlimitSigpendingEffective(const Process* process);
 /// RLIMIT_SIGPENDING) or -EINVAL. Wakes signalfd waiters: no spinlock held.
 /// `queued_out` (optional) reports whether an info entry was queued (false
 /// for a coalesced standard signal or a queue-full bare publication).
+/// `thread_directed_out` (optional) reports whether the signal landed in
+/// `target_tid`'s per-thread pending table (true) vs process-wide pending
+/// (false, either because `target_tid == 0` or the per-thread table was full).
 i64 ProcessLinuxSignalSend(Process* target, const LinuxSigInfo& info, u64 target_tid, bool override_rlimit,
-                           bool* queued_out = nullptr);
+                           bool* queued_out = nullptr, bool* thread_directed_out = nullptr);
 
 /// Publish the Linux group exit status exactly once: one CAS installs the
 /// published bit together with the status, so no reader can observe one

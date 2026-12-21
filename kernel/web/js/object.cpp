@@ -22,7 +22,7 @@ static bool KeyEq(const char* a, u32 an, const char* b, u32 bn)
 
 static const char* DupKey(Arena& a, const char* key, u32 keyLen, u32& outLen)
 {
-    char* p = static_cast<char*>(a.Alloc(keyLen + 1, 1));
+    char* p = static_cast<char*>(a.Alloc(static_cast<u64>(keyLen) + 1u, 1));
     if (!p)
         return nullptr;
     outLen = CanonicalizeWtf8Copy(key, keyLen, p);
@@ -453,6 +453,7 @@ Env* EnvNew(Arena& a, Env* parent)
     if (!e)
         return nullptr;
     e->parent = parent;
+    e->isVarScope = (parent == nullptr);
     return e;
 }
 
@@ -462,6 +463,15 @@ bool EnvGet(const Env* e, const char* key, u32 keyLen, JsValue& out)
         if (ChunkGet(s->head, key, keyLen, out))
             return true;
     return false;
+}
+
+bool EnvHasOwn(const Env* e, const char* key, u32 keyLen)
+{
+    if (!e)
+        return false;
+    bool found = false;
+    (void)FindSlot(e->head, key, keyLen, found);
+    return found;
 }
 
 bool EnvDefine(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v)
@@ -484,6 +494,70 @@ bool EnvAssign(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v)
         }
     }
     return false;
+}
+
+Env* EnvCloneOwn(Arena& a, const Env* src, Env* parent)
+{
+    Env* dst = a.New<Env>();
+    if (!dst)
+        return nullptr;
+    dst->parent = parent;
+    dst->isVarScope = false;
+    if (!src)
+        return dst;
+    PropChunk** tail = &dst->head;
+    for (const PropChunk* sc = src->head; sc; sc = sc->next)
+    {
+        PropChunk* dc = a.New<PropChunk>();
+        if (!dc)
+            return nullptr;
+        for (u32 i = 0; i < PropChunk::kSlots; ++i)
+        {
+            const Prop& sp = sc->slots[i];
+            if (!sp.used)
+                continue;
+            Prop& dp = dc->slots[i];
+            dp.key = sp.key;
+            dp.keyLen = sp.keyLen;
+            dp.symId = sp.symId;
+            dp.used = true;
+            dp.attrs = sp.attrs;
+            dp.value = sp.value;
+            ++dst->count;
+        }
+        *tail = dc;
+        tail = &dc->next;
+    }
+    return dst;
+}
+
+void EnvCopyValues(Arena& a, Env* dst, const Env* src)
+{
+    if (!dst || !src)
+        return;
+    PropChunk* dc = dst->head;
+    const PropChunk* sc = src->head;
+    while (dc && sc)
+    {
+        for (u32 i = 0; i < PropChunk::kSlots; ++i)
+        {
+            if (dc->slots[i].used && sc->slots[i].used)
+            {
+                const JsValue& v = sc->slots[i].value;
+                JsValue& dstVal = dc->slots[i].value;
+                const bool samePtr =
+                    (v.type == dstVal.type) && ((v.type == JsType::String && v.as.str == dstVal.as.str) ||
+                                                (v.type == JsType::Object && v.as.obj == dstVal.as.obj) ||
+                                                (v.type == JsType::Function && v.as.fn == dstVal.as.fn) ||
+                                                (v.type == JsType::Symbol && v.as.sym == dstVal.as.sym));
+                if (HoldsPointer(v) && !samePtr)
+                    a.NoteMutation(&dc->slots[i]); // DP-13 write barrier
+                dstVal = v;
+            }
+        }
+        dc = dc->next;
+        sc = sc->next;
+    }
 }
 
 } // namespace duetos::web::js

@@ -11,6 +11,7 @@
 #include "util/random.h"
 #include "util/wrap_arith.h"
 #ifndef DUETOS_HOST_TEST
+#include "arch/x86_64/serial.h"
 #include "core/init.h"
 #include "sched/sched.h"
 #include "sync/adaptive_mutex.h"
@@ -127,12 +128,50 @@ bool WriteRecord(const fat32::Volume* v, const SystemVolumeRecord& rec)
                                                   sizeof(buf)) == fat32::Fat32ReplaceStatus::Committed;
 }
 
-// A volume selection may consider: DuetOS-owned, writable, and not a RAM
-// disk (self-test scratch disks are never the system volume).
-bool Candidate(const fat32::Volume* v)
+struct CandidateRef
 {
-    return v != nullptr && fat32::Fat32VolumeIsDuetOsOwned(v) && !fat32::Fat32VolumeIsReadOnly(v) &&
-           !drivers::storage::BlockDeviceIsRamBacked(v->block_handle);
+    const fat32::Volume* vol = nullptr;
+    u64 mount_incarnation = 0;
+    u32 block_generation = 0;
+    u32 block_handle = 0;
+
+    bool Valid() const { return vol != nullptr && mount_incarnation != 0u && block_generation != 0u; }
+    bool SameAs(const CandidateRef& o) const
+    {
+        return vol == o.vol && mount_incarnation == o.mount_incarnation && block_generation == o.block_generation;
+    }
+};
+
+// A volume selection may consider: DuetOS-owned, writable, live at its mounted
+// block generation (never a detached or replaced handle), and not a RAM disk
+// (self-test scratch disks are never the system volume). Takes the volume
+// guard before inspecting any Volume field and snapshots its immutable
+// `(vol, mount_incarnation, block_generation, block_handle)` identity.
+bool Candidate(const fat32::Volume* v, CandidateRef* out = nullptr)
+{
+    if (out != nullptr)
+        *out = CandidateRef{};
+    if (v == nullptr)
+        return false;
+    fat32::internal::Fat32VolumeGuard guard(v);
+    if (!fat32::internal::VolumeIsLiveLocked(v) || v->mount_incarnation == 0u || v->read_only ||
+        v->block_generation == 0u)
+        return false;
+    if (!fat32::Fat32VolumeIsDuetOsOwned(v))
+        return false;
+    const u32 h = v->block_handle;
+    const u32 gen = v->block_generation;
+    if (!drivers::storage::BlockDeviceIsAlive(h) || drivers::storage::BlockDeviceGeneration(h) != gen ||
+        drivers::storage::BlockDeviceIsRamBacked(h))
+        return false;
+    if (out != nullptr)
+    {
+        out->vol = v;
+        out->mount_incarnation = v->mount_incarnation;
+        out->block_generation = gen;
+        out->block_handle = h;
+    }
+    return true;
 }
 
 bool HoldsFile(const fat32::Volume* v, const char* path)
@@ -155,12 +194,13 @@ bool HoldsLegacyInstallEvidence(const fat32::Volume* v)
 }
 
 // The physical disk a volume sits on: the parent of a partition view, else
-// the device itself.
-u32 DiskOf(const fat32::Volume* v)
+// the device itself. Uses the snapshotted handle so no unguarded Volume read
+// occurs.
+u32 DiskOfHandle(u32 block_handle)
 {
     u32 parent = 0;
     u64 first_lba = 0;
-    return drivers::storage::BlockDevicePartitionOf(v->block_handle, &parent, &first_lba) ? parent : v->block_handle;
+    return drivers::storage::BlockDevicePartitionOf(block_handle, &parent, &first_lba) ? parent : block_handle;
 }
 
 } // namespace
@@ -170,9 +210,16 @@ SystemVolumeIdentity SystemVolumeIdentityOf(const fat32::Volume* v)
     SystemVolumeIdentity id{};
     if (v == nullptr)
         return id;
+    u32 block_handle = 0;
+    {
+        fat32::internal::Fat32VolumeGuard guard(v);
+        if (!fat32::internal::VolumeIsLiveLocked(v))
+            return id;
+        block_handle = v->block_handle;
+    }
     u32 parent = 0;
     u64 first_lba = 0;
-    if (!drivers::storage::BlockDevicePartitionOf(v->block_handle, &parent, &first_lba))
+    if (!drivers::storage::BlockDevicePartitionOf(block_handle, &parent, &first_lba))
     {
         id.kind = SystemVolumeIdKind::NoPartitionTable;
         return id;
@@ -296,7 +343,7 @@ RootLink ReadRootLink(const fat32::Volume& v, u32 cluster, u32* next)
                                                   &sec_off, &byte_in_sec))
         return RootLink::Error;
     u8* const scratch = fat32::internal::VolumeScratch(&v);
-    if (!fat32::internal::ReadSectorInto(v.block_handle, u64(v.reserved_sectors) + sec_off, scratch))
+    if (fat32::internal::VolumeBlockRead(v, u64(v.reserved_sectors) + sec_off, 1, scratch) != 0)
         return RootLink::Error;
     const u32 link = fat32::internal::LeU32(scratch + byte_in_sec) & 0x0FFFFFFFu;
     if (link >= 0x0FFFFFF8u)
@@ -422,6 +469,7 @@ RootScan ScanRootCluster(const fat32::Volume& v, u32 cluster, const char* want, 
         decoded.slot_pos =
             fat32::internal::Fat32SlotPosition(v, cluster_lba + off / v.bytes_per_sector, off % v.bytes_per_sector);
         decoded.slot_gen = fat32::internal::Fat32SlotGeneration(v, decoded.slot_pos);
+        decoded.mount_incarnation = v.mount_incarnation;
         fat32::internal::CopyEntry(*match, decoded);
         return RootScan::Found;
     }
@@ -444,6 +492,8 @@ SystemFileLookup SystemVolumeLookupRootFile(const fat32::Volume* v, const char* 
             return SystemFileLookup::Error; // root files only
     }
     fat32::internal::Fat32VolumeGuard guard(v);
+    if (!fat32::internal::VolumeIsLiveLocked(v))
+        return SystemFileLookup::Error;
     LfnAccumulator lfn{};
     fat32::DirEntry match{};
     u32 cluster = v->root_cluster;
@@ -501,45 +551,98 @@ bool SystemVolumeRecordInstall(const fat32::Volume* esp, const fat32::Volume* sy
     return WriteRecord(esp, esp_rec);
 }
 
+bool SystemVolumeRecordInstallPinned(const fat32::Volume* esp, u32 esp_handle, u32 esp_gen, u64 esp_incarnation,
+                                     const fat32::Volume* system_fat32, u32 sys_handle, u32 sys_gen,
+                                     u64 sys_incarnation)
+{
+    if (esp == nullptr)
+        return false;
+    // Reject split-install requests whose FAT32 system volume pointer vanished
+    // before call time: never silently downgrade a pinned split install into a
+    // combined ESP+system install.
+    if (system_fat32 == nullptr && sys_incarnation != 0u)
+        return false;
+    SystemVolumeRecord esp_rec{};
+    {
+        fat32::Fat32PinnedVolumeGuard esp_pin(esp, esp_handle, esp_gen, esp_incarnation);
+        if (!esp_pin.Valid())
+            return false;
+        esp_rec.identity = SystemVolumeIdentityOf(esp);
+        if (esp_rec.identity.kind == SystemVolumeIdKind::None)
+            return false;
+    }
+    core::RandomFillBytes(esp_rec.install_id, sizeof(esp_rec.install_id));
+    const bool split = (system_fat32 != nullptr && system_fat32 != esp);
+    esp_rec.roles = split ? kSystemVolumeRoleEsp : (kSystemVolumeRoleEsp | kSystemVolumeRoleSystem);
+    if (split)
+    {
+        fat32::Fat32PinnedVolumeGuard sys_pin(system_fat32, sys_handle, sys_gen, sys_incarnation);
+        if (!sys_pin.Valid())
+            return false;
+        SystemVolumeRecord sys_rec{};
+        sys_rec.identity = SystemVolumeIdentityOf(system_fat32);
+        if (sys_rec.identity.kind == SystemVolumeIdKind::None)
+            return false;
+        sys_rec.roles = kSystemVolumeRoleSystem;
+        for (u32 i = 0; i < sizeof(sys_rec.install_id); ++i)
+            sys_rec.install_id[i] = esp_rec.install_id[i];
+        if (!WriteRecord(system_fat32, sys_rec))
+            return false;
+    }
+    {
+        fat32::Fat32PinnedVolumeGuard esp_pin(esp, esp_handle, esp_gen, esp_incarnation);
+        if (!esp_pin.Valid())
+            return false;
+        return WriteRecord(esp, esp_rec);
+    }
+}
+
 namespace
 {
 
 using fat32::internal::Fat32SelectionState;
 
-// What the current registry says, computed without writing anything.
+// What the current registry says, computed without writing anything. Carries
+// the immutable (vol, mount_incarnation, block_generation) identity captured
+// while inspecting each candidate so slot recycling between Decide() and
+// Fat32SetSelectedVolumesPinned() fails closed instead of publishing a
+// replacement volume.
 struct Decision
 {
     SystemVolumeSelectResult result = SystemVolumeSelectResult::NoOwnedVolumes;
-    const fat32::Volume* system = nullptr;
-    const fat32::Volume* esp = nullptr;
+    CandidateRef system{};
+    CandidateRef esp{};
 };
 
 // The ESP of the install whose system record is `system_rec` on `system`:
 // the system volume itself, or the one matching Esp-role volume with the
-// same install id (nullptr when none or several).
-const fat32::Volume* RecordedEsp(const fat32::Volume* system, const SystemVolumeRecord& system_rec)
+// same install id (empty CandidateRef when none or several).
+CandidateRef RecordedEsp(const CandidateRef& system, const SystemVolumeRecord& system_rec)
 {
     if ((system_rec.roles & kSystemVolumeRoleEsp) != 0)
         return system;
-    const fat32::Volume* esp = nullptr;
+    CandidateRef esp{};
     u32 esp_matches = 0;
     const u32 count = fat32::Fat32VolumeCount();
     for (u32 i = 0; i < count; ++i)
     {
         const fat32::Volume* v = fat32::Fat32Volume(i);
+        CandidateRef cand{};
         SystemVolumeRecord rec{};
-        if (!Candidate(v) || v == system || ReadRecord(v, &rec) != RecordRead::Ok)
+        if (!Candidate(v, &cand) || cand.vol == system.vol || ReadRecord(v, &rec) != RecordRead::Ok)
             continue;
         if ((rec.roles & kSystemVolumeRoleEsp) == 0 ||
             !BytesEqual(rec.install_id, system_rec.install_id, sizeof(rec.install_id)) ||
             !IdentityMatches(rec.identity, SystemVolumeIdentityOf(v)))
             continue;
+        if (!fat32::Fat32VolumeMatchesIdentity(v, cand.block_handle, cand.block_generation, cand.mount_incarnation))
+            continue;
         ++esp_matches;
-        esp = v;
+        esp = cand;
     }
     if (esp_matches > 1)
         KLOG_WARN_V("fs/sysvol", "several volumes claim to be the recorded ESP; selecting none", esp_matches);
-    return esp_matches == 1 ? esp : nullptr;
+    return esp_matches == 1 ? esp : CandidateRef{};
 }
 
 // Legacy decision (no record on any candidate). Volumes holding install
@@ -564,7 +667,7 @@ const fat32::Volume* RecordedEsp(const fat32::Volume* system, const SystemVolume
 // the Multiboot2 boot-device tag is BIOS-only). Revisit when the installer
 // passes the ESP partition GUID on the kernel cmdline, or when sealing
 // slice 4 binds the identity into the sealed key blob.
-Decision DecideLegacy(const fat32::Volume* first_candidate, u32 evidence_count, u32 evidence_disk,
+Decision DecideLegacy(const CandidateRef& first_candidate, u32 evidence_count, u32 evidence_disk,
                       bool evidence_on_several_disks)
 {
     Decision d{};
@@ -578,14 +681,16 @@ Decision DecideLegacy(const fat32::Volume* first_candidate, u32 evidence_count, 
     for (u32 i = 0; i < count; ++i)
     {
         const fat32::Volume* v = fat32::Fat32Volume(i);
-        if (!Candidate(v) || (evidence_count != 0 && DiskOf(v) != evidence_disk))
+        CandidateRef cand{};
+        if (!Candidate(v, &cand) || (evidence_count != 0 && DiskOfHandle(cand.block_handle) != evidence_disk))
             continue;
-        if (d.system == nullptr)
-            d.system = v;
-        if (d.esp == nullptr && HoldsBootSlotRecord(v))
-            d.esp = v;
+        if (!d.system.Valid())
+            d.system = cand;
+        if (!d.esp.Valid() && HoldsBootSlotRecord(v) &&
+            fat32::Fat32VolumeMatchesIdentity(v, cand.block_handle, cand.block_generation, cand.mount_incarnation))
+            d.esp = cand;
     }
-    if (d.system == nullptr)
+    if (!d.system.Valid())
         d.system = first_candidate;
     d.result = SystemVolumeSelectResult::Migrated;
     return d;
@@ -593,8 +698,8 @@ Decision DecideLegacy(const fat32::Volume* first_candidate, u32 evidence_count, 
 
 Decision Decide()
 {
-    const fat32::Volume* first_candidate = nullptr;
-    const fat32::Volume* system = nullptr;
+    CandidateRef first_candidate{};
+    CandidateRef system{};
     SystemVolumeRecord system_rec{};
     u32 system_matches = 0;
     bool any_record = false;
@@ -606,17 +711,18 @@ Decision Decide()
     for (u32 i = 0; i < count; ++i)
     {
         const fat32::Volume* v = fat32::Fat32Volume(i);
-        if (!Candidate(v))
+        CandidateRef cand{};
+        if (!Candidate(v, &cand))
             continue;
-        if (first_candidate == nullptr)
-            first_candidate = v;
+        if (!first_candidate.Valid())
+            first_candidate = cand;
         SystemVolumeRecord rec{};
         const RecordRead rr = ReadRecord(v, &rec);
         if (rr == RecordRead::Absent)
         {
             if (HoldsLegacyInstallEvidence(v))
             {
-                const u32 disk = DiskOf(v);
+                const u32 disk = DiskOfHandle(cand.block_handle);
                 if (evidence_count != 0 && disk != evidence_disk)
                     evidence_on_several_disks = true;
                 evidence_disk = disk;
@@ -637,13 +743,15 @@ Decision Decide()
             KLOG_WARN_V("fs/sysvol", "install record does not match the volume it sits on (copied?): volume", i);
             continue;
         }
+        if (!fat32::Fat32VolumeMatchesIdentity(v, cand.block_handle, cand.block_generation, cand.mount_incarnation))
+            continue;
         ++system_matches;
-        system = v;
+        system = cand;
         system_rec = rec;
     }
 
     Decision d{};
-    if (first_candidate == nullptr)
+    if (!first_candidate.Valid())
         return d; // NoOwnedVolumes
     if (system_matches > 1)
     {
@@ -693,29 +801,90 @@ bool DeleteRecord(const fat32::Volume* v)
 // Write the legacy adoption's records (system first, then a separate ESP);
 // all or nothing: a failed ESP write removes the system record again, so a
 // half-recorded install can never turn into a permanent NoMatch.
-bool RecordLegacyAdoption(const fat32::Volume* system, const fat32::Volume* esp)
+bool RecordLegacyAdoption(const CandidateRef& system, const CandidateRef& esp)
 {
+    if (!system.Valid())
+        return false;
     SystemVolumeRecord sys_rec{};
-    sys_rec.identity = SystemVolumeIdentityOf(system);
-    if (sys_rec.identity.kind == SystemVolumeIdKind::None)
-        return false;
-    core::RandomFillBytes(sys_rec.install_id, sizeof(sys_rec.install_id));
-    sys_rec.roles = kSystemVolumeRoleSystem | (esp == system ? kSystemVolumeRoleEsp : 0u);
-    if (!WriteRecord(system, sys_rec))
-        return false;
-    if (esp == nullptr || esp == system)
+    {
+        fat32::Fat32PinnedVolumeGuard sys_pin(system.vol, system.block_handle, system.block_generation,
+                                              system.mount_incarnation);
+        if (!sys_pin.Valid())
+            return false;
+        sys_rec.identity = SystemVolumeIdentityOf(system.vol);
+        if (sys_rec.identity.kind == SystemVolumeIdKind::None)
+            return false;
+        core::RandomFillBytes(sys_rec.install_id, sizeof(sys_rec.install_id));
+        sys_rec.roles = kSystemVolumeRoleSystem | (esp.vol == system.vol ? kSystemVolumeRoleEsp : 0u);
+        if (!WriteRecord(system.vol, sys_rec))
+            return false;
+    }
+    if (!esp.Valid() || esp.vol == system.vol)
         return true;
-    SystemVolumeRecord esp_rec = sys_rec;
-    esp_rec.identity = SystemVolumeIdentityOf(esp);
-    esp_rec.roles = kSystemVolumeRoleEsp;
-    if (esp_rec.identity.kind != SystemVolumeIdKind::None && WriteRecord(esp, esp_rec))
-        return true;
-    if (!DeleteRecord(system))
-        KLOG_WARN("fs/sysvol", "could not roll back the half-written legacy install record");
+    {
+        fat32::Fat32PinnedVolumeGuard esp_pin(esp.vol, esp.block_handle, esp.block_generation, esp.mount_incarnation);
+        if (esp_pin.Valid())
+        {
+            SystemVolumeRecord esp_rec = sys_rec;
+            esp_rec.identity = SystemVolumeIdentityOf(esp.vol);
+            esp_rec.roles = kSystemVolumeRoleEsp;
+            if (esp_rec.identity.kind != SystemVolumeIdKind::None && WriteRecord(esp.vol, esp_rec))
+                return true;
+        }
+    }
+    {
+        fat32::Fat32PinnedVolumeGuard sys_pin(system.vol, system.block_handle, system.block_generation,
+                                              system.mount_incarnation);
+        if (!sys_pin.Valid() || !DeleteRecord(system.vol))
+            KLOG_WARN("fs/sysvol", "could not roll back the half-written legacy install record");
+    }
     return false;
 }
 
 constinit SystemVolumeRevokeHook g_revoke_hooks[kSystemVolumeMaxRevokeHooks] = {};
+
+// Serializes SystemVolumeSelect() against SystemVolumeFreezeSelection() so a
+// selection pass running across the settle boundary cannot race the freeze
+// snapshot or overwrite the post-freeze verdict. Lock order:
+// g_storage_pass_mutex -> g_selection_mutex -> kLockClassFat32.
+#ifndef DUETOS_HOST_TEST
+constinit sync::AdaptiveMutex g_selection_mutex = {};
+#else
+std::mutex g_selection_mutex;
+#endif
+
+class SelectionLockGuard
+{
+  public:
+    SelectionLockGuard()
+    {
+#ifndef DUETOS_HOST_TEST
+        sync::AdaptiveMutexLock(g_selection_mutex);
+#else
+        g_selection_mutex.lock();
+#endif
+    }
+    ~SelectionLockGuard()
+    {
+#ifndef DUETOS_HOST_TEST
+        sync::AdaptiveMutexUnlock(g_selection_mutex);
+#else
+        g_selection_mutex.unlock();
+#endif
+    }
+    SelectionLockGuard(const SelectionLockGuard&) = delete;
+    SelectionLockGuard& operator=(const SelectionLockGuard&) = delete;
+};
+
+// One-way freeze latch set once when the settle window closes
+// (SystemVolumeFreezeSelection). Owned permanently by system_volume.cpp so
+// emptying the FAT32 registry (Fat32ForgetVolume / Fat32Shutdown) can never
+// clear a post-freeze tamper verdict (Ambiguous / NoMatch / Revoked).
+constinit bool g_selection_frozen = false;
+constinit u8 g_frozen_state = static_cast<u8>(Fat32SelectionState::Unresolved);
+constinit u8 g_frozen_verdict = static_cast<u8>(SystemVolumeSelectResult::NoOwnedVolumes);
+constinit bool g_frozen_had_esp = false;
+constinit bool g_frozen_revoked = false;
 
 // Consumers that read the system files before the revoke re-publish their
 // status (system_volume.h SystemVolumeOnRevoke).
@@ -723,7 +892,7 @@ void RunRevokeHooks()
 {
     for (SystemVolumeRevokeHook& slot : g_revoke_hooks)
     {
-        const SystemVolumeRevokeHook fn = __atomic_load_n(&slot, __ATOMIC_ACQUIRE);
+        const SystemVolumeRevokeHook fn = fat32::internal::AtomicLoadAcquire(&slot);
         if (fn != nullptr)
             fn();
     }
@@ -731,42 +900,100 @@ void RunRevokeHooks()
 
 // A selection exists: keep it while the registry still agrees, else revoke
 // it for the rest of this registry generation (never re-point it).
-SystemVolumeSelectResult Recheck(Fat32SelectionState state)
+SystemVolumeSelectResult Recheck(Fat32SelectionState state, bool* run_revoke_hooks_out)
 {
-    const fat32::Volume* current = fat32::Fat32SystemVolume();
-    const Decision d = (current != nullptr) ? Decide() : Decision{};
-    bool same = current != nullptr && d.system == current &&
+    CandidateRef current{};
+    const bool have_current = fat32::internal::Fat32SelectedSystemIdentity(&current.vol, &current.mount_incarnation,
+                                                                           &current.block_generation);
+    const Decision d = have_current ? Decide() : Decision{};
+    bool same = have_current && d.system.SameAs(current) &&
                 (d.result == SystemVolumeSelectResult::Selected ||
                  (state == Fat32SelectionState::Provisional && d.result == SystemVolumeSelectResult::Migrated));
     // A selected ESP is held like the system volume: it vanishing (forgotten,
     // device replaced) or the registry now naming another one revokes, it is
     // never refilled.
     const bool had_esp = fat32::internal::Fat32SelectionHasEsp();
-    if (same && had_esp && (fat32::Fat32EspVolume() == nullptr || d.esp != fat32::Fat32EspVolume()))
-        same = false;
+    if (same && had_esp)
+    {
+        CandidateRef cur_esp{};
+        const bool have_esp = fat32::internal::Fat32SelectedEspIdentity(&cur_esp.vol, &cur_esp.mount_incarnation,
+                                                                        &cur_esp.block_generation);
+        if (!have_esp || !d.esp.SameAs(cur_esp))
+            same = false;
+    }
     if (!same)
     {
         KLOG_WARN("fs/sysvol", "selected system volume / ESP gone or contradicted by a later volume; selecting none "
                                "for the rest of this boot");
         fat32::internal::Fat32SetSelectedVolumes(nullptr, nullptr, Fat32SelectionState::Revoked);
-        RunRevokeHooks();
+        if (run_revoke_hooks_out != nullptr)
+            *run_revoke_hooks_out = true;
         return SystemVolumeSelectResult::Revoked;
     }
     // A missing ESP that appears later may complete the selection
-    // (none -> some, never some -> other).
-    if (!had_esp && d.esp != nullptr)
-        fat32::internal::Fat32SetSelectedVolumes(current, d.esp, state);
+    // (none -> some, never some -> other). If the optional ESP vanishes or
+    // changes incarnation before publication, preserve the valid system
+    // selection untouched; if the system volume itself vanished, revoke.
+    if (!had_esp && d.esp.Valid())
+    {
+        const auto attach_rc = fat32::internal::Fat32TryAttachSelectedEspPinned(
+            current.vol, current.mount_incarnation, current.block_generation, d.esp.vol, d.esp.mount_incarnation,
+            d.esp.block_generation, state);
+        if (attach_rc == fat32::internal::Fat32EspAttachStatus::SystemUnavailable)
+        {
+            KLOG_WARN("fs/sysvol", "selected system volume vanished during late ESP attach; revoking selection");
+            fat32::internal::Fat32SetSelectedVolumes(nullptr, nullptr, Fat32SelectionState::Revoked);
+            if (run_revoke_hooks_out != nullptr)
+                *run_revoke_hooks_out = true;
+            return SystemVolumeSelectResult::Revoked;
+        }
+    }
     return state == Fat32SelectionState::Provisional ? SystemVolumeSelectResult::Migrated
                                                      : SystemVolumeSelectResult::Selected;
 }
 
-SystemVolumeSelectResult SelectImpl(bool full_pass)
+// Selection after the settle window (SystemVolumeFreezeSelection): a new
+// volume can never select, contradict or fill the ESP. A selected system
+// volume / ESP that vanished (forgotten, or its block generation moved)
+// still revokes -- fail-closed, and no plugged-in device can cause it. Any
+// other state returns the permanently latched decision unchanged, so
+// SystemVolumeUnavailable() (tamper state) is never cleared by a post-window
+// volume, Fat32ForgetVolume, or Fat32Shutdown. Caller holds SelectionLockGuard.
+SystemVolumeSelectResult FrozenSelectLocked(bool* run_revoke_hooks_out)
+{
+    if (fat32::internal::AtomicLoadAcquire(&g_frozen_revoked))
+        return SystemVolumeSelectResult::Revoked;
+    const auto state = static_cast<Fat32SelectionState>(fat32::internal::AtomicLoadRelaxed(&g_frozen_state));
+    if (state == Fat32SelectionState::Selected || state == Fat32SelectionState::Provisional)
+    {
+        const bool system_gone = fat32::Fat32SystemVolume() == nullptr;
+        const bool esp_gone =
+            fat32::internal::AtomicLoadRelaxed(&g_frozen_had_esp) && fat32::Fat32EspVolume() == nullptr;
+        if (system_gone || esp_gone)
+        {
+            KLOG_WARN("fs/sysvol", "selected system volume / ESP vanished after the settle window; selecting none "
+                                   "for the rest of this boot");
+            fat32::internal::AtomicStoreRelaxed(&g_frozen_verdict, static_cast<u8>(SystemVolumeSelectResult::Revoked));
+            fat32::internal::AtomicStoreRelease(&g_frozen_revoked, true);
+            fat32::internal::Fat32SetSelectedVolumes(nullptr, nullptr, Fat32SelectionState::Revoked);
+            fat32::internal::Fat32SelectionSetVerdict(static_cast<u8>(SystemVolumeSelectResult::Revoked));
+            if (run_revoke_hooks_out != nullptr)
+                *run_revoke_hooks_out = true;
+            return SystemVolumeSelectResult::Revoked;
+        }
+        return state == Fat32SelectionState::Provisional ? SystemVolumeSelectResult::Migrated
+                                                         : SystemVolumeSelectResult::Selected;
+    }
+    return static_cast<SystemVolumeSelectResult>(fat32::internal::AtomicLoadRelaxed(&g_frozen_verdict));
+}
+
+SystemVolumeSelectResult SelectImpl(bool full_pass, bool* run_revoke_hooks_out)
 {
     const Fat32SelectionState state = fat32::internal::Fat32SelectionStateNow();
     if (state == Fat32SelectionState::Revoked)
         return SystemVolumeSelectResult::Revoked;
     if (state == Fat32SelectionState::Selected || state == Fat32SelectionState::Provisional)
-        return Recheck(state);
+        return Recheck(state, run_revoke_hooks_out);
 
     const Decision d = Decide();
     switch (d.result)
@@ -780,7 +1007,11 @@ SystemVolumeSelectResult SelectImpl(bool full_pass)
             fat32::internal::Fat32SelectionRequestPass();
             return SystemVolumeSelectResult::Deferred;
         }
-        fat32::internal::Fat32SetSelectedVolumes(d.system, d.esp, Fat32SelectionState::Selected);
+        fat32::internal::Fat32SetSelectedVolumesPinned(d.system.vol, d.system.mount_incarnation,
+                                                       d.system.block_generation, d.esp.vol, d.esp.mount_incarnation,
+                                                       d.esp.block_generation, Fat32SelectionState::Selected);
+        if (fat32::internal::Fat32SelectionStateNow() != Fat32SelectionState::Selected)
+            return SystemVolumeSelectResult::NoMatch;
         KLOG_INFO("fs/sysvol", "system volume selected from its install record");
         return d.result;
     case SystemVolumeSelectResult::Migrated:
@@ -796,7 +1027,11 @@ SystemVolumeSelectResult SelectImpl(bool full_pass)
                                "(trust on first use) and records it");
         if (!RecordLegacyAdoption(d.system, d.esp))
             KLOG_WARN("fs/sysvol", "legacy migration could not write the install record; adopted for this boot only");
-        fat32::internal::Fat32SetSelectedVolumes(d.system, d.esp, Fat32SelectionState::Provisional);
+        fat32::internal::Fat32SetSelectedVolumesPinned(d.system.vol, d.system.mount_incarnation,
+                                                       d.system.block_generation, d.esp.vol, d.esp.mount_incarnation,
+                                                       d.esp.block_generation, Fat32SelectionState::Provisional);
+        if (fat32::internal::Fat32SelectionStateNow() != Fat32SelectionState::Provisional)
+            return SystemVolumeSelectResult::NoMatch;
         return d.result;
     case SystemVolumeSelectResult::NoOwnedVolumes:
     case SystemVolumeSelectResult::Ambiguous:
@@ -812,15 +1047,67 @@ SystemVolumeSelectResult SelectImpl(bool full_pass)
 
 } // namespace
 
+void SystemVolumeFreezeSelection()
+{
+    SelectionLockGuard lock;
+    if (fat32::internal::AtomicLoadRelaxed(&g_selection_frozen))
+        return;
+    const Fat32SelectionState state = fat32::internal::Fat32SelectionStateNow();
+    u8 verdict = fat32::internal::Fat32SelectionVerdict();
+    if (verdict == fat32::internal::kFat32NoSelectionVerdict)
+        verdict = static_cast<u8>(SystemVolumeSelectResult::NoOwnedVolumes);
+    fat32::internal::AtomicStoreRelaxed(&g_frozen_state, static_cast<u8>(state));
+    fat32::internal::AtomicStoreRelaxed(&g_frozen_verdict, verdict);
+    fat32::internal::AtomicStoreRelaxed(&g_frozen_had_esp, fat32::internal::Fat32SelectionHasEsp());
+    fat32::internal::AtomicStoreRelaxed(&g_frozen_revoked, state == Fat32SelectionState::Revoked);
+    fat32::internal::AtomicStoreRelease(&g_selection_frozen, true);
+}
+
+bool SystemVolumeSelectionFrozen()
+{
+    return fat32::internal::AtomicLoadAcquire(&g_selection_frozen);
+}
+
 SystemVolumeSelectResult SystemVolumeSelect(bool full_pass)
 {
-    const SystemVolumeSelectResult r = SelectImpl(full_pass);
-    fat32::internal::Fat32SelectionSetVerdict(static_cast<u8>(r)); // forgotten when the registry empties
+    bool run_revoke_hooks = false;
+    SystemVolumeSelectResult r = SystemVolumeSelectResult::NoOwnedVolumes;
+    {
+        SelectionLockGuard lock;
+        if (SystemVolumeSelectionFrozen())
+        {
+            r = FrozenSelectLocked(&run_revoke_hooks);
+        }
+        else
+        {
+            r = SelectImpl(full_pass, &run_revoke_hooks);
+            fat32::internal::Fat32SelectionSetVerdict(static_cast<u8>(r)); // forgotten when the registry empties
+        }
+    }
+    if (run_revoke_hooks)
+        RunRevokeHooks();
     return r;
 }
 
 bool SystemVolumeUnavailable()
 {
+    if (SystemVolumeSelectionFrozen())
+    {
+        if (fat32::internal::AtomicLoadAcquire(&g_frozen_revoked))
+            return true;
+        const auto frozen_state = static_cast<Fat32SelectionState>(fat32::internal::AtomicLoadRelaxed(&g_frozen_state));
+        if (frozen_state == Fat32SelectionState::Selected || frozen_state == Fat32SelectionState::Provisional)
+        {
+            const bool system_gone = fat32::Fat32SystemVolume() == nullptr;
+            const bool esp_gone =
+                fat32::internal::AtomicLoadRelaxed(&g_frozen_had_esp) && fat32::Fat32EspVolume() == nullptr;
+            return system_gone || esp_gone;
+        }
+        const u8 frozen_verdict = fat32::internal::AtomicLoadRelaxed(&g_frozen_verdict);
+        return frozen_verdict == static_cast<u8>(SystemVolumeSelectResult::Ambiguous) ||
+               frozen_verdict == static_cast<u8>(SystemVolumeSelectResult::NoMatch) ||
+               frozen_verdict == static_cast<u8>(SystemVolumeSelectResult::Revoked);
+    }
     if (fat32::Fat32SystemVolume() != nullptr)
         return false;
     const Fat32SelectionState state = fat32::internal::Fat32SelectionStateNow();
@@ -927,8 +1214,31 @@ DUETOS_NO_SANITIZE_UWRAP u64 BlockRegistryFingerprint()
     return fp;
 }
 
+// GAP: hot-plugged volumes join the FAT32 registry and get GPT partition
+// views but are not yet auto-mounted under /disk/N (g_mount_table_lock landed
+// in L15; post-settle auto-mount wiring and /disk/N slot naming remain) --
+// revisit when hotplug auto-mount policy is wired.
+// Post-settle storage watcher (system_volume.h): one late storage pass
+// whenever the non-RAM block registry changed. Never returns.
+[[noreturn]] void HotplugWatch(u64 seen)
+{
+    for (;;)
+    {
+        sched::SchedSleepTicks(kSystemVolumeHotplugPollTicks);
+        const u64 now_fp = BlockRegistryFingerprint();
+        if (now_fp == seen)
+            continue;
+        // Sampled BEFORE the pass: a device registering mid-pass moves the
+        // fingerprint again and earns one more pass.
+        seen = now_fp;
+        KLOG_DEBUG_V("fs/sysvol", "hotplug storage pass, registry fingerprint", now_fp);
+        SystemVolumeLateStoragePass();
+    }
+}
+
 // Periodic late storage passes for a bounded window after the last block
-// registration (system_volume.h). The only periodic owner of the pass.
+// registration (system_volume.h), then the hotplug watcher. The only
+// periodic owner of the pass.
 void SettleTask(void*)
 {
     const u64 start = sched::SchedNowTicks();
@@ -939,18 +1249,24 @@ void SettleTask(void*)
         sched::SchedSleepTicks(kSystemVolumeSettlePeriodTicks);
         const u64 now_fp = BlockRegistryFingerprint();
         if (now_fp != fingerprint)
-        {
-            fingerprint = now_fp;
             last_change = sched::SchedNowTicks();
-        }
         // Checked after the sleep, right before each pass, so no pass
-        // starts past the window. A pass already running when the window
-        // closes finishes (bounded by the devices it has to probe).
+        // starts past the window. Advance `fingerprint` only when we actually
+        // run the pass: if a device arrived right at the 5-minute deadline,
+        // leaving `fingerprint` at the last probed state ensures HotplugWatch
+        // discovers it on its first poll instead of skipping it.
         if (!SystemVolumeSettleOpen(start, last_change, sched::SchedNowTicks()))
             break;
+        fingerprint = now_fp;
         SystemVolumeLateStoragePass();
     }
     KLOG_DEBUG_V("fs/sysvol", "storage settle window closed after ticks", sched::SchedNowTicks() - start);
+    // Settle window closed: freeze new-volume transitions and keep
+    // discovering hot-plugged storage (system_volume.h). Raw serial on
+    // purpose: storage-hotplug smokes grep this sentinel.
+    SystemVolumeFreezeSelection();
+    arch::SerialWrite("[sysvol] hotplug watcher armed\n");
+    HotplugWatch(fingerprint);
 }
 
 } // namespace
@@ -959,7 +1275,10 @@ void SystemVolumeSettleStart()
 {
     SystemVolumeLateStoragePass();
     if (!sched::SchedCreate(&SettleTask, nullptr, "sysvol-settle").created)
-        KLOG_WARN("fs/sysvol", "could not start the storage settle task; late disks only count when probed");
+    {
+        KLOG_WARN("fs/sysvol", "could not start the storage settle task; freezing selection now (fail-closed)");
+        SystemVolumeFreezeSelection();
+    }
 }
 
 namespace

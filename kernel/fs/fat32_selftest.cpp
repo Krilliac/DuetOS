@@ -370,15 +370,15 @@ void Fat32SelfTest()
     // forgot to update this assertion, or a driver regression in
     // the cluster-chain walk.
     const Volume* v0 = Fat32Volume(0);
-    const DirEntry* hello = Fat32FindInRoot(v0, "HELLO.TXT");
-    if (hello == nullptr)
+    DirEntry hello{};
+    if (!Fat32FindInRootCopy(v0, "HELLO.TXT", &hello))
     {
         SerialWrite("[fs/fat32] self-test WARN: HELLO.TXT not found in first volume\n");
         return;
     }
     static u8 buf[64];
     Zero(buf, sizeof(buf));
-    const i64 n = Fat32ReadFile(v0, hello, buf, sizeof(buf));
+    const i64 n = Fat32ReadFile(v0, &hello, buf, sizeof(buf));
     if (n < 0)
     {
         SerialWrite("[fs/fat32] self-test FAILED: read error on HELLO.TXT\n");
@@ -532,21 +532,21 @@ void Fat32SelfTest()
     //   Fat32WriteInPlace -> BlockDeviceWrite -> AHCI/NVMe WRITE_DMA
     //   -> re-read -> byte-compare -> restore.
     // Volume 0 picked because we already verified HELLO.TXT there.
-    const DirEntry* hello2 = Fat32FindInRoot(v0, "HELLO.TXT");
-    if (hello2 == nullptr)
+    DirEntry hello2{};
+    if (!Fat32FindInRootCopy(v0, "HELLO.TXT", &hello2))
     {
         SerialWrite("[fs/fat32] self-test WARN: HELLO.TXT missing for write test\n");
         return;
     }
     const u8 upper[] = {'H', 'E', 'L', 'L', 'O'};
     const u8 lower[] = {'h', 'e', 'l', 'l', 'o'};
-    if (Fat32WriteInPlace(v0, hello2, 0, upper, 5) != 5)
+    if (Fat32WriteInPlace(v0, &hello2, 0, upper, 5) != 5)
     {
         SerialWrite("[fs/fat32] self-test FAILED: HELLO.TXT write returned wrong count\n");
         return;
     }
     Zero(buf, sizeof(buf));
-    const i64 n4 = Fat32ReadFile(v0, hello2, buf, sizeof(buf));
+    const i64 n4 = Fat32ReadFile(v0, &hello2, buf, sizeof(buf));
     if (n4 != 17 || buf[0] != 'H' || buf[1] != 'E' || buf[2] != 'L' || buf[3] != 'L' || buf[4] != 'O' || buf[5] != ' ')
     {
         SerialWrite("[fs/fat32] self-test FAILED: HELLO.TXT read-back after write mismatch\n");
@@ -556,7 +556,7 @@ void Fat32SelfTest()
     // clean fixture. Not strictly necessary (the image is rebuilt
     // every run by make-gpt-image.py) but makes the on-disk state
     // match the image-builder's output at test end.
-    if (Fat32WriteInPlace(v0, hello2, 0, lower, 5) != 5)
+    if (Fat32WriteInPlace(v0, &hello2, 0, lower, 5) != 5)
     {
         SerialWrite("[fs/fat32] self-test FAILED: HELLO.TXT restore write failed\n");
         return;
@@ -579,8 +579,8 @@ void Fat32SelfTest()
         SerialWrite("[fs/fat32] self-test FAILED: append returned wrong count\n");
         return;
     }
-    const DirEntry* grown = Fat32FindInRoot(v0, hello_name);
-    if (grown == nullptr || grown->size_bytes != 17 + grow_by)
+    DirEntry grown{};
+    if (!Fat32FindInRootCopy(v0, hello_name, &grown) || grown.size_bytes != 17 + grow_by)
     {
         SerialWrite("[fs/fat32] self-test FAILED: grown HELLO.TXT size wrong\n");
         return;
@@ -595,7 +595,7 @@ void Fat32SelfTest()
     };
     VerifyCtx vc{0, true, true, false};
     Fat32ReadFileStream(
-        v0, grown,
+        v0, &grown,
         [](const u8* data, u64 len, void* ctx) -> bool
         {
             auto* c = static_cast<VerifyCtx*>(ctx);
@@ -639,14 +639,14 @@ void Fat32SelfTest()
         SerialWrite("[fs/fat32] self-test FAILED: create NEW.TXT\n");
         return;
     }
-    const DirEntry* newent = Fat32FindInRoot(v0, "NEW.TXT");
-    if (newent == nullptr || newent->size_bytes != create_len)
+    DirEntry newent{};
+    if (!Fat32FindInRootCopy(v0, "NEW.TXT", &newent) || newent.size_bytes != create_len)
     {
         SerialWrite("[fs/fat32] self-test FAILED: NEW.TXT not visible / wrong size\n");
         return;
     }
     Zero(buf, sizeof(buf));
-    const i64 n5 = Fat32ReadFile(v0, newent, buf, sizeof(buf));
+    const i64 n5 = Fat32ReadFile(v0, &newent, buf, sizeof(buf));
     if (n5 != static_cast<i64>(create_len))
     {
         SerialWrite("[fs/fat32] self-test FAILED: NEW.TXT read-back wrong size\n");
@@ -671,14 +671,14 @@ void Fat32SelfTest()
         SerialWrite("[fs/fat32] self-test FAILED: truncate NEW.TXT -> 7\n");
         return;
     }
-    const DirEntry* trunc_ent = Fat32FindInRoot(v0, "NEW.TXT");
-    if (trunc_ent == nullptr || trunc_ent->size_bytes != 7)
+    DirEntry trunc_ent{};
+    if (!Fat32FindInRootCopy(v0, "NEW.TXT", &trunc_ent) || trunc_ent.size_bytes != 7)
     {
         SerialWrite("[fs/fat32] self-test FAILED: NEW.TXT post-truncate size wrong\n");
         return;
     }
     Zero(buf, sizeof(buf));
-    const i64 n6 = Fat32ReadFile(v0, trunc_ent, buf, sizeof(buf));
+    const i64 n6 = Fat32ReadFile(v0, &trunc_ent, buf, sizeof(buf));
     if (n6 != 7 || buf[0] != 'c' || buf[6] != 'd')
     {
         SerialWrite("[fs/fat32] self-test FAILED: NEW.TXT post-truncate content\n");
@@ -693,7 +693,8 @@ void Fat32SelfTest()
         SerialWrite("[fs/fat32] self-test FAILED: delete NEW.TXT\n");
         return;
     }
-    if (Fat32FindInRoot(v0, "NEW.TXT") != nullptr)
+    DirEntry gone_ent{};
+    if (Fat32FindInRootCopy(v0, "NEW.TXT", &gone_ent))
     {
         SerialWrite("[fs/fat32] self-test FAILED: NEW.TXT still visible after delete\n");
         return;

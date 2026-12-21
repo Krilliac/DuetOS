@@ -649,6 +649,23 @@ void TestGlobalFacadeAndSelfTest()
     EXPECT_EQ(snap.memory_current, 4096u);
 }
 
+// ===========================================================================
+// 10. L11 Live Scheduler RT Ordering Rules (`RtOrderKey` / `RtOrderedInsert*`)
+// ===========================================================================
+void TestRtOrderKeyRules()
+{
+    EXPECT_EQ(RtOrderKey(true, 0u, 0u, false), kRtKernelOrderKey);
+    EXPECT_EQ(RtOrderKey(true, 0u, 0u, true), kRtKernelOrderKey);
+    EXPECT_TRUE(RtPreempts(RtOrderKey(true, 0u, 0u, false), RtOrderKey(false, 99u, 0u, false)));
+    EXPECT_FALSE(RtPreempts(RtOrderKey(false, 99u, 0u, false), RtOrderKey(true, 0u, 0u, false)));
+    EXPECT_EQ(RtOrderKey(false, 0u, 90u, false), 90u);
+    EXPECT_EQ(RtOrderKey(false, 50u, 10u, false), 50u);
+    EXPECT_EQ(RtOrderKey(false, 99u, 0u, true), 0u);
+    EXPECT_FALSE(RtPreempts(RtOrderKey(false, 10u, 0u, false), RtOrderKey(false, 0u, 90u, false)));
+    EXPECT_TRUE(RtPreempts(RtOrderKey(false, 0u, 90u, false), RtOrderKey(false, 10u, 0u, false)));
+    EXPECT_FALSE(RtPreempts(RtOrderKey(false, 50u, 0u, false), RtOrderKey(false, 50u, 0u, false)));
+}
+
 } // namespace
 
 int main()
@@ -662,5 +679,6 @@ int main()
     TestCgroupMemoryHighMaxAndMigration();
     TestCgroupCpuWeightAndMaxBurst();
     TestGlobalFacadeAndSelfTest();
+    TestRtOrderKeyRules();
     return duetos_host_test::finish_main("rt_cgroup_wave20");
 }

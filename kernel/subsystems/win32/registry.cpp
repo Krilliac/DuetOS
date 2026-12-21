@@ -26,6 +26,7 @@
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "proc/resource_domain.h"
+#include "security/auth.h"
 #include "sync/spinlock.h"
 #include "time/timekeeper.h"
 
@@ -223,10 +224,9 @@ constexpr i64 kNtStatusRegistryIoFailed = static_cast<i64>(static_cast<u32>(0xC0
 // quota exhaustion, global cap exhaustion, and KMalloc OOM fail the
 // write or shadowing delete with STATUS_INSUFFICIENT_RESOURCES (no
 // silent drop, no partial state).
-// GAP: like kDynKeysPerProcess, the value quota is per boot (restored
-// values carry quota_owner 0) and payloads stay capped at 256 bytes;
-// revisit with durable per-user owners and larger payloads in a future
-// hive format version.
+// GAP: sidecar payloads stay capped at 256 bytes; revisit larger payloads
+// in a future binary hive format version. Cross-boot quota ownership is
+// persisted in the trailing `|<owner>` field of `k|`, `v|`, and `t|` records.
 constexpr u32 kSidecarChunkSize = detail::kSidecarChunkSize;
 constexpr u32 kSidecarMaxChunks = 16;
 constexpr u32 kSidecarValueCap = kSidecarChunkSize * kSidecarMaxChunks;
@@ -235,19 +235,17 @@ constexpr u32 kSidecarNameMax = 64;
 constexpr u32 kSidecarDataMax = 256;
 constexpr u32 kDynKeyCap = 64;
 constexpr u32 kDynPathMax = 128;
-// Per-process share of the dynamic key pool. The pool is global and its
-// contents persist in REGISTRY.HIV, so without a share one process holding
-// kCapFsWrite could claim all kDynKeyCap slots and every other process would
-// get STATUS_INSUFFICIENT_RESOURCES from NtCreateKey. A quarter of the pool
-// leaves room for at least three other writers. Auto-created parent keys
-// count against the creating process too; keys restored from the hive at
-// boot have no owner (quota_owner 0) and count against nobody. The share is
-// charged to the creator's spawn-tree ResourceDomain (RegistryQuotaOwner), not
-// its pid: every child inherits the domain, so spawning children does not
-// reset the share.
-// GAP: the share is per boot (restored keys carry no owner), so a writer
-// re-run every boot can still fill the pool over four boots — revisit with a
-// durable per-user owner persisted in the hive's k| record.
+constexpr u32 kDurableOwnerMax = detail::kDurableOwnerMax;
+// Per-owner share of the dynamic key pool. The pool is global and its
+// contents persist in REGISTRY.HIV, so without a share one writer holding
+// kCapFsWrite could claim all kDynKeyCap slots and starve every other writer.
+// A quarter of the pool leaves room for at least three other owners. Auto-
+// created parent keys count against the creating owner too. Within a boot,
+// the share is charged to the creator's spawn-tree ResourceDomain
+// (`RegistryQuotaOwner`), not its pid. Across reboots, keys and values also
+// persist a durable owner tag (`uh:<hex>`, `p:<proc>`, `anon`, or `legacy`)
+// in REGISTRY.HIV so restored entries keep counting against their owner (or
+// against unauthenticated writers for restored non-user/legacy entries).
 constexpr u32 kDynKeysPerProcess = kDynKeyCap / 4;
 static_assert(kDynKeysPerProcess == 16, "W4-5 invariant: keep 16-key per-process share");
 constexpr u32 kMaxRegWatches = 32;
@@ -270,13 +268,14 @@ struct RegWatch
 struct SidecarValue
 {
     bool in_use;
-    bool tombstone; // true → this name is "deleted" and shadows any same-named static value
+    bool tombstone; // true -> this name is "deleted" and shadows any same-named static value
     u8 _pad[2];
     u64 quota_owner;   // RegistryQuotaOwner of the creator this boot; 0 = restored from the hive
     const RegKey* key; // pointer into kRegKeys[] or g_dyn_keys[].key; unique per (root, path)
     u32 type;          // REG_*
     u32 size;          // bytes valid in data[]
     char name[kSidecarNameMax];
+    char durable_owner[kDurableOwnerMax];
     u8 data[kSidecarDataMax];
 };
 
@@ -295,6 +294,7 @@ struct DynRegKey
     u8 _pad[3];
     u32 generation;
     u64 quota_owner; // RegistryQuotaOwner of the creator this boot; 0 = restored from the hive
+    char durable_owner[kDurableOwnerMax];
     char path_buf[kDynPathMax];
     RegKey key;
 };
@@ -331,6 +331,7 @@ void ClearSidecarSlotLocked(SidecarValue& sv)
     sv.quota_owner = 0;
     sv.key = nullptr;
     ZeroRegBytes(sv.name, kSidecarNameMax);
+    ZeroRegBytes(sv.durable_owner, kDurableOwnerMax);
     sv.type = 0;
     sv.size = 0;
     ZeroRegBytes(sv.data, kSidecarDataMax);
@@ -742,11 +743,152 @@ u64 RegistryQuotaOwner(const core::Process* proc)
     return proc->pid;
 }
 
+bool IsDurableProcIdentChar(char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' ||
+           c == '-';
+}
+
+bool IsUserDurableOwner(const char* owner)
+{
+    return owner != nullptr && owner[0] == 'u' && owner[1] == 'h' && owner[2] == ':' && owner[3] != '\0';
+}
+
+bool DurableOwnerEqual(const char* a, const char* b)
+{
+    if (a == nullptr || b == nullptr)
+        return false;
+    for (u32 i = 0; i < kDurableOwnerMax; ++i)
+    {
+        if (a[i] != b[i])
+            return false;
+        if (a[i] == '\0')
+            return true;
+    }
+    return false;
+}
+
+void CopyLiteralOwnerTag(char dst[kDurableOwnerMax], const char* src, u64 len)
+{
+    u32 i = 0;
+    if (src != nullptr)
+    {
+        for (; i < len && i + 1 < kDurableOwnerMax; ++i)
+            dst[i] = src[i];
+    }
+    dst[i] = '\0';
+    for (u32 z = i + 1; z < kDurableOwnerMax; ++z)
+        dst[z] = '\0';
+}
+
+void EncodeHexUserOwner(const char* username, char dst[kDurableOwnerMax])
+{
+    static constexpr char kHex[] = "0123456789abcdef";
+    dst[0] = 'u';
+    dst[1] = 'h';
+    dst[2] = ':';
+    u32 pos = 3;
+    if (username != nullptr)
+    {
+        for (u32 i = 0; username[i] != '\0' && i + 1 < core::kAuthNameMax && pos + 2 < kDurableOwnerMax; ++i)
+        {
+            const u8 b = static_cast<u8>(username[i]);
+            dst[pos++] = kHex[(b >> 4) & 0x0Fu];
+            dst[pos++] = kHex[b & 0x0Fu];
+        }
+    }
+    if (pos == 3)
+    {
+        CopyLiteralOwnerTag(dst, "anon", 4);
+        return;
+    }
+    dst[pos] = '\0';
+    for (u32 z = pos + 1; z < kDurableOwnerMax; ++z)
+        dst[z] = '\0';
+}
+
+void CopyDurableOwnerTag(char dst[kDurableOwnerMax], const char* src)
+{
+    u64 len = 0;
+    if (src != nullptr)
+    {
+        while (len < kDurableOwnerMax && src[len] != '\0')
+            ++len;
+    }
+    if (detail::IsValidDurableOwnerTag(src, len))
+    {
+        if (len >= 3 && src[0] == 'u' && src[1] == ':')
+        {
+            EncodeHexUserOwner(src + 2, dst);
+            return;
+        }
+        CopyLiteralOwnerTag(dst, src, len);
+        return;
+    }
+    CopyLiteralOwnerTag(dst, "legacy", 6);
+}
+
+void CopyNormalizedRestoredOwner(char dst[kDurableOwnerMax], const char* src)
+{
+    CopyDurableOwnerTag(dst, src);
+}
+
+// Derive the durable cross-boot owner tag for `proc`. Must be called OUTSIDE
+// g_sidecar_lock because AuthCurrentSessionUser acquires the auth lock.
+//   - Authenticated session active -> "uh:<lowercase-hex>" (lossless for all
+//     31-byte printable ASCII usernames so "a+b" and "a_b" never collide)
+//   - Unauthenticated named proc   -> "p:<sanitized_proc_name>"
+//   - Unauthenticated unnamed proc -> "anon"
+void RegistryDurableOwner(const core::Process* proc, char out[kDurableOwnerMax])
+{
+    char user_buf[core::kAuthNameMax] = {};
+    const core::AuthSessionSnapshot session = core::AuthCurrentSessionUser(user_buf, sizeof(user_buf));
+    if (session.active && user_buf[0] != '\0')
+    {
+        EncodeHexUserOwner(user_buf, out);
+        return;
+    }
+    if (proc != nullptr && proc->name != nullptr && proc->name[0] != '\0')
+    {
+        out[0] = 'p';
+        out[1] = ':';
+        u32 pos = 2;
+        for (u32 i = 0; proc->name[i] != '\0' && pos + 1 < kDurableOwnerMax; ++i)
+            out[pos++] = IsDurableProcIdentChar(proc->name[i]) ? proc->name[i] : '_';
+        out[pos] = '\0';
+        for (u32 z = pos + 1; z < kDurableOwnerMax; ++z)
+            out[z] = '\0';
+        return;
+    }
+    CopyLiteralOwnerTag(out, "anon", 4);
+}
+
+// Whether an occupied key/value slot counts against a live creator's quota:
+//   - Same live spawn-tree (`slot_quota_owner == caller_quota_owner`): always.
+//   - Authenticated caller ("uh:<hex>"): also every live or hive-restored slot
+//     carrying the same durable user tag, blocking cross-boot & cross-spawn-tree
+//     starvation by that user while leaving other users unaffected.
+//   - Unauthenticated caller ("p:*" / "anon"): also every hive-restored
+//     non-user/legacy slot (`slot_quota_owner == 0 && !IsUserDurableOwner`),
+//     blocking cross-boot stuffing even across renamed binaries while keeping
+//     distinct in-boot spawn trees independent on a fresh boot.
+bool QuotaSlotCountsAgainstCallerLocked(u64 slot_quota_owner, const char* slot_durable_owner, u64 caller_quota_owner,
+                                        const char* caller_durable_owner)
+{
+    if (caller_quota_owner == 0)
+        return false;
+    if (slot_quota_owner == caller_quota_owner)
+        return true;
+    if (IsUserDurableOwner(caller_durable_owner))
+        return DurableOwnerEqual(slot_durable_owner, caller_durable_owner);
+    return slot_quota_owner == 0 && !IsUserDurableOwner(slot_durable_owner);
+}
+
 // Claim a free dynamic slot for (root, path[0..len)) charged to
-// `quota_owner`. Returns the slot index, or kDynKeyCap when none is free.
-// Caller has checked that a slot is free and len < kDynPathMax; holds
-// g_sidecar_lock.
-u32 ClaimDynSlotLocked(u64 root, const char* path, u32 len, u64 quota_owner)
+// `(quota_owner, durable_owner)`. Returns the slot index, or kDynKeyCap when
+// none is free. Caller has checked that a slot is free and len < kDynPathMax;
+// holds g_sidecar_lock.
+u32 ClaimDynSlotLocked(u64 root, const char* path, u32 len, u64 quota_owner, const char* durable_owner)
 {
     for (u32 s = 0; s < kDynKeyCap; ++s)
     {
@@ -757,6 +899,10 @@ u32 ClaimDynSlotLocked(u64 root, const char* path, u32 len, u64 quota_owner)
         g_dyn_keys[s].path_buf[len] = '\0';
         g_dyn_keys[s].in_use = true;
         g_dyn_keys[s].quota_owner = quota_owner;
+        if (quota_owner == 0)
+            CopyNormalizedRestoredOwner(g_dyn_keys[s].durable_owner, durable_owner);
+        else
+            CopyDurableOwnerTag(g_dyn_keys[s].durable_owner, durable_owner);
         g_dyn_keys[s].key.root = root;
         g_dyn_keys[s].key.path = g_dyn_keys[s].path_buf;
         g_dyn_keys[s].key.values = nullptr;
@@ -784,6 +930,7 @@ void FreeDynSlotLocked(u32 i)
     g_dyn_keys[i].in_use = false;
     ++g_dyn_keys[i].generation;
     g_dyn_keys[i].quota_owner = 0;
+    ZeroRegBytes(g_dyn_keys[i].durable_owner, kDurableOwnerMax);
     ZeroRegBytes(g_dyn_keys[i].path_buf, kDynPathMax);
     g_dyn_keys[i].key.root = 0;
     g_dyn_keys[i].key.path = "";
@@ -845,7 +992,7 @@ static_assert(kDynKeyCap <= 255, "DynCreateResult::slots stores slot indices as 
 // creator's RegistryQuotaOwner (its kDynKeysPerProcess share is enforced) or 0
 // for a hive restore (no quota). Caller holds g_sidecar_lock; `out` must not be
 // null.
-void CreateDynKeyLocked(u64 root, const char* path, u64 quota_owner, DynCreateResult* out)
+void CreateDynKeyLocked(u64 root, const char* path, u64 quota_owner, const char* durable_owner, DynCreateResult* out)
 {
     out->key = nullptr;
     out->status = DynCreateStatus::Ok;
@@ -857,6 +1004,20 @@ void CreateDynKeyLocked(u64 root, const char* path, u64 quota_owner, DynCreateRe
     }
     if (const RegKey* dk = LookupDynKeyLocked(root, path); dk != nullptr)
     {
+        if (quota_owner == 0 && durable_owner != nullptr && durable_owner[0] != '\0')
+        {
+            // Explicit hive k| record restores a parent key's true durable
+            // owner even when an out-of-order child k| record auto-created the
+            // parent slot earlier during RegistryHiveLoad.
+            for (u32 s = 0; s < kDynKeyCap; ++s)
+            {
+                if (g_dyn_keys[s].in_use && &g_dyn_keys[s].key == dk)
+                {
+                    CopyNormalizedRestoredOwner(g_dyn_keys[s].durable_owner, durable_owner);
+                    break;
+                }
+            }
+        }
         out->key = dk;
         return;
     }
@@ -887,7 +1048,8 @@ void CreateDynKeyLocked(u64 root, const char* path, u64 quota_owner, DynCreateRe
     {
         if (!g_dyn_keys[s].in_use)
             ++free_slots;
-        else if (quota_owner != 0 && g_dyn_keys[s].quota_owner == quota_owner)
+        else if (QuotaSlotCountsAgainstCallerLocked(g_dyn_keys[s].quota_owner, g_dyn_keys[s].durable_owner, quota_owner,
+                                                    durable_owner))
             ++owned;
     }
     if (free_slots < needed)
@@ -904,7 +1066,7 @@ void CreateDynKeyLocked(u64 root, const char* path, u64 quota_owner, DynCreateRe
     {
         if (i < len && (path[i] != '\\' || PrefixKeyExistsLocked(root, path, i)))
             continue;
-        const u32 s = ClaimDynSlotLocked(root, path, i, quota_owner);
+        const u32 s = ClaimDynSlotLocked(root, path, i, quota_owner, durable_owner);
         out->slots[out->count] = static_cast<u8>(s);
         out->gens[out->count] = g_dyn_keys[s].generation;
         ++out->count;
@@ -1059,7 +1221,7 @@ SidecarValue* SidecarFindFreeLocked()
     return nullptr;
 }
 
-u32 SidecarCountOwnedLocked(u64 quota_owner)
+u32 SidecarCountOwnedLocked(u64 quota_owner, const char* durable_owner)
 {
     if (quota_owner == 0)
         return 0;
@@ -1068,7 +1230,8 @@ u32 SidecarCountOwnedLocked(u64 quota_owner)
     for (u32 i = 0; i < cap; ++i)
     {
         const SidecarValue& sv = SidecarSlotLocked(i);
-        if (sv.in_use && sv.quota_owner == quota_owner)
+        if (sv.in_use &&
+            QuotaSlotCountsAgainstCallerLocked(sv.quota_owner, sv.durable_owner, quota_owner, durable_owner))
             ++owned;
     }
     return owned;
@@ -1439,6 +1602,8 @@ i64 DoSetValue(arch::TrapFrame* frame)
     }
 
     const u64 quota_owner = RegistryQuotaOwner(proc);
+    char durable_owner[kDurableOwnerMax] = {};
+    RegistryDurableOwner(proc, durable_owner);
     u64 event_root = 0u;
     char event_path[kDynPathMax] = {};
     bool have_event_key = false;
@@ -1460,7 +1625,7 @@ i64 DoSetValue(arch::TrapFrame* frame)
             SidecarValue* sv = SidecarFindLocked(key, name_buf);
             if (sv == nullptr)
             {
-                if (quota_owner != 0 && SidecarCountOwnedLocked(quota_owner) >= kSidecarValuesPerProcess)
+                if (quota_owner != 0 && SidecarCountOwnedLocked(quota_owner, durable_owner) >= kSidecarValuesPerProcess)
                 {
                     over_quota = true;
                     break;
@@ -1485,6 +1650,7 @@ i64 DoSetValue(arch::TrapFrame* frame)
                     sv->name[i] = '\0';
                     sv->key = key;
                     sv->quota_owner = quota_owner;
+                    CopyDurableOwnerTag(sv->durable_owner, durable_owner);
                     sv->in_use = true;
                 }
             }
@@ -1553,6 +1719,8 @@ i64 DoDeleteValue(arch::TrapFrame* frame)
     }
 
     const u64 quota_owner = RegistryQuotaOwner(proc);
+    char durable_owner[kDurableOwnerMax] = {};
+    RegistryDurableOwner(proc, durable_owner);
     bool mutated = false;
     bool exhausted = false;
     bool over_quota = false;
@@ -1584,7 +1752,7 @@ i64 DoDeleteValue(arch::TrapFrame* frame)
             }
             else if (shadows_static)
             {
-                if (quota_owner != 0 && SidecarCountOwnedLocked(quota_owner) >= kSidecarValuesPerProcess)
+                if (quota_owner != 0 && SidecarCountOwnedLocked(quota_owner, durable_owner) >= kSidecarValuesPerProcess)
                 {
                     over_quota = true;
                     exhausted = true;
@@ -1611,6 +1779,7 @@ i64 DoDeleteValue(arch::TrapFrame* frame)
                     tomb->name[i] = '\0';
                     tomb->key = key;
                     tomb->quota_owner = quota_owner;
+                    CopyDurableOwnerTag(tomb->durable_owner, durable_owner);
                     tomb->in_use = true;
                     tomb->tombstone = true;
                     tomb->type = 0;
@@ -2374,6 +2543,9 @@ i64 DoCreateKey(arch::TrapFrame* frame)
     if (full_path[0] == '\0')
         return kNtStatusInvalidParameter;
 
+    const u64 quota_owner = RegistryQuotaOwner(proc);
+    char durable_owner[kDurableOwnerMax] = {};
+    RegistryDurableOwner(proc, durable_owner);
     DynCreateResult created{};
     u32 key_gen = 0;
     {
@@ -2381,7 +2553,7 @@ i64 DoCreateKey(arch::TrapFrame* frame)
         // A parent deleted since SlotForHandle must not get a child.
         if (parent_key != nullptr && !KeyHandleLiveLocked(parent_key, parent_gen))
             return kNtStatusKeyDeleted;
-        CreateDynKeyLocked(root_sentinel, full_path, RegistryQuotaOwner(proc), &created);
+        CreateDynKeyLocked(root_sentinel, full_path, quota_owner, durable_owner, &created);
         key_gen = KeyGenerationLocked(created.key);
     }
     const RegKey* key = created.key;
@@ -3179,6 +3351,7 @@ bool SidecarSnapshotAt(u32 idx, HiveSnapshot* out)
     out->size = (sv.size <= sizeof(out->data)) ? sv.size : static_cast<u32>(sizeof(out->data));
     CopyAscii(out->path, sizeof(out->path), (sv.key != nullptr) ? sv.key->path : "");
     CopyAscii(out->name, sizeof(out->name), sv.name);
+    CopyAscii(out->durable_owner, sizeof(out->durable_owner), sv.durable_owner);
     const u32 dlen = out->size;
     for (u32 i = 0; i < dlen; ++i)
     {
@@ -3237,7 +3410,7 @@ bool SidecarRestoreOne(const HiveSnapshot* in)
                 else
                 {
                     DynCreateResult created{};
-                    CreateDynKeyLocked(in->root, in->path, 0, &created);
+                    CreateDynKeyLocked(in->root, in->path, 0, in->durable_owner, &created);
                     key = created.key;
                     if (key == nullptr)
                     {
@@ -3268,7 +3441,8 @@ bool SidecarRestoreOne(const HiveSnapshot* in)
                     const u32 dlen = (in->size <= kSidecarDataMax) ? in->size : kSidecarDataMax;
                     sv->in_use = true;
                     sv->tombstone = in->tombstone;
-                    sv->quota_owner = 0; // restored from hive: counts against no boot-process quota
+                    sv->quota_owner = 0; // restored from hive; durable_owner enforces cross-boot quota
+                    CopyNormalizedRestoredOwner(sv->durable_owner, in->durable_owner);
                     sv->key = key;
                     sv->type = in->type;
                     sv->size = in->tombstone ? 0 : dlen;
@@ -3331,6 +3505,8 @@ bool DynKeySnapshotAt(u32 idx, HiveKeySnapshot* out)
     out->active = g_dyn_keys[idx].in_use;
     out->root = g_dyn_keys[idx].in_use ? g_dyn_keys[idx].key.root : 0ULL;
     CopyAscii(out->path, sizeof(out->path), g_dyn_keys[idx].in_use ? g_dyn_keys[idx].path_buf : "");
+    CopyAscii(out->durable_owner, sizeof(out->durable_owner),
+              g_dyn_keys[idx].in_use ? g_dyn_keys[idx].durable_owner : "");
     return true;
 }
 
@@ -3342,7 +3518,7 @@ bool DynKeyRestore(const HiveKeySnapshot* in)
     }
     DynCreateResult created{};
     sync::SpinLockGuard guard(g_sidecar_lock);
-    CreateDynKeyLocked(in->root, in->path, 0, &created);
+    CreateDynKeyLocked(in->root, in->path, 0, in->durable_owner, &created);
     return created.key != nullptr;
 }
 

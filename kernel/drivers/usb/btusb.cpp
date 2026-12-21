@@ -153,9 +153,20 @@ constexpr u8 kEvtInterval = 6;
 
 constexpr u32 kEvtRxBufBytes = 260; // HCI event max = 2-byte hdr + 255 params.
 
+constexpr u32 kMaxQuarantinedBindings = 8u;
+
+struct QuarantinedDma
+{
+    u64 token;
+    mm::PhysAddr rx_phys;
+    mm::PhysAddr evt_phys;
+    mm::PhysAddr tx_phys;
+};
+
 struct BtusbState
 {
     u8 slot_id;
+    u64 device_token; // device incarnation for token-routed xHCI transfers (kept intact until gate is idle)
     u8 acl_in_ep;
     u16 acl_in_mps;
     u8 acl_out_ep;
@@ -164,13 +175,18 @@ struct BtusbState
     u16 event_in_mps;
     u32 diag_slot;
     bool diag_slot_valid;
+    u32 buffers_pending_reclaim; // 1 while timed-out drain awaits last gate holder exit (SEQ_CST handoff)
+    bool buffers_dma_released;   // controller dropped slot DMA for deferred buffers
+    QuarantinedDma quarantined[kMaxQuarantinedBindings];
     mm::PhysAddr rx_buf_phys;
     u8* rx_buf_virt;
     mm::PhysAddr evt_buf_phys;
     u8* evt_buf_virt;
     mm::PhysAddr tx_buf_phys;
     u8* tx_buf_virt;
-    u64 tx_pending_trb; // timed-out bulk-OUT TRB still owning tx_buf, 0 = none
+    u64 tx_pending_trb;        // timed-out bulk-OUT TRB still owning tx_buf, 0 = none
+    bool tx_recovery_needed;   // bulk-OUT endpoint still needs XhciEndpointRecover before submit
+    bool tx_halt_clear_needed; // device-side CLEAR_FEATURE(ENDPOINT_HALT) still pending on bulk-OUT
     bool evt_task_started;
     bool acl_task_started;
     BtusbAclTxHook acl_tx_hook;
@@ -310,54 +326,114 @@ bool ClassifyEndpoints(const u8* cfg, u32 len, u8* acl_in, u16* acl_in_mps, u8* 
 }
 
 // Push one HCI Command down EP0 via the Bluetooth class request.
-bool SendHciCommand(u8 slot_id, const u8* cmd, u16 cmd_len)
+bool SendHciCommand(u64 device_token, const u8* cmd, u16 cmd_len)
 {
-    const bool ok = xhci::XhciControlOut(slot_id, kBtusbReqTypeHciCommand, kBtusbReqHciCommand,
-                                         /*wValue=*/0, /*wIndex=*/0, cmd, cmd_len);
+    const bool ok = xhci::XhciControlOutByToken(device_token, kBtusbReqTypeHciCommand, kBtusbReqHciCommand,
+                                                /*wValue=*/0, /*wIndex=*/0, cmd, cmd_len);
     if (ok)
         ++g_state.stats.hci_cmds_sent;
     return ok;
 }
 
 // One ACL packet out the bulk-OUT endpoint. Caller holds g_tx_mutex
-// and is inside g_gate. A transfer that timed out keeps tx_buf (the
-// controller may still read it) until its completion is reaped; frames
-// offered meanwhile are dropped. Returns whether this packet completed.
+// and is inside g_gate. A transfer that timed out or failed is reclaimed
+// (xhci::XhciEndpointRecoverByToken) and its packet dropped; only when the
+// reclaim fails and the TRB is still queued does tx_buf stay the
+// controller's, and the next call retries the reclaim (frames offered
+// meanwhile are dropped). Returns whether this packet completed.
 bool AclTxLocked(const u8* pkt, u32 len)
 {
     constexpr u32 kPollNoCompletion = 0xFFFFFFFFu;
-    if (g_state.tx_buf_virt == nullptr)
+    const u64 token = g_state.device_token;
+    if (token == 0 || g_state.tx_buf_virt == nullptr)
         return false;
-    if (g_state.tx_pending_trb != 0)
+    if (g_state.tx_pending_trb != 0 || g_state.tx_recovery_needed || g_state.tx_halt_clear_needed)
     {
-        u32 reaped = kPollNoCompletion;
-        (void)xhci::XhciBulkPoll(g_state.slot_id, g_state.acl_out_ep, g_state.tx_pending_trb, &reaped,
-                                 /*timeout_us=*/0);
-        if (reaped == kPollNoCompletion)
-            return false;
-        g_state.tx_pending_trb = 0;
+        if (g_state.tx_pending_trb != 0 || g_state.tx_recovery_needed)
+        {
+            bool reaped_ok = false;
+            if (!g_state.tx_recovery_needed && g_state.tx_pending_trb != 0)
+            {
+                u32 reaped = kPollNoCompletion;
+                reaped_ok = xhci::XhciBulkPollByToken(token, g_state.acl_out_ep, g_state.tx_pending_trb, &reaped,
+                                                      /*timeout_us=*/0);
+                if (!reaped_ok && reaped != kPollNoCompletion)
+                {
+                    g_state.tx_pending_trb = 0;
+                    g_state.tx_recovery_needed = true;
+                }
+            }
+            if (!reaped_ok)
+            {
+                xhci::XhciEndpointRecoverResult r{};
+                if (!xhci::XhciEndpointRecoverByToken(token, g_state.acl_out_ep, g_state.tx_pending_trb, &r))
+                {
+                    if (r.failed_stage == 3u)
+                        g_state.tx_recovery_needed = true;
+                    return false;
+                }
+                g_state.tx_pending_trb = 0;
+                g_state.tx_recovery_needed = false;
+                if (r.was_halted && !r.device_halt_cleared)
+                {
+                    g_state.tx_halt_clear_needed = true;
+                    return false;
+                }
+            }
+            else
+            {
+                g_state.tx_pending_trb = 0;
+            }
+        }
+        if (g_state.tx_halt_clear_needed)
+        {
+            if (!xhci::XhciControlOutByToken(token, /*bmRequestType=*/0x02, /*CLEAR_FEATURE=*/0x01,
+                                             /*ENDPOINT_HALT=*/0, u16(g_state.acl_out_ep), nullptr, 0))
+                return false;
+            g_state.tx_halt_clear_needed = false;
+        }
     }
     for (u32 i = 0; i < len; ++i)
         g_state.tx_buf_virt[i] = pkt[i];
-    const u64 trb = xhci::XhciBulkSubmit(g_state.slot_id, g_state.acl_out_ep, g_state.tx_buf_phys, len);
+    const u64 trb = xhci::XhciBulkSubmitByToken(token, g_state.acl_out_ep, g_state.tx_buf_phys, len);
     if (trb == 0)
         return false;
     u32 sent = kPollNoCompletion;
-    if (xhci::XhciBulkPoll(g_state.slot_id, g_state.acl_out_ep, trb, &sent, /*timeout_us=*/50000))
+    if (xhci::XhciBulkPollByToken(token, g_state.acl_out_ep, trb, &sent, /*timeout_us=*/50000))
     {
         ++g_state.stats.acl_packets_tx;
         return true;
     }
-    if (sent == kPollNoCompletion)
+    // Timed out (device NAKing) or failed (stall leaves the endpoint Halted):
+    // reclaim the endpoint and drop this packet. If reclaim fails or leaves
+    // device halt uncleared, hold off future submits until recovery succeeds.
+    xhci::XhciEndpointRecoverResult r{};
+    if (!xhci::XhciEndpointRecoverByToken(token, g_state.acl_out_ep, trb, &r))
     {
-        // GAP: no Stop Endpoint / Set TR Dequeue reclaim of a bulk-OUT TRB
-        // that never completes — ACL TX stays paused until it does or the
-        // adapter is re-probed; revisit with xHCI endpoint recovery.
-        g_state.tx_pending_trb = trb;
-        KLOG_WARN_V("drivers/usb/btusb", "ACL bulk-OUT timed out - TX paused until it completes, trb", trb);
+        if (sent == kPollNoCompletion)
+        {
+            g_state.tx_pending_trb = trb;
+            if (r.failed_stage == 3u)
+                g_state.tx_recovery_needed = true;
+            KLOG_WARN_V("drivers/usb/btusb", "ACL bulk-OUT timed out and endpoint reclaim failed - TX paused, trb",
+                        trb);
+        }
+        else
+        {
+            g_state.tx_recovery_needed = true;
+            KLOG_WARN_V("drivers/usb/btusb", "ACL bulk-OUT failed and endpoint reclaim failed - TX paused, trb", trb);
+        }
+    }
+    else if (r.was_halted && !r.device_halt_cleared)
+    {
+        g_state.tx_halt_clear_needed = true;
+        KLOG_WARN_V("drivers/usb/btusb", "ACL bulk-OUT CLEAR_FEATURE(ENDPOINT_HALT) failed - TX paused, ep",
+                    g_state.acl_out_ep);
     }
     return false;
 }
+
+void MaybeReapDeferredOnGateExit();
 
 // One ACL packet on the bound adapter: g_tx_mutex, then the gate.
 bool AclTxGated(const u8* pkt, u32 len)
@@ -367,13 +443,16 @@ bool AclTxGated(const u8* pkt, u32 len)
     if (len > mm::kPageSize)
         return false; // never near a page (confirmations are ~9 bytes)
     bool ok = false;
+    bool need_reap = false;
     ::duetos::sched::MutexLock(&g_tx_mutex);
-    if (UsbClassGateEnter(g_gate))
+    if (UsbClassGateEnterByToken(g_gate, &need_reap))
     {
         ok = AclTxLocked(pkt, len);
-        UsbClassGateLeave(g_gate);
+        need_reap = UsbClassGateLeaveAndCheckLastClosed(g_gate);
     }
     ::duetos::sched::MutexUnlock(&g_tx_mutex);
+    if (need_reap)
+        MaybeReapDeferredOnGateExit();
     return ok;
 }
 
@@ -390,10 +469,16 @@ void AclTxSink(const u8* pkt, u32 len)
 // HCI command down EP0 on the bound adapter (public API callers).
 bool SendHciCommandGated(const u8* cmd, u16 cmd_len)
 {
-    if (!UsbClassGateEnter(g_gate))
+    bool rejected_last_closed = false;
+    if (!UsbClassGateEnterByToken(g_gate, &rejected_last_closed))
+    {
+        if (rejected_last_closed)
+            MaybeReapDeferredOnGateExit();
         return false;
-    const bool ok = SendHciCommand(g_state.slot_id, cmd, cmd_len);
-    UsbClassGateLeave(g_gate);
+    }
+    const bool ok = SendHciCommand(g_state.device_token, cmd, cmd_len);
+    if (UsbClassGateLeaveAndCheckLastClosed(g_gate))
+        MaybeReapDeferredOnGateExit();
     return ok;
 }
 
@@ -456,18 +541,40 @@ void ProcessHciEvent(const u8* buf, u32 len)
 // One HCI event-pump step on the bound adapter (caller inside g_gate).
 // Retains a timed-out pending TRB until completion so the ring cannot
 // wrap onto live buffers. Returns the ticks to sleep after the gate.
-u64 EvtRxOnce(u64& pending_trb)
+u64 EvtRxOnce(u64& pending_trb, bool& recovery_needed, bool& halt_clear_needed)
 {
     constexpr u32 kPollNoCompletion = 0xFFFFFFFFu;
+    const u64 token = g_state.device_token;
+    if (token == 0 || g_state.evt_buf_virt == nullptr)
+        return 10;
+    if (recovery_needed)
+    {
+        xhci::XhciEndpointRecoverResult r{};
+        if (!xhci::XhciEndpointRecoverByToken(token, g_state.event_in_ep, 0, &r))
+            return 10;
+        recovery_needed = false;
+        if (r.was_halted && !r.device_halt_cleared)
+        {
+            halt_clear_needed = true;
+            return 10;
+        }
+    }
+    if (halt_clear_needed)
+    {
+        if (!xhci::XhciControlOutByToken(token, /*bmRequestType=*/0x02, /*CLEAR_FEATURE=*/0x01, /*ENDPOINT_HALT=*/0,
+                                         u16(g_state.event_in_ep), nullptr, 0))
+            return 10;
+        halt_clear_needed = false;
+    }
     if (pending_trb == 0)
     {
         pending_trb =
-            xhci::XhciInterruptInSubmit(g_state.slot_id, g_state.event_in_ep, g_state.evt_buf_phys, kEvtRxBufBytes);
+            xhci::XhciInterruptInSubmitByToken(token, g_state.event_in_ep, g_state.evt_buf_phys, kEvtRxBufBytes);
         if (pending_trb == 0)
             return 10;
     }
     u32 got = kPollNoCompletion;
-    if (xhci::XhciInterruptInPoll(g_state.slot_id, g_state.event_in_ep, pending_trb, &got, /*timeout_us=*/100000))
+    if (xhci::XhciInterruptInPollByToken(token, g_state.event_in_ep, pending_trb, &got, /*timeout_us=*/100000))
     {
         pending_trb = 0;
         if (got >= 2 && got <= kEvtRxBufBytes)
@@ -476,6 +583,13 @@ u64 EvtRxOnce(u64& pending_trb)
     }
     if (got != kPollNoCompletion)
     {
+        // Error completion (stall / babble halts the endpoint; a fresh TRB on a
+        // Halted endpoint never runs): reclaim before resubmitting.
+        xhci::XhciEndpointRecoverResult r{};
+        if (!xhci::XhciEndpointRecoverByToken(token, g_state.event_in_ep, pending_trb, &r))
+            recovery_needed = true;
+        else if (r.was_halted && !r.device_halt_cleared)
+            halt_clear_needed = true;
         pending_trb = 0;
         return 10;
     }
@@ -485,17 +599,39 @@ u64 EvtRxOnce(u64& pending_trb)
 // One ACL RX step (caller inside g_gate): drain bulk-IN ACL packets and
 // hand each to the HID upper stack. One report = one short ACL packet in
 // practice; the stack tolerates fragmentation anyway.
-u64 AclRxOnce(u64& pending_trb)
+u64 AclRxOnce(u64& pending_trb, bool& recovery_needed, bool& halt_clear_needed)
 {
     constexpr u32 kPollNoCompletion = 0xFFFFFFFFu;
+    const u64 token = g_state.device_token;
+    if (token == 0 || g_state.rx_buf_virt == nullptr)
+        return 10;
+    if (recovery_needed)
+    {
+        xhci::XhciEndpointRecoverResult r{};
+        if (!xhci::XhciEndpointRecoverByToken(token, g_state.acl_in_ep, 0, &r))
+            return 10;
+        recovery_needed = false;
+        if (r.was_halted && !r.device_halt_cleared)
+        {
+            halt_clear_needed = true;
+            return 10;
+        }
+    }
+    if (halt_clear_needed)
+    {
+        if (!xhci::XhciControlOutByToken(token, /*bmRequestType=*/0x02, /*CLEAR_FEATURE=*/0x01, /*ENDPOINT_HALT=*/0,
+                                         u16(g_state.acl_in_ep), nullptr, 0))
+            return 10;
+        halt_clear_needed = false;
+    }
     if (pending_trb == 0)
     {
-        pending_trb = xhci::XhciBulkSubmit(g_state.slot_id, g_state.acl_in_ep, g_state.rx_buf_phys, kAclRxBufBytes);
+        pending_trb = xhci::XhciBulkSubmitByToken(token, g_state.acl_in_ep, g_state.rx_buf_phys, kAclRxBufBytes);
         if (pending_trb == 0)
             return 10;
     }
     u32 got = kPollNoCompletion;
-    if (xhci::XhciBulkPoll(g_state.slot_id, g_state.acl_in_ep, pending_trb, &got, /*timeout_us=*/100000))
+    if (xhci::XhciBulkPollByToken(token, g_state.acl_in_ep, pending_trb, &got, /*timeout_us=*/100000))
     {
         pending_trb = 0;
         if (got <= kAclRxBufBytes && AclAcceptLen(got))
@@ -512,6 +648,13 @@ u64 AclRxOnce(u64& pending_trb)
     }
     if (got != kPollNoCompletion)
     {
+        // Error completion (stall / babble halts the endpoint; a fresh TRB on a
+        // Halted endpoint never runs): reclaim before resubmitting.
+        xhci::XhciEndpointRecoverResult r{};
+        if (!xhci::XhciEndpointRecoverByToken(token, g_state.acl_in_ep, pending_trb, &r))
+            recovery_needed = true;
+        else if (r.was_halted && !r.device_halt_cleared)
+            halt_clear_needed = true;
         pending_trb = 0;
         ++g_state.stats.acl_short_drops;
         return 10;
@@ -523,15 +666,22 @@ u64 AclRxOnce(u64& pending_trb)
 // re-probes). Each step runs inside g_gate so a detach waits for it to
 // leave the xHCI calls; a TRB pending on an earlier incarnation is
 // forgotten (that slot was disabled).
-void PumpLoop(u64 (*step)(u64& pending_trb))
+void PumpLoop(u64 (*step)(u64& pending_trb, bool& recovery_needed, bool& halt_clear_needed))
 {
     u64 pending_trb = 0;
     u64 pending_token = 0;
+    bool recovery_needed = false;
+    bool halt_clear_needed = false;
     for (;;)
     {
-        if (!UsbClassGateEnter(g_gate))
+        bool rejected_last_closed = false;
+        if (!UsbClassGateEnterByToken(g_gate, &rejected_last_closed))
         {
             pending_trb = 0;
+            recovery_needed = false;
+            halt_clear_needed = false;
+            if (rejected_last_closed || gate_detail::Load(g_state.buffers_pending_reclaim) != 0u)
+                MaybeReapDeferredOnGateExit();
             duetos::sched::SchedSleepTicks(10);
             continue;
         }
@@ -539,10 +689,13 @@ void PumpLoop(u64 (*step)(u64& pending_trb))
         if (token != pending_token)
         {
             pending_trb = 0;
+            recovery_needed = false;
+            halt_clear_needed = false;
             pending_token = token;
         }
-        const u64 sleep_ticks = step(pending_trb);
-        UsbClassGateLeave(g_gate);
+        const u64 sleep_ticks = step(pending_trb, recovery_needed, halt_clear_needed);
+        if (UsbClassGateLeaveAndCheckLastClosed(g_gate))
+            MaybeReapDeferredOnGateExit();
         if (sleep_ticks != 0)
             duetos::sched::SchedSleepTicks(sleep_ticks);
     }
@@ -559,60 +712,162 @@ void AclRxEntry(void*)
     PumpLoop(AclRxOnce);
 }
 
+bool HasFreeQuarantineSlotLocked()
+{
+    for (const QuarantinedDma& q : g_state.quarantined)
+    {
+        if (q.token == 0)
+            return true;
+    }
+    return false;
+}
+
+void ReclaimQuarantinedDmaLocked(u64 device_token)
+{
+    if (device_token == 0)
+        return;
+    for (QuarantinedDma& q : g_state.quarantined)
+    {
+        if (q.token != device_token)
+            continue;
+        mm::PhysAddr* const bufs[] = {&q.rx_phys, &q.evt_phys, &q.tx_phys};
+        for (mm::PhysAddr* b : bufs)
+        {
+            if (*b != mm::kNullFrame)
+            {
+                mm::FreeFrame(*b);
+                *b = mm::kNullFrame;
+            }
+        }
+        q.token = 0;
+    }
+}
+
 // Drop the DMA buffer references; `free_frames` returns them to the
 // allocator, otherwise they are quarantined (the controller may still
-// DMA into them).
-void ForgetDmaBuffers(bool free_frames)
+// DMA into them). When `owner_token` is supplied, retain the physical
+// addresses in the bounded token-indexed quarantine table so a later
+// exact-token detach with `dma_released=true` can still reclaim them.
+void ForgetDmaBuffers(bool free_frames, u64 owner_token = 0)
 {
     mm::PhysAddr* const bufs[] = {&g_state.rx_buf_phys, &g_state.evt_buf_phys, &g_state.tx_buf_phys};
-    bool quarantined = false;
-    for (mm::PhysAddr* b : bufs)
+    QuarantinedDma* slot = nullptr;
+    if (!free_frames && owner_token != 0)
     {
-        if (*b == mm::kNullFrame)
+        for (QuarantinedDma& q : g_state.quarantined)
+        {
+            if (q.token == 0)
+            {
+                slot = &q;
+                break;
+            }
+        }
+    }
+    mm::PhysAddr* const qbufs[] = {slot != nullptr ? &slot->rx_phys : nullptr,
+                                   slot != nullptr ? &slot->evt_phys : nullptr,
+                                   slot != nullptr ? &slot->tx_phys : nullptr};
+    bool quarantined = false;
+    for (u32 i = 0; i < 3u; ++i)
+    {
+        if (*bufs[i] == mm::kNullFrame)
             continue;
         if (free_frames)
-            mm::FreeFrame(*b);
+        {
+            mm::FreeFrame(*bufs[i]);
+        }
         else
+        {
+            if (qbufs[i] != nullptr)
+                *qbufs[i] = *bufs[i];
             quarantined = true;
-        *b = mm::kNullFrame;
+        }
+        *bufs[i] = mm::kNullFrame;
     }
     if (quarantined)
+    {
+        if (slot != nullptr)
+            slot->token = owner_token;
         KLOG_WARN("drivers/usb/btusb", "slot not released by the controller - DMA buffers quarantined");
+    }
     g_state.rx_buf_virt = nullptr;
     g_state.evt_buf_virt = nullptr;
     g_state.tx_buf_virt = nullptr;
     g_state.tx_pending_trb = 0;
+    g_state.tx_recovery_needed = false;
+    g_state.tx_halt_clear_needed = false;
 }
 
-// Retire the current binding. The gate is closed; when its drain timed
-// out the caller passes dma_released=false, so the buffers a worker still
-// inside may read stay valid (quarantined) and are never freed.
-void RetireBinding(bool dma_released)
+void ReapRetiredBuffersLocked()
 {
-    g_state.stats.online = false;
-    duetos::net::bluetooth::BtHidSetAclSink(nullptr);
+    if (gate_detail::Load(g_state.buffers_pending_reclaim) == 0u)
+        return;
+    if (!UsbClassGateWaitIdle(g_gate, 0))
+        return;
+    const bool free_frames = g_state.buffers_dma_released;
+    const u64 retired_token = g_state.device_token;
+    gate_detail::Store(g_state.buffers_pending_reclaim, 0u);
+    g_state.buffers_dma_released = false;
     if (g_state.diag_slot_valid)
     {
         duetos::net::bluetooth::BluetoothDiagUnregisterAdapter(g_state.diag_slot);
         g_state.diag_slot_valid = false;
     }
-    ForgetDmaBuffers(dma_released);
+    ForgetDmaBuffers(free_frames, retired_token);
     g_state.slot_id = 0;
+    g_state.device_token = 0;
+}
+
+void MaybeReapDeferredOnGateExit()
+{
+    if (gate_detail::Load(g_state.buffers_pending_reclaim) == 0u)
+        return;
+    ::duetos::sched::MutexLock(&g_life_mutex);
+    ReapRetiredBuffersLocked();
+    ::duetos::sched::MutexUnlock(&g_life_mutex);
+}
+
+// Retire the current binding. The gate is closed; when `gate_drained` is false,
+// a worker is still inside `g_gate` reading `rx_buf_virt`/`evt_buf_virt`/
+// `tx_buf_virt`/`diag_slot`/`device_token`: keep all worker-visible state
+// intact until the last holder leaves (MaybeReapDeferredOnGateExit) or
+// ReapRetiredBuffersLocked observes the gate idle.
+void RetireBinding(bool dma_released, bool gate_drained)
+{
+    g_state.stats.online = false;
+    duetos::net::bluetooth::BtHidSetAclSink(nullptr);
+    if (gate_drained || UsbClassGateWaitIdle(g_gate, 0))
+    {
+        gate_detail::Store(g_state.buffers_pending_reclaim, 0u);
+        g_state.buffers_dma_released = false;
+        if (g_state.diag_slot_valid)
+        {
+            duetos::net::bluetooth::BluetoothDiagUnregisterAdapter(g_state.diag_slot);
+            g_state.diag_slot_valid = false;
+        }
+        ForgetDmaBuffers(dma_released, g_state.device_token);
+        g_state.slot_id = 0;
+        g_state.device_token = 0;
+        return;
+    }
+    g_state.buffers_dma_released = dma_released;
+    gate_detail::Store(g_state.buffers_pending_reclaim, 1u);
+    if (UsbClassGateWaitIdle(g_gate, 0))
+        ReapRetiredBuffersLocked();
 }
 
 // Classify the adapter by VID/PID against the vendor silicon table and,
 // when it wants a patch, check whether a validated blob is staged under
 // /lib/firmware. Records the outcome in the stats (`bt` shell) and logs
 // it. The adapter then runs on its ROM firmware either way.
-void ClassifyVendorFirmware(u8 slot_id)
+void ClassifyVendorFirmware(u64 device_token)
 {
     g_state.stats.vendor_id = 0;
     g_state.stats.product_id = 0;
     g_state.stats.fw_required = false;
     g_state.stats.fw_staged = false;
     u8 dd[18];
-    if (!xhci::XhciControlIn(slot_id, kReqTypeStandardIn, kUsbReqGetDescriptor, u16(u16(kDescTypeDevice) << 8), 0, dd,
-                             sizeof(dd)) ||
+    if (!xhci::XhciControlInByToken(device_token, kReqTypeStandardIn, kUsbReqGetDescriptor,
+                                    u16(u16(kDescTypeDevice) << 8), 0, dd, sizeof(dd)) ||
         dd[0] < sizeof(dd) || dd[1] != kDescTypeDevice)
         return;
     g_state.stats.vendor_id = ReadLe16Local(dd + 8);
@@ -640,14 +895,13 @@ void ClassifyVendorFirmware(u8 slot_id)
         KLOG_DEBUG_V("drivers/usb/btusb", "staged patch blob bytes", blob_size);
 }
 
-bool BringUp(u8 slot_id)
+bool BringUp(u64 device_token)
 {
     KLOG_TRACE_SCOPE("drivers/usb/btusb", "BringUp");
-
-    // The adapter incarnation this bring-up binds to; every later
-    // transfer is checked against it (usb_class_gate.h).
-    const u64 device_token = xhci::XhciDeviceToken(slot_id);
     if (device_token == 0)
+        return false;
+    const u8 slot_id = xhci::XhciDeviceSlotId(device_token);
+    if (slot_id == 0)
         return false;
 
     // GET_DESCRIPTOR(Config) header first to learn wTotalLength,
@@ -658,8 +912,8 @@ bool BringUp(u8 slot_id)
     mm::PhysAddr cfg_phys = cfg_phys_r.value();
     auto* cfg = static_cast<u8*>(mm::PhysToVirt(cfg_phys));
 
-    if (!xhci::XhciControlIn(slot_id, kReqTypeStandardIn, kUsbReqGetDescriptor, u16(u16(kDescTypeConfig) << 8) | 0, 0,
-                             cfg, 9))
+    if (!xhci::XhciControlInByToken(device_token, kReqTypeStandardIn, kUsbReqGetDescriptor,
+                                    u16(u16(kDescTypeConfig) << 8) | 0, 0, cfg, 9))
     {
         mm::FreeFrame(cfg_phys);
         return false;
@@ -670,8 +924,8 @@ bool BringUp(u8 slot_id)
         mm::FreeFrame(cfg_phys);
         return false;
     }
-    if (!xhci::XhciControlIn(slot_id, kReqTypeStandardIn, kUsbReqGetDescriptor, u16(u16(kDescTypeConfig) << 8) | 0, 0,
-                             cfg, total))
+    if (!xhci::XhciControlInByToken(device_token, kReqTypeStandardIn, kUsbReqGetDescriptor,
+                                    u16(u16(kDescTypeConfig) << 8) | 0, 0, cfg, total))
     {
         mm::FreeFrame(cfg_phys);
         return false;
@@ -687,20 +941,23 @@ bool BringUp(u8 slot_id)
     if (!classified)
         return false;
 
-    if (!xhci::XhciControlOut(slot_id, kReqTypeStandardOut, kUsbReqSetConfiguration, config_value, 0, nullptr, 0))
+    if (!xhci::XhciControlOutByToken(device_token, kReqTypeStandardOut, kUsbReqSetConfiguration, config_value, 0,
+                                     nullptr, 0))
         return false;
 
-    if (!xhci::XhciConfigureBulkEndpoint(slot_id, acl_in, acl_in_mps))
+    if (!xhci::XhciConfigureBulkEndpointByToken(device_token, acl_in, acl_in_mps))
         return false;
-    if (!xhci::XhciConfigureBulkEndpoint(slot_id, acl_out, acl_out_mps))
+    if (!xhci::XhciConfigureBulkEndpointByToken(device_token, acl_out, acl_out_mps))
         return false;
 
-    g_state.rx_buf_phys = mm::AllocateFrame().value_or(mm::kNullFrame);
+    const bool ac64 = xhci::XhciDeviceAllows64BitDma(device_token);
+    const mm::PhysAddr dma_cap = ac64 ? mm::PhysAddr{0} : mm::PhysAddr{0x100000000ULL};
+    g_state.rx_buf_phys = mm::AllocateFrameInRange(dma_cap).value_or(mm::kNullFrame);
     if (g_state.rx_buf_phys == mm::kNullFrame)
         return false;
     g_state.rx_buf_virt = static_cast<u8*>(mm::PhysToVirt(g_state.rx_buf_phys));
 
-    g_state.tx_buf_phys = mm::AllocateFrame().value_or(mm::kNullFrame);
+    g_state.tx_buf_phys = mm::AllocateFrameInRange(dma_cap).value_or(mm::kNullFrame);
     if (g_state.tx_buf_phys == mm::kNullFrame)
     {
         mm::FreeFrame(g_state.rx_buf_phys);
@@ -710,8 +967,11 @@ bool BringUp(u8 slot_id)
     }
     g_state.tx_buf_virt = static_cast<u8*>(mm::PhysToVirt(g_state.tx_buf_phys));
     g_state.tx_pending_trb = 0;
+    g_state.tx_recovery_needed = false;
+    g_state.tx_halt_clear_needed = false;
 
     g_state.slot_id = slot_id;
+    g_state.device_token = device_token;
     g_state.acl_in_ep = acl_in;
     g_state.acl_in_mps = acl_in_mps;
     g_state.acl_out_ep = acl_out;
@@ -739,14 +999,14 @@ bool BringUp(u8 slot_id)
     bool evt_ok = false;
     u8 evt_interval = kEvtInterval;
     {
-        const u8 speed = xhci::XhciSlotSpeed(slot_id);
+        const u8 speed = xhci::XhciDeviceSlotSpeed(device_token);
         if (speed != 0 && evt_binterval != 0)
             evt_interval = u8(xhci::XhciIntervalFromBInterval(speed, evt_binterval));
     }
     if (evt_in != 0 && evt_in_mps != 0 &&
-        xhci::XhciConfigureInterruptInEndpoint(slot_id, evt_in, evt_in_mps, evt_interval))
+        xhci::XhciConfigureInterruptInEndpointByToken(device_token, evt_in, evt_in_mps, evt_interval))
     {
-        g_state.evt_buf_phys = mm::AllocateFrame().value_or(mm::kNullFrame);
+        g_state.evt_buf_phys = mm::AllocateFrameInRange(dma_cap).value_or(mm::kNullFrame);
         if (g_state.evt_buf_phys != mm::kNullFrame)
         {
             g_state.evt_buf_virt = static_cast<u8*>(mm::PhysToVirt(g_state.evt_buf_phys));
@@ -754,7 +1014,7 @@ bool BringUp(u8 slot_id)
         }
     }
 
-    ClassifyVendorFirmware(slot_id);
+    ClassifyVendorFirmware(device_token);
 
     // HCI identity bring-up. With the event endpoint drained, the
     // EvtRxEntry pump reads the Command_Complete answers and stamps
@@ -763,22 +1023,22 @@ bool BringUp(u8 slot_id)
     u8 cmd[8];
     u32 n = duetos::net::bluetooth::HciBuildCmdReset(cmd, sizeof(cmd));
     if (n != 0)
-        SendHciCommand(slot_id, cmd, u16(n));
+        SendHciCommand(device_token, cmd, u16(n));
     n = duetos::net::bluetooth::HciBuildCmd(cmd, sizeof(cmd), duetos::net::bluetooth::kOgfInformational,
                                             duetos::net::bluetooth::kOcfReadLocalVersion);
     if (n != 0)
-        SendHciCommand(slot_id, cmd, u16(n));
+        SendHciCommand(device_token, cmd, u16(n));
     n = duetos::net::bluetooth::HciBuildCmd(cmd, sizeof(cmd), duetos::net::bluetooth::kOgfInformational,
                                             duetos::net::bluetooth::kOcfReadBdAddr);
     if (n != 0)
-        SendHciCommand(slot_id, cmd, u16(n));
+        SendHciCommand(device_token, cmd, u16(n));
 
     // An adapter that vanished (or was reset) during bring-up is not bound.
     // No transfer has used the DMA buffers yet (the pumps run only while
     // the gate is open), so the unwind frees them.
-    if (xhci::XhciDeviceToken(slot_id) != device_token)
+    if (!xhci::XhciDeviceIsAlive(device_token))
     {
-        RetireBinding(/*dma_released=*/true);
+        RetireBinding(/*dma_released=*/true, /*gate_drained=*/true);
         return false;
     }
     UsbClassGateOpen(g_gate, slot_id, device_token);
@@ -1198,16 +1458,18 @@ namespace
 
 bool ProbeLocked()
 {
+    ReapRetiredBuffersLocked();
     if (UsbClassGateIsOpen(g_gate))
     {
         const u64 token = UsbClassGateToken(g_gate);
-        if (xhci::XhciDeviceToken(g_state.slot_id) == token)
+        if (xhci::XhciDeviceIsAlive(token))
             return true;
         // The adapter was reset under the binding without a detach
         // callback (xHCI shutdown / restart): retire it, quarantining the
         // buffers since the halted controller's release is unknown.
-        if (UsbClassGateCloseAndDrain(g_gate, token) != UsbClassGateDrain::NotBound)
-            RetireBinding(/*dma_released=*/false);
+        const UsbClassGateDrain drain = UsbClassGateCloseAndDrain(g_gate, token);
+        if (drain != UsbClassGateDrain::NotBound)
+            RetireBinding(/*dma_released=*/false, drain == UsbClassGateDrain::Drained);
     }
     // A worker left inside by a timed-out drain must leave before a new
     // binding overwrites the state it may still read.
@@ -1216,23 +1478,31 @@ bool ProbeLocked()
         KLOG_WARN("drivers/usb/btusb", "probe deferred - a worker of the previous binding is still inside the gate");
         return false;
     }
+    ReapRetiredBuffersLocked();
+    if (gate_detail::Load(g_state.buffers_pending_reclaim) != 0u)
+        return false;
+    if (!HasFreeQuarantineSlotLocked())
+    {
+        KLOG_WARN("drivers/usb/btusb", "probe deferred - DMA quarantine table full");
+        return false;
+    }
 
     // The xHCI event-ring consumer routes completions by TRB (events it
     // doesn't own go to the side cache our waits read), so bring-up needs
     // no pause of the poll task.
     bool ok = false;
-    u8 slot = xhci::XhciFindDeviceByClass(kUsbClassWireless, kUsbWirelessSubclassRf);
-    if (slot != 0 && BringUp(slot))
+    const u64 class_token = xhci::XhciFindDeviceTokenByClass(kUsbClassWireless, kUsbWirelessSubclassRf);
+    if (class_token != 0 && BringUp(class_token))
     {
         ok = true;
     }
     else
     {
-        u8 slots[8];
-        const u32 cnt = xhci::XhciEnumerateDevices(slots, 8);
+        u64 tokens[16];
+        const u32 cnt = xhci::XhciEnumerateDeviceTokens(tokens, 16);
         for (u32 i = 0; i < cnt && !ok; ++i)
         {
-            if (slots[i] != 0 && BringUp(slots[i]))
+            if (tokens[i] != 0 && BringUp(tokens[i]))
                 ok = true;
         }
     }
@@ -1255,19 +1525,29 @@ bool BtusbProbe()
 bool BtusbDetachDevice(u64 device_token, bool dma_released)
 {
     ::duetos::sched::MutexLock(&g_life_mutex);
+    ReapRetiredBuffersLocked();
     const UsbClassGateDrain drain = UsbClassGateCloseAndDrain(g_gate, device_token);
     if (drain == UsbClassGateDrain::TimedOut)
     {
         // A worker is still inside the gate (stuck in an upper-stack
-        // callback): its buffers stay valid (quarantined) and the next
-        // probe waits for the gate to go idle before it binds anything.
-        KLOG_WARN_V("drivers/usb/btusb", "detach drain timed out - worker still inside, buffers quarantined, token",
+        // callback): its buffers stay valid until the gate goes idle.
+        KLOG_WARN_V("drivers/usb/btusb", "detach drain timed out - worker still inside, buffers kept until idle, token",
                     device_token);
     }
     if (drain != UsbClassGateDrain::NotBound)
     {
-        RetireBinding(dma_released && drain == UsbClassGateDrain::Drained);
+        RetireBinding(dma_released, drain == UsbClassGateDrain::Drained);
         KLOG_INFO_V("drivers/usb/btusb", "adapter detached - offline, token", device_token);
+    }
+    else if (gate_detail::Load(g_state.buffers_pending_reclaim) != 0u && g_state.device_token == device_token &&
+             dma_released)
+    {
+        g_state.buffers_dma_released = true;
+        ReapRetiredBuffersLocked();
+    }
+    else if (dma_released)
+    {
+        ReclaimQuarantinedDmaLocked(device_token);
     }
     ::duetos::sched::MutexUnlock(&g_life_mutex);
     return drain != UsbClassGateDrain::NotBound;

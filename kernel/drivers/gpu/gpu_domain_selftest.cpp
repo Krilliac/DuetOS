@@ -123,6 +123,7 @@ constexpr u64 kStressScanoutWaitTicks = 100; // 1 s per look for the boot's scan
 constexpr u32 kStressScanoutWaitLooks = 240; // up to 4 min (slow under emulation)
 
 constinit u32 g_stress_stop = 0;
+constinit u32 g_stress_helpers_ready = 0;
 constinit u32 g_stress_helpers_done = 0;
 constinit u32 g_stress_flush_ok = 0;
 constinit u32 g_stress_modesets = 0;
@@ -164,6 +165,7 @@ void StressLineAppendHex(char* buf, u32 cap, u32* len, u64 v)
 
 void StressFlushTask(void*)
 {
+    __atomic_fetch_add(&g_stress_helpers_ready, 1u, __ATOMIC_RELEASE);
     while (!StressStopped())
     {
         ::duetos::drivers::video::CompositorLock();
@@ -189,14 +191,13 @@ void StressModeTask(void*)
     // transitions so detached no-ops and unchanged-mode calls never pad counts.
     const DisplayMode a = DisplayModeAt(0);
     const DisplayMode b = DisplayModeAt(1);
-    bool flip = false;
+    __atomic_fetch_add(&g_stress_helpers_ready, 1u, __ATOMIC_RELEASE);
     while (!StressStopped())
     {
-        const DisplayMode& m = flip ? a : b;
-        flip = !flip;
         ::duetos::drivers::video::CompositorLock();
         VirtioScanoutInfo before_sc{};
         const bool had_before = VirtioGpuScanoutSnapshot(&before_sc) && before_sc.ready;
+        const DisplayMode& m = (had_before && before_sc.width == a.width && before_sc.height == a.height) ? b : a;
         if (DisplaySetMode(m.width, m.height))
         {
             VirtioScanoutInfo after_sc{};
@@ -251,11 +252,18 @@ void StressRestartTask(void*)
     const bool had_scanout = true;
     const bool spawned = ::duetos::sched::SchedCreate(StressFlushTask, nullptr, "gpu-stress-flush").created &&
                          ::duetos::sched::SchedCreate(StressModeTask, nullptr, "gpu-stress-mode").created;
+    for (u32 i = 0; spawned && i < 200 && __atomic_load_n(&g_stress_helpers_ready, __ATOMIC_ACQUIRE) < 2u; ++i)
+        ::duetos::sched::SchedSleepTicks(1);
 
     u32 rounds = 0;
     u32 refused = 0;
     bool hard_error = false;
-    for (u32 attempt = 0; spawned && rounds < kStressRestartRounds && attempt < kStressRestartRounds * 4; ++attempt)
+    for (u32 attempt = 0;
+         spawned && attempt < kStressRestartRounds * 4 &&
+         (rounds < kStressRestartRounds || __atomic_load_n(&g_stress_flush_ok, __ATOMIC_RELAXED) == 0u ||
+          __atomic_load_n(&g_stress_modesets, __ATOMIC_RELAXED) == 0u ||
+          __atomic_load_n(&g_stress_dpms_ok, __ATOMIC_RELAXED) == 0u);
+         ++attempt)
     {
         // Busy (a flush or modeset held the domain past the restart budget)
         // is a legal, retryable outcome; any other restart error fails at once.
@@ -273,7 +281,7 @@ void StressRestartTask(void*)
             hard_error = true;
             break;
         }
-        ::duetos::sched::SchedSleepTicks(1);
+        ::duetos::sched::SchedSleepTicks(2);
     }
     __atomic_store_n(&g_stress_stop, 1u, __ATOMIC_RELEASE);
     for (u32 i = 0; spawned && i < 1000 && __atomic_load_n(&g_stress_helpers_done, __ATOMIC_ACQUIRE) < 2; ++i)
@@ -287,7 +295,7 @@ void StressRestartTask(void*)
     VirtioScanoutInfo sc{};
     const bool sc_ok = VirtioGpuScanoutSnapshot(&sc);
     const auto fb = ::duetos::drivers::video::FramebufferGet();
-    bool ok = spawned && online_cpus >= 2u && !hard_error && rounds == kStressRestartRounds &&
+    bool ok = spawned && online_cpus >= 2u && !hard_error && rounds >= kStressRestartRounds &&
               __atomic_load_n(&g_stress_helpers_done, __ATOMIC_ACQUIRE) == 2 && !GpuDomainLockForTest().Held() &&
               wake_ok && DpmsGet() == DpmsState::On && VirtioGpuScanoutEnabled() && VirtioGpuControlqHealthy();
     if (had_scanout)

@@ -59,6 +59,9 @@ typedef void* HANDLE;
 #define SYS_GDI_CREATE_CURSOR 175
 #define SYS_GDI_SET_DIBITS 214
 #define SYS_GDI_CREATE_CURSOR_RGBA 224
+#define SYS_WIN_SEND_MSG 247
+
+#include "../common/duet_gui_send.h"
 
 /* GdiCursorShape — keep in sync with kernel/syscall/syscall.h. */
 #define DUETOS_CURSOR_ARROW 0
@@ -352,28 +355,39 @@ static void user32_zero_msg_tail(void* msg)
     }
 }
 
+static void user32_dispatch_inbound_sends(void);
+
 __declspec(dllexport) BOOL GetMessageA(void* msg, HANDLE h, UINT min, UINT max)
 {
     (void)min;
     (void)max;
     if (!msg)
         return 0;
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)SYS_WIN_GET_MSG), "D"((long long)(unsigned long long)msg),
-                       "S"((long long)(unsigned long long)h)
-                     : "memory");
-    /* rv = 1 for a normal message, 0 for WM_QUIT, -1 on bad args.
-     * Win32 GetMessage returns -1 on outright failure which
-     * callers usually treat as "break the loop", same as 0. */
-    if (rv >= 0)
+    for (;;)
     {
-        user32_zero_msg_tail(msg);
-        user32_route_input(msg);
+        user32_dispatch_inbound_sends();
+        long long rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)SYS_WIN_GET_MSG), "D"((long long)(unsigned long long)msg),
+                           "S"((long long)(unsigned long long)h)
+                         : "memory");
+        if (rv == DUET_WIN_GET_MSG_INBOUND_SEND)
+        {
+            user32_dispatch_inbound_sends();
+            continue;
+        }
+        /* rv = 1 for a normal message, 0 for WM_QUIT, -1 on bad args.
+         * Win32 GetMessage returns -1 on outright failure which
+         * callers usually treat as "break the loop", same as 0. */
+        if (rv >= 0)
+        {
+            user32_zero_msg_tail(msg);
+            user32_route_input(msg);
+            return (BOOL)rv;
+        }
         return (BOOL)rv;
     }
-    return (BOOL)rv;
 }
 __declspec(dllexport) BOOL GetMessageW(void* msg, HANDLE h, UINT min, UINT max)
 {
@@ -388,6 +402,7 @@ __declspec(dllexport) BOOL PeekMessageA(void* msg, HANDLE h, UINT min, UINT max,
     (void)max;
     if (!msg)
         return 0;
+    user32_dispatch_inbound_sends();
     /* HWND and thread messages share the kernel's exact task-owned queue. */
     long long rv;
     const long long remove = (flags & PM_REMOVE) ? 1 : 0;
@@ -970,10 +985,11 @@ static void user32_children_destroy_for_parent(HANDLE parent)
     }
 }
 
-/* SendMessage is synchronous — it must return the WndProc's
- * result. v1 implements this by pulling the target's WNDPROC
- * out of GWLP_WNDPROC and calling it directly. Cross-process and
- * cross-thread SendMessage return 0 until a kernel broker exists. */
+/* SendMessage is synchronous — same-thread windows invoke WndProc
+ * directly after SYS_WIN_SEND_MSG(BEGIN) confirms same-task ownership,
+ * while same-process cross-thread sends are brokered through kernel
+ * GuiSendService / GuiSendBroker so the target thread runs its own
+ * WndProc on its own stack. Cross-process and invalid HWNDs fail closed. */
 static WNDPROC user32_wndproc_for_window(HANDLE h)
 {
     int cslot = user32_child_slot(h);
@@ -987,12 +1003,119 @@ static WNDPROC user32_wndproc_for_window(HANDLE h)
                      : "memory");
     return (WNDPROC)(unsigned long long)rv;
 }
+static void user32_gui_send_zero_pkt(struct DuetGuiSendPacket* p)
+{
+    p->hwnd = 0;
+    p->wparam = 0;
+    p->lparam = 0;
+    p->cookie = 0;
+    p->reply_value = 0;
+    p->message = 0;
+    p->timeout_ms = 0;
+    p->status = 0;
+    p->reserved = 0;
+    p->reserved2 = 0;
+}
+static long long user32_gui_send_syscall(unsigned int op, struct DuetGuiSendPacket* pkt)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)SYS_WIN_SEND_MSG), "D"((long long)(unsigned long long)op),
+                       "S"((long long)(unsigned long long)pkt), "d"((long long)(unsigned long long)sizeof(*pkt))
+                     : "memory");
+    return rv;
+}
+static void user32_dispatch_one_inbound_send(const struct DuetGuiSendPacket* disp)
+{
+    HANDLE target = (HANDLE)disp->hwnd;
+    WNDPROC proc = user32_wndproc_for_window(target);
+    LRESULT res = proc ? proc(target, disp->message, (WPARAM)disp->wparam, (LPARAM)disp->lparam) : 0;
+    struct DuetGuiSendPacket rep;
+    user32_gui_send_zero_pkt(&rep);
+    rep.cookie = disp->cookie;
+    rep.reply_value = (unsigned long long)res;
+    (void)user32_gui_send_syscall(DUET_GUI_SEND_OP_REPLY, &rep);
+}
+static void user32_dispatch_inbound_sends(void)
+{
+    for (unsigned int i = 0; i < 16u; ++i)
+    {
+        struct DuetGuiSendPacket pkt;
+        user32_gui_send_zero_pkt(&pkt);
+        long long rv = user32_gui_send_syscall(DUET_GUI_SEND_OP_PUMP_INBOUND, &pkt);
+        if (rv != DUET_GUI_SEND_STATUS_DISPATCH || pkt.status != DUET_GUI_SEND_STATUS_DISPATCH)
+            break;
+        user32_dispatch_one_inbound_send(&pkt);
+    }
+}
+static int user32_send_core_timeout(HANDLE h, UINT msg, WPARAM w, LPARAM l, UINT timeout_ms, LRESULT* out_result)
+{
+    if (out_result)
+        *out_result = 0;
+    if (!h)
+        return 0;
+    /* In-process synthetic child controls live in user32's local table
+     * rather than the kernel compositor and stay direct on the caller. */
+    if (user32_child_slot(h) >= 0)
+    {
+        WNDPROC proc = user32_wndproc_for_window(h);
+        if (!proc)
+            return 0;
+        LRESULT res = proc(h, msg, w, l);
+        if (out_result)
+            *out_result = res;
+        return 1;
+    }
+
+    struct DuetGuiSendPacket pkt;
+    user32_gui_send_zero_pkt(&pkt);
+    pkt.hwnd = (unsigned long long)h;
+    pkt.wparam = (unsigned long long)w;
+    pkt.lparam = (unsigned long long)l;
+    pkt.message = msg;
+    pkt.timeout_ms = timeout_ms;
+
+    long long rv = user32_gui_send_syscall(DUET_GUI_SEND_OP_BEGIN, &pkt);
+    if (rv == DUET_GUI_SEND_STATUS_SAME_TASK_DIRECT)
+    {
+        WNDPROC proc = user32_wndproc_for_window(h);
+        if (!proc)
+            return 0;
+        LRESULT res = proc(h, msg, w, l);
+        if (out_result)
+            *out_result = res;
+        return 1;
+    }
+    if (rv != DUET_GUI_SEND_STATUS_QUEUED || pkt.cookie == 0)
+        return 0;
+
+    unsigned long long call_cookie = pkt.cookie;
+    for (;;)
+    {
+        struct DuetGuiSendPacket wait_pkt;
+        user32_gui_send_zero_pkt(&wait_pkt);
+        wait_pkt.cookie = call_cookie;
+        long long wrv = user32_gui_send_syscall(DUET_GUI_SEND_OP_WAIT_OR_PUMP, &wait_pkt);
+        if (wrv == DUET_GUI_SEND_STATUS_DISPATCH && wait_pkt.status == DUET_GUI_SEND_STATUS_DISPATCH)
+        {
+            user32_dispatch_one_inbound_send(&wait_pkt);
+            continue;
+        }
+        if (wrv == DUET_GUI_SEND_STATUS_COMPLETED && wait_pkt.status == DUET_GUI_SEND_STATUS_COMPLETED)
+        {
+            if (out_result)
+                *out_result = (LRESULT)wait_pkt.reply_value;
+            return 1;
+        }
+        return 0;
+    }
+}
 static LRESULT user32_send_core(HANDLE h, UINT msg, WPARAM w, LPARAM l)
 {
-    WNDPROC proc = user32_wndproc_for_window(h);
-    if (!proc)
-        return 0;
-    return proc(h, msg, w, l);
+    LRESULT res = 0;
+    (void)user32_send_core_timeout(h, msg, w, l, 0u, &res);
+    return res;
 }
 __declspec(dllexport) LRESULT SendMessageA(HANDLE h, UINT msg, WPARAM w, LPARAM l)
 {
@@ -1008,6 +1131,9 @@ __declspec(dllexport) LRESULT SendMessageA(HANDLE h, UINT msg, WPARAM w, LPARAM 
     }
     return user32_send_core(h, msg, w, l);
 }
+__declspec(dllexport) BOOL SetWindowTextW(HANDLE h, const wchar_t16* text);
+__declspec(dllexport) DWORD GetWindowThreadProcessId(HANDLE hwnd, DWORD* pid);
+
 __declspec(dllexport) LRESULT SendMessageW(HANDLE h, UINT msg, WPARAM w, LPARAM l)
 {
     if (msg == 0x040Bu /* SB_SETTEXTW */ && l != 0)
@@ -1023,15 +1149,37 @@ __declspec(dllexport) LRESULT SendMessageW(HANDLE h, UINT msg, WPARAM w, LPARAM 
     if (msg == 0x000Cu /* WM_SETTEXT */ && l != 0)
     {
         const wchar_t16* ws = (const wchar_t16*)(unsigned long long)l;
-        char ascii[512];
-        int i = 0;
-        for (; i < 511 && ws[i] != 0; ++i)
-            ascii[i] = (ws[i] <= 0x7Fu) ? (char)ws[i] : '?';
-        ascii[i] = '\0';
         int cslot = user32_child_slot(h);
         if (cslot >= 0)
+        {
+            char ascii[512];
+            int i = 0;
+            for (; i < 511 && ws[i] != 0; ++i)
+                ascii[i] = (ws[i] <= 0x7Fu) ? (char)ws[i] : '?';
+            ascii[i] = '\0';
             user32_strcpy_ascii(s_child_ctrls[cslot].text, (unsigned)sizeof(s_child_ctrls[cslot].text), ascii);
-        return user32_send_core(h, msg, w, (LPARAM)(unsigned long long)ascii);
+            return user32_send_core(h, msg, w, (LPARAM)(unsigned long long)ascii);
+        }
+        /* Top-level window: never pass a caller-stack ASCII buffer through
+         * cross-thread SYS_WIN_SEND_MSG (timeout UAR). Confirm same-thread
+         * ownership for direct stack dispatch; cross-thread WM_SETTEXT routes
+         * through SetWindowTextW (SYS_WIN_SET_TEXT) which copies into kernel
+         * storage synchronously. */
+        const DWORD owner_tid = GetWindowThreadProcessId(h, (DWORD*)0);
+        const DWORD cur_tid = user32_current_tid();
+        if (owner_tid == 0u || cur_tid == 0u)
+            return 0;
+        if (owner_tid == cur_tid)
+        {
+            char ascii[512];
+            int i = 0;
+            for (; i < 511 && ws[i] != 0; ++i)
+                ascii[i] = (ws[i] <= 0x7Fu) ? (char)ws[i] : '?';
+            ascii[i] = '\0';
+            WNDPROC proc = user32_wndproc_for_window(h);
+            return proc ? proc(h, msg, w, (LPARAM)(unsigned long long)ascii) : 0;
+        }
+        return SetWindowTextW(h, ws) ? 1 : 0;
     }
     return user32_send_core(h, msg, w, l);
 }
@@ -2433,6 +2581,7 @@ static int user32_msgbox_modal(const char* text, const char* caption, UINT type)
     struct user32_msg_wire m;
     for (int t = 0; t < kTicks && !done; ++t)
     {
+        user32_dispatch_inbound_sends();
         int repaint = 0;
         for (;;)
         {
@@ -3728,11 +3877,17 @@ static HANDLE dlg_create_from_template(const void* tmpl_raw, HANDLE hParent, DLG
     struct user32_msg_wire msg;
     while (!ds->ended)
     {
+        user32_dispatch_inbound_sends();
         long long rv;
         __asm__ volatile("int $0x80"
                          : "=a"(rv)
                          : "a"((long long)SYS_WIN_GET_MSG), "D"((long long)(unsigned long long)&msg), "S"((long long)0)
                          : "memory");
+        if (rv == DUET_WIN_GET_MSG_INBOUND_SEND)
+        {
+            user32_dispatch_inbound_sends();
+            continue;
+        }
         if (rv == 0)
             break; /* WM_QUIT */
         if (rv < 0)
@@ -9271,11 +9426,12 @@ __declspec(dllexport) LRESULT SendMessageTimeoutA(HANDLE hWnd, UINT Msg, WPARAM 
                                                   UINT uTimeout, unsigned long long* lpdwResult)
 {
     (void)fuFlags;
-    (void)uTimeout;
-    LRESULT r = SendMessageA(hWnd, Msg, wParam, lParam);
+    LRESULT r = 0;
+    UINT clamped_timeout = (uTimeout == 0u) ? 1u : uTimeout;
+    int ok = user32_send_core_timeout(hWnd, Msg, wParam, lParam, clamped_timeout, &r);
     if (lpdwResult)
-        *lpdwResult = (unsigned long long)r;
-    return 1;
+        *lpdwResult = ok ? (unsigned long long)r : 0ULL;
+    return ok ? 1 : 0;
 }
 
 __declspec(dllexport) HANDLE RegisterDeviceNotificationW(HANDLE hRecipient, void* NotificationFilter, DWORD Flags)

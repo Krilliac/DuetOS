@@ -1720,6 +1720,15 @@ u32 LinuxTimerSignalDequeued(core::Process* p, i32 timer_id);
 // caller re-publishes the bit (ProcessLinuxSignalRestorePending) once it
 // holds no spinlock. False (and *out untouched) when nothing of `set` is
 // pending. Takes only the sigqueue leaf; callable under another spinlock.
+// Copy a thread's blocked-signal set to a freshly created child Task (both
+// fork and CLONE_THREAD). Call from SchedCreateUserPrepared while the child
+// Task is still private; clears any sigsuspend saved mask on the child.
+void LinuxCloneInitThreadSignalState(::duetos::sched::Task* child, u64 creator_blocked);
+// Linux exit_signals(): an exiting thread masks all signals and wakes sibling
+// threads if any process-wide pending signal remains for them to claim.
+void LinuxSignalRetargetOnThreadExit(::duetos::core::Process* p, u64 tid);
+// Shared signal-instance claim: the exact same lock-free consumption path
+// used by the delivery return path, signalfd and rt_sigtimedwait.
 bool LinuxClaimSignal(core::Process* p, u64 tid, u64 set, LinuxClaimedSignal* out);
 // Put a claimed instance back after a failed consumer (wakes signalfd
 // readers). Call with no spinlock held.

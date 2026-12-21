@@ -169,11 +169,14 @@ struct JsObject
 };
 
 // Lexical environment. `vars` is a small property map of name->value.
+// `isVarScope` marks function/program/field-init roots where `var`
+// declarations hoist and bind; block/loop/catch scopes leave it false.
 struct Env
 {
     Env* parent;
     PropChunk* head;
     u32 count;
+    bool isVarScope;
 };
 
 // ---- object property access ----
@@ -223,10 +226,20 @@ bool ArrResize(JsObject* arr, Arena& a, u32 newLen);
 // ---- environment ----
 Env* EnvNew(Arena& a, Env* parent);
 bool EnvGet(const Env* e, const char* key, u32 keyLen, JsValue& out);
+// True iff `key` is bound directly on `e` (does not walk parent scopes).
+bool EnvHasOwn(const Env* e, const char* key, u32 keyLen);
 // Define a NEW binding in this exact scope (var/let/const/param).
 bool EnvDefine(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v);
 // Assign to an EXISTING binding, walking the parent chain. Returns
 // false if the name is not bound anywhere (caller may auto-global).
 bool EnvAssign(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v);
+// Clone `src`'s own bindings into a fresh lexical Env (parent = `parent`),
+// sharing `src`'s immutable arena-allocated key strings. Used for ES6
+// per-iteration `for (let ...)` environments.
+Env* EnvCloneOwn(Arena& a, const Env* src, Env* parent);
+// Copy current slot values from `src` back into `dst` (which must have the
+// same own-slot layout, i.e., `src` was cloned from `dst`), firing the DP-13
+// write barrier only when a copied value holds an arena pointer.
+void EnvCopyValues(Arena& a, Env* dst, const Env* src);
 
 } // namespace duetos::web::js

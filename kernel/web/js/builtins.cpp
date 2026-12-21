@@ -44,6 +44,7 @@ static constexpr u16 kExtArrFlat = 0x8011u;
 static constexpr u16 kExtArrFlatMap = 0x8012u;
 static constexpr u16 kExtArrFindLast = 0x8013u;
 static constexpr u16 kExtArrFindLastIndex = 0x8014u;
+static constexpr u16 kExtArrSort = 0x8015u;
 static constexpr u16 kExtObjFromEntries = 0x8020u;
 static constexpr u16 kExtObjHasOwn = 0x8021u;
 static constexpr u16 kExtObjIs = 0x8022u;
@@ -852,6 +853,8 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
                 return NativeFnVal(I, kExtArrFindLast, "findLast");
             if (NameEq(key, keyLen, "findLastIndex"))
                 return NativeFnVal(I, kExtArrFindLastIndex, "findLastIndex");
+            if (NameEq(key, keyLen, "sort"))
+                return NativeFnVal(I, kExtArrSort, "sort");
             if (NameEq(key, keyLen, "toString"))
                 return NativeFnVal(I, kArrJoin, "toString");
             if (NameEq(key, keyLen, "valueOf"))
@@ -1151,14 +1154,119 @@ Result<JsValue> JsStrSliceUnits(Interp& I, const JsString* s, u32 us, u32 ue)
     return JsValue::Str(out);
 }
 
-// Unit index -> byte offset for a SEARCH start: a start inside a pair
-// skips to the following sequence (a well-formed needle cannot begin on
-// a low half).
-static u32 SearchStartByte(const JsString* s, u32 u)
+// Advance `cur` / `curUnit` forward to `targetUnit`, metering every 64 units
+// against `I.Tick()`. Returns false on step-budget timeout.
+static bool AdvanceCursorUnits(Interp& I, const JsString* s, Utf16Cursor& cur, u32& curUnit, u32 targetUnit, u32& work)
 {
-    bool mid = false;
-    const u32 b = JsStrUnitToByte(s, u, &mid);
-    return mid ? b + 4u : b;
+    while (curUnit < targetUnit)
+    {
+        if ((++work & 63u) == 0u && !I.Tick())
+            return false;
+        if (NextUtf16Unit(s, cur) < 0)
+            break;
+        ++curUnit;
+    }
+    return true;
+}
+
+// Position a streaming UTF-16 cursor at code-unit index `targetUnit` with
+// `I.Tick()` metering. Returns false on step-budget timeout.
+static bool SeekCursorToUnit(Interp& I, const JsString* s, u32 targetUnit, u32& work, Utf16Cursor& out)
+{
+    out = Utf16Cursor{0, 0};
+    u32 curUnit = 0;
+    return AdvanceCursorUnits(I, s, out, curUnit, targetUnit, work);
+}
+
+// Match `needle` against `s` starting at UTF-16 cursor `sc` (passed by value).
+// Returns 1 on match, 0 on mismatch, -1 on step-budget timeout.
+static int MatchUnitsAt(Interp& I, const JsString* s, Utf16Cursor sc, const JsString* needle, u32& work)
+{
+    Utf16Cursor nc{0, 0};
+    for (;;)
+    {
+        const i32 nu = NextUtf16Unit(needle, nc);
+        if (nu < 0)
+            return 1;
+        if ((++work & 63u) == 0u && !I.Tick())
+            return -1;
+        const i32 su = NextUtf16Unit(s, sc);
+        if (su != nu)
+            return 0;
+    }
+}
+
+// Advance `cur`/`curUnit` strictly forward until `needle` (`nlen > 0`) matches
+// at `curUnit` (returning 1 with `cur` positioned at the match start), no match
+// remains (0), or stepBudget expires (-1). Shares `work` across calls so short
+// matches cannot evade `I.Tick()` metering and never re-scans from byte 0.
+static int FindUnitsFromCursor(Interp& I, const JsString* s, Utf16Cursor& cur, u32& curUnit, u32 slen,
+                               const JsString* needle, u32 nlen, u32& work)
+{
+    if (nlen == 0u || nlen > slen)
+        return 0;
+    const u32 maxStart = slen - nlen;
+    while (curUnit <= maxStart)
+    {
+        if ((++work & 63u) == 0u && !I.Tick())
+            return -1;
+        const int r = MatchUnitsAt(I, s, cur, needle, work);
+        if (r != 0)
+            return r;
+        (void)NextUtf16Unit(s, cur);
+        ++curUnit;
+    }
+    return 0;
+}
+
+// Materialize `[curUnit, endUnit)` directly from active cursor `cur` as a
+// canonical WTF-8 JsString, advancing `cur`/`curUnit` to `endUnit` in O(len)
+// time (never re-scanning from byte 0) with full `I.Tick()` metering.
+static Result<JsValue> SliceFromCursor(Interp& I, const JsString* s, Utf16Cursor& cur, u32& curUnit, u32 endUnit,
+                                       u32& work)
+{
+    if (curUnit >= endUnit)
+        return MakeStrVal(I.arena, "", 0);
+    Utf16Cursor scan = cur;
+    u64 needBytes = 0;
+    for (u32 u = curUnit; u < endUnit; ++u)
+    {
+        if ((++work & 63u) == 0u && !I.Tick())
+        {
+            I.hasPendingThrow = false;
+            return Err{ErrorCode::Timeout};
+        }
+        const i32 cu = NextUtf16Unit(s, scan);
+        if (cu < 0)
+            break;
+        const u32 c = static_cast<u32>(cu);
+        needBytes += (c < 0x80u) ? 1u : ((c < 0x800u) ? 2u : 3u);
+    }
+    if (needBytes > 0xFFFFFFFFULL - 1u)
+        return Err{ErrorCode::OutOfMemory};
+    JsString* js = I.arena.New<JsString>();
+    char* buf = static_cast<char*>(I.arena.Alloc(needBytes + 1u, 1));
+    if (!js || !buf)
+        return Err{ErrorCode::OutOfMemory};
+    u32 o = 0;
+    while (curUnit < endUnit)
+    {
+        if ((++work & 63u) == 0u && !I.Tick())
+        {
+            I.hasPendingThrow = false;
+            return Err{ErrorCode::Timeout};
+        }
+        const i32 cu = NextUtf16Unit(s, cur);
+        if (cu < 0)
+            break;
+        ++curUnit;
+        o += Wtf8Encode(static_cast<u32>(cu), buf + o);
+    }
+    const u32 canonLen = CanonicalizeWtf8Copy(buf, o, buf);
+    buf[canonLen] = '\0';
+    js->data = buf;
+    js->len = canonLen;
+    return JsValue::Str(js);
 }
 
 // Clamp a relative (possibly negative) unit index into [0, len].
@@ -1209,55 +1317,109 @@ static Result<JsValue> StrCharAt(Interp& I, const JsValue& recv, const JsValue* 
     return UnitString(I, JsStrUnitAt(s, static_cast<u32>(idx)));
 }
 
-// Byte-level substring search over [fromByte, len). WTF-8 is
-// self-synchronizing, so a well-formed needle only matches on sequence
-// boundaries. Returns the byte offset or -1.
-static Result<i64> FindBytes(Interp& I, const JsString* s, const JsString* needle, u32 fromByte, bool last,
-                             u32 lastStartByte)
+// UTF-16 code-unit substring search. Pure-ASCII pairs take the direct byte
+// fast path; non-ASCII strings stream UTF-16 code units through Utf16Cursor so
+// lone surrogate halves inside canonical 4-byte astral sequences match at
+// their exact UTF-16 unit index (BS53 / FL-web-dom-css-followups).
+// Returns the matched UTF-16 unit index or -1.
+static Result<i64> FindUnits(Interp& I, const JsString* s, const JsString* needle, u32 fromUnit, bool last,
+                             u32 lastStartUnit)
 {
-    if (needle->len > s->len)
+    const u32 slen = JsStrUnitLen(s);
+    const u32 nlen = JsStrUnitLen(needle);
+    if (nlen > slen)
         return static_cast<i64>(-1);
-    const u32 maxStart = s->len - needle->len;
+    if (nlen == 0)
+    {
+        const u32 pos = !last ? fromUnit : lastStartUnit;
+        return static_cast<i64>(pos <= slen ? pos : slen);
+    }
+    const u32 maxStart = slen - nlen;
     u32 work = 0;
-    auto matchAt = [&](u32 i) -> int
+    if (JsStrIsAscii(s) && JsStrIsAscii(needle))
     {
-        for (u32 j = 0; j < needle->len; ++j)
+        auto matchAsciiAt = [&](u32 i) -> int
         {
-            if ((++work & 63u) == 0u && !I.Tick())
-                return -1;
-            if (s->data[i + j] != needle->data[j])
-                return 0;
+            for (u32 j = 0; j < nlen; ++j)
+            {
+                if ((++work & 63u) == 0u && !I.Tick())
+                    return -1;
+                if (s->data[i + j] != needle->data[j])
+                    return 0;
+            }
+            return 1;
+        };
+        if (!last)
+        {
+            for (u32 i = fromUnit; i <= maxStart; ++i)
+            {
+                const int r = matchAsciiAt(i);
+                if (r < 0)
+                {
+                    I.hasPendingThrow = false;
+                    return Err{ErrorCode::Timeout};
+                }
+                if (r)
+                    return static_cast<i64>(i);
+            }
+            return static_cast<i64>(-1);
         }
-        return 1;
-    };
-    if (!last)
-    {
-        for (u32 i = fromByte; i <= maxStart; ++i)
+        const u32 start = lastStartUnit < maxStart ? lastStartUnit : maxStart;
+        for (i64 i = start; i >= 0; --i)
         {
-            const int r = matchAt(i);
+            const int r = matchAsciiAt(static_cast<u32>(i));
             if (r < 0)
             {
                 I.hasPendingThrow = false;
                 return Err{ErrorCode::Timeout};
             }
             if (r)
-                return static_cast<i64>(i);
+                return i;
         }
         return static_cast<i64>(-1);
     }
-    u32 start = lastStartByte < maxStart ? lastStartByte : maxStart;
-    for (i64 i = start; i >= 0; --i)
+    if (!last)
     {
-        const int r = matchAt(static_cast<u32>(i));
+        if (fromUnit > maxStart)
+            return static_cast<i64>(-1);
+        Utf16Cursor cur{0, 0};
+        if (!SeekCursorToUnit(I, s, fromUnit, work, cur))
+        {
+            I.hasPendingThrow = false;
+            return Err{ErrorCode::Timeout};
+        }
+        u32 curUnit = fromUnit;
+        const int r = FindUnitsFromCursor(I, s, cur, curUnit, slen, needle, nlen, work);
+        if (r < 0)
+        {
+            I.hasPendingThrow = false;
+            return Err{ErrorCode::Timeout};
+        }
+        return r ? static_cast<i64>(curUnit) : static_cast<i64>(-1);
+    }
+    // Rightmost match in [0, start] via a single forward cursor sweep (avoids
+    // O(n^2) backward WTF-8 re-seeking while visiting every candidate unit).
+    const u32 start = lastStartUnit < maxStart ? lastStartUnit : maxStart;
+    Utf16Cursor cur{0, 0};
+    i64 best = -1;
+    for (u32 u = 0; u <= start; ++u)
+    {
+        if ((++work & 63u) == 0u && !I.Tick())
+        {
+            I.hasPendingThrow = false;
+            return Err{ErrorCode::Timeout};
+        }
+        const int r = MatchUnitsAt(I, s, cur, needle, work);
         if (r < 0)
         {
             I.hasPendingThrow = false;
             return Err{ErrorCode::Timeout};
         }
         if (r)
-            return i;
+            best = static_cast<i64>(u);
+        (void)NextUtf16Unit(s, cur);
     }
-    return static_cast<i64>(-1);
+    return best;
 }
 
 static Result<JsValue> StrIndexOf(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
@@ -1271,10 +1433,8 @@ static Result<JsValue> StrIndexOf(Interp& I, const JsValue& recv, const JsValue*
     const u32 from = ClampAbs(argc >= 2 ? ToInt(args[1]) : 0, len);
     if (needle->len == 0)
         return JsValue::Int(static_cast<i64>(from));
-    JS_TRY_ASSIGN(i64 b, FindBytes(I, s, needle, SearchStartByte(s, from), false, 0));
-    if (b < 0)
-        return JsValue::Int(-1);
-    return JsValue::Int(static_cast<i64>(JsStrByteToUnit(s, static_cast<u32>(b))));
+    JS_TRY_ASSIGN(i64 u, FindUnits(I, s, needle, from, false, 0));
+    return JsValue::Int(u);
 }
 
 static Result<JsValue> StrLastIndexOf(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
@@ -1288,17 +1448,24 @@ static Result<JsValue> StrLastIndexOf(Interp& I, const JsValue& recv, const JsVa
     const u32 nlen = JsStrUnitLen(needle);
     if (nlen > len)
         return JsValue::Int(-1);
-    i64 from = (argc >= 2 && args[1].type != JsType::Undefined) ? ToInt(args[1]) : static_cast<i64>(len);
+    // ECMA-262 String.prototype.lastIndexOf: undefined or NaN position -> +Infinity (len).
+    i64 from = static_cast<i64>(len);
+    if (argc >= 2 && args[1].type != JsType::Undefined)
+    {
+        JS_TRY_ASSIGN(JsValue pn, ToNumber(I, args[1]));
+        if (pn.as.num.isInt)
+            from = pn.as.num.ival;
+        else if (!Sf32IsNaN(pn.as.num.fval))
+            from = ToInt(pn);
+    }
     if (from > static_cast<i64>(len - nlen))
         from = static_cast<i64>(len - nlen);
     if (from < 0)
         from = 0;
     if (needle->len == 0)
         return JsValue::Int(from);
-    JS_TRY_ASSIGN(i64 b, FindBytes(I, s, needle, 0, true, JsStrUnitToByte(s, static_cast<u32>(from))));
-    if (b < 0)
-        return JsValue::Int(-1);
-    return JsValue::Int(static_cast<i64>(JsStrByteToUnit(s, static_cast<u32>(b))));
+    JS_TRY_ASSIGN(i64 u, FindUnits(I, s, needle, 0, true, static_cast<u32>(from)));
+    return JsValue::Int(u);
 }
 
 static Result<JsValue> StrSlice(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
@@ -1349,15 +1516,35 @@ static Result<JsValue> StrStartsWith(Interp& I, const JsValue& recv, const JsVal
     JsValue n = ArgOr(args, argc, 0);
     if (!s || n.type != JsType::String || !n.as.str)
         return JsValue::Bool(false);
-    (void)I;
     const JsString* pat = n.as.str;
-    const u32 pos = SearchStartByte(s, ClampAbs(argc >= 2 ? ToInt(args[1]) : 0, JsStrUnitLen(s)));
-    if (static_cast<u64>(pos) + pat->len > s->len)
+    const u32 slen = JsStrUnitLen(s);
+    const u32 plen = JsStrUnitLen(pat);
+    const u32 pos = ClampAbs(argc >= 2 ? ToInt(args[1]) : 0, slen);
+    if (plen > slen - pos)
         return JsValue::Bool(false);
-    for (u32 i = 0; i < pat->len; ++i)
-        if (s->data[pos + i] != pat->data[i])
-            return JsValue::Bool(false);
-    return JsValue::Bool(true);
+    if (plen == 0)
+        return JsValue::Bool(true);
+    if (JsStrIsAscii(s) && JsStrIsAscii(pat))
+    {
+        for (u32 i = 0; i < plen; ++i)
+            if (s->data[pos + i] != pat->data[i])
+                return JsValue::Bool(false);
+        return JsValue::Bool(true);
+    }
+    u32 work = 0;
+    Utf16Cursor cur{0, 0};
+    if (!SeekCursorToUnit(I, s, pos, work, cur))
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Timeout};
+    }
+    const int r = MatchUnitsAt(I, s, cur, pat, work);
+    if (r < 0)
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Timeout};
+    }
+    return JsValue::Bool(r != 0);
 }
 
 static Result<JsValue> StrEndsWith(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
@@ -1366,18 +1553,36 @@ static Result<JsValue> StrEndsWith(Interp& I, const JsValue& recv, const JsValue
     JsValue n = ArgOr(args, argc, 0);
     if (!s || n.type != JsType::String || !n.as.str)
         return JsValue::Bool(false);
-    (void)I;
     const JsString* pat = n.as.str;
-    const u32 len = JsStrUnitLen(s);
-    const u32 endU = (argc >= 2 && args[1].type != JsType::Undefined) ? ClampAbs(ToInt(args[1]), len) : len;
-    const u32 endPos = JsStrUnitToByte(s, endU);
-    if (pat->len > endPos)
+    const u32 slen = JsStrUnitLen(s);
+    const u32 plen = JsStrUnitLen(pat);
+    const u32 endU = (argc >= 2 && args[1].type != JsType::Undefined) ? ClampAbs(ToInt(args[1]), slen) : slen;
+    if (plen > endU)
         return JsValue::Bool(false);
-    const u32 start = endPos - pat->len;
-    for (u32 i = 0; i < pat->len; ++i)
-        if (s->data[start + i] != pat->data[i])
-            return JsValue::Bool(false);
-    return JsValue::Bool(true);
+    if (plen == 0)
+        return JsValue::Bool(true);
+    const u32 startU = endU - plen;
+    if (JsStrIsAscii(s) && JsStrIsAscii(pat))
+    {
+        for (u32 i = 0; i < plen; ++i)
+            if (s->data[startU + i] != pat->data[i])
+                return JsValue::Bool(false);
+        return JsValue::Bool(true);
+    }
+    u32 work = 0;
+    Utf16Cursor cur{0, 0};
+    if (!SeekCursorToUnit(I, s, startU, work, cur))
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Timeout};
+    }
+    const int r = MatchUnitsAt(I, s, cur, pat, work);
+    if (r < 0)
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Timeout};
+    }
+    return JsValue::Bool(r != 0);
 }
 
 static Result<JsValue> StrIncludes(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
@@ -1747,38 +1952,74 @@ static Result<JsValue> StrSplit(Interp& I, const JsValue& recv, const JsValue* a
         return JsValue::Obj(arr);
     }
     const JsString* d = sep.as.str;
-    u32 start = 0;
-    u32 work = 0;
-    for (u32 i = 0; i + d->len <= s->len;)
+    if (JsStrIsAscii(s) && JsStrIsAscii(d))
     {
-        bool eq = true;
-        for (u32 j = 0; j < d->len; ++j)
+        u32 start = 0;
+        u32 work = 0;
+        for (u32 i = 0; i + d->len <= s->len;)
         {
-            if ((++work & 63u) == 0u && !I.Tick())
+            bool eq = true;
+            for (u32 j = 0; j < d->len; ++j)
             {
-                I.hasPendingThrow = false;
-                return Err{ErrorCode::Timeout};
+                if ((++work & 63u) == 0u && !I.Tick())
+                {
+                    I.hasPendingThrow = false;
+                    return Err{ErrorCode::Timeout};
+                }
+                if (s->data[i + j] != d->data[j])
+                {
+                    eq = false;
+                    break;
+                }
             }
-            if (s->data[i + j] != d->data[j])
+            if (eq)
             {
-                eq = false;
-                break;
+                JS_TRY_ASSIGN(JsValue seg, MakeStrVal(I.arena, s->data + start, i - start));
+                if (!ArrPush(arr, I.arena, seg))
+                    return Err{ErrorCode::OutOfMemory};
+                i += d->len;
+                start = i;
+            }
+            else
+            {
+                ++i;
             }
         }
-        if (eq)
-        {
-            JS_TRY_ASSIGN(JsValue seg, MakeStrVal(I.arena, s->data + start, i - start));
-            if (!ArrPush(arr, I.arena, seg))
-                return Err{ErrorCode::OutOfMemory};
-            i += d->len;
-            start = i;
-        }
-        else
-        {
-            ++i;
-        }
+        JS_TRY_ASSIGN(JsValue tail, MakeStrVal(I.arena, s->data + start, s->len - start));
+        if (!ArrPush(arr, I.arena, tail))
+            return Err{ErrorCode::OutOfMemory};
+        return JsValue::Obj(arr);
     }
-    JS_TRY_ASSIGN(JsValue tail, MakeStrVal(I.arena, s->data + start, s->len - start));
+    const u32 slen = JsStrUnitLen(s);
+    const u32 dlen = JsStrUnitLen(d);
+    Utf16Cursor segCur{0, 0};
+    Utf16Cursor searchCur{0, 0};
+    u32 segUnit = 0;
+    u32 searchUnit = 0;
+    u32 work = 0;
+    while (searchUnit <= slen)
+    {
+        const int found = FindUnitsFromCursor(I, s, searchCur, searchUnit, slen, d, dlen, work);
+        if (found < 0)
+        {
+            I.hasPendingThrow = false;
+            return Err{ErrorCode::Timeout};
+        }
+        if (found == 0)
+            break;
+        const u32 matchU = searchUnit;
+        JS_TRY_ASSIGN(JsValue seg, SliceFromCursor(I, s, segCur, segUnit, matchU, work));
+        if (!ArrPush(arr, I.arena, seg))
+            return Err{ErrorCode::OutOfMemory};
+        if (!AdvanceCursorUnits(I, s, searchCur, searchUnit, matchU + dlen, work))
+        {
+            I.hasPendingThrow = false;
+            return Err{ErrorCode::Timeout};
+        }
+        segCur = searchCur;
+        segUnit = searchUnit;
+    }
+    JS_TRY_ASSIGN(JsValue tail, SliceFromCursor(I, s, segCur, segUnit, slen, work));
     if (!ArrPush(arr, I.arena, tail))
         return Err{ErrorCode::OutOfMemory};
     return JsValue::Obj(arr);
@@ -1832,18 +2073,23 @@ static Result<JsValue> StrReplaceImpl(Interp& I, const JsValue& recv, const JsVa
     u32 outLen = 0, outCap = 0;
     auto append = [&](const char* src, u32 n) -> bool
     {
-        if (outLen + n + 1 > outCap)
+        const u64 need = static_cast<u64>(outLen) + static_cast<u64>(n) + 1u;
+        if (need > 0xFFFFFFFFULL)
+            return false;
+        if (need > static_cast<u64>(outCap))
         {
-            u32 nc = outCap ? outCap * 2 : 64;
-            while (nc < outLen + n + 1)
-                nc *= 2;
+            u64 nc = outCap ? static_cast<u64>(outCap) * 2u : 64u;
+            while (nc < need)
+                nc *= 2u;
+            if (nc > 0xFFFFFFFFULL)
+                nc = need;
             char* nb = static_cast<char*>(I.arena.Alloc(nc, 1));
             if (!nb)
                 return false;
             for (u32 i = 0; i < outLen; ++i)
                 nb[i] = out[i];
             out = nb;
-            outCap = nc;
+            outCap = static_cast<u32>(nc);
         }
         for (u32 i = 0; i < n; ++i)
             out[outLen + i] = src[i];
@@ -1851,60 +2097,24 @@ static Result<JsValue> StrReplaceImpl(Interp& I, const JsValue& recv, const JsVa
         return true;
     };
 
-    u32 pos = 0;
+    const bool asciiPair = JsStrIsAscii(s) && JsStrIsAscii(pat);
+    const u32 slen = JsStrUnitLen(s);
+    const u32 plen = JsStrUnitLen(pat);
     u32 work = 0;
     bool matchedAny = false;
-    while (pos <= s->len)
+
+    auto emitReplacement = [&](const JsValue& matchStr, u32 matchOffset) -> Result<void>
     {
-        if (!I.Tick())
-        {
-            I.hasPendingThrow = false;
-            return Err{ErrorCode::Timeout};
-        }
-        u32 at = s->len + 1;
-        if (pat->len == 0)
-            at = pos;
-        else if (pos + pat->len <= s->len)
-        {
-            for (u32 i = pos; i + pat->len <= s->len; ++i)
-            {
-                bool eq = true;
-                for (u32 j = 0; j < pat->len; ++j)
-                {
-                    if ((++work & 63u) == 0u && !I.Tick())
-                    {
-                        I.hasPendingThrow = false;
-                        return Err{ErrorCode::Timeout};
-                    }
-                    if (s->data[i + j] != pat->data[j])
-                    {
-                        eq = false;
-                        break;
-                    }
-                }
-                if (eq)
-                {
-                    at = i;
-                    break;
-                }
-            }
-        }
-        if (at > s->len)
-            break;
-        matchedAny = true;
-        if (!append(s->data + pos, at - pos))
-            return Err{ErrorCode::OutOfMemory};
         if (fnRep)
         {
-            JS_TRY_ASSIGN(JsValue matchStr, MakeStrVal(I.arena, s->data + at, pat->len));
             JsValue cbArgs[3] = {
                 matchStr,
-                JsValue::Int(static_cast<i64>(at)),
+                JsValue::Int(static_cast<i64>(matchOffset)),
                 recv,
             };
             Result<JsValue> r = CallFunction(I, repV.as.fn, cbArgs, 3, JsValue::Undefined());
             if (!r)
-                return r;
+                return Err{r.error()};
             JsValue rv = r.value();
             if (rv.type == JsType::String && rv.as.str)
             {
@@ -1918,60 +2128,203 @@ static Result<JsValue> StrReplaceImpl(Interp& I, const JsValue& recv, const JsVa
                 if (!append(cbuf, cn))
                     return Err{ErrorCode::OutOfMemory};
             }
+            return {};
         }
-        else
+        for (u32 i = 0; i < repStr->len; ++i)
         {
-            for (u32 i = 0; i < repStr->len; ++i)
+            char rc = repStr->data[i];
+            if (rc == '$' && i + 1 < repStr->len)
             {
-                char rc = repStr->data[i];
-                if (rc == '$' && i + 1 < repStr->len)
+                char nx = repStr->data[i + 1];
+                if (nx == '&')
                 {
-                    char nx = repStr->data[i + 1];
-                    if (nx == '&')
+                    if (!append(pat->data, pat->len))
+                        return Err{ErrorCode::OutOfMemory};
+                    ++i;
+                    continue;
+                }
+                if (nx == '$')
+                {
+                    if (!append("$", 1))
+                        return Err{ErrorCode::OutOfMemory};
+                    ++i;
+                    continue;
+                }
+            }
+            if (!append(&rc, 1))
+                return Err{ErrorCode::OutOfMemory};
+        }
+        return {};
+    };
+
+    if (asciiPair)
+    {
+        u32 pos = 0;
+        while (pos <= s->len)
+        {
+            if (!I.Tick())
+            {
+                I.hasPendingThrow = false;
+                return Err{ErrorCode::Timeout};
+            }
+            u32 at = s->len + 1u;
+            if (pat->len == 0u)
+            {
+                at = pos;
+            }
+            else if (pat->len <= s->len - pos)
+            {
+                const u32 maxStart = s->len - pat->len;
+                for (u32 i = pos; i <= maxStart; ++i)
+                {
+                    bool eq = true;
+                    for (u32 j = 0; j < pat->len; ++j)
                     {
-                        if (!append(s->data + at, pat->len))
-                            return Err{ErrorCode::OutOfMemory};
-                        ++i;
-                        continue;
+                        if ((++work & 63u) == 0u && !I.Tick())
+                        {
+                            I.hasPendingThrow = false;
+                            return Err{ErrorCode::Timeout};
+                        }
+                        if (s->data[i + j] != pat->data[j])
+                        {
+                            eq = false;
+                            break;
+                        }
                     }
-                    if (nx == '$')
+                    if (eq)
                     {
-                        if (!append("$", 1))
-                            return Err{ErrorCode::OutOfMemory};
-                        ++i;
-                        continue;
+                        at = i;
+                        break;
                     }
                 }
-                if (!append(&rc, 1))
-                    return Err{ErrorCode::OutOfMemory};
             }
-        }
-        if (!all)
-        {
-            pos = at + pat->len;
-            break;
-        }
-        if (pat->len == 0)
-        {
-            if (at < s->len)
+            if (at > s->len)
+                break;
+            matchedAny = true;
+            if (!append(s->data + pos, at - pos))
+                return Err{ErrorCode::OutOfMemory};
+            JsValue matchStr = JsValue::Undefined();
+            if (fnRep)
             {
-                if (!append(s->data + at, 1))
-                    return Err{ErrorCode::OutOfMemory};
-                pos = at + 1;
+                JS_TRY_ASSIGN(matchStr, MakeStrVal(I.arena, s->data + at, pat->len));
+            }
+            JS_TRY(emitReplacement(matchStr, at));
+            if (!all)
+            {
+                pos = at + pat->len;
+                break;
+            }
+            if (pat->len == 0u)
+            {
+                if (at < s->len)
+                {
+                    if (!append(s->data + at, 1))
+                        return Err{ErrorCode::OutOfMemory};
+                    pos = at + 1u;
+                }
+                else
+                {
+                    break;
+                }
             }
             else
-                break;
+            {
+                pos = at + pat->len;
+            }
         }
-        else
+        if (!matchedAny)
+            return MakeStrVal(I.arena, s->data, s->len);
+        if (pos < s->len && !append(s->data + pos, s->len - pos))
+            return Err{ErrorCode::OutOfMemory};
+        return MakeStrVal(I.arena, out ? out : "", outLen);
+    }
+
+    // Streaming non-ASCII UTF-16 path: single strictly-forward pass via
+    // emitCur/searchCur sharing `work` (O(N), zero from-byte-0 re-scans,
+    // metered against `I.Tick()`).
+    auto appendFromCursor = [&](Utf16Cursor& cur, u32& curUnit, u32 targetUnit) -> Result<void>
+    {
+        char enc[4];
+        while (curUnit < targetUnit)
         {
-            pos = at + pat->len;
+            if ((++work & 63u) == 0u && !I.Tick())
+            {
+                I.hasPendingThrow = false;
+                return Err{ErrorCode::Timeout};
+            }
+            const i32 cu = NextUtf16Unit(s, cur);
+            if (cu < 0)
+                break;
+            ++curUnit;
+            const u32 nb = Wtf8Encode(static_cast<u32>(cu), enc);
+            if (!append(enc, nb))
+                return Err{ErrorCode::OutOfMemory};
         }
+        return {};
+    };
+
+    Utf16Cursor emitCur{0, 0};
+    Utf16Cursor searchCur{0, 0};
+    u32 emitUnit = 0;
+    u32 searchUnit = 0;
+    while (emitUnit <= slen)
+    {
+        if (!I.Tick())
+        {
+            I.hasPendingThrow = false;
+            return Err{ErrorCode::Timeout};
+        }
+        u32 atU = slen + 1u;
+        if (plen == 0u)
+        {
+            atU = emitUnit;
+        }
+        else if (plen <= slen - searchUnit)
+        {
+            const int found = FindUnitsFromCursor(I, s, searchCur, searchUnit, slen, pat, plen, work);
+            if (found < 0)
+            {
+                I.hasPendingThrow = false;
+                return Err{ErrorCode::Timeout};
+            }
+            if (found != 0)
+                atU = searchUnit;
+        }
+        if (atU > slen)
+            break;
+        matchedAny = true;
+        JS_TRY(appendFromCursor(emitCur, emitUnit, atU));
+        JsValue matchStr = JsValue::Undefined();
+        if (fnRep)
+        {
+            JS_TRY_ASSIGN(matchStr, SliceFromCursor(I, s, emitCur, emitUnit, atU + plen, work));
+        }
+        else if (!AdvanceCursorUnits(I, s, emitCur, emitUnit, atU + plen, work))
+        {
+            I.hasPendingThrow = false;
+            return Err{ErrorCode::Timeout};
+        }
+        JS_TRY(emitReplacement(matchStr, atU));
+        if (!all)
+            break;
+        if (plen == 0u)
+        {
+            if (atU < slen)
+            {
+                JS_TRY(appendFromCursor(emitCur, emitUnit, atU + 1u));
+            }
+            else
+            {
+                break;
+            }
+        }
+        searchCur = emitCur;
+        searchUnit = emitUnit;
     }
     if (!matchedAny)
         return MakeStrVal(I.arena, s->data, s->len);
-    if (pos < s->len)
-        if (!append(s->data + pos, s->len - pos))
-            return Err{ErrorCode::OutOfMemory};
+    if (emitUnit < slen)
+        JS_TRY(appendFromCursor(emitCur, emitUnit, slen));
     return MakeStrVal(I.arena, out ? out : "", outLen);
 }
 
@@ -2531,6 +2884,191 @@ static Result<JsValue> ArrFindLast(Interp& I, const JsValue& recv, const JsValue
             return wantIndex ? JsValue::Int(static_cast<i64>(idx)) : elem;
     }
     return wantIndex ? JsValue::Int(-1) : JsValue::Undefined();
+}
+
+// ES2019+ Array.prototype.sort([comparefn]): stable in-place iterative
+// bottom-up merge sort. `undefined` elements sort to the end without invoking
+// `comparefn`. Without `comparefn`, defined elements are converted once via
+// ToJsStringResult and ordered lexicographically by UTF-16 code units.
+// With `comparefn`, each comparison runs inside CallFunction's arena scope so
+// an allocating comparator reclaims its per-call temporaries cleanly.
+static Result<JsValue> ArrSort(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
+{
+    JsFunction* cmp = nullptr;
+    if (argc >= 1 && args[0].type != JsType::Undefined)
+    {
+        if (!args[0].IsCallable())
+            return ThrowTypeError(I, "The comparison function must be either a function or undefined");
+        cmp = args[0].as.fn;
+    }
+    JsObject* arr = recv.as.obj;
+    const u32 n = arr->length;
+    if (n <= 1u)
+        return recv;
+
+    u32 defCount = 0;
+    for (u32 i = 0; i < n; ++i)
+        if (arr->elems[i].type != JsType::Undefined)
+            ++defCount;
+    if (defCount == 0u)
+        return recv;
+
+    constexpr u32 kInlineSort = 32u;
+    JsValue stackItems[kInlineSort];
+    JsValue stackTmp[kInlineSort];
+    JsString* stackKeys[kInlineSort];
+    JsString* stackTmpKeys[kInlineSort];
+
+    JsValue* src = stackItems;
+    JsValue* dst = stackTmp;
+    JsString** srcKeys = stackKeys;
+    JsString** dstKeys = stackTmpKeys;
+    if (defCount > kInlineSort)
+    {
+        src = I.arena.NewArray<JsValue>(defCount);
+        dst = I.arena.NewArray<JsValue>(defCount);
+        if (!src || !dst)
+            return Err{ErrorCode::OutOfMemory};
+        if (!cmp)
+        {
+            srcKeys = I.arena.NewArray<JsString*>(defCount);
+            dstKeys = I.arena.NewArray<JsString*>(defCount);
+            if (!srcKeys || !dstKeys)
+                return Err{ErrorCode::OutOfMemory};
+        }
+    }
+
+    u32 di = 0;
+    for (u32 i = 0; i < n; ++i)
+    {
+        if (arr->elems[i].type != JsType::Undefined)
+            src[di++] = arr->elems[i];
+    }
+
+    // GAP: default (comparator-less) sort pre-converts each defined element
+    // once via ToJsStringResult (O(N) bounded-arena trade-off vs ECMA-262
+    // CompareArrayElements converting on every comparison).
+    if (!cmp && defCount > 1u)
+    {
+        for (u32 i = 0; i < defCount; ++i)
+        {
+            if ((i & 63u) == 0u && !I.Tick())
+            {
+                I.hasPendingThrow = false;
+                return Err{ErrorCode::Timeout};
+            }
+            JS_TRY_ASSIGN(JsString * ks, ToJsStringResult(I, src[i]));
+            srcKeys[i] = ks;
+        }
+    }
+
+    for (u32 width = 1u; width < defCount;)
+    {
+        u32 left = 0u;
+        while (left < defCount)
+        {
+            const u32 mid = (defCount - left > width) ? (left + width) : defCount;
+            const u32 right = (defCount - mid > width) ? (mid + width) : defCount;
+            u32 i = left;
+            u32 j = mid;
+            u32 k = left;
+            while (i < mid && j < right)
+            {
+                if (!I.Tick())
+                {
+                    I.hasPendingThrow = false;
+                    return Err{ErrorCode::Timeout};
+                }
+                bool takeRight = false;
+                if (cmp)
+                {
+                    // Wrap comparator + ToNumber in a comparison-level arena scope so
+                    // comparators returning freshly allocated strings/objects (kept by
+                    // CallFunction's ScopeEndKeeping) rewind cleanly once converted.
+                    const u64 cmpMark = I.arena.Mark();
+                    const u64 cmpSaved = I.arena.ScopeBegin();
+                    JsValue cbArgs[2] = {src[i], src[j]};
+                    Result<JsValue> cv = CallFunction(I, cmp, cbArgs, 2, JsValue::Undefined());
+                    if (!cv)
+                    {
+                        I.arena.ScopeAbandon(cmpSaved);
+                        return cv;
+                    }
+                    Result<JsValue> nv = ToNumber(I, cv.value());
+                    if (!nv)
+                    {
+                        I.arena.ScopeAbandon(cmpSaved);
+                        return nv;
+                    }
+                    I.arena.ScopeEnd(cmpMark, cmpSaved);
+                    const JsValue& num = nv.value();
+                    if (num.as.num.isInt)
+                        takeRight = num.as.num.ival > 0;
+                    else
+                        takeRight = !Sf32IsNaN(num.as.num.fval) && !Sf32IsZero(num.as.num.fval) &&
+                                    !Sf32IsNegative(num.as.num.fval);
+                }
+                else
+                {
+                    takeRight = CompareStringsUtf16(srcKeys[i], srcKeys[j]) > 0;
+                }
+                if (takeRight)
+                {
+                    dst[k] = src[j];
+                    if (!cmp)
+                        dstKeys[k] = srcKeys[j];
+                    ++j;
+                }
+                else
+                {
+                    dst[k] = src[i];
+                    if (!cmp)
+                        dstKeys[k] = srcKeys[i];
+                    ++i;
+                }
+                ++k;
+            }
+            while (i < mid)
+            {
+                dst[k] = src[i];
+                if (!cmp)
+                    dstKeys[k] = srcKeys[i];
+                ++i;
+                ++k;
+            }
+            while (j < right)
+            {
+                dst[k] = src[j];
+                if (!cmp)
+                    dstKeys[k] = srcKeys[j];
+                ++j;
+                ++k;
+            }
+            left = right;
+        }
+        JsValue* tv = src;
+        src = dst;
+        dst = tv;
+        if (!cmp)
+        {
+            JsString** tk = srcKeys;
+            srcKeys = dstKeys;
+            dstKeys = tk;
+        }
+        if (width >= defCount - width)
+            break;
+        width *= 2u;
+    }
+
+    if (arr->frozen)
+        return ThrowTypeError(I, "Cannot modify a frozen array");
+    for (u32 i = 0; i < defCount; ++i)
+        if (!ArrSet(arr, I.arena, i, src[i]))
+            return Err{ErrorCode::OutOfMemory};
+    for (u32 i = defCount; i < n; ++i)
+        if (!ArrSet(arr, I.arena, i, JsValue::Undefined()))
+            return Err{ErrorCode::OutOfMemory};
+    return recv;
 }
 
 static Result<JsValue> ObjFromEntries(Interp& I, const JsValue* args, u32 argc)
@@ -5925,7 +6463,7 @@ static inline bool IsStringReceiverNative(u16 id)
 }
 static inline bool IsArrayReceiverNative(u16 id)
 {
-    return (id >= kArrPush && id <= kArrReduce) || (id >= kExtArrAt && id <= kExtArrFindLastIndex);
+    return (id >= kArrPush && id <= kArrReduce) || (id >= kExtArrAt && id <= kExtArrSort);
 }
 
 Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue* args, u32 argc)
@@ -5949,7 +6487,8 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         return ThrowTypeError(I, "String method called on incompatible receiver");
     if (IsArrayReceiverNative(id) && (recv.type != JsType::Object || recv.as.obj == nullptr || !recv.as.obj->isArray))
         return ThrowTypeError(I, "Array method called on incompatible receiver");
-    if ((id == kArrPush || id == kArrPop || id == kArrShift || id == kArrUnshift || id == kArrReverse) &&
+    if ((id == kArrPush || id == kArrPop || id == kArrShift || id == kArrUnshift || id == kArrReverse ||
+         id == kExtArrSort) &&
         recv.as.obj->frozen)
         return ThrowTypeError(I, "Cannot modify a frozen array");
     switch (id)
@@ -6450,6 +6989,8 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         return ArrFindLast(I, recv, args, argc, false);
     case kExtArrFindLastIndex:
         return ArrFindLast(I, recv, args, argc, true);
+    case kExtArrSort:
+        return ArrSort(I, recv, args, argc);
     case kArrIsArray:
     {
         JsValue arg = ArgOr(args, argc, 0);

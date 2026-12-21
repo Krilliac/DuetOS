@@ -715,11 +715,13 @@ enum SyscallNumber : u64
     //   rdi = user pointer to a 4×u64 output slot (same layout
     //         as PEEK_MSG).
     //   rsi = HWND filter (biased) — 0 = any.
-    //   rax = 1 for a regular message, 0 if the message was
-    //         WM_QUIT (caller breaks its message loop), u64(-1)
+    //   rax = 2 (kWinGetMsgInboundSend / DUET_WIN_GET_MSG_INBOUND_SEND) when
+    //         an inbound cross-task SendMessage is pending for the calling
+    //         task (output slot untouched; caller drains SYS_WIN_SEND_MSG
+    //         OP_PUMP_INBOUND and retries), 1 for a regular message, 0 if the
+    //         message was WM_QUIT (caller breaks its message loop), u64(-1)
     //         on bad user pointer.
-    // v0 implementation polls + SchedSleepTicks(1) when the
-    // queue is empty — 10 ms latency to an incoming message.
+    // Blocks on the compositor wait queue with cancellable sequence checks.
     // Backs Win32 GetMessageA / GetMessageW.
     SYS_WIN_GET_MSG = 63,
 
@@ -1620,8 +1622,8 @@ enum SyscallNumber : u64
     // SYS_DIR_NOTIFY — backs NtNotifyChangeDirectoryFile.
     //   rdi = HANDLE  (must be a kWin32DirBase-range dir handle)
     //   rsi = u32 filter (FILE_NOTIFY_CHANGE_*)
-    //   rdx = u8 watch_subtree (only the parent-of-path level
-    //         is honoured in v0; deeper subtree match is a sub-GAP)
+    //   rdx = u8 watch_subtree (0 = immediate children only; non-zero =
+    //         component-bounded descendants formatted with '\\' separators)
     //   r10 = u64 user_buffer  (FILE_NOTIFY_INFORMATION sequence)
     //   r8  = u32 buffer_len
     // Blocks until the watched path has at least one change event,
@@ -2613,6 +2615,17 @@ enum SyscallNumber : u64
     // it touches only the caller's own Process::win32_dpi_state
     // (subsystems/win32/dpi_syscall.cpp, policy dpi_awareness_policy.h).
     SYS_WIN32_DPI_AWARENESS = 246,
+
+    // SYS_WIN_SEND_MSG - synchronous cross-thread Win32 SendMessage broker
+    // backed by GuiSendService / GuiSendBroker (userland/libs/common/duet_gui_send.h).
+    //   rdi = op (1=BEGIN, 2=WAIT_OR_PUMP, 3=REPLY, 4=CANCEL, 5=PUMP_INBOUND)
+    //   rsi = user pointer to 64-byte DuetGuiSendPacket
+    //   rdx = byte length, must equal sizeof(DuetGuiSendPacket) (64)
+    // Returns non-negative DUET_GUI_SEND_STATUS_* (mirrored in packet.status)
+    // or a negative errno (-EINVAL, -EFAULT, -EINTR). Same-process HWND
+    // ownership and kernel-private cookie ownership are enforced in
+    // subsystems/win32/window_syscall.cpp::DoWinSendMsg.
+    SYS_WIN_SEND_MSG = 247,
 };
 
 // Vulkan syscall op-codes. Used as the `rdi` value to SYS_VK_CALL

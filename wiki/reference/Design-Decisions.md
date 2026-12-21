@@ -18237,15 +18237,19 @@ Rejected:
 - Restoring erased payloads on failure: the bytes are gone once erased, and a backup per payload doubles the store's writes for a rare error.
 - Saving after each erase: N database writes per cascade, and a failed save in the middle still leaves erased payloads named.
 
-### QUIC caller: required by owner decision 12, built in follow-up lane L13b-quic-caller (2026-12-20, L13a-net-services-owner)
+### QUIC caller: DNS-over-QUIC (RFC 9250) wired into the system resolver (2026-12-20, L13b-quic-caller)
 
-Owner decision 12 requires a real caller for `kernel/net/quic.cpp`. That is unchanged. Amendment A1 to decision 12 (2026-12-20) moves the work out of this lane into its own follow-up lane, `L13b-quic-caller`: a QUIC consumer (DNS-over-QUIC behind the resolver policy, or an HTTP/3 fetch path) has its own policy, test and smoke surface and should not hold up the WireGuard / DoH / mDNS / RDP work delivered here. This lane does not decline the caller; it does not contain it.
+Owner decision 12 (and Amendment A1, 2026-12-20) required a real production caller for `kernel/net/quic.cpp`. Follow-up lane `L13b-quic-caller` delivers RFC 9250 DNS-over-QUIC (`kernel/net/doq.{h,cpp}`) behind the system name resolver (`name_resolver.{h,cpp}`, `name_resolver_kernel.cpp`, `resolver doq on|off`).
 
-Until L13b lands, `quic.cpp` stays a KAT-validated codec plus RFC 9001 Initial protection library with no caller, and its `// GAP:` marker names what is missing (UDP transport, loss recovery, TLS 1.3 handshake driver, a caller) and points at L13b.
+- Extends `kernel/net/quic.{h,cpp}` with RFC 9001 Handshake and 1-RTT Short Header AEAD + header protection, and `kernel/net/tls13.{h,cpp}` with a minimal QUIC CRYPTO-frame driver (`Tls13ClientStartQuic` / `Tls13ClientFeedQuicCrypto` / `Tls13ClientGetQuicHandshakeSecrets`, ALPN `"doq"`, mandatory `quic_transport_parameters`, strict RFC 9001 level enforcement) reusing the existing Rust TLS parsers without ABI churn.
+- Off by default, strict by default (no plaintext UDP/53 fallback unless the admin passes `fallback`), admin-gated (`resolver doq on IPV4 HOST [PORT] [fallback]`), zero listening sockets (ephemeral connected UDP socket per query), and directly verifies peer certificates via `x509::Verify(..., time::RealtimeUnixFloored())` so DoQ works from boot without waiting for the browser's verifier hook.
+- Precedence is `Literal > Mdns > Doq > Doh > Udp`; shares the single-in-flight re-entrancy guard with DoH so nested lookups never recurse or leak to UDP/53.
+- Cost, stated plainly: one short-lived QUIC v1 connection per query (no 0-RTT, Retry, key-phase rotation, or connection migration), A-only through `NetDnsQueryA`, and live internet DoQ interop is PROOF pending (verified in host ASan+UBSan against an in-process RFC 9000/9001/9250 peer with real ECDSA-P256 / RSA-PSS X.509 verification in `test_net_doq` and over the real UDP/IPv4/Ethernet stack in `test_net_resolver_stack`).
 
 Rejected:
-- Deleting `quic.cpp` under the wire-or-delete rule: the owner decided it gets a caller, and the code is KAT-validated, so L13b would only have to write it again.
-- Building the caller inside L13a: ruled out by amendment A1 (scope of this lane, not of the decision).
+- Deleting `quic.cpp` under the wire-or-delete rule: owner decision 12 requires a real caller.
+- Building an HTTP/3 + QPACK client first: far wider surface (control/QPACK streams, HTTP/3 frame state machine, browser integration) when the system resolver already has a clean bootstrap-IP + SNI + strict-fallback policy surface.
+- Leaving `KDoqVerifyCert` dependent on the browser's `TlsSocketSetVerifier`: calling `x509::Verify` directly with `RealtimeUnixFloored()` avoids DoH's boot-time verifier gap.
 
 ### RDP listener: built, off by default, behind an access-key pre-handshake (2026-12-20, L13a-net-services-owner)
 
@@ -18352,7 +18356,7 @@ D2D: user-mode CreateTarget callers together may not take the last kD2dSystemRes
 Vulkan WSI: the kernel VkAcquireNextImageKHR keeps an acquired bitmask, so several images can be held at once; with all held it returns NotReady (timeout 0) or Timeout (GAP: there is no blocking wait for a present to free an image). This covers only the kernel-only scanout swapchains (VkCreateSwapchainKHR refuses any caller with a non-zero owner PID; the boot self-test is the only caller today). Apps use the ring-3 swapchain emulation in vulkan_1.c, which still hands out images round-robin with no tracking, ignores the timeout and accepts any present index (GAP there, Roadmap follow-up), so B56 is fixed for kernel swapchains only. VkUpdateDescriptorSets now applies VkCopyDescriptorSet entries (range-checked, all-or-nothing per copy) instead of ignoring them.
 Deferred (U22): the dynamic-state setters (depth bias, blend constants, line width, depth bounds, stencil masks) still drop their values. The soft rasterizer has no depth-bias or constant-colour-blend consumer, so recording the values alone would be dead state, and the setters live in graphics_vk.cpp, owned by lane L17.
 Correction on the stencil part: the stencil compare mask, write mask and reference DO have a live consumer (StencilOpState in vk_depth_rt.h, read by the raster paths), so those three setters are deferred only because of file ownership (L17), not for lack of a consumer. They now carry GAP markers and a Roadmap entry tracks the work; depth bias, blend constants, line width and depth bounds stay deferred for lack of a consumer.
-This entry supersedes the older w3s-b1 note that several processes together can still fill the D2D pool: user callers are now capped below a system reserve, and a user placement must leave a contiguous max-size run free of user targets so fragmentation cannot defeat the pixel reserve (the 14-slot user share is still global). The ring-3 vkUpdateDescriptorSets still drops copies (GAP in vulkan_1.c, no kVkOp carries them), so descriptor copies apply to kernel callers only. D2D kernel mode (user_mode=false) is used today only by D2dSyscallSelfTest. The VkUpdateDescriptorSets signature and VkCopyDescriptorSet live in graphics.h (owned by L17), so expect a merge conflict there.
+This entry supersedes the older w3s-b1 note that several processes together can still fill the D2D pool: user callers are now capped below a system reserve, and a user placement must leave a contiguous max-size run free of user targets so fragmentation cannot defeat the pixel reserve (the 14-slot user share is still global). The ring-3 vkUpdateDescriptorSets still drops copies (GAP in vulkan_1.c, no kVkOp carries them), so descriptor copies apply to kernel callers only. D2D kernel mode (user_mode=false) is used today only by D2dSyscallSelfTest.
 
 ### SYSCALL is a Linux-ABI-only gate; LSTAR is never retargeted (2026-12-19, LG-x86-entry-cet)
 
@@ -18513,3 +18517,112 @@ Rejected:
 - New selectors on `SYS_COMPAT_QUERY` (206): that syscall is read-only and keyed to the app-compat sidecar, and set-once semantics would add write behaviour to a query.
 - A PEB or shared-page field written by userland: set-once across threads and across two DLLs needs an atomic compare-and-swap that the kernel owns. A userland flag lets a racing second Set* win.
 - Keeping the DLL globals and syncing them: two copies of one fact always drift (CLAUDE.md rule 6).
+
+### Block layer: partition-view cookies are encoded values (2026-12-19, L15)
+
+`PartitionBlockDeviceCreate` used to `KMalloc` a `PartitionBlock` cookie: a full registry leaked it, and `BlockDeviceUnregister` never freed it. Freeing it at unregister would be a use-after-free, because unregister does not drain in-flight ops (a reader snapshots the descriptor, drops the registry lock, then calls the op). The cookie is now `(parent handle, parent generation & 0xFFFF, first_lba)` packed into the pointer value, the same rule as the RAID cookie: never dereferenced, nothing to free on any path. A partition op re-checks the parent's generation atomically under `g_slots_lock` inside the block layer's checked dispatch (`ReadChecked`/`WriteChecked`/`FlushChecked`/`DiscardChecked`), so a view outliving a parent re-attach returns -1 instead of addressing the new disk. `first_lba` is limited to 2^41 sectors (1 PiB at 512 B); larger geometry is refused, fail-closed, including up front in `installer::PlanLayout`. A 16-bit generation wrap (32,768 detach/reattach cycles — 65,536 generation increments — of one slot while a stale op is in flight) is accepted.
+
+Rejected:
+- A `release_cookie` hook on `BlockDesc` run at dead-slot reuse once a per-slot in-flight count drains: two more registry-lock round trips on every block I/O (NVMe hot path), and every backend would need to own its cookie lifetime, for a cookie that fits in 64 bits.
+- Freeing the cookie in `BlockDeviceUnregister`: use-after-free for an op already past the snapshot.
+
+### Post-settle storage: poll the registry, freeze new-volume transitions, keep vanish-revoke (2026-12-19, L15)
+
+The `sysvol-settle` task used to exit when the settle window closed, so nothing GPT- or FAT32-probed a disk registered later (a re-attached NVMe / AHCI disk, a USB stick). It now freezes selection and keeps polling the non-RAM block registry fingerprint (the same handles-plus-generations scan the settle loop already used) every second, running the late storage pass when it moves. After the freeze `SystemVolumeSelect` never selects, contradiction-revokes or fills the ESP, and returns the latched decision unchanged; a selected volume that vanishes still revokes (fail-closed, and nothing a plugged-in device can trigger).
+
+Rejected:
+- A block-registration callback: probing needs task context, the sleeping storage-pass mutex and device I/O, and must not run inside driver bring-up or hotplug workers. A one-per-second poll is one registry scan.
+- Keeping contradiction-revocation live forever: a stick carrying a self-consistent record plugged in at any time would revoke the selection (denial of persistence on demand). The trust-on-first-use bound stays the settle window.
+- A new `Frozen` result value: the selection hook stores the returned verdict, so a distinct value would overwrite the Ambiguous / NoMatch tamper latch that `SystemVolumeUnavailable` reads.
+
+### xHCI endpoint reclaim is completion-code driven (2026-12-19, L15)
+
+`XhciEndpointRecover` issues Stop Endpoint first and Reset Endpoint only when Stop returns Context State Error, then Set TR Dequeue to the driver's enqueue position; it never reads the endpoint state from the output device context. Reset Endpoint is legal only on a Halted endpoint and Set TR Dequeue only on a Stopped one (xHCI 1.2 4.6.8-4.6.10), and the completion codes tell the states apart without a context read that could race the controller. The sequencer is a pure function over an issue callback (`xhci_ep_recover.cpp`), so every order is host-tested.
+
+Rejected:
+- Stop -> Set TR Dequeue -> Reset (the backlog's order): Reset Endpoint on a Stopped endpoint is a Context State Error and Set TR Dequeue on a Halted one is too, so a stalled endpoint would never recover.
+- Reading the EP state from the output context first: the controller updates it asynchronously, and its write is only guaranteed visible after a command completes.
+- A second sequencer per class driver: btusb, CDC-ECM, RNDIS, MSC and the hub pipe all use this one.
+
+### Timed-out USB TX frames are dropped, not retried (2026-12-19, L15)
+
+btusb, CDC-ECM and RNDIS reclaim a bulk-OUT endpoint whose transfer timed out or failed (`XhciEndpointRecover`) and drop that frame; they do not resubmit it. TCP, ATT/L2CAP retransmit on their own, and a device that NAKed a frame for the whole timeout is likely to NAK the retry too, re-wedging the endpoint for another timeout while newer frames queue behind it. The TX buffer stays the controller's only when the reclaim itself fails and the TRB is still queued; each later send retries the reclaim first.
+
+Rejected: keeping TX paused until the stuck TRB completes (the old behaviour) -- a TRB that never completes, or whose completion was evicted from the shared side cache, kept TX down until the device was re-probed.
+
+### A failed xHCI Disable Slot triggers a bounded whole-driver restart (2026-12-19, L15)
+
+When Disable Slot fails or times out the controller may still own the slot's contexts, so they stay put and the slot stays enabled. `XhciDisableSlot` now posts a restart request instead of leaving the slot enabled until reboot; the dedicated `xhci-reset` task runs `XhciRestart` (halting the controller retires every slot at once) at most 3 times per boot and 5 s apart. A request inside the spacing window stays pending; only an exhausted budget drops it (GAP). A controller that vanished posts no request: surprise-removal handling retires it.
+
+Rejected:
+- Restarting inline from `XhciDisableSlot`: it runs on detach / teardown paths with class-driver lifecycle mutexes and unknown other locks held, and `XhciShutdown` re-enters those detach callbacks.
+- Never auto-restarting (log only): the slot and its DMA pages stay pinned for the whole boot, and every later Enable Slot has one fewer slot.
+- Per-slot recovery (Reset Device, then Disable Slot again): more command paths for a state that already means the controller misbehaves; kept as the residual GAP's revisit.
+
+
+### USB mass storage is Bulk-Only first, staged through one frame (2026-12-20, L15)
+
+The USB mass-storage driver (`msc_bot.cpp` engine, `msc_usb.cpp` glue) calls `MscSelectTransportProtocol(..., allow_uas=false)`: the xHCI driver has no bulk stream contexts, and every UAS device must also expose a BOT interface at alt 0. All I/O goes through one 4 KiB DMA frame per device, one page-sized TRB at a time, and the block cookie encodes (binding index, epoch), bumped after the binding's gate drained, so an op that races an unplug fails instead of reaching a rebound device (same rule as the RAID and partition-view cookies). Every xHCI error completion counts as a halt (xHCI 4.10.2). A failed Reset Recovery marks the session lost; the binding is retired and not rebound until the device re-enumerates.
+
+Rejected:
+- Driving UAS now with the existing `MscUas*` builders: needs xHCI stream contexts (a multi-day xHCI slice) for no device that lacks BOT.
+- DMA straight from the caller's buffer: block-layer buffers are not guaranteed physically contiguous or below any DMA limit, and a multi-page TD needs TRB chaining that `XhciBulkSubmit` does not do.
+- Rebinding a lost session with a fresh `SET_CONFIGURATION` / `XhciConfigureBulkEndpoint` (the plan's correction): `XhciConfigureBulkEndpoint` is idempotent per endpoint and does not drop+add an already-running one, so the host toggles would not reset while `SET_CONFIGURATION` resets the device's. Retiring until re-plug fails closed.
+- Sending `CLEAR_FEATURE(ENDPOINT_HALT)` during Reset Recovery on a host endpoint that was not Halted: it resets only the device's data toggle, so the next packet is dropped as a duplicate and the session wedges. Only a Halted endpoint (Reset Endpoint resets the host toggle) gets the device-side clear; the residual case is a GAP until a Configure Endpoint drop+add helper exists.
+- Taking USB I/O off the panic path with a panic-in-progress predicate: none exists, and none is needed, because the crash-dump writers are NVMe / AHCI-only and look up only their own block handles.
+
+### Untracked SYS_VM_ALLOCATE / SYS_VM_PROTECT fail closed on PAGE_NOACCESS and kCapJitCode (2026-12-20, LG-win32-after-L09)
+
+Untracked Win32 VM paths in `kernel/syscall/syscall.cpp` now enforce the same two invariants as the tracked `Win32Vmap*` paths: (1) `PAGE_NOACCESS (0x01)` clears `kPageUser` via `AddressSpaceProtectUserPageNoAccess` (on `SYS_VM_ALLOCATE`, after committing the zeroed reservation and before delivering `*user_out`, unmapping on any failure) and `PAGE_GUARD` is rejected on untracked allocate; (2) executable protections (`0x10`/`0x20`) require `kCapJitCode` on the caller (and on a foreign target process) even for never-writable pages (Owner Decision #21 fail-closed defaults).
+
+Rejected:
+- Leaving never-writable untracked `0x10`/`0x20` open without `kCapJitCode`: it contradicts the capability-gated JIT policy on a path that bypasses the Win32 VMAP ledger.
+
+### Cross-thread Win32 SendMessage brokered through SYS_WIN_SEND_MSG and GuiSendBroker (2026-12-20, LG-win32-after-L09)
+
+`GuiSendService` is now instantiated once per kernel boot (`GuiSendServiceGlobal`, incarnation 1) behind `GuiSendBroker` (`GuiSendBrokerGlobal`), exposed to `user32.dll` and `user32_32.dll` via `SYS_WIN_SEND_MSG` (247) and hooked into `DoWinGetMsg` (`DUET_WIN_GET_MSG_INBOUND_SEND = 2`) and `widget.cpp` teardown (`WindowClose`, `WindowReapByTask`, `WindowReapByOwner`). In-process synthetic child controls (`s_child_ctrls`, which live in user32's local table without compositor thread affinity) and same-thread top-level windows (once `OP_BEGIN` confirms same-task ownership under `CompositorLock`) stay direct on the caller's stack; cross-thread same-process top-level sends are brokered with kernel-private generation-tagged cookies so raw `GuiSendServiceCallIdentity` / `GuiSendServiceDispatchToken` structs never leave kernel memory and the target thread always runs its own `WndProc` on its own stack. Cross-thread `SendMessageW(WM_SETTEXT)` routes through `SetWindowTextW` (`SYS_WIN_SET_TEXT`) rather than queuing a transient caller-stack ASCII buffer. Nested sends automatically inherit the active dispatch token and clamp their deadline to the parent's deadline.
+
+Rejected:
+- Calling the target window's `WndProc` directly from the sending thread: breaks Win32 thread affinity, races window-local state, and bypassed `GuiSendService` completely.
+- Returning raw `GuiSendServiceDispatchToken` bytes to ring 3: ring 3 could forge or replay ancestry proofs.
+
+### Durable registry quota owner in REGISTRY.HIV and ReadDirectoryChangesW retirement (2026-12-20, LG-win32-after-L09)
+
+Dynamic registry keys and values carry a durable owner tag (`uh:<hex>` reversible user encoding, `p:<proc>`, or `anon`, with legacy `u:<name>` normalized on load and ownerless v1 hive records tagged `legacy`) serialized parent-first in `REGISTRY.HIV` (`k|`, `v|`, `t|`) and charged across reboots in `QuotaSlotCountsAgainstCallerLocked` (authenticated users match their `"uh:<hex>"` slots across live and restored records without punctuation collisions; unauthenticated callers also count restored non-user/legacy slots so renaming an unauthenticated binary across reboots cannot exhaust the 64-key / 512-value pools). `kernel32!ReadDirectoryChangesW` now routes directly to `SYS_DIR_NOTIFY` (157) with `FILE_FLAG_BACKUP_SEMANTICS` directory opens in `CreateFileA`/`W` and `GetOverlappedResultEx` live directory-handle validation, retiring the return-0 thunk (44 retired kernel32 imports total).
+
+### Cgroup v2 `cpu.max`, `memory.max`/`memory.high`, and `io.max` enforcement (2026-12-20, L11-linux-sched-signals-cgroup)
+
+Owner decision #9. All three cgroup v2 resource limits are now enforced on the live kernel paths with O(1) lock-free fast-skips when unused:
+- `cpu.max` (`kernel/proc/cgroup.{h,cpp}`, `kernel/sched/sched.{h,cpp}`): `ChargeCgroupCpuTick` charges `cur->process` from BSP + AP timer ticks only after `CgroupCpuAccountingArmed()` (set on first non-root attach/fork/migrate/visitor), advancing atomic `Process::cgroup_cpu_throttle_epoch` (non-zero while throttled). `SchedCgroupCpuThrottleCheckpoint()` parks throttled ring-3 tasks in bounded slices (checking `KillPending` every slice, clearing the epoch via CAS ONLY after `CgroupPidCpuResumeUs` returns `0` so sibling threads never escape) at all three return-to-ring-3 exits (`traps.cpp` wrapped in a cancellation deferral boundary, `linux/syscall.cpp` including committed `execve`, `syscall/syscall.cpp`). `g_cgroup_lock` and `g_sidecar_lock` carry explicit lockdep classes (`0x1C`, `0x1D`).
+- `memory.max` / `memory.high` (`kernel/subsystems/linux/{cgroup_linux,syscall_mm,syscall}.cpp`): `DoBrk`, `TryMmapMemfd` (private), `DoMmap`, `DoMremap`, `DoMunmap`, and `DoExecve` pre-charge against `memory.max`/`memory.high` (obtaining net admission BEFORE `MAP_FIXED`/`MREMAP_FIXED` target clearing) and reconcile exact per-operation charged page counts (`LinuxCgroupReconcilePidMemory`) without reading racy global `AddressSpaceUserPageCount` deltas, so unmapping holes, borrowed frames, or lazy file VMAs never drains `memory.current` (`CgroupUnchargePidMemoryClamped`).
+- `io.max` (`kernel/subsystems/linux/{cgroup_linux,syscall_io,syscall_file}.cpp`): `ReadRegularAcquired` and `WriteRegularAcquired` evaluate per-device (`LinuxCgroupBackingToDev`, aligned with `Fat32StDevForVolume` / `FillStatRaw` so FAT32 volumes never collide with `0:3..0:8`) 1-second monotonic windows outside the OFD `position_lock` mutex and BEFORE `LinuxAppendSection`, gated by atomic `g_active_io_rules`; `ApplyIoMaxWrite` rejects `0` limits (`-EINVAL`), `EnforceCgroupIoThrottle` returns `-EINTR` on kill without executing uncharged I/O, and `CgroupIoReconciler` refunds unused bytes on EOF/short/failed transfers.
+- `LinuxCgroupOnTaskExit`: all `g_thread_charges` mutations funnel through `SetThreadChargeRowLocked` maintaining atomic `g_bound_thread_charges`, skipping the 512-row lock scan completely when zero thread charges are bound.
+
+Rejected:
+- Charging `cpu.max` via blocking sleeps inside timer IRQ context: illegal under IRQ/lockdep rules; stamping an atomic flag and parking at ring-3 return preserves interrupt safety and cancellation responsiveness.
+- Trusting caller-supplied `munmap` byte lengths for `memory.current` uncharge: lets an unprivileged process drain its own charge by unmapping unmapped holes.
+- Enforcing `cpu.weight` proportional CFS runtime right now: deferred as a recorded GAP (no virtual-runtime CFS scheduler).
+
+### Per-thread Linux blocked signal mask and `sigsuspend` state on `Task` (2026-12-20, L11-linux-sched-signals-cgroup)
+
+Moved `linux_sig_blocked`, `linux_sig_saved_blocked`, and `linux_sig_saved_active` off `core::Process` onto `sched::Task`, accessed via acquire/release `SchedLinuxSigBlocked*` and `SchedLinuxSignalTarget` (`kernel/sched/sched.{h,cpp}`, `kernel/subsystems/linux/{signal_deliver,syscall_sig,syscall_clone,syscall_sched}.cpp`). `fork` and `clone` inherit the creator's blocked mask inside `SchedCreateUserPrepared` before task publication; `ForceSigsegv` targets `CurrentTaskId()` (with `kLinuxThreadSigPendingCap = 32` matching `kMaxTasksPerProcess`); concurrent `rt_sigsuspend` calls across sibling threads are independent; send-time fatal-default checks acquire `g_sched_lock` (via `SchedLinuxSignalTarget`) ONLY for fatal `SIG_DFL` signals and atomically claim the pending bit before group exit (never for `SIGCHLD`/ignore/handled); blocking a shared pending signal or thread exit with shared pending signals wakes siblings via `ProcessLinuxSignalNotifyWaiters` + `LinuxPollEventWake`.
+
+Rejected:
+- Keeping a sidecar TID->mask table in `signal_deliver.cpp`: adds fixed-cap exhaustion and lock-order coupling on every exit-to-user-mode check.
+- Calling `SchedLinuxSignalTarget` on every signal send: would take `g_sched_lock` on every non-fatal `SIGCHLD` from process exit.
+
+### `SCHED_FIFO`/`SCHED_RR` in-band ordering, PI RT key, kernel-100 precedence, and 95% RT budget (2026-12-20, L11-linux-sched-signals-cgroup)
+
+Owner decision #9 (U14). Kept Linux RT dispatch inside `kSchedBandHigh` (no second parallel runqueue — `g_linux_rt_rq` in `syscall_sched.cpp` remains the policy record and self-test model, held across `SchedSetTaskLinuxRtPolicy` in strict `g_linux_rt_lock -> g_sched_lock` order) while enforcing strict descending `rt::RtOrderKey` order through one shared helper `RunqInsertBandLocked` (`RunqueuePushOn`, `MoveReadyTaskBandUnlocked` including same-band `kSchedBandHigh` reposition, and `AgeRunqueueBandsOn`). Kernel-only tasks (`process == nullptr`) carry key `kRtKernelOrderKey = 100` so ring-3 RT tasks (`1..99`) can never starve kernel threads in band 0. `sched::Mutex` PI propagates `linux_rt_prio_inherited` alongside `pi_boost_band` so a non-RT mutex holder blocked-on by `FIFO 90` outranks a `FIFO 10` spinner. A per-CPU 950 ms / 1000 ms RT runtime budget (`g_cpu_rt_budget`, ticked even across Idle ticks) demotes exhausted ring-3 RT tasks behind both kernel-100 and all non-RT bands (`0..3`), and `SyncHighBandOrderForBudgetLocked` rebuilds `kSchedBandHigh` in descending order on every exhaustion/replenishment flip. `SchedSetTaskLinuxRtPolicy` publishes an atomic `linux_rt_policy_gen` for on-CPU tasks consumed lock-free by the owning CPU (`SyncTaskRrQuantumOnCpu`). `ScheduleLockedHandoff` preserves running RT tasks against lower-key timer-tick preemption (re-checking `TaskAllowedOn` and preserving lower-band escape-valve slots), rotates `SCHED_RR` at quantum expiry, clears stale `rr_expired` on early returns, and re-queues preempted `SCHED_FIFO` tasks at the head of their priority group. RT policy is not inherited across `fork`/`clone` so `Task` stays consistent with tid-keyed `g_linux_rt_rq`.
+
+Rejected:
+- A separate per-CPU `RtRunqueueState` ahead of MLFQ: duplicates every push/pop/steal/balance/PI path and introduces a 128-task per-CPU cap.
+- Leaving PI without RT-key inheritance or omitting kernel-100 / RT runtime budget: causes unbounded priority inversion and lets a ring-3 `SCHED_FIFO` loop starve kernel threads.
+
+### Callback-based past-EOF page revocation and `truncate_seq` TOCTOU guard (2026-12-20, L11-linux-sched-signals-cgroup)
+
+Closes B22 (`truncate` -> `SIGBUS`) without introducing a link dependency from `kernel/mm/page_cache.cpp` to `address_space.cpp` or `proc/`. `address_space.cpp` registers `PageCacheMappingCallbacks` (`AddressSpaceTryRetain` lock-free under `CacheLock`; `AddressSpaceRelease` and `AddressSpaceRevokeTruncatedFilePages` unlocked) and subscribes/unsubscribes each `(PageCacheFile*, AddressSpace*)` VMA pair (unsubscribing strictly before `KFree(as)` so `TryRetain` can never observe freed memory). Shrinking `PageCacheNoteFileTruncate` bumps atomic `file->truncate_seq`, walks subscribers in fixed 16-entry stack batches (zero heap allocation, OOM-immune, advancing `last_revoked_seq` strictly after each revocation completes), revokes all `kPageUserFileBacked` (bit 55) past-EOF PTEs with TLB shootdown + direct `PageRefRelease` (no dirty note), and drops newly-idle past-EOF cache slots in batches against live `file->size`. `AddressSpaceResolveUserFault` captures `truncate_seq` via `PageCacheGetPageWithSeq` and retries if it moved before mapping under `as->mutation_lock`; `AddressSpaceForkMutationLocked` sweeps `child`'s inherited file VMAs against live EOF after subscribing and copying to close the fork-vs-truncate snapshot race. `kPageUserFileBacked` survives `mprotect(PROT_READ)` and shared fork while clearing strictly on private COW break (`CowCopiedPte`/`CowReusePte`) or deep-copy/wipe-on-fork, so private COW copies survive truncate even after subsequent `fork()`. Write-leased past-EOF pages latch `deferred_truncate_revoke` and finish revocation when `AddressSpaceReleaseWriteLease` drops the lease.
+
+Rejected:
+- Direct `page_cache.cpp -> address_space.cpp` calls or holding `CacheLock` across `as->mutation_lock`: breaks standalone page-cache host tests and inverts the documented lock order.
+- A bounded fixed-capacity reverse-map table that silently overflows: a silent overflow drops revocation entries and lets truncated pages keep succeeding instead of raising `SIGBUS`; per-file `(owner, count)` subscriptions scale with unique mapping `AddressSpace`s and fail closed on OOM at `mmap`/`fork` time.

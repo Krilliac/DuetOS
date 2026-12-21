@@ -347,6 +347,12 @@ Device DeviceForMountHandle(u32 block_handle)
     return Device{reinterpret_cast<void*>(static_cast<uptr>(block_handle)), 64, g_duet_device_ro ? 1u : 0u,
                   &FakeBlockRead, nullptr};
 }
+Device DeviceForMountHandleForGeneration(u32 block_handle, u32 expected_generation)
+{
+    if (block_handle != kBootHandleSentinel && expected_generation == 0u)
+        return Device{nullptr, 0, 1, nullptr, nullptr};
+    return DeviceForMountHandle(block_handle);
+}
 u64 DuetFsNodeGeneration(u32, u32)
 {
     return 0;
@@ -603,13 +609,15 @@ bool ResolveRamVolForMutation(const core::Process*, const char* canon, char (&ou
 
 // /dr is DuetFS handle 1 again, through a read-only mapping.
 bool ResolveDuetFsForMutation(const core::Process*, const char* canon, u32* out_handle, char (&out_sub)[256],
-                              bool* out_read_only = nullptr)
+                              bool* out_read_only = nullptr, u32* out_block_gen = nullptr)
 {
     if (!HasPrefix(canon, "/da/") && !HasPrefix(canon, "/db/") && !HasPrefix(canon, "/dr/"))
         return false;
     *out_handle = (canon[2] == 'b') ? 2 : 1;
     if (out_read_only != nullptr)
         *out_read_only = canon[2] == 'r';
+    if (out_block_gen != nullptr)
+        *out_block_gen = 1u;
     CopyOut(out_sub, canon + 3); // "/rest"
     return true;
 }
@@ -974,6 +982,7 @@ void TestDoFtruncate()
     g_fd3.state = 2;
     g_fd3.vfs_backing = core::Process::kLinuxFdBackingDuetFs;
     g_fd3.vfs_volume = 1;
+    g_fd3.vfs_block_gen = 1;
     g_fd3.first_cluster = 7;
     g_fd3.vfs_generation = 0;
     g_fd3_status_flags = 2; // O_RDWR

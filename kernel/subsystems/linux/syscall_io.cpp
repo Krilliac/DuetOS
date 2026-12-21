@@ -52,6 +52,7 @@
 #include "sched/sched.h"
 #include "security/canary.h"
 #include "sync/lockdep.h"
+#include "time/timekeeper.h"
 #include "util/nospec.h"
 
 namespace duetos::subsystems::linux::internal
@@ -138,15 +139,100 @@ i64 FinishRegularWrite(core::Process* process, core::LinuxFdIoGuard* guard, core
 // path still names the fd's node incarnation on the same volume.
 // GAP: no DuetFS stat-by-node FFI, so a file renamed or unlinked while open
 // falls back to the mirror (false) — revisit when the crate exports one.
+u64 CgroupIoNowUs()
+{
+    const u64 ns = time::MonotonicNs();
+    if (ns != 0)
+    {
+        return ns / 1000ULL;
+    }
+    return sched::SchedNowTicks() * (sched::kSchedTickNs / 1000ULL);
+}
+
+// Tracks admitted cgroup io.max bytes for one regular-file read/write and
+// automatically refunds any un-transferred bytes on EOF, short I/O, or error.
+struct CgroupIoReconciler
+{
+    LinuxCgroupIoChargeReceipt receipt{};
+    u64 actual = 0;
+
+    ~CgroupIoReconciler()
+    {
+        if (receipt.count != 0u && receipt.charged_bytes > actual)
+        {
+            LinuxCgroupRefundPidIoBytes(receipt, receipt.charged_bytes - actual);
+        }
+    }
+};
+
+// cgroup v2 io.max enforcement: charge storage-backed regular-file I/O against
+// per-cgroup 1-second rolling byte/IOPS windows. Must run in task context with
+// NO spinlock, NO OFD position_lock, and NO append mutex held. Zero overhead
+// when no io.max rule exists. Returns 0 ONLY on confirmed admission (or when
+// unconstrained); returns -EINTR if cancellation arrives while throttled and
+// never falls through into uncharged backend I/O.
+i64 EnforceCgroupIoThrottle(const core::Process* process, const core::Process::LinuxFd& snapshot, bool is_write,
+                            u64 bytes, CgroupIoReconciler* reconciler)
+{
+    if (process == nullptr || process->pid == 0 || process->pid > 0xFFFFFFFFULL || bytes == 0 ||
+        !LinuxCgroupHasActiveIoRules())
+    {
+        return 0;
+    }
+    u32 dev_major = 0u;
+    u32 dev_minor = 0u;
+    if (!LinuxCgroupBackingToDev(snapshot.vfs_backing, snapshot.vfs_volume, &dev_major, &dev_minor))
+    {
+        return 0;
+    }
+    const u32 cg_pid = static_cast<u32>(process->pid);
+    const u64 tick_us = sched::kSchedTickNs / 1000ULL;
+    constexpr u64 kMaxSliceTicks = 10ULL;
+    const u64 max_slice_us = kMaxSliceTicks * tick_us;
+    for (;;)
+    {
+        if (sched::SchedCurrentTaskKillPending())
+        {
+            return kEINTR;
+        }
+        LinuxCgroupIoChargeReceipt receipt{};
+        const u64 wait_us = LinuxCgroupChargePidIo(cg_pid, dev_major, dev_minor, is_write, bytes, CgroupIoNowUs(),
+                                                   reconciler != nullptr ? &receipt : nullptr);
+        if (wait_us == 0ULL)
+        {
+            if (reconciler != nullptr)
+            {
+                reconciler->receipt = receipt;
+                reconciler->actual = 0;
+            }
+            return 0;
+        }
+        if (sched::SchedCurrentTaskKillPending())
+        {
+            return kEINTR;
+        }
+        const u64 clamped_us = (wait_us > max_slice_us) ? max_slice_us : wait_us;
+        u64 ticks = (clamped_us + tick_us - 1ULL) / tick_us;
+        if (ticks == 0ULL)
+        {
+            ticks = 1ULL;
+        }
+        sched::SchedSleepTicks(ticks);
+    }
+}
+
 bool LinuxDuetFsLiveSize(const core::Process* process, const core::Process::LinuxFd& snap, u64* size_out)
 {
+    if (snap.vfs_volume != fs::duetfs::kBootHandleSentinel && snap.vfs_block_gen == 0u)
+        return false;
     if (fs::duetfs::DuetFsNodeGeneration(snap.vfs_volume, snap.first_cluster) != snap.vfs_generation)
         return false;
     fs::VfsBackendTarget mapped{};
     if (!fs::VfsMapPathForProcess(process, snap.path, sizeof(snap.path), &mapped) ||
-        mapped.backend != fs::VfsBackend::DuetFs || mapped.handle != snap.vfs_volume)
+        mapped.backend != fs::VfsBackend::DuetFs || mapped.handle != snap.vfs_volume ||
+        mapped.expected_block_generation != snap.vfs_block_gen)
         return false;
-    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(mapped.handle);
+    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandleForGeneration(snap.vfs_volume, snap.vfs_block_gen);
     if (dev.read == nullptr)
         return false;
     usize path_len = 0;
@@ -200,6 +286,67 @@ i64 ReadRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* a
         return FinishRegularIo(&guard, acquired, kEBADF);
 
     u64 to_read = (len > kLinuxIoMax) ? kLinuxIoMax : len;
+    CgroupIoReconciler io_reconciler{};
+    if (LinuxCgroupHasActiveIoRules())
+    {
+        // Pre-clamp against live EOF when known so EOF reads charge 0 bytes,
+        // and release the OFD position_lock BEFORE any throttle sleep so a
+        // throttled read never stalls sibling dup'd/inherited fd operations.
+        u64 charge_bytes = to_read;
+        if (snapshot.vfs_backing == core::Process::kLinuxFdBackingRamVol)
+        {
+            u64 live_size = 0;
+            bool is_dir = false;
+            bool sealed = false;
+            if (fs::RamVolStat(snapshot.path, &live_size, &is_dir, &sealed))
+            {
+                if (offset >= live_size)
+                    return FinishRegularIo(&guard, acquired, 0);
+                if (charge_bytes > live_size - offset)
+                    charge_bytes = live_size - offset;
+            }
+        }
+        else if (snapshot.vfs_backing == core::Process::kLinuxFdBackingFat32)
+        {
+            const auto* volume = fs::fat32::Fat32Volume(snapshot.vfs_volume);
+            if (volume != nullptr)
+            {
+                fs::fat32::DirEntry entry{};
+                entry.first_cluster = snapshot.first_cluster;
+                entry.size_bytes = snapshot.size;
+                if (snapshot.vfs_object == 0 ||
+                    fs::Fat32LiveEntryFor(volume, snapshot.path, snapshot.vfs_object, snapshot.vfs_generation, &entry))
+                {
+                    if (offset >= entry.size_bytes)
+                        return FinishRegularIo(&guard, acquired, 0);
+                    if (charge_bytes > entry.size_bytes - offset)
+                        charge_bytes = entry.size_bytes - offset;
+                }
+            }
+        }
+        const core::Process::LinuxFd throttle_snap = snapshot;
+        core::LinuxFdIoGuardExit(&guard);
+        const i64 io_rc = EnforceCgroupIoThrottle(process, throttle_snap, false, charge_bytes, &io_reconciler);
+        if (io_rc < 0)
+        {
+            core::LinuxFdAcquiredRelease(acquired);
+            return io_rc;
+        }
+        if (!core::LinuxFdIoGuardEnter(acquired, &guard))
+        {
+            core::LinuxFdAcquiredRelease(acquired);
+            return kEBADF;
+        }
+        if (!core::LinuxFdRefreshAcquired(process, fd, acquired, &guard, &snapshot) ||
+            !core::LinuxFdIoGuardGetStatusFlags(&guard, &status_flags))
+            return FinishRegularIo(&guard, acquired, kEBADF);
+        if ((status_flags & kOAccmode) == kOWronly)
+            return FinishRegularIo(&guard, acquired, kEBADF);
+        if (!positioned && !core::LinuxFdIoGuardGetOffset(&guard, &offset))
+            return FinishRegularIo(&guard, acquired, kEBADF);
+        if (to_read > charge_bytes)
+            to_read = charge_bytes;
+    }
     u8 scratch[kLinuxIoMax];
     i64 got = 0;
 
@@ -232,6 +379,7 @@ i64 ReadRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* a
     }
 
     const u64 to_copy = static_cast<u64>(got);
+    io_reconciler.actual = to_copy;
     if (to_copy == 0)
         return FinishRegularIo(&guard, acquired, 0);
 
@@ -435,6 +583,31 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         return FinishRegularIo(&guard, acquired, kEFAULT);
     }
 
+    CgroupIoReconciler io_reconciler{};
+    if (LinuxCgroupHasActiveIoRules())
+    {
+        // Release the OFD position_lock BEFORE any throttle sleep so a
+        // throttled write never stalls sibling dup'd/inherited fd operations.
+        const core::Process::LinuxFd throttle_snap = snapshot;
+        core::LinuxFdIoGuardExit(&guard);
+        const i64 io_rc = EnforceCgroupIoThrottle(process, throttle_snap, true, to_copy, &io_reconciler);
+        if (io_rc < 0)
+        {
+            core::LinuxFdAcquiredRelease(acquired);
+            return io_rc;
+        }
+        if (!core::LinuxFdIoGuardEnter(acquired, &guard))
+        {
+            core::LinuxFdAcquiredRelease(acquired);
+            return kEBADF;
+        }
+        if (!core::LinuxFdRefreshAcquired(process, fd, acquired, &guard, &snapshot) ||
+            !core::LinuxFdIoGuardGetStatusFlags(&guard, &status_flags))
+            return FinishRegularIo(&guard, acquired, kEBADF);
+        if ((status_flags & kOAccmode) == 0)
+            return FinishRegularIo(&guard, acquired, kEBADF);
+    }
+
     const bool append = force_append || (!positioned && (status_flags & kOAppend) != 0);
     const LinuxAppendSection append_section(append);
 
@@ -488,6 +661,7 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         if (rc < 0)
             return FinishRegularIo(&guard, acquired, kEIO);
         const u64 written = static_cast<u64>(rc);
+        io_reconciler.actual = written;
         // Keep file mmaps coherent, by the node the write reached (a path
         // lookup now could already name another file).
         fs::PageCacheNoteBackingWrite(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
@@ -507,15 +681,12 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
 
     if (snapshot.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
     {
-        fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(snapshot.vfs_volume);
+        if (snapshot.vfs_volume != fs::duetfs::kBootHandleSentinel && snapshot.vfs_block_gen == 0u)
+            return FinishRegularIo(&guard, acquired, kEIO);
+        const fs::duetfs::Device dev =
+            fs::duetfs::DeviceForMountHandleForGeneration(snapshot.vfs_volume, snapshot.vfs_block_gen);
         if (dev.read == nullptr)
-        {
-            const char* sub = nullptr;
-            const fs::MountEntry* me = fs::VfsMountResolve(snapshot.path, &sub);
-            if (me == nullptr || me->fs_type != fs::FsType::DuetFs)
-                return FinishRegularIo(&guard, acquired, kEIO);
-            dev = fs::duetfs::DeviceForMountHandle(me->block_handle);
-        }
+            return FinishRegularIo(&guard, acquired, kEIO);
         // A retired node id may belong to another file now: never write it.
         if (fs::duetfs::DuetFsNodeGeneration(snapshot.vfs_volume, snapshot.first_cluster) != snapshot.vfs_generation)
             return FinishRegularIo(&guard, acquired, kEIO);
@@ -535,6 +706,7 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         if (st != fs::duetfs::kStatusOk)
             return FinishRegularIo(&guard, acquired, kEIO);
         const u64 written = static_cast<u64>(duet_written);
+        io_reconciler.actual = written;
         LinuxPageCacheNoteWrite(snapshot, offset, kbuf, written); // keep file mmaps coherent
         const u64 final_end = offset + written;
         core::LinuxFdRegularMetadataCommit commit{};
@@ -574,6 +746,7 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
             // another holder meanwhile can never redirect this write.
             entry.slot_pos = snapshot.vfs_object;
             entry.slot_gen = snapshot.vfs_generation;
+            entry.mount_incarnation = fat_live.mount_incarnation;
         }
         // GAP: the size check above, this overwrite and the Fat32AppendAtSlot
         // below run in separate volume-lock holds, so a truncate by another
@@ -642,6 +815,7 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         }
         if (count < 0)
         {
+            io_reconciler.actual = written;
             if (!positioned && !core::LinuxFdIoGuardSetOffset(&guard, offset + written))
                 return FinishRegularWrite(process, &guard, acquired, written, kEBADF);
             const i64 result = written != 0 ? static_cast<i64>(written) : kEIO;
@@ -650,6 +824,7 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         written += static_cast<u64>(count);
     }
 
+    io_reconciler.actual = written;
     LinuxPageCacheNoteWrite(noted, offset, kbuf, written); // keep file mmaps coherent
     const u64 final_end = offset + written;
     core::LinuxFdRegularMetadataCommit commit{};
@@ -1598,11 +1773,13 @@ i64 LinuxFlushFat32Volume(u32 volume_index)
 // Flush the block device under the DuetFS volume `block_handle`. The boot
 // volume is the RAM image in .bss: nothing to flush. A device without a flush
 // command (kBlockFlushUnsupported, a positive value) is not an error.
-i64 LinuxFlushDuetFsVolume(u32 block_handle)
+i64 LinuxFlushDuetFsVolume(u32 block_handle, u32 expected_block_gen = 0u)
 {
     if (block_handle == fs::duetfs::kBootHandleSentinel)
         return 0;
-    return (drivers::storage::BlockDeviceFlush(block_handle) >= 0) ? 0 : kEIO;
+    if (expected_block_gen == 0u)
+        return kEIO;
+    return (drivers::storage::BlockDeviceFlushForGeneration(block_handle, expected_block_gen) >= 0) ? 0 : kEIO;
 }
 
 // fsync on a directory fd. Create / rename / unlink metadata sits in the same
@@ -1623,7 +1800,7 @@ i64 LinuxFsyncDirectory(const core::Process* process, const core::Process::Linux
     if (mapped.backend == fs::VfsBackend::Fat32)
         return LinuxFlushFat32Volume(mapped.handle);
     if (mapped.backend == fs::VfsBackend::DuetFs)
-        return LinuxFlushDuetFsVolume(mapped.handle);
+        return LinuxFlushDuetFsVolume(mapped.handle, mapped.expected_block_generation);
     return 0;
 }
 
@@ -1691,7 +1868,7 @@ i64 LinuxFsyncAcquired(const core::Process* process, core::LinuxFdAcquired* acqu
     else if (kind == Kind::Fat32)
         rc = LinuxFlushFat32Volume(snap.vfs_volume);
     else if (kind == Kind::DuetFs)
-        rc = LinuxFlushDuetFsVolume(snap.vfs_volume);
+        rc = LinuxFlushDuetFsVolume(snap.vfs_volume, snap.vfs_block_gen);
     else
         rc = LinuxFsyncDirectory(process, snap);
     core::LinuxFdAcquiredRelease(acquired);

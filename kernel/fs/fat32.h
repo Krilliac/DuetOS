@@ -86,11 +86,18 @@ struct DirEntry
     // by other files, an empty file has none).
     u64 slot_pos;
     u64 slot_gen;
+    // Monotonic mount incarnation of the Volume this entry was resolved from
+    // (0 for unbound / stack-allocated test volumes). Validated under
+    // Fat32VolumeGuard so a recycled registry slot cannot redirect an in-flight
+    // read/write onto replacement media.
+    u64 mount_incarnation;
 };
 
 struct Volume
 {
     u32 block_handle;
+    u32 block_generation;  // BlockDeviceGeneration(block_handle) when mounted (0 = unbound test volume)
+    u64 mount_incarnation; // Monotonic non-zero incarnation for mounted registry slots (0 = unbound/empty)
     u32 bytes_per_sector;
     u32 sectors_per_cluster;
     u32 reserved_sectors;
@@ -157,6 +164,47 @@ bool Fat32VolumeIsReadOnly(const Volume* v);
 /// volume slot. On any failure (bad BPB, unsupported geometry, foreign
 /// volume, I/O error) returns false and logs a diagnostic.
 bool Fat32Probe(u32 block_handle, u32* out_index);
+
+/// Generation-checked sibling of `Fat32Probe`: requires `block_handle` to be
+/// live at `expected_generation` (non-zero) across the probe and adoption.
+/// Never evicts a live replacement mount when `expected_generation` is 0 or
+/// mismatches the live generation. Optionally returns the adopted volume's
+/// strictly monotonic `mount_incarnation` via `out_mount_incarnation`.
+bool Fat32ProbeForGeneration(u32 block_handle, u32 expected_generation, u32* out_index,
+                             u64* out_mount_incarnation = nullptr);
+
+/// Guarded read of `v`'s current `mount_incarnation` (0 if null or not live).
+u64 Fat32VolumeMountIncarnation(const Volume* v);
+
+/// Guarded identity check: true iff `v` is live and matches the exact
+/// `(expected_block_handle, expected_block_gen, expected_incarnation)` tuple.
+bool Fat32VolumeMatchesIdentity(const Volume* v, u32 expected_block_handle, u32 expected_block_gen,
+                                u64 expected_incarnation);
+
+/// Guarded entry-to-volume mount check: true iff `v` is live and `e` belongs
+/// to `v`'s current mount incarnation (rejects zero incarnation on mounted
+/// registry volumes even for slotless root entries).
+bool Fat32EntryMatchesLiveVolume(const Volume* v, const DirEntry& e);
+
+/// Recursive RAII guard pinning volume `v` under its per-volume mutex and
+/// verifying that `v` is live and still matches `(expected_block_handle,
+/// expected_block_gen, expected_incarnation)`. While held, neither
+/// Fat32ForgetVolume nor Fat32Probe can evict or reuse `v`'s registry slot.
+class Fat32PinnedVolumeGuard
+{
+  public:
+    Fat32PinnedVolumeGuard(const Volume* v, u32 expected_block_handle, u32 expected_block_gen,
+                           u64 expected_incarnation);
+    ~Fat32PinnedVolumeGuard();
+    bool Valid() const { return m_valid; }
+    Fat32PinnedVolumeGuard(const Fat32PinnedVolumeGuard&) = delete;
+    Fat32PinnedVolumeGuard& operator=(const Fat32PinnedVolumeGuard&) = delete;
+
+  private:
+    u32 m_slot;
+    bool m_owns;
+    bool m_valid;
+};
 
 /// Walk every currently registered block device (including GPT partition
 /// handles created by `gpt::GptProbeAllBlockDevices`) and call `Fat32Probe`
@@ -239,6 +287,24 @@ void Fat32EndBestEffort();
 [[nodiscard]] bool Fat32BeginBestEffortForVolume(const Volume* v, u64 timeout_ticks);
 void Fat32EndBestEffortForVolume(const Volume* v);
 
+/// Outcome of a watchdog-safe bounded acquisition of the selected ESP volume.
+enum class Fat32TryStatus : u8
+{
+    Ok = 0,   // Live writable ESP acquired; caller holds its per-volume mutex (release via Fat32EndBestEffortForVolume)
+    None = 1, // No live ESP selected (no lock held)
+    ReadOnly = 2, // Selected ESP is read-only (no lock held)
+    Busy = 3,     // Selected ESP's per-volume mutex timed out (no lock held; retry next beat)
+};
+
+/// Bounded, watchdog-safe ESP resolution + lock acquisition. Reads the
+/// seqlock selection snapshot without blocking, acquires ONLY the actual
+/// selected ESP slot's per-volume mutex with `timeout_ticks`, and revalidates
+/// its registry slot, block handle, generation, and writability while held.
+/// On `Fat32TryStatus::Ok`, `*out_vol` is non-null and the caller MUST pair
+/// with `Fat32EndBestEffortForVolume(*out_vol)`. On any other status `*out_vol`
+/// is nullptr and no lock is held.
+[[nodiscard]] Fat32TryStatus Fat32TryAcquireEspVolume(u64 timeout_ticks, const Volume** out_vol);
+
 /// Ticks a diagnostic writer should wait before giving up. Long enough to
 /// ride out ordinary contention, far short of any harness timeout.
 inline constexpr u64 kFat32BestEffortTicks = 50; // 0.5 s at 100 Hz
@@ -246,8 +312,14 @@ inline constexpr u64 kFat32BestEffortTicks = 50; // 0.5 s at 100 Hz
 /// Case-insensitive lookup for an 8.3 name in the volume's root
 /// snapshot. `name` is the human-form "HELLO.TXT" (as emitted by
 /// Fat32Probe into DirEntry.name), NOT the raw 11-byte spaced
-/// form. Returns nullptr on miss.
+/// form. Returns nullptr on miss. Prefer `Fat32FindInRootCopy` so callers
+/// never hold a raw pointer into mutable `v->root_entries[]` after guard exit.
 const DirEntry* Fat32FindInRoot(const Volume* v, const char* name);
+
+/// Guarded copy-out sibling of `Fat32FindInRoot`: copies the matched entry
+/// into caller-owned `*out` (stamping `out->mount_incarnation`) while holding
+/// `Fat32VolumeGuard`. Returns false on miss or if `v` is no longer live.
+bool Fat32FindInRootCopy(const Volume* v, const char* name, DirEntry* out);
 
 /// Multi-component path lookup. `path` is interpreted relative
 /// to the volume root; a leading '/' is tolerated. Components are
@@ -302,7 +374,9 @@ i64 Fat32ListDirWindow(const Volume* v, u32 first_cluster, u64 start_slot, DirEn
 /// incarnation (`dir_slot_pos`, `dir_gen`) must still resolve to a directory
 /// whose chain starts at `first_cluster`. `dir_slot_pos == 0` (the
 /// synthesized root entry has no slot): `dir_gen` must equal the volume's
-/// `block_handle`, so a volume index reused by another mount is refused.
+/// `mount_incarnation` (falling back to `block_handle` only for synthetic
+/// unbound test volumes with `mount_incarnation == 0`), so a reused volume
+/// index and block handle is refused.
 /// Returns -1 when the identity no longer holds, as well as on every
 /// Fat32ListDirWindow failure. Takes the volume lock.
 i64 Fat32ListDirWindowAtSlot(const Volume* v, u32 first_cluster, u64 dir_slot_pos, u64 dir_gen, u64 start_slot,
@@ -723,6 +797,12 @@ void Fat32DriverLockOwner(u64* tid_out, u64* acquire_rip_out);
 /// observed as `Fat32Volume(0)` by later boot/persistence paths.
 bool Fat32ForgetVolume(u32 block_handle);
 
+/// Generation-checked sibling of `Fat32ForgetVolume`: drops a mounted volume
+/// only when its `block_handle` AND captured `block_generation` match
+/// `(block_handle, expected_generation)` (`expected_generation != 0`). Never
+/// forgets a replacement disk that recycled `block_handle`.
+bool Fat32ForgetVolumeForGeneration(u32 block_handle, u32 expected_generation);
+
 /// Drop the foreign read-only volume at registry slot `index`. Refuses slot 0
 /// and any slot that is not `read_only`, returning false, so a foreign-mount
 /// teardown can never retract the RW system volume that shares its block
@@ -754,5 +834,10 @@ bool Fat32ForgetVolumeAt(u32 index);
 /// **DESTRUCTIVE.** Caller is responsible for the user-typed
 /// confirmation step before reaching here.
 bool Fat32Format(u32 block_handle, u64 partition_sector_count);
+
+/// Generation-checked sibling of `Fat32Format`: routes every format write
+/// through `BlockDeviceWriteForGeneration(..., expected_generation, ...)` and
+/// refuses if `expected_generation == 0` or the handle changed.
+bool Fat32FormatForGeneration(u32 block_handle, u32 expected_generation, u64 partition_sector_count);
 
 } // namespace duetos::fs::fat32

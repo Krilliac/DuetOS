@@ -77,7 +77,7 @@ extern "C"
     /// 0..5 are the prefix codes, 6 = NotPe32Plus,
     /// 7 = SectionAlignUnsup, 8 = FileAlignUnsup,
     /// 9 = SectionCountZero, 10 = OptHeaderOutOfBounds,
-    /// 11 = SectionOutOfBounds, 17 = ImageBaseOutOfRange).
+    /// 11 = SectionOutOfBounds, 16 = ImageBaseOutOfRange).
     ///
     /// The deeper data-directory walks (Imports / BaseReloc / TLS)
     /// still live in `kernel/loader/pe_loader.cpp` for now.

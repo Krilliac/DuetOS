@@ -124,6 +124,10 @@ Task* CurrentTask()
 {
     return nullptr;
 }
+u64 SchedLinuxSigBlocked(const Task*)
+{
+    return 0;
+}
 arch::TrapFrame* SchedFindUserTrapFrame(Task*)
 {
     return &g_parent_tf;
@@ -150,6 +154,13 @@ TaskCreateResult SchedCreateUser(TaskEntry, void* arg, const char*, core::Proces
     r.created = true;
     r.tid = 1;
     return r;
+}
+TaskCreateResult SchedCreateUserPrepared(TaskEntry entry, void* arg, const char* name, core::Process* proc,
+                                         TaskPrepareFn prepare, void* context)
+{
+    if (g_sched_create_result && prepare != nullptr)
+        prepare(nullptr, context);
+    return SchedCreateUser(entry, arg, name, proc);
 }
 } // namespace duetos::sched
 
@@ -566,6 +577,8 @@ struct LinuxCloneDesc
     u64 clear_child_tid_va;
     u64 child_settid_va;
 };
+
+void InitForkChildSignalState(sched::Task*, void*) {}
 
 [[noreturn]] void LinuxCloneEntry(void*)
 {

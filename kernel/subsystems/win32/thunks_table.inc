@@ -1503,7 +1503,8 @@
     {"kernel32.dll", "GetVolumeInformationA", kOffPinReturn1},
     {"kernel32.dll", "GetVolumeInformationW", kOffPinReturn1}, {"kernel32.dll", "MoveFileExA", kOffPinReturn1},
     {"kernel32.dll", "MoveFileExW", kOffPinReturn1}, {"kernel32.dll", "MoveFileA", kOffPinReturn1},
-    {"kernel32.dll", "ReadDirectoryChangesW", kOffPinReturn0},
+    // NOTE: ReadDirectoryChangesW is retired into kernel32.dll (backed by
+    // SYS_DIR_NOTIFY = 157; listed in thunk_retirement_wave1.inc).
     {"kernel32.dll", "DeviceIoControl", kOffPinReturn0}, // FALSE — not supported
     {"kernel32.dll", "SetFileTime", kOffPinReturn1}, {"kernel32.dll", "SetSystemTime", kOffPinReturn1},
     {"kernel32.dll", "SizeofResource", kOffPinReturn0}, {"kernel32.dll", "LoadResource", kOffPinReturn0},

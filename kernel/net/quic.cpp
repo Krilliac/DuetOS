@@ -1,4 +1,7 @@
-// GAP: codec + RFC 9001 Initial protection only; no caller, UDP transport, loss recovery, or TLS 1.3 handshake driver -- owner decision 12 (amendment A1) requires a real caller; follow-up lane L13b-quic-caller builds it
+// QUIC v1 wire codec and RFC 9001 Initial / Handshake / 1-RTT packet protection,
+// consumed by DNS-over-QUIC (kernel/net/doq.{h,cpp} behind kernel/net/name_resolver_kernel.cpp).
+// GAP: single-query client scope only — no 0-RTT early data, Retry token handling, key-phase
+// rotation, connection migration, congestion control, or server-side QUIC listener.
 
 #include "net/quic.h"
 
@@ -680,6 +683,33 @@ bool QuicDecodeFrame(const u8* buf, usize len, QuicFrame* out, usize* out_consum
         return true;
     }
 
+    if (frame_type == kQuicFrameResetStream)
+    {
+        if (!QuicDecodeVarInt(buf + off, len - off, &out->stream_id, &c))
+            return false;
+        off += c;
+        if (!QuicDecodeVarInt(buf + off, len - off, &out->error_code, &c))
+            return false;
+        off += c;
+        if (!QuicDecodeVarInt(buf + off, len - off, &out->final_size, &c))
+            return false;
+        off += c;
+        *out_consumed = off;
+        return true;
+    }
+
+    if (frame_type == kQuicFrameStopSending)
+    {
+        if (!QuicDecodeVarInt(buf + off, len - off, &out->stream_id, &c))
+            return false;
+        off += c;
+        if (!QuicDecodeVarInt(buf + off, len - off, &out->error_code, &c))
+            return false;
+        off += c;
+        *out_consumed = off;
+        return true;
+    }
+
     if (frame_type == kQuicFrameCrypto)
     {
         u64 data_len = 0;
@@ -693,6 +723,22 @@ bool QuicDecodeFrame(const u8* buf, usize len, QuicFrame* out, usize* out_consum
             return false;
         out->data = buf + off;
         out->data_len = static_cast<usize>(data_len);
+        off += out->data_len;
+        *out_consumed = off;
+        return true;
+    }
+
+    if (frame_type == kQuicFrameNewToken)
+    {
+        u64 tlen = 0;
+        if (!QuicDecodeVarInt(buf + off, len - off, &tlen, &c))
+            return false;
+        off += c;
+        // RFC 9000 §19.7: empty NEW_TOKEN is a FRAME_ENCODING_ERROR.
+        if (tlen == 0u || tlen > len - off)
+            return false;
+        out->data = buf + off;
+        out->data_len = static_cast<usize>(tlen);
         off += out->data_len;
         *out_consumed = off;
         return true;
@@ -738,11 +784,82 @@ bool QuicDecodeFrame(const u8* buf, usize len, QuicFrame* out, usize* out_consum
         return true;
     }
 
-    if (frame_type == kQuicFrameMaxData)
+    if (frame_type == kQuicFrameMaxData || frame_type == kQuicFrameDataBlocked)
     {
         if (!QuicDecodeVarInt(buf + off, len - off, &out->max_data, &c))
             return false;
         off += c;
+        *out_consumed = off;
+        return true;
+    }
+
+    if (frame_type == kQuicFrameMaxStreamData || frame_type == kQuicFrameStreamDataBlocked)
+    {
+        if (!QuicDecodeVarInt(buf + off, len - off, &out->stream_id, &c))
+            return false;
+        off += c;
+        if (!QuicDecodeVarInt(buf + off, len - off, &out->max_data, &c))
+            return false;
+        off += c;
+        *out_consumed = off;
+        return true;
+    }
+
+    if (frame_type == kQuicFrameMaxStreamsBidi || frame_type == kQuicFrameMaxStreamsUni ||
+        frame_type == kQuicFrameStreamsBlockedBidi || frame_type == kQuicFrameStreamsBlockedUni)
+    {
+        if (!QuicDecodeVarInt(buf + off, len - off, &out->max_streams, &c))
+            return false;
+        // RFC 9000 §19.11 / §19.14: stream limit MUST NOT exceed 2^60.
+        if (out->max_streams > (1ULL << 60))
+            return false;
+        off += c;
+        *out_consumed = off;
+        return true;
+    }
+
+    if (frame_type == kQuicFrameNewConnectionId)
+    {
+        if (!QuicDecodeVarInt(buf + off, len - off, &out->sequence_number, &c))
+            return false;
+        off += c;
+        if (!QuicDecodeVarInt(buf + off, len - off, &out->retire_prior_to, &c))
+            return false;
+        off += c;
+        // RFC 9000 §19.15: Retire Prior To MUST NOT exceed Sequence Number.
+        if (out->retire_prior_to > out->sequence_number)
+            return false;
+        if (len - off < 1u)
+            return false;
+        const u8 cid_len = buf[off++];
+        if (cid_len == 0u || cid_len > kQuicMaxCidLen)
+            return false;
+        if (len - off < static_cast<usize>(cid_len) + 16u)
+            return false;
+        out->new_cid.len = cid_len;
+        for (u8 i = 0; i < cid_len; ++i)
+            out->new_cid.bytes[i] = buf[off++];
+        for (u32 i = 0; i < 16u; ++i)
+            out->stateless_reset_token[i] = buf[off++];
+        *out_consumed = off;
+        return true;
+    }
+
+    if (frame_type == kQuicFrameRetireConnectionId)
+    {
+        if (!QuicDecodeVarInt(buf + off, len - off, &out->sequence_number, &c))
+            return false;
+        off += c;
+        *out_consumed = off;
+        return true;
+    }
+
+    if (frame_type == kQuicFramePathChallenge || frame_type == kQuicFramePathResponse)
+    {
+        if (len - off < 8u)
+            return false;
+        for (u32 i = 0; i < 8u; ++i)
+            out->path_data[i] = buf[off++];
         *out_consumed = off;
         return true;
     }
@@ -908,14 +1025,145 @@ bool QuicEncodeFrame(const QuicFrame& frame, u8* out, usize cap, usize* out_writ
         return true;
     }
 
-    if (frame.type == kQuicFrameMaxData)
+    if (frame.type == kQuicFrameResetStream)
     {
-        if (!QuicEncodeVarInt(kQuicFrameMaxData, out + off, cap - off, &w))
+        if (!QuicEncodeVarInt(kQuicFrameResetStream, out + off, cap - off, &w))
+            return false;
+        off += w;
+        if (!QuicEncodeVarInt(frame.stream_id, out + off, cap - off, &w))
+            return false;
+        off += w;
+        if (!QuicEncodeVarInt(frame.error_code, out + off, cap - off, &w))
+            return false;
+        off += w;
+        if (!QuicEncodeVarInt(frame.final_size, out + off, cap - off, &w))
+            return false;
+        off += w;
+        *out_written = off;
+        return true;
+    }
+
+    if (frame.type == kQuicFrameStopSending)
+    {
+        if (!QuicEncodeVarInt(kQuicFrameStopSending, out + off, cap - off, &w))
+            return false;
+        off += w;
+        if (!QuicEncodeVarInt(frame.stream_id, out + off, cap - off, &w))
+            return false;
+        off += w;
+        if (!QuicEncodeVarInt(frame.error_code, out + off, cap - off, &w))
+            return false;
+        off += w;
+        *out_written = off;
+        return true;
+    }
+
+    if (frame.type == kQuicFrameNewToken)
+    {
+        if (frame.data_len == 0 || frame.data == nullptr)
+            return false;
+        if (!QuicEncodeVarInt(kQuicFrameNewToken, out + off, cap - off, &w))
+            return false;
+        off += w;
+        if (!QuicEncodeVarInt(static_cast<u64>(frame.data_len), out + off, cap - off, &w))
+            return false;
+        off += w;
+        if (frame.data_len > cap - off)
+            return false;
+        CopyMem(out + off, frame.data, frame.data_len);
+        off += frame.data_len;
+        *out_written = off;
+        return true;
+    }
+
+    if (frame.type == kQuicFrameMaxData || frame.type == kQuicFrameDataBlocked)
+    {
+        if (!QuicEncodeVarInt(frame.type, out + off, cap - off, &w))
             return false;
         off += w;
         if (!QuicEncodeVarInt(frame.max_data, out + off, cap - off, &w))
             return false;
         off += w;
+        *out_written = off;
+        return true;
+    }
+
+    if (frame.type == kQuicFrameMaxStreamData || frame.type == kQuicFrameStreamDataBlocked)
+    {
+        if (!QuicEncodeVarInt(frame.type, out + off, cap - off, &w))
+            return false;
+        off += w;
+        if (!QuicEncodeVarInt(frame.stream_id, out + off, cap - off, &w))
+            return false;
+        off += w;
+        if (!QuicEncodeVarInt(frame.max_data, out + off, cap - off, &w))
+            return false;
+        off += w;
+        *out_written = off;
+        return true;
+    }
+
+    if (frame.type == kQuicFrameMaxStreamsBidi || frame.type == kQuicFrameMaxStreamsUni ||
+        frame.type == kQuicFrameStreamsBlockedBidi || frame.type == kQuicFrameStreamsBlockedUni)
+    {
+        if (frame.max_streams > (1ULL << 60))
+            return false;
+        if (!QuicEncodeVarInt(frame.type, out + off, cap - off, &w))
+            return false;
+        off += w;
+        if (!QuicEncodeVarInt(frame.max_streams, out + off, cap - off, &w))
+            return false;
+        off += w;
+        *out_written = off;
+        return true;
+    }
+
+    if (frame.type == kQuicFrameNewConnectionId)
+    {
+        if (frame.retire_prior_to > frame.sequence_number || frame.new_cid.len == 0 ||
+            frame.new_cid.len > kQuicMaxCidLen)
+            return false;
+        if (!QuicEncodeVarInt(kQuicFrameNewConnectionId, out + off, cap - off, &w))
+            return false;
+        off += w;
+        if (!QuicEncodeVarInt(frame.sequence_number, out + off, cap - off, &w))
+            return false;
+        off += w;
+        if (!QuicEncodeVarInt(frame.retire_prior_to, out + off, cap - off, &w))
+            return false;
+        off += w;
+        if (cap - off < 1u + static_cast<usize>(frame.new_cid.len) + 16u)
+            return false;
+        out[off++] = frame.new_cid.len;
+        CopyMem(out + off, frame.new_cid.bytes, frame.new_cid.len);
+        off += frame.new_cid.len;
+        CopyMem(out + off, frame.stateless_reset_token, 16u);
+        off += 16u;
+        *out_written = off;
+        return true;
+    }
+
+    if (frame.type == kQuicFrameRetireConnectionId)
+    {
+        if (!QuicEncodeVarInt(kQuicFrameRetireConnectionId, out + off, cap - off, &w))
+            return false;
+        off += w;
+        if (!QuicEncodeVarInt(frame.sequence_number, out + off, cap - off, &w))
+            return false;
+        off += w;
+        *out_written = off;
+        return true;
+    }
+
+    if (frame.type == kQuicFramePathChallenge || frame.type == kQuicFramePathResponse)
+    {
+        if (!QuicEncodeVarInt(frame.type, out + off, cap - off, &w))
+            return false;
+        off += w;
+        if (cap - off < 8u)
+            return false;
+        CopyMem(out + off, frame.path_data, 8u);
+        off += 8u;
         *out_written = off;
         return true;
     }
@@ -1283,21 +1531,42 @@ bool QuicDerivePacketKeys(const u8 secret[kQuicSecretLen], QuicPacketKeys* out_k
 
 bool QuicDeriveInitialSecrets(const u8* dcid, usize dcid_len, QuicInitialSecrets* out)
 {
-    if (out == nullptr || dcid_len > kQuicMaxCidLen || (dcid == nullptr && dcid_len > 0))
+    if (out == nullptr)
         return false;
+    if (dcid_len > kQuicMaxCidLen || (dcid == nullptr && dcid_len > 0))
+    {
+        QuicWipeInitialSecrets(out);
+        return false;
+    }
 
-    crypto::HkdfSha256Extract(kQuicV1InitialSalt, kQuicInitialSaltLen, dcid, static_cast<u32>(dcid_len),
-                              out->initial_secret);
+    if (!crypto::HkdfSha256Extract(kQuicV1InitialSalt, kQuicInitialSaltLen, dcid, static_cast<u32>(dcid_len),
+                                   out->initial_secret))
+    {
+        QuicWipeInitialSecrets(out);
+        return false;
+    }
 
     if (!QuicHkdfExpandLabel(out->initial_secret, "client in", out->client_initial_secret, kQuicSecretLen))
+    {
+        QuicWipeInitialSecrets(out);
         return false;
+    }
     if (!QuicHkdfExpandLabel(out->initial_secret, "server in", out->server_initial_secret, kQuicSecretLen))
+    {
+        QuicWipeInitialSecrets(out);
         return false;
+    }
 
     if (!QuicDerivePacketKeys(out->client_initial_secret, &out->client))
+    {
+        QuicWipeInitialSecrets(out);
         return false;
+    }
     if (!QuicDerivePacketKeys(out->server_initial_secret, &out->server))
+    {
+        QuicWipeInitialSecrets(out);
         return false;
+    }
 
     return true;
 }
@@ -1397,15 +1666,18 @@ bool QuicProtectHeader(const QuicPacketKeys& keys, u8* packet, usize packet_len,
     return true;
 }
 
-bool QuicProtectInitialPacket(const QuicPacketKeys& keys, const QuicLongHeader& hdr, u64 packet_number, u8 pn_len,
-                              const u8* plaintext, usize plaintext_len, u8* out_packet, usize out_cap,
-                              usize* out_packet_len)
+namespace
+{
+
+bool ProtectLongPacketImpl(QuicPacketType expected_type, const QuicPacketKeys& keys, const QuicLongHeader& hdr,
+                           u64 packet_number, u8 pn_len, const u8* plaintext, usize plaintext_len, u8* out_packet,
+                           usize out_cap, usize* out_packet_len)
 {
     if (out_packet == nullptr || out_packet_len == nullptr)
         return false;
     if (plaintext == nullptr && plaintext_len > 0)
         return false;
-    if (hdr.type != QuicPacketType::Initial || hdr.version != kQuicVersion1)
+    if (hdr.type != expected_type || hdr.version != kQuicVersion1)
         return false;
     if (pn_len < 1u || pn_len > 4u)
         return false;
@@ -1456,10 +1728,12 @@ bool QuicProtectInitialPacket(const QuicPacketKeys& keys, const QuicLongHeader& 
     return true;
 }
 
-bool QuicUnprotectInitialPacket(const QuicPacketKeys& keys, const u8* packet, usize packet_len, u64 largest_pn,
-                                QuicLongHeader* out_hdr, u64* out_packet_number, u8* out_plaintext, usize out_cap,
-                                usize* out_plaintext_len)
+bool UnprotectLongPacketImpl(QuicPacketType expected_type, const QuicPacketKeys& keys, const u8* packet,
+                             usize packet_len, u64 largest_pn, QuicLongHeader* out_hdr, u64* out_packet_number,
+                             u8* out_plaintext, usize out_cap, usize* out_plaintext_len, bool* out_protocol_violation)
 {
+    if (out_protocol_violation != nullptr)
+        *out_protocol_violation = false;
     if (packet == nullptr || out_hdr == nullptr || out_packet_number == nullptr || out_plaintext == nullptr ||
         out_plaintext_len == nullptr)
         return false;
@@ -1468,7 +1742,7 @@ bool QuicUnprotectInitialPacket(const QuicPacketKeys& keys, const u8* packet, us
     usize hdr_len = 0;
     if (!QuicParseLongHeader(packet, packet_len, &hdr, &hdr_len))
         return false;
-    if (hdr.type != QuicPacketType::Initial || hdr.version != kQuicVersion1)
+    if (hdr.type != expected_type || hdr.version != kQuicVersion1)
         return false;
 
     const usize pn_offset = hdr.pn_offset;
@@ -1523,9 +1797,187 @@ bool QuicUnprotectInitialPacket(const QuicPacketKeys& keys, const u8* packet, us
 
     // RFC 9001 §5.4.1 / RFC 9000 §17.2: check reserved bits only after AEAD verification.
     if ((hdr_scratch[0] & 0x0Cu) != 0)
+    {
+        crypto::VolatileZero(out_plaintext, ct_len);
+        if (out_protocol_violation != nullptr)
+            *out_protocol_violation = true;
         return false;
+    }
 
     hdr.first_byte = hdr_scratch[0];
+    hdr.pn_len = pn_len;
+    *out_hdr = hdr;
+    *out_packet_number = full_pn;
+    *out_plaintext_len = ct_len;
+    return true;
+}
+
+} // namespace
+
+bool QuicProtectInitialPacket(const QuicPacketKeys& keys, const QuicLongHeader& hdr, u64 packet_number, u8 pn_len,
+                              const u8* plaintext, usize plaintext_len, u8* out_packet, usize out_cap,
+                              usize* out_packet_len)
+{
+    return ProtectLongPacketImpl(QuicPacketType::Initial, keys, hdr, packet_number, pn_len, plaintext, plaintext_len,
+                                 out_packet, out_cap, out_packet_len);
+}
+
+bool QuicUnprotectInitialPacket(const QuicPacketKeys& keys, const u8* packet, usize packet_len, u64 largest_pn,
+                                QuicLongHeader* out_hdr, u64* out_packet_number, u8* out_plaintext, usize out_cap,
+                                usize* out_plaintext_len, bool* out_protocol_violation)
+{
+    return UnprotectLongPacketImpl(QuicPacketType::Initial, keys, packet, packet_len, largest_pn, out_hdr,
+                                   out_packet_number, out_plaintext, out_cap, out_plaintext_len,
+                                   out_protocol_violation);
+}
+
+bool QuicProtectHandshakePacket(const QuicPacketKeys& keys, const QuicLongHeader& hdr, u64 packet_number, u8 pn_len,
+                                const u8* plaintext, usize plaintext_len, u8* out_packet, usize out_cap,
+                                usize* out_packet_len)
+{
+    return ProtectLongPacketImpl(QuicPacketType::Handshake, keys, hdr, packet_number, pn_len, plaintext, plaintext_len,
+                                 out_packet, out_cap, out_packet_len);
+}
+
+bool QuicUnprotectHandshakePacket(const QuicPacketKeys& keys, const u8* packet, usize packet_len, u64 largest_pn,
+                                  QuicLongHeader* out_hdr, u64* out_packet_number, u8* out_plaintext, usize out_cap,
+                                  usize* out_plaintext_len, bool* out_protocol_violation)
+{
+    return UnprotectLongPacketImpl(QuicPacketType::Handshake, keys, packet, packet_len, largest_pn, out_hdr,
+                                   out_packet_number, out_plaintext, out_cap, out_plaintext_len,
+                                   out_protocol_violation);
+}
+
+bool QuicProtectShortPacket(const QuicPacketKeys& keys, const QuicShortHeader& hdr, u64 packet_number, u8 pn_len,
+                            const u8* plaintext, usize plaintext_len, u8* out_packet, usize out_cap,
+                            usize* out_packet_len)
+{
+    if (out_packet == nullptr || out_packet_len == nullptr)
+        return false;
+    if (plaintext == nullptr && plaintext_len > 0)
+        return false;
+    if (pn_len < 1u || pn_len > 4u || hdr.dcid.len > kQuicMaxCidLen)
+        return false;
+    if (plaintext_len > 0x7FFFFFFFu)
+        return false;
+
+    const usize payload_len = static_cast<usize>(pn_len) + plaintext_len + kQuicAeadTagLen;
+    if (payload_len < 4u + kQuicHpSampleLen)
+        return false;
+
+    QuicShortHeader wire_hdr = hdr;
+    wire_hdr.pn_len = pn_len;
+
+    usize hdr_len = 0;
+    if (!QuicBuildShortHeader(wire_hdr, out_packet, out_cap, &hdr_len))
+        return false;
+    if (payload_len > out_cap - hdr_len)
+        return false;
+
+    const usize pn_offset = hdr_len;
+    for (u8 i = 0; i < pn_len; ++i)
+    {
+        const u32 shift = static_cast<u32>(pn_len - 1u - i) * 8u;
+        out_packet[pn_offset + i] = static_cast<u8>((packet_number >> shift) & 0xFFu);
+    }
+
+    const usize aad_len = pn_offset + pn_len;
+    u8 nonce[kQuicIvLen] = {};
+    crypto::ScopeWipe wipe_nonce{nonce, sizeof(nonce)};
+    BuildAeadNonce(keys.iv, packet_number, nonce);
+
+    u8* ct_dst = out_packet + aad_len;
+    u8* tag_dst = ct_dst + plaintext_len;
+    const u8 dummy = 0;
+    if (!crypto::AesGcm128Encrypt(keys.key, nonce, out_packet, static_cast<u32>(aad_len),
+                                  plaintext_len > 0 ? plaintext : &dummy, static_cast<u32>(plaintext_len), ct_dst,
+                                  tag_dst))
+        return false;
+
+    const usize total_len = hdr_len + payload_len;
+    if (!QuicProtectHeader(keys, out_packet, total_len, pn_offset))
+        return false;
+
+    *out_packet_len = total_len;
+    return true;
+}
+
+bool QuicUnprotectShortPacket(const QuicPacketKeys& keys, u8 dcid_len, const u8* packet, usize packet_len,
+                              u64 largest_pn, QuicShortHeader* out_hdr, u64* out_packet_number, u8* out_plaintext,
+                              usize out_cap, usize* out_plaintext_len, bool* out_protocol_violation)
+{
+    if (out_protocol_violation != nullptr)
+        *out_protocol_violation = false;
+    if (packet == nullptr || out_hdr == nullptr || out_packet_number == nullptr || out_plaintext == nullptr ||
+        out_plaintext_len == nullptr)
+        return false;
+
+    QuicShortHeader hdr{};
+    usize hdr_len = 0;
+    if (!QuicParseShortHeader(packet, packet_len, dcid_len, &hdr, &hdr_len))
+        return false;
+
+    const usize pn_offset = hdr.pn_offset;
+    if (packet_len - pn_offset < 4u + kQuicHpSampleLen)
+        return false;
+
+    // Max Short Header before PN is 1 + kQuicMaxCidLen(20) = 21 bytes; +4 PN bytes = 25 <= 32.
+    constexpr usize kShortScratchCap = 32u;
+    if (pn_offset + 4u > kShortScratchCap)
+        return false;
+    u8 hdr_scratch[kShortScratchCap] = {};
+    crypto::ScopeWipe wipe_scratch{hdr_scratch, sizeof(hdr_scratch)};
+    CopyMem(hdr_scratch, packet, pn_offset + 4u);
+
+    u8 mask[5] = {};
+    crypto::ScopeWipe wipe_mask{mask, sizeof(mask)};
+    if (!QuicComputeHeaderProtectionMask(keys.hp, packet + pn_offset + 4u, mask))
+        return false;
+
+    // RFC 9001 §5.4.1: Short Header masks low 5 bits (reserved 0x18 + key_phase 0x04 + pn_len 0x03).
+    hdr_scratch[0] = static_cast<u8>(hdr_scratch[0] ^ (mask[0] & 0x1Fu));
+
+    const u8 pn_len = static_cast<u8>((hdr_scratch[0] & 0x03u) + 1u);
+    const usize body_len = packet_len - pn_offset;
+    if (body_len < static_cast<usize>(pn_len) + kQuicAeadTagLen)
+        return false;
+
+    u32 truncated_pn = 0;
+    for (u8 i = 0; i < pn_len; ++i)
+    {
+        hdr_scratch[pn_offset + i] = static_cast<u8>(hdr_scratch[pn_offset + i] ^ mask[1u + i]);
+        truncated_pn = (truncated_pn << 8) | static_cast<u32>(hdr_scratch[pn_offset + i]);
+    }
+
+    const u64 full_pn = QuicDecodePacketNumber(largest_pn, truncated_pn, static_cast<u8>(pn_len * 8u));
+
+    const usize aad_len = pn_offset + pn_len;
+    const usize ct_len = body_len - pn_len - kQuicAeadTagLen;
+    if (ct_len > out_cap || ct_len > 0x7FFFFFFFu)
+        return false;
+
+    u8 nonce[kQuicIvLen] = {};
+    crypto::ScopeWipe wipe_nonce{nonce, sizeof(nonce)};
+    BuildAeadNonce(keys.iv, full_pn, nonce);
+
+    const u8* ct_ptr = packet + aad_len;
+    const u8* tag_ptr = ct_ptr + ct_len;
+    if (!crypto::AesGcm128Decrypt(keys.key, nonce, hdr_scratch, static_cast<u32>(aad_len), ct_ptr,
+                                  static_cast<u32>(ct_len), tag_ptr, out_plaintext))
+        return false;
+
+    // RFC 9001 §5.4.1 / RFC 9000 §17.3.1: check reserved bits strictly after AEAD verification.
+    if ((hdr_scratch[0] & 0x18u) != 0)
+    {
+        crypto::VolatileZero(out_plaintext, ct_len);
+        if (out_protocol_violation != nullptr)
+            *out_protocol_violation = true;
+        return false;
+    }
+
+    hdr.first_byte = hdr_scratch[0];
+    hdr.spin_bit = ((hdr_scratch[0] & 0x20u) != 0);
+    hdr.key_phase = ((hdr_scratch[0] & 0x04u) != 0);
     hdr.pn_len = pn_len;
     *out_hdr = hdr;
     *out_packet_number = full_pn;

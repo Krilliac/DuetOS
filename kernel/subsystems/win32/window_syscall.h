@@ -46,6 +46,7 @@ void DoWinMsgBox(arch::TrapFrame* frame);
 void DoWinPeekMsg(arch::TrapFrame* frame);
 void DoWinGetMsg(arch::TrapFrame* frame);
 void DoWinPostMsg(arch::TrapFrame* frame);
+void DoWinSendMsg(arch::TrapFrame* frame);
 
 void DoGdiFillRect(arch::TrapFrame* frame);
 void DoGdiTextOut(arch::TrapFrame* frame);

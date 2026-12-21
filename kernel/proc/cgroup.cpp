@@ -77,7 +77,12 @@ class CgroupLockGuard
     CgroupLock& m_lock;
 };
 #else
-constinit sync::SpinLock g_cgroup_lock = {};
+constinit sync::SpinLock g_cgroup_lock = {
+    .next_ticket = 0u,
+    .now_serving = 0u,
+    .owner_cpu = 0xFFFFFFFFu,
+    .class_id = sync::kLockClassCgroup,
+};
 using CgroupLockGuard = sync::SpinLockGuard;
 #endif
 
@@ -773,6 +778,12 @@ CgroupStatus CgroupTableSetCpuMax(CgroupTable* table, u32 cgroup_id, u64 quota_u
     {
         return CgroupStatus::InvalidArg;
     }
+    // Linux cpu.max: period 1ms..1s, finite quota >= 1ms (bounds the
+    // return-to-user park in SchedCgroupCpuThrottleCheckpoint).
+    if (period_us < 1000u || period_us > 1000000u || (quota_us != kCgroupUnlimitedCpuQuota && quota_us < 1000u))
+    {
+        return CgroupStatus::InvalidArg;
+    }
     if (!IsValidActiveNode(table, cgroup_id))
     {
         return CgroupStatus::NotFound;
@@ -1337,6 +1348,38 @@ CgroupStatus CgroupTableUnchargePidMemory(CgroupTable* table, u32 pid, u64 bytes
     return st;
 }
 
+CgroupStatus CgroupTableUnchargePidMemoryClamped(CgroupTable* table, u32 pid, u64 bytes, u64* out_uncharged)
+{
+    if (out_uncharged != nullptr)
+    {
+        *out_uncharged = 0u;
+    }
+    if (table == nullptr || !table->initialized || pid == 0u)
+    {
+        return CgroupStatus::InvalidArg;
+    }
+    const u32 slot = FindPidSlot(table, pid);
+    if (slot == kCgroupMaxPids)
+    {
+        return CgroupStatus::NotFound;
+    }
+    const u64 actual = MinU64(bytes, table->pids[slot].memory_bytes);
+    if (actual == 0u)
+    {
+        return CgroupStatus::Ok;
+    }
+    const CgroupStatus st = CgroupTableUnchargeMemory(table, table->pids[slot].cgroup_id, actual);
+    if (st == CgroupStatus::Ok)
+    {
+        table->pids[slot].memory_bytes -= actual;
+        if (out_uncharged != nullptr)
+        {
+            *out_uncharged = actual;
+        }
+    }
+    return st;
+}
+
 CgroupStatus CgroupTableChargeCpu(CgroupTable* table, u32 cgroup_id, u64 delta_us, u64 now_us)
 {
     if (!IsValidActiveNode(table, cgroup_id))
@@ -1566,11 +1609,36 @@ CgroupStatus CgroupSetCpuMax(u32 cgroup_id, u64 quota_us, u64 period_us, u64 bur
     return CgroupTableSetCpuMax(&g_cgroup_table, cgroup_id, quota_us, period_us, burst_us);
 }
 
+namespace
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+volatile long g_cpu_accounting_armed = 0;
+#else
+constinit u32 g_cpu_accounting_armed = 0u;
+#endif
+
+// Caller holds g_cgroup_lock. Latched, never cleared.
+void ArmCpuAccountingIfAttachedLocked()
+{
+    if (g_cgroup_table.stats.active_pids == 0u)
+    {
+        return;
+    }
+#if defined(_MSC_VER) && !defined(__clang__)
+    (void)_InterlockedExchange(&g_cpu_accounting_armed, 1L);
+#else
+    __atomic_store_n(&g_cpu_accounting_armed, 1u, __ATOMIC_RELEASE);
+#endif
+}
+} // namespace
+
 CgroupStatus CgroupAttachPid(u32 cgroup_id, u32 pid)
 {
     CgroupLockGuard guard(g_cgroup_lock);
     EnsureGlobalInitLocked();
-    return CgroupTableAttachPid(&g_cgroup_table, cgroup_id, pid);
+    const CgroupStatus st = CgroupTableAttachPid(&g_cgroup_table, cgroup_id, pid);
+    ArmCpuAccountingIfAttachedLocked();
+    return st;
 }
 
 bool CgroupCanForkPid(u32 parent_pid)
@@ -1584,7 +1652,9 @@ CgroupStatus CgroupForkPid(u32 parent_pid, u32 child_pid)
 {
     CgroupLockGuard guard(g_cgroup_lock);
     EnsureGlobalInitLocked();
-    return CgroupTableForkPid(&g_cgroup_table, parent_pid, child_pid);
+    const CgroupStatus st = CgroupTableForkPid(&g_cgroup_table, parent_pid, child_pid);
+    ArmCpuAccountingIfAttachedLocked();
+    return st;
 }
 
 CgroupStatus CgroupDetachPid(u32 pid)
@@ -1598,7 +1668,9 @@ CgroupStatus CgroupMigratePid(u32 pid, u32 dst_cgroup_id)
 {
     CgroupLockGuard guard(g_cgroup_lock);
     EnsureGlobalInitLocked();
-    return CgroupTableMigratePid(&g_cgroup_table, pid, dst_cgroup_id);
+    const CgroupStatus st = CgroupTableMigratePid(&g_cgroup_table, pid, dst_cgroup_id);
+    ArmCpuAccountingIfAttachedLocked();
+    return st;
 }
 
 u32 CgroupLookupPid(u32 pid)
@@ -1650,16 +1722,107 @@ CgroupStatus CgroupUnchargePidMemory(u32 pid, u64 bytes)
     return CgroupTableUnchargePidMemory(&g_cgroup_table, pid, bytes);
 }
 
-// GAP: cpu.max / cpu.weight are configured and accounted here but the
-// scheduler never charges ticks or skips throttled cgroups in pick-next (no
-// caller outside the self-tests) — revisit with a CFS-style bandwidth design
-// for the per-CPU MLFQ (tick-path lock cost, throttled-task parking, period
-// replenish timer).
+CgroupStatus CgroupUnchargePidMemoryClamped(u32 pid, u64 bytes, u64* out_uncharged)
+{
+    CgroupLockGuard guard(g_cgroup_lock);
+    EnsureGlobalInitLocked();
+    return CgroupTableUnchargePidMemoryClamped(&g_cgroup_table, pid, bytes, out_uncharged);
+}
+
+// GAP: cpu.weight is stored and reported (EffectiveCpuSharePpm) but the
+// per-CPU MLFQ has no proportional-share pick — revisit with a CFS-style
+// weighted vruntime design. cpu.max IS enforced: the scheduler tick charges
+// CgroupChargePidCpu and a throttled task parks at its next return to ring 3
+// (sched::SchedCgroupCpuThrottleCheckpoint) until CgroupPidCpuResumeUs.
 CgroupStatus CgroupChargeCpu(u32 cgroup_id, u64 delta_us, u64 now_us)
 {
     CgroupLockGuard guard(g_cgroup_lock);
     EnsureGlobalInitLocked();
     return CgroupTableChargeCpu(&g_cgroup_table, cgroup_id, delta_us, now_us);
+}
+
+CgroupStatus CgroupTableChargePidCpu(CgroupTable* table, u32 pid, u64 delta_us, u64 now_us)
+{
+    if (table == nullptr || pid == 0u)
+    {
+        return CgroupStatus::InvalidArg;
+    }
+    // GAP: linear pid lookup on every tick while armed — revisit with a cgroup
+    // id cached on the Process, kept coherent by attach/migrate/detach.
+    const u32 cgroup_id = CgroupTableLookupPid(table, pid);
+    if (cgroup_id == kCgroupInvalidId)
+    {
+        return CgroupStatus::NotFound;
+    }
+    const CgroupStatus st = CgroupTableChargeCpu(table, cgroup_id, delta_us, now_us);
+    if (st == CgroupStatus::Ok && CgroupTableIsCpuThrottled(table, cgroup_id, now_us))
+    {
+        return CgroupStatus::CpuThrottled;
+    }
+    return st;
+}
+
+u64 CgroupTablePidCpuResumeUs(CgroupTable* table, u32 pid, u64 now_us)
+{
+    if (table == nullptr || pid == 0u)
+    {
+        return 0u;
+    }
+    const u32 cgroup_id = CgroupTableLookupPid(table, pid);
+    if (cgroup_id == kCgroupInvalidId || !CgroupTableIsCpuThrottled(table, cgroup_id, now_us))
+    {
+        return 0u;
+    }
+    u64 resume_us = now_us;
+    u32 cur = cgroup_id;
+    for (u32 hop = 0u; hop <= kCgroupMaxDepth && cur < kCgroupMaxNodes; ++hop)
+    {
+        const CgroupNode& node = table->nodes[cur];
+        if (!node.in_use)
+        {
+            break;
+        }
+        if (node.cpu_throttled && node.cpu_period_us != 0u)
+        {
+            const u64 period_end = (node.cpu_period_start_us > ~u64{0} - node.cpu_period_us)
+                                       ? ~u64{0}
+                                       : node.cpu_period_start_us + node.cpu_period_us;
+            if (period_end > resume_us)
+            {
+                resume_us = period_end;
+            }
+        }
+        if (cur == kCgroupRootId)
+        {
+            break;
+        }
+        cur = node.parent_id;
+    }
+    // Throttled must never read as "not throttled" (0) or as "now".
+    return (resume_us > now_us) ? resume_us : ((now_us < ~u64{0}) ? (now_us + 1u) : ~u64{0});
+}
+
+CgroupStatus CgroupChargePidCpu(u32 pid, u64 delta_us, u64 now_us)
+{
+    CgroupLockGuard guard(g_cgroup_lock);
+    EnsureGlobalInitLocked();
+    return CgroupTableChargePidCpu(&g_cgroup_table, pid, delta_us, now_us);
+}
+
+u64 CgroupPidCpuResumeUs(u32 pid, u64 now_us)
+{
+    CgroupLockGuard guard(g_cgroup_lock);
+    EnsureGlobalInitLocked();
+    return CgroupTablePidCpuResumeUs(&g_cgroup_table, pid, now_us);
+}
+
+bool CgroupCpuAccountingArmed()
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    return _InterlockedCompareExchange(&g_cpu_accounting_armed, 0L, 0L) != 0L;
+#else
+    return __atomic_load_n(&g_cpu_accounting_armed, __ATOMIC_ACQUIRE) != 0u;
+#endif
 }
 
 bool CgroupIsCpuThrottled(u32 cgroup_id, u64 now_us)
@@ -1710,7 +1873,10 @@ i64 CgroupWithDefaultTableLocked(CgroupTableVisitorFn fn, void* ctx)
     }
     CgroupLockGuard guard(g_cgroup_lock);
     EnsureGlobalInitLocked();
-    return fn(&g_cgroup_table, ctx);
+    const i64 rc = fn(&g_cgroup_table, ctx);
+    // The /sys/fs/cgroup bridge attaches/migrates through this visitor.
+    ArmCpuAccountingIfAttachedLocked();
+    return rc;
 }
 
 // ===========================================================================

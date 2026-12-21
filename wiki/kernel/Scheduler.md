@@ -429,15 +429,27 @@ must transition `Ready` and re-enqueue.
   with affinity pins (cache on CPU A, unmap on B, barrier on A, remap on
   B, read on A) and fails with `[tlb-migrate]` if the old barrier comes
   back.
-- **MLFQ bands with behavioral aging and Bounded Priority Inheritance.** Four
-  bands derived from `win32_priority_class` (`kernel/sched/mlfq_policy.h`) plus
-  Wave 6 CPU-burn decay / interactive wake boost / starvation aging sweeps, and
-  Wave 7 Bounded Priority Inheritance on `sched::Mutex` (`kernel/sched/pi_policy.h`,
+- **MLFQ bands with behavioral aging, Bounded Priority Inheritance, Linux RT
+  ordering, and cgroup `cpu.max` enforcement.** Four bands derived from
+  `win32_priority_class` (`kernel/sched/mlfq_policy.h`) plus Wave 6 CPU-burn
+  decay / interactive wake boost / starvation aging sweeps, and Wave 7 Bounded
+  Priority Inheritance on `sched::Mutex` (`kernel/sched/pi_policy.h`,
   transitive lock chains capped at `kPiMaxChainDepth = 8`, cycle termination,
   multi-mutex max-waiter tracking, decay suppression while PI-boosted,
-  `[sched-pi-selftest] PASS`, `tests/host/test_sched_pi.cpp`). Placement still
-  uses aggregate runqueue length, and `kLowBandEscapeValve = 8` prevents global
-  starvation across runnable tasks.
+  `[sched-pi-selftest] PASS`, `tests/host/test_sched_pi.cpp`). Inside band 0
+  (`kSchedBandHigh`), Linux `SCHED_FIFO`/`SCHED_RR` tasks (`1..99`) sort
+  descending by effective `rt::RtOrderKey` (`kernel/sched/rt_policy.h`,
+  `RunqInsertBandLocked`) behind kernel-only tasks (key `100`), with PI
+  RT-key inheritance (`ComputeTaskPiRtKeyLocked`), a per-CPU 950 ms / 1000 ms
+  RT runtime budget (`g_cpu_rt_budget`), `SCHED_RR` quantum rotation, and
+  preempted-`SCHED_FIFO` head re-queue (`[sched-rt-order-selftest] PASS`,
+  `tests/host/test_sched_rt_order_l11.cpp`). Cgroup `cpu.max` charges running
+  processes per tick (`ChargeCgroupCpuTick`, gated by
+  `CgroupCpuAccountingArmed`) and parks throttled processes at return-to-ring-3
+  checkpoints (`SchedCgroupCpuThrottleCheckpoint`). Placement still uses
+  aggregate runqueue length (no cross-CPU RT push/pull migration), and
+  `kLowBandEscapeValve = 8` prevents global starvation across non-RT runnable
+  tasks.
 - **No userland scheduling specifics in the core yet.** Ring 3 entry
   added TSS + IST stacks and CR3 swap on context switch where the
   target task's `AddressSpace` differs.

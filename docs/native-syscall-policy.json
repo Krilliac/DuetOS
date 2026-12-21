@@ -2354,9 +2354,9 @@
         "rationale": "No handle argument is declared by the migrated ABI documentation.",
         "rights": []
       },
-      "returns": "Legacy documentation does not state the return contract.",
+      "returns": "2 (kWinGetMsgInboundSend / DUET_WIN_GET_MSG_INBOUND_SEND) when an inbound cross-task SendMessage is pending (output slot untouched; caller drains SYS_WIN_SEND_MSG OP_PUMP_INBOUND and retries); 1 for a regular message; 0 for WM_QUIT; u64(-1) on bad user pointer.",
       "status": "implemented",
-      "summary": "SYS_WIN_GET_MSG — blocking dequeue of one pending message. rdi = user pointer to a 4×u64 output slot (same layout as PEEK_MSG). rsi = HWND filter (biased) — 0 = any. rax = 1 for a regular message, 0 if the message was WM_QUIT (caller breaks its message loop), u64(-1) on bad user pointer. v0 implementation polls + SchedSleepTicks(1) when the queue is empty — 10 ms latency to an incoming message. Ba",
+      "summary": "SYS_WIN_GET_MSG — blocking dequeue of one pending message (or early wake with rax=2 / kWinGetMsgInboundSend when a cross-task SendMessage is queued for the calling task). rdi = user pointer to a 4×u64 output slot; rsi = HWND filter (0 = any). Backs Win32 GetMessageA / GetMessageW.",
       "trace": {
         "category": "graphics",
         "sensitive": false
@@ -5998,7 +5998,7 @@
           "register": "rsi"
         },
         {
-          "description": "u8 watch_subtree (only the parent-of-path level is honoured in v0",
+          "description": "u8 watch_subtree (0 = immediate children only; non-zero = component-bounded descendants formatted with '\\\\' separators)",
           "kind": "scalar",
           "register": "rdx"
         },
@@ -6033,7 +6033,7 @@
       },
       "returns": "bytes written or -1 on bad handle / overrun",
       "status": "implemented",
-      "summary": "SYS_DIR_NOTIFY — backs NtNotifyChangeDirectoryFile. rdi = HANDLE  (must be a kWin32DirBase-range dir handle) rsi = u32 filter (FILE_NOTIFY_CHANGE_*) rdx = u8 watch_subtree (only the parent-of-path level is honoured in v0; deeper subtree match is a sub-GAP) r10 = u64 user_buffer  (FILE_NOTIFY_INFORMATION sequence) r8  = u32 buffer_len Blocks until the watched path has at least one change event, the",
+      "summary": "SYS_DIR_NOTIFY — backs NtNotifyChangeDirectoryFile. rdi = HANDLE  (must be a kWin32DirBase-range dir handle) rsi = u32 filter (FILE_NOTIFY_CHANGE_*) rdx = u8 watch_subtree (0 = immediate children; non-zero = component-bounded descendants) r10 = u64 user_buffer (FILE_NOTIFY_INFORMATION sequence) r8 = u32 buffer_len.",
       "trace": {
         "category": "filesystem",
         "sensitive": false
@@ -9421,6 +9421,50 @@
       "summary": "SYS_WIN32_DPI_AWARENESS: per-process Win32 DPI awareness shared by user32 and shcore. Seeded from the RT_MANIFEST at spawn (a non-unaware manifest locks it); the first successful SET locks it otherwise. Lock-free CAS on the caller's own state; unprivileged.",
       "trace": {
         "category": "process",
+        "sensitive": false
+      }
+    },
+    {
+      "arguments": [
+        {
+          "description": "DuetGuiSendOp opcode (1=BEGIN, 2=WAIT_OR_PUMP, 3=REPLY, 4=CANCEL, 5=PUMP_INBOUND)",
+          "kind": "scalar",
+          "register": "rdi"
+        },
+        {
+          "description": "user pointer to fixed-layout 64-byte DuetGuiSendPacket struct",
+          "kind": "user_pointer",
+          "register": "rsi"
+        },
+        {
+          "description": "byte length of packet buffer, must equal sizeof(DuetGuiSendPacket) (64)",
+          "kind": "size",
+          "register": "rdx"
+        }
+      ],
+      "authorization": {
+        "capabilities": [],
+        "mode": "dynamic",
+        "owner": "kernel/subsystems/win32/window_syscall.cpp",
+        "rationale": "Same-process window ownership and task/cookie identity checks are enforced inside DoWinSendMsg and GuiSendBroker; cross-process HWNDs and forged/foreign cookies fail closed."
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "pointer"
+      },
+      "name": "SYS_WIN_SEND_MSG",
+      "number": 247,
+      "object_rights": {
+        "mode": "none",
+        "owner": "none",
+        "rationale": "Operates on same-process compositor HWNDs and kernel-private generation-tagged cookies bound to caller {pid, tid}.",
+        "rights": []
+      },
+      "returns": "non-negative DUET_GUI_SEND_STATUS_* code (mirrored in packet.status) on handled op, or a negative errno (-EINVAL, -EFAULT, -EINTR) on ABI/copy/cancel failure",
+      "status": "implemented",
+      "summary": "SYS_WIN_SEND_MSG: synchronous cross-thread Win32 SendMessage broker backed by GuiSendService / GuiSendBroker (triage-C S28). Validates same-process HWND ownership under CompositorLock, signals same-task fast path, brokers cross-thread dispatch/reply/reentrancy/cycle/deadline transitions with opaque kernel cookies, and wakes target GetMessage loops.",
+      "trace": {
+        "category": "graphics",
         "sensitive": false
       }
     }

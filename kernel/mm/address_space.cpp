@@ -1011,6 +1011,43 @@ bool RangeOverlapsWriteLease(AddressSpace* as, u64 lo, u64 hi)
     return live != as->write_lease_count ? true : overlap;
 }
 
+// Same check as RangeOverlapsWriteLease, also latching
+// `as->deferred_truncate_revoke` under `write_leases_lock` whenever an
+// overlapping lease forces truncate revocation to skip a past-EOF page, so
+// AddressSpaceReleaseWriteLease cannot miss the deferred pass.
+bool RangeOverlapsWriteLeaseMarkDeferred(AddressSpace* as, u64 lo, u64 hi)
+{
+    KASSERT(as != nullptr && lo < hi, "mm/as", "invalid write-lease overlap query");
+    sync::SpinLockGuard guard(as->write_leases_lock);
+    u16 live = 0;
+    bool overlap = false;
+    for (const AddressSpaceWriteLeaseRow& row : as->write_leases)
+    {
+        if (row.token_value == 0)
+        {
+            if (row.lo != 0 || row.hi != 0)
+            {
+                __atomic_store_n(&as->deferred_truncate_revoke, u8{1}, __ATOMIC_RELEASE);
+                return true;
+            }
+            continue;
+        }
+        ++live;
+        if (row.lo >= row.hi)
+        {
+            __atomic_store_n(&as->deferred_truncate_revoke, u8{1}, __ATOMIC_RELEASE);
+            return true;
+        }
+        overlap = overlap || (lo < row.hi && hi > row.lo);
+    }
+    const bool hit = (live != as->write_lease_count) ? true : overlap;
+    if (hit)
+    {
+        __atomic_store_n(&as->deferred_truncate_revoke, u8{1}, __ATOMIC_RELEASE);
+    }
+    return hit;
+}
+
 bool AddressSpaceHasWriteLeases(AddressSpace* as)
 {
     sync::SpinLockGuard guard(as->write_leases_lock);
@@ -2163,17 +2200,24 @@ bool FileVmaReserveMutationLocked(AddressSpace* as, u32 extra)
 
 // Drop the VMA references of a detached table, then the table. Must run
 // with NO mutation_lock held: the last file reference writes the file back.
-void ReleaseDetachedFileVmas(AddressSpaceFileVma* vmas, u16 count)
+// Unsubscribes `owner` from each file BEFORE dropping the file reference (and
+// strictly before `AddressSpaceRelease` frees `owner`).
+void ReleaseDetachedFileVmas(AddressSpace* owner, AddressSpaceFileVma* vmas, u16 count)
 {
     for (u16 i = 0; i < count; ++i)
     {
+        PageCacheUnsubscribeMapping(vmas[i].file, owner);
         PageCacheFileRelease(vmas[i].file);
     }
     KFree(vmas);
 }
 
-// Fork: the child (not yet published, so unlocked) inherits every VMA not
-// marked MADV_DONTFORK, retaining each file. Caller owns parent->mutation_lock.
+// Fork: the child inherits every VMA not marked MADV_DONTFORK, subscribing and
+// retaining each file. Caller owns parent->mutation_lock. Holding
+// child->mutation_lock across subscription and child->file_vmas publication
+// (parent->mutation_lock -> child->mutation_lock -> CacheLock, strictly acyclic
+// because child is unpublished elsewhere) ensures a concurrent
+// PageCacheNoteFileTruncate cannot observe partially-populated child->file_vmas.
 bool CopyFileVmasForFork(const AddressSpace* parent, AddressSpace* child)
 {
     u16 keep = 0;
@@ -2193,6 +2237,7 @@ bool CopyFileVmasForFork(const AddressSpace* parent, AddressSpace* child)
     {
         return false;
     }
+    AddressSpaceMutationGuard child_mutation(*child);
     u16 n = 0;
     for (u16 i = 0; i < parent->file_vma_count; ++i)
     {
@@ -2201,6 +2246,16 @@ bool CopyFileVmasForFork(const AddressSpace* parent, AddressSpace* child)
             continue;
         }
         vmas[n] = parent->file_vmas[i];
+        if (!PageCacheSubscribeMapping(vmas[n].file, child))
+        {
+            for (u16 j = 0; j < n; ++j)
+            {
+                PageCacheUnsubscribeMapping(vmas[j].file, child);
+                PageCacheFileRelease(vmas[j].file);
+            }
+            KFree(vmas);
+            return false;
+        }
         PageCacheFileRetain(vmas[n].file);
         ++n;
     }
@@ -2283,6 +2338,10 @@ bool SplitFileVmasAtMutationLocked(AddressSpace* as, u64 cut)
     AddressSpaceFileVma upper = as->file_vmas[idx];
     upper.pgoff += (cut - upper.lo) >> kPageSizeLog2;
     upper.lo = cut;
+    if (!PageCacheSubscribeMapping(upper.file, as))
+    {
+        return false;
+    }
     as->file_vmas[idx].hi = cut;
     PageCacheFileRetain(upper.file);
     as->file_vmas[as->file_vma_count++] = upper;
@@ -2488,7 +2547,10 @@ UserFaultResult AddressSpaceResolveUserFault(AddressSpace* as, u64 user_va, bool
         const u64 index = snap.pgoff + ((page - snap.lo) >> kPageSizeLog2);
         PhysAddr frame = kNullFrame;
         bool cached = false;
-        const PageCacheGetStatus status = PageCacheGetPage(snap.file, index, shared, &frame, &cached);
+        u64 trunc_seq = 0;
+        const PageCacheGetStatus status =
+            PageCacheGetPageWithSeq(snap.file, index, shared, &frame, &cached, &trunc_seq);
+        (void)cached;
         if (status != PageCacheGetStatus::Ok)
         {
             PageCacheFileRelease(snap.file);
@@ -2499,7 +2561,7 @@ UserFaultResult AddressSpaceResolveUserFault(AddressSpace* as, u64 user_va, bool
         bool raced = false;
         {
             AddressSpaceMutationGuard mutation(*as);
-            if (as->file_vma_generation != generation)
+            if (as->file_vma_generation != generation || PageCacheFileTruncateSeq(snap.file) != trunc_seq)
             {
                 raced = true;
             }
@@ -2518,13 +2580,17 @@ UserFaultResult AddressSpaceResolveUserFault(AddressSpace* as, u64 user_va, bool
                 else
                 {
                     u64 flags = snap.pte_flags & ~(kPageUserCow | kPageUserSoftPolicyMask);
+                    flags |= kPageUserFileBacked;
                     if (shared)
                     {
                         flags |= kPageUserShared;
                     }
-                    else if ((flags & kPageWritable) != 0 && cached)
+                    else if ((flags & kPageWritable) != 0)
                     {
-                        // Private writable view of the shared cache frame.
+                        // Private writable view of a file page: always install
+                        // COW + FileBacked so both cached frames (CowCopiedPte)
+                        // and uncached fallback frames (CowReusePte) clear
+                        // kPageUserFileBacked on the first write fault.
                         flags = (flags & ~kPageWritable) | kPageUserCow | kPageUserEverWritable;
                     }
                     if ((snap.flags & kFileVmaDontFork) != 0)
@@ -2548,7 +2614,7 @@ UserFaultResult AddressSpaceResolveUserFault(AddressSpace* as, u64 user_va, bool
         {
             return UserFaultResult::OutOfMemory;
         }
-        if (is_write && !shared && cached)
+        if (is_write && !shared)
         {
             continue; // next round breaks COW on the page just mapped
         }
@@ -2616,6 +2682,225 @@ UserFaultResult UserPageFaultTryResolve(u64 cr2, u64 error_code)
     return AddressSpaceResolveUserFault(as, cr2, is_write, is_exec, allow_file_fill);
 }
 
+namespace
+{
+
+bool PageCacheTryRetainAsCallback(void* owner)
+{
+    return AddressSpaceTryRetain(static_cast<AddressSpace*>(owner));
+}
+
+void PageCacheReleaseAsCallback(void* owner)
+{
+    AddressSpaceRelease(static_cast<AddressSpace*>(owner));
+}
+
+void PageCacheRevokePastEofAsCallback(void* owner, PageCacheFile* file, u64 first_past_eof_page)
+{
+    AddressSpaceRevokeTruncatedFilePages(static_cast<AddressSpace*>(owner), file, first_past_eof_page);
+}
+
+constinit bool g_page_cache_callbacks_registered = false;
+
+void EnsurePageCacheMappingCallbacksRegistered()
+{
+    if (__atomic_load_n(&g_page_cache_callbacks_registered, __ATOMIC_ACQUIRE))
+    {
+        return;
+    }
+    const PageCacheMappingCallbacks cb{
+        &PageCacheTryRetainAsCallback,
+        &PageCacheReleaseAsCallback,
+        &PageCacheRevokePastEofAsCallback,
+    };
+    PageCacheSetMappingCallbacks(&cb);
+    __atomic_store_n(&g_page_cache_callbacks_registered, true, __ATOMIC_RELEASE);
+}
+
+u64 RevokeTruncatedFilePagesMutationLocked(AddressSpace* as, PageCacheFile* file, u64 first_past_eof_page)
+{
+    u64 revoked = 0;
+    bool touched = false;
+    for (u16 vi = 0; vi < as->file_vma_count; ++vi)
+    {
+        const AddressSpaceFileVma& v = as->file_vmas[vi];
+        if (v.file != file)
+        {
+            continue;
+        }
+        const u64 vma_pages = (v.hi - v.lo) >> kPageSizeLog2;
+        const u64 vma_end_pgoff = v.pgoff + vma_pages;
+        if (vma_end_pgoff <= first_past_eof_page)
+        {
+            continue;
+        }
+        const u64 skip_pages = (first_past_eof_page > v.pgoff) ? (first_past_eof_page - v.pgoff) : 0u;
+        if (skip_pages >= vma_pages)
+        {
+            continue;
+        }
+        const u64 zap_lo = v.lo + (skip_pages << kPageSizeLog2);
+        const u64 zap_hi = v.hi;
+        touched = true;
+
+        u16 scan = 0;
+        for (;;)
+        {
+            u64 cand_va = 0;
+            bool found = false;
+            {
+                sync::SpinLockGuard guard(as->regions_lock);
+                while (scan < as->region_count)
+                {
+                    const u64 va = as->regions[scan].vaddr;
+                    if (va < zap_lo || va >= zap_hi || as->regions[scan].reservation_token != 0)
+                    {
+                        ++scan;
+                        continue;
+                    }
+                    u64* leaf = WalkToPteIn(as->pml4_virt, va, nullptr);
+                    const u64 pte = (leaf != nullptr) ? __atomic_load_n(leaf, __ATOMIC_ACQUIRE) : 0;
+                    // Revoke ONLY pages still backed by the file cache
+                    // (`kPageUserFileBacked`). Private COW copies clear
+                    // `kPageUserFileBacked` (even if a later fork() re-sets
+                    // `kPageUserCow`), while unbroken MAP_PRIVATE pages
+                    // downgraded via mprotect(PROT_READ) preserve it.
+                    if ((pte & kPageUserFileBacked) == 0)
+                    {
+                        ++scan;
+                        continue;
+                    }
+                    cand_va = va;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+            {
+                break;
+            }
+            // Check write leases outside regions_lock (write_leases_lock is a
+            // peer spinlock); as->mutation_lock keeps regions[scan] stable.
+            // Latch `deferred_truncate_revoke` under write_leases_lock so
+            // AddressSpaceReleaseWriteLease completes revocation once the lease
+            // drops.
+            if (RangeOverlapsWriteLeaseMarkDeferred(as, cand_va, cand_va + kPageSize))
+            {
+                ++scan;
+                continue;
+            }
+            RetiredUserPage retired{};
+            {
+                sync::SpinLockGuard guard(as->regions_lock);
+                KASSERT(scan < as->region_count && as->regions[scan].vaddr == cand_va, "mm/as",
+                        "truncate revoke: region row shifted under mutation_lock");
+                retired = DetachUserPageByIndexLocked(as, scan);
+            }
+            {
+                ScopedTaskIrqEnableForShootdown shootdown_irq;
+                TlbShootdownAddr(as, retired.virt);
+            }
+            // Release frame directly without PageCacheNoteFrameDirty so a
+            // truncated past-EOF page is never re-dirtied into the cache.
+            PageRefRelease(retired.frame);
+            ReleaseRetiredPageTables(retired.page_tables);
+            ++revoked;
+        }
+    }
+    if (touched)
+    {
+        ++as->file_vma_generation;
+    }
+    return revoked;
+}
+
+void RevokeDeferredTruncatedFilePages(AddressSpace* as)
+{
+    if (as == nullptr)
+    {
+        return;
+    }
+    // PTE revocation covers every file VMA unconditionally; kDropCap matches
+    // the 32-lease ceiling for batching post-revoke idle page-cache drops.
+    constexpr u32 kDropCap = 32;
+    PageCacheFile* to_drop[kDropCap];
+    u32 drop_count = 0;
+    {
+        AddressSpaceMutationGuard mutation(*as);
+        for (u16 vi = 0; vi < as->file_vma_count; ++vi)
+        {
+            PageCacheFile* file = as->file_vmas[vi].file;
+            if (file == nullptr)
+            {
+                continue;
+            }
+            // Skip duplicate file pointers already swept in this pass.
+            bool seen = false;
+            for (u16 pj = 0; pj < vi; ++pj)
+            {
+                if (as->file_vmas[pj].file == file)
+                {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen)
+            {
+                continue;
+            }
+            const u64 sz = PageCacheFileSize(file);
+            const u64 first_past_eof = (sz == 0) ? 0u : (((sz - 1u) >> kPageSizeLog2) + 1u);
+            if (RevokeTruncatedFilePagesMutationLocked(as, file, first_past_eof) != 0 && drop_count < kDropCap)
+            {
+                PageCacheFileRetain(file);
+                to_drop[drop_count++] = file;
+            }
+        }
+    }
+    for (u32 i = 0; i < drop_count; ++i)
+    {
+        PageCacheDropIdlePastEof(to_drop[i]);
+        PageCacheFileRelease(to_drop[i]);
+    }
+}
+
+} // namespace
+
+u64 AddressSpaceCountOwnedNonFilePages(const AddressSpace* as, u64 lo, u64 hi)
+{
+    if (as == nullptr || !UserPageRangeValid(lo, hi))
+    {
+        return 0;
+    }
+    AddressSpaceMutationGuard mutation(*as);
+    sync::SpinLockGuard guard(as->regions_lock);
+    u64 count = 0;
+    for (u16 i = 0; i < as->region_count; ++i)
+    {
+        const u64 va = as->regions[i].vaddr;
+        if (va < lo || va >= hi || as->regions[i].reservation_token != 0)
+        {
+            continue;
+        }
+        if (FindFileVmaMutationLocked(as, va) != kNoFileVma)
+        {
+            continue;
+        }
+        ++count;
+    }
+    return count;
+}
+
+void AddressSpaceRevokeTruncatedFilePages(AddressSpace* as, PageCacheFile* file, u64 first_past_eof_page)
+{
+    if (as == nullptr || file == nullptr)
+    {
+        return;
+    }
+    AddressSpaceMutationGuard mutation(*as);
+    (void)RevokeTruncatedFilePagesMutationLocked(as, file, first_past_eof_page);
+}
+
 bool AddressSpaceMapFileRange(AddressSpace* as, u64 lo, u64 hi, PageCacheFile* file, u64 pgoff, u64 pte_flags,
                               bool shared, bool may_write)
 {
@@ -2644,6 +2929,7 @@ bool AddressSpaceMapFileRange(AddressSpace* as, u64 lo, u64 hi, PageCacheFile* f
     {
         return false;
     }
+    EnsurePageCacheMappingCallbacksRegistered();
     AddressSpaceMutationGuard mutation(*as);
     if (RangeOverlapsReservation(as, lo, hi) || RangeOverlapsWriteLease(as, lo, hi) ||
         FileVmasOverlapMutationLocked(as, lo, hi))
@@ -2661,6 +2947,10 @@ bool AddressSpaceMapFileRange(AddressSpace* as, u64 lo, u64 hi, PageCacheFile* f
         }
     }
     if (!FileVmaReserveMutationLocked(as, 1))
+    {
+        return false;
+    }
+    if (!PageCacheSubscribeMapping(file, as))
     {
         return false;
     }
@@ -2750,6 +3040,7 @@ i64 AddressSpaceUnmapFileRange(AddressSpace* as, u64 lo, u64 hi)
     }
     for (u16 i = 0; i < drop_count; ++i)
     {
+        PageCacheUnsubscribeMapping(to_drop[i], as);
         PageCacheFileRelease(to_drop[i]);
     }
     KFree(to_flush);
@@ -3228,6 +3519,47 @@ core::Result<AddressSpace*> AddressSpaceForkMutationLocked(const AddressSpace* p
             return core::Err{core::ErrorCode::OutOfMemory};
         }
     }
+    // Fork-vs-truncate reconciliation (B22): `child` is already subscribed to
+    // every inherited file VMA, so any future truncate will visit `child`. A
+    // truncate that shrank a file BEFORE `child` subscribed (or before the
+    // copy loop installed a past-EOF PTE from `parent`) could otherwise leave
+    // a present `kPageUserFileBacked` past-EOF PTE in `child` while waiting on
+    // `parent->mutation_lock`. Sweep each inherited file against its live EOF
+    // now (while `child` is still unpublished) and reclaim any newly-idle
+    // past-EOF cache slots. Private COW copies (`kPageUserFileBacked` clear)
+    // remain untouched.
+    for (u16 vi = 0; vi < child->file_vma_count; ++vi)
+    {
+        PageCacheFile* file = child->file_vmas[vi].file;
+        if (file == nullptr)
+        {
+            continue;
+        }
+        bool seen = false;
+        for (u16 pj = 0; pj < vi; ++pj)
+        {
+            if (child->file_vmas[pj].file == file)
+            {
+                seen = true;
+                break;
+            }
+        }
+        if (seen)
+        {
+            continue;
+        }
+        const u64 live_sz = PageCacheFileSize(file);
+        const u64 first_past_eof = (live_sz == 0) ? 0u : (((live_sz - 1u) >> kPageSizeLog2) + 1u);
+        u64 revoked = 0;
+        {
+            AddressSpaceMutationGuard child_mutation(*child);
+            revoked = RevokeTruncatedFilePagesMutationLocked(child, file, first_past_eof);
+        }
+        if (revoked != 0)
+        {
+            PageCacheDropIdlePastEof(file);
+        }
+    }
     return child;
 }
 
@@ -3286,7 +3618,7 @@ void AddressSpaceClearUserMappings(AddressSpace* as)
         }
         if (cleared)
         {
-            ReleaseDetachedFileVmas(detached_vmas, detached_vma_count);
+            ReleaseDetachedFileVmas(as, detached_vmas, detached_vma_count);
             return;
         }
         KASSERT(pinned, "mm/as", "write-lease wait lost its predicate");
@@ -4157,6 +4489,7 @@ bool AddressSpaceReleaseWriteLease(AddressSpaceWriteLease* lease)
     }
     AddressSpace* const as = lease->owner_;
     const u64 token_value = lease->token_value_;
+    bool run_deferred_revoke = false;
     {
         sync::SpinLockGuard guard(as->write_leases_lock);
         const u16 slot = FindWriteLeaseRowLocked(*as, token_value);
@@ -4172,11 +4505,31 @@ bool AddressSpaceReleaseWriteLease(AddressSpaceWriteLease* lease)
         }
         as->write_leases[slot] = AddressSpaceWriteLeaseRow{};
         --as->write_lease_count;
+        if (__atomic_load_n(&as->deferred_truncate_revoke, __ATOMIC_ACQUIRE) != 0)
+        {
+            __atomic_store_n(&as->deferred_truncate_revoke, u8{0}, __ATOMIC_RELEASE);
+            run_deferred_revoke = true;
+        }
     }
     lease->owner_ = nullptr;
     lease->token_value_ = 0;
     lease->lo_ = 0;
     lease->hi_ = 0;
+    if (run_deferred_revoke)
+    {
+        const cpu::PerCpu* self = cpu::BspInstalled() ? cpu::CurrentCpu() : nullptr;
+        const bool can_sleep = (self != nullptr && self->held_locks_count == 0 && cpu::CriticalNesting() == 0 &&
+                                arch::HardIrqNestDepth() == 0 && arch::NmiIstNestDepth() == 0 &&
+                                sched::CurrentTask() != nullptr && as->mutation_lock.owner != sched::CurrentTask());
+        if (can_sleep)
+        {
+            RevokeDeferredTruncatedFilePages(as);
+        }
+        else
+        {
+            __atomic_store_n(&as->deferred_truncate_revoke, u8{1}, __ATOMIC_RELEASE);
+        }
+    }
     AddressSpaceRelease(as);
     return true;
 }
@@ -4208,6 +4561,28 @@ void AddressSpaceRetain(AddressSpace* as)
                                         __ATOMIC_ACQUIRE))
         {
             return;
+        }
+    }
+}
+
+bool AddressSpaceTryRetain(AddressSpace* as)
+{
+    if (as == nullptr)
+    {
+        return false;
+    }
+    while (true)
+    {
+        u64 cur = __atomic_load_n(&as->refcount.value, __ATOMIC_ACQUIRE);
+        if (cur == 0 || cur == ~u64{0})
+        {
+            return false;
+        }
+        const u64 next = cur + 1;
+        if (__atomic_compare_exchange_n(&as->refcount.value, &cur, next, /*weak=*/false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+        {
+            return true;
         }
     }
 }
@@ -4342,8 +4717,8 @@ void AddressSpaceRelease(AddressSpace* as)
     }
 
     // File references drop outside mutation_lock: the last one writes the
-    // file back (FS I/O).
-    ReleaseDetachedFileVmas(detached_vmas, detached_vma_count);
+    // file back (FS I/O). Unsubscribe runs strictly BEFORE KFree(as).
+    ReleaseDetachedFileVmas(as, detached_vmas, detached_vma_count);
 
     // mutation's destructor must release the embedded lock before the
     // AddressSpace allocation itself becomes invalid.
