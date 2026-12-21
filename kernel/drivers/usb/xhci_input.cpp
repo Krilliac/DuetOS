@@ -14,6 +14,7 @@
  */
 
 #include "drivers/input/hid_keyboard.h"
+#include "drivers/input/pointer_abs.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/usb/hid_descriptor.h"
@@ -94,6 +95,17 @@ constexpr XhciMouseFieldSpec ToMouseFieldSpec(const hid::HidMouseField& f)
     return spec;
 }
 
+// Position of an absolute axis, normalised to the screen. False when the
+// report is too short to hold the field or carries the null state: neither is
+// a position, and reading it as 0 would throw the cursor into the corner.
+bool ReadAbsoluteAxis(const hid::HidMouseField& f, i32 value, u32 payload_len, u16* out)
+{
+    if (u64{f.bit_offset} + f.bit_size > u64{payload_len} * 8u)
+        return false;
+    const i64 raw = f.is_signed ? i64{value} : i64{static_cast<u32>(value)};
+    return input::PointerAbsNormalize(raw, f.logical_min, f.logical_max, out);
+}
+
 bool UsageListContains(const u8* list, u8 count, u8 usage)
 {
     for (u8 i = 0u; i < count; ++i)
@@ -133,8 +145,28 @@ void HidMouseInjectWithLayout(const u8* report, u32 len, const void* layout_opaq
         p.buttons |= kMouseButton4;
     if ((decoded.buttons_5bit & 0x10u) != 0u)
         p.buttons |= kMouseButton5;
-    p.dx = decoded.dx;
-    p.dy = decoded.dy;
+    if (layout->x.is_absolute || layout->y.is_absolute)
+    {
+        // Tablet or touch screen. dx / dy stay 0: the reader moves the cursor
+        // to the position. A device with only one absolute axis has no usable
+        // position and keeps its buttons and wheel.
+        const u32 clamped = (len > kXhciMaxHidMouseReportBytes) ? kXhciMaxHidMouseReportBytes : len;
+        const u32 payload = clamped - ((layout->report_id != 0u) ? 1u : 0u);
+        u16 ax = 0;
+        u16 ay = 0;
+        if (layout->x.is_absolute && layout->y.is_absolute && ReadAbsoluteAxis(layout->x, decoded.dx, payload, &ax) &&
+            ReadAbsoluteAxis(layout->y, decoded.dy, payload, &ay))
+        {
+            p.absolute = true;
+            p.abs_x = ax;
+            p.abs_y = ay;
+        }
+    }
+    else
+    {
+        p.dx = decoded.dx;
+        p.dy = decoded.dy;
+    }
     p.dz = decoded.dz;
     // AC Pan (`decoded.ac_pan`) is decoded and validated cleanly by
     // XhciDecodeMouseReport; MousePacket currently carries vertical Z only.

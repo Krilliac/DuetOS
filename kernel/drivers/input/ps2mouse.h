@@ -53,10 +53,8 @@
  *     work; games that need 1000 Hz polling come later.
  *   - No USB HID. Real hardware routes most mice via USB today;
  *     xHCI + HID class land in their own tracks.
- *   - Absolute-coordinate mice (tablets, QEMU USB-tablet) look
- *     like standard relative mice on the PS/2 stream — they
- *     report relative deltas. The USB-tablet absolute path lands
- *     with USB HID.
+ *   - Absolute positions never arrive on the PS/2 stream. USB
+ *     tablets set `MousePacket::absolute` (pointer_abs.h).
  *
  * Context: kernel. Init runs once, after Ps2KeyboardInit.
  */
@@ -84,7 +82,13 @@ struct MousePacket
     // Provenance: Local (0) for PS/2, USB-HID, virtio and BT; only the drsh
     // desktop channel sets Remote. Zero-initialised = Local.
     InputSource source;
-    u8 _pad[2];
+    // The packet carries a position (USB tablets, touch screens): abs_x / abs_y
+    // are 0..65535 over the screen and dx / dy are extra motion after it. The
+    // mouse reader resolves it to a delta (pointer_abs.h).
+    bool absolute;
+    u8 _pad;
+    u16 abs_x;
+    u16 abs_y;
 };
 
 /// Enable the 8042 aux channel, reset + configure the mouse, route
