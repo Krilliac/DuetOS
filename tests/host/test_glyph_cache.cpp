@@ -48,10 +48,7 @@ struct Op
     duetos::u32 w;
     duetos::u32 h;
     duetos::u32 argb;
-    bool operator==(const Op& o) const
-    {
-        return x == o.x && y == o.y && w == o.w && h == o.h && argb == o.argb;
-    }
+    bool operator==(const Op& o) const { return x == o.x && y == o.y && w == o.w && h == o.h && argb == o.argb; }
 };
 std::vector<Op> g_ops;
 

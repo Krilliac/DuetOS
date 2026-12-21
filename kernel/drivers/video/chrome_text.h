@@ -22,7 +22,8 @@
  *   - GUI chrome only; mono paths route directly to FramebufferDrawString.
  *   - Integer pixel positions; TTF advances rounded to pixel grid.
  *   - Regular + Bold only; italic / additional weights are YAGNI for v0.
- *   - No bidi / RTL / no glyph cache / no HiDPI scaling.
+ *   - No bidi / RTL / no HiDPI scaling. (TTF glyphs are cached below this
+ *     API, in ttf_raster.cpp.)
  *
  * See docs/superpowers/specs/2026-05-24-duetos-pass-c-design.md.
  */

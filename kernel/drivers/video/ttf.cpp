@@ -588,11 +588,20 @@ bool TtfSelfTest()
 namespace
 {
 constinit const TtfFont* g_chrome_font = nullptr;
+
+// Bumped by every change to the registered fonts; see TtfChromeFontGeneration.
+constinit u32 g_chrome_font_generation = 0;
+} // namespace
+
+u32 TtfChromeFontGeneration()
+{
+    return g_chrome_font_generation;
 }
 
 void TtfChromeFontSet(const TtfFont* font)
 {
     g_chrome_font = font;
+    ++g_chrome_font_generation;
 }
 
 const TtfFont* TtfChromeFontGet()
@@ -608,6 +617,7 @@ constinit const TtfFont* g_chrome_bold_font = nullptr;
 void TtfChromeBoldSet(const TtfFont* font)
 {
     g_chrome_bold_font = font;
+    ++g_chrome_font_generation;
 }
 
 const TtfFont* TtfChromeBoldGet()
@@ -627,6 +637,7 @@ bool TtfChromeFallbackAdd(const TtfFont* font)
         return false;
     g_chrome_fallback_fonts[g_chrome_fallback_count] = font;
     ++g_chrome_fallback_count;
+    ++g_chrome_font_generation;
     return true;
 }
 
@@ -645,6 +656,7 @@ void TtfChromeFallbackClear()
     g_chrome_fallback_count = 0;
     for (u32 i = 0; i < kTtfMaxFallbackFonts; ++i)
         g_chrome_fallback_fonts[i] = nullptr;
+    ++g_chrome_font_generation;
 }
 
 bool TtfFontCanDraw(const TtfFont& font, u32 codepoint)

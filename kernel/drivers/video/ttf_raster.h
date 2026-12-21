@@ -11,13 +11,11 @@
  * `TtfRenderGlyph` returns the bitmap dimensions + pixel buffer
  * (caller-supplied scratch).
  *
- * Algorithm: fixed-point edge tracking with N×N supersampling for
- * box-filter AA. For each output row, project the design-unit
- * outline into supersample-pixel space, intersect every contour
- * edge with each subpixel scanline, sort the resulting X
- * intersections, and fill spans pairwise (even-odd winding rule).
- * After all subrows are accumulated, the per-pixel coverage is
- * `total_subpixel_count_inside / (N*N) * 255`.
+ * Algorithm: fixed-point edge tracking. For each output row, project the
+ * design-unit outline into supersample space, intersect every contour edge
+ * with each of 8 sub-scanlines, sort the X intersections, and fill spans
+ * pairwise (even-odd winding rule) with exact 1/64-pixel horizontal
+ * coverage. A pixel's alpha is its accumulated coverage out of 8 * 64.
  *
  * Quadratic Bezier off-curve points (TrueType uses quads, not the
  * cubics in `FramebufferStrokePath`) are flattened via midpoint
@@ -30,9 +28,8 @@
  *     well-formed glyphs (contours are always disjoint or strictly
  *     nested). Composite / CFF fonts that overlap contours need
  *     non-zero — slice 4.x.
- *   - 4×4 supersample (16 levels of coverage). Higher quality at
- *     the same per-glyph cost would need a real edge-coverage
- *     analytic AA path.
+ *   - Every sub-scanline tests every edge (no active-edge table). The
+ *     glyph cache below makes that a one-time cost per glyph and size.
  *   - No TrueType bytecode hinting (`fpgm` / `prep` / `glyf`
  *     instructions). The rasterizer does apply a minimal baseline
  *     grid-fit for sub-half-pixel round-letter overshoot so small
@@ -41,11 +38,15 @@
  * Memory model: the rasterizer allocates nothing. Caller provides
  * `dst_rgba8` (pixel coverage bitmap, one u8 per pixel), and two
  * scratch arrays for the parser's contour decode. Cost per glyph
- * scales with `width * height * supersample² + total_edge_count`.
+ * scales with `height * 8 * total_edge_count` plus the filled area.
+ * The string and cell draws keep each finished bitmap in a fixed-size
+ * glyph cache (`glyph_cache.h`, static storage) and blit it on later
+ * draws; see `TtfDrawString`.
  *
- * Context: kernel. Chrome paint path. Not IRQ-safe (no shared state
- * but takes a measurable number of microseconds per glyph; do not
- * call from a hot interrupt handler).
+ * Context: kernel. Chrome paint path, under `CompositorLock()`. Not
+ * IRQ-safe: the edge list, the scratch bitmap and the glyph cache are
+ * shared and unlocked, and a first-time glyph takes a measurable number
+ * of microseconds; do not call from an interrupt handler.
  */
 
 namespace duetos::drivers::video
@@ -103,9 +104,22 @@ bool TtfRasterSelfTest();
 /// or `pixel_height` is 0; falls back to bitmap font in the chrome
 /// paint path is the caller's responsibility.
 ///
-/// Cost is O(num_glyphs × pixel_height² × supersample²); bounded
-/// for chrome sizes (≤ 32 px) and the typical title-bar string
-/// length (≤ 32 chars).
+/// Glyph cache: the coverage bitmap of each (face, pixel height, glyph) is
+/// kept after its first rasterisation (`glyph_cache.h`: fixed memory, oldest
+/// entries dropped first), so drawing a string again costs a lookup and a
+/// blit per glyph. The first draw of a glyph costs
+/// O(pixel_height² × supersample × edges) as before. The cache is dropped
+/// whenever fonts are registered (`TtfChromeFontGeneration`), so a font
+/// loaded again never draws from old entries. Output is the same bytes with
+/// and without the cache.
+///
+/// Thread affinity: the paint path, under `CompositorLock()`, like every
+/// TTF draw (one shared raster scratch). The cache adds no lock and no
+/// wait: a draw claims it with one atomic exchange, and a caller that
+/// cannot (another context drawing text at the same moment, or a panic
+/// that interrupted a compose) rasterises into the scratch as if there
+/// were no cache. The BSOD and the TTY console use the 8x8 ROM font and
+/// never get here at all.
 bool TtfDrawString(u32 x, u32 y, const char* text, u32 fg, u32 pixel_height);
 
 /// Like `TtfDrawString`, but routes through the caller-supplied
@@ -165,6 +179,14 @@ struct TtfRasterStats
     u64 glyphs_drawn;      // glyphs the string / cell draws composited
     u64 glyphs_rasterised; // outline -> coverage runs (decode, flatten, scan)
     u64 edge_tests;        // edge visits, summed over every sub-scanline
+    u64 cache_hits;        // glyphs blitted out of the glyph cache
+    u64 cache_misses;      // cache lookups that had to rasterise
+    u64 cache_evictions;   // cache entries dropped to make room
+    u64 cache_clears;      // whole-cache invalidations (fonts re-registered)
+    u64 cache_bypassed;    // glyphs rasterised and not cached: the draw did
+                           // not own the cache, or the bitmap was too large
+    u32 cache_entries;     // glyphs held now
+    u32 cache_bytes;       // coverage bytes held now
 };
 
 /// Snapshot the counters. Any context.

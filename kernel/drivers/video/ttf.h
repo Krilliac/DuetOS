@@ -207,6 +207,15 @@ const TtfFont* TtfChromeFallbackGet(u32 index);
 /// Empty the fallback chain.
 void TtfChromeFallbackClear();
 
+/// Counts every change to the registered fonts: each `TtfChromeFontSet`,
+/// `TtfChromeBoldSet`, `TtfChromeFallbackAdd` and `TtfChromeFallbackClear`
+/// bumps it, whatever the arguments. Anything derived from font data (the
+/// rasteriser's glyph cache) compares it with the value it last saw and
+/// drops what it holds when they differ. So loading a font again, even into
+/// the same storage, only has to be followed by registering it.
+/// A plain counter, read without a lock like the registry itself.
+u32 TtfChromeFontGeneration();
+
 /// True iff `font` maps `codepoint` to a real glyph (not .notdef) whose
 /// outline this parser can decode: a simple glyph or an empty one (space).
 /// A composite glyph is "cannot draw". Reads only the cmap, `loca` and the

@@ -2201,6 +2201,7 @@ add_host_test(ttf_raster_alignment)
 target_sources(test_ttf_raster_alignment PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf_raster.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/glyph_cache.cpp"
 )
 target_compile_definitions(test_ttf_raster_alignment PRIVATE
     DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
@@ -8750,6 +8751,7 @@ add_host_test(ttf_fallback_l06)
 target_sources(test_ttf_fallback_l06 PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf_raster.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/glyph_cache.cpp"
 )
 target_compile_definitions(test_ttf_fallback_l06 PRIVATE
     DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
@@ -11368,9 +11370,17 @@ add_host_test(glyph_cache)
 target_sources(test_glyph_cache PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf_raster.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/glyph_cache.cpp"
 )
 target_compile_definitions(test_glyph_cache PRIVATE
     DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+)
+
+# fx-aa-glyph: the glyph cache data structure on its own: bounded memory,
+# first-in first-out eviction, exact contents across arena wraps.
+add_host_test(glyph_cache_unit)
+target_sources(test_glyph_cache_unit PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/glyph_cache.cpp"
 )
 
 # fx-aa-glyph: pixels of the line / path / arc strokes and of the wallpaper

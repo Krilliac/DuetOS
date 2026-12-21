@@ -240,6 +240,21 @@ void CmdGfxStats()
     ConsoleWrite(" edge-tests=");
     WriteU64Dec(ts.edge_tests);
     ConsoleWrite(")\n");
+    ConsoleWrite("  glyph cache:       hits=");
+    WriteU64Dec(ts.cache_hits);
+    ConsoleWrite(" misses=");
+    WriteU64Dec(ts.cache_misses);
+    ConsoleWrite(" evicted=");
+    WriteU64Dec(ts.cache_evictions);
+    ConsoleWrite(" cleared=");
+    WriteU64Dec(ts.cache_clears);
+    ConsoleWrite(" bypassed=");
+    WriteU64Dec(ts.cache_bypassed);
+    ConsoleWrite("\n                     holds ");
+    WriteU64Dec(ts.cache_entries);
+    ConsoleWrite(" glyphs, ");
+    WriteU64Dec(ts.cache_bytes);
+    ConsoleWrite(" B\n");
 }
 
 void CmdGfx(u32 argc, char** argv)
