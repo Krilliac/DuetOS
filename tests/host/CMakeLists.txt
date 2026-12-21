@@ -11421,3 +11421,10 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     host_kernel_function(acpi_hostile_tables acpi/aml_eval.cpp "bool FieldRead" aht_field_read)
     host_kernel_function(acpi_hostile_tables acpi/aml_eval.cpp "bool FieldWrite" aht_field_write)
 endif()
+
+# DP-10: console writes and RAM-file growth keep interrupts off only briefly.
+# Verbatim serial.cpp SerialWriteN and the real tmpfs.cpp (included).
+add_host_test(irq_off_windows)
+target_compile_definitions(test_irq_off_windows PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function_optional(irq_off_windows arch/x86_64/serial.cpp "u64 SerialSliceLength" iow_slice_length)
+host_kernel_function(irq_off_windows arch/x86_64/serial.cpp "void SerialWriteN" iow_serial_write_n)

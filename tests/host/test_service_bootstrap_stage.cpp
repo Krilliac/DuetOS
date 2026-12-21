@@ -995,6 +995,12 @@ int main()
         const ServiceBootstrapSlotStorageV1 replacement = replacement_bank.Storage();
         const StageRowBytes terminal_bytes = CaptureRow(fixture.runtime.rows[0]);
         fixture.package.serviced_bytes[70] ^= 0x40u;
+        // DP-10: inspect and find hold the stage lock with interrupts off and
+        // must not hash package bytes there; restage below still does.
+        ServiceBootstrapStageSnapshotV1 inspected{};
+        EXPECT_EQ(ServiceBootstrapStageInspectV1(&fixture.runtime, &inspected), ServiceBootstrapStageStatus::Ok);
+        ServiceBootstrapServiceSnapshotV1 found{};
+        EXPECT_EQ(ServiceBootstrapStageFindServiceV1(&fixture.runtime, 0x100, &found), ServiceBootstrapStageStatus::Ok);
         EXPECT_EQ(
             ServiceBootstrapStageRestageV1(&fixture.runtime, 0x100, lease.receipt.activation_generation, &replacement)
                 .status,
