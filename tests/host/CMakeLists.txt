@@ -10566,6 +10566,8 @@ target_compile_definitions(test_dp_acpi_mb2_rsdp PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(dp_acpi_mb2_rsdp acpi/acpi.cpp "const Rsdp* FindRsdpInMultiboot" dpacpi_find_rsdp)
 
 # FIX-dp-gpu-video-console: GPU DMA timeout quarantine & MMIO/GGTT bounds (dual:s12:0+0, gm:s11:01/03/04).
+# GPU/console/Vulkan host suites compile kernel TUs with GNU __atomic_* / __attribute__((noinline)).
+if(NOT MSVC)
 add_host_test(dp_gpu_dma_mmio_bounds)
 target_compile_definitions(test_dp_gpu_dma_mmio_bounds PRIVATE DUETOS_HOST_TEST=1)
 target_sources(
@@ -10611,6 +10613,7 @@ target_link_libraries(test_dp_vk_concurrency_uaf PRIVATE Threads::Threads)
 if(NOT MSVC)
     target_compile_options(test_dp_vk_concurrency_uaf PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
+endif()
 
 # FIX-dp-gpu-video-console: OpPresentClient u64 multiply overflow & blit bounds (gm:s44:00).
 add_host_test(dp_present_overflow)
@@ -10628,6 +10631,8 @@ add_test(
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-dp-iommu-dma-contract.py"
 )
 
+# Uses GNU __atomic_* intrinsics in iommu/amdvi/vtd/dma TUs.
+if(NOT MSVC)
 add_host_test(dp_iommu_amdvi_hardening)
 target_compile_definitions(test_dp_iommu_amdvi_hardening PRIVATE DUETOS_HOST_TEST=1)
 target_sources(
@@ -10650,6 +10655,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/mm/dma.cpp"
 )
 target_link_libraries(test_dp_dma_detach_race PRIVATE Threads::Threads)
+endif()
 
 add_host_test(dp_frame_allocator_wrap)
 target_compile_definitions(test_dp_frame_allocator_wrap PRIVATE DUETOS_HOST_TEST=1)
@@ -10716,6 +10722,8 @@ target_sources(
 # FIX-dp-kshell: Deep Pass kernel shell security & memory-safety regressions
 # (db:s37:00..02, gm:s37:00..06, gm:s38:01). Production handlers compiled
 # verbatim against fakes under ASan+UBSan, plus structural wiring contract.
+# Uses GNU __attribute__((noinline)) in test_shell_dp_kshell.cpp.
+if(NOT MSVC)
 add_host_test(shell_dp_kshell)
 target_compile_definitions(test_shell_dp_kshell PRIVATE DUETOS_HOST_TEST=1)
 if(NOT MSVC)
@@ -10758,6 +10766,7 @@ fuvm_extract_span(
     "    Prompt();\n    ShellEchoInputMasked();\n}"
     dp_ks_complete_path
 )
+endif()
 
 add_test(
     NAME shell_dp_kshell_contract
@@ -10782,8 +10791,10 @@ if(NOT MSVC)
         -fno-builtin -Wno-conversion -Wno-sign-conversion -Wno-sign-compare -Wno-shadow -Wno-pedantic
         -Wno-incompatible-pointer-types -Wno-unused-function -Wno-unused-variable -Wno-unused-parameter
         -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast -Wno-cast-function-type -Wno-attributes
-        -Wno-builtin-declaration-mismatch
     )
+    if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        list(APPEND _dp_win32_c_flags -Wno-builtin-declaration-mismatch)
+    endif()
     foreach(_dpw advapi32 advapi32_32 ntdll_32 winhttp kernel32_32 steam steam_32
                  kernel32_sync kernel32_locale kernel32_io kernel32_fs kernel32_core kernel32_mod)
         add_executable(test_dp_win32_${_dpw} test_dp_win32_${_dpw}.c)
@@ -10817,12 +10828,15 @@ endif()
 # ElfBuildNativeInitialStack, ComputeNativeStackPagesForBudget, native ELF
 # cmdline tokenization, and userland/shell/shell.c main(argc, argv, envp) +
 # DUET_PTS wiring.
+# Uses GNU __atomic_load / __atomic_load_n in test_lg_native_libc.cpp & process.cpp.
+if(NOT MSVC)
 add_host_test(lg_native_libc)
 target_compile_definitions(test_lg_native_libc PRIVATE DUETOS_HOST_TEST=1 DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
 host_kernel_function(lg_native_libc proc/process.cpp "u32 ProcessWin32ExitCodeSnapshot" lg_win32_exit_code)
 host_kernel_function_optional(lg_native_libc proc/process.cpp "i64 ProcessExitTimeSnapshot" lg_exit_time_snapshot)
 host_kernel_function_optional(lg_native_libc proc/spawn.cpp "u64 ComputeNativeStackPagesForBudget" lg_native_stack_pages)
 host_kernel_function(lg_native_libc subsystems/win32/spawn_syscall.cpp "u64 TokenizeCmdlineForElf" lg_tokenize_cmdline)
+endif()
 
 # Wave 9 LG-native-libc: real userland/libc/src/syscall.c (`duet_process_wait`
 # exit-code-259 completion via ProcessTimes) + real assembled `crt0.S` execution
@@ -10863,6 +10877,8 @@ endif()
 # FIX-dp-fat32-ntfs-route: FAT32 BPB escape (db:s23:00), overwrite-rename preservation
 # (gm:s23:04), collision-free wired owned registry (gm:s23:05), replace alias rejection
 # (gm:s23:11), and trim root-cluster guard (gm:s23:22).
+# Uses GNU __atomic_* intrinsics in fat32_write.cpp.
+if(NOT MSVC)
 add_host_test(dp_fat32_security)
 target_compile_definitions(
     test_dp_fat32_security
@@ -10881,6 +10897,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_reserved.cpp"
 )
 target_link_libraries(test_dp_fat32_security PRIVATE Threads::Threads)
+endif()
 
 # FIX-dp-fat32-ntfs-route: NTFS rename-overwrite rollback (db:s24:01), $INDEX_ROOT
 # splice/spill/large-dir bounds (gm:s24:00..02), GrowMftTable $BITMAP bounds (gm:s24:03),
