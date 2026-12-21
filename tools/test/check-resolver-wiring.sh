@@ -9,7 +9,10 @@
 #   4. the mDNS listener (UDP 5353) is bound only by kernel/net/mdns_service.cpp, and the only
 #      caller that starts it is the admin-gated `resolver` shell command (off by default);
 #   5. the DoH TLS connection is opened only by kernel/net/name_resolver_kernel.cpp;
-#   6. the shell dispatches `resolver` and its policy verbs sit behind the admin check.
+#   6. the DoQ (RFC 9250) QUIC/TLS-1.3 client is wired into kernel/net/name_resolver{,_kernel}.cpp,
+#      uses real QUIC Initial/Handshake/1-RTT packet protection + TLS 1.3 CRYPTO-frame handshake +
+#      X.509 verification, stays off and strict by default, and opens zero listening sockets;
+#   7. the shell dispatches `resolver` and its mdns/doh/doq policy verbs sit behind RequireAdmin.
 # Why: owner decision 12 asked for mDNS and DoH callers wired into resolution; a codec with no
 #   caller, or a second DNS sender that skips the policy, would silently undo that.
 # Note: kernel sources are globbed by the build, so there is no CMake list to check.
@@ -31,8 +34,9 @@ need() { # need FILE REGEX REASON
 }
 
 for f in kernel/net/stack.cpp kernel/net/stack.h kernel/net/name_resolver.cpp kernel/net/name_resolver.h \
-    kernel/net/name_resolver_kernel.cpp kernel/net/mdns_service.cpp kernel/shell/shell_resolver.cpp \
-    kernel/shell/shell_dispatch.cpp kernel/core/boot_bringup.cpp; do
+    kernel/net/name_resolver_kernel.cpp kernel/net/doq.h kernel/net/doq.cpp kernel/net/quic.h kernel/net/quic.cpp \
+    kernel/net/mdns_service.cpp kernel/shell/shell_resolver.cpp kernel/shell/shell_dispatch.cpp \
+    kernel/core/boot_bringup.cpp; do
     if [ ! -f "$f" ]; then
         fail "missing source $f"
     fi
@@ -87,14 +91,39 @@ need kernel/net/name_resolver.cpp 'doh::DohResolve\(' "the resolver does not cal
 need kernel/net/name_resolver.h 'bool doh_enabled = false;' "DoH is not off by default"
 need kernel/net/name_resolver.h 'bool doh_fallback_udp = false;' "DoH is not strict by default"
 
-# 6. Shell.
-need kernel/shell/shell_dispatch.cpp 'StrEq\(cmd, "resolver"\)' "the shell does not dispatch resolver"
-gate_count="$(grep -c 'if (!RequireAdmin())' kernel/shell/shell_resolver.cpp || true)"
-if [ "$gate_count" -lt 2 ]; then
-    fail "resolver mdns/doh verbs are not both behind RequireAdmin (found $gate_count)"
+# 6. DoQ (RFC 9250) real QUIC caller: off & strict by default, real TLS 1.3 + X.509, zero listeners.
+need kernel/net/name_resolver.h 'bool doq_enabled = false;' "DoQ is not off by default"
+need kernel/net/name_resolver.h 'bool doq_fallback_udp = false;' "DoQ is not strict by default"
+need kernel/net/name_resolver_kernel.cpp 'doq::DoqResolve\(' "name_resolver_kernel does not call doq::DoqResolve"
+need kernel/net/name_resolver_kernel.cpp 'x509::Verify\(' "DoQ kernel binding does not call x509::Verify"
+need kernel/net/doq.cpp 'quic::QuicProtectInitialPacket\(' "doq.cpp does not protect QUIC Initial packets"
+need kernel/net/doq.cpp 'quic::QuicProtectHandshakePacket\(' "doq.cpp does not protect QUIC Handshake packets"
+need kernel/net/doq.cpp 'quic::QuicProtectShortPacket\(' "doq.cpp does not protect QUIC 1-RTT Short packets"
+need kernel/net/doq.cpp 'tls::Tls13ClientStartQuic\(' "doq.cpp does not drive TLS 1.3 QUIC handshake"
+need kernel/net/doq.cpp 'tls::Tls13ClientFeedQuicCrypto\(' "doq.cpp does not feed QUIC CRYPTO frames into TLS 1.3"
+if grep -Eq 'SocketListen\(|NetUdpBindRx\(' kernel/net/doq.cpp kernel/net/name_resolver_kernel.cpp; then
+    fail "DoQ / name_resolver_kernel must open zero listening sockets"
 fi
+
+# 7. Shell.
+need kernel/shell/shell_dispatch.cpp 'StrEq\(cmd, "resolver"\)' "the shell does not dispatch resolver"
+need kernel/shell/shell_resolver.cpp 'PolicySetDoq\(' "shell resolver does not wire PolicySetDoq"
+need kernel/shell/shell_resolver.cpp 'PolicyClearDoq\(' "shell resolver does not wire PolicyClearDoq"
+for verb in mdns doh doq; do
+    if ! awk -v v="\"$verb\"" '
+        $0 ~ ("if \\(TokEq\\(sub, " v "\\)\\)") { in_blk = 1; lines = 0; next }
+        in_blk {
+            lines++
+            if ($0 ~ /if \(!RequireAdmin\(\)\)/) { found = 1; exit 0 }
+            if (lines > 6) { exit 1 }
+        }
+        END { exit(found ? 0 : 1) }
+    ' kernel/shell/shell_resolver.cpp; then
+        fail "resolver $verb verb is not immediately gated by RequireAdmin()"
+    fi
+done
 
 if [ "$problems" -ne 0 ]; then
     exit 1
 fi
-echo "resolver-wiring: OK (6 checks)"
+echo "resolver-wiring: OK (7 checks)"

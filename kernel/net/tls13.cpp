@@ -903,6 +903,81 @@ bool Tls13ParseEncryptedExtensions(const u8* body, u32 len, u32 allowed_mask)
     return duetos_tls13_parse_encrypted_extensions(body, len, allowed_mask);
 }
 
+bool Tls13ParseQuicEncryptedExtensions(const u8* body, u32 len, Tls13QuicEncryptedExtensions* out)
+{
+    if (body == nullptr || out == nullptr || len < 2u)
+        return false;
+    *out = Tls13QuicEncryptedExtensions{};
+    const u32 ext_len = LoadU16(body);
+    if (2u + ext_len != len)
+        return false;
+
+    constexpr u32 kMaxExts = 64u;
+    u16 seen[kMaxExts] = {};
+    u32 seen_count = 0u;
+    u32 off = 2u;
+    while (off < len)
+    {
+        if (len - off < 4u)
+            return false;
+        const u16 ty = LoadU16(body + off);
+        const u32 elen = LoadU16(body + off + 2u);
+        off += 4u;
+        if (elen > len - off)
+            return false;
+        for (u32 i = 0; i < seen_count; ++i)
+        {
+            if (seen[i] == ty)
+                return false; // RFC 8446 §4.2: duplicate extension forbidden
+        }
+        if (seen_count >= kMaxExts)
+            return false;
+        seen[seen_count++] = ty;
+
+        const u8* edata = body + off;
+        off += elen;
+
+        if (ty == 0x0000u) // server_name (empty ack in EE)
+        {
+            if (elen != 0u)
+                return false;
+        }
+        else if (ty == 0x000Au) // supported_groups
+        {
+            if (elen < 4u || (elen & 1u) != 0u || LoadU16(edata) != elen - 2u)
+                return false;
+        }
+        else if (ty == kExtAlpn) // RFC 7301 §3.1: single selected protocol
+        {
+            if (elen < 4u)
+                return false;
+            const u32 list_len = LoadU16(edata);
+            if (list_len != elen - 2u || list_len < 2u)
+                return false;
+            const u8 proto_len = edata[2];
+            if (proto_len == 0u || static_cast<u32>(proto_len) + 1u != list_len)
+                return false;
+            out->alpn = edata + 3u;
+            out->alpn_len = proto_len;
+            out->has_alpn = true;
+        }
+        else if (ty == kExtQuicTransportParams) // RFC 9001 §8.2
+        {
+            if (elen == 0u || elen > 0xFFFFu)
+                return false;
+            out->quic_tp = edata;
+            out->quic_tp_len = static_cast<u16>(elen);
+            out->has_quic_tp = true;
+        }
+        else
+        {
+            return false; // unsolicited or unsupported extension in QUIC EE
+        }
+    }
+    out->syntax_ok = true;
+    return out->has_alpn && out->has_quic_tp;
+}
+
 bool Tls13ParseCertificate(const u8* body, u32 len, Tls13Certificate* out)
 {
     if (out == nullptr)
@@ -1479,6 +1554,122 @@ bool Tls13ParseClientPreSharedKey(const u8* ch_msg, u32 ch_len, Tls13OfferedPsk*
     return true;
 }
 
+u32 Tls13BuildQuicClientHello(const u8 client_random[kClientRandomBytes], const u8 x25519_public[kTls13X25519Bytes],
+                              const char* hostname, const char* alpn_proto, const u8* quic_tp, u16 quic_tp_len,
+                              const u8* cookie, u16 cookie_len, u8* dst, u32 cap)
+{
+    if (client_random == nullptr || x25519_public == nullptr || hostname == nullptr || alpn_proto == nullptr ||
+        quic_tp == nullptr || quic_tp_len == 0u || quic_tp_len > kTls13MaxQuicTpBytes || dst == nullptr)
+        return 0;
+    if (cookie_len > 0u && (cookie == nullptr || cookie_len > kTls13MaxCookieBytes))
+        return 0;
+
+    u32 host_len = 0;
+    while (hostname[host_len] != '\0')
+    {
+        if (++host_len > 255u)
+            return 0;
+    }
+    if (host_len == 0u)
+        return 0;
+
+    u32 alpn_len = 0;
+    while (alpn_proto[alpn_len] != '\0')
+    {
+        if (++alpn_len > kTls13MaxAlpnBytes)
+            return 0;
+    }
+    if (alpn_len == 0u)
+        return 0;
+
+    Writer w{dst, cap, 0, true};
+    w.U8(kHandshakeClientHello);
+    const u32 len_at = w.off;
+    w.U8(0);
+    w.U8(0);
+    w.U8(0);
+    const u32 body_start = w.off;
+
+    w.U16(kVersionTls12); // legacy_version = 0x0303
+    w.Bytes(client_random, kClientRandomBytes);
+    w.U8(0); // RFC 9001 §8.4: empty legacy_session_id
+    w.U16(2);
+    w.U16(kCipherTlsAes128GcmSha256); // TLS 1.3 only
+    w.U8(1);
+    w.U8(0); // legacy_compression_methods = { null }
+
+    const u32 ext_len_at = w.off;
+    w.U16(0);
+    const u32 ext_start = w.off;
+
+    // server_name (RFC 6066 §3)
+    w.U16(0x0000);
+    w.U16(static_cast<u16>(2u + 1u + 2u + host_len));
+    w.U16(static_cast<u16>(1u + 2u + host_len));
+    w.U8(0);
+    w.U16(static_cast<u16>(host_len));
+    w.Bytes(reinterpret_cast<const u8*>(hostname), host_len);
+
+    // supported_groups (x25519 only — avoids needless HRR for unseeded groups)
+    w.U16(0x000A);
+    w.U16(4);
+    w.U16(2);
+    w.U16(kGroupX25519);
+
+    WriteClientSigAlgs(&w);
+
+    // ALPN (RFC 7301 / RFC 9001 §8.1 / RFC 9250 §4.1)
+    w.U16(kExtAlpn);
+    w.U16(static_cast<u16>(2u + 1u + alpn_len));
+    w.U16(static_cast<u16>(1u + alpn_len));
+    w.U8(static_cast<u8>(alpn_len));
+    w.Bytes(reinterpret_cast<const u8*>(alpn_proto), alpn_len);
+
+    // supported_versions = { TLS 1.3 } only (RFC 9001 §4.2)
+    w.U16(0x002B);
+    w.U16(3);
+    w.U8(2);
+    w.U16(kVersionTls13);
+
+    // key_share = { x25519 }
+    w.U16(0x0033);
+    w.U16(static_cast<u16>(2u + 2u + 2u + kTls13X25519Bytes));
+    w.U16(static_cast<u16>(2u + 2u + kTls13X25519Bytes));
+    w.U16(kGroupX25519);
+    w.U16(kTls13X25519Bytes);
+    w.Bytes(x25519_public, kTls13X25519Bytes);
+
+    if (cookie_len > 0u) // cookie (HRR echo, RFC 8446 §4.2.2)
+    {
+        w.U16(0x002C);
+        w.U16(static_cast<u16>(2u + cookie_len));
+        w.U16(cookie_len);
+        w.Bytes(cookie, cookie_len);
+    }
+
+    // quic_transport_parameters (0x0039, RFC 9001 §8.2)
+    w.U16(kExtQuicTransportParams);
+    w.U16(quic_tp_len);
+    w.Bytes(quic_tp, quic_tp_len);
+
+    if (!w.ok || (w.off - ext_start) > 0xFFFFu || (w.off - body_start) > 0xFFFFFFu)
+    {
+        Wipe(dst, w.off);
+        return 0;
+    }
+    w.Patch16(ext_len_at, w.off - ext_start);
+    const u32 body_len = w.off - body_start;
+    dst[len_at] = static_cast<u8>((body_len >> 16) & 0xFF);
+    dst[len_at + 1] = static_cast<u8>((body_len >> 8) & 0xFF);
+    dst[len_at + 2] = static_cast<u8>(body_len & 0xFF);
+    if (!w.ok)
+    {
+        Wipe(dst, w.off);
+        return 0;
+    }
+    return w.off;
+}
+
 u32 Tls13BuildEndOfEarlyData(u8 dst[4])
 {
     if (dst == nullptr)
@@ -1668,21 +1859,30 @@ Tls13Result Fail(Tls13Client* c, const char* why)
     Wipe(c->cert_req_context, sizeof(c->cert_req_context));
     c->cert_req_context_len = 0;
     c->cert_req_sig_alg_count = 0;
+    c->quic_alpn_verified = false;
+    c->quic_peer_tp_received = false;
+    Wipe(c->quic_expected_alpn, sizeof(c->quic_expected_alpn));
+    c->quic_expected_alpn_len = 0;
+    Wipe(c->quic_local_tp, sizeof(c->quic_local_tp));
+    c->quic_local_tp_len = 0;
+    Wipe(c->quic_peer_tp, sizeof(c->quic_peer_tp));
+    c->quic_peer_tp_len = 0;
     return Tls13Result::Failed;
 }
 
 u32 ComputeAllowedEeMask(const u8* ch_msg, u32 ch_len);
 bool ClientHelloOfferedStatusRequest(const u8* ch_msg, u32 ch_len);
 
-// Plaintext ServerHello or HelloRetryRequest record.
-Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv, u8* out, u32 cap, u32* out_len)
+// Plaintext ServerHello or HelloRetryRequest handshake message (4-byte header + body).
+// Shared by the TLS 1.3 record path and the QUIC CRYPTO-frame path.
+Tls13Result HandleServerHelloMsg(Tls13Client* c, const u8* msg, u32 msg_len, u8* out, u32 cap, u32* out_len)
 {
     HandshakeView hv{};
-    if (rv.length < 4 || !TlsPeekHandshake(rv.payload, rv.length, &hv))
+    if (msg_len < 4 || !TlsPeekHandshake(msg, msg_len, &hv))
         return Fail(c, "malformed ServerHello record");
     if (hv.type != kHandshakeServerHello)
         return Fail(c, "expected ServerHello");
-    if (4u + hv.length != rv.length)
+    if (4u + hv.length != msg_len)
         return Fail(c, "ServerHello record carries trailing data");
 
     Tls13ServerHello sh{};
@@ -1704,8 +1904,12 @@ Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv, u8* out, u32
         // scalar was seeded) secp256r1; a group we never listed is an illegal_parameter.
         if (sh.key_share_group != 0 && sh.key_share_group != kGroupX25519 && sh.key_share_group != kGroupSecp256r1)
             return Fail(c, "HelloRetryRequest requested unsupported group");
-        if (sh.key_share_group == kGroupSecp256r1 && !c->p256_set)
+        if (sh.key_share_group == kGroupSecp256r1 && (c->quic_mode || !c->p256_set))
             return Fail(c, "HelloRetryRequest selected secp256r1 but no P-256 key was seeded");
+        if (c->quic_mode && sh.key_share_group == kGroupX25519)
+            return Fail(c, "QUIC HelloRetryRequest selected already-offered x25519");
+        if (c->quic_mode && !sh.has_cookie)
+            return Fail(c, "QUIC HelloRetryRequest without cookie would not modify ClientHello");
         if (!sh.has_cookie && sh.key_share_group == 0)
             return Fail(c, "empty HelloRetryRequest");
         c->hrr_group = sh.key_share_group;
@@ -1734,7 +1938,23 @@ Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv, u8* out, u32
         CopyBytes13(msg_hash + 4, ch1_hash, kTls13HashBytes);
         TranscriptInit(&c->transcript);
         TranscriptUpdate(&c->transcript, msg_hash, sizeof(msg_hash));
-        TranscriptUpdate(&c->transcript, rv.payload, rv.length);
+        TranscriptUpdate(&c->transcript, msg, msg_len);
+
+        if (c->quic_mode)
+        {
+            u8 pub[kTls13X25519Bytes];
+            crypto::X25519Base(pub, c->x25519_private);
+            const u32 ch2_len = Tls13BuildQuicClientHello(
+                c->client_random, pub, c->hostname, c->quic_expected_alpn, c->quic_local_tp, c->quic_local_tp_len,
+                c->hrr_cookie_len > 0 ? c->hrr_cookie : nullptr, c->hrr_cookie_len, out, cap);
+            Wipe(pub, sizeof(pub));
+            if (ch2_len == 0)
+                return Fail(c, "QUIC ClientHello2 build failed");
+            TranscriptUpdate(&c->transcript, out, ch2_len);
+            *out_len = ch2_len;
+            c->state = Tls13State::WaitServerHello;
+            return Tls13Result::NeedMore;
+        }
 
         u32 off = 0;
         if (c->session_id_len > 0 && !c->client_ccs_sent)
@@ -1808,7 +2028,7 @@ Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv, u8* out, u32
     const u8* psk = nullptr;
     if (sh.has_psk)
     {
-        if (!c->psk_offered || !c->psk_ticket.valid || sh.psk_identity != 0)
+        if (c->quic_mode || !c->psk_offered || !c->psk_ticket.valid || sh.psk_identity != 0)
             return Fail(c, "unexpected or invalid PSK identity");
         c->psk_accepted = true;
         psk = c->psk_ticket.psk;
@@ -1835,7 +2055,7 @@ Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv, u8* out, u32
         crypto::X25519(shared, c->x25519_private, sh.key_share);
     }
 
-    TranscriptUpdate(&c->transcript, rv.payload, rv.length);
+    TranscriptUpdate(&c->transcript, msg, msg_len);
     u8 hello_hash[kTls13HashBytes];
     TranscriptSnapshot(&c->transcript, hello_hash);
     const bool ok = Tls13DeriveHandshakeSecretsEx(&c->ks, psk, shared, hello_hash);
@@ -1845,14 +2065,22 @@ Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv, u8* out, u32
     c->hrr_cookie_len = 0;
     if (!ok)
         return Fail(c, "key schedule failed (all-zero X25519 shared secret)");
-    if (!Tls13DeriveTrafficKeys(c->ks.server_handshake_traffic_secret, &c->hs_read) ||
-        !Tls13DeriveTrafficKeys(c->ks.client_handshake_traffic_secret, &c->hs_write))
-        return Fail(c, "handshake traffic key derivation failed");
+    if (!c->quic_mode)
+    {
+        if (!Tls13DeriveTrafficKeys(c->ks.server_handshake_traffic_secret, &c->hs_read) ||
+            !Tls13DeriveTrafficKeys(c->ks.client_handshake_traffic_secret, &c->hs_write))
+            return Fail(c, "handshake traffic key derivation failed");
+    }
     Wipe(c->x25519_private, sizeof(c->x25519_private));
     Wipe(c->p256_private, sizeof(c->p256_private));
     c->p256_set = false;
     c->state = Tls13State::WaitEncryptedExtensions;
     return Tls13Result::NeedMore;
+}
+
+Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv, u8* out, u32 cap, u32* out_len)
+{
+    return HandleServerHelloMsg(c, rv.payload, rv.length, out, cap, out_len);
 }
 
 // Server Finished verified: derive the application keys, answer with the
@@ -1871,7 +2099,8 @@ Tls13Result HandleServerFinished(Tls13Client* c, const u8* msg, u32 msg_len, con
         return Fail(c, "application secret derivation failed");
 
     u32 off = 0;
-    if (c->session_id_len > 0 && !c->client_ccs_sent) // middlebox-compat dummy ChangeCipherSpec (RFC 8446 App. D.4)
+    if (!c->quic_mode && c->session_id_len > 0 &&
+        !c->client_ccs_sent) // middlebox-compat dummy ChangeCipherSpec (RFC 8446 App. D.4)
     {
         if (cap < 6)
             return Fail(c, "output buffer too small");
@@ -1895,72 +2124,119 @@ Tls13Result HandleServerFinished(Tls13Client* c, const u8* msg, u32 msg_len, con
                 }
             }
         }
-        if (cap - off <= kRecordOverhead)
+        if (c->quic_mode)
         {
-            Wipe(out, off);
-            return Fail(c, "output buffer too small for client Certificate");
-        }
-        const u32 max_pt = cap - off - kRecordOverhead;
-        const u32 cert_msg_len = Tls13BuildClientCertificate(
-            c->cert_req_context, c->cert_req_context_len, send_cert ? c->client_auth.cert_der : nullptr,
-            send_cert ? c->client_auth.cert_len : 0, send_cert ? c->client_auth.chain_ders : nullptr,
-            send_cert ? c->client_auth.chain_lens : nullptr, send_cert ? c->client_auth.chain_count : 0, out + off + 5,
-            max_pt);
-        if (cert_msg_len == 0 || cert_msg_len > kTls13MaxPlaintext)
-        {
-            Wipe(out, off);
-            return Fail(c, "client Certificate build failed");
-        }
-        TranscriptUpdate(&c->transcript, out + off + 5, cert_msg_len);
-        const u32 cert_rec =
-            Tls13EncryptRecord(&c->hs_write, kContentHandshake, out + off + 5, cert_msg_len, out + off, cap - off);
-        if (cert_rec == 0)
-        {
-            Wipe(out, off);
-            return Fail(c, "client Certificate encrypt failed");
-        }
-        off += cert_rec;
-
-        if (send_cert)
-        {
-            u8 hash_cc[kTls13HashBytes];
-            u8 cv_content[kTls13CertVerifyContentBytes];
-            u8 sig[512];
-            u32 sig_len = 0;
-            crypto::ScopeWipe wipe_cc{hash_cc, sizeof(hash_cc)};
-            crypto::ScopeWipe wipe_cvc{cv_content, sizeof(cv_content)};
-            crypto::ScopeWipe wipe_sig{sig, sizeof(sig)};
-            TranscriptSnapshot(&c->transcript, hash_cc);
-            Tls13CertVerifyContent(hash_cc, /*server=*/false, cv_content);
-            if (!c->client_auth.sign_fn(c->client_auth.sig_alg, cv_content, sizeof(cv_content), sig, sizeof(sig),
-                                        &sig_len, c->client_auth.sign_ctx) ||
-                sig_len == 0 || sig_len > sizeof(sig))
+            const u32 cert_msg_len = Tls13BuildClientCertificate(
+                c->cert_req_context, c->cert_req_context_len, send_cert ? c->client_auth.cert_der : nullptr,
+                send_cert ? c->client_auth.cert_len : 0, send_cert ? c->client_auth.chain_ders : nullptr,
+                send_cert ? c->client_auth.chain_lens : nullptr, send_cert ? c->client_auth.chain_count : 0, out + off,
+                cap - off);
+            if (cert_msg_len == 0)
             {
                 Wipe(out, off);
-                return Fail(c, "client CertificateVerify sign failed");
+                return Fail(c, "QUIC client Certificate build failed");
             }
+            TranscriptUpdate(&c->transcript, out + off, cert_msg_len);
+            off += cert_msg_len;
+            if (send_cert)
+            {
+                u8 hash_cc[kTls13HashBytes];
+                u8 cv_content[kTls13CertVerifyContentBytes];
+                u8 sig[512];
+                u32 sig_len = 0;
+                crypto::ScopeWipe wipe_cc{hash_cc, sizeof(hash_cc)};
+                crypto::ScopeWipe wipe_cvc{cv_content, sizeof(cv_content)};
+                crypto::ScopeWipe wipe_sig{sig, sizeof(sig)};
+                TranscriptSnapshot(&c->transcript, hash_cc);
+                Tls13CertVerifyContent(hash_cc, /*server=*/false, cv_content);
+                if (!c->client_auth.sign_fn(c->client_auth.sig_alg, cv_content, sizeof(cv_content), sig, sizeof(sig),
+                                            &sig_len, c->client_auth.sign_ctx) ||
+                    sig_len == 0 || sig_len > sizeof(sig))
+                {
+                    Wipe(out, off);
+                    return Fail(c, "QUIC client CertificateVerify sign failed");
+                }
+                const u32 cv_msg_len =
+                    Tls13BuildClientCertVerify(c->client_auth.sig_alg, sig, sig_len, out + off, cap - off);
+                if (cv_msg_len == 0)
+                {
+                    Wipe(out, off);
+                    return Fail(c, "QUIC client CertificateVerify build failed");
+                }
+                TranscriptUpdate(&c->transcript, out + off, cv_msg_len);
+                off += cv_msg_len;
+                c->client_cert_sent = true;
+            }
+        }
+        else
+        {
             if (cap - off <= kRecordOverhead)
             {
                 Wipe(out, off);
-                return Fail(c, "output buffer too small for client CertificateVerify");
+                return Fail(c, "output buffer too small for client Certificate");
             }
-            const u32 cv_msg_len = Tls13BuildClientCertVerify(c->client_auth.sig_alg, sig, sig_len, out + off + 5,
-                                                              cap - off - kRecordOverhead);
-            if (cv_msg_len == 0 || cv_msg_len > kTls13MaxPlaintext)
+            const u32 max_pt = cap - off - kRecordOverhead;
+            const u32 cert_msg_len = Tls13BuildClientCertificate(
+                c->cert_req_context, c->cert_req_context_len, send_cert ? c->client_auth.cert_der : nullptr,
+                send_cert ? c->client_auth.cert_len : 0, send_cert ? c->client_auth.chain_ders : nullptr,
+                send_cert ? c->client_auth.chain_lens : nullptr, send_cert ? c->client_auth.chain_count : 0,
+                out + off + 5, max_pt);
+            if (cert_msg_len == 0 || cert_msg_len > kTls13MaxPlaintext)
             {
                 Wipe(out, off);
-                return Fail(c, "client CertificateVerify build failed");
+                return Fail(c, "client Certificate build failed");
             }
-            TranscriptUpdate(&c->transcript, out + off + 5, cv_msg_len);
-            const u32 cv_rec =
-                Tls13EncryptRecord(&c->hs_write, kContentHandshake, out + off + 5, cv_msg_len, out + off, cap - off);
-            if (cv_rec == 0)
+            TranscriptUpdate(&c->transcript, out + off + 5, cert_msg_len);
+            const u32 cert_rec =
+                Tls13EncryptRecord(&c->hs_write, kContentHandshake, out + off + 5, cert_msg_len, out + off, cap - off);
+            if (cert_rec == 0)
             {
                 Wipe(out, off);
-                return Fail(c, "client CertificateVerify encrypt failed");
+                return Fail(c, "client Certificate encrypt failed");
             }
-            off += cv_rec;
-            c->client_cert_sent = true;
+            off += cert_rec;
+
+            if (send_cert)
+            {
+                u8 hash_cc[kTls13HashBytes];
+                u8 cv_content[kTls13CertVerifyContentBytes];
+                u8 sig[512];
+                u32 sig_len = 0;
+                crypto::ScopeWipe wipe_cc{hash_cc, sizeof(hash_cc)};
+                crypto::ScopeWipe wipe_cvc{cv_content, sizeof(cv_content)};
+                crypto::ScopeWipe wipe_sig{sig, sizeof(sig)};
+                TranscriptSnapshot(&c->transcript, hash_cc);
+                Tls13CertVerifyContent(hash_cc, /*server=*/false, cv_content);
+                if (!c->client_auth.sign_fn(c->client_auth.sig_alg, cv_content, sizeof(cv_content), sig, sizeof(sig),
+                                            &sig_len, c->client_auth.sign_ctx) ||
+                    sig_len == 0 || sig_len > sizeof(sig))
+                {
+                    Wipe(out, off);
+                    return Fail(c, "client CertificateVerify sign failed");
+                }
+                if (cap - off <= kRecordOverhead)
+                {
+                    Wipe(out, off);
+                    return Fail(c, "output buffer too small for client CertificateVerify");
+                }
+                const u32 cv_msg_len = Tls13BuildClientCertVerify(c->client_auth.sig_alg, sig, sig_len, out + off + 5,
+                                                                  cap - off - kRecordOverhead);
+                if (cv_msg_len == 0 || cv_msg_len > kTls13MaxPlaintext)
+                {
+                    Wipe(out, off);
+                    return Fail(c, "client CertificateVerify build failed");
+                }
+                TranscriptUpdate(&c->transcript, out + off + 5, cv_msg_len);
+                const u32 cv_rec = Tls13EncryptRecord(&c->hs_write, kContentHandshake, out + off + 5, cv_msg_len,
+                                                      out + off, cap - off);
+                if (cv_rec == 0)
+                {
+                    Wipe(out, off);
+                    return Fail(c, "client CertificateVerify encrypt failed");
+                }
+                off += cv_rec;
+                c->client_cert_sent = true;
+            }
         }
     }
 
@@ -1994,17 +2270,33 @@ Tls13Result HandleServerFinished(Tls13Client* c, const u8* msg, u32 msg_len, con
         return Fail(c, "resumption master secret derivation failed");
     }
 
-    const u32 rec = Tls13EncryptRecord(&c->hs_write, kContentHandshake, fin, sizeof(fin), out + off, cap - off);
-    Wipe(fin, sizeof(fin));
-    if (rec == 0)
+    if (c->quic_mode)
     {
-        Wipe(res_master, sizeof(res_master));
-        Wipe(out, off);
-        return Fail(c, "client Finished encrypt failed");
+        if (cap - off < sizeof(fin))
+        {
+            Wipe(fin, sizeof(fin));
+            Wipe(res_master, sizeof(res_master));
+            Wipe(out, off);
+            return Fail(c, "output buffer too small for QUIC client Finished");
+        }
+        CopyBytes13(out + off, fin, sizeof(fin));
+        Wipe(fin, sizeof(fin));
+        off += sizeof(fin);
     }
-    if (c->session_id_len > 0 && !c->client_ccs_sent)
-        c->client_ccs_sent = true;
-    off += rec;
+    else
+    {
+        const u32 rec = Tls13EncryptRecord(&c->hs_write, kContentHandshake, fin, sizeof(fin), out + off, cap - off);
+        Wipe(fin, sizeof(fin));
+        if (rec == 0)
+        {
+            Wipe(res_master, sizeof(res_master));
+            Wipe(out, off);
+            return Fail(c, "client Finished encrypt failed");
+        }
+        if (c->session_id_len > 0 && !c->client_ccs_sent)
+            c->client_ccs_sent = true;
+        off += rec;
+    }
 
     Tls13Session& s = c->session;
     Tls13SessionWipe(&s);
@@ -2012,8 +2304,11 @@ Tls13Result HandleServerFinished(Tls13Client* c, const u8* msg, u32 msg_len, con
     CopyBytes13(s.read_secret, c->ks.server_application_traffic_secret, kTls13HashBytes);
     CopyBytes13(s.resumption_master_secret, res_master, kTls13HashBytes);
     Wipe(res_master, sizeof(res_master));
-    if (!Tls13DeriveTrafficKeys(s.write_secret, &s.write) || !Tls13DeriveTrafficKeys(s.read_secret, &s.read))
-        return Fail(c, "application traffic key derivation failed");
+    if (!c->quic_mode)
+    {
+        if (!Tls13DeriveTrafficKeys(s.write_secret, &s.write) || !Tls13DeriveTrafficKeys(s.read_secret, &s.read))
+            return Fail(c, "application traffic key derivation failed");
+    }
     s.active = true;
 
     Tls13KeyScheduleWipe(&c->ks);
@@ -2036,8 +2331,30 @@ Tls13Result HandleHandshakeMessage(Tls13Client* c, const u8* msg, u32 msg_len, u
     case Tls13State::WaitEncryptedExtensions:
         if (type != kHandshakeEncryptedExtensions)
             return Fail(c, "expected EncryptedExtensions");
-        if (!Tls13ParseEncryptedExtensions(body, body_len, c->allowed_ee_ext))
-            return Fail(c, "EncryptedExtensions parse failed");
+        if (c->quic_mode)
+        {
+            Tls13QuicEncryptedExtensions qee{};
+            if (!Tls13ParseQuicEncryptedExtensions(body, body_len, &qee))
+            {
+                if (qee.syntax_ok && !qee.has_alpn)
+                    return Fail(c, "QUIC ALPN missing");
+                return Fail(c, "QUIC EncryptedExtensions parse failed");
+            }
+            if (!qee.has_alpn || qee.alpn_len != c->quic_expected_alpn_len ||
+                !CtEqual(qee.alpn, reinterpret_cast<const u8*>(c->quic_expected_alpn), qee.alpn_len))
+                return Fail(c, "QUIC ALPN missing or mismatch");
+            if (!qee.has_quic_tp || qee.quic_tp_len == 0u || qee.quic_tp_len > kTls13MaxQuicTpBytes)
+                return Fail(c, "QUIC transport_parameters missing or oversized");
+            CopyBytes13(c->quic_peer_tp, qee.quic_tp, qee.quic_tp_len);
+            c->quic_peer_tp_len = qee.quic_tp_len;
+            c->quic_peer_tp_received = true;
+            c->quic_alpn_verified = true;
+        }
+        else
+        {
+            if (!Tls13ParseEncryptedExtensions(body, body_len, c->allowed_ee_ext))
+                return Fail(c, "EncryptedExtensions parse failed");
+        }
         TranscriptUpdate(&c->transcript, msg, msg_len);
         c->state = c->psk_accepted ? Tls13State::WaitFinished : Tls13State::WaitCertificate;
         return Tls13Result::NeedMore;
@@ -2327,6 +2644,15 @@ bool Tls13ClientInitRaw(Tls13Client* c, const u8 client_random[kClientRandomByte
         c->cert_req_sig_algs[i] = 0;
     c->client_auth = Tls13ClientAuthConfig{};
     c->client_cert_sent = false;
+    c->quic_mode = false;
+    c->quic_alpn_verified = false;
+    c->quic_peer_tp_received = false;
+    c->quic_expected_alpn_len = 0;
+    Wipe(c->quic_expected_alpn, sizeof(c->quic_expected_alpn));
+    c->quic_local_tp_len = 0;
+    Wipe(c->quic_local_tp, sizeof(c->quic_local_tp));
+    c->quic_peer_tp_len = 0;
+    Wipe(c->quic_peer_tp, sizeof(c->quic_peer_tp));
     c->err = nullptr;
     c->state = Tls13State::WaitServerHello;
     return true;
@@ -2401,6 +2727,8 @@ Tls13Result Tls13ClientFeedRecord(Tls13Client* c, const u8* rec, u32 rec_len, u8
     if (rec == nullptr || out == nullptr || out_len == nullptr)
         return Fail(c, "bad argument");
     *out_len = 0;
+    if (c->quic_mode)
+        return Fail(c, "record API called on QUIC TLS client");
     if (c->state == Tls13State::Failed || c->state == Tls13State::Established || c->state == Tls13State::Init)
         return Tls13Result::Failed;
 
@@ -2457,6 +2785,162 @@ Tls13Result Tls13ClientFeedRecord(Tls13Client* c, const u8* rec, u32 rec_len, u8
     }
 }
 
+u32 Tls13ClientStartQuic(Tls13Client* c, const u8 client_random[kClientRandomBytes],
+                         const u8 x25519_private[kTls13X25519Bytes], const char* hostname, const char* alpn_proto,
+                         const u8* quic_tp, u16 quic_tp_len, Tls13CertVerifyFn verify, void* verify_ctx, u8* ch_msg,
+                         u32 cap)
+{
+    if (c == nullptr || client_random == nullptr || x25519_private == nullptr || hostname == nullptr ||
+        alpn_proto == nullptr || quic_tp == nullptr || quic_tp_len == 0u || quic_tp_len > kTls13MaxQuicTpBytes ||
+        verify == nullptr || ch_msg == nullptr)
+        return 0;
+
+    u32 host_len = 0;
+    while (hostname[host_len] != '\0')
+    {
+        if (++host_len >= sizeof(c->hostname))
+            return 0; // never silently truncate a certificate hostname
+    }
+    if (host_len == 0u)
+        return 0;
+
+    u32 alpn_len = 0;
+    while (alpn_proto[alpn_len] != '\0')
+    {
+        if (++alpn_len > kTls13MaxAlpnBytes)
+            return 0;
+    }
+    if (alpn_len == 0u)
+        return 0;
+
+    u8 pub[kTls13X25519Bytes];
+    crypto::X25519Base(pub, x25519_private);
+    const u32 n = Tls13BuildQuicClientHello(client_random, pub, hostname, alpn_proto, quic_tp, quic_tp_len, nullptr, 0,
+                                            ch_msg, cap);
+    Wipe(pub, sizeof(pub));
+    if (n == 0)
+        return 0;
+    if (!Tls13ClientInitRaw(c, client_random, nullptr, 0, x25519_private, ch_msg, n, hostname, verify, verify_ctx))
+        return 0;
+
+    c->quic_mode = true;
+    c->quic_alpn_verified = false;
+    c->quic_peer_tp_received = false;
+    c->quic_expected_alpn_len = static_cast<u8>(alpn_len);
+    for (u32 i = 0; i < alpn_len; ++i)
+        c->quic_expected_alpn[i] = alpn_proto[i];
+    c->quic_expected_alpn[alpn_len] = '\0';
+    CopyBytes13(c->quic_local_tp, quic_tp, quic_tp_len);
+    c->quic_local_tp_len = quic_tp_len;
+    return n;
+}
+
+Tls13Result Tls13ClientFeedQuicCrypto(Tls13Client* c, Tls13QuicLevel level, const u8* data, u32 len, u8* out, u32 cap,
+                                      u32* out_len)
+{
+    if (c == nullptr)
+        return Tls13Result::Failed;
+    if (data == nullptr || len == 0u || out == nullptr || out_len == nullptr)
+        return Fail(c, "bad QUIC CRYPTO argument");
+    *out_len = 0;
+    if (!c->quic_mode)
+        return Fail(c, "QUIC CRYPTO API called on record TLS client");
+    if (c->state == Tls13State::Failed || c->state == Tls13State::Init)
+        return Tls13Result::Failed;
+
+    if (level == Tls13QuicLevel::Application)
+    {
+        if (c->state != Tls13State::Established)
+            return Fail(c, "Application CRYPTO received before handshake established");
+        if (len > kTls13HsBufBytes - c->hs_len)
+            return Fail(c, "Application CRYPTO exceeds reassembly buffer");
+        CopyBytes13(c->hs_buf + c->hs_len, data, len);
+        c->hs_len += len;
+        u32 pos = 0;
+        while (c->hs_len - pos >= 4u)
+        {
+            const u8 msg_type = c->hs_buf[pos];
+            // RFC 9001 §4.4 / §6: KeyUpdate and post-handshake CertificateRequest are forbidden in QUIC.
+            if (msg_type == kHandshakeKeyUpdate)
+                return Fail(c, "QUIC forbids TLS KeyUpdate post-handshake message");
+            if (msg_type == kHandshakeCertificateRequest)
+                return Fail(c, "QUIC forbids post-handshake CertificateRequest");
+            if (msg_type != kHandshakeNewSessionTicket)
+                return Fail(c, "unexpected post-handshake TLS message in QUIC Application CRYPTO");
+            const u32 body_len = LoadU24(c->hs_buf + pos + 1u);
+            if (body_len > kTls13HsBufBytes - 4u)
+                return Fail(c, "post-handshake TLS message exceeds reassembly buffer");
+            const u32 msg_len = 4u + body_len;
+            if (c->hs_len - pos < msg_len)
+                break;
+            // RFC 8446 §4.6.1 & RFC 9001 §4.6.1: validate NewSessionTicket wire structure and
+            // require early_data.max_early_data_size == 0xffffffff whenever early_data is present.
+            Tls13NewSessionTicket nst{};
+            if (!Tls13ParseNewSessionTicket(c->hs_buf + pos + 4u, body_len, &nst))
+                return Fail(c, "malformed QUIC post-handshake NewSessionTicket");
+            if (nst.has_early_data && nst.max_early_data != 0xFFFFFFFFu)
+                return Fail(c, "QUIC NewSessionTicket early_data max_early_data_size != 0xffffffff");
+            pos += msg_len;
+        }
+        if (pos > 0u)
+        {
+            const u32 rem = c->hs_len - pos;
+            for (u32 i = 0; i < rem; ++i)
+                c->hs_buf[i] = c->hs_buf[pos + i];
+            c->hs_len = rem;
+        }
+        return Tls13Result::Established;
+    }
+
+    if (c->state == Tls13State::Established)
+        return Fail(c, "unexpected Initial/Handshake CRYPTO after handshake established");
+
+    if (level == Tls13QuicLevel::Initial)
+    {
+        if (c->state != Tls13State::WaitServerHello)
+            return Fail(c, "Initial CRYPTO received after ServerHello");
+        if (len > kTls13HsBufBytes - c->hs_len)
+            return Fail(c, "Initial CRYPTO exceeds reassembly buffer");
+        CopyBytes13(c->hs_buf + c->hs_len, data, len);
+        c->hs_len += len;
+        if (c->hs_len < 4u)
+            return Tls13Result::NeedMore;
+        const u32 msg_len = 4u + LoadU24(c->hs_buf + 1u);
+        if (msg_len > kTls13HsBufBytes)
+            return Fail(c, "Initial handshake message exceeds reassembly buffer");
+        if (c->hs_len < msg_len)
+            return Tls13Result::NeedMore;
+        // RFC 9001 §4.1.3: nothing may follow ServerHello at Initial encryption level.
+        if (c->hs_len != msg_len)
+            return Fail(c, "trailing CRYPTO bytes after ServerHello at Initial level");
+        const Tls13Result res = HandleServerHelloMsg(c, c->hs_buf, msg_len, out, cap, out_len);
+        c->hs_len = 0u;
+        return res;
+    }
+
+    // level == Tls13QuicLevel::Handshake
+    if (c->state == Tls13State::WaitServerHello)
+        return Fail(c, "Handshake CRYPTO received before ServerHello");
+    if (len > kTls13HsBufBytes - c->hs_len)
+        return Fail(c, "Handshake CRYPTO exceeds reassembly buffer");
+    CopyBytes13(c->hs_buf + c->hs_len, data, len);
+    c->hs_len += len;
+    return DrainHandshake(c, out, cap, out_len);
+}
+
+bool Tls13ClientGetQuicHandshakeSecrets(const Tls13Client* c, u8 client_hs[kTls13HashBytes],
+                                        u8 server_hs[kTls13HashBytes])
+{
+    if (c == nullptr || client_hs == nullptr || server_hs == nullptr || !c->quic_mode)
+        return false;
+    if (c->state != Tls13State::WaitEncryptedExtensions && c->state != Tls13State::WaitCertificate &&
+        c->state != Tls13State::WaitCertificateVerify && c->state != Tls13State::WaitFinished)
+        return false;
+    CopyBytes13(client_hs, c->ks.client_handshake_traffic_secret, kTls13HashBytes);
+    CopyBytes13(server_hs, c->ks.server_handshake_traffic_secret, kTls13HashBytes);
+    return true;
+}
+
 bool Tls13ClientSetP256Key(Tls13Client* c, const u8 p256_private[kP256ScalarBytes])
 {
     if (c == nullptr || p256_private == nullptr || !crypto::P256PrivateIsValid(p256_private))
@@ -2487,6 +2971,15 @@ void Tls13ClientWipe(Tls13Client* c)
     c->cert_req_context_len = 0;
     c->cert_req_sig_alg_count = 0;
     c->client_auth = Tls13ClientAuthConfig{};
+    c->quic_mode = false;
+    c->quic_alpn_verified = false;
+    c->quic_peer_tp_received = false;
+    c->quic_expected_alpn_len = 0;
+    Wipe(c->quic_expected_alpn, sizeof(c->quic_expected_alpn));
+    c->quic_local_tp_len = 0;
+    Wipe(c->quic_local_tp, sizeof(c->quic_local_tp));
+    c->quic_peer_tp_len = 0;
+    Wipe(c->quic_peer_tp, sizeof(c->quic_peer_tp));
 }
 
 bool Tls13SessionRotateRead(Tls13Session* s)

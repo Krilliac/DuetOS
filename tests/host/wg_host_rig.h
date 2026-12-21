@@ -68,6 +68,7 @@ struct Rig
     u32 outer_frames = 0;           // frames to the peer endpoint port
     u32 other_frames = 0;
     std::vector<Packet> frames; // every Ethernet frame the node transmitted, in order
+    void (*on_tx_frame)(const u8* frame, u64 len) = nullptr;
 };
 
 inline Rig g_rig;
@@ -198,26 +199,35 @@ inline bool RigTx(void*, u32, const void* frame, u64 len)
     if (len < 34 || b[12] != 0x08 || b[13] != 0x00)
     {
         ++g_rig.other_frames;
-        return true;
     }
-    const u8* ip = b + 14;
-    const u64 ihl = static_cast<u64>(ip[0] & 0x0F) * 4;
-    const bool to_peer_ip = std::memcmp(ip + 16, kPeerIp.octets, 4) == 0;
-    if (to_peer_ip && ip[9] == 17 && len >= 14 + ihl + 8 && Be16(ip + ihl + 2) == kRemotePort)
-    {
-        ++g_rig.outer_frames;
-        const u16 udp_len = Be16(ip + ihl + 4);
-        Packet p;
-        p.bytes.assign(ip + ihl + 8, ip + ihl + udp_len);
-        g_rig.to_peer.push_back(std::move(p));
-        return true;
-    }
-    if (IsOwned(ip))
-        ++g_rig.clear_to_owned;
-    else if (std::memcmp(ip + 16, kPlainIp.octets, 4) == 0)
-        ++g_rig.clear_to_plain;
     else
-        ++g_rig.other_frames;
+    {
+        const u8* ip = b + 14;
+        const u64 ihl = static_cast<u64>(ip[0] & 0x0F) * 4;
+        const bool to_peer_ip = std::memcmp(ip + 16, kPeerIp.octets, 4) == 0;
+        if (to_peer_ip && ip[9] == 17 && len >= 14 + ihl + 8 && Be16(ip + ihl + 2) == kRemotePort)
+        {
+            ++g_rig.outer_frames;
+            const u16 udp_len = Be16(ip + ihl + 4);
+            Packet p;
+            p.bytes.assign(ip + ihl + 8, ip + ihl + udp_len);
+            g_rig.to_peer.push_back(std::move(p));
+        }
+        else if (IsOwned(ip))
+        {
+            ++g_rig.clear_to_owned;
+        }
+        else if (std::memcmp(ip + 16, kPlainIp.octets, 4) == 0)
+        {
+            ++g_rig.clear_to_plain;
+        }
+        else
+        {
+            ++g_rig.other_frames;
+        }
+    }
+    if (g_rig.on_tx_frame != nullptr)
+        g_rig.on_tx_frame(b, len);
     return true;
 }
 

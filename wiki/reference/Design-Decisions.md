@@ -18237,15 +18237,19 @@ Rejected:
 - Restoring erased payloads on failure: the bytes are gone once erased, and a backup per payload doubles the store's writes for a rare error.
 - Saving after each erase: N database writes per cascade, and a failed save in the middle still leaves erased payloads named.
 
-### QUIC caller: required by owner decision 12, built in follow-up lane L13b-quic-caller (2026-12-20, L13a-net-services-owner)
+### QUIC caller: DNS-over-QUIC (RFC 9250) wired into the system resolver (2026-12-20, L13b-quic-caller)
 
-Owner decision 12 requires a real caller for `kernel/net/quic.cpp`. That is unchanged. Amendment A1 to decision 12 (2026-12-20) moves the work out of this lane into its own follow-up lane, `L13b-quic-caller`: a QUIC consumer (DNS-over-QUIC behind the resolver policy, or an HTTP/3 fetch path) has its own policy, test and smoke surface and should not hold up the WireGuard / DoH / mDNS / RDP work delivered here. This lane does not decline the caller; it does not contain it.
+Owner decision 12 (and Amendment A1, 2026-12-20) required a real production caller for `kernel/net/quic.cpp`. Follow-up lane `L13b-quic-caller` delivers RFC 9250 DNS-over-QUIC (`kernel/net/doq.{h,cpp}`) behind the system name resolver (`name_resolver.{h,cpp}`, `name_resolver_kernel.cpp`, `resolver doq on|off`).
 
-Until L13b lands, `quic.cpp` stays a KAT-validated codec plus RFC 9001 Initial protection library with no caller, and its `// GAP:` marker names what is missing (UDP transport, loss recovery, TLS 1.3 handshake driver, a caller) and points at L13b.
+- Extends `kernel/net/quic.{h,cpp}` with RFC 9001 Handshake and 1-RTT Short Header AEAD + header protection, and `kernel/net/tls13.{h,cpp}` with a minimal QUIC CRYPTO-frame driver (`Tls13ClientStartQuic` / `Tls13ClientFeedQuicCrypto` / `Tls13ClientGetQuicHandshakeSecrets`, ALPN `"doq"`, mandatory `quic_transport_parameters`, strict RFC 9001 level enforcement) reusing the existing Rust TLS parsers without ABI churn.
+- Off by default, strict by default (no plaintext UDP/53 fallback unless the admin passes `fallback`), admin-gated (`resolver doq on IPV4 HOST [PORT] [fallback]`), zero listening sockets (ephemeral connected UDP socket per query), and directly verifies peer certificates via `x509::Verify(..., time::RealtimeUnixFloored())` so DoQ works from boot without waiting for the browser's verifier hook.
+- Precedence is `Literal > Mdns > Doq > Doh > Udp`; shares the single-in-flight re-entrancy guard with DoH so nested lookups never recurse or leak to UDP/53.
+- Cost, stated plainly: one short-lived QUIC v1 connection per query (no 0-RTT, Retry, key-phase rotation, or connection migration), A-only through `NetDnsQueryA`, and live internet DoQ interop is PROOF pending (verified in host ASan+UBSan against an in-process RFC 9000/9001/9250 peer with real ECDSA-P256 / RSA-PSS X.509 verification in `test_net_doq` and over the real UDP/IPv4/Ethernet stack in `test_net_resolver_stack`).
 
 Rejected:
-- Deleting `quic.cpp` under the wire-or-delete rule: the owner decided it gets a caller, and the code is KAT-validated, so L13b would only have to write it again.
-- Building the caller inside L13a: ruled out by amendment A1 (scope of this lane, not of the decision).
+- Deleting `quic.cpp` under the wire-or-delete rule: owner decision 12 requires a real caller.
+- Building an HTTP/3 + QPACK client first: far wider surface (control/QPACK streams, HTTP/3 frame state machine, browser integration) when the system resolver already has a clean bootstrap-IP + SNI + strict-fallback policy surface.
+- Leaving `KDoqVerifyCert` dependent on the browser's `TlsSocketSetVerifier`: calling `x509::Verify` directly with `RealtimeUnixFloored()` avoids DoH's boot-time verifier gap.
 
 ### RDP listener: built, off by default, behind an access-key pre-handshake (2026-12-20, L13a-net-services-owner)
 

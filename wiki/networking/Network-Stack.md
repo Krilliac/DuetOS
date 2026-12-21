@@ -576,25 +576,41 @@ net smoke) did not change. `tools/test/check-resolver-wiring.sh` pins the wiring
    that one on-link reply is exempt from the ingress default policy (it comes from the responder's
    unicast address, so connection tracking cannot match it). An off-link source gets neither the
    exemption nor a hearing. `resolver mdns off` sends `.local` to DNS instead.
-3. With DoH on (`resolver doh on IPV4 HOST [PORT] [fallback]`), the lookup is an RFC 8484 POST over
+3. With DoQ on (`resolver doq on IPV4 HOST [PORT] [fallback]`, default port 853), the lookup runs
+   an RFC 9250 DNS-over-QUIC exchange (`kernel/net/doq.{h,cpp}`) over an ephemeral connected UDP
+   socket (zero listening sockets) using real QUIC v1 Initial, Handshake, and 1-RTT packet
+   protection (`kernel/net/quic.{h,cpp}`) and the TLS 1.3 QUIC CRYPTO-frame handshake
+   (`kernel/net/tls13.{h,cpp}` with ALPN `"doq"`, mandatory `quic_transport_parameters` CID
+   validation, RFC 9001 level checks, and `x509::Verify` against `HOST` using
+   `time::RealtimeUnixFloored()`, so DoQ verifies certificates from boot without waiting for the
+   browser). Off by default and strict by default: a transport, TLS, or certificate failure refuses
+   the lookup rather than falling back to UDP/53; `fallback` opts into UDP/53 fallback. Valid
+   negative answers are final. Takes precedence over DoH when both are enabled; shares the
+   single-in-flight re-entrancy guard with DoH so nested lookups never recurse or leak to UDP/53.
+4. With DoH on (`resolver doh on IPV4 HOST [PORT] [fallback]`), the lookup is an RFC 8484 POST over
    `tls_socket` to the given bootstrap address, verified against `HOST`. Off by default and strict
    by default: a transport failure refuses the lookup rather than falling back to UDP/53;
-   `fallback` opts into that. A valid negative answer is final. One exchange at a time; a lookup
-   the TLS layer makes during the exchange (revocation) is refused under the strict policy.
-4. Otherwise the plain UDP/53 query.
+   `fallback` opts into that. A valid negative answer is final. One encrypted exchange at a time; a
+   lookup the TLS layer makes during the exchange (revocation) is refused under the strict policy.
+5. Otherwise the plain UDP/53 query.
 
 The mDNS responder (`net/mdns_service.cpp`) is a separate, opt-in listener: `resolver mdns respond
 on [LABEL]` binds UDP 5353 and answers for `LABEL.local` (default `duetos`) with the interface
 address; multicast for a 5353 query, unicast with no cache-flush bit and a 10 s TTL cap for a
 legacy query from an on-link host, nothing for an off-link source, at most 8 replies a second.
 Policy changes and the responder need the admin role; `resolver status` and `resolver lookup NAME`
-do not. Host test: `test_net_resolver_stack` (real stack, scripted TLS).
+do not. Host tests: `test_net_doq` (QUIC Handshake/1-RTT protection, TLS 1.3 QUIC CRYPTO seam,
+RFC 9250 loopback + adversarial negatives with real X.509) and `test_net_resolver_stack` (real
+stack with real UDP/QUIC/TLS-1.3/X.509 DoQ, mDNS, and scripted-TLS DoH).
 
-GAP: A records only (no AAAA path); the DoH connection fails closed until a TLS verifier is
-installed (today only the browser installs one, so DoH works after the browser has started); the
-mDNS querier takes the first answer and does no conflict handling; the responder does not probe or
-announce and sends with the default IP TTL instead of 255. QUIC remains a codec library with no
-transport caller (see Design Decisions).
+GAP: A records only on the system resolver hook (no AAAA path in `NetDnsQueryA`, though
+`doq::DoqResolve` supports `DohRecordType::AAAA`); the DoH connection fails closed until a TLS
+verifier is installed (today only the browser installs one, so DoH works after the browser has
+started); the mDNS querier takes the first answer and does no conflict handling; the responder does
+not probe or announce and sends with the default IP TTL instead of 255. DoQ uses one short-lived
+QUIC v1 connection per query (`DOQ_NO_ERROR` close on completion) with no 0-RTT, Retry, key-phase
+rotation, or connection migration; live internet DoQ interop against a public resolver is PROOF
+pending (see Design Decisions).
 
 ## RDP listener (`net/rdp_listener.cpp`, `net/rdp_listener_service.cpp`)
 

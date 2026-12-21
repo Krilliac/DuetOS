@@ -11,6 +11,8 @@
  *   resolver mdns respond on [LABEL] | off
  *   resolver doh on IPV4 HOST [PORT] [fallback]
  *   resolver doh off
+ *   resolver doq on IPV4 HOST [PORT] [fallback]
+ *   resolver doq off
  *
  * Security model: `status` and `lookup` are open to any line (a lookup is what `nslookup` already
  * does). Every policy change, and starting the mDNS responder (a new UDP 5353 listener that

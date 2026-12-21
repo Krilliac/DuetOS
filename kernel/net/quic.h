@@ -8,7 +8,8 @@
  * DuetOS — QUIC v1 (RFC 9000 / RFC 9001) + HTTP/3 Framing (RFC 9114)
  *          + QPACK Static Table (RFC 9204 Appendix A).
  *
- * Freestanding C++23 wire codec and cryptographic Initial packet protection:
+ * Freestanding C++23 wire codec and cryptographic QUIC v1 packet protection
+ * (Initial, Handshake, and 1-RTT Short Header; consumed by kernel/net/doq.cpp):
  *   - RFC 9000 §16 variable-length integer codec (1/2/4/8-byte)
  *   - RFC 9000 §17 Long Header (Initial, 0-RTT, Handshake, Retry,
  *     VersionNegotiation) & Short Header (1-RTT) parse + build (CID <= 20B)
@@ -65,10 +66,24 @@ inline constexpr u64 kQuicFramePadding = 0x00u;
 inline constexpr u64 kQuicFramePing = 0x01u;
 inline constexpr u64 kQuicFrameAck = 0x02u;
 inline constexpr u64 kQuicFrameAckEcn = 0x03u;
+inline constexpr u64 kQuicFrameResetStream = 0x04u;
+inline constexpr u64 kQuicFrameStopSending = 0x05u;
 inline constexpr u64 kQuicFrameCrypto = 0x06u;
+inline constexpr u64 kQuicFrameNewToken = 0x07u;
 inline constexpr u64 kQuicFrameStreamBase = 0x08u;
 inline constexpr u64 kQuicFrameStreamMax = 0x0fu;
 inline constexpr u64 kQuicFrameMaxData = 0x10u;
+inline constexpr u64 kQuicFrameMaxStreamData = 0x11u;
+inline constexpr u64 kQuicFrameMaxStreamsBidi = 0x12u;
+inline constexpr u64 kQuicFrameMaxStreamsUni = 0x13u;
+inline constexpr u64 kQuicFrameDataBlocked = 0x14u;
+inline constexpr u64 kQuicFrameStreamDataBlocked = 0x15u;
+inline constexpr u64 kQuicFrameStreamsBlockedBidi = 0x16u;
+inline constexpr u64 kQuicFrameStreamsBlockedUni = 0x17u;
+inline constexpr u64 kQuicFrameNewConnectionId = 0x18u;
+inline constexpr u64 kQuicFrameRetireConnectionId = 0x19u;
+inline constexpr u64 kQuicFramePathChallenge = 0x1au;
+inline constexpr u64 kQuicFramePathResponse = 0x1bu;
 inline constexpr u64 kQuicFrameConnectionCloseTransport = 0x1cu;
 inline constexpr u64 kQuicFrameConnectionCloseApp = 0x1du;
 inline constexpr u64 kQuicFrameHandshakeDone = 0x1eu;
@@ -250,8 +265,23 @@ struct QuicFrame
     bool stream_has_offset = false;
     bool stream_has_length = false;
 
-    // MAX_DATA (0x10)
+    // MAX_DATA (0x10), MAX_STREAM_DATA (0x11), DATA_BLOCKED (0x14), STREAM_DATA_BLOCKED (0x15)
     u64 max_data = 0;
+
+    // RESET_STREAM (0x04)
+    u64 final_size = 0;
+
+    // MAX_STREAMS (0x12 / 0x13) & STREAMS_BLOCKED (0x16 / 0x17)
+    u64 max_streams = 0;
+
+    // NEW_CONNECTION_ID (0x18) & RETIRE_CONNECTION_ID (0x19)
+    u64 sequence_number = 0;
+    u64 retire_prior_to = 0;
+    QuicConnectionId new_cid = {};
+    u8 stateless_reset_token[16] = {};
+
+    // PATH_CHALLENGE (0x1a) & PATH_RESPONSE (0x1b)
+    u8 path_data[8] = {};
 
     // CONNECTION_CLOSE (0x1c / 0x1d)
     bool is_app_close = false;
@@ -383,9 +413,38 @@ bool QuicProtectInitialPacket(const QuicPacketKeys& keys, const QuicLongHeader& 
 /// Unprotect header + decrypt + authenticate a QUIC v1 Initial packet.
 /// Copies header into scratch (does not require mutating `packet`), verifies AES-128-GCM
 /// tag in constant time, and writes decrypted frames to `out_plaintext[0..out_cap)`.
+/// If `out_protocol_violation` is non-null, sets it to `true` iff AEAD authenticated
+/// the packet but RFC 9000 §17.2 reserved bits were non-zero (must abort, not discard).
 bool QuicUnprotectInitialPacket(const QuicPacketKeys& keys, const u8* packet, usize packet_len, u64 largest_pn,
                                 QuicLongHeader* out_hdr, u64* out_packet_number, u8* out_plaintext, usize out_cap,
-                                usize* out_plaintext_len);
+                                usize* out_plaintext_len, bool* out_protocol_violation = nullptr);
+
+/// Build a complete protected QUIC v1 Handshake packet (RFC 9000 §17.2.4 / RFC 9001 §5).
+/// `hdr.type` must be `QuicPacketType::Handshake`, `hdr.version == kQuicVersion1`, `pn_len` in 1..4.
+bool QuicProtectHandshakePacket(const QuicPacketKeys& keys, const QuicLongHeader& hdr, u64 packet_number, u8 pn_len,
+                                const u8* plaintext, usize plaintext_len, u8* out_packet, usize out_cap,
+                                usize* out_packet_len);
+
+/// Unprotect header + decrypt + authenticate a QUIC v1 Handshake packet.
+/// Verifies AES-128-GCM tag before checking reserved bits (RFC 9001 §5.4.1).
+/// Sets `*out_protocol_violation = true` (when non-null) on authenticated non-zero reserved bits.
+bool QuicUnprotectHandshakePacket(const QuicPacketKeys& keys, const u8* packet, usize packet_len, u64 largest_pn,
+                                  QuicLongHeader* out_hdr, u64* out_packet_number, u8* out_plaintext, usize out_cap,
+                                  usize* out_plaintext_len, bool* out_protocol_violation = nullptr);
+
+/// Build a complete protected QUIC v1 1-RTT Short Header packet (RFC 9000 §17.3.1 / RFC 9001 §5).
+/// `pn_len` must be 1..4; `pn_len + plaintext_len + 16` must be >= 20 for header protection sampling.
+bool QuicProtectShortPacket(const QuicPacketKeys& keys, const QuicShortHeader& hdr, u64 packet_number, u8 pn_len,
+                            const u8* plaintext, usize plaintext_len, u8* out_packet, usize out_cap,
+                            usize* out_packet_len);
+
+/// Unprotect header + decrypt + authenticate a QUIC v1 1-RTT Short Header packet.
+/// Caller supplies the expected `dcid_len` (<= kQuicMaxCidLen). Verifies AES-128-GCM tag
+/// before checking reserved bits (0x18); reports the authenticated `key_phase` in `out_hdr`.
+/// Sets `*out_protocol_violation = true` (when non-null) on authenticated non-zero reserved bits.
+bool QuicUnprotectShortPacket(const QuicPacketKeys& keys, u8 dcid_len, const u8* packet, usize packet_len,
+                              u64 largest_pn, QuicShortHeader* out_hdr, u64* out_packet_number, u8* out_plaintext,
+                              usize out_cap, usize* out_plaintext_len, bool* out_protocol_violation = nullptr);
 
 // ---------------------------------------------------------------------------
 // RFC 9114 HTTP/3 Framing & RFC 9204 QPACK Static Table

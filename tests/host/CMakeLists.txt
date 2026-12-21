@@ -1518,6 +1518,59 @@ set_property(
 )
 
 # ---------------------------------------------------------------------------
+# L13b-quic-caller: RFC 9250 DNS-over-QUIC (QUIC v1 Handshake + 1-RTT packet
+# protection, TLS 1.3 QUIC CRYPTO-frame handshake, real X.509 verification,
+# loopback + adversarial security negatives, and resolver policy precedence).
+# ---------------------------------------------------------------------------
+add_host_test(net_doq)
+target_compile_definitions(test_net_doq PRIVATE DUETOS_HOST_TEST=1)
+target_compile_options(test_net_doq PRIVATE -Wno-comment)
+target_include_directories(
+    test_net_doq
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_rust/include"
+)
+target_sources(
+    test_net_doq
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/doq.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/quic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/doh.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/mdns.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/name_resolver.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/x509_verify.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls13.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/asn1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/datetime.cpp"
+)
+add_dependencies(test_net_doq duetos_tls13_host_rust)
+target_link_libraries(
+    test_net_doq
+    PRIVATE
+        "${DUETOS_TLS13_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_net_doq
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_TLS13_HOST_STATICLIB}"
+)
+set_tests_properties(net_doq PROPERTIES TIMEOUT 120)
+
+# ---------------------------------------------------------------------------
 # Wave 6: Compressed EC point decompression (0x02/0x03 P-256 & P-384) +
 # TLS 1.2 ECDHE (0xC02B ECDHE-ECDSA & 0xC02F ECDHE-RSA over X25519) +
 # Rust ServerKeyExchange parser & loopback/security rejection tests.
@@ -9142,19 +9195,92 @@ duetos_add_wg_rig_test(net_wg_udp_transport)
 duetos_add_wg_rig_test(shell_wg)
 target_sources(test_shell_wg PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_wireguard.cpp")
 
-# System name resolver (lane L13a): stack route hook, mDNS one-shot querier, mDNS responder service,
-# DoH policy over a scripted TLS layer, and the `resolver` shell command, on the real stack.
-duetos_add_wg_rig_test(net_resolver_stack)
+# System name resolver (lane L13a + L13b-quic-caller): stack route hook, mDNS one-shot querier,
+# mDNS responder service, DoH policy over a scripted TLS layer, real RFC 9250 DoQ over real UDP/
+# QUIC/TLS-1.3/X.509, and the `resolver` shell command, on the real stack. Links the combined
+# DUETOS_NET_SECURITY_HOST_STATICLIB (duetos_net_parsers + duetos_tls with one panic handler).
+add_host_test(net_resolver_stack)
+target_compile_definitions(test_net_resolver_stack PRIVATE DUETOS_HOST_TEST=1 DUETOS_NET_STUBS_EXTERNAL_SCHED=1)
+target_compile_options(
+    test_net_resolver_stack
+    PRIVATE
+        -Wno-conversion
+        -Wno-sign-conversion
+        -Wno-unused-variable
+        -Wno-unused-parameter
+        -Wno-comment
+)
+target_include_directories(
+    test_net_resolver_stack
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+target_include_directories(
+    test_net_resolver_stack
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_rust/include"
+)
 target_sources(
     test_net_resolver_stack
     PRIVATE
+        $<TARGET_OBJECTS:tls_revocation_kernel_objs>
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireguard.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireguard_udp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/name_resolver.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/name_resolver_kernel.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/mdns.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/mdns_service.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/doh.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/doq.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/quic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls13.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/x509_verify.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_resolver.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/asn1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/blake2s.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
 )
+add_dependencies(test_net_resolver_stack duetos_net_security_host_rust)
+target_link_libraries(
+    test_net_resolver_stack
+    PRIVATE
+        Threads::Threads
+        "${DUETOS_NET_SECURITY_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_net_resolver_stack
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_SECURITY_HOST_STATICLIB}"
+)
+set_tests_properties(net_resolver_stack PROPERTIES TIMEOUT 120)
 endif()
 # Source contract: every lookup reaches the resolver front end, and the mDNS listener stays opt-in.
 add_test(
