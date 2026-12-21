@@ -1215,9 +1215,9 @@ void ApplyPalette()
     label.fg_rgb = p.aurora ? surf.fg_muted : kFlatDisplayFg;
     label.bg_rgb = p.aurora ? p.body : kFlatDisplayBg;
 
-    // `=` is the one accent-filled key: a soft accent wash with
-    // contrast-checked accent/ink label for both Dark and Light Aurora.
-    const u32 equals_fill = BlendOver(p.body, p.accent, p.aurora ? (surf.is_light ? 64U : 92U) : 92U);
+    // `=` is the one accent-filled key: stronger wash on light themes so
+    // it stands out clearly against recessed value keys.
+    const u32 equals_fill = BlendOver(p.body, p.accent, p.aurora ? (surf.is_light ? 120U : 92U) : 92U);
 
     AppButton* buttons[kIdCount];
     CollectButtons(buttons);
@@ -1291,15 +1291,32 @@ void BindButtonsOnce()
 // DrawFn before PaintAll and from CalculatorMouseInput before
 // DispatchEvent so hit-tests + visuals stay consistent across
 // window moves / resizes.
+constexpr u32 kGridTotalW = kGridCols * kBtnW + (kGridCols - 1U) * kBtnGap;
+
+u32 ContentOriginX(u32 cx, u32 cw)
+{
+    const u32 content_w = kGridTotalW + 2U * kGridLeftOffset;
+    return (cw > content_w) ? (cx + (cw - content_w) / 2U) : cx;
+}
+
+u32 ContentWidth(u32 cw)
+{
+    const u32 content_w = kGridTotalW + 2U * kGridLeftOffset;
+    return (cw > content_w) ? content_w : cw;
+}
+
 void RebindBoundsToClient(u32 cx, u32 cy, u32 cw, u32 ch)
 {
     auto& panel = g_calc.chain.head;
     panel.bounds = Rect{cx, cy, cw, (ch > 0u) ? ch : 300u};
 
+    const u32 ox = ContentOriginX(cx, cw);
+    const u32 ow = ContentWidth(cw);
+
     // Expression line sits above the hero readout, right-aligned in the
     // same 8-px gutter the radix band uses.
     auto& label = g_calc.chain.tail.head;
-    label.bounds = Rect{cx + 8u, cy + kExprY, (cw >= 16u) ? cw - 16u : cw, kExprH};
+    label.bounds = Rect{ox + 8u, cy + kExprY, (ow >= 16u) ? ow - 16u : ow, kExprH};
 
     AppButton* buttons[kIdCount];
     CollectButtons(buttons);
@@ -1307,7 +1324,7 @@ void RebindBoundsToClient(u32 cx, u32 cy, u32 cw, u32 ch)
     {
         const u32 row = i / kGridCols;
         const u32 col = i % kGridCols;
-        buttons[i]->bounds = Rect{cx + kGridLeftOffset + col * (kBtnW + kBtnGap),
+        buttons[i]->bounds = Rect{ox + kGridLeftOffset + col * (kBtnW + kBtnGap),
                                   cy + kGridTopOffset + row * (kBtnH + kBtnGap), kBtnW, kBtnH};
     }
 }
@@ -1543,8 +1560,10 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
         }
     }
 
-    const u32 x = cx + 8u;
-    const u32 w = (cw >= 16u) ? cw - 16u : cw;
+    const u32 ox = ContentOriginX(cx, cw);
+    const u32 ow = ContentWidth(cw);
+    const u32 x = ox + 8u;
+    const u32 w = (ow >= 16u) ? ow - 16u : ow;
 
     // 2) Hero readout — right-aligned tabular digits. Clipped to the
     //    strip so a long value never paints past the client rect
@@ -1589,8 +1608,12 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     u32 lo = 0;
     for (u32 i = 0; bin_buf[i] != '\0' && lo + 1 < sizeof(low); ++i)
         low[lo++] = bin_buf[i];
-    low[lo++] = ' ';
-    low[lo++] = ' ';
+    if (lo + 3 < sizeof(low))
+    {
+        low[lo++] = ' ';
+        low[lo++] = '|';
+        low[lo++] = ' ';
+    }
     for (u32 i = 0; oct_buf[i] != '\0' && lo + 1 < sizeof(low); ++i)
         low[lo++] = oct_buf[i];
     low[lo] = '\0';

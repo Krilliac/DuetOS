@@ -824,6 +824,24 @@ void DrawPciLeafRow(u32 cx, u32 cw, u32 y, u32 dev_idx, bool highlighted, bool h
     constexpr u32 kIndent = 16U;
     const u32 rx = cx + kMargin + kIndent;
 
+    auto draw_col = [&](u32 dx, const char* txt, u32 col)
+    {
+        const u32 right_lim = (cw > kMargin) ? (cx + cw - kMargin) : cx;
+        if (txt == nullptr || dx + 8U > right_lim)
+            return;
+        const u32 max_chars = (right_lim - dx) / 8U;
+        char clipped[32];
+        const u32 cap = (max_chars < sizeof(clipped) - 1U) ? max_chars : (sizeof(clipped) - 1U);
+        u32 len = 0U;
+        while (len < cap && txt[len] != '\0')
+        {
+            clipped[len] = txt[len];
+            ++len;
+        }
+        clipped[len] = '\0';
+        FramebufferDrawString(dx, y, clipped, col, row_bg);
+    };
+
     // Col 0: BUS:DV.F
     char addr[9];
     HexN(addr, d.addr.bus, 2);
@@ -832,7 +850,7 @@ void DrawPciLeafRow(u32 cx, u32 cw, u32 y, u32 dev_idx, bool highlighted, bool h
     addr[5] = '.';
     addr[6] = static_cast<char>('0' + (d.addr.function & 0x7));
     addr[7] = '\0';
-    FramebufferDrawString(rx + kColAddr, y, addr, c.fg, row_bg);
+    draw_col(rx + kColAddr, addr, c.fg);
 
     // Col 1: VEND:DEV
     char id[10];
@@ -840,12 +858,12 @@ void DrawPciLeafRow(u32 cx, u32 cw, u32 y, u32 dev_idx, bool highlighted, bool h
     id[4] = ':';
     HexN(id + 5, d.device_id, 4);
     id[9] = '\0';
-    FramebufferDrawString(rx + kColId, y, id, c.fg, row_bg);
+    draw_col(rx + kColId, id, c.fg);
 
     // Col 2: human-readable name (vendor + subclass detail), truncated to 14 chars
     char name[15];
     BuildDeviceName(name, sizeof(name), d.vendor_id, d.class_code, d.subclass, d.prog_if);
-    FramebufferDrawString(rx + kColName, y, name, c.fg, row_bg);
+    draw_col(rx + kColName, name, c.fg);
 
     // Col 3: status — "EJECTED" if user-detached, localized "OK" if a known
     // driver covers this device, else "no driver"
@@ -854,11 +872,11 @@ void DrawPciLeafRow(u32 cx, u32 cw, u32 y, u32 dev_idx, bool highlighted, bool h
     const bool detached = IsDeviceDetached(d.addr);
     const char* status = detached ? "EJECTED" : (has_driver ? detail::DeviceMgrOkStatusLabel(0u) : "no driver");
     const u32 status_fg = detached ? c.section : (has_driver ? c.ok_fg : c.dim);
-    FramebufferDrawString(rx + kColStatus, y, status, status_fg, row_bg);
+    draw_col(rx + kColStatus, status, status_fg);
 
     // Col 4: bound driver name
     if (has_driver)
-        FramebufferDrawString(rx + kColDriver, y, drv, c.dim, row_bg);
+        draw_col(rx + kColDriver, drv, c.dim);
 }
 
 // Draw the hierarchical PCI device tree. Groups devices by class code.
@@ -876,11 +894,17 @@ void DrawPciSection(u32 cx, u32 cw, u32& y, u32 cy, u32 ch, const DmColors& c)
     // Column header (offset by tree indent to align with leaf cols)
     constexpr u32 kIndent = 16U;
     const u32 hx = cx + kMargin + kIndent;
-    FramebufferDrawString(hx + kColAddr, y, "BUS:DV.F", c.dim, c.bg);
-    FramebufferDrawString(hx + kColId, y, "VEND:DEV", c.dim, c.bg);
-    FramebufferDrawString(hx + kColName, y, "NAME", c.dim, c.bg);
-    FramebufferDrawString(hx + kColStatus, y, "STATUS", c.dim, c.bg);
-    FramebufferDrawString(hx + kColDriver, y, "DRIVER", c.dim, c.bg);
+    const u32 hdr_right = (cw > kMargin) ? (cx + cw - kMargin) : cx;
+    auto draw_hdr = [&](u32 dx, const char* txt)
+    {
+        if (dx + 8U <= hdr_right)
+            FramebufferDrawString(dx, y, txt, c.dim, c.bg);
+    };
+    draw_hdr(hx + kColAddr, "BUS:DV.F");
+    draw_hdr(hx + kColId, "VEND:DEV");
+    draw_hdr(hx + kColName, "NAME");
+    draw_hdr(hx + kColStatus, "STATUS");
+    draw_hdr(hx + kColDriver, "DRIVER");
     y += kRowH;
 
     if (g_group_count == 0)

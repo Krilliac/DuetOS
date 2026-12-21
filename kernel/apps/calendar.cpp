@@ -1,5 +1,6 @@
 #include "apps/calendar.h"
 
+#include "apps/settings.h"
 #include "apps/user_scope.h"
 
 #include "arch/x86_64/rtc.h"
@@ -533,6 +534,25 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     // (centred in the header band) and the footer (panel
     // bottom row). Then paint the WidgetGroup — toolbar +
     // 3 nav buttons + title label + footer label.
+    const auto surf = duetos::apps::settings::ResolveAppThemeSurface(bg, th.desktop_bg, th.console_fg,
+                                                                     th.taskbar_accent, th.accent_peer, th.taskbar_bg,
+                                                                     th.glass_alpha, th.aurora_wallpaper);
+    const u32 header_fg = duetos::apps::settings::PickContrastingInk(header_bg, surf.fg);
+    auto& toolbar = g_calendar.chain.head;
+    toolbar.bg_rgb = surf.toolbar_bg;
+    for (u32 i = 0; i < kCalNavBtnCount; ++i)
+    {
+        AppButton* btn = NavButton(i);
+        btn->bg_rgb = surf.aurora ? surf.surface_recess : 0U;
+        btn->fg_rgb = surf.aurora ? surf.fg : duetos::apps::settings::PickContrastingInk(surf.toolbar_bg, surf.fg);
+    }
+    auto& title_lbl = TitleLabel();
+    title_lbl.fg_rgb = header_fg;
+    title_lbl.bg_rgb = header_bg;
+    auto& footer_lbl = FooterLabel();
+    footer_lbl.fg_rgb = surf.fg_muted;
+    footer_lbl.bg_rgb = bg;
+
     const u32 footer_y = oy + kHeaderH + kWeekdayH + grid_h + (kFooterH - 8) / 2 + 2;
     RefreshTitleText();
     RefreshFooterText();
@@ -631,7 +651,8 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
             const u32 dy = cell_y + (kCellH - 8) / 2;
             const u32 inkbg =
                 (is_selected || is_today) ? today_accent : (current_month && (c == 0 || c == 6) ? select_dim : bg);
-            const u32 inkfg = current_month ? fg : dim;
+            const u32 inkfg = (is_selected || is_today) ? duetos::apps::settings::PickContrastingInk(today_accent, fg)
+                                                        : (current_month ? fg : dim);
             FramebufferDrawString(dx, dy, dbuf, inkfg, inkbg);
 
             // Event indicator: 3x3 dot in the bottom-right of

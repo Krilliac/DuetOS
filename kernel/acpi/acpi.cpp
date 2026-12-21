@@ -821,18 +821,18 @@ void AcpiDiagDumpRoot(const char* tag, u64 root_phys, bool entries_are_64bit)
 {
     if (root_phys == 0)
     {
-        KLOG_WARN_S("acpi", "diag root absent", "which", tag);
+        KLOG_INFO_S("acpi", "diag root absent", "which", tag);
         return;
     }
     const auto* root = PhysToHeader(root_phys);
     char rsig[5] = {root->signature[0], root->signature[1], root->signature[2], root->signature[3], 0};
-    KLOG_WARN_S("acpi", "diag root which", "which", tag);
-    KLOG_WARN_S("acpi", "diag root signature", "sig", rsig);
-    KLOG_WARN_2V("acpi", "diag root phys/length", "phys", root_phys, "length", root->length);
+    KLOG_INFO_S("acpi", "diag root which", "which", tag);
+    KLOG_INFO_S("acpi", "diag root signature", "sig", rsig);
+    KLOG_INFO_2V("acpi", "diag root phys/length", "phys", root_phys, "length", root->length);
 
     const u64 esz = entries_are_64bit ? sizeof(u64) : sizeof(u32);
     const u64 count = (root->length >= sizeof(SdtHeader)) ? (root->length - sizeof(SdtHeader)) / esz : 0;
-    KLOG_WARN_V("acpi", "diag root entry count", count);
+    KLOG_INFO_V("acpi", "diag root entry count", count);
     for (u64 i = 0; i < count; ++i)
     {
         u64 ep = 0;
@@ -846,15 +846,15 @@ void AcpiDiagDumpRoot(const char* tag, u64 root_phys, bool entries_are_64bit)
         }
         const auto* th = PhysToHeader(ep);
         char s[5] = {th->signature[0], th->signature[1], th->signature[2], th->signature[3], 0};
-        KLOG_WARN_2V("acpi", "diag entry", "idx", i, "phys", ep);
-        KLOG_WARN_S("acpi", "diag entry signature", "sig", s);
+        KLOG_INFO_2V("acpi", "diag entry", "idx", i, "phys", ep);
+        KLOG_INFO_S("acpi", "diag entry signature", "sig", s);
     }
 }
 
 void AcpiDiagDumpTables(const Rsdp& rsdp)
 {
-    KLOG_WARN_2V("acpi", "diag RSDP", "revision", rsdp.revision, "rsdt_address", rsdp.rsdt_address);
-    KLOG_WARN_V("acpi", "diag RSDP xsdt_address", rsdp.xsdt_address);
+    KLOG_INFO_2V("acpi", "diag RSDP", "revision", rsdp.revision, "rsdt_address", rsdp.rsdt_address);
+    KLOG_INFO_V("acpi", "diag RSDP xsdt_address", rsdp.xsdt_address);
     // Dump BOTH roots — VirtualBox ships an incomplete XSDT and the
     // MADT may live only in the RSDT (or vice versa), so we need to
     // see exactly what each one lists.

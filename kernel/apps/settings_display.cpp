@@ -827,6 +827,31 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
     Compose ctx{};
     g_settings_display.PaintAll(ctx);
 
+    const u32 usable_hdr_w = (w > kThemeSwatchScrollBarReserve) ? (w - kThemeSwatchScrollBarReserve) : w;
+    constexpr const char* kAeroJumpLabel = "Aero Studio >";
+    const u32 jump_w = duetos::drivers::video::ChromeTextMeasure(ChromeTextRole::Caption, kAeroJumpLabel) + 10U;
+    if (usable_hdr_w > jump_w + 80U)
+    {
+        const u32 jx = x + usable_hdr_w - jump_w;
+        const u32 jy = y;
+        const u32 jh = 13U;
+        const u32 jbg = surf.sel_bg;
+        const u32 jfg = PickContrastingInk(jbg, surf.sel_fg);
+        if (surf.aurora)
+        {
+            duetos::drivers::video::FramebufferFillRoundRect(jx, jy, jump_w, jh, 4U, jbg);
+            duetos::drivers::video::FramebufferDrawRoundRect(jx, jy, jump_w, jh, 4U, surf.header_fg);
+        }
+        else
+        {
+            duetos::drivers::video::FramebufferFillRect(jx, jy, jump_w, jh, jbg);
+            duetos::drivers::video::FramebufferDrawRect(jx, jy, jump_w, jh, surf.header_fg, 1U);
+        }
+        const u32 jth = duetos::drivers::video::ChromeTextRoleHeight(ChromeTextRole::Caption);
+        const u32 jty = (jh > jth) ? (jy + (jh - jth) / 2U) : jy;
+        ChromeTextDraw(ChromeTextRole::Caption, jx + 5U, jty, kAeroJumpLabel, jfg, jbg);
+    }
+
     u32 body_y0 = 0, body_y1 = 0, view_h = 0;
     DisplayBodyBounds(y, h, &body_y0, &body_y1, &view_h);
     if (view_h == 0U)
@@ -1224,6 +1249,22 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
             g_pressed_lang_a11y_toggle = kLangA11yToggleCount;
         }
         return false;
+    }
+
+    const u32 usable_hdr_w = (w > kThemeSwatchScrollBarReserve) ? (w - kThemeSwatchScrollBarReserve) : w;
+    constexpr const char* kAeroJumpLabel = "Aero Studio >";
+    const u32 jump_w = duetos::drivers::video::ChromeTextMeasure(ChromeTextRole::Caption, kAeroJumpLabel) + 10U;
+    if (press_edge && usable_hdr_w > jump_w + 80U && cy >= y && cy < y + 13U)
+    {
+        const u32 jx = x + usable_hdr_w - jump_w;
+        if (cx >= jx && cx < jx + jump_w)
+        {
+            const u32 total_h = DisplayTotalContentHeight();
+            const u32 max_scroll = (total_h > view_h) ? (total_h - view_h) : 0U;
+            const u32 target = AeroStudioVirtualY();
+            SettingsSetPanelScrollY(Panel::Display, (target < max_scroll) ? target : max_scroll);
+            return true;
+        }
     }
 
     const u32 scroll_y = SettingsPanelScrollY(Panel::Display);

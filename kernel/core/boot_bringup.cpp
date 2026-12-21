@@ -4470,10 +4470,10 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // ui-ticker beat, so kernel activity appears without the
     // user having to flip consoles.
     duetos::drivers::video::WindowChrome logview_chrome = theme_chrome(Role::LogView);
-    logview_chrome.x = 560;
-    logview_chrome.y = 310;
-    logview_chrome.w = 420;
-    logview_chrome.h = 180;
+    logview_chrome.x = 210;
+    logview_chrome.y = 220;
+    logview_chrome.w = 540;
+    logview_chrome.h = 260;
     const duetos::drivers::video::WindowHandle logview_handle =
         duetos::drivers::video::WindowRegister(logview_chrome, "Kernel Log");
     duetos::drivers::video::ThemeRegisterWindow(Role::LogView, logview_handle);
@@ -4755,9 +4755,9 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // discovery surface for someone seeing DuetOS for the first
     // time. Static content list — see kernel/apps/help.cpp.
     duetos::drivers::video::WindowChrome help_chrome = theme_chrome(Role::Help);
-    help_chrome.x = 200;
+    help_chrome.x = 180;
     help_chrome.y = 50;
-    help_chrome.w = 380;
+    help_chrome.w = 496;
     help_chrome.h = 480;
     const duetos::drivers::video::WindowHandle help_handle =
         duetos::drivers::video::WindowRegister(help_chrome, "Help");
@@ -5020,9 +5020,9 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // desktop icon.
     {
         duetos::drivers::video::WindowChrome chrome = theme_chrome(Role::TaskManager);
-        chrome.x = 260;
-        chrome.y = 130;
-        chrome.w = 460;
+        chrome.x = 200;
+        chrome.y = 120;
+        chrome.w = 560;
         chrome.h = 320;
         const duetos::drivers::video::WindowHandle h = duetos::drivers::video::WindowRegister(chrome, "Device Manager");
         duetos::drivers::video::WindowSetVisible(h, false);
@@ -5034,10 +5034,10 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // filter subsystem. See apps/firewall.h for the GAP marker.
     {
         duetos::drivers::video::WindowChrome chrome = theme_chrome(Role::Settings);
-        chrome.x = 300;
-        chrome.y = 150;
-        chrome.w = 440;
-        chrome.h = 240;
+        chrome.x = 190;
+        chrome.y = 140;
+        chrome.w = 576;
+        chrome.h = 260;
         const duetos::drivers::video::WindowHandle h = duetos::drivers::video::WindowRegister(chrome, "Firewall");
         duetos::drivers::video::WindowSetVisible(h, false);
         duetos::apps::firewall::FirewallInit(h);

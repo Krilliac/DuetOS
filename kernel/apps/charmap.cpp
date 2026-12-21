@@ -619,7 +619,7 @@ void RefreshCharmapMode()
 
 void RefreshCharmapFooter()
 {
-    static const char kHint[] = "ARROWS=MOVE  ENTER/SPC=COPY  TAB=RANGE  HOME/END  PG";
+    static const char kHint[] = "ARROWS:MOVE ENTER/SPC:COPY TAB:RANGE PGUP/DN";
     u32 i = 0;
     for (; kHint[i] != '\0' && i + 1 < sizeof(g_footer_text); ++i)
         g_footer_text[i] = kHint[i];

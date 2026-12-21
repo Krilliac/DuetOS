@@ -441,29 +441,29 @@ class AeroStartMenuState
         }
 
         // Built-in DUET native apps (all ThemeRole entries + system utilities).
-        AddInstalledRoleApp("Terminal", "shell console cli prompt", 17u, kAeroStartAbiDuet, true);
-        AddInstalledRoleApp("Files", "explorer duetfs disk ramfs", 4u, kAeroStartAbiDuet, true);
-        AddInstalledRoleApp("Browser", "web http html internet", 11u, kAeroStartAbiDuet, true);
-        AddInstalledRoleApp("Editor", "notes notepad text write", 1u, kAeroStartAbiDuet, true);
-        AddInstalledRoleApp("Calculator", "calc math arithmetic", 0u, kAeroStartAbiDuet, true);
-        AddInstalledRoleApp("Settings", "appearance theme aero style", 7u, kAeroStartAbiDuet, true);
-        AddInstalledRoleApp("SysMon", "system monitor cpu ram", 14u, kAeroStartAbiDuet, true);
-        AddInstalledRoleApp("Help", "manual shortcuts guide", 10u, kAeroStartAbiDuet, true);
-        AddInstalledRoleApp("Task Manager", "processes kill cpu tasks", 2u, kAeroStartAbiDuet, false);
-        AddInstalledRoleApp("Kernel Log", "klog dmesg diagnostics", 3u, kAeroStartAbiDuet, false);
-        AddInstalledRoleApp("Clock", "time stopwatch alarm", 5u, kAeroStartAbiDuet, false);
-        AddInstalledRoleApp("GFX Demo", "vulkan graphics 3d", 6u, kAeroStartAbiDuet, false);
-        AddInstalledRoleApp("Image Viewer", "photo png bmp viewer", 8u, kAeroStartAbiDuet, false);
-        AddInstalledRoleApp("Calendar", "date month schedule", 12u, kAeroStartAbiDuet, false);
-        AddInstalledRoleApp("Hex Viewer", "binary hex inspector", 15u, kAeroStartAbiDuet, false);
-        AddInstalledRoleApp("Character Map", "unicode glyphs font", 16u, kAeroStartAbiDuet, false);
-        AddInstalledMenuApp("Network Status", "net dhcp ethernet wg0", 60u, kAeroStartAbiDuet);
-        AddInstalledMenuApp("Device Manager", "pci usb virtio acpi", 61u, kAeroStartAbiDuet);
-        AddInstalledMenuApp("Firewall", "wireguard security rules", 62u, kAeroStartAbiDuet);
-        AddInstalledMenuApp("Kernel Debugger", "dbg inspect registers", 63u, kAeroStartAbiDuet);
+        AddInstalledRoleApp("Terminal", "shell console cli prompt cmd term bash", 17u, kAeroStartAbiDuet, true);
+        AddInstalledRoleApp("Files", "explorer duetfs disk ramfs file manager folder", 4u, kAeroStartAbiDuet, true);
+        AddInstalledRoleApp("Browser", "web http html internet surf", 11u, kAeroStartAbiDuet, true);
+        AddInstalledRoleApp("Editor", "notes notepad text write memo", 1u, kAeroStartAbiDuet, true);
+        AddInstalledRoleApp("Calculator", "calc math arithmetic numbers", 0u, kAeroStartAbiDuet, true);
+        AddInstalledRoleApp("Settings", "appearance theme aero style prefs config", 7u, kAeroStartAbiDuet, true);
+        AddInstalledRoleApp("SysMon", "system monitor cpu ram perf stats", 14u, kAeroStartAbiDuet, true);
+        AddInstalledRoleApp("Help", "manual shortcuts guide docs keys", 10u, kAeroStartAbiDuet, true);
+        AddInstalledRoleApp("Task Manager", "processes kill cpu tasks taskman", 2u, kAeroStartAbiDuet, false);
+        AddInstalledRoleApp("Kernel Log", "klog dmesg diagnostics log", 3u, kAeroStartAbiDuet, false);
+        AddInstalledRoleApp("Clock", "time stopwatch alarm timer watch", 5u, kAeroStartAbiDuet, false);
+        AddInstalledRoleApp("GFX Demo", "vulkan graphics 3d benchmark", 6u, kAeroStartAbiDuet, false);
+        AddInstalledRoleApp("Image Viewer", "photo png bmp viewer picture", 8u, kAeroStartAbiDuet, false);
+        AddInstalledRoleApp("Calendar", "date month schedule events", 12u, kAeroStartAbiDuet, false);
+        AddInstalledRoleApp("Hex Viewer", "binary hex inspector dump", 15u, kAeroStartAbiDuet, false);
+        AddInstalledRoleApp("Character Map", "unicode glyphs font charmap", 16u, kAeroStartAbiDuet, false);
+        AddInstalledMenuApp("Network Status", "net dhcp ethernet wg0 ip wifi", 60u, kAeroStartAbiDuet);
+        AddInstalledMenuApp("Device Manager", "pci usb virtio acpi hardware", 61u, kAeroStartAbiDuet);
+        AddInstalledMenuApp("Firewall", "wireguard security rules ports", 62u, kAeroStartAbiDuet);
+        AddInstalledMenuApp("Kernel Debugger", "dbg inspect registers memory", 63u, kAeroStartAbiDuet);
         // 51 = core::kMenuActionToggleOsk (menu_dispatch.h); this header is
         // freestanding, so the id is repeated here.
-        AddInstalledMenuApp("On-Screen Keyboard", "osk touch accessibility virtual keys", 51u, kAeroStartAbiDuet);
+        AddInstalledMenuApp("On-Screen Keyboard", "osk touch a11y keyboard virtual keys", 51u, kAeroStartAbiDuet);
 
         // Built-in PE64 & ELF entries in a non-colliding action band (above /APPS 200+slot).
         AddInstalledMenuApp("Win32 PE64 Launcher", "pe64 windows exe d3d11", kAeroStartActionPe64Prompt,

@@ -5405,8 +5405,9 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
         if (sliceLen > 0)
             FramebufferDrawString(textX, textY, slice, urlFg, pillBg);
         else if (maxChars > 0)
-            DrawClippedString(textX, textY, "Type a URL or search...", maxChars, pal.ink_dim, pillBg);
-        const u32 caretX = textX + sliceLen * 8U + 1U;
+            DrawClippedString(textX + 4U, textY, "Type a URL or search...",
+                              (maxChars > 1U) ? (maxChars - 1U) : maxChars, pal.ink_dim, pillBg);
+        const u32 caretX = (sliceLen == 0U) ? textX : (textX + sliceLen * 8U + 1U);
         if (caretX + 2U <= textRight)
             FramebufferFillRect(caretX, pillY + 6U, 2U, (pillH > 12U) ? (pillH - 12U) : pillH,
                                 armed ? 0x00FFFFFFU : pal.accent_teal);

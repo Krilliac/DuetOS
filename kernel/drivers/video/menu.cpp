@@ -7,6 +7,7 @@
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/quick_launcher.h"
 #include "drivers/video/shadow.h"
+#include "drivers/video/taskbar.h"
 #include "drivers/video/theme.h"
 
 namespace duetos::drivers::video
@@ -154,9 +155,14 @@ void MenuOpen(const MenuItem* items, u32 count, u32 ax, u32 ay, u32 context)
     const FramebufferInfo fb = FramebufferGet();
     if (fb.width >= kMenuWidth && ax > fb.width - kMenuWidth)
         ax = fb.width - kMenuWidth;
+    const u32 tb_h = TaskbarHeight();
+    const u32 top_lim = ShellTopStripHeight();
+    const u32 bot_lim = (fb.height > tb_h + 4u) ? (fb.height - tb_h - 4u) : fb.height;
     const u32 menu_h = PanelHeightFor(count);
-    if (fb.height >= menu_h && ay > fb.height - menu_h)
-        ay = (ay <= fb.height && ay >= menu_h) ? (ay - menu_h) : (fb.height - menu_h);
+    if (bot_lim >= menu_h && ay > bot_lim - menu_h)
+        ay = (ay <= bot_lim && ay >= menu_h) ? (ay - menu_h) : (bot_lim - menu_h);
+    if (ay < top_lim && bot_lim > top_lim + menu_h)
+        ay = top_lim;
     root.anchor_x = ax;
     root.anchor_y = ay;
     // Hover the first activatable row so a keyboard-opened menu
@@ -213,10 +219,15 @@ void MenuOpenSubmenu(u32 row)
     u32 cx = parent.anchor_x + kMenuWidth;
     if (fb.width >= kMenuWidth && cx + kMenuWidth > fb.width)
         cx = fb.width - kMenuWidth;
+    const u32 tb_h = TaskbarHeight();
+    const u32 top_lim = ShellTopStripHeight();
+    const u32 bot_lim = (fb.height > tb_h + 4u) ? (fb.height - tb_h - 4u) : fb.height;
     u32 cy = parent.anchor_y + 2 + row * kRowHeight;
     const u32 child_h = PanelHeightFor(count);
-    if (fb.height >= child_h && cy + child_h > fb.height)
-        cy = fb.height - child_h;
+    if (bot_lim >= child_h && cy + child_h > bot_lim)
+        cy = bot_lim - child_h;
+    if (cy < top_lim && bot_lim > top_lim + child_h)
+        cy = top_lim;
     child.anchor_x = cx;
     child.anchor_y = cy;
     // Match MenuOpen: default-select the first activatable row so

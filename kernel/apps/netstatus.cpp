@@ -101,8 +101,12 @@ void FormatIp(const duetos::net::Ipv4Address& ip, char* out)
     u32 o = 0;
     for (u32 i = 0; i < 4; ++i)
     {
-        Dec3(out + o, ip.octets[i]);
-        o += 3;
+        const u8 v = ip.octets[i];
+        if (v >= 100)
+            out[o++] = static_cast<char>('0' + (v / 100));
+        if (v >= 10)
+            out[o++] = static_cast<char>('0' + ((v / 10) % 10));
+        out[o++] = static_cast<char>('0' + (v % 10));
         if (i < 3)
             out[o++] = '.';
     }
@@ -354,11 +358,21 @@ void PaintNetstatusContent(u32 cx, u32 cy, u32 cw, u32 ch)
 
     u32 row = 0U;
     u32 drawn = 0U;
+    const u32 max_chars = (cw > 2U * kMargin) ? ((cw - 2U * kMargin) / 8U) : 0U;
     auto emit = [&](const char* txt, u32 col)
     {
-        if (row >= g_ns_scroll_row && drawn < visible_rows)
+        if (row >= g_ns_scroll_row && drawn < visible_rows && max_chars > 0U && txt != nullptr)
         {
-            FramebufferDrawString(cx + kMargin, cy + drawn * kRowH, txt, col, bg);
+            char clipped[160];
+            const u32 cap = (max_chars < sizeof(clipped) - 1U) ? max_chars : (sizeof(clipped) - 1U);
+            u32 len = 0U;
+            while (len < cap && txt[len] != '\0')
+            {
+                clipped[len] = txt[len];
+                ++len;
+            }
+            clipped[len] = '\0';
+            FramebufferDrawString(cx + kMargin, cy + drawn * kRowH, clipped, col, bg);
             ++drawn;
         }
         ++row;

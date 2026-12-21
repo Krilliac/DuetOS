@@ -2215,6 +2215,26 @@ void KbdReaderTask(void*)
         // wins over per-app focus. Skipped on modifier-held
         // chords so Ctrl+C / Alt+Tab still reach the global
         // shortcuts below.
+        if (!ctrl && !alt && !meta && !ev.is_release && ev.code == kKeyEsc &&
+            (duetos::drivers::video::CalendarIsOpen() || duetos::drivers::video::VolumeFlyoutIsOpen() ||
+             duetos::drivers::video::TrayFlyoutIsOpen() || duetos::drivers::video::ControlCenterIsOpen()))
+        {
+            duetos::drivers::video::CompositorLock();
+            if (duetos::drivers::video::CalendarIsOpen())
+                duetos::drivers::video::CalendarClose();
+            if (duetos::drivers::video::VolumeFlyoutIsOpen())
+                duetos::drivers::video::VolumeFlyoutClose();
+            if (duetos::drivers::video::TrayFlyoutIsOpen())
+                duetos::drivers::video::TrayFlyoutClose();
+            if (duetos::drivers::video::ControlCenterIsOpen())
+                duetos::drivers::video::ControlCenterClose();
+            duetos::drivers::video::CursorHide();
+            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+            duetos::drivers::video::CursorShow();
+            duetos::drivers::video::CompositorUnlock();
+            continue;
+        }
+
         if (!ctrl && !alt && duetos::drivers::video::MenuIsOpen())
         {
             duetos::drivers::video::CompositorLock();

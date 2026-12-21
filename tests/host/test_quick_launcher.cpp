@@ -427,6 +427,26 @@ void TestTaskbarTabStateAndTooltipFormatting()
     CHECK(StrEq(tiny, "VeryLo (Active)"));
 }
 
+void TestFriendlySearchAliases()
+{
+    QuickLauncherCoreState st{};
+    st.OpenWithBuiltInCatalog();
+
+    auto assert_top_is = [&](const char* q, const char* expected_title)
+    {
+        st.SetQuery(q);
+        CHECK(st.MatchCount() > 0);
+        const QuickLaunchItem* top = st.MatchedItem(0);
+        CHECK(top != nullptr && StrEq(top->title, expected_title));
+    };
+
+    assert_top_is("cmd", "Terminal");
+    assert_top_is("bash", "Terminal");
+    assert_top_is("folder", "Files");
+    assert_top_is("prefs", "Settings");
+    assert_top_is("perf", "System Monitor");
+}
+
 } // namespace
 
 int main()
@@ -438,6 +458,7 @@ int main()
     TestMouseGeometryAndActions();
     TestSystemActionDispatchMetadata();
     TestTaskbarTabStateAndTooltipFormatting();
+    TestFriendlySearchAliases();
 
     if (g_failures != 0)
     {
