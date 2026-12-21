@@ -702,6 +702,16 @@ void TestDhcpValidationHardening()
     NetUdpDispatch(0, kGatewayIp, 67, 68, ack_zero_mask.data(), ack_zero_mask.size());
     EXPECT_FALSE(DhcpLeaseRead(0).valid);
 
+    // A lease wider than any network a host sits in (/1, /7) would claim a
+    // large part of the internet as neighbours.
+    for (const u8 first : {u8(128), u8(254)})
+    {
+        const u8 wide_mask[4] = {first, 0, 0, 0};
+        auto ack_wide = build_dhcp(5, xid, Ipv4Address{{10, 0, 2, 50}}, kGatewayIp, wide_mask, good_gw, good_dns, 3600);
+        NetUdpDispatch(0, kGatewayIp, 67, 68, ack_wide.data(), ack_wide.size());
+        EXPECT_FALSE(DhcpLeaseRead(0).valid);
+    }
+
     auto ack_bad_gw =
         build_dhcp(5, xid, Ipv4Address{{10, 0, 2, 50}}, kGatewayIp, good_mask, martian_gw, good_dns, 3600);
     NetUdpDispatch(0, kGatewayIp, 67, 68, ack_bad_gw.data(), ack_bad_gw.size());
@@ -722,6 +732,19 @@ void TestDhcpValidationHardening()
     EXPECT_TRUE(lease.valid);
     EXPECT_EQ(lease.ip.octets[3], 50u);
     EXPECT_EQ(lease.lease_secs, 3600u);
+
+    // 4. /8 is the widest accepted.
+    ResetStack(Ipv4Address{{0, 0, 0, 0}});
+    EXPECT_TRUE(DhcpStart(0));
+    const u8 class_a_mask[4] = {255, 0, 0, 0};
+    for (const u8 type : {u8(2), u8(5)})
+    {
+        auto reply = build_dhcp(type, g_tx.last_dhcp_xid, Ipv4Address{{10, 0, 2, 50}}, kGatewayIp, class_a_mask,
+                                good_gw, good_dns, 3600);
+        NetUdpDispatch(0, kGatewayIp, 67, 68, reply.data(), reply.size());
+    }
+    EXPECT_TRUE(DhcpLeaseRead(0).valid);
+    EXPECT_EQ(DhcpLeaseRead(0).prefix_length, 8u);
 }
 
 // =================================================================

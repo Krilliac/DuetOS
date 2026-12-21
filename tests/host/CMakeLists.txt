@@ -11446,6 +11446,9 @@ target_sources(
 )
 host_kernel_function(usb_class_match net/stack.cpp "bool ActiveIpv4ConfigRead" ucm_active_config)
 host_kernel_function(usb_class_match net/stack.cpp "bool Ipv4ConfigForTargetRead" ucm_target_config)
+if(TARGET test_xhci_lifecycle_w3sc2)
+    host_kernel_function(xhci_lifecycle_w3sc2 drivers/usb/xhci_admin.cpp "UsbClassDriver XhciDeviceClassDriver" xlc_device_class_driver)
+endif()
 
 # hw-keyboard-leds: Caps Lock from any keyboard, its light on PS/2 and USB, and
 # scan codes that arrive around the keyboard's acknowledgement.

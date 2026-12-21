@@ -21,6 +21,8 @@
 //   S24  the hub status-change ring: stored in the hub's evt_in_* slot on
 //        success and freed by teardown; freed when the Configure Endpoint
 //        is refused or never submitted; quarantined when it times out
+//   class drivers and keyboard lights reach a device only after enumeration
+//        has sent its last control transfer to it (b1-usb-input-net)
 //   S11  XhciPortDetach hands each class driver the exact device token of
 //        the retired incarnation plus whether the slot's DMA was released,
 //        before the record is reset
@@ -51,6 +53,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <functional>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -108,6 +112,21 @@ std::vector<DetachCall> g_msc_detaches; // L15: USB mass storage rides the same 
 // ---- hub descriptor fakes (EnumerateHubDownstream) ----
 bool g_hub_mode = false;
 u32 g_wait_fail_after = 0; // fail WaitCmdCompletion once this many more calls succeeded; 0 = off
+
+// ---- devices that answer enumeration (EnumerateScripted) ----
+struct FakeUsbDevice
+{
+    u8 device_class = 0;
+    std::vector<u8> config;
+};
+std::map<u8, FakeUsbDevice> g_fake_devices; // by slot id
+u8 g_next_slot = 0;                         // slot the next Enable Slot returns; 0 = always answer 0
+u8 g_hub_ports = 1;
+bool g_hub_child = false;           // a device sits on hub port 1
+std::function<void()> g_on_control; // runs for every enumeration control transfer
+bool g_composite_keyboard = false;  // the configuration has a keyboard and a mouse interface
+u32 g_bind_arrivals = 0;
+u32 g_led_refreshes = 0;
 
 std::array<u64, 256> g_dcbaa{};
 std::array<duetos::drivers::usb::xhci::internal::Trb, 16> g_cmd_ring{};
@@ -220,7 +239,10 @@ bool HidExtractMouseLayout(const u8*, u32, HidMouseLayout*)
 
 namespace duetos::drivers::input
 {
-void KeyboardLedsRefresh() {}
+void KeyboardLedsRefresh()
+{
+    ++g_led_refreshes;
+}
 } // namespace duetos::drivers::input
 
 namespace duetos::drivers::usb
@@ -234,7 +256,10 @@ bool UsbAudioAttachFromConfig(u8, const u8*, u32)
     return false;
 }
 void UsbAudioIsochStartDrainTask() {}
-void UsbClassBindArrived() {}
+void UsbClassBindArrived()
+{
+    ++g_bind_arrivals;
+}
 bool UsbAudioIsochDetachDevice(u64 device_token, bool dma_released)
 {
     g_audio_isoch_detaches.push_back(DetachCall{device_token, dma_released, FramesInUse()});
@@ -320,8 +345,10 @@ bool AllocZeroPage(mm::PhysAddr* out_phys, void** out_virt)
 {
     return AllocZeroPageForAc64(/*ac64=*/true, out_phys, out_virt);
 }
-u64 SubmitCmd(Runtime&, u32, u32, u32, u32, u32)
+u32 g_last_cmd_type = 0;
+u64 SubmitCmd(Runtime&, u32 type, u32, u32, u32, u32)
 {
+    g_last_cmd_type = type;
     return g_submit_ok ? (g_next_cmd += 16) : 0;
 }
 bool WaitCmdCompletion(Runtime&, u64, u32* out_status, u8* out_slot_id)
@@ -336,7 +363,7 @@ bool WaitCmdCompletion(Runtime&, u64, u32* out_status, u8* out_slot_id)
     if (out_status != nullptr)
         *out_status = g_completion_code << 24;
     if (out_slot_id != nullptr)
-        *out_slot_id = 0;
+        *out_slot_id = g_next_slot != 0 && g_last_cmd_type == kTrbTypeEnableSlot ? g_next_slot++ : u8(0);
     return true;
 }
 bool XhciDisableSlot(Runtime& rt, u8 slot_id)
@@ -380,15 +407,18 @@ bool DoControlInActual(Runtime&, DeviceState*, u8, u8, u16, u16, u16, const char
     return true;
 }
 DeviceState* g_last_control_dev = nullptr;
-bool DoControlIn(Runtime&, DeviceState* dev, u8, u8 bRequest, u16 wValue, u16, u16 wLength, const char*)
+bool DoControlIn(Runtime&, DeviceState* dev, u8, u8 bRequest, u16 wValue, u16 wIndex, u16 wLength, const char*)
 {
     g_last_control_dev = dev;
+    if (g_on_control)
+        g_on_control();
     if (dev == nullptr || dev->scratch_virt == nullptr)
         return false;
     if (bRequest == 0x06u && (wValue >> 8) == 0x01u && wLength >= 18u)
     {
         // Distinct VID/PID per controller so overlapping-slot tests verify routing.
-        dev->scratch_virt[4] = 0x00u;
+        const auto it = g_fake_devices.find(dev->slot_id);
+        dev->scratch_virt[4] = it != g_fake_devices.end() ? it->second.device_class : u8(0);
         dev->scratch_virt[7] = 64u;
         dev->scratch_virt[8] = static_cast<u8>(0x10u + dev->ctrlr_idx);
         dev->scratch_virt[9] = 0x12u;
@@ -398,6 +428,13 @@ bool DoControlIn(Runtime&, DeviceState* dev, u8, u8 bRequest, u16 wValue, u16, u
     }
     if (bRequest == 0x06u && (wValue >> 8) == 0x02u && wLength >= 4u)
     {
+        const auto it = g_fake_devices.find(dev->slot_id);
+        if (it != g_fake_devices.end())
+        {
+            for (u32 i = 0; i < wLength && i < it->second.config.size(); ++i)
+                dev->scratch_virt[i] = it->second.config[i];
+            return true;
+        }
         dev->scratch_virt[2] = 9u; // wTotalLength = header only
         dev->scratch_virt[3] = 0u;
         return true;
@@ -406,20 +443,40 @@ bool DoControlIn(Runtime&, DeviceState* dev, u8, u8 bRequest, u16 wValue, u16, u
         return true;
     if (wValue == 0x2900u && wLength >= 9u)
     {
-        // USB 2.0 hub descriptor: one downstream port.
-        const u8 hub[9] = {9u, 0x29u, 1u, 0u, 0u, 0u, 0u, 0u, 0xFFu};
+        const u8 hub[9] = {9u, 0x29u, g_hub_ports, 0u, 0u, 0u, 0u, 0u, 0xFFu};
         for (u32 i = 0; i < 9u; ++i)
             dev->scratch_virt[i] = hub[i];
+    }
+    if (bRequest == 0x00u && wLength == 4u && g_hub_child && wIndex == 1u)
+    {
+        // Port status: connected, enabled, powered, high speed.
+        dev->scratch_virt[0] = 0x03u;
+        dev->scratch_virt[1] = 0x05u;
     }
     return true;
 }
 bool DoControlNoData(Runtime&, DeviceState*, u8, u8, u16, u16, const char*)
 {
+    if (g_on_control)
+        g_on_control();
     return true;
 }
-bool ParseConfigForHidBoot(const u8*, u32, PortRecord&)
+bool ParseConfigForHidBoot(const u8*, u32, PortRecord& port)
 {
-    return false;
+    if (!g_composite_keyboard)
+        return false;
+    port.hid_config_value = 1;
+    port.hid_iface_count = 2;
+    for (u8 i = 0; i < 2; ++i)
+    {
+        HidInterfaceRecord& iface = port.hid_ifaces[i];
+        iface.kind = i == 0 ? HidIfaceKind::BootKeyboard : HidIfaceKind::BootMouse;
+        iface.interface_num = i;
+        iface.ep_addr = static_cast<u8>(0x81 + i);
+        iface.ep_max_packet = 8;
+        iface.ep_interval = 10;
+    }
+    return true;
 }
 bool ParseConfigForMscBulk(const u8*, u32, PortRecord&)
 {
@@ -468,7 +525,23 @@ DeviceState* DeviceForControllerSlot(u32 ctrlr_idx, u8 slot_id)
     }
     return nullptr;
 }
+DeviceState* DeviceOpAcquireByToken(u64 token)
+{
+    for (u32 i = 0; i < kMaxDevicesTotal; ++i)
+    {
+        if (g_devices[i].in_use && XhciMakeDeviceToken(i, g_devices[i].device_gen) == token)
+            return &g_devices[i];
+    }
+    return nullptr;
+}
+void DeviceOpRelease(DeviceState&) {}
 } // namespace duetos::drivers::usb::xhci::internal
+
+namespace duetos::drivers::usb::xhci
+{
+using namespace internal;
+#include "xlc_device_class_driver.inc"
+} // namespace duetos::drivers::usb::xhci
 
 namespace
 {
@@ -1315,6 +1388,95 @@ void TestIsochRingPagesFreedOnDetach()
     EXPECT_EQ(g_double_frees, 0u);
 }
 
+// RNDIS control (EF/04/01) and data interfaces, optionally next to a hub one.
+std::vector<u8> RndisConfig(bool hub_interface)
+{
+    std::vector<u8> c = {9, 2, 0, 0, 2, 1, 0,    0xC0, 50, 9, 4, 0, 0,    1, 0xEF, 4, 1, 0, 7, 5,    0x81, 3, 8, 0,
+                         9, 9, 4, 1, 0, 2, 0x0A, 0,    0,  0, 7, 5, 0x82, 2, 0,    2, 0, 7, 5, 0x02, 2,    0, 2, 0};
+    if (hub_interface)
+        c.insert(c.end(), {9, 4, 2, 0, 1, 9, 0, 0, 0, 7, 5, 0x83, 3, 1, 0, 12});
+    c[2] = static_cast<u8>(c.size());
+    return c;
+}
+
+// The network driver any live device is offered to right now.
+duetos::drivers::usb::UsbClassDriver OfferedDriver()
+{
+    for (u32 i = 0; i < kMaxDevicesTotal; ++i)
+    {
+        const auto driver = XhciDeviceClassDriver(XhciMakeDeviceToken(i, g_devices[i].device_gen));
+        if (driver != duetos::drivers::usb::UsbClassDriver::None)
+            return driver;
+    }
+    return duetos::drivers::usb::UsbClassDriver::None;
+}
+
+// Plug g_fake_devices into the root port. Returns how many control transfers
+// enumeration sent while something else was already told to use a device.
+u32 EnumerateScripted(bool hub)
+{
+    Runtime& rt = ResetWorld();
+    g_fake_op_mmio.fill(0);
+    *reinterpret_cast<u32*>(&g_fake_op_mmio[0x400]) = kXhciPortScCcs | kXhciPortScPed | kXhciPortScPp | (3u << 10);
+    rt.op = g_fake_op_mmio.data();
+    g_controllers[0].max_ports = 1;
+    g_hub_mode = hub;
+    g_next_slot = 1;
+    g_bind_arrivals = 0;
+    g_led_refreshes = 0;
+    u32 shared = 0;
+    u32 transfers = 0;
+    g_on_control = [&]
+    {
+        ++transfers;
+        if (OfferedDriver() != duetos::drivers::usb::UsbClassDriver::None || g_bind_arrivals != 0 ||
+            g_led_refreshes != 0)
+            ++shared;
+    };
+    EXPECT_TRUE(XhciPortReattach(0, kPort));
+    EXPECT_TRUE(transfers >= 3u);
+    g_on_control = nullptr;
+    g_next_slot = 0;
+    g_hub_mode = false;
+    return shared;
+}
+
+void TestNobodySharesADeviceWithEnumeration()
+{
+    using duetos::drivers::usb::UsbClassDriver;
+    const u32 base = FramesInUse();
+
+    // An adapter behind a hub: the hub's other port is scanned after it.
+    g_fake_devices = {{1, {9, {9, 2, 9, 0, 1, 1, 0, 0xE0, 0}}}, {2, {0, RndisConfig(false)}}};
+    g_hub_ports = 2;
+    g_hub_child = true;
+    EXPECT_EQ(EnumerateScripted(true), 0u);
+    EXPECT_TRUE(OfferedDriver() == UsbClassDriver::Rndis);
+    EXPECT_EQ(g_bind_arrivals, 1u);
+    EXPECT_TRUE(XhciPortDetach(0, kPort));
+
+    // A hub that says it is a network adapter as well stays a hub.
+    g_hub_ports = 1;
+    g_hub_child = false;
+    for (const FakeUsbDevice& hub : {FakeUsbDevice{9, RndisConfig(false)}, FakeUsbDevice{0, RndisConfig(true)}})
+    {
+        g_fake_devices = {{1, hub}};
+        EXPECT_EQ(EnumerateScripted(hub.device_class == 9), 0u);
+        EXPECT_TRUE(OfferedDriver() == UsbClassDriver::None);
+        EXPECT_EQ(g_bind_arrivals, 0u);
+        EXPECT_TRUE(XhciPortDetach(0, kPort));
+    }
+
+    // A keyboard with a mouse interface: its light waits for the last interface.
+    g_fake_devices.clear();
+    g_composite_keyboard = true;
+    EXPECT_EQ(EnumerateScripted(false), 0u);
+    EXPECT_EQ(g_led_refreshes, 1u);
+    g_composite_keyboard = false;
+    EXPECT_TRUE(XhciPortDetach(0, kPort));
+    EXPECT_EQ(FramesInUse(), base);
+}
+
 } // namespace
 
 int main()
@@ -1327,6 +1489,7 @@ int main()
     TestHidCompletionInFlightAcrossDetach();
     TestHubStatusChangeRing();
     TestFirstPollDetachesAlreadyGoneDevice();
+    TestNobodySharesADeviceWithEnumeration();
     TestCollectPagesAfterDrainCapturesConcurrentRing();
     TestMultiControllerOverlappingSlotEnumeration();
     TestQuarantinedDeviceReclaimAtShutdownAndNoRaceOnFailedDrain();

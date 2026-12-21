@@ -417,11 +417,20 @@ void UsbLightsFollowCapsLock()
         *d = {};
 }
 
+// A Bluetooth keyboard toggles the latch under a spinlock: that must not
+// create a task.
+void TheTaskExistsBeforeTheFirstToggle()
+{
+    EXPECT_EQ(duetos::sched::g_tasks, 1u);
+    const u32 wakes = duetos::sched::g_wakes;
+    CapsLockToggle();
+    EXPECT_EQ(duetos::sched::g_tasks, 1u);
+    EXPECT_EQ(duetos::sched::g_wakes, wakes + 1);
+}
+
 void OneTaskAndNoNeedlessTraffic()
 {
     Reset();
-    const u32 tasks = duetos::sched::g_tasks;
-    EXPECT_TRUE(tasks <= 1);
     const u32 wakes = duetos::sched::g_wakes;
     KeyboardLedsRefresh(); // Caps Lock off: a new keyboard starts dark
     EXPECT_EQ(duetos::sched::g_wakes, wakes);
@@ -441,6 +450,7 @@ void OneTaskAndNoNeedlessTraffic()
 
 int main()
 {
+    TheTaskExistsBeforeTheFirstToggle();
     UsbCapsLockTypesCapitals();
     Ps2LightFollowsCapsLock();
     KeysAroundTheAcknowledgementSurvive();

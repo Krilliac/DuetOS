@@ -22,6 +22,7 @@
 #include "net/ipv4_parse.h"
 #include "net/stack.h"
 #include "sched/sched.h"
+#include "security/login.h"
 
 #include <algorithm>
 #include <map>
@@ -48,6 +49,7 @@ std::vector<std::string> g_toasts;
 u32 g_tasks = 0;
 u32 g_wakes = 0;
 bool g_refuse_task = false;
+bool g_sign_in_screen = false;
 
 UsbClassBindResult Probe(UsbClassDriver driver, u64 token)
 {
@@ -241,6 +243,10 @@ void Ignores()
     Iface(combo, 2, 0, 2, 8, 6, 0x50);
     combo[2] = static_cast<u8>(combo.size());
     EXPECT_TRUE(Match(combo) == UsbClassDriver::None);
+    combo = CdcEthernet(6);
+    Iface(combo, 2, 0, 1, 9, 0, 0); // a hub: enumeration keeps talking to it
+    combo[2] = static_cast<u8>(combo.size());
+    EXPECT_TRUE(Match(combo) == UsbClassDriver::None);
 }
 
 // Every cut and every single-byte corruption stays inside the buffer (ASan)
@@ -278,6 +284,7 @@ void Reset()
     g_tasks = 0;
     g_wakes = 0;
     g_refuse_task = false;
+    g_sign_in_screen = false;
 }
 
 void BindsOnlyTheMatchingDevice()
@@ -293,7 +300,7 @@ void BindsOnlyTheMatchingDevice()
                                                               {UsbClassDriver::Bluetooth, 3}};
     EXPECT_TRUE(g_probes == want);
     EXPECT_EQ(g_toasts.size(), size_t(2));
-    EXPECT_TRUE(g_toasts[0] == "USB network connected");
+    EXPECT_TRUE(g_toasts[0] == "USB network adapter ready"); // no lease yet
     // Bound: later passes leave it alone.
     EXPECT_EQ(UsbClassBindTestScan(due + 5000), u64(0));
     EXPECT_EQ(g_probes.size(), size_t(2));
@@ -339,6 +346,46 @@ void SecondDeviceTakesOverWhenTheFirstLeaves()
     g_result[2] = UsbClassBindResult::Bound;
     EXPECT_EQ(UsbClassBindTestScan(now), u64(0));
     EXPECT_EQ(g_toasts.size(), size_t(2));
+}
+
+// Whoever plugs something into an unattended PC gets no network path from it.
+void WaitsForSignIn()
+{
+    Reset();
+    g_devices = {{1, UsbClassDriver::Rndis}};
+    g_result = {{1, UsbClassBindResult::Bound}};
+    u64 now = 1000;
+    const auto pass = [&now]
+    {
+        const u64 next = UsbClassBindTestScan(now);
+        now = next != 0 ? next : now + 10000;
+        return next;
+    };
+    (void)pass();
+    (void)pass(); // an image without a sign-in starts it at once
+    EXPECT_EQ(g_probes.size(), size_t(1));
+
+    // The running adapter stays; a new one waits, for free.
+    g_sign_in_screen = true;
+    g_devices.push_back({2, UsbClassDriver::CdcEcm}); // refuses to start
+    for (int i = 0; i < 20; ++i)
+        (void)pass();
+    EXPECT_EQ(g_probes.size(), size_t(1));
+    EXPECT_EQ(pass(), u64(0)); // asleep until the sign-in
+
+    g_sign_in_screen = false;
+    for (int i = 0; i < 20; ++i)
+        (void)pass();
+    EXPECT_EQ(g_probes.size(), size_t(1 + 5)); // all five attempts were left
+
+    // Locked between two attempts: the retry waits as well.
+    g_devices = {{3, UsbClassDriver::CdcEcm}};
+    while (g_probes.size() < 1 + 5 + 2)
+        (void)pass();
+    g_sign_in_screen = true;
+    for (int i = 0; i < 20; ++i)
+        (void)pass();
+    EXPECT_EQ(g_probes.size(), size_t(1 + 5 + 2));
 }
 
 void OneTaskOnFirstArrival()
@@ -392,6 +439,47 @@ void PciKeepsTheDefaultRoute()
     // The USB network itself stays reachable.
     EXPECT_TRUE(net::Ipv4ConfigForTargetRead({{10, 0, 3, 9}}, &index, &config));
     EXPECT_EQ(index, usb.iface_index);
+    // A USB lease that claims a public range does not take it from the PCI NIC.
+    for (const u8 prefix : {u8(1), u8(8), u8(24)})
+    {
+        net::Ipv4InterfaceConfig& lease = g_ifaces[usb.iface_index].config;
+        lease.address = prefix == 1 ? net::Ipv4Address{{64, 0, 0, 2}} : net::Ipv4Address{{1, 1, 1, 2}};
+        lease.prefix_length = prefix;
+        EXPECT_TRUE(net::Ipv4ConfigForTargetRead(internet, &index, &config));
+        EXPECT_EQ(index, 0u);
+        g_ifaces[0].config = {}; // alone, its neighbours are on its wire
+        EXPECT_TRUE(net::Ipv4ConfigForTargetRead(internet, &index, &config));
+        EXPECT_EQ(index, usb.iface_index);
+        g_ifaces[0].config = Lease(2);
+    }
+    // Private, link-local and carrier-grade NAT ranges are still its own.
+    for (const net::Ipv4Address own :
+         {net::Ipv4Address{{10, 9, 0, 2}}, net::Ipv4Address{{172, 31, 0, 2}}, net::Ipv4Address{{192, 168, 42, 129}},
+          net::Ipv4Address{{169, 254, 7, 2}}, net::Ipv4Address{{100, 127, 0, 2}}})
+    {
+        g_ifaces[usb.iface_index].config.address = own;
+        g_ifaces[usb.iface_index].config.prefix_length = 24;
+        net::Ipv4Address neighbour = own;
+        neighbour.octets[3] = 77;
+        EXPECT_TRUE(net::Ipv4ConfigForTargetRead(neighbour, &index, &config));
+        EXPECT_EQ(index, usb.iface_index);
+    }
+    // One past each of those ranges is public.
+    for (const net::Ipv4Address own : {net::Ipv4Address{{11, 0, 0, 2}}, net::Ipv4Address{{172, 32, 0, 2}},
+                                       net::Ipv4Address{{192, 169, 0, 2}}, net::Ipv4Address{{100, 128, 0, 2}}})
+    {
+        g_ifaces[usb.iface_index].config.address = own;
+        net::Ipv4Address neighbour = own;
+        neighbour.octets[3] = 77;
+        EXPECT_TRUE(net::Ipv4ConfigForTargetRead(neighbour, &index, &config));
+        EXPECT_EQ(index, 0u);
+    }
+    // A second PCI NIC keeps its public neighbours.
+    g_ifaces[1] = {true, Lease(5)};
+    g_ifaces[1].config.address = {{1, 1, 1, 9}};
+    EXPECT_TRUE(net::Ipv4ConfigForTargetRead(internet, &index, &config));
+    EXPECT_EQ(index, 1u);
+    g_ifaces[1] = {};
     // Cable out of the PCI NIC and its lease gone: USB takes over.
     g_ifaces[0].config = {};
     EXPECT_TRUE(net::Ipv4ConfigForTargetRead(internet, &index, &config));
@@ -412,6 +500,10 @@ SerialLineGuard::~SerialLineGuard() {}
 
 namespace duetos::core
 {
+bool LoginIsActive()
+{
+    return g_sign_in_screen;
+}
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
 void LogWithString(LogLevel, const char*, const char*, const char*, const char*, const char*, u32) {}
 } // namespace duetos::core
@@ -456,6 +548,7 @@ int main()
     BindsOnlyTheMatchingDevice();
     FailureBacksOffAndEnds();
     SecondDeviceTakesOverWhenTheFirstLeaves();
+    WaitsForSignIn();
     OneTaskOnFirstArrival();
     PciKeepsTheDefaultRoute();
     return duetos_host_test::finish_main("usb_class_match");
