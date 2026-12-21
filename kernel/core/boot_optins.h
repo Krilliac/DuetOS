@@ -46,4 +46,28 @@ constexpr bool BootServiceAutostartEnabled(const char* name, bool boot_selftests
     return true;
 }
 
+/// Whether the mock Wi-Fi access point ("DuetOS-ISP") is registered.
+/// `mockisp_flag` is `mockisp=1` on the cmdline.
+constexpr bool BootMockIspEnabled(bool boot_selftests, bool mockisp_flag)
+{
+    (void)boot_selftests;
+    (void)mockisp_flag;
+    return true;
+}
+
+/// Whether the live network probe (DNS lookup, pings, HTTP GET to public
+/// hosts) runs. `netsmoke_force` is `netsmoke=force` on the cmdline.
+constexpr bool BootNetSmokeEnabled(bool boot_selftests, bool emulator, bool netsmoke_force)
+{
+    (void)boot_selftests;
+    return netsmoke_force || !emulator;
+}
+
+/// Whether NIC bring-up broadcasts a marker frame to prove TX works.
+constexpr bool BootNicTestFrameEnabled(bool boot_selftests)
+{
+    (void)boot_selftests;
+    return true;
+}
+
 } // namespace duetos::core
