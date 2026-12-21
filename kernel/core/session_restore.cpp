@@ -948,6 +948,93 @@ bool DisplayModeKeySelfCheck()
     return failed == nullptr;
 }
 
+// Window rectangles and a saved resolution that is still to be restored.
+// SESSION.CFG's win.* lines were saved on the kept (larger) screen, but at
+// boot the windows are laid out on the boot screen, clamped to it. Until the
+// kept resolution is live the file's rectangles must stay what gets written:
+// a save in between must not replace them with the clamped ones. Needs no
+// disk; locks and clean-up as DisplayModeKeySelfCheck.
+bool HeldWindowRectsSelfCheck()
+{
+    namespace v = drivers::video;
+    namespace st = apps::settings;
+    const bool have_task = sched::CurrentTask() != nullptr;
+    if (have_task)
+    {
+        v::CompositorLock();
+    }
+    const char* failed = nullptr;
+    {
+        SessionGuard guard;
+        u32 role = 0;
+        v::WindowHandle win = v::kWindowInvalid;
+        u32 ox = 0;
+        u32 oy = 0;
+        for (; role < static_cast<u32>(v::ThemeRole::kCount); ++role)
+        {
+            win = v::ThemeRoleWindow(static_cast<v::ThemeRole>(role));
+            if (win != v::kWindowInvalid && v::WindowGetBounds(win, &ox, &oy, nullptr, nullptr))
+            {
+                break;
+            }
+            win = v::kWindowInvalid;
+        }
+        if (win == v::kWindowInvalid)
+        {
+            failed = "no role window to test with";
+        }
+        else
+        {
+            st::SavedDisplayMode orig{};
+            st::SettingsDisplaySavedModeSnapshot(&orig);
+            st::SettingsDisplaySavedModePut(st::SavedDisplayMode{});
+
+            char x_line[32];
+            char y_line[32];
+            u64 xl = 0;
+            u64 yl = 0;
+            Append(x_line, &xl, sizeof(x_line), "win.");
+            AppendU32(x_line, &xl, sizeof(x_line), role);
+            Append(x_line, &xl, sizeof(x_line), ".x=60\n");
+            x_line[xl] = '\0';
+            Append(y_line, &yl, sizeof(y_line), "win.");
+            AppendU32(y_line, &yl, sizeof(y_line), role);
+            Append(y_line, &yl, sizeof(y_line), ".y=70\n");
+            y_line[yl] = '\0';
+            char synth[96];
+            u64 sl = 0;
+            Append(synth, &sl, sizeof(synth), x_line);
+            Append(synth, &sl, sizeof(synth), y_line);
+            Append(synth, &sl, sizeof(synth), "display.mode=1920x1080\n");
+            ApplyPayload(synth, sl);
+            if (!st::SettingsDisplaySavedModeRestorePending())
+            {
+                failed = "fixture: the saved resolution is not pending";
+            }
+            // What the boot screen does to a rectangle saved for a larger
+            // one: it ends up somewhere else.
+            v::WindowMoveTo(win, 20, 30);
+            if (failed == nullptr && (!LivePayloadHasLine(x_line) || !LivePayloadHasLine(y_line)))
+            {
+                failed = "a save before the kept resolution is live replaced the saved window position";
+            }
+
+            st::SettingsDisplaySavedModePut(orig);
+            v::WindowMoveTo(win, ox, oy);
+        }
+    }
+    if (have_task)
+    {
+        v::CompositorUnlock();
+    }
+    if (failed != nullptr)
+    {
+        KLOG_WARN("session", "self-test: held window rectangles sub-check FAILED");
+        KLOG_WARN("session", failed);
+    }
+    return failed == nullptr;
+}
+
 } // namespace
 
 void SessionRestoreApply()
@@ -1086,6 +1173,15 @@ void SessionRestoreSelfTest()
     {
         SerialWrite("[session] display.mode self-test FAILED\n");
         KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x10u);
+    }
+    if (HeldWindowRectsSelfCheck())
+    {
+        SerialWrite("[session] held window rectangles self-test OK\n");
+    }
+    else
+    {
+        SerialWrite("[session] held window rectangles self-test FAILED\n");
+        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x20u);
     }
     const fat::Volume* vol = fat::Fat32Volume(0);
     if (vol == nullptr)
