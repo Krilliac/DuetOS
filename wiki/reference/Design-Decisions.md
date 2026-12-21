@@ -9159,6 +9159,8 @@ endpoint.
   `HidPollEntry` and regresses the e1000 DHCP path until the
   TRB-dispatch slice lands. This reuses the existing documented
   decision rather than inventing a second probe-timing model.
+  (Superseded 2026-12-21: adapters bind when enumerated, see
+  "USB class drivers start on arrival".)
 - **Deliberate stop at the connection-manager frontier.** btusb
   brings the controller up, pumps ACL into the HID stack, and
   processes HCI events (diag stamping, Disconnection_Complete →
@@ -18960,3 +18962,17 @@ Rejected:
 - Keeping the H:4 `0x04` prefix inside `hci_rust`: forced `hci.cpp` to duplicate event parsing because `btusb` and `BtUartHciLink` both deliver transport-stripped event buffers.
 - Leaving `BtUartHciLink` without shared PB START+CONT ACL reassembly: fragmented LE L2CAP PDUs (SMP Public Key, GATT Read Blob) over UART would misroute differently from `btusb`.
 - Registering a stubbed `ath9k_htc` `WirelessDevice` whose `Up` op returns `Unsupported`: would advertise a non-functional interface instead of tracking the HTC/WMI slice honestly in the Roadmap.
+
+### USB class drivers start on arrival; absolute pointers, AltGr and keyboard lights (2026-12-21, b1-usb-input-net)
+
+- **USB class drivers start on arrival:** enumeration matches the configuration descriptor it already holds and the `usb-bind` task probes only the matching device. The earlier rule (probe by hand, because a probe inside USB init stopped e1000 reception) is retired: events are routed by TRB now, and `usb-net-hotplug-smoke.sh` pins the e1000e in both plug orders.
+- **Route metric is the interface slot:** PCI NICs fill slots from 0 and USB NICs from the top, so a wired PCI lease keeps the default route and DNS whatever is plugged in.
+- **Absolute pointers carry a position, not a delta:** the packet keeps the 16-bit position and the mouse reader resolves it against the live cursor.
+- **Right Alt is AltGr only on layouts with a third level** (German, French, Spanish): there it picks a glyph and is not reported as Alt, except for a Delete key, so Ctrl+AltGr+Del is still the Secure Attention chord. Left Alt is always Alt (`VK_MENU`).
+- **One Caps Lock latch for local keyboards, one task that talks to them:** decoders toggle the latch; `kbd-cmd` waits for the PS/2 acknowledgement, which the interrupt handler separates from scan codes, and for the USB transfers.
+
+Rejected:
+- Probing every device from the bind task: control transfers to keyboards, sticks and cameras for nothing, and NCM adapters would match the ECM parser.
+- A delta against the last absolute position: it drifts at screen edges, under the sensitivity setting and with a second pointer.
+- Falling back to the US glyph for an AltGr key without a third level: types a character the key does not carry.
+- Sending the light command from the keyboard interrupt or the reader: both would wait for the keyboard, and polling for the acknowledgement loses to the interrupt handler on another CPU.
