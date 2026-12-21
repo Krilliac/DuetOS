@@ -127,8 +127,9 @@ framebuffer-backed back buffer, and a `RESOURCE_FLUSH` IOCTL marks
 the rectangle as the current scanout image. EDID parsing, CVT
 timing, and CEA-861 extension blocks are decoded; mode-set
 negotiation against a vendor-specific (Intel/AMD/NVIDIA) GPU driver
-is roadmap work, but **runtime resolution change on virtio-gpu**
-landed 2026-06-08 (F-029) — see below.
+is roadmap work, but **runtime resolution change** works on virtio-gpu
+(2026-06-08, F-029) and on Bochs VBE, QEMU's default VGA (2026-12) —
+see [Runtime modeset](#runtime-modeset-virtio-gpu-and-bochs-vbe-f-029).
 
 ### virtio-gpu multi-head
 
@@ -162,9 +163,24 @@ topology (`display_connector.cpp`, `modeset.h`) from the device:
   `-device virtio-vga,max_outputs=2` and expects `heads=2 connected=1`
   (a headless QEMU enables one output; a live second head needs a QEMU UI).
 
-### Runtime modeset (virtio-gpu, F-029)
+### Runtime modeset (virtio-gpu and Bochs VBE, F-029)
 
-`VirtioGpuResetScanout(w, h)` (`kernel/drivers/gpu/virtio_gpu.cpp`)
+**Boot default.** The ISO and installed disks boot at **1280x800x32**,
+falling back to 1280x720x32 and then 1024x768x32, on BIOS and UEFI
+alike. GRUB's `multiboot2` command copies the kernel's Multiboot2
+framebuffer request (`boot.S`, 1024x768x32) into `gfxpayload`, replacing
+anything grub.cfg set before it, so the list is assigned again after
+every `multiboot2` line, in the `duetos_heap_headroom` function each
+entry already calls there (`boot/grub/grub.cfg`; `kernel/fs/boot_slot.cpp`
+writes the same for installed disks). The `boot.S` request stays at
+1024x768 as the fallback for every other grub.cfg (the generated ones in
+`tools/`, which is why the smokes still run at 1024x768).
+`tests/host/test_grub_video_mode.cpp` models that statement order for
+the ISO file and for the real generator's output and compares the two;
+the boot log line is `[video/fb] online ... 0x500x0x320`.
+
+**virtio-gpu.** `VirtioGpuResetScanout(w, h)`
+(`kernel/drivers/gpu/virtio_gpu.cpp`)
 changes resolution at runtime by tearing the live scanout down and
 rebuilding it: `SET_SCANOUT(resource=0)` (detach) → `RESOURCE_UNREF`
 → the canonical `RESOURCE_CREATE_2D` / `ATTACH_BACKING` /
@@ -183,24 +199,80 @@ the scanout is marked down: `ready = false`, the resource's UNREF is
 queued for the next setup, and the old backing stays allocated
 because the CPU framebuffer still maps it.
 
-The user-facing coordinator is `DisplaySetMode(w, h)`
-(`kernel/drivers/gpu/modeset.{h,cpp}`): reset-scanout →
-`FramebufferRebindExternal` (point the FB driver at the new backing)
-→ `FramebufferDropComposeBuffers` (free the old-sized compose shadow
-+ presented-snapshot so `BeginCompose` re-allocates at the new
-geometry). The window manager reads `FramebufferGet()` fresh every
-`DesktopCompose`, so the desktop relays out automatically on the
-next frame. Selectable modes: 800x600 / 1024x768 / 1280x720 /
-1280x1024 (bounded so the BGRA backing is a modest contiguous run).
+**Bochs VBE** (QEMU `-vga std`, PCI `1234:1111`;
+`kernel/drivers/gpu/modeset_bochs.h`). The mode is programmed through
+the VBE ports and the framebuffer is re-bound to the same linear
+aperture at the new geometry, with PAT write-combining re-enabled.
+- It is offered only when the live framebuffer starts inside that
+  device's BAR0 and the mode fits in the BAR from there. With a second
+  GPU owning the firmware framebuffer the ports would reprogram one card
+  while the other card's aperture was re-bound, so that case is refused,
+  as are a BAR of unknown size, safe mode and `nomodeset`.
+- The probe result is cached, except "the GPU table is busy" (a
+  driver-domain restart in progress), which is retried on the next call
+  instead of disabling modeset for the whole boot.
+- A refused mode write or a failed re-bind puts the controller back on
+  the previous mode (`kRecoveredPrior`).
+- The header is device-free (templates over a small backend), so
+  `tests/host/test_modeset_bochs.cpp` runs the real probe, refusals,
+  apply sequence and both rollbacks against a fake controller.
+- A restart of the `framebuffer` driver domain replays the boot-time
+  geometry while the controller stays in the programmed mode.
+  `DisplayResyncFramebufferAfterRestart()` (called by the domain's init
+  hook under `CompositorLock`) binds the framebuffer back to the
+  programmed mode. GAP: virtio-gpu after a modeset has the same
+  mismatch until the `drivers/gpu` domain restarts too
+  (`BindFramebufferToScanout` refuses a geometry change) — revisit with
+  the GPU-domain restart work.
 
-The Settings ▸ Display panel drives this: `,`/`.` select, `M` apply,
-`K` keep. A mandatory **revert-timeout** auto-reverts an applied mode
-after 10 s unless confirmed; the revert modeset runs from
-`SettingsDisplayRevertTick()` in the `UiTickerTask` outside the
-compose pass (rebinding the FB mid-compose would corrupt the frame).
-A non-virtio backend reports `DisplayModesetAvailable() == false` and
-the panel falls back to the read-only info it always showed. See
-[Design Decisions](../reference/Design-Decisions.md) (F-029 entry).
+**Coordinator.** `DisplaySetMode(w, h)`
+(`kernel/drivers/gpu/modeset.{h,cpp}`) picks the backend, re-binds the
+framebuffer and calls `FramebufferDropComposeBuffers` (free the
+old-sized compose shadow + presented-snapshot so `BeginCompose`
+re-allocates at the new geometry). Selectable modes
+(`kDisplayStandardModes`): 800x600 / 1024x768 / 1280x720 / 1280x800 /
+1440x900 / 1600x900 / 1920x1080.
+
+**Desktop relayout.** The coordinator does not move windows. Every path
+that changes the geometry calls `DesktopRelayoutAfterModeChange(old_w,
+old_h)` (`kernel/drivers/video/widget.cpp`) before the next compose:
+windows that would be off screen or have their title bar outside the
+work area are moved (and shrunk when larger than the work area),
+maximized windows fill the new work area, snapped windows keep their
+share of it, restore bounds are fitted, the taskbar is re-anchored, an
+open menu is dismissed and the pointer is pulled back on screen. Gadgets
+and desktop icons place themselves from the framebuffer on every paint.
+The geometry rules are pure (`window_refit.h`,
+`tests/host/test_window_refit.cpp`).
+
+**Settings ▸ Display.** `,`/`.` select, `M` apply, `K` keep; with the
+mouse, click a row to select it, click the selected row (or the action
+line) to apply. A mandatory **revert-timeout** auto-reverts an applied
+mode after 10 s unless confirmed; the revert runs from
+`SettingsDisplayRevertTick()` in the `UiTickerTask` outside the compose
+pass (rebinding the FB mid-compose would corrupt the frame), and the
+ticker repaints whatever owns the screen (desktop, login panel or
+console) on the tick the geometry changed.
+- A row acts on a click: the press latches the row and the release must
+  land on the same row. Settings takes pointer input only while it is
+  the visible, topmost window under the cursor (`SettingsMouseInput`); a
+  closed Settings window is only hidden and keeps its client rectangle,
+  so without that gate a double-click on the desktop where a row used to
+  be switched the display mode.
+- **The kept mode survives a reboot.** `K` records the mode and the 1 Hz
+  session autosave writes `display.mode=WxH` to `SESSION.CFG`; an
+  applied but unconfirmed mode is never written. On the next boot the
+  ui-ticker applies it once, when the desktop owns the screen, if the
+  mode list offers it and a modeset backend exists. A value the list
+  does not offer is dropped; a mode that fails to apply is forgotten so
+  it cannot fail on every boot; with no backend on this boot the key is
+  kept for a boot that has one. GAP: window positions saved at a larger
+  resolution are clamped to the boot mode before the saved mode is
+  applied — revisit if session restore gains ordering.
+A backend that cannot switch reports `DisplayModesetAvailable() == false`
+and the panel falls back to the read-only info it always showed. See
+[Design Decisions](../reference/Design-Decisions.md) (F-029 entry and
+"Default video mode is set after `multiboot2`").
 
 ## GPU Discovery
 
