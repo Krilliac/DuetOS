@@ -2596,15 +2596,6 @@ __declspec(dllexport) BOOL __stdcall TerminateThread(HANDLE hThread, DWORD dwExi
     return 1;
 }
 
-__declspec(dllexport) DWORD __stdcall WaitForMultipleObjects(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
-                                                             DWORD dwMilliseconds)
-{
-    (void)bWaitAll;
-    if (nCount == 0u || !lpHandles)
-        return 0xFFFFFFFFu;
-    return WaitForSingleObject(lpHandles[0], dwMilliseconds);
-}
-
 __declspec(dllexport) BOOL __stdcall SetConsoleCtrlHandler(void* HandlerRoutine, BOOL Add)
 {
     (void)HandlerRoutine;
