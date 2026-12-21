@@ -107,6 +107,19 @@ back) if the controller never reports SHST=10b. Resume needs nothing new:
   the upper bound on every CSTS.RDY transition.
 - 512-byte and 4 KiB sector support (LBA Format 0 from Identify
   Namespace).
+- **Any transfer length, direct DMA.** `NvmeDoIo` splits a request into
+  commands of at most MDTS bytes. When the buffer is physically
+  contiguous direct-map memory, dword aligned and covered by the
+  controller's IOMMU domain (`NvmeDirectPhys`), the PRPs name the
+  caller's pages, up to 1 MiB per command. Anything else, and every
+  panic write, is copied through the 64 KiB staging buffer. One I/O
+  command is outstanding per controller at a time.
+- **When a direct transfer fails** the caller gets its buffer back only
+  after the controller is seen unable to write to it: Abort with the CQE
+  consumed, CSTS.RDY=0, the function gone, or PCI bus mastering reading
+  back 0 (`NvmeDmaSeenStopped`; `ctrl.faulted` alone is not proof). If
+  none holds, the request sleeps with no lock held until one does. Host
+  test: `tests/host/test_storage_nvme_cid_timeout_deep.cpp`.
 - **NVMe Flush (opcode 0x00) wired** — `BlockDeviceFlush`
   routes through `NvmeBlockFlush`, which issues a Flush command
   on the I/O queue and waits for completion. NVMe Base Spec §5.2:

@@ -54,6 +54,7 @@
 #include "sched/sched.h"
 #include "security/driver_domain.h"
 #include "sync/spinlock.h"
+#include "util/string.h"
 #include "util/wrap_arith.h"
 
 namespace duetos::drivers::storage
@@ -121,6 +122,12 @@ constexpr u32 kIoBufBytes = kIoBufPages * mm::kPageSize;
 // PRP list page entry count — 4 KiB / 8 bytes per entry.
 constexpr u32 kPrpListEntryCount = mm::kPageSize / sizeof(u64);
 static_assert(kIoBufPages <= kPrpListEntryCount + 1, "staging buffer exceeds single-level PRP list reach");
+// Most bytes one command moves straight from / to caller pages (NvmeDoIo). An
+// unaligned buffer touches one page more than its size; PRP1 names the first.
+constexpr u32 kDirectMaxBytes = 1024u * 1024u;
+static_assert(kDirectMaxBytes / mm::kPageSize <= kPrpListEntryCount, "direct transfer exceeds one PRP list page");
+// Poll interval while a controller that will not stop still owns caller pages.
+constexpr u64 kDmaStopPollTicks = 10;
 
 // Fallback pause budget when HPET is unavailable.
 constexpr u64 kFallbackPauseBudget = 500ULL * 1000ULL * 1000ULL;
@@ -1757,28 +1764,46 @@ bool CreateIoQueues(Controller& ctrl)
 
 // --- BlockDevice vtable -----------------------------------------------------
 
-void BuildPrp(Controller& ctrl, u32 byte_count, u64* prp1_out, u64* prp2_out)
+// Describe the physically contiguous range [base, base + byte_count) to the
+// controller (NVMe base spec 2.0 sec 4.1.1). PRP1 may start inside a page
+// (dword aligned); every later entry is a whole page: none, one (PRP2 itself)
+// or ctrl's single PRP list page. Caller holds ctrl.staging_lock, which guards
+// that page, and keeps the range within kDirectMaxBytes.
+void BuildPrp(Controller& ctrl, u64 base, u32 byte_count, u64* prp1_out, u64* prp2_out)
 {
-    const u64 base = ctrl.io_buf_phys;
-    if (byte_count <= mm::kPageSize)
-    {
-        *prp1_out = base;
-        *prp2_out = 0;
-        return;
-    }
-    if (byte_count <= 2u * mm::kPageSize)
-    {
-        *prp1_out = base;
-        *prp2_out = base + mm::kPageSize;
-        return;
-    }
-    const u32 page_count = (byte_count + static_cast<u32>(mm::kPageSize) - 1u) / static_cast<u32>(mm::kPageSize);
+    const u64 in_first_page = mm::kPageSize - (base & (mm::kPageSize - 1u));
     *prp1_out = base;
-    *prp2_out = ctrl.prp_list_phys;
-    for (u32 i = 1u; i < page_count; ++i)
+    *prp2_out = 0;
+    if (byte_count <= in_first_page)
     {
-        ctrl.prp_list_virt[i - 1u] = base + static_cast<u64>(i) * mm::kPageSize;
+        return;
     }
+    const u64 second_page = base + in_first_page;
+    const u64 rest = byte_count - in_first_page;
+    if (rest <= mm::kPageSize)
+    {
+        *prp2_out = second_page;
+        return;
+    }
+    const u64 entries = (rest + mm::kPageSize - 1u) / mm::kPageSize;
+    for (u64 i = 0u; i < entries; ++i)
+    {
+        ctrl.prp_list_virt[i] = second_page + i * mm::kPageSize;
+    }
+    *prp2_out = ctrl.prp_list_phys;
+}
+
+SqEntry MakeRwEntry(const NvmeNamespaceDesc& ns, bool write, u64 lba, u32 count, u64 prp1, u64 prp2)
+{
+    SqEntry e{};
+    e.cdw0 = write ? kIoOpWrite : kIoOpRead;
+    e.nsid = ns.nsid;
+    e.prp1 = prp1;
+    e.prp2 = prp2;
+    e.cdw10 = static_cast<u32>(lba & 0xFFFFFFFFu);
+    e.cdw11 = static_cast<u32>((lba >> 32u) & 0xFFFFFFFFu);
+    e.cdw12 = (count - 1u) & 0xFFFFu;
+    return e;
 }
 
 bool ResolveNsCookie(void* cookie, Controller** out_ctrl, NvmeNamespaceDesc* out_ns)
@@ -1935,42 +1960,169 @@ i32 NvmeDoIoBounded(Controller& ctrl, const NvmeNamespaceDesc& ns, bool write, u
 
     if (write)
     {
-        for (u64 i = 0; i < user_bytes; ++i)
-            ctrl.io_buf_virt[i] = bytes[i];
-        for (u64 i = user_bytes; i < total_bytes; ++i)
-            ctrl.io_buf_virt[i] = 0;
+        memcpy(ctrl.io_buf_virt, bytes, user_bytes);
+        memset(ctrl.io_buf_virt + user_bytes, 0, total_bytes - user_bytes);
     }
 
     u64 prp1 = 0;
     u64 prp2 = 0;
-    BuildPrp(ctrl, static_cast<u32>(total_bytes), &prp1, &prp2);
-
-    SqEntry e{};
-    e.cdw0 = write ? kIoOpWrite : kIoOpRead;
-    e.nsid = ns.nsid;
-    e.prp1 = prp1;
-    e.prp2 = prp2;
-    e.cdw10 = static_cast<u32>(lba & 0xFFFFFFFFu);
-    e.cdw11 = static_cast<u32>((lba >> 32u) & 0xFFFFFFFFu);
-    e.cdw12 = (count - 1u) & 0xFFFFu;
-
-    if (!SubmitAndWait(ctrl, ctrl.io, e, nullptr, wait))
+    BuildPrp(ctrl, ctrl.io_buf_phys, static_cast<u32>(total_bytes), &prp1, &prp2);
+    if (!SubmitAndWait(ctrl, ctrl.io, MakeRwEntry(ns, write, lba, count, prp1, prp2), nullptr, wait))
     {
         return -1;
     }
 
     if (!write)
     {
-        for (u64 i = 0; i < user_bytes; ++i)
-            bytes[i] = ctrl.io_buf_virt[i];
+        memcpy(bytes, ctrl.io_buf_virt, user_bytes);
     }
     return 0;
 }
 
+// May this controller DMA straight from / to `buf`? Only if the whole range is
+// physically contiguous direct-map memory, dword aligned (PRP1), inside the
+// controller's IOMMU domain, and the function's PCI address is known, so bus
+// mastering can be cut if a command hangs. The block layer's caller owns the
+// buffer until the request returns, so the pages stay put meanwhile; anything
+// that does not qualify goes through the staging buffer.
+bool NvmeDirectPhys(Controller& ctrl, const void* buf, u64 bytes, mm::PhysAddr* out_phys)
+{
+    const uptr virt = reinterpret_cast<uptr>(buf);
+    return ctrl.has_pci_addr && ctrl.dma != nullptr && (virt & 3u) == 0u && BlockBufferIsDmaDirect(buf, bytes) &&
+           mm::TryVirtToPhys(virt, out_phys) && mm::DmaRangeIsMapped(*ctrl.dma, *out_phys, bytes);
+}
+
+// After a failed command: can the controller still move data for it? Not when
+// the controller never faulted, or was re-initialised since (the command
+// completed, was aborted and its CQE consumed, or ended with a confirmed
+// reset), when CSTS.RDY reads 0 (reset done), or when the function is gone or
+// no longer a bus master. `ctrl.faulted` alone proves nothing: another
+// thread's QuiesceController sets it before the reset has taken effect.
+// Registers and atomics only; any task context, no lock needed.
+bool NvmeDmaSeenStopped(Controller& ctrl)
+{
+    if (!__atomic_load_n(&ctrl.faulted, __ATOMIC_ACQUIRE))
+    {
+        return true;
+    }
+    const u32 csts = (ctrl.mmio != nullptr) ? Reg32(ctrl, kRegCsts) : kMmioGone;
+    if (csts != kMmioGone && (csts & kCstsReady) == 0u)
+    {
+        return true;
+    }
+    // The config read also flushes writes the function posted before it.
+    const u32 cmd_status = pci::PciConfigRead32(ctrl.pci_addr, 0x04);
+    return cmd_status == 0xFFFFFFFFu || (cmd_status & kPciCmdBusMaster) == 0u;
+}
+
+enum class NvmeDirectResult : u8
+{
+    Done,
+    Failed,       // the caller's pages are its own again
+    DmaMayFollow, // failed, and the controller could not be stopped yet
+};
+
+// One command straight from / to caller memory at `phys` (NvmeDirectPhys).
+// Takes ctrl.staging_lock like the staged path: it guards the PRP list page.
+NvmeDirectResult NvmeDoIoDirect(Controller& ctrl, const NvmeNamespaceDesc& ns, bool write, u64 lba, u32 count,
+                                mm::PhysAddr phys)
+{
+    QueueSubmitScope staging_guard(ctrl.staging_lock);
+    if (!__atomic_load_n(&ctrl.online, __ATOMIC_ACQUIRE) || ctrl.prp_list_virt == nullptr ||
+        !NvmeReclaimOrphan(ctrl, ctrl.io, NvmeLockWait::Block))
+    {
+        return NvmeDirectResult::Failed;
+    }
+    u64 prp1 = 0;
+    u64 prp2 = 0;
+    BuildPrp(ctrl, phys, count * ns.sector_size, &prp1, &prp2);
+    if (SubmitAndWait(ctrl, ctrl.io, MakeRwEntry(ns, write, lba, count, prp1, prp2)))
+    {
+        return NvmeDirectResult::Done;
+    }
+    if (NvmeDmaSeenStopped(ctrl))
+    {
+        return NvmeDirectResult::Failed;
+    }
+    // Reset not confirmed: cut bus mastering. ReattachController, which turns
+    // it back on, needs the staging_lock held here.
+    const u32 cmd_status = pci::PciConfigRead32(ctrl.pci_addr, 0x04);
+    if (cmd_status != 0xFFFFFFFFu)
+    {
+        const u16 cmd = static_cast<u16>((cmd_status & 0xFFFFu) & ~static_cast<u32>(kPciCmdBusMaster));
+        pci::PciConfigWrite32(ctrl.pci_addr, 0x04, static_cast<u32>(cmd));
+    }
+    return NvmeDmaSeenStopped(ctrl) ? NvmeDirectResult::Failed : NvmeDirectResult::DmaMayFollow;
+}
+
+// Transfer `count` sectors in as many commands as the limits need: up to 1 MiB
+// each straight from / to `user_buf` when the controller may reach it, else
+// 64 KiB each through the staging buffer; never above MDTS. Stops at the first
+// failed command; a failed write may have written the earlier ones. Never
+// returns while the controller could still access `user_buf`. Task context.
 i32 NvmeDoIo(Controller& ctrl, const NvmeNamespaceDesc& ns, bool write, u64 lba, u32 count, void* user_buf)
 {
-    return NvmeDoIoBounded(ctrl, ns, write, lba, count, user_buf,
-                           static_cast<u64>(count) * static_cast<u64>(ns.sector_size));
+    // Held to the end, so suspend also waits for a buffer that is still owned.
+    NvmeIoFlightScope flight;
+    if (write && !NvmeWriteMutationAllowed(NvmeNoDiskWriteEnabled()))
+    {
+        return -1;
+    }
+    const u32 ss = ns.sector_size;
+    if (count == 0u || user_buf == nullptr || ss == 0u || ns.nsid == 0u || lba >= ns.sector_count ||
+        count > ns.sector_count - lba)
+    {
+        return -1;
+    }
+    auto* bytes = static_cast<u8*>(user_buf);
+    mm::PhysAddr phys = 0;
+    const bool direct = NvmeDirectPhys(ctrl, user_buf, static_cast<u64>(count) * ss, &phys);
+    u32 per_cmd_bytes = direct ? kDirectMaxBytes : kIoBufBytes;
+    if (ctrl.mdts_max_bytes != 0u && ctrl.mdts_max_bytes < per_cmd_bytes)
+    {
+        per_cmd_bytes = ctrl.mdts_max_bytes;
+    }
+    const u32 per_cmd_sectors = per_cmd_bytes / ss;
+    if (per_cmd_sectors == 0u)
+    {
+        return -1;
+    }
+    for (u32 done = 0u; done < count;)
+    {
+        const u32 chunk = (count - done < per_cmd_sectors) ? (count - done) : per_cmd_sectors;
+        const u64 offset = static_cast<u64>(done) * ss;
+        if (!direct)
+        {
+            if (NvmeDoIoBounded(ctrl, ns, write, lba + done, chunk, bytes + offset, static_cast<u64>(chunk) * ss) != 0)
+            {
+                return -1;
+            }
+        }
+        else
+        {
+            const NvmeDirectResult r = NvmeDoIoDirect(ctrl, ns, write, lba + done, chunk, phys + offset);
+            if (r == NvmeDirectResult::DmaMayFollow)
+            {
+                // Returning would let the caller reuse memory the device can
+                // still write to. Hold on to the buffer, without any lock, until
+                // the reset completes, bus mastering reads back 0, or the
+                // function is gone. The controller is already offline, so new
+                // requests fail at once.
+                core::LogWithValue(core::LogLevel::Error, "drivers/nvme",
+                                   "controller will not stop DMA; holding the caller's buffer, lba", lba + done);
+                while (!NvmeDmaSeenStopped(ctrl))
+                {
+                    duetos::sched::SchedSleepTicks(kDmaStopPollTicks);
+                }
+            }
+            if (r != NvmeDirectResult::Done)
+            {
+                return -1;
+            }
+        }
+        done += chunk;
+    }
+    return 0;
 }
 
 i32 NvmeBlockRead(void* cookie, u64 lba, u32 count, void* buf)

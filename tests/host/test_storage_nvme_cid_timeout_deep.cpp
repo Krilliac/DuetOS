@@ -282,6 +282,8 @@ constexpr u8 kIoOpWrite = 0x01;
 constexpr u8 kIoOpRead = 0x02;
 constexpr u32 kIoBufPages = 16;
 constexpr u32 kIoBufBytes = kIoBufPages * mm::kPageSize;
+constexpr u32 kDirectMaxBytes = 1024u * 1024u;
+constexpr u64 kDmaStopPollTicks = 10;
 constexpr u64 kFallbackPauseBudget = 500ULL * 1000ULL * 1000ULL;
 constexpr u32 kMmioGone = 0xFFFFFFFFu;
 
@@ -645,9 +647,19 @@ void NvmeDmaFree(Controller&, mm::PhysAddr phys, u64)
 }
 #include "nvc_dsm_trim.inc"
 #include "nvc_build_prp.inc"
+#include "storage_io_nvme_rw_entry.inc"
 // DP-11: absent before the fix (NvmeDoIoBounded then never calls it).
 #include "nvc_reclaim_orphan.inc"
 #include "nvc_do_io_bounded.inc"
+#include "storage_io_nvme_direct_phys.inc"
+#include "storage_io_nvme_dma_stopped.inc"
+enum class NvmeDirectResult : u8
+{
+    Done,
+    Failed,
+    DmaMayFollow,
+};
+#include "storage_io_nvme_do_io_direct.inc"
 #include "nvc_do_io.inc"
 #include "nvc_panic_write_chunked.inc"
 #include "nvc_resume_controller.inc"
