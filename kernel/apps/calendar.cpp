@@ -186,6 +186,9 @@ struct StoredEvent
 
 constinit StoredEvent g_events[kMaxEvents] = {};
 constinit u32 g_event_count = 0;
+// True once the table has been read whole from, or written to, the user's
+// calendar file. A save replaces an existing file only then.
+constinit bool g_table_from_file = false;
 
 // Volatile stores so the compiler cannot drop the scrub as a dead store.
 void ScrubSlot(StoredEvent& e)
@@ -1431,6 +1434,7 @@ void CalendarResetForLogout()
     for (u32 k = 0; k < sizeof(g_footer_text); ++k)
         footer[k] = '\0';
     g_event_count = 0;
+    g_table_from_file = false;
     g_state.sel_year = 0;
     g_state.sel_month = 0;
     g_state.sel_day = 0;
@@ -1440,7 +1444,7 @@ void CalendarResetForLogout()
 namespace
 {
 
-// Per-user document: CALENDAR/<8 hex>.TXT (apps/user_scope.h). The
+// Per-user document: CALENDAR/<64 hex>.TXT (apps/user_scope.h). The
 // pre-per-user shared CALENDAR.TXT at the root is never read again.
 constexpr const char kUserCalendarDir[] = "CALENDAR";
 // Boot self-test scratch file: no desktop session exists at boot, and the
@@ -1523,7 +1527,9 @@ bool SaveToPaths(const char* tmp_path, const char* dst_path)
     return duetos::apps::user_scope::FatWriteAtomic(tmp_path, dst_path, buf, o);
 }
 
-bool LoadFromPath(const char* path)
+// Read `path` into `buf`. False when it is not a regular file or cannot be
+// read; `whole` is false when the file does not fit `cap`.
+bool ReadDocument(const char* path, char* buf, u32 cap, u32& len, bool& whole)
 {
     namespace fat = duetos::fs::fat32;
     using duetos::arch::SerialWrite;
@@ -1541,43 +1547,136 @@ bool LoadFromPath(const char* path)
     }
     if (e.attributes & 0x10)
         return false;
-    char buf[kFileBufCap];
-    const u64 cap = (e.size_bytes < sizeof(buf)) ? e.size_bytes : sizeof(buf);
-    const i64 n = fat::Fat32ReadFile(v, &e, buf, cap);
-    if (n < 0)
+    whole = e.size_bytes <= cap;
+    const u32 want = whole ? e.size_bytes : cap;
+    const i64 n = fat::Fat32ReadFile(v, &e, buf, want);
+    if (n != static_cast<i64>(want))
     {
         SerialWrite("[calendar] load: read failed\n");
         return false;
     }
-    g_event_count = 0;
+    len = want;
+    return true;
+}
+
+// Walk the "YYYY-MM-DD\tTEXT" lines of a document; with `apply`, add each
+// event to the table. False when the table cannot hold everything in it.
+bool ParseDocument(const char* buf, u32 n, bool apply)
+{
+    bool whole = true;
+    u32 events = 0;
     u32 i = 0;
-    while (i < static_cast<u32>(n))
+    while (i < n)
     {
         // Find end-of-line.
         u32 lend = i;
-        while (lend < static_cast<u32>(n) && buf[lend] != '\n')
+        while (lend < n && buf[lend] != '\n')
             ++lend;
-        // Parse "YYYY-MM-DD\tTEXT".
-        if (lend - i >= 11 && buf[i + 4] == '-' && buf[i + 7] == '-' && buf[i + 10] == '\t')
+        u32 yy = 0, mm = 0, dd = 0;
+        if (lend - i >= 11 && buf[i + 4] == '-' && buf[i + 7] == '-' && buf[i + 10] == '\t' &&
+            ParseU32(buf + i, 4, yy) && ParseU32(buf + i + 5, 2, mm) && ParseU32(buf + i + 8, 2, dd) &&
+            ValidDate(yy, static_cast<u8>(mm), static_cast<u8>(dd)))
         {
-            u32 yy = 0, mm = 0, dd = 0;
-            const bool ok = ParseU32(buf + i, 4, yy) && ParseU32(buf + i + 5, 2, mm) && ParseU32(buf + i + 8, 2, dd);
-            if (ok && ValidDate(yy, static_cast<u8>(mm), static_cast<u8>(dd)))
-            {
-                char text[kEventTextCap + 1];
-                u32 t = 0;
-                u32 src = i + 11;
-                while (src < lend && t < kEventTextCap)
-                    text[t++] = buf[src++];
-                text[t] = '\0';
+            char text[kEventTextCap + 1];
+            u32 t = 0;
+            u32 src = i + 11;
+            while (src < lend && t < kEventTextCap && buf[src] != '\0')
+                text[t++] = buf[src++];
+            text[t] = '\0';
+            ++events;
+            if (src != lend || t == 0 || events > kMaxEvents)
+                whole = false;
+            if (apply)
                 CalendarAddEvent(yy, static_cast<u8>(mm), static_cast<u8>(dd), text);
-            }
+        }
+        else if (lend != i)
+        {
+            whole = false;
         }
         // Advance past the newline (or end-of-buffer).
-        i = (lend < static_cast<u32>(n)) ? lend + 1 : lend;
+        i = (lend < n) ? lend + 1 : lend;
     }
-    SerialWrite("[calendar] load: events applied\n");
+    return whole;
+}
+
+bool LoadFromPath(const char* path)
+{
+    char buf[kFileBufCap];
+    u32 n = 0;
+    bool whole = false;
+    if (!ReadDocument(path, buf, sizeof(buf), n, whole))
+        return false;
+    g_event_count = 0;
+    (void)ParseDocument(buf, n, true);
+    duetos::arch::SerialWrite("[calendar] load: events applied\n");
     return true;
+}
+
+// Rename `path` ("<stem>.ext") to the first free "<stem>.BD0".."BD9".
+// Never replaces a file; false when the rename fails or all ten are taken.
+bool SetAside(const char* path)
+{
+    namespace fat = duetos::fs::fat32;
+    const fat::Volume* v = fat::Fat32Volume(0);
+    char aside[duetos::apps::user_scope::kUserScopePathCap];
+    u32 len = 0;
+    while (path[len] != '\0' && len + 1 < sizeof(aside))
+    {
+        aside[len] = path[len];
+        ++len;
+    }
+    aside[len] = '\0';
+    if (v == nullptr || len < 4)
+        return false;
+    aside[len - 3] = 'B';
+    aside[len - 2] = 'D';
+    for (char digit = '0'; digit <= '9'; ++digit)
+    {
+        aside[len - 1] = digit;
+        fat::DirEntry e;
+        if (fat::Fat32LookupPath(v, aside, &e))
+            continue;
+        if (!fat::Fat32RenameAtPath(v, path, aside))
+            break;
+        duetos::arch::SerialWrite("[calendar] save: earlier file kept aside at ");
+        duetos::arch::SerialWrite(aside);
+        duetos::arch::SerialWrite("\n");
+        char note[] = "calendar: earlier file kept as .BD0";
+        note[sizeof(note) - 2] = digit;
+        duetos::drivers::video::NotifyShowKind(note, duetos::drivers::video::NotifyKind::Warning);
+        return true;
+    }
+    duetos::arch::SerialWrite("[calendar] save: cannot set the earlier file aside; save refused\n");
+    return false;
+}
+
+// Make `dst` safe to replace: whatever is on disk that the table does not
+// hold is moved to a sibling name first. False means do not save.
+bool PrepareSave(const char* dst, const char* tmp)
+{
+    namespace fat = duetos::fs::fat32;
+    const fat::Volume* v = fat::Fat32Volume(0);
+    if (v == nullptr)
+        return false;
+    // A failed restore would leave the only copy in .BAK, which a later save deletes.
+    if (!duetos::apps::user_scope::RecoverFatBackup(dst))
+        return false;
+    fat::DirEntry e;
+    if (!fat::Fat32LookupPath(v, dst, &e))
+    {
+        // A temp with no document or backup is an interrupted first save;
+        // FatWriteAtomic refuses to write while it is there.
+        return !fat::Fat32LookupPath(v, tmp, &e) || SetAside(tmp);
+    }
+    if (g_table_from_file)
+    {
+        char buf[kFileBufCap];
+        u32 n = 0;
+        bool whole = false;
+        if (ReadDocument(dst, buf, sizeof(buf), n, whole) && whole && ParseDocument(buf, n, false))
+            return true;
+    }
+    return SetAside(dst);
 }
 
 } // namespace
@@ -1587,10 +1686,9 @@ bool CalendarSave()
     using duetos::arch::SerialWrite;
     namespace us = duetos::apps::user_scope;
     // GAP: per-user files are separate, not private - FAT32 has no per-file
-    // owner, so any desktop user can open another user's CALENDAR/<8 hex>.TXT
-    // from Files. Two account names with the same FNV-1a 32 hash share one
-    // file, undetected. The pre-per-user root CALENDAR.TXT stays on disk,
-    // unowned and never loaded - revisit with a native FS that carries owners.
+    // owner, so any desktop user can open another user's CALENDAR/<64 hex>.TXT
+    // from Files. The pre-per-user root CALENDAR.TXT stays on disk, unowned
+    // and never loaded - revisit with a native FS that carries owners.
     // Same rule as NotesSave (E-S7/E-S8): a su / login since the table was
     // bound means it is the previous session's, so it is dropped, not saved.
     if (duetos::core::LoginDesktopFollowSession())
@@ -1613,8 +1711,9 @@ bool CalendarSave()
         SerialWrite("[calendar] save: cannot create CALENDAR directory\n");
         return false;
     }
-    if (!SaveToPaths(tmp, dst))
+    if (!PrepareSave(dst, tmp) || !SaveToPaths(tmp, dst))
         return false;
+    g_table_from_file = true;
     SerialWrite("[calendar] save: user calendar written (atomic via temp)\n");
     return true;
 }
@@ -1631,7 +1730,10 @@ bool CalendarLoad()
         duetos::arch::SerialWrite("[calendar] load: no desktop session\n");
         return false;
     }
-    return LoadFromPath(path);
+    // A save interrupted between its two renames leaves only the .BAK.
+    (void)us::RecoverFatBackup(path);
+    g_table_from_file = LoadFromPath(path);
+    return g_table_from_file;
 }
 
 void CalendarPersistSelfTest()

@@ -7,6 +7,7 @@
 // file whose contents the in-memory table does not hold.
 
 #include "apps/user_scope.h"
+#include "drivers/video/notify.h"
 #include "fs/fat32.h"
 #include "security/auth.h"
 #include "security/login.h"
@@ -98,6 +99,11 @@ namespace duetos::arch
 {
 void SerialWrite(const char*) {}
 } // namespace duetos::arch
+
+namespace duetos::drivers::video
+{
+void NotifyShowKind(const char*, NotifyKind) {}
+} // namespace duetos::drivers::video
 
 namespace duetos::fs::fat32
 {
@@ -201,6 +207,7 @@ struct StoredEvent
 
 StoredEvent g_events[kMaxEvents] = {};
 u32 g_event_count = 0;
+bool g_table_from_file = false;
 
 #include "calendar_persist_valid_date.inc"
 #include "calendar_persist_add_event.inc"
@@ -212,7 +219,11 @@ namespace
 #include "calendar_persist_parse_u32.inc"
 #include "calendar_persist_serialise.inc"
 #include "calendar_persist_save_paths.inc"
+#include "calendar_persist_read_document.inc"
+#include "calendar_persist_parse_document.inc"
 #include "calendar_persist_load_path.inc"
+#include "calendar_persist_set_aside.inc"
+#include "calendar_persist_prepare_save.inc"
 } // namespace
 
 #include "calendar_persist_save.inc"
@@ -253,6 +264,7 @@ std::string Contents(const std::string& path)
 void NewSession()
 {
     g_event_count = 0;
+    duetos::apps::calendar::g_table_from_file = false;
 }
 
 void AddOne()

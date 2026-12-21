@@ -18977,3 +18977,19 @@ Rejected:
 
 `PcSpeakerBeep` stays blocking: the shell `beep` command and Win32 `Beep` are
 synchronous by contract.
+
+## 2026-12-21 - A calendar save never replaces a file the table does not hold (LG-03)
+
+`CalendarSave` overwrites `CALENDAR/<hash>.TXT` only when the in-memory table
+was read whole from it (or written to it) and it still parses whole. Anything
+else is renamed to a `.BD0`..`.BD9` sibling first; with no free name, or a
+failed rename, the save is refused. An orphaned `.TMP` from an interrupted
+first save is set aside the same way, so it cannot block later saves.
+
+Rejected:
+- Setting the file aside at load time: a transient read error would move a good
+  calendar out of sight although nothing was about to replace it.
+- Refusing every save after a bad load: the user could then never save again
+  without repairing the file by hand.
+- Promoting the orphaned `.TMP` to the document: `FatWriteAtomic` treats a temp
+  with no document as unverified, and it can be a partial write.
