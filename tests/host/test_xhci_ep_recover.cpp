@@ -448,6 +448,194 @@ void TestHaltedSetDequeueFailPersistsHaltObligationOnRetry()
     g_devices[0] = {};
 }
 
+// ------------------------------------------------- chained bulk transfers
+
+constexpr u8 kInEp = 0x81;
+constexpr u8 kInDci = 3;
+constexpr u32 kCcShortPacket = 13;
+constexpr u32 kCcStall = 6;
+constexpr u32 kPage = 4096;
+std::array<Trb, 16> g_bulk_in{};
+
+u64 ResetChainDevice()
+{
+    (void)ResetRuntime();
+    DeviceState& dev = ResetDevice();
+    dev.device_gen = 1;
+    dev.bulk_out_mps = 1024;
+    g_bulk_in = {};
+    dev.bulk_in_ready = true;
+    dev.bulk_in_ep_addr = kInEp;
+    dev.bulk_in_dci = kInDci;
+    dev.bulk_in_mps = 1024;
+    dev.bulk_in_ring = g_bulk_in.data();
+    dev.bulk_in_ring_phys = PhysOf(g_bulk_in.data());
+    dev.bulk_in_ring_slots = static_cast<u32>(g_bulk_in.size());
+    dev.bulk_in_ring_cycle = 1;
+    return XhciMakeDeviceToken(0, 1);
+}
+
+std::array<XhciBulkSegment, 16> Pages(u32 last_len = kPage)
+{
+    std::array<XhciBulkSegment, 16> segs{};
+    for (u32 i = 0; i < segs.size(); ++i)
+        segs[i] = {0x100000ull + u64(i) * 0x3000u, kPage}; // scattered on purpose
+    segs.back().len = last_len;
+    return segs;
+}
+
+void DrainEvents()
+{
+    while (EventRingPopRouted(g_poll_rt[0], nullptr, nullptr, nullptr) != EventRouteResult::Empty)
+    {
+    }
+}
+
+// One doorbell, chain bits on all but the last TRB, IOC on the last only,
+// ISP on every IN piece, TD Size counting down to 0, and the whole length
+// reported by the single completion.
+void TestChainIsOneTransfer()
+{
+    const u64 tok = ResetChainDevice();
+    const auto segs = Pages();
+    u32 queued = 0;
+    const u64 trb = XhciBulkSubmitChainByToken(tok, kInEp, segs.data(), 4, &queued);
+    EXPECT_EQ(trb, PhysOf(&g_bulk_in[3]));
+    EXPECT_EQ(queued, 4u * kPage);
+    EXPECT_EQ(g_db[kSlot], static_cast<u32>(kInDci));
+    const u32 td_size[4] = {12, 8, 4, 0};
+    for (u32 i = 0; i < 4; ++i)
+    {
+        const Trb& t = g_bulk_in[i];
+        EXPECT_EQ((u64(t.param_hi) << 32) | t.param_lo, segs[i].phys);
+        EXPECT_EQ(t.status & 0x1FFFFu, kPage);
+        EXPECT_EQ((t.status >> 17) & 0x1Fu, td_size[i]);
+        EXPECT_EQ(CmdType(t), kTrbTypeNormal);
+        EXPECT_EQ(t.control & 1u, 1u);
+        EXPECT_EQ(t.control & kTrbCtlIsp, kTrbCtlIsp);
+        EXPECT_EQ(t.control & kTrbCtlChain, i < 3 ? kTrbCtlChain : 0u);
+        EXPECT_EQ(t.control & kTrbCtlIoc, i < 3 ? 0u : kTrbCtlIoc);
+    }
+    PostEvent(kTrbTypeTransferEvent, trb, kCompletionCodeSuccess << 24);
+    DrainEvents();
+    u32 bytes = 0;
+    EXPECT_TRUE(XhciBulkPollByToken(tok, kInEp, trb, &bytes, 0));
+    EXPECT_EQ(bytes, 4u * kPage);
+
+    // The next transfer does not absorb the finished one.
+    const u64 next = XhciBulkSubmitChainByToken(tok, kInEp, segs.data(), 2, &queued);
+    EXPECT_EQ(next, PhysOf(&g_bulk_in[5]));
+    PostEvent(kTrbTypeTransferEvent, next, kCompletionCodeSuccess << 24);
+    DrainEvents();
+    EXPECT_TRUE(XhciBulkPollByToken(tok, kInEp, next, &bytes, 0));
+    EXPECT_EQ(bytes, 2u * kPage);
+    g_devices[0] = {};
+}
+
+// Short packet in the third piece. Controllers may also post the last TRB's
+// event; the byte count comes from the piece that was short either way.
+void TestChainShortPacket()
+{
+    for (const bool also_last : {false, true})
+    {
+        const u64 tok = ResetChainDevice();
+        const auto segs = Pages();
+        u32 queued = 0;
+        const u64 trb = XhciBulkSubmitChainByToken(tok, kInEp, segs.data(), 6, &queued);
+        PostEvent(kTrbTypeTransferEvent, PhysOf(&g_bulk_in[2]), (kCcShortPacket << 24) | (kPage - 100u));
+        if (also_last)
+            PostEvent(kTrbTypeTransferEvent, trb, (kCcShortPacket << 24) | kPage);
+        DrainEvents();
+        u32 bytes = 0;
+        EXPECT_TRUE(XhciBulkPollByToken(tok, kInEp, trb, &bytes, 0));
+        EXPECT_EQ(bytes, 2u * kPage + 100u);
+        EXPECT_FALSE(TrbEventCacheTake(trb, nullptr, nullptr, nullptr)); // no orphan left behind
+    }
+    g_devices[0] = {};
+}
+
+// A stall in the middle names its own TRB: the poll must see it at once, not
+// time out waiting for the last one, and say how far the transfer got.
+void TestChainStallsInTheMiddle()
+{
+    const u64 tok = ResetChainDevice();
+    const auto segs = Pages();
+    u32 queued = 0;
+    const u64 trb = XhciBulkSubmitChainByToken(tok, kOutEp, segs.data(), 6, &queued);
+    EXPECT_EQ(g_bulk_out[0].control & kTrbCtlIsp, 0u); // OUT cannot be short
+    PostEvent(kTrbTypeTransferEvent, PhysOf(&g_bulk_out[1]), (kCcStall << 24) | kPage);
+    DrainEvents();
+    u32 bytes = 0xFFFFFFFFu;
+    EXPECT_FALSE(XhciBulkPollByToken(tok, kOutEp, trb, &bytes, 0));
+    EXPECT_EQ(bytes, kPage);
+    g_devices[0] = {};
+}
+
+// Ring end: the transfer stops before the Link TRB, says how much it queued,
+// and the rest starts the next lap with the cycle bit flipped.
+void TestChainAtTheRingEnd()
+{
+    const u64 tok = ResetChainDevice();
+    const auto segs = Pages();
+    g_devices[0].bulk_in_ring_idx = 12; // TRBs 12, 13, 14, then the Link TRB
+    u32 queued = 0;
+    const u64 trb = XhciBulkSubmitChainByToken(tok, kInEp, segs.data(), 8, &queued);
+    EXPECT_EQ(trb, PhysOf(&g_bulk_in[14]));
+    EXPECT_EQ(queued, 3u * kPage);
+    EXPECT_EQ(g_bulk_in[14].control & kTrbCtlChain, 0u);
+    EXPECT_EQ((g_bulk_in[14].status >> 17) & 0x1Fu, 0u);
+    PostEvent(kTrbTypeTransferEvent, trb, kCompletionCodeSuccess << 24);
+    DrainEvents();
+    u32 bytes = 0;
+    EXPECT_TRUE(XhciBulkPollByToken(tok, kInEp, trb, &bytes, 0));
+    EXPECT_EQ(bytes, 3u * kPage);
+
+    const u64 rest = XhciBulkSubmitChainByToken(tok, kInEp, segs.data() + 3, 5, &queued);
+    EXPECT_EQ(rest, PhysOf(&g_bulk_in[4]));
+    EXPECT_EQ(queued, 5u * kPage);
+    EXPECT_EQ(g_bulk_in[15].control & 1u, 1u); // the Link TRB belongs to the lap that ended
+    for (u32 i = 0; i < 5; ++i)
+        EXPECT_EQ(g_bulk_in[i].control & 1u, 0u);
+    g_devices[0] = {};
+}
+
+// Reclaiming a chain drops a Stopped event on any of its TRBs, and the next
+// transfer starts behind it.
+void TestChainReclaimDropsEveryOrphan()
+{
+    const u64 tok = ResetChainDevice();
+    const auto segs = Pages();
+    u32 queued = 0;
+    const u64 stuck = XhciBulkSubmitChainByToken(tok, kInEp, segs.data(), 6, &queued);
+    PostEvent(kTrbTypeTransferEvent, PhysOf(&g_bulk_in[2]), 26u << 24); // Stopped
+    PostEvent(kTrbTypeCmdCompletion, PhysOf(&g_cmd[0]), kCompletionCodeSuccess << 24, kSlot);
+    PostEvent(kTrbTypeCmdCompletion, PhysOf(&g_cmd[1]), kCompletionCodeSuccess << 24, kSlot);
+    EXPECT_TRUE(XhciEndpointRecoverByToken(tok, kInEp, stuck, nullptr));
+    EXPECT_EQ((u64(g_cmd[1].param_hi) << 32) | g_cmd[1].param_lo, PhysOf(&g_bulk_in[6]) | 1u);
+    for (u32 i = 0; i < 6; ++i)
+        EXPECT_FALSE(TrbEventCacheTake(PhysOf(&g_bulk_in[i]), nullptr, nullptr, nullptr));
+    g_devices[0] = {};
+}
+
+void TestChainRefusesBadSegments()
+{
+    const u64 tok = ResetChainDevice();
+    u32 queued = 7;
+    const XhciBulkSegment crosses[] = {{0x1F000, 2 * kPage}}; // over a 64 KiB boundary
+    EXPECT_EQ(XhciBulkSubmitChainByToken(tok, kInEp, crosses, 1, &queued), 0ull);
+    EXPECT_EQ(queued, 0u);
+    const XhciBulkSegment torn[] = {{0x20000, 100}, {0x30000, kPage}}; // short packet in the middle
+    EXPECT_EQ(XhciBulkSubmitChainByToken(tok, kInEp, torn, 2, &queued), 0ull);
+    const XhciBulkSegment empty[] = {{0x20000, 0}};
+    EXPECT_EQ(XhciBulkSubmitChainByToken(tok, kInEp, empty, 1, &queued), 0ull);
+    const XhciBulkSegment high[] = {{0x100000000ull, kPage}}; // rt.ac64 is false here
+    EXPECT_EQ(XhciBulkSubmitChainByToken(tok, kInEp, high, 1, &queued), 0ull);
+    EXPECT_EQ(XhciBulkSubmitChainByToken(XhciMakeDeviceToken(0, 2), kInEp, Pages().data(), 1, &queued), 0ull);
+    EXPECT_EQ(g_db[kSlot], 0u);
+    EXPECT_EQ(g_bulk_in[0].control, 0u);
+    g_devices[0] = {};
+}
+
 } // namespace
 
 int main()
@@ -459,5 +647,11 @@ int main()
     TestSetDequeueFailedThenRetryRecovers();
     TestHaltedEndpointClearFeatureFails();
     TestHaltedSetDequeueFailPersistsHaltObligationOnRetry();
+    TestChainIsOneTransfer();
+    TestChainShortPacket();
+    TestChainStallsInTheMiddle();
+    TestChainAtTheRingEnd();
+    TestChainReclaimDropsEveryOrphan();
+    TestChainRefusesBadSegments();
     return duetos_host_test::finish_main("xhci_ep_recover");
 }

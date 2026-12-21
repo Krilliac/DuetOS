@@ -56,10 +56,18 @@ xHCI device token).
   (`ASC 0x28`/`0x2A`/`0x3A`/`0x3F`) poison `MscBotSession::media_changed`
   so the worker retires the stale block device and re-identifies the new
   medium with fresh geometry.
-- Every transfer is staged through one 4 KiB DMA frame per device
-  (CBW, data chunks and CSW in turn), allocated within the host
+- Every transfer is staged through 16 separate 4 KiB DMA frames per
+  device (CBW, data phase and CSW in turn), allocated within the host
   controller's DMA address width (`XhciDeviceAllows64BitDma` /
-  `AllocateFrameInRange` + `XhciPhysRangeAllowed`).
+  `AllocateFrameInRange` + `XhciPhysRangeAllowed`). With less memory the
+  device binds with fewer frames and needs more transfers per command.
+- A data phase of up to 64 KiB is one chained transfer: one doorbell and
+  one completion wait (`XhciBulkSubmitChainByToken`; it was 16 of each).
+  A chain that meets the end of the 256-entry ring is cut there and the
+  rest follows as a second transfer. The 5 s transfer timeout covers the
+  whole chain.
+- A failed transfer counts only the pages before the one it failed on, so
+  babble or a torn packet never matches a clean CSW.
 - The block `flush` hook sends SYNCHRONIZE CACHE(10); a device that
   rejects it as ILLEGAL REQUEST reports `kBlockFlushUnsupported`.
 - Writes refuse under `no-disk-write` in the engine and in
@@ -93,7 +101,7 @@ together. A host endpoint that was not Halted gets no device-side
 `CLEAR_FEATURE` (see GAPs).
 
 The worker retires a lost, wedged, or medium-changed binding (block
-device unregistered; a wedged session's frame stays quarantined under
+device unregistered; a wedged session's frames stay quarantined under
 its device token until a late `MscDetachDevice(token, dma_released=true)`
 reclaims it, and a medium-changed device re-identifies cleanly on
 subsequent scans instead of being permanently rejected). A device stuck
@@ -109,8 +117,8 @@ and drains the binding's gate (7 s bound: longer than one 5 s bulk
 transfer plus its reclaim), unregisters the block device, prints
 `[usb-msc] detached - block device unregistered`, and frees the staging
 frame once the gate is idle and Disable Slot completed. If the gate drain
-times out while a block op is still inside `BulkChunked`, `RetireBinding`
-keeps `data_phys`/`data_virt`/`xfer_token` valid until `ReapRetiredFramesLocked`
+times out while a block op is still inside `BulkStaged`, `RetireBinding`
+keeps `staging`/`xfer_token` valid until `ReapRetiredFramesLocked`
 observes the gate idle (no null dereference or UAF), then frees or
 quarantines the frame. A lock-free pre-check keeps devices this driver
 never touched from waiting on a bring-up in progress, while still letting
@@ -145,8 +153,12 @@ newly plugged stick but never selects it as the system volume.
   real `msc_usb.cpp` lifecycle tests covering timed-out detach frame
   preservation until gate idle, early-unplug quarantine + late detach
   reclaim, bounded `detach_pending` fallback, non-AC64 >4 GiB rejection,
-  swapped-media re-identification, and multi-controller overlapping slot
-  IDs.
+  swapped-media re-identification, multi-controller overlapping slot
+  IDs, one doorbell per 64 KiB, a chain cut short, a stall in the middle,
+  an unplug with a chain in flight and a partial staging area.
+- `tests/host/test_xhci_ep_recover.cpp` (ctest `xhci_ep_recover`): the
+  chain on the ring: TRB flags and TD Size, short packet and stall in the
+  middle, the ring's end, reclaim, refused segments.
 - `tests/host/test_xhci_lifecycle_w3sc2.cpp`: `XhciPortDetach` calls
   `MscDetachDevice` with the device's exact token and `dma_released`
   before the record's pages are released.
@@ -167,8 +179,8 @@ Each is a `// GAP:` marker in the code:
 - Direct-access LUNs only: optical (MMC) media is not bound.
 - A card reader with no medium is rejected until re-plugged (no
   media-change polling).
-- One 4 KiB staging frame per device: every transfer is copied and split
-  into page-sized TRBs (low throughput).
+- Every transfer is copied through the staging frames; no DMA from the
+  caller's buffer.
 - A host endpoint that was not Halted cannot have its toggle reset in
   place, so Reset Recovery sends no device-side `CLEAR_FEATURE` for it; a
   device-side halt the host has not observed yet is cleared when the next

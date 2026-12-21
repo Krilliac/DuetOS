@@ -6,7 +6,7 @@
 //   1. Clean bind -> block read -> clean MscDetachDevice(token, dma_released=true)
 //      frees the staging frame (0 leaks) and unregisters the block device.
 //   2. Timed-out detach drain (BLOCKING #1): an in-flight MscBlockRead parked
-//      inside BulkChunked past kMscDrainTicks keeps b.data_virt / b.data_phys
+//      inside BulkStaged past kMscDrainTicks keeps b.staging
 //      valid (no nullptr deref / UAF) until the worker leaves the gate, after
 //      which the next probe reaps and frees the staging frame cleanly.
 //   3. Early dead-session retirement + late MscDetachDevice(token, true):
@@ -40,6 +40,7 @@
 #include "sched/sched.h"
 #include "util/crc32.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -68,7 +69,8 @@ using duetos::usize;
 namespace msc = duetos::drivers::usb::msc;
 
 // ---- Counting frame pool (with injectable >4 GiB physical address) ----
-constexpr u32 kPoolFrames = 16;
+constexpr u32 kPoolFrames = 160;
+constexpr u32 kAreaFrames = 16; // staging frames one bound stick owns (64 KiB)
 constexpr duetos::mm::PhysAddr kLowPoolBase = 0x400000ULL;
 constexpr duetos::mm::PhysAddr kHighPoolBase = 0x100000000ULL;
 alignas(4096) std::array<std::array<u8, 4096>, kPoolFrames> g_frames{};
@@ -153,10 +155,12 @@ struct FakeMscDevice
     bool recover_ok = true;
     u32 cbw_count = 0;
     u32 data_submits = 0; // doorbells rung for data phases
+    u32 max_segs = 0;     // most segments one submit takes; 0 = all
+    u32 stall_after = 0;  // data-IN: stall once this many bytes moved; 0 = never
 
     // Last submitted bulk TRB state (one in-flight per device).
     u64 active_trb = 0;
-    u64 active_buf_phys = 0;
+    std::vector<duetos::drivers::usb::xhci::XhciBulkSegment> active_segs;
     u32 active_len = 0;
     bool active_is_in = false;
 };
@@ -541,8 +545,9 @@ bool XhciConfigureBulkEndpointByToken(u64 token, u8, u16)
     return d != nullptr && d->alive;
 }
 
-u64 XhciBulkSubmitByToken(u64 token, u8 ep_addr, u64 buf_phys, u32 len)
+u64 XhciBulkSubmitChainByToken(u64 token, u8 ep_addr, const XhciBulkSegment* segs, u32 count, u32* out_len)
 {
+    *out_len = 0;
     std::lock_guard<std::mutex> lk(g_dev_mu);
     FakeMscDevice* d = FindDevLocked(token);
     if (d == nullptr || !d->alive)
@@ -551,8 +556,14 @@ u64 XhciBulkSubmitByToken(u64 token, u8 ep_addr, u64 buf_phys, u32 len)
         ++d->data_submits;
     const u64 trb = (g_next_trb += 0x10);
     d->active_trb = trb;
-    d->active_buf_phys = buf_phys;
-    d->active_len = len;
+    // The ring's end cuts a chain short: see XhciBulkSubmitChainByToken.
+    if (d->max_segs != 0 && count > d->max_segs)
+        count = d->max_segs;
+    d->active_segs.assign(segs, segs + count);
+    d->active_len = 0;
+    for (u32 i = 0; i < count; ++i)
+        d->active_len += segs[i].len;
+    *out_len = d->active_len;
     d->active_is_in = (ep_addr & 0x80u) != 0;
     return trb;
 }
@@ -579,9 +590,24 @@ bool XhciBulkPollByToken(u64 token, u8, u64 trb_phys, u32* out_bytes, u64)
     FakeMscDevice* d = FindDevLocked(token);
     if (d == nullptr || d->active_trb != trb_phys)
         return false;
-    auto* virt = static_cast<u8*>(duetos::mm::PhysToVirt(d->active_buf_phys));
+    // CBW and CSW fit the first segment; data phases walk all of them.
+    auto* virt = static_cast<u8*>(duetos::mm::PhysToVirt(d->active_segs[0].phys));
     if (virt == nullptr)
         return false;
+    const auto move_data = [&](u8* device, u32 bytes, bool to_host)
+    {
+        for (const XhciBulkSegment& seg : d->active_segs)
+        {
+            const u32 n = bytes < seg.len ? bytes : seg.len;
+            void* host = duetos::mm::PhysToVirt(seg.phys);
+            if (to_host)
+                std::memcpy(host, device, n);
+            else
+                std::memcpy(device, host, n);
+            device += n;
+            bytes -= n;
+        }
+    };
 
     if (!d->active_is_in)
     {
@@ -612,7 +638,7 @@ bool XhciBulkPollByToken(u64 token, u8, u64 trb_phys, u32* out_bytes, u64)
                     *out_bytes = 0;
                 return false; // Bulk-OUT STALL on Check Condition -> BOT clears halt & reads CSW
             }
-            std::memcpy(d->image.data() + d->out_lba * 512u + d->data_done, virt, d->active_len);
+            move_data(d->image.data() + d->out_lba * 512u + d->data_done, d->active_len, /*to_host=*/false);
             d->data_done += d->active_len;
             if (d->data_done >= d->data_len)
                 d->phase = BotPhase::Csw;
@@ -639,7 +665,16 @@ bool XhciBulkPollByToken(u64 token, u8, u64 trb_phys, u32* out_bytes, u64)
         }
         const u32 left = u32(d->data_in.size()) - d->data_done;
         const u32 n = d->active_len < left ? d->active_len : left;
-        std::memcpy(virt, d->data_in.data() + d->data_done, n);
+        if (d->stall_after != 0 && n > d->stall_after)
+        {
+            move_data(d->data_in.data(), d->stall_after, /*to_host=*/true);
+            d->status = 1;
+            d->phase = BotPhase::Csw;
+            if (out_bytes != nullptr)
+                *out_bytes = d->stall_after;
+            return false;
+        }
+        move_data(d->data_in.data() + d->data_done, n, /*to_host=*/true);
         d->data_done += n;
         // A short packet or the last byte ends the data phase.
         if (n < d->active_len || d->data_done == d->data_in.size())
@@ -692,7 +727,7 @@ void TestCleanBindAndDetachFreesFrame()
     BindScan();
     EXPECT_EQ(g_disks.size(), size_t(1));
     EXPECT_TRUE(g_disks[0].active);
-    EXPECT_EQ(FramesInUse(), 1u);
+    EXPECT_EQ(FramesInUse(), 1u * kAreaFrames);
 
     std::vector<u8> sec(512u);
     EXPECT_EQ(duetos::drivers::storage::BlockDeviceRead(g_disks[0].handle, 0, 1, sec.data()), 0);
@@ -731,13 +766,39 @@ void TestLargeTransferRingsOneDoorbell()
     EXPECT_EQ(std::memcmp(wr.data(), g_devs[0].image.data() + 200u * 512u, wr.size()), 0);
     EXPECT_EQ(g_devs[0].data_submits, 1u);
 
-    EXPECT_TRUE(msc::MscDetachDevice(tok, /*dma_released=*/true));
+    // A chain cut short at the ring's end: the rest follows, nothing is lost.
+    g_devs[0].max_segs = 5;
+    g_devs[0].data_submits = 0;
+    std::fill(rd.begin(), rd.end(), u8(0));
+    EXPECT_EQ(desc.ops->read(desc.cookie, 200, kSectors, rd.data()), 0);
+    EXPECT_EQ(std::memcmp(rd.data(), wr.data(), rd.size()), 0);
+    EXPECT_EQ(g_devs[0].data_submits, 4u); // 5 + 5 + 5 + 1 pages
+    g_devs[0].max_segs = 0;
+
+    // A stall in the middle of the chain fails the read, and only that read.
+    g_devs[0].stall_after = 3u * 4096u + 512u;
+    EXPECT_EQ(desc.ops->read(desc.cookie, 200, kSectors, rd.data()), -1);
+    g_devs[0].stall_after = 0;
+    EXPECT_EQ(desc.ops->read(desc.cookie, 200, kSectors, rd.data()), 0);
+    EXPECT_EQ(std::memcmp(rd.data(), wr.data(), rd.size()), 0);
+
+    // Unplugged with a chain on the ring: the controller may still write to
+    // all sixteen frames, so all of them wait for Disable Slot.
+    g_devs[0].timeout_next_bulk_in = true;
+    g_devs[0].recover_ok = false;
+    EXPECT_EQ(desc.ops->read(desc.cookie, 200, kSectors, rd.data()), -1);
+    g_devs[0].alive = false;
+    msc::MscTestProbeOnce();
+    EXPECT_FALSE(g_disks[0].active);
+    EXPECT_EQ(FramesInUse(), kAreaFrames);
+
+    (void)msc::MscDetachDevice(tok, /*dma_released=*/true);
     EXPECT_EQ(FramesInUse(), 0u);
     EXPECT_EQ(g_bad_frees, 0u);
 }
 
-// BLOCKING #1 + L15 r3 (#93 I7): Detach drain timeout keeps b.data_virt /
-// b.data_phys valid while a concurrent replacement device binds to a distinct
+// BLOCKING #1 + L15 r3 (#93 I7): Detach drain timeout keeps b.staging
+// valid while a concurrent replacement device binds to a distinct
 // binding slot BEFORE the parked worker exits; then late exit + probe/detach
 // cleanly reaps the deferred frame.
 void TestTimedOutDetachKeepsStagingFrameValidUntilWorkerExits()
@@ -748,7 +809,7 @@ void TestTimedOutDetachKeepsStagingFrameValidUntilWorkerExits()
     BindScan();
     EXPECT_EQ(g_disks.size(), size_t(1));
     const duetos::drivers::storage::BlockDesc desc = g_disks[0].desc;
-    EXPECT_EQ(FramesInUse(), 1u);
+    EXPECT_EQ(FramesInUse(), 1u * kAreaFrames);
 
     g_park_data_in.store(true);
     std::vector<u8> sec(512u, 0);
@@ -757,11 +818,11 @@ void TestTimedOutDetachKeepsStagingFrameValidUntilWorkerExits()
     while (!g_in_parked_poll.load())
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
-    // Detach times out on the gate drain while reader is parked inside BulkChunked!
+    // Detach times out on the gate drain while reader is parked inside BulkStaged!
     EXPECT_TRUE(msc::MscDetachDevice(tok, /*dma_released=*/false));
     EXPECT_FALSE(g_disks[0].active);
     // Frame MUST remain allocated & mapped while the reader is still inside!
-    EXPECT_EQ(FramesInUse(), 1u);
+    EXPECT_EQ(FramesInUse(), 1u * kAreaFrames);
 
     // Concurrent replacement device attaches and binds BEFORE the parked reader
     // exits: must use a distinct binding without touching the deferred frame.
@@ -775,13 +836,13 @@ void TestTimedOutDetachKeepsStagingFrameValidUntilWorkerExits()
     BindScan();
     EXPECT_EQ(g_disks.size(), size_t(2));
     EXPECT_TRUE(g_disks[1].active);
-    EXPECT_EQ(FramesInUse(), 2u);
+    EXPECT_EQ(FramesInUse(), 2u * kAreaFrames);
     std::vector<u8> sec2(512u, 0);
     EXPECT_EQ(duetos::drivers::storage::BlockDeviceRead(g_disks[1].handle, 0, 1, sec2.data()), 0);
     EXPECT_EQ(std::memcmp(sec2.data(), g_devs[1].image.data(), 512), 0);
 
-    // Unblock original reader: BulkChunked copies out of the preserved
-    // `b->data_virt[0..511]` cleanly even while tok2 is already active in a
+    // Unblock original reader: BulkStaged copies out of the preserved
+    // staging frames cleanly even while tok2 is already active in a
     // distinct binding slot; then the subsequent CSW fails closed (-1) because
     // tok's device is already dead (`alive == false`).
     g_release_parked_poll.store(true);
@@ -792,9 +853,9 @@ void TestTimedOutDetachKeepsStagingFrameValidUntilWorkerExits()
     // Gate is idle: probe moves frame to quarantine (dma_released was false),
     // then late MscDetachDevice(tok, true) frees only tok's frame.
     msc::MscTestProbeOnce();
-    EXPECT_EQ(FramesInUse(), 2u);
+    EXPECT_EQ(FramesInUse(), 2u * kAreaFrames);
     (void)msc::MscDetachDevice(tok, /*dma_released=*/true);
-    EXPECT_EQ(FramesInUse(), 1u);
+    EXPECT_EQ(FramesInUse(), 1u * kAreaFrames);
     EXPECT_TRUE(g_disks[1].active);
 
     EXPECT_TRUE(msc::MscDetachDevice(tok2, /*dma_released=*/true));
@@ -814,7 +875,7 @@ void TestRetireDeadTimedOutDrainQuarantinesLateWedgedTransfer()
     BindScan();
     EXPECT_EQ(g_disks.size(), size_t(1));
     const duetos::drivers::storage::BlockDesc desc = g_disks[0].desc;
-    EXPECT_EQ(FramesInUse(), 1u);
+    EXPECT_EQ(FramesInUse(), 1u * kAreaFrames);
 
     g_park_data_in.store(true);
     std::vector<u8> sec(512u, 0);
@@ -835,7 +896,7 @@ void TestRetireDeadTimedOutDrainQuarantinesLateWedgedTransfer()
     }
     msc::MscTestProbeOnce();
     EXPECT_FALSE(g_disks[0].active);
-    EXPECT_EQ(FramesInUse(), 1u);
+    EXPECT_EQ(FramesInUse(), 1u * kAreaFrames);
 
     // Unblock worker: transfer times out with recover_ok=false -> wedges session.
     g_park_data_in.store(false);
@@ -846,7 +907,7 @@ void TestRetireDeadTimedOutDrainQuarantinesLateWedgedTransfer()
     // Probe reaps idle gate into quarantine (still NOT freed because controller
     // may own the wedged TD).
     msc::MscTestProbeOnce();
-    EXPECT_EQ(FramesInUse(), 1u);
+    EXPECT_EQ(FramesInUse(), 1u * kAreaFrames);
 
     // Disable Slot completes -> MscDetachDevice(tok, true) reclaims the frame.
     (void)msc::MscDetachDevice(tok, /*dma_released=*/true);
@@ -929,7 +990,7 @@ void TestQuarantineOverflowRetainsOwnershipUntilDetach()
         msc::MscTestProbeOnce();
         tokens.push_back(tok);
     }
-    EXPECT_EQ(FramesInUse(), 9u);
+    EXPECT_EQ(FramesInUse(), 9u * kAreaFrames);
 
     // Detach every token (including the 9th overflow token): all 9 frames freed!
     for (u64 tok : tokens)
@@ -946,7 +1007,7 @@ void TestEarlyRetirementQuarantinesThenLateDetachFrees()
     const u64 tok = duetos::drivers::usb::xhci::XhciMakeDeviceToken(0, 3);
     g_devs.push_back(MakeStick(tok, 1, 64, 0x33));
     BindScan();
-    EXPECT_EQ(FramesInUse(), 1u);
+    EXPECT_EQ(FramesInUse(), 1u * kAreaFrames);
     const u32 h = g_disks[0].handle;
 
     // Timeout during read with unreclaimable endpoint wedges the session.
@@ -960,7 +1021,7 @@ void TestEarlyRetirementQuarantinesThenLateDetachFrees()
     g_devs[0].detach_pending = true;
     msc::MscTestProbeOnce();
     EXPECT_FALSE(g_disks[0].active);
-    EXPECT_EQ(FramesInUse(), 1u);
+    EXPECT_EQ(FramesInUse(), 1u * kAreaFrames);
 
     // Disable Slot finally completes -> MscDetachDevice(tok, true) reclaims frame!
     (void)msc::MscDetachDevice(tok, /*dma_released=*/true);
@@ -1009,6 +1070,28 @@ void TestNonAc64RejectsAbove4GiBStagingFrame()
     EXPECT_EQ(g_bad_frees, 0u);
 }
 
+// Too little memory for a full staging area: the stick still works, with more
+// transfers per command.
+void TestBindsWithAPartialStagingArea()
+{
+    ResetAll();
+    for (u32 i = 0; i < kPoolFrames - 3u; ++i)
+        g_used[i] = true;
+    const u64 tok = duetos::drivers::usb::xhci::XhciMakeDeviceToken(0, 8);
+    g_devs.push_back(MakeStick(tok, 1, 256, 0x47));
+    BindScan();
+    EXPECT_EQ(g_disks.size(), size_t(1));
+    EXPECT_EQ(FramesInUse(), kPoolFrames);
+    g_devs[0].data_submits = 0;
+    std::vector<u8> rd(128u * 512u, 0);
+    EXPECT_EQ(duetos::drivers::storage::BlockDeviceRead(g_disks[0].handle, 0, 128, rd.data()), 0);
+    EXPECT_EQ(std::memcmp(rd.data(), g_devs[0].image.data(), rd.size()), 0);
+    EXPECT_EQ(g_devs[0].data_submits, 6u); // 5 x 3 pages + 1
+    EXPECT_TRUE(msc::MscDetachDevice(tok, /*dma_released=*/true));
+    EXPECT_EQ(FramesInUse(), kPoolFrames - 3u);
+    EXPECT_EQ(g_bad_frees, 0u);
+}
+
 // BLOCKING #4 + IMPORTANT #1: Medium-change UA fails WRITE(10) with 0 replay
 // CBWs, retires without permanently rejecting the device token, and re-identifies
 // the new medium on subsequent scans with updated capacity.
@@ -1040,7 +1123,7 @@ void TestMediaChangeRetiresAndReidentifies()
     EXPECT_EQ(g_disks.size(), size_t(2));
     EXPECT_TRUE(g_disks[1].active);
     EXPECT_EQ(g_disks[1].desc.sector_count, 128u);
-    EXPECT_EQ(FramesInUse(), 1u);
+    EXPECT_EQ(FramesInUse(), 1u * kAreaFrames);
 
     EXPECT_TRUE(msc::MscDetachDevice(tok, /*dma_released=*/true));
     EXPECT_EQ(FramesInUse(), 0u);
@@ -1057,7 +1140,7 @@ void TestMultiControllerOverlappingSlotIds()
     g_devs.push_back(MakeStick(tok1, /*slot_id=*/1, 48, 0x80));
     BindScan();
     EXPECT_EQ(g_disks.size(), size_t(2));
-    EXPECT_EQ(FramesInUse(), 2u);
+    EXPECT_EQ(FramesInUse(), 2u * kAreaFrames);
 
     std::vector<u8> s0(512u), s1(512u);
     EXPECT_EQ(duetos::drivers::storage::BlockDeviceRead(g_disks[0].handle, 0, 1, s0.data()), 0);
@@ -1069,7 +1152,7 @@ void TestMultiControllerOverlappingSlotIds()
     EXPECT_TRUE(msc::MscDetachDevice(tok0, /*dma_released=*/true));
     EXPECT_FALSE(g_disks[0].active);
     EXPECT_TRUE(g_disks[1].active);
-    EXPECT_EQ(FramesInUse(), 1u);
+    EXPECT_EQ(FramesInUse(), 1u * kAreaFrames);
     EXPECT_EQ(duetos::drivers::storage::BlockDeviceRead(g_disks[1].handle, 0, 1, s1.data()), 0);
     EXPECT_EQ(std::memcmp(s1.data(), g_devs[1].image.data(), 512), 0);
 
@@ -1084,6 +1167,7 @@ int main()
 {
     TestCleanBindAndDetachFreesFrame();
     TestLargeTransferRingsOneDoorbell();
+    TestBindsWithAPartialStagingArea();
     TestTimedOutDetachKeepsStagingFrameValidUntilWorkerExits();
     TestRetireDeadTimedOutDrainQuarantinesLateWedgedTransfer();
     TestEmptyCardReaderRetriesAfterMediaChange();

@@ -182,6 +182,8 @@ inline constexpr u32 kTrbCtlIoc = 1u << 5; // Interrupt On Completion
 // Interrupt on Short Packet (Normal / Data Stage TRBs, §6.4.1.1): a short
 // IN transfer posts a Short Packet Transfer Event carrying the residual.
 inline constexpr u32 kTrbCtlIsp = 1u << 2;
+// Chain bit: this TRB and the next belong to the same transfer (TD).
+inline constexpr u32 kTrbCtlChain = 1u << 4;
 // "Transfer Type" field in Setup/Status Stage control bits 17:16.
 [[maybe_unused]] inline constexpr u32 kTransferTypeNoData = 0;
 [[maybe_unused]] inline constexpr u32 kTransferTypeReservedBulk = 1; // invalid for control

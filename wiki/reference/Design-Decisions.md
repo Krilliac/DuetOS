@@ -18971,3 +18971,12 @@ Rejected:
 - Polling before the sleep: the wait no longer loses wake-ups, and no measurement showed a gain that would pay for the CPU time.
 - Trusting `ctrl.faulted` after a failed direct transfer: another thread's `QuiesceController` sets it before the reset has taken effect.
 - Quarantining the caller's pages when DMA cannot be stopped: the driver does not own them, and the block layer has no way to take them away from the caller.
+
+### xHCI bulk chains end at the Link TRB (2026-12-21, a-disk-dma)
+
+`XhciBulkSubmitChainByToken` queues at most the TRBs left before the ring's Link TRB and returns the byte count; the caller sends the rest as a second transfer. That costs one extra doorbell per 255 TRBs.
+
+Rejected:
+- Chaining across the Link TRB: xHCI 4.11.7.1 allows it only at a max-burst boundary (up to 16 KiB on SuperSpeed), which page-sized pieces do not guarantee.
+- Padding the ring's end with No Op TRBs: an emulated controller may treat them as zero-length packets, and a Bulk-Only device stalls on an unexpected one. Not tested, avoided.
+- One 64 KiB contiguous staging buffer: a stick plugged in late would fail to bind on fragmented memory. Separate frames cost 16 TRBs instead of one.
