@@ -61,7 +61,7 @@ void FeSelect(Fe& r, u32 mask, const Fe& a, const Fe& b)
 }
 
 // d = a - m. Returns the borrow (0 or 1).
-u32 SubLimbs(Fe& d, const Fe& a, const Fe& m)
+DUETOS_NO_SANITIZE_UWRAP u32 SubLimbs(Fe& d, const Fe& a, const Fe& m)
 {
     u64 borrow = 0;
     for (u32 i = 0; i < 8; ++i)
@@ -478,7 +478,7 @@ void P256ScalarReduce40(const u8 in[40], u8 out[32])
         for (u32 i = 0; i < 8; ++i)
         {
             const u32 next_carry = r.w[i] >> 31;
-            r.w[i] = (r.w[i] << 1) | carry;
+            r.w[i] = ((r.w[i] & 0x7FFFFFFFu) << 1) | carry;
             carry = next_carry;
         }
         Fe d;
