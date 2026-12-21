@@ -11361,3 +11361,11 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
 )
+
+# Browser Assistant / omnibox / start page behaviour (review BA-2..BA-16).
+add_host_test(browser_assistant_fixes)
+target_sources(test_browser_assistant_fixes PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/assistant_heuristic.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/dock_surface.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/start_page.cpp"
+)
