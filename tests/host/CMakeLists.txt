@@ -5945,6 +5945,51 @@ set_property(
 )
 endif()
 
+# Tests that drive the real TCP / socket / stack TUs through tests/host/tcp_wire_harness.h with a controllable tick
+# clock. Extra arguments are compile definitions.
+if(NOT MSVC)
+function(add_tcp_wire_test name)
+    add_host_test(${name})
+    target_compile_definitions(test_${name} PRIVATE DUETOS_HOST_TEST=1 ${ARGN})
+    target_compile_options(
+        test_${name}
+        PRIVATE
+            -Wno-conversion
+            -Wno-sign-conversion
+            -Wno-unused-variable
+            -Wno-unused-parameter
+    )
+    target_include_directories(
+        test_${name}
+        BEFORE
+        PRIVATE "${CMAKE_SOURCE_DIR}/w2i_tick_shim" "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+    )
+    target_include_directories(test_${name} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include")
+    target_sources(
+        test_${name}
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+            "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp"
+            "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
+    )
+    add_dependencies(test_${name} duetos_net_parsers_host_rust)
+    target_link_libraries(test_${name} PRIVATE Threads::Threads "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
+    set_property(TARGET test_${name} APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
+endfunction()
+
+# Blocking connect / send / recv use the TCB's sequence-checked wait, never a tick-long sleep.
+add_tcp_wire_test(tcp_stream_wait DUETOS_NET_STUBS_EXTERNAL_SCHED=1 DUETOS_NET_STUBS_EXTERNAL_WAIT=1)
+endif()
+
 # w2h (U7): HPET disable paths zero the period with the MMIO window, and the
 # bounded TSC calibration loop (time/tsc_calibrate.h) ends on a dead, frozen,
 # backwards or jumping reference instead of hanging boot.
