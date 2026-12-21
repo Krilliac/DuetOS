@@ -18960,3 +18960,13 @@ Rejected:
 - Keeping the H:4 `0x04` prefix inside `hci_rust`: forced `hci.cpp` to duplicate event parsing because `btusb` and `BtUartHciLink` both deliver transport-stripped event buffers.
 - Leaving `BtUartHciLink` without shared PB START+CONT ACL reassembly: fragmented LE L2CAP PDUs (SMP Public Key, GATT Read Blob) over UART would misroute differently from `btusb`.
 - Registering a stubbed `ath9k_htc` `WirelessDevice` whose `Up` op returns `Unsupported`: would advertise a non-functional interface instead of tracking the HTC/WMI slice honestly in the Roadmap.
+
+### Interrupt-driven driver tasks sleep on a shared gate with a 1 s safety timeout (2026-12-21, a-pollers)
+
+- **Decision:** xHCI, virtio-net, virtio-input and virtio-console tasks block through `kernel/drivers/irq_poll_gate.h`: the interrupt handler bumps a sequence before it wakes, and the scheduler re-reads that sequence under its own lock before it blocks. The timeout is 1 s; work found by it with no interrupt counted puts that device on a 1-tick poll until 16 announced passes in a row prove the line again.
+- **Why:** the old waits had to time out every tick because a wake could land between the ring check and the enqueue, so every MSI-X device still woke its task 100 times a second.
+
+Rejected:
+- An untimed block once the race is closed: a controller that drops one interrupt would silence USB input or the network for good.
+- Staying on the 1-tick poll for good after one miss: a single late message would cost the idle machine 100 wakes a second until reboot.
+- Letting klog producers wake the virtio-console worker: they run under arbitrary locks, the scheduler's included. A timer callback looks at the queue instead.

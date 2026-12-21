@@ -11363,3 +11363,5 @@ target_sources(
 )
 # a-pollers: per-task wake-up rate table behind the heartbeat's task_wakes_top line (kernel/diag/wake_rate.h).
 add_host_test(wake_rate)
+# a-pollers: sleep gate of the interrupt-driven driver tasks (kernel/drivers/irq_poll_gate.h + irq_poll_policy.h).
+add_host_test(irq_poll_gate)

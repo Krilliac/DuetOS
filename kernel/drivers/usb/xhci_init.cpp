@@ -322,7 +322,7 @@ void WakeHidPollTask(Runtime& rt)
     if (&rt >= g_poll_rt && &rt < g_poll_rt + kMaxControllers)
     {
         const u32 idx = u32(&rt - g_poll_rt);
-        duetos::sched::WaitQueueWakeOne(&g_poll_args[idx].wait);
+        duetos::drivers::irq_poll::GateSignal(g_poll_args[idx].gate);
     }
 }
 
@@ -382,20 +382,16 @@ void HidPollEntry(void* raw)
     auto* arg = static_cast<PollTaskArg*>(raw);
     Runtime& rt = *arg->rt;
     const u32 ctrlr_idx = (arg >= g_poll_args && arg < g_poll_args + kMaxControllers) ? u32(arg - g_poll_args) : 0u;
-    const bool have_msix = (arg->irq_vector != 0);
-    // Opt out of the hung-task detector — a HID poller in MSI-X
-    // mode parks on the event-ring wait queue between USB events,
-    // and on a QEMU smoke with no input devices there is nothing
-    // to wake it. The per-block wait is capped at one tick below,
-    // so this is belt-and-braces rather than load-bearing; it stays
-    // because the detector measures from the block entry and a
-    // future retune of that cap must not re-arm the false "blocked
-    // > 30s" report the exemption was added for.
+    // Opt out of the hung-task detector: with no input this task has nothing
+    // to do for hours, and only the gate's safety timeout ever wakes it.
     ::duetos::sched::SchedExemptCurrentFromHungTask();
+    irq_poll::GateOpen(arg->gate, arg->irq_vector != 0);
     for (;;)
     {
         if (XhciIsControllerGone(rt) || XhciCheckControllerGone(rt, "hid-poll"))
             break;
+        irq_poll::GateBeginPass(arg->gate);
+        u32 popped = 0;
         // Drain every event currently available, then sleep. HID
         // interrupt-IN completions are claimed and routed here; every
         // other Transfer Event and every Command Completion is parked
@@ -409,6 +405,7 @@ void HidPollEntry(void* raw)
             const EventRouteResult r = EventRingPopRouted(rt, ClaimHidCompletion, &claim, &e);
             if (r == EventRouteResult::Empty)
                 break;
+            ++popped;
             if (r == EventRouteResult::Claimed)
                 HidRouteCompletion(rt, *claim.dev, *claim.ep, claim.device_gen, (e.status >> 24) & 0xFF,
                                    e.status & 0x00FFFFFF);
@@ -439,52 +436,15 @@ void HidPollEntry(void* raw)
                 HidRouteCompletion(rt, dev, ep, device_gen, code, residual);
             }
         }
-        if (have_msix)
-        {
-            // Block until the IRQ handler signals us. The block
-            // requires interrupts disabled on entry; the scheduler
-            // re-enables them across the context switch. Spurious
-            // wakes are fine — the drain-loop above handles them.
-            //
-            // Re-check the event ring once under Cli: if an event
-            // arrived between the drain loop above finding the
-            // ring empty and our Cli, the handler's WakeOne
-            // fired into an unparked task, and we skip the
-            // deschedule entirely. If something's there we fall
-            // through to the next iteration, Sti-free (the
-            // scheduler's Schedule path re-enables on switch).
-            //
-            // That re-check is a fast path, NOT a lost-wakeup
-            // guard: the event ISR runs on whichever CPU the MSI-X
-            // vector is routed to, so Cli on this CPU excludes
-            // nothing on SMP and a wake can still land in the
-            // window between the re-check and the enqueue. The wait
-            // is therefore TIMED — an untimed block would park this
-            // poller forever on a live controller and silently kill
-            // USB input, with the hung-task detector opted out
-            // above. One tick of latency buys a free retry; the
-            // drain-loop re-reads the ring either way, so the
-            // return value carries nothing new. The idle cost is
-            // exactly the no-MSI-X fallback below (SchedSleepTicks(1)),
-            // and a real event still wakes us immediately.
-            duetos::arch::Cli();
-            if ((rt.evt_ring[rt.evt_idx].control & 1u) == (rt.evt_cycle & 1u))
-            {
-                duetos::arch::Sti();
-                continue;
-            }
-            // TIMED, not untimed: an ISR-woken wait that misses its wake
-            // would otherwise block the HID poll loop forever.
-            duetos::sched::WaitQueueBlockTimeout(&arg->wait, /*ticks=*/1);
-            // Resume IF state is the switching-out peer's, not ours — see the
-            // note in virtio_blk.cpp:320-323. Without this the HID poll loop
-            // continues with interrupts disabled.
-            duetos::arch::Sti();
-        }
-        else
-        {
-            duetos::sched::SchedSleepTicks(1);
-        }
+        // An empty pass still has to re-arm the interrupter: the controller
+        // sets its Event Handler Busy flag when it raises an interrupt and
+        // raises no other until software clears it, which popping an event
+        // does as a side effect. Without this, one interrupt whose event
+        // somebody else popped would silence the vector. An event that landed
+        // before the clear raised nothing, hence the second look.
+        if (popped == 0 && XhciRearmEventInterrupt(rt))
+            continue;
+        irq_poll::GateSleep(arg->gate, popped != 0, "drivers/usb/xhci");
     }
     // Past here this task never touches `rt` again: XhciShutdown may free
     // the rings and a later InitOne may rewrite *arg.
@@ -1176,7 +1136,6 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
             // unconditional publish above — just wire the arg.
             g_poll_args[idx].rt = &g_poll_rt[idx];
             g_poll_args[idx].info = &out;
-            g_poll_args[idx].wait = {};
             g_poll_args[idx].irq_vector = 0;
 
             u8 bound_vec = 0;
@@ -1434,7 +1393,7 @@ void XhciInitLocked()
         if (g_ctrlr_quarantine.IsRuntimeQuarantined(i))
             continue;
         __atomic_store_n(&g_poll_rt[i].gone, true, __ATOMIC_RELEASE);
-        duetos::sched::WaitQueueWakeOne(&g_poll_args[i].wait);
+        duetos::drivers::irq_poll::GateSignal(g_poll_args[i].gate);
     }
     constexpr u32 kPollExitWaitTicks = 200; // 2 s
     bool poll_stuck[kMaxControllers] = {};
@@ -1445,7 +1404,7 @@ void XhciInitLocked()
         u32 waited = 0;
         while (__atomic_load_n(&g_poll_args[i].running, __ATOMIC_ACQUIRE) != 0u && waited < kPollExitWaitTicks)
         {
-            duetos::sched::WaitQueueWakeOne(&g_poll_args[i].wait);
+            duetos::drivers::irq_poll::GateSignal(g_poll_args[i].gate);
             duetos::sched::SchedSleepTicks(1);
             ++waited;
         }

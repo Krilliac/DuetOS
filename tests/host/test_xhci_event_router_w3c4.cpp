@@ -298,6 +298,37 @@ void TestShortControlInCopiesOnlyReceivedBytes()
     dev = {};
 }
 
+// Interrupter 0's registers as the driver sees them (ERDP at +0x18).
+void TestRearmClearsHandlerBusy()
+{
+    Runtime& rt = ResetRuntime();
+    alignas(8) static std::array<u32, 8> intr{};
+    intr = {};
+    rt.intr0 = reinterpret_cast<volatile u8*>(intr.data());
+    // Empty ring: Event Handler Busy (bit 3) is written back to clear it, the
+    // dequeue pointer stays put, and nothing is waiting.
+    EXPECT_FALSE(XhciRearmEventInterrupt(rt));
+    u64 erdp = u64(intr[6]) | (u64(intr[7]) << 32);
+    EXPECT_EQ(erdp, rt.evt_phys | (1ull << 3));
+    EXPECT_EQ(rt.evt_idx, 0u);
+    // An event that landed before the clear raised no interrupt of its own:
+    // the caller is told to look again, and the event is not consumed.
+    PostEvent(kTrbTypeTransferEvent, 0x9000, kCompletionCodeSuccess << 24);
+    EXPECT_TRUE(XhciRearmEventInterrupt(rt));
+    EXPECT_EQ(rt.evt_idx, 0u);
+    u64 want = 0x9000;
+    EXPECT_EQ(static_cast<u32>(EventRingPopRouted(rt, ClaimOnly, &want, nullptr)),
+              static_cast<u32>(EventRouteResult::Claimed));
+    EXPECT_FALSE(XhciRearmEventInterrupt(rt));
+    erdp = u64(intr[6]) | (u64(intr[7]) << 32);
+    EXPECT_EQ(erdp, (rt.evt_phys + sizeof(Trb)) | (1ull << 3));
+    // A controller that is gone is never touched.
+    intr = {};
+    rt.gone = true;
+    EXPECT_FALSE(XhciRearmEventInterrupt(rt));
+    EXPECT_EQ(intr[6], 0u);
+}
+
 void TestDisableSlotChecksCompletion()
 {
     Runtime& rt = ResetRuntime();
@@ -431,6 +462,7 @@ int main()
     TestPollerRoutesCmdAndBulkToCache();
     TestCacheEvictsOldest();
     TestShortControlInCopiesOnlyReceivedBytes();
+    TestRearmClearsHandlerBusy();
     TestDisableSlotChecksCompletion();
     TestReusedCommandSlotIgnoresStaleCompletion();
     TestReusedTransferSlotIgnoresStaleCompletion();
