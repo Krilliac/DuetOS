@@ -54,7 +54,11 @@ struct FakeBochs
     VbeCaps QueryCaps()
     {
         ++query_calls;
-        return caps;
+        // The current-mode fields are register reads, like the real query.
+        VbeCaps now = caps;
+        now.cur_xres = static_cast<u16>(ctrl_w);
+        now.cur_yres = static_cast<u16>(ctrl_h);
+        return now;
     }
     BochsFramebuffer Framebuffer() const { return fb; }
     bool SetMode(u16 w, u16 h)
@@ -327,6 +331,66 @@ void TestResyncAfterFramebufferRestart()
         const u32 rebinds = be.rebind_calls;
         EXPECT_FALSE(BochsResyncFramebuffer(be, st));
         EXPECT_EQ(be.rebind_calls, rebinds);
+    }
+    // The controller is the truth, not the cache. Something programmed
+    // 1024x768 through the VBE registers after BochsApplyMode set
+    // 1920x1080 (the old `vbe W H` shell command did): binding the cached
+    // mode would draw 1920x1080 into a 1024x768 scanout.
+    {
+        FakeBochs be;
+        BochsVbeState st{};
+        (void)BochsProbe(be, st);
+        EXPECT_TRUE(BochsApplyMode(be, st, 1920u, 1080u, nullptr) == DisplaySetModeResult::kApplied);
+        be.ctrl_w = 1024u;
+        be.ctrl_h = 768u;
+        be.fb = BochsFramebuffer{kBar0, 1280u, 800u, 1280u * 4u}; // FramebufferReinit
+        EXPECT_TRUE(BochsResyncFramebuffer(be, st));
+        EXPECT_EQ(be.fb.width, 1024u);
+        EXPECT_EQ(be.fb.height, 768u);
+        EXPECT_EQ(be.fb.pitch, 1024u * 4u);
+        EXPECT_EQ(be.set_mode_calls, 1u); // still only a framebuffer rebind
+        // The cache follows, so a later rollback target is the real mode.
+        EXPECT_EQ(st.live_width, 1024u);
+        EXPECT_EQ(st.live_height, 768u);
+        EXPECT_FALSE(BochsResyncFramebuffer(be, st));
+    }
+    // The same with no BochsApplyMode this boot at all.
+    {
+        FakeBochs be;
+        BochsVbeState st{};
+        (void)BochsProbe(be, st);
+        be.ctrl_w = 1024u;
+        be.ctrl_h = 768u;
+        EXPECT_TRUE(BochsResyncFramebuffer(be, st));
+        EXPECT_EQ(be.fb.width, 1024u);
+        EXPECT_EQ(be.fb.height, 768u);
+    }
+    // A controller left at a depth the 32-bpp rebind cannot describe:
+    // refuse and say so, do not bind a wrong pixel format.
+    {
+        FakeBochs be;
+        BochsVbeState st{};
+        (void)BochsProbe(be, st);
+        be.ctrl_w = 1024u;
+        be.ctrl_h = 768u;
+        be.caps.cur_bpp = 16u;
+        EXPECT_FALSE(BochsResyncFramebuffer(be, st));
+        EXPECT_EQ(be.rebind_calls, 0u);
+        EXPECT_EQ(be.log.size(), 1u);
+    }
+    // No readable current mode (a refused write left the registers at
+    // 0 x 0): fall back to the mode BochsApplyMode last programmed.
+    {
+        FakeBochs be;
+        BochsVbeState st{};
+        (void)BochsProbe(be, st);
+        EXPECT_TRUE(BochsApplyMode(be, st, 1920u, 1080u, nullptr) == DisplaySetModeResult::kApplied);
+        be.ctrl_w = 0u;
+        be.ctrl_h = 0u;
+        be.fb = BochsFramebuffer{kBar0, 1280u, 800u, 1280u * 4u};
+        EXPECT_TRUE(BochsResyncFramebuffer(be, st));
+        EXPECT_EQ(be.fb.width, 1920u);
+        EXPECT_EQ(be.fb.height, 1080u);
     }
 }
 
