@@ -49,6 +49,27 @@ void PausingPrint(void* cookie, u32 cp)
     g_real_print(cookie, cp);
 }
 
+// The paint path is compiled out of host builds; its sizing function is not
+// tied to the framebuffer, so the real one is checked here.
+constexpr u32 kCellW = 8;
+constexpr u32 kCellH = 10;
+constexpr u32 kPad = 4;
+#include "tgr_recompute_grid_size.inc"
+
+// One paint of a window whose client area is cw x ch. A tree without the
+// parameter cannot tell a tween frame from a resize.
+template <class... None> void PaintUntold(SessionState& s, u32 cw, u32 ch, None... none)
+{
+    RecomputeGridSize(s, cw, ch, none...);
+}
+template <class Bool> void Paint(SessionState& s, u32 cw, u32 ch, Bool tweening)
+{
+    if constexpr (requires { RecomputeGridSize(s, cw, ch, tweening); })
+        RecomputeGridSize(s, cw, ch, tweening);
+    else
+        PaintUntold<>(s, cw, ch);
+}
+
 bool InGrid(const SessionState& s, const Cell& c)
 {
     const auto at = reinterpret_cast<uintptr_t>(&c);
@@ -79,6 +100,19 @@ int main()
     EXPECT_TRUE(g_rows_before == 30);
     EXPECT_TRUE(g_rows_after == 30);
     EXPECT_TRUE(s.rows == 2);
+
+    // The frames of a minimise tween are not resizes: the cursor and the size a
+    // program was told stay put, and the next real size counts again.
+    Paint(s, 2 * kPad + 80 * kCellW, 2 * kPad + 30 * kCellH, false);
+    EXPECT_TRUE(s.cols == 80 && s.rows == 30);
+    s.cur_x = 7;
+    s.cur_y = 20;
+    Paint(s, 2 * kPad + 9 * kCellW, 2 * kPad + 2 * kCellH, true);
+    Paint(s, 4, 4, true);
+    EXPECT_TRUE(s.cols == 80 && s.rows == 30);
+    EXPECT_TRUE(s.cur_x == 7 && s.cur_y == 20);
+    Paint(s, 2 * kPad + 40 * kCellW, 2 * kPad + 10 * kCellH, false);
+    EXPECT_TRUE(s.cols == 40 && s.rows == 10 && s.cur_y == 9);
 
     // rows - 1 with rows == 0 is the address the race produced.
     EXPECT_TRUE(InGrid(s, At(s, 0, 0)));

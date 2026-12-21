@@ -11384,6 +11384,7 @@ host_kernel_function_optional(ui_cadence drivers/video/widget.cpp "bool WindowRe
 
 # fx-ticker: shell output outside the compositor lock versus a grid resize.
 add_host_test(terminal_grid_race)
+host_kernel_function(terminal_grid_race apps/terminal.cpp "void RecomputeGridSize" tgr_recompute_grid_size)
 target_compile_definitions(test_terminal_grid_race PRIVATE DUETOS_HOST_TEST=1)
 target_link_libraries(test_terminal_grid_race PRIVATE Threads::Threads)
 target_sources(
