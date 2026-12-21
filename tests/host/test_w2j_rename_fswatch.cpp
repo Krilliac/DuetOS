@@ -362,8 +362,12 @@ Device DeviceForMountHandle(u32 block_handle)
 {
     if (block_handle != 1 && block_handle != 2)
         return Device{nullptr, 0, 1, nullptr, nullptr, nullptr};
-    return Device{reinterpret_cast<void*>(static_cast<uptr>(block_handle)), 64, g_duet_device_ro ? 1u : 0u,
-                  &FakeBlockRead, nullptr, nullptr};
+    return Device{reinterpret_cast<void*>(static_cast<uptr>(block_handle)),
+                  64,
+                  g_duet_device_ro ? 1u : 0u,
+                  &FakeBlockRead,
+                  nullptr,
+                  nullptr};
 }
 Device DeviceForMountHandleForGeneration(u32 block_handle, u32 expected_generation)
 {
