@@ -10822,6 +10822,14 @@ if(NOT MSVC)
     add_executable(test_dp_win32_ucrtbase_32 test_dp_win32_ucrtbase_32.c dp_win32_ucrtbase_32_unit.c)
     target_compile_options(test_dp_win32_ucrtbase_32 PRIVATE ${_dp_win32_c_flags})
     add_test(NAME dp_win32_ucrtbase_32 COMMAND test_dp_win32_ucrtbase_32)
+
+    # DP-02: network byte order, localhost matching and the PE32 Winsock /
+    # IP Helper layouts, on both ws2_32 sources.
+    foreach(_dpn ws2_32_addr ws2_32_32_layout)
+        add_executable(test_dp_${_dpn} test_dp_${_dpn}.c)
+        target_compile_options(test_dp_${_dpn} PRIVATE ${_dp_win32_c_flags})
+        add_test(NAME dp_${_dpn} COMMAND test_dp_${_dpn})
+    endforeach()
 endif()
 
 # Wave 9 LG-native-libc (B36/U18 + B39/U16/U17): kernel ProcessExitTimeSnapshot,

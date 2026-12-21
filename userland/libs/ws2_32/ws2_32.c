@@ -876,12 +876,15 @@ typedef struct
 {
     SHORT sin_family;
     USHORT sin_port;
-    unsigned long sin_addr;
+    DWORD sin_addr; /* not `long`: 4 bytes on every host that builds this TU */
     char sin_zero[8];
 } WS2_SOCKADDR_IN;
+_Static_assert(sizeof(WS2_SOCKADDR_IN) == 16 && __builtin_offsetof(WS2_SOCKADDR_IN, sin_addr) == 4,
+               "sockaddr_in layout");
 
 /* HeapAlloc-style allocation through SYS_HEAP_ALLOC (11). The
  * matching free goes through SYS_HEAP_FREE (12) in freeaddrinfo. */
+#ifndef DUETOS_WS2_32_HOST_HEAP /* host tests supply ws2_alloc / ws2_free */
 static void* ws2_alloc(unsigned long bytes)
 {
     long long rv;
@@ -902,6 +905,7 @@ static void ws2_free(void* p)
                      : "a"((long long)12) /* SYS_HEAP_FREE */, "D"((long long)p)
                      : "memory");
 }
+#endif
 
 /* SYS_SLEEP_MS (19): suspend the calling thread for `ms`
  * milliseconds. ms == 0 yields the time slice. */
@@ -1055,7 +1059,7 @@ __declspec(dllexport) INT getaddrinfo(const char* node, const char* service, con
     ai->ai_next = (WS2_ADDRINFO*)0;
     sa->sin_family = 2;
     sa->sin_port = (USHORT)((port & 0xFF) << 8 | ((port >> 8) & 0xFF));
-    sa->sin_addr = addr_be;
+    sa->sin_addr = (DWORD)addr_be;
     for (int z = 0; z < 8; ++z)
         sa->sin_zero[z] = 0;
     *result = ai;

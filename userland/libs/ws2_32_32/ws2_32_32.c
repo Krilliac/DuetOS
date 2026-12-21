@@ -10,6 +10,7 @@ typedef void* HANDLE;
 #define INVALID_SOCKET (~(SOCKET)0)
 #define SOCKET_ERROR (-1)
 
+#ifndef DUETOS_WS2_32_32_HOST_TEST /* host tests supply the ws2op* trampolines */
 /* Six-arg syscall trampoline for SYS_SOCKET_OP (153). i386 calling
  * convention (Linux): eax = nr, ebx/ecx/edx/esi/edi/ebp = args.
  * ebp cannot be named as an asm constraint when a frame pointer is live,
@@ -48,6 +49,7 @@ static int ws2op2(int op, int a1, int a2)
     __asm__ volatile("int $0x80" : "=a"(rv) : "a"(153), "b"(op), "c"(a1), "d"(a2) : "memory");
     return rv;
 }
+#endif
 
 static int g_wsa_last_error = 0;
 
