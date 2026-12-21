@@ -92,6 +92,27 @@ gate once it is mapped in full (`DsdtTableValid`: `DSDT` signature +
 checksum); a DSDT that fails it is ignored with a WARN, exactly like a
 corrupt SSDT, so the AML namespace is built only from verified bytes.
 
+### Hostile or sloppy tables
+
+Firmware tables are input, not trusted code (host test
+`tests/host/test_acpi_hostile_tables.cpp`):
+
+- An XSDT/RSDT **entry** that is null, unmappable or has a bad length is
+  skipped with a WARN by every walker (`TryPhysToHeader`). Only the RSDP,
+  the root table itself and the MADT are required; a defect there still
+  panics. A bad FADT, HPET or MCFG is ignored like a missing one.
+- FADT port blocks (PM1a/b event and control, PM timer, GPE0/1, `SMI_CMD`,
+  an I/O `RESET_REG`) must lie wholly inside the 16-bit port space
+  (`AcpiIoPortSpanValid`), or the block counts as absent. They are never
+  narrowed: `0x10060` would become the keyboard controller's `0x60`.
+- `PM1_EVT_LEN` must be even and at least 4, or PM1 events stay off: the
+  enable register sits at half the length, so a short block would put it on
+  top of the write-1-to-clear status bits.
+- AML `SystemIO` accesses follow the same port rule and are at most 32 bits
+  wide. A zero-length OperationRegion allows no access.
+- A field write narrower than its access unit reads the unit first. If that
+  read fails the write is abandoned, so neighbouring bits are never zeroed.
+
 ## Public Read APIs
 
 ```cpp

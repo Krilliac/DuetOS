@@ -18960,3 +18960,12 @@ Rejected:
 - Keeping the H:4 `0x04` prefix inside `hci_rust`: forced `hci.cpp` to duplicate event parsing because `btusb` and `BtUartHciLink` both deliver transport-stripped event buffers.
 - Leaving `BtUartHciLink` without shared PB START+CONT ACL reassembly: fragmented LE L2CAP PDUs (SMP Public Key, GATT Read Blob) over UART would misroute differently from `btusb`.
 - Registering a stubbed `ath9k_htc` `WirelessDevice` whose `Up` op returns `Unsupported`: would advertise a non-functional interface instead of tracking the HTC/WMI slice honestly in the Roadmap.
+
+### Firmware table defects: skip, never guess (2026-12-21, DP-14)
+
+A null or stale XSDT/RSDT entry, a bad optional table (FADT, HPET, MCFG), a port block outside the 16-bit I/O space and a zero-length AML region are each dropped with one WARN; the machine keeps booting without that feature. Only the RSDP, the root table and the MADT stay fatal.
+
+Rejected:
+- Panicking on a malformed optional table to make firmware bugs visible: one bad table made the machine unbootable, and the WARN carries the same information.
+- Treating a zero-length OperationRegion as "length unknown": it switched the bounds check off for the whole region.
+- Assuming zero for the untouched bits when the read half of a partial field write fails (meant for write-only registers): it cleared neighbouring control bits. A write covering the whole access unit still needs no read.
