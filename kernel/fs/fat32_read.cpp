@@ -6,11 +6,14 @@
  *
  *   Fat32ReadFile        — bulk read from byte 0, capped at file size
  *   Fat32ReadAt          — offset-aware read for syscall cursors
- *   Fat32ReadFileStream  — cluster-by-cluster callback streaming
+ *   Fat32ReadFileStream  — callback streaming in chunks of at most 4 KiB
  *
  * Each volume owns its own `Fat32VolumeGuard`, its own 4 KiB `VolumeScratch(v)`
  * staging buffer, and its own 8-slot sequential cluster-cursor cache so reads
  * across distinct mounted volumes execute completely in parallel.
+ *
+ * A cluster (up to 64 KiB) can be larger than the staging buffer: every loop
+ * below reads it in ReadClusterPiece steps, and only the sectors it needs.
  */
 
 #include "fs/fat32.h"
@@ -52,7 +55,7 @@ i64 Fat32ReadFile(const Volume* v, const DirEntry* e, void* out, u64 max)
         {
             fail = ReadFileFail::StaleOrUnmounted;
         }
-        else if (!ValidateGeometry(*v, kScratchBytes))
+        else if (!ValidateGeometry(*v))
         {
             fail = ReadFileFail::InvalidGeometry;
         }
@@ -105,7 +108,6 @@ i64 Fat32ReadFile(const Volume* v, const DirEntry* e, void* out, u64 max)
                             fail = ReadFileFail::IoError;
                             break;
                         }
-                        const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
                         const u64 need = want - written;
                         if (need == 0)
                             break;
@@ -113,16 +115,21 @@ i64 Fat32ReadFile(const Volume* v, const DirEntry* e, void* out, u64 max)
                         // Always stage DMA through direct-mapped per-volume `scratch`
                         // rather than passing caller `dst` directly to BlockDeviceRead.
                         const u64 take = (need < cluster_bytes) ? need : cluster_bytes;
-                        if (VolumeBlockRead(*v, lba, v->sectors_per_cluster, scratch) != 0)
+                        for (u64 off = 0; off < take;)
                         {
-                            failed_lba = lba;
-                            fail = ReadFileFail::IoError;
-                            break;
+                            ClusterPiece piece{};
+                            if (!ReadClusterPiece(*v, cluster, off, take - off, &piece))
+                            {
+                                failed_lba = piece.lba;
+                                fail = ReadFileFail::IoError;
+                                break;
+                            }
+                            for (u32 i = 0; i < piece.bytes; ++i)
+                                dst[written + i] = scratch[piece.skip + i];
+                            written += piece.bytes;
+                            off += piece.bytes;
                         }
-                        for (u64 i = 0; i < take; ++i)
-                            dst[written + i] = scratch[i];
-                        written += take;
-                        if (take < cluster_bytes)
+                        if (fail != ReadFileFail::None || take < cluster_bytes)
                             break;
                         // A link read error fails the read (never a short file).
                         u32 next = 0;
@@ -319,7 +326,7 @@ i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
         {
             // Live mount, matched incarnation, nothing to read.
         }
-        else if (!ValidateGeometry(*v, kScratchBytes))
+        else if (!ValidateGeometry(*v))
         {
             fail = ReadAtFail::InvalidGeometry;
             fail_val = static_cast<u64>(v->sectors_per_cluster);
@@ -402,20 +409,25 @@ i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
                         last_valid_cluster = cluster;
                         have_valid_cursor = true;
 
-                        const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
                         const u64 avail_in_cluster = cluster_bytes - in_cluster_off;
                         const u64 need = want - written;
                         const u64 take = (avail_in_cluster < need) ? avail_in_cluster : need;
-
-                        if (VolumeBlockRead(*v, lba, v->sectors_per_cluster, scratch) != 0)
+                        for (u64 done = 0; done < take;)
                         {
-                            fail = ReadAtFail::IoError;
-                            fail_val = lba;
-                            break;
+                            ClusterPiece piece{};
+                            if (!ReadClusterPiece(*v, cluster, in_cluster_off + done, take - done, &piece))
+                            {
+                                fail = ReadAtFail::IoError;
+                                fail_val = piece.lba;
+                                break;
+                            }
+                            for (u32 i = 0; i < piece.bytes; ++i)
+                                dst[written + i] = scratch[piece.skip + i];
+                            written += piece.bytes;
+                            done += piece.bytes;
                         }
-                        for (u64 i = 0; i < take; ++i)
-                            dst[written + i] = scratch[in_cluster_off + i];
-                        written += take;
+                        if (fail != ReadAtFail::None)
+                            break;
                         in_cluster_off = 0;
                         if (written < want)
                         {
@@ -500,7 +512,7 @@ bool Fat32ReadFileStream(const Volume* v, const DirEntry* e, ReadChunkCb cb, voi
         {
             // Live mount, matched incarnation, empty file.
         }
-        else if (!ValidateGeometry(*v, kScratchBytes))
+        else if (!ValidateGeometry(*v))
         {
             fail = StreamFail::InvalidGeometry;
             fail_val = static_cast<u64>(v->sectors_per_cluster);
@@ -534,17 +546,26 @@ bool Fat32ReadFileStream(const Volume* v, const DirEntry* e, ReadChunkCb cb, voi
                     if (remaining == 0)
                         break;
 
-                    const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
-                    if (VolumeBlockRead(*v, lba, v->sectors_per_cluster, scratch) != 0)
+                    // The callback may re-enter FAT32 and reuse the scratch
+                    // (trash.cpp copies a file this way), so nothing read
+                    // before it is used after it: each piece is read afresh.
+                    const u64 in_cluster = (remaining < cluster_bytes) ? remaining : cluster_bytes;
+                    for (u64 off = 0; off < in_cluster;)
                     {
-                        fail_val = lba;
-                        fail = StreamFail::IoError;
-                        break;
+                        ClusterPiece piece{};
+                        if (!ReadClusterPiece(*v, cluster, off, in_cluster - off, &piece))
+                        {
+                            fail_val = piece.lba;
+                            fail = StreamFail::IoError;
+                            break;
+                        }
+                        if (!cb(scratch + piece.skip, piece.bytes, ctx))
+                            return true; // caller asked us to stop — not an error
+                        off += piece.bytes;
                     }
-                    const u64 chunk = (remaining < cluster_bytes) ? remaining : cluster_bytes;
-                    if (!cb(scratch, chunk, ctx))
-                        return true; // caller asked us to stop — not an error
-                    remaining -= chunk;
+                    if (fail != StreamFail::None)
+                        break;
+                    remaining -= in_cluster;
                     if (remaining == 0)
                         break;
                     u32 next = 0;

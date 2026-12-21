@@ -368,7 +368,7 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
 {
     if (v == nullptr || v->read_only || !IsValidFatName(name))
         return -1;
-    if (!ValidateGeometry(*v, kScratchBytes))
+    if (!ValidateGeometry(*v))
         return -1;
     if (buf == nullptr && len != 0)
         return -1;
@@ -446,19 +446,7 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
         {
             const u64 remain = len - written;
             const u64 chunk = (remain < cluster_bytes) ? remain : cluster_bytes;
-            const u64 lba = u64(v->data_start_sector) + u64(tail - 2) * u64(v->sectors_per_cluster);
-            if (chunk == cluster_bytes)
-            {
-                for (u64 i = 0; i < chunk; ++i)
-                    scratch[i] = src[written + i];
-            }
-            else
-            {
-                VZero(scratch, cluster_bytes);
-                for (u64 i = 0; i < chunk; ++i)
-                    scratch[i] = src[written + i];
-            }
-            if (VolumeBlockWrite(*v, lba, v->sectors_per_cluster, scratch) != 0)
+            if (!StoreInCluster(*v, tail, 0, src + written, chunk, /*rest_is_zero=*/true))
             {
                 FreeClusterChain(*v, first_cluster);
                 return -1;
@@ -582,7 +570,7 @@ bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name, bool moving
 {
     if (v == nullptr || v->read_only || name == nullptr)
         return false;
-    if (!ValidateGeometry(*v, kScratchBytes))
+    if (!ValidateGeometry(*v))
         return false;
     struct FindCtx
     {
@@ -906,7 +894,7 @@ bool Fat32MkdirAtPath(const Volume* v, const char* path)
     if (v == nullptr || path == nullptr)
         return false;
     Fat32VolumeGuard guard(v);
-    if (v->read_only || !VolumeIsLiveLocked(v) || !ValidateGeometry(*v, kScratchBytes))
+    if (v->read_only || !VolumeIsLiveLocked(v) || !ValidateGeometry(*v))
         return false;
     if (Fat32ReservedPathRefused(*v, path))
         return false;
@@ -952,7 +940,7 @@ bool Fat32RmdirAtPath(const Volume* v, const char* path)
     if (v == nullptr || path == nullptr)
         return false;
     Fat32VolumeGuard guard(v);
-    if (v->read_only || !VolumeIsLiveLocked(v) || !ValidateGeometry(*v, kScratchBytes))
+    if (v->read_only || !VolumeIsLiveLocked(v) || !ValidateGeometry(*v))
         return false;
     if (Fat32ReservedPathRefused(*v, path))
         return false;
@@ -1295,7 +1283,7 @@ bool Fat32RenameAtPathImpl(const Volume* v, const char* src_path, const char* ds
     // rename has committed.
     if (dst_exists)
     {
-        if (!ValidateGeometry(*v, kScratchBytes) || !IsValidFatName(dst_base) || dst_probe.slot_pos == 0)
+        if (!ValidateGeometry(*v) || !IsValidFatName(dst_base) || dst_probe.slot_pos == 0)
             return false;
         const u64 bps = v->bytes_per_sector;
         const u64 dst_lba = dst_probe.slot_pos / bps;

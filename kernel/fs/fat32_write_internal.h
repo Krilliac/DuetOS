@@ -34,6 +34,14 @@ u32 AllocateFreeCluster(const Volume& v);
 bool ZeroCluster(const Volume& v, u32 cluster);
 bool FreeClusterChain(const Volume& v, u32 first_cluster);
 
+// Store src[0, len) at byte `offset` of data cluster `cluster`; the caller
+// keeps [offset, offset + len) inside the cluster (false otherwise). Moves the
+// data in scratch-sized pieces, so any cluster size works. Bytes around the
+// range that share its sectors are kept, or written as zeros without a read
+// when `rest_is_zero` (a cluster ZeroCluster has just cleared). `src` must not
+// be the volume scratch. On false, part of the range may be on disk.
+bool StoreInCluster(const Volume& v, u32 cluster, u64 offset, const u8* src, u64 len, bool rest_is_zero);
+
 // Rollback after a FAILED write that would have referenced `first_cluster`
 // from a published structure (record, size, FAT link): a failed write may
 // still reach the media (a timeout), so the chain is leaked, never freed.

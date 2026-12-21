@@ -591,19 +591,6 @@ bool ReadSectorInto(u32 handle, u64 lba, u8* dst)
     return drivers::storage::BlockDeviceRead(handle, lba, 1, dst) == 0;
 }
 
-bool ReadCluster(const Volume& v, u32 cluster)
-{
-    if (cluster < 2 || !ValidateGeometry(v, kScratchBytes))
-        return false;
-    // A chain link past the BPB-declared volume may still be on the device:
-    // never read (and so never write back) a cluster outside the volume.
-    if ((u64(v.total_sectors) - v.data_start_sector) / v.sectors_per_cluster + 2u <= cluster)
-        return false;
-    u8* const scratch = g_volume_locks[ResolveVolumeSlot(&v)].io_scratch;
-    const u64 lba = v.data_start_sector + u64(cluster - 2) * v.sectors_per_cluster;
-    return VolumeBlockRead(v, lba, v.sectors_per_cluster, scratch) == 0;
-}
-
 namespace
 {
 
@@ -612,7 +599,7 @@ namespace
 // copy (*out untouched). Caller holds `v`'s volume guard.
 bool ReadFatRaw(const Volume& v, u32 cluster, u32* out)
 {
-    if (!ValidateGeometry(v, kScratchBytes))
+    if (!ValidateGeometry(v))
         return false;
     if (!VolumeBlockGenerationMatches(v))
         return false;
@@ -671,7 +658,7 @@ u32 ReadFatEntry(const Volume& v, u32 cluster)
 
 FatLink ReadFatLink(const Volume& v, u32 cluster, u32* out_next)
 {
-    if (!ValidateGeometry(v, kScratchBytes))
+    if (!ValidateGeometry(v))
         return FatLink::Error;
     // Data clusters are [2, cluster_end); ValidateGeometry bounds the count
     // to 28 bits, so cluster_end never reaches the 0x0FFFFFF7 bad mark.
@@ -808,7 +795,7 @@ bool ParseAndValidateBpb(u32 block_handle, u32 expected_gen, Volume& v, u8* scra
 
     const u32 dev_sector_size = drivers::storage::BlockDeviceSectorSize(block_handle);
     const u64 dev_sector_count = drivers::storage::BlockDeviceSectorCount(block_handle);
-    if (dev_sector_size < kMinSectorBytes || dev_sector_size > kScratchBytes || !IsPowerOfTwo(dev_sector_size))
+    if (dev_sector_size < kMinSectorBytes || dev_sector_size > kMaxSectorBytes || !IsPowerOfTwo(dev_sector_size))
     {
         if (fail_msg_out != nullptr)
             *fail_msg_out = "probe: unsupported block-device sector size";
@@ -851,7 +838,7 @@ bool ParseAndValidateBpb(u32 block_handle, u32 expected_gen, Volume& v, u8* scra
         return false;
     }
 
-    const GeometryStatus geom = CheckGeometry(v, kScratchBytes);
+    const GeometryStatus geom = CheckGeometry(v);
     if (geom != GeometryStatus::Ok)
     {
         if (fail_msg_out != nullptr)

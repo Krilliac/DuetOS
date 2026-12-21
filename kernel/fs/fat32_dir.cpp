@@ -287,9 +287,9 @@ bool WalkDirChainFrom(const Volume& v, u32 first_cluster, u64 start_slot, DirVis
     // chain still going past that is corrupt (typically a FAT cycle) and is
     // an ERROR: reporting it as a complete walk would make a lookup call an
     // existing name absent and a listing silently drop its tail.
-    const u32 bytes = v.sectors_per_cluster * v.bytes_per_sector;
-    if (bytes < 32 || bytes > kScratchBytes)
+    if (!ValidateGeometry(v))
         return false;
+    const u32 bytes = v.sectors_per_cluster * v.bytes_per_sector;
     const u64 max_steps = (u64(kMaxDirBytes) + bytes - 1) / bytes;
     // A resume slot (absolute 32-byte record ordinal) always follows an SFN
     // record, so no LFN run is pending at the start. FAT never compacts a
@@ -334,12 +334,23 @@ bool WalkDirChainFrom(const Volume& v, u32 first_cluster, u64 start_slot, DirVis
                         cluster);
             return false;
         }
-        if (!ReadCluster(v, cluster))
-            return false;
-
+        // The cluster is loaded one scratch-sized piece at a time:
+        // `loaded_from` is the cluster offset of scratch[0], and records up to
+        // `loaded_to` are in the buffer. Pieces start on a scratch boundary,
+        // so a 32-byte record never straddles two of them.
+        u32 loaded_from = 0;
+        u32 loaded_to = 0;
         for (u32 off = (step == skip) ? first_off : 0; off + 32 <= bytes; off += 32)
         {
-            const u8* e = scratch + off;
+            if (off >= loaded_to)
+            {
+                ClusterPiece piece{};
+                loaded_from = off - off % kScratchBytes;
+                if (!ReadClusterPiece(v, cluster, loaded_from, bytes - loaded_from, &piece))
+                    return false;
+                loaded_to = loaded_from + piece.bytes;
+            }
+            const u8* e = scratch + (off - loaded_from);
             if (e[0] == 0x00)
             {
                 if (out_at_end != nullptr)

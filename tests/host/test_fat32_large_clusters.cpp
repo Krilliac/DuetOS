@@ -8,7 +8,9 @@
 // The disk is sparse (fat32_sparse_disk.h), so 16 GiB and larger volumes are
 // formatted and mounted for real. Contents are checked against an independent
 // reader of the on-disk format. Every transfer longer than the driver's
-// scratch is refused and counted (g_disk.bad_transfers).
+// scratch is refused and counted (g_disk.bad_transfers), and the scratch itself
+// is a heap block of exactly kScratchBytes, so under ASan any copy past its end
+// is a crash (inside the driver's own volume table it would go unnoticed).
 //
 // With an argument the test writes the image it built to that path:
 //   test_fat32_large_clusters <image> <GiB>
@@ -404,8 +406,9 @@ void FullDirectoryNeverGrowsPastTheLimit(u32 spc)
     EXPECT_TRUE(Fat32LookupPath(v, "BIG/F0065533.BIN", &e));
     EXPECT_TRUE(Fat32LookupPath(v, "BIG/F0000000.BIN", &e));
     EXPECT_EQ(RawVolume(g_disk.media).Chain(dir.first_cluster).size(), std::size_t{clusters});
-    // A freed slot is still usable.
-    EXPECT_TRUE(Fat32DeleteAtPath(v, "BIG/F0065533.BIN"));
+    // A freed slot is still usable (create looks for one in the first 64
+    // clusters of a directory).
+    EXPECT_TRUE(Fat32DeleteAtPath(v, "BIG/F0000000.BIN"));
     EXPECT_EQ(Fat32CreateAtPath(v, "BIG/ONEMORE.BIN", "x", 1), i64{1});
 }
 
@@ -427,6 +430,12 @@ void FormatAcceptsOnlyWhatMounts()
     g_disk.sector_bytes = 4096u;
     EXPECT_FALSE(Fat32Format(0, 2u * kGiB));
     EXPECT_EQ(g_disk.write_calls, u64{0});
+}
+
+u8* HeapScratch(const Volume*)
+{
+    static u8* const buf = static_cast<u8*>(std::malloc(internal::kScratchBytes));
+    return buf;
 }
 
 int DumpFor(const char* path, u64 gib)
@@ -452,6 +461,7 @@ int DumpFor(const char* path, u64 gib)
 
 int main(int argc, char** argv)
 {
+    internal::g_host_volume_ops.scratch = &HeapScratch;
     if (argc == 3)
         return DumpFor(argv[1], static_cast<u64>(std::atoi(argv[2])));
     FormatAndUse(4u * kGiB, 8);        // 4 KiB clusters: the size that always worked

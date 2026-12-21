@@ -18960,3 +18960,12 @@ Rejected:
 - Keeping the H:4 `0x04` prefix inside `hci_rust`: forced `hci.cpp` to duplicate event parsing because `btusb` and `BtUartHciLink` both deliver transport-stripped event buffers.
 - Leaving `BtUartHciLink` without shared PB START+CONT ACL reassembly: fragmented LE L2CAP PDUs (SMP Public Key, GATT Read Blob) over UART would misroute differently from `btusb`.
 - Registering a stubbed `ath9k_htc` `WirelessDevice` whose `Up` op returns `Unsupported`: would advertise a non-functional interface instead of tracking the HTC/WMI slice honestly in the Roadmap.
+
+### FAT32 clusters over 4 KiB are moved in scratch-sized pieces (2026-12-21, a-fat32)
+
+`Fat32Format` chose 8 to 32 KiB clusters above 8 GiB while the mount path refused a cluster larger than its 4 KiB scratch, so the installer erased such a disk and then failed. Volumes with clusters up to 64 KiB now mount. All cluster contents go through `NextClusterPiece` (`fat32_geometry.h`), whose result cannot exceed the 4 KiB scratch; the three hand-written "whole cluster" copies in append, in-place write and offset write became one helper, `StoreInCluster`. `Fat32Format` runs the mount path's geometry check before its first write.
+
+Rejected:
+- A 64 KiB scratch per volume: 1 MiB of static memory for 16 slots, and a one-byte update would read and write 64 KiB. The piece loop touches only the sectors involved.
+- Capping the formatter at 4 KiB clusters: hides the installer failure, but FAT32 media formatted elsewhere stay unreadable and the FAT grows to 16 MiB per 16 GiB.
+- Letting a directory grow to the 64-cluster search bound: past 2 MiB every walk fails (FAT limit), which would hide all of its entries.

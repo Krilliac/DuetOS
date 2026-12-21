@@ -298,14 +298,56 @@ each row above (the run-reservation row through create only, not mkdir or
 rename), and for the reserved gate with `/boot` records planted past the
 64th cluster of `/boot` and of the root.
 
+## Cluster size
+
+Clusters from 512 bytes to 64 KiB are supported. `Fat32Format` picks 512
+bytes up to 260 MiB, 4 KiB up to 8 GiB, 8 KiB up to 16 GiB, 16 KiB up to
+32 GiB and 32 KiB above that, like Windows and mkfs.fat.
+
+The per-volume scratch is 4 KiB (`kScratchBytes`): one sector always fits, a
+cluster may not. **Never move cluster contents by `sectors_per_cluster`.**
+Every path that touches them takes `ClusterPiece`s, which cannot be larger
+than the scratch by construction (`NextClusterPiece`, `fat32_geometry.h`):
+
+| Path | Helper |
+|---|---|
+| `Fat32ReadFile`, `Fat32ReadAt`, `Fat32ReadFileStream`, `WalkDirChainFrom`, `SystemVolumeLookupRootFile` | `ReadClusterPiece` (reads only the sectors asked for) |
+| create, append, `Fat32WriteInPlace`, `Fat32WriteAtPath` | `StoreInCluster` |
+| new file / directory clusters | `ZeroCluster` |
+| FAT links, directory records, the clean bit | one sector at a time |
+
+Until 2026-12 the mount path refused any cluster over 4 KiB while the
+formatter already chose larger ones, so an install to a disk over about
+8.5 GiB erased the disk and then stopped with `SystemFormatFailed`.
+`Fat32Format` now applies the mount path's own geometry check before its first
+write and refuses a device whose sector size is not 512 bytes (GAP: 4Kn
+disks), so it never destroys a disk it cannot use.
+
+A directory holds at most 65536 records (2 MiB): 512 clusters of 4 KiB, but
+only 64 of 32 KiB or 32 of 64 KiB. `ReserveRunInDir` reports a directory of
+that size full instead of growing it, because every walk of a longer one
+fails and would hide all of its entries. The strict root lookup stops after 64
+clusters or 2 MiB, whichever is less.
+
+GAP: `AllocateFreeCluster` looks at the first 1,000,000 clusters only
+(`kFat32AllocScanHardCap`), so a volume with more reports "full" early (about
+3.8 GiB in on an 8 GiB volume with 4 KiB clusters).
+
+Host test: `test_fat32_large_clusters` formats, mounts and uses sparse 4, 16,
+20 and 64 GiB disks (4 to 64 KiB clusters) and checks the result with its own
+reader of the format; its scratch is a 4 KiB heap block, so ASan traps any
+overrun. `test_fat32_geometry` walks `NextClusterPiece` over every sector and
+cluster size. `tools/test/installer-uefi-boot-smoke.sh` installs to a sparse
+20 GiB disk.
+
 ## Geometry Validation & Foreign-FAT Read-Only Interop Mount
 
 Every FAT32 volume-building and I/O path validates BPB geometry through the
 freestanding `ValidateGeometry` predicate in
 [`kernel/fs/fat32_geometry.h`](../../kernel/fs/fat32_geometry.h):
 
-- `bytes_per_sector` is a power of two `>= 512` and matches the underlying block device's native sector size.
-- `sectors_per_cluster` is a nonzero power of two and `bytes_per_sector * sectors_per_cluster <= sizeof(g_scratch)` (checked in 64-bit arithmetic to prevent 32-bit wraparound).
+- `bytes_per_sector` is a power of two in `[512, 4096]` (`kMaxSectorBytes`) and matches the underlying block device's native sector size.
+- `sectors_per_cluster` is a nonzero power of two and `bytes_per_sector * sectors_per_cluster <= 65536` (`kMaxClusterBytes`, checked in 64-bit arithmetic to prevent 32-bit wraparound). See [Cluster size](#cluster-size).
 - `reserved_sectors >= 1`, `num_fats >= 1`, `fat_size_sectors >= 1`, `root_cluster >= 2`.
 - `reserved_sectors + num_fats * fat_size_sectors` fits in `u32` (`ComputeDataStartSector`) and equals `data_start_sector`.
 - `total_sectors >= data_start_sector` (prevents `u32` underflow in cluster-count math).
@@ -508,7 +550,7 @@ data clusters (`GeometryStatus::TooManyClusters`: cluster numbers are
 28-bit), dirent first clusters are masked to 28 bits, and the scan fails
 closed (incomplete) on any first cluster past its 256 windows. Clusters past
 the BPB-declared volume (but possibly still on the device) are never read
-as directory or file data (`ReadCluster`, the scan's walk: incomplete), and
+as directory or file data (`ClusterPieceAt`, the scan's walk: incomplete), and
 a FAT entry past the first FAT copy is never read (a chain walk reports
 it as an I/O error, see [Cluster Walking](#cluster-walking)). A rename whose source and destination share a chain
 but differ is refused. Whether Windows / Linux honour the clean bit is

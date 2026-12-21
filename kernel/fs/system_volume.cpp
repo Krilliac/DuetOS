@@ -315,13 +315,14 @@ namespace
 // long-name rules), but only a real 0x00
 // end-of-directory slot or a real on-disk end-of-chain marker means
 // "the whole directory was read". All of it runs under Fat32VolumeGuard
-// and reuses the volume scratch: a cluster is scanned to the end before the
-// FAT sector for its link is read into the same buffer.
+// and reuses the volume scratch: a cluster is scanned to the end, one
+// scratch-sized piece at a time, before the FAT sector for its link is read
+// into the same buffer.
 
-// A conservative cap, tighter than WalkDirChain's 2 MiB bound at every
-// supported cluster size (64 clusters of at most 4 KiB is at most 256 KiB):
-// a root longer than this is Error, not Absent, even though Fat32LookupPath
-// can still resolve the same name (fails closed here).
+// A conservative cap, never past the 2 MiB a FAT directory may hold and
+// tighter than that for clusters under 32 KiB: a root longer than this is
+// Error, not Absent, even though Fat32LookupPath may still resolve the same
+// name (fails closed here).
 constexpr u32 kRootChainMaxClusters = 64;
 
 enum class RootLink : u8
@@ -432,13 +433,14 @@ enum class RootScan : u8
     Found,    // *match filled
 };
 
-// Scan the cluster ReadCluster just loaded into the volume scratch.
-RootScan ScanRootCluster(const fat32::Volume& v, u32 cluster, const char* want, LfnAccumulator& lfn,
-                         fat32::DirEntry* match)
+// Scan the piece ReadClusterPiece just loaded into the volume scratch. The
+// caller asks for pieces from offset 0 on, so each starts on a sector and
+// holds whole 32-byte records.
+RootScan ScanRootPiece(const fat32::Volume& v, const fat32::ClusterPiece& piece, const char* want, LfnAccumulator& lfn,
+                       fat32::DirEntry* match)
 {
-    const u8* const scratch = fat32::internal::VolumeScratch(&v);
-    const u32 bytes = v.sectors_per_cluster * v.bytes_per_sector;
-    for (u32 off = 0; off + 32 <= bytes; off += 32)
+    const u8* const scratch = fat32::internal::VolumeScratch(&v) + piece.skip;
+    for (u32 off = 0; off + 32 <= piece.bytes; off += 32)
     {
         const u8* e = scratch + off;
         if (e[0] == 0x00)
@@ -465,9 +467,8 @@ RootScan ScanRootCluster(const fat32::Volume& v, u32 cluster, const char* want, 
         lfn.ApplyTo(e, decoded);
         if (!fat32::internal::NameIEqual(decoded.name, want))
             continue;
-        const u64 cluster_lba = u64(v.data_start_sector) + u64(cluster - 2) * u64(v.sectors_per_cluster);
         decoded.slot_pos =
-            fat32::internal::Fat32SlotPosition(v, cluster_lba + off / v.bytes_per_sector, off % v.bytes_per_sector);
+            fat32::internal::Fat32SlotPosition(v, piece.lba + off / v.bytes_per_sector, off % v.bytes_per_sector);
         decoded.slot_gen = fat32::internal::Fat32SlotGeneration(v, decoded.slot_pos);
         decoded.mount_incarnation = v.mount_incarnation;
         fat32::internal::CopyEntry(*match, decoded);
@@ -497,14 +498,24 @@ SystemFileLookup SystemVolumeLookupRootFile(const fat32::Volume* v, const char* 
     LfnAccumulator lfn{};
     fat32::DirEntry match{};
     u32 cluster = v->root_cluster;
-    for (u32 step = 0; step < kRootChainMaxClusters; ++step)
+    // A sector fits the 4 KiB scratch (ReadRootLink relies on it).
+    if (!fat32::ValidateGeometry(*v))
+        return SystemFileLookup::Error;
+    const u32 cluster_bytes = v->sectors_per_cluster * v->bytes_per_sector;
+    const u32 limit_clusters = fat32::internal::kMaxDirBytes / cluster_bytes;
+    const u32 max_clusters = (limit_clusters < kRootChainMaxClusters) ? limit_clusters : kRootChainMaxClusters;
+    for (u32 step = 0; step < max_clusters; ++step)
     {
-        // ReadCluster also validates the geometry (a sector fits the 4 KiB
-        // scratch, which ReadRootLink relies on) and rejects a cluster
-        // outside the volume.
-        if (!fat32::internal::ReadCluster(*v, cluster))
-            return SystemFileLookup::Error;
-        const RootScan scan = ScanRootCluster(*v, cluster, name, lfn, &match);
+        RootScan scan = RootScan::Continue;
+        for (u32 off = 0; off < cluster_bytes && scan == RootScan::Continue;)
+        {
+            // Rejects a cluster outside the volume.
+            fat32::ClusterPiece piece{};
+            if (!fat32::internal::ReadClusterPiece(*v, cluster, off, cluster_bytes - off, &piece))
+                return SystemFileLookup::Error;
+            scan = ScanRootPiece(*v, piece, name, lfn, &match);
+            off += piece.bytes;
+        }
         if (scan == RootScan::Found)
         {
             if ((match.attributes & fat32::internal::kAttrDirectory) != 0)

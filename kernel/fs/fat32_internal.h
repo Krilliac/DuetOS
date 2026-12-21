@@ -20,6 +20,7 @@
 
 #include "drivers/storage/block.h"
 #include "fs/fat32.h"
+#include "fs/fat32_geometry.h"
 #include "util/types.h"
 
 #ifdef DUETOS_HOST_TEST
@@ -37,8 +38,11 @@ inline constexpr u8 kAttrDirectory = 0x10;
 inline constexpr u8 kAttrLongName = 0x0F; // read_only | hidden | system | volume_id
 
 // Size of each per-volume (and mount-table) direct-mapped I/O scratch buffer.
-// Fits one 512 B..4 KiB sector or cluster (<= 4 KiB).
+// Fits one sector (512 B..4 KiB), NOT one cluster: clusters go up to
+// kMaxClusterBytes (64 KiB), so their contents are moved with
+// ClusterPieceAt / ReadClusterPiece below, never by sectors_per_cluster.
 inline constexpr u32 kScratchBytes = 4096u;
+static_assert(kMaxSectorBytes <= kScratchBytes, "one sector must fit the I/O scratch");
 // FAT spec: at most 65536 x 32-byte records per directory.
 inline constexpr u32 kMaxDirBytes = 2u * 1024u * 1024u;
 inline constexpr u32 kInvalidVolumeSlot = kMaxVolumes;
@@ -145,7 +149,7 @@ inline u64 AtomicBumpNonZeroGen(u64* gen)
 // When fat32.cpp IS linked (e.g. test_fat32_concurrency_wave14.cpp), its static
 // registrar populates `g_host_volume_ops` so every call uses true per-volume
 // mutexes and per-volume scratch buffers with zero cross-volume serialization.
-extern u8 g_scratch[4096];
+extern u8 g_scratch[kScratchBytes];
 
 class Fat32Guard
 {
@@ -436,10 +440,32 @@ inline i32 VolumeBlockDiscard(const Volume& v, u64 lba, u32 count)
 #endif
 }
 
-// One-sector read into an explicit caller-provided direct-mapped buffer, and
-// one-cluster read into `VolumeScratch(&v)`.
+// One-sector read into an explicit caller-provided direct-mapped buffer.
 bool ReadSectorInto(u32 handle, u64 lba, u8* dst);
-bool ReadCluster(const Volume& v, u32 cluster);
+
+// The transfer for the bytes of data cluster `cluster` from `offset` on, at
+// most `want` of them and at most one scratch buffer (see NextClusterPiece).
+// False when the geometry is bad or the cluster lies outside the volume: a
+// chain link past the BPB-declared volume may still be on the device, and it
+// must never be read (and so never written back).
+inline bool ClusterPieceAt(const Volume& v, u32 cluster, u64 offset, u64 want, ClusterPiece* out)
+{
+    if (cluster < 2 || !ValidateGeometry(v))
+        return false;
+    if ((u64(v.total_sectors) - v.data_start_sector) / v.sectors_per_cluster + 2u <= cluster)
+        return false;
+    const u64 lba = u64(v.data_start_sector) + u64(cluster - 2) * v.sectors_per_cluster;
+    return NextClusterPiece(lba, v.bytes_per_sector, v.sectors_per_cluster * v.bytes_per_sector, offset, want,
+                            kScratchBytes, out);
+}
+
+// ClusterPieceAt, then read it into `VolumeScratch(&v)`: the wanted bytes are
+// at scratch[out->skip .. out->skip + out->bytes). Caller holds `v`'s guard.
+inline bool ReadClusterPiece(const Volume& v, u32 cluster, u64 offset, u64 want, ClusterPiece* out)
+{
+    return ClusterPieceAt(v, cluster, offset, want, out) &&
+           VolumeBlockRead(v, out->lba, out->sectors, VolumeScratch(&v)) == 0;
+}
 
 // Read the raw FAT entry for `cluster` (low 28 bits). Returns 0x0FFFFFFF on
 // an I/O error or an entry outside the first FAT copy, i.e. an error reads

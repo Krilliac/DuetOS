@@ -58,6 +58,13 @@ inline void StoreU32(u8* p, u32 v)
     p[3] = u8(v >> 24);
 }
 
+// total_sectors_32 is 32 bits wide: a volume on a partition past 2 TiB covers
+// its first 2 TiB.
+u32 TotalSectors32(u64 partition_sector_count)
+{
+    return (partition_sector_count > 0xFFFFFFFFull) ? 0xFFFFFFFFu : u32(partition_sector_count);
+}
+
 void BuildBootSector(u8 sec[kSectorSize], u32 sectors_per_cluster, u32 fat_size_sectors, u64 partition_sector_count)
 {
     for (u32 i = 0; i < kSectorSize; ++i)
@@ -87,7 +94,7 @@ void BuildBootSector(u8 sec[kSectorSize], u32 sectors_per_cluster, u32 fat_size_
     StoreU16(sec + 24, 63);               // sectors_per_track (legacy)
     StoreU16(sec + 26, 255);              // num_heads (legacy)
     StoreU32(sec + 28, 0);                // hidden_sectors
-    const u32 total32 = (partition_sector_count > 0xFFFFFFFFull) ? 0xFFFFFFFFu : u32(partition_sector_count);
+    const u32 total32 = TotalSectors32(partition_sector_count);
     StoreU32(sec + 32, total32); // total_sectors_32
     // FAT32 extended BPB.
     StoreU32(sec + 36, fat_size_sectors); // fat_size_32
@@ -175,6 +182,16 @@ bool Fat32FormatImpl(u32 block_handle, bool check_gen, u32 expected_generation, 
         return false;
     }
 
+    if (drivers::storage::BlockDeviceSectorSize(block_handle) != kSectorSize)
+    {
+        // GAP: lays out 512-byte logical sectors only - revisit when a 4Kn
+        // disk has to be formatted. The mount path refuses a BPB whose sector
+        // size differs from the device's, so writing one would only destroy
+        // the old contents.
+        core::Log(core::LogLevel::Warn, "fs/fat32", "Fat32Format: device sector size is not 512 bytes");
+        return false;
+    }
+
     const u8 spc = PickSectorsPerCluster(partition_sector_count);
     const u32 fat_size = ComputeFatSizeSectors(partition_sector_count, spc);
     const u32 fats_total_sectors = fat_size * kNumFats;
@@ -188,6 +205,27 @@ bool Fat32FormatImpl(u32 block_handle, bool check_gen, u32 expected_generation, 
     if (cluster_count < 65525)
     {
         core::Log(core::LogLevel::Warn, "fs/fat32", "Fat32Format: < 65525 clusters (Microsoft FAT32 floor)");
+        return false;
+    }
+
+    // Formatting destroys the old contents, so first prove that the driver will
+    // mount the result: the same check Fat32Probe applies to the BPB.
+    Geometry geom{};
+    geom.bytes_per_sector = kSectorSize;
+    geom.sectors_per_cluster = spc;
+    geom.reserved_sectors = kReservedSectors;
+    geom.num_fats = kNumFats;
+    geom.fat_size_sectors = fat_size;
+    geom.total_sectors = TotalSectors32(partition_sector_count);
+    geom.root_cluster = kRootCluster;
+    const GeometryStatus geom_status =
+        ComputeDataStartSector(kReservedSectors, kNumFats, fat_size, &geom.data_start_sector)
+            ? CheckGeometry(geom)
+            : GeometryStatus::DataStartOverflow;
+    if (geom_status != GeometryStatus::Ok)
+    {
+        core::LogWithString(core::LogLevel::Error, "fs/fat32", "Fat32Format: layout would not mount, disk not touched",
+                            "reason", GeometryStatusName(geom_status));
         return false;
     }
 

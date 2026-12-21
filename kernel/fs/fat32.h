@@ -421,9 +421,10 @@ i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
 /// Returning false stops the stream cleanly.
 using ReadChunkCb = bool (*)(const u8* data, u64 len, void* ctx);
 
-/// Stream a file's contents cluster-by-cluster, calling `cb` once
-/// per cluster with the valid byte count (trimmed to the file's
-/// size on the last cluster). Good for piping to the console or
+/// Stream a file's contents in order, calling `cb` with chunks of at
+/// most 4 KiB, each starting at a 4 KiB boundary of its cluster (one
+/// chunk per cluster when clusters are 4 KiB or smaller; the last one
+/// is trimmed to the file's size). Good for piping to the console or
 /// a network socket without needing to allocate a size-of-file
 /// buffer. Returns true on clean completion OR when cb stops the
 /// walk; false on I/O error.
