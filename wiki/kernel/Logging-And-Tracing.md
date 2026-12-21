@@ -146,6 +146,12 @@ module list omitted: DLL ledger busy` and carries an empty module
 list. Each build owns its write cursor, so the buffer cannot be
 overrun even by a build that bypassed the claim.
 
+A ring-3 program chooses its own RSP and RIP, so a dump of a ring-3
+frame (`CS.RPL == 3`) never copies supervisor memory: the stack and
+code windows read as zeros when they point into the kernel, and the
+`[task-kill]` path's `user-fault-rip` line reads its bytes through
+`CopyFromUser`. Kernel-mode dumps are unchanged.
+
 The shell `lastdump` reads the buffer back only through
 `ReadLastMinidump`, which copies the bytes under the same emit claim
 (IRQs off for the copy) and answers "busy" while a dump is being built

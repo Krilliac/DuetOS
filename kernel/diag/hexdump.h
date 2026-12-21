@@ -125,7 +125,16 @@ bool PlausibleKernelAddress(u64 va);
 /// Up to `kMaxInstructionDumpBytes`. If `addr` is not a plausible
 /// kernel address, emits a "<skipped>" line and returns. Use at crash
 /// time with `frame->rip` to see the literal opcode.
+///
+/// Only for an address the KERNEL chose or executed. A ring-3 frame's RIP
+/// is user-chosen (a jump to a kernel address faults with RIP = that
+/// address): use DumpUserInstructionBytes for it.
 void DumpInstructionBytes(const char* tag, u64 addr, u32 len);
+
+/// Same line for the RIP of a ring-3 frame. Reads through CopyFromUser, so
+/// only pages ring 3 itself may read are printed; a kernel address, a
+/// supervisor page or an unmapped one emits "<unreadable: not user memory>".
+void DumpUserInstructionBytes(const char* tag, u64 addr, u32 len);
 
 /// Multi-line hex + ASCII dump, 16 bytes per line:
 ///

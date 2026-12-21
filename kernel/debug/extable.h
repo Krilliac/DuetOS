@@ -70,8 +70,9 @@ struct ExtableEntry
 
 /// Register a (start, end, fixup) triple with no associated
 /// fault domain. Returns false if the table is full or the input
-/// is malformed (start >= end, fixup_rip == 0). Safe to call from
-/// any context that isn't already the trap handler.
+/// is malformed (start >= end, fixup_rip == 0). Safe against
+/// concurrent lookups on any CPU; registrations themselves run from
+/// init code, one at a time.
 bool KernelExtableRegister(u64 rip_start, u64 rip_end, u64 fixup_rip, const char* tag);
 
 /// Same as `KernelExtableRegister`, plus binds the row to a
@@ -90,8 +91,8 @@ u64 KernelExtableFindFixup(u64 rip);
 
 /// Trap-handler hook (richer): same lookup as `FindFixup`, but
 /// returns the full entry pointer so the caller can also read
-/// the attached `domain_id`. Returns nullptr on miss. Same
-/// re-entry guard as `FindFixup`.
+/// the attached `domain_id`. Returns nullptr on miss. Lock-free
+/// and stateless: any number of CPUs may look up at once.
 const ExtableEntry* KernelExtableFindEntry(u64 rip);
 
 /// Entry-count snapshot for diagnostics. Not safe to read
