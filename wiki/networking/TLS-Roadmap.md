@@ -168,7 +168,7 @@ documents the shipped client and its known limits.
 | Need | Have |
 | --- | --- |
 | SHA-256 / SHA-384 / SHA-512 / HMAC | `kernel/crypto/sha256.h`, `sha384.{h,cpp}`, `sha512.{h,cpp}`, `hmac.h` |
-| AES-128-GCM AEAD | `kernel/crypto/aes_gcm.{h,cpp}` — constant-time: bitsliced AES S-box, branchless GHASH; AAD and data each capped at 2^31 bytes |
+| AES-128-GCM AEAD | `kernel/crypto/aes_gcm.{h,cpp}` — constant-time: bitsliced AES S-box, GHASH by masked 64-bit multiplication (`kernel/crypto/ghash.h`; host test `ghash_ct` holds it to the published vectors, the former bit-by-bit code, and 5x its speed). AES itself, one block at a time, is now nearly all of the cost; AAD and data each capped at 2^31 bytes |
 | TLS PRF (P_SHA256) | `net::tls::TlsPrfSha256` |
 | RSA PKCS#1 v1.5 & RSASSA-PSS verify | `kernel/crypto/rsa.{h,cpp}` (SHA-256 / SHA-384 / SHA-512) |
 | BigInt (4096-bit) | `kernel/crypto/bigint.{h,cpp}` |
