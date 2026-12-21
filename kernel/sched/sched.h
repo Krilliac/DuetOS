@@ -1021,6 +1021,12 @@ void SchedWakeIdleSelfTest();
 /// Same context and verdict rules; `[sched-tickpass-selftest]`.
 void SchedTickPassSelfTest();
 
+/// Boot self-test: a task that polls with SchedYield on an idle machine rests
+/// between two looks, and does not hop to another idle CPU on every yield.
+/// Same context and verdict rules; `[sched-yieldrest-selftest]`, SKIPs below
+/// 3 CPUs.
+void SchedYieldRestSelfTest();
+
 /// Verifies the MWAIT-idle feature gate: the cached MONITOR
 /// feature bit must agree with a fresh CPUID.1:ECX[3], and
 /// CpuInfo must be initialised. Emits one

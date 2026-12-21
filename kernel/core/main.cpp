@@ -990,6 +990,13 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
                                                   duetos::sched::SchedTickPassSelfTest();
                                                   return duetos::core::Result<void>{};
                                               });
+        // A yielding task rests on its CPU instead of hopping between idle ones.
+        duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "sched-yieldrest-selftest",
+                                              []()
+                                              {
+                                                  duetos::sched::SchedYieldRestSelfTest();
+                                                  return duetos::core::Result<void>{};
+                                              });
         // MWAIT-idle feature-gate test. PASSes on every guest
         // (reports mwait vs hlt-fallback) — a real green signal.
         duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Userland, "idle-power-selftest",

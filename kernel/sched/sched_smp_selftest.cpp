@@ -415,4 +415,115 @@ void SchedTickPassSelfTest()
     arch::SerialWrite("\n");
 }
 
+namespace
+{
+
+struct YieldRestState
+{
+    u64 yields;
+    u64 cpu_changes; // yields that came back on another CPU
+};
+constinit YieldRestState g_yield_rest = {};
+
+void YieldUntilStopped(void*)
+{
+    u32 cpu_id = cpu::CurrentCpuIdOrBsp();
+    while (__atomic_load_n(&g_smp_test.stop, __ATOMIC_ACQUIRE) == 0)
+    {
+        SchedYield();
+        const u32 now = cpu::CurrentCpuIdOrBsp();
+        __atomic_fetch_add(&g_yield_rest.yields, 1u, __ATOMIC_RELAXED);
+        if (now != cpu_id)
+        {
+            __atomic_fetch_add(&g_yield_rest.cpu_changes, 1u, __ATOMIC_RELAXED);
+        }
+        cpu_id = now;
+    }
+    __atomic_fetch_sub(&g_smp_test.live, 1u, __ATOMIC_RELEASE);
+    SchedExit();
+}
+
+// Ticks of all CPUs together, and how many of them were idle.
+void SumTicks(u64* total, u64* idle)
+{
+    *total = 0;
+    *idle = 0;
+    for (u32 id = 0; id < acpi::kMaxCpus; ++id)
+    {
+        u64 t = 0;
+        u64 i = 0;
+        if (SchedStatsReadCpu(id, &t, &i))
+        {
+            *total += t;
+            *idle += i;
+        }
+    }
+}
+
+} // namespace
+
+void SchedYieldRestSelfTest()
+{
+    u32 cpus = 0;
+    for (u32 id = 0; id < acpi::kMaxCpus; ++id)
+    {
+        cpus += CpuOnline(id) ? 1u : 0u;
+    }
+    if (cpus < 3)
+    {
+        arch::SerialWrite("[sched-yieldrest-selftest] SKIP (needs 3 CPUs)\n");
+        return;
+    }
+    __atomic_fetch_add(&g_smp_test.live, 1u, __ATOMIC_RELAXED);
+    if (!SchedCreate(&YieldUntilStopped, nullptr, "yieldtest").created)
+    {
+        __atomic_fetch_sub(&g_smp_test.live, 1u, __ATOMIC_RELAXED);
+        arch::SerialWrite("[sched-yieldrest-selftest] SKIP (could not start the worker)\n");
+        return;
+    }
+
+    // Other boot work can keep the CPUs busy, and then a yield has nowhere to
+    // bounce to: look for a window in which most of the machine was idle.
+    constexpr u32 kWindow = 50;
+    constexpr u32 kWindowsMax = 8;
+    bool quiet = false;
+    u64 yields = 0;
+    u64 changes = 0;
+    for (u32 w = 0; w < kWindowsMax && !quiet; ++w)
+    {
+        u64 total0 = 0;
+        u64 idle0 = 0;
+        u64 total1 = 0;
+        u64 idle1 = 0;
+        const u64 yields0 = __atomic_load_n(&g_yield_rest.yields, __ATOMIC_RELAXED);
+        const u64 changes0 = __atomic_load_n(&g_yield_rest.cpu_changes, __ATOMIC_RELAXED);
+        SumTicks(&total0, &idle0);
+        SchedSleepTicks(kWindow);
+        SumTicks(&total1, &idle1);
+        yields = __atomic_load_n(&g_yield_rest.yields, __ATOMIC_RELAXED) - yields0;
+        changes = __atomic_load_n(&g_yield_rest.cpu_changes, __ATOMIC_RELAXED) - changes0;
+        quiet = (idle1 - idle0) * 10 >= (total1 - total0) * 6;
+    }
+    StopWorkers();
+    if (!quiet)
+    {
+        arch::SerialWrite("[sched-yieldrest-selftest] SKIP (the CPUs have other work)\n");
+        return;
+    }
+
+    // After a yield the CPU rests, and the task goes on when some CPU next
+    // enters the scheduler: at a tick, or when other work wakes that CPU. Four
+    // times the ticks leaves room for the second kind.
+    const u64 limit = 4u * kWindow * cpus;
+    const bool ok = yields != 0 && yields <= limit && changes * 4 <= yields * 3;
+    arch::SerialLineGuard line;
+    arch::SerialWrite(ok ? "[sched-yieldrest-selftest] PASS" : "[sched-yieldrest-selftest] FAIL");
+    WriteField(" ticks=", kWindow);
+    WriteField(" cpus=", cpus);
+    WriteField(" yields=", yields);
+    WriteField(" limit=", limit);
+    WriteField(" cpu_changes=", changes);
+    arch::SerialWrite("\n");
+}
+
 } // namespace duetos::sched
