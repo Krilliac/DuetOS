@@ -203,7 +203,7 @@ void KFree(void* ptr)
 
 namespace duetos::env
 {
-const ShieldConfig& ShieldConfigGet()
+ShieldConfig ShieldConfigGet()
 {
     return g_shield_cfg;
 }
