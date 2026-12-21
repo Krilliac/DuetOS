@@ -20,7 +20,9 @@
 #include "fs/system_reserved.h"
 #include "mm/kheap.h"
 #include "net/cookies.h"
+#include "net/dns_retry.h"
 #include "net/http.h"
+#include "net/http_content.h"
 #include "net/http_pool.h"
 #include "net/socket.h"
 #include "net/stack.h"
@@ -29,11 +31,11 @@
 #include "net/x509_verify.h"
 #include "sched/sched.h"
 #include "time/timekeeper.h"
-#include "util/deflate.h"
 #include "util/string.h"
 #include "apps/browser/assistant_backend.h"
 #include "apps/browser/dock_surface.h"
 #include "apps/browser/favicon.h"
+#include "apps/browser/fetch_policy.h"
 #include "apps/browser/omnibox.h"
 #include "apps/browser/omnibox_classify.h"
 #include "apps/browser/priv_exec.h"
@@ -2145,35 +2147,27 @@ bool ResolveHost(const char* host, net::Ipv4Address* out)
     // Receipt-bearing query (D-S7): the receipt-less pair read whichever DNS
     // query was latest, so a concurrent resolver (a ring-3 kSockOpResolveA,
     // the shell, TLS revocation) could hand this fetch its answer. A
-    // superseded receipt never completes; re-issue it, at most
-    // kMaxDnsAttempts times, inside the same 5-second budget.
-    constexpr u32 kMaxDnsAttempts = 3;
-    constexpr u32 kDnsBudgetTicks = 500;
-    constexpr u32 kDnsRetryIntervalTicks = 120;
+    // superseded receipt never completes; net/dns_retry.h decides when to
+    // re-issue it, when to re-send a lost datagram and when to give up.
     net::DnsQueryReceipt receipt = net::kInvalidDnsQueryReceipt;
     if (!net::NetDnsQueryA(iface_index, config.dns, host, &receipt))
         return false;
-    u32 attempts = 1;
-    u32 ticks_since_send = 0;
-    for (u32 i = 0; i < kDnsBudgetTicks; ++i)
+    net::DnsRetryState retry{};
+    for (;;)
     {
         sched::SchedSleepTicks(1);
-        ++ticks_since_send;
         const net::DnsResult r = net::NetDnsResultRead(receipt);
         if (r.resolved)
         {
             *out = r.ip;
             return true;
         }
-        if (r.superseded || (ticks_since_send >= kDnsRetryIntervalTicks && attempts < kMaxDnsAttempts))
-        {
-            if (attempts >= kMaxDnsAttempts || !net::NetDnsQueryA(iface_index, config.dns, host, &receipt))
-                return false;
-            ++attempts;
-            ticks_since_send = 0;
-        }
+        const net::DnsRetryStep step = net::DnsRetryTick(net::kDnsRetryBrowser, retry, r.superseded);
+        if (step == net::DnsRetryStep::GiveUp)
+            return false;
+        if (step == net::DnsRetryStep::Resend && !net::NetDnsQueryA(iface_index, config.dns, host, &receipt))
+            return false;
     }
-    return false;
 }
 
 // ---------------------------------------------------------------
@@ -2789,94 +2783,6 @@ bool BrowserDiscardOverflowSink(const u8*, u32 len, void* ctx)
         return false;
     ds->discarded += static_cast<u64>(len);
     return ds->discarded <= DiscardSinkCtx::kMaxDiscardBytes;
-}
-
-// Decompress a gzip (RFC 1952) or deflate (RFC 1950/1951) HTTP response body
-// into dst[0..dst_cap) using util::DeflateInflate. Returns true on success.
-bool DecompressHttpBody(const char* content_encoding, const u8* src, u32 src_len, u8* dst, u32 dst_cap, u32* out_len)
-{
-    if (content_encoding == nullptr || src == nullptr || dst == nullptr || out_len == nullptr || src_len == 0u ||
-        dst_cap == 0u)
-        return false;
-    *out_len = 0u;
-
-    if (StrEqI(content_encoding, "gzip") || StrEqI(content_encoding, "x-gzip"))
-    {
-        // RFC 1952: 10-byte header + deflate stream + 8-byte trailer (CRC32 + ISIZE).
-        if (src_len < 18u || src[0] != 0x1Fu || src[1] != 0x8Bu || src[2] != 0x08u)
-            return false;
-        const u8 flg = src[3];
-        if ((flg & 0xE0u) != 0u)
-            return false; // reserved flags set
-        u32 off = 10u;
-        const u32 body_end = src_len - 8u;
-        if ((flg & 0x04u) != 0u) // FEXTRA
-        {
-            if (off + 2u > body_end)
-                return false;
-            const u32 xlen = static_cast<u32>(src[off]) | (static_cast<u32>(src[off + 1u]) << 8);
-            off += 2u;
-            if (xlen > body_end - off)
-                return false;
-            off += xlen;
-        }
-        if ((flg & 0x08u) != 0u) // FNAME (NUL-terminated)
-        {
-            while (off < body_end && src[off] != 0u)
-                ++off;
-            if (off >= body_end)
-                return false;
-            ++off;
-        }
-        if ((flg & 0x10u) != 0u) // FCOMMENT (NUL-terminated)
-        {
-            while (off < body_end && src[off] != 0u)
-                ++off;
-            if (off >= body_end)
-                return false;
-            ++off;
-        }
-        if ((flg & 0x02u) != 0u) // FHCRC
-        {
-            if (off + 2u > body_end)
-                return false;
-            off += 2u;
-        }
-        if (off > body_end)
-            return false;
-        const auto res = duetos::util::DeflateInflate(src + off, body_end - off, dst, dst_cap);
-        if (!res.has_value())
-            return false;
-        *out_len = res.value();
-        return true;
-    }
-
-    if (StrEqI(content_encoding, "deflate"))
-    {
-        // RFC 1950 zlib wrapper (2-byte header + optional 4-byte FDICT + 4-byte Adler32)
-        // when valid, falling back to raw RFC 1951 DEFLATE for servers that omit zlib.
-        if (src_len >= 6u && (src[0] & 0x0Fu) == 8u && ((src[0] >> 4) & 0x0Fu) <= 7u &&
-            (((static_cast<u32>(src[0]) << 8) | src[1]) % 31u) == 0u)
-        {
-            const u32 off = ((src[1] & 0x20u) != 0u) ? 6u : 2u;
-            if (off + 4u <= src_len)
-            {
-                const auto zres = duetos::util::DeflateInflate(src + off, src_len - off - 4u, dst, dst_cap);
-                if (zres.has_value())
-                {
-                    *out_len = zres.value();
-                    return true;
-                }
-            }
-        }
-        const auto raw_res = duetos::util::DeflateInflate(src, src_len, dst, dst_cap);
-        if (!raw_res.has_value())
-            return false;
-        *out_len = raw_res.value();
-        return true;
-    }
-
-    return false;
 }
 
 // Set-Cookie hook: feed every response header value into the jar,
@@ -4605,7 +4511,7 @@ void DoFetch(const char* url_arg)
         if (inflated != nullptr)
         {
             u32 inflated_len = 0u;
-            if (DecompressHttpBody(content_enc, raw, got, inflated, fetch_cap, &inflated_len))
+            if (net::http::DecompressHttpBody(content_enc, raw, got, inflated, fetch_cap, &inflated_len))
             {
                 mm::KFree(raw);
                 raw = inflated;
@@ -4672,9 +4578,12 @@ void DoFetch(const char* url_arg)
     // SAVED to disk (raw bytes) instead of rendered. GAP: no resume,
     // no progress UI, no body-byte MIME sniffing — the decision is
     // header-driven only, and the body is capped at kHttpResponseCap.
-    if (ShouldDownload(content_type, content_disp))
+    const FetchBodyAction action =
+        DecideFetchBody(FetchBodyFacts{ShouldDownload(content_type, content_disp), code >= 200u && code < 300u,
+                                       truncated, /*undecodable=*/false});
+    if (action != FetchBodyAction::Render)
     {
-        if (!(code >= 200u && code < 300u))
+        if (action == FetchBodyAction::SkipDownloadStatus)
         {
             StatusSet("download skipped (non-2xx response)");
             SaveActiveTabRuntime(active_tab_id);
