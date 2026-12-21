@@ -110,6 +110,13 @@ u32 g_diag_registered = 0;
 u32 g_diag_unregistered = 0;
 u32 g_evt_recorded = 0;
 u32 g_acl_delivered = 0;
+u32 g_hid_unregisters = 0;
+u32 g_l2cap_drops = 0;
+bool g_host_attach_result = true;
+void (*g_on_host_attach)() = nullptr;
+std::mutex g_fake_host_mu;
+std::atomic<bool> g_detach_lock_host_mu{false};
+std::atomic<bool> g_in_host_detach{false};
 
 // Controlled RX pump harness (captures EvtRxEntry / AclRxEntry from SchedCreate
 // and tests parked RX TRBs across an equal-slot collision).
@@ -306,6 +313,12 @@ void MutexUnlock(Mutex* m)
     if (m != nullptr)
         HostMutexFor(m).unlock();
 }
+bool MutexTryLock(Mutex* m)
+{
+    if (m == nullptr)
+        return true;
+    return HostMutexFor(m).try_lock();
+}
 void SchedExemptCurrentFromHungTask() {}
 void SchedSleepTicks(u64)
 {
@@ -370,7 +383,10 @@ core::Result<void> BtHidRegisterLeKeyboard(u16, u16)
 {
     return {};
 }
-void BtHidUnregister(u16) {}
+void BtHidUnregister(u16)
+{
+    ++g_hid_unregisters;
+}
 void BtHidDeliverAcl(const u8*, u32)
 {
     ++g_acl_delivered;
@@ -390,11 +406,39 @@ u32 BtHidConnectionCount()
 {
     return 0;
 }
-bool BtHostAttach()
+std::atomic<u32> g_host_attaches{0};
+std::atomic<u32> g_host_detaches{0};
+
+bool BtHostAttach(const BtHciTransport& t)
 {
+    if (t.send_cmd == nullptr || t.send_acl == nullptr || t.set_rx_sinks == nullptr)
+        return false;
+    if (g_on_host_attach != nullptr)
+        g_on_host_attach();
+    if (!g_host_attach_result)
+        return false;
+    g_host_attaches.fetch_add(1u, std::memory_order_relaxed);
     return true;
 }
-void L2capMux::DropAclConnection(u16) {}
+void BtHostDetach(const BtHciTransport& t)
+{
+    if (g_detach_lock_host_mu.load(std::memory_order_acquire))
+    {
+        g_in_host_detach.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(g_fake_host_mu);
+        if (t.set_rx_sinks != nullptr)
+            t.set_rx_sinks(t.ctx, nullptr, nullptr);
+        g_host_detaches.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+    if (t.set_rx_sinks != nullptr)
+        t.set_rx_sinks(t.ctx, nullptr, nullptr);
+    g_host_detaches.fetch_add(1u, std::memory_order_relaxed);
+}
+void L2capMux::DropAclConnection(u16)
+{
+    ++g_l2cap_drops;
+}
 L2capMux& BtL2capGlobalMux()
 {
     static L2capMux mux;
@@ -951,7 +995,9 @@ void TestStaleTokenFailsClosedThenDetachRetires()
     EXPECT_FALSE(BtusbSendAcl(kAcl, sizeof(kAcl)));
     EXPECT_EQ(g_submits.size(), submits);
     // The detach for the bound incarnation retires everything.
+    const u32 detaches_before = duetos::net::bluetooth::g_host_detaches.load();
     EXPECT_TRUE(BtusbDetachDevice(bound, /*dma_released=*/true));
+    EXPECT_EQ(duetos::net::bluetooth::g_host_detaches.load(), detaches_before + 1u);
     EXPECT_FALSE(BtusbStatsRead().online);
     EXPECT_EQ(FramesInUse(), 0u);
     EXPECT_EQ(g_sink_clears, 1u);
@@ -1605,6 +1651,117 @@ void TestHciCmdSyncEventLimitFiresProbe()
     EXPECT_EQ(FramesInUse(), base);
 }
 
+void TestRefusedHostAttachStaysOfflineAndBlocksCrossAdapterHijack()
+{
+    const u32 base = FramesInUse();
+    const u64 tok = g_token.load() + 1u;
+    g_token.store(tok);
+
+    const u32 sinks_before = g_sink_sets;
+    const u32 clears_before = g_sink_clears;
+    const u32 acl_before = g_acl_delivered;
+    const u32 unreg_before = g_hid_unregisters;
+    const u32 drops_before = g_l2cap_drops;
+
+    // Simulate RX pumps running inside the window where BringUp has opened
+    // g_gate and BtHostAttach is about to refuse btusb (e.g. btuart already
+    // owns bt_host): neither ACL nor Disconnection_Complete may reach the
+    // global HID/L2CAP tables belonging to the active controller.
+    g_on_host_attach = []()
+    {
+        BtusbDeliverAclPacket(kAcl, sizeof(kAcl));
+        if (g_bt_evt_entry != nullptr)
+        {
+            g_rx_phase = RxHarnessPhase::ParkFirstSubmit;
+            g_rx_collision_token = 0u;
+            g_rx_parked_trb = 0u;
+            g_rx_parked_buf_phys = 0u;
+            g_rx_submits = 0u;
+            g_rx_poll_matched_parked = false;
+            g_rx_payload = {0x05u, 0x04u, 0x00u, 0x40u, 0x00u, 0x13u}; // Disconnection_Complete(handle=0x0040)
+            try
+            {
+                g_bt_evt_entry(nullptr);
+            }
+            catch (const StopRxPump&)
+            {
+            }
+            g_rx_phase = RxHarnessPhase::Off;
+        }
+    };
+    g_host_attach_result = false;
+    const bool probed = BtusbProbe();
+    g_host_attach_result = true;
+    g_on_host_attach = nullptr;
+
+    EXPECT_FALSE(probed);
+    EXPECT_FALSE(BtusbStatsRead().online);
+    EXPECT_EQ(g_sink_sets, sinks_before);
+    EXPECT_EQ(g_sink_clears, clears_before);
+    EXPECT_EQ(g_acl_delivered, acl_before);
+    EXPECT_EQ(g_hid_unregisters, unreg_before);
+    EXPECT_EQ(g_l2cap_drops, drops_before);
+
+    // Direct ACL delivery after a refused probe must also drop without touching HID.
+    BtusbDeliverAclPacket(kAcl, sizeof(kAcl));
+    EXPECT_EQ(g_acl_delivered, acl_before);
+
+    // Reclaim quarantined DMA buffers from the refused bring-up.
+    EXPECT_FALSE(BtusbDetachDevice(tok, /*dma_released=*/true));
+    EXPECT_EQ(FramesInUse(), base);
+    EXPECT_EQ(g_bad_frees, 0u);
+}
+
+void TestDetachUnderInFlightTxDoesNotDeadlock()
+{
+    const u32 base = FramesInUse();
+    const u64 tok = g_token.load() + 1u;
+    g_token.store(tok);
+    EXPECT_TRUE(BtusbProbe());
+    EXPECT_EQ(FramesInUse(), base + 3u);
+
+    // Seed a pending bulk-OUT TRB so the next BtusbSendAcl parks inside
+    // XhciBulkPollByToken while holding g_gate.
+    g_complete_submits = false;
+    EXPECT_FALSE(BtusbSendAcl(kAcl, sizeof(kAcl)));
+    g_complete_submits = true;
+
+    const u32 diag_before = g_diag_unregistered;
+    g_block_poll.store(true, std::memory_order_release);
+    g_in_poll.store(false, std::memory_order_release);
+    g_in_host_detach.store(false, std::memory_order_release);
+    g_detach_lock_host_mu.store(true, std::memory_order_release);
+
+    // Simulate a bt_host TX thread holding bt_host::g_mu across BtusbSendAcl.
+    std::thread tx(
+        [&]()
+        {
+            std::lock_guard<std::mutex> lk(g_fake_host_mu);
+            (void)BtusbSendAcl(kAcl, sizeof(kAcl));
+        });
+    EXPECT_TRUE(WaitForFlag(g_in_poll));
+
+    // Concurrent USB detach holds g_life_mutex, times out drain, arms deferred
+    // reclaim, and calls BtHostDetach (which blocks on g_fake_host_mu).
+    bool detached = false;
+    std::thread detacher([&]() { detached = BtusbDetachDevice(tok, /*dma_released=*/true); });
+    EXPECT_TRUE(WaitForFlag(g_in_host_detach));
+
+    // Release TX: exiting g_gate triggers MaybeReapDeferredOnGateExit while
+    // holding g_fake_host_mu. Try-locking g_life_mutex avoids ABBA deadlock and
+    // BtusbDetachDevice reaps the retired buffers immediately after BtHostDetach.
+    g_block_poll.store(false, std::memory_order_release);
+    tx.join();
+    detacher.join();
+    g_detach_lock_host_mu.store(false, std::memory_order_release);
+
+    EXPECT_TRUE(detached);
+    EXPECT_FALSE(BtusbStatsRead().online);
+    EXPECT_EQ(FramesInUse(), base);
+    EXPECT_EQ(g_diag_unregistered, diag_before + 1u);
+    EXPECT_EQ(g_bad_frees, 0u);
+}
+
 } // namespace
 
 int main()
@@ -1623,5 +1780,7 @@ int main()
     TestScoTxLargePacketStreamsAcrossTicksOnAlt1();
     TestScoApplyAltFailurePreservesConcurrentRequest();
     TestHciCmdSyncEventLimitFiresProbe();
+    TestRefusedHostAttachStaysOfflineAndBlocksCrossAdapterHijack();
+    TestDetachUnderInFlightTxDoesNotDeadlock();
     return duetos_host_test::finish_main("btusb_lifecycle_w3sc2");
 }

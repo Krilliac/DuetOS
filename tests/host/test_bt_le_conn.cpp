@@ -283,10 +283,16 @@ void TestLifecycle()
     auto enc_fail = Evt(kEvtEncryptionChange, {0x06, 0x40, 0x00, 0x00});
     EXPECT_TRUE(m.HandleEvent(enc_fail.data(), static_cast<u32>(enc_fail.size())));
     EXPECT_FALSE(g_seen.enc_on);
-    EXPECT_TRUE(m.Find(0x0040)->encrypted); // a failed change does not clear state
+    EXPECT_FALSE(m.Find(0x0040)->encrypted); // fail-closed: encryption error clears state (gm:s28:00)
     auto refresh = Evt(kEvtEncryptionKeyRefreshComplete, {0x00, 0x40, 0x00});
     EXPECT_TRUE(m.HandleEvent(refresh.data(), static_cast<u32>(refresh.size())));
+    EXPECT_TRUE(m.Find(0x0040)->encrypted);
     EXPECT_EQ(g_seen.enc, 3);
+    auto refresh_fail = Evt(kEvtEncryptionKeyRefreshComplete, {0x06, 0x40, 0x00});
+    EXPECT_TRUE(m.HandleEvent(refresh_fail.data(), static_cast<u32>(refresh_fail.size())));
+    EXPECT_FALSE(g_seen.enc_on);
+    EXPECT_FALSE(m.Find(0x0040)->encrypted);
+    EXPECT_EQ(g_seen.enc, 4);
 
     // LTK request (peripheral role only) is negatively replied.
     g_cmds.clear();

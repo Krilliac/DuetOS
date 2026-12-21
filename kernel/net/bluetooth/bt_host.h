@@ -1,11 +1,13 @@
 #pragma once
 
+#include "net/bluetooth/hci_transport.h"
 #include "net/bluetooth/le_conn.h"
 #include "util/types.h"
 
 /*
- * DuetOS -- Bluetooth host glue. Connects the btusb transport (HCI
- * command / event / ACL hooks) to the pure protocol modules:
+ * DuetOS -- Bluetooth host glue. Connects one HCI transport
+ * (net/bluetooth/hci_transport.h: btusb, or a UART controller through
+ * net/bluetooth/btuart_link.h) to the pure protocol modules:
  *
  *   HCI events  -> LeConnManager (scan, connect, encryption), SspManager
  *                  (classic pairing answers), ScoManager (sync links)
@@ -37,9 +39,10 @@
  * "bt-host-timer" task ticks the SMP 30 s timer and the command watchdog
  * every 250 ms even when the controller is silent.
  *
- * Threading: every entry point (event pump task, ACL pump task, API
- * callers) serialises on one sleeping mutex; task context only, never
- * from IRQ context. Bonds are in memory only (no persistent key store).
+ * Threading: every entry point (transport RX tasks -- btusb event / ACL
+ * pumps or bt-uart-rx -- and API callers) serialises on one sleeping
+ * mutex; task context only, never from IRQ context. Bonds are in memory
+ * only (no persistent key store).
  */
 
 namespace duetos::net::bluetooth
@@ -66,9 +69,16 @@ struct BtHostStats
     u64 malformed_events;
 };
 
-/// Install hooks, configure the controller (event masks, SSP, SC host
-/// support, BD_ADDR read) and start active scanning. Idempotent.
-bool BtHostAttach();
+/// Attach `transport` (installs the RX sinks through it), configure the
+/// controller (event masks, SSP, SC host support, BD_ADDR read) and start
+/// active scanning. Idempotent for the same transport; a second, different
+/// transport is refused (false) while one is attached.
+bool BtHostAttach(const BtHciTransport& transport);
+/// Detach `transport` if it is the attached one: drop every link, reset
+/// protocol and HID authorization state (db:s17:00), clear the RX sinks,
+/// and allow the next BtHostAttach (any transport) to configure its
+/// controller from scratch.
+void BtHostDetach(const BtHciTransport& transport);
 bool BtHostStartScan(bool active);
 bool BtHostStopScan();
 bool BtHostConnect(const LeAddress& peer);

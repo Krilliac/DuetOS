@@ -101,6 +101,7 @@ set(DUETOS_AARCH64_NEUTRAL_SOURCES
     ${DUETOS_KERNEL_DIR}/util/soft_float.cpp
     ${DUETOS_KERNEL_DIR}/util/unicode.cpp
     ${DUETOS_KERNEL_DIR}/crypto/aes.cpp
+    ${DUETOS_KERNEL_DIR}/crypto/aes_ccm.cpp
     ${DUETOS_KERNEL_DIR}/crypto/aes_gcm.cpp
     ${DUETOS_KERNEL_DIR}/crypto/aes_keywrap.cpp
     ${DUETOS_KERNEL_DIR}/crypto/asn1.cpp

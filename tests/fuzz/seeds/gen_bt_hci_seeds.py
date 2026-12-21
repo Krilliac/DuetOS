@@ -22,7 +22,8 @@ import sys
 
 
 def hci_event(ev_code: int, params: bytes) -> bytes:
-    return bytes([0x04, ev_code, len(params)]) + params
+    # Transport-stripped HCI event (byte 0 = event_code, byte 1 = plen; no H4 0x04 prefix).
+    return bytes([ev_code, len(params)]) + params
 
 
 def acl_frame(handle: int, pb: int, bc: int, l2cap_cid: int, sdu: bytes,
@@ -44,7 +45,7 @@ def main() -> int:
     out_dir = sys.argv[1]
     os.makedirs(out_dir, exist_ok=True)
 
-    # Canonical HCI events (H4 0x04 prefix + event code + len + payload).
+    # Canonical transport-stripped HCI events (event code + len + payload; no H4 0x04 prefix).
     cmd_complete_ok = hci_event(
         0x0E,
         struct.pack("<BHB", 1, 0x0C03, 0x00),  # Reset complete, status=0
@@ -102,14 +103,13 @@ def main() -> int:
     )
 
     seeds = {
-        "00_cpp_hci_cmd_complete.bin": bytes([0]) + cmd_complete_ok[1:],
+        "00_cpp_hci_cmd_complete.bin": bytes([0]) + cmd_complete_ok,
         "01_rust_hci_event_adv.bin": bytes([1]) + le_meta_adv,
         "02_rust_cmd_complete.bin": bytes([2]) + cmd_complete_ok,
         "03_rust_cmd_status.bin": bytes([3]) + cmd_status,
         "04_rust_disconn.bin": bytes([4]) + disconn_complete,
-        "05_rust_le_meta.bin": bytes([5]) + le_meta_adv,
-        "06_rust_local_ver.bin": bytes([6]) + read_local_ver,
-        "07_rust_bd_addr.bin": bytes([7]) + read_bd_addr,
+        "06_rust_local_ver.bin": bytes([6]) + read_local_ver[5:],
+        "07_rust_bd_addr.bin": bytes([7]) + read_bd_addr[5:],
         "08_acl_le_notify.bin": bytes([8]) + acl_frame(0x0040, 2, 0, 0x0004, att_notify_a),
         "09_l2cap_att.bin": bytes([9]) + l2cap_att_notify,
         "10_le_att_report.bin": bytes([10, 0x2A, 0x00]) + att_notify_a,

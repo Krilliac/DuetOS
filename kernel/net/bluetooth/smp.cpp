@@ -940,6 +940,12 @@ bool SmpSession::StartLinkEncryption(const u8 key_spec[16], u16 ediv, const u8 r
 
 void SmpSession::OnEncryptionChanged(u8 status, bool enabled)
 {
+    if (state_ == SmpState::Paired || state_ == SmpState::KeyDistribution)
+    {
+        if (status != 0u || !enabled)
+            Fail(kSmpErrLocalEncryptionFailed, false);
+        return;
+    }
     if (state_ != SmpState::WaitEncryption)
         return;
     if (status != 0u || !enabled)

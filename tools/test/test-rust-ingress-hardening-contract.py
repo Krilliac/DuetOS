@@ -30,11 +30,6 @@ KNOWN_UNCALLED = {
     "duetos_acpi_parse_table_header",
     "duetos_exec_meta_pe_validate_prefix",
     "duetos_exfat_fat_chain_next",
-    "duetos_hci_parse_command_complete",
-    "duetos_hci_parse_command_status",
-    "duetos_hci_parse_disconnection_complete",
-    "duetos_hci_parse_event_packet",
-    "duetos_hci_parse_le_meta",
     "duetos_pci_caps_find_extended",
     "duetos_pci_caps_parse_extended_at",
     "duetos_pci_caps_parse_standard_at",
@@ -44,6 +39,8 @@ KNOWN_UNCALLED = {
 REMOVED_DEAD_EXPORTS = (
     "duetos_wifi80211_parse_eapol_key",  # EAPOL-Key is parsed in C++ eapol.cpp
     "duetos_parsers_tcp_walk_options",  # live path: duetos_parsers_tcp_parse_options
+    "duetos_hci_parse_le_meta",  # LE Meta subevents are parsed in C++ le_conn.cpp
+    "duetos_hci_parse_event_packet",  # replaced by transport-stripped duetos_hci_parse_event_header
 )
 
 
@@ -330,6 +327,8 @@ class RustIngressHardeningContract(unittest.TestCase):
             "kernel/net/wifi80211_rust/include/wifi80211_rust.h",
             "kernel/net/parsers_rust/src/lib.rs",
             "kernel/net/parsers_rust/include/parsers_rust.h",
+            "kernel/net/hci_rust/src/lib.rs",
+            "kernel/net/hci_rust/include/hci_rust.h",
         )
         for rel in code_surfaces:
             text = code_only((ROOT / rel).read_text(encoding="utf-8"))

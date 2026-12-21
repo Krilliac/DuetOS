@@ -3,7 +3,6 @@
 #include "arch/x86_64/timer.h"
 #include "drivers/input/hid_gamepad.h"
 #include "drivers/input/ps2mouse.h"
-#include "drivers/usb/btusb.h"
 #include "log/klog.h"
 #include "net/bluetooth/bt_host_policy.h"
 #include "net/bluetooth/gatt.h"
@@ -15,6 +14,7 @@
 #include "net/bluetooth/sco.h"
 #include "net/bluetooth/smp.h"
 #include "net/bluetooth/ssp.h"
+#include "net/hci_rust/include/hci_rust.h"
 #include "sched/sched.h"
 #include "sync/adaptive_mutex.h"
 #include "util/random.h"
@@ -53,8 +53,9 @@ struct HostState
 
 constinit sync::AdaptiveMutex g_mu{};
 constinit HostState g_host{};
-constinit HciCommandFlow g_cmd{}; // command queue + credits + lost-completion watchdog
-constinit LeAclFlow g_acl{};      // LE ACL buffer credits (Number Of Completed Packets)
+constinit BtHciTransport g_transport{}; // the one attached controller transport
+constinit HciCommandFlow g_cmd{};       // command queue + credits + lost-completion watchdog
+constinit LeAclFlow g_acl{};            // LE ACL buffer credits (Number Of Completed Packets)
 constinit bool g_timer_started = false;
 constinit LeConnManager g_le{};
 constinit L2capMux g_mux{};
@@ -83,7 +84,7 @@ u64 NowMs()
 
 bool CmdTransportSend(void*, const u8* cmd, u32 len)
 {
-    return drivers::usb::BtusbSendHciCommand(cmd, len);
+    return g_transport.send_cmd != nullptr && g_transport.send_cmd(g_transport.ctx, cmd, len);
 }
 
 // A command that will never complete (lost Command Complete / Status, or
@@ -118,7 +119,7 @@ bool QueueCommand(void*, const u8* cmd, u32 len)
 
 bool AclTransportSend(void*, const u8* pkt, u32 len)
 {
-    return drivers::usb::BtusbSendAcl(pkt, len);
+    return g_transport.send_acl != nullptr && g_transport.send_acl(g_transport.ctx, pkt, len);
 }
 
 // L2CAP mux TX: LeAclFlow fragments the B-frame to the controller's LE
@@ -207,12 +208,16 @@ void SmpComplete(void*, u16 handle, u8 status, const SmpBond* bond)
     if (status == kSmpErrLocalBondConflict)
     {
         KLOG_WARN_V(kSubsys, "bond conflict: weaker re-pair of a bonded identity refused, disconnecting", handle);
+        l->gatt_started = false;
+        (void)BtHidSetLinkAuthorized(handle, false);
         (void)g_le.Disconnect(handle, kHciReasonAuthFailure);
         return;
     }
     if (status != 0u)
     {
         KLOG_WARN_V(kSubsys, "LE pairing / encryption failed, reason", status);
+        l->gatt_started = false;
+        (void)BtHidSetLinkAuthorized(handle, false);
         (void)g_le.Disconnect(handle, kHciReasonAuthFailure);
         return;
     }
@@ -221,6 +226,7 @@ void SmpComplete(void*, u16 handle, u8 status, const SmpBond* bond)
         // Encrypted but neither MITM-authenticated nor user-approved: an
         // input device on this link could type into the system.
         KLOG_WARN_V(kSubsys, "LE link not authenticated or approved, refusing input device", handle);
+        l->gatt_started = false;
         (void)BtHidSetLinkAuthorized(handle, false);
         (void)g_le.Disconnect(handle, kHciReasonAuthFailure);
         return;
@@ -371,8 +377,20 @@ void OnDisconnected(void*, u16 handle, u8 reason)
 void OnEncryption(void*, u16 handle, u8 status, bool enabled)
 {
     HostLink* l = LinkFor(handle);
-    if (l != nullptr)
-        l->smp.OnEncryptionChanged(status, enabled);
+    if (l == nullptr)
+        return;
+    const bool was_trusted = (l->smp.State() == SmpState::Paired || l->gatt_started);
+    l->smp.OnEncryptionChanged(status, enabled);
+    if ((status != 0u || !enabled) && was_trusted)
+    {
+        // Fail closed immediately on encryption disable or failed key refresh
+        // (gm:s28:00): stop ATT/GATT, revoke HID authorization, and tear down
+        // the link even if SMP was no longer waiting for encryption.
+        l->gatt_started = false;
+        (void)BtHidSetLinkAuthorized(handle, false);
+        if (l->smp.State() != SmpState::Failed)
+            (void)g_le.Disconnect(handle, kHciReasonAuthFailure);
+    }
 }
 
 // ---- Classic SSP / SCO callbacks (run under g_mu) ---------------------------
@@ -422,18 +440,25 @@ constexpr u8 kEvtBrEdrConnectionComplete = 0x03u;
 
 void TrackClassicLink(const u8* evt, u32 len)
 {
-    const u32 plen = evt[1];
-    if (plen > len - 2u)
-        return;
-    const u8* p = evt + 2;
-    if (evt[0] == kEvtBrEdrConnectionComplete && plen >= 11u && p[0] == 0u && p[9] == kLinkTypeAcl)
+    if (evt[0] == kEvtBrEdrConnectionComplete)
     {
-        g_ssp.OnClassicConnected(static_cast<u16>((p[1] | (p[2] << 8)) & 0x0FFF), p + 3);
+        const u32 plen = evt[1];
+        if (plen > len - 2u)
+            return;
+        const u8* p = evt + 2;
+        if (plen >= 11u && p[0] == 0u && p[9] == kLinkTypeAcl)
+            g_ssp.OnClassicConnected(static_cast<u16>((p[1] | (p[2] << 8)) & 0x0FFF), p + 3);
+        return;
     }
-    else if (evt[0] == kEvtDisconnectionComplete && plen >= 4u && p[0] == 0u)
+    if (evt[0] != kEvtDisconnectionComplete)
+        return;
+    // Untrusted controller bytes: the Rust walker owns the bounds checks.
+    ::duetos::net::hci_rust::DuetosHciDisconnectionComplete dc{};
+    if (::duetos::net::hci_rust::duetos_hci_parse_disconnection_complete(evt, len, &dc) && dc.ok != 0 &&
+        dc.status == 0u)
     {
         // Untracked (LE / SCO) handles are ignored by the manager.
-        g_ssp.OnClassicDisconnected(static_cast<u16>((p[1] | (p[2] << 8)) & 0x0FFF));
+        g_ssp.OnClassicDisconnected(static_cast<u16>(dc.connection_handle & 0x0FFFu));
     }
 }
 
@@ -488,6 +513,9 @@ void HandleCommandFlow(const u8* evt, u32 len, u64 now)
         {
             for (u32 i = 0u; i < 6u; ++i)
                 g_host.local_addr[i] = a.bd_addr[i];
+            if (!g_host.have_local_addr)
+                KLOG_INFO_S(kSubsys, "controller BD_ADDR read over transport", "transport",
+                            g_transport.name != nullptr ? g_transport.name : "?");
             g_host.have_local_addr = true;
         }
     }
@@ -498,6 +526,11 @@ void EventHook(void*, const u8* evt, u32 len)
     if (evt == nullptr || len < 2u)
         return;
     Lock();
+    if (!g_host.attached)
+    {
+        Unlock();
+        return;
+    }
     const u64 now = NowMs();
     TickSessions(); // first: SMP stamps activity with the session clock
     HandleCommandFlow(evt, len, now);
@@ -512,6 +545,11 @@ void EventHook(void*, const u8* evt, u32 len)
 void AclIngress(void*, u16 acl_handle, const u8* pdu, u32 len)
 {
     Lock();
+    if (!g_host.attached)
+    {
+        Unlock();
+        return;
+    }
     TickSessions();
     (void)g_mux.HandleRxPdu(acl_handle, pdu, len);
     g_cmd.Tick(NowMs());
@@ -538,14 +576,25 @@ void HostTimerEntry(void*)
 
 } // namespace
 
-bool BtHostAttach()
+bool BtHostAttach(const BtHciTransport& transport)
 {
+    if (transport.send_cmd == nullptr || transport.send_acl == nullptr || transport.set_rx_sinks == nullptr)
+        return false;
     Lock();
     if (g_host.attached)
     {
+        // One controller at a time: a re-probe of the same transport is a
+        // no-op; a second controller is refused instead of silently taking
+        // over the bonds and links of the first.
+        const bool same = g_transport.send_cmd == transport.send_cmd && g_transport.ctx == transport.ctx;
+        const char* holder = g_transport.name;
         Unlock();
-        return true;
+        if (!same)
+            KLOG_WARN_S(kSubsys, "second HCI transport refused; host already attached", "transport",
+                        holder != nullptr ? holder : "?");
+        return same;
     }
+    g_transport = transport;
     g_host = {};
     g_host.autoconnect = BtDefaultAutoConnectPolicy();
     g_cmd.Init(CmdTransportSend, CmdFailed, nullptr, kHciCmdTimeoutMs);
@@ -597,15 +646,32 @@ bool BtHostAttach()
     ch.accept = nullptr; // no isochronous audio path: reject incoming SCO
     g_sco.Init(ch, ScoDefaultParams());
 
+    // Start every adapter incarnation with a fresh generation and zero
+    // inherited HID connections or link authorizations (db:s17:00), while
+    // keeping any transport ACL egress sink registered during bring-up.
+    BtHidResetAll(/*clear_acl_sink=*/false);
     BtHidInit();
     BtHidSetPointerSink(PointerSink, nullptr);
     BtHidSetGamepadSink(GamepadSink, nullptr);
     // Before any link exists: input flows only from links SmpComplete
     // authorized (authenticated or user-approved bond).
     BtHidSetRequireAuthorizedInput(true);
+    g_host.attached = true;
+    Unlock();
 
-    drivers::usb::BtusbSetHciEventHook(EventHook, nullptr);
-    drivers::usb::BtusbSetAclIngressHook(AclIngress, nullptr);
+    // Install RX sinks outside g_mu so transport upcall locks (e.g. btusb
+    // g_upcall_mutex) always order strictly before g_mu, and before any
+    // command is queued so the first Command Complete is routed.
+    transport.set_rx_sinks(transport.ctx, EventHook, AclIngress);
+
+    Lock();
+    if (!g_host.attached || g_transport.send_cmd != transport.send_cmd || g_transport.ctx != transport.ctx)
+    {
+        Unlock();
+        if (transport.set_rx_sinks != nullptr)
+            transport.set_rx_sinks(transport.ctx, nullptr, nullptr);
+        return false;
+    }
 
     u8 cmd[8];
     u32 n = HciBuildCmdWithParams(cmd, sizeof(cmd), kOgfInformational, kOcfReadBdAddr, nullptr, 0u);
@@ -619,7 +685,6 @@ bool BtHostAttach()
     ok = g_le.ConfigureController() && ok;
     ok = g_ssp.ConfigureController() && ok;
     ok = g_le.StartScan(/*active=*/true, 0x0060u, 0x0030u, /*filter_duplicates=*/true) && ok;
-    g_host.attached = true;
     const bool start_timer = !g_timer_started;
     g_timer_started = true;
     Unlock();
@@ -627,6 +692,38 @@ bool BtHostAttach()
         KLOG_WARN(kSubsys, "timer task not started: SMP / HCI timeouts only advance on HCI traffic");
     KLOG_INFO(kSubsys, ok ? "attached, scanning for HID devices" : "attached with command errors");
     return ok;
+}
+
+void BtHostDetach(const BtHciTransport& transport)
+{
+    Lock();
+    if (!g_host.attached || g_transport.send_cmd != transport.send_cmd || g_transport.ctx != transport.ctx)
+    {
+        Unlock();
+        return;
+    }
+    for (u32 i = 0u; i < kLeMaxConnections; ++i)
+    {
+        if (g_links[i].live)
+            OnDisconnected(nullptr, g_links[i].handle, kHciReasonRemoteUserTerminated);
+    }
+    g_le.Reset();
+    g_mux.Reset();
+    g_cmd.Init(CmdTransportSend, CmdFailed, nullptr, kHciCmdTimeoutMs);
+    g_acl.Init(AclTransportSend, nullptr);
+    g_smp_store.Clear();
+    SspHost empty_ssp{};
+    g_ssp.Init(empty_ssp, SspDefaultPolicy());
+    ScoHost empty_sco{};
+    g_sco.Init(empty_sco, ScoDefaultParams());
+    BtHidResetAll();
+    g_host.attached = false; // stops HostTimerEntry ticking
+    g_host.have_local_addr = false;
+    g_transport = {}; // CmdTransportSend / AclTransportSend now refuse
+    Unlock();
+    if (transport.set_rx_sinks != nullptr)
+        transport.set_rx_sinks(transport.ctx, nullptr, nullptr);
+    KLOG_INFO_S(kSubsys, "detached", "transport", transport.name != nullptr ? transport.name : "?");
 }
 
 bool BtHostStartScan(bool active)

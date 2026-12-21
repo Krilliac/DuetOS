@@ -1569,7 +1569,8 @@ void TestH6AndL1WirelessHardening()
         EXPECT_FALSE(gr.has_value());
         EXPECT_EQ(gr.error(), core::ErrorCode::BufferTooSmall);
 
-        auto wr = WNetifEncap(tk, mac, mac, false, 1, dummy, 0xFFFFFFFEu, out, sizeof(out), &out_len);
+        auto wr =
+            WNetifEncap(tk, WNetifCipher::Ccmp128, mac, mac, false, 1, dummy, 0xFFFFFFFEu, out, sizeof(out), &out_len);
         EXPECT_FALSE(wr.has_value());
         EXPECT_EQ(wr.error(), core::ErrorCode::Overflow);
     }

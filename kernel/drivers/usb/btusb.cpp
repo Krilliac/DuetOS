@@ -15,9 +15,11 @@
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
+#include "net/bluetooth/acl_ingress.h"
 #include "net/bluetooth/bt_host.h"
 #include "net/bluetooth/diag.h"
 #include "net/bluetooth/hci.h"
+#include "net/bluetooth/hci_transport.h"
 #include "net/bluetooth/hid.h"
 #include "net/bluetooth/l2cap.h"
 #include "sched/sched.h"
@@ -123,15 +125,11 @@ constexpr u32 kKnownBtusbDeviceCount = static_cast<u32>(sizeof(kKnownBtusbDevice
 
 // USB descriptor and Bluetooth class constants shared between the pure
 // descriptor parsers (host-testable) and the live kernel transport.
-constexpr u8 kDescTypeDevice = 0x01;
-constexpr u8 kDescTypeConfig = 0x02;
 constexpr u8 kDescTypeInterface = 0x04;
 constexpr u8 kDescTypeEndpoint = 0x05;
 
 // USB endpoint bmAttributes transfer-type field (bits 1:0).
 constexpr u8 kEpXferIsoch = 0x01;
-constexpr u8 kEpXferBulk = 0x02;
-constexpr u8 kEpXferInterrupt = 0x03;
 
 // Bluetooth primary / SCO interface identity (Vol 4 Part B §2.1).
 constexpr u8 kBtIfaceClass = 0xE0;
@@ -139,6 +137,11 @@ constexpr u8 kBtIfaceSubclass = 0x01;
 constexpr u8 kBtIfaceProtocol = 0x01;
 
 #if !defined(DUETOS_HOST_TEST)
+
+constexpr u8 kDescTypeDevice = 0x01;
+constexpr u8 kDescTypeConfig = 0x02;
+constexpr u8 kEpXferBulk = 0x02;
+constexpr u8 kEpXferInterrupt = 0x03;
 
 // EP0 request-type bytes (mirrors cdc_ecm.cpp's local set).
 constexpr u8 kReqTypeStandardIn = 0x80;  // dev->host | standard | device
@@ -205,6 +208,7 @@ struct BtusbState
     BtusbScoIface sco_iface;
     u32 diag_slot;
     bool diag_slot_valid;
+    bool host_attached;          // guarded by g_upcall_mutex; true only after BtHostAttach succeeds
     u32 buffers_pending_reclaim; // 1 while timed-out drain awaits last gate holder exit (SEQ_CST handoff)
     bool buffers_dma_released;   // controller dropped slot DMA for deferred buffers
     QuarantinedDma quarantined[kMaxQuarantinedBindings];
@@ -258,8 +262,10 @@ constinit ::duetos::sched::Mutex g_tx_mutex = {
     .owner = nullptr, .waiters = {}, .class_id = ::duetos::sync::kLockClassUnclassified};
 
 // Serialises the binding lifecycle (probe / bring-up vs the detach
-// callback). Lock order: g_life_mutex before g_upcall_mutex / g_tx_mutex /
-// g_sco_tx_mutex; detach never takes g_tx_mutex or g_sco_mutex.
+// callback). Lock order: g_life_mutex -> g_upcall_mutex -> bt_host::g_mu;
+// g_life_mutex also precedes g_tx_mutex / g_sco_tx_mutex; detach never takes
+// g_tx_mutex or g_sco_tx_mutex, and gate-exit reap only try-locks g_life_mutex
+// so a bt_host caller holding bt_host::g_mu can never ABBA-deadlock.
 constinit ::duetos::sched::Mutex g_life_mutex = {
     .owner = nullptr, .waiters = {}, .class_id = ::duetos::sync::kLockClassUnclassified};
 
@@ -305,26 +311,10 @@ struct ScoTxRing
 
 constinit ScoTxRing g_sco_tx_ring = {};
 
-// L2CAP reassembly for the ingress hook (Vol 4 Part E 5.4.2 PB flag).
-// LE controllers fragment at their ACL buffer size (often 27 bytes), so
-// an SMP Public Key (69-byte B-frame) or a large ATT PDU arrives in
-// pieces. One slot per live ACL handle; only the ACL RX pump task
-// touches these, so they need no lock.
-constexpr u32 kAclReasmSlots = 4u;
-constexpr u32 kAclReasmBytes = duetos::net::bluetooth::kL2capHeaderBytes + duetos::net::bluetooth::kL2capMaxMtu;
-
-struct AclReasm
-{
-    bool active;
-    u16 handle;
-    u32 want;
-    u32 have;
-    u64 last_use;
-    u8 buf[kAclReasmBytes];
-};
-
-constinit AclReasm g_reasm[kAclReasmSlots] = {};
-constinit u64 g_reasm_seq = 0;
+// L2CAP reassembly for the ingress hook (Vol 4 Part E 5.4.2 PB flag),
+// shared with BtUartHciLink via net/bluetooth/acl_ingress.h. Guarded by
+// g_upcall_mutex alongside the RX hook pointers.
+constinit duetos::net::bluetooth::BtAclReassembler g_acl_reasm = {};
 
 constexpr u16 kOcfLeCreateConnection = 0x000Du;
 
@@ -590,9 +580,15 @@ void ProcessHciEvent(const u8* buf, u32 len)
 
     // Host stack (LE connection manager, SMP, SSP, SCO) sees every event.
     // Serialised with SCO ingress callbacks via g_upcall_mutex.
+    bool dispatched_to_event_hook = false;
+    bool host_attached = false;
     ::duetos::sched::MutexLock(&g_upcall_mutex);
+    host_attached = g_state.host_attached;
     if (g_state.hci_event_hook != nullptr)
+    {
+        dispatched_to_event_hook = true;
         g_state.hci_event_hook(g_state.hci_event_ctx, buf, 2u + hdr.parameter_total_length);
+    }
     ::duetos::sched::MutexUnlock(&g_upcall_mutex);
 
     if (hdr.event_code == kEvtCommandComplete)
@@ -617,7 +613,7 @@ void ProcessHciEvent(const u8* buf, u32 len)
         return;
     }
 
-    if (hdr.event_code == kEvtDisconnectionComplete)
+    if (hdr.event_code == kEvtDisconnectionComplete && host_attached && !dispatched_to_event_hook)
     {
         // §7.7.5: [0]=status, [1..2]=connection_handle LE (12-bit), [3]=reason.
         if (hdr.parameter_total_length >= 4u && hdr.parameters != nullptr && hdr.parameters[0] == 0x00u)
@@ -1271,7 +1267,13 @@ void MaybeReapDeferredOnGateExit()
 {
     if (gate_detail::Load(g_state.buffers_pending_reclaim) == 0u)
         return;
-    ::duetos::sched::MutexLock(&g_life_mutex);
+    // Non-blocking: a bt_host caller exiting SendHciCommandGated / AclTxGated
+    // may hold bt_host::g_mu while BtusbDetachDevice holds g_life_mutex and
+    // waits on BtHostDetach -> bt_host::g_mu (lock order: g_life_mutex ->
+    // g_upcall_mutex -> bt_host::g_mu). Callers retry ReapRetiredBuffersLocked
+    // right after BtHostDetach (and pump loops retry every 10 ticks).
+    if (!::duetos::sched::MutexTryLock(&g_life_mutex))
+        return;
     ReapRetiredBuffersLocked();
     ::duetos::sched::MutexUnlock(&g_life_mutex);
 }
@@ -1290,7 +1292,19 @@ void RetireBinding(bool dma_released, bool gate_drained)
     g_sco_tx_ring.head = 0u;
     g_sco_tx_ring.count = 0u;
     ::duetos::sched::MutexUnlock(&g_sco_tx_mutex);
-    duetos::net::bluetooth::BtHidSetAclSink(nullptr);
+    ::duetos::sched::MutexLock(&g_upcall_mutex);
+    const bool was_host_attached = g_state.host_attached;
+    g_state.host_attached = false;
+    g_state.hci_event_hook = nullptr;
+    g_state.hci_event_ctx = nullptr;
+    g_state.acl_ingress_hook = nullptr;
+    g_state.acl_ingress_ctx = nullptr;
+    g_state.sco_ingress_hook = nullptr;
+    g_state.sco_ingress_ctx = nullptr;
+    g_acl_reasm.Reset();
+    ::duetos::sched::MutexUnlock(&g_upcall_mutex);
+    if (was_host_attached)
+        duetos::net::bluetooth::BtHidSetAclSink(nullptr);
     if (gate_drained || UsbClassGateWaitIdle(g_gate, 0))
     {
         gate_detail::Store(g_state.buffers_pending_reclaim, 0u);
@@ -1743,13 +1757,10 @@ bool BringUp(u64 device_token)
     g_state.stats.event_in_ep = evt_in;
     g_state.stats.sco_alt = 0u;
 
-    // Wire the HID stack's ACL egress (ATT Handle Value Confirmation
-    // for indication-type keyboards) to the bulk-OUT endpoint before
-    // the RX pump can deliver an indication.
-    duetos::net::bluetooth::BtHidSetAclSink(AclTxSink);
-
     // One pump task per endpoint, spawned once and reused by every later
-    // bring-up (a pump only runs while the gate is open).
+    // bring-up (a pump only runs while the gate is open). Note: BtHidSetAclSink
+    // is intentionally installed in ProbeLocked() ONLY after BtHostAttach()
+    // returns true so a refused second adapter never hijacks another transport.
     if (evt_ok && !g_state.evt_task_started)
         g_state.evt_task_started = duetos::sched::SchedCreate(EvtRxEntry, nullptr, "btusb-evt-rx").created;
     if (!g_state.acl_task_started)
@@ -2167,6 +2178,26 @@ bool BtusbTryLoadFirmware(BtusbFwPatchState* st, u32* out_blob_size)
 namespace
 {
 
+bool BtusbTransportSendCmd(void*, const u8* cmd, u32 len)
+{
+    return BtusbSendHciCommand(cmd, len);
+}
+
+bool BtusbTransportSendAcl(void*, const u8* acl_pkt, u32 len)
+{
+    return BtusbSendAcl(acl_pkt, len);
+}
+
+void BtusbTransportSetRxSinks(void*, duetos::net::bluetooth::BtHostEventSink on_event,
+                              duetos::net::bluetooth::BtHostAclSink on_acl)
+{
+    BtusbSetHciEventHook(on_event, nullptr);
+    BtusbSetAclIngressHook(on_acl, nullptr);
+}
+
+constexpr duetos::net::bluetooth::BtHciTransport kBtusbHciTransport{"btusb", nullptr, &BtusbTransportSendCmd,
+                                                                    &BtusbTransportSendAcl, &BtusbTransportSetRxSinks};
+
 bool ProbeLocked()
 {
     ReapRetiredBuffersLocked();
@@ -2180,7 +2211,11 @@ bool ProbeLocked()
         // buffers since the halted controller's release is unknown.
         const UsbClassGateDrain drain = UsbClassGateCloseAndDrain(g_gate, token);
         if (drain != UsbClassGateDrain::NotBound)
+        {
             RetireBinding(/*dma_released=*/false, drain == UsbClassGateDrain::Drained);
+            duetos::net::bluetooth::BtHostDetach(kBtusbHciTransport);
+            ReapRetiredBuffersLocked();
+        }
     }
     // A worker left inside by a timed-out drain must leave before a new
     // binding overwrites the state it may still read.
@@ -2219,7 +2254,22 @@ bool ProbeLocked()
     }
 
     if (ok)
-        (void)duetos::net::bluetooth::BtHostAttach(); // LE/SMP/GATT/SSP/SCO host stack
+    {
+        if (!duetos::net::bluetooth::BtHostAttach(kBtusbHciTransport)) // LE/SMP/GATT/SSP/SCO host stack
+        {
+            const u64 token = UsbClassGateToken(g_gate);
+            duetos::net::bluetooth::BtHostDetach(kBtusbHciTransport);
+            const UsbClassGateDrain drain = UsbClassGateCloseAndDrain(g_gate, token);
+            RetireBinding(/*dma_released=*/false, drain == UsbClassGateDrain::Drained);
+            ReapRetiredBuffersLocked();
+            KLOG_WARN("drivers/usb/btusb", "host attach refused or failed - retiring USB Bluetooth binding");
+            return false;
+        }
+        ::duetos::sched::MutexLock(&g_upcall_mutex);
+        g_state.host_attached = true;
+        ::duetos::sched::MutexUnlock(&g_upcall_mutex);
+        duetos::net::bluetooth::BtHidSetAclSink(AclTxSink);
+    }
     return ok;
 }
 
@@ -2257,6 +2307,8 @@ bool BtusbDetachDevice(u64 device_token, bool dma_released)
     if (drain != UsbClassGateDrain::NotBound)
     {
         RetireBinding(dma_released, drain == UsbClassGateDrain::Drained);
+        duetos::net::bluetooth::BtHostDetach(kBtusbHciTransport);
+        ReapRetiredBuffersLocked();
         KLOG_INFO_V("drivers/usb/btusb", "adapter detached - offline, token", device_token);
     }
     else if (gate_detail::Load(g_state.buffers_pending_reclaim) != 0u && g_state.device_token == device_token &&
@@ -2435,10 +2487,11 @@ void BtusbSetAclTxHook(BtusbAclTxHook hook, void* ctx)
 
 void BtusbSetAclIngressHook(BtusbAclIngressHook hook, void* ctx)
 {
+    ::duetos::sched::MutexLock(&g_upcall_mutex);
     g_state.acl_ingress_hook = hook;
     g_state.acl_ingress_ctx = ctx;
-    for (u32 i = 0; i < kAclReasmSlots; ++i)
-        g_reasm[i].active = false;
+    g_acl_reasm.Reset();
+    ::duetos::sched::MutexUnlock(&g_upcall_mutex);
 }
 
 void BtusbSetHciEventHook(BtusbHciEventHook hook, void* ctx)
@@ -2458,84 +2511,6 @@ bool BtusbSendHciCommand(const u8* cmd, u32 len)
     return SendHciCommandGated(cmd, static_cast<u16>(len));
 }
 
-namespace
-{
-
-AclReasm* ReasmSlot(u16 handle, bool create)
-{
-    for (u32 i = 0; i < kAclReasmSlots; ++i)
-    {
-        if (g_reasm[i].active && g_reasm[i].handle == handle)
-            return &g_reasm[i];
-    }
-    if (!create)
-        return nullptr;
-    u32 victim = 0;
-    for (u32 i = 0; i < kAclReasmSlots; ++i)
-    {
-        if (!g_reasm[i].active)
-        {
-            victim = i;
-            break;
-        }
-        if (g_reasm[i].last_use < g_reasm[victim].last_use)
-            victim = i; // evict the stalest partial PDU
-    }
-    g_reasm[victim].active = false;
-    return &g_reasm[victim];
-}
-
-// Feed one ACL fragment; delivers each complete L2CAP B-frame to the
-// ingress hook. Orphan continuations, overflows and over-long
-// fragments drop the partial PDU (never re-synchronise mid-PDU).
-void ReasmFeed(u16 handle, u8 pb, const u8* frag, u32 frag_len)
-{
-    using namespace duetos::net::bluetooth;
-    AclReasm* r = nullptr;
-    if (pb == kAclPbContinuation)
-    {
-        r = ReasmSlot(handle, false);
-        if (r == nullptr)
-            return;
-        if (frag_len > r->want - r->have)
-        {
-            r->active = false;
-            return;
-        }
-        for (u32 i = 0; i < frag_len; ++i)
-            r->buf[r->have + i] = frag[i];
-        r->have += frag_len;
-    }
-    else
-    {
-        if (frag_len < kL2capHeaderBytes)
-            return;
-        const u32 want = kL2capHeaderBytes + ReadLe16Local(frag);
-        if (want > kAclReasmBytes || frag_len > want)
-        {
-            AclReasm* stale = ReasmSlot(handle, false);
-            if (stale != nullptr)
-                stale->active = false;
-            return;
-        }
-        r = ReasmSlot(handle, true);
-        r->active = true;
-        r->handle = handle;
-        r->want = want;
-        r->have = frag_len;
-        for (u32 i = 0; i < frag_len; ++i)
-            r->buf[i] = frag[i];
-    }
-    r->last_use = ++g_reasm_seq;
-    if (r->have == r->want)
-    {
-        r->active = false;
-        g_state.acl_ingress_hook(g_state.acl_ingress_ctx, handle, r->buf, r->want);
-    }
-}
-
-} // namespace
-
 void BtusbDeliverAclPacket(const u8* acl_pkt, u32 len)
 {
     using namespace duetos::net::bluetooth;
@@ -2544,18 +2519,17 @@ void BtusbDeliverAclPacket(const u8* acl_pkt, u32 len)
     // When an upper-stack L2CAP ingress hook is installed, it owns L2CAP/ATT
     // demultiplexing (including forwarding HOGP reports into BtHidDeliverAttSdu
     // / BtHidDeliverHidpSdu) so we must not double-dispatch into BtHidDeliverAcl.
+    ::duetos::sched::MutexLock(&g_upcall_mutex);
+    const bool host_attached = g_state.host_attached;
     if (g_state.acl_ingress_hook != nullptr)
     {
-        BtHidAclHeader hdr{};
-        const u8* payload = nullptr;
-        u32 payload_len = 0u;
-        if (BtHidParseAclHeader(acl_pkt, len, &hdr, &payload, &payload_len) && hdr.bc == 0u && hdr.pb != 0x03u &&
-            payload != nullptr && payload_len > 0u)
-        {
-            ReasmFeed(hdr.handle, hdr.pb, payload, payload_len);
-        }
+        (void)g_acl_reasm.FeedAclPacket(acl_pkt, len, g_state.acl_ingress_hook, g_state.acl_ingress_ctx);
+        ::duetos::sched::MutexUnlock(&g_upcall_mutex);
         return;
     }
+    ::duetos::sched::MutexUnlock(&g_upcall_mutex);
+    if (!host_attached)
+        return;
     BtHidDeliverAcl(acl_pkt, len);
 }
 
@@ -2740,12 +2714,34 @@ void BtusbSelfTest()
         }
 
         // Disconnection_Complete tears down the matching HID
-        // connection (only when status == 0; upper 4 handle bits masked).
+        // connection (only when attached to BtHost, status == 0; upper
+        // 4 handle bits masked).
         {
             BtHidInit();
             Expect(BtHidRegisterLeKeyboard(0x0040, 0x002A).has_value(), "register LE kbd for disc test");
             Expect(BtHidConnectionCount() == 1, "one connection before disconnect");
-            // Non-zero status must NOT tear down the live connection.
+
+            // Status == 0 with upper reserved bits set in handle still matches 0x0040.
+            u8 e[6];
+            e[0] = kEvtDisconnectionComplete;
+            e[1] = 4;
+            e[2] = 0x00; // status
+            wle(e + 3, 0xF040);
+            e[5] = 0x13; // reason: remote terminated
+
+            // Detached/refused adapter must NOT tear down another transport's HID connection.
+            ::duetos::sched::MutexLock(&g_upcall_mutex);
+            const bool saved_host_attached = g_state.host_attached;
+            g_state.host_attached = false;
+            ::duetos::sched::MutexUnlock(&g_upcall_mutex);
+            ProcessHciEvent(e, sizeof(e));
+            Expect(BtHidConnectionCount() == 1, "detached disconnect ignored");
+
+            // Once attached, non-zero status is still ignored and status == 0 tears down 0x0040.
+            ::duetos::sched::MutexLock(&g_upcall_mutex);
+            g_state.host_attached = true;
+            ::duetos::sched::MutexUnlock(&g_upcall_mutex);
+
             u8 e_fail[6];
             e_fail[0] = kEvtDisconnectionComplete;
             e_fail[1] = 4;
@@ -2755,15 +2751,12 @@ void BtusbSelfTest()
             ProcessHciEvent(e_fail, sizeof(e_fail));
             Expect(BtHidConnectionCount() == 1, "non-zero status disconnect ignored");
 
-            // Status == 0 with upper reserved bits set in handle still matches 0x0040.
-            u8 e[6];
-            e[0] = kEvtDisconnectionComplete;
-            e[1] = 4;
-            e[2] = 0x00; // status
-            wle(e + 3, 0xF040);
-            e[5] = 0x13; // reason: remote terminated
             ProcessHciEvent(e, sizeof(e));
             Expect(BtHidConnectionCount() == 0, "connection torn down on disconnect");
+
+            ::duetos::sched::MutexLock(&g_upcall_mutex);
+            g_state.host_attached = saved_host_attached;
+            ::duetos::sched::MutexUnlock(&g_upcall_mutex);
         }
 
         // Restore production state.

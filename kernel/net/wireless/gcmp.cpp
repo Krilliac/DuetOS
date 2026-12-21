@@ -2,6 +2,8 @@
 
 #include "arch/x86_64/serial.h"
 #include "crypto/aes_gcm.h"
+#include "crypto/wipe.h"
+#include "net/wireless/ext_iv.h"
 
 namespace duetos::net::wireless
 {
@@ -12,30 +14,6 @@ namespace
 using ::duetos::core::Err;
 using ::duetos::core::ErrorCode;
 using ::duetos::core::Result;
-
-// GCMP / CCMP header byte layout (IEEE 802.11-2020 §12.5.5.2):
-//   [0]=PN0 [1]=PN1 [2]=Rsvd(0) [3]=KeyId byte
-//   [4]=PN2 [5]=PN3 [6]=PN4 [7]=PN5
-// KeyId byte: bit5 ExtIV=1, bits6..7 = key id (we always use 0).
-constexpr u8 kKeyIdByte = 0x20;
-
-void WriteGcmpHeader(u8* h, u64 pn)
-{
-    h[0] = static_cast<u8>(pn & 0xFF);
-    h[1] = static_cast<u8>((pn >> 8) & 0xFF);
-    h[2] = 0x00;
-    h[3] = kKeyIdByte;
-    h[4] = static_cast<u8>((pn >> 16) & 0xFF);
-    h[5] = static_cast<u8>((pn >> 24) & 0xFF);
-    h[6] = static_cast<u8>((pn >> 32) & 0xFF);
-    h[7] = static_cast<u8>((pn >> 40) & 0xFF);
-}
-
-u64 ReadGcmpHeaderPn(const u8* h)
-{
-    return static_cast<u64>(h[0]) | (static_cast<u64>(h[1]) << 8) | (static_cast<u64>(h[4]) << 16) |
-           (static_cast<u64>(h[5]) << 24) | (static_cast<u64>(h[6]) << 32) | (static_cast<u64>(h[7]) << 40);
-}
 
 // GCM IV = A2 (transmitter MAC, 6) || PN (48-bit, MSByte first).
 void BuildNonce(const u8 ta[6], u64 pn, u8 nonce[crypto::kGcmIvBytes])
@@ -57,7 +35,7 @@ Result<void> GcmpProtect(const u8 tk[kGcmpTkBytes], const u8 ta[6], u64 pn, cons
 {
     if (tk == nullptr || ta == nullptr || pt == nullptr || out == nullptr || out_len == nullptr)
         return Err{ErrorCode::InvalidArgument};
-    if (pn == 0 || pn > 0xFFFFFFFFFFFFULL)
+    if (pn == 0 || pn > kExtIvPnMax)
         return Err{ErrorCode::InvalidArgument};
 
     constexpr u32 kOverhead = kGcmpHeaderBytes + kGcmpMicBytes;
@@ -65,14 +43,16 @@ Result<void> GcmpProtect(const u8 tk[kGcmpTkBytes], const u8 ta[6], u64 pn, cons
         return Err{ErrorCode::BufferTooSmall};
     const u32 need = pt_len + kOverhead;
 
-    WriteGcmpHeader(out, pn);
+    WriteExtIvHeader(out, pn);
 
     u8 nonce[crypto::kGcmIvBytes];
     BuildNonce(ta, pn, nonce);
 
     u8* ct = out + kGcmpHeaderBytes;
     u8* tag = ct + pt_len;
-    if (!crypto::AesGcm128Encrypt(tk, nonce, aad, aad_len, pt, pt_len, ct, tag))
+    const bool ok = crypto::AesGcm128Encrypt(tk, nonce, aad, aad_len, pt, pt_len, ct, tag);
+    crypto::VolatileZero(nonce, sizeof(nonce));
+    if (!ok)
         return Err{ErrorCode::IoError};
 
     *out_len = need;
@@ -86,20 +66,24 @@ Result<void> GcmpUnprotect(const u8 tk[kGcmpTkBytes], const u8 ta[6], const u8* 
         return Err{ErrorCode::InvalidArgument};
     if (in_len < kGcmpHeaderBytes + kGcmpMicBytes)
         return Err{ErrorCode::Corrupt};
-    if ((in[3] & 0x20) == 0) // ExtIV bit must be set for GCMP/CCMP
+    if ((in[3] & kExtIvKeyIdByte) == 0) // ExtIV bit must be set for GCMP/CCMP
         return Err{ErrorCode::Corrupt};
 
     const u32 ct_len = in_len - kGcmpHeaderBytes - kGcmpMicBytes;
     if (pt_cap < ct_len)
         return Err{ErrorCode::BufferTooSmall};
 
-    const u64 pn = ReadGcmpHeaderPn(in);
+    const u64 pn = ReadExtIvPn(in);
+    if (pn == 0)
+        return Err{ErrorCode::Corrupt};
     u8 nonce[crypto::kGcmIvBytes];
     BuildNonce(ta, pn, nonce);
 
     const u8* ct = in + kGcmpHeaderBytes;
     const u8* tag = ct + ct_len;
-    if (!crypto::AesGcm128Decrypt(tk, nonce, aad, aad_len, ct, ct_len, tag, pt_out))
+    const bool ok = crypto::AesGcm128Decrypt(tk, nonce, aad, aad_len, ct, ct_len, tag, pt_out);
+    crypto::VolatileZero(nonce, sizeof(nonce));
+    if (!ok)
         return Err{ErrorCode::Corrupt};
 
     *out_pn = pn;

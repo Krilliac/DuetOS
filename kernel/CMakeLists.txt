@@ -2404,6 +2404,19 @@ if(DUETOS_DRSH_AUTOSTART)
     target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_DRSH_AUTOSTART=1)
 endif()
 
+# Test-only Bluetooth H:4 UART controller autostart on COM2 (0x2F8) used by
+# tools/qemu/bt-uart-smoke.sh. Normal builds keep COM2 untouched; production
+# attach is via `bt uart <io-base> <baud> [target-baud]`. Conflicts with
+# DUETOS_GDB_SERVER which also owns COM2.
+option(DUETOS_BTUART_COM2_AUTOSTART "Test fixture: attach a Bluetooth H:4 controller on COM2 at boot" OFF)
+if(DUETOS_BTUART_COM2_AUTOSTART)
+    if(DUETOS_GDB_SERVER OR DUETOS_GDB_DEMO)
+        message(FATAL_ERROR "DUETOS_BTUART_COM2_AUTOSTART uses COM2 (0x2F8), which conflicts with DUETOS_GDB_SERVER; configure with -DDUETOS_GDB_SERVER=OFF -DDUETOS_GDB_DEMO=OFF")
+    endif()
+    target_compile_definitions(duetos-kernel          PRIVATE DUETOS_BTUART_COM2_AUTOSTART=1)
+    target_compile_definitions(duetos-kernel-stage1   PRIVATE DUETOS_BTUART_COM2_AUTOSTART=1)
+endif()
+
 
 # Deliberate-CPU-exception build flag, consumed by kernel_main and
 # triggered by tools/debug/test-trap.sh. Executes `ud2` to take a #UD fault

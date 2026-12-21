@@ -1404,6 +1404,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_socket.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/beacon.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/ccmp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/eapol.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/fourway.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/gcmp.cpp"
@@ -1413,6 +1414,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/wnetif.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/test/fake_ap.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_ccm.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_keywrap.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/asn1.cpp"
@@ -11259,3 +11261,86 @@ if(NOT MSVC)
             "${CMAKE_SOURCE_DIR}/../../kernel/fs/boot_slot.cpp"
     )
 endif()
+
+# L13b (no-hw-wdev-driver Slice 1): NIST SP 800-38C / RFC 3610 AES-128-CCM.
+add_host_test(aes_ccm)
+target_compile_definitions(test_aes_ccm PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_aes_ccm
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_ccm.cpp"
+)
+
+# L13b (no-hw-wdev-driver Slice 1): IEEE 802.11-2020 12.5.3 CCMP-128.
+add_host_test(wifi_ccmp)
+target_compile_definitions(test_wifi_ccmp PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_wifi_ccmp
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_ccm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/ccmp.cpp"
+)
+
+# L13b (no-hw-wdev-driver Slice 1): wnetif CCMP-128 + GCMP-128 cipher selection.
+add_host_test(wnetif_cipher)
+target_compile_definitions(test_wnetif_cipher PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_wnetif_cipher
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_ccm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/ccmp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/gcmp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/wnetif.cpp"
+)
+
+# L13b (rust-hci-parsers-dead): every duetos_hci_parse_* export declared in
+# kernel/net/hci_rust/include/hci_rust.h must have a non-crate kernel caller.
+add_test(
+    NAME hci_rust_adoption_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-hci-rust-adoption-contract.py"
+)
+
+# L13b (btuart-unwired): pure H:4 UART HCI link (Reset -> Read_Local_Version ->
+# vendor baud switch, Command Status/Complete refusal fallback, byte-by-byte
+# chunking, and shared PB START+CONT ACL reassembly matching btusb).
+add_host_test(btuart_link)
+target_compile_definitions(test_btuart_link PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_btuart_link
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/btuart.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/btuart_link.cpp"
+)
+
+# L13b (btuart-unwired + db:s17:00 + gm:s28:00): real bt_host transport seam,
+# single-controller policy, BtHostDetach HID authorization teardown + generation
+# bump, and fail-closed LE encryption drop / failed key refresh.
+add_host_test(bt_host_security)
+target_compile_definitions(test_bt_host_security PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_bt_host_security PRIVATE Threads::Threads)
+target_sources(
+    test_bt_host_security
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/bt_host.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/bt_host_policy.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/gatt.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/hci.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/hci_flow.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/hid.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/hid_report_desc.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/l2cap.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/le_conn.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/sco.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/smp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/smp_crypto.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/ssp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+)

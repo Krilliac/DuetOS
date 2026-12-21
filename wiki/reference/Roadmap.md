@@ -261,15 +261,27 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
 
 ### ath9k_htc — HTC service negotiation
 
-- **Residual:** post-firmware-upload HTC state machine. Wait for
-  `HTC_MSG_READY_ID` on `USB_REG_IN_PIPE`, send
-  `HTC_MSG_CONFIG_PIPE_ID`, then `HTC_MSG_CONNECT_SERVICE_ID` for
-  `WMI_CONTROL_SVC` / `WMI_BEACON_SVC` / `WMI_MGMT_SVC`. Surface
-  `WmiSend(cmd_id, buf)` to wdev. `WMI_INIT_CMDID` →
-  `WMI_SET_CHANNEL_CMDID` → `WMI_START_RECV_CMDID` lights up the
-  scan path.
+- **Residual (first hardware `WirelessDevice` target):** post-firmware-upload
+  HTC/WMI bring-up and `WirelessDeviceRegister` (CCMP-128 software data plane
+  and `WNetifCipherFromSuite` landed in L13b; `ath9k_htc` deliberately does not
+  register a stubbed `WirelessDevice` before these milestones land):
+  (1) HTC transport over the AR9271 USB pipes (TX data / RX / register-in /
+  WMI-out), including `HTC_MSG_READY_ID` on `USB_REG_IN_PIPE`,
+  `HTC_MSG_CONFIG_PIPE_ID`, and `HTC_MSG_CONNECT_SERVICE_ID` for
+  `WMI_CONTROL_SVC` / `WMI_BEACON_SVC` / `WMI_MGMT_SVC` / data endpoints;
+  (2) WMI command layer (`WMI_ECHO`, `WMI_INIT_CMDID`, set-mode, RX filter,
+  `WMI_SET_CHANNEL_CMDID`, `WMI_START_RECV_CMDID`);
+  (3) `WirelessDeviceOps` (`Up`/`Down`/`Scan`/`Authenticate`/`Associate`/
+  `SendMgmtFrame`/`SendEapolFrame`/`SendDataFrame`/`InstallKey`, keeping
+  software CCMP-128 `nohwcrypt` and `verifies_mgmt_protection=false` until BIP
+  lands);
+  (4) RX demux into `WirelessDeliverBeacon`/`Mgmt`/`Eapol` and
+  `WNetifInjectDecrypted`;
+  (5) `WirelessDeviceRegister` from `BringUpSlot` after `firmware_uploaded`;
+  (6) proof via QEMU `usb-host` passthrough or physical AR9271 smoke showing
+  the `wdev` registers and a scan returns >= 1 BSS.
 - **Reference:** `drivers/net/wireless/ath/ath9k/{htc_hst,hif_usb}.c`.
-- **Owner:** `kernel/drivers/net/ath9k_htc.cpp` (302 lines).
+- **Owner:** `kernel/drivers/net/ath9k_htc.cpp`.
   (backlog: `net-wireless-bt:no-hw-wdev-driver`)
 
 ### USB mouse — high-DPI real-hardware verification
@@ -1186,10 +1198,12 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   tests landed across Waves 19–23; physical radio pairing, I2C/USB PTP
   hardware binding, live USB isochronous/bulk camera/printer transfers,
   bare-metal NIC/SDHCI/USB4 silicon bring-up, Bluetooth `bt_host` SCO wiring +
-  HFP audio bridge, non-Realtek btusb firmware download (Intel `.sfi`,
-  MediaTek WMT, Qualcomm rampatch, Realtek epatch v2 + config; Realtek epatch
-  v1 download and btusb SCO isochronous transport landed), and
-  fingerprint/sensors remain HW-gated.
+  HFP audio bridge, Bluetooth UART ACPI serdev (`BCM2E*`/`OBDA*`/`INT33E*`) +
+  LPSS/DesignWare HS-UART + UART vendor patch download + H:5 reliable link
+  (H:4 legacy 16550 `btuart_link` + `bt_uart16550` landed), non-Realtek btusb
+  firmware download (Intel `.sfi`, MediaTek WMT, Qualcomm rampatch, Realtek
+  epatch v2 + config; Realtek epatch v1 download and btusb SCO isochronous
+  transport landed), and fingerprint/sensors remain HW-gated.
 - **Multi-monitor (residual):** extended / span desktop (per-head
   framebuffer + compositor outputs) and HPD + per-head modeset on real
   GPUs. (virtio-gpu multi-head mirror, topology hot-plug, `GET_EDID` and
@@ -1225,8 +1239,9 @@ disk quotas, and NFSv3 client have all landed — see owning pages under
   on the IPv4 datapath because `FwEvaluatePacket` has no caller — wire NAT
   into `stack.cpp` ingress/egress or call `FwEvaluatePacket` there. No bridge
   code exists in `kernel/net`.)
-- **Wi-Fi depth** — roaming, a real hardware `wdev` driver and the CCMP data
-  plane (WPA3 SAE and iwlwifi firmware load landed).
+- **Wi-Fi depth** — roaming and first real hardware `WirelessDevice` driver
+  (`ath9k_htc` HTC/WMI or `iwlwifi` live rings; software CCMP-128 default +
+  GCMP-128 data plane, WPA3-SAE, and iwlwifi firmware load landed).
   (backlog: `ledger-roadmap:tier5-roadmap-claims-landed-features-open`,
   `net-wireless-bt:no-hw-wdev-driver`, `net-core:ipv6-ndp-miss-and-no-fragments`)
 

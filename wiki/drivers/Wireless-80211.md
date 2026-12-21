@@ -7,10 +7,11 @@
 >
 > **Maturity:** v0 — Open / WPA2-PSK / WPA3-SAE scan + associate + 4-way
 > handshake functional against the loopback test harness; post-association
-> **data plane** (GCMP-128-encrypted 802.11 ↔ 802.3, bridged into the IP
-> stack) functional against the fake-AP + software-gateway harness — a
-> client acquires a DHCP lease and pings the gateway over the encrypted
-> link; live silicon RX path driver-specific
+> **data plane** supports **CCMP-128 (default, WPA2 / WPA3-Personal)** and
+> **GCMP-128**, selected from the installed pairwise cipher suite and bridged
+> into the IP stack against the fake-AP + software-gateway harness — a client
+> acquires a DHCP lease and pings the gateway over CCMP-128; no hardware driver
+> registers a `WirelessDevice` yet (see Roadmap)
 
 ## Overview
 
@@ -50,8 +51,10 @@ connected through the `WirelessDeviceOps` vtable.
 | [`mlme.h`](../../kernel/net/wireless/mlme.h) / `.cpp` | MLME — `MlmeConnect`, `MlmeDisconnect`, `MlmeScan` |
 | [`fourway.h`](../../kernel/net/wireless/fourway.h) / `.cpp` | WPA / WPA2 4-way handshake (EAPOL-Key M1-M4) |
 | [`eapol.h`](../../kernel/net/wireless/eapol.h) / `.cpp` | EAPoL frame builder + parser |
+| [`ext_iv.h`](../../kernel/net/wireless/ext_iv.h) | Shared 8-byte CCMP / GCMP ExtIV header helpers (IEEE 802.11-2020 12.5.3.2 / 12.5.5.2) |
+| [`ccmp.h`](../../kernel/net/wireless/ccmp.h) / `.cpp` | CCMP-128 MPDU protect/unprotect (IEEE 802.11-2020 12.5.3, AES-128-CCM, masked AAD + 13-byte nonce, Annex J KAT) |
 | [`gcmp.h`](../../kernel/net/wireless/gcmp.h) / `.cpp` | GCMP-128 MPDU protect/unprotect (AES-GCM AEAD) for the data plane |
-| [`wnetif.h`](../../kernel/net/wireless/wnetif.h) / `.cpp` | 802.3 ↔ 802.11+GCMP conversion + IP-stack netif binding |
+| [`wnetif.h`](../../kernel/net/wireless/wnetif.h) / `.cpp` | Cipher-selectable 802.3 ↔ 802.11 (CCMP-128 default / GCMP-128) conversion + IP-stack netif binding |
 | [`mock_isp.h`](../../kernel/net/wireless/mock_isp.h) / `.cpp` | Live "mock ISP" `WifiBackendOps` — makes the SSID scannable + joinable on a normal boot, with a pump thread |
 | [`inventory.h`](../../kernel/net/wireless/inventory.h) / `.cpp` | Hardware inventory — walks PCI + USB NICs to emit a boot-log block |
 | [`wifi_diag.h`](../../kernel/net/wireless/wifi_diag.h) / `.cpp` | Wi-Fi diagnostic ring (state transitions, RX/TX, errors) |
@@ -247,17 +250,24 @@ cannot scan or connect; elevation is required (see
   driver-side RX completeness is per-driver; the test harness covers
   the control tier *and* the post-association data plane end-to-end
   on a software loopback (fake AP + fake gateway).
-- **Data plane is GCMP-128 only, 3-address frames.** The loopback
-  negotiates GCMP-128 (not CCMP) because the kernel already ships a
-  tested AES-GCM primitive; QoS-Data / A4 / WDS header shapes and an
-  upstream NAT beyond the fake gateway are not modelled (the gateway
-  is the whole reachable network, like SLIRP `restrict=on`).
+- **Data plane supports CCMP-128 (default) and GCMP-128, 3-address non-QoS frames.**
+  `WNetifCipherFromSuite` binds the data plane to the installed pairwise suite
+  (`00-0F-AC:4` CCMP-128 default for WPA2/WPA3-Personal, `00-0F-AC:8` GCMP-128,
+  failing closed on TKIP/WEP/256-bit suites); `CcmpSelfTest` (IEEE 802.11-2020
+  Annex J KAT), `WNetifCipherSelfTest`, `tests/host/test_aes_ccm.cpp`,
+  `tests/host/test_wifi_ccmp.cpp`, and `tests/host/test_wnetif_cipher.cpp` pin
+  the data plane. `ccmp.cpp` supports Management, Data, QoS Data, 4-address,
+  and `+HTC` header shapes, while `wnetif.cpp` currently builds 3-address
+  non-QoS frames for the software loopback. **No hardware driver registers a
+  `WirelessDevice` yet** — `ath9k_htc` HTC/WMI service bring-up and hardware
+  `wdev` registration are tracked in
+  [Roadmap](../reference/Roadmap.md#ath9k_htc--htc-service-negotiation).
 - **Live mock-ISP backend is one WPA2-PSK network.** `mock_isp`
   registers `WifiBackendOps` at boot so `wifi scan` lists
   `DuetOS-ISP` and `wifi connect DuetOS-ISP <psk>` runs the real
-  4-way handshake + DHCP (wrong PSK is rejected). Open / multi-SSID
-  live association is a follow-up — the data plane is GCMP-keyed, so
-  an unencrypted open data path is separate work.
+  4-way handshake + DHCP over CCMP-128 (wrong PSK is rejected). Open /
+  multi-SSID live association is a follow-up — the data plane is
+  CCMP/GCMP-keyed, so an unencrypted open data path is separate work.
 
 ## Related Pages
 

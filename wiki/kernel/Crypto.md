@@ -46,11 +46,12 @@ the panic-time persistence flush).
 | SHA-512 | [`crypto/sha512.h`](../../kernel/crypto/sha512.h) | 64-byte digest, 128-byte block | X.509 `sha512WithRSAEncryption`, `ecdsa-with-SHA512`, RSA-PSS over SHA-512 |
 | HKDF (RFC 5869) | [`crypto/hkdf.h`](../../kernel/crypto/hkdf.h) | extract + expand over HMAC-SHA256 | TLS 1.3 key-schedule derivation / key separation |
 
-### AEAD: AES-GCM
+### AEAD: AES-GCM and AES-CCM
 
 | Primitive | Header | Sizes | Use site |
 |-----------|--------|-------|----------|
-| AES-GCM | [`crypto/aes_gcm.h`](../../kernel/crypto/aes_gcm.h) | 128/256-bit key, 12-byte nonce, 16-byte tag | 802.11 GCMP, future TLS AEAD |
+| AES-GCM | [`crypto/aes_gcm.h`](../../kernel/crypto/aes_gcm.h) | 128/256-bit key, 12-byte nonce, 16-byte tag | 802.11 GCMP, TLS AEAD |
+| AES-CCM (SP 800-38C / RFC 3610) | [`crypto/aes_ccm.h`](../../kernel/crypto/aes_ccm.h) | 128-bit key, 7–13-byte nonce, 4–16-byte even tag | 802.11 CCMP-128 (`net/wireless/ccmp.h`, 13-byte nonce, 8-byte MIC) |
 
 ### Public-Key: RSA, big-integer, ASN.1, X.509
 
@@ -111,6 +112,7 @@ the spec's test appendix:
 | Ed25519 | RFC 8032 §7.1 + malleability/small-order reject (`[ed25519-selftest] PASS`, `tests/host/test_ed25519_x509.cpp`) |
 | HKDF | RFC 5869 §A.1 + a 300-byte-info vector (no info length cap) |
 | AES-GCM | NIST SP 800-38D test vectors |
+| AES-CCM | RFC 3610 §8 Packet Vector #1 (`[aes-ccm] PASS`, `tests/host/test_aes_ccm.cpp`) + 802.11-2020 Annex J CCMP (`[wifi-ccmp] PASS`, `tests/host/test_wifi_ccmp.cpp`) |
 | RSA / X.509 | self-signed test cert + `bigint_rsa4096_vector.h` modexp vector |
 | BLAKE2b | RFC 7693 §A.1 |
 | ChaCha20-Poly1305 | RFC 8439 §2.6.2 / §2.8.2 |

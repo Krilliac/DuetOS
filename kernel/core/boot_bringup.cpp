@@ -142,10 +142,14 @@
 #include "net/bluetooth/hid.h"
 #include "net/bluetooth/bt_stack_selftest.h"
 #include "net/bluetooth/btuart.h"
+#ifdef DUETOS_BTUART_COM2_AUTOSTART
+#include "drivers/serial/bt_uart16550.h"
+#endif
 #include "net/smb2.h"
 #include "net/wireless/beacon.h"
 #include "net/wireless/inventory.h"
 #include "crypto/aes.h"
+#include "crypto/aes_ccm.h"
 #include "crypto/aes_gcm.h"
 #include "crypto/aes_keywrap.h"
 #include "crypto/asn1.h"
@@ -163,6 +167,7 @@
 #include "crypto/ed25519.h"
 #include "crypto/blake2s.h"
 #include "crypto/chacha20_poly1305.h"
+#include "net/wireless/ccmp.h"
 #include "net/wireless/eapol.h"
 #include "net/wireless/fourway.h"
 #include "net/wireless/gcmp.h"
@@ -173,6 +178,7 @@
 #include "net/wireless/test/wireless_e2e_test.h"
 #include "net/wireless/wdev.h"
 #include "net/wireless/wifi_diag.h"
+#include "net/wireless/wnetif.h"
 #include "drivers/mei/mei.h"
 #include "drivers/npu/npu.h"
 #include "drivers/pci/pci.h"
@@ -2723,6 +2729,7 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::crypto::AesSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::crypto::AesKeyWrapSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::crypto::AesGcmSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::crypto::AesCcmSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::crypto::BigIntSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::crypto::asn1::Asn1SelfTest());
     DUETOS_BOOT_SELFTEST_CI(duetos::crypto::RsaSelfTest());
@@ -2733,6 +2740,8 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::net::wireless::EapolSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::wireless::FourWaySelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::wireless::GcmpSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::wireless::CcmpSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::wireless::WNetifCipherSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::wireless::regdb::SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::wireless::WdevSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::wireless::MlmeSelfTest());
@@ -2867,6 +2876,14 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::UsbClassDescriptorSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::BtusbSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::bluetooth::uart::BtUartSelfTest());
+#ifdef DUETOS_BTUART_COM2_AUTOSTART
+    // Test fixture only (tools/qemu/bt-uart-smoke.sh: BlueZ btvirt on COM2).
+    // OFF by default: probing a COM port with HCI_Reset would disturb
+    // whatever else is wired there. Production attach is the `bt uart` shell
+    // command until ACPI serdev enumeration lands.
+    if (!duetos::drivers::serial::BtUart16550Attach(0x2F8u, 115200u, 0u))
+        KLOG_WARN("drivers/serial/bt-uart", "COM2 autostart failed");
+#endif
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::UsbAudioSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::ipp::UvcPrinterIppSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::spooler::PrintSpoolerSelfTest());

@@ -1,29 +1,24 @@
 //! DuetOS Bluetooth HCI walker.
 //!
-//! Production crate. HCI event-packet header + body decoders for
-//! Command Complete, Command Status, Disconnection Complete, LE
-//! Meta event header, Read_Local_Version, and Read_BD_ADDR. The
-//! C++ side at `kernel/net/bluetooth/hci.cpp` calls into this
-//! crate for byte parsing; transport rings, HCI command builders,
-//! and the `HciEventHeader` cache layer stay in C++.
+//! Production crate and the single parser for untrusted HCI event bytes
+//! reached through `kernel/net/bluetooth/hci.cpp` and
+//! `kernel/net/bluetooth/bt_host.cpp`: event header, Command Complete,
+//! Command Status, Disconnection Complete, Read_Local_Version and
+//! Read_BD_ADDR return parameters. Buffers are TRANSPORT-STRIPPED events
+//! exactly as every in-kernel transport delivers them (btusb interrupt
+//! endpoint, btuart H4Packet payload): byte 0 = event code, byte 1 =
+//! parameter_total_length, then the parameters. There is no H4
+//! packet-type prefix. Command builders and transport rings stay in C++.
 
 #![no_std]
 
 use core::{ptr, slice};
-
-/// HCI packet types (Bluetooth Core 5.4, Vol 4 §2.1).
-pub const HCI_PACKET_TYPE_COMMAND: u8 = 0x01;
-pub const HCI_PACKET_TYPE_ACL_DATA: u8 = 0x02;
-pub const HCI_PACKET_TYPE_SCO_DATA: u8 = 0x03;
-pub const HCI_PACKET_TYPE_EVENT: u8 = 0x04;
-pub const HCI_PACKET_TYPE_ISO_DATA: u8 = 0x05;
 
 /// HCI event codes (subset).
 pub const HCI_EVT_DISCONNECTION_COMPLETE: u8 = 0x05;
 pub const HCI_EVT_COMMAND_COMPLETE: u8 = 0x0E;
 pub const HCI_EVT_COMMAND_STATUS: u8 = 0x0F;
 pub const HCI_EVT_NUMBER_OF_COMPLETED_PACKETS: u8 = 0x13;
-pub const HCI_EVT_LE_META_EVENT: u8 = 0x3E;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -71,17 +66,6 @@ pub struct DuetosHciDisconnectionComplete {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub struct DuetosHciLeMeta {
-    pub subevent_code: u8,
-    pub _pad0: u8,
-    pub param_off: u16,
-    pub param_size: u16,
-    pub ok: u8,
-    pub _pad: [u8; 3],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
 pub struct DuetosHciReadLocalVersion {
     pub status: u8,
     pub hci_version: u8,
@@ -104,10 +88,10 @@ pub struct DuetosHciReadBdAddr {
     pub _pad: [u8; 7],
 }
 
-const HCI_EVENT_HEADER_SIZE: usize = 3; // packet_type + event_code + param_total_length
+const HCI_EVENT_HEADER_SIZE: usize = 2; // event_code + param_total_length
 
 unsafe fn slice_from_raw(ptr: *const u8, len: usize, _scope: &()) -> Option<&[u8]> {
-    if ptr.is_null() {
+    if ptr.is_null() || len > isize::MAX as usize {
         return None;
     }
     // SAFETY: FFI contract pins `ptr` as valid for `len` bytes.
@@ -130,18 +114,15 @@ fn load_u16_le(buf: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([buf[off], buf[off + 1]])
 }
 
-/// Parse an HCI event packet header. `buf` is the full packet
-/// including the 1-byte packet-type prefix the host stack peels off
-/// the wire.
-fn parse_event_packet(buf: &[u8], out: &mut DuetosHciEvent) -> bool {
+/// Parse a transport-stripped HCI event header (byte 0 = event code,
+/// byte 1 = parameter_total_length; no H4 packet-type prefix). Rejects
+/// a header whose declared parameter length runs past `buf`.
+fn parse_event_header(buf: &[u8], out: &mut DuetosHciEvent) -> bool {
     if buf.len() < HCI_EVENT_HEADER_SIZE {
         return false;
     }
-    if buf[0] != HCI_PACKET_TYPE_EVENT {
-        return false;
-    }
-    out.event_code = buf[1];
-    out.param_total_length = buf[2];
+    out.event_code = buf[0];
+    out.param_total_length = buf[1];
     out.param_off = HCI_EVENT_HEADER_SIZE as u16;
     if (out.param_total_length as usize) > buf.len() - HCI_EVENT_HEADER_SIZE {
         return false;
@@ -150,13 +131,11 @@ fn parse_event_packet(buf: &[u8], out: &mut DuetosHciEvent) -> bool {
     true
 }
 
-/// Parse the body of an HCI event whose header has already been
-/// validated, OR a raw header-included buffer. The function is
-/// strict about the "byte 0 is packet type 0x04" prefix so passing
-/// raw transport buffers is supported.
+/// Command_Complete (Vol 4 Part E 7.7.14): Num_HCI_Command_Packets,
+/// Command_Opcode (LE u16), return parameters.
 fn parse_command_complete(buf: &[u8], out: &mut DuetosHciCommandComplete) -> bool {
     let mut hdr = DuetosHciEvent::default();
-    if !parse_event_packet(buf, &mut hdr) {
+    if !parse_event_header(buf, &mut hdr) {
         return false;
     }
     if hdr.event_code != HCI_EVT_COMMAND_COMPLETE {
@@ -174,9 +153,10 @@ fn parse_command_complete(buf: &[u8], out: &mut DuetosHciCommandComplete) -> boo
     true
 }
 
+/// Command_Status (Vol 4 Part E 7.7.15): Status, Num_HCI_Command_Packets, Opcode.
 fn parse_command_status(buf: &[u8], out: &mut DuetosHciCommandStatus) -> bool {
     let mut hdr = DuetosHciEvent::default();
-    if !parse_event_packet(buf, &mut hdr) {
+    if !parse_event_header(buf, &mut hdr) {
         return false;
     }
     if hdr.event_code != HCI_EVT_COMMAND_STATUS {
@@ -193,9 +173,11 @@ fn parse_command_status(buf: &[u8], out: &mut DuetosHciCommandStatus) -> bool {
     true
 }
 
+/// Disconnection_Complete (Vol 4 Part E 7.7.5): Status, Connection_Handle
+/// (LE u16, raw 16 bits; caller masks 0x0FFF), Reason.
 fn parse_disconnection_complete(buf: &[u8], out: &mut DuetosHciDisconnectionComplete) -> bool {
     let mut hdr = DuetosHciEvent::default();
-    if !parse_event_packet(buf, &mut hdr) {
+    if !parse_event_header(buf, &mut hdr) {
         return false;
     }
     if hdr.event_code != HCI_EVT_DISCONNECTION_COMPLETE {
@@ -212,28 +194,8 @@ fn parse_disconnection_complete(buf: &[u8], out: &mut DuetosHciDisconnectionComp
     true
 }
 
-fn parse_le_meta(buf: &[u8], out: &mut DuetosHciLeMeta) -> bool {
-    let mut hdr = DuetosHciEvent::default();
-    if !parse_event_packet(buf, &mut hdr) {
-        return false;
-    }
-    if hdr.event_code != HCI_EVT_LE_META_EVENT {
-        return false;
-    }
-    if hdr.param_total_length < 1 {
-        return false;
-    }
-    let body_off = hdr.param_off as usize;
-    out.subevent_code = buf[body_off];
-    out.param_off = (body_off + 1) as u16;
-    out.param_size = (hdr.param_total_length - 1) as u16;
-    out.ok = 1;
-    true
-}
-
-/// Parse a HCI_Read_Local_Version_Information return-parameter
-/// block. The caller is responsible for stripping the
-/// Command_Complete envelope and handing us the 9-byte rparams.
+/// Parse an HCI_Read_Local_Version_Information return-parameter block.
+/// The caller strips the Command_Complete envelope and passes the 9-byte rparams.
 fn parse_read_local_version(buf: &[u8], out: &mut DuetosHciReadLocalVersion) -> bool {
     if buf.len() < 9 {
         return false;
@@ -248,7 +210,7 @@ fn parse_read_local_version(buf: &[u8], out: &mut DuetosHciReadLocalVersion) -> 
     true
 }
 
-/// Parse a HCI_Read_BD_ADDR return-parameter block (7 bytes).
+/// Parse an HCI_Read_BD_ADDR return-parameter block (7 bytes).
 fn parse_read_bd_addr(buf: &[u8], out: &mut DuetosHciReadBdAddr) -> bool {
     if buf.len() < 7 {
         return false;
@@ -267,7 +229,7 @@ fn parse_read_bd_addr(buf: &[u8], out: &mut DuetosHciReadBdAddr) -> bool {
 /// every non-null output pointer must remain writable for its declared C type.
 /// Input and output ranges must not alias for the duration of this call.
 #[no_mangle]
-pub unsafe extern "C" fn duetos_hci_parse_event_packet(buf: *const u8, len: usize, out: *mut DuetosHciEvent) -> bool {
+pub unsafe extern "C" fn duetos_hci_parse_event_header(buf: *const u8, len: usize, out: *mut DuetosHciEvent) -> bool {
     let mut out_scope = ();
     let Some(dst) = (unsafe { out_init(out, &mut out_scope) }) else {
         return false;
@@ -276,7 +238,7 @@ pub unsafe extern "C" fn duetos_hci_parse_event_packet(buf: *const u8, len: usiz
     let Some(slice) = (unsafe { slice_from_raw(buf, len, &buf_scope) }) else {
         return false;
     };
-    parse_event_packet(slice, dst)
+    parse_event_header(slice, dst)
 }
 
 /// # Safety
@@ -351,24 +313,6 @@ pub unsafe extern "C" fn duetos_hci_parse_disconnection_complete(
 /// every non-null output pointer must remain writable for its declared C type.
 /// Input and output ranges must not alias for the duration of this call.
 #[no_mangle]
-pub unsafe extern "C" fn duetos_hci_parse_le_meta(buf: *const u8, len: usize, out: *mut DuetosHciLeMeta) -> bool {
-    let mut out_scope = ();
-    let Some(dst) = (unsafe { out_init(out, &mut out_scope) }) else {
-        return false;
-    };
-    let buf_scope = ();
-    let Some(slice) = (unsafe { slice_from_raw(buf, len, &buf_scope) }) else {
-        return false;
-    };
-    parse_le_meta(slice, dst)
-}
-
-/// # Safety
-///
-/// Every non-null input pointer must remain readable for its paired length, and
-/// every non-null output pointer must remain writable for its declared C type.
-/// Input and output ranges must not alias for the duration of this call.
-#[no_mangle]
 pub unsafe extern "C" fn duetos_hci_parse_read_local_version(
     buf: *const u8,
     len: usize,
@@ -412,80 +356,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hci_event_command_complete_passes() {
-        let buf = [0x04u8, 0x0E, 4, 1, 0x03, 0x0C, 0x00];
+    fn hci_event_header_unprefixed_passes() {
+        let buf = [0x0Eu8, 4, 1, 0x03, 0x0C, 0x00];
         let mut out = DuetosHciEvent::default();
-        assert!(parse_event_packet(&buf, &mut out));
+        assert!(parse_event_header(&buf, &mut out));
         assert_eq!(out.event_code, 0x0E);
         assert_eq!(out.param_total_length, 4);
-        assert_eq!(out.param_off, 3);
+        assert_eq!(out.param_off, 2);
         assert_eq!(out.ok, 1);
     }
 
     #[test]
-    fn hci_wrong_packet_type_rejects() {
-        let buf = [0x01u8, 0x0E, 0];
-        let mut out = DuetosHciEvent::default();
-        assert!(!parse_event_packet(&buf, &mut out));
-    }
-
-    #[test]
     fn hci_truncated_params_rejects() {
-        let buf = [0x04u8, 0x0E, 10, 1, 2, 3];
+        let buf = [0x0Eu8, 10, 1, 2, 3];
         let mut out = DuetosHciEvent::default();
-        assert!(!parse_event_packet(&buf, &mut out));
+        assert!(!parse_event_header(&buf, &mut out));
     }
 
     #[test]
     fn hci_zero_param_length_passes() {
-        let buf = [0x04u8, 0x10, 0];
+        let buf = [0x10u8, 0];
         let mut out = DuetosHciEvent::default();
-        assert!(parse_event_packet(&buf, &mut out));
+        assert!(parse_event_header(&buf, &mut out));
         assert_eq!(out.param_total_length, 0);
     }
 
     #[test]
     fn hci_too_short_rejects() {
-        let buf = [0x04u8];
+        let buf = [0x0Eu8];
         let mut out = DuetosHciEvent::default();
-        assert!(!parse_event_packet(&buf, &mut out));
+        assert!(!parse_event_header(&buf, &mut out));
+    }
+
+    #[test]
+    fn h4_prefixed_buffer_is_not_a_command_complete() {
+        // 0x04 would be read as the event code (Connection_Request), not CC.
+        let buf = [0x04u8, HCI_EVT_COMMAND_COMPLETE, 4, 1, 0x03, 0x0C, 0x00];
+        let mut cc = DuetosHciCommandComplete::default();
+        assert!(!parse_command_complete(&buf, &mut cc));
     }
 
     // ---- Command_Complete body ----
 
     #[test]
-    fn command_complete_decodes() {
-        let buf = [
-            0x04u8,
-            HCI_EVT_COMMAND_COMPLETE,
-            7,
-            1,
-            0x03,
-            0x0C,
-            0x00,
-            0xAA,
-            0xBB,
-            0xCC,
-        ];
+    fn command_complete_unprefixed_decodes() {
+        let buf = [HCI_EVT_COMMAND_COMPLETE, 7, 1, 0x03, 0x0C, 0x00, 0xAA, 0xBB, 0xCC];
         let mut cc = DuetosHciCommandComplete::default();
         assert!(parse_command_complete(&buf, &mut cc));
         assert_eq!(cc.num_hci_command_packets, 1);
         assert_eq!(cc.command_opcode, 0x0C03);
-        assert_eq!(cc.return_parameters_off, 6);
+        assert_eq!(cc.return_parameters_off, 5);
         assert_eq!(cc.return_parameters_size, 4);
         assert_eq!(cc.ok, 1);
     }
 
     #[test]
     fn command_complete_wrong_event_rejects() {
-        let buf = [0x04u8, 0x10, 4, 0, 0, 0, 0];
+        let buf = [0x10u8, 4, 0, 0, 0, 0];
         let mut cc = DuetosHciCommandComplete::default();
         assert!(!parse_command_complete(&buf, &mut cc));
     }
 
     #[test]
     fn command_complete_too_short_body_rejects() {
-        let buf = [0x04u8, HCI_EVT_COMMAND_COMPLETE, 2, 1, 0];
+        let buf = [HCI_EVT_COMMAND_COMPLETE, 2, 1, 0];
         let mut cc = DuetosHciCommandComplete::default();
         assert!(!parse_command_complete(&buf, &mut cc));
     }
@@ -493,8 +427,8 @@ mod tests {
     // ---- Command_Status body ----
 
     #[test]
-    fn command_status_decodes() {
-        let buf = [0x04u8, HCI_EVT_COMMAND_STATUS, 4, 0, 1, 0x06, 0x04];
+    fn command_status_unprefixed_decodes() {
+        let buf = [HCI_EVT_COMMAND_STATUS, 4, 0, 1, 0x06, 0x04];
         let mut cs = DuetosHciCommandStatus::default();
         assert!(parse_command_status(&buf, &mut cs));
         assert_eq!(cs.status, 0);
@@ -504,7 +438,7 @@ mod tests {
 
     #[test]
     fn command_status_wrong_len_rejects() {
-        let buf = [0x04u8, HCI_EVT_COMMAND_STATUS, 5, 0, 1, 0x06, 0x04, 0xAA];
+        let buf = [HCI_EVT_COMMAND_STATUS, 5, 0, 1, 0x06, 0x04, 0xAA];
         let mut cs = DuetosHciCommandStatus::default();
         assert!(!parse_command_status(&buf, &mut cs));
     }
@@ -512,8 +446,8 @@ mod tests {
     // ---- Disconnection_Complete ----
 
     #[test]
-    fn disconnection_complete_decodes() {
-        let buf = [0x04u8, HCI_EVT_DISCONNECTION_COMPLETE, 4, 0, 0x40, 0x00, 0x13];
+    fn disconnection_complete_unprefixed_decodes() {
+        let buf = [HCI_EVT_DISCONNECTION_COMPLETE, 4, 0, 0x40, 0x00, 0x13];
         let mut dc = DuetosHciDisconnectionComplete::default();
         assert!(parse_disconnection_complete(&buf, &mut dc));
         assert_eq!(dc.status, 0);
@@ -521,23 +455,11 @@ mod tests {
         assert_eq!(dc.reason, 0x13);
     }
 
-    // ---- LE Meta ----
-
     #[test]
-    fn le_meta_decodes() {
-        let buf = [0x04u8, HCI_EVT_LE_META_EVENT, 3, 0x02, 0xAA, 0xBB];
-        let mut le = DuetosHciLeMeta::default();
-        assert!(parse_le_meta(&buf, &mut le));
-        assert_eq!(le.subevent_code, 0x02);
-        assert_eq!(le.param_off, 4);
-        assert_eq!(le.param_size, 2);
-    }
-
-    #[test]
-    fn le_meta_zero_plen_rejects() {
-        let buf = [0x04u8, HCI_EVT_LE_META_EVENT, 0];
-        let mut le = DuetosHciLeMeta::default();
-        assert!(!parse_le_meta(&buf, &mut le));
+    fn disconnection_complete_wrong_len_rejects() {
+        let buf = [HCI_EVT_DISCONNECTION_COMPLETE, 5, 0, 0x40, 0x00, 0x13, 0xAA];
+        let mut dc = DuetosHciDisconnectionComplete::default();
+        assert!(!parse_disconnection_complete(&buf, &mut dc));
     }
 
     // ---- Read_Local_Version + Read_BD_ADDR rparams ----
@@ -566,5 +488,15 @@ mod tests {
         let mut a = DuetosHciReadBdAddr::default();
         assert!(parse_read_bd_addr(&rp, &mut a));
         assert_eq!(a.bd_addr, [0x66, 0x55, 0x44, 0x33, 0x22, 0x11]);
+    }
+
+    #[test]
+    fn ffi_rejects_oversize_len_gt_isize_max() {
+        let buf = [0x0Eu8, 0x04, 0x01, 0x03, 0x0C, 0x00];
+        let mut ev = DuetosHciEvent::default();
+        let bad_len = (isize::MAX as usize) + 1;
+        // SAFETY: `slice_from_raw` must reject `len > isize::MAX` before forming a slice.
+        assert!(!unsafe { duetos_hci_parse_event_header(buf.as_ptr(), bad_len, &mut ev) });
+        assert_eq!(ev.ok, 0);
     }
 }
