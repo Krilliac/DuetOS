@@ -326,6 +326,8 @@ bool AmdViEnqueueCommand(AmdViIommuInfo& info, const amdvi::AmdViCommand& cmd);
 /// Drain pending 128-bit events from one IOMMU's Event Log ring. Raw,
 /// unserialised: for synthetic windows (self-test, host tests) only. A
 /// g_iommus[] unit is drained through AmdViPollEvents / the event-log IRQ.
+/// Like a poll, it restarts an overflowed event log: process context only,
+/// no amdvi lock held. `overflow_out` reports the latched EventOverflow.
 u32 AmdViDrainEventsOnMmio(AmdViIommuInfo& info, amdvi::AmdViEvent* last_out, bool* overflow_out, bool log_serial);
 
 /// Program one IOMMU's MMIO register window with the given paging state and

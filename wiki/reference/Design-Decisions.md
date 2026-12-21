@@ -19030,3 +19030,17 @@ Rejected:
   destination could then delete each other's temp, and the first would rename
   the second's half-written file over `<dest>` after verifying only its own
   buffer.
+
+## 2026-12-21 - AMD-Vi event-log restart runs from the poll, in spec order (LG-11)
+
+After an overflow the next `AmdViPollEvents` restarts logging as AMD spec 48882
+(rev 3.11) section 2.5.1 orders it: EventLogRun=0, EventLogEn=0, W1C
+EventOverflow, EventLogEn=1. EventOverflow stays latched until then.
+
+Rejected:
+- Restarting from the event-log IRQ: the EventLogRun wait is a bounded spin of
+  uncached reads, too long for interrupt context, and a faulting device could
+  make it recur.
+- W1C of EventOverflow in the drain (the old code): the unit stays stopped and
+  nothing records that it needs a restart.
+- Forcing EventLogEn=0 while EventLogRun=1: the spec gives no such step.
