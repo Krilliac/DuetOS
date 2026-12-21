@@ -10375,6 +10375,44 @@ fuvm_extract_span(
     browser_assistant_worker
 )
 
+# Shell submit from the palette, the quake dropdown and the Terminal app never
+# runs with CompositorLock held (commands take it themselves).
+add_host_test(compositor_submit_unlocked)
+fuvm_extract_span(
+    compositor_submit_unlocked
+    core/boot_tasks.cpp
+    "    case QuickLaunchCommand::RunShellCommand:\n    {"
+    "SerialWrite(\"[ui] palette run-shell\\n\");\n        break;\n    }"
+    submit_palette_case
+)
+fuvm_extract_span(
+    compositor_submit_unlocked
+    core/boot_tasks.cpp
+    "        if (duetos::drivers::video::QuakeShellIsTargetOpen())\n        {"
+    "                if (consumed)\n                {\n                    continue;\n                }\n            }\n        }"
+    submit_quake_block
+)
+fuvm_extract_span(
+    compositor_submit_unlocked
+    core/boot_tasks.cpp
+    "                if (active == duetos::apps::terminal::TerminalWindow())\n                {"
+    "return duetos::apps::terminal::TerminalFeedChar(ch);\n                }"
+    submit_terminal_route
+)
+fuvm_extract_span(
+    compositor_submit_unlocked
+    core/boot_tasks.cpp
+    "            duetos::drivers::video::CompositorUnlock();\n            if (defer_terminal_submit)"
+    "(void)duetos::apps::terminal::TerminalFeedChar('\\n');\n            }"
+    submit_terminal_after_unlock
+)
+
+# A task waiting on its own console-stdin queue is not reported as hung; every
+# other wait still is.
+add_host_test(sched_hung_task_stdin_exempt)
+target_compile_definitions(test_sched_hung_task_stdin_exempt PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(sched_hung_task_stdin_exempt sched/sched.cpp "u64 SchedSnapshotBlockedTasks" sched_snapshot_blocked)
+
 # L10b (flock-noop): pure fs/locks rules + OFD final-release hook + TSan, plus
 # handler-level DoFlock / DoFcntl / linux_file_locks.cpp compiled verbatim.
 add_host_test(linux_file_locks)
