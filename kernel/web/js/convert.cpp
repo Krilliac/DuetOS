@@ -557,6 +557,7 @@ Result<bool> LooseEqualsResult(Interp& I, const JsValue& a, const JsValue& b)
     // number vs string
     if (a.type == JsType::Number && b.type == JsType::String)
     {
+        I.ChargeBulk(b.as.str ? b.as.str->len / kBulkBytesPerItem : 0);
         const JsValue bn = StringToNumberValue(b.as.str ? b.as.str->data : "", b.as.str ? b.as.str->len : 0);
         return NumCompare(a, bn) == 0;
     }
@@ -895,6 +896,7 @@ Result<JsValue> ToNumber(Interp& I, const JsValue& v)
     case JsType::Boolean:
         return JsValue::Int(v.as.boolean ? 1 : 0);
     case JsType::String:
+        I.ChargeBulk(v.as.str ? v.as.str->len / kBulkBytesPerItem : 0);
         return StringToNumberValue(v.as.str ? v.as.str->data : "", v.as.str ? v.as.str->len : 0);
     case JsType::Symbol:
         return ThrowTypeError(I, "Cannot convert a Symbol value to a number");

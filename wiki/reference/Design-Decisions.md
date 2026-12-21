@@ -18969,3 +18969,12 @@ Rejected:
 - Panicking on a malformed optional table to make firmware bugs visible: one bad table made the machine unbootable, and the WARN carries the same information.
 - Treating a zero-length OperationRegion as "length unknown": it switched the bounds check off for the whole region.
 - Assuming zero for the untouched bits when the read half of a partial field write fails (meant for write-only registers): it cleared neighbouring control bits. A write covering the whole access unit still needs no read.
+
+### Script budget: charge at the dispatch point, no id index (2026-12-21, DP-16)
+
+Work done inside a builtin or DOM call counts against the script's step budget. Allocating builtins are metered in one place, by the arena bytes they leave behind (`ArenaWorkGuard`); only loops that allocate nothing carry their own charge. The budget saturates at zero, so a short single pass may ignore the result and the next evaluated node raises the Timeout.
+
+Rejected:
+- A `Tick()` in every loop of every builtin: dozens of sites, and the next new builtin would miss it.
+- Raising the 5,000,000-step budget: the ordinary-page test and the existing web tests all pass within it.
+- An id index for `getElementById`: it must follow every attribute and tree mutation, and charging the walk already bounds the cost. Worth its own change if real pages need the speed.

@@ -270,6 +270,7 @@ Result<void> SpreadIntoArgs(Interp& I, const JsValue& v)
     {
         // Re-read length each step: a getter-free array cannot change here,
         // but stay robust to it anyway.
+        I.ChargeBulk(v.as.obj->length);
         for (u32 i = 0; i < v.as.obj->length; ++i)
             JS_TRY(PushArg(I, v.as.obj->elems[i]));
         return {};
@@ -643,6 +644,7 @@ Result<JsValue> MakeTemplateObject(Interp& I, const AstNode* n)
 
 Result<JsValue> ConcatStrings(Interp& I, const JsString* sa, const JsString* sb)
 {
+    I.ChargeBulk((static_cast<u64>(sa->len) + sb->len) / kBulkBytesPerItem);
     // WTF-8 concatenation: a trailing lone high surrogate (ED A0..AF 80..BF)
     // followed by a leading lone low surrogate (ED B0..BF 80..BF) fuses into
     // the 4-byte UTF-8 form of the astral code point.
@@ -697,8 +699,20 @@ Result<JsValue> ConcatStrings(Interp& I, const JsString* sa, const JsString* sb)
     return JsValue::Str(js);
 }
 
+// Comparing two distinct strings can read both up to the shorter length.
+void ChargeStringCompare(Interp& I, const JsValue& a, const JsValue& b)
+{
+    if (a.type != JsType::String || b.type != JsType::String || a.as.str == b.as.str || !a.as.str || !b.as.str)
+        return;
+    const u32 la = a.as.str->len;
+    const u32 lb = b.as.str->len;
+    I.ChargeBulk((la < lb ? la : lb) / kBulkBytesPerItem);
+}
+
 Result<JsValue> EvalBinaryOp(Interp& I, Op op, JsValue a, JsValue b)
 {
+    if (op == Op::EqEq || op == Op::NotEq || op == Op::StrictEq || op == Op::StrictNotEq)
+        ChargeStringCompare(I, a, b);
     if (op == Op::EqEq)
     {
         JS_TRY_ASSIGN(bool eq, LooseEqualsResult(I, a, b));
@@ -781,6 +795,7 @@ Result<JsValue> EvalBinaryOp(Interp& I, Op op, JsValue a, JsValue b)
         int cmp = 0;
         if (a.type == JsType::String && b.type == JsType::String)
         {
+            ChargeStringCompare(I, a, b);
             cmp = CompareStringsUtf16(a.as.str, b.as.str);
         }
         else
@@ -961,6 +976,7 @@ Result<JsValue> WriteMember(Interp& I, const JsValue& obj, const char* key, u32 
     // Accessor / read-only lookup along the prototype chain ([[Set]]).
     for (JsObject* cur = o; cur; cur = cur->proto)
     {
+        ChargePropScan(I, cur);
         Prop* pr = ObjFindOwn(cur, key, keyLen);
         if (!pr)
             continue;
@@ -982,6 +998,9 @@ Result<JsValue> WriteMember(Interp& I, const JsValue& obj, const char* key, u32 
     if (o->hostSet)
     {
         I.arena.Poison(); // DP-13: host hook may retain JsValues in C++ state
+        const ArenaWorkGuard work(I);
+        if (val.type == JsType::String && val.as.str) // innerHTML / textContent / attributes read it all
+            I.ChargeBulk(val.as.str->len / kBulkBytesPerItem);
         JS_TRY_ASSIGN(bool handled, o->hostSet(I, o, key, keyLen, val));
         if (handled)
             return val;
@@ -1006,6 +1025,8 @@ Result<JsValue> WriteMember(Interp& I, const JsValue& obj, const char* key, u32 
         }
         if (newLen < 0 || newLen >= static_cast<i64>(kMaxArrayIndex))
             return ThrowRangeError(I, "Invalid array length", ErrorCode::InvalidArgument);
+        if (newLen > static_cast<i64>(o->length))
+            I.ChargeBulk(static_cast<u64>(newLen) - o->length); // the gap is filled with undefined
         if (!ArrResize(o, I.arena, static_cast<u32>(newLen)))
             return Err{ErrorCode::OutOfMemory};
         return val;
@@ -1056,7 +1077,10 @@ Result<JsValue> WriteIndex(Interp& I, const JsValue& obj, const JsValue& idx, co
     if (obj.as.obj->isArray && idx.IsNumber() && idx.as.num.isInt && idx.as.num.ival >= 0 &&
         idx.as.num.ival < static_cast<i64>(kMaxArrayIndex))
     {
-        if (!ArrSet(obj.as.obj, I.arena, static_cast<u32>(idx.as.num.ival), val))
+        const u32 at = static_cast<u32>(idx.as.num.ival);
+        if (at > obj.as.obj->length)
+            I.ChargeBulk(at - obj.as.obj->length); // the gap is filled with undefined
+        if (!ArrSet(obj.as.obj, I.arena, at, val))
             return Err{ErrorCode::OutOfMemory};
         return val;
     }
@@ -1064,6 +1088,8 @@ Result<JsValue> WriteIndex(Interp& I, const JsValue& obj, const JsValue& idx, co
     u32 uIdx = 0;
     if (obj.as.obj->isArray && ParseCanonicalArrayIndex(k->data, k->len, uIdx))
     {
+        if (uIdx > obj.as.obj->length)
+            I.ChargeBulk(uIdx - obj.as.obj->length);
         if (!ArrSet(obj.as.obj, I.arena, uIdx, val))
             return Err{ErrorCode::OutOfMemory};
         return val;

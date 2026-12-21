@@ -171,6 +171,9 @@ struct Interp
     JsValue pendingThrow;
     bool hasPendingThrow = false;
 
+    // Items handled by engine loops since the last whole step (0..63).
+    u32 bulkItems = 0;
+
     Interp(Arena& a, ConsoleBuf& c) : arena(a), console(c), global(nullptr) {}
 
     bool Tick()
@@ -180,6 +183,51 @@ struct Interp
         --stepBudget;
         return true;
     }
+
+    // Charge work an engine loop does on behalf of the page: 1 step per 64
+    // items, remainder carried over, so a script cannot buy a long scan for
+    // the price of one call. Returns false when the budget is spent. The
+    // budget saturates at 0, so a caller whose single pass is short may ignore
+    // the result: the next Tick() raises the Timeout.
+    bool ChargeBulk(u64 items)
+    {
+        const u64 total = items + bulkItems;
+        bulkItems = static_cast<u32>(total & 63u);
+        const u64 steps = total / 64u;
+        stepBudget = steps < stepBudget ? stepBudget - steps : 0;
+        return stepBudget != 0;
+    }
+};
+
+// Bytes of string scan or arena growth that count as one ChargeBulk item.
+inline constexpr u32 kBulkBytesPerItem = 8;
+
+// Property maps are linear chunk chains. Ordinary objects stay free to look
+// up; past this many properties each lookup is charged for the scan.
+inline constexpr u32 kFreePropScan = 256;
+
+inline void ChargePropScan(Interp& I, const JsObject* o)
+{
+    if (o && o->propCount > kFreePropScan)
+        I.ChargeBulk(o->propCount);
+}
+
+// Charges the JS-arena bytes a native call or a host hook leaves behind. Every
+// builtin that copies, slices, enumerates or serialises allocates its result,
+// so this one guard at the dispatch point meters them all.
+struct ArenaWorkGuard
+{
+    Interp& I;
+    const u64 before;
+    explicit ArenaWorkGuard(Interp& interp) : I(interp), before(interp.arena.Used()) {}
+    ~ArenaWorkGuard()
+    {
+        const u64 after = I.arena.Used();
+        if (after > before)
+            I.ChargeBulk((after - before) / kBulkBytesPerItem);
+    }
+    ArenaWorkGuard(const ArenaWorkGuard&) = delete;
+    ArenaWorkGuard& operator=(const ArenaWorkGuard&) = delete;
 };
 
 // Function.prototype.bind payload (JsFunction::nativeCtx of a kFnBound

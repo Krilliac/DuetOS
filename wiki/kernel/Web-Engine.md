@@ -277,6 +277,19 @@ live path.
   ISO-8601 / RFC-3339 date-string parsing via `new Date("...")` and
   `Date.parse`, `Date.UTC`, and UTC getters/setters, without local-timezone
   tables); `new` works only for native ctors (e.g. `Date`).
+- **The step budget covers work inside a call (DP-16).** One evaluated node is
+  one step; loops in the engine add 1 step per 64 items
+  (`Interp::ChargeBulk`, remainder carried). `ArenaWorkGuard` at the
+  `CallNative`, `hostGet` and `hostSet` dispatch points charges the arena bytes
+  a call leaves behind, which covers every builtin that copies or serialises.
+  Scans that allocate nothing charge themselves: array search / reverse / shift
+  / sort, string compare, index into non-ASCII text, trim and number parsing,
+  lookups on objects with more than 256 properties, for-in and spread. DOM
+  id/tag/class/`textContent` walks charge one step per visited node like
+  `querySelector`; sibling walks use the bulk rate. A full miss on a
+  4096-node page costs 4096 of the 5,000,000 steps, so a script gets about
+  1,200 of them. Host test `tests/host/test_web_js_dom_caps.cpp`.
+  **GAP:** variable lookup in a scope with hundreds of names is still one step.
 - **Layout:** CSS Flexbox (`layout_flex.cpp`) implements `display:flex`/`inline-flex`,
   `flex-direction`, `flex-wrap`, `justify-content`, `align-items`/`align-self`
   (including `baseline`), `align-content`, `order`, `margin: auto`,
