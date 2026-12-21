@@ -2,6 +2,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "drivers/iommu/iommu.h"
 #include "drivers/pci/pci.h"
 #include "log/klog.h"
 #include "mm/paging.h"
@@ -106,7 +107,10 @@ void PspInit()
     g_init_done = true;
 
     const u64 n = duetos::drivers::pci::PciDeviceCount();
-    for (u64 i = 0; i < n && g_count < kMaxPspDevices; ++i)
+    u32 detected_count = 0;
+    u32 failed_fence_count = 0;
+    u32 iommu_only_count = 0;
+    for (u64 i = 0; i < n; ++i)
     {
         const auto& d = duetos::drivers::pci::PciDevice(i);
         if (d.vendor_id != kVendorAmd)
@@ -114,6 +118,7 @@ void PspInit()
         const PspRole role = ClassifyDeviceId(d.device_id);
         if (role == PspRole::Unknown)
             continue;
+        ++detected_count;
 
         PspDeviceInfo info{};
         info.live = true;
@@ -126,7 +131,7 @@ void PspInit()
         info.role_tag = PspRoleTag(role);
 
         const auto bar0 = duetos::drivers::pci::PciReadBar(d.addr, 0);
-        if (bar0.size != 0 && !bar0.is_io)
+        if (bar0.address != 0ULL && bar0.size != 0 && !bar0.is_io)
         {
             // PSP / SMU register files are small. Map a single
             // page so the existence of the BAR is observed; the
@@ -143,7 +148,7 @@ void PspInit()
         // registered, config writes are denied. This closes the
         // standard PCIe DMA initiator path on this BDF; AMD's
         // private PSP-mailbox DMA paths still go through the
-        // chipset until IOMMU lands and remaps them.
+        // chipset unless strict IOMMU isolation is active.
         constexpr u8 kCfgCmdSts = 0x04;
         constexpr u32 kCmdBusMasterEnable = 1u << 2;
         const u32 cmdsts = duetos::drivers::pci::PciConfigRead32(d.addr, kCfgCmdSts);
@@ -157,6 +162,8 @@ void PspInit()
             bme_cleared = ((readback & kCmdBusMasterEnable) == 0);
         }
 
+        const bool iommu_strict = duetos::drivers::iommu::IommuStrictIsolationActive();
+
         arch::SerialWrite("[psp] device=");
         arch::SerialWriteHex(info.device_id);
         arch::SerialWrite(" role=");
@@ -169,14 +176,13 @@ void PspInit()
         arch::SerialWriteHex(info.mmio_size);
         arch::SerialWrite(" bme_cleared=");
         arch::SerialWriteHex(bme_cleared ? 1u : 0u);
+        arch::SerialWrite(" iommu_strict=");
+        arch::SerialWriteHex(iommu_strict ? 1u : 0u);
         arch::SerialWrite("\n");
 
-        KLOG_WARN("drivers/psp",
-                  "AMD PSP / SMU host interface detected — fenced (DMA-capable coprocessor with vendor firmware)");
-
-        // Register with the central guard. The fence becomes
-        // active immediately — any subsequent MapMmio that
-        // overlaps this BAR returns nullptr.
+        // Always register the MMIO/config guard for defense-in-depth so no
+        // kernel path can remap the BAR or write config space, while recording
+        // whether strict IOMMU DMA quarantine is actually active.
         duetos::security::FencedDevice fenced{};
         fenced.kind = RoleToCoProc(role);
         fenced.vendor_id = info.vendor_id;
@@ -186,14 +192,59 @@ void PspInit()
         fenced.function = info.function;
         fenced.mmio_phys = info.mmio_phys;
         fenced.mmio_size = info.mmio_size;
+        fenced.dma_quarantine = iommu_strict;
         duetos::security::MePspGuardRegister(fenced);
 
-        g_devices[g_count++] = info;
+        if (bme_cleared)
+        {
+            KLOG_WARN("drivers/psp",
+                      "AMD PSP / SMU host interface detected -- fenced (DMA-capable coprocessor with vendor firmware)");
+        }
+        else if (iommu_strict)
+        {
+            ++iommu_only_count;
+            KLOG_WARN("drivers/psp",
+                      "AMD PSP / SMU BME remained set -- relying on strict IOMMU DMA isolation plus MMIO/config guard");
+        }
+        else
+        {
+            ++failed_fence_count;
+            arch::SerialWrite(
+                "[psp] SECURITY FAILURE: BME remained set without strict IOMMU isolation -- DMA fence FAILED\n");
+            KLOG_ERROR("drivers/psp",
+                       "AMD PSP / SMU DMA fence FAILED: Bus Master Enable remained set without strict IOMMU isolation");
+            if (duetos::drivers::iommu::IommuRequireEffective())
+            {
+                core::Panic("drivers/psp",
+                            "AMD PSP / SMU BME clear failed without strict IOMMU isolation (DUETOS_IOMMU_REQUIRE)");
+            }
+        }
+
+        if (g_count < kMaxPspDevices)
+        {
+            g_devices[g_count++] = info;
+        }
+        else
+        {
+            KLOG_WARN("drivers/psp", "PSP inventory table full -- device still fenced via MePspGuard");
+        }
     }
 
-    if (g_count == 0)
+    if (detected_count == 0)
     {
         KLOG_INFO("drivers/psp", "no AMD PSP / SMU device present");
+    }
+    else if (failed_fence_count > 0)
+    {
+        KLOG_ERROR("drivers/psp",
+                   "DEGRADED -- AMD PSP / SMU DMA fence failed on one or more devices (BME remained set without "
+                   "strict IOMMU)");
+    }
+    else if (iommu_only_count > 0)
+    {
+        KLOG_WARN("drivers/psp",
+                  "online -- devices probed; BME remained set on one or more devices, relying on strict IOMMU "
+                  "isolation");
     }
     else
     {

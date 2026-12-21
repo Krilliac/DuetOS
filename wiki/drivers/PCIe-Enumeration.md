@@ -48,9 +48,15 @@ An MCFG entry's base address always corresponds to bus 0 of its
 segment, even when its bus range starts higher (PCI Firmware spec;
 Linux `Documentation/PCI/acpi-info.rst`). `detail::PlanEcamWindow`
 therefore maps from `base + (start_bus << 20)`, and the config
-accessors offset from `start_bus` within that window. Before this a
-host bridge whose range started at bus 0x40 read bus 0's config space
-for bus 0x40.
+accessors offset from `start_bus` within that window. Both
+`AcpiParseMcfgEntries` and `PlanEcamWindow` enforce 1 MiB alignment,
+`>= 0x100000`, and overflow-safe full bus-span bounds `<= 2^52`;
+`MapMcfgRecord` further requires the planned ECAM span to be fully
+covered by Multiboot2 E820 `Reserved` memory with zero overlap against
+RAM, ACPI, or NVS regions (failing closed to legacy port I/O if the
+E820 map is absent or malformed). Before this a host bridge whose
+range started at bus 0x40 read bus 0's config space for bus 0x40, and
+an unvalidated MCFG record could wrap or point into RAM.
 
 `PciRescanSelfTest` runs right after the boot enumeration: a
 Teardown/Enumerate pair, a `PciRescan` and a `PciTryRescan` must keep
@@ -159,9 +165,15 @@ example `NvmeInit` matches class `01/08/02`.
   yet (GAP in `pci.cpp`); a failed route returns its vector to the pool.
   `PciMsixRouteSimple` maps the MSI-X table through `mm::MapMmioShared`,
   so repeated binds of a device (one per virtio queue / config vector,
-  every driver restart or rescan) reuse one arena window. The post-bind
-  boot self-test `[pci-msix-map-selftest]` re-maps the table of every
-  function a driver MSI-X-enabled and fails if that costs any arena;
+  every driver restart or rescan) reuse one arena window. Before mapping,
+  `MapMsixTable` validates the BAR geometry and physical address via
+  `PciValidateMsixBar` (rejecting zero/unmapped BARs, addresses `< 1 MiB`
+  or `>= 2^52`, any overlap with non-reserved E820 RAM/ACPI/NVS regions,
+  mapped ECAM windows, peer PCI device BARs, same-device sibling BARs, or
+  post-enumeration BAR mismatches), and `PciMsixFind` / `PciMsixEnable` /
+  mask helpers require capability offsets within `[0x40, 0xF4]`. The
+  post-bind boot self-test `[pci-msix-map-selftest]` re-maps the table of
+  every function a driver MSI-X-enabled and fails if that costs any arena;
   it never maps an unclaimed function.
 
 GPU discovery uses class `0x03` (display controller). The probe

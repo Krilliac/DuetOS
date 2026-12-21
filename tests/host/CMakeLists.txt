@@ -10516,3 +10516,43 @@ host_kernel_function(spawn_least_priv_l24 fs/file_route.cpp "bool FileWriteKindR
 # (`duet_pkg_core.h`) and real `duet-pkg.c` CLI verify/install/selftest under an
 # in-memory VFS + VM allocator shim.
 add_host_test(duet_pkg_core)
+
+# FIX-dp-a64-pci-psp: Deep Pass high-severity regressions (db:s05:00, db:s05:01,
+# gm:s05:00, db:s15:00, db:s15:01, db:s15:02, gm:s01:01).
+if(NOT MSVC)
+add_host_test(dp_a64_virtio_blk_ro)
+target_compile_definitions(test_dp_a64_virtio_blk_ro PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(dp_a64_virtio_blk_ro arch/aarch64/hw/virtio.cpp "bool Sector0Ok" dpa64_sector0_ok)
+host_kernel_function_optional(dp_a64_virtio_blk_ro arch/aarch64/hw/virtio.cpp "bool BlkWriteSelfTestAllowed" dpa64_blk_write_allowed)
+host_kernel_function(dp_a64_virtio_blk_ro arch/aarch64/hw/virtio.cpp "bool ProbeBlk" dpa64_probe_blk)
+
+add_host_test(dp_a64_pci_bounds)
+target_compile_definitions(test_dp_a64_pci_bounds PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(dp_a64_pci_bounds arch/aarch64/hw/pci.cpp "u64 SizeBar" dpa64_pci_size_bar)
+host_kernel_function(dp_a64_pci_bounds arch/aarch64/hw/pci.cpp "void AssignBars" dpa64_pci_assign_bars)
+host_kernel_function(dp_a64_pci_bounds arch/aarch64/hw/pci.cpp "bool ProbeVirtioPci" dpa64_pci_probe_virtio)
+
+add_host_test(dp_a64_sched_join_uaf)
+target_compile_definitions(test_dp_a64_sched_join_uaf PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_dp_a64_sched_join_uaf PRIVATE Threads::Threads)
+host_kernel_function(dp_a64_sched_join_uaf arch/aarch64/hw/sched.cpp "void FreeThread" dpa64_sched_free_thread)
+host_kernel_function(dp_a64_sched_join_uaf arch/aarch64/hw/sched.cpp "u32 ThreadWaitDead" dpa64_sched_wait_dead)
+host_kernel_function(dp_a64_sched_join_uaf arch/aarch64/hw/sched.cpp "extern \"C\" void SchedFinishSwitchC" dpa64_sched_finish_switch)
+
+add_host_test(dp_pci_msix_mcfg_bounds)
+target_compile_definitions(test_dp_pci_msix_mcfg_bounds PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function_optional(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "void EnsurePhysicalMemoryMapLoaded" dppci_ensure_mmap)
+host_kernel_function_optional(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "bool PciValidateEcamRange" dppci_validate_ecam_range)
+host_kernel_function_optional(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "bool PciValidateMsixBar" dppci_validate_msix_bar)
+host_kernel_function(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "bool PciMsixFind" dppci_msix_find)
+host_kernel_function(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "::duetos::core::Result<MsixTableMap> MapMsixTable" dppci_map_msix_table)
+host_kernel_function(dp_pci_msix_mcfg_bounds drivers/pci/pci.cpp "void MapMcfgRecord" dppci_map_mcfg_record)
+endif()
+
+add_host_test(dp_psp_bme_fence)
+target_compile_definitions(test_dp_psp_bme_fence PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(dp_psp_bme_fence drivers/psp/psp.cpp "void PspInit" dppsp_psp_init)
+
+add_host_test(dp_acpi_mb2_rsdp)
+target_compile_definitions(test_dp_acpi_mb2_rsdp PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(dp_acpi_mb2_rsdp acpi/acpi.cpp "const Rsdp* FindRsdpInMultiboot" dpacpi_find_rsdp)

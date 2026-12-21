@@ -34,6 +34,13 @@ extern "C"
 namespace duetos::arch::aarch64::hw
 {
 
+// Serializes Thread::join_waiter publication, kDead transition, Wake(waiter),
+// and FreeThread so a join waiter returning early from Block() cannot observe
+// kDead and be freed before SchedFinishSwitchC finishes hw::Wake(waiter).
+// Lock order: g_join_lock -> rq_lock (never the reverse; IRQs are masked while
+// held so SchedIrqExit cannot re-enter SchedFinishSwitchC on the same CPU).
+IrqSpinLock g_join_lock{};
+
 namespace
 {
 
@@ -96,6 +103,10 @@ void CheckCanary(const Thread* t)
 
 void FreeThread(Thread* t)
 {
+    // Wait out any in-flight SchedFinishSwitchC wake of a join_waiter before
+    // returning this Thread struct to the heap.
+    const u64 jdaif = g_join_lock.LockIrqSave();
+    g_join_lock.UnlockIrqRestore(jdaif);
     if (t->owns_stack && t->kstack_slot != ~0u)
     {
         KstackFree(t->kstack_slot);
@@ -721,15 +732,19 @@ u32 ThreadWaitDead(Thread* t)
     u32 blocks = 0;
     for (;;)
     {
+        const u64 jdaif = g_join_lock.LockIrqSave();
         u64 daif = 0;
         CpuLocal* tc = LockHome(t, &daif);
         if (t->state == ThreadState::kDead)
         {
+            t->join_waiter = nullptr;
             tc->rq_lock.UnlockIrqRestore(daif);
+            g_join_lock.UnlockIrqRestore(jdaif);
             return blocks;
         }
         t->join_waiter = CurrentThread();
         tc->rq_lock.UnlockIrqRestore(daif);
+        g_join_lock.UnlockIrqRestore(jdaif);
         ++blocks;
         Block();
     }
@@ -1171,12 +1186,18 @@ extern "C" void SchedFinishSwitchC()
         hw::FreeThread(prev);
         return;
     }
+    // Hold g_join_lock (outer to rq_lock, IRQs already masked) across kDead
+    // publication, clearing join_waiter, and Wake(waiter) so waiter cannot
+    // observe kDead, exit, and be freed before Wake(waiter) completes.
+    hw::g_join_lock.LockNoIrq();
     hw::CpuLocal* pc = hw::CpuByIndex(prev->cpu);
     pc->rq_lock.LockNoIrq();
     prev->state = hw::ThreadState::kDead;
     hw::Thread* waiter = prev->join_waiter;
+    prev->join_waiter = nullptr;
     pc->rq_lock.UnlockNoIrq();
     hw::Wake(waiter);
+    hw::g_join_lock.UnlockNoIrq();
 }
 
 extern "C" [[noreturn]] void SchedThreadReturnedC()

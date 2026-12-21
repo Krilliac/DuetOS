@@ -5,6 +5,7 @@
 #include "arch/aarch64/hw/gic.h"
 #include "arch/aarch64/hw/hw.h"
 #include "arch/aarch64/hw/its.h"
+#include "arch/aarch64/hw/pci_bounds.h"
 #include "arch/aarch64/hw/percpu.h"
 #include "arch/aarch64/hw/sched.h"
 #include "arch/aarch64/hw/timer.h"
@@ -139,21 +140,32 @@ void WriteHex16(u32 v)
 }
 
 // Size BAR `bar` (memory decode must be off). Returns its size (0 if
-// unimplemented or I/O) and whether it is 64-bit.
+// unimplemented, I/O, or malformed) and whether it is 64-bit.
 u64 SizeBar(u64 fva, u32 bar, bool* is64)
 {
+    *is64 = false;
+    if (bar >= 6u)
+    {
+        return 0;
+    }
     const u32 off = kCfgBar0 + 4 * bar;
     const u32 orig = Cfg32(fva, off);
     if ((orig & 1u) != 0)
     {
         return 0; // I/O space
     }
-    *is64 = (orig & 0x6u) == 0x4u;
+    const bool wide = (orig & 0x6u) == 0x4u;
+    if ((orig & 0x6u) == 0x6u || (wide && bar >= 5u))
+    {
+        // Reserved encoding or BAR5 claiming 64-bit (would probe 0x28 Cardbus CIS).
+        return 0;
+    }
+    *is64 = wide;
     CfgW32(fva, off, 0xFFFFFFFFu);
     const u32 lo = Cfg32(fva, off) & ~0xFu;
     CfgW32(fva, off, orig);
     u64 mask = 0xFFFFFFFF00000000ULL | lo;
-    if (*is64)
+    if (wide)
     {
         const u32 orig_hi = Cfg32(fva, off + 4);
         CfgW32(fva, off + 4, 0xFFFFFFFFu);
@@ -161,7 +173,16 @@ u64 SizeBar(u64 fva, u32 bar, bool* is64)
         CfgW32(fva, off + 4, orig_hi);
         mask = (static_cast<u64>(hi) << 32) | lo;
     }
-    return (lo == 0 && !*is64) ? 0 : (~mask + 1);
+    if ((!wide && lo == 0u) || mask == 0ULL)
+    {
+        return 0;
+    }
+    const u64 size = ~mask + 1ULL;
+    if (size == 0ULL || (size & (size - 1ULL)) != 0ULL || mask != ~(size - 1ULL))
+    {
+        return 0;
+    }
+    return size;
 }
 
 struct Window
@@ -194,10 +215,11 @@ void AssignBars(FnBars* fb, Window* win)
     {
         bool is64 = false;
         const u64 size = SizeBar(fb->fva, bar, &is64);
-        if (size != 0 && (size & (size - 1)) == 0)
+        u64 addr = 0;
+        if (size != 0 && AlignUpInWindow(win->bus, win->size, kMmio32Mapped, win->next, size, &addr))
         {
-            const u64 addr = (win->next + size - 1) & ~(size - 1);
-            if (addr + size <= win->bus + kMmio32Mapped && addr + size <= win->bus + win->size)
+            const u64 win_off = addr - win->bus;
+            if (win->cpu_pa <= (~0ULL - win_off) && (win->cpu_pa + win_off) <= (~0ULL - size))
             {
                 const u32 off = kCfgBar0 + 4 * bar;
                 CfgW32(fb->fva, off, static_cast<u32>(addr));
@@ -209,7 +231,7 @@ void AssignBars(FnBars* fb, Window* win)
                 fb->bar_bus[bar] = addr;
                 fb->bar_size[bar] = size;
                 fb->bar_is64[bar] = is64;
-                fb->bar_va[bar] = reinterpret_cast<u64>(PhysToVirt(win->cpu_pa + (addr - win->bus)));
+                fb->bar_va[bar] = reinterpret_cast<u64>(PhysToVirt(win->cpu_pa + win_off));
             }
         }
         if (is64)
@@ -238,7 +260,16 @@ constexpr u64 kQueueNotifyOff = 0x1E;
 constexpr u64 kQueueDesc = 0x20;
 constexpr u64 kQueueDriver = 0x28;
 constexpr u64 kQueueDevice = 0x30;
+constexpr u64 kCommonCfgMinProbeBytes = 0x16;
+constexpr u64 kCommonCfgMinVqBytes = 0x38; // includes 8-byte queue_device at 0x30..0x37
 } // namespace vcc
+
+inline void PciCpuYield()
+{
+#if defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#endif
+}
 
 constexpr u8 kStAcknowledge = 1;
 constexpr u8 kStDriver = 2;
@@ -351,8 +382,25 @@ const PciIntMapEntry* LookupIntx(const PlatformInfo& info, u32 bus, u32 dev, u32
 bool RngVirtqueueTest(const PlatformInfo& info, const FnBars& fb, const VirtioCap* caps, u32 notify_mult, u32 msix_cap)
 {
     const u64 fva = fb.fva;
+    if (!caps[1].present || !caps[2].present || !caps[3].present || caps[1].bar >= 6u || caps[2].bar >= 6u ||
+        caps[3].bar >= 6u)
+    {
+        ConsoleWrite("[virtio-pci] rng virtqueue FAIL: capability span outside assigned BAR\n");
+        return false;
+    }
+    const VirtioCap& c1 = caps[1];
+    const VirtioCap& c2 = caps[2];
+    const VirtioCap& c3 = caps[3];
+    const u64 c_min = vcc::kCommonCfgMinVqBytes;
+    const bool c_ok = VirtioCapSpanValid(fb.bar_va[c1.bar], fb.bar_size[c1.bar], c1.offset, c1.length, c_min, 4ULL);
+    const bool n_ok = VirtioCapSpanValid(fb.bar_va[c2.bar], fb.bar_size[c2.bar], c2.offset, c2.length, 2u, 2ULL);
+    const bool i_ok = VirtioCapSpanValid(fb.bar_va[c3.bar], fb.bar_size[c3.bar], c3.offset, c3.length, 1u, 1ULL);
+    if (!c_ok || !n_ok || !i_ok)
+    {
+        ConsoleWrite("[virtio-pci] rng virtqueue FAIL: capability span outside assigned BAR\n");
+        return false;
+    }
     const u64 common = fb.bar_va[caps[1].bar] + caps[1].offset;
-    const u64 notify_base = fb.bar_va[caps[2].bar] + caps[2].offset;
     const u64 isr_va = fb.bar_va[caps[3].bar] + caps[3].offset;
 
     // Interrupt source.
@@ -364,9 +412,9 @@ bool RngVirtqueueTest(const PlatformInfo& info, const FnBars& fb, const VirtioCa
     u64 msix_table_va = 0;
     // GICv3 ITS: DeviceID = the requester ID through the msi-map.
     const u32 rid = (fb.bus << 8) | (fb.dev << 3) | fb.fn;
-    const bool its_ok = info.gic_its_found && ItsGetInfo().up && msix_cap != 0 && info.pci_msi_map_found &&
-                        info.pci_msi_phandle == info.gic_its_phandle && rid >= info.pci_msi_rid_base &&
-                        rid - info.pci_msi_rid_base < info.pci_msi_length;
+    const bool its_ok = info.gic_its_found && ItsGetInfo().up && msix_cap != 0 && PciCapOffsetValid(msix_cap, 12u) &&
+                        info.pci_msi_map_found && info.pci_msi_phandle == info.gic_its_phandle &&
+                        rid >= info.pci_msi_rid_base && rid - info.pci_msi_rid_base < info.pci_msi_length;
     const u32 its_device_id = its_ok ? rid - info.pci_msi_rid_base + info.pci_msi_base : 0;
     bool use_its = false;
     u64 its_doorbell = 0;
@@ -375,29 +423,43 @@ bool RngVirtqueueTest(const PlatformInfo& info, const FnBars& fb, const VirtioCa
     {
         const u32 table = Cfg32(fva, msix_cap + 4);
         const u32 bir = table & 0x7u;
+        const u32 table_off = table & ~0x7u;
+        const u32 entries = ((Cfg32(fva, msix_cap) >> 16) & 0x7FFu) + 1u;
         if (bir < 6 && fb.bar_va[bir] != 0)
         {
-            msix_table_size = ((Cfg32(fva, msix_cap) >> 16) & 0x7FFu) + 1u;
-            msix_table_va = fb.bar_va[bir] + (table & ~0x7u);
+            if (!MsixTableSpanValid(fb.bar_va[bir], fb.bar_size[bir], table_off, entries))
+            {
+                ConsoleWrite("[virtio-pci] rng virtqueue FAIL: MSI-X table outside assigned BAR\n");
+                return false;
+            }
+            msix_table_size = entries;
+            msix_table_va = fb.bar_va[bir] + table_off;
             use_its = true;
             use_msix = true;
             edge = true;
         }
     }
-    if (!use_msix && info.gic_v2m_found && msix_cap != 0)
+    if (!use_msix && info.gic_v2m_found && msix_cap != 0 && PciCapOffsetValid(msix_cap, 12u))
     {
         const u64 v2m_va = reinterpret_cast<u64>(PhysToVirt(info.gic_v2m_pa));
         const u32 typer = MmioRead32(v2m_va + kV2mTyper);
         const u32 table = Cfg32(fva, msix_cap + 4);
         const u32 bir = table & 0x7u;
-        msix_table_size = ((Cfg32(fva, msix_cap) >> 16) & 0x7FFu) + 1u;
+        const u32 table_off = table & ~0x7u;
+        const u32 entries = ((Cfg32(fva, msix_cap) >> 16) & 0x7FFu) + 1u;
         v2m_spis = typer & 0x3FFu;
         if (v2m_spis != 0 && bir < 6 && fb.bar_va[bir] != 0)
         {
+            if (!MsixTableSpanValid(fb.bar_va[bir], fb.bar_size[bir], table_off, entries))
+            {
+                ConsoleWrite("[virtio-pci] rng virtqueue FAIL: MSI-X table outside assigned BAR\n");
+                return false;
+            }
+            msix_table_size = entries;
             use_msix = true;
             intid = (typer >> 16) & 0x3FFu;
             edge = true;
-            msix_table_va = fb.bar_va[bir] + (table & ~0x7u);
+            msix_table_va = fb.bar_va[bir] + table_off;
         }
     }
     u32 pin = 0;
@@ -425,7 +487,7 @@ bool RngVirtqueueTest(const PlatformInfo& info, const FnBars& fb, const VirtioCa
             ConsoleWrite("[virtio-pci] rng virtqueue FAIL: reset did not complete\n");
             return false;
         }
-        asm volatile("yield" ::: "memory");
+        PciCpuYield();
     }
     W8(common + vcc::kDeviceStatus, kStAcknowledge);
     W8(common + vcc::kDeviceStatus, kStAcknowledge | kStDriver);
@@ -461,6 +523,14 @@ bool RngVirtqueueTest(const PlatformInfo& info, const FnBars& fb, const VirtioCa
             return false;
         }
     }
+    if (!use_its && !GicEnableIrq(intid, edge, &OnRngIrq, &g_rng_irq))
+    {
+        ConsoleWrite("[virtio-pci] rng virtqueue FAIL: GIC refused INTID ");
+        ConsoleWriteDec(intid);
+        ConsoleWrite("\n");
+        W8(common + vcc::kDeviceStatus, 0);
+        return false;
+    }
     if (use_msix)
     {
         // Table entry 0: address = the doorbell (GITS_TRANSLATER or
@@ -478,14 +548,6 @@ bool RngVirtqueueTest(const PlatformInfo& info, const FnBars& fb, const VirtioCa
     else
     {
         CfgW32(fva, kCfgCommand, (cmd | kCommandBusMaster) & ~kCommandIntxDisable);
-    }
-    if (!use_its && !GicEnableIrq(intid, edge, &OnRngIrq, &g_rng_irq))
-    {
-        ConsoleWrite("[virtio-pci] rng virtqueue FAIL: GIC refused INTID ");
-        ConsoleWriteDec(intid);
-        ConsoleWrite("\n");
-        W8(common + vcc::kDeviceStatus, 0);
-        return false;
     }
     // An LPI goes to its collection's CPU (checked from the IRQ CPU mask
     // below); an SPI is re-routed through GICD_ITARGETSR / GICD_IROUTER.
@@ -539,11 +601,29 @@ bool RngVirtqueueTest(const PlatformInfo& info, const FnBars& fb, const VirtioCa
     DcacheCleanRange(rbase, kPageSize);
     DcacheCleanRange(bbase, kPageSize);
 
+    const u16 q_notify_off = R16(common + vcc::kQueueNotifyOff);
+    u64 notify_va = 0;
+    if (!VirtioNotifyVaValid(fb.bar_va[caps[2].bar], fb.bar_size[caps[2].bar], caps[2].offset, caps[2].length,
+                             q_notify_off, notify_mult, &notify_va))
+    {
+        ConsoleWrite("[virtio-pci] rng virtqueue FAIL: notify offset outside assigned BAR\n");
+        W8(common + vcc::kDeviceStatus, 0);
+        bool reset_ok = false;
+        for (u32 spins = 0; !reset_ok && spins < 1000000u; ++spins)
+        {
+            reset_ok = R8(common + vcc::kDeviceStatus) == 0;
+        }
+        if (reset_ok)
+        {
+            mm::FreeFrame(ring.value());
+            mm::FreeFrame(bufs.value());
+        }
+        return false;
+    }
     W64(common + vcc::kQueueDesc, ring.value());
     W64(common + vcc::kQueueDriver, ring.value() + 256);
     W64(common + vcc::kQueueDevice, ring.value() + 1024);
     W16(common + vcc::kQueueEnable, 1);
-    const u64 notify_va = notify_base + static_cast<u64>(R16(common + vcc::kQueueNotifyOff)) * notify_mult;
     W8(common + vcc::kDeviceStatus, kStAcknowledge | kStDriver | kStFeaturesOk | kStDriverOk);
 
     // kRngRequests requests, one in flight, each completion by interrupt.
@@ -695,13 +775,23 @@ bool ProbeVirtioPci(const PlatformInfo& info, u32 bus, u32 dev, u32 fn, u16 devi
     if ((Cfg32(fva, kCfgCommand) & kStatusCapList) != 0)
     {
         u32 cap = Cfg32(fva, kCfgCapPtr) & 0xFCu;
-        for (u32 guard = 0; cap != 0 && guard < 48; ++guard)
+        u64 visited = 0;
+        for (u32 guard = 0; cap >= 0x40u && cap <= 0xFCu && guard < 48; ++guard)
         {
+            const u64 bit = 1ULL << (cap >> 2u);
+            if ((visited & bit) != 0ULL)
+            {
+                break; // capability list cycle
+            }
+            visited |= bit;
             const u32 w0 = Cfg32(fva, cap);
             if ((w0 & 0xFFu) == kCapIdVendor)
             {
+                const u32 cap_len = (w0 >> 16) & 0xFFu;
                 const u32 type = (w0 >> 24) & 0xFFu;
-                if (type >= 1 && type <= 5 && !caps[type].present)
+                const u32 need_len = (type == 2u) ? 20u : 16u;
+                if (type >= 1 && type <= 5 && !caps[type].present && cap_len >= need_len &&
+                    PciCapOffsetValid(cap, need_len))
                 {
                     caps[type] = VirtioCap{true, static_cast<u8>(Cfg32(fva, cap + 4) & 0xFFu), Cfg32(fva, cap + 8),
                                            Cfg32(fva, cap + 12)};
@@ -711,7 +801,7 @@ bool ProbeVirtioPci(const PlatformInfo& info, u32 bus, u32 dev, u32 fn, u16 devi
                     }
                 }
             }
-            else if ((w0 & 0xFFu) == kCapIdMsix && msix_cap == 0)
+            else if ((w0 & 0xFFu) == kCapIdMsix && msix_cap == 0 && PciCapOffsetValid(cap, 12u))
             {
                 msix_cap = cap;
             }
@@ -757,9 +847,12 @@ bool ProbeVirtioPci(const PlatformInfo& info, u32 bus, u32 dev, u32 fn, u16 devi
     fb.dev = dev;
     fb.fn = fn;
     AssignBars(&fb, win);
-    if (fb.bar_va[common.bar] == 0)
+    const u64 common_va = fb.bar_va[common.bar];
+    const u64 common_sz = fb.bar_size[common.bar];
+    if (common_va == 0 ||
+        !VirtioCapSpanValid(common_va, common_sz, common.offset, common.length, vcc::kCommonCfgMinProbeBytes, 4ULL))
     {
-        ConsoleWrite("[pci]   common-config BAR cannot be placed in the mapped window\n");
+        ConsoleWrite("[pci]   common-config BAR unmapped or capability span outside assigned BAR\n");
         return false;
     }
     CfgW32(fva, kCfgCommand, cmd | kCommandMemory);
@@ -810,11 +903,24 @@ bool ProbeVirtioPci(const PlatformInfo& info, u32 bus, u32 dev, u32 fn, u16 devi
     }
     if (ok && device == kVirtioRngDevice)
     {
-        const bool caps_ok = caps[2].present && caps[3].present && caps[2].bar < 6 && caps[3].bar < 6 &&
-                             fb.bar_va[caps[2].bar] != 0 && fb.bar_va[caps[3].bar] != 0;
+        const VirtioCap& c2 = caps[2];
+        const VirtioCap& c3 = caps[3];
+        bool caps_ok = c2.present && c3.present && c2.bar < 6u && c3.bar < 6u;
+        if (caps_ok)
+        {
+            const u64 c_min = vcc::kCommonCfgMinVqBytes;
+            const u64 n_va = fb.bar_va[c2.bar];
+            const u64 n_sz = fb.bar_size[c2.bar];
+            const u64 i_va = fb.bar_va[c3.bar];
+            const u64 i_sz = fb.bar_size[c3.bar];
+            const bool c_ok = VirtioCapSpanValid(common_va, common_sz, common.offset, common.length, c_min, 4ULL);
+            const bool n_ok = VirtioCapSpanValid(n_va, n_sz, c2.offset, c2.length, 2u, 2ULL);
+            const bool i_ok = VirtioCapSpanValid(i_va, i_sz, c3.offset, c3.length, 1u, 1ULL);
+            caps_ok = c_ok && n_ok && i_ok;
+        }
         if (!caps_ok)
         {
-            ConsoleWrite("[virtio-pci] rng virtqueue FAIL: notify/ISR capability missing or unmapped\n");
+            ConsoleWrite("[virtio-pci] rng virtqueue FAIL: capability span missing or outside assigned BAR\n");
             return false;
         }
         return RngVirtqueueTest(info, fb, caps, notify_mult, msix_cap);

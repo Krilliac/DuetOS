@@ -204,6 +204,18 @@ The `bme_cleared=yes/NO` field in the `mei` and `psp` shell command
 output reports whether the read-back confirmed the clear took. On
 some Intel chipsets the ME silently re-asserts BME after a few
 hundred microseconds; the read-back catches that and reports `NO`.
+For AMD PSP / SMU devices (`PspInit`), if BME remains set on read-back:
+- `MePspGuardRegister` still fences MMIO and PCI config writes for
+  defense-in-depth, with `dma_quarantine` reflecting
+  `iommu::IommuStrictIsolationActive()`.
+- If strict IOMMU isolation is active, `PspInit` warns that it is
+  relying on IOMMU isolation rather than BME clear.
+- If strict IOMMU isolation is NOT active, `PspInit` emits
+  `[psp] SECURITY FAILURE` and `KLOG_ERROR` (`DEGRADED`) instead of
+  claiming the device is fenced, and panics fail-closed when
+  `iommu::IommuRequireEffective()` (`DUETOS_IOMMU_REQUIRE`) is set.
+- `PspInit` also guards against unprogrammed zero BAR0 addresses and
+  continues fencing devices beyond the 4-slot shell inventory table.
 
 ### 7. HFS observation — "did `me_cleaner` actually work?"
 
