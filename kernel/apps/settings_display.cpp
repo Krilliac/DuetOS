@@ -323,6 +323,16 @@ constinit u32 g_sel = 0;
 constinit bool g_sel_init = false;
 constinit u32 g_hovered_mode = 0xFFFFFFFFU;
 constinit bool g_hovered_mode_action = false;
+// Set only while the boot self-test clicks the resolution rows. The rows
+// are live only when a modeset backend exists, and the CI smoke boots
+// without a framebuffer, so without this the row click logic would never
+// run there. The self-test never applies a mode.
+constinit bool g_selftest_mode_rows = false;
+
+bool ModeListShown()
+{
+    return g_selftest_mode_rows || duetos::drivers::gpu::DisplayModesetAvailable();
+}
 
 // Pending-confirm state. While `g_pending`, a revert is armed for
 // `g_revert_deadline_ticks` and the previous geometry is stashed.
@@ -1485,8 +1495,7 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
     // Resolution mode list click & hover handling (F-029).
     u32 hit_mode = 0xFFFFFFFFU;
     bool hit_mode_action = false;
-    if (duetos::drivers::gpu::DisplayModesetAvailable() && cy >= body_y0 && cy < body_y1 && cx >= x &&
-        cx < x + usable_hdr_w)
+    if (ModeListShown() && cy >= body_y0 && cy < body_y1 && cx >= x && cx < x + usable_hdr_w)
     {
         const u32 mode_cnt = duetos::drivers::gpu::DisplayModeCount();
         const i64 cyi = static_cast<i64>(cy);
@@ -1520,7 +1529,7 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
         g_hovered_mode_action = hit_mode_action;
         changed = true;
     }
-    if (release_edge && duetos::drivers::gpu::DisplayModesetAvailable())
+    if (release_edge && ModeListShown())
     {
         if (!g_sel_init)
         {
@@ -1976,8 +1985,8 @@ void SettingsDisplaySelfTest()
     // brightness drag let go over the list) must not select a mode, and a
     // second one must not apply it. No leg here releases twice on one row,
     // so the self-test never switches the display mode.
-    if (duetos::drivers::gpu::DisplayModesetAvailable())
     {
+        g_selftest_mode_rows = true;
         const u32 saved_sel = g_sel;
         const bool saved_sel_init = g_sel_init;
         const u32 mode_cnt = duetos::drivers::gpu::DisplayModeCount();
@@ -2019,11 +2028,8 @@ void SettingsDisplaySelfTest()
         g_sel_init = saved_sel_init;
         g_hovered_mode = 0xFFFFFFFFU;
         g_hovered_mode_action = false;
+        g_selftest_mode_rows = false;
         SerialWrite("[settings-display-selftest] mode-row click legs ran\n");
-    }
-    else
-    {
-        SerialWrite("[settings-display-selftest] mode-row click legs skipped: no runtime modeset on this boot\n");
     }
 
     g_hovered_swatch = kThemeSwatchCount;
