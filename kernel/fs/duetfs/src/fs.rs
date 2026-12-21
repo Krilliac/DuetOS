@@ -19,8 +19,8 @@ use crate::format::{
     CRC_ENTRIES_PER_BLOCK, CRC_TABLE_LBA, DIRENT_SLOTS_PER_BLOCK, DIRENT_SLOT_BYTES, DIR_MAX_CHILDREN,
     DUETOS_OWNER_GUID, INVALID_NODE_ID, LEGACY_DIR_MAX_CHILDREN, MAGIC, MAX_CRC_TABLE_BLOCKS, MAX_INLINE_EXTENTS,
     MAX_JOURNAL_OPS, NAME_MAX, NODES_PER_BLOCK, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_KIND_UNUSED,
-    NODE_SIZE, NODE_TABLE_BLOCKS, OWNER_GUID_BYTES, ROOT_NODE_ID, SNAPSHOT_PRESENT_YES, SUPERBLOCK_LBA,
-    SYMLINK_TARGET_MAX, VERSION,
+    NODE_SIZE, NODE_TABLE_BLOCKS, OWNER_GUID_BYTES, ROOT_NODE_ID, SNAPSHOT_PRESENT_NO, SNAPSHOT_PRESENT_YES,
+    SNAPSHOT_RESTORING, SUPERBLOCK_LBA, SYMLINK_TARGET_MAX, VERSION,
 };
 use crate::journal;
 
@@ -92,6 +92,10 @@ pub(crate) fn validate_superblock_layout(sb: &Superblock, device_blocks: u32) ->
         || sb.root_node != ROOT_NODE_ID
         || sb.total_blocks > device_blocks
         || sb.owner_guid != DUETOS_OWNER_GUID
+        || !matches!(
+            sb.snapshot_present,
+            SNAPSHOT_PRESENT_NO | SNAPSHOT_PRESENT_YES | SNAPSHOT_RESTORING
+        )
     {
         return None;
     }
@@ -126,6 +130,11 @@ pub struct Fs<'d, D: BlockDevice + ?Sized + 'd> {
     /// with Io while it is set (`refuse_if_meta_stale`); the next mount
     /// reloads from disk (each FFI call opens a fresh `Fs`).
     pub(crate) meta_stale: bool,
+    /// Set when the on-disk allocation bitmap failed its stored CRC entry
+    /// (possible only via `Fs::open_for_fsck`; normal `Fs::open` rejects it).
+    /// Blocks all allocations, frees, and journaled bitmap commits until
+    /// `fsck(repair=true)` replaces the bitmap and rebuilds CRCs.
+    pub(crate) bitmap_corrupt: bool,
     /// Node records that ride in the journal txn of the next directory
     /// commit of `NodeFold::host_dir` (triage B6). Armed only by
     /// `Fs::dir_update_with_fold` for the span of one directory update and
@@ -339,9 +348,31 @@ std::thread_local! {
 
 impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     pub fn open(dev: &'d mut D) -> FsResult<Self> {
+        Self::open_inner(dev, false)
+    }
+
+    pub(crate) fn open_for_fsck(dev: &'d mut D) -> FsResult<Self> {
+        Self::open_inner(dev, true)
+    }
+
+    fn open_inner(dev: &'d mut D, allow_corrupt_bitmap: bool) -> FsResult<Self> {
         #[cfg(test)]
         FS_OPENS.with(|n| n.set(n.get() + 1));
-        let (mut sb, layout) = read_validated_superblock(&*dev)?;
+        let (mut sb, mut layout) = read_validated_superblock(&*dev)?;
+        // Finish any interrupted snapshot restore before reading journal,
+        // bitmap, or CRC table so mixed-epoch metadata is never mounted.
+        if sb.snapshot_present == SNAPSHOT_RESTORING {
+            if dev.is_read_only() {
+                return Err(FsError::Corrupt);
+            }
+            crate::snapshot::restore(dev)?;
+            let refreshed = read_validated_superblock(&*dev)?;
+            sb = refreshed.0;
+            layout = refreshed.1;
+            if sb.snapshot_present == SNAPSHOT_RESTORING {
+                return Err(FsError::Corrupt);
+            }
+        }
         // Legacy oversized single-CRC-block images (see
         // DiskLayout::from_superblock) mount at their effective span:
         // every in-memory bound (bitmap, extents, fsck sweeps, data
@@ -366,6 +397,10 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         };
         let bitmap = BitmapAllocator::load(dev, sb.total_blocks).map_err(|_| FsError::Io)?;
         let crc_table = CrcTable::load(dev, layout.crc_table_blocks).map_err(crc_table_err)?;
+        let bitmap_corrupt = crc_table.get(BITMAP_LBA) != Some(crc32(bitmap.as_bytes()));
+        if bitmap_corrupt && !allow_corrupt_bitmap {
+            return Err(FsError::Corrupt);
+        }
         Ok(Self {
             dev,
             sb,
@@ -374,6 +409,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             crc_table,
             next_txn_id,
             meta_stale: false,
+            bitmap_corrupt,
             fold: None,
         })
     }
@@ -447,6 +483,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                 None => {
                     let mut buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
                     self.dev.read_block(lba, &mut *buf).map_err(|_| FsError::Io)?;
+                    self.verify_node_block_crc(lba, &buf)?;
                     let k = out.count;
                     out.lbas[k] = lba;
                     out.bufs[k] = Some(buf);
@@ -466,6 +503,20 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     pub(crate) fn refuse_if_meta_stale(&self) -> FsResult<()> {
         if self.meta_stale {
             return Err(FsError::Io);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn refuse_if_bitmap_corrupt(&self) -> FsResult<()> {
+        if self.bitmap_corrupt {
+            return Err(FsError::Corrupt);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_node_block_crc(&self, lba: u32, block: &[u8; BLOCK_SIZE]) -> FsResult<()> {
+        if self.crc_table.get(lba) != Some(crc32(block)) {
+            return Err(FsError::Corrupt);
         }
         Ok(())
     }
@@ -490,6 +541,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         }
         if self.crc_table.reload_from_disk(self.dev).is_err() {
             self.meta_stale = true;
+        } else if reload_bitmap && !self.meta_stale {
+            self.bitmap_corrupt = self.crc_table.get(BITMAP_LBA) != Some(crc32(self.bitmap.as_bytes()));
         }
     }
 
@@ -511,8 +564,10 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     #[allow(dead_code)]
     pub fn sync(&mut self) -> FsResult<()> {
         self.refuse_if_meta_stale()?;
+        self.refuse_if_bitmap_corrupt()?;
         self.bitmap.flush(self.dev).map_err(|_| FsError::Io)?;
         self.crc_table.flush(self.dev).map_err(|_| FsError::Io)?;
+        self.dev.flush().map_err(|_| FsError::Io)?;
         Ok(())
     }
 
@@ -533,7 +588,20 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     }
 
     pub(crate) fn read_node(&self, id: u32) -> FsResult<Node> {
-        let node = self.read_node_raw(id)?;
+        // After a failed resync `self.crc_table` may still hold uncommitted
+        // CRCs, so fail with Io instead of misreporting Corrupt.
+        self.refuse_if_meta_stale()?;
+        if id >= self.sb.node_count {
+            return Err(FsError::NotFound);
+        }
+        let lba = self.sb.node_table_lba + id / (NODES_PER_BLOCK as u32);
+        let off = (id as usize % NODES_PER_BLOCK) * NODE_SIZE;
+        let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        self.dev.read_block(lba, &mut *block).map_err(|_| FsError::Io)?;
+        self.verify_node_block_crc(lba, &block)?;
+        let mut node = Node::unused();
+        unsafe { core::slice::from_raw_parts_mut((&mut node) as *mut Node as *mut u8, NODE_SIZE) }
+            .copy_from_slice(&block[off..off + NODE_SIZE]);
         if !node_semantics_are_valid(
             id,
             &node,
@@ -566,6 +634,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         let off = (id as usize % NODES_PER_BLOCK) * NODE_SIZE;
         let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
         self.dev.read_block(lba, &mut *block).map_err(|_| FsError::Io)?;
+        self.verify_node_block_crc(lba, &block)?;
         block[off..off + NODE_SIZE]
             .copy_from_slice(unsafe { core::slice::from_raw_parts((node as *const Node) as *const u8, NODE_SIZE) });
         // Atomic via the journal: the node-table block + the matching
@@ -629,6 +698,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     pub(crate) fn commit_node_and_bitmap(&mut self, id: u32, node: &Node) -> FsResult<()> {
         let fold = self.take_fold_for(id);
         self.refuse_if_meta_stale()?;
+        self.refuse_if_bitmap_corrupt()?;
         let res = self.commit_node_and_bitmap_inner(id, node, fold.as_ref());
         if res.is_err() {
             // Reload the on-disk bitmap and CRC table (after replaying a
@@ -661,6 +731,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         self.dev
             .read_block(node_lba, &mut *node_block)
             .map_err(|_| FsError::Io)?;
+        self.verify_node_block_crc(node_lba, &node_block)?;
         node_block[off..off + NODE_SIZE]
             .copy_from_slice(unsafe { core::slice::from_raw_parts((node as *const Node) as *const u8, NODE_SIZE) });
         let fold_blocks = self.stage_fold(fold, id, node_lba, &mut node_block)?;
@@ -789,6 +860,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         self.dev
             .read_block(node_lba, &mut *node_block)
             .map_err(|_| FsError::Io)?;
+        self.verify_node_block_crc(node_lba, &node_block)?;
         node_block[off..off + NODE_SIZE]
             .copy_from_slice(unsafe { core::slice::from_raw_parts((node as *const Node) as *const u8, NODE_SIZE) });
         let fold_blocks = self.stage_fold(fold, id, node_lba, &mut node_block)?;
@@ -896,8 +968,70 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
 
     // -------- Block allocation --------
 
+    /// Atomically persist `self.bitmap` and all dirty CRC-table blocks via
+    /// the journal (splitting overflow high CRC blocks into pre-commit batches
+    /// so `MAX_JOURNAL_OPS` is never exceeded). Keeps `BITMAP_LBA` and its
+    /// `crc_table[BITMAP_LBA]` entry consistent across every crash cut.
+    fn commit_bitmap_and_crc(&mut self) -> FsResult<()> {
+        let dev = &mut *self.dev;
+        let layout = self.layout;
+        let next_txn_id = &mut self.next_txn_id;
+        let bitmap_bytes = self.bitmap.as_bytes();
+
+        let empty: &[u8] = &[];
+        let mut all_dirty: [(u32, &[u8]); MAX_CRC_TABLE_BLOCKS as usize] = [(0, empty); MAX_CRC_TABLE_BLOCKS as usize];
+        let dirty_n = self
+            .crc_table
+            .materialise_dirty(&mut all_dirty)
+            .ok_or(FsError::Invalid)?;
+
+        let (crc0_op, high_ops) = if dirty_n > 0 && all_dirty[0].0 == CRC_TABLE_LBA {
+            (Some(all_dirty[0]), &all_dirty[1..dirty_n])
+        } else {
+            (None, &all_dirty[..dirty_n])
+        };
+
+        let max_final_high = MAX_JOURNAL_OPS - 1 - usize::from(crc0_op.is_some());
+        let tail_high = if high_ops.len() > max_final_high {
+            let pre_len = high_ops.len() - max_final_high;
+            let mut cursor = 0usize;
+            while cursor < pre_len {
+                let end = (cursor + MAX_JOURNAL_OPS).min(pre_len);
+                let txn_id = *next_txn_id;
+                *next_txn_id = txn_id.saturating_add(1).max(1);
+                journal::apply(dev, &layout, txn_id, &high_ops[cursor..end])?;
+                cursor = end;
+            }
+            &high_ops[pre_len..]
+        } else {
+            high_ops
+        };
+
+        let mut final_ops: [(u32, &[u8]); MAX_JOURNAL_OPS] = [(0, empty); MAX_JOURNAL_OPS];
+        final_ops[0] = (BITMAP_LBA, bitmap_bytes);
+        let mut op_count = 1usize;
+        if let Some(op) = crc0_op {
+            final_ops[op_count] = op;
+            op_count += 1;
+        }
+        for &op in tail_high {
+            final_ops[op_count] = op;
+            op_count += 1;
+        }
+        debug_assert!(op_count <= MAX_JOURNAL_OPS);
+
+        let txn_id = *next_txn_id;
+        *next_txn_id = txn_id.saturating_add(1).max(1);
+        journal::apply(dev, &layout, txn_id, &final_ops[..op_count])?;
+
+        self.bitmap.mark_clean();
+        self.crc_table.mark_clean();
+        Ok(())
+    }
+
     pub(crate) fn alloc_run(&mut self, n: u32) -> FsResult<u32> {
         self.refuse_if_meta_stale()?;
+        self.refuse_if_bitmap_corrupt()?;
         // When a snapshot is present, its bitmap copy pins every
         // block the snapshot references. The live allocator skips
         // those blocks so a future restore retains every byte the
@@ -914,28 +1048,38 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             None => self.bitmap.alloc_run(n),
         }
         .ok_or(FsError::NoSpaceData)?;
-        self.bitmap.flush(self.dev).map_err(|_| FsError::Io)?;
-        // Update bitmap's own CRC entry directly from the flushed in-memory bitmap.
-        self.crc_table.set(BITMAP_LBA, crc32(self.bitmap.as_bytes()));
-        // Zero each newly-allocated data block + checksum.
-        let zero = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
-        let zero_crc = crc32(&*zero);
-        for i in 0..n {
-            self.dev.write_block(lba + i, &*zero).map_err(|_| FsError::Io)?;
-            self.crc_table.set(lba + i, zero_crc);
+        // Zero each newly-allocated (still unreferenced on-disk) data block and
+        // flush before atomically journaling BITMAP_LBA + dirty CRC-table blocks.
+        let res = (|| -> FsResult<()> {
+            let zero = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+            let zero_crc = crc32(&*zero);
+            for i in 0..n {
+                self.dev.write_block(lba + i, &*zero).map_err(|_| FsError::Io)?;
+                self.crc_table.set(lba + i, zero_crc);
+            }
+            self.dev.flush().map_err(|_| FsError::Io)?;
+            self.crc_table.set(BITMAP_LBA, crc32(self.bitmap.as_bytes()));
+            self.commit_bitmap_and_crc()
+        })();
+        if let Err(e) = res {
+            self.resync_after_failed_commit(true);
+            return Err(e);
         }
-        self.crc_table.flush(self.dev).map_err(|_| FsError::Io)?;
         Ok(lba)
     }
 
     pub(crate) fn free_run(&mut self, lba: u32, n: u32) -> FsResult<()> {
         self.refuse_if_meta_stale()?;
+        self.refuse_if_bitmap_corrupt()?;
         self.bitmap.free_run(lba, n);
-        self.bitmap.flush(self.dev).map_err(|_| FsError::Io)?;
         self.crc_table.set(BITMAP_LBA, crc32(self.bitmap.as_bytes()));
         // Don't bother clearing the freed blocks' CRC entries; the
-        // next alloc that takes them will overwrite. Saves one I/O.
-        self.crc_table.flush(self.dev).map_err(|_| FsError::Io)?;
+        // next alloc that takes them will overwrite. Commit bitmap + CRC
+        // table atomically so a crash can never tear BITMAP_LBA from its CRC.
+        if let Err(e) = self.commit_bitmap_and_crc() {
+            self.resync_after_failed_commit(true);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -1136,9 +1280,12 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             return Err(FsError::Invalid);
         }
         self.refuse_if_meta_stale()?;
+        self.refuse_if_bitmap_corrupt()?;
         self.dev.write_block(lba, src).map_err(|_| FsError::Io)?;
+        self.dev.flush().map_err(|_| FsError::Io)?;
         self.crc_table.set(lba, crc32(src));
         self.crc_table.flush(self.dev).map_err(|_| FsError::Io)?;
+        self.dev.flush().map_err(|_| FsError::Io)?;
         Ok(())
     }
 

@@ -74,6 +74,9 @@ pub trait BlockDevice {
     fn is_read_only(&self) -> bool;
     fn read_block(&self, lba: u32, dst: &mut [u8]) -> BlockResult<()>;
     fn write_block(&mut self, lba: u32, src: &[u8]) -> BlockResult<()>;
+    fn flush(&mut self) -> BlockResult<()> {
+        Ok(())
+    }
 }
 
 /// In-memory backend over a borrowed byte buffer. The crate never
@@ -151,6 +154,7 @@ impl BlockDevice for MemoryBlockDevice {
 pub struct ExternBlockDeviceOps {
     pub read: Option<unsafe extern "C" fn(cookie: *mut c_void, lba: u32, dst: *mut u8) -> i32>,
     pub write: Option<unsafe extern "C" fn(cookie: *mut c_void, lba: u32, src: *const u8) -> i32>,
+    pub flush: Option<unsafe extern "C" fn(cookie: *mut c_void) -> i32>,
 }
 
 pub struct ExternBlockDevice {
@@ -191,6 +195,19 @@ impl BlockDevice for ExternBlockDevice {
         }
         let f = self.ops.write.ok_or(BlockError::ReadOnly)?;
         let rc = unsafe { f(self.cookie, lba, src.as_ptr()) };
+        if rc != 0 {
+            Err(BlockError::Io)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn flush(&mut self) -> BlockResult<()> {
+        if self.read_only {
+            return Err(BlockError::ReadOnly);
+        }
+        let f = self.ops.flush.ok_or(BlockError::Io)?;
+        let rc = unsafe { f(self.cookie) };
         if rc != 0 {
             Err(BlockError::Io)
         } else {

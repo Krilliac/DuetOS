@@ -51,3 +51,7 @@ impl BlockDevice for VecBlockDev {
         Ok(())
     }
 }
+
+pub(crate) unsafe extern "C" fn noop_flush(_cookie: *mut core::ffi::c_void) -> i32 {
+    0
+}

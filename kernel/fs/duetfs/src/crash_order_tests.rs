@@ -451,6 +451,7 @@ fn b7_ffi_read_only_device_reads_the_committed_state() {
         read_only: 1,
         read: Some(ro_read_cb),
         write: Some(ro_write_cb),
+        flush: Some(crate::test_support::noop_flush),
     };
     let path = c"/a".to_bytes_with_nul();
     let mut lr = DuetFsLookupResult {

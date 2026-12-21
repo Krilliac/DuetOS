@@ -524,12 +524,14 @@ struct Volume
     u64 partition_offset_bytes;
     u64 volume_length_sectors;
     u32 fat_offset_sectors;
+    u32 fat_length_sectors;
     u32 cluster_heap_offset_sectors;
     u32 cluster_count;
     u32 first_cluster_of_root;
-    u32 volume_serial;                    // VBR VolumeSerialNumber (offset 0x64)
-    u8 bytes_per_sector_shift;            // log2
-    u8 sectors_per_cluster_shift;         // log2
+    u32 volume_serial;            // VBR VolumeSerialNumber (offset 0x64)
+    u8 bytes_per_sector_shift;    // log2
+    u8 sectors_per_cluster_shift; // log2
+    u8 number_of_fats;
     bool read_only;                       // true for opt-in foreign interop mounts (all writes refused)
     const ExfatUpcaseTable* upcase_table; // loaded on-disk Up-case Table (nullptr -> ASCII fallback)
     u32 root_entry_count;                 // count of parsed root entries
@@ -645,6 +647,26 @@ bool ExfatFindByPath(const Volume* v, const char* rel_path, DirEntry* out_entry)
 /// or `-1` on an invalid path, missing or non-directory target, I/O error,
 /// or corrupt/cyclic directory stream.
 i32 ExfatListDir(const Volume* v, const char* rel_path, DirEntry* out_entries, u32 max_entries);
+
+/// Epoch-pinned lookup by registry slot index under a single `ExfatGuard`
+/// hold. Validates `index < kMaxVolumes && g_volume_used[index] &&
+/// expected_epoch != 0 && g_volume_epoch[index] == expected_epoch` before
+/// resolving `rel_path`. Returns false on invalid args, retired slot, stale
+/// epoch, or miss.
+bool ExfatFindByPathPinned(u32 index, u64 expected_epoch, const char* rel_path, DirEntry* out_entry);
+
+/// Epoch-pinned read of a previously resolved `DirEntry` under `ExfatGuard`.
+/// Validates `index < kMaxVolumes && g_volume_used[index] &&
+/// expected_epoch != 0 && g_volume_epoch[index] == expected_epoch` while
+/// holding `ExfatGuard` across the entire read.
+i64 ExfatReadAtPinned(u32 index, u64 expected_epoch, const DirEntry* e, u64 offset, void* out, u64 len);
+
+/// Epoch-pinned lookup + read under a single `ExfatGuard` hold, eliminating
+/// slot-reuse / TOCTOU races between `ExfatVolumeByIndex`, `ExfatVolumeEpoch`,
+/// `ExfatFindByPath`, and `ExfatReadAt`. Returns bytes read, 0 at genuine EOF,
+/// or -1 on invalid args, retired slot, stale epoch, corrupt metadata, or I/O
+/// error.
+i64 ExfatReadPathPinned(u32 index, u64 expected_epoch, const char* rel_path, u64 offset, void* out, u64 len);
 
 /// Offset-aware read-only access, mirroring `fat32::Fat32ReadAt`. Reads
 /// up to `len` bytes starting at byte `offset` in `e`'s data into `out`.

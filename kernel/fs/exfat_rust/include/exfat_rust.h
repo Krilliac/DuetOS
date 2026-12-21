@@ -92,6 +92,10 @@ extern "C"
     /// even byte length (2..=131072) validate per exFAT spec §7.2.
     bool duetos_exfat_parse_upcase_dirent(const u8* buf, usize len, DuetosExfatUpcaseDirent* out);
 
+    /// Advance the incremental 32-bit exFAT Main Boot Region checksum
+    /// (spec sec. 3.4) across `buf[0..len)` for sector `sector_idx` (0..=10).
+    u32 duetos_exfat_boot_checksum_step(u32 state, u32 sector_idx, const u8* buf, usize len);
+
     /// Advance the incremental 32-bit exFAT Up-case Table checksum
     /// (spec §7.2.2) across `buf[0..len)`.
     u32 duetos_exfat_upcase_checksum_step(u32 state, const u8* buf, usize len);

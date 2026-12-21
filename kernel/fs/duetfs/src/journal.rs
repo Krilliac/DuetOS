@@ -216,6 +216,8 @@ pub fn apply<D: BlockDevice + ?Sized>(
         targets[i] = *target;
         crcs[i] = crc32(payload);
     }
+    // Barrier 1: payload slots must be durable before COMMITTED reaches media.
+    dev.flush().map_err(|_| FsError::Io)?;
     // 2. Commit: write descriptor with state == COMMITTED.
     let mut d = JournalDescriptor::empty();
     d.state = JOURNAL_STATE_COMMITTED;
@@ -225,6 +227,8 @@ pub fn apply<D: BlockDevice + ?Sized>(
     d.payload_crcs = crcs;
     d.descriptor_crc = compute_descriptor_crc(&d);
     write_descriptor(dev, jlba, &d)?;
+    // Barrier 2: COMMITTED descriptor must be durable before targets change.
+    dev.flush().map_err(|_| FsError::Io)?;
     // 3. Apply payloads to their target LBAs.
     let mut buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
     for (i, target_lba) in targets.iter().copied().enumerate().take(ops.len()) {
@@ -232,9 +236,13 @@ pub fn apply<D: BlockDevice + ?Sized>(
         dev.read_block(slot_lba, &mut *buf).map_err(|_| FsError::Io)?;
         dev.write_block(target_lba, &*buf).map_err(|_| FsError::Io)?;
     }
+    // Barrier 3: all target writes must be durable before clearing descriptor.
+    dev.flush().map_err(|_| FsError::Io)?;
     // 4. Clear.
     let cleared = JournalDescriptor::empty();
     write_descriptor(dev, jlba, &cleared)?;
+    // Barrier 4: ensure cleared descriptor is durable before returning.
+    dev.flush().map_err(|_| FsError::Io)?;
     Ok(())
 }
 
@@ -256,6 +264,7 @@ pub fn replay<D: BlockDevice + ?Sized>(dev: &mut D, layout: &DiskLayout) -> FsRe
         // descriptor — saves a write on the common path.
         if d.magic != JOURNAL_DESCRIPTOR_MAGIC || d.state != JOURNAL_STATE_EMPTY {
             write_descriptor(dev, jlba, &cleared)?;
+            dev.flush().map_err(|_| FsError::Io)?;
         }
         return Ok(next);
     }
@@ -268,9 +277,12 @@ pub fn replay<D: BlockDevice + ?Sized>(dev: &mut D, layout: &DiskLayout) -> FsRe
         dev.read_block(slot_lba, &mut *buf).map_err(|_| FsError::Io)?;
         dev.write_block(d.targets[i], &*buf).map_err(|_| FsError::Io)?;
     }
+    // Flush applied targets before clearing the COMMITTED descriptor.
+    dev.flush().map_err(|_| FsError::Io)?;
     // Clear.
     let cleared = JournalDescriptor::empty();
     write_descriptor(dev, jlba, &cleared)?;
+    dev.flush().map_err(|_| FsError::Io)?;
     Ok(d.txn_id.saturating_add(1).max(1))
 }
 
@@ -453,6 +465,22 @@ impl<D: BlockDevice> BlockDevice for ReplayView<D> {
     fn write_block(&mut self, lba: u32, src: &[u8]) -> BlockResult<()> {
         self.inner.write_block(lba, src)
     }
+
+    fn flush(&mut self) -> BlockResult<()> {
+        self.inner.flush()
+    }
+}
+
+/// Discard any pending journal transaction while restoring a snapshot so a
+/// subsequent mount can never replay stale pre-restore metadata over the
+/// restored blocks. Caller must already have persisted `SNAPSHOT_RESTORING`.
+pub(crate) fn clear_for_restore<D: BlockDevice + ?Sized>(dev: &mut D, layout: &DiskLayout) -> FsResult<()> {
+    if journal_bound(dev, layout).is_none() {
+        return Err(FsError::Corrupt);
+    }
+    let cleared = JournalDescriptor::empty();
+    write_descriptor(dev, layout.journal_lba, &cleared)?;
+    dev.flush().map_err(|_| FsError::Io)
 }
 
 /// Read the on-disk descriptor without replaying. Used by fsck and

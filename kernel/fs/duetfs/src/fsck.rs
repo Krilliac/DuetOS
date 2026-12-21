@@ -503,6 +503,12 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             if self.dev.is_read_only() {
                 return Err(FsError::ReadOnly);
             }
+            // Refuse to replace the live allocation bitmap while any extent
+            // remains unresolved (e.g. a corrupt indirect-extent header), since
+            // `want` omits blocks those extents may still own.
+            if report.bad_extents > 0 {
+                return Ok(report);
+            }
             self.bitmap = want;
             self.bitmap.flush(self.dev).map_err(|_| FsError::Io)?;
             self.sb.free_blocks = self.bitmap.free_count();
@@ -511,6 +517,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             // otherwise the entry captures the pre-repair contents
             // and the next clean pass reports a CRC mismatch.
             mkfs::rewrite_superblock(self.dev, &self.sb)?;
+            self.dev.flush().map_err(|_| FsError::Io)?;
             // Rebuild every CRC entry by reading + hashing. The
             // journal range tracks its own CRC inside the descriptor
             // — leave its crc_table entries pointing at whatever the
@@ -525,6 +532,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                 self.crc_table.set(b, crc32(&*block));
             }
             self.crc_table.flush(self.dev).map_err(|_| FsError::Io)?;
+            self.dev.flush().map_err(|_| FsError::Io)?;
+            self.bitmap_corrupt = false;
             report.repaired = 1;
         }
 

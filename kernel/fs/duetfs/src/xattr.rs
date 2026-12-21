@@ -9,10 +9,12 @@
 // Terminator: a record with name_len == 0. The FFI rejects empty
 // names so the terminator can never collide with a real entry.
 //
-// `xattr_extent.blocks == 0` on the Node means "no xattrs" — the
-// first set call allocates one block, every subsequent set / remove
-// rewrites the block in place. Unsetting the last xattr frees the
-// block.
+// `xattr_extent.blocks == 0` on the Node means "no xattrs". Every set
+// and non-last remove writes a new unpinned block (copy-on-write) and
+// commits node + bitmap + CRC table in a single journal transaction so
+// snapshot-pinned blocks are never overwritten and errors never leave a
+// live node pointing to a free block. Unsetting the last xattr frees the
+// block in the same journal transaction that clears `node.xattr_extent`.
 //
 // One block of total xattr storage gives ~4080 bytes after the
 // header overhead, plenty for typical (system.posix_acl_access,
@@ -20,7 +22,8 @@
 // follow-up once a real workload stresses this path.
 
 use crate::block_dev::{BlockBuf, BlockDevice};
-use crate::format::{Extent, BLOCK_SIZE, XATTR_NAME_MAX, XATTR_VALUE_MAX};
+use crate::crc32::crc32;
+use crate::format::{Extent, Node, BLOCK_SIZE, XATTR_NAME_MAX, XATTR_VALUE_MAX};
 use crate::fs::{Fs, FsError, FsResult};
 
 /// Look up `name` in the xattr block of node `node_id`. On hit
@@ -76,10 +79,10 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         Ok(needed)
     }
 
-    /// Set / replace `name`'s value. Allocates the xattr block on
-    /// first set; rewrites in place on subsequent calls. Returns
-    /// FsError::NoSpaceData if the resulting block would exceed
-    /// BLOCK_SIZE.
+    /// Set / replace `name`'s value using copy-on-write and a single journaled
+    /// commit of the node, bitmap, and CRC table. Returns FsError::NoSpaceData
+    /// if the resulting block would exceed BLOCK_SIZE or no unpinned block is
+    /// available.
     pub fn xattr_set(&mut self, node_id: u32, name: &[u8], value: &[u8]) -> FsResult<()> {
         if self.dev.is_read_only() {
             return Err(FsError::ReadOnly);
@@ -93,37 +96,24 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         let mut node = self.read_node(node_id)?;
         let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
         let mut new_block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
-        if node.xattr_extent.blocks != 0 {
+        let old_lba = if node.xattr_extent.blocks != 0 {
             self.read_data_block(node.xattr_extent.block, &mut *block)?;
-        }
+            Some(node.xattr_extent.block)
+        } else {
+            None
+        };
         // Strip the existing entry (if any) and encode the new record before
         // allocating any new block so OOM or NoSpaceData never leaks an extent.
         if !rewrite_with_set(&block, name, value, &mut new_block) {
             return Err(FsError::NoSpaceData);
         }
-        let allocated_new = node.xattr_extent.blocks == 0;
-        if allocated_new {
-            let lba = self.alloc_run(1)?;
-            node.xattr_extent = Extent { block: lba, blocks: 1 };
-        }
-        if let Err(e) = self.write_data_block(node.xattr_extent.block, &*new_block) {
-            if allocated_new {
-                let _ = self.free_run(node.xattr_extent.block, 1);
-            }
-            return Err(e);
-        }
-        if let Err(e) = self.write_node(node_id, &node) {
-            if allocated_new {
-                let _ = self.free_run(node.xattr_extent.block, 1);
-            }
-            return Err(e);
-        }
-        Ok(())
+        self.commit_xattr_block_cow(node_id, &mut node, old_lba, &new_block)
     }
 
-    /// Remove `name`'s entry. If the block becomes empty, frees it
-    /// and clears `node.xattr_extent`. FsError::NotFound when the
-    /// name isn't present.
+    /// Remove `name`'s entry. If the block becomes empty, atomically frees it
+    /// and clears `node.xattr_extent` in one journal transaction; otherwise
+    /// writes the updated records copy-on-write to a fresh unpinned block.
+    /// FsError::NotFound when the name isn't present.
     pub fn xattr_remove(&mut self, node_id: u32, name: &[u8]) -> FsResult<()> {
         if self.dev.is_read_only() {
             return Err(FsError::ReadOnly);
@@ -146,13 +136,49 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         // 4-byte zero terminator.
         let now_empty = new_block[0] == 0 && new_block[1] == 0 && new_block[2] == 0 && new_block[3] == 0;
         if now_empty {
-            self.free_run(lba, 1)?;
+            self.refuse_if_meta_stale()?;
+            self.refuse_if_bitmap_corrupt()?;
+            self.sync()?;
+            self.bitmap.mark_free(lba);
             node.xattr_extent = Extent { block: 0, blocks: 0 };
+            self.commit_node_and_bitmap(node_id, &node)
         } else {
-            self.write_data_block(lba, &*new_block)?;
+            self.commit_xattr_block_cow(node_id, &mut node, Some(lba), &new_block)
         }
-        self.write_node(node_id, &node)?;
-        Ok(())
+    }
+
+    fn commit_xattr_block_cow(
+        &mut self,
+        node_id: u32,
+        node: &mut Node,
+        old_lba: Option<u32>,
+        new_block: &[u8; BLOCK_SIZE],
+    ) -> FsResult<()> {
+        self.refuse_if_meta_stale()?;
+        self.refuse_if_bitmap_corrupt()?;
+        self.sync()?;
+        let pinned_buf = self.read_pinned_bitmap_opt()?;
+        let new_lba = self
+            .bitmap
+            .alloc_run_with_pinned(1, pinned_buf.as_deref())
+            .ok_or(FsError::NoSpaceData)?;
+        if let Err(e) = self.dev.write_block(new_lba, new_block).map_err(|_| FsError::Io) {
+            self.resync_after_failed_commit(true);
+            return Err(e);
+        }
+        if let Err(e) = self.dev.flush().map_err(|_| FsError::Io) {
+            self.resync_after_failed_commit(true);
+            return Err(e);
+        }
+        self.crc_table.set(new_lba, crc32(new_block));
+        if let Some(prev) = old_lba {
+            self.bitmap.mark_free(prev);
+        }
+        node.xattr_extent = Extent {
+            block: new_lba,
+            blocks: 1,
+        };
+        self.commit_node_and_bitmap(node_id, node)
     }
 }
 

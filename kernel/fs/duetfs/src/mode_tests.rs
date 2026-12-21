@@ -262,6 +262,7 @@ fn ffi_mode_roundtrip() {
         read_only: 0,
         read: Some(vec_read_cb),
         write: Some(vec_write_cb),
+        flush: Some(crate::test_support::noop_flush),
     };
     let plain = c"/plain".to_bytes_with_nul();
     let script = c"/script".to_bytes_with_nul();
@@ -464,6 +465,7 @@ fn lookup_carries_the_mode_so_a_stat_is_one_open() {
         read_only: 0,
         read: Some(vec_read_cb),
         write: Some(vec_write_cb),
+        flush: Some(crate::test_support::noop_flush),
     };
     let plain = c"/plain".to_bytes_with_nul();
     let exe = c"/exe".to_bytes_with_nul();

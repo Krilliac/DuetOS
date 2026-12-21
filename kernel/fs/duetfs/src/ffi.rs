@@ -89,6 +89,7 @@ pub struct DuetFsDevice {
     pub read_only: u32,
     pub read: Option<unsafe extern "C" fn(cookie: *mut c_void, lba: u32, dst: *mut u8) -> i32>,
     pub write: Option<unsafe extern "C" fn(cookie: *mut c_void, lba: u32, src: *const u8) -> i32>,
+    pub flush: Option<unsafe extern "C" fn(cookie: *mut c_void) -> i32>,
 }
 
 #[repr(C)]
@@ -273,6 +274,7 @@ unsafe fn make_dev_or_refused(desc: *const DuetFsDevice, replay_overlay: bool) -
         ops: ExternBlockDeviceOps {
             read: d.read,
             write: d.write,
+            flush: d.flush,
         },
         read_only: d.read_only != 0,
     };
@@ -315,6 +317,10 @@ impl BlockDevice for FfiDev {
 
     fn write_block(&mut self, lba: u32, src: &[u8]) -> BlockResult<()> {
         self.dev.write_block(lba, src)
+    }
+
+    fn flush(&mut self) -> BlockResult<()> {
+        self.dev.flush()
     }
 }
 
@@ -1122,7 +1128,7 @@ pub struct DuetFsFsckReport {
 }
 
 const _: () = {
-    assert!(size_of::<DuetFsDevice>() == 32);
+    assert!(size_of::<DuetFsDevice>() == 40);
     assert!(align_of::<DuetFsDevice>() == 8);
     assert!(size_of::<DuetFsLookupResult>() == 20);
     assert!(align_of::<DuetFsLookupResult>() == 4);
@@ -1145,7 +1151,7 @@ pub unsafe extern "C" fn duetfs_fsck(desc: *const DuetFsDevice, repair: u32, out
     let Some(mut dev) = (unsafe { make_dev(desc) }) else {
         return STATUS_INVALID;
     };
-    let mut fs = match Fs::open(&mut dev) {
+    let mut fs = match Fs::open_for_fsck(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };

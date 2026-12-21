@@ -10051,3 +10051,25 @@ host_kernel_function(duetfs_block_gen_pinning_w6 subsystems/linux/syscall_fs_mut
 target_link_libraries(test_duetfs_block_gen_pinning_w6 PRIVATE Threads::Threads)
 endif()
 target_link_libraries(test_gui_send_broker PRIVATE Threads::Threads)
+
+# Deep Pass s22 (dual:s22:10+1, db:s22:07, gm:s22:00, dual:s22:8+10):
+# exFAT epoch-pinned read/lookup under slot-reuse churn (TSan + ASan), VBR
+# geometry + boot checksum, and SetChecksum validation.
+add_host_test(exfat_slot_reuse_tsan)
+target_compile_definitions(test_exfat_slot_reuse_tsan PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_exfat_slot_reuse_tsan
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/exfat.cpp"
+)
+add_dependencies(test_exfat_slot_reuse_tsan duetos_exfat_host_rust)
+target_link_libraries(
+    test_exfat_slot_reuse_tsan
+    PRIVATE
+        "${DUETOS_EXFAT_HOST_STATICLIB}"
+        Threads::Threads
+)
+set_property(
+    TARGET test_exfat_slot_reuse_tsan
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
+)
