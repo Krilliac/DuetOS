@@ -575,10 +575,10 @@ bool Before(const std::string& s, const char* first, const char* second)
 
 void TestAudioSourceContract()
 {
-    // HDA: CORB/RIRB scratch, PCM BDL + ring, backend playback + capture.
+    // HDA: CORB/RIRB scratch, PCM BDL + ring; audio_backend delegates DMA to HdaPcm.
     ExpectAllAllocsScoped("kernel/drivers/audio/hda.cpp", 1u);
     ExpectAllAllocsScoped("kernel/drivers/audio/hda_pcm.cpp", 2u);
-    ExpectAllAllocsScoped("kernel/subsystems/audio/audio_backend.cpp", 4u);
+    ExpectAllAllocsScoped("kernel/subsystems/audio/audio_backend.cpp", 0u);
 
     const std::string hda = ReadSource("kernel/drivers/audio/hda.cpp");
     // Attach before bus mastering and before the first mapped allocation.
@@ -591,11 +591,9 @@ void TestAudioSourceContract()
     EXPECT_TRUE(
         Before(hda, "mm::FreeDmaCoherent(g.dma);\n    mm::DmaDeviceDetach(g.dma_device);", "bool IsBroughtUp()"));
 
-    // The backend scopes its buffers to the controller it programs.
+    // The backend runs on HdaPcm (which scopes its buffers to the active controller).
     const std::string backend = ReadSource("kernel/subsystems/audio/audio_backend.cpp");
-    EXPECT_EQ(Count(backend, "drivers::audio::hda::ControllerDmaDevice()"), 2u);
-    EXPECT_EQ(Count(backend, "return drivers::audio::hda::ActiveController();"), 1u);
-    EXPECT_EQ(Count(backend, "if (dma_dev == nullptr)"), 2u);
+    EXPECT_TRUE(Count(backend, "HdaPcmOpen(") >= 2u);
     const std::string pcm = ReadSource("kernel/drivers/audio/hda_pcm.cpp");
     EXPECT_EQ(Count(pcm, "ControllerDmaDevice()"), 1u);
     EXPECT_EQ(Count(pcm, "if (dma_dev == nullptr)"), 1u);

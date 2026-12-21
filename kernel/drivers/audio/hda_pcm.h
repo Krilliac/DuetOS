@@ -26,16 +26,14 @@
  * up-sampler) are header-only constexpr code shared verbatim with the hosted
  * unit tests. The kernel-only entry points are implemented in hda_pcm.cpp.
  *
- * Relationship to kernel/subsystems/audio/audio_backend: that backend owns
- * its own stream descriptors and binds the codec converters to its own stream
- * tags; this layer opens separate ones. The two are arbitrated per direction
- * by HdaClaimRoute / HdaReleaseRoute (hda.h): HdaPcmOpen fails Busy while the
- * backend owns the route, and the backend's Init / CaptureInit fail Busy
- * while this layer owns it, so neither re-points a converter underneath the
- * other. The boot-time tone runs before the backend initialises and releases
- * its claim on close. GAP: the backend still drives its own BDL/ring rather
- * than this layer (see audio_backend.h), so this layer is reachable only via
- * the boot tone and the PCM sink API.
+ * Relationship to kernel/subsystems/audio/audio_backend: the audio backend
+ * runs directly on HdaPcm handles (HdaPcmOpen / HdaPcmStart / HdaPcmStop /
+ * HdaPcmClose / HdaPcmWithRingLocked / HdaPcmStreamPos) using the same
+ * period-structured BDL and IOMMU-scoped DMA ring. Route arbitration
+ * (HdaClaimRoute / HdaReleaseRoute in hda.h) plus HdaPcm's lifecycle mutex
+ * ensure at most one playback and one capture stream own each direction at
+ * a time: the boot-time tone runs before audio_backend::Init() and releases
+ * its handle on close.
  *
  * PCM sink API for other drivers (e.g. a Bluetooth SCO/HFP audio path):
  *   - HdaPcmSinkOpen(rate_hz, channels) opens the playback stream at 48 kHz
@@ -403,6 +401,8 @@ struct HdaPcmConfig
     u8 bits;         // 16
     u32 period_frames;
     u32 periods;
+    bool allow_unrouted = false; // keep DMA ring + SD armed when no codec route exists
+    bool raw_ring_mode = false;  // caller manages ring contents directly (no zero-clobber on Start)
 };
 
 struct HdaPcmStats
@@ -447,6 +447,19 @@ void HdaPcmService(HdaPcmHandle h);
 ::duetos::core::Result<void> HdaPcmSetMute(HdaPcmHandle h, bool muted);
 ::duetos::core::Result<HdaPcmStats> HdaPcmGetStats(HdaPcmHandle h);
 
+/// Callback invoked under the stream spinlock with the live DMA ring pointer.
+/// Must not sleep or call back into HdaPcm lifecycle functions.
+using HdaPcmRingAccessFn = void (*)(void* ctx, u8* ring_virt, u32 ring_bytes);
+
+/// Run `fn(ctx, ring_virt, ring_bytes)` while holding the stream spinlock and
+/// verifying the stream is open. Optionally syncs DMA for CPU before `fn` and
+/// for device after `fn`. Returns true iff the stream was open and `fn` ran.
+bool HdaPcmWithRingLocked(HdaPcmHandle h, bool sync_for_cpu, bool sync_for_device, HdaPcmRingAccessFn fn, void* ctx);
+
+/// Sample the current DMA position (DPIB with LPIB fallback) for an open stream
+/// under its stream spinlock, or 0 if closed.
+u32 HdaPcmStreamPos(HdaPcmHandle h);
+
 /// PCM sink API (see header comment).
 ::duetos::core::Result<void> HdaPcmSinkOpen(u32 rate_hz, u8 channels);
 ::duetos::core::Result<u32> HdaPcmSinkWrite(const i16* frames, u32 count);
@@ -471,5 +484,10 @@ struct HdaToneReport
 /// scale through the PCM layer, blocking the caller (polls HdaPcmService
 /// with I/O-port delays). Boot/selftest use only; task context.
 ::duetos::core::Result<HdaToneReport> HdaPlayTestTone(u32 freq_hz, u32 duration_ms, u8 amplitude_pct);
+
+#if defined(DUETOS_HOST_TEST)
+/// Reset host-test PCM stream table cleanly between test cases.
+void HdaPcmHostTestReset();
+#endif
 
 } // namespace duetos::drivers::audio::hda

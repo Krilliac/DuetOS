@@ -26,13 +26,20 @@
 
 #include "drivers/audio/hda_pcm.h"
 
+#if defined(DUETOS_HOST_TEST)
+#include <atomic>
+#include <mutex>
+#include <thread>
+#else
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "log/klog.h"
 #include "mm/dma.h"
 #include "mm/frame_allocator.h"
+#include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "time/timekeeper.h"
+#endif
 
 namespace duetos::drivers::audio::hda
 {
@@ -40,12 +47,102 @@ namespace duetos::drivers::audio::hda
 namespace
 {
 
+#if defined(DUETOS_HOST_TEST)
+namespace mm
+{
+using PhysAddr = u64;
+enum class Zone : u8
+{
+    Dma32 = 0,
+};
+struct DmaBuffer
+{
+    void* virt;
+    PhysAddr phys;
+    u64 size;
+};
+using DmaDevice = ::duetos::mm::DmaDevice;
+inline ::duetos::core::Result<DmaBuffer> AllocDmaCoherent(DmaDevice&, u64 bytes, Zone)
+{
+    void* virt = nullptr;
+    u64 phys = 0ULL;
+    if (!HdaHostTestAllocDma(bytes, &virt, &phys))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    return DmaBuffer{virt, phys, bytes};
+}
+inline void FreeDmaCoherent(const DmaBuffer& buf)
+{
+    HdaHostTestFreeDma(buf.virt);
+}
+inline void DmaSyncForDevice(const DmaBuffer&, u64, u64) {}
+inline void DmaSyncForCpu(const DmaBuffer&, u64, u64) {}
+} // namespace mm
+
+namespace sync
+{
+struct SpinLock
+{
+    std::atomic<u32> locked{0u};
+};
+struct SpinLockGuard
+{
+    SpinLock& lock;
+    explicit SpinLockGuard(SpinLock& l) : lock(l)
+    {
+        while (lock.locked.exchange(1u, std::memory_order_acquire) != 0u)
+            std::this_thread::yield();
+    }
+    ~SpinLockGuard() { lock.locked.store(0u, std::memory_order_release); }
+    SpinLockGuard(const SpinLockGuard&) = delete;
+    SpinLockGuard& operator=(const SpinLockGuard&) = delete;
+};
+} // namespace sync
+
+namespace arch
+{
+inline void Inb(u16) {}
+inline void SerialWrite(const char*) {}
+inline void SerialWriteHex(u64) {}
+} // namespace arch
+
+namespace time
+{
+std::atomic<u64> g_host_pcm_ns{0ULL};
+inline u64 MonotonicNs()
+{
+    return g_host_pcm_ns.fetch_add(1000000ULL, std::memory_order_relaxed) + 1000000ULL;
+}
+struct SpinDeadline
+{
+    u64 deadline_ns;
+};
+inline SpinDeadline SpinDeadlineAfterNs(u64 ns)
+{
+    return SpinDeadline{MonotonicNs() + ns};
+}
+inline bool SpinDeadlineExpired(const SpinDeadline& d)
+{
+    return MonotonicNs() >= d.deadline_ns;
+}
+} // namespace time
+
+#define KLOG_WARN_V(subsys, msg, val)                                                                                  \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        (void)(subsys);                                                                                                \
+        (void)(msg);                                                                                                   \
+        (void)(val);                                                                                                   \
+    } while (0)
+#define KLOG_DEBUG_V(subsys, msg, val) KLOG_WARN_V(subsys, msg, val)
+#endif
+
 struct PcmStream
 {
     bool open;
     bool running;
     bool routed;
     bool irq_driven;
+    bool raw_ring_mode;
     StreamDirection dir;
     u8 sd_idx;
     u8 stream_tag;
@@ -62,28 +159,73 @@ struct PcmStream
 
 constinit PcmStream g_streams[kHdaPcmMaxStreams] = {};
 
-// Sink adapter state (single producer).
+// Sink adapter state (serialised by g_pcm_sink_mutex).
 constinit HdaSinkAdapter g_sink = {};
 constinit HdaPcmHandle g_sink_handle = kHdaPcmInvalidHandle;
 
-PcmStream* Lookup(HdaPcmHandle h)
+// Sleeping task-context lifecycle mutexes (strictly acyclic):
+//   g_pcm_sink_mutex -> g_pcm_lifecycle_mutex -> g_hda_lifecycle_mutex -> g_verb_mutex
+// Per-stream spinlock PcmStream::lock sits strictly below all sleeping mutexes
+// and above g_hda_dma_lock.
+#if defined(DUETOS_HOST_TEST)
+std::mutex g_pcm_sink_mutex;
+std::mutex g_pcm_lifecycle_mutex;
+struct PcmSinkLockGuard
 {
-    if (h >= kHdaPcmMaxStreams || !g_streams[h].open)
-        return nullptr;
-    return &g_streams[h];
+    PcmSinkLockGuard() { g_pcm_sink_mutex.lock(); }
+    ~PcmSinkLockGuard() { g_pcm_sink_mutex.unlock(); }
+    PcmSinkLockGuard(const PcmSinkLockGuard&) = delete;
+    PcmSinkLockGuard& operator=(const PcmSinkLockGuard&) = delete;
+};
+struct PcmLifecycleLockGuard
+{
+    PcmLifecycleLockGuard() { g_pcm_lifecycle_mutex.lock(); }
+    ~PcmLifecycleLockGuard() { g_pcm_lifecycle_mutex.unlock(); }
+    PcmLifecycleLockGuard(const PcmLifecycleLockGuard&) = delete;
+    PcmLifecycleLockGuard& operator=(const PcmLifecycleLockGuard&) = delete;
+};
+#else
+constinit sched::Mutex g_pcm_sink_mutex{};
+constinit sched::Mutex g_pcm_lifecycle_mutex{};
+struct PcmSinkLockGuard
+{
+    PcmSinkLockGuard() { sched::MutexLock(&g_pcm_sink_mutex); }
+    ~PcmSinkLockGuard() { sched::MutexUnlock(&g_pcm_sink_mutex); }
+    PcmSinkLockGuard(const PcmSinkLockGuard&) = delete;
+    PcmSinkLockGuard& operator=(const PcmSinkLockGuard&) = delete;
+};
+struct PcmLifecycleLockGuard
+{
+    PcmLifecycleLockGuard() { sched::MutexLock(&g_pcm_lifecycle_mutex); }
+    ~PcmLifecycleLockGuard() { sched::MutexUnlock(&g_pcm_lifecycle_mutex); }
+    PcmLifecycleLockGuard(const PcmLifecycleLockGuard&) = delete;
+    PcmLifecycleLockGuard& operator=(const PcmLifecycleLockGuard&) = delete;
+};
+#endif
+
+inline HdaPcmHandle LoadSinkHandle()
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    const HdaPcmHandle v = *reinterpret_cast<const volatile HdaPcmHandle*>(&g_sink_handle);
+    _ReadWriteBarrier();
+    return v;
+#else
+    return __atomic_load_n(&g_sink_handle, __ATOMIC_ACQUIRE);
+#endif
 }
 
-void FreeStreamMemory(PcmStream& s)
+inline void StoreSinkHandle(HdaPcmHandle h)
 {
-    if (s.ring.virt != nullptr)
-        mm::FreeDmaCoherent(s.ring);
-    if (s.bdl.virt != nullptr)
-        mm::FreeDmaCoherent(s.bdl);
-    s.ring = {};
-    s.bdl = {};
+#if defined(_MSC_VER) && !defined(__clang__)
+    _ReadWriteBarrier();
+    *reinterpret_cast<volatile HdaPcmHandle*>(&g_sink_handle) = h;
+    _ReadWriteBarrier();
+#else
+    __atomic_store_n(&g_sink_handle, h, __ATOMIC_RELEASE);
+#endif
 }
 
-u32 SampleDmaPos(const PcmStream& s)
+u32 SampleDmaPosLocked(const PcmStream& s)
 {
     const AudioControllerInfo* ac = ActiveController();
     if (ac == nullptr)
@@ -91,9 +233,7 @@ u32 SampleDmaPos(const PcmStream& s)
     return StreamPosition(*ac, s.sd_idx);
 }
 
-} // namespace
-
-::duetos::core::Result<HdaPcmHandle> HdaPcmOpen(const HdaPcmConfig& cfg)
+::duetos::core::Result<HdaPcmHandle> HdaPcmOpenLocked(const HdaPcmConfig& cfg)
 {
     const AudioControllerInfo* ac = ActiveController();
     if (ac == nullptr)
@@ -113,12 +253,14 @@ u32 SampleDmaPos(const PcmStream& s)
 
     const HdaPcmHandle h = cfg.direction == StreamDirection::Output ? 0u : 1u;
     PcmStream& s = g_streams[h];
-    if (s.open)
-        return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
+    {
+        sync::SpinLockGuard guard(s.lock);
+        if (s.open)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
+    }
 
-    // Arbitrate the codec route with subsystems/audio/audio_backend before
-    // touching anything: the two must never bind the same converter to
-    // different stream descriptors.
+    // Arbitrate the codec route so two clients never bind the same converter
+    // to different stream descriptors.
     if (!HdaClaimRoute(cfg.direction, HdaRouteOwner::PcmLayer))
         return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
     auto fail = [&](::duetos::core::ErrorCode e) -> ::duetos::core::Result<HdaPcmHandle>
@@ -128,27 +270,40 @@ u32 SampleDmaPos(const PcmStream& s)
     };
 
     // Resolve the codec route first so a missing path fails before any
-    // allocation.
+    // allocation unless cfg.allow_unrouted requests DMA-only operation.
+    bool have_path = false;
     u8 codec = 0u;
     u8 converter = 0u;
     u8 pin = 0u;
     if (cfg.direction == StreamDirection::Output)
     {
         auto p = FindFirstOutputPath();
-        if (!p.has_value())
+        if (p.has_value())
+        {
+            have_path = true;
+            codec = p.value().codec;
+            converter = p.value().dac_node;
+            pin = p.value().pin_node;
+        }
+        else if (!cfg.allow_unrouted)
+        {
             return fail(p.error());
-        codec = p.value().codec;
-        converter = p.value().dac_node;
-        pin = p.value().pin_node;
+        }
     }
     else
     {
         auto p = FindFirstInputPath();
-        if (!p.has_value())
+        if (p.has_value())
+        {
+            have_path = true;
+            codec = p.value().codec;
+            converter = p.value().adc_node;
+            pin = p.value().pin_node;
+        }
+        else if (!cfg.allow_unrouted)
+        {
             return fail(p.error());
-        codec = p.value().codec;
-        converter = p.value().adc_node;
-        pin = p.value().pin_node;
+        }
     }
 
     // The controller DMAs the BDL and the ring: both are mapped in its
@@ -165,54 +320,82 @@ u32 SampleDmaPos(const PcmStream& s)
         mm::FreeDmaCoherent(bdl_r.value());
         return fail(ring_r.error());
     }
-    s.bdl = bdl_r.value();
-    s.ring = ring_r.value();
+    mm::DmaBuffer bdl_buf = bdl_r.value();
+    mm::DmaBuffer ring_buf = ring_r.value();
+    auto free_locals = [&]()
+    {
+        if (ring_buf.virt != nullptr)
+            mm::FreeDmaCoherent(ring_buf);
+        if (bdl_buf.virt != nullptr)
+            mm::FreeDmaCoherent(bdl_buf);
+        ring_buf = {};
+        bdl_buf = {};
+    };
 
     BdlEntry entries[kHdaBdlEntries] = {};
     u32 entry_count = 0u;
-    if (!HdaPlanBdl(s.ring.phys, ring_bytes, periods, /*ioc=*/true, entries, kHdaBdlEntries, &entry_count) ||
-        !StreamFillBdl(s.bdl.virt, entries, entry_count).has_value())
+    if (!HdaPlanBdl(ring_buf.phys, ring_bytes, periods, /*ioc=*/true, entries, kHdaBdlEntries, &entry_count) ||
+        !StreamFillBdl(bdl_buf.virt, entries, entry_count).has_value())
     {
-        FreeStreamMemory(s);
+        free_locals();
         return fail(::duetos::core::ErrorCode::InvalidArgument);
     }
-    mm::DmaSyncForDevice(s.bdl, 0, kHdaBdlBytes);
+    mm::DmaSyncForDevice(bdl_buf, 0, kHdaBdlBytes);
 
     StreamFormat fmt{};
     fmt.channels = cfg.channels;
     fmt.bits_per_sample = cfg.bits;
     fmt.sample_rate = cfg.sample_rate;
-    auto arm = StreamArm(*ac, cfg.direction, fmt, s.bdl.phys, ring_bytes, static_cast<u8>(entry_count - 1u));
+    auto arm = StreamArm(*ac, cfg.direction, fmt, bdl_buf.phys, ring_bytes, static_cast<u8>(entry_count - 1u));
     if (!arm.has_value())
     {
-        FreeStreamMemory(s);
+        free_locals();
         return fail(arm.error());
     }
-    s.sd_idx = arm.value();
-    s.stream_tag = StreamTagForSd(s.sd_idx);
-    s.dir = cfg.direction;
-    s.codec = codec;
-    s.converter = converter;
-    s.pin = pin;
-    s.sample_rate = cfg.sample_rate;
-    (void)HdaPcmRingInit(&s.st, ring_bytes, period_bytes, frame_bytes);
-    s.irq_driven = StreamSetInterrupts(*ac, s.sd_idx, true).has_value();
-    s.ioc_base = StreamIocCount(s.sd_idx);
+    const u8 sd_idx = arm.value();
+    const u8 stream_tag = StreamTagForSd(sd_idx);
+    const bool irq_driven = StreamSetInterrupts(*ac, sd_idx, true).has_value();
+    const u64 ioc_base = StreamIocCount(sd_idx);
 
-    const u16 fmt_word = StreamFormatWord(fmt);
-    auto route = cfg.direction == StreamDirection::Output
-                     ? ConfigureOutputPath(*ac, codec, converter, pin, s.stream_tag, fmt_word)
-                     : ConfigureInputPath(*ac, codec, converter, pin, s.stream_tag, fmt_word);
-    s.routed = route.has_value();
-    s.running = false;
-    s.open = true;
+    bool routed = false;
+    if (have_path)
+    {
+        const u16 fmt_word = StreamFormatWord(fmt);
+        auto route = cfg.direction == StreamDirection::Output
+                         ? ConfigureOutputPath(*ac, codec, converter, pin, stream_tag, fmt_word)
+                         : ConfigureInputPath(*ac, codec, converter, pin, stream_tag, fmt_word);
+        routed = route.has_value();
+    }
+
+    HdaPcmRingState init_st{};
+    (void)HdaPcmRingInit(&init_st, ring_bytes, period_bytes, frame_bytes);
+
+    {
+        sync::SpinLockGuard guard(s.lock);
+        s.bdl = bdl_buf;
+        s.ring = ring_buf;
+        s.sd_idx = sd_idx;
+        s.stream_tag = stream_tag;
+        s.dir = cfg.direction;
+        s.codec = codec;
+        s.converter = converter;
+        s.pin = pin;
+        s.sample_rate = cfg.sample_rate;
+        s.st = init_st;
+        s.irq_driven = irq_driven;
+        s.raw_ring_mode = cfg.raw_ring_mode;
+        s.ioc_base = ioc_base;
+        s.routed = routed;
+        s.running = false;
+        s.open = true;
+    }
 
     arch::SerialWrite("[hda-pcm] open ");
     arch::SerialWrite(cfg.direction == StreamDirection::Output ? "playback" : "capture");
     arch::SerialWrite(" sd=");
-    arch::SerialWriteHex(s.sd_idx);
+    arch::SerialWriteHex(sd_idx);
     arch::SerialWrite(" tag=");
-    arch::SerialWriteHex(s.stream_tag);
+    arch::SerialWriteHex(stream_tag);
     arch::SerialWrite(" ring=");
     arch::SerialWriteHex(ring_bytes);
     arch::SerialWrite(" periods=");
@@ -223,101 +406,188 @@ u32 SampleDmaPos(const PcmStream& s)
     arch::SerialWriteHex(converter);
     arch::SerialWrite(" pin=");
     arch::SerialWriteHex(pin);
-    arch::SerialWrite(s.routed ? " routed" : " UNROUTED");
-    arch::SerialWrite(s.irq_driven ? " irq=msi\n" : " irq=poll\n");
+    arch::SerialWrite(routed ? " routed" : " UNROUTED");
+    arch::SerialWrite(irq_driven ? " irq=msi\n" : " irq=poll\n");
     return h;
 }
 
-::duetos::core::Result<void> HdaPcmStart(HdaPcmHandle h)
+::duetos::core::Result<void> HdaPcmStartLocked(HdaPcmHandle h)
 {
-    PcmStream* s = Lookup(h);
-    const AudioControllerInfo* ac = ActiveController();
-    if (s == nullptr || ac == nullptr)
+    if (h >= kHdaPcmMaxStreams)
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
-    if (s->running)
-        return {};
+    const AudioControllerInfo* ac = ActiveController();
+    if (ac == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+
+    PcmStream& s = g_streams[h];
+    u8 sd_idx = 0u;
     {
-        sync::SpinLockGuard guard(s->lock);
+        sync::SpinLockGuard guard(s.lock);
+        if (!s.open || s.ring.virt == nullptr || s.st.ring_bytes == 0u)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+        if (s.running)
+            return {};
         // Re-sample the position so the first Service delta starts at zero.
-        s->st.hw_last_pos = SampleDmaPos(*s) % s->st.ring_bytes;
-        if (s->dir == StreamDirection::Output)
+        s.st.hw_last_pos = SampleDmaPosLocked(s) % s.st.ring_bytes;
+        if (s.dir == StreamDirection::Output)
         {
-            (void)HdaPcmPlaybackService(&s->st, static_cast<u8*>(s->ring.virt));
-            mm::DmaSyncForDevice(s->ring, 0, s->st.ring_bytes);
+            if (!s.raw_ring_mode)
+                (void)HdaPcmPlaybackService(&s.st, static_cast<u8*>(s.ring.virt));
+            mm::DmaSyncForDevice(s.ring, 0, s.st.ring_bytes);
         }
+        sd_idx = s.sd_idx;
     }
-    auto r = StreamRun(*ac, s->sd_idx, true);
+    auto r = StreamRun(*ac, sd_idx, true);
     if (!r.has_value())
         return r;
-    s->running = true;
+    {
+        sync::SpinLockGuard guard(s.lock);
+        if (s.open)
+            s.running = true;
+    }
     return {};
 }
 
-::duetos::core::Result<void> HdaPcmStop(HdaPcmHandle h)
+::duetos::core::Result<void> HdaPcmStopLocked(HdaPcmHandle h)
 {
-    PcmStream* s = Lookup(h);
-    const AudioControllerInfo* ac = ActiveController();
-    if (s == nullptr || ac == nullptr)
+    if (h >= kHdaPcmMaxStreams)
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
-    if (!s->running)
-        return {};
-    auto r = StreamRun(*ac, s->sd_idx, false);
-    s->running = false;
+    const AudioControllerInfo* ac = ActiveController();
+    if (ac == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+
+    PcmStream& s = g_streams[h];
+    u8 sd_idx = 0u;
+    {
+        sync::SpinLockGuard guard(s.lock);
+        if (!s.open)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+        if (!s.running)
+            return {};
+        sd_idx = s.sd_idx;
+    }
+    auto r = StreamRun(*ac, sd_idx, false);
+    {
+        sync::SpinLockGuard guard(s.lock);
+        s.running = false;
+    }
     return r;
 }
 
-::duetos::core::Result<void> HdaPcmClose(HdaPcmHandle h)
+::duetos::core::Result<void> HdaPcmCloseLocked(HdaPcmHandle h)
 {
-    PcmStream* s = Lookup(h);
-    if (s == nullptr)
+    if (h >= kHdaPcmMaxStreams)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    PcmStream& s = g_streams[h];
+    u8 sd_idx = 0u;
+    StreamDirection dir = StreamDirection::Output;
+    {
+        sync::SpinLockGuard guard(s.lock);
+        if (!s.open)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+        sd_idx = s.sd_idx;
+        dir = s.dir;
+    }
+
     const AudioControllerInfo* ac = ActiveController();
     if (ac != nullptr)
     {
-        (void)HdaPcmStop(h);
-        auto r = StreamDisarm(*ac, s->sd_idx);
+        (void)HdaPcmStopLocked(h);
+        auto r = StreamDisarm(*ac, sd_idx);
         if (!r.has_value())
         {
             // DMA engine did not stop: keep the memory (the controller may
             // still read it) and leave the slot open so nothing reuses it.
-            KLOG_WARN_V("drivers/audio/hda-pcm", "close: stream did not quiesce; retaining DMA memory sd", s->sd_idx);
+            KLOG_WARN_V("drivers/audio/hda-pcm", "close: stream did not quiesce; retaining DMA memory sd", sd_idx);
             return r;
         }
     }
-    FreeStreamMemory(*s);
-    HdaReleaseRoute(s->dir, HdaRouteOwner::PcmLayer);
-    s->open = false;
-    s->running = false;
-    if (g_sink_handle == h)
-        g_sink_handle = kHdaPcmInvalidHandle;
+
+    mm::DmaBuffer old_ring{};
+    mm::DmaBuffer old_bdl{};
+    {
+        // Mark closed and detach buffers under s.lock BEFORE freeing so no
+        // concurrent Write/Read/Service/GetStats/WithRingLocked can observe a
+        // freed ring pointer.
+        sync::SpinLockGuard guard(s.lock);
+        s.open = false;
+        s.running = false;
+        s.routed = false;
+        s.irq_driven = false;
+        s.raw_ring_mode = false;
+        old_ring = s.ring;
+        old_bdl = s.bdl;
+        s.ring = {};
+        s.bdl = {};
+        s.st = {};
+    }
+
+    if (old_ring.virt != nullptr)
+        mm::FreeDmaCoherent(old_ring);
+    if (old_bdl.virt != nullptr)
+        mm::FreeDmaCoherent(old_bdl);
+    HdaReleaseRoute(dir, HdaRouteOwner::PcmLayer);
+    if (LoadSinkHandle() == h)
+        StoreSinkHandle(kHdaPcmInvalidHandle);
     return {};
+}
+
+} // namespace
+
+::duetos::core::Result<HdaPcmHandle> HdaPcmOpen(const HdaPcmConfig& cfg)
+{
+    PcmLifecycleLockGuard guard;
+    return HdaPcmOpenLocked(cfg);
+}
+
+::duetos::core::Result<void> HdaPcmStart(HdaPcmHandle h)
+{
+    PcmLifecycleLockGuard guard;
+    return HdaPcmStartLocked(h);
+}
+
+::duetos::core::Result<void> HdaPcmStop(HdaPcmHandle h)
+{
+    PcmLifecycleLockGuard guard;
+    return HdaPcmStopLocked(h);
+}
+
+::duetos::core::Result<void> HdaPcmClose(HdaPcmHandle h)
+{
+    PcmLifecycleLockGuard guard;
+    return HdaPcmCloseLocked(h);
 }
 
 void HdaPcmService(HdaPcmHandle h)
 {
     (void)HdaDrainUnsolicited();
-    PcmStream* s = Lookup(h);
-    if (s == nullptr || !s->running)
+    if (h >= kHdaPcmMaxStreams)
         return;
+    PcmStream& s = g_streams[h];
     // klog may take its own locks / block on the sink: never log under the
     // stream spinlock. Snapshot the underrun count and report after release.
     bool underrun = false;
     u64 xruns = 0;
     {
-        sync::SpinLockGuard guard(s->lock);
+        sync::SpinLockGuard guard(s.lock);
+        if (!s.open || !s.running || s.ring.virt == nullptr || s.st.ring_bytes == 0u)
+            return;
         // Sample under the lock (MMIO / posbuf read only, no sleeping): two
         // tasks servicing the same stream must fold positions in order.
-        const u32 pos = SampleDmaPos(*s);
-        HdaPcmRingAdvanceHw(&s->st, pos);
-        if (s->dir == StreamDirection::Output)
+        const u32 pos = SampleDmaPosLocked(s);
+        HdaPcmRingAdvanceHw(&s.st, pos);
+        if (s.dir == StreamDirection::Output)
         {
-            underrun = HdaPcmPlaybackService(&s->st, static_cast<u8*>(s->ring.virt));
-            xruns = s->st.xruns;
-            mm::DmaSyncForDevice(s->ring, 0, s->st.ring_bytes);
+            if (!s.raw_ring_mode)
+            {
+                underrun = HdaPcmPlaybackService(&s.st, static_cast<u8*>(s.ring.virt));
+                xruns = s.st.xruns;
+                mm::DmaSyncForDevice(s.ring, 0, s.st.ring_bytes);
+            }
         }
         else
         {
-            (void)HdaPcmCaptureAvail(&s->st);
+            (void)HdaPcmCaptureAvail(&s.st);
         }
     }
     if (underrun)
@@ -326,73 +596,113 @@ void HdaPcmService(HdaPcmHandle h)
 
 ::duetos::core::Result<u32> HdaPcmWrite(HdaPcmHandle h, const i16* frames, u32 count)
 {
-    PcmStream* s = Lookup(h);
-    if (s == nullptr || s->dir != StreamDirection::Output || frames == nullptr)
+    if (h >= kHdaPcmMaxStreams || frames == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
-    sync::SpinLockGuard guard(s->lock);
-    const u32 n = HdaPcmPlaybackWrite(&s->st, static_cast<u8*>(s->ring.virt), frames, count);
-    mm::DmaSyncForDevice(s->ring, 0, s->st.ring_bytes);
+    PcmStream& s = g_streams[h];
+    sync::SpinLockGuard guard(s.lock);
+    if (!s.open || s.dir != StreamDirection::Output || s.ring.virt == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    const u32 n = HdaPcmPlaybackWrite(&s.st, static_cast<u8*>(s.ring.virt), frames, count);
+    mm::DmaSyncForDevice(s.ring, 0, s.st.ring_bytes);
     return n;
 }
 
 ::duetos::core::Result<u32> HdaPcmRead(HdaPcmHandle h, i16* frames, u32 count)
 {
-    PcmStream* s = Lookup(h);
-    if (s == nullptr || s->dir != StreamDirection::Input || frames == nullptr)
+    if (h >= kHdaPcmMaxStreams || frames == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
-    sync::SpinLockGuard guard(s->lock);
-    mm::DmaSyncForCpu(s->ring, 0, s->st.ring_bytes);
-    return HdaPcmCaptureRead(&s->st, static_cast<const u8*>(s->ring.virt), frames, count);
+    PcmStream& s = g_streams[h];
+    sync::SpinLockGuard guard(s.lock);
+    if (!s.open || s.dir != StreamDirection::Input || s.ring.virt == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    mm::DmaSyncForCpu(s.ring, 0, s.st.ring_bytes);
+    return HdaPcmCaptureRead(&s.st, static_cast<const u8*>(s.ring.virt), frames, count);
 }
 
 ::duetos::core::Result<void> HdaPcmSetVolume(HdaPcmHandle h, u8 percent)
 {
-    PcmStream* s = Lookup(h);
-    if (s == nullptr)
+    if (h >= kHdaPcmMaxStreams)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
-    sync::SpinLockGuard guard(s->lock);
-    s->st.volume_q15 = HdaPcmVolumeFromPercent(percent);
+    PcmStream& s = g_streams[h];
+    sync::SpinLockGuard guard(s.lock);
+    if (!s.open)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    s.st.volume_q15 = HdaPcmVolumeFromPercent(percent);
     return {};
 }
 
 ::duetos::core::Result<void> HdaPcmSetMute(HdaPcmHandle h, bool muted)
 {
-    PcmStream* s = Lookup(h);
-    if (s == nullptr)
+    if (h >= kHdaPcmMaxStreams)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
-    sync::SpinLockGuard guard(s->lock);
-    s->st.muted = muted;
+    PcmStream& s = g_streams[h];
+    sync::SpinLockGuard guard(s.lock);
+    if (!s.open)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    s.st.muted = muted;
     return {};
 }
 
 ::duetos::core::Result<HdaPcmStats> HdaPcmGetStats(HdaPcmHandle h)
 {
-    PcmStream* s = Lookup(h);
-    if (s == nullptr)
+    if (h >= kHdaPcmMaxStreams)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    PcmStream& s = g_streams[h];
     HdaPcmStats out{};
+    u64 ioc_base = 0u;
     {
-        sync::SpinLockGuard guard(s->lock);
-        out.hw_bytes = s->st.hw_total;
-        out.appl_bytes = s->st.appl_total;
-        out.xruns = s->st.xruns;
-        out.dma_pos = s->st.hw_last_pos;
+        sync::SpinLockGuard guard(s.lock);
+        if (!s.open)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+        out.hw_bytes = s.st.hw_total;
+        out.appl_bytes = s.st.appl_total;
+        out.xruns = s.st.xruns;
+        out.dma_pos = s.st.hw_last_pos;
+        out.sd_idx = s.sd_idx;
+        out.stream_tag = s.stream_tag;
+        out.codec = s.codec;
+        out.converter_nid = s.converter;
+        out.pin_nid = s.pin;
+        out.routed = s.routed;
+        out.irq_driven = s.irq_driven;
+        out.running = s.running;
+        ioc_base = s.ioc_base;
     }
-    out.ioc_irqs = StreamIocCount(s->sd_idx) - s->ioc_base;
-    out.sd_idx = s->sd_idx;
-    out.stream_tag = s->stream_tag;
-    out.codec = s->codec;
-    out.converter_nid = s->converter;
-    out.pin_nid = s->pin;
-    out.routed = s->routed;
-    out.irq_driven = s->irq_driven;
-    out.running = s->running;
+    out.ioc_irqs = StreamIocCount(out.sd_idx) - ioc_base;
     return out;
+}
+
+bool HdaPcmWithRingLocked(HdaPcmHandle h, bool sync_for_cpu, bool sync_for_device, HdaPcmRingAccessFn fn, void* ctx)
+{
+    if (h >= kHdaPcmMaxStreams || fn == nullptr)
+        return false;
+    PcmStream& s = g_streams[h];
+    sync::SpinLockGuard guard(s.lock);
+    if (!s.open || s.ring.virt == nullptr || s.st.ring_bytes == 0u)
+        return false;
+    if (sync_for_cpu)
+        mm::DmaSyncForCpu(s.ring, 0, s.st.ring_bytes);
+    fn(ctx, static_cast<u8*>(s.ring.virt), s.st.ring_bytes);
+    if (sync_for_device)
+        mm::DmaSyncForDevice(s.ring, 0, s.st.ring_bytes);
+    return true;
+}
+
+u32 HdaPcmStreamPos(HdaPcmHandle h)
+{
+    if (h >= kHdaPcmMaxStreams)
+        return 0u;
+    PcmStream& s = g_streams[h];
+    sync::SpinLockGuard guard(s.lock);
+    if (!s.open)
+        return 0u;
+    return SampleDmaPosLocked(s);
 }
 
 ::duetos::core::Result<void> HdaPcmSinkOpen(u32 rate_hz, u8 channels)
 {
-    if (g_sink_handle != kHdaPcmInvalidHandle)
+    PcmSinkLockGuard sink_guard;
+    if (LoadSinkHandle() != kHdaPcmInvalidHandle)
         return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
     HdaSinkAdapter adapter{};
     if (!HdaSinkAdapterInit(&adapter, rate_hz, channels))
@@ -412,20 +722,20 @@ void HdaPcmService(HdaPcmHandle h)
         return st;
     }
     g_sink = adapter;
-    g_sink_handle = h.value();
+    StoreSinkHandle(h.value());
     return {};
 }
 
 ::duetos::core::Result<u32> HdaPcmSinkWrite(const i16* frames, u32 count)
 {
-    if (g_sink_handle == kHdaPcmInvalidHandle)
+    PcmSinkLockGuard sink_guard;
+    const HdaPcmHandle h = LoadSinkHandle();
+    if (h == kHdaPcmInvalidHandle || h >= kHdaPcmMaxStreams)
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
     if (frames == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
-    HdaPcmService(g_sink_handle);
-    PcmStream* s = Lookup(g_sink_handle);
-    if (s == nullptr)
-        return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+    HdaPcmService(h);
+    PcmStream& s = g_streams[h];
 
     constexpr u32 kChunkOut = 256u; // stereo frames per adapt pass
     i16 buf[kChunkOut * 2u] = {};
@@ -434,8 +744,10 @@ void HdaPcmService(HdaPcmHandle h)
     {
         u32 space_frames = 0u;
         {
-            sync::SpinLockGuard guard(s->lock);
-            space_frames = HdaPcmPlaybackSpace(&s->st) / s->st.frame_bytes;
+            sync::SpinLockGuard guard(s.lock);
+            if (!s.open || s.st.frame_bytes == 0u)
+                return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+            space_frames = HdaPcmPlaybackSpace(&s.st) / s.st.frame_bytes;
         }
         const u32 cap = space_frames < kChunkOut ? space_frames : kChunkOut;
         if (cap < g_sink.ratio)
@@ -448,7 +760,7 @@ void HdaPcmService(HdaPcmHandle h)
                                       count - consumed_total, buf, cap, &produced);
         if (used == 0u)
             break;
-        auto w = HdaPcmWrite(g_sink_handle, buf, produced);
+        auto w = HdaPcmWrite(h, buf, produced);
         if (!w.has_value() || w.value() != produced)
             break;
         g_sink = trial;
@@ -459,12 +771,13 @@ void HdaPcmService(HdaPcmHandle h)
 
 ::duetos::core::Result<void> HdaPcmSinkClose()
 {
-    if (g_sink_handle == kHdaPcmInvalidHandle)
+    PcmSinkLockGuard sink_guard;
+    const HdaPcmHandle h = LoadSinkHandle();
+    if (h == kHdaPcmInvalidHandle)
         return {};
-    const HdaPcmHandle h = g_sink_handle;
     auto r = HdaPcmClose(h);
     if (r.has_value())
-        g_sink_handle = kHdaPcmInvalidHandle;
+        StoreSinkHandle(kHdaPcmInvalidHandle);
     return r;
 }
 
@@ -562,5 +875,44 @@ void HdaPcmService(HdaPcmHandle h)
         return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
     return rep;
 }
+
+#if defined(DUETOS_HOST_TEST)
+void HdaPcmHostTestReset()
+{
+    PcmSinkLockGuard sink_guard;
+    PcmLifecycleLockGuard life_guard;
+    for (u32 i = 0u; i < kHdaPcmMaxStreams; ++i)
+    {
+        mm::DmaBuffer old_ring{};
+        mm::DmaBuffer old_bdl{};
+        {
+            sync::SpinLockGuard guard(g_streams[i].lock);
+            old_ring = g_streams[i].ring;
+            old_bdl = g_streams[i].bdl;
+            g_streams[i].ring = {};
+            g_streams[i].bdl = {};
+            g_streams[i].open = false;
+            g_streams[i].running = false;
+            g_streams[i].routed = false;
+            g_streams[i].irq_driven = false;
+            g_streams[i].raw_ring_mode = false;
+            g_streams[i].sd_idx = 0u;
+            g_streams[i].stream_tag = 0u;
+            g_streams[i].codec = 0u;
+            g_streams[i].converter = 0u;
+            g_streams[i].pin = 0u;
+            g_streams[i].sample_rate = 0u;
+            g_streams[i].st = {};
+            g_streams[i].ioc_base = 0u;
+        }
+        if (old_ring.virt != nullptr)
+            mm::FreeDmaCoherent(old_ring);
+        if (old_bdl.virt != nullptr)
+            mm::FreeDmaCoherent(old_bdl);
+    }
+    g_sink = {};
+    StoreSinkHandle(kHdaPcmInvalidHandle);
+}
+#endif
 
 } // namespace duetos::drivers::audio::hda

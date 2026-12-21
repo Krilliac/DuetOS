@@ -5,7 +5,9 @@
 #include "drivers/net/iwlwifi_fw.h"
 #include "drivers/net/iwlwifi_upload.h"
 #include "loader/firmware_loader.h"
+#if !defined(DUETOS_HOST_TEST)
 #include "log/klog.h"
+#endif
 #include "net/wireless/wifi_diag.h"
 
 namespace duetos::drivers::net
@@ -13,6 +15,28 @@ namespace duetos::drivers::net
 
 namespace
 {
+
+#if defined(DUETOS_HOST_TEST)
+#define KLOG_TRACE_SCOPE(subsys, name)                                                                                 \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        (void)(subsys);                                                                                                \
+        (void)(name);                                                                                                  \
+    } while (0)
+#define KLOG_WARN(subsys, msg)                                                                                         \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        (void)(subsys);                                                                                                \
+        (void)(msg);                                                                                                   \
+    } while (0)
+#define KLOG_ERROR_V(subsys, msg, val)                                                                                 \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        (void)(subsys);                                                                                                \
+        (void)(msg);                                                                                                   \
+        (void)(val);                                                                                                   \
+    } while (0)
+#endif
 
 // Retained experimental iwlwifi shell. Its CSR, revision, subsystem-table,
 // and firmware contracts are not yet complete enough to authorize MMIO.
@@ -70,6 +94,8 @@ u32 Mmio32Read(const NicInfo& n, u64 off)
 {
     if (n.mmio_virt == nullptr)
         return 0xFFFFFFFFu;
+    if (n.mmio_size != 0ULL && (off > n.mmio_size || sizeof(u32) > n.mmio_size - off))
+        return 0xFFFFFFFFu;
     return *reinterpret_cast<volatile u32*>(static_cast<u8*>(n.mmio_virt) + off);
 }
 
@@ -82,11 +108,8 @@ bool IwlwifiMatches(u16 vendor_id, u16 device_id)
     return vendor_id == kVendorIntel && nic_ids::IntelIwlwifiProbeEligible(device_id);
 }
 
-bool IwlwifiBringUp(NicInfo& n)
+bool IwlwifiBringUpMatched(NicInfo& n)
 {
-    KLOG_TRACE_SCOPE("drivers/net/iwlwifi", "BringUp");
-    if (!IwlwifiMatches(n.vendor_id, n.device_id))
-        return false;
     if (n.mmio_virt == nullptr)
     {
         // No MMIO BAR means the PCI enumerator didn't (or couldn't)
@@ -133,7 +156,10 @@ bool IwlwifiBringUp(NicInfo& n)
     wdiag::RecordOk(wdiag::Layer::Driver, "iwl-csr", hw_rev, gp_cntrl, int_coal);
 
     n.chip_id = hw_rev;
-    n.driver_online = true;
+    // Keep driver_online false until firmware loads, parses, and uploads
+    // cleanly so suspend/restart readiness contracts never see a firmware-
+    // pending NIC as an online backend.
+    n.driver_online = false;
     // Wireless link is UP only after association — which needs FW.
     n.link_up = false;
     n.wireless_fw_state = NicInfo::WirelessFwState::Missing;
@@ -190,6 +216,8 @@ bool IwlwifiBringUp(NicInfo& n)
             {
                 n.firmware_pending = false;
                 n.wireless_fw_state = NicInfo::WirelessFwState::Ready;
+                n.driver_online = true;
+                ++g_stats.adapters_bound;
                 wdiag::RecordOk(wdiag::Layer::Driver, "iwl-upload-ok", upload.sections_uploaded, upload.bytes_uploaded,
                                 upload.alive_wait_polls);
                 duetos::core::CleanroomTraceRecord("iwlwifi", "upload-ok", bdf, upload.bytes_uploaded,
@@ -247,9 +275,8 @@ bool IwlwifiBringUp(NicInfo& n)
     }
 
     g_stats.hw_rev = hw_rev;
-    ++g_stats.adapters_bound;
 
-    arch::SerialWrite("[iwlwifi] online pci=");
+    arch::SerialWrite(n.driver_online ? "[iwlwifi] online pci=" : "[iwlwifi] firmware-pending pci=");
     arch::SerialWriteHex(n.bus);
     arch::SerialWrite(":");
     arch::SerialWriteHex(n.device);
@@ -286,8 +313,28 @@ bool IwlwifiBringUp(NicInfo& n)
     }
     arch::SerialWrite("\n");
 
-    return true;
+    return n.driver_online;
 }
+
+bool IwlwifiBringUp(NicInfo& n)
+{
+    KLOG_TRACE_SCOPE("drivers/net/iwlwifi", "BringUp");
+    if (!IwlwifiMatches(n.vendor_id, n.device_id))
+        return false;
+    return IwlwifiBringUpMatched(n);
+}
+
+#if defined(DUETOS_HOST_TEST)
+bool IwlwifiBringUpMatchedForHostTest(NicInfo& n)
+{
+    return IwlwifiBringUpMatched(n);
+}
+
+void IwlwifiHostTestResetStats()
+{
+    g_stats = {};
+}
+#endif
 
 void IwlwifiStartWatch(NicInfo& n)
 {

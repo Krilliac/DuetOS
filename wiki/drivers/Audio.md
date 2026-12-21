@@ -76,10 +76,13 @@ backend layer.
 [ Producer ]                       winmm / xaudio2 / native apps (future)
         |
 [ Audio backend ]                  kernel/subsystems/audio/audio_backend.{h,cpp}
-        |   (Init / Start / Stop / WritePcmS16Stereo / WriteSine)
+        |   (Init / Start / Stop / WritePcm* / WriteSine / AudioOnOutputDeviceChange)
         |
-[ HDA driver ]                     kernel/drivers/audio/hda/
-        |   (StreamArm / StreamFillBdl / StreamRun / ConfigureOutputPath)
+[ HDA PCM layer ]                  kernel/drivers/audio/hda_pcm.{h,cpp}
+        |   (HdaPcmOpen / Start / Stop / Close / WithRingLocked / StreamPos)
+        |
+[ HDA driver ]                     kernel/drivers/audio/hda.{h,cpp}
+        |   (StreamArm / StreamFillBdl / StreamRun / ConfigureOutputPath / HDMI hotplug)
         |
 [ Audio codec ]
 ```
@@ -164,10 +167,13 @@ the audible result is unverified (DuetOS audio is QEMU-smoke-only).
   group, DAC and line-out pin; `ConfigureOutputPath` succeeds and
   the boot self-test confirms `DMA LPIB advanced (routed, audible
   path)`.
-- **No IRQ-driven refill.** BDL entries have IOC = 0; the HDA
-  DMA loops the ring forever. A producer that wants longer
-  playback than the ring fits (~85 ms at the v0 format) needs
-  the IRQ + per-buffer refill path that's a future slice.
+- **HdaPcm backing & IOC-enabled BDL.** `audio_backend.{h,cpp}` now
+  opens both its playback and capture DMA rings through `hda_pcm.{h,cpp}`
+  (`HdaPcmOpen` with a 4-period IOC=1 BDL, IOMMU-scoped DMA, and
+  lifecycle-serialized `HdaPcmClose`), and registers an HDMI hotplug
+  callback (`hda::HdaSetHdmiHotplugCallback` -> `AudioOnOutputDeviceChange`
+  -> `AudioSetOutputBackend`). Legacy PCI INTx via ACPI `_PRT` remains a
+  documented GAP until an `_PRT` evaluator lands in `kernel/acpi/`.
 - **Capture front-end: one read cursor per recording process.**
   `SYS_AUDIO_READ` reads the shared HDA capture ring through the calling
   process's own cursor (`kernel/subsystems/audio/audio_capture_readers.h`,

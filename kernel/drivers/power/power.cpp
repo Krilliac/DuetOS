@@ -6,11 +6,17 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smbios.h"
 #include "arch/x86_64/thermal.h"
+#include "time/timekeeper.h"
+#if defined(DUETOS_HOST_TEST)
+#include <atomic>
+#include <thread>
+#else
 #include "core/init.h"
 #include "core/panic.h"
 #include "log/klog.h"
 #include "security/driver_domain.h"
 #include "sync/spinlock.h"
+#endif
 
 namespace duetos::drivers::power
 {
@@ -18,10 +24,79 @@ namespace duetos::drivers::power
 namespace
 {
 
+#if defined(DUETOS_HOST_TEST)
+namespace sync
+{
+struct SpinLock
+{
+    std::atomic<u32> locked{0u};
+};
+struct SpinLockGuard
+{
+    SpinLock& lock;
+    explicit SpinLockGuard(SpinLock& l) : lock(l)
+    {
+        while (lock.locked.exchange(1u, std::memory_order_acquire) != 0u)
+            std::this_thread::yield();
+    }
+    ~SpinLockGuard() { lock.locked.store(0u, std::memory_order_release); }
+    SpinLockGuard(const SpinLockGuard&) = delete;
+    SpinLockGuard& operator=(const SpinLockGuard&) = delete;
+};
+} // namespace sync
+
+namespace core
+{
+enum class LogLevel : u8
+{
+    Info = 0,
+    Warn = 1,
+};
+inline void Log(LogLevel, const char*, const char*) {}
+} // namespace core
+
+#define KLOG_TRACE_SCOPE(subsys, name)                                                                                 \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        (void)(subsys);                                                                                                \
+        (void)(name);                                                                                                  \
+    } while (0)
+#define KLOG_INFO(subsys, msg)                                                                                         \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        (void)(subsys);                                                                                                \
+        (void)(msg);                                                                                                   \
+    } while (0)
+#define KLOG_INFO_V(subsys, msg, val)                                                                                  \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        (void)(subsys);                                                                                                \
+        (void)(msg);                                                                                                   \
+        (void)(val);                                                                                                   \
+    } while (0)
+#define KLOG_INFO_2V(subsys, msg, k1, v1, k2, v2)                                                                      \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        (void)(subsys);                                                                                                \
+        (void)(msg);                                                                                                   \
+        (void)(k1);                                                                                                    \
+        (void)(v1);                                                                                                    \
+        (void)(k2);                                                                                                    \
+        (void)(v2);                                                                                                    \
+    } while (0)
+#define KLOG_WARN_V(subsys, msg, val) KLOG_INFO_V(subsys, msg, val)
+#define KLOG_ERROR_V(subsys, msg, val) KLOG_INFO_V(subsys, msg, val)
+#endif
+
+constexpr u64 kAcpiReprobeIntervalNs = 5ULL * 1000000000ULL; // 5 s between stub-mode ACPI re-probes
+constexpr u32 kAcpiReprobeIntervalPolls = 16u;               // fallback cadence when MonotonicNs() is 0
+
 sync::SpinLock g_power_lock{};
 constinit bool g_initialized = false;
 PowerSnapshot g_snapshot = {};
 PolicyState g_policy_state = {};
+u64 g_last_acpi_reprobe_ns = 0ULL;
+u32 g_stub_polls_since_reprobe = 0u;
 
 BatterySampleState ToPolicyBatteryState(BatteryState s)
 {
@@ -204,8 +279,10 @@ void PowerInit()
             g_snapshot.battery.percent = 0;
         }
     }
-    // "stub" now means: no live ACPI power backend on this platform.
+    // "stub" now means: no live ACPI power backend on this platform yet.
     g_snapshot.backend_is_stub = !acpi_live;
+    g_last_acpi_reprobe_ns = time::MonotonicNs();
+    g_stub_polls_since_reprobe = 0u;
 
     PopulateThermal(g_snapshot);
     const PolicyEvaluation init_ev = EvaluateThermalBatteryPolicy(&g_policy_state, BuildPolicyInput(g_snapshot));
@@ -253,23 +330,65 @@ namespace
 void SampleAndEvaluate(PowerSnapshot* out_snapshot, PolicyEvaluation* out_eval)
 {
     PowerSnapshot sample{};
+    bool should_reprobe_acpi = false;
+    const u64 now_ns = time::MonotonicNs();
     {
         sync::SpinLockGuard guard(g_power_lock);
         sample = g_snapshot;
+        if (sample.backend_is_stub)
+        {
+            ++g_stub_polls_since_reprobe;
+            const bool time_due = (now_ns != 0ULL && (now_ns < g_last_acpi_reprobe_ns ||
+                                                      (now_ns - g_last_acpi_reprobe_ns) >= kAcpiReprobeIntervalNs));
+            const bool poll_due = (g_stub_polls_since_reprobe >= kAcpiReprobeIntervalPolls);
+            if (time_due || poll_due)
+            {
+                should_reprobe_acpi = true;
+                g_last_acpi_reprobe_ns = now_ns;
+                g_stub_polls_since_reprobe = 0u;
+            }
+        }
     }
     PopulateThermal(sample);
-    // Re-poll ACPI so battery percent / AC / lid track changes.
+    bool promoted_to_live = false;
+    // Re-poll ACPI so battery percent / AC / lid track changes. When boot
+    // latched stub mode (e.g. EC or AML became ready late), perform a
+    // rate-limited re-probe instead of staying permanently latched to stub.
     if (!sample.backend_is_stub)
+    {
         (void)PopulateAcpiPower(sample);
+    }
+    else if (should_reprobe_acpi)
+    {
+        if (!acpi::AcpiEcPresent())
+            acpi::AcpiEcInit();
+        if (PopulateAcpiPower(sample))
+        {
+            sample.backend_is_stub = false;
+            promoted_to_live = true;
+        }
+    }
 
     PolicyEvaluation ev{};
     {
         sync::SpinLockGuard guard(g_power_lock);
+        if (sample.backend_is_stub && !g_snapshot.backend_is_stub)
+        {
+            // A peer promoted the snapshot to live ACPI while we sampled a
+            // stub copy; preserve live ACPI fields and fold fresh thermal data.
+            sample.backend_is_stub = false;
+            sample.ac = g_snapshot.ac;
+            sample.battery = g_snapshot.battery;
+            sample.lid_present = g_snapshot.lid_present;
+            sample.lid_open = g_snapshot.lid_open;
+        }
         ev = EvaluateThermalBatteryPolicy(&g_policy_state, BuildPolicyInput(sample));
         sample.thermal_band = ev.thermal_band;
         sample.battery_band = ev.battery_band;
         g_snapshot = sample;
     }
+    if (promoted_to_live)
+        KLOG_INFO("drivers/power", "ACPI power backend became live on periodic re-probe");
     LogPolicyTransitions(ev, sample.battery.percent);
     if (out_snapshot != nullptr)
         *out_snapshot = sample;
@@ -329,12 +448,15 @@ const char* BatteryStateName(BatteryState s)
         sync::SpinLockGuard guard(g_power_lock);
         g_policy_state = {};
         g_snapshot = {};
+        g_last_acpi_reprobe_ns = 0ULL;
+        g_stub_polls_since_reprobe = 0u;
         g_initialized = false;
     }
     KLOG_INFO("drivers/power", "power fault domain torn down");
     return {};
 }
 
+#if !defined(DUETOS_HOST_TEST)
 namespace
 {
 
@@ -354,5 +476,6 @@ namespace
 } // namespace
 
 KERNEL_INITCALL(Drivers, "drivers/power.module", RegisterPowerModule)
+#endif
 
 } // namespace duetos::drivers::power

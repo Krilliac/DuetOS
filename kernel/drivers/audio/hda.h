@@ -153,6 +153,42 @@ inline constexpr u32 SelectStreamPosition(u32 posbuf_val, bool posbuf_enabled, u
     return lpib_val;
 }
 
+inline constexpr u64 kHdaMmioMapCap = 256ULL * 1024ULL;
+inline constexpr u64 kHdaMinMmioBytes = 0x80ULL; // Stream descriptors start at MMIO 0x80
+
+/// Effective mapped BAR0 size capped at `kHdaMmioMapCap` (matches audio.cpp).
+inline constexpr u64 HdaMappedMmioBytes(u64 mmio_size)
+{
+    return (mmio_size > kHdaMmioMapCap) ? kHdaMmioMapCap : mmio_size;
+}
+
+/// Overflow-safe bounds check for an HDA MMIO register access `[offset, offset + width)`.
+inline constexpr bool HdaMmioRangeValid(u64 mmio_size, u64 offset, u64 width)
+{
+    const u64 mapped = HdaMappedMmioBytes(mmio_size);
+    if (width == 0ULL || mapped < width)
+        return false;
+    return offset <= mapped - width;
+}
+
+/// True iff an encoded HDA codec route verb is required for a functional
+/// playback or capture path (converter format, converter stream tag,
+/// pin widget control, connection select, or unmuting an amplifier).
+/// Power-state hints (0x705), EAPD enable (0x70C), and muting unused
+/// mixer inputs are treated as optional unless every verb in the plan
+/// times out.
+inline constexpr bool HdaRouteVerbIsRequired(u32 encoded_verb)
+{
+    const u32 verb4 = (encoded_verb >> 16u) & 0xFu;
+    if (verb4 == 0x2u) // SET_CONVERTER_FORMAT
+        return true;
+    if (verb4 == 0x3u) // SET_AMP_GAIN_MUTE: required when unmuting (bit 7 == 0)
+        return (encoded_verb & 0x80u) == 0u;
+    const u32 verb12 = (encoded_verb >> 8u) & 0xFFFu;
+    return verb12 == kHdaVerbSetConverterStream || verb12 == kHdaVerbSetPinWidgetControl ||
+           verb12 == kHdaVerbSetConnectionSelect;
+}
+
 inline constexpr bool HdaTeardownQuiesced(bool streams_halted, bool corb_rirb_halted, bool bus_master_disabled)
 {
     return streams_halted && corb_rirb_halted && bus_master_disabled;
@@ -317,6 +353,11 @@ u32 CodecGetPinSense(const AudioControllerInfo& a, u8 codec, u8 node);
 using HdaVerbTransportFn = u32 (*)(void* ctx, u32 encoded_verb, bool* out_timed_out);
 void HdaSetVerbTransport(HdaVerbTransportFn fn, void* ctx);
 
+/// Callback invoked (in task context, outside HDA lifecycle and verb locks)
+/// whenever an HDMI/DP pin's active availability (PD && ELDV) transitions.
+using HdaHdmiHotplugFn = void (*)(void* ctx, u32 hdmi_idx, bool active);
+void HdaSetHdmiHotplugCallback(HdaHdmiHotplugFn fn, void* ctx);
+
 /// Codec route arbitration. Two clients program the codec converter route
 /// and bind it to their own stream descriptor + stream tag:
 /// subsystems/audio/audio_backend (the system mixer path) and the HdaPcm*
@@ -406,11 +447,26 @@ bool HdaHandleUnsolicitedResponse(u32 resp, u32 resp_ex);
 /// inventory cleanly between test cases.
 void HdaHostTestReset();
 
+/// Enable or disable the host-test mock DMA allocator backing `BringUp` and
+/// `hda_pcm` allocations (default false; reset by `HdaHostTestReset`).
+void HdaHostTestEnableMockDma(bool enable);
+
+/// Current count of live host-test mock DMA allocations (for leak checks).
+u32 HdaHostTestLiveDmaAllocs();
+
+/// Allocate/free a host-test mock DMA buffer when mock DMA is enabled.
+bool HdaHostTestAllocDma(u64 bytes, void** out_virt, u64* out_phys);
+void HdaHostTestFreeDma(void* virt);
+
 /// Seed a codec and pin widget into the host-test HDA inventory so
 /// `FindFirstOutputPath()` / `FindFirstHdmiOutputPath()` can be exercised
 /// without real PCI/MMIO hardware.
 void HdaHostTestSeedCodecAndJack(u8 codec_slot, u32 vendor_id, u8 first_dac_node, u8 pin_node, u32 config_default_raw,
                                  bool presence_known, bool present, u32 pin_caps = 0u);
+
+/// Install a synthetic `HdaCodecGraph` for `codec_slot` in host tests so
+/// graph-backed `ConfigureOutputPath` / `ConfigureInputPath` can be tested.
+void HdaHostTestSetCodecGraph(u8 codec_slot, const HdaCodecGraph& graph);
 #endif
 
 /// Discovered connected HDMI/DisplayPort output path (PD=1, optional ELDV=1).

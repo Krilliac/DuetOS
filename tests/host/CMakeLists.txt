@@ -4585,6 +4585,7 @@ target_sources(
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_hdmi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_pcm.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_audio.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/audio/audio_backend.cpp"
 )
@@ -7646,7 +7647,7 @@ endif()
 # w3s-b2: per-process capture read cursors (B-S4 remainder) over the real audio backend.
 add_host_test(audio_capture_readers_w3sb2)
 target_compile_definitions(test_audio_capture_readers_w3sb2 PRIVATE DUETOS_HOST_TEST=1)
-target_sources(test_audio_capture_readers_w3sb2 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_hdmi.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_audio.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/audio/audio_backend.cpp")
+target_sources(test_audio_capture_readers_w3sb2 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_hdmi.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_pcm.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_audio.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/audio/audio_backend.cpp")
 # w3s-e1: ntdll NtAccessCheck / NtCheckTokenMembership / NtPrivilegeCheck evaluate the shared engine's token instead of granting everything (E-S17); token writes fail.
 if(NOT MSVC)
     add_executable(test_w3s_e1_ntdll_access_check test_w3s_e1_ntdll_access_check.c)
@@ -10448,3 +10449,39 @@ if(NOT MSVC)
         APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_SECURITY_HOST_STATICLIB}"
     )
 endif()
+
+# LG-audio-power-sinks: HDA/HdaPcm/audio_backend port + HDMI hotplug + route verb
+# timeout + print_spooler fail-closed + Deep Pass highs (gm:s11:00/02/05, gm:s38:02).
+add_host_test(lg_audio_power_sinks)
+target_compile_definitions(
+    test_lg_audio_power_sinks
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+)
+target_sources(
+    test_lg_audio_power_sinks
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_hdmi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_pcm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_audio.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/audio/audio_backend.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/uvc.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_printer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/print_spooler.cpp"
+)
+target_link_libraries(test_lg_audio_power_sinks PRIVATE Threads::Threads)
+
+# LG-audio-power-sinks: verbatim power.cpp (periodic ACPI re-probe) & iwlwifi.cpp
+# (driver_online gated on firmware upload).
+add_host_test(lg_power_iwlwifi)
+target_compile_definitions(test_lg_power_iwlwifi PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_lg_power_iwlwifi
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/power/power.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/net/iwlwifi.cpp"
+)
+target_link_libraries(test_lg_power_iwlwifi PRIVATE Threads::Threads)

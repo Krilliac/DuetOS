@@ -24,7 +24,10 @@
  *     (`kernel/acpi/ec.cpp`) backing any EmbeddedControl
  *     FieldUnits those methods read. `backend_is_stub` is cleared
  *     whenever live data is present and re-polled each
- *     `PowerSnapshotRead`.
+ *     `PowerSnapshotRead`; if ACPI was unavailable at boot,
+ *     `PowerSnapshotRead` / `PowerPolicyEvaluate` perform a
+ *     rate-limited periodic EC + ACPI re-probe and transition out
+ *     of stub mode once live AML answers.
  *   - On firmware with no power AML (QEMU) we fall back to the
  *     SMBIOS chassis heuristic for battery *presence* only.
  *   - MSR thermal reading (from arch::ThermalRead) folded in

@@ -36,4 +36,11 @@ struct IwlwifiStats
 
 IwlwifiStats IwlwifiStatsRead();
 
+#if defined(DUETOS_HOST_TEST)
+/// Exercise the post-match bring-up path in hosted tests without weakening the
+/// fail-closed `IwlwifiMatches()` admission gate.
+bool IwlwifiBringUpMatchedForHostTest(NicInfo& n);
+void IwlwifiHostTestResetStats();
+#endif
+
 } // namespace duetos::drivers::net

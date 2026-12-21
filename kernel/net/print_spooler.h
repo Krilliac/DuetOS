@@ -72,7 +72,12 @@ enum class SpoolerPumpStatus : u8
 /// dequeued USB Printer chunk. Always invoked OUTSIDE the global spooler lock.
 /// Return `true` when the chunk was accepted by the USB Bulk OUT transport, or
 /// `false` on transient backpressure so the spooler retains the chunk cleanly
-/// without data loss.
+/// without data loss. When `write_chunk == nullptr` (no sink registered),
+/// `Pump` / `SpoolerPump` fail closed (`Backpressure`, 0 chunks delivered) and
+/// retain the pending chunk rather than marking jobs Completed.
+/// GAP: USB printer bulk-OUT transport sink is not wired yet in kernel boot;
+/// callers must install a sink via `SetSinkOps` / `SpoolerSetSinkOps` before
+/// queued jobs can complete.
 using SpoolerChunkSinkFn = bool (*)(void* ctx, u32 printer_idx, u8 usb_slot_id,
                                     const drivers::usb::printer::UsbPrintChunk* chunk);
 
