@@ -2263,6 +2263,13 @@ void Dispatch(char* line)
             CmdGfxStats();
             return;
         }
+        // Also ungated for the smoke's sake: bounded, refused at the login gate,
+        // and it prints the same counters (see GfxRecompose).
+        if (argc >= 2 && StrEq(argv[1], "recompose"))
+        {
+            CmdGfx(argc, argv);
+            return;
+        }
         if (!RequireAdmin("GFX"))
             return;
         CmdGfx(argc, argv);

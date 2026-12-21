@@ -49,13 +49,17 @@
 #include "drivers/usb/usb.h"
 #include "drivers/usb/xhci.h"
 #include "drivers/video/console.h"
+#include "drivers/video/cursor.h"
 #include "drivers/video/display_info.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/render_stats.h"
+#include "drivers/video/theme.h"
+#include "drivers/video/widget.h"
 #include "mm/kheap.h"
 #include "mm/page.h"
 #include "mm/paging.h"
 #include "sched/sched.h"
+#include "security/login.h"
 #include "subsystems/graphics/graphics.h"
 #include "time/tick.h"
 #include "util/symbols.h"
@@ -229,7 +233,78 @@ void CmdGfxStats()
     ConsoleWrite(" full=");
     WriteU64Dec(rs.frames_full);
     ConsoleWrite(")\n");
+    ConsoleWrite("  ui-ticker passes:  ");
+    WriteU64Dec(rs.ui_ticker_passes);
+    ConsoleWriteChar('\n');
 }
+
+namespace
+{
+
+constexpr u64 kGfxRecomposeMax = 16;
+
+// `gfx recompose [N]`: N back-to-back recomposes of a scene nobody changed, so the
+// gfx-clean smoke can see the content diff elide them -- the ui-ticker no longer
+// issues such recomposes itself. COM1 is never an admin line, so this is ungated
+// like `gfx stats`: N is bounded, it is refused while the login gate is up (a
+// compose would paint the desktop over it), and it prints counters only, no
+// pixel, address or device content.
+void GfxRecompose(u32 argc, char** argv)
+{
+    using namespace duetos::drivers::video;
+    u64 n = 1;
+    if (argc >= 3 && (!ParseU64Str(argv[2], &n) || n == 0 || n > kGfxRecomposeMax))
+    {
+        ConsoleWriteln("gfx: recompose count must be 1..16");
+        return;
+    }
+
+    RenderStats before{};
+    RenderStats after{};
+    CompositorLock();
+    const bool refused = duetos::core::LoginIsActive();
+    if (!refused)
+    {
+        // The ui-ticker's own calls. The pointer is lifted once around the whole
+        // run, so only the first compose has to repair the pixels under it.
+        const bool tty = GetDisplayMode() == DisplayMode::Tty;
+        const u32 bg = tty ? 0x00000000U : ThemeCurrent().desktop_bg;
+        before = RenderStatsRead();
+        if (!tty)
+        {
+            CursorHide();
+        }
+        for (u64 i = 0; i < n; ++i)
+        {
+            DesktopCompose(bg, nullptr);
+        }
+        if (!tty)
+        {
+            CursorShow();
+        }
+        after = RenderStatsRead();
+    }
+    CompositorUnlock();
+
+    if (refused)
+    {
+        ConsoleWriteln("gfx: recompose refused while the login screen is up");
+        return;
+    }
+    // Deltas taken under the lock, so no other compose is counted in them.
+    ConsoleWrite("gfx: recompose: composed=");
+    WriteU64Dec(after.frames_composed - before.frames_composed);
+    ConsoleWrite(" clean=");
+    WriteU64Dec(after.frames_clean - before.frames_clean);
+    ConsoleWrite(" partial=");
+    WriteU64Dec(after.frames_partial - before.frames_partial);
+    ConsoleWrite(" full=");
+    WriteU64Dec(after.frames_full - before.frames_full);
+    ConsoleWriteChar('\n');
+    CmdGfxStats();
+}
+
+} // namespace
 
 void CmdGfx(u32 argc, char** argv)
 {
@@ -251,9 +326,14 @@ void CmdGfx(u32 argc, char** argv)
             CmdGfxStats();
             return;
         }
+        if (StrEq(argv[1], "recompose"))
+        {
+            GfxRecompose(argc, argv);
+            return;
+        }
         ConsoleWrite("gfx: unknown subcommand '");
         ConsoleWrite(argv[1]);
-        ConsoleWriteln("' (try: gfx, gfx stats, gfx reset)");
+        ConsoleWriteln("' (try: gfx, gfx stats, gfx recompose [N], gfx reset)");
         return;
     }
 

@@ -3,15 +3,15 @@
 # desktop-frame-diff.sh — capture two idle-desktop frames N ms apart
 # and render (a) the frame and (b) a change-highlight overlay as PNGs.
 #
-# WHY: the content-diff frame elision (framebuffer.cpp) only elides a
-# recompose that lands pixel-identical. If an "idle" desktop never goes
-# clean (frames_clean flat, flicker persists) something repaints every
-# compose. This rig shows EXACTLY which pixels change between two idle
-# frames so the offending UI element is identifiable by location/shape.
+# WHY: an idle desktop should redraw only what changed. If gfx-frames-clean-
+# smoke.sh reports unchanged recomposes that are not elided, or more composes
+# than expected, this rig shows EXACTLY which pixels change between two idle
+# frames so the UI element is identifiable by location/shape.
 #
-# Boots the same idle autologin ISO as gfx-frames-clean-smoke.sh, uses
-# the QEMU monitor `screendump` (PPM), and a stdlib-only Python PPM->PNG
-# + diff (no ImageMagick / PIL dependency).
+# Boots an idle autologin ISO like gfx-frames-clean-smoke.sh but with the
+# animated wallpaper left on (no motion=off), uses the QEMU monitor
+# `screendump` (PPM), and a stdlib-only Python PPM->PNG + diff (no
+# ImageMagick / PIL dependency).
 #
 # USAGE: tools/test/desktop-frame-diff.sh [out_dir]
 # ENV:   DUETOS_PRESET (x86_64-release) DUETOS_GAP_MS (1500)
