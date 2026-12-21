@@ -68,4 +68,12 @@ constexpr bool BootNicTestFrameEnabled(bool boot_selftests)
     return boot_selftests;
 }
 
+/// Whether the timer IRQ prints its raw `[tick-irq]` liveness line at tick
+/// `ticks` of a `tick_hz` clock.
+constexpr bool BootTickHeartbeatDue(u64 ticks, u64 tick_hz, bool serial_trace)
+{
+    (void)serial_trace;
+    return ticks % (5 * tick_hz) == 0;
+}
+
 } // namespace duetos::core

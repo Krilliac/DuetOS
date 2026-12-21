@@ -70,10 +70,25 @@ void TestTestBuildKeepsItsChecks()
     EXPECT_FALSE(BootNetSmokeEnabled(kTestBuild, true, false));
 }
 
+void TestHeartbeatSlowsDownWhenTraceIsOff()
+{
+    constexpr duetos::u64 kHz = 100;
+    // The first line lands at 5 s either way (iommu-smoke waits for it).
+    EXPECT_TRUE(duetos::core::BootTickHeartbeatDue(5 * kHz, kHz, false));
+    EXPECT_TRUE(duetos::core::BootTickHeartbeatDue(5 * kHz, kHz, true));
+    EXPECT_TRUE(duetos::core::BootTickHeartbeatDue(10 * kHz, kHz, true));
+    EXPECT_FALSE(duetos::core::BootTickHeartbeatDue(10 * kHz, kHz, false));
+    EXPECT_FALSE(duetos::core::BootTickHeartbeatDue(55 * kHz, kHz, false));
+    EXPECT_TRUE(duetos::core::BootTickHeartbeatDue(60 * kHz, kHz, false));
+    EXPECT_TRUE(duetos::core::BootTickHeartbeatDue(120 * kHz, kHz, false));
+    EXPECT_FALSE(duetos::core::BootTickHeartbeatDue(5 * kHz + 1, kHz, true));
+}
+
 } // namespace
 
 int main()
 {
+    TestHeartbeatSlowsDownWhenTraceIsOff();
     TestReleaseBootStartsNoTestService();
     TestUserShellStartsOnEveryBoot();
     TestTestBuildStartsEveryTestService();
