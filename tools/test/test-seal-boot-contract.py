@@ -243,7 +243,7 @@ class SealBootContract(unittest.TestCase):
         self.assertNotIn("WalkDirChain", lookup, "WalkDirChain's false covers both a miss and a failed walk")
         self.assertIn("return SystemFileLookup::Error; // longer than the cap", lookup)
         link = body(SYSVOL, "RootLink ReadRootLink(")
-        for code in (lookup, link, body(SYSVOL, "RootScan ScanRootCluster(")):
+        for code in (lookup, link, body(SYSVOL, "RootScan ScanRootPiece(")):
             self.assertNotIn("ReadFatEntry", code, "ReadFatEntry folds a read failure into end-of-chain")
         self.assertIn("return RootLink::Error;", link)
         self.assertIn("link >= 0x0FFFFFF8u", link)

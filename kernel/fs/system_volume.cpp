@@ -502,9 +502,7 @@ SystemFileLookup SystemVolumeLookupRootFile(const fat32::Volume* v, const char* 
     if (!fat32::ValidateGeometry(*v))
         return SystemFileLookup::Error;
     const u32 cluster_bytes = v->sectors_per_cluster * v->bytes_per_sector;
-    const u32 limit_clusters = fat32::internal::kMaxDirBytes / cluster_bytes;
-    const u32 max_clusters = (limit_clusters < kRootChainMaxClusters) ? limit_clusters : kRootChainMaxClusters;
-    for (u32 step = 0; step < max_clusters; ++step)
+    for (u32 step = 0; step < kRootChainMaxClusters; ++step)
     {
         RootScan scan = RootScan::Continue;
         for (u32 off = 0; off < cluster_bytes && scan == RootScan::Continue;)
