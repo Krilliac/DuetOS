@@ -18966,12 +18966,16 @@ Rejected:
 ### USB class drivers start on arrival; absolute pointers, AltGr and keyboard lights (2026-12-21, b1-usb-input-net)
 
 - **USB class drivers start on arrival:** enumeration matches the configuration descriptor it already holds and the `usb-bind` task probes only the matching device. The earlier rule (probe by hand, because a probe inside USB init stopped e1000 reception) is retired: events are routed by TRB now, and `usb-net-hotplug-smoke.sh` pins the e1000e in both plug orders.
-- **Route metric is the interface slot:** PCI NICs fill slots from 0 and USB NICs from the top, so a wired PCI lease keeps the default route and DNS whatever is plugged in.
+- **Route metric is the interface slot:** PCI NICs fill slots from 0 and USB NICs from the top, so a wired PCI lease keeps the default route and DNS. The slot alone does not cover a USB lease that claims a public range as its own subnet, so while a built-in NIC has a gateway a USB NIC only gets private-range neighbours, and the DHCP client refuses leases wider than /8 (OD-24).
+- **Enumeration owns a device until it says so:** one flag per device, set where enumeration ends, gates the class drivers, the keyboard lights and every public control transfer.
+- **Nothing new starts at the sign-in screen (OD-23):** whoever plugs something into an unattended PC gets no network path. The cost is that a Bluetooth keyboard cannot type the first password.
 - **Absolute pointers carry a position, not a delta:** the packet keeps the 16-bit position and the mouse reader resolves it against the live cursor.
 - **Right Alt is AltGr only on layouts with a third level** (German, French, Spanish): there it picks a glyph and is not reported as Alt, except for a Delete key, so Ctrl+AltGr+Del is still the Secure Attention chord. Left Alt is always Alt (`VK_MENU`).
 - **One Caps Lock latch for local keyboards, one task that talks to them:** decoders toggle the latch; `kbd-cmd` waits for the PS/2 acknowledgement, which the interrupt handler separates from scan codes, and for the USB transfers.
 
 Rejected:
+- A fixed delay between enumeration and the first probe: one stalled transfer behind a hub takes 4 s.
+- Longest-prefix routing: a USB lease inside the LAN's range would beat the LAN.
 - Probing every device from the bind task: control transfers to keyboards, sticks and cameras for nothing, and NCM adapters would match the ECM parser.
 - A delta against the last absolute position: it drifts at screen edges, under the sensitivity setting and with a second pointer.
 - Falling back to the US glyph for an AltGr key without a third level: types a character the key does not carry.

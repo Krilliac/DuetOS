@@ -18,10 +18,15 @@
 #
 # Without the binder no "[usb-bind]" line and no 10.0.3.x lease ever appear.
 #
+# Adapters wait while the sign-in screen is up, so the boots above skip it
+# (autologin, needs a lab kernel). USBNET_SIGN_IN=1 checks the other side: the
+# boot stops at the sign-in screen and the adapter must not start there.
+#
 # Usage:   tools/test/usb-net-hotplug-smoke.sh
 # Env:     DUETOS_PRESET        build preset to boot (default x86_64-debug)
 #          USBNET_BOOTS         boots to run, all must pass (default 1)
 #          USBNET_COLD          1 = adapter attached from power-on
+#          USBNET_SIGN_IN       1 = stay at the sign-in screen, expect no bind
 #          USBNET_BOOT_TIMEOUT  secs to the e1000e lease (default 240)
 #          USBNET_BIND_TIMEOUT  secs from device_add to the lease (default 45)
 #          USBNET_LOG_DIR       where logs and captures go (default: mktemp)
@@ -54,6 +59,7 @@ import json, os, re, signal, socket, struct, subprocess, sys, time
 run_sh, qmp_path, log_dir = sys.argv[1:4]
 boots = int(os.environ.get("USBNET_BOOTS", "1"))
 cold = os.environ.get("USBNET_COLD", "0") == "1"
+sign_in = os.environ.get("USBNET_SIGN_IN", "0") == "1"
 boot_timeout = int(os.environ.get("USBNET_BOOT_TIMEOUT", "240"))
 bind_timeout = int(os.environ.get("USBNET_BIND_TIMEOUT", "45"))
 USB_MAC = "52:54:00:12:34:77"
@@ -118,6 +124,8 @@ def one_boot(index):
     if cold:
         args += ["-device", f"usb-net,bus=xhci.0,id=usbnic,netdev=usbnet,mac={USB_MAC}"]
     env = dict(os.environ, DUETOS_TIMEOUT=str(boot_timeout + 2 * bind_timeout + 60))
+    if not sign_in:
+        env["DUETOS_AUTOLOGIN"] = "1"
     with open(log_path, "wb") as log:
         guest = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
 
@@ -145,6 +153,16 @@ def one_boot(index):
         wait("end of boot", boot_timeout, lambda t: "All subsystems online" in t)
         if not cold:
             qmp("device_add", driver="usb-net", id="usbnic", bus="xhci.0", netdev="usbnet", mac=USB_MAC)
+        if sign_in:
+            if "gate up" not in text():
+                raise Fail("the sign-in screen is not up")
+            wait("the adapter in the device table", bind_timeout, lambda t: cold or "port re-attached online" in t)
+            time.sleep(15)
+            wait("a guest without a panic", 1, lambda t: True)
+            if "[usb-bind]" in text() or any(ip.startswith("10.0.3.") for ip in lease_ips(text())):
+                raise Fail("the adapter started at the sign-in screen")
+            say(f"boot {index}: enumerated, not started while the sign-in screen is up")
+            return
         started = time.monotonic()
         wait("'[usb-bind] rndis online' line", bind_timeout, lambda t: "[usb-bind] rndis online" in t)
         wait("DHCP lease in 10.0.3.0/24", bind_timeout, lambda t: any(ip.startswith("10.0.3.") for ip in lease_ips(t)))
@@ -195,6 +213,6 @@ for index in range(1, boots + 1):
         log = open(os.path.join(log_dir, f"boot-{index}.log"), "rb").read().decode("utf-8", "replace").splitlines()
         for line in [l for l in log if re.search(r"usb-bind|rndis|cdc-ecm|\[dhcp\]", l)][-25:]:
             print("    " + line)
-say(f"{'PASS' if passed == boots else 'FAIL'}: {passed} of {boots} boots ({'cold' if cold else 'hot'} plug), logs in {log_dir}")
+say(f"{'PASS' if passed == boots else 'FAIL'}: {passed} of {boots} boots ({'cold' if cold else 'hot'} plug{', sign-in screen' if sign_in else ''}), logs in {log_dir}")
 sys.exit(0 if passed == boots else 1)
 PY
