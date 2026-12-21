@@ -10,20 +10,27 @@
  * decision so an alarm or error sound is consistent across
  * every consumer (Notes, Files, Clock alarm, dialog reject).
  *
- * Each cue is a one-shot blocking call — same contract as
- * PcSpeakerBeep itself. Callers must not be holding a long-
- * held lock; v0 cue durations are 80–250 ms.
+ * A cue never waits for its own tone: the call gates the speaker
+ * on and returns, and a scheduler-tick timer ends each note. It is
+ * safe under the compositor lock. A cue raised while another is
+ * sounding is dropped, so a burst of toasts is one beep. Before
+ * `SoundCueInit` there is no timer and cues are silent.
  *
  * The g_enabled flag (default true) gates every cue so a
  * future Settings toggle can mute system sounds without
  * touching every call site. Toggling it doesn't affect any
  * tone already in flight — it just suppresses future calls.
  *
- * Context: kernel. Callable from task context only.
+ * Context: kernel. Callable from any context; the internal spinlock
+ * is IRQ-safe.
  */
 
 namespace duetos::drivers::video
 {
+
+/// Register the timer that ends each cue's notes. Call once, after
+/// `time::CyclicInstall`.
+void SoundCueInit();
 
 /// Soft "click" — register a UI commit (button press, menu
 /// pick, scrollbar release). 80 ms, 1 kHz.

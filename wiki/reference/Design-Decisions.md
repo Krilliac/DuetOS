@@ -18960,3 +18960,20 @@ Rejected:
 - Keeping the H:4 `0x04` prefix inside `hci_rust`: forced `hci.cpp` to duplicate event parsing because `btusb` and `BtUartHciLink` both deliver transport-stripped event buffers.
 - Leaving `BtUartHciLink` without shared PB START+CONT ACL reassembly: fragmented LE L2CAP PDUs (SMP Public Key, GATT Read Blob) over UART would misroute differently from `btusb`.
 - Registering a stubbed `ath9k_htc` `WirelessDevice` whose `Up` op returns `Unsupported`: would advertise a non-functional interface instead of tracking the HTC/WMI slice honestly in the Roadmap.
+
+## 2026-12-21 - UI sound cues are timed by a cyclic timer, not by a waiting task (LG-02)
+
+`SoundCue*` gates the PC speaker on (`PcSpeakerStart`) and returns; a 1-tick
+`Lock`-level cyclic ends each note. One cue sounds at a time and later ones are
+dropped. Before `SoundCueInit` there is no timer, so cues are silent rather
+than played synchronously.
+
+Rejected:
+- A worker task that plays queued cues with the blocking `PcSpeakerBeep`: it
+  needs a task, a queue and a wake path to do what a deadline check does, and a
+  queue would replay a burst of toasts as a long run of beeps.
+- A synchronous fallback for cues raised before the timer exists: it brings back
+  the stall on exactly the paths that cannot be seen to be early.
+
+`PcSpeakerBeep` stays blocking: the shell `beep` command and Win32 `Beep` are
+synchronous by contract.

@@ -1223,6 +1223,11 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
   narration drainer (`kernel/i18n/live_ui_hooks.{h,cpp}`,
   `[ime-a11y-hooks-selftest] PASS`, gated off during pre-HPET boot
   self-tests); full spoken TTS and HDA PCM system chimes remain pending.
+  A cue never waits for its tone, because toasts raise cues under the
+  compositor lock: the call gates the PC speaker on and returns, and a
+  1-tick cyclic timer (`SoundCueInit`) steps the notes and gates it off.
+  A cue raised while one is sounding is dropped, and cues raised before
+  the timer is registered are silent.
 - **Accessibility output and entry points (2026-12-19)**:
   - *On-screen keyboard*: opened with Ctrl+Alt+O, menu action 51
     (`kMenuActionToggleOsk`: Start menu root, desktop right-click menu,
