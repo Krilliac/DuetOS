@@ -1,5 +1,7 @@
 #include "repo/package_manifest.hpp"
 
+#include "util/validation.hpp"
+
 #include <toml++/toml.hpp>
 
 #include <fstream>
@@ -151,6 +153,41 @@ Expected<PackageManifest> LoadPackageManifestFromString(std::string_view toml, s
         if (!share)
             return std::unexpected(share.error());
         manifest.install.share = std::move(*share);
+    }
+
+    if (!duet::util::IsValidPackageName(manifest.name))
+    {
+        return std::unexpected(
+            MakeError(ErrorCode::InvalidArgument, std::string{source_label} + ": invalid package name"));
+    }
+    if (!duet::util::IsValidPackageVersion(manifest.version))
+    {
+        return std::unexpected(
+            MakeError(ErrorCode::InvalidArgument, std::string{source_label} + ": invalid package version"));
+    }
+    if (!duet::util::IsValidArchName(manifest.arch))
+    {
+        return std::unexpected(
+            MakeError(ErrorCode::InvalidArgument, std::string{source_label} + ": invalid package arch"));
+    }
+    for (const auto& dep : manifest.deps)
+    {
+        if (!duet::util::IsValidPackageName(dep))
+        {
+            return std::unexpected(
+                MakeError(ErrorCode::InvalidArgument, std::string{source_label} + ": invalid dependency name"));
+        }
+    }
+    for (const auto* list : {&manifest.install.bin, &manifest.install.lib, &manifest.install.share})
+    {
+        for (const auto& rel : *list)
+        {
+            if (!duet::util::IsValidRelativeInstallPath(rel))
+            {
+                return std::unexpected(
+                    MakeError(ErrorCode::InvalidArgument, std::string{source_label} + ": invalid [install] path"));
+            }
+        }
     }
 
     return manifest;

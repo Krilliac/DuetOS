@@ -25,6 +25,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="${DUETOS_SRC:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
 DEST=${1:-/root/scratch/duetos-tactility}
+SCRATCH_ROOT="${DUETOS_SCRATCH_ROOT:-/root/scratch}"
 
 if [[ -z "$DEST" || "$DEST" == "/" ]]
 then
@@ -42,18 +43,60 @@ then
     exit 2
 fi
 
-if [[ "$(readlink -f "$SRC")" == "$(readlink -f "$DEST")" ]]
+SRC_REAL="$(readlink -f -- "$SRC")"
+DEST_REAL="$(readlink -m -- "$DEST")"
+SCRATCH_ROOT_REAL="$(readlink -m -- "$SCRATCH_ROOT")"
+
+if [[ -z "$SRC_REAL" || -z "$DEST_REAL" || -z "$SCRATCH_ROOT_REAL" || "$SCRATCH_ROOT_REAL" == "/" ]]
 then
-    echo "ERROR: refusing to sync '$SRC' onto itself" >&2
+    echo "ERROR: refusing invalid resolved path (src='$SRC_REAL', dest='$DEST_REAL', root='$SCRATCH_ROOT_REAL')" >&2
     exit 2
 fi
 
-echo "source -> $SRC"
-mkdir -p "$DEST"
+case "$DEST_REAL" in
+    /mnt|/mnt/*)
+        echo "ERROR: refusing to sync onto /mnt: '$DEST_REAL'" >&2
+        exit 2
+        ;;
+esac
+case "$SCRATCH_ROOT_REAL" in
+    /mnt|/mnt/*)
+        echo "ERROR: refusing scratch root on /mnt: '$SCRATCH_ROOT_REAL'" >&2
+        exit 2
+        ;;
+esac
+
+if [[ "$DEST_REAL" == "$SCRATCH_ROOT_REAL" || "$DEST_REAL" != "$SCRATCH_ROOT_REAL/"* ]]
+then
+    echo "ERROR: destination '$DEST_REAL' must be a subdirectory under scratch root '$SCRATCH_ROOT_REAL'" >&2
+    echo "       (override scratch root explicitly via DUETOS_SCRATCH_ROOT=... if intended)" >&2
+    exit 2
+fi
+
+if [[ "$SRC_REAL" == "$DEST_REAL" ]]
+then
+    echo "ERROR: refusing to sync '$SRC_REAL' onto itself" >&2
+    exit 2
+fi
+case "$SRC_REAL" in
+    "$DEST_REAL/"*)
+        echo "ERROR: refusing to sync into ancestor of source ('$DEST_REAL' contains '$SRC_REAL')" >&2
+        exit 2
+        ;;
+esac
+case "$DEST_REAL" in
+    "$SRC_REAL/"*)
+        echo "ERROR: refusing to sync into subdirectory of source ('$SRC_REAL' contains '$DEST_REAL')" >&2
+        exit 2
+        ;;
+esac
+
+echo "source -> $SRC_REAL"
+mkdir -p -- "$DEST_REAL"
 rsync -a --delete \
     --exclude=/build --exclude=/.git --exclude=node_modules \
     --exclude='*.log' --exclude='cmake-build-*' \
     --exclude='.vs' --exclude='.vscode' \
     --exclude='/.worktrees' --exclude=/.claude/worktrees \
-    "$SRC/" "$DEST/"
-echo "synced -> $DEST"
+    -- "$SRC_REAL/" "$DEST_REAL/"
+echo "synced -> $DEST_REAL"

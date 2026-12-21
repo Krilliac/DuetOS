@@ -21,7 +21,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-channels-${{ github.ref }}
@@ -35,6 +35,7 @@ jobs:
       CARGO_HOME: ${{ github.workspace }}/.duetos-cargo-home
     outputs:
       source_ref: ${{ steps.source.outputs.ref }}
+      source_sha: ${{ steps.source.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,17 +44,55 @@ jobs:
       - name: Resolve source ref
         id: source
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_SOURCE_REF: ${{ inputs.source_ref }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "ref=${{ inputs.source_ref }}" >> "$GITHUB_OUTPUT"
-          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            echo "ref=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          LC_ALL=C
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            candidate="${INPUT_SOURCE_REF}"
+          elif [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            candidate="${GITHUB_REF_NAME:-}"
           else
-            echo "ref=main" >> "$GITHUB_OUTPUT"
+            candidate="main"
           fi
+          if [[ -z "${candidate}" \
+             || "${candidate}" == *$'\n'* || "${candidate}" == *$'\r'* \
+             || "${candidate}" == -* || "${candidate}" == *..* \
+             || "${candidate}" == /* || "${candidate}" == */ || "${candidate}" == *//* \
+             || "${candidate}" == */.* || "${candidate}" == *.lock \
+             || ! "${candidate}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::invalid source_ref rejected"
+            exit 1
+          fi
+          if git rev-parse --verify --end-of-options "refs/heads/${candidate}^{commit}" >/dev/null 2>&1; then
+            commit_sha="$(git rev-parse --verify --end-of-options "refs/heads/${candidate}^{commit}")"
+          elif git rev-parse --verify --end-of-options "refs/tags/${candidate}^{commit}" >/dev/null 2>&1; then
+            commit_sha="$(git rev-parse --verify --end-of-options "refs/tags/${candidate}^{commit}")"
+          elif git rev-parse --verify --end-of-options "refs/remotes/origin/${candidate}^{commit}" >/dev/null 2>&1; then
+            commit_sha="$(git rev-parse --verify --end-of-options "refs/remotes/origin/${candidate}^{commit}")"
+          elif [[ "${candidate}" =~ ^[0-9a-fA-F]{7,64}$ ]] && git rev-parse --verify --end-of-options "${candidate}^{commit}" >/dev/null 2>&1; then
+            commit_sha="$(git rev-parse --verify --end-of-options "${candidate}^{commit}")"
+          else
+            echo "::error::source_ref does not resolve to an approved branch, tag, or commit"
+            exit 1
+          fi
+          printf 'ref=%s\n' "${candidate}" >> "$GITHUB_OUTPUT"
+          printf 'sha=%s\n' "${commit_sha}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout source ref
-        run: git checkout "${{ steps.source.outputs.ref }}"
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          LC_ALL=C
+          if [[ ! "${SOURCE_SHA}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+            echo "::error::invalid source_sha rejected"
+            exit 1
+          fi
+          git checkout --detach "${SOURCE_SHA}"
 
       - name: Install toolchain
         run: |
@@ -122,6 +161,7 @@ jobs:
     needs: build-release-assets
     outputs:
       source_ref: ${{ needs.build-release-assets.outputs.source_ref }}
+      source_sha: ${{ needs.build-release-assets.outputs.source_sha }}
     strategy:
       fail-fast: false
       matrix:
@@ -147,7 +187,17 @@ jobs:
         with:
           fetch-depth: 0
       - name: Checkout source ref
-        run: git checkout "${{ needs.build-release-assets.outputs.source_ref }}"
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.build-release-assets.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          LC_ALL=C
+          if [[ ! "${SOURCE_SHA}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+            echo "::error::invalid source_sha rejected"
+            exit 1
+          fi
+          git checkout --detach "${SOURCE_SHA}"
       - name: Install toolchain
         run: |
           sudo apt-get update
@@ -195,7 +245,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.build-release-assets.outputs.source_ref }}
+          ref: ${{ needs.build-release-assets.outputs.source_sha }}
       - name: Install QEMU + grub
         run: |
           sudo apt-get update
@@ -317,6 +367,8 @@ jobs:
 
   publish-debug-release:
     name: publish debug channel
+    permissions:
+      contents: write
     needs: [build-release-assets, release-smoke-gate, pre-publish-lifetime-snapshot]
     if: |
       always() && needs.build-release-assets.result == 'success' &&
@@ -334,7 +386,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-debug
-          target_commitish: ${{ needs.build-release-assets.outputs.source_ref }}
+          target_commitish: ${{ needs.build-release-assets.outputs.source_sha }}
           name: DuetOS Debug (from ${{ needs.build-release-assets.outputs.source_ref }})
           body: |
             Rolling debug channel build from `${{ needs.build-release-assets.outputs.source_ref }}`.
@@ -373,6 +425,8 @@ jobs:
 
   publish-release-release:
     name: publish release channel
+    permissions:
+      contents: write
     needs: [build-release-assets, release-smoke-gate, pre-publish-lifetime-snapshot]
     if: |
       always() && needs.build-release-assets.result == 'success' &&
@@ -390,7 +444,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-release
-          target_commitish: ${{ needs.build-release-assets.outputs.source_ref }}
+          target_commitish: ${{ needs.build-release-assets.outputs.source_sha }}
           name: DuetOS Release (from ${{ needs.build-release-assets.outputs.source_ref }})
           body: |
             Rolling stable release channel build from `${{ needs.build-release-assets.outputs.source_ref }}`.
@@ -429,6 +483,8 @@ jobs:
     # gates on flavor-smoke-gate when that opt-in matrix ran; a skipped optional
     # flavor matrix is allowed, while a failed flavor smoke blocks publication.
     name: publish flavor channel
+    permissions:
+      contents: write
     needs:
       - build-release-assets
       - build-flavor-assets
@@ -470,7 +526,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-flavors
-          target_commitish: ${{ needs.build-release-assets.outputs.source_ref }}
+          target_commitish: ${{ needs.build-release-assets.outputs.source_sha }}
           name: DuetOS Build Flavors (from ${{ needs.build-release-assets.outputs.source_ref }})
           body: |
             Rolling channel for non-default build flavors. Built from

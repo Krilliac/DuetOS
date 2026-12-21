@@ -1,5 +1,7 @@
 #include "registry/registry.hpp"
 
+#include "util/validation.hpp"
+
 #include <toml++/toml.hpp>
 
 #include <algorithm>
@@ -26,16 +28,7 @@ constexpr std::string_view kEnvRegistryOverride = "DUET_PKG_REGISTRY";
 // demands more characters.
 [[nodiscard]] bool IsValidPackageName(std::string_view name) noexcept
 {
-    if (name.empty() || name.size() > 128)
-        return false;
-    for (char c : name)
-    {
-        const bool ok =
-            (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
-        if (!ok)
-            return false;
-    }
-    return true;
+    return duet::util::IsValidPackageName(name);
 }
 
 [[nodiscard]] Expected<std::string> RequireString(const toml::table& table, std::string_view key,
@@ -152,23 +145,19 @@ constexpr std::string_view kEnvRegistryOverride = "DUET_PKG_REGISTRY";
 
 [[nodiscard]] std::string SerializeEntry(const RegistryEntry& entry)
 {
-    // Build the file by hand. toml++ does have a TOML serialiser
-    // but it pulls in formatting paths we don't need; a manual
-    // emit is simpler, easier to diff, and keeps the file
-    // human-readable.
     std::ostringstream out;
-    out << "name            = \"" << entry.name << "\"\n";
-    out << "version         = \"" << entry.version << "\"\n";
-    out << "installed_at    = \"" << entry.installed_at << "\"\n";
-    out << "installed_from  = \"" << entry.installed_from << "\"\n";
-    out << "install_prefix  = \"" << entry.install_prefix << "\"\n";
-    out << "sha256          = \"" << entry.sha256 << "\"\n";
+    out << "name            = " << duet::util::QuoteTomlString(entry.name) << "\n";
+    out << "version         = " << duet::util::QuoteTomlString(entry.version) << "\n";
+    out << "installed_at    = " << duet::util::QuoteTomlString(entry.installed_at) << "\n";
+    out << "installed_from  = " << duet::util::QuoteTomlString(entry.installed_from) << "\n";
+    out << "install_prefix  = " << duet::util::QuoteTomlString(entry.install_prefix) << "\n";
+    out << "sha256          = " << duet::util::QuoteTomlString(entry.sha256) << "\n";
     out << "deps            = [";
     for (std::size_t i = 0; i < entry.deps.size(); ++i)
     {
         if (i > 0)
             out << ", ";
-        out << "\"" << entry.deps[i] << "\"";
+        out << duet::util::QuoteTomlString(entry.deps[i]);
     }
     out << "]\n";
     return out.str();

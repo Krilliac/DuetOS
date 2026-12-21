@@ -10084,3 +10084,7 @@ if(DUETOS_BASH)
              COMMAND ${DUETOS_BASH} ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/test/lockdep-class-contract.sh
                      ${CMAKE_CURRENT_SOURCE_DIR}/../..)
 endif()
+
+# Deep Pass FIX-dp-ci-tools: CI workflow, sync helpers, firmware kit,
+# repo-template validate.py, and bochs-run/gui-fuzz security contracts.
+add_test(NAME ci_tools_security_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-ci-tools-security-contract.py")

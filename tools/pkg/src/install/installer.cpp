@@ -4,14 +4,18 @@
 #include "crypto/verifier.hpp"
 #include "net/fetcher.hpp"
 #include "repo/package_manifest.hpp"
+#include "util/tar_safe.hpp"
+#include "util/validation.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <fstream>
+#include <optional>
 #include <span>
 #include <sstream>
-#include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
 
@@ -50,39 +54,7 @@ constexpr std::string_view kEnvCacheDir = "DUET_PKG_CACHE";
 // child's exit code.
 [[nodiscard]] Expected<void> ExtractTarGz(const std::filesystem::path& archive, const std::filesystem::path& dest)
 {
-    std::error_code ec;
-    std::filesystem::create_directories(dest, ec);
-    if (ec)
-    {
-        return std::unexpected(MakeError(ErrorCode::FilesystemError, "mkdir -p " + dest.string(), ec.message()));
-    }
-    pid_t pid = fork();
-    if (pid < 0)
-    {
-        return std::unexpected(MakeError(ErrorCode::InstallFailed, "fork for tar failed"));
-    }
-    if (pid == 0)
-    {
-        // Child: exec tar. Tell it to refuse anything that tries
-        // to escape the dest (e.g. absolute paths, "../" entries)
-        // — that's a real path-traversal hazard from untrusted
-        // tarballs. GNU tar's --no-same-owner + the chdir below
-        // are the belt-and-braces.
-        ::execlp("tar", "tar", "--no-same-owner", "--no-same-permissions", "-C", dest.c_str(), "-xzf", archive.c_str(),
-                 static_cast<char*>(nullptr));
-        std::_Exit(127);
-    }
-    int status = 0;
-    if (::waitpid(pid, &status, 0) < 0)
-    {
-        return std::unexpected(MakeError(ErrorCode::InstallFailed, "waitpid for tar failed"));
-    }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-    {
-        return std::unexpected(MakeError(ErrorCode::InstallFailed, "tar failed extracting " + archive.string(),
-                                         "exit=" + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1)));
-    }
-    return {};
+    return duet::util::ExtractTarGzSafe(archive, dest);
 }
 
 // Atomic symlink update: write to `<target>.tmp`, then rename
@@ -110,6 +82,83 @@ constexpr std::string_view kEnvCacheDir = "DUET_PKG_CACHE";
             MakeError(ErrorCode::InstallFailed, "rename symlink to " + link_path.string(), ec.message()));
     }
     return {};
+}
+
+[[nodiscard]] std::optional<std::filesystem::path> SaveSymlinkTarget(const std::filesystem::path& link_path)
+{
+    std::error_code ec;
+    if (!std::filesystem::is_symlink(link_path, ec) || ec)
+        return std::nullopt;
+    auto target = std::filesystem::read_symlink(link_path, ec);
+    if (ec)
+        return std::nullopt;
+    return target;
+}
+
+void RestoreSymlinkTarget(const std::filesystem::path& link_path, const std::optional<std::filesystem::path>& prior)
+{
+    if (prior.has_value())
+    {
+        (void)AtomicSymlink(*prior, link_path);
+    }
+    else
+    {
+        std::error_code ec;
+        std::filesystem::remove(link_path, ec);
+    }
+}
+
+[[nodiscard]] Expected<std::filesystem::path> CreatePrivateTempDir()
+{
+    std::error_code ec;
+    const auto base = std::filesystem::temp_directory_path(ec);
+    if (ec)
+        return std::unexpected(MakeError(ErrorCode::FilesystemError, "temp_directory_path failed", ec.message()));
+    std::string tmpl = (base / "duet-pkg-local-XXXXXX").string();
+    char* created = ::mkdtemp(tmpl.data());
+    if (created == nullptr)
+        return std::unexpected(MakeError(ErrorCode::FilesystemError, "mkdtemp failed", std::strerror(errno)));
+    return std::filesystem::path{created};
+}
+
+[[nodiscard]] Expected<std::vector<std::string>> CollectAndValidateBinTargets(const std::filesystem::path& stage_dir,
+                                                                              std::string_view pkg_name,
+                                                                              const std::filesystem::path& bin_prefix,
+                                                                              const std::vector<std::string>* preloaded)
+{
+    std::vector<std::string> bin_targets;
+    if (preloaded != nullptr)
+    {
+        bin_targets = *preloaded;
+    }
+    else
+    {
+        const auto inner_manifest = stage_dir / "manifest.toml";
+        if (std::filesystem::exists(inner_manifest))
+        {
+            auto m = duet::repo::LoadPackageManifestFromFile(inner_manifest);
+            if (m)
+                bin_targets = m->install.bin;
+        }
+    }
+    if (bin_targets.empty())
+    {
+        const auto candidate = stage_dir / "bin" / std::string{pkg_name};
+        if (std::filesystem::exists(candidate))
+            bin_targets.push_back("bin/" + std::string{pkg_name});
+    }
+    for (const auto& rel_bin : bin_targets)
+    {
+        if (!duet::util::IsValidRelativeInstallPath(rel_bin))
+            return std::unexpected(MakeError(ErrorCode::InvalidArgument, "invalid install.bin entry"));
+        const auto leaf = std::filesystem::path{rel_bin}.filename();
+        if (!duet::util::IsSafeSingleComponent(leaf.string()))
+            return std::unexpected(MakeError(ErrorCode::InvalidArgument, "invalid install.bin leaf"));
+        const auto link = bin_prefix / leaf;
+        if (!duet::util::IsDirectChildPathNoFollow(link, bin_prefix))
+            return std::unexpected(MakeError(ErrorCode::InvalidArgument, "bin shim path escapes bin_prefix"));
+    }
+    return bin_targets;
 }
 
 [[nodiscard]] std::filesystem::path TarballBasename(const repo::RepoPackageEntry& entry)
@@ -187,6 +236,15 @@ Expected<InstallReport> Installer::Install(std::string_view target,
 
 Expected<void> Installer::InstallOne(const resolve::ResolvedPackage& pkg, bool allow_insecure)
 {
+    if (!duet::util::IsValidPackageName(pkg.entry.name))
+        return std::unexpected(MakeError(ErrorCode::InvalidArgument, "invalid package name"));
+    if (!duet::util::IsValidPackageVersion(pkg.entry.version))
+        return std::unexpected(MakeError(ErrorCode::InvalidArgument, "invalid package version"));
+    if (!duet::util::IsValidArchName(pkg.entry.arch))
+        return std::unexpected(MakeError(ErrorCode::InvalidArgument, "invalid package arch"));
+    if (!duet::util::IsValidRelativeUrlPath(pkg.entry.binary_url))
+        return std::unexpected(MakeError(ErrorCode::InvalidArgument, "invalid package binary_url"));
+
     // The repo manager knows the URL + trusted key for the repo
     // this package came from.
     auto index_or = m_mgr.LoadIndex();
@@ -226,6 +284,10 @@ Expected<void> Installer::InstallOne(const resolve::ResolvedPackage& pkg, bool a
 
     // 1. Download tarball to cache. Verify SHA-256.
     const auto cache_path = CachePath(pkg.entry);
+    if (!duet::util::IsPathStrictlyUnder(cache_path, m_paths.cache_dir))
+    {
+        return std::unexpected(MakeError(ErrorCode::InvalidArgument, "cache path escapes cache_dir"));
+    }
     std::error_code ec;
     std::filesystem::create_directories(cache_path.parent_path(), ec);
     if (ec)
@@ -265,9 +327,19 @@ Expected<void> Installer::InstallOne(const resolve::ResolvedPackage& pkg, bool a
 
     // 3. Unpack atomically. New version goes to <prefix>/<name>/<version>.partial,
     // then renamed to <prefix>/<name>/<version> on success.
+    const auto pkg_name_dir = m_paths.pkg_prefix / pkg.entry.name;
     const auto final_dir = VersionDir(pkg.entry.name, pkg.entry.version);
+    const auto current_link = CurrentSymlink(pkg.entry.name);
     auto partial_dir = final_dir;
     partial_dir += ".partial";
+    if (!duet::util::IsPathStrictlyUnder(pkg_name_dir, m_paths.pkg_prefix) ||
+        !duet::util::IsPathStrictlyUnder(final_dir, m_paths.pkg_prefix) ||
+        !duet::util::IsPathStrictlyUnder(partial_dir, m_paths.pkg_prefix) ||
+        !duet::util::IsDirectChildPathNoFollow(current_link, pkg_name_dir) ||
+        std::filesystem::is_symlink(final_dir, ec) || std::filesystem::is_symlink(partial_dir, ec))
+    {
+        return std::unexpected(MakeError(ErrorCode::InvalidArgument, "install destination escapes pkg_prefix"));
+    }
     std::filesystem::remove_all(partial_dir, ec);
     auto extract = ExtractTarGz(cache_path, partial_dir);
     if (!extract)
@@ -275,6 +347,26 @@ Expected<void> Installer::InstallOne(const resolve::ResolvedPackage& pkg, bool a
         std::filesystem::remove_all(partial_dir);
         return std::unexpected(extract.error());
     }
+
+    // Validate bin shims against staging before replacing final_dir or current.
+    auto bin_targets_or = CollectAndValidateBinTargets(partial_dir, pkg.entry.name, m_paths.bin_prefix, nullptr);
+    if (!bin_targets_or)
+    {
+        std::filesystem::remove_all(partial_dir);
+        return std::unexpected(bin_targets_or.error());
+    }
+    const auto& bin_targets = *bin_targets_or;
+
+    const auto prior_current = SaveSymlinkTarget(current_link);
+    const bool final_existed = std::filesystem::exists(final_dir, ec);
+    std::vector<std::pair<std::filesystem::path, std::optional<std::filesystem::path>>> prior_shims;
+    prior_shims.reserve(bin_targets.size());
+    for (const auto& rel_bin : bin_targets)
+    {
+        const auto link = m_paths.bin_prefix / std::filesystem::path{rel_bin}.filename();
+        prior_shims.emplace_back(link, SaveSymlinkTarget(link));
+    }
+
     // If a previous attempt left final_dir partial, remove it.
     std::filesystem::remove_all(final_dir, ec);
     std::filesystem::rename(partial_dir, final_dir, ec);
@@ -284,51 +376,31 @@ Expected<void> Installer::InstallOne(const resolve::ResolvedPackage& pkg, bool a
         return std::unexpected(MakeError(ErrorCode::InstallFailed, "rename to " + final_dir.string(), ec.message()));
     }
 
+    auto rollback_links = [&]()
+    {
+        for (const auto& [link, prior] : prior_shims)
+            RestoreSymlinkTarget(link, prior);
+        RestoreSymlinkTarget(current_link, prior_current);
+        if (!final_existed)
+            std::filesystem::remove_all(final_dir);
+    };
+
     // 4. Update `current` symlink + emit /usr/local/bin shims.
-    auto cur = AtomicSymlink(pkg.entry.version, CurrentSymlink(pkg.entry.name));
+    auto cur = AtomicSymlink(pkg.entry.version, current_link);
     if (!cur)
     {
-        std::filesystem::remove_all(final_dir);
+        rollback_links();
         return std::unexpected(cur.error());
-    }
-
-    // Re-read the in-tarball manifest if present so we know what
-    // to symlink. If it's missing or malformed we fall back to
-    // "the package contributes a binary named the same as the
-    // package" — that's what `windows-kill` and most simple
-    // packages do.
-    std::vector<std::string> bin_targets;
-    const auto inner_manifest = final_dir / "manifest.toml";
-    if (std::filesystem::exists(inner_manifest))
-    {
-        auto m = duet::repo::LoadPackageManifestFromFile(inner_manifest);
-        if (m)
-            bin_targets = m->install.bin;
-    }
-    if (bin_targets.empty())
-    {
-        const auto candidate = final_dir / "bin" / pkg.entry.name;
-        if (std::filesystem::exists(candidate))
-            bin_targets.push_back("bin/" + pkg.entry.name);
     }
     for (const auto& rel_bin : bin_targets)
     {
-        // rel_bin is something like "bin/nvim"; we link
-        // /usr/local/bin/<leaf> -> /pkg/<name>/current/<rel_bin>.
         const auto leaf = std::filesystem::path{rel_bin}.filename();
-        if (leaf.empty())
-            continue;
         const auto link = m_paths.bin_prefix / leaf;
-        const auto target_rel = CurrentSymlink(pkg.entry.name) / rel_bin;
+        const auto target_rel = current_link / rel_bin;
         auto sym = AtomicSymlink(target_rel, link);
         if (!sym)
         {
-            // Best-effort rollback: clear the version dir + any
-            // bin symlinks we already wrote. We re-walk
-            // bin_targets up to (but not including) this one to
-            // undo the prior successful symlinks; the caller
-            // sees the original error.
-            std::filesystem::remove_all(final_dir);
+            rollback_links();
             return std::unexpected(sym.error());
         }
     }
@@ -346,7 +418,7 @@ Expected<void> Installer::InstallOne(const resolve::ResolvedPackage& pkg, bool a
     auto wr = reg.Write(entry);
     if (!wr)
     {
-        std::filesystem::remove_all(final_dir);
+        rollback_links();
         return std::unexpected(wr.error());
     }
     return {};
@@ -365,11 +437,11 @@ Expected<std::string> Installer::InstallLocal(const std::filesystem::path& tar_p
     if (!sha_or)
         return std::unexpected(sha_or.error());
 
-    // 2. Extract to a partial dir we can later rename to the
-    // canonical version dir.
-    const auto tmp = std::filesystem::temp_directory_path() /
-                     ("duet-pkg-local-" + std::to_string(std::hash<std::string>{}(tar_path.string())));
-    std::filesystem::remove_all(tmp);
+    // 2. Extract to a private atomic staging dir created via mkdtemp (0700).
+    auto tmp_or = CreatePrivateTempDir();
+    if (!tmp_or)
+        return std::unexpected(tmp_or.error());
+    const auto tmp = std::move(*tmp_or);
     auto extract = ExtractTarGz(tar_path, tmp);
     if (!extract)
     {
@@ -400,12 +472,50 @@ Expected<std::string> Installer::InstallLocal(const std::filesystem::path& tar_p
         return std::unexpected(
             MakeError(ErrorCode::ManifestMissingField, "tarball manifest.toml requires name + version"));
     }
+    if (!duet::util::IsValidPackageName(manifest.name))
+    {
+        std::filesystem::remove_all(tmp);
+        return std::unexpected(MakeError(ErrorCode::InvalidArgument, "tarball manifest.toml has invalid name"));
+    }
+    if (!duet::util::IsValidPackageVersion(manifest.version))
+    {
+        std::filesystem::remove_all(tmp);
+        return std::unexpected(MakeError(ErrorCode::InvalidArgument, "tarball manifest.toml has invalid version"));
+    }
     std::fprintf(stderr, "warning: installing unsigned local package '%s' %s — verify source yourself.\n",
                  manifest.name.c_str(), manifest.version.c_str());
 
-    // 4. Move the staging dir to the canonical version dir.
+    // 4. Validate destinations and bin shims BEFORE replacing final_dir or current.
+    const auto pkg_name_dir = m_paths.pkg_prefix / manifest.name;
     const auto final_dir = VersionDir(manifest.name, manifest.version);
+    const auto current_link = CurrentSymlink(manifest.name);
     std::error_code ec;
+    if (!duet::util::IsPathStrictlyUnder(pkg_name_dir, m_paths.pkg_prefix) ||
+        !duet::util::IsPathStrictlyUnder(final_dir, m_paths.pkg_prefix) ||
+        !duet::util::IsDirectChildPathNoFollow(current_link, pkg_name_dir) ||
+        std::filesystem::is_symlink(final_dir, ec))
+    {
+        std::filesystem::remove_all(tmp);
+        return std::unexpected(MakeError(ErrorCode::InvalidArgument, "install destination escapes pkg_prefix"));
+    }
+    auto bin_targets_or = CollectAndValidateBinTargets(tmp, manifest.name, m_paths.bin_prefix, &manifest.install.bin);
+    if (!bin_targets_or)
+    {
+        std::filesystem::remove_all(tmp);
+        return std::unexpected(bin_targets_or.error());
+    }
+    const auto& bin_targets = *bin_targets_or;
+
+    const auto prior_current = SaveSymlinkTarget(current_link);
+    const bool final_existed = std::filesystem::exists(final_dir, ec);
+    std::vector<std::pair<std::filesystem::path, std::optional<std::filesystem::path>>> prior_shims;
+    prior_shims.reserve(bin_targets.size());
+    for (const auto& rel_bin : bin_targets)
+    {
+        const auto link = m_paths.bin_prefix / std::filesystem::path{rel_bin}.filename();
+        prior_shims.emplace_back(link, SaveSymlinkTarget(link));
+    }
+
     std::filesystem::create_directories(final_dir.parent_path(), ec);
     if (ec)
     {
@@ -430,31 +540,31 @@ Expected<std::string> Installer::InstallLocal(const std::filesystem::path& tar_p
         }
     }
 
+    auto rollback_links = [&]()
+    {
+        for (const auto& [link, prior] : prior_shims)
+            RestoreSymlinkTarget(link, prior);
+        RestoreSymlinkTarget(current_link, prior_current);
+        if (!final_existed)
+            std::filesystem::remove_all(final_dir);
+    };
+
     // 5. Update `current` + emit bin shims (same as remote install).
-    auto cur = AtomicSymlink(manifest.version, CurrentSymlink(manifest.name));
+    auto cur = AtomicSymlink(manifest.version, current_link);
     if (!cur)
     {
-        std::filesystem::remove_all(final_dir);
+        rollback_links();
         return std::unexpected(cur.error());
-    }
-    std::vector<std::string> bin_targets = manifest.install.bin;
-    if (bin_targets.empty())
-    {
-        const auto candidate = final_dir / "bin" / manifest.name;
-        if (std::filesystem::exists(candidate))
-            bin_targets.push_back("bin/" + manifest.name);
     }
     for (const auto& rel_bin : bin_targets)
     {
         const auto leaf = std::filesystem::path{rel_bin}.filename();
-        if (leaf.empty())
-            continue;
         const auto link = m_paths.bin_prefix / leaf;
-        const auto target_rel = CurrentSymlink(manifest.name) / rel_bin;
+        const auto target_rel = current_link / rel_bin;
         auto sym = AtomicSymlink(target_rel, link);
         if (!sym)
         {
-            std::filesystem::remove_all(final_dir);
+            rollback_links();
             return std::unexpected(sym.error());
         }
     }
@@ -473,7 +583,7 @@ Expected<std::string> Installer::InstallLocal(const std::filesystem::path& tar_p
     auto wr = reg.Write(entry);
     if (!wr)
     {
-        std::filesystem::remove_all(final_dir);
+        rollback_links();
         return std::unexpected(wr.error());
     }
     return manifest.name;

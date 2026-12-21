@@ -35,6 +35,29 @@ SECS="${1:-25}"
 SEED="${2:-}"
 THEME="${DUETOS_THEME:-duet}"
 
+LC_ALL=C
+if [[ "${SECS}" == *$'\n'* || "${SECS}" == *$'\r'* || ! "${SECS}" =~ ^[0-9]+$ || "10#${SECS}" -lt 1 ]]; then
+    echo "error: secs must be a positive integer." >&2
+    exit 2
+fi
+if [[ -n "${SEED}" ]]; then
+    if [[ "${SEED}" == *$'\n'* || "${SEED}" == *$'\r'* || ! "${SEED}" =~ ^(0[xX][0-9a-fA-F]+|[0-9]+)$ ]]; then
+        echo "error: seed must be a decimal or 0x-prefixed hex integer." >&2
+        exit 2
+    fi
+fi
+if [[ -z "${THEME}" || "${THEME}" == *$'\n'* || "${THEME}" == *$'\r'* || ! "${THEME}" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    echo "error: DUETOS_THEME must match ^[a-zA-Z0-9_-]+$." >&2
+    exit 2
+fi
+if [[ -n "${DUETOS_TIMEOUT:-}" ]]; then
+    if [[ "${DUETOS_TIMEOUT}" == *$'\n'* || "${DUETOS_TIMEOUT}" == *$'\r'* \
+          || ! "${DUETOS_TIMEOUT}" =~ ^[0-9]+$ || "10#${DUETOS_TIMEOUT}" -lt 1 ]]; then
+        echo "error: DUETOS_TIMEOUT must be a positive integer." >&2
+        exit 2
+    fi
+fi
+
 PRESET="${DUETOS_PRESET:-x86_64-debug}"
 BUILD_DIR="${DUETOS_BUILD_DIR:-${REPO_ROOT}/build/${PRESET}}"
 ISO_OUT="${BUILD_DIR}/duetos-gui-fuzz.iso"

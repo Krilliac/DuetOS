@@ -1,5 +1,7 @@
 #include "repo/repo_manifest.hpp"
 
+#include "util/validation.hpp"
+
 #include <toml++/toml.hpp>
 
 #include <fstream>
@@ -173,6 +175,40 @@ namespace
         return std::unexpected(isz.error());
     entry.installed_size_bytes = *isz;
 
+    if (!duet::util::IsValidPackageName(entry.name))
+    {
+        return std::unexpected(
+            MakeError(ErrorCode::InvalidArgument, std::string{source_label} + ": invalid package name"));
+    }
+    if (!duet::util::IsValidPackageVersion(entry.version))
+    {
+        return std::unexpected(
+            MakeError(ErrorCode::InvalidArgument, std::string{source_label} + ": invalid package version"));
+    }
+    if (!duet::util::IsValidArchName(entry.arch))
+    {
+        return std::unexpected(
+            MakeError(ErrorCode::InvalidArgument, std::string{source_label} + ": invalid package arch"));
+    }
+    for (const auto& dep : entry.deps)
+    {
+        if (!duet::util::IsValidPackageName(dep))
+        {
+            return std::unexpected(
+                MakeError(ErrorCode::InvalidArgument, std::string{source_label} + ": invalid dependency name"));
+        }
+    }
+    if (!duet::util::IsValidRelativeUrlPath(entry.binary_url))
+    {
+        return std::unexpected(
+            MakeError(ErrorCode::InvalidArgument, std::string{source_label} + ": invalid package binary_url"));
+    }
+    if (duet::util::HasControlChar(entry.sha256) || duet::util::HasControlChar(entry.source_url))
+    {
+        return std::unexpected(
+            MakeError(ErrorCode::InvalidArgument, std::string{source_label} + ": control characters forbidden"));
+    }
+
     return entry;
 }
 
@@ -247,6 +283,13 @@ Expected<RepoManifest> LoadRepoManifestFromString(std::string_view toml, std::st
                 return std::unexpected(entry.error());
             manifest.packages.push_back(std::move(*entry));
         }
+    }
+
+    if (duet::util::HasControlChar(manifest.name) || duet::util::HasControlChar(manifest.base_url) ||
+        duet::util::HasControlChar(manifest.signing_key))
+    {
+        return std::unexpected(
+            MakeError(ErrorCode::InvalidArgument, std::string{source_label} + ": control characters forbidden"));
     }
 
     return manifest;

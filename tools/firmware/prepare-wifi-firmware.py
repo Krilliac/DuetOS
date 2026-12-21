@@ -185,15 +185,47 @@ def write_readme(output: Path, entries: list[dict[str, object]], missing: list[d
     (output / "README.txt").write_text("\n".join(lines), encoding="utf-8")
 
 
+def is_generated_kit_dir(output: Path) -> bool:
+    if not output.is_dir():
+        return False
+    if not any(output.iterdir()):
+        return True
+    manifest_path = output / "manifest.json"
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return False
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(data, dict) and data.get("schema") == "duetos.wifi-firmware-kit.v1"
+
+
 def create_kit(args: argparse.Namespace) -> int:
     source = args.source.resolve()
-    output = args.output.resolve()
+    raw_output = args.output
+    if args.clean and raw_output.is_symlink():
+        raise ValueError(f"refusing to --clean symlink output path: {raw_output}")
+    output = raw_output.resolve()
     if not source.is_dir():
         raise ValueError(f"source firmware tree does not exist: {source}")
+    if output == output.parent:
+        raise ValueError(f"refusing to write firmware kit to filesystem root: {output}")
+    if output == source:
+        raise ValueError(f"output directory must not equal source directory: {output}")
+    if source.is_relative_to(output):
+        raise ValueError(f"output directory {output} must not be an ancestor of source directory {source}")
+    if output.is_relative_to(source):
+        raise ValueError(f"output directory {output} must not be inside source directory {source}")
+    if output.exists() and not output.is_dir():
+        raise ValueError(f"output path exists and is not a directory: {output}")
     families = selected_families(args.families)
     mkduetfw = load_mkduetfw_module()
 
     if output.exists() and args.clean:
+        if not is_generated_kit_dir(output):
+            raise ValueError(
+                f"refusing to --clean directory not identified as a duetos.wifi-firmware-kit.v1 kit: {output}"
+            )
         shutil.rmtree(output)
     output.mkdir(parents=True, exist_ok=True)
     (output / "lib" / "firmware").mkdir(parents=True, exist_ok=True)

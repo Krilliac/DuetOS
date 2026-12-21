@@ -61,9 +61,29 @@ TIMEOUT_SECS="${DUETOS_TIMEOUT:-300}"
 BOCHS_CPU="${DUETOS_BOCHS_CPU:-core2_penryn_t9600}"
 BOCHS_IPS="${DUETOS_BOCHS_IPS:-50000000}"
 
-if [[ -z "${SMOKE_PROFILE}" ]]; then
-    echo "error: DUETOS_SMOKE_PROFILE must be set for bochs-run.sh." >&2
-    echo "       Bochs has no interactive boot path in this harness." >&2
+LC_ALL=C
+if [[ -z "${SMOKE_PROFILE}" || "${SMOKE_PROFILE}" == *$'\n'* || "${SMOKE_PROFILE}" == *$'\r'* \
+      || ! "${SMOKE_PROFILE}" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    echo "error: DUETOS_SMOKE_PROFILE must match ^[a-zA-Z0-9_-]+$ for bochs-run.sh." >&2
+    exit 2
+fi
+if [[ "${TIMEOUT_SECS}" == *$'\n'* || "${TIMEOUT_SECS}" == *$'\r'* \
+      || ! "${TIMEOUT_SECS}" =~ ^[0-9]+$ || "10#${TIMEOUT_SECS}" -lt 1 ]]; then
+    echo "error: DUETOS_TIMEOUT must be a positive integer." >&2
+    exit 2
+fi
+if [[ "${BOCHS_CPU}" == *$'\n'* || "${BOCHS_CPU}" == *$'\r'* || "${BOCHS_CPU}" == *,* \
+      || ! "${BOCHS_CPU}" =~ ^[a-zA-Z0-9_.-]+$ ]]; then
+    echo "error: DUETOS_BOCHS_CPU must match ^[a-zA-Z0-9_.-]+$." >&2
+    exit 2
+fi
+if [[ "${BOCHS_IPS}" == *$'\n'* || "${BOCHS_IPS}" == *$'\r'* \
+      || ! "${BOCHS_IPS}" =~ ^[0-9]+$ || "10#${BOCHS_IPS}" -lt 1 ]]; then
+    echo "error: DUETOS_BOCHS_IPS must be a positive integer." >&2
+    exit 2
+fi
+if [[ "${BUILD_DIR}" == *$'\n'* || "${BUILD_DIR}" == *$'\r'* || "${BUILD_DIR}" == *,* ]]; then
+    echo "error: DUETOS_BUILD_DIR must not contain newlines or commas." >&2
     exit 2
 fi
 
@@ -91,6 +111,11 @@ fi
 # if running on a distro that puts them elsewhere.
 BOCHS_BIOS="${DUETOS_BOCHS_BIOS:-/usr/share/seabios/bios.bin}"
 BOCHS_VGABIOS="${DUETOS_BOCHS_VGABIOS:-/usr/share/bochs/VGABIOS-lgpl-latest}"
+if [[ "${BOCHS_BIOS}" == *$'\n'* || "${BOCHS_BIOS}" == *$'\r'* || "${BOCHS_BIOS}" == *,* \
+      || "${BOCHS_VGABIOS}" == *$'\n'* || "${BOCHS_VGABIOS}" == *$'\r'* || "${BOCHS_VGABIOS}" == *,* ]]; then
+    echo "error: Bochs ROM paths must not contain newlines or commas." >&2
+    exit 2
+fi
 if [[ ! -f "${BOCHS_BIOS}" || ! -f "${BOCHS_VGABIOS}" ]]; then
     echo "error: Bochs ROMs missing." >&2
     echo "       expected: ${BOCHS_BIOS} and ${BOCHS_VGABIOS}" >&2
