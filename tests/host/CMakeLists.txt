@@ -11361,3 +11361,6 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
 )
+
+# boot-02: a release boot starts no probe program or demo listener (core/boot_optins.h).
+add_host_test(boot_optins)

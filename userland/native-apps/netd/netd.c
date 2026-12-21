@@ -191,6 +191,7 @@ int main(void)
 
     struct duet_sockaddr_in addr;
     duet_sockaddr_in_any(&addr, NETD_PORT);
+    NetdListenAddr(addr.sin_addr);
     if (duet_bind(s, &addr, (int)sizeof(addr)) != 0)
     {
         puts_str("[netd] FAIL bind\n");
