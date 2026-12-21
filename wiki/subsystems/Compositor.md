@@ -880,6 +880,10 @@ tick; the arithmetic is in `kernel/drivers/video/ui_cadence.h`.
 - **Caret.** `DesktopCompose` saves the pixels below the caret;
   `WindowCaretTick` flips it by writing only those pixels. It falls back to
   a compose when the caret moved, is covered, or is under the pointer.
+- **Pointer.** `win-timer` composes without `CursorHide`:
+  `CursorOverlayInCompose` puts the pointer into the frame and takes its
+  backing pixels from that frame. Hiding it first publishes a frame without
+  a pointer, which at 25 FPS makes it vanish most of the time.
 - **Live windows.** A window whose content follows the clock calls
   `WindowSetRepaintPeriod(handle, 1000)` in its init (Clock, Task Manager,
   System Monitor, Kernel Log, Network, Debugger, Settings, About, Gfx

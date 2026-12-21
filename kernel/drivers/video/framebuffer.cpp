@@ -1242,10 +1242,8 @@ u32 FramebufferReadPixel(u32 x, u32 y)
 {
     // Always sample from the LIVE framebuffer, not the compose
     // shadow buffer — callers that need "what was just written this
-    // compose pass" have to issue an EndCompose first. The cursor
-    // backing-store sampler is the primary client and that's the
-    // semantic it has always relied on (it ran a private copy of
-    // this routine before chrome-tactility consolidated the API).
+    // compose pass" use FramebufferReadComposePixel (the cursor's
+    // backing store does) or issue an EndCompose first.
     if (!g_available || x >= g_info.width || y >= g_info.height || g_info.virt == nullptr)
     {
         return 0;

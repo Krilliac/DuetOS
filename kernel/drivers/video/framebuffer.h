@@ -799,8 +799,8 @@ void FramebufferPutPixel(u32 x, u32 y, u32 rgb);
 /// Read one pixel from the LIVE framebuffer at (x, y). Returns
 /// `0` for out-of-range coordinates or `!Available()`. Bypasses
 /// the compose shadow buffer — callers that need "what was just
-/// written this compose pass" must finish their pass + EndCompose
-/// first. The cursor backing-store sampler is the primary client.
+/// written this compose pass" use FramebufferReadComposePixel or
+/// finish their pass + EndCompose first.
 u32 FramebufferReadPixel(u32 x, u32 y);
 
 /// Read one pixel from the active compose target (`g_shadow_base`

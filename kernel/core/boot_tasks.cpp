@@ -6365,9 +6365,9 @@ void WinTimerTickerTask(void*)
         }
         if (compose)
         {
-            duetos::drivers::video::CursorHide();
+            // No CursorHide around it: DesktopCompose puts the pointer into the
+            // frame, and hiding it would publish each frame without one.
             duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-            duetos::drivers::video::CursorShow();
         }
         const duetos::u64 sequence = duetos::drivers::video::WindowCadenceSequence();
         const duetos::u64 planned = duetos::sched::SchedNowTicks();
