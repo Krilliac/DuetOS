@@ -11361,3 +11361,6 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
 )
+
+# Storage driver throughput and latency (lost wakes, large and direct DMA, USB TRB chains, flush elision).
+include("${CMAKE_CURRENT_SOURCE_DIR}/storage_io.cmake")
