@@ -158,6 +158,31 @@ void TestFindsWindowsSettingsAndPaths()
     }
 }
 
+// The catalog used to carry eight fixed "/duetfs/..." folders; the boot
+// volume has three of them, so "home" offered a folder that Files then
+// could not find. A path is in the catalog only when the wrapper put it
+// there from the drive's own listing.
+void TestNoFolderIsOfferedThatTheDriveDoesNotHave()
+{
+    {
+        const DuetStartMenuState st = Opened();
+        for (u32 i = 0; i < st.Search().ItemCount(); ++i)
+        {
+            EXPECT_TRUE(st.Search().ItemAt(i).kind != QuickLaunchKind::Path);
+        }
+    }
+    for (const char* query : {"home", "projects", "snapshots"})
+    {
+        DuetStartMenuState st = Opened();
+        Type(st, query);
+        for (u32 i = 0; i < st.Search().MatchCount(); ++i)
+        {
+            const QuickLaunchItem* it = st.Search().MatchedItem(i);
+            EXPECT_TRUE(it != nullptr && it->kind != QuickLaunchKind::Path);
+        }
+    }
+}
+
 void TestBackspaceReturnsToHomeAndEscCloses()
 {
     DuetStartMenuState st = Opened();
@@ -565,6 +590,7 @@ int main()
     TestOpensOnHomeViewWithSearchReady();
     TestTypeToFindAppAndLaunch();
     TestFindsWindowsSettingsAndPaths();
+    TestNoFolderIsOfferedThatTheDriveDoesNotHave();
     TestBackspaceReturnsToHomeAndEscCloses();
     TestArrowKeysWalkGridListAndPower();
     TestEnterOnPinnedListAndPower();

@@ -14,7 +14,14 @@
 //     over a small fake volume served through the real duetfs_readdir
 //     signature. Files' boot self-test cannot cover this: it runs before
 //     /duetfs is mounted.
+//
+// A path that names a file ends in its folder with the file selected, and
+// every outcome says what happened in its own toast: the folder opened, the
+// file was selected, nothing by that name exists, or the text is not a
+// main-drive path at all. ("Folder not found" used to cover the last three,
+// and the Aero start menu showed the requested path as if it had opened.)
 #include "apps/files_path.h"
+#include "drivers/video/notify.h"
 #include "fs/duetfs/include/duetfs.h"
 #include "host_test_helper.h"
 
@@ -113,6 +120,28 @@ extern "C" u32 duetfs_readdir(const Device*, u32 dir_node_id, u32 start_index, D
 }
 
 } // namespace duetos::fs::duetfs
+
+// ---- the toast FilesOpenPath shows ---------------------------------------
+namespace
+{
+std::string g_toast_text;
+duetos::drivers::video::NotifyKind g_toast_kind = duetos::drivers::video::NotifyKind::Info;
+duetos::u32 g_toasts = 0;
+} // namespace
+
+namespace duetos::drivers::video
+{
+void NotifyShowKind(const char* text, NotifyKind kind)
+{
+    g_toast_text = text;
+    g_toast_kind = kind;
+    ++g_toasts;
+}
+void NotifyShow(const char* text)
+{
+    NotifyShowKind(text, NotifyKind::Info);
+}
+} // namespace duetos::drivers::video
 
 // ---- the slice of files.cpp the walk reads -------------------------------
 namespace duetos::apps::files
@@ -282,6 +311,9 @@ void ResetFiles()
     BuildVolume();
     g_state = {};
     duetos::apps::files::g_pending_cleared = 0;
+    g_toast_text.clear();
+    g_toast_kind = duetos::drivers::video::NotifyKind::Info;
+    g_toasts = 0;
 }
 
 bool At(u32 depth, const char* leaf)
@@ -357,11 +389,70 @@ void TestNamesMatchExactlyAndOnlyFolders()
     EXPECT_TRUE(At(2u, "varx"));
     EXPECT_EQ(g_state.duet_stack[1], 7u);
     EXPECT_FALSE(FilesOpenPath("/duetfs/Etc"));
-    // A file is not somewhere to go.
-    EXPECT_FALSE(FilesOpenPath("/duetfs/tmp"));
+}
+
+// A path that names a file: Files shows its folder with the file selected.
+void TestAFileIsSelectedInItsFolder()
+{
+    using duetos::drivers::video::NotifyKind;
+    ResetFiles();
+    // Root rows in slot order: etc, bin, var, tmp, varx, data, d1.
+    EXPECT_TRUE(FilesOpenPath("/duetfs/data"));
     EXPECT_TRUE(At(1u, ""));
-    EXPECT_FALSE(FilesOpenPath("/duetfs/etc/version"));
+    EXPECT_EQ(g_state.duet_selection, 5u);
+    EXPECT_TRUE(g_toast_kind == NotifyKind::Info);
+    EXPECT_TRUE(g_toast_text.find("File") != std::string::npos);
+
+    EXPECT_TRUE(FilesOpenPath("/duetfs/etc/version"));
     EXPECT_TRUE(At(2u, "etc"));
+    EXPECT_EQ(g_state.duet_selection, 0u);
+
+    // Past the first readdir batch of its folder.
+    EXPECT_TRUE(FilesOpenPath("/duetfs/bin/tool17"));
+    EXPECT_TRUE(At(2u, "bin"));
+    EXPECT_EQ(g_state.duet_selection, 17u);
+
+    // A file is not a folder: nothing lives under it.
+    EXPECT_FALSE(FilesOpenPath("/duetfs/data/inside"));
+    EXPECT_TRUE(At(1u, ""));
+    EXPECT_TRUE(g_toast_kind == NotifyKind::Warning);
+    // Names still match exactly.
+    EXPECT_FALSE(FilesOpenPath("/duetfs/dat"));
+    EXPECT_FALSE(FilesOpenPath("/duetfs/etc/Version"));
+}
+
+// One toast per call, and the four outcomes do not share a text.
+void TestEveryOutcomeSaysWhatHappened()
+{
+    using duetos::drivers::video::NotifyKind;
+    ResetFiles();
+    EXPECT_TRUE(FilesOpenPath("/duetfs/var/log"));
+    EXPECT_EQ(g_toasts, 1u);
+    EXPECT_TRUE(g_toast_kind == NotifyKind::Info);
+    EXPECT_TRUE(g_toast_text == "/duetfs/var/log");
+
+    EXPECT_TRUE(FilesOpenPath("/duetfs/etc/version"));
+    EXPECT_EQ(g_toasts, 2u);
+    EXPECT_TRUE(g_toast_kind == NotifyKind::Info);
+    const std::string file_text = g_toast_text;
+    EXPECT_TRUE(file_text != "/duetfs/etc/version");
+
+    EXPECT_FALSE(FilesOpenPath("/duetfs/home"));
+    EXPECT_EQ(g_toasts, 3u);
+    EXPECT_TRUE(g_toast_kind == NotifyKind::Warning);
+    const std::string missing_text = g_toast_text;
+    EXPECT_TRUE(missing_text.find("ot found") != std::string::npos);
+    EXPECT_TRUE(missing_text.find("Folder") == std::string::npos); // it may have been a file name
+
+    EXPECT_FALSE(FilesOpenPath("Calculator")); // an Aero "recent" row that is a window title
+    EXPECT_EQ(g_toasts, 4u);
+    EXPECT_TRUE(g_toast_kind == NotifyKind::Warning);
+    EXPECT_TRUE(g_toast_text != missing_text);
+    EXPECT_TRUE(g_toast_text != file_text);
+
+    EXPECT_FALSE(FilesOpenPath(nullptr));
+    EXPECT_EQ(g_toasts, 5u);
+    EXPECT_TRUE(g_toast_kind == NotifyKind::Warning);
 }
 
 void TestAPathOutsideTheDriveLeavesFilesAlone()
@@ -406,6 +497,8 @@ int main()
     TestWalksToTheFolder();
     TestStopsAtTheDeepestFolderThatExists();
     TestNamesMatchExactlyAndOnlyFolders();
+    TestAFileIsSelectedInItsFolder();
+    TestEveryOutcomeSaysWhatHappened();
     TestAPathOutsideTheDriveLeavesFilesAlone();
     TestAFolderPastTheFirstReaddirBatch();
     TestTheDeepestPathFilesCanHold();

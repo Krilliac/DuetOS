@@ -11397,6 +11397,46 @@ host_kernel_function(files_open_path apps/files.cpp "void EnterDriveRoot" fop_en
 host_kernel_function(files_open_path apps/files.cpp "bool DuetFsEnter" fop_duetfs_enter)
 host_kernel_function(files_open_path apps/files.cpp "bool FilesOpenPath" fop_files_open_path)
 
+# fx-shell review 2: the start menus and the Quick Launcher across a user switch (the gate closes them, the desktop
+# handover resets them: a query staged by one user must not run on the next user's Enter), and which hidden windows
+# their catalogs offer as minimized. The kernel's own overlay wrappers, LoginStart and the scrub table run over
+# stand-ins; a function the tree lacks extracts empty and the behaviour fails at run time.
+add_host_test(shell_overlay_handover)
+target_compile_definitions(test_shell_overlay_handover PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "void SyncLauncherOpenAtomic" soh_ql_sync_open_atomic)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "void QuickLauncherOpen" soh_ql_open)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "void QuickLauncherOpenPalette" soh_ql_open_palette)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "void QuickLauncherClose" soh_ql_close)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "bool QuickLauncherIsOpen" soh_ql_is_open)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "bool QuickLauncherFeedKey" soh_ql_feed_key)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "bool QuickLauncherFeedChar" soh_ql_feed_char)
+host_kernel_function(shell_overlay_handover drivers/video/quick_launcher.cpp "QuickLaunchAction QuickLauncherTakePendingAction" soh_ql_take_pending)
+host_kernel_function_optional(shell_overlay_handover drivers/video/quick_launcher.cpp "void QuickLauncherResetForLogout" soh_ql_reset_for_logout)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "void AeroStartMenuOpen" soh_as_open)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "void AeroStartMenuClose" soh_as_close)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "bool AeroStartMenuIsOpen" soh_as_is_open)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "bool AeroStartMenuFeedKey" soh_as_feed_key)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "bool AeroStartMenuFeedChar" soh_as_feed_char)
+host_kernel_function(shell_overlay_handover drivers/video/aero_start_menu.cpp "AeroStartAction AeroStartMenuTakePendingAction" soh_as_take_pending)
+host_kernel_function_optional(shell_overlay_handover drivers/video/aero_start_menu.cpp "void AeroStartMenuResetForLogout" soh_as_reset_for_logout)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetSyncOpen" soh_ds_sync_open)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetAfterInput" soh_ds_after_input)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetStartMenuOpen" soh_ds_open)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetStartMenuClose" soh_ds_close)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "bool DuetStartMenuIsOpen" soh_ds_is_open)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "bool DuetStartMenuFeedKey" soh_ds_feed_key)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "bool DuetStartMenuFeedChar" soh_ds_feed_char)
+host_kernel_function(shell_overlay_handover drivers/video/duet_start_menu.cpp "QuickLaunchAction DuetStartMenuTakePendingAction" soh_ds_take_pending)
+host_kernel_function_optional(shell_overlay_handover drivers/video/duet_start_menu.cpp "void DuetStartMenuResetForLogout" soh_ds_reset_for_logout)
+host_kernel_function(shell_overlay_handover core/boot_tasks.cpp "void CloseOverlaysForQuickLauncher" soh_close_overlays)
+host_kernel_function_optional(shell_overlay_handover core/boot_tasks.cpp "void ShellOverlaysCloseForGate" soh_overlays_close_for_gate)
+host_kernel_function(shell_overlay_handover security/login.cpp "void LoginActiveStore" soh_login_active_store)
+host_kernel_function(shell_overlay_handover security/login.cpp "void ClearField" soh_login_clear_field)
+host_kernel_function(shell_overlay_handover security/login.cpp "void LoginStart" soh_login_start)
+fuvm_extract_span(shell_overlay_handover security/login.cpp "struct DesktopScrubHook\n{" "\n};" soh_scrub_hook_struct)
+fuvm_extract_span(shell_overlay_handover security/login.cpp "constexpr DesktopScrubHook kDesktopScrubHooks[] = {" "\n};" soh_scrub_hook_table)
+host_kernel_function(shell_overlay_handover security/login.cpp "void ScrubDesktopAppState" soh_scrub_app_state)
+
 # fx-shell: static guard that the kernel still calls the pieces above (start routing and its input line, popup, dock,
 # stats, wallpaper, the shared overlay predicate, FilesOpenPath). Runs without a build.
 add_test(NAME shell_first_impression_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-shell-first-impression-contract.py")

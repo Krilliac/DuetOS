@@ -222,11 +222,12 @@ def main() -> int:
             "boot_tasks.cpp: pointer motion still reaches a PE window under an open shell overlay",
         )
 
-    # The search field promises only what the catalog finds: apps, windows,
-    # settings and the fixed paths. There is no file-name search.
+    # The search field promises only what the catalog finds. It may say
+    # "files" exactly when the menu reads the main drive's name index.
+    promises_files = re.search(r'"[^"\n]*Search[^"\n]*\bfiles?\b[^"\n]*"', duet, re.I) is not None
     need(
-        re.search(r'"[^"\n]*Search[^"\n]*\bfiles?\b[^"\n]*"', duet, re.I) is None,
-        "duet_start_menu.cpp: the search prompt promises a file search the menu does not have",
+        promises_files == ("DriveIndexPublished()" in duet),
+        "duet_start_menu.cpp: the search prompt and the file-name index disagree (one without the other)",
     )
     need(re.search(r'"Search apps[^"\n]*"', duet) is not None, "duet_start_menu.cpp: no search prompt found (check ran on nothing)")
 
@@ -242,6 +243,69 @@ def main() -> int:
 
     need("FilesOpenPath(act.label)" in case_body(boot, "case QuickLaunchCommand::OpenPath:"), "boot_tasks.cpp: a chosen path does not navigate Files (Quick Launcher / Duet start menu)")
     need("FilesOpenPath(act.path)" in case_body(boot, "case AeroStartActionKind::OpenPath:"), "boot_tasks.cpp: a chosen path does not navigate Files (Aero start menu)")
+
+    # --- 7. second review --------------------------------------------------
+    login = code("kernel/security/login.cpp")
+    launcher = code("kernel/drivers/video/quick_launcher.cpp")
+    index_h = code("kernel/drivers/video/quick_launcher_index.h")
+
+    # A user switch: the overlays that take typed text are session state.
+    # The handover scrub resets each one and the boot self-test pins the
+    # rows; the gate closes every overlay when it comes up. Behaviour:
+    # tests/host/test_shell_overlay_handover.cpp.
+    table = re.search(r"kDesktopScrubHooks\[\] = \{(.*?)\n\};", login, re.S)
+    need(table is not None, "login.cpp: kDesktopScrubHooks not found")
+    selftest = function_body(login, "void LoginDesktopScrubSelfTest(") or ""
+    for row, hook in (
+        ("start-menu", "DuetStartMenuResetForLogout"),
+        ("quick-launcher", "QuickLauncherResetForLogout"),
+        ("aero-start", "AeroStartMenuResetForLogout"),
+    ):
+        need(
+            table is not None and f'"{row}"' in table.group(1) and hook in table.group(1),
+            f"login.cpp: kDesktopScrubHooks has no {row} row ({hook})",
+        )
+        need(f'"{row}"' in selftest, f"login.cpp: LoginDesktopScrubSelfTest does not pin the {row} row")
+    need(
+        "ShellOverlaysCloseForGate();" in (function_body(login, "void LoginStart(") or ""),
+        "login.cpp: LoginStart leaves the shell overlays open behind the gate",
+    )
+    gate_close = function_body(boot, "void ShellOverlaysCloseForGate(") or ""
+    need(
+        "CloseOverlaysForQuickLauncher();" in gate_close and "QuickLauncherClose();" in gate_close,
+        "boot_tasks.cpp: ShellOverlaysCloseForGate does not close every overlay",
+    )
+
+    # File names: the 1 Hz ticker walks the main drive off the compositor
+    # lock, and both search overlays read the published index. No folder is
+    # named in the catalog itself.
+    ticker = function_body(boot, "void UiTickerTask(") or ""
+    need("DriveIndexRefresh();" in ticker, "boot_tasks.cpp: the UI ticker does not refresh the drive name index")
+    need("DriveIndexPublished()" in launcher, "quick_launcher.cpp: the Quick Launcher does not read the drive name index")
+    need("kCommandPalettePaths" not in index_h, "quick_launcher_index.h: the fixed /duetfs folder list is back")
+
+    # One helper decides which hidden windows count as minimized.
+    for rel, src in (("duet_start_menu.cpp", duet), ("quick_launcher.cpp", launcher)):
+        need("QuickLaunchListsWindow(" in src, f"{rel}: hidden boot windows are listed as minimized")
+
+    # Files says what happened to a chosen path; the Aero executor used to
+    # drop the result and show the path as if it had opened.
+    aero_open = case_body(boot, "case AeroStartActionKind::OpenPath:")
+    need("NotifyShow(" not in aero_open, "boot_tasks.cpp: the Aero start menu toasts a path whatever Files did with it")
+
+    # The Aero snap grid stands down under any shell overlay.
+    snap = re.search(r"snap_grid_hover_enabled\s*&&([^{};]*)\)\s*\{", boot)
+    need(snap is not None, "boot_tasks.cpp: the snap-grid hover guard was not found (check ran on nothing)")
+    if snap is not None:
+        need(
+            "!duetos::drivers::video::ShellOverlayIsOpen()" in snap.group(1),
+            "boot_tasks.cpp: the snap grid can pop under an open start menu",
+        )
+
+    # The dock's CPU figure is formatted like the memory one ("7%", not
+    # "07%"; the hand-rolled two digits also broke at 100).
+    need("FormatPercent(cpu_txt" in taskbar, "taskbar.cpp: the CPU figure is not formatted with FormatPercent")
+    need("cpu_pct / 10" not in taskbar, "taskbar.cpp: the CPU figure is built digit by digit again")
 
     # A menu row shows a chord only when the chord does what the row does:
     # action 2 cycles the active window, Alt+Tab opens the HUD.
