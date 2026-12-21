@@ -16,21 +16,25 @@
 // Writable regions are validated as disjoint from descriptors and
 // inputs.
 
+use core::cell::{Cell, RefCell};
 use core::ffi::{c_uchar, c_uint, c_void};
-use core::mem::{align_of, size_of};
+use core::mem::{align_of, size_of, ManuallyDrop};
+use core::ops::Deref;
 
-use crate::block_dev::{BlockDevice, BlockResult, ExternBlockDevice, ExternBlockDeviceOps};
+use crate::block_dev::{BlockBuf, BlockDevice, BlockError, BlockResult, ExternBlockDevice, ExternBlockDeviceOps};
 use crate::compress;
+use crate::crc32::crc32;
 use crate::crypto;
 use crate::format::{
     BLOCK_SIZE, CRC_ENTRIES_PER_BLOCK, ENCRYPTED_AES_XTS_256, ENCRYPTED_NO, MAX_TOTAL_BLOCKS, MIN_TOTAL_BLOCKS,
     NAME_MAX, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_UNUSED, NODE_MODE_PERM_MASK, ROOT_NODE_ID, SALT_BYTES,
     SUPERBLOCK_LBA, SYMLINK_TARGET_MAX, XATTR_NAME_MAX, XATTR_VALUE_MAX,
 };
-use crate::fs::{read_validated_superblock, Fs, FsError};
+use crate::fs::{read_validated_superblock, Fs, FsError, FsResult};
 use crate::journal::{self, ReplayView};
 use crate::meta_lock::MetaLockGuard;
 use crate::mkfs;
+use crate::mount_cache::{self, BlockCache, Kept, MediumKey, Mount};
 use crate::path::split_parent_and_name;
 use crate::snapshot;
 
@@ -263,10 +267,29 @@ unsafe fn ffi_write_optional<T: Copy>(out: *mut T, value: T) -> bool {
 // with respect to every other FFI call. `Fs` values are declared after
 // the device, so they drop (and finish any write-back) before the lock.
 unsafe fn make_dev(desc: *const DuetFsDevice) -> Option<FfiDev> {
-    match unsafe { make_dev_or_refused(desc, true) } {
+    match unsafe { make_dev_or_refused(desc, DevUse::Mount) } {
         DevOpen::Ready(dev) => Some(dev),
         DevOpen::BadDescriptor | DevOpen::LockRefused => None,
     }
+}
+
+/// `make_dev` for the calls that work on the medium itself (format, fsck,
+/// snapshots, journal, raw reads): any kept mount state is dropped first and
+/// none is left behind.
+unsafe fn make_raw_dev(desc: *const DuetFsDevice) -> Option<FfiDev> {
+    match unsafe { make_dev_or_refused(desc, DevUse::Raw) } {
+        DevOpen::Ready(dev) => Some(dev),
+        DevOpen::BadDescriptor | DevOpen::LockRefused => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DevUse {
+    /// `open_fs` follows: kept mount state may be used and left.
+    Mount,
+    Raw,
+    /// Superblock only: no overlay, and kept state stays where it is.
+    Probe,
 }
 
 enum DevOpen {
@@ -278,10 +301,12 @@ enum DevOpen {
 
 /// make_dev, telling a refused lock apart from a bad descriptor (probe
 /// must not report a real volume as "not DuetFS" just because it could
-/// not look). `replay_overlay` = wrap the device in `ReplayView::new` (on
-/// a read-only device it reads the journal and overlays a committed txn);
-/// false = `ReplayView::passthrough` (no journal reads, no allocation).
-unsafe fn make_dev_or_refused(desc: *const DuetFsDevice, replay_overlay: bool) -> DevOpen {
+/// not look). The device is wrapped in `ReplayView::new` (on a read-only
+/// device it reads the journal and overlays a committed txn), except for a
+/// probe and for a call that found kept state (only kept when there was
+/// nothing to overlay): those use `ReplayView::passthrough` (no journal
+/// reads, no allocation).
+unsafe fn make_dev_or_refused(desc: *const DuetFsDevice, dev_use: DevUse) -> DevOpen {
     if ffi_range(desc, 1).is_none() {
         return DevOpen::BadDescriptor;
     }
@@ -296,28 +321,130 @@ unsafe fn make_dev_or_refused(desc: *const DuetFsDevice, replay_overlay: bool) -
         },
         read_only: d.read_only != 0,
     };
+    let key = MediumKey {
+        cache_id: d.cache_id,
+        block_count: d.block_count,
+        read_only: d.read_only != 0,
+    };
     // A refused lock (caller in a critical section) fails the call closed.
     // The ReplayView is built under the lock: on a read-only device it
     // reads the journal to overlay a committed-but-unapplied txn.
-    match MetaLockGuard::acquire() {
-        Some(meta) => DevOpen::Ready(FfiDev {
-            _meta: meta,
-            dev: if replay_overlay {
-                ReplayView::new(dev)
-            } else {
-                ReplayView::passthrough(dev)
-            },
-        }),
-        None => DevOpen::LockRefused,
+    let Some(meta) = MetaLockGuard::acquire() else {
+        return DevOpen::LockRefused;
+    };
+    let (mut ticket, mut kept) = (None, None);
+    if key.cache_id != 0 && dev_use != DevUse::Probe {
+        let (t, k) = mount_cache::take(&meta, key);
+        ticket = Some(t);
+        kept = k.filter(|_| dev_use == DevUse::Mount);
     }
+    let overlay = kept.is_none() && dev_use != DevUse::Probe;
+    let (resume, blocks) = match kept {
+        Some(k) => (Some(k.mount), k.blocks),
+        None => (None, BlockCache::new()),
+    };
+    DevOpen::Ready(FfiDev {
+        dev: if overlay {
+            ReplayView::new(dev)
+        } else {
+            ReplayView::passthrough(dev)
+        },
+        key,
+        ticket,
+        resume,
+        keep: None,
+        blocks: RefCell::new(blocks),
+        cacheable: None,
+        sb_crc: Cell::new(None),
+        sb_unchecked: false,
+        wrong_volume: false,
+        wrote: false,
+        failed: Cell::new(false),
+        _meta: meta,
+    })
 }
 
 /// Device of one FFI call plus its hold of the metadata lock. Owned by
-/// the FFI function's stack frame; never retained across calls. Field
-/// order matters: `dev` (and its overlay) drops before `_meta` releases.
+/// the FFI function's stack frame; never retained across calls. Dropping it
+/// hands the mount state on (or drops it) and then releases the lock: `Drop`
+/// runs before the fields drop, and `_meta` is the last field.
 struct FfiDev {
     dev: ReplayView<ExternBlockDevice>,
+    key: MediumKey,
+    /// Set when this call emptied the state slot (mount_cache.rs).
+    ticket: Option<u64>,
+    /// Kept state found for this medium, until `open_fs` uses it.
+    resume: Option<Mount>,
+    /// State to keep, set only when an `OpenFs` ended cleanly.
+    keep: Option<Mount>,
+    blocks: RefCell<BlockCache>,
+    /// Node-table range and first data block of the mounted volume: only
+    /// those blocks go through `blocks`. `None` = cache nothing.
+    cacheable: Option<(core::ops::Range<u32>, u32)>,
+    /// CRC of the superblock block last read or written.
+    sb_crc: Cell<Option<u32>>,
+    /// Running on kept state: compare the superblock before the first write.
+    sb_unchecked: bool,
+    /// That comparison failed: refuse every write of this call.
+    wrong_volume: bool,
+    wrote: bool,
+    /// A device call failed. Its effect on the medium is unknown, so nothing
+    /// is served from memory from here on, or kept.
+    failed: Cell<bool>,
     _meta: MetaLockGuard,
+}
+
+impl FfiDev {
+    fn is_cacheable(&self, lba: u32) -> bool {
+        !self.failed.get()
+            && self
+                .cacheable
+                .as_ref()
+                .is_some_and(|(nodes, data_lba)| nodes.contains(&lba) || lba >= *data_lba)
+    }
+
+    fn note(&self, r: BlockResult<()>) -> BlockResult<()> {
+        if r.is_err() {
+            self.failed.set(true);
+            self.blocks.borrow_mut().clear();
+        }
+        r
+    }
+
+    /// The superblock on the device is still the one this call's kept state
+    /// was validated against.
+    fn is_same_volume(&self) -> bool {
+        let want = self.sb_crc.get();
+        let Ok(mut sb) = BlockBuf::new_zeroed() else {
+            return false;
+        };
+        self.note(self.dev.read_block(SUPERBLOCK_LBA, &mut *sb)).is_ok() && want == Some(crc32(&*sb))
+    }
+
+    /// The probe found no volume here: forget any state kept for it.
+    fn forget_kept(&self) {
+        if self.key.cache_id != 0 {
+            let (ticket, _) = mount_cache::take(&self._meta, self.key);
+            mount_cache::put(&self._meta, ticket, None);
+        }
+    }
+}
+
+impl Drop for FfiDev {
+    fn drop(&mut self) {
+        let Some(ticket) = self.ticket else {
+            return;
+        };
+        let failed = self.failed.get();
+        let key = self.key;
+        let blocks = core::mem::replace(self.blocks.get_mut(), BlockCache::new());
+        let kept = self
+            .keep
+            .take()
+            .filter(|_| !failed)
+            .map(|mount| Kept { key, mount, blocks });
+        mount_cache::put(&self._meta, ticket, kept);
+    }
 }
 
 impl BlockDevice for FfiDev {
@@ -330,15 +457,120 @@ impl BlockDevice for FfiDev {
     }
 
     fn read_block(&self, lba: u32, dst: &mut [u8]) -> BlockResult<()> {
-        self.dev.read_block(lba, dst)
+        let cacheable = self.is_cacheable(lba);
+        if cacheable && self.blocks.borrow_mut().read(lba, dst) {
+            return Ok(());
+        }
+        self.note(self.dev.read_block(lba, dst))?;
+        if cacheable {
+            self.blocks.borrow_mut().insert(lba, dst);
+        } else if lba == SUPERBLOCK_LBA && self.ticket.is_some() {
+            self.sb_crc.set(Some(crc32(dst)));
+        }
+        Ok(())
     }
 
     fn write_block(&mut self, lba: u32, src: &[u8]) -> BlockResult<()> {
-        self.dev.write_block(lba, src)
+        if self.sb_unchecked {
+            self.sb_unchecked = false;
+            self.wrong_volume = !self.is_same_volume();
+        }
+        if self.wrong_volume {
+            self.failed.set(true);
+            return Err(BlockError::Io);
+        }
+        self.wrote = true;
+        let r = self.dev.write_block(lba, src);
+        self.note(r)?;
+        self.blocks.borrow_mut().wrote(lba, src);
+        if lba == SUPERBLOCK_LBA && self.ticket.is_some() {
+            self.sb_crc.set(Some(crc32(src)));
+        }
+        Ok(())
     }
 
     fn flush(&mut self) -> BlockResult<()> {
-        self.dev.flush()
+        let r = self.dev.flush();
+        self.note(r)
+    }
+}
+
+/// The volume mounted for one FFI call: a full `Fs::open`, or the state an
+/// earlier call left for the same medium. Reads go through `Deref`; the only
+/// way to a `&mut Fs` is `mutate`, so no change can escape the check in
+/// `drop` that decides whether the state may be kept.
+struct OpenFs<'d> {
+    fs: ManuallyDrop<Fs<'d, FfiDev>>,
+    mutated: bool,
+    /// A change failed after it had started to write.
+    broken: bool,
+}
+
+fn open_fs(dev: &mut FfiDev) -> FsResult<OpenFs<'_>> {
+    let fs = match dev.resume.take() {
+        Some(mount) => {
+            dev.sb_crc.set(Some(mount.sb_block_crc));
+            dev.sb_unchecked = true;
+            Fs::resume(dev, mount)
+        }
+        None => Fs::open(dev)?,
+    };
+    if fs.dev.ticket.is_some() {
+        let nodes = fs.layout.node_table_lba;
+        fs.dev.cacheable = Some((nodes..nodes + fs.layout.node_table_blocks, fs.layout.data_lba));
+    }
+    Ok(OpenFs {
+        fs: ManuallyDrop::new(fs),
+        mutated: false,
+        broken: false,
+    })
+}
+
+impl<'d> OpenFs<'d> {
+    /// Run one change of the volume.
+    fn mutate<T>(&mut self, op: impl FnOnce(&mut Fs<'d, FfiDev>) -> FsResult<T>) -> FsResult<T> {
+        self.mutated = true;
+        let r = op(&mut self.fs);
+        self.broken |= r.is_err() && self.fs.dev.wrote;
+        r
+    }
+}
+
+impl<'d> Deref for OpenFs<'d> {
+    type Target = Fs<'d, FfiDev>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.fs
+    }
+}
+
+impl Drop for OpenFs<'_> {
+    fn drop(&mut self) {
+        // SAFETY: taken once, here; nothing uses `self.fs` after a drop.
+        let fs = unsafe { ManuallyDrop::take(&mut self.fs) };
+        let clean = !self.broken && (!self.mutated || fs.matches_device());
+        let Fs {
+            dev,
+            sb,
+            layout,
+            bitmap,
+            crc_table,
+            next_txn_id,
+            ..
+        } = fs;
+        // With a journal overlay the state describes the overlaid volume,
+        // not the medium the next call would read.
+        if dev.ticket.is_none() || !clean || dev.dev.overlaid_blocks() != 0 {
+            return;
+        }
+        dev.keep = dev.sb_crc.get().map(|sb_block_crc| Mount {
+            sb,
+            layout,
+            bitmap,
+            crc_table,
+            next_txn_id,
+            sb_block_crc,
+        });
     }
 }
 
@@ -359,7 +591,7 @@ pub unsafe extern "C" fn duetfs_probe(desc: *const DuetFsDevice) -> c_uint {
     // No replay overlay: probe reads only the superblock, which no journal
     // txn may target (is_valid_journal_target), so the overlay could never
     // change its answer and would cost journal reads and heap blocks.
-    let dev = match unsafe { make_dev_or_refused(desc, false) } {
+    let dev = match unsafe { make_dev_or_refused(desc, DevUse::Probe) } {
         DevOpen::Ready(dev) => dev,
         DevOpen::BadDescriptor => return 0,
         DevOpen::LockRefused => return PROBE_REFUSED,
@@ -371,7 +603,11 @@ pub unsafe extern "C" fn duetfs_probe(desc: *const DuetFsDevice) -> c_uint {
     // DiskLayout consistency, and sb_crc32). Never call Fs::open here:
     // probing must stay read-only (no journal replay), zero-alloc (no
     // CrcTable Vec), and small-stack (no inline BitmapAllocator).
-    read_validated_superblock(&dev).is_ok() as c_uint
+    let is_volume = read_validated_superblock(&dev).is_ok();
+    if !is_volume {
+        dev.forget_kept();
+    }
+    is_volume as c_uint
 }
 
 /// # Safety
@@ -379,7 +615,7 @@ pub unsafe extern "C" fn duetfs_probe(desc: *const DuetFsDevice) -> c_uint {
 /// for the duration of the call; DuetFS never retains them after returning.
 #[no_mangle]
 pub unsafe extern "C" fn duetfs_mkfs(desc: *const DuetFsDevice) -> c_uint {
-    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+    let Some(mut dev) = (unsafe { make_raw_dev(desc) }) else {
         return STATUS_INVALID;
     };
     match mkfs::format(&mut dev) {
@@ -420,7 +656,7 @@ pub unsafe extern "C" fn duetfs_lookup(
     let Some(path_bytes) = (unsafe { cstr_to_slice(path, path_max, &path_scope) }) else {
         return STATUS_INVALID;
     };
-    let fs = match Fs::open(&mut dev) {
+    let fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -480,7 +716,7 @@ pub unsafe extern "C" fn duetfs_lookup_follow(
     let Some(path_bytes) = (unsafe { cstr_to_slice(path, path_max, &path_scope) }) else {
         return STATUS_INVALID;
     };
-    let fs = match Fs::open(&mut dev) {
+    let fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -529,7 +765,7 @@ pub unsafe extern "C" fn duetfs_read_file(
     let Some(mut dev) = (unsafe { make_dev(desc) }) else {
         return STATUS_INVALID;
     };
-    let fs = match Fs::open(&mut dev) {
+    let fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -594,7 +830,7 @@ pub unsafe extern "C" fn duetfs_readdir(
     let Some(mut dev) = (unsafe { make_dev(desc) }) else {
         return STATUS_INVALID;
     };
-    let fs = match Fs::open(&mut dev) {
+    let fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -658,7 +894,7 @@ pub unsafe extern "C" fn duetfs_write_at(
     let Some(mut dev) = (unsafe { make_dev(desc) }) else {
         return STATUS_INVALID;
     };
-    let mut fs = match Fs::open(&mut dev) {
+    let mut fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -673,7 +909,7 @@ pub unsafe extern "C" fn duetfs_write_at(
     {
         return STATUS_HOLE_TOO_LARGE;
     }
-    match fs.write_at(node_id, offset, buf) {
+    match fs.mutate(|fs| fs.write_at(node_id, offset, buf)) {
         Ok(n) => {
             if !unsafe { ffi_write_optional(out_written, n as usize) } {
                 return STATUS_INVALID;
@@ -714,7 +950,7 @@ pub unsafe extern "C" fn duetfs_write_at_no_hole(
     let Some(mut dev) = (unsafe { make_dev(desc) }) else {
         return STATUS_INVALID;
     };
-    let mut fs = match Fs::open(&mut dev) {
+    let mut fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -722,7 +958,7 @@ pub unsafe extern "C" fn duetfs_write_at_no_hole(
     let Some(buf) = (unsafe { ffi_slice(src as *const u8, src_max, &src_scope) }) else {
         return STATUS_INVALID;
     };
-    match fs.write_at_no_hole(node_id, offset, buf) {
+    match fs.mutate(|fs| fs.write_at_no_hole(node_id, offset, buf)) {
         Ok(n) => {
             if !unsafe { ffi_write_optional(out_written, n as usize) } {
                 return STATUS_INVALID;
@@ -758,7 +994,7 @@ pub unsafe extern "C" fn duetfs_write_in_place(
     let Some(mut dev) = (unsafe { make_dev(desc) }) else {
         return STATUS_INVALID;
     };
-    let mut fs = match Fs::open(&mut dev) {
+    let mut fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -766,7 +1002,7 @@ pub unsafe extern "C" fn duetfs_write_in_place(
     let Some(buf) = (unsafe { ffi_slice(src as *const u8, src_max, &src_scope) }) else {
         return STATUS_INVALID;
     };
-    match fs.write_in_place(node_id, offset, buf) {
+    match fs.mutate(|fs| fs.write_in_place(node_id, offset, buf)) {
         Ok(n) => {
             if !unsafe { ffi_write_optional(out_written, n as usize) } {
                 return STATUS_INVALID;
@@ -846,7 +1082,7 @@ unsafe fn create_path_inner(
     let Some((parent_path, name)) = split_parent_and_name(path_bytes) else {
         return STATUS_INVALID;
     };
-    let mut fs = match Fs::open(&mut dev) {
+    let mut fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -855,9 +1091,9 @@ unsafe fn create_path_inner(
         Err(e) => return err_to_status(e),
     };
     let res = match mode {
-        Some(m) => fs.create_with_mode(parent.node_id, name, kind, m),
-        None if kind == NODE_KIND_FILE => fs.create_file(parent.node_id, name),
-        None => fs.create_dir(parent.node_id, name),
+        Some(m) => fs.mutate(|fs| fs.create_with_mode(parent.node_id, name, kind, m)),
+        None if kind == NODE_KIND_FILE => fs.mutate(|fs| fs.create_file(parent.node_id, name)),
+        None => fs.mutate(|fs| fs.create_dir(parent.node_id, name)),
     };
     match res {
         Ok(id) => {
@@ -888,7 +1124,7 @@ pub unsafe extern "C" fn duetfs_node_mode(desc: *const DuetFsDevice, node_id: u3
     let Some(mut dev) = (unsafe { make_dev(desc) }) else {
         return STATUS_INVALID;
     };
-    let fs = match Fs::open(&mut dev) {
+    let fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -915,11 +1151,11 @@ pub unsafe extern "C" fn duetfs_set_mode(desc: *const DuetFsDevice, node_id: u32
     let Some(mut dev) = (unsafe { make_dev(desc) }) else {
         return STATUS_INVALID;
     };
-    let mut fs = match Fs::open(&mut dev) {
+    let mut fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
-    match fs.set_mode(node_id, mode) {
+    match fs.mutate(|fs| fs.set_mode(node_id, mode)) {
         Ok(()) => STATUS_OK,
         Err(e) => err_to_status(e),
     }
@@ -946,7 +1182,7 @@ pub unsafe extern "C" fn duetfs_set_mode_path(
     let Some(path_bytes) = (unsafe { cstr_to_slice(path, path_max, &path_scope) }) else {
         return STATUS_INVALID;
     };
-    let mut fs = match Fs::open(&mut dev) {
+    let mut fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -954,7 +1190,7 @@ pub unsafe extern "C" fn duetfs_set_mode_path(
         Ok(r) => r,
         Err(e) => return err_to_status(e),
     };
-    match fs.set_mode(target.node_id, mode) {
+    match fs.mutate(|fs| fs.set_mode(target.node_id, mode)) {
         Ok(()) => STATUS_OK,
         Err(e) => err_to_status(e),
     }
@@ -989,7 +1225,7 @@ pub unsafe extern "C" fn duetfs_update_mode_path(
     let Some(path_bytes) = (unsafe { cstr_to_slice(path, path_max, &path_scope) }) else {
         return STATUS_INVALID;
     };
-    let mut fs = match Fs::open(&mut dev) {
+    let mut fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -997,7 +1233,7 @@ pub unsafe extern "C" fn duetfs_update_mode_path(
         Ok(r) => r,
         Err(e) => return err_to_status(e),
     };
-    match fs.update_mode(target.node_id, clear_bits, set_bits) {
+    match fs.mutate(|fs| fs.update_mode(target.node_id, clear_bits, set_bits)) {
         Ok(()) => STATUS_OK,
         Err(e) => err_to_status(e),
     }
@@ -1022,7 +1258,7 @@ pub unsafe extern "C" fn duetfs_unlink_path(
     let Some((parent_path, name)) = split_parent_and_name(path_bytes) else {
         return STATUS_INVALID;
     };
-    let mut fs = match Fs::open(&mut dev) {
+    let mut fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -1030,7 +1266,7 @@ pub unsafe extern "C" fn duetfs_unlink_path(
         Ok(r) => r,
         Err(e) => return err_to_status(e),
     };
-    match fs.unlink(parent.node_id, name) {
+    match fs.mutate(|fs| fs.unlink(parent.node_id, name)) {
         Ok(()) => STATUS_OK,
         Err(e) => err_to_status(e),
     }
@@ -1058,7 +1294,7 @@ pub unsafe extern "C" fn duetfs_node_link_count(
     let Some(mut dev) = (unsafe { make_dev(desc) }) else {
         return STATUS_INVALID;
     };
-    let fs = match Fs::open(&mut dev) {
+    let fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -1096,7 +1332,7 @@ pub unsafe extern "C" fn duetfs_node_size(desc: *const DuetFsDevice, node_id: u3
     let Some(mut dev) = (unsafe { make_dev(desc) }) else {
         return STATUS_INVALID;
     };
-    let fs = match Fs::open(&mut dev) {
+    let fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -1122,11 +1358,11 @@ pub unsafe extern "C" fn duetfs_truncate(desc: *const DuetFsDevice, node_id: u32
     let Some(mut dev) = (unsafe { make_dev(desc) }) else {
         return STATUS_INVALID;
     };
-    let mut fs = match Fs::open(&mut dev) {
+    let mut fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
-    match fs.truncate(node_id, new_size) {
+    match fs.mutate(|fs| fs.truncate(node_id, new_size)) {
         Ok(()) => STATUS_OK,
         Err(e) => err_to_status(e),
     }
@@ -1166,7 +1402,7 @@ pub unsafe extern "C" fn duetfs_fsck(desc: *const DuetFsDevice, repair: u32, out
     {
         return STATUS_INVALID;
     }
-    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+    let Some(mut dev) = (unsafe { make_raw_dev(desc) }) else {
         return STATUS_INVALID;
     };
     let mut fs = match Fs::open_for_fsck(&mut dev) {
@@ -1232,7 +1468,7 @@ pub unsafe extern "C" fn duetfs_create_symlink(
     let Some((parent_path, name)) = split_parent_and_name(path_bytes) else {
         return STATUS_INVALID;
     };
-    let mut fs = match Fs::open(&mut dev) {
+    let mut fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -1240,7 +1476,7 @@ pub unsafe extern "C" fn duetfs_create_symlink(
         Ok(r) => r,
         Err(e) => return err_to_status(e),
     };
-    match fs.create_symlink(parent.node_id, name, target_bytes) {
+    match fs.mutate(|fs| fs.create_symlink(parent.node_id, name, target_bytes)) {
         Ok(id) => {
             if !unsafe { ffi_write_optional(out_node_id, id) } {
                 return STATUS_INVALID;
@@ -1280,7 +1516,7 @@ pub unsafe extern "C" fn duetfs_readlink(
     let Some(mut dev) = (unsafe { make_dev(desc) }) else {
         return STATUS_INVALID;
     };
-    let fs = match Fs::open(&mut dev) {
+    let fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -1327,7 +1563,7 @@ pub unsafe extern "C" fn duetfs_link(
     let Some((parent_path, name)) = split_parent_and_name(new_bytes) else {
         return STATUS_INVALID;
     };
-    let mut fs = match Fs::open(&mut dev) {
+    let mut fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -1339,7 +1575,7 @@ pub unsafe extern "C" fn duetfs_link(
         Ok(r) => r,
         Err(e) => return err_to_status(e),
     };
-    match fs.link(target.node_id, parent.node_id, name) {
+    match fs.mutate(|fs| fs.link(target.node_id, parent.node_id, name)) {
         Ok(()) => STATUS_OK,
         Err(e) => err_to_status(e),
     }
@@ -1405,7 +1641,7 @@ unsafe fn rename_paths(
     let Some((new_parent_path, new_name)) = split_parent_and_name(new_bytes) else {
         return STATUS_INVALID;
     };
-    let mut fs = match Fs::open(&mut dev) {
+    let mut fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -1418,9 +1654,9 @@ unsafe fn rename_paths(
         Err(e) => return err_to_status(e),
     };
     let res = if noreplace {
-        fs.rename_noreplace(old_parent.node_id, old_name, new_parent.node_id, new_name)
+        fs.mutate(|fs| fs.rename_noreplace(old_parent.node_id, old_name, new_parent.node_id, new_name))
     } else {
-        fs.rename(old_parent.node_id, old_name, new_parent.node_id, new_name)
+        fs.mutate(|fs| fs.rename(old_parent.node_id, old_name, new_parent.node_id, new_name))
     };
     match res {
         Ok(()) => STATUS_OK,
@@ -1453,7 +1689,7 @@ pub unsafe extern "C" fn duetfs_block_read(desc: *const DuetFsDevice, lba: u32, 
     if !ffi_output_ranges_disjoint(&[ffi_range(desc, 1), ffi_range(dst, BLOCK_SIZE)]) {
         return STATUS_INVALID;
     }
-    let Some(dev) = (unsafe { make_dev(desc) }) else {
+    let Some(dev) = (unsafe { make_raw_dev(desc) }) else {
         return STATUS_INVALID;
     };
     if lba >= dev.block_count() {
@@ -1482,7 +1718,7 @@ pub unsafe extern "C" fn duetfs_journal_apply(
     target_lba: u32,
     payload: *const u8,
 ) -> c_uint {
-    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+    let Some(mut dev) = (unsafe { make_raw_dev(desc) }) else {
         return STATUS_INVALID;
     };
     let payload_scope = ();
@@ -1520,7 +1756,7 @@ pub unsafe extern "C" fn duetfs_journal_inject_for_test(
     target_lba: u32,
     payload: *const u8,
 ) -> c_uint {
-    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+    let Some(mut dev) = (unsafe { make_raw_dev(desc) }) else {
         return STATUS_INVALID;
     };
     let payload_scope = ();
@@ -1547,7 +1783,7 @@ pub unsafe extern "C" fn duetfs_journal_inject_for_test(
 /// for the duration of the call; DuetFS never retains them after returning.
 #[no_mangle]
 pub unsafe extern "C" fn duetfs_journal_state(desc: *const DuetFsDevice) -> c_uint {
-    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+    let Some(mut dev) = (unsafe { make_raw_dev(desc) }) else {
         return c_uint::MAX;
     };
     let layout = match read_validated_superblock(&dev) {
@@ -1706,7 +1942,7 @@ pub unsafe extern "C" fn duetfs_mkfs_encrypted(
     if salt_len != SALT_BYTES || !crypto::argon2id_params_valid(m_cost_kib, t_cost, p_cost) {
         return STATUS_INVALID;
     }
-    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+    let Some(mut dev) = (unsafe { make_raw_dev(desc) }) else {
         return STATUS_INVALID;
     };
     let mut salt_arr = [0u8; SALT_BYTES];
@@ -1872,7 +2108,7 @@ pub unsafe extern "C" fn duetfs_lz4_compress_bound(n: usize) -> usize {
 /// for the duration of the call; DuetFS never retains them after returning.
 #[no_mangle]
 pub unsafe extern "C" fn duetfs_snapshot_create(desc: *const DuetFsDevice, ts_ns: u64) -> c_uint {
-    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+    let Some(mut dev) = (unsafe { make_raw_dev(desc) }) else {
         return STATUS_INVALID;
     };
     match snapshot::create(&mut dev, ts_ns) {
@@ -1890,7 +2126,7 @@ pub unsafe extern "C" fn duetfs_snapshot_create(desc: *const DuetFsDevice, ts_ns
 /// for the duration of the call; DuetFS never retains them after returning.
 #[no_mangle]
 pub unsafe extern "C" fn duetfs_snapshot_restore(desc: *const DuetFsDevice) -> c_uint {
-    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+    let Some(mut dev) = (unsafe { make_raw_dev(desc) }) else {
         return STATUS_INVALID;
     };
     match snapshot::restore(&mut dev) {
@@ -1933,7 +2169,7 @@ pub unsafe extern "C" fn duetfs_xattr_set(
     let Some(path_bytes) = (unsafe { cstr_to_slice(path, path_max, &path_scope) }) else {
         return STATUS_INVALID;
     };
-    let mut fs = match Fs::open(&mut dev) {
+    let mut fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -1949,7 +2185,7 @@ pub unsafe extern "C" fn duetfs_xattr_set(
     let Some(value_bytes) = (unsafe { ffi_slice(value, value_len, &value_scope) }) else {
         return STATUS_INVALID;
     };
-    match fs.xattr_set(target.node_id, name_bytes, value_bytes) {
+    match fs.mutate(|fs| fs.xattr_set(target.node_id, name_bytes, value_bytes)) {
         Ok(()) => STATUS_OK,
         Err(e) => err_to_status(e),
     }
@@ -1997,7 +2233,7 @@ pub unsafe extern "C" fn duetfs_xattr_get(
     let Some(path_bytes) = (unsafe { cstr_to_slice(path, path_max, &path_scope) }) else {
         return STATUS_INVALID;
     };
-    let fs = match Fs::open(&mut dev) {
+    let fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -2058,7 +2294,7 @@ pub unsafe extern "C" fn duetfs_xattr_list(
     let Some(path_bytes) = (unsafe { cstr_to_slice(path, path_max, &path_scope) }) else {
         return STATUS_INVALID;
     };
-    let fs = match Fs::open(&mut dev) {
+    let fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -2105,7 +2341,7 @@ pub unsafe extern "C" fn duetfs_xattr_remove(
     let Some(path_bytes) = (unsafe { cstr_to_slice(path, path_max, &path_scope) }) else {
         return STATUS_INVALID;
     };
-    let mut fs = match Fs::open(&mut dev) {
+    let mut fs = match open_fs(&mut dev) {
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
@@ -2117,7 +2353,7 @@ pub unsafe extern "C" fn duetfs_xattr_remove(
     let Some(name_bytes) = (unsafe { ffi_slice(name, name_len, &name_scope) }) else {
         return STATUS_INVALID;
     };
-    match fs.xattr_remove(target.node_id, name_bytes) {
+    match fs.mutate(|fs| fs.xattr_remove(target.node_id, name_bytes)) {
         Ok(()) => STATUS_OK,
         Err(e) => err_to_status(e),
     }
@@ -2130,7 +2366,7 @@ pub unsafe extern "C" fn duetfs_xattr_remove(
 /// for the duration of the call; DuetFS never retains them after returning.
 #[no_mangle]
 pub unsafe extern "C" fn duetfs_snapshot_present(desc: *const DuetFsDevice) -> c_uint {
-    let Some(dev) = (unsafe { make_dev(desc) }) else {
+    let Some(dev) = (unsafe { make_raw_dev(desc) }) else {
         return c_uint::MAX;
     };
     let mut block = [0u8; BLOCK_SIZE];
@@ -2176,7 +2412,7 @@ pub unsafe extern "C" fn duetfs_read_encryption_meta(
     ]) {
         return STATUS_INVALID;
     }
-    let Some(dev) = (unsafe { make_dev(desc) }) else {
+    let Some(dev) = (unsafe { make_raw_dev(desc) }) else {
         return STATUS_INVALID;
     };
     if salt_buf_len < SALT_BYTES {

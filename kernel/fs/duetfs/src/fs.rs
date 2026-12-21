@@ -23,6 +23,7 @@ use crate::format::{
     SNAPSHOT_RESTORING, SUPERBLOCK_LBA, SYMLINK_TARGET_MAX, VERSION,
 };
 use crate::journal;
+use crate::mount_cache::Mount;
 
 // Invariant relied upon by `commit_node_and_bitmap`: BITMAP_LBA and every
 // node-table block always fall inside CRC-table block 0 (LBAs 0..1023),
@@ -412,6 +413,34 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             bitmap_corrupt,
             fold: None,
         })
+    }
+
+    /// Mount from state an earlier `Fs` on this medium left (mount_cache.rs)
+    /// instead of reading it again.
+    pub(crate) fn resume(dev: &'d mut D, mount: Mount) -> Self {
+        Self {
+            dev,
+            sb: mount.sb,
+            layout: mount.layout,
+            bitmap: mount.bitmap,
+            crc_table: mount.crc_table,
+            next_txn_id: mount.next_txn_id,
+            meta_stale: false,
+            bitmap_corrupt: false,
+            fold: None,
+        }
+    }
+
+    /// True when the in-memory metadata is what the device holds, as far as
+    /// memory can tell: nothing dirty, stale or armed, and the bitmap is the
+    /// one its committed CRC describes (an allocation that was refused
+    /// halfway and marked clean would differ).
+    pub(crate) fn matches_device(&self) -> bool {
+        !self.meta_stale
+            && !self.bitmap_corrupt
+            && self.fold.is_none()
+            && self.crc_table.dirty_count() == 0
+            && self.crc_table.get(BITMAP_LBA) == Some(crc32(self.bitmap.as_bytes()))
     }
 
     /// Number of nodes armed to ride in directory `dir_id`'s next commit.

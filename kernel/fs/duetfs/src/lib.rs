@@ -39,6 +39,7 @@ mod journal;
 mod kheap_alloc;
 mod meta_lock;
 mod mkfs;
+mod mount_cache;
 mod ops;
 mod ops_dir;
 mod path;

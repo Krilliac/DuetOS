@@ -433,7 +433,6 @@ impl<D: BlockDevice> ReplayView<D> {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(crate) fn overlaid_blocks(&self) -> usize {
         self.overlay.len()
     }

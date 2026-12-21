@@ -195,7 +195,9 @@ fn view(blocks: &[Block]) -> Vec<(String, Vec<u8>)> {
 }
 
 fn pattern(len: usize, salt: u8) -> Vec<u8> {
-    (0..len).map(|i| (i as u8).wrapping_mul(31) ^ (i >> 8) as u8 ^ salt).collect()
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31) ^ (i >> 8) as u8 ^ salt)
+        .collect()
 }
 
 #[test]
@@ -254,7 +256,15 @@ fn random_mix(m: &Medium, cache_id: u64) -> Vec<(u32, u32, u32, u32)> {
             7 => unsafe { duetfs_link(&d, a.as_ptr(), a.len(), b.as_ptr(), b.len()) },
             8 if step % 2 == 0 => unsafe {
                 let name = b"user.k";
-                duetfs_xattr_set(&d, a.as_ptr(), a.len(), name.as_ptr(), name.len(), data.as_ptr(), 100.min(data.len()))
+                duetfs_xattr_set(
+                    &d,
+                    a.as_ptr(),
+                    a.len(),
+                    name.as_ptr(),
+                    name.len(),
+                    data.as_ptr(),
+                    100.min(data.len()),
+                )
             },
             _ => unsafe { duetfs_set_mode_path(&d, a.as_ptr(), a.len(), step & 0o777) },
         };
@@ -321,7 +331,10 @@ fn a_new_identity_format_fsck_and_restore_drop_the_state() {
     let target = {
         let blocks = m.blocks.borrow();
         let want = pattern(5000, 9);
-        blocks.iter().position(|blk| blk[..] == want[..BLOCK_SIZE]).expect("data block")
+        blocks
+            .iter()
+            .position(|blk| blk[..] == want[..BLOCK_SIZE])
+            .expect("data block")
     };
     m.blocks.borrow_mut()[target][7] ^= 0xFF;
     let mut rep = DuetFsFsckReport::default();
@@ -377,7 +390,11 @@ fn a_failed_transaction_drops_the_state_at_every_failure_point() {
                 }
             }
             // And a later write commits on top of the medium's real state.
-            assert_eq!(create(&d, "/after", NODE_KIND_FILE).0, STATUS_OK, "{what}, budget {budget}");
+            assert_eq!(
+                create(&d, "/after", NODE_KIND_FILE).0,
+                STATUS_OK,
+                "{what}, budget {budget}"
+            );
             assert!(view(&m.blocks.borrow()).iter().any(|(n, _)| n == "after"));
             points += 1;
             if st == STATUS_OK && !exhausted {
@@ -413,6 +430,12 @@ fn a_read_only_device_keeps_its_journal_overlay() {
         let mut fs = Fs::open(&mut dev).expect("open");
         let id = fs.create_file(ROOT_NODE_ID, b"f").expect("create");
         fs.write_at(id, 0, &[0x11; BLOCK_SIZE]).expect("write");
+        for i in 0..40u8 {
+            let other = fs
+                .create_file(ROOT_NODE_ID, std::format!("o{i}").as_bytes())
+                .expect("create");
+            fs.write_at(other, 0, &[i; 64]).expect("write");
+        }
         (id, fs.layout, fs.read_node(id).expect("node").extents[0].block)
     };
     // A committed, unapplied txn that rewrites the node block with itself and
@@ -436,6 +459,15 @@ fn a_read_only_device_keeps_its_journal_overlay() {
             STATUS_OK
         );
         assert_eq!((n, buf[0]), (BLOCK_SIZE, 0x11));
+        // Read enough blocks through other node-table blocks to push the
+        // overlaid one out of any block cache.
+        for node in 16..40 {
+            assert_eq!(
+                unsafe { duetfs_read_file(&d, node, 0, buf.as_mut_ptr().cast(), 64, &mut n) },
+                STATUS_OK
+            );
+            assert_eq!(n, 64);
+        }
     }
     assert_eq!(m.writes.get(), 0);
     assert_eq!(m.blocks.borrow()[lba as usize][0], 0x11);
@@ -490,13 +522,20 @@ fn every_write_log_prefix_shows_the_old_or_the_new_state() {
         let got = view(&img);
         let old = &states[op].1;
         let new = &states[(op + 1).min(states.len() - 1)].1;
-        assert!(got == *old || got == *new, "cut after write {n} of {}: mixed state", log.len());
+        assert!(
+            got == *old || got == *new,
+            "cut after write {n} of {}: mixed state",
+            log.len()
+        );
         if got == *old {
             old_seen += 1;
         } else {
             new_seen += 1;
         }
     }
-    std::println!("duetfs: {} power-cut points, {old_seen} old, {new_seen} new", log.len() + 1);
+    std::println!(
+        "duetfs: {} power-cut points, {old_seen} old, {new_seen} new",
+        log.len() + 1
+    );
     assert!(old_seen > 3 && new_seen > 3);
 }

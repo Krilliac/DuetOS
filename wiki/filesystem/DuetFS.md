@@ -73,6 +73,7 @@ path.)
   - `src/ops_dir.rs` — directory + extent helpers (`find_in_dir / dir_add_child / dir_remove_child / grow_file`).
   - `src/path.rs` — path iterator (same shape as `kernel/fs/vfs.h`).
   - `src/mkfs.rs` — formats an empty image with a root dir.
+  - `src/mount_cache.rs` — mount state and a few metadata blocks kept between FFI calls.
   - `src/ffi.rs` — C ABI surface (`duetfs_probe / duetfs_mkfs / duetfs_lookup / duetfs_lookup_follow / duetfs_read_file / duetfs_readdir / duetfs_write_at / duetfs_write_at_no_hole / duetfs_write_in_place / duetfs_node_size / duetfs_create_path / duetfs_unlink_path / duetfs_truncate`).
   - `include/duetfs.h` — hand-written C header (mirrored against `ffi.rs`).
 - `kernel/fs/duetfs.{h,cpp}` — kernel-side adapter, `DuetFsBoot`, `DuetFsSelfTest`.
@@ -399,19 +400,51 @@ side reads `src/ffi.rs`.
 
 All ops take a `Device` descriptor with `cookie` + `read` + `write`
 callbacks. The crate constructs an internal `Fs` from the
-descriptor on each call, performs the op, and lets the `Fs` drop —
-no state retained across calls. Bitmap mutations auto-flush, so a
-successful return leaves the device consistent.
+descriptor on each call, performs the op, and lets the `Fs` drop.
+Bitmap mutations auto-flush, so a successful return leaves the device
+consistent.
+
+**Kept mount state.** A mount reads the superblock, the journal
+descriptor, the bitmap and up to 32 CRC-table blocks. That used to happen
+on every call: 100 stats on a 128 MiB volume took 3,875 device reads. The
+state is now kept between calls (`src/mount_cache.rs`) and the same run
+takes 37, all of them in the first call, which still replays the journal
+and verifies everything.
+
+- The key is `Device::cache_id`: `(generation << 32) | block handle` for a
+  block-handle device, 0 for a memory image, which is never kept. Block
+  count and read-only mode must match too. `MakeBlockHandleDevice` pins its
+  transfers to the generation it saw, so a device built for one medium can
+  never read or write its replacement.
+- Kept: superblock, layout, bitmap, CRC table, and up to 16 node-table and
+  data blocks (directories, mostly), written through. Every use of a block
+  still checks its CRC. At most about 200 KiB of kernel heap.
+- A call takes the state out of the slot and returns it only after a clean
+  finish. A device error, a failed transaction, a read-only mount that
+  needed the journal overlay, or an early return loses it, and the next
+  call mounts normally.
+- Format, fsck, the snapshot calls and the raw journal and block calls
+  never use it and leave the slot empty.
+- There is one slot for all volumes, under the metadata lock. Two handles
+  naming the same medium therefore cannot hold different states. Work that
+  alternates between two disk volumes mounts on every switch, as before.
+- The first write of a call that runs on kept state re-reads the superblock
+  and fails with `kStatusIo` if it changed.
+
+Known limit: code that writes a mounted DuetFS volume through the raw block
+API instead of this one is not noticed by reads until the next write or
+until the state is dropped. Detach and re-registration change the
+generation and are noticed at once.
 
 **Metadata lock.** Every call that takes a `Device` holds one global
 DuetFS metadata lock for the whole call (`src/meta_lock.rs`, backed by a
 sleeping `sched::Mutex` in `kernel/fs/duetfs_block_dev.cpp`). Because each
-call opens its own `Fs` and scans the node table and bitmap privately, two
+call builds its own `Fs` and scans the node table and bitmap privately, two
 unlocked creates used to pick the same free inode and publish over each
 other; only single 4 KiB transfers were serialized. With the lock, each
 call (open, allocate, directory update, journal commit) is atomic with
 respect to every other. Lock order: metadata lock, then the block-I/O
-bounce-buffer mutex. Calls may sleep. Two cases take no lock: early
+bounce-buffer mutex. The kept mount state is only touched under it. Calls may sleep. Two cases take no lock: early
 boot with no scheduler task (single-threaded) and a nested call by the
 lock's owner. A call from inside a critical section, which cannot sleep
 on the mutex, is **refused**: the lock reports `kMetaLockRefused`, the

@@ -360,6 +360,9 @@ Device MakeBlockHandleDeviceImpl(u32 block_handle, bool check_gen, u32 expected_
     {
         return Device{nullptr, 0, 1, nullptr, nullptr, nullptr};
     }
+    // Sampled before the geometry: if the slot is re-registered in between,
+    // every transfer below fails its generation check.
+    const u32 generation = check_gen ? expected_generation : drivers::storage::BlockDeviceGeneration(block_handle);
     const u32 ssz = drivers::storage::BlockDeviceSectorSize(block_handle);
     const u64 sector_count = drivers::storage::BlockDeviceSectorCount(block_handle);
     if (ssz == 0 || (kBlockSize % ssz) != 0 || sector_count == 0)
@@ -375,7 +378,7 @@ Device MakeBlockHandleDeviceImpl(u32 block_handle, bool check_gen, u32 expected_
     // Clamp to u32::MAX rather than silently truncating >16 TiB devices.
     const u32 block_count = (blocks64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<u32>(blocks64);
     const bool read_only = !drivers::storage::BlockDeviceIsWritable(block_handle);
-    const u64 cookie_val = (static_cast<u64>(check_gen ? expected_generation : 0u) << 32) | block_handle;
+    const u64 cookie_val = (static_cast<u64>(generation) << 32) | block_handle;
     return Device{
         .cookie = reinterpret_cast<void*>(static_cast<uptr>(cookie_val)),
         .block_count = block_count,
@@ -383,6 +386,9 @@ Device MakeBlockHandleDeviceImpl(u32 block_handle, bool check_gen, u32 expected_
         .read = &BlockHandleRead,
         .write = &BlockHandleWrite,
         .flush = &BlockHandleFlush,
+        // DuetFS keeps mount state under this identity, so the transfers must
+        // be pinned to the same generation (a slot without one is not cached).
+        .cache_id = (generation != 0u) ? cookie_val : 0u,
     };
 }
 
