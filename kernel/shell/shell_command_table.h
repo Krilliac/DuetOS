@@ -302,7 +302,7 @@ inline constexpr ShellCommandInfo kCommandSet[] = {
     {"su", ShellHelpGroup::Accounts, "su USER PASSWORD", "SWITCH SESSION TO ANOTHER USER", nullptr},
     {"idlelock", ShellHelpGroup::Accounts, "idlelock [show | set SECONDS | off]", "IDLE AUTO-LOCK TIMEOUT", nullptr},
     {"hwmon", ShellHelpGroup::Devices, "hwmon", "UNIFIED SENSORS VIEW (SMBIOS + THERMAL + POWER + FANS)", nullptr},
-    {"vbe", ShellHelpGroup::Display, "vbe [WIDTH HEIGHT [BPP]]", "QUERY / SET BOCHS-VBE DISPLAY MODE (ADMIN)", nullptr},
+    {"vbe", ShellHelpGroup::Display, "vbe [WIDTH HEIGHT [32]]", "QUERY / SET DISPLAY MODE + RELAYOUT (ADMIN)", nullptr},
     {"ping", ShellHelpGroup::Network, "ping IPV4", "ICMP ECHO REQUEST + WAIT 1S FOR REPLY", nullptr},
     {"nslookup", ShellHelpGroup::Network, "nslookup NAME [RESOLVER_IP]", "DNS A-RECORD LOOKUP", nullptr},
     {"ntp", ShellHelpGroup::Network, "ntp [IPV4]", "NTP QUERY (DEFAULT 216.239.35.0)", nullptr},

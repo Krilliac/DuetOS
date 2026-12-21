@@ -228,19 +228,27 @@ aperture at the new geometry, with PAT write-combining re-enabled.
   `tests/host/test_modeset_bochs.cpp` runs the real probe, refusals,
   apply sequence and both rollbacks against a fake controller.
 - A restart of the `framebuffer` driver domain brings back the boot-time
-  geometry while the controller stays in the programmed mode.
-  `DisplayResyncFramebufferAfterRestart()` binds the framebuffer back to
-  the programmed mode. The domain's init hook is the whole cycle
+  geometry while the controller stays in the mode it was last programmed
+  to. `DisplayResyncFramebufferAfterRestart()` reads that mode back from
+  the controller and binds the framebuffer to it. It reads the
+  registers, not the coordinator's cache: a cached 1920x1080 bound over
+  a scanout that something else left at 1024x768 fills the screen with
+  garbage. The cache is only the fallback for registers that read
+  0 x 0, and a controller that is not at 32 bpp is left alone.
+- The domain's init hook is the whole restart cycle
   (`FramebufferTeardown` + `FramebufferReinit` + resync under one
-  `CompositorLock` hold; the teardown hook is a no-op, like `pci`), so no
-  compose is in flight when the surface goes away. `FramebufferReinit`
-  binds from a copy of the boot surface taken by the first
-  `FramebufferInit`: the Multiboot2 info is only readable through the
-  low identity map, which SMP bring-up locks down, and re-reading it made
-  a runtime `domain restart framebuffer` page-fault the kernel. GAP: virtio-gpu after a modeset has the same
-  mismatch until the `drivers/gpu` domain restarts too
-  (`BindFramebufferToScanout` refuses a geometry change) — revisit with
-  the GPU-domain restart work.
+  `CompositorLock` hold; the teardown hook is a no-op, like `pci`), so
+  no compose is in flight when the surface goes away.
+- `FramebufferReinit` binds from a copy of the boot surface taken by the
+  first `FramebufferInit`. The Multiboot2 info is only readable through
+  the low identity map, which SMP bring-up locks down, and re-reading it
+  made a runtime `domain restart framebuffer` page-fault the kernel.
+
+GAP (virtio-gpu, not Bochs): after a runtime modeset a `framebuffer`
+domain restart leaves the framebuffer on the boot geometry while the
+scanout shows the new one, until the `drivers/gpu` domain restarts too
+(`BindFramebufferToScanout` refuses a geometry change) — revisit with
+the GPU-domain restart work.
 
 **Coordinator.** `DisplaySetMode(w, h)`
 (`kernel/drivers/gpu/modeset.{h,cpp}`) picks the backend, re-binds the
@@ -250,17 +258,38 @@ re-allocates at the new geometry). Selectable modes
 (`kDisplayStandardModes`): 800x600 / 1024x768 / 1280x720 / 1280x800 /
 1440x900 / 1600x900 / 1920x1080.
 
-**Desktop relayout.** The coordinator does not move windows. Every path
-that changes the geometry calls `DesktopRelayoutAfterModeChange(old_w,
-old_h)` (`kernel/drivers/video/widget.cpp`) before the next compose:
-windows that would be off screen or have their title bar outside the
-work area are moved (and shrunk when larger than the work area),
-maximized windows fill the new work area, snapped windows keep their
-share of it, restore bounds are fitted, the taskbar is re-anchored, an
-open menu is dismissed and the pointer is pulled back on screen. Gadgets
-and desktop icons place themselves from the framebuffer on every paint.
-The geometry rules are pure (`window_refit.h`,
-`tests/host/test_window_refit.cpp`).
+**One way in, with the relayout.** The coordinator does not move
+windows, and nothing calls it directly. `DesktopSetResolution(w, h,
+&geometry_changed)` (`kernel/drivers/video/widget.cpp`) is the single
+entry point: it calls `DisplaySetModeDetailed` and, when the live
+geometry is no longer what it was on entry, `DesktopRelayoutAfterModeChange(old_w,
+old_h)`. Its callers are Settings (apply, the auto-revert, the
+saved-mode restore) and the admin shell command `vbe W H`, each under
+`CompositorLock` and outside a compose pass.
+`tools/test/test-modeset-single-path-contract.py` keeps `VbeSetMode`,
+`FramebufferRebind*` and `DisplaySetMode*` from growing a second caller
+(the only others are the GPU driver-domain self-test and its opt-in
+stress rig).
+
+The relayout moves windows that would be off screen or have their title
+bar outside the work area (and shrinks one larger than the work area),
+makes maximized windows fill the new work area, keeps a snapped window's
+share of it, fits restore bounds, lands running tweens first, re-anchors
+the taskbar, dismisses an open menu and pulls the pointer back on
+screen. Gadgets and desktop icons place themselves from the framebuffer
+on every paint. The geometry rules are pure (`window_refit.h`,
+`tests/host/test_window_refit.cpp`); `DesktopRelayoutSelfTest` runs the
+whole function at boot on three scratch windows (normal with a running
+tween, maximized, snapped) and prints `[desktop-relayout-selftest] PASS`.
+
+**Shell `vbe`.** `vbe` prints the controller's current and maximum
+mode. `vbe W H` sets W x H x 32 through `DesktopSetResolution`, so it
+behaves like a Settings apply without the confirm timer: windows are
+re-laid out, safe mode and `nomodeset` refuse it, and the mode is not
+saved across reboots. Other depths are refused (the runtime path
+describes 32-bpp surfaces). Until 2026-12 it programmed the controller
+and re-bound the framebuffer itself, without the compositor lock or a
+relayout.
 
 **Settings ▸ Display.** `,`/`.` select, `M` apply, `K` keep; with the
 mouse, click a row to select it, click the selected row (or the action
@@ -283,9 +312,19 @@ console) on the tick the geometry changed.
   mode list offers it and a modeset backend exists. A value the list
   does not offer is dropped; a mode that fails to apply is forgotten so
   it cannot fail on every boot; with no backend on this boot the key is
-  kept for a boot that has one. GAP: window positions saved at a larger
-  resolution are clamped to the boot mode before the saved mode is
-  applied — revisit if session restore gains ordering.
+  kept for a boot that has one. The rules are pure
+  (`kernel/apps/settings_saved_mode.h`,
+  `tests/host/test_settings_saved_mode.cpp`); the boot self-tests click
+  Keep for real and round-trip the key through `FormatPayload` /
+  `ApplyOne`.
+- **So does the window layout.** `win.*` rectangles are saved on the
+  kept screen, but session restore runs while the boot mode is still
+  live and can only place windows clamped to it. While the saved mode is
+  still owed, the rectangles from the file are held
+  (`SessionRestoreApplyHeldWindows`, `kernel/core/session_restore.cpp`):
+  saves keep writing them instead of the clamped live ones, and the
+  ui-ticker applies them, size first, on the tick the saved mode went
+  live or was given up for this boot.
 A backend that cannot switch reports `DisplayModesetAvailable() == false`
 and the panel falls back to the read-only info it always showed. See
 [Design Decisions](../reference/Design-Decisions.md) (F-029 entry and
