@@ -11403,3 +11403,8 @@ target_sources(
 if(NOT MSVC)
     target_compile_options(test_browser_page_canvas PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
+
+# A USB / Bluetooth keyboard delivers Home, End, Page Up, Page Down and Insert (real hid_keyboard.cpp).
+add_host_test(hid_keyboard_nav_keys)
+target_compile_definitions(test_hid_keyboard_nav_keys PRIVATE DUETOS_HOST_TEST=1 DUETOS_HOSTED_TEST=1)
+target_sources(test_hid_keyboard_nav_keys PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp")
