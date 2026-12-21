@@ -12,7 +12,10 @@
 # hardware UART capture, whatever.
 #
 # Usage:
-#   tools/test/boot-log-analyze.sh [logfile]
+#   tools/test/boot-log-analyze.sh [--strict-warnings] [logfile]
+# --strict-warnings also fails on any [W] line that no regex in
+# boot-log-warn-allowlist.txt (next to this script) explains; use it on a
+# boot that should be healthy, not on a fault-injection run.
 # With no arg it picks the newest of:
 #   /tmp/duetos-*.log  build/*/stress-*.log  build/*/*.log
 #
@@ -26,6 +29,13 @@
 # QEMU; this CONSUMES one from anywhere.
 
 set -u
+
+strict_warnings=0
+if [ "${1:-}" = "--strict-warnings" ]; then
+    strict_warnings=1
+    shift
+fi
+WARN_ALLOWLIST="$(dirname "${BASH_SOURCE[0]}")/boot-log-warn-allowlist.txt"
 
 LOG="${1:-}"
 if [ -z "$LOG" ]; then
@@ -411,6 +421,27 @@ if g -q '\[stress\] (start|arming)|LOADTEST:'; then
     g -q '\[stress\] done' || { echo "  !! stress driver did not emit [stress] done (window unfinished — timeout / hang)"; rc=1; }
 else
     echo "  (no stress/loadtest run in this log)"
+fi
+
+if [ "$strict_warnings" -eq 1 ]; then
+    hr
+    echo "WARNINGS (strict)"
+    if [ ! -r "$WARN_ALLOWLIST" ]; then
+        echo "  !! allow list unreadable: $WARN_ALLOWLIST"
+        rc=1
+    else
+        # Comment and blank lines of the list are not patterns: an empty
+        # pattern would match, and so excuse, every warning.
+        unexplained=$(sed 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -a '\[W\] ' \
+                      | grep -avE -f <(grep -vE '^[[:space:]]*(#|$)' "$WARN_ALLOWLIST"))
+        if [ -n "$unexplained" ]; then
+            echo "  !! unexplained warning line(s):"
+            printf '%s\n' "$unexplained" | head -20 | sed 's/^/     /'
+            rc=1
+        else
+            echo "  none beyond the allow list"
+        fi
+    fi
 fi
 
 hr
