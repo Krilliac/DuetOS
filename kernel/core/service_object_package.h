@@ -19,8 +19,10 @@
  * exact immutable-policy match, rejects duplicate/extra/missing references,
  * and only then copies the authority and scalar plan into package-owned
  * storage. Bootstrap-plan templates are independently hashed and bound to the
- * same service/transfer pair. Resolver calls re-hash selected bytes so
- * accidental mutation after construction fails closed.
+ * same service/transfer pair. `initialized` is set only after every byte was
+ * hashed. Resolver calls re-hash the selected bytes, and Audit re-hashes all
+ * of them, so accidental mutation after construction fails closed when a
+ * service starts; GetManifest compares sizes and stored hashes only.
  *
  * Ownership and threading:
  *   - Definition arrays are borrowed only for Initialize.
@@ -31,6 +33,8 @@
  *     independently retained inside the package.
  *   - Initialize is [boot/task context, single-threaded, unpublished].
  *   - GetManifest and ResolveExecutable are [any thread; read-only].
+ *   - Audit is [task context; read-only]. It hashes every package byte, so
+ *     never call it with interrupts off or a spinlock held.
  *   - There are no locks, callbacks, allocation, logging, or global lookups.
  */
 
@@ -191,9 +195,16 @@ ServiceObjectPackageResult ServiceObjectPackageInitializeV1(ServiceObjectPackage
 
 // Return package-owned immutable manifest inputs suitable for
 // ServiceLifecycleBrokerInitialize.  The package's copied plan and authority
-// are revalidated before their addresses are published.
+// are revalidated before their addresses are published. The borrowed object
+// bytes are not hashed again (DP-10: any program could ask for that, with
+// interrupts off); see ServiceObjectPackageAuditV1.
 ServiceObjectPackageResult ServiceObjectPackageGetManifestV1(const ServiceObjectPackageV1* package,
                                                              ServiceObjectPackageManifestV1* manifest_out);
+
+// Full integrity check: GetManifest's checks plus a hash of every executable
+// and bootstrap-plan byte. Runs when the runtime is built and before a service
+// is activated or restaged.
+ServiceObjectPackageResult ServiceObjectPackageAuditV1(const ServiceObjectPackageV1* package);
 
 // Resolve one exact manifest service/ref pair.  A valid ref belonging to a
 // different service is rejected rather than silently retargeted.  The selected

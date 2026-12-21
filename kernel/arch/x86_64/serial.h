@@ -91,9 +91,11 @@ void SerialWriteByte(u8 byte);
 /// no other writer interleaves between this call's bytes.
 void SerialWrite(const char* str);
 
-/// Write exactly `len` bytes to COM1 from `data`. Atomic at the function
-/// level. Mirrors SerialWrite's LF->CRLF behavior and ignores embedded
-/// NUL bytes.
+/// Write exactly `len` bytes to COM1 from `data`. Up to 256 bytes go out
+/// under one lock hold; a longer write is sent in slices of at most 256
+/// bytes, cut at a newline where there is one, and other writers may get in
+/// between slices (interrupts must not stay off for a whole 4 KiB write).
+/// Mirrors SerialWrite's LF->CRLF behavior and ignores embedded NUL bytes.
 void SerialWriteN(const char* data, u64 len);
 
 /// Write a 64-bit value as "0x" + 16 hex digits, no newline. Atomic at

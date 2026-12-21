@@ -516,28 +516,57 @@ void SerialWrite(const char* str)
     LeaveSerialCritical(s);
 }
 
+namespace
+{
+// How much of a long write goes out under one lock hold: at most 256 bytes
+// (22 ms at 115200 baud), cut after the last newline that fits so a line of
+// up to 256 bytes stays whole.
+u64 SerialSliceLength(const char* data, u64 len)
+{
+    constexpr u64 kSliceBytes = 256;
+    if (len <= kSliceBytes)
+    {
+        return len;
+    }
+    for (u64 n = kSliceBytes; n > 0; --n)
+    {
+        if (data[n - 1] == '\n')
+        {
+            return n;
+        }
+    }
+    return kSliceBytes;
+}
+} // namespace
+
 void SerialWriteN(const char* data, u64 len)
 {
-    if (data == nullptr || len == 0)
+    if (data == nullptr)
     {
         return;
     }
 
-    const SerialLockScope s = EnterSerialCritical();
-    if (s.bypass)
+    while (len != 0)
     {
-        const u32 cpuid = ::duetos::cpu::CurrentCpuIdOrBsp();
-        const PanicClaimResult c = PanicEmitTryClaim(cpuid);
-        WriteBytesRaw(data, len);
-        if (c == kClaimAcquired)
+        const SerialLockScope s = EnterSerialCritical();
+        if (s.bypass)
         {
-            PanicEmitRelease(cpuid);
+            const u32 cpuid = ::duetos::cpu::CurrentCpuIdOrBsp();
+            const PanicClaimResult c = PanicEmitTryClaim(cpuid);
+            WriteBytesRaw(data, len);
+            if (c == kClaimAcquired)
+            {
+                PanicEmitRelease(cpuid);
+            }
+            return;
         }
-        return;
-    }
 
-    WriteBytesRaw(data, len);
-    LeaveSerialCritical(s);
+        const u64 slice = SerialSliceLength(data, len);
+        WriteBytesRaw(data, slice);
+        LeaveSerialCritical(s);
+        data += slice;
+        len -= slice;
+    }
 }
 
 void SerialWriteHex(u64 value)

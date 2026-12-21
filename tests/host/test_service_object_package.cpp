@@ -302,6 +302,10 @@ int main()
         fixture.serviced_bytes[4] ^= 0x55;
         EXPECT_EQ(ServiceObjectPackageResolveExecutableV1(&package, 0x100, 1, &transfer).status,
                   ServiceObjectPackageStatus::CorruptPackage);
+        EXPECT_EQ(ServiceObjectPackageAuditV1(&package).status, ServiceObjectPackageStatus::CorruptPackage);
+        fixture.serviced_bytes[4] ^= 0x55;
+        EXPECT_EQ(ServiceObjectPackageAuditV1(&package).status, ServiceObjectPackageStatus::Ok);
+        fixture.serviced_bytes[4] ^= 0x55;
         // DP-10: reading the manifest is a request-path call and must not hash
         // the object bytes again. If it did, it would see the flipped byte.
         EXPECT_EQ(ServiceObjectPackageGetManifestV1(&package, &manifest).status, ServiceObjectPackageStatus::Ok);

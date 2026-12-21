@@ -503,17 +503,12 @@ i64 DoWrite(u64 fd, const void* user_buf, u64 len)
     // battery is idle. See kernel/proc/ring3_smoke.cpp.
     PeCompatSmokeObserve(reinterpret_cast<const char*>(kbuf), to_copy);
 
-    // Drive COM1 with one SerialWriteN call — the per-port lock is
-    // held for the whole byte run, so no other thread (smoke ticker,
-    // klog sink, etc.) can interleave between bytes. The previous
-    // per-byte SerialWrite loop would release + re-acquire the lock
-    // 256 times for a 256-byte write, and under TCG slowness that
-    // window was wide enough for the smoke-ticker thread to insert
-    // its `[smoke] tick=...` line mid-write — splitting a single
-    // logical user line across two physical lines on the serial
-    // log, which signature-grep CI tests can't reassemble. Cost:
-    // ~2.2ms of IRQs-off at 115200 baud for a max-size 256-byte
-    // write; bounded and acceptable for v0.
+    // Drive COM1 with one SerialWriteN call, not a per-byte loop: a line of
+    // up to 256 bytes then stays whole on the wire. With a lock hold per
+    // byte the smoke-ticker thread could insert its `[smoke] tick=...` line
+    // mid-write, splitting a user line that signature-grep CI tests can't
+    // reassemble. A longer write is sliced at newlines inside SerialWriteN,
+    // so interrupts are off for at most ~22 ms (256 bytes at 115200 baud).
     arch::SerialWriteN(reinterpret_cast<const char*>(kbuf), to_copy);
     return static_cast<i64>(to_copy);
 }

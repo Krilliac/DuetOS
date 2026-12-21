@@ -18978,3 +18978,17 @@ Rejected:
 - A `Tick()` in every loop of every builtin: dozens of sites, and the next new builtin would miss it.
 - Raising the 5,000,000-step budget: the ordinary-page test and the existing web tests all pass within it.
 - An id index for `getElementById`: it must follow every attribute and tree mutation, and charging the walk already bounds the cost. Worth its own change if real pages need the speed.
+
+### Short interrupts-off windows for console, /tmp and service calls (2026-12-21, DP-10)
+
+- `SerialWriteN` holds the serial lock for at most 256 bytes at a time, cut at a newline where there is one. A 4 KiB write used to keep interrupts off for about 355 ms at 115200 baud (calculated).
+- RamVol allocates, zeroes and frees frames outside `g_ram_lock` (`RamFramePool`). The missing frames are charged to the quota before the lock is dropped.
+- `ServiceObjectPackageGetManifestV1` no longer hashes the package bytes; `ServiceObjectPackageAuditV1` does, at runtime bring-up and before a service is activated or restaged. Self-service control calls from a process that is no service are refused from the lifecycle table alone.
+
+**Owner decision (safe default taken):** corruption of a boot service's package bytes is now noticed when a service starts or restarts, not on the next status query. The bytes are kernel-image memory no program can write, and nothing executes them between those points.
+
+Rejected:
+- Zeroing frames outside the lock without charging them first: several callers could then hold far more memory than the `/tmp` quota.
+- Growing a file in chunks under separate lock holds: a grow that fails half-way would be visible to readers.
+- Keeping one lock hold per console write and shortening the syscall's maximum instead: programs would see short writes, and the kernel's own long writes would still block.
+- Dropping the package hash altogether: a service must never start from changed bytes.
