@@ -11402,3 +11402,24 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/power/shutdown_hooks.cpp"
 )
 target_link_libraries(test_fat32_clean_shutdown PRIVATE Threads::Threads)
+
+# a-fat32: in-place folder rename / move (one directory record moves), with a
+# power cut and a device error at every write, and again during the repair.
+add_host_test(fat32_dir_move)
+target_compile_definitions(test_fat32_dir_move PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_fat32_dir_move
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_reserved.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_volume.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/trash.cpp"
+)
+target_link_libraries(test_fat32_dir_move PRIVATE Threads::Threads)

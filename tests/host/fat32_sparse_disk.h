@@ -62,8 +62,10 @@ struct Disk
     u64 write_calls = 0;
     u64 sectors_written = 0;
     u32 bad_transfers = 0;
-    std::string log;       // every WARN / ERROR line, newline separated
-    u32 fail_flush_at = 0; // the n-th flush from now fails (0 = none)
+    std::string log;               // every WARN / ERROR line, newline separated
+    u32 fail_flush_at = 0;         // the n-th flush from now fails (0 = none)
+    u32 fail_write_at = 0;         // the n-th write from now reports an error (0 = none)
+    bool fail_write_lands = false; // ... but reaches the media all the same (a lost completion)
 };
 
 inline Disk g_disk;
@@ -508,6 +510,9 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
         ++g_disk.bad_transfers;
         return -1;
     }
+    const bool fail = g_disk.fail_write_at != 0u && --g_disk.fail_write_at == 0u;
+    if (fail && !g_disk.fail_write_lands)
+        return -1;
     ++g_disk.write_calls;
     g_disk.sectors_written += count;
     for (u32 i = 0; i < count; ++i)
@@ -521,7 +526,7 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
             g_disk.journal.push_back(w);
         }
     }
-    return 0;
+    return fail ? -1 : 0;
 }
 i32 BlockDeviceFlush(u32 handle)
 {
