@@ -24,7 +24,7 @@ namespace core = duetos::core;
 core::Process g_proc{};
 constexpr u64 kGoodUser = 0x4000;
 bool g_copy_ok = true;
-u64 g_copied[2] = {0, 0};
+u64 g_copied[3] = {0, 0, 0};
 
 u64 UsedRows()
 {
@@ -38,7 +38,7 @@ void Reset()
 {
     std::memset(g_proc.win32_foreign_threads, 0, sizeof(g_proc.win32_foreign_threads));
     g_copy_ok = true;
-    g_copied[0] = g_copied[1] = 0;
+    g_copied[0] = g_copied[1] = g_copied[2] = 0;
 }
 } // namespace
 
@@ -46,7 +46,8 @@ namespace duetos::mm
 {
 bool CopyToUser(void* user_dst, const void* kernel_src, u64 len)
 {
-    if (!g_copy_ok || reinterpret_cast<u64>(user_dst) != kGoodUser || len != sizeof(g_copied))
+    // {thread_handle, thread_id} alone, or with the process handle appended.
+    if (!g_copy_ok || reinterpret_cast<u64>(user_dst) != kGoodUser || (len != 16 && len != 24))
         return false;
     std::memcpy(g_copied, kernel_src, len);
     return true;
@@ -75,9 +76,9 @@ struct ProcessSpawnThreadOut
 #include "lg_publish_spawn_thread_out.inc"
 } // namespace
 
-bool PublishForTest(core::Process* p, u64 tid, u64 user)
+bool PublishForTest(core::Process* p, u64 tid, u64 user, const u64* process_handle = nullptr)
 {
-    return PublishSpawnThreadOut(p, tid, user);
+    return PublishSpawnThreadOut(p, tid, user, process_handle);
 }
 } // namespace duetos::subsystems::win32
 
@@ -124,6 +125,23 @@ int main()
     EXPECT_EQ(g_copied[0], 0u);
     EXPECT_EQ(g_copied[1], 999u);
     EXPECT_EQ(UsedRows(), core::Process::kWin32ForeignThreadCap);
+
+    // OutThread | OutProcess: one copy-out carries both handles, and the
+    // thread row is marked as a spawned child so the creator may resume it.
+    Reset();
+    const u64 proc_handle = 0x1700;
+    EXPECT_TRUE(PublishForTest(&g_proc, 500, kGoodUser, &proc_handle));
+    EXPECT_EQ(g_copied[0], core::Process::kWin32ForeignThreadBase);
+    EXPECT_EQ(g_copied[1], 500u);
+    EXPECT_EQ(g_copied[2], 0x1700u);
+    EXPECT_TRUE(g_proc.win32_foreign_threads[0].spawned_child);
+
+    // Failed copy-out of the pair: the thread row is released (the caller
+    // closes the process handle on the false return).
+    Reset();
+    EXPECT_TRUE(!PublishForTest(&g_proc, 501, 0, &proc_handle));
+    EXPECT_EQ(UsedRows(), 0u);
+    EXPECT_TRUE(!g_proc.win32_foreign_threads[0].spawned_child);
 
     return ::duetos_host_test::finish_main("lg_spawn_thread_out");
 }

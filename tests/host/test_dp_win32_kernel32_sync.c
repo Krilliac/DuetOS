@@ -55,6 +55,31 @@ static long long k32_sync_sys_sem_create(long initial, long maximum)
     return g_fail_unnamed ? -1LL : 0x2501LL;
 }
 
+static int g_wait_multi_calls = 0;
+static unsigned long long g_wait_multi_handle = 0;
+static unsigned long g_wait_multi_timeout = 0;
+static long long g_wait_multi_result = 0;
+static int g_resume_calls = 0;
+static unsigned long long g_resume_handle = 0;
+static long long g_resume_result = 0;
+
+__attribute__((unused)) static long long k32_sync_sys_wait_multi(unsigned long long count,
+                                                                const unsigned long long* handles, int wait_all,
+                                                                unsigned long timeout_ms)
+{
+    ++g_wait_multi_calls;
+    g_wait_multi_handle = (count == 1 && !wait_all) ? handles[0] : 0;
+    g_wait_multi_timeout = timeout_ms;
+    return g_wait_multi_result;
+}
+
+__attribute__((unused)) static long long k32_sync_sys_thread_resume(unsigned long long handle)
+{
+    ++g_resume_calls;
+    g_resume_handle = handle;
+    return g_resume_result;
+}
+
 #define __declspec(x)
 #define __stdcall
 #define asm __asm__
@@ -198,8 +223,53 @@ static void test_no_local_named_cache_and_strict_wide_names(void)
                g_unnamed_sem_calls == 0);
 }
 
+/* A process handle is (generation << 12) | (0x700 + slot). Waiting on one must
+ * reach the kernel; NULL is not a handle. Both used to report WAIT_OBJECT_0. */
+static void test_wait_on_process_handle(void)
+{
+    g_wait_multi_calls = 0;
+    g_wait_multi_result = 0x102; /* child still running */
+    W2A_EXPECT(WaitForSingleObject((HANDLE)0x1700ULL, 50u) == 0x102u);
+    W2A_EXPECT(g_wait_multi_calls == 1);
+    W2A_EXPECT(g_wait_multi_handle == 0x1700ULL);
+    W2A_EXPECT(g_wait_multi_timeout == 50u);
+
+    g_wait_multi_result = 0; /* child exited */
+    W2A_EXPECT(WaitForSingleObject((HANDLE)0x271FULL, 0xFFFFFFFFu) == 0u);
+    W2A_EXPECT(g_wait_multi_calls == 2);
+
+    g_wait_multi_result = -1; /* closed handle */
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(WaitForSingleObject((HANDLE)0x1700ULL, 0u) == 0xFFFFFFFFu);
+    W2A_EXPECT(g_w2a_last_error == 6u /* ERROR_INVALID_HANDLE */);
+
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(WaitForSingleObject((HANDLE)0, 0u) == 0xFFFFFFFFu);
+    W2A_EXPECT(g_w2a_last_error == 6u);
+}
+
+/* CreateProcess(CREATE_SUSPENDED) + ResumeThread: the primary-thread handle
+ * (foreign band 0x800) must actually be resumed, or the child never runs and a
+ * wait on its process handle never returns. */
+static void test_resume_spawned_thread(void)
+{
+    g_resume_calls = 0;
+    g_resume_result = 1;
+    W2A_EXPECT(ResumeThread((HANDLE)0x801ULL) == 1u);
+    W2A_EXPECT(g_resume_calls == 1);
+    W2A_EXPECT(g_resume_handle == 0x801ULL);
+
+    g_resume_result = -1;
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(ResumeThread((HANDLE)0x801ULL) == 0xFFFFFFFFu);
+    W2A_EXPECT(g_w2a_last_error == 5u /* ERROR_ACCESS_DENIED */);
+}
+
 int main(void)
 {
+    setvbuf(stdout, (char*)0, _IONBF, 0);
+    test_wait_on_process_handle();
+    test_resume_spawned_thread();
     test_named_denied_never_falls_back_to_unnamed();
     test_no_local_named_cache_and_strict_wide_names();
     return w2a_finish("dp_win32_kernel32_sync");
