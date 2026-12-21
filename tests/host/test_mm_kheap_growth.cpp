@@ -111,6 +111,10 @@ void TestChecksHoldInGrownMemory()
     EXPECT_PANIC(mm::KFree(last));
     // Freed memory is poisoned.
     EXPECT_EQ(last[4096], u8{0xDE});
+    // A second free of a block whose memory already left the heap.
+    void* large = mm::KMalloc(20 * kMiB);
+    mm::KFree(large);
+    EXPECT_PANIC(mm::KFree(large));
     // Live grown blocks show up in the leak ranking.
     mm::HeapLeakEntry top[8];
     const u32 n = mm::KernelHeapTopAllocators(top, 8);

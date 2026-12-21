@@ -707,7 +707,7 @@ bool CheckHeap()
         Report(HealthIssue::HeapUnderflow);
         ok = false;
     }
-    if (s.free_chunk_count == 0 && s.used_bytes < s.pool_bytes)
+    if (s.free_chunk_count == 0 && s.binned_chunk_count == 0 && s.used_bytes < s.pool_bytes)
     {
         Report(HealthIssue::HeapFreelistEmpty);
         ok = false;

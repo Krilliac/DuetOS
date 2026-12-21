@@ -18977,3 +18977,12 @@ Rejected:
 - A per-CPU pool of frames zeroed ahead of time by the idle task: a free frame would then hold zeros instead of the `0xDE` poison, and a use-after-free read would look like valid empty data.
 - Poisoning before the ownership checks to save a lock round trip: a bad free would overwrite a live page table or another owner's page before the panic.
 - Skipping the zero fill for callers that overwrite the page: one wrong caller leaks another process's memory.
+
+### The kernel heap grows in segments, up to a quarter of RAM (2026-12-21, a-memory)
+
+Boot carved out 128 MiB, a quarter of a 512 MiB machine, for a heap that uses about 1 MiB on an idle desktop, and a load that needed more got null with hundreds of megabytes free. The heap now starts at 16 MiB, adds contiguous segments on demand and returns the unused ones, up to the larger of 128 MiB and a quarter of usable RAM.
+
+Rejected:
+- No limit: one leaking or hostile caller could take every frame, and programs could no longer start. 128 MiB is what every machine had before, so nothing that fitted then is refused by the limit now.
+- Mapping scattered frames into a separate virtual range: it would avoid the need for contiguous runs, but heap pointers are passed to `VirtToPhys` for DMA, which needs the direct map and physically contiguous blocks.
+- Returning every free segment at once: a load that crosses a segment edge would take and poison 8 MiB on each call. One spare segment is kept until memory pressure.

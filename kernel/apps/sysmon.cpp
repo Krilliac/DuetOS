@@ -201,9 +201,9 @@ Sample CollectSample()
     }
 
     const auto h = mm::KernelHeapStatsRead();
-    if (h.pool_bytes > 0)
+    if (h.limit_bytes > 0)
     {
-        const u64 pct = (h.used_bytes * 100ULL) / h.pool_bytes;
+        const u64 pct = (h.used_bytes * 100ULL) / h.limit_bytes;
         s.heap_used_pct = static_cast<u8>(pct > 100 ? 100 : pct);
     }
     // Fragmentation proxy: more freelist nodes = more
@@ -584,7 +584,7 @@ void RefreshSysmonDetail()
     AppendStr(g_detail_text, &lp, sizeof(g_detail_text), "M  HEAP ");
     AppendBytes(g_detail_text, &lp, sizeof(g_detail_text), h.used_bytes);
     AppendStr(g_detail_text, &lp, sizeof(g_detail_text), "/");
-    AppendBytes(g_detail_text, &lp, sizeof(g_detail_text), h.pool_bytes);
+    AppendBytes(g_detail_text, &lp, sizeof(g_detail_text), h.limit_bytes);
     AppendStr(g_detail_text, &lp, sizeof(g_detail_text), " (");
     AppendU64(g_detail_text, &lp, sizeof(g_detail_text), latest.heap_used_pct);
     AppendStr(g_detail_text, &lp, sizeof(g_detail_text), "%)  FRAG ");

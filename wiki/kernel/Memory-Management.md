@@ -22,9 +22,9 @@ Memory management on DuetOS is structured as four cooperating layers:
 [ Multiboot2 memory map ]               kernel/mm/multiboot2.{h,cpp}
 ```
 
-The kernel heap (`KMalloc` / `KFree`) sits over a 2 MiB pool carved out of
-the frame allocator at boot, addressed through the higher-half direct
-map.
+The kernel heap (`KMalloc` / `KFree`) starts with 16 MiB from the frame
+allocator, grows on demand and gives memory back. It is addressed through
+the higher-half direct map.
 
 ## Physical Frame Allocator
 
@@ -172,7 +172,30 @@ other PS users.
 
 ## Kernel Heap
 
-First-fit + coalescing freelist over a 128 MiB pool (`kKernelHeapBytes`).
+First-fit + coalescing freelist over segments: runs of contiguous frames
+used through the direct map.
+
+- **Growth.** Boot takes 16 MiB (`kKernelHeapInitialBytes`). When nothing
+  fits, `KMalloc` adds a segment of 8 MiB (`kKernelHeapStepBytes`) or the
+  size of the request if that is larger. If no such run of frames is free it
+  tries 256 KiB, then the exact size.
+- **Limit.** `KernelHeapLimitBytes()`: a quarter of usable RAM, at least
+  128 MiB (`kKernelHeapMinLimitBytes`). Past it `KMalloc` returns null.
+  "Heap percent used" everywhere means used bytes of this limit, not of the
+  memory held now.
+- **Shrinking.** A grown segment that becomes one free chunk goes back to
+  the frame allocator, except for one spare of at most 8 MiB.
+  `KernelHeapDrainBins` (memory pressure) releases the spare too. The boot
+  segment stays. A single live allocation pins its whole segment.
+- **Locking.** Frames are taken and returned with `g_kheap_lock` dropped.
+  The new size is counted against the limit first, so CPUs growing at once
+  cannot pass it together. Lock order: slab cache, heap, frame allocator.
+- **Pointer check.** One bit per direct-map page says whether the heap owns
+  it, so `KFree` rejects a foreign pointer in O(1). A 32-byte header at the
+  start of each segment keeps chunks of neighbouring segments from merging.
+- Host test with the real frame allocator: `test_mm_kheap_growth`.
+
+Chunks:
 
 - `ChunkHeader` is 32 bytes (`size`, `magic`, `next`, `caller_rip`),
   `alignas(16)`. Payload alignment is 16 bytes; a 16-byte trailer canary
@@ -186,7 +209,7 @@ First-fit + coalescing freelist over a 128 MiB pool (`kKernelHeapBytes`).
   freelist. KMalloc tries the matching bin first and drains every bin
   back into the freelist once before declaring the pool exhausted. An
   empty freelist is therefore not an exhausted heap: only `bytes == 0`
-  or an uninitialised pool (`g_pool_bytes == 0`) bail early (deep-pass
+  or an uninitialised heap (`g_limit_bytes == 0`) bail early (deep-pass
   A-B24; host test `test_mm_kheap_bins_w3ua2`).
 - `KFree` panics on pointer outside the pool, or chunk header with size
   below minimum / above pool — catches double-free and wild-pointer
@@ -547,8 +570,9 @@ slices land.
   only. Boot gate: `[kmalloc-route-selftest] PASS`. See the
   [Roadmap](../reference/Roadmap.md) for the deferred real
   KASAN work.
-- **No reclaim or compaction.** `FreeFrame` is the only path frames
-  re-enter the pool.
+- **No page reclaim or compaction.** The frame allocator never evicts a
+  page that is in use. The kernel heap and its slab caches give unused
+  memory back (see Kernel Heap).
 - **Truncate past-EOF revocation preserves COW-broken `MAP_PRIVATE` copies and
   defers write-leased pages until lease release.** `PageCacheNoteFileTruncate`
   revokes all `kPageUserFileBacked` (`MAP_SHARED` and un-broken `MAP_PRIVATE`)
