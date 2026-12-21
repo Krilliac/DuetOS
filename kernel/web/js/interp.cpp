@@ -699,20 +699,8 @@ Result<JsValue> ConcatStrings(Interp& I, const JsString* sa, const JsString* sb)
     return JsValue::Str(js);
 }
 
-// Comparing two distinct strings can read both up to the shorter length.
-void ChargeStringCompare(Interp& I, const JsValue& a, const JsValue& b)
-{
-    if (a.type != JsType::String || b.type != JsType::String || a.as.str == b.as.str || !a.as.str || !b.as.str)
-        return;
-    const u32 la = a.as.str->len;
-    const u32 lb = b.as.str->len;
-    I.ChargeBulk((la < lb ? la : lb) / kBulkBytesPerItem);
-}
-
 Result<JsValue> EvalBinaryOp(Interp& I, Op op, JsValue a, JsValue b)
 {
-    if (op == Op::EqEq || op == Op::NotEq || op == Op::StrictEq || op == Op::StrictNotEq)
-        ChargeStringCompare(I, a, b);
     if (op == Op::EqEq)
     {
         JS_TRY_ASSIGN(bool eq, LooseEqualsResult(I, a, b));
@@ -734,9 +722,9 @@ Result<JsValue> EvalBinaryOp(Interp& I, Op op, JsValue a, JsValue b)
         return JsValue::Bool(is);
     }
     if (op == Op::StrictEq)
-        return JsValue::Bool(StrictEquals(a, b));
+        return JsValue::Bool(StrictEquals(I, a, b));
     if (op == Op::StrictNotEq)
-        return JsValue::Bool(!StrictEquals(a, b));
+        return JsValue::Bool(!StrictEquals(I, a, b));
 
     if (op == Op::Add)
     {

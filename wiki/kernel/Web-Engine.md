@@ -283,13 +283,17 @@ live path.
   `CallNative`, `hostGet` and `hostSet` dispatch points charges the arena bytes
   a call leaves behind, which covers every builtin that copies or serialises.
   Scans that allocate nothing charge themselves: array search / reverse / shift
-  / sort, string compare, index into non-ASCII text, trim and number parsing,
+  / sort, string compare (`===`, `==`, `<`, `Object.is`, `startsWith`,
+  `endsWith`), index into non-ASCII text, trim and number parsing,
   lookups on objects with more than 256 properties, for-in and spread. DOM
   id/tag/class/`textContent` walks charge one step per visited node like
-  `querySelector`; sibling walks use the bulk rate. A full miss on a
+  `querySelector`. Sibling and ancestor walks, attribute lists and values
+  (`ReadAttr`, `SetAttribute`: class lists, inline style and dataset too) and
+  the listener table use the bulk rate. A full miss on a
   4096-node page costs 4096 of the 5,000,000 steps, so a script gets about
   1,200 of them. Host test `tests/host/test_web_js_dom_caps.cpp`.
-  **GAP:** variable lookup in a scope with hundreds of names is still one step.
+  **GAP:** variable lookup in a scope with hundreds of names is still one step,
+  and an id/tag/class walk does not count the attributes of the nodes it visits.
 - **Layout:** CSS Flexbox (`layout_flex.cpp`) implements `display:flex`/`inline-flex`,
   `flex-direction`, `flex-wrap`, `justify-content`, `align-items`/`align-self`
   (including `baseline`), `align-content`, `order`, `margin: auto`,

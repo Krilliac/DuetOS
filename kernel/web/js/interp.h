@@ -363,8 +363,12 @@ u32 ValueToChars(const JsValue& v, char* out, u32 cap);
 // Allocate an arena JsString from raw chars.
 JsString* MakeString(Arena& a, const char* s, u32 n);
 
-// Strict (===) and loose (==) equality.
-bool StrictEquals(const JsValue& a, const JsValue& b);
+// Charges a comparison that may read two distinct strings up to the shorter
+// length; any other pair is free.
+void ChargeStringCompare(Interp& I, const JsValue& a, const JsValue& b);
+// Strict (===) and loose (==) equality. Both charge the string bytes they may
+// read, so no caller can compare long strings for free.
+bool StrictEquals(Interp& I, const JsValue& a, const JsValue& b);
 bool LooseEquals(Interp& I, const JsValue& a, const JsValue& b);
 Result<bool> LooseEqualsResult(Interp& I, const JsValue& a, const JsValue& b);
 

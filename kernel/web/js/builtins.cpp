@@ -1543,6 +1543,7 @@ static Result<JsValue> StrStartsWith(Interp& I, const JsValue& recv, const JsVal
         return JsValue::Bool(true);
     if (JsStrIsAscii(s) && JsStrIsAscii(pat))
     {
+        I.ChargeBulk(plen / kBulkBytesPerItem);
         for (u32 i = 0; i < plen; ++i)
             if (s->data[pos + i] != pat->data[i])
                 return JsValue::Bool(false);
@@ -1581,6 +1582,7 @@ static Result<JsValue> StrEndsWith(Interp& I, const JsValue& recv, const JsValue
     const u32 startU = endU - plen;
     if (JsStrIsAscii(s) && JsStrIsAscii(pat))
     {
+        I.ChargeBulk(plen / kBulkBytesPerItem);
         for (u32 i = 0; i < plen; ++i)
             if (s->data[startU + i] != pat->data[i])
                 return JsValue::Bool(false);
@@ -2514,19 +2516,6 @@ static Result<JsValue> ArrJoin(Interp& I, const JsValue& recv, const JsValue* ar
     return JsValue::Str(joined);
 }
 
-// Work of one StrictEquals as ChargeBulk items: 1, plus the bytes two distinct
-// strings may have to be compared over.
-static u64 StrictEqualsItems(const JsValue& a, const JsValue& b)
-{
-    if (a.type != JsType::String || b.type != JsType::String || a.as.str == b.as.str || !a.as.str || !b.as.str)
-        return 1u;
-    const u32 la = a.as.str->len;
-    const u32 lb = b.as.str->len;
-    if (la != lb && JsStrIsAscii(a.as.str) && JsStrIsAscii(b.as.str))
-        return 1u;
-    return 1u + (la < lb ? la : lb) / kBulkBytesPerItem;
-}
-
 static Result<JsValue> ArrIndexOf(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
 {
     JsObject* arr = recv.as.obj;
@@ -2540,12 +2529,12 @@ static Result<JsValue> ArrIndexOf(Interp& I, const JsValue& recv, const JsValue*
         return JsValue::Int(-1);
     for (u32 i = static_cast<u32>(from); i < arr->length; ++i)
     {
-        if (!I.ChargeBulk(StrictEqualsItems(arr->elems[i], target)))
+        if (!I.ChargeBulk(1)) // a long string costs more: StrictEquals adds it
         {
             I.hasPendingThrow = false;
             return Err{ErrorCode::Timeout};
         }
-        if (StrictEquals(arr->elems[i], target))
+        if (StrictEquals(I, arr->elems[i], target))
             return JsValue::Int(static_cast<i64>(i));
     }
     return JsValue::Int(-1);
@@ -2565,14 +2554,14 @@ static Result<JsValue> ArrIncludes(Interp& I, const JsValue& recv, const JsValue
     bool targetNaN = NumIsNaN(target);
     for (u32 i = static_cast<u32>(from); i < arr->length; ++i)
     {
-        if (!I.ChargeBulk(StrictEqualsItems(arr->elems[i], target)))
+        if (!I.ChargeBulk(1)) // a long string costs more: StrictEquals adds it
         {
             I.hasPendingThrow = false;
             return Err{ErrorCode::Timeout};
         }
         if (targetNaN && NumIsNaN(arr->elems[i]))
             return JsValue::Bool(true);
-        if (StrictEquals(arr->elems[i], target))
+        if (StrictEquals(I, arr->elems[i], target))
             return JsValue::Bool(true);
     }
     return JsValue::Bool(false);
@@ -3207,7 +3196,7 @@ static Result<JsValue> ObjHasOwn(Interp& I, const JsValue* args, u32 argc)
     return JsValue::Bool(ObjHas(target.as.obj, ks->data, ks->len));
 }
 
-static Result<JsValue> ObjIs(const JsValue* args, u32 argc)
+static Result<JsValue> ObjIs(Interp& I, const JsValue* args, u32 argc)
 {
     JsValue a = ArgOr(args, argc, 0);
     JsValue b = ArgOr(args, argc, 1);
@@ -3225,7 +3214,7 @@ static Result<JsValue> ObjIs(const JsValue* args, u32 argc)
             return JsValue::Bool(isNegZero(a) == isNegZero(b));
         return JsValue::Bool(NumCompare(a, b) == 0);
     }
-    return JsValue::Bool(StrictEquals(a, b));
+    return JsValue::Bool(StrictEquals(I, a, b));
 }
 
 // --------------------- Number.prototype.* ---------------------
@@ -7258,7 +7247,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
     case kExtObjHasOwn:
         return ObjHasOwn(I, args, argc);
     case kExtObjIs:
-        return ObjIs(args, argc);
+        return ObjIs(I, args, argc);
 
     case kObjKeys:
     case kObjValues:

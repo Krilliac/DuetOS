@@ -511,7 +511,16 @@ static bool StrEq(const JsString* a, const JsString* b)
     return CompareStringsUtf16(a, b) == 0;
 }
 
-bool StrictEquals(const JsValue& a, const JsValue& b)
+void ChargeStringCompare(Interp& I, const JsValue& a, const JsValue& b)
+{
+    if (a.type != JsType::String || b.type != JsType::String || a.as.str == b.as.str || !a.as.str || !b.as.str)
+        return;
+    const u32 la = a.as.str->len;
+    const u32 lb = b.as.str->len;
+    I.ChargeBulk((la < lb ? la : lb) / kBulkBytesPerItem);
+}
+
+bool StrictEquals(Interp& I, const JsValue& a, const JsValue& b)
 {
     if (a.type != b.type)
         return false;
@@ -525,6 +534,10 @@ bool StrictEquals(const JsValue& a, const JsValue& b)
     case JsType::Number:
         return NumCompare(a, b) == 0;
     case JsType::String:
+        // ASCII strings of different length differ without a look at the bytes.
+        if (a.as.str && b.as.str && a.as.str->len != b.as.str->len && JsStrIsAscii(a.as.str) && JsStrIsAscii(b.as.str))
+            return false;
+        ChargeStringCompare(I, a, b);
         return StrEq(a.as.str, b.as.str);
     case JsType::Object:
         return a.as.obj == b.as.obj;
@@ -543,7 +556,7 @@ static JsValue StringToNumberValue(const char* s, u32 len);
 Result<bool> LooseEqualsResult(Interp& I, const JsValue& a, const JsValue& b)
 {
     if (a.type == b.type)
-        return StrictEquals(a, b);
+        return StrictEquals(I, a, b);
     if ((a.type == JsType::Null && b.type == JsType::Undefined) ||
         (a.type == JsType::Undefined && b.type == JsType::Null))
         return true;

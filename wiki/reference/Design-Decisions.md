@@ -18963,16 +18963,19 @@ Rejected:
 
 ### Firmware table defects: skip, never guess (2026-12-21, DP-14)
 
-A null or stale XSDT/RSDT entry, a bad optional table (FADT, HPET, MCFG), a port block outside the 16-bit I/O space and a zero-length AML region are each dropped with one WARN; the machine keeps booting without that feature. Only the RSDP, the root table and the MADT stay fatal.
+A null or stale XSDT/RSDT entry, a bad optional table (FADT, HPET, MCFG), a port block outside the 16-bit I/O space and a zero-length AML region are each dropped with a WARN; the machine keeps booting without that feature. Only the RSDP, the root table and the MADT stay fatal.
+
+The exception is a table that protects the machine. `AcpiLookupTable` tells "absent" from "listed but unusable" and "an entry could not be read", and a `DUETOS_IOMMU_REQUIRE` build refuses to boot on the last two for DMAR and IVRS. An unreadable entry counts only while neither table was found: with a good DMAR in use, a stale entry elsewhere must not stop the machine. A null entry points at nothing and never counts.
 
 Rejected:
+- Reporting a malformed table as absent to every caller: the IOMMU code then took "no DMAR" for a successful boot.
 - Panicking on a malformed optional table to make firmware bugs visible: one bad table made the machine unbootable, and the WARN carries the same information.
 - Treating a zero-length OperationRegion as "length unknown": it switched the bounds check off for the whole region.
 - Assuming zero for the untouched bits when the read half of a partial field write fails (meant for write-only registers): it cleared neighbouring control bits. A write covering the whole access unit still needs no read.
 
 ### Script budget: charge at the dispatch point, no id index (2026-12-21, DP-16)
 
-Work done inside a builtin or DOM call counts against the script's step budget. Allocating builtins are metered in one place, by the arena bytes they leave behind (`ArenaWorkGuard`); only loops that allocate nothing carry their own charge. The budget saturates at zero, so a short single pass may ignore the result and the next evaluated node raises the Timeout.
+Work done inside a builtin or DOM call counts against the script's step budget. Allocating builtins are metered in one place, by the arena bytes they leave behind (`ArenaWorkGuard`); only loops that allocate nothing carry their own charge. Where such a loop has one shared routine, the charge sits there (`StrictEquals`, `ReadAttr`, `SetAttribute`) and the routine takes the `Interp`, so a new caller cannot forget it. The budget saturates at zero, so a short single pass may ignore the result and the next evaluated node raises the Timeout.
 
 Rejected:
 - A `Tick()` in every loop of every builtin: dozens of sites, and the next new builtin would miss it.
