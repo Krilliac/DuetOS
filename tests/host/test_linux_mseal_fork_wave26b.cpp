@@ -542,11 +542,28 @@ namespace duetos::subsystems::linux::internal
 
 namespace
 {
+constexpr u64 kCloneVfork = 0x00004000;
 constexpr u64 kCloneChildSettid = 0x01000000;
 constexpr u64 kCloneChildCleartid = 0x00200000;
 constexpr u64 kCloneParentSettid = 0x00100000;
 constexpr u64 kCloneSettls = 0x00080000;
 constexpr u64 kUserHalfMaxExclusive = 0x0000800000000000ULL;
+
+struct ScopedVforkSlot
+{
+    i32 slot = -1;
+    ScopedVforkSlot() = default;
+    ~ScopedVforkSlot() = default;
+    ScopedVforkSlot(const ScopedVforkSlot&) = delete;
+    ScopedVforkSlot& operator=(const ScopedVforkSlot&) = delete;
+};
+
+i32 VforkReserve(u64)
+{
+    return 0;
+}
+
+void VforkWaitForChild(core::Process*, u32, u64) {}
 
 LinuxMsealTable g_mseal_table{};
 constinit sync::SpinLock g_mseal_lock = {
