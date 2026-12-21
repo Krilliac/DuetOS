@@ -11381,6 +11381,8 @@ if(UNIX AND NOT MSVC)
     host_mm_world(mm_ram_accounting frame_allocator.cpp)
     # MEM-10: page fills happen outside the frame lock and are never skipped.
     host_mm_world(mm_frame_fill frame_allocator.cpp)
+    # MEM-17: empty slab blocks go back to the kernel heap.
+    host_mm_world(mm_slab_trim frame_allocator.cpp kheap.cpp slab.cpp)
 endif()
 
 # MEM-06: Win32 memory-status functions report the kernel's figures (32/64-bit).
