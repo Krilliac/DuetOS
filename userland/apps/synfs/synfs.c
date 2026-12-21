@@ -350,11 +350,6 @@ void _start(void)
             int l_pid;
             unsigned _pad1;
         };
-        struct synfs_timespec
-        {
-            i64 tv_sec;
-            i64 tv_nsec;
-        };
         const char* lock_path = "SYNFS.LCK";
         int ok = 1;
         const char* why = "ok";
@@ -449,22 +444,46 @@ void _start(void)
                 }
                 /* Exited-but-unreaped zombie child must NOT retain POSIX locks. */
                 {
-                    i64 zpid = sc1(57 /*fork*/, 0);
+                    int pfds[2] = {-1, -1};
+                    i64 prc = sc1(22 /*pipe*/, (u64)pfds);
+                    i64 zpid = (prc == 0) ? sc1(57 /*fork*/, 0) : -1;
                     if (zpid == 0)
                     {
+                        sc1(3 /*close*/, (u64)pfds[0]);
                         struct synfs_flock zl = {1, 0, 0, 20, 10, 0, 0};
                         int zok = sc3(72, (u64)b, 6 /*F_SETLK*/, (u64)&zl) == 0;
+                        if (zok)
+                        {
+                            char b1 = 'L';
+                            (void)sc3(1 /*write*/, (u64)pfds[1], (u64)&b1, 1);
+                        }
+                        /* Leave pfds[1] open so EOF arrives only during kernel exit teardown. */
                         sc1(231, zok ? 0 : 1);
                         DUET_USER_TRAP_UNREACHABLE();
                     }
-                    struct synfs_timespec ts = {0, 200000000};
-                    sc2(35 /*nanosleep*/, (u64)&ts, 0);
+                    int got_l = 0;
+                    if (prc == 0)
+                    {
+                        sc1(3 /*close*/, (u64)pfds[1]);
+                        char ch = 0;
+                        for (;;)
+                        {
+                            i64 rn = sc3(0 /*read*/, (u64)pfds[0], (u64)&ch, 1);
+                            if (rn == -4 /*-EINTR*/)
+                                continue;
+                            if (rn == 1 && ch == 'L')
+                                got_l = 1;
+                            else if (rn <= 0)
+                                break;
+                        }
+                        sc1(3 /*close*/, (u64)pfds[0]);
+                    }
                     struct synfs_flock ztake = {1, 0, 0, 20, 10, 0, 0};
-                    i64 zrc = (zpid > 0) ? sc3(72, (u64)b, 6 /*F_SETLK*/, (u64)&ztake) : -1;
+                    i64 zrc = (zpid > 0 && got_l) ? sc3(72, (u64)b, 6 /*F_SETLK*/, (u64)&ztake) : -1;
                     int zstatus = -1;
                     if (zpid > 0)
                         (void)sc6(61 /*wait4*/, (u64)zpid, (u64)&zstatus, 0, 0, 0, 0);
-                    if (zpid < 0 || zstatus != 0 || zrc != 0)
+                    if (prc != 0 || zpid < 0 || !got_l || zstatus != 0 || zrc != 0)
                     {
                         TAG("[synfs] flock FAIL zombie-lock\n");
                         if (ok)

@@ -91,7 +91,7 @@ def run(tmp, extra_env, planted=None):
         env["CIWATCH_PLANTED"] = str(planted)
     env.update(extra_env)
     proc = subprocess.run(["bash", str(SCRIPT), RUN_ID], env=env, capture_output=True, text=True, timeout=60)
-    return proc, (log.read_text(newline="") if log.exists() else "")
+    return proc, (log.open("r", encoding="utf-8", newline="").read() if log.exists() else "")
 
 
 def curl_args(log):

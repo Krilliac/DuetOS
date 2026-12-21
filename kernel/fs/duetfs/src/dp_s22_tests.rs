@@ -14,7 +14,7 @@ use crate::block_dev::{BlockDevice, BlockError, BlockResult};
 use crate::crc32::crc32;
 use crate::format::{
     BITMAP_LBA, BLOCK_SIZE, COMPAT_JOURNAL_LBA as JOURNAL_LBA, COMPAT_SNAPSHOT_LBA as SNAPSHOT_LBA,
-    JOURNAL_STATE_COMMITTED, MAX_INLINE_EXTENTS, NODE_KIND_UNUSED, NODE_SIZE, NODES_PER_BLOCK, ROOT_NODE_ID,
+    JOURNAL_STATE_COMMITTED, MAX_INLINE_EXTENTS, NODES_PER_BLOCK, NODE_KIND_UNUSED, NODE_SIZE, ROOT_NODE_ID,
     SNAPSHOT_BITMAP_OFFSET, SNAPSHOT_SB_OFFSET, SUPERBLOCK_LBA,
 };
 use crate::fs::{compute_sb_crc, Fs, FsError};
@@ -244,11 +244,11 @@ fn db_s22_06_fsck_repair_refuses_bitmap_overwrite_with_bad_extents() {
 
     let mut fs = Fs::open(&mut dev).expect("open");
     let rep = fs.fsck(true).expect("fsck(repair=true)");
-    assert!(rep.bad_extents > 0, "corrupt indirect header must increment bad_extents");
-    assert_eq!(
-        rep.repaired, 0,
-        "fsck must refuse bitmap repair while bad_extents > 0"
+    assert!(
+        rep.bad_extents > 0,
+        "corrupt indirect header must increment bad_extents"
     );
+    assert_eq!(rep.repaired, 0, "fsck must refuse bitmap repair while bad_extents > 0");
     drop(fs);
     assert!(
         bitmap_is_set(&dev, ind_data_lba),
@@ -595,8 +595,7 @@ fn db_s22_00_journal_apply_and_replay_issue_flush_barriers() {
 
     // Replay must also flush target writes before clearing descriptor to EMPTY.
     let mut replay_base = clone_dev(&base);
-    journal::inject_committed_for_test(&mut replay_base, &layout, 2, &[(target, &payload)])
-        .expect("inject committed");
+    journal::inject_committed_for_test(&mut replay_base, &layout, 2, &[(target, &payload)]).expect("inject committed");
     let mut rtrace = FlushTraceDev {
         inner: replay_base,
         journal_lba: layout.journal_lba,
@@ -629,5 +628,8 @@ fn db_s22_00_journal_apply_and_replay_issue_flush_barriers() {
         },
         read_only: false,
     };
-    assert!(ext.flush().is_err(), "writable ExternBlockDevice with flush=None must fail");
+    assert!(
+        ext.flush().is_err(),
+        "writable ExternBlockDevice with flush=None must fail"
+    );
 }
