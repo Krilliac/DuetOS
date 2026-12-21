@@ -18969,3 +18969,13 @@ Rejected:
 - A 64 KiB scratch per volume: 1 MiB of static memory for 16 slots, and a one-byte update would read and write 64 KiB. The piece loop touches only the sectors involved.
 - Capping the formatter at 4 KiB clusters: hides the installer failure, but FAT32 media formatted elsewhere stay unreadable and the FAT grows to 16 MiB per 16 GiB.
 - Letting a directory grow to the 64-cluster search bound: past 2 MiB every walk fails (FAT limit), which would hide all of its entries.
+
+### FAT32 folders are renamed by moving one record; `..` settles a torn move (2026-12-21, a-fat32)
+
+Files used to rename a folder by copying the tree and deleting the original. `Fat32RenameDirAtPath` plants the new record, rewrites `..` if the parent changed, then retires the old record, with a flush after each step. After a power cut with both records on disk, the mount scan keeps the record in the directory that `..` names.
+
+Rejected:
+- Rewriting `..` last: a cut before it leaves one record and a wrong `..`, a damaged volume that no duplicate scan would notice.
+- Retiring the old record first: a cut leaves neither name.
+- Letting `Fat32RenameAtPath` take folders: the Linux and Win32 rename calls use it and check only two paths, so a program could prepare a tree and move it over protected paths. They stay refused until they check every entry.
+- Carrying on after the device failed both the move and its undo: two records own one folder, and deleting either empties the other. The volume turns read-only until it is mounted again.

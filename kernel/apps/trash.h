@@ -49,9 +49,9 @@
  *     delete; one failure does not stop the rest.
  *
  * Folders:
- *   Folders never go to /TRASH. DirCopy / DirMove / DirRemoveTree walk
- *   a folder tree with the same verified file copy (see their comments
- *   for the bounds and what a failure leaves behind).
+ *   Folders never go to /TRASH. DirCopy walks a folder tree with the same
+ *   verified file copy, DirRemoveTree deletes one, DirMove renames in place
+ *   (see their comments for the bounds and what a failure leaves behind).
  *
  * Context: kernel, any task. TrashMove / TrashRestore / FileCopy /
  * FileMove / DirRemoveIfEmpty / DirCopy / DirMove / DirRemoveTree take
@@ -92,10 +92,10 @@ enum class MoveResult : u8
     Failed = 2,
     NotEmpty = 3,   // DirRemoveIfEmpty only: the folder has entries
     Blocked = 4,    // folder verbs: the screen callback refused an entry, or the folder is /TRASH
-    TooBig = 5,     // folder verbs: deeper than kTreeMaxDepth or a folder with kTreeListCap+ entries
+    TooBig = 5,     // folder verbs: past the bounds given at kTreeMaxDepth / DirMove
     IntoItself = 6, // DirCopy / DirMove: the destination is the source folder or inside it
-    // DirMove / DirRemoveTree stopped while removing the source: some of its
-    // entries may be gone (a move's copy is complete at the destination).
+    // DirRemoveTree stopped part-way: some entries may be gone. DirMove: the
+    // device failed and the (complete) folder shows under both names.
     // The only folder-verb failure that changed the disk: list again.
     Partial = 7,
 };
@@ -177,7 +177,7 @@ MoveResult FileMove(const fs::fat32::Volume* v, const char* src_path, const fs::
 /// DirRemoveTree; this stays for callers that must not delete contents.
 MoveResult DirRemoveIfEmpty(const fs::fat32::Volume* v, const char* path, const fs::fat32::DirEntry* expect);
 
-/// Deepest folder nesting DirCopy / DirMove / DirRemoveTree walk (the
+/// Deepest folder nesting DirCopy / DirRemoveTree walk (the
 /// folder itself is level 1), and the most entries one folder may hold
 /// (a listing that fills the buffer may be cut, so it is refused).
 inline constexpr u32 kTreeMaxDepth = 16;
@@ -192,12 +192,14 @@ inline constexpr u32 kTreeListCap = 128;
 MoveResult DirCopy(const fs::fat32::Volume* v, const char* src_path, const fs::fat32::DirEntry* expect,
                    const char* dst_path, TreeScreenFn screen = nullptr, void* screen_ctx = nullptr);
 
-/// Move (or, within one parent, rename) folder `src_path` to `dst_path`:
-/// DirCopy, then the source tree is removed entry by entry, each one only
-/// after its copy was found at the destination. A failure while copying
-/// leaves the source as it was and no copy; a failure while removing
-/// (MoveResult::Partial) leaves the whole copy and whatever of the source
-/// was not yet removed (never neither). /TRASH itself is refused.
+/// Move (or, within one parent, rename) folder `src_path` to `dst_path` in
+/// place (fat32.h Fat32RenameDirAtPath): nothing inside is copied, clusters,
+/// times and attributes stay, and a power cut leaves the old or the new name.
+/// `dst_path` may be the same name in another letter case. With `screen` the
+/// whole tree is checked first: any folder size, up to 128 levels and 2^20
+/// entries (TooBig beyond). A failure leaves the old name; only when the
+/// device fails the way back as well do both show (MoveResult::Partial, and
+/// the volume is read-only until it is mounted again). /TRASH is refused.
 MoveResult DirMove(const fs::fat32::Volume* v, const char* src_path, const fs::fat32::DirEntry* expect,
                    const char* dst_path, TreeScreenFn screen = nullptr, void* screen_ctx = nullptr);
 

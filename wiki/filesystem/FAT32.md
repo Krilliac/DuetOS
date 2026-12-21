@@ -394,7 +394,8 @@ other mount point uses it (`kernel/shell/shell_netfs_mount.cpp`). Both helpers:
 - **In-place + offset-write + append + create + delete + rename write paths
   shipped** — `Fat32WriteInPlace`, `Fat32AppendAtPath`,
   `Fat32WriteAtPath`, `Fat32CreateAtPath`, `Fat32DeleteAtPath`,
-  `Fat32RenameAtPath`, exercised by Notes / Files / Screenshot /
+  `Fat32RenameAtPath` (files), `Fat32RenameDirAtPath` (folders, see
+  [Folder rename](#folder-rename-and-move)), exercised by Notes / Files / Screenshot /
   session restore. `Fat32WriteAtPath` may extend the cluster chain but
   rejects sparse writes (`offset > current size`). Every write computes
   its end with subtraction-first checked arithmetic and rejects anything
@@ -487,6 +488,7 @@ W = write, F = flush:
 | Truncate to 0 | W record (first 0, size 0) -> F -> zeros -> F -> discard | old, or empty + leak |
 | Shrink | W size -> F -> W FAT[last kept] = EOC -> F -> zeros -> F -> discard | old, new, or new + leak |
 | Rename | W plant dst -> F (skipped when both records share a sector) -> W src 0xE5 -> F | src, both (twin), or dst |
+| Folder rename / move | W new record -> F -> W `..` -> F -> W old record 0xE5 -> F (`..` only for a new parent) | old, both (settled at the next mount), or new |
 | Rename over | delete dst (above) -> rename | as above, never neither |
 | Mkdir / dir growth | zeroed cluster + EOC -> F -> record / link | |
 
@@ -507,7 +509,39 @@ A device with no flush support has no barrier at all: operations proceed in
 issue order with one WARN per mount ("no flush support; crash ordering not
 guaranteed") and frees are not inhibited.
 
-**Dirty flag and mount-time scan.** Before its first metadata write each
+### Folder rename and move
+
+`Fat32RenameDirAtPath` moves one directory record, so a folder of any size
+takes 4 sector writes (host test, 100 to 1,000 files; copy-and-delete took 826
+writes for 100 files and refused 128 or more). First cluster, times and
+attributes stay, files open inside stay open, and `..` follows a new parent.
+
+While both records exist, `..` says which one is current, because it is
+rewritten only after the new record is durable and before the old one goes. No
+state needs `..` repaired. A name that differs in letter case only is rewritten
+inside its own slots in one sector write; when the new spelling needs more or
+fewer slots it is an ordinary rename.
+
+Refused before anything is written: the volume root, an existing destination, a
+destination inside the folder (compared by record, not by name), reserved
+paths, a folder in the shared table, and, for a new parent, a folder whose `.`
+or `..` record is damaged. When a write fails the old name is put back. If the
+device fails that as well, both records may stay: the volume then turns
+read-only and stays dirty (`Fat32LatchShared`), because deleting "one of the
+two folders" would empty the other, and the next mount settles it.
+
+`Fat32RenameAtPath` still refuses a folder. It backs the Linux and Win32
+rename calls, which check only the two paths they are given; moving a prepared
+folder would carry entries past the canary and persistence checks. Files goes
+through `trash::DirMove`, which checks every entry first. GAP: Linux and Win32
+folder renames on FAT32 fail until those callers check the whole tree.
+
+Host test: `test_fat32_dir_move` (power cut and device error at every write,
+and again during the repair at the next mount).
+
+### Dirty flag and mount-time scan
+
+Before its first metadata write each
 mount clears the FAT[1] clean-shutdown bit (bit 27, both FAT copies) and
 flushes. Only a mount that FOUND the volume clean sets the bit again at
 unmount or shutdown, and only if nothing leaked, the shared table is empty and
@@ -553,8 +587,12 @@ directory reached through two records is walked twice; its records are
 deduplicated by address, so they never look like twins. Exactly two
 distinct regular-file records with equal first cluster, size and
 attributes are a torn rename: the second-encountered record is retired
-without freeing, then a flush. Anything else (3+ owners, mismatched size
-or attributes, a directory) drops nothing: the chain goes into the
+without freeing, then a flush. Exactly two directory records with equal
+attributes are a folder move cut short when one of them lies in the
+directory that the folder's `..` names: the other one is retired
+("interrupted folder move settled"). Anything else (3+ owners, mismatched
+size or attributes, a folder whose `..` names neither place) drops nothing:
+the chain goes into the
 volume's shared table (32 rows) and is never freed, truncated or appended,
 and the mount WARNs "needs fsck" and fires the (reused)
 `kStorageDeviceGone` probe; when the table overflows, frees are inhibited

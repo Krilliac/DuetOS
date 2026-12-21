@@ -736,23 +736,29 @@ enum class Fat32ReplaceStatus : u8
 Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume* v, const char* final_path, const char* staging_path,
                                                    const void* buf, u64 len);
 
-/// Rename a regular file from `src_path` to `dst_path`. v0
-/// implementation is a copy-then-delete: read the source's
-/// bytes via Fat32ReadFile, Fat32CreateAtPath the destination
-/// with the same bytes, then Fat32DeleteAtPath the source.
-/// Both paths are volume-relative (leading '/' tolerated).
-///
-/// Constraints (v0):
-///   - Source must exist and be a regular file (not a directory).
-///   - Destination must NOT exist (no implicit overwrite).
-///   - Source size must fit in the bounce buffer (kRenameMax).
-///     Larger files return false rather than performing a
-///     truncating copy.
-///
-/// Returns true on success, false on any validation / I/O /
-/// allocation failure. Non-atomic: a power loss between the
-/// create and delete leaves both names live (sub-GAP).
+/// Rename or move the regular file `src_path` to `dst_path` (both
+/// volume-relative, leading '/' tolerated) by moving its directory record:
+/// the cluster chain stays, no data is copied, open descriptions follow.
+/// Refuses a directory (Fat32RenameDirAtPath) and an existing destination.
+/// A power cut leaves the old name, the new name, or both; the next mount
+/// drops one of a pair. False = refused or an I/O error.
 bool Fat32RenameAtPath(const Volume* v, const char* src_path, const char* dst_path);
+
+/// Rename or move the directory `src_path` to `dst_path` in place, in a
+/// handful of sector writes whatever the folder holds. First cluster, times
+/// and attributes are kept, ".." follows a new parent, and files open inside
+/// stay open. A new name that differs only in letter case is allowed.
+/// Refuses the root, a destination that exists or lies inside `src_path`, a
+/// system-reserved path, and a folder whose dot records are damaged.
+/// False = refused, or an I/O error: then the old name is back, or, when the
+/// device failed that as well, both names show and the volume is read-only.
+/// After a power cut the next mount shows the whole folder under the old or
+/// the new name (wiki/filesystem/FAT32.md "Crash consistency").
+///
+/// It checks these two paths only. A caller that enforces rules on paths
+/// (canary files, protected persistence paths) must check every entry inside
+/// the folder under its old and new path first, as trash::DirMove does.
+bool Fat32RenameDirAtPath(const Volume* v, const char* src_path, const char* dst_path);
 
 /// Overwrite-capable rename variant (POSIX rename(2) / atomic-replace
 /// semantics): if `dst_path` already exists as a regular file, replaces it

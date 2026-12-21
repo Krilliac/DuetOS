@@ -79,7 +79,8 @@ bool Fat32ChainShared(const Volume& v, u32 first_cluster);
 // Mount-time duplicate-chain reconciliation (Fat32Probe, writable volume
 // whose clean bit is clear; mount + slot guard held). Retires the second
 // record of an exact torn-rename twin pair (equal first cluster, size and
-// attributes, distinct records) without freeing; records every other shared
+// attributes, distinct records) without freeing - for a folder, the record in
+// the directory its ".." does not name; records every other shared
 // chain in the volume's shared table (or inhibits frees) and WARNs "needs
 // fsck". Bounded by a per-mount I/O budget; an incomplete scan inhibits
 // frees for the mount. It repairs torn renames only and never certifies the
@@ -102,6 +103,18 @@ void Fat32ResetDurability(const Volume& v);
 // Stamp the SFN record at (lba, off) and its same-sector LFN fragments 0xE5
 // in one sector write. Frees nothing and touches no tracking state.
 bool RetireRecordOnDisk(const Volume& v, u64 lba, u32 off);
+
+// The parent directory that the ".." record of the directory at `dir` names
+// (the root is returned as v.root_cluster). False on a read error, or unless
+// the directory starts with a "." record naming itself and a ".." record.
+bool ReadDirParent(const Volume& v, u32 dir, u32* parent);
+// Point that ".." record at `parent`, in one sector write. Same checks.
+bool WriteDirParent(const Volume& v, u32 dir, u32 parent);
+// Two live records may own the chain at `first` (a move that could neither be
+// finished nor taken back): refuse every further write of this mount, since a
+// delete through one record would empty the other, and leave the volume dirty
+// so that the next mount settles it.
+void Fat32LatchShared(const Volume& v, u32 first, const char* why);
 
 // On-disk SFN walker. `visit` receives the absolute sector LBA,
 // the 32-byte offset inside that sector, the raw 32-byte record,

@@ -722,6 +722,22 @@ void Fat32ResetDurability(const Volume& v)
     DurabilityFor(v) = DurabilityState{};
 }
 
+void Fat32LatchShared(const Volume& v, u32 first, const char* why)
+{
+    DurabilityState& d = DurabilityFor(v);
+    d.keep_dirty = true;
+    if (!Fat32ChainShared(v, first))
+    {
+        if (d.shared_count < kSharedChainCap)
+            d.shared[d.shared_count++] = first;
+        else
+            d.frees_inhibited = true;
+    }
+    const_cast<Volume&>(v).read_only = true;
+    KLOG_WARN_S("fs/fat32", "chain may have two records: volume read-only until the next mount settles it", "why", why);
+    NoteNeedsFsck(first);
+}
+
 void Fat32LeakUnpublished(const Volume& v, u32 first_cluster, const char* why)
 {
     // GAP: no orphan registry yet - the clusters stay allocated until an
@@ -731,6 +747,55 @@ void Fat32LeakUnpublished(const Volume& v, u32 first_cluster, const char* why)
     KLOG_WARN_S("fs/fat32", "clusters leaked after a failed write (status unknown); volume needs fsck", "why", why);
     KLOG_DEBUG_V("fs/fat32", "leaked chain starts at cluster", first_cluster);
     NoteNeedsFsck(first_cluster);
+}
+
+namespace
+{
+
+// Load the first sector of the directory at `dir` into the volume scratch.
+// False on a read error, or unless it starts with a "." record that names
+// `dir` and a ".." record.
+bool LoadDotRecords(const Volume& v, u32 dir, u64* lba)
+{
+    ClusterPiece piece{};
+    if (!ReadClusterPiece(v, dir, 0, 64, &piece))
+        return false;
+    *lba = piece.lba;
+    const u8* const dot = VolumeScratch(&v);
+    const u8* const up = dot + 32;
+    bool ok = dot[0] == '.' && up[0] == '.' && up[1] == '.' && (dot[11] & kAttrDirectory) != 0 &&
+              (up[11] & kAttrDirectory) != 0 && dot[11] != kAttrLongName && up[11] != kAttrLongName;
+    for (u32 i = 1; i < 11; ++i)
+        ok = ok && dot[i] == ' ' && (i == 1 || up[i] == ' ');
+    const u32 self = (u32(LeU16(dot + 20)) << 16) | LeU16(dot + 26);
+    return ok && (self & 0x0FFFFFFFu) == dir;
+}
+
+} // namespace
+
+bool ReadDirParent(const Volume& v, u32 dir, u32* parent)
+{
+    u64 lba = 0;
+    if (!LoadDotRecords(v, dir, &lba))
+        return false;
+    const u8* const up = VolumeScratch(&v) + 32;
+    const u32 c = ((u32(LeU16(up + 20)) << 16) | LeU16(up + 26)) & 0x0FFFFFFFu;
+    *parent = (c == 0) ? v.root_cluster : c; // FAT names the root 0 here
+    return true;
+}
+
+bool WriteDirParent(const Volume& v, u32 dir, u32 parent)
+{
+    u64 lba = 0;
+    if (v.read_only || !Fat32MarkDirty(v) || !LoadDotRecords(v, dir, &lba))
+        return false;
+    u8* const up = VolumeScratch(&v) + 32;
+    const u32 c = (parent == v.root_cluster) ? 0 : parent;
+    up[20] = static_cast<u8>((c >> 16) & 0xFF);
+    up[21] = static_cast<u8>((c >> 24) & 0xFF);
+    up[26] = static_cast<u8>(c & 0xFF);
+    up[27] = static_cast<u8>((c >> 8) & 0xFF);
+    return VolumeBlockWrite(v, lba, 1, VolumeScratch(&v)) == 0;
 }
 
 namespace
@@ -1007,9 +1072,56 @@ void ScanIncomplete(const Volume& v, const char* why)
     NoteNeedsFsck(0xFA7D0000u);
 }
 
+// Does the directory chain at `dir` hold sector `lba`? False when a link
+// cannot be read or the chain is over-long.
+bool DirChainHasSector(const Volume& v, u32 dir, u64 lba, bool* has)
+{
+    *has = false;
+    if (lba < v.data_start_sector)
+        return true;
+    const u64 target = (lba - v.data_start_sector) / v.sectors_per_cluster + 2u;
+    const u32 max_hops = kFat32MaxDirBytes / (v.sectors_per_cluster * v.bytes_per_sector);
+    u32 c = dir;
+    for (u32 hop = 0; hop < max_hops; ++hop)
+    {
+        if (c == target)
+        {
+            *has = true;
+            return true;
+        }
+        u32 next = 0;
+        const FatLink link = ReadFatLink(v, c, &next);
+        if (link != FatLink::Next)
+            return link == FatLink::End;
+        c = next;
+    }
+    return false;
+}
+
+// Two directory records name one folder. If that is a folder move cut short
+// (Fat32RenameDirAtPath), the folder's ".." says how far it got: it names the
+// new parent only once the new record was durable. The stale record is the one
+// in the other directory; for a rename within one directory either may go.
+// Null when the records do not look like that: a real cross-link.
+const ScanRecord* StaleHalfOfTornDirMove(const Volume& v, const ScanCandidate& cand)
+{
+    const ScanRecord& a = cand.first_two[0];
+    const ScanRecord& b = cand.first_two[1];
+    u32 parent = 0;
+    bool a_home = false;
+    bool b_home = false;
+    if (!ReadDirParent(v, cand.first_cluster, &parent) || !DirChainHasSector(v, parent, a.lba, &a_home) ||
+        !DirChainHasSector(v, parent, b.lba, &b_home))
+        return nullptr;
+    if (a_home)
+        return &b;
+    return b_home ? &a : nullptr;
+}
+
 // Settle one repeated first cluster: an exact twin (two DISTINCT
 // regular-file records, same size and attributes: a torn rename) loses its
-// second record, chain kept; anything else is a real cross-link - drop
+// second record, chain kept; a torn folder move loses its stale record
+// (StaleHalfOfTornDirMove); anything else is a real cross-link - drop
 // nothing, never free it. False once the shared table overflows (frees are
 // then inhibited for the mount and further resolution is pointless).
 bool ResolveSharedCandidate(const Volume& v, DurabilityState& d, const ScanCandidate& cand, bool* retired_any)
@@ -1026,6 +1138,18 @@ bool ResolveSharedCandidate(const Volume& v, DurabilityState& d, const ScanCandi
         *retired_any = true;
         KLOG_WARN_V("fs/fat32", "mount: torn-rename twin record retired (chain kept) at cluster", cand.first_cluster);
         return true;
+    }
+    if (cand.owners == 2 && distinct && a.attributes == b.attributes && a.size == b.size &&
+        (a.attributes & kAttrDirectory) != 0)
+    {
+        const ScanRecord* const stale = StaleHalfOfTornDirMove(v, cand);
+        if (stale != nullptr && RetireRecordOnDisk(v, stale->lba, stale->off))
+        {
+            *retired_any = true;
+            KLOG_WARN_V("fs/fat32", "mount: interrupted folder move settled (folder kept) at cluster",
+                        cand.first_cluster);
+            return true;
+        }
     }
     KLOG_WARN_V("fs/fat32", "mount: cluster chain owned by several records, kept; volume needs fsck",
                 cand.first_cluster);

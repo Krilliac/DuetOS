@@ -20,9 +20,8 @@
  * Scope limits (v0):
  *   - Mutation (rename / delete-to-trash / copy / move / new file / new
  *     folder) only on FAT32; delete only on the writable /scratch ramfs
- *     dir. Folders are renamed, copied, moved and deleted as whole trees
- *     (trash.h DirCopy / DirMove / DirRemoveTree); a folder rename or move
- *     copies the tree and then removes the source.
+ *     dir. Folders are copied and deleted as whole trees and renamed or
+ *     moved in place (trash.h DirCopy / DirRemoveTree / DirMove).
  *   - Enter on a file: .exe / .elf launch sandboxed; FAT32 .TXT opens in
  *     Notes (Save there asks, then writes the file back to its own path),
  *     FAT32 .BMP in ImageView; any other file opens by

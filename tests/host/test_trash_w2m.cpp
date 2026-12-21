@@ -35,6 +35,7 @@
 #include "security/ir_runbook.h"
 #include "util/random.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -74,16 +75,6 @@ std::vector<duetos::u8> g_corrupt_match;
 duetos::u64 g_writes = 0;
 bool g_write_fail_armed = false;
 duetos::u64 g_write_budget = 0;
-
-// Vanishing copy: when armed, right after write number `g_vanish_at` the
-// directory entry with the 8.3 name `g_vanish_name` (11 bytes, space
-// padded) that sits highest on the disk is marked deleted in place (0xE5),
-// as if that copy were lost between a folder move's copy pass and its
-// remove pass. A raw edit, not a FAT32 call: the driver is mid-operation.
-bool g_vanish_armed = false;
-bool g_vanish_fired = false;
-duetos::u64 g_vanish_at = 0;
-const char* g_vanish_name = nullptr;
 
 // Read fault: when armed, every read that covers sector `g_read_fail_lba`
 // fails (an unreadable directory cluster).
@@ -185,21 +176,6 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
         g_corrupt_armed = false;
         g_corrupt_fired = true;
         g_disk[static_cast<std::size_t>(lba) * kSectorBytes + 3u] ^= 0xFFu;
-    }
-    if (g_vanish_armed && g_writes == g_vanish_at)
-    {
-        g_vanish_armed = false;
-        std::size_t hit = g_disk.size();
-        for (std::size_t off = 0; off + 32u <= g_disk.size(); off += 32u)
-        {
-            if (std::memcmp(&g_disk[off], g_vanish_name, 11u) == 0)
-                hit = off;
-        }
-        if (hit != g_disk.size())
-        {
-            g_disk[hit] = 0xE5u;
-            g_vanish_fired = true;
-        }
     }
     return 0;
 }
@@ -1126,76 +1102,50 @@ void TestRestoreScreenRefusesAnchoredProtectedPaths()
     sec::PersistenceSetMode(sec::PersistenceMode::Advisory);
 }
 
-// L05 fix cycle 3: a folder move removes each source entry only once its
-// copy is found at the destination (trash.cpp TreeRemoveHeld, the mirror
-// check). Here OUT/A.TXT is lost after the copy pass finished: the remove
-// pass must stop at SRC/A.TXT and keep it, so the file is never in neither
-// place. Without the check the source goes too and the move says Ok.
-void TestFolderMoveKeepsSourceWhoseCopyVanished()
-{
-    const Volume* v = FreshVolume();
-    Tree t = PlantTree(v);
-    g_writes = 0;
-    EXPECT_TRUE(trash::DirCopy(v, "SRC", nullptr, "OUT") == trash::MoveResult::Ok);
-    const u64 copy_writes = g_writes;
-
-    v = FreshVolume();
-    t = PlantTree(v);
-    g_probe_trash_only = true;
-    g_writes = 0;
-    // The first write of the remove pass belongs to SRC/EMPTY, the first
-    // entry of SRC; A.TXT is reached after EMPTY and SUB are gone.
-    g_vanish_at = copy_writes + 1u;
-    g_vanish_name = "A       TXT";
-    g_vanish_fired = false;
-    g_vanish_armed = true;
-    const trash::MoveResult moved = trash::DirMove(v, "SRC", nullptr, "OUT");
-    g_vanish_armed = false;
-    EXPECT_TRUE(g_vanish_fired);
-    EXPECT_FALSE(Exists(v, "OUT/A.TXT")); // the copy that was lost
-    EXPECT_TRUE(moved == trash::MoveResult::Partial);
-    EXPECT_TRUE(Holds(v, "SRC/A.TXT", t.a)); // its source was not removed
-    // Entries whose copy was found went as usual before the stop.
-    EXPECT_FALSE(Exists(v, "SRC/SUB"));
-    EXPECT_TRUE(Holds(v, "OUT/SUB/B.TXT", t.b));
-    EXPECT_TRUE(Holds(v, "OUT/SUB/DEEP/C.TXT", t.c));
-}
-
-// L05 fix cycle 1: a folder move / delete that stops while the source is
-// being removed has changed the disk (entries are gone; a move's copy is
-// complete). That is MoveResult::Partial, not the Failed of a refusal that
-// touched nothing, so Files lists again and says what is left. Pre-fix
-// both were Failed.
+// L05 fix cycle 1: a folder delete that stops part-way has changed the disk
+// (entries are gone). That is MoveResult::Partial, not the Failed of a refusal
+// that touched nothing, so Files lists again and says what is left. A folder
+// move is one record: when the device dies in the middle of it, the folder is
+// whole under the old name, the new name or both, and only "both" is Partial.
 void TestFolderRemoveStoppedPartWayIsPartial()
 {
-    // Writes of the copy phase alone, and of a whole move, on identical
-    // volumes: a budget between the two stops the device inside the remove.
     const Volume* v = FreshVolume();
     Tree t = PlantTree(v);
-    g_writes = 0;
-    EXPECT_TRUE(trash::DirCopy(v, "SRC", nullptr, "OUT") == trash::MoveResult::Ok);
-    const u64 copy_writes = g_writes;
-    v = FreshVolume();
-    t = PlantTree(v);
     g_writes = 0;
     EXPECT_TRUE(trash::DirMove(v, "SRC", nullptr, "OUT") == trash::MoveResult::Ok);
     const u64 move_writes = g_writes;
-    EXPECT_TRUE(move_writes >= copy_writes + 4u);
+    EXPECT_TRUE(move_writes >= 2u && move_writes <= 8u); // no copy
+    u32 partials = 0;
+    for (u64 budget = 0; budget < move_writes; ++budget)
+    {
+        v = FreshVolume();
+        t = PlantTree(v);
+        // The under-hold probe is about the trash's own logging: with a device
+        // fault injected only the trash's line counts.
+        g_probe_trash_only = true;
+        g_write_budget = budget;
+        g_write_fail_armed = true;
+        const trash::MoveResult moved = trash::DirMove(v, "SRC", nullptr, "OUT");
+        g_write_fail_armed = false;
+        const bool old_name = TreeAt(v, "SRC", t);
+        const bool new_name = Exists(v, "OUT") && TreeAt(v, "OUT", t);
+        EXPECT_TRUE(old_name || new_name);
+        if (moved == trash::MoveResult::Partial)
+        {
+            ++partials;
+            EXPECT_TRUE(old_name && new_name);
+            // A delete through one name would empty the other.
+            EXPECT_TRUE(trash::DirRemoveTree(v, "SRC", nullptr) != trash::MoveResult::Ok);
+            EXPECT_TRUE(TreeAt(v, "OUT", t));
+        }
+        else
+        {
+            EXPECT_TRUE(moved == (new_name ? trash::MoveResult::Ok : trash::MoveResult::Failed));
+        }
+    }
+    EXPECT_TRUE(partials != 0u);
 
-    v = FreshVolume();
-    t = PlantTree(v);
-    // The under-hold probe is about the trash's own logging: with a device
-    // fault injected only the trash's line counts, so the Partial outcome
-    // is covered too (it must be logged after the hold is released).
-    g_probe_trash_only = true;
-    g_write_budget = copy_writes + (move_writes - copy_writes) / 2u;
-    g_write_fail_armed = true;
-    const trash::MoveResult moved = trash::DirMove(v, "SRC", nullptr, "OUT");
-    g_write_fail_armed = false;
-    EXPECT_TRUE(moved == trash::MoveResult::Partial);
-    EXPECT_TRUE(TreeAt(v, "OUT", t)); // the copy is whole: never neither
-
-    // A delete stopped the same way.
+    // A delete stopped part-way.
     v = FreshVolume();
     t = PlantTree(v);
     g_writes = 0;
@@ -1220,8 +1170,7 @@ void TestFolderRemoveStoppedPartWayIsPartial()
 }
 
 // A copy that reaches the disk wrong deep in the tree fails the whole
-// verb: the partial copy is removed and the source keeps every byte, for
-// a copy and for a move alike.
+// verb: the partial copy is removed and the source keeps every byte.
 void TestFolderCopyFailureRollsBack()
 {
     const Volume* v = FreshVolume();
@@ -1229,20 +1178,15 @@ void TestFolderCopyFailureRollsBack()
     const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
     const std::size_t at = static_cast<std::size_t>(3u * cluster_bytes);
     EXPECT_TRUE(at + 32u < t.big.size());
-    for (int round = 0; round < 2; ++round)
-    {
-        g_corrupt_match.assign(t.big.begin() + static_cast<std::ptrdiff_t>(at),
-                               t.big.begin() + static_cast<std::ptrdiff_t>(at + 32u));
-        g_corrupt_fired = false;
-        g_corrupt_armed = true;
-        const trash::MoveResult rc =
-            (round == 0) ? trash::DirCopy(v, "SRC", nullptr, "OUT") : trash::DirMove(v, "SRC", nullptr, "OUT");
-        EXPECT_TRUE(rc == trash::MoveResult::Failed);
-        EXPECT_TRUE(g_corrupt_fired);
-        g_corrupt_armed = false;
-        EXPECT_FALSE(Exists(v, "OUT"));
-        EXPECT_TRUE(TreeAt(v, "SRC", t));
-    }
+    g_corrupt_match.assign(t.big.begin() + static_cast<std::ptrdiff_t>(at),
+                           t.big.begin() + static_cast<std::ptrdiff_t>(at + 32u));
+    g_corrupt_fired = false;
+    g_corrupt_armed = true;
+    EXPECT_TRUE(trash::DirCopy(v, "SRC", nullptr, "OUT") == trash::MoveResult::Failed);
+    EXPECT_TRUE(g_corrupt_fired);
+    g_corrupt_armed = false;
+    EXPECT_FALSE(Exists(v, "OUT"));
+    EXPECT_TRUE(TreeAt(v, "SRC", t));
 }
 
 // Bounds are checked before anything is changed: a tree deeper than
@@ -1265,7 +1209,6 @@ void TestFolderBoundsRefuseBeforeChanging()
 
     EXPECT_TRUE(Fat32MkdirAtPath(v, (path + "/N").c_str())); // one level too deep
     EXPECT_TRUE(trash::DirCopy(v, "D0", nullptr, "D0DEEP") == trash::MoveResult::TooBig);
-    EXPECT_TRUE(trash::DirMove(v, "D0", nullptr, "D0DEEP") == trash::MoveResult::TooBig);
     EXPECT_TRUE(trash::DirRemoveTree(v, "D0", nullptr) == trash::MoveResult::TooBig);
     EXPECT_FALSE(Exists(v, "D0DEEP"));
     EXPECT_TRUE(Holds(v, (path + "/LEAF.TXT").c_str(), body));
@@ -1283,8 +1226,52 @@ void TestFolderBoundsRefuseBeforeChanging()
     EXPECT_TRUE(trash::DirCopy(v, "WIDE", nullptr, "WIDE3") == trash::MoveResult::TooBig);
     EXPECT_TRUE(trash::DirRemoveTree(v, "WIDE", nullptr) == trash::MoveResult::TooBig);
     EXPECT_FALSE(Exists(v, "WIDE3"));
-    EXPECT_TRUE(Holds(v, "WIDE/F000.TXT", body));
-    EXPECT_TRUE(Holds(v, "WIDE/LAST.TXT", body));
+
+    // A move changes one record, so neither bound applies. Its screen still
+    // sees every entry: a folder is listed in pages, across subfolders.
+    for (u32 i = 0; i < 300u; ++i)
+    {
+        char name[32];
+        std::snprintf(name, sizeof(name), "WIDE/G%03u.TXT", i);
+        Put(v, name, body);
+        if (i % 50u == 0u)
+        {
+            std::snprintf(name, sizeof(name), "WIDE/S%03u", i);
+            EXPECT_TRUE(Fat32MkdirAtPath(v, name));
+            Put(v, (std::string(name) + "/IN.TXT").c_str(), body);
+        }
+    }
+    struct Seen
+    {
+        std::vector<std::string> src;
+        std::string veto;
+    } seen;
+    const auto screen = [](const char* src, const char* dst, void* cx) -> bool
+    {
+        auto* s = static_cast<Seen*>(cx);
+        s->src.push_back(std::string(src) + ">" + dst);
+        return s->veto == src;
+    };
+    seen.veto = "WIDE/G299.TXT"; // on the last page
+    EXPECT_TRUE(trash::DirMove(v, "WIDE", nullptr, "WIDE4", screen, &seen) == trash::MoveResult::Blocked);
+    EXPECT_FALSE(Exists(v, "WIDE4"));
+    seen.veto = "WIDE/S250/IN.TXT";
+    EXPECT_TRUE(trash::DirMove(v, "WIDE", nullptr, "WIDE4", screen, &seen) == trash::MoveResult::Blocked);
+    seen.veto.clear();
+    seen.src.clear();
+    EXPECT_TRUE(trash::DirMove(v, "WIDE", nullptr, "WIDE4", screen, &seen) == trash::MoveResult::Ok);
+    std::sort(seen.src.begin(), seen.src.end());
+    EXPECT_TRUE(std::adjacent_find(seen.src.begin(), seen.src.end()) == seen.src.end()); // each entry once
+    EXPECT_EQ(seen.src.size(), std::size_t(1u + 128u + 300u + 2u * 6u));                 // and every one
+    EXPECT_FALSE(Exists(v, "WIDE"));
+    EXPECT_TRUE(Holds(v, "WIDE4/S250/IN.TXT", body));
+
+    seen.src.clear();
+    EXPECT_TRUE(trash::DirMove(v, "D0", nullptr, "D0DEEP", screen, &seen) == trash::MoveResult::Ok);
+    EXPECT_EQ(seen.src.size(), std::size_t(trash::kTreeMaxDepth + 2u));
+    EXPECT_TRUE(Holds(v, ("D0DEEP" + path.substr(2) + "/LEAF.TXT").c_str(), body));
+    EXPECT_TRUE(Holds(v, "WIDE4/F000.TXT", body));
+    EXPECT_TRUE(Holds(v, "WIDE4/LAST.TXT", body));
 }
 
 } // namespace
@@ -1308,7 +1295,6 @@ int main()
     TestUnreadableFolderIsNotTakenForEmpty();
     TestFolderRemoveScreensAgainAtRemoval();
     TestFolderRemoveStoppedPartWayIsPartial();
-    TestFolderMoveKeepsSourceWhoseCopyVanished();
     TestFolderCopyFailureRollsBack();
     TestFolderBoundsRefuseBeforeChanging();
     // Every failure path above logs; none of it may run under the hold.
