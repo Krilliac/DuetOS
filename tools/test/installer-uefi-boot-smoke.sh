@@ -7,7 +7,9 @@
 #
 # What it does:
 #   1. Builds a one-entry install ISO (grub-mkrescue) that boots the kernel
-#      with `boot=tty autologin=1`, and a blank 1 GiB NVMe disk.
+#      with `boot=tty autologin=1`, and a blank sparse 20 GiB NVMe disk. The
+#      size matters: above 8 GiB Fat32Format picks clusters over 4 KiB, which
+#      the driver once refused to mount after the disk was already formatted.
 #   2. Boot 1 (OVMF, ISO + blank disk): waits for the shell, logs in as
 #      admin with the first-boot one-time password the kernel prints on
 #      serial (`login admin <one-time> <new>`; install is admin-gated; the
@@ -40,6 +42,7 @@
 # Usage:   tools/test/installer-uefi-boot-smoke.sh [BUILD_DIR]
 # Env:     DUETOS_BOOT_TIMEOUT  seconds per boot phase (default 420)
 #          DUETOS_INSTALL_TIMEOUT  seconds for the install itself (default 3600)
+#          DUETOS_INSTALL_DISK_SIZE  size of the blank disk (default 20G, sparse)
 #          DUETOS_KEEP_WORK=1   keep the work dir (disk image, logs)
 # Needs:   qemu-system-x86_64, OVMF, grub-mkrescue + xorriso, sgdisk, mtools.
 # Exit:    0 PASS, 1 FAIL, 2 missing tool / wrong build.
@@ -88,7 +91,7 @@ trap cleanup EXIT
 ACCEL="tcg"
 [[ -r /dev/kvm && -w /dev/kvm ]] && ACCEL="kvm:tcg"
 DISK="${WORK}/disk.img"
-truncate -s 1G "${DISK}"
+truncate -s "${DUETOS_INSTALL_DISK_SIZE:-20G}" "${DISK}"
 
 # ---- 1. install ISO ---------------------------------------------------------------
 mkdir -p "${WORK}/iso/boot/grub"

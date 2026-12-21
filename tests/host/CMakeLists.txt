@@ -11361,3 +11361,23 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
 )
+
+# a-fat32: FAT32 volumes with 8..64 KiB clusters on sparse 4..64 GiB fake disks
+# (format, mount, round trips past the 4 KiB scratch, 2 MiB directory limit).
+add_host_test(fat32_large_clusters)
+target_compile_definitions(test_fat32_large_clusters PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_fat32_large_clusters
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_reserved.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_volume.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+)
+target_link_libraries(test_fat32_large_clusters PRIVATE Threads::Threads)
