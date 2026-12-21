@@ -6435,7 +6435,13 @@ void OnTimerTick(u64 now_ticks)
     // passing nullptr for the idle slot is harmless even though
     // that path early-returns inside the detector anyway.
     const char* cur_name = (cur != nullptr) ? cur->name : nullptr;
-    diag::SoftLockupTick(now_ticks, (cur != nullptr && !cur_is_idle) ? TaskId(cur) : 0, cur_name);
+    // A task that is alone on this CPU by choice counts as "not stuck" too.
+    const cpu::PerCpu* lockup_cpu = cpu::CurrentCpu();
+    const bool alone_by_choice =
+        (lockup_cpu != nullptr) &&
+        load::RunsAloneByChoice(lockup_cpu->ticks_since_sched_pass == 0,
+                                __atomic_load_n(&lockup_cpu->runq_normal_len, __ATOMIC_RELAXED) != 0);
+    diag::SoftLockupTick(now_ticks, (cur != nullptr && !cur_is_idle && !alone_by_choice) ? TaskId(cur) : 0, cur_name);
     sync::RcuTick();
     // Cyclic subsystem IRQ-tail dispatch (High + Lock levels).
     // Cheap on the common "nothing due" path (one heap-top

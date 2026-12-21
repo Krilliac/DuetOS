@@ -97,6 +97,12 @@ current task instead of switching to the idle task and back. `SchedYield`
 still lets the idle task in, because kernel code that polls with it
 relies on the CPU resting between two looks.
 
+The soft-lockup detector counts ticks on which it sees the same task. A
+task alone on a CPU is seen on every tick without being stuck, so the
+count restarts whenever the scheduler ran since the last tick and left
+nothing queued (`load::RunsAloneByChoice`). A task that keeps the
+scheduler out, or keeps the CPU while others wait, is still reported.
+
 ## First-run IF=0 Trap
 
 A fresh task's first instruction must be `sti` (in `SchedTaskTrampoline`).

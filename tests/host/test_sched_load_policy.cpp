@@ -204,6 +204,36 @@ void TestTickWantsPass()
     EXPECT_EQ(passes, 100 / load::kTickSafetyPeriod);
 }
 
+// Longest streak a tick-counting lockup detector sees over `ticks` ticks of one
+// task on a CPU. `passes_work` false: the task keeps the scheduler out.
+u32 LongestStreak(u32 ticks, bool passes_work, bool local_work)
+{
+    u32 since = 0;
+    u32 streak = 0;
+    u32 longest = 0;
+    for (u32 t = 0; t < ticks; ++t)
+    {
+        streak = load::RunsAloneByChoice(since == 0 && t != 0, local_work) ? 0 : streak + 1;
+        longest = (streak > longest) ? streak : longest;
+        ++since;
+        if (load::TickWantsPass({false, false, local_work, false, since}) && passes_work)
+        {
+            since = 0;
+        }
+    }
+    return longest;
+}
+
+void TestRunsAloneByChoice()
+{
+    EXPECT_TRUE(LongestStreak(1000, true, false) <= load::kTickSafetyPeriod);
+    // Scheduler kept out, with and without waiting work: a lockup.
+    EXPECT_EQ(LongestStreak(1000, false, false), 1000u);
+    EXPECT_EQ(LongestStreak(1000, false, true), 1000u);
+    // The scheduler runs but leaves others waiting for this one: still counted.
+    EXPECT_EQ(LongestStreak(1000, true, true), 1000u);
+}
+
 } // namespace
 
 int main()
@@ -211,5 +241,6 @@ int main()
     TestBalanceCadence();
     TestPickIdleCpu();
     TestTickWantsPass();
+    TestRunsAloneByChoice();
     return duetos_host_test::finish_main("sched_load_policy");
 }

@@ -116,4 +116,13 @@ constexpr bool TickWantsPass(const TickView& v)
     return v.must_leave || v.local_work || (v.idle && v.peer_work) || v.ticks_since_pass >= kTickSafetyPeriod;
 }
 
+/// True when a task seen on a CPU tick after tick is there because nothing else
+/// wants the CPU: the scheduler ran since the last tick and left nothing queued.
+/// The soft-lockup detector starts counting again then. A task that keeps the
+/// scheduler out, or keeps the CPU while others wait, never gets this answer.
+constexpr bool RunsAloneByChoice(bool pass_since_last_tick, bool local_work)
+{
+    return pass_since_last_tick && !local_work;
+}
+
 } // namespace duetos::sched::load
