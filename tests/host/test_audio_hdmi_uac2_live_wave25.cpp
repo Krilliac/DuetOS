@@ -466,6 +466,8 @@ void TestUac2LiveControlSyncAndRatePropagation()
     audio::AudioHostTestReset(/*activate_hda_ring=*/true);
 
     ASSERT_TRUE(usb::UsbAudioAttachFromConfig(/*slot_id=*/3u, kAlc4080Uac2Config, sizeof(kAlc4080Uac2Config)));
+    EXPECT_FALSE(audio::AudioIsUsbAudioAvailable());
+    ASSERT_TRUE(usb::UsbAudioSetIsochDrainOnline(/*slot_id=*/3u, true));
     EXPECT_TRUE(audio::AudioIsUsbAudioAvailable());
 
     // Apply UAC 2.0 CS_SAM_FREQ_CONTROL RANGE block: 44.1k, 48k, 96k..192k step 48k, 384k.
@@ -595,6 +597,9 @@ void TestUac2LiveIsochPacerAndHotUnplugFallback()
     audio::AudioHostTestReset(/*activate_hda_ring=*/true);
 
     ASSERT_TRUE(usb::UsbAudioAttachFromConfig(/*slot_id=*/4u, kAlc4080Uac2Config, sizeof(kAlc4080Uac2Config)));
+    EXPECT_FALSE(audio::AudioIsUsbAudioAvailable());
+    EXPECT_FALSE(audio::AudioSetOutputBackend(audio::AudioOutputBackend::UsbAudio));
+    ASSERT_TRUE(usb::UsbAudioSetIsochDrainOnline(/*slot_id=*/4u, true));
     ASSERT_TRUE(audio::AudioSetOutputBackend(audio::AudioOutputBackend::UsbAudio));
 
     // Switch live device to 44.1 kHz -> pacer re-initializes to 44.1 kHz High-Speed (8000 uframes/s).

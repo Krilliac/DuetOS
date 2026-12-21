@@ -35,6 +35,8 @@
 #include "drivers/usb/msc_usb.h"
 #include "drivers/usb/rndis.h"
 #include "drivers/usb/usb.h"
+#include "drivers/usb/usb_audio.h"
+#include "drivers/usb/usb_audio_isoch.h"
 #include "drivers/usb/xhci_internal.h"
 #include "drivers/usb/xhci_ep_recover.h"
 #include "sync/adaptive_mutex.h"
@@ -1199,6 +1201,8 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
             __atomic_store_n(&g_poll_args[idx].running, 1u, __ATOMIC_RELEASE);
             if (!duetos::sched::SchedCreate(HidPollEntry, &g_poll_args[idx], "xhci-hid-poll").created)
                 __atomic_store_n(&g_poll_args[idx].running, 0u, __ATOMIC_RELEASE);
+            if (UsbAudioPrimarySlot() != 0u)
+                UsbAudioIsochStartDrainTask();
         }
     }
 
@@ -1444,6 +1448,7 @@ void XhciInitLocked()
                 (void)CdcEcmDetachDevice(saved_token, dma_released);
                 (void)RndisDetachDevice(saved_token, dma_released);
                 (void)BtusbDetachDevice(saved_token, dma_released);
+                (void)UsbAudioIsochDetachDevice(saved_token, dma_released);
                 (void)::duetos::drivers::usb::msc::MscDetachDevice(saved_token, dma_released);
             }
             continue;
@@ -1466,9 +1471,12 @@ void XhciInitLocked()
         const u64 device_token = XhciMakeDeviceToken(i, __atomic_load_n(&dev.device_gen, __ATOMIC_ACQUIRE));
         const bool dma_released = dev_ctrlr < kMaxControllers && halted[dev_ctrlr] && !poll_stuck[dev_ctrlr];
         __atomic_store_n(&dev.gone, true, __ATOMIC_RELEASE);
+        if (dev.slot_id != 0u)
+            (void)UsbAudioDetachSlot(dev.slot_id);
         (void)CdcEcmDetachDevice(device_token, dma_released);
         (void)RndisDetachDevice(device_token, dma_released);
         (void)BtusbDetachDevice(device_token, dma_released);
+        (void)UsbAudioIsochDetachDevice(device_token, dma_released);
         (void)::duetos::drivers::usb::msc::MscDetachDevice(device_token, dma_released);
         if (!TeardownDeviceState(dev, dma_released, /*keep_gone=*/true))
         {

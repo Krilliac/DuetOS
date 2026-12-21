@@ -158,15 +158,6 @@ void CpuPause()
 #endif
 }
 
-void StoreFence()
-{
-#if defined(_MSC_VER)
-    _mm_sfence();
-#elif !defined(DUETOS_HOST_TEST)
-    asm volatile("sfence" ::: "memory");
-#endif
-}
-
 class Ep0Scope
 {
   public:
@@ -185,6 +176,11 @@ class Ep0Scope
   private:
     DeviceState& m_dev;
 };
+
+} // namespace
+
+namespace internal
+{
 
 void ReleaseFailedRing(mm::PhysAddr ring_phys)
 {
@@ -206,11 +202,6 @@ void KeepRingAfterTimedOutConfigure(mm::PhysAddr ring_phys)
     KLOG_WARN_V("drivers/usb/xhci", "Configure Endpoint timed out — transfer ring kept (controller may own it)",
                 static_cast<u64>(ring_phys));
 }
-
-} // namespace
-
-namespace internal
-{
 
 DeviceState* DeviceForSlot(u8 slot_id)
 {

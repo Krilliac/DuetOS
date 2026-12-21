@@ -31,6 +31,7 @@
 #include "drivers/usb/msc_usb.h"
 #include "drivers/usb/rndis.h"
 #include "drivers/usb/usb_audio.h"
+#include "drivers/usb/usb_audio_isoch.h"
 #include "drivers/input/hid_gamepad.h"
 
 namespace duetos::drivers::usb::xhci::internal
@@ -104,8 +105,8 @@ namespace
 // Every DMA page a DeviceState can own: device + input context, EP0
 // ring, descriptor scratch, one ring + report buffer per HID endpoint,
 // the bulk pair, the interrupt-IN ring (btusb events / hub status
-// change) and the interrupt-OUT ring + staging buffer.
-constexpr u32 kMaxDevicePages = 4u + 2u * kMaxHidInterfacesPerPort + 5u;
+// change), the interrupt-OUT ring + staging buffer, and the isoch IN/OUT rings.
+constexpr u32 kMaxDevicePages = 4u + 2u * kMaxHidInterfacesPerPort + 7u;
 
 u32 CollectDevicePages(const DeviceState& dev, mm::PhysAddr (&pages)[kMaxDevicePages])
 {
@@ -129,6 +130,8 @@ u32 CollectDevicePages(const DeviceState& dev, mm::PhysAddr (&pages)[kMaxDeviceP
     take(dev.evt_in_ring_phys);
     take(dev.int_out_ring_phys);
     take(dev.int_out_buf_phys);
+    take(dev.isoch_in.ring_phys);
+    take(dev.isoch_out.ring_phys);
     return n;
 }
 
@@ -264,6 +267,18 @@ void FinalizeDrainedDeviceReset(DeviceState& dev, bool keep_gone, mm::PhysAddr (
         dev.int_out_ring_slots = 0;
         dev.int_out_buf_virt = nullptr;
         dev.int_out_buf_phys = 0;
+    }
+    {
+        XhciSpinLockGuard guard(dev.isoch_in_lock);
+        dev.isoch_in.ready = false;
+        dev.isoch_in.ring = nullptr;
+        dev.isoch_in.ring_slots = 0;
+    }
+    {
+        XhciSpinLockGuard guard(dev.isoch_out_lock);
+        dev.isoch_out.ready = false;
+        dev.isoch_out.ring = nullptr;
+        dev.isoch_out.ring_slots = 0;
     }
     __atomic_store_n(&dev.in_use, false, __ATOMIC_RELEASE);
     ZeroBytes(&dev, __builtin_offsetof(DeviceState, ep0_in_use));
@@ -823,7 +838,23 @@ bool FetchAndParseConfig(Runtime& rt, PortRecord& port)
 
     // Best-effort USB Audio Class (UAC 1.0/2.0) registration if the
     // configuration exposes an Audio Control + Audio Streaming function.
-    (void)UsbAudioAttachFromConfig(port.slot_id, dev->scratch_virt, want);
+    // Standalone audio devices (no HID interface) still need SET_CONFIGURATION
+    // before the isochronous playback drain task configures their OUT endpoint.
+    if (UsbAudioAttachFromConfig(port.slot_id, dev->scratch_virt, want))
+    {
+        if (EnsureConfigured(rt, dev, dev->scratch_virt[5]))
+        {
+            // During boot InitOne, g_poll_rt[ctrlr_idx] is not published yet;
+            // InitOne starts usb-audio-isoch right after HidPollEntry spawns.
+            // On runtime hotplug reattach, g_poll_rt is already live.
+            if (dev->ctrlr_idx < kMaxControllers && g_poll_rt[dev->ctrlr_idx].cmd_ring != nullptr)
+                UsbAudioIsochStartDrainTask();
+        }
+        else
+        {
+            (void)UsbAudioDetachSlot(port.slot_id);
+        }
+    }
 
     // Record Mass Storage Class (Bulk-Only Transport) readiness so
     // interface-level USB flash drives are discoverable by
@@ -1793,6 +1824,7 @@ bool XhciPortDetachLocked(u32 ctrlr_idx, u8 port_num)
             (void)CdcEcmDetachDevice(device_token, /*dma_released=*/false);
             (void)RndisDetachDevice(device_token, /*dma_released=*/false);
             (void)BtusbDetachDevice(device_token, /*dma_released=*/false);
+            (void)UsbAudioIsochDetachDevice(device_token, /*dma_released=*/false);
             (void)::duetos::drivers::usb::msc::MscDetachDevice(device_token, /*dma_released=*/false);
             QuarantineTimedOutDevice("device teardown drain timed out - hardware slot and DMA pages quarantined");
             continue;
@@ -1808,6 +1840,7 @@ bool XhciPortDetachLocked(u32 ctrlr_idx, u8 port_num)
         (void)CdcEcmDetachDevice(device_token, dma_released);
         (void)RndisDetachDevice(device_token, dma_released);
         (void)BtusbDetachDevice(device_token, dma_released);
+        (void)UsbAudioIsochDetachDevice(device_token, dma_released);
         (void)::duetos::drivers::usb::msc::MscDetachDevice(device_token, dma_released);
         (void)TeardownDeviceState(*dev, dma_released, /*keep_gone=*/false, device_token);
     }

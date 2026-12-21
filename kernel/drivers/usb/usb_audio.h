@@ -306,6 +306,12 @@ struct UsbAudioDevice
     UsbAudioControlRequest last_rate_req;
     u32 control_requests_staged;
     UsbAudioIsochPacer isoch_pacer;
+
+    // Isochronous playback drain state (usb_audio_isoch.cpp). A registered
+    // device is an audible output only while `isoch_drain_online` is true.
+    bool isoch_drain_online;
+    u64 isoch_packets_filled;
+    u64 isoch_underrun_frames;
 };
 
 /// Parse a USB Configuration descriptor tree for UAC 1.0 / UAC 2.0 Audio
@@ -394,8 +400,64 @@ bool UsbAudioDetachSlot(u8 slot_id);
 /// Number of currently attached USB Audio devices.
 u32 UsbAudioDeviceCount();
 
-/// True iff at least one attached USB Audio device exposes a playback stream.
+/// True iff the primary attached USB Audio device exposes a playback stream
+/// AND its isochronous OUT drain (usb_audio_isoch.cpp) is online.
 bool UsbAudioHasActiveOutput();
+
+/// Playback isochronous endpoint metadata for a registered USB Audio slot.
+struct UsbAudioIsochEndpointInfo
+{
+    u8 ep_addr;       // isochronous OUT bEndpointAddress
+    u16 w_max_packet; // raw wMaxPacketSize (bits 12:11 = HS extra transactions)
+    u8 b_interval;    // raw bInterval
+    u8 as_iface;      // AudioStreaming interface number
+    u8 alt_setting;   // streaming alternate setting carrying the endpoint
+    u32 sample_rate_hz;
+    bool s16_stereo; // alt is 2 channels x 2-byte subslots (the PCM ring format)
+};
+
+/// Lock-protected value snapshot of the primary attached USB Audio device's
+/// playback capabilities (avoids raw UsbAudioDevice* dereferences outside
+/// g_usb_audio_lock).
+struct UsbAudioPrimaryInfo
+{
+    bool attached;
+    bool isoch_drain_online;
+    u8 slot_id;
+    u32 sample_rate_hz;
+    u8 channels;
+    u8 bit_resolution;
+    UsbAudioVersion version;
+    bool has_volume;
+    bool has_mute;
+    bool has_uac2_clock;
+};
+
+/// Populate `*out` with a lock-protected snapshot of the primary attached
+/// playback-capable USB Audio device. Returns false when none is attached.
+bool UsbAudioPrimaryGetInfo(UsbAudioPrimaryInfo* out);
+
+/// Slot ID of the primary attached playback-capable USB Audio device under
+/// the registry lock, or 0 when none is attached.
+u8 UsbAudioPrimarySlot();
+
+/// Snapshot playback isochronous endpoint metadata for `slot_id`.
+bool UsbAudioPlaybackEndpoint(u8 slot_id, UsbAudioIsochEndpointInfo* out);
+
+/// Mark the isochronous playback drain of `slot_id` online / offline. Only a
+/// device whose drain is online counts as an audible output. Returns false if
+/// no device is registered on `slot_id`.
+bool UsbAudioSetIsochDrainOnline(u8 slot_id, bool online);
+
+/// Fill one isochronous OUT packet for `slot_id` covering `interval_us` of
+/// audio using the device's `UsbAudioIsochPacer`: pops S16LE stereo frames
+/// from the PCM ring, zero-fills any shortfall, and clamps to `out_cap / 4`
+/// frames rather than failing on a tight MPS. Returns bytes written, or 0
+/// when no device is attached or `out_cap < 4`.
+u32 UsbAudioIsochFillPacket(u8 slot_id, u8* out, u32 out_cap, u32 interval_us);
+
+/// Read cumulative isochronous drain counters for `slot_id`.
+bool UsbAudioIsochStats(u8 slot_id, u64* out_packets_filled, u64* out_underrun_frames);
 
 /// Primary attached USB Audio device (first attached output-capable device),
 /// or nullptr when none is connected.

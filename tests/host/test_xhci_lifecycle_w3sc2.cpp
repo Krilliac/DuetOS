@@ -38,6 +38,7 @@
 #include "drivers/usb/hid_descriptor.h"
 #include "drivers/usb/rndis.h"
 #include "drivers/usb/usb_audio.h"
+#include "drivers/usb/usb_audio_isoch.h"
 #include "drivers/usb/xhci.h"
 #include "drivers/usb/xhci_internal.h"
 #include "log/klog.h"
@@ -99,6 +100,7 @@ struct DetachCall
 std::vector<DetachCall> g_cdc_detaches;
 std::vector<DetachCall> g_rndis_detaches;
 std::vector<DetachCall> g_btusb_detaches;
+std::vector<DetachCall> g_audio_isoch_detaches;
 std::vector<DetachCall> g_msc_detaches; // L15: USB mass storage rides the same detach path
 
 // ---- hub descriptor fakes (EnumerateHubDownstream) ----
@@ -222,6 +224,12 @@ bool UsbAudioDetachSlot(u8)
 }
 bool UsbAudioAttachFromConfig(u8, const u8*, u32)
 {
+    return false;
+}
+void UsbAudioIsochStartDrainTask() {}
+bool UsbAudioIsochDetachDevice(u64 device_token, bool dma_released)
+{
+    g_audio_isoch_detaches.push_back(DetachCall{device_token, dma_released, FramesInUse()});
     return false;
 }
 bool CdcEcmDetachDevice(u64 device_token, bool dma_released)
@@ -1269,6 +1277,36 @@ void TestQuarantinedDeviceReclaimAtShutdownAndNoRaceOnFailedDrain()
     EXPECT_EQ(g_double_frees, 0u);
 }
 
+void TestIsochRingPagesFreedOnDetach()
+{
+    Runtime& rt = ResetWorld();
+    const u32 base = FramesInUse();
+    DeviceState* dev = AttachDevice(rt);
+    EXPECT_TRUE(dev != nullptr);
+    if (dev == nullptr)
+        return;
+    void* v = nullptr;
+    EXPECT_TRUE(AllocZeroPage(&dev->isoch_in.ring_phys, &v));
+    dev->isoch_in.ready = true;
+    EXPECT_TRUE(AllocZeroPage(&dev->isoch_out.ring_phys, &v));
+    dev->isoch_out.ready = true;
+    EXPECT_EQ(FramesInUse(), base + 10u);
+
+    const u32 index = static_cast<u32>(dev - g_devices);
+    const u64 token = XhciMakeDeviceToken(index, dev->device_gen);
+    g_audio_isoch_detaches.clear();
+    EXPECT_TRUE(XhciPortDetach(0, kPort));
+    EXPECT_EQ(FramesInUse(), base);
+    EXPECT_EQ(g_audio_isoch_detaches.size(), 1u);
+    if (!g_audio_isoch_detaches.empty())
+    {
+        EXPECT_EQ(g_audio_isoch_detaches[0].token, token);
+        EXPECT_TRUE(g_audio_isoch_detaches[0].dma_released);
+        EXPECT_EQ(g_audio_isoch_detaches[0].frames_in_use, base + 10u);
+    }
+    EXPECT_EQ(g_double_frees, 0u);
+}
+
 } // namespace
 
 int main()
@@ -1286,5 +1324,6 @@ int main()
     TestQuarantinedDeviceReclaimAtShutdownAndNoRaceOnFailedDrain();
     TestBoundedTeardownDrainQuarantines();
     TestBoundedBulkOpDrainQuarantines();
+    TestIsochRingPagesFreedOnDetach();
     return duetos_host_test::finish_main("xhci_lifecycle_w3sc2");
 }

@@ -40,6 +40,7 @@
 #include "log/klog.h"
 
 #if defined(_MSC_VER)
+#include <atomic>
 #include <intrin.h>
 #endif
 
@@ -69,6 +70,121 @@ struct TrbEventCacheEntry
 constinit TrbEventCacheEntry g_trb_event_cache[kTrbEventCacheSlots] = {};
 constinit XhciSpinLock g_trb_event_cache_lock = {};
 constinit u64 g_trb_event_cache_seq = 0;
+constinit volatile u64 g_isoch_orphan_drops = 0;
+
+bool AtomicLoadBoolAcquire(const bool* ptr)
+{
+#if defined(_MSC_VER)
+    return std::atomic_ref<const bool>(*ptr).load(std::memory_order_acquire);
+#else
+    return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
+#endif
+}
+
+u32 AtomicLoadU32Acquire(const volatile u32* ptr)
+{
+#if defined(_MSC_VER)
+    const u32 v = static_cast<u32>(__iso_volatile_load32(reinterpret_cast<const volatile int*>(ptr)));
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return v;
+#else
+    return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
+#endif
+}
+
+bool AtomicCasWeakU32AcqRel(volatile u32* ptr, u32* expected, u32 desired)
+{
+#if defined(_MSC_VER)
+    static_assert(sizeof(long) == sizeof(u32));
+    const long prev = _InterlockedCompareExchange(reinterpret_cast<volatile long*>(ptr), static_cast<long>(desired),
+                                                  static_cast<long>(*expected));
+    if (static_cast<u32>(prev) == *expected)
+        return true;
+    *expected = static_cast<u32>(prev);
+    return false;
+#else
+    return __atomic_compare_exchange_n(ptr, expected, desired, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+#endif
+}
+
+void AtomicSubU32Release(volatile u32* ptr, u32 delta)
+{
+#if defined(_MSC_VER)
+    static_assert(sizeof(long) == sizeof(u32));
+    (void)_InterlockedExchangeAdd(reinterpret_cast<volatile long*>(ptr), -static_cast<long>(delta));
+#else
+    (void)__atomic_fetch_sub(ptr, delta, __ATOMIC_RELEASE);
+#endif
+}
+
+// Lock-free pin against FinalizeDrainedDeviceReset's ZeroBytes() pass: holds
+// DeviceState::op_inflight while reading non-atomic fields (ctrlr_idx,
+// slot_id, isoch_*). Bails immediately once kDeviceOpClosing is latched.
+class DeviceEventReadPin
+{
+  public:
+    explicit DeviceEventReadPin(DeviceState& d) : m_dev(nullptr)
+    {
+        u32 cur = AtomicLoadU32Acquire(&d.op_inflight);
+        for (;;)
+        {
+            if ((cur & kDeviceOpClosing) != 0u || !AtomicLoadBoolAcquire(&d.in_use))
+                return;
+            if ((cur & ~kDeviceOpClosing) >= (kDeviceOpClosing - 1u))
+                return;
+            if (AtomicCasWeakU32AcqRel(&d.op_inflight, &cur, cur + 1u))
+                break;
+        }
+        if (!AtomicLoadBoolAcquire(&d.in_use))
+        {
+            AtomicSubU32Release(&d.op_inflight, 1u);
+            return;
+        }
+        m_dev = &d;
+    }
+    ~DeviceEventReadPin()
+    {
+        if (m_dev != nullptr)
+            AtomicSubU32Release(&m_dev->op_inflight, 1u);
+    }
+    bool Held() const { return m_dev != nullptr; }
+    DeviceEventReadPin(const DeviceEventReadPin&) = delete;
+    DeviceEventReadPin& operator=(const DeviceEventReadPin&) = delete;
+
+  private:
+    DeviceState* m_dev;
+};
+
+void AtomicIncOrphanDrops()
+{
+#if defined(_MSC_VER)
+    (void)_InterlockedIncrement64(reinterpret_cast<volatile long long*>(&g_isoch_orphan_drops));
+#else
+    (void)__atomic_add_fetch(&g_isoch_orphan_drops, 1ull, __ATOMIC_RELAXED);
+#endif
+}
+
+u64 AtomicLoadOrphanDrops()
+{
+#if defined(_MSC_VER)
+    return static_cast<u64>(_InterlockedOr64(reinterpret_cast<volatile long long*>(&g_isoch_orphan_drops), 0));
+#else
+    return __atomic_load_n(&g_isoch_orphan_drops, __ATOMIC_RELAXED);
+#endif
+}
+
+bool IsochEndpointEventIsOrphan(IsochEndpoint& ep, XhciSpinLock& lock, u8 ep_id, u64 ptr)
+{
+    XhciSpinLockGuard guard(lock);
+    if (!ep.ready || ep.dci != ep_id || ep.ring == nullptr || ep.ring_slots == 0u)
+        return false;
+    const u64 base = ep.ring_phys;
+    const u64 span = static_cast<u64>(ep.ring_slots) * sizeof(Trb);
+    if (ptr < base || ptr >= base + span || ((ptr - base) % sizeof(Trb)) != 0u)
+        return true; // Pointer outside ring (Ring Underrun/Overrun or bogus pointer)
+    const u32 idx = static_cast<u32>((ptr - base) / sizeof(Trb));
+    return (ep.ring[idx].control & kTrbCtlIoc) == 0u;
+}
 
 // Caller holds g_trb_event_cache_lock.
 void CacheStashLocked(u64 trb_phys, u32 type, u32 status, u32 trb_len, u8 slot_id)
@@ -218,9 +334,47 @@ void CpuRelax()
 
 void TrbEventCacheStash(u64 trb_phys, u32 completion_code, u32 residual, u32 trb_len)
 {
+    // Isoch Ring Underrun / Overrun and pointer-less Missed Service events
+    // (xHCI 1.2 §4.10.3.1-2) carry TRB pointer 0: no waiter can claim them, so
+    // never let them evict a live entry from the shared side cache.
+    if (trb_phys == 0u)
+    {
+        KLOG_DEBUG_V("drivers/usb/xhci", "dropped pointer-less transfer event, code", completion_code);
+        return;
+    }
     XhciSpinLockGuard guard(g_trb_event_cache_lock);
     CacheStashLocked(trb_phys, kTrbTypeTransferEvent, (completion_code << 24) | (residual & 0x00FFFFFFu), trb_len,
                      /*slot_id=*/0);
+}
+
+bool IsochEventIsOrphan(u32 ctrlr_idx, const Trb& ev)
+{
+    if (((ev.control >> 10u) & 0x3Fu) != kTrbTypeTransferEvent)
+        return false;
+    const u64 ptr = (static_cast<u64>(ev.param_hi) << 32u) | static_cast<u64>(ev.param_lo);
+    if (ptr == 0u)
+        return true;
+    const u8 slot = static_cast<u8>((ev.control >> 24u) & 0xFFu);
+    const u8 ep_id = static_cast<u8>((ev.control >> 16u) & 0x1Fu);
+    if (slot == 0u || ep_id < 2u)
+        return false;
+    for (u32 i = 0u; i < kMaxDevicesTotal; ++i)
+    {
+        DeviceState& d = g_devices[i];
+        DeviceEventReadPin pin(d);
+        if (!pin.Held() || d.ctrlr_idx != ctrlr_idx || d.slot_id != slot)
+            continue;
+        if (IsochEndpointEventIsOrphan(d.isoch_out, d.isoch_out_lock, ep_id, ptr))
+            return true;
+        if (IsochEndpointEventIsOrphan(d.isoch_in, d.isoch_in_lock, ep_id, ptr))
+            return true;
+    }
+    return false;
+}
+
+u64 XhciIsochOrphanDropCount()
+{
+    return AtomicLoadOrphanDrops();
 }
 
 bool TrbEventCacheTake(u64 trb_phys, u32* completion_code, u32* residual, u32* trb_len)
@@ -261,6 +415,13 @@ EventRouteResult EventRingPopRouted(Runtime& rt, EventClaimFn claim, void* ctx, 
     const u64 ptr = (u64(e.param_hi) << 32) | u64(e.param_lo);
     if (type == kTrbTypeTransferEvent)
     {
+        if (ptr == 0u || IsochEventIsOrphan(ControllerIndexOf(rt), e))
+        {
+            AtomicIncOrphanDrops();
+            KLOG_DEBUG_V("drivers/usb/xhci", "dropped orphan/pointer-less transfer event, code",
+                         (e.status >> 24) & 0xFFu);
+            return EventRouteResult::Dropped;
+        }
         TrbEventCacheStash(ptr, (e.status >> 24) & 0xFFu, e.status & 0x00FFFFFFu, /*trb_len=*/0);
         return EventRouteResult::Cached;
     }

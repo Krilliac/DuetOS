@@ -40,7 +40,9 @@ bytes, not designing a packet format.
 | [`hci.h`](../../kernel/net/bluetooth/hci.h) / `.cpp` | HCI packet codec |
 | [`diag.h`](../../kernel/net/bluetooth/diag.h) / `.cpp` | Diagnostic ring — every packet in/out gets a one-liner |
 | [`hid.h`](../../kernel/net/bluetooth/hid.h) / `.cpp` | HID keyboard upper stack — ACL reassembly + L2CAP + ATT-HOGP / HIDP → input queue |
-| [`../../drivers/usb/btusb.h`](../../kernel/drivers/usb/btusb.h) / `.cpp` | USB Bluetooth transport driver — EP0 HCI commands + bulk-IN ACL RX pump |
+| [`../../drivers/usb/btusb.h`](../../kernel/drivers/usb/btusb.h) / `.cpp` | USB Bluetooth transport driver — EP0 HCI commands, event/ACL pumps, SCO isoch pump, Realtek epatch download |
+| [`../../drivers/usb/btusb_rtl.h`](../../kernel/drivers/usb/btusb_rtl.h) / `.cpp` | Pure Realtek epatch v1 project/ROM selector and `0xFC6D` / `0xFC20` download command framer |
+| [`sco.h`](../../kernel/net/bluetooth/sco.h) / `.cpp` | SCO / eSCO link signalling, `ScoManager::SendAudio`, and USB isochronous reassembler/segmenter |
 | [`../hci_rust/`](../../kernel/net/hci_rust/) | Rust crate for the H4 framing layer (the byte-on-the-wire wrapper) |
 
 ## HCI Packet Codec
@@ -189,16 +191,31 @@ buffers; the pump tasks are spawned once and reused by the next
 reports the result of its own transfer (`AclTxGated`), not a stats
 delta another sender could move. `test_btusb_lifecycle_w3sc2` (real
 `btusb.cpp`) pins the detach, the token re-check and the TX paths.
-Bring-up also reads
-the device descriptor, classifies the adapter against the vendor
-silicon table and, when it wants a patch, checks for a validated blob
-under `/lib/firmware` (`BtusbTryLoadFirmware`), recording VID/PID,
-`fw_required` and `fw_staged` in the stats. GAP: the patch is not
-streamed — the `BtusbFwPatch*` framing models one generic opcode stream
-while real silicon needs per-family sequencing (Intel bootloader-mode
-version / CSS / signature fragments, Realtek ROM-version query and
-per-chip patch selection, MediaTek WMT), so the adapter runs its ROM
-firmware.
+Bring-up also reads the device descriptor, classifies the adapter against
+the vendor silicon table, and for **Realtek epatch v1** adapters
+(`0x0BDA`/`0x13D3`: RTL8821C/8822C/8852A/8852B) loads `/lib/firmware/rtl_bt/*.bin`
+(`allow_custom_lab_image = false`), queries `HCI_Reset` + `Read_Local_Version`
++ `0xFC6D` Read ROM Version synchronously over EP0 + interrupt-IN (`HciCmdSync`,
+handing any live TRB to `EvtRxEntry` via `evt_handoff_trb`), selects the patch
+for `chip_id == rom_version + 1` (`btusb_rtl.{h,cpp}`), and streams `0xFC20`
+fragments (`len / 252 + 1` fragments with index wrap `0x7F -> 1` and `| 0x80`
+on the final fragment, patching the last 4 bytes with `fw_version`), recording
+`fw_downloaded` and `fw_version` in `BtusbStats` (printed by `bt`).
+`BtusbDetachDevice` takes a lock-free fast path (`g_bringup_token` + atomic
+quarantine scan) so an in-flight download never stalls unplug of unrelated USB
+devices. GAP: Intel `.sfi` (3 bootloader generations, `0xFC05`/`0xFC09`, vendor
+events `0xFF/0x02` & `0xFF/0x06`, `.ddc`), MediaTek WMT, Qualcomm rampatch, and
+Realtek epatch v2 (`RTBTCore`) + `_config.bin` blobs remain on ROM firmware
+(no firmware blobs are redistributed).
+
+**SCO voice over USB isochronous endpoints.** `btusb` parses Bluetooth
+interface 1 alternate settings (`BtusbParseScoInterface`/`BtusbScoFindAlt`)
+and runs a dedicated `btusb-sco` pump using xHCI isochronous IN/OUT endpoints
+(`BtusbScoRequestAlt` async atomic alt-switch, `BtusbSendSco` segmented via
+`ScoIsochSegment`, RX reassembled via `ScoIsochReassembler` and serialised with
+HCI events under `g_upcall_mutex`, using `XhciIsochRetireCount` so Missed
+Service skips never wedge the ring). GAP: `bt_host.cpp` hookup and an HFP
+audio-pipeline bridge (CVSD/mSBC <-> `audio_backend`) are not yet wired.
 
 ## H4 Framing — `hci_rust` Crate
 
@@ -250,9 +267,12 @@ choice is tracked in
   multi-slice, security-critical effort unprovable on a host with
   no radio. No UART/SDIO transport. On a host with no BT hardware
   the driver no-ops; every layer is boot self-tested.
-- **ACL data path: keyboard only.** [`hid.h`](../../kernel/net/bluetooth/hid.h)
-  reassembles ACL fragments and decodes L2CAP B-frames for the HID
-  keyboard path. No SCO (voice) path; no other ACL consumer.
+- **SCO voice transport landed; HFP audio bridge still GAP.** `sco.{h,cpp}`
+  and `btusb.{h,cpp}` now carry SCO packets over xHCI interface-1 isochronous
+  endpoints (`ScoIsochReassembler`, `ScoIsochSegment`, `ScoManager::SendAudio`,
+  `BtusbScoRequestAlt`, `BtusbSendSco`, `BtusbSetScoIngressHook`), host-tested
+  in `test_bt_sco_isoch` and `test_btusb_lifecycle_w3sc2`. Wiring into
+  `bt_host.cpp` and a CVSD/mSBC bridge to `audio_backend` remain open.
 - **L2CAP / GATT: HID slice only.** L2CAP B-frame decode + ATT
   Handle Value Notification / Indication (BLE HOGP; an Indication
   is answered with an ATT Handle Value Confirmation through the

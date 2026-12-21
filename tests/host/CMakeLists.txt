@@ -7385,7 +7385,13 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     target_sources(test_xhci_lifecycle_w3sc2 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_enum.cpp")
     target_link_libraries(test_xhci_lifecycle_w3sc2 PRIVATE Threads::Threads)
     add_host_test(btusb_lifecycle_w3sc2)
-    target_sources(test_btusb_lifecycle_w3sc2 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/btusb.cpp")
+    target_sources(
+        test_btusb_lifecycle_w3sc2
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/btusb.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/btusb_rtl.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/sco.cpp"
+    )
     target_link_libraries(test_btusb_lifecycle_w3sc2 PRIVATE Threads::Threads)
 endif()
 target_link_libraries(test_usbnet_w3c4 PRIVATE Threads::Threads)
@@ -10655,3 +10661,52 @@ host_kernel_function(dp_frame_allocator_wrap mm/frame_allocator.cpp "void FrameA
 
 add_host_test(dp_copytouser_cow)
 target_compile_definitions(test_dp_copytouser_cow PRIVATE DUETOS_HOST_TEST=1)
+
+# L16 (usb-audio-no-isoch): honest UsbAudioHasActiveOutput gate + UsbAudioIsochFillPacket
+# pacer integration (drain, silence underrun, 44.1 kHz rate change, tight MPS clamp).
+add_host_test(usb_audio_isoch_gate)
+target_compile_definitions(test_usb_audio_isoch_gate PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_usb_audio_isoch_gate
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_audio.cpp"
+)
+
+# L16 (xhci isoch): unified IN/OUT xHCI isochronous transfer surface, context
+# encoders, drop-endpoint Input Context, orphan Transfer Event filter, and
+# in-order TD retire count.
+add_host_test(xhci_isoch)
+target_compile_definitions(test_xhci_isoch PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_xhci_isoch
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ring.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_event.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_control.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ep_recover.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_context.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_isoch.cpp"
+)
+
+# L16 (btusb-fw-not-downloaded): Realtek epatch v1 project/chip selection,
+# multi-record backward extension parser, 0xFC6D Read ROM Version, and 0xFC20
+# download framing (wrap 0x7F -> 1, exact 252-byte empty final fragment).
+add_host_test(btusb_rtl)
+target_compile_definitions(test_btusb_rtl PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_btusb_rtl
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/btusb_rtl.cpp"
+)
+
+# L16 (sco-no-isoch): Bluetooth SCO-over-isoch reassembler, segmenter,
+# ScoManager::SendAudio round-trip, and btusb interface-1 alt parser.
+add_host_test(bt_sco_isoch)
+target_compile_definitions(test_bt_sco_isoch PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_bt_sco_isoch
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/sco.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/btusb.cpp"
+)

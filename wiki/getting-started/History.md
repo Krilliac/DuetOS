@@ -2243,3 +2243,7 @@ Four parallel slices landed together, retiring 5 `// STUB:` markers (36 → 31):
 ### Fleet 2026-12-20 (L15)
 
 - **USB sticks reachable (L15, 2026-12-20, `kernel/drivers/usb/{msc_bot,msc_usb}.{h,cpp}`, `tests/host/test_usb_msc_bot.cpp`, `tools/test/usb-msc-smoke.sh`):** USB mass storage over Bulk-Only Transport registers `usbmscN` block devices, so GPT / FAT32 and the shell see USB sticks and disks; detach and xHCI restart unregister them.
+
+### Fleet 2026-12-21 (L16)
+
+- **xHCI isochronous transfers, USB Audio playback drain, Bluetooth SCO isoch, and Realtek epatch v1 download (`xhci_isoch.cpp`, `xhci_isoch_encode.h`, `usb_audio_isoch.{h,cpp}`, `sco.{h,cpp}`, `btusb.{h,cpp}`, `btusb_rtl.{h,cpp}`, `tools/test/usb-audio-isoch-smoke.sh`):** Added unified IN+OUT xHCI isochronous endpoints with orphan Transfer Event filtering, wired the 3 x 10 ms USB Audio playback drain task behind an honest `UsbAudioHasActiveOutput()` gate (proven live on QEMU `-device usb-audio`), added Bluetooth SCO isochronous RX/TX transport with async alt selection, and added Realtek epatch v1 synchronous RAM-patch download with lock-free unrelated-detach fast path.

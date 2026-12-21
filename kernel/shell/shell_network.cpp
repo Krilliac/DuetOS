@@ -2311,6 +2311,33 @@ void BtPrintBtusb()
     ConsoleWrite(" acl tx pkts=");
     WriteU64Dec(s.acl_packets_tx);
     ConsoleWriteln("");
+    ConsoleWrite("    sco alt=");
+    WriteU64Dec(s.sco_alt);
+    ConsoleWrite(" rx=");
+    WriteU64Dec(s.sco_packets_rx);
+    ConsoleWrite(" tx=");
+    WriteU64Dec(s.sco_packets_tx);
+    ConsoleWrite(" drops=");
+    WriteU64Dec(s.sco_tx_drops);
+    if (s.fw_required || s.fw_downloaded)
+    {
+        ConsoleWrite(" fw=");
+        if (s.fw_downloaded)
+        {
+            ConsoleWrite("downloaded(ver=");
+            WriteU64Dec(s.fw_version);
+            ConsoleWrite(")");
+        }
+        else if (s.fw_staged)
+        {
+            ConsoleWrite("staged");
+        }
+        else
+        {
+            ConsoleWrite("rom");
+        }
+    }
+    ConsoleWriteln("");
 }
 
 void BtPrintHidKeyboards()

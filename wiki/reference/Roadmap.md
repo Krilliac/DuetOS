@@ -206,8 +206,10 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
   per-PID LRU-evicting multi-producer mixer routing on `SYS_AUDIO_WRITE`,
   and freestanding DSP format/rate/matrix/capture mixing in `xaudio2_8`,
   `mmdevapi`, `winmm`/`winmm_32`, and `dsound`.)
-- **Also open:** USB audio (UAC) has no xHCI isochronous transfer path, so no
-  audio flows over USB (backlog: `drivers-net-usb:usb-audio-no-isoch`).
+- **Also open (residual):** USB audio playback over xHCI isochronous OUT
+  landed (`usb_audio_isoch.{h,cpp}`, verified on QEMU `-device usb-audio` via
+  `usb-audio-isoch-smoke.sh`); USB audio capture (isoch IN) and physical
+  UAC1/UAC2 hardware validation remain open.
 - **Owner:** `kernel/drivers/audio/`,
   `kernel/subsystems/audio/`.
 
@@ -695,10 +697,9 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
   grayscale+alpha, 1..16-bit depths, and RGBA8888 alpha compositing in
   Wave 19; `[png-selftest] PASS`), and JPEG (`kernel/web/jpeg.{h,cpp}`,
   wired into `kernel/apps/imageview.cpp` in Wave 12) all decode and
-  display; HDA audio output + capture (Wave 13) are live, and UAC 1.0/2.0
-  descriptor parsing / class driver landed (Wave 19) but audio does not flow
-  over USB because xHCI has no isochronous transfer path (open; backlog:
-  `drivers-net-usb:usb-audio-no-isoch`).
+  display; HDA audio output + capture (Wave 13) and USB audio isochronous OUT
+  playback (`usb_audio_isoch.{h,cpp}`, QEMU smoke `usb-audio-isoch-smoke.sh`)
+  are live (physical UAC1/2 hardware and USB audio capture remain open).
 - **Residual:** PDF and video container/codec viewers remain out of scope for v0.
 
 ### IME / non-Latin input
@@ -1119,10 +1120,10 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   submission (per-RT depth, multi-format 0..7, compute barriers/atomics, and
   2×2-quad derivatives landed on the CPU ICD).
 - **Hardware video decode.**
-- **Audio depth (HW/USB/HDMI):** HDMI/DP audio, an xHCI isochronous path for
-  USB audio (none exists; backlog: `drivers-net-usb:usb-audio-no-isoch`) and
-  physical USB-audio validation (HDA capture/posbuf, multi-producer mixer, `duet_audio_mix.h`,
-  and UAC 1.0/2.0 driver landed).
+- **Audio depth (HW/USB/HDMI):** HDMI/DP audio, USB audio capture (isoch IN),
+  and physical USB-audio validation (HDA capture/posbuf, multi-producer mixer,
+  `duet_audio_mix.h`, UAC 1.0/2.0 driver, and xHCI isochronous OUT playback
+  drain landed).
 - **DirectInput8 remaining surfaces:** XInput (state, rumble, battery,
   keystroke, enable) and DirectInput8 force-feedback effects are live;
   `IDirectInputDevice8` has its real 32-slot dinput.h ABI with no `DX_HSTUB`
@@ -1184,8 +1185,11 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   (HW bring-up residuals):** freestanding protocol/driver stacks and host
   tests landed across Waves 19–23; physical radio pairing, I2C/USB PTP
   hardware binding, live USB isochronous/bulk camera/printer transfers,
-  bare-metal NIC/SDHCI/USB4 silicon bring-up, and fingerprint/sensors remain
-  HW-gated.
+  bare-metal NIC/SDHCI/USB4 silicon bring-up, Bluetooth `bt_host` SCO wiring +
+  HFP audio bridge, non-Realtek btusb firmware download (Intel `.sfi`,
+  MediaTek WMT, Qualcomm rampatch, Realtek epatch v2 + config; Realtek epatch
+  v1 download and btusb SCO isochronous transport landed), and
+  fingerprint/sensors remain HW-gated.
 - **Multi-monitor (residual):** extended / span desktop (per-head
   framebuffer + compositor outputs) and HPD + per-head modeset on real
   GPUs. (virtio-gpu multi-head mirror, topology hot-plug, `GET_EDID` and

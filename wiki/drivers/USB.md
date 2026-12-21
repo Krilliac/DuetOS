@@ -37,9 +37,12 @@
   a shared side cache before the lock drops. So a runtime Configure
   Endpoint / Disable Slot never loses its completion to the poll task,
   and an event earlier in ring order is always parked before anyone can
-  see a later one. The cache holds `kTrbEventCacheSlots` (32) entries
+  see a later one. The cache holds `kTrbEventCacheSlots` (64) entries
   for all controllers and evicts the **oldest** when full (WARN on the
-  first eviction, DEBUG after).
+  first eviction, DEBUG after). Pointer-less Transfer Events (isochronous
+  Ring Underrun/Overrun with TRB pointer 0) and isochronous events targeting
+  a non-IOC TRB or out-of-ring pointer are dropped before stashing
+  (`IsochEventIsOrphan`) so they never evict live HID/bulk/btusb completions.
 - **TRB slot reuse.** Rings wrap, so a slot's address comes round
   again (every 255 commands on the command ring). Every submitter —
   `SubmitCmd` under `cmd_lock`, the three EP0 control paths, the bulk
@@ -273,9 +276,17 @@ GAP: probe is manual (`RndisProbe()`) — no hot-plug auto-probe yet.
   `XhciSlotHasMassStorage` (the enumerator's `msc_ready` flag). UAS
   devices run over their alt-0 BOT interface (no xHCI stream contexts),
   and only LUN 0 of a direct-access device is bound.
-- **No isochronous transfers.** USB Audio (UAC1/2), UVC and the
-  Bluetooth SCO path stop at planners: `UsbAudioHasActiveOutput()`
-  reports a registered device (STUB), but nothing drains its PCM ring.
+- **Isochronous transfers (`xhci_isoch.cpp`, `xhci_isoch_encode.h`).**
+  Unified IN + OUT isochronous transfer surface (`XhciSetInterface{,ByToken}`,
+  `XhciConfigureIsochEndpoint{,ByToken}`, `XhciDropIsochEndpoint{,ByToken}`,
+  `XhciIsochSubmit{,ByToken}`, `XhciIsochPoll{,ByToken}`) using single-burst
+  `SIA=1` Isoch TRBs, `CErr=0`, Interval in EP Context DW0 bits 23:16, Max
+  ESIT Payload Lo/Hi, drop-endpoint Input Contexts (`D[dci] | A0`), and
+  in-order TD retirement (`XhciIsochRetireCount`). Drives USB Audio playback
+  (`usb_audio_isoch.{h,cpp}`, verified via `tools/test/usb-audio-isoch-smoke.sh`)
+  and Bluetooth SCO voice (`btusb` interface 1). GAP: Frame-ID scheduling,
+  SuperSpeed companion `bMaxBurst`/`Mult`, USB Audio capture (isoch IN), and
+  UVC camera streaming remain deferred.
 - **Hot-plug after boot** is only exercised on root ports (heartbeat
   `XhciHotplugPoll`); downstream hub ports are not polled (see Hubs
   above).

@@ -986,6 +986,9 @@ bool UsbAudioAttachFromConfig(u8 slot_id, const u8* cfg_buf, u32 cfg_len)
         }
         if (target != nullptr && UsbAudioDeviceAttach(target, slot_id, info))
         {
+            target->isoch_drain_online = false;
+            target->isoch_packets_filled = 0u;
+            target->isoch_underrun_frames = 0u;
             sample_rate_hz = target->sample_rate_hz;
             attached = true;
         }
@@ -1014,6 +1017,7 @@ bool UsbAudioDetachSlot(u8 slot_id)
             if (g_usb_audio_devices[i].attached && g_usb_audio_devices[i].slot_id == slot_id)
             {
                 UsbAudioDeviceDetach(&g_usb_audio_devices[i]);
+                g_usb_audio_devices[i].isoch_drain_online = false;
                 detached_any = true;
             }
         }
@@ -1040,10 +1044,168 @@ u32 UsbAudioDeviceCount()
 bool UsbAudioHasActiveOutput()
 {
     UsbAudioRegistryLockGuard guard(g_usb_audio_lock);
-    // STUB: "active" means a UAC device is registered and its control
-    // plane works; the xHCI driver has no isochronous transfer path yet,
-    // so nothing drains the PCM ring and audio routed here is not heard.
-    return FindPrimaryDeviceLocked() != nullptr;
+    // A registered device whose PCM ring nothing consumes is silent: it is an
+    // audible output only while its isochronous drain (usb_audio_isoch.cpp)
+    // is online and completing playback batches.
+    const UsbAudioDevice* dev = FindPrimaryDeviceLocked();
+    return dev != nullptr && dev->isoch_drain_online;
+}
+
+namespace
+{
+UsbAudioDevice* FindDeviceBySlotLocked(u8 slot_id)
+{
+    if (slot_id == 0u)
+        return nullptr;
+    for (u32 i = 0u; i < kUsbAudioMaxDevices; ++i)
+    {
+        if (g_usb_audio_devices[i].attached && g_usb_audio_devices[i].slot_id == slot_id)
+            return &g_usb_audio_devices[i];
+    }
+    return nullptr;
+}
+} // namespace
+
+bool UsbAudioPrimaryGetInfo(UsbAudioPrimaryInfo* out)
+{
+    if (out == nullptr)
+        return false;
+    ZeroBytes(out, sizeof(*out));
+    UsbAudioRegistryLockGuard guard(g_usb_audio_lock);
+    const UsbAudioDevice* dev = FindPrimaryDeviceLocked();
+    if (dev == nullptr)
+        return false;
+    out->attached = dev->attached;
+    out->isoch_drain_online = dev->isoch_drain_online;
+    out->slot_id = dev->slot_id;
+    out->sample_rate_hz = dev->sample_rate_hz;
+    out->channels = dev->channels;
+    out->bit_resolution = dev->bit_resolution;
+    out->version = dev->info.version;
+    out->has_volume = dev->info.feature_unit.present && dev->info.feature_unit.has_volume;
+    out->has_mute = dev->info.feature_unit.present && dev->info.feature_unit.has_mute;
+    out->has_uac2_clock = (dev->info.version == UsbAudioVersion::Uac2) && (ResolveDeviceClockSourceId(dev) != 0u);
+    return true;
+}
+
+u8 UsbAudioPrimarySlot()
+{
+    UsbAudioRegistryLockGuard guard(g_usb_audio_lock);
+    const UsbAudioDevice* dev = FindPrimaryDeviceLocked();
+    return (dev != nullptr) ? dev->slot_id : 0u;
+}
+
+bool UsbAudioPlaybackEndpoint(u8 slot_id, UsbAudioIsochEndpointInfo* out)
+{
+    if (out == nullptr)
+        return false;
+    ZeroBytes(out, sizeof(*out));
+    UsbAudioRegistryLockGuard guard(g_usb_audio_lock);
+    const UsbAudioDevice* dev = FindDeviceBySlotLocked(slot_id);
+    if (dev == nullptr || !dev->info.playback.valid || dev->info.playback.ep_addr == 0u)
+        return false;
+    out->ep_addr = dev->info.playback.ep_addr;
+    out->w_max_packet = dev->info.playback.ep_max_packet;
+    out->b_interval = dev->info.playback.ep_interval;
+    out->as_iface = dev->info.playback.iface_num;
+    out->alt_setting = dev->info.playback.alt_setting;
+    out->sample_rate_hz = dev->sample_rate_hz;
+    out->s16_stereo = (dev->info.playback.channels == 2u && dev->info.playback.subslot_bytes == 2u);
+    return true;
+}
+
+bool UsbAudioSetIsochDrainOnline(u8 slot_id, bool online)
+{
+    UsbAudioRegistryLockGuard guard(g_usb_audio_lock);
+    UsbAudioDevice* dev = FindDeviceBySlotLocked(slot_id);
+    if (dev == nullptr)
+        return false;
+    dev->isoch_drain_online = online;
+    return true;
+}
+
+u32 UsbAudioIsochFillPacket(u8 slot_id, u8* out, u32 out_cap, u32 interval_us)
+{
+    if (slot_id == 0u || out == nullptr || interval_us == 0u)
+        return 0u;
+    const u32 cap_frames = out_cap / 4u;
+    if (cap_frames == 0u)
+        return 0u;
+
+    UsbAudioRegistryLockGuard guard(g_usb_audio_lock);
+    UsbAudioDevice* dev = FindDeviceBySlotLocked(slot_id);
+    if (dev == nullptr || !dev->info.playback.valid || dev->sample_rate_hz == 0u)
+        return 0u;
+    if (!dev->isoch_pacer.initialized)
+        SyncDeviceIsochPacer(dev);
+    if (!dev->isoch_pacer.initialized)
+        return 0u;
+
+    // Derive frame count from the single device UsbAudioIsochPacer (updated by
+    // UsbAudioSetSampleRate / AudioRequestSampleRate). Pass ring_capacity=0 so
+    // an empty ring still paces nominal frames and zero-fills silence.
+    const u32 step_us = (dev->isoch_pacer.packets_per_sec == 8000u) ? 125u : 1000u;
+    u32 steps = interval_us / step_us;
+    if (steps == 0u)
+        steps = 1u;
+    if (steps > 64u)
+        steps = 64u;
+
+    u32 frames = 0u;
+    for (u32 s = 0u; s < steps; ++s)
+    {
+        UsbAudioIsochPacketPlan plan{};
+        if (!UsbAudioIsochPlanPacket(&dev->isoch_pacer, 0u, 0u, &plan))
+            return 0u;
+        frames += plan.frame_count;
+    }
+    if (frames > cap_frames)
+        frames = cap_frames;
+    if (frames == 0u)
+        return 0u;
+
+    u32 written_frames = 0u;
+    u32 popped_total = 0u;
+    i16 chunk[128u * 2u] = {};
+    while (written_frames < frames)
+    {
+        const u32 rem = frames - written_frames;
+        const u32 want = (rem > 128u) ? 128u : rem;
+        const u32 got = UsbAudioPopPcmS16Stereo(dev, chunk, want);
+        popped_total += got;
+        for (u32 f = 0u; f < got; ++f)
+        {
+            const u32 dst_off = (written_frames + f) * 4u;
+            WriteLe16(out + dst_off + 0u, static_cast<u16>(chunk[f * 2u + 0u]));
+            WriteLe16(out + dst_off + 2u, static_cast<u16>(chunk[f * 2u + 1u]));
+        }
+        if (got < want)
+        {
+            const u32 zero_start = (written_frames + got) * 4u;
+            const u32 zero_bytes = (frames - (written_frames + got)) * 4u;
+            ZeroBytes(out + zero_start, zero_bytes);
+            written_frames = frames;
+            break;
+        }
+        written_frames += got;
+    }
+
+    dev->isoch_underrun_frames += static_cast<u64>(frames - popped_total);
+    ++dev->isoch_packets_filled;
+    return frames * 4u;
+}
+
+bool UsbAudioIsochStats(u8 slot_id, u64* out_packets_filled, u64* out_underrun_frames)
+{
+    UsbAudioRegistryLockGuard guard(g_usb_audio_lock);
+    const UsbAudioDevice* dev = FindDeviceBySlotLocked(slot_id);
+    if (dev == nullptr)
+        return false;
+    if (out_packets_filled != nullptr)
+        *out_packets_filled = dev->isoch_packets_filled;
+    if (out_underrun_frames != nullptr)
+        *out_underrun_frames = dev->isoch_underrun_frames;
+    return true;
 }
 
 UsbAudioDevice* UsbAudioPrimaryDevice()

@@ -201,21 +201,21 @@ inline constexpr u32 kPortScRw1cMask = (1u << 1) | (0x7Fu << 17);
 // Command Completion event: status bits 31:24 carry a completion
 // code; 1 = success.
 inline constexpr u32 kCompletionCodeSuccess = 1;
-// Transfer Event completion code 13: Short Packet (§6.4.5).
+// Transfer Event completion codes (§6.4.5).
 inline constexpr u32 kCompletionCodeShortPacket = 13;
+inline constexpr u32 kCompletionCodeRingUnderrun = 14;
+inline constexpr u32 kCompletionCodeRingOverrun = 15;
+inline constexpr u32 kCompletionCodeMissedService = 23;
 
 // USB-standard request for SET_CONFIGURATION (§9.4.7).
 inline constexpr u8 kUsbReqSetConfiguration = 0x09;
 // xHCI Configure Endpoint command TRB type (§6.4.3.5).
 inline constexpr u32 kTrbTypeConfigureEndpoint = 12;
-// xHCI EP Type = Interrupt IN (§6.2.3, table 6-9).
-inline constexpr u32 kEpTypeInterruptIn = 7;
-// xHCI EP Type = Interrupt OUT (§6.2.3, table 6-9).
-inline constexpr u32 kEpTypeInterruptOut = 3;
-// Bulk endpoint types (§6.2.3 table 6-9). Symmetric IN / OUT
-// distinguished by direction nibble in the input context.
+// xHCI EP Types (§6.2.3, table 6-9).
 inline constexpr u32 kEpTypeBulkOut = 2;
+inline constexpr u32 kEpTypeInterruptOut = 3;
 inline constexpr u32 kEpTypeBulkIn = 6;
+inline constexpr u32 kEpTypeInterruptIn = 7;
 
 
 // Map an xHCI completion-code byte from a Transfer Event / Command
@@ -271,6 +271,15 @@ inline void WriteMmio32(volatile u8* base, u64 offset, u32 value)
 inline void WriteMmio64(volatile u8* base, u64 offset, u64 value)
 {
     *reinterpret_cast<volatile u64*>(base + offset) = value;
+}
+
+inline void StoreFence()
+{
+#if defined(_MSC_VER)
+    _mm_sfence();
+#elif !defined(DUETOS_HOST_TEST)
+    asm volatile("sfence" ::: "memory");
+#endif
 }
 
 // Speed-derived constants used by the enum + HID-class setup paths.
@@ -394,6 +403,25 @@ struct HidEndpoint
     HidRumbleTransport rumble;
 };
 
+// One isochronous endpoint (USB Audio playback OUT, btusb SCO IN/OUT).
+// Rings live in DeviceState inside the ResetDeviceState ZeroBytes prefix so
+// TeardownDeviceState retires them with the slot. `ready == false` with
+// `ring_phys != 0` means a prior drop never completed and hardware may still
+// own the ring page.
+struct IsochEndpoint
+{
+    bool ready;
+    u8 ep_addr;
+    u8 dci;
+    u16 mps;      // base wMaxPacketSize bits 10:0
+    u8 max_burst; // HS extra transactions per microframe (0..2)
+    mm::PhysAddr ring_phys;
+    Trb* ring;
+    u32 ring_slots;
+    u32 ring_idx;
+    u32 ring_cycle;
+};
+
 struct DeviceState
 {
     bool in_use;
@@ -498,6 +526,11 @@ struct DeviceState
     mm::PhysAddr int_out_buf_phys;
     u8* int_out_buf_virt;
 
+    // Isochronous IN / OUT endpoints (xhci_isoch.cpp), one per direction.
+    // Inside the ResetDeviceState ZeroBytes prefix.
+    IsochEndpoint isoch_in;
+    IsochEndpoint isoch_out;
+
     // Class/subclass/protocol for device-by-class lookup + hub topology
     // and MSC Bulk-Only readiness (all inside the ResetDeviceState zero prefix).
     XhciSlotTopology topology;
@@ -535,6 +568,8 @@ struct DeviceState
     XhciSpinLock bulk_out_lock;
     XhciSpinLock evt_in_lock;
     XhciSpinLock int_out_lock;
+    XhciSpinLock isoch_in_lock;
+    XhciSpinLock isoch_out_lock;
 };
 
 // =====================================================================
@@ -679,10 +714,19 @@ bool XhciTakeControllerResetRequest(const char** out_why);
 // Side cache for Transfer Events popped by a consumer that does not own
 // them (keyed by TRB pointer). Command Completions share the same array
 // internally. Capacity is global across controllers; when full the
-// oldest entry is evicted.
-inline constexpr u32 kTrbEventCacheSlots = 32;
+// oldest entry is evicted. Sized to 64 so concurrent isoch streams (e.g.
+// btusb SCO 16+16 TDs + USB audio batches) do not evict HID/bulk waiters
+// between 10 ms scheduler ticks.
+inline constexpr u32 kTrbEventCacheSlots = 64;
 void TrbEventCacheStash(u64 trb_phys, u32 completion_code, u32 residual, u32 trb_len);
 bool TrbEventCacheTake(u64 trb_phys, u32* completion_code, u32* residual, u32* trb_len);
+
+// Recognise Transfer Events no waiter will ever claim: pointer-less events
+// (Ring Underrun/Overrun, TRB pointer 0) and isochronous events whose pointer
+// is outside the endpoint's ring or targets a non-IOC TRB (e.g. Missed Service
+// on an intermediate batched TD). Called under evt_lock; takes only isoch_*_lock.
+bool IsochEventIsOrphan(u32 ctrlr_idx, const Trb& ev);
+u64 XhciIsochOrphanDropCount();
 
 // Drop any cached Command Completion for `cmd_phys`. SubmitCmd calls it
 // under cmd_lock before ringing DB[0]: command TRB slots are reused once
@@ -731,6 +775,14 @@ void BuildConfigureEndpointInputContext(void* input_ctx_virt, u32 ctx_bytes, u8 
                                         u32 new_ep_type, u32 new_mps, u32 new_interval, u64 new_ring_phys,
                                         u8 ctx_entries_high_water);
 
+// Build a Configure Endpoint Input Context that drops ONE endpoint (`drop_dci`)
+// while republishing the Slot Context (A0 set, D[drop_dci] set; xHCI §4.6.6.1).
+// Callers must call ClearDropEndpointFlags afterwards so the Drop bit never
+// leaks into a subsequent Configure Endpoint.
+void BuildDropEndpointInputContext(void* input_ctx_virt, u32 ctx_bytes, u8 port_num, u8 speed, u8 drop_dci,
+                                   u8 ctx_entries_high_water);
+void ClearDropEndpointFlags(void* input_ctx_virt);
+
 // =====================================================================
 // Control transfers on EP0 (xhci_control.cpp)
 // =====================================================================
@@ -763,6 +815,10 @@ bool ControlOutWithData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bReq
 // =====================================================================
 // Slot/endpoint accessors (xhci_xfer.cpp + xhci.cpp callers)
 // =====================================================================
+
+// Shared transfer-ring failure helpers (defined in xhci_xfer.cpp, reused by xhci_isoch.cpp).
+void ReleaseFailedRing(mm::PhysAddr ring_phys);
+void KeepRingAfterTimedOutConfigure(mm::PhysAddr ring_phys);
 
 // Linear scan of g_devices for the entry whose slot_id matches.
 // Returns nullptr on miss.

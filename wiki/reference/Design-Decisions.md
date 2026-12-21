@@ -18899,3 +18899,12 @@ Rejected:
 - Keeping `Status.ComWaitInt` OR-ed with memory-store completion polling: stale hardware status latches silently skip invalidation waits.
 - Returning `Busy` from `DmaDeviceDetach` instead of draining in-flight ops: `DmaDeviceDetach` returns `void` and callers expect teardown completion or quarantine before releasing driver state.
 - Relying solely on ring-0 `#PF` inside `_copy_user_to` without pre-resolving CoW pages: a 2-page copy spanning a writable head page and an OOM CoW tail page would leave partial writes in user memory.
+
+### Unified xHCI isoch IN/OUT, honest USB Audio gate, async btusb SCO, and Realtek epatch v1 first (2026-12-21, L16-usb-isoch-audio-bt)
+
+Added a unified IN+OUT xHCI isochronous transfer surface (`xhci_isoch.cpp`, `xhci_isoch_encode.h`) with orphan Transfer Event filtering (`IsochEventIsOrphan`, bumping `kTrbEventCacheSlots` 32 -> 64) and in-order TD retirement (`XhciIsochRetireCount`), driving both USB Audio playback (`usb_audio_isoch.{h,cpp}`, 3 x 10 ms batches, `UsbAudioHasActiveOutput()` gated on first completed hardware batch) and Bluetooth SCO voice (`btusb.{h,cpp}`, `sco.{h,cpp}`, async atomic `BtusbScoRequestAlt`, `g_upcall_mutex` serialising HCI events + SCO RX). For `btusb` vendor firmware download (Owner Decision #13: load from `/lib/firmware` at runtime, `allow_custom_lab_image = false`, never redistribute blobs), landed Realtek epatch v1 first (`btusb_rtl.{h,cpp}`, synchronous `0xFC6D`/`0xFC20` Command_Complete round-trip during `BringUp` with `evt_handoff_trb` and lock-free `g_bringup_token` detach fast path) and deleted the production-dead synthetic `BtusbFwPatchNextChunk`/`AckChunk`/`CompleteReset` FSM.
+
+Rejected:
+- Implementing Intel `.sfi` first before Realtek epatch v1: Intel spans 3 bootloader generations (`0xFC05`/`0xFC09`, vendor events `0xFF/0x02` and `0xFF/0x06`, `.ddc` configuration, boot-stage transitions) without physical hardware to verify, whereas Realtek epatch v1 uses a single unambiguous Command_Complete protocol (`0xFC6D`/`0xFC20`). Intel `.sfi`, MediaTek WMT, Qualcomm rampatch, and Realtek epatch v2 (`RTBTCore`) stay behind a narrowed GAP.
+- Synchronous `SET_INTERFACE` / `ConfigureIsoch` inside `BtusbScoRequestAlt`: `on_link` runs on `btusb-evt-rx` and blocking it on xHCI / `g_sco_mutex` risks self-deadlock or detach timeout.
+- Spawning `usb-audio-isoch` inside `FetchAndParseConfig` before `InitOne` publishes `g_poll_rt` and `HidPollEntry`: caused an early `ConfigureIsoch` race on boot; boot startup now runs right after `HidPollEntry` spawns.
