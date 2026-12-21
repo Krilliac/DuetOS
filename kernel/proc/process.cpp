@@ -156,7 +156,7 @@ CapSet ProcessCapsSnapshot(const Process* process)
     if (process == nullptr)
         return CapSetEmpty();
     AuthorizationContextSnapshot snapshot{};
-    return AuthorizationSnapshot(process->authorization, duetos::time::MonotonicNs(), &snapshot) &&
+    return AuthorizationSnapshotWithClock(process->authorization, &duetos::time::MonotonicNs, &snapshot) &&
                    snapshot.state == AuthorizationContextState::Live
                ? CapSet{snapshot.effective_bits}
                : CapSetEmpty();
@@ -187,7 +187,7 @@ bool ProcessInspectAuthorization(const Process* process, AuthorizationContextSna
         return false;
     *snapshot_out = {};
     return process != nullptr &&
-           AuthorizationSnapshot(process->authorization, duetos::time::MonotonicNs(), snapshot_out) &&
+           AuthorizationSnapshotWithClock(process->authorization, &duetos::time::MonotonicNs, snapshot_out) &&
            snapshot_out->state == AuthorizationContextState::Live;
 }
 
@@ -315,8 +315,8 @@ bool ProcessCapsGrantLease(Process* process, Cap cap, u64 deadline_ns, u64 gener
 {
     if (process == nullptr || ProcessGetNoNewPrivs(process))
         return false;
-    const u64 now = duetos::time::MonotonicNs();
-    return AuthorizationGrantLease(process->authorization, cap, now, deadline_ns, generation);
+    return AuthorizationGrantLeaseWithClock(process->authorization, cap, &duetos::time::MonotonicNs, deadline_ns,
+                                            generation);
 }
 
 bool ProcessCapsRevokeLease(Process* process, Cap cap, u64 expected_generation)
@@ -335,8 +335,8 @@ CapSet ProcessCapCeilingSnapshot(const Process* process)
 CapSet ProcessCapsDisableMask(Process* process, u64 disable_mask)
 {
     u64 before = 0;
-    return process != nullptr &&
-                   AuthorizationDisableMask(process->authorization, duetos::time::MonotonicNs(), disable_mask, &before)
+    return process != nullptr && AuthorizationDisableMaskWithClock(process->authorization, &duetos::time::MonotonicNs,
+                                                                   disable_mask, &before)
                ? CapSet{before}
                : CapSetEmpty();
 }
@@ -344,8 +344,8 @@ CapSet ProcessCapsDisableMask(Process* process, u64 disable_mask)
 CapSet ProcessCapsDropMask(Process* process, u64 drop_mask)
 {
     u64 before = 0;
-    return process != nullptr && AuthorizationDropIrreversiblyWithPrevious(
-                                     process->authorization, duetos::time::MonotonicNs(), drop_mask, &before)
+    return process != nullptr && AuthorizationDropIrreversiblyWithPreviousWithClock(
+                                     process->authorization, &duetos::time::MonotonicNs, drop_mask, &before)
                ? CapSet{before}
                : CapSetEmpty();
 }
@@ -647,10 +647,10 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     bool have_authorization = false;
     if (spawn_parent != nullptr)
     {
-        const u64 now_ns = duetos::time::MonotonicNs();
         have_authorization = AuthorizationContextKeyIsValid(spawn_parent->authorization) &&
-                             AuthorizationDeriveForSpawn(spawn_parent->authorization, now_ns, 0, bounded_caps,
-                                                         cap_ceiling, tick_budget, launch_profile, &p->authorization);
+                             AuthorizationDeriveForSpawnWithClock(
+                                 spawn_parent->authorization, &duetos::time::MonotonicNs, 0, bounded_caps, cap_ceiling,
+                                 tick_budget, launch_profile, &p->authorization);
     }
     else if (sandbox_launch)
     {
@@ -3983,7 +3983,7 @@ i32 RecordFsWriteCheckLevel(Process* p, u64 bytes)
     if (p == nullptr || bytes == 0)
         return -1;
     const AuthorizationActionResult result =
-        AuthorizationRecordFsWrite(p->authorization, ::duetos::time::TickCount(), bytes);
+        AuthorizationRecordFsWriteWithClock(p->authorization, &::duetos::time::TickCount, bytes);
     if (!result.resolved)
     {
         KLOG_ONCE_WARN("proc", "RecordFsWrite: stale authorization owner; terminating fail-closed");

@@ -16,8 +16,13 @@
  *   - No allocation, logging, clock read, scheduler operation, grace lookup,
  *     callback, or other external operation occurs while that lock is held.
  *   - Every public operation is [any thread, IRQ-safe, thread-safe].
- *   - Time-bearing APIs accept a caller-sampled monotonic value.  A zero or
- *     regressing lease clock clears leased authority fail-closed.
+ *   - Time-bearing APIs accept either a caller-sampled monotonic value (for
+ *     deterministic scripted-clock tests) or an `AuthorizationClockFn`
+ *     sampled while `g_authorization_lock` is held (used by production callers
+ *     so concurrent preemption cannot reorder timestamps across the lock
+ *     boundary).  Any `AuthorizationClockFn` must be lock-free, IRQ-safe, and
+ *     non-blocking, with no allocation, logging, scheduler call, or other lock.
+ *     A zero or regressing lease clock clears leased authority fail-closed.
  *   - Keys and lease generations are nonzero and non-wrapping.  Rows released
  *     at the terminal generation are permanently retired.
  */
@@ -141,6 +146,10 @@ struct AuthorizationContextSnapshot
     bool fs_write_threshold_latched;
 };
 
+// Lock-free, IRQ-safe, non-blocking monotonic or tick reader invoked while
+// g_authorization_lock is held.
+using AuthorizationClockFn = u64 (*)();
+
 /// Authority-bearing trusted constructor.  durable must be a subset of the
 /// monotonic ceiling, both masks must contain only defined DuetOS caps, and
 /// tick_budget must be nonzero.  Failure leaves out_key invalid.
@@ -161,6 +170,13 @@ bool AuthorizationDeriveForSpawn(AuthorizationContextKey parent, u64 now_ns, u64
                                  CapSet child_ceiling, u64 child_tick_budget, AuthorizationLaunchProfile child_profile,
                                  AuthorizationContextKey* out_child);
 
+/// Production variant of AuthorizationDeriveForSpawn that samples `clock`
+/// under g_authorization_lock after validating the parent row.  A null clock
+/// fails closed without mutation.
+bool AuthorizationDeriveForSpawnWithClock(AuthorizationContextKey parent, AuthorizationClockFn clock, u64 required_mask,
+                                          CapSet child_durable, CapSet child_ceiling, u64 child_tick_budget,
+                                          AuthorizationLaunchProfile child_profile, AuthorizationContextKey* out_child);
+
 /// Add one owner reference to an exact live generation.  Saturation and stale
 /// keys fail without mutation.
 bool AuthorizationRetain(AuthorizationContextKey key);
@@ -173,6 +189,11 @@ bool AuthorizationRelease(AuthorizationContextKey* key);
 /// copy.  A zero or regressing time clears all active leases fail-closed.
 /// Retired exact generations remain inspectable until their slot is reused.
 bool AuthorizationSnapshot(AuthorizationContextKey key, u64 now_ns, AuthorizationContextSnapshot* out_snapshot);
+
+/// Production variant of AuthorizationSnapshot that samples `clock` under
+/// g_authorization_lock for live rows.  A null clock fails closed.
+bool AuthorizationSnapshotWithClock(AuthorizationContextKey key, AuthorizationClockFn clock,
+                                    AuthorizationContextSnapshot* out_snapshot);
 
 /// Non-blocking, side-effect-free diagnostic snapshot.  This does not sample
 /// time or expire leases and therefore must never authorize an operation.
@@ -194,6 +215,11 @@ bool AuthorizationGrantDurable(AuthorizationContextKey key, Cap cap);
 bool AuthorizationDisableMask(AuthorizationContextKey key, u64 now_ns, u64 disable_mask,
                               u64* previous_effective_out = nullptr);
 
+/// Production variant of AuthorizationDisableMask that samples `clock` under
+/// g_authorization_lock.  A null clock fails closed without mutation.
+bool AuthorizationDisableMaskWithClock(AuthorizationContextKey key, AuthorizationClockFn clock, u64 disable_mask,
+                                       u64* previous_effective_out = nullptr);
+
 /// Permanently lower the ceiling and clear matching durable and leased bits.
 /// Lease generation watermarks remain so a revoked grant cannot be replayed.
 bool AuthorizationDropIrreversibly(AuthorizationContextKey key, u64 drop_mask);
@@ -204,11 +230,21 @@ bool AuthorizationDropIrreversibly(AuthorizationContextKey key, u64 drop_mask);
 bool AuthorizationDropIrreversiblyWithPrevious(AuthorizationContextKey key, u64 now_ns, u64 drop_mask,
                                                u64* previous_effective_out);
 
+/// Production variant of AuthorizationDropIrreversiblyWithPrevious that samples
+/// `clock` under g_authorization_lock.  A null clock fails closed.
+bool AuthorizationDropIrreversiblyWithPreviousWithClock(AuthorizationContextKey key, AuthorizationClockFn clock,
+                                                        u64 drop_mask, u64* previous_effective_out);
+
 /// Publish or replace a per-cap broker lease.  generation must be strictly
 /// newer than every generation previously accepted for that cap in this
 /// context, deadline_ns must be after caller-sampled now_ns, and both must be
 /// nonzero and within their defined domains.
 bool AuthorizationGrantLease(AuthorizationContextKey key, Cap cap, u64 now_ns, u64 deadline_ns, u64 generation);
+
+/// Production variant of AuthorizationGrantLease that samples `clock` under
+/// g_authorization_lock.  A null clock fails closed without mutation.
+bool AuthorizationGrantLeaseWithClock(AuthorizationContextKey key, Cap cap, AuthorizationClockFn clock, u64 deadline_ns,
+                                      u64 generation);
 
 /// Revoke only the active lease with this exact generation.  Durable authority
 /// and the replay-rejection generation watermark are untouched.
@@ -226,6 +262,12 @@ AuthorizationActionResult AuthorizationRecordDenial(AuthorizationContextKey key)
 /// entry.  Counter overflow and time regression both trigger one fail-closed
 /// FsWriteRateExceeded action; normal windows trip strictly above their cap.
 AuthorizationActionResult AuthorizationRecordFsWrite(AuthorizationContextKey key, u64 now_tick, u64 bytes);
+
+/// Production variant of AuthorizationRecordFsWrite that samples `clock` under
+/// g_authorization_lock (only when the row is live and bytes != 0).  A null
+/// clock returns an unresolved result without mutation.
+AuthorizationActionResult AuthorizationRecordFsWriteWithClock(AuthorizationContextKey key, AuthorizationClockFn clock,
+                                                              u64 bytes);
 
 /// Allocation-free boot regression covering construction, spawn derivation,
 /// lease replay rejection, irreversible drop, thresholds, and exact release.

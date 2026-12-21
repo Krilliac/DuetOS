@@ -103,7 +103,8 @@ void ClearActiveLeasesLocked(AuthorizationRow& row)
     }
 }
 
-// now_ns is a value sampled before the caller acquired this service lock.
+// now_ns is either a caller-supplied scripted value or sampled from a
+// lock-free clock while g_authorization_lock is held.
 // Returning false means leased authority was cleared fail-closed.  Durable
 // authority remains valid and may still authorize the operation.
 bool ObserveLeaseTimeLocked(AuthorizationRow& row, u64 now_ns)
@@ -275,21 +276,9 @@ void CopySnapshotLocked(const AuthorizationRow& row, AuthorizationContextSnapsho
     snapshot.fs_write_threshold_latched = row.fs_write_threshold_latched;
 }
 
-} // namespace
-
-bool AuthorizationCreateTrusted(CapSet durable, CapSet ceiling, u64 tick_budget, AuthorizationContextKey* out_key)
-{
-    return CreateContext(AuthorizationLaunchProfile::Trusted, durable, ceiling, tick_budget, out_key);
-}
-
-bool AuthorizationCreateSandbox(CapSet durable, CapSet ceiling, u64 tick_budget, AuthorizationContextKey* out_key)
-{
-    return CreateContext(AuthorizationLaunchProfile::Sandbox, durable, ceiling, tick_budget, out_key);
-}
-
-bool AuthorizationDeriveForSpawn(AuthorizationContextKey parent, u64 now_ns, u64 required_mask, CapSet child_durable,
-                                 CapSet child_ceiling, u64 child_tick_budget, AuthorizationLaunchProfile child_profile,
-                                 AuthorizationContextKey* out_child)
+bool DeriveForSpawnImpl(AuthorizationContextKey parent, AuthorizationClockFn clock, u64 now_ns, u64 required_mask,
+                        CapSet child_durable, CapSet child_ceiling, u64 child_tick_budget,
+                        AuthorizationLaunchProfile child_profile, AuthorizationContextKey* out_child)
 {
     if (out_child == nullptr)
     {
@@ -313,7 +302,8 @@ bool AuthorizationDeriveForSpawn(AuthorizationContextKey parent, u64 now_ns, u64
             return false;
         }
 
-        const bool lease_time_valid = ObserveLeaseTimeLocked(*parent_row, now_ns);
+        const u64 sample_ns = (clock != nullptr) ? clock() : now_ns;
+        const bool lease_time_valid = ObserveLeaseTimeLocked(*parent_row, sample_ns);
         const u64 effective = EffectiveBitsLocked(*parent_row);
         if ((required_mask & ~effective) != 0 || (child_durable.bits & ~parent_row->durable_bits) != 0 ||
             (child_ceiling.bits & ~parent_row->ceiling_bits) != 0 ||
@@ -324,10 +314,241 @@ bool AuthorizationDeriveForSpawn(AuthorizationContextKey parent, u64 now_ns, u64
         }
 
         created = AllocateLocked(child_profile, child_durable.bits, child_ceiling.bits, child_tick_budget,
-                                 lease_time_valid ? now_ns : 0);
+                                 lease_time_valid ? sample_ns : 0);
     }
     *out_child = created;
     return AuthorizationContextKeyIsValid(created);
+}
+
+bool SnapshotImpl(AuthorizationContextKey key, AuthorizationClockFn clock, u64 now_ns,
+                  AuthorizationContextSnapshot* out_snapshot)
+{
+    if (out_snapshot == nullptr)
+    {
+        return false;
+    }
+    *out_snapshot = {};
+
+    AuthorizationContextSnapshot snapshot{};
+    {
+        sync::SpinLockGuard guard(g_authorization_lock);
+        AuthorizationRow* row = ResolveExactLocked(key);
+        if (row == nullptr)
+        {
+            return false;
+        }
+        if (row->state == AuthorizationContextState::Live)
+        {
+            const u64 sample_ns = (clock != nullptr) ? clock() : now_ns;
+            (void)ObserveLeaseTimeLocked(*row, sample_ns);
+        }
+        CopySnapshotLocked(*row, snapshot);
+    }
+    *out_snapshot = snapshot;
+    return true;
+}
+
+bool DisableMaskImpl(AuthorizationContextKey key, AuthorizationClockFn clock, u64 now_ns, u64 disable_mask,
+                     u64* previous_effective_out)
+{
+    if (previous_effective_out != nullptr)
+    {
+        *previous_effective_out = 0;
+    }
+    if (!CapabilityMaskIsCanonical(disable_mask))
+    {
+        return false;
+    }
+
+    sync::SpinLockGuard guard(g_authorization_lock);
+    AuthorizationRow* row = ResolveExactLocked(key);
+    if (row == nullptr || row->state != AuthorizationContextState::Live || row->owner_references == 0)
+    {
+        return false;
+    }
+    const u64 sample_ns = (clock != nullptr) ? clock() : now_ns;
+    (void)ObserveLeaseTimeLocked(*row, sample_ns);
+    if (previous_effective_out != nullptr)
+    {
+        *previous_effective_out = EffectiveBitsLocked(*row);
+    }
+    row->durable_bits &= ~disable_mask;
+    row->lease_bits &= ~disable_mask;
+    for (u32 index = 1; index < static_cast<u32>(kCapCount); ++index)
+    {
+        if ((disable_mask & (1ULL << index)) != 0)
+        {
+            row->lease_deadline_ns[index] = 0;
+        }
+    }
+    return true;
+}
+
+bool DropIrreversiblyWithPreviousImpl(AuthorizationContextKey key, AuthorizationClockFn clock, u64 now_ns,
+                                      u64 drop_mask, u64* previous_effective_out)
+{
+    if (previous_effective_out == nullptr)
+    {
+        return false;
+    }
+    *previous_effective_out = 0;
+    if (!CapabilityMaskIsCanonical(drop_mask))
+    {
+        return false;
+    }
+
+    sync::SpinLockGuard guard(g_authorization_lock);
+    AuthorizationRow* row = ResolveExactLocked(key);
+    if (row == nullptr || row->state != AuthorizationContextState::Live || row->owner_references == 0)
+    {
+        return false;
+    }
+    const u64 sample_ns = (clock != nullptr) ? clock() : now_ns;
+    (void)ObserveLeaseTimeLocked(*row, sample_ns);
+    *previous_effective_out = EffectiveBitsLocked(*row);
+    row->ceiling_bits &= ~drop_mask;
+    row->durable_bits &= ~drop_mask;
+    row->lease_bits &= ~drop_mask;
+    for (u32 index = 1; index < static_cast<u32>(kCapCount); ++index)
+    {
+        if ((drop_mask & (1ULL << index)) != 0)
+        {
+            row->lease_deadline_ns[index] = 0;
+        }
+    }
+    return true;
+}
+
+bool GrantLeaseImpl(AuthorizationContextKey key, Cap cap, AuthorizationClockFn clock, u64 now_ns, u64 deadline_ns,
+                    u64 generation)
+{
+    if (!CapabilityIsDefined(cap) || deadline_ns == 0 || generation == 0 ||
+        generation > kAuthorizationLeaseGenerationMaximum)
+    {
+        return false;
+    }
+
+    sync::SpinLockGuard guard(g_authorization_lock);
+    AuthorizationRow* row = ResolveExactLocked(key);
+    if (row == nullptr || row->state != AuthorizationContextState::Live || row->owner_references == 0)
+    {
+        return false;
+    }
+    const u64 sample_ns = (clock != nullptr) ? clock() : now_ns;
+    if (!ObserveLeaseTimeLocked(*row, sample_ns) || deadline_ns <= sample_ns)
+    {
+        return false;
+    }
+
+    const u32 index = static_cast<u32>(cap);
+    const u64 bit = CapabilityBit(cap);
+    if ((row->ceiling_bits & bit) == 0 || generation <= row->lease_generation[index])
+    {
+        return false;
+    }
+    row->lease_generation[index] = generation;
+    row->lease_deadline_ns[index] = deadline_ns;
+    row->lease_bits |= bit;
+    return true;
+}
+
+AuthorizationActionResult RecordFsWriteImpl(AuthorizationContextKey key, AuthorizationClockFn clock, u64 now_tick,
+                                            u64 bytes)
+{
+    sync::SpinLockGuard guard(g_authorization_lock);
+    AuthorizationRow* row = ResolveExactLocked(key);
+    if (row == nullptr || row->state != AuthorizationContextState::Live || row->owner_references == 0)
+    {
+        return UnresolvedActionResult();
+    }
+
+    AuthorizationActionResult result = ResolvedActionResult(row->fs_write_bytes_total);
+    if (bytes == 0)
+    {
+        return result;
+    }
+
+    u64 lifetime = 0;
+    result.arithmetic_overflow = !AddSaturating(row->fs_write_bytes_total, bytes, &lifetime);
+    row->fs_write_bytes_total = lifetime;
+    result.value = lifetime;
+
+    const u64 sample_tick = (clock != nullptr) ? clock() : now_tick;
+    if (row->fs_write_clock_initialized && sample_tick < row->last_fs_write_tick)
+    {
+        row->fs_write_time_regressed = true;
+        result.time_regression = true;
+    }
+    else
+    {
+        row->last_fs_write_tick = sample_tick;
+        row->fs_write_clock_initialized = true;
+        for (u32 level = 0; level < kAuthorizationFsWriteWindowCount; ++level)
+        {
+            u64 window_bytes = bytes;
+            if (!row->fs_write_window_initialized[level] ||
+                sample_tick - row->fs_write_window_start_tick[level] >= kAuthorizationFsWriteWindowTicks[level])
+            {
+                row->fs_write_window_initialized[level] = true;
+                row->fs_write_window_start_tick[level] = sample_tick;
+            }
+            else
+            {
+                const bool added = AddSaturating(row->fs_write_window_bytes[level], bytes, &window_bytes);
+                result.arithmetic_overflow = !added || result.arithmetic_overflow;
+            }
+            row->fs_write_window_bytes[level] = window_bytes;
+            if (result.fs_write_window == kAuthorizationNoFsWriteWindow &&
+                window_bytes > kAuthorizationFsWriteWindowByteCaps[level])
+            {
+                result.fs_write_window = level;
+            }
+        }
+    }
+
+    if (!row->fs_write_threshold_latched && (result.arithmetic_overflow || result.time_regression ||
+                                             result.fs_write_window != kAuthorizationNoFsWriteWindow))
+    {
+        row->fs_write_threshold_latched = true;
+        result.action = AuthorizationAction::FsWriteRateExceeded;
+    }
+    return result;
+}
+
+} // namespace
+
+bool AuthorizationCreateTrusted(CapSet durable, CapSet ceiling, u64 tick_budget, AuthorizationContextKey* out_key)
+{
+    return CreateContext(AuthorizationLaunchProfile::Trusted, durable, ceiling, tick_budget, out_key);
+}
+
+bool AuthorizationCreateSandbox(CapSet durable, CapSet ceiling, u64 tick_budget, AuthorizationContextKey* out_key)
+{
+    return CreateContext(AuthorizationLaunchProfile::Sandbox, durable, ceiling, tick_budget, out_key);
+}
+
+bool AuthorizationDeriveForSpawn(AuthorizationContextKey parent, u64 now_ns, u64 required_mask, CapSet child_durable,
+                                 CapSet child_ceiling, u64 child_tick_budget, AuthorizationLaunchProfile child_profile,
+                                 AuthorizationContextKey* out_child)
+{
+    return DeriveForSpawnImpl(parent, nullptr, now_ns, required_mask, child_durable, child_ceiling, child_tick_budget,
+                              child_profile, out_child);
+}
+
+bool AuthorizationDeriveForSpawnWithClock(AuthorizationContextKey parent, AuthorizationClockFn clock, u64 required_mask,
+                                          CapSet child_durable, CapSet child_ceiling, u64 child_tick_budget,
+                                          AuthorizationLaunchProfile child_profile, AuthorizationContextKey* out_child)
+{
+    if (clock == nullptr)
+    {
+        if (out_child != nullptr)
+        {
+            *out_child = kInvalidAuthorizationContextKey;
+        }
+        return false;
+    }
+    return DeriveForSpawnImpl(parent, clock, 0, required_mask, child_durable, child_ceiling, child_tick_budget,
+                              child_profile, out_child);
 }
 
 bool AuthorizationRetain(AuthorizationContextKey key)
@@ -370,28 +591,21 @@ bool AuthorizationRelease(AuthorizationContextKey* key)
 
 bool AuthorizationSnapshot(AuthorizationContextKey key, u64 now_ns, AuthorizationContextSnapshot* out_snapshot)
 {
-    if (out_snapshot == nullptr)
+    return SnapshotImpl(key, nullptr, now_ns, out_snapshot);
+}
+
+bool AuthorizationSnapshotWithClock(AuthorizationContextKey key, AuthorizationClockFn clock,
+                                    AuthorizationContextSnapshot* out_snapshot)
+{
+    if (clock == nullptr)
     {
+        if (out_snapshot != nullptr)
+        {
+            *out_snapshot = {};
+        }
         return false;
     }
-    *out_snapshot = {};
-
-    AuthorizationContextSnapshot snapshot{};
-    {
-        sync::SpinLockGuard guard(g_authorization_lock);
-        AuthorizationRow* row = ResolveExactLocked(key);
-        if (row == nullptr)
-        {
-            return false;
-        }
-        if (row->state == AuthorizationContextState::Live)
-        {
-            (void)ObserveLeaseTimeLocked(*row, now_ns);
-        }
-        CopySnapshotLocked(*row, snapshot);
-    }
-    *out_snapshot = snapshot;
-    return true;
+    return SnapshotImpl(key, clock, 0, out_snapshot);
 }
 
 bool AuthorizationTrySnapshotNoExpire(AuthorizationContextKey key, AuthorizationContextSnapshot* out_snapshot)
@@ -452,36 +666,21 @@ bool AuthorizationGrantDurable(AuthorizationContextKey key, Cap cap)
 
 bool AuthorizationDisableMask(AuthorizationContextKey key, u64 now_ns, u64 disable_mask, u64* previous_effective_out)
 {
-    if (previous_effective_out != nullptr)
-    {
-        *previous_effective_out = 0;
-    }
-    if (!CapabilityMaskIsCanonical(disable_mask))
-    {
-        return false;
-    }
+    return DisableMaskImpl(key, nullptr, now_ns, disable_mask, previous_effective_out);
+}
 
-    sync::SpinLockGuard guard(g_authorization_lock);
-    AuthorizationRow* row = ResolveExactLocked(key);
-    if (row == nullptr || row->state != AuthorizationContextState::Live || row->owner_references == 0)
+bool AuthorizationDisableMaskWithClock(AuthorizationContextKey key, AuthorizationClockFn clock, u64 disable_mask,
+                                       u64* previous_effective_out)
+{
+    if (clock == nullptr)
     {
+        if (previous_effective_out != nullptr)
+        {
+            *previous_effective_out = 0;
+        }
         return false;
     }
-    (void)ObserveLeaseTimeLocked(*row, now_ns);
-    if (previous_effective_out != nullptr)
-    {
-        *previous_effective_out = EffectiveBitsLocked(*row);
-    }
-    row->durable_bits &= ~disable_mask;
-    row->lease_bits &= ~disable_mask;
-    for (u32 index = 1; index < static_cast<u32>(kCapCount); ++index)
-    {
-        if ((disable_mask & (1ULL << index)) != 0)
-        {
-            row->lease_deadline_ns[index] = 0;
-        }
-    }
-    return true;
+    return DisableMaskImpl(key, clock, 0, disable_mask, previous_effective_out);
 }
 
 bool AuthorizationDropIrreversibly(AuthorizationContextKey key, u64 drop_mask)
@@ -512,66 +711,36 @@ bool AuthorizationDropIrreversibly(AuthorizationContextKey key, u64 drop_mask)
 bool AuthorizationDropIrreversiblyWithPrevious(AuthorizationContextKey key, u64 now_ns, u64 drop_mask,
                                                u64* previous_effective_out)
 {
-    if (previous_effective_out == nullptr)
-    {
-        return false;
-    }
-    *previous_effective_out = 0;
-    if (!CapabilityMaskIsCanonical(drop_mask))
-    {
-        return false;
-    }
+    return DropIrreversiblyWithPreviousImpl(key, nullptr, now_ns, drop_mask, previous_effective_out);
+}
 
-    sync::SpinLockGuard guard(g_authorization_lock);
-    AuthorizationRow* row = ResolveExactLocked(key);
-    if (row == nullptr || row->state != AuthorizationContextState::Live || row->owner_references == 0)
+bool AuthorizationDropIrreversiblyWithPreviousWithClock(AuthorizationContextKey key, AuthorizationClockFn clock,
+                                                        u64 drop_mask, u64* previous_effective_out)
+{
+    if (clock == nullptr)
     {
+        if (previous_effective_out != nullptr)
+        {
+            *previous_effective_out = 0;
+        }
         return false;
     }
-    (void)ObserveLeaseTimeLocked(*row, now_ns);
-    *previous_effective_out = EffectiveBitsLocked(*row);
-    row->ceiling_bits &= ~drop_mask;
-    row->durable_bits &= ~drop_mask;
-    row->lease_bits &= ~drop_mask;
-    for (u32 index = 1; index < static_cast<u32>(kCapCount); ++index)
-    {
-        if ((drop_mask & (1ULL << index)) != 0)
-        {
-            row->lease_deadline_ns[index] = 0;
-        }
-    }
-    return true;
+    return DropIrreversiblyWithPreviousImpl(key, clock, 0, drop_mask, previous_effective_out);
 }
 
 bool AuthorizationGrantLease(AuthorizationContextKey key, Cap cap, u64 now_ns, u64 deadline_ns, u64 generation)
 {
-    if (!CapabilityIsDefined(cap) || deadline_ns == 0 || generation == 0 ||
-        generation > kAuthorizationLeaseGenerationMaximum)
-    {
-        return false;
-    }
+    return GrantLeaseImpl(key, cap, nullptr, now_ns, deadline_ns, generation);
+}
 
-    sync::SpinLockGuard guard(g_authorization_lock);
-    AuthorizationRow* row = ResolveExactLocked(key);
-    if (row == nullptr || row->state != AuthorizationContextState::Live || row->owner_references == 0)
+bool AuthorizationGrantLeaseWithClock(AuthorizationContextKey key, Cap cap, AuthorizationClockFn clock, u64 deadline_ns,
+                                      u64 generation)
+{
+    if (clock == nullptr)
     {
         return false;
     }
-    if (!ObserveLeaseTimeLocked(*row, now_ns) || deadline_ns <= now_ns)
-    {
-        return false;
-    }
-
-    const u32 index = static_cast<u32>(cap);
-    const u64 bit = CapabilityBit(cap);
-    if ((row->ceiling_bits & bit) == 0 || generation <= row->lease_generation[index])
-    {
-        return false;
-    }
-    row->lease_generation[index] = generation;
-    row->lease_deadline_ns[index] = deadline_ns;
-    row->lease_bits |= bit;
-    return true;
+    return GrantLeaseImpl(key, cap, clock, 0, deadline_ns, generation);
 }
 
 bool AuthorizationRevokeLease(AuthorizationContextKey key, Cap cap, u64 expected_generation)
@@ -650,63 +819,17 @@ AuthorizationActionResult AuthorizationRecordDenial(AuthorizationContextKey key)
 
 AuthorizationActionResult AuthorizationRecordFsWrite(AuthorizationContextKey key, u64 now_tick, u64 bytes)
 {
-    sync::SpinLockGuard guard(g_authorization_lock);
-    AuthorizationRow* row = ResolveExactLocked(key);
-    if (row == nullptr || row->state != AuthorizationContextState::Live || row->owner_references == 0)
+    return RecordFsWriteImpl(key, nullptr, now_tick, bytes);
+}
+
+AuthorizationActionResult AuthorizationRecordFsWriteWithClock(AuthorizationContextKey key, AuthorizationClockFn clock,
+                                                              u64 bytes)
+{
+    if (clock == nullptr)
     {
         return UnresolvedActionResult();
     }
-
-    AuthorizationActionResult result = ResolvedActionResult(row->fs_write_bytes_total);
-    if (bytes == 0)
-    {
-        return result;
-    }
-
-    u64 lifetime = 0;
-    result.arithmetic_overflow = !AddSaturating(row->fs_write_bytes_total, bytes, &lifetime);
-    row->fs_write_bytes_total = lifetime;
-    result.value = lifetime;
-
-    if (row->fs_write_clock_initialized && now_tick < row->last_fs_write_tick)
-    {
-        row->fs_write_time_regressed = true;
-        result.time_regression = true;
-    }
-    else
-    {
-        row->last_fs_write_tick = now_tick;
-        row->fs_write_clock_initialized = true;
-        for (u32 level = 0; level < kAuthorizationFsWriteWindowCount; ++level)
-        {
-            u64 window_bytes = bytes;
-            if (!row->fs_write_window_initialized[level] ||
-                now_tick - row->fs_write_window_start_tick[level] >= kAuthorizationFsWriteWindowTicks[level])
-            {
-                row->fs_write_window_initialized[level] = true;
-                row->fs_write_window_start_tick[level] = now_tick;
-            }
-            else
-            {
-                const bool added = AddSaturating(row->fs_write_window_bytes[level], bytes, &window_bytes);
-                result.arithmetic_overflow = !added || result.arithmetic_overflow;
-            }
-            row->fs_write_window_bytes[level] = window_bytes;
-            if (result.fs_write_window == kAuthorizationNoFsWriteWindow &&
-                window_bytes > kAuthorizationFsWriteWindowByteCaps[level])
-            {
-                result.fs_write_window = level;
-            }
-        }
-    }
-
-    if (!row->fs_write_threshold_latched && (result.arithmetic_overflow || result.time_regression ||
-                                             result.fs_write_window != kAuthorizationNoFsWriteWindow))
-    {
-        row->fs_write_threshold_latched = true;
-        result.action = AuthorizationAction::FsWriteRateExceeded;
-    }
-    return result;
+    return RecordFsWriteImpl(key, clock, 0, bytes);
 }
 
 bool AuthorizationSelfTest()

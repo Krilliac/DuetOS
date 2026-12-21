@@ -735,5 +735,89 @@ int main()
     EXPECT_NE(after_terminal.slot, terminal_stale.slot);
     ReleaseIfValid(after_terminal);
 
+    // *WithClock variants fail closed on null clocks and serialize an advancing
+    // clock strictly under g_authorization_lock (TSan coverage).
+    {
+        AuthorizationContextKey clock_key = kInvalidAuthorizationContextKey;
+        EXPECT_TRUE(AuthorizationCreateTrusted(fs_read, fs_read_net, maximum, &clock_key));
+        AuthorizationContextSnapshot snap{};
+        AuthorizationContextKey child_out{0, 1};
+        u64 prev_out = 99;
+        EXPECT_FALSE(AuthorizationSnapshotWithClock(clock_key, nullptr, &snap));
+        EXPECT_FALSE(AuthorizationDeriveForSpawnWithClock(clock_key, nullptr, 0, fs_read, fs_read, 10,
+                                                          AuthorizationLaunchProfile::Sandbox, &child_out));
+        EXPECT_TRUE(child_out == kInvalidAuthorizationContextKey);
+        EXPECT_FALSE(AuthorizationDisableMaskWithClock(clock_key, nullptr, 0, &prev_out));
+        EXPECT_EQ(prev_out, 0ULL);
+        prev_out = 99;
+        EXPECT_FALSE(AuthorizationDropIrreversiblyWithPreviousWithClock(clock_key, nullptr, 0, &prev_out));
+        EXPECT_EQ(prev_out, 0ULL);
+        EXPECT_FALSE(AuthorizationGrantLeaseWithClock(clock_key, kCapNet, nullptr, 1000, 1));
+        EXPECT_FALSE(AuthorizationRecordFsWriteWithClock(clock_key, nullptr, 1).resolved);
+
+        static std::atomic<u64> s_mono{1000};
+        static std::atomic<u64> s_tick{100};
+        s_mono.store(1000, std::memory_order_release);
+        s_tick.store(100, std::memory_order_release);
+        auto mono_clock = []() -> u64 { return s_mono.fetch_add(1, std::memory_order_relaxed); };
+        auto tick_clock = []() -> u64 { return s_tick.fetch_add(1, std::memory_order_relaxed); };
+
+        EXPECT_TRUE(AuthorizationGrantLeaseWithClock(clock_key, kCapNet, mono_clock, 1'000'000, 1));
+        AuthorizationContextKey spawned = kInvalidAuthorizationContextKey;
+        EXPECT_TRUE(AuthorizationDeriveForSpawnWithClock(clock_key, mono_clock, Bit(kCapNet), fs_read, fs_read_net, 10,
+                                                         AuthorizationLaunchProfile::Sandbox, &spawned));
+        ReleaseIfValid(spawned);
+
+        std::barrier<> c_start(5);
+        std::atomic<u32> c_errors{0};
+        std::vector<std::thread> c_threads;
+        for (u32 t = 0; t < 2; ++t)
+        {
+            c_threads.emplace_back(
+                [&]()
+                {
+                    c_start.arrive_and_wait();
+                    for (u32 i = 0; i < 500; ++i)
+                    {
+                        AuthorizationContextSnapshot local{};
+                        if (!AuthorizationSnapshotWithClock(clock_key, mono_clock, &local) ||
+                            local.lease_time_regressed || (local.effective_bits & Bit(kCapNet)) == 0)
+                        {
+                            c_errors.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                });
+        }
+        for (u32 t = 0; t < 2; ++t)
+        {
+            c_threads.emplace_back(
+                [&]()
+                {
+                    c_start.arrive_and_wait();
+                    for (u32 i = 0; i < 500; ++i)
+                    {
+                        const AuthorizationActionResult r =
+                            AuthorizationRecordFsWriteWithClock(clock_key, tick_clock, 1);
+                        if (!r.resolved || r.time_regression || r.action != AuthorizationAction::None)
+                        {
+                            c_errors.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                });
+        }
+        c_start.arrive_and_wait();
+        for (std::thread& thread : c_threads)
+        {
+            thread.join();
+        }
+        EXPECT_EQ(c_errors.load(std::memory_order_relaxed), 0U);
+        const auto final_snap = Inspect(clock_key, s_mono.load(std::memory_order_relaxed));
+        EXPECT_FALSE(final_snap.lease_time_regressed);
+        EXPECT_FALSE(final_snap.fs_write_time_regressed);
+        EXPECT_FALSE(final_snap.fs_write_threshold_latched);
+        EXPECT_EQ(final_snap.fs_write_bytes_total, 1000ULL);
+        ReleaseIfValid(clock_key);
+    }
+
     return duetos_host_test::finish_main("test_authorization_context");
 }

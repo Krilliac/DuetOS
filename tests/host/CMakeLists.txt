@@ -10098,3 +10098,14 @@ add_test(
     COMMAND Python3::Interpreter -B
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-cstar-compat-contract.py"
 )
+
+# LG-proc-authz-time (B5, B27): confirm process.cpp samples TickCount() and
+# MonotonicNs() inside g_authorization_lock using extracted production bodies.
+add_host_test(authz_time_sampling)
+target_link_libraries(test_authz_time_sampling PRIVATE Threads::Threads)
+host_kernel_function(authz_time_sampling proc/process.cpp "CapSet ProcessCapsSnapshot" ats_process_caps_snapshot)
+host_kernel_function(authz_time_sampling proc/process.cpp "bool ProcessInspectAuthorization" ats_process_inspect_authz)
+host_kernel_function(authz_time_sampling proc/process.cpp "bool ProcessCapsGrantLease" ats_process_grant_lease)
+host_kernel_function(authz_time_sampling proc/process.cpp "CapSet ProcessCapsDisableMask" ats_process_disable_mask)
+host_kernel_function(authz_time_sampling proc/process.cpp "CapSet ProcessCapsDropMask" ats_process_drop_mask)
+host_kernel_function(authz_time_sampling proc/process.cpp "i32 RecordFsWriteCheckLevel" ats_record_fs_write_level)

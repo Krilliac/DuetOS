@@ -1246,8 +1246,9 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   950 ms / 1000 ms per-CPU RT budget), `LinuxCgroupOnTaskExit` with a lock-free
   zero-bound-charge fast path, and per-thread Linux signal masks landed in L11.
   Remaining residuals:
-  `cpu.weight` proportional scheduling shares, `cgroup.subtree_control`
-  delegation enforcement, cross-CPU RT push/pull migration, RT policy
+  `cpu.weight` proportional scheduling shares, `cgroup_linux.cpp` extended
+  control-file (`io.max`/`memory.events`/`pids.events`) delegation filtering,
+  cross-CPU RT push/pull migration, RT policy
   inheritance across `fork`/`clone`, and pre-attach thread accounting.
 - **Checkpoint / restore (residual):** live multi-thread process
   freeze/rehydrate (`DKCP` codec, A/B VFS stream, and `SYS_CHECKPOINT_OP = 238`

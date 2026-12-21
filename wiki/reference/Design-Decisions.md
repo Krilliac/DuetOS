@@ -18669,3 +18669,19 @@ Rejected:
 - Returning via `sysret`: DuetOS's GDT order does not match `STAR[63:48]` selector arithmetic.
 - Dispatching compat-mode `syscall` through `LinuxSyscallDispatch`: DuetOS does not expose a 32-bit Linux `syscall` ABI; unconditionally refusing with `-ENOSYS` matches `!CONFIG_IA32_EMULATION` `ignore_sysret` and avoids building a TrapFrame or calling C code on the cold refuse path.
 - Conditioning the `IA32_CSTAR` write on `CpuVendorIsAmd()`: `IA32_CSTAR` is architectural when `CPUID.80000001H:EDX[11]` is set (matching `LSTAR`/`STAR`/`SFMASK`), and `runtime_checker.cpp` already reads and writes `0xC0000083` unconditionally on all x86_64 CPUs.
+
+### Lock-sampled `Authorization*WithClock` APIs for production callers (2026-12-21, LG-proc-authz-time)
+
+Keep the existing `now_ns` / `now_tick` `Authorization*` entry points for deterministic scripted-clock callers (`attack_sim.cpp`, `test_authorization_context.cpp`), and add `WithClock` variants taking a lock-free, IRQ-safe, non-blocking `AuthorizationClockFn` (`u64 (*)()`) sampled inside `g_authorization_lock` after verifying row liveness (`AuthorizationDeriveForSpawnWithClock`, `AuthorizationSnapshotWithClock`, `AuthorizationDisableMaskWithClock`, `AuthorizationDropIrreversiblyWithPreviousWithClock`, `AuthorizationGrantLeaseWithClock`, `AuthorizationRecordFsWriteWithClock`). Switch all seven production sampling sites in `kernel/proc/process.cpp` (`RecordFsWriteCheckLevel`, `ProcessCapsSnapshot`, `ProcessInspectAuthorization`, `ProcessCapsGrantLease`, `ProcessCapsDisableMask`, `ProcessCapsDropMask`, `ProcessCreate`) to pass `&duetos::time::TickCount` / `&duetos::time::MonotonicNs`. Null clocks fail closed without mutating rows, and genuine clock regressions observed inside the lock still fail closed.
+
+Rejected:
+- Ignoring small backward tick/ns deltas: masks genuine clock regressions and weakens the fail-closed contract.
+- Moving `time/` headers into `authorization_context.cpp`: couples the freestanding fixed-pool service to platform clock headers and complicates host testing.
+
+### `cgroup.subtree_control` delegation: root default-on, non-root default-off (2026-12-21, LG-proc-authz-time)
+
+Initialize the root cgroup's `cgroup.subtree_control` mask to `kCgroupCtrlAll` (`cpu memory pids`) and every non-root node's mask to `0`. `AvailableControllersLocked` intersects ancestor `subtree_control` masks up to root (`kCgroupCtrlAll` at root). `ResolvePathOnTable`, `ListDirOnTable`, `StatOnTable` (directory size), and `cgroup.controllers` consult it (`-ENOENT` when disabled; `MkdirOnTable` keeps `-EEXIST` name reservation). Writes to `cgroup.subtree_control` run atomically under `g_sidecar_lock`, reject enabling any controller absent from `cgroup.controllers` with `-ENOENT`, and cascade-clear disabled bits across descendants. Preserves `kLockClassCgroup -> kLockClassCgroupSidecar` leaf order.
+
+Rejected:
+- Root default-off: breaks every depth-1 caller including `CgroupLinuxSelfTest` (outside lane ownership) and `userland/apps/synfull/synfull.c`.
+- Returning `-EBUSY` on parent disable while a child delegates a controller: blocks immediate fail-closed revocation by a supervisor; cascading clear ensures `cgroup.subtree_control` stays honest and stale bits cannot resurrect when re-enabled.

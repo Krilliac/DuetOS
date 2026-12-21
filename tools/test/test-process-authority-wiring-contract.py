@@ -254,7 +254,8 @@ class ProcessAuthorityWiringContract(unittest.TestCase):
             "CredentialAuthorityCreateTrustedRoot(&p->credentials)",
             "ReleaseProcessResourceDomainOwner(p",
             "p->authorization = kInvalidAuthorizationContextKey",
-            "AuthorizationDeriveForSpawn(spawn_parent->authorization",
+            "AuthorizationDeriveForSpawnWithClock(",
+            "spawn_parent->authorization, &duetos::time::MonotonicNs",
             "AuthorizationCreateSandbox(bounded_caps",
             "AuthorizationCreateTrusted(bounded_caps",
             "ReleaseProcessSecurityOwners(p",
@@ -271,7 +272,12 @@ class ProcessAuthorityWiringContract(unittest.TestCase):
         self.assertEqual(create[pid_failure:].count("ReleaseProcessResourceDomainOwner(p"), 1)
 
     def test_spawn_derivation_is_monotonic_independent_and_lease_free(self) -> None:
-        derive = function_body(self.authorization_cpp, r"bool\s+AuthorizationDeriveForSpawn")
+        derive_public = function_body(self.authorization_cpp, r"bool\s+AuthorizationDeriveForSpawn")
+        derive_clock = function_body(self.authorization_cpp, r"bool\s+AuthorizationDeriveForSpawnWithClock")
+        self.assertIn("DeriveForSpawnImpl(", derive_public)
+        self.assertIn("DeriveForSpawnImpl(", derive_clock)
+        self.assertIn("clock == nullptr", derive_clock)
+        derive = function_body(self.authorization_cpp, r"bool\s+DeriveForSpawnImpl")
         for required in (
             "child_durable.bits & ~parent_row->durable_bits",
             "child_ceiling.bits & ~parent_row->ceiling_bits",

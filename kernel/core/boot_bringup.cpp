@@ -887,6 +887,26 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
 
     SerialWrite("[boot] Exercising process / capability helpers.\n");
     DUETOS_BOOT_SELFTEST(duetos::core::ProcessSelfTest());
+    DUETOS_BOOT_SELFTEST((
+        []()
+        {
+            if (!duetos::core::AuthorizationSelfTest())
+            {
+                KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x2230u);
+                duetos::core::Panic("proc/authorization", "AuthorizationSelfTest failed");
+            }
+            SerialWrite("[authorization-selftest] PASS\n");
+        })());
+    DUETOS_BOOT_SELFTEST((
+        []()
+        {
+            if (!duetos::core::CredentialSelfTest())
+            {
+                KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x2231u);
+                duetos::core::Panic("proc/credentials", "CredentialSelfTest failed");
+            }
+            SerialWrite("[credentials-selftest] PASS\n");
+        })());
     DUETOS_BOOT_SELFTEST(duetos::proc::cgroup::RtCgroupSelfTest());
     duetos::proc::cgroup::CgroupFsInit();
     DUETOS_BOOT_SELFTEST(duetos::proc::cgroup::CgroupFsSelfTest());
