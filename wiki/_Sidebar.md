@@ -131,6 +131,7 @@
 - [Debugging](tooling/Debugging.md)
 - [Debugger](tooling/Debugger.md)
 - [QEMU Smoke Tests](tooling/QEMU-Smoke.md)
+- [Hardware Passthrough](tooling/Hardware-Passthrough.md)
 - [Removable-Media Boot Image](tooling/Removable-Media-Boot.md)
 - [Running on VMs](tooling/Running-on-VMs.md)
 - [In-House Windows VMM](tooling/Windows-VMM.md)

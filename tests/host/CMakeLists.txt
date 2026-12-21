@@ -10485,3 +10485,9 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/net/iwlwifi.cpp"
 )
 target_link_libraries(test_lg_power_iwlwifi PRIVATE Threads::Threads)
+
+# L30 (vmm-passthrough + gm:s51:05): QEMU VFIO passthrough, grub.cfg input
+# sanitization, hw-passthrough smoke profile, and duetos-vmm Route B vPCI GAP.
+add_test(NAME qemu_run_harness_self_test COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/qemu_run_harness.py" --self-test)
+add_test(NAME qemu_run_vfio_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-qemu-run-vfio-contract.py")
+add_test(NAME vmm_vpci_gap_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-vmm-vpci-gap-contract.py")

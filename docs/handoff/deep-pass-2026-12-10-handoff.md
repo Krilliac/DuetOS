@@ -140,16 +140,16 @@ From the waves 3-25 integration (STATE.md "Queue" lines):
 - `tools/vmm` (WHP) emulates serial/PIT/IOAPIC/PS2/ACPI and has no PCI.
 - OBSOLETE (2026-12-19): the per-device domain API is now used through mm/dma by AHCI, NVMe, virtio, HDA and the NICs; xHCI, GPU and Wi-Fi are still on legacy identity.
 
-**Route A: QEMU + VFIO on a Linux host.** Do this first; it is the fastest. (OPEN 2026-12-19: tools/qemu/run.sh has no vfio support; backlog: tools:vmm-route-a-vfio-missing.)
-- Add `--vfio <BDF>` (repeatable) to `tools/qemu/run.sh`, emitting `-device vfio-pci,host=<BDF>`.
-- Add a `hw-passthrough` smoke profile that drops the expectations that only hold under QEMU and records real-device markers.
-- Add docs for the host: a native Linux boot (WSL2 cannot do VFIO), IOMMU on in firmware, a device in its own IOMMU group bound to vfio-pci, and a spare NVMe/NIC/xHCI. Don't use the primary GPU.
-- Targets: the native winsock smokes (bare-metal only today, DP-16), the NVMe/AHCI panic writers and timeout recovery on real controllers, and real e1000/iwlwifi/xHCI.
+**Route A: QEMU + VFIO on a Linux host.** Do this first; it is the fastest. (**Landed** tooling 2026-12-21 in L30-vmm-passthrough; real-hardware target runs remain.)
+- **Landed:** `--vfio <BDF>` (repeatable) and `DUETOS_VFIO` in `tools/qemu/run.sh` + fail-closed preflight in `tools/qemu/vfio-args.sh`, emitting `-device vfio-pci,host=<BDF>,id=vfioN` (pins `accel=kvm`, enables `intel-iommu` `caching-mode=on`, warns on insufficient `ulimit -l`).
+- **Landed:** host-only `hw-passthrough` profile in `tools/test/profile-boot-smoke.sh` over kernel `bringup` (drops QEMU-model scenario lines, refuses emulated-ID collisions, asserts exact guest PCI enumeration lines + `DUETOS_HW_EXPECT`, writes `smoke-hw-passthrough.devices`).
+- **Landed:** host guide in `wiki/tooling/Hardware-Passthrough.md` (native Linux, IOMMU on, isolated group bound to `vfio-pci`, primary GPU and mass-storage guards).
+- Targets (remaining real-hardware runs): the native winsock smokes (bare-metal only today, DP-16), the NVMe/AHCI panic writers and timeout recovery on real controllers, and real e1000/iwlwifi/xHCI.
 
-**Route B: device assignment in duetos-vmm (Windows).** (OPEN 2026-12-19: WHvCreateVpciDevice appears nowhere in the repo; backlog: tools:vmm-route-b-vpci-unprobed.)
-- First check that WinHvPlatform's virtual-PCI API (`WHvCreateVpciDevice`, `WHvMapVpciDeviceMmioRanges`, `WHvGetVpciDeviceInterruptTarget`, `WHvAllocateVpciResource`) is in the installed SDK.
-- Also check whether Hyper-V Discrete Device Assignment (`Dismount-VMHostAssignableDevice`) works on Windows 11 Pro; it is officially Server-only.
-- If both hold: add a PCI bus model (ECAM config space, BARs, MSI/MSI-X) to tools/vmm, then vPCI passthrough of one device. Otherwise record it as a GAP with the evidence.
+**Route B: device assignment in duetos-vmm (Windows).** (**Step 1 tooling landed 2026-12-21 in L30-vmm-passthrough; Route B blocked on Windows 11 Pro client host, GAP kept.**)
+- **Probed (2026-12-21, Windows 11 Pro build 26200 client SKU, read-only `tools/vmm/probe-vpci.ps1`):** SDK `10.0.26100.0` declares all 7 WHP vPCI entry points (`WHvCreateVpciDevice`, `WHvDeleteVpciDevice`, `WHvAllocateVpciResource`, `WHvMapVpciDeviceMmioRanges`, `WHvGetVpciDeviceInterruptTarget`, `WHvMapVpciDeviceInterrupt`, `WHvSetVpciDevicePowerState`) and `WinHvPlatform.dll` exports 7/7 (`ProbeVpciSupport()` + `[vmm] vpci:` startup log in `tools/vmm/src/{whp.h,whp.cpp,vmm.cpp}`).
+- **DDA status:** Hyper-V DDA cmdlets (`Dismount-VMHostAssignableDevice` / `Mount-VMHostAssignableDevice`) are absent on this client host (DDA is officially Windows Server-only); `probe-vpci.ps1 -DismountLocationPath` remains available (with safe `finally` remount + re-enable) for an elevated test on a Server or Hyper-V-module host with a spare device.
+- **GAP & Step 2 gate:** single `// GAP:` recorded in `tools/vmm/src/vmm.cpp` (`Vmm::HandleIoPort`), results table recorded in `wiki/tooling/Windows-VMM.md` and `wiki/tooling/Hardware-Passthrough.md#route-b`, and step 2 tracked in `wiki/reference/Roadmap.md` (gated on `api=complete` + `dda=dismount-ok` followed by an opening `WHvAllocateVpciResource` + `WHvCreateVpciDevice` trial returning `S_OK` before any ECAM/BAR/MSI bus model is built).
 
 **Route C: the in-kernel VMM as a real hypervisor.** This is long term: VMXON/VMLAUNCH or VMRUN execution, EPT/NPT for real, PCI emulation, then passthrough through DP-20 per-device domains and interrupt remapping. Treat it as a design project. Ask Nathan before starting. (OPEN 2026-12-19: owner-decision item, not actionable.)
 

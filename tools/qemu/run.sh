@@ -19,7 +19,12 @@
 #   -display none          : headless (override by exporting DUETOS_DISPLAY=gtk)
 #
 # Extra argv is forwarded to QEMU, so `tools/qemu/run.sh -s -S` will start
-# it waiting for gdb on :1234.
+# it waiting for gdb on :1234. The one exception is `--vfio <BDF>`
+# (repeatable, or DUETOS_VFIO="<BDF>[,<BDF>...]"): it passes a host PCI device
+# already bound to vfio-pci through to the guest. Related env:
+# DUETOS_VFIO_ALLOW_STORAGE=1 (permit a mass-storage device),
+# DUETOS_VFIO_HOST_ROOT (test fixture root). See
+# wiki/tooling/Hardware-Passthrough.md.
 #
 # Requires (on Ubuntu):
 #   sudo apt-get install -y qemu-system-x86 grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools ovmf
@@ -46,6 +51,19 @@ KERNEL_ELF="${BUILD_DIR}/kernel/duetos-kernel.elf"
 DISPLAY_MODE="${DUETOS_DISPLAY:-none}"
 TIMEOUT_SECS="${DUETOS_TIMEOUT:-}"
 
+# VFIO PCI passthrough (HANDOFF 4 Route A, wiki/tooling/Hardware-Passthrough.md).
+# `--vfio <BDF>` (repeatable; `--vfio=<BDF>` also accepted) and/or
+# DUETOS_VFIO="<BDF>[,<BDF>...]" hand a host PCI device that is already bound
+# to vfio-pci to the guest. The option is stripped here, before the leading-.iso
+# back-compat check below; every other token is still forwarded to QEMU.
+# shellcheck source=vfio-args.sh
+source "${SCRIPT_DIR}/vfio-args.sh"
+if ! duetos_vfio_collect "$@"; then
+    exit 2
+fi
+set -- "${DUETOS_VFIO_REST_ARGS[@]}"
+VFIO_DEVICE_ARGS=("${DUETOS_VFIO_DEVICE_ARGS[@]}")
+
 # Back-compat with the documented invocation:
 #   tools/qemu/run.sh build/x86_64-debug/duetos.iso
 # Treat a leading .iso path as the boot image instead of forwarding it
@@ -69,6 +87,40 @@ if [[ "${DUETOS_AUTOLOGIN:-0}" == "1" && "${DUETOS_ALLOW_NONLAB_AUTOLOGIN:-0}" !
     echo "       Use: cmake --preset x86_64-release-lab (DUETOS_BUILD_DIR=build/x86_64-release-lab)" >&2
     exit 2
 fi
+
+EXTRA_CMDLINE="${DUETOS_EXTRA_CMDLINE:-}"
+AUTOLOGIN_SIDECAR="${DUETOS_AUTOLOGIN:-0}"
+SMOKE_PROFILE="${DUETOS_SMOKE_PROFILE:-}"
+
+# Validate env inputs interpolated into generated grub.cfg heredocs or staging
+# directory paths before any rm -rf, ISO build, or QEMU launch (gm:s51:05).
+duetos_validate_grub_inputs() {
+    local LC_ALL=C
+    local ident_re='^[a-zA-Z0-9_-]+$'
+    local extra_re='^[a-zA-Z0-9 /._:=,+%@-]+$'
+    if [[ -n "${SMOKE_PROFILE}" ]]; then
+        if [[ "${SMOKE_PROFILE}" == *$'\n'* || "${SMOKE_PROFILE}" == *$'\r'* \
+              || ! "${SMOKE_PROFILE}" =~ ${ident_re} ]]; then
+            echo "[run.sh] error: DUETOS_SMOKE_PROFILE must match ^[a-zA-Z0-9_-]+$" >&2
+            exit 2
+        fi
+    fi
+    if [[ -n "${DUETOS_BOOT_STALL:-}" ]]; then
+        if [[ "${DUETOS_BOOT_STALL}" == *$'\n'* || "${DUETOS_BOOT_STALL}" == *$'\r'* \
+              || ! "${DUETOS_BOOT_STALL}" =~ ${ident_re} ]]; then
+            echo "[run.sh] error: DUETOS_BOOT_STALL must match ^[a-zA-Z0-9_-]+$" >&2
+            exit 2
+        fi
+    fi
+    if [[ -n "${EXTRA_CMDLINE}" ]]; then
+        if [[ "${EXTRA_CMDLINE}" == *$'\n'* || "${EXTRA_CMDLINE}" == *$'\r'* \
+              || ! "${EXTRA_CMDLINE}" =~ ${extra_re} ]]; then
+            echo "[run.sh] error: DUETOS_EXTRA_CMDLINE contains disallowed characters (newlines or GRUB/shell metacharacters)" >&2
+            exit 2
+        fi
+    fi
+}
+duetos_validate_grub_inputs
 # Boot firmware: UEFI (OVMF) by default, SeaBIOS when
 # DUETOS_LEGACY=1. UEFI is the primary target for commodity
 # PC hardware post-2010; SeaBIOS stays available for
@@ -99,6 +151,25 @@ if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
     echo "error: qemu-system-x86_64 is not installed." >&2
     echo "       sudo apt-get install -y qemu-system-x86" >&2
     exit 1
+fi
+
+# Fail closed on a bad passthrough host before spending time on OVMF / ISO /
+# disk-image work. Each reason names the fix (tools/qemu/vfio-args.sh).
+if [[ ${#VFIO_DEVICE_ARGS[@]} -gt 0 ]]; then
+    vfio_host_root="${DUETOS_VFIO_HOST_ROOT:-}"
+    vfio_host_root="${vfio_host_root%/}"
+    vfio_kvm_dev="${vfio_host_root}/dev/kvm"
+    if [[ -z "${DUETOS_ACCEL:-}" ]] && ! [[ -r "${vfio_kvm_dev}" && -w "${vfio_kvm_dev}" ]]; then
+        echo "error: --vfio needs a usable /dev/kvm (passthrough never falls back to TCG; DUETOS_ACCEL overrides)" >&2
+        exit 1
+    fi
+    for vfio_bdf in "${DUETOS_VFIO_BDFS[@]}"; do
+        if ! vfio_reason="$(duetos_vfio_preflight "${vfio_bdf}")"; then
+            echo "error: --vfio ${vfio_bdf}: ${vfio_reason}" >&2
+            exit 1
+        fi
+        echo "[run.sh] vfio passthrough: ${vfio_bdf}" >&2
+    done
 fi
 
 UEFI_ARGS=()
@@ -163,10 +234,6 @@ fi
 # harnesses that need a composed desktop without driving the login gate.
 # DUETOS_AUTOLOGIN is ignored when DUETOS_SMOKE_PROFILE is set: every
 # profile cmdline already carries `autologin=1`.
-EXTRA_CMDLINE="${DUETOS_EXTRA_CMDLINE:-}"
-AUTOLOGIN_SIDECAR="${DUETOS_AUTOLOGIN:-0}"
-
-SMOKE_PROFILE="${DUETOS_SMOKE_PROFILE:-}"
 if [[ -z "${SMOKE_PROFILE}" && ( -n "${EXTRA_CMDLINE}" || "${AUTOLOGIN_SIDECAR}" == "1" ) ]]; then
     if ! command -v grub-mkrescue >/dev/null 2>&1; then
         echo "error: DUETOS_EXTRA_CMDLINE / DUETOS_AUTOLOGIN=1 require grub-mkrescue" >&2
@@ -178,7 +245,7 @@ if [[ -z "${SMOKE_PROFILE}" && ( -n "${EXTRA_CMDLINE}" || "${AUTOLOGIN_SIDECAR}"
     fi
     EXTRA_ISO_STAGE="${BUILD_DIR}/extra-iso-stage-${EXTRA_TAG}"
     EXTRA_ISO="${BUILD_DIR}/duetos-extra-${EXTRA_TAG}.iso"
-    rm -rf "${EXTRA_ISO_STAGE}"
+    rm -rf -- "${EXTRA_ISO_STAGE}"
     mkdir -p "${EXTRA_ISO_STAGE}/boot/grub"
     cp "${KERNEL_ELF}" "${EXTRA_ISO_STAGE}/boot/duetos-kernel.elf"
     # Mirror the video-mode setup from the canonical boot/grub/grub.cfg
@@ -226,7 +293,7 @@ if [[ -n "${SMOKE_PROFILE}" ]]; then
     fi
     SMOKE_ISO_STAGE="${BUILD_DIR}/smoke-iso-stage-${SMOKE_PROFILE}"
     SMOKE_ISO="${BUILD_DIR}/duetos-smoke-${SMOKE_PROFILE}.iso"
-    rm -rf "${SMOKE_ISO_STAGE}"
+    rm -rf -- "${SMOKE_ISO_STAGE}"
     mkdir -p "${SMOKE_ISO_STAGE}/boot/grub"
     cp "${KERNEL_ELF}" "${SMOKE_ISO_STAGE}/boot/duetos-kernel.elf"
     # Single-entry grub.cfg, timeout=0, default=0 — auto-boots straight
@@ -346,6 +413,12 @@ fi
 ACCEL="tcg"
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then
     ACCEL="kvm:tcg"
+fi
+# A passthrough device does real DMA into guest RAM; pin plain `kvm` so the
+# hardware run can never silently downgrade to TCG. DUETOS_ACCEL still
+# overrides (the preflight above already refused a host without /dev/kvm).
+if [[ ${#VFIO_DEVICE_ARGS[@]} -gt 0 ]]; then
+    ACCEL="kvm"
 fi
 ACCEL="${DUETOS_ACCEL:-${ACCEL}}"
 # Log the acceleration choice so a slow CI run is easy to diagnose
@@ -526,8 +599,15 @@ MACHINE_OPTS="q35,accel=${ACCEL}"
 IOMMU_DEVICE_ARGS=()
 if [[ "${DUETOS_IOMMU_DEVICE:-0}" != "0" ]]; then
     MACHINE_OPTS="${MACHINE_OPTS},kernel-irqchip=split"
-    IOMMU_DEVICE_ARGS=(-device "intel-iommu,intremap=off")
-    echo "[run.sh] Intel VT-d IOMMU device enabled (intremap=off)" >&2
+    if [[ ${#VFIO_DEVICE_ARGS[@]} -gt 0 ]]; then
+        # QEMU refuses an assigned device behind the emulated VT-d unless the
+        # vIOMMU runs in caching mode (guest invalidations shadowed to the host).
+        IOMMU_DEVICE_ARGS=(-device "intel-iommu,intremap=off,caching-mode=on")
+        echo "[run.sh] Intel VT-d IOMMU device enabled (intremap=off,caching-mode=on)" >&2
+    else
+        IOMMU_DEVICE_ARGS=(-device "intel-iommu,intremap=off")
+        echo "[run.sh] Intel VT-d IOMMU device enabled (intremap=off)" >&2
+    fi
 fi
 
 # Optional TPM 2.0 emulation, backed by a host `swtpm` process. Default
@@ -593,6 +673,23 @@ if [[ -n "${DUETOS_DRSH_HOST_PORT:-}" ]]; then
     fi
     NETDEV_USER_SPEC+=",hostfwd=tcp:${DRSH_FORWARD_ADDRESS}:${DUETOS_DRSH_HOST_PORT}-:4322"
     echo "[run.sh] DRSH host forward tcp:${DRSH_FORWARD_ADDRESS}:${DUETOS_DRSH_HOST_PORT}-:4322" >&2
+fi
+
+# VFIO pins every page of guest RAM for device DMA; a non-root QEMU needs a
+# locked-memory limit at least that large or vfio-pci fails to map guest RAM.
+if [[ ${#VFIO_DEVICE_ARGS[@]} -gt 0 && ${EUID} -ne 0 ]]; then
+    vfio_memlock_kib="$(ulimit -l)"
+    vfio_ram_kib=0
+    if [[ "${RAM_SIZE}" =~ ^([0-9]+)([GgMm]?)$ ]]; then
+        case "${BASH_REMATCH[2]}" in
+            [Gg]) vfio_ram_kib=$((10#${BASH_REMATCH[1]} * 1024 * 1024)) ;;
+            *) vfio_ram_kib=$((10#${BASH_REMATCH[1]} * 1024)) ;;
+        esac
+    fi
+    if [[ "${vfio_memlock_kib}" != "unlimited" && "${vfio_memlock_kib}" =~ ^[0-9]+$ ]] &&
+       ((10#${vfio_memlock_kib} < vfio_ram_kib)); then
+        echo "[run.sh] WARNING: locked-memory limit ${vfio_memlock_kib} KiB < guest RAM ${vfio_ram_kib} KiB; VFIO pins all guest RAM (raise ulimit -l, see wiki/tooling/Hardware-Passthrough.md)" >&2
+    fi
 fi
 
 QEMU_ARGS=(
@@ -693,6 +790,10 @@ QEMU_ARGS=(
     -audiodev "none,id=duetsnd"
     -device   "intel-hda"
     -device   "hda-output,audiodev=duetsnd"
+    # VFIO passthrough devices (empty unless --vfio / DUETOS_VFIO). Listed
+    # after the emulated devices; the vIOMMU (IOMMU_DEVICE_ARGS, first in
+    # argv) exists before an assigned device attaches behind it.
+    "${VFIO_DEVICE_ARGS[@]}"
     "${UEFI_ARGS[@]}"
     "${BOOT_SOURCE[@]}"
 )

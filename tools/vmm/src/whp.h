@@ -21,9 +21,34 @@ void ThrowIfFailed(HRESULT hr, const char* what);
 // diagnostic, not a deep WHvCreatePartition error.
 bool HypervisorPresent();
 
+// Which WinHvPlatform virtual-PCI (device assignment) entry points the
+// running host's WinHvPlatform.dll exports. Resolved by name at runtime so
+// the VMM keeps building against SDKs that predate the vPCI declarations,
+// and so the answer reflects the host OS, not the build machine's SDK.
+// Route B of docs/handoff/deep-pass-2026-12-10-handoff.md section 4.
+struct VpciSupport
+{
+    bool createDevice = false;     // WHvCreateVpciDevice
+    bool deleteDevice = false;     // WHvDeleteVpciDevice
+    bool allocateResource = false; // WHvAllocateVpciResource
+    bool mapMmioRanges = false;    // WHvMapVpciDeviceMmioRanges
+    bool interruptTarget = false;  // WHvGetVpciDeviceInterruptTarget
+    bool mapInterrupt = false;     // WHvMapVpciDeviceInterrupt
+    bool setPowerState = false;    // WHvSetVpciDevicePowerState
+
+    bool Complete() const
+    {
+        return createDevice && deleteDevice && allocateResource && mapMmioRanges && interruptTarget && mapInterrupt &&
+               setPowerState;
+    }
+};
+
+// Never throws; an unloadable WinHvPlatform.dll reports every field false.
+VpciSupport ProbeVpciSupport();
+
 class Partition
 {
-public:
+  public:
     // Creates + sets up a partition with `cpuCount` vCPUs and the
     // local-APIC emulation mode required for timer/IRQ delivery. The
     // guest-visible CPU contract advertises CPUID hypervisor presence so
@@ -45,10 +70,8 @@ public:
 
     // Register get/set for vCPU 0 (single-vCPU v0; index is explicit so
     // SMP slices can widen it without an API change).
-    void GetRegisters(uint32_t vp, const WHV_REGISTER_NAME* names,
-                       uint32_t count, WHV_REGISTER_VALUE* out) const;
-    void SetRegisters(uint32_t vp, const WHV_REGISTER_NAME* names,
-                      uint32_t count, const WHV_REGISTER_VALUE* in);
+    void GetRegisters(uint32_t vp, const WHV_REGISTER_NAME* names, uint32_t count, WHV_REGISTER_VALUE* out) const;
+    void SetRegisters(uint32_t vp, const WHV_REGISTER_NAME* names, uint32_t count, const WHV_REGISTER_VALUE* in);
 
     // Runs vCPU `vp` until the next exit. Caller dispatches on
     // exit.ExitReason.
@@ -61,8 +84,7 @@ public:
     // Injects an interrupt via the emulated LAPIC (xApic mode). Used
     // for IOAPIC-routed lines (serial IRQ4, PIT-ch0 IRQ0). The LAPIC
     // timer itself is delivered by WHP's own emulation.
-    void RequestInterrupt(uint32_t vector, uint32_t destApicId,
-                          bool levelTriggered);
+    void RequestInterrupt(uint32_t vector, uint32_t destApicId, bool levelTriggered);
 
     // General-purpose register access by x86 encoding index
     // (0=RAX,1=RCX,2=RDX,3=RBX,4=RSP,5=RBP,6=RSI,7=RDI,8..15=R8..R15).
@@ -77,9 +99,9 @@ public:
     // not mapped — used by the GDB stub's m/M packets.
     bool TranslateGva(uint32_t vp, uint64_t gva, uint64_t& gpa) const;
 
-private:
+  private:
     WHV_PARTITION_HANDLE m_handle = nullptr;
-    uint32_t             m_cpuCount = 0;
+    uint32_t m_cpuCount = 0;
 };
 
 } // namespace duetos::vmm

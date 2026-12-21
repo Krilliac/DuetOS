@@ -240,3 +240,33 @@ Path-specific verification still TBD:
   stress rows are skipped. Use explicit smoke profiles or dedicated
   bare-metal/QEMU jobs when those rows are the target; do not clear the
   hypervisor bit to obtain coverage.
+
+## PCI and device assignment (Route B)
+
+`duetos-vmm` has **no PCI bus** (single `// GAP:` recorded in `Vmm::HandleIoPort` in `tools/vmm/src/vmm.cpp`). Config mechanism #1 (`0xCF8`/`0xCFC`) is unclaimed, so guest reads return all-ones (`0xFFFFFFFF`) and PCI enumeration sees an empty bus. There is no ECAM/MCFG table, BAR sizing, or MSI/MSI-X delivery.
+
+WHP virtual-PCI device assignment requires three pieces:
+1. The WHP vPCI exports in `WinHvPlatform.dll` (`WHvCreateVpciDevice`, `WHvDeleteVpciDevice`, `WHvAllocateVpciResource`, `WHvMapVpciDeviceMmioRanges`, `WHvGetVpciDeviceInterruptTarget`, `WHvMapVpciDeviceInterrupt`, `WHvSetVpciDevicePowerState`). `duetos-vmm` resolves them by name at startup via `ProbeVpciSupport()` (`tools/vmm/src/whp.cpp`) and prints `[vmm] vpci: ...` without hard-linking SDK declarations.
+2. A host PCIe device dismounted through Hyper-V Discrete Device Assignment (`Dismount-VMHostAssignableDevice`), which Microsoft documents as Windows Server-only.
+3. A `WHvAllocateVpciResource` + `WHvCreateVpciDevice` trial in a throwaway partition returning `S_OK` on the target OS SKU (export presence and PnP dismount alone do not prove a client SKU accepts assignment).
+
+### How to probe
+
+```powershell
+# Read-only check (SDK headers, WinHvPlatform.dll exports, OS edition, DDA cmdlets):
+powershell -NoProfile -File tools\vmm\probe-vpci.ps1
+
+# Elevated opt-in DDA dismount + guaranteed finally remount (SPARE device only,
+# never the primary GPU or boot disk controller):
+powershell -NoProfile -File tools\vmm\probe-vpci.ps1 -DismountLocationPath '<LocationPath>'
+```
+
+### Probe results
+
+| Host | Date | OS / build | sdk | api | dda | verdict |
+|---|---|---|---|---|---|---|
+| Windows 11 dev host (read-only) | 2026-12-21 | Microsoft Windows 11 Pro, build 26200 (producttype=1, client) | `10.0.26100.0` declares 7/7 | complete (7/7 exports present) | Hyper-V DDA cmdlets absent (`not-attempted`) | Route B blocked; keep the GAP, use Route A (QEMU+VFIO) |
+
+### Step 2 gate
+
+Do not build the ECAM/MCFG, BAR sizing, and MSI/MSI-X PCI bus model (tracked in [Roadmap](../reference/Roadmap.md)) until a probe row records `api=complete` and `dda=dismount-ok`, **and** Step 2's opening `WHvAllocateVpciResource` + `WHvCreateVpciDevice` trial returns `S_OK` on the target host. Until then, real-hardware driver testing uses Route A ([Hardware Passthrough](Hardware-Passthrough.md)).

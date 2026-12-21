@@ -18799,3 +18799,24 @@ Rejected:
 - Allowing a compile-time or runtime bypass flag on `cert_verify_cb` / `ocsp_staple_cb` or retaining `kFixtureAnchors` behind a production flag: tests pass explicit callbacks / `VerifyWithOptionalAnchor` instead.
 - Calling `TlsSocketSetVerifier` from `shell_wget.cpp`: would clobber the browser's privileged-origin SPKI-recording verifier.
 - Nesting `PipeRetainRead` / `PipeRetainWrite` under `g_sock_lock`: introduces a new `g_sock_lock -> kLockClassPipePool` lockdep edge, whereas per-direction op counters with deferred release preserve zero lock nesting.
+
+### Route A VFIO hardware passthrough is host-side only over `bringup` (2026-12-21, L30-vmm-passthrough)
+
+`tools/qemu/run.sh` accepts repeatable `--vfio <BDF>` / `DUETOS_VFIO` via `tools/qemu/vfio-args.sh`, normalizing hex BDFs (4-8 hex digit domain) and running fail-closed host preflight before any OVMF/ISO/disk work (device bound to `vfio-pci`, not `boot_vga=1`, not mass storage class `0x01xxxx` unless `DUETOS_VFIO_ALLOW_STORAGE=1`, isolated IOMMU group, `/dev/vfio/vfio` + `/dev/vfio/<group>` rw, and `/dev/kvm` rw unless `DUETOS_ACCEL` overrides). With VFIO active, `run.sh` pins `accel=kvm` (no TCG downgrade), upgrades `intel-iommu` to `caching-mode=on`, and warns only when `ulimit -l` is smaller than guest RAM. `tools/test/profile-boot-smoke.sh hw-passthrough` is a host-only alias over kernel profile `bringup`: it keeps QEMU's emulated fixture disks so kernel FS self-tests never require a real disk, refuses passthrough devices whose `vendor:device` collides with QEMU's emulated PCI models (preventing vacuous markers), asserts exact `vid=0x000000000000<vvvv>(...) did=0x000000000000<dddd>` PCI enumeration lines plus `DUETOS_HW_EXPECT`, and records `smoke-hw-passthrough.devices`.
+
+Rejected:
+- Adding a kernel `smoke=hw-passthrough` profile or new kernel cmdline token: `bringup` already runs every driver init and boot self-test.
+- Dropping QEMU's emulated fixture devices: breaks the existing boot/FS self-tests that expect `cafebabe` / SATA / virtio fixtures.
+- Accepting colliding `vendor:device` IDs with a doc caveat only: lets a failed passthrough of a real 82574L (`8086:10d3`) pass vacuously against emulated `e1000e`.
+- A generic `DUETOS_QEMU_ARGS` env knob: `run.sh` already forwards extra argv verbatim, and dedicated `--vfio` validation prevents option injection into comma-separated `-device` specs.
+
+### `duetos-vmm` probes WHP vPCI by name at runtime and gates Route B step 2 on a create-device trial (2026-12-21, L30-vmm-passthrough)
+
+`ProbeVpciSupport()` in `tools/vmm/src/whp.cpp` resolves all seven WHP virtual-PCI entry points (`WHvCreateVpciDevice`, `WHvDeleteVpciDevice`, `WHvAllocateVpciResource`, `WHvMapVpciDeviceMmioRanges`, `WHvGetVpciDeviceInterruptTarget`, `WHvMapVpciDeviceInterrupt`, `WHvSetVpciDevicePowerState`) via `LoadLibraryExW(L"WinHvPlatform.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)` and `GetProcAddress`, and `Vmm::Vmm` self-reports the result on startup (`[vmm] vpci: ...`). `tools/vmm/probe-vpci.ps1` provides the repeatable host check (read-only by default; opt-in `-DismountLocationPath` disables the PnP device, tries `Dismount-VMHostAssignableDevice`, and guarantees remount + re-enable in `finally`). A single `// GAP:` in `Vmm::HandleIoPort` (`tools/vmm/src/vmm.cpp`) records both the missing PCI bus model and missing vPCI assignment.
+
+Read-only host probe on Windows 11 Pro build 26200 (client SKU, 2026-12-21): SDK `10.0.26100.0` declares 7/7 exports and `WinHvPlatform.dll` exports 7/7, but Hyper-V DDA cmdlets are absent (DDA is officially Windows Server-only). Step 2 remains gated: `api=complete` + `dda=dismount-ok` are necessary conditions only, and step 2 must open with a `WHvAllocateVpciResource` + `WHvCreateVpciDevice` trial returning `S_OK` before any ECAM/BAR/MSI bus model is implemented.
+
+Rejected:
+- Hard-linking SDK vPCI prototypes in `whp.cpp`: would tie `duetos-vmm` builds to a recent Windows SDK and measure the build SDK rather than the running host OS.
+- Building a speculative ECAM/BAR/MSI PCI bus model ahead of a passing `WHvCreateVpciDevice` trial: violates the anti-bloat unwired-system rule when no assignable device can attach behind it.
+- Treating `api=complete` + `Dismount-VMHostAssignableDevice` alone as proof of feasibility on a client SKU: PnP dismount does not guarantee WHP device creation succeeds on Windows client editions.

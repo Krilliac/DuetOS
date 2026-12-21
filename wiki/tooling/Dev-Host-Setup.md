@@ -70,6 +70,8 @@ sudo apt-get install -y jq ripgrep
 sudo apt-get install -y shellcheck yamllint expect socat bear universal-ctags silversearcher-ag entr moreutils
 ```
 
+Hardware passthrough (Route A) additionally needs a native Linux boot with firmware and kernel IOMMU enabled: see [Hardware Passthrough](Hardware-Passthrough.md).
+
 ## When a task "legitimately requires" the live toolbox
 
 Count as legitimately requiring an install:
