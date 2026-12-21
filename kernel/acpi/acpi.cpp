@@ -1091,8 +1091,8 @@ void ParseFadt(const Fadt& fadt)
         }
     }
     g_sci_vector = fadt.sci_int;
-    const bool reset_reg_ok = fadt.reset_reg.address_space_id != kGenericAddrSpaceIo ||
-                              AcpiIoPortSpanValid(fadt.reset_reg.address, 1);
+    const bool reset_reg_ok =
+        fadt.reset_reg.address_space_id != kGenericAddrSpaceIo || AcpiIoPortSpanValid(fadt.reset_reg.address, 1);
     if (!reset_reg_ok)
     {
         KLOG_WARN("acpi", "FADT RESET_REG port outside I/O space; ACPI reset disabled");

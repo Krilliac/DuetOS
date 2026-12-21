@@ -390,7 +390,8 @@ void TestOptionalTableDefectsDoNotPanic()
 {
     ResetFadtCache();
     const Fadt fadt = GoodFadt();
-    std::vector<u8> fadt_body(reinterpret_cast<const u8*>(&fadt) + 36, reinterpret_cast<const u8*>(&fadt) + sizeof(Fadt));
+    std::vector<u8> fadt_body(reinterpret_cast<const u8*>(&fadt) + 36,
+                              reinterpret_cast<const u8*>(&fadt) + sizeof(Fadt));
     Rsdp r{};
     r.revision = 2;
     r.xsdt_address = kXsdt;

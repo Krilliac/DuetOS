@@ -178,8 +178,9 @@ const Case kOrdinaryDom[] = {
      "t.innerHTML=h; var c=JSON.parse(JSON.stringify(rows.slice(0,20)));"
      "console.log(t.children.length+','+c.length+','+rows.indexOf(rows[39]));",
      "40,20,39\n"},
-    {"queue drained with shift", "var q=[]; for(var i=0;i<1000;i++) q.push(i); var s=0;"
-                                 "while(q.length) s+=q.shift(); console.log(s);",
+    {"queue drained with shift",
+     "var q=[]; for(var i=0;i<1000;i++) q.push(i); var s=0;"
+     "while(q.length) s+=q.shift(); console.log(s);",
      "499500\n"},
 };
 
@@ -220,7 +221,8 @@ void RunChargedCases()
         const std::string src = std::string("var b=document.body; var l=b.lastChild; var end='stopped';"
                                             "setTimeout(function(){ ") +
                                 c.script + " end='ran'; },0);";
-        const bool armed = ctx != nullptr && bool(JsDomContextRunScript(ctx, src.c_str(), static_cast<u32>(src.size())));
+        const bool armed =
+            ctx != nullptr && bool(JsDomContextRunScript(ctx, src.c_str(), static_cast<u32>(src.size())));
         const u32 fired = armed ? JsDomContextRunTimers(ctx, 1000) : 0;
         // The pump does not publish the console, so ask a second script.
         const char* ask = "console.log(end);";
@@ -242,8 +244,8 @@ void RunChargedCases()
                                               g_console, sizeof(g_console));
         if (!r.status || !duetos::core::StrEqual(g_console, c.want))
         {
-            std::fprintf(stderr, "FAIL: ordinary: %s (ok=%d err=%d) want '%s' got '%s'\n", c.label,
-                         int(bool(r.status)), r.status ? 0 : int(r.status.error()), c.want, g_console);
+            std::fprintf(stderr, "FAIL: ordinary: %s (ok=%d err=%d) want '%s' got '%s'\n", c.label, int(bool(r.status)),
+                         r.status ? 0 : int(r.status.error()), c.want, g_console);
             ++g_failures;
         }
     }
