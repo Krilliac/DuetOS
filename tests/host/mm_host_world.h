@@ -8,7 +8,8 @@
 //   - 1 GiB of fake RAM behind PhysToVirt / VirtToPhys (lazily committed),
 //   - a Multiboot2 memory map the test fills in (AddRam / AddRegion),
 //   - spinlocks that really exclude and really nest per "CPU" (host thread),
-//     with hooks after the outermost acquire and before the outermost release,
+//     with hooks after the outermost acquire, before the outermost release and
+//     once the lock is really free again,
 //   - a panic that throws HostPanic, so a test can check that corruption is
 //     still caught (EXPECT_PANIC),
 //   - RunIsolated, which gives each scenario a freshly booted machine.
@@ -48,6 +49,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 // Linked image: [1 MiB, 17 MiB); no installer blob.
@@ -164,6 +166,10 @@ inline thread_local u32 t_cpu = 0;
 // thread. Nested acquires of a lock already held do not count.
 inline thread_local std::function<void()> t_on_acquire;
 inline thread_local std::function<void()> t_on_release;
+
+// Runs once, right after this thread next drops a lock: what another CPU could
+// do at that moment. The hook may take locks and set the next one.
+inline thread_local std::function<void()> t_once_released;
 
 // Runs one scenario in a child process, so allocator globals start from their
 // boot values every time, and folds the child's failures into this process.
@@ -415,6 +421,11 @@ void SpinLockRelease(SpinLock& lock, IrqFlags)
     }
     __atomic_store_n(&lock.owner_cpu, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&lock.next_ticket, 0u, __ATOMIC_RELEASE);
+    if (mm_world::t_once_released)
+    {
+        const auto hook = std::exchange(mm_world::t_once_released, nullptr);
+        hook();
+    }
 }
 } // namespace duetos::sync
 

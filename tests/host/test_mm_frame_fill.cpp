@@ -2,7 +2,8 @@
 //   - neither 4 KiB fill happens while the one global frame lock is held;
 //   - no caller ever sees old page contents, whichever way it allocates;
 //   - a freed page always reads back as poison;
-//   - bad frees still panic, and before they damage someone else's page.
+//   - bad frees still panic, and before they damage someone else's page, also
+//     when the second free lands while the first one is filling the page.
 
 #include "mm_host_world.h"
 
@@ -190,6 +191,130 @@ void TestDoubleFreeOnAnotherCpuPanics()
     EXPECT_PANIC(mm::FreeFrame(a));
 }
 
+// The same frame freed again while the first free has the lock dropped for the
+// poison fill. If that second free went through, the next allocation could take
+// the frame, and the first free would poison it and hand it out a second time.
+void TestDoubleFreeDuringTheFillPanics()
+{
+    Boot(512);
+    for (bool reallocate : {false, true})
+    {
+        const mm::PhysAddr a = mm::AllocateFrame().value();
+        mm::PhysAddr owner = mm::kNullFrame;
+        bool ran = false;
+        t_once_released = [&]
+        {
+            ran = true;
+            EXPECT_PANIC(mm::FreeFrame(a));
+            if (reallocate)
+            {
+                owner = mm::AllocateFrame().value();
+                std::memset(Page(owner), 0x5A, kPage);
+            }
+        };
+        try
+        {
+            mm::FreeFrame(a);
+        }
+        catch (const HostPanic& p)
+        {
+            std::fprintf(stderr, "FAIL: the legitimate free panicked: %s\n", p.what.c_str());
+            ++duetos_host_test::failure_count();
+        }
+        EXPECT_TRUE(ran);
+        if (reallocate)
+        {
+            EXPECT_TRUE(owner != a);
+            EXPECT_TRUE(PageIs(owner, 0x5A));
+            EXPECT_TRUE(mm::AllocateFrame().value() != owner);
+        }
+    }
+}
+
+void TestDoubleFreeOfARunDuringTheFillPanics()
+{
+    Boot(512);
+    const u64 before = mm::FreeFramesCount();
+    const mm::PhysAddr run = mm::AllocateContiguousFrames(10).value();
+    bool ran = false;
+    t_once_released = [&]
+    {
+        ran = true;
+        // All of it, one page of it, and runs that overlap either end.
+        EXPECT_PANIC(mm::FreeContiguousFrames(run + kPage, 8));
+        EXPECT_PANIC(mm::FreeFrame(run + kPage));
+        EXPECT_PANIC(mm::FreeFrame(run + 8 * kPage));
+        EXPECT_PANIC(mm::FreeContiguousFrames(run, 2));
+        EXPECT_PANIC(mm::FreeContiguousFrames(run + 8 * kPage, 2));
+        // The neighbours are not part of it.
+        mm::FreeFrame(run);
+        mm::FreeFrame(run + 9 * kPage);
+        // No allocation can take a page of it yet.
+        const mm::PhysAddr other = mm::AllocateContiguousFrames(8).value();
+        EXPECT_TRUE(other + 8 * kPage <= run + kPage || other >= run + 9 * kPage);
+        std::memset(Page(other), 0x5A, 8 * kPage);
+        mm::FreeContiguousFrames(other, 8);
+    };
+    try
+    {
+        mm::FreeContiguousFrames(run + kPage, 8);
+    }
+    catch (const HostPanic& p)
+    {
+        std::fprintf(stderr, "FAIL: the legitimate free panicked: %s\n", p.what.c_str());
+        ++duetos_host_test::failure_count();
+    }
+    EXPECT_TRUE(ran);
+    mm::FrameAllocatorDrainPools();
+    EXPECT_EQ(mm::FreeFramesCount(), before);
+}
+
+// More frees in progress at once than the allocator keeps track of: each one
+// starts in the window of the one before it. None may lose its protection.
+void FreeNested(const std::vector<mm::PhysAddr>& frames, size_t i)
+{
+    if (i == frames.size())
+    {
+        for (mm::PhysAddr f : frames)
+        {
+            EXPECT_PANIC(mm::FreeFrame(f));
+        }
+        return;
+    }
+    t_once_released = [&frames, i] { FreeNested(frames, i + 1); };
+    try
+    {
+        mm::FreeFrame(frames[i]);
+    }
+    catch (const HostPanic& p)
+    {
+        std::fprintf(stderr, "FAIL: free %zu panicked: %s\n", i, p.what.c_str());
+        ++duetos_host_test::failure_count();
+    }
+}
+
+void TestManyFreesInProgress()
+{
+    Boot(512);
+    const u64 before = mm::FreeFramesCount();
+    for (int round = 0; round < 3; ++round)
+    {
+        std::vector<mm::PhysAddr> frames;
+        for (int i = 0; i < 100; ++i)
+        {
+            frames.push_back(mm::AllocateFrame().value());
+            std::memset(Page(frames.back()), 0x5A, kPage);
+        }
+        FreeNested(frames, 0);
+        for (mm::PhysAddr f : frames)
+        {
+            EXPECT_TRUE(PageIs(f, mm::kFreedPagePoison));
+        }
+        mm::FrameAllocatorDrainPools();
+        EXPECT_EQ(mm::FreeFramesCount(), before);
+    }
+}
+
 // Failing RAM is neither written to nor handed out again.
 void TestBadRamStaysOut()
 {
@@ -263,6 +388,9 @@ int main()
     RunIsolated("no caller sees old contents", TestNoCallerSeesOldContents);
     RunIsolated("bad frees still panic", TestBadFreesStillPanic);
     RunIsolated("double free on another cpu", TestDoubleFreeOnAnotherCpuPanics);
+    RunIsolated("double free during the fill", TestDoubleFreeDuringTheFillPanics);
+    RunIsolated("double free of a run during the fill", TestDoubleFreeOfARunDuringTheFillPanics);
+    RunIsolated("many frees in progress", TestManyFreesInProgress);
     RunIsolated("bad ram stays out", TestBadRamStaysOut);
     RunIsolated("four cpus", TestFourCpusNeverShareOrLeakAPage);
     return ::duetos_host_test::finish_main("mm_frame_fill");

@@ -165,6 +165,8 @@ void TestFragmentedMemory()
         }
     }
     mm::FrameAllocatorDrainPools();
+    // Falling back to a smaller step is normal and must not log a warning.
+    const u64 logged = LogLines().load();
     std::vector<void*> small;
     for (u64 used = 0; used < 20 * kMiB; used += 64 * kKiB)
     {
@@ -176,7 +178,9 @@ void TestFragmentedMemory()
         small.push_back(p);
     }
     EXPECT_EQ(small.size(), size_t{320});
+    EXPECT_EQ(LogLines().load(), logged);
     EXPECT_TRUE(mm::KMalloc(4 * kMiB) == nullptr);
+    EXPECT_TRUE(LogLines().load() > logged); // a refusal is still reported
     for (mm::PhysAddr f : kept)
     {
         mm::FreeFrame(f);
