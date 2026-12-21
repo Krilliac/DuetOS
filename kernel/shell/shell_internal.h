@@ -976,6 +976,9 @@ void StressDriverSpin(u32 secs);
 // stress vs measure. Admin-gated inside the handler.
 // ---------------------------------------------------------------
 void CmdBench(u32 argc, char** argv);
+/// `bench disk [HANDLE [MIB]]` (shell_bench_disk.cpp): read-only disk
+/// throughput and latency. Called by CmdBench after its admin gate.
+void BenchDisk(u32 argc, char** argv);
 
 // ---------------------------------------------------------------
 // Scripting language v0 (shell_script.cpp).

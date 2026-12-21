@@ -27,6 +27,8 @@
  *                               row is labelled `wakeup-same-cpu` so
  *                               the operator reads the number
  *                               correctly.
+ *   bench disk [HANDLE [MIB]] - read-only disk throughput and latency
+ *                               (shell_bench_disk.cpp; not part of `all`)
  *   bench all     [ITERS]     — runs every benchmark and prints a
  *                               formatted table.
  *
@@ -485,6 +487,7 @@ void PrintUsage()
     ConsoleWriteln("  bench mutex   [ITERS]       — uncontended sched::Mutex acq/rel");
     ConsoleWriteln("  bench syscall [ITERS]       — SyscallDispatch(SYS_GETPID)");
     ConsoleWriteln("  bench wakeup  [ITERS]       — KEvent set/wait, worker on peer CPU");
+    ConsoleWriteln("  bench disk [HANDLE [MIB]]   - read-only disk MiB/s and 4 KiB latency");
     ConsoleWriteln("  bench all     [ITERS]       — run every benchmark, print table");
     ConsoleWrite("  defaults: kmalloc/mutex/syscall=");
     WriteDecPadded(kDefaultKmallocIters, 0);
@@ -593,6 +596,11 @@ void CmdBench(u32 argc, char** argv)
         const auto r = RunWakeup(iters);
         PrintRow(r);
         EmitSummary(r);
+        return;
+    }
+    if (StrEq(sub, "disk"))
+    {
+        BenchDisk(argc, argv);
         return;
     }
     if (StrEq(sub, "all"))
