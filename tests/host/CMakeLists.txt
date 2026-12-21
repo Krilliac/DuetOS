@@ -11380,3 +11380,10 @@ if(UNIX AND NOT MSVC)
     # MEM-01: total/free frames describe RAM that exists and can be handed out.
     host_mm_world(mm_ram_accounting frame_allocator.cpp)
 endif()
+
+# MEM-06: Win32 memory-status functions report the kernel's figures (32/64-bit).
+add_host_test(win32_memory_status)
+host_kernel_function(win32_memory_status ../userland/libs/kernel32/kernel32_sync.c "__declspec(dllexport) BOOL GlobalMemoryStatusEx" wms_ex64)
+host_kernel_function(win32_memory_status ../userland/libs/kernel32/kernel32_io.c "__declspec(dllexport) BOOL GetPhysicallyInstalledSystemMemory" wms_installed64)
+host_kernel_function(win32_memory_status ../userland/libs/kernel32_32/kernel32_32_misc.c "__declspec(dllexport) BOOL __stdcall GlobalMemoryStatusEx" wms_ex32)
+host_kernel_function(win32_memory_status ../userland/libs/kernel32_32/kernel32_32_misc.c "__declspec(dllexport) void __stdcall GlobalMemoryStatus" wms_legacy32)
