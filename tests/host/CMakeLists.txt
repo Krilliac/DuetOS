@@ -8836,6 +8836,16 @@ target_sources(test_crypto_kat_ct_lg PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
 )
 
+# GHASH: published AES-GCM vectors, 100k blocks against the former bit-by-bit code, and a 5x speed floor over it.
+# Optimised like the kernel, or the ratio would measure the compiler.
+add_host_test(ghash_ct)
+target_compile_definitions(test_ghash_ct PRIVATE DUETOS_HOST_TEST=1)
+target_compile_options(test_ghash_ct PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/O2,-O2>)
+target_sources(test_ghash_ct PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
+)
+
 # LG-iommu-hardening: iommu=off last-token-wins, REQUIRE fail-closed on rejected DMAR/IVRS, VT-d base map honours SLLPS 1 GiB.
 add_host_test(lg_iommu_failclosed)
 target_compile_definitions(test_lg_iommu_failclosed PRIVATE DUETOS_HOST_TEST=1)
