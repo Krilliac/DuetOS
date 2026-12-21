@@ -988,13 +988,72 @@ Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume* v, const char* 
         return Fat32ReplaceStatus::OldPreserved;
     internal::Fat32InvalidatePathCache(v);
 
-    const char* final_key = final_path;
-    const char* staging_key = staging_path;
-    while (*final_key == '/')
-        ++final_key;
-    while (*staging_key == '/')
-        ++staging_key;
-    if (*final_key == '\0' || *staging_key == '\0' || NameIEqual(final_key, staging_key))
+    auto next_canon_seg = [](const char*& p, const char*& seg_out, u32& len_out) -> bool
+    {
+        for (;;)
+        {
+            while (*p == '/' || *p == '\\')
+                ++p;
+            if (*p == '\0')
+                return false;
+            const char* s = p;
+            while (*p != '\0' && *p != '/' && *p != '\\')
+                ++p;
+            const u32 seg_len = static_cast<u32>(p - s);
+            if (seg_len == 1 && s[0] == '.')
+                continue;
+            seg_out = s;
+            len_out = seg_len;
+            return true;
+        }
+    };
+    auto paths_canon_iequal = [&](const char* a, const char* b, bool* out_any_empty) -> bool
+    {
+        const char* pa = a;
+        const char* pb = b;
+        u32 segs_a = 0;
+        u32 segs_b = 0;
+        bool same = true;
+        for (;;)
+        {
+            const char* sa = nullptr;
+            const char* sb = nullptr;
+            u32 la = 0;
+            u32 lb = 0;
+            const bool ha = next_canon_seg(pa, sa, la);
+            const bool hb = next_canon_seg(pb, sb, lb);
+            if (ha)
+                ++segs_a;
+            if (hb)
+                ++segs_b;
+            if (!ha && !hb)
+                break;
+            if (ha != hb || la != lb)
+            {
+                same = false;
+                continue;
+            }
+            for (u32 i = 0; i < la; ++i)
+            {
+                char ca = sa[i];
+                char cb = sb[i];
+                if (ca >= 'a' && ca <= 'z')
+                    ca = static_cast<char>(ca - 32);
+                if (cb >= 'a' && cb <= 'z')
+                    cb = static_cast<char>(cb - 32);
+                if (ca != cb)
+                {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        *out_any_empty = (segs_a == 0 || segs_b == 0);
+        return same;
+    };
+
+    bool any_empty = false;
+    if (paths_canon_iequal(final_path, staging_path, &any_empty) || any_empty)
         return Fat32ReplaceStatus::Invalid;
 
     const auto file_matches = [&](const char* path) -> bool
@@ -1035,6 +1094,13 @@ Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume* v, const char* 
     DirEntry staging_probe;
     if (Fat32LookupPath(v, staging_path, &staging_probe))
     {
+        // Reject aliasing staging/final paths (e.g. 8.3 SFN vs LFN alias or
+        // non-canonical path pointing to the exact same directory slot) before
+        // touching either entry (gm:s23:11).
+        DirEntry alias_check{};
+        if (staging_probe.slot_pos != 0 && Fat32LookupPath(v, final_path, &alias_check) &&
+            alias_check.slot_pos == staging_probe.slot_pos && alias_check.slot_gen == staging_probe.slot_gen)
+            return Fat32ReplaceStatus::Invalid;
         // A matching regular file is a previous post-delete recovery copy;
         // resume its promotion. Never destroy a non-matching or directory
         // staging object merely to make room: it may be the only durable copy.
@@ -1221,12 +1287,101 @@ bool Fat32RenameAtPathImpl(const Volume* v, const char* src_path, const char* ds
         !ResolveParentDir(*v, dst_path, &dst_parent, dst_base, sizeof(dst_base)))
         return false;
 
-    // An overwritten destination is unlinked first (an orphan if still
-    // open): W dst-old 0xE5 -> F -> release its chain -> F (Fat32DeleteAt-
-    // Path), so the old destination's clusters are only free once its
-    // record is durably gone.
-    if (dst_exists && !Fat32DeleteAtPath(v, dst_path))
-        return false;
+    // Overwrite-rename (gm:s23:04): patch the existing destination SFN record
+    // in place (keeping its 11-byte SFN intact so any preceding LFN run keeps
+    // its checksum) BEFORE retiring the source, and restore the saved 32-byte
+    // destination record if the flush or source-unlink fails. Old destination
+    // clusters are released (or kept as an open-handle orphan) ONLY after the
+    // rename has committed.
+    if (dst_exists)
+    {
+        if (!ValidateGeometry(*v, kScratchBytes) || !IsValidFatName(dst_base) || dst_probe.slot_pos == 0)
+            return false;
+        const u64 bps = v->bytes_per_sector;
+        const u64 dst_lba = dst_probe.slot_pos / bps;
+        const u32 dst_off = static_cast<u32>(dst_probe.slot_pos % bps);
+        if (dst_off + 32u > bps || !Fat32MarkDirty(*v))
+            return false;
+
+        u8* const scratch = VolumeScratch(v);
+        if (VolumeBlockRead(*v, dst_lba, 1, scratch) != 0)
+            return false;
+        u8 old_dst_raw[32];
+        for (u32 i = 0; i < 32; ++i)
+            old_dst_raw[i] = scratch[dst_off + i];
+        if (old_dst_raw[0] == 0x00 || old_dst_raw[0] == 0xE5 || old_dst_raw[11] == 0x0F ||
+            (old_dst_raw[11] & 0x08) != 0)
+            return false;
+
+        u8* rec = scratch + dst_off;
+        rec[11] = src_entry.attributes;
+        rec[20] = static_cast<u8>((src_entry.first_cluster >> 16) & 0xFF);
+        rec[21] = static_cast<u8>((src_entry.first_cluster >> 24) & 0xFF);
+        rec[22] = static_cast<u8>(src_entry.mtime_time & 0xFF);
+        rec[23] = static_cast<u8>((src_entry.mtime_time >> 8) & 0xFF);
+        rec[24] = static_cast<u8>(src_entry.mtime_date & 0xFF);
+        rec[25] = static_cast<u8>((src_entry.mtime_date >> 8) & 0xFF);
+        rec[26] = static_cast<u8>(src_entry.first_cluster & 0xFF);
+        rec[27] = static_cast<u8>((src_entry.first_cluster >> 8) & 0xFF);
+        rec[28] = static_cast<u8>(src_entry.size_bytes & 0xFF);
+        rec[29] = static_cast<u8>((src_entry.size_bytes >> 8) & 0xFF);
+        rec[30] = static_cast<u8>((src_entry.size_bytes >> 16) & 0xFF);
+        rec[31] = static_cast<u8>((src_entry.size_bytes >> 24) & 0xFF);
+
+        if (VolumeBlockWrite(*v, dst_lba, 1, scratch) != 0)
+            return false;
+
+        auto restore_dst = [&]()
+        {
+            u8* const s = VolumeScratch(v);
+            if (VolumeBlockRead(*v, dst_lba, 1, s) == 0)
+            {
+                for (u32 i = 0; i < 32; ++i)
+                    s[dst_off + i] = old_dst_raw[i];
+                (void)VolumeBlockWrite(*v, dst_lba, 1, s);
+            }
+            if (dst_parent == v->root_cluster)
+            {
+                Volume* vm = const_cast<Volume*>(v);
+                WalkRootIntoSnapshot(*vm, vm->root_cluster);
+            }
+            internal::Fat32InvalidatePathCache(v);
+        };
+
+        const bool same_sector = src_entry.slot_pos != 0 && (src_entry.slot_pos / bps) == dst_lba;
+        if (!same_sector && !Fat32Barrier(*v))
+        {
+            restore_dst();
+            return false;
+        }
+        if (!DeleteInDir(v, src_parent, src_base, /*moving=*/true))
+        {
+            restore_dst();
+            return false;
+        }
+        (void)Fat32Barrier(*v);
+
+        // Commit open-handle tracking: preserve the overwritten destination's
+        // chain as an orphan if referenced, bump dst_probe's slot generation
+        // for the incoming moved incarnation, forward src's holders to it, and
+        // release old dst's chain only if unreferenced.
+        const bool keep_dst_chain =
+            Fat32TrackDeleteKeepsChain(*v, dst_probe.slot_pos, dst_probe.slot_gen, dst_probe.first_cluster,
+                                       dst_probe.size_bytes, dst_probe.attributes);
+        const u64 new_dst_gen = Fat32SlotGenerationBump(*v, dst_probe.slot_pos);
+        Fat32TrackMoved(*v, src_entry.slot_pos, src_entry.slot_gen, dst_probe.slot_pos, new_dst_gen);
+        if (!keep_dst_chain && dst_probe.first_cluster >= 2)
+            Fat32ReleaseChain(*v, dst_probe.first_cluster);
+
+        if (dst_parent == v->root_cluster || src_parent == v->root_cluster)
+        {
+            Volume* vm = const_cast<Volume*>(v);
+            WalkRootIntoSnapshot(*vm, vm->root_cluster);
+        }
+        internal::Fat32InvalidatePathCache(v);
+        Fat32TrackReapLocked(*v);
+        return true;
+    }
 
     // W plant dst -> F -> W src 0xE5 -> F. A crash leaves the source, both
     // records (an exact twin pair: the mount-time scan retires one, or a

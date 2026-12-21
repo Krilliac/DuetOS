@@ -315,14 +315,18 @@ volumes carrying both DuetOS ownership markers (`kDuetOsVolumeId` +
 `kDuetOsVolumeLabel`, verified via `Fat32VolumeIsDuetOsOwned`) are registered as
 writable volumes and added to `BlockOwnedRegionAdd`.
 
-The two markers live on the media, so a disk that copies them passes. The
-out-of-band second factor is `Fat32OwnedRegistry*` (`fat32.h`): a RAM-only
-registry keyed by (block handle, device generation, read through an injected
-generation source). With `Fat32OwnedRegistrySetEnforced(true)` a marked volume
-is owned only if its device is registered. **GAP:** enforcement is off by
-default and nothing seeds the registry yet. The boot volume would turn foreign
-the moment it is enabled, so the seed (installer / boot-volume selection, from
-a source the media cannot forge) is the remaining work.
+The two markers live on the media, so a disk that copies them passes the first
+factor alone. The out-of-band second factor is `Fat32OwnedRegistry*`
+(`fat32.h`): a collision-free 64-entry RAM-only table keyed by `(block_handle,
+device_generation)`. On kernel boot, `Fat32ProbeAllBlockDevices` wires
+`BlockDeviceGeneration`, seeds eligible fixed non-USB, non-RAM DuetOS volumes
+adopted during the initial boot pass, and enables
+`Fat32OwnedRegistrySetEnforced(true)` permanently (`Fat32Format` also registers
+freshly formatted handles). Late-attached or removable USB devices carrying
+forged DuetOS BPB markers are therefore rejected as foreign unless explicitly
+mounted read-only via `Fat32MountForeignReadOnly`. `ProbeImpl` also constrains
+`BlockOwnedRegionAdd` to the BPB-declared `v.total_sectors`, and every FAT32
+read/write loop rejects clusters outside `[2, data_clusters + 2)`.
 
 `Fat32ReadFile` re-resolves an entry that carries a slot identity
 (`slot_pos != 0`) under its own volume-guard hold and reads the live chain and

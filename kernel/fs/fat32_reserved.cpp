@@ -131,17 +131,33 @@ using namespace internal;
 // gate that keys on it, so every TU set that links the mutators has it.
 namespace
 {
-// Out-of-band ownership registry (fat32.h Fat32OwnedRegistry*). Entry =
-// (device generation << 32) | block handle; 0 = empty (a live device's
-// generation is never 0; read through the generation source, so this file
-// has no block-layer dependency). Indexed like the volume registry.
-constinit u64 g_owned_registry[kMaxVolumes] = {};
+// Out-of-band ownership registry (fat32.h Fat32OwnedRegistry*). Collision-free
+// 64-slot table keyed by (block_handle, device generation); generation 0 =
+// empty. Protected by an atomic spinlock using fat32_internal.h primitives so
+// this TU keeps zero external block/sync link dependencies.
+constexpr u32 kOwnedRegistryCap = 64u;
+
+struct OwnedRegistryEntry
+{
+    u32 block_handle;
+    u32 generation; // 0 = empty
+};
+
+constinit bool g_owned_reg_lock = false;
+constinit OwnedRegistryEntry g_owned_registry[kOwnedRegistryCap] = {};
 constinit u32 g_owned_enforced = 0;
 constinit Fat32GenerationFn g_owned_gen_fn = nullptr;
 
-u64 OwnedPack(u32 block_handle, u32 generation)
+void OwnedRegistryLock()
 {
-    return (u64(generation) << 32) | u64(block_handle);
+    while (AtomicExchangeAcqRel(&g_owned_reg_lock, true))
+    {
+    }
+}
+
+void OwnedRegistryUnlock()
+{
+    AtomicStoreRelease(&g_owned_reg_lock, false);
 }
 } // namespace
 
@@ -160,32 +176,84 @@ bool Fat32OwnedRegistryEnforced()
     return AtomicLoadAcquire(&g_owned_enforced) != 0;
 }
 
-// GAP: nothing outside this file seeds the registry or calls SetEnforced(true), so enforcement is off and a forged volume_id+label still mounts owned (triage-B S14 OPEN). Also one slot per block_handle % kMaxVolumes: colliding owned handles evict each other (fails closed).
 bool Fat32OwnedRegistryAdd(u32 block_handle)
 {
     const Fat32GenerationFn fn = AtomicLoadAcquire(&g_owned_gen_fn);
     const u32 gen = (fn != nullptr) ? fn(block_handle) : 0u;
     if (gen == 0)
         return false;
-    AtomicStoreRelease(&g_owned_registry[block_handle % kMaxVolumes], OwnedPack(block_handle, gen));
+    OwnedRegistryLock();
+    u32 free_slot = kOwnedRegistryCap;
+    for (u32 i = 0; i < kOwnedRegistryCap; ++i)
+    {
+        if (g_owned_registry[i].generation != 0 && g_owned_registry[i].block_handle == block_handle)
+        {
+            g_owned_registry[i].generation = gen;
+            OwnedRegistryUnlock();
+            return true;
+        }
+        if (g_owned_registry[i].generation == 0 && free_slot == kOwnedRegistryCap)
+            free_slot = i;
+    }
+    if (free_slot == kOwnedRegistryCap)
+    {
+        // Reclaim the first slot whose recorded generation is already stale
+        // (hot-unplugged or replaced device) before reporting full.
+        for (u32 i = 0; i < kOwnedRegistryCap; ++i)
+        {
+            if (fn(g_owned_registry[i].block_handle) != g_owned_registry[i].generation)
+            {
+                free_slot = i;
+                break;
+            }
+        }
+    }
+    if (free_slot >= kOwnedRegistryCap)
+    {
+        OwnedRegistryUnlock();
+        return false;
+    }
+    g_owned_registry[free_slot].block_handle = block_handle;
+    g_owned_registry[free_slot].generation = gen;
+    OwnedRegistryUnlock();
     return true;
 }
 
 void Fat32OwnedRegistryRemove(u32 block_handle)
 {
-    u64* const slot = &g_owned_registry[block_handle % kMaxVolumes];
-    const u64 cur = AtomicLoadAcquire(slot);
-    if (cur != 0 && static_cast<u32>(cur) == block_handle)
-        AtomicStoreRelease(slot, u64{0});
+    OwnedRegistryLock();
+    for (u32 i = 0; i < kOwnedRegistryCap; ++i)
+    {
+        if (g_owned_registry[i].generation != 0 && g_owned_registry[i].block_handle == block_handle)
+        {
+            g_owned_registry[i].block_handle = 0;
+            g_owned_registry[i].generation = 0;
+        }
+    }
+    OwnedRegistryUnlock();
 }
 
 bool Fat32OwnedRegistryContains(u32 block_handle)
 {
-    const u64 cur = AtomicLoadAcquire(&g_owned_registry[block_handle % kMaxVolumes]);
-    if (cur == 0 || static_cast<u32>(cur) != block_handle)
-        return false;
     const Fat32GenerationFn fn = AtomicLoadAcquire(&g_owned_gen_fn);
-    return fn != nullptr && static_cast<u32>(cur >> 32) == fn(block_handle);
+    if (fn == nullptr)
+        return false;
+    const u32 cur_gen = fn(block_handle);
+    if (cur_gen == 0)
+        return false;
+    OwnedRegistryLock();
+    bool found = false;
+    for (u32 i = 0; i < kOwnedRegistryCap; ++i)
+    {
+        if (g_owned_registry[i].generation != 0 && g_owned_registry[i].block_handle == block_handle &&
+            g_owned_registry[i].generation == cur_gen)
+        {
+            found = true;
+            break;
+        }
+    }
+    OwnedRegistryUnlock();
+    return found;
 }
 
 bool Fat32VolumeIsDuetOsOwned(const Volume* v)

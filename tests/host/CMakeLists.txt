@@ -10857,3 +10857,83 @@ if(NOT MSVC)
     endif()
     add_test(NAME lg_libc_wait_crt0 COMMAND test_lg_libc_wait_crt0)
 endif()
+
+# FIX-dp-fat32-ntfs-route: FAT32 BPB escape (db:s23:00), overwrite-rename preservation
+# (gm:s23:04), collision-free wired owned registry (gm:s23:05), replace alias rejection
+# (gm:s23:11), and trim root-cluster guard (gm:s23:22).
+add_host_test(dp_fat32_security)
+target_compile_definitions(
+    test_dp_fat32_security
+    PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1 DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+)
+target_sources(
+    test_dp_fat32_security
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_reserved.cpp"
+)
+target_link_libraries(test_dp_fat32_security PRIVATE Threads::Threads)
+
+# FIX-dp-fat32-ntfs-route: NTFS rename-overwrite rollback (db:s24:01), $INDEX_ROOT
+# splice/spill/large-dir bounds (gm:s24:00..02), GrowMftTable $BITMAP bounds (gm:s24:03),
+# and initialized_size < size_bytes stale-data leak prevention (gm:s24:04).
+if(NOT MSVC)
+add_host_test(dp_ntfs_write_security)
+target_compile_definitions(
+    test_dp_ntfs_write_security
+    PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1 DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+)
+target_include_directories(
+    test_dp_ntfs_write_security
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/ntfs_rust/include"
+)
+target_sources(
+    test_dp_ntfs_write_security
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/ntfs.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/ntfs_write.cpp"
+)
+add_dependencies(test_dp_ntfs_write_security duetos_fs_ntfs_ext4_host_rust)
+target_link_libraries(
+    test_dp_ntfs_write_security
+    PRIVATE "${DUETOS_FS_NTFS_EXT4_HOST_STATICLIB}" Threads::Threads
+)
+set_property(
+    TARGET test_dp_ntfs_write_security
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_FS_NTFS_EXT4_HOST_STATICLIB}"
+)
+endif()
+
+# FIX-dp-fat32-ntfs-route: file_route read-only mount enforcement (gm:s23:00),
+# canary/persistence + DuetFS inode canary tracking (gm:s23:01), and RamVol
+# handle is_canary stamping (gm:s23:02), extracted verbatim from kernel/fs/file_route.cpp.
+add_host_test(dp_file_route_security)
+target_compile_definitions(test_dp_file_route_security PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function_optional(dp_file_route_security fs/file_route.cpp "u32 ApplyReadOnlyMountAccess" dpfr_ro_access_helper)
+host_kernel_function_optional(dp_file_route_security fs/file_route.cpp "bool CheckOrNoteCanaryDuetNode" dpfr_canary_node_helpers)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "bool ParseDiskPath" dpfr_parse_disk_path)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "bool ParseDuetFsPathForOp" dpfr_parse_duetfs_path)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "bool DuetFsResolvedMatchesPin" dpfr_duetfs_matches_pin)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "bool ParseRamVolPath" dpfr_parse_ramvol_path)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "bool ParseNtfsPath" dpfr_parse_ntfs_path)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "bool AllowRenameEndpoints" dpfr_allow_rename_endpoints)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "u64 OpenForProcess" dpfr_open_for_process)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "static u64 WriteForProcessImpl" dpfr_write_for_process_impl)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "u64 WriteForProcess" dpfr_write_for_process)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "u64 WriteAtForProcess" dpfr_write_at_for_process)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "u64 TruncateForProcess" dpfr_truncate_handle)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "u64 CreateForProcess" dpfr_create_for_process)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "bool FileTimesForProcess" dpfr_file_times)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "bool UnlinkForProcess" dpfr_unlink_for_process)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "bool RenameForProcess" dpfr_rename_for_process)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "bool MkdirForProcess" dpfr_mkdir_for_process)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "bool RmdirForProcess" dpfr_rmdir_for_process)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "bool TruncateForProcess" dpfr_truncate_path)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "bool SymlinkForProcess" dpfr_symlink_for_process)
+host_kernel_function(dp_file_route_security fs/file_route.cpp "bool LinkForProcess" dpfr_link_for_process)

@@ -61,6 +61,7 @@ inline constexpr const char* kSystemReservedRootFiles[] = {
     "RBAC.DUET",    // durable / legacy RBAC store, long form
     "UPDFLOOR.DAT", // durable update anti-rollback floor (security/update_floor.h)
     "SYSVOL.DAT",   // install record that selects the system volume / ESP (fs/system_volume.h)
+    "AUDIT.LOG",    // security/privilege/audit.cpp privilege audit trail (db:s36:00)
 };
 
 /// Top-level directories reserved together with everything below them
