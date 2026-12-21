@@ -11398,3 +11398,10 @@ host_kernel_function(calendar_persist apps/calendar.cpp "bool SetAside" calendar
 host_kernel_function(calendar_persist apps/calendar.cpp "bool PrepareSave" calendar_persist_prepare_save)
 host_kernel_function(calendar_persist apps/calendar.cpp "bool CalendarSave" calendar_persist_save)
 host_kernel_function(calendar_persist apps/calendar.cpp "bool CalendarLoad" calendar_persist_load)
+
+# LG-05: the hung-task detector keeps running while the heartbeat is stuck in
+# block I/O.
+add_host_test(hung_task_watch)
+target_include_directories(test_hung_task_watch PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+host_kernel_function(hung_task_watch diag/heartbeat.cpp "void StartHeartbeatThread" hung_task_watch_start)
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/hung_task_watch_main.inc" CONTENT "\n")
