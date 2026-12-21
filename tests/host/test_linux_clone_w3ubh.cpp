@@ -109,6 +109,10 @@ arch::TrapFrame* SchedFindUserTrapFrame(Task*)
 {
     return &g_parent_tf;
 }
+u64 SchedLinuxSigBlocked(const Task*)
+{
+    return 0;
+}
 } // namespace duetos::sched
 
 namespace duetos::subsystems::linux::internal
@@ -147,7 +151,13 @@ arch::ForkUserFrame CaptureForkFrame(const arch::TrapFrame*, u64, u64, u64)
     return arch::ForkUserFrame{};
 }
 
-void BindCloneThreadCgroupCharge(sched::Task*, void*) {}
+struct CloneThreadInitContext
+{
+    u32 cgroup_slot;
+    u64 creator_blocked;
+};
+
+void BindCloneThreadInit(sched::Task*, void*) {}
 
 [[noreturn]] void LinuxCloneEntry(void*)
 {

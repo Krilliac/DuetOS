@@ -552,7 +552,7 @@ i64 StatFat32Path(u8, const char*, u8*)
 {
     return kENOENT;
 }
-void FillStatFromEntry(const fs::fat32::DirEntry&, u8*) {}
+void FillStatFromEntry(const fs::fat32::DirEntry&, u8*, u32 = 0u) {}
 i64 OpenOnFat32Volume(core::Process*, u8, const char*, const char*, u64)
 {
     return kENOENT;

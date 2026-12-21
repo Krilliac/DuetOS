@@ -542,6 +542,10 @@ i64 LinuxCgroupWrite(core::Process*, const core::Process::LinuxFd&, u64, u64)
 {
     return 0;
 }
+bool LinuxCgroupHasActiveIoRules()
+{
+    return false;
+}
 } // namespace duetos::subsystems::linux
 
 namespace duetos::subsystems::linux::internal
@@ -604,6 +608,16 @@ struct UserIovec
     u64 base;
     u64 len;
 };
+
+struct CgroupIoReconciler
+{
+    u64 actual = 0;
+};
+
+i64 EnforceCgroupIoThrottle(const core::Process*, const core::Process::LinuxFd&, bool, u64, CgroupIoReconciler*)
+{
+    return 0;
+}
 
 #include "lfio_finish_io.inc"
 #include "lfio_finish_write.inc"

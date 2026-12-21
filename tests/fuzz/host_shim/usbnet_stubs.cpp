@@ -61,6 +61,12 @@ core::Result<PhysAddr> AllocateFrame()
     g_frame_used = true;
     return core::Result<PhysAddr>(kFramePhys);
 }
+core::Result<PhysAddr> AllocateFrameInRange(PhysAddr max_phys)
+{
+    if (max_phys != 0 && kFramePhys >= max_phys)
+        return core::Err{core::ErrorCode::OutOfMemory};
+    return AllocateFrame();
+}
 void FreeFrame(PhysAddr frame)
 {
     if (frame == kFramePhys)
@@ -128,6 +134,29 @@ u64 XhciDeviceToken(u8 slot_id)
 {
     return slot_id != 0 ? XhciMakeDeviceToken(0, 1) : 0;
 }
+u8 XhciDeviceSlotId(u64 token)
+{
+    return token != 0 ? 1 : 0;
+}
+bool XhciDeviceIsAlive(u64 token)
+{
+    return token != 0;
+}
+bool XhciDeviceAllows64BitDma(u64 token)
+{
+    return token != 0;
+}
+u64 XhciFindDeviceTokenByClass(u8, u8)
+{
+    return XhciMakeDeviceToken(0, 1);
+}
+u32 XhciEnumerateDeviceTokens(u64* out, u32 max)
+{
+    if (max == 0)
+        return 0;
+    out[0] = XhciMakeDeviceToken(0, 1);
+    return 1;
+}
 bool XhciControlInActual(u8, u8 /*bmRequestType*/, u8 /*bRequest*/, u16 /*wValue*/, u16 /*wIndex*/, void* buf, u16 len,
                          u16* out_actual)
 {
@@ -144,27 +173,62 @@ bool XhciControlInActual(u8, u8 /*bmRequestType*/, u8 /*bRequest*/, u16 /*wValue
         *out_actual = static_cast<u16>(n); // a short reply reports its real length
     return true;
 }
+bool XhciControlInActualByToken(u64 token, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf, u16 len,
+                                u16* out_actual)
+{
+    return XhciControlInActual(XhciDeviceSlotId(token), bmRequestType, bRequest, wValue, wIndex, buf, len, out_actual);
+}
 bool XhciControlIn(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf, u16 len)
 {
     return XhciControlInActual(slot_id, bmRequestType, bRequest, wValue, wIndex, buf, len, nullptr);
+}
+bool XhciControlInByToken(u64 token, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf, u16 len)
+{
+    return XhciControlIn(XhciDeviceSlotId(token), bmRequestType, bRequest, wValue, wIndex, buf, len);
 }
 bool XhciControlOut(u8, u8, u8, u16, u16, const void*, u16)
 {
     return true; // SET_CONFIGURATION / SET_INTERFACE / SEND_ENCAP carry no parsed reply
 }
+bool XhciControlOutByToken(u64 token, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, const void* buf, u16 len)
+{
+    return XhciControlOut(XhciDeviceSlotId(token), bmRequestType, bRequest, wValue, wIndex, buf, len);
+}
 bool XhciConfigureBulkEndpoint(u8, u8, u16)
 {
     return true;
 }
+bool XhciConfigureBulkEndpointByToken(u64 token, u8 ep_addr, u16 max_packet)
+{
+    return XhciConfigureBulkEndpoint(XhciDeviceSlotId(token), ep_addr, max_packet);
+}
 u64 XhciBulkSubmit(u8, u8, u64, u32)
 {
     return 1; // nonzero fake TRB; only the (never-run) rx/tx paths call this
+}
+u64 XhciBulkSubmitByToken(u64 token, u8 ep_addr, u64 buf_phys, u32 len)
+{
+    return XhciBulkSubmit(XhciDeviceSlotId(token), ep_addr, buf_phys, len);
 }
 bool XhciBulkPoll(u8, u8, u64, u32* out_bytes, u64)
 {
     if (out_bytes != nullptr)
         *out_bytes = 0;
     return false;
+}
+bool XhciBulkPollByToken(u64 token, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us)
+{
+    return XhciBulkPoll(XhciDeviceSlotId(token), ep_addr, trb_phys, out_bytes, timeout_us);
+}
+bool XhciEndpointRecover(u8, u8, u64, XhciEndpointRecoverResult* out)
+{
+    if (out != nullptr)
+        *out = XhciEndpointRecoverResult{};
+    return false;
+}
+bool XhciEndpointRecoverByToken(u64 token, u8 ep_addr, u64 stuck_trb, XhciEndpointRecoverResult* out)
+{
+    return XhciEndpointRecover(XhciDeviceSlotId(token), ep_addr, stuck_trb, out);
 }
 u8 XhciFindDeviceByClass(u8, u8)
 {

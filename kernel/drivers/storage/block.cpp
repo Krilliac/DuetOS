@@ -241,6 +241,24 @@ bool IsRamBackedHandle(u32 handle)
     return IsRamBackedHandleLocked(handle);
 }
 
+void LogBlockRegistered(const BlockDesc& desc, u32 h, u32 gen)
+{
+    arch::SerialLineGuard line;
+    arch::SerialWrite("[block] registered name=");
+    arch::SerialWrite(desc.name ? desc.name : "(unnamed)");
+    arch::SerialWrite(" handle=");
+    arch::SerialWriteHex(h);
+    arch::SerialWrite(" gen=");
+    arch::SerialWriteHex(gen);
+    arch::SerialWrite(" sector_size=");
+    arch::SerialWriteHex(desc.sector_size);
+    arch::SerialWrite(" sector_count=");
+    arch::SerialWriteHex(desc.sector_count);
+    arch::SerialWrite(" writable=");
+    arch::SerialWrite(desc.ops->write != nullptr ? "yes" : "no");
+    arch::SerialWrite("\n");
+}
+
 } // namespace
 
 bool BlockDeviceIsRamBacked(u32 handle)
@@ -286,22 +304,7 @@ u32 BlockDeviceRegister(const BlockDesc& desc)
         return kBlockHandleInvalid;
     }
 
-    {
-        arch::SerialLineGuard line;
-        arch::SerialWrite("[block] registered name=");
-        arch::SerialWrite(desc.name ? desc.name : "(unnamed)");
-        arch::SerialWrite(" handle=");
-        arch::SerialWriteHex(h);
-        arch::SerialWrite(" gen=");
-        arch::SerialWriteHex(gen);
-        arch::SerialWrite(" sector_size=");
-        arch::SerialWriteHex(desc.sector_size);
-        arch::SerialWrite(" sector_count=");
-        arch::SerialWriteHex(desc.sector_count);
-        arch::SerialWrite(" writable=");
-        arch::SerialWrite(desc.ops->write != nullptr ? "yes" : "no");
-        arch::SerialWrite("\n");
-    }
+    LogBlockRegistered(desc, h, gen);
     return h;
 }
 
@@ -351,9 +354,7 @@ bool BlockDeviceUnregisterImpl(u32 handle, bool check_gen, u32 expected_generati
         ReleaseDeviceBounceIfUnused(dma_device);
 
     {
-#ifndef DUETOS_HOST_TEST
         arch::SerialLineGuard line;
-#endif
         arch::SerialWrite("[block] unregistered name=");
         arch::SerialWrite(name ? name : "(unnamed)");
         arch::SerialWrite(" handle=");
@@ -1695,24 +1696,7 @@ u32 PartitionBlockDeviceCreateImpl(const char* name, u32 parent_handle, bool che
     }
     if (out_child_generation != nullptr)
         *out_child_generation = gen;
-    {
-#ifndef DUETOS_HOST_TEST
-        arch::SerialLineGuard line_guard;
-#endif
-        arch::SerialWrite("[block] registered name=");
-        arch::SerialWrite(desc.name ? desc.name : "(unnamed)");
-        arch::SerialWrite(" handle=");
-        arch::SerialWriteHex(h);
-        arch::SerialWrite(" gen=");
-        arch::SerialWriteHex(gen);
-        arch::SerialWrite(" sector_size=");
-        arch::SerialWriteHex(desc.sector_size);
-        arch::SerialWrite(" sector_count=");
-        arch::SerialWriteHex(desc.sector_count);
-        arch::SerialWrite(" writable=");
-        arch::SerialWrite(desc.ops->write != nullptr ? "yes" : "no");
-        arch::SerialWrite("\n");
-    }
+    LogBlockRegistered(desc, h, gen);
     return h;
 }
 
