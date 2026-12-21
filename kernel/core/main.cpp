@@ -230,6 +230,7 @@
 #include "mm/zone.h"
 #include "ipc/handle_table.h"
 #include "ipc/iocp.h"
+#include "diag/boot_observe.h"
 #include "diag/event_trace.h"
 #include "diag/fault_inject.h"
 #include "diag/fault_react.h"
@@ -1042,6 +1043,13 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     SerialWrite("[boot] >>> SmokeProfileSleepAndExit\n");
     duetos::test::SmokeProfileSleepAndExit();
     SerialWrite("[boot] <<< SmokeProfileSleepAndExit (returned, profile=None path)\n");
+
+    // A smoke profile emits the report before its completion sentinel; a
+    // plain boot has no sentinel, so emit it here.
+    if (duetos::test::SmokeProfileGet() == duetos::test::SmokeProfile::None)
+    {
+        duetos::diag::BootReportEmit();
+    }
 
 #ifdef DUETOS_CRTRACE_SURVEY
     // Survey-mode dump. The shell-side `crtrace show` command also

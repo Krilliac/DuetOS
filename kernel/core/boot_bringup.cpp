@@ -333,6 +333,7 @@
 #include "ipc/handle_table.h"
 #include "ipc/iocp.h"
 #include "subsystems/win32/iocp_syscall.h"
+#include "diag/boot_observe.h"
 #include "diag/event_trace.h"
 #include "diag/fault_inject.h"
 #include "diag/fault_react.h"
@@ -5380,10 +5381,12 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
         duetos::drivers::video::ConsoleSetOrigin(16, 16);
         duetos::drivers::video::ConsoleSetColours(theme0.console_fg, 0x00000000);
         duetos::drivers::video::DesktopCompose(0x00000000, nullptr);
+        duetos::diag::BootMarkFirstCompose();
     }
     else
     {
         duetos::drivers::video::DesktopCompose(theme0.desktop_bg, nullptr);
+        duetos::diag::BootMarkFirstCompose();
         duetos::drivers::video::CursorInit(theme0.desktop_bg);
         if (demo_windows)
         {

@@ -38,6 +38,7 @@ constinit i32 g_last_entered = -1;         ///< For panic attribution.
 constinit u64 g_boot_first_ms = 0;         ///< First non-zero NowMs() seen (total basis).
 constinit bool g_suppressed = false;       ///< InitSelfTest plumbing window.
 constinit u32 g_stall_phase = kPhaseCount; ///< == kPhaseCount means disarmed.
+constinit u64 g_first_compose_tsc = 0;     ///< 0 == nothing composed yet.
 
 u64 NowMs()
 {
@@ -303,6 +304,14 @@ void BootWatchdogOnWedge()
     }
 }
 
+void BootMarkFirstCompose()
+{
+    if (g_first_compose_tsc == 0)
+    {
+        g_first_compose_tsc = arch::TscRead();
+    }
+}
+
 void BootReportEmit()
 {
     const u64 now = NowMs();
@@ -346,6 +355,11 @@ void BootReportEmit()
     const bool total_known = (now != 0 && g_boot_first_ms != 0);
     const u64 total_ms = total_known ? (now - g_boot_first_ms) : 0;
     const char* result_str = BootReportResultString(summary);
+    // Measured from the first phase's TSC: the compose happens before the
+    // clocksource is up, so there is no millisecond stamp for it.
+    const u64 first_tsc = g_slots[static_cast<u32>(core::Phase::Earlycon)].enter_tsc;
+    const bool compose_known = first_tsc != 0 && g_first_compose_tsc > first_tsc && time::TscCalibrated();
+    const u64 compose_ms = compose_known ? time::TscToNanos(g_first_compose_tsc - first_tsc) / 1'000'000 : 0;
 
     {
         arch::SerialLineGuard guard;
@@ -368,6 +382,12 @@ void BootReportEmit()
         arch::SerialWrite(" fail=");
         SerialWriteDec(summary.selftest_fail);
         arch::SerialWrite("\n");
+        if (compose_known)
+        {
+            arch::SerialWrite("[boot-report] first_compose_ms=");
+            SerialWriteDec(compose_ms);
+            arch::SerialWrite("\n");
+        }
         arch::SerialWrite("[boot-report] total_ms=");
         if (total_known)
         {

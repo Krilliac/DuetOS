@@ -216,10 +216,14 @@ of grepping a fragile multi-line signature list.
 [boot-report] begin
 [boot-report] phase=<name> dur_ms=<n|unknown>     (one per entered phase)
 [boot-report] selftests pass=<n> fail=<n>
+[boot-report] first_compose_ms=<n>             (from the first phase; omitted if unknown)
 [boot-report] total_ms=<n|unknown>
 [boot-report] result=pass|fail
 [boot-report] end
 ```
+
+A smoke profile prints the report just before its completion sentinel; a
+boot with no profile prints it once, after "All subsystems online".
 
 `fail` combines initcall-registry failures with `ProbeId::kBootSelftestFail` fires (including any out-of-band void `DUETOS_BOOT_SELFTEST(...)` or Pass-D umbrella failure), and `result=fail` emits whenever `fail > 0`.
 

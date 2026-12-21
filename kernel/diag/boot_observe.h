@@ -97,10 +97,16 @@ core::Phase BootPhaseCurrent();
 /// caller's wedge block is already one-shot).
 void BootWatchdogOnWedge();
 
+/// Record that the first frame of the desktop (or TTY console) has been
+/// composed; the report turns it into `first_compose_ms`. Later calls are
+/// ignored. Boot task only.
+void BootMarkFirstCompose();
+
 /// Emit the machine-readable `[boot-report]` block (one greppable
-/// key=value line per phase + totals + `result=pass|fail`). Call once,
-/// just before the smoke sentinel, after the existing fix-journal /
-/// translator summaries (which remain independently greppable).
+/// key=value line per phase + totals + `result=pass|fail`). Call once:
+/// under a smoke profile just before the completion sentinel, after the
+/// fix-journal / translator summaries (which remain independently
+/// greppable); on a plain boot when bring-up is complete.
 void BootReportEmit();
 
 /// Debug injection: when `phase` is next entered, `BootPhaseEnter`
