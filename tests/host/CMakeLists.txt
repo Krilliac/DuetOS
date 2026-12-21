@@ -11398,3 +11398,8 @@ target_link_libraries(test_auth_guest_record PRIVATE Threads::Threads)
 
 # boot-08: the boot cyclic self-test stops waiting once every test cyclic has fired (time/cyclic.h).
 add_host_test(cyclic_selftest_wait)
+
+# boot-06: the periodic KERNEL.THK flush writes only new causal records and never deletes the file first.
+add_host_test(selfthink_persist_flush)
+target_compile_definitions(test_selfthink_persist_flush PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_selfthink_persist_flush PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/diag/selfthink_persist.cpp")
