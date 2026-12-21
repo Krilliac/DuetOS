@@ -18,7 +18,7 @@
  *                 Calculator, Settings, SysMon, Help) + Recent/Open docs list.
  *   - Right rail: ABI filter chips (All / DUET / PE64 / ELF) + All Installed
  *                 Apps scrollable list with color-coded ABI badges.
- *   - Footer    : User badge (`nathan@duet`) + Lock / Restart / S3 Sleep /
+ *   - Footer    : User badge (the signed-in name) + Lock / Restart / S3 Sleep /
  *                 Shutdown power actions.
  *
  * Context: kernel renderer runs under CompositorLock; pure state is lock-free.
@@ -437,7 +437,7 @@ class AeroStartMenuState
         pending_action_ = {};
         if (user_label_[0] == '\0')
         {
-            detail::AeroStartCopyStr(user_label_, kAeroStartLabelCap, "nathan@duet");
+            detail::AeroStartCopyStr(user_label_, kAeroStartLabelCap, "user");
         }
 
         // Built-in DUET native apps (all ThemeRole entries + system utilities).
@@ -471,7 +471,7 @@ class AeroStartMenuState
         AddInstalledMenuApp("Linux ELF Shell", "elf linux bash io_uring", kAeroStartActionElfShell, kAeroStartAbiElf);
 
         // Default recent documents / paths.
-        AddRecentDoc("/duetfs/home/nathan", "/duetfs/home/nathan", kAeroStartAbiDuet);
+        AddRecentDoc("/duetfs/home", "/duetfs/home", kAeroStartAbiDuet);
         AddRecentDoc("theme.h", "/duetfs/projects/duetos/theme.h", kAeroStartAbiDuet);
         AddRecentDoc("Studio3D.exe", "APPS/STUDIO3D.EXE", kAeroStartAbiPe64);
         AddRecentDoc("wg0.conf", "/duetfs/etc/wg0.conf", kAeroStartAbiElf);
@@ -1083,6 +1083,5 @@ AeroStartAction AeroStartMenuTakePendingAction();
 /// with the take, under the compositor lock.
 bool AeroStartMenuNeedsRemoteLine();
 void AeroStartMenuRefreshUserApps();
-void AeroStartMenuSetUserLabel(const char* label);
 
 } // namespace duetos::drivers::video

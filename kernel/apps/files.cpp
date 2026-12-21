@@ -6499,16 +6499,16 @@ namespace
 //                   verb is meaningless without a row and vice versa.
 //              49 - CUT (FAT32 row). 48 / 49 exhaust the Files band.
 constinit duetos::drivers::video::MenuItem kFilesContextMenuItems[] = {
-    {"OPEN", 30, 0, nullptr, 0},          {"RENAME", 31, 0, nullptr, 0},     {"DELETE", 32, 0, nullptr, 0},
-    {"COPY", 48, 0, nullptr, 0},          {"CUT", 49, 0, nullptr, 0},        {"PROPERTIES", 33, 0, nullptr, 0},
-    {"NEW TEXT FILE", 35, 0, nullptr, 0}, {"NEW FOLDER", 36, 0, nullptr, 0}, {"REFRESH", 34, 0, nullptr, 0},
+    {"Open", 30, 0, nullptr, 0},          {"Rename\tF2", 31, 0, nullptr, 0},  {"Delete", 32, 0, nullptr, 0},
+    {"Copy\tCtrl+C", 48, 0, nullptr, 0},  {"Cut\tCtrl+X", 49, 0, nullptr, 0}, {"Properties", 33, 0, nullptr, 0},
+    {"New text file", 35, 0, nullptr, 0}, {"New folder", 36, 0, nullptr, 0},  {"Refresh", 34, 0, nullptr, 0},
 };
 // Disk view, right-click on empty space (opened with ctx == kFilesNoRow).
 constinit duetos::drivers::video::MenuItem kFilesBackgroundMenuItems[] = {
-    {"PASTE", 48, 0, nullptr, 0},
-    {"NEW TEXT FILE", 35, 0, nullptr, 0},
-    {"NEW FOLDER", 36, 0, nullptr, 0},
-    {"REFRESH", 34, 0, nullptr, 0},
+    {"Paste\tCtrl+V", 48, 0, nullptr, 0},
+    {"New text file", 35, 0, nullptr, 0},
+    {"New folder", 36, 0, nullptr, 0},
+    {"Refresh", 34, 0, nullptr, 0},
 };
 constexpr duetos::u32 kFilesBackgroundMenuItemsN =
     sizeof(kFilesBackgroundMenuItems) / sizeof(kFilesBackgroundMenuItems[0]);
@@ -6523,9 +6523,9 @@ constexpr duetos::u32 kFilesContextMenuItemsN = sizeof(kFilesContextMenuItems) /
 // menu, but each now has its own variant (below) so the per-row
 // verb set matches the per-mode semantics.
 constinit duetos::drivers::video::MenuItem kFilesGenericMenuItems[] = {
-    {"OPEN", 37, 0, nullptr, 0},
-    {"PROPERTIES", 38, 0, nullptr, 0},
-    {"REFRESH", 39, 0, nullptr, 0},
+    {"Open", 37, 0, nullptr, 0},
+    {"Properties", 38, 0, nullptr, 0},
+    {"Refresh", 39, 0, nullptr, 0},
 };
 constexpr duetos::u32 kFilesGenericMenuItemsN = sizeof(kFilesGenericMenuItems) / sizeof(kFilesGenericMenuItems[0]);
 
@@ -6537,8 +6537,8 @@ constexpr duetos::u32 kFilesGenericMenuItemsN = sizeof(kFilesGenericMenuItems) /
 // bytes via the existing FAT32 read path so a user can peek at a
 // binned screenshot / .txt without restoring first.
 constinit duetos::drivers::video::MenuItem kFilesTrashMenuItems[] = {
-    {"OPEN", 44, 0, nullptr, 0},       {"RESTORE", 45, 0, nullptr, 0}, {"DELETE FOREVER", 46, 0, nullptr, 0},
-    {"PROPERTIES", 38, 0, nullptr, 0}, {"REFRESH", 39, 0, nullptr, 0},
+    {"Open", 44, 0, nullptr, 0},       {"Restore", 45, 0, nullptr, 0}, {"Delete forever", 46, 0, nullptr, 0},
+    {"Properties", 38, 0, nullptr, 0}, {"Refresh", 39, 0, nullptr, 0},
 };
 constexpr duetos::u32 kFilesTrashMenuItemsN = sizeof(kFilesTrashMenuItems) / sizeof(kFilesTrashMenuItems[0]);
 
@@ -6546,10 +6546,10 @@ constexpr duetos::u32 kFilesTrashMenuItemsN = sizeof(kFilesTrashMenuItems) / siz
 // DELETE routes action 47 through the shared Y-confirmation + security-wall
 // path before invoking `fs::RamfsUnlink`.
 constinit duetos::drivers::video::MenuItem kFilesRamfsMenuItems[] = {
-    {"OPEN", 37, 0, nullptr, 0},
-    {"DELETE", 47, 0, nullptr, 0},
-    {"PROPERTIES", 38, 0, nullptr, 0},
-    {"REFRESH", 39, 0, nullptr, 0},
+    {"Open", 37, 0, nullptr, 0},
+    {"Delete", 47, 0, nullptr, 0},
+    {"Properties", 38, 0, nullptr, 0},
+    {"Refresh", 39, 0, nullptr, 0},
 };
 constexpr duetos::u32 kFilesRamfsMenuItemsN = sizeof(kFilesRamfsMenuItems) / sizeof(kFilesRamfsMenuItems[0]);
 
@@ -6557,10 +6557,10 @@ constexpr duetos::u32 kFilesRamfsMenuItemsN = sizeof(kFilesRamfsMenuItems) / siz
 // operators see the read-only boundary up front; direct dispatch still
 // enforces read-only refusal fail-closed.
 constinit duetos::drivers::video::MenuItem kFilesRamfsReadOnlyMenuItems[] = {
-    {"OPEN", 37, 0, nullptr, 0},
-    {"DELETE", 47, duetos::drivers::video::kMenuItemFlagDisabled, nullptr, 0},
-    {"PROPERTIES", 38, 0, nullptr, 0},
-    {"REFRESH", 39, 0, nullptr, 0},
+    {"Open", 37, 0, nullptr, 0},
+    {"Delete", 47, duetos::drivers::video::kMenuItemFlagDisabled, nullptr, 0},
+    {"Properties", 38, 0, nullptr, 0},
+    {"Refresh", 39, 0, nullptr, 0},
 };
 constexpr duetos::u32 kFilesRamfsReadOnlyMenuItemsN =
     sizeof(kFilesRamfsReadOnlyMenuItems) / sizeof(kFilesRamfsReadOnlyMenuItems[0]);

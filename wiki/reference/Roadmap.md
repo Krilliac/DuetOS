@@ -1430,3 +1430,11 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - **`displayd`:** revocable `DisplayMaster` hardware/compositor lease and transferable surface/input KObject kinds.
 - **`execd`:** sealed `SourceImage` and `LoadPlan` KObject kinds in `duet_kobject_type` plus replay-ledger commit wiring (`kernel/loader/execd_protocol.h` forbids inlining 18 KiB `LoadPlan` payloads over the 4 KiB endpoint frame cap).
 - **`serviced`:** authenticated `LifecycleBroker` manifest-snapshot, lifecycle-event, and reconciliation command ingress replacing the process-private `kDormantManifest` fixture.
+
+### Start menu and shell chrome follow-ups (fx-shell)
+
+- **File search.** "Files" in the Duet start menu (and the Quick Launcher) means the fixed `/duetfs/...` entries plus a typed `/path`; both open the Files app and toast the path (`QuickLaunchCommand::OpenPath` in `kernel/core/boot_tasks.cpp`), they do not navigate to it and no file names are indexed. Needs a name index built off the compositor lock and an `OpenPath` that hands the path to Files.
+- **Recently used and pinned apps are not persisted or editable.** The recent list (`DuetStartMenuState::NoteLaunched`) lives for one boot; the pinned set is the fixed `kAeroStartPinnedApps`. Persist both in `SESSION.CFG` and add a pin / unpin gesture.
+- **`RenderFpsSample` (`kernel/drivers/video/render_stats.{h,cpp}`) has no kernel caller** since the dock pill and the Kernel gadget stopped showing a frame rate; only `tests/host/test_render_stats.cpp` uses it. Give it a diagnostic home (Task Manager > Performance, or a `gfx stats` rate line with a per-caller window) or remove it with its test.
+- **Switch to TTY has no pointer path.** The classic Start menu's SYSTEM submenu carried it; it is Ctrl+Alt+T only now.
+- **Aero start menu still has its own app list and executor** (`AeroStartMenuState`, `ExecuteAeroStartAction`) beside the Quick Launcher catalog the Duet start menu uses; its "Recent & open" section lists hidden boot-time app windows as open. Move it onto `QuickLauncherCoreState` too.

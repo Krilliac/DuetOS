@@ -141,8 +141,8 @@ struct QuickLauncherCatalogSpec
 };
 
 // Built-in applications, Settings sub-panels, viewers, and desktop utilities
-// (32 entries, covering all 18 ThemeRole apps, 4 bespoke viewers, 6 Settings
-// sub-panels, and 4 interactive desktop applets).
+// (33 entries, covering all 18 ThemeRole apps, 4 bespoke viewers, 6 Settings
+// sub-panels, 4 interactive desktop applets, and the on-screen keyboard).
 inline constexpr QuickLauncherCatalogSpec kQuickLaunchBuiltInApps[] = {
     {"Calculator", "Built-in App", "calc math arithmetic numbers", QuickLaunchCommand::OpenRoleApp, 0U, 100U},
     {"Notepad", "Built-in App", "notes text editor write memo", QuickLaunchCommand::OpenRoleApp, 1U, 101U},
@@ -192,6 +192,12 @@ inline constexpr QuickLauncherCatalogSpec kQuickLaunchBuiltInApps[] = {
      0U},
     {"Calendar Popup", "Desktop Applet", "today month date quick glance", QuickLaunchCommand::ToggleCalendarPopup, 0U,
      0U},
+    // 51 = core::kMenuActionToggleOsk (menu_dispatch.h); this header is
+    // freestanding, so the id is repeated here. Listed as an app so the
+    // start menu's app list reaches it with a pointer alone: someone who
+    // needs an on-screen keyboard cannot type its name to find it.
+    {"On-Screen Keyboard", "Accessibility", "osk touch virtual keys type a11y",
+     QuickLaunchCommand::DispatchMenuActionId, 51U, 51U},
 };
 
 // Quick system actions exposed in the command palette.

@@ -150,6 +150,12 @@ bool WindowIsVisible(WindowHandle)
     return false;
 }
 void StartMenuAppsAppendTo(MenuItem*, u32*, u32) {}
+// The Duet start menu skips a hidden window that is a native app's (it
+// lists the app instead). No window is registered here.
+bool ThemeRoleForWindow(WindowHandle, ThemeRole*)
+{
+    return false;
+}
 void FramebufferDropSnapshot() {}
 // MenuOpen keeps a popup between the top strip and the taskbar reserve.
 // The default desktop: no top strip, a 36 px island plus its inset.
