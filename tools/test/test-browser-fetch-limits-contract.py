@@ -33,6 +33,15 @@ def body(src: str, signature: str) -> str:
     return src[start : src.index("\n}", start) + 2]
 
 
+def function_bodies(src: str) -> dict[str, str]:
+    """name -> text (comments stripped) of every function defined at column 0."""
+    src = re.sub(r"//[^\n]*", "", src)
+    out: dict[str, str] = {}
+    for m in re.finditer(r"^[A-Za-z_][\w:<>*& ]*?[ *&](\w+)\([^;{}]*\)\n\{\n.*?^\}", src, re.M | re.S):
+        out[m.group(1)] = out.get(m.group(1), "") + m.group(0)
+    return out
+
+
 BROWSER = read("kernel/apps/browser.cpp")
 TLS = read("kernel/net/tls_socket.cpp")
 REVOCATION = read("kernel/net/tls_revocation_net.cpp")
@@ -40,8 +49,25 @@ REVOCATION = read("kernel/net/tls_revocation_net.cpp")
 
 class BrowserFetchLimits(unittest.TestCase):
     def test_every_network_entry_point_arms_the_guard(self) -> None:
-        for fn in ("void DoFetch(", "FetchStatus FetchUrl(", "bool PrivFetchTransport("):
-            self.assertIn("FetchGuardScope", body(BROWSER, fn), fn)
+        self.assertIn("FetchGuardScope", body(BROWSER, "void DoFetch("))
+        # Every function that resolves a name or opens a connection arms the
+        # guard, or is used only by functions that do (connect hooks).
+        functions = function_bodies(BROWSER)
+        self.assertGreater(len(functions), 200)
+        pending = {"ResolveHost", "OpenTransport"}
+        armed: set[str] = set()
+        seen: set[str] = set()
+        while pending:
+            callee = pending.pop()
+            seen.add(callee)
+            users = {n for n, b in functions.items() if n != callee and re.search(rf"\b{callee}\b", b)}
+            self.assertTrue(users, f"{callee} opens the network and nothing guarded uses it")
+            for user in users - seen:
+                if "FetchGuardScope" in functions[user]:
+                    armed.add(user)
+                else:
+                    pending.add(user)
+        self.assertLessEqual({"FetchUrl", "PrivFetchTransport", "BrowserRemoteLlmTransport"}, armed)
 
     def test_reads_and_dns_poll_the_guard(self) -> None:
         self.assertIn("BrowserFetchInterrupted", body(BROWSER, "i64 PlainTransportRead("))

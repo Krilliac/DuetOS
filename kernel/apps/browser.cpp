@@ -977,7 +977,6 @@ void DoFetch(const char* url);
 void RescanBookmarks();
 void SaveBookmarks();
 bool TryParseDottedQuad(const char* host, net::Ipv4Address* out);
-void ResolveUrl(const char* base, const char* ref, char* out, u32 cap);
 void BuildLinkRects(const char* page_url);
 void StartFetch(const char* url);
 void StartFetchFromPage(const char* url, const char* initiator_url);
