@@ -38,8 +38,9 @@ size_t print_hex(unsigned long v, unsigned width);
 size_t println(const char* s);
 
 /* `printf`-style helper covering the format-specifier subset
- * v0 native apps need: `%s`, `%c`, `%d`, `%ld`, `%u`, `%lu`,
+ * v0 native apps need: `%s`, `%c`, `%d`, `%ld` (signed decimal),
+ * `%u` / `%lu` -- unsigned decimal (full 64-bit range for `%lu`),
  * `%x`, `%lx`, `%p`, `%%`. No width specifiers, no precision,
- * no floating point — those are deferred. Returns total bytes
+ * no floating point -- those are deferred. Returns total bytes
  * written. */
 size_t print_fmt(const char* fmt, ...);

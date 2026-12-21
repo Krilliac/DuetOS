@@ -55,6 +55,7 @@
 // same helper lives at `wiki/tooling/Native-Apps.md`.
 #include "generated_hello_native_native.h"
 #include "generated_duet-pkg_native.h"
+#include "generated_duet_pkg_fixture.h"
 #include "generated_nat_calc_native.h"
 #include "generated_nat_sysinfo_native.h"
 #include "generated_netd_native.h"
@@ -671,6 +672,14 @@ constinit RamfsNode k_trusted_bin_nat_sysinfo = {
     .file_size = generated::kBinNatSysinfoBytes_len,
 };
 
+constinit RamfsNode k_trusted_bin_duet_pkg_fixture = {
+    .name = "duet-pkg-fixture.toml",
+    .type = RamfsNodeType::kFile,
+    .children = nullptr,
+    .file_bytes = generated::kBinDuetPkgFixtureBytes,
+    .file_size = generated::kBinDuetPkgFixtureBytes_len,
+};
+
 constinit RamfsNode k_trusted_bin_interop_elf_producer = {
     .name = "interop_elf_producer",
     .type = RamfsNodeType::kFile,
@@ -717,6 +726,7 @@ constinit const RamfsNode* const k_trusted_bin_children[] = {
     &k_trusted_bin_hello_native,
     &k_trusted_bin_nat_calc,
     &k_trusted_bin_nat_sysinfo,
+    &k_trusted_bin_duet_pkg_fixture,
     &k_trusted_bin_interop_elf_producer,
     &k_trusted_bin_interop_pe_consumer,
     &k_trusted_bin_interop_pe_producer,

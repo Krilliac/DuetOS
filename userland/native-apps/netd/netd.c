@@ -20,10 +20,12 @@
  * one thread. With no client connected netd parks in a blocking
  * accept(), so an idle daemon costs nothing. With at least one client
  * it polls readiness (SYS_SOCKET_OP POLL_EVENTS, the same FD_* probe
- * ws2_32's WSAEnumNetworkEvents uses) for the listener and every client
- * and only issues a call the probe says will not block: accept() on
- * FD_ACCEPT, recv() on FD_READ, send() on FD_WRITE (the kernel's stream
- * send returns after the first partial push once any space is free).
+ * ws2_32's WSAEnumNetworkEvents uses) for the listener and every client:
+ * when FD_ACCEPT is set it calls non-blocking duet_accept_nb() (over
+ * kSockOpAcceptFlags), so a peer that resets between poll and accept
+ * returns -EAGAIN and never stalls live clients; recv() runs on FD_READ
+ * and send() on FD_WRITE (the kernel's stream send returns after the
+ * first partial push once any space is free).
  * A peer that has half-closed (FD_CLOSE, which hides FD_WRITE) still
  * gets the echo it is owed while the send provably cannot block (see
  * NETD_HALF_CLOSE_SEND_BUDGET in netd_serve_policy.h). A pass with no
@@ -67,26 +69,6 @@
 #define NETD_STR(x) NETD_STR2(x)
 
 static const char kBanner[] = "DuetOS netd ready\n";
-
-static void* AllocateWritableStorage(uint64_t bytes)
-{
-    uint64_t out_base = 0;
-    long status;
-
-    /* Client state cannot live in the native app image's R+X PT_LOAD, and
-     * the native stack is small; SYS_VM_ALLOCATE is cap-free for the
-     * current process and returns a RW+NX mapping. */
-    __asm__ volatile("mov %[allocation_type], %%r10\n\t"
-                     "mov %[protect], %%r8\n\t"
-                     "mov %[out_base], %%r9\n\t"
-                     "int $0x80"
-                     : "=a"(status)
-                     : [syscall_number] "a"((long)DUET_SYS_VM_ALLOCATE), [process_handle] "D"(-1L), [base_hint] "S"(0L),
-                       [byte_count] "d"((long)bytes), [allocation_type] "r"(0x3000L), [protect] "r"(0x04L),
-                       [out_base] "r"((long)(uintptr_t)&out_base)
-                     : "r10", "r8", "r9", "rcx", "r11", "memory");
-    return status == 0 && out_base != 0 ? (void*)(uintptr_t)out_base : (void*)0;
-}
 
 static uint64_t NowNs(void)
 {
@@ -185,7 +167,8 @@ static int ServiceClient(NetdClient* client, uint64_t now)
 
 int main(void)
 {
-    NetdClient* clients = (NetdClient*)AllocateWritableStorage(sizeof(NetdClient) * NETD_MAX_CLIENTS);
+    /* Mutable state cannot live in the native image's single R+X PT_LOAD. */
+    NetdClient* clients = (NetdClient*)duet_vm_alloc_rw(sizeof(NetdClient) * NETD_MAX_CLIENTS);
     if (clients == (NetdClient*)0)
     {
         puts_str("[netd] FAIL client-table allocation\n");
@@ -232,18 +215,16 @@ int main(void)
             active += clients[i].sock >= 0 ? 1 : 0;
 
         int progressed = 0;
-        if (active == 0 || (PollEvents(s) & NETD_FD_ACCEPT) != 0)
+        const int block_accept = NetdAcceptShouldBlock(active);
+        if (block_accept || (PollEvents(s) & NETD_FD_ACCEPT) != 0)
         {
-            /* With no client this blocks (cheap park). Otherwise the probe
-             * saw a pending connection, so this normally returns at once. */
-            // GAP: the native ABI has no non-blocking accept. If the only
-            // pending wire-TCP connection is reset between the probe and this
-            // call, accept parks until the next connection arrives and the
-            // connected clients go unserved meanwhile — revisit when the
-            // native socket ABI gains a non-blocking accept (the kernel has
-            // SocketAcceptNonblocking; no SYS_SOCKET_OP reaches it).
-            const int c = duet_accept(s, 0, 0);
-            if (c < 0)
+            /* With no active client, park cheaply in blocking accept; with
+             * active clients, use non-blocking accept so a peer reset between
+             * FD_ACCEPT and accept returns -DUET_EAGAIN instead of stalling
+             * existing clients. */
+            const long acc = block_accept ? (long)duet_accept(s, 0, 0) : (long)duet_accept_nb(s, 0, 0);
+            const NetdAcceptOutcome outcome = NetdClassifyAccept(acc, !block_accept);
+            if (outcome == NETD_ACCEPT_FATAL)
             {
                 /* Listener torn down or a fatal accept error: bail so the
                  * Always policy can respawn us from a clean state. */
@@ -254,8 +235,11 @@ int main(void)
                 duet_sock_close(s);
                 return 5;
             }
-            (void)AdoptClient(clients, c, NowNs());
-            progressed = 1;
+            if (outcome == NETD_ACCEPT_ADOPT)
+            {
+                (void)AdoptClient(clients, (int)acc, NowNs());
+                progressed = 1;
+            }
         }
 
         const uint64_t now = NowNs();

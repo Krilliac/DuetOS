@@ -6,24 +6,6 @@
 
 #include <stdint.h>
 
-static void* AllocateWritableStorage(uint64_t bytes)
-{
-    uint64_t out_base = 0;
-    long status;
-
-    /* Engine state cannot live in the native app image's R+X PT_LOAD. */
-    __asm__ volatile("mov %[allocation_type], %%r10\n\t"
-                     "mov %[protect], %%r8\n\t"
-                     "mov %[out_base], %%r9\n\t"
-                     "int $0x80"
-                     : "=a"(status)
-                     : [syscall_number] "a"((long)DUET_SYS_VM_ALLOCATE), [process_handle] "D"(-1L), [base_hint] "S"(0L),
-                       [byte_count] "d"((long)bytes), [allocation_type] "r"(0x3000L), [protect] "r"(0x04L),
-                       [out_base] "r"((long)(uintptr_t)&out_base)
-                     : "r10", "r8", "r9", "rcx", "r11", "memory");
-    return status == 0 && out_base != 0 ? (void*)(uintptr_t)out_base : (void*)0;
-}
-
 static int InitializeDormantEngine(DisplaydEngine* engine)
 {
     DisplaydEngineInstanceIdentity instance = {0};
@@ -52,30 +34,32 @@ static int InitializeDormantEngine(DisplaydEngine* engine)
 
 static void ParkWithoutEndpoint(void)
 {
-    static const char kBlocked[] = "[displayd] dormant: DisplayMaster/ServiceEndpoint ingress unavailable\n";
+    static const char kBlocked[] =
+        "[displayd] dormant: DisplayMaster lease and surface/input KObject transfer unavailable\n";
     (void)write(STDERR_FILENO, kBlocked, sizeof(kBlocked) - 1U);
 
-    /*
-     * STUB: the native ABI cannot receive an authenticated endpoint channel,
-     * transferred surfaces/input, or the revocable DisplayMaster lease yet.
-     */
+    // STUB: SYS_SERVICE_ENDPOINT_OP (243) exists, but the native ABI has no
+    // revocable DisplayMaster lease or surface/input KObject transfer yet.
+    // Keep displayd parked DORMANT until those kernel surfaces exist.
     for (;;)
         duet_sleep_ms(1000UL);
 }
 
 int main(void)
 {
-    DisplaydEngine* engine = (DisplaydEngine*)AllocateWritableStorage(sizeof(DisplaydEngine));
+    /* Mutable state cannot live in the native image's single R+X PT_LOAD. */
+    DisplaydEngine* engine = (DisplaydEngine*)duet_vm_alloc_rw(sizeof(DisplaydEngine));
 
     if (engine == (DisplaydEngine*)0 || !InitializeDormantEngine(engine))
         return 72;
 
     /*
-     * DP-23: the engine initialized and is healthy, but the DisplayMaster
-     * lease and ServiceEndpoint ingress displayd needs does not exist yet, so
-     * this process serves nothing. Declare DORMANT, never READY:
-     * dependents may start (start order), but Connect is refused until a
-     * real endpoint can serve and MARK_READY is earned.
+     * DP-23: the engine initialized and is healthy, and SYS_SERVICE_ENDPOINT_OP
+     * (243) exists, but the revocable DisplayMaster lease and surface/input
+     * KObject transfer displayd needs do not exist yet, so this process serves
+     * nothing. Declare DORMANT, never READY: dependents may start (start
+     * order), but Connect is refused until a real endpoint can serve and
+     * MARK_READY is earned.
      */
     (void)duet_service_mark_dormant(DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE);
 

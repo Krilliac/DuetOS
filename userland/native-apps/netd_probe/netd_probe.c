@@ -52,6 +52,7 @@
 #include "stdio.h"
 
 #define PROBE_PORT 7777
+#define PROBE_NB_ACCEPT_PORT 7781
 #define PROBE_TOKEN "PROBE-PING"
 #define PROBE_TOKEN_LEN 10
 #define CONNECT_TRIES 50
@@ -143,6 +144,76 @@ static int fail(int idle, int s, const char* msg, int code)
     return code;
 }
 
+/* Exercise kSockOpAcceptFlags (DUET_SOCK_ACCEPT_NONBLOCK) directly on a
+ * loopback listener: unknown flag bits -> -EINVAL, empty listener -> -EAGAIN,
+ * queued loopback connect -> accepted sock >= 0, drained listener -> -EAGAIN.
+ * Runs after `s` closes and before the 30 s idle-timeout wait so total live
+ * loopback pipes stay at <= 4 (well under kPipePoolPerOwnerCap = 8). */
+static int ProbeNonblockingAccept(void)
+{
+    const int ls = duet_socket(DUET_AF_INET, DUET_SOCK_STREAM);
+    if (ls < 0)
+    {
+        puts_str("[netd-probe] FAIL nonblocking-accept (socket)\n");
+        return 20;
+    }
+
+    struct duet_sockaddr_in la;
+    duet_sockaddr_in_loopback(&la, PROBE_NB_ACCEPT_PORT);
+    if (duet_bind(ls, &la, (int)sizeof(la)) != 0 || duet_listen(ls, 2) != 0)
+    {
+        puts_str("[netd-probe] FAIL nonblocking-accept (bind/listen)\n");
+        duet_sock_close(ls);
+        return 21;
+    }
+
+    if (duet_socket_op(DUET_SOCKOP_ACCEPT_FLAGS, ls, 0, 0, 0x2, 0) != -DUET_EINVAL)
+    {
+        puts_str("[netd-probe] FAIL nonblocking-accept (unknown flags accepted)\n");
+        duet_sock_close(ls);
+        return 22;
+    }
+
+    if (duet_accept_nb(ls, 0, 0) != -DUET_EAGAIN)
+    {
+        puts_str("[netd-probe] FAIL nonblocking-accept (empty listener did not return EAGAIN)\n");
+        duet_sock_close(ls);
+        return 23;
+    }
+
+    const int cli = duet_socket(DUET_AF_INET, DUET_SOCK_STREAM);
+    if (cli < 0 || duet_connect(cli, &la, (int)sizeof(la)) != 0)
+    {
+        puts_str("[netd-probe] FAIL nonblocking-accept (loopback connect)\n");
+        if (cli >= 0)
+            duet_sock_close(cli);
+        duet_sock_close(ls);
+        return 24;
+    }
+
+    const int acc = duet_accept_nb(ls, 0, 0);
+    if (acc < 0)
+    {
+        puts_str("[netd-probe] FAIL nonblocking-accept (queued peer not accepted)\n");
+        duet_sock_close(cli);
+        duet_sock_close(ls);
+        return 25;
+    }
+
+    const int again = duet_accept_nb(ls, 0, 0);
+    duet_sock_close(acc);
+    duet_sock_close(cli);
+    duet_sock_close(ls);
+    if (again != -DUET_EAGAIN)
+    {
+        puts_str("[netd-probe] FAIL nonblocking-accept (drained listener did not return EAGAIN)\n");
+        return 26;
+    }
+
+    puts_str("[netd-probe] PASS (nonblocking-accept)\n");
+    return 0;
+}
+
 int main(void)
 {
     struct duet_sockaddr_in dst;
@@ -184,6 +255,13 @@ int main(void)
 
     puts_str("[netd-probe] PASS (banner + echo round-trip)\n");
     duet_sock_close(s);
+
+    const int nb_rc = ProbeNonblockingAccept();
+    if (nb_rc != 0)
+    {
+        duet_sock_close(idle);
+        return nb_rc;
+    }
 
     /* Idle timeout: drain the silent client's banner, then netd must close
      * it on its own (recv returns EOF) within the budget. */

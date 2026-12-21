@@ -164,6 +164,86 @@ unsigned long duet_file_open(const char* path)
     return (rv <= 0) ? 0UL : (unsigned long)rv;
 }
 
+unsigned long duet_file_create(const char* path)
+{
+    if (path == NULL)
+        return 0UL;
+    const size_t len = strlen(path);
+    if (len == 0)
+        return 0UL;
+    long rv;
+    __asm__ volatile("mov %[init_len], %%r10\n\t"
+                     "int $0x80"
+                     : "=a"(rv)
+                     : "a"((long)DUET_SYS_FILE_CREATE), "D"(path), "S"((long)len), "d"(0L), [init_len] "r"(0L)
+                     : "r10", "rcx", "r11", "memory");
+    return (rv <= 0) ? 0UL : (unsigned long)rv;
+}
+
+int duet_file_unlink(const char* path)
+{
+    if (path == NULL)
+        return -1;
+    const size_t len = strlen(path);
+    if (len == 0)
+        return -1;
+    long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long)DUET_SYS_FILE_UNLINK), "D"(path), "S"((long)len)
+                     : "rcx", "r11", "memory");
+    return rv == 0 ? 0 : -1;
+}
+
+int duet_file_rename(const char* src, const char* dst)
+{
+    if (src == NULL || dst == NULL)
+        return -1;
+    const size_t src_len = strlen(src);
+    const size_t dst_len = strlen(dst);
+    if (src_len == 0 || dst_len == 0)
+        return -1;
+    long rv;
+    __asm__ volatile("mov %[dst_len], %%r10\n\t"
+                     "int $0x80"
+                     : "=a"(rv)
+                     : "a"((long)DUET_SYS_FILE_RENAME), "D"(src), "S"((long)src_len),
+                       "d"(dst), [dst_len] "r"((long)dst_len)
+                     : "r10", "rcx", "r11", "memory");
+    return rv == 0 ? 0 : -1;
+}
+
+void* duet_vm_alloc_rw(unsigned long bytes)
+{
+    unsigned long out_base = 0;
+    long status;
+
+    __asm__ volatile("mov %[allocation_type], %%r10\n\t"
+                     "mov %[protect], %%r8\n\t"
+                     "mov %[out_base], %%r9\n\t"
+                     "int $0x80"
+                     : "=a"(status)
+                     : [syscall_number] "a"((long)DUET_SYS_VM_ALLOCATE), [process_handle] "D"(-1L), [base_hint] "S"(0L),
+                       [byte_count] "d"((long)bytes), [allocation_type] "r"(0x3000L), [protect] "r"(0x04L),
+                       [out_base] "r"((long)(uintptr_t)&out_base)
+                     : "r10", "r8", "r9", "rcx", "r11", "memory");
+    return (status == 0 && out_base != 0) ? (void*)(uintptr_t)out_base : (void*)0;
+}
+
+int duet_vm_free(void* base, unsigned long bytes)
+{
+    if (base == NULL)
+        return -1;
+    long status;
+    __asm__ volatile("mov %[free_type], %%r10\n\t"
+                     "int $0x80"
+                     : "=a"(status)
+                     : "a"((long)DUET_SYS_VM_FREE), "D"(-1L), "S"((long)(uintptr_t)base),
+                       "d"((long)bytes), [free_type] "r"(0x8000L)
+                     : "r10", "rcx", "r11", "memory");
+    return status == 0 ? 0 : -1;
+}
+
 long duet_pty_ioctl(unsigned long handle, unsigned long request, void* arg, size_t arg_len)
 {
     long rv;

@@ -3298,6 +3298,40 @@ void SyscallDispatch(arch::TrapFrame* frame)
             rv = static_cast<i64>(accepted);
             break;
         }
+        case kSockOpAcceptFlags:
+        {
+            const u64 accept_flags = frame->r8;
+            if ((accept_flags & ~kSockAcceptNonblock) != 0)
+            {
+                rv = -22;
+                break;
+            }
+            const bool nonblocking = (accept_flags & kSockAcceptNonblock) != 0;
+            const ::duetos::net::SocketOwnedPin owned(static_cast<u32>(frame->rsi), caller_pid);
+            if (!owned)
+            {
+                rv = kSockEbadf;
+                break;
+            }
+            const u32 listen_idx = owned.index();
+            const bool is_v6 = (::duetos::net::SocketFamilyOf(listen_idx) == ::duetos::net::kSocketDomainInet6);
+            ParsedSockaddr peer{};
+            peer.is_v6 = is_v6;
+            const i32 accepted =
+                nonblocking ? (is_v6 ? ::duetos::net::SocketAcceptNonblockingV6(listen_idx, &peer.ip6, &peer.port)
+                                     : ::duetos::net::SocketAcceptNonblocking(listen_idx, &peer.ip4, &peer.port))
+                            : (is_v6 ? ::duetos::net::SocketAcceptV6(listen_idx, &peer.ip6, &peer.port)
+                                     : ::duetos::net::SocketAccept(listen_idx, &peer.ip4, &peer.port));
+            if (accepted < 0)
+            {
+                rv = (nonblocking && accepted == -11) ? -11 : -22;
+                break;
+            }
+            ::duetos::net::SocketSetOwner(static_cast<u32>(accepted), caller_pid);
+            (void)write_sa(frame->rdx, frame->r10, peer);
+            rv = static_cast<i64>(accepted);
+            break;
+        }
         case kSockOpSendto:
         {
             // An IP datagram socket may send more than one frame's payload (the stack fragments it);

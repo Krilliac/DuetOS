@@ -1,0 +1,101 @@
+/* Hosted test for userland/libc/src/stdio.c number formatting.
+ * stdio.c is linked from object library duet_libc_stdio_host, compiled with
+ * -Dwrite=duet_stdio_host_write so its output lands in g_out instead of host
+ * stdout. */
+#include <limits.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/types.h>
+
+/* Must match userland/libc/include/stdio.h. */
+size_t print_fmt(const char* fmt, ...);
+size_t print_int(long v);
+ssize_t duet_stdio_host_write(int fd, const void* buf, size_t len);
+
+static char g_out[256];
+static size_t g_len;
+static size_t g_cap = sizeof(g_out) - 1u;
+static int g_failures;
+
+ssize_t duet_stdio_host_write(int fd, const void* buf, size_t len)
+{
+    if (fd != 1 || g_len + len > g_cap)
+        return -1;
+    memcpy(g_out + g_len, buf, len);
+    g_len += len;
+    g_out[g_len] = '\0';
+    return (ssize_t)len;
+}
+
+static void reset(void)
+{
+    g_len = 0;
+    g_cap = sizeof(g_out) - 1u;
+    g_out[0] = '\0';
+}
+
+static void expect(const char* what, size_t ret, const char* want)
+{
+    if (strcmp(g_out, want) != 0 || ret != strlen(want))
+    {
+        fprintf(stderr, "FAIL %s: got [%s] (ret %zu), want [%s]\n", what, g_out, ret, want);
+        ++g_failures;
+    }
+}
+
+int main(void)
+{
+    size_t r;
+
+    reset();
+    r = print_fmt("%lu", ULONG_MAX);
+    expect("%lu ULONG_MAX", r, "18446744073709551615");
+
+    reset();
+    r = print_fmt("%lu", 1ul << 63);
+    expect("%lu 2^63", r, "9223372036854775808");
+
+    reset();
+    r = print_fmt("n=%lu!", ULONG_MAX);
+    expect("mixed literal + %lu", r, "n=18446744073709551615!");
+
+    reset();
+    r = print_fmt("%u", 4294967295u);
+    expect("%u UINT_MAX", r, "4294967295");
+
+    reset();
+    r = print_fmt("%lu", 0ul);
+    expect("%lu 0", r, "0");
+
+    reset();
+    r = print_fmt("%ld", LONG_MIN);
+    expect("%ld LONG_MIN", r, "-9223372036854775808");
+
+    reset();
+    r = print_fmt("%d", -42);
+    expect("%d -42", r, "-42");
+
+    reset();
+    r = print_int(LONG_MIN);
+    expect("print_int LONG_MIN", r, "-9223372036854775808");
+
+    reset();
+    r = print_int(0);
+    expect("print_int 0", r, "0");
+
+    /* Regression guard on %lx / %x path after unsigned helper split. */
+    reset();
+    r = print_fmt("%lx", ULONG_MAX);
+    expect("%lx ULONG_MAX", r, "ffffffffffffffff");
+
+    /* Failed write must not be counted in print_fmt's returned byte total. */
+    reset();
+    g_cap = 2u;
+    r = print_fmt("ab%lu", ULONG_MAX);
+    expect("write failure excluded", r, "ab");
+
+    if (g_failures == 0)
+        printf("[libc-stdio-fmt] PASS\n");
+    return g_failures == 0 ? 0 : 1;
+}

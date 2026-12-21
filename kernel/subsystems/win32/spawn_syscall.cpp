@@ -27,6 +27,7 @@
 #include "fs/disk_path_policy.h"
 #include "fs/fat32.h"
 #include "fs/file_route.h"
+#include "fs/ramfs.h"
 #include "fs/vfs.h"
 #include "ipc/pipe_pool.h"
 #include "loader/elf_loader.h"
@@ -226,13 +227,18 @@ void ApplyLeastPrivilegeIfRequested(u64 flags, ::duetos::core::CapSet* caps, ::d
 {
     if ((flags & kProcessSpawnFlagLeastPriv) == 0)
         return;
-    ::duetos::core::CapSet allowed = ::duetos::core::CapSetEmpty();
-    ::duetos::core::CapSetAdd(allowed, ::duetos::core::kCapSerialConsole);
-    ::duetos::core::CapSetAdd(allowed, ::duetos::core::kCapFsRead);
-    ::duetos::core::CapSetAdd(allowed, ::duetos::core::kCapFsWrite);
-    ::duetos::core::CapSetAdd(allowed, ::duetos::core::kCapSpawnThread);
+    // Match the kernel's canonical untrusted disk-launch profile (SEC-008,
+    // db:s66:00): withhold kCapFsWrite as well as kCapDebug/kCapDiag/kCapNet.
+    const ::duetos::core::CapSet allowed = ::duetos::core::CapSetUserLaunch();
     caps->bits &= allowed.bits;
     ceiling->bits &= allowed.bits;
+}
+
+const fs::RamfsNode* SelectLeastPrivilegeChildRoot(u64 flags, const fs::RamfsNode* caller_root)
+{
+    if ((flags & kProcessSpawnFlagLeastPriv) != 0)
+        return fs::RamfsSandboxRoot();
+    return caller_root;
 }
 
 u64 SpawnDetectedExecutable(const char* name, const char* raw_path, const u8* bytes, u64 file_len, i32 fmt, u64 flags,
@@ -389,6 +395,7 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
     char namebuf[32];
     const char* name = LeafName(path, namebuf);
 
+    const fs::RamfsNode* const child_root = SelectLeastPrivilegeChildRoot(flags, caller->root);
     u64 file_len = 0;
     u8* bytes = ReadFileToHeap(caller->root, path, file_len);
     u64 pid = 0;
@@ -403,7 +410,7 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
             return -1;
         }
         fmt = 1;
-        pid = core::SpawnPeFromFat32(name, origin_vol, origin_rest, child_caps, caller->root, child_frame_budget,
+        pid = core::SpawnPeFromFat32(name, origin_vol, origin_rest, child_caps, child_root, child_frame_budget,
                                      child_tick_budget, child_ceiling, nullptr, nullptr, opt_cmdline, nullptr);
     }
     else
@@ -414,7 +421,7 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
             mm::KFree(bytes);
             return -1;
         }
-        pid = SpawnDetectedExecutable(name, path, bytes, file_len, fmt, flags, child_caps, child_ceiling, caller->root,
+        pid = SpawnDetectedExecutable(name, path, bytes, file_len, fmt, flags, child_caps, child_ceiling, child_root,
                                       child_frame_budget, child_tick_budget, origin_vol, origin_rest, nullptr, nullptr,
                                       opt_cmdline, nullptr);
         mm::KFree(bytes);
@@ -732,6 +739,7 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
     const ::duetos::core::SpawnPrepareCallback prepare = need_prepare ? &PrepareChildStdio : nullptr;
     void* const prepare_arg = need_prepare ? static_cast<void*>(&prepare_context) : nullptr;
 
+    const fs::RamfsNode* const child_root = SelectLeastPrivilegeChildRoot(flags, caller->root);
     u64 file_len = 0;
     u8* bytes = ReadFileToHeap(caller->root, path, file_len);
     u64 pid = 0;
@@ -745,7 +753,7 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
             arch::SerialWrite("\"\n");
             return -1;
         }
-        pid = ::duetos::core::SpawnPeFromFat32(name, origin_vol, origin_rest, child_caps, caller->root,
+        pid = ::duetos::core::SpawnPeFromFat32(name, origin_vol, origin_rest, child_caps, child_root,
                                                child_frame_budget, child_tick_budget, child_ceiling, prepare,
                                                prepare_arg, opt_cmdline, &primary_tid);
     }
@@ -757,7 +765,7 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
             ::duetos::mm::KFree(bytes);
             return -1;
         }
-        pid = SpawnDetectedExecutable(name, path, bytes, file_len, fmt, flags, child_caps, child_ceiling, caller->root,
+        pid = SpawnDetectedExecutable(name, path, bytes, file_len, fmt, flags, child_caps, child_ceiling, child_root,
                                       child_frame_budget, child_tick_budget, origin_vol, origin_rest, prepare,
                                       prepare_arg, opt_cmdline, &primary_tid);
         ::duetos::mm::KFree(bytes);

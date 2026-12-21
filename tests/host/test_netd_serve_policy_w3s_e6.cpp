@@ -97,6 +97,26 @@ void TestSlotCap()
     EXPECT_EQ(NetdFindFreeSlot(clients), 2);
 }
 
+void TestAcceptPolicy()
+{
+    // Idle daemon (0 clients) parks in blocking accept; with >= 1 client
+    // connected, accept MUST be non-blocking so a vanished peer never stalls
+    // active clients.
+    EXPECT_EQ(NetdAcceptShouldBlock(0), 1);
+    EXPECT_EQ(NetdAcceptShouldBlock(1), 0);
+    EXPECT_EQ(NetdAcceptShouldBlock(NETD_MAX_CLIENTS), 0);
+
+    // Non-blocking -EAGAIN is a benign no-op; blocking -EAGAIN and all other
+    // negative errors remain fatal so the supervisor respawns a broken listener.
+    EXPECT_EQ(NetdClassifyAccept(0L, 0), NETD_ACCEPT_ADOPT);
+    EXPECT_EQ(NetdClassifyAccept(7L, 1), NETD_ACCEPT_ADOPT);
+    EXPECT_EQ(NetdClassifyAccept(-NETD_EAGAIN, 1), NETD_ACCEPT_NONE);
+    EXPECT_EQ(NetdClassifyAccept(-NETD_EAGAIN, 0), NETD_ACCEPT_FATAL);
+    EXPECT_EQ(NetdClassifyAccept(-22L, 1), NETD_ACCEPT_FATAL);
+    EXPECT_EQ(NetdClassifyAccept(-9L, 1), NETD_ACCEPT_FATAL);
+    EXPECT_EQ(NetdClassifyAccept(-1L, 0), NETD_ACCEPT_FATAL);
+}
+
 } // namespace
 
 int main()
@@ -107,5 +127,6 @@ int main()
     TestNothingOwed();
     TestIdleTimeout();
     TestSlotCap();
+    TestAcceptPolicy();
     return duetos_host_test::finish_main("netd_serve_policy_w3s_e6");
 }

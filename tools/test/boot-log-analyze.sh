@@ -158,6 +158,22 @@ if [ "$failn" -gt 0 ]; then
       | grep -avE 'net/wireless/(fourway|wdev|eapol)|deliberately|injected|negative' | head -5 | sed 's/^/  !! /'
     rc=1
 fi
+if grep -aqF '[duet-pkg]' "$LOG"; then
+    dp_pass=$(gc '\[duet-pkg-selftest\] PASS \(sha256 vectors \+ streaming parity \+ pin verify \+ tamper reject \+ file verify \+ local install\)')
+    echo "  duet-pkg-selftest (full pinned verify + local install)=${dp_pass}"
+    if [ "$dp_pass" -eq 0 ]; then
+        echo "  !! [duet-pkg] ran without full [duet-pkg-selftest] PASS (file verify + local install)"
+        rc=1
+    fi
+fi
+if grep -aqF '[netd-probe]' "$LOG"; then
+    np_nb=$(gc '\[netd-probe\] PASS \(nonblocking-accept\)')
+    echo "  netd-probe (nonblocking-accept)=${np_nb}"
+    if [ "$np_nb" -eq 0 ]; then
+        echo "  !! [netd-probe] ran without [netd-probe] PASS (nonblocking-accept)"
+        rc=1
+    fi
+fi
 
 hr
 echo "PE-COMPAT SMOKE (ring3 battery aggregator)"

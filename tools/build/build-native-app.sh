@@ -80,6 +80,7 @@ CFLAGS=(
     -O2
     -Wall -Wextra -Wpedantic
     -I"${LIBC_INC}"
+    -I"${WORK_DIR}"
 )
 
 ASFLAGS=(

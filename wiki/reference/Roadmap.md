@@ -1274,11 +1274,14 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - **Hypervisor & AArch64 core (residual):** live `VMXON`/`VMRUN` ring-0
   execution and ARM64 boot bring-up (freestanding VT-x/AMD-V/EPT/NPT/VMM
   and AArch64 GICv3/MMU/Timer/PL011/PSCI landed).
-- **Package manager & RDP (residual):** (backlog: `net-core:rdp-server-no-listener`,
-  `userland-apps:duet-pkg-scaffold`) live network RDP transport (needs server-side
-  TLS/CredSSP + certificate provisioning first; any listener ships off by default) and
-  external package repo fetch (`duet-pkg`, authenticated RDP server,
-  multi-user session switch, AT-SPI/IME/locale stack landed).
+- **Package manager & RDP (residual):** (backlog: `net-core:rdp-server-no-listener`)
+  live network RDP transport (needs server-side TLS/CredSSP + certificate
+  provisioning first; any listener ships off by default) and on-target
+  `duet-pkg` remote HTTP/HTTPS fetch, Ed25519 detached signature verification,
+  and TOML manifest/dep resolution (on-target `duet-pkg` v0.2.0-pinned now ships
+  SHA-256-pinned `verify` and atomic local `install`; host `tools/pkg/`,
+  authenticated RDP server, multi-user session switch, and AT-SPI/IME/locale
+  stack landed).
 
 ### Standing rules for this backlog
 
@@ -1400,3 +1403,11 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - **Blocked on Route B feasibility gate** (see [Windows-VMM.md](../tooling/Windows-VMM.md#pci-and-device-assignment-route-b) and [Hardware-Passthrough.md](../tooling/Hardware-Passthrough.md#route-b)). On Windows 11 Pro build 26200 (client SKU), SDK `10.0.26100.0` and `WinHvPlatform.dll` expose all 7 vPCI exports, but Hyper-V DDA cmdlets are absent (DDA is officially Windows Server-only).
 - **Opening gate for step 2:** once a host records `api=complete` and `dda=dismount-ok` via `tools/vmm/probe-vpci.ps1 -DismountLocationPath ...`, step 2 begins with a throwaway-partition `WHvAllocateVpciResource` + `WHvCreateVpciDevice` trial and records its `HRESULT`. Do not build the PCI bus model unless that trial returns `S_OK`.
 - **Scope once unblocked:** ECAM config space + ACPI `MCFG` table in `tools/vmm/src/acpi.*`, BAR sizing, MSI/MSI-X delivery, `vmm-tests` coverage for config read/write and BAR sizing, then vPCI passthrough of one spare device.
+
+### Native service daemons (`displayd`, `execd`, `serviced`) — missing kernel surfaces
+
+`SYS_SERVICE_ENDPOINT_OP` (243) is live, but all three userland system daemons remain intentionally DORMANT (`DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE`, DP-23) until their domain-specific kernel surfaces land (`// STUB:` in `userland/native-apps/{displayd,execd,serviced}/*.c`):
+
+- **`displayd`:** revocable `DisplayMaster` hardware/compositor lease and transferable surface/input KObject kinds.
+- **`execd`:** sealed `SourceImage` and `LoadPlan` KObject kinds in `duet_kobject_type` plus replay-ledger commit wiring (`kernel/loader/execd_protocol.h` forbids inlining 18 KiB `LoadPlan` payloads over the 4 KiB endpoint frame cap).
+- **`serviced`:** authenticated `LifecycleBroker` manifest-snapshot, lifecycle-event, and reconciliation command ingress replacing the process-private `kDormantManifest` fixture.

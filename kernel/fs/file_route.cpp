@@ -1270,7 +1270,28 @@ u64 ReadToUserAtForProcess(::duetos::core::Process* proc, u64 handle, void* user
 // `position` non-null: positional write at *position (no further than the
 // current end of file: no zero-filled holes); the handle cursor is neither
 // used nor moved.
-static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const void* src, u64 len, const u64* position)
+bool FileWriteKindRequiresFsWriteCap(::duetos::core::Process::FsBackingKind kind)
+{
+    using Kind = ::duetos::core::Process::FsBackingKind;
+    switch (kind)
+    {
+    case Kind::Pipe:
+    case Kind::DevPts:
+        return false;
+    case Kind::None:
+    case Kind::Reserved:
+    case Kind::Ramfs:
+    case Kind::Fat32:
+    case Kind::DuetFs:
+    case Kind::Ntfs:
+    case Kind::RamVol:
+        return true;
+    }
+    return true;
+}
+
+static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const void* src, u64 len, const u64* position,
+                               bool enforce_fs_write_cap = false)
 {
     using ::duetos::core::Process;
     if (proc == nullptr || src == nullptr)
@@ -1281,6 +1302,12 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
     Process::Win32FileHandle h = operation.Snapshot();
     if (!Win32FileAccessAllows(h.granted_access, kWin32FileNeedWrite))
         return u64(-1); // handle not opened for write (S5)
+    if (enforce_fs_write_cap && FileWriteKindRequiresFsWriteCap(h.kind) &&
+        !::duetos::core::ProcessHasCap(proc, ::duetos::core::kCapFsWrite))
+    {
+        ::duetos::core::RecordSandboxDenial(::duetos::core::kCapFsWrite);
+        return u64(-1);
+    }
     if (len == 0)
         return 0;
     // Positional writes (`position != nullptr`, SYS_FILE_WRITE_AT) starting
@@ -1590,12 +1617,17 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
 
 u64 WriteForProcess(::duetos::core::Process* proc, u64 handle, const void* src, u64 len)
 {
-    return WriteForProcessImpl(proc, handle, src, len, nullptr);
+    return WriteForProcessImpl(proc, handle, src, len, nullptr, /*enforce_fs_write_cap=*/false);
+}
+
+u64 WriteForProcessSyscall(::duetos::core::Process* proc, u64 handle, const void* src, u64 len)
+{
+    return WriteForProcessImpl(proc, handle, src, len, nullptr, /*enforce_fs_write_cap=*/true);
 }
 
 u64 WriteAtForProcess(::duetos::core::Process* proc, u64 handle, const void* src, u64 len, u64 position)
 {
-    return WriteForProcessImpl(proc, handle, src, len, &position);
+    return WriteForProcessImpl(proc, handle, src, len, &position, /*enforce_fs_write_cap=*/false);
 }
 
 u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size)

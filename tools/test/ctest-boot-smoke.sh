@@ -348,11 +348,13 @@ expected=(
     '[hello-native] portable native ELF spawned'
     '[nat-calc] all eval cases passed'
     '[nat-sysinfo] report complete'
+    '[duet-pkg-selftest] PASS (sha256 vectors + streaming parity + pin verify + tamper reject + file verify + local install)'
     # netd and netd_probe intentionally create their first stream sockets
     # back-to-back. Requiring the positive round-trip verdict makes this a
     # runtime regression gate for transactional socket-slot allocation;
     # merely forbidding FAIL would let a silently unstarted probe pass.
     '[netd-probe] PASS (banner + echo round-trip)'
+    '[netd-probe] PASS (nonblocking-accept)'
     # pty_probe drives /bin/usershell.elf through a native pseudo-terminal
     # pair (SYS_FILE_OPEN of /dev/ptmx, SYS_PTY_IOCTL, stdio inheritance,
     # hangup on exit). The positive verdict is required: without it the

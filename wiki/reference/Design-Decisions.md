@@ -18820,3 +18820,45 @@ Rejected:
 - Hard-linking SDK vPCI prototypes in `whp.cpp`: would tie `duetos-vmm` builds to a recent Windows SDK and measure the build SDK rather than the running host OS.
 - Building a speculative ECAM/BAR/MSI PCI bus model ahead of a passing `WHvCreateVpciDevice` trial: violates the anti-bloat unwired-system rule when no assignable device can attach behind it.
 - Treating `api=complete` + `Dismount-VMHostAssignableDevice` alone as proof of feasibility on a client SKU: PnP dismount does not guarantee WHP device creation succeeds on Windows client editions.
+
+### Usershell sticky line overflow, quote-aware external tokens, and UTF-8 codepoint erase (2026-12-21, L24-userland-native)
+
+`userland/shell/shell.c` keeps its fixed 256-byte line and cmdline buffers (`255` usable bytes) but replaces silent truncation with fail-closed rejection: bytes past byte 255 set a sticky `line_overflow` flag and Enter refuses execution (`error: line too long (max 255 bytes); not run`); `dispatch()` likewise rejects `raw_len >= 256` directly. `Ctrl-U` and `Ctrl-C` always clear `line_overflow`; `Backspace` and `Ctrl-W` clear it only under `local_echo=1` (where the terminal never echoed dropped bytes) and leave it sticky under `local_echo=0` (PTY line discipline already echoed the dropped tail). External command tokenization uses whole-token quote-aware `next_cmd_token` (re-quoting whitespace-bearing paths in `build_stage_cmdline`) and distinguishes `DUET_SHELL_SPAWN_TOO_LONG` (`command line too long`) and `DUET_SHELL_SPAWN_BAD_QUOTE` (`syntax error: bad quoting`) from `DUET_SHELL_SPAWN_NOT_FOUND`. `Backspace`, `Ctrl-U`, and `Ctrl-W` share RFC-3629 `line_pop_codepoint()` (with an explicit `// GAP:` for `wcwidth`).
+
+Rejected:
+- Silently truncating overlong lines or expanded `/bin/` command lines to 255 bytes (can execute an unintended prefix or drop safety flags).
+- Clearing `line_overflow` on Backspace under `local_echo=0` (screen and buffer have already diverged).
+- Dynamic heap allocation inside `usershell` (violates the single-`PT_LOAD` minimal-runtime budget).
+
+### On-target `duet-pkg` v0.2 SHA-256-pinned verify and atomic local install (2026-12-21, L24-userland-native)
+
+Extracted the clean-room FIPS 180-4 SHA-256 + constant-time digest comparator + strict 64-hex pin parser into header-only `userland/native-apps/duet-pkg/duet_pkg_core.h` and added `verify <path> <sha256-hex>` and `install <src> <sha256-hex> <dest>` to `duet-pkg.c`. `LoadVerified()` validates the 64-hex pin before opening or allocating, reads via a 64 KiB -> 4 MiB growable `duet_vm_alloc_rw` buffer with a 3-way overflow probe, and `WriteWholeFileAtomic()` stages verified payloads into `<dest>.part` before calling `duet_file_rename` (unlinking `.part` on any error and never touching `<dest>` on pin/hash failure). Embedded `tools/pkg/tests/fixtures/package_basic.toml` at `/bin/duet-pkg-fixture.toml` with a configure-time SHA-256 pin header in the build dir so the boot selftest exercises live file verify, tamper rejection, and `/tmp` atomic local install on every boot.
+
+Rejected:
+- Leaving `duet-pkg` as a string-only `hash` scaffold with no real file I/O or boot-log contract.
+- Unpinned `install <src> <dest>` or in-place destination truncation before verification completes.
+- Checking in a manually copied SHA-256 constant for the fixture (drifts if `package_basic.toml` changes).
+
+### Non-blocking native accept via `kSockOpAcceptFlags = 21` (2026-12-21, L24-userland-native)
+
+Added tail socket sub-op `kSockOpAcceptFlags = 21` (`DUET_SOCKOP_ACCEPT_FLAGS`, `kSockAcceptNonblock = 0x1`) to `SYS_SOCKET_OP` and wrapped it in `duet_accept_nb()` (`userland/libc/include/duet/socket.h`). Unknown flag bits fail closed with `-EINVAL`, listener ownership goes through `SocketOwnedPin`, accepted children are owner-stamped with `SocketSetOwner`, and non-blocking accept delegates to `SocketAcceptNonblocking` / `SocketAcceptNonblockingV6` returning `-EAGAIN` (`-11`) when no peer is queued. `netd` parks in blocking `duet_accept()` only when `active == 0` (`NetdAcceptShouldBlock`) and calls `duet_accept_nb()` when clients are live (`NetdClassifyAccept` treats non-blocking `-EAGAIN` as benign `NETD_ACCEPT_NONE` while keeping blocking `-EAGAIN` and other errors fatal). `netd_probe` exercises the kernel contract live (`[netd-probe] PASS (nonblocking-accept)`).
+
+Rejected:
+- Reading `frame->r8` inside existing `kSockOpAccept = 5`: 32-bit `userland/libs/ws2_32_32/ws2_32_32.c:121` calls `ws2op3(5, ...)` without loading `edi`/`r8`, so adding a 4th register to `kSockOpAccept` would break PE32 `accept()` with `-EINVAL` on dirty `edi` and fail `check-syscall-arg-contracts.py` (`SOCK_SUBOP_REG_MISMATCH`).
+- Leaving `netd` to call blocking `duet_accept()` after `FD_ACCEPT` when live clients are connected (a raced peer RST stalls all connected clients).
+
+### Keeping `displayd`, `execd`, and `serviced` DORMANT while documenting real missing kernel surfaces (2026-12-21, L24-userland-native)
+
+Although `SYS_SERVICE_ENDPOINT_OP` (243) is now wired in the kernel and native libc, `displayd`, `execd`, and `serviced` remain explicitly DORMANT (`duet_service_mark_dormant(DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE)` + `ParkWithoutEndpoint()`), preserving DP-23's contract (`test-service-dormant-readiness-contract.py` and `test-displayd-engine-contract.py`). Their stale `STUB` comments and stderr diagnostics are updated from claiming `ServiceEndpoint` does not exist to naming the concrete missing kernel surfaces: revocable `DisplayMaster` lease + surface/input KObjects (`displayd`), sealed `SourceImage`/`LoadPlan` KObject kinds in `duet_kobject_type` (`execd`, where `execd_protocol.h` forbids inlining 18 KiB `LoadPlan` payloads in 4 KiB frames), and authenticated `LifecycleBroker` snapshot/event ingress (`serviced`).
+
+Rejected:
+- Marking `displayd`, `execd`, or `serviced` READY over `SYS_SERVICE_ENDPOINT_OP` without those kernel surfaces (violates DP-23 by advertising Connect admission for services that cannot actually serve requests).
+- Inlining `LoadPlan` over 4 KiB endpoint frames (explicitly forbidden by `kernel/loader/execd_protocol.h`).
+
+### `DUET_SPAWN_FLAG_LEAST_PRIV` aligns with `CapSetUserLaunch` + `RamfsSandboxRoot`, with dynamic `kCapFsWrite` on `SYS_FILE_WRITE` (2026-12-21, L24-userland-native)
+
+Deep Pass `db:s66:00`: `ApplyLeastPrivilegeIfRequested` in `kernel/subsystems/win32/spawn_syscall.cpp` now intersects with `CapSetUserLaunch()` (dropping `kCapFsWrite`), and `SelectLeastPrivilegeChildRoot()` binds least-privilege children to `fs::RamfsSandboxRoot()` instead of inheriting `caller->root` (`RamfsTrustedRoot()`). Because `usershell` spawns external commands with `DUET_SPAWN_FLAG_LEAST_PRIV` and passes inherited `Pipe` / `DevPts` (PTY slave) handles as stdio — which native `write()` writes via `SYS_FILE_WRITE` (43) — `SYS_FILE_WRITE` moved from a static `kCapFsWrite` gate in `abi/native_syscalls.json` to a dynamic handle-kind gate inside `fs::routing::WriteForProcessSyscall` (`kernel/fs/file_route.{h,cpp}`): `Pipe` and `DevPts` stream writes authorize by handle possession + `granted_access`, while every filesystem backing (`RamVol`, `Fat32`, `DuetFs`, `Ntfs`, `Ramfs`) continues to enforce `kCapFsWrite` and record sandbox denials when withheld.
+
+Rejected:
+- Retaining `kCapFsWrite` in `ApplyLeastPrivilegeIfRequested` just to let `usershell` children write to inherited pipes/PTYs (grants full filesystem mutation rights to untrusted binaries).
+- Allowing `SYS_FILE_WRITE` on filesystem handles without `kCapFsWrite`.

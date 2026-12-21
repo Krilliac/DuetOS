@@ -10491,3 +10491,28 @@ target_link_libraries(test_lg_power_iwlwifi PRIVATE Threads::Threads)
 add_test(NAME qemu_run_harness_self_test COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/qemu_run_harness.py" --self-test)
 add_test(NAME qemu_run_vfio_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-qemu-run-vfio-contract.py")
 add_test(NAME vmm_vpci_gap_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-vmm-vpci-gap-contract.py")
+
+# L24 (userland-apps:libc-printf-u-signed): host-compiled freestanding userland
+# libc stdio.c with write() renamed so output lands in the test capture buffer.
+# Skipped on MSVC: relies on LP64 (unsigned long == 64-bit) and -ffreestanding.
+if(NOT MSVC)
+    add_library(duet_libc_stdio_host OBJECT "${CMAKE_SOURCE_DIR}/../../userland/libc/src/stdio.c")
+    target_include_directories(duet_libc_stdio_host PRIVATE "${CMAKE_SOURCE_DIR}/../../userland/libc/include")
+    target_compile_options(duet_libc_stdio_host PRIVATE -ffreestanding -fno-builtin)
+    target_compile_definitions(duet_libc_stdio_host PRIVATE write=duet_stdio_host_write)
+    add_executable(test_libc_stdio_fmt test_libc_stdio_fmt.c $<TARGET_OBJECTS:duet_libc_stdio_host>)
+    add_test(NAME libc_stdio_fmt COMMAND test_libc_stdio_fmt)
+endif()
+
+# L24 (db:s66:00): least-privilege spawn matches CapSetUserLaunch() (no
+# kCapFsWrite) and binds the child's namespace root to RamfsSandboxRoot().
+add_host_test(spawn_least_priv_l24)
+target_compile_definitions(test_spawn_least_priv_l24 PRIVATE DUETOS_HOST_TEST=1 DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+host_kernel_function(spawn_least_priv_l24 subsystems/win32/spawn_syscall.cpp "void ApplyLeastPrivilegeIfRequested" l24_apply_least_priv)
+host_kernel_function_optional(spawn_least_priv_l24 subsystems/win32/spawn_syscall.cpp "const fs::RamfsNode* SelectLeastPrivilegeChildRoot" l24_select_child_root)
+host_kernel_function(spawn_least_priv_l24 fs/file_route.cpp "bool FileWriteKindRequiresFsWriteCap" l24_file_write_cap_kind)
+
+# L24 (userland-apps:duet-pkg-scaffold): pure SHA-256 + 64-hex pin verification
+# (`duet_pkg_core.h`) and real `duet-pkg.c` CLI verify/install/selftest under an
+# in-memory VFS + VM allocator shim.
+add_host_test(duet_pkg_core)
