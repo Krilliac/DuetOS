@@ -845,11 +845,19 @@ Overlays (phase ticker, login card, desktop chrome) paint on top
 without recomposing the backdrop — the arcs centroid at (512, 384)
 never moves between scenes.
 
-**Ambient motion** (~15 FPS via WinTimerTickerTask): arcs rotate ±5° / 60s
-(via `FramebufferStrokeArcFloat` for sub-degree smoothness), soft pulse
-glow (8s breath via smoothstep), topo curves drift 1 px/s horizontally
-(theme-tinted via the new `SvgRender(..., tint_argb)` parameter), login
-clock refreshes on minute roll. Gated by `Theme::motion_intensity` (new
+**Ambient motion** (ticked by the desktop pump in `boot_tasks.cpp`, about
+every two seconds): soft pulse glow (breath via smoothstep), topo curves
+drift horizontally (theme-tinted via the new `SvgRender(..., tint_argb)`
+parameter), login clock refreshes on minute roll. `WallpaperTick` returns
+whether the wallpaper on screen shows any of this; the cached Aurora
+backdrop does not, so on the Aurora and Aero themes the pump does not
+recompose the desktop for the tick and no region is marked as damaged.
+The arcs do not move:
+they used to rock by ±5°, which at this tick rate showed as jumps of
+about 11 px at the outer ring, so they are drawn at a fixed angle with
+the anti-aliased integer `FramebufferStrokeArc` (see
+[Glyph Cache and Anti-Aliased Strokes](#glyph-cache-and-anti-aliased-strokes)).
+Gated by `Theme::motion_intensity` (new
 field) and the existing `tactility_enabled` master gate — HighContrast
 opts out entirely; Classic runs at 30% intensity; others run full.
 Runtime override via `motion=on|off|auto` cmdline (mirrors Pass A's
@@ -859,10 +867,8 @@ master gate).
 **Files:**
 
 - `kernel/drivers/video/splash.{h,cpp}` (new) — boot splash module
-- `kernel/drivers/video/wallpaper.cpp` — adds `WallpaperTick()`, three
-  motion math helpers, motion threading into arcs + topo paint
-- `kernel/drivers/video/framebuffer.{h,cpp}` — `FramebufferStrokeArcFloat`
-  variant for sub-degree rotation
+- `kernel/drivers/video/wallpaper.cpp` — adds `WallpaperTick()`, the pulse
+  and drift math helpers, motion threading into the arcs' colour + topo paint
 - `kernel/drivers/video/svg.{h,cpp}` — optional `tint_argb` parameter
   on `SvgRender` for topo pulse-breath
 - `kernel/drivers/video/theme.{h,cpp}` — `motion_intensity` field +
@@ -944,6 +950,127 @@ u32 h = ChromeTextRoleHeight(role);                 // pixel height
 ```
 
 See `kernel/drivers/video/chrome_text.h` for the full declaration set.
+
+## Glyph Cache and Anti-Aliased Strokes
+
+### Glyph cache (`glyph_cache.{h,cpp}`, used by `ttf_raster.cpp`)
+
+The desktop is recomposed in full for every update, and every TTF string
+on it is drawn again each time. Rasterising a glyph means decoding its
+outline, flattening the curves and scan-converting at 8 sub-scanlines per
+row with every edge tested on every sub-scanline. The cache keeps the
+finished 8-bit coverage bitmap, so a glyph is rasterised once and blitted
+after that.
+
+- **Key:** the face (address and length of its font bytes), the pixel
+  height and the glyph index. The rasteriser places glyphs on whole
+  pixels, so there is no sub-pixel phase in the key; a rasteriser that
+  gains one must add it.
+- **Memory:** fixed, static, about 1.1 MiB of `.bss`: a 1 MiB arena of
+  coverage bytes used as a ring, 2048 entry records and a hash index.
+  Nothing is allocated. When a new bitmap does not fit, the oldest
+  entries are dropped first. Any bitmap the rasteriser can produce
+  (up to 128 x 128) is cacheable, including the 72 px Display role.
+- **Fonts loaded again:** every `TtfChromeFontSet` / `TtfChromeBoldSet` /
+  `TtfChromeFallbackAdd` / `TtfChromeFallbackClear` bumps
+  `TtfChromeFontGeneration()`. The next draw sees the change and drops the
+  whole cache, so a font loaded into the same storage as an older one is
+  never drawn from the older one's entries.
+- **Contexts:** text is drawn under `CompositorLock()`, and that lock is
+  what makes it safe: the rasteriser has one unprotected scratch (points,
+  edges, coverage). The cache takes no lock and never waits. A draw claims
+  it with one atomic exchange; a draw that cannot rasterises into the
+  scratch exactly as before the cache existed and neither reads nor
+  changes the cache. That covers a draw which interrupts another and never
+  returns to it: a panic in the middle of a compose.
+  It does **not** cover two contexts drawing text at the same moment
+  without the lock. They overwrite each other's scratch and can read past
+  it, and the owner copies what the scratch holds into the cache, where a
+  damaged glyph stays until fonts are registered again. The boot splash
+  and the first login paint do run without the lock, before the UI tasks
+  exist. The BSOD and the TTY console draw with the 8x8 ROM font and never
+  reach the TTF code.
+- **Output** is byte-identical with and without the cache
+  (`tests/host/test_glyph_cache.cpp`, every role size, both weights, the
+  fallback faces).
+- **Counters:** `gfx stats` prints glyphs drawn, glyphs rasterised, edge
+  tests, and the cache's hits / misses / evictions / clears / bypasses
+  and fill. Divide a delta by the `frames composed` delta for the cost of
+  one compose.
+
+Measured in QEMU at 1024x768 on the idle Duet desktop with the Terminal
+open, over 30 s (two `gfx stats` readings):
+
+| per compose | before | after |
+|---|---|---|
+| glyphs drawn | 279 | 279 |
+| glyphs rasterised | 261 | 0.12 (3 in 26 composes) |
+| edge tests | 1,176,086 | 939 |
+
+After the change the cache held 104 glyphs in 10,692 bytes, with a hit
+rate of 99.96 % over the window.
+
+### Anti-aliased strokes (`aa_stroke.h`)
+
+Two integer rasterisers share one rule: a pixel's coverage is how far its
+centre lies inside the stroke, ramped from 0 to full over one pixel. It
+is the rule the rounded-rect and circle helpers in `framebuffer.h` use.
+No floating point anywhere; each reports the pixels it touches through a
+callback, so the hosted tests run the same code as the kernel.
+
+- **`FramebufferDrawLine`** — horizontal and vertical lines are a crisp
+  opaque run, as before. Every other slope goes through `AaStrokeLine`.
+  The previous Wu loop has no fractional part to work with at exactly
+  45 degrees and drew a hard staircase there, which is the angle of the
+  window close X, the browser chevrons and arrows, and the top-strip
+  diamond.
+- **`FramebufferStrokePath`** — sloped pieces are anti-aliased with round
+  caps at their true thickness (the old square stamps were hard-edged and
+  up to 41 % too wide on a diagonal). Axis-aligned pieces keep the same
+  crisp rectangle as before.
+- **`FramebufferStrokeArc`** — walks only the span of each row that the
+  ring crosses instead of the whole bounding box, and uses a division in
+  place of a square root for the distance on large radii. A very short
+  arc no longer leaves a mark on the far side of the circle, and an almost
+  closed one no longer gets a notch there. The double-precision
+  `FramebufferStrokeArcFloat`, which plotted hard pixels, is gone; the
+  wallpaper's arcs use the integer primitive.
+- The Settings theme check mark is four lines instead of twelve
+  hand-placed pixels.
+
+### Text fields (`field_frame.{h,cpp}`)
+
+`FieldFramePaint` draws a single-line field's body and outline. When the
+theme draws a focus ring (`WindowPaintFocusGlow`, rounded with
+`Theme::window_radius`), the body and the resting border are rounded with
+the same radius, so the body's corners stay inside the ring and the field
+has one outline with and without focus. Themes without a ring keep a
+square field with a 2 px outline for focus. Callers: the login password
+field and `AppInput`.
+
+### Soft-shadow seams (`shadow.cpp`)
+
+The straight edge strips and the corner pieces take their falloff from one
+expression (`EdgeFalloffAlpha`: the atlas edge profile, stretched to the
+bloom radius, bilinear-filtered). Before, the strips took the nearest
+atlas texel while the corners filtered, and the falloff stepped by 10 to
+14 of 255 levels at the seam for any bloom radius that does not divide
+the 32-texel atlas evenly.
+
+### Tests
+
+| Host test | Covers |
+|---|---|
+| `glyph_cache` | cache through the text entry points with the real fonts; a draw nested inside another stays off the cache |
+| `glyph_cache_unit` | the cache alone: bounds, eviction order, exact bytes across arena wraps |
+| `aa_line_pixels` | `FramebufferDrawLine` / `FramebufferStrokePath` pixels |
+| `aa_arc_pixels` | `FramebufferStrokeArc` against a floating-point model, far-side marks, wallpaper arcs |
+| `field_frame_corners` | `AppInput` body and outline against the focus ring |
+| `shadow_edge_join` | `RenderSoftShadow` / `RenderSoftShadowRounded` seams, overlap, clipping |
+| `wallpaper_tick_damage` | what `WallpaperTick` reports and marks, per wallpaper |
+
+The line, arc, shadow and wallpaper-tick tests compile the production
+function bodies against an in-memory surface.
 
 ## App Widgets (Pass D)
 
@@ -1320,6 +1447,17 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
   `MessageBox` / `InputBox`; native scrollbars ship via
   `scrollbar.{h,cpp}` with full hit-test + drag-the-thumb
   wiring in the kernel mouse loop.)
+- **Stroke joints are blended twice**: where two anti-aliased pieces of
+  a stroked path meet, the fringe pixels both pieces touch come out
+  slightly heavier than the rest of the edge (`// GAP:` in
+  `framebuffer.cpp`, `StrokeThickLine`). Fully covered pixels are not
+  affected.
+- **Wallpaper arcs are static and painted live**: they are stroked on
+  every compose rather than baked into the cached Aurora backdrop, and
+  they do not rotate (see Pass B above and the Roadmap).
+- **Glyph cache eviction is first in, first out**, not least recently
+  used: under a working set larger than the cache a hot glyph is
+  rasterised again once per turn of the arena.
 - **Pass C typography — bitmap Caption collapses to Body scale**:
   both render at 8 px on bitmap themes because the bitmap font is
   single-size. Acceptable v0.

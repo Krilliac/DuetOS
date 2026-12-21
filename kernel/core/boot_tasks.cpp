@@ -428,8 +428,8 @@ void UiTickerTask(void*)
                 if (++idle_wallpaper_div >= 2u)
                 {
                     idle_wallpaper_div = 0u;
-                    duetos::drivers::video::WallpaperTick();
-                    wallpaper_dirty = true;
+                    // False while the wallpaper on screen has nothing that moves.
+                    wallpaper_dirty = duetos::drivers::video::WallpaperTick();
                 }
             }
             if (telemetry_changed || heads_changed || pty_pumped > 0u || live_window_visible || wallpaper_dirty)

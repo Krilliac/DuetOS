@@ -290,18 +290,15 @@ void DrawCheckmarkBadge(u32 bx, u32 by, u32 size, u32 badge_rgb, u32 tick_rgb)
         return;
     const u32 ox = bx + 2U;
     const u32 oy = by + 3U;
-    duetos::drivers::video::FramebufferPutPixel(ox + 0U, oy + 2U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 1U, oy + 3U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 2U, oy + 4U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 3U, oy + 3U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 4U, oy + 2U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 5U, oy + 1U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 6U, oy + 0U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 1U, oy + 4U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 2U, oy + 5U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 3U, oy + 4U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 4U, oy + 3U, tick_rgb);
-    duetos::drivers::video::FramebufferPutPixel(ox + 5U, oy + 2U, tick_rgb);
+    // A two-pixel-wide tick: short stroke down-right, long stroke up-right,
+    // each drawn twice one pixel apart. Lines, not hand-placed pixels, so the
+    // 45-degree edges get the line primitive's anti-aliased fringe.
+    const i32 tx = static_cast<i32>(ox);
+    const i32 ty = static_cast<i32>(oy);
+    duetos::drivers::video::FramebufferDrawLine(tx + 0, ty + 2, tx + 2, ty + 4, tick_rgb);
+    duetos::drivers::video::FramebufferDrawLine(tx + 2, ty + 4, tx + 6, ty + 0, tick_rgb);
+    duetos::drivers::video::FramebufferDrawLine(tx + 1, ty + 4, tx + 2, ty + 5, tick_rgb);
+    duetos::drivers::video::FramebufferDrawLine(tx + 2, ty + 5, tx + 5, ty + 2, tick_rgb);
 }
 
 // ---------------------------------------------------------------

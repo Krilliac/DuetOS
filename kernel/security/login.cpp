@@ -38,6 +38,7 @@
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/console.h"
+#include "drivers/video/field_frame.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/shadow.h"
@@ -72,7 +73,6 @@ using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
 using duetos::drivers::video::FramebufferBeginCompose;
 using duetos::drivers::video::FramebufferDrawCircle;
-using duetos::drivers::video::FramebufferDrawRect;
 using duetos::drivers::video::FramebufferEndCompose;
 using duetos::drivers::video::FramebufferFillCircle;
 using duetos::drivers::video::FramebufferFillRect;
@@ -80,7 +80,6 @@ using duetos::drivers::video::FramebufferGet;
 using duetos::drivers::video::RenderSoftShadowWithStroke;
 using duetos::drivers::video::ThemeCurrent;
 using duetos::drivers::video::WallpaperPaint;
-using duetos::drivers::video::WindowPaintFocusGlow;
 
 namespace
 {
@@ -910,17 +909,16 @@ void GuiRepaint()
 
     // Field body: taskbar_bg gives the same elevated-panel surface used by the
     // avatar fill — reads as a recessed input well inside the card.
-    FramebufferFillRect(pwd_x, pwd_y, pwd_w, pwd_h, ThemeCurrent().taskbar_bg);
-
-    // Focus indicator: Pass A WindowPaintFocusGlow when the password field has
-    // keyboard focus; thin window_border stroke otherwise (matches Task 13).
-    if (g_login.focus == Field::Password)
+    // Focus indicator: the theme's focus ring when the password field has
+    // keyboard focus (an accent outline on a theme without one); thin
+    // window_border stroke otherwise. FieldFramePaint rounds the body and
+    // the resting stroke with the ring's own radius, so the body's corners
+    // stay inside the ring.
     {
-        WindowPaintFocusGlow(pwd_x, pwd_y, pwd_w, pwd_h, /*is_pe_window=*/false);
-    }
-    else
-    {
-        FramebufferDrawRect(pwd_x, pwd_y, pwd_w, pwd_h, ThemeCurrent().window_border, 1u);
+        const duetos::drivers::video::FieldFrameColours field_colours{
+            ThemeCurrent().taskbar_bg, ThemeCurrent().window_border, ThemeCurrent().taskbar_accent};
+        duetos::drivers::video::FieldFramePaint(pwd_x, pwd_y, pwd_w, pwd_h, field_colours,
+                                                g_login.focus == Field::Password);
     }
 
     // Masked password echo: render one asterisk per typed character.

@@ -5,9 +5,11 @@
 // guard independent of QEMU boot timing.
 //
 // Covers:
-//   ArcRotationDegrees  — triangular sweep [-5, +5] over period_ms
 //   PulseAlphaBoost     — sine-breath [0, peak] over period_ms
 //   TopoDriftOffsetPx   — pixel offset with fb_w wrapping
+//
+// The arc rotation helper this file used to mirror is gone from the
+// kernel: the wallpaper arcs are drawn at a fixed angle (wallpaper.cpp).
 
 #include "host_test_helper.h"
 
@@ -16,16 +18,6 @@
 
 // pi without M_PI (POSIX extension not available under -Wpedantic).
 static constexpr double kPi = 3.14159265358979323846;
-
-// Triangular sweep: 0 -> +5 -> 0 -> -5 -> 0 over period_ms.
-static double ArcRotationDegrees(uint64_t now_ms, uint64_t period_ms)
-{
-    if (period_ms == 0)
-        return 0.0;
-    const double t     = double(now_ms % period_ms) / double(period_ms);
-    const double phase = t < 0.5 ? (t * 4.0) - 1.0 : 3.0 - (t * 4.0);
-    return 5.0 * phase;
-}
 
 // Pulse alpha boost: 0 .. peak via sine breath over period_ms.
 static double PulseAlphaBoost(uint64_t now_ms, uint64_t period_ms, double peak)
@@ -51,19 +43,6 @@ static int TopoDriftOffsetPx(uint64_t now_ms, int speed_px_per_s, int fb_w)
 
 int main()
 {
-    // ArcRotationDegrees: at t=0 the triangular sweep starts at -5.
-    EXPECT_TRUE(std::abs(ArcRotationDegrees(0, 60000) + 5.0) < 1e-9);
-
-    // ArcRotationDegrees: at half period the sweep peaks at +5.
-    EXPECT_TRUE(std::abs(ArcRotationDegrees(30000, 60000) - 5.0) < 1e-9);
-
-    // ArcRotationDegrees: bounded [-5, +5] for all sample points.
-    for (uint64_t ms = 0; ms <= 60000; ms += 100)
-    {
-        const double d = ArcRotationDegrees(ms, 60000);
-        EXPECT_TRUE(d >= -5.0 && d <= 5.0);
-    }
-
     // PulseAlphaBoost: starts at 0 (sine is 0 at t=0).
     EXPECT_TRUE(std::abs(PulseAlphaBoost(0, 8000, 0.08)) < 1e-9);
 

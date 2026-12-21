@@ -936,16 +936,18 @@ void FramebufferBlendRoundRect(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 argb)
 /// Clipped; no-op on empty dimensions or !Available().
 void FramebufferDrawRoundRect(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 rgb);
 
-/// Bresenham line from (x0, y0) to (x1, y1) inclusive in `rgb`.
-/// Iterates pixels one at a time — useful for chrome details
-/// (close-button "X" glyphs, accent strips, simple icons) where
-/// a Manhattan-aligned filled rect would look wrong. Works for
-/// every octant; coordinates are clipped per-pixel against the
-/// surface so off-screen segments are silent no-ops.
+/// One-pixel line from (x0, y0) to (x1, y1) inclusive in `rgb`, for
+/// chrome details (close-button "X" glyphs, chevrons, simple icons).
 ///
-/// Cost is O(max(|dx|, |dy|)) — one branch + one per-pixel
-/// PutPixel. Bounded by `kFbMaxLinePixels` so a malicious caller
-/// with insane endpoints can't spin the loop forever.
+/// Horizontal and vertical lines are a crisp run of opaque pixels. Any
+/// other slope is anti-aliased from each pixel's distance to the segment
+/// (`AaStrokeLine` in `aa_stroke.h`, integer only), exact diagonals
+/// included: the line's own pixels are opaque and their neighbours carry
+/// a soft fringe.
+///
+/// Clipped to the surface, and only the visible part is walked, so
+/// off-screen segments cost nothing. An endpoint more than
+/// `kAaMaxLineCoord` from the origin draws nothing.
 ///
 /// No-op if `!Available()`.
 void FramebufferDrawLine(i32 x0, i32 y0, i32 x1, i32 y1, u32 rgb);
@@ -987,45 +989,25 @@ void FramebufferFillCircle(i32 cx, i32 cy, u32 radius, u32 rgb);
 /// no-op on empty dimensions or `!Available()`.
 void FramebufferPunchCorners(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 punch_rgb);
 
-/// Stroke a partial circular arc — every pixel in the
-/// `[start_deg, start_deg + sweep_deg)` sector at distance
-/// `radius` from `(cx, cy)`, plotted in `rgb`. Iterates `θ` in
-/// 1° steps so the arc is dense enough at small radii (≤ 64 px)
-/// to look continuous; larger radii will see visible gaps until
-/// a per-radius step refinement lands.
+/// Stroke a circular arc: the part of the ring of `radius` around
+/// `(cx, cy)` from `start_deg` for `sweep_deg` degrees, in `rgb`,
+/// anti-aliased on its inner and outer edge and at both ends (integer
+/// coverage, no floating point; `AaStrokeArc` in `aa_stroke.h`).
 ///
-/// `thickness` paints `thickness` concentric arcs at radii
-/// `[radius - thickness/2, radius + (thickness+1)/2)` so a
-/// 1-px stroke is a single arc, 2-px is `r-0` and `r+1`, 3-px
-/// is `r-1`, `r`, `r+1`, etc. Pixel-aligned, no anti-aliasing.
+/// `thickness` is the ring's width in pixels (clamped to 64). An odd
+/// thickness is centred on `radius`; an even one sits half a pixel further
+/// out, so a 2 px ring covers `radius` and `radius + 1`.
 ///
-/// Angles are in degrees, with 0° = positive X (3 o'clock) and
-/// increasing clockwise (matching a Y-down framebuffer's
-/// "counterclockwise on screen" intuition would require
-/// flipping the sin sign — left as-is so the API matches an
-/// SVG-style coordinate system the way the prototype's design
-/// language thinks).
+/// Angles are whole degrees, 0 = positive X (3 o'clock), increasing
+/// clockwise on the Y-down framebuffer (the SVG convention). `sweep_deg`
+/// may be negative (the arc runs the other way from `start_deg`); 360 or
+/// more draws the full ring.
 ///
-/// `sweep_deg` may be negative (sweep counter-clockwise) or
-/// > 360 (multiple revolutions). Negative `radius` is a no-op.
-/// No-op if `!Available()` or `thickness == 0`.
+/// Cost follows the ring's visible area, not its bounding box: each row is
+/// walked only where the ring crosses it. `radius` is clamped to the larger
+/// framebuffer dimension. No-op if `!Available()`, `radius <= 0` or
+/// `thickness == 0`.
 void FramebufferStrokeArc(i32 cx, i32 cy, i32 radius, i32 start_deg, i32 sweep_deg, u32 thickness, u32 rgb);
-
-/// Double-precision variant of `FramebufferStrokeArc`. Accepts fractional
-/// degree values for both `start_deg` and `sweep_deg`, giving smooth
-/// sub-degree arc rotation without integer-step quantisation.
-///
-/// The step size is approximately 1 pixel of arc length at `radius`
-/// (≈ 57.3 / radius degrees, clamped to [0.1°, 1.0°]) so arcs stay
-/// dense and gapless across the full radius range the wallpaper uses.
-///
-/// Uses linear interpolation of the Q16.16 integer sin/cos table
-/// (no <math.h> dependency). Accuracy vs true sin/cos is < 0.0015
-/// relative error — invisible at any screen resolution.
-///
-/// All other semantics match `FramebufferStrokeArc`. No-op if
-/// `!Available()`, `radius <= 0`, or `thickness == 0`.
-void FramebufferStrokeArcFloat(i32 cx, i32 cy, i32 radius, double start_deg, double sweep_deg, u32 thickness, u32 rgb);
 
 /// Path-op tag for `FramebufferStrokePath`. The op carries 0–3
 /// `(x, y)` pairs depending on the tag.
@@ -1052,17 +1034,20 @@ struct PathSegment
 };
 
 /// Stroke a sequence of path segments at `thickness` pixels in
-/// `rgb`. Lines are walked Bresenham-style and stamped with a
-/// `thickness × thickness` square at each pixel; cubic Bézier
-/// segments are flattened with adaptive de Casteljau
-/// subdivision (depth-capped at 8) until each leaf segment's
-/// chord deviation is ≤ 1 pixel, then stroked as line segments.
-/// `Close` strokes from the current pen back to the most recent
-/// `Move`. A bare `Line`/`Cubic`/`Close` without a preceding
+/// `rgb`. Cubic Bezier segments are flattened with adaptive de
+/// Casteljau subdivision (depth-capped at 8) until each leaf
+/// segment's chord deviation is <= 1 pixel, then stroked as line
+/// segments. `Close` strokes from the current pen back to the most
+/// recent `Move`. A bare `Line`/`Cubic`/`Close` without a preceding
 /// `Move` implicitly anchors at `(0, 0)`.
 ///
+/// Each straight piece is anti-aliased with round caps
+/// (`AaStrokeLine`), true to `thickness` at any angle. Axis-aligned
+/// pieces stay a crisp rectangle with the square ends a
+/// `thickness`-square pen leaves. `thickness` is clamped to 64.
+///
 /// Cost is bounded by the sum of segment lengths in pixels
-/// times `thickness` — fine for chrome / wallpaper geometry,
+/// times `thickness`: fine for chrome / wallpaper geometry,
 /// not intended for blitting bulk imagery.
 ///
 /// `thickness == 0` or `count == 0` is a no-op. No-op if

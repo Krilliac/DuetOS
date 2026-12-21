@@ -642,6 +642,27 @@ Pass A, Pass B, and Pass C are landed and documented in
 - **Residual:** VirtualBox boot verification only (LAPIC / GS-base
   differences from QEMU have caught real bugs before). (unverified 2026-12-19: needs a run/hardware)
 
+### Compositor text and strokes - residual
+
+The glyph cache, the anti-aliased line / path / arc strokes and the static
+wallpaper arcs are landed and documented in
+[`Compositor`](../subsystems/Compositor.md#glyph-cache-and-anti-aliased-strokes).
+
+- **Wallpaper arcs:** they are stroked on every compose and do not move.
+  Bake the Aurora watermark into the cached backdrop
+  (`wallpaper_aurora.cpp`). Rotation can return, with a fractional-angle
+  arc entry point, once a compose can repaint just the arcs' region at
+  10 Hz or more.
+- **Stroke joints:** fringe pixels shared by two pieces of a stroked path
+  are blended twice (`// GAP:` at `StrokeThickLine`); needs a per-path
+  coverage pass.
+- **Glyph cache hit path:** a cached glyph still costs a face resolve and
+  a cmap lookup per draw; a per-string or per-code-point shortcut would
+  remove them.
+- **Dialog input box and buttons** (`dialog.cpp`) fill with a fixed 6 px
+  radius under a focus ring that uses `Theme::window_radius`; move them to
+  `FieldFramePaint` or pass the ring a radius.
+
 ### App widgets (Pass D) - residual
 
 The widget library (`app_palette`, `app_text`, 28 app migrations) is live —
