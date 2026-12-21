@@ -281,6 +281,10 @@ u64 SpawnElfFile(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps
 u64 SpawnElfFile(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps, const fs::RamfsNode* root,
                  u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, SpawnPrepareCallback prepare = nullptr,
                  void* prepare_context = nullptr);
+u64 SpawnElfFile(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps, const fs::RamfsNode* root,
+                 u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, const char* exec_path, const char* const* argv,
+                 u64 argc, const char* const* envp, u64 envc, SpawnPrepareCallback prepare = nullptr,
+                 void* prepare_context = nullptr);
 
 /// Linux-ABI twin of `SpawnElfFile`. Same parse + AS + Process
 /// pipeline, but flips `Process::abi_flavor = kAbiLinux` after
@@ -320,6 +324,17 @@ bool ReadLinuxElfFile(const fs::RamfsNode* root, const char* path, u8** out_buf,
 /// standard multiarch fallback search paths (/lib/x86_64-linux-gnu/..., etc.).
 /// Caller owns `*out_buf` and frees it via mm::KFree.
 bool LoadLinuxInterpElf(const fs::RamfsNode* root, const char* interp_path, u8** out_buf, u64* out_len);
+
+/// Pick native ELF user stack depth in 4 KiB pages for a given frame budget
+/// (16 KiB for normal apps so argv/envp + shell/duet-pkg frames have headroom;
+/// 4 KiB for tight sandbox budgets).
+u64 ComputeNativeStackPagesForBudget(u64 frame_budget);
+
+/// Populate the SysV AMD64 native ELF initial stack (`argc/argv/envp`) into
+/// `as` and write the 16-byte-aligned initial RSP to `*out_rsp_init`. Shared
+/// by `SpawnElfFile` and native `SYS_EXECVE`.
+bool PopulateNativeInitialStack(mm::AddressSpace* as, const ElfLoadResult& r, const char* const* argv, u64 argc,
+                                const char* const* envp, u64 envc, u64* out_rsp_init);
 
 /// Pick Linux user stack depth in 4 KiB pages for a given frame budget
 /// (512 KiB for real apps; scaled down for tight-budget boot smokes).

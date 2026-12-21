@@ -10810,3 +10810,50 @@ if(NOT MSVC)
     target_compile_options(test_dp_win32_ucrtbase_32 PRIVATE ${_dp_win32_c_flags})
     add_test(NAME dp_win32_ucrtbase_32 COMMAND test_dp_win32_ucrtbase_32)
 endif()
+
+# Wave 9 LG-native-libc (B36/U18 + B39/U16/U17): kernel ProcessExitTimeSnapshot,
+# ElfBuildNativeInitialStack, ComputeNativeStackPagesForBudget, native ELF
+# cmdline tokenization, and userland/shell/shell.c main(argc, argv, envp) +
+# DUET_PTS wiring.
+add_host_test(lg_native_libc)
+target_compile_definitions(test_lg_native_libc PRIVATE DUETOS_HOST_TEST=1 DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+host_kernel_function(lg_native_libc proc/process.cpp "u32 ProcessWin32ExitCodeSnapshot" lg_win32_exit_code)
+host_kernel_function_optional(lg_native_libc proc/process.cpp "i64 ProcessExitTimeSnapshot" lg_exit_time_snapshot)
+host_kernel_function_optional(lg_native_libc proc/spawn.cpp "u64 ComputeNativeStackPagesForBudget" lg_native_stack_pages)
+host_kernel_function(lg_native_libc subsystems/win32/spawn_syscall.cpp "u64 TokenizeCmdlineForElf" lg_tokenize_cmdline)
+
+# Wave 9 LG-native-libc: real userland/libc/src/syscall.c (`duet_process_wait`
+# exit-code-259 completion via ProcessTimes) + real assembled `crt0.S` execution
+# on x86-64 hosts. Skipped on MSVC (GNU inline asm / LP64 / AT&T x86-64 .S).
+if(NOT MSVC)
+    add_library(duet_libc_syscall_host OBJECT "${CMAKE_SOURCE_DIR}/../../userland/libc/src/syscall.c")
+    target_include_directories(duet_libc_syscall_host PRIVATE "${CMAKE_SOURCE_DIR}/../../userland/libc/include")
+    target_compile_options(duet_libc_syscall_host PRIVATE -ffreestanding -fno-builtin -Wno-conversion -Wno-sign-conversion)
+    target_compile_definitions(
+        duet_libc_syscall_host
+        PRIVATE
+            DUET_LIBC_HOST_TEST=1
+            read=duet_libc_host_read
+            write=duet_libc_host_write
+            close=duet_libc_host_close
+            exit=duet_libc_host_exit
+            getpid=duet_libc_host_getpid
+    )
+    set(LG_CRT0_TEST_OBJ "")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+        set(LG_CRT0_TEST_OBJ "${CMAKE_CURRENT_BINARY_DIR}/duet_crt0_test.o")
+        add_custom_command(
+            OUTPUT "${LG_CRT0_TEST_OBJ}"
+            COMMAND "${CMAKE_C_COMPILER}" -c -D_start=duet_crt0_test_start -Dmain=duet_crt0_test_capture
+                    "${CMAKE_SOURCE_DIR}/../../userland/libc/src/crt0.S" -o "${LG_CRT0_TEST_OBJ}"
+            DEPENDS "${CMAKE_SOURCE_DIR}/../../userland/libc/src/crt0.S"
+            COMMENT "Assembling userland/libc/src/crt0.S for host execution test"
+            VERBATIM
+        )
+    endif()
+    add_executable(test_lg_libc_wait_crt0 test_lg_libc_wait_crt0.c $<TARGET_OBJECTS:duet_libc_syscall_host> ${LG_CRT0_TEST_OBJ})
+    if(LG_CRT0_TEST_OBJ)
+        target_compile_definitions(test_lg_libc_wait_crt0 PRIVATE DUET_CRT0_EXEC_TEST=1)
+    endif()
+    add_test(NAME lg_libc_wait_crt0 COMMAND test_lg_libc_wait_crt0)
+endif()

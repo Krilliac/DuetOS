@@ -117,10 +117,12 @@ int duet_file_rename(const char* src, const char* dst);
 long duet_spawn_ex(const char* path, unsigned long flags, const duet_spawn_stdio_t* stdio, const char* cmdline,
                    unsigned long* out_proc_handle);
 
-/* Block until `proc_handle` transitions out of STILL_ACTIVE (259) via
- * DUET_SYS_PROCESS_QUERY_INFO (147) + `duet_sleep_ms`, writing the child's
- * exit code into `*out_exit_code` when non-NULL. Returns 0 on success, -1 on
- * invalid handle. Caller still owns `proc_handle` and must close it via
+/* Block until `proc_handle` reaches ProcessLifecycleState::Exited by polling
+ * DUET_SYS_PROCESS_QUERY_INFO (147) ProcessTimes (class 4, ExitTime != 0) +
+ * `duet_sleep_ms`, then fetch the exact exit code from ProcessBasicInformation
+ * (class 0) into `*out_exit_code` when non-NULL (handling exit code 259 /
+ * STILL_ACTIVE unambiguously). Returns 0 on success, -1 on invalid handle or
+ * query error. Caller still owns `proc_handle` and must close it via
  * `duet_handle_close`. */
 int duet_process_wait(unsigned long proc_handle, unsigned int* out_exit_code);
 

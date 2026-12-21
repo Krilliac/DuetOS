@@ -1917,7 +1917,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
             //
             // CreateTime: Process does not record its spawn wall-clock time in v0;
             //   return 0 (callers that need STILL_ACTIVE detection use ExitTime).
-            // ExitTime: 0 for a running process (not yet terminated).
+            // ExitTime: 0 while running; strictly positive 100-ns timestamp once
+            //   ProcessLifecycleState::Exited is published.
             // KernelTime: ticks_used × (10ms / tick) in 100-ns units.
             //   100 Hz tick → 10ms per tick → 100,000 × 100-ns intervals per tick.
             //   All CPU time is attributed as kernel time in v0; we don't split
@@ -1933,7 +1934,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             constexpr u64 kHundredNsPerTick = 100'000ULL; // 10ms per 100Hz tick
             KernelUserTimes info{};
             info.create_time = 0;
-            info.exit_time = 0;
+            info.exit_time = core::ProcessExitTimeSnapshot(target);
             info.kernel_time = static_cast<i64>(ProcessTicksUsedSnapshot(target) * kHundredNsPerTick);
             info.user_time = 0;
             WriteInfo(&info, sizeof(info));
@@ -2995,13 +2996,25 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
 
-        // Reset the trap frame so iretq lands at the new entry.
-        // Sanitise rflags (IF=1, no IOPL/TF/NT) + cs/ss to
-        // ring-3 selectors, same shape as §11.7's SetContext
-        // path. Argv/envp are ignored in v0 — static ELFs that
-        // don't read them work; sub-GAP for everyone else.
+        const char* default_argv[1] = {kpath};
+        u64 rsp_init = 0;
+        if (!core::PopulateNativeInitialStack(caller->as, r, default_argv, 1, nullptr, 0, &rsp_init))
+        {
+            KLOG_ERROR_V("syscall/execve",
+                         "PopulateNativeInitialStack failed past point of no return — terminating task (pid)",
+                         caller->pid);
+            vm_transaction.Unlock();
+            frame->rax = static_cast<u64>(-1);
+            sched::SchedRequestCurrentExit(sched::KillReason::ProtocolViolation);
+            return;
+        }
+
+        // Reset the trap frame so iretq lands at the new entry with a valid
+        // 16-byte-aligned SysV native initial stack (`argc = 1, argv[0] = kpath`).
+        // Sanitise rflags (IF=1, no IOPL/TF/NT) + cs/ss to ring-3 selectors,
+        // same shape as §11.7's SetContext path.
         frame->rip = r.entry_va;
-        frame->rsp = r.stack_top;
+        frame->rsp = rsp_init;
         frame->rax = 0;
         frame->rbx = 0;
         frame->rcx = 0;
@@ -3028,7 +3041,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         arch::SerialWrite(" entry=");
         arch::SerialWriteHex(r.entry_va);
         arch::SerialWrite(" rsp=");
-        arch::SerialWriteHex(r.stack_top);
+        arch::SerialWriteHex(rsp_init);
         arch::SerialWrite("\n");
         return;
     }

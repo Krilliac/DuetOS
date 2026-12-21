@@ -27,6 +27,7 @@
  */
 
 #ifndef DUET_SHELL_HOST_TEST
+#include "duet/pty.h"
 #include "duet/syscall.h"
 #include "string.h"
 #include "unistd.h"
@@ -1284,6 +1285,20 @@ static int duet_shell_session_poll_once(duet_shell_session_t* s)
     return 1;
 }
 
+static inline const char* duet_shell_find_env_value(const char* const* envp, const char* key)
+{
+    if (envp == NULL || key == NULL || key[0] == '\0')
+        return NULL;
+    const size_t key_len = strlen(key);
+    for (size_t i = 0u; envp[i] != NULL; ++i)
+    {
+        const char* entry = envp[i];
+        if (str_starts_with(entry, key) && entry[key_len] == '=')
+            return entry + key_len + 1u;
+    }
+    return NULL;
+}
+
 static int duet_shell_run_with_args(int argc, const char* const* argv, const char* duet_pts_env,
                                     const duet_shell_io_ops_t* ops)
 {
@@ -1320,17 +1335,69 @@ static long native_open_pts(void* ctx, unsigned int pts_index, int* out_pty_echo
     char path[32];
     if (!duet_shell_format_pts_path(pts_index, path, sizeof(path)))
         return -1L;
-    if (out_pty_echo_enabled != NULL)
-        *out_pty_echo_enabled = 0;
     const unsigned long h = duet_file_open(path);
-    return (h == 0UL) ? -1L : (long)h;
+    if (h == 0UL)
+        return -1L;
+    if (out_pty_echo_enabled != NULL)
+    {
+        duet_termios_t tio;
+        if (duet_pty_ioctl(h, DUET_TCGETS, &tio, sizeof(tio)) == 0)
+            *out_pty_echo_enabled = ((tio.lflag & DUET_PTY_ECHO) != 0U) ? 1 : 0;
+        else
+            *out_pty_echo_enabled = 0;
+    }
+    return (long)h;
+}
+
+static int native_configure_pty(void* ctx, long handle, int want_raw_no_echo, int* out_pty_echo_enabled)
+{
+    (void)ctx;
+    if (handle <= 0L)
+        return -1;
+    duet_termios_t tio;
+    if (duet_pty_ioctl((unsigned long)handle, DUET_TCGETS, &tio, sizeof(tio)) != 0)
+        return -1;
+    if (want_raw_no_echo)
+        tio.lflag &= ~(DUET_PTY_ICANON | DUET_PTY_ECHO);
+    else
+        tio.lflag |= DUET_PTY_ECHO;
+    if (duet_pty_ioctl((unsigned long)handle, DUET_TCSETS, &tio, sizeof(tio)) != 0)
+        return -1;
+    if (out_pty_echo_enabled != NULL)
+        *out_pty_echo_enabled = ((tio.lflag & DUET_PTY_ECHO) != 0U) ? 1 : 0;
+    return 0;
+}
+
+static int native_get_winsize(void* ctx, long handle, duet_shell_winsize_t* out_ws)
+{
+    (void)ctx;
+    if (handle <= 0L || out_ws == NULL)
+        return -1;
+    duet_winsize_t ws;
+    if (duet_pty_ioctl((unsigned long)handle, DUET_TIOCGWINSZ, &ws, sizeof(ws)) != 0)
+        return -1;
+    out_ws->rows = ws.ws_row;
+    out_ws->cols = ws.ws_col;
+    out_ws->xpixel = ws.ws_xpixel;
+    out_ws->ypixel = ws.ws_ypixel;
+    return 0;
 }
 
 static long native_read_fn(void* ctx, long handle, void* buf, size_t len)
 {
     (void)ctx;
     if (handle > 0L)
-        return duet_handle_read((unsigned long)handle, buf, len);
+    {
+        const long n = duet_handle_read((unsigned long)handle, buf, len);
+        if (n >= 0L)
+            return n;
+        const unsigned mask = duet_pty_poll((unsigned long)handle);
+        if ((mask & DUET_PTY_POLLIN) != 0U)
+            return duet_handle_read((unsigned long)handle, buf, len);
+        if ((mask & (DUET_PTY_POLLHUP | DUET_PTY_POLLERR)) != 0U)
+            return 0L;
+        return DUET_SHELL_ERR_AGAIN;
+    }
     return (long)read(STDIN_FILENO, buf, len);
 }
 
@@ -1338,7 +1405,19 @@ static long native_write_fn(void* ctx, long handle, const void* buf, size_t len)
 {
     (void)ctx;
     if (handle > 0L)
-        return duet_handle_write((unsigned long)handle, buf, len);
+    {
+        for (int tries = 0; tries < 256; ++tries)
+        {
+            const long n = duet_handle_write((unsigned long)handle, buf, len);
+            if (n != 0L)
+                return n;
+            const unsigned mask = duet_pty_poll((unsigned long)handle);
+            if ((mask & (DUET_PTY_POLLHUP | DUET_PTY_POLLERR)) != 0U)
+                return -1L;
+            duet_sleep_ms(1UL);
+        }
+        return 0L;
+    }
     return (long)write(STDOUT_FILENO, buf, len);
 }
 
@@ -1362,18 +1441,19 @@ static void native_sleep_ms_fn(void* ctx, unsigned long ms)
     duet_sleep_ms(ms);
 }
 
-int main(void)
+int main(int argc, char** argv, char** envp)
 {
     duet_shell_io_ops_t ops;
     ops.ctx = NULL;
     ops.open_pts = native_open_pts;
-    ops.configure_pty = NULL;
-    ops.get_winsize = NULL;
+    ops.configure_pty = native_configure_pty;
+    ops.get_winsize = native_get_winsize;
     ops.read_fn = native_read_fn;
     ops.write_fn = native_write_fn;
     ops.close_fn = native_close_fn;
     ops.getpid_fn = native_getpid_fn;
     ops.sleep_ms_fn = native_sleep_ms_fn;
-    return duet_shell_run_with_args(0, NULL, NULL, &ops);
+    const char* duet_pts_env = duet_shell_find_env_value((const char* const*)envp, "DUET_PTS");
+    return duet_shell_run_with_args(argc, (const char* const*)argv, duet_pts_env, &ops);
 }
 #endif

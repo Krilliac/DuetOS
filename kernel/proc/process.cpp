@@ -687,6 +687,7 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     p->lifecycle_state = ProcessLifecycleState::Private;
     p->termination_state = ProcessTerminationState::Open;
     p->win32_exit_status = 0;
+    p->win32_exit_time_100ns = 0;
     p->job_inheritance_parent = spawn_parent != nullptr ? ProcessKeySnapshot(spawn_parent) : kInvalidProcessKey;
     u64 name_len = 0;
     while (name[name_len] != '\0' && name_len + 1 < Process::kNameCap)
@@ -1316,6 +1317,16 @@ u32 ProcessWin32ExitCodeSnapshot(const Process* process)
     KASSERT((published & kWin32ExitStatusPublished) != 0, "core/process",
             "Exited Process has no durable Win32 exit status");
     return static_cast<u32>(published);
+}
+
+i64 ProcessExitTimeSnapshot(const Process* process)
+{
+    KASSERT(process != nullptr, "core/process", "ProcessExitTimeSnapshot null process");
+    if (ProcessLifecycleLoad(process) != ProcessLifecycleState::Exited)
+        return 0;
+
+    const i64 recorded = __atomic_load_n(&process->win32_exit_time_100ns, __ATOMIC_ACQUIRE);
+    return (recorded > 0) ? recorded : 1;
 }
 
 ProcessKey ProcessKeySnapshot(const Process* process)
@@ -3283,6 +3294,16 @@ void ProcessCompleteExitFromReaper(Process* process)
     // pin is a precondition. No scheduler, runtime-admission, or table lock is
     // held across any callback or resource destructor.
     TeardownProcessRuntimeResources(process, true);
+
+    // Publish a strictly positive 100-ns exit timestamp before Exited so
+    // SYS_PROCESS_QUERY_INFO(ProcessTimes).ExitTime is non-zero as soon as
+    // termination becomes observable (even if the exit code is 259 / STILL_ACTIVE).
+    constexpr u64 kHundredNsPerTick = 100'000ULL;
+    constexpr u64 kMaxTicks = 0x7FFF'FFFF'FFFF'FFFFULL / kHundredNsPerTick;
+    const u64 exit_ticks = sched::SchedNowTicks();
+    const u64 clamped_ticks = (exit_ticks == 0) ? 1ULL : ((exit_ticks > kMaxTicks) ? kMaxTicks : exit_ticks);
+    __atomic_store_n(&process->win32_exit_time_100ns, static_cast<i64>(clamped_ticks * kHundredNsPerTick),
+                     __ATOMIC_RELEASE);
 
     // Publish the terminal lifecycle before making child status visible. A
     // parent already polling its queue must never observe a ready wait row

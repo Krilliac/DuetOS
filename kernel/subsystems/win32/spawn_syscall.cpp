@@ -268,20 +268,21 @@ u64 SpawnDetectedExecutable(const char* name, const char* raw_path, const u8* by
     const bool is_linux_elf = ((flags & kProcessSpawnFlagLinuxAbi) != 0) || (file_len > 7 && bytes[7] == 3) ||
                               ::duetos::core::ElfIsPie(bytes, file_len) || (pt_loads > 1) ||
                               ::duetos::core::ElfReadInterp(bytes, file_len, interp_probe, sizeof(interp_probe));
+    char exec_path[256] = {};
+    BuildNormalizedExecPath(raw_path, exec_path);
+    char argv_storage[384] = {};
+    const char* child_argv[32] = {};
+    const u64 child_argc = TokenizeCmdlineForElf(opt_cmdline, exec_path, argv_storage, child_argv);
     if (is_linux_elf)
     {
-        char exec_path[256] = {};
-        BuildNormalizedExecPath(raw_path, exec_path);
-        char argv_storage[384] = {};
-        const char* child_argv[32] = {};
-        const u64 child_argc = TokenizeCmdlineForElf(opt_cmdline, exec_path, argv_storage, child_argv);
         return ::duetos::core::SpawnElfLinux(name, bytes, file_len, child_caps, root, frame_budget, tick_budget,
                                              child_ceiling, exec_path, child_argv, child_argc, nullptr, 0, prepare,
                                              prepare_arg);
     }
 
     return ::duetos::core::SpawnElfFile(name, bytes, file_len, child_caps, root, frame_budget, tick_budget,
-                                        child_ceiling, prepare, prepare_arg);
+                                        child_ceiling, exec_path, child_argv, child_argc, nullptr, 0, prepare,
+                                        prepare_arg);
 }
 
 struct ProcessSpawnThreadOut
