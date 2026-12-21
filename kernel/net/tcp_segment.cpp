@@ -897,7 +897,7 @@ void DrainSendBuffer(Tcb& t, u32 extra_cwnd)
     }
     // Wake any waiter blocked on space.
     if (kSndBufBytes - t.sndbuf_count >= t.mss_send)
-        sched::WaitQueueWakeAll(&t.write_wq);
+        SignalTcb(t, t.write_wq);
 
     // Persist / SWS-override timer (RFC 9293 3.8.6.1 and 3.8.6.2.1 (4)). DrainSendBuffer runs on every send
     // opportunity AND after each inbound ACK updates snd_wnd, so it owns arm/disarm. A shut window with queued data
@@ -937,6 +937,14 @@ void ArmRtxTimer(Tcb& t)
     t.rtx_deadline = NowTicks() + t.rto_ticks;
 }
 
+void SignalTcb(Tcb& t, sched::WaitQueue& wq)
+{
+    // Release pairs with the scheduler's acquire load under its own lock: the waiter either sees the new value and does
+    // not park, or is already queued and gets the wake.
+    __atomic_fetch_add(&t.event_seq, 1, __ATOMIC_RELEASE);
+    sched::WaitQueueWakeAll(&wq);
+}
+
 void EnterTimeWait(Tcb& t)
 {
     t.state = State::TimeWait;
@@ -948,8 +956,8 @@ void EnterTimeWait(Tcb& t)
     for (u32 i = 0; i < kRtxQueueMax; ++i)
         t.rtx_queue[i].len = 0;
     t.rtx_deadline = 0;
-    sched::WaitQueueWakeAll(&t.read_wq);
-    sched::WaitQueueWakeAll(&t.write_wq);
+    SignalTcb(t, t.read_wq);
+    SignalTcb(t, t.write_wq);
 }
 
 bool NotifyParentAccept(Tcb& child)
@@ -1052,9 +1060,9 @@ void DropTcb(u32 idx)
             --parent->syn_backlog_count;
         t.parent_listener = 0;
     }
-    sched::WaitQueueWakeAll(&t.read_wq);
-    sched::WaitQueueWakeAll(&t.write_wq);
-    sched::WaitQueueWakeAll(&t.connect_wq);
+    SignalTcb(t, t.read_wq);
+    SignalTcb(t, t.write_wq);
+    SignalTcb(t, t.connect_wq);
     sched::WaitQueueWakeAll(&t.accept_wq);
     FreeTcbBuffers(t);
     const u8 gen = u8(t.generation + 1);
@@ -1358,7 +1366,7 @@ bool DeliverPayload(Tcb& t, u32 seq, const u8* data, u32 len)
         // Shrink advertised window by the bytes we hold.
         const u32 free_after = kRcvBufBytes - t.rcvbuf_count;
         t.rcv_wnd = free_after;
-        sched::WaitQueueWakeAll(&t.read_wq);
+        SignalTcb(t, t.read_wq);
         return true;
     }
     // Out-of-order — stash in oo_queue.
@@ -1549,7 +1557,7 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
             t.rtx_deadline = 0;
             t.state = State::Established;
             SendSegment(t, kFlagAck, t.snd_nxt, t.rcv_nxt, nullptr, 0);
-            sched::WaitQueueWakeAll(&t.connect_wq);
+            SignalTcb(t, t.connect_wq);
             // Kick any queued data.
             DrainSendBuffer(t);
         }
@@ -1627,7 +1635,7 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
             t.state = State::Established;
             if (NotifyParentAccept(t) && out_woke_accept != nullptr)
                 *out_woke_accept = true;
-            sched::WaitQueueWakeAll(&t.connect_wq);
+            SignalTcb(t, t.connect_wq);
             // Fall through to data processing.
         }
         else
@@ -1875,7 +1883,7 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
             t.peer_fin_seen = true;
             t.peer_fin_seq = fin_seq;
             t.rcv_nxt = fin_seq + 1;
-            sched::WaitQueueWakeAll(&t.read_wq);
+            SignalTcb(t, t.read_wq);
             switch (t.state)
             {
             case State::Established:
@@ -1925,7 +1933,7 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
     }
     // Wake any sender if peer window opened up.
     if (t.snd_wnd > 0)
-        sched::WaitQueueWakeAll(&t.write_wq);
+        SignalTcb(t, t.write_wq);
 }
 
 void HandleListenSyn(u32 listener_idx, const NetInterfaceSnapshot& interface, const MacAddress& peer_mac,

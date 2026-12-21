@@ -272,6 +272,10 @@ struct Tcb
     sched::WaitQueue read_wq;
     sched::WaitQueue write_wq;
     sched::WaitQueue connect_wq;
+    // Bumped before every wake of the three queues above (SignalTcb), so a waiter can prove that nothing happened
+    // between its last look and its park. Never reset, not even when the slot is reused: a waiter still holding the
+    // previous owner's value must see a change.
+    u64 event_seq;
 
     // Bucket linkage. kBucketNone for chain tail.
     u8 bucket_next;
@@ -496,6 +500,11 @@ u32 BuildOptions(const Tcb& t, u8 flags, u8* opts);
 /// over kReassQueueMax — at the v0 cap (8) it's cheaper than a
 /// running counter we'd have to keep in sync.
 u32 OoSegmentCount(const Tcb& t);
+
+// Publish an event on `t` and wake everything parked on `wq` (one of t's own queues). Caller holds g_tcb_lock. Every
+// wake of read_wq / write_wq / connect_wq goes through here; a bare WaitQueueWakeAll would leave a waiter that has
+// looked but not yet parked asleep.
+void SignalTcb(Tcb& t, sched::WaitQueue& wq);
 
 // Move a TCB into TIME_WAIT (arms the 2*MSL timer).
 void EnterTimeWait(Tcb& t);

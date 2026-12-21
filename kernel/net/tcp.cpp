@@ -756,7 +756,9 @@ bool WaitConnected(TcbId id, u64 timeout_ticks)
             sync::SpinLockRelease(g_tcb_lock, flags);
             return false;
         }
-        if (t->state == State::Established)
+        // Anything past the handshake counts: a server that answers and closes at once has already moved us on to
+        // CLOSE_WAIT, with its data waiting to be read.
+        if (static_cast<u8>(t->state) >= static_cast<u8>(State::Established))
         {
             sync::SpinLockRelease(g_tcb_lock, flags);
             return true;
@@ -772,10 +774,10 @@ bool WaitConnected(TcbId id, u64 timeout_ticks)
             sync::SpinLockRelease(g_tcb_lock, flags);
             return false;
         }
-        const u64 wait = deadline - now;
-        const u64 step = (wait < 5) ? wait : 5;
+        const StreamWait wait{&t->connect_wq, &t->event_seq, __atomic_load_n(&t->event_seq, __ATOMIC_RELAXED)};
         sync::SpinLockRelease(g_tcb_lock, flags);
-        sched::SchedSleepTicks(step);
+        if (StreamWaitPark(wait, deadline - now) == sched::WaitQueueBlockResult::Cancelled)
+            return false;
     }
 }
 
@@ -893,6 +895,7 @@ void Close(TcbId id)
     // update -- moving the TCB to FinWait1 / LastAck at that point.
     t->tx_closed = true;
     DrainSendBuffer(*t);
+    SignalTcb(*t, t->write_wq); // a writer parked on a full buffer must learn that no more bytes are taken
     sync::SpinLockRelease(g_tcb_lock, flags);
     SocketNotifyActivity();
 }
@@ -1325,20 +1328,43 @@ bool IsIpv6(TcbId id)
     return t != nullptr && t->is_ipv6;
 }
 
-sched::WaitQueue* RecvWaitQueue(TcbId id)
+bool RecvWaitSnapshot(TcbId id, StreamWait* out)
 {
     using namespace internal;
     sync::SpinLockGuard guard(g_tcb_lock);
     Tcb* t = TcbFromId(id);
-    return (t == nullptr) ? nullptr : &t->read_wq;
+    if (t == nullptr)
+        return false;
+    *out = StreamWait{&t->read_wq, &t->event_seq, __atomic_load_n(&t->event_seq, __ATOMIC_RELAXED)};
+    return true;
 }
 
-sched::WaitQueue* SendWaitQueue(TcbId id)
+bool SendWaitSnapshot(TcbId id, StreamWait* out)
 {
     using namespace internal;
     sync::SpinLockGuard guard(g_tcb_lock);
     Tcb* t = TcbFromId(id);
-    return (t == nullptr) ? nullptr : &t->write_wq;
+    if (t == nullptr)
+        return false;
+    *out = StreamWait{&t->write_wq, &t->event_seq, __atomic_load_n(&t->event_seq, __ATOMIC_RELAXED)};
+    return true;
+}
+
+sched::WaitQueueBlockResult StreamWaitPark(const StreamWait& wait, u64 ticks)
+{
+    const u64 park = (ticks < kStreamParkMaxTicks) ? ticks : kStreamParkMaxTicks;
+    return sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(wait.wq, wait.sequence, wait.observed, park);
+}
+
+void WakeStreamWaiters(TcbId id)
+{
+    using namespace internal;
+    sync::SpinLockGuard guard(g_tcb_lock);
+    Tcb* t = TcbFromId(id);
+    if (t == nullptr)
+        return;
+    SignalTcb(*t, t->read_wq);
+    SignalTcb(*t, t->write_wq);
 }
 
 // TCP_NODELAY. The socket layer forwards opt_tcp_nodelay here (SocketSetTcpNodelay and on every TCB a socket

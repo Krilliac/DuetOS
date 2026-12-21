@@ -128,6 +128,12 @@ Task* WaitQueueWakeOne(WaitQueue*)
 {
     return nullptr;
 }
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQueue*, const u64* sequence, u64 observed,
+                                                                         u64)
+{
+    return __atomic_load_n(sequence, __ATOMIC_ACQUIRE) != observed ? WaitQueueBlockResult::SequenceChanged
+                                                                   : WaitQueueBlockResult::TimedOut;
+}
 u64 WaitQueueWakeAll(WaitQueue*)
 {
     return 0;

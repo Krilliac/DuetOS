@@ -250,9 +250,31 @@ bool GetLocalEndpointV6(TcbId id, Ipv6Address* out_ip6, u16* out_port);
 bool GetPeerEndpointV6(TcbId id, Ipv6Address* out_ip6, u16* out_port);
 bool IsIpv6(TcbId id);
 
-/// Wait queues for blocking I/O at the socket layer.
-sched::WaitQueue* RecvWaitQueue(TcbId id);
-sched::WaitQueue* SendWaitQueue(TcbId id);
+/// Blocking I/O at the socket layer. Usage, in a loop: take the snapshot, make the non-blocking attempt, re-check any
+/// caller-side condition (socket closed, shut down), then StreamWaitPark. An event that arrives anywhere after the
+/// snapshot makes the park return at once. The pointers name static TCB storage and stay valid after the connection is
+/// gone; the sequence is never reset, so reuse of the slot also ends the wait.
+struct StreamWait
+{
+    sched::WaitQueue* wq;
+    const u64* sequence;
+    u64 observed;
+};
+
+/// False when `id` is dead (the non-blocking attempt reports that too).
+bool RecvWaitSnapshot(TcbId id, StreamWait* out);
+bool SendWaitSnapshot(TcbId id, StreamWait* out);
+
+/// Longest single park. Well under the hung-task threshold (30 s), so a reader of an idle connection is not reported as
+/// a stuck task.
+inline constexpr u64 kStreamParkMaxTicks = 1000;
+
+/// Park for at most min(ticks, kStreamParkMaxTicks). Task context, no locks held. Callers loop on every result except
+/// Cancelled, which means the task is being killed and must unwind.
+sched::WaitQueueBlockResult StreamWaitPark(const StreamWait& wait, u64 ticks);
+
+/// Make every task parked on this connection look again: something outside TCP changed (socket shutdown or close).
+void WakeStreamWaiters(TcbId id);
 
 /// Per-TCB options.
 bool SetNoDelay(TcbId id, bool on);

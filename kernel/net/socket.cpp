@@ -812,6 +812,21 @@ void FinishSocketTeardown(const SocketTeardown& td)
     NotifySocketPollWake();
 }
 
+// The last user reference went away while an operation still pins the slot. That operation may be parked on the TCB, not
+// on the socket, so wake it there; it sees `closing` and unwinds, which lets the deferred teardown run. Takes
+// g_sock_lock and g_tcb_lock one after the other, never nested.
+void WakePinnedStreamWaiters(u32 idx)
+{
+    tcp::TcbId tcb = tcp::kInvalidTcbId;
+    {
+        sync::SpinLockGuard guard(g_sock_lock);
+        if (g_pool[idx].in_use && g_pool[idx].closing)
+            tcb = g_pool[idx].tcb;
+    }
+    if (tcb != tcp::kInvalidTcbId)
+        tcp::WakeStreamWaiters(tcb);
+}
+
 // Caller holds g_sock_lock. Reserved slots are allocation transactions
 // in flight; they are not free even though their Socket is not live yet.
 u32 FindFreeSocketSlotLocked()
@@ -1135,6 +1150,7 @@ bool SocketReleaseOwned(u32 idx, u64 pid)
     sync::SpinLockRelease(g_sock_lock, flags);
     if (became_closing && !td.taken)
     {
+        WakePinnedStreamWaiters(idx);
         NotifySocketClose(idx);
         NotifySocketPollWake();
     }
@@ -1193,6 +1209,7 @@ void SocketReleaseByOwner(u64 pid)
             // a transient operation pin defers FinishSocketTeardown.
             if (became_closing && !td.taken)
             {
+                WakePinnedStreamWaiters(i);
                 NotifySocketClose(i);
                 NotifySocketPollWake();
             }
@@ -1226,6 +1243,7 @@ void SocketRelease(u32 idx)
     sync::SpinLockRelease(g_sock_lock, flags);
     if (became_closing && !td.taken)
     {
+        WakePinnedStreamWaiters(idx);
         NotifySocketClose(idx);
         NotifySocketPollWake();
     }
@@ -2222,6 +2240,8 @@ i64 SocketSendStream(u32 idx, const u8* data, u32 len)
     u32 sent_total = 0;
     while (sent_total < len)
     {
+        tcp::StreamWait wait{};
+        const bool can_wait = tcp::SendWaitSnapshot(state.tcb, &wait);
         const i32 n = tcp::Send(state.tcb, data + sent_total, len - sent_total);
         if (n < 0)
         {
@@ -2232,11 +2252,13 @@ i64 SocketSendStream(u32 idx, const u8* data, u32 len)
         }
         if (n == 0)
         {
-            // Buffer full — sleep on the wait queue until acks
-            // open room.
-            sched::SchedSleepTicks(1);
+            // Buffer full — park until an ACK opens room, the connection
+            // dies or the socket is closed under us.
             if (!SocketAlive(idx))
-                return (sent_total > 0) ? static_cast<i64>(sent_total) : -32;
+                return -32;
+            if (can_wait &&
+                tcp::StreamWaitPark(wait, tcp::kStreamParkMaxTicks) == sched::WaitQueueBlockResult::Cancelled)
+                return -4; // -EINTR: this task is being killed
             continue;
         }
         sent_total += static_cast<u32>(n);
@@ -2309,6 +2331,8 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap)
     u64 deadline = 0;
     while (true)
     {
+        tcp::StreamWait wait{};
+        const bool can_wait = tcp::RecvWaitSnapshot(state.tcb, &wait);
         const i32 n = tcp::RecvNonblocking(state.tcb, out, cap);
         if (n > 0)
         {
@@ -2326,6 +2350,9 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap)
             // -2: would block — wait for data or peer FIN. Bound the wait
             // by the socket's recv timeout (if set) so an established-but-
             // silent peer can't hang the caller forever.
+            if (!SocketAlive(idx) || SocketReadShutdown(idx))
+                return 0;
+            u64 park = tcp::kStreamParkMaxTicks;
             if (timeout != 0)
             {
                 const u64 now = ::duetos::time::TickCount();
@@ -2338,10 +2365,10 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap)
                 {
                     return -110; // -ETIMEDOUT: peer silent past recv timeout
                 }
+                park = deadline - now;
             }
-            sched::SchedSleepTicks(1);
-            if (!SocketAlive(idx) || SocketReadShutdown(idx))
-                return 0;
+            if (can_wait && tcp::StreamWaitPark(wait, park) == sched::WaitQueueBlockResult::Cancelled)
+                return -4; // -EINTR: this task is being killed
             continue;
         }
         (void)ReconcileRetiredStreamTcb(pin);
@@ -2369,6 +2396,7 @@ bool SocketShutdown(u32 idx, u32 how)
         return false;
     tcp::TcbId half_close = tcp::kInvalidTcbId;
     tcp::TcbId half_close6 = tcp::kInvalidTcbId; // dual-stack listener's IPv6 half
+    tcp::TcbId parked = tcp::kInvalidTcbId;
     i32 drop_recv_pipe = -1;
     i32 drop_send_pipe = -1;
     {
@@ -2376,6 +2404,7 @@ bool SocketShutdown(u32 idx, u32 how)
         Socket& s = g_pool[idx];
         if (!s.in_use || s.closing)
             return false;
+        parked = s.tcb;
         if (how == 0 || how == 2)
         {
             s.shutdown_flags |= 0x1;
@@ -2422,6 +2451,8 @@ bool SocketShutdown(u32 idx, u32 how)
         tcp::Close(half_close);
     if (half_close6 != tcp::kInvalidTcbId)
         tcp::Close(half_close6);
+    if (parked != tcp::kInvalidTcbId)
+        tcp::WakeStreamWaiters(parked);
     NotifySocketPollWake();
     return true;
 }

@@ -45,6 +45,7 @@ A TCB (transmission control block) holds the per-connection state:
 | `rtx_deadline`, `timewait_deadline`, `delack_deadline`, `keepalive_deadline` | Timer fields, all in scheduler ticks. |
 | `sndbuf`, `rcvbuf`, `rtx_queue`, `oo_queue` | Heap-allocated buffers. |
 | `read_wq`, `write_wq`, `connect_wq`, `accept_wq` | Wait queues for blocking I/O. |
+| `event_seq` | Bumped before every wake of the first three queues; survives reuse of the slot. |
 | `backlog_ring` | Listener-only: queue of accepted children. |
 
 Each TCB is ~2 KiB of metadata. The data buffers (`sndbuf`, `rcvbuf`,
@@ -124,6 +125,28 @@ treat `ESTABLISHED` **and** `CLOSE_WAIT` children as acceptable, so a
 peer that sends data and FIN before `accept()` still hands over its
 bytes and then EOF. A queued child found in any other live state is
 reset and dropped when popped, never left holding a slot.
+
+### Blocking connect, send and recv
+
+Blocked callers park on the connection's own wait queue; nothing polls
+per tick. The socket loop takes a `StreamWait` snapshot
+(`RecvWaitSnapshot` / `SendWaitSnapshot`: queue + `event_seq`), makes the
+non-blocking attempt, re-checks its own conditions (socket closed, shut
+down, receive timeout), then calls `StreamWaitPark`. The scheduler
+compares `event_seq` under its lock, so an event that lands between the
+attempt and the park ends the wait at once. `SignalTcb` is the only place
+that wakes these queues: data, FIN, ACK room, reset, TIME_WAIT, slot
+teardown, and (through `WakeStreamWaiters`) a local shutdown or the last
+close of the socket. `event_seq` is never reset, so a reader whose slot was
+freed and handed to another connection wakes, finds its `TcbId` dead and
+returns. One park lasts at most `kStreamParkMaxTicks` (10 s), below the
+hung-task threshold. A killed task gets `Cancelled` and unwinds with
+`-EINTR`. `connect` counts any state from `ESTABLISHED` on as success, so a
+server that answers and closes at once is not reported as a timeout.
+
+Measured with `bench tcp` on an 8 MiB download (QEMU WHPX, user
+networking, release-lab build): 1.7 MiB/s with one-tick sleeps, about
+9 MiB/s with event waits.
 
 ### Loopback listeners and martians
 
