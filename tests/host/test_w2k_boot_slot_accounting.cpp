@@ -1209,7 +1209,7 @@ void TestLostRecordNeverReseeded()
 // Installed-disk GRUB 2.12 EFI heap headroom: the kernel-generated grub.cfg
 // must carry the same pad function as boot/grub/grub.cfg and call it between
 // `multiboot2` and `boot` in every entry (OVMF #UD at RIP ~0x2129 otherwise).
-const char kExpectedPayloadLine[] = "    set gfxpayload=1280x800x32,1280x720x32,1024x768x32";
+const char kExpectedPayloadLine[] = "    set gfxpayload=1280x800x32,1280x720x32,1024x768x32,1024x768,auto";
 const char kExpectedPadLine[] =
     "    set duetos_heap_pad=\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"; "
     "for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; "
@@ -1251,7 +1251,7 @@ void CheckHeadroomShape(const char* label, const u8* buf, u64 len, u64 cap)
         }
         if (i < first_entry && t == "insmod all_video")
             video = true;
-        if (i < first_entry && t == "set gfxmode=1280x800x32,1280x720x32,1024x768x32")
+        if (i < first_entry && t == "set gfxmode=1280x800x32,1280x720x32,1024x768x32,1024x768,auto")
             modes = true;
         if (t.rfind("multiboot2 ", 0) == 0)
         {

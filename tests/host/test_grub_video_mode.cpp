@@ -13,8 +13,17 @@
 //   - the installed-disk grub.cfg, produced here by the real generator
 //     (kernel/fs/boot_slot.cpp GrubCfgGenerateWithRoot).
 // Both must hand the kernel the same mode list for every menu entry, the
-// menu (gfxmode) must use that list too, and its last entry must be the
-// boot.S fallback.
+// menu (gfxmode) must use that list too, and the list must end with the
+// value `multiboot2` itself builds from the boot.S request
+// ("1024x768x32,1024x768,auto").
+//
+// That tail matters on PC BIOS. At `boot` GRUB 2.12 (grub-core/loader/
+// multiboot.c, grub_multiboot_set_video_mode) asks the video layer for
+// "<gfxpayload>;text" on BIOS and "<gfxpayload>;auto" on EFI. A list of
+// 32-bpp modes only therefore drops a BIOS machine whose VBE has none of
+// them at 32 bpp (QEMU `-vga cirrus`: 24 bpp at most) to VGA text, and the
+// kernel has no framebuffer, although it draws 24-bpp surfaces. PickMode
+// below models that choice.
 
 #include "boot_slot_spinlock_shim.h"
 #include "fs/boot_slot.h"
@@ -54,10 +63,12 @@ void LogWith2Values(LogLevel, const char*, const char*, const char*, u64, const 
 namespace
 {
 
-// The decided default: WXGA first, then 720p, then the boot.S fallback.
-const char kModeList[] = "1280x800x32,1280x720x32,1024x768x32";
-// What `multiboot2` leaves in gfxpayload (any value that is not a mode list).
-const char kKernelTagPayload[] = "<kernel framebuffer tag>";
+// The decided default: WXGA first, then 720p, then what `multiboot2` builds
+// from the boot.S request (that mode at 32 bpp, at any depth, then anything).
+const char kModeList[] = "1280x800x32,1280x720x32,1024x768x32,1024x768,auto";
+// What `multiboot2` leaves in gfxpayload for the boot.S request: GRUB 2.12
+// grub_multiboot_set_console formats "%dx%dx%d,%dx%d,auto".
+const char kKernelTagPayload[] = "1024x768x32,1024x768,auto";
 
 std::string Trim(const std::string& s)
 {
@@ -166,6 +177,74 @@ struct GrubModel
         return boots;
     }
 };
+
+// --- What `boot` sets, per firmware and adapter ---------------------------
+
+struct VideoMode
+{
+    u32 width;
+    u32 height;
+    u32 bpp;
+};
+
+enum class Firmware
+{
+    Bios,
+    Efi,
+};
+
+std::string ModeName(const VideoMode& m)
+{
+    return std::to_string(m.width) + "x" + std::to_string(m.height) + "x" + std::to_string(m.bpp);
+}
+
+// One list entry against the adapter: "WxHxD" is exact, "WxH" takes the
+// deepest mode of that size, "auto" takes the largest mode there is. Returns
+// an empty string when the adapter has nothing for it.
+std::string MatchEntry(const std::string& entry, const std::vector<VideoMode>& modes)
+{
+    u32 want_w = 0;
+    u32 want_h = 0;
+    u32 want_bpp = 0;
+    const bool any = (entry == "auto");
+    if (!any && std::sscanf(entry.c_str(), "%ux%ux%u", &want_w, &want_h, &want_bpp) < 2)
+        return {};
+    const VideoMode* best = nullptr;
+    for (const VideoMode& m : modes)
+    {
+        if (!any && (m.width != want_w || m.height != want_h || (want_bpp != 0 && m.bpp != want_bpp)))
+            continue;
+        const u64 area = static_cast<u64>(m.width) * m.height;
+        const u64 best_area = (best == nullptr) ? 0 : static_cast<u64>(best->width) * best->height;
+        if (best == nullptr || area > best_area || (area == best_area && m.bpp > best->bpp))
+            best = &m;
+    }
+    return (best == nullptr) ? std::string() : ModeName(*best);
+}
+
+// The mode GRUB sets at `boot`: the first entry of "<gfxpayload>;<default>"
+// the adapter has, where the default is "text" on PC BIOS and "auto" on EFI.
+// "text" means no framebuffer for the kernel.
+std::string PickMode(const std::string& gfxpayload, Firmware fw, const std::vector<VideoMode>& modes)
+{
+    std::string spec = gfxpayload + ((fw == Firmware::Bios) ? ";text" : ";auto");
+    for (char& c : spec)
+    {
+        if (c == ';')
+            c = ',';
+    }
+    std::stringstream ss(spec);
+    std::string entry;
+    while (std::getline(ss, entry, ','))
+    {
+        if (entry == "text")
+            return "text";
+        const std::string hit = MatchEntry(entry, modes);
+        if (!hit.empty())
+            return hit;
+    }
+    return "text";
+}
 
 std::string ReadFile(const char* path)
 {
@@ -281,13 +360,49 @@ int main()
         }
     }
 
-    // The list ends on the mode boot.S asks for, the one every other
-    // grub.cfg (tools/) still boots with.
+    // The list ends with exactly what `multiboot2` builds from the boot.S
+    // request, the value every other grub.cfg (tools/) still boots with, so
+    // the function only ever puts better modes in front of GRUB's own list.
     const std::string fallback = BootAsmFallbackMode();
     EXPECT_TRUE(fallback == "1024x768x32");
+    const std::string tag_payload = fallback + "," + fallback.substr(0, fallback.rfind('x')) + ",auto";
+    EXPECT_TRUE(tag_payload == kKernelTagPayload);
     const std::string list = kModeList;
-    EXPECT_TRUE(list.size() > fallback.size() &&
-                list.compare(list.size() - fallback.size(), fallback.size(), fallback) == 0);
+    EXPECT_TRUE(list.size() > tag_payload.size() &&
+                list.compare(list.size() - tag_payload.size(), tag_payload.size(), tag_payload) == 0);
+
+    // The model of GRUB's choice at `boot`.
+    const std::vector<VideoMode> std_vga = {
+        {640, 480, 32},  {800, 600, 32},  {1024, 768, 32},  {1280, 720, 32},
+        {1280, 800, 32}, {1920, 1080, 32}, {1024, 768, 24}, {1280, 800, 24},
+    };
+    // QEMU `-vga cirrus`: nothing at 32 bpp, 24 bpp up to 1024x768.
+    const std::vector<VideoMode> cirrus = {
+        {640, 480, 24}, {800, 600, 24}, {1024, 768, 24}, {1280, 1024, 16}, {1024, 768, 16},
+    };
+    const std::vector<VideoMode> small_panel = {{640, 480, 32}, {800, 600, 32}};
+    const std::vector<VideoMode> xga_only = {{640, 480, 32}, {1024, 768, 32}};
+    EXPECT_TRUE(PickMode("640x480x32", Firmware::Bios, cirrus) == "text");
+    EXPECT_TRUE(PickMode("640x480x32", Firmware::Efi, cirrus) == "1280x1024x16");
+    EXPECT_TRUE(PickMode("1024x768", Firmware::Bios, cirrus) == "1024x768x24");
+
+    // What the shipped files hand the kernel on each kind of machine. The
+    // payload is the one both files were just shown to end up with.
+    const std::string shipped = iso_boots.empty() ? std::string() : iso_boots[0].gfxpayload;
+    for (const Firmware fw : {Firmware::Bios, Firmware::Efi})
+    {
+        EXPECT_TRUE(PickMode(shipped, fw, std_vga) == "1280x800x32");
+        EXPECT_TRUE(PickMode(shipped, fw, xga_only) == "1024x768x32");
+        // No 32-bpp mode at all: still a framebuffer, at the fallback size.
+        const std::string on_cirrus = PickMode(shipped, fw, cirrus);
+        if (on_cirrus != "1024x768x24")
+            std::fprintf(stderr, "  no 32-bpp VBE mode: kernel gets '%s'\n", on_cirrus.c_str());
+        EXPECT_TRUE(on_cirrus == "1024x768x24");
+        // None of the named sizes: the largest mode there is, never text.
+        EXPECT_TRUE(PickMode(shipped, fw, small_panel) == "800x600x32");
+    }
+    // An entry that never calls the function boots with GRUB's own list.
+    EXPECT_TRUE(PickMode(kKernelTagPayload, Firmware::Bios, cirrus) == "1024x768x24");
 
     return duetos_host_test::finish_main("grub_video_mode");
 }

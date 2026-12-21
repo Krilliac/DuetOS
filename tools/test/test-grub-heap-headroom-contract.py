@@ -36,7 +36,9 @@ VIDEO MODE
     same list, and no `gfxpayload` assignment exists outside the function
     (one before `multiboot2` would be dead). What GRUB ends up with, for
     the ISO file and for the real generator's output, is compared by
-    tests/host/test_grub_video_mode.cpp.
+    tests/host/test_grub_video_mode.cpp. The list keeps GRUB's own tail
+    ("1024x768x32,1024x768,auto") so a BIOS machine without 32-bpp VBE
+    modes still gets a framebuffer instead of GRUB's ";text" default.
 """
 
 from __future__ import annotations
@@ -55,8 +57,12 @@ PAD_RE = re.compile(
     r'do set duetos_heap_pad="\\?\$\{duetos_heap_pad\}\\?\$\{duetos_heap_pad\}"; done; '
     r"unset duetos_heap_pad; unset duetos_heap_i"
 )
-# Default video modes, best first; the last one is the boot.S fallback.
-VIDEO_MODES = "1280x800x32,1280x720x32,1024x768x32"
+# Default video modes, best first. The tail is what `multiboot2` itself puts
+# in gfxpayload for the boot.S request ("%dx%dx%d,%dx%d,auto"); without it a
+# PC BIOS whose VBE has none of the 32-bpp modes gets GRUB's ";text" default
+# and the kernel has no framebuffer.
+GRUB_TAG_TAIL = "1024x768x32,1024x768,auto"
+VIDEO_MODES = "1280x800x32,1280x720x32," + GRUB_TAG_TAIL
 FUNC_BODY_RE = r"function duetos_heap_headroom \{\n    set gfxpayload=" + re.escape(VIDEO_MODES) + r"\n    " + PAD_RE.pattern + r"\n\}"
 BOOT_SLOT = ROOT / "kernel" / "fs" / "boot_slot.cpp"
 _C_ESCAPES = {"n": "\n", '"': '"', "\\": "\\"}
