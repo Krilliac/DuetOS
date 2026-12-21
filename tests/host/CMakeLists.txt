@@ -11009,6 +11009,9 @@ add_test(
 
 # Deep Pass FIX-dp-sec-core-diag: security/audit/diag, panic/hung-task,
 # PE/sched/breakpoints, Linux syscalls, and Win32 CFG/input/BitBlt regressions.
+# The first four targets compile/extract kernel TUs using GNU builtins
+# (__builtin_memcpy, __atomic_*, __builtin_return_address), so gate them off MSVC.
+if(NOT MSVC)
 add_host_test(dp_sec_audit_diag)
 target_compile_definitions(test_dp_sec_audit_diag PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
 target_sources(
@@ -11117,6 +11120,7 @@ if(NOT MSVC)
 endif()
 host_kernel_function(dp_sec_linux subsystems/linux/linux_file_mmap.cpp "i64 FileCtxWrite" dp_sec_linux_file_ctx_write)
 host_kernel_function(dp_sec_linux subsystems/linux/syscall_io.cpp "i64 DoFallocate" dp_sec_linux_do_fallocate)
+endif()
 
 add_host_test(dp_sec_win32_cfg_input)
 target_compile_definitions(test_dp_sec_win32_cfg_input PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
