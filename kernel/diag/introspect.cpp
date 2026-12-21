@@ -5,6 +5,7 @@
 #include "diag/fix_journal.h"
 #include "fs/fat32.h"
 #include "log/klog.h"
+#include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "util/result.h"
 
@@ -33,16 +34,38 @@ struct FixFileHeader
 };
 static_assert(sizeof(FixFileHeader) == 16, "FixFileHeader layout pinned to on-disk ABI");
 
-// All mutable state behind one lock — the introspector is touched
-// from boot bring-up and from the dintro shell command on a single
-// CPU at a time, but the lock keeps the contract honest if a future
-// caller fires from a worker thread.
+// All mutable state behind g_lock (SpinLock), except blocking FAT32 reads
+// during LoadPriorDigest which are serialised by g_load_mutex (sleeping
+// Mutex) into g_parse_scratch so g_lock is NEVER held across FAT32 I/O.
 ::duetos::sync::SpinLock g_lock;
+constinit ::duetos::sched::Mutex g_load_mutex{};
+PriorEntry g_parse_scratch[kPriorDigestCap] = {};
 PriorEntry g_prior[kPriorDigestCap] = {};
 u32 g_prior_used = 0;
 u32 g_prior_dropped = 0;
 bool g_prior_loaded = false;
 IntrospectStats g_stats = {};
+
+// Holds g_load_mutex for one scope; before the scheduler has a current task
+// nothing can race, so early-boot callers proceed unlocked.
+struct LoadLockScope
+{
+    bool held = false;
+    LoadLockScope()
+    {
+        if (::duetos::sched::CurrentTask() == nullptr)
+            return;
+        ::duetos::sched::MutexLock(&g_load_mutex);
+        held = true;
+    }
+    ~LoadLockScope()
+    {
+        if (held)
+            ::duetos::sched::MutexUnlock(&g_load_mutex);
+    }
+    LoadLockScope(const LoadLockScope&) = delete;
+    LoadLockScope& operator=(const LoadLockScope&) = delete;
+};
 
 // Bounded equality for source pins. Mirrors the same helper in
 // fix_journal.cpp — comparing against a pin that was stored at the
@@ -108,6 +131,9 @@ bool ReadFileFully(const ::duetos::fs::fat32::Volume* v, const ::duetos::fs::fat
 // match our 128-byte record stride.
 struct ParseCtx
 {
+    PriorEntry* dst;
+    u32 dst_used;
+    u32 dst_dropped;
     u8 accum[kFixRecordStride];
     u32 accum_len;
     u32 saw_header;
@@ -118,7 +144,7 @@ struct ParseCtx
 
 bool ConsumeRecord(const u8* rec, ParseCtx* p)
 {
-    // Layout matches FixRecord — see kernel/diag/fix_journal.h. The
+    // Layout matches FixRecord -- see kernel/diag/fix_journal.h. The
     // offsets are part of the on-disk ABI; bumping FixFileVersion is
     // the only sanctioned way to move them.
     //
@@ -137,18 +163,18 @@ bool ConsumeRecord(const u8* rec, ParseCtx* p)
     u32 magic;
     __builtin_memcpy(&magic, rec, 4);
     if (magic != kFixRecordMagic)
-        return true; // torn row — skip, mirror gen-fix-* tools
+        return true; // torn row -- skip, mirror gen-fix-* tools
 
     u32 repeat;
     __builtin_memcpy(&repeat, rec + 40, 4);
     u8 detector = rec[46];
 
-    if (g_prior_used >= kPriorDigestCap)
+    if (p->dst_used >= kPriorDigestCap)
     {
-        ++g_prior_dropped;
+        ++p->dst_dropped;
         return true;
     }
-    PriorEntry& slot = g_prior[g_prior_used++];
+    PriorEntry& slot = p->dst[p->dst_used++];
     slot.detector = detector;
     slot.repeat = repeat;
     char src_pin[40];
@@ -238,48 +264,61 @@ bool IsSelftestPin(const char* pin)
 
 void LoadPriorDigest()
 {
-    u32 loaded_count = 0;
-    bool loaded_ok = false;
     {
         ::duetos::sync::SpinLockGuard guard(g_lock);
         if (g_prior_loaded)
-        {
             return;
-        }
-        namespace fat = ::duetos::fs::fat32;
-        const fat::Volume* v = fat::Fat32Volume(0);
-        if (v == nullptr)
+    }
+
+    u32 loaded_count = 0;
+    bool loaded_ok = false;
+    {
+        // Perform all blocking FAT32 I/O under the sleeping mutex so g_lock
+        // (an IRQ-disabling SpinLock) is never held across filesystem I/O.
+        LoadLockScope load_lock;
         {
-            g_stats.prior_present = 0;
-            g_prior_loaded = true; // single-shot — don't keep probing
-            return;
-        }
-        fat::DirEntry e;
-        if (!fat::Fat32LookupPath(v, "KERNEL.F0", &e))
-        {
-            g_stats.prior_present = 0;
-            g_prior_loaded = true;
-            return;
+            ::duetos::sync::SpinLockGuard guard(g_lock);
+            if (g_prior_loaded)
+                return;
         }
 
+        namespace fat = ::duetos::fs::fat32;
+        const fat::Volume* v = fat::Fat32Volume(0);
         ParseCtx ctx = {};
-        g_prior_used = 0;
-        g_prior_dropped = 0;
-        const bool ok = ReadFileFully(v, &e, &OnChunk, &ctx);
-        if (!ok || ctx.header_bad)
+        ctx.dst = g_parse_scratch;
+        bool read_ok = false;
+        if (v != nullptr)
         {
-            g_prior_used = 0;
-            g_prior_dropped = 0;
-            g_stats.prior_present = 0;
-            g_prior_loaded = true;
-            return;
+            fat::DirEntry e{};
+            if (fat::Fat32LookupPath(v, "KERNEL.F0", &e))
+            {
+                read_ok = ReadFileFully(v, &e, &OnChunk, &ctx) && !ctx.header_bad;
+            }
         }
-        g_stats.prior_present = 1;
-        g_stats.prior_loaded = g_prior_used;
-        g_stats.prior_dropped = g_prior_dropped;
-        g_prior_loaded = true;
-        loaded_count = g_prior_used;
-        loaded_ok = true;
+
+        {
+            ::duetos::sync::SpinLockGuard guard(g_lock);
+            if (g_prior_loaded)
+                return;
+            if (!read_ok)
+            {
+                g_prior_used = 0;
+                g_prior_dropped = 0;
+                g_stats.prior_present = 0;
+                g_prior_loaded = true; // single-shot -- don't keep probing
+                return;
+            }
+            for (u32 i = 0; i < ctx.dst_used; ++i)
+                g_prior[i] = g_parse_scratch[i];
+            g_prior_used = ctx.dst_used;
+            g_prior_dropped = ctx.dst_dropped;
+            g_stats.prior_present = 1;
+            g_stats.prior_loaded = g_prior_used;
+            g_stats.prior_dropped = g_prior_dropped;
+            g_prior_loaded = true;
+            loaded_count = g_prior_used;
+            loaded_ok = true;
+        }
     }
     if (loaded_ok)
     {

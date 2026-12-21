@@ -9,7 +9,6 @@ X(SYS_SPAWN, (1ULL << ::duetos::core::kCapFsRead) | (1ULL << ::duetos::core::kCa
 X(SYS_FILE_FSTAT, (1ULL << ::duetos::core::kCapFsRead))
 X(SYS_BP_INSTALL, (1ULL << ::duetos::core::kCapDebug))
 X(SYS_BP_REMOVE, (1ULL << ::duetos::core::kCapDebug))
-X(SYS_FILE_WRITE, (1ULL << ::duetos::core::kCapFsWrite))
 X(SYS_FILE_CREATE, (1ULL << ::duetos::core::kCapFsWrite))
 X(SYS_THREAD_CREATE, (1ULL << ::duetos::core::kCapSpawnThread))
 X(SYS_WIN_GET_KEYSTATE, (1ULL << ::duetos::core::kCapInput))

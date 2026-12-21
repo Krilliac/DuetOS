@@ -788,13 +788,25 @@ Result<u64> GrowMftTable(Volume& v)
     const u64 new_total_records = new_total_bytes / rec_size;
 
     const u32 bm_off = FindAttribute(g_w_sys_rec, rec_size, kAttrTypeBitmap);
-    if (bm_off == 0 || g_w_sys_rec[bm_off + 8] != 0)
+    if (bm_off == 0 || bm_off + 0x18u > rec_size || g_w_sys_rec[bm_off + 8] != 0)
     {
         (void)FreeClusterRuns(v, new_runs, new_run_count);
-        return Err{ErrorCode::OutOfMemory};
+        return Err{ErrorCode::Corrupt};
+    }
+    const u32 old_bm_attr_len = LoadLe32(g_w_sys_rec + bm_off + 4);
+    if (old_bm_attr_len < 0x18u || u64(bm_off) + old_bm_attr_len > rec_size)
+    {
+        (void)FreeClusterRuns(v, new_runs, new_run_count);
+        return Err{ErrorCode::Corrupt};
     }
     const u32 old_bm_len = LoadLe32(g_w_sys_rec + bm_off + 0x10);
     const u16 old_bm_val = LoadLe16(g_w_sys_rec + bm_off + 0x14);
+    if (old_bm_val < 0x18u || u64(old_bm_val) + old_bm_len > old_bm_attr_len ||
+        u64(bm_off) + old_bm_val + old_bm_len > rec_size)
+    {
+        (void)FreeClusterRuns(v, new_runs, new_run_count);
+        return Err{ErrorCode::Corrupt};
+    }
     const u32 new_bm_len = u32((new_total_records + 7) / 8);
     if (new_bm_len > 256)
     {
@@ -825,13 +837,14 @@ Result<u64> GrowMftTable(Volume& v)
     }
 
     const u32 bmo = FindAttribute(g_w_sys_rec, rec_size, kAttrTypeBitmap);
-    if (bmo == 0)
+    if (bmo == 0 || bmo + 0x18u > rec_size || g_w_sys_rec[bmo + 8] != 0)
     {
         (void)FreeClusterRuns(v, new_runs, new_run_count);
         return Err{ErrorCode::Corrupt};
     }
     const u16 bm_val_off = LoadLe16(g_w_sys_rec + bmo + 0x14);
-    if (!duetos_ntfs_bitmap_set(g_w_sys_rec + bmo + bm_val_off, new_bm_len, old_records))
+    if (bm_val_off < 0x18u || u64(bmo) + bm_val_off + new_bm_len > rec_size ||
+        !duetos_ntfs_bitmap_set(g_w_sys_rec + bmo + bm_val_off, new_bm_len, old_records))
     {
         (void)FreeClusterRuns(v, new_runs, new_run_count);
         return Err{ErrorCode::Corrupt};
@@ -1083,6 +1096,49 @@ enum class NodeSpliceStatus
     Corrupt,
 };
 
+struct ResidentIndexRootLayout
+{
+    u32 attr_len;
+    u16 val_off;
+    u32 val_len;
+    u32 entry_start; // offset within $INDEX_ROOT value (0x10 + entries_off)
+    u32 list_end;    // offset within $INDEX_ROOT value (0x10 + index_used)
+    u32 blk_size;
+};
+
+// Overflow-safe validation of a resident `$INDEX_ROOT` attribute and its
+// embedded index node header before any caller reads `blk_size`, copies
+// entries, or splices nodes (gm:s24:00, gm:s24:01, gm:s24:02).
+bool ValidateResidentIndexRoot(const u8* rec, u32 rec_size, u32 ir_off, ResidentIndexRootLayout* out)
+{
+    if (rec == nullptr || out == nullptr || ir_off == 0 || ir_off + 0x18u > rec_size)
+        return false;
+    if (rec[ir_off + 8] != 0)
+        return false;
+    const u32 attr_len = LoadLe32(rec + ir_off + 4);
+    if (attr_len < 0x18u || u64(ir_off) + attr_len > rec_size)
+        return false;
+    const u32 val_len = LoadLe32(rec + ir_off + 0x10);
+    const u16 val_off = LoadLe16(rec + ir_off + 0x14);
+    if (val_off < 0x18u || val_len < 0x20u || u64(val_off) + val_len > attr_len ||
+        u64(ir_off) + val_off + val_len > rec_size)
+        return false;
+    const u32 ir_val = ir_off + val_off;
+    const u32 entries_off = LoadLe32(rec + ir_val + 0x10 + 0x00);
+    const u32 index_used = LoadLe32(rec + ir_val + 0x10 + 0x04);
+    const u64 e64 = 0x10ull + u64(entries_off);
+    const u64 end64 = 0x10ull + u64(index_used);
+    if (e64 < 0x20ull || e64 > end64 || end64 > u64(val_len))
+        return false;
+    out->attr_len = attr_len;
+    out->val_off = val_off;
+    out->val_len = val_len;
+    out->entry_start = u32(e64);
+    out->list_end = u32(end64);
+    out->blk_size = LoadLe32(rec + ir_val + 0x08);
+    return true;
+}
+
 NodeSpliceStatus SpliceEntryInNodeBuf(u8* buf, u32 entry_start, u32* io_list_end, u32 max_list_end, const char* name,
                                       const u8* new_entry, u32 new_len, bool allow_replace, u64* out_replaced_ref,
                                       bool do_remove)
@@ -1097,12 +1153,12 @@ NodeSpliceStatus SpliceEntryInNodeBuf(u8* buf, u32 entry_start, u32* io_list_end
     bool found_match = false;
     u32 match_len = 0;
 
-    while (cur + 0x10 <= list_end)
+    while (cur <= list_end && list_end - cur >= 0x10u)
     {
         const u16 elen = LoadLe16(buf + cur + 0x08);
         const u16 klen = LoadLe16(buf + cur + 0x0A);
         const u16 eflags = LoadLe16(buf + cur + 0x0C);
-        if (elen < 0x10 || cur + elen > list_end)
+        if (elen < 0x10 || u64(cur) + elen > list_end)
             return NodeSpliceStatus::Corrupt;
         if ((eflags & kIndexEntryLast) != 0)
         {
@@ -1163,7 +1219,7 @@ NodeSpliceStatus SpliceEntryInNodeBuf(u8* buf, u32 entry_start, u32* io_list_end
         if (out_replaced_ref != nullptr)
             *out_replaced_ref = LoadLe64(buf + target_off) & 0x0000FFFFFFFFFFFFull;
         const u32 old_len = match_len;
-        if (list_end - old_len + new_len > max_list_end)
+        if (u64(list_end - old_len) + new_len > max_list_end)
             return NodeSpliceStatus::NoRoom;
         const u32 tail_start = target_off + old_len;
         const u32 tail_bytes = list_end - tail_start;
@@ -1186,7 +1242,7 @@ NodeSpliceStatus SpliceEntryInNodeBuf(u8* buf, u32 entry_start, u32* io_list_end
         return NodeSpliceStatus::Ok;
     }
 
-    if (list_end + new_len > max_list_end)
+    if (u64(list_end) + new_len > max_list_end)
         return NodeSpliceStatus::NoRoom;
     const u32 tail_bytes = list_end - target_off;
     for (u32 i = tail_bytes; i > 0; --i)
@@ -1300,21 +1356,16 @@ Result<void> SpillIndexRootToAlloc(Volume& v, u64 dir_mft, u8* dir_rec, const ch
     const u16 bps = v.bytes_per_sector;
     const u32 bpc = u32(bps) * u32(v.sectors_per_cluster);
     const u32 ir_off = FindIndexAttribute(dir_rec, rec_size, kAttrTypeIndexRoot);
-    if (ir_off == 0)
+    ResidentIndexRootLayout ir{};
+    if (!ValidateResidentIndexRoot(dir_rec, rec_size, ir_off, &ir))
         return Err{ErrorCode::Corrupt};
 
-    const u16 ir_val_off = LoadLe16(dir_rec + ir_off + 0x14);
-    const u32 ir_val = ir_off + ir_val_off;
-    u32 blk_size = LoadLe32(dir_rec + ir_val + 0x08);
+    u32 blk_size = ir.blk_size;
     if (!IsPowerOfTwoU32(blk_size) || blk_size < bps || blk_size > kMaxIndexBlockSize)
         blk_size = (v.index_block_size >= bps && v.index_block_size <= kMaxIndexBlockSize) ? v.index_block_size : 1024u;
 
-    const u32 ir_hdr = ir_val + 0x10;
-    const u32 old_entries_off = LoadLe32(dir_rec + ir_hdr + 0x00);
-    const u32 old_used = LoadLe32(dir_rec + ir_hdr + 0x04);
-    const u32 old_start = ir_hdr + old_entries_off;
-    const u32 old_end = ir_hdr + old_used;
-    const u32 old_span = old_end - old_start; // includes sentinel
+    const u32 old_start = ir_off + ir.val_off + ir.entry_start;
+    const u32 old_span = ir.list_end - ir.entry_start; // includes sentinel
 
     const u64 min_alloc_bytes = (blk_size >= bpc) ? blk_size : bpc;
     const u64 alloc_clusters = min_alloc_bytes / bpc;
@@ -1328,7 +1379,7 @@ Result<void> SpillIndexRootToAlloc(Volume& v, u64 dir_mft, u8* dir_rec, const ch
                        &blk0_end);
 
     u32 need_blocks = 1;
-    if (blk0_entry + old_span + new_len <= blk_size)
+    if (u64(blk0_entry) + old_span + new_len <= blk_size)
     {
         ByteCopy(g_w_indx_buf + blk0_entry, dir_rec + old_start, old_span);
         blk0_end = blk0_entry + old_span;
@@ -1349,7 +1400,7 @@ Result<void> SpillIndexRootToAlloc(Volume& v, u64 dir_mft, u8* dir_rec, const ch
     else
     {
         // Existing entries fill block 0 -> place existing into block 0, new into block 1.
-        if (blk0_entry + old_span > blk_size)
+        if (u64(blk0_entry) + old_span > blk_size)
         {
             (void)FreeClusterRuns(v, ia_runs, ia_count);
             return Err{ErrorCode::Corrupt};
@@ -1381,8 +1432,12 @@ Result<void> SpillIndexRootToAlloc(Volume& v, u64 dir_mft, u8* dir_rec, const ch
         InitEmptyIndxBlock(g_w_indx_buf, blk_size, bps, SelfVcnForIndxBlock(1, blk_size, bpc), v.journal_lsn,
                            &blk1_entry, &blk1_end);
         u64 unused_ref = 0;
-        (void)SpliceEntryInNodeBuf(g_w_indx_buf, blk1_entry, &blk1_end, blk_size, name, new_entry, new_len, false,
-                                   &unused_ref, false);
+        if (SpliceEntryInNodeBuf(g_w_indx_buf, blk1_entry, &blk1_end, blk_size, name, new_entry, new_len, false,
+                                 &unused_ref, false) != NodeSpliceStatus::Ok)
+        {
+            (void)FreeClusterRuns(v, ia_runs, ia_count);
+            return Err{ErrorCode::Corrupt};
+        }
         auto wr1 = StampAndWriteIndxBlock(v, ia_runs, ia_count, 1, blk_size, blk1_end);
         if (!wr1)
         {
@@ -1468,20 +1523,16 @@ Result<void> IndexInsertEntry(Volume& v, u64 dir_mft, u64 child_ref_with_seq, bo
     {
         // Resident `$INDEX_ROOT` only.
         const u32 ir_off = FindIndexAttribute(g_w_parent_rec, rec_size, kAttrTypeIndexRoot);
-        if (ir_off == 0 || g_w_parent_rec[ir_off + 8] != 0)
-            return Err{ErrorCode::Corrupt};
-        const u32 ir_attr_len = LoadLe32(g_w_parent_rec + ir_off + 4);
-        const u16 val_off = LoadLe16(g_w_parent_rec + ir_off + 0x14);
-        const u32 val_len = LoadLe32(g_w_parent_rec + ir_off + 0x10);
-        if (val_off < 0x18 || val_len < 0x20 || u64(ir_off) + val_off + val_len > rec_size)
+        ResidentIndexRootLayout ir{};
+        if (!ValidateResidentIndexRoot(g_w_parent_rec, rec_size, ir_off, &ir))
             return Err{ErrorCode::Corrupt};
 
         // Check if resident $INDEX_ROOT can grow inside MFT record.
         u8 ir_buf[kMaxMftRecordSize];
-        ByteCopy(ir_buf, g_w_parent_rec + ir_off + val_off, val_len);
-        const u32 old_used = LoadLe32(ir_buf + 0x10 + 0x04);
-        const u32 entry_start = 0x10u + LoadLe32(ir_buf + 0x10 + 0x00);
-        u32 list_end = 0x10u + old_used;
+        ByteZero(ir_buf, sizeof(ir_buf));
+        ByteCopy(ir_buf, g_w_parent_rec + ir_off + ir.val_off, ir.val_len);
+        const u32 entry_start = ir.entry_start;
+        u32 list_end = ir.list_end;
 
         bool found_unused = false;
         u32 old_attr = 0;
@@ -1492,12 +1543,14 @@ Result<void> IndexInsertEntry(Volume& v, u64 dir_mft, u64 child_ref_with_seq, bo
                               &old_len_unused, &ins_unused, &rec_end_off))
             return Err{ErrorCode::Corrupt};
         const u32 room_left = (rec_size > rec_end_off + 4u) ? (rec_size - rec_end_off - 4u) : 0u;
-        const u32 max_ir_val = AlignUp8(val_off + val_len) + room_left - val_off;
+        const u64 aligned_val_end = AlignUp8(u32(ir.val_off) + ir.val_len);
+        const u64 max_ir_val64 = (aligned_val_end >= ir.val_off) ? (aligned_val_end - ir.val_off + room_left) : 0ull;
+        const u32 max_ir_val =
+            (max_ir_val64 < sizeof(ir_buf)) ? static_cast<u32>(max_ir_val64) : static_cast<u32>(sizeof(ir_buf));
 
         u64 replaced_ref = 0;
-        const NodeSpliceStatus st = SpliceEntryInNodeBuf(
-            ir_buf, entry_start, &list_end, (max_ir_val < sizeof(ir_buf)) ? max_ir_val : u32(sizeof(ir_buf)), name,
-            new_entry, new_len, allow_replace, &replaced_ref, false);
+        const NodeSpliceStatus st = SpliceEntryInNodeBuf(ir_buf, entry_start, &list_end, max_ir_val, name, new_entry,
+                                                         new_len, allow_replace, &replaced_ref, false);
         if (st == NodeSpliceStatus::AlreadyExists)
             return Err{ErrorCode::AlreadyExists};
         if (st == NodeSpliceStatus::Corrupt)
@@ -1518,17 +1571,16 @@ Result<void> IndexInsertEntry(Volume& v, u64 dir_mft, u64 child_ref_with_seq, bo
                 return {};
             }
             // Fall through to INDX spill if UpsertAttribute hit alignment edge.
-            (void)ir_attr_len;
         }
         return SpillIndexRootToAlloc(v, dir_mft, g_w_parent_rec, name, new_entry, new_len);
     }
 
     // Large directory with `$INDEX_ALLOCATION` INDX leaf blocks.
     const u32 ir_off = FindIndexAttribute(g_w_parent_rec, rec_size, kAttrTypeIndexRoot);
-    if (ir_off == 0)
+    ResidentIndexRootLayout ir{};
+    if (!ValidateResidentIndexRoot(g_w_parent_rec, rec_size, ir_off, &ir))
         return Err{ErrorCode::Corrupt};
-    const u32 ir_val = ir_off + LoadLe16(g_w_parent_rec + ir_off + 0x14);
-    const u32 blk_size = LoadLe32(g_w_parent_rec + ir_val + 0x08);
+    const u32 blk_size = ir.blk_size;
     if (!IsPowerOfTwoU32(blk_size) || blk_size < bps || blk_size > kMaxIndexBlockSize)
         return Err{ErrorCode::Corrupt};
 
@@ -1717,19 +1769,19 @@ Result<void> IndexRemoveEntry(Volume& v, u64 dir_mft, const char* name)
     const u32 bpc = u32(bps) * u32(v.sectors_per_cluster);
 
     const u32 ir_off = FindIndexAttribute(g_w_parent_rec, rec_size, kAttrTypeIndexRoot);
-    if (ir_off == 0 || g_w_parent_rec[ir_off + 8] != 0)
-        return Err{ErrorCode::Corrupt};
-    const u16 val_off = LoadLe16(g_w_parent_rec + ir_off + 0x14);
-    const u32 val_len = LoadLe32(g_w_parent_rec + ir_off + 0x10);
-    if (val_off < 0x18 || val_len < 0x20 || u64(ir_off) + val_off + val_len > rec_size)
+    ResidentIndexRootLayout ir{};
+    if (!ValidateResidentIndexRoot(g_w_parent_rec, rec_size, ir_off, &ir))
         return Err{ErrorCode::Corrupt};
 
     u8 ir_buf[kMaxMftRecordSize];
-    ByteCopy(ir_buf, g_w_parent_rec + ir_off + val_off, val_len);
-    const u32 entry_start = 0x10u + LoadLe32(ir_buf + 0x10 + 0x00);
-    u32 list_end = 0x10u + LoadLe32(ir_buf + 0x10 + 0x04);
+    ByteZero(ir_buf, sizeof(ir_buf));
+    ByteCopy(ir_buf, g_w_parent_rec + ir_off + ir.val_off, ir.val_len);
+    const u32 entry_start = ir.entry_start;
+    u32 list_end = ir.list_end;
     const NodeSpliceStatus ir_st =
-        SpliceEntryInNodeBuf(ir_buf, entry_start, &list_end, val_len, name, nullptr, 0, false, nullptr, true);
+        SpliceEntryInNodeBuf(ir_buf, entry_start, &list_end, ir.val_len, name, nullptr, 0, false, nullptr, true);
+    if (ir_st == NodeSpliceStatus::Corrupt)
+        return Err{ErrorCode::Corrupt};
     if (ir_st == NodeSpliceStatus::Ok)
     {
         StoreLe32(ir_buf + 0x10 + 0x04, list_end - 0x10u);
@@ -1790,9 +1842,13 @@ Result<void> IndexRemoveEntry(Volume& v, u64 dir_mft, const char* name)
             if (duetos_ntfs_bitmap_clear(dir_bm, dir_bm_len, b))
             {
                 const u32 bm_attr_off = FindIndexAttribute(g_w_parent_rec, rec_size, kAttrTypeBitmap);
-                if (bm_attr_off != 0 && g_w_parent_rec[bm_attr_off + 8] == 0)
+                if (bm_attr_off != 0 && bm_attr_off + 0x18u <= rec_size && g_w_parent_rec[bm_attr_off + 8] == 0)
                 {
+                    const u32 bm_alen = LoadLe32(g_w_parent_rec + bm_attr_off + 4);
                     const u16 bvo = LoadLe16(g_w_parent_rec + bm_attr_off + 0x14);
+                    if (bm_alen < 0x18u || u64(bm_attr_off) + bm_alen > rec_size || bvo < 0x18u ||
+                        u64(bvo) + dir_bm_len > bm_alen || u64(bm_attr_off) + bvo + dir_bm_len > rec_size)
+                        return Err{ErrorCode::Corrupt};
                     ByteCopy(g_w_parent_rec + bm_attr_off + bvo, dir_bm, dir_bm_len);
                     RESULT_TRY(WriteMftRecordInternal(v, dir_mft, g_w_parent_rec));
                 }
@@ -2224,10 +2280,14 @@ Result<void> NtfsWriteFileImpl(Volume& v, u64 mft_ref, u64 offset, const void* b
     RESULT_TRY(EnsureNonResidentCapacity(v, mft_ref, g_w_child_rec, old_data, new_size, runs, &run_count, &alloc_bytes,
                                          added_runs, &added_count));
 
-    // Zero-fill any uninitialized gap [old_data.size_bytes .. offset) when appending past EOF.
-    if (offset > old_data.size_bytes)
+    // Zero-fill any uninitialized gap [old_init .. offset) so raising
+    // initialized_size never exposes stale cluster data when
+    // old_data.initialized_size < old_data.size_bytes (gm:s24:04).
+    const u64 old_init =
+        (old_data.initialized_size < old_data.size_bytes) ? old_data.initialized_size : old_data.size_bytes;
+    if (offset > old_init)
     {
-        auto zg = ZeroRunStreamBytes(v, runs, run_count, old_data.size_bytes, offset - old_data.size_bytes);
+        auto zg = ZeroRunStreamBytes(v, runs, run_count, old_init, offset - old_init);
         if (!zg)
         {
             (void)FreeClusterRuns(v, added_runs, added_count);
@@ -2242,9 +2302,10 @@ Result<void> NtfsWriteFileImpl(Volume& v, u64 mft_ref, u64 offset, const void* b
         return wr_pay;
     }
 
+    const u64 new_init = (end_off > old_init) ? end_off : old_init;
     u8 attr_tmp[512];
     auto attr_res = BuildNonResidentAttr(attr_tmp, sizeof(attr_tmp), kAttrTypeData, nullptr, runs, run_count,
-                                         alloc_bytes, new_size, new_size);
+                                         alloc_bytes, new_size, new_init);
     if (!attr_res ||
         !UpsertAttribute(g_w_child_rec, v.mft_record_size, kAttrTypeData, nullptr, attr_tmp, attr_res.value()))
     {
@@ -2305,8 +2366,11 @@ Result<void> NtfsTruncateFile(Volume& v, u64 mft_ref, u64 new_size)
 
     const u32 bpc = u32(v.bytes_per_sector) * u32(v.sectors_per_cluster);
     const u64 max_res = MaxResidentDataCapacity(g_w_child_rec, v.mft_record_size);
+    const u64 old_init =
+        (old_data.initialized_size < old_data.size_bytes) ? old_data.initialized_size : old_data.size_bytes;
 
-    // Grow path: zero-fill [old_data.size_bytes .. new_size).
+    // Grow path: zero-fill [old_init .. new_size) so previously uninitialized
+    // tail bytes never become readable when initialized_size advances (gm:s24:04).
     if (new_size > old_data.size_bytes)
     {
         if (old_data.resident && new_size <= max_res && new_size <= sizeof(g_w_file_stage))
@@ -2324,7 +2388,7 @@ Result<void> NtfsTruncateFile(Volume& v, u64 mft_ref, u64 new_size)
         u32 added_count = 0;
         RESULT_TRY(EnsureNonResidentCapacity(v, mft_ref, g_w_child_rec, old_data, new_size, runs, &run_count,
                                              &alloc_bytes, added_runs, &added_count));
-        auto zg = ZeroRunStreamBytes(v, runs, run_count, old_data.size_bytes, new_size - old_data.size_bytes);
+        auto zg = ZeroRunStreamBytes(v, runs, run_count, old_init, new_size - old_init);
         if (!zg)
         {
             (void)FreeClusterRuns(v, added_runs, added_count);
@@ -2364,11 +2428,18 @@ Result<void> NtfsTruncateFile(Volume& v, u64 mft_ref, u64 new_size)
     }
 
     // Demote back to resident `$DATA` when shrinking small enough (`new_size == 0`
-    // or <= max_res), committing MFT record before freeing clusters.
+    // or <= max_res), committing MFT record before freeing clusters. Zero-fill
+    // any bytes past `old_init` instead of reading stale cluster bytes (gm:s24:04).
     if (new_size <= max_res && new_size <= sizeof(g_w_file_stage))
     {
         if (new_size > 0)
-            RESULT_TRY(ReadRunStreamBytes(v, old_data.runs, old_data.run_count, 0, new_size, g_w_file_stage, true));
+        {
+            ByteZero(g_w_file_stage, new_size);
+            const u64 valid_copy = (new_size < old_init) ? new_size : old_init;
+            if (valid_copy > 0)
+                RESULT_TRY(
+                    ReadRunStreamBytes(v, old_data.runs, old_data.run_count, 0, valid_copy, g_w_file_stage, true));
+        }
         u8 attr_tmp[kMaxMftRecordSize];
         const u32 res_len = BuildResidentAttr(attr_tmp, sizeof(attr_tmp), kAttrTypeData, nullptr,
                                               (new_size > 0) ? g_w_file_stage : nullptr, u32(new_size), nullptr);
@@ -2415,9 +2486,19 @@ Result<void> NtfsTruncateFile(Volume& v, u64 mft_ref, u64 new_size)
     if (new_alloc > new_size)
         (void)ZeroRunStreamBytes(v, kept, kept_count, new_size, new_alloc - new_size);
 
+    // Preserve uninitialized tail (never bump initialized_size up to new_size);
+    // if old_init == 0 on a non-empty file, explicitly zero [0..new_size) so
+    // readers treating initialized_size == 0 as full-size cannot expose stale bytes.
+    u64 new_init = (old_init < new_size) ? old_init : new_size;
+    if (new_init == 0 && new_size > 0)
+    {
+        RESULT_TRY(ZeroRunStreamBytes(v, kept, kept_count, 0, new_size));
+        new_init = new_size;
+    }
+
     u8 attr_tmp[512];
     auto attr_res = BuildNonResidentAttr(attr_tmp, sizeof(attr_tmp), kAttrTypeData, nullptr, kept, kept_count,
-                                         new_alloc, new_size, new_size);
+                                         new_alloc, new_size, new_init);
     if (!attr_res)
         return Err{attr_res.error()};
     RESULT_TRY(UpsertAttribute(g_w_child_rec, v.mft_record_size, kAttrTypeData, nullptr, attr_tmp, attr_res.value()));
@@ -2537,8 +2618,13 @@ Result<void> NtfsRename(Volume& v, const char* old_path, const char* new_path)
     RESULT_TRY(UpsertAttribute(g_w_child_rec, v.mft_record_size, kAttrTypeFileName, nullptr, attr_tmp, fn_attr_len));
 
     // Read overwritten target record (if any) before replacing `$I30` link.
+    u64 dst_old_ref_seq = 0;
     if (dst_exists)
+    {
         RESULT_TRY(NtfsReadMftRecord(v, dst_existing.mft_reference, g_w_aux_rec));
+        const u16 dst_seq = LoadLe16(g_w_aux_rec + 0x10);
+        dst_old_ref_seq = dst_existing.mft_reference | (u64(dst_seq ? dst_seq : 1u) << 48);
+    }
 
     u64 replaced_ref = 0;
     RESULT_TRY(IndexInsertEntry(v, dst_parent, child_ref_seq, src_entry.is_directory, dst_leaf,
@@ -2549,9 +2635,18 @@ Result<void> NtfsRename(Volume& v, const char* old_path, const char* new_path)
         auto rem = IndexRemoveEntry(v, src_parent, src_leaf);
         if (!rem)
         {
-            // Rollback dst_parent insertion if not overwriting existing file.
+            // Rollback dst_parent mutation: remove the new entry if dst did not
+            // exist, or restore the overwritten destination entry if it did (db:s24:01).
             if (!dst_exists)
+            {
                 (void)IndexRemoveEntry(v, dst_parent, dst_leaf);
+            }
+            else
+            {
+                const char* restore_name = (dst_existing.name[0] != '\0') ? dst_existing.name : dst_leaf;
+                (void)IndexInsertEntry(v, dst_parent, dst_old_ref_seq, dst_existing.is_directory, restore_name,
+                                       /*allow_replace=*/true, nullptr);
+            }
             return rem;
         }
     }

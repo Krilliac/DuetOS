@@ -741,10 +741,11 @@ bool MlmeEnsureTimerService()
             // A frame reaching here with FC.Protected set had
             // WirelessFrameRx::protection_verified (checked above), and PMF is
             // only ever active on a driver that sets it from real decrypt / MIC
-            // evidence (WirelessDeviceOps::verifies_mgmt_protection). GAP: no
-            // in-tree hardware driver delivers management frames to this stack
-            // yet, so none declares the capability; only the software mock AP
-            // device does.
+            // evidence (WirelessDeviceOps::verifies_mgmt_protection). GAP: the
+            // data plane now supports software CCMP-128 and GCMP-128, but no
+            // hardware driver registers a WirelessDevice with live RX/TX ops yet
+            // (see Roadmap: "Wireless: first hardware WirelessDevice"); only the
+            // software mock AP device exercises PMF management protection today.
             if (wdev->pmf_active && (fc & kFcProtected) == 0u)
             {
                 ++wdev->unprotected_mgmt_drops;

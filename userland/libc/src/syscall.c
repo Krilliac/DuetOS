@@ -110,46 +110,91 @@ long duet_spawn_ex(const char* path, unsigned long flags, const duet_spawn_stdio
     return (rv <= 0) ? -1 : rv;
 }
 
+#ifdef DUET_LIBC_HOST_TEST
+extern long duet_libc_host_process_query_info(unsigned long proc_handle, unsigned long info_class, void* buf,
+                                              unsigned long buf_len, unsigned int* out_retlen);
+extern void duet_libc_host_sleep_ms(unsigned long ms);
+#endif
+
+static long duet_sys_process_query_info(unsigned long proc_handle, unsigned long info_class, void* buf,
+                                        unsigned long buf_len, unsigned int* out_retlen)
+{
+#ifdef DUET_LIBC_HOST_TEST
+    return duet_libc_host_process_query_info(proc_handle, info_class, buf, buf_len, out_retlen);
+#else
+    long status;
+    __asm__ volatile("mov %5, %%r10\n\t"
+                     "mov %6, %%r8\n\t"
+                     "int $0x80"
+                     : "=a"(status)
+                     : "a"((long)DUET_SYS_PROCESS_QUERY_INFO), "D"(proc_handle), "S"((long)info_class), "d"(buf),
+                       "r"((long)buf_len), "r"((long)out_retlen)
+                     : "r10", "r8", "rcx", "r11", "memory");
+    return status;
+#endif
+}
+
 int duet_process_wait(unsigned long proc_handle, unsigned int* out_exit_code)
 {
     if (proc_handle == 0)
         return -1;
 
-    struct duet_proc_basic_info
+    const unsigned long kProcessBasicInfo = 0UL;
+    const unsigned long kProcessTimes = 4UL;
+
+    struct duet_proc_times
     {
-        unsigned long exit_status;
-        unsigned long peb_base;
-        unsigned long affinity_mask;
-        unsigned long base_priority;
-        unsigned long unique_pid;
-        unsigned long inherited_from_pid;
+        int64_t create_time;
+        int64_t exit_time;
+        int64_t kernel_time;
+        int64_t user_time;
     };
 
+    struct duet_proc_basic_info
+    {
+        uint64_t exit_status;
+        uint64_t peb_base;
+        uint64_t affinity_mask;
+        uint64_t base_priority;
+        uint64_t unique_pid;
+        uint64_t inherited_from_pid;
+    };
+
+    /* Poll ProcessTimes::exit_time rather than comparing exit_status against
+     * STILL_ACTIVE (259u), so a child that legitimately exits with 259 does
+     * not hang forever. */
     for (;;)
+    {
+        struct duet_proc_times times;
+        unsigned int retlen = 0;
+        __builtin_memset(&times, 0, sizeof(times));
+
+        const long status =
+            duet_sys_process_query_info(proc_handle, kProcessTimes, &times, (unsigned long)sizeof(times), &retlen);
+        if (status != 0)
+            return -1;
+        if (times.exit_time != 0)
+            break;
+#ifdef DUET_LIBC_HOST_TEST
+        duet_libc_host_sleep_ms(10);
+#else
+        duet_sleep_ms(10);
+#endif
+    }
+
+    if (out_exit_code != NULL)
     {
         struct duet_proc_basic_info info;
         unsigned int retlen = 0;
         __builtin_memset(&info, 0, sizeof(info));
 
-        long status;
-        __asm__ volatile("mov %5, %%r10\n\t"
-                         "mov %6, %%r8\n\t"
-                         "int $0x80"
-                         : "=a"(status)
-                         : "a"((long)DUET_SYS_PROCESS_QUERY_INFO), "D"(proc_handle), "S"(0L), "d"(&info),
-                           "r"((long)sizeof(info)), "r"((long)&retlen)
-                         : "r10", "r8", "rcx", "r11", "memory");
+        const long status =
+            duet_sys_process_query_info(proc_handle, kProcessBasicInfo, &info, (unsigned long)sizeof(info), &retlen);
         if (status != 0)
             return -1;
-        /* Win32 STILL_ACTIVE == 259u while the process has not yet reached Exited. */
-        if ((unsigned int)info.exit_status != 259u)
-        {
-            if (out_exit_code != NULL)
-                *out_exit_code = (unsigned int)info.exit_status;
-            return 0;
-        }
-        duet_sleep_ms(10);
+        *out_exit_code = (unsigned int)info.exit_status;
     }
+    return 0;
 }
 
 unsigned long duet_file_open(const char* path)
@@ -162,6 +207,86 @@ unsigned long duet_file_open(const char* path)
                      : "a"((long)DUET_SYS_FILE_OPEN), "D"(path), "S"((long)strlen(path))
                      : "memory", "rcx", "r11");
     return (rv <= 0) ? 0UL : (unsigned long)rv;
+}
+
+unsigned long duet_file_create(const char* path)
+{
+    if (path == NULL)
+        return 0UL;
+    const size_t len = strlen(path);
+    if (len == 0)
+        return 0UL;
+    long rv;
+    __asm__ volatile("mov %[init_len], %%r10\n\t"
+                     "int $0x80"
+                     : "=a"(rv)
+                     : "a"((long)DUET_SYS_FILE_CREATE), "D"(path), "S"((long)len), "d"(0L), [init_len] "r"(0L)
+                     : "r10", "rcx", "r11", "memory");
+    return (rv <= 0) ? 0UL : (unsigned long)rv;
+}
+
+int duet_file_unlink(const char* path)
+{
+    if (path == NULL)
+        return -1;
+    const size_t len = strlen(path);
+    if (len == 0)
+        return -1;
+    long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long)DUET_SYS_FILE_UNLINK), "D"(path), "S"((long)len)
+                     : "rcx", "r11", "memory");
+    return rv == 0 ? 0 : -1;
+}
+
+int duet_file_rename(const char* src, const char* dst)
+{
+    if (src == NULL || dst == NULL)
+        return -1;
+    const size_t src_len = strlen(src);
+    const size_t dst_len = strlen(dst);
+    if (src_len == 0 || dst_len == 0)
+        return -1;
+    long rv;
+    __asm__ volatile("mov %[dst_len], %%r10\n\t"
+                     "int $0x80"
+                     : "=a"(rv)
+                     : "a"((long)DUET_SYS_FILE_RENAME), "D"(src), "S"((long)src_len),
+                       "d"(dst), [dst_len] "r"((long)dst_len)
+                     : "r10", "rcx", "r11", "memory");
+    return rv == 0 ? 0 : -1;
+}
+
+void* duet_vm_alloc_rw(unsigned long bytes)
+{
+    unsigned long out_base = 0;
+    long status;
+
+    __asm__ volatile("mov %[allocation_type], %%r10\n\t"
+                     "mov %[protect], %%r8\n\t"
+                     "mov %[out_base], %%r9\n\t"
+                     "int $0x80"
+                     : "=a"(status)
+                     : [syscall_number] "a"((long)DUET_SYS_VM_ALLOCATE), [process_handle] "D"(-1L), [base_hint] "S"(0L),
+                       [byte_count] "d"((long)bytes), [allocation_type] "r"(0x3000L), [protect] "r"(0x04L),
+                       [out_base] "r"((long)(uintptr_t)&out_base)
+                     : "r10", "r8", "r9", "rcx", "r11", "memory");
+    return (status == 0 && out_base != 0) ? (void*)(uintptr_t)out_base : (void*)0;
+}
+
+int duet_vm_free(void* base, unsigned long bytes)
+{
+    if (base == NULL)
+        return -1;
+    long status;
+    __asm__ volatile("mov %[free_type], %%r10\n\t"
+                     "int $0x80"
+                     : "=a"(status)
+                     : "a"((long)DUET_SYS_VM_FREE), "D"(-1L), "S"((long)(uintptr_t)base),
+                       "d"((long)bytes), [free_type] "r"(0x8000L)
+                     : "r10", "rcx", "r11", "memory");
+    return status == 0 ? 0 : -1;
 }
 
 long duet_pty_ioctl(unsigned long handle, unsigned long request, void* arg, size_t arg_len)

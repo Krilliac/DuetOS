@@ -743,21 +743,27 @@ class Fat32RoutePinGuard final
     bool m_valid;
 };
 
+bool CheckOrNoteCanaryDuetNode(u32, u32, u64, bool mark_canary)
+{
+    return mark_canary;
+}
 bool ParseDuetFsPathForOp(const core::Process*, const char*, bool, u32*, char*, char (*)[kPathMax] = nullptr,
-                          u32* = nullptr)
+                          u32* = nullptr, bool* = nullptr)
 {
     return false;
 }
-bool ParseNtfsPath(const core::Process*, const char*, u32*, char*)
+bool ParseNtfsPath(const core::Process*, const char*, u32*, char*, bool* = nullptr)
 {
     return false;
 }
-bool ParseDiskPath(const core::Process*, const char*, u32*, char*, Fat32RoutePin* = nullptr)
+bool ParseDiskPath(const core::Process*, const char*, u32*, char*, Fat32RoutePin* = nullptr, bool* = nullptr)
 {
     return false;
 }
-bool ParseRamVolPath(const core::Process*, const char* path, char* out, u64 cap)
+bool ParseRamVolPath(const core::Process*, const char* path, char* out, u64 cap, bool* out_read_only = nullptr)
 {
+    if (out_read_only != nullptr)
+        *out_read_only = false;
     if (path == nullptr || out == nullptr || cap == 0)
         return false;
     if (std::strncmp(path, "/run/", 5) == 0 || std::strncmp(path, "/tmp/", 5) == 0)

@@ -2,11 +2,9 @@
 
 > **Audience:** Driver authors, networking / radio stack contributors
 >
-> **Execution context:** Kernel — codec is pure (no IO); transport not yet
-> wired
+> **Execution context:** Kernel — codec, ACL reassembler, and H:4 UART link are pure; `btusb` (USB) and `bt_uart16550` (legacy 16550 COM2..COM4) attach to `bt_host` through `BtHciTransport`
 >
-> **Maturity:** v0 — HCI command/event codec functional; no transport, no
-> ACL/SCO data paths
+> **Maturity:** v0 — `hci_rust` owns transport-stripped HCI event parsing; `bt_host` drives LE/SMP/GATT/HOGP/SSP/SCO over a single-controller `BtHciTransport` seam (`btusb` or `btuart` H:4); H:5 reliable link and ACPI serdev / LPSS HS-UART remain open
 
 ## Overview
 
@@ -37,11 +35,19 @@ bytes, not designing a packet format.
 
 | File | Purpose |
 |------|---------|
-| [`hci.h`](../../kernel/net/bluetooth/hci.h) / `.cpp` | HCI packet codec |
+| [`hci.h`](../../kernel/net/bluetooth/hci.h) / `.cpp` | HCI command builders and C++ event wrappers delegating to `hci_rust` |
+| [`hci_transport.h`](../../kernel/net/bluetooth/hci_transport.h) | Single-controller `BtHciTransport` seam between transports (`btusb`, `btuart`) and `bt_host` |
+| [`acl_ingress.h`](../../kernel/net/bluetooth/acl_ingress.h) | Shared HCI ACL PB START+CONT -> L2CAP B-frame reassembler used by both `btusb` and `BtUartHciLink` |
+| [`bt_host.h`](../../kernel/net/bluetooth/bt_host.h) / `.cpp` | Transport-agnostic host stack (`BtHostAttach` / `BtHostDetach`, LE/SMP/GATT/HOGP/SSP/SCO, `db:s17:00` + `gm:s28:00` security enforcement) |
+| [`btuart.h`](../../kernel/net/bluetooth/btuart.h) / `.cpp` | H:4 / H:5 SLIP+CRC framing and Intel / Broadcom / Realtek UART baud-negotiation FSM |
+| [`btuart_link.h`](../../kernel/net/bluetooth/btuart_link.h) / `.cpp` | Pure H:4 UART HCI link (`Reset -> Read_Local_Version -> vendor baud -> Ready`), producing a `BtHciTransport` |
+| [`../../drivers/serial/bt_uart16550.h`](../../kernel/drivers/serial/bt_uart16550.h) / `.cpp` | Legacy 16550 COM2..COM4 glue (`bt-uart-rx` task with RTS/CTS gating, 2 s bring-up deadline, COM2 refused when `DUETOS_GDB_SERVER` is on) |
 | [`diag.h`](../../kernel/net/bluetooth/diag.h) / `.cpp` | Diagnostic ring — every packet in/out gets a one-liner |
-| [`hid.h`](../../kernel/net/bluetooth/hid.h) / `.cpp` | HID keyboard upper stack — ACL reassembly + L2CAP + ATT-HOGP / HIDP → input queue |
-| [`../../drivers/usb/btusb.h`](../../kernel/drivers/usb/btusb.h) / `.cpp` | USB Bluetooth transport driver — EP0 HCI commands + bulk-IN ACL RX pump |
-| [`../hci_rust/`](../../kernel/net/hci_rust/) | Rust crate for the H4 framing layer (the byte-on-the-wire wrapper) |
+| [`hid.h`](../../kernel/net/bluetooth/hid.h) / `.cpp` | HID keyboard upper stack — ACL reassembly + L2CAP + ATT-HOGP / HIDP → input queue (adapter-generation-scoped input authorization via `BtHidResetAll`) |
+| [`../../drivers/usb/btusb.h`](../../kernel/drivers/usb/btusb.h) / `.cpp` | USB Bluetooth transport driver — EP0 HCI commands, event/ACL pumps, SCO isoch pump, Realtek epatch download, `BtHostAttach`/`BtHostDetach` |
+| [`../../drivers/usb/btusb_rtl.h`](../../kernel/drivers/usb/btusb_rtl.h) / `.cpp` | Pure Realtek epatch v1 project/ROM selector and `0xFC6D` / `0xFC20` download command framer |
+| [`sco.h`](../../kernel/net/bluetooth/sco.h) / `.cpp` | SCO / eSCO link signalling, `ScoManager::SendAudio`, and USB isochronous reassembler/segmenter |
+| [`../hci_rust/`](../../kernel/net/hci_rust/) | Rust crate owning all 6 transport-stripped HCI event parsers (`event_header`, `command_complete`, `command_status`, `disconnection_complete`, `read_local_version`, `read_bd_addr`) |
 
 ## HCI Packet Codec
 
@@ -189,29 +195,94 @@ buffers; the pump tasks are spawned once and reused by the next
 reports the result of its own transfer (`AclTxGated`), not a stats
 delta another sender could move. `test_btusb_lifecycle_w3sc2` (real
 `btusb.cpp`) pins the detach, the token re-check and the TX paths.
-Bring-up also reads
-the device descriptor, classifies the adapter against the vendor
-silicon table and, when it wants a patch, checks for a validated blob
-under `/lib/firmware` (`BtusbTryLoadFirmware`), recording VID/PID,
-`fw_required` and `fw_staged` in the stats. GAP: the patch is not
-streamed — the `BtusbFwPatch*` framing models one generic opcode stream
-while real silicon needs per-family sequencing (Intel bootloader-mode
-version / CSS / signature fragments, Realtek ROM-version query and
-per-chip patch selection, MediaTek WMT), so the adapter runs its ROM
-firmware.
+Bring-up also reads the device descriptor, classifies the adapter against
+the vendor silicon table, and for **Realtek epatch v1** adapters
+(`0x0BDA`/`0x13D3`: RTL8821C/8822C/8852A/8852B) loads `/lib/firmware/rtl_bt/*.bin`
+(`allow_custom_lab_image = false`), queries `HCI_Reset` + `Read_Local_Version`
++ `0xFC6D` Read ROM Version synchronously over EP0 + interrupt-IN (`HciCmdSync`,
+handing any live TRB to `EvtRxEntry` via `evt_handoff_trb`), selects the patch
+for `chip_id == rom_version + 1` (`btusb_rtl.{h,cpp}`), and streams `0xFC20`
+fragments (`len / 252 + 1` fragments with index wrap `0x7F -> 1` and `| 0x80`
+on the final fragment, patching the last 4 bytes with `fw_version`), recording
+`fw_downloaded` and `fw_version` in `BtusbStats` (printed by `bt`).
+`BtusbDetachDevice` takes a lock-free fast path (`g_bringup_token` + atomic
+quarantine scan) so an in-flight download never stalls unplug of unrelated USB
+devices. GAP: Intel `.sfi` (3 bootloader generations, `0xFC05`/`0xFC09`, vendor
+events `0xFF/0x02` & `0xFF/0x06`, `.ddc`), MediaTek WMT, Qualcomm rampatch, and
+Realtek epatch v2 (`RTBTCore`) + `_config.bin` blobs remain on ROM firmware
+(no firmware blobs are redistributed).
 
-## H4 Framing — `hci_rust` Crate
+**SCO voice over USB isochronous endpoints.** `btusb` parses Bluetooth
+interface 1 alternate settings (`BtusbParseScoInterface`/`BtusbScoFindAlt`)
+and runs a dedicated `btusb-sco` pump using xHCI isochronous IN/OUT endpoints
+(`BtusbScoRequestAlt` async atomic alt-switch, `BtusbSendSco` segmented via
+`ScoIsochSegment`, RX reassembled via `ScoIsochReassembler` and serialised with
+HCI events under `g_upcall_mutex`, using `XhciIsochRetireCount` so Missed
+Service skips never wedge the ring). GAP: `bt_host.cpp` hookup and an HFP
+audio-pipeline bridge (CVSD/mSBC <-> `audio_backend`) are not yet wired.
 
-[`kernel/net/hci_rust/`](../../kernel/net/hci_rust/) is a small Rust
-crate that implements the H4 transport framing — the one-byte type
-indicator (`0x01..0x04`) plus length-prefixed payload. The choice
-to do that in Rust was the same as for [ACPI decoders](../kernel/ACPI.md):
-bytes-from-untrusted-source where memory safety matters more than
-C++ ergonomics. See [Rust Subsystems](../tooling/Rust-Subsystems.md).
+## Transports (`BtHciTransport`: `btusb` and `btuart` H:4)
 
-The C++ codec hands the Rust framer raw transport bytes; the Rust
-framer returns "here is one complete H4-framed HCI packet" or "more
-bytes please" without ever exposing partial state to the kernel C++.
+`bt_host` ([`bt_host.{h,cpp}`](../../kernel/net/bluetooth/bt_host.cpp)) is
+transport-agnostic: it accepts exactly one active controller through
+[`hci_transport.h`](../../kernel/net/bluetooth/hci_transport.h)
+(`BtHostAttach` / `BtHostDetach`). Re-attaching the same transport is a no-op;
+a second, different transport is refused with a warning until the current
+transport detaches. On detach (`BtHostDetach`, called from `btusb`
+`BtusbDetachDevice` and `ProbeLocked` stale-binding retire), `bt_host` tears
+down every live link, resets `LeConnManager`/`L2capMux`/`SmpBondStore`/`SspManager`/`ScoManager`,
+clears RX sinks outside `g_mu` (preserving the strict `g_upcall_mutex -> g_mu`
+lock order), and calls `BtHidResetAll()` to wipe all HID connections/authorizations
+and bump the adapter generation so a replacement adapter reusing ACL handles
+cannot inject input (`db:s17:00`). Similarly, on any LE encryption disable or
+failed key refresh (`HCI_Encryption_Change` with `status != 0 || !enabled`, or
+`HCI_Encryption_Key_Refresh_Complete` with `status != 0`), `le_conn.cpp`,
+`smp.cpp`, and `bt_host.cpp` fail closed immediately: `c->encrypted` clears,
+SMP transitions to `Failed`, HID authorization is revoked, and the link is
+disconnected with `kHciReasonAuthFailure` (`gm:s28:00`).
+
+Both `btusb` and `BtUartHciLink` share
+[`acl_ingress.h`](../../kernel/net/bluetooth/acl_ingress.h)
+(`BtAclReassembler`) to reassemble fragmented HCI ACL PB START+CONT packets into
+complete L2CAP B-frames before calling the host ACL sink.
+
+- **USB (`btusb`):** `bt probe` brings up an attached USB Bluetooth controller
+  and attaches `kBtusbHciTransport`.
+- **UART H:4 (`btuart_link` + `bt_uart16550`):** `BtUartHciLink`
+  ([`btuart_link.{h,cpp}`](../../kernel/net/bluetooth/btuart_link.cpp)) drives
+  `HCI_Reset -> Read_Local_Version -> vendor baud switch (Intel 0xFC06 /
+  Broadcom 0xFC18 / Realtek 0xFC17) -> host set_baud -> Ready` over
+  `BtUartTransportOps`. Generic manufacturers or a refused vendor baud command
+  (via either Command Complete or Command Status) stay at the initial baud and
+  still reach `Ready`. On x86_64, `BtUart16550Attach`
+  ([`bt_uart16550.{h,cpp}`](../../kernel/drivers/serial/bt_uart16550.cpp))
+  binds a legacy 16550 port on COM2..COM4 (`0x2F8`, `0x3E8`, `0x2E8`): COM1
+  (`0x3F8`) is always refused (kernel log console), and **COM2 (`0x2F8`) is
+  refused whenever `DUETOS_GDB_SERVER` is compiled in** because the GDB RSP
+  stub owns COM2. Admin operators attach a controller via
+  `bt uart <io-base> <baud> [target-baud]`. The polled `bt-uart-rx` task bounds
+  its RTS quiet spin to `256` LSR reads and parks after a `2 s` bring-up
+  deadline or attach failure/refusal. A default-OFF CMake test fixture
+  (`-DDUETOS_BTUART_COM2_AUTOSTART=ON -DDUETOS_GDB_SERVER=OFF`) attaches COM2
+  at boot for the **manual** BlueZ `btvirt` QEMU smoke script
+  [`tools/qemu/bt-uart-smoke.sh`](../../tools/qemu/bt-uart-smoke.sh) (not wired
+  into base CI because `btvirt` is not part of the base `bluez` package; see
+  [Dev-Host Setup](../tooling/Dev-Host-Setup.md)).
+
+## HCI Event Parsing — `hci_rust` Crate
+
+[`kernel/net/hci_rust/`](../../kernel/net/hci_rust/) (`duetos_hci`) is the
+sole bounds-checked parser for **transport-stripped** HCI events (byte 0 =
+event code, byte 1 = parameter length; no H:4 `0x04` prefix, matching both
+`btusb` interrupt-IN buffers and H:4-unwrapped `BtUartHciLink` payloads). All
+6 `extern "C"` exports (`duetos_hci_parse_event_header`,
+`duetos_hci_parse_command_complete`, `duetos_hci_parse_command_status`,
+`duetos_hci_parse_disconnection_complete`, `duetos_hci_parse_read_local_version`,
+`duetos_hci_parse_read_bd_addr`) have live kernel callers in `hci.cpp` and
+`bt_host.cpp`, enforced by
+[`tools/test/test-hci-rust-adoption-contract.py`](../../tools/test/test-hci-rust-adoption-contract.py)
+and differentially fuzzed against `hci.cpp` in `tests/fuzz/fuzz_bt_hci.cpp`.
+See [Rust Subsystems](../tooling/Rust-Subsystems.md).
 
 ## Threading and Locking
 
@@ -250,9 +321,12 @@ choice is tracked in
   multi-slice, security-critical effort unprovable on a host with
   no radio. No UART/SDIO transport. On a host with no BT hardware
   the driver no-ops; every layer is boot self-tested.
-- **ACL data path: keyboard only.** [`hid.h`](../../kernel/net/bluetooth/hid.h)
-  reassembles ACL fragments and decodes L2CAP B-frames for the HID
-  keyboard path. No SCO (voice) path; no other ACL consumer.
+- **SCO voice transport landed; HFP audio bridge still GAP.** `sco.{h,cpp}`
+  and `btusb.{h,cpp}` now carry SCO packets over xHCI interface-1 isochronous
+  endpoints (`ScoIsochReassembler`, `ScoIsochSegment`, `ScoManager::SendAudio`,
+  `BtusbScoRequestAlt`, `BtusbSendSco`, `BtusbSetScoIngressHook`), host-tested
+  in `test_bt_sco_isoch` and `test_btusb_lifecycle_w3sc2`. Wiring into
+  `bt_host.cpp` and a CVSD/mSBC bridge to `audio_backend` remain open.
 - **L2CAP / GATT: HID slice only.** L2CAP B-frame decode + ATT
   Handle Value Notification / Indication (BLE HOGP; an Indication
   is answered with an ATT Handle Value Confirmation through the
@@ -263,12 +337,15 @@ choice is tracked in
 - **No pairing / SMP.** The Security Manager Protocol is not yet
   modelled — a production keyboard bonds first; the HID path
   decodes the post-connection report stream and trusts the link.
-- **Vendor-specific opcodes** (Broadcom, Intel) deferred — the codec
-  doesn't pretend to know vendor-specific TLVs; however, **HCI UART H4 /
-  Three-Wire H5 framing & vendor baud-negotiation contracts** landed in
-  [`btuart.h`](../../kernel/net/bluetooth/btuart.h) /
-  [`.cpp`](../../kernel/net/bluetooth/btuart.cpp) (`BtUartSelfTest`,
-  unproven on physical UART Bluetooth controllers).
+- **UART transport scope (H:4 legacy 16550 only).** `BtUartHciLink` +
+  `BtUart16550Attach` wire H:4 controllers on legacy COM2..COM4 (`bt uart`,
+  host-tested in `test_btuart_link` and `test_bt_host_security`, manual QEMU
+  smoke in `tools/qemu/bt-uart-smoke.sh`). GAPs tracked in the Roadmap: ACPI
+  serdev (`BCM2E*`/`OBDA*`/`INT33E*`) enumeration, LPSS / DesignWare
+  high-speed UART (>115200 baud, IRQ-driven), UART vendor firmware patch
+  download (Broadcom `.hcd`, Realtek config, Intel `.sfi`), and the H:5
+  Three-Wire reliable-channel state machine (`SYNC`/`CONFIG`, seq/ack,
+  retransmit).
 - **LE Extended Advertising** (5.x): plan-of-record, but the v0 codec
   decodes only the legacy advertising report.
 

@@ -6,12 +6,11 @@
 /*
  * DuetOS — IEEE 802.11 GCMP-128 frame protection.
  *
- * GCMP (IEEE 802.11-2020 §12.5.5) is the AES-GCM AEAD used by
- * WPA3 and high-throughput WPA2. We pick GCMP-128 (cipher suite
- * 00-0F-AC:8) for the loopback data plane because the kernel
- * already ships a tested AES-GCM primitive (`crypto/aes_gcm`),
- * so the encrypted path is real AEAD — confidentiality AND
- * integrity — rather than a hand-rolled CCM stub.
+ * GCMP (IEEE 802.11-2020 12.5.5) is the AES-GCM AEAD used by WPA3 and
+ * high-throughput WPA2 (cipher suite 00-0F-AC:8). It is one of the two
+ * data-plane ciphers wnetif selects from the installed pairwise suite;
+ * CCMP-128 (`net/wireless/ccmp.h`) is the WPA2 default the MLME
+ * advertises and installs.
  *
  * Wire layout of a protected MPDU body:
  *
@@ -44,6 +43,9 @@ inline constexpr u32 kGcmpHeaderBytes = 8;
 inline constexpr u32 kGcmpMicBytes = 16;
 inline constexpr u32 kGcmpTkBytes = 16;
 inline constexpr u32 kGcmpOverheadBytes = kGcmpHeaderBytes + kGcmpMicBytes;
+
+/// 00-0F-AC:8 packed as (OUI << 8) | type: the WirelessKeyInstallRequest::cipher encoding.
+inline constexpr u32 kPackedSuiteGcmp128 = 0x000FAC08u;
 
 /// Encrypt + authenticate `pt[0..pt_len)` into `out`. Writes the
 /// 8-byte GCMP header, the ciphertext, then the 16-byte tag.

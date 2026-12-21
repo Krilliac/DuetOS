@@ -48,6 +48,8 @@ Already correct: q35 + OVMF (UEFI firmware) + the hybrid GRUB/Multiboot2 ISO,
 branch), serial → stdout, auto `kvm:tcg`. Nothing to do. See
 [QEMU Smoke Tests](QEMU-Smoke.md).
 
+Real PCI devices (spare NIC / NVMe / xHCI) can be passed through to the QEMU guest on a native Linux host: see [Hardware Passthrough](Hardware-Passthrough.md).
+
 ### VMware (Workstation / Fusion / ESXi)
 
 Generate a ready `.vmx` with `tools/vm/make-vmware-vmx.sh` (see its

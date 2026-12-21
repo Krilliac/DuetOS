@@ -3,6 +3,7 @@
 #include "arch/x86_64/serial.h"
 #include "crypto/wipe.h"
 #include "fs/fat32.h"
+#include "fs/system_reserved.h"
 #include "mm/kheap.h"
 #include "sync/adaptive_mutex.h"
 
@@ -19,6 +20,8 @@ using duetos::u64;
 namespace
 {
 constexpr const char* kAuditLogPath = "/AUDIT.LOG";
+constexpr const char* kAuditLogRootName = "AUDIT.LOG";
+constexpr const char* kAuditLogTmpPath = "/AUDIT.LOG.tmp";
 // Bound the on-disk log so a long-running session can't grow it without
 // limit on a small boot volume. When the existing log exceeds this, the
 // oldest bytes are dropped (we keep the tail) before the new line is added.
@@ -110,59 +113,102 @@ u32 FormatAuditLine(const AuditEntry& e, char* out, u32 cap)
 namespace
 {
 // Append one already-formatted line (plus a trailing newline) to the engine's
-// own AUDIT.LOG via a DIRECT fat32 call — NOT through the broker. FAT32's
-// Fat32AppendInRoot refuses a zero-size file, so we use the robust
-// read-existing → concatenate → delete → create pattern instead (the same
-// shape browser.cpp uses for SaveBookmarks). Fail-closed and silent: a missing
-// volume or any I/O failure is a no-op — it must NEVER crash and must NEVER
-// prevent the serial mirror that already ran.
+// own AUDIT.LOG via a DIRECT fat32 call under fs::SystemFileWriteScope -- NOT
+// through the broker. When the existing log is non-empty and still fits within
+// kAuditLogMaxBytes, use Fat32AppendInRoot to avoid a 256 KiB rewrite per line.
+// When creating the log or trimming on rollover, preserve the existing file via
+// Fat32ReplaceAtPathPreservingOld and abort without touching /AUDIT.LOG if the
+// tail read fails or comes up short.
 void AuditLogFileAppend(const char* line, u32 lineLen)
 {
     namespace fat = fs::fat32;
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr || line == nullptr || lineLen == 0)
-        return; // early boot: volume not mounted yet — serial mirror suffices.
+        return; // early boot: volume not mounted yet -- serial mirror suffices.
 
-    // Buffer holds (kept tail of existing log) + new line + '\n'. Bounded.
-    sync::AdaptiveMutexLock(g_audit_file_lock);
-    char* buf = static_cast<char*>(mm::KMalloc(kAuditLogMaxBytes));
-    if (buf == nullptr)
+    struct AuditFileLockGuard
     {
-        sync::AdaptiveMutexUnlock(g_audit_file_lock);
+        AuditFileLockGuard() { sync::AdaptiveMutexLock(g_audit_file_lock); }
+        ~AuditFileLockGuard() { sync::AdaptiveMutexUnlock(g_audit_file_lock); }
+        AuditFileLockGuard(const AuditFileLockGuard&) = delete;
+        AuditFileLockGuard& operator=(const AuditFileLockGuard&) = delete;
+    };
+    AuditFileLockGuard lock_guard;
+    fs::SystemFileWriteScope write_scope(v);
+
+    fat::DirEntry e{};
+    bool exists = fat::Fat32LookupPath(v, kAuditLogPath, &e) && (e.attributes & 0x10) == 0;
+    fat::DirEntry tmp_e{};
+    const bool tmp_exists = fat::Fat32LookupPath(v, kAuditLogTmpPath, &tmp_e) && (tmp_e.attributes & 0x10) == 0;
+    if (!exists && tmp_exists)
+    {
+        // Recover a prior crash-interrupted replace before appending.
+        if (fat::Fat32RenameAtPath(v, kAuditLogTmpPath, kAuditLogPath))
+            exists = fat::Fat32LookupPath(v, kAuditLogPath, &e) && (e.attributes & 0x10) == 0;
+    }
+    else if (exists && tmp_exists)
+    {
+        // Final file is intact; drop leftover staging file from a prior write.
+        (void)fat::Fat32DeleteAtPath(v, kAuditLogTmpPath);
+    }
+
+    // Fast path: append directly in place when the file already has clusters
+    // and the new line fits within the bounded log cap.
+    const u64 append_len = static_cast<u64>(lineLen) + 1u;
+    if (exists && e.size_bytes > 0 && append_len <= 512u && append_len <= kAuditLogMaxBytes &&
+        static_cast<u64>(e.size_bytes) <= kAuditLogMaxBytes - append_len)
+    {
+        char line_nl[512];
+        crypto::ScopeWipe wipe_line_nl{line_nl, sizeof(line_nl)};
+        for (u32 i = 0; i < lineLen; ++i)
+            line_nl[i] = line[i];
+        line_nl[lineLen] = '\n';
+        const i64 appended = fat::Fat32AppendInRoot(v, kAuditLogRootName, line_nl, append_len);
+        if (appended != static_cast<i64>(append_len))
+            arch::SerialWrite("[priv/audit] append AUDIT.LOG failed; preserving existing log\n");
         return;
     }
 
+    // Slow path: initial creation, zero-size file, or rollover trim.
+    // Buffer holds (kept tail of existing log) + new line + '\n'. Bounded.
+    char* buf = static_cast<char*>(mm::KMalloc(kAuditLogMaxBytes));
+    if (buf == nullptr)
+        return;
+
     u64 used = 0;
-    fat::DirEntry e;
-    const bool exists = fat::Fat32LookupPath(v, kAuditLogPath, &e) && (e.attributes & 0x10) == 0;
     if (exists && e.size_bytes > 0)
     {
         // Reserve room for the new line + newline; keep the TAIL of the old log
-        // if it would otherwise overflow the bound.
-        const u64 reserve = static_cast<u64>(lineLen) + 1;
-        const u64 keepCap = (reserve < kAuditLogMaxBytes) ? (kAuditLogMaxBytes - reserve) : 0;
+        // so the total stays within kAuditLogMaxBytes.
+        const u64 keepCap = (append_len < kAuditLogMaxBytes) ? (kAuditLogMaxBytes - append_len) : 0;
         const u64 oldSize = e.size_bytes;
         const u64 toRead = (oldSize < keepCap) ? oldSize : keepCap;
         if (toRead > 0)
         {
             const u64 skip = oldSize - toRead; // drop oldest bytes on overflow
             const i64 n = fat::Fat32ReadAt(v, &e, skip, buf, toRead);
-            if (n > 0)
-                used = static_cast<u64>(n);
+            if (n < 0 || static_cast<u64>(n) != toRead)
+            {
+                arch::SerialWrite("[priv/audit] read AUDIT.LOG failed or short; preserving existing log\n");
+                crypto::VolatileZero(buf, kAuditLogMaxBytes);
+                mm::KFree(buf);
+                return;
+            }
+            used = static_cast<u64>(n);
         }
     }
 
     for (u32 i = 0; i < lineLen && used + 1 < kAuditLogMaxBytes; ++i)
         buf[used++] = line[i];
-    if (used + 1 < kAuditLogMaxBytes)
+    if (used < kAuditLogMaxBytes)
         buf[used++] = '\n';
 
-    if (exists)
-        fat::Fat32DeleteAtPath(v, kAuditLogPath);
-    fat::Fat32CreateAtPath(v, kAuditLogPath, buf, used);
+    const fat::Fat32ReplaceStatus st =
+        fat::Fat32ReplaceAtPathPreservingOld(v, kAuditLogPath, kAuditLogTmpPath, buf, used);
+    if (st != fat::Fat32ReplaceStatus::Committed && st != fat::Fat32ReplaceStatus::CommittedStagingRetained)
+        arch::SerialWrite("[priv/audit] replace AUDIT.LOG failed\n");
     crypto::VolatileZero(buf, kAuditLogMaxBytes);
     mm::KFree(buf);
-    sync::AdaptiveMutexUnlock(g_audit_file_lock);
 }
 } // namespace
 

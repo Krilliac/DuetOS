@@ -28,12 +28,15 @@
 #include "mm/page.h"
 #include "sched/sched.h"
 #include "drivers/input/hid_gamepad.h"
+#include "drivers/iommu/iommu.h"
 #include "drivers/pci/pci.h"
 #include "drivers/usb/btusb.h"
 #include "drivers/usb/cdc_ecm.h"
 #include "drivers/usb/msc_usb.h"
 #include "drivers/usb/rndis.h"
 #include "drivers/usb/usb.h"
+#include "drivers/usb/usb_audio.h"
+#include "drivers/usb/usb_audio_isoch.h"
 #include "drivers/usb/xhci_internal.h"
 #include "drivers/usb/xhci_ep_recover.h"
 #include "sync/adaptive_mutex.h"
@@ -535,14 +538,12 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
         }
     }
 
-    constexpr u64 kXhciMmioMapCap = 1ULL * 1024 * 1024;
-    const u64 mapped_bytes = (h.mmio_size > kXhciMmioMapCap) ? kXhciMmioMapCap : h.mmio_size;
-    constexpr u64 kOpRegWindowBytes = 0x40; // covers through CONFIG + 4
+    const u64 mapped_bytes = XhciMappedMmioBytes(h.mmio_size);
 
     auto* mmio = static_cast<volatile u8*>(h.mmio_virt);
     const u32 cap_word = ReadMmio32(mmio, kCapHciVersion);
-    const u8 caplen = u8(cap_word & 0xFF);
-    if (cap_word == kXhciMmioGone || caplen < 0x20 || static_cast<u64>(caplen) + kOpRegWindowBytes > mapped_bytes)
+    u8 caplen = 0;
+    if (!XhciCapLenValid(cap_word, mapped_bytes, &caplen))
     {
         arch::SerialWrite("[xhci] caplen below spec minimum, exceeds mapped BAR0, or MMIO gone, skipping\n");
         return false;
@@ -636,11 +637,12 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
 
     // Validate device-reported RTSOFF and DBOFF against the mapped BAR0 aperture
     // before mapping interrupter/doorbell pointers or allocating rings.
-    const u32 rtsoff = ReadMmio32(mmio, kCapRtsOff) & ~0x1Fu;
-    if (rtsoff < 0x20 || static_cast<u64>(rtsoff) > mapped_bytes || 0x40ULL > mapped_bytes - static_cast<u64>(rtsoff))
+    const u32 rtsoff_raw = ReadMmio32(mmio, kCapRtsOff);
+    u32 rtsoff = 0;
+    if (!XhciRtsOffValid(rtsoff_raw, mapped_bytes, &rtsoff))
     {
         KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "RTSOFF exceeds mapped BAR0 aperture",
-                     static_cast<u64>(rtsoff));
+                     static_cast<u64>(rtsoff_raw));
         return false;
     }
     const u32 dboff = ReadMmio32(mmio, kCapDbOff) & ~0x3u;
@@ -649,6 +651,17 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
     {
         KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "DBOFF exceeds mapped BAR0 aperture",
                      static_cast<u64>(dboff));
+        return false;
+    }
+
+    // Explicit trusted-driver legacy-identity opt-in under Strict IOMMU
+    // (db:s13:01): self-reported PCI class no longer auto-grants identity at
+    // boot. Only request it after BAR0, capability, handoff, and reset checks
+    // succeed, before allocating/programming DMA rings.
+    if (auto leg_r = ::duetos::drivers::iommu::IommuRequestLegacyIdentity(0u, h.bus, h.device, h.function, "xhci");
+        !leg_r.has_value())
+    {
+        arch::SerialWrite("[xhci] IOMMU legacy-identity request refused, skipping\n");
         return false;
     }
 
@@ -1187,6 +1200,8 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
             __atomic_store_n(&g_poll_args[idx].running, 1u, __ATOMIC_RELEASE);
             if (!duetos::sched::SchedCreate(HidPollEntry, &g_poll_args[idx], "xhci-hid-poll").created)
                 __atomic_store_n(&g_poll_args[idx].running, 0u, __ATOMIC_RELEASE);
+            if (UsbAudioPrimarySlot() != 0u)
+                UsbAudioIsochStartDrainTask();
         }
     }
 
@@ -1320,38 +1335,63 @@ void XhciInitLocked()
         if (!c.init_ok)
             continue;
         had_live_ctrlr[i] = true;
-        const u64 pci_n = HostControllerCount();
-        volatile u8* mmio = nullptr;
-        for (u64 k = 0; k < pci_n; ++k)
-        {
-            const HostControllerInfo& h = HostController(k);
-            if (h.bus == c.bus && h.device == c.device && h.function == c.function && h.mmio_virt != nullptr)
-            {
-                mmio = static_cast<volatile u8*>(h.mmio_virt);
-                break;
-            }
-        }
-        if (mmio == nullptr)
-        {
-            any_stuck = true;
-            continue;
-        }
-        const u32 cap_word = ReadMmio32(mmio, kCapHciVersion);
-        const u8 caplen = u8(cap_word & 0xFF);
-        if (XhciIsControllerGone(g_poll_rt[i]) || cap_word == kXhciMmioGone)
+        if (XhciIsControllerGone(g_poll_rt[i]))
         {
             had_live_ctrlr[i] = false;
             c.init_ok = false;
             c.noop_ok = false;
             continue;
         }
-        if (caplen < 0x20)
+        const u64 pci_n = HostControllerCount();
+        volatile u8* mmio = nullptr;
+        u64 mmio_size = 0;
+        for (u64 k = 0; k < pci_n; ++k)
+        {
+            const HostControllerInfo& h = HostController(k);
+            if (h.bus == c.bus && h.device == c.device && h.function == c.function && h.mmio_virt != nullptr)
+            {
+                mmio = static_cast<volatile u8*>(h.mmio_virt);
+                mmio_size = h.mmio_size;
+                break;
+            }
+        }
+        if (mmio == nullptr || mmio_size < kXhciCapHeaderBytes)
         {
             any_stuck = true;
+            c.init_ok = false;
+            c.noop_ok = false;
+            continue;
+        }
+        const u64 mapped_bytes = XhciMappedMmioBytes(mmio_size);
+        const u32 cap_word = ReadMmio32(mmio, kCapHciVersion);
+        if (cap_word == kXhciMmioGone)
+        {
+            XhciMarkControllerGone(g_poll_rt[i], cap_word, "shutdown-cap");
+            had_live_ctrlr[i] = false;
+            c.init_ok = false;
+            c.noop_ok = false;
+            continue;
+        }
+        u8 caplen = 0;
+        if (!XhciCapLenValid(cap_word, mapped_bytes, &caplen))
+        {
+            KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci",
+                         "shutdown: caplen invalid or exceeds mapped BAR0", static_cast<u64>(cap_word));
+            any_stuck = true;
+            c.init_ok = false;
+            c.noop_ok = false;
             continue;
         }
         volatile u8* op = mmio + caplen;
-        u32 cmd = ReadMmio32(op, kOpUsbCmd);
+        const u32 cmd = ReadMmio32(op, kOpUsbCmd);
+        if (cmd == kXhciMmioGone)
+        {
+            XhciMarkControllerGone(g_poll_rt[i], cmd, "shutdown-cmd");
+            any_stuck = true;
+            c.init_ok = false;
+            c.noop_ok = false;
+            continue;
+        }
         WriteMmio32(op, kOpUsbCmd, cmd & ~kCmdRunStop);
         if (!PollUntil(op, kOpUsbSts, kStsHcHalted, kStsHcHalted, 1'000'000))
         {
@@ -1365,14 +1405,26 @@ void XhciInitLocked()
             any_stuck = true;
             continue;
         }
-        halted[i] = true;
         WriteMmio64(op, kOpDcbaap, 0);
         WriteMmio64(op, kOpCrcr, 0);
-        const u32 rtsoff = ReadMmio32(mmio, kCapRtsOff) & ~0x1Fu;
+        const u32 rtsoff_raw = ReadMmio32(mmio, kCapRtsOff);
+        u32 rtsoff = 0;
+        if (!XhciRtsOffValid(rtsoff_raw, mapped_bytes, &rtsoff))
+        {
+            if (rtsoff_raw == kXhciMmioGone)
+                XhciMarkControllerGone(g_poll_rt[i], rtsoff_raw, "shutdown-rtsoff");
+            KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci",
+                         "shutdown: RTSOFF invalid or MMIO gone, aborting intr0 reset", static_cast<u64>(rtsoff_raw));
+            any_stuck = true;
+            c.init_ok = false;
+            c.noop_ok = false;
+            continue;
+        }
         volatile u8* intr0 = mmio + rtsoff + 0x20;
         WriteMmio32(intr0, /*kIntrErstSz=*/0x08, 0);
         WriteMmio64(intr0, /*kIntrErdp=*/0x18, 0);
         WriteMmio64(intr0, /*kIntrErstBa=*/0x10, 0);
+        halted[i] = true;
         c.init_ok = false;
         c.noop_ok = false;
     }
@@ -1432,6 +1484,7 @@ void XhciInitLocked()
                 (void)CdcEcmDetachDevice(saved_token, dma_released);
                 (void)RndisDetachDevice(saved_token, dma_released);
                 (void)BtusbDetachDevice(saved_token, dma_released);
+                (void)UsbAudioIsochDetachDevice(saved_token, dma_released);
                 (void)::duetos::drivers::usb::msc::MscDetachDevice(saved_token, dma_released);
             }
             continue;
@@ -1454,9 +1507,12 @@ void XhciInitLocked()
         const u64 device_token = XhciMakeDeviceToken(i, __atomic_load_n(&dev.device_gen, __ATOMIC_ACQUIRE));
         const bool dma_released = dev_ctrlr < kMaxControllers && halted[dev_ctrlr] && !poll_stuck[dev_ctrlr];
         __atomic_store_n(&dev.gone, true, __ATOMIC_RELEASE);
+        if (dev.slot_id != 0u)
+            (void)UsbAudioDetachSlot(dev.slot_id);
         (void)CdcEcmDetachDevice(device_token, dma_released);
         (void)RndisDetachDevice(device_token, dma_released);
         (void)BtusbDetachDevice(device_token, dma_released);
+        (void)UsbAudioIsochDetachDevice(device_token, dma_released);
         (void)::duetos::drivers::usb::msc::MscDetachDevice(device_token, dma_released);
         if (!TeardownDeviceState(dev, dma_released, /*keep_gone=*/true))
         {

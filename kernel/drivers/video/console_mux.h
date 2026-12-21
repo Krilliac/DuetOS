@@ -121,6 +121,9 @@ void ConsoleMuxWriteSessionStr(ConsoleSessionId sid, const char* s);
 void ConsoleMuxWriteStr(const char* s);
 
 /// Register (or clear with `fn == nullptr`) the output sink for session `sid`.
+/// Synchronized with active writers: swaps `(fn, user_ctx)` atomically and
+/// drains any in-flight invocation of the previous sink before returning so
+/// callers may immediately free the prior `user_ctx`.
 /// Returns false if `sid` is invalid or closed.
 bool ConsoleMuxRegisterSink(ConsoleSessionId sid, ConsoleMuxSinkFn fn, void* user_ctx = nullptr);
 

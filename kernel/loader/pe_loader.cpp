@@ -2270,6 +2270,8 @@ bool TryResolveViaPreloadedDllsImpl(const char* dll_name, const char* fn_name, c
                 *out_va = target_va;
                 return true;
             }
+            if (e.rva == 0 || static_cast<u64>(e.rva) >= img.size)
+                continue;
             *out_va = img.base_va + static_cast<u64>(e.rva);
             return true;
         }
@@ -2342,6 +2344,8 @@ bool TryResolveViaPreloadedDllsByOrdinalImpl(const char* dll_name, u32 ordinal, 
                 *out_va = target_va;
                 return true;
             }
+            if (e.rva == 0 || static_cast<u64>(e.rva) >= img.size)
+                continue;
             *out_va = img.base_va + static_cast<u64>(e.rva);
             return true;
         }
@@ -3313,14 +3317,17 @@ bool DecodeThunkSymbolFromMappedAs(duetos::mm::AddressSpace* as, const PeHeaders
 // Single-pass streaming section mapper for large PEs (>16 MiB, e.g. 150 MiB
 // Godot `material_maker.exe`). Pre-maps all zero-filled user pages for every
 // section with exact W^X and GS-03 shared-page protection merge, then streams
-// the file once linearly up to the highest mapped raw offset (`max_copy_end`),
-// copying directly into the mapped user frames with zero full-file kheap buffer.
+// the entire file `[0, src.file_len)` linearly in one pass, verifying the
+// `[0, hdr_len)` header prefix byte-for-byte against `hdr`, hashing every
+// streamed byte with SHA-256 (into `out_stream_sha256` if non-null), and
+// copying section ranges directly into the mapped user frames with zero
+// full-file kheap buffer (gm:s26:01).
 bool MapSectionsStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, const PeHeaders& h,
-                       duetos::mm::AddressSpace* as, LoaderUnwindGuard& guard)
+                       duetos::mm::AddressSpace* as, LoaderUnwindGuard& guard, u8* out_stream_sha256 = nullptr)
 {
     using namespace duetos::mm;
-    if (h.section_count == 0)
-        return true;
+    if (hdr == nullptr || hdr_len > src.file_len)
+        return false;
 
     struct StreamSectionDesc
     {
@@ -3337,13 +3344,13 @@ bool MapSectionsStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, cons
                 duetos::mm::KFree(ptr);
         }
     };
-    ScopedSections secs_guard{
-        static_cast<StreamSectionDesc*>(duetos::mm::KMalloc(sizeof(StreamSectionDesc) * u64(h.section_count)))};
-    if (secs_guard.ptr == nullptr)
+    ScopedSections secs_guard{(h.section_count > 0) ? static_cast<StreamSectionDesc*>(duetos::mm::KMalloc(
+                                                          sizeof(StreamSectionDesc) * u64(h.section_count)))
+                                                    : nullptr};
+    if (h.section_count > 0 && secs_guard.ptr == nullptr)
         return false;
     StreamSectionDesc* secs = secs_guard.ptr;
     u32 active_secs = 0;
-    u64 max_copy_end = 0;
 
     constexpr u64 kPeUserTopExclusive = ::duetos::mm::kUserVaTopExclusive;
     for (u16 idx = 0; idx < h.section_count; ++idx)
@@ -3399,7 +3406,7 @@ bool MapSectionsStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, cons
                 {
                     FreeFrame(frame);
                     KLOG_WARN_AV(::duetos::core::LogArea::Loader, "pe-loader",
-                                 "MapUserPage refused (frame budget / OOM) — stream section page", page_va);
+                                 "MapUserPage refused (frame budget / OOM) -- stream section page", page_va);
                     KBP_PROBE_V(::duetos::debug::ProbeId::kPeLoaderOom, page_va);
                     return false;
                 }
@@ -3421,33 +3428,62 @@ bool MapSectionsStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, cons
         if (copy_bytes > 0)
         {
             secs[active_secs++] = StreamSectionDesc{seg_va, u64(raw_off), copy_bytes};
-            const u64 raw_end = u64(raw_off) + copy_bytes;
-            if (raw_end > max_copy_end)
-                max_copy_end = raw_end;
         }
     }
-
-    if (max_copy_end == 0)
-        return true;
 
     struct StreamCopyCtx
     {
         duetos::mm::AddressSpace* as;
+        const u8* hdr;
+        u64 hdr_len;
         const StreamSectionDesc* secs;
         u32 sec_count;
-        u64 max_copy_end;
+        u64 total_file_len;
         u64 file_cursor;
+        ::duetos::crypto::Sha256Ctx sha_ctx;
         bool error;
-    } copy_ctx{as, secs, active_secs, max_copy_end, 0, false};
+    } copy_ctx{as, hdr, hdr_len, secs, active_secs, src.file_len, 0, {}, false};
+    ::duetos::crypto::Sha256Init(copy_ctx.sha_ctx);
 
     auto deliver_chunk = [](const u8* data, u64 len, void* raw_ctx) -> bool
     {
         auto* c = static_cast<StreamCopyCtx*>(raw_ctx);
-        if (data == nullptr || len == 0)
-            return true;
+        if (len == 0)
+            return c->file_cursor < c->total_file_len;
+        if (data == nullptr || len > c->total_file_len - c->file_cursor)
+        {
+            c->error = true;
+            return false;
+        }
         const u64 chunk_lo = c->file_cursor;
         const u64 chunk_hi = chunk_lo + len;
         c->file_cursor = chunk_hi;
+
+        // Verify the streamed header prefix still matches the `hdr` snapshot
+        // parsed by ParseHeadersWithLen and mapped by MapHeaders (gm:s26:01).
+        if (chunk_lo < c->hdr_len)
+        {
+            const u64 hdr_hi = (chunk_hi < c->hdr_len) ? chunk_hi : c->hdr_len;
+            for (u64 off = chunk_lo; off < hdr_hi; ++off)
+            {
+                if (data[off - chunk_lo] != c->hdr[off])
+                {
+                    c->error = true;
+                    return false;
+                }
+            }
+        }
+
+        // Fold every streamed byte into the single-pass SHA-256 digest so the
+        // caller can verify the exact mapped file matches the admitted digest.
+        u64 hashed = 0;
+        while (hashed < len)
+        {
+            const u64 rem = len - hashed;
+            const u32 step = (rem > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<u32>(rem);
+            ::duetos::crypto::Sha256Update(c->sha_ctx, data + hashed, step);
+            hashed += step;
+        }
 
         for (u32 s = 0; s < c->sec_count; ++s)
         {
@@ -3484,44 +3520,56 @@ bool MapSectionsStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, cons
                 off += take;
             }
         }
-        return c->file_cursor < c->max_copy_end;
+        return c->file_cursor < c->total_file_len;
     };
 
-    if (src.stream_file != nullptr)
+    if (src.file_len > 0)
     {
-        if (!src.stream_file(src.ctx, deliver_chunk, &copy_ctx))
-            return false;
-    }
-    else
-    {
-        if (src.read_at == nullptr)
-            return false;
-        constexpr u64 kChunkBytes = 64ULL * 1024;
-        struct ScopedBounce
+        if (src.stream_file != nullptr)
         {
-            u8* ptr;
-            ~ScopedBounce()
-            {
-                if (ptr != nullptr)
-                    duetos::mm::KFree(ptr);
-            }
-        };
-        ScopedBounce bounce{static_cast<u8*>(duetos::mm::KMalloc(kChunkBytes))};
-        if (bounce.ptr == nullptr)
-            return false;
-        while (copy_ctx.file_cursor < max_copy_end)
-        {
-            u64 want = max_copy_end - copy_ctx.file_cursor;
-            if (want > kChunkBytes)
-                want = kChunkBytes;
-            if (!src.read_at(src.ctx, copy_ctx.file_cursor, bounce.ptr, want))
+            if (!src.stream_file(src.ctx, deliver_chunk, &copy_ctx))
                 return false;
-            if (!deliver_chunk(bounce.ptr, want, &copy_ctx))
-                break;
+        }
+        else
+        {
+            if (src.read_at == nullptr)
+                return false;
+            constexpr u64 kChunkBytes = 64ULL * 1024;
+            struct ScopedBounce
+            {
+                u8* ptr;
+                ~ScopedBounce()
+                {
+                    if (ptr != nullptr)
+                        duetos::mm::KFree(ptr);
+                }
+            };
+            ScopedBounce bounce{static_cast<u8*>(duetos::mm::KMalloc(kChunkBytes))};
+            if (bounce.ptr == nullptr)
+                return false;
+            while (copy_ctx.file_cursor < src.file_len)
+            {
+                u64 want = src.file_len - copy_ctx.file_cursor;
+                if (want > kChunkBytes)
+                    want = kChunkBytes;
+                if (!src.read_at(src.ctx, copy_ctx.file_cursor, bounce.ptr, want))
+                    return false;
+                if (!deliver_chunk(bounce.ptr, want, &copy_ctx))
+                    break;
+            }
         }
     }
 
-    return !copy_ctx.error && copy_ctx.file_cursor >= max_copy_end;
+    if (copy_ctx.error || copy_ctx.file_cursor != src.file_len)
+        return false;
+    u8 digest[32] = {};
+    ::duetos::crypto::Sha256Final(copy_ctx.sha_ctx, digest);
+    if (out_stream_sha256 != nullptr)
+    {
+        for (u32 i = 0; i < 32; ++i)
+            out_stream_sha256[i] = digest[i];
+    }
+    return true;
 }
 
 bool ApplyRelocationsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders& h, duetos::mm::AddressSpace* as,
@@ -4258,11 +4306,10 @@ namespace
 // rules and for the Gate allowlist. `file` holds the whole image unless
 // `stream_src` is set, in which case only a header prefix is in memory and the
 // file is read through the source in 64 KiB chunks. False (digest unknown) on a
-// short read, OOM or a >4 GiB in-memory image.
-// GAP: a streamed image is hashed by a separate read before the section copy
-// re-reads the file, so a concurrent writer on the volume can make the hashed
-// bytes differ from the mapped ones - revisit by folding the hash into the
-// streamed copy and re-admitting before PeLoad returns ok.
+// short read, OOM or a >4 GiB in-memory image. For streamed images,
+// MapSectionsStream hashes the entire file again during the mapping pass and
+// PeLoadInternal rejects the load unless the mapped digest matches this one
+// byte-for-byte (gm:s26:01).
 bool HashWholeImage(const u8* file, u64 file_len, const PeByteSource* stream_src, u8 out[32])
 {
     if (stream_src == nullptr)
@@ -4295,6 +4342,122 @@ bool HashWholeImage(const u8* file, u64 file_len, const PeByteSource* stream_src
         ::duetos::crypto::Sha256Final(ctx, out);
     duetos::mm::KFree(chunk);
     return ok;
+}
+
+// Read raw pre-relocation file bytes from the already-verified header buffer
+// and mapped user pages of `as`, so streamed CFG metadata extraction never
+// re-reads the backing file after digest verification (gm:s26:01).
+bool ReadMappedFileBytes(const u8* hdr, u64 hdr_len, const PeHeaders& h, duetos::mm::AddressSpace* as,
+                         u64 total_file_len, u64 file_off, void* dst, u64 len)
+{
+    if (len == 0)
+        return true;
+    if (hdr == nullptr || as == nullptr || dst == nullptr || file_off > total_file_len ||
+        len > total_file_len - file_off)
+        return false;
+    auto* out = static_cast<u8*>(dst);
+    u64 done = 0;
+    while (done < len)
+    {
+        const u64 cur_off = file_off + done;
+        const u64 rem = len - done;
+        if (cur_off < hdr_len)
+        {
+            const u64 avail = hdr_len - cur_off;
+            const u64 take = (rem < avail) ? rem : avail;
+            for (u64 i = 0; i < take; ++i)
+                out[done + i] = hdr[cur_off + i];
+            done += take;
+            continue;
+        }
+        bool found = false;
+        for (u16 idx = 0; idx < h.section_count; ++idx)
+        {
+            const u64 sec_off = u64(h.section_base) + u64(idx) * kSectionHeaderSize;
+            if (sec_off + kSectionHeaderSize > hdr_len)
+                return false;
+            const u8* sec = hdr + sec_off;
+            const u32 virt_addr = LeU32(sec + kSectionHeaderVirtualAddress);
+            const u32 virt_size = LeU32(sec + kSectionHeaderVirtualSize);
+            const u32 raw_size = LeU32(sec + kSectionHeaderSizeOfRawData);
+            const u32 raw_off = LeU32(sec + kSectionHeaderPointerToRawData);
+            const u64 in_mem = PeSectionMappedBytes(virt_size, raw_size, virt_addr, h.image_size);
+            const u64 copy_bytes = PeSectionCopyBytes(raw_size, in_mem);
+            if (copy_bytes == 0 || cur_off < u64(raw_off) || cur_off - u64(raw_off) >= copy_bytes)
+                continue;
+            const u64 sec_delta = cur_off - u64(raw_off);
+            const u64 avail = copy_bytes - sec_delta;
+            const u64 take = (rem < avail) ? rem : avail;
+            if (!ReadUserSpan(as, h.image_base + u64(virt_addr) + sec_delta, out + done, take))
+                return false;
+            done += take;
+            found = true;
+            break;
+        }
+        if (!found)
+            return false;
+    }
+    return true;
+}
+
+::duetos::security::PeCfgTableInfo LocateCfgTableFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders& h,
+                                                              duetos::mm::AddressSpace* as, u64 total_file_len)
+{
+    return ::duetos::security::ExtractPeCfgTableInfoWith(
+        [hdr, hdr_len, &h, as, total_file_len](u64 off, void* dst, u64 len)
+        { return ReadMappedFileBytes(hdr, hdr_len, h, as, total_file_len, off, dst, len); }, total_file_len);
+}
+
+u32* ReadCfgRvasFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders& h, duetos::mm::AddressSpace* as,
+                             u64 total_file_len, const ::duetos::security::PeCfgTableInfo& info, u64 image_size)
+{
+    if (!info.present || info.count == 0 || info.count > ::duetos::security::kExploitGuardMaxCfgTargets ||
+        info.stride < 4 || image_size == 0 || image_size > 0xFFFFFFFFull)
+        return nullptr;
+    auto* rvas = static_cast<u32*>(duetos::mm::KMalloc(static_cast<u64>(info.count) * sizeof(u32)));
+    if (rvas == nullptr)
+        return nullptr;
+    constexpr u64 kChunk = 64ULL * 1024;
+    auto* chunk = static_cast<u8*>(duetos::mm::KMalloc(kChunk));
+    if (chunk == nullptr)
+    {
+        duetos::mm::KFree(rvas);
+        return nullptr;
+    }
+    const u64 per_chunk = kChunk / info.stride;
+    bool ok = true;
+    u32 prev = 0;
+    for (u64 done = 0; ok && done < info.count;)
+    {
+        const u64 n = (info.count - done) < per_chunk ? (info.count - done) : per_chunk;
+        const u64 off = info.table_file_off + done * info.stride;
+        if (!ReadMappedFileBytes(hdr, hdr_len, h, as, total_file_len, off, chunk, n * info.stride))
+        {
+            ok = false;
+            break;
+        }
+        for (u64 i = 0; i < n; ++i)
+        {
+            const u8* e = chunk + i * info.stride;
+            const u32 rva = static_cast<u32>(e[0]) | (static_cast<u32>(e[1]) << 8) | (static_cast<u32>(e[2]) << 16) |
+                            (static_cast<u32>(e[3]) << 24);
+            if (rva >= image_size || (done + i != 0 && rva <= prev))
+            {
+                ok = false;
+                break;
+            }
+            rvas[done + i] = rva;
+            prev = rva;
+        }
+        done += n;
+    }
+    duetos::mm::KFree(chunk);
+    if (!ok)
+    {
+        duetos::mm::KFree(rvas);
+        return nullptr;
+    }
+    return rvas;
 }
 
 // L08: locate the host image's GuardCFFunctionTable through the file bytes (an
@@ -4741,15 +4904,60 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
     }
     SerialWrite("[pe-load] step1 headers mapped\n");
 
-    // 2. Map every section (single-pass stream for streaming loads; direct
-    //    slice copy for full in-memory buffers).
+    // 2. Map every section (single-pass verified stream for streaming loads;
+    //    direct slice copy for full in-memory buffers). For streaming loads,
+    //    capture the GuardCF target table from the verified pre-relocation
+    //    mapped pages before ApplyRelocations mutates VA fields (gm:s26:01).
+    struct ScopedCfgRvas
+    {
+        u32* ptr = nullptr;
+        ~ScopedCfgRvas()
+        {
+            if (ptr != nullptr)
+                duetos::mm::KFree(ptr);
+        }
+        u32* Release()
+        {
+            u32* out = ptr;
+            ptr = nullptr;
+            return out;
+        }
+    };
+    ScopedCfgRvas streamed_cfg_rvas{};
     if (streaming)
     {
-        if (!MapSectionsStream(*stream_src, file, file_len, h, as, guard))
+        u8 mapped_sha[::duetos::security::kExploitGuardSha256Bytes] = {};
+        if (!MapSectionsStream(*stream_src, file, file_len, h, as, guard, mapped_sha))
         {
             SerialWrite("[pe-load] FAIL MapSectionsStream\n");
             KBP_PROBE(::duetos::debug::ProbeId::kPeLoaderOom);
             return r;
+        }
+        u8 diff = 0;
+        for (u32 i = 0; i < ::duetos::security::kExploitGuardSha256Bytes; ++i)
+            diff |= static_cast<u8>(mapped_sha[i] ^ host_sha[i]);
+        if (diff != 0)
+        {
+            SerialWrite("[pe-load] FAIL streamed image changed between admission hash and section map\n");
+            return r;
+        }
+        if (cfg_enforce && cfg_info.present)
+        {
+            const ::duetos::security::PeCfgTableInfo mapped_cfg =
+                LocateCfgTableFromMappedAs(file, file_len, h, as, total_file_len);
+            if (!mapped_cfg.present || mapped_cfg.table_file_off != cfg_info.table_file_off ||
+                mapped_cfg.count != cfg_info.count || mapped_cfg.stride != cfg_info.stride)
+            {
+                SerialWrite("[pe-loader] GuardCF table mismatch in mapped streamed image: refusing load\n");
+                return r;
+            }
+            streamed_cfg_rvas.ptr =
+                ReadCfgRvasFromMappedAs(file, file_len, h, as, total_file_len, mapped_cfg, h.image_size);
+            if (streamed_cfg_rvas.ptr == nullptr)
+            {
+                SerialWrite("[pe-loader] GuardCF function table unreadable or malformed: refusing load\n");
+                return r;
+            }
         }
     }
     else
@@ -5328,7 +5536,8 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
     // the load; the unwind guard rolls the mapping back.
     if (cfg_enforce && cfg_info.present)
     {
-        u32* const cfg_rvas = ReadCfgRvas(file, file_len, stream_src, cfg_info, h.image_size);
+        u32* const cfg_rvas =
+            streaming ? streamed_cfg_rvas.Release() : ReadCfgRvas(file, file_len, nullptr, cfg_info, h.image_size);
         if (cfg_rvas == nullptr)
         {
             SerialWrite("[pe-loader] GuardCF function table unreadable or malformed: refusing load\n");

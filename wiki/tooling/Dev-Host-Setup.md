@@ -68,7 +68,13 @@ sudo apt-get install -y jq ripgrep
 # -c cmake --build build/...`). `moreutils` adds `ts` for time-
 # stamping piped output and `sponge` for in-place edits.
 sudo apt-get install -y shellcheck yamllint expect socat bear universal-ctags silversearcher-ag entr moreutils
+# Optional manual Bluetooth H:4 UART smoke (`tools/qemu/bt-uart-smoke.sh`):
+# `btvirt` is a BlueZ emulator tool (not in the base `bluez` package on common
+# distros; build from upstream BlueZ `emulator/btvirt` or install a distro
+# bluez-tools/emulator package if running that manual smoke).
 ```
+
+Hardware passthrough (Route A) additionally needs a native Linux boot with firmware and kernel IOMMU enabled: see [Hardware Passthrough](Hardware-Passthrough.md).
 
 ## When a task "legitimately requires" the live toolbox
 

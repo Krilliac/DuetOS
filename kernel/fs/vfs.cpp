@@ -449,6 +449,10 @@ struct VisibleMountResolveState
 bool ConsiderVisibleMount(const MountEntry& entry, MountId id, void* cookie)
 {
     auto* st = static_cast<VisibleMountResolveState*>(cookie);
+    if (!entry.in_use || entry.mount_point[0] != '/')
+    {
+        return true;
+    }
     const u32 mount_len = CStrLen(entry.mount_point);
     if (entry.fs_type == FsType::Ramfs || mount_len <= st->best_len)
     {
@@ -1020,7 +1024,18 @@ i64 VfsReadNode(const VfsNode& file_node, u64 offset, u8* out_buf, usize max_byt
 namespace
 {
 constexpr u32 kVfsQuotaLockBuckets = 16u;
-constinit sched::Mutex g_vfs_quota_locks[kVfsQuotaLockBuckets] = {};
+constexpr sched::Mutex MakeVfsQuotaMutex()
+{
+    sched::Mutex m{};
+    m.class_id = sync::kLockClassVfsQuota;
+    return m;
+}
+constinit sched::Mutex g_vfs_quota_locks[kVfsQuotaLockBuckets] = {
+    MakeVfsQuotaMutex(), MakeVfsQuotaMutex(), MakeVfsQuotaMutex(), MakeVfsQuotaMutex(),
+    MakeVfsQuotaMutex(), MakeVfsQuotaMutex(), MakeVfsQuotaMutex(), MakeVfsQuotaMutex(),
+    MakeVfsQuotaMutex(), MakeVfsQuotaMutex(), MakeVfsQuotaMutex(), MakeVfsQuotaMutex(),
+    MakeVfsQuotaMutex(), MakeVfsQuotaMutex(), MakeVfsQuotaMutex(), MakeVfsQuotaMutex(),
+};
 } // namespace
 
 bool VfsQuotaIsEnforced(VfsBackend backend, u32 handle)

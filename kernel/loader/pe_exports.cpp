@@ -52,6 +52,7 @@ constexpr u16 kMachineI386 = 0x014C;
 constexpr u16 kOptMagicPe32Plus = 0x020B;
 constexpr u16 kOptMagicPe32 = 0x010B;
 constexpr u64 kFileHeaderSize = 20;
+constexpr u64 kOptHeaderSizeOfImage = 56; // same offset in PE32 and PE32+
 // PE32+ offsets (used when OptHdrMagic == 0x020B).
 constexpr u64 kOptHeaderNumberOfRvaAndSizesPe32Plus = 108;
 constexpr u64 kOptHeaderDataDirectoriesPe32Plus = 112;
@@ -112,6 +113,7 @@ struct PeHeaderShape
     u32 num_rva_and_sizes;
     bool is_pe32;
     u64 data_dir_offset;
+    u32 size_of_image;
     // Carried so RvaToFile can bound the (attacker-controlled)
     // section table against the file buffer without threading an
     // extra parameter through every call site.
@@ -167,7 +169,10 @@ bool ParsePeShape(const u8* file, u64 file_len, PeHeaderShape& out)
     {
         return false;
     }
-    if (out.opt_header_size < n_rva_off + 4)
+    if (out.opt_header_size < n_rva_off + 4 || out.opt_header_size < kOptHeaderSizeOfImage + 4)
+        return false;
+    out.size_of_image = LeU32(opt + kOptHeaderSizeOfImage);
+    if (out.size_of_image == 0)
         return false;
     out.num_rva_and_sizes = LeU32(opt + n_rva_off);
     out.section_base = out.opt_base + out.opt_header_size;
@@ -273,7 +278,7 @@ PeExportStatus PeParseExports(const u8* file, u64 file_len, PeExports& out)
     // Spec: the directory payload is at least 40 bytes (the
     // fixed IMAGE_EXPORT_DIRECTORY struct). A smaller dir_size
     // is malformed.
-    if (dir_size < kExpDirSize)
+    if (dir_size < kExpDirSize || dir_rva > (~u32(0)) - dir_size)
         return PeExportStatus::BadDirectoryRva;
 
     const u64 dir_off = RvaToFile(file, h, dir_rva);
@@ -337,6 +342,7 @@ PeExportStatus PeParseExports(const u8* file, u64 file_len, PeExports& out)
     out.name_file_off = name_off;
     out.export_dir_lo = dir_rva;
     out.export_dir_hi = dir_rva + dir_size;
+    out.size_of_image = h.size_of_image;
     return PeExportStatus::Ok;
 }
 
@@ -380,24 +386,28 @@ static bool PopulateFromIndex(const PeExports& exp, u32 idx, const char* name, P
 
     if (rva >= exp.export_dir_lo && rva < exp.export_dir_hi)
     {
-        // Forwarder — the RVA lies inside the export directory,
+        // Forwarder -- the RVA lies inside the export directory,
         // which is how real DLLs encode "this export is an alias
-        // for AnotherDll.ActualName".
+        // for AnotherDll.ActualName". Reject malformed in-directory
+        // RVAs instead of letting them fall through as code RVAs.
         PeHeaderShape h{};
-        if (ParsePeShape(exp.file, exp.file_len, h))
-        {
-            const u64 off = RvaToFile(exp.file, h, rva);
-            if (off != ~u64(0))
-            {
-                const char* fwd = CStringAt(exp.file, exp.file_len, off);
-                if (fwd != nullptr)
-                {
-                    out.is_forwarder = true;
-                    out.forwarder = fwd;
-                }
-            }
-        }
+        if (!ParsePeShape(exp.file, exp.file_len, h))
+            return false;
+        const u64 off = RvaToFile(exp.file, h, rva);
+        if (off == ~u64(0))
+            return false;
+        const char* fwd = CStringAt(exp.file, exp.file_len, off);
+        if (fwd == nullptr)
+            return false;
+        out.is_forwarder = true;
+        out.forwarder = fwd;
+        return true;
     }
+    // Non-forwarder export RVA must land strictly inside the mapped image
+    // extent so base_va + rva can never escape into adjacent mappings or
+    // loader-reserved VA regions (gm:s26:00).
+    if (exp.size_of_image == 0 || rva >= exp.size_of_image)
+        return false;
     return true;
 }
 

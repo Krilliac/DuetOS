@@ -582,6 +582,20 @@ u32 DuetFsNodeModeOr(u32 mount_handle, u32 node_id, u32 fallback, u32 expected_b
 /// and reused in between. May sleep: process context only.
 u32 DuetFsSetModeTracked(const Device* dev, u32 mount_handle, u32 node_id, u64 generation, u32 mode);
 
+/// In-place write by node id: runs `duetfs_write_in_place` only while the
+/// node's generation is still `generation` under `g_tracked_unlink_lock`,
+/// preventing concurrent unlink + node-id reuse from redirecting a page-cache
+/// writeback into a newly allocated file (gm:s40:05). May sleep: task context.
+u32 DuetFsWriteInPlaceTracked(const Device* dev, u32 mount_handle, u32 node_id, u64 generation, u32 offset,
+                              const void* src, usize src_max, usize* out_written);
+
+/// Grow-only fallocate by node id: checks generation, queries live size, and
+/// invokes `duetfs_truncate` only when `min_size > live_size` -- all under
+/// `g_tracked_unlink_lock` so an unlink + node-id reuse cannot race the resize
+/// and `fallocate` can never shrink the file (gm:s41:00). May sleep: task context.
+u32 DuetFsGrowTracked(const Device* dev, u32 mount_handle, u32 node_id, u64 generation, u32 min_size, u32* out_old_size,
+                      u32* out_new_size);
+
 /// `duetfs_unlink_path` that first retires the unlinked node's identity.
 u32 DuetFsUnlinkPathTracked(const Device* dev, u32 mount_handle, const u8* path, usize path_max);
 

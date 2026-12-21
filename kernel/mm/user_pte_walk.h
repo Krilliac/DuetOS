@@ -56,15 +56,74 @@ namespace duetos::mm::uwalk
 inline constexpr u64 kPtePresent = 1ULL << 0;
 inline constexpr u64 kPteWritable = 1ULL << 1;
 inline constexpr u64 kPteUser = 1ULL << 2;
-inline constexpr u64 kPteHuge = 1ULL << 7; // PS in a PDPTE / PDE
+inline constexpr u64 kPteHuge = 1ULL << 7;     // PS in a PDPTE / PDE
+inline constexpr u64 kPteUserCow = 1ULL << 11; // matches mm::kPageUserCow (mm/cow.h)
 inline constexpr u64 kPteAddrMask = 0x000FFFFFFFFFF000ULL;
 inline constexpr u64 kWalkPageSize = 4096;
 
+/// Write-accessibility classification of a 4 KiB user page or range
+/// (FL-mm-copytouser-cow):
+///   Denied   -- unmapped, supervisor-only, huge entry, or genuinely read-only
+///              (neither hardware W nor kPteUserCow).
+///   Ready    -- present, user-accessible, and hardware-writable (W=1).
+///   NeedsCow -- present, user-accessible, and logically writable via
+///              kPteUserCow (W=0, Cow=1); caller must break CoW before writing.
+enum class UserWriteAccess : u8
+{
+    Denied = 0,
+    Ready = 1,
+    NeedsCow = 2,
+};
+
+/// Classify write accessibility of the 4 KiB page containing `virt` in the
+/// active tables. Caller MUST hold IRQs masked across this call.
+template <typename Platform> UserWriteAccess UserPageWriteAccessIrqMasked(Platform& platform, u64 virt)
+{
+    constexpr u32 kLevelShift[4] = {39, 30, 21, 12};
+    const u64* table = platform.ActiveRoot();
+    for (u32 level = 0; level < 4; ++level)
+    {
+        const u64 index = (virt >> kLevelShift[level]) & 511;
+        const u64 entry = platform.LoadEntry(&table[index]);
+        if ((entry & kPtePresent) == 0)
+        {
+            return UserWriteAccess::Denied;
+        }
+        if (level == 3)
+        {
+            if ((entry & (kPtePresent | kPteUser)) != (kPtePresent | kPteUser))
+            {
+                return UserWriteAccess::Denied;
+            }
+            if ((entry & kPteWritable) != 0)
+            {
+                return UserWriteAccess::Ready;
+            }
+            if ((entry & kPteUserCow) != 0)
+            {
+                return UserWriteAccess::NeedsCow;
+            }
+            return UserWriteAccess::Denied;
+        }
+        if (level != 0 && (entry & kPteHuge) != 0)
+        {
+            return UserWriteAccess::Denied;
+        }
+        table = platform.Table(entry & kPteAddrMask);
+    }
+    return UserWriteAccess::Denied;
+}
+
 /// True iff the 4 KiB page containing `virt` is present and user-accessible
-/// (and writable when `need_writable`) in the active tables. The caller MUST
-/// hold IRQs masked across this call (UserRangeAccessible does).
+/// (and logically writable -- hardware W or kPteUserCow -- when `need_writable`)
+/// in the active tables. The caller MUST hold IRQs masked across this call
+/// (UserRangeAccessible does).
 template <typename Platform> bool UserPageAccessibleIrqMasked(Platform& platform, u64 virt, bool need_writable)
 {
+    if (need_writable)
+    {
+        return UserPageWriteAccessIrqMasked(platform, virt) != UserWriteAccess::Denied;
+    }
     constexpr u32 kLevelShift[4] = {39, 30, 21, 12};
     const u64* table = platform.ActiveRoot();
     for (u32 level = 0; level < 4; ++level)
@@ -77,8 +136,8 @@ template <typename Platform> bool UserPageAccessibleIrqMasked(Platform& platform
         }
         if (level == 3)
         {
-            const u64 need = kPtePresent | kPteUser | (need_writable ? kPteWritable : 0);
-            return (entry & need) == need;
+            constexpr u64 kNeed = kPtePresent | kPteUser;
+            return (entry & kNeed) == kNeed;
         }
         if (level != 0 && (entry & kPteHuge) != 0)
         {
@@ -87,6 +146,83 @@ template <typename Platform> bool UserPageAccessibleIrqMasked(Platform& platform
         table = platform.Table(entry & kPteAddrMask);
     }
     return false;
+}
+
+/// Classify write accessibility across every 4 KiB page covered by
+/// [addr, addr + len). Returns Denied as soon as any page is unmapped /
+/// supervisor / huge / genuinely read-only; NeedsCow if every page is logically
+/// writable and at least one carries kPteUserCow without hardware W; Ready if
+/// every page is already hardware-writable (or `len == 0`).
+template <typename Platform> UserWriteAccess UserRangeWriteAccess(Platform& platform, u64 addr, u64 len)
+{
+    if (len == 0)
+    {
+        return UserWriteAccess::Ready;
+    }
+    const u64 first_page = addr & ~(kWalkPageSize - 1);
+    const u64 last_page = (addr + len - 1) & ~(kWalkPageSize - 1);
+    bool any_cow = false;
+    for (u64 page = first_page;; page += kWalkPageSize)
+    {
+        const bool irqs_were_on = platform.MaskIrqs();
+        const UserWriteAccess st = UserPageWriteAccessIrqMasked(platform, page);
+        platform.RestoreIrqs(irqs_were_on);
+        if (st == UserWriteAccess::Denied)
+        {
+            return UserWriteAccess::Denied;
+        }
+        if (st == UserWriteAccess::NeedsCow)
+        {
+            any_cow = true;
+        }
+        if (page == last_page)
+        {
+            return any_cow ? UserWriteAccess::NeedsCow : UserWriteAccess::Ready;
+        }
+    }
+}
+
+/// Validate write accessibility across [addr, addr + len) and resolve any
+/// kPteUserCow pages via `resolve_cow(page_va)` (called with IRQs NOT masked
+/// by this walker) before the caller performs any write (FL-mm-copytouser-cow).
+/// Preserves all-or-nothing rejection: if any page in the range is Denied
+/// (e.g. a genuinely read-only tail page), returns false without invoking
+/// `resolve_cow` on earlier pages.
+template <typename Platform, typename CowResolver>
+bool UserRangePrepareWrite(Platform& platform, u64 addr, u64 len, CowResolver&& resolve_cow)
+{
+    const UserWriteAccess verdict = UserRangeWriteAccess(platform, addr, len);
+    if (verdict == UserWriteAccess::Denied)
+    {
+        return false;
+    }
+    if (verdict == UserWriteAccess::Ready || len == 0)
+    {
+        return true;
+    }
+    const u64 first_page = addr & ~(kWalkPageSize - 1);
+    const u64 last_page = (addr + len - 1) & ~(kWalkPageSize - 1);
+    for (u64 page = first_page;; page += kWalkPageSize)
+    {
+        const bool irqs_were_on = platform.MaskIrqs();
+        const UserWriteAccess st = UserPageWriteAccessIrqMasked(platform, page);
+        platform.RestoreIrqs(irqs_were_on);
+        if (st == UserWriteAccess::Denied)
+        {
+            return false;
+        }
+        if (st == UserWriteAccess::NeedsCow)
+        {
+            if (!resolve_cow(page))
+            {
+                return false;
+            }
+        }
+        if (page == last_page)
+        {
+            return true;
+        }
+    }
 }
 
 /// True iff every 4 KiB page covered by [addr, addr + len) passes
@@ -99,6 +235,10 @@ template <typename Platform> bool UserRangeAccessible(Platform& platform, u64 ad
     {
         return true;
     }
+    if (need_writable)
+    {
+        return UserRangeWriteAccess(platform, addr, len) != UserWriteAccess::Denied;
+    }
     const u64 first_page = addr & ~(kWalkPageSize - 1);
     const u64 last_page = (addr + len - 1) & ~(kWalkPageSize - 1);
     for (u64 page = first_page;; page += kWalkPageSize)
@@ -108,7 +248,7 @@ template <typename Platform> bool UserRangeAccessible(Platform& platform, u64 ad
         // out. Any IRQ-enabled point between two of these loads would let the
         // IPI ack (and the frame free behind it) land mid-walk.
         const bool irqs_were_on = platform.MaskIrqs();
-        const bool accessible = UserPageAccessibleIrqMasked(platform, page, need_writable);
+        const bool accessible = UserPageAccessibleIrqMasked(platform, page, /*need_writable=*/false);
         platform.RestoreIrqs(irqs_were_on);
         if (!accessible)
         {

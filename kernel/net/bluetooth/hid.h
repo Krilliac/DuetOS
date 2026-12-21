@@ -172,6 +172,16 @@ struct BtHidAclHeader
 /// boot. Mirrors BluetoothDiagInit.
 void BtHidInit();
 
+/// Reset all live HID connections, clear all link input authorizations,
+/// optionally clear the ACL egress sink, and advance the adapter generation
+/// so no authorization from a detached adapter can survive across a reattach
+/// with reused ACL handles (db:s17:00). Preserves the require-authorized
+/// policy gate. Idempotent.
+void BtHidResetAll(bool clear_acl_sink = true);
+
+/// Current adapter generation counter (bumped by every BtHidResetAll).
+u64 BtHidAdapterGeneration();
+
 /// Register a BLE HOGP keyboard once its connection is up. The
 /// connection-setup step supplies the HID Report characteristic
 /// value handle so notifications can be matched. Pass 0 to accept

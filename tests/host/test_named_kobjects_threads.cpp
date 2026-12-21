@@ -448,12 +448,18 @@ void TestEvictWhileFind()
     EXPECT_EQ(g_destroyed.load() - destroyed_before + live, kChurn);
 }
 
-// Runs last: fills the table. A refused Register must take no reference and
-// evict nobody (named_kobjects.cpp:70-75 fail-closed path).
+// Fills the table with LIVE pinned objects (`refcount == 2`). A refused
+// Register from a fresh non-global domain must take no reference and evict
+// nobody (cross-domain isolation against live handles).
 void TestRegisterFailsClosedWhenFull()
 {
+    for (u32 s = 0x1001u; s <= 0x1004u; ++s)
+        (void)ipc::NamedKObjectPurgeScope(ipc::MakeDomainNamedScope(s, 1u));
+
     constexpr u32 kMaxDomains = 256; // far above the registry's fixed slot count
+    std::vector<TestObj*> pinned;
     u32 filled = 0;
+    bool refused = false;
     for (u32 d = 0; d < kMaxDomains; ++d)
     {
         const ipc::NamedKObjectScope dom = ipc::MakeDomainNamedScope(0x2000u + d, 1u);
@@ -465,15 +471,155 @@ void TestRegisterFailsClosedWhenFull()
             EXPECT_EQ(g_destroyed.load(), destroyed_before);
             ipc::KObjectRelease(&t->base);
             EXPECT_EQ(g_destroyed.load() - destroyed_before, 1u);
-            EXPECT_TRUE(filled > 0u);
-            return;
+            EXPECT_EQ(filled, ipc::kNamedKObjectSlots);
+            refused = true;
+            break;
         }
         EXPECT_EQ(g_destroyed.load(), destroyed_before); // filled a free slot, evicted nobody
-        ipc::KObjectRelease(&t->base);
+        pinned.push_back(t);
         ++filled;
     }
-    std::fprintf(stderr, "  registry never refused after %u fresh domains\n", static_cast<unsigned>(filled));
-    EXPECT_TRUE(false);
+    EXPECT_TRUE(refused);
+
+    // Release all external handles and purge these test domains so later tests
+    // start from a known state.
+    for (u32 i = 0; i < pinned.size(); ++i)
+    {
+        const ipc::NamedKObjectScope dom = ipc::MakeDomainNamedScope(0x2000u + i, 1u);
+        (void)ipc::NamedKObjectPurgeScope(dom);
+        ipc::KObjectRelease(&pinned[i]->base);
+    }
+}
+
+// gm:s25:00: 4 unprivileged non-global domains filling all 32 slots and
+// dropping their handles (`refcount == 1`) must NOT permanently exhaust the
+// table for subsequent domains, while Global\ entries stay protected even at
+// `refcount == 1`.
+void TestOrphanedNonGlobalDomainsReclaimed()
+{
+    // Clear any leftover orphaned entries from earlier tests by purging their scopes.
+    for (u32 s = 0x1001u; s <= 0x1004u; ++s)
+        (void)ipc::NamedKObjectPurgeScope(ipc::MakeDomainNamedScope(s, 1u));
+
+    // 1. 4 distinct domains x 8 names = 32 slots, then all external refs close.
+    for (u32 d = 0; d < 4u; ++d)
+    {
+        const ipc::NamedKObjectScope dom = ipc::MakeDomainNamedScope(0x3000u + d, 1u);
+        for (u32 k = 0; k < ipc::kNamedKObjectPerDomainCap; ++k)
+        {
+            char name[32];
+            MakeName(name, "exited", k);
+            TestObj* t = NewObj(0x30000u + d * 16u + k);
+            EXPECT_TRUE(ipc::NamedKObjectRegister(dom, kType, name, &t->base));
+            ipc::KObjectRelease(&t->base); // refcount == 1 (exited domain)
+        }
+    }
+
+    // 2. A 5th distinct non-global domain must be able to register a full
+    //    PerDomainCap (8) of live objects by reclaiming 8 orphaned LRU slots.
+    const ipc::NamedKObjectScope dom5 = ipc::MakeDomainNamedScope(0x3004u, 1u);
+    std::vector<TestObj*> dom5_live;
+    const u32 destroyed_before = g_destroyed.load();
+    for (u32 k = 0; k < ipc::kNamedKObjectPerDomainCap; ++k)
+    {
+        char name[32];
+        MakeName(name, "dom5", k);
+        TestObj* t = NewObj(0x35000u + k);
+        EXPECT_TRUE(ipc::NamedKObjectRegister(dom5, kType, name, &t->base));
+        EXPECT_EQ(ipc::KObjectRefcount(&t->base), 2u);
+        dom5_live.push_back(t);
+    }
+    EXPECT_EQ(g_destroyed.load() - destroyed_before, ipc::kNamedKObjectPerDomainCap);
+
+    // Every dom5 object is still findable (dom5 did not evict its own live slots).
+    for (u32 k = 0; k < ipc::kNamedKObjectPerDomainCap; ++k)
+    {
+        char name[32];
+        MakeName(name, "dom5", k);
+        ipc::KObject* hit = ipc::NamedKObjectFind(dom5, kType, name);
+        EXPECT_TRUE(hit == &dom5_live[k]->base);
+        ipc::KObjectRelease(hit);
+    }
+
+    // Cleanup dom5 + 4 exited domains.
+    EXPECT_EQ(ipc::NamedKObjectPurgeScope(dom5), ipc::kNamedKObjectPerDomainCap);
+    for (TestObj* t : dom5_live)
+        ipc::KObjectRelease(&t->base);
+    for (u32 d = 0; d < 4u; ++d)
+        (void)ipc::NamedKObjectPurgeScope(ipc::MakeDomainNamedScope(0x3000u + d, 1u));
+
+    // 3. Non-global callers MUST NOT evict Global\ entries even when Global\
+    //    has refcount == 1 (solely table-owned).
+    const ipc::NamedKObjectScope gscope = ipc::MakeGlobalNamedScope();
+    TestObj* gobj = NewObj(0x90001u);
+    EXPECT_TRUE(ipc::NamedKObjectRegister(gscope, kType, "global-keep", &gobj->base));
+    ipc::KObjectRelease(&gobj->base); // Global\ refcount == 1
+    EXPECT_EQ(ipc::KObjectRefcount(&gobj->base), 1u);
+
+    std::vector<TestObj*> fillers;
+    for (u32 d = 0; d < ipc::kNamedKObjectSlots - 1u; ++d)
+    {
+        const ipc::NamedKObjectScope dom = ipc::MakeDomainNamedScope(0x4000u + d, 1u);
+        TestObj* t = NewObj(0x40000u + d);
+        EXPECT_TRUE(ipc::NamedKObjectRegister(dom, kType, "live", &t->base));
+        fillers.push_back(t); // refcount == 2 (live)
+    }
+
+    const ipc::NamedKObjectScope blocked = ipc::MakeDomainNamedScope(0x4FFFU, 1u);
+    TestObj* extra = NewObj(0x4FFFFu);
+    EXPECT_FALSE(ipc::NamedKObjectRegister(blocked, kType, "blocked", &extra->base));
+    ipc::KObjectRelease(&extra->base);
+
+    // Global\ entry is still intact and alive.
+    ipc::KObject* ghit = ipc::NamedKObjectFind(gscope, kType, "global-keep");
+    EXPECT_TRUE(ghit == &gobj->base);
+    ipc::KObjectRelease(ghit);
+
+    // Cleanup.
+    EXPECT_TRUE(ipc::NamedKObjectUnregister(gscope, kType, "global-keep"));
+    EXPECT_FALSE(ipc::NamedKObjectUnregister(gscope, kType, "global-keep"));
+    for (u32 d = 0; d < fillers.size(); ++d)
+    {
+        (void)ipc::NamedKObjectPurgeScope(ipc::MakeDomainNamedScope(0x4000u + d, 1u));
+        ipc::KObjectRelease(&fillers[d]->base);
+    }
+}
+
+void TestUnregisterAndPurgeScopeConcurrency()
+{
+    constexpr u32 kThreads = 4u;
+    constexpr u32 kIters = 200u;
+    std::latch start(kThreads);
+    std::vector<std::thread> workers;
+    for (u32 tid = 0; tid < kThreads; ++tid)
+    {
+        workers.emplace_back(
+            [&, tid]
+            {
+                const ipc::NamedKObjectScope sc = ipc::MakeDomainNamedScope(0x5000u + (tid & 1u), 1u);
+                start.arrive_and_wait();
+                for (u32 i = 0; i < kIters; ++i)
+                {
+                    char name[32];
+                    MakeName(name, "conc", i & 7u);
+                    TestObj* fresh = nullptr;
+                    ipc::KObject* h = OpenOrCreate(sc, name, 0x50000u + tid * 1000u + i, &fresh);
+                    if (h != nullptr)
+                    {
+                        EXPECT_TRUE(IsAlive(h));
+                        ipc::KObjectRelease(h);
+                    }
+                    if ((i & 3u) == 0u)
+                        (void)ipc::NamedKObjectUnregister(sc, kType, name);
+                    if ((i & 15u) == 15u)
+                        (void)ipc::NamedKObjectPurgeScope(sc);
+                }
+            });
+    }
+    for (auto& th : workers)
+        th.join();
+    (void)ipc::NamedKObjectPurgeScope(ipc::MakeDomainNamedScope(0x5000u, 1u));
+    (void)ipc::NamedKObjectPurgeScope(ipc::MakeDomainNamedScope(0x5001u, 1u));
 }
 
 } // namespace
@@ -485,6 +631,8 @@ int main()
     TestCreatorRace();
     TestEvictWhileFind();
     TestRegisterFailsClosedWhenFull();
+    TestOrphanedNonGlobalDomainsReclaimed();
+    TestUnregisterAndPurgeScopeConcurrency();
     EXPECT_EQ(g_over_release.load(), 0u);
     EXPECT_EQ(g_acquire_outside_lock.load(), 0u);
     EXPECT_EQ(g_acquire_on_dead.load(), 0u);

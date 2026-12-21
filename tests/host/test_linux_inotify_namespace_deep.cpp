@@ -311,7 +311,7 @@ bool VfsNodeIsValid(const VfsNode& n)
 
 namespace duetos::subsystems::linux::internal
 {
-void FanotifyPublishFromInotify(const char*, u32) {}
+void FanotifyPublishFromInotify(fs::FsWatchVolume, const char*, u32) {}
 void LinuxPollEventWake() {}
 // Fake canonicaliser: absolute paths pass through, "/a/../b" style input is
 // out of scope here (the production helper is covered by its own tests).

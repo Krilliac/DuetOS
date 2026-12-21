@@ -40,6 +40,7 @@
 #include "subsystems/linux/syscall_internal.h"
 
 #include "arch/x86_64/serial.h"
+#include "fs/vfs.h"
 #include "ipc/kfile.h"
 #include "mm/paging.h"
 #include "proc/process.h"
@@ -59,7 +60,7 @@ constexpr u32 kFanotifyPoolCap = 4;
 constexpr u32 kFanotifyPerProcessCap = 2;
 constexpr u32 kFanotifyMarkCap = 16;
 constexpr u32 kFanotifyRingCap = 32;
-constexpr u32 kFanotifyPathCap = 64;
+constexpr u32 kFanotifyPathCap = 256;
 
 // Linux fanotify mask bits we honour (subset).
 constexpr u64 kFanAccess = 0x00000001;
@@ -75,7 +76,9 @@ constexpr u64 kFanOnDir = 0x40000000;
 struct FanMark
 {
     bool in_use;
-    u8 _pad[3];
+    bool matchable;
+    u8 _pad[2];
+    fs::FsWatchVolume volume;
     u64 mask;
     char path[kFanotifyPathCap];
 };
@@ -280,9 +283,9 @@ i32 FanAlloc(u64 owner_pid)
 // Public surface — called from inotify.cpp's publish hook
 // =====================================================
 
-void FanotifyPublishFromInotify(const char* path, u32 in_mask)
+void FanotifyPublishFromInotify(fs::FsWatchVolume volume, const char* path, u32 in_mask)
 {
-    if (path == nullptr || path[0] == '\0' || in_mask == 0)
+    if (path == nullptr || path[0] == '\0' || in_mask == 0 || volume.backend == fs::kFsWatchBackendUnknown)
         return;
     const u64 fan_mask = MaskInotifyToFan(in_mask);
     // FsWatchPublish runs the sinks synchronously in the context of the
@@ -302,7 +305,9 @@ void FanotifyPublishFromInotify(const char* path, u32 in_mask)
         for (u32 m = 0; m < kFanotifyMarkCap; ++m)
         {
             FanMark& mk = inst.marks[m];
-            if (!mk.in_use)
+            if (!mk.in_use || !mk.matchable)
+                continue;
+            if (mk.volume.backend != volume.backend || mk.volume.handle != volume.handle)
                 continue;
             if ((mk.mask & fan_mask) == 0)
                 continue;
@@ -552,7 +557,6 @@ i64 DoFanotifyInit(u64 flags, u64 event_f_flags)
 
 i64 DoFanotifyMark(u64 fd, u64 flags, u64 mask, u64 dirfd, u64 user_path)
 {
-    (void)dirfd; // AT_FDCWD-equivalent only — no per-fd dir resolution
     constexpr u64 kFanMarkAdd = 0x01;
     constexpr u64 kFanMarkRemove = 0x02;
     constexpr u64 kFanMarkFlush = 0x80;
@@ -565,10 +569,15 @@ i64 DoFanotifyMark(u64 fd, u64 flags, u64 mask, u64 dirfd, u64 user_path)
         core::RecordSandboxDenial(core::kCapDebug);
         return kEPERM;
     }
+    if (!core::ProcessHasCap(p, core::kCapFsRead))
+    {
+        core::RecordSandboxDenial(core::kCapFsRead);
+        return kEACCES;
+    }
     // Permission-event bits in a mark would be accepted yet never enforced.
     if (!FanotifyMarkMaskSupported(mask))
         return kEINVAL;
-    // Spectre v1 nospec — see syscall_io.cpp DoWrite for rationale.
+    // Spectre v1 nospec -- see syscall_io.cpp DoWrite for rationale.
     fd = util::MaskedIndex(fd, 16);
     core::LinuxFdAcquired acquired{};
     if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 15, &acquired))
@@ -580,24 +589,50 @@ i64 DoFanotifyMark(u64 fd, u64 flags, u64 mask, u64 dirfd, u64 user_path)
         return kEINVAL;
     }
     char path[kFanotifyPathCap] = {};
-    if (user_path != 0)
+    fs::FsWatchVolume mark_volume{};
+    bool mark_matchable = false;
+    if ((flags & kFanMarkFlush) == 0)
     {
-        const auto copy = mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path));
-        if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
+        if (user_path == 0)
         {
             core::LinuxFdAcquiredRelease(&acquired);
             return kEFAULT;
         }
-        if (copy.status == mm::UserStringCopyStatus::NoTerminator)
+        char canon[256] = {};
+        const i64 canon_rc = CopyAndCanonicalizeLinuxPathAt(p, static_cast<i64>(dirfd), user_path, canon, true);
+        if (canon_rc < 0)
         {
             core::LinuxFdAcquiredRelease(&acquired);
-            return kENAMETOOLONG;
+            return canon_rc;
         }
-        if (FanPathHasParentTraversal(path))
+        if (FanPathHasParentTraversal(canon))
         {
             core::LinuxFdAcquiredRelease(&acquired);
             return kEINVAL;
         }
+        fs::VfsBackendTarget target{};
+        if (!fs::VfsMapPathForProcess(p, canon, sizeof(canon), &target))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kENOENT;
+        }
+        if (!fs::VfsNodeIsValid(fs::VfsResolveForProcess(p, canon, sizeof(canon))))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kENOENT;
+        }
+        u32 blen = 0;
+        while (blen < sizeof(target.backend_path) && target.backend_path[blen] != '\0')
+            ++blen;
+        if (blen == 0 || blen >= sizeof(target.backend_path))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEINVAL;
+        }
+        static_assert(sizeof(target.backend_path) <= kFanotifyPathCap, "fanotify mark must hold any backend path");
+        FanCopyPath(target.backend_path, path);
+        mark_volume = fs::FsWatchVolume{static_cast<u32>(target.backend), target.handle};
+        mark_matchable = (target.backend != fs::VfsBackend::Ramfs && target.backend != fs::VfsBackend::Invalid);
     }
     FanPin pin(idx);
     core::LinuxFdAcquiredRelease(&acquired);
@@ -618,8 +653,13 @@ i64 DoFanotifyMark(u64 fd, u64 flags, u64 mask, u64 dirfd, u64 user_path)
     if (flags & kFanMarkRemove)
     {
         for (u32 m = 0; m < kFanotifyMarkCap; ++m)
-            if (inst.marks[m].in_use && FanPathEqual(inst.marks[m].path, path))
+        {
+            if (inst.marks[m].in_use && inst.marks[m].volume.backend == mark_volume.backend &&
+                inst.marks[m].volume.handle == mark_volume.handle && FanPathEqual(inst.marks[m].path, path))
+            {
                 inst.marks[m].in_use = false;
+            }
+        }
         return 0;
     }
     if ((flags & kFanMarkAdd) == 0 && flags != 0)
@@ -629,9 +669,11 @@ i64 DoFanotifyMark(u64 fd, u64 flags, u64 mask, u64 dirfd, u64 user_path)
     // Add path (default behaviour when neither REMOVE nor FLUSH set).
     for (u32 m = 0; m < kFanotifyMarkCap; ++m)
     {
-        if (inst.marks[m].in_use && FanPathEqual(inst.marks[m].path, path))
+        if (inst.marks[m].in_use && inst.marks[m].volume.backend == mark_volume.backend &&
+            inst.marks[m].volume.handle == mark_volume.handle && FanPathEqual(inst.marks[m].path, path))
         {
             inst.marks[m].mask |= mask;
+            inst.marks[m].matchable = mark_matchable;
             return 0;
         }
     }
@@ -640,6 +682,8 @@ i64 DoFanotifyMark(u64 fd, u64 flags, u64 mask, u64 dirfd, u64 user_path)
         if (!inst.marks[m].in_use)
         {
             inst.marks[m].in_use = true;
+            inst.marks[m].matchable = mark_matchable;
+            inst.marks[m].volume = mark_volume;
             inst.marks[m].mask = mask;
             FanCopyPath(path, inst.marks[m].path);
             return 0;

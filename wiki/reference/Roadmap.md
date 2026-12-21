@@ -206,8 +206,10 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
   per-PID LRU-evicting multi-producer mixer routing on `SYS_AUDIO_WRITE`,
   and freestanding DSP format/rate/matrix/capture mixing in `xaudio2_8`,
   `mmdevapi`, `winmm`/`winmm_32`, and `dsound`.)
-- **Also open:** USB audio (UAC) has no xHCI isochronous transfer path, so no
-  audio flows over USB (backlog: `drivers-net-usb:usb-audio-no-isoch`).
+- **Also open (residual):** USB audio playback over xHCI isochronous OUT
+  landed (`usb_audio_isoch.{h,cpp}`, verified on QEMU `-device usb-audio` via
+  `usb-audio-isoch-smoke.sh`); USB audio capture (isoch IN) and physical
+  UAC1/UAC2 hardware validation remain open.
 - **Owner:** `kernel/drivers/audio/`,
   `kernel/subsystems/audio/`.
 
@@ -259,15 +261,27 @@ volumes and native DuetFS v9 are live — see [VFS](../filesystem/VFS.md),
 
 ### ath9k_htc — HTC service negotiation
 
-- **Residual:** post-firmware-upload HTC state machine. Wait for
-  `HTC_MSG_READY_ID` on `USB_REG_IN_PIPE`, send
-  `HTC_MSG_CONFIG_PIPE_ID`, then `HTC_MSG_CONNECT_SERVICE_ID` for
-  `WMI_CONTROL_SVC` / `WMI_BEACON_SVC` / `WMI_MGMT_SVC`. Surface
-  `WmiSend(cmd_id, buf)` to wdev. `WMI_INIT_CMDID` →
-  `WMI_SET_CHANNEL_CMDID` → `WMI_START_RECV_CMDID` lights up the
-  scan path.
+- **Residual (first hardware `WirelessDevice` target):** post-firmware-upload
+  HTC/WMI bring-up and `WirelessDeviceRegister` (CCMP-128 software data plane
+  and `WNetifCipherFromSuite` landed in L13b; `ath9k_htc` deliberately does not
+  register a stubbed `WirelessDevice` before these milestones land):
+  (1) HTC transport over the AR9271 USB pipes (TX data / RX / register-in /
+  WMI-out), including `HTC_MSG_READY_ID` on `USB_REG_IN_PIPE`,
+  `HTC_MSG_CONFIG_PIPE_ID`, and `HTC_MSG_CONNECT_SERVICE_ID` for
+  `WMI_CONTROL_SVC` / `WMI_BEACON_SVC` / `WMI_MGMT_SVC` / data endpoints;
+  (2) WMI command layer (`WMI_ECHO`, `WMI_INIT_CMDID`, set-mode, RX filter,
+  `WMI_SET_CHANNEL_CMDID`, `WMI_START_RECV_CMDID`);
+  (3) `WirelessDeviceOps` (`Up`/`Down`/`Scan`/`Authenticate`/`Associate`/
+  `SendMgmtFrame`/`SendEapolFrame`/`SendDataFrame`/`InstallKey`, keeping
+  software CCMP-128 `nohwcrypt` and `verifies_mgmt_protection=false` until BIP
+  lands);
+  (4) RX demux into `WirelessDeliverBeacon`/`Mgmt`/`Eapol` and
+  `WNetifInjectDecrypted`;
+  (5) `WirelessDeviceRegister` from `BringUpSlot` after `firmware_uploaded`;
+  (6) proof via QEMU `usb-host` passthrough or physical AR9271 smoke showing
+  the `wdev` registers and a scan returns >= 1 BSS.
 - **Reference:** `drivers/net/wireless/ath/ath9k/{htc_hst,hif_usb}.c`.
-- **Owner:** `kernel/drivers/net/ath9k_htc.cpp` (302 lines).
+- **Owner:** `kernel/drivers/net/ath9k_htc.cpp`.
   (backlog: `net-wireless-bt:no-hw-wdev-driver`)
 
 ### USB mouse — high-DPI real-hardware verification
@@ -695,10 +709,9 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md); the wiki's KDF
   grayscale+alpha, 1..16-bit depths, and RGBA8888 alpha compositing in
   Wave 19; `[png-selftest] PASS`), and JPEG (`kernel/web/jpeg.{h,cpp}`,
   wired into `kernel/apps/imageview.cpp` in Wave 12) all decode and
-  display; HDA audio output + capture (Wave 13) are live, and UAC 1.0/2.0
-  descriptor parsing / class driver landed (Wave 19) but audio does not flow
-  over USB because xHCI has no isochronous transfer path (open; backlog:
-  `drivers-net-usb:usb-audio-no-isoch`).
+  display; HDA audio output + capture (Wave 13) and USB audio isochronous OUT
+  playback (`usb_audio_isoch.{h,cpp}`, QEMU smoke `usb-audio-isoch-smoke.sh`)
+  are live (physical UAC1/2 hardware and USB audio capture remain open).
 - **Residual:** PDF and video container/codec viewers remain out of scope for v0.
 
 ### IME / non-Latin input
@@ -1119,10 +1132,10 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   submission (per-RT depth, multi-format 0..7, compute barriers/atomics, and
   2×2-quad derivatives landed on the CPU ICD).
 - **Hardware video decode.**
-- **Audio depth (HW/USB/HDMI):** HDMI/DP audio, an xHCI isochronous path for
-  USB audio (none exists; backlog: `drivers-net-usb:usb-audio-no-isoch`) and
-  physical USB-audio validation (HDA capture/posbuf, multi-producer mixer, `duet_audio_mix.h`,
-  and UAC 1.0/2.0 driver landed).
+- **Audio depth (HW/USB/HDMI):** HDMI/DP audio, USB audio capture (isoch IN),
+  and physical USB-audio validation (HDA capture/posbuf, multi-producer mixer,
+  `duet_audio_mix.h`, UAC 1.0/2.0 driver, and xHCI isochronous OUT playback
+  drain landed).
 - **DirectInput8 remaining surfaces:** XInput (state, rumble, battery,
   keystroke, enable) and DirectInput8 force-feedback effects are live;
   `IDirectInputDevice8` has its real 32-slot dinput.h ABI with no `DX_HSTUB`
@@ -1184,8 +1197,13 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   (HW bring-up residuals):** freestanding protocol/driver stacks and host
   tests landed across Waves 19–23; physical radio pairing, I2C/USB PTP
   hardware binding, live USB isochronous/bulk camera/printer transfers,
-  bare-metal NIC/SDHCI/USB4 silicon bring-up, and fingerprint/sensors remain
-  HW-gated.
+  bare-metal NIC/SDHCI/USB4 silicon bring-up, Bluetooth `bt_host` SCO wiring +
+  HFP audio bridge, Bluetooth UART ACPI serdev (`BCM2E*`/`OBDA*`/`INT33E*`) +
+  LPSS/DesignWare HS-UART + UART vendor patch download + H:5 reliable link
+  (H:4 legacy 16550 `btuart_link` + `bt_uart16550` landed), non-Realtek btusb
+  firmware download (Intel `.sfi`, MediaTek WMT, Qualcomm rampatch, Realtek
+  epatch v2 + config; Realtek epatch v1 download and btusb SCO isochronous
+  transport landed), and fingerprint/sensors remain HW-gated.
 - **Multi-monitor (residual):** extended / span desktop (per-head
   framebuffer + compositor outputs) and HPD + per-head modeset on real
   GPUs. (virtio-gpu multi-head mirror, topology hot-plug, `GET_EDID` and
@@ -1221,8 +1239,9 @@ disk quotas, and NFSv3 client have all landed — see owning pages under
   on the IPv4 datapath because `FwEvaluatePacket` has no caller — wire NAT
   into `stack.cpp` ingress/egress or call `FwEvaluatePacket` there. No bridge
   code exists in `kernel/net`.)
-- **Wi-Fi depth** — roaming, a real hardware `wdev` driver and the CCMP data
-  plane (WPA3 SAE and iwlwifi firmware load landed).
+- **Wi-Fi depth** — roaming and first real hardware `WirelessDevice` driver
+  (`ath9k_htc` HTC/WMI or `iwlwifi` live rings; software CCMP-128 default +
+  GCMP-128 data plane, WPA3-SAE, and iwlwifi firmware load landed).
   (backlog: `ledger-roadmap:tier5-roadmap-claims-landed-features-open`,
   `net-wireless-bt:no-hw-wdev-driver`, `net-core:ipv6-ndp-miss-and-no-fragments`)
 
@@ -1274,11 +1293,14 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - **Hypervisor & AArch64 core (residual):** live `VMXON`/`VMRUN` ring-0
   execution and ARM64 boot bring-up (freestanding VT-x/AMD-V/EPT/NPT/VMM
   and AArch64 GICv3/MMU/Timer/PL011/PSCI landed).
-- **Package manager & RDP (residual):** (backlog: `net-core:rdp-server-no-listener`,
-  `userland-apps:duet-pkg-scaffold`) live network RDP transport (needs server-side
-  TLS/CredSSP + certificate provisioning first; any listener ships off by default) and
-  external package repo fetch (`duet-pkg`, authenticated RDP server,
-  multi-user session switch, AT-SPI/IME/locale stack landed).
+- **Package manager & RDP (residual):** (backlog: `net-core:rdp-server-no-listener`)
+  live network RDP transport (needs server-side TLS/CredSSP + certificate
+  provisioning first; any listener ships off by default) and on-target
+  `duet-pkg` remote HTTP/HTTPS fetch, Ed25519 detached signature verification,
+  and TOML manifest/dep resolution (on-target `duet-pkg` v0.2.0-pinned now ships
+  SHA-256-pinned `verify` and atomic local `install`; host `tools/pkg/`,
+  authenticated RDP server, multi-user session switch, and AT-SPI/IME/locale
+  stack landed).
 
 ### Standing rules for this backlog
 
@@ -1394,3 +1416,17 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - U22 stencil dynamic state: `VkCmdSetStencilCompareMask/WriteMask/Reference` (`kernel/subsystems/graphics/graphics_vk.cpp`) drop their values although the rasterizer reads `StencilOpState`. Carry the values in `CmdRecord` and apply them at `CmdOp::SetStencilState` replay with a host test. Depth bias, blend constants, line width and depth bounds also drop values (no rasterizer consumer yet).
 - Ring-3 descriptor copies: add a `kVkOp` for `VkCopyDescriptorSet` so `vkUpdateDescriptorSets` in `userland/libs/vulkan_1/vulkan_1.c` stops dropping `pDescriptorCopies` (`// GAP:` there).
 - Ring-3 swapchain image tracking (triage-B B56 for apps): `vkAcquireNextImageKHR` in `userland/libs/vulkan_1/vulkan_1.c` hands out `next_index` round-robin even when the app still holds that image, ignores `timeout` and never returns `NotReady`/`Timeout`, and `vkQueuePresentKHR` accepts an index that was never acquired (GAP there). Add an acquired mask to `dv_swapchain_rec` matching the kernel `VkAcquireNextImageKHR` (set on acquire, required and cleared on present, `NotReady`/`Timeout` with every image held) with a host test. The kernel acquired bitmask covers kernel-only scanout swapchains (boot self-test caller) only.
+
+### `duetos-vmm`: PCI bus model + vPCI passthrough (handoff section 4 Route B, step 2)
+
+- **Blocked on Route B feasibility gate** (see [Windows-VMM.md](../tooling/Windows-VMM.md#pci-and-device-assignment-route-b) and [Hardware-Passthrough.md](../tooling/Hardware-Passthrough.md#route-b)). On Windows 11 Pro build 26200 (client SKU), SDK `10.0.26100.0` and `WinHvPlatform.dll` expose all 7 vPCI exports, but Hyper-V DDA cmdlets are absent (DDA is officially Windows Server-only).
+- **Opening gate for step 2:** once a host records `api=complete` and `dda=dismount-ok` via `tools/vmm/probe-vpci.ps1 -DismountLocationPath ...`, step 2 begins with a throwaway-partition `WHvAllocateVpciResource` + `WHvCreateVpciDevice` trial and records its `HRESULT`. Do not build the PCI bus model unless that trial returns `S_OK`.
+- **Scope once unblocked:** ECAM config space + ACPI `MCFG` table in `tools/vmm/src/acpi.*`, BAR sizing, MSI/MSI-X delivery, `vmm-tests` coverage for config read/write and BAR sizing, then vPCI passthrough of one spare device.
+
+### Native service daemons (`displayd`, `execd`, `serviced`) — missing kernel surfaces
+
+`SYS_SERVICE_ENDPOINT_OP` (243) is live, but all three userland system daemons remain intentionally DORMANT (`DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE`, DP-23) until their domain-specific kernel surfaces land (`// STUB:` in `userland/native-apps/{displayd,execd,serviced}/*.c`):
+
+- **`displayd`:** revocable `DisplayMaster` hardware/compositor lease and transferable surface/input KObject kinds.
+- **`execd`:** sealed `SourceImage` and `LoadPlan` KObject kinds in `duet_kobject_type` plus replay-ledger commit wiring (`kernel/loader/execd_protocol.h` forbids inlining 18 KiB `LoadPlan` payloads over the 4 KiB endpoint frame cap).
+- **`serviced`:** authenticated `LifecycleBroker` manifest-snapshot, lifecycle-event, and reconciliation command ingress replacing the process-private `kDormantManifest` fixture.

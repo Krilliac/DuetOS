@@ -106,6 +106,26 @@ struct BpEntry
     BpHitCallback on_hit;
 };
 
+// Ring-3 kCapDebug callers may occupy at most 2 of the 4 x86 hardware DR
+// slots so at least 2 slots always remain available for kernel watches,
+// GDB, and self-tests (gm:s09:00).
+constexpr u32 kMaxRing3HwSlotsTotal = 2;
+
+// Lock-free seqlock snapshot of g_hw_table published under g_lock so
+// Schedule() can synchronize DR0..DR3 + DR7 per context switch without
+// acquiring g_lock underneath g_sched_lock (gm:s09:00).
+struct HwDrSlotSnap
+{
+    u64 address;
+    u64 owner_pid;
+    u64 rw;
+    u64 len;
+    u8 active;
+};
+u64 g_hw_dr_seq = 0; // even = consistent, odd = write in progress
+u8 g_hw_active_mask = 0;
+HwDrSlotSnap g_hw_dr_snap[kMaxHwSlots]{};
+
 // Tagged with `kLockClassBreakpoints` for lockdep.
 sync::SpinLock g_lock{
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassBreakpoints};
@@ -383,10 +403,89 @@ void WriteDrNumber(u8 slot, u64 addr)
         dr::WriteDr3(addr);
         break;
     default:
-        // Hardware has DR0..DR3 only — slot >= 4 is a caller bug.
+        // Hardware has DR0..DR3 only -- slot >= 4 is a caller bug.
         KLOG_ONCE_WARN("debug/bp", "WriteDrNumber called with slot >= 4 (no DR register exists)");
         break;
     }
+}
+
+u64 ReadDrNumber(u8 slot)
+{
+    switch (slot)
+    {
+    case 0:
+        return dr::ReadDr0();
+    case 1:
+        return dr::ReadDr1();
+    case 2:
+        return dr::ReadDr2();
+    case 3:
+        return dr::ReadDr3();
+    default:
+        return 0;
+    }
+}
+
+u64 KindToRw(BpKind k)
+{
+    switch (k)
+    {
+    case BpKind::HwWrite:
+        return dr::kDr7RwWrite;
+    case BpKind::HwReadWrite:
+        return dr::kDr7RwReadWrite;
+    case BpKind::HwExecute:
+    case BpKind::Software:
+    default:
+        return dr::kDr7RwExecute;
+    }
+}
+
+u64 LenToDr7(BpLen l)
+{
+    switch (l)
+    {
+    case BpLen::One:
+        return dr::kDr7Len1;
+    case BpLen::Two:
+        return dr::kDr7Len2;
+    case BpLen::Four:
+        return dr::kDr7Len4;
+    case BpLen::Eight:
+        return dr::kDr7Len8;
+    default:
+        return dr::kDr7Len1;
+    }
+}
+
+void PublishHwDrSnapshotLocked()
+{
+    const u64 seq = __atomic_load_n(&g_hw_dr_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_hw_dr_seq, seq + 1u, __ATOMIC_RELEASE);
+    u8 mask = 0;
+    for (u8 s = 0; s < kMaxHwSlots; ++s)
+    {
+        BpEntry* e = FindHwBySlot(s);
+        if (e != nullptr)
+        {
+            g_hw_dr_snap[s].address = e->address;
+            g_hw_dr_snap[s].owner_pid = e->owner_pid;
+            g_hw_dr_snap[s].rw = KindToRw(e->kind);
+            g_hw_dr_snap[s].len = LenToDr7(e->len);
+            g_hw_dr_snap[s].active = 1u;
+            mask |= static_cast<u8>(1u << s);
+        }
+        else
+        {
+            g_hw_dr_snap[s].address = 0;
+            g_hw_dr_snap[s].owner_pid = 0;
+            g_hw_dr_snap[s].rw = 0;
+            g_hw_dr_snap[s].len = 0;
+            g_hw_dr_snap[s].active = 0u;
+        }
+    }
+    __atomic_store_n(&g_hw_active_mask, mask, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_hw_dr_seq, seq + 2u, __ATOMIC_RELEASE);
 }
 
 void ApplyDrSlot(u8 slot, u64 addr, u64 rw, u64 len)
@@ -423,38 +522,7 @@ void DropHwEntry(BpEntry& e)
     }
     ClearDrSlot(e.hw_slot);
     e.id = 0;
-}
-
-u64 KindToRw(BpKind k)
-{
-    switch (k)
-    {
-    case BpKind::HwWrite:
-        return dr::kDr7RwWrite;
-    case BpKind::HwReadWrite:
-        return dr::kDr7RwReadWrite;
-    case BpKind::HwExecute:
-    case BpKind::Software:
-    default:
-        return dr::kDr7RwExecute;
-    }
-}
-
-u64 LenToDr7(BpLen l)
-{
-    switch (l)
-    {
-    case BpLen::One:
-        return dr::kDr7Len1;
-    case BpLen::Two:
-        return dr::kDr7Len2;
-    case BpLen::Four:
-        return dr::kDr7Len4;
-    case BpLen::Eight:
-        return dr::kDr7Len8;
-    default:
-        return dr::kDr7Len1;
-    }
+    PublishHwDrSnapshotLocked();
 }
 
 // ------------------ Safety: unsafe-zone blocklist ------------
@@ -731,6 +799,7 @@ void BpTeardown()
             r.pending = false;
         g_stepping.task_id = 0;
         g_stepping.bp_id = 0;
+        PublishHwDrSnapshotLocked();
         g_inited = false;
     }
     KLOG_INFO("debug/bp", "breakpoint subsystem offline");
@@ -894,47 +963,66 @@ BreakpointId BpInstallHardware(u64 va, BpKind kind, BpLen len, u64 owner_pid, bo
         }
         else
         {
-            int s = AllocHwSlot();
-            if (s < 0)
+            // Reserve at least (kMaxHwSlots - kMaxRing3HwSlotsTotal) hardware
+            // slots for kernel-owned watches so ring-3 kCapDebug callers cannot
+            // starve kernel debugging or GDB watches (gm:s09:00).
+            u32 ring3_used = 0;
+            if (owner_pid != 0)
+            {
+                for (const auto& entry : g_hw_table)
+                {
+                    if (entry.id != 0 && entry.owner_pid != 0)
+                        ++ring3_used;
+                }
+            }
+            if (owner_pid != 0 && ring3_used >= kMaxRing3HwSlotsTotal)
             {
                 outcome = BpError::NoHwSlot;
             }
             else
             {
-                BpEntry* e = nullptr;
-                for (auto& entry : g_hw_table)
+                int s = AllocHwSlot();
+                if (s < 0)
                 {
-                    if (entry.id == 0)
-                    {
-                        e = &entry;
-                        break;
-                    }
-                }
-                if (e == nullptr)
-                {
-                    // Table full even though a slot was free — shouldn't
-                    // happen given kMaxHwSlots == 4 and the slot allocator
-                    // only answers yes when an entry is free, but the two
-                    // invariants aren't locked together so be defensive.
-                    outcome = BpError::TableFull;
+                    outcome = BpError::NoHwSlot;
                 }
                 else
                 {
-                    e->id = g_next_id++;
-                    e->kind = kind;
-                    e->len = len;
-                    e->hw_slot = u8(s);
-                    e->suspend_on_hit = suspend_on_hit;
-                    e->address = va;
-                    e->owner_pid = owner_pid;
-                    e->hit_count = 0;
-                    e->wq = sched::WaitQueue{};
-                    e->stopped_task_id = 0;
-                    e->stopped_frame = nullptr;
-                    e->stopped_as = nullptr;
-                    e->on_hit = on_hit;
-                    ApplyDrSlot(u8(s), va, KindToRw(kind), LenToDr7(len));
-                    installed_id = e->id;
+                    BpEntry* e = nullptr;
+                    for (auto& entry : g_hw_table)
+                    {
+                        if (entry.id == 0)
+                        {
+                            e = &entry;
+                            break;
+                        }
+                    }
+                    if (e == nullptr)
+                    {
+                        outcome = BpError::TableFull;
+                    }
+                    else
+                    {
+                        e->id = g_next_id++;
+                        e->kind = kind;
+                        e->len = len;
+                        e->hw_slot = u8(s);
+                        e->suspend_on_hit = suspend_on_hit;
+                        e->address = va;
+                        e->owner_pid = owner_pid;
+                        e->hit_count = 0;
+                        e->wq = sched::WaitQueue{};
+                        e->stopped_task_id = 0;
+                        e->stopped_frame = nullptr;
+                        e->stopped_as = nullptr;
+                        e->on_hit = on_hit;
+                        PublishHwDrSnapshotLocked();
+                        const core::Process* cur_proc = core::CurrentProcess();
+                        const u64 cur_pid = (cur_proc != nullptr) ? cur_proc->pid : 0ULL;
+                        if (owner_pid == 0 || cur_pid == owner_pid)
+                            ApplyDrSlot(u8(s), va, KindToRw(kind), LenToDr7(len));
+                        installed_id = e->id;
+                    }
                 }
             }
         }
@@ -1509,6 +1597,9 @@ bool BpHandleDebug(arch::TrapFrame* frame)
     {
         {
             sync::SpinLockGuard g(g_lock);
+            const core::Process* cur_proc = core::CurrentProcess();
+            const u64 cur_pid = (cur_proc != nullptr) ? cur_proc->pid : 0ULL;
+            const u64 live_dr7 = dr::ReadDr7();
             bool any_exec = false;
             for (u8 slot = 0; slot < kMaxHwSlots; ++slot)
             {
@@ -1516,7 +1607,27 @@ bool BpHandleDebug(arch::TrapFrame* frame)
                     continue;
                 BpEntry* e = FindHwBySlot(slot);
                 if (e == nullptr)
-                    continue; // slot fired but no manager entry — stale / racy
+                {
+                    ClearDrSlot(slot);
+                    continue; // slot fired but no manager entry -- stale / racy
+                }
+                // Cross-process isolation & live-DR verification (gm:s09:00):
+                // never attribute a stale or foreign CPU DR match to an
+                // unrelated process or a kernel watch that now occupies the slot.
+                if (e->owner_pid != 0 && e->owner_pid != cur_pid)
+                {
+                    ClearDrSlot(slot);
+                    continue;
+                }
+                const u64 live_addr = ReadDrNumber(slot);
+                const u64 expected_bits = dr::MakeDr7SlotBits(slot, KindToRw(e->kind), LenToDr7(e->len));
+                const bool dr_matches = (live_addr == e->address) && ((live_dr7 & dr::Dr7SlotEnableBit(slot)) != 0) &&
+                                        ((live_dr7 & dr::Dr7SlotMask(slot)) == expected_bits);
+                if (!dr_matches)
+                {
+                    ClearDrSlot(slot);
+                    continue;
+                }
                 ++e->hit_count;
                 if (e->kind == BpKind::HwExecute)
                     any_exec = true;
@@ -1606,6 +1717,66 @@ void BpNoteDebuggerResume(bool step)
 __attribute__((noinline, used)) static void BpSelfTestTarget()
 {
     asm volatile("nop");
+}
+
+void BpSyncCurrentCpuDrs(u64 owner_pid)
+{
+    // Fast path: when no HW breakpoints exist globally, skip DR writes unless
+    // this CPU still has any local/global enable bit armed in DR7.
+    if (__atomic_load_n(&g_hw_active_mask, __ATOMIC_ACQUIRE) == 0u)
+    {
+        if ((dr::ReadDr7() & 0xFFULL) != 0ULL)
+        {
+            dr::WriteDr7(dr::kDr7Mbs);
+            dr::WriteDr0(0);
+            dr::WriteDr1(0);
+            dr::WriteDr2(0);
+            dr::WriteDr3(0);
+        }
+        return;
+    }
+
+    HwDrSlotSnap local_snap[kMaxHwSlots]{};
+    bool stable = false;
+    for (u32 attempt = 0; attempt < 8u; ++attempt)
+    {
+        const u64 s1 = __atomic_load_n(&g_hw_dr_seq, __ATOMIC_ACQUIRE);
+        if ((s1 & 1ULL) != 0ULL)
+            continue;
+        for (u8 s = 0; s < kMaxHwSlots; ++s)
+            local_snap[s] = g_hw_dr_snap[s];
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const u64 s2 = __atomic_load_n(&g_hw_dr_seq, __ATOMIC_ACQUIRE);
+        if (s1 == s2)
+        {
+            stable = true;
+            break;
+        }
+    }
+
+    u64 new_dr7 = dr::kDr7Mbs;
+    u64 new_addr[kMaxHwSlots] = {};
+    if (stable)
+    {
+        for (u8 s = 0; s < kMaxHwSlots; ++s)
+        {
+            if (local_snap[s].active != 0u &&
+                (local_snap[s].owner_pid == 0ULL || (owner_pid != 0ULL && local_snap[s].owner_pid == owner_pid)))
+            {
+                new_addr[s] = local_snap[s].address;
+                new_dr7 |= dr::Dr7SlotEnableBit(s) | dr::MakeDr7SlotBits(s, local_snap[s].rw, local_snap[s].len);
+            }
+        }
+    }
+
+    // Disarm DR7 before updating DR0..DR3 so no transient address/config
+    // mismatch can fire while loading the next process's watchpoints.
+    dr::WriteDr7(dr::kDr7Mbs);
+    dr::WriteDr0(new_addr[0]);
+    dr::WriteDr1(new_addr[1]);
+    dr::WriteDr2(new_addr[2]);
+    dr::WriteDr3(new_addr[3]);
+    dr::WriteDr7(new_dr7);
 }
 
 bool BpSelfTest()

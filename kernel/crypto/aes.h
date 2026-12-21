@@ -10,8 +10,9 @@
  *     blob carried in EAPOL-Key M3 KeyData when AKM is one of the
  *     CCMP-128 / CCMP-256 / GCMP-128 / GCMP-256 suites. WPA2-Personal
  *     M3 GTK delivery hits this path on every association.
- *   - AES-CCM (NIST SP 800-38C) for 802.11 CCMP frame encryption.
- *   - AES-GCM (NIST SP 800-38D) for 802.11 GCMP frame encryption.
+ *   - AES-CCM (NIST SP 800-38C, `crypto/aes_ccm.h`) for 802.11 CCMP
+ *     frame encryption (`net/wireless/ccmp.h`).
+ *   - AES-GCM (NIST SP 800-38D, `crypto/aes_gcm.h`) for 802.11 GCMP.
  *   - Future: TLS 1.2 AES-CBC + TLS 1.3 AES-GCM.
  *
  * Same shape as the rest of `kernel/crypto/`: zero allocation,

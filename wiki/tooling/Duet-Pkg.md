@@ -207,35 +207,37 @@ if (!repo_or) {
 set. Exit codes: 0 on success, 2 for argument / shape errors,
 1 for everything else.
 
-## On-target scaffold (`/bin/duet-pkg`)
+## On-target binary (`/bin/duet-pkg`)
 
-A ring-3 native ELF named `duet-pkg` ships in the DuetOS ramfs
-at `/bin/duet-pkg` (built from
-`userland/native-apps/duet-pkg/duet-pkg.c` via the existing
-`duetos_native_app()` CMake helper). v0 is a scaffold — it
-demonstrates the on-target architecture is live (boot spawn ->
-argv -> crypto -> exit code) without claiming feature parity
-with the host binary in `tools/pkg/`.
+A ring-3 native ELF named `duet-pkg` (v0.2.0-pinned) ships in the DuetOS
+ramfs at `/bin/duet-pkg` (built from
+`userland/native-apps/duet-pkg/duet-pkg.c` + header-only
+`duet_pkg_core.h` via `duetos_native_app()`). An embedded fixture at
+`/bin/duet-pkg-fixture.toml` (from
+`tools/pkg/tests/fixtures/package_basic.toml`) with a configure-time
+SHA-256 pin lets the boot selftest verify real file I/O, tamper
+rejection, and atomic local installation on every boot.
 
 Subcommands today:
 
 | Subcommand | Behaviour |
 |------------|-----------|
-| `selftest` | Runs SHA-256 against the three NIST test vectors plus a streaming-update / one-shot parity check. Emits `[duet-pkg-selftest] PASS` on success. Run automatically when spawned with no argv. |
+| `selftest` | Runs FIPS 180-4 SHA-256 NIST KATs, streaming-update parity, 64-hex pin verify/tamper rejection, live `/bin/duet-pkg-fixture.toml` verification, and atomic local install to `/tmp/duet-pkg-selftest.toml`. Emits `[duet-pkg-selftest] PASS (sha256 vectors + streaming parity + pin verify + tamper reject + file verify + local install)` on success. Run automatically when spawned with no argv. |
 | `hash <string>` | Prints SHA-256 of an argv string. |
+| `verify <path> <sha256-hex>` | Reads a local file (up to 4 MiB, 3-way overflow probe) and verifies its SHA-256 in constant time against an exact 64-hex pin. |
+| `install <src> <sha256-hex> <dest>` | Verifies `<src>` against `<sha256-hex>` before touching `<dest>`, then writes `<dest>.part` and atomically renames it to `<dest>` (unlinking `.part` on error). |
 | `version` / `--version` / `-V` | Prints version + tagline. |
 | `help` / `--help` / `-h` | Lists subcommands. |
 
-What's deferred (and why):
+What's still deferred on-target (and why):
 
-- **Network fetch** — needs userland libc wrappers for
-  `connect()` / `send()` / `recv()` over `SYS_SOCKET_OP = 153`.
-  Tractable (~80 LOC of libc) but adds a runtime smoke
-  dependency on a reachable peer.
-- **RSA-PSS signature verify** — needs RSA + bigint primitives
-  in userland (~1.5k LOC reference impl) or a new
-  `SYS_CRYPTO_OP` syscall that exposes `kernel/crypto/rsa.cpp`.
-- **Manifest parser / resolver / installer** — the host-side TUs
+- **HTTP/HTTPS remote fetch** — native sockets exist via `<duet/socket.h>`,
+  but userland TLS/HTTP client + mirror trust policy are not yet ported to
+  the freestanding C native-app runtime.
+- **Ed25519 signature verification** — host `tools/pkg/src/crypto/verifier`
+  uses Ed25519 (not RSA); porting requires a freestanding Ed25519 verifier
+  in userland or a dedicated crypto syscall surface.
+- **Manifest parser / resolver / registry DB** — the host-side TUs
   in `tools/pkg/src/` are C++23 (`std::filesystem`,
   `std::expected`, `std::span`) against a host STL. The DuetOS
   userland libc is C-only; porting requires either a C rewrite

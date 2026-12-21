@@ -17,6 +17,43 @@
 typedef unsigned long long SIZE_T;
 typedef unsigned int PROT;
 
+#ifndef DUETOS_K32_CORE_HOST_TEST
+static long long k32_sys_virtual_alloc(SIZE_T dwSize, DWORD alloc_type, DWORD prot, void* lpAddress)
+{
+    register long long _r10 asm("r10") = (long long)(unsigned long long)(UINT_PTR)lpAddress;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)199), /* SYS_VIRTUAL_ALLOC */
+                       "D"((long long)dwSize), "S"((long long)alloc_type), "d"((long long)prot), "r"(_r10)
+                     : "memory");
+    return rv;
+}
+
+static long long k32_sys_virtual_free(void* lpAddress, SIZE_T dwSize, DWORD ft)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)200), /* SYS_VIRTUAL_FREE */
+                       "D"((long long)lpAddress), "S"((long long)dwSize), "d"((long long)ft)
+                     : "memory");
+    return rv;
+}
+
+static long long k32_sys_virtual_protect(void* lpAddress, SIZE_T dwSize, DWORD flNewProtect, DWORD* lpflOldProtect)
+{
+    register long long _r10 asm("r10") = (long long)(unsigned long long)(UINT_PTR)lpflOldProtect;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)201), /* SYS_VIRTUAL_PROTECT */
+                       "D"((long long)lpAddress), "S"((long long)dwSize), "d"((long long)flNewProtect), "r"(_r10)
+                     : "memory");
+    return rv;
+}
+#endif /* !DUETOS_K32_CORE_HOST_TEST */
+
 __declspec(dllexport) void* VirtualAlloc(void* lpAddress, SIZE_T dwSize, DWORD flAllocationType, DWORD flProtect)
 {
     /* MEM_WRITE_WATCH (0x00200000) requires the kernel to track
@@ -37,25 +74,22 @@ __declspec(dllexport) void* VirtualAlloc(void* lpAddress, SIZE_T dwSize, DWORD f
     DWORD prot = flProtect;
     if (prot == 0)
         prot = 0x04u; /* PAGE_READWRITE */
-    /* SYS_VIRTUAL_ALLOC reads r10 for the hint VA. GCC/Clang's
-     * register asm syntax pins a specific register across the
-     * inline asm so r10 lands where the kernel expects. */
-    register long long _r10 asm("r10") = (long long)(unsigned long long)(UINT_PTR)lpAddress;
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)199), /* SYS_VIRTUAL_ALLOC */
-                       "D"((long long)dwSize), "S"((long long)alloc_type), "d"((long long)prot), "r"(_r10)
-                     : "memory");
-    return (void*)rv;
+    return (void*)k32_sys_virtual_alloc(dwSize, alloc_type, prot, lpAddress);
 }
 
-/* VirtualAllocEx ignores the extra HANDLE arg in v0 (the flat
- * stub aliases this to VirtualAlloc — same here). */
+static int k32_strmem_is_self_process(HANDLE hProcess)
+{
+    return (long long)(UINT_PTR)hProcess == -1LL;
+}
+
 __declspec(dllexport) void* VirtualAllocEx(HANDLE hProcess, void* lpAddress, SIZE_T dwSize, DWORD flAllocationType,
                                            DWORD flProtect)
 {
-    (void)hProcess;
+    if (!k32_strmem_is_self_process(hProcess))
+    {
+        SetLastError(hProcess == (HANDLE)0 ? 6u /* ERROR_INVALID_HANDLE */ : 5u /* ERROR_ACCESS_DENIED */);
+        return (void*)0;
+    }
     return VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect);
 }
 
@@ -68,18 +102,16 @@ __declspec(dllexport) BOOL VirtualFree(void* lpAddress, SIZE_T dwSize, DWORD dwF
     DWORD ft = dwFreeType;
     if ((ft & 0xC000u) == 0)
         ft |= 0x8000u;
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)200), /* SYS_VIRTUAL_FREE */
-                       "D"((long long)lpAddress), "S"((long long)dwSize), "d"((long long)ft)
-                     : "memory");
-    return rv != 0;
+    return k32_sys_virtual_free(lpAddress, dwSize, ft) != 0;
 }
 
 __declspec(dllexport) BOOL VirtualFreeEx(HANDLE hProcess, void* lpAddress, SIZE_T dwSize, DWORD dwFreeType)
 {
-    (void)hProcess;
+    if (!k32_strmem_is_self_process(hProcess))
+    {
+        SetLastError(hProcess == (HANDLE)0 ? 6u /* ERROR_INVALID_HANDLE */ : 5u /* ERROR_ACCESS_DENIED */);
+        return 0;
+    }
     return VirtualFree(lpAddress, dwSize, dwFreeType);
 }
 
@@ -90,13 +122,7 @@ __declspec(dllexport) BOOL VirtualProtect(void* lpAddress, SIZE_T dwSize, DWORD 
      * pages and writes the previous protection into the caller's
      * out pointer. Pages outside the W^X envelope (any
      * PAGE_EXECUTE_*) are rejected with rax=0. */
-    register long long _r10 asm("r10") = (long long)(unsigned long long)(UINT_PTR)lpflOldProtect;
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)201), /* SYS_VIRTUAL_PROTECT */
-                       "D"((long long)lpAddress), "S"((long long)dwSize), "d"((long long)flNewProtect), "r"(_r10)
-                     : "memory");
+    long long rv = k32_sys_virtual_protect(lpAddress, dwSize, flNewProtect, lpflOldProtect);
     if (rv == 0)
     {
         SetLastError(487 /* ERROR_INVALID_ADDRESS */);
@@ -108,7 +134,11 @@ __declspec(dllexport) BOOL VirtualProtect(void* lpAddress, SIZE_T dwSize, DWORD 
 __declspec(dllexport) BOOL VirtualProtectEx(HANDLE hProcess, void* lpAddress, SIZE_T dwSize, DWORD flNewProtect,
                                             DWORD* lpflOldProtect)
 {
-    (void)hProcess;
+    if (!k32_strmem_is_self_process(hProcess))
+    {
+        SetLastError(hProcess == (HANDLE)0 ? 6u /* ERROR_INVALID_HANDLE */ : 5u /* ERROR_ACCESS_DENIED */);
+        return 0;
+    }
     return VirtualProtect(lpAddress, dwSize, flNewProtect, lpflOldProtect);
 }
 

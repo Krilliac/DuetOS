@@ -3,6 +3,7 @@
 #include "drivers/audio/audio.h"
 #include "drivers/audio/hda.h"
 #include "drivers/audio/hda_hdmi.h"
+#include "drivers/audio/hda_pcm.h"
 #include "drivers/usb/usb_audio.h"
 #include "subsystems/audio/audio_capture_readers.h"
 
@@ -10,11 +11,14 @@
 #include <intrin.h>
 #endif
 
-#if !defined(DUETOS_HOST_TEST)
+#if defined(DUETOS_HOST_TEST)
+#include <atomic>
+#include <mutex>
+#include <thread>
+#else
 #include "arch/x86_64/serial.h"
 #include "log/klog.h"
-#include "mm/dma.h"
-#include "mm/zone.h"
+#include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "time/timekeeper.h"
 #endif
@@ -26,42 +30,32 @@ namespace
 {
 
 #if defined(DUETOS_HOST_TEST)
-namespace mm
-{
-using PhysAddr = duetos::u64;
-enum class Zone : duetos::u8
-{
-    Dma32 = 0,
-};
-struct DmaBuffer
-{
-    void* virt;
-    PhysAddr phys;
-    duetos::u64 size;
-};
-// Incomplete registry slot type: the host allocator always refuses, so no
-// DmaDevice is ever dereferenced.
-using DmaDevice = ::duetos::mm::DmaDevice;
-inline ::duetos::core::Result<DmaBuffer> AllocDmaCoherent(DmaDevice&, duetos::u64, Zone)
-{
-    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
-}
-inline void FreeDmaCoherent(const DmaBuffer&) {}
-inline void DmaSyncForCpu(const DmaBuffer&, duetos::u64, duetos::u64) {}
-} // namespace mm
-
 namespace sync
 {
 struct SpinLock
 {
-    duetos::u32 state;
+    std::atomic<duetos::u32> state{0u};
 };
-inline duetos::u64 SpinLockAcquire(SpinLock&)
+inline duetos::u64 SpinLockAcquire(SpinLock& l)
 {
+    while (l.state.exchange(1u, std::memory_order_acquire) != 0u)
+        std::this_thread::yield();
     return 0ULL;
 }
-inline void SpinLockRelease(SpinLock&, duetos::u64) {}
+inline void SpinLockRelease(SpinLock& l, duetos::u64)
+{
+    l.state.store(0u, std::memory_order_release);
+}
 } // namespace sync
+
+std::mutex g_audio_lifecycle_mutex;
+struct AudioLifecycleLockGuard
+{
+    AudioLifecycleLockGuard() { g_audio_lifecycle_mutex.lock(); }
+    ~AudioLifecycleLockGuard() { g_audio_lifecycle_mutex.unlock(); }
+    AudioLifecycleLockGuard(const AudioLifecycleLockGuard&) = delete;
+    AudioLifecycleLockGuard& operator=(const AudioLifecycleLockGuard&) = delete;
+};
 
 namespace arch
 {
@@ -70,11 +64,10 @@ inline void SerialWrite(const char*) {}
 
 namespace time
 {
-constinit duetos::u64 g_host_ns = 0ULL;
+std::atomic<duetos::u64> g_host_ns{0ULL};
 inline duetos::u64 MonotonicNs()
 {
-    g_host_ns += 1000000ULL;
-    return g_host_ns;
+    return g_host_ns.fetch_add(1000000ULL, std::memory_order_relaxed) + 1000000ULL;
 }
 // Same arm / check shape as the kernel's time::SpinDeadline, over the fake
 // clock above.
@@ -103,6 +96,15 @@ inline bool SpinDeadlineExpired(const SpinDeadline& d)
 
 alignas(16) duetos::i16 g_host_pcm_ring[kBufferFrames * kChannels] = {};
 alignas(16) duetos::i16 g_host_cap_ring[kCaptureBufferFrames * kChannels] = {};
+#else
+constinit sched::Mutex g_audio_lifecycle_mutex{};
+struct AudioLifecycleLockGuard
+{
+    AudioLifecycleLockGuard() { sched::MutexLock(&g_audio_lifecycle_mutex); }
+    ~AudioLifecycleLockGuard() { sched::MutexUnlock(&g_audio_lifecycle_mutex); }
+    AudioLifecycleLockGuard(const AudioLifecycleLockGuard&) = delete;
+    AudioLifecycleLockGuard& operator=(const AudioLifecycleLockGuard&) = delete;
+};
 #endif
 
 inline duetos::u8 AtomicLoadU8(const duetos::u8* p)
@@ -181,42 +183,26 @@ inline bool AtomicExchangeBool(bool* p, bool v)
 #endif
 }
 
-// SD_FORMAT word for 48 kHz / 16-bit / stereo. Field encoding
-// (HDA spec §3.7.1):
-//   bits 14    = base-rate select (0 = 48 kHz base, 1 = 44.1)
-//   bits 13:11 = base-rate multiplier (×1..×4)
-//   bits 10:8  = base-rate divisor (÷1..÷8)
-//   bits 6:4   = bits per sample (1 = 16-bit)
-//   bits 3:0   = channels - 1 (1 = stereo)
-// For 48 kHz / 16-bit / stereo: BSEL=0, mul=0, div=0, bps=1,
-// chan-1=1 → 0x0011. Matches what hda::EncodeFormat produces
-// internally for the same StreamFormat; we keep it as a literal
-// here so the audio backend doesn't depend on the HDA driver
-// exposing its encoder.
-constexpr duetos::u16 kSdFormatWord = 0x0011;
-
-// Stream tag we advertise to the codec. HDA's StreamArm uses
-// `sd_idx + 1` for the controller-side tag; the codec side
-// (CodecSetConverterStream) takes whatever we hand it. Keeping
-// the two in sync is the caller's job — we hold the SD index in
-// `g.sd_idx` and pass `g.sd_idx + 1` everywhere.
-constexpr duetos::u8 kCodecChannel = 0; // lower channel of a stereo stream pair
-
 struct State
 {
     bool active;
-    bool running;        // true iff HDA stream RUN bit is asserted
-    bool codec_routed;   // true iff a DAC→pin speaker path was configured
-    duetos::u8 sd_idx;   // HDA stream descriptor index armed by Init
-    duetos::u8 codec;    // codec slot selected by FindFirstOutputPath
-    duetos::u8 dac_node; // DAC node id
-    duetos::u8 pin_node; // pin complex node id
-
-    mm::DmaBuffer bdl; // 4 KiB page; first 4 entries used
-    mm::DmaBuffer pcm; // kBufferPages * 4 KiB; the audio ring
+    bool running;      // true iff HDA stream RUN bit is asserted
+    bool codec_routed; // true iff a DAC->pin speaker path was configured
+    duetos::u8 sd_idx; // HDA stream descriptor index armed by HdaPcmOpen
+    duetos::u8 codec;
+    duetos::u8 dac_node;
+    duetos::u8 pin_node;
+    drivers::audio::hda::HdaPcmHandle pcm_handle;
+#if defined(DUETOS_HOST_TEST)
+    duetos::i16* host_ring;
+#endif
 };
 
-constinit State g = {false, false, false, 0, 0, 0, 0, {}, {}};
+#if defined(DUETOS_HOST_TEST)
+constinit State g = {false, false, false, 0, 0, 0, 0, drivers::audio::hda::kHdaPcmInvalidHandle, nullptr};
+#else
+constinit State g = {false, false, false, 0, 0, 0, 0, drivers::audio::hda::kHdaPcmInvalidHandle};
+#endif
 constinit duetos::u8 g_preferred_backend = static_cast<duetos::u8>(AudioOutputBackend::Hda);
 constinit duetos::u32 g_active_sample_rate_hz = kSampleRateHz;
 constinit sync::SpinLock g_mixer_lock = {};
@@ -231,58 +217,154 @@ struct CaptureState
     duetos::u8 codec;
     duetos::u8 adc_node;
     duetos::u8 pin_node;
-
-    mm::DmaBuffer bdl;
-    mm::DmaBuffer pcm;
+    drivers::audio::hda::HdaPcmHandle pcm_handle;
+#if defined(DUETOS_HOST_TEST)
+    duetos::i16* host_ring;
+#endif
 };
 
-constinit CaptureState g_cap = {false, false, false, 0, 0, 0, 0, {}, {}};
+#if defined(DUETOS_HOST_TEST)
+constinit CaptureState g_cap = {false, false, false, 0, 0, 0, 0, drivers::audio::hda::kHdaPcmInvalidHandle, nullptr};
+#else
+constinit CaptureState g_cap = {false, false, false, 0, 0, 0, 0, drivers::audio::hda::kHdaPcmInvalidHandle};
+#endif
 constinit sync::SpinLock g_capture_lock = {};
 constinit AudioCaptureRingState g_cap_ring = {};
 // One read cursor per recording process over the shared g_cap_ring
 // (audio_capture_readers.h). Guarded by g_capture_lock.
 constinit AudioCaptureReaderTable g_cap_readers = {};
 
-const drivers::audio::AudioControllerInfo* FindHdaController()
+// Value snapshot of the primary USB Audio device obtained through the
+// lock-protected UsbAudioPrimaryGetInfo() getter so audio_backend never
+// dereferences a raw UsbAudioDevice* outside g_usb_audio_lock (gm:s38:02).
+struct UsbPrimarySnapshot
 {
+    bool attached;
+    duetos::u32 sample_rate_hz;
+    duetos::u8 channels;
+    duetos::u8 bit_resolution;
+    drivers::usb::UsbAudioVersion version;
+    bool has_volume;
+    bool has_mute;
+    bool has_uac2_clock;
+};
+
+bool ReadUsbPrimarySnapshot(UsbPrimarySnapshot* out)
+{
+    if (out == nullptr)
+        return false;
+    *out = {};
+    drivers::usb::UsbAudioPrimaryInfo info{};
+    if (!drivers::usb::UsbAudioPrimaryGetInfo(&info) || !info.attached)
+        return false;
+    out->attached = true;
+    out->sample_rate_hz = info.sample_rate_hz;
+    out->channels = info.channels;
+    out->bit_resolution = info.bit_resolution;
+    out->version = info.version;
+    out->has_volume = info.has_volume;
+    out->has_mute = info.has_mute;
+    out->has_uac2_clock = info.has_uac2_clock;
+    return true;
+}
+
+template <typename Fn> bool WithPlaybackRingLocked(bool sync_for_device, Fn&& fn)
+{
+    if (g.pcm_handle != drivers::audio::hda::kHdaPcmInvalidHandle)
+    {
+        struct Thunk
+        {
+            Fn* fn;
+            bool ok;
+        } thunk{&fn, false};
+        auto cb = [](void* ctx, duetos::u8* ring_virt, duetos::u32 ring_bytes)
+        {
+            auto* t = static_cast<Thunk*>(ctx);
+            if (ring_virt == nullptr || ring_bytes < kBufferBytes)
+                return;
+            (*t->fn)(reinterpret_cast<duetos::i16*>(ring_virt));
+            t->ok = true;
+        };
+        return drivers::audio::hda::HdaPcmWithRingLocked(g.pcm_handle, /*sync_for_cpu=*/false, sync_for_device, cb,
+                                                         &thunk) &&
+               thunk.ok;
+    }
 #if defined(DUETOS_HOST_TEST)
-    return nullptr;
-#else
-    // The controller hda::BringUp actually brought up (it may prefer the
-    // onboard PCH/FCH controller over an earlier GPU HDMI one). The stream
-    // descriptors programmed below, and the DMA identity the buffers are
-    // mapped for, both belong to this one controller.
-    return drivers::audio::hda::ActiveController();
+    if (g.host_ring != nullptr)
+    {
+        fn(g.host_ring);
+        return true;
+    }
 #endif
+    return false;
 }
 
-void FreeDma()
+template <typename Fn> bool WithCaptureRingLocked(bool sync_for_cpu, Fn&& fn)
 {
-    if (g.bdl.virt != nullptr)
+    if (g_cap.pcm_handle != drivers::audio::hda::kHdaPcmInvalidHandle)
     {
-        mm::FreeDmaCoherent(g.bdl);
-        g.bdl = {};
+        struct Thunk
+        {
+            Fn* fn;
+            bool ok;
+        } thunk{&fn, false};
+        auto cb = [](void* ctx, duetos::u8* ring_virt, duetos::u32 ring_bytes)
+        {
+            auto* t = static_cast<Thunk*>(ctx);
+            if (ring_virt == nullptr || ring_bytes < kCaptureBufferBytes)
+                return;
+            (*t->fn)(reinterpret_cast<duetos::i16*>(ring_virt));
+            t->ok = true;
+        };
+        return drivers::audio::hda::HdaPcmWithRingLocked(g_cap.pcm_handle, sync_for_cpu, /*sync_for_device=*/false, cb,
+                                                         &thunk) &&
+               thunk.ok;
     }
-    if (g.pcm.virt != nullptr)
+#if defined(DUETOS_HOST_TEST)
+    if (g_cap.host_ring != nullptr)
     {
-        mm::FreeDmaCoherent(g.pcm);
-        g.pcm = {};
+        fn(g_cap.host_ring);
+        return true;
     }
+#endif
+    return false;
 }
 
-void FreeCaptureDma()
+bool PlaybackActiveSnapshot(duetos::u8* out_sd_idx = nullptr, bool* out_routed = nullptr,
+                            drivers::audio::hda::HdaPcmHandle* out_handle = nullptr)
 {
-    if (g_cap.bdl.virt != nullptr)
-    {
-        mm::FreeDmaCoherent(g_cap.bdl);
-        g_cap.bdl = {};
-    }
-    if (g_cap.pcm.virt != nullptr)
-    {
-        mm::FreeDmaCoherent(g_cap.pcm);
-        g_cap.pcm = {};
-    }
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    const bool active = g.active;
+    if (out_sd_idx != nullptr)
+        *out_sd_idx = g.sd_idx;
+    if (out_routed != nullptr)
+        *out_routed = g.codec_routed;
+    if (out_handle != nullptr)
+        *out_handle = g.pcm_handle;
+    sync::SpinLockRelease(g_mixer_lock, flags);
+    return active;
 }
+
+bool CaptureActiveSnapshot(bool* out_routed = nullptr, drivers::audio::hda::HdaPcmHandle* out_handle = nullptr)
+{
+    auto flags = sync::SpinLockAcquire(g_capture_lock);
+    const bool active = g_cap.active;
+    if (out_routed != nullptr)
+        *out_routed = g_cap.codec_routed;
+    if (out_handle != nullptr)
+        *out_handle = g_cap.pcm_handle;
+    sync::SpinLockRelease(g_capture_lock, flags);
+    return active;
+}
+
+void OnHdaHdmiHotplug(void*, duetos::u32, bool)
+{
+    AudioOnOutputDeviceChange();
+}
+
+::duetos::core::Result<void> CaptureInitLocked();
+::duetos::core::Result<void> CaptureShutdownLocked();
+::duetos::core::Result<void> ShutdownLocked();
 
 void LogPhase(const char* msg)
 {
@@ -298,182 +380,103 @@ void LogPhase(const char* msg)
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
 
-    // Idempotent: tear down and re-init if already active.
-    if (g.active)
-        (void)Shutdown();
+    {
+        AudioLifecycleLockGuard life_guard;
 
-    if (!drivers::audio::hda::IsBroughtUp())
-    {
-        LogPhase("no HDA controller has been brought up — skipping init");
-        return Err{ErrorCode::NotReady};
-    }
+        // Idempotent: tear down and re-init if already active.
+        if (PlaybackActiveSnapshot())
+            (void)ShutdownLocked();
 
-    const auto* ac = FindHdaController();
-    if (ac == nullptr)
-    {
-        LogPhase("no HDA controller in registry — skipping init");
-        return Err{ErrorCode::NotReady};
-    }
-
-    // Route arbitration with the HdaPcm layer (drivers/audio/hda_pcm.h): the
-    // output converter is bound to exactly one stream descriptor owner.
-    constexpr auto kOut = drivers::audio::hda::StreamDirection::Output;
-    constexpr auto kMe = drivers::audio::hda::HdaRouteOwner::AudioBackend;
-    if (!drivers::audio::hda::HdaClaimRoute(kOut, kMe))
-    {
-        LogPhase("output route owned by the HDA PCM layer — skipping init");
-        return Err{ErrorCode::Busy};
-    }
-
-    // The controller DMAs the BDL and the ring: both are mapped in its IOMMU
-    // domain (DP-20).
-    mm::DmaDevice* const dma_dev = drivers::audio::hda::ControllerDmaDevice();
-    if (dma_dev == nullptr)
-    {
-        drivers::audio::hda::HdaReleaseRoute(kOut, kMe);
-        LogPhase("HDA controller has no DMA identity - skipping init");
-        return Err{ErrorCode::NotReady};
-    }
-
-    // Allocate BDL (one page — covers up to 256 entries; we use 4).
-    auto bdl_r = mm::AllocDmaCoherent(*dma_dev, 4096, mm::Zone::Dma32);
-    if (!bdl_r.has_value())
-    {
-        drivers::audio::hda::HdaReleaseRoute(kOut, kMe);
-        LogPhase("BDL allocation failed");
-        return Err{bdl_r.error()};
-    }
-    g.bdl = bdl_r.value();
-
-    // Allocate the audio ring.
-    auto pcm_r = mm::AllocDmaCoherent(*dma_dev, kBufferBytes, mm::Zone::Dma32);
-    if (!pcm_r.has_value())
-    {
-        mm::FreeDmaCoherent(g.bdl);
-        g.bdl = {};
-        drivers::audio::hda::HdaReleaseRoute(kOut, kMe);
-        LogPhase("PCM ring allocation failed");
-        return Err{pcm_r.error()};
-    }
-    g.pcm = pcm_r.value();
-
-    // Build BDL: one entry per buffer page, IOC clear (no IRQ
-    // refill in v0). Mirrors HDA::BdlEntry layout.
-    drivers::audio::hda::BdlEntry entries[kBufferPages];
-    for (duetos::u32 i = 0; i < kBufferPages; ++i)
-    {
-        entries[i].phys = g.pcm.phys + i * 4096u;
-        entries[i].length = 4096u;
-        entries[i].flags = 0;
-    }
-    auto fill_r = drivers::audio::hda::StreamFillBdl(g.bdl.virt, entries, kBufferPages);
-    if (!fill_r.has_value())
-    {
-        FreeDma();
-        drivers::audio::hda::HdaReleaseRoute(kOut, kMe);
-        LogPhase("StreamFillBdl failed");
-        return Err{fill_r.error()};
-    }
-
-    // Arm the stream descriptor. Format struct mirrors kSdFormatWord
-    // (HDA's StreamArm re-encodes from this; we keep both in sync).
-    drivers::audio::hda::StreamFormat fmt = {};
-    fmt.channels = static_cast<duetos::u8>(kChannels);
-    fmt.bits_per_sample = static_cast<duetos::u8>(kBitsPerSample);
-    fmt.sample_rate = kSampleRateHz;
-    auto arm_r = drivers::audio::hda::StreamArm(*ac, drivers::audio::hda::StreamDirection::Output, fmt, g.bdl.phys,
-                                                kBufferBytes, static_cast<duetos::u8>(kBufferPages - 1));
-    if (!arm_r.has_value())
-    {
-        FreeDma();
-        drivers::audio::hda::HdaReleaseRoute(kOut, kMe);
-        LogPhase("StreamArm failed");
-        return Err{arm_r.error()};
-    }
-    g.sd_idx = arm_r.value();
-
-    // Codec routing is best-effort. A missing DAC→pin path (the
-    // pre-existing HDA codec-walker limitation on QEMU virtual
-    // codecs — 0 function groups — tracked in wiki/drivers/Audio.md)
-    // means no *audible* speaker output, but it must NOT tear down
-    // the stream: the controller-side DMA byte path (BDL → SD →
-    // LPIB) is independent of codec routing and is exactly what a
-    // producer feeds and what the self-test verifies. So on a
-    // routing miss we keep the stream armed and active with
-    // codec_routed=false rather than failing Init.
-    g.codec_routed = false;
-    const duetos::u8 stream_tag = static_cast<duetos::u8>(g.sd_idx + 1);
-    auto path_r = drivers::audio::hda::FindFirstOutputPath();
-    if (path_r.has_value())
-    {
-        g.codec = path_r.value().codec;
-        g.dac_node = path_r.value().dac_node;
-        g.pin_node = path_r.value().pin_node;
-        auto cfg_r =
-            drivers::audio::hda::ConfigureOutputPath(*ac, g.codec, g.dac_node, g.pin_node, stream_tag, kSdFormatWord);
-        auto chr = cfg_r.has_value() ? drivers::audio::hda::CodecSetConverterStream(*ac, g.codec, g.dac_node,
-                                                                                    stream_tag, kCodecChannel)
-                                     : ::duetos::core::Result<void>{Err{cfg_r.error()}};
-        if (cfg_r.has_value() && chr.has_value())
+        if (!drivers::audio::hda::IsBroughtUp())
         {
-            g.codec_routed = true;
-            LogPhase("codec output path configured (audible)");
+            LogPhase("no HDA controller has been brought up — skipping init");
+            return Err{ErrorCode::NotReady};
         }
-        else
+
+        drivers::audio::hda::HdaPcmConfig cfg{};
+        cfg.direction = drivers::audio::hda::StreamDirection::Output;
+        cfg.sample_rate = kSampleRateHz;
+        cfg.channels = static_cast<duetos::u8>(kChannels);
+        cfg.bits = static_cast<duetos::u8>(kBitsPerSample);
+        cfg.period_frames = kBufferFrames / kBufferPages;
+        cfg.periods = kBufferPages;
+        cfg.allow_unrouted = true;
+        cfg.raw_ring_mode = true;
+
+        auto open_r = drivers::audio::hda::HdaPcmOpen(cfg);
+        if (!open_r.has_value())
         {
-            LogPhase("codec configure failed — DMA byte path still armed (no audible output)");
+            LogPhase("HdaPcmOpen playback failed");
+            return Err{open_r.error()};
         }
+        const drivers::audio::hda::HdaPcmHandle h = open_r.value();
+        auto stats_r = drivers::audio::hda::HdaPcmGetStats(h);
+        const drivers::audio::hda::HdaPcmStats st =
+            stats_r.has_value() ? stats_r.value() : drivers::audio::hda::HdaPcmStats{};
+
+        {
+            auto flags = sync::SpinLockAcquire(g_mixer_lock);
+            g.pcm_handle = h;
+#if defined(DUETOS_HOST_TEST)
+            g.host_ring = nullptr;
+#endif
+            g.sd_idx = st.sd_idx;
+            g.codec = st.codec;
+            g.dac_node = st.converter_nid;
+            g.pin_node = st.pin_nid;
+            g.codec_routed = st.routed;
+            AtomicStoreBool(&g.running, false);
+            g.active = true;
+            CursorTableInit(&g_cursor_table, kBufferFrames, kDefaultLeadFrames);
+            (void)WithPlaybackRingLocked(/*sync_for_device=*/true,
+                                         [](duetos::i16* dst)
+                                         {
+                                             auto* bytes = reinterpret_cast<duetos::u8*>(dst);
+                                             for (duetos::u32 i = 0; i < kBufferBytes; ++i)
+                                                 bytes[i] = 0;
+                                         });
+            sync::SpinLockRelease(g_mixer_lock, flags);
+        }
+
+        AtomicStoreU32(&g_active_sample_rate_hz, kSampleRateHz);
+        drivers::audio::hda::HdaSetHdmiHotplugCallback(&OnHdaHdmiHotplug, nullptr);
+
+        LogPhase(st.routed ? "init complete — HdaPcm stream armed, codec routed, RUN=0"
+                           : "init complete — HdaPcm stream armed, codec NOT routed, RUN=0");
+
+        // Best-effort bring-up of the HDA capture/input stream alongside playback.
+        // Controllers without input stream descriptors (ISS == 0) leave capture
+        // inactive without failing playback Init().
+        auto cap_r = CaptureInitLocked();
+        if (!cap_r.has_value())
+            LogPhase("capture stream unavailable (no input SD or DMA OOM) — playback still active");
     }
-    else
-    {
-        LogPhase("no codec output path (QEMU codec-walker limit) — DMA byte "
-                 "path still armed (no audible output)");
-    }
 
-    // Initial state: silence in the ring, RUN clear. Whoever
-    // calls Start() is responsible for having filled the buffer
-    // with the audio they want to hear.
-    {
-        auto flags = sync::SpinLockAcquire(g_mixer_lock);
-        CursorTableInit(&g_cursor_table, kBufferFrames, kDefaultLeadFrames);
-        sync::SpinLockRelease(g_mixer_lock, flags);
-    }
-    WriteSilence();
-
-    AtomicStoreBool(&g.running, false);
-    g.active = true;
-    AtomicStoreU32(&g_active_sample_rate_hz, kSampleRateHz);
-    LogPhase(g.codec_routed ? "init complete — stream armed, codec routed, RUN=0"
-                            : "init complete — stream armed, codec NOT routed, RUN=0");
-
-    // Best-effort bring-up of the HDA capture/input stream alongside playback.
-    // Controllers without input stream descriptors (ISS == 0) leave capture
-    // inactive without failing playback Init().
-    auto cap_r = CaptureInit();
-    if (!cap_r.has_value())
-        LogPhase("capture stream unavailable (no input SD or DMA OOM) — playback still active");
-
+    // Re-evaluate output backend outside lifecycle mutex (e.g. auto-select
+    // HDMI/DP or USB Audio when analog HDA is unrouted).
+    AudioOnOutputDeviceChange();
     return {};
 }
 
 bool CodecRouted()
 {
-    return g.codec_routed;
+    bool routed = false;
+    const bool active = PlaybackActiveSnapshot(nullptr, &routed);
+    return active && routed;
 }
 
 duetos::u32 StreamPos()
 {
-    if (!g.active)
+    drivers::audio::hda::HdaPcmHandle h = drivers::audio::hda::kHdaPcmInvalidHandle;
+    if (!PlaybackActiveSnapshot(nullptr, nullptr, &h) || h == drivers::audio::hda::kHdaPcmInvalidHandle)
         return 0;
-    const auto* ac = FindHdaController();
-    if (ac == nullptr)
-        return 0;
-    return drivers::audio::hda::StreamPosition(*ac, g.sd_idx);
+    return drivers::audio::hda::HdaPcmStreamPos(h);
 }
 
 bool IsActive()
 {
-    return g.active || drivers::usb::UsbAudioHasActiveOutput() || drivers::audio::hda::HdaHasActiveHdmiOutput();
+    return PlaybackActiveSnapshot() || drivers::usb::UsbAudioHasActiveOutput() ||
+           drivers::audio::hda::HdaHasActiveHdmiOutput();
 }
 
 bool AudioIsUsbAudioAvailable()
@@ -495,9 +498,9 @@ bool AudioSetOutputBackend(AudioOutputBackend backend)
         AtomicStoreU8(&g_preferred_backend, static_cast<duetos::u8>(backend));
         drivers::usb::UsbAudioPrimarySetVolume(AudioGetMasterVolume());
         drivers::usb::UsbAudioPrimarySetMute(AudioIsMuted());
-        const drivers::usb::UsbAudioDevice* dev = drivers::usb::UsbAudioPrimaryDevice();
-        if (dev != nullptr && dev->sample_rate_hz != 0u)
-            AtomicStoreU32(&g_active_sample_rate_hz, dev->sample_rate_hz);
+        UsbPrimarySnapshot snap{};
+        if (ReadUsbPrimarySnapshot(&snap) && snap.sample_rate_hz != 0u)
+            AtomicStoreU32(&g_active_sample_rate_hz, snap.sample_rate_hz);
         return true;
     }
     if (backend == AudioOutputBackend::HdaHdmi)
@@ -516,9 +519,11 @@ bool AudioSetOutputBackend(AudioOutputBackend backend)
                     : ((info.best_lpcm_rate_hz != 0u) ? info.best_lpcm_rate_hz : kSampleRateHz);
             const duetos::u8 ch = (info.configured_channels != 0u) ? info.configured_channels : 2u;
             const duetos::u8 bits = (info.configured_bits_per_sample != 0u) ? info.configured_bits_per_sample : 16u;
+            duetos::u8 sd_idx = 0u;
+            const bool hda_active = PlaybackActiveSnapshot(&sd_idx);
             const duetos::u8 stream_tag = (info.configured_stream_tag != 0u)
                                               ? info.configured_stream_tag
-                                              : (g.active ? static_cast<duetos::u8>(g.sd_idx + 1u) : 1u);
+                                              : (hda_active ? static_cast<duetos::u8>(sd_idx + 1u) : 1u);
             if (info.configured_rate_hz == 0u)
             {
                 auto cfg_r = drivers::audio::hda::HdaConfigureHdmiOutput(static_cast<duetos::u32>(hdmi_idx),
@@ -536,10 +541,44 @@ bool AudioSetOutputBackend(AudioOutputBackend backend)
     return true;
 }
 
+void AudioOnOutputDeviceChange()
+{
+    const auto pref = static_cast<AudioOutputBackend>(AtomicLoadU8(&g_preferred_backend));
+    const bool hdmi_avail = drivers::audio::hda::HdaHasActiveHdmiOutput();
+    const bool usb_avail = drivers::usb::UsbAudioHasActiveOutput();
+    bool analog_routed = false;
+    const bool hda_active = PlaybackActiveSnapshot(nullptr, &analog_routed);
+    const bool analog_ready = hda_active && analog_routed;
+
+    if (pref == AudioOutputBackend::HdaHdmi && !hdmi_avail)
+    {
+        if (!analog_ready && usb_avail)
+            (void)AudioSetOutputBackend(AudioOutputBackend::UsbAudio);
+        else
+            (void)AudioSetOutputBackend(AudioOutputBackend::Hda);
+        return;
+    }
+    if (pref == AudioOutputBackend::UsbAudio && !usb_avail)
+    {
+        if (!analog_ready && hdmi_avail)
+            (void)AudioSetOutputBackend(AudioOutputBackend::HdaHdmi);
+        else
+            (void)AudioSetOutputBackend(AudioOutputBackend::Hda);
+        return;
+    }
+    if (pref == AudioOutputBackend::Hda && !analog_ready)
+    {
+        if (hdmi_avail)
+            (void)AudioSetOutputBackend(AudioOutputBackend::HdaHdmi);
+        else if (usb_avail)
+            (void)AudioSetOutputBackend(AudioOutputBackend::UsbAudio);
+    }
+}
+
 AudioOutputBackend AudioGetOutputBackend()
 {
     const auto pref = static_cast<AudioOutputBackend>(AtomicLoadU8(&g_preferred_backend));
-    return AudioResolveEffectiveBackend(pref, g.active, drivers::usb::UsbAudioHasActiveOutput(),
+    return AudioResolveEffectiveBackend(pref, PlaybackActiveSnapshot(), drivers::usb::UsbAudioHasActiveOutput(),
                                         drivers::audio::hda::HdaHasActiveHdmiOutput());
 }
 
@@ -554,17 +593,15 @@ duetos::u32 BufferFrames()
     using ::duetos::core::ErrorCode;
     if (AudioGetOutputBackend() == AudioOutputBackend::UsbAudio && drivers::usb::UsbAudioHasActiveOutput())
         return {};
-    if (!g.active)
-        return Err{ErrorCode::NotReady};
-    const auto* ac = FindHdaController();
-    if (ac == nullptr)
+    drivers::audio::hda::HdaPcmHandle h = drivers::audio::hda::kHdaPcmInvalidHandle;
+    if (!PlaybackActiveSnapshot(nullptr, nullptr, &h) || h == drivers::audio::hda::kHdaPcmInvalidHandle)
         return Err{ErrorCode::NotReady};
     // Streaming producers (WASAPI / waveOutWrite) invoke Start() on every
     // buffer submit; skip redundant HDA MMIO + COM1 serial logs when the
     // stream is already running.
     if (AtomicLoadBool(&g.running))
         return {};
-    auto r = drivers::audio::hda::StreamRun(*ac, g.sd_idx, true);
+    auto r = drivers::audio::hda::HdaPcmStart(h);
     if (r.has_value())
     {
         if (!AtomicExchangeBool(&g.running, true))
@@ -579,14 +616,12 @@ duetos::u32 BufferFrames()
     using ::duetos::core::ErrorCode;
     if (AudioGetOutputBackend() == AudioOutputBackend::UsbAudio && drivers::usb::UsbAudioHasActiveOutput())
         return {};
-    if (!g.active)
-        return Err{ErrorCode::NotReady};
-    const auto* ac = FindHdaController();
-    if (ac == nullptr)
+    drivers::audio::hda::HdaPcmHandle h = drivers::audio::hda::kHdaPcmInvalidHandle;
+    if (!PlaybackActiveSnapshot(nullptr, nullptr, &h) || h == drivers::audio::hda::kHdaPcmInvalidHandle)
         return Err{ErrorCode::NotReady};
     if (!AtomicLoadBool(&g.running))
         return {};
-    auto r = drivers::audio::hda::StreamRun(*ac, g.sd_idx, false);
+    auto r = drivers::audio::hda::HdaPcmStop(h);
     if (r.has_value())
     {
         if (AtomicExchangeBool(&g.running, false))
@@ -598,12 +633,13 @@ duetos::u32 BufferFrames()
 void WriteSilence()
 {
     auto flags = sync::SpinLockAcquire(g_mixer_lock);
-    if (g.pcm.virt != nullptr)
-    {
-        auto* dst = static_cast<duetos::u8*>(g.pcm.virt);
-        for (duetos::u32 i = 0; i < kBufferBytes; ++i)
-            dst[i] = 0;
-    }
+    (void)WithPlaybackRingLocked(/*sync_for_device=*/true,
+                                 [](duetos::i16* dst)
+                                 {
+                                     auto* bytes = reinterpret_cast<duetos::u8*>(dst);
+                                     for (duetos::u32 i = 0; i < kBufferBytes; ++i)
+                                         bytes[i] = 0;
+                                 });
     if (g_cursor_table.buffer_frames == 0)
         CursorTableInit(&g_cursor_table, kBufferFrames, kDefaultLeadFrames);
     else
@@ -777,24 +813,23 @@ duetos::u32 WritePcmS16Stereo(const duetos::i16* samples, duetos::u32 frame_coun
                                                                    AudioIsMuted());
     }
     auto flags = sync::SpinLockAcquire(g_mixer_lock);
-    if (g.pcm.virt == nullptr)
-    {
-        sync::SpinLockRelease(g_mixer_lock, flags);
-        return 0;
-    }
-    auto* dst = static_cast<duetos::i16*>(g.pcm.virt);
-    const duetos::u32 total_samples = kBufferFrames * kChannels;
-    duetos::u32 cursor = (frame_offset % kBufferFrames) * kChannels;
-    for (duetos::u32 f = 0; f < frame_count; ++f)
-    {
-        for (duetos::u32 c = 0; c < kChannels; ++c)
+    const bool ok = WithPlaybackRingLocked(
+        /*sync_for_device=*/true,
+        [&](duetos::i16* dst)
         {
-            dst[cursor] = SatAddS16(dst[cursor], ApplyMasterGain(samples[f * kChannels + c]));
-            cursor = (cursor + 1) % total_samples;
-        }
-    }
+            const duetos::u32 total_samples = kBufferFrames * kChannels;
+            duetos::u32 cursor = (frame_offset % kBufferFrames) * kChannels;
+            for (duetos::u32 f = 0; f < frame_count; ++f)
+            {
+                for (duetos::u32 c = 0; c < kChannels; ++c)
+                {
+                    dst[cursor] = SatAddS16(dst[cursor], ApplyMasterGain(samples[f * kChannels + c]));
+                    cursor = (cursor + 1) % total_samples;
+                }
+            }
+        });
     sync::SpinLockRelease(g_mixer_lock, flags);
-    return frame_count;
+    return ok ? frame_count : 0u;
 }
 
 duetos::u32 WritePcmS16StereoOverwrite(const duetos::i16* samples, duetos::u32 frame_count, duetos::u32 frame_offset)
@@ -807,24 +842,23 @@ duetos::u32 WritePcmS16StereoOverwrite(const duetos::i16* samples, duetos::u32 f
                                                                    AudioIsMuted());
     }
     auto flags = sync::SpinLockAcquire(g_mixer_lock);
-    if (g.pcm.virt == nullptr)
-    {
-        sync::SpinLockRelease(g_mixer_lock, flags);
-        return 0;
-    }
-    auto* dst = static_cast<duetos::i16*>(g.pcm.virt);
-    const duetos::u32 total_samples = kBufferFrames * kChannels;
-    duetos::u32 cursor = (frame_offset % kBufferFrames) * kChannels;
-    for (duetos::u32 f = 0; f < frame_count; ++f)
-    {
-        for (duetos::u32 c = 0; c < kChannels; ++c)
+    const bool ok = WithPlaybackRingLocked(
+        /*sync_for_device=*/true,
+        [&](duetos::i16* dst)
         {
-            dst[cursor] = ApplyMasterGain(samples[f * kChannels + c]);
-            cursor = (cursor + 1) % total_samples;
-        }
-    }
+            const duetos::u32 total_samples = kBufferFrames * kChannels;
+            duetos::u32 cursor = (frame_offset % kBufferFrames) * kChannels;
+            for (duetos::u32 f = 0; f < frame_count; ++f)
+            {
+                for (duetos::u32 c = 0; c < kChannels; ++c)
+                {
+                    dst[cursor] = ApplyMasterGain(samples[f * kChannels + c]);
+                    cursor = (cursor + 1) % total_samples;
+                }
+            }
+        });
     sync::SpinLockRelease(g_mixer_lock, flags);
-    return frame_count;
+    return ok ? frame_count : 0u;
 }
 
 duetos::u32 AcquireProducer(duetos::u32 owner_tag)
@@ -892,11 +926,6 @@ duetos::u32 WritePcmProducer(duetos::u32 producer_id, const duetos::i16* samples
     }
     const duetos::u32 lpib = StreamPos();
     auto flags = sync::SpinLockAcquire(g_mixer_lock);
-    if (g.pcm.virt == nullptr)
-    {
-        sync::SpinLockRelease(g_mixer_lock, flags);
-        return 0;
-    }
     if (g_cursor_table.buffer_frames == 0)
         CursorTableInit(&g_cursor_table, kBufferFrames, kDefaultLeadFrames);
     const duetos::u8 vol = AtomicLoadU8(&g_master_volume);
@@ -909,8 +938,13 @@ duetos::u32 WritePcmProducer(duetos::u32 producer_id, const duetos::i16* samples
                                      : 0u;
     bool eff_muted = master_muted;
     const duetos::u8 eff_vol = has_slot ? ResolveEffectiveOwnerVolLocked(slot_pid, vol, master_muted, &eff_muted) : vol;
-    const duetos::u32 written = CursorTableWritePcm(&g_cursor_table, static_cast<duetos::i16*>(g.pcm.virt), producer_id,
-                                                    samples, frame_count, lpib, eff_vol, eff_muted);
+    duetos::u32 written = 0u;
+    (void)WithPlaybackRingLocked(
+        /*sync_for_device=*/true,
+        [&](duetos::i16* dst) {
+            written =
+                CursorTableWritePcm(&g_cursor_table, dst, producer_id, samples, frame_count, lpib, eff_vol, eff_muted);
+        });
     sync::SpinLockRelease(g_mixer_lock, flags);
     return written;
 }
@@ -927,19 +961,20 @@ duetos::u32 WritePcmForOwner(duetos::u64 owner_pid, const duetos::i16* samples, 
     }
     const duetos::u32 lpib = StreamPos();
     auto flags = sync::SpinLockAcquire(g_mixer_lock);
-    if (g.pcm.virt == nullptr)
-    {
-        sync::SpinLockRelease(g_mixer_lock, flags);
-        return 0;
-    }
     if (g_cursor_table.buffer_frames == 0)
         CursorTableInit(&g_cursor_table, kBufferFrames, kDefaultLeadFrames);
     const duetos::u8 vol = AtomicLoadU8(&g_master_volume);
     const bool master_muted = AtomicLoadBool(&g_muted);
     bool eff_muted = master_muted;
     const duetos::u8 eff_vol = ResolveEffectiveOwnerVolLocked(owner_pid, vol, master_muted, &eff_muted);
-    const duetos::u32 written = CursorTableWriteForOwner(&g_cursor_table, static_cast<duetos::i16*>(g.pcm.virt),
-                                                         owner_pid, samples, frame_count, lpib, eff_vol, eff_muted);
+    duetos::u32 written = 0u;
+    (void)WithPlaybackRingLocked(
+        /*sync_for_device=*/true,
+        [&](duetos::i16* dst)
+        {
+            written = CursorTableWriteForOwner(&g_cursor_table, dst, owner_pid, samples, frame_count, lpib, eff_vol,
+                                               eff_muted);
+        });
     sync::SpinLockRelease(g_mixer_lock, flags);
     return written;
 }
@@ -962,191 +997,123 @@ duetos::u32 ReleaseProducersForOwner(duetos::u64 owner_pid)
     return released;
 }
 
-::duetos::core::Result<void> CaptureInit()
+namespace
+{
+
+::duetos::core::Result<void> CaptureInitLocked()
 {
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
 
-    if (g_cap.active)
-        (void)CaptureShutdown();
+    if (CaptureActiveSnapshot())
+        (void)CaptureShutdownLocked();
 
     if (!drivers::audio::hda::IsBroughtUp())
         return Err{ErrorCode::NotReady};
 
-    const auto* ac = FindHdaController();
-    if (ac == nullptr)
-        return Err{ErrorCode::NotReady};
+    drivers::audio::hda::HdaPcmConfig cfg{};
+    cfg.direction = drivers::audio::hda::StreamDirection::Input;
+    cfg.sample_rate = kSampleRateHz;
+    cfg.channels = static_cast<duetos::u8>(kChannels);
+    cfg.bits = static_cast<duetos::u8>(kBitsPerSample);
+    cfg.period_frames = kCaptureBufferFrames / kCaptureBufferPages;
+    cfg.periods = kCaptureBufferPages;
+    cfg.allow_unrouted = true;
+    cfg.raw_ring_mode = true;
 
-    // Route arbitration with the HdaPcm layer (capture direction).
-    constexpr auto kIn = drivers::audio::hda::StreamDirection::Input;
-    constexpr auto kMe = drivers::audio::hda::HdaRouteOwner::AudioBackend;
-    if (!drivers::audio::hda::HdaClaimRoute(kIn, kMe))
-        return Err{ErrorCode::Busy};
+    auto open_r = drivers::audio::hda::HdaPcmOpen(cfg);
+    if (!open_r.has_value())
+        return Err{open_r.error()};
+    const drivers::audio::hda::HdaPcmHandle h = open_r.value();
+    auto stats_r = drivers::audio::hda::HdaPcmGetStats(h);
+    const drivers::audio::hda::HdaPcmStats st =
+        stats_r.has_value() ? stats_r.value() : drivers::audio::hda::HdaPcmStats{};
 
-    // Capture BDL + ring: mapped in the controller's IOMMU domain (DP-20).
-    mm::DmaDevice* const dma_dev = drivers::audio::hda::ControllerDmaDevice();
-    if (dma_dev == nullptr)
-    {
-        drivers::audio::hda::HdaReleaseRoute(kIn, kMe);
-        return Err{ErrorCode::NotReady};
-    }
-    auto bdl_r = mm::AllocDmaCoherent(*dma_dev, 4096, mm::Zone::Dma32);
-    if (!bdl_r.has_value())
-    {
-        drivers::audio::hda::HdaReleaseRoute(kIn, kMe);
-        return Err{bdl_r.error()};
-    }
-    g_cap.bdl = bdl_r.value();
-
-    auto pcm_r = mm::AllocDmaCoherent(*dma_dev, kCaptureBufferBytes, mm::Zone::Dma32);
-    if (!pcm_r.has_value())
-    {
-        FreeCaptureDma();
-        drivers::audio::hda::HdaReleaseRoute(kIn, kMe);
-        return Err{pcm_r.error()};
-    }
-    g_cap.pcm = pcm_r.value();
-
-    drivers::audio::hda::BdlEntry entries[kCaptureBufferPages];
-    for (duetos::u32 i = 0; i < kCaptureBufferPages; ++i)
-    {
-        entries[i].phys = g_cap.pcm.phys + static_cast<duetos::u64>(i) * 4096u;
-        entries[i].length = 4096u;
-        entries[i].flags = 0;
-    }
-    auto fill_r = drivers::audio::hda::StreamFillBdl(g_cap.bdl.virt, entries, kCaptureBufferPages);
-    if (!fill_r.has_value())
-    {
-        FreeCaptureDma();
-        drivers::audio::hda::HdaReleaseRoute(kIn, kMe);
-        return Err{fill_r.error()};
-    }
-
-    drivers::audio::hda::StreamFormat fmt = {};
-    fmt.channels = static_cast<duetos::u8>(kChannels);
-    fmt.bits_per_sample = static_cast<duetos::u8>(kBitsPerSample);
-    fmt.sample_rate = kSampleRateHz;
-    auto arm_r = drivers::audio::hda::StreamArm(*ac, drivers::audio::hda::StreamDirection::Input, fmt, g_cap.bdl.phys,
-                                                kCaptureBufferBytes, static_cast<duetos::u8>(kCaptureBufferPages - 1));
-    if (!arm_r.has_value())
-    {
-        FreeCaptureDma();
-        drivers::audio::hda::HdaReleaseRoute(kIn, kMe);
-        return Err{arm_r.error()};
-    }
-    g_cap.sd_idx = arm_r.value();
-
-    g_cap.codec_routed = false;
-    const duetos::u8 stream_tag = static_cast<duetos::u8>(g_cap.sd_idx + 1);
-    auto path_r = drivers::audio::hda::FindFirstInputPath();
-    if (path_r.has_value())
-    {
-        g_cap.codec = path_r.value().codec;
-        g_cap.adc_node = path_r.value().adc_node;
-        g_cap.pin_node = path_r.value().pin_node;
-        auto cfg_r = drivers::audio::hda::ConfigureInputPath(*ac, g_cap.codec, g_cap.adc_node, g_cap.pin_node,
-                                                             stream_tag, kSdFormatWord);
-        auto chr = cfg_r.has_value() ? drivers::audio::hda::CodecSetConverterStream(*ac, g_cap.codec, g_cap.adc_node,
-                                                                                    stream_tag, kCodecChannel)
-                                     : ::duetos::core::Result<void>{Err{cfg_r.error()}};
-        if (cfg_r.has_value() && chr.has_value())
-        {
-            g_cap.codec_routed = true;
-            LogPhase("capture codec input path configured");
-        }
-        else
-        {
-            LogPhase("capture codec configure failed — input DMA ring still armed");
-        }
-    }
-    else
-    {
-        LogPhase("no codec input path (QEMU missing input-codec) — input DMA ring still armed");
-    }
-
-    CaptureWriteSilence();
-    AtomicStoreBool(&g_cap.running, false);
-    g_cap.active = true;
-    LogPhase(g_cap.codec_routed ? "capture init complete — input SD armed, codec routed, RUN=0"
-                                : "capture init complete — input SD armed, codec NOT routed, RUN=0");
-    return {};
-}
-
-::duetos::core::Result<void> CaptureShutdown()
-{
-    bool was_active = false;
-    duetos::u8 sd_idx = 0;
     {
         auto flags = sync::SpinLockAcquire(g_capture_lock);
-        was_active = g_cap.active;
-        sd_idx = g_cap.sd_idx;
-        g_cap.active = false;
-        g_cap.codec_routed = false;
-        sync::SpinLockRelease(g_capture_lock, flags);
-    }
-
-    bool dma_quiesced = true;
-    if (was_active)
-    {
-        const auto* ac = FindHdaController();
-        if (ac != nullptr)
-        {
-            auto r = drivers::audio::hda::StreamDisarm(*ac, sd_idx);
-            if (!r.has_value())
-                dma_quiesced = false;
-        }
-    }
-    AtomicStoreBool(&g_cap.running, false);
-
-    mm::DmaBuffer old_bdl = {};
-    mm::DmaBuffer old_pcm = {};
-    {
-        auto flags = sync::SpinLockAcquire(g_capture_lock);
-        if (dma_quiesced)
-        {
-            old_bdl = g_cap.bdl;
-            old_pcm = g_cap.pcm;
-            g_cap.bdl = {};
-            g_cap.pcm = {};
-        }
-        g_cap.sd_idx = 0;
-        g_cap.codec = 0;
-        g_cap.adc_node = 0;
-        g_cap.pin_node = 0;
+        g_cap.pcm_handle = h;
+#if defined(DUETOS_HOST_TEST)
+        g_cap.host_ring = nullptr;
+#endif
+        g_cap.sd_idx = st.sd_idx;
+        g_cap.codec = st.codec;
+        g_cap.adc_node = st.converter_nid;
+        g_cap.pin_node = st.pin_nid;
+        g_cap.codec_routed = st.routed;
+        AtomicStoreBool(&g_cap.running, false);
+        g_cap.active = true;
+        (void)WithCaptureRingLocked(/*sync_for_cpu=*/false,
+                                    [](duetos::i16* dst)
+                                    {
+                                        auto* bytes = reinterpret_cast<duetos::u8*>(dst);
+                                        for (duetos::u32 i = 0; i < kCaptureBufferBytes; ++i)
+                                            bytes[i] = 0;
+                                    });
         CaptureRingInit(&g_cap_ring, kCaptureBufferFrames);
         CaptureReadersResetCursors(&g_cap_readers, g_cap_ring.write_abs_frame);
         sync::SpinLockRelease(g_capture_lock, flags);
     }
 
-    if (dma_quiesced)
+    LogPhase(st.routed ? "capture init complete — HdaPcm input SD armed, codec routed, RUN=0"
+                       : "capture init complete — HdaPcm input SD armed, codec NOT routed, RUN=0");
+    return {};
+}
+
+::duetos::core::Result<void> CaptureShutdownLocked()
+{
+    drivers::audio::hda::HdaPcmHandle old_handle = drivers::audio::hda::kHdaPcmInvalidHandle;
     {
-        if (old_bdl.virt != nullptr)
-            mm::FreeDmaCoherent(old_bdl);
-        if (old_pcm.virt != nullptr)
-            mm::FreeDmaCoherent(old_pcm);
-        // Input SD halted: the HdaPcm layer may now take the capture route.
-        drivers::audio::hda::HdaReleaseRoute(drivers::audio::hda::StreamDirection::Input,
-                                             drivers::audio::hda::HdaRouteOwner::AudioBackend);
+        auto flags = sync::SpinLockAcquire(g_capture_lock);
+        old_handle = g_cap.pcm_handle;
+        g_cap.pcm_handle = drivers::audio::hda::kHdaPcmInvalidHandle;
+#if defined(DUETOS_HOST_TEST)
+        g_cap.host_ring = nullptr;
+#endif
+        g_cap.active = false;
+        g_cap.codec_routed = false;
+        g_cap.sd_idx = 0;
+        g_cap.codec = 0;
+        g_cap.adc_node = 0;
+        g_cap.pin_node = 0;
+        AtomicStoreBool(&g_cap.running, false);
+        CaptureRingInit(&g_cap_ring, kCaptureBufferFrames);
+        CaptureReadersResetCursors(&g_cap_readers, g_cap_ring.write_abs_frame);
+        sync::SpinLockRelease(g_capture_lock, flags);
     }
-    else
+
+    if (old_handle != drivers::audio::hda::kHdaPcmInvalidHandle)
     {
-        KLOG_WARN("subsystems/audio", "CaptureShutdown: HDA input stream did not halt; retaining DMA buffers");
+        auto r = drivers::audio::hda::HdaPcmClose(old_handle);
+        if (!r.has_value())
+            KLOG_WARN("subsystems/audio", "CaptureShutdown: HdaPcmClose failed; DMA buffers retained by HdaPcm");
     }
     return {};
+}
+
+} // namespace
+
+::duetos::core::Result<void> CaptureInit()
+{
+    AudioLifecycleLockGuard life_guard;
+    return CaptureInitLocked();
+}
+
+::duetos::core::Result<void> CaptureShutdown()
+{
+    AudioLifecycleLockGuard life_guard;
+    return CaptureShutdownLocked();
 }
 
 ::duetos::core::Result<void> CaptureStart()
 {
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
-    if (!g_cap.active)
-        return Err{ErrorCode::NotReady};
-    const auto* ac = FindHdaController();
-    if (ac == nullptr)
+    drivers::audio::hda::HdaPcmHandle h = drivers::audio::hda::kHdaPcmInvalidHandle;
+    if (!CaptureActiveSnapshot(nullptr, &h) || h == drivers::audio::hda::kHdaPcmInvalidHandle)
         return Err{ErrorCode::NotReady};
     if (AtomicLoadBool(&g_cap.running))
         return {};
-    auto r = drivers::audio::hda::StreamRun(*ac, g_cap.sd_idx, true);
+    auto r = drivers::audio::hda::HdaPcmStart(h);
     if (r.has_value())
     {
         if (!AtomicExchangeBool(&g_cap.running, true))
@@ -1159,14 +1126,12 @@ duetos::u32 ReleaseProducersForOwner(duetos::u64 owner_pid)
 {
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
-    if (!g_cap.active)
-        return Err{ErrorCode::NotReady};
-    const auto* ac = FindHdaController();
-    if (ac == nullptr)
+    drivers::audio::hda::HdaPcmHandle h = drivers::audio::hda::kHdaPcmInvalidHandle;
+    if (!CaptureActiveSnapshot(nullptr, &h) || h == drivers::audio::hda::kHdaPcmInvalidHandle)
         return Err{ErrorCode::NotReady};
     if (!AtomicLoadBool(&g_cap.running))
         return {};
-    auto r = drivers::audio::hda::StreamRun(*ac, g_cap.sd_idx, false);
+    auto r = drivers::audio::hda::HdaPcmStop(h);
     if (r.has_value())
     {
         if (AtomicExchangeBool(&g_cap.running, false))
@@ -1177,22 +1142,22 @@ duetos::u32 ReleaseProducersForOwner(duetos::u64 owner_pid)
 
 bool CaptureIsActive()
 {
-    return g_cap.active;
+    return CaptureActiveSnapshot();
 }
 
 bool CaptureCodecRouted()
 {
-    return g_cap.active && g_cap.codec_routed;
+    bool routed = false;
+    const bool active = CaptureActiveSnapshot(&routed);
+    return active && routed;
 }
 
 duetos::u32 CaptureStreamPos()
 {
-    if (!g_cap.active)
+    drivers::audio::hda::HdaPcmHandle h = drivers::audio::hda::kHdaPcmInvalidHandle;
+    if (!CaptureActiveSnapshot(nullptr, &h) || h == drivers::audio::hda::kHdaPcmInvalidHandle)
         return 0;
-    const auto* ac = FindHdaController();
-    if (ac == nullptr)
-        return 0;
-    return drivers::audio::hda::StreamPosition(*ac, g_cap.sd_idx);
+    return drivers::audio::hda::HdaPcmStreamPos(h);
 }
 
 duetos::u32 CaptureBufferFrames()
@@ -1203,12 +1168,13 @@ duetos::u32 CaptureBufferFrames()
 void CaptureWriteSilence()
 {
     auto flags = sync::SpinLockAcquire(g_capture_lock);
-    if (g_cap.pcm.virt != nullptr)
-    {
-        auto* dst = static_cast<duetos::u8*>(g_cap.pcm.virt);
-        for (duetos::u32 i = 0; i < kCaptureBufferBytes; ++i)
-            dst[i] = 0;
-    }
+    (void)WithCaptureRingLocked(/*sync_for_cpu=*/false,
+                                [](duetos::i16* dst)
+                                {
+                                    auto* bytes = reinterpret_cast<duetos::u8*>(dst);
+                                    for (duetos::u32 i = 0; i < kCaptureBufferBytes; ++i)
+                                        bytes[i] = 0;
+                                });
     CaptureRingInit(&g_cap_ring, kCaptureBufferFrames);
     CaptureReadersResetCursors(&g_cap_readers, g_cap_ring.write_abs_frame);
     sync::SpinLockRelease(g_capture_lock, flags);
@@ -1221,13 +1187,11 @@ duetos::u32 ReadCapturePcmS16Stereo(duetos::u64 owner_pid, duetos::i16* out_samp
     const bool running = AtomicLoadBool(&g_cap.running);
     const duetos::u32 dma_pos = running ? CaptureStreamPos() : 0u;
     auto flags = sync::SpinLockAcquire(g_capture_lock);
-    if (!g_cap.active || g_cap.pcm.virt == nullptr)
+    if (!g_cap.active)
     {
         sync::SpinLockRelease(g_capture_lock, flags);
         return 0;
     }
-    if (running)
-        mm::DmaSyncForCpu(g_cap.pcm, 0, kCaptureBufferBytes);
     if (g_cap_ring.buffer_frames == 0)
     {
         CaptureRingInit(&g_cap_ring, kCaptureBufferFrames);
@@ -1243,8 +1207,11 @@ duetos::u32 ReadCapturePcmS16Stereo(duetos::u64 owner_pid, duetos::i16* out_samp
     duetos::u32 frames = 0;
     if (reader_id != kInvalidCaptureReader)
     {
-        frames = CaptureReaderRead(&g_cap_readers.slots[reader_id], &g_cap_ring,
-                                   static_cast<const duetos::i16*>(g_cap.pcm.virt), out_samples, max_frames);
+        (void)WithCaptureRingLocked(
+            /*sync_for_cpu=*/running,
+            [&](duetos::i16* src) {
+                frames = CaptureReaderRead(&g_cap_readers.slots[reader_id], &g_cap_ring, src, out_samples, max_frames);
+            });
     }
     sync::SpinLockRelease(g_capture_lock, flags);
     if (reader_id == kInvalidCaptureReader)
@@ -1259,7 +1226,7 @@ bool ReleaseCaptureReaderForOwner(duetos::u64 owner_pid)
     const bool last_reader_gone = released && CaptureReaderCount(&g_cap_readers) == 0;
     sync::SpinLockRelease(g_capture_lock, flags);
     // The microphone runs only while a recorder holds a cursor. Stop it
-    // outside g_capture_lock (StreamRun touches HDA MMIO). A recorder that
+    // outside g_capture_lock (HdaPcmStop touches HDA MMIO). A recorder that
     // reads concurrently re-runs CaptureStart on its next SYS_AUDIO_READ, so
     // losing that race costs one empty read, never a stuck-off microphone.
     if (last_reader_gone && AtomicLoadBool(&g_cap.running))
@@ -1272,7 +1239,7 @@ duetos::u32 WriteCaptureTestPattern(const duetos::i16* samples, duetos::u32 fram
     if (samples == nullptr || frame_count == 0)
         return 0;
     auto flags = sync::SpinLockAcquire(g_capture_lock);
-    if (!g_cap.active || g_cap.pcm.virt == nullptr)
+    if (!g_cap.active)
     {
         sync::SpinLockRelease(g_capture_lock, flags);
         return 0;
@@ -1282,8 +1249,9 @@ duetos::u32 WriteCaptureTestPattern(const duetos::i16* samples, duetos::u32 fram
         CaptureRingInit(&g_cap_ring, kCaptureBufferFrames);
         CaptureReadersResetCursors(&g_cap_readers, g_cap_ring.write_abs_frame);
     }
-    const duetos::u32 written =
-        CaptureRingWriteInject(&g_cap_ring, static_cast<duetos::i16*>(g_cap.pcm.virt), samples, frame_count);
+    duetos::u32 written = 0u;
+    (void)WithCaptureRingLocked(/*sync_for_cpu=*/false, [&](duetos::i16* dst)
+                                { written = CaptureRingWriteInject(&g_cap_ring, dst, samples, frame_count); });
     sync::SpinLockRelease(g_capture_lock, flags);
     return written;
 }
@@ -1324,24 +1292,23 @@ bool AudioGetActiveEndpointCapabilities(AudioEndpointCaps* out)
     const AudioOutputBackend active = AudioGetOutputBackend();
     if (active == AudioOutputBackend::UsbAudio)
     {
-        const drivers::usb::UsbAudioDevice* dev = drivers::usb::UsbAudioPrimaryDevice();
-        if (dev == nullptr || !dev->attached)
+        UsbPrimarySnapshot snap{};
+        if (!ReadUsbPrimarySnapshot(&snap))
             return false;
         out->valid = true;
         out->backend = AudioOutputBackend::UsbAudio;
-        out->active_sample_rate_hz = (dev->sample_rate_hz != 0u) ? dev->sample_rate_hz : kSampleRateHz;
+        out->active_sample_rate_hz = (snap.sample_rate_hz != 0u) ? snap.sample_rate_hz : kSampleRateHz;
         out->preferred_sample_rate_hz = out->active_sample_rate_hz;
-        out->max_channels = (dev->channels != 0u) ? dev->channels : 2u;
+        out->max_channels = (snap.channels != 0u) ? snap.channels : 2u;
         out->active_channels = out->max_channels;
-        out->bits_per_sample = (dev->bit_resolution != 0u) ? dev->bit_resolution : 16u;
-        out->supports_volume_control = dev->info.feature_unit.present && dev->info.feature_unit.has_volume;
-        out->supports_mute_control = dev->info.feature_unit.present && dev->info.feature_unit.has_mute;
-        out->supports_uac2_clock =
-            (dev->info.version == drivers::usb::UsbAudioVersion::Uac2 && dev->info.clock_source_id != 0u);
+        out->bits_per_sample = (snap.bit_resolution != 0u) ? snap.bit_resolution : 16u;
+        out->supports_volume_control = snap.has_volume;
+        out->supports_mute_control = snap.has_mute;
+        out->supports_uac2_clock = snap.has_uac2_clock;
         out->volume_pct = AudioGetMasterVolume();
         out->muted = AudioIsMuted();
         CopyMixerName(out->name,
-                      (dev->info.version == drivers::usb::UsbAudioVersion::Uac2) ? "USB Audio 2.0" : "USB Audio 1.0");
+                      (snap.version == drivers::usb::UsbAudioVersion::Uac2) ? "USB Audio 2.0" : "USB Audio 1.0");
         return true;
     }
 
@@ -1373,7 +1340,7 @@ bool AudioGetActiveEndpointCapabilities(AudioEndpointCaps* out)
         return true;
     }
 
-    if (!g.active)
+    if (!PlaybackActiveSnapshot())
         return false;
 
     out->valid = true;
@@ -1437,9 +1404,11 @@ duetos::u32 AudioRequestSampleRate(duetos::u32 sample_rate_hz)
         if (chosen_hz == 0u)
             return 0u;
 
+        duetos::u8 sd_idx = 0u;
+        const bool hda_active = PlaybackActiveSnapshot(&sd_idx);
         const duetos::u8 stream_tag = (info.configured_stream_tag != 0u)
                                           ? info.configured_stream_tag
-                                          : (g.active ? static_cast<duetos::u8>(g.sd_idx + 1u) : 1u);
+                                          : (hda_active ? static_cast<duetos::u8>(sd_idx + 1u) : 1u);
         auto cfg_r = drivers::audio::hda::HdaConfigureHdmiOutput(static_cast<duetos::u32>(hdmi_idx), chosen_hz, ch,
                                                                  bits, stream_tag);
         if (!cfg_r.has_value())
@@ -1448,7 +1417,7 @@ duetos::u32 AudioRequestSampleRate(duetos::u32 sample_rate_hz)
         return chosen_hz;
     }
 
-    if (!g.active)
+    if (!PlaybackActiveSnapshot())
         return 0u;
     AtomicStoreU32(&g_active_sample_rate_hz, kSampleRateHz);
     return kSampleRateHz;
@@ -1457,13 +1426,10 @@ duetos::u32 AudioRequestSampleRate(duetos::u32 sample_rate_hz)
 duetos::u32 AudioGetActiveSampleRate()
 {
     const AudioOutputBackend active = AudioGetOutputBackend();
-    if (active == AudioOutputBackend::UsbAudio)
-    {
-        const drivers::usb::UsbAudioDevice* dev = drivers::usb::UsbAudioPrimaryDevice();
-        if (dev != nullptr && dev->attached && dev->sample_rate_hz != 0u)
-            return dev->sample_rate_hz;
-    }
-    return AtomicLoadU32(&g_active_sample_rate_hz);
+    if (active == AudioOutputBackend::Hda)
+        return kSampleRateHz;
+    const duetos::u32 hz = AtomicLoadU32(&g_active_sample_rate_hz);
+    return (hz != 0u) ? hz : kSampleRateHz;
 }
 
 duetos::u32 AudioWritePcmConverted(const duetos::i16* samples, duetos::u32 frame_count, duetos::u32 src_rate_hz,
@@ -1478,9 +1444,9 @@ duetos::u32 AudioWritePcmConverted(const duetos::i16* samples, duetos::u32 frame
     duetos::u32 dst_rate_hz = kSampleRateHz;
     if (AudioGetOutputBackend() == AudioOutputBackend::UsbAudio && drivers::usb::UsbAudioHasActiveOutput())
     {
-        const drivers::usb::UsbAudioDevice* dev = drivers::usb::UsbAudioPrimaryDevice();
-        if (dev != nullptr && dev->sample_rate_hz >= 8000u && dev->sample_rate_hz <= 384000u)
-            dst_rate_hz = dev->sample_rate_hz;
+        const duetos::u32 active_hz = AtomicLoadU32(&g_active_sample_rate_hz);
+        if (active_hz >= 8000u && active_hz <= 384000u)
+            dst_rate_hz = active_hz;
     }
 
     if (src_channels == 2u && src_rate_hz == dst_rate_hz)
@@ -1550,40 +1516,51 @@ duetos::u32 AudioWritePcmConverted(const duetos::i16* samples, duetos::u32 frame
 #if defined(DUETOS_HOST_TEST)
 void AudioHostTestReset(bool activate_hda_ring, bool activate_capture_ring)
 {
-    g = {};
-    g_cap = {};
-    AtomicStoreU8(&g_preferred_backend, static_cast<duetos::u8>(AudioOutputBackend::Hda));
-    AtomicStoreU32(&g_active_sample_rate_hz, kSampleRateHz);
-    AtomicStoreU8(&g_master_volume, 100u);
-    AtomicStoreBool(&g_muted, false);
-    CursorTableInit(&g_cursor_table, kBufferFrames, kDefaultLeadFrames);
-    CaptureRingInit(&g_cap_ring, kCaptureBufferFrames);
-    g_cap_readers = {};
-    for (duetos::u32 i = 0u; i < kCaptureBufferFrames * kChannels; ++i)
-        g_host_cap_ring[i] = 0;
-    if (activate_capture_ring)
+    AudioLifecycleLockGuard life_guard;
+    drivers::audio::hda::HdaSetHdmiHotplugCallback(nullptr, nullptr);
     {
-        // Armed-but-stopped capture stream backed by a host buffer: reads
-        // and WriteCaptureTestPattern run the real ring + reader code.
-        g_cap.active = true;
-        g_cap.pcm.virt = g_host_cap_ring;
-        g_cap.pcm.size = kCaptureBufferBytes;
+        auto flags = sync::SpinLockAcquire(g_capture_lock);
+        g_cap = {};
+        g_cap.pcm_handle = drivers::audio::hda::kHdaPcmInvalidHandle;
+        CaptureRingInit(&g_cap_ring, kCaptureBufferFrames);
+        g_cap_readers = {};
+        for (duetos::u32 i = 0u; i < kCaptureBufferFrames * kChannels; ++i)
+            g_host_cap_ring[i] = 0;
+        if (activate_capture_ring)
+        {
+            g_cap.active = true;
+            g_cap.host_ring = g_host_cap_ring;
+        }
+        sync::SpinLockRelease(g_capture_lock, flags);
     }
-    for (duetos::u32 i = 0u; i < kAudioMaxOwnerMixers; ++i)
-        g_owner_mixers[i] = {};
-    for (duetos::u32 i = 0u; i < kBufferFrames * kChannels; ++i)
-        g_host_pcm_ring[i] = 0;
-    if (activate_hda_ring)
     {
-        g.active = true;
-        g.pcm.virt = g_host_pcm_ring;
-        g.pcm.size = kBufferBytes;
+        auto flags = sync::SpinLockAcquire(g_mixer_lock);
+        g = {};
+        g.pcm_handle = drivers::audio::hda::kHdaPcmInvalidHandle;
+        AtomicStoreU8(&g_preferred_backend, static_cast<duetos::u8>(AudioOutputBackend::Hda));
+        AtomicStoreU32(&g_active_sample_rate_hz, kSampleRateHz);
+        AtomicStoreU8(&g_master_volume, 100u);
+        AtomicStoreBool(&g_muted, false);
+        CursorTableInit(&g_cursor_table, kBufferFrames, kDefaultLeadFrames);
+        for (duetos::u32 i = 0u; i < kAudioMaxOwnerMixers; ++i)
+            g_owner_mixers[i] = {};
+        for (duetos::u32 i = 0u; i < kBufferFrames * kChannels; ++i)
+            g_host_pcm_ring[i] = 0;
+        if (activate_hda_ring)
+        {
+            g.active = true;
+            g.host_ring = g_host_pcm_ring;
+        }
+        sync::SpinLockRelease(g_mixer_lock, flags);
     }
 }
 
 const duetos::i16* AudioHostTestMixerRing()
 {
-    return (g.pcm.virt == g_host_pcm_ring) ? g_host_pcm_ring : nullptr;
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    const duetos::i16* ptr = (g.host_ring == g_host_pcm_ring) ? g_host_pcm_ring : nullptr;
+    sync::SpinLockRelease(g_mixer_lock, flags);
+    return ptr;
 }
 #endif
 
@@ -1777,105 +1754,82 @@ duetos::i32 SinQ15(duetos::u32 theta_q16)
 
 void WriteSine(duetos::u32 freq_hz, duetos::u16 amplitude_q15)
 {
-    if (g.pcm.virt == nullptr)
-        return;
     if (amplitude_q15 == 0 || freq_hz == 0)
     {
         WriteSilence();
         return;
     }
-    // Round frequency so an integer number of cycles fits in the
-    // buffer. Buffer is `kBufferFrames` frames; cycles =
-    // round(freq_hz * frames / rate). Then the actual emitted
-    // frequency is `cycles * rate / frames`, avoiding the boundary
-    // click that a fractional cycle would produce.
+    // Clamp amplitude_q15 to signed Q15 max (32767) so full-scale inputs never
+    // wrap past +32767 / -32768 into inverted i16 polarity.
+    const duetos::i64 amp = (amplitude_q15 > 32767u) ? 32767LL : static_cast<duetos::i64>(amplitude_q15);
     const duetos::u64 cycles64 =
         (static_cast<duetos::u64>(freq_hz) * kBufferFrames + kSampleRateHz / 2) / kSampleRateHz;
     const duetos::u32 cycles = (cycles64 == 0) ? 1u : static_cast<duetos::u32>(cycles64);
 
-    // Sine fills the ENTIRE ring with one tone; that's an
-    // overwrite semantic by design (each sample is the single
-    // tone-generator's value, not a contribution to a mix). Using
-    // the overwrite path keeps a `WriteSine(440)` after a
-    // `WriteSine(880)` from compounding into a louder square-ish
-    // waveform.
-    auto* dst = static_cast<duetos::i16*>(g.pcm.virt);
-    for (duetos::u32 f = 0; f < kBufferFrames; ++f)
-    {
-        // theta_q16 advances by (cycles * 0x10000 / frames) per
-        // frame; multiplying first to keep precision.
-        const duetos::u32 theta =
-            static_cast<duetos::u32>((static_cast<duetos::u64>(cycles) * f * 0x10000ull / kBufferFrames) & 0xFFFFull);
-        const duetos::i32 s = static_cast<duetos::i32>(
-            (static_cast<duetos::i64>(SinQ15(theta)) * static_cast<duetos::i64>(amplitude_q15)) >> 15);
-        const duetos::i16 sample = static_cast<duetos::i16>(s);
-        dst[f * kChannels + 0] = sample;
-        dst[f * kChannels + 1] = sample;
-    }
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    (void)WithPlaybackRingLocked(
+        /*sync_for_device=*/true,
+        [&](duetos::i16* dst)
+        {
+            for (duetos::u32 f = 0; f < kBufferFrames; ++f)
+            {
+                const duetos::u32 theta = static_cast<duetos::u32>(
+                    (static_cast<duetos::u64>(cycles) * f * 0x10000ull / kBufferFrames) & 0xFFFFull);
+                duetos::i64 s = (static_cast<duetos::i64>(SinQ15(theta)) * amp) >> 15;
+                if (s > 32767LL)
+                    s = 32767LL;
+                if (s < -32768LL)
+                    s = -32768LL;
+                const duetos::i16 sample = static_cast<duetos::i16>(s);
+                dst[f * kChannels + 0] = sample;
+                dst[f * kChannels + 1] = sample;
+            }
+        });
+    sync::SpinLockRelease(g_mixer_lock, flags);
 }
 
-::duetos::core::Result<void> Shutdown()
+namespace
 {
-    (void)CaptureShutdown();
 
-    bool was_active = false;
-    duetos::u8 sd_idx = 0;
+::duetos::core::Result<void> ShutdownLocked()
+{
+    drivers::audio::hda::HdaSetHdmiHotplugCallback(nullptr, nullptr);
+    (void)CaptureShutdownLocked();
+
+    drivers::audio::hda::HdaPcmHandle old_handle = drivers::audio::hda::kHdaPcmInvalidHandle;
     {
         auto flags = sync::SpinLockAcquire(g_mixer_lock);
-        was_active = g.active;
-        sd_idx = g.sd_idx;
+        old_handle = g.pcm_handle;
+        g.pcm_handle = drivers::audio::hda::kHdaPcmInvalidHandle;
+#if defined(DUETOS_HOST_TEST)
+        g.host_ring = nullptr;
+#endif
         g.active = false;
         g.codec_routed = false;
-        sync::SpinLockRelease(g_mixer_lock, flags);
-    }
-
-    bool dma_quiesced = true;
-    if (was_active)
-    {
-        const auto* ac = FindHdaController();
-        if (ac != nullptr)
-        {
-            auto r = drivers::audio::hda::StreamDisarm(*ac, sd_idx);
-            if (!r.has_value())
-                dma_quiesced = false;
-        }
-    }
-    AtomicStoreBool(&g.running, false);
-
-    mm::DmaBuffer old_bdl = {};
-    mm::DmaBuffer old_pcm = {};
-    {
-        auto flags = sync::SpinLockAcquire(g_mixer_lock);
-        if (dma_quiesced)
-        {
-            old_bdl = g.bdl;
-            old_pcm = g.pcm;
-            g.bdl = {};
-            g.pcm = {};
-        }
         g.sd_idx = 0;
         g.codec = 0;
         g.dac_node = 0;
         g.pin_node = 0;
+        AtomicStoreBool(&g.running, false);
         CursorTableInit(&g_cursor_table, kBufferFrames, kDefaultLeadFrames);
         sync::SpinLockRelease(g_mixer_lock, flags);
     }
 
-    if (dma_quiesced)
+    if (old_handle != drivers::audio::hda::kHdaPcmInvalidHandle)
     {
-        if (old_bdl.virt != nullptr)
-            mm::FreeDmaCoherent(old_bdl);
-        if (old_pcm.virt != nullptr)
-            mm::FreeDmaCoherent(old_pcm);
-        // Output SD halted: the HdaPcm layer may now take the output route.
-        drivers::audio::hda::HdaReleaseRoute(drivers::audio::hda::StreamDirection::Output,
-                                             drivers::audio::hda::HdaRouteOwner::AudioBackend);
-    }
-    else
-    {
-        KLOG_WARN("subsystems/audio", "Shutdown: HDA output stream did not halt; retaining DMA buffers");
+        auto r = drivers::audio::hda::HdaPcmClose(old_handle);
+        if (!r.has_value())
+            KLOG_WARN("subsystems/audio", "Shutdown: HdaPcmClose failed; DMA buffers retained by HdaPcm");
     }
     return {};
+}
+
+} // namespace
+
+::duetos::core::Result<void> Shutdown()
+{
+    AudioLifecycleLockGuard life_guard;
+    return ShutdownLocked();
 }
 
 void SelfTest()
@@ -1919,7 +1873,7 @@ void SelfTest()
         }
     }
 
-    if (!g.active)
+    if (!PlaybackActiveSnapshot())
     {
         // No HDA controller on this host (common in headless QEMU
         // configs that don't add -device intel-hda). The DMA/codec
@@ -1940,15 +1894,27 @@ void SelfTest()
     // WriteSilence then read-back: every byte must be zero.
     WriteSilence();
     {
-        const auto* src = static_cast<const duetos::u8*>(g.pcm.virt);
-        for (duetos::u32 i = 0; i < kBufferBytes; ++i)
+        bool all_zero = false;
+        auto flags = sync::SpinLockAcquire(g_mixer_lock);
+        (void)WithPlaybackRingLocked(/*sync_for_device=*/false,
+                                     [&](duetos::i16* src_i16)
+                                     {
+                                         const auto* src = reinterpret_cast<const duetos::u8*>(src_i16);
+                                         all_zero = true;
+                                         for (duetos::u32 i = 0; i < kBufferBytes; ++i)
+                                         {
+                                             if (src[i] != 0)
+                                             {
+                                                 all_zero = false;
+                                                 break;
+                                             }
+                                         }
+                                     });
+        sync::SpinLockRelease(g_mixer_lock, flags);
+        if (!all_zero)
         {
-            if (src[i] != 0)
-            {
-                arch::SerialWrite("[audio-selftest] FAIL WriteSilence non-zero\n");
-                ok = false;
-                break;
-            }
+            arch::SerialWrite("[audio-selftest] FAIL WriteSilence non-zero\n");
+            ok = false;
         }
     }
 
@@ -1957,20 +1923,25 @@ void SelfTest()
     // half-amplitude has plenty of those.
     WriteSine(440, 0x4000);
     {
-        const auto* src = static_cast<const duetos::i16*>(g.pcm.virt);
         bool found_loud_sample = false;
-        const duetos::u32 nsamples = kBufferFrames * kChannels;
-        for (duetos::u32 i = 0; i < nsamples; ++i)
-        {
-            duetos::i32 v = src[i];
-            if (v < 0)
-                v = -v;
-            if (v > 0x1000)
-            {
-                found_loud_sample = true;
-                break;
-            }
-        }
+        auto flags = sync::SpinLockAcquire(g_mixer_lock);
+        (void)WithPlaybackRingLocked(/*sync_for_device=*/false,
+                                     [&](duetos::i16* src)
+                                     {
+                                         const duetos::u32 nsamples = kBufferFrames * kChannels;
+                                         for (duetos::u32 i = 0; i < nsamples; ++i)
+                                         {
+                                             duetos::i32 v = src[i];
+                                             if (v < 0)
+                                                 v = -v;
+                                             if (v > 0x1000)
+                                             {
+                                                 found_loud_sample = true;
+                                                 break;
+                                             }
+                                         }
+                                     });
+        sync::SpinLockRelease(g_mixer_lock, flags);
         if (!found_loud_sample)
         {
             arch::SerialWrite("[audio-selftest] FAIL WriteSine amplitude\n");
@@ -2028,6 +1999,20 @@ void SelfTest()
     // `WritePcmS16StereoOverwrite` retains the legacy replace
     // semantic for fill-the-buffer producers (WriteSine).
     {
+        auto read_frame = [](duetos::u32 frame, duetos::i16 out[2]) -> bool
+        {
+            bool ok_rd = false;
+            auto flags = sync::SpinLockAcquire(g_mixer_lock);
+            ok_rd = WithPlaybackRingLocked(/*sync_for_device=*/false,
+                                           [&](duetos::i16* mix)
+                                           {
+                                               out[0] = mix[frame * kChannels + 0];
+                                               out[1] = mix[frame * kChannels + 1];
+                                           });
+            sync::SpinLockRelease(g_mixer_lock, flags);
+            return ok_rd;
+        };
+
         WriteSilence();
         // Two contributors of equal magnitude at frame 0; result
         // should be 2× one of them, saturating-capped if needed.
@@ -2035,8 +2020,8 @@ void SelfTest()
         const duetos::i16 b[2] = {500, -3000};
         WritePcmS16Stereo(a, 1, 0);
         WritePcmS16Stereo(b, 1, 0);
-        const auto* mix = static_cast<const duetos::i16*>(g.pcm.virt);
-        const bool sum_ok = (mix[0] == 1500 && mix[1] == -1000);
+        duetos::i16 s0[2] = {};
+        const bool sum_ok = read_frame(0u, s0) && (s0[0] == 1500 && s0[1] == -1000);
         if (!sum_ok)
         {
             arch::SerialWrite("[audio-selftest] FAIL mixer sum\n");
@@ -2047,7 +2032,7 @@ void SelfTest()
         const duetos::i16 loud[2] = {30000, -30000};
         WritePcmS16Stereo(loud, 1, 0);
         WritePcmS16Stereo(loud, 1, 0);
-        const bool sat_ok = (mix[0] == 32767 && mix[1] == -32768);
+        const bool sat_ok = read_frame(0u, s0) && (s0[0] == 32767 && s0[1] == -32768);
         if (!sat_ok)
         {
             arch::SerialWrite("[audio-selftest] FAIL mixer saturation\n");
@@ -2058,7 +2043,7 @@ void SelfTest()
         WriteSilence();
         WritePcmS16StereoOverwrite(a, 1, 0);
         WritePcmS16StereoOverwrite(b, 1, 0);
-        const bool ow_ok = (mix[0] == 500 && mix[1] == -3000);
+        const bool ow_ok = read_frame(0u, s0) && (s0[0] == 500 && s0[1] == -3000);
         if (!ow_ok)
         {
             arch::SerialWrite("[audio-selftest] FAIL overwrite replaces\n");
@@ -2087,8 +2072,10 @@ void SelfTest()
             {
                 const duetos::u32 anchor = (info1.write_frame + kBufferFrames - 1u) % kBufferFrames;
                 const duetos::u32 next_frame = (anchor + 1u) % kBufferFrames;
-                cursor_ok = (mix[anchor * kChannels + 0] == 1500 && mix[anchor * kChannels + 1] == -1000 &&
-                             mix[next_frame * kChannels + 0] == 300 && mix[next_frame * kChannels + 1] == 400);
+                duetos::i16 s_anchor[2] = {};
+                duetos::i16 s_next[2] = {};
+                cursor_ok = read_frame(anchor, s_anchor) && read_frame(next_frame, s_next) &&
+                            (s_anchor[0] == 1500 && s_anchor[1] == -1000 && s_next[0] == 300 && s_next[1] == 400);
             }
         }
         if (p0 != kInvalidProducerId)

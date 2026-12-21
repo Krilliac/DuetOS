@@ -81,45 +81,60 @@ i64 Fat32ReadFile(const Volume* v, const DirEntry* e, void* out, u64 max)
             }
             if (fail == ReadFileFail::None && e->size_bytes != 0 && e->first_cluster >= 2)
             {
-                u8* const scratch = VolumeScratch(v);
-                const u64 want = (e->size_bytes < max) ? u64(e->size_bytes) : max;
-                const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
-                u8* dst = static_cast<u8*>(out);
-                u32 cluster = e->first_cluster;
-
-                for (u32 step = 0; step < 65536; ++step)
+                const u32 data_clusters =
+                    VolumeDataClusterCount(v->total_sectors, v->data_start_sector, v->sectors_per_cluster);
+                if (data_clusters == 0)
                 {
-                    if (cluster < 2 || cluster >= 0x0FFFFFF8u)
-                        break;
-                    const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
-                    const u64 need = want - written;
-                    if (need == 0)
-                        break;
+                    fail = ReadFileFail::InvalidGeometry;
+                }
+                else
+                {
+                    u8* const scratch = VolumeScratch(v);
+                    const u64 want = (e->size_bytes < max) ? u64(e->size_bytes) : max;
+                    const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
+                    u8* dst = static_cast<u8*>(out);
+                    u32 cluster = e->first_cluster;
 
-                    // Always stage DMA through direct-mapped per-volume `scratch`
-                    // rather than passing caller `dst` directly to BlockDeviceRead.
-                    const u64 take = (need < cluster_bytes) ? need : cluster_bytes;
-                    if (VolumeBlockRead(*v, lba, v->sectors_per_cluster, scratch) != 0)
+                    for (u32 step = 0; step < 65536; ++step)
                     {
-                        failed_lba = lba;
-                        fail = ReadFileFail::IoError;
-                        break;
+                        if (cluster < 2 || cluster >= 0x0FFFFFF8u)
+                            break;
+                        if (u64(cluster - 2u) >= u64(data_clusters))
+                        {
+                            failed_lba = 0;
+                            fail = ReadFileFail::IoError;
+                            break;
+                        }
+                        const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
+                        const u64 need = want - written;
+                        if (need == 0)
+                            break;
+
+                        // Always stage DMA through direct-mapped per-volume `scratch`
+                        // rather than passing caller `dst` directly to BlockDeviceRead.
+                        const u64 take = (need < cluster_bytes) ? need : cluster_bytes;
+                        if (VolumeBlockRead(*v, lba, v->sectors_per_cluster, scratch) != 0)
+                        {
+                            failed_lba = lba;
+                            fail = ReadFileFail::IoError;
+                            break;
+                        }
+                        for (u64 i = 0; i < take; ++i)
+                            dst[written + i] = scratch[i];
+                        written += take;
+                        if (take < cluster_bytes)
+                            break;
+                        // A link read error fails the read (never a short file).
+                        u32 next = 0;
+                        const FatLink link = ReadFatLink(*v, cluster, &next);
+                        if (link == FatLink::Error)
+                        {
+                            failed_lba = 0;
+                            fail = ReadFileFail::IoError;
+                            break;
+                        }
+                        cluster = (link == FatLink::Next) ? next : 0x0FFFFFFFu;
                     }
-                    for (u64 i = 0; i < take; ++i)
-                        dst[written + i] = scratch[i];
-                    written += take;
-                    if (take < cluster_bytes)
-                        break;
-                    // A link read error fails the read (never a short file).
-                    u32 next = 0;
-                    const FatLink link = ReadFatLink(*v, cluster, &next);
-                    if (link == FatLink::Error)
-                    {
-                        failed_lba = 0;
-                        fail = ReadFileFail::IoError;
-                        break;
-                    }
-                    cluster = (link == FatLink::Next) ? next : 0x0FFFFFFFu;
                 }
             }
         }
@@ -322,7 +337,12 @@ i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
                                          ? u64(vol_clusters)
                                          : kHardMaxChainClusters;
             const u64 skip_clusters = offset / cluster_bytes;
-            if (skip_clusters >= max_clusters)
+            if (vol_clusters == 0)
+            {
+                fail = ReadAtFail::InvalidGeometry;
+                fail_val = static_cast<u64>(v->total_sectors);
+            }
+            else if (skip_clusters >= max_clusters)
             {
                 fail = ReadAtFail::SkipExceedsCap;
                 fail_val = skip_clusters;
@@ -341,7 +361,7 @@ i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
 
                 while (cur_idx < skip_clusters)
                 {
-                    if (cluster < 2 || cluster >= 0x0FFFFFF8u)
+                    if (cluster < 2 || cluster >= 0x0FFFFFF8u || u64(cluster - 2u) >= u64(vol_clusters))
                     {
                         fail = ReadAtFail::ChainEndedEarly;
                         fail_val = static_cast<u64>(cluster);
@@ -365,12 +385,19 @@ i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
                     u64 in_cluster_off = offset % cluster_bytes;
                     u64 last_valid_idx = cur_idx;
                     u32 last_valid_cluster = cluster;
-                    bool have_valid_cursor = (cluster >= 2 && cluster < 0x0FFFFFF8u);
+                    bool have_valid_cursor =
+                        (cluster >= 2 && cluster < 0x0FFFFFF8u && u64(cluster - 2u) < u64(vol_clusters));
 
                     for (u64 step = 0; step < max_clusters && written < want; ++step)
                     {
                         if (cluster < 2 || cluster >= 0x0FFFFFF8u)
                             break;
+                        if (u64(cluster - 2u) >= u64(vol_clusters))
+                        {
+                            fail = ReadAtFail::IoError;
+                            fail_val = static_cast<u64>(cluster);
+                            break;
+                        }
                         last_valid_idx = cur_idx;
                         last_valid_cluster = cluster;
                         have_valid_cursor = true;
@@ -480,40 +507,56 @@ bool Fat32ReadFileStream(const Volume* v, const DirEntry* e, ReadChunkCb cb, voi
         }
         else
         {
-            u8* const scratch = VolumeScratch(v);
-            const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
-            u64 remaining = e->size_bytes;
-            u32 cluster = e->first_cluster;
-
-            for (u32 step = 0; step < 65536; ++step)
+            const u32 data_clusters =
+                VolumeDataClusterCount(v->total_sectors, v->data_start_sector, v->sectors_per_cluster);
+            if (data_clusters == 0)
             {
-                if (cluster < 2 || cluster >= 0x0FFFFFF8u)
-                    break;
-                if (remaining == 0)
-                    break;
+                fail = StreamFail::InvalidGeometry;
+                fail_val = static_cast<u64>(v->total_sectors);
+            }
+            else
+            {
+                u8* const scratch = VolumeScratch(v);
+                const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
+                u64 remaining = e->size_bytes;
+                u32 cluster = e->first_cluster;
 
-                const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
-                if (VolumeBlockRead(*v, lba, v->sectors_per_cluster, scratch) != 0)
+                for (u32 step = 0; step < 65536; ++step)
                 {
-                    fail_val = lba;
-                    fail = StreamFail::IoError;
-                    break;
+                    if (cluster < 2 || cluster >= 0x0FFFFFF8u)
+                        break;
+                    if (u64(cluster - 2u) >= u64(data_clusters))
+                    {
+                        fail_val = static_cast<u64>(cluster);
+                        fail = StreamFail::IoError;
+                        break;
+                    }
+                    if (remaining == 0)
+                        break;
+
+                    const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
+                    if (VolumeBlockRead(*v, lba, v->sectors_per_cluster, scratch) != 0)
+                    {
+                        fail_val = lba;
+                        fail = StreamFail::IoError;
+                        break;
+                    }
+                    const u64 chunk = (remaining < cluster_bytes) ? remaining : cluster_bytes;
+                    if (!cb(scratch, chunk, ctx))
+                        return true; // caller asked us to stop — not an error
+                    remaining -= chunk;
+                    if (remaining == 0)
+                        break;
+                    u32 next = 0;
+                    const FatLink link = ReadFatLink(*v, cluster, &next);
+                    if (link == FatLink::Error)
+                    {
+                        fail_val = 0;
+                        fail = StreamFail::IoError;
+                        break;
+                    }
+                    cluster = (link == FatLink::Next) ? next : 0x0FFFFFFFu;
                 }
-                const u64 chunk = (remaining < cluster_bytes) ? remaining : cluster_bytes;
-                if (!cb(scratch, chunk, ctx))
-                    return true; // caller asked us to stop — not an error
-                remaining -= chunk;
-                if (remaining == 0)
-                    break;
-                u32 next = 0;
-                const FatLink link = ReadFatLink(*v, cluster, &next);
-                if (link == FatLink::Error)
-                {
-                    fail_val = 0;
-                    fail = StreamFail::IoError;
-                    break;
-                }
-                cluster = (link == FatLink::Next) ? next : 0x0FFFFFFFu;
             }
         }
     }

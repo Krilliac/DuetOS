@@ -6,7 +6,9 @@
  * and unwinding live in ntdll_32_seh.c).
  */
 
+#ifndef DUETOS_NTDLL32_HOST_TEST
 #include "../common/duet32_syscall.h"
+#endif
 
 typedef unsigned char BYTE;
 typedef unsigned short WORD;
@@ -20,6 +22,12 @@ typedef unsigned int SIZE_T;
 typedef void* HANDLE;
 typedef unsigned char BOOLEAN;
 
+#ifdef DUETOS_NTDLL32_HOST_TEST
+typedef unsigned long long ntdll32_uarg_t;
+#else
+typedef ULONG ntdll32_uarg_t;
+#endif
+
 #define STATUS_SUCCESS ((NTSTATUS)0x00000000)
 #define STATUS_TIMEOUT ((NTSTATUS)0x00000102)
 #define STATUS_NOT_IMPLEMENTED ((NTSTATUS)0xC0000002)
@@ -29,6 +37,7 @@ typedef unsigned char BOOLEAN;
 #define STATUS_NO_MEMORY ((NTSTATUS)0xC0000017)
 #define STATUS_BUFFER_TOO_SMALL ((NTSTATUS)0xC0000023)
 #define STATUS_OBJECT_NAME_NOT_FOUND ((NTSTATUS)0xC0000034)
+#define STATUS_BUFFER_OVERFLOW ((NTSTATUS)0x80000005)
 #define STATUS_NO_MORE_ENTRIES ((NTSTATUS)0x8000001A)
 
 #define DUET32_HEAP_VA 0x50000000u
@@ -740,7 +749,9 @@ __declspec(dllexport) NTSTATUS __stdcall NtQueryInformationProcess(HANDLE hProce
         RtlZeroMemory(info, 24u);
         ULONG* u = (ULONG*)info;
         ULONG peb = 0;
+#ifndef DUETOS_NTDLL32_HOST_TEST
         __asm__ volatile("movl %%fs:0x30, %0" : "=r"(peb));
+#endif
         u[1] = peb;
         u[4] = (ULONG)duet_syscall0(8 /* SYS_GETPROCID */);
         return STATUS_SUCCESS;
@@ -967,23 +978,123 @@ __declspec(dllexport) NTSTATUS __stdcall NtDuplicateObject(HANDLE src_proc, HAND
     return STATUS_NOT_IMPLEMENTED;
 }
 
+static int ntdll32_wstr_to_ascii_strict(const UNICODE_STRING32* us, char* dst, ULONG cap, ULONG* out_len)
+{
+    if (us == (const UNICODE_STRING32*)0 || dst == (char*)0 || cap == 0u)
+        return 0;
+    if ((us->Length & 1u) != 0u)
+        return 0;
+    const ULONG chars = (ULONG)us->Length / 2u;
+    if (chars == 0u)
+    {
+        dst[0] = '\0';
+        if (out_len)
+            *out_len = 0u;
+        return 1;
+    }
+    if (us->Buffer == (const WCHAR*)0 || chars >= cap)
+        return 0;
+    for (ULONG i = 0; i < chars; ++i)
+    {
+        const WCHAR c = us->Buffer[i];
+        if (c == 0u || c >= 0x7Fu)
+            return 0;
+        dst[i] = (char)c;
+    }
+    dst[chars] = '\0';
+    if (out_len)
+        *out_len = chars;
+    return 1;
+}
+
+static int ntdll32_prefix_eq_ci(const char* s, const char* prefix, ULONG plen)
+{
+    for (ULONG i = 0; i < plen; ++i)
+    {
+        char a = s[i];
+        char b = prefix[i];
+        if (a == '\0')
+            return 0;
+        if (a >= 'A' && a <= 'Z')
+            a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z')
+            b = (char)(b - 'A' + 'a');
+        if (a != b)
+            return 0;
+    }
+    return 1;
+}
+
+static const char* ntdll32_resolve_reg_root(HANDLE root_dir, const char* path, ULONG* out_parent)
+{
+    ULONG parent = (ULONG)(unsigned long)root_dir;
+    const char* sub = path;
+    if (parent == 0u)
+    {
+        if (ntdll32_prefix_eq_ci(path, "\\Registry\\Machine\\", 18u))
+        {
+            parent = 0x80000002u; /* HKEY_LOCAL_MACHINE */
+            sub = path + 18u;
+        }
+        else if (ntdll32_prefix_eq_ci(path, "\\Registry\\Machine", 17u) && path[17] == '\0')
+        {
+            parent = 0x80000002u;
+            sub = path + 17u;
+        }
+        else if (ntdll32_prefix_eq_ci(path, "\\Registry\\User\\", 15u))
+        {
+            parent = 0x80000001u; /* HKEY_CURRENT_USER */
+            sub = path + 15u;
+        }
+        else if (ntdll32_prefix_eq_ci(path, "\\Registry\\User", 14u) && path[14] == '\0')
+        {
+            parent = 0x80000001u;
+            sub = path + 14u;
+        }
+    }
+    *out_parent = parent;
+    return sub;
+}
+
+/* i386 EBP-safety helpers: keep 6-arg duet_syscall6 calls in noinline wrappers
+ * with zero 8-byte-aligned locals so clang never pins EBP for stack realignment. */
+static __attribute__((noinline)) NTSTATUS ntdll32_sys_reg_query_value(ULONG key, const char* vname, void* buf,
+                                                                      ULONG cap, ULONG packed[2])
+{
+    int rv = duet_syscall6(130 /* SYS_REGISTRY */, 3u /* kOpQueryValue */, (ntdll32_uarg_t)key,
+                           (ntdll32_uarg_t)(unsigned long)vname, (ntdll32_uarg_t)(unsigned long)buf,
+                           (ntdll32_uarg_t)cap, (ntdll32_uarg_t)(unsigned long)packed);
+    return (NTSTATUS)(ULONG)rv;
+}
+
+static __attribute__((noinline)) NTSTATUS ntdll32_sys_reg_set_value(ULONG key, const char* vname, const void* data,
+                                                                    ULONG size, ULONG type)
+{
+    int rv = duet_syscall6(130 /* SYS_REGISTRY */, 4u /* kOpSetValue */, (ntdll32_uarg_t)key,
+                           (ntdll32_uarg_t)(unsigned long)vname, (ntdll32_uarg_t)(unsigned long)data,
+                           (ntdll32_uarg_t)size, (ntdll32_uarg_t)type);
+    return (NTSTATUS)(ULONG)rv;
+}
+
 __declspec(dllexport) NTSTATUS __stdcall NtOpenKey(HANDLE* KeyHandle, ULONG DesiredAccess, OBJECT_ATTRIBUTES32* oa)
 {
     (void)DesiredAccess;
-    if (KeyHandle == (HANDLE*)0 || oa == (OBJECT_ATTRIBUTES32*)0 || oa->ObjectName == (UNICODE_STRING32*)0 ||
-        oa->ObjectName->Buffer == (WCHAR*)0)
+    if (KeyHandle == (HANDLE*)0 || oa == (OBJECT_ATTRIBUTES32*)0 || oa->ObjectName == (UNICODE_STRING32*)0)
         return STATUS_INVALID_PARAMETER;
-    char path[128];
-    ULONG chars = (ULONG)oa->ObjectName->Length / 2u;
-    if (chars > 127u)
-        chars = 127u;
-    for (ULONG i = 0; i < chars; ++i)
-        path[i] = (char)(oa->ObjectName->Buffer[i] & 0xFFu);
-    path[chars] = '\0';
-    int rv = duet_syscall3(130 /* SYS_REGISTRY */, 1u /* kOpOpenKey */, (ULONG)oa->RootDirectory, (ULONG)path);
-    if (rv < 0)
-        return STATUS_OBJECT_NAME_NOT_FOUND;
-    *KeyHandle = (HANDLE)(ULONG)rv;
+    char path[256];
+    ULONG plen = 0u;
+    if (!ntdll32_wstr_to_ascii_strict(oa->ObjectName, path, sizeof(path), &plen))
+        return STATUS_INVALID_PARAMETER;
+    ULONG parent = 0u;
+    const char* sub = ntdll32_resolve_reg_root(oa->RootDirectory, path, &parent);
+    /* 4-byte-aligned pair receives kernel u64 out-handle safely on i386. */
+    ULONG out_handle[2] = {0u, 0u};
+    NTSTATUS st =
+        (NTSTATUS)(ULONG)duet_syscall4(130 /* SYS_REGISTRY */, 1u /* kOpOpenKey */, (ntdll32_uarg_t)parent,
+                                       (ntdll32_uarg_t)(unsigned long)sub, (ntdll32_uarg_t)(unsigned long)out_handle);
+    if (st != STATUS_SUCCESS)
+        return st;
+    *KeyHandle = (HANDLE)(unsigned long)out_handle[0];
     return STATUS_SUCCESS;
 }
 
@@ -995,58 +1106,107 @@ __declspec(dllexport) NTSTATUS __stdcall NtCreateKey(HANDLE* KeyHandle, ULONG De
     (void)TitleIndex;
     (void)Class;
     (void)CreateOptions;
-    if (KeyHandle == (HANDLE*)0 || oa == (OBJECT_ATTRIBUTES32*)0 || oa->ObjectName == (UNICODE_STRING32*)0 ||
-        oa->ObjectName->Buffer == (WCHAR*)0)
+    if (KeyHandle == (HANDLE*)0 || oa == (OBJECT_ATTRIBUTES32*)0 || oa->ObjectName == (UNICODE_STRING32*)0)
         return STATUS_INVALID_PARAMETER;
-    char path[128];
-    ULONG chars = (ULONG)oa->ObjectName->Length / 2u;
-    if (chars > 127u)
-        chars = 127u;
-    for (ULONG i = 0; i < chars; ++i)
-        path[i] = (char)(oa->ObjectName->Buffer[i] & 0xFFu);
-    path[chars] = '\0';
-    int rv = duet_syscall4(130 /* SYS_REGISTRY */, 10u /* kOpCreateKey */, (ULONG)oa->RootDirectory, (ULONG)path,
-                           (ULONG)Disposition);
-    if (rv < 0)
-        return STATUS_OBJECT_NAME_NOT_FOUND;
-    *KeyHandle = (HANDLE)(ULONG)rv;
+    char path[256];
+    ULONG plen = 0u;
+    if (!ntdll32_wstr_to_ascii_strict(oa->ObjectName, path, sizeof(path), &plen))
+        return STATUS_INVALID_PARAMETER;
+    ULONG parent = 0u;
+    const char* sub = ntdll32_resolve_reg_root(oa->RootDirectory, path, &parent);
+    ULONG out_handle[2] = {0u, 0u};
+    ULONG disp = 0u;
+    NTSTATUS st = (NTSTATUS)(ULONG)duet_syscall5(
+        130 /* SYS_REGISTRY */, 10u /* kOpCreateKey */, (ntdll32_uarg_t)parent, (ntdll32_uarg_t)(unsigned long)sub,
+        (ntdll32_uarg_t)(unsigned long)out_handle, (ntdll32_uarg_t)(unsigned long)&disp);
+    if (st != STATUS_SUCCESS)
+        return st;
+    *KeyHandle = (HANDLE)(unsigned long)out_handle[0];
+    if (Disposition != (ULONG*)0)
+        *Disposition = disp;
     return STATUS_SUCCESS;
 }
 
 __declspec(dllexport) NTSTATUS __stdcall NtDeleteKey(HANDLE KeyHandle)
 {
-    int rv = duet_syscall3(130 /* SYS_REGISTRY */, 11u /* kOpDeleteKey */, (ULONG)KeyHandle, 0u);
-    return rv < 0 ? STATUS_OBJECT_NAME_NOT_FOUND : STATUS_SUCCESS;
+    int rv =
+        duet_syscall3(130 /* SYS_REGISTRY */, 11u /* kOpDeleteKey */, (ntdll32_uarg_t)(unsigned long)KeyHandle, 0u);
+    return (NTSTATUS)(ULONG)rv;
 }
 
 __declspec(dllexport) NTSTATUS __stdcall NtQueryValueKey(HANDLE KeyHandle, const UNICODE_STRING32* ValueName,
                                                          ULONG InfoClass, void* Info, ULONG Len, ULONG* ResultLen)
 {
-    (void)InfoClass;
     if (ValueName == (const UNICODE_STRING32*)0 || ResultLen == (ULONG*)0)
         return STATUS_INVALID_PARAMETER;
-    char vname[64];
-    ULONG chars = (ULONG)ValueName->Length / 2u;
-    if (chars > 63u)
-        chars = 63u;
-    for (ULONG i = 0; i < chars; ++i)
-        vname[i] = (char)(ValueName->Buffer[i] & 0xFFu);
-    vname[chars] = '\0';
-    BYTE payload[128];
-    ULONG vtype = 0;
-    int got = duet_syscall6(130 /* SYS_REGISTRY */, 3u /* kOpQueryValue */, (ULONG)KeyHandle, (ULONG)vname,
-                            (ULONG)payload, sizeof(payload), (ULONG)&vtype);
-    if (got < 0)
-        return STATUS_OBJECT_NAME_NOT_FOUND;
-    ULONG need = 12u + (ULONG)got;
+    char vname[128];
+    ULONG vlen = 0u;
+    if (!ntdll32_wstr_to_ascii_strict(ValueName, vname, sizeof(vname), &vlen))
+        return STATUS_INVALID_PARAMETER;
+    BYTE payload[256];
+    ULONG packed[2] = {0u, 0u}; /* packed[0] = type, packed[1] = size_needed */
+    NTSTATUS st =
+        ntdll32_sys_reg_query_value((ULONG)(unsigned long)KeyHandle, vname, payload, (ULONG)sizeof(payload), packed);
+    if (st != STATUS_SUCCESS && st != STATUS_BUFFER_TOO_SMALL &&
+        st != (NTSTATUS)0x80000005u /* STATUS_BUFFER_OVERFLOW */)
+        return st;
+    const ULONG vtype = packed[0];
+    const ULONG dsize = packed[1];
+    if (InfoClass == 0u /* KeyValueBasicInformation */)
+    {
+        const ULONG nbytes = vlen * 2u;
+        const ULONG need = 12u + nbytes;
+        *ResultLen = need;
+        if (Info == (void*)0 || Len < need)
+            return STATUS_BUFFER_TOO_SMALL;
+        ULONG* hdr = (ULONG*)Info;
+        hdr[0] = 0u;
+        hdr[1] = vtype;
+        hdr[2] = nbytes;
+        WCHAR* dst = (WCHAR*)((BYTE*)Info + 12);
+        for (ULONG i = 0; i < vlen; ++i)
+            dst[i] = (WCHAR)(unsigned char)vname[i];
+        return STATUS_SUCCESS;
+    }
+    if (InfoClass == 1u /* KeyValueFullInformation */)
+    {
+        const ULONG nbytes = vlen * 2u;
+        const ULONG data_off = (20u + nbytes + 3u) & ~3u;
+        if (dsize > 0xFFFFFFFFu - data_off)
+            return STATUS_BUFFER_OVERFLOW;
+        const ULONG need = data_off + dsize;
+        *ResultLen = need;
+        if (Info == (void*)0 || Len < need)
+            return STATUS_BUFFER_TOO_SMALL;
+        if (st != STATUS_SUCCESS || dsize > (ULONG)sizeof(payload))
+            return STATUS_BUFFER_OVERFLOW;
+        RtlZeroMemory(Info, need);
+        ULONG* hdr = (ULONG*)Info;
+        hdr[0] = 0u;
+        hdr[1] = vtype;
+        hdr[2] = data_off;
+        hdr[3] = dsize;
+        hdr[4] = nbytes;
+        WCHAR* dst = (WCHAR*)((BYTE*)Info + 20);
+        for (ULONG i = 0; i < vlen; ++i)
+            dst[i] = (WCHAR)(unsigned char)vname[i];
+        RtlCopyMemory((BYTE*)Info + data_off, payload, dsize);
+        return STATUS_SUCCESS;
+    }
+    /* Default: KeyValuePartialInformation (class 2) */
+    if (dsize > 0xFFFFFFFFu - 12u)
+        return STATUS_BUFFER_OVERFLOW;
+    const ULONG need = 12u + dsize;
     *ResultLen = need;
     if (Info == (void*)0 || Len < need)
         return STATUS_BUFFER_TOO_SMALL;
+    if (st != STATUS_SUCCESS || dsize > (ULONG)sizeof(payload))
+        return STATUS_BUFFER_OVERFLOW;
     ULONG* hdr = (ULONG*)Info;
     hdr[0] = 0u;
     hdr[1] = vtype;
-    hdr[2] = (ULONG)got;
-    RtlCopyMemory((BYTE*)Info + 12, payload, (SIZE_T)got);
+    hdr[2] = dsize;
+    RtlCopyMemory((BYTE*)Info + 12, payload, dsize);
     return STATUS_SUCCESS;
 }
 
@@ -1056,95 +1216,145 @@ __declspec(dllexport) NTSTATUS __stdcall NtSetValueKey(HANDLE KeyHandle, const U
     (void)TitleIndex;
     if (ValueName == (const UNICODE_STRING32*)0)
         return STATUS_INVALID_PARAMETER;
-    char vname[64];
-    ULONG chars = (ULONG)ValueName->Length / 2u;
-    if (chars > 63u)
-        chars = 63u;
-    for (ULONG i = 0; i < chars; ++i)
-        vname[i] = (char)(ValueName->Buffer[i] & 0xFFu);
-    vname[chars] = '\0';
-    struct
-    {
-        unsigned long long key_handle;
-        unsigned long long name_va;
-        unsigned long long type;
-        unsigned long long data_va;
-        unsigned long long data_len;
-    } args;
-    args.key_handle = (unsigned long long)(ULONG)KeyHandle;
-    args.name_va = (unsigned long long)(ULONG)vname;
-    args.type = (unsigned long long)Type;
-    args.data_va = (unsigned long long)(ULONG)Data;
-    args.data_len = (unsigned long long)DataSize;
-    int rv = duet_syscall2(130 /* SYS_REGISTRY */, 4u /* kOpSetValue */, (ULONG)&args);
-    return rv < 0 ? STATUS_INVALID_HANDLE : STATUS_SUCCESS;
+    if (DataSize > 0u && Data == (const void*)0)
+        return STATUS_INVALID_PARAMETER;
+    char vname[128];
+    ULONG vlen = 0u;
+    if (!ntdll32_wstr_to_ascii_strict(ValueName, vname, sizeof(vname), &vlen))
+        return STATUS_INVALID_PARAMETER;
+    return ntdll32_sys_reg_set_value((ULONG)(unsigned long)KeyHandle, vname, Data, DataSize, Type);
 }
 
 __declspec(dllexport) NTSTATUS __stdcall NtEnumerateKey(HANDLE KeyHandle, ULONG Index, ULONG InfoClass, void* Info,
                                                         ULONG Len, ULONG* ResultLen)
 {
-    (void)InfoClass;
-    char name[64];
-    int got = duet_syscall5(130 /* SYS_REGISTRY */, 9u /* kOpEnumerateKey */, (ULONG)KeyHandle, Index, (ULONG)name,
-                            sizeof(name));
-    if (got < 0)
-        return STATUS_NO_MORE_ENTRIES;
-    ULONG name_bytes = (ULONG)got * 2u;
-    ULONG need = 16u + name_bytes;
+    /* Kernel kOpEnumerateKey stage layout (>= 32 bytes):
+     *   [0..4)=index, [8..16)=last_write, [16..20)=name_chars,
+     *   [20..24)=class_chars, [32..)=ASCII name (NUL-terminated). */
+    ULONG stage[80];
+    RtlZeroMemory(stage, sizeof(stage));
+    NTSTATUS st = (NTSTATUS)(ULONG)duet_syscall5(130 /* SYS_REGISTRY */, 9u /* kOpEnumerateKey */,
+                                                 (ntdll32_uarg_t)(unsigned long)KeyHandle, (ntdll32_uarg_t)Index,
+                                                 (ntdll32_uarg_t)(unsigned long)stage, (ntdll32_uarg_t)sizeof(stage));
+    if (st != STATUS_SUCCESS)
+        return st;
+    ULONG name_chars = stage[4];
+    const ULONG max_chars = (ULONG)sizeof(stage) - 32u;
+    if (name_chars > max_chars)
+        name_chars = max_chars;
+    const char* aname = (const char*)stage + 32;
+    const ULONG name_bytes = name_chars * 2u;
+    if (InfoClass == 3u /* KeyNameInformation */)
+    {
+        const ULONG need = 4u + name_bytes;
+        if (ResultLen)
+            *ResultLen = need;
+        if (Info == (void*)0 || Len < need)
+            return STATUS_BUFFER_TOO_SMALL;
+        *(ULONG*)Info = name_bytes;
+        WCHAR* dst = (WCHAR*)((BYTE*)Info + 4);
+        for (ULONG i = 0; i < name_chars; ++i)
+            dst[i] = (WCHAR)(unsigned char)aname[i];
+        return STATUS_SUCCESS;
+    }
+    /* KeyBasicInformation (class 0): LastWriteTime(8), TitleIndex(4), NameLength(4), Name[] */
+    const ULONG need = 16u + name_bytes;
     if (ResultLen)
         *ResultLen = need;
     if (Info == (void*)0 || Len < need)
         return STATUS_BUFFER_TOO_SMALL;
     RtlZeroMemory(Info, need);
-    *(ULONG*)((BYTE*)Info + 12) = name_bytes;
+    ULONG* hdr = (ULONG*)Info;
+    hdr[0] = stage[2];
+    hdr[1] = stage[3];
+    hdr[2] = 0u;
+    hdr[3] = name_bytes;
     WCHAR* dst = (WCHAR*)((BYTE*)Info + 16);
-    for (int i = 0; i < got; ++i)
-        dst[i] = (WCHAR)(unsigned char)name[i];
+    for (ULONG i = 0; i < name_chars; ++i)
+        dst[i] = (WCHAR)(unsigned char)aname[i];
     return STATUS_SUCCESS;
 }
 
 __declspec(dllexport) NTSTATUS __stdcall NtEnumerateValueKey(HANDLE KeyHandle, ULONG Index, ULONG InfoClass, void* Info,
                                                              ULONG Len, ULONG* ResultLen)
 {
-    (void)InfoClass;
-    struct
+    /* Kernel kOpEnumerateValue stage layout (>= 32 bytes):
+     *   [0..4)=index, [4..8)=type, [8..12)=data_size, [12..16)=name_chars,
+     *   [32..)=ASCII value name (NUL-terminated). */
+    ULONG stage[80];
+    RtlZeroMemory(stage, sizeof(stage));
+    NTSTATUS st = (NTSTATUS)(ULONG)duet_syscall5(130 /* SYS_REGISTRY */, 7u /* kOpEnumerateValue */,
+                                                 (ntdll32_uarg_t)(unsigned long)KeyHandle, (ntdll32_uarg_t)Index,
+                                                 (ntdll32_uarg_t)(unsigned long)stage, (ntdll32_uarg_t)sizeof(stage));
+    if (st != STATUS_SUCCESS)
+        return st;
+    const ULONG vtype = stage[1];
+    const ULONG dsize = stage[2];
+    ULONG name_chars = stage[3];
+    const ULONG max_chars = (ULONG)sizeof(stage) - 33u;
+    if (name_chars > max_chars)
+        name_chars = max_chars;
+    char aname[288];
+    const char* sname = (const char*)stage + 32;
+    for (ULONG i = 0; i < name_chars; ++i)
+        aname[i] = sname[i];
+    aname[name_chars] = '\0';
+    const ULONG name_bytes = name_chars * 2u;
+
+    if (InfoClass == 1u /* KeyValueFullInformation */)
     {
-        unsigned long long key_handle;
-        unsigned long long index;
-        unsigned long long name_buf_va;
-        unsigned long long name_cap;
-        unsigned long long type_out_va;
-        unsigned long long data_buf_va;
-        unsigned long long data_cap;
-        unsigned long long data_len_out_va;
-    } req;
-    char name[64];
-    BYTE data[128];
-    unsigned long long vtype = 0;
-    unsigned long long dlen = 0;
-    req.key_handle = (unsigned long long)(ULONG)KeyHandle;
-    req.index = (unsigned long long)Index;
-    req.name_buf_va = (unsigned long long)(ULONG)name;
-    req.name_cap = sizeof(name);
-    req.type_out_va = (unsigned long long)(ULONG)&vtype;
-    req.data_buf_va = (unsigned long long)(ULONG)data;
-    req.data_cap = sizeof(data);
-    req.data_len_out_va = (unsigned long long)(ULONG)&dlen;
-    int nlen = duet_syscall2(130 /* SYS_REGISTRY */, 7u /* kOpEnumerateValue */, (ULONG)&req);
-    if (nlen < 0)
-        return STATUS_NO_MORE_ENTRIES;
-    ULONG need = 12u + (ULONG)nlen * 2u;
+        const ULONG data_off = (20u + name_bytes + 3u) & ~3u;
+        if (dsize > 0xFFFFFFFFu - data_off)
+            return STATUS_BUFFER_OVERFLOW;
+        const ULONG need = data_off + dsize;
+        if (ResultLen)
+            *ResultLen = need;
+        if (Info == (void*)0 || Len < need)
+            return STATUS_BUFFER_TOO_SMALL;
+        BYTE payload[256];
+        ULONG packed[2] = {0u, 0u};
+        NTSTATUS qst = ntdll32_sys_reg_query_value((ULONG)(unsigned long)KeyHandle, aname, payload,
+                                                   (ULONG)sizeof(payload), packed);
+        if (qst != STATUS_SUCCESS && qst != STATUS_BUFFER_TOO_SMALL &&
+            qst != (NTSTATUS)0x80000005u /* STATUS_BUFFER_OVERFLOW */)
+            return qst;
+        const ULONG actual_dsize = packed[1];
+        if (actual_dsize > 0xFFFFFFFFu - data_off)
+            return STATUS_BUFFER_OVERFLOW;
+        const ULONG actual_need = data_off + actual_dsize;
+        if (ResultLen)
+            *ResultLen = actual_need;
+        if (actual_dsize > Len - data_off)
+            return STATUS_BUFFER_TOO_SMALL;
+        if (qst != STATUS_SUCCESS || actual_dsize > (ULONG)sizeof(payload))
+            return STATUS_BUFFER_OVERFLOW;
+        RtlZeroMemory(Info, actual_need);
+        ULONG* hdr = (ULONG*)Info;
+        hdr[0] = 0u;
+        hdr[1] = packed[0];
+        hdr[2] = data_off;
+        hdr[3] = actual_dsize;
+        hdr[4] = name_bytes;
+        WCHAR* dst = (WCHAR*)((BYTE*)Info + 20);
+        for (ULONG i = 0; i < name_chars; ++i)
+            dst[i] = (WCHAR)(unsigned char)aname[i];
+        RtlCopyMemory((BYTE*)Info + data_off, payload, actual_dsize);
+        return STATUS_SUCCESS;
+    }
+
+    /* KeyValueBasicInformation (class 0): TitleIndex(4), Type(4), NameLength(4), Name[] */
+    const ULONG need = 12u + name_bytes;
     if (ResultLen)
         *ResultLen = need;
     if (Info == (void*)0 || Len < need)
         return STATUS_BUFFER_TOO_SMALL;
     ULONG* hdr = (ULONG*)Info;
     hdr[0] = 0u;
-    hdr[1] = (ULONG)vtype;
-    hdr[2] = (ULONG)nlen * 2u;
+    hdr[1] = vtype;
+    hdr[2] = name_bytes;
     WCHAR* dst = (WCHAR*)((BYTE*)Info + 12);
-    for (int i = 0; i < nlen; ++i)
-        dst[i] = (WCHAR)(unsigned char)name[i];
+    for (ULONG i = 0; i < name_chars; ++i)
+        dst[i] = (WCHAR)(unsigned char)aname[i];
     return STATUS_SUCCESS;
 }
 
@@ -1152,18 +1362,17 @@ __declspec(dllexport) NTSTATUS __stdcall NtQueryKey(HANDLE KeyHandle, ULONG Info
                                                     ULONG* ResultLen)
 {
     (void)InfoClass;
-    struct
-    {
-        unsigned long long subkey_count;
-        unsigned long long max_subkey_name_len;
-        unsigned long long value_count;
-        unsigned long long max_value_name_len;
-        unsigned long long max_value_data_len;
-    } q;
-    RtlZeroMemory(&q, sizeof(q));
-    int rv = duet_syscall3(130 /* SYS_REGISTRY */, 8u /* kOpQueryKey */, (ULONG)KeyHandle, (ULONG)&q);
-    if (rv < 0)
-        return STATUS_INVALID_HANDLE;
+    /* Kernel kOpQueryKey writes 5 x u64 (40 bytes) in exact order:
+     *   [0]=subkey_count, [1]=value_count, [2]=max_subkey_name_chars,
+     *   [3]=max_value_name_chars, [4]=max_value_data_bytes.
+     * Stage in 10 x u32 (4-byte aligned) for i386 stack safety. */
+    ULONG q[10];
+    RtlZeroMemory(q, sizeof(q));
+    NTSTATUS st = (NTSTATUS)(ULONG)duet_syscall4(130 /* SYS_REGISTRY */, 8u /* kOpQueryKey */,
+                                                 (ntdll32_uarg_t)(unsigned long)KeyHandle,
+                                                 (ntdll32_uarg_t)(unsigned long)q, (ntdll32_uarg_t)sizeof(q));
+    if (st != STATUS_SUCCESS)
+        return st;
     const ULONG need = 44u;
     if (ResultLen)
         *ResultLen = need;
@@ -1171,10 +1380,10 @@ __declspec(dllexport) NTSTATUS __stdcall NtQueryKey(HANDLE KeyHandle, ULONG Info
         return STATUS_BUFFER_TOO_SMALL;
     RtlZeroMemory(Info, need);
     ULONG* u = (ULONG*)Info;
-    u[5] = (ULONG)q.subkey_count;
-    u[6] = (ULONG)q.max_subkey_name_len * 2u;
-    u[8] = (ULONG)q.value_count;
-    u[9] = (ULONG)q.max_value_name_len * 2u;
-    u[10] = (ULONG)q.max_value_data_len;
+    u[5] = q[0];      /* SubKeys */
+    u[6] = q[4] * 2u; /* MaxNameLen (bytes) */
+    u[8] = q[2];      /* Values */
+    u[9] = q[6] * 2u; /* MaxValueNameLen (bytes) */
+    u[10] = q[8];     /* MaxValueDataLen (bytes) */
     return STATUS_SUCCESS;
 }

@@ -110,6 +110,11 @@ struct SdhciBlockDevice
     bool force_read_only;
     bool registered;
     bool detached;
+    // Latched true when an active ADMA2 transfer failed or timed out and
+    // software reset (CMD|DAT) failed to clear or the controller vanished
+    // mid-DMA: the bounce/descriptor DMA window may still be owned by hardware
+    // and must never be reused or reattached until PCI teardown verifies stop.
+    bool dma_unquiesced;
 
     // Diagnostics & telemetry counters.
     u8 last_cmd_index;
@@ -124,6 +129,7 @@ struct SdhciBlockDevice
     u32 wp_refusal_count;
     u32 eject_count;
     u32 reattach_count;
+    u32 abort_reset_count;
 };
 
 // ---------------------------------------------------------------------------

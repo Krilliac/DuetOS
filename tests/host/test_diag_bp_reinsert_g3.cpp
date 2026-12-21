@@ -198,6 +198,14 @@ void SetPteFlags4K(u64, u64)
 
 namespace duetos::core
 {
+struct Process
+{
+    u64 pid = 0;
+};
+Process* CurrentProcess()
+{
+    return nullptr;
+}
 [[noreturn]] void PanicWithValue(const char*, const char*, u64)
 {
     ++g_panics;
@@ -212,6 +220,25 @@ namespace dr
 inline constexpr u64 kDr6Bn = 0xFULL;
 inline constexpr u64 kDr6Bs = 1ULL << 14;
 inline constexpr u64 kDr6InitValue = 0xFFFF0FF0ULL;
+inline constexpr u64 kDr7RwExecute = 0;
+inline constexpr u64 kDr7RwWrite = 1;
+inline constexpr u64 kDr7RwReadWrite = 3;
+inline constexpr u64 kDr7Len1 = 0;
+inline constexpr u64 kDr7Len2 = 1;
+inline constexpr u64 kDr7Len4 = 3;
+inline constexpr u64 kDr7Len8 = 2;
+inline u64 Dr7SlotEnableBit(u8 slot)
+{
+    return 1ULL << (slot * 2u);
+}
+inline u64 Dr7SlotMask(u8 slot)
+{
+    return 0xFULL << (16u + slot * 4u);
+}
+inline u64 MakeDr7SlotBits(u8 slot, u64 rw, u64 len)
+{
+    return ((rw & 3ULL) | ((len & 3ULL) << 2u)) << (16u + slot * 4u);
+}
 u64 ReadDr6()
 {
     return g_fake_dr6;
@@ -220,6 +247,7 @@ void WriteDr6(u64 v)
 {
     g_fake_dr6 = v;
 }
+u64 ReadDr7();
 } // namespace dr
 
 namespace
@@ -300,6 +328,63 @@ void PokeByte(u64 va, u8 byte)
 
 void ClearDrSlot(u8) {}
 
+u64 KindToRw(BpKind k)
+{
+    switch (k)
+    {
+    case BpKind::HwWrite:
+        return dr::kDr7RwWrite;
+    case BpKind::HwReadWrite:
+        return dr::kDr7RwReadWrite;
+    default:
+        return dr::kDr7RwExecute;
+    }
+}
+
+u64 LenToDr7(BpLen l)
+{
+    switch (l)
+    {
+    case BpLen::Two:
+        return dr::kDr7Len2;
+    case BpLen::Four:
+        return dr::kDr7Len4;
+    case BpLen::Eight:
+        return dr::kDr7Len8;
+    default:
+        return dr::kDr7Len1;
+    }
+}
+
+u64 ReadDrNumber(u8 slot)
+{
+    for (const auto& e : g_hw_table)
+    {
+        if (e.id != 0 && e.hw_slot == slot)
+            return e.address;
+    }
+    return 0;
+}
+
+} // namespace
+
+namespace dr
+{
+u64 ReadDr7()
+{
+    u64 v = 1ULL << 10;
+    for (const auto& e : g_hw_table)
+    {
+        if (e.id != 0)
+            v |= Dr7SlotEnableBit(e.hw_slot) | MakeDr7SlotBits(e.hw_slot, KindToRw(e.kind), LenToDr7(e.len));
+    }
+    return v;
+}
+} // namespace dr
+
+namespace
+{
+
 #include "w3eg3_bp_find_sw_by_addr.inc"
 #include "w3eg3_bp_find_sw_by_id.inc"
 #include "w3eg3_bp_find_hw_by_slot.inc"
@@ -337,6 +422,8 @@ void ResetMirror()
     for (auto& d : g_handler_depth)
         d = 0;
 }
+
+void PublishHwDrSnapshotLocked() {}
 
 } // namespace
 

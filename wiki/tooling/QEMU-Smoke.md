@@ -96,6 +96,11 @@ only `reason=ExplicitExit` passes, and any other reason (or a
   on, `run.sh` exposes `build/<preset>/qmp.sock`; query it without
   disturbing the serial log or a live GDB session via
   `tools/qemu/qmp.sh status | screenshot <out.ppm> | quit`.
+- `--vfio <BDF>` / `DUETOS_VFIO=<BDF>[,<BDF>...]` — attach one or more real
+  host PCI devices bound to `vfio-pci` (Route A hardware testing; native Linux
+  with KVM + IOMMU only). `DUETOS_VFIO_ALLOW_STORAGE=1` opts in to passing a
+  disposable mass-storage controller. See
+  [Hardware Passthrough](Hardware-Passthrough.md).
 - `DUETOS_BOOT_STALL=<phase>|smoke-tail` — debug injection: `run.sh`
   bakes `boot-stall=<value>`. A `<phase>` value (`earlycon physmem
   paging heap idt apic time percpubsp sched smp drivers vfs userland`)
@@ -160,6 +165,19 @@ injected fault's Error-level `selftest.inject : internal-invariant` log
 line is expected; `[health] ESCALATE:` stays forbidden. Loop it with
 `DUETOS_PRESET=x86_64-debug-inject tools/test/smoke-repro-loop.sh --until fail domain-fault 10`. See
 [Kernel Modularization](../security/Kernel-Modularization.md).
+
+## Hardware-passthrough profile (`hw-passthrough`)
+
+`hw-passthrough` is a host-only alias in `tools/test/profile-boot-smoke.sh`
+that boots the kernel's `bringup` profile with the host PCI devices listed in
+`DUETOS_VFIO` attached via `vfio-pci`. It verifies the strict boot verdict,
+refuses devices whose `vendor:device` collides with QEMU's emulated PCI
+models (exit `1`), asserts each passed-through device's
+`vid=0x000000000000<vvvv>(...) did=0x000000000000<dddd>` enumeration line plus
+optional `;`-separated `DUETOS_HW_EXPECT` lines, and records matches in
+`build/<preset>/smoke-hw-passthrough.devices`. Without `DUETOS_VFIO` or on a
+misconfigured host it exits `2` (`SKIP`). Never included in CI; see
+[Hardware Passthrough](Hardware-Passthrough.md).
 
 ## Emulator boot speed
 
@@ -436,6 +454,7 @@ alongside `boot-log-analyze.sh`. Full details:
 ## Related Pages
 
 - [Build System](Build-System.md)
+- [Hardware Passthrough](Hardware-Passthrough.md)
 - [Debugging](Debugging.md)
 - [Logging and Tracing](../kernel/Logging-And-Tracing.md)
 - [Code Path Ledger](../kernel/Code-Path-Ledger.md)

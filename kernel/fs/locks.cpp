@@ -24,7 +24,7 @@ constinit sync::SpinLock g_file_lock_lock = {
     .next_ticket = 0,
     .now_serving = 0,
     .owner_cpu = 0xFFFFFFFFu,
-    .class_id = sync::kLockClassUnclassified,
+    .class_id = sync::kLockClassFileLocks,
 };
 constinit FileLockTable g_file_locks = {};
 

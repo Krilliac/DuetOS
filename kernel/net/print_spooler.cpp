@@ -1701,7 +1701,9 @@ u32 PrintSpooler::Pump(u32 max_chunks, SpoolerPumpStatus* out_status)
             break;
         }
 
-        bool accepted = true;
+        // Fail closed when no transport sink is registered: never silently
+        // discard chunks or fabricate JobState::Completed (triage-D:H10 BS37).
+        bool accepted = false;
         if (ops.write_chunk != nullptr)
         {
             accepted = ops.write_chunk(ops.ctx, printer_idx, usb_slot_id, &chunk);
@@ -2183,7 +2185,9 @@ u32 SpoolerPump(u32 max_chunks, SpoolerPumpStatus* out_status)
             break;
         }
 
-        bool accepted = true;
+        // Fail closed when no transport sink is registered: never silently
+        // discard chunks or fabricate JobState::Completed (triage-D:H10 BS37).
+        bool accepted = false;
         if (ops.write_chunk != nullptr)
         {
             accepted = ops.write_chunk(ops.ctx, printer_idx, usb_slot_id, &chunk);

@@ -118,9 +118,13 @@ LoopbackDriver* DriverFromCtx(WirelessDevice* wdev)
         // Pairwise (TK).
         if (req.key_len > sizeof(drv->sta_pairwise_key))
             return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+        auto cr = WNetifCipherFromSuite(req.cipher);
+        if (!cr.has_value())
+            return ::duetos::core::Err{cr.error()};
         CopyBytes(drv->sta_pairwise_key, req.key, req.key_len);
         drv->sta_pairwise_key_len = req.key_len;
         CopyBytes(drv->sta_pairwise_mac, req.mac, 6);
+        drv->sta_cipher = cr.value();
     }
     else
     {
@@ -187,10 +191,11 @@ LoopbackDriver* DriverFromCtx(WirelessDevice* wdev)
 }
 
 // Post-association data path. The kernel IP stack hands us a
-// complete 802.3 frame; we GCMP-encrypt it (STA→AP), let the
-// software gateway behind the AP respond, GCMP-encrypt the
-// reply (AP→STA), and queue it for the next pump. This is the
-// TX-then-poll model a real NIC uses — no deep recursion.
+// complete 802.3 frame; STA encrypts with its installed pairwise
+// cipher (`drv->netif->cipher`), AP decrypts and encrypts the
+// gateway reply with its independent `drv->ap_cipher`, and queues
+// the reply for the next pump. This is the TX-then-poll model a
+// real NIC uses - no deep recursion.
 ::duetos::core::Result<void> OpSendDataFrame(WirelessDevice* wdev, const u8* eth_frame, u32 frame_len)
 {
     LoopbackDriver* drv = DriverFromCtx(wdev);
@@ -205,8 +210,8 @@ LoopbackDriver* DriverFromCtx(WirelessDevice* wdev)
 
     static u8 wire[kWNetifMaxFrame];
     u32 wire_len = 0;
-    auto er = WNetifEncap(tk, sta, ap, /*from_ds=*/false, ++drv->netif->tx_pn, eth_frame, frame_len, wire, sizeof(wire),
-                          &wire_len);
+    auto er = WNetifEncap(tk, drv->netif->cipher, sta, ap, /*from_ds=*/false, ++drv->netif->tx_pn, eth_frame, frame_len,
+                          wire, sizeof(wire), &wire_len);
     if (!er.has_value())
     {
         ++drv->data_frames_dropped;
@@ -222,11 +227,12 @@ LoopbackDriver* DriverFromCtx(WirelessDevice* wdev)
     for (u32 i = 0; i < drv->last_tx_plain_len; ++i)
         drv->last_tx_plain[i] = eth_frame[i];
 
-    // AP decrypts what it received off the air.
+    // AP decrypts what it received off the air using its own cipher.
     static u8 ap_eth[kWNetifMaxFrame];
     u32 ap_eth_len = 0;
     u64 pn = 0;
-    auto dr = WNetifDecap(tk, sta, ap, /*from_ds=*/false, wire, wire_len, &pn, ap_eth, sizeof(ap_eth), &ap_eth_len);
+    auto dr = WNetifDecap(tk, drv->ap_cipher, sta, ap, /*from_ds=*/false, wire, wire_len, &pn, ap_eth, sizeof(ap_eth),
+                          &ap_eth_len);
     if (!dr.has_value())
     {
         ++drv->data_frames_dropped;
@@ -249,8 +255,8 @@ LoopbackDriver* DriverFromCtx(WirelessDevice* wdev)
     }
     u8* slot = drv->rx_queue[drv->rx_q_tail];
     u32 slot_len = 0;
-    auto er2 =
-        WNetifEncap(tk, sta, ap, /*from_ds=*/true, ++drv->ap_tx_pn, reply, reply_len, slot, kWNetifMaxFrame, &slot_len);
+    auto er2 = WNetifEncap(tk, drv->ap_cipher, sta, ap, /*from_ds=*/true, ++drv->ap_tx_pn, reply, reply_len, slot,
+                           kWNetifMaxFrame, &slot_len);
     if (!er2.has_value())
     {
         ++drv->data_frames_dropped;
@@ -270,6 +276,8 @@ LoopbackDriver* DriverFromCtx(WirelessDevice* wdev)
     if (drv == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
     *drv = {};
+    // FakeAp advertises RSN CCMP-128 pairwise; bind AP cipher independently of STA.
+    drv->ap_cipher = WNetifCipherFromSuite(kPackedSuiteCcmp128).value_or(WNetifCipher::Ccmp128);
     auto ir = FakeApInit(&drv->ap, ssid, passphrase, ap_mac, channel);
     if (!ir.has_value())
         return ::duetos::core::Err{ir.error()};
@@ -382,7 +390,8 @@ LoopbackDriver* DriverFromCtx(WirelessDevice* wdev)
     CopyBytes(drv->gw.netmask, mask, 4);
     drv->gw.lease_secs = 3600;
 
-    WNetifCtx* ctx = WNetifBind(drv->wdev, iface_index, drv->wdev->mac, drv->ap.mac, drv->sta_pairwise_key);
+    WNetifCtx* ctx =
+        WNetifBind(drv->wdev, iface_index, drv->wdev->mac, drv->ap.mac, drv->sta_pairwise_key, drv->sta_cipher);
     if (ctx == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
     drv->netif = ctx;

@@ -61,8 +61,12 @@ three sources:
    declares one or two batteries. This is presence-only — actual
    capacity / charge is `_BST` territory and not yet evaluable.
 
-The resulting `PowerSnapshot` struct is read-only after boot. Public
-accessors:
+The `PowerSnapshot` struct is updated dynamically via `PowerSnapshotRead()`
+and `PowerPolicyEvaluate()` under `g_power_lock`. If ACPI power methods
+(`_BST`/`_PSR`/`_LID`) were unavailable at `PowerInit()` (latching
+`backend_is_stub = true`), `SampleAndEvaluate()` performs a rate-limited
+periodic EC + ACPI re-probe (every 5 seconds or 16 polls) and transitions
+`backend_is_stub` to `false` once live AML answers. Public accessors:
 
 ```cpp
 const PowerSnapshot& power::Snapshot();

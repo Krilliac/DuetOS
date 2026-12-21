@@ -442,14 +442,41 @@ resolved over the device table by `pci::PciDmaAlias`).
   refused (`[iommu] domain REFUSED ...`). There are no iommu groups.
   Aliases come from the PCI topology only: no quirk table, and IVRS alias
   entries (IVHD 0x42/0x43) are not consulted on AMD.
-- **Strict-mode posture change for an aliased bus.** Any function on the
-  same conventional bus emits the same alias id, including one that never
-  attaches (no driver, or a hostile card). Once a driver attaches with an
-  alias, such a function reaches every buffer that driver maps under
-  `iommu=strict`, because those maps are mirrored into the alias domain.
-  Before aliasing, its DMA was simply blocked (and the bound driver's DMA
-  faulted). This is the same exposure as a Linux iommu group. There is no
-  cmdline switch to refuse alias attaches yet.
+- **Legacy identity requires explicit trusted-driver opt-in (`db:s13:01`).**
+  `IommuAssignLegacyIdentityDevices()` no longer auto-grants the 512 GiB legacy
+  identity domain from a boot-time PCI-class scan (`legacy-identity devices=0`
+  at boot). Unconverted drivers must explicitly opt in after binding and
+  validating hardware via `IommuRequestLegacyIdentity(seg, bus, dev, func,
+  driver_tag)`, which checks `IommuLegacyIdentityDriverAllowed`, validates
+  bridge-alias topology, fences alias siblings, and emits an updated
+  `[iommu] legacy-identity devices=<n>` summary line.
+- **Alias sibling BME fencing (`db:s13:03`).** Before creating or exposing a
+  mirrored alias domain in `DmaOpsAttach` (or `IommuRequestLegacyIdentity`),
+  every non-ancestor sibling function sharing the alias requester ID has PCI
+  Command Bus Master Enable (bit 2, offset `0x04`) cleared and verified via
+  read-back; unreadable config space, truncated PCI tables, or sticky BME
+  refuse the attach fail-closed (`[iommu] domain REFUSED (alias sibling could
+  not be BME-fenced)`).
+- **Complete firmware IOMMU unit coverage (`db:s13:02`).** `VtdInit()` and
+  `AmdViInit()` count every firmware-listed unit that fails registration
+  (null/zero base, `MapMmio` failure, or table overflow; duplicate lower-type
+  IVHD blocks sharing a valid base are not counted). Under `Strict` policy or
+  `DUETOS_IOMMU_REQUIRE`, any skipped unit refuses IOMMU enable fail-closed via
+  `IommuApplyUnitCoverageVerdict` before enabling any unit, and partial
+  multi-unit bring-up failures roll back already-enabled units `0..i-1`.
+- **AMD-Vi serialized command queue, monotonic cookies, and `!EFR.IASup`
+  fallback (`db:s13:00`, `gm:s13:00`, `gm:s13:01`, `gm:s13:02`).** Every AMD-Vi
+  command submission holds a per-unit IRQ-disabling spinlock
+  (`g_cmd_unit_locks`), checks full batch space before writing any descriptor,
+  emits `mfence` before ringing `kRegCmdTail` once, clears `Status.ComWaitInt`
+  before submission, allocates a monotonic non-zero 64-bit completion cookie,
+  and polls only `*completion_virt == cookie` when `use_store` is true.
+  `AmdViFlushAllInterruptTablesChecked` propagates flush failures to
+  `IommuAllocIntrRemapEntry` (with slot rollback) and
+  `IommuFreeIntrRemapEntry`. On silicon without `EFR.IASup`,
+  `AmdViInvalidateAfterEnable` runs wait-batched `INVALIDATE_DEVTAB_ENTRY` for
+  all `dev_table_entries` and `INVALIDATE_IOMMU_PAGES(ALL)` for all 65,536
+  DomainIDs (or fails closed if `!wait_hw_ready`).
 - **A full device table denies every strict bind.** At `kMaxDevices` (128)
   cached functions `PciDmaAlias` answers `Untrusted` for every function,
   because a dropped function may be a second claimant of a bus. Under
@@ -518,8 +545,10 @@ resolved over the device table by `pci::PciDmaAlias`).
   `IommuAllocIntrRemapEntry` yet). "Interrupt remapping live" therefore covers
   IOAPIC pins only: a device can still inject an arbitrary interrupt with a
   compatibility-format MSI write.
-- **Legacy identity rows remain** for xHCI and GPU/display (drivers owned by
-  other work); see DP-20 in the deep-pass ledger.
+- **Legacy identity rows remain** for unconverted drivers (e.g. xHCI, which
+  now opts in explicitly after hardware validation via
+  `IommuRequestLegacyIdentity`, and GPU/display/Wi-Fi drivers owned by other
+  work); see DP-20 in the deep-pass ledger.
 - **No bare-metal validation** of either vendor's enable path.
 
 ## Wave 24 Per-Device DMA Isolation Domains & Interrupt Remapping (`intremap`)

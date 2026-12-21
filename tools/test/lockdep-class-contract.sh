@@ -58,13 +58,21 @@ kLockClassProcLinuxCwd kernel/proc/process.cpp
 kLockClassProcSecurityState kernel/proc/process.cpp
 kLockClassWorkPoolLane kernel/sched/workpool.cpp
 kLockClassWorkPoolInner kernel/sched/workpool.cpp
+kLockClassVfsQuota kernel/fs/vfs.cpp
+kLockClassFileLocks kernel/fs/locks.cpp
+kLockClassLinuxVfork kernel/subsystems/linux/syscall_clone.cpp
 EOF
 
+# Check every file covered by the table above (excluding pure self-test files)
+# plus explicit core lock owners, stripping // comments so prose mentions do
+# not false-positive while any live `.class_id = kLockClassUnclassified` fails.
 for f in kernel/ipc/object_transfer.cpp kernel/ipc/channel_core.cpp kernel/ipc/message_ring.cpp \
-         kernel/core/service_directory.cpp kernel/core/service_endpoint.cpp \
+         kernel/ipc/named_kobjects.cpp kernel/core/service_directory.cpp kernel/core/service_endpoint.cpp \
          kernel/syscall/service_endpoint_ingress.cpp kernel/syscall/service_control_ingress.cpp \
-         kernel/proc/process.cpp kernel/sched/workpool.cpp; do
-    if grep -nE 'class_id = (sync::)?kLockClassUnclassified' "${ROOT}/${f}"; then
+         kernel/proc/job.cpp kernel/proc/cgroup.cpp kernel/proc/thread_group.cpp \
+         kernel/proc/resource_domain.cpp kernel/proc/process.cpp kernel/sched/workpool.cpp \
+         kernel/fs/vfs.cpp kernel/fs/locks.cpp kernel/subsystems/linux/syscall_clone.cpp; do
+    if sed -E 's://.*$::' "${ROOT}/${f}" | grep -nE 'class_id[[:space:]]*=[[:space:]]*(::duetos::)?(sync::)?kLockClassUnclassified\b'; then
         echo "FAIL: ${f} still initialises a lock as Unclassified"
         fail=1
     fi

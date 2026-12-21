@@ -470,9 +470,9 @@ void InotifyPublish(fs::FsWatchVolume volume, const char* path, u32 watch_mask)
     }
     if (wake_mask != 0)
         LinuxPollEventWake();
-    // Fan the same event out to fanotify subscribers. Lives outside
-    // g_inotify_lock because fanotify owns its own lock.
-    FanotifyPublishFromInotify(path, mask);
+    // Fan the same event out to fanotify subscribers with volume identity.
+    // Lives outside g_inotify_lock because fanotify owns its own lock.
+    FanotifyPublishFromInotify(volume, path, mask);
 }
 
 } // namespace

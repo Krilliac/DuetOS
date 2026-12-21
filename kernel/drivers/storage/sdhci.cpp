@@ -1,10 +1,43 @@
 #include "drivers/storage/sdhci.h"
 
+#if !defined(DUETOS_HOST_TEST)
+#include "time/timekeeper.h"
+#endif
+
 namespace duetos::drivers::storage::sdhci
 {
 
 namespace
 {
+
+// Bounded polling budget: wall-clock timekeeper deadline + CPU pause on kernel
+// builds; fixed `kDefaultPollCap` iterations under `DUETOS_HOST_TEST` so
+// synthetic timeout tests finish deterministically in microseconds.
+struct SdhciPollBudget
+{
+#if !defined(DUETOS_HOST_TEST)
+    duetos::time::SpinDeadline deadline;
+    explicit SdhciPollBudget(u64 timeout_ns) : deadline(duetos::time::SpinDeadlineAfterNs(timeout_ns)) {}
+    bool Expired() const { return duetos::time::SpinDeadlineExpired(deadline); }
+    void Pause()
+    {
+#if defined(__x86_64__)
+        asm volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#endif
+    }
+#else
+    u32 remaining;
+    explicit SdhciPollBudget(u64) : remaining(kDefaultPollCap) {}
+    bool Expired() const { return remaining == 0u; }
+    void Pause()
+    {
+        if (remaining > 0u)
+            --remaining;
+    }
+#endif
+};
 
 bool ValidOps(const SdhciRegOps* ops)
 {
@@ -61,7 +94,8 @@ u32 ExtractCsdBits(const u32 resp[4], u32 hi_bit, u32 lo_bit)
 SdhciStatus SoftwareReset(SdhciController* ctrl, u8 mask)
 {
     Write8(ctrl, reg::kSoftwareReset, mask);
-    for (u32 i = 0u; i < kDefaultPollCap; ++i)
+    SdhciPollBudget budget(kSdhciResetTimeoutNs);
+    for (;;)
     {
         const u8 v = Read8(ctrl, reg::kSoftwareReset);
         if (v == 0xFFu)
@@ -74,6 +108,11 @@ SdhciStatus SoftwareReset(SdhciController* ctrl, u8 mask)
         {
             return SdhciStatus::Ok;
         }
+        if (budget.Expired())
+        {
+            break;
+        }
+        budget.Pause();
     }
     ctrl->state = SdhciCardState::Faulted;
     return SdhciStatus::ResetTimeout;
@@ -111,7 +150,8 @@ SdhciStatus ConfigureClock(SdhciController* ctrl, u32 target_khz)
     Write16(ctrl, reg::kClockControl, clk_val);
 
     bool stable = false;
-    for (u32 i = 0u; i < kDefaultPollCap; ++i)
+    SdhciPollBudget clk_budget(kSdhciResetTimeoutNs);
+    for (;;)
     {
         const u16 cur = Read16(ctrl, reg::kClockControl);
         if (cur == 0xFFFFu)
@@ -125,6 +165,11 @@ SdhciStatus ConfigureClock(SdhciController* ctrl, u32 target_khz)
             stable = true;
             break;
         }
+        if (clk_budget.Expired())
+        {
+            break;
+        }
+        clk_budget.Pause();
     }
     if (!stable)
     {
@@ -182,7 +227,8 @@ SdhciStatus SwitchFunction(SdhciController* ctrl, u32 arg, bool* switched)
     u8 status[kSdSwitchStatusBytes] = {};
     bool have_block = false;
     bool complete = false;
-    for (u32 i = 0u; i < kDefaultPollCap && !complete; ++i)
+    SdhciPollBudget sw_budget(kSdhciCmdTimeoutNs);
+    while (!complete)
     {
         const u16 nist = Read16(ctrl, reg::kNormalIntStatus);
         if (nist == 0xFFFFu)
@@ -217,7 +263,13 @@ SdhciStatus SwitchFunction(SdhciController* ctrl, u32 arg, bool* switched)
         {
             Write16(ctrl, reg::kNormalIntStatus, normal_int::kTransferComplete);
             complete = true;
+            break;
         }
+        if (sw_budget.Expired())
+        {
+            break;
+        }
+        sw_budget.Pause();
     }
     if (!complete)
     {
@@ -341,7 +393,8 @@ SdhciStatus SendCommand(SdhciController* ctrl, u8 cmd_index, u32 arg, u16 cmd_fl
         needs_dat ? (present_state::kCmdInhibitCmd | present_state::kCmdInhibitDat) : present_state::kCmdInhibitCmd;
 
     bool ready = false;
-    for (u32 i = 0u; i < kDefaultPollCap; ++i)
+    SdhciPollBudget inh_budget(kSdhciCmdTimeoutNs);
+    for (;;)
     {
         const u32 ps = Read32(ctrl, reg::kPresentState);
         if (ps == 0xFFFFFFFFu)
@@ -355,6 +408,11 @@ SdhciStatus SendCommand(SdhciController* ctrl, u8 cmd_index, u32 arg, u16 cmd_fl
             ready = true;
             break;
         }
+        if (inh_budget.Expired())
+        {
+            break;
+        }
+        inh_budget.Pause();
     }
     if (!ready)
     {
@@ -369,7 +427,8 @@ SdhciStatus SendCommand(SdhciController* ctrl, u8 cmd_index, u32 arg, u16 cmd_fl
     Write32(ctrl, reg::kArgument, arg);
     Write16(ctrl, reg::kCommand, cmd_reg::Make(cmd_index, cmd_flags));
 
-    for (u32 i = 0u; i < kDefaultPollCap; ++i)
+    SdhciPollBudget cmd_budget(kSdhciCmdTimeoutNs);
+    for (;;)
     {
         const u16 nist = Read16(ctrl, reg::kNormalIntStatus);
         if (nist == 0xFFFFu)
@@ -414,7 +473,8 @@ SdhciStatus SendCommand(SdhciController* ctrl, u8 cmd_index, u32 arg, u16 cmd_fl
             if ((cmd_flags & 0x0003u) == cmd_reg::kResp48Busy)
             {
                 bool busy_cleared = false;
-                for (u32 b = 0u; b < kDefaultPollCap; ++b)
+                SdhciPollBudget busy_budget(kSdhciCmdTimeoutNs);
+                for (;;)
                 {
                     const u32 ps = Read32(ctrl, reg::kPresentState);
                     if (ps == 0xFFFFFFFFu)
@@ -428,6 +488,11 @@ SdhciStatus SendCommand(SdhciController* ctrl, u8 cmd_index, u32 arg, u16 cmd_fl
                         busy_cleared = true;
                         break;
                     }
+                    if (busy_budget.Expired())
+                    {
+                        break;
+                    }
+                    busy_budget.Pause();
                 }
                 if (!busy_cleared)
                 {
@@ -436,6 +501,11 @@ SdhciStatus SendCommand(SdhciController* ctrl, u8 cmd_index, u32 arg, u16 cmd_fl
             }
             return SdhciStatus::Ok;
         }
+        if (cmd_budget.Expired())
+        {
+            break;
+        }
+        cmd_budget.Pause();
     }
 
     return SdhciStatus::CmdTimeout;
@@ -1625,7 +1695,8 @@ UhsVoltageSwitchResult ExecuteUhsVoltageSwitch(SdhciController* ctrl, u32 quirks
 
     // Step 6: Poll DAT[3:0] until card releases lines HIGH.
     bool dat_high = false;
-    for (u32 i = 0u; i < kDefaultPollCap; ++i)
+    SdhciPollBudget dat_budget(kSdhciResetTimeoutNs);
+    for (;;)
     {
         const u32 ps_hi = Read32(ctrl, reg::kPresentState);
         if (ps_hi == 0xFFFFFFFFu)
@@ -1641,6 +1712,11 @@ UhsVoltageSwitchResult ExecuteUhsVoltageSwitch(SdhciController* ctrl, u32 quirks
             dat_high = true;
             break;
         }
+        if (dat_budget.Expired())
+        {
+            break;
+        }
+        dat_budget.Pause();
     }
     if (!dat_high)
     {

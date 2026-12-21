@@ -42,6 +42,8 @@ struct LoopbackDriver
     u8 sta_pairwise_key[32];
     u32 sta_pairwise_key_len;
     u8 sta_pairwise_mac[6];
+    WNetifCipher sta_cipher; // derived from WirelessKeyInstallRequest::cipher
+    WNetifCipher ap_cipher;  // AP's independent cipher (matches RSN suite)
     u8 sta_group_key[32];
     u32 sta_group_key_len;
     u8 sta_group_index;

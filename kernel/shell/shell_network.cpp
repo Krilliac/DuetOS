@@ -31,6 +31,9 @@
 #include "arch/x86_64/serial.h"
 #include "diag/fix_journal.h"
 #include "drivers/net/net.h"
+#if defined(__x86_64__)
+#include "drivers/serial/bt_uart16550.h"
+#endif
 #include "drivers/usb/btusb.h"
 #include "drivers/usb/cdc_ecm.h"
 #include "drivers/usb/rndis.h"
@@ -2311,6 +2314,33 @@ void BtPrintBtusb()
     ConsoleWrite(" acl tx pkts=");
     WriteU64Dec(s.acl_packets_tx);
     ConsoleWriteln("");
+    ConsoleWrite("    sco alt=");
+    WriteU64Dec(s.sco_alt);
+    ConsoleWrite(" rx=");
+    WriteU64Dec(s.sco_packets_rx);
+    ConsoleWrite(" tx=");
+    WriteU64Dec(s.sco_packets_tx);
+    ConsoleWrite(" drops=");
+    WriteU64Dec(s.sco_tx_drops);
+    if (s.fw_required || s.fw_downloaded)
+    {
+        ConsoleWrite(" fw=");
+        if (s.fw_downloaded)
+        {
+            ConsoleWrite("downloaded(ver=");
+            WriteU64Dec(s.fw_version);
+            ConsoleWrite(")");
+        }
+        else if (s.fw_staged)
+        {
+            ConsoleWrite("staged");
+        }
+        else
+        {
+            ConsoleWrite("rom");
+        }
+    }
+    ConsoleWriteln("");
 }
 
 void BtPrintHidKeyboards()
@@ -2491,6 +2521,29 @@ bool CmdBtHost(u32 argc, char** argv)
                            : "BT: no pairing on that handle is waiting for a passkey");
         return true;
     }
+    if (StrEq(argv[1], "uart"))
+    {
+        if (!RequireAdmin("BT"))
+            return true;
+#if defined(__x86_64__)
+        u64 base = 0;
+        u64 baud = 0;
+        u64 target = 0;
+        if (argc < 4 || !ParseU64Str(argv[2], &base) || !ParseU64Str(argv[3], &baud) ||
+            (argc >= 5 && !ParseU64Str(argv[4], &target)) || base > 0xFFFFu || baud > 0xFFFFFFFFu ||
+            target > 0xFFFFFFFFu)
+        {
+            ConsoleWriteln("BT: usage: bt uart <io-base> <baud> [target-baud]");
+            return true;
+        }
+        const bool ok = duetos::drivers::serial::BtUart16550Attach(static_cast<u16>(base), static_cast<u32>(baud),
+                                                                   static_cast<u32>(target));
+        ConsoleWriteln(ok ? "BT: UART H:4 bring-up started" : "BT: UART attach refused (see kernel log)");
+#else
+        ConsoleWriteln("BT: legacy 16550 UART attach is x86_64-only");
+#endif
+        return true;
+    }
     return false;
 }
 
@@ -2605,7 +2658,8 @@ void CmdBt(u32 argc, char** argv)
 
     if (!show_events)
     {
-        ConsoleWriteln("  (try `bt events` to dump per-adapter event ring, `bt probe` to bring up btusb)");
+        ConsoleWriteln("  (try `bt events` to dump per-adapter event ring, `bt probe` to bring up btusb, "
+                       "`bt uart <io-base> <baud> [target]` for COM2-4 H:4)");
         ConsoleWriteln("  (`bt host` stack state; `bt connect <addr>`, `bt confirm <handle> yes|no`, "
                        "`bt passkey <handle> <n>` to pair)");
     }

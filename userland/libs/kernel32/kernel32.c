@@ -93,6 +93,7 @@ __declspec(dllexport) HANDLE GetCurrentThread(void)
  * Thread-local in kernel Task state until the full TEB surface lands.
  * ------------------------------------------------------------------ */
 
+#ifndef DUETOS_K32_CORE_HOST_TEST
 /* SYS_GETLASTERROR = 9 */
 __declspec(dllexport) DWORD GetLastError(void)
 {
@@ -107,6 +108,7 @@ __declspec(dllexport) void SetLastError(DWORD err)
     long discard;
     __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long)10) /* SYS_SETLASTERROR */, "D"((long)err) : "memory");
 }
+#endif /* !DUETOS_K32_CORE_HOST_TEST */
 
 /* ------------------------------------------------------------------
  * Noreturn terminators (SYS_EXIT = 0, rdi = exit code)
@@ -317,29 +319,43 @@ __declspec(dllexport) HANDLE GetStdHandle(DWORD nStdHandle)
  * today, so the value is purely advisory; round-trips through
  * SYS_PRIORITY_CLASS for fidelity. Returns the (post-op) class
  * code; 0 = unsupported. */
-__declspec(dllexport) BOOL SetPriorityClass(HANDLE hProcess, DWORD dwPriorityClass)
+#ifndef DUETOS_K32_CORE_HOST_TEST
+static ll_ k32_sys_priority_class(ll_ op, ll_ val)
 {
-    (void)hProcess; /* v0: caller's process only. */
     ll_ rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"((ll_)189), /* SYS_PRIORITY_CLASS */
-                       "D"((ll_)1),   /* op = set */
-                       "S"((ll_)dwPriorityClass)
+                       "D"(op), "S"(val)
                      : "memory");
+    return rv;
+}
+#endif /* !DUETOS_K32_CORE_HOST_TEST */
+
+static int k32_is_self_process_handle(HANDLE hProcess)
+{
+    return (long long)(UINT_PTR)hProcess == -1LL;
+}
+
+__declspec(dllexport) BOOL SetPriorityClass(HANDLE hProcess, DWORD dwPriorityClass)
+{
+    if (!k32_is_self_process_handle(hProcess))
+    {
+        SetLastError(hProcess == (HANDLE)0 ? 6u /* ERROR_INVALID_HANDLE */ : 5u /* ERROR_ACCESS_DENIED */);
+        return 0;
+    }
+    ll_ rv = k32_sys_priority_class((ll_)1, (ll_)dwPriorityClass);
     return rv != 0;
 }
 
 __declspec(dllexport) DWORD GetPriorityClass(HANDLE hProcess)
 {
-    (void)hProcess;
-    ll_ rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((ll_)189), /* SYS_PRIORITY_CLASS */
-                       "D"((ll_)0),   /* op = get */
-                       "S"((ll_)0)
-                     : "memory");
+    if (!k32_is_self_process_handle(hProcess))
+    {
+        SetLastError(hProcess == (HANDLE)0 ? 6u /* ERROR_INVALID_HANDLE */ : 5u /* ERROR_ACCESS_DENIED */);
+        return 0u;
+    }
+    ll_ rv = k32_sys_priority_class((ll_)0, (ll_)0);
     /* Default to NORMAL_PRIORITY_CLASS when the kernel reports 0
      * (process freshly spawned without an explicit Set). */
     if (rv == 0)
@@ -358,6 +374,7 @@ __declspec(dllexport) DWORD GetPriorityClass(HANDLE hProcess)
 typedef unsigned long long ULONGLONG;
 typedef long LONG;
 
+#ifndef DUETOS_K32_CORE_HOST_TEST
 __declspec(dllexport) void Sleep(DWORD ms)
 {
     long discard;
@@ -414,6 +431,7 @@ void syscall_yield(void)
     long long discard;
     __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)3) /* SYS_YIELD */ : "memory");
 }
+#endif /* !DUETOS_K32_CORE_HOST_TEST */
 
 /* ------------------------------------------------------------------
  * Threadpool timers — CreateThreadpoolTimer / SetThreadpoolTimer /
@@ -450,16 +468,28 @@ typedef struct
 #define DUETOS_TP_TIMER_MAX 32
 static DUETOS_TP_TIMER g_tp_timers[DUETOS_TP_TIMER_MAX];
 static volatile int g_tp_thread_started = 0;
+static volatile int g_tp_lock = 0;
 
-__declspec(dllexport) BOOL CloseHandle(HANDLE h); /* kernel32_io.c */
+static void tp_lock(void)
+{
+    while (__atomic_exchange_n(&g_tp_lock, 1, __ATOMIC_ACQUIRE) != 0)
+        syscall_yield();
+}
 
-/* Invoke one timer's callback and clear its `running` flag. The flag
- * store is the last touch of the slot, so CloseThreadpoolTimer (which
- * waits for running == 0) may recycle it immediately afterwards. */
+static void tp_unlock(void)
+{
+    __atomic_store_n(&g_tp_lock, 0, __ATOMIC_RELEASE);
+}
+
+/* Invoke one timer's callback and clear its `running` flag. The callback and
+ * context are snapshotted under `g_tp_lock`, and `running = 0` is stored with
+ * release semantics after return so CloseThreadpoolTimer may recycle safely. */
 static void tp_timer_invoke(DUETOS_TP_TIMER* t)
 {
+    tp_lock();
     DUETOS_TP_TIMER_CALLBACK cb = t->callback;
     void* ctx = t->context;
+    tp_unlock();
     if (cb != (DUETOS_TP_TIMER_CALLBACK)0)
         cb((void*)0, ctx, (void*)t);
     __atomic_store_n(&t->running, 0, __ATOMIC_RELEASE);
@@ -480,27 +510,23 @@ static DWORD tp_timer_service_thread(void* arg)
         for (int i = 0; i < DUETOS_TP_TIMER_MAX; ++i)
         {
             DUETOS_TP_TIMER* t = &g_tp_timers[i];
-            if (!t->in_use || !t->armed || now < t->due_ms)
+            int should_fire = 0;
+            tp_lock();
+            if (t->in_use && t->armed && now >= t->due_ms && !__atomic_load_n(&t->running, __ATOMIC_ACQUIRE) &&
+                t->callback != (DUETOS_TP_TIMER_CALLBACK)0)
+            {
+                if (t->period_ms > 0)
+                    t->due_ms = now + t->period_ms;
+                else
+                    t->armed = 0;
+                __atomic_store_n(&t->running, 1, __ATOMIC_RELEASE);
+                should_fire = 1;
+            }
+            tp_unlock();
+
+            if (!should_fire)
                 continue;
 
-            /* A timer whose previous callback is still executing is
-             * not re-entered: the fire stays due and is delivered on
-             * the first poll after that callback returns. */
-            if (t->running || t->callback == (DUETOS_TP_TIMER_CALLBACK)0)
-                continue;
-
-            /* Re-arm (or disarm) BEFORE the callback runs so a
-             * callback that calls SetThreadpoolTimer on its own
-             * timer wins over the periodic re-arm below. */
-            if (t->period_ms > 0)
-                t->due_ms = now + t->period_ms;
-            else
-                t->armed = 0;
-
-            t->running = 1;
-            /* Run the callback on its own short-lived thread so a
-             * long-running or blocking callback only delays its own
-             * timer. If a thread cannot be created, run it inline. */
             DWORD ctid = 0;
             HANDLE ch = CreateThread((void*)0, 0, tp_timer_fire_thread, (void*)t, 0, &ctid);
             if (ch == (HANDLE)0)
@@ -519,14 +545,17 @@ static DWORD tp_timer_service_thread(void* arg)
 
 static void tp_timer_ensure_service(void)
 {
-    /* Same single-flag race the waitable-timer service accepts:
-     * two service threads would still be correct, only wasteful. */
-    if (g_tp_thread_started)
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&g_tp_thread_started, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return;
-    g_tp_thread_started = 1;
     DWORD tid = 0;
     HANDLE h = CreateThread((void*)0, 0, tp_timer_service_thread, (void*)0, 0, &tid);
-    (void)h;
+    if (h == (HANDLE)0)
+    {
+        __atomic_store_n(&g_tp_thread_started, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    (void)CloseHandle(h);
 }
 
 // One shared service thread tracks due times (10 ms poll, which is also the
@@ -543,6 +572,8 @@ __declspec(dllexport) void* CreateThreadpoolTimer(DUETOS_TP_TIMER_CALLBACK pfnti
         SetLastError(87 /* ERROR_INVALID_PARAMETER */);
         return (void*)0;
     }
+    void* result = (void*)0;
+    tp_lock();
     for (int i = 0; i < DUETOS_TP_TIMER_MAX; ++i)
     {
         if (g_tp_timers[i].in_use)
@@ -554,10 +585,13 @@ __declspec(dllexport) void* CreateThreadpoolTimer(DUETOS_TP_TIMER_CALLBACK pfnti
         g_tp_timers[i].armed = 0;
         g_tp_timers[i].running = 0;
         g_tp_timers[i].in_use = 1;
-        return (void*)&g_tp_timers[i];
+        result = (void*)&g_tp_timers[i];
+        break;
     }
-    SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
-    return (void*)0;
+    tp_unlock();
+    if (result == (void*)0)
+        SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+    return result;
 }
 
 /* SetThreadpoolTimer — pftDueTime NULL disarms the timer (and, per
@@ -574,12 +608,13 @@ __declspec(dllexport) void SetThreadpoolTimer(void* pti, const void* pftDueTime,
     if (pti == (void*)0)
         return;
     DUETOS_TP_TIMER* t = (DUETOS_TP_TIMER*)pti;
-    if (!t->in_use)
-        return;
 
     if (pftDueTime == (const void*)0)
     {
-        t->armed = 0;
+        tp_lock();
+        if (t->in_use)
+            t->armed = 0;
+        tp_unlock();
         return;
     }
 
@@ -587,7 +622,9 @@ __declspec(dllexport) void SetThreadpoolTimer(void* pti, const void* pftDueTime,
     unsigned long long delay_ms;
     if (due < 0)
     {
-        delay_ms = (unsigned long long)(-due) / 10000ULL;
+        /* Unsigned negation avoids signed overflow UB on INT64_MIN. */
+        const unsigned long long rel100ns = 0ULL - (unsigned long long)due;
+        delay_ms = rel100ns / 10000ULL;
     }
     else
     {
@@ -596,10 +633,19 @@ __declspec(dllexport) void SetThreadpoolTimer(void* pti, const void* pftDueTime,
          * choice is to fire at the next poll rather than hang. */
         delay_ms = 0;
     }
-    t->period_ms = (unsigned long long)msPeriod;
-    t->due_ms = GetTickCount64() + delay_ms;
-    t->armed = 1;
-    tp_timer_ensure_service();
+    const unsigned long long due_ms = GetTickCount64() + delay_ms;
+    int armed = 0;
+    tp_lock();
+    if (t->in_use)
+    {
+        t->period_ms = (unsigned long long)msPeriod;
+        t->due_ms = due_ms;
+        t->armed = 1;
+        armed = 1;
+    }
+    tp_unlock();
+    if (armed)
+        tp_timer_ensure_service();
 }
 
 /* WaitForThreadpoolTimerCallbacks — block until no callback for
@@ -611,8 +657,12 @@ __declspec(dllexport) void WaitForThreadpoolTimerCallbacks(void* pti, BOOL fCanc
         return;
     DUETOS_TP_TIMER* t = (DUETOS_TP_TIMER*)pti;
     if (fCancelPendingCallbacks)
+    {
+        tp_lock();
         t->armed = 0;
-    while (t->running)
+        tp_unlock();
+    }
+    while (__atomic_load_n(&t->running, __ATOMIC_ACQUIRE))
         Sleep(1);
 }
 
@@ -625,12 +675,16 @@ __declspec(dllexport) void CloseThreadpoolTimer(void* pti)
     if (pti == (void*)0)
         return;
     DUETOS_TP_TIMER* t = (DUETOS_TP_TIMER*)pti;
+    tp_lock();
     t->armed = 0;
-    while (t->running)
+    tp_unlock();
+    while (__atomic_load_n(&t->running, __ATOMIC_ACQUIRE))
         Sleep(1);
+    tp_lock();
     t->callback = (DUETOS_TP_TIMER_CALLBACK)0;
     t->context = (void*)0;
     t->in_use = 0;
+    tp_unlock();
 }
 
 /* ------------------------------------------------------------------

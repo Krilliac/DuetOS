@@ -1881,10 +1881,16 @@ i64 AppendAtLoc(const Volume* v, const RecordLoc& loc, const void* buf, u64 len)
 
     // A link read error is not the tail: appending there would overwrite a
     // mid-chain cluster's data and cut the chain behind it.
+    const u32 append_data_clusters =
+        internal::VolumeDataClusterCount(v->total_sectors, v->data_start_sector, v->sectors_per_cluster);
+    if (append_data_clusters == 0)
+        return -1;
     u32 tail = e->first_cluster;
     bool found_tail = false;
     for (u32 step = 0; step < 65536; ++step)
     {
+        if (tail < 2 || tail >= 0x0FFFFFF8u || u64(tail - 2u) >= u64(append_data_clusters))
+            return -1;
         u32 next = 0;
         const FatLink link = ReadFatLink(*v, tail, &next);
         if (link == FatLink::Error)
@@ -2082,11 +2088,15 @@ i64 TruncateAtLoc(const Volume* v, const RecordLoc& loc, u64 new_size)
     if (data_clusters == 0 || keep_clusters > data_clusters)
         return -1;
     u32 cluster = e->first_cluster;
+    if (cluster < 2 || cluster >= 0x0FFFFFF8u || u64(cluster - 2u) >= u64(data_clusters))
+        return -1;
     for (u64 i = 1; i < keep_clusters; ++i)
     {
         u32 next = 0;
         if (ReadFatLink(*v, cluster, &next) != FatLink::Next)
             return -1; // chain shorter than the size, or a link read error
+        if (next < 2 || next >= 0x0FFFFFF8u || u64(next - 2u) >= u64(data_clusters))
+            return -1;
         cluster = next;
     }
     // The link after the last kept cluster is read BEFORE anything is
@@ -2198,13 +2208,16 @@ i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
         internal::VolumeDataClusterCount(v->total_sectors, v->data_start_sector, v->sectors_per_cluster);
     u32 cluster = e->first_cluster;
     u64 cluster_idx = offset / cluster_bytes;
-    if (data_clusters == 0 || cluster_idx >= data_clusters)
+    if (data_clusters == 0 || cluster_idx >= data_clusters || cluster < 2 || cluster >= 0x0FFFFFF8u ||
+        u64(cluster - 2u) >= u64(data_clusters))
         return -1;
     for (u64 i = 0; i < cluster_idx; ++i)
     {
         u32 next = 0;
         if (ReadFatLink(*v, cluster, &next) != FatLink::Next)
             return -1; // chain ended early (corrupt) or a link read error
+        if (next < 2 || next >= 0x0FFFFFF8u || u64(next - 2u) >= u64(data_clusters))
+            return -1;
         cluster = next;
     }
 
@@ -2214,7 +2227,8 @@ i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
 
     while (written < len)
     {
-        if (cluster < 2 || cluster >= 0x0FFFFFF8u || clusters_touched >= data_clusters)
+        if (cluster < 2 || cluster >= 0x0FFFFFF8u || u64(cluster - 2u) >= u64(data_clusters) ||
+            clusters_touched >= data_clusters)
             return -1;
         ++clusters_touched;
         const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
@@ -2296,13 +2310,16 @@ i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, c
     u32 cluster = e->first_cluster;
     u32 prev = 0;
     const u64 cluster_idx = offset / cluster_bytes;
-    if (data_clusters == 0 || cluster_idx >= data_clusters)
+    if (data_clusters == 0 || cluster_idx >= data_clusters || cluster < 2 || cluster >= 0x0FFFFFF8u ||
+        u64(cluster - 2u) >= u64(data_clusters))
         return -1;
     for (u64 i = 0; i < cluster_idx; ++i)
     {
         prev = cluster;
         u32 next = 0;
         if (ReadFatLink(*v, cluster, &next) != FatLink::Next)
+            return -1;
+        if (next < 2 || next >= 0x0FFFFFF8u || u64(next - 2u) >= u64(data_clusters))
             return -1;
         cluster = next;
     }
@@ -2314,7 +2331,8 @@ i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, c
 
     while (written < len)
     {
-        if (cluster < 2 || cluster >= 0x0FFFFFF8u || clusters_touched >= data_clusters)
+        if (cluster < 2 || cluster >= 0x0FFFFFF8u || u64(cluster - 2u) >= u64(data_clusters) ||
+            clusters_touched >= data_clusters)
             return -1;
         ++clusters_touched;
         const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
@@ -2805,6 +2823,13 @@ i64 Fat32Trim(const Volume* v)
 
     for (u32 c = 2; c < effective_max; ++c)
     {
+        // Never discard the volume's root-directory cluster even on a corrupt FAT
+        // where FAT[root_cluster] == 0 (gm:s23:22).
+        if (c == v->root_cluster)
+        {
+            flush_run();
+            continue;
+        }
         const u32 entry = ReadFatEntry(*v, c);
         if (entry == 0)
         {

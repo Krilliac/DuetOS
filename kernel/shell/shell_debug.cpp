@@ -1140,8 +1140,6 @@ void CmdCapAuditMode(u32 argc, char** argv)
 // investigation needs it. (2026-04-28.)
 void CmdTracerDump()
 {
-    constexpr u32 kBatch = 64;
-    duetos::diag::EventRecord buf[kBatch];
     const u32 live = duetos::diag::EventTraceLiveCount();
     const u64 total = duetos::diag::EventTraceTotalRecords();
     ConsoleWrite("EVENT TRACE: live=");
@@ -1154,8 +1152,17 @@ void CmdTracerDump()
         ConsoleWriteln("(empty)");
         return;
     }
-    duetos::diag::EventRecord all[duetos::diag::kEventRingCapacity];
-    const u32 got = duetos::diag::EventTraceSnapshot(all, live);
+    // The full event ring is 4096 x 32 B = 128 KiB, equal to the entire kernel
+    // stack: take the snapshot buffer from the heap (matching CmdPerfDump).
+    auto* all = static_cast<duetos::diag::EventRecord*>(
+        duetos::mm::KMalloc(sizeof(duetos::diag::EventRecord) * duetos::diag::kEventRingCapacity));
+    if (all == nullptr)
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("TRACER: OUT OF MEMORY FOR SNAPSHOT");
+        return;
+    }
+    const u32 got = duetos::diag::EventTraceSnapshot(all, duetos::diag::kEventRingCapacity);
     for (u32 i = 0; i < got; ++i)
     {
         const auto& r = all[i];
@@ -1169,7 +1176,7 @@ void CmdTracerDump()
         WriteU64Hex(r.arg1, 16);
         ConsoleWriteChar('\n');
     }
-    (void)buf;
+    duetos::mm::KFree(all);
 }
 
 // Filter helper for `tracer kind <K>` — matches a kind name
@@ -1208,7 +1215,14 @@ void CmdTracerKind(const char* name)
         ConsoleWriteln(name);
         return;
     }
-    duetos::diag::EventRecord all[duetos::diag::kEventRingCapacity];
+    auto* all = static_cast<duetos::diag::EventRecord*>(
+        duetos::mm::KMalloc(sizeof(duetos::diag::EventRecord) * duetos::diag::kEventRingCapacity));
+    if (all == nullptr)
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("TRACER: OUT OF MEMORY FOR SNAPSHOT");
+        return;
+    }
     const u32 got = duetos::diag::EventTraceSnapshot(all, duetos::diag::kEventRingCapacity);
     u32 shown = 0;
     for (u32 i = 0; i < got; ++i)
@@ -1225,6 +1239,7 @@ void CmdTracerKind(const char* name)
         ConsoleWriteChar('\n');
         ++shown;
     }
+    duetos::mm::KFree(all);
     ConsoleWrite("TRACER KIND: matched=");
     WriteU64Dec(shown);
     ConsoleWriteChar('\n');
@@ -1232,6 +1247,8 @@ void CmdTracerKind(const char* name)
 
 void CmdTracer(u32 argc, char** argv)
 {
+    if (!RequireAdmin("TRACER"))
+        return;
     if (argc >= 2 && StrEq(argv[1], "dump"))
     {
         CmdTracerDump();
@@ -1328,6 +1345,8 @@ void CmdPerfDump()
 
 void CmdPerf(u32 argc, char** argv)
 {
+    if (!RequireAdmin("PERF"))
+        return;
     if (argc >= 2 && StrEq(argv[1], "dump"))
     {
         CmdPerfDump();

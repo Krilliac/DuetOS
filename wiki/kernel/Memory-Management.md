@@ -531,6 +531,28 @@ slices land.
   because its top-page leg ends in a deliberate `[task-kill]` that only
   `tools/test/top-page-verdict.py` tolerates. Revisit with an NT leg if
   `nt_syscall_entry.S` is ever wired to a user-callable vector.
+- **Overflow-free physical range & SRAT bounds (`gm:s27:01`).**
+  `FrameCountCeil(x) = (x >> 12) + ((x & 0xFFF) != 0 ? 1 : 0)` plus checked
+  `length == 0` / `length > (~0ULL - base)` guards and bitmap-ceiling clamping
+  prevent `u64` wraparound across `ReserveRange`, `ComputeHighestUsableAddr`,
+  `FindBitmapHome`, `FreeAvailableMmapEntry`, and
+  `FrameAllocatorBuildNumaRanges` (pinned by `test_dp_frame_allocator_wrap` and
+  `multiboot2_rust` unit tests).
+- **DMA device detach drains in-flight map/unmap operations (`gm:s27:00`).**
+  `kernel/mm/dma.cpp` tracks per-slot `g_dma_slot_in_flight` and monotonic
+  `g_dma_slot_gen` under `g_dma_registry_lock`. `DmaDeviceDetach` marks
+  `detaching = true` and waits for `in_flight == 0` before calling
+  `ops->detach` or releasing/reusing the slot; any racing `DmaMapRange` rolls
+  back via `ops->unmap` (or triggers slot quarantine if rollback fails, pinned
+  by `test_dp_dma_detach_race`).
+- **`mm::CopyToUser` & `mm::ProbeUserWriteRange` honour `kPageUserCow`
+  (`FL-mm-copytouser-cow`).** `kernel/mm/user_pte_walk.h` classifies leaf PTEs
+  as `Denied` / `Ready` / `NeedsCow` (`kPteWritable | kPteUserCow`).
+  `mm::CopyToUser` validates the full destination range first (all-or-nothing
+  rejection of genuinely read-only tail pages) and pre-resolves `NeedsCow`
+  pages via `UserPageFaultTryResolve` before `_copy_user_to`, preventing false
+  `-EFAULT` on untouched post-fork CoW stack/BSS pages (pinned by
+  `test_dp_copytouser_cow` and `lx-vfork` in the `linux` smoke profile).
 - **A Linux process gets no SIGSEGV for a plain ring-3 #PF.** Only the
   return-RIP gate (SI_KERNEL) and the file-mapping SIGBUS path call
   `LinuxSignalForceFault`; any other ring-3 #PF kills the task, so a

@@ -102,14 +102,14 @@ bool HciParseEventHeader(const u8* buf, u32 len, HciEventHeader* out)
     if (out == nullptr)
         return false;
     *out = {};
-    if (buf == nullptr || len < kHciEvtHeaderBytes)
+    // Untrusted controller bytes: the Rust walker owns the bounds checks.
+    ::duetos::net::hci_rust::DuetosHciEvent r{};
+    if (!::duetos::net::hci_rust::duetos_hci_parse_event_header(buf, len, &r) || r.ok == 0)
         return false;
-    out->event_code = buf[0];
-    out->parameter_total_length = buf[1];
-    if (kHciEvtHeaderBytes + out->parameter_total_length > len)
-        return false;
-    out->parameters = (out->parameter_total_length > 0) ? (buf + kHciEvtHeaderBytes) : nullptr;
-    out->parameters_size = out->parameter_total_length;
+    out->event_code = r.event_code;
+    out->parameter_total_length = r.param_total_length;
+    out->parameters = (r.param_total_length > 0) ? (buf + r.param_off) : nullptr;
+    out->parameters_size = static_cast<decltype(out->parameters_size)>(r.param_total_length);
     return true;
 }
 
@@ -118,21 +118,13 @@ bool HciParseCommandComplete(const u8* buf, u32 len, HciCommandComplete* out)
     if (out == nullptr)
         return false;
     *out = {};
-    HciEventHeader hdr;
-    if (!HciParseEventHeader(buf, len, &hdr))
+    ::duetos::net::hci_rust::DuetosHciCommandComplete r{};
+    if (!::duetos::net::hci_rust::duetos_hci_parse_command_complete(buf, len, &r) || r.ok == 0)
         return false;
-    if (hdr.event_code != kEvtCommandComplete)
-        return false;
-    // Command_Complete parameter layout (Vol 4 Part E §7.7.14):
-    //   [0]    Num_HCI_Command_Packets
-    //   [1..2] Command_Opcode (LE u16)
-    //   [3..N] Return parameters (per-command, may be empty)
-    if (hdr.parameter_total_length < 3)
-        return false;
-    out->num_hci_command_packets = hdr.parameters[0];
-    out->command_opcode = ReadLeU16(hdr.parameters + 1);
-    out->return_parameters = (hdr.parameter_total_length > 3) ? (hdr.parameters + 3) : nullptr;
-    out->return_parameters_size = hdr.parameter_total_length - 3;
+    out->num_hci_command_packets = r.num_hci_command_packets;
+    out->command_opcode = r.command_opcode;
+    out->return_parameters = (r.return_parameters_size > 0) ? (buf + r.return_parameters_off) : nullptr;
+    out->return_parameters_size = static_cast<decltype(out->return_parameters_size)>(r.return_parameters_size);
     return true;
 }
 
@@ -141,20 +133,12 @@ bool HciParseCommandStatus(const u8* buf, u32 len, HciCommandStatus* out)
     if (out == nullptr)
         return false;
     *out = {};
-    HciEventHeader hdr;
-    if (!HciParseEventHeader(buf, len, &hdr))
+    ::duetos::net::hci_rust::DuetosHciCommandStatus r{};
+    if (!::duetos::net::hci_rust::duetos_hci_parse_command_status(buf, len, &r) || r.ok == 0)
         return false;
-    if (hdr.event_code != kEvtCommandStatus)
-        return false;
-    // Command_Status parameter layout (§7.7.15):
-    //   [0]    Status
-    //   [1]    Num_HCI_Command_Packets
-    //   [2..3] Command_Opcode (LE u16)
-    if (hdr.parameter_total_length != 4)
-        return false;
-    out->status = hdr.parameters[0];
-    out->num_hci_command_packets = hdr.parameters[1];
-    out->command_opcode = ReadLeU16(hdr.parameters + 2);
+    out->status = r.status;
+    out->num_hci_command_packets = r.num_hci_command_packets;
+    out->command_opcode = r.command_opcode;
     return true;
 }
 
@@ -337,6 +321,36 @@ void HciSelfTest()
         Eq(u64(HciParseCommandStatus(evt, sizeof(evt), &cs)), 1, "parse Command_Status ok");
         Eq(cs.status, 0, "Command_Status status");
         Eq(cs.command_opcode, op, "Command_Status opcode");
+    }
+
+    // ---- Rust walker shares the transport-stripped contract. ----------
+    {
+        const u8 evt[] = {kEvtCommandComplete, 0x05, 0x01, 0x03, 0x0C, 0x00, 0x7A};
+        ::duetos::net::hci_rust::DuetosHciCommandComplete r{};
+        Eq(u64(::duetos::net::hci_rust::duetos_hci_parse_command_complete(evt, sizeof(evt), &r)), 1,
+           "rust CC accepts unprefixed event");
+        Eq(r.return_parameters_off, 5, "rust CC rparams offset");
+        HciCommandComplete cc;
+        Eq(u64(HciParseCommandComplete(evt, sizeof(evt), &cc)), 1, "CC wrapper ok");
+        Eq(u64(cc.return_parameters == evt + 5), 1, "CC wrapper rparams pointer");
+        Eq(cc.return_parameters[1], 0x7A, "CC wrapper rparams byte");
+
+        // plen=3: Command_Complete with no return parameters -> null pointer.
+        const u8 empty[] = {kEvtCommandComplete, 0x03, 0x01, 0x03, 0x0C};
+        Eq(u64(HciParseCommandComplete(empty, sizeof(empty), &cc)), 1, "CC no-rparams ok");
+        Eq(u64(cc.return_parameters == nullptr), 1, "CC no-rparams null");
+
+        // Command_Status must carry exactly 4 parameter bytes.
+        const u8 bad_cs[] = {kEvtCommandStatus, 0x05, 0x00, 0x01, 0x06, 0x04, 0xAA};
+        HciCommandStatus cs;
+        Eq(u64(HciParseCommandStatus(bad_cs, sizeof(bad_cs), &cs)), 0, "CS plen 5 rejected");
+
+        const u8 disc[] = {kEvtDisconnectionComplete, 0x04, 0x00, 0x41, 0x00, 0x13};
+        ::duetos::net::hci_rust::DuetosHciDisconnectionComplete dc{};
+        Eq(u64(::duetos::net::hci_rust::duetos_hci_parse_disconnection_complete(disc, sizeof(disc), &dc)), 1,
+           "rust DC accepts unprefixed event");
+        Eq(dc.connection_handle & 0x0FFFu, 0x41, "rust DC handle");
+        Eq(dc.reason, 0x13, "rust DC reason");
     }
 
     // ---- Build buffer-overflow rejection. ----------------------

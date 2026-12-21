@@ -179,10 +179,10 @@ pub const ACPI_SRAT_TYPE_MEMORY_AFFINITY: u8 = 1;
 const ACPI_ECDT_MIN_LEN: usize = ACPI_TABLE_HEADER_SIZE + 30;
 
 unsafe fn slice_from_raw(ptr: *const u8, len: usize, _scope: &()) -> Option<&[u8]> {
-    if ptr.is_null() {
+    if ptr.is_null() || len > isize::MAX as usize {
         return None;
     }
-    // SAFETY: FFI contract pins `ptr` as valid for `len` bytes.
+    // SAFETY: FFI contract pins `ptr` as valid for `len` bytes, and `len <= isize::MAX`.
     Some(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
@@ -246,7 +246,11 @@ fn parse_rsdp(buf: &[u8], out: &mut DuetosAcpiRsdp) -> bool {
         if buf.len() < RSDP_V2_SIZE {
             return false;
         }
-        if checksum(&buf[..RSDP_V2_SIZE]) != 0 {
+        let rsdp_len = load_u32_le(buf, 20) as usize;
+        if rsdp_len < RSDP_V2_SIZE || rsdp_len > buf.len() {
+            return false;
+        }
+        if checksum(&buf[..rsdp_len]) != 0 {
             return false;
         }
         out.xsdt_address = load_u64_le(buf, 24);
@@ -282,7 +286,10 @@ fn parse_table_header(buf: &[u8], out: &mut DuetosAcpiTableHeader) -> bool {
 }
 
 fn parse_madt_entry_header(buf: &[u8], off: usize, out: &mut DuetosAcpiMadtEntryHeader) -> bool {
-    if off + 2 > buf.len() {
+    let Some(hdr_end) = off.checked_add(2) else {
+        return false;
+    };
+    if hdr_end > buf.len() {
         return false;
     }
     let entry_type = buf[off];
@@ -290,7 +297,10 @@ fn parse_madt_entry_header(buf: &[u8], off: usize, out: &mut DuetosAcpiMadtEntry
     if length < 2 {
         return false;
     }
-    if off + length as usize > buf.len() {
+    let Some(entry_end) = off.checked_add(length as usize) else {
+        return false;
+    };
+    if entry_end > buf.len() {
         return false;
     }
     out.entry_type = entry_type;
@@ -340,8 +350,16 @@ fn parse_mcfg_entry(buf: &[u8], idx: u32, out: &mut DuetosAcpiMcfgEntry) -> bool
     if buf.len() < entries_start {
         return false;
     }
-    let off = entries_start + (idx as usize) * 16;
-    if off + 16 > buf.len() {
+    let Some(delta) = (idx as usize).checked_mul(16) else {
+        return false;
+    };
+    let Some(off) = entries_start.checked_add(delta) else {
+        return false;
+    };
+    let Some(end) = off.checked_add(16) else {
+        return false;
+    };
+    if end > buf.len() {
         return false;
     }
     out.base_address = load_u64_le(buf, off);
@@ -383,7 +401,10 @@ fn parse_hpet(buf: &[u8], out: &mut DuetosAcpiHpet) -> bool {
 
 fn parse_srat_memory_affinity(buf: &[u8], off: usize, out: &mut DuetosAcpiSratMemoryAffinity) -> bool {
     // SRAT Memory Affinity structure (type 1) is 40 bytes.
-    if off + 40 > buf.len() {
+    let Some(end) = off.checked_add(40) else {
+        return false;
+    };
+    if end > buf.len() {
         return false;
     }
     let entry_type = buf[off];
@@ -955,5 +976,78 @@ mod tests {
         buf[64] ^= 0xFF;
         let mut out = DuetosAcpiEcdt::default();
         assert!(!parse_ecdt(&buf, &mut out));
+    }
+
+    // ---- Deep Pass gm:s01:01 / gm:s01:23 hardening tests ----
+
+    #[test]
+    fn rsdp_v2_short_length_rejects() {
+        let mut buf = make_rsdp_v2();
+        buf[20..24].copy_from_slice(&20u32.to_le_bytes());
+        buf[32] = 0;
+        let cs2 = checksum(&buf);
+        buf[32] = (256u16 - cs2 as u16) as u8;
+        let mut out = DuetosAcpiRsdp::default();
+        assert!(!parse_rsdp(&buf, &mut out));
+    }
+
+    #[test]
+    fn rsdp_v2_inflated_length_rejects() {
+        let mut buf = make_rsdp_v2();
+        buf[20..24].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        buf[32] = 0;
+        let cs2 = checksum(&buf);
+        buf[32] = (256u16 - cs2 as u16) as u8;
+        let mut out = DuetosAcpiRsdp::default();
+        assert!(!parse_rsdp(&buf, &mut out));
+
+        let mut buf2 = make_rsdp_v2();
+        buf2[20..24].copy_from_slice(&40u32.to_le_bytes());
+        buf2[32] = 0;
+        let cs2b = checksum(&buf2);
+        buf2[32] = (256u16 - cs2b as u16) as u8;
+        let mut out2 = DuetosAcpiRsdp::default();
+        assert!(!parse_rsdp(&buf2, &mut out2));
+    }
+
+    #[test]
+    fn rsdp_v2_extended_length_checks_full_checksum() {
+        let mut buf = [0u8; 44];
+        let v2 = make_rsdp_v2();
+        buf[..36].copy_from_slice(&v2);
+        buf[20..24].copy_from_slice(&44u32.to_le_bytes());
+        buf[40] = 0x5A;
+        buf[32] = 0;
+        let cs2 = checksum(&buf);
+        buf[32] = (256u16 - cs2 as u16) as u8;
+        let mut out = DuetosAcpiRsdp::default();
+        assert!(parse_rsdp(&buf, &mut out));
+
+        // Corrupt a byte beyond 36 (within declared 44-byte length): must fail.
+        buf[40] ^= 0xFF;
+        let mut out2 = DuetosAcpiRsdp::default();
+        assert!(!parse_rsdp(&buf, &mut out2));
+    }
+
+    #[test]
+    fn ffi_parse_rsdp_rejects_oversized_len() {
+        let buf = make_rsdp_v2();
+        let mut out = DuetosAcpiRsdp::default();
+        let ok = unsafe { duetos_acpi_parse_rsdp(buf.as_ptr(), usize::MAX, &mut out) };
+        assert!(!ok);
+        assert_eq!(out.ok, 0);
+    }
+
+    #[test]
+    fn offset_overflow_helpers_reject_without_panic() {
+        let buf = [0u8; 64];
+        let mut mh = DuetosAcpiMadtEntryHeader::default();
+        assert!(!parse_madt_entry_header(&buf, usize::MAX, &mut mh));
+
+        let mut me = DuetosAcpiMcfgEntry::default();
+        assert!(!parse_mcfg_entry(&buf, u32::MAX, &mut me));
+
+        let mut srat = DuetosAcpiSratMemoryAffinity::default();
+        assert!(!parse_srat_memory_affinity(&buf, usize::MAX, &mut srat));
     }
 }

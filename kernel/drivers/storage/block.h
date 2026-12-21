@@ -181,6 +181,12 @@ bool BlockDeviceIsAlive(u32 handle);
 /// and reattach (skipping 0 on wrap). Returns 0 for out-of-range handles.
 u32 BlockDeviceGeneration(u32 handle);
 
+/// Lock-free, panic-safe live generation snapshot for `handle`. Returns 0 when
+/// `handle` is out of range or not currently alive; otherwise returns the
+/// slot's current non-zero generation. Safe to call from panic/trap context
+/// without taking `g_slots_lock`.
+u32 BlockDeviceLiveGenerationPanic(u32 handle);
+
 // -------------------------------------------------------------------
 // Freestanding slot-registry state machine (host-testable).
 //

@@ -3366,11 +3366,14 @@ void WindowDrawAllOrdered()
         {
             const u32 pw = g_windows[h].present_w;
             const u32 ph = g_windows[h].present_h;
-            const u32 w_use = (pw > client_w) ? client_w : pw;
-            const u32 h_use = (ph > client_h) ? client_h : ph;
-            if (w_use > 0 && h_use > 0)
+            if (CheckedPixelSurfaceBytes(pw, ph, kWinMaxPresentBytes))
             {
-                FramebufferBlit(client_x, client_y, g_windows[h].present_pixels, w_use, h_use, pw);
+                const u32 w_use = (pw > client_w) ? client_w : pw;
+                const u32 h_use = (ph > client_h) ? client_h : ph;
+                if (w_use > 0 && h_use > 0)
+                {
+                    FramebufferBlit(client_x, client_y, g_windows[h].present_pixels, w_use, h_use, pw);
+                }
             }
         }
 
@@ -3502,7 +3505,7 @@ u32* WindowSwapPresentBuffer(WindowHandle h, u32* new_pixels, u32 src_w, u32 src
         *old_w_out = 0;
     if (old_h_out != nullptr)
         *old_h_out = 0;
-    if (!WindowValid(h) || new_pixels == nullptr || src_w == 0 || src_h == 0)
+    if (!WindowValid(h) || new_pixels == nullptr || !CheckedPixelSurfaceBytes(src_w, src_h, kWinMaxPresentBytes))
     {
         return new_pixels;
     }
@@ -4306,10 +4309,10 @@ void WindowClientBitBlt(WindowHandle h, i32 dst_x, i32 dst_y, const u32* src_pix
         return;
     }
     RegisteredWindow& w = g_windows[h];
-    const u64 bytes64 = static_cast<u64>(src_w) * static_cast<u64>(src_h) * 4;
-    if (bytes64 > kWinBlitPoolBytes)
+    u64 bytes64 = 0ULL;
+    if (!CheckedPixelSurfaceBytes(src_w, src_h, kWinBlitPoolBytes, &bytes64))
     {
-        return; // too large — caller should have clipped to kWinBlitMaxPx
+        return; // too large or overflow -- caller should have clipped to kWinBlitMaxPx
     }
     const u32 bytes = static_cast<u32>(bytes64);
     const u32 saved_used = w.blit_pool_used;
@@ -4497,8 +4500,10 @@ bool WindowClientBitBltRop(WindowHandle h, i32 dst_x, i32 dst_y, const u32* src_
     bool ok = true;
     if (gdiraster::Rop3UsesSrc(rop3))
     {
-        const u64 bytes = static_cast<u64>(src_w) * static_cast<u64>(src_h) * 4;
-        p.pool_off = (bytes <= kWinBlitPoolBytes) ? GdiPoolAlloc(w, bytes) : kWinGdiNoOffset;
+        u64 bytes = 0ULL;
+        if (!CheckedPixelSurfaceBytes(src_w, src_h, kWinBlitPoolBytes, &bytes))
+            return false;
+        p.pool_off = GdiPoolAlloc(w, bytes);
         ok = p.pool_off != kWinGdiNoOffset;
         if (ok)
             GdiPoolCopy(w, p.pool_off, src_pixels, bytes);

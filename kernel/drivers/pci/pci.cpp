@@ -45,6 +45,7 @@
 #include "diag/log_names.h"
 #include "drivers/pci/pci_cycle.h"
 #include "log/klog.h"
+#include "mm/frame_allocator.h"
 #include "mm/paging.h"
 #include "pci_caps_rust.h"
 #include "security/me_psp_guard.h"
@@ -207,6 +208,43 @@ struct EnumerationBarSet
 constexpr u32 kMaxEnumerationBarSets = static_cast<u32>(kMaxDevices);
 constinit EnumerationBarSet g_enum_bar_sets[kMaxEnumerationBarSets] = {};
 constinit u32 g_enum_bar_set_count = 0;
+
+// Cached firmware E820 memory map parsed from MultibootInfoSnapshot() once on
+// first ECAM or MSI-X validation. Fail-closed if the snapshot is absent or
+// malformed so untrusted MCFG entries or PCI BARs can never target system RAM.
+constexpr u32 kMaxE820Ranges = 256u;
+constinit detail::E820Range g_e820_ranges[kMaxE820Ranges] = {};
+constinit u32 g_e820_range_count = 0;
+constinit bool g_e820_loaded = false;
+constinit bool g_e820_valid = false;
+
+void EnsurePhysicalMemoryMapLoaded()
+{
+    if (g_e820_loaded)
+    {
+        return;
+    }
+    const void* snap = mm::MultibootInfoSnapshot();
+    const u64 snap_size = mm::MultibootInfoSnapshotSize();
+    if (snap == nullptr || snap_size < 8ULL)
+    {
+        g_e820_range_count = 0;
+        g_e820_valid = false;
+        g_e820_loaded = true;
+        return;
+    }
+    bool valid = false;
+    g_e820_range_count = detail::ParseMultiboot2MmapRanges(static_cast<const u8*>(snap), snap_size, g_e820_ranges,
+                                                           kMaxE820Ranges, &valid);
+    g_e820_valid = valid;
+    g_e820_loaded = true;
+}
+
+bool PciValidateEcamRange(u64 phys_base, u64 map_bytes)
+{
+    EnsurePhysicalMemoryMapLoaded();
+    return detail::EcamRangeValidInE820(phys_base, map_bytes, g_e820_ranges, g_e820_range_count, g_e820_valid);
+}
 
 inline u32 MakeAddress(DeviceAddress addr, u8 offset)
 {
@@ -490,7 +528,7 @@ bool PciMsixFind(DeviceAddress addr, MsixInfo* info)
     KASSERT(info != nullptr, "drivers/pci", "PciMsixFind null info");
 
     const u8 cap = PciFindCapability(addr, kPciCapMsix);
-    if (cap == 0)
+    if (cap < 0x40u || cap > 0xF4u)
     {
         return false;
     }
@@ -591,7 +629,7 @@ void PciMsixUnmaskEntry(volatile void* table_base, u16 table_size, u16 index)
 void PciMsixEnable(DeviceAddress addr)
 {
     const u8 cap = PciFindCapability(addr, kPciCapMsix);
-    if (cap == 0)
+    if (cap < 0x40u || cap > 0xF4u)
     {
         // Debug: panic — the caller asked to enable a feature the
         // device doesn't expose. Release: refuse silently so the
@@ -615,7 +653,7 @@ void PciMsixEnable(DeviceAddress addr)
 void PciMsixFunctionMask(DeviceAddress addr)
 {
     const u8 cap = PciFindCapability(addr, kPciCapMsix);
-    if (cap == 0)
+    if (cap < 0x40u || cap > 0xF4u)
     {
         return;
     }
@@ -628,7 +666,7 @@ void PciMsixFunctionMask(DeviceAddress addr)
 void PciMsixFunctionUnmask(DeviceAddress addr)
 {
     const u8 cap = PciFindCapability(addr, kPciCapMsix);
-    if (cap == 0)
+    if (cap < 0x40u || cap > 0xF4u)
     {
         return;
     }
@@ -683,6 +721,72 @@ void PciMsixFunctionUnmask(DeviceAddress addr)
     return vector;
 }
 
+bool PciValidateMsixBar(DeviceAddress addr, const MsixInfo& info, const Bar& bar, u64* out_phys, u64* out_bytes)
+{
+    u64 phys = 0;
+    u64 table_bytes = 0;
+    if (!detail::ValidateMsixTableGeometry(info.table_bir, bar, info.table_offset, info.table_size, &phys,
+                                           &table_bytes))
+    {
+        return false;
+    }
+    EnsurePhysicalMemoryMapLoaded();
+    if (detail::MmioBarExcludedByE820(bar.address, bar.size, g_e820_ranges, g_e820_range_count, g_e820_valid))
+    {
+        return false;
+    }
+    const u32 ecam_count = g_ecam_window_count;
+    for (u32 w = 0u; w < ecam_count && w < kMaxEcamWindows; ++w)
+    {
+        const EcamWindow& win = g_ecam_windows[w];
+        if (win.virt == nullptr || win.end_bus < win.start_bus)
+        {
+            continue;
+        }
+        const u64 win_bytes = (static_cast<u64>(win.end_bus - win.start_bus) + 1ULL) << 20u;
+        if (detail::PhysRangesOverlap(bar.address, bar.size, win.phys, win_bytes))
+        {
+            return false;
+        }
+    }
+    const u32 bar_set_count = g_enum_bar_set_count;
+    for (u32 i = 0u; i < bar_set_count && i < kMaxEnumerationBarSets; ++i)
+    {
+        const EnumerationBarSet& set = g_enum_bar_sets[i];
+        const u8 e_bus = static_cast<u8>((set.key >> 48u) & 0xFFu);
+        const u8 e_dev = static_cast<u8>((set.key >> 40u) & 0xFFu);
+        const u8 e_fn = static_cast<u8>((set.key >> 32u) & 0xFFu);
+        const bool same_dev = (e_bus == addr.bus && e_dev == addr.device && e_fn == addr.function);
+        if (same_dev)
+        {
+            const Bar& recorded = set.bars[info.table_bir];
+            if (recorded.size != bar.size || recorded.address != bar.address || recorded.is_io != bar.is_io)
+            {
+                return false;
+            }
+        }
+        for (u8 slot = 0u; slot < 6u; ++slot)
+        {
+            if (same_dev && slot == info.table_bir)
+            {
+                continue;
+            }
+            const Bar& other = set.bars[slot];
+            if (other.size == 0ULL || other.is_io)
+            {
+                continue;
+            }
+            if (detail::PhysRangesOverlap(bar.address, bar.size, other.address, other.size))
+            {
+                return false;
+            }
+        }
+    }
+    *out_phys = phys;
+    *out_bytes = table_bytes;
+    return true;
+}
+
 namespace
 {
 
@@ -702,12 +806,12 @@ struct MsixTableMap
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
     const Bar bar = PciReadBar(addr, info.table_bir);
-    if (bar.size == 0 || bar.is_io)
+    if (bar.size == 0 || bar.is_io || bar.address == 0)
         return Err{ErrorCode::IoError};
-    const u64 table_bytes = u64(info.table_size) * sizeof(MsixEntry);
-    if (u64(info.table_offset) > bar.size || table_bytes > bar.size - u64(info.table_offset))
+    u64 phys = 0;
+    u64 table_bytes = 0;
+    if (!PciValidateMsixBar(addr, info, bar, &phys, &table_bytes))
         return Err{ErrorCode::InvalidArgument};
-    const u64 phys = bar.address + info.table_offset;
     void* virt = mm::MapMmioShared(phys, table_bytes);
     if (virt == nullptr)
         return Err{ErrorCode::OutOfMemory};
@@ -1362,14 +1466,21 @@ void MapMcfgRecord(const ::duetos::acpi::McfgRecord& rec, u64& remaining_budget)
     {
         return;
     }
-
-    // Graceful fallback if the MMIO arena is tight: halve the requested
-    // bus window down to a 16 MiB floor before giving up.
-    u64 try_bytes = plan.map_bytes;
-    void* virt = mm::MapMmio(plan.phys_base, try_bytes);
-    while (virt == nullptr && try_bytes > (16ULL << 20u))
+    if (!PciValidateEcamRange(plan.phys_base, plan.map_bytes))
     {
-        try_bytes >>= 1u;
+        KLOG_WARN_V("drivers/pci", "MCFG ECAM range rejected against E820 memory map (phys_base)", plan.phys_base);
+        return;
+    }
+
+    // Graceful fallback if the MMIO arena is tight: halve the requested bus
+    // count down to a 16-bus (16 MiB) floor so every retry stays 1-MiB aligned.
+    u64 try_buses = plan.map_bytes >> 20u;
+    u64 try_bytes = try_buses << 20u;
+    void* virt = mm::MapMmio(plan.phys_base, try_bytes);
+    while (virt == nullptr && try_buses > 16ULL)
+    {
+        try_buses >>= 1u;
+        try_bytes = try_buses << 20u;
         virt = mm::MapMmio(plan.phys_base, try_bytes);
     }
     if (virt == nullptr)

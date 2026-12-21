@@ -18,15 +18,27 @@
  * except where a divergence is called out inline.
  */
 
-#ifndef DUETOS_WAVE25_HOST_TEST
+#if !defined(DUETOS_WAVE25_HOST_TEST) && !defined(DUETOS_K32_32_HOST_TEST)
 #include "kernel32_32_internal.h"
 #include "kernel32_32_fmtmsg.h"
+#include "kernel32_32_paths.h"
 #include "../common/duet_seh32.h"
+#elif defined(DUETOS_K32_32_HOST_TEST)
+/* Host test supplies duet_syscall*, SetLastError, VirtualAlloc/Free/Protect,
+ * Duet32IsFileHandle, and Duet32FileIoLock/Unlock before including this TU. */
+#include "kernel32_32_fmtmsg.h"
+#include "kernel32_32_paths.h"
 #else
 typedef unsigned int DWORD;
 typedef unsigned int UINT;
 typedef int BOOL;
 typedef void* HANDLE;
+#endif
+
+#ifdef DUETOS_K32_32_HOST_TEST
+typedef unsigned long long k32_32_uarg_t;
+#else
+typedef unsigned k32_32_uarg_t;
 #endif
 
 /* ------------------------------------------------------------------
@@ -282,6 +294,7 @@ __declspec(dllexport) void __stdcall OutputDebugStringW(const wchar_t16* lpOutpu
 #define DUET32_MISC_PROCENV_VA 0x65000000u
 #define DUET32_MISC_UEF_SLOT_OFF 0x600u
 
+#ifndef DUETOS_K32_32_HOST_TEST
 /* DebugBreak — raise STATUS_BREAKPOINT (0x80000003) through the i386
  * SEH / UnhandledExceptionFilter chain whenever a debugger, an active
  * fs:[0] SEH frame, or a top-level unhandled-exception filter is installed.
@@ -379,6 +392,7 @@ __declspec(dllexport) void __stdcall RaiseException(DWORD dwExceptionCode, DWORD
                                                                                  "popfl\n\t"
                                                                                  "ret $16");
 }
+#endif /* !DUETOS_K32_32_HOST_TEST */
 
 /* ------------------------------------------------------------------
  * Heap policy
@@ -728,6 +742,7 @@ __declspec(dllexport) DWORD __stdcall FormatMessageA(DWORD dwFlags, const void* 
  * (needed by WoW64 PE32 zipalign, sort, winver, curl).
  * ------------------------------------------------------------------ */
 
+#ifndef DUETOS_K32_32_HOST_TEST
 __declspec(dllexport) void* __stdcall VirtualAlloc(void* lpAddress, DWORD dwSize, DWORD flAllocationType,
                                                    DWORD flProtect)
 {
@@ -773,6 +788,7 @@ __declspec(dllexport) BOOL __stdcall VirtualProtect(void* lpAddress, DWORD dwSiz
     *lpflOldProtect = old_prot;
     return 1;
 }
+#endif /* !DUETOS_K32_32_HOST_TEST */
 
 /* Per-handle transfer locks, kernel32_32_fs.c / kernel32_32_fileio.h. */
 extern void Duet32FileIoLock(unsigned h);
@@ -1178,52 +1194,40 @@ __declspec(dllexport) int __stdcall CompareStringA(DWORD locale, DWORD flags, co
     }
 }
 
-static unsigned k32_32_norm_path(const char* src, char* dst, unsigned cap)
-{
-    unsigned pos = 0;
-    if (!src || cap < 2u)
-    {
-        if (dst && cap > 0u)
-            dst[0] = '\0';
-        return 0;
-    }
-    const char* p = src;
-    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':')
-    {
-        p += 2;
-        if (*p == '\\' || *p == '/')
-            ++p;
-        static const char kRoot[] = "/disk/0/";
-        for (unsigned i = 0; kRoot[i] && pos + 1u < cap; ++i)
-            dst[pos++] = kRoot[i];
-    }
-    while (*p && pos + 1u < cap)
-    {
-        dst[pos++] = (*p == '\\') ? '/' : *p;
-        ++p;
-    }
-    dst[pos] = '\0';
-    return pos;
-}
-
 __declspec(dllexport) BOOL __stdcall CreateDirectoryA(const char* lpPathName, void* lpSecurityAttributes)
 {
     (void)lpSecurityAttributes;
     if (!lpPathName)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return 0;
+    }
     char norm[260];
-    unsigned len = k32_32_norm_path(lpPathName, norm, (unsigned)sizeof(norm));
-    int rc = duet_syscall2(180 /* SYS_FILE_MKDIR */, (unsigned)(unsigned long)norm, len);
+    int len = Duet32NormalizePathA(lpPathName, norm, (int)sizeof(norm));
+    if (len <= 0)
+    {
+        SetLastError(206u /* ERROR_FILENAME_EXCED_RANGE */);
+        return 0;
+    }
+    int rc = duet_syscall2(180 /* SYS_FILE_MKDIR */, (k32_32_uarg_t)(unsigned long)norm, (unsigned)len);
     return rc >= 0 ? 1 : 0;
 }
 
 __declspec(dllexport) BOOL __stdcall DeleteFileA(const char* lpFileName)
 {
     if (!lpFileName)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return 0;
+    }
     char norm[260];
-    unsigned len = k32_32_norm_path(lpFileName, norm, (unsigned)sizeof(norm));
-    int rc = duet_syscall2(143 /* SYS_FILE_UNLINK */, (unsigned)(unsigned long)norm, len);
+    int len = Duet32NormalizePathA(lpFileName, norm, (int)sizeof(norm));
+    if (len <= 0)
+    {
+        SetLastError(206u /* ERROR_FILENAME_EXCED_RANGE */);
+        return 0;
+    }
+    int rc = duet_syscall2(143 /* SYS_FILE_UNLINK */, (k32_32_uarg_t)(unsigned long)norm, (unsigned)len);
     if (rc >= 0)
         return 1;
     /* NTSTATUS -> Win32: a handle holds the file without FILE_SHARE_DELETE,
@@ -1324,9 +1328,14 @@ __declspec(dllexport) HANDLE __stdcall FindFirstFileA(const char* lpFileName, vo
         return (HANDLE)-1;
     }
     char norm[260];
-    unsigned len = k32_32_norm_path(lpFileName, norm, (unsigned)sizeof(norm));
+    int len = Duet32NormalizePathA(lpFileName, norm, (int)sizeof(norm));
+    if (len <= 0)
+    {
+        SetLastError(206u /* ERROR_FILENAME_EXCED_RANGE */);
+        return (HANDLE)-1;
+    }
     int slash = -1;
-    for (int i = (int)len - 1; i >= 0; --i)
+    for (int i = len - 1; i >= 0; --i)
     {
         if (norm[i] == '/')
         {
@@ -1394,10 +1403,22 @@ typedef struct
 {
     int in_use;
     HANDLE hfile;
+    DWORD protect;
     unsigned size;
 } K32MapSlot32;
 
+typedef struct
+{
+    int in_use;
+    void* base;
+    HANDLE hfile;
+    unsigned file_offset;
+    unsigned size;
+    int writable;
+} K32MapView32;
+
 static K32MapSlot32 s_map_slots[16];
+static K32MapView32 s_map_views[32];
 
 void k32_32_close_mapping(unsigned raw)
 {
@@ -1409,16 +1430,30 @@ __declspec(dllexport) HANDLE __stdcall CreateFileMappingA(HANDLE hFile, void* se
                                                           DWORD sizeLow, const char* lpName)
 {
     (void)sec;
-    (void)protect;
-    (void)sizeHigh;
     (void)lpName;
+    if (sizeHigh != 0u)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return (HANDLE)0;
+    }
+    DWORD base_prot = protect & 0xFFu;
+    if (base_prot == 0u)
+        base_prot = 0x04u; /* PAGE_READWRITE */
+    if (base_prot != 0x02u /* PAGE_READONLY */ && base_prot != 0x04u /* PAGE_READWRITE */ &&
+        base_prot != 0x08u /* PAGE_WRITECOPY */ && base_prot != 0x20u /* PAGE_EXECUTE_READ */ &&
+        base_prot != 0x40u /* PAGE_EXECUTE_READWRITE */ && base_prot != 0x80u /* PAGE_EXECUTE_WRITECOPY */)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return (HANDLE)0;
+    }
     unsigned sz = sizeLow;
     if (sz == 0u && hFile != (HANDLE)-1 && Duet32IsFileHandle(hFile))
     {
         /* SYS_FILE_FSTAT writes an 8-byte u64; passing a 4-byte slot would
          * overwrite adjacent stack bytes on i386. */
         unsigned long long fsz = 0ULL;
-        if (duet_syscall2(24 /* SYS_FILE_FSTAT */, (unsigned)(unsigned long)hFile, (unsigned)(unsigned long)&fsz) == 0)
+        if (duet_syscall2(24 /* SYS_FILE_FSTAT */, (k32_32_uarg_t)(unsigned long)hFile,
+                          (k32_32_uarg_t)(unsigned long)&fsz) == 0)
             sz = (fsz > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (unsigned)(fsz & 0xFFFFFFFFu);
     }
     if (sz == 0u)
@@ -1429,10 +1464,12 @@ __declspec(dllexport) HANDLE __stdcall CreateFileMappingA(HANDLE hFile, void* se
         {
             s_map_slots[i].in_use = 1;
             s_map_slots[i].hfile = hFile;
+            s_map_slots[i].protect = base_prot;
             s_map_slots[i].size = sz;
             return (HANDLE)(unsigned long)(0xD04A0001u + (unsigned)i);
         }
     }
+    SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
     return (HANDLE)0;
 }
 
@@ -1440,17 +1477,62 @@ __declspec(dllexport) void* __stdcall MapViewOfFile(HANDLE hFileMappingObject, D
                                                     DWORD dwFileOffsetHigh, DWORD dwFileOffsetLow,
                                                     unsigned dwNumberOfBytesToMap)
 {
-    (void)dwDesiredAccess;
-    (void)dwFileOffsetHigh;
     unsigned raw = (unsigned)(unsigned long)hFileMappingObject;
     if (raw < 0xD04A0001u || raw >= 0xD04A0011u)
+    {
+        SetLastError(6u /* ERROR_INVALID_HANDLE */);
         return (void*)0;
+    }
     K32MapSlot32* sl = &s_map_slots[raw - 0xD04A0001u];
     if (!sl->in_use)
+    {
+        SetLastError(6u /* ERROR_INVALID_HANDLE */);
         return (void*)0;
-    unsigned sz = dwNumberOfBytesToMap ? dwNumberOfBytesToMap : sl->size;
+    }
+    if (dwFileOffsetHigh != 0u)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return (void*)0;
+    }
+    const int prot_readonly =
+        (sl->protect == 0x02u /* PAGE_READONLY */ || sl->protect == 0x20u /* PAGE_EXECUTE_READ */);
+    const int prot_writeback =
+        (sl->protect == 0x04u /* PAGE_READWRITE */ || sl->protect == 0x40u /* PAGE_EXECUTE_READWRITE */);
+    const int req_write = (dwDesiredAccess & 0x0002u /* FILE_MAP_WRITE */) != 0u;
+    const int req_copy = (dwDesiredAccess & 0x0001u /* FILE_MAP_COPY */) != 0u;
+    if (req_write && (prot_readonly || (!req_copy && !prot_writeback)))
+    {
+        SetLastError(5u /* ERROR_ACCESS_DENIED */);
+        return (void*)0;
+    }
+    if (dwFileOffsetLow >= sl->size)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return (void*)0;
+    }
+    const unsigned avail = sl->size - dwFileOffsetLow;
+    if (dwNumberOfBytesToMap > avail)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return (void*)0;
+    }
+    unsigned sz = dwNumberOfBytesToMap ? dwNumberOfBytesToMap : avail;
     if (sz > 64u * 1024u * 1024u)
         sz = 64u * 1024u * 1024u;
+    int vslot = -1;
+    for (int i = 0; i < 32; ++i)
+    {
+        if (!s_map_views[i].in_use)
+        {
+            vslot = i;
+            break;
+        }
+    }
+    if (vslot < 0)
+    {
+        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+        return (void*)0;
+    }
     void* mem = VirtualAlloc((void*)0, sz, 0x3000u, 0x04u);
     if (!mem)
         return (void*)0;
@@ -1458,26 +1540,90 @@ __declspec(dllexport) void* __stdcall MapViewOfFile(HANDLE hFileMappingObject, D
     {
         const unsigned hf = (unsigned)(unsigned long)sl->hfile;
         Duet32FileIoLock(hf);
-        (void)duet_syscall3(23 /* SYS_FILE_SEEK */, hf, dwFileOffsetLow, 0u);
-        unsigned total = 0;
-        while (total < sz)
+        const int saved_pos = duet_syscall3(23 /* SYS_FILE_SEEK */, hf, 0u, 1u /* SEEK_CUR */);
+        if (duet_syscall3(23 /* SYS_FILE_SEEK */, hf, dwFileOffsetLow, 0u /* SEEK_SET */) >= 0)
         {
-            int n = duet_syscall3(21 /* SYS_FILE_READ */, hf, (unsigned)(unsigned long)((unsigned char*)mem + total),
-                                  sz - total);
-            if (n <= 0)
-                break;
-            total += (unsigned)n;
+            unsigned total = 0;
+            while (total < sz)
+            {
+                int n = duet_syscall3(21 /* SYS_FILE_READ */, hf,
+                                      (k32_32_uarg_t)(unsigned long)((unsigned char*)mem + total), sz - total);
+                if (n <= 0)
+                    break;
+                total += (unsigned)n;
+            }
         }
+        if (saved_pos >= 0)
+            (void)duet_syscall3(23 /* SYS_FILE_SEEK */, hf, (unsigned)saved_pos, 0u /* SEEK_SET */);
         Duet32FileIoUnlock(hf);
     }
+    const int want_writeback = req_write && !req_copy && prot_writeback;
+    s_map_views[vslot].in_use = 1;
+    s_map_views[vslot].base = mem;
+    s_map_views[vslot].hfile = sl->hfile;
+    s_map_views[vslot].file_offset = dwFileOffsetLow;
+    s_map_views[vslot].size = sz;
+    s_map_views[vslot].writable = want_writeback;
     return mem;
 }
 
 __declspec(dllexport) BOOL __stdcall UnmapViewOfFile(const void* lpBaseAddress)
 {
     if (!lpBaseAddress)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return 0;
-    return VirtualFree((void*)lpBaseAddress, 0u, 0x8000u);
+    }
+    int write_ok = 1;
+    for (int i = 0; i < 32; ++i)
+    {
+        if (s_map_views[i].in_use && s_map_views[i].base == lpBaseAddress)
+        {
+            const HANDLE hfile = s_map_views[i].hfile;
+            const unsigned file_offset = s_map_views[i].file_offset;
+            const unsigned sz = s_map_views[i].size;
+            const int writable = s_map_views[i].writable;
+            s_map_views[i].in_use = 0;
+            s_map_views[i].base = (void*)0;
+            if (writable && hfile != (HANDLE)-1 && Duet32IsFileHandle(hfile))
+            {
+                const unsigned hf = (unsigned)(unsigned long)hfile;
+                Duet32FileIoLock(hf);
+                const int saved_pos = duet_syscall3(23 /* SYS_FILE_SEEK */, hf, 0u, 1u /* SEEK_CUR */);
+                if (duet_syscall3(23 /* SYS_FILE_SEEK */, hf, file_offset, 0u /* SEEK_SET */) < 0)
+                {
+                    write_ok = 0;
+                }
+                else
+                {
+                    unsigned total = 0;
+                    while (total < sz)
+                    {
+                        int n = duet_syscall3(
+                            43 /* SYS_FILE_WRITE */, hf,
+                            (k32_32_uarg_t)(unsigned long)((const unsigned char*)lpBaseAddress + total), sz - total);
+                        if (n <= 0)
+                        {
+                            write_ok = 0;
+                            break;
+                        }
+                        total += (unsigned)n;
+                    }
+                }
+                if (saved_pos >= 0)
+                    (void)duet_syscall3(23 /* SYS_FILE_SEEK */, hf, (unsigned)saved_pos, 0u /* SEEK_SET */);
+                Duet32FileIoUnlock(hf);
+            }
+            break;
+        }
+    }
+    const BOOL freed = VirtualFree((void*)lpBaseAddress, 0u, 0x8000u);
+    if (!write_ok)
+    {
+        SetLastError(29u /* ERROR_WRITE_FAULT */);
+        return 0;
+    }
+    return freed;
 }
 
 __declspec(dllexport) BOOL __stdcall FlushFileBuffers(HANDLE hFile)
@@ -2473,6 +2619,7 @@ __declspec(dllexport) BOOL __stdcall SetStdHandle(DWORD nStdHandle, HANDLE hHand
     return 1;
 }
 
+#ifndef DUETOS_K32_32_HOST_TEST
 __attribute__((naked))
 __declspec(dllexport) void __stdcall RtlUnwind(void* targetFrame, void* targetIp, void* excRecord, void* returnValue)
 {
@@ -2490,6 +2637,7 @@ __declspec(dllexport) void __stdcall RtlUnwind(void* targetFrame, void* targetIp
                                                                                  "popfl\n\t"
                                                                                  "ret $16");
 }
+#endif /* !DUETOS_K32_32_HOST_TEST */
 
 __declspec(dllexport) BOOL __stdcall GetStringTypeW(DWORD dwInfoType, const wchar_t16* lpSrcStr, int cchSrc,
                                                     unsigned short* lpCharType)

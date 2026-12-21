@@ -268,6 +268,12 @@ struct BpUnsafeRange
 /// the count actually written. No allocation.
 usize BpUnsafeRangesList(BpUnsafeRange* out, usize cap);
 
+/// Lock-free context-switch hook: load this CPU's DR0..DR3 and DR7 from the
+/// breakpoint manager's published HW-BP snapshot for `owner_pid` (all active
+/// kernel-owned watches plus watches owned by `owner_pid`, disarming every
+/// other slot). Safe from Schedule() under g_sched_lock with IF=0.
+void BpSyncCurrentCpuDrs(u64 owner_pid);
+
 /// Diagnostic: used by the `bp test` shell command. Installs a
 /// software BP at an internal sentinel, invokes it, checks the
 /// hit counter, removes the BP, then does the same dance with a

@@ -601,6 +601,32 @@ extern "C" u32 duetfs_truncate(const Device*, u32, u32 new_size)
     g_duet_file.resize(new_size, '\0');
     return kStatusOk;
 }
+u32 DuetFsGrowTracked(const Device* dev, u32 mount_handle, u32 node_id, u64 generation, u32 min_size, u32* out_old_size,
+                      u32* out_new_size)
+{
+    if (out_old_size != nullptr)
+        *out_old_size = 0;
+    if (out_new_size != nullptr)
+        *out_new_size = 0;
+    if (DuetFsNodeGeneration(mount_handle, node_id) != generation)
+        return kStatusIo;
+    u32 live_sz = 0;
+    u32 st = duetfs_node_size(dev, node_id, &live_sz);
+    if (st != kStatusOk)
+        return st;
+    if (out_old_size != nullptr)
+        *out_old_size = live_sz;
+    if (min_size > live_sz)
+    {
+        st = duetfs_truncate(dev, node_id, min_size);
+        if (st == kStatusOk && out_new_size != nullptr)
+            *out_new_size = min_size;
+        return st;
+    }
+    if (out_new_size != nullptr)
+        *out_new_size = live_sz;
+    return kStatusOk;
+}
 extern "C" u32 duetfs_lookup(const Device*, const u8*, usize, LookupResult* out)
 {
     out->kind = kKindFile;

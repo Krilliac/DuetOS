@@ -1243,6 +1243,8 @@ void CmdAutonomic(u32 argc, char** argv)
     {
         if (argc >= 3)
         {
+            if (!RequireAdmin("AUTONOMIC MODE"))
+                return;
             if (StrEq(argv[2], "off"))
                 e::PolicyModeSet(e::PolicyMode::Off);
             else if (StrEq(argv[2], "shadow"))
@@ -1251,6 +1253,7 @@ void CmdAutonomic(u32 argc, char** argv)
                 e::PolicyModeSet(e::PolicyMode::Live);
             else
             {
+                ShellSetExit(2);
                 ConsoleWriteln("usage: autonomic mode <off|shadow|live>");
                 return;
             }
@@ -1265,12 +1268,15 @@ void CmdAutonomic(u32 argc, char** argv)
     {
         if (argc >= 3)
         {
+            if (!RequireAdmin("AUTONOMIC SHIELDS"))
+                return;
             if (StrEq(argv[2], "on"))
                 e::ShieldMasterSet(true);
             else if (StrEq(argv[2], "off"))
                 e::ShieldMasterSet(false);
             else
             {
+                ShellSetExit(2);
                 ConsoleWriteln("usage: autonomic shields <on|off>");
                 return;
             }
@@ -1286,6 +1292,8 @@ void CmdAutonomic(u32 argc, char** argv)
     {
         if (argc >= 3 && StrEq(argv[2], "reset"))
         {
+            if (!RequireAdmin("AUTONOMIC WEIGHTS"))
+                return;
             e::NeuralPolicyResetWeights();
             ConsoleWriteln("autonomic: learned weights reset to the imitation prior");
             return;
@@ -1529,7 +1537,20 @@ void CmdFbdump(u32 argc, char** argv)
     const auto info = duetos::drivers::video::FramebufferGet();
     if (info.virt == nullptr || info.width == 0 || info.height == 0)
     {
+        ShellSetExit(1);
         ConsoleWriteln("FBDUMP: framebuffer geometry invalid");
+        return;
+    }
+    if (info.bpp != 32u)
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("FBDUMP: unsupported framebuffer bpp (requires 32 bpp)");
+        return;
+    }
+    if ((info.pitch % 4u) != 0u || static_cast<u64>(info.pitch) < static_cast<u64>(info.width) * 4u)
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("FBDUMP: framebuffer pitch invalid");
         return;
     }
 
@@ -1538,10 +1559,16 @@ void CmdFbdump(u32 argc, char** argv)
 
     const u32 out_w = scaled ? info.width / 2 : info.width;
     const u32 out_h = scaled ? info.height / 2 : info.height;
-    const u32 pixel_bytes = out_w * out_h * 3;
-    const u32 b64_bytes = ((pixel_bytes + 2) / 3) * 4;
-    const u32 baud_bytes_per_sec = 115200 / 10; // ~11520 bytes/s at 8N1
-    const u32 est_secs = (b64_bytes + baud_bytes_per_sec - 1) / baud_bytes_per_sec;
+    if (out_w == 0 || out_h == 0)
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("FBDUMP: framebuffer geometry invalid");
+        return;
+    }
+    const u64 pixel_bytes = static_cast<u64>(out_w) * static_cast<u64>(out_h) * 3u;
+    const u64 b64_bytes = ((pixel_bytes + 2u) / 3u) * 4u;
+    const u64 baud_bytes_per_sec = 115200u / 10u; // ~11520 bytes/s at 8N1
+    const u64 est_secs = (b64_bytes + baud_bytes_per_sec - 1u) / baud_bytes_per_sec;
 
     // Warn on entry so the operator can abort before committing to a long wait.
     ConsoleWrite("[fbdump] starting framebuffer dump ");
@@ -1569,11 +1596,14 @@ void CmdFbdump(u32 argc, char** argv)
     // channels as B=byte0, G=byte1, R=byte2, X=byte3 (little-endian BGRA).
     // Downsampling (scaled) takes the top-left pixel of each 2×2 block.
     const auto* fb = static_cast<const u32*>(info.virt);
-    const u32 pitch_px = info.pitch / 4; // pitch in 32-bit pixels
+    const u64 pitch_px = static_cast<u64>(info.pitch) / 4u; // pitch in 32-bit pixels
 
-    // We emit one row at a time. Each row is out_w*3 bytes of RGB.
-    // Batch into a small stack buffer to reduce SerialWrite call count.
-    static constexpr u32 kRowBufMax = 1024 * 3; // enough for 1024-wide row
+    // Chunk each row in bounded strips of kRowChunkPixels pixels (1020 * 3 =
+    // 3060 bytes = 68 * 45-byte base64 lines, always an exact multiple of 3
+    // bytes so no mid-stream '=' padding is emitted) so wide framebuffers
+    // (>1024 px) never overflow the stack buffer.
+    static constexpr u32 kRowChunkPixels = 1020u;
+    static constexpr u32 kRowBufMax = kRowChunkPixels * 3u;
     u8 row_buf[kRowBufMax];
 
     const u32 step = scaled ? 2u : 1u;
@@ -1587,17 +1617,21 @@ void CmdFbdump(u32 argc, char** argv)
             break;
         }
 
-        const u32 src_row = row * step;
+        const u64 src_row = static_cast<u64>(row) * step;
         const u32* src = fb + src_row * pitch_px;
-        u32 bp = 0;
-        for (u32 col = 0; col < out_w; ++col)
+        for (u32 col_base = 0; col_base < out_w && ok; col_base += kRowChunkPixels)
         {
-            const u32 px = src[col * step];
-            row_buf[bp++] = static_cast<u8>((px >> 16) & 0xFF); // R
-            row_buf[bp++] = static_cast<u8>((px >> 8) & 0xFF);  // G
-            row_buf[bp++] = static_cast<u8>((px >> 0) & 0xFF);  // B
+            const u32 chunk_end = (col_base + kRowChunkPixels < out_w) ? (col_base + kRowChunkPixels) : out_w;
+            u32 bp = 0;
+            for (u32 col = col_base; col < chunk_end; ++col)
+            {
+                const u32 px = src[static_cast<u64>(col) * step];
+                row_buf[bp++] = static_cast<u8>((px >> 16) & 0xFF); // R
+                row_buf[bp++] = static_cast<u8>((px >> 8) & 0xFF);  // G
+                row_buf[bp++] = static_cast<u8>((px >> 0) & 0xFF);  // B
+            }
+            ok = EmitBase64Serial(row_buf, bp);
         }
-        ok = EmitBase64Serial(row_buf, bp);
     }
 
     if (ok)

@@ -130,10 +130,13 @@ translates Winsock onto the same op table. Defined in
 | 12 | `kSockOpResolveA` | Blocking A-record lookup |
 | 13 | `kSockOpGetLease` | Snapshot the active IPv4 configuration and source (legacy op name) |
 | 14 | `kSockOpPollEvents` | Non-blocking readiness probe (FD_READ / FD_WRITE / FD_ACCEPT / FD_CLOSE), backs the Winsock event surface (`net::SocketPollEvents`) |
+| 19 | `kSockOpSetOpt` | Set Winsock socket option (`SO_KEEPALIVE`, `SO_REUSEADDR`, `TCP_NODELAY`) |
+| 20 | `kSockOpGetOpt` | Query Winsock socket option |
+| 21 | `kSockOpAcceptFlags` | Accept with explicit `r8` flags (`kSockAcceptNonblock = 0x1` -> `-EAGAIN` when no connection is queued; unknown bits -> `-EINVAL`) |
 
 **Ownership and lifetime.** The op table hands userland a raw pool index,
-so the index is never trusted on its own. `kSockOpCreate` and
-`kSockOpAccept` stamp the new socket's creation reference as the calling
+so the index is never trusted on its own. `kSockOpCreate`, `kSockOpAccept`,
+and `kSockOpAcceptFlags` stamp the new socket's creation reference as the calling
 process's *native handle* (`SocketSetOwner`). Every other op resolves the
 index through `SocketOwnedPin` (live, native handle owned by the caller's
 PID, operation pin taken in one pool-lock transaction) and returns

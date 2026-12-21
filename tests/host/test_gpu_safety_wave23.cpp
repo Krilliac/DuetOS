@@ -489,7 +489,7 @@ const char* AmdCpFirmwarePathName(AmdCpFirmwarePath path)
     }
 }
 
-::duetos::core::Result<void> AmdCpLoadMicrocode(void*)
+::duetos::core::Result<void> AmdCpLoadMicrocode(void*, u64)
 {
     ++g_mock.amd_ucode_load_calls;
     return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};

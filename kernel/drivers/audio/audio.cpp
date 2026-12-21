@@ -24,6 +24,7 @@
 #include "drivers/pci/pci.h"
 #include "log/klog.h"
 #include "mm/paging.h"
+#include "sched/sched.h"
 #include "security/driver_domain.h"
 
 namespace duetos::drivers::audio
@@ -32,6 +33,7 @@ namespace duetos::drivers::audio
 namespace
 {
 
+constinit sched::Mutex g_audio_domain_mutex{};
 AudioControllerInfo g_acs[kMaxAudioControllers] = {};
 u64 g_ac_count = 0;
 constinit bool g_init_done = false;
@@ -197,8 +199,12 @@ const char* AudioKindName(AudioKind k)
 void AudioInit()
 {
     KLOG_TRACE_SCOPE("drivers/audio", "AudioInit");
+    sched::MutexLock(&g_audio_domain_mutex);
     if (g_init_done)
+    {
+        sched::MutexUnlock(&g_audio_domain_mutex);
         return;
+    }
     g_init_done = true;
 
     const u64 n = pci::PciDeviceCount();
@@ -228,7 +234,8 @@ void AudioInit()
             a.mmio_virt = MapOrReuseAudioMmio(bar0.address, map_bytes);
         }
 
-        g_acs[g_ac_count++] = a;
+        g_acs[g_ac_count] = a;
+        __atomic_store_n(&g_ac_count, g_ac_count + 1u, __ATOMIC_RELEASE);
     }
 
     core::LogWithValue(core::LogLevel::Info, "drivers/audio", "discovered audio controllers", g_ac_count);
@@ -253,15 +260,18 @@ void AudioInit()
         core::Log(core::LogLevel::Warn, "drivers/audio", "no PCI audio controllers found (QEMU default q35 is silent)");
     }
     MaybePlayBootTone();
+    sched::MutexUnlock(&g_audio_domain_mutex);
 }
 
 ::duetos::core::Result<void> AudioShutdown()
 {
     KLOG_TRACE_SCOPE("drivers/audio", "AudioShutdown");
+    sched::MutexLock(&g_audio_domain_mutex);
     hda::Teardown();
     const u64 dropped = g_ac_count;
-    g_ac_count = 0;
+    __atomic_store_n(&g_ac_count, 0u, __ATOMIC_RELEASE);
     g_init_done = false;
+    sched::MutexUnlock(&g_audio_domain_mutex);
     arch::SerialWrite("[drivers/audio] shutdown: dropped ");
     arch::SerialWriteHex(dropped);
     arch::SerialWrite(" controller records (MMIO mappings retained)\n");
@@ -270,7 +280,7 @@ void AudioInit()
 
 u64 AudioControllerCount()
 {
-    return g_ac_count;
+    return __atomic_load_n(&g_ac_count, __ATOMIC_ACQUIRE);
 }
 
 const AudioControllerInfo& AudioController(u64 index)

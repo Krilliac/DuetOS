@@ -55,23 +55,26 @@ u64 GgttInit(const GpuInfo& g)
 {
     if (g_ready)
         return g_va_hi_idx - g_va_lo_idx;
-    if (g.vendor_id != kVendorIntel || g.mmio_virt == nullptr || !g.mmio_live || g.mmio_size < 0x400000)
+    const u64 mapped = BoundedBar0MapSize(g.vendor_id, g.mmio_size);
+    if (g.vendor_id != kVendorIntel || g.mmio_virt == nullptr || !g.mmio_live || mapped < 0x400000u ||
+        g.mmio_size > mapped)
     {
-        KLOG_WARN("drivers/gpu/intel", "GGTT: BAR0 unmapped, non-Intel, or < 4 MiB — init skipped");
+        KLOG_WARN("drivers/gpu/intel",
+                  "GGTT: BAR0 unmapped, non-Intel, < 4 MiB, or exceeds mapped window -- init skipped");
         return 0;
     }
     const ForcewakeProfile prof = IntelForcewakeProfile(g.device_id);
     if (!prof.verified_gen)
     {
-        KLOG_WARN_V("drivers/gpu/intel", "GGTT: unverified Intel device_id — init skipped", g.device_id);
+        KLOG_WARN_V("drivers/gpu/intel", "GGTT: unverified Intel device_id -- init skipped", g.device_id);
         return 0;
     }
     g_gen = prof.gen;
 
-    // PTEs occupy the upper half of BAR0 (GTTMMADR). One 8-byte PTE
-    // per 4 KiB of GPU VA.
-    g_gtt_offset = g.mmio_size / 2;
-    const u64 total_slots = (g.mmio_size - g_gtt_offset) / 8;
+    // PTEs occupy the upper half of BAR0 (GTTMMADR). Because we already verified
+    // g.mmio_size <= mapped, the entire PTE table lies within the mapped window.
+    g_gtt_offset = mapped / 2u;
+    const u64 total_slots = (mapped - g_gtt_offset) / 8u;
 
     // Allocate + scratch-fill ONLY the top 1/8 of the GVA space. The
     // firmware framebuffer + stolen memory live in the low aperture
@@ -114,22 +117,27 @@ u64 GgttInit(const GpuInfo& g)
 
 u64 GgttMapPage(const GpuInfo& g, u64 host_phys)
 {
-    if (!g_ready || g.vendor_id != kVendorIntel || g.mmio_virt == nullptr || !g.mmio_live)
+    const u64 mapped = BoundedBar0MapSize(g.vendor_id, g.mmio_size);
+    if (!g_ready || g.vendor_id != kVendorIntel || g.mmio_virt == nullptr || !g.mmio_live || g.mmio_size > mapped ||
+        g_gtt_offset > mapped || (mapped - g_gtt_offset) < 8u)
+    {
         return 0;
+    }
     if (!GgttPhysAddrSupported(host_phys, g_gen))
     {
         KLOG_WARN_V("drivers/gpu/intel", "GGTT map: phys unaligned or out of gen PA range", host_phys);
         return 0;
     }
-    if (g_next_idx >= g_va_hi_idx)
+    const u64 max_mapped_slots = (mapped - g_gtt_offset) / 8u;
+    if (g_next_idx >= g_va_hi_idx || g_next_idx >= max_mapped_slots)
     {
         KLOG_WARN("drivers/gpu/intel", "GGTT map: high window exhausted");
         return 0;
     }
     const u64 idx = g_next_idx++;
-    IntelReg64Write(g, g_gtt_offset + idx * 8,
+    IntelReg64Write(g, g_gtt_offset + idx * 8u,
                     EncodeGgttPteForGen(host_phys, g_gen, /*pat_index=*/0u, /*local_mem=*/false));
-    (void)IntelReg64(g, g_gtt_offset + idx * 8); // posting read
+    (void)IntelReg64(g, g_gtt_offset + idx * 8u); // posting read
     return idx * 0x1000ull;
 }
 
@@ -155,5 +163,18 @@ void IntelGgttSelfTest()
     KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x6754u /* 'gt' */);
     arch::SerialWrite("[gpu/intel/ggtt] selftest FAIL (PTE encode)\n");
 }
+
+#if defined(DUETOS_HOST_TEST)
+void GgttResetForTest()
+{
+    g_ready = false;
+    g_gen = IntelGpuGen::Unknown;
+    g_gtt_offset = 0u;
+    g_va_lo_idx = 0u;
+    g_va_hi_idx = 0u;
+    g_next_idx = 0u;
+    g_scratch = {};
+}
+#endif
 
 } // namespace duetos::drivers::gpu::intel

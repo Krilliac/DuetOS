@@ -533,6 +533,16 @@ extern "C" u32 duetfs_write_in_place(const Device* dev, u32, u32 offset, const v
     return kStatusOk;
 }
 
+u32 DuetFsWriteInPlaceTracked(const Device* dev, u32 mount_handle, u32 node_id, u64 generation, u32 offset,
+                              const void* src, usize src_max, usize* out_written)
+{
+    if (out_written != nullptr)
+        *out_written = 0;
+    if (DuetFsNodeGeneration(mount_handle, node_id) != generation)
+        return kStatusIo;
+    return duetfs_write_in_place(dev, node_id, offset, src, src_max, out_written);
+}
+
 u32 DuetFsSetModeTracked(const Device* dev, u32, u32, u64, u32)
 {
     if (dev == nullptr || dev->read == nullptr || dev->write == nullptr)

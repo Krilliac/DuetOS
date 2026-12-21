@@ -3,8 +3,14 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import sys
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from qemu_run_harness import launch  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,6 +38,30 @@ class QemuRunShutdownContract(unittest.TestCase):
 
     def test_honors_out_of_tree_duetos_build_dir_override(self) -> None:
         self.assertIn('BUILD_DIR="${DUETOS_BUILD_DIR:-${REPO_ROOT}/build/${PRESET}}"', self.runner)
+
+
+@unittest.skipUnless(shutil.which("bash") is not None and os.name == "posix", "needs a POSIX bash host")
+class QemuRunShutdownEndToEnd(unittest.TestCase):
+    """The argv run.sh actually hands QEMU, not just the strings in the script."""
+
+    def test_interactive_launch_keeps_no_shutdown(self) -> None:
+        res = launch(self, ["@ISO"])
+        self.assertEqual(res.proc.returncode, 0, res.proc.stderr[-3000:])
+        self.assertIsNotNone(res.argv, res.proc.stderr[-3000:])
+        self.assertIn("-no-shutdown", res.argv)
+
+    def test_smoke_iso_launch_drops_no_shutdown(self) -> None:
+        res = launch(self, [], {"DUETOS_SMOKE_ISO": "@ISO"})
+        self.assertEqual(res.proc.returncode, 0, res.proc.stderr[-3000:])
+        self.assertIsNotNone(res.argv, res.proc.stderr[-3000:])
+        self.assertNotIn("-no-shutdown", res.argv)
+
+    def test_smoke_iso_with_vfio_still_drops_no_shutdown(self) -> None:
+        res = launch(self, ["--vfio", "03:00.0"], {"DUETOS_SMOKE_ISO": "@ISO"})
+        self.assertEqual(res.proc.returncode, 0, res.proc.stderr[-3000:])
+        self.assertIsNotNone(res.argv, res.proc.stderr[-3000:])
+        self.assertNotIn("-no-shutdown", res.argv)
+        self.assertIn("vfio-pci,host=0000:03:00.0,id=vfio0", res.argv)
 
 
 if __name__ == "__main__":

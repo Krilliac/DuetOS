@@ -337,10 +337,25 @@ inline bool BitmapIsUsed(u64 frame)
     return (g_bitmap[frame >> 3] & (1u << (frame & 7))) != 0;
 }
 
+// Overflow-free ceiling page count for any 64-bit physical address (gm:s27:01).
+inline u64 FrameCountCeil(u64 bytes)
+{
+    return (bytes >> kPageSizeLog2) + (((bytes & (kPageSize - 1)) != 0) ? 1ULL : 0ULL);
+}
+
 inline void ReserveRange(u64 start_phys, u64 end_phys)
 {
+    if (end_phys <= start_phys || g_bitmap_frames == 0)
+    {
+        return;
+    }
     const u64 first = start_phys >> kPageSizeLog2;
-    const u64 last = (end_phys + kPageSize - 1) >> kPageSizeLog2;
+    if (first >= g_bitmap_frames)
+    {
+        return;
+    }
+    const u64 raw_last = FrameCountCeil(end_phys);
+    const u64 last = (raw_last > g_bitmap_frames) ? g_bitmap_frames : raw_last;
     for (u64 f = first; f < last; ++f)
     {
         BitmapMarkUsed(f);
@@ -440,6 +455,10 @@ template <typename Callback> void ForEachMmapEntry(uptr info_phys, Callback&& cb
 // should not force a multi-megabyte bitmap.
 u64 ComputeHighestUsableAddr(uptr info_phys)
 {
+    // Cap tracked physical memory to the 52-bit architectural x86-64 limit so
+    // corrupt high entries cannot wrap u64 arithmetic or size an unbounded
+    // bitmap (gm:s27:01).
+    constexpr u64 kMaxPhys52 = 1ULL << 52;
     u64 highest = 0;
     ForEachMmapEntry(info_phys,
                      [&](const MultibootMmapEntry& entry)
@@ -448,7 +467,19 @@ u64 ComputeHighestUsableAddr(uptr info_phys)
                          {
                              return;
                          }
-                         const u64 top = entry.base_addr + entry.length;
+                         if (entry.length == 0 || entry.length > (~0ULL - entry.base_addr))
+                         {
+                             return;
+                         }
+                         if (entry.base_addr >= kMaxPhys52)
+                         {
+                             return;
+                         }
+                         u64 top = entry.base_addr + entry.length;
+                         if (top > kMaxPhys52)
+                         {
+                             top = kMaxPhys52;
+                         }
                          if (top > highest)
                          {
                              highest = top;
@@ -573,24 +604,32 @@ u64 FindBitmapHome(uptr info_phys, u64 info_size, u64 bitmap_bytes, const FrameA
                          {
                              return;
                          }
+                         if (entry.length == 0 || entry.length > (~0ULL - entry.base_addr))
+                         {
+                             return;
+                         }
 
                          u64 start = entry.base_addr;
                          u64 end = entry.base_addr + entry.length;
 
+                         // Clamp to identity-mapped range BEFORE rounding start
+                         // up so high-base entries near UINT64_MAX cannot wrap
+                         // `(start + kPageSize - 1)` back to 0 (gm:s27:01).
+                         if (end > identity_limit)
+                         {
+                             end = identity_limit;
+                         }
                          // Must start after the kernel image (and slid ranges on UEFI).
                          if (start < floor)
                          {
                              start = floor;
                          }
-                         // Align to page boundary.
-                         start = (start + kPageSize - 1) & ~(kPageSize - 1);
-
-                         // Clamp to identity-mapped range — we can't write the bitmap at an
-                         // address we haven't mapped. Extending the map is a separate commit.
-                         if (end > identity_limit)
+                         if (start >= end)
                          {
-                             end = identity_limit;
+                             return;
                          }
+                         // Align to page boundary (safe: start < end <= 1 GiB).
+                         start = (start + kPageSize - 1) & ~(kPageSize - 1);
 
                          // Avoid overlapping mb_info, UEFI reserved page tables/boot_info,
                          // or slid kernel/blob ranges even when uefi_reserved sits high in RAM.
@@ -607,6 +646,11 @@ u64 FindBitmapHome(uptr info_phys, u64 info_size, u64 bitmap_bytes, const FrameA
                                  }
                                  if (start < avoids[i].end && cand_end > avoids[i].base)
                                  {
+                                     if (avoids[i].end >= end)
+                                     {
+                                         start = end;
+                                         break;
+                                     }
                                      start = (avoids[i].end + kPageSize - 1) & ~(kPageSize - 1);
                                      adjusted = true;
                                      break;
@@ -620,6 +664,31 @@ u64 FindBitmapHome(uptr info_phys, u64 info_size, u64 bitmap_bytes, const FrameA
                          }
                      });
     return chosen;
+}
+
+void FreeAvailableMmapEntry(const MultibootMmapEntry& entry)
+{
+    if (entry.type != kMmapTypeAvailable || entry.length == 0)
+    {
+        return;
+    }
+    if (entry.length > (~0ULL - entry.base_addr))
+    {
+        return;
+    }
+
+    // Overflow-free page bounds clamped to the bitmap ceiling (gm:s27:01).
+    const u64 first = FrameCountCeil(entry.base_addr);
+    const u64 end = entry.base_addr + entry.length;
+    u64 last = end >> kPageSizeLog2;
+    if (last > g_bitmap_frames)
+    {
+        last = g_bitmap_frames;
+    }
+    for (u64 f = first; f < last; ++f)
+    {
+        BitmapMarkFree(f);
+    }
 }
 
 } // namespace
@@ -683,8 +752,8 @@ void FrameAllocatorInit(uptr multiboot_info_phys, const FrameAllocatorBootLayout
         PanicFrame("Multiboot2 info has no memory map");
     }
 
-    g_bitmap_frames = (highest + kPageSize - 1) >> kPageSizeLog2;
-    g_bitmap_bytes = (g_bitmap_frames + 7) >> 3;
+    g_bitmap_frames = FrameCountCeil(highest);
+    g_bitmap_bytes = (g_bitmap_frames >> 3) + (((g_bitmap_frames & 7ULL) != 0) ? 1ULL : 0ULL);
 
     // Clamp the allocation ceiling to the direct map. A box with more
     // than 1 GiB of RAM (every non-trivial VirtualBox/VMware VM, real
@@ -761,21 +830,7 @@ void FrameAllocatorInit(uptr multiboot_info_phys, const FrameAllocatorBootLayout
     g_total_frames = g_bitmap_frames;
     g_free_count = 0;
 
-    ForEachMmapEntry(multiboot_info_phys,
-                     [&](const MultibootMmapEntry& entry)
-                     {
-                         if (entry.type != kMmapTypeAvailable)
-                         {
-                             return;
-                         }
-
-                         const u64 first = (entry.base_addr + kPageSize - 1) >> kPageSizeLog2;
-                         const u64 last = (entry.base_addr + entry.length) >> kPageSizeLog2;
-                         for (u64 f = first; f < last; ++f)
-                         {
-                             BitmapMarkFree(f);
-                         }
-                     });
+    ForEachMmapEntry(multiboot_info_phys, [&](const MultibootMmapEntry& entry) { FreeAvailableMmapEntry(entry); });
 
     // Low 1 MiB hosts BIOS structures, video memory, and real-mode IVT.
     // Even if Multiboot2 claimed it's "available", we never allocate from
@@ -1150,12 +1205,14 @@ void FrameAllocatorBuildNumaRanges()
         acpi::srat::MemoryRange r{};
         if (!acpi::srat::SratMemoryRange(i, &r))
             continue;
-        if (!r.enabled || r.length == 0)
+        if (!r.enabled || r.length == 0 || r.length > (~0ULL - r.base))
             continue;
         if (r.node >= acpi::srat::kMaxNumaNodes)
             continue;
         const u64 lo = r.base >> kPageSizeLog2;
-        const u64 hi = (r.base + r.length + kPageSize - 1) >> kPageSizeLog2;
+        const u64 hi = FrameCountCeil(r.base + r.length);
+        if (hi <= lo)
+            continue;
         u64& cur_lo = g_node_start_frame[r.node];
         u64& cur_hi = g_node_end_frame[r.node];
         if (cur_hi == 0)

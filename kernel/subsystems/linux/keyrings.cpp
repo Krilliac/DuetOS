@@ -398,6 +398,7 @@ i64 DoKeyctl(u64 op, u64 a2, u64 a3, u64 a4, u64 /*a5*/)
         u8 staged[kKeyPayloadCap]{};
         u32 payload_len = 0;
         bool found = false;
+        bool denied_logon = false;
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_keyring_lock);
         ProcKeyring* k = FindKeyringLocked(pid);
         if (k != nullptr)
@@ -407,6 +408,13 @@ i64 DoKeyctl(u64 op, u64 a2, u64 a3, u64 a4, u64 /*a5*/)
                 if (k->slots[i].in_use && k->slots[i].id == id)
                 {
                     const KeyEntry& e = k->slots[i];
+                    // Linux "logon" keys are write-only from userspace:
+                    // KEYCTL_READ must never disclose their payload (gm:s40:04).
+                    if (TypeEqual(e.type, "logon"))
+                    {
+                        denied_logon = true;
+                        break;
+                    }
                     payload_len = (e.payload_len <= kKeyPayloadCap) ? e.payload_len : kKeyPayloadCap;
                     for (u32 j = 0; j < payload_len; ++j)
                         staged[j] = e.payload[j];
@@ -416,6 +424,8 @@ i64 DoKeyctl(u64 op, u64 a2, u64 a3, u64 a4, u64 /*a5*/)
             }
         }
         sync::SpinLockRelease(g_keyring_lock, flags);
+        if (denied_logon)
+            return kEACCES;
         if (!found)
             return -126;
         const u64 to_copy = (payload_len < buflen) ? payload_len : buflen;

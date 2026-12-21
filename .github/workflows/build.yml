@@ -1398,6 +1398,7 @@ jobs:
           - usb-msc-smoke.sh
           - usb-msc-early-unplug-smoke.sh
           - xhci-restart-smoke.sh
+          - usb-audio-isoch-smoke.sh
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/build-cache

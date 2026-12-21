@@ -1,0 +1,351 @@
+/* Deep Pass FIX-dp-win32-libs (gm:s62:00):
+ * Verifies all 7 PE32 ntdll_32!Nt*Key wrappers against the exact kernel
+ * SYS_REGISTRY (130) register and buffer-width ABI in
+ * kernel/subsystems/win32/registry.cpp. */
+#include "w2a_c_check.h"
+
+#include <stdint.h>
+#include <stdlib.h>
+
+#define DUETOS_NTDLL32_HOST_TEST 1
+
+static int g_reg_bad_abi = 0;
+static int g_set_seen = 0;
+static char g_set_name[64];
+static unsigned int g_set_type = 0;
+static unsigned int g_set_size = 0;
+static unsigned char g_set_data[64];
+static char g_last_open_path[128];
+static unsigned long long g_last_open_parent = 0;
+static unsigned int g_mock_query_type = 1u; /* REG_SZ */
+static unsigned int g_mock_query_size = 3u;
+static unsigned char g_mock_query_data[320];
+static unsigned int g_mock_enum_dsize = 4u;
+
+static int mock_sys_registry(int nargs, unsigned long long op, unsigned long long a1, unsigned long long a2,
+                             unsigned long long a3, unsigned long long a4, unsigned long long a5)
+{
+    switch (op)
+    {
+    case 1u: /* kOpOpenKey: rsi=parent, rdx=path, r10=&u64_out */
+        if (nargs < 4 || a2 == 0ULL || a3 == 0ULL)
+        {
+            ++g_reg_bad_abi;
+            return (int)0xC000000Du; /* STATUS_INVALID_PARAMETER */
+        }
+        g_last_open_parent = a1;
+        strncpy(g_last_open_path, (const char*)a2, sizeof(g_last_open_path) - 1u);
+        g_last_open_path[sizeof(g_last_open_path) - 1u] = '\0';
+        {
+            uint64_t h = 0x00000605ULL;
+            memcpy((void*)a3, &h, sizeof(h));
+        }
+        return 0;
+
+    case 10u: /* kOpCreateKey: rsi=parent, rdx=path, r10=&u64_out, r8=&u32_disp */
+        if (nargs < 4 || a2 == 0ULL || a3 == 0ULL)
+        {
+            ++g_reg_bad_abi;
+            return (int)0xC000000Du;
+        }
+        {
+            uint64_t h = 0x00000606ULL;
+            memcpy((void*)a3, &h, sizeof(h));
+            if (nargs >= 5 && a4 != 0ULL)
+            {
+                uint32_t disp = 1u; /* REG_CREATED_NEW_KEY */
+                memcpy((void*)a4, &disp, sizeof(disp));
+            }
+        }
+        return 0;
+
+    case 3u: /* kOpQueryValue: rsi=key, rdx=name, r10=buf, r8=cap, r9=&u32[2]{type,size} */
+        if (nargs < 6 || a2 == 0ULL || a5 == 0ULL)
+        {
+            ++g_reg_bad_abi;
+            return (int)0xC000000Du;
+        }
+        {
+            uint32_t packed[2] = {g_mock_query_type, g_mock_query_size};
+            memcpy((void*)a5, packed, sizeof(packed));
+            if (a3 == 0ULL)
+                return 0; /* kernel DoQueryValue size-only query */
+            if (a4 < (unsigned long long)g_mock_query_size)
+                return (int)0xC0000023u; /* STATUS_BUFFER_TOO_SMALL (kernel registry.cpp:1543) */
+            if (g_mock_query_size <= sizeof(g_mock_query_data))
+                memcpy((void*)a3, g_mock_query_data, g_mock_query_size);
+        }
+        return 0;
+
+    case 4u: /* kOpSetValue: rsi=key, rdx=name, r10=data, r8=size, r9=type */
+        if (nargs < 6 || a2 == 0ULL)
+        {
+            ++g_reg_bad_abi;
+            return (int)0xC000000Du;
+        }
+        ++g_set_seen;
+        strncpy(g_set_name, (const char*)a2, sizeof(g_set_name) - 1u);
+        g_set_name[sizeof(g_set_name) - 1u] = '\0';
+        g_set_size = (unsigned int)a4;
+        g_set_type = (unsigned int)a5;
+        if (a3 != 0ULL && g_set_size <= sizeof(g_set_data))
+            memcpy(g_set_data, (const void*)a3, g_set_size);
+        return 0;
+
+    case 8u: /* kOpQueryKey: rsi=key, rdx=out_va (40B = 5 u64s), r10=buf_cap */
+        if (nargs < 4 || a2 == 0ULL || a3 < 40ULL)
+        {
+            ++g_reg_bad_abi;
+            return (int)0xC0000023u; /* STATUS_BUFFER_TOO_SMALL */
+        }
+        {
+            /* Exact kernel layout: [0]=subkeys, [1]=values, [2]=max_subkey,
+             * [3]=max_val_name, [4]=max_val_data. */
+            uint64_t out[5] = {7ULL, 11ULL, 13ULL, 17ULL, 19ULL};
+            memcpy((void*)a2, out, sizeof(out));
+        }
+        return 0;
+
+    case 9u: /* kOpEnumerateKey: rsi=key, rdx=idx, r10=stage, r8=cap (>=32) */
+        if (nargs < 5 || a3 == 0ULL || a4 < 40ULL)
+        {
+            ++g_reg_bad_abi;
+            return (int)0xC000000Du;
+        }
+        if (a2 != 0ULL)
+            return (int)0x8000001Au; /* STATUS_NO_MORE_ENTRIES */
+        {
+            unsigned char* b = (unsigned char*)a3;
+            memset(b, 0, (size_t)a4);
+            uint32_t idx = 0u;
+            uint64_t lw = 0x1122334455667788ULL;
+            uint32_t nchars = 4u;
+            memcpy(b + 0, &idx, 4u);
+            memcpy(b + 8, &lw, 8u);
+            memcpy(b + 16, &nchars, 4u);
+            memcpy(b + 32, "SubA", 5u);
+        }
+        return 0;
+
+    case 7u: /* kOpEnumerateValue: rsi=key, rdx=idx, r10=stage, r8=cap (>=32) */
+        if (nargs < 5 || a3 == 0ULL || a4 < 40ULL)
+        {
+            ++g_reg_bad_abi;
+            return (int)0xC000000Du;
+        }
+        if (a2 != 0ULL)
+            return (int)0x8000001Au;
+        {
+            unsigned char* b = (unsigned char*)a3;
+            memset(b, 0, (size_t)a4);
+            uint32_t idx = 0u;
+            uint32_t vtype = 4u; /* REG_DWORD */
+            uint32_t dsize = g_mock_enum_dsize;
+            uint32_t nchars = 4u;
+            memcpy(b + 0, &idx, 4u);
+            memcpy(b + 4, &vtype, 4u);
+            memcpy(b + 8, &dsize, 4u);
+            memcpy(b + 12, &nchars, 4u);
+            memcpy(b + 32, "ValX", 5u);
+        }
+        return 0;
+
+    case 11u: /* kOpDeleteKey: rsi=handle, rdx=0 */
+        return 0;
+
+    default:
+        ++g_reg_bad_abi;
+        return (int)0xC000000Du;
+    }
+}
+
+static int duet_syscall0(unsigned nr)
+{
+    (void)nr;
+    return 0;
+}
+static int duet_syscall1(unsigned nr, unsigned long long a1)
+{
+    (void)nr;
+    (void)a1;
+    return 0;
+}
+static int duet_syscall2(unsigned nr, unsigned long long a1, unsigned long long a2)
+{
+    if (nr == 130u)
+        return mock_sys_registry(2, a1, a2, 0, 0, 0, 0);
+    return 0;
+}
+static int duet_syscall3(unsigned nr, unsigned long long a1, unsigned long long a2, unsigned long long a3)
+{
+    if (nr == 130u)
+        return mock_sys_registry(3, a1, a2, a3, 0, 0, 0);
+    return 0;
+}
+static int duet_syscall4(unsigned nr, unsigned long long a1, unsigned long long a2, unsigned long long a3,
+                         unsigned long long a4)
+{
+    if (nr == 130u)
+        return mock_sys_registry(4, a1, a2, a3, a4, 0, 0);
+    return 0;
+}
+static int duet_syscall5(unsigned nr, unsigned long long a1, unsigned long long a2, unsigned long long a3,
+                         unsigned long long a4, unsigned long long a5)
+{
+    if (nr == 130u)
+        return mock_sys_registry(5, a1, a2, a3, a4, a5, 0);
+    return 0;
+}
+static int duet_syscall6(unsigned nr, unsigned long long a1, unsigned long long a2, unsigned long long a3,
+                         unsigned long long a4, unsigned long long a5, unsigned long long a6)
+{
+    if (nr == 130u)
+        return mock_sys_registry(6, a1, a2, a3, a4, a5, a6);
+    return 0;
+}
+
+#define __declspec(x)
+#define __stdcall
+#include "../../userland/libs/ntdll_32/ntdll_32.c"
+#undef __stdcall
+#undef __declspec
+
+static void test_ntdll32_registry_abi(void)
+{
+    g_reg_bad_abi = 0;
+    g_mock_query_type = 1u; /* REG_SZ */
+    g_mock_query_size = 3u;
+    memset(g_mock_query_data, 0, sizeof(g_mock_query_data));
+    memcpy(g_mock_query_data, "ok", 3u);
+    g_mock_enum_dsize = 4u;
+
+    /* 1. NtOpenKey with \Registry\Machine\Software\App */
+    static WCHAR kPath[] = {'\\', 'R', 'e', 'g', 'i', 's',  't', 'r', 'y', '\\', 'M', 'a',
+                            'c',  'h', 'i', 'n', 'e', '\\', 'S', 'o', 'f', 't',  0};
+    UNICODE_STRING32 us = {(WORD)(22u * 2u), (WORD)sizeof(kPath), kPath};
+    OBJECT_ATTRIBUTES32 oa;
+    memset(&oa, 0, sizeof(oa));
+    oa.ObjectName = &us;
+    HANDLE hk = (HANDLE)0;
+    W2A_EXPECT(NtOpenKey(&hk, 0x20019u, &oa) == STATUS_SUCCESS);
+    W2A_EXPECT((unsigned long long)hk == 0x605ULL);
+    W2A_EXPECT(g_last_open_parent == 0x80000002ULL);
+    W2A_EXPECT(strcmp(g_last_open_path, "Soft") == 0);
+
+    /* 2. NtCreateKey with Disposition */
+    HANDLE hc = (HANDLE)0;
+    ULONG disp = 0u;
+    W2A_EXPECT(NtCreateKey(&hc, 0xF003Fu, &oa, 0u, (UNICODE_STRING32*)0, 0u, &disp) == STATUS_SUCCESS);
+    W2A_EXPECT((unsigned long long)hc == 0x606ULL);
+    W2A_EXPECT(disp == 1u);
+
+    /* 3. NtSetValueKey (must pass 6 register args, not pointer to local struct!) */
+    static WCHAR kVal[] = {'V', 'a', 'l', 'X', 0};
+    UNICODE_STRING32 uv = {8u, 10u, kVal};
+    unsigned int dw = 0x12345678u;
+    g_set_seen = 0;
+    W2A_EXPECT(NtSetValueKey(hk, &uv, 0u, 4u, &dw, 4u) == STATUS_SUCCESS);
+    W2A_EXPECT(g_set_seen == 1);
+    W2A_EXPECT(strcmp(g_set_name, "ValX") == 0 && g_set_type == 4u && g_set_size == 4u);
+    W2A_EXPECT(memcmp(g_set_data, &dw, 4u) == 0);
+
+    /* 4. NtQueryValueKey: valid query must populate packed type+size safely without stack OOB. */
+    unsigned char qbuf[128];
+    ULONG rlen = 0u;
+    memset(qbuf, 0, sizeof(qbuf));
+    W2A_EXPECT(NtQueryValueKey(hk, &uv, 2u /* KeyValuePartialInformation */, qbuf, sizeof(qbuf), &rlen) ==
+               STATUS_SUCCESS);
+    {
+        const ULONG* h = (const ULONG*)qbuf;
+        W2A_EXPECT(h[1] == 1u /* REG_SZ */);
+        W2A_EXPECT(h[2] == 3u);
+        W2A_EXPECT(memcmp(qbuf + 12, "ok", 3u) == 0);
+    }
+
+    /* 5. NtQueryKey: must pass buf_cap >= 40 and decode [1]=values, [2]=max_subkey */
+    ULONG kinfo[16];
+    memset(kinfo, 0, sizeof(kinfo));
+    rlen = 0u;
+    W2A_EXPECT(NtQueryKey(hk, 2u /* KeyFullInformation */, kinfo, sizeof(kinfo), &rlen) == STATUS_SUCCESS);
+    W2A_EXPECT(kinfo[5] == 7u);   /* SubKeys */
+    W2A_EXPECT(kinfo[6] == 26u);  /* MaxNameLen = 13 * 2 */
+    W2A_EXPECT(kinfo[8] == 11u);  /* Values */
+    W2A_EXPECT(kinfo[9] == 34u);  /* MaxValueNameLen = 17 * 2 */
+    W2A_EXPECT(kinfo[10] == 19u); /* MaxValueDataLen */
+
+    /* 6. NtEnumerateKey: must parse 32-byte kernel stage header + name at +32 */
+    unsigned char ekbuf[128];
+    memset(ekbuf, 0, sizeof(ekbuf));
+    rlen = 0u;
+    W2A_EXPECT(NtEnumerateKey(hk, 0u, 0u /* KeyBasicInformation */, ekbuf, sizeof(ekbuf), &rlen) == STATUS_SUCCESS);
+    W2A_EXPECT(*(ULONG*)(ekbuf + 12) == 8u); /* 4 WCHARs */
+    {
+        const WCHAR* wn = (const WCHAR*)(ekbuf + 16);
+        W2A_EXPECT(wn[0] == 'S' && wn[1] == 'u' && wn[2] == 'b' && wn[3] == 'A');
+    }
+
+    /* 7. NtEnumerateValueKey: must use 5-arg register ABI and parse stage header */
+    unsigned char evbuf[128];
+    memset(evbuf, 0, sizeof(evbuf));
+    rlen = 0u;
+    W2A_EXPECT(NtEnumerateValueKey(hk, 0u, 0u /* KeyValueBasicInformation */, evbuf, sizeof(evbuf), &rlen) ==
+               STATUS_SUCCESS);
+    {
+        const ULONG* eh = (const ULONG*)evbuf;
+        W2A_EXPECT(eh[1] == 4u /* REG_DWORD */);
+        W2A_EXPECT(eh[2] == 8u /* 4 WCHARs */);
+        const WCHAR* wn = (const WCHAR*)(evbuf + 12);
+        W2A_EXPECT(wn[0] == 'V' && wn[1] == 'a' && wn[2] == 'l' && wn[3] == 'X');
+    }
+
+    /* 8. NULL ValueName->Buffer with Length > 0 must fail closed, not dereference NULL. */
+    UNICODE_STRING32 ubad = {4u, 4u, (WCHAR*)0};
+    W2A_EXPECT(NtQueryValueKey(hk, &ubad, 2u, qbuf, sizeof(qbuf), &rlen) == STATUS_INVALID_PARAMETER);
+
+    /* 9. NtQueryValueKey size query on >256-byte value: kernel returns STATUS_BUFFER_TOO_SMALL
+     * (0xC0000023) with packed={type, 300}; NtQueryValueKey must still populate *ResultLen. */
+    g_mock_query_type = 3u; /* REG_BINARY */
+    g_mock_query_size = 300u;
+    memset(g_mock_query_data, 0xAB, 300u);
+    rlen = 0xDEADBEEFu;
+    W2A_EXPECT(NtQueryValueKey(hk, &uv, 2u /* KeyValuePartialInformation */, (void*)0, 0u, &rlen) ==
+               STATUS_BUFFER_TOO_SMALL);
+    W2A_EXPECT(rlen == 12u + 300u);
+    rlen = 0xDEADBEEFu;
+    W2A_EXPECT(NtQueryValueKey(hk, &uv, 1u /* KeyValueFullInformation */, (void*)0, 0u, &rlen) ==
+               STATUS_BUFFER_TOO_SMALL);
+    W2A_EXPECT(rlen == ((20u + 8u + 3u) & ~3u) + 300u);
+
+    /* 10. NtEnumerateValueKey (KeyValueFullInformation) TOCTOU value growth:
+     * kOpEnumerateValue reports dsize=4, then kOpQueryValue returns live packed[1]=32.
+     * Caller passes an exact-sized heap buffer for dsize=4 (data_off + 4). Under ASan,
+     * copying 32 bytes overflows the heap buffer; fix must reject with STATUS_BUFFER_TOO_SMALL,
+     * update *ResultLen to data_off + 32, and perform zero OOB writes. */
+    g_mock_enum_dsize = 4u;
+    g_mock_query_type = 3u; /* REG_BINARY */
+    g_mock_query_size = 32u;
+    memset(g_mock_query_data, 0x5Au, 32u);
+    {
+        const ULONG data_off = (20u + 8u + 3u) & ~3u; /* 28 */
+        const ULONG tight_len = data_off + 4u;
+        unsigned char* tight_buf = (unsigned char*)malloc(tight_len);
+        W2A_EXPECT(tight_buf != (unsigned char*)0);
+        if (tight_buf)
+        {
+            memset(tight_buf, 0xCC, tight_len);
+            rlen = 0u;
+            W2A_EXPECT(NtEnumerateValueKey(hk, 0u, 1u /* KeyValueFullInformation */, tight_buf, tight_len, &rlen) ==
+                       STATUS_BUFFER_TOO_SMALL);
+            W2A_EXPECT(rlen == data_off + 32u);
+            free(tight_buf);
+        }
+    }
+
+    W2A_EXPECT(g_reg_bad_abi == 0);
+}
+
+int main(void)
+{
+    test_ntdll32_registry_abi();
+    return w2a_finish("dp_win32_ntdll_32");
+}

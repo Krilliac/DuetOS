@@ -65,6 +65,7 @@ constexpr u32 kStDriverOk = 4;
 constexpr u32 kStFeaturesOk = 8;
 
 constexpr u32 kFeatureVersion1Hi = 1u << 0; // feature bit 32 (VIRTIO_F_VERSION_1)
+constexpr u32 kBlkFeatureRo = 1u << 5;      // VIRTIO_BLK_F_RO (read-only block device)
 constexpr u32 kNetFeatureMac = 1u << 5;     // VIRTIO_NET_F_MAC
 
 constexpr u16 kDescNext = 1;
@@ -417,6 +418,32 @@ struct BlkBatchStats
 
 Device g_blk{};
 u32 g_blk_requests = 0;
+bool g_blk_ro_bootarg = false;
+
+bool BlkBootargsHas(const char* args, const char* word)
+{
+    if (args == nullptr || word == nullptr)
+    {
+        return false;
+    }
+    for (const char* p = args; *p != '\0'; ++p)
+    {
+        if (p != args && p[-1] != ' ')
+        {
+            continue;
+        }
+        u32 i = 0;
+        while (word[i] != '\0' && p[i] == word[i])
+        {
+            ++i;
+        }
+        if (word[i] == '\0' && (p[i] == '\0' || p[i] == ' '))
+        {
+            return true;
+        }
+    }
+    return false;
+}
 
 bool BlkBatchIrqObserved(u64 irqs0, u16 start_used)
 {
@@ -617,7 +644,23 @@ bool Sector0Ok(const u8* s)
             return false;
         }
     }
+    // Require zero padding across the rest of the 512-byte sector (including
+    // the MBR partition table region 446..509) so no real MBR/GPT/BPB volume
+    // can ever be misidentified as the disposable QEMU smoke-test disk.
+    for (u32 i = static_cast<u32>(sizeof(kSector0Magic) - 1); i < 510u; ++i)
+    {
+        if (s[i] != 0u)
+        {
+            return false;
+        }
+    }
     return s[510] == 0x55 && s[511] == 0xAA;
+}
+
+bool BlkWriteSelfTestAllowed(bool ok0, u32 offered_features, u64 capacity_sectors, bool bootargs_ro)
+{
+    constexpr u64 kMinWriteTestSectors = 16u + 8u * kBlkMaxSectors; // LBA 16..79 -> 80 sectors
+    return ok0 && (offered_features & kBlkFeatureRo) == 0u && capacity_sectors >= kMinWriteTestSectors && !bootargs_ro;
 }
 
 bool ProbeBlk(const Transport& t)
@@ -674,6 +717,27 @@ bool ProbeBlk(const Transport& t)
         // still own (VIRTIO 1.2 §3.3); reset the device to quiesce DMA.
         W32(g_blk.t, reg::kStatus, 0);
         return false;
+    }
+
+    // Never issue destructive LBA 8-79 writes unless sector 0 matches the full
+    // 512-byte disposable smoke disk identity, the device is writable
+    // (VIRTIO_BLK_F_RO clear), capacity covers LBAs 0..79, and bootargs do not
+    // request read-only probing (duetos.blk_ro).
+    if (!BlkWriteSelfTestAllowed(ok0, offered, capacity, g_blk_ro_bootarg))
+    {
+        {
+            arch::SerialLineGuard line;
+            ConsoleWrite("[virtio-blk] read-only probe: skipping destructive LBA 8-79 writes (ok0=");
+            ConsoleWriteDec(ok0 ? 1u : 0u);
+            ConsoleWrite(", ro=");
+            ConsoleWriteDec((offered & kBlkFeatureRo) != 0u ? 1u : 0u);
+            ConsoleWrite(", capacity=");
+            ConsoleWriteDec(capacity);
+            ConsoleWrite(", bootarg_ro=");
+            ConsoleWriteDec(g_blk_ro_bootarg ? 1u : 0u);
+            ConsoleWrite(")\n");
+        }
+        return st == kBlkStatusOk && g_blk.timeouts == 0 && !g_blk.ring_poisoned && ok0;
     }
 
     // 2. Write 8 sectors at LBA 8, read them back; 3. read LBA 0-7 in one
@@ -1555,6 +1619,7 @@ VirtioReport VirtioProbeAll(const PlatformInfo& info)
     ConsoleWrite(" net=");
     ConsoleWriteDec(r.net_found);
     ConsoleWrite("\n");
+    g_blk_ro_bootarg = BlkBootargsHas(info.bootargs, "duetos.blk_ro");
     r.blk_ok = r.blk_found != 0 && ProbeBlk(blk);
     r.net_ok = r.net_found != 0 && ProbeNet(net);
     return r;

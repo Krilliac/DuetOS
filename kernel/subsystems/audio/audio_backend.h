@@ -533,28 +533,15 @@ constexpr duetos::u32 CaptureRingRead(AudioCaptureRingState* st, const duetos::i
     return to_read;
 }
 
-/// Bring the backend up: locate the first HDA controller, allocate
-/// the BDL + buffer pages, arm the stream, configure the codec
-/// output path. Idempotent (re-init clears state and re-runs).
-/// Stream descriptor's RUN bit is LEFT AT 0; call `Start()` once
-/// the buffer has been populated.
+/// Bring the backend up: open a playback `HdaPcm` stream (period-structured
+/// BDL with IOC interrupts and IOMMU-scoped DMA ring, `allow_unrouted=true`),
+/// register the HDMI hotplug device-change callback, and bring up capture
+/// best-effort. Idempotent (re-init tears down and re-runs). Stream RUN stays
+/// 0 until `Start()` is called.
 ///
-/// Returns `NotReady` if no HDA controller is registered or the
-/// HDA driver hasn't been brought up; `Busy` if the HdaPcm layer
-/// (drivers/audio/hda_pcm.h) currently owns the codec output route
-/// (hda::HdaClaimRoute; CaptureInit does the same for the input route
-/// and Shutdown / CaptureShutdown release after the SD halts);
-/// `OutOfMemory` if the DMA allocation fails; `InvalidArgument` from
-/// the underlying HDA arm path if the controller advertises no output
-/// streams.
-///
-/// GAP (review W3): this backend still programs its own BDL / ring /
-/// stream descriptor instead of running on the HdaPcm layer's
-/// period-structured ring (IOC-driven service, underrun zero-fill).
-/// Porting it means replacing the cursor-table mixer's direct ring
-/// writes, StreamPos() / LPIB consumers, the HDMI re-route path and the
-/// capture ring with HdaPcm handles; until then the two are kept apart
-/// by route arbitration only.
+/// Returns `NotReady` if the HDA driver hasn't been brought up; `Busy` if
+/// another HdaPcm client currently owns the playback stream; `OutOfMemory` if
+/// DMA allocation fails; `NoDevice` if the controller has no output SDs.
 ::duetos::core::Result<void> Init();
 
 /// True iff Init configured an audible DAC→pin codec path. When
@@ -816,6 +803,13 @@ struct AudioEndpointCaps
 /// device is currently attached; selecting `HdaHdmi` fails if no HDMI/DP pin
 /// has valid PD+ELDV.
 bool AudioSetOutputBackend(AudioOutputBackend backend);
+
+/// Re-evaluate the active output backend after a hotplug or unplug event
+/// (registered with `hda::HdaSetHdmiHotplugCallback` during `Init()`).
+/// Invokes `AudioSetOutputBackend()` to fall back when the selected backend
+/// becomes unavailable or to select HDMI/DP / USB Audio when analog HDA is
+/// unrouted.
+void AudioOnOutputDeviceChange();
 
 /// Effective currently-active output backend (reflects automatic fallback
 /// to `Hda` if a selected USB Audio or HDMI/DP sink is hot-unplugged).

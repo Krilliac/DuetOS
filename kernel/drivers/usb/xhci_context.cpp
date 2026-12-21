@@ -129,4 +129,36 @@ void BuildConfigureEndpointInputContext(void* input_ctx_virt, u32 ctx_bytes, u8 
     ep[4] = (new_mps & 0xFFFFu) | (new_mps << 16);
 }
 
+void BuildDropEndpointInputContext(void* input_ctx_virt, u32 ctx_bytes, u8 port_num, u8 speed, u8 drop_dci,
+                                   u8 ctx_entries_high_water)
+{
+    if (input_ctx_virt == nullptr || ctx_bytes < 32u || drop_dci < 2u || drop_dci > 31u)
+        return;
+    auto* base = static_cast<volatile u8*>(input_ctx_virt);
+    // Clear Input Control Context completely so no stale Add/Drop flags survive.
+    for (u32 i = 0u; i < ctx_bytes; ++i)
+        base[i] = 0u;
+
+    volatile u32* icc = reinterpret_cast<volatile u32*>(base + 0u * ctx_bytes);
+    icc[0] = 1u << drop_dci; // Drop Context flag D[drop_dci]
+    icc[1] = 1u << 0;        // Add Context flag A0 (Slot Context)
+
+    u32 ctx_entries = ctx_entries_high_water;
+    if (ctx_entries < 1u)
+        ctx_entries = 1u;
+    volatile u32* slot = reinterpret_cast<volatile u32*>(base + 1u * ctx_bytes);
+    // Preserve any hub route string in DW0[19:0] and root port in DW1[23:16] if already set.
+    slot[0] = (slot[0] & 0x000FFFFFu) | (static_cast<u32>(speed & 0x0Fu) << 20u) | (ctx_entries << 27u);
+    if ((slot[1] & 0x00FF0000u) == 0u)
+        slot[1] = static_cast<u32>(port_num) << 16u;
+}
+
+void ClearDropEndpointFlags(void* input_ctx_virt)
+{
+    if (input_ctx_virt == nullptr)
+        return;
+    auto* icc = static_cast<volatile u32*>(input_ctx_virt);
+    icc[0] = 0u;
+}
+
 } // namespace duetos::drivers::usb::xhci::internal

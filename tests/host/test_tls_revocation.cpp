@@ -999,6 +999,11 @@ bool CaptureStaple(const u8* der, u32 len, void* ctx)
     return s->verdict;
 }
 
+bool AcceptTestCert(const u8*, u32, const char*, void*)
+{
+    return true;
+}
+
 // Drive a TLS 1.2 Connection with a scripted server flight. Returns the
 // connection state after the feed.
 State Feed12(bool offered, const Bytes& flight, StapleCapture* cap, const char** err)
@@ -1008,9 +1013,14 @@ State Feed12(bool offered, const Bytes& flight, StapleCapture* cap, const char**
     u8 pms[kPreMasterSecretBytes] = {0x03, 0x03};
     static u8 out[16384];
     EXPECT_TRUE(ConnectionStart(&c, random, pms, "revoke.test", out, sizeof(out)) > 0);
+    c.cert_verify_cb = AcceptTestCert;
+    c.cert_verify_ctx = nullptr;
     c.status_request_offered = offered;
-    c.ocsp_staple_cb = CaptureStaple;
-    c.ocsp_staple_ctx = cap;
+    if (cap != nullptr)
+    {
+        c.ocsp_staple_cb = CaptureStaple;
+        c.ocsp_staple_ctx = cap;
+    }
     (void)ConnectionFeed(&c, flight.data(), static_cast<u32>(flight.size()), out, sizeof(out), NonZeroByte);
     *err = c.err;
     return c.state;
@@ -1045,6 +1055,16 @@ void TestTls12CertificateStatus()
         payload.insert(payload.end(), cert.begin(), cert.end());
         payload.insert(payload.end(), cs.begin(), cs.end());
         EXPECT_EQ(Feed12(true, Record(payload), &cap, &err), State::Failed);
+    }
+    // Offered + acked + Certificate + CertificateStatus with null ocsp_staple_cb
+    // fails closed rather than silently skipping staple verification (gm:s31:00).
+    {
+        Bytes payload = ServerHello12(ack, true);
+        const Bytes cert = Certificate12();
+        const Bytes cs = CertStatus12(k_resp_good_ca, L(k_resp_good_ca));
+        payload.insert(payload.end(), cert.begin(), cert.end());
+        payload.insert(payload.end(), cs.begin(), cs.end());
+        EXPECT_EQ(Feed12(true, Record(payload), nullptr, &err), State::Failed);
     }
     // Not offered: unsolicited CertificateStatus is fatal.
     {

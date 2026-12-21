@@ -29,6 +29,7 @@ typedef unsigned short wchar_t16;
 #define WHTTP_HEADERS_NUL_TERMINATED 0xFFFFFFFFu /* (DWORD)-1L header length */
 
 #define WHTTP_ERROR_INVALID_HANDLE 6u
+#define WHTTP_ERROR_INVALID_PARAMETER 87u
 #define WHTTP_ERROR_INSUFFICIENT_BUFFER 122u
 #define WHTTP_ERROR_NAME_NOT_RESOLVED 12007u
 #define WHTTP_ERROR_INCORRECT_HANDLE_STATE 12019u
@@ -79,6 +80,9 @@ typedef struct
     int secure; /* WINHTTP_FLAG_SECURE: needs TLS, which this DLL lacks */
     int sent;
     int received;
+    int has_chunked_te;
+    DWORD total_body_len;
+    DWORD body_sent;
     DWORD error; /* sticky ERROR_WINHTTP_* once the request has failed */
     int eof;
     DWORD status_code;
@@ -317,14 +321,74 @@ static int whttp_send_all(long long sock, const void* buf, unsigned long long le
     return 1;
 }
 
+static int whttp_has_header_ci(const char* headers, const char* name)
+{
+    if (!headers || !name || !name[0])
+        return 0;
+    const char* line = headers;
+    while (*line)
+    {
+        while (*line == ' ' || *line == '\t')
+            ++line;
+        unsigned long i = 0;
+        while (name[i] != '\0')
+        {
+            char a = line[i];
+            char b = name[i];
+            if (a == '\0' || a == '\r' || a == '\n')
+                break;
+            if (a >= 'A' && a <= 'Z')
+                a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z')
+                b = (char)(b - 'A' + 'a');
+            if (a != b)
+                break;
+            ++i;
+        }
+        if (name[i] == '\0' && line[i] == ':')
+            return 1;
+        while (*line && *line != '\n')
+            ++line;
+        if (*line == '\n')
+            ++line;
+    }
+    return 0;
+}
+
+static int whttp_append_u32(char* dst, unsigned long cap, unsigned long* pos, DWORD val)
+{
+    char tmp[16];
+    int n = 0;
+    if (val == 0u)
+    {
+        tmp[n++] = '0';
+    }
+    else
+    {
+        while (val > 0u)
+        {
+            tmp[n++] = (char)('0' + (val % 10u));
+            val /= 10u;
+        }
+    }
+    if (*pos + (unsigned long)n + 1u > cap)
+        return 0;
+    while (n > 0)
+        dst[(*pos)++] = tmp[--n];
+    dst[*pos] = '\0';
+    return 1;
+}
+
 __declspec(dllexport) BOOL WinHttpSendRequest(HANDLE h, const wchar_t16* hdrs, DWORD hlen, void* opt, DWORD ol,
                                               DWORD total, unsigned long long ctx)
 {
-    (void)total;
     (void)ctx;
     int s = whttp_decode_handle(h, WHTTP_KIND_REQUEST);
     if (s < 0)
         return whttp_fail((WinHttpSlot*)0, WHTTP_ERROR_INVALID_HANDLE);
+    if ((ol > 0u && opt == (void*)0) || (total > 0u && ol > total))
+        return whttp_fail((WinHttpSlot*)0, WHTTP_ERROR_INVALID_PARAMETER);
+    const DWORD effective_total = (total > 0u) ? total : ol;
     WinHttpSlot* req = &g_whttp_pool[s];
     /* A resend (e.g. after an auth challenge) starts from a clean
      * response state; a previous failure must not stick to it. */
@@ -340,6 +404,9 @@ __declspec(dllexport) BOOL WinHttpSendRequest(HANDLE h, const wchar_t16* hdrs, D
     req->body_start = 0;
     req->rxlen = 0;
     req->rxpos = 0;
+    req->total_body_len = 0;
+    req->body_sent = 0;
+    req->has_chunked_te = 0;
     req->sent = 1;
     req->extra_headers[req->added_hdr_len] = '\0';
     if (hdrs && hlen != 0)
@@ -363,6 +430,10 @@ __declspec(dllexport) BOOL WinHttpSendRequest(HANDLE h, const wchar_t16* hdrs, D
     if (req->secure)
         return whttp_fail(req, WHTTP_ERROR_SECURE_FAILURE);
 
+    const int has_cl = whttp_has_header_ci(req->extra_headers, "Content-Length");
+    const int has_te = whttp_has_header_ci(req->extra_headers, "Transfer-Encoding");
+    req->has_chunked_te = has_te;
+
     /* verb, path, host and extra_headers are bounded by the slot sizes, so
      * the block fits; a clipped block is still refused rather than sent with
      * the body behind it. */
@@ -374,6 +445,12 @@ __declspec(dllexport) BOOL WinHttpSendRequest(HANDLE h, const wchar_t16* hdrs, D
     fit &= whttp_append(wire, sizeof(wire), &pos, " HTTP/1.1\r\nHost: ");
     fit &= whttp_append(wire, sizeof(wire), &pos, req->host);
     fit &= whttp_append(wire, sizeof(wire), &pos, "\r\nConnection: close\r\nUser-Agent: DuetOS-WinHTTP/1.0\r\n");
+    if (effective_total > 0u && !has_cl && !has_te)
+    {
+        fit &= whttp_append(wire, sizeof(wire), &pos, "Content-Length: ");
+        fit &= whttp_append_u32(wire, sizeof(wire), &pos, effective_total);
+        fit &= whttp_append(wire, sizeof(wire), &pos, "\r\n");
+    }
     if (req->extra_headers[0])
     {
         fit &= whttp_append(wire, sizeof(wire), &pos, req->extra_headers);
@@ -419,6 +496,8 @@ __declspec(dllexport) BOOL WinHttpSendRequest(HANDLE h, const wchar_t16* hdrs, D
         req->sock = WHTTP_INVALID_SOCK;
         return whttp_fail(req, WHTTP_ERROR_CONNECTION_ERROR);
     }
+    req->total_body_len = effective_total;
+    req->body_sent = ol;
     return 1;
 }
 
@@ -1123,12 +1202,34 @@ __declspec(dllexport) DWORD WinHttpReadDataEx(HANDLE h, void* buf, DWORD cb, DWO
     return WinHttpReadData(h, buf, cb, read) ? 0 : 1;
 }
 
-/* WinHttpWriteData — POST body bytes. v0 reports success
- * regardless of whether the bytes go anywhere. */
+/* WinHttpWriteData — transmit streamed request-body bytes on the live request
+ * socket, enforcing handle state, declared Content-Length bounds, and real
+ * socket I/O errors. */
 __declspec(dllexport) BOOL WinHttpWriteData(HANDLE h, const void* buf, DWORD cb, DWORD* written)
 {
-    (void)h;
-    (void)buf;
+    if (written)
+        *written = 0u;
+    int s = whttp_decode_handle(h, WHTTP_KIND_REQUEST);
+    if (s < 0)
+        return whttp_fail((WinHttpSlot*)0, WHTTP_ERROR_INVALID_HANDLE);
+    WinHttpSlot* req = &g_whttp_pool[s];
+    if (req->error)
+        return whttp_fail(req, req->error);
+    if (!req->sent || req->received || req->sock == WHTTP_INVALID_SOCK)
+        return whttp_fail((WinHttpSlot*)0, WHTTP_ERROR_INCORRECT_HANDLE_STATE);
+    if (cb == 0u)
+        return 1;
+    if (buf == (const void*)0)
+        return whttp_fail((WinHttpSlot*)0, WHTTP_ERROR_INVALID_PARAMETER);
+    if (!req->has_chunked_te && (req->body_sent > req->total_body_len || cb > req->total_body_len - req->body_sent))
+        return whttp_fail((WinHttpSlot*)0, WHTTP_ERROR_INVALID_PARAMETER);
+    if (!whttp_send_all((long long)req->sock, buf, (unsigned long long)cb))
+    {
+        winhttp_sock_op(9 /* kSockOpClose */, (long long)req->sock, 0, 0, 0, 0);
+        req->sock = WHTTP_INVALID_SOCK;
+        return whttp_fail(req, WHTTP_ERROR_CONNECTION_ERROR);
+    }
+    req->body_sent += cb;
     if (written)
         *written = cb;
     return 1;

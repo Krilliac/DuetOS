@@ -345,7 +345,7 @@ const char* AmdCpFirmwarePathName(AmdCpFirmwarePath path)
     }
 }
 
-::duetos::core::Result<void> AmdCpLoadMicrocode(void*)
+::duetos::core::Result<void> AmdCpLoadMicrocode(void*, u64)
 {
     return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
 }

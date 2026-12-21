@@ -129,12 +129,16 @@ bool Fat32VolumeIsDuetOsOwned(const Volume* v);
 /// device is ALSO registered here: a record the kernel keeps in RAM, never
 /// read from the media. An entry is keyed by (block handle, device
 /// generation), so a handle reused by a different device after an unplug does
-/// not inherit it. One entry per `block_handle % kMaxVolumes` slot.
+/// not inherit it. Stored in a collision-free 64-entry table (matching
+/// `kBlockMaxDevices`).
 ///
-/// Enforcement is OFF by default: until a boot-time out-of-band seed (the
-/// installer / boot-volume selection) populates the registry, turning it on
-/// would make the boot volume itself "foreign". Adds are refused for a dead
-/// device (generation 0). Callable from any context; all state is atomic.
+/// In the kernel, `Fat32ProbeAllBlockDevices` wires
+/// `drivers::storage::BlockDeviceGeneration`, seeds eligible fixed non-USB
+/// boot-present DuetOS volumes on the initial boot pass, and enables
+/// enforcement permanently (`Fat32Format` also registers freshly formatted
+/// handles). Under `DUETOS_HOST_TEST` enforcement starts OFF so standalone
+/// unit tests can toggle it explicitly. Adds are refused for a dead device
+/// (generation 0). Callable from any context.
 ///
 /// Source of a device's current generation (0 = not live); the caller wires
 /// `drivers::storage::BlockDeviceGeneration`. Until set, Add fails and
@@ -205,6 +209,15 @@ class Fat32PinnedVolumeGuard
     bool m_owns;
     bool m_valid;
 };
+
+/// Arm the one-shot boot owned-volume seed pass in `Fat32ProbeAllBlockDevices`.
+/// Must be called ONLY from `BootBringupDevices` (under
+/// `SystemVolumeStoragePassScope`) once boot-attached storage controllers
+/// (NVMe/AHCI/virtio-blk + GPT) have registered their devices. Premature
+/// `Fat32ProbeAllBlockDevices` / `Fat32ProbeNewBlockDevices` calls before this
+/// point (e.g. deferred `elfexec`/`peexec` polling) return without adopting
+/// unvetted devices or prematurely locking an empty owned-volume registry.
+void Fat32AllowBootOwnedSeed();
 
 /// Walk every currently registered block device (including GPT partition
 /// handles created by `gpt::GptProbeAllBlockDevices`) and call `Fat32Probe`

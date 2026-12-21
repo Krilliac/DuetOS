@@ -321,12 +321,24 @@ constexpr EcamWindowPlan PlanEcamWindow(u64 base_address, u16 segment_group, u8 
                                         u64 per_entry_cap_bytes = kMaxEcamBytesPerEntry)
 {
     constexpr u64 kBytesPerBus = 1ULL << 20u; // 1 MiB per bus (256 funcs * 4 KiB)
-    if (segment_group != 0u || base_address == 0ULL || end_bus < start_bus || budget_bytes < kBytesPerBus ||
-        per_entry_cap_bytes < kBytesPerBus)
+    constexpr u64 kMaxPhysAddr = 1ULL << 52u; // x86_64 architectural 52-bit physical ceiling
+    if (segment_group != 0u || base_address == 0ULL || (base_address & (kBytesPerBus - 1ULL)) != 0ULL ||
+        end_bus < start_bus || budget_bytes < kBytesPerBus || per_entry_cap_bytes < kBytesPerBus)
     {
         return EcamWindowPlan{};
     }
     const u64 bus_count = static_cast<u64>(end_bus - start_bus) + 1ULL;
+    const u64 start_off = static_cast<u64>(start_bus) << 20u;
+    const u64 full_span_bytes = bus_count << 20u;
+    if (base_address >= kMaxPhysAddr || start_off > (kMaxPhysAddr - base_address))
+    {
+        return EcamWindowPlan{};
+    }
+    const u64 phys_base = base_address + start_off;
+    if (phys_base < kBytesPerBus || full_span_bytes > (kMaxPhysAddr - phys_base))
+    {
+        return EcamWindowPlan{};
+    }
     const u64 cap = (budget_bytes < per_entry_cap_bytes) ? budget_bytes : per_entry_cap_bytes;
     const u64 max_buses = cap >> 20u;
     const u64 mapped_buses = (bus_count <= max_buses) ? bus_count : max_buses;
@@ -339,13 +351,239 @@ constexpr EcamWindowPlan PlanEcamWindow(u64 base_address, u16 segment_group, u8 
     // Linux Documentation/PCI/acpi-info.rst). The aperture this plan maps
     // starts at `start_bus`, which is where `EcamByteOffset` measures from.
     return EcamWindowPlan{
-        .phys_base = base_address + (static_cast<u64>(start_bus) << 20u),
+        .phys_base = phys_base,
         .map_bytes = mapped_buses << 20u,
         .segment_group = segment_group,
         .start_bus = start_bus,
         .mapped_end_bus = static_cast<u8>(static_cast<u64>(start_bus) + mapped_buses - 1ULL),
         .valid = true,
     };
+}
+
+#define DUETOS_PCI_HAS_E820_RANGE 1
+
+struct E820Range
+{
+    u64 base = 0;
+    u64 length = 0;
+    u32 type = 0;
+    u32 _pad = 0;
+};
+
+inline constexpr u32 kE820TypeReserved = 2u;
+inline constexpr u64 kPciMinMmioPhys = 0x100000ULL; // exclude low 1 MiB (IVT/BDA/conventional RAM/EBDA/BIOS)
+inline constexpr u64 kPciMaxPhys52 = 1ULL << 52u;
+
+/// Overflow-safe closed-open overlap test for `[a_base, a_base + a_len)` vs
+/// `[b_base, b_base + b_len)`. Returns false if either length is zero;
+/// saturates ends at `UINT64_MAX` so near-top ranges never wrap around.
+constexpr bool PhysRangesOverlap(u64 a_base, u64 a_len, u64 b_base, u64 b_len)
+{
+    if (a_len == 0ULL || b_len == 0ULL)
+    {
+        return false;
+    }
+    const u64 a_last = (a_len - 1ULL <= (~0ULL - a_base)) ? (a_base + a_len - 1ULL) : ~0ULL;
+    const u64 b_last = (b_len - 1ULL <= (~0ULL - b_base)) ? (b_base + b_len - 1ULL) : ~0ULL;
+    return a_base <= b_last && b_base <= a_last;
+}
+
+inline constexpr u32 ReadMb2Le32(const u8* p)
+{
+    return static_cast<u32>(p[0]) | (static_cast<u32>(p[1]) << 8u) | (static_cast<u32>(p[2]) << 16u) |
+           (static_cast<u32>(p[3]) << 24u);
+}
+
+inline constexpr u64 ReadMb2Le64(const u8* p)
+{
+    return static_cast<u64>(ReadMb2Le32(p)) | (static_cast<u64>(ReadMb2Le32(p + 4)) << 32u);
+}
+
+/// Bounds-checked Multiboot2 memory-map extractor shared by pci.cpp and host
+/// tests. Fails closed (`*out_valid = false`) on null/truncated buffer,
+/// malformed tags, overflowing entries, or table truncation.
+inline u32 ParseMultiboot2MmapRanges(const u8* buf, u64 buf_len, E820Range* out, u32 out_cap, bool* out_valid)
+{
+    if (out_valid != nullptr)
+    {
+        *out_valid = false;
+    }
+    if (buf == nullptr || out == nullptr || out_cap == 0u || buf_len < 8ULL)
+    {
+        return 0u;
+    }
+    const u32 hdr_total = ReadMb2Le32(buf);
+    if (hdr_total < 8u)
+    {
+        return 0u;
+    }
+    const u64 bound = (static_cast<u64>(hdr_total) < buf_len) ? static_cast<u64>(hdr_total) : buf_len;
+    u64 cursor = 8ULL;
+    u32 count = 0u;
+    bool saw_mmap = false;
+    bool ok = true;
+    for (u32 hop = 0u; hop < 256u && (bound - cursor) >= 8ULL; ++hop)
+    {
+        const u32 tag_type = ReadMb2Le32(buf + cursor);
+        const u32 tag_size = ReadMb2Le32(buf + cursor + 4u);
+        const u64 remaining = bound - cursor;
+        if (tag_size < 8u || static_cast<u64>(tag_size) > remaining)
+        {
+            ok = false;
+            break;
+        }
+        if (tag_type == 0u) // kMultibootTagEnd
+        {
+            break;
+        }
+        if (tag_type == 6u) // kMultibootTagMmap
+        {
+            if (tag_size < 16u)
+            {
+                ok = false;
+                break;
+            }
+            const u32 entry_size = ReadMb2Le32(buf + cursor + 8u);
+            if (entry_size < 24u)
+            {
+                ok = false;
+                break;
+            }
+            saw_mmap = true;
+            u64 off = cursor + 16ULL;
+            const u64 tag_end = cursor + static_cast<u64>(tag_size);
+            while (off <= tag_end && (tag_end - off) >= static_cast<u64>(entry_size))
+            {
+                const u64 base = ReadMb2Le64(buf + off);
+                const u64 len = ReadMb2Le64(buf + off + 8u);
+                const u32 type = ReadMb2Le32(buf + off + 16u);
+                if (len != 0ULL)
+                {
+                    if (base > (~0ULL - len))
+                    {
+                        ok = false;
+                        break;
+                    }
+                    if (count >= out_cap)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    out[count++] = E820Range{.base = base, .length = len, .type = type, ._pad = 0u};
+                }
+                off += static_cast<u64>(entry_size);
+            }
+            if (!ok)
+            {
+                break;
+            }
+        }
+        const u64 aligned = (static_cast<u64>(tag_size) + 7ULL) & ~7ULL;
+        if (aligned > remaining)
+        {
+            break;
+        }
+        cursor += aligned;
+    }
+    if (out_valid != nullptr)
+    {
+        *out_valid = ok && saw_mmap && count > 0u;
+    }
+    return count;
+}
+
+/// Validate an ECAM physical span `[phys_base, phys_base + map_bytes)` against
+/// the firmware E820 memory map:
+///   - Fails closed if the E820 map was missing or invalid.
+///   - Rejects any overlap with non-reserved memory (Available RAM, ACPI
+///     Reclaimable/NVS, BadRam, or unknown non-reserved types).
+///   - Requires the entire ECAM window to be covered by E820 Reserved entries
+///     (PCI Firmware Spec Section 4.1.2).
+constexpr bool EcamRangeValidInE820(u64 phys_base, u64 map_bytes, const E820Range* ranges, u32 range_count,
+                                    bool e820_valid)
+{
+    if (!e820_valid || ranges == nullptr || range_count == 0u || map_bytes == 0ULL || phys_base < kPciMinMmioPhys ||
+        phys_base >= kPciMaxPhys52 || map_bytes > (kPciMaxPhys52 - phys_base))
+    {
+        return false;
+    }
+    for (u32 i = 0u; i < range_count; ++i)
+    {
+        if (ranges[i].type != kE820TypeReserved &&
+            PhysRangesOverlap(phys_base, map_bytes, ranges[i].base, ranges[i].length))
+        {
+            return false;
+        }
+    }
+    // Verify full coverage by one or more (possibly adjacent/overlapping)
+    // E820 Reserved entries.
+    u64 covered = phys_base;
+    const u64 target = phys_base + map_bytes;
+    for (u32 pass = 0u; pass < range_count && covered < target; ++pass)
+    {
+        bool advanced = false;
+        for (u32 i = 0u; i < range_count; ++i)
+        {
+            if (ranges[i].type != kE820TypeReserved || ranges[i].length == 0ULL)
+            {
+                continue;
+            }
+            const u64 r_end =
+                (ranges[i].length <= (~0ULL - ranges[i].base)) ? (ranges[i].base + ranges[i].length) : ~0ULL;
+            if (ranges[i].base <= covered && r_end > covered)
+            {
+                covered = (r_end < target) ? r_end : target;
+                advanced = true;
+            }
+        }
+        if (!advanced)
+        {
+            break;
+        }
+    }
+    return covered >= target;
+}
+
+/// True iff `[base, base + size)` is forbidden as a PCI MMIO BAR target:
+/// fails closed when the E820 map is absent/invalid, when the range is in the
+/// low 1 MiB or >= 2^52 / wraps, or when it overlaps any non-reserved E820
+/// entry (RAM, ACPI Reclaimable/NVS, BadRam, or unknown non-reserved).
+constexpr bool MmioBarExcludedByE820(u64 base, u64 size, const E820Range* ranges, u32 range_count, bool e820_valid)
+{
+    if (!e820_valid || ranges == nullptr || range_count == 0u || size == 0ULL || base < kPciMinMmioPhys ||
+        base >= kPciMaxPhys52 || size > (kPciMaxPhys52 - base))
+    {
+        return true;
+    }
+    for (u32 i = 0u; i < range_count; ++i)
+    {
+        if (ranges[i].type != kE820TypeReserved && PhysRangesOverlap(base, size, ranges[i].base, ranges[i].length))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Overflow-safe geometry check for an MSI-X table inside a memory BAR.
+constexpr bool ValidateMsixTableGeometry(u8 table_bir, const Bar& bar, u32 table_offset, u16 table_size, u64* out_phys,
+                                         u64* out_bytes)
+{
+    if (out_phys == nullptr || out_bytes == nullptr || table_bir >= 6u || bar.size == 0ULL || bar.is_io ||
+        bar.address < kPciMinMmioPhys || bar.address >= kPciMaxPhys52 || bar.size > (kPciMaxPhys52 - bar.address) ||
+        table_size == 0u || table_size > 2048u || (table_offset & 0x7u) != 0u)
+    {
+        return false;
+    }
+    const u64 table_bytes = static_cast<u64>(table_size) * 16ULL;
+    const u64 off = static_cast<u64>(table_offset);
+    if (off > bar.size || table_bytes > (bar.size - off))
+    {
+        return false;
+    }
+    *out_phys = bar.address + off;
+    *out_bytes = table_bytes;
+    return true;
 }
 
 /// Byte offset inside an ECAM aperture starting at `start_bus` (PCIe §7.2.2).
@@ -878,6 +1116,13 @@ struct MsixRoute
     u16 entry_index;           // entry the helper programmed
     MsixInfo info;             // capability snapshot
 };
+
+/// Validate an MSI-X table's backing BAR against physical address bounds, the
+/// firmware E820 memory map (RAM/ACPI/NVS exclusion), mapped ECAM windows, and
+/// enumerated PCI BAR assignments (rejecting cross-device or cross-BAR overlap
+/// and post-enumeration BAR mutation). Outputs the validated table physical
+/// base and byte length on success.
+bool PciValidateMsixBar(DeviceAddress addr, const MsixInfo& info, const Bar& bar, u64* out_phys, u64* out_bytes);
 
 ::duetos::core::Result<MsixRoute> PciMsixRouteSimple(DeviceAddress addr, u16 entry_index, u8 lapic_id, u8 vector);
 

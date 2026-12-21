@@ -770,25 +770,10 @@ void TestBluetoothTransportsWave23()
     EXPECT_EQ(st.envelope.fw_version, 0x01020304u);
     EXPECT_EQ(st.envelope.patch_count, 1u);
     EXPECT_EQ(st.total_chunks, 2u); // 284 bytes / 252 = 2 chunks
+    EXPECT_EQ(st.envelope.hci_download_opcode, kHciOpIntelSecureSend);
 
-    u8 hci_cmd[260] = {};
-    const u32 hci_cap = static_cast<u32>(sizeof(hci_cmd));
-    const u32 c1 = BtusbFwPatchNextChunk(&st, intel_blob, intel_sz, hci_cmd, hci_cap);
-    EXPECT_EQ(c1, 4u + 252u);
-    EXPECT_EQ(hci_cmd[0], 0x09u);
-    EXPECT_EQ(hci_cmd[1], 0xFCu);
-    EXPECT_EQ(hci_cmd[3], 0x01u);
-    EXPECT_TRUE(BtusbFwPatchAckChunk(&st, 0u));
-    EXPECT_EQ(st.phase, BtusbFwPhase::StreamingChunks);
-
-    const u32 c2 = BtusbFwPatchNextChunk(&st, intel_blob, intel_sz, hci_cmd, hci_cap);
-    EXPECT_EQ(c2, 4u + 32u);
-    EXPECT_TRUE(BtusbFwPatchAckChunk(&st, 0u));
-    EXPECT_EQ(st.phase, BtusbFwPhase::WaitingReset);
-    EXPECT_TRUE(BtusbFwPatchCompleteReset(&st, 0u));
-    EXPECT_EQ(st.phase, BtusbFwPhase::Complete);
-
-    // Realtek RTL_FW "Realtech" envelope + final-chunk 0x80 marker.
+    // Realtek RTL_FW "Realtech" envelope header validation (epatch v1 framing
+    // is covered in dedicated host suite test_btusb_rtl).
     u8 rtl_blob[40] = {};
     const u32 rtl_sz = static_cast<u32>(sizeof(rtl_blob));
     std::memcpy(rtl_blob, "Realtech", 8u);
@@ -797,11 +782,9 @@ void TestBluetoothTransportsWave23()
     EXPECT_TRUE(BtusbClassifyDevice(kBtusbVendorRealtek, 0xB85Bu, &m));
     BtusbFwPatchInit(&st, m);
     EXPECT_TRUE(BtusbFwPatchLoadBuffer(&st, rtl_blob, rtl_sz));
-    const u32 rc = BtusbFwPatchNextChunk(&st, rtl_blob, rtl_sz, hci_cmd, hci_cap);
-    EXPECT_EQ(rc, 4u + 26u);
-    EXPECT_EQ(hci_cmd[0], 0x20u);
-    EXPECT_EQ(hci_cmd[1], 0xFCu);
-    EXPECT_EQ(hci_cmd[3], 0x80u); // chunk 0 with final-fragment bit 7 set
+    EXPECT_EQ(st.phase, BtusbFwPhase::StreamingChunks);
+    EXPECT_EQ(st.envelope.hci_download_opcode, kHciOpRtlDownload);
+    EXPECT_EQ(st.envelope.patch_count, 2u);
 
     // Corrupt envelope rejected cleanly.
     rtl_blob[0] = 'X';

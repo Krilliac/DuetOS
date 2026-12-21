@@ -824,6 +824,11 @@ u64 DllResolveExport(const DllImage& dll, const char* name)
         KLOG_WARN_S("loader/dll", "ResolveExport: forwarder NOT chased (returns 0)", "name", name);
         return 0;
     }
+    if (e.rva == 0 || u64(e.rva) >= dll.size)
+    {
+        KLOG_WARN_V("loader/dll", "ResolveExport: export RVA outside DLL image bounds", u64(e.rva));
+        return 0;
+    }
     const u64 va = dll.base_va + u64(e.rva);
     KLOG_TRACE_V("loader/dll", "ResolveExport hit; va", va);
     return va;
@@ -846,6 +851,11 @@ u64 DllResolveOrdinal(const DllImage& dll, u32 ordinal)
     {
         KLOG_WARN_V("loader/dll", "ResolveOrdinal: forwarder NOT chased (returns 0); ordinal",
                     static_cast<u64>(ordinal));
+        return 0;
+    }
+    if (e.rva == 0 || u64(e.rva) >= dll.size)
+    {
+        KLOG_WARN_V("loader/dll", "ResolveOrdinal: export RVA outside DLL image bounds", u64(e.rva));
         return 0;
     }
     const u64 va = dll.base_va + u64(e.rva);

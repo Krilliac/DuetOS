@@ -1,5 +1,6 @@
 #include "../common/duet_srwlock.h"
 #include "kernel32_internal.h"
+#include "kernel32_wpath.h"
 #include "wtimer_apc.h"
 
 typedef unsigned long NTSTATUS;
@@ -411,112 +412,47 @@ __declspec(dllexport) BOOL TlsSetValue(DWORD slot, void* value)
 /* ------------------------------------------------------------------
  * Win32 sync primitives — handle-based
  *
- * Kernel state lives in Process tables (mutex, event,
- * semaphore, thread). Handles are kWin32{Mutex,Event,Sem,Thread}
- * Base + slot index. Each Create/Release/Wait routes to the
- * matching SYS_* call.
- *
- * NAMED PRIMITIVES (T6-04 v0):
- *   The kernel doesn't yet have a cross-process named-namespace,
- *   so the table below is process-local. CreateMutex/Event/
- *   Semaphore with a non-NULL name first scans the table; on hit
- *   the existing handle is returned (with refcount semantics so
- *   the second caller's CloseHandle doesn't leak the kernel-side
- *   primitive). On miss, a fresh kernel handle is allocated and a
- *   slot recorded. OpenMutex/Event/Semaphore consult the same
- *   table and fail with NULL if the name isn't present in this
- *   process. Cross-process named sync waits for a kernel-resident
- *   namespace (T6-04 follow-on).
+ * Kernel state lives in Process / kernel tables (mutex, event,
+ * semaphore, thread). Named primitives route directly through the
+ * kernel-resident namespace (SYS_NAMED_KOBJ_OPEN_OR_CREATE = 185),
+ * which returns a fresh refcounted handle per open/create and
+ * enforces access control — no process-local handle cache and no
+ * silent fallback to unnamed objects on failure.
  * ------------------------------------------------------------------ */
 
-#define WIN32_NAME_SLOTS 32
-#define WIN32_NAME_KIND_MUTEX 1
-#define WIN32_NAME_KIND_EVENT 2
-#define WIN32_NAME_KIND_SEM 3
 #define WIN32_NAME_LEN 64
 
-typedef struct Win32NamedHandleSlot
+/* Narrow a wide sync object name strictly into `dst` (capacity `cap`).
+ * Returns:
+ *   0  if `w` is NULL or empty (unnamed object — caller proceeds to unnamed create),
+ *  >0  narrowed byte length (named object),
+ *  -1  if `w` contains an unrepresentable code unit (> 0xFF) or exceeds `cap`
+ *      (LastError already set; caller MUST fail closed). */
+static int win32_name_w_to_a(const WCHAR_t* w, char* dst, int cap)
 {
-    int in_use;
-    int kind; /* WIN32_NAME_KIND_* */
-    HANDLE handle;
-    char name[WIN32_NAME_LEN];
-} Win32NamedHandleSlot;
-
-static Win32NamedHandleSlot g_named_handles[WIN32_NAME_SLOTS];
-
-static int win32_name_eq(const char* a, const char* b)
-{
-    int i = 0;
-    while (a[i] && b[i] && a[i] == b[i] && i < WIN32_NAME_LEN - 1)
-        ++i;
-    return a[i] == b[i];
-}
-
-static void win32_name_copy(const char* src, char* dst)
-{
-    int i = 0;
-    if (!src)
+    if (!w || w[0] == 0)
     {
-        dst[0] = 0;
-        return;
+        if (dst && cap > 0)
+            dst[0] = 0;
+        return 0;
     }
-    for (; src[i] && i < WIN32_NAME_LEN - 1; ++i)
-        dst[i] = src[i];
-    dst[i] = 0;
-}
-
-static HANDLE win32_named_lookup(int kind, const char* name)
-{
-    if (!name || name[0] == 0)
-        return (HANDLE)0;
-    for (int i = 0; i < WIN32_NAME_SLOTS; ++i)
+    const int n = Win32WidePathToNarrow(w, dst, cap);
+    if (n < 0)
     {
-        if (g_named_handles[i].in_use && g_named_handles[i].kind == kind &&
-            win32_name_eq(g_named_handles[i].name, name))
-        {
-            return g_named_handles[i].handle;
-        }
+        if (dst && cap > 0)
+            dst[0] = 0;
+        SetLastError(n == WIN32_WPATH_TOO_LONG ? 206u /* ERROR_FILENAME_EXCED_RANGE */
+                                               : 123u /* ERROR_INVALID_NAME */);
+        return -1;
     }
-    return (HANDLE)0;
-}
-
-static void win32_named_register(int kind, const char* name, HANDLE handle)
-{
-    if (!name || name[0] == 0)
-        return;
-    for (int i = 0; i < WIN32_NAME_SLOTS; ++i)
-    {
-        if (!g_named_handles[i].in_use)
-        {
-            g_named_handles[i].in_use = 1;
-            g_named_handles[i].kind = kind;
-            g_named_handles[i].handle = handle;
-            win32_name_copy(name, g_named_handles[i].name);
-            return;
-        }
-    }
-    /* Table full — caller still gets the handle, just no name lookup. */
-}
-
-/* Convert a wide name to char buffer (low byte). NULL → empty. */
-static void win32_name_w_to_a(const WCHAR_t* w, char* dst)
-{
-    if (!w)
-    {
-        dst[0] = 0;
-        return;
-    }
-    int i = 0;
-    for (; w[i] && i < WIN32_NAME_LEN - 1; ++i)
-        dst[i] = (char)(unsigned char)(w[i] & 0xFF);
-    dst[i] = 0;
+    return n;
 }
 
 /* SYS_NAMED_KOBJ_OPEN_OR_CREATE = 185. type: 0=mutex, 1=event,
  * 2=semaphore. open_only=1 for the Open* family (fail with -1
  * if no existing entry); 0 for the Create* family. Returns the
  * type-biased handle on success, (long long)-1 on failure. */
+#ifndef DUETOS_K32_SYNC_HOST_TEST
 static long long win32_named_kobj_call(unsigned int type, const char* name, unsigned long long init, int open_only)
 {
     long long rv;
@@ -532,35 +468,64 @@ static long long win32_named_kobj_call(unsigned int type, const char* name, unsi
     return rv;
 }
 
-__declspec(dllexport) HANDLE CreateMutexW(void* sec, BOOL bInitialOwner, const WCHAR_t* name)
+static long long k32_sync_sys_mutex_create(BOOL bInitialOwner)
 {
-    (void)sec;
-    char a_name[WIN32_NAME_LEN];
-    win32_name_w_to_a(name, a_name);
-    if (a_name[0] != 0)
-    {
-        /* Named — route through the kernel-resident namespace
-         * (T6-04). Two processes opening the same name see the
-         * same kernel object. */
-        long long rv = win32_named_kobj_call(0 /*mutex*/, a_name, (unsigned long long)bInitialOwner, 0);
-        if (rv != -1)
-        {
-            win32_named_register(WIN32_NAME_KIND_MUTEX, a_name, (HANDLE)rv);
-            return (HANDLE)rv;
-        }
-        /* Kernel-side dedup failed (table full / OOM) — fall
-         * through to the unnamed create path so the caller
-         * still gets a usable handle. */
-    }
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"((long long)25) /* SYS_MUTEX_CREATE */, "D"((long long)bInitialOwner)
                      : "memory");
-    HANDLE h = (HANDLE)rv;
-    if (a_name[0] != 0 && h != (HANDLE)0)
-        win32_named_register(WIN32_NAME_KIND_MUTEX, a_name, h);
-    return h;
+    return rv;
+}
+
+static long long k32_sync_sys_event_create(BOOL bManualReset, BOOL bInitialState)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)30) /* SYS_EVENT_CREATE */, "D"((long long)bManualReset),
+                       "S"((long long)bInitialState)
+                     : "memory");
+    return rv;
+}
+
+static long long k32_sync_sys_sem_create(long initial, long maximum)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)51) /* SYS_SEM_CREATE */, "D"((long long)initial), "S"((long long)maximum)
+                     : "memory");
+    return rv;
+}
+#endif /* !DUETOS_K32_SYNC_HOST_TEST */
+
+__declspec(dllexport) HANDLE CreateMutexW(void* sec, BOOL bInitialOwner, const WCHAR_t* name)
+{
+    (void)sec;
+    char a_name[WIN32_NAME_LEN];
+    const int nlen = win32_name_w_to_a(name, a_name, (int)sizeof(a_name));
+    if (nlen < 0)
+        return (HANDLE)0;
+    if (nlen > 0)
+    {
+        /* Named — route through the kernel-resident namespace. Never fall back
+         * to an unnamed mutex on denial or table exhaustion. */
+        long long rv = win32_named_kobj_call(0 /*mutex*/, a_name, (unsigned long long)bInitialOwner, 0);
+        if (rv <= 0)
+        {
+            SetLastError(5u /* ERROR_ACCESS_DENIED */);
+            return (HANDLE)0;
+        }
+        return (HANDLE)rv;
+    }
+    long long rv = k32_sync_sys_mutex_create(bInitialOwner);
+    if (rv <= 0)
+    {
+        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+        return (HANDLE)0;
+    }
+    return (HANDLE)rv;
 }
 
 __declspec(dllexport) HANDLE CreateMutexA(void* sec, BOOL bInitialOwner, const char* name)
@@ -569,41 +534,38 @@ __declspec(dllexport) HANDLE CreateMutexA(void* sec, BOOL bInitialOwner, const c
     if (name && name[0] != 0)
     {
         long long rv = win32_named_kobj_call(0 /*mutex*/, name, (unsigned long long)bInitialOwner, 0);
-        if (rv != -1)
+        if (rv <= 0)
         {
-            win32_named_register(WIN32_NAME_KIND_MUTEX, name, (HANDLE)rv);
-            return (HANDLE)rv;
+            SetLastError(5u /* ERROR_ACCESS_DENIED */);
+            return (HANDLE)0;
         }
+        return (HANDLE)rv;
     }
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)25) /* SYS_MUTEX_CREATE */, "D"((long long)bInitialOwner)
-                     : "memory");
-    HANDLE h = (HANDLE)rv;
-    if (name && name[0] != 0 && h != (HANDLE)0)
-        win32_named_register(WIN32_NAME_KIND_MUTEX, name, h);
-    return h;
+    long long rv = k32_sync_sys_mutex_create(bInitialOwner);
+    if (rv <= 0)
+    {
+        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+        return (HANDLE)0;
+    }
+    return (HANDLE)rv;
 }
 
-/* OpenMutexA/W — look up the kernel-resident named-object table.
- * dwDesiredAccess + bInheritHandle are accepted but not enforced;
- * v0 doesn't track per-handle access masks. Returns NULL with
- * ERROR_FILE_NOT_FOUND-equivalent semantics on miss. */
+/* OpenMutexA/W — query the kernel-resident named-object namespace directly. */
 __declspec(dllexport) HANDLE OpenMutexA(DWORD dwDesiredAccess, BOOL bInheritHandle, const char* name)
 {
     (void)dwDesiredAccess;
     (void)bInheritHandle;
     if (!name || name[0] == 0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return (HANDLE)0;
-    /* Process-local cache hit short-circuits the syscall. */
-    HANDLE local = win32_named_lookup(WIN32_NAME_KIND_MUTEX, name);
-    if (local)
-        return local;
+    }
     long long rv = win32_named_kobj_call(0 /*mutex*/, name, 0, 1 /*open_only*/);
-    if (rv == -1)
+    if (rv <= 0)
+    {
+        SetLastError(2u /* ERROR_FILE_NOT_FOUND */);
         return (HANDLE)0;
-    win32_named_register(WIN32_NAME_KIND_MUTEX, name, (HANDLE)rv);
+    }
     return (HANDLE)rv;
 }
 
@@ -612,16 +574,19 @@ __declspec(dllexport) HANDLE OpenMutexW(DWORD dwDesiredAccess, BOOL bInheritHand
     (void)dwDesiredAccess;
     (void)bInheritHandle;
     char a_name[WIN32_NAME_LEN];
-    win32_name_w_to_a(name, a_name);
-    if (a_name[0] == 0)
+    const int nlen = win32_name_w_to_a(name, a_name, (int)sizeof(a_name));
+    if (nlen <= 0)
+    {
+        if (nlen == 0)
+            SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return (HANDLE)0;
-    HANDLE local = win32_named_lookup(WIN32_NAME_KIND_MUTEX, a_name);
-    if (local)
-        return local;
+    }
     long long rv = win32_named_kobj_call(0 /*mutex*/, a_name, 0, 1 /*open_only*/);
-    if (rv == -1)
+    if (rv <= 0)
+    {
+        SetLastError(2u /* ERROR_FILE_NOT_FOUND */);
         return (HANDLE)0;
-    win32_named_register(WIN32_NAME_KIND_MUTEX, a_name, (HANDLE)rv);
+    }
     return (HANDLE)rv;
 }
 
@@ -636,27 +601,27 @@ __declspec(dllexport) HANDLE CreateEventW(void* sec, BOOL bManualReset, BOOL bIn
 {
     (void)sec;
     char a_name[WIN32_NAME_LEN];
-    win32_name_w_to_a(name, a_name);
-    if (a_name[0] != 0)
+    const int nlen = win32_name_w_to_a(name, a_name, (int)sizeof(a_name));
+    if (nlen < 0)
+        return (HANDLE)0;
+    if (nlen > 0)
     {
         unsigned long long init = (unsigned long long)((bManualReset ? 1 : 0) | (bInitialState ? 2 : 0));
         long long rv = win32_named_kobj_call(1 /*event*/, a_name, init, 0);
-        if (rv != -1)
+        if (rv <= 0)
         {
-            win32_named_register(WIN32_NAME_KIND_EVENT, a_name, (HANDLE)rv);
-            return (HANDLE)rv;
+            SetLastError(5u /* ERROR_ACCESS_DENIED */);
+            return (HANDLE)0;
         }
+        return (HANDLE)rv;
     }
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)30) /* SYS_EVENT_CREATE */, "D"((long long)bManualReset),
-                       "S"((long long)bInitialState)
-                     : "memory");
-    HANDLE h = (HANDLE)rv;
-    if (a_name[0] != 0 && h != (HANDLE)0)
-        win32_named_register(WIN32_NAME_KIND_EVENT, a_name, h);
-    return h;
+    long long rv = k32_sync_sys_event_create(bManualReset, bInitialState);
+    if (rv <= 0)
+    {
+        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+        return (HANDLE)0;
+    }
+    return (HANDLE)rv;
 }
 
 __declspec(dllexport) HANDLE CreateEventA(void* sec, BOOL bManualReset, BOOL bInitialState, const char* name)
@@ -666,22 +631,20 @@ __declspec(dllexport) HANDLE CreateEventA(void* sec, BOOL bManualReset, BOOL bIn
     {
         unsigned long long init = (unsigned long long)((bManualReset ? 1 : 0) | (bInitialState ? 2 : 0));
         long long rv = win32_named_kobj_call(1 /*event*/, name, init, 0);
-        if (rv != -1)
+        if (rv <= 0)
         {
-            win32_named_register(WIN32_NAME_KIND_EVENT, name, (HANDLE)rv);
-            return (HANDLE)rv;
+            SetLastError(5u /* ERROR_ACCESS_DENIED */);
+            return (HANDLE)0;
         }
+        return (HANDLE)rv;
     }
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)30) /* SYS_EVENT_CREATE */, "D"((long long)bManualReset),
-                       "S"((long long)bInitialState)
-                     : "memory");
-    HANDLE h = (HANDLE)rv;
-    if (name && name[0] != 0 && h != (HANDLE)0)
-        win32_named_register(WIN32_NAME_KIND_EVENT, name, h);
-    return h;
+    long long rv = k32_sync_sys_event_create(bManualReset, bInitialState);
+    if (rv <= 0)
+    {
+        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+        return (HANDLE)0;
+    }
+    return (HANDLE)rv;
 }
 
 __declspec(dllexport) HANDLE OpenEventA(DWORD dwDesiredAccess, BOOL bInheritHandle, const char* name)
@@ -689,14 +652,16 @@ __declspec(dllexport) HANDLE OpenEventA(DWORD dwDesiredAccess, BOOL bInheritHand
     (void)dwDesiredAccess;
     (void)bInheritHandle;
     if (!name || name[0] == 0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return (HANDLE)0;
-    HANDLE local = win32_named_lookup(WIN32_NAME_KIND_EVENT, name);
-    if (local)
-        return local;
+    }
     long long rv = win32_named_kobj_call(1 /*event*/, name, 0, 1 /*open_only*/);
-    if (rv == -1)
+    if (rv <= 0)
+    {
+        SetLastError(2u /* ERROR_FILE_NOT_FOUND */);
         return (HANDLE)0;
-    win32_named_register(WIN32_NAME_KIND_EVENT, name, (HANDLE)rv);
+    }
     return (HANDLE)rv;
 }
 
@@ -705,16 +670,19 @@ __declspec(dllexport) HANDLE OpenEventW(DWORD dwDesiredAccess, BOOL bInheritHand
     (void)dwDesiredAccess;
     (void)bInheritHandle;
     char a_name[WIN32_NAME_LEN];
-    win32_name_w_to_a(name, a_name);
-    if (a_name[0] == 0)
+    const int nlen = win32_name_w_to_a(name, a_name, (int)sizeof(a_name));
+    if (nlen <= 0)
+    {
+        if (nlen == 0)
+            SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return (HANDLE)0;
-    HANDLE local = win32_named_lookup(WIN32_NAME_KIND_EVENT, a_name);
-    if (local)
-        return local;
+    }
     long long rv = win32_named_kobj_call(1 /*event*/, a_name, 0, 1 /*open_only*/);
-    if (rv == -1)
+    if (rv <= 0)
+    {
+        SetLastError(2u /* ERROR_FILE_NOT_FOUND */);
         return (HANDLE)0;
-    win32_named_register(WIN32_NAME_KIND_EVENT, a_name, (HANDLE)rv);
+    }
     return (HANDLE)rv;
 }
 
@@ -736,27 +704,28 @@ __declspec(dllexport) HANDLE CreateSemaphoreW(void* sec, long initial, long maxi
 {
     (void)sec;
     char a_name[WIN32_NAME_LEN];
-    win32_name_w_to_a(name, a_name);
-    if (a_name[0] != 0)
+    const int nlen = win32_name_w_to_a(name, a_name, (int)sizeof(a_name));
+    if (nlen < 0)
+        return (HANDLE)0;
+    if (nlen > 0)
     {
         unsigned long long init =
             ((unsigned long long)(unsigned long)initial) | (((unsigned long long)(unsigned long)maximum) << 32);
         long long rv = win32_named_kobj_call(2 /*sem*/, a_name, init, 0);
-        if (rv != -1)
+        if (rv <= 0)
         {
-            win32_named_register(WIN32_NAME_KIND_SEM, a_name, (HANDLE)rv);
-            return (HANDLE)rv;
+            SetLastError(5u /* ERROR_ACCESS_DENIED */);
+            return (HANDLE)0;
         }
+        return (HANDLE)rv;
     }
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)51) /* SYS_SEM_CREATE */, "D"((long long)initial), "S"((long long)maximum)
-                     : "memory");
-    HANDLE h = (HANDLE)rv;
-    if (a_name[0] != 0 && h != (HANDLE)0)
-        win32_named_register(WIN32_NAME_KIND_SEM, a_name, h);
-    return h;
+    long long rv = k32_sync_sys_sem_create(initial, maximum);
+    if (rv <= 0)
+    {
+        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+        return (HANDLE)0;
+    }
+    return (HANDLE)rv;
 }
 
 __declspec(dllexport) HANDLE CreateSemaphoreA(void* sec, long initial, long maximum, const char* name)
@@ -767,21 +736,20 @@ __declspec(dllexport) HANDLE CreateSemaphoreA(void* sec, long initial, long maxi
         unsigned long long init =
             ((unsigned long long)(unsigned long)initial) | (((unsigned long long)(unsigned long)maximum) << 32);
         long long rv = win32_named_kobj_call(2 /*sem*/, name, init, 0);
-        if (rv != -1)
+        if (rv <= 0)
         {
-            win32_named_register(WIN32_NAME_KIND_SEM, name, (HANDLE)rv);
-            return (HANDLE)rv;
+            SetLastError(5u /* ERROR_ACCESS_DENIED */);
+            return (HANDLE)0;
         }
+        return (HANDLE)rv;
     }
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)51) /* SYS_SEM_CREATE */, "D"((long long)initial), "S"((long long)maximum)
-                     : "memory");
-    HANDLE h = (HANDLE)rv;
-    if (name && name[0] != 0 && h != (HANDLE)0)
-        win32_named_register(WIN32_NAME_KIND_SEM, name, h);
-    return h;
+    long long rv = k32_sync_sys_sem_create(initial, maximum);
+    if (rv <= 0)
+    {
+        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+        return (HANDLE)0;
+    }
+    return (HANDLE)rv;
 }
 
 __declspec(dllexport) HANDLE OpenSemaphoreA(DWORD dwDesiredAccess, BOOL bInheritHandle, const char* name)
@@ -789,14 +757,16 @@ __declspec(dllexport) HANDLE OpenSemaphoreA(DWORD dwDesiredAccess, BOOL bInherit
     (void)dwDesiredAccess;
     (void)bInheritHandle;
     if (!name || name[0] == 0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return (HANDLE)0;
-    HANDLE local = win32_named_lookup(WIN32_NAME_KIND_SEM, name);
-    if (local)
-        return local;
+    }
     long long rv = win32_named_kobj_call(2 /*sem*/, name, 0, 1 /*open_only*/);
-    if (rv == -1)
+    if (rv <= 0)
+    {
+        SetLastError(2u /* ERROR_FILE_NOT_FOUND */);
         return (HANDLE)0;
-    win32_named_register(WIN32_NAME_KIND_SEM, name, (HANDLE)rv);
+    }
     return (HANDLE)rv;
 }
 
@@ -805,16 +775,19 @@ __declspec(dllexport) HANDLE OpenSemaphoreW(DWORD dwDesiredAccess, BOOL bInherit
     (void)dwDesiredAccess;
     (void)bInheritHandle;
     char a_name[WIN32_NAME_LEN];
-    win32_name_w_to_a(name, a_name);
-    if (a_name[0] == 0)
+    const int nlen = win32_name_w_to_a(name, a_name, (int)sizeof(a_name));
+    if (nlen <= 0)
+    {
+        if (nlen == 0)
+            SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return (HANDLE)0;
-    HANDLE local = win32_named_lookup(WIN32_NAME_KIND_SEM, a_name);
-    if (local)
-        return local;
+    }
     long long rv = win32_named_kobj_call(2 /*sem*/, a_name, 0, 1 /*open_only*/);
-    if (rv == -1)
+    if (rv <= 0)
+    {
+        SetLastError(2u /* ERROR_FILE_NOT_FOUND */);
         return (HANDLE)0;
-    win32_named_register(WIN32_NAME_KIND_SEM, a_name, (HANDLE)rv);
+    }
     return (HANDLE)rv;
 }
 

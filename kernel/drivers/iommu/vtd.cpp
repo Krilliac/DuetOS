@@ -34,6 +34,7 @@ constexpr u8 kVtdIotlbDomainOnlyOrder = 0xFFu;
 
 constinit VtdIommuInfo g_iommus[kMaxIommus]{};
 constinit u32 g_iommu_count = 0;
+constinit u32 g_skipped_units = 0;
 constinit bool g_initialized = false;
 
 // Per-unit invalidation-queue state. Owned by vtd.cpp; the frames are
@@ -745,11 +746,24 @@ void VtdInit()
     }
 
     const u32 n = DmarDrhdCount();
-    for (u32 i = 0; i < n && g_iommu_count < kMaxIommus; ++i)
+    for (u32 i = 0; i < n; ++i)
     {
         const auto* drhd = DmarDrhd(i);
         if (drhd == nullptr || drhd->register_base == 0)
+        {
+            ++g_skipped_units;
             continue;
+        }
+        if (g_iommu_count >= kMaxIommus)
+        {
+            arch::SerialWrite("[vtd] iommu[");
+            SerialWriteDec(i);
+            arch::SerialWrite("] skipped (exceeds kMaxIommus, base=");
+            SerialWriteHex64(drhd->register_base);
+            arch::SerialWrite(")\n");
+            ++g_skipped_units;
+            continue;
+        }
 
         void* mmio = mm::MapMmio(drhd->register_base, kVtdRegisterWindowBytes);
         if (mmio == nullptr)
@@ -759,6 +773,7 @@ void VtdInit()
             arch::SerialWrite("] map failed (base=");
             SerialWriteHex64(drhd->register_base);
             arch::SerialWrite(")\n");
+            ++g_skipped_units;
             continue;
         }
 
@@ -773,6 +788,11 @@ void VtdInit()
         ++g_iommu_count;
     }
 #endif
+}
+
+u32 VtdSkippedUnitCount()
+{
+    return __atomic_load_n(&g_skipped_units, __ATOMIC_ACQUIRE);
 }
 
 bool VtdAvailable()
@@ -2360,6 +2380,8 @@ VtdFaultStats VtdFaultStatsSnapshot()
             arch::SerialWrite("[vtd] iommu[");
             SerialWriteDec(i);
             arch::SerialWrite("] program FAILED — leaving translation off\n");
+            for (u32 j = 0u; j < i; ++j)
+                (void)VtdDisableTranslationOnMmio(g_iommus[j], /*wait_hw_ready=*/true);
             return r;
         }
         if (disabled_preenabled)
@@ -2577,7 +2599,13 @@ void VtdResetForHostTest()
         g_host_vtd_irt_storage[i] = VtdIrte{};
     __atomic_store_n(&g_vtd_ir_active, false, __ATOMIC_RELEASE);
     __atomic_store_n(&g_vtd_ir_enable_busy, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_skipped_units, 0u, __ATOMIC_RELEASE);
     g_host_mmio_write_hook = nullptr;
+}
+
+void VtdSetSkippedUnitCountForHostTest(u32 count)
+{
+    __atomic_store_n(&g_skipped_units, count, __ATOMIC_RELEASE);
 }
 
 bool VtdRegisterFakeIommuForHostTest(const VtdIommuInfo& info)

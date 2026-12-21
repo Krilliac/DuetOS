@@ -489,6 +489,7 @@ Inherited from the v0 bridge:
 - **`Bp` planted before the kernel reaches the function will hit when the function is reached.** `Bp` planted *after* the kernel has run past the function does nothing visible until a future call. There's no rewind.
 - **GDB stub: no hardware watchpoints.** Software int3 breakpoints only. (Async `^C` / Pause *does* work — see the Path A caveats above; this line used to claim otherwise.)
 - **GDB stub: malformed packets get `E22`, they don't crash the VMM.** The stub's port is untrusted input (see the Path A caveats), so a short `G`, an `m`/`M` with no `,`, a bare `Z0`/`z0`, or a body that never terminates is rejected rather than parsed. A conforming client never sees this.
+- **No PCI bus in the VMM.** The guest enumerates an empty PCI bus, so PCI drivers (NVMe, AHCI, xHCI, e1000, virtio) cannot be debugged under `duetos-vmm`. Use QEMU (or Route A VFIO) for those. Device-assignment status and the probe live in [Windows-VMM.md § PCI and device assignment](Windows-VMM.md#pci-and-device-assignment-route-b).
 
 ## Source map
 

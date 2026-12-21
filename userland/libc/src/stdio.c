@@ -38,16 +38,13 @@ size_t println(const char* s)
     return puts_str(s) + puts_char('\n');
 }
 
-/* Convert |v| into base-10 ASCII at `out` (caller-sized buffer
- * of at least 21 bytes for INT64_MIN). Returns the number of
- * bytes written. */
-static size_t format_decimal(long v, char* out)
+/* Convert unsigned `u` into base-10 ASCII at `out` (caller-sized buffer
+ * of at least 20 bytes for ULONG_MAX). Returns the number of bytes
+ * written. */
+static size_t format_unsigned_decimal(unsigned long u, char* out)
 {
     char tmp[24];
     size_t n = 0;
-    int negative = (v < 0);
-    /* Use unsigned arithmetic to handle INT64_MIN cleanly. */
-    unsigned long u = negative ? (unsigned long)(-(v + 1)) + 1ul : (unsigned long)v;
     if (u == 0)
     {
         tmp[n++] = '0';
@@ -58,11 +55,23 @@ static size_t format_decimal(long v, char* out)
         u /= 10;
     }
     size_t w = 0;
-    if (negative)
-        out[w++] = '-';
     while (n > 0)
         out[w++] = tmp[--n];
     return w;
+}
+
+/* Convert signed `v` into base-10 ASCII at `out` (caller-sized buffer
+ * of at least 21 bytes for LONG_MIN). Returns the number of bytes
+ * written. */
+static size_t format_decimal(long v, char* out)
+{
+    if (v < 0)
+    {
+        out[0] = '-';
+        /* Unsigned negation: well-defined for LONG_MIN, no signed overflow. */
+        return 1 + format_unsigned_decimal(0ul - (unsigned long)v, out + 1);
+    }
+    return format_unsigned_decimal((unsigned long)v, out);
 }
 
 size_t print_int(long v)
@@ -171,7 +180,7 @@ size_t print_fmt(const char* fmt, ...)
         {
             char buf[24];
             const unsigned long u = is_long ? va_arg(ap, unsigned long) : (unsigned long)va_arg(ap, unsigned);
-            const size_t w = format_decimal((long)u, buf);
+            const size_t w = format_unsigned_decimal(u, buf);
             const ssize_t rc = write(STDOUT_FILENO, buf, w);
             if (rc > 0)
                 total += (size_t)rc;

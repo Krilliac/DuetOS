@@ -106,9 +106,12 @@ const char* AmdCpFirmwarePathName(AmdCpFirmwarePath path);
 // the *_UCODE_DATA registers (ADDR auto-increments from 0; trailing
 // version write per engine), then un-halt only on a complete required
 // set. Each engine's image is loaded via FwLoad + AmdGfxFwParse.
+// `bar5_bytes` is the actual mapped byte size of `bar5`; every required
+// register offset is validated before any MMIO write (fail-closed with
+// `ErrorCode::BufferTooSmall` if the BAR5 window is too small).
 // Returns Ok iff PFP+CE+ME loaded; Err{NotFound} if a required image
 // is missing. The caller generation-gates this path to GFX9/GFX10.
-::duetos::core::Result<void> AmdCpLoadMicrocode(void* bar5);
+::duetos::core::Result<void> AmdCpLoadMicrocode(void* bar5, u64 bar5_bytes);
 
 // Pure boot self-test of the halt-mask constants and generation gate.
 // Device-independent; PASSes under QEMU. Emits `[gpu/amd/ucode] selftest PASS`.

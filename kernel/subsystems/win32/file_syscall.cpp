@@ -435,10 +435,11 @@ void DoFileFstat(arch::TrapFrame* frame)
 void DoFileWrite(arch::TrapFrame* frame)
 {
     KDBG_3V(Win32Thunk, "win32/file", "DoFileWrite", "handle", frame->rdi, "buf", frame->rsi, "count", frame->rdx);
-    // Write up to rdx bytes from rsi into the handle at its
-    // current cursor. kCapFsWrite is gated centrally by
-    // `SyscallGate` (cap_table.def). Backing dispatch (ramfs
-    // refused; fat32 in-place) lives in fs::routing.
+    // Write up to rdx bytes from rsi into the handle at its current cursor.
+    // Pipe and DevPts stream handles authorize writes by handle possession +
+    // granted_access; every filesystem backing dynamically enforces
+    // kCapFsWrite inside WriteForProcessSyscall (so least-privilege children
+    // without kCapFsWrite can still write to inherited pipes and PTYs).
     core::Process* proc = core::CurrentProcess();
     if (proc == nullptr)
     {
@@ -465,7 +466,7 @@ void DoFileWrite(arch::TrapFrame* frame)
         frame->rax = static_cast<u64>(-1);
         return;
     }
-    const u64 wrote = fs::routing::WriteForProcess(proc, handle, stage, cap_bytes);
+    const u64 wrote = fs::routing::WriteForProcessSyscall(proc, handle, stage, cap_bytes);
     frame->rax = wrote;
 }
 

@@ -15,8 +15,9 @@
 #       all the signatures.
 #   2 — environment skip: QEMU not installed.
 #
-# The profile names mirror kernel/test/smoke_profile.h (the kernel
-# is the source of truth):
+# Kernel profiles mirror kernel/test/smoke_profile.h (the kernel is the
+# source of truth). `hw-passthrough` is the one host-only alias: it
+# boots kernel profile `bringup` with DUETOS_VFIO devices passed through:
 #
 #   bringup     — kernel boots through bringup-complete, sentinel,
 #                 exit. Smallest profile; verifies driver init and
@@ -40,6 +41,12 @@
 #                 and require the heartbeat to dump + restart the domain
 #                 (kernel built with -DDUETOS_INJECT_DOMAIN_FAULT=ON; point
 #                 run.sh at that build with DUETOS_BUILD_DIR).
+#   hw-passthrough — Route A (QEMU + VFIO): host-only alias over kernel
+#                 profile `bringup` with DUETOS_VFIO devices passed through;
+#                 asserts each device's PCI enumeration line (+ DUETOS_HW_EXPECT)
+#                 and writes smoke-hw-passthrough.devices. SKIPs (2) without
+#                 a configured, preflight-clean device. Host setup:
+#                 wiki/tooling/Hardware-Passthrough.md.
 #
 # Usage: profile-boot-smoke.sh <profile> <cmake-binary-dir>
 
@@ -47,7 +54,7 @@ set -eo pipefail
 
 if [[ $# -ne 2 ]]; then
     echo "usage: $0 <profile> <cmake-binary-dir>" >&2
-    echo "   profile = bringup | ring3 | pe-hello | pe-winapi | pe-threads | pe-winkill | linux | browser | cancellation-smp | domain-fault" >&2
+    echo "   profile = bringup | ring3 | pe-hello | pe-winapi | pe-threads | pe-winkill | linux | browser | cancellation-smp | domain-fault | hw-passthrough" >&2
     exit 2
 fi
 
@@ -79,6 +86,86 @@ fi
 if [[ ! -x "${RUN_SCRIPT}" ]]; then
     echo "SKIP: ${RUN_SCRIPT} not found"
     exit 2
+fi
+
+# hw-passthrough (Route A, wiki/tooling/Hardware-Passthrough.md): the kernel
+# runs its `bringup` profile under QEMU with the host PCI device(s) named in
+# DUETOS_VFIO passed through via vfio-pci (run.sh reads the same variable).
+# There is no kernel-side hw-passthrough profile: boot health is the gate, and
+# the host side asserts each passed-through device's PCI enumeration line.
+KERNEL_PROFILE="${PROFILE}"
+HW_PASSTHROUGH_BDFS=()
+HW_PASSTHROUGH_VIDS=()
+HW_PASSTHROUGH_DIDS=()
+HW_PASSTHROUGH_CLASSES=()
+HW_PASSTHROUGH_EXPECT=()
+# vendor:device IDs the emulated q35 topology in tools/qemu/run.sh always
+# exposes (q35 built-ins + every PCI -device model in QEMU_ARGS). A passthrough
+# device with one of these IDs would satisfy its marker even if passthrough
+# failed. tools/test/test-qemu-run-vfio-contract.py keeps this in sync with run.sh.
+HW_PASSTHROUGH_EMULATED_IDS=" 8086:29c0 8086:2918 8086:2922 8086:2930 1234:1111 1b36:0010 1b36:000d 8086:10d3 1af4:1044 1af4:1045 1af4:1042 8086:2668 "
+if [[ "${PROFILE}" == "hw-passthrough" ]]; then
+    KERNEL_PROFILE="bringup"
+    # shellcheck source=../qemu/vfio-args.sh
+    source "${REPO_ROOT}/tools/qemu/vfio-args.sh"
+    if ! duetos_vfio_collect; then
+        echo "FAIL: malformed DUETOS_VFIO='${DUETOS_VFIO:-}'" >&2
+        exit 1
+    fi
+    if [[ ${#DUETOS_VFIO_BDFS[@]} -eq 0 ]]; then
+        echo "SKIP: hw-passthrough requires DUETOS_VFIO=<BDF>[,<BDF>...] (a spare host device bound to vfio-pci)" >&2
+        exit 2
+    fi
+    vfio_root="${DUETOS_VFIO_HOST_ROOT:-}"
+    vfio_root="${vfio_root%/}"
+    vfio_sysfs="${vfio_root}/sys"
+    for vfio_bdf in "${DUETOS_VFIO_BDFS[@]}"; do
+        # A misconfigured host is an environment skip, not a kernel regression.
+        if ! vfio_reason="$(duetos_vfio_preflight "${vfio_bdf}")"; then
+            echo "SKIP: ${vfio_bdf}: ${vfio_reason}" >&2
+            exit 2
+        fi
+        if [[ ! -r "${vfio_sysfs}/bus/pci/devices/${vfio_bdf}/vendor" || \
+              ! -r "${vfio_sysfs}/bus/pci/devices/${vfio_bdf}/device" ]]; then
+            echo "FAIL: ${vfio_bdf}: missing sysfs vendor/device file" >&2
+            exit 1
+        fi
+        vfio_vid="$(< "${vfio_sysfs}/bus/pci/devices/${vfio_bdf}/vendor")"
+        vfio_did="$(< "${vfio_sysfs}/bus/pci/devices/${vfio_bdf}/device")"
+        vfio_cls="$(< "${vfio_sysfs}/bus/pci/devices/${vfio_bdf}/class")"
+        vfio_vid="${vfio_vid//[[:space:]]/}"
+        vfio_did="${vfio_did//[[:space:]]/}"
+        vfio_cls="${vfio_cls//[[:space:]]/}"
+        vfio_vid="${vfio_vid#0x}"
+        vfio_vid="${vfio_vid#0X}"
+        vfio_did="${vfio_did#0x}"
+        vfio_did="${vfio_did#0X}"
+        vfio_vid="${vfio_vid,,}"
+        vfio_did="${vfio_did,,}"
+        if [[ ! "${vfio_vid}" =~ ^[0-9a-f]{4}$ || ! "${vfio_did}" =~ ^[0-9a-f]{4}$ ]]; then
+            echo "FAIL: ${vfio_bdf}: unexpected sysfs vendor='${vfio_vid}' device='${vfio_did}'" >&2
+            exit 1
+        fi
+        vfio_id="${vfio_vid}:${vfio_did}"
+        if [[ "${HW_PASSTHROUGH_EMULATED_IDS}" == *" ${vfio_id} "* ]]; then
+            echo "FAIL: ${vfio_bdf} (${vfio_id}) has the same vendor:device as an emulated QEMU model; the guest-enumeration marker cannot prove passthrough. Use a different card." >&2
+            exit 1
+        fi
+        HW_PASSTHROUGH_BDFS+=("${vfio_bdf}")
+        HW_PASSTHROUGH_VIDS+=("${vfio_vid}")
+        HW_PASSTHROUGH_DIDS+=("${vfio_did}")
+        HW_PASSTHROUGH_CLASSES+=("${vfio_cls,,}")
+        echo "smoke: hw-passthrough device ${vfio_bdf} -> ${vfio_id} (${vfio_cls,,})"
+    done
+    # Operator-supplied real-device markers, e.g. a driver's ready line.
+    if [[ -n "${DUETOS_HW_EXPECT:-}" ]]; then
+        IFS=';' read -r -a hw_expect_extra <<< "${DUETOS_HW_EXPECT}"
+        for hw_marker in "${hw_expect_extra[@]}"; do
+            if [[ -n "${hw_marker}" ]]; then
+                HW_PASSTHROUGH_EXPECT+=("${hw_marker}")
+            fi
+        done
+    fi
 fi
 if ! command -v qemu-system-x86_64 > /dev/null 2>&1; then
     echo "SKIP: qemu-system-x86_64 not installed" >&2
@@ -140,7 +227,7 @@ fi
 QEMU_RC=0
 DUETOS_TIMEOUT="${DUETOS_TIMEOUT:-480}" \
 DUETOS_SMP="${QEMU_SMP}" \
-DUETOS_SMOKE_PROFILE="${PROFILE}" \
+DUETOS_SMOKE_PROFILE="${KERNEL_PROFILE}" \
     "${RUN_SCRIPT}" > "${SERIAL_LOG}" 2>&1 || QEMU_RC=$?
 
 # Decode the run.sh exit status against the kernel's hierarchical
@@ -210,7 +297,7 @@ fi
 common_expected=(
     "boot : metrics bringup-complete"
     "package staged and runtime open; activation disabled, compatibility manager retained"
-    "[smoke] profile=${PROFILE} complete"
+    "[smoke] profile=${KERNEL_PROFILE} complete"
     "[string-selftest] PASS"
     "[hexdump-selftest] PASS"
     "[fs/vfs] self-test OK"
@@ -579,9 +666,15 @@ case "${PROFILE}" in
         # boot fault-domain self-tests (selftest.throttle) print them on
         # purpose.
         ;;
+    hw-passthrough)
+        # Kernel bringup has no scenario lines. Operator-supplied real-device
+        # markers (DUETOS_HW_EXPECT) run here, and each passed-through device's
+        # PCI enumeration line is asserted explicitly below.
+        scenario=("${HW_PASSTHROUGH_EXPECT[@]}")
+        ;;
     *)
         echo "error: unknown profile '${PROFILE}'" >&2
-        echo "  valid: bringup ring3 pe-hello pe-winapi pe-threads pe-winkill linux browser cancellation-smp domain-fault" >&2
+        echo "  valid: bringup ring3 pe-hello pe-winapi pe-threads pe-winkill linux browser cancellation-smp domain-fault hw-passthrough" >&2
         exit 2
         ;;
 esac
@@ -590,7 +683,7 @@ esac
 # (bringup runs none). A self-test FAIL is forbidden on every row.
 if [[ " ${DUETOS_EXTRA_CMDLINE:-} " == *" kpti=on "* ]]; then
     scenario+=("[kpti] active:")
-    if [[ "${PROFILE}" != "bringup" ]]; then
+    if [[ "${KERNEL_PROFILE}" != "bringup" ]]; then
         scenario+=("[kpti-selftest] PASS")
     fi
 fi
@@ -637,7 +730,7 @@ missing=()
 VERDICT_OUTPUT=""
 if ! VERDICT_OUTPUT=$("${PYTHON_BIN}" "${VERDICT_SCRIPT}" "${SERIAL_LOG}" \
     --expected-cpus "${EXPECTED_CPUS}" \
-    --completion-sentinel "[smoke] profile=${PROFILE} complete" \
+    --completion-sentinel "[smoke] profile=${KERNEL_PROFILE} complete" \
     --expected-exit-class pass); then
     echo "STRICT BOOT VERDICT: ${VERDICT_OUTPUT}"
     fail=1
@@ -676,8 +769,8 @@ if grep -aqF '[boot-report] begin' "${SERIAL_LOG}"; then
         missing+=("[boot-report] result=pass")
         fail=1
     fi
-    if ! grep -aF "[smoke] profile=${PROFILE} complete" "${SERIAL_LOG}" > /dev/null; then
-        missing+=("[smoke] profile=${PROFILE} complete")
+    if ! grep -aF "[smoke] profile=${KERNEL_PROFILE} complete" "${SERIAL_LOG}" > /dev/null; then
+        missing+=("[smoke] profile=${KERNEL_PROFILE} complete")
         fail=1
     fi
     # The [boot-report] covers boot health only; per-profile scenario
@@ -706,6 +799,30 @@ else
         fi
         if ! grep -aF -- "$sig" "${SERIAL_LOG}" > /dev/null; then
             missing+=("$sig")
+            fail=1
+        fi
+    done
+fi
+
+if [[ "${PROFILE}" == "hw-passthrough" ]]; then
+    HW_DEVICES_FILE="${BIN_DIR}/smoke-hw-passthrough.devices"
+    : > "${HW_DEVICES_FILE}"
+    for idx in "${!HW_PASSTHROUGH_BDFS[@]}"; do
+        dev_bdf="${HW_PASSTHROUGH_BDFS[$idx]}"
+        dev_vid="${HW_PASSTHROUGH_VIDS[$idx]}"
+        dev_did="${HW_PASSTHROUGH_DIDS[$idx]}"
+        dev_cls="${HW_PASSTHROUGH_CLASSES[$idx]}"
+        # Matches kernel/drivers/pci/pci.cpp:1535-1540 (arch::SerialWriteHex
+        # prints 16 lowercase hex digits with 0x prefix; PciVendorName sits in
+        # parentheses between vid= and did= and may contain nested parentheses
+        # like "Red Hat (qemu)" but never "=").
+        dev_re="vid=0x000000000000${dev_vid}\\([^=]{1,40}\\) did=0x000000000000${dev_did}([^0-9a-f]|\$)"
+        printf 'bdf=%s id=%s:%s class=%s\n' "${dev_bdf}" "${dev_vid}" "${dev_did}" "${dev_cls}" >> "${HW_DEVICES_FILE}"
+        dev_matches="$(grep -aE "${dev_re}" "${SERIAL_LOG}" || true)"
+        if [[ -n "${dev_matches}" ]]; then
+            printf '%s\n' "${dev_matches}" >> "${HW_DEVICES_FILE}"
+        else
+            missing+=("pci vid=0x000000000000${dev_vid} did=0x000000000000${dev_did} (${dev_bdf})")
             fail=1
         fi
     done

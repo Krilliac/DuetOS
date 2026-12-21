@@ -132,6 +132,13 @@ u64 ReadToUserAtForProcess(::duetos::core::Process* proc, u64 handle, void* user
 /// NO capability check — caller (syscall layer) is responsible.
 u64 WriteForProcess(::duetos::core::Process* proc, u64 handle, const void* src, u64 len);
 
+/// Syscall entry variant of `WriteForProcess`: enforces `kCapFsWrite`
+/// dynamically (recording a sandbox denial when withheld) for every filesystem
+/// backing, while allowing writes to already-held `Pipe` and `DevPts` stream
+/// handles without `kCapFsWrite` so least-privilege children
+/// (`CapSetUserLaunch`) can write to inherited pipes and pseudo-terminals.
+u64 WriteForProcessSyscall(::duetos::core::Process* proc, u64 handle, const void* src, u64 len);
+
 /// Positional WriteForProcess (SYS_FILE_WRITE_AT): writes at `position`
 /// (which may equal, but not exceed, the current live file size: no holes)
 /// and never moves the cursor; may still grow the file past its end. Pipes

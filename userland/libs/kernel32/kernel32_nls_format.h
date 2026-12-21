@@ -436,6 +436,8 @@ static inline int nls_widen_expand(const char* src, const unsigned short* dec, c
  *      tables. */
 static inline int nls_sortkey_core(const unsigned short* src, int src_len, unsigned char* dst, int dst_cap)
 {
+    if (src == 0 || src_len < 0 || dst_cap < 0 || src_len >= 0x7FFFFFFF)
+        return 0;
     const int needed = src_len + 1;
     if (dst == 0 || dst_cap == 0)
         return needed;

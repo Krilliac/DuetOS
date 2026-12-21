@@ -76,10 +76,13 @@ backend layer.
 [ Producer ]                       winmm / xaudio2 / native apps (future)
         |
 [ Audio backend ]                  kernel/subsystems/audio/audio_backend.{h,cpp}
-        |   (Init / Start / Stop / WritePcmS16Stereo / WriteSine)
+        |   (Init / Start / Stop / WritePcm* / WriteSine / AudioOnOutputDeviceChange)
         |
-[ HDA driver ]                     kernel/drivers/audio/hda/
-        |   (StreamArm / StreamFillBdl / StreamRun / ConfigureOutputPath)
+[ HDA PCM layer ]                  kernel/drivers/audio/hda_pcm.{h,cpp}
+        |   (HdaPcmOpen / Start / Stop / Close / WithRingLocked / StreamPos)
+        |
+[ HDA driver ]                     kernel/drivers/audio/hda.{h,cpp}
+        |   (StreamArm / StreamFillBdl / StreamRun / ConfigureOutputPath / HDMI hotplug)
         |
 [ Audio codec ]
 ```
@@ -164,10 +167,13 @@ the audible result is unverified (DuetOS audio is QEMU-smoke-only).
   group, DAC and line-out pin; `ConfigureOutputPath` succeeds and
   the boot self-test confirms `DMA LPIB advanced (routed, audible
   path)`.
-- **No IRQ-driven refill.** BDL entries have IOC = 0; the HDA
-  DMA loops the ring forever. A producer that wants longer
-  playback than the ring fits (~85 ms at the v0 format) needs
-  the IRQ + per-buffer refill path that's a future slice.
+- **HdaPcm backing & IOC-enabled BDL.** `audio_backend.{h,cpp}` now
+  opens both its playback and capture DMA rings through `hda_pcm.{h,cpp}`
+  (`HdaPcmOpen` with a 4-period IOC=1 BDL, IOMMU-scoped DMA, and
+  lifecycle-serialized `HdaPcmClose`), and registers an HDMI hotplug
+  callback (`hda::HdaSetHdmiHotplugCallback` -> `AudioOnOutputDeviceChange`
+  -> `AudioSetOutputBackend`). Legacy PCI INTx via ACPI `_PRT` remains a
+  documented GAP until an `_PRT` evaluator lands in `kernel/acpi/`.
 - **Capture front-end: one read cursor per recording process.**
   `SYS_AUDIO_READ` reads the shared HDA capture ring through the calling
   process's own cursor (`kernel/subsystems/audio/audio_capture_readers.h`,
@@ -201,7 +207,13 @@ the audible result is unverified (DuetOS audio is QEMU-smoke-only).
 ## Wave 24 HDMI/DP HDA Audio, PCM Resampler & UAC 2.0 Isochronous Clock/Pacing
 
 - `kernel/drivers/audio/hda_hdmi.{h,cpp}` & `hda.{h,cpp}` add fail-closed ELD v2 parsing (CEA-861 SADs, speaker allocation, monitor name, HDMI/DP port ID), Digital Converter (`DIG1/2/3`) & CEA-861 Audio InfoFrame (`0x84`) checksummed packet builders, 2.0/5.1/7.1 channel slot mapping, unsolicited `PD`/`ELDV` pin-sense handling, and a fixed-point PCM format converter (`S16`/`S24_3LE`/`S32`), ITU-R BS.775 5.1/7.1-to-stereo downmixer, and Linear/Cubic-Hermite resampler (`44.1kHz <-> 48kHz/96kHz`).
-- `kernel/drivers/usb/usb_audio.{h,cpp}` adds UAC 2.0 `CS_SAM_FREQ_CONTROL` (`CUR`/`RANGE`), `CS_CLOCK_VALID_CONTROL`, Feature Unit Q8.8 volume/mute codecs, and `UsbAudioIsochPacer` (`10.14` FS / `16.16` HS feedback drift tracking) (`test_hda_hdmi_uac2_wave24`; physical HDMI/UAC2 silicon remains unverified).
+- `kernel/drivers/usb/usb_audio.{h,cpp}` adds UAC 2.0 `CS_SAM_FREQ_CONTROL` (`CUR`/`RANGE`), `CS_CLOCK_VALID_CONTROL`, Feature Unit Q8.8 volume/mute codecs, and `UsbAudioIsochPacer` (`10.14` FS / `16.16` HS feedback drift tracking) (`test_hda_hdmi_uac2_wave24`).
+
+## USB Audio Isochronous Playback (`usb_audio_isoch.{h,cpp}`)
+
+- `kernel/drivers/usb/usb_audio_isoch.{h,cpp}` drives the primary USB Audio device's isochronous OUT endpoint over xHCI (`xhci_isoch.cpp`) using three 10 ms batches filled from `UsbAudioIsochFillPacket` (backed by `UsbAudioIsochPacer` for 44.1 / 48 / 96 kHz cadence, emitting zero-padded silence on PCM ring underrun).
+- `UsbAudioHasActiveOutput()` is gated on `isoch_drain_online`, which flips true only after hardware completes its first isochronous OUT batch and flips false on detach, overdue completion (>100 ms), or fatal transfer error so `audio_backend` falls back cleanly to HDA.
+- Verified on QEMU `-device usb-audio` via `tools/test/usb-audio-isoch-smoke.sh` (both `[usb-audio-isoch] drain online` and `[usb-audio-isoch] drain progress` with advancing packet counts) and host tests `test_usb_audio_isoch_gate`, `test_xhci_isoch`, and `test_xhci_lifecycle_w3sc2`; physical bare-metal UAC1/UAC2 silicon audible output and USB Audio capture (isochronous IN) remain unverified / GAP.
 
 ## Related Pages
 

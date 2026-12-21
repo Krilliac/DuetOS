@@ -53,17 +53,93 @@ static inline unsigned int DuetSteamParseAppIdText(const char* buf, unsigned int
 }
 
 /*
- * Map a Steam Cloud relative filename (`rel_name`) into a safe flat
- * FAT32 path under `/disk/0/steam_cloud/`.
+ * Injective `%`-encoder for a validated Steam Cloud relative filename.
  *
  * Security / robustness rules:
  *   - Rejects null, empty, leading `/` or `\`, any `..` substring,
- *     drive colons (`:`), and control bytes (< 0x20 or 0x7F).
- *   - Flattens internal path separators (`/`, `\`) into `_` so nested
- *     save names (e.g. `saves/slot1.dat`) store cleanly in the single
- *     `/disk/0/steam_cloud/` directory without requiring recursive mkdir.
- *   - Returns length written (excluding NUL), or 0 on rejection / small cap.
+ *     drive colons (`:`), FAT32-illegal punctuation, and control bytes.
+ *   - Encodes `%` -> `%25`, `/` -> `%2F`, `\` -> `%5C` so nested paths
+ *     flatten cleanly into `/disk/0/steam_cloud/` WITHOUT colliding with
+ *     literal underscores (e.g. `a/b.sav` vs `a_b.sav`).
+ *   - Fails closed (writes NUL at out[0] and returns 0) on rejection or
+ *     insufficient buffer capacity.
  */
+static inline unsigned int duet_steam_append_encoded_rel(const char* rel_name, char* out, unsigned int pos,
+                                                         unsigned int cap)
+{
+    if (!rel_name || !out || rel_name[0] == '\0' || pos + 1u >= cap)
+    {
+        if (out && cap > 0u)
+            out[0] = '\0';
+        return 0u;
+    }
+    if (rel_name[0] == '/' || rel_name[0] == '\\')
+    {
+        out[0] = '\0';
+        return 0u;
+    }
+
+    int has_alnum = 0;
+    for (unsigned int i = 0u; rel_name[i] != '\0'; ++i)
+    {
+        unsigned char c = (unsigned char)rel_name[i];
+        if (c < 0x20u || c == 0x7Fu || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
+        {
+            out[0] = '\0';
+            return 0u;
+        }
+        if (c == '.' && rel_name[i + 1u] == '.')
+        {
+            out[0] = '\0';
+            return 0u;
+        }
+        if (c == '%' || c == '/' || c == '\\')
+        {
+            if (pos + 3u >= cap)
+            {
+                out[0] = '\0';
+                return 0u;
+            }
+            out[pos++] = '%';
+            if (c == '%')
+            {
+                out[pos++] = '2';
+                out[pos++] = '5';
+            }
+            else if (c == '/')
+            {
+                out[pos++] = '2';
+                out[pos++] = 'F';
+            }
+            else
+            {
+                out[pos++] = '5';
+                out[pos++] = 'C';
+            }
+        }
+        else
+        {
+            if (pos + 1u >= cap)
+            {
+                out[0] = '\0';
+                return 0u;
+            }
+            out[pos++] = (char)c;
+            if (c != '_' && c != '.')
+                has_alnum = 1;
+        }
+    }
+
+    if (!has_alnum)
+    {
+        out[0] = '\0';
+        return 0u;
+    }
+
+    out[pos] = '\0';
+    return pos;
+}
+
 static inline unsigned int DuetSteamSanitizeCloudPath(const char* rel_name, char* out, unsigned int cap)
 {
     static const char kPrefix[] = "/disk/0/steam_cloud/";
@@ -71,34 +147,55 @@ static inline unsigned int DuetSteamSanitizeCloudPath(const char* rel_name, char
 
     if (!rel_name || !out || rel_name[0] == '\0' || cap <= kPrefixLen + 1u)
         return 0u;
-    if (rel_name[0] == '/' || rel_name[0] == '\\')
+
+    unsigned int pos = 0u;
+    for (; pos < kPrefixLen; ++pos)
+        out[pos] = kPrefix[pos];
+    return duet_steam_append_encoded_rel(rel_name, out, pos, cap);
+}
+
+/*
+ * AppID-scoped variant mapping `rel_name` onto
+ * `/disk/0/steam_cloud/<appid>_<encoded>` so saves from distinct titles
+ * never share filenames.
+ */
+static inline unsigned int DuetSteamSanitizeCloudPathForApp(unsigned int appid, const char* rel_name, char* out,
+                                                            unsigned int cap)
+{
+    static const char kPrefix[] = "/disk/0/steam_cloud/";
+    const unsigned int kPrefixLen = 20u;
+
+    if (!rel_name || !out || rel_name[0] == '\0' || cap <= kPrefixLen + 3u)
         return 0u;
 
     unsigned int pos = 0u;
     for (; pos < kPrefixLen; ++pos)
         out[pos] = kPrefix[pos];
 
-    int has_alnum = 0;
-    for (unsigned int i = 0u; rel_name[i] != '\0'; ++i)
+    char digits[12];
+    unsigned int dlen = 0u;
+    unsigned int v = appid;
+    if (v == 0u)
     {
-        unsigned char c = (unsigned char)rel_name[i];
-        if (c < 0x20u || c == 0x7Fu || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
-            return 0u;
-        if (c == '.' && rel_name[i + 1u] == '.')
-            return 0u;
-        char mapped = (c == '/' || c == '\\') ? '_' : (char)c;
-        if (pos + 1u >= cap)
-            return 0u;
-        out[pos++] = mapped;
-        if (mapped != '_' && mapped != '.')
-            has_alnum = 1;
+        digits[dlen++] = '0';
     }
-
-    if (!has_alnum)
+    else
+    {
+        while (v != 0u && dlen < (unsigned int)sizeof(digits))
+        {
+            digits[dlen++] = (char)('0' + (v % 10u));
+            v /= 10u;
+        }
+    }
+    if (pos + dlen + 2u >= cap)
+    {
+        out[0] = '\0';
         return 0u;
-
-    out[pos] = '\0';
-    return pos;
+    }
+    for (unsigned int k = 0u; k < dlen; ++k)
+        out[pos++] = digits[dlen - 1u - k];
+    out[pos++] = '_';
+    return duet_steam_append_encoded_rel(rel_name, out, pos, cap);
 }
 
 #endif /* DUETOS_STEAM_APPID_PARSE_H */

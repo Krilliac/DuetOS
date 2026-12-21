@@ -42,12 +42,26 @@ KObject* NamedKObjectFind(const NamedKObjectScope& scope, KObjectType type, cons
 /// object and refreshes its LRU timestamp without taking an extra
 /// ref). On insert, acquires one table ref on `obj` and enforces
 /// per-domain quota + cross-domain eviction isolation via
-/// `NamedKObjectTable::PickSlotForScope`. Returns false on
-/// invalid args, refcount failure, or table saturation when no
-/// eligible slot exists without evicting another domain/global.
+/// `NamedKObjectTable::PickSlotForScope`. When the global table has
+/// no empty slots and the caller is below its own per-domain cap (or
+/// Global\), orphaned non-global entries whose sole remaining ref is
+/// the table itself (`refcount == 1`) are reclaimed LRU-first so
+/// exited domains cannot permanently exhaust the table (gm:s25:00).
+/// Returns false on invalid args, refcount failure, or table
+/// saturation when every non-global slot is still actively referenced.
 bool NamedKObjectRegister(const NamedKObjectScope& scope, KObjectType type, const char* name, KObject* obj);
 
-/// Boot self-test exercising scoped Find/Register/refcount/isolation.
+/// Remove `(scope, type, name)` from the registry if present and drop
+/// the table's reference outside the table lock. Returns true iff an
+/// entry was removed.
+bool NamedKObjectUnregister(const NamedKObjectScope& scope, KObjectType type, const char* name);
+
+/// Remove every entry registered under `scope` and drop their table
+/// references outside the table lock. Returns the number of entries
+/// purged.
+u32 NamedKObjectPurgeScope(const NamedKObjectScope& scope);
+
+/// Boot self-test exercising scoped Find/Register/Unregister/refcount/isolation.
 void NamedKObjectSelfTest();
 
 } // namespace duetos::ipc

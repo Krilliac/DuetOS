@@ -69,6 +69,7 @@ class SocketOwnershipDnsReceiptContract(unittest.TestCase):
             "kSockOpConnect",
             "kSockOpListen",
             "kSockOpAccept",
+            "kSockOpAcceptFlags",
             "kSockOpSendto",
             "kSockOpRecvfrom",
             "kSockOpShutdown",
@@ -87,6 +88,9 @@ class SocketOwnershipDnsReceiptContract(unittest.TestCase):
     def test_native_create_and_accept_stamp_the_caller(self) -> None:
         self.assertIn("SocketSetOwner(static_cast<u32>(idx), caller_pid)", case_body(self.block, "kSockOpCreate"))
         self.assertIn("SocketSetOwner(static_cast<u32>(accepted), caller_pid)", case_body(self.block, "kSockOpAccept"))
+        self.assertIn(
+            "SocketSetOwner(static_cast<u32>(accepted), caller_pid)", case_body(self.block, "kSockOpAcceptFlags")
+        )
 
     def test_linux_sockets_are_never_stamped_with_a_native_owner(self) -> None:
         linux = read("subsystems/linux/syscall_socket.cpp")

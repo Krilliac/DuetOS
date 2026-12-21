@@ -151,6 +151,7 @@ struct Socket
     // namespace paths starting with NUL via explicit unix_path_len).
     u32 unix_path_len;
     i32 unix_peer_idx;
+    u64 unix_peer_generation;
     char unix_path[kSocketUnixPathCap];
 
     // Socket option state (SO_REUSEADDR, TCP_NODELAY, SO_ERROR, SO_SNDBUF, SO_RCVBUF).
@@ -184,10 +185,18 @@ struct Socket
     // 127.x.x.x and a listener is bound to the requested port,
     // both ends are paired through two kernel pipe pool slots
     // (one ring per direction). Send/recv on a paired socket
-    // bypass the on-wire TCP stack entirely.
+    // bypass the on-wire TCP stack entirely. In-flight pipe ops
+    // increment loopback_pipe_{recv,send}_ops under g_sock_lock
+    // so SocketShutdown defers PipeRelease{Read,Write} until
+    // every caller unwinds (preventing pipe-slot reuse races).
     bool loopback_paired;
+    bool loopback_pipe_recv_release_due;
+    bool loopback_pipe_send_release_due;
+    u8 _pad_loopback[1];
     i32 loopback_pipe_recv_idx;
     i32 loopback_pipe_send_idx;
+    u32 loopback_pipe_recv_ops;
+    u32 loopback_pipe_send_ops;
     i32 loopback_pending_accept_idx;
 
     // Receive timeout (SO_RCVTIMEO-style), in scheduler ticks. 0 = block

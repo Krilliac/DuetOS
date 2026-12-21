@@ -760,18 +760,20 @@ bool VfsMountVisibleFromRoot(const RamfsNode* root, const char* mount_point);
 /// so direct FAT32 paths and routing-layer paths use the same spelling.
 bool VfsFormatDiskMountPoint(u32 idx, char* dst, u64 dst_cap);
 
-/// Resolve `path` to the longest visible non-ramfs mount for `root`.
-/// Hidden mount points are skipped instead of shadowing shorter
-/// visible mounts or root-local ramfs paths. `path_max` bounds the
-/// scan exactly like `VfsLookup`; the resolver never walks past it
-/// looking for a NUL. `out_subpath` receives the in-mount absolute
-/// tail (`/` when `path == mount_point`).
+/// Legacy boot/selftest-only pointer variant of `VfsMountResolveVisibleCopy`.
+/// Returns a raw pointer into `g_mounts[]` after dropping `g_mount_table_lock`,
+/// so runtime callers racing `VfsUmount` MUST use `VfsMountResolveVisibleCopy`
+/// instead (gm:s25:01; enforced by `test-w8-followup-hardening-contract.py`).
 const MountEntry* VfsMountResolveVisible(const RamfsNode* root, const char* path, u64 path_max,
                                          const char** out_subpath);
 
-/// Value-snapshot sibling of `VfsMountResolveVisible`: copies the matched
-/// `MountEntry` under synchronization so concurrent mount/unmount cannot race
-/// readers inspecting the returned entry.
+/// Resolve `path` to a coherent value snapshot of the longest visible
+/// non-ramfs mount for `root` under `g_mount_table_lock` (via
+/// `VfsMountEnumerate`). Hidden mount points are skipped instead of shadowing
+/// shorter visible mounts or root-local ramfs paths. `path_max` bounds the
+/// scan exactly like `VfsLookup`; `out_subpath` receives the in-mount absolute
+/// tail (`/` when `path == mount_point`). Safe against concurrent `VfsUmount`
+/// and slot reuse (gm:s25:01).
 bool VfsMountResolveVisibleCopy(const RamfsNode* root, const char* path, u64 path_max, MountEntry* out_entry,
                                 const char** out_subpath);
 

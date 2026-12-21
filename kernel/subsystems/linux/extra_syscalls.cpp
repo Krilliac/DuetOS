@@ -2058,6 +2058,48 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
 
         u64 total = 0;
         i64 transfer_error = 0;
+        fs::VfsQuotaWriteGuard q_guard{};
+        u64 q_old = output_size;
+        if (to_copy > 0 && q_guard.Lock(fs::VfsBackend::Fat32, 0u))
+        {
+            if ((output_flags & core::Process::kLinuxFdFlagPendingCreate) != 0)
+            {
+                q_old = 0u;
+            }
+            else
+            {
+                fs::fat32::DirEntry live_dst{};
+                bool dst_ok = false;
+                if (output_snapshot.vfs_object != 0)
+                {
+                    dst_ok = fs::fat32::Fat32EntryAtSlot(vol, output_snapshot.vfs_object,
+                                                         output_snapshot.vfs_generation, &live_dst);
+                }
+                else
+                {
+                    dst_ok = fs::fat32::Fat32LookupPath(vol, output_snapshot.path, &live_dst);
+                }
+                if (!dst_ok)
+                {
+                    mm::KFree(stage);
+                    return kEIO;
+                }
+                q_old = live_dst.size_bytes;
+            }
+            u64 q_want_end = q_old;
+            if (dst_base <= 0xFFFFFFFFull)
+            {
+                const u64 max_copy = 0xFFFFFFFFull - dst_base;
+                const u64 bounded_end = dst_base + ((to_copy < max_copy) ? to_copy : max_copy);
+                if (bounded_end > q_want_end)
+                    q_want_end = bounded_end;
+            }
+            if (const i64 q_err = q_guard.Reserve(p, q_old, q_want_end); q_err < 0)
+            {
+                mm::KFree(stage);
+                return q_err;
+            }
+        }
         if (copy_backward)
         {
             u64 remaining = to_copy;
@@ -2164,6 +2206,23 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
                 total += static_cast<u64>(wr);
                 if (static_cast<u64>(wr) < to_write)
                     break;
+            }
+        }
+        if (q_guard.Locked())
+        {
+            if (total > 0)
+            {
+                u64 final_size = q_old;
+                const u64 written_end = dst_base + total;
+                if (written_end > final_size)
+                    final_size = written_end;
+                if (output_size > final_size)
+                    final_size = output_size;
+                (void)q_guard.Commit(final_size, q_old);
+            }
+            else
+            {
+                (void)q_guard.Abort();
             }
         }
         src_off = src_base + total;

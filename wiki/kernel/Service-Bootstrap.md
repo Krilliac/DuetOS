@@ -277,9 +277,13 @@ DORMANT reason change are allowed; READY to DORMANT is refused
 already been granted and the directory has no un-ready edge.
 
 `serviced`, `execd`, and `displayd` initialize their engines and then declare
-DORMANT (`ingress-unavailable`): the endpoint ingress they would serve through
-does not exist yet. `netd` declares READY only after `listen()`. `registryd`
-still exits 73 without declaring anything.
+DORMANT (`ingress-unavailable`): `SYS_SERVICE_ENDPOINT_OP` (243) exists, but
+the domain-specific kernel surfaces they require to serve real requests
+(authenticated `LifecycleBroker` snapshot/event ingress for `serviced`,
+sealed `SourceImage`/`LoadPlan` KObject kinds in `duet_kobject_type` for
+`execd`, and the revocable `DisplayMaster` lease + surface/input KObjects for
+`displayd`) do not exist yet. `netd` declares READY only after `listen()`.
+`registryd` still exits 73 without declaring anything.
 
 ### Start order is not serving
 

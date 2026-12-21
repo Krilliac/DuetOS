@@ -195,10 +195,16 @@ case). (Security audit, 2026-06-07.)
 
 [`kernel/acpi/acpi_rust/`](../../kernel/acpi/acpi_rust/) is a small Rust
 crate that exposes byte-stream decoders for the fixed-shape tables
-(RSDP / RSDT / XSDT / MADT headers). The C++ side calls into it through
-a thin C wrapper. The choice was made because table-bytes-from-firmware
-is exactly the call-site profile where memory safety matters more than
-C++ ergonomics. See [Rust Subsystems](../tooling/Rust-Subsystems.md).
+(RSDP / RSDT / XSDT / MADT / MCFG / SRAT). The C++ side calls into it
+through a thin C wrapper after bounding the Multiboot2 snapshot walk
+(`FindRsdpInMultiboot` validates header/tag bounds and returns the
+bounded tag payload length, and `AcpiRsdpLengthForRust` verifies the
+RSDP v1/v2 byte span without reading past the tag). Inside `acpi_rust`,
+`slice_from_raw` rejects lengths above `isize::MAX`, `parse_rsdp`
+validates v2 `length` within `36..=buf.len()` before checksumming, and
+MADT/MCFG/SRAT entry parsers use checked arithmetic. The choice was
+made because table-bytes-from-firmware is exactly the call-site profile
+where memory safety matters more than C++ ergonomics. See [Rust Subsystems](../tooling/Rust-Subsystems.md).
 
 ## Threading and Locking
 

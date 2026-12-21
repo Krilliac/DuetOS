@@ -159,12 +159,15 @@ The repository now has one shared Rust foundation **and actual Rust subsystem co
   Fuzzed directly via `cargo fuzz` (not a `tests/fuzz/fuzz_*.cpp`
   harness — see `kernel/net/wifi80211_rust/fuzz/`), one target per
   FFI entry point.
-- `/kernel/net/hci_rust/` (`duetos_hci`) parses Bluetooth HCI
-  event packets and the Command Complete, Command Status,
-  Disconnection Complete, LE Meta, Read_Local_Version, and
-  Read_BD_ADDR bodies. `kernel/net/bluetooth/hci.cpp` delegates
-  the Read_Local_Version + Read_BD_ADDR rparam decoders to the
-  crate.
+- `/kernel/net/hci_rust/` (`duetos_hci`) parses transport-stripped
+  Bluetooth HCI events (2-byte event header, Command Complete,
+  Command Status, Disconnection Complete, Read_Local_Version, and
+  Read_BD_ADDR; no H:4 packet-type prefix). Every one of its 6
+  `extern "C"` exports has a live kernel caller in
+  `kernel/net/bluetooth/hci.cpp` or `kernel/net/bluetooth/bt_host.cpp`,
+  pinned by `tools/test/test-hci-rust-adoption-contract.py`, tested via
+  `tools/dev/cargo-host-test.sh kernel/net/hci_rust`, and differentially
+  fuzzed against `hci.cpp` in `tests/fuzz/fuzz_bt_hci.cpp`.
 - `/kernel/drivers/net/iwlwifi_fw_rust/` (`duetos_iwlwifi_fw`)
   walks the Intel iwlwifi TLV firmware blob: 88-byte preamble
   (zero + magic + 64-byte name + ver + build + 8 ignored) +

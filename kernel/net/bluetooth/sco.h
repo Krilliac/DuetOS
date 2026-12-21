@@ -14,15 +14,14 @@
  *     length) and an audio sink callback for inbound voice data.
  *   - ScoUsbAltSetting: the btusb interface-1 alternate setting a voice
  *     stream needs (Bluetooth Core Vol 4 Part B section 2.1.1 table).
+ *   - ScoIsochReassembler / ScoIsochSegment: USB isochronous framing for
+ *     btusb interface-1 IN/OUT transfers (Vol 4 Part B section 2.1).
  *
- * GAP: voice data cannot flow on USB transports yet. btusb carries SCO on
- * interface 1 isochronous endpoints, and drivers/usb/xhci.h has no
- * isochronous endpoint API (no XhciConfigureIsochEndpoint /
- * XhciIsochSubmit / XhciIsochPoll; only control, bulk and interrupt).
- * Selecting the alternate setting is a standard SET_INTERFACE via
- * XhciControlOut, but without isoch TRBs there is nothing to stream.
- * ScoManager therefore stops at HCI signalling; ScoEncodeData /
- * ScoDecodeData are the framing an isoch (or UART H4) path will use.
+ * GAP: btusb carries SCO on interface 1 isochronous endpoints
+ * (`BtusbScoRequestAlt`, `BtusbSendSco`, `BtusbSetScoIngressHook`), and
+ * ScoManager provides `SendAudio` / `HandleData`, but the Bluetooth host
+ * glue (`bt_host.cpp`) and an HFP audio-pipeline bridge (CVSD/mSBC codec
+ * <-> audio_backend) are not wired yet.
  *
  * Threading: ScoManager has no lock; Bluetooth host task only.
  */
@@ -53,6 +52,7 @@ inline constexpr u8 kHciReasonRejectSecurity = 0x0Eu;
 inline constexpr u8 kHciReasonRejectUnacceptableAddr = 0x0Fu;
 
 inline constexpr u32 kScoMaxLinks = 2u;
+inline constexpr u32 kScoHeaderBytes = 3u;
 inline constexpr u32 kScoMaxPayload = 255u;
 
 struct ScoParams
@@ -91,6 +91,31 @@ u32 ScoEncodeData(u8* out, u32 cap, u16 handle, const u8* data, u32 len);
 /// mode. Returns 0 (no isoch bandwidth) for 0 links or out-of-range.
 u8 ScoUsbAltSetting(u32 links, bool sixteen_bit, bool transparent);
 
+/// Reassemble HCI SCO data packets from USB isochronous IN payloads (Core
+/// 5.4 Vol 4 Part B §2.1: one SCO packet may span multiple isoch packets,
+/// and one isoch packet may carry multiple SCO packets). Resynchronises
+/// one byte at a time if the 2-bit RFU field in the SCO header is non-zero.
+class ScoIsochReassembler
+{
+  public:
+    using PacketFn = void (*)(void* ctx, const u8* pkt, u32 len);
+
+    void Reset();
+    void Feed(const u8* bytes, u32 len, PacketFn on_pkt, void* ctx);
+    u32 Dropped() const { return dropped_; }
+
+  private:
+    u8 buf_[kScoHeaderBytes + kScoMaxPayload] = {};
+    u32 have_ = 0u;
+    u32 want_ = 0u;
+    u32 dropped_ = 0u;
+};
+
+/// Copy the next USB isochronous OUT slice of an encoded HCI SCO packet
+/// starting at `offset`, bounded by `isoch_mps` and `cap`. Returns bytes
+/// written (0 when `offset >= len` or arguments are invalid).
+u32 ScoIsochSegment(const u8* sco_pkt, u32 len, u32 isoch_mps, u32 offset, u8* out, u32 cap);
+
 struct ScoLink
 {
     bool live;
@@ -114,6 +139,8 @@ struct ScoHost
     void (*on_link)(void* ctx, const ScoLink& l, bool up); // may be null
     /// Inbound voice samples. May be null.
     void (*audio)(void* ctx, u16 handle, const u8* data, u32 len, u8 status);
+    /// Outbound HCI SCO packet sink (e.g. btusb isoch OUT). May be null.
+    bool (*send_sco)(void* ctx, const u8* pkt, u32 len) = nullptr;
 };
 
 class ScoManager
@@ -125,6 +152,8 @@ class ScoManager
     bool HandleEvent(const u8* evt, u32 len);
     /// Feed one HCI SCO data packet.
     bool HandleData(const u8* pkt, u32 len);
+    /// Encode and send voice samples on a live SCO/eSCO handle via `host_.send_sco`.
+    bool SendAudio(u16 handle, const u8* data, u32 len);
     const ScoLink* Find(u16 handle) const;
     u32 LinkCount() const;
     u32 RejectedRequests() const { return rejected_; }

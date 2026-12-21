@@ -727,7 +727,13 @@ static long long msvcrt_norm_path(const char* in, char* out, int cap, int* is_re
         char up = (in[i] >= 'a' && in[i] <= 'z') ? (char)(in[i] - 'a' + 'A') : in[i];
         int idx = (up < 'C') ? 0 : (up == 'X' ? 0 : (up - 'C'));
         const char* pfx = "/disk/";
-        for (int k = 0; pfx[k] && o < cap - 4; ++k)
+        const int need_pfx = 6 + (idx >= 10 ? 2 : 1) + ((in[i + 2] != '\\' && in[i + 2] != '/') ? 1 : 0);
+        if (o + need_pfx >= cap)
+        {
+            out[0] = 0;
+            return 0;
+        }
+        for (int k = 0; pfx[k]; ++k)
             out[o++] = pfx[k];
         if (idx >= 10)
             out[o++] = (char)('0' + (idx / 10));
@@ -748,12 +754,18 @@ static long long msvcrt_norm_path(const char* in, char* out, int cap, int* is_re
         out[o++] = (in[i] == '\\') ? '/' : in[i];
         ++i;
     }
+    if (in[i] != 0)
+    {
+        out[0] = 0;
+        return 0;
+    }
     out[o] = 0;
     if (is_rel_out)
         *is_rel_out = rel;
     return (long long)o;
 }
 
+#ifndef DUETOS_MSVCRT_HOST_TEST
 static long long msvcrt_sys_open_raw(const char* p, long long len)
 {
     long long rv;
@@ -764,16 +776,79 @@ static long long msvcrt_sys_open_raw(const char* p, long long len)
     return msvcrt_is_file_handle(rv) ? rv : -1;
 }
 
+static long long msvcrt_sys_close_raw(long long h)
+{
+    long long disc;
+    __asm__ volatile("int $0x80" : "=a"(disc) : "a"((long long)22) /* SYS_FILE_CLOSE */, "D"(h) : "memory");
+    return disc;
+}
+
+static long long msvcrt_sys_seek_raw(long long h, long long off, long long whence)
+{
+    long long disc;
+    __asm__ volatile("int $0x80"
+                     : "=a"(disc)
+                     : "a"((long long)23) /* SYS_FILE_SEEK */, "D"(h), "S"(off), "d"(whence)
+                     : "memory");
+    return disc;
+}
+
+static long long msvcrt_sys_unlink_raw(const char* p, long long len)
+{
+    long long disc;
+    __asm__ volatile("int $0x80"
+                     : "=a"(disc)
+                     : "a"((long long)143) /* SYS_FILE_UNLINK */, "D"((long long)p), "S"(len)
+                     : "memory");
+    return disc;
+}
+
+static long long msvcrt_sys_create_raw(const char* p, long long len)
+{
+    long long created;
+    register long long init_len __asm__("r10") = 0;
+    __asm__ volatile("int $0x80"
+                     : "=a"(created)
+                     : "a"((long long)44) /* SYS_FILE_CREATE */, "D"((long long)p), "S"(len), "d"((long long)0),
+                       "r"(init_len)
+                     : "memory");
+    return created;
+}
+
+static long long msvcrt_sys_truncate_raw(long long h, long long sz)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)232) /* SYS_FILE_TRUNCATE */, "D"(h), "S"(sz) : "memory");
+    return rv;
+}
+
+static long long msvcrt_sys_heap_alloc_raw(long long sz)
+{
+    long long fp;
+    __asm__ volatile("int $0x80" : "=a"(fp) : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"(sz) : "memory");
+    return fp;
+}
+
+static void msvcrt_sys_heap_free_raw(void* p)
+{
+    long long discard;
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)12) /* SYS_HEAP_FREE */, "D"((long long)p)
+                     : "memory");
+    (void)discard;
+}
+#endif /* !DUETOS_MSVCRT_HOST_TEST */
+
 static long long msvcrt_open_or_create_path(const char* path, int want_create, int want_trunc, int want_append)
 {
-    char norm[512];
+    char norm[256];
     int rel = 0;
     long long n = msvcrt_norm_path(path, norm, (int)sizeof(norm), &rel);
     if (n <= 0)
         return -1;
-    char disk_path[528];
-    const char* create_path = norm;
-    long long create_len = n;
+    char disk_path[264];
+    int has_disk_path = 0;
     if (rel && n + 8 < (long long)sizeof(disk_path))
     {
         const char* d0 = "/disk/0/";
@@ -782,68 +857,44 @@ static long long msvcrt_open_or_create_path(const char* path, int want_create, i
             disk_path[k] = d0[k];
         for (int j = 0; j <= n; ++j)
             disk_path[k + j] = norm[j];
+        has_disk_path = 1;
     }
     long long h = msvcrt_sys_open_raw(norm, n);
-    int opened_disk = 0;
-    if (h < 0 && rel && n + 8 < (long long)sizeof(disk_path))
-    {
+    if (h < 0 && has_disk_path)
         h = msvcrt_sys_open_raw(disk_path, n + 8);
-        if (h >= 0)
-            opened_disk = 1;
-        create_path = disk_path;
-        create_len = n + 8;
-    }
     if (!want_create)
         return h;
     if (h >= 0)
     {
-        if (!want_trunc)
+        if (want_trunc)
         {
-            if (want_append)
+            /* Truncate in place on the resolved open handle — never unlink+recreate
+             * (which creates a destructive data-loss window and drops the resolved
+             * backing target for relative paths). */
+            if (msvcrt_sys_truncate_raw(h, 0) != 0)
             {
-                long long disc;
-                __asm__ volatile("int $0x80"
-                                 : "=a"(disc)
-                                 : "a"((long long)23) /* SYS_FILE_SEEK */, "D"(h), "S"((long long)0), "d"((long long)2)
-                                 : "memory");
+                (void)msvcrt_sys_close_raw(h);
+                return -1;
             }
+            (void)msvcrt_sys_seek_raw(h, 0, 0);
             return h;
         }
-        long long disc;
-        __asm__ volatile("int $0x80" : "=a"(disc) : "a"((long long)22) /* SYS_FILE_CLOSE */, "D"(h) : "memory");
-        const char* upath = opened_disk ? disk_path : norm;
-        long long ulen = opened_disk ? (n + 8) : n;
-        __asm__ volatile("int $0x80"
-                         : "=a"(disc)
-                         : "a"((long long)143) /* SYS_FILE_UNLINK */, "D"((long long)upath), "S"(ulen)
-                         : "memory");
+        if (want_append)
+            (void)msvcrt_sys_seek_raw(h, 0, 2);
+        return h;
     }
-    if (rel && n + 8 < (long long)sizeof(disk_path))
-    {
-        create_path = disk_path;
-        create_len = n + 8;
-    }
-    long long created;
-    register long long init_len __asm__("r10") = 0;
-    __asm__ volatile("int $0x80"
-                     : "=a"(created)
-                     : "a"((long long)44) /* SYS_FILE_CREATE */, "D"((long long)create_path), "S"(create_len),
-                       "d"((long long)0), "r"(init_len)
-                     : "memory");
+    long long created = msvcrt_sys_create_raw(norm, n);
+    if (!msvcrt_is_file_handle(created) && has_disk_path)
+        created = msvcrt_sys_create_raw(disk_path, n + 8);
     return msvcrt_is_file_handle(created) ? created : -1;
 }
 
 static DUETOS_FILE* msvcrt_alloc_file(long long h)
 {
-    long long fp;
-    __asm__ volatile("int $0x80"
-                     : "=a"(fp)
-                     : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)sizeof(DUETOS_FILE))
-                     : "memory");
+    long long fp = msvcrt_sys_heap_alloc_raw((long long)sizeof(DUETOS_FILE));
     if (fp == 0)
     {
-        long long discard;
-        __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)22) /* SYS_FILE_CLOSE */, "D"(h) : "memory");
+        (void)msvcrt_sys_close_raw(h);
         return 0;
     }
     DUETOS_FILE* f = (DUETOS_FILE*)fp;
@@ -892,13 +943,9 @@ __declspec(dllexport) int fclose(DUETOS_FILE* f)
     if (iob_is_std(f))
         return 0;
     long long h = f->handle;
-    long long discard;
-    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)22) /* SYS_FILE_CLOSE */, "D"(h) : "memory");
+    (void)msvcrt_sys_close_raw(h);
     /* Free f via SYS_HEAP_FREE (op 12). */
-    __asm__ volatile("int $0x80"
-                     : "=a"(discard)
-                     : "a"((long long)12) /* SYS_HEAP_FREE */, "D"((long long)f)
-                     : "memory");
+    msvcrt_sys_heap_free_raw(f);
     return 0;
 }
 
@@ -2173,8 +2220,8 @@ __declspec(dllexport) int remove(const char* path)
     long long n = msvcrt_norm_path(path, norm, (int)sizeof(norm), &rel);
     if (n <= 0)
         return -1;
-    long long rv = -1;
-    if (rel && n + 8 < 264)
+    long long rv = msvcrt_sys_unlink_raw(norm, n);
+    if ((unsigned long long)rv == 0xC0000034ULL /* STATUS_OBJECT_NAME_NOT_FOUND */ && rel && n + 8 < 264)
     {
         char dp[272];
         const char* d0 = "/disk/0/";
@@ -2183,17 +2230,7 @@ __declspec(dllexport) int remove(const char* path)
             dp[k] = d0[k];
         for (int j = 0; j <= n; ++j)
             dp[k + j] = norm[j];
-        __asm__ volatile("int $0x80"
-                         : "=a"(rv)
-                         : "a"((long long)143) /* SYS_FILE_UNLINK */, "D"((long long)dp), "S"(n + 8)
-                         : "memory");
-    }
-    else
-    {
-        __asm__ volatile("int $0x80"
-                         : "=a"(rv)
-                         : "a"((long long)143) /* SYS_FILE_UNLINK */, "D"((long long)norm), "S"(n)
-                         : "memory");
+        rv = msvcrt_sys_unlink_raw(dp, n + 8);
     }
     return rv == 0 ? 0 : -1;
 }
@@ -2391,7 +2428,9 @@ struct msvcrt_stat64i32
     long long st_mtime;
     long long st_ctime;
 };
+#ifndef DUETOS_MSVCRT_HOST_TEST
 _Static_assert(sizeof(struct msvcrt_stat64i32) == 48, "msvcrt _stat64i32 size");
+#endif
 
 struct msvcrt_stat64
 {
@@ -3079,12 +3118,14 @@ __attribute__((used)) void msvcrt_op_delete(void* p)
                      : "memory");
 }
 
+#ifndef DUETOS_MSVCRT_HOST_TEST
 __asm__(".section .drectve,\"yn\"\n\t"
         ".ascii \" /EXPORT:??2@YAPEAX_K@Z=msvcrt_op_new\"\n\t"
         ".ascii \" /EXPORT:??_U@YAPEAX_K@Z=msvcrt_op_new\"\n\t"
         ".ascii \" /EXPORT:??3@YAXPEAX@Z=msvcrt_op_delete\"\n\t"
         ".ascii \" /EXPORT:??_V@YAXPEAX@Z=msvcrt_op_delete\"\n\t"
         ".text\n\t");
+#endif
 
 union msvcrt_f64_bits
 {

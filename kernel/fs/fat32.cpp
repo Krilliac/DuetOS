@@ -1039,7 +1039,7 @@ bool ProbeImpl(u32 block_handle, u32* out_index, bool run_selection, bool requir
     u32 log_root_cluster = 0;
     u32 log_data_start = 0;
     u32 probe_gen = 0;
-    u64 probe_dev_sectors = 0;
+    u64 adopted_bpb_sectors = 0;
 
     {
         Fat32MountGuard guard;
@@ -1094,8 +1094,7 @@ bool ProbeImpl(u32 block_handle, u32* out_index, bool run_selection, bool requir
                 {
                     VolumeSlotGuard slot_guard(slot);
                     Volume& v = g_volumes[slot];
-                    if (!ParseAndValidateBpb(block_handle, cur_gen, v, MountScratch(), &bpb_fail_msg, &bpb_geom,
-                                             &probe_dev_sectors))
+                    if (!ParseAndValidateBpb(block_handle, cur_gen, v, MountScratch(), &bpb_fail_msg, &bpb_geom))
                     {
                         VZero(&v, sizeof(v));
                         outcome = Outcome::BpbFailed;
@@ -1134,6 +1133,7 @@ bool ProbeImpl(u32 block_handle, u32* out_index, bool run_selection, bool requir
                             log_fat_size = v.fat_size_sectors;
                             log_root_cluster = v.root_cluster;
                             log_data_start = v.data_start_sector;
+                            adopted_bpb_sectors = static_cast<u64>(v.total_sectors);
                             adopted_incarnation = v.mount_incarnation;
                             AtomicStoreRelease(&g_volume_used[slot], true);
                             RecomputeVolumeHighWater();
@@ -1253,10 +1253,10 @@ bool ProbeImpl(u32 block_handle, u32* out_index, bool run_selection, bool requir
     if (drivers::storage::BlockDeviceIsAlive(block_handle) &&
         drivers::storage::BlockDeviceGeneration(block_handle) == probe_gen)
     {
-        drivers::storage::BlockOwnedRegionAdd(block_handle, 0, probe_dev_sectors, "fat32-system");
+        drivers::storage::BlockOwnedRegionAdd(block_handle, 0, adopted_bpb_sectors, "fat32-system");
     }
 #else
-    (void)drivers::storage::BlockOwnedRegionAddForGeneration(block_handle, probe_gen, 0, probe_dev_sectors,
+    (void)drivers::storage::BlockOwnedRegionAddForGeneration(block_handle, probe_gen, 0, adopted_bpb_sectors,
                                                              "fat32-system");
 #endif
     NoteRegistryChangedForSelection();
@@ -1403,19 +1403,97 @@ void RunSelectionHook(bool full_pass)
     }
 }
 
+#ifndef DUETOS_HOST_TEST
+constinit bool g_owned_boot_seed_armed = false;
+constinit bool g_owned_boot_seeded = false;
+
+bool AsciiStartsWithCI(const char* s, const char* prefix)
+{
+    if (s == nullptr || prefix == nullptr)
+        return false;
+    for (u32 i = 0; prefix[i] != '\0'; ++i)
+    {
+        char a = s[i];
+        char b = prefix[i];
+        if (a == '\0')
+            return false;
+        if (a >= 'A' && a <= 'Z')
+            a = static_cast<char>(a + 32);
+        if (b >= 'A' && b <= 'Z')
+            b = static_cast<char>(b + 32);
+        if (a != b)
+            return false;
+    }
+    return true;
+}
+
+bool BlockDeviceEligibleForOwnedBootSeed(u32 block_handle)
+{
+    if (!drivers::storage::BlockDeviceIsAlive(block_handle) || drivers::storage::BlockDeviceIsRamBacked(block_handle))
+        return false;
+    // Walk partition views to the underlying root disk and exclude removable
+    // USB mass-storage devices (usbmsc* / usb*) from automatic boot seeding so
+    // a boot-present USB stick with forged DuetOS BPB markers is never adopted.
+    u32 root = block_handle;
+    for (u32 depth = 0; depth < 8u; ++depth)
+    {
+        u32 parent = 0;
+        u64 first_lba = 0;
+        if (!drivers::storage::BlockDevicePartitionOf(root, &parent, &first_lba))
+            break;
+        if (parent == root)
+            break;
+        root = parent;
+    }
+    const char* name = drivers::storage::BlockDeviceName(root);
+    if (name == nullptr || AsciiStartsWithCI(name, "usbmsc") || AsciiStartsWithCI(name, "usb"))
+        return false;
+    return true;
+}
+#endif
+
 } // namespace
+
+void Fat32AllowBootOwnedSeed()
+{
+#ifndef DUETOS_HOST_TEST
+    AtomicStoreRelease(&g_owned_boot_seed_armed, true);
+#endif
+}
 
 void Fat32ProbeAllBlockDevices()
 {
     KLOG_TRACE_SCOPE("fs/fat32", "Fat32ProbeAllBlockDevices");
     SweepStaleVolumes();
+#ifndef DUETOS_HOST_TEST
+    Fat32OwnedRegistrySetGenerationSource(&drivers::storage::BlockDeviceGeneration);
+    if (!AtomicLoadAcquire(&g_owned_boot_seed_armed))
+        return;
+    const bool seed_pass = !AtomicExchangeAcqRel(&g_owned_boot_seeded, true);
+#endif
     const u32 block_count = drivers::storage::BlockDeviceCount();
     for (u32 h = 0; h < block_count; ++h)
     {
+#ifndef DUETOS_HOST_TEST
+        if (seed_pass)
+        {
+            if (BlockDeviceEligibleForOwnedBootSeed(h) && ProbeImpl(h, nullptr, /*run_selection=*/false))
+                (void)Fat32OwnedRegistryAdd(h);
+        }
+        else
+        {
+            (void)ProbeImpl(h, nullptr, /*run_selection=*/false);
+        }
+#else
         (void)ProbeImpl(h, nullptr, /*run_selection=*/false);
+#endif
         if (h < drivers::storage::kBlockMaxDevices)
             AtomicStoreRelease(&g_probe_all_seen_gen[h], drivers::storage::BlockDeviceGeneration(h));
     }
+#ifndef DUETOS_HOST_TEST
+    if (seed_pass)
+        Fat32OwnedRegistrySetEnforced(true);
+#endif
     // One selection run over every registered device (fs/system_volume.cpp
     // registers the hook): the only place a selection may be made.
     RunSelectionHook(/*full_pass=*/true);
@@ -1425,6 +1503,10 @@ void Fat32ProbeNewBlockDevices()
 {
     KLOG_TRACE_SCOPE("fs/fat32", "Fat32ProbeNewBlockDevices");
     SweepStaleVolumes();
+#ifndef DUETOS_HOST_TEST
+    if (!Fat32OwnedRegistryEnforced())
+        return;
+#endif
     const u32 block_count = drivers::storage::BlockDeviceCount();
     for (u32 h = 0; h < block_count && h < drivers::storage::kBlockMaxDevices; ++h)
     {
@@ -2037,6 +2119,7 @@ namespace
 
 ::duetos::core::Result<void> RegisterFat32Module()
 {
+    ::duetos::fs::fat32::Fat32OwnedRegistrySetGenerationSource(&::duetos::drivers::storage::BlockDeviceGeneration);
     ::duetos::security::RegisterDriverDomain(
         "fs/fat32",
         []() -> ::duetos::core::Result<void>

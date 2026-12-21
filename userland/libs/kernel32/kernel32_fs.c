@@ -1,6 +1,7 @@
 #if !defined(DUETOS_VERIFY_VERSION_IMPL_ONLY) && !defined(DUETOS_WAVE25_HOST_TEST)
 #include "kernel32_internal.h"
 #include "createprocess_cmdline.h"
+#include "kernel32_wpath.h"
 #endif
 #include "kernel32_fattr.h"
 
@@ -191,6 +192,7 @@ _Static_assert(sizeof(struct Win32FindDataA_t) == 320, "WIN32_FIND_DATAA must ma
 _Static_assert(__builtin_offsetof(struct Win32FindDataA_t, cFileName) == 44,
                "WIN32_FIND_DATAA.cFileName must be at offset 44");
 
+#ifndef DUETOS_K32_FS_HOST_TEST
 static long long DirOpenSyscall(const char* path)
 {
     long long rv;
@@ -204,6 +206,46 @@ static long long DirNextSyscall(long long handle, void* report)
     __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)155), "D"(handle), "S"((long long)report) : "memory");
     return rv;
 }
+
+static void k32_fs_sys_close(long long handle)
+{
+    long long discard;
+    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)22), "D"(handle) : "memory");
+}
+
+static long long k32_fs_sys_unlink(const char* kpath, int len)
+{
+    long long status;
+    __asm__ volatile("int $0x80"
+                     : "=a"(status)
+                     : "a"((long long)143), /* SYS_FILE_UNLINK */
+                       "D"((long long)kpath), "S"((long long)len)
+                     : "memory");
+    return status;
+}
+
+static long long k32_fs_sys_rename(const char* ksrc, int slen, const char* kdst, int dlen)
+{
+    long long status;
+    register long long r10 __asm__("r10") = (long long)dlen;
+    __asm__ volatile("int $0x80"
+                     : "=a"(status)
+                     : "a"((long long)144), /* SYS_FILE_RENAME */
+                       "D"((long long)ksrc), "S"((long long)slen), "d"((long long)kdst), "r"(r10)
+                     : "memory");
+    return status;
+}
+
+static long long k32_fs_sys_mkdir(const char* kpath, int len)
+{
+    long long st = -1;
+    __asm__ volatile("int $0x80"
+                     : "=a"(st)
+                     : "a"((long long)180 /* SYS_FILE_MKDIR */), "D"((long long)kpath), "S"((long long)len)
+                     : "memory");
+    return st;
+}
+#endif
 
 /* True iff `s` contains '*' or '?' before NUL — i.e. a Win32
  * filename glob pattern as opposed to a literal leaf. */
@@ -519,28 +561,27 @@ static int NormalizePathA(const char* in, char* out, unsigned long out_cap, char
     return complete;
 }
 
-static void NormalizePathW(const wchar_t16* in, char* out, unsigned long out_cap, char* pattern_out,
-                           unsigned long pat_cap)
+static int NormalizePathW(const wchar_t16* in, char* out, unsigned long out_cap, char* pattern_out,
+                          unsigned long pat_cap)
 {
-    if (out_cap == 0)
-        return;
-    unsigned long ci = 0;
-    while (in[ci] != 0 && ci + 1 < out_cap)
+    if (out_cap == 0 || in == (const wchar_t16*)0)
+        return 0;
+    char raw[256];
+    const int n = Win32WidePathToNarrow(in, raw, (int)sizeof(raw));
+    if (n < 0)
     {
-        char c = in[ci] == L'\\' ? '/' : (char)(in[ci] & 0xFF);
-        out[ci] = c;
-        ++ci;
+        SetLastError(n == WIN32_WPATH_TOO_LONG ? 206u /* ERROR_FILENAME_EXCED_RANGE */
+                                               : 123u /* ERROR_INVALID_NAME */);
+        out[0] = '\0';
+        return 0;
     }
-    out[ci] = '\0';
-    /* Reuse the A-variant glob extract by copying through. */
-    char tmp[256];
-    const unsigned long use_cap = (out_cap < sizeof(tmp)) ? out_cap : sizeof(tmp);
-    for (unsigned long k = 0; k < use_cap; ++k)
-        tmp[k] = 0;
-    NormalizePathA(out, tmp, use_cap, pattern_out, pat_cap);
-    for (unsigned long k = 0; k < use_cap; ++k)
-        out[k] = tmp[k];
-    out[use_cap - 1] = '\0';
+    if (!NormalizePathA(raw, out, out_cap, pattern_out, pat_cap))
+    {
+        SetLastError(206u /* ERROR_FILENAME_EXCED_RANGE */);
+        out[0] = '\0';
+        return 0;
+    }
+    return 1;
 }
 
 static int FindGlobMatch(const char* pattern, const char* name)
@@ -754,7 +795,11 @@ __declspec(dllexport) HANDLE FindFirstFileA(const char* path, void* find_data)
     char pattern[64];
     for (unsigned long i = 0; i < sizeof(kpath); ++i)
         kpath[i] = 0;
-    NormalizePathA(path, kpath, sizeof(kpath), pattern, sizeof(pattern));
+    if (!NormalizePathA(path, kpath, sizeof(kpath), pattern, sizeof(pattern)))
+    {
+        SetLastError(206u /* ERROR_FILENAME_EXCED_RANGE */);
+        return (HANDLE)(long long)-1;
+    }
     struct Win32DirEntryReport_t r;
     long long h = FindOpenFirstMatch(kpath, sizeof(kpath), pattern, sizeof(pattern), &r);
     if (h < 0)
@@ -778,7 +823,8 @@ __declspec(dllexport) HANDLE FindFirstFileW(const wchar_t16* path, void* find_da
     char pattern[64];
     for (unsigned long i = 0; i < sizeof(kpath); ++i)
         kpath[i] = 0;
-    NormalizePathW(path, kpath, sizeof(kpath), pattern, sizeof(pattern));
+    if (!NormalizePathW(path, kpath, sizeof(kpath), pattern, sizeof(pattern)))
+        return (HANDLE)(long long)-1;
     struct Win32DirEntryReport_t r;
     long long h = FindOpenFirstMatch(kpath, sizeof(kpath), pattern, sizeof(pattern), &r);
     if (h < 0)
@@ -858,8 +904,7 @@ __declspec(dllexport) BOOL FindNextFileW(HANDLE h, void* find_data)
  * unnoticed: FindClose returned 1 and nothing complained. */
 __declspec(dllexport) BOOL FindClose(HANDLE h)
 {
-    long long discard;
-    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)22), "D"((long long)h) : "memory");
+    k32_fs_sys_close((long long)h);
     FindSlotRelease((long long)h);
     return 1;
 }
@@ -973,6 +1018,7 @@ static void win32_cwd_ensure_init(void)
     if (g_win32_cwd_init)
         return;
     g_win32_cwd_init = 1;
+#ifndef DUETOS_K32_FS_HOST_TEST
     const char* env_cwd = (const char*)(unsigned long long)(0x65000000ULL + 0x580ULL);
     if (env_cwd[0] != '\0')
     {
@@ -982,6 +1028,7 @@ static void win32_cwd_ensure_init(void)
         g_win32_cwd[i] = '\0';
         return;
     }
+#endif
     g_win32_cwd[0] = 'X';
     g_win32_cwd[1] = ':';
     g_win32_cwd[2] = '\\';
@@ -1049,6 +1096,11 @@ __declspec(dllexport) BOOL CreateProcessA(const char* lpApplicationName, char* l
     thread_out.thread_id = 0;
 
     long long pid;
+#ifdef DUETOS_K32_FS_HOST_TEST
+    const int use_ex = (have_bundle || create_suspended || has_cwd || want_thread) ? 1 : 0;
+    pid = k32_fs_sys_spawn(path, spawn_flags, have_bundle, &bundle, has_cmdline, cmdline_arg, use_ex, has_cwd, cwd_ptr,
+                           want_thread, &thread_out);
+#else
     if (have_bundle || create_suspended || has_cwd || want_thread)
     {
         register long long r10_reg __asm__("r10") = cmdline_arg;
@@ -1069,6 +1121,7 @@ __declspec(dllexport) BOOL CreateProcessA(const char* lpApplicationName, char* l
                            "D"((long long)path), "S"(has_cmdline), "d"(cmdline_arg)
                          : "memory");
     }
+#endif /* DUETOS_K32_FS_HOST_TEST */
     if (pid < 0)
         return 0;
     if (lpProcessInformation != (void*)0)
@@ -1096,19 +1149,25 @@ __declspec(dllexport) BOOL CreateProcessW(const wchar_t16* lpApplicationName, wc
     cmdline[0] = '\0';
     if (lpCommandLine != (wchar_t16*)0)
     {
-        int i = 0;
-        for (; i < 383 && lpCommandLine[i] != 0; ++i)
-            cmdline[i] = (char)(lpCommandLine[i] <= 0x7Fu ? lpCommandLine[i] : '?');
-        cmdline[i] = '\0';
+        const int nc = Win32WidePathToNarrow((const unsigned short*)lpCommandLine, cmdline, (int)sizeof(cmdline));
+        if (nc < 0)
+        {
+            SetLastError(nc == WIN32_WPATH_TOO_LONG ? 206u /* ERROR_FILENAME_EXCED_RANGE */
+                                                    : 123u /* ERROR_INVALID_NAME */);
+            return 0;
+        }
     }
     char cwd[128];
     cwd[0] = '\0';
     if (lpCurrentDirectory != (const wchar_t16*)0)
     {
-        int i = 0;
-        for (; i < 127 && lpCurrentDirectory[i] != 0; ++i)
-            cwd[i] = (char)(lpCurrentDirectory[i] <= 0x7Fu ? lpCurrentDirectory[i] : '?');
-        cwd[i] = '\0';
+        const int nd = Win32WidePathToNarrow((const unsigned short*)lpCurrentDirectory, cwd, (int)sizeof(cwd));
+        if (nd < 0)
+        {
+            SetLastError(nd == WIN32_WPATH_TOO_LONG ? 206u /* ERROR_FILENAME_EXCED_RANGE */
+                                                    : 123u /* ERROR_INVALID_NAME */);
+            return 0;
+        }
     }
     return CreateProcessA(path, cmdline[0] != '\0' ? cmdline : (char*)0, lpProcessAttributes, lpThreadAttributes,
                           bInheritHandles, dwCreationFlags, lpEnvironment, cwd[0] != '\0' ? cwd : (const char*)0,
@@ -1164,16 +1223,15 @@ __declspec(dllexport) BOOL DeleteFileA(const char* path)
     char kpath[256];
     for (unsigned long i = 0; i < sizeof(kpath); ++i)
         kpath[i] = 0;
-    NormalizePathA(path, kpath, sizeof(kpath), (char*)0, 0);
+    if (!NormalizePathA(path, kpath, sizeof(kpath), (char*)0, 0))
+    {
+        SetLastError(206u /* ERROR_FILENAME_EXCED_RANGE */);
+        return 0;
+    }
     int len = 0;
     while (kpath[len] != '\0' && len < 255)
         ++len;
-    long long status;
-    __asm__ volatile("int $0x80"
-                     : "=a"(status)
-                     : "a"((long long)143), /* SYS_FILE_UNLINK */
-                       "D"((long long)kpath), "S"((long long)len)
-                     : "memory");
+    long long status = k32_fs_sys_unlink(kpath, len);
     if (status == 0)
         return 1;
     /* NTSTATUS -> Win32: sharing violation (a handle lacks FILE_SHARE_DELETE),
@@ -1215,21 +1273,18 @@ __declspec(dllexport) BOOL MoveFileA(const char* src, const char* dst)
         ksrc[i] = 0;
     for (unsigned long i = 0; i < sizeof(kdst); ++i)
         kdst[i] = 0;
-    NormalizePathA(src, ksrc, sizeof(ksrc), (char*)0, 0);
-    NormalizePathA(dst, kdst, sizeof(kdst), (char*)0, 0);
+    if (!NormalizePathA(src, ksrc, sizeof(ksrc), (char*)0, 0) || !NormalizePathA(dst, kdst, sizeof(kdst), (char*)0, 0))
+    {
+        SetLastError(206u /* ERROR_FILENAME_EXCED_RANGE */);
+        return 0;
+    }
     int slen = 0;
     while (ksrc[slen] != '\0' && slen < 255)
         ++slen;
     int dlen = 0;
     while (kdst[dlen] != '\0' && dlen < 255)
         ++dlen;
-    long long status;
-    register long long r10 __asm__("r10") = (long long)dlen;
-    __asm__ volatile("int $0x80"
-                     : "=a"(status)
-                     : "a"((long long)144), /* SYS_FILE_RENAME */
-                       "D"((long long)ksrc), "S"((long long)slen), "d"((long long)kdst), "r"(r10)
-                     : "memory");
+    long long status = k32_fs_sys_rename(ksrc, slen, kdst, dlen);
     if (status == 0)
         return 1;
     /* NTSTATUS -> Win32: sharing violation (the source or a replaced
@@ -1273,6 +1328,7 @@ struct Win32FileAttributeData_t
 };
 _Static_assert(sizeof(struct Win32FileAttributeData_t) == 36, "WIN32_FILE_ATTRIBUTE_DATA must be 36 bytes");
 
+#ifndef DUETOS_K32_FS_HOST_TEST
 static long long QueryAttrsSyscall(const char* kpath, int len, unsigned char* info56)
 {
     long long status;
@@ -1284,6 +1340,7 @@ static long long QueryAttrsSyscall(const char* kpath, int len, unsigned char* in
                      : "memory");
     return status;
 }
+#endif
 
 static int Win32IsPrimaryRootKpath(const char* kpath)
 {
@@ -1477,7 +1534,8 @@ static int QueryNetworkOpenInfoResolvedA(const char* path, unsigned char info[56
     char kpath[256];
     for (unsigned long i = 0; i < sizeof(kpath); ++i)
         kpath[i] = 0;
-    NormalizePathA(path, kpath, sizeof(kpath), (char*)0, 0);
+    if (!NormalizePathA(path, kpath, sizeof(kpath), (char*)0, 0))
+        return 0;
     int len = 0;
     while (kpath[len] != '\0' && len < 255)
         ++len;
@@ -1507,22 +1565,24 @@ static int QueryNetworkOpenInfoResolvedA(const char* path, unsigned char info[56
             char cwd_kpath[256];
             for (unsigned long i = 0; i < sizeof(cwd_kpath); ++i)
                 cwd_kpath[i] = 0;
-            NormalizePathA(abs_cwd, cwd_kpath, sizeof(cwd_kpath), (char*)0, 0);
-            int clen = 0;
-            while (cwd_kpath[clen] != '\0' && clen < 255)
-                ++clen;
-            if (clen > 0)
+            if (NormalizePathA(abs_cwd, cwd_kpath, sizeof(cwd_kpath), (char*)0, 0) > 0)
             {
-                if (QueryAttrsSyscall(cwd_kpath, clen, info) == 0)
+                int clen = 0;
+                while (cwd_kpath[clen] != '\0' && clen < 255)
+                    ++clen;
+                if (clen > 0)
                 {
-                    k32_copy_kpath(out_kpath, out_cap, cwd_kpath, clen);
-                    return 1;
-                }
-                if (Win32IsPrimaryRootKpath(cwd_kpath))
-                {
-                    *(unsigned*)(info + 48) = 0x10u;
-                    k32_copy_kpath(out_kpath, out_cap, cwd_kpath, clen);
-                    return 1;
+                    if (QueryAttrsSyscall(cwd_kpath, clen, info) == 0)
+                    {
+                        k32_copy_kpath(out_kpath, out_cap, cwd_kpath, clen);
+                        return 1;
+                    }
+                    if (Win32IsPrimaryRootKpath(cwd_kpath))
+                    {
+                        *(unsigned*)(info + 48) = 0x10u;
+                        k32_copy_kpath(out_kpath, out_cap, cwd_kpath, clen);
+                        return 1;
+                    }
                 }
             }
         }
@@ -1596,44 +1656,37 @@ __declspec(dllexport) BOOL GetFileAttributesExW(const wchar_t16* lpFileName, int
         return 0;
     }
     char ascii[256];
-    int i = 0;
-    while (i < 255 && lpFileName[i] != 0)
+    const int n = Win32WidePathToNarrow(lpFileName, ascii, (int)sizeof(ascii));
+    if (n < 0)
     {
-        unsigned short c = lpFileName[i];
-        ascii[i] = (c <= 0x7F) ? (char)c : '?';
-        ++i;
+        SetLastError(n == WIN32_WPATH_TOO_LONG ? 206u /* ERROR_FILENAME_EXCED_RANGE */
+                                               : 123u /* ERROR_INVALID_NAME */);
+        return 0;
     }
-    ascii[i] = '\0';
     return GetFileAttributesExA(ascii, fInfoLevelId, lpFileInformation);
-}
-
-/* Narrow a wide path to the ASCII the A paths take: code units above 0x7F
- * become '?' (the substitution GetFileAttributesExW uses), so a W path with
- * U+0141 can never alias 'A'. Returns 0 when the path was truncated. */
-static int kernel32_w_path_to_ascii(const wchar_t16* path, char out[256])
-{
-    int i = 0;
-    while (i < 255 && path[i] != 0)
-    {
-        const unsigned short c = path[i];
-        out[i] = (c <= 0x7F) ? (char)c : '?';
-        ++i;
-    }
-    out[i] = '\0';
-    return path[i] == 0;
 }
 
 __declspec(dllexport) DWORD GetFileAttributesW(const wchar_t16* path)
 {
     if (path == (const WCHAR_t*)0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return 0xFFFFFFFFu;
+    }
     char ascii[256];
-    kernel32_w_path_to_ascii(path, ascii);
+    const int n = Win32WidePathToNarrow(path, ascii, (int)sizeof(ascii));
+    if (n < 0)
+    {
+        SetLastError(n == WIN32_WPATH_TOO_LONG ? 206u /* ERROR_FILENAME_EXCED_RANGE */
+                                               : 123u /* ERROR_INVALID_NAME */);
+        return 0xFFFFFFFFu;
+    }
     return GetFileAttributesA(ascii);
 }
 
 /* SYS_FILE_SET_MODE (245): masked permission-bit update. rdi = path,
  * rsi = path length, rdx = clear_bits, r10 = set_bits. Returns an NT status. */
+#ifndef DUETOS_K32_FS_HOST_TEST
 static long long SetModeSyscall(const char* kpath, int len, unsigned clear_bits, unsigned set_bits)
 {
     long long status;
@@ -1645,6 +1698,7 @@ static long long SetModeSyscall(const char* kpath, int len, unsigned clear_bits,
                      : "memory");
     return status;
 }
+#endif
 
 /* SetFileAttributes: FILE_ATTRIBUTE_READONLY is stored as the DuetFS
  * permission bits (clear 0222 / set 0200) through SYS_FILE_SET_MODE and reads
@@ -1695,9 +1749,11 @@ __declspec(dllexport) BOOL SetFileAttributesW(const wchar_t16* path, DWORD attrs
         return 0;
     }
     char ascii[256];
-    if (!kernel32_w_path_to_ascii(path, ascii))
+    const int n = Win32WidePathToNarrow(path, ascii, (int)sizeof(ascii));
+    if (n < 0)
     {
-        SetLastError(206 /* ERROR_FILENAME_EXCED_RANGE */);
+        SetLastError(n == WIN32_WPATH_TOO_LONG ? 206u /* ERROR_FILENAME_EXCED_RANGE */
+                                               : 123u /* ERROR_INVALID_NAME */);
         return 0;
     }
     return SetFileAttributesA(ascii, attrs);
@@ -1774,7 +1830,11 @@ static int CreateDirectoryNormalized(const char* path)
     char kpath[256];
     for (unsigned long i = 0; i < sizeof(kpath); ++i)
         kpath[i] = 0;
-    NormalizePathA(use_path, kpath, sizeof(kpath), (char*)0, 0);
+    if (!NormalizePathA(use_path, kpath, sizeof(kpath), (char*)0, 0))
+    {
+        SetLastError(206u /* ERROR_FILENAME_EXCED_RANGE */);
+        return 0;
+    }
     int len = 0;
     while (kpath[len] != '\0' && len < 255)
         ++len;
@@ -1814,19 +1874,9 @@ static int CreateDirectoryNormalized(const char* path)
         SetLastError(183 /* ERROR_ALREADY_EXISTS */);
         return 0;
     }
-    long long st = -1;
-    __asm__ volatile("int $0x80"
-                     : "=a"(st)
-                     : "a"((long long)180 /* SYS_FILE_MKDIR */), "D"((long long)kpath), "S"((long long)len)
-                     : "memory");
+    long long st = k32_fs_sys_mkdir(kpath, len);
     if (st != 0 && has_disk_fallback)
-    {
-        __asm__ volatile("int $0x80"
-                         : "=a"(st)
-                         : "a"((long long)180 /* SYS_FILE_MKDIR */), "D"((long long)disk_kpath),
-                           "S"((long long)disk_len)
-                         : "memory");
-    }
+        st = k32_fs_sys_mkdir(disk_kpath, disk_len);
     if (st == 0)
     {
         SetLastError(0);
@@ -1851,10 +1901,13 @@ __declspec(dllexport) BOOL CreateDirectoryW(const wchar_t16* path, void* sec)
         return 0;
     }
     char apath[256];
-    int i = 0;
-    for (; i < 255 && path[i] != 0; ++i)
-        apath[i] = (char)(path[i] <= 0x7Fu ? path[i] : '_');
-    apath[i] = '\0';
+    const int n = Win32WidePathToNarrow(path, apath, (int)sizeof(apath));
+    if (n < 0)
+    {
+        SetLastError(n == WIN32_WPATH_TOO_LONG ? 206u /* ERROR_FILENAME_EXCED_RANGE */
+                                               : 123u /* ERROR_INVALID_NAME */);
+        return 0;
+    }
     return CreateDirectoryNormalized(apath);
 }
 
@@ -2023,26 +2076,39 @@ __declspec(dllexport) UINT GetTempFileNameW(const wchar_t16* dir, const wchar_t1
     char abuf[260];
     char aprefix[8];
     char adir[260];
-    int n = 0;
+    adir[0] = '\0';
+    aprefix[0] = '\0';
     if (dir != (const wchar_t16*)0)
     {
-        while (n < 255 && dir[n] != 0)
+        const int nd = Win32WidePathToNarrow(dir, adir, (int)sizeof(adir));
+        if (nd < 0)
         {
-            adir[n] = (char)(dir[n] & 0xFF);
-            ++n;
+            out[0] = 0;
+            SetLastError(nd == WIN32_WPATH_TOO_LONG ? 206u /* ERROR_FILENAME_EXCED_RANGE */
+                                                    : 123u /* ERROR_INVALID_NAME */);
+            return 0;
         }
     }
-    adir[n] = 0;
-    n = 0;
     if (prefix != (const wchar_t16*)0)
     {
-        while (n < 7 && prefix[n] != 0)
+        /* Win32 only uses up to the first 3 characters of lpPrefixString,
+         * still validate they are representable without lossy masking. */
+        wchar_t16 pre3[4];
+        int pn = 0;
+        while (pn < 3 && prefix[pn] != 0)
         {
-            aprefix[n] = (char)(prefix[n] & 0xFF);
-            ++n;
+            pre3[pn] = prefix[pn];
+            ++pn;
+        }
+        pre3[pn] = 0;
+        const int np = Win32WidePathToNarrow(pre3, aprefix, (int)sizeof(aprefix));
+        if (np < 0)
+        {
+            out[0] = 0;
+            SetLastError(123u /* ERROR_INVALID_NAME */);
+            return 0;
         }
     }
-    aprefix[n] = 0;
     UINT id = GetTempFileNameA(adir, aprefix, unique, abuf);
     if (id == 0)
     {
@@ -2128,10 +2194,13 @@ __declspec(dllexport) BOOL SetCurrentDirectoryW(const wchar_t16* path)
         return 0;
     }
     char abuf[260];
-    int i = 0;
-    for (; i < 258 && path[i] != 0; ++i)
-        abuf[i] = (char)(path[i] <= 0x7Fu ? path[i] : '?');
-    abuf[i] = '\0';
+    const int n = Win32WidePathToNarrow(path, abuf, (int)sizeof(abuf));
+    if (n < 0)
+    {
+        SetLastError(n == WIN32_WPATH_TOO_LONG ? 206u /* ERROR_FILENAME_EXCED_RANGE */
+                                               : 123u /* ERROR_INVALID_NAME */);
+        return 0;
+    }
     return SetCurrentDirectoryA(abuf);
 }
 

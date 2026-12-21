@@ -430,6 +430,112 @@ inline bool ElfBuildLinuxInitialStack(const ElfLinuxStackSpec& spec, u8* out_buf
     return true;
 }
 
+/// Pure specification for building a SysV AMD64 native DuetOS ELF initial
+/// process stack (`[argc, argv[0..argc-1], NULL, envp[0..envc-1], NULL, strings]`).
+struct ElfNativeStackSpec
+{
+    u64 stack_va = 0;
+    u64 stack_top = 0;
+    const char* const* argv = nullptr;
+    u64 argc = 0;
+    const char* const* envp = nullptr;
+    u64 envc = 0;
+};
+
+/// Build a SysV AMD64 native ELF initial stack image right-aligned at the end of
+/// `out_buf[0..out_cap)`. On success, `*out_rsp_init` is 16-byte aligned and
+/// points to `argc`, followed by `argv[0..argc-1]`, `NULL`, `envp[0..envc-1]`,
+/// `NULL`, and the caller writes `out_buf + (out_cap - *out_bytes_used)` of
+/// length `*out_bytes_used` to user VA `*out_rsp_init`.
+inline bool ElfBuildNativeInitialStack(const ElfNativeStackSpec& spec, u8* out_buf, u64 out_cap, u64* out_rsp_init,
+                                       u64* out_bytes_used)
+{
+    constexpr u64 kMaxVecEntries = 128;
+    if (out_buf == nullptr || out_cap < 32 || out_rsp_init == nullptr || out_bytes_used == nullptr)
+        return false;
+    if (spec.stack_top <= spec.stack_va || (spec.stack_top & 0xFULL) != 0)
+        return false;
+    if (spec.argc > kMaxVecEntries || spec.envc > kMaxVecEntries)
+        return false;
+    if ((spec.argc > 0 && spec.argv == nullptr) || (spec.envc > 0 && spec.envp == nullptr))
+        return false;
+
+    const u64 stack_span = spec.stack_top - spec.stack_va;
+    const u64 usable_cap = (out_cap < stack_span) ? out_cap : stack_span;
+    const u64 min_va = spec.stack_top - usable_cap;
+    u64 cursor = spec.stack_top;
+
+    auto push_bytes = [&](const void* src, u64 n, u64* va_out) -> bool
+    {
+        if (n > cursor - min_va)
+            return false;
+        cursor -= n;
+        const u64 buf_off = out_cap - (spec.stack_top - cursor);
+        const auto* s = static_cast<const u8*>(src);
+        for (u64 i = 0; i < n; ++i)
+            out_buf[buf_off + i] = s[i];
+        *va_out = cursor;
+        return true;
+    };
+
+    auto push_cstr = [&](const char* str, u64* va_out) -> bool
+    {
+        if (str == nullptr)
+            return false;
+        u64 len = 0;
+        while (len < usable_cap && str[len] != '\0')
+            ++len;
+        if (len >= usable_cap)
+            return false;
+        return push_bytes(str, len + 1, va_out);
+    };
+
+    u64 envp_vas[kMaxVecEntries]{};
+    for (u64 i = spec.envc; i > 0; --i)
+    {
+        if (!push_cstr(spec.envp[i - 1], &envp_vas[i - 1]))
+            return false;
+    }
+
+    u64 argv_vas[kMaxVecEntries]{};
+    for (u64 i = spec.argc; i > 0; --i)
+    {
+        if (!push_cstr(spec.argv[i - 1], &argv_vas[i - 1]))
+            return false;
+    }
+
+    const u64 word_count = 1 + spec.argc + 1 + spec.envc + 1;
+    const u64 info_bytes = word_count * 8;
+    if (info_bytes > cursor - min_va)
+        return false;
+    const u64 rsp_init = (cursor - info_bytes) & ~0xFULL;
+    if (rsp_init < min_va)
+        return false;
+
+    const u64 start_off = out_cap - (spec.stack_top - rsp_init);
+    const u64 end_off = out_cap - (spec.stack_top - cursor);
+    for (u64 i = start_off; i < end_off; ++i)
+        out_buf[i] = 0;
+
+    u64 woff = start_off;
+    auto emit_u64 = [&](u64 v)
+    {
+        detail::ElfWriteLeU64(out_buf + woff, v);
+        woff += 8;
+    };
+    emit_u64(spec.argc);
+    for (u64 i = 0; i < spec.argc; ++i)
+        emit_u64(argv_vas[i]);
+    emit_u64(0);
+    for (u64 i = 0; i < spec.envc; ++i)
+        emit_u64(envp_vas[i]);
+    emit_u64(0);
+
+    *out_rsp_init = rsp_init;
+    *out_bytes_used = spec.stack_top - rsp_init;
+    return true;
+}
+
 // ---------------------------------------------------------------
 // ElfLoad / ElfLoadEx — populate an AddressSpace from a validated ELF.
 //

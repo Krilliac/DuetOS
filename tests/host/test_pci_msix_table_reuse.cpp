@@ -110,6 +110,15 @@ void PciMsixEnable(DeviceAddress)
 {
     ++g_enable_calls;
 }
+bool PciValidateMsixBar(DeviceAddress, const MsixInfo& info, const Bar& bar, u64* out_phys, u64* out_bytes)
+{
+    static constexpr detail::E820Range kHostRam[] = {
+        {0x00000000ULL, 0x80000000ULL, 1u, 0u},
+    };
+    return detail::ValidateMsixTableGeometry(info.table_bir, bar, info.table_offset, info.table_size, out_phys,
+                                             out_bytes) &&
+           !detail::MmioBarExcludedByE820(bar.address, bar.size, kHostRam, 1u, true);
+}
 
 // pci.cpp's file-local table-map pair (used by the post-fix route path).
 struct MsixTableMap

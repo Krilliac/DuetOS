@@ -1590,6 +1590,9 @@ enum SyscallNumber : u64
     //                        r10 = user addrlen ptr.
     //   kSockOpGetPeer (11): rsi = sock idx, rdx = user sockaddr,
     //                        r10 = user addrlen ptr.
+    //   kSockOpAcceptFlags (21): rsi = sock idx, rdx = user sockaddr*,
+    //                            r10 = user addrlen ptr, r8 = flags
+    //                            (kSockAcceptNonblock = 0x1; unknown bits -> -EINVAL).
     //
     // Every op cap-gated on kCapNet — withheld → -EACCES.
     SYS_SOCKET_OP = 153,
@@ -2894,6 +2897,14 @@ inline constexpr u64 kSockOpPollEvents = 14;
 // Unmapped options return 0 (accepted and ignored). Ops 15-18 are the sock_iocp ops, so these take 19 and 20.
 inline constexpr u64 kSockOpSetOpt = 19;
 inline constexpr u64 kSockOpGetOpt = 20;
+// kSockOpAcceptFlags: accept with explicit flags in r8 (keeps kSockOpAccept's
+// 3-arg contract intact for 32-bit ws2op3 callers that leave r8/edi untouched).
+// rsi = listener sock idx, rdx = user sockaddr*, r10 = user addrlen ptr,
+// r8 = flags (kSockAcceptNonblock = 0x1; unknown bits -> -EINVAL). Returns
+// accepted sock idx >= 0, -EAGAIN (-11) when non-blocking with no queued peer,
+// -EBADF for foreign/dead listener, or -EINVAL on listener/flag error.
+inline constexpr u64 kSockOpAcceptFlags = 21;
+inline constexpr u64 kSockAcceptNonblock = 0x1;
 
 // Win32 CONTEXT — first 0x100 bytes (integer + control + the
 // segment / rflags slot). Field order and offsets match the
@@ -2996,6 +3007,13 @@ inline constexpr u64 kWinTitleMax = 64;
 /// comfortable single-line budget and keeps the serial record
 /// human-readable.
 inline constexpr u64 kWinMsgBoxTextMax = 256;
+
+struct Process;
+
+/// True iff `start_va` is denied by `proc`'s active GuardCF target table.
+/// Cross-process thread/APC entry setters must pass the TARGET process so a
+/// non-CFG caller cannot bypass a CFG-enforcing target (gm:s44:01, gm:s44:02).
+bool ThreadStartCfgDenied(const Process* proc, u64 start_va);
 
 void SyscallInit();
 

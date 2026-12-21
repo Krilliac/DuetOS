@@ -122,15 +122,17 @@ constinit u64 g_baseline_pte_attrs[kPteWatchSlots] = {};
 constinit u32 g_baseline_pte_count = 0;
 // Syscall MSR baselines. These are the post-boot "golden"
 // values; any later change signals a syscall-hook rootkit.
-// LSTAR = Linux 64-bit SYSCALL entry (IA32_LSTAR, 0xC0000082)
-// STAR  = SYSCALL CS/SS pair      (IA32_STAR,  0xC0000081)
-// CSTAR = compat-mode SYSCALL     (IA32_CSTAR, 0xC0000083)
+// LSTAR  = Linux 64-bit SYSCALL entry (IA32_LSTAR,  0xC0000082)
+// STAR   = SYSCALL CS/SS pair         (IA32_STAR,   0xC0000081)
+// CSTAR  = compat-mode SYSCALL        (IA32_CSTAR,  0xC0000083)
+// SFMASK = SYSCALL RFLAGS clear mask  (IA32_SFMASK, 0xC0000084)
 // SYSENTER_EIP = 32-bit SYSENTER entry (0x176)
 // SYSENTER_CS  = 32-bit SYSENTER CS   (0x174)
 // FEATURE_CONTROL = IA32_FEATURE_CONTROL (0x3A, bit 0 = lock)
 constinit u64 g_baseline_lstar = 0;
 constinit u64 g_baseline_star = 0;
 constinit u64 g_baseline_cstar = 0;
+constinit u64 g_baseline_sfmask = 0;
 constinit u64 g_baseline_sysenter_eip = 0;
 constinit u64 g_baseline_sysenter_cs = 0;
 constinit u64 g_baseline_feature_control = 0;
@@ -295,6 +297,7 @@ constexpr u32 kMsrIa32SysenterEip = 0x176;
 constexpr u32 kMsrIa32Star = 0xC0000081;
 constexpr u32 kMsrIa32Lstar = 0xC0000082;
 constexpr u32 kMsrIa32Cstar = 0xC0000083;
+constexpr u32 kMsrIa32Sfmask = kRuntimeCheckerMsrIa32Sfmask;
 constexpr u64 kFeatureControlLockBit = 1ULL << 0;
 constexpr u64 kEferNxe = 1ULL << 11;
 
@@ -463,15 +466,21 @@ bool HealGdt()
 
 bool HealSyscallMsrs()
 {
-    // Wrmsr each baseline value back. Unconditional — cheaper
+    // Wrmsr each baseline value back. Unconditional -- cheaper
     // than rdmsr-compare-then-wrmsr, and wrmsr of the already-
-    // correct value is a no-op for the CPU.
+    // correct value is a no-op for the CPU. Always ensure
+    // IA32_SFMASK keeps RFLAGS.NT (1 << 14) set (FL-x86-rflags-nt-exceptions).
+    const u64 sfmask_target = RuntimeCheckerSfmaskHealValue(g_baseline_sfmask);
     WriteMsr(kMsrIa32Lstar, g_baseline_lstar);
     WriteMsr(kMsrIa32Star, g_baseline_star);
     WriteMsr(kMsrIa32Cstar, g_baseline_cstar);
+    WriteMsr(kMsrIa32Sfmask, sfmask_target);
     WriteMsr(kMsrIa32SysenterEip, g_baseline_sysenter_eip);
     WriteMsr(kMsrIa32SysenterCs, g_baseline_sysenter_cs);
-    return ReadMsr(kMsrIa32Lstar) == g_baseline_lstar && ReadMsr(kMsrIa32Cstar) == g_baseline_cstar;
+    return ReadMsr(kMsrIa32Lstar) == g_baseline_lstar && ReadMsr(kMsrIa32Star) == g_baseline_star &&
+           ReadMsr(kMsrIa32Cstar) == g_baseline_cstar && ReadMsr(kMsrIa32Sfmask) == sfmask_target &&
+           ReadMsr(kMsrIa32SysenterEip) == g_baseline_sysenter_eip &&
+           ReadMsr(kMsrIa32SysenterCs) == g_baseline_sysenter_cs;
 }
 
 bool HealControlRegisters()
@@ -840,6 +849,19 @@ bool CheckSyscallMsrs()
     check(kMsrIa32Lstar, g_baseline_lstar, "IA32_LSTAR");
     check(kMsrIa32Star, g_baseline_star, "IA32_STAR");
     check(kMsrIa32Cstar, g_baseline_cstar, "IA32_CSTAR");
+    {
+        const u64 sfmask_now = ReadMsr(kMsrIa32Sfmask);
+        if (!RuntimeCheckerSfmaskIntact(g_baseline_sfmask, sfmask_now))
+        {
+            arch::SerialWrite("[health] syscall MSR hijacked: IA32_SFMASK baseline=");
+            arch::SerialWriteHex(g_baseline_sfmask);
+            arch::SerialWrite(" now=");
+            arch::SerialWriteHex(sfmask_now);
+            arch::SerialWrite("\n");
+            Report(HealthIssue::SyscallMsrHijacked);
+            ok = false;
+        }
+    }
     check(kMsrIa32SysenterEip, g_baseline_sysenter_eip, "IA32_SYSENTER_EIP");
     check(kMsrIa32SysenterCs, g_baseline_sysenter_cs, "IA32_SYSENTER_CS");
     return ok;
@@ -1947,6 +1969,7 @@ void RuntimeCheckerInit()
     g_baseline_lstar = ReadMsr(kMsrIa32Lstar);
     g_baseline_star = ReadMsr(kMsrIa32Star);
     g_baseline_cstar = ReadMsr(kMsrIa32Cstar);
+    g_baseline_sfmask = ReadMsr(kMsrIa32Sfmask);
     g_baseline_sysenter_eip = ReadMsr(kMsrIa32SysenterEip);
     g_baseline_sysenter_cs = ReadMsr(kMsrIa32SysenterCs);
     // FEATURE_CONTROL only exists on VMX-capable CPUs. Gate on

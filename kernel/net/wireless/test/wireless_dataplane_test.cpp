@@ -27,7 +27,7 @@ bool IpEq(const duetos::net::Ipv4Address& a, const u8 b[4])
 
 void WirelessDataPlaneSelfTest()
 {
-    arch::SerialWrite("[wifi-data] starting GCMP data-plane self-test\n");
+    arch::SerialWrite("[wifi-data] starting CCMP-128 data-plane self-test\n");
 
     static LoopbackDriver drv = {};
     const u8 ap_mac[6] = {0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01};
@@ -73,32 +73,34 @@ void WirelessDataPlaneSelfTest()
     }
     KASSERT(duetos::net::NetPingRead().replied, "net/wireless/data", "no ICMP echo reply over the encrypted link");
 
-    // The link must actually be encrypted: the last STA→AP frame's
-    // GCMP KeyId byte has ExtIV set, the protected body differs
-    // from the cleartext 802.3 frame, and it decrypts back intact.
-    KASSERT(drv.last_tx_wire_len >= kWNetif80211Hdr + 8 + 16, "net/wireless/data", "captured TX frame too short");
-    KASSERT((drv.last_tx_wire[kWNetif80211Hdr + 3] & 0x20) != 0, "net/wireless/data", "GCMP ExtIV bit not set");
+    // The link must actually be CCMP-128 encrypted: exact CCMP frame length
+    // (24B hdr + 8B ExtIV + SNAP + L3 + 8B MIC, proving CCMP not 16B GCMP),
+    // ExtIV bit set, ciphertext differs from cleartext, and decrypts cleanly.
+    const u32 expect_wire =
+        kWNetif80211Hdr + kCcmpHeaderBytes + kWNetifSnapBytes + (drv.last_tx_plain_len - kWNetifEthHdr) + kCcmpMicBytes;
+    KASSERT(drv.last_tx_wire_len == expect_wire, "net/wireless/data", "captured TX frame length is not CCMP-128");
+    KASSERT((drv.last_tx_wire[kWNetif80211Hdr + 3] & 0x20) != 0, "net/wireless/data", "CCMP ExtIV bit not set");
     {
         bool differs = false;
         const u32 body_off = kWNetif80211Hdr + 8;
         for (u32 i = 0; i + body_off < drv.last_tx_wire_len && i < drv.last_tx_plain_len; ++i)
             if (drv.last_tx_wire[body_off + i] != drv.last_tx_plain[i])
                 differs = true;
-        KASSERT(differs, "net/wireless/data", "on-wire body equals cleartext — not encrypted");
+        KASSERT(differs, "net/wireless/data", "on-wire body equals cleartext - not encrypted");
     }
     {
         static u8 back[kWNetifMaxFrame];
         u32 back_len = 0;
         u64 pn = 0;
-        auto ur = WNetifDecap(drv.sta_pairwise_key, sta_mac, ap_mac, /*from_ds=*/false, drv.last_tx_wire,
-                              drv.last_tx_wire_len, &pn, back, sizeof(back), &back_len);
+        auto ur = WNetifDecap(drv.sta_pairwise_key, WNetifCipher::Ccmp128, sta_mac, ap_mac, /*from_ds=*/false,
+                              drv.last_tx_wire, drv.last_tx_wire_len, &pn, back, sizeof(back), &back_len);
         KASSERT(ur.has_value(), "net/wireless/data", "captured frame failed to decrypt");
         KASSERT(back_len == drv.last_tx_plain_len, "net/wireless/data", "decrypted length mismatch");
         for (u32 i = 0; i < back_len; ++i)
             KASSERT(back[i] == drv.last_tx_plain[i], "net/wireless/data", "decrypted bytes mismatch");
     }
 
-    arch::SerialWrite("[wifi-data] PASS — DHCP lease + gateway ping over GCMP-encrypted Wi-Fi link\n");
+    arch::SerialWrite("[wifi-data] PASS - DHCP lease + gateway ping over CCMP-128 encrypted Wi-Fi link\n");
 }
 
 } // namespace duetos::net::wireless::test

@@ -1,11 +1,13 @@
 // libFuzzer harness for the Bluetooth HCI + HID parsers:
-//   - kernel/net/bluetooth/hci.cpp + kernel/net/hci_rust (HCI H4 events)
+//   - kernel/net/hci_rust: the single parser for transport-stripped HCI
+//     events (header, Command_Complete, Command_Status,
+//     Disconnection_Complete, Read_Local_Version, Read_BD_ADDR);
+//     kernel/net/bluetooth/hci.cpp wraps it. Mode 0 cross-checks the
+//     hci.cpp wrappers against the raw Rust exports on the same bytes.
 //   - kernel/net/bluetooth/hid.cpp + kernel/drivers/input/hid_keyboard.cpp
 //     (ACL header, L2CAP reassembly, ATT / HIDP boot-keyboard decode)
 //
-// Byte 0 selects the entry point / state-machine mode so the seed
-// generator can drive every parser directly from cycle 1 while
-// libFuzzer still mutates cross-mode payloads freely.
+// Byte 0 selects the entry point / state-machine mode.
 
 #include "net/bluetooth/hci.h"
 #include "net/bluetooth/hid.h"
@@ -68,6 +70,51 @@ void RunCppHciParsers(const u8* buf, u32 len)
     (void)HciParseReadBdAddr(buf, len, &bd2);
 }
 
+void DiffCppVsRust(const u8* buf, u32 len)
+{
+    HciEventHeader ev{};
+    DuetosHciEvent rev{};
+    const bool c_ev = HciParseEventHeader(buf, len, &ev);
+    const bool r_ev = duetos_hci_parse_event_header(buf, len, &rev) && rev.ok != 0;
+    if (c_ev != r_ev)
+        __builtin_trap();
+    if (c_ev)
+    {
+        if (ev.event_code != rev.event_code || ev.parameter_total_length != rev.param_total_length)
+            __builtin_trap();
+        if (rev.param_total_length > 0 && (ev.parameters != buf + rev.param_off || ev.parameters < buf ||
+                                           ev.parameters + ev.parameters_size > buf + len))
+            __builtin_trap();
+        if (rev.param_total_length == 0 && ev.parameters != nullptr)
+            __builtin_trap();
+    }
+
+    HciCommandComplete cc{};
+    DuetosHciCommandComplete rcc{};
+    const bool c_cc = HciParseCommandComplete(buf, len, &cc);
+    const bool r_cc = duetos_hci_parse_command_complete(buf, len, &rcc) && rcc.ok != 0;
+    if (c_cc != r_cc)
+        __builtin_trap();
+    if (c_cc)
+    {
+        if (cc.command_opcode != rcc.command_opcode || cc.return_parameters_size != rcc.return_parameters_size)
+            __builtin_trap();
+        if (rcc.return_parameters_size > 0 &&
+            (cc.return_parameters != buf + rcc.return_parameters_off || cc.return_parameters < buf ||
+             cc.return_parameters + cc.return_parameters_size > buf + len))
+            __builtin_trap();
+        if (rcc.return_parameters_size == 0 && cc.return_parameters != nullptr)
+            __builtin_trap();
+    }
+
+    HciCommandStatus cs{};
+    DuetosHciCommandStatus rcs{};
+    const bool c_cs = HciParseCommandStatus(buf, len, &cs);
+    const bool r_cs = duetos_hci_parse_command_status(buf, len, &rcs) && rcs.ok != 0;
+    if (c_cs != r_cs || (c_cs && (cs.status != rcs.status || cs.command_opcode != rcs.command_opcode)))
+        __builtin_trap();
+}
+
 } // namespace
 
 extern "C" int LLVMFuzzerInitialize(int*, char***)
@@ -93,23 +140,22 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     {
     case 0:
         RunCppHciParsers(buf, len32);
+        DiffCppVsRust(buf, len32);
         VerifyCommandBuilders(buf, len);
         break;
     case 1:
     {
         DuetosHciEvent ev{};
-        if (duetos_hci_parse_event_packet(buf, len, &ev))
+        if (duetos_hci_parse_event_header(buf, len, &ev))
         {
             DuetosHciCommandComplete cc{};
             DuetosHciCommandStatus cs{};
             DuetosHciDisconnectionComplete dc{};
-            DuetosHciLeMeta le{};
             DuetosHciReadLocalVersion lv{};
             DuetosHciReadBdAddr bd{};
             (void)duetos_hci_parse_command_complete(buf, len, &cc);
             (void)duetos_hci_parse_command_status(buf, len, &cs);
             (void)duetos_hci_parse_disconnection_complete(buf, len, &dc);
-            (void)duetos_hci_parse_le_meta(buf, len, &le);
             (void)duetos_hci_parse_read_local_version(buf, len, &lv);
             (void)duetos_hci_parse_read_bd_addr(buf, len, &bd);
         }
@@ -131,12 +177,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     {
         DuetosHciDisconnectionComplete dc{};
         (void)duetos_hci_parse_disconnection_complete(buf, len, &dc);
-        break;
-    }
-    case 5:
-    {
-        DuetosHciLeMeta le{};
-        (void)duetos_hci_parse_le_meta(buf, len, &le);
         break;
     }
     case 6:
@@ -238,7 +278,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     {
         RunCppHciParsers(buf, len32);
         DuetosHciEvent ev{};
-        (void)duetos_hci_parse_event_packet(buf, len, &ev);
+        (void)duetos_hci_parse_event_header(buf, len, &ev);
         BtHidDeliverAcl(buf, len32);
         break;
     }

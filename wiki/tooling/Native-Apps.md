@@ -48,7 +48,7 @@ Plus four portable native apps that boot every smoke run:
 | `hello_native` | `userland/native-apps/hello_native/hello_native.c` | `[hello-native] portable native ELF spawned` | The pipeline works; libc `print_fmt` substitutes `%d` / `%x`. |
 | `nat_calc` | `userland/native-apps/nat_calc/nat_calc.c` | `[nat-calc] all eval cases passed` | Real logic in a portable app — recursive-descent arithmetic eval with operator precedence + parens. |
 | `nat_sysinfo` | `userland/native-apps/nat_sysinfo/nat_sysinfo.c` | `[nat-sysinfo] report complete` | Real syscalls (SYS_SYSTEM_INFO=49, SYS_MEM_STATUS=47, SYS_GETTIME_ST=40) reached from portable user code; reports arch + CPU count + memory + UTC time. Pure-CLI peer of the in-kernel `sysmon` widget app. |
-| `duet-pkg` | `userland/native-apps/duet-pkg/duet-pkg.c` | `[duet-pkg-selftest] PASS` | On-target package-manager scaffold (`duetos_native_app(duet-pkg)`, embedded in ramfs, spawned from `/bin/duet-pkg`). No-argv boot run exercises a clean-room FIPS 180-4 SHA-256 against the NIST KATs; subcommands (`hash`, `version`, `help`) work. Network fetch / signature verify / manifest parsing are deferred — `tools/pkg/` is the authoritative host-side implementation until the on-target port reaches parity. |
+| `duet-pkg` | `userland/native-apps/duet-pkg/{duet-pkg.c,duet_pkg_core.h}` | `[duet-pkg-selftest] PASS (sha256 vectors + streaming parity + pin verify + tamper reject + file verify + local install)` | On-target package manager (`v0.2.0-pinned`, `duetos_native_app(duet-pkg)`, spawned from `/bin/duet-pkg`). Exercises FIPS 180-4 SHA-256 NIST KATs, strict 64-hex pin verification, tamper rejection, live `/bin/duet-pkg-fixture.toml` verification, and atomic `<dest>.part` -> rename local install; subcommands `selftest`, `hash`, `verify`, `install`, `version`, `help` work. Remote HTTP/HTTPS fetch, Ed25519 detached signatures, and TOML manifest/dep resolution remain deferred to host `tools/pkg/`. |
 
 All four spawn at boot (the first three from `kernel/core/main.cpp`
 next to `usershell.elf`; `duet-pkg` from `boot_bringup.cpp` via
@@ -115,9 +115,17 @@ cell grid -> BGRA pixel buffer -> one SYS_GDI_BITBLT per changed frame
   is sent to the PTY as `0x03`. The same holds for any focused ring-3
   window: the kernel shell is interrupted by `Ctrl+C` only while a
   kernel-owned window, or none, has the focus.
-- **Shell children:** `userland/shell/shell.c` passes the stdio it
-  inherited on to the programs it starts, so their output appears in the
-  same terminal.
+- **Shell children & line editor (`userland/shell/shell.c`):** `usershell` passes
+  the stdio it inherited on to the programs it starts, so their output appears in
+  the same terminal. Interactive line editing uses a 255-byte input limit with a
+  sticky overflow flag — lines that exceed 255 bytes are refused on Enter
+  (`error: line too long (max 255 bytes); not run`) instead of executing a
+  silently truncated prefix; `Backspace`, `Ctrl-U`, and `Ctrl-W` erase one RFC
+  3629 UTF-8 codepoint (one display column) at a time; external commands support
+  single- or double-quoted paths containing spaces (re-quoted in `argv[0]`) and
+  report distinct `command line too long` / `syntax error: bad quoting` errors.
+  Builtins (`echo`, `uname`, `help`, `pid`, `tty`, `pwd`, `whoami`, `clear`,
+  `exit`) remain unquoted command names.
 - **Tests:** `tests/host/test_duet_term_vt_lg.cpp` (the shipped `vt.h`,
   including a seeded random stream under the sanitizers),
   `tests/host/test_duet_term_font_lg.cpp` (the generated glyph table
@@ -210,14 +218,15 @@ Every app links against it via the `duetos_native_app()` helper.
 - `<string.h>` — `strlen`, `strcmp`, `memcpy`, `memmove`, `memset`
 - `<stdio.h>` — `puts_str`, `puts_char`, `println`, `print_int`, `print_hex`, `print_fmt`
 - `<setjmp.h>` — `setjmp`, `longjmp`
-- `<duet/syscall.h>` — raw `int 0x80` numbers + `errno` constants for code that wants to bypass the wrappers
+- `<duet/syscall.h>` — raw `int 0x80` numbers, `errno` constants, `duet_vm_alloc_rw` / `duet_vm_free`, and native file/process/pipe/socket wrappers (`duet_file_open`, `duet_file_create`, `duet_file_unlink`, `duet_file_rename`, `duet_handle_*`, `duet_spawn_ex`, `duet_process_wait`, `duet_socket_op`). `duet_process_wait` polls `SYS_PROCESS_QUERY_INFO` `ProcessTimes` (`ExitTime != 0`) before fetching `ProcessBasicInformation.ExitStatus`, so children exiting with `259` (`STILL_ACTIVE`) complete cleanly.
 - `<duet/pty.h>` — pseudo-terminals: `duet_pty_open_master`, `duet_pty_open_slave`, `duet_pty_ioctl`, `duet_pty_poll`, `duet_isatty`, `duet_file_open`, the termios / winsize structs and request codes
+- **Startup ABI (`userland/libc/src/crt0.S`):** `SpawnElfFile` (and `SYS_PROCESS_SPAWN_EX` via `TokenizeCmdlineForElf`, plus native `SYS_EXECVE`) builds a 16-byte-aligned SysV AMD64 initial stack `[argc, argv[0..argc-1], NULL, envp[0..envc-1], NULL, strings]` via `ElfBuildNativeInitialStack`. `_start` loads `argc` (`%rdi`), `argv` (`%rsi`), and `envp` (`%rdx`) and calls `main` with `%rsp % 16 == 8` (compatible with `int main(void)`, `int main(int, char**)`, and `int main(int, char**, char**)`), so `usershell --pts`/`--pty-fd`/`--no-echo`/`DUET_PTS` and `duet-pkg` CLI subcommands (`hash`, `verify`, `install`, `version`, `help`) receive their arguments live on target. Legacy `-8`-biased zeroed stacks synthesize `argc = 0, argv = {NULL}, envp = {NULL}`.
 
-`print_fmt`'s spec subset: `%s`, `%c`, `%d`, `%ld`, `%u`, `%lu`,
-`%x`, `%lx`, `%p`, `%%`. No width specifiers, no precision, no
-floating point. The format string + args are bounded by the
-SysV varargs ABI; `-mgeneral-regs-only` is set on the build so
-no float varargs work even if you ask for them.
+`print_fmt`'s spec subset: `%s`, `%c`, `%d`, `%ld` (signed decimal),
+`%u` / `%lu` (unsigned decimal, full 64-bit range for `%lu`), `%x`, `%lx`,
+`%p`, `%%`. No width specifiers, no precision, no floating point. The
+format string + args are bounded by the SysV varargs ABI; `-mgeneral-regs-only`
+is set on the build so no float varargs work even if you ask for them.
 
 ## Stay vs move — verdict (audit of `kernel/apps/`)
 

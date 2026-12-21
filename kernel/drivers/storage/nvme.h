@@ -140,6 +140,30 @@ inline constexpr u32 kNvmeMmioGone = 0xFFFFFFFFu;
 inline constexpr u32 kNvmeCstsReady = 1u << 0;
 inline constexpr u32 kNvmeCstsCfs = 1u << 1;
 
+// NVMe 2.0 sec 3.1: BAR0 must cover controller property registers (0x00..0x37)
+// and at least the admin SQ0/CQ0 doorbells (0x1000..0x1007) before reading CAP.
+inline constexpr u64 kNvmeBar0MinInitialBytes = 0x1008ULL;
+inline constexpr u64 kNvmeBar0DoorbellBase = 0x1000ULL;
+
+/// True iff NVMe BAR0 is large enough to map and read CAP/VS/CC/CSTS/AQA/ASQ/ACQ
+/// and the initial admin SQ/CQ doorbells.
+constexpr bool NvmeBar0InitialSizeValid(u64 bar0_size)
+{
+    return bar0_size >= kNvmeBar0MinInitialBytes;
+}
+
+/// True iff NVMe BAR0 covers all SQ/CQ doorbells for queue IDs `0..max_qid`
+/// given `CAP.DSTRD` (`dstrd` in `0..15`, doorbell stride = `4 << dstrd`).
+constexpr bool NvmeBar0DoorbellSizeValid(u64 bar0_size, u32 dstrd, u32 max_qid)
+{
+    if (dstrd > 15u || max_qid > 0xFFFFu)
+        return false;
+    const u64 stride = 4ULL << dstrd;
+    const u64 last_db_index = 2ULL * static_cast<u64>(max_qid) + 1ULL;
+    const u64 required = kNvmeBar0DoorbellBase + last_db_index * stride + 4ULL;
+    return bar0_size >= required;
+}
+
 enum class NvmeHotplugAction : u8
 {
     None = 0,

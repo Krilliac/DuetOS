@@ -102,4 +102,32 @@ static inline int NetdFindFreeSlot(const NetdClient* clients)
     return -1;
 }
 
+/* Positive EAGAIN magnitude matching kernel/syscall/error.h and DUET_EAGAIN. */
+#define NETD_EAGAIN 11L
+
+/* 1 when netd may park in a blocking accept (zero active clients); 0 when at
+ * least one client is live and accept must be non-blocking so a peer reset
+ * between POLL_EVENTS and accept cannot stall existing clients. */
+static inline int NetdAcceptShouldBlock(int active_clients)
+{
+    return active_clients == 0 ? 1 : 0;
+}
+
+typedef enum NetdAcceptOutcome
+{
+    NETD_ACCEPT_ADOPT = 0, /* rv >= 0: adopt the newly accepted socket */
+    NETD_ACCEPT_NONE = 1,  /* non-blocking accept returned -EAGAIN: keep serving */
+    NETD_ACCEPT_FATAL = 2  /* fatal listener error: exit for supervisor respawn */
+} NetdAcceptOutcome;
+
+/* Classify the return value of duet_accept / duet_accept_nb. */
+static inline NetdAcceptOutcome NetdClassifyAccept(long rv, int was_nonblocking)
+{
+    if (rv >= 0L)
+        return NETD_ACCEPT_ADOPT;
+    if (was_nonblocking && rv == -NETD_EAGAIN)
+        return NETD_ACCEPT_NONE;
+    return NETD_ACCEPT_FATAL;
+}
+
 #endif /* DUETOS_NETD_SERVE_POLICY_H */

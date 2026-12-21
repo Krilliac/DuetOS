@@ -1545,12 +1545,10 @@
       "name": "SYS_FILE_WRITE",
       "status": "implemented",
       "authorization": {
-        "mode": "static",
-        "capabilities": [
-          "kCapFsWrite"
-        ],
-        "owner": "kernel/syscall/cap_gate.cpp",
-        "rationale": "The generated pre-dispatch capability gate requires every listed capability."
+        "mode": "dynamic",
+        "capabilities": [],
+        "owner": "kernel/fs/file_route.cpp",
+        "rationale": "Inherited Pipe and DevPts handles authorize writes by handle possession and granted_access; all filesystem backings enforce kCapFsWrite dynamically in WriteForProcessSyscall."
       },
       "object_rights": {
         "mode": "dynamic",

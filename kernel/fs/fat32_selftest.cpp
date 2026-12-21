@@ -960,7 +960,27 @@ void Fat32OwnershipSelfTest()
         for (u32 i = 0; i < 11; ++i)
             owned.volume_label[i] = owned_lbl[i];
         owned.volume_label[11] = '\0';
-        if (!Fat32VolumeIsDuetOsOwned(&owned))
+        if (Fat32OwnedRegistryEnforced())
+        {
+            // Second-factor gate (gm:s23:05): forged markers on an unregistered
+            // handle must be rejected while enforcement is active.
+            owned.block_handle = drivers::storage::kBlockHandleInvalid;
+            if (Fat32VolumeIsDuetOsOwned(&owned))
+            {
+                ::duetos::core::Panic("fs/fat32",
+                                      "ownership-predicate self-test: accepted unregistered handle under enforcement");
+            }
+            const Volume* registered_vol = Fat32Volume(0);
+            if (registered_vol != nullptr)
+            {
+                owned.block_handle = registered_vol->block_handle;
+                if (!Fat32VolumeIsDuetOsOwned(&owned))
+                {
+                    ::duetos::core::Panic("fs/fat32", "ownership-predicate self-test: DuetOS-marked volume rejected");
+                }
+            }
+        }
+        else if (!Fat32VolumeIsDuetOsOwned(&owned))
         {
             ::duetos::core::Panic("fs/fat32", "ownership-predicate self-test: DuetOS-marked volume rejected");
         }
@@ -1334,6 +1354,7 @@ void Fat32OwnershipSelfTest()
         SerialWrite("[fs/fat32] format-self-test FAILED: could not retract fixture volume\n");
         return;
     }
+    Fat32OwnedRegistryRemove(fmt_h);
 
     // ---- Foreign-volume adoption gate (Vector B regression guard).
     // Strip the DuetOS markers from LBA 0 and re-probe: a volume with a

@@ -3,6 +3,7 @@
 #include "core/panic.h"
 #include "crypto/wipe.h"
 #include "log/klog.h"
+#include "net/wireless/ccmp.h"
 #include "net/wireless/mlme.h"
 #include "net/wireless/wifi_diag.h"
 #include "time/tick.h"
@@ -383,7 +384,9 @@ void WirelessWipeSecurityState(WirelessDevice* wdev, bool preserve_failure_diag)
             CopyBytes(k.key, FourWayTk(wdev->fw), kTkBytes);
             k.key_len = kTkBytes;
             k.key_index = 0;
-            k.cipher = 0x000FAC04u; // CCMP-128 packed
+            // MlmeBuildPskRsnIe / MlmeBuildSaeRsnIe only offer CCMP-128 pairwise,
+            // so the installed (and wnetif-bound) data-plane cipher is CCMP-128.
+            k.cipher = kPackedSuiteCcmp128;
             k.tx_capable = true;
             auto kr = wdev->ops.InstallKey(wdev, k);
             if (!kr.has_value())
@@ -406,7 +409,7 @@ void WirelessWipeSecurityState(WirelessDevice* wdev, bool preserve_failure_diag)
             CopyBytes(gk.key, wdev->fw.gtk, wdev->fw.gtk_len);
             gk.key_len = wdev->fw.gtk_len;
             gk.key_index = wdev->fw.gtk_index;
-            gk.cipher = 0x000FAC04u;
+            gk.cipher = kPackedSuiteCcmp128;
             gk.tx_capable = false;
             auto kr = wdev->ops.InstallKey(wdev, gk);
             if (!kr.has_value())

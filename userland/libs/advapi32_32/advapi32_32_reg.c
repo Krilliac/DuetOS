@@ -36,8 +36,14 @@
  *     opens is unaffected; one that leaks handles runs out.
  */
 
-#ifndef DUETOS_WAVE25_HOST_TEST
+#if !defined(DUETOS_WAVE25_HOST_TEST) && !defined(DUETOS_ADVAPI32_32_REG_HOST_TEST)
 #include "../common/duet32_syscall.h"
+#endif
+
+#ifdef DUETOS_ADVAPI32_32_REG_HOST_TEST
+typedef unsigned long long adv32_uarg_t;
+#else
+typedef unsigned adv32_uarg_t;
 #endif
 
 typedef unsigned int DWORD;
@@ -447,6 +453,31 @@ static void reg_w_to_a(const wchar_t16* src, char* dst, unsigned cap)
     dst[i] = '\0';
 }
 
+/* Strict UTF-16 -> ASCII narrowing: fails closed on any non-ASCII code unit
+ * (>= 0x7F) or buffer truncation rather than substituting '?' or clipping. */
+static int reg_w_to_a_strict(const wchar_t16* src, char* dst, unsigned cap)
+{
+    if (cap == 0)
+        return 0;
+    if (!src)
+    {
+        dst[0] = '\0';
+        return 1;
+    }
+    unsigned i = 0;
+    for (; src[i] != 0; ++i)
+    {
+        if (i + 1u >= cap || src[i] >= 0x7Fu)
+        {
+            dst[0] = '\0';
+            return 0;
+        }
+        dst[i] = (char)src[i];
+    }
+    dst[i] = '\0';
+    return 1;
+}
+
 /* Widen `n` ASCII bytes into `dst`, which holds `cap` wchar_t16
  * slots. Returns the number of code units written (excluding any
  * terminator the source carried). */
@@ -817,33 +848,37 @@ __declspec(dllexport) LONG __stdcall RegSetValueExA(HKEY key, const char* name, 
     const unsigned raw_key = (unsigned)(unsigned long)key;
     if (!reg_rights_check(&s_reg_rights, raw_key, REG_KEY_SET_VALUE))
         return (LONG)ERROR_ACCESS_DENIED;
-    return (LONG)reg_status_to_win32(duet_syscall6(SYS_REGISTRY, REG_OP_SET_VALUE, raw_key,
-                                                   (unsigned)(unsigned long)(name ? name : ""),
-                                                   (unsigned)(unsigned long)data, cb, type));
+    return (LONG)reg_status_to_win32(duet_syscall6(
+        SYS_REGISTRY, REG_OP_SET_VALUE, (adv32_uarg_t)raw_key, (adv32_uarg_t)(unsigned long)(name ? name : ""),
+        (adv32_uarg_t)(unsigned long)data, (adv32_uarg_t)cb, (adv32_uarg_t)type));
 }
 
 __declspec(dllexport) LONG __stdcall RegSetValueExW(HKEY key, const wchar_t16* name, DWORD reserved, DWORD type,
                                                     const BYTE* data, DWORD cb)
 {
     char aname[REG_NAME_MAX];
-    reg_w_to_a(name, aname, sizeof(aname));
+    if (!reg_w_to_a_strict(name, aname, sizeof(aname)))
+        return (LONG)ERROR_INVALID_PARAMETER;
     if (!reg_type_is_text(type) || !data)
         return RegSetValueExA(key, aname, reserved, type, data, cb);
 
-    /* Narrow the payload so the stored form matches what the A entry
-     * points and the kernel's own static tree use. `cb` is in wide
-     * bytes; the flattened value is half that, code unit for code
-     * unit, with the terminator preserved. */
+    /* Reject odd UTF-16 byte lengths, oversized strings, and non-ASCII code
+     * units instead of silently truncating or substituting '?'. */
+    if ((cb & 1u) != 0u)
+        return (LONG)ERROR_INVALID_PARAMETER;
     char narrow[REG_DATA_MAX];
     const DWORD units = cb / 2u;
-    DWORD n = 0;
+    if (units > (DWORD)sizeof(narrow))
+        return (LONG)ERROR_INVALID_PARAMETER;
     const wchar_t16* w = (const wchar_t16*)data;
-    for (; n < units && n < (DWORD)sizeof(narrow); ++n)
+    for (DWORD n = 0; n < units; ++n)
     {
         const wchar_t16 c = w[n];
-        narrow[n] = (c > 0 && c < 0x7F) ? (char)c : (c == 0 ? '\0' : '?');
+        if (c >= 0x7Fu)
+            return (LONG)ERROR_INVALID_PARAMETER;
+        narrow[n] = (char)c;
     }
-    return RegSetValueExA(key, aname, reserved, type, (const BYTE*)narrow, n);
+    return RegSetValueExA(key, aname, reserved, type, (const BYTE*)narrow, units);
 }
 
 __declspec(dllexport) LONG __stdcall RegDeleteValueA(HKEY key, const char* name)

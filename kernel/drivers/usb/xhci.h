@@ -527,6 +527,12 @@ bool XhciInterruptInPollByToken(u64 token, u8 ep_addr, u64 trb_phys, u32* out_by
 bool XhciConfigureInterruptOutEndpointByToken(u64 token, u8 ep_addr, u16 max_packet, u8 xhci_interval);
 u64 XhciInterruptOutSubmitByToken(u64 token, u8 ep_addr, u64 buf_phys, u32 len);
 bool XhciInterruptOutPollByToken(u64 token, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us);
+bool XhciSetInterfaceByToken(u64 token, u8 iface, u8 alt);
+bool XhciConfigureIsochEndpointByToken(u64 token, u8 ep_addr, u16 w_max_packet, u8 b_interval,
+                                       u8* out_xhci_interval = nullptr);
+bool XhciDropIsochEndpointByToken(u64 token, u8 ep_addr);
+u64 XhciIsochSubmitByToken(u64 token, u8 ep_addr, u64 buf_phys, u32 len, bool ioc = true, bool ring_doorbell = true);
+bool XhciIsochPollByToken(u64 token, u8 ep_addr, u64 trb_phys, u32* out_bytes, u32* out_code, u64 timeout_us);
 bool XhciEndpointRecoverByToken(u64 token, u8 ep_addr, u64 stuck_trb, XhciEndpointRecoverResult* out);
 
 /// Configure an interrupt-IN endpoint. Independent of the bulk pair
@@ -581,5 +587,39 @@ inline constexpr u32 kXhciMaxHidOutputReportBytes = 256;
 /// call from process context with no spinlock held. Fails fast
 /// (returns false) once the controller or device has been marked gone.
 bool XhciSendHidOutputReport(u8 slot_id, u8 iface_num, u8 int_out_ep, u8 report_id, const u8* data, u32 len);
+
+// ---- Isochronous endpoints (xhci_isoch.cpp) ----
+
+/// Issue USB standard SET_INTERFACE (bmRequestType 0x01, bRequest 0x0B) on EP0.
+bool XhciSetInterface(u8 slot_id, u8 iface, u8 alt);
+
+/// Configure an isochronous IN (ep_addr bit 7 set) or OUT endpoint on `slot_id`:
+/// allocates a one-page AC64-safe transfer ring and submits Configure Endpoint
+/// with EP Type Isoch, CErr=0, Max Burst (HS bits 12:11), Max ESIT Payload, and
+/// xHCI isoch Interval derived from raw `(w_max_packet, b_interval)` + slot speed.
+/// Optional `*out_xhci_interval` receives the xHCI Interval (period = 2^N * 125 us).
+/// Idempotent for matching `(ep_addr, mps, burst)`; changing parameters requires
+/// `XhciDropIsochEndpoint` first. Task context.
+bool XhciConfigureIsochEndpoint(u8 slot_id, u8 ep_addr, u16 w_max_packet, u8 b_interval,
+                                u8* out_xhci_interval = nullptr);
+
+/// Drop a configured isochronous endpoint via Configure Endpoint with its Drop
+/// flag set (xHCI §4.6.6.1, used when switching alternate settings). Frees the
+/// ring page only once the controller confirms the drop; on failure the ring
+/// stays recorded so teardown retires it with the slot and future configures
+/// refuse. Task context.
+bool XhciDropIsochEndpoint(u8 slot_id, u8 ep_addr);
+
+/// Queue one Isoch TD (type 5, SIA=1, optional IOC + doorbell) of `len` bytes
+/// at `buf_phys` (must fit one service interval <= Max ESIT Payload and satisfy
+/// the controller's AC64 DMA range). Returns the TRB physical address, or 0.
+u64 XhciIsochSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len, bool ioc = true, bool ring_doorbell = true);
+
+/// Take the Transfer Event completing `trb_phys` on isoch endpoint `ep_addr`.
+/// Returns true whenever a Transfer Event was taken (whatever its code);
+/// `*out_code` receives the completion code and `*out_bytes` receives bytes
+/// transferred on Success / Short Packet (0 otherwise). `timeout_us = 0` checks
+/// once without sleeping.
+bool XhciIsochPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u32* out_code, u64 timeout_us);
 
 } // namespace duetos::drivers::usb::xhci

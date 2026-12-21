@@ -1148,21 +1148,12 @@ void Panic(const char* subsystem, const char* message)
     // Front-load the cause before any device-heavy / cross-CPU step
     // below can truncate the dump (see EmitPanicPrecis).
     EmitPanicPrecis(subsystem, message, /*has_value=*/false, 0, reinterpret_cast<u64>(__builtin_return_address(0)));
-    // KassertFail journal record: capture the (subsystem, message,
-    // caller_rip) tuple BEFORE the diagnostic dump so the FAT32 /
-    // NVMe panic-write tier picks up a structured record for the
-    // offline brief synthesiser. Dedup keys on (subsystem,
-    // message) so the same KASSERT firing across N boots
-    // collapses to one row with repeat_count = N. caller_rip
-    // resolves via addr2line to the KASSERT statement source
-    // line, which the brief reads ±8 lines around. Uses the
-    // regular recorder (not the trap variant) because Panic
-    // runs in process context — IRQs are disabled but the
-    // spinlock is uncontended after PanicBroadcastNmi halts
-    // peers. The PanicInProgress short-circuit above means
-    // recursive panics skip this entirely.
-    (void)::duetos::diag::FixJournalRecord(::duetos::diag::FixDetector::KassertFail, subsystem, message,
-                                           reinterpret_cast<u64>(__builtin_return_address(0)), 0);
+    // KassertFail journal record: capture the caller RIP via the lock-free
+    // trap mailbox BEFORE halting peer CPUs. Acquiring FixJournal's SpinLock
+    // here while a peer CPU may still hold it (or be halted mid-critical-
+    // section) would deadlock the panic path.
+    const u64 caller_rip = reinterpret_cast<u64>(__builtin_return_address(0));
+    ::duetos::diag::FixJournalRecordFromTrap2(::duetos::diag::FixDetector::KassertFail, caller_rip, 0, caller_rip);
     // Silence the NMI watchdog. The crash-dump path can take
     // longer than one watchdog interval (serial write is slow,
     // symbol resolution walks the embedded table) and we don't
@@ -1287,12 +1278,10 @@ void PanicWithValue(const char* subsystem, const char* message, u64 value)
     // Front-load the cause (incl. the value) before any device-heavy
     // / cross-CPU step below can truncate the dump (see EmitPanicPrecis).
     EmitPanicPrecis(subsystem, message, /*has_value=*/true, value, reinterpret_cast<u64>(__builtin_return_address(0)));
-    // KassertFail journal record — same shape as Panic() above but
-    // with `value` captured into ctx_b so the offline brief can
-    // surface the OOB index / count / address that triggered the
-    // KASSERT_WITH_VALUE site.
-    (void)::duetos::diag::FixJournalRecord(::duetos::diag::FixDetector::KassertFail, subsystem, message,
-                                           reinterpret_cast<u64>(__builtin_return_address(0)), value);
+    // KassertFail journal record -- lock-free trap mailbox so PanicWithValue
+    // never blocks on FixJournal's spinlock before peer CPUs are halted.
+    const u64 caller_rip = reinterpret_cast<u64>(__builtin_return_address(0));
+    ::duetos::diag::FixJournalRecordFromTrap2(::duetos::diag::FixDetector::KassertFail, caller_rip, value, caller_rip);
 
     arch::NmiWatchdogDisable();
     duetos::diag::SoftLockupDisable();

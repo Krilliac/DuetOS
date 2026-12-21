@@ -287,7 +287,20 @@ inline constexpr u32 AcpiParseMcfgEntries(const u8* table_bytes, u32 table_len, 
         const u16 seg = static_cast<u16>(static_cast<u16>(e[8]) | (static_cast<u16>(e[9]) << 8u));
         const u8 start_bus = e[10];
         const u8 end_bus = e[11];
-        if (base == 0ULL || end_bus < start_bus)
+        constexpr u64 kBytesPerBus = 1ULL << 20u;
+        constexpr u64 kMaxPhysAddr = 1ULL << 52u;
+        if (base == 0ULL || (base & (kBytesPerBus - 1ULL)) != 0ULL || end_bus < start_bus)
+        {
+            continue;
+        }
+        const u64 start_off = static_cast<u64>(start_bus) << 20u;
+        const u64 span_bytes = (static_cast<u64>(end_bus - start_bus) + 1ULL) << 20u;
+        if (base >= kMaxPhysAddr || start_off > (kMaxPhysAddr - base))
+        {
+            continue;
+        }
+        const u64 phys_base = base + start_off;
+        if (phys_base < kBytesPerBus || span_bytes > (kMaxPhysAddr - phys_base))
         {
             continue;
         }
@@ -299,6 +312,40 @@ inline constexpr u32 AcpiParseMcfgEntries(const u8* table_bytes, u32 table_len, 
         };
     }
     return written;
+}
+
+/// Bounds-check an RSDP byte span extracted from a Multiboot2 ACPI tag before
+/// handing `(rsdp_bytes, *out_len)` to Rust `duetos_acpi_parse_rsdp`.
+/// Guarantees that `rsdp->length` is never read past `payload_len` and that
+/// the returned length never exceeds `payload_len`.
+inline constexpr bool AcpiRsdpLengthForRust(const u8* rsdp_bytes, usize payload_len, usize* out_len)
+{
+    if (out_len != nullptr)
+    {
+        *out_len = 0u;
+    }
+    if (rsdp_bytes == nullptr || out_len == nullptr || payload_len < 20u)
+    {
+        return false;
+    }
+    const u8 revision = rsdp_bytes[15];
+    if (revision < 2u)
+    {
+        *out_len = 20u;
+        return true;
+    }
+    if (payload_len < 36u)
+    {
+        return false;
+    }
+    const u32 declared_len = static_cast<u32>(rsdp_bytes[20]) | (static_cast<u32>(rsdp_bytes[21]) << 8u) |
+                             (static_cast<u32>(rsdp_bytes[22]) << 16u) | (static_cast<u32>(rsdp_bytes[23]) << 24u);
+    if (declared_len < 36u || static_cast<usize>(declared_len) > payload_len)
+    {
+        return false;
+    }
+    *out_len = static_cast<usize>(declared_len);
+    return true;
 }
 
 /// Number of valid MCFG allocation entries parsed across all PCI segment groups.

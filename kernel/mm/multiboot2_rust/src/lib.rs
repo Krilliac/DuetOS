@@ -587,6 +587,30 @@ mod tests {
     }
 
     #[test]
+    fn parse_mmap_entry_high_boundary_checked_add() {
+        // gm:s27:01 boundary: base + length == u64::MAX is non-wrapping at the
+        // byte-span level (C++ must still avoid `(base + 4095) >> 12` wrap),
+        // while base + length == u64::MAX + 1 must be rejected.
+        let mut ok_buf: Vec<u8> = Vec::new();
+        push_u64(&mut ok_buf, u64::MAX - 0x500);
+        push_u64(&mut ok_buf, 0x500);
+        push_u32(&mut ok_buf, 1);
+        push_u32(&mut ok_buf, 0);
+        let mut e = DuetosMultibootMmapEntry::default();
+        assert!(parse_mmap_entry(&ok_buf, 0, &mut e));
+        assert_eq!(e.base_addr, u64::MAX - 0x500);
+        assert_eq!(e.length, 0x500);
+
+        let mut wrap_buf: Vec<u8> = Vec::new();
+        push_u64(&mut wrap_buf, u64::MAX - 0x500);
+        push_u64(&mut wrap_buf, 0x501);
+        push_u32(&mut wrap_buf, 1);
+        push_u32(&mut wrap_buf, 0);
+        let mut e2 = DuetosMultibootMmapEntry::default();
+        assert!(!parse_mmap_entry(&wrap_buf, 0, &mut e2));
+    }
+
+    #[test]
     fn tag_alignment_padding_observed() {
         // Tag size 9 (non-aligned). next_offset should be aligned to 16.
         let mut info: Vec<u8> = Vec::new();

@@ -87,8 +87,11 @@ namespace
 // Load one engine's microcode: FwLoad + AmdGfxFwParse, then stream the
 // payload dwords into `data_reg` (the ADDR register auto-increments
 // from 0), and write the trailing ucode version to `addr_reg`.
-bool LoadEngine(void* bar5, const char* basename, u64 addr_reg, u64 data_reg)
+bool LoadEngine(void* bar5, u64 bar5_bytes, const char* basename, u64 addr_reg, u64 data_reg)
 {
+    if (!AmdMmioOffsetInRange(bar5_bytes, addr_reg, 4u) || !AmdMmioOffsetInRange(bar5_bytes, data_reg, 4u))
+        return false;
+
     ::duetos::core::FwLoadRequest req{};
     req.vendor = "amd-gpu";
     req.basename = basename;
@@ -106,10 +109,10 @@ bool LoadEngine(void* bar5, const char* basename, u64 addr_reg, u64 data_reg)
         return false;
     }
 
-    AmdReg32Write(bar5, addr_reg, 0);
+    AmdReg32Write(bar5, bar5_bytes, addr_reg, 0u);
     for (u32 i = 0; i < parsed.ucode_dword_count; ++i)
-        AmdReg32Write(bar5, data_reg, parsed.ucode[i]);
-    AmdReg32Write(bar5, addr_reg, parsed.ucode_version); // documented trailing version write
+        AmdReg32Write(bar5, bar5_bytes, data_reg, parsed.ucode[i]);
+    AmdReg32Write(bar5, bar5_bytes, addr_reg, parsed.ucode_version); // documented trailing version write
 
     arch::SerialWrite("[gpu/amd/ucode] loaded ");
     arch::SerialWrite(basename);
@@ -122,36 +125,59 @@ bool LoadEngine(void* bar5, const char* basename, u64 addr_reg, u64 data_reg)
 
 } // namespace
 
-::duetos::core::Result<void> AmdCpLoadMicrocode(void* bar5)
+::duetos::core::Result<void> AmdCpLoadMicrocode(void* bar5, u64 bar5_bytes)
 {
     if (bar5 == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
 
-    // Halt PFP/CE/ME before touching ucode RAM.
-    AmdReg32Write(bar5, kAmdRegCpMeCntl, kAmdCpHaltAll);
+    // Fail closed before any MMIO access if the mapped BAR5 aperture does not
+    // cover every required CP microcode control/upload register.
+    const bool required_regs_in_range = AmdMmioOffsetInRange(bar5_bytes, kAmdRegCpMeCntl, 4u) &&
+                                        AmdMmioOffsetInRange(bar5_bytes, kAmdRegCpPfpUcodeAddr, 4u) &&
+                                        AmdMmioOffsetInRange(bar5_bytes, kAmdRegCpPfpUcodeData, 4u) &&
+                                        AmdMmioOffsetInRange(bar5_bytes, kAmdRegCpCeUcodeAddr, 4u) &&
+                                        AmdMmioOffsetInRange(bar5_bytes, kAmdRegCpCeUcodeData, 4u) &&
+                                        AmdMmioOffsetInRange(bar5_bytes, kAmdRegCpMeRamWaddr, 4u) &&
+                                        AmdMmioOffsetInRange(bar5_bytes, kAmdRegCpMeRamData, 4u);
+    if (!required_regs_in_range)
+    {
+        KLOG_WARN_V("drivers/gpu/amd", "BAR5 too small for CP microcode upload (bytes)", bar5_bytes);
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BufferTooSmall};
+    }
 
-    const bool pfp = LoadEngine(bar5, "gfx_pfp.bin", kAmdRegCpPfpUcodeAddr, kAmdRegCpPfpUcodeData);
-    const bool ce = LoadEngine(bar5, "gfx_ce.bin", kAmdRegCpCeUcodeAddr, kAmdRegCpCeUcodeData);
-    const bool me = LoadEngine(bar5, "gfx_me.bin", kAmdRegCpMeRamWaddr, kAmdRegCpMeRamData);
+    // Halt PFP/CE/ME before touching ucode RAM.
+    AmdReg32Write(bar5, bar5_bytes, kAmdRegCpMeCntl, kAmdCpHaltAll);
+
+    const bool pfp = LoadEngine(bar5, bar5_bytes, "gfx_pfp.bin", kAmdRegCpPfpUcodeAddr, kAmdRegCpPfpUcodeData);
+    const bool ce = LoadEngine(bar5, bar5_bytes, "gfx_ce.bin", kAmdRegCpCeUcodeAddr, kAmdRegCpCeUcodeData);
+    const bool me = LoadEngine(bar5, bar5_bytes, "gfx_me.bin", kAmdRegCpMeRamWaddr, kAmdRegCpMeRamData);
 
     // RLC (optional for the CP-alive gate): disable F32, load, and only
-    // re-enable it after all required CP images are present. This keeps
-    // the whole path inert when a partial firmware set was supplied.
-    const u32 rlc_cntl = AmdReg32(bar5, kAmdRegRlcCntl);
-    AmdReg32Write(bar5, kAmdRegRlcCntl, rlc_cntl & ~kAmdRlcEnableF32);
-    const bool rlc = LoadEngine(bar5, "gfx_rlc.bin", kAmdRegRlcGpmUcodeAddr, kAmdRegRlcGpmUcodeData);
+    // re-enable it after all required CP images are present. Skip cleanly if
+    // the RLC register range falls outside the mapped BAR5 window.
+    const bool rlc_regs_in_range = AmdMmioOffsetInRange(bar5_bytes, kAmdRegRlcCntl, 4u) &&
+                                   AmdMmioOffsetInRange(bar5_bytes, kAmdRegRlcGpmUcodeAddr, 4u) &&
+                                   AmdMmioOffsetInRange(bar5_bytes, kAmdRegRlcGpmUcodeData, 4u);
+    u32 rlc_cntl = 0u;
+    bool rlc = false;
+    if (rlc_regs_in_range)
+    {
+        rlc_cntl = AmdReg32(bar5, bar5_bytes, kAmdRegRlcCntl);
+        AmdReg32Write(bar5, bar5_bytes, kAmdRegRlcCntl, rlc_cntl & ~kAmdRlcEnableF32);
+        rlc = LoadEngine(bar5, bar5_bytes, "gfx_rlc.bin", kAmdRegRlcGpmUcodeAddr, kAmdRegRlcGpmUcodeData);
+    }
 
     if (pfp && ce && me)
     {
-        if (rlc)
-            AmdReg32Write(bar5, kAmdRegRlcCntl, rlc_cntl | kAmdRlcEnableF32);
+        if (rlc && rlc_regs_in_range)
+            AmdReg32Write(bar5, bar5_bytes, kAmdRegRlcCntl, rlc_cntl | kAmdRlcEnableF32);
         // Un-halt only after every required CP image is resident so the
         // engine can never fetch a partially initialized instruction RAM.
-        AmdReg32Write(bar5, kAmdRegCpMeCntl, 0);
+        AmdReg32Write(bar5, bar5_bytes, kAmdRegCpMeCntl, 0u);
         arch::SerialWrite("[gpu/amd/ucode] CP microcode loaded (pfp+ce+me), CP un-halted\n");
         return {};
     }
-    KLOG_WARN("drivers/gpu/amd", "CP microcode incomplete (missing gfx_pfp/ce/me.bin) — CP stays inert");
+    KLOG_WARN("drivers/gpu/amd", "CP microcode incomplete (missing gfx_pfp/ce/me.bin) -- CP stays inert");
     return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
 }
 

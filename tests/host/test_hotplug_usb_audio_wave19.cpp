@@ -682,6 +682,9 @@ void TestUsbAudioRingTransportAndBackendRouting()
     EXPECT_FALSE(UsbAudioHasActiveOutput());
     EXPECT_TRUE(UsbAudioAttachFromConfig(5u, kMiniUac1, sizeof(kMiniUac1)));
     EXPECT_EQ(UsbAudioDeviceCount(), 1u);
+    // Registered without an online isoch drain is NOT an active output.
+    EXPECT_FALSE(UsbAudioHasActiveOutput());
+    EXPECT_TRUE(UsbAudioSetIsochDrainOnline(5u, true));
     EXPECT_TRUE(UsbAudioHasActiveOutput());
 
     UsbAudioDevice* dev = UsbAudioPrimaryDevice();

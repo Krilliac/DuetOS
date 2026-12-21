@@ -457,85 +457,110 @@ bool DsdtTableValid(const SdtHeader* h)
 // it on a v2+ machine means we walk the legacy RSDT instead of the
 // authoritative XSDT — still works, but loses the 64-bit entry pointers
 // the XSDT gives us.
-const Rsdp* FindRsdpInMultiboot(uptr info_phys)
+const Rsdp* FindRsdpInMultiboot(uptr info_phys, usize* out_payload_len = nullptr)
 {
-    // CRITICAL: `info_phys` is the LOW identity-mapped address the
-    // boot loader handed us. That mapping is torn down by
-    // MmFinalizePaging long before AcpiInit runs, so a raw
-    // reinterpret_cast<MultibootInfoHeader*>(info_phys) dereference
-    // here either silently hangs (VBox — first observed in PR #336's
-    // VBox boot of the 0e017192 ISO, captured at OneDrive
-    // Desktop\\DuetOS Logs\\serial.txt: boot wedged at [acpi] step=find-rsdp
-    // with no further output) or surfaces as a late-boot #PF (the
-    // shape boot_cmdline.cpp:38-45 documents at cr2=0x92000).
-    //
-    // FindBootCmdline (sibling walker over the SAME structure) avoids
-    // this by caching the cmdline string on the first early-boot
-    // call. AcpiInit only calls this ONCE per boot, so caching has
-    // no value; instead, route the dereference through the upper-
-    // half direct map via PhysToVirt. The direct map covers the low
-    // 1 GiB of physical RAM (per kernel/mm/paging — the
-    // k.directmap region 0xffffffff80000000..0xffffffffc0000000),
-    // which is where every multiboot loader places the info struct.
+    if (out_payload_len != nullptr)
+    {
+        *out_payload_len = 0;
+    }
     // Prefer the kernel-owned snapshot captured by FrameAllocatorInit
-    // (see kernel/mm/frame_allocator.h::MultibootInfoSnapshot). The
-    // raw multiboot_info_phys read goes through PhysToVirt which, per
-    // the 2026-05-24 VBox boot capture (commit 9bc0c84e diag), returns
-    // garbage total_size=0x80cc79b0 from a page that should still
-    // contain the multiboot info — something in the boot path
-    // clobbers the original page despite the line-557 ReserveRange
-    // pin. The snapshot is taken while the data is fresh in early
-    // FrameAllocatorInit, mirroring FindBootCmdline's caching
-    // strategy. Fall back to the raw read only if FrameAllocatorInit
-    // didn't capture a snapshot (info_size > 8 KiB cap, or AcpiInit
-    // called pre-FrameAllocatorInit — neither legitimate today).
+    // (see kernel/mm/frame_allocator.h::MultibootInfoSnapshot). Every pointer
+    // advance and tag length is bounds-checked against the bounded buffer size
+    // before reading any Multiboot2 header or RSDP payload bytes.
     const void* snap = ::duetos::mm::MultibootInfoSnapshot();
     const u64 snap_size = ::duetos::mm::MultibootInfoSnapshotSize();
+    if (snap != nullptr && snap_size < sizeof(mm::MultibootInfoHeader))
+    {
+        return nullptr;
+    }
+    if (snap == nullptr && info_phys == 0)
+    {
+        return nullptr;
+    }
     const auto* info = snap != nullptr ? reinterpret_cast<const mm::MultibootInfoHeader*>(snap)
                                        : reinterpret_cast<const mm::MultibootInfoHeader*>(mm::PhysToVirt(info_phys));
+    if (info == nullptr)
+    {
+        return nullptr;
+    }
+    const u32 hdr_total = info->total_size;
+    if (hdr_total < sizeof(mm::MultibootInfoHeader))
+    {
+        return nullptr;
+    }
+    constexpr u64 kMaxFallbackMultibootBytes = 64ULL * 1024ULL;
+    u64 bound_size = static_cast<u64>(hdr_total);
+    if (snap != nullptr && snap_size < bound_size)
+    {
+        bound_size = snap_size;
+    }
+    if (snap == nullptr && bound_size > kMaxFallbackMultibootBytes)
+    {
+        return nullptr;
+    }
     const uptr base = reinterpret_cast<uptr>(info);
+    if (bound_size > (~uptr{0} - base))
+    {
+        return nullptr;
+    }
     uptr cursor = base + sizeof(mm::MultibootInfoHeader);
-    const uptr end = base + (snap != nullptr ? snap_size : info->total_size);
+    const uptr end = base + static_cast<uptr>(bound_size);
 
     arch::SerialWrite("[acpi/rsdp-walk] source=");
     arch::SerialWrite(snap != nullptr ? "snapshot" : "phys-direct");
     arch::SerialWrite(" info_phys=");
     SerialWriteHex(info_phys);
     arch::SerialWrite(" total_size=");
-    SerialWriteHex(snap != nullptr ? snap_size : info->total_size);
+    SerialWriteHex(bound_size);
     arch::SerialWrite("\n");
 
     const Rsdp* old_rsdp = nullptr;
     const Rsdp* new_rsdp = nullptr;
+    usize old_len = 0;
+    usize new_len = 0;
 
     u32 tag_count = 0;
-    while (cursor < end)
+    while (end - cursor >= sizeof(mm::MultibootTagHeader))
     {
         const auto* tag = reinterpret_cast<const mm::MultibootTagHeader*>(cursor);
+        const usize remaining = static_cast<usize>(end - cursor);
         arch::SerialWrite("[acpi/rsdp-walk]   tag type=");
         SerialWriteHex(tag->type);
         arch::SerialWrite(" size=");
         SerialWriteHex(tag->size);
         arch::SerialWrite("\n");
+        if (tag->size < sizeof(mm::MultibootTagHeader) || static_cast<usize>(tag->size) > remaining)
+        {
+            arch::SerialWrite("[acpi/rsdp-walk] aborting: malformed tag size\n");
+            break;
+        }
         if (tag->type == mm::kMultibootTagEnd)
         {
             break;
         }
+        const usize payload_len = static_cast<usize>(tag->size) - sizeof(MbAcpiTag);
         if (tag->type == mm::kMultibootTagAcpiNew && new_rsdp == nullptr)
         {
-            new_rsdp = reinterpret_cast<const Rsdp*>(cursor + sizeof(MbAcpiTag));
+            if (payload_len >= 36u)
+            {
+                new_rsdp = reinterpret_cast<const Rsdp*>(cursor + sizeof(MbAcpiTag));
+                new_len = payload_len;
+            }
         }
         else if (tag->type == mm::kMultibootTagAcpiOld && old_rsdp == nullptr)
         {
-            old_rsdp = reinterpret_cast<const Rsdp*>(cursor + sizeof(MbAcpiTag));
+            if (payload_len >= 20u)
+            {
+                old_rsdp = reinterpret_cast<const Rsdp*>(cursor + sizeof(MbAcpiTag));
+                old_len = payload_len;
+            }
         }
-        // Defensive: a corrupt or zero-sized tag would otherwise stall
-        // this loop forever. Bound the per-iteration advance at 8 bytes
-        // minimum (the smallest legal tag — type + size, both u32).
-        // Under VBox this is what previously presented as a silent
-        // hang before the PhysToVirt fix landed.
-        const uptr step = (tag->size + 7u) & ~uptr{7};
-        cursor += step < 8 ? 8 : step;
+        const u64 aligned = (static_cast<u64>(tag->size) + 7ULL) & ~7ULL;
+        if (aligned > static_cast<u64>(remaining))
+        {
+            break;
+        }
+        cursor += static_cast<uptr>(aligned);
         if (++tag_count > 64)
         {
             arch::SerialWrite("[acpi/rsdp-walk] aborting: > 64 tags (probable corruption)\n");
@@ -547,7 +572,23 @@ const Rsdp* FindRsdpInMultiboot(uptr info_phys)
     arch::SerialWrite(" old_rsdp=");
     SerialWriteHex(reinterpret_cast<uptr>(old_rsdp));
     arch::SerialWrite("\n");
-    return new_rsdp != nullptr ? new_rsdp : old_rsdp;
+    if (new_rsdp != nullptr)
+    {
+        if (out_payload_len != nullptr)
+        {
+            *out_payload_len = new_len;
+        }
+        return new_rsdp;
+    }
+    if (old_rsdp != nullptr)
+    {
+        if (out_payload_len != nullptr)
+        {
+            *out_payload_len = old_len;
+        }
+        return old_rsdp;
+    }
+    return nullptr;
 }
 
 // Map `len` bytes of ACPI physical memory and return a readable virtual
@@ -1220,7 +1261,8 @@ void AcpiInit(uptr multiboot_info_phys)
     arch::SerialWrite("[acpi] step=enter\n");
 
     arch::SerialWrite("[acpi] step=find-rsdp\n");
-    const Rsdp* rsdp = FindRsdpInMultiboot(multiboot_info_phys);
+    usize rsdp_payload_len = 0;
+    const Rsdp* rsdp = FindRsdpInMultiboot(multiboot_info_phys, &rsdp_payload_len);
     if (rsdp == nullptr)
     {
         PanicAcpi("no ACPI RSDP tag in Multiboot2 info");
@@ -1229,11 +1271,15 @@ void AcpiInit(uptr multiboot_info_phys)
     SerialWriteHex(rsdp->revision);
     arch::SerialWrite("\n");
     // Delegate signature + checksum validation to the Rust walker
-    // (`duetos_acpi_parse_rsdp`). The bytes-walker layer does both
-    // v1 and v2 in one call.
+    // (`duetos_acpi_parse_rsdp`) after bounding `raw_len` strictly to the
+    // verified Multiboot2 ACPI tag payload length.
     {
         ::duetos::acpi::rust::DuetosAcpiRsdp validated{};
-        const usize raw_len = rsdp->revision >= 2 ? rsdp->length : 20;
+        usize raw_len = 0;
+        if (!AcpiRsdpLengthForRust(reinterpret_cast<const u8*>(rsdp), rsdp_payload_len, &raw_len))
+        {
+            PanicAcpi("RSDP length exceeds Multiboot2 ACPI tag bounds");
+        }
         if (!::duetos::acpi::rust::duetos_acpi_parse_rsdp(reinterpret_cast<const u8*>(rsdp), raw_len, &validated) ||
             validated.ok == 0)
         {

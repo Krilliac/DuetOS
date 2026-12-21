@@ -413,8 +413,10 @@ static_assert(sizeof(AmdViCommand) == 16, "AMD-Vi command descriptor must be 128
 
 /// Build a global device-table invalidation descriptor. Per AMD IOMMU Spec
 /// §2.4.8, global device-table invalidation is performed via INVALIDATE_IOMMU_ALL
-/// (opcode 0x08) when EFR.IASup=1 (callers on legacy silicon without IASup loop
-/// MakeCmdInvalidateDevtabEntry per DeviceID).
+/// (opcode 0x08) when EFR.IASup=1. On legacy silicon without EFR.IASup, callers
+/// must issue wait-batched INVALIDATE_DEVTAB_ENTRY for every DeviceID in the
+/// active Device Table plus INVALIDATE_IOMMU_PAGES(ALL) across all 65,536
+/// 16-bit DomainIDs (gm:s13:02).
 [[nodiscard]] inline constexpr AmdViCommand MakeCmdInvalidateDevtabAll() noexcept
 {
     return MakeCmdInvalidateIommuAll();

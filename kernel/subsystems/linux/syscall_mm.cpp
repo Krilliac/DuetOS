@@ -20,6 +20,7 @@
 #include "subsystems/linux/signal_deliver.h"
 
 #include "arch/x86_64/serial.h"
+#include "fs/duetfs.h"
 #include "fs/fat32.h"
 #include "fs/io_uring.h"
 #include "fs/page_cache_identity.h"
@@ -995,6 +996,18 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
 
     if (will_page_cache)
     {
+        // Pre-validate stale/unpinned DuetFS fds BEFORE PrepareFixedTargetRange
+        // so MAP_FIXED cannot destroy existing mappings at [base, base+aligned)
+        // only to fail in LinuxMmapFilePageCached (FL-w6-pr3-merge-followups).
+        if (snapshot.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
+        {
+            if (snapshot.vfs_volume != fs::duetfs::kBootHandleSentinel && snapshot.vfs_block_gen == 0u)
+                return kEIO;
+            const fs::duetfs::Device dev =
+                fs::duetfs::DeviceForMountHandleForGeneration(snapshot.vfs_volume, snapshot.vfs_block_gen);
+            if (dev.read == nullptr)
+                return kEIO;
+        }
         if (fixed_replace)
         {
             u64 cleared_pages = 0;

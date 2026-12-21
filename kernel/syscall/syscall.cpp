@@ -339,18 +339,28 @@ enum class ThreadOwnerAccess : u8
 // when the TID has no live user owner so an exited thread behind a valid
 // handle surfaces as STATUS_INVALID_HANDLE / already-dead rather than as an
 // authority denial.
-ThreadOwnerAccess ThreadOwnerMayBeDebugged(Process* caller, u64 tid)
+ThreadOwnerAccess ThreadOwnerMayBeDebugged(Process* caller, u64 tid, Process** out_owner = nullptr)
 {
+    if (out_owner != nullptr)
+        *out_owner = nullptr;
     ScopedProcessRef owner_ref(sched::SchedFindProcessByTidRetained(tid));
     Process* owner = owner_ref.Get();
     if (owner == nullptr)
         return ThreadOwnerAccess::Gone;
     if (owner == caller)
+    {
+        if (out_owner != nullptr)
+            *out_owner = owner_ref.Detach();
         return ThreadOwnerAccess::Allowed;
+    }
     ScopedProcessRuntimeAccess owner_runtime(owner);
     if (!owner_runtime)
         return ThreadOwnerAccess::Denied;
-    return ProcessMayDebug(caller, owner) ? ThreadOwnerAccess::Allowed : ThreadOwnerAccess::Denied;
+    if (!ProcessMayDebug(caller, owner))
+        return ThreadOwnerAccess::Denied;
+    if (out_owner != nullptr)
+        *out_owner = owner_ref.Detach();
+    return ThreadOwnerAccess::Allowed;
 }
 
 // Win32 NTSTATUS values used by the cross-process VM family.
@@ -620,6 +630,11 @@ bool SyscallEntryStackPivotDenied(const Process* proc, u64 user_rsp)
 // can write that slot, or who issues SYS_THREAD_CREATE directly without the r8 magic
 // and an rdi outside the main image, is not seen - revisit by having the kernel own
 // the start address and enter a kernel-known trampoline.
+} // namespace
+
+// Public within duetos::core so Win32 APC delivery (apc_syscall.cpp) and
+// syscall handlers can validate entry targets against the TARGET Process's
+// GuardCF table (gm:s44:01, gm:s44:02).
 bool ThreadStartCfgDenied(const Process* proc, u64 start_va)
 {
     if (proc == nullptr || !proc->eg_cfg_enforce)
@@ -640,6 +655,9 @@ bool ThreadStartCfgDenied(const Process* proc, u64 start_va)
             return ::duetos::security::GuardMode() == ::duetos::security::Mode::Enforce;
         });
 }
+
+namespace
+{
 
 // SYS_THREAD_CREATE: validate the address the thread will really run (r10 when kernel32 sent
 // its trampoline in rdi), and rdi itself.
@@ -1160,11 +1178,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
         ::duetos::subsystems::win32::DoWin32CreatePipe(frame);
         return;
     case SYS_QUEUE_USER_APC:
-        if (ThreadStartCfgDenied(CurrentProcess(), frame->rsi))
-        {
-            frame->rax = static_cast<u64>(-1);
-            return;
-        }
+        // CFG enforcement runs inside DoQueueUserApc against the resolved
+        // TARGET Process (not unconditionally against CurrentProcess(), gm:s44:02).
         ::duetos::subsystems::win32::DoQueueUserApc(frame);
         return;
     case SYS_DRAIN_USER_APC:
@@ -1917,7 +1932,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
             //
             // CreateTime: Process does not record its spawn wall-clock time in v0;
             //   return 0 (callers that need STILL_ACTIVE detection use ExitTime).
-            // ExitTime: 0 for a running process (not yet terminated).
+            // ExitTime: 0 while running; strictly positive 100-ns timestamp once
+            //   ProcessLifecycleState::Exited is published.
             // KernelTime: ticks_used × (10ms / tick) in 100-ns units.
             //   100 Hz tick → 10ms per tick → 100,000 × 100-ns intervals per tick.
             //   All CPU time is attributed as kernel time in v0; we don't split
@@ -1933,7 +1949,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             constexpr u64 kHundredNsPerTick = 100'000ULL; // 10ms per 100Hz tick
             KernelUserTimes info{};
             info.create_time = 0;
-            info.exit_time = 0;
+            info.exit_time = core::ProcessExitTimeSnapshot(target);
             info.kernel_time = static_cast<i64>(ProcessTicksUsedSnapshot(target) * kHundredNsPerTick);
             info.user_time = 0;
             WriteInfo(&info, sizeof(info));
@@ -2995,13 +3011,25 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
 
-        // Reset the trap frame so iretq lands at the new entry.
-        // Sanitise rflags (IF=1, no IOPL/TF/NT) + cs/ss to
-        // ring-3 selectors, same shape as §11.7's SetContext
-        // path. Argv/envp are ignored in v0 — static ELFs that
-        // don't read them work; sub-GAP for everyone else.
+        const char* default_argv[1] = {kpath};
+        u64 rsp_init = 0;
+        if (!core::PopulateNativeInitialStack(caller->as, r, default_argv, 1, nullptr, 0, &rsp_init))
+        {
+            KLOG_ERROR_V("syscall/execve",
+                         "PopulateNativeInitialStack failed past point of no return — terminating task (pid)",
+                         caller->pid);
+            vm_transaction.Unlock();
+            frame->rax = static_cast<u64>(-1);
+            sched::SchedRequestCurrentExit(sched::KillReason::ProtocolViolation);
+            return;
+        }
+
+        // Reset the trap frame so iretq lands at the new entry with a valid
+        // 16-byte-aligned SysV native initial stack (`argc = 1, argv[0] = kpath`).
+        // Sanitise rflags (IF=1, no IOPL/TF/NT) + cs/ss to ring-3 selectors,
+        // same shape as §11.7's SetContext path.
         frame->rip = r.entry_va;
-        frame->rsp = r.stack_top;
+        frame->rsp = rsp_init;
         frame->rax = 0;
         frame->rbx = 0;
         frame->rcx = 0;
@@ -3028,7 +3056,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         arch::SerialWrite(" entry=");
         arch::SerialWriteHex(r.entry_va);
         arch::SerialWrite(" rsp=");
-        arch::SerialWriteHex(r.stack_top);
+        arch::SerialWriteHex(rsp_init);
         arch::SerialWrite("\n");
         return;
     }
@@ -3293,6 +3321,40 @@ void SyscallDispatch(arch::TrapFrame* frame)
             // The accepted child's creation reference becomes the accepting
             // process's native handle, so a server's connections resolve
             // only for it and are reclaimed on its exit.
+            ::duetos::net::SocketSetOwner(static_cast<u32>(accepted), caller_pid);
+            (void)write_sa(frame->rdx, frame->r10, peer);
+            rv = static_cast<i64>(accepted);
+            break;
+        }
+        case kSockOpAcceptFlags:
+        {
+            const u64 accept_flags = frame->r8;
+            if ((accept_flags & ~kSockAcceptNonblock) != 0)
+            {
+                rv = -22;
+                break;
+            }
+            const bool nonblocking = (accept_flags & kSockAcceptNonblock) != 0;
+            const ::duetos::net::SocketOwnedPin owned(static_cast<u32>(frame->rsi), caller_pid);
+            if (!owned)
+            {
+                rv = kSockEbadf;
+                break;
+            }
+            const u32 listen_idx = owned.index();
+            const bool is_v6 = (::duetos::net::SocketFamilyOf(listen_idx) == ::duetos::net::kSocketDomainInet6);
+            ParsedSockaddr peer{};
+            peer.is_v6 = is_v6;
+            const i32 accepted =
+                nonblocking ? (is_v6 ? ::duetos::net::SocketAcceptNonblockingV6(listen_idx, &peer.ip6, &peer.port)
+                                     : ::duetos::net::SocketAcceptNonblocking(listen_idx, &peer.ip4, &peer.port))
+                            : (is_v6 ? ::duetos::net::SocketAcceptV6(listen_idx, &peer.ip6, &peer.port)
+                                     : ::duetos::net::SocketAccept(listen_idx, &peer.ip4, &peer.port));
+            if (accepted < 0)
+            {
+                rv = (nonblocking && accepted == -11) ? -11 : -22;
+                break;
+            }
             ::duetos::net::SocketSetOwner(static_cast<u32>(accepted), caller_pid);
             (void)write_sa(frame->rdx, frame->r10, peer);
             rv = static_cast<i64>(accepted);
@@ -4320,7 +4382,10 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = kStatusInvalidHandle;
             return;
         }
-        const ThreadOwnerAccess owner_access = ThreadOwnerMayBeDebugged(caller, target_tid);
+        Process* target_owner_raw = nullptr;
+        const ThreadOwnerAccess owner_access = ThreadOwnerMayBeDebugged(caller, target_tid, &target_owner_raw);
+        ScopedProcessRef target_owner_ref(target_owner_raw);
+        Process* target_owner = target_owner_ref.Get();
         if (owner_access == ThreadOwnerAccess::Gone)
         {
             // Valid handle to an exited thread: same status the
@@ -4432,7 +4497,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 frame->rax = kStatusInvalidParameter;
                 return;
             }
-            if (ThreadStartCfgDenied(caller, ctx.Rip))
+            if (ThreadStartCfgDenied(target_owner, ctx.Rip))
             {
                 frame->rax = kStatusAccessDenied;
                 return;

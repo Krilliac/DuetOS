@@ -104,6 +104,8 @@ void ClearDrSlot(u8 slot)
     g_dr_cleared_mask |= 1u << slot;
 }
 
+void PublishHwDrSnapshotLocked() {}
+
 #include "w3sa9_bp_find_hw_by_slot.inc"
 #include "w3sa9_bp_alloc_hw_slot.inc"
 #include "w3sa9_bp_drop_hw_entry.inc"

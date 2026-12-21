@@ -114,6 +114,8 @@ static unsigned long long ole_sys_heap_size(void*)
 
 static long long ole_sys_file_create(const char* path)
 {
+    if (g_mock_vfs.find(path) != g_mock_vfs.end())
+        return -1; /* kernel SYS_FILE_CREATE fails if path already exists */
     g_mock_vfs[path] = {};
     MockFd fd;
     fd.path = path;
@@ -169,6 +171,38 @@ static void ole_sys_file_close(long long h)
 {
     if (h >= 0 && static_cast<size_t>(h) < g_mock_fds.size())
         g_mock_fds[static_cast<size_t>(h)].open = false;
+}
+
+static long long ole_sys_file_truncate(long long h, long long sz)
+{
+    if (h < 0 || static_cast<size_t>(h) >= g_mock_fds.size() || !g_mock_fds[static_cast<size_t>(h)].open || sz < 0)
+        return -1;
+    auto& fd = g_mock_fds[static_cast<size_t>(h)];
+    auto& data = g_mock_vfs[fd.path];
+    data.resize(static_cast<size_t>(sz));
+    if (fd.pos > data.size())
+        fd.pos = data.size();
+    return 0;
+}
+
+static long long ole_sys_file_unlink(const char* path)
+{
+    auto it = g_mock_vfs.find(path);
+    if (it == g_mock_vfs.end())
+        return -1;
+    g_mock_vfs.erase(it);
+    return 0;
+}
+
+static long long ole_sys_file_rename(const char* src, const char* dst)
+{
+    auto it = g_mock_vfs.find(src);
+    if (it == g_mock_vfs.end())
+        return -1;
+    g_mock_vfs[dst] = std::move(it->second);
+    if (std::string(src) != std::string(dst))
+        g_mock_vfs.erase(it);
+    return 0;
 }
 
 static unsigned long long sys_load_library(const char*)

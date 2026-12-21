@@ -36,6 +36,8 @@
 
 #include "mm/paging.h"
 
+#include "mm/address_space.h"
+#include "mm/cow.h"
 #include "mm/frame_allocator.h"
 #include "mm/mmio_map_cache.h"
 #include "mm/page.h"
@@ -854,6 +856,8 @@ void UserStringCopySelfTest()
 
 } // namespace
 
+static_assert(uwalk::kPteUserCow == kPageUserCow, "uwalk::kPteUserCow must match mm::kPageUserCow");
+
 bool CopyToUser(void* user_dst, const void* kernel_src, u64 len)
 {
     const u64 dst_addr = reinterpret_cast<u64>(user_dst);
@@ -861,15 +865,22 @@ bool CopyToUser(void* user_dst, const void* kernel_src, u64 len)
     {
         return false;
     }
-    // Writable check matters for destinations: without it, a copy
-    // into a buffer whose tail crosses into a read-only user page
-    // would store the leading bytes (the head page being writable)
-    // before faulting on the first byte of the RO page. The fault-
-    // fixup unwinds cleanly for the kernel, but the caller gets
-    // -1 with some prefix already in user memory — a subtle
-    // TOCTOU-shaped surprise for any future syscall that wants
-    // "all or nothing" semantics.
-    if (!IsUserRangeAccessible(dst_addr, len, /*need_writable=*/true))
+    // Writable check matters for destinations: without it, a copy into a
+    // buffer whose tail crosses into a genuinely read-only user page would
+    // store the leading bytes before faulting on the RO page. Untouched
+    // post-fork CoW pages (kPageUserCow with W=0) are logically writable
+    // (FL-mm-copytouser-cow): validate the whole range first, then break any
+    // CoW pages before `_copy_user_to` runs so OOM or non-sleepable callers
+    // fail cleanly with zero partial writes, while traps.cpp's extable
+    // CoW-resolve path remains the safety net for a concurrent fork.
+    ActiveUserTables tables;
+    const auto resolve_cow = [](u64 page) -> bool
+    {
+        constexpr u64 kPfPresentWrite = (1ULL << 0) | (1ULL << 1);
+        return UserPageFaultTryResolve(page, kPfPresentWrite) == UserFaultResult::Handled;
+    };
+    const bool ready = uwalk::UserRangePrepareWrite(tables, dst_addr, len, resolve_cow);
+    if (!ready)
     {
         return false;
     }

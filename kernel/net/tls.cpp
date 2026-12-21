@@ -1065,8 +1065,12 @@ bool DispatchServerHandshake(Connection* c, const HandshakeView& hv)
                 ConnectionFail(c, "leaf cert has no supported EC SPKI for ECDHE-ECDSA");
                 return false;
             }
-            if (c->cert_verify_cb != nullptr &&
-                !c->cert_verify_cb(hv.body, hv.length, c->expected_hostname, c->cert_verify_ctx))
+            if (c->cert_verify_cb == nullptr)
+            {
+                ConnectionFail(c, "no certificate verifier installed");
+                return false;
+            }
+            if (!c->cert_verify_cb(hv.body, hv.length, c->expected_hostname, c->cert_verify_ctx))
             {
                 ConnectionFail(c, "certificate verifier rejected chain");
                 return false;
@@ -1093,8 +1097,12 @@ bool DispatchServerHandshake(Connection* c, const HandshakeView& hv)
         // Verify the exact reassembled Certificate body whose leaf RSA key is
         // about to be committed to c->server_rsa before ServerKeyExchange
         // verification or ClientKeyExchange PMS encryption can use it.
-        if (c->cert_verify_cb != nullptr &&
-            !c->cert_verify_cb(hv.body, hv.length, c->expected_hostname, c->cert_verify_ctx))
+        if (c->cert_verify_cb == nullptr)
+        {
+            ConnectionFail(c, "no certificate verifier installed");
+            return false;
+        }
+        if (!c->cert_verify_cb(hv.body, hv.length, c->expected_hostname, c->cert_verify_ctx))
         {
             ConnectionFail(c, "certificate verifier rejected chain");
             return false;
@@ -1125,7 +1133,12 @@ bool DispatchServerHandshake(Connection* c, const HandshakeView& hv)
             ConnectionFail(c, "CertificateStatus parse failed");
             return false;
         }
-        if (c->ocsp_staple_cb != nullptr && !c->ocsp_staple_cb(ocsp_der, ocsp_len, c->ocsp_staple_ctx))
+        if (c->ocsp_staple_cb == nullptr)
+        {
+            ConnectionFail(c, "stapled OCSP received without verifier");
+            return false;
+        }
+        if (!c->ocsp_staple_cb(ocsp_der, ocsp_len, c->ocsp_staple_ctx))
         {
             ConnectionFail(c, "stapled OCSP response rejected");
             return false;
@@ -2080,6 +2093,11 @@ struct RecBound
     u32 end;
 };
 
+bool SelfTestAcceptSyntheticCert(const u8*, u32, const char*, void*)
+{
+    return true;
+}
+
 bool RunFramedHandshake(const RecBound* recs, u32 rec_count, u32 feed_after_rec)
 {
     FlightLayout fl{};
@@ -2099,6 +2117,8 @@ bool RunFramedHandshake(const RecBound* recs, u32 rec_count, u32 feed_after_rec)
     const u32 ch_len = ConnectionStart(&c, client_random, pms, "", ch_out, sizeof(ch_out));
     if (ch_len == 0)
         return false;
+    c.cert_verify_cb = SelfTestAcceptSyntheticCert;
+    c.cert_verify_ctx = nullptr;
 
     // Materialise each described record into a contiguous wire
     // buffer.
@@ -2153,6 +2173,26 @@ bool TlsFragmentationCases()
     {
         const RecBound recs[] = {{0, end}};
         if (!RunFramedHandshake(recs, 1, 0))
+            return false;
+    }
+    // Fail-closed negative: without cert_verify_cb installed, the same valid
+    // synthetic Certificate flight MUST abort the handshake (gm:s31:00).
+    {
+        static Connection c_null{};
+        const u8 client_random[kClientRandomBytes] = {0};
+        u8 pms[kPreMasterSecretBytes] = {0};
+        pms[0] = 0x03;
+        pms[1] = 0x03;
+        u8 ch_out[512];
+        if (ConnectionStart(&c_null, client_random, pms, "selftest.local", ch_out, sizeof(ch_out)) == 0)
+            return false;
+        static u8 wire[2048];
+        const u32 wire_len = TlsWrapRecord(kContentHandshake, fl.stream, end, wire, sizeof(wire));
+        if (wire_len == 0)
+            return false;
+        u8 cli_out[1024];
+        const u32 out_len = ConnectionFeed(&c_null, wire, wire_len, cli_out, sizeof(cli_out), FragTestNonzeroByte);
+        if (out_len != 0 || c_null.state != State::Failed)
             return false;
     }
     // Case B: SH, Cert, SHD as THREE separate records, one Feed call.

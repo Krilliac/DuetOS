@@ -156,6 +156,46 @@ inline bool FenceHandleDecode(u64 h, u32* slot_out, u32* gen_out)
     return true;
 }
 
+inline u64 ShaderHandleFor(u32 slot, u32 gen)
+{
+    return (static_cast<u64>(gen & kFenceGenMask) << kFenceGenShift) | (kShaderBase + slot);
+}
+
+inline bool ShaderHandleDecode(u64 h, u32* slot_out, u32* gen_out)
+{
+    if ((h & (1ull << 63)) != 0)
+        return false;
+    const u64 low = h & 0xFFFFFFFFull;
+    const u32 gen = static_cast<u32>(h >> kFenceGenShift);
+    if (gen == 0u || low < kShaderBase || low >= kShaderBase + kPoolCapacity)
+        return false;
+    if (slot_out != nullptr)
+        *slot_out = static_cast<u32>(low - kShaderBase);
+    if (gen_out != nullptr)
+        *gen_out = gen;
+    return true;
+}
+
+inline u64 PipelineHandleFor(u32 slot, u32 gen)
+{
+    return (static_cast<u64>(gen & kFenceGenMask) << kFenceGenShift) | (kPipelineBase + slot);
+}
+
+inline bool PipelineHandleDecode(u64 h, u32* slot_out, u32* gen_out)
+{
+    if ((h & (1ull << 63)) != 0)
+        return false;
+    const u64 low = h & 0xFFFFFFFFull;
+    const u32 gen = static_cast<u32>(h >> kFenceGenShift);
+    if (gen == 0u || low < kPipelineBase || low >= kPipelineBase + kPoolCapacity)
+        return false;
+    if (slot_out != nullptr)
+        *slot_out = static_cast<u32>(low - kPipelineBase);
+    if (gen_out != nullptr)
+        *gen_out = gen;
+    return true;
+}
+
 inline bool HandleInRange(u64 h, u64 base)
 {
     return h >= base && h < base + kPoolCapacity;
@@ -258,6 +298,8 @@ struct ShaderRecord
     // per-process / global shader quotas in VkCreateShaderModule sum it
     // over live g_shader_pool slots.
     u64 charged_bytes;
+    u64 owner_pid;
+    u32 generation;
     u32 replay_pins;
     u32 pipeline_pins;
     bool pending_destroy;
@@ -462,6 +504,7 @@ struct PipelineRecord
     VkShaderModule vertex_shader;   // 0 if none (compute pipeline)
     VkShaderModule fragment_shader; // 0 if none (compute pipeline)
     VkShaderModule compute_shader;  // 0 if graphics
+    u32 generation;
     // Vertex input description (set by VkSetVertexInputDuet).
     // When attribute_count > 0 the shader-rasterizer uses these
     // tuples to fetch each VS Input; otherwise it falls back to
@@ -651,10 +694,121 @@ extern QueryPoolRecord g_query_pool_data[kPoolCapacity];
 extern PhysicalDeviceRecord g_phys_data[kPoolCapacity];
 extern QueueRecord g_queue_data[kPoolCapacity];
 extern PipelineRecord g_pipeline_data[kPoolCapacity];
+extern u32 g_pipeline_slot_gen[kPoolCapacity];
+extern u32 g_shader_slot_gen[kPoolCapacity];
 extern SamplerRecord g_sampler_data[kPoolCapacity];
 extern FenceRecord g_fence_data[kPoolCapacity];
 extern u32 g_fence_slot_gen[kPoolCapacity];
 extern SemaphoreRecord g_semaphore_data[kPoolCapacity];
+
+/// Per-shader-slot execution lock helpers. ALWAYS acquire strictly OUTSIDE
+/// `g_vk_lock` while holding a `replay_pins` reference, in ascending slot order
+/// when acquiring two slots (`vs_slot`, `fs_slot`).
+bool ShaderExecLockSlot(u32 slot);
+void ShaderExecUnlockSlot(u32 slot, bool locked);
+/// Release one `replay_pins` reference acquired on `g_shader_data[slot]`,
+/// draining any deferred teardown outside `g_vk_lock` if the last pin drops.
+void ShaderPinRelease(u32 slot);
+
+inline u32 ShaderNextGenerationLocked(u32 slot)
+{
+    if (slot >= kPoolCapacity || g_shader_slot_gen[slot] >= kFenceGenMask)
+        return 0u;
+    const u32 gen = g_shader_slot_gen[slot] + 1u;
+    g_shader_slot_gen[slot] = gen;
+    return gen;
+}
+
+inline bool ShaderAllocSlotLocked(u64 caller_pid, u32* slot_out, u32* gen_out)
+{
+    for (u32 i = 0u; i < kPoolCapacity; ++i)
+    {
+        const u32 word = i >> 6;
+        const u64 bit = 1ULL << (i & 63u);
+        if ((g_shader_pool.used_bitmap[word] & bit) != 0ULL)
+            continue;
+        if (g_shader_slot_gen[i] >= kFenceGenMask)
+            continue;
+        g_shader_pool.used_bitmap[word] |= bit;
+        g_shader_pool.owner_pid[i] = caller_pid;
+        ++g_shader_pool.live;
+        ++g_shader_pool.created;
+        const u32 gen = ShaderNextGenerationLocked(i);
+        *slot_out = i;
+        *gen_out = gen;
+        return true;
+    }
+    return false;
+}
+
+inline bool ShaderSlotLiveForCallerLocked(VkShaderModule handle, u64 caller_pid, u32* slot_out,
+                                          bool allow_pending_pinned = false)
+{
+    u32 slot = 0u;
+    u32 gen = 0u;
+    if (!ShaderHandleDecode(handle, &slot, &gen))
+        return false;
+    if (!PoolIsLiveForCaller(g_shader_pool, slot, caller_pid) || g_shader_data[slot].generation != gen)
+        return false;
+    if (!allow_pending_pinned)
+    {
+        if (g_shader_data[slot].pending_destroy)
+            return false;
+    }
+    else
+    {
+        if (g_shader_data[slot].pending_destroy && g_shader_data[slot].pipeline_pins == 0u &&
+            g_shader_data[slot].replay_pins == 0u)
+            return false;
+    }
+    if (slot_out != nullptr)
+        *slot_out = slot;
+    return true;
+}
+
+inline u32 PipelineNextGenerationLocked(u32 slot)
+{
+    if (slot >= kPoolCapacity || g_pipeline_slot_gen[slot] >= kFenceGenMask)
+        return 0u;
+    const u32 gen = g_pipeline_slot_gen[slot] + 1u;
+    g_pipeline_slot_gen[slot] = gen;
+    return gen;
+}
+
+inline bool PipelineAllocSlotLocked(u64 caller_pid, u32* slot_out, u32* gen_out)
+{
+    for (u32 i = 0u; i < kPoolCapacity; ++i)
+    {
+        const u32 word = i >> 6;
+        const u64 bit = 1ULL << (i & 63u);
+        if ((g_pipeline_pool.used_bitmap[word] & bit) != 0ULL)
+            continue;
+        if (g_pipeline_slot_gen[i] >= kFenceGenMask)
+            continue;
+        g_pipeline_pool.used_bitmap[word] |= bit;
+        g_pipeline_pool.owner_pid[i] = caller_pid;
+        ++g_pipeline_pool.live;
+        ++g_pipeline_pool.created;
+        const u32 gen = PipelineNextGenerationLocked(i);
+        *slot_out = i;
+        *gen_out = gen;
+        return true;
+    }
+    return false;
+}
+
+inline bool PipelineSlotLiveForCallerLocked(VkPipeline handle, u64 caller_pid, u32* slot_out)
+{
+    u32 slot = 0u;
+    u32 gen = 0u;
+    if (!PipelineHandleDecode(handle, &slot, &gen))
+        return false;
+    if (!PoolIsLiveForCaller(g_pipeline_pool, slot, caller_pid) || g_pipeline_data[slot].generation != gen)
+        return false;
+    if (slot_out != nullptr)
+        *slot_out = slot;
+    return true;
+}
 
 inline u32 FenceNextGenerationLocked(u32 slot)
 {

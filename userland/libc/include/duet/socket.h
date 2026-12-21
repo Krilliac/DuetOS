@@ -10,10 +10,10 @@
  * cap-gated on kCapNet by the kernel; a process without it gets
  * -EACCES back.
  *
- * v0 scope: AF_INET + SOCK_STREAM, blocking accept/recv (the kernel
- * net layer blocks until a connection / data arrives or the peer
- * FINs — see kernel/net/socket.cpp). Enough for a resident TCP
- * server (see userland/native-apps/netd).
+ * v0 scope: AF_INET + SOCK_STREAM, blocking accept/recv plus
+ * non-blocking accept (`duet_accept_nb` over `kSockOpAcceptFlags`)
+ * and `DUET_SOCKOP_POLL_EVENTS` readiness probing. Enough for a
+ * resident multiplexed TCP server (see userland/native-apps/netd).
  *
  * Wrappers are `static inline` so a freestanding app linked with
  * `--no-undefined` pulls in only what it calls and adds no new TU to
@@ -102,6 +102,14 @@ static inline int duet_connect(int s, const struct duet_sockaddr_in* addr, int l
 static inline int duet_accept(int s, struct duet_sockaddr_in* addr, int* addrlen)
 {
     return (int)duet_socket_op(DUET_SOCKOP_ACCEPT, s, (long)addr, (long)addrlen, 0, 0);
+}
+
+/* Non-blocking variant of duet_accept() via kSockOpAcceptFlags (21) with
+ * DUET_SOCK_ACCEPT_NONBLOCK. Returns the accepted socket index (>= 0),
+ * -DUET_EAGAIN (-11) when no connection is queued, or another negative -errno. */
+static inline int duet_accept_nb(int s, struct duet_sockaddr_in* addr, int* addrlen)
+{
+    return (int)duet_socket_op(DUET_SOCKOP_ACCEPT_FLAGS, s, (long)addr, (long)addrlen, DUET_SOCK_ACCEPT_NONBLOCK, 0);
 }
 
 /* Blocks until data arrives or the peer closes (returns 0 on orderly

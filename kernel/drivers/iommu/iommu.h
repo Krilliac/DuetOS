@@ -584,12 +584,86 @@ bool IommuStrictIsolationActive();
     return false;
 }
 
-/// Strict + translation active only: walk PCI config space (bus 0..255; legacy
-/// port I/O, valid before PciEnumerate) and move every function that
-/// IommuLegacyIdentityCandidate accepts into the legacy identity domain, logging
-/// one `[iommu] legacy-identity bdf=.. class=..` WARN line each. Returns the
-/// number of functions assigned. No-op (0) otherwise.
+/// True iff every firmware-listed IOMMU unit for the active vendor(s) could be
+/// mapped and registered. Under Strict policy or DUETOS_IOMMU_REQUIRE, a
+/// non-zero `skipped_units` refuses IOMMU enable fail-closed (db:s13:02).
+::duetos::core::Result<void> IommuApplyUnitCoverageVerdict(IommuPolicyMode policy, bool require, u32 skipped_units);
+
+/// Number of firmware-listed VT-d DRHD units that could not be registered
+/// (null/zero base, MapMmio failure, or kMaxIommus overflow).
+u32 VtdSkippedUnitCount();
+
+/// Number of firmware-listed AMD-Vi IVHD units that could not be registered
+/// (null/zero base, MapMmio failure, or distinct-unit kMaxAmdViIommus overflow).
+u32 AmdViSkippedUnitCount();
+
+/// Invalidate the cached Interrupt Remapping Table for `device_id` on every
+/// enabled AMD-Vi unit, returning the first failure rather than discarding it
+/// (db:s13:00).
+::duetos::core::Result<void> AmdViFlushAllInterruptTablesChecked(u16 device_id, bool wait_hw_ready = true);
+
+/// Strict + translation active only: walk PCI config space. Since db:s13:01,
+/// self-reported PCI class codes never auto-grant the 512 GiB legacy identity
+/// domain at boot; this returns 0 and drivers that still need legacy identity
+/// must explicitly opt in after binding via IommuRequestLegacyIdentity.
 u32 IommuAssignLegacyIdentityDevices();
+
+namespace detail
+{
+[[nodiscard]] inline constexpr bool StrEq(const char* a, const char* b) noexcept
+{
+    if (a == nullptr || b == nullptr)
+        return false;
+    while (*a != '\0' && *b != '\0')
+    {
+        if (*a != *b)
+            return false;
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+} // namespace detail
+
+/// True iff trusted kernel driver `driver_tag` is allow-listed to request the
+/// legacy 512 GiB identity domain for a PCI function reporting the given
+/// (vendor_id, class_code, subclass, prog_if) tuple (db:s13:01). Prevents both
+/// unbound class spoofing and mismatched/converted drivers from requesting
+/// legacy identity.
+[[nodiscard]] inline constexpr bool IommuLegacyIdentityDriverAllowed(const char* driver_tag, u16 vendor_id,
+                                                                     u8 class_code, u8 subclass, u8 prog_if) noexcept
+{
+    if (!IommuLegacyIdentityCandidate(vendor_id, class_code, subclass, prog_if))
+        return false;
+    if (class_code == 0x0Cu && subclass == 0x03u && prog_if == 0x30u)
+        return detail::StrEq(driver_tag, "xhci");
+    if (class_code == 0x0Cu && subclass == 0x03u && prog_if == 0x40u)
+        return detail::StrEq(driver_tag, "usb4-nhi");
+    if (class_code == 0x03u)
+    {
+        return (vendor_id == 0x8086u && detail::StrEq(driver_tag, "intel-gpu")) ||
+               (vendor_id == 0x1002u && detail::StrEq(driver_tag, "amd-gpu")) ||
+               (vendor_id == 0x10DEu && detail::StrEq(driver_tag, "nvidia-gpu")) ||
+               (vendor_id == 0x15ADu && detail::StrEq(driver_tag, "svga")) ||
+               (vendor_id == 0x1AF4u && detail::StrEq(driver_tag, "virtio-gpu"));
+    }
+    if (class_code == 0x02u && subclass == 0x80u)
+    {
+        return (vendor_id == 0x8086u && detail::StrEq(driver_tag, "iwlwifi")) ||
+               (vendor_id == 0x10ECu && (detail::StrEq(driver_tag, "rtl88xx") || detail::StrEq(driver_tag, "rtw89"))) ||
+               (vendor_id == 0x14C3u && detail::StrEq(driver_tag, "mt76")) ||
+               (vendor_id == 0x14E4u && detail::StrEq(driver_tag, "bcm43xx"));
+    }
+    return false;
+}
+
+/// Trusted-driver opt-in for the legacy 512 GiB identity domain under Strict
+/// mode (db:s13:01). No-op returning Ok when strict isolation is not active.
+/// Under strict isolation, validates `driver_tag` against the function's PCI
+/// identity (IommuLegacyIdentityDriverAllowed), resolves and validates bridge
+/// aliasing, fences any alias siblings (db:s13:03), and assigns legacy identity
+/// idempotently for driver restarts.
+::duetos::core::Result<void> IommuRequestLegacyIdentity(u16 segment, u8 bus, u8 dev, u8 func, const char* driver_tag);
 
 /// One recorded DMA fault.
 struct IommuFaultInfo
@@ -689,6 +763,37 @@ void IommuSetDmaAliasTopologyBusyForHostTest(bool busy);
 u16 IommuDmaAliasDomainForHostTest(u16 handle);
 /// Host test: reserve `id` (segment 0) as the legacy-identity walk does.
 bool IommuRecordLegacyIdForHostTest(u16 id);
+/// Host test: intercept AMD-Vi 64-bit MMIO register writes (e.g. kRegCmdTail)
+/// to simulate hardware command-ring execution and completion-wait stores.
+using AmdViHostMmioWriteHook = void (*)(void* mmio, u32 offset, u64 value);
+void AmdViSetHostMmioWriteHookForHostTest(AmdViHostMmioWriteHook hook);
+/// Host test: inject skipped firmware IOMMU unit counts (db:s13:02).
+void VtdSetSkippedUnitCountForHostTest(u32 count);
+void AmdViSetSkippedUnitCountForHostTest(u32 count);
+/// Host test: register synthetic sibling functions behind an aliasing bridge
+/// to test BME fencing and fail-closed refusal (db:s13:03).
+struct IommuHostAliasSibling
+{
+    u16 bdf = 0u;
+    u16 alias_bdf = 0u;
+    u32 cmd_reg = 0u;
+    bool sticky_bme = false;
+    bool unreadable = false;
+    bool is_ancestor_bridge = false;
+};
+void IommuAddHostAliasSiblingForHostTest(const IommuHostAliasSibling& sib);
+bool IommuGetHostAliasSiblingCmdForHostTest(u16 bdf, u32* cmd_out);
+/// Host test: register synthetic PCI function identity for
+/// IommuRequestLegacyIdentity tests (db:s13:01).
+struct IommuHostPciFunction
+{
+    u16 bdf = 0u;
+    u16 vendor_id = 0u;
+    u8 class_code = 0u;
+    u8 subclass = 0u;
+    u8 prog_if = 0u;
+};
+void IommuRegisterHostPciFunctionForHostTest(const IommuHostPciFunction& fn);
 void IommuAttachVtdHostBackend(const PageTableMemOps& ops, vtd_paging::VtdPagingState* state,
                                const UnityRange* extra_unity = nullptr, u32 extra_unity_count = 0u);
 void IommuAttachAmdViHostBackend(const PageTableMemOps& ops, amdvi::AmdViDte* dte_table, u32 dte_entries,

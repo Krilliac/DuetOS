@@ -1723,16 +1723,24 @@ void KbdReaderTask(void*)
         // recorded. Now correctly indexed by VK rather
         // than by raw KeyCode (previously ext keys at
         // 0x100+ wrapped to collide with low ASCII).
-        duetos::drivers::video::WindowInputTrackKey(vk ? vk : static_cast<duetos::u16>(ev.code), !ev.is_release);
-        // Shift / Ctrl / Alt arrive as modifier-only transitions with no
-        // key code of their own, so the line above never records them.
-        // Mirror the event's modifier mask onto VK_SHIFT (0x10),
-        // VK_CONTROL (0x11) and VK_MENU (0x12): SYS_WIN_GET_KEYSTATE is the
-        // only way a ring-3 window learns which modifier accompanies a
-        // WM_KEYDOWN (a terminal emulator needs it for every Ctrl chord).
-        duetos::drivers::video::WindowInputTrackKey(0x10, (ev.modifiers & kKeyModShift) != 0);
-        duetos::drivers::video::WindowInputTrackKey(0x11, (ev.modifiers & kKeyModCtrl) != 0);
-        duetos::drivers::video::WindowInputTrackKey(0x12, (ev.modifiers & kKeyModAlt) != 0);
+        // Never leak keystrokes or modifier edges into the
+        // ring-3 key-state bitmap or active PE window while
+        // the login gate or Secure Attention Screen is active.
+        const bool auth_screen_active =
+            duetos::core::LoginIsActive() || duetos::security::SecureAttentionScreenActive();
+        if (!auth_screen_active)
+        {
+            duetos::drivers::video::WindowInputTrackKey(vk ? vk : static_cast<duetos::u16>(ev.code), !ev.is_release);
+            // Shift / Ctrl / Alt arrive as modifier-only transitions with no
+            // key code of their own, so the line above never records them.
+            // Mirror the event's modifier mask onto VK_SHIFT (0x10),
+            // VK_CONTROL (0x11) and VK_MENU (0x12): SYS_WIN_GET_KEYSTATE is the
+            // only way a ring-3 window learns which modifier accompanies a
+            // WM_KEYDOWN (a terminal emulator needs it for every Ctrl chord).
+            duetos::drivers::video::WindowInputTrackKey(0x10, (ev.modifiers & kKeyModShift) != 0);
+            duetos::drivers::video::WindowInputTrackKey(0x11, (ev.modifiers & kKeyModCtrl) != 0);
+            duetos::drivers::video::WindowInputTrackKey(0x12, (ev.modifiers & kKeyModAlt) != 0);
+        }
         // Record a real key's release for the auto-repeat run detector
         // below (it keys off the release->re-press gap). Modifier-only
         // transitions (kKeyNone) carry no VK and are skipped.
@@ -1743,9 +1751,7 @@ void KbdReaderTask(void*)
         }
         if (ev.is_release || ev.code == kKeyNone)
         {
-            const bool gui_login_active =
-                duetos::core::LoginIsActive() && duetos::core::LoginCurrentMode() == duetos::core::LoginMode::Gui;
-            if (!gui_login_active && (ev.modifiers & kKeyModAlt) == 0 && duetos::drivers::video::AltTabHudIsOpen())
+            if (!auth_screen_active && (ev.modifiers & kKeyModAlt) == 0 && duetos::drivers::video::AltTabHudIsOpen())
             {
                 duetos::drivers::video::CompositorLock();
                 if (duetos::drivers::video::AltTabHudIsOpen())
@@ -1764,13 +1770,14 @@ void KbdReaderTask(void*)
             // PE-routed key release. The press / char branch
             // below is skipped for releases (the legacy reader
             // contract is "press only"), but a focused PE that
-            // tracks WM_KEYUP / WM_SYSKEYUP — game input,
+            // tracks WM_KEYUP / WM_SYSKEYUP -- game input,
             // shortcut handlers, anything that distinguishes
-            // hold-vs-tap — needs the release edge too. Modifier-
+            // hold-vs-tap -- needs the release edge too. Modifier-
             // only transitions (kKeyNone) carry no VK so they
             // skip; modifier state itself is already tracked via
-            // WindowInputTrackKey above.
-            if (ev.is_release && ev.code != kKeyNone)
+            // WindowInputTrackKey above. Never route key releases
+            // to a ring-3 PE while an auth screen (login / SAK) is active.
+            if (!auth_screen_active && ev.is_release && ev.code != kKeyNone)
             {
                 duetos::drivers::video::CompositorLock();
                 const auto active_pe = duetos::drivers::video::WindowActive();
@@ -1783,7 +1790,7 @@ void KbdReaderTask(void*)
                     // state) = 1, bit 31 (transition state) = 1,
                     // bit 29 = Alt context (mirrors WM_KEYDOWN).
                     // Repeat count (bits 0..15) is always 1 for
-                    // releases — auto-repeat collapses on press.
+                    // releases -- auto-repeat collapses on press.
                     constexpr duetos::u32 kWmKeyUp = 0x0101;
                     constexpr duetos::u32 kWmSysKeyUp = 0x0105;
                     const bool alt_held = (ev.modifiers & kKeyModAlt) != 0;
@@ -1840,8 +1847,10 @@ void KbdReaderTask(void*)
         const bool meta = (ev.modifiers & kKeyModMeta) != 0;
         // Publish for non-kbd consumers (wheel handlers etc.)
         // so a Ctrl+wheel gesture can be detected without a
-        // race against the kbd ring's own state.
-        duetos::drivers::video::WindowSetModifierState(ev.modifiers);
+        // race against the kbd ring's own state. Suppress during
+        // login / SAK screens so auth modifier state is never exposed.
+        if (!auth_screen_active)
+            duetos::drivers::video::WindowSetModifierState(ev.modifiers);
         bool dirty = false;
 
         // Ctrl+Shift+Esc — the Privileged-Origin kill switch (spec §13.5).

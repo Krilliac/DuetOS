@@ -28,9 +28,10 @@ inline constexpr u64 kProcessSpawnFlagOutThread = 1ULL << 3;
 // lived child reaps before a post-spawn `SYS_PROCESS_OPEN(pid)`.
 inline constexpr u64 kProcessSpawnFlagOutProcess = 1ULL << 4;
 // SEC-008 least-privilege launch: intersect inherited capabilities and ceiling
-// with `{kCapSerialConsole, kCapFsRead, kCapFsWrite, kCapSpawnThread}` so an
-// untrusted child launched by a privileged shell never inherits `kCapDebug` or
-// `kCapDiag`.
+// with `core::CapSetUserLaunch()` (`{kCapSerialConsole, kCapFsRead,
+// kCapSpawnThread}`, withholding `kCapFsWrite`, `kCapDebug`, `kCapDiag`, etc.)
+// and bind the child's namespace root to `fs::RamfsSandboxRoot()`, matching
+// every other untrusted disk-binary launcher.
 inline constexpr u64 kProcessSpawnFlagLeastPriv = 1ULL << 5;
 // Force ELF64 targets onto the Linux x86_64 `syscall` ABI (`SpawnElfLinux`,
 // `kAbiLinux`) even when static `EI_OSABI == ELFOSABI_SYSV` and no `PT_INTERP`

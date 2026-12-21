@@ -316,6 +316,11 @@ struct ConsoleMockState
     std::string tx;
     int pid = 77;
     unsigned long inherited_std[3] = {0UL, 0UL, 0UL};
+    int spawn_calls = 0;
+    unsigned long last_spawn_flags = 0UL;
+    std::string last_spawn_path;
+    std::string last_spawn_cmdline;
+    std::string accept_spawn_path;
 
     void Reset(int mock_pid = 77)
     {
@@ -326,6 +331,11 @@ struct ConsoleMockState
         inherited_std[0] = 0UL;
         inherited_std[1] = 0UL;
         inherited_std[2] = 0UL;
+        spawn_calls = 0;
+        last_spawn_flags = 0UL;
+        last_spawn_path.clear();
+        last_spawn_cmdline.clear();
+        accept_spawn_path.clear();
     }
 };
 
@@ -372,10 +382,19 @@ int duet_handle_close(unsigned long handle)
 long duet_spawn_ex(const char* path, unsigned long flags, const duet_spawn_stdio_t* stdio, const char* cmdline,
                    unsigned long* out_proc_handle)
 {
-    (void)path;
-    (void)flags;
     (void)stdio;
-    (void)cmdline;
+    ++g_console_mock.spawn_calls;
+    g_console_mock.last_spawn_flags = flags;
+    g_console_mock.last_spawn_path = (path != nullptr) ? path : "";
+    g_console_mock.last_spawn_cmdline = (cmdline != nullptr) ? cmdline : "";
+    if (!g_console_mock.accept_spawn_path.empty() && path != nullptr && g_console_mock.accept_spawn_path == path)
+    {
+        if (out_proc_handle != nullptr)
+        {
+            *out_proc_handle = 0x42UL;
+        }
+        return 123L;
+    }
     if (out_proc_handle != nullptr)
     {
         *out_proc_handle = 0UL;
@@ -385,8 +404,14 @@ long duet_spawn_ex(const char* path, unsigned long flags, const duet_spawn_stdio
 
 int duet_process_wait(unsigned long proc_handle, unsigned int* out_exit_code)
 {
-    (void)proc_handle;
-    (void)out_exit_code;
+    if (proc_handle == 0x42UL)
+    {
+        if (out_exit_code != nullptr)
+        {
+            *out_exit_code = 0u;
+        }
+        return 0;
+    }
     return -1;
 }
 
@@ -1289,6 +1314,310 @@ void TestTerminalUsershellAttachResizeNoDoubleEchoAndDetach()
     EXPECT_EQ(PtyActiveCount(), 0u);
 }
 
+// ===========================================================================
+// 6. L24: Usershell UTF-8 Codepoint-Aware Backspace / Ctrl-U / Ctrl-W Erase
+// ===========================================================================
+
+void TestUsershellUtf8LineErase()
+{
+    using namespace shell_host_under_test;
+
+    struct EraseCapture
+    {
+        std::string out;
+        const char* in = nullptr;
+        size_t in_len = 0u;
+        size_t in_off = 0u;
+    };
+
+    auto read_cb = [](void* ctx, long, void* buf, size_t len) -> long
+    {
+        auto* cap = static_cast<EraseCapture*>(ctx);
+        if (cap->in_off >= cap->in_len)
+            return 0L;
+        const size_t avail = cap->in_len - cap->in_off;
+        const size_t take = (len < avail) ? len : avail;
+        std::memcpy(buf, cap->in + cap->in_off, take);
+        cap->in_off += take;
+        return static_cast<long>(take);
+    };
+    auto write_cb = [](void* ctx, long, const void* buf, size_t len) -> long
+    {
+        auto* cap = static_cast<EraseCapture*>(ctx);
+        cap->out.append(static_cast<const char*>(buf), len);
+        return static_cast<long>(len);
+    };
+    auto getpid_cb = [](void*) -> int { return 42; };
+
+    auto count_erases = [](const std::string& out) -> int
+    {
+        int n = 0;
+        for (size_t i = 0u; i + 3u <= out.size(); ++i)
+        {
+            if (out[i] == '\b' && out[i + 1u] == ' ' && out[i + 2u] == '\b')
+            {
+                ++n;
+                i += 2u;
+            }
+        }
+        return n;
+    };
+
+    auto run_case = [&](const char* input, size_t len, int local_echo, int want_erases, size_t want_pos)
+    {
+        EraseCapture cap{};
+        cap.in = input;
+        cap.in_len = len;
+
+        duet_shell_io_ops_t ops{};
+        ops.ctx = &cap;
+        ops.read_fn = read_cb;
+        ops.write_fn = write_cb;
+        ops.getpid_fn = getpid_cb;
+
+        duet_shell_pty_config_t cfg{};
+        if (local_echo != 0)
+        {
+            cfg.kind = DUET_SHELL_ATTACH_NONE;
+            cfg.pty_fd = -1L;
+            cfg.local_echo = 1;
+        }
+        else
+        {
+            cfg.kind = DUET_SHELL_ATTACH_PTY_FD;
+            cfg.pty_fd = 5L;
+            cfg.explicit_echo_set = 1;
+            cfg.local_echo = 0;
+        }
+
+        duet_shell_session_t s{};
+        EXPECT_EQ(duet_shell_session_attach(&s, &cfg, &ops), 0);
+        cap.out.clear(); // Drop banner + initial prompt.
+        while (cap.in_off < cap.in_len)
+        {
+            if (duet_shell_session_poll_once(&s) != 1)
+                break;
+        }
+        EXPECT_EQ(count_erases(cap.out), want_erases);
+        EXPECT_EQ(s.pos, want_pos);
+    };
+
+    auto run_lit = [&](const char* lit, size_t n_with_nul, int local_echo, int want_erases, size_t want_pos)
+    { run_case(lit, n_with_nul - 1u, local_echo, want_erases, want_pos); };
+
+    // Ctrl-U and Ctrl-W must erase one display column per UTF-8 codepoint.
+    run_lit("h\xC3\xA9llo\x15", sizeof("h\xC3\xA9llo\x15"), 1, 5, 0u);
+    run_lit("ab h\xC3\xA9llo\x17", sizeof("ab h\xC3\xA9llo\x17"), 1, 5, 3u);
+    run_lit("x\xC3\xA9  \x17", sizeof("x\xC3\xA9  \x17"), 1, 4, 0u);
+    run_lit("ab \x80\x17", sizeof("ab \x80\x17"), 1, 1, 3u);
+    // 3-byte and 4-byte valid UTF-8 codepoints.
+    run_lit("\xE2\x82\xAC\x7F", sizeof("\xE2\x82\xAC\x7F"), 1, 1, 0u);
+    run_lit("\xF0\x9F\x98\x80\x7F", sizeof("\xF0\x9F\x98\x80\x7F"), 1, 1, 0u);
+    // Malformed continuation sequences pop one byte only (never swallow ASCII or valid lead).
+    run_lit("a \x80\x7F", sizeof("a \x80\x7F"), 1, 1, 2u);
+    run_lit("\xC3\xA9\x80\x7F", sizeof("\xC3\xA9\x80\x7F"), 1, 1, 2u);
+    run_lit("\x80\x80\x7F", sizeof("\x80\x80\x7F"), 1, 1, 1u);
+    run_lit("\xF0\x9F\x98\x80\x80\x7F", sizeof("\xF0\x9F\x98\x80\x80\x7F"), 1, 1, 4u);
+    // PTY-echo mode emits zero local erase sequences while still clearing the line.
+    run_lit("h\xC3\xA9llo\x15", sizeof("h\xC3\xA9llo\x15"), 0, 0, 0u);
+}
+
+// ===========================================================================
+// 7. L24: Usershell Line-Overflow Refusal, Cmdline Overflow & Quoted Tokens
+// ===========================================================================
+
+void TestUsershellLineLimitsAndQuoting()
+{
+    using namespace shell_host_under_test;
+
+    struct ScriptCapture
+    {
+        std::string out;
+        std::string in;
+        size_t in_off = 0u;
+    };
+
+    auto read_cb = [](void* ctx, long, void* buf, size_t len) -> long
+    {
+        auto* cap = static_cast<ScriptCapture*>(ctx);
+        if (cap->in_off >= cap->in.size())
+            return 0L;
+        const size_t avail = cap->in.size() - cap->in_off;
+        const size_t take = (len < avail) ? len : avail;
+        std::memcpy(buf, cap->in.data() + cap->in_off, take);
+        cap->in_off += take;
+        return static_cast<long>(take);
+    };
+    auto write_cb = [](void* ctx, long, const void* buf, size_t len) -> long
+    {
+        auto* cap = static_cast<ScriptCapture*>(ctx);
+        cap->out.append(static_cast<const char*>(buf), len);
+        return static_cast<long>(len);
+    };
+    auto getpid_cb = [](void*) -> int { return 88; };
+
+    auto run_script = [&](const std::string& input, int local_echo, const std::string& accept_path = "") -> std::string
+    {
+        g_console_mock.Reset(88);
+        g_console_mock.accept_spawn_path = accept_path;
+
+        ScriptCapture cap{};
+        cap.in = input;
+
+        duet_shell_io_ops_t ops{};
+        ops.ctx = &cap;
+        ops.read_fn = read_cb;
+        ops.write_fn = write_cb;
+        ops.getpid_fn = getpid_cb;
+
+        duet_shell_pty_config_t cfg{};
+        if (local_echo != 0)
+        {
+            cfg.kind = DUET_SHELL_ATTACH_NONE;
+            cfg.pty_fd = -1L;
+            cfg.local_echo = 1;
+        }
+        else
+        {
+            cfg.kind = DUET_SHELL_ATTACH_PTY_FD;
+            cfg.pty_fd = 6L;
+            cfg.explicit_echo_set = 1;
+            cfg.local_echo = 0;
+        }
+
+        duet_shell_session_t s{};
+        EXPECT_EQ(duet_shell_session_attach(&s, &cfg, &ops), 0);
+        cap.out.clear();
+        while (cap.in_off < cap.in.size())
+        {
+            if (duet_shell_session_poll_once(&s) != 1)
+                break;
+        }
+        return cap.out;
+    };
+
+    // 1. 305-byte line over PTY-echo: refused on Enter without executing, next line works cleanly.
+    {
+        std::string in = "echo " + std::string(300u, 'a') + "\necho ok\n";
+        const std::string out = run_script(in, /*local_echo=*/0);
+        EXPECT_TRUE(out.find("error: line too long (max 255 bytes); not run\n") != std::string::npos);
+        EXPECT_TRUE(out.find("aaaaaaaaaa\n") == std::string::npos);
+        EXPECT_TRUE(out.find("duet$ ok\nduet$ ") != std::string::npos);
+    }
+
+    // 2. Exact 255-byte boundary executes cleanly (5 bytes "echo " + 250 'b's = 255).
+    {
+        const std::string payload(250u, 'b');
+        const std::string out = run_script("echo " + payload + "\n", /*local_echo=*/0);
+        EXPECT_TRUE(out.find("error: line too long") == std::string::npos);
+        EXPECT_TRUE(out.find(payload + "\nduet$ ") != std::string::npos);
+    }
+
+    // 3. 255-byte external line whose `/bin/` prefix expands cmdline past 255 bytes:
+    //    rejected as `command line too long` with zero spawn calls.
+    {
+        const std::string line = "foo " + std::string(250u, 'x') + "\n"; // 254 bytes
+        const std::string out = run_script(line, /*local_echo=*/0);
+        EXPECT_TRUE(out.find("command line too long: foo\n") != std::string::npos);
+        EXPECT_EQ(g_console_mock.spawn_calls, 0);
+    }
+
+    // 4. Quoted path with spaces invokes exact unquoted path and re-quoted argv[0] + intact args.
+    {
+        const std::string out = run_script("\"/disk/0/my prog\" a \"b c\"\n", /*local_echo=*/0, "/disk/0/my prog");
+        EXPECT_EQ(out, "duet$ ");
+        EXPECT_EQ(g_console_mock.spawn_calls, 1);
+        EXPECT_EQ(g_console_mock.last_spawn_path, "/disk/0/my prog");
+        EXPECT_EQ(g_console_mock.last_spawn_cmdline, "\"/disk/0/my prog\" a \"b c\"");
+        EXPECT_EQ(g_console_mock.last_spawn_flags, DUET_SPAWN_FLAG_LEAST_PRIV);
+    }
+
+    // 5. Quoted command with single quotes containing double quotes re-quotes with single quotes.
+    {
+        const std::string out = run_script("'/disk/0/a\"b c' arg1\n", /*local_echo=*/0, "/disk/0/a\"b c");
+        EXPECT_EQ(out, "duet$ ");
+        EXPECT_EQ(g_console_mock.spawn_calls, 1);
+        EXPECT_EQ(g_console_mock.last_spawn_path, "/disk/0/a\"b c");
+        EXPECT_EQ(g_console_mock.last_spawn_cmdline, "'/disk/0/a\"b c' arg1");
+    }
+
+    // 6. Glued quote (`"/bin/x"y`) is rejected as `syntax error: bad quoting` with 0 spawns.
+    {
+        const std::string out = run_script("\"/bin/x\"y\n", /*local_echo=*/0);
+        EXPECT_TRUE(out.find("syntax error: bad quoting:") != std::string::npos);
+        EXPECT_EQ(g_console_mock.spawn_calls, 0);
+    }
+
+    // 7. Unterminated quote is rejected as `syntax error: invalid pipeline`.
+    {
+        const std::string out = run_script("\"/disk/0/my prog\n", /*local_echo=*/0);
+        EXPECT_TRUE(out.find("syntax error: invalid pipeline\n") != std::string::npos);
+        EXPECT_EQ(g_console_mock.spawn_calls, 0);
+    }
+
+    // 8. `linuxexec` prefix with quoted path preserves DUET_SPAWN_FLAG_LINUX_ABI | LEAST_PRIV.
+    {
+        const std::string out = run_script("linuxexec \"/disk/0/my prog\" arg\n", /*local_echo=*/0, "/disk/0/my prog");
+        EXPECT_EQ(out, "duet$ ");
+        EXPECT_EQ(g_console_mock.spawn_calls, 1);
+        EXPECT_EQ(g_console_mock.last_spawn_path, "/disk/0/my prog");
+        EXPECT_EQ(g_console_mock.last_spawn_cmdline, "\"/disk/0/my prog\" arg");
+        EXPECT_EQ(g_console_mock.last_spawn_flags, DUET_SPAWN_FLAG_LEAST_PRIV | DUET_SPAWN_FLAG_LINUX_ABI);
+    }
+
+    // 9. Single 140-byte command token exceeds 128-byte token cap -> `command line too long`.
+    {
+        const std::string out = run_script(std::string(140u, 'z') + "\n", /*local_echo=*/0);
+        EXPECT_TRUE(out.find("command line too long:") != std::string::npos);
+        EXPECT_EQ(g_console_mock.spawn_calls, 0);
+    }
+
+    // 10. Ctrl-U and Ctrl-C both clear sticky `line_overflow` even in PTY-echo mode.
+    {
+        const std::string ctrl_u = std::string(270u, 'q') + "\x15" + "echo after-u\n";
+        const std::string out_u = run_script(ctrl_u, /*local_echo=*/0);
+        EXPECT_TRUE(out_u.find("error: line too long") == std::string::npos);
+        EXPECT_TRUE(out_u.find("after-u\nduet$ ") != std::string::npos);
+
+        const std::string ctrl_c = std::string(270u, 'q') + "\x03" + "echo after-c\n";
+        const std::string out_c = run_script(ctrl_c, /*local_echo=*/0);
+        EXPECT_TRUE(out_c.find("error: line too long") == std::string::npos);
+        EXPECT_TRUE(out_c.find("after-c\nduet$ ") != std::string::npos);
+    }
+
+    // 11. Backspace and Ctrl-W clear overflow in `local_echo=1` (screen matches buffer),
+    //     but keep overflow sticky in `local_echo=0` (PTY already echoed dropped tail).
+    {
+        const std::string bs_line = "echo " + std::string(260u, 'k') + "\x7F\n";
+        const std::string out_local = run_script(bs_line, /*local_echo=*/1);
+        EXPECT_TRUE(out_local.find("error: line too long") == std::string::npos);
+        EXPECT_TRUE(out_local.find("\n" + std::string(249u, 'k') + "\nduet$ ") != std::string::npos);
+
+        const std::string out_pty = run_script(bs_line, /*local_echo=*/0);
+        EXPECT_TRUE(out_pty.find("error: line too long (max 255 bytes); not run\n") != std::string::npos);
+
+        const std::string cw_line = "echo " + std::string(245u, 'm') + " " + std::string(15u, 'n') + "\x17\n";
+        const std::string out_cw_local = run_script(cw_line, /*local_echo=*/1);
+        EXPECT_TRUE(out_cw_local.find("error: line too long") == std::string::npos);
+        EXPECT_TRUE(out_cw_local.find("\n" + std::string(245u, 'm') + "\nduet$ ") != std::string::npos);
+
+        const std::string out_cw_pty = run_script(cw_line, /*local_echo=*/0);
+        EXPECT_TRUE(out_cw_pty.find("error: line too long (max 255 bytes); not run\n") != std::string::npos);
+    }
+
+    // 12. Direct `dispatch()` defence-in-depth rejects >255-byte lines without truncating.
+    {
+        ScriptCapture cap{};
+        duet_shell_session_t s{};
+        s.ops.ctx = &cap;
+        s.ops.write_fn = write_cb;
+        s.ops.getpid_fn = getpid_cb;
+        const std::string huge = "echo " + std::string(300u, 'd');
+        EXPECT_EQ(dispatch(&s, huge.c_str()), 0);
+        EXPECT_EQ(cap.out, "error: line too long; not run\n");
+    }
+}
+
 } // namespace
 
 int main()
@@ -1298,5 +1627,7 @@ int main()
     TestVirtioBlkSlowCompletionPolicy();
     TestUsershellPtyArgParsingAndConsoleDefault();
     TestTerminalUsershellAttachResizeNoDoubleEchoAndDetach();
+    TestUsershellUtf8LineErase();
+    TestUsershellLineLimitsAndQuoting();
     return duetos_host_test::finish_main("shell_pty_fl03_fl05_wave23");
 }

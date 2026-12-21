@@ -279,6 +279,11 @@ bool Fat32FormatImpl(u32 block_handle, bool check_gen, u32 expected_generation, 
         return false;
     }
 
+    // Register the freshly formatted volume handle in the out-of-band ownership
+    // registry (gm:s23:05) so Fat32Probe adopts it under enforcement.
+    if (!check_gen || drivers::storage::BlockDeviceGeneration(block_handle) == expected_generation)
+        (void)Fat32OwnedRegistryAdd(block_handle);
+
     core::Log(core::LogLevel::Info, "fs/fat32", "Fat32Format: FAT32 layout written");
     return true;
 }

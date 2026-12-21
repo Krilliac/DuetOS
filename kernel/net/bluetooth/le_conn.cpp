@@ -718,10 +718,10 @@ bool LeConnManager::HandleEvent(const u8* evt, u32 len)
         if (c == nullptr)
             return false;
         const bool enabled = (code == kEvtEncryptionChange) ? (p[3] != 0u) : (p[0] == 0u);
-        if (p[0] == 0u)
-            c->encrypted = enabled;
+        const bool enc_ok = (p[0] == 0u && enabled);
+        c->encrypted = enc_ok;
         if (listener_.on_encryption != nullptr)
-            listener_.on_encryption(listener_.ctx, h, p[0], p[0] == 0u && enabled);
+            listener_.on_encryption(listener_.ctx, h, p[0], enc_ok);
         return true;
     }
     case kEvtCommandStatus:

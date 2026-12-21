@@ -21,7 +21,10 @@ namespace duetos::vmm
 
 namespace
 {
-uint64_t Align2M(uint64_t x) { return (x + 0x1FFFFF) & ~uint64_t(0x1FFFFF); }
+uint64_t Align2M(uint64_t x)
+{
+    return (x + 0x1FFFFF) & ~uint64_t(0x1FFFFF);
+}
 
 // BSP APIC id. The synthesised MADT advertises exactly one LAPIC
 // with id 0, so every IOAPIC-routed line targets APIC 0.
@@ -75,25 +78,31 @@ const ElfSymbols& Vmm::DbgSymbols() const
     return m_symbols;
 }
 
-Vmm::Vmm(VmConfig cfg)
-    : m_cfg(std::move(cfg)),
-      m_part(/*cpuCount=*/1, /*debugExits=*/m_cfg.gdbPort != 0)
+Vmm::Vmm(VmConfig cfg) : m_cfg(std::move(cfg)), m_part(/*cpuCount=*/1, /*debugExits=*/m_cfg.gdbPort != 0)
 {
+    // Route B evidence: report whether this host's WinHvPlatform.dll exports
+    // the vPCI (device-assignment) API. Diagnostic only; see the GAP in
+    // Vmm::HandleIoPort below.
+    const VpciSupport vpci = ProbeVpciSupport();
+    std::printf("[vmm] vpci: create=%d delete=%d alloc=%d mmio=%d irq-target=%d "
+                "irq-map=%d power=%d -> %s\n",
+                static_cast<int>(vpci.createDevice), static_cast<int>(vpci.deleteDevice),
+                static_cast<int>(vpci.allocateResource), static_cast<int>(vpci.mapMmioRanges),
+                static_cast<int>(vpci.interruptTarget), static_cast<int>(vpci.mapInterrupt),
+                static_cast<int>(vpci.setPowerState),
+                vpci.Complete() ? "api present; device assignment not implemented (GAP)" : "api absent on this host");
+
     m_mem = std::make_unique<GuestMemory>(m_part, m_cfg.ramBytes);
 
     LoadedImage img = LoadElf64(m_cfg.kernelPath, *m_mem);
-    std::printf("[vmm] kernel: entry=0x%llx load=[0x%llx,0x%llx)\n",
-                (unsigned long long)img.entry,
-                (unsigned long long)img.lowPaddr,
-                (unsigned long long)img.highPaddr);
+    std::printf("[vmm] kernel: entry=0x%llx load=[0x%llx,0x%llx)\n", (unsigned long long)img.entry,
+                (unsigned long long)img.lowPaddr, (unsigned long long)img.highPaddr);
 
     AcpiImage acpi = BuildAcpi(kAcpiGpa, /*lapicCount=*/1);
     m_mem->Write(acpi.baseGpa, acpi.blob.data(), acpi.blob.size());
 
     const uint64_t reservedEnd =
-        Align2M(std::max<uint64_t>(
-            {img.highPaddr, kAcpiGpa + acpi.blob.size(),
-             kMbInfoGpa + 0x10000}));
+        Align2M(std::max<uint64_t>({img.highPaddr, kAcpiGpa + acpi.blob.size(), kMbInfoGpa + 0x10000}));
 
     Mb2Params mp;
     // When the GDB stub is enabled, tell the guest kernel that a debugger
@@ -102,14 +111,14 @@ Vmm::Vmm(VmConfig cfg)
     // would otherwise collide with our exception intercept and wedge or
     // corrupt the boot. The kernel keys off the "debugstub=1" cmdline
     // token (see kernel/core/boot_cmdline.cpp).
-    mp.cmdline     = m_cfg.cmdline;
+    mp.cmdline = m_cfg.cmdline;
     if (m_cfg.gdbPort != 0)
     {
         mp.cmdline += " debugstub=1";
     }
-    mp.ramBytes    = m_cfg.ramBytes;
+    mp.ramBytes = m_cfg.ramBytes;
     mp.reservedEnd = reservedEnd;
-    mp.rsdp        = acpi.rsdp;
+    mp.rsdp = acpi.rsdp;
 
     // Reserve framebuffer region BEFORE building the MB2 mmap so the
     // reserved split in BuildMultiboot2Info sees the FB span and marks
@@ -117,7 +126,7 @@ Vmm::Vmm(VmConfig cfg)
     // precede BuildMultiboot2Info.
     if (!m_cfg.noWindow)
     {
-        uint64_t fbGpa  = m_mem->ReserveFramebuffer(m_cfg.fbW, m_cfg.fbH);
+        uint64_t fbGpa = m_mem->ReserveFramebuffer(m_cfg.fbW, m_cfg.fbH);
         // The framebuffer is carved from the TOP of guest RAM while
         // reservedEnd grows from the bottom (kernel image + ACPI + MB2
         // info). ReserveFramebuffer only checks the region FITS in RAM,
@@ -129,27 +138,22 @@ Vmm::Vmm(VmConfig cfg)
         if (fbGpa < reservedEnd)
         {
             char msg[256];
-            std::snprintf(
-                msg, sizeof(msg),
-                "framebuffer %ux%u (0x%llx bytes) collides with the "
-                "loaded image: fb base 0x%llx < reserved end 0x%llx. "
-                "Increase --mem or lower --res (or pass --no-window).",
-                m_cfg.fbW, m_cfg.fbH,
-                (unsigned long long)m_mem->FramebufferBytes(),
-                (unsigned long long)fbGpa,
-                (unsigned long long)reservedEnd);
+            std::snprintf(msg, sizeof(msg),
+                          "framebuffer %ux%u (0x%llx bytes) collides with the "
+                          "loaded image: fb base 0x%llx < reserved end 0x%llx. "
+                          "Increase --mem or lower --res (or pass --no-window).",
+                          m_cfg.fbW, m_cfg.fbH, (unsigned long long)m_mem->FramebufferBytes(),
+                          (unsigned long long)fbGpa, (unsigned long long)reservedEnd);
             throw std::runtime_error(msg);
         }
-        mp.fbAddr       = fbGpa;
-        mp.fbWidth      = m_cfg.fbW;
-        mp.fbHeight     = m_cfg.fbH;
-        mp.fbPitch      = m_cfg.fbW * 4;
-        mp.fbBpp        = 32;
+        mp.fbAddr = fbGpa;
+        mp.fbWidth = m_cfg.fbW;
+        mp.fbHeight = m_cfg.fbH;
+        mp.fbPitch = m_cfg.fbW * 4;
+        mp.fbBpp = 32;
         std::printf("[vmm] framebuffer: gpa=0x%llx %ux%u 32bpp "
                     "pitch=%u bytes=%llu\n",
-                    (unsigned long long)fbGpa,
-                    m_cfg.fbW, m_cfg.fbH,
-                    m_cfg.fbW * 4,
+                    (unsigned long long)fbGpa, m_cfg.fbW, m_cfg.fbH, m_cfg.fbW * 4,
                     (unsigned long long)m_mem->FramebufferBytes());
     }
 
@@ -159,11 +163,8 @@ Vmm::Vmm(VmConfig cfg)
     // IOAPIC-routed lines inject into the WHP-emulated LAPIC. This
     // is thread-safe (WHvRequestInterrupt may be called off the vCPU
     // thread), so the stdin/timer threads can raise lines directly.
-    m_ioapic.SetInjector(
-        [this](uint32_t vec, uint32_t dest, bool level) {
-            m_part.RequestInterrupt(vec, dest ? dest : kBspApicId,
-                                    level);
-        });
+    m_ioapic.SetInjector([this](uint32_t vec, uint32_t dest, bool level)
+                         { m_part.RequestInterrupt(vec, dest ? dest : kBspApicId, level); });
 
     SetupVcpu(img.entry, kMbInfoGpa);
 
@@ -177,10 +178,8 @@ Vmm::Vmm(VmConfig cfg)
 
     if (m_cfg.gdbPort != 0)
     {
-        m_gdb = std::make_unique<GdbServer>(m_part, *m_mem,
-                                            m_cfg.gdbPort);
-        m_gdb->SetMonitor(
-            [this](const std::string& c) { return Monitor(c); });
+        m_gdb = std::make_unique<GdbServer>(m_part, *m_mem, m_cfg.gdbPort);
+        m_gdb->SetMonitor([this](const std::string& c) { return Monitor(c); });
         // Wire VS Pause / Break-All to a WHP cancellation. The
         // GdbServer watcher thread (started in WaitForConnection)
         // calls this when it sees `\x03` on the gdb socket while the
@@ -198,15 +197,13 @@ Vmm::Vmm(VmConfig cfg)
         {
             throw std::runtime_error("cannot open record file");
         }
-        std::printf("[vmm] recording host inputs -> %s\n",
-                    m_cfg.recordPath.c_str());
+        std::printf("[vmm] recording host inputs -> %s\n", m_cfg.recordPath.c_str());
     }
     else if (!m_cfg.replayPath.empty())
     {
         if (!m_log.OpenReplay(m_cfg.replayPath))
         {
-            throw std::runtime_error(
-                "cannot open/parse replay file");
+            throw std::runtime_error("cannot open/parse replay file");
         }
         m_pit.SetReplay(true);
         std::printf("[vmm] replaying host inputs <- %s "
@@ -286,7 +283,7 @@ void Vmm::SetTrapFlag(bool on)
     m_part.GetRegisters(0, &n, 1, &v);
     if (on)
     {
-        v.Reg64 |= (1ull << 8);  // EFLAGS.TF
+        v.Reg64 |= (1ull << 8); // EFLAGS.TF
     }
     else
     {
@@ -361,13 +358,15 @@ void Vmm::SetupVcpu(uint64_t entry, uint64_t mbInfoGpa)
     WHV_REGISTER_VALUE v[16];
     int i = 0;
 
-    auto reg = [&](WHV_REGISTER_NAME name, uint64_t val) {
+    auto reg = [&](WHV_REGISTER_NAME name, uint64_t val)
+    {
         n[i] = name;
         v[i] = {};
         v[i].Reg64 = val;
         ++i;
     };
-    auto seg = [&](WHV_REGISTER_NAME name, uint16_t sel, bool code) {
+    auto seg = [&](WHV_REGISTER_NAME name, uint16_t sel, bool code)
+    {
         n[i] = name;
         v[i] = {};
         WHV_X64_SEGMENT_REGISTER s = {};
@@ -383,13 +382,13 @@ void Vmm::SetupVcpu(uint64_t entry, uint64_t mbInfoGpa)
         ++i;
     };
 
-    reg(WHvX64RegisterCr0, 0x00000011);  // PE | ET, PG=0
+    reg(WHvX64RegisterCr0, 0x00000011); // PE | ET, PG=0
     reg(WHvX64RegisterCr3, 0);
     reg(WHvX64RegisterCr4, 0);
     reg(WHvX64RegisterEfer, 0);
-    reg(WHvX64RegisterRflags, 0x2);      // reserved bit, IF=0
+    reg(WHvX64RegisterRflags, 0x2); // reserved bit, IF=0
     reg(WHvX64RegisterRip, entry);
-    reg(WHvX64RegisterRsp, 0x7000);      // boot.S installs its own
+    reg(WHvX64RegisterRsp, 0x7000); // boot.S installs its own
     reg(WHvX64RegisterRax, kMultiboot2BootloaderMagic);
     reg(WHvX64RegisterRbx, mbInfoGpa);
     seg(WHvX64RegisterCs, 0x08, true);
@@ -407,8 +406,8 @@ void Vmm::HandleIoPort(const WHV_RUN_VP_EXIT_CONTEXT& exit)
     const auto& io = exit.IoPortAccess;
     const uint16_t port = static_cast<uint16_t>(io.PortNumber);
     const bool isCom1 = m_com1.Handles(port);
-    const bool isPit  = m_pit.Handles(port);
-    const bool isPs2  = (port == 0x60 || port == 0x64);
+    const bool isPit = m_pit.Handles(port);
+    const bool isPs2 = (port == 0x60 || port == 0x64);
 
     uint64_t rax = io.Rax;
     if (io.AccessInfo.IsWrite)
@@ -431,6 +430,13 @@ void Vmm::HandleIoPort(const WHV_RUN_VP_EXIT_CONTEXT& exit)
             m_ps2.Out(port, static_cast<uint8_t>(val));
         }
         // Unclaimed port writes are dropped (no bus decoder).
+        // GAP: no PCI bus model or vPCI device assignment -- 0xCF8/0xCFC is
+        // unclaimed, so reads take the all-ones path below and the guest sees
+        // an empty bus; no ECAM/MCFG, BAR sizing, MSI/MSI-X, and the WHP vPCI
+        // API (ProbeVpciSupport) is never called. Revisit when
+        // tools/vmm/probe-vpci.ps1 passes and a WHvCreateVpciDevice trial
+        // returns S_OK (wiki/tooling/Windows-VMM.md,
+        // wiki/tooling/Hardware-Passthrough.md#route-b).
     }
     else
     {
@@ -442,8 +448,7 @@ void Vmm::HandleIoPort(const WHV_RUN_VP_EXIT_CONTEXT& exit)
         else if (isPit)
         {
             val = m_pit.In(port);
-            if (m_log.mode() == RecMode::Record &&
-                m_pit.TakeCh2ExpireEdge())
+            if (m_log.mode() == RecMode::Record && m_pit.TakeCh2ExpireEdge())
             {
                 m_log.Put(m_trace.total(), EvKind::Pit2Expire, 0);
             }
@@ -453,8 +458,7 @@ void Vmm::HandleIoPort(const WHV_RUN_VP_EXIT_CONTEXT& exit)
             val = m_ps2.In(port);
         }
         const uint32_t bytes = io.AccessInfo.AccessSize;
-        uint64_t mask = (bytes >= 4) ? 0xFFFFFFFFull
-                                     : ((1ull << (bytes * 8)) - 1);
+        uint64_t mask = (bytes >= 4) ? 0xFFFFFFFFull : ((1ull << (bytes * 8)) - 1);
         rax = (rax & ~mask) | (val & mask);
     }
 
@@ -478,35 +482,37 @@ void Vmm::StartHelperThreads()
 
     // Host stdin -> COM1 RX (DeliverSerial logs the byte + raises
     // IRQ4 through the record-aware funnel).
-    m_stdinThread = std::thread([this] {
-        while (!m_stop.load())
+    m_stdinThread = std::thread(
+        [this]
         {
-            int c = std::getchar();
-            if (c == EOF)
+            while (!m_stop.load())
             {
-                break;
+                int c = std::getchar();
+                if (c == EOF)
+                {
+                    break;
+                }
+                DeliverSerial(static_cast<uint8_t>(c));
             }
-            DeliverSerial(static_cast<uint8_t>(c));
-        }
-    });
+        });
 
     // PIT channel-0 periodic IRQ0 — only live if the kernel fell
     // back from the LAPIC timer (g_pit_fallback_active).
-    m_timerThread = std::thread([this] {
-        while (!m_stop.load())
+    m_timerThread = std::thread(
+        [this]
         {
-            uint64_t periodNs = m_pit.Channel0PeriodNs();
-            if (periodNs == 0)
+            while (!m_stop.load())
             {
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(2));
-                continue;
+                uint64_t periodNs = m_pit.Channel0PeriodNs();
+                if (periodNs == 0)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    continue;
+                }
+                std::this_thread::sleep_for(std::chrono::nanoseconds(periodNs));
+                RaiseGuestLine(0); // PIT = ISA IRQ0
             }
-            std::this_thread::sleep_for(
-                std::chrono::nanoseconds(periodNs));
-            RaiseGuestLine(0); // PIT = ISA IRQ0
-        }
-    });
+        });
 
     // Idle watchdog (opt-in via --idle, for headless/CI). A healthy
     // guest idle-HLTs between timer ticks but produces serial output
@@ -517,31 +523,30 @@ void Vmm::StartHelperThreads()
     {
         return;
     }
-    m_watchdogThread = std::thread([this] {
-        const uint64_t idleNs =
-            uint64_t(m_cfg.idleSecs) * 1000000000ull;
-        while (!m_stop.load())
+    m_watchdogThread = std::thread(
+        [this]
         {
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(500));
-            if (HostNanos() - m_lastTxNs.load() > idleNs)
+            const uint64_t idleNs = uint64_t(m_cfg.idleSecs) * 1000000000ull;
+            while (!m_stop.load())
             {
-                std::printf("\n[vmm] COM1 idle %us — breaking run "
-                            "(guest wedged or halted)\n",
-                            m_cfg.idleSecs);
-                std::fflush(stdout);
-                m_stop.store(true);
-                m_part.CancelRun(0);
-                return;
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                if (HostNanos() - m_lastTxNs.load() > idleNs)
+                {
+                    std::printf("\n[vmm] COM1 idle %us — breaking run "
+                                "(guest wedged or halted)\n",
+                                m_cfg.idleSecs);
+                    std::fflush(stdout);
+                    m_stop.store(true);
+                    m_part.CancelRun(0);
+                    return;
+                }
             }
-        }
-    });
+        });
 }
 
 int Vmm::Run()
 {
-    std::printf("[vmm] booting DuetOS guest (1 vCPU, %llu MiB)\n",
-                (unsigned long long)(m_cfg.ramBytes >> 20));
+    std::printf("[vmm] booting DuetOS guest (1 vCPU, %llu MiB)\n", (unsigned long long)(m_cfg.ramBytes >> 20));
     std::fflush(stdout);
 
     // Open the framebuffer window before the vCPU loop so the kernel
@@ -550,22 +555,20 @@ int Vmm::Run()
     if (!m_cfg.noWindow)
     {
         InputSink sink;
-        sink.onKey = [this](uint32_t vk, bool down, bool ext) {
+        sink.onKey = [this](uint32_t vk, bool down, bool ext)
+        {
             auto s = VkToSet1(vk, down, ext);
             if (!s.empty())
             {
                 m_ps2.PushKey(s.data(), s.size());
             }
         };
-        sink.onMouse = [this](int dx, int dy, uint32_t btn, int wheel) {
+        sink.onMouse = [this](int dx, int dy, uint32_t btn, int wheel)
+        {
             auto p = MousePacket(dx, dy, btn, wheel, /*intelliMouse=*/false);
             m_ps2.PushAux(p.data(), p.size());
         };
-        m_window.Start(m_mem->FramebufferHost(),
-                       m_cfg.fbW * 4,
-                       m_cfg.fbW, m_cfg.fbH,
-                       "DuetOS - booting",
-                       sink,
+        m_window.Start(m_mem->FramebufferHost(), m_cfg.fbW * 4, m_cfg.fbW, m_cfg.fbH, "DuetOS - booting", sink,
                        [this] { m_stop.store(true); });
     }
 
@@ -605,12 +608,11 @@ int Vmm::Run()
         ApplyResume(m_gdb->ServeStopped(5));
     }
 
-    auto dumpFatal = [&] {
+    auto dumpFatal = [&]
+    {
         std::string t;
         DumpTrace(t);
-        std::printf("[vmm] exit-trace (last <= %u exits):\n%s",
-                    ExitTrace::kCap,
-                    t.empty() ? "  (none)\n" : t.c_str());
+        std::printf("[vmm] exit-trace (last <= %u exits):\n%s", ExitTrace::kCap, t.empty() ? "  (none)\n" : t.c_str());
         std::fflush(stdout);
     };
 
@@ -647,10 +649,8 @@ int Vmm::Run()
                 haltSpins = 0;
                 break;
             }
-            std::printf("\n[vmm] unhandled MMIO @ 0x%llx rip=%s\n",
-                        (unsigned long long)exit.MemoryAccess.Gpa,
-                        m_symbols.Symbolize(exit.VpContext.Rip)
-                            .c_str());
+            std::printf("\n[vmm] unhandled MMIO @ 0x%llx rip=%s\n", (unsigned long long)exit.MemoryAccess.Gpa,
+                        m_symbols.Symbolize(exit.VpContext.Rip).c_str());
             dumpFatal();
             return 1;
 
@@ -661,8 +661,7 @@ int Vmm::Run()
             // idle watchdog can fire instead of pinning a core.
             if (++haltSpins > 4096)
             {
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(1));
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             break;
 
@@ -687,9 +686,7 @@ int Vmm::Run()
             {
                 std::printf("\n[vmm] exception %u with no debugger "
                             "rip=%s\n",
-                            et,
-                            m_symbols.Symbolize(exit.VpContext.Rip)
-                                .c_str());
+                            et, m_symbols.Symbolize(exit.VpContext.Rip).c_str());
                 dumpFatal();
                 return 1;
             }
@@ -754,10 +751,8 @@ int Vmm::Run()
             return m_stop.load() ? 0 : 1;
 
         default:
-            std::printf("\n[vmm] unexpected exit %d rip=%s\n",
-                        (int)exit.ExitReason,
-                        m_symbols.Symbolize(exit.VpContext.Rip)
-                            .c_str());
+            std::printf("\n[vmm] unexpected exit %d rip=%s\n", (int)exit.ExitReason,
+                        m_symbols.Symbolize(exit.VpContext.Rip).c_str());
             dumpFatal();
             return 1;
         }

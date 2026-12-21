@@ -156,6 +156,76 @@ u8 ScoUsbAltSetting(u32 links, bool sixteen_bit, bool transparent)
     return kAlt16[links];
 }
 
+void ScoIsochReassembler::Reset()
+{
+    have_ = 0u;
+    want_ = 0u;
+    dropped_ = 0u;
+}
+
+void ScoIsochReassembler::Feed(const u8* bytes, u32 len, PacketFn on_pkt, void* ctx)
+{
+    if (bytes == nullptr || len == 0u)
+        return;
+    u32 pos = 0u;
+    while (pos < len)
+    {
+        if (have_ < kScoHeaderBytes)
+        {
+            buf_[have_++] = bytes[pos++];
+            if (have_ < kScoHeaderBytes)
+                continue;
+            const u16 hf = Get16(buf_);
+            if ((hf >> 14u) != 0u)
+            {
+                // RFU bits non-zero: drop leading byte and shift to resync.
+                ++dropped_;
+                buf_[0] = buf_[1];
+                buf_[1] = buf_[2];
+                have_ = 2u;
+                continue;
+            }
+            want_ = kScoHeaderBytes + static_cast<u32>(buf_[2]);
+            if (want_ == kScoHeaderBytes)
+            {
+                if (on_pkt != nullptr)
+                    on_pkt(ctx, buf_, kScoHeaderBytes);
+                have_ = 0u;
+                want_ = 0u;
+            }
+            continue;
+        }
+        const u32 need = want_ - have_;
+        const u32 avail = len - pos;
+        const u32 take = (avail < need) ? avail : need;
+        for (u32 i = 0u; i < take; ++i)
+            buf_[have_ + i] = bytes[pos + i];
+        have_ += take;
+        pos += take;
+        if (have_ == want_)
+        {
+            if (on_pkt != nullptr)
+                on_pkt(ctx, buf_, want_);
+            have_ = 0u;
+            want_ = 0u;
+        }
+    }
+}
+
+u32 ScoIsochSegment(const u8* sco_pkt, u32 len, u32 isoch_mps, u32 offset, u8* out, u32 cap)
+{
+    if (sco_pkt == nullptr || out == nullptr || isoch_mps == 0u || cap == 0u || offset >= len)
+        return 0u;
+    u32 n = len - offset;
+    if (n > isoch_mps)
+        n = isoch_mps;
+    if (n > cap)
+        n = cap;
+    for (u32 i = 0u; i < n; ++i)
+        out[i] = sco_pkt[offset + i];
+    return n;
+}
+
 void ScoManager::Init(const ScoHost& host, const ScoParams& params)
 {
     host_ = host;
@@ -316,6 +386,22 @@ bool ScoManager::HandleData(const u8* pkt, u32 len)
     if (host_.audio != nullptr && d.len > 0u)
         host_.audio(host_.ctx, d.handle, d.data, d.len, d.status);
     return true;
+}
+
+bool ScoManager::SendAudio(u16 handle, const u8* data, u32 len)
+{
+    if (host_.send_sco == nullptr || data == nullptr || len == 0u || len > kScoMaxPayload)
+        return false;
+    const ScoLink* l = Find(handle);
+    if (l == nullptr)
+        return false;
+    if (l->tx_packet_len != 0u && len > l->tx_packet_len)
+        return false;
+    u8 pkt[kScoHeaderBytes + kScoMaxPayload];
+    const u32 n = ScoEncodeData(pkt, static_cast<u32>(sizeof(pkt)), handle, data, len);
+    if (n == 0u)
+        return false;
+    return host_.send_sco(host_.ctx, pkt, n);
 }
 
 } // namespace duetos::net::bluetooth

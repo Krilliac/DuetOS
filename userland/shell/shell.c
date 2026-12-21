@@ -27,6 +27,7 @@
  */
 
 #ifndef DUET_SHELL_HOST_TEST
+#include "duet/pty.h"
 #include "duet/syscall.h"
 #include "string.h"
 #include "unistd.h"
@@ -34,6 +35,9 @@
 
 #define DUET_SHELL_MAX_STAGES 8
 #define DUET_SHELL_ERR_AGAIN (-11L)
+#define DUET_SHELL_SPAWN_NOT_FOUND (-1L)
+#define DUET_SHELL_SPAWN_TOO_LONG (-2L)
+#define DUET_SHELL_SPAWN_BAD_QUOTE (-3L)
 
 typedef enum duet_shell_attach_kind
 {
@@ -85,6 +89,7 @@ typedef struct duet_shell_session
     duet_shell_winsize_t winsize;
     char line[256];
     size_t pos;
+    int line_overflow;
     int prev_cr;
     int esc_state;
     int exited;
@@ -420,11 +425,25 @@ static int build_joined_path(char* dst, size_t cap, const char* prefix, const ch
 static int build_stage_cmdline(char* dst, size_t cap, const char* resolved_path, const char* args_tail)
 {
     size_t w = 0;
+    const int need_quote = str_has_char(resolved_path, ' ') || str_has_char(resolved_path, '\t');
+    const char quote_ch = str_has_char(resolved_path, '"') ? '\'' : '"';
+    if (need_quote)
+    {
+        if (w + 1 >= cap)
+            return 0;
+        dst[w++] = quote_ch;
+    }
     for (size_t i = 0; resolved_path[i] != '\0'; ++i)
     {
         if (w + 1 >= cap)
             return 0;
         dst[w++] = resolved_path[i];
+    }
+    if (need_quote)
+    {
+        if (w + 1 >= cap)
+            return 0;
+        dst[w++] = quote_ch;
     }
     if (args_tail != NULL && args_tail[0] != '\0')
     {
@@ -442,27 +461,69 @@ static int build_stage_cmdline(char* dst, size_t cap, const char* resolved_path,
     return 1;
 }
 
-static int token_eq(const char* tok, size_t len, const char* lit)
+/* Scan one command token from `*pp` into `out[cap]` (NUL-terminated).
+ * Supports a single whole-token `'...'` or `"..."` quote so paths with
+ * whitespace can be invoked while keeping `args_tail` intact. Rejects
+ * unterminated, empty, or glued quotes (`"/bin/x"y` or `a"b"`) with
+ * `DUET_SHELL_SPAWN_BAD_QUOTE`, and tokens >= `cap` bytes with
+ * `DUET_SHELL_SPAWN_TOO_LONG`. Returns 1 on success, 0 at end of input. */
+static long next_cmd_token(const char** pp, char* out, size_t cap)
 {
-    size_t i = 0;
-    while (lit[i] != '\0')
+    const char* p = *pp;
+    while (*p == ' ' || *p == '\t')
+        ++p;
+    if (*p == '\0')
     {
-        if (i >= len || tok[i] != lit[i])
-            return 0;
-        ++i;
+        *pp = p;
+        return 0L;
     }
-    return i == len;
+    size_t w = 0u;
+    if (*p == '"' || *p == '\'')
+    {
+        const char q = *p++;
+        while (*p != '\0' && *p != q)
+        {
+            if (w + 1u >= cap)
+                return DUET_SHELL_SPAWN_TOO_LONG;
+            out[w++] = *p++;
+        }
+        if (*p != q)
+            return DUET_SHELL_SPAWN_BAD_QUOTE;
+        ++p;
+        if (*p != '\0' && *p != ' ' && *p != '\t')
+            return DUET_SHELL_SPAWN_BAD_QUOTE;
+        if (w == 0u)
+            return DUET_SHELL_SPAWN_BAD_QUOTE;
+        out[w] = '\0';
+        *pp = p;
+        return 1L;
+    }
+    while (*p != '\0' && *p != ' ' && *p != '\t')
+    {
+        if (*p == '"' || *p == '\'')
+            return DUET_SHELL_SPAWN_BAD_QUOTE;
+        if (w + 1u >= cap)
+            return DUET_SHELL_SPAWN_TOO_LONG;
+        out[w++] = *p++;
+    }
+    out[w] = '\0';
+    *pp = p;
+    return 1L;
 }
 
 static long try_spawn_joined(const char* prefix, const char* body, const char* suffix, const char* args_tail,
-                             unsigned long extra_flags, const duet_spawn_stdio_t* stdio, unsigned long* out_proc_handle)
+                             unsigned long extra_flags, const duet_spawn_stdio_t* stdio, unsigned long* out_proc_handle,
+                             int* out_too_long)
 {
     char candidate[160];
     char cmdline[256];
-    if (!build_joined_path(candidate, sizeof(candidate), prefix, body, suffix))
-        return -1;
-    if (!build_stage_cmdline(cmdline, sizeof(cmdline), candidate, args_tail))
-        return -1;
+    if (!build_joined_path(candidate, sizeof(candidate), prefix, body, suffix) ||
+        !build_stage_cmdline(cmdline, sizeof(cmdline), candidate, args_tail))
+    {
+        if (out_too_long != NULL)
+            *out_too_long = 1;
+        return DUET_SHELL_SPAWN_TOO_LONG;
+    }
     unsigned long ph = 0;
     long pid = duet_spawn_ex(candidate, DUET_SPAWN_FLAG_LEAST_PRIV | extra_flags, stdio, cmdline, &ph);
     if (pid > 0)
@@ -478,41 +539,32 @@ static long spawn_external_stage(const char* stage, const duet_spawn_stdio_t* st
                                  char* err_tok, size_t err_cap)
 {
     const char* p = stage;
-    while (*p == ' ' || *p == '\t')
-        ++p;
-
-    const char* tok_start = p;
-    while (*p != '\0' && *p != ' ' && *p != '\t')
-        ++p;
-    size_t tok_len = (size_t)(p - tok_start);
-
-    /* Optional compatibility prefixes matching kernel shell `linuxexec` / `peexec`. */
-    unsigned long extra_flags = 0;
-    const int is_linuxexec = token_eq(tok_start, tok_len, "linuxexec");
-    if (is_linuxexec || token_eq(tok_start, tok_len, "peexec"))
-    {
-        if (is_linuxexec)
-            extra_flags |= DUET_SPAWN_FLAG_LINUX_ABI;
-        while (*p == ' ' || *p == '\t')
-            ++p;
-        tok_start = p;
-        while (*p != '\0' && *p != ' ' && *p != '\t')
-            ++p;
-        tok_len = (size_t)(p - tok_start);
-    }
-
-    if (tok_len == 0 || tok_len >= 128u)
+    char cmd_tok[128];
+    long tok_rc = next_cmd_token(&p, cmd_tok, sizeof(cmd_tok));
+    if (tok_rc <= 0L)
     {
         if (err_cap > 0)
             err_tok[0] = '\0';
-        return -1;
+        return (tok_rc == 0L) ? DUET_SHELL_SPAWN_NOT_FOUND : tok_rc;
     }
 
-    char cmd_tok[128];
-    for (size_t i = 0; i < tok_len; ++i)
-        cmd_tok[i] = tok_start[i];
-    cmd_tok[tok_len] = '\0';
+    /* Optional compatibility prefixes matching kernel shell `linuxexec` / `peexec`. */
+    unsigned long extra_flags = 0;
+    const int is_linuxexec = (strcmp(cmd_tok, "linuxexec") == 0);
+    if (is_linuxexec || strcmp(cmd_tok, "peexec") == 0)
+    {
+        if (is_linuxexec)
+            extra_flags |= DUET_SPAWN_FLAG_LINUX_ABI;
+        tok_rc = next_cmd_token(&p, cmd_tok, sizeof(cmd_tok));
+        if (tok_rc <= 0L)
+        {
+            if (err_cap > 0)
+                err_tok[0] = '\0';
+            return (tok_rc == 0L) ? DUET_SHELL_SPAWN_NOT_FOUND : tok_rc;
+        }
+    }
 
+    const size_t tok_len = strlen(cmd_tok);
     if (err_cap > 0)
     {
         size_t copy_n = (tok_len + 1 < err_cap) ? tok_len : (err_cap - 1);
@@ -525,47 +577,51 @@ static long spawn_external_stage(const char* stage, const duet_spawn_stdio_t* st
         ++p;
     const char* args_tail = p;
     const int has_dot = str_has_char(cmd_tok, '.');
+    int too_long = 0;
 
     if (str_has_char(cmd_tok, '/'))
     {
         const char* lead = (cmd_tok[0] == '/') ? "" : "/";
-        long pid = try_spawn_joined(lead, cmd_tok, "", args_tail, extra_flags, stdio, out_proc_handle);
+        long pid = try_spawn_joined(lead, cmd_tok, "", args_tail, extra_flags, stdio, out_proc_handle, &too_long);
         if (pid > 0)
             return pid;
         if (!has_dot)
         {
-            pid = try_spawn_joined(lead, cmd_tok, ".exe", args_tail, extra_flags, stdio, out_proc_handle);
+            pid = try_spawn_joined(lead, cmd_tok, ".exe", args_tail, extra_flags, stdio, out_proc_handle, &too_long);
             if (pid > 0)
                 return pid;
-            pid = try_spawn_joined(lead, cmd_tok, ".elf", args_tail, extra_flags, stdio, out_proc_handle);
+            pid = try_spawn_joined(lead, cmd_tok, ".elf", args_tail, extra_flags, stdio, out_proc_handle, &too_long);
             if (pid > 0)
                 return pid;
         }
-        return -1;
+        return too_long ? DUET_SHELL_SPAWN_TOO_LONG : DUET_SHELL_SPAWN_NOT_FOUND;
     }
 
-    long pid = try_spawn_joined("/bin/", cmd_tok, "", args_tail, extra_flags, stdio, out_proc_handle);
+    long pid = try_spawn_joined("/bin/", cmd_tok, "", args_tail, extra_flags, stdio, out_proc_handle, &too_long);
     if (pid > 0)
         return pid;
     if (!has_dot)
     {
-        pid = try_spawn_joined("/bin/", cmd_tok, ".exe", args_tail, extra_flags, stdio, out_proc_handle);
+        pid = try_spawn_joined("/bin/", cmd_tok, ".exe", args_tail, extra_flags, stdio, out_proc_handle, &too_long);
         if (pid > 0)
             return pid;
-        pid = try_spawn_joined("/bin/", cmd_tok, ".elf", args_tail, extra_flags, stdio, out_proc_handle);
+        pid = try_spawn_joined("/bin/", cmd_tok, ".elf", args_tail, extra_flags, stdio, out_proc_handle, &too_long);
         if (pid > 0)
             return pid;
     }
-    pid = try_spawn_joined("/disk/0/", cmd_tok, "", args_tail, extra_flags, stdio, out_proc_handle);
+    pid = try_spawn_joined("/disk/0/", cmd_tok, "", args_tail, extra_flags, stdio, out_proc_handle, &too_long);
     if (pid > 0)
         return pid;
     if (!has_dot)
     {
-        pid = try_spawn_joined("/disk/0/", cmd_tok, ".exe", args_tail, extra_flags, stdio, out_proc_handle);
+        pid = try_spawn_joined("/disk/0/", cmd_tok, ".exe", args_tail, extra_flags, stdio, out_proc_handle, &too_long);
         if (pid > 0)
             return pid;
     }
-    return try_spawn_joined("/disk/0/bin/", cmd_tok, "", args_tail, extra_flags, stdio, out_proc_handle);
+    pid = try_spawn_joined("/disk/0/bin/", cmd_tok, "", args_tail, extra_flags, stdio, out_proc_handle, &too_long);
+    if (pid > 0)
+        return pid;
+    return too_long ? DUET_SHELL_SPAWN_TOO_LONG : DUET_SHELL_SPAWN_NOT_FOUND;
 }
 
 static void reap_and_close_children(unsigned long* proc_handles, int proc_count)
@@ -591,9 +647,11 @@ static int dispatch(const duet_shell_session_t* session, const char* raw_line)
     char work[256];
     size_t raw_len = strlen(raw_line);
     if (raw_len >= sizeof(work))
-        raw_len = sizeof(work) - 1;
-    memcpy(work, raw_line, raw_len);
-    work[raw_len] = '\0';
+    {
+        put_str(session, "error: line too long; not run\n");
+        return 0;
+    }
+    memcpy(work, raw_line, raw_len + 1u);
 
     char* stages[DUET_SHELL_MAX_STAGES];
     int has_pipe = 0;
@@ -679,7 +737,19 @@ static int dispatch(const duet_shell_session_t* session, const char* raw_line)
             if (next_read != 0)
                 (void)duet_handle_close(next_read);
             reap_and_close_children(proc_handles, proc_count);
-            if (!has_pipe && stage_count == 1)
+            if (pid == DUET_SHELL_SPAWN_TOO_LONG)
+            {
+                put_str(session, "command line too long: ");
+                put_str(session, failed_tok[0] != '\0' ? failed_tok : stages[i]);
+                put_str(session, "\n");
+            }
+            else if (pid == DUET_SHELL_SPAWN_BAD_QUOTE)
+            {
+                put_str(session, "syntax error: bad quoting: ");
+                put_str(session, stages[i]);
+                put_str(session, "\n");
+            }
+            else if (!has_pipe && stage_count == 1)
             {
                 put_str(session, "unknown command: ");
                 put_str(session, raw_line);
@@ -710,6 +780,41 @@ static int is_valid_utf8_byte(unsigned char uc)
 {
     /* RFC 3629: continuation bytes 0x80..0xBF, lead bytes 0xC2..0xF4. */
     return (uc >= 0x80u && uc <= 0xBFu) || (uc >= 0xC2u && uc <= 0xF4u);
+}
+
+// GAP: one display column per codepoint (no wcwidth table: East-Asian wide
+// glyphs and combining marks mis-erase) -- revisit when the shell gains one.
+/* Pop the last UTF-8 codepoint from the line buffer and, when the shell owns
+ * echo, erase its single display column. A trailing run of 1-3 continuation
+ * bytes (10xxxxxx) is popped together with the byte before it only when that
+ * byte is an RFC 3629 lead byte whose encoded length matches the run exactly;
+ * anything else (stray continuation byte, truncated or over-long run) pops one
+ * byte. Returns 1 when a byte/codepoint was removed, 0 when the buffer was
+ * already empty. Shared by Backspace, Ctrl-U and Ctrl-W so all three agree on
+ * what one erase means. */
+static int line_pop_codepoint(duet_shell_session_t* s)
+{
+    if (s->pos == 0u)
+        return 0;
+    size_t start = s->pos - 1u;
+    size_t lead = start;
+    while (lead > 0u && s->pos - lead < 4u && (((unsigned char)s->line[lead]) & 0xC0u) == 0x80u)
+        --lead;
+    if (lead != start)
+    {
+        const unsigned char lb = (unsigned char)s->line[lead];
+        const size_t run = s->pos - 1u - lead;
+        const size_t want = (lb >= 0xF0u && lb <= 0xF4u)   ? 3u
+                            : (lb >= 0xE0u && lb <= 0xEFu) ? 2u
+                            : (lb >= 0xC2u && lb <= 0xDFu) ? 1u
+                                                           : 0u;
+        if (want != 0u && run == want)
+            start = lead;
+    }
+    s->pos = start;
+    if (s->local_echo)
+        put_str(s, "\b \b");
+    return 1;
 }
 
 static int str_starts_with(const char* s, const char* prefix)
@@ -1072,6 +1177,16 @@ static int duet_shell_session_poll_once(duet_shell_session_t* s)
              * double-echo when the PTY line discipline already echoed it). */
             if (s->local_echo)
                 put_str(s, "\n");
+            if (s->line_overflow)
+            {
+                s->line_overflow = 0;
+                s->pos = 0u;
+                put_str(s, "error: line too long (max ");
+                put_int(s, (int)(sizeof(s->line) - 1u));
+                put_str(s, " bytes); not run\n");
+                put_str(s, "duet$ ");
+                continue;
+            }
             s->line[s->pos] = '\0';
             int rc = dispatch(s, s->line);
             s->pos = 0u;
@@ -1086,49 +1201,38 @@ static int duet_shell_session_poll_once(duet_shell_session_t* s)
         else if (c == '\x7F' || c == '\b')
         {
             s->prev_cr = 0;
-            if (s->pos > 0u)
-            {
-                /* Pop full UTF-8 codepoint (continuation bytes 0x80..0xBF + lead byte). */
-                while (s->pos > 1u && (((unsigned char)s->line[s->pos - 1u]) & 0xC0u) == 0x80u)
-                    --s->pos;
-                --s->pos;
-                /* Visual erase: backspace, space, backspace. */
-                if (s->local_echo)
-                    put_str(s, "\b \b");
-            }
+            if (line_pop_codepoint(s) && s->local_echo)
+                s->line_overflow = 0;
         }
         else if (c == '\x15')
         {
-            /* Ctrl-U (VKILL): erase entire current input line. */
+            /* Ctrl-U (VKILL): erase entire current input line, one codepoint
+             * (= one display column) at a time. */
             s->prev_cr = 0;
-            while (s->pos > 0u)
+            s->line_overflow = 0;
+            while (line_pop_codepoint(s))
             {
-                --s->pos;
-                if (s->local_echo)
-                    put_str(s, "\b \b");
             }
         }
         else if (c == '\x17')
         {
-            /* Ctrl-W (VWERASE): erase trailing whitespace then previous word. */
+            /* Ctrl-W (VWERASE): erase trailing whitespace then previous word,
+             * codepoint by codepoint. Continuation bytes are never ' '/'\t',
+             * so each word-loop step pops a whole codepoint. */
             s->prev_cr = 0;
+            int erased = 0;
             while (s->pos > 0u && (s->line[s->pos - 1u] == ' ' || s->line[s->pos - 1u] == '\t'))
-            {
-                --s->pos;
-                if (s->local_echo)
-                    put_str(s, "\b \b");
-            }
+                erased |= line_pop_codepoint(s);
             while (s->pos > 0u && s->line[s->pos - 1u] != ' ' && s->line[s->pos - 1u] != '\t')
-            {
-                --s->pos;
-                if (s->local_echo)
-                    put_str(s, "\b \b");
-            }
+                erased |= line_pop_codepoint(s);
+            if (erased && s->local_echo)
+                s->line_overflow = 0;
         }
         else if (c == '\x03')
         {
             /* Ctrl-C (VINTR): cancel current line and show a fresh prompt. */
             s->prev_cr = 0;
+            s->line_overflow = 0;
             s->pos = 0u;
             if (s->local_echo)
                 put_str(s, "^C\n");
@@ -1167,16 +1271,32 @@ static int duet_shell_session_poll_once(duet_shell_session_t* s)
                 if (s->local_echo)
                     write_sink(s, 0, &c, 1u);
             }
+            else
+            {
+                s->line_overflow = 1;
+            }
         }
         else
         {
             /* Ignore stray non-printable control bytes. */
             s->prev_cr = 0;
         }
-        /* Buffer full — drop the byte silently. A real shell
-         * would beep; we don't have an audible alert tier. */
     }
     return 1;
+}
+
+static inline const char* duet_shell_find_env_value(const char* const* envp, const char* key)
+{
+    if (envp == NULL || key == NULL || key[0] == '\0')
+        return NULL;
+    const size_t key_len = strlen(key);
+    for (size_t i = 0u; envp[i] != NULL; ++i)
+    {
+        const char* entry = envp[i];
+        if (str_starts_with(entry, key) && entry[key_len] == '=')
+            return entry + key_len + 1u;
+    }
+    return NULL;
 }
 
 static int duet_shell_run_with_args(int argc, const char* const* argv, const char* duet_pts_env,
@@ -1215,24 +1335,69 @@ static long native_open_pts(void* ctx, unsigned int pts_index, int* out_pty_echo
     char path[32];
     if (!duet_shell_format_pts_path(pts_index, path, sizeof(path)))
         return -1L;
-    if (out_pty_echo_enabled != NULL)
-        *out_pty_echo_enabled = 0;
-    size_t len = strlen(path);
-    long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long)DUET_SYS_FILE_OPEN), "D"(path), "S"((long)len)
-                     : "memory", "rcx", "r11");
-    if (rv <= 0L)
+    const unsigned long h = duet_file_open(path);
+    if (h == 0UL)
         return -1L;
-    return rv;
+    if (out_pty_echo_enabled != NULL)
+    {
+        duet_termios_t tio;
+        if (duet_pty_ioctl(h, DUET_TCGETS, &tio, sizeof(tio)) == 0)
+            *out_pty_echo_enabled = ((tio.lflag & DUET_PTY_ECHO) != 0U) ? 1 : 0;
+        else
+            *out_pty_echo_enabled = 0;
+    }
+    return (long)h;
+}
+
+static int native_configure_pty(void* ctx, long handle, int want_raw_no_echo, int* out_pty_echo_enabled)
+{
+    (void)ctx;
+    if (handle <= 0L)
+        return -1;
+    duet_termios_t tio;
+    if (duet_pty_ioctl((unsigned long)handle, DUET_TCGETS, &tio, sizeof(tio)) != 0)
+        return -1;
+    if (want_raw_no_echo)
+        tio.lflag &= ~(DUET_PTY_ICANON | DUET_PTY_ECHO);
+    else
+        tio.lflag |= DUET_PTY_ECHO;
+    if (duet_pty_ioctl((unsigned long)handle, DUET_TCSETS, &tio, sizeof(tio)) != 0)
+        return -1;
+    if (out_pty_echo_enabled != NULL)
+        *out_pty_echo_enabled = ((tio.lflag & DUET_PTY_ECHO) != 0U) ? 1 : 0;
+    return 0;
+}
+
+static int native_get_winsize(void* ctx, long handle, duet_shell_winsize_t* out_ws)
+{
+    (void)ctx;
+    if (handle <= 0L || out_ws == NULL)
+        return -1;
+    duet_winsize_t ws;
+    if (duet_pty_ioctl((unsigned long)handle, DUET_TIOCGWINSZ, &ws, sizeof(ws)) != 0)
+        return -1;
+    out_ws->rows = ws.ws_row;
+    out_ws->cols = ws.ws_col;
+    out_ws->xpixel = ws.ws_xpixel;
+    out_ws->ypixel = ws.ws_ypixel;
+    return 0;
 }
 
 static long native_read_fn(void* ctx, long handle, void* buf, size_t len)
 {
     (void)ctx;
     if (handle > 0L)
-        return duet_handle_read((unsigned long)handle, buf, len);
+    {
+        const long n = duet_handle_read((unsigned long)handle, buf, len);
+        if (n >= 0L)
+            return n;
+        const unsigned mask = duet_pty_poll((unsigned long)handle);
+        if ((mask & DUET_PTY_POLLIN) != 0U)
+            return duet_handle_read((unsigned long)handle, buf, len);
+        if ((mask & (DUET_PTY_POLLHUP | DUET_PTY_POLLERR)) != 0U)
+            return 0L;
+        return DUET_SHELL_ERR_AGAIN;
+    }
     return (long)read(STDIN_FILENO, buf, len);
 }
 
@@ -1240,7 +1405,19 @@ static long native_write_fn(void* ctx, long handle, const void* buf, size_t len)
 {
     (void)ctx;
     if (handle > 0L)
-        return duet_handle_write((unsigned long)handle, buf, len);
+    {
+        for (int tries = 0; tries < 256; ++tries)
+        {
+            const long n = duet_handle_write((unsigned long)handle, buf, len);
+            if (n != 0L)
+                return n;
+            const unsigned mask = duet_pty_poll((unsigned long)handle);
+            if ((mask & (DUET_PTY_POLLHUP | DUET_PTY_POLLERR)) != 0U)
+                return -1L;
+            duet_sleep_ms(1UL);
+        }
+        return 0L;
+    }
     return (long)write(STDOUT_FILENO, buf, len);
 }
 
@@ -1264,18 +1441,19 @@ static void native_sleep_ms_fn(void* ctx, unsigned long ms)
     duet_sleep_ms(ms);
 }
 
-int main(void)
+int main(int argc, char** argv, char** envp)
 {
     duet_shell_io_ops_t ops;
     ops.ctx = NULL;
     ops.open_pts = native_open_pts;
-    ops.configure_pty = NULL;
-    ops.get_winsize = NULL;
+    ops.configure_pty = native_configure_pty;
+    ops.get_winsize = native_get_winsize;
     ops.read_fn = native_read_fn;
     ops.write_fn = native_write_fn;
     ops.close_fn = native_close_fn;
     ops.getpid_fn = native_getpid_fn;
     ops.sleep_ms_fn = native_sleep_ms_fn;
-    return duet_shell_run_with_args(0, NULL, NULL, &ops);
+    const char* duet_pts_env = duet_shell_find_env_value((const char* const*)envp, "DUET_PTS");
+    return duet_shell_run_with_args(argc, (const char* const*)argv, duet_pts_env, &ops);
 }
 #endif

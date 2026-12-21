@@ -39,6 +39,7 @@ typedef unsigned short wchar_t16;
 #define STG_E_INSUFFICIENTMEMORY 0x80030008u
 #define STG_E_INVALIDPOINTER 0x80030009u
 #define STG_E_SEEKERROR 0x80030019u
+#define STG_E_WRITEFAULT 0x8003001Du
 #define STG_E_FILEALREADYEXISTS 0x80030050u
 #define STG_E_INVALIDPARAMETER 0x80030057u
 #define STG_E_INVALIDHEADER 0x800300FBu
@@ -231,6 +232,47 @@ static void ole_sys_file_close(long long fd)
     long long discard;
     __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)22) /* SYS_FILE_CLOSE */, "D"(fd) : "memory");
     (void)discard;
+}
+
+static long long ole_sys_file_truncate(long long fd, long long size)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)232) /* SYS_FILE_TRUNCATE */, "D"(fd), "S"(size)
+                     : "memory");
+    return rv;
+}
+
+static long long ole_sys_file_unlink(const char* path)
+{
+    size_t len = 0;
+    while (path[len])
+        ++len;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)143) /* SYS_FILE_UNLINK */, "D"((long long)path), "S"((long long)len)
+                     : "memory");
+    return rv;
+}
+
+static long long ole_sys_file_rename(const char* src, const char* dst)
+{
+    size_t slen = 0;
+    while (src[slen])
+        ++slen;
+    size_t dlen = 0;
+    while (dst[dlen])
+        ++dlen;
+    long long rv;
+    register long long r10_dlen __asm__("r10") = (long long)dlen;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)144) /* SYS_FILE_RENAME */, "D"((long long)src), "S"((long long)slen),
+                       "d"((long long)dst), "r"(r10_dlen)
+                     : "memory");
+    return rv;
 }
 
 #endif /* DUETOS_OLE32_HOST_TEST */
@@ -2255,6 +2297,24 @@ static void cfb_doc_release(CfbDoc* doc)
     }
 }
 
+static uint32_t g_ole_tmp_seq = 1u;
+
+static int cfb_count_nodes(CfbNode* n, uint32_t* count)
+{
+    if (!n)
+        return 1;
+    if (*count >= 65536u)
+        return 0;
+    n->dir_id = CFB_NOSTREAM;
+    ++(*count);
+    for (CfbNode* ch = n->first_child; ch; ch = ch->next_sibling)
+    {
+        if (!cfb_count_nodes(ch, count))
+            return 0;
+    }
+    return 1;
+}
+
 static void cfb_collect_nodes(CfbNode* n, CfbNode** list, uint32_t* count, uint32_t cap)
 {
     if (!n || *count >= cap)
@@ -2263,6 +2323,84 @@ static void cfb_collect_nodes(CfbNode* n, CfbNode** list, uint32_t* count, uint3
     list[(*count)++] = n;
     for (CfbNode* ch = n->first_child; ch; ch = ch->next_sibling)
         cfb_collect_nodes(ch, list, count, cap);
+}
+
+static int ole_file_write_all(long long fd, const uint8_t* img, size_t total_bytes)
+{
+    size_t off = 0;
+    while (off < total_bytes)
+    {
+        const size_t chunk = (total_bytes - off > 4096u) ? 4096u : (total_bytes - off);
+        long long w = ole_sys_file_write(fd, img + off, chunk);
+        if (w <= 0)
+            return 0;
+        off += (size_t)w;
+    }
+    return 1;
+}
+
+static HRESULT ole_persist_file_atomic(const char* file_path, const uint8_t* img, size_t total_bytes)
+{
+    size_t plen = 0;
+    while (file_path[plen] != '\0')
+        ++plen;
+    if (plen == 0u)
+        return STG_E_INVALIDNAME;
+
+    /* Stage to a sibling temporary file and atomically replace via SYS_FILE_RENAME
+     * so an existing file is preserved intact if creation or writing fails. */
+    if (plen + 16u < 256u)
+    {
+        static const char kHex[] = "0123456789abcdef";
+        char tmp_path[256];
+        for (size_t i = 0; i < plen; ++i)
+            tmp_path[i] = file_path[i];
+        const uint32_t seq = g_ole_tmp_seq++;
+        tmp_path[plen + 0u] = '.';
+        tmp_path[plen + 1u] = 't';
+        tmp_path[plen + 2u] = 'm';
+        tmp_path[plen + 3u] = 'p';
+        tmp_path[plen + 4u] = '.';
+        for (int b = 0; b < 8; ++b)
+            tmp_path[plen + 5u + (size_t)b] = kHex[(seq >> ((7 - b) * 4)) & 0xFu];
+        tmp_path[plen + 13u] = '\0';
+
+        (void)ole_sys_file_unlink(tmp_path);
+        long long fd = ole_sys_file_create(tmp_path);
+        if (fd < 0)
+            return STG_E_WRITEFAULT;
+        const int wrote_ok = ole_file_write_all(fd, img, total_bytes);
+        ole_sys_file_close(fd);
+        if (!wrote_ok)
+        {
+            (void)ole_sys_file_unlink(tmp_path);
+            return STG_E_WRITEFAULT;
+        }
+        if (ole_sys_file_rename(tmp_path, file_path) != 0)
+        {
+            (void)ole_sys_file_unlink(tmp_path);
+            return STG_E_WRITEFAULT;
+        }
+        return S_OK;
+    }
+
+    /* Fallback when file_path is too close to the 255-byte kernel cap for a
+     * sibling temp suffix: create new or open+truncate in place, checking every step. */
+    long long fd = ole_sys_file_create(file_path);
+    if (fd < 0)
+    {
+        fd = ole_sys_file_open(file_path);
+        if (fd < 0)
+            return STG_E_WRITEFAULT;
+        if (ole_sys_file_truncate(fd, 0) != 0)
+        {
+            ole_sys_file_close(fd);
+            return STG_E_WRITEFAULT;
+        }
+    }
+    const int wrote_ok = ole_file_write_all(fd, img, total_bytes);
+    ole_sys_file_close(fd);
+    return wrote_ok ? S_OK : STG_E_WRITEFAULT;
 }
 
 /* Build a balanced binary search tree over sorted sibling nodes and emit left/right links. */
@@ -2285,9 +2423,14 @@ static HRESULT cfb_serialize_doc(CfbDoc* doc)
     if (!doc || !doc->root)
         return E_INVALIDARG;
 
-    /* Collect up to 256 nodes (heap-allocated so stack stays < 4 KiB without __chkstk). */
-    CfbNode** nodes = (CfbNode**)CoTaskMemAlloc(256u * sizeof(CfbNode*));
-    CfbNode** kids = (CfbNode**)CoTaskMemAlloc(256u * sizeof(CfbNode*));
+    /* Count exact tree size dynamically (heap-allocated so stack stays < 4 KiB
+     * without __chkstk and storages > 256 nodes are never silently truncated). */
+    uint32_t node_cap = 0;
+    if (!cfb_count_nodes(doc->root, &node_cap) || node_cap == 0u)
+        return STG_E_INSUFFICIENTMEMORY;
+
+    CfbNode** nodes = (CfbNode**)CoTaskMemAlloc((size_t)node_cap * sizeof(CfbNode*));
+    CfbNode** kids = (CfbNode**)CoTaskMemAlloc((size_t)node_cap * sizeof(CfbNode*));
     if (!nodes || !kids)
     {
         CoTaskMemFree(nodes);
@@ -2295,7 +2438,13 @@ static HRESULT cfb_serialize_doc(CfbDoc* doc)
         return E_OUTOFMEMORY;
     }
     uint32_t node_count = 0;
-    cfb_collect_nodes(doc->root, nodes, &node_count, 256u);
+    cfb_collect_nodes(doc->root, nodes, &node_count, node_cap);
+    if (node_count != node_cap)
+    {
+        CoTaskMemFree(nodes);
+        CoTaskMemFree(kids);
+        return E_FAIL;
+    }
 
     /* 1. Build mini-stream & mini-FAT for streams < CFB_MINI_CUTOFF (4096 B). */
     uint32_t total_mini_sectors = 0;
@@ -2477,7 +2626,7 @@ static HRESULT cfb_serialize_doc(CfbDoc* doc)
         if (n->obj_type == 5u || n->obj_type == 1u)
         {
             uint32_t kc = 0;
-            for (CfbNode* ch = n->first_child; ch && kc < 256u; ch = ch->next_sibling)
+            for (CfbNode* ch = n->first_child; ch && kc < node_cap; ch = ch->next_sibling)
                 kids[kc++] = ch;
             /* Insertion sort by MS-CFB name order. */
             for (uint32_t a = 1; a < kc; ++a)
@@ -2532,20 +2681,7 @@ static HRESULT cfb_serialize_doc(CfbDoc* doc)
     }
     if (hr == S_OK && doc->has_file_path)
     {
-        long long fd = ole_sys_file_create(doc->file_path);
-        if (fd >= 0)
-        {
-            size_t off = 0;
-            while (off < total_bytes)
-            {
-                const size_t chunk = (total_bytes - off > 4096u) ? 4096u : (total_bytes - off);
-                long long w = ole_sys_file_write(fd, img + off, chunk);
-                if (w <= 0)
-                    break;
-                off += (size_t)w;
-            }
-            ole_sys_file_close(fd);
-        }
+        hr = ole_persist_file_atomic(doc->file_path, img, total_bytes);
     }
 
     CoTaskMemFree(nodes);
@@ -2579,10 +2715,13 @@ static int cfb_load_chain(const CfbLoadCtx* ctx, uint32_t start, size_t want_byt
     const size_t sec_sz = is_mini ? CFB_MINI_SECTOR_SIZE : CFB_SECTOR_SIZE;
     const uint32_t* tbl = is_mini ? ctx->minifat : ctx->fat;
     const uint32_t tbl_len = is_mini ? ctx->minifat_len : ctx->fat_len;
+    if (want_bytes > 0u && (!tbl || tbl_len == 0u))
+        return 0;
     uint32_t cur = start;
+    uint32_t slow = start;
     size_t done = 0;
     uint32_t guard = 0;
-    while (done < want_bytes && cur != CFB_ENDOFCHAIN && cur != CFB_FREESECT && guard < 4096u)
+    while (done < want_bytes && cur != CFB_ENDOFCHAIN && cur != CFB_FREESECT && guard < tbl_len)
     {
         if (cur >= tbl_len || cur >= 0xFFFFFFFAu)
             return 0;
@@ -2606,18 +2745,28 @@ static int cfb_load_chain(const CfbLoadCtx* ctx, uint32_t start, size_t want_byt
         done += take;
         cur = tbl[cur];
         ++guard;
+        if ((guard & 1u) == 0u)
+            slow = tbl[slow];
+        if (cur == slow)
+            return 0;
     }
-    return done == want_bytes;
+    if (done != want_bytes)
+        return 0;
+    if (want_bytes > 0u && cur != CFB_ENDOFCHAIN)
+        return 0;
+    return 1;
 }
 
-static void cfb_load_tree_rec(const CfbLoadCtx* ctx, uint32_t id, CfbNode* parent, int depth)
+static HRESULT cfb_load_tree_rec(const CfbLoadCtx* ctx, uint32_t id, CfbNode* parent, int depth)
 {
-    if (id == CFB_NOSTREAM || id >= ctx->dir_count || depth > 64)
-        return;
+    if (id == CFB_NOSTREAM)
+        return S_OK;
+    if (id >= ctx->dir_count || depth > 64)
+        return STG_E_INVALIDHEADER;
     if (ctx->visited)
     {
         if (ctx->visited[id])
-            return;
+            return STG_E_INVALIDHEADER;
         ctx->visited[id] = 1u;
     }
     const uint8_t* ent = ctx->dir_bytes + (size_t)id * CFB_DIR_ENTRY_SIZE;
@@ -2626,7 +2775,9 @@ static void cfb_load_tree_rec(const CfbLoadCtx* ctx, uint32_t id, CfbNode* paren
     const uint32_t right = ole_rd32(ent + 72u);
     const uint32_t child = ole_rd32(ent + 76u);
 
-    cfb_load_tree_rec(ctx, left, parent, depth + 1);
+    HRESULT hr = cfb_load_tree_rec(ctx, left, parent, depth + 1);
+    if (hr != S_OK)
+        return hr;
 
     if (otype == 1u || otype == 2u)
     {
@@ -2640,30 +2791,38 @@ static void cfb_load_tree_rec(const CfbLoadCtx* ctx, uint32_t id, CfbNode* paren
         wname[chars] = 0;
 
         CfbNode* n = cfb_node_create(wname, otype, parent);
-        if (n)
+        if (!n)
+            return E_OUTOFMEMORY;
+        ole_copy(&n->clsid, ent + 80u, 16u);
+        n->state_bits = ole_rd32(ent + 96u);
+        if (otype == 2u && n->stream_buf)
         {
-            ole_copy(&n->clsid, ent + 80u, 16u);
-            n->state_bits = ole_rd32(ent + 96u);
-            if (otype == 2u && n->stream_buf)
+            const uint32_t start = ole_rd32(ent + 116u);
+            const uint32_t sz = ole_rd32(ent + 120u);
+            if (sz > 0u)
             {
-                const uint32_t start = ole_rd32(ent + 116u);
-                const uint32_t sz = ole_rd32(ent + 120u);
-                const int use_mini = (sz < CFB_MINI_CUTOFF && ctx->mini_stream != (const uint8_t*)0);
+                const int use_mini = (sz < CFB_MINI_CUTOFF);
+                if (use_mini && ctx->mini_stream == (const uint8_t*)0)
+                    return STG_E_INVALIDHEADER;
                 const size_t max_sz = use_mini ? ctx->mini_stream_size : ctx->img_size;
-                if (sz > 0u && (size_t)sz <= max_sz && ole_membuf_ensure(n->stream_buf, sz))
-                {
-                    if (cfb_load_chain(ctx, start, sz, use_mini, n->stream_buf->data))
-                        n->stream_buf->size = sz;
-                }
+                if ((size_t)sz > max_sz)
+                    return STG_E_INVALIDHEADER;
+                if (!ole_membuf_ensure(n->stream_buf, sz))
+                    return E_OUTOFMEMORY;
+                if (!cfb_load_chain(ctx, start, sz, use_mini, n->stream_buf->data))
+                    return STG_E_INVALIDHEADER;
+                n->stream_buf->size = sz;
             }
-            else if (otype == 1u)
-            {
-                cfb_load_tree_rec(ctx, child, n, depth + 1);
-            }
+        }
+        else if (otype == 1u)
+        {
+            hr = cfb_load_tree_rec(ctx, child, n, depth + 1);
+            if (hr != S_OK)
+                return hr;
         }
     }
 
-    cfb_load_tree_rec(ctx, right, parent, depth + 1);
+    return cfb_load_tree_rec(ctx, right, parent, depth + 1);
 }
 
 static HRESULT cfb_deserialize_bytes(const uint8_t* img, size_t img_size, CfbDoc* doc)
@@ -2707,10 +2866,11 @@ static HRESULT cfb_deserialize_bytes(const uint8_t* img, size_t img_size, CfbDoc
             fat[s * 128u + k] = ole_rd32(img + off + (size_t)k * 4u);
     }
 
-    /* Count directory sectors. */
+    /* Count directory sectors (bounded by FAT capacity, never truncating a
+     * valid directory chain or accepting a cyclic one). */
     uint32_t dcnt = 0;
     uint32_t cur = dir_start;
-    while (cur != CFB_ENDOFCHAIN && cur != CFB_FREESECT && dcnt < 256u)
+    while (cur != CFB_ENDOFCHAIN && cur != CFB_FREESECT && dcnt < fat_len)
     {
         if (cur >= fat_len)
         {
@@ -2720,7 +2880,7 @@ static HRESULT cfb_deserialize_bytes(const uint8_t* img, size_t img_size, CfbDoc
         ++dcnt;
         cur = fat[cur];
     }
-    if (dcnt == 0u)
+    if (dcnt == 0u || cur != CFB_ENDOFCHAIN)
     {
         CoTaskMemFree(fat);
         return STG_E_INVALIDHEADER;
@@ -2756,28 +2916,46 @@ static HRESULT cfb_deserialize_bytes(const uint8_t* img, size_t img_size, CfbDoc
 
     uint32_t* minifat = (uint32_t*)0;
     uint8_t* mini_stream = (uint8_t*)0;
-    if (minifat_sectors > 0u && minifat_sectors <= 4096u && minifat_start != CFB_ENDOFCHAIN && root_mini_size > 0u &&
-        root_mini_start != CFB_ENDOFCHAIN && (size_t)minifat_sectors * CFB_SECTOR_SIZE <= img_size &&
-        (size_t)root_mini_size <= img_size)
+    if (minifat_sectors > 0u && minifat_start != CFB_ENDOFCHAIN && root_mini_size > 0u &&
+        root_mini_start != CFB_ENDOFCHAIN)
     {
+        if (minifat_sectors > fat_len || (size_t)minifat_sectors * CFB_SECTOR_SIZE > img_size ||
+            (size_t)root_mini_size > img_size)
+        {
+            CoTaskMemFree(dir_bytes);
+            CoTaskMemFree(fat);
+            return STG_E_INVALIDHEADER;
+        }
         const uint32_t mf_len = minifat_sectors * 128u;
         minifat = (uint32_t*)CoTaskMemAlloc((size_t)mf_len * sizeof(uint32_t));
         mini_stream = (uint8_t*)CoTaskMemAlloc(root_mini_size);
-        if (minifat && mini_stream)
+        uint8_t* mf_raw = (uint8_t*)CoTaskMemAlloc((size_t)minifat_sectors * CFB_SECTOR_SIZE);
+        if (!minifat || !mini_stream || !mf_raw)
         {
-            uint8_t* mf_raw = (uint8_t*)CoTaskMemAlloc((size_t)minifat_sectors * CFB_SECTOR_SIZE);
-            if (mf_raw && cfb_load_chain(&ctx, minifat_start, (size_t)minifat_sectors * CFB_SECTOR_SIZE, 0, mf_raw) &&
-                cfb_load_chain(&ctx, root_mini_start, root_mini_size, 0, mini_stream))
-            {
-                for (uint32_t k = 0; k < mf_len; ++k)
-                    minifat[k] = ole_rd32(mf_raw + (size_t)k * 4u);
-                ctx.minifat = minifat;
-                ctx.minifat_len = mf_len;
-                ctx.mini_stream = mini_stream;
-                ctx.mini_stream_size = root_mini_size;
-            }
             CoTaskMemFree(mf_raw);
+            CoTaskMemFree(mini_stream);
+            CoTaskMemFree(minifat);
+            CoTaskMemFree(dir_bytes);
+            CoTaskMemFree(fat);
+            return E_OUTOFMEMORY;
         }
+        if (!cfb_load_chain(&ctx, minifat_start, (size_t)minifat_sectors * CFB_SECTOR_SIZE, 0, mf_raw) ||
+            !cfb_load_chain(&ctx, root_mini_start, root_mini_size, 0, mini_stream))
+        {
+            CoTaskMemFree(mf_raw);
+            CoTaskMemFree(mini_stream);
+            CoTaskMemFree(minifat);
+            CoTaskMemFree(dir_bytes);
+            CoTaskMemFree(fat);
+            return STG_E_INVALIDHEADER;
+        }
+        for (uint32_t k = 0; k < mf_len; ++k)
+            minifat[k] = ole_rd32(mf_raw + (size_t)k * 4u);
+        ctx.minifat = minifat;
+        ctx.minifat_len = mf_len;
+        ctx.mini_stream = mini_stream;
+        ctx.mini_stream_size = root_mini_size;
+        CoTaskMemFree(mf_raw);
     }
 
     uint8_t* visited = (uint8_t*)CoTaskMemAlloc(ctx.dir_count);
@@ -2794,14 +2972,14 @@ static HRESULT cfb_deserialize_bytes(const uint8_t* img, size_t img_size, CfbDoc
 
     ole_copy(&doc->root->clsid, dir_bytes + 80u, 16u);
     doc->root->state_bits = ole_rd32(dir_bytes + 96u);
-    cfb_load_tree_rec(&ctx, root_child, doc->root, 0);
+    const HRESULT tree_hr = cfb_load_tree_rec(&ctx, root_child, doc->root, 0);
 
     CoTaskMemFree(visited);
     CoTaskMemFree(mini_stream);
     CoTaskMemFree(minifat);
     CoTaskMemFree(dir_bytes);
     CoTaskMemFree(fat);
-    return S_OK;
+    return tree_hr;
 }
 
 /* ---- IEnumSTATSTG ---- */

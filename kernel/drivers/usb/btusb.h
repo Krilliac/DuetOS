@@ -16,23 +16,29 @@
  *   - Interrupt IN     — HCI Events.
  *   - Bulk IN / OUT    — ACL data (the HID reports ride this once a
  *                        keyboard connection is up).
- *   - Isochronous      — SCO voice (not used by a keyboard).
+ *   - Isochronous      — SCO voice (interface 1 alternate settings,
+ *                        carried on xHCI isochronous IN/OUT endpoints via
+ *                        `BtusbScoRequestAlt`, `BtusbSendSco`, and
+ *                        `BtusbSetScoIngressHook`).
  *
  * v0 transport scope (built on the real xHCI transfer surface —
- * the interrupt-IN primitive is additive: independent DeviceState
- * fields + functions, so no bulk/HID/EP0 caller is perturbed):
+ * the interrupt-IN and isochronous primitives are additive: independent
+ * DeviceState fields + functions, so no bulk/HID/EP0 caller is perturbed):
  *   - Find the controller (`XhciFindDeviceByClass`), parse its
- *     config descriptor for the bulk-IN / bulk-OUT (ACL) and
- *     interrupt-IN (events) endpoints, SET_CONFIGURATION, configure
- *     the bulk + interrupt-IN endpoints, register a diag adapter.
+ *     config descriptor for the bulk-IN / bulk-OUT (ACL),
+ *     interrupt-IN (events), and interface-1 isochronous (SCO) endpoints,
+ *     SET_CONFIGURATION, configure the bulk + interrupt-IN endpoints,
+ *     register a diag adapter, and download Realtek epatch v1 RAM patches
+ *     when staged in `/lib/firmware`.
  *   - Send the HCI identity bring-up commands (Reset,
  *     Read_Local_Version, Read_BD_ADDR) over EP0 via the class
  *     request.
- *   - Spawn two RX pumps: bulk-IN → `BtHidDeliverAcl` (the real,
- *     wired keyboard data path) and interrupt-IN → HCI event
- *     processing (records to the diag ring, stamps the adapter from
- *     the Command_Complete bring-up answers, tears a HID connection
- *     down on Disconnection_Complete).
+ *   - Spawn RX/voice pumps: bulk-IN → `BtHidDeliverAcl` (the real,
+ *     wired keyboard data path), interrupt-IN → HCI event processing
+ *     (records to the diag ring, stamps the adapter from Command_Complete
+ *     bring-up answers, tears a HID connection down on
+ *     Disconnection_Complete), and interface-1 isoch IN/OUT → SCO voice
+ *     reassembly/segmentation (`btusb-sco`).
  *
  * Host stack: a successful probe attaches net/bluetooth/bt_host.h, which
  * installs the HCI event hook and the (reassembling) L2CAP ingress hook
@@ -40,8 +46,13 @@
  * HID-over-GATT discovery, classic SSP and SCO signalling.
  *
  * Limits:
- *   - SCO voice data needs isochronous transfers, which the xHCI driver
- *     does not provide (see net/bluetooth/sco.h for the precise gap).
+ *   - Vendor firmware download is implemented for Realtek epatch v1
+ *     (0xFC6D Read ROM Version + 0xFC20 download fragments). Intel `.sfi`,
+ *     MediaTek WMT, Qualcomm rampatch, and Realtek epatch v2 (`RTBTCore`)
+ *     + config blobs stay on ROM firmware (see GAP in btusb.cpp /
+ *     btusb_rtl.h).
+ *   - SCO isochronous endpoints are implemented in btusb and sco.{h,cpp};
+ *     bt_host wiring and an HFP audio-pipeline bridge remain GAP.
  *   - The event-endpoint Interval is derived from the descriptor's
  *     bInterval and the slot's speed (xhci::XhciIntervalFromBInterval);
  *     a fixed 8 ms is only the fallback when either is unknown.
@@ -83,8 +94,14 @@ struct BtusbStats
     u64 acl_packets_tx; // host->controller ACL (ATT confirmations)
     u16 vendor_id;      // device descriptor idVendor / idProduct of the bound adapter
     u16 product_id;
-    bool fw_required; // the vendor table says this silicon wants a patch download
-    bool fw_staged;   // a patch blob for it loaded and passed envelope validation
+    bool fw_required;   // the vendor table says this silicon wants a patch download
+    bool fw_staged;     // a patch blob for it loaded and passed validation
+    bool fw_downloaded; // a Realtek epatch v1 RAM patch was downloaded and verified
+    u32 fw_version;     // downloaded patch version (0 if none)
+    u8 sco_alt;         // active interface-1 SCO alternate setting (0 = idle)
+    u64 sco_packets_rx; // reassembled HCI SCO packets delivered to ingress hook
+    u64 sco_packets_tx; // HCI SCO packets queued and segmented onto isoch OUT
+    u64 sco_tx_drops;   // SCO TX drops (alt == 0, queue full, or oversize)
 };
 
 /// Probe + bring up a USB Bluetooth controller and start the ACL
@@ -97,12 +114,61 @@ bool BtusbProbe();
 BtusbStats BtusbStatsRead();
 
 /// Detach callback, run by XhciPortDetach for every device it retires.
-/// When btusb is bound to `device_token` it closes its gate, waits for
-/// the event / ACL RX pumps and any HCI / ACL sender to leave the xHCI
-/// calls, unhooks the HID ACL sink, and frees (dma_released) or
+/// Uses a lock-free fast path for unrelated devices so an in-flight vendor
+/// firmware download during BringUp never stalls non-Bluetooth hotplug.
+/// When btusb owns or is bringing up `device_token`, it closes its gate,
+/// waits for the event / ACL / SCO pumps and any HCI / ACL sender to leave
+/// the xHCI calls, unhooks the HID ACL sink, and frees (dma_released) or
 /// quarantines its DMA buffers. Returns true iff it was bound there.
 /// Task context.
 bool BtusbDetachDevice(u64 device_token, bool dma_released);
+
+// ---- Interface-1 SCO voice over xHCI isochronous endpoints ----
+
+inline constexpr u32 kBtusbMaxScoAlts = 8u;
+
+struct BtusbScoAlt
+{
+    u8 alt;
+    u8 in_ep;
+    u16 in_mps; // raw wMaxPacketSize
+    u8 in_interval;
+    u8 out_ep;
+    u16 out_mps; // raw wMaxPacketSize
+    u8 out_interval;
+};
+
+struct BtusbScoIface
+{
+    bool valid;
+    u8 iface_num;
+    u8 alt_count;
+    BtusbScoAlt alts[kBtusbMaxScoAlts];
+};
+
+/// Pure parser: walk a USB configuration descriptor for the Bluetooth SCO
+/// isochronous interface (class 0xE0 / subclass 0x01 / protocol 0x01,
+/// bInterfaceNumber != 0) and collect alternate settings exposing both an
+/// isochronous IN and isochronous OUT endpoint with non-zero MPS.
+bool BtusbParseScoInterface(const u8* cfg, u32 len, BtusbScoIface* out);
+
+/// Look up an alternate setting in a parsed `BtusbScoIface`, or nullptr.
+const BtusbScoAlt* BtusbScoFindAlt(const BtusbScoIface& iface, u8 alt);
+
+/// Asynchronously request a SCO interface-1 alternate setting (`0` = idle /
+/// drop endpoints, `> 0` = voice stream). Safe to call from HCI event hooks
+/// (never blocks on xHCI or lifecycle mutexes); applied by the `btusb-sco`
+/// pump task.
+bool BtusbScoRequestAlt(u8 alt);
+
+/// Queue one complete HCI SCO data packet (3-byte header + payload) for
+/// segmented transmission over the active isochronous OUT endpoint.
+bool BtusbSendSco(const u8* sco_pkt, u32 len);
+
+/// SCO ingress hook: receives each reassembled HCI SCO data packet on the
+/// `btusb-sco` pump task (serialised with HCI event callbacks). nullptr detaches.
+using BtusbScoIngressHook = void (*)(void* ctx, const u8* sco_pkt, u32 len);
+void BtusbSetScoIngressHook(BtusbScoIngressHook hook, void* ctx);
 
 // ---- Upper-stack ACL-out, LE command, & L2CAP ingress helpers ----
 
@@ -263,17 +329,6 @@ void BtusbFwPatchInit(BtusbFwPatchState* st, const BtusbDeviceMatch& dev);
 /// Validate and bind a caller-supplied firmware blob to `st`, transitioning to
 /// `StreamingChunks` (or `Complete` when `dev.requires_firmware == false`).
 bool BtusbFwPatchLoadBuffer(BtusbFwPatchState* st, const u8* blob, u32 blob_len);
-
-/// Format the next vendor HCI firmware-download command chunk into `out_hci_cmd`.
-/// Returns bytes written, or 0 if no more chunks remain or arguments are invalid.
-u32 BtusbFwPatchNextChunk(BtusbFwPatchState* st, const u8* blob, u32 blob_len, u8* out_hci_cmd, u32 out_cap);
-
-/// Record the controller's Command_Complete status for the previous chunk.
-/// Transitions to `WaitingReset` after the final chunk, or `Failed` on error.
-bool BtusbFwPatchAckChunk(BtusbFwPatchState* st, u8 hci_status);
-
-/// Record post-patch controller reset completion (`WaitingReset` -> `Complete`).
-bool BtusbFwPatchCompleteReset(BtusbFwPatchState* st, u8 hci_status);
 
 /// Attempt to load and validate firmware for `st->device` through `core::FwLoad`
 /// (kernel builds only; returns false cleanly under `DUETOS_HOST_TEST` or when

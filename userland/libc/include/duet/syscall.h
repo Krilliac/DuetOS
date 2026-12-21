@@ -47,6 +47,10 @@
 /* kernel kSockOpPollEvents: FD_* readiness bitmask (READ 0x01, WRITE 0x02,
  * ACCEPT 0x08, CLOSE 0x20), 0 for a dead/foreign idx. */
 #define DUET_SOCKOP_POLL_EVENTS 14
+/* kernel kSockOpAcceptFlags: accept with explicit flags in arg4 (r8);
+ * DUET_SOCK_ACCEPT_NONBLOCK returns -DUET_EAGAIN when no connection is queued. */
+#define DUET_SOCKOP_ACCEPT_FLAGS 21
+#define DUET_SOCK_ACCEPT_NONBLOCK 0x1
 
 /* Six-arg raw trampoline for SYS_SOCKET_OP (arg3 -> r10, arg4 -> r8,
  * arg5 -> r9). Implemented in userland/libc/src/syscall.c. Returns
@@ -87,6 +91,25 @@ long duet_handle_read(unsigned long handle, void* buf, size_t len);
 long duet_handle_write(unsigned long handle, const void* buf, size_t len);
 int duet_handle_close(unsigned long handle);
 
+/* RW+NX anonymous mapping in the calling process via SYS_VM_ALLOCATE
+ * (process handle -1, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE); cap-free for
+ * the current process. Native app images are a single R+X PT_LOAD, so any
+ * mutable state that does not fit on the small native stack must live in
+ * memory from here. Returns NULL on failure. */
+void* duet_vm_alloc_rw(unsigned long bytes);
+
+/* Release a mapping obtained from duet_vm_alloc_rw via SYS_VM_FREE
+ * (process handle -1, MEM_RELEASE). Returns 0 on success, -1 on failure. */
+int duet_vm_free(void* base, unsigned long bytes);
+
+/* Path-based native file helpers (DUET_SYS_FILE_OPEN / _CREATE / _UNLINK /
+ * _RENAME). Open and create return an opaque positive handle (> 0) or 0 on
+ * failure; unlink and rename return 0 on success or -1 on failure. */
+unsigned long duet_file_open(const char* path);
+unsigned long duet_file_create(const char* path);
+int duet_file_unlink(const char* path);
+int duet_file_rename(const char* src, const char* dst);
+
 /* Spawn an ELF64 (Linux or Native) or PE32+/PE32 executable with optional
  * inherited pipe/file stdio handles, command line, least-privilege cap mask,
  * and pre-publication retained process handle (`out_proc_handle`).
@@ -94,10 +117,12 @@ int duet_handle_close(unsigned long handle);
 long duet_spawn_ex(const char* path, unsigned long flags, const duet_spawn_stdio_t* stdio, const char* cmdline,
                    unsigned long* out_proc_handle);
 
-/* Block until `proc_handle` transitions out of STILL_ACTIVE (259) via
- * DUET_SYS_PROCESS_QUERY_INFO (147) + `duet_sleep_ms`, writing the child's
- * exit code into `*out_exit_code` when non-NULL. Returns 0 on success, -1 on
- * invalid handle. Caller still owns `proc_handle` and must close it via
+/* Block until `proc_handle` reaches ProcessLifecycleState::Exited by polling
+ * DUET_SYS_PROCESS_QUERY_INFO (147) ProcessTimes (class 4, ExitTime != 0) +
+ * `duet_sleep_ms`, then fetch the exact exit code from ProcessBasicInformation
+ * (class 0) into `*out_exit_code` when non-NULL (handling exit code 259 /
+ * STILL_ACTIVE unambiguously). Returns 0 on success, -1 on invalid handle or
+ * query error. Caller still owns `proc_handle` and must close it via
  * `duet_handle_close`. */
 int duet_process_wait(unsigned long proc_handle, unsigned int* out_exit_code);
 

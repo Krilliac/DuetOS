@@ -17,6 +17,7 @@
 
 #if defined(DUETOS_HOST_TEST)
 #include <mutex>
+#include <thread>
 #else
 #include "sync/spinlock.h"
 #endif
@@ -51,7 +52,33 @@ enum : u8
 };
 
 constinit DmaDevice g_dma_devices[kDmaMaxDevices]{};
+// Per-slot concurrency metadata guarded by g_dma_registry_lock (gm:s27:00):
+//   - g_dma_slot_in_flight[i]: active DmaMapRange / DmaUnmapRange calls whose
+//     IOMMU backend call is running outside g_dma_registry_lock.
+//   - g_dma_slot_gen[i]: monotonic slot generation incremented on every attach
+//     allocation and detach release so a stale holder never mutates a reused
+//     slot.
+constinit u32 g_dma_slot_in_flight[kDmaMaxDevices]{};
+constinit u64 g_dma_slot_gen[kDmaMaxDevices]{};
 constinit const DmaIommuOps* g_dma_iommu_ops = nullptr;
+
+inline u32 SlotIndex(const DmaDevice& dev)
+{
+    return static_cast<u32>(&dev - g_dma_devices);
+}
+
+void WaitYield()
+{
+#if defined(DUETOS_HOST_TEST)
+    std::this_thread::yield();
+#elif defined(__x86_64__)
+    asm volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#else
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+#endif
+}
 
 #if defined(DUETOS_HOST_TEST)
 std::mutex g_dma_registry_lock;
@@ -308,6 +335,9 @@ void DmaSetIommuOps(const DmaIommuOps* ops)
         __atomic_store_n(&free_slot->fault_count, 0ULL, __ATOMIC_RELAXED);
         for (u32 r = 0; r < kDmaDeviceMaxRanges; ++r)
             SetEntry(free_slot->ranges[r], 0, 0, kRangeFree);
+        const u32 slot_i = SlotIndex(*free_slot);
+        ++g_dma_slot_gen[slot_i];
+        g_dma_slot_in_flight[slot_i] = 0u;
         __atomic_store_n(&free_slot->in_use, true, __ATOMIC_RELEASE);
         slot = free_slot;
     }
@@ -344,9 +374,13 @@ void DmaDeviceDetach(DmaDevice* dev)
 {
     if (dev == nullptr || !SlotOwnedBy(*dev))
         return;
+    const u32 dev_idx = SlotIndex(*dev);
     const DmaIommuOps* ops = LoadOps();
 
-    // Snapshot and hide every live range; mark them unmapping.
+    // Snapshot and hide every live range; mark them unmapping. Setting
+    // `detaching = true` rejects any new DmaMapRange / DmaDeviceAttach and
+    // causes any already in-flight DmaMapRange to roll back on lock re-entry
+    // (gm:s27:00).
     u64 starts[kDmaDeviceMaxRanges];
     u64 ends[kDmaDeviceMaxRanges];
     u32 idx[kDmaDeviceMaxRanges];
@@ -377,6 +411,19 @@ void DmaDeviceDetach(DmaDevice* dev)
         SeqWriteEnd(*dev);
     }
 
+    // Wait for every pre-existing in-flight DmaMapRange / DmaUnmapRange on
+    // this slot to complete its backend call and update its range entry BEFORE
+    // calling ops->detach(domain) or releasing/reusing the slot (gm:s27:00).
+    for (;;)
+    {
+        {
+            DMA_REGISTRY_GUARD();
+            if (g_dma_slot_in_flight[dev_idx] == 0u)
+                break;
+        }
+        WaitYield();
+    }
+
     // Isolated with no ops table: nothing can tear the domain down, so treat
     // it as a failed teardown (quarantine) rather than free into it.
     bool failed = isolated && ops == nullptr;
@@ -396,6 +443,21 @@ void DmaDeviceDetach(DmaDevice* dev)
                 failed = true;
             }
         }
+        // Check if any in-flight map rollback or unmap left a range stuck
+        // while we drained: if so, the device may still reach that memory, so
+        // quarantine rather than destroying/reusing the domain.
+        if (!failed)
+        {
+            DMA_REGISTRY_GUARD();
+            for (u32 i = 0; i < kDmaDeviceMaxRanges; ++i)
+            {
+                if (dev->ranges[i].state != kRangeFree)
+                {
+                    failed = true;
+                    break;
+                }
+            }
+        }
         if (!failed)
         {
             auto r = ops->detach(domain);
@@ -404,6 +466,17 @@ void DmaDeviceDetach(DmaDevice* dev)
     }
 
     DMA_REGISTRY_GUARD();
+    if (!failed)
+    {
+        for (u32 i = 0; i < kDmaDeviceMaxRanges; ++i)
+        {
+            if (dev->ranges[i].state == kRangeStuck)
+            {
+                failed = true;
+                break;
+            }
+        }
+    }
     if (failed)
     {
         // The device may still reach memory through its domain: keep the
@@ -415,6 +488,7 @@ void DmaDeviceDetach(DmaDevice* dev)
     }
     for (u32 i = 0; i < kDmaDeviceMaxRanges; ++i)
         SetEntry(dev->ranges[i], 0, 0, kRangeFree);
+    ++g_dma_slot_gen[dev_idx];
     __atomic_store_n(&dev->isolated, false, __ATOMIC_RELEASE);
     __atomic_store_n(&dev->in_use, false, __ATOMIC_RELEASE);
     dev->domain_id = 0;
@@ -428,9 +502,11 @@ void DmaDeviceDetach(DmaDevice* dev)
     if (!SlotOwnedBy(dev) || !PageSpan(phys, bytes, &start, &end))
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
 
+    const u32 dev_idx = SlotIndex(dev);
     u32 slot_idx = kDmaDeviceMaxRanges;
     bool isolated = false;
     u16 domain = 0;
+    u64 gen = 0;
     {
         DMA_REGISTRY_GUARD();
         if (!dev.in_use || dev.quarantined || dev.attaching || dev.detaching)
@@ -448,10 +524,13 @@ void DmaDeviceDetach(DmaDevice* dev)
             KLOG_WARN_V("mm/dma", "DmaMapRange: per-device range table full; map refused", dev.bdf);
             return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
         }
-        // Reserve invisibly: readers ignore pending entries.
+        // Reserve invisibly: readers ignore pending entries. Pin the slot
+        // against DmaDeviceDetach teardown until this operation finishes.
         SetEntry(dev.ranges[slot_idx], start, end, kRangePending);
         isolated = dev.isolated;
         domain = dev.domain_id;
+        gen = g_dma_slot_gen[dev_idx];
+        ++g_dma_slot_in_flight[dev_idx];
     }
 
     const DmaIommuOps* ops = LoadOps();
@@ -468,24 +547,64 @@ void DmaDeviceDetach(DmaDevice* dev)
             // leaks the memory instead of freeing it into the device's reach.
             auto rollback = ops->unmap(domain, start, end - start);
             DMA_REGISTRY_GUARD();
-            if (rollback.has_value())
+            if (dev.in_use && g_dma_slot_gen[dev_idx] == gen)
             {
-                SetEntry(dev.ranges[slot_idx], 0, 0, kRangeFree);
+                if (rollback.has_value())
+                {
+                    SetEntry(dev.ranges[slot_idx], 0, 0, kRangeFree);
+                }
+                else
+                {
+                    __atomic_store_n(&dev.ranges[slot_idx].state, kRangeStuck, __ATOMIC_RELAXED);
+                    KLOG_WARN_V("mm/dma", "DmaMapRange: map failed and rollback unmap failed; range kept stuck", start);
+                }
             }
-            else
-            {
-                __atomic_store_n(&dev.ranges[slot_idx].state, kRangeStuck, __ATOMIC_RELAXED);
-                KLOG_WARN_V("mm/dma", "DmaMapRange: map failed and rollback unmap failed; range kept stuck", start);
-            }
+            if (g_dma_slot_in_flight[dev_idx] > 0u)
+                --g_dma_slot_in_flight[dev_idx];
             return ::duetos::core::Err{r.error()};
         }
     }
 
-    DMA_REGISTRY_GUARD();
-    SeqWriteBegin(dev);
-    __atomic_store_n(&dev.ranges[slot_idx].state, kRangeLive, __ATOMIC_RELAXED);
-    SeqWriteEnd(dev);
-    return {};
+    bool raced_detach = false;
+    {
+        DMA_REGISTRY_GUARD();
+        if (!dev.in_use || dev.quarantined || dev.detaching || g_dma_slot_gen[dev_idx] != gen)
+        {
+            raced_detach = true;
+            if (dev.in_use && g_dma_slot_gen[dev_idx] == gen)
+                __atomic_store_n(&dev.ranges[slot_idx].state, kRangeUnmapping, __ATOMIC_RELAXED);
+        }
+        else
+        {
+            SeqWriteBegin(dev);
+            __atomic_store_n(&dev.ranges[slot_idx].state, kRangeLive, __ATOMIC_RELAXED);
+            SeqWriteEnd(dev);
+            if (g_dma_slot_in_flight[dev_idx] > 0u)
+                --g_dma_slot_in_flight[dev_idx];
+            return {};
+        }
+    }
+
+    // DmaDeviceDetach began while ops->map was in flight (gm:s27:00). Keep
+    // g_dma_slot_in_flight pinned while rolling back the mapping so detach
+    // cannot destroy or reuse the domain/slot before rollback completes.
+    if (raced_detach)
+    {
+        bool unmap_ok = !isolated;
+        if (isolated && ops != nullptr)
+            unmap_ok = ops->unmap(domain, start, end - start).has_value();
+        DMA_REGISTRY_GUARD();
+        if (dev.in_use && g_dma_slot_gen[dev_idx] == gen)
+        {
+            if (unmap_ok)
+                SetEntry(dev.ranges[slot_idx], 0, 0, kRangeFree);
+            else
+                __atomic_store_n(&dev.ranges[slot_idx].state, kRangeStuck, __ATOMIC_RELAXED);
+        }
+        if (g_dma_slot_in_flight[dev_idx] > 0u)
+            --g_dma_slot_in_flight[dev_idx];
+    }
+    return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
 }
 
 ::duetos::core::Result<void> DmaUnmapRange(DmaDevice& dev, PhysAddr phys, u64 bytes)
@@ -495,9 +614,11 @@ void DmaDeviceDetach(DmaDevice* dev)
     if (!SlotOwnedBy(dev) || !PageSpan(phys, bytes, &start, &end))
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
 
+    const u32 dev_idx = SlotIndex(dev);
     u32 slot_idx = kDmaDeviceMaxRanges;
     bool isolated = false;
     u16 domain = 0;
+    u64 gen = 0;
     {
         DMA_REGISTRY_GUARD();
         if (!dev.in_use)
@@ -508,12 +629,12 @@ void DmaDeviceDetach(DmaDevice* dev)
             const DmaRangeEntry& e = dev.ranges[i];
             if (e.start != start || e.end != end)
                 continue;
-            if (e.state == kRangeLive || e.state == kRangeStuck)
+            if (e.state == kRangeLive || (e.state == kRangeStuck && !dev.detaching))
             {
                 slot_idx = i;
                 break;
             }
-            if (e.state == kRangePending || e.state == kRangeUnmapping)
+            if (e.state == kRangePending || e.state == kRangeUnmapping || (e.state == kRangeStuck && dev.detaching))
                 in_flight = true;
         }
         if (slot_idx == kDmaDeviceMaxRanges)
@@ -525,12 +646,15 @@ void DmaDeviceDetach(DmaDevice* dev)
             return ::duetos::core::Err{in_flight ? ::duetos::core::ErrorCode::Busy
                                                  : ::duetos::core::ErrorCode::NotFound};
         }
-        // Hide from readers before the hardware unmap starts.
+        // Hide from readers before the hardware unmap starts and pin the slot
+        // against DmaDeviceDetach until this unmap completes (gm:s27:00).
         SeqWriteBegin(dev);
         __atomic_store_n(&dev.ranges[slot_idx].state, kRangeUnmapping, __ATOMIC_RELAXED);
         SeqWriteEnd(dev);
         isolated = dev.isolated;
         domain = dev.domain_id;
+        gen = g_dma_slot_gen[dev_idx];
+        ++g_dma_slot_in_flight[dev_idx];
     }
 
     const DmaIommuOps* ops = LoadOps();
@@ -546,7 +670,10 @@ void DmaDeviceDetach(DmaDevice* dev)
         {
             {
                 DMA_REGISTRY_GUARD();
-                __atomic_store_n(&dev.ranges[slot_idx].state, kRangeStuck, __ATOMIC_RELAXED);
+                if (dev.in_use && g_dma_slot_gen[dev_idx] == gen)
+                    __atomic_store_n(&dev.ranges[slot_idx].state, kRangeStuck, __ATOMIC_RELAXED);
+                if (g_dma_slot_in_flight[dev_idx] > 0u)
+                    --g_dma_slot_in_flight[dev_idx];
             }
             // NotFound is reserved for the registry's own "no such range"
             // answer, which callers (FreeDmaCoherent, AllocDmaCoherent's map
@@ -560,7 +687,10 @@ void DmaDeviceDetach(DmaDevice* dev)
     }
 
     DMA_REGISTRY_GUARD();
-    SetEntry(dev.ranges[slot_idx], 0, 0, kRangeFree);
+    if (dev.in_use && g_dma_slot_gen[dev_idx] == gen)
+        SetEntry(dev.ranges[slot_idx], 0, 0, kRangeFree);
+    if (g_dma_slot_in_flight[dev_idx] > 0u)
+        --g_dma_slot_in_flight[dev_idx];
     return {};
 }
 
@@ -658,7 +788,11 @@ void DmaResetForHostTest()
 {
     DMA_REGISTRY_GUARD();
     for (u32 i = 0; i < kDmaMaxDevices; ++i)
+    {
         g_dma_devices[i] = DmaDevice{};
+        g_dma_slot_in_flight[i] = 0u;
+        g_dma_slot_gen[i] = 0ULL;
+    }
     __atomic_store_n(&g_dma_iommu_ops, static_cast<const DmaIommuOps*>(nullptr), __ATOMIC_RELEASE);
 }
 #endif

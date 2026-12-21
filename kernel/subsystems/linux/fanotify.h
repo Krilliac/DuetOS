@@ -7,16 +7,17 @@
  * helper below in the same loop.
  */
 
+#include "fs/fs_watch.h"
 #include "util/types.h"
 
 namespace duetos::subsystems::linux::internal
 {
 
 // Called from `InotifyPublish` to fan an FS-mutation event out
-// to every active fanotify instance whose marks cover `path`.
+// to every active fanotify instance whose marks cover `(volume, path)`.
 // `in_mask` is the inotify-side mask (translates internally to
 // the fanotify wire mask).
-void FanotifyPublishFromInotify(const char* path, u32 in_mask);
+void FanotifyPublishFromInotify(fs::FsWatchVolume volume, const char* path, u32 in_mask);
 
 // Per-LinuxFd surface (state 15).
 i64 FanotifyRead(u32 idx, u64 user_dst, u64 len, bool nonblocking);

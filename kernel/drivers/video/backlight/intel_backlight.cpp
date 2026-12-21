@@ -46,17 +46,19 @@ constexpr u32 kEdpDdiPort = 0u; // DDI-A
 
 struct IntelPwmCtx
 {
-    const gpu::GpuInfo* gpu;
+    gpu::GpuInfo gpu;
     IntelBlcVariant variant;
     IntelBlcRegSet regs;
     u32 probe_max; // pwm_level_max at probe (descriptor raw units)
     u32 floor;     // min_safe_raw in probe units
+    bool valid;
 };
 
 struct IntelAuxCtx
 {
-    const gpu::GpuInfo* gpu;
+    gpu::GpuInfo gpu;
     u32 port;
+    bool valid;
 };
 
 struct IntelBacklightState
@@ -109,7 +111,7 @@ IntelPchType DetectPch(const gpu::GpuInfo& g)
 
 IntelBlcState ReadState(const IntelPwmCtx& c)
 {
-    const gpu::GpuInfo& g = *c.gpu;
+    const gpu::GpuInfo& g = c.gpu;
     if (c.variant == IntelBlcVariant::SptPch)
         return IntelDecodeSptPch(igpu::IntelReg32(g, c.regs.ctl), igpu::IntelReg32(g, c.regs.duty));
     return IntelDecodeBxt(igpu::IntelReg32(g, c.regs.ctl), igpu::IntelReg32(g, c.regs.freq),
@@ -119,7 +121,7 @@ IntelBlcState ReadState(const IntelPwmCtx& c)
 bool PwmGet(void* ctx, u32* raw)
 {
     auto* c = static_cast<IntelPwmCtx*>(ctx);
-    if (c == nullptr || c->gpu == nullptr || raw == nullptr)
+    if (c == nullptr || !c->valid || c->gpu.mmio_virt == nullptr || !c->gpu.mmio_live || raw == nullptr)
         return false;
     const IntelBlcState s = ReadState(*c);
     if (!s.usable)
@@ -132,9 +134,9 @@ bool PwmGet(void* ctx, u32* raw)
 bool PwmSet(void* ctx, u32 raw)
 {
     auto* c = static_cast<IntelPwmCtx*>(ctx);
-    if (c == nullptr || c->gpu == nullptr || igpu::IntelSafeModeEnabled())
+    if (c == nullptr || !c->valid || c->gpu.mmio_virt == nullptr || !c->gpu.mmio_live || igpu::IntelSafeModeEnabled())
         return false;
-    const gpu::GpuInfo& g = *c->gpu;
+    const gpu::GpuInfo& g = c->gpu;
     const IntelBlcState s = ReadState(*c);
     if (!s.usable)
         return false; // PWM disabled since probe (panel off): never enable it here
@@ -185,7 +187,8 @@ bool ProbePwm(const gpu::GpuInfo& g, IntelPchType pch, IntelBacklightProbeInfo* 
         if (v == IntelBlcVariant::Bxt && c == 1u && !IntelUtilPinIsPwm(igpu::IntelReg32(g, kIntelUtilPinCtl)))
             continue;
         IntelPwmCtx ctx{};
-        ctx.gpu = &g;
+        ctx.gpu = g;
+        ctx.valid = true;
         ctx.variant = v;
         ctx.regs = IntelBlcRegs(v, c);
         if (ctx.regs.ctl == 0u)
@@ -225,13 +228,13 @@ bool ProbePwm(const gpu::GpuInfo& g, IntelPchType pch, IntelBacklightProbeInfo* 
 bool AuxRead(void* ctx, u32 addr, u8* buf, u32 len)
 {
     auto* c = static_cast<IntelAuxCtx*>(ctx);
-    if (c == nullptr || c->gpu == nullptr || buf == nullptr)
+    if (c == nullptr || !c->valid || c->gpu.mmio_virt == nullptr || !c->gpu.mmio_live || buf == nullptr)
         return false;
     u32 done = 0u;
     while (done < len)
     {
         const u32 chunk = (len - done > 16u) ? 16u : len - done;
-        if (!igpu::DpAuxNativeReadDpcd(*c->gpu, c->port, addr + done, buf + done, chunk))
+        if (!igpu::DpAuxNativeReadDpcd(c->gpu, c->port, addr + done, buf + done, chunk))
             return false;
         done += chunk;
     }
@@ -241,13 +244,14 @@ bool AuxRead(void* ctx, u32 addr, u8* buf, u32 len)
 bool AuxWrite(void* ctx, u32 addr, const u8* buf, u32 len)
 {
     auto* c = static_cast<IntelAuxCtx*>(ctx);
-    if (c == nullptr || c->gpu == nullptr || buf == nullptr || igpu::IntelSafeModeEnabled())
+    if (c == nullptr || !c->valid || c->gpu.mmio_virt == nullptr || !c->gpu.mmio_live || buf == nullptr ||
+        igpu::IntelSafeModeEnabled())
         return false;
     u32 done = 0u;
     while (done < len)
     {
         const u32 chunk = (len - done > 16u) ? 16u : len - done;
-        if (!igpu::DpAuxNativeWriteDpcd(*c->gpu, c->port, addr + done, buf + done, chunk))
+        if (!igpu::DpAuxNativeWriteDpcd(c->gpu, c->port, addr + done, buf + done, chunk))
             return false;
         done += chunk;
     }
@@ -268,17 +272,23 @@ bool EdpSet(void* /*ctx*/, u32 raw)
 
 bool ProbeEdpAux(const gpu::GpuInfo& g, IntelBacklightProbeInfo* info)
 {
-    g_intel.aux_ctx = IntelAuxCtx{&g, kEdpDdiPort};
+    g_intel.aux_ctx = IntelAuxCtx{g, kEdpDdiPort, true};
     u8 caps[kEdpDisplayCtlCapSize]{};
     if (!AuxRead(&g_intel.aux_ctx, kDpEdpDpcdRev, caps, kEdpDisplayCtlCapSize))
+    {
+        g_intel.aux_ctx = IntelAuxCtx{};
         return false; // nothing answering on DDI-A
+    }
     // An external DP sink reads the eDP-only block 0x700..0x702 as zero
     // (reserved); any eDP panel reports at least one capability bit.
     info->edp_dpcd_seen = (caps[0] | caps[1] | caps[2]) != 0u;
     info->edp_rev_ge_15 = caps[0] >= kDpEdp15;
     const DpAuxOps ops{AuxRead, AuxWrite, &g_intel.aux_ctx};
     if (!g_intel.edp.Probe(ops))
+    {
+        g_intel.aux_ctx = IntelAuxCtx{};
         return false;
+    }
     g_intel.aux_ready = true;
     info->edp_aux_ready = true;
     arch::SerialWrite("[backlight/intel] edp-aux rev=");

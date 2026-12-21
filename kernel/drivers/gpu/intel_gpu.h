@@ -68,36 +68,41 @@ struct BltSurfaceDescriptor
 };
 
 // Shared BAR0 MMIO accessors used by every Intel GPU TU (intel_gpu,
-// intel_forcewake, …). Bounds-checked against the mapped BAR; a read
-// past the map returns all-ones (the dead-decode sentinel), a write
-// past it is dropped. `volatile` so the compiler never reorders or
-// elides register touches.
+// intel_forcewake, ...). Bounds-checked against BoundedBar0MapSize
+// (the actual mapped aperture cap, <= 16 MiB) using overflow-safe
+// subtraction; a read past the map returns all-ones (the dead-decode
+// sentinel), a write past it is dropped. `volatile` so the compiler
+// never reorders or elides register touches.
 inline u32 IntelReg32(const GpuInfo& g, u64 offset)
 {
-    if (g.mmio_virt == nullptr || offset + 4 > g.mmio_size)
+    const u64 mapped = BoundedBar0MapSize(g.vendor_id, g.mmio_size);
+    if (g.mmio_virt == nullptr || offset > mapped || (mapped - offset) < sizeof(u32))
         return 0xFFFFFFFFu;
     return *reinterpret_cast<volatile u32*>(static_cast<u8*>(g.mmio_virt) + offset);
 }
 
 inline void IntelReg32Write(const GpuInfo& g, u64 offset, u32 value)
 {
-    if (g.mmio_virt == nullptr || offset + 4 > g.mmio_size)
+    const u64 mapped = BoundedBar0MapSize(g.vendor_id, g.mmio_size);
+    if (g.mmio_virt == nullptr || offset > mapped || (mapped - offset) < sizeof(u32))
         return;
     *reinterpret_cast<volatile u32*>(static_cast<u8*>(g.mmio_virt) + offset) = value;
 }
 
-// 64-bit variants — the GGTT page-table (upper half of BAR0) holds
+// 64-bit variants -- the GGTT page-table (upper half of BAR0) holds
 // 64-bit PTEs, written through this same BAR alias.
 inline u64 IntelReg64(const GpuInfo& g, u64 offset)
 {
-    if (g.mmio_virt == nullptr || offset + 8 > g.mmio_size)
+    const u64 mapped = BoundedBar0MapSize(g.vendor_id, g.mmio_size);
+    if (g.mmio_virt == nullptr || offset > mapped || (mapped - offset) < sizeof(u64))
         return ~0ull;
     return *reinterpret_cast<volatile u64*>(static_cast<u8*>(g.mmio_virt) + offset);
 }
 
 inline void IntelReg64Write(const GpuInfo& g, u64 offset, u64 value)
 {
-    if (g.mmio_virt == nullptr || offset + 8 > g.mmio_size)
+    const u64 mapped = BoundedBar0MapSize(g.vendor_id, g.mmio_size);
+    if (g.mmio_virt == nullptr || offset > mapped || (mapped - offset) < sizeof(u64))
         return;
     *reinterpret_cast<volatile u64*>(static_cast<u8*>(g.mmio_virt) + offset) = value;
 }
@@ -259,10 +264,11 @@ void Probe(GpuInfo& g);
 /// until it catches up to RCS_TAIL. On success `g_brought_up`
 /// flips to true, the ring buffer is retained for the lifetime
 /// of the boot, and `[gpu/intel/rcs] ring online …` is logged.
-/// On timeout the ring is disabled, the buffer is freed, a
-/// `kGpuRingBringupFail` probe fires (carrying the last-seen
+/// On timeout the ring is stopped and quiesced; if MODE_IDLE is not
+/// confirmed, the ring buffer is quarantined for the boot instead of
+/// freed. A `kGpuRingBringupFail` probe fires (carrying the last-seen
 /// RCS_HEAD value as `value`), one `KLOG_WARN` line is emitted,
-/// and `Unsupported` is returned. Idempotent — a second call
+/// and `Unsupported` is returned. Idempotent -- a second call
 /// after success returns `AlreadyExists` without poking the
 /// engine again.
 ::duetos::core::Result<void> Bringup(GpuInfo& g);
@@ -286,5 +292,12 @@ bool IsBroughtUp();
 /// hardware that doesn't expose a working RCS today is a
 /// documented limitation, not a kernel bug.
 void IntelRcsRingSelfTest();
+
+#if defined(DUETOS_HOST_TEST)
+/// Reset module-scope Intel GPU driver state between host unit test cases.
+void ResetStateForTest();
+/// Number of timed-out DMA buffers quarantined instead of freed.
+u32 QuarantinedDmaCountForTest();
+#endif
 
 } // namespace duetos::drivers::gpu::intel

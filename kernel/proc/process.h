@@ -402,6 +402,12 @@ struct Process
     // exists, the scheduler publishes the last Task's exit code at the exact
     // last-Task boundary. Readers expose STILL_ACTIVE until lifecycle Exited.
     u64 win32_exit_status;
+    // Monotonic 100-ns exit timestamp published with release semantics before
+    // ProcessLifecycleState::Exited becomes visible. Zero until Exited; strictly
+    // positive once Exited so callers (e.g. SYS_PROCESS_QUERY_INFO ProcessTimes
+    // and duet_process_wait) can distinguish termination from a running process
+    // even when the child exited with code 259 (STILL_ACTIVE).
+    i64 win32_exit_time_100ns;
     // Immutable exact parent captured by ProcessCreate. First-Task
     // publication uses it under the scheduler lifetime lock to compose Job
     // inheritance with the one-shot external publication gate.
@@ -2417,6 +2423,11 @@ void ProcessPublishLastTaskExitCodeIfUnset(Process* process, u32 exit_code);
 /// Win32 process-query result: STILL_ACTIVE until terminal lifecycle
 /// publication, then the exact durable DWORD selected above.
 u32 ProcessWin32ExitCodeSnapshot(const Process* process);
+
+/// Win32 ProcessTimes ExitTime (100-ns units): 0 until terminal lifecycle
+/// publication (`Exited`), then strictly positive (`>= 1`). Allows callers to
+/// detect termination unambiguously even when the exit code is 259 (STILL_ACTIVE).
+i64 ProcessExitTimeSnapshot(const Process* process);
 
 /// Snapshot immutable identity metadata. Safe for a retained Process in every
 /// lifecycle state, including Exited.

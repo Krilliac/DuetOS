@@ -92,6 +92,7 @@ struct NetState
     bool dma_armed;
     bool dma_published;
     bool device_faulted;
+    bool detach_requested;
     bool s3_suspended;
     u64 negotiated_features;
     u32 iface_index;
@@ -134,6 +135,7 @@ constinit NetState g_net = {
     .dma_armed = false,
     .dma_published = false,
     .device_faulted = false,
+    .detach_requested = false,
     .s3_suspended = false,
     .negotiated_features = 0,
     .iface_index = kInvalidInterface,
@@ -296,7 +298,7 @@ StartDisposition TryBeginStart(NetState& state, pci::DeviceAddress expected_addr
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(state.lifecycle_lock);
     StartDisposition disposition = StartDisposition::Reject;
-    if (state.phase == LifecyclePhase::Idle && state.transport_staged &&
+    if (state.phase == LifecyclePhase::Idle && state.transport_staged && !state.detach_requested &&
         contract::SameDeviceAddress(state.transport_fingerprint.address, expected_address))
     {
         state.phase = LifecyclePhase::Starting;
@@ -335,10 +337,13 @@ void SetPhase(NetState& state, LifecyclePhase phase)
 bool CompleteStart(NetState& state)
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(state.lifecycle_lock);
-    const bool complete = state.phase == LifecyclePhase::Starting && !state.device_faulted && state.stack_bound &&
-                          state.dma_published && driver_lifetime::DriverOperationGateIsOpen(&state.operations);
+    const bool complete = state.phase == LifecyclePhase::Starting && !state.device_faulted && !state.detach_requested &&
+                          state.stack_bound && state.dma_published &&
+                          driver_lifetime::DriverOperationGateIsOpen(&state.operations);
     if (complete)
         state.phase = LifecyclePhase::Running;
+    else if (state.phase == LifecyclePhase::Starting)
+        state.phase = LifecyclePhase::Stopping;
     sync::SpinLockRelease(state.lifecycle_lock, flags);
     return complete;
 }
@@ -500,7 +505,7 @@ void MarkDeviceFaulted(NetState& state)
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(state.lifecycle_lock);
     state.device_faulted = true;
-    if (state.phase == LifecyclePhase::Running || state.phase == LifecyclePhase::Starting)
+    if (state.phase == LifecyclePhase::Running)
         state.phase = LifecyclePhase::Quarantined;
     sync::SpinLockRelease(state.lifecycle_lock, flags);
 }
@@ -810,6 +815,26 @@ void ReleaseIrqVector(NetState& state, bool device_cannot_signal)
     state.irq_vector = 0;
 }
 
+// Forget the staged transport and release its DP-20 DMA identity. Callers have
+// proven no queue memory is armed (FreeDmaStorage ran, or nothing was ever
+// allocated). DmaDeviceDetach waits for IOTLB flushes, so it runs after the
+// lifecycle lock is dropped (process context).
+void DropStagedTransport(NetState& state)
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(state.lifecycle_lock);
+    mm::DmaDevice* const dma_device = state.layout.dma_device;
+    state.transport_staged = false;
+    state.detach_requested = false;
+    state.layout = {};
+    state.transport_fingerprint = {};
+    state.pci_command_safe = 0;
+    state.s3_suspended = false;
+    state.phase = LifecyclePhase::Idle;
+    sync::SpinLockRelease(state.lifecycle_lock, flags);
+    if (dma_device != nullptr)
+        mm::DmaDeviceDetach(dma_device);
+}
+
 contract::TeardownProof StopHardwareAndDisarm(NetState& state, bool joins_complete, bool stack_unbound)
 {
     contract::TeardownProof proof{};
@@ -817,21 +842,14 @@ contract::TeardownProof StopHardwareAndDisarm(NetState& state, bool joins_comple
     proof.operations_drained = driver_lifetime::DriverOperationGatePinCount(&state.operations) == 0;
     proof.stack_unbound = stack_unbound;
     // Clear BME before the device reset, then require both independent
-    // read-back proofs before releasing DMA. If the device physically
-    // vanished (PCI vendor/device == 0xFFFF/0xFFFFFFFF), it cannot DMA.
-    if (VirtioPciDeviceGone(&state.layout))
-    {
-        proof.bus_master_disabled = true;
-        proof.device_reset = true;
-    }
-    else
-    {
-        proof.bus_master_disabled = SetBusMaster(state, false);
-        proof.device_reset = ResetDevice(state);
-    }
+    // read-back proofs before releasing DMA or the MSI-X vector. A transient
+    // 0xFF device_status read never synthesizes stop proof: retain DMA and IRQ
+    // rather than trusting a device that failed to confirm reset + BME off.
+    proof.bus_master_disabled = SetBusMaster(state, false);
+    proof.device_reset = ResetDevice(state);
     if (proof.device_reset && proof.bus_master_disabled)
         state.dma_published = false;
-    ReleaseIrqVector(state, proof.bus_master_disabled);
+    ReleaseIrqVector(state, proof.device_reset && proof.bus_master_disabled);
     return proof;
 }
 
@@ -862,7 +880,18 @@ bool AbortBringUp(NetState& state, u64 worker_generation)
     }
     FreeDmaStorage(state);
     ClearRuntimeFields(state);
-    SetPhase(state, LifecyclePhase::Idle);
+    bool drop = false;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(state.lifecycle_lock);
+        drop = state.detach_requested;
+        if (drop)
+            state.phase = LifecyclePhase::Stopping;
+        else
+            state.phase = LifecyclePhase::Idle;
+        sync::SpinLockRelease(state.lifecycle_lock, flags);
+    }
+    if (drop)
+        DropStagedTransport(state);
     return true;
 }
 
@@ -889,25 +918,6 @@ bool QuiesceStartedContext(NetState& state)
     FreeDmaStorage(state);
     ClearRuntimeFields(state);
     return true;
-}
-
-// Forget the staged transport and release its DP-20 DMA identity. Callers have
-// proven no queue memory is armed (FreeDmaStorage ran, or nothing was ever
-// allocated). DmaDeviceDetach waits for IOTLB flushes, so it runs after the
-// lifecycle lock is dropped (process context).
-void DropStagedTransport(NetState& state)
-{
-    const sync::IrqFlags flags = sync::SpinLockAcquire(state.lifecycle_lock);
-    mm::DmaDevice* const dma_device = state.layout.dma_device;
-    state.transport_staged = false;
-    state.layout = {};
-    state.transport_fingerprint = {};
-    state.pci_command_safe = 0;
-    state.s3_suspended = false;
-    state.phase = LifecyclePhase::Idle;
-    sync::SpinLockRelease(state.lifecycle_lock, flags);
-    if (dma_device != nullptr)
-        mm::DmaDeviceDetach(dma_device);
 }
 
 } // namespace
@@ -1134,10 +1144,25 @@ bool VirtioNetRestart(pci::DeviceAddress expected_address, u32 iface_index, Virt
     }
     if (!CompleteStart(g_net))
     {
+        // CompleteStart atomically transitioned Starting -> Stopping under
+        // lifecycle_lock, so this path has exclusive teardown ownership.
         if (!QuiesceStartedContext(g_net))
+        {
             SetPhase(g_net, LifecyclePhase::Quarantined);
+        }
         else
-            SetPhase(g_net, LifecyclePhase::Idle);
+        {
+            bool drop = false;
+            {
+                const sync::IrqFlags flags = sync::SpinLockAcquire(g_net.lifecycle_lock);
+                drop = g_net.detach_requested;
+                if (!drop)
+                    g_net.phase = LifecyclePhase::Idle;
+                sync::SpinLockRelease(g_net.lifecycle_lock, flags);
+            }
+            if (drop)
+                DropStagedTransport(g_net);
+        }
         return false;
     }
 
@@ -1186,9 +1211,27 @@ bool VirtioNetQuiesce()
 
 bool VirtioNetDetach(pci::DeviceAddress addr)
 {
-    if (!VirtioNetIsStaged(addr))
-        return false;
-    MarkDeviceFaulted(g_net);
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_net.lifecycle_lock);
+        const bool staged =
+            g_net.transport_staged && contract::SameDeviceAddress(g_net.transport_fingerprint.address, addr);
+        if (!staged)
+        {
+            sync::SpinLockRelease(g_net.lifecycle_lock, flags);
+            return false;
+        }
+        g_net.device_faulted = true;
+        g_net.detach_requested = true;
+        if (g_net.phase == LifecyclePhase::Running)
+            g_net.phase = LifecyclePhase::Quarantined;
+        const bool busy = (g_net.phase == LifecyclePhase::Starting || g_net.phase == LifecyclePhase::Stopping);
+        sync::SpinLockRelease(g_net.lifecycle_lock, flags);
+        if (busy)
+        {
+            (void)driver_lifetime::DriverOperationGateClose(&g_net.operations);
+            return false;
+        }
+    }
     (void)driver_lifetime::DriverOperationGateClose(&g_net.operations);
     const bool quiesced = VirtioNetQuiesce();
     // A failed quiesce retains the DMA storage, so the domain stays too.

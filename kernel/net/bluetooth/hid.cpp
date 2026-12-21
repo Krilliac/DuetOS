@@ -232,16 +232,18 @@ struct BtHidAuthEntry
 {
     bool live;
     u16 acl_handle;
+    u64 adapter_gen;
 };
 constinit bool g_require_auth = false;
 constinit BtHidAuthEntry g_auth[kBtHidMaxConnections] = {};
 constinit u64 g_unauth_drops = 0u;
+constinit u64 g_adapter_gen = 1u;
 
 BtHidAuthEntry* FindAuthLocked(u16 acl_handle)
 {
     for (u32 i = 0; i < kBtHidMaxConnections; ++i)
     {
-        if (g_auth[i].live && g_auth[i].acl_handle == acl_handle)
+        if (g_auth[i].live && g_auth[i].acl_handle == acl_handle && g_auth[i].adapter_gen == g_adapter_gen)
             return &g_auth[i];
     }
     return nullptr;
@@ -460,6 +462,28 @@ void BtHidInit()
     KLOG_INFO("net/bluetooth/hid", "online");
 }
 
+void BtHidResetAll(bool clear_acl_sink)
+{
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    for (u32 i = 0; i < kBtHidMaxConnections; ++i)
+    {
+        g_state.conns[i] = {};
+        g_auth[i] = {};
+    }
+    if (clear_acl_sink)
+        g_acl_sink = nullptr;
+    ++g_adapter_gen;
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+}
+
+u64 BtHidAdapterGeneration()
+{
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    const u64 gen = g_adapter_gen;
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    return gen;
+}
+
 ::duetos::core::Result<void> BtHidRegisterLeKeyboard(u16 acl_handle, u16 att_report_handle)
 {
     auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
@@ -544,6 +568,7 @@ bool BtHidSetLinkAuthorized(u16 acl_handle, bool authorized)
             {
                 g_auth[i].live = true;
                 g_auth[i].acl_handle = acl_handle;
+                g_auth[i].adapter_gen = g_adapter_gen;
                 ok = true;
                 break;
             }

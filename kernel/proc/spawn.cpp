@@ -583,6 +583,13 @@ bool LoadLinuxInterpElf(const fs::RamfsNode* root, const char* interp_path, u8**
     return false;
 }
 
+u64 ComputeNativeStackPagesForBudget(u64 frame_budget)
+{
+    if (frame_budget >= 64)
+        return 4; // 16 KiB for native apps (argv/envp + shell/duet-pkg stack frames)
+    return 1;     // 4 KiB for tight sandbox budgets (e.g. kFrameBudgetSandbox = 8)
+}
+
 u64 ComputeLinuxStackPagesForBudget(u64 frame_budget)
 {
     if (frame_budget >= 512)
@@ -657,6 +664,42 @@ bool PopulateLinuxInitialStack(mm::AddressSpace* as, const ElfLoadResult& r, con
     return true;
 }
 
+bool PopulateNativeInitialStack(mm::AddressSpace* as, const ElfLoadResult& r, const char* const* argv, u64 argc,
+                                const char* const* envp, u64 envc, u64* out_rsp_init)
+{
+    if (as == nullptr || !r.ok || r.stack_top <= r.stack_va || out_rsp_init == nullptr)
+        return false;
+
+    const u64 stack_span = r.stack_top - r.stack_va;
+    constexpr u64 kMaxStageCap = 16ULL * 1024;
+    const u64 stage_cap = (stack_span < kMaxStageCap) ? stack_span : kMaxStageCap;
+    u8* stage = static_cast<u8*>(mm::KMalloc(stage_cap));
+    if (stage == nullptr)
+        return false;
+
+    ElfNativeStackSpec spec{};
+    spec.stack_va = r.stack_va;
+    spec.stack_top = r.stack_top;
+    spec.argv = argv;
+    spec.argc = argc;
+    spec.envp = envp;
+    spec.envc = envc;
+
+    u64 rsp_init = 0;
+    u64 bytes_used = 0;
+    const bool built = ElfBuildNativeInitialStack(spec, stage, stage_cap, &rsp_init, &bytes_used);
+    bool written = false;
+    if (built)
+    {
+        written = WriteUserRangeToAddressSpace(as, rsp_init, stage + (stage_cap - bytes_used), bytes_used);
+    }
+    mm::KFree(stage);
+    if (!written)
+        return false;
+    *out_rsp_init = rsp_init;
+    return true;
+}
+
 u64 SpawnElfFile(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps, const fs::RamfsNode* root,
                  u64 frame_budget, u64 tick_budget)
 {
@@ -666,6 +709,15 @@ u64 SpawnElfFile(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps
 u64 SpawnElfFile(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps, const fs::RamfsNode* root,
                  u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, SpawnPrepareCallback prepare,
                  void* prepare_context)
+{
+    return SpawnElfFile(name, elf_bytes, elf_len, caps, root, frame_budget, tick_budget, cap_ceiling,
+                        /*exec_path=*/nullptr, /*argv=*/nullptr, /*argc=*/0, /*envp=*/nullptr, /*envc=*/0, prepare,
+                        prepare_context);
+}
+
+u64 SpawnElfFile(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps, const fs::RamfsNode* root,
+                 u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, const char* exec_path, const char* const* argv,
+                 u64 argc, const char* const* envp, u64 envc, SpawnPrepareCallback prepare, void* prepare_context)
 {
     using arch::SerialWrite;
     using arch::SerialWriteHex;
@@ -681,8 +733,8 @@ u64 SpawnElfFile(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps
     char interp_probe[kElfInterpPathMax]{};
     if ((elf_len > 7 && elf_bytes[7] == 3) || ElfReadInterp(elf_bytes, elf_len, interp_probe, sizeof(interp_probe)))
     {
-        return SpawnElfLinux(name, elf_bytes, elf_len, caps, root, frame_budget, tick_budget, cap_ceiling, prepare,
-                             prepare_context);
+        return SpawnElfLinux(name, elf_bytes, elf_len, caps, root, frame_budget, tick_budget, cap_ceiling, exec_path,
+                             argv, argc, envp, envc, prepare, prepare_context);
     }
     // Fire the `inspect arm` latch if the operator armed it
     // before spawning. No-op when unarmed; one-shot when armed.
@@ -693,7 +745,9 @@ u64 SpawnElfFile(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps
     {
         return 0;
     }
-    const ElfLoadResult r = ElfLoad(elf_bytes, elf_len, as);
+    ElfLoadOptions load_opts{};
+    load_opts.stack_pages = ComputeNativeStackPagesForBudget(frame_budget);
+    const ElfLoadResult r = ElfLoadEx(elf_bytes, elf_len, as, load_opts);
     if (!r.ok)
     {
         // ElfLoad may have installed partial mappings; Release
@@ -708,6 +762,24 @@ u64 SpawnElfFile(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps
         AddressSpaceRelease(as);
         return 0;
     }
+
+    // Populate SysV AMD64 native initial stack (argc, argv[], NULL, envp[],
+    // NULL, strings) so crt0.S delivers real argc/argv/envp to main().
+    const char* eff_exec_path = (exec_path != nullptr && exec_path[0] != '\0')
+                                    ? exec_path
+                                    : ((name != nullptr && name[0] != '\0') ? name : "/native");
+    const char* default_argv[1] = {eff_exec_path};
+    const char* const* eff_argv = (argc > 0 && argv != nullptr) ? argv : default_argv;
+    const u64 eff_argc = (argc > 0 && argv != nullptr) ? argc : 1;
+
+    u64 rsp_init = 0;
+    if (!PopulateNativeInitialStack(as, r, eff_argv, eff_argc, envp, envc, &rsp_init))
+    {
+        ProcessRelease(proc);
+        return 0;
+    }
+    proc->user_rsp_init = rsp_init;
+
     if (prepare != nullptr && !prepare(proc, prepare_context))
     {
         ProcessRelease(proc);
