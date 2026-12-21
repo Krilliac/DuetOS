@@ -134,14 +134,78 @@ enum class ExtControlFile : u8
 static_assert(static_cast<u32>(ExtControlFile::IoMax) == kLinuxCgroupExtControlFileCount,
               "ExtControlFile kinds must stay dense 1..kLinuxCgroupExtControlFileCount (getdents64 enumerates them)");
 
+inline constexpr u64 kIoWindowUs = 1000000ULL;
+
+struct IoRuleWindow
+{
+    bool anchored;
+    u64 window_start_us;
+    u64 window_gen;
+    u64 read_bytes;
+    u64 write_bytes;
+    u64 read_iops;
+    u64 write_iops;
+};
+
+static_assert(proc::cgroup::kCgroupMaxDepth + 1u <= kLinuxCgroupIoReceiptCap,
+              "LinuxCgroupIoChargeReceipt must hold an entire ancestor chain");
+
+constinit u64 g_next_io_window_gen = 1ULL;
+
 struct CgroupExtendedState
 {
     LinuxCgroupMemoryEvents mem_events;
     LinuxCgroupPidsEvents pids_events;
     LinuxCgroupIoRule io_rules[kLinuxCgroupIoMaxRules];
+    IoRuleWindow io_windows[kLinuxCgroupIoMaxRules];
 };
 
 constinit CgroupExtendedState g_ext_states[proc::cgroup::kCgroupMaxNodes] = {};
+
+// Number of active io.max rules across all cgroups. Mutated solely under
+// g_ext_lock via RecountActiveIoRulesLocked; LinuxCgroupChargePidIo reads it
+// lock-free (acquire) to fast-skip when no io.max rule is configured.
+#if defined(_MSC_VER) && !defined(__clang__)
+volatile long g_active_io_rules = 0;
+
+u32 ActiveIoRulesLoad()
+{
+    return static_cast<u32>(_InterlockedCompareExchange(&g_active_io_rules, 0L, 0L));
+}
+
+void ActiveIoRulesStore(u32 value)
+{
+    (void)_InterlockedExchange(&g_active_io_rules, static_cast<long>(value));
+}
+#else
+constinit u32 g_active_io_rules = 0u;
+
+u32 ActiveIoRulesLoad()
+{
+    return __atomic_load_n(&g_active_io_rules, __ATOMIC_ACQUIRE);
+}
+
+void ActiveIoRulesStore(u32 value)
+{
+    __atomic_store_n(&g_active_io_rules, value, __ATOMIC_RELEASE);
+}
+#endif
+
+void RecountActiveIoRulesLocked()
+{
+    u32 count = 0u;
+    for (u32 n = 0u; n < proc::cgroup::kCgroupMaxNodes; ++n)
+    {
+        for (u32 r = 0u; r < kLinuxCgroupIoMaxRules; ++r)
+        {
+            if (g_ext_states[n].io_rules[r].in_use)
+            {
+                ++count;
+            }
+        }
+    }
+    ActiveIoRulesStore(count);
+}
 
 // CLONE_THREAD pids.max ledger: one row per live thread charged against its
 // process's cgroup. Rows go Pending (charged, tid unknown) -> Bound (tid
@@ -162,6 +226,62 @@ struct ThreadChargeSlot
 };
 
 constinit ThreadChargeSlot g_thread_charges[kLinuxCgroupMaxThreadCharges] = {};
+
+// Number of ledger rows in ThreadChargeState::Bound. Mutated solely through
+// SetThreadChargeRowLocked (caller holds g_ext_lock, so load+store cannot lose
+// an update) and published with release semantics; LinuxCgroupOnTaskExit reads
+// it lock-free (acquire). A task's own Bind runs in its SchedCreateUserPrepared
+// initializer before the Task is published, so an exiting task holding a row
+// always observes >= 1.
+#if defined(_MSC_VER) && !defined(__clang__)
+volatile long g_bound_thread_charges = 0;
+
+u32 BoundThreadChargesLoad()
+{
+    return static_cast<u32>(_InterlockedCompareExchange(&g_bound_thread_charges, 0L, 0L));
+}
+
+void BoundThreadChargesStore(u32 value)
+{
+    (void)_InterlockedExchange(&g_bound_thread_charges, static_cast<long>(value));
+}
+#else
+constinit u32 g_bound_thread_charges = 0u;
+
+u32 BoundThreadChargesLoad()
+{
+    return __atomic_load_n(&g_bound_thread_charges, __ATOMIC_ACQUIRE);
+}
+
+void BoundThreadChargesStore(u32 value)
+{
+    __atomic_store_n(&g_bound_thread_charges, value, __ATOMIC_RELEASE);
+}
+#endif
+
+// Slow-path scans taken by LinuxCgroupOnTaskExit. Guarded by g_ext_lock.
+constinit u64 g_thread_charge_exit_scans = 0u;
+
+// The single mutation point for g_thread_charges rows. Caller holds g_ext_lock.
+void SetThreadChargeRowLocked(u32 slot, const ThreadChargeSlot& next)
+{
+    const bool was_bound = g_thread_charges[slot].state == ThreadChargeState::Bound;
+    const bool now_bound = next.state == ThreadChargeState::Bound;
+    g_thread_charges[slot] = next;
+    if (was_bound == now_bound)
+    {
+        return;
+    }
+    const u32 current = BoundThreadChargesLoad();
+    if (now_bound)
+    {
+        BoundThreadChargesStore(current + 1u);
+    }
+    else if (current != 0u)
+    {
+        BoundThreadChargesStore(current - 1u);
+    }
+}
 
 inline constexpr u64 kMaxU64Val = 0xFFFFFFFFFFFFFFFFULL;
 inline constexpr u64 kMaxU32Val = 0xFFFFFFFFULL;
@@ -524,6 +644,7 @@ void ResetExtStateForId(u32 cgroup_id)
     }
     CgroupLinuxLockGuard guard(g_ext_lock);
     g_ext_states[cgroup_id] = CgroupExtendedState{};
+    RecountActiveIoRulesLocked();
 }
 
 bool SliceEqLocal(const char* s, usize len, const char* lit)
@@ -896,6 +1017,12 @@ i64 ApplyIoMaxWrite(u32 cgroup_id, const char* data, usize len)
             {
                 return err;
             }
+            // Linux cgroup v2 io.max rejects 0 limits (-EINVAL); only positive
+            // integers or "max" are valid so rules cannot livelock I/O forever.
+            if (parsed == 0ULL)
+            {
+                return kErrInval;
+            }
         }
         if (SliceEqLocal(kv_tok, eq, "rbps"))
         {
@@ -949,23 +1076,25 @@ i64 ApplyIoMaxWrite(u32 cgroup_id, const char* data, usize len)
 
     CgroupLinuxLockGuard guard(g_ext_lock);
     LinuxCgroupIoRule* rules = g_ext_states[cgroup_id].io_rules;
-    LinuxCgroupIoRule* slot = nullptr;
+    IoRuleWindow* windows = g_ext_states[cgroup_id].io_windows;
+    u32 slot_idx = kLinuxCgroupIoMaxRules;
     for (u32 i = 0u; i < kLinuxCgroupIoMaxRules; ++i)
     {
         if (rules[i].in_use && rules[i].dev_major == dev_major && rules[i].dev_minor == dev_minor)
         {
-            slot = &rules[i];
+            slot_idx = i;
             break;
         }
-        if (!rules[i].in_use && slot == nullptr)
+        if (!rules[i].in_use && slot_idx == kLinuxCgroupIoMaxRules)
         {
-            slot = &rules[i];
+            slot_idx = i;
         }
     }
-    if (slot == nullptr)
+    if (slot_idx == kLinuxCgroupIoMaxRules)
     {
         return kErrNoSpc;
     }
+    LinuxCgroupIoRule* slot = &rules[slot_idx];
     if (!slot->in_use)
     {
         *slot = LinuxCgroupIoRule{
@@ -978,6 +1107,7 @@ i64 ApplyIoMaxWrite(u32 cgroup_id, const char* data, usize len)
             .wiops = kLinuxCgroupIoUnlimited,
             .throttled_ops = 0ULL,
         };
+        windows[slot_idx] = IoRuleWindow{};
     }
     if (set_rbps)
     {
@@ -999,23 +1129,22 @@ i64 ApplyIoMaxWrite(u32 cgroup_id, const char* data, usize len)
         slot->riops == kLinuxCgroupIoUnlimited && slot->wiops == kLinuxCgroupIoUnlimited)
     {
         *slot = LinuxCgroupIoRule{};
+        windows[slot_idx] = IoRuleWindow{};
     }
+    RecountActiveIoRulesLocked();
     return static_cast<i64>(len);
 }
 
-void RecordPidsMaxEventChain(u32 cgroup_id)
+// Walk cgroup_id -> root via snapshots (takes the cgroup lock per hop, never
+// g_ext_lock). Returns the number of ids written to `chain`.
+u32 CollectAncestorChain(u32 cgroup_id, u32 (&chain)[proc::cgroup::kCgroupMaxDepth + 1u])
 {
-    u32 chain[proc::cgroup::kCgroupMaxDepth + 1u];
     u32 chain_len = 0u;
     u32 cur = cgroup_id;
     for (u32 hop = 0u; hop <= proc::cgroup::kCgroupMaxDepth; ++hop)
     {
-        if (cur >= proc::cgroup::kCgroupMaxNodes)
-        {
-            break;
-        }
         proc::cgroup::CgroupNodeSnapshot snap{};
-        if (!proc::cgroup::CgroupGetNodeSnapshot(cur, &snap))
+        if (cur >= proc::cgroup::kCgroupMaxNodes || !proc::cgroup::CgroupGetNodeSnapshot(cur, &snap))
         {
             break;
         }
@@ -1026,6 +1155,39 @@ void RecordPidsMaxEventChain(u32 cgroup_id)
         }
         cur = snap.parent_id;
     }
+    return chain_len;
+}
+
+// Bump memory.events on every node of the chain: `high` for a memory.high
+// crossing, `max` + `oom` for a memory.max refusal. Snapshots first, then
+// g_ext_lock (existing lock order).
+void RecordMemoryEventChain(u32 cgroup_id, bool limit_hit)
+{
+    u32 chain[proc::cgroup::kCgroupMaxDepth + 1u];
+    const u32 chain_len = CollectAncestorChain(cgroup_id, chain);
+    if (chain_len == 0u)
+    {
+        return;
+    }
+    CgroupLinuxLockGuard guard(g_ext_lock);
+    for (u32 i = 0u; i < chain_len; ++i)
+    {
+        if (limit_hit)
+        {
+            ++g_ext_states[chain[i]].mem_events.max;
+            ++g_ext_states[chain[i]].mem_events.oom;
+        }
+        else
+        {
+            ++g_ext_states[chain[i]].mem_events.high;
+        }
+    }
+}
+
+void RecordPidsMaxEventChain(u32 cgroup_id)
+{
+    u32 chain[proc::cgroup::kCgroupMaxDepth + 1u];
+    const u32 chain_len = CollectAncestorChain(cgroup_id, chain);
     if (chain_len == 0u)
     {
         return;
@@ -1986,7 +2148,7 @@ void LinuxCgroupOnProcessExit(u32 pid)
         {
             if (g_thread_charges[i].state != ThreadChargeState::Free && g_thread_charges[i].pid == pid)
             {
-                g_thread_charges[i] = ThreadChargeSlot{};
+                SetThreadChargeRowLocked(i, ThreadChargeSlot{});
             }
         }
     }
@@ -2056,9 +2218,11 @@ i64 LinuxCgroupReserveThreadCharge(u32 pid, u32* out_slot)
         {
             if (g_thread_charges[i].state == ThreadChargeState::Free)
             {
-                g_thread_charges[i].tid = 0u;
-                g_thread_charges[i].pid = pid;
-                g_thread_charges[i].state = ThreadChargeState::Pending;
+                ThreadChargeSlot pending{};
+                pending.tid = 0u;
+                pending.pid = pid;
+                pending.state = ThreadChargeState::Pending;
+                SetThreadChargeRowLocked(i, pending);
                 *out_slot = i;
                 return 0;
             }
@@ -2080,8 +2244,10 @@ void LinuxCgroupBindThreadCharge(u32 slot, u64 tid)
     CgroupLinuxLockGuard guard(g_ext_lock);
     if (g_thread_charges[slot].state == ThreadChargeState::Pending)
     {
-        g_thread_charges[slot].tid = tid;
-        g_thread_charges[slot].state = ThreadChargeState::Bound;
+        ThreadChargeSlot bound = g_thread_charges[slot];
+        bound.tid = tid;
+        bound.state = ThreadChargeState::Bound;
+        SetThreadChargeRowLocked(slot, bound);
     }
 }
 
@@ -2099,7 +2265,7 @@ void LinuxCgroupCancelThreadCharge(u32 slot)
             return;
         }
         pid = g_thread_charges[slot].pid;
-        g_thread_charges[slot] = ThreadChargeSlot{};
+        SetThreadChargeRowLocked(slot, ThreadChargeSlot{});
     }
     (void)proc::cgroup::CgroupUnchargePidTask(pid);
 }
@@ -2110,15 +2276,22 @@ void LinuxCgroupOnTaskExit(u64 tid)
     {
         return;
     }
+    // Fast path: every Linux task exit lands here; with no Bound row there is
+    // nothing to release, so skip g_ext_lock and the ledger scan.
+    if (BoundThreadChargesLoad() == 0u)
+    {
+        return;
+    }
     u32 pid = 0u;
     {
         CgroupLinuxLockGuard guard(g_ext_lock);
+        ++g_thread_charge_exit_scans;
         for (u32 i = 0u; i < kLinuxCgroupMaxThreadCharges; ++i)
         {
             if (g_thread_charges[i].state == ThreadChargeState::Bound && g_thread_charges[i].tid == tid)
             {
                 pid = g_thread_charges[i].pid;
-                g_thread_charges[i] = ThreadChargeSlot{};
+                SetThreadChargeRowLocked(i, ThreadChargeSlot{});
                 break;
             }
         }
@@ -2143,6 +2316,26 @@ u32 LinuxCgroupThreadChargeCount(u32 pid)
     return count;
 }
 
+void LinuxCgroupGetThreadChargeStats(LinuxCgroupThreadChargeStats* out)
+{
+    if (out == nullptr)
+    {
+        return;
+    }
+    CgroupLinuxLockGuard guard(g_ext_lock);
+    u32 recount = 0u;
+    for (u32 i = 0u; i < kLinuxCgroupMaxThreadCharges; ++i)
+    {
+        if (g_thread_charges[i].state == ThreadChargeState::Bound)
+        {
+            ++recount;
+        }
+    }
+    out->bound_rows = BoundThreadChargesLoad();
+    out->bound_rows_recount = recount;
+    out->exit_scans = g_thread_charge_exit_scans;
+}
+
 void LinuxCgroupResetExtendedStateForTest()
 {
     CgroupLinuxLockGuard guard(g_ext_lock);
@@ -2152,14 +2345,19 @@ void LinuxCgroupResetExtendedStateForTest()
     }
     for (u32 i = 0u; i < kLinuxCgroupMaxThreadCharges; ++i)
     {
-        g_thread_charges[i] = ThreadChargeSlot{};
+        SetThreadChargeRowLocked(i, ThreadChargeSlot{});
     }
+    g_thread_charge_exit_scans = 0u;
+    g_next_io_window_gen = 1ULL;
+    RecountActiveIoRulesLocked();
 }
 
-// GAP: memory.max / memory.high are not charged by brk/mmap/munmap or AS
-// teardown (no caller outside the tests) — revisit when mm grows a per-AS
-// commit-accounting seam that a pid-keyed charge (CgroupChargePidMemory, so
-// detach/migrate move it) can hang off.
+// memory.max / memory.high enforcement: Linux brk/mmap/mremap/munmap/execve
+// pre-charge via LinuxCgroupChargePidMemoryChecked and reconcile against exact
+// per-operation charged owned-page deltas so unmapped holes, file VMAs, and
+// borrowed frames never drain memory.current.
+// GAP: demand-filled file-VMA page faults and Win32 SYS_VM_* allocations do
+// not yet charge memory.max — revisit with a frame-ledger charge hook.
 i64 LinuxCgroupChargeMemoryChecked(u32 cgroup_id, u64 bytes, bool* out_high_pressure)
 {
     bool high_hit = false;
@@ -2172,62 +2370,13 @@ i64 LinuxCgroupChargeMemoryChecked(u32 cgroup_id, u64 bytes, bool* out_high_pres
     {
         if (high_hit)
         {
-            u32 chain[proc::cgroup::kCgroupMaxDepth + 1u];
-            u32 chain_len = 0u;
-            u32 cur = cgroup_id;
-            for (u32 hop = 0u; hop <= proc::cgroup::kCgroupMaxDepth; ++hop)
-            {
-                proc::cgroup::CgroupNodeSnapshot snap{};
-                if (cur >= proc::cgroup::kCgroupMaxNodes || !proc::cgroup::CgroupGetNodeSnapshot(cur, &snap))
-                {
-                    break;
-                }
-                chain[chain_len++] = cur;
-                if (cur == proc::cgroup::kCgroupRootId)
-                {
-                    break;
-                }
-                cur = snap.parent_id;
-            }
-            if (chain_len > 0u)
-            {
-                CgroupLinuxLockGuard guard(g_ext_lock);
-                for (u32 i = 0u; i < chain_len; ++i)
-                {
-                    ++g_ext_states[chain[i]].mem_events.high;
-                }
-            }
+            RecordMemoryEventChain(cgroup_id, false);
         }
         return 0;
     }
     if (st == proc::cgroup::CgroupStatus::MemoryLimitExceeded)
     {
-        u32 chain[proc::cgroup::kCgroupMaxDepth + 1u];
-        u32 chain_len = 0u;
-        u32 cur = cgroup_id;
-        for (u32 hop = 0u; hop <= proc::cgroup::kCgroupMaxDepth; ++hop)
-        {
-            proc::cgroup::CgroupNodeSnapshot snap{};
-            if (cur >= proc::cgroup::kCgroupMaxNodes || !proc::cgroup::CgroupGetNodeSnapshot(cur, &snap))
-            {
-                break;
-            }
-            chain[chain_len++] = cur;
-            if (cur == proc::cgroup::kCgroupRootId)
-            {
-                break;
-            }
-            cur = snap.parent_id;
-        }
-        if (chain_len > 0u)
-        {
-            CgroupLinuxLockGuard guard(g_ext_lock);
-            for (u32 i = 0u; i < chain_len; ++i)
-            {
-                ++g_ext_states[chain[i]].mem_events.max;
-                ++g_ext_states[chain[i]].mem_events.oom;
-            }
-        }
+        RecordMemoryEventChain(cgroup_id, true);
         return kErrNoMem;
     }
     if (st == proc::cgroup::CgroupStatus::NotFound)
@@ -2249,6 +2398,94 @@ i64 LinuxCgroupUnchargeMemory(u32 cgroup_id, u64 bytes)
         return kErrNoEnt;
     }
     return kErrInval;
+}
+
+i64 LinuxCgroupChargePidMemoryChecked(u32 pid, u64 bytes, bool* out_high_pressure)
+{
+    if (out_high_pressure != nullptr)
+    {
+        *out_high_pressure = false;
+    }
+    if (pid == 0u || bytes == 0u)
+    {
+        return 0;
+    }
+    bool high_hit = false;
+    const proc::cgroup::CgroupStatus st = proc::cgroup::CgroupChargePidMemory(pid, bytes, &high_hit);
+    if (out_high_pressure != nullptr)
+    {
+        *out_high_pressure = high_hit;
+    }
+    if (st == proc::cgroup::CgroupStatus::NotFound)
+    {
+        return 0; // unattached process: unconstrained
+    }
+    if (st == proc::cgroup::CgroupStatus::Ok)
+    {
+        if (high_hit)
+        {
+            const u32 cg_id = proc::cgroup::CgroupLookupPid(pid);
+            if (cg_id != proc::cgroup::kCgroupInvalidId)
+            {
+                RecordMemoryEventChain(cg_id, false);
+            }
+        }
+        return 0;
+    }
+    if (st == proc::cgroup::CgroupStatus::MemoryLimitExceeded)
+    {
+        const u32 cg_id = proc::cgroup::CgroupLookupPid(pid);
+        if (cg_id != proc::cgroup::kCgroupInvalidId)
+        {
+            RecordMemoryEventChain(cg_id, true);
+        }
+        return kErrNoMem;
+    }
+    return kErrInval;
+}
+
+void LinuxCgroupUnchargePidMemoryClamped(u32 pid, u64 bytes)
+{
+    if (pid == 0u || bytes == 0u)
+    {
+        return;
+    }
+    (void)proc::cgroup::CgroupUnchargePidMemoryClamped(pid, bytes, nullptr);
+}
+
+// Per-operation memory reconciliation: callers pass the exact counts of charged
+// owned pages freed (`freed_pages`) and mapped (`mapped_pages`) by THIS VM
+// operation (never a global AS snapshot that could race demand faults or
+// truncate revocations).
+// GAP: fork(2) COW shared frames remain charged to the parent (child starts at
+// memory_bytes=0; clamped uncharge prevents child munmap from underflowing the
+// parent) — revisit with shared-frame cgroup ownership attribution.
+void LinuxCgroupReconcilePidMemory(u32 pid, u64 precharged_bytes, u64 freed_pages, u64 mapped_pages, u64 page_size)
+{
+    if (pid == 0u || page_size == 0u)
+    {
+        return;
+    }
+    if (mapped_pages >= freed_pages)
+    {
+        const u64 delta_pages = mapped_pages - freed_pages;
+        const u64 actual_grow = (delta_pages > (kMaxU64Val / page_size)) ? kMaxU64Val : (delta_pages * page_size);
+        if (precharged_bytes > actual_grow)
+        {
+            LinuxCgroupUnchargePidMemoryClamped(pid, precharged_bytes - actual_grow);
+        }
+        else if (actual_grow > precharged_bytes)
+        {
+            // Best-effort top-up if an operation grew slightly beyond precharge.
+            (void)LinuxCgroupChargePidMemoryChecked(pid, actual_grow - precharged_bytes, nullptr);
+        }
+        return;
+    }
+    const u64 shrink_pages = freed_pages - mapped_pages;
+    const u64 actual_shrink = (shrink_pages > (kMaxU64Val / page_size)) ? kMaxU64Val : (shrink_pages * page_size);
+    const u64 refund =
+        (actual_shrink > (kMaxU64Val - precharged_bytes)) ? kMaxU64Val : (precharged_bytes + actual_shrink);
+    LinuxCgroupUnchargePidMemoryClamped(pid, refund);
 }
 
 bool LinuxCgroupGetMemoryEvents(u32 cgroup_id, LinuxCgroupMemoryEvents* out)
@@ -2273,30 +2510,234 @@ bool LinuxCgroupGetPidsEvents(u32 cgroup_id, LinuxCgroupPidsEvents* out)
     return true;
 }
 
-// GAP: io.max rules are stored and evaluable but no read/write path calls this
-// (the caller would need per-cgroup per-device byte/IOPS windows and a
-// throttle-wait policy, neither of which exists) — revisit with the block
-// layer's request accounting.
+bool LinuxCgroupBackingToDev(u8 vfs_backing, u32 vfs_volume, u32* out_major, u32* out_minor)
+{
+    if (out_major == nullptr || out_minor == nullptr)
+    {
+        return false;
+    }
+    // Matches syscall_file.cpp::FillStatRaw / Fat32StDevForVolume st_dev
+    // assignments: FAT32 vol 0 -> 0:1, vol 1 -> 0:2, vol >= 2 -> 0:(16 + vol)
+    // so multi-volume FAT32 never collides with RamVol (0:3)..exFAT (0:8).
+    switch (vfs_backing)
+    {
+    case core::Process::kLinuxFdBackingFat32:
+        *out_major = 0u;
+        *out_minor = (vfs_volume <= 1u) ? (vfs_volume + 1u) : (16u + vfs_volume);
+        return true;
+    case core::Process::kLinuxFdBackingRamVol:
+        *out_major = 0u;
+        *out_minor = 3u;
+        return true;
+    case core::Process::kLinuxFdBackingRamfs:
+        *out_major = 0u;
+        *out_minor = 4u;
+        return true;
+    case core::Process::kLinuxFdBackingDuetFs:
+        *out_major = 0u;
+        *out_minor = 5u;
+        return true;
+    case core::Process::kLinuxFdBackingExt4:
+        *out_major = 0u;
+        *out_minor = 6u;
+        return true;
+    case core::Process::kLinuxFdBackingNtfs:
+        *out_major = 0u;
+        *out_minor = 7u;
+        return true;
+    case core::Process::kLinuxFdBackingExfat:
+        *out_major = 0u;
+        *out_minor = 8u;
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool LinuxCgroupHasActiveIoRules()
+{
+    return ActiveIoRulesLoad() != 0u;
+}
+
+// io.max enforcement: Linux regular-file read/write/pread/pwrite/readv/writev
+// paths charge 1-second rolling per-cgroup per-device byte/IOPS windows here
+// and sleep in bounded slices when throttled.
+// GAP: Win32/native file_route.cpp I/O and async page-cache writeback do not
+// yet charge io.max — revisit with block-layer request accounting.
+u64 LinuxCgroupChargePidIo(u32 pid, u32 dev_major, u32 dev_minor, bool is_write, u64 bytes, u64 now_us,
+                           LinuxCgroupIoChargeReceipt* receipt_out)
+{
+    if (receipt_out != nullptr)
+    {
+        *receipt_out = LinuxCgroupIoChargeReceipt{};
+    }
+    if (pid == 0u || ActiveIoRulesLoad() == 0u)
+    {
+        return 0u;
+    }
+    const u32 cg_id = proc::cgroup::CgroupLookupPid(pid);
+    if (cg_id == proc::cgroup::kCgroupInvalidId)
+    {
+        return 0u;
+    }
+    u32 chain[proc::cgroup::kCgroupMaxDepth + 1u];
+    const u32 chain_len = CollectAncestorChain(cg_id, chain);
+    if (chain_len == 0u)
+    {
+        return 0u;
+    }
+
+    CgroupLinuxLockGuard guard(g_ext_lock);
+    u64 max_wait_us = 0u;
+    for (u32 i = 0u; i < chain_len; ++i)
+    {
+        LinuxCgroupIoRule* rules = g_ext_states[chain[i]].io_rules;
+        IoRuleWindow* windows = g_ext_states[chain[i]].io_windows;
+        for (u32 r = 0u; r < kLinuxCgroupIoMaxRules; ++r)
+        {
+            if (!rules[r].in_use || rules[r].dev_major != dev_major || rules[r].dev_minor != dev_minor)
+            {
+                continue;
+            }
+            IoRuleWindow& win = windows[r];
+            // Never reset an already-anchored window when a concurrent caller
+            // sampled `now_us` before g_ext_lock and arrived out of order
+            // (`now_us < win.window_start_us`): clamp to `window_start_us` so
+            // window time advances monotonically in lock-acquisition order.
+            const u64 eff_now = (win.anchored && now_us < win.window_start_us) ? win.window_start_us : now_us;
+            if (!win.anchored || (eff_now - win.window_start_us) >= kIoWindowUs)
+            {
+                win = IoRuleWindow{};
+                win.anchored = true;
+                win.window_start_us = eff_now;
+                win.window_gen = g_next_io_window_gen++;
+                if (g_next_io_window_gen == 0ULL)
+                {
+                    g_next_io_window_gen = 1ULL;
+                }
+            }
+            const u64 bps_lim = is_write ? rules[r].wbps : rules[r].rbps;
+            const u64 iops_lim = is_write ? rules[r].wiops : rules[r].riops;
+            const u64 cur_bytes = is_write ? win.write_bytes : win.read_bytes;
+            const u64 cur_iops = is_write ? win.write_iops : win.read_iops;
+
+            // Admit a single oversized op on an empty window (cur_bytes == 0,
+            // bps_lim > 0) so a request larger than 1s budget cannot livelock;
+            // subsequent ops throttle until the window rolls over.
+            const bool bps_over =
+                (bps_lim != kLinuxCgroupIoUnlimited) &&
+                (bps_lim == 0u || (cur_bytes > 0u && (bytes > kMaxU64Val - cur_bytes || cur_bytes + bytes > bps_lim)));
+            const bool iops_over = (iops_lim != kLinuxCgroupIoUnlimited) && (cur_iops >= iops_lim);
+            if (bps_over || iops_over)
+            {
+                ++rules[r].throttled_ops;
+                const u64 elapsed = eff_now - win.window_start_us;
+                const u64 rem = (elapsed < kIoWindowUs) ? (kIoWindowUs - elapsed) : 1ULL;
+                if (rem > max_wait_us)
+                {
+                    max_wait_us = rem;
+                }
+            }
+        }
+    }
+    if (max_wait_us > 0u)
+    {
+        return max_wait_us;
+    }
+
+    if (receipt_out != nullptr)
+    {
+        receipt_out->count = 0u;
+        receipt_out->is_write = is_write;
+        receipt_out->charged_bytes = bytes;
+    }
+    for (u32 i = 0u; i < chain_len; ++i)
+    {
+        LinuxCgroupIoRule* rules = g_ext_states[chain[i]].io_rules;
+        IoRuleWindow* windows = g_ext_states[chain[i]].io_windows;
+        for (u32 r = 0u; r < kLinuxCgroupIoMaxRules; ++r)
+        {
+            if (!rules[r].in_use || rules[r].dev_major != dev_major || rules[r].dev_minor != dev_minor)
+            {
+                continue;
+            }
+            IoRuleWindow& win = windows[r];
+            if (is_write)
+            {
+                win.write_bytes = (bytes > kMaxU64Val - win.write_bytes) ? kMaxU64Val : (win.write_bytes + bytes);
+                if (win.write_iops < kMaxU64Val)
+                {
+                    ++win.write_iops;
+                }
+            }
+            else
+            {
+                win.read_bytes = (bytes > kMaxU64Val - win.read_bytes) ? kMaxU64Val : (win.read_bytes + bytes);
+                if (win.read_iops < kMaxU64Val)
+                {
+                    ++win.read_iops;
+                }
+            }
+            if (receipt_out != nullptr && receipt_out->count < kLinuxCgroupIoReceiptCap)
+            {
+                receipt_out->entries[receipt_out->count++] = LinuxCgroupIoChargeEntry{chain[i], r, win.window_gen};
+            }
+        }
+    }
+    return 0u;
+}
+
+void LinuxCgroupRefundPidIoBytes(const LinuxCgroupIoChargeReceipt& receipt, u64 refund_bytes)
+{
+    if (receipt.count == 0u || refund_bytes == 0u || ActiveIoRulesLoad() == 0u)
+    {
+        return;
+    }
+    const u64 capped_refund = (refund_bytes > receipt.charged_bytes) ? receipt.charged_bytes : refund_bytes;
+    const u32 count = (receipt.count <= kLinuxCgroupIoReceiptCap) ? receipt.count : kLinuxCgroupIoReceiptCap;
+    CgroupLinuxLockGuard guard(g_ext_lock);
+    for (u32 i = 0u; i < count; ++i)
+    {
+        const LinuxCgroupIoChargeEntry& e = receipt.entries[i];
+        if (e.cg_id >= proc::cgroup::kCgroupMaxNodes || e.rule_idx >= kLinuxCgroupIoMaxRules || e.window_gen == 0ULL)
+        {
+            continue;
+        }
+        const LinuxCgroupIoRule& rule = g_ext_states[e.cg_id].io_rules[e.rule_idx];
+        IoRuleWindow& win = g_ext_states[e.cg_id].io_windows[e.rule_idx];
+        if (!rule.in_use || !win.anchored || win.window_gen != e.window_gen)
+        {
+            continue;
+        }
+        u64& field = receipt.is_write ? win.write_bytes : win.read_bytes;
+        field = (field > capped_refund) ? (field - capped_refund) : 0u;
+    }
+}
+
+bool LinuxCgroupGetIoRule(u32 cgroup_id, u32 dev_major, u32 dev_minor, LinuxCgroupIoRule* out)
+{
+    if (out == nullptr || cgroup_id >= proc::cgroup::kCgroupMaxNodes)
+    {
+        return false;
+    }
+    CgroupLinuxLockGuard guard(g_ext_lock);
+    const LinuxCgroupIoRule* rules = g_ext_states[cgroup_id].io_rules;
+    for (u32 r = 0u; r < kLinuxCgroupIoMaxRules; ++r)
+    {
+        if (rules[r].in_use && rules[r].dev_major == dev_major && rules[r].dev_minor == dev_minor)
+        {
+            *out = rules[r];
+            return true;
+        }
+    }
+    return false;
+}
+
 bool LinuxCgroupEvaluateIoThrottle(u32 cgroup_id, u32 dev_major, u32 dev_minor, bool is_write, u64 bytes_in_window,
                                    u64 iops_in_window)
 {
     u32 chain[proc::cgroup::kCgroupMaxDepth + 1u];
-    u32 chain_len = 0u;
-    u32 cur = cgroup_id;
-    for (u32 hop = 0u; hop <= proc::cgroup::kCgroupMaxDepth; ++hop)
-    {
-        proc::cgroup::CgroupNodeSnapshot snap{};
-        if (cur >= proc::cgroup::kCgroupMaxNodes || !proc::cgroup::CgroupGetNodeSnapshot(cur, &snap))
-        {
-            break;
-        }
-        chain[chain_len++] = cur;
-        if (cur == proc::cgroup::kCgroupRootId)
-        {
-            break;
-        }
-        cur = snap.parent_id;
-    }
+    const u32 chain_len = CollectAncestorChain(cgroup_id, chain);
     if (chain_len == 0u)
     {
         return true;

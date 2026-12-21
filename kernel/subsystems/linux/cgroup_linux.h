@@ -166,12 +166,25 @@ void LinuxCgroupBindThreadCharge(u32 slot, u64 tid);
 void LinuxCgroupCancelThreadCharge(u32 slot);
 
 /// Per-task exit hook: if `tid` holds a thread charge, release it. Idempotent
-/// (a second call for the same tid finds nothing).
+/// (a second call for the same tid finds nothing). Lock-free no-op when no
+/// ledger row is Bound (the common case).
 void LinuxCgroupOnTaskExit(u64 tid);
 
 /// Number of live thread-charge ledger slots (bound or pending) for `pid`.
 /// Intended for tests and diagnostics.
 u32 LinuxCgroupThreadChargeCount(u32 pid);
+
+/// Thread-charge ledger diagnostics: `bound_rows` is the counter the exit
+/// hook's lock-free fast path reads, `bound_rows_recount` is a locked recount
+/// of Bound rows (must equal `bound_rows`), `exit_scans` counts exit-hook
+/// slow-path ledger scans. Intended for tests and diagnostics.
+struct LinuxCgroupThreadChargeStats
+{
+    u32 bound_rows;
+    u32 bound_rows_recount;
+    u64 exit_scans;
+};
+void LinuxCgroupGetThreadChargeStats(LinuxCgroupThreadChargeStats* out);
 
 /// Dequeue an exiting Linux task from the live RT scheduler policy table
 /// (`syscall_sched.cpp`) and clear any non-RT policy record (`SCHED_BATCH` /
@@ -234,8 +247,9 @@ struct LinuxCgroupIoRule
 void LinuxCgroupResetExtendedStateForTest();
 
 /// Charge `bytes` against `cgroup_id` in the unified global cgroup table and
-/// update hierarchical `memory.events` counters (`high` on `memory.high`
-/// soft-pressure crossings; `max` + `oom` on `memory.max` hard rejections).
+/// update hierarchical `memory.events` counters (`high` on admitted charges
+/// while any ancestor is above `memory.high`; `max` + `oom` on `memory.max`
+/// hard rejections).
 /// Returns 0 on success or negative Linux errno (`-ENOMEM`, `-ENOENT`, `-EINVAL`).
 i64 LinuxCgroupChargeMemoryChecked(u32 cgroup_id, u64 bytes, bool* out_high_pressure = nullptr);
 
@@ -243,11 +257,79 @@ i64 LinuxCgroupChargeMemoryChecked(u32 cgroup_id, u64 bytes, bool* out_high_pres
 /// Returns 0 on success or negative Linux errno.
 i64 LinuxCgroupUnchargeMemory(u32 cgroup_id, u64 bytes);
 
+/// Charge `bytes` of user memory against `pid`'s cgroup chain (if attached).
+/// Returns 0 when admitted or when `pid` is unattached; returns `-ENOMEM`
+/// (recording `memory.events` `max`+`oom` up the ancestor chain) when any
+/// ancestor's `memory.max` would be exceeded. Records `high` up the chain on
+/// admitted charges above `memory.high`.
+i64 LinuxCgroupChargePidMemoryChecked(u32 pid, u64 bytes, bool* out_high_pressure = nullptr);
+
+/// Clamped uncharge of `bytes` against `pid`'s cgroup chain (no-op if unattached).
+void LinuxCgroupUnchargePidMemoryClamped(u32 pid, u64 bytes);
+
+/// Reconcile a pre-charged VM operation against the exact number of charged
+/// owned pages THAT operation freed (`freed_pages`) and mapped (`mapped_pages`).
+/// Any excess pre-charge (partial brk, OOM rollback, MAP_FIXED replacement) or
+/// net decrease (`freed_pages > mapped_pages`) is released via clamped uncharge;
+/// an unmapped hole, borrowed mapping, or file-VMA drop (`freed_pages ==
+/// mapped_pages == 0`) uncharges 0 bytes and is immune to concurrent demand
+/// faults or truncate revocations.
+void LinuxCgroupReconcilePidMemory(u32 pid, u64 precharged_bytes, u64 freed_pages, u64 mapped_pages, u64 page_size);
+
 /// Snapshot accumulated `memory.events` pressure/OOM counters for `cgroup_id`.
 bool LinuxCgroupGetMemoryEvents(u32 cgroup_id, LinuxCgroupMemoryEvents* out);
 
 /// Snapshot accumulated `pids.events` limit-hit counters for `cgroup_id`.
 bool LinuxCgroupGetPidsEvents(u32 cgroup_id, LinuxCgroupPidsEvents* out);
+
+/// Map a Linux regular-file backing (`Process::kLinuxFdBacking*`) and volume
+/// index to the stable `(dev_major, dev_minor)` pair used by `stat().st_dev`
+/// and `io.max`. Returns false for virtual / non-storage backings.
+bool LinuxCgroupBackingToDev(u8 vfs_backing, u32 vfs_volume, u32* out_major, u32* out_minor);
+
+/// Lock-free check: true iff at least one `io.max` rule exists anywhere in the
+/// cgroup hierarchy. Callers skip OFD guard drop/re-acquire when false.
+bool LinuxCgroupHasActiveIoRules();
+
+/// Per-ancestor window receipt emitted by `LinuxCgroupChargePidIo` so a later
+/// `LinuxCgroupRefundPidIoBytes` refunds ONLY the exact `(cg_id, rule_idx,
+/// window_gen)` windows that were charged — never erasing sibling charges in a
+/// rolled-over window or a cgroup the process later migrated into.
+inline constexpr u32 kLinuxCgroupIoReceiptCap = 12u;
+
+struct LinuxCgroupIoChargeEntry
+{
+    u32 cg_id;
+    u32 rule_idx;
+    u64 window_gen;
+};
+
+struct LinuxCgroupIoChargeReceipt
+{
+    u32 count;
+    bool is_write;
+    u64 charged_bytes;
+    LinuxCgroupIoChargeEntry entries[kLinuxCgroupIoReceiptCap];
+};
+
+/// Charge one storage I/O operation of `bytes` (`is_write` = write vs read) by
+/// `pid` against `(dev_major, dev_minor)` at monotonic time `now_us` (1-second
+/// rolling windows per matching ancestor rule). Lock-free fast-skip returning 0
+/// when no `io.max` rule exists anywhere. Returns 0 when admitted (populating
+/// `*receipt_out` if non-null); otherwise returns wait microseconds (> 0,
+/// <= 1,000,000) until the throttling ancestor window rolls over and increments
+/// `throttled_ops`.
+u64 LinuxCgroupChargePidIo(u32 pid, u32 dev_major, u32 dev_minor, bool is_write, u64 bytes, u64 now_us,
+                           LinuxCgroupIoChargeReceipt* receipt_out = nullptr);
+
+/// Refund unused `refund_bytes` strictly against the exact ancestor windows
+/// captured in `receipt` (matching `cg_id`, `rule_idx`, and `window_gen`).
+/// Clamped at `receipt.charged_bytes` and at 0 per window; silently skips any
+/// entry whose window rolled over or rule was removed.
+void LinuxCgroupRefundPidIoBytes(const LinuxCgroupIoChargeReceipt& receipt, u64 refund_bytes);
+
+/// Snapshot an `io.max` rule on `cgroup_id` for `(dev_major, dev_minor)`.
+bool LinuxCgroupGetIoRule(u32 cgroup_id, u32 dev_major, u32 dev_minor, LinuxCgroupIoRule* out);
 
 /// Evaluate an I/O request against `cgroup_id` and its entire ancestor chain's
 /// `io.max` rules for device `(dev_major, dev_minor)`. Returns true if within

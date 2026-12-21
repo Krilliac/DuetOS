@@ -1006,7 +1006,10 @@ i64 DoLinuxExecve(arch::TrapFrame* frame, i64 dirfd, u64 user_path, u64 user_arg
         sched::SchedRequestCurrentExit(sched::KillReason::ProtocolViolation);
         return 0;
     }
+    const u64 old_exec_pages = mm::AddressSpaceUserPageCount(caller->as);
     mm::AddressSpaceClearUserMappings(caller->as);
+    if (caller->pid > 0 && caller->pid <= 0xFFFFFFFFULL && old_exec_pages > 0)
+        LinuxCgroupUnchargePidMemoryClamped(static_cast<u32>(caller->pid), old_exec_pages * mm::kPageSize);
 
     core::ElfLoadOptions opts{};
     opts.stack_pages = core::ComputeLinuxStackPagesForBudget(caller->as->frame_budget);
@@ -1045,6 +1048,24 @@ i64 DoLinuxExecve(arch::TrapFrame* frame, i64 dirfd, u64 user_path, u64 user_arg
         *committed_out = true;
         sched::SchedRequestCurrentExit(sched::KillReason::ProtocolViolation);
         return 0;
+    }
+
+    // Charge the replacement ELF + stack + vDSO pages against the process's
+    // cgroup memory.max (the old image was uncharged above). A rejection past
+    // the point of no return terminates cleanly like an OOM stack failure.
+    if (caller->pid > 0 && caller->pid <= 0xFFFFFFFFULL)
+    {
+        const u64 new_exec_pages = mm::AddressSpaceUserPageCount(caller->as);
+        if (new_exec_pages > 0 &&
+            LinuxCgroupChargePidMemoryChecked(static_cast<u32>(caller->pid), new_exec_pages * mm::kPageSize) < 0)
+        {
+            KLOG_ERROR_V("linux/execve", "cgroup memory.max rejected new image past point of no return — pid",
+                         caller->pid);
+            vm_transaction.Unlock();
+            *committed_out = true;
+            sched::SchedRequestCurrentExit(sched::KillReason::ProtocolViolation);
+            return 0;
+        }
     }
 
     caller->abi_flavor = core::kAbiLinux;
@@ -1916,8 +1937,11 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         if (exec_committed)
         {
             // Success (or fatal post-commit failure): frame already targets
-            // the new image or cooperative task exit is armed. Do not
-            // overwrite frame->rax with rv or deliver stale signals.
+            // the new image or cooperative task exit is armed. Still enforce
+            // any pending cgroup cpu.max throttle before returning to ring 3
+            // (returns immediately if KillPending is armed); do not overwrite
+            // frame->rax with rv or deliver stale signals.
+            sched::SchedCgroupCpuThrottleCheckpoint();
             return;
         }
         break;
@@ -2495,6 +2519,10 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
     // not the live frame). One push per dispatch — cheap.
     ::duetos::sched::SyscallTrailRecord(::duetos::sched::kSyscallAbiLinux, static_cast<u32>(nr), frame->rdi, frame->rsi,
                                         frame->rdx, frame->r10, frame->rax);
+
+    // cgroup cpu.max checkpoint: park before timer/signal delivery so any
+    // signal raised while parked is observed on this same return to ring 3.
+    sched::SchedCgroupCpuThrottleCheckpoint();
 
     // Interval / POSIX timer check -- raise every timer whose deadline has
     // passed so the signal-deliver pass below picks it up on this same

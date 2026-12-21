@@ -1596,7 +1596,16 @@ extern "C" void TrapDispatch(TrapFrame* frame)
         ~ExitToUserWorkScope()
         {
             if (armed)
+            {
+                {
+                    // Re-arm a cancellation boundary around the sleeping
+                    // cpu.max throttle checkpoint so any kill arriving while
+                    // parked finalizes before returning to ring 3.
+                    ::duetos::sched::ScopedTaskCancellationDeferral throttle_cancel_guard(true);
+                    ::duetos::sched::SchedCgroupCpuThrottleCheckpoint();
+                }
                 ::duetos::subsystems::linux::internal::LinuxExitToUserMode(f);
+            }
         }
     } exit_to_user_work{frame, (frame->cs & 3) == 3 && frame->vector != 0x80 && frame->vector != 2 &&
                                    frame->vector != 8 && frame->vector != 18};

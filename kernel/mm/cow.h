@@ -29,6 +29,14 @@
  *                                   this page at all.
  *   bit 54  kPageUserWipeOnFork     MADV_WIPEONFORK: the child gets a fresh
  *                                   zero page with the same protection.
+ *   bit 55  kPageUserFileBacked     page is backed by a page-cache file frame
+ *                                   (MAP_SHARED or unbroken MAP_PRIVATE).
+ *                                   Preserved across mprotect and shared fork;
+ *                                   cleared ONLY when a private COW break or
+ *                                   deep-copy/wipe-on-fork installs a private
+ *                                   anonymous frame, so truncate revocation
+ *                                   (B22) distinguishes cache-backed pages
+ *                                   from private COW copies cleanly.
  *
  * Sharer counts come from kernel/mm/page_ref.h: `sharers` is the number of
  * owners in ADDITION to the caller (0 = exclusive).
@@ -53,10 +61,12 @@ inline constexpr u64 kPageUserCow = 1ULL << 11;
 inline constexpr u64 kPageUserShared = 1ULL << 52;
 inline constexpr u64 kPageUserDontFork = 1ULL << 53;
 inline constexpr u64 kPageUserWipeOnFork = 1ULL << 54;
+inline constexpr u64 kPageUserFileBacked = 1ULL << 55;
 
 /// Software bits that describe the mapping (not the protection) and must
 /// survive every protection rewrite of a present page.
-inline constexpr u64 kPageUserSoftPolicyMask = kPageUserShared | kPageUserDontFork | kPageUserWipeOnFork;
+inline constexpr u64 kPageUserSoftPolicyMask =
+    kPageUserShared | kPageUserDontFork | kPageUserWipeOnFork | kPageUserFileBacked;
 
 /// True when the page may be written by user code, either directly (W set)
 /// or after a COW break (Cow set).
@@ -123,12 +133,12 @@ constexpr u64 CowChildFlagsForFork(u64 parent_after, CowForkKind kind)
     {
     case CowForkKind::DeepCopy:
         if ((flags & kCowPteJit) != 0)
-            return (flags & ~kCowPteJit) | kCowPteNoExecute | kCowPteEverWritable;
-        return flags;
+            return ((flags & ~(kCowPteJit | kPageUserFileBacked)) | kCowPteNoExecute | kCowPteEverWritable);
+        return flags & ~kPageUserFileBacked;
     case CowForkKind::WipeZero:
         if (UserPteLogicallyWritable(flags))
-            return (flags & ~kPageUserCow) | kCowPteWritable | kCowPteEverWritable;
-        return flags & ~kPageUserCow;
+            return ((flags & ~(kPageUserCow | kPageUserFileBacked)) | kCowPteWritable | kCowPteEverWritable);
+        return flags & ~(kPageUserCow | kPageUserFileBacked);
     case CowForkKind::ShareCow:
     case CowForkKind::ShareRo:
     case CowForkKind::ShareShared:
@@ -159,30 +169,33 @@ constexpr CowFaultAction CowDecideWriteFault(u64 pte, u32 sharers)
     return sharers == 0 ? CowFaultAction::ReuseInPlace : CowFaultAction::Copy;
 }
 
-/// PTE after an in-place COW break: same frame, writable, Cow cleared.
+/// PTE after an in-place COW break: same frame, writable, Cow and FileBacked
+/// cleared (private write on an exclusive frame turns it into a private copy).
 constexpr u64 CowReusePte(u64 pte)
 {
-    return (pte | kCowPteWritable | kCowPteEverWritable) & ~kPageUserCow;
+    return (pte | kCowPteWritable | kCowPteEverWritable) & ~(kPageUserCow | kPageUserFileBacked);
 }
 
 /// PTE after a copying COW break onto `new_frame`. A/D restart clear; the
-/// write that faulted sets them again.
+/// write that faulted sets them again. FileBacked is cleared because the page
+/// is now backed by an independent private anonymous frame.
 constexpr u64 CowCopiedPte(u64 pte, u64 new_frame)
 {
-    const u64 flags = pte & ~kCowPteAddrMask & ~(kPageUserCow | kCowPteAccessed | kCowPteDirty);
+    const u64 flags = pte & ~kCowPteAddrMask & ~(kPageUserCow | kPageUserFileBacked | kCowPteAccessed | kCowPteDirty);
     return (new_frame & kCowPteAddrMask) | flags | kCowPteWritable | kCowPteEverWritable;
 }
 
 /// Apply a protection change to a present page. `merged` is the new PTE the
 /// sticky-W^X merge produced (frame | flags | Present). `old_pte` is the
-/// current PTE. Policy bits and A/D are carried over. A writable request on
-/// a private page whose frame is shared becomes Cow instead of W; a
-/// read-only request clears Cow.
+/// current PTE. Policy bits (including FileBacked) and A/D are carried over.
+/// A writable request on a private page whose frame is shared or still
+/// file-backed becomes Cow instead of W; a read-only request clears Cow.
 constexpr u64 CowApplyProtect(u64 merged, u64 old_pte, u32 sharers)
 {
     u64 out = (merged & ~(kPageUserCow | kPageUserSoftPolicyMask | kCowPteAccessed | kCowPteDirty)) |
               (old_pte & (kPageUserSoftPolicyMask | kCowPteAccessed | kCowPteDirty));
-    if ((out & kCowPteWritable) != 0 && (old_pte & kPageUserShared) == 0 && sharers != 0)
+    if ((out & kCowPteWritable) != 0 && (old_pte & kPageUserShared) == 0 &&
+        (sharers != 0 || (old_pte & kPageUserFileBacked) != 0))
     {
         out = (out & ~kCowPteWritable) | kPageUserCow;
     }
@@ -214,5 +227,19 @@ static_assert((CowChildFlagsForFork(kCowPtePresent | kCowPteUser | kPageUserCow 
 static_assert((CowChildFlagsForFork(kCowPtePresent | kCowPteUser | kPageUserWipeOnFork, CowForkKind::WipeZero) &
                (kCowPteWritable | kPageUserCow)) == 0);
 static_assert((CowReusePte(kCowPtePresent | kPageUserCow) & kPageUserCow) == 0);
+// B22 provenance: mprotect(PROT_READ) preserves kPageUserFileBacked on unbroken
+// MAP_PRIVATE file pages; COW break clears it and subsequent fork() keeps it clear.
+static_assert((CowApplyProtect(kCowPtePresent | kCowPteUser | kCowPteEverWritable,
+                               kCowPtePresent | kCowPteUser | kCowPteEverWritable | kPageUserCow | kPageUserFileBacked,
+                               1) &
+               (kPageUserCow | kPageUserFileBacked)) == kPageUserFileBacked);
+static_assert((CowCopiedPte(kCowPtePresent | kCowPteUser | kPageUserCow | kPageUserFileBacked, 0x2000) &
+               (kPageUserCow | kPageUserFileBacked)) == 0);
+static_assert((CowParentPteAfterFork(CowCopiedPte(kCowPtePresent | kCowPteUser | kPageUserCow | kPageUserFileBacked,
+                                                  0x2000),
+                                     CowForkKind::ShareCow) &
+               (kPageUserCow | kPageUserFileBacked)) == kPageUserCow);
+static_assert((CowChildFlagsForFork(kCowPtePresent | kCowPteUser | kPageUserFileBacked, CowForkKind::DeepCopy) &
+               kPageUserFileBacked) == 0);
 
 } // namespace duetos::mm

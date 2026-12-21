@@ -304,6 +304,14 @@ inline constexpr LockClass kLockClassNetHttpCache = 0x1A;
 /// Browser HTTP session-generation / pool-init latch (`apps/browser.cpp`).
 /// Leaf spinlock: released before acquiring pool or cache locks.
 inline constexpr LockClass kLockClassBrowserHttpGen = 0x1B;
+/// Global cgroup v2 hierarchy lock (`proc/cgroup.cpp::g_cgroup_lock`).
+/// Leaf relative to `g_sched_lock`, runqueue locks, process locks, and
+/// `g_ext_lock`: acquired from the scheduler tick (outside `g_sched_lock`) and
+/// may only nest `kLockClassCgroupSidecar` inside it.
+inline constexpr LockClass kLockClassCgroup = 0x1C;
+/// Virtual cgroupfs subtree-control sidecar lock (`proc/cgroup_fs.cpp`).
+/// Pure leaf spinlock: may be acquired inside `kLockClassCgroup`, never calls out.
+inline constexpr LockClass kLockClassCgroupSidecar = 0x1D;
 
 static_assert(kLockClassGuiSendService != kLockClassGuiSendTransaction);
 static_assert(kLockClassGuiSendService != kLockClassUnclassified);

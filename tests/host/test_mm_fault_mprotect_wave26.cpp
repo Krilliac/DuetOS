@@ -105,6 +105,11 @@ void PageCacheFileRetain(PageCacheFile* file)
         ++file->refs;
 }
 
+bool PageCacheSubscribeMapping(PageCacheFile*, void*)
+{
+    return true;
+}
+
 void* KMalloc(u64 bytes)
 {
     return std::calloc(1, static_cast<std::size_t>(bytes));

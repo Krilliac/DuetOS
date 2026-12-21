@@ -3512,6 +3512,16 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/proc/cgroup.cpp"
 )
 
+# L11 C4 (U10): pid-keyed cgroup cpu.max tick accounting, resume time, Linux range, arming latch.
+add_host_test(cgroup_cpu_tick_l11)
+target_compile_definitions(test_cgroup_cpu_tick_l11 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_cgroup_cpu_tick_l11
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/sched/rt_policy.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/cgroup.cpp"
+)
+
 # Wave 20 Track 6: Process Checkpoint/Restore Binary Codec & Multi-Frame Callstack Sampling Profiler.
 add_host_test(checkpoint_profiler_wave20)
 target_compile_definitions(test_checkpoint_profiler_wave20 PRIVATE DUETOS_HOST_TEST=1)
@@ -7386,6 +7396,42 @@ add_test(NAME gen_release_keys_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE
 add_test(NAME update_apply_wiring_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-update-apply-wiring-contract.py")
 add_test(NAME pkg_release_no_demo_key_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-pkg-release-no-demo-key.py")
 add_test(NAME grub_heap_headroom_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-grub-heap-headroom-contract.py")
+# L11 C3 (Owner #9): cgroup memory.max/memory.high + io.max wiring and observed-page reconciliation.
+add_test(NAME cgroup_mem_io_wiring_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-cgroup-mem-io-wiring-contract.py")
+# L11 C4 (U10): cgroup cpu.max tick charge + return-to-ring-3 checkpoint wiring.
+add_test(NAME cgroup_cpu_max_wiring_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-cgroup-cpu-max-wiring-contract.py")
+# L11 C5 (U16): per-thread Linux blocked signal mask & sigsuspend state on Task.
+if(NOT MSVC)
+    add_host_test(linux_sigmask_per_thread_l11)
+    target_compile_definitions(test_linux_sigmask_per_thread_l11 PRIVATE DUETOS_HOST_TEST=1)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_linux_sigmask_per_thread_l11 PRIVATE Threads::Threads)
+    host_kernel_function(linux_sigmask_per_thread_l11 subsystems/linux/syscall_sig.cpp "bool LinuxSignalIsFatalDefault" l11_sig_fatal_default)
+    host_kernel_function(linux_sigmask_per_thread_l11 subsystems/linux/syscall_sig.cpp "i64 LinuxSignalDeliverInfo" l11_sig_deliver_info)
+    host_kernel_function(linux_sigmask_per_thread_l11 subsystems/linux/signal_deliver.cpp "void ForceSigsegv" l11_force_sigsegv)
+    host_kernel_function(linux_sigmask_per_thread_l11 subsystems/linux/signal_deliver.cpp "u32 PickEligible" l11_pick_eligible)
+    host_kernel_function(linux_sigmask_per_thread_l11 subsystems/linux/signal_deliver.cpp "void LinuxCloneInitThreadSignalState" l11_clone_init_sig)
+    host_kernel_function(linux_sigmask_per_thread_l11 subsystems/linux/signal_deliver.cpp "void LinuxSignalRetargetOnThreadExit" l11_retarget_exit)
+    host_kernel_function(linux_sigmask_per_thread_l11 subsystems/linux/signal_deliver.cpp "bool LinuxSignalUpdateMask" l11_update_mask)
+    host_kernel_function(linux_sigmask_per_thread_l11 subsystems/linux/signal_deliver.cpp "u64 PendingForThread" l11_pending_for_thread)
+    host_kernel_function(linux_sigmask_per_thread_l11 subsystems/linux/signal_deliver.cpp "bool LinuxWaitInterrupted" l11_wait_interrupted)
+    host_kernel_function(linux_sigmask_per_thread_l11 subsystems/linux/signal_deliver.cpp "bool LinuxSigsuspendBegin" l11_sigsuspend_begin)
+    host_kernel_function(linux_sigmask_per_thread_l11 subsystems/linux/signal_deliver.cpp "void LinuxSigsuspendRestoreIfPending" l11_sigsuspend_restore)
+endif()
+add_test(NAME linux_sigmask_per_thread_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-linux-sigmask-per-thread-contract.py")
+# L11 C6 (U14): SCHED_FIFO/RR priority ordering, PI RT key, kernel-100, RT budget.
+add_host_test(sched_rt_order_l11)
+target_compile_definitions(test_sched_rt_order_l11 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_sched_rt_order_l11 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/sched/rt_policy.cpp")
+add_test(NAME sched_rt_order_wiring_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-sched-rt-order-wiring-contract.py")
+# L11 C7 (B22): truncate -> SIGBUS past-EOF page revocation & truncate_seq TOCTOU.
+if(NOT MSVC)
+    add_host_test(page_cache_truncate_sigbus_l11)
+    target_compile_definitions(test_page_cache_truncate_sigbus_l11 PRIVATE DUETOS_HOST_TEST=1)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_page_cache_truncate_sigbus_l11 PRIVATE Threads::Threads)
+endif()
+add_test(NAME truncate_sigbus_wiring_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-truncate-sigbus-wiring-contract.py")
 # w3s-e2: G2 shell - E-S4 logout wipes every byte of the live and per-session history rings under g_history_lock; E-S24 checkpoint list/verify are admin-only (verify forges service-control auth).
 add_host_test(w3s_e2_shell)
 target_compile_definitions(test_w3s_e2_shell PRIVATE DUETOS_HOST_TEST=1)

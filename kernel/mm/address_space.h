@@ -382,7 +382,12 @@ struct AddressSpace
     // compose. u32 covers the kMaxCpus=32 cap (acpi/acpi.h); growing
     // past that needs a wider mask.
     volatile u32 active_cpu_mask;
-    u8 _pad_acm[4];
+    // Set (release) under write_leases_lock when AddressSpaceRevokeTruncatedFilePages
+    // skips a write-leased past-EOF page; checked/cleared by
+    // AddressSpaceReleaseWriteLease to complete deferred revocation once the
+    // lease ends.
+    u8 deferred_truncate_revoke;
+    u8 _pad_acm[3];
 
     // [task context, thread-safe] Serializes complete VM mutations,
     // including their prepare and retire phases. Slow work is legal
@@ -936,6 +941,12 @@ u64 AddressSpaceCreatedTotal();
 /// saturated counter is an invariant violation.
 void AddressSpaceRetain(AddressSpace* as);
 
+/// Non-panicking checked retain used by weak observers (such as page-cache
+/// truncate revocation). Atomically increments `as->refcount` iff it is
+/// strictly greater than zero and unsaturated; returns false when teardown has
+/// already started (refcount == 0).
+bool AddressSpaceTryRetain(AddressSpace* as);
+
 /// Drop a reference. When the last reference goes away, walks the
 /// region table to return every backing frame, walks the user-half
 /// page tables (PML4[0..255]) freeing intermediate PDPT/PD/PT
@@ -1000,6 +1011,22 @@ UserFaultResult UserPageFaultTryResolve(u64 cr2, u64 error_code);
 /// is refused. Ignored for private mappings (always COW-writable).
 bool AddressSpaceMapFileRange(AddressSpace* as, u64 lo, u64 hi, PageCacheFile* file, u64 pgoff, u64 pte_flags,
                               bool shared, bool may_write);
+
+/// Count currently mapped owned user pages in `[lo, hi)` (excluding reserved
+/// pages, borrowed mappings, and pages inside any file VMA). Used by Linux
+/// `MAP_FIXED` / `MREMAP_FIXED` to compute net cgroup `memory.max` admission
+/// before clearing the destination range.
+u64 AddressSpaceCountOwnedNonFilePages(const AddressSpace* as, u64 lo, u64 hi);
+
+/// Revoke every present user PTE in `as` belonging to file VMAs backed by
+/// `file` whose file page index is `>= first_past_eof_page` (called by
+/// PageCacheNoteFileTruncate outside the page-cache lock). Preserves
+/// write-leased pages (marking `deferred_truncate_revoke` so lease release
+/// finishes revocation) and already-COW-broken private copies (`kPageUserFileBacked`
+/// clear); unmaps all `kPageUserFileBacked` past-EOF pages with TLB shootdown
+/// and direct PageRefRelease (no dirty-note) so subsequent user touches fault
+/// and receive SIGBUS.
+void AddressSpaceRevokeTruncatedFilePages(AddressSpace* as, PageCacheFile* file, u64 first_past_eof_page);
 
 /// munmap / MAP_FIXED replacement of file mappings: unmap every present
 /// page inside a file VMA in [lo, hi) (dirty MAP_SHARED pages are noted to

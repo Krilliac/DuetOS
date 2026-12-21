@@ -549,7 +549,7 @@ bool RtShouldPreempt(const RtRunqueueState& rq, RtClass current_class, u8 curren
         return true;
     }
 
-    return top_prio > current_priority;
+    return RtPreempts(top_prio, current_priority);
 }
 
 bool RtGetTaskSnapshot(const RtRunqueueState* rq, u32 task_id, RtTaskSnapshot* out)

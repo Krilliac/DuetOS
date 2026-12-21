@@ -14,12 +14,14 @@
  */
 
 #include "subsystems/linux/syscall_internal.h"
+#include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/linux_file_mmap.h"
 #include "subsystems/linux/signal_deliver.h"
 
 #include "arch/x86_64/serial.h"
 #include "fs/fat32.h"
 #include "fs/io_uring.h"
+#include "fs/page_cache_identity.h"
 #include "log/klog.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
@@ -157,21 +159,36 @@ u64 AdvanceMmapCursorPastOccupied(core::Process* p, u64 aligned)
     return 0;
 }
 
-bool PrepareFixedTargetRange(core::Process* p, u64 base, u64 aligned, i32* reserved_split_slot = nullptr)
+bool PrepareFixedTargetRange(core::Process* p, u64 base, u64 aligned, i32* reserved_split_slot = nullptr,
+                             u64* owned_unmapped_out = nullptr)
 {
+    if (owned_unmapped_out != nullptr)
+        *owned_unmapped_out = 0;
     if (p == nullptr || p->as == nullptr || aligned == 0)
         return true;
     if (MemfdUnmapRangeWithSplitReserve(p, base, aligned, reserved_split_slot) < 0)
         return false;
     // File VMAs first: their present pages are retired (dirty MAP_SHARED
     // data noted + written back) and the lazily-filled range is released.
-    (void)mm::AddressSpaceUnmapFileRange(p->as, base, base + aligned);
+    // Fail closed if a partial FileVma split fails (e.g. -ENOMEM) so we never
+    // detach resident FileVma pages via AddressSpaceUnmapUserPage (which would
+    // mis-uncharge them from memory.max and leave surviving FileVma metadata).
+    const i64 file_rc = mm::AddressSpaceUnmapFileRange(p->as, base, base + aligned);
+    if (file_rc < 0)
+        return false;
+    u64 owned_unmapped = 0;
     for (u64 va = base; va < base + aligned; va += mm::kPageSize)
     {
         const bool was_jit = (mm::AddressSpaceProbePteRaw(p->as, va) & mm::kPageUserJit) != 0;
-        if (mm::AddressSpaceUnmapUserPage(p->as, va) && was_jit)
-            ReleaseJitPages(p, 1);
+        if (mm::AddressSpaceUnmapUserPage(p->as, va))
+        {
+            if (was_jit)
+                ReleaseJitPages(p, 1);
+            ++owned_unmapped;
+        }
     }
+    if (owned_unmapped_out != nullptr)
+        *owned_unmapped_out = owned_unmapped;
     return true;
 }
 
@@ -188,6 +205,7 @@ i64 TryMmapMemfd(core::Process* p, u32 fd, u64 base, u64 aligned, u64 pte_flags,
         return kEBADF;
     DUETOS_DEFER(core::LinuxFdIoGuardExit(&io_guard));
 
+    const u32 cg_pid = (p->pid > 0 && p->pid <= 0xFFFFFFFFULL) ? static_cast<u32>(p->pid) : 0u;
     const u32 memfd_idx = acquired.snapshot.first_cluster;
     if (is_shared)
     {
@@ -200,8 +218,15 @@ i64 TryMmapMemfd(core::Process* p, u32 fd, u64 base, u64 aligned, u64 pte_flags,
             rrc < 0)
             return rrc;
         DUETOS_DEFER(MemfdAbortMapShared(&res));
-        if (fixed_replace && !PrepareFixedTargetRange(p, base, aligned, &res.split_slot))
-            return kENOMEM;
+        if (fixed_replace)
+        {
+            u64 cleared_pages = 0;
+            const bool cleared = PrepareFixedTargetRange(p, base, aligned, &res.split_slot, &cleared_pages);
+            if (cleared_pages > 0)
+                LinuxCgroupUnchargePidMemoryClamped(cg_pid, cleared_pages * mm::kPageSize);
+            if (!cleared)
+                return kENOMEM;
+        }
         const i64 rc = MemfdCommitMapShared(&res);
         if (rc < 0)
             return rc;
@@ -210,7 +235,27 @@ i64 TryMmapMemfd(core::Process* p, u32 fd, u64 base, u64 aligned, u64 pte_flags,
         return static_cast<i64>(base);
     }
 
-    if (is_fixed && !is_fixed_noreplace && !PrepareFixedTargetRange(p, base, aligned))
+    // Private memfd mapping allocates owned frames: obtain memory.max net
+    // admission BEFORE any destructive MAP_FIXED target clear so a cgroup
+    // refusal never wipes the existing mapping.
+    const bool fixed_replace = is_fixed && !is_fixed_noreplace;
+    const u64 dest_owned_pages =
+        fixed_replace ? mm::AddressSpaceCountOwnedNonFilePages(p->as, base, base + aligned) : 0u;
+    const u64 dest_owned_bytes = dest_owned_pages * mm::kPageSize;
+    const u64 net_precharge = (aligned > dest_owned_bytes) ? (aligned - dest_owned_bytes) : 0ULL;
+    if (net_precharge > 0ULL && LinuxCgroupChargePidMemoryChecked(cg_pid, net_precharge) < 0)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mmap memfd priv: cgroup memory.max -> ENOMEM; bytes",
+                     net_precharge);
+        return kENOMEM;
+    }
+    u64 cleared_pages = 0;
+    bool committed = false;
+    DUETOS_DEFER_NAMED(reconcile_memfd_priv_mem,
+                       LinuxCgroupReconcilePidMemory(cg_pid, net_precharge, cleared_pages,
+                                                     committed ? (aligned / mm::kPageSize) : 0ULL, mm::kPageSize));
+
+    if (fixed_replace && !PrepareFixedTargetRange(p, base, aligned, nullptr, &cleared_pages))
         return kENOMEM;
 
     const u64 end = base + aligned;
@@ -243,6 +288,7 @@ i64 TryMmapMemfd(core::Process* p, u32 fd, u64 base, u64 aligned, u64 pte_flags,
     }
     if (!mm::AddressSpaceCommitUserReservation(p->as, reservation, base, end))
         return kENOMEM;
+    committed = true;
     release_memfd_priv.dismiss();
     if (!is_fixed)
         p->linux_mmap_cursor += aligned;
@@ -670,6 +716,17 @@ i64 DoBrk(u64 new_brk)
         return static_cast<i64>(p->linux_brk_current);
     if (new_aligned > cur_aligned)
     {
+        const u32 cg_pid = (p->pid > 0 && p->pid <= 0xFFFFFFFFULL) ? static_cast<u32>(p->pid) : 0u;
+        const u64 precharge = new_aligned - cur_aligned;
+        if (LinuxCgroupChargePidMemoryChecked(cg_pid, precharge) < 0)
+        {
+            KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "brk: cgroup memory.max refused grow; bytes",
+                         precharge);
+            return static_cast<i64>(p->linux_brk_current);
+        }
+        u64 mapped_pages = 0;
+        DUETOS_DEFER_NAMED(reconcile_brk_mem,
+                           LinuxCgroupReconcilePidMemory(cg_pid, precharge, 0ULL, mapped_pages, mm::kPageSize));
         for (u64 va = cur_aligned; va < new_aligned; va += mm::kPageSize)
         {
             const mm::PhysAddr frame = mm::AllocateFrame().value_or(mm::kNullFrame);
@@ -696,6 +753,7 @@ i64 DoBrk(u64 new_brk)
                               "brk: AddressSpaceMapUserPage refused; partial brk", va);
                 return static_cast<i64>(p->linux_brk_current);
             }
+            ++mapped_pages;
         }
     }
     p->linux_brk_current = new_brk;
@@ -821,9 +879,29 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
             pte_flags |= mm::kPageNoExecute;
     }
 
+    const u32 cg_pid = (p->pid > 0 && p->pid <= 0xFFFFFFFFULL) ? static_cast<u32>(p->pid) : 0u;
+
     if ((flags & kMapAnonymous) != 0)
     {
-        if (is_fixed && !is_fixed_noreplace && !PrepareFixedTargetRange(p, base, aligned))
+        // Obtain cgroup memory.max net admission BEFORE destructive MAP_FIXED
+        // target clear so a cgroup refusal leaves the existing mapping intact.
+        const bool fixed_replace = is_fixed && !is_fixed_noreplace;
+        const u64 dest_owned_pages =
+            fixed_replace ? mm::AddressSpaceCountOwnedNonFilePages(p->as, base, base + aligned) : 0u;
+        const u64 dest_owned_bytes = dest_owned_pages * mm::kPageSize;
+        const u64 net_precharge = (aligned > dest_owned_bytes) ? (aligned - dest_owned_bytes) : 0ULL;
+        if (net_precharge > 0ULL && LinuxCgroupChargePidMemoryChecked(cg_pid, net_precharge) < 0)
+        {
+            KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mmap anon: cgroup memory.max -> ENOMEM; bytes",
+                         net_precharge);
+            return kENOMEM;
+        }
+        u64 cleared_pages = 0;
+        bool committed = false;
+        DUETOS_DEFER_NAMED(reconcile_anon_mem,
+                           LinuxCgroupReconcilePidMemory(cg_pid, net_precharge, cleared_pages,
+                                                         committed ? (aligned / mm::kPageSize) : 0ULL, mm::kPageSize));
+        if (fixed_replace && !PrepareFixedTargetRange(p, base, aligned, nullptr, &cleared_pages))
             return kENOMEM;
         const u64 anonymous_end = base + aligned;
         mm::AddressSpaceReservationToken anonymous_reservation{};
@@ -849,6 +927,7 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
         }
         if (!mm::AddressSpaceCommitUserReservation(p->as, anonymous_reservation, base, anonymous_end))
             return kENOMEM;
+        committed = true;
         release_anonymous_mapping.dismiss();
         if (wants_jit)
         {
@@ -906,19 +985,28 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
     if (is_fat32 && v == nullptr)
         return kEIO;
 
-    if (is_fixed && !is_fixed_noreplace && !PrepareFixedTargetRange(p, base, aligned))
-        return kENOMEM;
-
-    // Page-cached backends get a lazily-filled file VMA (shared cache
-    // frames, COW for MAP_PRIVATE, writeback for MAP_SHARED); virtual and
-    // ramfs files keep the eager private copy below.
     u32 mmap_status_flags = 0;
     if (!core::LinuxFdIoGuardGetStatusFlags(&io_guard, &mmap_status_flags))
         return kEBADF;
-    const i64 cached_result =
-        LinuxMmapFilePageCached(p, snapshot, mmap_status_flags, base, aligned, pte_flags, off, is_shared);
-    if (cached_result != kFileMmapNotPageCached)
+
+    const bool fixed_replace = is_fixed && !is_fixed_noreplace;
+    const bool will_page_cache = fs::PageCacheBackingIsCached(snapshot.vfs_backing);
+
+    if (will_page_cache)
     {
+        if (fixed_replace)
+        {
+            u64 cleared_pages = 0;
+            const bool cleared = PrepareFixedTargetRange(p, base, aligned, nullptr, &cleared_pages);
+            if (cleared_pages > 0)
+                LinuxCgroupUnchargePidMemoryClamped(cg_pid, cleared_pages * mm::kPageSize);
+            if (!cleared)
+                return kENOMEM;
+        }
+        // Page-cached backends get a lazily-filled file VMA (shared cache
+        // frames, COW for MAP_PRIVATE, writeback for MAP_SHARED).
+        const i64 cached_result =
+            LinuxMmapFilePageCached(p, snapshot, mmap_status_flags, base, aligned, pte_flags, off, is_shared);
         if (cached_result < 0)
             return cached_result;
         if (!is_fixed)
@@ -927,6 +1015,26 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
         return cached_result;
     }
 
+    // Eager non-page-cached file copy (ramfs / virtual): obtain memory.max net
+    // admission BEFORE any destructive MAP_FIXED target clear.
+    const u64 dest_owned_pages =
+        fixed_replace ? mm::AddressSpaceCountOwnedNonFilePages(p->as, base, base + aligned) : 0u;
+    const u64 dest_owned_bytes = dest_owned_pages * mm::kPageSize;
+    const u64 net_precharge = (aligned > dest_owned_bytes) ? (aligned - dest_owned_bytes) : 0ULL;
+    if (net_precharge > 0ULL && LinuxCgroupChargePidMemoryChecked(cg_pid, net_precharge) < 0)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mmap file: cgroup memory.max -> ENOMEM; bytes",
+                     net_precharge);
+        return kENOMEM;
+    }
+    u64 cleared_pages = 0;
+    bool committed = false;
+    DUETOS_DEFER_NAMED(reconcile_file_mem,
+                       LinuxCgroupReconcilePidMemory(cg_pid, net_precharge, cleared_pages,
+                                                     committed ? (aligned / mm::kPageSize) : 0ULL, mm::kPageSize));
+    if (fixed_replace && !PrepareFixedTargetRange(p, base, aligned, nullptr, &cleared_pages))
+        return kENOMEM;
+
     const u64 file_mapping_end = base + aligned;
     mm::AddressSpaceReservationToken file_mapping_reservation{};
     if (!mm::AddressSpaceReserveUserRange(p->as, base, file_mapping_end, &file_mapping_reservation))
@@ -934,6 +1042,8 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
     DUETOS_DEFER_NAMED(release_file_mapping, (void)mm::AddressSpaceReleaseUserReservation(
                                                  p->as, file_mapping_reservation, base, file_mapping_end));
 
+    // Defensive fallback for uncached VFS backends (FAT32 currently routes via
+    // `will_page_cache` above whenever `PageCacheBackingIsCached` is true).
     fs::fat32::DirEntry entry;
     for (u64 i = 0; i < sizeof(entry.name); ++i)
         entry.name[i] = 0;
@@ -981,6 +1091,7 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
     }
     if (!mm::AddressSpaceCommitUserReservation(p->as, file_mapping_reservation, base, file_mapping_end))
         return kENOMEM;
+    committed = true;
     release_file_mapping.dismiss();
     if (!is_fixed)
         p->linux_mmap_cursor += aligned;
@@ -1021,6 +1132,8 @@ i64 DoMunmap(u64 addr, u64 len)
     if (LinuxIsRangeSealed(p->pid, addr, aligned_len))
         return kEPERM;
 
+    const u32 cg_pid = (p->pid > 0 && p->pid <= 0xFFFFFFFFULL) ? static_cast<u32>(p->pid) : 0u;
+
     // io_uring ring mappings are borrowed frames tracked in the io_uring map
     // table, not AS regions, so they are torn down explicitly. This runs after
     // the seal check and inside the same VM transaction: a sibling thread's
@@ -1034,9 +1147,13 @@ i64 DoMunmap(u64 addr, u64 len)
         return memfd_freed;
     borrowed_freed += static_cast<u64>(memfd_freed);
     // File VMAs: retire present pages (dirty MAP_SHARED data written back)
-    // and drop the lazily-filled part of the range.
-    if (const i64 file_freed = mm::AddressSpaceUnmapFileRange(p->as, addr, addr + aligned_len); file_freed > 0)
-        borrowed_freed += static_cast<u64>(file_freed);
+    // and drop the lazily-filled part of the range. File-VMA pages are not
+    // charged to memory.max on mmap, so they are never uncharged below.
+    // Fail closed on VMA-split OOM (< 0) before entering AddressSpaceUnmapUserPage.
+    const i64 file_freed = mm::AddressSpaceUnmapFileRange(p->as, addr, addr + aligned_len);
+    if (file_freed < 0)
+        return kENOMEM;
+    borrowed_freed += static_cast<u64>(file_freed);
 
     u64 unmap_begin = addr;
     u64 unmap_end = addr + aligned_len;
@@ -1063,7 +1180,10 @@ i64 DoMunmap(u64 addr, u64 len)
         return kEINVAL;
     }
 
-    u64 freed = borrowed_freed;
+    // Count strictly the charged non-file owned pages THIS munmap retires
+    // (borrowed io_uring/memfd and lazy file-VMA pages were already removed
+    // above, and holes return false from AddressSpaceUnmapUserPage).
+    u64 owned_unmapped = 0;
     for (u64 va = unmap_begin; va < unmap_end; va += mm::kPageSize)
     {
         const bool was_jit = (mm::AddressSpaceProbePteRaw(p->as, va) & mm::kPageUserJit) != 0;
@@ -1071,9 +1191,12 @@ i64 DoMunmap(u64 addr, u64 len)
         {
             if (was_jit)
                 ReleaseJitPages(p, 1);
-            ++freed;
+            ++owned_unmapped;
         }
     }
+    if (owned_unmapped > 0)
+        LinuxCgroupUnchargePidMemoryClamped(cg_pid, owned_unmapped * mm::kPageSize);
+    const u64 freed = borrowed_freed + owned_unmapped;
     KLOG_INFO_AV(::duetos::core::LogArea::Linux, "linux/mm", "munmap OK; addr", addr);
     KLOG_INFO_AV(::duetos::core::LogArea::Linux, "linux/mm", "  pages_released", freed);
     return 0;
@@ -1162,19 +1285,41 @@ i64 DoMremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags, u64 new_addr)
             return kEPERM;
     }
 
+    const u32 cg_pid = (p->pid > 0 && p->pid <= 0xFFFFFFFFULL) ? static_cast<u32>(p->pid) : 0u;
+
     if (!fixed && new_pages == old_pages)
         return static_cast<i64>(old_addr);
 
     if (!fixed && new_pages < old_pages)
     {
+        u64 unmapped_pages = 0;
         const u64 tail_va = old_addr + new_pages * kPageSize;
         for (u64 i = 0; i < (old_pages - new_pages); ++i)
-            (void)mm::AddressSpaceUnmapUserPage(p->as, tail_va + i * kPageSize);
+        {
+            if (mm::AddressSpaceUnmapUserPage(p->as, tail_va + i * kPageSize))
+                ++unmapped_pages;
+        }
+        if (unmapped_pages > 0)
+            LinuxCgroupUnchargePidMemoryClamped(cg_pid, unmapped_pages * kPageSize);
         return static_cast<i64>(old_addr);
     }
 
     // new_pages > old_pages — needs MAYMOVE (MREMAP_FIXED implies it).
     if ((flags & kMremapMaymove) == 0)
+        return kENOMEM;
+
+    const u64 base = fixed ? new_addr : p->linux_mmap_cursor;
+    const u64 pte_flags = mm::kPagePresent | mm::kPageUser | mm::kPageWritable | mm::kPageNoExecute;
+
+    // Defense-in-depth — same kUserMax gate as DoMmap. Validate destination
+    // bounds and source presence BEFORE clearing an MREMAP_FIXED target or
+    // charging cgroup memory.
+    if (base >= kMremapUserMaxExclusive || new_aligned > (kMremapUserMaxExclusive - base))
+        return kENOMEM;
+
+    const u64 destination_end = base + new_aligned;
+    const u64 source_end = old_addr + old_aligned;
+    if (base < source_end && destination_end > old_addr)
         return kENOMEM;
 
     if (fixed)
@@ -1191,23 +1336,28 @@ i64 DoMremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags, u64 new_addr)
             if ((mm::AddressSpaceProbePteRaw(p->as, old_addr + i * kPageSize) & mm::kPagePresent) == 0)
                 return kEFAULT;
         }
-        if (!PrepareFixedTargetRange(p, new_addr, new_aligned))
-            return kENOMEM;
     }
 
-    const u64 base = fixed ? new_addr : p->linux_mmap_cursor;
-    const u64 pte_flags = mm::kPagePresent | mm::kPageUser | mm::kPageWritable | mm::kPageNoExecute;
+    // Obtain cgroup memory.max net admission BEFORE destructive MREMAP_FIXED
+    // target clear so a cgroup refusal never wipes the existing destination.
+    const u64 dest_owned_pages = fixed ? mm::AddressSpaceCountOwnedNonFilePages(p->as, new_addr, destination_end) : 0u;
+    const u64 credit_pages = old_pages + dest_owned_pages;
+    const u64 grow_precharge = (new_pages > credit_pages) ? ((new_pages - credit_pages) * kPageSize) : 0ULL;
+    if (grow_precharge > 0ULL && LinuxCgroupChargePidMemoryChecked(cg_pid, grow_precharge) < 0)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mremap: cgroup memory.max -> ENOMEM; grow_bytes",
+                     grow_precharge);
+        return kENOMEM;
+    }
+    u64 cleared_pages = 0;
+    bool committed = false;
+    DUETOS_DEFER_NAMED(reconcile_mremap_mem, LinuxCgroupReconcilePidMemory(
+                                                 cg_pid, grow_precharge, cleared_pages + (committed ? old_pages : 0ULL),
+                                                 committed ? new_pages : 0ULL, kPageSize));
 
-    // Defense-in-depth — same kUserMax gate as DoMmap. If new_pages
-    // is large enough to push the mapping into the kernel half,
-    // refuse before AddressSpaceMapUserPage panics.
-    if (base >= kMremapUserMaxExclusive || new_aligned > (kMremapUserMaxExclusive - base))
+    if (fixed && !PrepareFixedTargetRange(p, new_addr, new_aligned, nullptr, &cleared_pages))
         return kENOMEM;
 
-    const u64 destination_end = base + new_aligned;
-    const u64 source_end = old_addr + old_aligned;
-    if (base < source_end && destination_end > old_addr)
-        return kENOMEM;
     mm::AddressSpaceReservationToken destination_reservation{};
     if (!mm::AddressSpaceReserveUserRange(p->as, base, destination_end, &destination_reservation))
         return kENOMEM;
@@ -1242,6 +1392,7 @@ i64 DoMremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags, u64 new_addr)
     if (!mm::AddressSpaceCommitUserReservationReplacingOwnedRange(p->as, destination_reservation, base, destination_end,
                                                                   old_addr, source_end))
         return kENOMEM;
+    committed = true;
     release_destination.dismiss();
 
     if (!fixed)

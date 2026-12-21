@@ -310,6 +310,7 @@ void ProcessLinuxSignalReleaseThread(Process*, u64) {}
 namespace duetos::subsystems::linux::internal
 {
 void LinuxTimerOnThreadExit(::duetos::core::Process*, u64) {}
+void LinuxSignalRetargetOnThreadExit(::duetos::core::Process*, u64) {}
 } // namespace duetos::subsystems::linux::internal
 
 namespace duetos::sched
@@ -1293,6 +1294,326 @@ void TestCgroupCloneThreadPidsMax()
 }
 
 // ===========================================================================
+// 4c. Lock-free LinuxCgroupOnTaskExit fast path (L11 Commit 1)
+// ===========================================================================
+void TestThreadChargeExitFastPath()
+{
+    g_env.Reset();
+    CgroupInit();
+    CgroupFsResetMetadata(nullptr);
+    CgroupFsInit();
+
+    auto stats = []()
+    {
+        LinuxCgroupThreadChargeStats s{};
+        LinuxCgroupGetThreadChargeStats(&s);
+        EXPECT_EQ(s.bound_rows, s.bound_rows_recount);
+        return s;
+    };
+
+    LinuxCgroupResetExtendedStateForTest();
+    EXPECT_EQ(stats().bound_rows, 0u);
+
+    // No Bound row: the exit hook takes the lock-free fast path and never scans.
+    LinuxCgroupOnTaskExit(424242u);
+    LinuxCgroupOnTaskExit(424243u);
+    EXPECT_EQ(stats().exit_scans, 0u);
+
+    u32 cg_id = kCgroupInvalidId;
+    EXPECT_EQ(CgroupCreate(kCgroupRootId, "exit-fastpath", &cg_id), CgroupStatus::Ok);
+    constexpr u32 kPid = 9301u;
+    EXPECT_EQ(CgroupAttachPid(cg_id, kPid), CgroupStatus::Ok);
+
+    u32 slot = kLinuxCgroupNoThreadCharge;
+    EXPECT_EQ(LinuxCgroupReserveThreadCharge(kPid, &slot), 0);
+    EXPECT_NE(slot, kLinuxCgroupNoThreadCharge);
+    EXPECT_EQ(stats().bound_rows, 0u); // Pending is not counted
+    LinuxCgroupOnTaskExit(424244u);    // still fast: only a Pending row exists
+    EXPECT_EQ(stats().exit_scans, 0u);
+
+    LinuxCgroupBindThreadCharge(slot, 77001u);
+    LinuxCgroupBindThreadCharge(slot, 77001u); // already Bound: no double count
+    EXPECT_EQ(stats().bound_rows, 1u);
+
+    CgroupNodeSnapshot snap{};
+    EXPECT_TRUE(CgroupGetNodeSnapshot(cg_id, &snap));
+    EXPECT_EQ(snap.pids_current, 2u);
+
+    LinuxCgroupOnTaskExit(77002u); // unrelated tid: slow path, releases nothing
+    EXPECT_EQ(stats().exit_scans, 1u);
+    EXPECT_EQ(stats().bound_rows, 1u);
+
+    LinuxCgroupOnTaskExit(77001u);
+    EXPECT_EQ(stats().exit_scans, 2u);
+    EXPECT_EQ(stats().bound_rows, 0u);
+    EXPECT_EQ(LinuxCgroupThreadChargeCount(kPid), 0u);
+    EXPECT_TRUE(CgroupGetNodeSnapshot(cg_id, &snap));
+    EXPECT_EQ(snap.pids_current, 1u);
+
+    LinuxCgroupOnTaskExit(77001u); // idempotent, and back on the fast path
+    EXPECT_EQ(stats().exit_scans, 2u);
+
+    u32 slot2 = kLinuxCgroupNoThreadCharge;
+    EXPECT_EQ(LinuxCgroupReserveThreadCharge(kPid, &slot2), 0);
+    LinuxCgroupBindThreadCharge(slot2, 77003u);
+    EXPECT_EQ(stats().bound_rows, 1u);
+    LinuxCgroupCancelThreadCharge(slot2); // creation failed after Bind
+    EXPECT_EQ(stats().bound_rows, 0u);
+    EXPECT_TRUE(CgroupGetNodeSnapshot(cg_id, &snap));
+    EXPECT_EQ(snap.pids_current, 1u);
+
+    // Process exit drops any lingering Bound rows and keeps bound_rows in sync.
+    u32 slot_exit = kLinuxCgroupNoThreadCharge;
+    EXPECT_EQ(LinuxCgroupReserveThreadCharge(kPid, &slot_exit), 0);
+    LinuxCgroupBindThreadCharge(slot_exit, 77005u);
+    EXPECT_EQ(stats().bound_rows, 1u);
+    LinuxCgroupOnProcessExit(kPid);
+    EXPECT_EQ(stats().bound_rows, 0u);
+    LinuxCgroupOnTaskExit(77005u); // stale tid takes fast path
+    EXPECT_EQ(stats().exit_scans, 2u);
+
+    // Re-attach and verify ResetExtendedStateForTest clears bound_rows & scans.
+    EXPECT_EQ(CgroupAttachPid(cg_id, kPid), CgroupStatus::Ok);
+    u32 slot3 = kLinuxCgroupNoThreadCharge;
+    EXPECT_EQ(LinuxCgroupReserveThreadCharge(kPid, &slot3), 0);
+    LinuxCgroupBindThreadCharge(slot3, 77004u);
+    EXPECT_EQ(stats().bound_rows, 1u);
+    LinuxCgroupResetExtendedStateForTest();
+    EXPECT_EQ(stats().bound_rows, 0u);
+    EXPECT_EQ(stats().exit_scans, 0u);
+
+    EXPECT_EQ(CgroupDetachPid(kPid), CgroupStatus::Ok);
+    EXPECT_EQ(CgroupDestroy(cg_id), CgroupStatus::Ok);
+}
+
+// ===========================================================================
+// 4d. memory.max / memory.high & io.max enforcement (L11 Commit 3, Owner #9)
+// ===========================================================================
+void TestCgroupMemoryMaxEnforcementAndReconcile()
+{
+    g_env.Reset();
+    CgroupInit();
+    CgroupFsResetMetadata(nullptr);
+    CgroupFsInit();
+    LinuxCgroupResetExtendedStateForTest();
+
+    u32 parent_id = kCgroupInvalidId;
+    u32 child_id = kCgroupInvalidId;
+    EXPECT_EQ(CgroupCreate(kCgroupRootId, "mem-parent", &parent_id), CgroupStatus::Ok);
+    EXPECT_EQ(CgroupCreate(parent_id, "mem-child", &child_id), CgroupStatus::Ok);
+    EXPECT_EQ(CgroupSetMemoryLimits(parent_id, 16384ULL, 32768ULL), CgroupStatus::Ok);
+    EXPECT_EQ(CgroupSetMemoryLimits(child_id, 8192ULL, 16384ULL), CgroupStatus::Ok);
+
+    constexpr u32 kPidA = 9401u;
+    constexpr u32 kPidB = 9402u;
+    constexpr u32 kUnattachedPid = 9499u;
+    EXPECT_EQ(CgroupAttachPid(child_id, kPidA), CgroupStatus::Ok);
+    EXPECT_EQ(CgroupAttachPid(parent_id, kPidB), CgroupStatus::Ok);
+
+    // Unattached pid is unconstrained.
+    EXPECT_EQ(LinuxCgroupChargePidMemoryChecked(kUnattachedPid, 1024ULL * 1024ULL, nullptr), 0);
+
+    // Grow within memory.high (8 KiB): ok, no high event yet.
+    bool high = false;
+    EXPECT_EQ(LinuxCgroupChargePidMemoryChecked(kPidA, 8192ULL, &high), 0);
+    EXPECT_FALSE(high);
+    LinuxCgroupReconcilePidMemory(kPidA, 8192ULL, 10ULL, 12ULL, 4096ULL);
+
+    CgroupNodeSnapshot csnap{};
+    EXPECT_TRUE(CgroupGetNodeSnapshot(child_id, &csnap));
+    EXPECT_EQ(csnap.memory_current, 8192ULL);
+
+    // munmap over a 1 GiB unmapped hole (pages_before == pages_after) MUST uncharge 0 bytes!
+    LinuxCgroupReconcilePidMemory(kPidA, 0ULL, 12ULL, 12ULL, 4096ULL);
+    EXPECT_TRUE(CgroupGetNodeSnapshot(child_id, &csnap));
+    EXPECT_EQ(csnap.memory_current, 8192ULL);
+
+    // Grow across memory.high (8 KiB -> 12 KiB): admitted + high event recorded up chain.
+    EXPECT_EQ(LinuxCgroupChargePidMemoryChecked(kPidA, 4096ULL, &high), 0);
+    EXPECT_TRUE(high);
+    LinuxCgroupReconcilePidMemory(kPidA, 4096ULL, 12ULL, 13ULL, 4096ULL);
+    LinuxCgroupMemoryEvents cev{};
+    LinuxCgroupMemoryEvents pev{};
+    EXPECT_TRUE(LinuxCgroupGetMemoryEvents(child_id, &cev));
+    EXPECT_TRUE(LinuxCgroupGetMemoryEvents(parent_id, &pev));
+    EXPECT_EQ(cev.high, 1ULL);
+    EXPECT_EQ(pev.high, 1ULL);
+
+    // Simulated OOM rollback: pre-charged 4 KiB, 0 pages mapped -> full 4 KiB refunded!
+    EXPECT_EQ(LinuxCgroupChargePidMemoryChecked(kPidA, 4096ULL, &high), 0);
+    LinuxCgroupReconcilePidMemory(kPidA, 4096ULL, /*freed_pages=*/0ULL, /*mapped_pages=*/0ULL, 4096ULL);
+    EXPECT_TRUE(CgroupGetNodeSnapshot(child_id, &csnap));
+    EXPECT_EQ(csnap.memory_current, 12288ULL);
+
+    // Partial grow (B8 per-op accounting): pre-charged 4 KiB (within 16 KiB max),
+    // 1 page freed (MAP_FIXED) + 1 page mapped -> net 0 growth, full 4 KiB precharge refunded!
+    EXPECT_EQ(LinuxCgroupChargePidMemoryChecked(kPidA, 4096ULL, &high), 0);
+    LinuxCgroupReconcilePidMemory(kPidA, 4096ULL, /*freed_pages=*/1ULL, /*mapped_pages=*/1ULL, 4096ULL);
+    EXPECT_TRUE(CgroupGetNodeSnapshot(child_id, &csnap));
+    EXPECT_EQ(csnap.memory_current, 12288ULL);
+
+    // Exceed memory.max (12 KiB + 8 KiB > 16 KiB): refused with -ENOMEM, max+oom bumped.
+    EXPECT_EQ(LinuxCgroupChargePidMemoryChecked(kPidA, 8192ULL, &high), kENOMEM);
+    EXPECT_TRUE(CgroupGetNodeSnapshot(child_id, &csnap));
+    EXPECT_EQ(csnap.memory_current, 12288ULL);
+    EXPECT_TRUE(LinuxCgroupGetMemoryEvents(child_id, &cev));
+    EXPECT_TRUE(LinuxCgroupGetMemoryEvents(parent_id, &pev));
+    EXPECT_EQ(cev.max, 1ULL);
+    EXPECT_EQ(cev.oom, 1ULL);
+    EXPECT_EQ(pev.max, 1ULL);
+    EXPECT_EQ(pev.oom, 1ULL);
+
+    // Clamped uncharge on pidA never underflows pidB's sibling charge in parent!
+    EXPECT_EQ(LinuxCgroupChargePidMemoryChecked(kPidB, 8192ULL, &high), 0);
+    u64 released = 0u;
+    EXPECT_EQ(CgroupUnchargePidMemoryClamped(kPidA, 1024ULL * 1024ULL, &released), CgroupStatus::Ok);
+    EXPECT_EQ(released, 12288ULL);
+    EXPECT_TRUE(CgroupGetNodeSnapshot(child_id, &csnap));
+    EXPECT_EQ(csnap.memory_current, 0ULL);
+    CgroupNodeSnapshot psnap{};
+    EXPECT_TRUE(CgroupGetNodeSnapshot(parent_id, &psnap));
+    EXPECT_EQ(psnap.memory_current, 8192ULL); // pidB intact
+
+    EXPECT_EQ(CgroupDetachPid(kPidA), CgroupStatus::Ok);
+    EXPECT_EQ(CgroupDetachPid(kPidB), CgroupStatus::Ok);
+    EXPECT_EQ(CgroupDestroy(child_id), CgroupStatus::Ok);
+    EXPECT_EQ(CgroupDestroy(parent_id), CgroupStatus::Ok);
+}
+
+void TestCgroupIoMaxWindowEnforcement()
+{
+    g_env.Reset();
+    CgroupInit();
+    CgroupFsResetMetadata(nullptr);
+    CgroupFsInit();
+    LinuxCgroupResetExtendedStateForTest();
+
+    // Backing-to-device mapping matches stat().st_dev and never collides across
+    // multi-volume FAT32 (vol 0->1, vol 1->2, vol >= 2 -> 16+vol) vs RamVol..exFAT (3..8).
+    u32 maj = 99u;
+    u32 min = 99u;
+    EXPECT_TRUE(LinuxCgroupBackingToDev(core::Process::kLinuxFdBackingFat32, 0u, &maj, &min));
+    EXPECT_EQ(maj, 0u);
+    EXPECT_EQ(min, 1u);
+    EXPECT_TRUE(LinuxCgroupBackingToDev(core::Process::kLinuxFdBackingFat32, 1u, &maj, &min));
+    EXPECT_EQ(maj, 0u);
+    EXPECT_EQ(min, 2u);
+    EXPECT_TRUE(LinuxCgroupBackingToDev(core::Process::kLinuxFdBackingFat32, 2u, &maj, &min));
+    EXPECT_EQ(maj, 0u);
+    EXPECT_EQ(min, 18u); // must NOT collide with RamVol (3)
+    EXPECT_TRUE(LinuxCgroupBackingToDev(core::Process::kLinuxFdBackingFat32, 3u, &maj, &min));
+    EXPECT_EQ(maj, 0u);
+    EXPECT_EQ(min, 19u); // must NOT collide with Ramfs (4)
+    EXPECT_TRUE(LinuxCgroupBackingToDev(core::Process::kLinuxFdBackingRamVol, 0u, &maj, &min));
+    EXPECT_EQ(maj, 0u);
+    EXPECT_EQ(min, 3u);
+    EXPECT_TRUE(LinuxCgroupBackingToDev(core::Process::kLinuxFdBackingDuetFs, 0u, &maj, &min));
+    EXPECT_EQ(maj, 0u);
+    EXPECT_EQ(min, 5u);
+    EXPECT_FALSE(LinuxCgroupBackingToDev(core::Process::kLinuxFdBackingVirtualDev, 0u, &maj, &min));
+    EXPECT_FALSE(LinuxCgroupBackingToDev(core::Process::kLinuxFdBackingCgroup, 0u, &maj, &min));
+
+    auto admin = MakeHostProcess(20ULL, CapSetTrusted());
+    EXPECT_EQ(LinuxCgroupMkdir(admin.get(), "/sys/fs/cgroup/io-parent"), 0);
+    EXPECT_EQ(LinuxCgroupMkdir(admin.get(), "/sys/fs/cgroup/io-parent/leaf"), 0);
+
+    CgroupFsResolvedPath res{};
+    EXPECT_EQ(CgroupFsResolvePath(nullptr, "/io-parent", &res), 0);
+    const u32 parent_id = res.cgroup_id;
+    EXPECT_EQ(CgroupFsResolvePath(nullptr, "/io-parent/leaf", &res), 0);
+    const u32 leaf_id = res.cgroup_id;
+    constexpr u32 kPid = 9450u;
+    EXPECT_EQ(CgroupAttachPid(leaf_id, kPid), CgroupStatus::Ok);
+
+    // No active rules: fast-skip returns 0.
+    EXPECT_FALSE(LinuxCgroupHasActiveIoRules());
+    EXPECT_EQ(LinuxCgroupChargePidIo(kPid, 0u, 3u, true, 65536ULL, 1000000ULL), 0ULL);
+
+    // B7: zero limits are rejected with -EINVAL (Linux cgroup v2 semantics).
+    EXPECT_EQ(WriteFile(admin.get(), "/sys/fs/cgroup/io-parent/io.max", "0:3 rbps=0\n"), kEINVAL);
+    EXPECT_EQ(WriteFile(admin.get(), "/sys/fs/cgroup/io-parent/io.max", "0:3 wbps=0\n"), kEINVAL);
+    EXPECT_EQ(WriteFile(admin.get(), "/sys/fs/cgroup/io-parent/io.max", "0:3 riops=0\n"), kEINVAL);
+    EXPECT_EQ(WriteFile(admin.get(), "/sys/fs/cgroup/io-parent/io.max", "0:3 wiops=0\n"), kEINVAL);
+
+    // Parent caps RamVol (0:3) at wbps=4096 wiops=2.
+    EXPECT_EQ(WriteFile(admin.get(), "/sys/fs/cgroup/io-parent/io.max", "0:3 wbps=4096 wiops=2\n"), 22);
+    EXPECT_TRUE(LinuxCgroupHasActiveIoRules());
+
+    // Unrelated device (0:1) is unconstrained.
+    EXPECT_EQ(LinuxCgroupChargePidIo(kPid, 0u, 1u, true, 1048576ULL, 1000000ULL), 0ULL);
+
+    // Two 2048-byte writes fit within 4096 wbps and 2 wiops.
+    EXPECT_EQ(LinuxCgroupChargePidIo(kPid, 0u, 3u, true, 2048ULL, 1000000ULL), 0ULL);
+    EXPECT_EQ(LinuxCgroupChargePidIo(kPid, 0u, 3u, true, 2048ULL, 1100000ULL), 0ULL);
+
+    // I2: Out-of-order earlier timestamp (900000 < window_start_us 1000000) MUST NOT
+    // wipe accumulated charges — write is still throttled for the full remaining window.
+    const u64 wait_ooo = LinuxCgroupChargePidIo(kPid, 0u, 3u, true, 512ULL, 900000ULL);
+    EXPECT_EQ(wait_ooo, 1000000ULL);
+
+    // Third write within the same 1s window is throttled until rollover (2000000 us).
+    const u64 wait1 = LinuxCgroupChargePidIo(kPid, 0u, 3u, true, 512ULL, 1200000ULL);
+    EXPECT_EQ(wait1, 800000ULL);
+    LinuxCgroupIoRule rule{};
+    EXPECT_TRUE(LinuxCgroupGetIoRule(parent_id, 0u, 3u, &rule));
+    EXPECT_EQ(rule.throttled_ops, 2ULL);
+
+    // Once the 1s window rolls over, writes are admitted again.
+    // An oversized single write (> wbps) on an empty window is admitted once (no livelock),
+    // and the follow-up write in that same window throttles.
+    EXPECT_EQ(LinuxCgroupChargePidIo(kPid, 0u, 3u, true, 8192ULL, 2000000ULL), 0ULL);
+    const u64 wait2 = LinuxCgroupChargePidIo(kPid, 0u, 3u, true, 1ULL, 2100000ULL);
+    EXPECT_EQ(wait2, 900000ULL);
+    EXPECT_TRUE(LinuxCgroupGetIoRule(parent_id, 0u, 3u, &rule));
+    EXPECT_EQ(rule.throttled_ops, 3ULL);
+
+    // I3 + B4 (r3): Receipt-based byte refund restores window byte allowance
+    // strictly within the exact (cg_id, rule_idx, window_gen) that was charged.
+    LinuxCgroupIoChargeReceipt rcpt_same{};
+    EXPECT_EQ(LinuxCgroupChargePidIo(kPid, 0u, 3u, true, 4096ULL, 3000000ULL, &rcpt_same), 0ULL);
+    EXPECT_EQ(rcpt_same.count, 1u);
+    LinuxCgroupRefundPidIoBytes(rcpt_same, 3072ULL); // only 1024 B transferred
+    EXPECT_EQ(LinuxCgroupChargePidIo(kPid, 0u, 3u, true, 3072ULL, 3100000ULL), 0ULL);
+
+    // B4 (r3): Stale refund from Window N (t = 3.0s) MUST NOT erase sibling
+    // charges in rolled-over Window N+1 (t = 4.0s).
+    LinuxCgroupIoChargeReceipt rcpt_win_n1{};
+    EXPECT_EQ(LinuxCgroupChargePidIo(kPid, 0u, 3u, true, 4096ULL, 4000000ULL, &rcpt_win_n1), 0ULL);
+    EXPECT_EQ(rcpt_win_n1.count, 1u);
+    EXPECT_NE(rcpt_win_n1.entries[0].window_gen, rcpt_same.entries[0].window_gen);
+    LinuxCgroupRefundPidIoBytes(rcpt_same, 4096ULL); // stale receipt from Window N -> no-op!
+    const u64 wait_after_stale_refund = LinuxCgroupChargePidIo(kPid, 0u, 3u, true, 512ULL, 4100000ULL);
+    EXPECT_EQ(wait_after_stale_refund, 900000ULL);
+
+    // B4 (r3): Refund after cgroup migration MUST NOT erase charges in the new
+    // cgroup's window.
+    EXPECT_EQ(LinuxCgroupMkdir(admin.get(), "/sys/fs/cgroup/io-other"), 0);
+    CgroupFsResolvedPath other_res{};
+    EXPECT_EQ(CgroupFsResolvePath(nullptr, "/io-other", &other_res), 0);
+    EXPECT_EQ(WriteFile(admin.get(), "/sys/fs/cgroup/io-other/io.max", "0:3 wbps=4096 wiops=2\n"), 22);
+    LinuxCgroupIoChargeReceipt rcpt_orig{};
+    EXPECT_EQ(LinuxCgroupChargePidIo(kPid, 0u, 3u, true, 4096ULL, 5000000ULL, &rcpt_orig), 0ULL);
+    EXPECT_EQ(CgroupMigratePid(kPid, other_res.cgroup_id), CgroupStatus::Ok);
+    EXPECT_EQ(LinuxCgroupChargePidIo(kPid, 0u, 3u, true, 4096ULL, 5050000ULL), 0ULL);
+    LinuxCgroupRefundPidIoBytes(rcpt_orig, 4096ULL); // refunds io-parent ONLY, never io-other
+    const u64 wait_other = LinuxCgroupChargePidIo(kPid, 0u, 3u, true, 512ULL, 5100000ULL);
+    EXPECT_EQ(wait_other, 950000ULL);
+    EXPECT_EQ(CgroupMigratePid(kPid, leaf_id), CgroupStatus::Ok);
+    EXPECT_EQ(WriteFile(admin.get(), "/sys/fs/cgroup/io-other/io.max", "0:3 wbps=max wiops=max\n"), 23);
+    EXPECT_EQ(LinuxCgroupRmdir(admin.get(), "/sys/fs/cgroup/io-other"), 0);
+
+    // Removing the rule restores fast-skip.
+    EXPECT_EQ(WriteFile(admin.get(), "/sys/fs/cgroup/io-parent/io.max", "0:3 wbps=max wiops=max\n"), 23);
+    EXPECT_FALSE(LinuxCgroupHasActiveIoRules());
+    EXPECT_FALSE(LinuxCgroupGetIoRule(parent_id, 0u, 3u, &rule));
+    EXPECT_EQ(LinuxCgroupChargePidIo(kPid, 0u, 3u, true, 65536ULL, 5200000ULL), 0ULL);
+
+    EXPECT_EQ(CgroupDetachPid(kPid), CgroupStatus::Ok);
+    EXPECT_EQ(LinuxCgroupRmdir(admin.get(), "/sys/fs/cgroup/io-parent/leaf"), 0);
+    EXPECT_EQ(LinuxCgroupRmdir(admin.get(), "/sys/fs/cgroup/io-parent"), 0);
+}
+
+// ===========================================================================
 // 5. Boot & Host Self-Test Hook (`CgroupLinuxSelfTest`)
 // ===========================================================================
 void TestCgroupLinuxSelfTest()
@@ -1301,6 +1622,9 @@ void TestCgroupLinuxSelfTest()
     CgroupLinuxSelfTest();
     EXPECT_NE(g_crypto_serial.find("[cgroup-linux-selftest] PASS"), std::string::npos);
     EXPECT_EQ(g_crypto_serial.find("[cgroup-linux-selftest] FAIL"), std::string::npos);
+    LinuxCgroupThreadChargeStats s{};
+    LinuxCgroupGetThreadChargeStats(&s);
+    EXPECT_EQ(s.bound_rows, s.bound_rows_recount);
 }
 
 } // namespace
@@ -1314,6 +1638,9 @@ int main()
     TestCgroupUnifiedTableLifecycleAndRoundTrips();
     TestLinuxSchedRtSyscalls();
     TestCgroupCloneThreadPidsMax();
+    TestThreadChargeExitFastPath();
+    TestCgroupMemoryMaxEnforcementAndReconcile();
+    TestCgroupIoMaxWindowEnforcement();
     TestCgroupLinuxSelfTest();
     return duetos_host_test::finish_main("test_linux_cgroup_rt_wave22");
 }

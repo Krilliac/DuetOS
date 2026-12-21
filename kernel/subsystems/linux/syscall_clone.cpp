@@ -145,11 +145,26 @@ struct LinuxCloneDesc
 
 // SchedCreateUserPrepared initializer for CLONE_THREAD: runs while the new
 // Task is still private (before it can run or exit), so the cgroup ledger row
-// always carries the tid the exit hook will look up. `context` is the
-// caller's `u32` ledger slot.
-void BindCloneThreadCgroupCharge(sched::Task* task, void* context)
+// carries the tid the exit hook will look up and the new thread inherits the
+// creator's exact blocked-signal set before any signal can target it.
+struct CloneThreadInitContext
 {
-    LinuxCgroupBindThreadCharge(*static_cast<const u32*>(context), sched::TaskId(task));
+    u32 cgroup_slot;
+    u64 creator_blocked;
+};
+
+void BindCloneThreadInit(sched::Task* task, void* context)
+{
+    const auto* ctx = static_cast<const CloneThreadInitContext*>(context);
+    LinuxCgroupBindThreadCharge(ctx->cgroup_slot, sched::TaskId(task));
+    LinuxCloneInitThreadSignalState(task, ctx->creator_blocked);
+}
+
+// SchedCreateUserPrepared initializer for fork: seeds the child's initial Task
+// with the forking thread's blocked-signal set while still private.
+void InitForkChildSignalState(sched::Task* task, void* context)
+{
+    LinuxCloneInitThreadSignalState(task, *static_cast<const u64*>(context));
 }
 
 [[noreturn]] void LinuxCloneEntry(void* arg)
@@ -512,7 +527,9 @@ i64 DoFork(u64 clone_flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 t
     // while we roll back any inherited memfd claims, then tears down cleanly
     // when this guard releases.
     core::ProcessRetain(child);
-    const sched::TaskCreateResult result = sched::SchedCreateUser(&LinuxCloneEntry, desc, s_name, child);
+    u64 fork_creator_blocked = sched::SchedLinuxSigBlocked(sched::CurrentTask());
+    const sched::TaskCreateResult result = sched::SchedCreateUserPrepared(
+        &LinuxCloneEntry, desc, s_name, child, &InitForkChildSignalState, &fork_creator_blocked);
     if (!result.created)
     {
         LinuxCgroupOnProcessExit(static_cast<u32>(child_pid));
@@ -647,8 +664,9 @@ i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
     core::ProcessRetain(proc);
 
     static char s_name[16] = {'l', 'x', '-', 'c', 'l', 'o', 'n', 'e', 0, 0, 0, 0, 0, 0, 0, 0};
-    const sched::TaskCreateResult result = sched::SchedCreateUserPrepared(
-        &LinuxCloneEntry, desc, s_name, proc, &BindCloneThreadCgroupCharge, &cgroup_thread_slot);
+    CloneThreadInitContext init_ctx{cgroup_thread_slot, sched::SchedLinuxSigBlocked(current)};
+    const sched::TaskCreateResult result =
+        sched::SchedCreateUserPrepared(&LinuxCloneEntry, desc, s_name, proc, &BindCloneThreadInit, &init_ctx);
     if (!result.created)
     {
         LinuxCgroupCancelThreadCharge(cgroup_thread_slot);

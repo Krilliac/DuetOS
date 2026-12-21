@@ -252,13 +252,26 @@ change so cached pages stay coherent.
 - **Failed final writeback** keeps the data (retained files, bounded
   retries and backlog; A-B9) — see the header comment in
   `page_cache.cpp`.
-- **Truncate.** Pages past the new end are zeroed and cleaned; idle ones
-  are dropped. A store a still-mapped page past EOF receives later is
-  discarded at writeback instead of failing the flush (A-B22). See Known
-  Limits for the missing SIGBUS.
+- **Truncate -> SIGBUS (A-B22 / L11).** `PageCacheFile` tracks subscribed
+  mapping owners (`PageCacheSubscribeMapping` / `PageCacheUnsubscribeMapping`)
+  and an atomic shrink epoch (`truncate_seq`). When `PageCacheNoteFileTruncate`
+  shrinks a file, it zeroes and cleans bytes past the new end, bumps
+  `truncate_seq`, retains live subscribed `AddressSpace`s via
+  `AddressSpaceTryRetain` under `CacheLock`, releases `CacheLock` (strictly
+  preserving `as->mutation_lock -> CacheLock` lock order), and invokes
+  `AddressSpaceRevokeTruncatedFilePages` via decoupled `PageCacheMappingCallbacks`.
+  `AddressSpaceRevokeTruncatedFilePages` unmaps all `MAP_SHARED` and un-broken
+  `MAP_PRIVATE` pages wholly past the new EOF with TLB shootdown and direct
+  `PageRefRelease` (no dirty note), preserving write-leased pages and
+  already-COW-broken `MAP_PRIVATE` copies; `PageCacheNoteFileTruncate` then
+  reclaims newly-idle past-EOF slots in batches against the live size.
+  `AddressSpaceResolveUserFault` captures `truncate_seq` via
+  `PageCacheGetPageWithSeq` and retries if it moved before mapping, closing
+  the fault-vs-truncate TOCTOU so subsequent past-EOF touches fault and
+  deliver `SIGBUS` (`BUS_ADRERR`).
 
 Host tests: `test_mm_page_cache_w3ua2`, `test_mm_page_cache_retain_w2h`,
-`test_mm_page_cache_coherence_wave26`.
+`test_mm_page_cache_coherence_wave26`, `test_page_cache_truncate_sigbus_l11`.
 
 ## Kernel Stack Guard Pages
 
@@ -494,12 +507,16 @@ slices land.
   KASAN work.
 - **No reclaim or compaction.** `FreeFrame` is the only path frames
   re-enter the pool.
-- **Truncate does not unmap pages past the new EOF.** A mapping that
-  still holds such a page keeps it present (zeroed): a store succeeds
-  instead of raising SIGBUS, and writeback discards it. Unmapping needs
-  a frame → PTE reverse map the kernel does not have; revisit with that
-  reverse map (`// GAP:` in `PageCacheNoteFileTruncate`, deep-pass
-  A-B22).
+- **Truncate past-EOF revocation preserves COW-broken `MAP_PRIVATE` copies and
+  defers write-leased pages until lease release.** `PageCacheNoteFileTruncate`
+  revokes all `kPageUserFileBacked` (`MAP_SHARED` and un-broken `MAP_PRIVATE`)
+  pages wholly past the new EOF so subsequent user touches raise `SIGBUS`
+  (`BUS_ADRERR`). Already-COW-broken `MAP_PRIVATE` pages clear
+  `kPageUserFileBacked` and stay intact (even across subsequent `fork()`,
+  matching Linux); pages under an active kernel write lease latch
+  `deferred_truncate_revoke` and are revoked when
+  `AddressSpaceReleaseWriteLease` releases the lease (any late store past EOF
+  is discarded at writeback, A-B22).
 - **Ring-3 return-gate slow path is runtime-tested only by an opt-in
   probe, covering both live gates (`linux_syscall_entry` and `isr_common`).**
   The canonical RIP check in every return path runs on every return (its

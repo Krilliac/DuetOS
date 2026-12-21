@@ -894,16 +894,20 @@ void SpawnSynfullElf()
     core::CapSetAdd(caps, core::kCapFsWrite);
     core::CapSetAdd(caps, core::kCapNet);
     core::CapSetAdd(caps, core::kCapSpawnThread);
+    // L11 behavioural probes (cgroup cpu/mem/io + SCHED_FIFO/RR) require
+    // kCapServiceControl + kCapSchedPriority without granting kCapDebug.
+    core::CapSetAdd(caps, core::kCapServiceControl);
+    core::CapSetAdd(caps, core::kCapSchedPriority);
     // Its stdout IS the smoke output: Linux fd 1/2 writes reach COM1 only
     // with kCapSerialConsole (same gate as native SYS_WRITE).
     core::CapSetAdd(caps, core::kCapSerialConsole);
-    // Larger frame + tick budget — the loop runs ~440 iterations
-    // and each syscall is at least a few page-touches. Budget
-    // matches a heavyweight smoke; if synfull starves itself the
-    // scheduler will kill the slot and the boot log will say so.
+    // Larger frame + tick budget — the loop runs ~440 iterations plus L11
+    // probes (fork/clone/mmap/ftruncate/cgroup). Budget matches a heavyweight
+    // smoke; if synfull starves itself the scheduler will kill the slot and
+    // the boot log will say so.
     const u64 pid =
         core::SpawnElfLinux("synfull", fs::generated::kBinSynfullElfBytes, fs::generated::kBinSynfullElfBytes_len, caps,
-                            fs::RamfsTrustedRoot(), /*frame_budget=*/64, core::kTickBudgetSandbox * 4);
+                            fs::RamfsTrustedRoot(), /*frame_budget=*/128, core::kTickBudgetSandbox * 6);
     if (pid == 0)
     {
         arch::SerialWrite("[linux] SpawnElfLinux FAILED for synfull\n");

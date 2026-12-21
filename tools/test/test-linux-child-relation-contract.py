@@ -228,7 +228,13 @@ class LinuxChildRelationContractTests(unittest.TestCase):
 
         fork = function_body(self.clone_cpp, r"i64\s+DoFork")
         registration = fork.index("ProcessRegisterLinuxChildRelation(parent, child, child_limit)")
-        publication = fork.index("sched::SchedCreateUser(&LinuxCloneEntry, desc, s_name, child)")
+        pub_match = re.search(
+            r"sched::SchedCreateUserPrepared\(\s*&LinuxCloneEntry,\s*desc,\s*s_name,\s*child,\s*&InitForkChildSignalState",
+            fork,
+        )
+        self.assertIsNotNone(pub_match)
+        assert pub_match is not None
+        publication = pub_match.start()
         self.assertLess(registration, publication)
         self.assertNotIn("SchedCountChildrenOfPid", fork)
         self.assertNotIn("child->linux_parent_pid =", fork)

@@ -190,7 +190,6 @@ void ResetAll()
     g_poll_wakes = 0;
     g_alarm_checks = 0;
     g_alarm_publish = 0;
-    g_proc.linux_signal_mask = 0;
     g_proc.linux_vdso_rt_sigreturn_va = 0x7FFF0000;
     for (auto& action : g_proc.linux_sigactions)
         action = duetos::core::Process::LinuxSigAction{};
@@ -337,6 +336,18 @@ u64 SchedKillByProcess(core::Process*, u32)
     ++g_kills;
     return 1;
 }
+Task* CurrentTask()
+{
+    return reinterpret_cast<Task*>(static_cast<uintptr_t>(1));
+}
+u64 SchedLinuxSigBlocked(const Task*)
+{
+    return g_mask;
+}
+u64 SchedLinuxSignalTarget(const core::Process*, u64 sig_bit, u64)
+{
+    return ((g_mask & sig_bit) == 0) ? 7ULL : 0ULL;
+}
 // rt_sigtimedwait's block: time passes by `ticks`, or a pending signal is
 // published (which moves the sequence).
 WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQueue*, const u64*, u64, u64 ticks)
@@ -409,10 +420,12 @@ void ProcessLinuxCpuTimes(const Process*, LinuxCpuTimes* out)
     out->utime_ticks = 5 + g_cpu_bonus_ticks;
     out->stime_ticks = 1;
 }
-i64 ProcessLinuxSignalSend(Process*, const LinuxSigInfo& info, u64 target_tid, bool, bool* queued_out)
+i64 ProcessLinuxSignalSend(Process*, const LinuxSigInfo& info, u64 target_tid, bool, bool* queued_out,
+                           bool* thread_directed_out)
 {
     ++g_sends;
-    if (target_tid != 0)
+    const bool directed = (target_tid != 0);
+    if (directed)
         g_thread |= Bit(info.signo);
     else
         g_shared |= Bit(info.signo);
@@ -420,6 +433,8 @@ i64 ProcessLinuxSignalSend(Process*, const LinuxSigInfo& info, u64 target_tid, b
     g_info[info.signo] = info;
     if (queued_out != nullptr)
         *queued_out = true;
+    if (thread_directed_out != nullptr)
+        *thread_directed_out = directed;
     return 0;
 }
 bool ProcessLinuxPublishGroupExit(Process*, bool, u8 exit_signal, u32)
@@ -1568,7 +1583,6 @@ void TestReturnPathPick()
 
     // SIGTERM sent while blocked (left pending by the send path), then unblocked.
     ResetAll();
-    g_proc.linux_signal_mask = Bit(15);
     const duetos::core::LinuxSigInfo term{15, 0, duetos::core::kLinuxSiUserCode, 55, 0, 0, 0};
     g_mask = Bit(15);
     EXPECT_EQ(LinuxSignalDeliverInfo(&g_proc, term, 0, true, nullptr), 0);
@@ -1576,7 +1590,7 @@ void TestReturnPathPick()
     EXPECT_EQ(PickEligible(&g_proc, 7, dropped, rearm, fatal), 0u); // still blocked
     EXPECT_FALSE(fatal);
     EXPECT_FALSE(LinuxWaitInterrupted(&g_proc));
-    g_proc.linux_signal_mask = 0; // sigprocmask(SIG_UNBLOCK) / sigreturn / end of sigsuspend
+    g_mask = 0; // sigprocmask(SIG_UNBLOCK) / sigreturn / end of sigsuspend
     EXPECT_EQ(PickEligible(&g_proc, 7, dropped, rearm, fatal), 15u);
     EXPECT_TRUE(fatal);
     EXPECT_TRUE(LinuxWaitInterrupted(&g_proc)); // sigsuspend returns, the return path terminates

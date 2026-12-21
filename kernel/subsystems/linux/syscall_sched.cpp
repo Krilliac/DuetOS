@@ -56,6 +56,11 @@ bool SchedSetTaskLinuxRtPolicy(u64 tid, u32 linux_policy, i32 rt_priority);
 namespace duetos::subsystems::linux::internal
 {
 
+// Defined in signal_deliver.cpp (stubbed in host tests that link syscall_sched
+// standalone): blocks signals on the exiting thread and wakes siblings if any
+// shared pending signals remain.
+void LinuxSignalRetargetOnThreadExit(::duetos::core::Process* p, u64 tid);
+
 namespace
 {
 
@@ -440,6 +445,11 @@ i64 DoSchedSetscheduler(u64 pid, u64 policy, u64 user_param)
     const i32 pol_i32 = static_cast<i32>(policy);
     i64 rc = 0;
     {
+        // Hold g_linux_rt_lock across SchedSetTaskLinuxRtPolicy (strict
+        // g_linux_rt_lock -> g_sched_lock order; never inverted because
+        // sched.cpp never calls back into syscall_sched under g_sched_lock)
+        // so concurrent policy writes for the same TID cannot commit the
+        // adapter table and live Task in opposite orders.
         SchedRtLockGuard guard(g_linux_rt_lock);
         EnsureRtRunqueueInitLocked();
 
@@ -453,6 +463,19 @@ i64 DoSchedSetscheduler(u64 pid, u64 policy, u64 user_param)
         if (rc == 0)
         {
             StoreNonRtPolicyLocked(target_tid, pol_i32);
+#if !defined(DUETOS_HOSTED_TEST) && !defined(DUETOS_HOST_TEST)
+            if (!sched::SchedSetTaskLinuxRtPolicy(static_cast<u64>(target_tid), static_cast<u32>(pol_i32), prio))
+            {
+                // Task exited concurrently after ResolveSchedTid: roll back
+                // inside the same critical section so no slot leaks.
+                if (g_linux_rt_rq.initialized)
+                {
+                    (void)sched::rt::RtDequeue(&g_linux_rt_rq, target_tid);
+                }
+                ClearNonRtPolicyLocked(target_tid);
+                rc = kESRCH;
+            }
+#endif
         }
     }
     if (rc == kEPERM)
@@ -460,27 +483,7 @@ i64 DoSchedSetscheduler(u64 pid, u64 policy, u64 user_param)
         core::RecordSandboxDenial(core::kCapSchedPriority);
         return rc;
     }
-    if (rc != 0)
-    {
-        return rc;
-    }
-
-#if !defined(DUETOS_HOSTED_TEST) && !defined(DUETOS_HOST_TEST)
-    if (!sched::SchedSetTaskLinuxRtPolicy(static_cast<u64>(target_tid), static_cast<u32>(pol_i32), prio))
-    {
-        // Task exited concurrently after ResolveSchedTid: roll back so no
-        // RT or non-RT policy slot is leaked.
-        SchedRtLockGuard rollback_guard(g_linux_rt_lock);
-        if (g_linux_rt_rq.initialized)
-        {
-            (void)sched::rt::RtDequeue(&g_linux_rt_rq, target_tid);
-        }
-        ClearNonRtPolicyLocked(target_tid);
-        return kESRCH;
-    }
-#endif
-
-    return 0;
+    return rc;
 }
 
 // sched_getparam(pid, param): read the target task's live static scheduling
@@ -540,9 +543,6 @@ i64 DoSchedSetparam(u64 pid, u64 user_param)
     }
 
     i64 rc = 0;
-#if !defined(DUETOS_HOSTED_TEST) && !defined(DUETOS_HOST_TEST)
-    i64 effective_policy = proc::cgroup::kLinuxSchedOther;
-#endif
     {
         SchedRtLockGuard guard(g_linux_rt_lock);
         EnsureRtRunqueueInitLocked();
@@ -550,7 +550,17 @@ i64 DoSchedSetparam(u64 pid, u64 user_param)
 #if !defined(DUETOS_HOSTED_TEST) && !defined(DUETOS_HOST_TEST)
         if (rc == 0)
         {
-            effective_policy = GetEffectivePolicyLocked(target_tid);
+            const i64 effective_policy = GetEffectivePolicyLocked(target_tid);
+            if (effective_policy >= 0 && !sched::SchedSetTaskLinuxRtPolicy(static_cast<u64>(target_tid),
+                                                                           static_cast<u32>(effective_policy), prio))
+            {
+                if (g_linux_rt_rq.initialized)
+                {
+                    (void)sched::rt::RtDequeue(&g_linux_rt_rq, target_tid);
+                }
+                ClearNonRtPolicyLocked(target_tid);
+                rc = kESRCH;
+            }
         }
 #endif
     }
@@ -559,26 +569,7 @@ i64 DoSchedSetparam(u64 pid, u64 user_param)
         core::RecordSandboxDenial(core::kCapSchedPriority);
         return rc;
     }
-    if (rc != 0)
-    {
-        return rc;
-    }
-
-#if !defined(DUETOS_HOSTED_TEST) && !defined(DUETOS_HOST_TEST)
-    if (effective_policy >= 0 &&
-        !sched::SchedSetTaskLinuxRtPolicy(static_cast<u64>(target_tid), static_cast<u32>(effective_policy), prio))
-    {
-        SchedRtLockGuard rollback_guard(g_linux_rt_lock);
-        if (g_linux_rt_rq.initialized)
-        {
-            (void)sched::rt::RtDequeue(&g_linux_rt_rq, target_tid);
-        }
-        ClearNonRtPolicyLocked(target_tid);
-        return kESRCH;
-    }
-#endif
-
-    return 0;
+    return rc;
 }
 
 // sched_get_priority_max/min(policy): static priority range for `policy`.
@@ -760,6 +751,7 @@ void LinuxSchedOnTaskExit(u64 tid)
     // itself (SchedExitTerminal / the Linux exit path), so CurrentProcess()
     // is the owning Process; the call takes only the sigqueue leaf lock.
     core::ProcessLinuxSignalReleaseThread(core::CurrentProcess(), tid);
+    internal::LinuxSignalRetargetOnThreadExit(core::CurrentProcess(), tid);
     internal::LinuxTimerOnThreadExit(core::CurrentProcess(), tid);
 }
 

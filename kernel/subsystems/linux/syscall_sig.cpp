@@ -145,7 +145,9 @@ i64 LinuxSignalDeliverInfo(core::Process* target, const core::LinuxSigInfo& info
     // signalfd is an independent consumer. The Process helper queues the
     // siginfo (rt signals one entry per send, RLIMIT_SIGPENDING-bounded) and
     // preserves the caller's interrupt state while waking readers.
-    const i64 send_rc = core::ProcessLinuxSignalSend(target, info, target_tid, override_rlimit, queued_out);
+    bool thread_directed = false;
+    const i64 send_rc =
+        core::ProcessLinuxSignalSend(target, info, target_tid, override_rlimit, queued_out, &thread_directed);
     if (send_rc != 0)
         return send_rc;
     // poll / select / epoll_wait sleep on the shared poll queue, not on the
@@ -161,28 +163,54 @@ i64 LinuxSignalDeliverInfo(core::Process* target, const core::LinuxSigInfo& info
     arch::SerialWrite("\n");
     if (force_default || handler == kSigDfl)
     {
-        // Linux applies a fatal default only when the signal is not blocked
-        // (complete_signal / sig_fatal); a blocked one stays pending for
-        // sigwait / signalfd, and the return path terminates the process if
-        // it is unblocked while still pending. The mask is read under the
-        // delivery lock, after the publication above, so an unblock racing
-        // this send either is seen here or sees the pending bit on its own
-        // syscall return. SIGKILL cannot be blocked.
-        u64 target_mask = 0;
-        (void)LinuxSignalUpdateMask(target, 0, false, 0, &target_mask);
-        const bool blocked = (target_mask & core::ProcessLinuxSignalBit(signum)) != 0;
-        if (signum == kSIGKILL || (LinuxSignalIsFatalDefault(signum) && !blocked))
+        // Linux applies a fatal default at send time only when an eligible
+        // target thread does not block the signal (complete_signal / sig_fatal);
+        // a blocked one stays pending for sigwait / signalfd, and the return
+        // path terminates the process if unblocked while still pending.
+        // Only take g_sched_lock (via SchedLinuxSignalTarget) when SIG_DFL is
+        // actually fatal so SIGCHLD / ignore / handled signals never touch it.
+        // Atomically claim strictly from the destination queue (thread-directed
+        // vs process-wide) and re-verify SIG_DFL before killing so a racing
+        // signalfd / rt_sigtimedwait / rt_sigaction cannot mis-kill.
+        if (signum == kSIGKILL)
         {
-            // Publish the signaled exit BEFORE killing so the final reap
-            // forwards was_signaled / exit_signal to the parent's wait4.
-            // Write-once: an exit_group or fatal signal that got there
-            // first keeps its status.
             (void)core::ProcessLinuxPublishGroupExit(target, true, static_cast<u8>(signum & 0x7F), 0);
             (void)sched::SchedKillByProcess(target);
             return 0;
         }
-        // Non-fatal default, or a blocked fatal one: the bit stays in the
-        // pending set. signalfd / rt_sigpending / rt_sigtimedwait observe it.
+        const u64 sig_bit = core::ProcessLinuxSignalBit(signum);
+        const u64 claim_tid = thread_directed ? target_tid : 0;
+        if (LinuxSignalIsFatalDefault(signum) &&
+            ::duetos::sched::SchedLinuxSignalTarget(target, sig_bit, claim_tid) != 0)
+        {
+            if (!force_default && LinuxSignalGetHandlerVa(target, signum) != kSigDfl)
+            {
+                return 0;
+            }
+            bool claimed = false;
+            if (thread_directed)
+            {
+                core::LinuxSigInfo unused_info{};
+                bool unused_has = false;
+                claimed = core::ProcessLinuxThreadSignalClaim(target, target_tid, signum, &unused_info, &unused_has);
+            }
+            else
+            {
+                claimed = core::ProcessLinuxSignalClaimPending(target, signum);
+            }
+            if (claimed)
+            {
+                // Publish the signaled exit BEFORE killing so the final reap
+                // forwards was_signaled / exit_signal to the parent's wait4.
+                // Write-once: an exit_group or fatal signal that got there
+                // first keeps its status.
+                (void)core::ProcessLinuxPublishGroupExit(target, true, static_cast<u8>(signum & 0x7F), 0);
+                (void)sched::SchedKillByProcess(target);
+                return 0;
+            }
+        }
+        // Non-fatal default, blocked fatal signal, or already-claimed signal:
+        // leave remaining pending state intact for signalfd / rt_sigpending.
         return 0;
     }
     // User handler installed. The bit stays pending; the dispatcher's
@@ -378,9 +406,10 @@ i64 DoRtSigsuspend(u64 user_mask, u64 sigsetsize)
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEINTR;
-    // Another thread of this process is inside rt_sigsuspend (the
-    // process-wide mask has one saved-original slot): report -EINTR so the
-    // caller's libc loop retries instead of corrupting that record.
+    // Install this thread's temporary mask (saved per-thread on Task, so
+    // sibling threads run rt_sigsuspend independently; a nested call preserves
+    // the original saved mask and returns true, returning false only when the
+    // process or current task is invalid).
     if (!LinuxSigsuspendBegin(p, sched::CurrentTaskId(), mask))
         return kEINTR;
     (void)LinuxInterruptibleWait(p, ~u64{0});

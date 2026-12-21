@@ -288,10 +288,18 @@ void FillStatRaw(u8* out_144, u64 st_ino, u32 st_mode, u64 st_size, u64 st_rdev 
     PutStatU64(out_144, 64, (st_size + 511ull) / 512ull);
 }
 
-void FillStatFromEntry(const fs::fat32::DirEntry& e, u8* out_144)
+// Stable st_dev for FAT32 volumes: vol 0 -> 1, vol 1 -> 2, vol >= 2 -> 16 + vol
+// so multi-volume FAT32 never collides with RamVol (3)..exFAT (8) and agrees
+// with cgroup_linux.cpp::LinuxCgroupBackingToDev.
+u64 Fat32StDevForVolume(u32 vol_idx)
+{
+    return (vol_idx <= 1u) ? (static_cast<u64>(vol_idx) + 1ULL) : (16ULL + static_cast<u64>(vol_idx));
+}
+
+void FillStatFromEntry(const fs::fat32::DirEntry& e, u8* out_144, u32 vol_idx = 0u)
 {
     const u32 mode = (e.attributes & 0x10) ? 0x41EDu : 0x81A4u;
-    FillStatRaw(out_144, e.first_cluster, mode, e.size_bytes, 0, 1);
+    FillStatRaw(out_144, e.first_cluster, mode, e.size_bytes, 0, Fat32StDevForVolume(vol_idx));
     // The on-disk write time is the file's mtime (and, as FAT keeps no change
     // time, its ctime and atime).
     // GAP: ctime and atime mirror the FAT write time.
@@ -780,13 +788,13 @@ i64 StatFat32Path(u8 vol_idx, const char* leaf, u8* out_stat_144)
         return kENOENT;
     if (leaf == nullptr || leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0'))
     {
-        FillStatRaw(out_stat_144, v->root_cluster, 0x41EDu, 0, 0, static_cast<u64>(vol_idx) + 1);
+        FillStatRaw(out_stat_144, v->root_cluster, 0x41EDu, 0, 0, Fat32StDevForVolume(vol_idx));
         return 0;
     }
     fs::fat32::DirEntry entry{};
     if (!fs::fat32::Fat32LookupPath(v, leaf, &entry))
         return kENOENT;
-    FillStatFromEntry(entry, out_stat_144);
+    FillStatFromEntry(entry, out_stat_144, vol_idx);
     return 0;
 }
 
@@ -1295,7 +1303,7 @@ static bool FillStatFromSnapshotUntimed(core::Process* p, const core::Process::L
             {
                 e = live;
             }
-            FillStatFromEntry(e, out_stat_144);
+            FillStatFromEntry(e, out_stat_144, snap.vfs_volume);
             return true;
         }
         }

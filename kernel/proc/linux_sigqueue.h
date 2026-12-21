@@ -84,7 +84,7 @@ struct LinuxThreadSigPending
     u64 tid;
     u64 pending;
 };
-inline constexpr u32 kLinuxThreadSigPendingCap = 16;
+inline constexpr u32 kLinuxThreadSigPendingCap = 32;
 
 inline constexpr bool LinuxSigIsRealtime(u32 signo)
 {

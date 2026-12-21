@@ -275,6 +275,30 @@ bool SchedTaskBelongsToProcessByTid(u64 target_tid, const core::Process* process
 /// does not match a live non-Dead task.
 bool SchedSetTaskLinuxRtPolicy(u64 tid, u32 linux_policy, i32 rt_priority);
 
+/// cgroup cpu.max enforcement point. Call on the return-to-ring-3 path (task
+/// context, may block). If the current process was latched throttled by the
+/// tick, sleeps in bounded slices until its cgroup period(s) end. One atomic
+/// load for kernel tasks and unthrottled processes.
+void SchedCgroupCpuThrottleCheckpoint();
+
+/// True iff the current task has a pending kill/cancellation ticket.
+/// Lock-free (single atomic acquire load); safe from any task context.
+bool SchedCurrentTaskKillPending();
+
+/// Per-thread Linux blocked signal mask accessors (atomic acquire/release).
+u64 SchedLinuxSigBlocked(const Task* task);
+void SchedLinuxSigBlockedStore(Task* task, u64 mask);
+/// Per-thread saved blocked mask for rt_sigsuspend / ppoll / pselect6 / epoll_pwait.
+u64 SchedLinuxSigSavedBlocked(const Task* task);
+void SchedLinuxSigSavedBlockedStore(Task* task, u64 mask);
+bool SchedLinuxSigSavedActive(const Task* task);
+void SchedLinuxSigSavedActiveStore(Task* task, bool active);
+/// Linux wants_signal(): `thread_tid != 0` -> that tid if it is a live Task of
+/// `process` not blocking `sig_bit`, else 0; `thread_tid == 0` -> any live Task
+/// of `process` not blocking `sig_bit`, else 0. Takes `g_sched_lock`: never
+/// call while holding `g_sched_lock`, a runqueue lock, or a signal leaf lock.
+u64 SchedLinuxSignalTarget(const core::Process* process, u64 sig_bit, u64 thread_tid);
+
 /// True only when the current Task is the sole scheduler-visible member of
 /// `process`. Dead-but-not-reaped Tasks deliberately block exec: their owned
 /// user-stack reservation may still be awaiting reaper teardown. The reaper
@@ -869,8 +893,16 @@ void HybridPlacementSelfTest();
 /// kLowBandEscapeValve-th pop services the lowest non-empty band.
 /// Non-panicking; emits one `[mlfq-preempt-selftest] PASS`/`FAIL` line
 /// (+ a kBootSelftestFail probe on failure) so CI can grep for it.
-/// Also invokes `MlfqAgingSelfTest()` to validate behavioral decay/aging.
+/// Also invokes `MlfqAgingSelfTest()` and `SchedRtOrderSelfTest()` to validate
+/// behavioral decay/aging and SCHED_FIFO/SCHED_RR in-band priority ordering.
 void MlfqPreemptSelfTest();
+
+/// SCHED_FIFO/SCHED_RR in-band priority ordering, kernel-task precedence (100),
+/// PI RT-key inheritance, and per-CPU RT runtime budget acceptance test.
+/// Runs on a scratch per-CPU runqueue (deterministic on 1-CPU TCG guests);
+/// emits `[sched-rt-order-selftest] PASS (90>50>10 + pi + kernel100 + budget)`
+/// or `FAIL` (+ a `kBootSelftestFail` probe on failure).
+void SchedRtOrderSelfTest();
 
 /// MLFQ behavioral aging & decay acceptance test (T8-01-followon).
 /// Structural (not timing-based): proves both pure `mlfq::MlfqState`

@@ -666,6 +666,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
     // VM transaction, and syscall-trail guard must unwind before a pending
     // task exit can publish Dead and orphan this kernel stack.
     sched::ScopedTaskCancellationDeferral cancellation_guard;
+    // cgroup cpu.max return-to-user checkpoint for native/Win32 syscalls;
+    // runs after syscall service accounting unwinds and before returning to ring 3.
+    struct CgroupThrottleReturnGuard
+    {
+        ~CgroupThrottleReturnGuard() { ::duetos::sched::SchedCgroupCpuThrottleCheckpoint(); }
+    } cgroup_throttle_return_guard;
     // Charge this syscall's CPU time as system time (utime/stime split).
     sched::ScopedSyscallServiceAccounting syscall_accounting;
     const u64 num = frame->rax;

@@ -1226,9 +1226,10 @@ disk quotas, and NFSv3 client have all landed — see owning pages under
 
 - **In-place FAT32 folder move.** Files renames and moves a folder by copying the whole tree and then removing the source (`trash.cpp` `DirMove`), so it costs time and free space in proportion to the folder and leaves both trees if interrupted; copies carry no timestamps or attribute bits; trees deeper than 16 levels or folders with 128 or more entries are refused; a folder rename that changes letter case only is refused (`GAP:` in `files.cpp` `TrashJobWorker`). An in-place directory-entry move with a `..` rewrite in `kernel/fs/fat32` would make it constant-time (`GAP:` in `trash.cpp` above `TreeWork`). Also open: ImageView opening images from memory (RAM / DuetFS / Trash images open in HexView).
 - **Notes save off the compositor lock.** `notes_persist.cpp` `SaveConfirmed` / `NotesSave` make FAT32 calls under the compositor lock, and those wait for the volume without a bound; while the Files worker holds the volume for a folder-tree copy / move / delete, Ctrl+S in Notes freezes every window until the job ends. Run the save on a worker like the Files job (or take a short bounded volume hold, which needs the save path's serial lines moved out of the hold); a single-file Files copy / move is also screened before the volume hold, not under it (`files.cpp` `TrashJobWorker`).
-- **Memory-mapped file completeness.** (e.g. past-EOF mapped pages are not
-  unmapped on truncate, no frame->PTE reverse map; backlog:
-  `mm-proc-sched:truncate-mapped-sigbus`)
+- **Memory-mapped file completeness (residual).** Past-EOF revocation ->
+  `SIGBUS` landed in L11 (`PageCacheMappingCallbacks` + `truncate_seq` TOCTOU
+  guard); COW-broken `MAP_PRIVATE` copies and write-leased pages stay intact
+  across truncate (late past-EOF stores discarded at writeback, A-B22).
 - **NFSv3 physical server integration tests** (loopback/wire transport landed).
 
 ### Tier 5 — networking
@@ -1261,14 +1262,14 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
   `KcfiRegistry`/`KasanShadowWindow` landed).
 - **NUMA awareness (residual):** huge pages and memory compression (SRAT +
   SLIT distance-weighted balancing landed).
-- **Real-time scheduling class & cgroup v2 enforcement (residual):** (backlog:
-  `mm-proc-sched:cgroup-cpu-unwired`, `mm-proc-sched:cgroup-memory-io-unwired`,
-  `mm-proc-sched:rt-priority-no-preempt`,
-  `linux-subsystem-syscalls:cgroup-limits-unenforced`) full RT
-  runqueue preemption inside `sched.cpp`, scheduler/mm/IO enforcement of
-  `cpu.max`/`memory.max`/`io.max`, and `cgroup.subtree_control` delegation
-  (freestanding RT policy, `/sys/fs/cgroup` engine, and Linux syscall bridge
-  landed).
+- **Real-time scheduling class & cgroup v2 enforcement (residual):** `cpu.max`,
+  `memory.max`/`memory.high`, `io.max`, `SCHED_FIFO`/`SCHED_RR` in-band
+  priority ordering (with PI RT-key inheritance, kernel-100 precedence, and
+  950 ms / 1000 ms per-CPU RT budget), lock-free `LinuxCgroupOnTaskExit`, and
+  per-thread Linux signal masks landed in L11. Remaining residuals:
+  `cpu.weight` proportional scheduling shares, `cgroup.subtree_control`
+  delegation enforcement, cross-CPU RT push/pull migration, RT policy
+  inheritance across `fork`/`clone`, and pre-attach thread accounting.
 - **Checkpoint / restore (residual):** live multi-thread process
   freeze/rehydrate (`DKCP` codec, A/B VFS stream, and `SYS_CHECKPOINT_OP = 238`
   landed). Until it lands, `SYS_CHECKPOINT_OP` stores only a caller-supplied
