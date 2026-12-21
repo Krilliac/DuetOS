@@ -510,13 +510,29 @@ guaranteed") and frees are not inhibited.
 **Dirty flag and mount-time scan.** Before its first metadata write each
 mount clears the FAT[1] clean-shutdown bit (bit 27, both FAT copies) and
 flushes. Only a mount that FOUND the volume clean sets the bit again at
-unmount, and only if nothing leaked, the shared table is empty and frees
-were never inhibited. A volume found dirty stays dirty until an fsck
+unmount or shutdown, and only if nothing leaked, the shared table is empty and
+frees were never inhibited (`Fat32MarkClean`). A volume found dirty stays dirty until an fsck
 (chkdsk / fsck.fat) clears the bit: the scan below repairs torn renames only
 (first clusters - a shared tail is invisible to it) and never certifies the
 volume. A leak after a failed write (`Fat32LeakUnpublished`) or a release
 that stops early also keeps the volume dirty and fires the fsck probe; a
 failed trailing flush latches frees-inhibited (same effect).
+
+**Reboot and power-off.** `Fat32FreezeForShutdown`, the `fat32-clean`
+[shutdown hook](../drivers/Power-Management.md#shutdown-preparation-storage-flush),
+runs after the session and log files are written and before a controller goes
+offline. Per writable volume, under its lock: free the chains of files that
+were unlinked while open, flush, set the clean bit, flush, turn the volume
+read-only. The read-only step is what keeps the mark true: the 1 Hz log drain
+and running programs do not stop for a shutdown, and `VolumeBlockWrite` refuses
+even a writer that had already passed its own check. A volume whose lock is not
+free within 2 s stays marked dirty. Serial line:
+`[shutdown] fat32-clean clean=N dirty=N busy=N`. A device without flush support
+is marked clean in issue order only (no barrier exists). Until 2026-12 no
+shutdown set the bit, so every volume was permanently dirty after its first
+boot. S3 / S0ix does not run this hook. Host test: `test_fat32_clean_shutdown`
+(real hooks and driver; a power cut after every write leaves the volume marked
+dirty, or marked clean and complete).
 
 `Fat32Probe` on a writable volume whose bit is clear WARNs ("not cleanly
 unmounted; repairing torn renames only - run chkdsk/fsck") and runs

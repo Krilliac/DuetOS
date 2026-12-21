@@ -85,10 +85,17 @@ bool Fat32ChainShared(const Volume& v, u32 first_cluster);
 // frees for the mount. It repairs torn renames only and never certifies the
 // volume: a volume found dirty stays dirty until an fsck clears the bit.
 void Fat32ReconcileSharedChains(const Volume& v);
-// Unmount: set the FAT[1] clean bit iff this mount found the volume clean,
-// dirtied it, leaked nothing, the shared table is empty and frees were never
-// inhibited (called from Fat32TrackResetVolume with unmount = true).
-void Fat32MarkCleanAtUnmount(const Volume& v);
+// Make everything written so far durable, then set the FAT[1] clean bit and
+// flush it. Refused (false, the volume stays dirty) when the mount found the
+// volume dirty, leaked clusters, has shared chains or inhibited frees, or when
+// a write or flush fails. A later mutation clears the bit again first.
+bool Fat32MarkClean(const Volume& v);
+// End of this mount's life: free the chains of files unlinked while open
+// whose holders are gone, then Fat32MarkClean. A chain still held is freed too
+// when `free_held` (shutdown: the volume is frozen next, so the clusters cannot
+// be handed out again while a holder lives); otherwise (unmount) it leaks and
+// the volume stays dirty. True = the volume is marked clean on disk.
+bool Fat32CloseOutLocked(const Volume& v, bool free_held);
 // Mount / unmount: forget the per-volume durability state (frees-inhibited,
 // dirty-marked, shared table). Called from Fat32TrackResetVolume.
 void Fat32ResetDurability(const Volume& v);
@@ -149,8 +156,8 @@ struct RecordLoc
 // generation captured before it); true = it is still referenced, now an
 // orphan: the caller must NOT free its chain. Fat32TrackMoved: a rename moved the record (old -> new
 // identity). Fat32TrackReapLocked: drop unreferenced forwards, free
-// unreferenced orphan chains. Fat32TrackResetVolume: mount / unmount (on a
-// writable unmount it first frees unreferenced orphan chains).
+// unreferenced orphan chains. Fat32TrackResetVolume: mount / unmount (an
+// unmount runs Fat32CloseOutLocked first).
 // Fat32TrackResolve: identity -> live record (follows a forward; orphans).
 // Fat32RecordLoad / Fat32RecordStore: read / patch first cluster and size.
 bool Fat32TrackDeleteKeepsChain(const Volume& v, u64 slot_pos, u64 slot_gen, u32 first_cluster, u32 size,

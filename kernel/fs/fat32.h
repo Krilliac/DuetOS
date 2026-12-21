@@ -794,6 +794,23 @@ void Fat32OwnershipSelfTest();
 /// dumps).
 void Fat32DriverLockOwner(u64* tid_out, u64* acquire_rip_out);
 
+/// What Fat32FreezeForShutdown did, counted per writable volume.
+struct Fat32FreezeResult
+{
+    u32 clean; ///< marked clean on disk
+    u32 dirty; ///< frozen but left marked dirty (needs fsck, or an I/O error)
+    u32 busy;  ///< its lock was not free in time: not frozen, left as it is
+};
+
+/// Last FAT32 writes before a reboot or power-off: for every writable volume,
+/// free the files that were unlinked while open, make everything durable, set
+/// the clean-shutdown bit, and turn the volume read-only so nothing written
+/// later (log drain, running programs) can make the bit a lie. A volume that
+/// was mounted dirty, leaked clusters or has shared chains is never marked
+/// clean. One way: do not use it on a path that keeps running, such as S3.
+/// Task context; waits at most 2 s per volume for its lock.
+Fat32FreezeResult Fat32FreezeForShutdown();
+
 /// Drop the in-memory volume registry. Used by the
 /// `fs/fat32` fault-domain teardown so a subsequent `Fat32Probe`
 /// re-walks the block layer cleanly. The on-disk content is left

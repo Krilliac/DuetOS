@@ -403,6 +403,11 @@ inline i32 VolumeBlockRead(const Volume& v, u64 lba, u32 count, void* buf)
 
 inline i32 VolumeBlockWrite(const Volume& v, u64 lba, u32 count, const void* buf)
 {
+    // Every mutator refuses a read-only volume up front; this also stops one
+    // that passed that check and then waited while Fat32FreezeForShutdown
+    // marked the volume clean.
+    if (v.read_only)
+        return -1;
 #ifdef DUETOS_HOST_TEST
     if (!VolumeBlockGenerationMatches(v))
         return -1;
@@ -429,6 +434,8 @@ inline i32 VolumeBlockFlush(const Volume& v)
 
 inline i32 VolumeBlockDiscard(const Volume& v, u64 lba, u32 count)
 {
+    if (v.read_only)
+        return -1;
 #ifdef DUETOS_HOST_TEST
     if (!VolumeBlockGenerationMatches(v))
         return -1;

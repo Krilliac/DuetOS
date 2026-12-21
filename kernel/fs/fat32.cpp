@@ -2052,6 +2052,37 @@ bool Fat32ForgetVolumeAt(u32 index)
     return true;
 }
 
+Fat32FreezeResult Fat32FreezeForShutdown()
+{
+    // Bounded: a task stuck inside a device call must not hang the reboot.
+    constexpr u64 kLockTicks = 200; // 2 s at 100 Hz
+    Fat32FreezeResult out{};
+    for (u32 i = 0; i < kMaxVolumes; ++i)
+    {
+        if (!AtomicLoadAcquire(&g_volume_used[i]))
+            continue;
+        // The slot lock alone keeps the slot mounted: unmount zeroes it, and
+        // mount fills it, with this lock held.
+        if (!BeginBestEffortSlot(i, kLockTicks, CurrentReturnAddress()))
+        {
+            ++out.busy;
+            KLOG_WARN_V("fs/fat32", "shutdown: volume busy, left marked dirty; slot", i);
+            continue;
+        }
+        Volume& v = g_volumes[i];
+        if (AtomicLoadAcquire(&g_volume_used[i]) && v.mount_incarnation != 0u && !v.read_only && VolumeIsLiveImpl(&v))
+        {
+            if (internal_write::Fat32CloseOutLocked(v, /*free_held=*/true))
+                ++out.clean;
+            else
+                ++out.dirty;
+            v.read_only = true;
+        }
+        EndBestEffortSlot(i);
+    }
+    return out;
+}
+
 ::duetos::core::Result<void> Fat32Shutdown()
 {
     KLOG_TRACE_SCOPE("fs/fat32", "Fat32Shutdown");

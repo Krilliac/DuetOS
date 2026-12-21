@@ -700,15 +700,21 @@ void Fat32ReleaseChain(const Volume& v, u32 first_cluster)
     }
 }
 
-void Fat32MarkCleanAtUnmount(const Volume& v)
+bool Fat32MarkClean(const Volume& v)
 {
     DurabilityState& d = DurabilityFor(v);
-    if (!d.dirty_marked || v.read_only || d.frees_inhibited || d.keep_dirty || d.shared_count != 0)
-        return;
+    if (v.read_only || d.frees_inhibited || d.keep_dirty || d.shared_count != 0)
+        return false;
+    if (!d.dirty_marked)
+        return true; // found clean, nothing written since: the bit is still set
     // Everything this mount wrote is durable before the volume claims to be
     // clean; a failed write or flush leaves it dirty (the next mount scans).
-    if (Fat32Barrier(v) && WriteCleanShutdownBit(v, true))
-        (void)Fat32Barrier(v);
+    if (!Fat32Barrier(v))
+        return false;
+    // From here on the bit may be set on disk: any later mutation has to clear
+    // it again first.
+    d.dirty_marked = false;
+    return WriteCleanShutdownBit(v, true) && Fat32Barrier(v);
 }
 
 void Fat32ResetDurability(const Volume& v)
@@ -1618,19 +1624,44 @@ void Fat32TrackReapLocked(const Volume& v)
     TrackRecount(t);
 }
 
+bool Fat32CloseOutLocked(const Volume& v, bool free_held)
+{
+    TrackTable& t = TrackFor(v);
+    if (!v.read_only && __atomic_load_n(&t.live, __ATOMIC_RELAXED) != 0)
+    {
+        // Holders that went away since the last reap point still left their
+        // orphan chains allocated; free them while `v` describes the volume.
+        Fat32TrackReapLocked(v);
+        for (TrackOrphan& o : t.orphan)
+        {
+            if (!o.used)
+                continue;
+            // Unlinked and still held. No record names the chain, so once this
+            // table is gone nobody can free it.
+            if (!free_held)
+            {
+                DurabilityFor(v).keep_dirty = true;
+                KLOG_WARN_V("fs/fat32", "unmount: unlinked file still open, clusters leaked from cluster",
+                            o.first_cluster);
+                continue;
+            }
+            if (o.first_cluster >= 2)
+                Fat32ReleaseChain(v, o.first_cluster);
+            DropForwardsTo(t, o.pos, o.gen);
+            o = TrackOrphan{}; // the holder's identity resolves to nothing now (EIO)
+        }
+        TrackRecount(t);
+    }
+    return Fat32MarkClean(v);
+}
+
 void Fat32TrackResetVolume(const Volume& v, bool unmount)
 {
-    // Outgoing writable mount: holders that went away since the last reap
-    // point still left their orphan chains allocated; free them now, while
-    // `v` still describes the volume. (Fat32TrackReapLocked skips the free on
-    // a read-only volume.)
-    if (unmount && __atomic_load_n(&TrackFor(v).live, __ATOMIC_RELAXED) != 0)
-        Fat32TrackReapLocked(v);
-    // A clean unmount marks the volume clean (after the reap's writes); a
+    // A clean unmount closes the volume out while `v` still describes it; a
     // mount starts from a fresh durability state (Fat32Probe then runs the
     // shared-chain scan when the volume was not cleanly unmounted).
     if (unmount)
-        Fat32MarkCleanAtUnmount(v);
+        (void)Fat32CloseOutLocked(v, /*free_held=*/false);
     Fat32ResetDurability(v);
     TrackTable& t = TrackFor(v);
     for (TrackForward& f : t.fwd)
