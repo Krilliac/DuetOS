@@ -11361,3 +11361,23 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
 )
+
+# DP-01: a ring-3 program must not panic the kernel through a racing exception
+# table lookup, nor get kernel memory copied into its crash dump or the kill
+# log. Verbatim extable / hexdump / minidump bodies and the traps.cpp ring-3
+# leg. Linux only (fixed low mapping, inline asm).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_host_test(ring3_fault_containment)
+    target_compile_definitions(test_ring3_fault_containment PRIVATE DUETOS_HOST_TEST=1)
+    target_compile_options(test_ring3_fault_containment PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-function)
+    target_link_libraries(test_ring3_fault_containment PRIVATE Threads::Threads)
+    host_kernel_function(ring3_fault_containment debug/extable.cpp "bool KernelExtableRegisterWithDomain" r3fc_ext_register)
+    host_kernel_function(ring3_fault_containment debug/extable.cpp "const ExtableEntry* KernelExtableFindEntry" r3fc_ext_find)
+    host_kernel_function(ring3_fault_containment diag/hexdump.cpp "void WriteHexByte" r3fc_hd_write_hex_byte)
+    host_kernel_function(ring3_fault_containment diag/hexdump.cpp "bool IsKernelPageMapped" r3fc_hd_is_mapped)
+    host_kernel_function(ring3_fault_containment diag/hexdump.cpp "bool PlausibleKernelAddress" r3fc_hd_plausible)
+    host_kernel_function(ring3_fault_containment diag/hexdump.cpp "void DumpInstructionBytes" r3fc_hd_instr)
+    host_kernel_function_optional(ring3_fault_containment diag/hexdump.cpp "void DumpUserInstructionBytes" r3fc_hd_user_instr)
+    fuvm_extract_span(ring3_fault_containment arch/x86_64/traps.cpp "        // Instruction-at-RIP dump." "        // Emit a Windows-format minidump for the faulting PE" r3fc_traps_user_instr)
+    fuvm_extract_span(ring3_fault_containment diag/minidump.cpp "// ---------- Format constants" "\n// Last successfully-built minidump's byte count." r3fc_minidump_span)
+endif()
