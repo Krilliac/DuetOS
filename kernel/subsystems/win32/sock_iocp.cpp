@@ -7,7 +7,7 @@
  *   - `KObjectAcquire` (SpinLock) may run under `g_sock_iocp_lock` to pin a
  *     referenced `IocpPort*` or `KEvent*` before dropping the spinlock.
  *   - `KObjectRelease`, `IocpTryPost`, `IocpAdjustAssociationCount`,
- *     `KEventSet`, `KEventWaitTimed`, `KEventIsSignaled`, `SocketPollEvents`,
+ *     `KEventSet`, `KMultiWait`, `KWaitListSignal`, `SocketPollEvents`,
  *     `CopyFromUser`, and all blocking waits ALWAYS execute strictly outside
  *     `g_sock_iocp_lock` so no Spin -> Sleep lockdep violation can occur.
  *   - Teardown safety: holding a real `KObjectAcquire` reference on both
@@ -22,6 +22,7 @@
 #include "ipc/iocp.h"
 #include "ipc/kevent.h"
 #include "ipc/kobject.h"
+#include "ipc/kwait_multi.h"
 #include "mm/paging.h"
 #include "net/socket.h"
 #include "net/tcp.h"
@@ -63,6 +64,15 @@ constinit SockEventSlot g_event_assoc[net::kSocketPoolCap] = {};
 constinit sync::SpinLock g_sock_iocp_lock = {
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
 constinit bool g_hooks_registered = false;
+// Advanced and signalled when a socket is bound to an event, so a wait that
+// is parked on plain events notices that it now has a socket to watch.
+constinit u64 g_event_bind_generation = 0;
+constinit ipc::KWaitList g_event_bind_waiters = {};
+
+bool EventBindingsChanged(void* context)
+{
+    return __atomic_load_n(&g_event_bind_generation, __ATOMIC_ACQUIRE) != *static_cast<const u64*>(context);
+}
 
 u64 RelativeDeadlineFromNow(u64 now, u64 ticks)
 {
@@ -270,6 +280,7 @@ i64 SockIocpBindEvent(core::Process* proc, u32 sock_idx, u64 event_handle, u64 e
             g_event_assoc[sock_idx].event_handle = event_handle;
             g_event_assoc[sock_idx].fd_mask = mask;
             committed = true;
+            (void)__atomic_add_fetch(&g_event_bind_generation, 1, __ATOMIC_RELEASE);
         }
     }
     ReleaseDetachedEvent(old_event);
@@ -279,6 +290,7 @@ i64 SockIocpBindEvent(core::Process* proc, u32 sock_idx, u64 event_handle, u64 e
         ReleaseDetachedEvent(new_event);
         return -9; // -EBADF
     }
+    ipc::KWaitListSignal(&g_event_bind_waiters);
 
     // If the socket already satisfies a subscribed FD_* condition, signal the
     // bound KEvent immediately using the transient reference retained above.
@@ -313,6 +325,7 @@ i64 SockIocpWaitEvents(core::Process* proc, u64 user_handles_va, u64 count, bool
     }
 
     ipc::KEvent* events[kSockEventWaitMaxHandles] = {};
+    ipc::KWaitItem items[kSockEventWaitMaxHandles] = {};
     const u32 n = static_cast<u32>(count);
     for (u32 i = 0; i < n; ++i)
     {
@@ -325,6 +338,8 @@ i64 SockIocpWaitEvents(core::Process* proc, u64 user_handles_va, u64 count, bool
             }
             return -9; // -EBADF
         }
+        items[i].kind = ipc::KWaitKind::Event;
+        items[i].object = &events[i]->base;
     }
 
     auto release_all = [&]()
@@ -355,6 +370,7 @@ i64 SockIocpWaitEvents(core::Process* proc, u64 user_handles_va, u64 count, bool
         // Sample the monotonic socket-activity sequence BEFORE probing socket
         // readiness so an event arriving between probe and park cannot be lost.
         const u64 seq = net::SocketPollSequence();
+        u64 bind_generation = __atomic_load_n(&g_event_bind_generation, __ATOMIC_ACQUIRE);
 
         u32 watched_count = 0;
         {
@@ -393,79 +409,61 @@ i64 SockIocpWaitEvents(core::Process* proc, u64 user_handles_va, u64 count, bool
             }
         }
 
-        // Evaluate wait satisfaction.
-        if (wait_all)
+        // How long this pass may sleep.
+        u64 remaining_ticks = kMaxRelativeWaitTicks;
+        bool expired = timeout_ms == 0;
+        if (!infinite && !expired)
         {
-            bool all_set = true;
-            for (u32 i = 0; i < n; ++i)
-            {
-                if (!ipc::KEventIsSignaled(events[i]))
-                {
-                    all_set = false;
-                    break;
-                }
-            }
-            if (all_set)
-            {
-                for (u32 i = 0; i < n; ++i)
-                {
-                    ipc::KEventClearAutoReset(events[i]);
-                }
-                release_all();
-                return 0; // WSA_WAIT_EVENT_0
-            }
-        }
-        else
-        {
-            for (u32 i = 0; i < n; ++i)
-            {
-                if (ipc::KEventIsSignaled(events[i]))
-                {
-                    ipc::KEventClearAutoReset(events[i]);
-                    release_all();
-                    return static_cast<i64>(i); // WSA_WAIT_EVENT_0 + i
-                }
-            }
+            const u64 now = sched::SchedNowTicks();
+            expired = TickDeadlineReached(now, deadline);
+            remaining_ticks = expired ? 0 : deadline - now;
         }
 
-        // Non-blocking probe or expired deadline.
-        if (timeout_ms == 0)
+        // Test and consume the events in one step. With no socket behind any
+        // of them this is also the whole wait: it blocks until an event is
+        // set, the time is up, or a socket gets bound.
+        const bool block_here = watched_count == 0 && !expired;
+        ipc::KMultiWaitRequest request{};
+        request.items = items;
+        request.count = n;
+        request.wait_all = wait_all;
+        request.infinite = block_here && infinite;
+        request.ticks = block_here ? remaining_ticks : 0;
+        if (block_here)
+        {
+            request.alerted = &EventBindingsChanged;
+            request.alert_context = &bind_generation;
+            request.alert_list = &g_event_bind_waiters;
+        }
+        const ipc::KMultiWaitResult result = ipc::KMultiWait(request);
+        if (result.status == ipc::KMultiWaitStatus::Signaled)
+        {
+            release_all();
+            return static_cast<i64>(result.index); // WSA_WAIT_EVENT_0 + i
+        }
+        if (result.status == ipc::KMultiWaitStatus::Invalid)
+        {
+            release_all();
+            return -22; // -EINVAL: the same event twice in a wait-all
+        }
+        if (result.status == ipc::KMultiWaitStatus::Cancelled)
+        {
+            release_all();
+            return -1;
+        }
+        if (result.status == ipc::KMultiWaitStatus::Alerted)
+        {
+            continue;
+        }
+        if (expired || block_here)
         {
             release_all();
             return static_cast<i64>(kSockEventWaitTimeout);
         }
-        u64 remaining_ticks = kMaxRelativeWaitTicks;
-        if (!infinite)
-        {
-            const u64 now = sched::SchedNowTicks();
-            if (TickDeadlineReached(now, deadline))
-            {
-                release_all();
-                return static_cast<i64>(kSockEventWaitTimeout);
-            }
-            remaining_ticks = deadline - now;
-        }
 
-        // Case 1: Single pure non-socket KEvent — block directly on its condvar.
-        if (n == 1 && watched_count == 0)
-        {
-            const ipc::KEventWaitResult wr =
-                infinite ? ipc::KEventWait(events[0]) : ipc::KEventWaitTimed(events[0], remaining_ticks);
-            release_all();
-            if (wr == ipc::KEventWaitResult::Signaled)
-            {
-                return 0;
-            }
-            if (wr == ipc::KEventWaitResult::TimedOut)
-            {
-                return static_cast<i64>(kSockEventWaitTimeout);
-            }
-            return -1; // Cancelled or Failed
-        }
-
-        // Case 2: Unified sequence-guarded wait on the global socket activity
-        // wait queue (`g_sock_poll_wq` / `g_sock_poll_seq`, sampled BEFORE
-        // `SocketPollEvents` and `KEventIsSignaled`). Any socket activity
+        // At least one event has a socket behind it: sequence-guarded wait on
+        // the global socket activity wait queue (`g_sock_poll_wq` /
+        // `g_sock_poll_seq`, sampled BEFORE `SocketPollEvents`). Any socket activity
         // (loopback/UDP/AF_UNIX/connect/shutdown/close/wire-TCP ops) wakes the
         // waiter immediately with zero lost-wakeup window; capping each sleep
         // slice to `kWaitMaxSliceTicks` guarantees inbound wire-TCP RX/FIN/

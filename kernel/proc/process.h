@@ -3,6 +3,7 @@
 #include "fs/fat32.h"
 #include "fs/vfs.h"
 #include "ipc/handle_table.h"
+#include "ipc/kwait_list.h"
 #include "loader/compat_shim.h"
 #include "loader/manifest.h"
 #include "loader/dll_loader.h"
@@ -2078,6 +2079,8 @@ struct Process
         sync::SpinLock lock;
         u64 event_sequence;
         sched::WaitQueue waiters;
+        // Multi-object waits that include the console input handle.
+        ipc::KWaitList wait_list;
     };
     StdinRing stdin_ring;
 
@@ -2106,6 +2109,15 @@ struct Process
     };
     static constexpr u32 kApcSlotCap = 16;
     ApcSlot apc_slots[kApcSlotCap];
+
+    // Multi-object waits (ipc/kwait_multi.h) blocked on this process.
+    // `exit_waiters` is signalled when a thread of this process exits and
+    // when the process itself reaches Exited; the waiter may belong to
+    // another process and holds a reference on this one. `alert_waiters`
+    // holds this process's own threads in an alertable wait, and is
+    // signalled when an APC is queued or a thread is alerted.
+    ipc::KWaitList exit_waiters;
+    ipc::KWaitList alert_waiters;
 
     // Win32 priority class — backs SetPriorityClass / GetPriorityClass.
     // Values mirror Microsoft's contract:
@@ -3111,6 +3123,14 @@ void ProcessHandleLifetimeSelfTest();
 /// matches POSIX read(): a partial copy is fine — never blocks for
 /// "fill the buffer," always returns as soon as any data is ready.
 i64 ProcessReadStdinBlocking(Process* proc, void* dst_user, u64 cap);
+
+/// Route console keys to `process` if no process has the focus yet. A
+/// read does this by itself; a wait on console input must do it too, or
+/// the key it waits for would never arrive.
+void ProcessClaimStdinFocus(Process* process);
+
+/// True while unread console input is queued. Does not consume it.
+bool ProcessStdinHasInput(Process* process);
 
 /// Non-blocking probe of `proc`'s stdin ring. Returns the number of
 /// bytes currently buffered (0 when empty) without consuming any of

@@ -108,6 +108,37 @@ __declspec(dllexport) NTSTATUS NtYieldExecution(void)
     return NTSTATUS_SUCCESS;
 }
 
+/* Relative NT timeout (negative, 100 ns units) to milliseconds, rounded up so
+ * that a wait is never cut short. NULL means INFINITE. A positive value is an
+ * absolute time, which is approximated as "already due". */
+unsigned long long ntdll_timeout_ms(const long long* timeout100ns)
+{
+    if (timeout100ns == (const long long*)0)
+        return 0xFFFFFFFFull;
+    if (*timeout100ns >= 0)
+        return 0;
+    const unsigned long long ms = (0ull - (unsigned long long)*timeout100ns + 9999ull) / 10000ull;
+    return ms > 0xFFFFFFFEull ? 0xFFFFFFFEull : ms;
+}
+
+/* SYS_WAIT_MULTI (48), with the queued APCs run when they end the wait. */
+NTSTATUS ntdll_wait_multi(ULONG count, const HANDLE* handles, int wait_all, int alertable, unsigned long long ms)
+{
+    /* 0x40000000 = kWaitModeAlertable in kernel wait_syscall.h. */
+    const long long mode = (alertable ? 0x40000000LL : 0LL) | (wait_all ? 1LL : 0LL);
+    long long rv;
+    register long long r10_reg __asm__("r10") = (long long)ms;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)48), "D"((long long)count), "S"((long long)handles), "d"(mode), "r"(r10_reg)
+                     : "memory");
+    if (rv < 0)
+        return (NTSTATUS)0xC0000008; /* STATUS_INVALID_HANDLE */
+    if (rv == 0xC0)
+        (void)ntdll_run_user_apcs();
+    return (NTSTATUS)rv; /* index, abandoned, user APC, alerted or timeout */
+}
+
 /* NtDelayExecution(bAlertable=rcx, DelayInterval=rdx).
  * DelayInterval is a pointer to LARGE_INTEGER (100 ns units).
  * Negative value = relative; positive = absolute. v0 converts
@@ -115,15 +146,14 @@ __declspec(dllexport) NTSTATUS NtYieldExecution(void)
  * absolute times are approximated as a zero-delay yield. */
 __declspec(dllexport) NTSTATUS NtDelayExecution(BOOL bAlertable, const long long* DelayInterval)
 {
-    (void)bAlertable;
     if (DelayInterval == (const long long*)0)
         return NtYieldExecution();
-    long long ns100 = *DelayInterval;
-    unsigned long long ms;
-    if (ns100 < 0)
-        ms = (unsigned long long)(-ns100) / 10000ULL; /* 100 ns -> ms */
-    else
-        ms = 0; /* Absolute time — approximate as yield. */
+    const unsigned long long ms = ntdll_timeout_ms(DelayInterval);
+    if (bAlertable)
+    {
+        const NTSTATUS st = ntdll_wait_multi(0, (const HANDLE*)0, 0, 1, ms);
+        return st == NTSTATUS_TIMEOUT ? NTSTATUS_SUCCESS : st;
+    }
     long long discard;
     __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)19), "D"((long long)ms) : "memory");
     return NTSTATUS_SUCCESS;
@@ -489,7 +519,6 @@ __declspec(dllexport) NTSTATUS ZwOpenEvent(HANDLE* EventHandle, ULONG DesiredAcc
  * kernel32!WaitForSingleObject). */
 __declspec(dllexport) NTSTATUS NtWaitForSingleObject(HANDLE h, BOOL bAlertable, const long long* timeout100ns)
 {
-    (void)bAlertable;
     unsigned long long handle = (unsigned long long)h;
     const unsigned long long low_tag = handle & 0xFFFULL;
     const int opaque_kobj = handle <= 0x7FFFFFFFULL && (handle >> 12) != 0;
@@ -505,17 +534,14 @@ __declspec(dllexport) NTSTATUS NtWaitForSingleObject(HANDLE h, BOOL bAlertable, 
         syscall_num = 53; /* SYS_SEM_WAIT */
     else if (handle >= 0x400 && handle < 0x440)
         syscall_num = 54; /* SYS_THREAD_WAIT */
+    else if ((opaque_kobj && low_tag >= 0x700ULL && low_tag < 0x708ULL) || (handle >= 0x800 && handle < 0x808) ||
+             handle >= ~1ULL)
+        syscall_num = 48; /* process, foreign thread, current process / thread: SYS_WAIT_MULTI only */
     else
         return NTSTATUS_SUCCESS; /* Unknown — pseudo-signal. */
-    /* Convert 100 ns units to ms. Negative = relative; positive =
-     * absolute (we approximate as 0 = no-wait). NULL = INFINITE. */
-    unsigned long long ms;
-    if (timeout100ns == (const long long*)0)
-        ms = 0xFFFFFFFFull; /* INFINITE */
-    else if (*timeout100ns < 0)
-        ms = (unsigned long long)(-*timeout100ns) / 10000ULL;
-    else
-        ms = 0;
+    const unsigned long long ms = ntdll_timeout_ms(timeout100ns);
+    if (bAlertable || syscall_num == 48)
+        return ntdll_wait_multi(1, &h, 0, bAlertable, ms);
     long long rv;
     __asm__ volatile("int $0x80" : "=a"(rv) : "a"(syscall_num), "D"((long long)h), "S"((long long)ms) : "memory");
     return (NTSTATUS)rv;

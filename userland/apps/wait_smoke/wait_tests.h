@@ -105,6 +105,27 @@ static void TestProcessHandle(void)
     CloseHandle(h[0]);
     CloseHandle(h[1]);
 }
+
+/* The boot spawns pe32_wait right after this program, so it owns the next
+ * process id. It runs for several seconds and then exits by itself. */
+static void TestOtherProcessExit(void)
+{
+    HANDLE h[2];
+    h[0] = NewEvent(FALSE);
+    h[1] = 0;
+    for (int i = 0; i < 1000 && h[1] == 0; ++i)
+    {
+        h[1] = OpenProcess(SYNCHRONIZE, FALSE, GetCurrentProcessId() + 1);
+        if (h[1] == 0)
+            Sleep(10);
+    }
+    const DWORD early = WaitForMultipleObjects(2, h, FALSE, 0);
+    const DWORD rc = WaitForMultipleObjects(2, h, FALSE, 60000);
+    CHECK(h[1] != 0 && early == WAIT_TIMEOUT && rc == WAIT_OBJECT_0 + 1, "process-exit-signals");
+    CHECK(WaitForSingleObject(h[1], INFINITE) == WAIT_OBJECT_0, "exited-process-stays-signaled");
+    CloseHandle(h[0]);
+    CloseHandle(h[1]);
+}
 #endif
 
 /* ---- one auto-reset signal wakes one waiter ---- */
@@ -357,6 +378,9 @@ static void TestTimeout(void)
 static void RunWaitTests(void)
 {
     SmokeOut(WAIT_TAG "starting\r\n");
+#ifdef _WIN64
+    TestOtherProcessExit();
+#endif
     TestAnyIndex();
     TestTimeout();
     TestSemaphoreConsumed();

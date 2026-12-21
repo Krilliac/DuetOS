@@ -1756,7 +1756,7 @@
       "authorization": {
         "mode": "dynamic",
         "capabilities": [],
-        "owner": "kernel/syscall/syscall.cpp",
+        "owner": "kernel/subsystems/win32/wait_syscall.cpp",
         "rationale": "The dispatcher or delegated handler owns argument-dependent or intentionally open policy."
       },
       "object_rights": {
@@ -1796,7 +1796,7 @@
         }
       ],
       "returns": "WAIT_OBJECT_0+i / WAIT_TIMEOUT / WAIT_FAILED",
-      "summary": "SYS_WAIT_MULTI: rdi = count, rsi = user pointer to handle array, rdx = bWaitAll, r10 = timeout_ms. Returns WAIT_OBJECT_0+i / WAIT_TIMEOUT / WAIT_FAILED. Backs Win32 WaitForMultipleObjects."
+      "summary": "SYS_WAIT_MULTI: rdi = count, rsi = user pointer to handle array, rdx = mode (bWaitAll, or an alertable mode), r10 = timeout_ms. Blocks without polling. Returns WAIT_OBJECT_0+i / WAIT_ABANDONED_0+i / WAIT_IO_COMPLETION / STATUS_ALERTED / WAIT_TIMEOUT / WAIT_FAILED. Backs Win32 WaitForMultipleObjects(Ex)."
     },
     {
       "number": 49,

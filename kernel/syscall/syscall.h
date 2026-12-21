@@ -538,9 +538,12 @@ enum SyscallNumber : u64
     SYS_MEM_STATUS = 47,
 
     // SYS_WAIT_MULTI: rdi = count, rsi = user pointer to handle
-    // array, rdx = bWaitAll, r10 = timeout_ms. Returns
-    // WAIT_OBJECT_0+i / WAIT_TIMEOUT / WAIT_FAILED.
-    // Backs Win32 WaitForMultipleObjects.
+    // array, rdx = mode (bWaitAll, or an alertable mode), r10 =
+    // timeout_ms. Blocks without polling. Returns WAIT_OBJECT_0+i /
+    // WAIT_ABANDONED_0+i / WAIT_IO_COMPLETION / STATUS_ALERTED /
+    // WAIT_TIMEOUT / WAIT_FAILED. Full ABI in
+    // subsystems/win32/wait_syscall.h. Backs Win32
+    // WaitForMultipleObjects(Ex).
     SYS_WAIT_MULTI = 48,
 
     // SYS_SYSTEM_INFO: rdi = user pointer to Win32 SYSTEM_INFO

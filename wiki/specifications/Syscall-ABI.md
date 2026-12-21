@@ -369,7 +369,7 @@ function's result counts as implemented.
 | 45 | `SYS_THREAD_CREATE` | `rdi` = user-mode start VA (thread proc); `rsi` = user-mode parameter (passed as RCX on thread entry per Wi... | a Win32 pseudo-handle (kWin32ThreadBase + slot_idx, i |
 | 46 | `SYS_DEBUG_PRINT` | `rdi` = user pointer to NUL-terminated ASCII string | — |
 | 47 | `SYS_MEM_STATUS` | `rdi` = user pointer to a 64-byte Win32 MEMORYSTATUSEX struct | — |
-| 48 | `SYS_WAIT_MULTI` | `rdi` = count; `rsi` = user pointer to handle array; `rdx` = bWaitAll; `r10` = timeout_ms | WAIT_OBJECT_0+i / WAIT_TIMEOUT / WAIT_FAILED |
+| 48 | `SYS_WAIT_MULTI` | `rdi` = count; `rsi` = user pointer to handle array; `rdx` = 0 any, 1 all, bit 30 = alertable (count 0 then sleeps); `r10` = timeout_ms | WAIT_OBJECT_0+i / WAIT_ABANDONED_0+i / WAIT_IO_COMPLETION / STATUS_ALERTED / WAIT_TIMEOUT / WAIT_FAILED |
 | 49 | `SYS_SYSTEM_INFO` | `rdi` = user pointer to Win32 SYSTEM_INFO (48 bytes) | — |
 | 50 | `SYS_DEBUG_PRINTW` | `rdi` = user pointer to NUL-terminated UTF-16LE string | — |
 | 51 | `SYS_SEM_CREATE` | `rdi` = initial count; `rsi` = max count | Win32SemaphoreHandle (0x500 |

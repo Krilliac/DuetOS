@@ -1115,7 +1115,10 @@ i64 NtDoAlertThread(arch::TrapFrame* f)
     if (!ResolveSameProcessThreadHandle(caller, handle, &target_tid, nullptr))
         return kStatusInvalidHandle;
 
-    return sched::SchedTaskSetAlerted(target_tid) ? kStatusSuccess : kStatusInvalidHandle;
+    if (!sched::SchedTaskSetAlerted(target_tid))
+        return kStatusInvalidHandle;
+    ipc::KWaitListSignal(&caller->alert_waiters);
+    return kStatusSuccess;
 }
 
 // NtTestAlert(): consume the calling task's per-task alert flag and check

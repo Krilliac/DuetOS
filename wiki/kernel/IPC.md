@@ -64,7 +64,8 @@ syscalls.
 | `KEvent`        | [`ipc/kevent.h`](../../kernel/ipc/kevent.h)          | `CreateEvent` / eventfd                                  | Binary signal, manual-reset or auto-reset; Wait / Set / Reset (Reset clears either mode, as Win32 `ResetEvent`). |
 | `KSemaphore`    | [`ipc/ksemaphore.h`](../../kernel/ipc/ksemaphore.h)  | `CreateSemaphore` / POSIX `sem_t`                        | Counting semaphore; `Acquire` blocks, `Release(n)` broadcasts once and count admits at most n waiters. |
 | `KMailbox`      | [`ipc/kmailbox.h`](../../kernel/ipc/kmailbox.h)      | `PostThreadMessage` / POSIX message queues               | Bounded FIFO of 32-byte typed messages; `not_full`/`not_empty` condvars.     |
-| `KWaitable`     | [`ipc/kwaitable.h`](../../kernel/ipc/kwaitable.h)    | `WaitForMultipleObjects`                                 | Composite "wait on any of N predicates"; up to 64 predicates per Waitable.   |
+| `KWaitable`     | [`ipc/kwaitable.h`](../../kernel/ipc/kwaitable.h)    | (kernel-internal)                                        | Composite "wait on any of N predicates"; up to 64 predicates per Waitable.   |
+| `KMultiWait`    | [`ipc/kwait_multi.h`](../../kernel/ipc/kwait_multi.h) | `WaitForMultipleObjects` / `NtWaitForMultipleObjects`   | Not an object: the blocking wait-any / wait-all call over the types above.   |
 | `KMessagePort`  | [`ipc/kmessage_port.h`](../../kernel/ipc/kmessage_port.h) | Native framed message channel                         | Fixed-storage message ring with a level-triggered readable wait.              |
 | `KFile`         | [`ipc/kfile.h`](../../kernel/ipc/kfile.h)            | NT file handle / POSIX `fd`                              | Open-file abstraction; per-kind release callback routes destroy → fd-pool.   |
 | `IocpPort`      | [`ipc/iocp.h`](../../kernel/ipc/iocp.h)              | `CreateIoCompletionPort` / `GetQueuedCompletionStatus`   | Fixed-capacity I/O completion ring with retained-handle blocking removal.    |
@@ -72,6 +73,34 @@ syscalls.
 Every concrete type embeds `KObject base` as its **first member** so
 a `KObject*` from the handle table can be `reinterpret_cast`'d back
 to the concrete type after a `KObjectType` check.
+
+## Waiting on Several Objects
+
+`SYS_WAIT_MULTI` (`subsystems/win32/wait_syscall.cpp`) turns handles into
+`KWaitItem`s and calls `KMultiWait`, the only multi-object wait in the kernel.
+It blocks once; nothing polls.
+
+- **Waitable:** events, semaphores, mutexes, threads (own and foreign),
+  processes, and console input. File handles and stdout/stderr are always
+  ready. IOCP, registry, section, job and directory handles, and stale
+  handles, fail the call.
+- **Wait-any** consumes the lowest-index ready object only. **Wait-all**
+  consumes every object in one step or none, and never holds part of the set
+  while it sleeps. The same object twice in a wait-all is refused.
+- **Order:** a ready object wins over a pending APC, an APC over a timeout.
+- **Close during the wait** is harmless: the call holds a reference on every
+  object. A killed task leaves the wait as `Cancelled`.
+
+Each waitable object embeds a `KWaitList` (`ipc/kwait_list.h`). A source
+changes its state first and calls `KWaitListSignal` second; a waiter links
+itself first and reads the state second. **A new way to make an object ready
+must signal its list**, otherwise an INFINITE wait on it never ends. There is
+no periodic re-check that would hide the mistake.
+
+| Lock order | Held while |
+|------------|------------|
+| event / semaphore `inner` mutexes, by address | testing and consuming a wait-all |
+| `KWaitList::lock` -> `g_sched_lock` | linking, unlinking, signalling |
 
 ## Handle Table
 
@@ -240,7 +269,7 @@ Adding a syscall is an ABI change — review the contract in
 |---------------|----------------------|--------------------------------------------------------------|
 | `KMutex`      | `SYS_MUTEX_*` (25–27)| Create / Wait / Release; reentrant; FIFO wakeup via wait-queue. |
 | `KEvent`      | `SYS_EVENT_*` (30–33)| Create / Set / Reset / Wait; manual-reset vs. auto-reset.    |
-| `KWaitable`   | `SYS_WAIT_MULTI` (48)| Wait on multiple events / mutexes / semaphores.              |
+| `KMultiWait`  | `SYS_WAIT_MULTI` (48)| Wait for any or all of up to 64 handles, optionally alertable. |
 | `KSemaphore`  | `SYS_SEM_*` (51–53)  | Create / Release / Wait.                                     |
 | Named pipes   | `SYS_NAMED_PIPE_*` (202–203) | Create on server side; Open on client side.           |
 | `KFile`       | (no direct syscall)  | Backing object for POSIX `fd` and NT file handle migrations. |

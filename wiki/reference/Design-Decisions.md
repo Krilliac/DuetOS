@@ -18960,3 +18960,13 @@ Rejected:
 - Keeping the H:4 `0x04` prefix inside `hci_rust`: forced `hci.cpp` to duplicate event parsing because `btusb` and `BtUartHciLink` both deliver transport-stripped event buffers.
 - Leaving `BtUartHciLink` without shared PB START+CONT ACL reassembly: fragmented LE L2CAP PDUs (SMP Public Key, GATT Read Blob) over UART would misroute differently from `btusb`.
 - Registering a stubbed `ath9k_htc` `WirelessDevice` whose `Up` op returns `Unsupported`: would advertise a non-functional interface instead of tracking the HTC/WMI slice honestly in the Roadmap.
+
+### One blocking multi-object wait, no safety re-check (2026-12-21, a-waits)
+
+- **Decision:** `SYS_WAIT_MULTI` blocks in `KMultiWait` (`kernel/ipc/kwait_multi.cpp`). Every waitable object embeds a `KWaitList`; a source changes state, then signals the list; the waiter links stack-resident blocks, samples a sequence, reads the state and sleeps only while the sequence is unchanged. Objects are consumed under their own locks, a wait-all in one step or not at all. Bit 30 of the mode argument makes the wait alertable; mode 0 and other non-zero modes keep their old meaning.
+- **Why:** the poll-and-yield loop kept waking for as long as an INFINITE wait lasted, woke 100 times a second for a timed one, and tested and consumed in two steps, so one auto-reset event could release two threads and a semaphore count never dropped.
+- **Revisit when:** sockets signal a `KWaitList` on every readiness change; `SockIocpWaitEvents` can then drop its one-tick slices for bound sockets.
+
+Rejected:
+- A slow periodic re-check as a safety net against a missed signal: it adds idle wakeups and turns a lost-wake bug into an invisible delay. Host test `kwait_multi` waits INFINITE under real concurrency instead, so a missing signal fails it.
+- Building wait-all out of single waits with roll-back: another thread can observe, and be starved by, the partial acquisition.

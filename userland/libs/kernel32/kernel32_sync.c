@@ -822,6 +822,7 @@ __declspec(dllexport) BOOL ReleaseSemaphore(HANDLE h, long releaseCount, long* l
  * Event low tag (0x301..0x33F)     -> SYS_EVENT_WAIT (33)
  * Semaphore low tag (0x501..0x53F) -> SYS_SEM_WAIT (53)
  * Thread (0x400..0x43F)   -> SYS_THREAD_WAIT (54)
+ * Process, foreign thread, -1, -2 -> SYS_WAIT_MULTI (48)
  * Anything else            -> WAIT_OBJECT_0 (0) — pseudo-signal
  *                             (matches the flat-stub fallback)
  *
@@ -848,6 +849,46 @@ static int duet_is_kobject_handle(unsigned long long handle, unsigned tag_base)
     return generation != 0 && low_tag > tag_base && low_tag < tag_base + WIN32_HANDLE_CAP_PER_TYPE;
 }
 
+#define ERROR_INVALID_HANDLE_ 6UL
+#define WAIT_FAILED_ 0xFFFFFFFFu
+#define WAIT_MODE_ALERTABLE_ 0x40000000u /* kWaitModeAlertable in kernel wait_syscall.h */
+
+/* SYS_WAIT_MULTI (48). `mode` is 0 (any), 1 (all) or WAIT_MODE_ALERTABLE_
+ * with bit 0 for all. */
+static DWORD k32_sys_wait_multi(DWORD count, const HANDLE* handles, unsigned mode, DWORD timeout_ms)
+{
+    long long rv;
+    register long long r10_reg __asm__("r10") = (long long)(unsigned long long)timeout_ms;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)48), "D"((long long)(unsigned long long)count), "S"((long long)(UINT_PTR)handles),
+                       "d"((long long)(unsigned long long)mode), "r"(r10_reg)
+                     : "memory");
+    return (DWORD)rv;
+}
+
+/* Process handles (0x700 band, generation-tagged), handles to threads of
+ * other processes (0x800 band) and the GetCurrentProcess / GetCurrentThread
+ * pseudo-handles have no single-object wait syscall. */
+static int duet_is_multi_only_handle(unsigned long long handle)
+{
+    if (handle == ~0ULL || handle == ~1ULL)
+        return 1;
+    const unsigned low_tag = (unsigned)handle & DUET_KOBJECT_TAG_MASK;
+    if (handle > DUET_KOBJECT_POSITIVE_MAX)
+        return 0;
+    return ((handle >> 12) != 0 && low_tag >= 0x700u && low_tag < 0x708u) || (handle >= 0x800u && handle < 0x808u);
+}
+
+/* True when WaitForSingleObject really waits on `handle` and does not
+ * report it as signaled without asking the kernel. */
+static int duet_is_waitable_handle(unsigned long long handle)
+{
+    return duet_is_kobject_handle(handle, 0x200u) || duet_is_kobject_handle(handle, 0x300u) ||
+           duet_is_kobject_handle(handle, 0x500u) || (handle >= 0x400 && handle < 0x400 + WIN32_HANDLE_CAP_PER_TYPE) ||
+           duet_is_multi_only_handle(handle);
+}
+
 __declspec(dllexport) DWORD WaitForSingleObject(HANDLE h, DWORD timeout_ms)
 {
     unsigned long long handle = (unsigned long long)h;
@@ -861,12 +902,21 @@ __declspec(dllexport) DWORD WaitForSingleObject(HANDLE h, DWORD timeout_ms)
         syscall_num = 53; /* SYS_SEM_WAIT */
     else if (handle >= 0x400 && handle < 0x400 + WIN32_HANDLE_CAP_PER_TYPE)
         syscall_num = 54; /* SYS_THREAD_WAIT */
+    else if (duet_is_multi_only_handle(handle))
+    {
+        const DWORD multi_rv = k32_sys_wait_multi(1u, &h, 0u, timeout_ms);
+        if (multi_rv == WAIT_FAILED_)
+            SetLastError((DWORD)ERROR_INVALID_HANDLE_);
+        return multi_rv;
+    }
     else
         return WAIT_OBJECT_0; /* Unknown handle — pseudo-signal. */
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"(syscall_num), "D"((long long)h), "S"((long long)timeout_ms)
                      : "memory");
+    if ((DWORD)rv == WAIT_FAILED_)
+        SetLastError((DWORD)ERROR_INVALID_HANDLE_);
     return (DWORD)rv;
 }
 
@@ -891,7 +941,6 @@ __declspec(dllexport) DWORD WaitForSingleObject(HANDLE h, DWORD timeout_ms)
 #define WAIT_IO_COMPLETION 0xC0u
 #define STATUS_USER_APC_ 0x000000C0UL
 #define STATUS_ALERTED_ 0x00000101UL
-#define ERROR_INVALID_HANDLE_ 6UL
 #define WIN32_APC_QUEUE_SLOTS 16
 
 typedef void(__stdcall* PAPCFUNC)(unsigned long long ulData);
@@ -975,6 +1024,16 @@ static int win32_apc_overflow_pop(DWORD self_tid, PAPCFUNC* out_pfn, unsigned lo
             break;
         }
     }
+    win32_apc_unlock();
+    return found;
+}
+
+static int win32_apc_overflow_pending(DWORD self_tid)
+{
+    int found = 0;
+    win32_apc_lock();
+    for (int i = 0; i < WIN32_APC_QUEUE_SLOTS && !found; ++i)
+        found = g_apc_queue[i].in_use && g_apc_queue[i].target_tid == self_tid;
     win32_apc_unlock();
     return found;
 }
@@ -1099,8 +1158,6 @@ static unsigned int win32_drain_apc_queue(void)
 /* Cross-TU internal helpers for kernel32.c / alertable wait consolidation. */
 unsigned int kernel32_drain_user_apcs(void);
 NTSTATUS kernel32_test_alert(void);
-extern __declspec(dllexport) DWORD WaitForMultipleObjects(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
-                                                          DWORD dwMilliseconds);
 DWORD kernel32_wait_multiple_objects_ex(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll, DWORD dwMilliseconds,
                                         BOOL bAlertable);
 
@@ -1131,156 +1188,94 @@ NTSTATUS kernel32_test_alert(void)
     return (NTSTATUS)STATUS_SUCCESS;
 }
 
+/* Alertable wait on `count` objects, or a plain alertable sleep when count is
+ * 0. The kernel blocks once and wakes for an object, an APC or the deadline;
+ * there is no slicing. An object that is already signaled wins over a pending
+ * APC, as on NT, and the APC stays queued for the next alertable wait. */
+static DWORD win32_wait_alertable(DWORD count, const HANDLE* handles, int wait_all, DWORD timeout_ms)
+{
+    const unsigned mode = WAIT_MODE_ALERTABLE_ | (wait_all ? 1u : 0u);
+    const DWORD self_tid = (DWORD)syscall_get_tid();
+    const ULONGLONG start = GetTickCount64();
+    DWORD remaining = timeout_ms;
+    for (;;)
+    {
+        /* APCs in this DLL's overflow queue are invisible to the kernel, so
+         * with one pending only test the objects. */
+        const int overflow = win32_apc_overflow_pending(self_tid);
+        const DWORD rv = k32_sys_wait_multi(count, handles, mode, overflow ? 0u : remaining);
+        if (rv == WAIT_IO_COMPLETION || (overflow && rv == WAIT_TIMEOUT))
+        {
+            if (win32_drain_apc_queue() > 0u)
+                return WAIT_IO_COMPLETION;
+        }
+        else if (rv != (DWORD)STATUS_ALERTED_)
+        {
+            return rv;
+        }
+        /* NtAlertThread does not end a Win32 wait: go on with what is left. */
+        if (timeout_ms != 0xFFFFFFFFu)
+        {
+            const ULONGLONG spent = GetTickCount64() - start;
+            remaining = spent >= timeout_ms ? 0u : timeout_ms - (DWORD)spent;
+        }
+    }
+}
+
+/* Why SYS_WAIT_MULTI refused the call. */
+static DWORD win32_wait_multiple_error(DWORD count, const HANDLE* handles, int wait_all)
+{
+    if (count == 0u || count > 64u || handles == (const HANDLE*)0)
+        return (DWORD)ERROR_INVALID_PARAMETER;
+    for (DWORD i = 1; wait_all && i < count; ++i)
+        for (DWORD j = 0; j < i; ++j)
+            if (handles[i] == handles[j])
+                return (DWORD)ERROR_INVALID_PARAMETER;
+    return (DWORD)ERROR_INVALID_HANDLE_;
+}
+
 DWORD kernel32_wait_multiple_objects_ex(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll, DWORD dwMilliseconds,
                                         BOOL bAlertable)
 {
-    if (!bAlertable || nCount == 0u || lpHandles == (const HANDLE*)0)
-        return WaitForMultipleObjects(nCount, lpHandles, bWaitAll, dwMilliseconds);
-    if (win32_drain_apc_queue() > 0u)
-        return WAIT_IO_COMPLETION;
-    if (dwMilliseconds == 0u)
-    {
-        DWORD rv = WaitForMultipleObjects(nCount, lpHandles, bWaitAll, 0u);
-        if (rv != WAIT_TIMEOUT)
-            return rv;
-        if (win32_drain_apc_queue() > 0u)
-            return WAIT_IO_COMPLETION;
-        return WAIT_TIMEOUT;
-    }
-    DWORD remaining = dwMilliseconds;
-    const DWORD kSliceMs = 10u;
-    for (;;)
-    {
-        DWORD chunk = kSliceMs;
-        if (dwMilliseconds != 0xFFFFFFFFu)
-        {
-            if (remaining == 0u)
-                return WAIT_TIMEOUT;
-            if (remaining < kSliceMs)
-                chunk = remaining;
-        }
-        DWORD rv = WaitForMultipleObjects(nCount, lpHandles, bWaitAll, chunk);
-        if (rv != WAIT_TIMEOUT)
-            return rv;
-        if (win32_drain_apc_queue() > 0u)
-            return WAIT_IO_COMPLETION;
-        if (dwMilliseconds != 0xFFFFFFFFu)
-        {
-            if (remaining <= chunk)
-                remaining = 0u;
-            else
-                remaining -= chunk;
-        }
-    }
+    const int wait_all = bWaitAll != 0;
+    DWORD rv = WAIT_FAILED_;
+    if (nCount != 0u && lpHandles != (const HANDLE*)0)
+        rv = bAlertable ? win32_wait_alertable(nCount, lpHandles, wait_all, dwMilliseconds)
+                        : k32_sys_wait_multi(nCount, lpHandles, wait_all ? 1u : 0u, dwMilliseconds);
+    if (rv == WAIT_FAILED_)
+        SetLastError(win32_wait_multiple_error(nCount, lpHandles, wait_all));
+    return rv;
 }
 
 __declspec(dllexport) DWORD WaitForSingleObjectEx(HANDLE h, DWORD timeout_ms, BOOL bAlertable)
 {
-    if (!bAlertable)
+    if (!bAlertable || !duet_is_waitable_handle((unsigned long long)h))
         return WaitForSingleObject(h, timeout_ms);
-    /* Alertable: drain any already-queued user APCs first; for timeout_ms == 0
-     * still poll the target handle once before reporting WAIT_TIMEOUT so a
-     * signaled handle is never missed. Longer/INFINITE waits chunk into 10ms
-     * slices so peer-queued APCs break the wait promptly. */
-    if (win32_drain_apc_queue() > 0u)
-        return WAIT_IO_COMPLETION;
-    if (timeout_ms == 0u)
-    {
-        DWORD rv = WaitForSingleObject(h, 0u);
-        if (rv != WAIT_TIMEOUT)
-            return rv;
-        if (win32_drain_apc_queue() > 0u)
-            return WAIT_IO_COMPLETION;
-        return WAIT_TIMEOUT;
-    }
-    DWORD remaining = timeout_ms;
-    const DWORD kSliceMs = 10u;
-    for (;;)
-    {
-        DWORD chunk = kSliceMs;
-        if (timeout_ms != 0xFFFFFFFFu)
-        {
-            if (remaining == 0u)
-                return WAIT_TIMEOUT;
-            if (remaining < kSliceMs)
-                chunk = remaining;
-        }
-        DWORD rv = WaitForSingleObject(h, chunk);
-        if (rv != WAIT_TIMEOUT)
-            return rv; /* signaled / abandoned / failed */
-        if (win32_drain_apc_queue() > 0u)
-            return WAIT_IO_COMPLETION;
-        if (timeout_ms != 0xFFFFFFFFu)
-        {
-            if (remaining <= chunk)
-                remaining = 0u;
-            else
-                remaining -= chunk;
-        }
-    }
+    const DWORD rv = win32_wait_alertable(1u, &h, 0, timeout_ms);
+    if (rv == WAIT_FAILED_)
+        SetLastError((DWORD)ERROR_INVALID_HANDLE_);
+    return rv;
 }
 
-/* SleepEx(dwMilliseconds, bAlertable) — alertable variant of Sleep.
- * If bAlertable=TRUE and APCs are pending, fire them in FIFO order and return
- * WAIT_IO_COMPLETION (0xC0); otherwise sleep the requested duration.
- *
- * Cross-thread APC delivery: when alertable, the sleep is chunked into 10ms
- * slices so an APC queued from a same-process peer thread via SYS_QUEUE_USER_APC
- * is observed within one slice. SleepEx(0, TRUE) drains pending APCs, yields
- * via SYS_SLEEP_MS(0), and re-drains before returning 0. */
+/* SleepEx(dwMilliseconds, bAlertable) - alertable variant of Sleep. Pending
+ * APCs run in FIFO order and end the sleep with WAIT_IO_COMPLETION (0xC0); an
+ * APC queued by another thread wakes it at once. SleepEx(0, TRUE) drains,
+ * yields via SYS_SLEEP_MS(0), and drains again before returning 0. */
 __declspec(dllexport) DWORD SleepEx(DWORD dwMilliseconds, BOOL bAlertable)
 {
+    if (bAlertable && dwMilliseconds != 0u)
+        return win32_wait_alertable(0u, (const HANDLE*)0, 0, dwMilliseconds) == WAIT_IO_COMPLETION ? WAIT_IO_COMPLETION
+                                                                                                   : 0u;
     if (bAlertable && win32_drain_apc_queue() > 0u)
         return WAIT_IO_COMPLETION;
-    if (!bAlertable)
-    {
-        /* Non-alertable Sleep — single SYS_SLEEP_MS syscall. */
-        long long discard;
-        __asm__ volatile("int $0x80"
-                         : "=a"(discard)
-                         : "a"((long long)19) /* SYS_SLEEP_MS */, "D"((long long)dwMilliseconds)
-                         : "memory");
-        return 0;
-    }
-    if (dwMilliseconds == 0u)
-    {
-        long long discard;
-        __asm__ volatile("int $0x80"
-                         : "=a"(discard)
-                         : "a"((long long)19) /* SYS_SLEEP_MS */, "D"((long long)0)
-                         : "memory");
-        if (win32_drain_apc_queue() > 0u)
-            return WAIT_IO_COMPLETION;
-        return 0;
-    }
-    /* Alertable: chunk into 10ms slices, polling the APC queue
-     * between each. INFINITE (0xFFFFFFFF) loops until an APC fires.
-     * After the last partial slice expires, return 0 (timeout) as
-     * the contract requires. */
-    DWORD remaining = dwMilliseconds;
-    const DWORD kSliceMs = 10u;
-    for (;;)
-    {
-        if (win32_drain_apc_queue() > 0u)
-            return WAIT_IO_COMPLETION;
-        if (remaining == 0u && dwMilliseconds != 0xFFFFFFFFu)
-            return 0;
-        DWORD chunk = kSliceMs;
-        if (dwMilliseconds != 0xFFFFFFFFu && remaining < kSliceMs)
-            chunk = remaining;
-        long long discard;
-        __asm__ volatile("int $0x80"
-                         : "=a"(discard)
-                         : "a"((long long)19) /* SYS_SLEEP_MS */, "D"((long long)chunk)
-                         : "memory");
-        if (dwMilliseconds != 0xFFFFFFFFu)
-        {
-            if (remaining <= chunk)
-                remaining = 0u;
-            else
-                remaining -= chunk;
-        }
-    }
+    long long discard;
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)19) /* SYS_SLEEP_MS */, "D"((long long)dwMilliseconds)
+                     : "memory");
+    if (bAlertable && win32_drain_apc_queue() > 0u)
+        return WAIT_IO_COMPLETION;
+    return 0;
 }
 
 /* ------------------------------------------------------------------
