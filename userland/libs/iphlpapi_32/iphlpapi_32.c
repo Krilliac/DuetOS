@@ -9,9 +9,12 @@ __declspec(dllexport) ULONG __stdcall GetAdaptersAddresses(ULONG family, ULONG f
     (void)flags;
     (void)rsv;
     (void)adapter_addrs;
-    if (size)
-        *size = 0;
-    return 111; /* ERROR_BUFFER_OVERFLOW — keeps caller's "sized" path */
+    if (!size)
+        return 87; /* ERROR_INVALID_PARAMETER */
+    *size = 0;
+    /* STUB: the i386 DLL has no adapter table. ERROR_NO_DATA ends the caller's
+     * size-probe loop; "buffer overflow, need 0 bytes" made it retry forever. */
+    return 232; /* ERROR_NO_DATA */
 }
 
 __declspec(dllexport) DWORD __stdcall GetBestRoute2(void* iface_luid, ULONG iface_index, const void* source_addr,

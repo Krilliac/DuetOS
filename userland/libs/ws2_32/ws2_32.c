@@ -200,18 +200,32 @@ static void ws2_async_rearm(SOCKET s, long bits);
 static void ws2_async_notify_connect(SOCKET s, int wsa_err);
 static void ws2_drop_socket_state(SOCKET s);
 
+/* winsock2.h WSADATA, x64 member order (the 32-bit order differs). */
+typedef struct
+{
+    USHORT wVersion;
+    USHORT wHighVersion;
+    USHORT iMaxSockets;
+    USHORT iMaxUdpDg;
+    char* lpVendorInfo;
+    char szDescription[257];
+    char szSystemStatus[129];
+} WS2_WSADATA64;
+_Static_assert(sizeof(WS2_WSADATA64) == 408 && __builtin_offsetof(WS2_WSADATA64, lpVendorInfo) == 8,
+               "x64 WSADATA layout");
+
 __declspec(dllexport) INT WSAStartup(USHORT req_ver, void* wsa_data)
 {
     /* Touch the optional WSADATA so callers passing a real
      * struct see deterministic bytes. The Win32 contract is
      * "filled with version + system status"; v0 zero-fills the
-     * caller-provided 408-byte struct (wHighVersion = req_ver,
+     * caller-provided WSADATA (wHighVersion = req_ver,
      * wVersion = req_ver, szDescription / szSystemStatus empty). */
     (void)req_ver;
     if (wsa_data != (void*)0)
     {
         unsigned char* p = (unsigned char*)wsa_data;
-        for (int i = 0; i < 408; ++i)
+        for (unsigned i = 0; i < sizeof(WS2_WSADATA64); ++i)
             p[i] = 0;
         p[0] = (unsigned char)(req_ver & 0xFF);
         p[1] = (unsigned char)((req_ver >> 8) & 0xFF);
@@ -575,20 +589,23 @@ __declspec(dllexport) INT select(INT nfds, void* rfd, void* wfd, void* efd, cons
     }
 }
 
-/* Backing function for the FD_ISSET macro. mingw-w64's winsock2.h
- * lays out fd_set as { u_int fd_count; SOCKET fd_array[FD_SETSIZE]; }
- * where SOCKET is UINT_PTR (8 bytes on x64), so fd_array starts at
- * offset 8 (4-byte fd_count + 4 bytes of padding). Walk fd_count
- * entries with 8-byte stride matching the caller's struct. */
+/* Backing function for the FD_ISSET macro. winsock2.h lays out fd_set as
+ * { u_int fd_count; SOCKET fd_array[FD_SETSIZE]; } where SOCKET is UINT_PTR
+ * (8 bytes on x64), so fd_array starts at offset 8. */
+typedef struct
+{
+    unsigned int fd_count;
+    unsigned long long fd_array[WS2_FDSET_MAX];
+} WS2_FD_SET64;
+_Static_assert(__builtin_offsetof(WS2_FD_SET64, fd_array) == 8 && sizeof(WS2_FD_SET64) == 520, "x64 fd_set layout");
+
 __declspec(dllexport) INT __WSAFDIsSet(unsigned long long s, void* set)
 {
-    if (set == 0)
-        return 0;
-    unsigned int count = *(unsigned int*)set;
-    unsigned long long* arr = (unsigned long long*)((unsigned char*)set + 8);
+    const unsigned int count = ws2_fdset_count(set);
+    const WS2_FD_SET64* fds = (const WS2_FD_SET64*)set;
     for (unsigned int i = 0; i < count; ++i)
     {
-        if (arr[i] == s)
+        if (fds->fd_array[i] == s)
             return 1;
     }
     return 0;
@@ -610,11 +627,13 @@ __declspec(dllexport) DWORD ntohl(DWORD v)
     return htonl(v);
 }
 
-__declspec(dllexport) DWORD inet_addr(const char* s)
+/* Strict dotted quad. Stores the four bytes in network order and returns 1.
+ * 255.255.255.255 is a valid address here even though inet_addr's return
+ * value cannot tell it apart from INADDR_NONE.
+ * GAP: the classful "a", "a.b", "a.b.c" and octal / hex part forms inet_addr
+ * also accepts are refused - add when a PE is seen passing one. */
+static int ws2_parse_ipv4(const char* s, unsigned char out[4])
 {
-    if (!s)
-        return 0xFFFFFFFFu;
-    DWORD parts[4] = {0, 0, 0, 0};
     int idx = 0;
     int saw_digit = 0;
     DWORD acc = 0;
@@ -625,13 +644,13 @@ __declspec(dllexport) DWORD inet_addr(const char* s)
             saw_digit = 1;
             acc = acc * 10u + (DWORD)(*p - '0');
             if (acc > 255u)
-                return 0xFFFFFFFFu;
+                return 0;
         }
         else if (*p == '.' || *p == 0)
         {
             if (!saw_digit || idx >= 4)
-                return 0xFFFFFFFFu;
-            parts[idx++] = acc;
+                return 0;
+            out[idx++] = (unsigned char)acc;
             acc = 0;
             saw_digit = 0;
             if (*p == 0)
@@ -639,12 +658,24 @@ __declspec(dllexport) DWORD inet_addr(const char* s)
         }
         else
         {
-            return 0xFFFFFFFFu;
+            return 0;
         }
     }
-    if (idx != 4)
-        return 0xFFFFFFFFu;
-    return (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3];
+    return idx == 4;
+}
+
+/* The in_addr DWORD whose in-memory bytes are `b` (network order). */
+static DWORD ws2_pack_ipv4(const unsigned char b[4])
+{
+    return (DWORD)b[0] | ((DWORD)b[1] << 8) | ((DWORD)b[2] << 16) | ((DWORD)b[3] << 24);
+}
+
+__declspec(dllexport) DWORD inet_addr(const char* s)
+{
+    unsigned char b[4];
+    if (!s || !ws2_parse_ipv4(s, b))
+        return 0xFFFFFFFFu; /* INADDR_NONE */
+    return ws2_pack_ipv4(b);
 }
 
 __declspec(dllexport) const char* inet_ntoa(DWORD addr)
@@ -680,25 +711,24 @@ __declspec(dllexport) const char* inet_ntoa(DWORD addr)
 
 __declspec(dllexport) INT inet_pton(INT af, const char* src, void* dst)
 {
-    if (af != 2 || !src || !dst)
-        return 0;
-    DWORD a = inet_addr(src);
-    if (a == 0xFFFFFFFFu)
+    /* GAP: AF_INET6 text parsing - needs an IPv6 parser; reported as an
+     * unsupported family until then. */
+    if (af != 2 /* AF_INET */)
     {
-        const char broadcast[] = "255.255.255.255";
-        for (int i = 0;; ++i)
-        {
-            if (broadcast[i] == 0 && src[i] == 0)
-                break;
-            if (broadcast[i] != src[i])
-                return 0;
-        }
+        g_wsa_last_error = WSAEAFNOSUPPORT;
+        return -1;
     }
+    if (!src || !dst)
+    {
+        g_wsa_last_error = WSAEFAULT;
+        return -1;
+    }
+    unsigned char b[4];
+    if (!ws2_parse_ipv4(src, b))
+        return 0;
     unsigned char* d = (unsigned char*)dst;
-    d[0] = (unsigned char)(a >> 24);
-    d[1] = (unsigned char)(a >> 16);
-    d[2] = (unsigned char)(a >> 8);
-    d[3] = (unsigned char)(a);
+    for (int i = 0; i < 4; ++i)
+        d[i] = b[i];
     return 1;
 }
 
@@ -975,6 +1005,21 @@ static int ws2_parse_port(const char* svc)
     return port;
 }
 
+/* ASCII case-insensitive equality; hostnames compare without case. */
+static int ws2_name_is(const char* name, const char* lower)
+{
+    for (;; ++name, ++lower)
+    {
+        char c = *name;
+        if (c >= 'A' && c <= 'Z')
+            c = (char)(c - 'A' + 'a');
+        if (c != *lower)
+            return 0;
+        if (c == '\0')
+            return 1;
+    }
+}
+
 __declspec(dllexport) INT getaddrinfo(const char* node, const char* service, const void* hints, void** result)
 {
     (void)hints; /* AF_INET assumed; AF_INET6 is GAP. */
@@ -987,52 +1032,36 @@ __declspec(dllexport) INT getaddrinfo(const char* node, const char* service, con
         return WSAEINVAL;
     }
 
-    /* Resolve the hostname. IP literals short-circuit via
-     * inet_addr; "localhost" / "localhost.localdomain" map to
-     * 127.0.0.1 directly so smoke tests work without a DNS server;
-     * everything else hits the cache then the kernel. */
-    unsigned long addr_be = inet_addr(node);
-    if (addr_be == 0xFFFFFFFFu) /* INADDR_NONE — not an IP literal. */
+    /* Resolve the hostname. IP literals are parsed here; "localhost" and
+     * "localhost.localdomain" (only those two names) map to 127.0.0.1 so no
+     * DNS server is needed; everything else hits the cache then the kernel. */
+    unsigned long addr_be = 0;
+    unsigned char literal[4];
+    if (ws2_parse_ipv4(node, literal))
     {
-        /* Match "localhost" + "localhost.localdomain" case-
-         * sensitively. Win32 hostnames are case-insensitive in
-         * principle; the smoke fixtures only ever use lowercase. */
-        const char* loc = "localhost";
-        int matches = 1;
-        for (int j = 0; loc[j] != '\0'; ++j)
+        addr_be = ws2_pack_ipv4(literal);
+    }
+    else if (ws2_name_is(node, "localhost") || ws2_name_is(node, "localhost.localdomain"))
+    {
+        addr_be = 0x0100007Fu; /* 127.0.0.1 in network byte order */
+    }
+    else if (!ws2_dns_cache_lookup(node, &addr_be))
+    {
+        /* Cache miss - ask the kernel resolver, then cache the result. */
+        unsigned long resolved_be = 0;
+        char name_copy[256];
+        int j = 0;
+        for (; j < (int)sizeof(name_copy) - 1 && node[j] != '\0'; ++j)
+            name_copy[j] = node[j];
+        name_copy[j] = '\0';
+        long long rv = ws2_op(12 /* kSockOpResolveA */, (long long)name_copy, (long long)&resolved_be, 0, 0, 0);
+        if (rv < 0)
         {
-            if (node[j] != loc[j])
-            {
-                matches = 0;
-                break;
-            }
+            g_wsa_last_error = WSAHOST_NOT_FOUND;
+            return WSAHOST_NOT_FOUND;
         }
-        if (matches && (node[9] == '\0' || (node[9] == '.' && node[10] != '\0')))
-        {
-            addr_be = 0x0100007Fu; /* 127.0.0.1 in network byte order */
-        }
-        else if (!ws2_dns_cache_lookup(node, &addr_be))
-        {
-            /* Cache miss — fall through to the kernel resolver, then
-             * cache the result for the next call. The buffer the
-             * kernel writes is in our own static `g_gethostbyname_addr_be`,
-             * but we copy out of a local to avoid the gethostbyname
-             * shape's TID-unsafe contract for one-off uses. */
-            unsigned long resolved_be = 0;
-            char name_copy[256];
-            int j = 0;
-            for (; j < (int)sizeof(name_copy) - 1 && node[j] != '\0'; ++j)
-                name_copy[j] = node[j];
-            name_copy[j] = '\0';
-            long long rv = ws2_op(12 /* kSockOpResolveA */, (long long)name_copy, (long long)&resolved_be, 0, 0, 0);
-            if (rv < 0)
-            {
-                g_wsa_last_error = WSAHOST_NOT_FOUND;
-                return WSAHOST_NOT_FOUND;
-            }
-            addr_be = resolved_be;
-            ws2_dns_cache_insert(node, addr_be);
-        }
+        addr_be = resolved_be;
+        ws2_dns_cache_insert(node, addr_be);
     }
 
     int port = ws2_parse_port(service);

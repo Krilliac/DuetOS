@@ -2822,7 +2822,11 @@ exports per-process residency telemetry).
   `htonll`, `ntohll`
 - Address: `inet_addr`, `inet_ntoa`, `inet_pton`, `inet_ntop`,
   `gethostname`, `gethostbyname`, `getaddrinfo`,
-  `freeaddrinfo`, `getnameinfo`
+  `freeaddrinfo`, `getnameinfo`. `inet_addr` / `getaddrinfo`
+  return addresses in network byte order; only `localhost` and
+  `localhost.localdomain` skip DNS. GAP: IPv4 dotted quads only
+  (no classful / octal / hex forms, no `AF_INET6` in
+  `inet_pton`, which reports `WSAEAFNOSUPPORT`)
 
 **STUB:**
 - `WSARecv`, `WSASend`, `WSARecvFrom`, `WSASendTo` — STUB
@@ -2862,6 +2866,9 @@ exports per-process residency telemetry).
 `GetIpAddrTable`, `GetTcpTable`, `GetUdpTable`,
 `GetNetworkParams`, `IcmpSendEcho{,2}`, `IcmpCreateFile`,
 `Icmp6CreateFile`, `IcmpCloseHandle`, `SendARP` — REAL.
+`GetAdaptersInfo` / `GetAdaptersAddresses` use the x64
+`iptypes.h` offsets. The PE32 `GetAdaptersAddresses` is STUB and
+answers `ERROR_NO_DATA`.
 
 `AddIPAddress`, `DeleteIPAddress`, `CreateIpForwardEntry`,
 `DeleteIpForwardEntry`, `SetTcpEntry`,
@@ -4033,7 +4040,12 @@ implementations:
   (the same path the PE32+ ws2_32 uses), so PE32 callers get
   real DNS / TCP. `htons` / `ntohs` / `htonl` / `ntohl` are
   real bit-swaps. `inet_addr` / `inet_ntoa` parse real dotted-
-  quad strings.
+  quad strings (network byte order). `WSAStartup`, `select` and
+  `__WSAFDIsSet` use the 32-bit layouts (400-byte `WSADATA`,
+  4-byte `SOCKET`, `fd_array` at +4). STUB: the PE32 DLL sets no
+  `WSAGetLastError` code on socket-call failures, ignores
+  `ioctlsocket` / `setsockopt`, and its `WSAEvent*` family returns
+  sentinels.
 - `kernel32_32` covers full process / thread / heap / time /
   module surface with real syscall trampolines for the
   syscall-backed entries (GetCurrentProcessId, GetTickCount,
