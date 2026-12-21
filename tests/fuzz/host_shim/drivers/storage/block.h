@@ -46,6 +46,11 @@ inline u32 BlockDeviceGeneration(u32 handle)
     return (handle == 0u) ? 1u : 0u;
 }
 
+inline u32 BlockDeviceLiveGenerationPanic(u32 handle)
+{
+    return BlockDeviceGeneration(handle);
+}
+
 // The fuzz input models a removable physical disk (the threat model), not a
 // volatile ramdisk, so the probe paths that skip RAM devices still walk it.
 inline bool BlockDeviceIsRamBacked(u32)

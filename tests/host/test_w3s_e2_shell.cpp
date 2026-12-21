@@ -47,6 +47,7 @@
 #include "sync/spinlock.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -1601,6 +1602,10 @@ void TestConcurrentHistoryPushRecallSwitchAndWipe()
             while (!stop.load(std::memory_order_acquire))
             {
                 ShellHistorySecureWipe();
+                // Each wipe zeroes ~32 KiB via VolatileZero under g_history_lock +
+                // ConsoleMux's MuxLock; under TSan, immediate re-lock lets Linux
+                // futex barging starve pusher's 2000-iter termination loop for 25+ min.
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
             }
         });
 
