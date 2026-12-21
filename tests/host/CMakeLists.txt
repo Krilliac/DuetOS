@@ -11361,3 +11361,76 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
 )
+
+# fx-aa-glyph: glyph cache behaviour through the text entry points and the
+# real fonts (review item VAA-1).
+add_host_test(glyph_cache)
+target_sources(test_glyph_cache PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf_raster.cpp"
+)
+target_compile_definitions(test_glyph_cache PRIVATE
+    DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+)
+
+# fx-aa-glyph: pixels of the line / path / arc strokes and of the wallpaper
+# arcs (VAA-3, VAA-5, VAA-6). The production bodies are compiled verbatim; a
+# helper that a tree does not have extracts as an empty fragment.
+add_host_test(aa_line_pixels)
+host_kernel_function(aa_line_pixels drivers/video/framebuffer.cpp "void FramebufferDrawLine" aa_fb_draw_line)
+host_kernel_function_optional(aa_line_pixels drivers/video/framebuffer.cpp "void StampThick" aa_fb_stamp_thick)
+host_kernel_function(aa_line_pixels drivers/video/framebuffer.cpp "void StrokeThickLine" aa_fb_stroke_thick_line)
+host_kernel_function(aa_line_pixels drivers/video/framebuffer.cpp "void FlattenCubic" aa_fb_flatten_cubic)
+host_kernel_function(aa_line_pixels drivers/video/framebuffer.cpp "void FramebufferStrokePath" aa_fb_stroke_path)
+
+add_host_test(aa_arc_pixels)
+host_kernel_function_optional(aa_arc_pixels drivers/video/framebuffer.cpp "i32 NormalizeDeg" aa_arc_normalize_deg)
+host_kernel_function_optional(aa_arc_pixels drivers/video/framebuffer.cpp "i32 SinDegQ16" aa_arc_sin_deg)
+host_kernel_function_optional(aa_arc_pixels drivers/video/framebuffer.cpp "i32 CosDegQ16" aa_arc_cos_deg)
+host_kernel_function_optional(aa_arc_pixels drivers/video/framebuffer.cpp "static double SinDegF" aa_arc_sin_deg_f)
+host_kernel_function_optional(aa_arc_pixels drivers/video/framebuffer.cpp "static double CosDegF" aa_arc_cos_deg_f)
+host_kernel_function(aa_arc_pixels drivers/video/framebuffer.cpp "void FramebufferStrokeArc" aa_arc_stroke_arc)
+host_kernel_function_optional(aa_arc_pixels drivers/video/framebuffer.cpp "void FramebufferStrokeArcFloat" aa_arc_stroke_arc_float)
+host_kernel_function(aa_arc_pixels drivers/video/wallpaper.cpp "u32 LightenRgb" aa_arc_wp_lighten)
+host_kernel_function(aa_arc_pixels drivers/video/wallpaper.cpp "u32 DarkenRgb" aa_arc_wp_darken)
+host_kernel_function(aa_arc_pixels drivers/video/wallpaper.cpp "u32 AmbientStrokeRgb" aa_arc_wp_ambient)
+host_kernel_function(aa_arc_pixels drivers/video/wallpaper.cpp "void PaintDuetArcs" aa_arc_wp_duet_arcs)
+host_kernel_function(aa_arc_pixels drivers/video/wallpaper.cpp "void PaintAuroraArcs" aa_arc_wp_aurora_arcs)
+
+# fx-aa-glyph: a text field's body follows its rounded focus ring (VAA-2).
+add_host_test(field_frame_corners)
+target_sources(test_field_frame_corners PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/app_widgets/app_input.cpp"
+)
+
+# fx-aa-glyph: soft-shadow pixels, real shadow.cpp against the baked atlas
+# (VAA-4, VAA-6). The atlas header is baked here the way the kernel build
+# bakes it.
+add_host_test(shadow_edge_join)
+set(_fx_aa_shadow_atlas_dir "${CMAKE_CURRENT_BINARY_DIR}/fx_aa_shadow_atlas")
+file(MAKE_DIRECTORY "${_fx_aa_shadow_atlas_dir}")
+execute_process(
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/../../tools/build/gen_shadow_atlas.py"
+            "${_fx_aa_shadow_atlas_dir}/generated_shadow_atlas.h"
+    RESULT_VARIABLE _fx_aa_shadow_atlas_rc
+)
+if(NOT _fx_aa_shadow_atlas_rc EQUAL 0)
+    message(FATAL_ERROR "gen_shadow_atlas.py failed (${_fx_aa_shadow_atlas_rc})")
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/../../tools/build/gen_shadow_atlas.py")
+target_sources(test_shadow_edge_join PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/shadow.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/probe_fire_stub_lg.cpp"
+)
+target_include_directories(test_shadow_edge_join PRIVATE "${_fx_aa_shadow_atlas_dir}")
+
+# The fixtures above compile kernel bodies that the kernel build checks with
+# its own warning set; the host harness's extra conversion / shadow warnings
+# are relaxed for them, as for the other verbatim-body fixtures.
+if(NOT MSVC)
+    foreach(_fx_aa_target test_aa_line_pixels test_aa_arc_pixels test_field_frame_corners test_shadow_edge_join)
+        target_compile_options(${_fx_aa_target} PRIVATE
+            -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function)
+    endforeach()
+endif()
