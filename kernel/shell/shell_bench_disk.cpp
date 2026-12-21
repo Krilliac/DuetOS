@@ -19,8 +19,10 @@
  *               many took 5 ms or longer. A wait that missed its interrupt
  *               costs a 10 ms timer tick, so those show up in that count.
  *
- * Results also go to the kernel log ("shell/bench"), so a headless run can be
- * read from the serial log. Never writes to the device.
+ * Results also go to the kernel log at Info level ("shell/bench"; `loglevel i`
+ * on a release build), so a headless run can be read from the serial log. Timed
+ * with MonotonicNs: a VM without an invariant TSC has no TSC-to-ns scale. Never
+ * writes to the device.
  *
  * Context: shell task, admin only. Allocates one 1 MiB contiguous run and one
  * sample array for the duration of the command.
@@ -119,7 +121,7 @@ void BenchSequential(u32 handle, u32 sector_size, u64 sectors, u64 mib, const Di
     const u64 total = mib * 1024u * 1024u;
     u64 lba = 0;
     u64 done = 0;
-    const u64 t0 = ::duetos::time::ReadTsc();
+    const u64 t0 = ::duetos::time::MonotonicNs();
     while (done < total)
     {
         if (lba + per > sectors)
@@ -132,7 +134,7 @@ void BenchSequential(u32 handle, u32 sector_size, u64 sectors, u64 mib, const Di
         lba += per;
         done += request;
     }
-    const u64 ns = ::duetos::time::TscToNanos(::duetos::time::ReadTsc() - t0);
+    const u64 ns = ::duetos::time::MonotonicNs() - t0;
     const u64 kib_per_s = (ns > 0) ? (done / 1024u) * 1'000'000u / (ns / 1000u + 1u) : 0;
     WriteField("  sequential: ", kib_per_s / 1024u, " MiB/s");
     WriteField(" (", request / 1024u, " KiB requests)\n");
@@ -152,13 +154,13 @@ void BenchLatency(u32 handle, u32 sector_size, u64 sectors, const DiskBuffers& b
     for (u32 i = 0; i < kLatencySamples; ++i)
     {
         const u64 lba = (NextRandom(&rng) % (sectors / per)) * per;
-        const u64 t0 = ::duetos::time::ReadTsc();
+        const u64 t0 = ::duetos::time::MonotonicNs();
         if (storage::BlockDeviceRead(handle, lba, per, bufs.data) != 0)
         {
             ConsoleWriteln("  4 KiB reads: read failed");
             return;
         }
-        bufs.samples[i] = ::duetos::time::TscToNanos(::duetos::time::ReadTsc() - t0);
+        bufs.samples[i] = ::duetos::time::MonotonicNs() - t0;
         slow += (bufs.samples[i] >= kSlowReadNs) ? 1u : 0u;
     }
     SortSamples(bufs.samples, kLatencySamples);
