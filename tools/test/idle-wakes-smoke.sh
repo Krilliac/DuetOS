@@ -31,7 +31,7 @@ set -euo pipefail
 
 PRESET="${DUETOS_PRESET:-x86_64-debug}"
 TIMEOUT_SECS="${DUETOS_TIMEOUT:-300}"
-TASKS="${IDLE_TASKS:-xhci-hid-poll virtio-input-evt-poll virtio-net-rx-poll virtio-console-rx}"
+TASKS="${IDLE_TASKS:-xhci-hid-poll virtio-input-evt-poll virtio-net-rx-poll virtio-console-rx serial-input klog-drain tcp-timer}"
 MAX="${IDLE_MAX:-15}"
 BEATS="${IDLE_BEATS:-4}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
