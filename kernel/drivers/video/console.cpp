@@ -5,6 +5,12 @@
 #include "drivers/video/font8x8.h"
 #include "drivers/video/framebuffer.h"
 
+#if defined(DUETOS_HOST_TEST)
+#include <mutex>
+#else
+#include "sync/spinlock.h"
+#endif
+
 namespace duetos::drivers::video
 {
 
@@ -30,8 +36,39 @@ struct ConsoleState
 constexpr u32 kConsoleShellIdx = 0;
 constexpr u32 kConsoleKlogIdx = 1;
 constexpr u32 kConsoleCount = 2;
+constexpr u32 kKlogLockChunkChars = 128;
 
 constinit ConsoleState g_consoles[kConsoleCount] = {};
+
+#if defined(DUETOS_HOST_TEST)
+std::mutex g_console_locks[kConsoleCount];
+
+class ConsoleLockGuard
+{
+  public:
+    explicit ConsoleLockGuard(u32 idx) : lock_(g_console_locks[idx]) {}
+
+    ConsoleLockGuard(const ConsoleLockGuard&) = delete;
+    ConsoleLockGuard& operator=(const ConsoleLockGuard&) = delete;
+
+  private:
+    std::unique_lock<std::mutex> lock_;
+};
+#else
+constinit ::duetos::sync::SpinLock g_console_locks[kConsoleCount] = {};
+
+class ConsoleLockGuard
+{
+  public:
+    explicit ConsoleLockGuard(u32 idx) : guard_(g_console_locks[idx]) {}
+
+    ConsoleLockGuard(const ConsoleLockGuard&) = delete;
+    ConsoleLockGuard& operator=(const ConsoleLockGuard&) = delete;
+
+  private:
+    ::duetos::sync::SpinLockRecursiveGuard guard_;
+};
+#endif
 
 // Which console the `ConsoleRedraw` path renders. Writes to
 // ConsoleWrite / ConsoleWriteChar / ConsoleClear still target
@@ -75,7 +112,7 @@ ConsoleState& Klog()
     return g_consoles[kConsoleKlogIdx];
 }
 
-void FillSpaces(ConsoleState& cs)
+void FillSpacesLocked(ConsoleState& cs)
 {
     for (u32 r = 0; r < kConsoleRows; ++r)
     {
@@ -86,7 +123,7 @@ void FillSpaces(ConsoleState& cs)
     }
 }
 
-void ScrollUp(ConsoleState& cs)
+void ScrollUpLocked(ConsoleState& cs)
 {
     for (u32 r = 1; r < kConsoleRows; ++r)
     {
@@ -101,126 +138,160 @@ void ScrollUp(ConsoleState& cs)
     }
 }
 
-void AdvanceCursor(ConsoleState& cs)
-{
-    ++cs.cursor_col;
-    if (cs.cursor_col >= kConsoleCols)
-    {
-        cs.cursor_col = 0;
-        ++cs.cursor_row;
-    }
-    if (cs.cursor_row >= kConsoleRows)
-    {
-        ScrollUp(cs);
-        cs.cursor_row = kConsoleRows - 1;
-    }
-}
-
-void WriteToBuffer(ConsoleState& cs, char c)
+// Caller holds `g_console_locks[idx]`. Uses clamped local coordinates so
+// `cs.cursor_row` and `cs.cursor_col` are never stored out of bounds even
+// transiently.
+void WriteToBufferLocked(ConsoleState& cs, char c)
 {
     if (!cs.ready)
     {
         return;
     }
+    u32 row = cs.cursor_row;
+    u32 col = cs.cursor_col;
+    if (row >= kConsoleRows)
+    {
+        row = kConsoleRows - 1u;
+    }
+    if (col >= kConsoleCols)
+    {
+        col = 0u;
+    }
+
     if (c == '\n')
     {
-        cs.cursor_col = 0;
-        ++cs.cursor_row;
-        if (cs.cursor_row >= kConsoleRows)
+        col = 0u;
+        ++row;
+        if (row >= kConsoleRows)
         {
-            ScrollUp(cs);
-            cs.cursor_row = kConsoleRows - 1;
+            ScrollUpLocked(cs);
+            row = kConsoleRows - 1u;
         }
+        cs.cursor_row = row;
+        cs.cursor_col = col;
         return;
     }
     if (c == '\r')
     {
-        cs.cursor_col = 0;
+        cs.cursor_row = row;
+        cs.cursor_col = 0u;
         return;
     }
-    // Defensive bound before any buffer[] index. ConsoleWrite* take
-    // no lock, so the klog slot is written from every CPU
-    // concurrently; a racing non-atomic cursor RMW can transiently
-    // leave cursor_row/col past the array extent. AdvanceCursor and
-    // the \n path each re-clamp, but the window between a torn
-    // update and the next clamp is exactly where the write below
-    // lands — clamp here so a lost race garbles a valid cell instead
-    // of corrupting memory past `buffer` (-fsanitize=bounds OOB).
-    if (cs.cursor_row >= kConsoleRows)
-        cs.cursor_row = kConsoleRows - 1;
-    if (cs.cursor_col >= kConsoleCols)
-        cs.cursor_col = 0;
     if (c == '\b')
     {
-        if (cs.cursor_col > 0)
+        if (col > 0u)
         {
-            --cs.cursor_col;
-            cs.buffer[cs.cursor_row][cs.cursor_col] = ' ';
+            --col;
+            cs.buffer[row][col] = ' ';
         }
+        cs.cursor_row = row;
+        cs.cursor_col = col;
         return;
     }
-    cs.buffer[cs.cursor_row][cs.cursor_col] = c;
-    AdvanceCursor(cs);
-}
 
-void WriteCharImpl(ConsoleState& cs, char c)
-{
-    if (&cs == &g_consoles[kConsoleShellIdx])
+    cs.buffer[row][col] = c;
+    ++col;
+    if (col >= kConsoleCols)
     {
-        // Shell-slot writes under capture mode divert to the buffer
-        // and go NOWHERE else -- not the scrollback, the mux sinks,
-        // the COM1 mirror or the legacy mirror callback -- so a
-        // drsh-captured command never shows on local serial, and a
-        // pipe stage's output is not echoed. Only the writing task's
-        // own capture takes the byte. Klog-slot writes always take the
-        // normal path so kernel activity still lands in its console.
-        if (capture::CaptureChar(c))
-        {
-            return;
-        }
-        const ConsoleSessionId sid = ConsoleMuxActiveSession();
-        // Shell-slot writes on session 0 mirror to COM1 when the
-        // serial-input pump is online (boot=tty + headless host),
-        // matching `ConsoleWriteSessionChar`. Secondary sessions
-        // stay isolated in their own mux ring + sink.
-        if (sid == kConsoleSessionDefault && g_shell_serial_mirror != 0)
-        {
-            arch::SerialWriteByte(static_cast<u8>(c));
-        }
-        if (sid == kConsoleSessionDefault && g_mirror != nullptr)
-        {
-            g_mirror(c);
-        }
-        // Route into the active ConsoleMux session ring + sink.
-        ConsoleMuxWriteSessionChar(sid, c);
-        // Only session 0 mirrors into the legacy 80x40 framebuffer grid.
-        if (sid != kConsoleSessionDefault)
-        {
-            return;
-        }
+        col = 0u;
+        ++row;
     }
-    WriteToBuffer(cs, c);
+    if (row >= kConsoleRows)
+    {
+        ScrollUpLocked(cs);
+        row = kConsoleRows - 1u;
+    }
+    cs.cursor_row = row;
+    cs.cursor_col = col;
 }
 
-void RedrawImpl(const ConsoleState& cs)
+void WriteShellCharImpl(char c)
 {
-    if (!cs.ready)
+    // Shell-slot writes under capture mode divert to the buffer
+    // and go NOWHERE else -- not the scrollback, the mux sinks,
+    // the COM1 mirror or the legacy mirror callback -- so a
+    // drsh-captured command never shows on local serial, and a
+    // pipe stage's output is not echoed. Only the writing task's
+    // own capture takes the byte. Klog-slot writes always take the
+    // normal path so kernel activity still lands in its console.
+    if (capture::CaptureChar(c))
     {
         return;
     }
+    const ConsoleSessionId sid = ConsoleMuxActiveSession();
+    // Shell-slot writes on session 0 mirror to COM1 when the
+    // serial-input pump is online (boot=tty + headless host),
+    // matching `ConsoleWriteSessionChar`. Secondary sessions
+    // stay isolated in their own mux ring + sink.
+    if (sid == kConsoleSessionDefault && __atomic_load_n(&g_shell_serial_mirror, __ATOMIC_ACQUIRE) != 0u)
+    {
+        arch::SerialWriteByte(static_cast<u8>(c));
+    }
+    if (sid == kConsoleSessionDefault)
+    {
+        const ConsoleMirrorFn mirror = __atomic_load_n(&g_mirror, __ATOMIC_ACQUIRE);
+        if (mirror != nullptr)
+        {
+            mirror(c);
+        }
+    }
+    // Route into the active ConsoleMux session ring + sink outside console locks.
+    ConsoleMuxWriteSessionChar(sid, c);
+    // Only session 0 mirrors into the legacy 80x40 framebuffer grid.
+    if (sid != kConsoleSessionDefault)
+    {
+        return;
+    }
+    ConsoleLockGuard guard(kConsoleShellIdx);
+    WriteToBufferLocked(Shell(), c);
+}
+
+void RedrawSlot(u32 idx)
+{
+    u32 origin_x = 0u;
+    u32 origin_y = 0u;
+    u32 fg = 0u;
+    u32 bg = 0u;
+    bool ready = false;
+    {
+        ConsoleLockGuard guard(idx);
+        const ConsoleState& cs = g_consoles[idx];
+        ready = cs.ready;
+        origin_x = cs.origin_x;
+        origin_y = cs.origin_y;
+        fg = cs.fg;
+        bg = cs.bg;
+    }
+    if (!ready)
+    {
+        return;
+    }
+
+    // Never hold `g_console_locks` across framebuffer calls: GPU BLT helpers
+    // may emit klog messages that re-enter `ConsoleWriteKlog`.
     constexpr u32 px_w = kConsoleCols * 8;
     constexpr u32 px_h = kConsoleRows * 8;
-    FramebufferFillRect(cs.origin_x, cs.origin_y, px_w, px_h, cs.bg);
+    FramebufferFillRect(origin_x, origin_y, px_w, px_h, bg);
+
+    char row_buf[kConsoleCols];
     for (u32 r = 0; r < kConsoleRows; ++r)
     {
+        {
+            ConsoleLockGuard guard(idx);
+            const ConsoleState& cs = g_consoles[idx];
+            for (u32 c = 0; c < kConsoleCols; ++c)
+            {
+                row_buf[c] = cs.buffer[r][c];
+            }
+        }
         for (u32 c = 0; c < kConsoleCols; ++c)
         {
-            const char ch = cs.buffer[r][c];
+            const char ch = row_buf[c];
             if (ch == ' ' || ch == '\0')
             {
                 continue;
             }
-            FramebufferDrawChar(cs.origin_x + c * 8, cs.origin_y + r * 8, ch, cs.fg, cs.bg);
+            FramebufferDrawChar(origin_x + c * 8, origin_y + r * 8, ch, fg, bg);
         }
     }
 }
@@ -231,29 +302,35 @@ void ConsoleInit(u32 x, u32 y, u32 fg, u32 bg)
 {
     ConsoleMuxInit();
 
-    ConsoleState& cs = Shell();
-    cs.origin_x = x;
-    cs.origin_y = y;
-    cs.fg = fg;
-    cs.bg = bg;
-    cs.cursor_col = 0;
-    cs.cursor_row = 0;
-    FillSpaces(cs);
-    cs.ready = true;
+    {
+        ConsoleLockGuard guard(kConsoleShellIdx);
+        ConsoleState& cs = Shell();
+        cs.origin_x = x;
+        cs.origin_y = y;
+        cs.fg = fg;
+        cs.bg = bg;
+        cs.cursor_col = 0;
+        cs.cursor_row = 0;
+        FillSpacesLocked(cs);
+        cs.ready = true;
+    }
 
     // Klog console shares the shell's origin and size so the
     // Ctrl+Alt+F1/F2 flip renders in the same rectangle without
     // any layout dance. Colour picks a muted blue-grey so the
     // two channels are visually distinct at a glance.
-    ConsoleState& k = Klog();
-    k.origin_x = x;
-    k.origin_y = y;
-    k.fg = 0x00A0C8FF;
-    k.bg = bg;
-    k.cursor_col = 0;
-    k.cursor_row = 0;
-    FillSpaces(k);
-    k.ready = true;
+    {
+        ConsoleLockGuard guard(kConsoleKlogIdx);
+        ConsoleState& k = Klog();
+        k.origin_x = x;
+        k.origin_y = y;
+        k.fg = 0x00A0C8FF;
+        k.bg = bg;
+        k.cursor_col = 0;
+        k.cursor_row = 0;
+        FillSpacesLocked(k);
+        k.ready = true;
+    }
 }
 
 void ConsoleClear()
@@ -264,19 +341,20 @@ void ConsoleClear()
     {
         return;
     }
+    ConsoleLockGuard guard(kConsoleShellIdx);
     ConsoleState& cs = Shell();
     if (!cs.ready)
     {
         return;
     }
-    FillSpaces(cs);
+    FillSpacesLocked(cs);
     cs.cursor_col = 0;
     cs.cursor_row = 0;
 }
 
 void ConsoleWriteChar(char c)
 {
-    WriteCharImpl(Shell(), c);
+    WriteShellCharImpl(c);
 }
 
 void ConsoleWrite(const char* s)
@@ -285,10 +363,9 @@ void ConsoleWrite(const char* s)
     {
         return;
     }
-    ConsoleState& cs = Shell();
     while (*s != '\0')
     {
-        WriteCharImpl(cs, *s);
+        WriteShellCharImpl(*s);
         ++s;
     }
 }
@@ -305,40 +382,45 @@ void ConsoleWriteKlog(const char* s)
     {
         return;
     }
-    ConsoleState& cs = Klog();
     while (*s != '\0')
     {
-        WriteCharImpl(cs, *s);
-        ++s;
+        ConsoleLockGuard guard(kConsoleKlogIdx);
+        ConsoleState& cs = Klog();
+        for (u32 n = 0u; n < kKlogLockChunkChars && *s != '\0'; ++n, ++s)
+        {
+            WriteToBufferLocked(cs, *s);
+        }
     }
 }
 
 void ConsoleRedraw()
 {
-    if (!g_paint_enabled)
+    if (!__atomic_load_n(&g_paint_enabled, __ATOMIC_ACQUIRE))
     {
         return;
     }
-    if (g_render_target >= kConsoleCount)
+    u32 target = __atomic_load_n(&g_render_target, __ATOMIC_ACQUIRE);
+    if (target >= kConsoleCount)
     {
-        g_render_target = kConsoleShellIdx;
+        target = kConsoleShellIdx;
+        __atomic_store_n(&g_render_target, target, __ATOMIC_RELEASE);
     }
-    RedrawImpl(g_consoles[g_render_target]);
+    RedrawSlot(target);
 }
 
 void ConsoleSetPaintEnabled(bool enabled)
 {
-    g_paint_enabled = enabled;
+    __atomic_store_n(&g_paint_enabled, enabled, __ATOMIC_RELEASE);
 }
 
 bool ConsoleIsPaintEnabled()
 {
-    return g_paint_enabled;
+    return __atomic_load_n(&g_paint_enabled, __ATOMIC_ACQUIRE);
 }
 
 void ConsoleRegisterMirror(ConsoleMirrorFn fn)
 {
-    g_mirror = fn;
+    __atomic_store_n(&g_mirror, fn, __ATOMIC_RELEASE);
 }
 
 char ConsoleShellCharAt(u32 row, u32 col)
@@ -347,17 +429,20 @@ char ConsoleShellCharAt(u32 row, u32 col)
     {
         return ' ';
     }
+    ConsoleLockGuard guard(kConsoleShellIdx);
     const ConsoleState& cs = Shell();
     return cs.buffer[row][col];
 }
 
 u32 ConsoleShellCursorRow()
 {
+    ConsoleLockGuard guard(kConsoleShellIdx);
     return Shell().cursor_row;
 }
 
 u32 ConsoleShellCursorCol()
 {
+    ConsoleLockGuard guard(kConsoleShellIdx);
     return Shell().cursor_col;
 }
 
@@ -368,6 +453,7 @@ void ConsoleSetOrigin(u32 x, u32 y)
     // mode to (16, 400); both paint in the same spot.
     for (u32 i = 0; i < kConsoleCount; ++i)
     {
+        ConsoleLockGuard guard(i);
         g_consoles[i].origin_x = x;
         g_consoles[i].origin_y = y;
     }
@@ -375,26 +461,27 @@ void ConsoleSetOrigin(u32 x, u32 y)
 
 void ConsoleSetColours(u32 fg, u32 bg)
 {
-    // Apply colours to the shell console only — the klog
+    // Apply colours to the shell console only -- the klog
     // console keeps its own palette so the visual distinction
     // survives a mode flip.
+    ConsoleLockGuard guard(kConsoleShellIdx);
     Shell().fg = fg;
     Shell().bg = bg;
 }
 
 void ConsoleSelectShell()
 {
-    g_render_target = kConsoleShellIdx;
+    __atomic_store_n(&g_render_target, kConsoleShellIdx, __ATOMIC_RELEASE);
 }
 
 void ConsoleSelectKlog()
 {
-    g_render_target = kConsoleKlogIdx;
+    __atomic_store_n(&g_render_target, kConsoleKlogIdx, __ATOMIC_RELEASE);
 }
 
 bool ConsoleIsKlogActive()
 {
-    return g_render_target == kConsoleKlogIdx;
+    return __atomic_load_n(&g_render_target, __ATOMIC_ACQUIRE) == kConsoleKlogIdx;
 }
 
 bool ConsoleBeginCapture(char* buf, u32 cap, u32* len_out)
@@ -409,7 +496,7 @@ void ConsoleEndCapture()
 
 void ConsoleEnableSerialMirror(bool on)
 {
-    g_shell_serial_mirror = on ? 1u : 0u;
+    __atomic_store_n(&g_shell_serial_mirror, on ? 1u : 0u, __ATOMIC_RELEASE);
 }
 
 ConsoleSessionId ConsoleActiveSession()
@@ -429,23 +516,25 @@ void ConsoleWriteSessionChar(ConsoleSessionId sid, char c)
         return;
     }
     // Captured bytes go only to the capture (no COM1 / legacy mirror),
-    // matching WriteCharImpl.
+    // matching WriteShellCharImpl.
     if (sid == ConsoleMuxActiveSession() && capture::CaptureChar(c))
     {
         return;
     }
     if (sid == kConsoleSessionDefault)
     {
-        if (g_shell_serial_mirror != 0)
+        if (__atomic_load_n(&g_shell_serial_mirror, __ATOMIC_ACQUIRE) != 0u)
         {
             arch::SerialWriteByte(static_cast<u8>(c));
         }
-        if (g_mirror != nullptr)
+        const ConsoleMirrorFn mirror = __atomic_load_n(&g_mirror, __ATOMIC_ACQUIRE);
+        if (mirror != nullptr)
         {
-            g_mirror(c);
+            mirror(c);
         }
         ConsoleMuxWriteSessionChar(sid, c);
-        WriteToBuffer(Shell(), c);
+        ConsoleLockGuard guard(kConsoleShellIdx);
+        WriteToBufferLocked(Shell(), c);
         return;
     }
     ConsoleMuxWriteSessionChar(sid, c);
@@ -472,7 +561,7 @@ void ConsoleWriteSessionln(ConsoleSessionId sid, const char* s)
 
 void ConsoleSelfTest()
 {
-    const u32 saved_target = g_render_target;
+    const u32 saved_target = __atomic_load_n(&g_render_target, __ATOMIC_ACQUIRE);
     const ConsoleSessionId saved_sid = ConsoleMuxActiveSession();
     bool ok = true;
 
@@ -537,8 +626,8 @@ void ConsoleSelfTest()
     }
 
     (void)ConsoleSetActiveSession(saved_sid);
-    g_render_target = saved_target;
-    g_console_self_test_passed = ok;
+    __atomic_store_n(&g_render_target, saved_target, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_console_self_test_passed, ok, __ATOMIC_RELEASE);
     if (ok)
     {
         arch::SerialWrite("[console-selftest] PASS (capture,klog-toggle,mux-sessions)\n");
@@ -551,7 +640,7 @@ void ConsoleSelfTest()
 
 bool ConsoleSelfTestPassed()
 {
-    return g_console_self_test_passed;
+    return __atomic_load_n(&g_console_self_test_passed, __ATOMIC_ACQUIRE);
 }
 
 } // namespace duetos::drivers::video

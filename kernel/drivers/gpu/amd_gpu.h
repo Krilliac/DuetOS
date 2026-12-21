@@ -143,21 +143,51 @@ inline constexpr u64 kAmdMmioCap = 1ULL * 1024 * 1024;
 inline constexpr u64 kAmdCpRingBytes = 4096;
 inline constexpr u64 kAmdCpRingDwords = kAmdCpRingBytes / 4;
 
-// Shared BAR5 register accessors (the AMD driver maps BAR5 itself;
-// pass the pointer from MmioRegs()). Bounds-checked against the 1 MiB
-// map cap. Used by amd_gpu and amd_cp_ucode.
-inline u32 AmdReg32(void* bar5, u64 off)
+// Forward declarations for the legacy BAR5-bound convenience overloads below.
+void* MmioRegs();
+u64 MmioBytes();
+u64 MmioBoundFor(void* bar5);
+
+/// Overflow-safe bounds check for a register access of `width` bytes at byte
+/// offset `off` inside a BAR5 mapping of size `bar5_bytes` (capped at `kAmdMmioCap`).
+inline constexpr bool AmdMmioOffsetInRange(u64 bar5_bytes, u64 off, u64 width = 4u)
 {
-    if (bar5 == nullptr || off > kAmdMmioCap || (kAmdMmioCap - off) < 4u)
+    const u64 effective_bytes = (bar5_bytes > kAmdMmioCap) ? kAmdMmioCap : bar5_bytes;
+    return width != 0u && off <= effective_bytes && (effective_bytes - off) >= width;
+}
+
+// Shared BAR5 register accessors (the AMD driver maps BAR5 itself; pass
+// `MmioRegs()` and `MmioBytes()`). Bounds-checked against the actual mapped
+// byte length (capped at `kAmdMmioCap`). Used by amd_gpu and amd_cp_ucode.
+inline u32 AmdReg32(void* bar5, u64 bar5_bytes, u64 off)
+{
+    if (bar5 == nullptr || !AmdMmioOffsetInRange(bar5_bytes, off, 4u))
         return 0xFFFFFFFFu;
     return *reinterpret_cast<volatile u32*>(static_cast<u8*>(bar5) + off);
 }
 
-inline void AmdReg32Write(void* bar5, u64 off, u32 value)
+inline void AmdReg32Write(void* bar5, u64 bar5_bytes, u64 off, u32 value)
 {
-    if (bar5 == nullptr || off > kAmdMmioCap || (kAmdMmioCap - off) < 4u)
+    if (bar5 == nullptr || !AmdMmioOffsetInRange(bar5_bytes, off, 4u))
         return;
     *reinterpret_cast<volatile u32*>(static_cast<u8*>(bar5) + off) = value;
+}
+
+// Legacy convenience overloads: when `bar5` matches the driver's mapped BAR5
+// aperture, enforce its actual mapped byte length (`MmioBytes()`); otherwise
+// enforce the conservative `kAmdMmioCap` ceiling with overflow-safe checks.
+inline u32 AmdReg32(void* bar5, u64 off)
+{
+    if (bar5 == nullptr)
+        return 0xFFFFFFFFu;
+    return AmdReg32(bar5, MmioBoundFor(bar5), off);
+}
+
+inline void AmdReg32Write(void* bar5, u64 off, u32 value)
+{
+    if (bar5 == nullptr)
+        return;
+    AmdReg32Write(bar5, MmioBoundFor(bar5), off, value);
 }
 
 /// Run the v0 probe: map BAR5, read GRBM_STATUS + RLC_GPM_STAT,
@@ -207,6 +237,9 @@ const AmdIpResolvedBases& LastResolvedIpBases();
 #if defined(DUETOS_HOST_TEST)
 /// Reset module-scope driver state between host unit test cases.
 void ResetStateForTest();
+
+/// Count of timed-out DMA buffers currently quarantined instead of freed.
+u32 QuarantinedDmaCountForTest();
 #endif
 
 /// True iff a successful Bringup has run on at least one AMD
@@ -219,6 +252,10 @@ bool IsBroughtUp();
 /// or nullptr if Probe didn't map it. Used by the CP firmware and
 /// PM4 probe paths without re-running PCI BAR queries.
 void* MmioRegs();
+
+/// Diagnostic: mapped byte length of the BAR5 register file returned by
+/// `MmioRegs()`, or 0 if Probe didn't map it.
+u64 MmioBytes();
 
 /// Active SDMA staging ring plan derived from ASIC classification and
 /// (when present) IP Discovery. Live SDMA MMIO doorbell kicks stay gated

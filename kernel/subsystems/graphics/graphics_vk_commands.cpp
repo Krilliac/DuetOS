@@ -373,11 +373,11 @@ VkResult VkCmdEndRenderPass(VkCommandBuffer cb)
 
 VkResult VkCmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bind_point, VkPipeline pipe)
 {
-    if (!HandleInRange(pipe, kPipelineBase))
+    if (!PipelineHandleDecode(pipe, nullptr, nullptr))
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-    const bool ok = PoolIsLiveForCaller(g_pipeline_pool, SlotOf(pipe, kPipelineBase), caller);
+    const bool ok = PipelineSlotLiveForCallerLocked(pipe, caller, nullptr);
     sync::SpinLockRelease(g_vk_lock, flags);
     if (!ok)
         return VkResult::ErrorInitializationFailed;

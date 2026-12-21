@@ -82,6 +82,22 @@ constinit BltSurfaceMapping g_blt_surface_mapping{};
 // concurrent compositor caller falls straight back to its CPU implementation.
 volatile u32 g_blt_submission_busy = 0;
 
+// Timed-out DMA buffers whose GPU work or GGTT mapping could not be
+// proven idle are retained here for the boot instead of returning their
+// frames to the allocator (prevents late GPU DMA fetch/write UAF).
+constexpr u32 kMaxQuarantinedDma = 16u;
+mm::DmaBuffer g_quarantined_dma[kMaxQuarantinedDma] = {};
+u32 g_quarantined_dma_count = 0u;
+
+void QuarantineDma(const mm::DmaBuffer& buf)
+{
+    if (buf.virt == nullptr && buf.phys == 0u)
+        return;
+    if (g_quarantined_dma_count < kMaxQuarantinedDma)
+        g_quarantined_dma[g_quarantined_dma_count] = buf;
+    ++g_quarantined_dma_count;
+}
+
 // Live read-only GuC runtime status populated by `intel::Probe` and monotonic
 // H2G plan fence sequence used by `IntelPrepareGucBatchPlan`.
 IntelGucRuntimeState g_guc_runtime_state{};
@@ -142,18 +158,52 @@ struct BltSubmissionLease
 
 u32 Mmio32(const GpuInfo& g, u64 offset)
 {
-    if (g.mmio_virt == nullptr || offset + 4 > g.mmio_size)
-        return 0xFFFFFFFFu;
-    auto* p = reinterpret_cast<volatile u32*>(static_cast<u8*>(g.mmio_virt) + offset);
-    return *p;
+    return IntelReg32(g, offset);
 }
 
 void Mmio32Write(const GpuInfo& g, u64 offset, u32 value)
 {
-    if (g.mmio_virt == nullptr || offset + 4 > g.mmio_size)
-        return;
-    auto* p = reinterpret_cast<volatile u32*>(static_cast<u8*>(g.mmio_virt) + offset);
-    *p = value;
+    IntelReg32Write(g, offset, value);
+}
+
+// Request STOP_RING via masked RING_MI_MODE, wait for MODE_IDLE, then clear
+// RCS_CTL and confirm readback. Returns true ONLY when the engine explicitly
+// confirmed MODE_IDLE and RCS_CTL.ENABLE == 0 (rejecting 0xFFFFFFFF dead decode).
+bool StopAndQuiesceRcsRing(const GpuInfo& g)
+{
+    Mmio32Write(g, kIntelRcsMiMode, (kIntelStopRing << 16u) | kIntelStopRing);
+    constexpr u64 kStopTimeoutNs = 5ull * 1000ull * 1000ull;
+    constexpr u32 kStopIterCap = 16384u;
+    const u64 start_ns = ::duetos::time::MonotonicNs();
+    bool mode_idle = false;
+    for (u32 iter = 0u; iter < kStopIterCap; ++iter)
+    {
+        const u32 mi_mode = Mmio32(g, kIntelRcsMiMode);
+        if (mi_mode != 0xFFFFFFFFu && (mi_mode & kIntelModeIdle) != 0u)
+        {
+            mode_idle = true;
+            break;
+        }
+        CpuPause();
+        if (start_ns != 0u)
+        {
+            const u64 now_ns = ::duetos::time::MonotonicNs();
+            if (now_ns > start_ns && (now_ns - start_ns) > kStopTimeoutNs)
+                break;
+        }
+    }
+    Mmio32Write(g, kIntelRcsCtl, 0u);
+    const u32 ctl_rb = Mmio32(g, kIntelRcsCtl);
+    const u32 mi_rb = Mmio32(g, kIntelRcsMiMode);
+    if (!mode_idle || ctl_rb == 0xFFFFFFFFu || (ctl_rb & kIntelRingEnable) != 0u || mi_rb == 0xFFFFFFFFu ||
+        (mi_rb & kIntelModeIdle) == 0u)
+    {
+        return false;
+    }
+    Mmio32Write(g, kIntelRcsStart, 0u);
+    Mmio32Write(g, kIntelRcsHead, 0u);
+    Mmio32Write(g, kIntelRcsTail, 0u);
+    return true;
 }
 
 // Map the FUSE_STRAP DISPLAY_FUSE field (bits 0..3) to a coarse
@@ -687,14 +737,10 @@ void Probe(GpuInfo& g)
 
     if (!ring_live)
     {
-        // Bring-up did not converge. Disable the ring so the
-        // controller isn't left fetching from a buffer we're about
-        // to free, fire the structural probe so an attached GDB
-        // halts here, drop a single WARN sentinel, and leave a
-        // DEBUG line with the observed register state so a triage
-        // session can re-derive what happened without re-running
-        // the boot.
-        Mmio32Write(g, kIntelRcsCtl, 0);
+        // Bring-up did not converge. Stop the RCS ring and confirm MODE_IDLE +
+        // CTL==0 before freeing the DMA ring; if the engine does not confirm
+        // quiescence, quarantine the ring pages for the boot to prevent DMA UAF.
+        const bool quiesced = StopAndQuiesceRcsRing(g);
         const u32 final_head = Mmio32(g, kIntelRcsHead);
         const u32 final_tail = Mmio32(g, kIntelRcsTail);
         const u32 final_ctl = Mmio32(g, kIntelRcsCtl);
@@ -703,7 +749,15 @@ void Probe(GpuInfo& g)
         KLOG_DEBUG_V("drivers/gpu/intel", "RCS final tail", final_tail);
         KLOG_DEBUG_V("drivers/gpu/intel", "RCS final ctl", final_ctl);
         KLOG_DEBUG_V("drivers/gpu/intel", "RCS ring phys", g_rcs_ring.phys);
-        mm::FreeDmaCoherent(g_rcs_ring);
+        if (quiesced)
+        {
+            mm::FreeDmaCoherent(g_rcs_ring);
+        }
+        else
+        {
+            KLOG_WARN("drivers/gpu/intel", "RCS ring failed to quiesce on timeout; quarantining DMA ring pages");
+            QuarantineDma(g_rcs_ring);
+        }
         g_rcs_ring = {};
         return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
     }
@@ -903,8 +957,14 @@ u32 IntelBatchExecProbe(u32 cookie)
     }
     if (!advanced)
     {
-        KLOG_WARN("drivers/gpu/intel", "RCS batch-exec: HEAD did not catch TAIL");
-        mm::FreeDmaCoherent(batch);
+        // Timeout: halt/disarm the RCS ring and quarantine the GGTT-mapped batch
+        // page instead of freeing it while delayed GPU fetches may still target it.
+        (void)StopAndQuiesceRcsRing(g);
+        g_brought_up = false;
+        g_blt_color_fill_verified = false;
+        QuarantineDma(batch);
+        KLOG_WARN("drivers/gpu/intel",
+                  "RCS batch-exec: HEAD did not catch TAIL; ring halted and batch DMA page quarantined");
         return 0xFFFFFFFFu;
     }
     mm::DmaSyncForCpu(g_rcs_scratch, 0, 4u);
@@ -1002,8 +1062,14 @@ u32 IntelBltColorFillProbe(u32 argb)
     }
     if (!advanced)
     {
-        KLOG_WARN("drivers/gpu/intel", "RCS blt-fill: HEAD did not catch TAIL");
-        mm::FreeDmaCoherent(surf);
+        // Timeout: halt/disarm the RCS ring and quarantine the GGTT-mapped surface
+        // page instead of freeing it while a delayed BLT write may still land.
+        (void)StopAndQuiesceRcsRing(g);
+        g_brought_up = false;
+        g_blt_color_fill_verified = false;
+        QuarantineDma(surf);
+        KLOG_WARN("drivers/gpu/intel",
+                  "RCS blt-fill: HEAD did not catch TAIL; ring halted and surface DMA page quarantined");
         return 0xFFFFFFFFu;
     }
     mm::DmaSyncForCpu(surf, 0, 4u);
@@ -1048,9 +1114,11 @@ bool IntelBltColorFill(const BltSurfaceDescriptor& surface, u32 x, u32 y, u32 wi
     if (!PollColorBlt(*g_intel_info, new_tail))
     {
         // A timeout means the ring can no longer be trusted for this boot.
-        // Disable only this optional path; callers continue with their
-        // existing CPU implementation and no later operation is submitted.
+        // Halt the ring and disarm accelerated fills; callers continue with
+        // their existing CPU implementation and no later operation is submitted.
+        (void)StopAndQuiesceRcsRing(*g_intel_info);
         g_blt_color_fill_verified = false;
+        g_brought_up = false;
         KLOG_WARN("drivers/gpu/intel", "RCS blt-fill: serialized compose submission timed out; CPU fallback armed");
         return false;
     }
@@ -1159,5 +1227,29 @@ void IntelRcsRingSelfTest()
     KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, /*sub-check tag*/ 0xC51u);
     arch::SerialWrite("[gpu/intel/rcs] selftest FAIL (Intel device present, ring not online)\n");
 }
+
+#if defined(DUETOS_HOST_TEST)
+void ResetStateForTest()
+{
+    g_brought_up = false;
+    g_blt_color_fill_verified = false;
+    g_rcs_ring = {};
+    g_rcs_scratch = {};
+    g_intel_info_storage = {};
+    g_intel_info = nullptr;
+    g_blt_surface_mapping = {};
+    g_blt_submission_busy = 0u;
+    g_guc_runtime_state = {};
+    g_guc_plan_fence_seq = 1u;
+    for (u32 i = 0u; i < kMaxQuarantinedDma; ++i)
+        g_quarantined_dma[i] = {};
+    g_quarantined_dma_count = 0u;
+}
+
+u32 QuarantinedDmaCountForTest()
+{
+    return g_quarantined_dma_count;
+}
+#endif
 
 } // namespace duetos::drivers::gpu::intel

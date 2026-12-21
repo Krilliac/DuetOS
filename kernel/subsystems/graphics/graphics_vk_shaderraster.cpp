@@ -2176,14 +2176,13 @@ u32 SampleImageRgba8(u64 resource_handle, u32 u_bits, u32 v_bits, SamplerAddress
 
 spirv::Program* ShaderProgram(VkShaderModule shader)
 {
-    if (shader == 0 || !HandleInRange(shader, kShaderBase))
+    if (shader == 0 || !ShaderHandleDecode(shader, nullptr, nullptr))
         return nullptr;
     const u64 caller = CurrentOwnerPid();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-    const u32 slot = SlotOf(shader, kShaderBase);
+    u32 slot = 0;
     spirv::Program* prog = nullptr;
-    if (PoolIsLiveForCaller(g_shader_pool, slot, caller) &&
-        (!g_shader_data[slot].pending_destroy || g_shader_data[slot].pipeline_pins > 0))
+    if (ShaderSlotLiveForCallerLocked(shader, caller, &slot, /*allow_pending_pinned=*/true))
         prog = g_shader_data[slot].spirv_program;
     sync::SpinLockRelease(g_vk_lock, flags);
     return prog;
@@ -2192,12 +2191,12 @@ spirv::Program* ShaderProgram(VkShaderModule shader)
 PipelineShaders PipelineShaderHandles(VkPipeline pipe)
 {
     PipelineShaders out{};
-    if (pipe == 0 || !HandleInRange(pipe, kPipelineBase))
+    if (pipe == 0 || !PipelineHandleDecode(pipe, nullptr, nullptr))
         return out;
     const u64 caller = CurrentOwnerPid();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-    const u32 slot = SlotOf(pipe, kPipelineBase);
-    if (PoolIsLiveForCaller(g_pipeline_pool, slot, caller))
+    u32 slot = 0;
+    if (PipelineSlotLiveForCallerLocked(pipe, caller, &slot))
     {
         out.vs = g_pipeline_data[slot].vertex_shader;
         out.fs = g_pipeline_data[slot].fragment_shader;
@@ -2208,6 +2207,68 @@ PipelineShaders PipelineShaderHandles(VkPipeline pipe)
 
 namespace
 {
+// RAII guard holding replay pins + canonical ascending per-shader execution
+// locks for 1 (compute) or 2 (VS+FS) shader modules strictly outside `g_vk_lock`.
+class ShaderExecLease
+{
+  public:
+    ShaderExecLease() = default;
+    ShaderExecLease(const ShaderExecLease&) = delete;
+    ShaderExecLease& operator=(const ShaderExecLease&) = delete;
+
+    ~ShaderExecLease() { Release(); }
+
+    void AdoptSingle(u32 slot)
+    {
+        pin_slots_[0] = slot;
+        pin_count_ = 1u;
+        lock_slots_[0] = slot;
+        locked_[0] = ShaderExecLockSlot(slot);
+        lock_count_ = 1u;
+    }
+
+    void AdoptPair(u32 vs_slot, u32 fs_slot)
+    {
+        pin_slots_[0] = vs_slot;
+        pin_slots_[1] = fs_slot;
+        pin_count_ = 2u;
+        if (vs_slot == fs_slot)
+        {
+            lock_slots_[0] = vs_slot;
+            locked_[0] = ShaderExecLockSlot(vs_slot);
+            lock_count_ = 1u;
+            return;
+        }
+        const u32 lo = (vs_slot < fs_slot) ? vs_slot : fs_slot;
+        const u32 hi = (vs_slot < fs_slot) ? fs_slot : vs_slot;
+        lock_slots_[0] = lo;
+        lock_slots_[1] = hi;
+        locked_[0] = ShaderExecLockSlot(lo);
+        locked_[1] = ShaderExecLockSlot(hi);
+        lock_count_ = 2u;
+    }
+
+    void Release()
+    {
+        for (u32 i = lock_count_; i > 0u; --i)
+        {
+            const u32 idx = i - 1u;
+            ShaderExecUnlockSlot(lock_slots_[idx], locked_[idx]);
+            locked_[idx] = false;
+        }
+        lock_count_ = 0u;
+        for (u32 i = 0u; i < pin_count_; ++i)
+            ShaderPinRelease(pin_slots_[i]);
+        pin_count_ = 0u;
+    }
+
+  private:
+    u32 pin_slots_[2] = {kPoolCapacity, kPoolCapacity};
+    u32 pin_count_ = 0u;
+    u32 lock_slots_[2] = {kPoolCapacity, kPoolCapacity};
+    bool locked_[2] = {false, false};
+    u32 lock_count_ = 0u;
+};
 void BindDescriptorSetsToProgram(spirv::Program* prog, const DescriptorSetRecord* sets, const bool* has_set, u64 caller)
 {
     for (u32 s = 0; s < spirv::Program::kMaxDescriptorSets; ++s)
@@ -2261,17 +2322,7 @@ void ClearDescriptorSetsOnProgram(spirv::Program* prog)
 
 bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_count)
 {
-    if (st.bound_pipeline == 0 || !HandleInRange(st.bound_pipeline, kPipelineBase))
-    {
-        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-        ++g_shader_raster_draws_skipped;
-        sync::SpinLockRelease(g_vk_lock, flags);
-        return false;
-    }
-    const PipelineShaders ps = PipelineShaderHandles(st.bound_pipeline);
-    spirv::Program* vs = ShaderProgram(ps.vs);
-    spirv::Program* fs = ShaderProgram(ps.fs);
-    if (vs == nullptr || fs == nullptr)
+    if (st.bound_pipeline == 0 || !PipelineHandleDecode(st.bound_pipeline, nullptr, nullptr))
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
         ++g_shader_raster_draws_skipped;
@@ -2280,16 +2331,38 @@ bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_cou
     }
     const u64 caller = CurrentOwnerPid();
     PipelineRecord pipe_copy{};
-    bool has_pipe = false;
     DescriptorSetRecord dsr_copy[spirv::Program::kMaxDescriptorSets]{};
     bool has_ds[spirv::Program::kMaxDescriptorSets]{};
+    u32 vs_slot = kPoolCapacity;
+    u32 fs_slot = kPoolCapacity;
+    spirv::Program* vs = nullptr;
+    spirv::Program* fs = nullptr;
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-        const u32 pslot = SlotOf(st.bound_pipeline, kPipelineBase);
-        if (PoolIsLiveForCaller(g_pipeline_pool, pslot, caller))
+        u32 pslot = 0u;
+        if (PipelineSlotLiveForCallerLocked(st.bound_pipeline, caller, &pslot))
         {
             pipe_copy = g_pipeline_data[pslot];
-            has_pipe = true;
+            u32 vs_s = 0u;
+            u32 fs_s = 0u;
+            if (ShaderSlotLiveForCallerLocked(pipe_copy.vertex_shader, caller, &vs_s, /*allow_pending_pinned=*/true) &&
+                ShaderSlotLiveForCallerLocked(pipe_copy.fragment_shader, caller, &fs_s,
+                                              /*allow_pending_pinned=*/true) &&
+                g_shader_data[vs_s].spirv_program != nullptr && g_shader_data[fs_s].spirv_program != nullptr)
+            {
+                ++g_shader_data[vs_s].replay_pins;
+                ++g_shader_data[fs_s].replay_pins;
+                vs_slot = vs_s;
+                fs_slot = fs_s;
+                vs = g_shader_data[vs_s].spirv_program;
+                fs = g_shader_data[fs_s].spirv_program;
+            }
+        }
+        if (vs == nullptr || fs == nullptr)
+        {
+            ++g_shader_raster_draws_skipped;
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return false;
         }
         for (u32 s = 0; s < spirv::Program::kMaxDescriptorSets; ++s)
         {
@@ -2308,14 +2381,21 @@ bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_cou
         }
         sync::SpinLockRelease(g_vk_lock, flags);
     }
-    const PipelineRecord* pipe_rec = has_pipe ? &pipe_copy : nullptr;
+
+    // Hold per-shader execution locks strictly outside g_vk_lock across the
+    // full descriptor-bind -> execute -> descriptor-clear lifecycle.
+    ShaderExecLease shader_lease;
+    shader_lease.AdoptPair(vs_slot, fs_slot);
+    const PipelineRecord* pipe_rec = &pipe_copy;
 
     BindDescriptorSetsToProgram(vs, dsr_copy, has_ds, caller);
-    BindDescriptorSetsToProgram(fs, dsr_copy, has_ds, caller);
+    if (fs != vs)
+        BindDescriptorSetsToProgram(fs, dsr_copy, has_ds, caller);
     auto clear_desc_buffers = [&]()
     {
         ClearDescriptorSetsOnProgram(vs);
-        ClearDescriptorSetsOnProgram(fs);
+        if (fs != vs)
+            ClearDescriptorSetsOnProgram(fs);
     };
     u32 fb_w = 0, fb_h = 0;
     u8* rt_backing = nullptr;
@@ -2427,17 +2507,34 @@ bool ShaderDispatchCompute(const RasterState& st, u32 group_count_x, u32 group_c
         return false;
     if (group_count_x == 0 || group_count_y == 0 || group_count_z == 0)
         return false;
-    if (!HandleInRange(st.bound_pipeline, kPipelineBase))
+    if (!PipelineHandleDecode(st.bound_pipeline, nullptr, nullptr))
         return false;
     const u64 caller = CurrentOwnerPid();
-    VkShaderModule cs_handle = 0;
+    u32 cs_slot = kPoolCapacity;
+    spirv::Program* cs = nullptr;
     DescriptorSetRecord dsr_copy[spirv::Program::kMaxDescriptorSets]{};
     bool has_ds[spirv::Program::kMaxDescriptorSets]{};
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-        const u32 pslot = SlotOf(st.bound_pipeline, kPipelineBase);
-        if (PoolIsLiveForCaller(g_pipeline_pool, pslot, caller))
-            cs_handle = g_pipeline_data[pslot].compute_shader;
+        u32 pslot = 0u;
+        if (PipelineSlotLiveForCallerLocked(st.bound_pipeline, caller, &pslot))
+        {
+            const VkShaderModule cs_handle = g_pipeline_data[pslot].compute_shader;
+            u32 cs_s = 0u;
+            if (cs_handle != 0u &&
+                ShaderSlotLiveForCallerLocked(cs_handle, caller, &cs_s, /*allow_pending_pinned=*/true) &&
+                g_shader_data[cs_s].spirv_program != nullptr)
+            {
+                ++g_shader_data[cs_s].replay_pins;
+                cs_slot = cs_s;
+                cs = g_shader_data[cs_s].spirv_program;
+            }
+        }
+        if (cs == nullptr)
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return false;
+        }
         for (u32 s = 0; s < spirv::Program::kMaxDescriptorSets; ++s)
         {
             VkDescriptorSet dsh = st.bound_descriptor_sets[s];
@@ -2455,11 +2552,10 @@ bool ShaderDispatchCompute(const RasterState& st, u32 group_count_x, u32 group_c
         }
         sync::SpinLockRelease(g_vk_lock, flags);
     }
-    if (cs_handle == 0)
-        return false;
-    spirv::Program* cs = ShaderProgram(cs_handle);
-    if (cs == nullptr)
-        return false;
+
+    ShaderExecLease shader_lease;
+    shader_lease.AdoptSingle(cs_slot);
+
     if (cs->entry_point_count == 0)
         return false;
     const spirv::EntryPointRecord ep = cs->entry_points[0];

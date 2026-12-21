@@ -864,6 +864,29 @@ inline constexpr u32 kWinBlitMaxPx = kWinBlitPoolBytes / 4;
 /// Maximum per-window presented client pixel buffer (16 MiB = up to 2048x2048x4).
 inline constexpr u64 kWinMaxPresentBytes = 16ULL * 1024ULL * 1024ULL;
 
+/// Maximum single-axis dimension for presented client pixel surfaces and
+/// GDI BitBlt rects. Bounding both axes prevents `u64(w) * u64(h) * 4`
+/// wraparound and keeps row strides within safe framebuffer bounds.
+inline constexpr u32 kWinMaxPresentDim = 16384u;
+
+/// Overflow-safe byte-size check for a 32-bit BGRA pixel surface of `(w, h)`.
+/// Rejects zero dimensions, dimensions above `kWinMaxPresentDim`, and any
+/// `w * h * 4` that exceeds `max_bytes`.
+inline constexpr bool CheckedPixelSurfaceBytes(u32 w, u32 h, u64 max_bytes, u64* out_bytes = nullptr)
+{
+    if (w == 0u || h == 0u || w > kWinMaxPresentDim || h > kWinMaxPresentDim)
+        return false;
+    const u64 max_pixels = max_bytes / 4ULL;
+    if (static_cast<u64>(w) > max_pixels / static_cast<u64>(h))
+        return false;
+    const u64 bytes = static_cast<u64>(w) * static_cast<u64>(h) * 4ULL;
+    if (bytes == 0u || bytes > max_bytes)
+        return false;
+    if (out_bytes != nullptr)
+        *out_bytes = bytes;
+    return true;
+}
+
 /// Install a dynamically-allocated BGRA8888 client pixel surface (`src_w * src_h`)
 /// onto window `h` for compositor presentation (Vulkan swapchain / OpenGL / large BitBlt).
 /// Must be called under CompositorLock(). Returns the previous buffer pointer (or

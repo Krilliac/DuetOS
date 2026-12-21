@@ -130,4 +130,8 @@ bool GgttReady();
 // under QEMU. Emits `[gpu/intel/ggtt] selftest PASS`.
 void IntelGgttSelfTest();
 
+#if defined(DUETOS_HOST_TEST)
+void GgttResetForTest();
+#endif
+
 } // namespace duetos::drivers::gpu::intel

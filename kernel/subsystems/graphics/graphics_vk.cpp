@@ -16,6 +16,10 @@
 #include "util/soft_float.h"
 #include "util/string.h"
 
+#if defined(DUETOS_HOST_TEST)
+#include <mutex>
+#endif
+
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
@@ -149,23 +153,171 @@ void ZeroBytes(u8* dst, u64 len)
 
 void UnbindMemoryDependenciesLocked(VkDeviceMemory mem)
 {
+    // Clear backing pointers when backing memory is freed, while leaving
+    // `memory_bound = true` so a buffer/image cannot be rebound to fresh
+    // memory (per Vulkan VUID-vkBindBufferMemory-buffer-07459 /
+    // VUID-vkBindImageMemory-image-07465).
     for (u32 s = 0; s < kPoolCapacity; ++s)
     {
         if (PoolIsLive(g_buffer_pool, s) && g_buffer_data[s].bound_memory == mem)
         {
-            g_buffer_data[s].memory_bound = false;
             g_buffer_data[s].bound_memory = 0;
             g_buffer_data[s].backing = nullptr;
             g_buffer_data[s].backing_offset = 0;
         }
         if (PoolIsLive(g_image_pool, s) && g_image_data[s].bound_memory == mem)
         {
-            g_image_data[s].memory_bound = false;
             g_image_data[s].bound_memory = 0;
             g_image_data[s].backing = nullptr;
             g_image_data[s].backing_offset = 0;
         }
     }
+}
+
+struct ActiveSubmitOwner
+{
+    bool used;
+    u64 owner_pid;
+    u32 active_count;
+};
+
+constexpr u32 kMaxActiveSubmitOwners = kPoolCapacity;
+ActiveSubmitOwner g_active_submit_owners[kMaxActiveSubmitOwners] = {};
+u32 g_active_submit_overflow = 0u;
+
+void ActiveSubmitEnterLocked(u64 owner_pid)
+{
+    for (u32 i = 0u; i < kMaxActiveSubmitOwners; ++i)
+    {
+        if (g_active_submit_owners[i].used && g_active_submit_owners[i].owner_pid == owner_pid)
+        {
+            ++g_active_submit_owners[i].active_count;
+            return;
+        }
+    }
+    for (u32 i = 0u; i < kMaxActiveSubmitOwners; ++i)
+    {
+        if (!g_active_submit_owners[i].used)
+        {
+            g_active_submit_owners[i].used = true;
+            g_active_submit_owners[i].owner_pid = owner_pid;
+            g_active_submit_owners[i].active_count = 1u;
+            return;
+        }
+    }
+    ++g_active_submit_overflow;
+}
+
+bool ActiveSubmitLeaveLocked(u64 owner_pid)
+{
+    for (u32 i = 0u; i < kMaxActiveSubmitOwners; ++i)
+    {
+        if (g_active_submit_owners[i].used && g_active_submit_owners[i].owner_pid == owner_pid)
+        {
+            if (g_active_submit_owners[i].active_count > 1u)
+            {
+                --g_active_submit_owners[i].active_count;
+            }
+            else
+            {
+                g_active_submit_owners[i].used = false;
+                g_active_submit_owners[i].owner_pid = 0u;
+                g_active_submit_owners[i].active_count = 0u;
+            }
+            return false;
+        }
+    }
+    if (g_active_submit_overflow > 0u)
+    {
+        --g_active_submit_overflow;
+        return g_active_submit_overflow == 0u;
+    }
+    return false;
+}
+
+bool HasActiveSubmitForOwnerLocked(u64 owner_pid)
+{
+    if (g_active_submit_overflow > 0u)
+        return true;
+    for (u32 i = 0u; i < kMaxActiveSubmitOwners; ++i)
+    {
+        if (g_active_submit_owners[i].used && g_active_submit_owners[i].owner_pid == owner_pid &&
+            g_active_submit_owners[i].active_count > 0u)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool MemoryCanFinalizeLocked(const DeviceMemoryRecord& rec)
+{
+    return rec.replay_pins == 0u && !rec.map_in_flight && !rec.unmap_in_flight &&
+           !HasActiveSubmitForOwnerLocked(rec.owner_pid);
+}
+
+bool ShaderCanFinalizeLocked(const ShaderRecord& rec)
+{
+    return rec.replay_pins == 0u && rec.pipeline_pins == 0u && !HasActiveSubmitForOwnerLocked(rec.owner_pid);
+}
+
+#if defined(DUETOS_HOST_TEST)
+std::mutex g_shader_exec_locks[kPoolCapacity];
+#else
+sched::Mutex g_shader_exec_locks[kPoolCapacity]{};
+#endif
+
+bool ShaderExecLockSlot(u32 slot)
+{
+    if (slot >= kPoolCapacity)
+        return false;
+#if defined(DUETOS_HOST_TEST)
+    g_shader_exec_locks[slot].lock();
+    return true;
+#else
+    if (sched::CurrentTask() == nullptr)
+        return false;
+    sched::MutexLock(&g_shader_exec_locks[slot]);
+    return true;
+#endif
+}
+
+void ShaderExecUnlockSlot(u32 slot, bool locked)
+{
+    if (!locked || slot >= kPoolCapacity)
+        return;
+#if defined(DUETOS_HOST_TEST)
+    g_shader_exec_locks[slot].unlock();
+#else
+    sched::MutexUnlock(&g_shader_exec_locks[slot]);
+#endif
+}
+
+void ShaderPinRelease(u32 slot)
+{
+    if (slot >= kPoolCapacity)
+        return;
+    ShaderTeardownPayload td{};
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        if (PoolIsLive(g_shader_pool, slot))
+        {
+            auto& rec = g_shader_data[slot];
+            if (rec.replay_pins > 0u)
+                --rec.replay_pins;
+            if (rec.pending_destroy && ShaderCanFinalizeLocked(rec))
+            {
+                td = ShaderTeardownPayload{rec.spirv_program, rec.code_copy};
+                rec = ShaderRecord{};
+                (void)PoolFree(g_shader_pool, slot);
+            }
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+    if (td.prog != nullptr)
+        mm::KFree(td.prog);
+    if (td.code_copy != nullptr)
+        mm::KFree(td.code_copy);
 }
 
 MemoryTeardownPayload ExtractMemoryTeardownLocked(u32 slot)
@@ -235,6 +387,8 @@ QueryPoolRecord g_query_pool_data[kPoolCapacity];
 PhysicalDeviceRecord g_phys_data[kPoolCapacity];
 QueueRecord g_queue_data[kPoolCapacity];
 PipelineRecord g_pipeline_data[kPoolCapacity];
+u32 g_pipeline_slot_gen[kPoolCapacity];
+u32 g_shader_slot_gen[kPoolCapacity];
 SamplerRecord g_sampler_data[kPoolCapacity];
 FenceRecord g_fence_data[kPoolCapacity];
 u32 g_fence_slot_gen[kPoolCapacity];
@@ -1383,7 +1537,7 @@ void VkFreeMemory(VkDevice dev, VkDeviceMemory mem)
         }
         auto& rec = g_memory_data[slot];
         UnbindMemoryDependenciesLocked(mem);
-        if (rec.replay_pins > 0 || rec.map_in_flight || rec.unmap_in_flight)
+        if (!MemoryCanFinalizeLocked(rec))
         {
             rec.retiring = true;
             g_memory_pool.owner_pid[slot] = 0;
@@ -1527,8 +1681,8 @@ VkResult VkMapMemoryUser(VkDevice dev, VkDeviceMemory mem, u64* out_user_va)
                 rec.mapped_as = caller->as;
                 rec.user_mapped_va = base_va;
             }
-            if (PoolIsLive(g_memory_pool, mslot) && rec.generation == map_gen && rec.retiring && rec.replay_pins == 0 &&
-                !rec.unmap_in_flight)
+            if (PoolIsLive(g_memory_pool, mslot) && rec.generation == map_gen && rec.retiring &&
+                MemoryCanFinalizeLocked(rec))
             {
                 retired_td = ExtractMemoryTeardownLocked(mslot);
             }
@@ -1610,7 +1764,7 @@ void VkUnmapMemory(VkDevice dev, VkDeviceMemory mem)
                 rec.mapped_as = nullptr;
                 rec.user_mapped_va = 0;
             }
-            if (rec.retiring && rec.replay_pins == 0 && !rec.map_in_flight && unmapped)
+            if (rec.retiring && MemoryCanFinalizeLocked(rec) && unmapped)
                 retired_td = ExtractMemoryTeardownLocked(slot);
         }
         sync::SpinLockRelease(g_vk_lock, flags);
@@ -1693,7 +1847,7 @@ VkResult VkBindBufferMemory(VkDevice dev, VkBuffer buf, VkDeviceMemory mem, u64 
     }
     auto& buf_rec = g_buffer_data[bslot];
     const auto& mem_rec = g_memory_data[mslot];
-    if (mem_rec.retiring || offset > mem_rec.size || buf_rec.size > mem_rec.size - offset)
+    if (buf_rec.memory_bound || mem_rec.retiring || offset > mem_rec.size || buf_rec.size > mem_rec.size - offset)
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
@@ -1796,7 +1950,7 @@ VkResult VkBindImageMemory(VkDevice dev, VkImage img, VkDeviceMemory mem, u64 of
     const auto& mem_rec = g_memory_data[mslot];
     const u64 required =
         static_cast<u64>(img_rec.extent.width) * img_rec.extent.height * BytesPerTexelForFormat(img_rec.format);
-    if (mem_rec.retiring || offset > mem_rec.size || required > mem_rec.size - offset)
+    if (img_rec.memory_bound || mem_rec.retiring || offset > mem_rec.size || required > mem_rec.size - offset)
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
@@ -2133,7 +2287,8 @@ VkResult VkCreateShaderModule(VkDevice dev, const u32* code, u64 code_size_bytes
         return VkResult::ErrorInitializationFailed;
     }
     u32 slot = 0;
-    if (!ShaderChargeFitsLocked(caller, charge) || !PoolAlloc(g_shader_pool, &slot, caller))
+    u32 gen = 0;
+    if (!ShaderChargeFitsLocked(caller, charge) || !ShaderAllocSlotLocked(caller, &slot, &gen))
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         if (built_prog != nullptr)
@@ -2149,6 +2304,8 @@ VkResult VkCreateShaderModule(VkDevice dev, const u32* code, u64 code_size_bytes
     g_shader_data[slot].code_word_count = code_words;
     g_shader_data[slot].spirv_program = built_prog;
     g_shader_data[slot].charged_bytes = charge;
+    g_shader_data[slot].owner_pid = caller;
+    g_shader_data[slot].generation = gen;
     if (info.valid)
     {
         ++g_spirv_modules_parsed;
@@ -2161,7 +2318,7 @@ VkResult VkCreateShaderModule(VkDevice dev, const u32* code, u64 code_size_bytes
         else if (build_failed)
             ++g_spirv_program_build_failures;
     }
-    const VkShaderModule handle = HandleFor(kShaderBase, slot);
+    const VkShaderModule handle = ShaderHandleFor(slot, gen);
     sync::SpinLockRelease(g_vk_lock, flags);
 
     if (out != nullptr)
@@ -2171,12 +2328,12 @@ VkResult VkCreateShaderModule(VkDevice dev, const u32* code, u64 code_size_bytes
 
 VkResult VkGetShaderModuleInfoDuet(VkShaderModule module, ShaderModuleInfo* out)
 {
-    if (out == nullptr || !HandleInRange(module, kShaderBase))
+    if (out == nullptr || !ShaderHandleDecode(module, nullptr, nullptr))
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-    const u32 slot = SlotOf(module, kShaderBase);
-    if (!PoolIsLiveForCaller(g_shader_pool, slot, caller) || g_shader_data[slot].pending_destroy)
+    u32 slot = 0;
+    if (!ShaderSlotLiveForCallerLocked(module, caller, &slot))
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
@@ -2189,20 +2346,20 @@ VkResult VkGetShaderModuleInfoDuet(VkShaderModule module, ShaderModuleInfo* out)
 void VkDestroyShaderModule(VkDevice dev, VkShaderModule module)
 {
     (void)dev;
-    if (module == 0 || !HandleInRange(module, kShaderBase))
+    if (module == 0 || !ShaderHandleDecode(module, nullptr, nullptr))
         return;
     const u64 caller = CurrentOwnerPid();
     ShaderTeardownPayload td{};
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-        const u32 slot = SlotOf(module, kShaderBase);
-        if (!PoolIsLiveForCaller(g_shader_pool, slot, caller) || g_shader_data[slot].pending_destroy)
+        u32 slot = 0;
+        if (!ShaderSlotLiveForCallerLocked(module, caller, &slot))
         {
             sync::SpinLockRelease(g_vk_lock, flags);
             return;
         }
         auto& rec = g_shader_data[slot];
-        if (rec.replay_pins > 0 || rec.pipeline_pins > 0)
+        if (!ShaderCanFinalizeLocked(rec))
         {
             rec.pending_destroy = true;
             if (rec.pipeline_pins == 0)
@@ -2265,34 +2422,34 @@ VkResult VkCreateGraphicsPipeline(VkDevice dev, VkPipelineLayout layout, VkShade
 {
     LogOnce(EpCreateGraphicsPipeline, "vkCreateGraphicsPipelines");
     if (!HandleInRange(dev, kDeviceBase) || !HandleInRange(layout, kPipelineLayoutBase) ||
-        !HandleInRange(vs, kShaderBase) || !HandleInRange(fs, kShaderBase))
+        !ShaderHandleDecode(vs, nullptr, nullptr) || !ShaderHandleDecode(fs, nullptr, nullptr))
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-    const u32 vs_slot = SlotOf(vs, kShaderBase);
-    const u32 fs_slot = SlotOf(fs, kShaderBase);
+    u32 vs_slot = 0;
+    u32 fs_slot = 0;
     if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller) ||
         !PoolIsLiveForCaller(g_pipelinelayout_pool, SlotOf(layout, kPipelineLayoutBase), caller) ||
-        !PoolIsLiveForCaller(g_shader_pool, vs_slot, caller) || g_shader_data[vs_slot].pending_destroy ||
-        !PoolIsLiveForCaller(g_shader_pool, fs_slot, caller) || g_shader_data[fs_slot].pending_destroy)
+        !ShaderSlotLiveForCallerLocked(vs, caller, &vs_slot) || !ShaderSlotLiveForCallerLocked(fs, caller, &fs_slot))
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
     }
     u32 slot = 0;
-    if (!PoolAlloc(g_pipeline_pool, &slot, caller))
+    u32 gen = 0;
+    if (!PipelineAllocSlotLocked(caller, &slot, &gen))
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
     }
     ++g_shader_data[vs_slot].pipeline_pins;
     ++g_shader_data[fs_slot].pipeline_pins;
+    g_pipeline_data[slot] = PipelineRecord{};
     g_pipeline_data[slot].vertex_shader = vs;
     g_pipeline_data[slot].fragment_shader = fs;
     g_pipeline_data[slot].compute_shader = 0;
-    g_pipeline_data[slot].vertex_binding_count = 0;
-    g_pipeline_data[slot].vertex_attribute_count = 0;
-    const VkPipeline handle = HandleFor(kPipelineBase, slot);
+    g_pipeline_data[slot].generation = gen;
+    const VkPipeline handle = PipelineHandleFor(slot, gen);
     sync::SpinLockRelease(g_vk_lock, flags);
     if (out != nullptr)
         *out = handle;
@@ -2302,31 +2459,32 @@ VkResult VkCreateGraphicsPipeline(VkDevice dev, VkPipelineLayout layout, VkShade
 VkResult VkCreateComputePipeline(VkDevice dev, VkPipelineLayout layout, VkShaderModule cs, VkPipeline* out)
 {
     if (!HandleInRange(dev, kDeviceBase) || !HandleInRange(layout, kPipelineLayoutBase) ||
-        !HandleInRange(cs, kShaderBase))
+        !ShaderHandleDecode(cs, nullptr, nullptr))
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-    const u32 cs_slot = SlotOf(cs, kShaderBase);
+    u32 cs_slot = 0;
     if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller) ||
         !PoolIsLiveForCaller(g_pipelinelayout_pool, SlotOf(layout, kPipelineLayoutBase), caller) ||
-        !PoolIsLiveForCaller(g_shader_pool, cs_slot, caller) || g_shader_data[cs_slot].pending_destroy)
+        !ShaderSlotLiveForCallerLocked(cs, caller, &cs_slot))
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
     }
     u32 slot = 0;
-    if (!PoolAlloc(g_pipeline_pool, &slot, caller))
+    u32 gen = 0;
+    if (!PipelineAllocSlotLocked(caller, &slot, &gen))
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
     }
     ++g_shader_data[cs_slot].pipeline_pins;
+    g_pipeline_data[slot] = PipelineRecord{};
     g_pipeline_data[slot].vertex_shader = 0;
     g_pipeline_data[slot].fragment_shader = 0;
     g_pipeline_data[slot].compute_shader = cs;
-    g_pipeline_data[slot].vertex_binding_count = 0;
-    g_pipeline_data[slot].vertex_attribute_count = 0;
-    const VkPipeline handle = HandleFor(kPipelineBase, slot);
+    g_pipeline_data[slot].generation = gen;
+    const VkPipeline handle = PipelineHandleFor(slot, gen);
     sync::SpinLockRelease(g_vk_lock, flags);
     if (out != nullptr)
         *out = handle;
@@ -2336,14 +2494,14 @@ VkResult VkCreateComputePipeline(VkDevice dev, VkPipelineLayout layout, VkShader
 VkResult VkSetVertexInputDuet(VkPipeline pipe, const VkVertexBindingDuet* bindings, u32 binding_count,
                               const VkVertexAttributeDuet* attributes, u32 attribute_count)
 {
-    if (!HandleInRange(pipe, kPipelineBase))
+    if (!PipelineHandleDecode(pipe, nullptr, nullptr))
         return VkResult::ErrorInitializationFailed;
     if ((binding_count > 0 && bindings == nullptr) || (attribute_count > 0 && attributes == nullptr))
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-    const u32 slot = SlotOf(pipe, kPipelineBase);
-    if (!PoolIsLiveForCaller(g_pipeline_pool, slot, caller))
+    u32 slot = 0;
+    if (!PipelineSlotLiveForCallerLocked(pipe, caller, &slot))
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
@@ -2363,15 +2521,15 @@ VkResult VkSetVertexInputDuet(VkPipeline pipe, const VkVertexBindingDuet* bindin
 void VkDestroyPipeline(VkDevice dev, VkPipeline pipe)
 {
     (void)dev;
-    if (pipe == 0 || !HandleInRange(pipe, kPipelineBase))
+    if (pipe == 0 || !PipelineHandleDecode(pipe, nullptr, nullptr))
         return;
     const u64 caller = CurrentOwnerPid();
     ShaderTeardownPayload tds[3]{};
     u32 td_count = 0;
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-        const u32 slot = SlotOf(pipe, kPipelineBase);
-        if (PoolIsLiveForCaller(g_pipeline_pool, slot, caller))
+        u32 slot = 0;
+        if (PipelineSlotLiveForCallerLocked(pipe, caller, &slot))
         {
             const VkShaderModule mods[3] = {g_pipeline_data[slot].vertex_shader, g_pipeline_data[slot].fragment_shader,
                                             g_pipeline_data[slot].compute_shader};
@@ -2379,17 +2537,18 @@ void VkDestroyPipeline(VkDevice dev, VkPipeline pipe)
             (void)PoolFree(g_pipeline_pool, slot);
             for (u32 i = 0; i < 3; ++i)
             {
-                if (mods[i] == 0 || !HandleInRange(mods[i], kShaderBase))
+                u32 s = 0;
+                u32 sgen = 0;
+                if (mods[i] == 0 || !ShaderHandleDecode(mods[i], &s, &sgen))
                     continue;
-                const u32 s = SlotOf(mods[i], kShaderBase);
-                if (!PoolIsLive(g_shader_pool, s))
+                if (!PoolIsLive(g_shader_pool, s) || g_shader_data[s].generation != sgen)
                     continue;
                 auto& srec = g_shader_data[s];
                 if (srec.pipeline_pins > 0)
                     --srec.pipeline_pins;
                 if (srec.pending_destroy && srec.pipeline_pins == 0)
                 {
-                    if (srec.replay_pins == 0)
+                    if (ShaderCanFinalizeLocked(srec))
                     {
                         tds[td_count++] = ShaderTeardownPayload{srec.spirv_program, srec.code_copy};
                         srec = ShaderRecord{};
@@ -3803,6 +3962,7 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
                 pinned_shader_mask[word] |= bit;
             }
         }
+        ActiveSubmitEnterLocked(caller);
         ++g_queue_submits;
         sync::SpinLockRelease(g_vk_lock, flags);
     }
@@ -3810,10 +3970,13 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
     for (u32 i = 0; i < cb_count; ++i)
         ReplayCommandBufferWithOwner(cbs[i], caller);
 
-    // Unpin all slots and drain any deferred teardowns iteratively so
-    // the 16 KiB kernel stack never holds kPoolCapacity-sized arrays.
+    // Unpin all slots and drain any deferred teardowns (including memory or
+    // shader objects allocated and freed mid-submit while this submit was
+    // active) iteratively so the 16 KiB kernel stack never holds
+    // kPoolCapacity-sized arrays.
     core::Process* cur = core::CurrentProcess();
-    bool fence_signalled = false;
+    bool submit_left = false;
+    bool overflow_cleared = false;
     for (u32 s = 0; s < kPoolCapacity;)
     {
         MemoryTeardownPayload mem_td{};
@@ -3822,34 +3985,38 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
         bool has_sh_td = false;
         {
             const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-            if (!fence_signalled)
+            if (!submit_left)
             {
                 u32 fslot = 0u;
                 if (signal_fence != 0 && FenceSlotLiveForDeviceLocked(signal_fence, caller, q_dev_slot, &fslot))
                     g_fence_data[fslot].signalled = true;
-                fence_signalled = true;
+                overflow_cleared = ActiveSubmitLeaveLocked(caller);
+                submit_left = true;
             }
             for (; s < kPoolCapacity; ++s)
             {
                 const u32 word = s >> 6;
                 const u64 bit = 1ULL << (s & 63u);
-                if ((pinned_mem_mask[word] & bit) != 0ULL && PoolIsLive(g_memory_pool, s))
+                if (PoolIsLive(g_memory_pool, s))
                 {
                     auto& rec = g_memory_data[s];
-                    if (rec.replay_pins > 0)
+                    if ((pinned_mem_mask[word] & bit) != 0ULL && rec.replay_pins > 0)
                         --rec.replay_pins;
-                    if (rec.retiring && rec.replay_pins == 0 && !rec.map_in_flight && !rec.unmap_in_flight)
+                    const bool owner_matches = (rec.owner_pid == caller);
+                    const bool foreign_unmapped_drain = (overflow_cleared && rec.mapped_as == nullptr);
+                    if (rec.retiring && MemoryCanFinalizeLocked(rec) && (owner_matches || foreign_unmapped_drain))
                     {
                         mem_td = ExtractMemoryTeardownLocked(s);
                         has_mem_td = true;
                     }
                 }
-                if ((pinned_shader_mask[word] & bit) != 0ULL && PoolIsLive(g_shader_pool, s))
+                if (PoolIsLive(g_shader_pool, s))
                 {
                     auto& rec = g_shader_data[s];
-                    if (rec.replay_pins > 0)
+                    if ((pinned_shader_mask[word] & bit) != 0ULL && rec.replay_pins > 0)
                         --rec.replay_pins;
-                    if (rec.pending_destroy && rec.replay_pins == 0 && rec.pipeline_pins == 0)
+                    if (rec.pending_destroy && ShaderCanFinalizeLocked(rec) &&
+                        (rec.owner_pid == caller || overflow_cleared))
                     {
                         sh_td = ShaderTeardownPayload{rec.spirv_program, rec.code_copy};
                         rec = ShaderRecord{};
@@ -4302,10 +4469,12 @@ u32 VkReapByOwner(u64 pid)
                                             g_pipeline_data[s].compute_shader};
             for (u32 m = 0; m < 3; ++m)
             {
-                if (mods[m] != 0 && HandleInRange(mods[m], kShaderBase))
+                u32 sh = 0;
+                u32 sgen = 0;
+                if (mods[m] != 0 && ShaderHandleDecode(mods[m], &sh, &sgen))
                 {
-                    const u32 sh = SlotOf(mods[m], kShaderBase);
-                    if (PoolIsLive(g_shader_pool, sh) && g_shader_data[sh].pipeline_pins > 0)
+                    if (PoolIsLive(g_shader_pool, sh) && g_shader_data[sh].generation == sgen &&
+                        g_shader_data[sh].pipeline_pins > 0)
                         --g_shader_data[sh].pipeline_pins;
                 }
             }
@@ -4382,11 +4551,11 @@ u32 VkReapByOwner(u64 pid)
             const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
             for (; s < kPoolCapacity; ++s)
             {
-                if (PoolIsLive(g_shader_pool, s) && g_shader_pool.owner_pid[s] == pid)
+                if (PoolIsLive(g_shader_pool, s) && g_shader_data[s].owner_pid == pid)
                 {
                     auto& rec = g_shader_data[s];
                     ++reaped;
-                    if (rec.replay_pins > 0 || rec.pipeline_pins > 0)
+                    if (!ShaderCanFinalizeLocked(rec))
                     {
                         rec.pending_destroy = true;
                         g_shader_pool.owner_pid[s] = 0;
@@ -4426,7 +4595,7 @@ u32 VkReapByOwner(u64 pid)
                     UnbindMemoryDependenciesLocked(HandleFor(kMemoryBase, s));
                     auto& rec = g_memory_data[s];
                     ++reaped;
-                    if (rec.replay_pins > 0 || rec.map_in_flight || rec.unmap_in_flight)
+                    if (!MemoryCanFinalizeLocked(rec))
                     {
                         rec.retiring = true;
                         g_memory_pool.owner_pid[s] = 0;

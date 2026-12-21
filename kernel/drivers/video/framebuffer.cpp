@@ -1493,7 +1493,12 @@ void FramebufferFillRect(u32 x, u32 y, u32 w, u32 h, u32 rgb)
 
 void FramebufferBlit(u32 dst_x, u32 dst_y, const u32* src, u32 src_w, u32 src_h, u32 src_pitch_px)
 {
+    constexpr u32 kMaxBlitPitchPx = 65536u;
     if (!g_available || src == nullptr || src_w == 0 || src_h == 0)
+    {
+        return;
+    }
+    if (src_pitch_px < src_w || src_pitch_px > kMaxBlitPitchPx)
     {
         return;
     }

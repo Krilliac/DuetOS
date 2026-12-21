@@ -10556,3 +10556,59 @@ host_kernel_function(dp_psp_bme_fence drivers/psp/psp.cpp "void PspInit" dppsp_p
 add_host_test(dp_acpi_mb2_rsdp)
 target_compile_definitions(test_dp_acpi_mb2_rsdp PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(dp_acpi_mb2_rsdp acpi/acpi.cpp "const Rsdp* FindRsdpInMultiboot" dpacpi_find_rsdp)
+
+# FIX-dp-gpu-video-console: GPU DMA timeout quarantine & MMIO/GGTT bounds (dual:s12:0+0, gm:s11:01/03/04).
+add_host_test(dp_gpu_dma_mmio_bounds)
+target_compile_definitions(test_dp_gpu_dma_mmio_bounds PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_dp_gpu_dma_mmio_bounds
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/intel_gpu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/intel_guc.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/intel_ggtt.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/amd_gpu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/amd_gpu_cmds.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/amd_cp_ucode.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/amd_gfx_fw.cpp"
+)
+target_link_libraries(test_dp_gpu_dma_mmio_bounds PRIVATE Threads::Threads)
+
+# FIX-dp-gpu-video-console: Intel backlight stack-UAR, ConsoleWriteKlog & ConsoleMux SMP races (db:s19:00, gm:s19:00, dual:s19:1+6, gm:s19:01).
+add_host_test(dp_video_console_backlight)
+target_compile_definitions(test_dp_video_console_backlight PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_dp_video_console_backlight
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/backlight/intel_backlight.cpp"
+)
+target_link_libraries(test_dp_video_console_backlight PRIVATE Threads::Threads)
+
+# FIX-dp-gpu-video-console: Vulkan ICD concurrent submit UAF & SPIR-V descriptor race (gm:s39:00, gm:s39:01, gm:s39:02).
+add_host_test(dp_vk_concurrency_uaf)
+target_compile_definitions(test_dp_vk_concurrency_uaf PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_dp_vk_concurrency_uaf
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_commands.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_descriptors.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_shaderraster.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_parse.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_exec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+)
+target_link_libraries(test_dp_vk_concurrency_uaf PRIVATE Threads::Threads)
+if(NOT MSVC)
+    target_compile_options(test_dp_vk_concurrency_uaf PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# FIX-dp-gpu-video-console: OpPresentClient u64 multiply overflow & blit bounds (gm:s44:00).
+add_host_test(dp_present_overflow)
+target_compile_definitions(test_dp_present_overflow PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(dp_present_overflow syscall/syscall_vk.cpp "u64 OpPresentClient" dp_op_present_client)
+host_kernel_function(dp_present_overflow drivers/video/widget.cpp "u32* WindowSwapPresentBuffer" dp_window_swap_present)
+host_kernel_function(dp_present_overflow drivers/video/widget.cpp "void WindowClientBitBlt" dp_window_client_bitblt)
+host_kernel_function(dp_present_overflow drivers/video/widget.cpp "bool WindowClientBitBltRop" dp_window_client_bitblt_rop)
+host_kernel_function(dp_present_overflow drivers/video/framebuffer.cpp "void FramebufferBlit" dp_framebuffer_blit)

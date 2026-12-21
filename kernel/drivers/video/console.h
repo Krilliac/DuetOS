@@ -20,9 +20,11 @@
  *     console. ANSI escape handling is a follow-up.
  *   - Cursor is always at the tail — no arrow-key navigation,
  *     no cursor-positioning escapes, no line editing.
- *   - Not thread-safe. Call from one task; v0 has the mouse
- *     reader + kernel_main writing, and they're coordinated by
- *     boot sequencing.
+ *   - Synchronized per console slot: concurrent writes (including SMP
+ *     `ConsoleWriteKlog`), `ConsoleRedraw`, mirror updates, and shell
+ *     buffer accessors are protected by per-slot IRQ-safe locks and
+ *     atomic control flags; framebuffer redraw snapshots each row
+ *     outside the lock so GPU/klog paths cannot deadlock.
  *   - Fixed 80x40 grid. Expanding requires either heap-allocated
  *     buffer or a resize API — neither warranted until we have
  *     a use case beyond "show the boot log on screen."

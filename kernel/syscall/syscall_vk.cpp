@@ -980,10 +980,10 @@ u64 OpPresentClient(arch::TrapFrame* frame)
     const u32 w = static_cast<u32>(frame->r10);
     const u32 h = static_cast<u32>(frame->r8);
     const u64 user_pixels = frame->r9;
-    if (hwnd == 0 || w == 0 || h == 0 || user_pixels == 0)
+    if (hwnd == 0 || user_pixels == 0)
         return 0;
-    const u64 bytes64 = static_cast<u64>(w) * static_cast<u64>(h) * 4ULL;
-    if (bytes64 > drivers::video::kWinMaxPresentBytes)
+    u64 bytes64 = 0ULL;
+    if (!drivers::video::CheckedPixelSurfaceBytes(w, h, drivers::video::kWinMaxPresentBytes, &bytes64))
         return 0;
     u32* staging = AcquirePresentStagingBuffer(bytes64);
     if (staging == nullptr)
@@ -1003,12 +1003,17 @@ u64 OpPresentClient(arch::TrapFrame* frame)
         u32 old_w = 0;
         u32 old_h = 0;
         to_free = drivers::video::WindowSwapPresentBuffer(h_comp, staging, w, h, &old_w, &old_h);
-        to_free_bytes = (to_free != nullptr && old_w > 0 && old_h > 0)
-                            ? (static_cast<u64>(old_w) * static_cast<u64>(old_h) * 4ULL)
-                            : 0ULL;
-        const drivers::video::Theme& theme = drivers::video::ThemeCurrent();
-        drivers::video::DesktopCompose(theme.desktop_bg, nullptr);
-        ok = true;
+        if (to_free != staging)
+        {
+            u64 old_bytes = 0ULL;
+            to_free_bytes = (to_free != nullptr && drivers::video::CheckedPixelSurfaceBytes(
+                                                       old_w, old_h, drivers::video::kWinMaxPresentBytes, &old_bytes))
+                                ? old_bytes
+                                : 0ULL;
+            const drivers::video::Theme& theme = drivers::video::ThemeCurrent();
+            drivers::video::DesktopCompose(theme.desktop_bg, nullptr);
+            ok = true;
+        }
     }
     drivers::video::CompositorUnlock();
     if (to_free != nullptr)
