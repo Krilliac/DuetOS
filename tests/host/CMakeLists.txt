@@ -5988,6 +5988,9 @@ endfunction()
 
 # Blocking connect / send / recv use the TCB's sequence-checked wait, never a tick-long sleep.
 add_tcp_wire_test(tcp_stream_wait DUETOS_NET_STUBS_EXTERNAL_SCHED=1 DUETOS_NET_STUBS_EXTERNAL_WAIT=1)
+
+# Receive window scaling, buffer growth, and reassembly over the whole window.
+add_tcp_wire_test(tcp_rwin_scale)
 endif()
 
 # w2h (U7): HPET disable paths zero the period with the MMIO window, and the
