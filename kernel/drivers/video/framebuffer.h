@@ -731,15 +731,18 @@ struct DamageBandSet
 /// second call is a no-op. If GRUB didn't provide a tag or the tag
 /// describes an unsupported mode, logs the reason to the serial
 /// console and leaves the driver `Available() == false`. The
-/// multiboot info phys passed here is stashed so a later
-/// `FramebufferReinit` can re-locate the tag.
+/// surface it binds (address, geometry, colour layout) is copied so a
+/// later `FramebufferReinit` can bind it again. Boot only: the
+/// Multiboot2 info is read through the low identity map.
 void FramebufferInit(uptr multiboot_info_phys);
 
-/// Re-init using the multiboot info phys captured during the
-/// first FramebufferInit call. Used by the driver fault-domain
-/// registry to drive the surface through a teardown + re-init
-/// without needing the boot-time multiboot pointer threaded
-/// through every call site.
+/// Bind the boot surface again from the copy the first
+/// FramebufferInit took; it does not read the Multiboot2 info, so it
+/// is safe at runtime. Used by the driver fault-domain registry to
+/// drive the surface through a teardown + re-init. Leaves the driver
+/// disabled when boot found no usable framebuffer. Idempotent until
+/// the next `FramebufferTeardown`. The caller holds CompositorLock
+/// when a compositor may be running.
 void FramebufferReinit();
 
 /// Drop the active framebuffer surface so a subsequent

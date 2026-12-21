@@ -216,11 +216,17 @@ aperture at the new geometry, with PAT write-combining re-enabled.
 - The header is device-free (templates over a small backend), so
   `tests/host/test_modeset_bochs.cpp` runs the real probe, refusals,
   apply sequence and both rollbacks against a fake controller.
-- A restart of the `framebuffer` driver domain replays the boot-time
+- A restart of the `framebuffer` driver domain brings back the boot-time
   geometry while the controller stays in the programmed mode.
-  `DisplayResyncFramebufferAfterRestart()` (called by the domain's init
-  hook under `CompositorLock`) binds the framebuffer back to the
-  programmed mode. GAP: virtio-gpu after a modeset has the same
+  `DisplayResyncFramebufferAfterRestart()` binds the framebuffer back to
+  the programmed mode. The domain's init hook is the whole cycle
+  (`FramebufferTeardown` + `FramebufferReinit` + resync under one
+  `CompositorLock` hold; the teardown hook is a no-op, like `pci`), so no
+  compose is in flight when the surface goes away. `FramebufferReinit`
+  binds from a copy of the boot surface taken by the first
+  `FramebufferInit`: the Multiboot2 info is only readable through the
+  low identity map, which SMP bring-up locks down, and re-reading it made
+  a runtime `domain restart framebuffer` page-fault the kernel. GAP: virtio-gpu after a modeset has the same
   mismatch until the `drivers/gpu` domain restarts too
   (`BindFramebufferToScanout` refuses a geometry change) — revisit with
   the GPU-domain restart work.

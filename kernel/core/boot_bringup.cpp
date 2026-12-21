@@ -1200,14 +1200,20 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     // onto. Restart is useful after a mode-set attempt left the
     // surface in a half-configured state.
     //
-    // FramebufferReinit replays the boot-time Multiboot2 geometry.
-    // After a runtime Bochs modeset the controller is in another
-    // mode, so the re-init alone would shear the screen and leave
+    // Like "pci" below, the init hook is the whole cycle and the
+    // teardown hook is a deliberate no-op: teardown, re-init and
+    // the modeset resync run under one CompositorLock hold, so no
+    // compose is in flight when the surface goes away and none
+    // ever sees it offline or at the wrong geometry (its shadow
+    // would be sized for the wrong surface).
+    //
+    // FramebufferReinit brings back the boot-time geometry. After
+    // a runtime Bochs modeset the controller is in another mode,
+    // so the re-init alone would shear the screen and leave
     // Settings comparing against a geometry nothing displays;
     // DisplayResyncFramebufferAfterRestart binds the framebuffer
-    // back to the mode the controller shows. Both run under
-    // CompositorLock so no compose ever sees the boot geometry in
-    // between (its shadow would be sized for the wrong surface).
+    // back to the mode the controller shows.
+    //
     // The restart runs in task context with the lock free: shell
     // commands are submitted outside it, and the boot probe runs
     // before the UI threads exist.
@@ -1216,16 +1222,13 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
         []() -> ::duetos::core::Result<void>
         {
             duetos::drivers::video::CompositorLock();
+            duetos::drivers::video::FramebufferTeardown();
             duetos::drivers::video::FramebufferReinit();
             (void)duetos::drivers::gpu::DisplayResyncFramebufferAfterRestart();
             duetos::drivers::video::CompositorUnlock();
             return {};
         },
-        []() -> ::duetos::core::Result<void>
-        {
-            duetos::drivers::video::FramebufferTeardown();
-            return {};
-        });
+        []() -> ::duetos::core::Result<void> { return {}; });
     // PCI bus enumeration — the parent of every PCIe device
     // driver in the tree. Restart is useful after the operator
     // hot-plugs a device through QEMU's monitor (or a real
