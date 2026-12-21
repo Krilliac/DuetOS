@@ -78,15 +78,17 @@ bool DiskRecordLive(const Disk& d)
 // for other handles.
 u32 PickDiskSlot(u32 block_handle)
 {
-    for (u32 i = g_disk_count; i-- > 0;)
+    for (u32 idx = g_disk_count; idx > 0u; --idx)
     {
+        const u32 i = idx - 1u;
         if (g_disks[i].block_handle == block_handle && g_disks[i].block_generation != 0u)
             return i;
     }
     if (g_disk_count < kMaxDisks)
         return g_disk_count;
-    for (u32 i = kMaxDisks; i-- > 0;)
+    for (u32 idx = kMaxDisks; idx > 0u; --idx)
     {
+        const u32 i = idx - 1u;
         if (!DiskRecordLive(g_disks[i]))
             return i;
     }

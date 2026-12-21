@@ -1404,6 +1404,7 @@ void RunSelectionHook(bool full_pass)
 }
 
 #ifndef DUETOS_HOST_TEST
+constinit bool g_owned_boot_seed_armed = false;
 constinit bool g_owned_boot_seeded = false;
 
 bool AsciiStartsWithCI(const char* s, const char* prefix)
@@ -1453,12 +1454,21 @@ bool BlockDeviceEligibleForOwnedBootSeed(u32 block_handle)
 
 } // namespace
 
+void Fat32AllowBootOwnedSeed()
+{
+#ifndef DUETOS_HOST_TEST
+    AtomicStoreRelease(&g_owned_boot_seed_armed, true);
+#endif
+}
+
 void Fat32ProbeAllBlockDevices()
 {
     KLOG_TRACE_SCOPE("fs/fat32", "Fat32ProbeAllBlockDevices");
     SweepStaleVolumes();
 #ifndef DUETOS_HOST_TEST
     Fat32OwnedRegistrySetGenerationSource(&drivers::storage::BlockDeviceGeneration);
+    if (!AtomicLoadAcquire(&g_owned_boot_seed_armed))
+        return;
     const bool seed_pass = !AtomicExchangeAcqRel(&g_owned_boot_seeded, true);
 #endif
     const u32 block_count = drivers::storage::BlockDeviceCount();
@@ -1493,6 +1503,10 @@ void Fat32ProbeNewBlockDevices()
 {
     KLOG_TRACE_SCOPE("fs/fat32", "Fat32ProbeNewBlockDevices");
     SweepStaleVolumes();
+#ifndef DUETOS_HOST_TEST
+    if (!Fat32OwnedRegistryEnforced())
+        return;
+#endif
     const u32 block_count = drivers::storage::BlockDeviceCount();
     for (u32 h = 0; h < block_count && h < drivers::storage::kBlockMaxDevices; ++h)
     {

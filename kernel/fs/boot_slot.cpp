@@ -3,6 +3,7 @@
 #include "core/panic.h"
 #include "log/klog.h"
 #include "sync/spinlock.h"
+#include "util/compiler.h"
 #include "util/types.h"
 
 namespace duetos::fs::boot_slot
@@ -69,7 +70,7 @@ void SecureWipe(u8* p, u64 n)
         vp[i] = 0u;
 }
 
-inline u32 Rotr32(u32 x, u32 n)
+DUETOS_NO_SANITIZE_WRAP inline u32 Rotr32(u32 x, u32 n)
 {
     return (x >> n) | (x << (32u - n));
 }
@@ -95,7 +96,7 @@ struct Sha256Ctx
     u64 total_len;
 };
 
-void Sha256Compress(Sha256Ctx* ctx, const u8 blk[64])
+DUETOS_NO_SANITIZE_WRAP void Sha256Compress(Sha256Ctx* ctx, const u8 blk[64])
 {
     u32 w[64];
     for (u32 i = 0; i < 16; ++i)

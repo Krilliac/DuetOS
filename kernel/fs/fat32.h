@@ -210,6 +210,15 @@ class Fat32PinnedVolumeGuard
     bool m_valid;
 };
 
+/// Arm the one-shot boot owned-volume seed pass in `Fat32ProbeAllBlockDevices`.
+/// Must be called ONLY from `BootBringupDevices` (under
+/// `SystemVolumeStoragePassScope`) once boot-attached storage controllers
+/// (NVMe/AHCI/virtio-blk + GPT) have registered their devices. Premature
+/// `Fat32ProbeAllBlockDevices` / `Fat32ProbeNewBlockDevices` calls before this
+/// point (e.g. deferred `elfexec`/`peexec` polling) return without adopting
+/// unvetted devices or prematurely locking an empty owned-volume registry.
+void Fat32AllowBootOwnedSeed();
+
 /// Walk every currently registered block device (including GPT partition
 /// handles created by `gpt::GptProbeAllBlockDevices`) and call `Fat32Probe`
 /// on each. Safe and idempotent for already-mounted DuetOS volumes; runs

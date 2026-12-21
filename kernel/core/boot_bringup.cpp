@@ -3168,6 +3168,7 @@ void BootBringupDevices(bool force_net_smoke)
     SerialWrite("[boot] Probing FAT32 on block devices.\n");
     {
         duetos::fs::SystemVolumeStoragePassScope storage_pass;
+        duetos::fs::fat32::Fat32AllowBootOwnedSeed();
         duetos::fs::fat32::Fat32ProbeAllBlockDevices();
     }
     // A/B: charge this boot's attempt now that the ESP is mounted, before
