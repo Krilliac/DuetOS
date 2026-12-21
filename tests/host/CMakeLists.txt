@@ -11364,3 +11364,34 @@ target_sources(
 
 # boot-02: a release boot starts no probe program or demo listener (core/boot_optins.h).
 add_host_test(boot_optins)
+
+# boot-10: seeding the disabled guest account runs no password derivation and it still refuses every password at the
+# cost of any refusal. Argon2idDerive is a counting stand-in inside the test.
+add_host_test(auth_guest_record)
+target_compile_definitions(
+    test_auth_guest_record
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_FIX_JOURNAL_OFF=1
+        DUETOS_W2G_AUTH_WINDOW_TEST=1
+)
+target_sources(
+    test_auth_guest_record
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/auth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac_persist.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_auth_guest_record PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_auth_guest_record PRIVATE Threads::Threads)
