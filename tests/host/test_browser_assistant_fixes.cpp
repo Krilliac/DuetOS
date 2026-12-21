@@ -73,8 +73,8 @@ void TestRawTextElements()
         const char* unwanted;
     };
     static constexpr Case kCases[] = {
-        {"<script>for(i=0;i<n;i++)f()</script><body><h1>Hi</h1><p>Visible words here</p></body>",
-         "Visible words here", "for(i=0"},
+        {"<script>for(i=0;i<n;i++)f()</script><body><h1>Hi</h1><p>Visible words here</p></body>", "Visible words here",
+         "for(i=0"},
         {"<script>var s='<!--';</script><p>After the comment opener</p>", "After the comment opener", "var s"},
         {"<style>a::before{content:'<x'}</style><p>styled text</p>", "styled text", "content:"},
         {"<textarea><p>typed draft</textarea><p>after the area</p>", "after the area", "typed draft"},
@@ -136,9 +136,9 @@ void TestExpressionValues()
 void TestOmniboxRouting()
 {
     static constexpr const char* kSearches[] = {
-        "c++ 20",     "f-16",        "b-52",      "2026-12-21",   "24/7",           "9/11",
-        "10-20",      "555-1234",    "x86",       "0x80070005",   "rtx 4090",       "c-130 plane",
-        "256 KiB",    "ask reddit",  "-5",        "shell commands", "1920x1080",    "1/2/2026",
+        "c++ 20",     "f-16",        "b-52",       "2026-12-21",      "24/7",      "9/11",
+        "10-20",      "555-1234",    "x86",        "0x80070005",      "rtx 4090",  "c-130 plane",
+        "256 KiB",    "ask reddit",  "-5",         "shell commands",  "1920x1080", "1/2/2026",
         "what is 5g", "@ask reddit", "0xc000007b", "+1-800-555-1234",
     };
     for (const char* s : kSearches)
@@ -150,8 +150,8 @@ void TestOmniboxRouting()
         }
     }
     static constexpr const char* kAssistant[] = {
-        "12*34",       "(16+8)*4",        "12 - 5",       "1 << 8",    "0xFF + 1",           "100 / 4",
-        "0xFF in dec", "256 KiB in bytes", "100 C to F", "= 100/4",   "? summarize",        "ask duetos shortcuts",
+        "12*34",       "(16+8)*4",         "12 - 5",     "1 << 8",  "0xFF + 1",    "100 / 4",
+        "0xFF in dec", "256 KiB in bytes", "100 C to F", "= 100/4", "? summarize", "ask duetos shortcuts",
         "ask 12*34",   "@ask list links",
     };
     for (const char* s : kAssistant)
@@ -248,8 +248,7 @@ void TestLinkResolution()
                                          "<a href=\"s?a=1&amp;b=2\">amp</a>"
                                          "<a href=\"../up.html\">up</a>"
                                          "<a href=\"sub/x.html#frag\">sub</a>";
-    const std::string r =
-        Ask("list links", LoadedPage(kHtml, "https://host.example/dir/page.html?old=1"));
+    const std::string r = Ask("list links", LoadedPage(kHtml, "https://host.example/dir/page.html?old=1"));
     ExpectHas("links", r.c_str(), "mail", false);
     ExpectHas("links", r.c_str(), "tel:", false);
     ExpectHas("links", r.c_str(), "[next] https://host.example/dir/page.html?page=2", true);
@@ -329,8 +328,8 @@ void TestRemotePrivacy()
     AssistantBuildRemotePromptWithContext("@page is the question kept whole?", longCtx, prompt, sizeof(prompt));
     ExpectHas("long url", prompt, "is the question kept whole?", true);
 
-    for (const char* local : {"duetos shortcuts", "browser shortcuts", "shell commands", "summarize page",
-                              "list links", "page status", "explain error", "0xFF", "help"})
+    for (const char* local : {"duetos shortcuts", "browser shortcuts", "shell commands", "summarize page", "list links",
+                              "page status", "explain error", "0xFF", "help"})
     {
         if (!AssistantIsDeterministicLocalIntent(local))
         {

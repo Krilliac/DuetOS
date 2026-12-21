@@ -2692,6 +2692,7 @@ target_sources(test_browser_tab_strip PRIVATE
 # DownloadLog formatting (apps/browser/{tokens.h,dock_surface,start_page,tab_strip}).
 add_host_test(browser_library_theme)
 target_sources(test_browser_library_theme PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/assistant_heuristic.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/dock_surface.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/start_page.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/tab_strip.cpp"
@@ -11368,4 +11369,13 @@ target_sources(test_browser_assistant_fixes PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/assistant_heuristic.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/dock_surface.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/start_page.cpp"
+)
+
+# Per-tab page record the browser feeds to the Assistant and Save (review BA-1, BA-14).
+add_host_test(browser_page_store)
+# What browser.cpp hands the Assistant comes from the active tab's record.
+add_test(
+    NAME browser_assistant_context_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-browser-assistant-context-contract.py"
 )

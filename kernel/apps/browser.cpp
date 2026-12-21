@@ -36,6 +36,7 @@
 #include "apps/browser/favicon.h"
 #include "apps/browser/omnibox.h"
 #include "apps/browser/omnibox_classify.h"
+#include "apps/browser/page_source.h"
 #include "apps/browser/priv_exec.h"
 #include "apps/browser/privileged/origin_predicate.h"
 #include "apps/browser/start_page.h"
@@ -79,12 +80,10 @@ using duetos::drivers::video::WindowHandle;
 using duetos::drivers::video::WindowSetContentDraw;
 
 constexpr u32 kUrlCap = 256;
-// Body cap covers the post-strip plain text. 64 KiB is the same
-// budget the v0 single-slot TCP RX buffer carried — keep it for
-// pages with large header / inline-CSS prefixes.
+// Fetch budget for downloads and subresources. 64 KiB is the same
+// budget the v0 single-slot TCP RX buffer carried.
 constexpr u32 kHttpResponseCap = 65536;
 constexpr u32 kHtmlFetchCap = 384u * 1024u;
-constexpr u32 kBodyCap = kHttpResponseCap + 256;
 constexpr u32 kStatusCap = 96;
 // Assistant dock (Phase 2b): the editable query line + the last backend reply.
 constexpr u32 kAssistInputCap = 160;
@@ -122,12 +121,6 @@ struct State
     // edit target.
     char url[kUrlCap];
     u32 url_len;
-
-    // Loaded body (HTML-stripped plain text). Wraps lines on
-    // paint; no pre-wrapped layout to keep the painter simple.
-    char body[kBodyCap];
-    u32 body_len;
-    bool truncated; // true when the response filled the TCP buffer
 
     // Last status line (errors / progress / "OK 200").
     char status[kStatusCap];
@@ -491,6 +484,9 @@ struct TabRuntime
 
 TabRuntime g_tab_runtimes[kMaxTabs];
 
+// Committed URL + source per tab (heap, sized to each page).
+PageStore g_pages(mm::KMalloc, mm::KFree);
+
 u32 ActiveTabHandleId()
 {
     const u32 tid = g_tabs.ActiveTabId();
@@ -564,6 +560,7 @@ TabRuntime* FindOrAllocTabRuntime(u32 tab_id)
 void DestroyTabRuntime(u32 tab_id)
 {
     duetos::web::JsDomContextDestroyForTab(tab_id);
+    g_pages.Drop(tab_id);
     TabRuntime* tr = FindTabRuntime(tab_id);
     if (tr == nullptr)
         return;
@@ -1546,7 +1543,8 @@ void SaveDownload()
         StatusSet("save: no FAT32 volume");
         return;
     }
-    if (g_state.body_len == 0)
+    const PageSource* page = g_pages.Find(ActiveTabHandleId());
+    if (page == nullptr || page->len == 0)
     {
         StatusSet("save: no content to save");
         return;
@@ -1570,7 +1568,7 @@ void SaveDownload()
     path[8] = 'T';
     path[9] = 'M';
     path[10] = '\0';
-    (void)SaveDownloadAs(reinterpret_cast<const u8*>(g_state.body), g_state.body_len, path, g_state.url);
+    (void)SaveDownloadAs(reinterpret_cast<const u8*>(page->bytes), page->len, path, page->url);
 }
 
 // ---------------------------------------------------------------
@@ -4478,9 +4476,6 @@ void DoFetch(const char* url_arg)
     StrCopyCap(url, kUrlCap, url_arg);
     const bool is_history_replay = g_state.history_replay;
     g_state.history_replay = false;
-    g_state.body_len = 0;
-    g_state.body[0] = '\0';
-    g_state.truncated = false;
     g_state.scroll_row = 0;
     g_state.scroll_y = 0;
     g_state.render_ready = false;
@@ -4496,6 +4491,7 @@ void DoFetch(const char* url_arg)
     // a download / error / non-HTML response below may not call RenderPage, and
     // a stale ctx or display list must not survive across a failed navigation.
     const u32 active_tab_id = ActiveTabHandleId();
+    g_pages.SetUrl(active_tab_id, url);
     g_state.page_ctx = nullptr;
     g_state.page_doc = nullptr;
     g_state.page_redirected = false;
@@ -4639,12 +4635,12 @@ void DoFetch(const char* url_arg)
     }
 
     g_state.status_code = code;
-    g_state.truncated = truncated;
     g_state.page_redirected = redirected;
     g_state.page_has_spki = has_spki;
     g_state.page_leaf_spki = leaf_spki;
 
     const char* effective_url = (final_url[0] != '\0') ? final_url : url;
+    g_pages.SetUrl(active_tab_id, effective_url);
     if (redirected && final_url[0] != '\0')
     {
         StrCopyCap(g_state.url, kUrlCap, effective_url);
@@ -4697,8 +4693,8 @@ void DoFetch(const char* url_arg)
         return;
     }
 
-    // Keep the RAW HTML in g_state.body so Save writes the actual page
-    // source, and render the page through the full pipeline (parse ->
+    // Keep the RAW HTML in the tab's page record so Save and the Assistant
+    // read the actual page source, and render the page through the full pipeline (parse ->
     // style -> script -> layout -> display list) for DrawBody to paint.
     //
     // Publish under CompositorLock: RenderPage rewrites g_state's page fields
@@ -4712,13 +4708,8 @@ void DoFetch(const char* url_arg)
     // held, so there is no unlocked gap between the checks and this publish.)
     bool rendered_ok = false;
     {
-        u32 keep = got;
-        if (keep >= kBodyCap)
-            keep = kBodyCap - 1;
-        for (u32 i = 0; i < keep; ++i)
-            g_state.body[i] = static_cast<char>(raw[i]);
-        g_state.body[keep] = '\0';
-        g_state.body_len = keep;
+        if (!g_pages.SetSource(active_tab_id, raw, got, truncated ? fetch_cap / 1024u : 0u))
+            KLOG_WARN_S("apps/browser", "no memory to keep the page source", "url", effective_url);
 
         // Viewport width for layout: the window content width minus the
         // scrollbar gutter; clamped to the canvas width. DrawBody re-lays
@@ -4771,7 +4762,8 @@ bool FetchFaviconPrepareLocked(u32 epoch, const char* page_url, u32* target_idx,
     *target_idx = g_tabs.active;
     g_tabs.ClearTabFavicon(*target_idx);
     char rel_href[kUrlCap] = {};
-    if (g_state.body_len > 0u && FaviconExtractLinkHref(g_state.body, g_state.body_len, rel_href, sizeof(rel_href)))
+    const PageSource* page = g_pages.Find(ActiveTabHandleId());
+    if (page != nullptr && page->len > 0u && FaviconExtractLinkHref(page->bytes, page->len, rel_href, sizeof(rel_href)))
     {
         ResolveUrl(page_url, rel_href, icon_url, icon_cap);
     }
@@ -6187,24 +6179,27 @@ AssistantPageContext BuildAssistantPageContext(AssistantLinkItem* outLinks, u32 
     ctx.fetchInFlight = g_state.fetch_in_flight;
     ctx.lastFetchFailed = g_state.last_fetch_failed;
     ctx.renderReady = g_state.render_ready;
-    ctx.truncated = g_state.truncated;
-    ctx.url = g_state.url;
+    // The tab's committed page, not the URL bar (which may hold half-typed text).
+    const PageSource* page = g_pages.Find(ActiveTabHandleId());
+    const char* url = (page != nullptr) ? page->url : "";
+    ctx.truncated = page != nullptr && page->truncatedKib > 0u;
+    ctx.truncatedKib = (page != nullptr) ? page->truncatedKib : 0u;
+    ctx.url = url;
     ctx.title = (g_tabs.active < g_tabs.count) ? g_tabs.tabs[g_tabs.active].title : "";
     ctx.status = g_state.status;
     ctx.statusCode = g_state.status_code;
-    ctx.isHttps = (g_state.url[0] == 'h' && g_state.url[1] == 't' && g_state.url[2] == 't' && g_state.url[3] == 'p' &&
-                   g_state.url[4] == 's' && g_state.url[5] == ':');
+    ctx.isHttps = url[0] == 'h' && url[1] == 't' && url[2] == 't' && url[3] == 'p' && url[4] == 's' && url[5] == ':';
     ctx.privArmed = PrivShouldRenderArmed();
     ctx.remoteConfigured = AssistantRemoteIsConfigured();
 
-    // CONCURRENCY: DoFetch / RenderPage own g_state.body and g_state.link_rects
+    // CONCURRENCY: DoFetch / RenderPage own the page record and g_state.link_rects
     // while fetch_in_flight is true. Only read them when !fetch_in_flight.
     if (!g_state.fetch_in_flight)
     {
-        if (g_state.body_len > 0U)
+        if (page != nullptr && page->len > 0U)
         {
-            ctx.html = g_state.body;
-            ctx.htmlLen = g_state.body_len;
+            ctx.html = page->bytes;
+            ctx.htmlLen = page->len;
         }
         ctx.linkCount = g_state.link_count;
         if (outLinks != nullptr && linkCap > 0U)
@@ -6602,8 +6597,8 @@ void RenderWelcomePage()
         vw = (cw > sbw) ? cw - sbw : cw;
     }
 
-    StrCopyCap(g_state.body, kBodyCap, kDemoHtml);
-    g_state.body_len = StrLen(g_state.body);
+    g_pages.SetUrl(ActiveTabHandleId(), "duet://welcome");
+    (void)g_pages.SetSource(ActiveTabHandleId(), kDemoHtml, StrLen(kDemoHtml), 0u);
     RenderPage(kDemoHtml, StrLen(kDemoHtml), "duet://welcome", vw, ImagePrewarm::Queue);
     SyncActiveTabFromState("Welcome to DuetOS");
 }
@@ -6632,8 +6627,7 @@ void ShowBlankTab()
     g_state.page_leaf_spki = priv::SpkiPin{};
     g_state.link_count = 0;
     g_state.focus_link = kNoLink;
-    g_state.body_len = 0;
-    g_state.body[0] = '\0';
+    g_pages.Drop(ActiveTabHandleId());
     g_state.status[0] = '\0';
     g_state.status_code = 0;
     g_state.scroll_y = 0;
@@ -7214,17 +7208,10 @@ void HandleUrlEditChar(char c)
         {
             char askQuery[kAssistantInputMax] = {};
             StrCopyCap(askQuery, sizeof(askQuery), g_state.url);
-            // Restore the URL bar to the active tab's real URL (or empty on Start Page).
-            if (g_tabs.active < g_tabs.count && (g_state.render_ready || g_state.last_fetch_failed))
-            {
-                StrCopyCap(g_state.url, kUrlCap, g_tabs.tabs[g_tabs.active].url);
-                g_state.url_len = StrLen(g_state.url);
-            }
-            else
-            {
-                g_state.url[0] = '\0';
-                g_state.url_len = 0U;
-            }
+            // Put the active tab's committed URL back (empty on the Start Page).
+            const PageSource* page = g_pages.Find(ActiveTabHandleId());
+            StrCopyCap(g_state.url, kUrlCap, (page != nullptr) ? page->url : "");
+            g_state.url_len = StrLen(g_state.url);
             u32 bcx = 0, bcy = 0, bcw = 0, bch = 0;
             Rect body{0U, 0U, 800U, 500U};
             if (BrowserClientRect(&bcx, &bcy, &bcw, &bch))
@@ -7285,12 +7272,11 @@ void HandleUrlEditChar(char c)
 // Off-compositor worker thread for RemoteLlm queries so DNS/TLS never blocks
 // the compositor lock. Remote replies are strictly passive text — they NEVER
 // trigger browser navigation ("navigate:<url>" is local-heuristic-only).
-constexpr u32 kAssistRemotePromptCap = 640U;
+constexpr u32 kAssistRemotePromptCap = 1024U; // question first, then the opted-in page block
 
 struct AssistantJob
 {
     char remotePrompt[kAssistRemotePromptCap];
-    char rawUserMsg[kAssistantInputMax];
     u32 epoch;
 };
 
@@ -7299,14 +7285,11 @@ void AssistantWorker(void* arg_v)
     AssistantJob* job = static_cast<AssistantJob*>(arg_v);
     char reply[kAssistantMsgTextCap] = {};
     const bool usedRemote = AssistantRemoteQuery(job->remotePrompt, reply, sizeof(reply));
-    if (!usedRemote)
-    {
-        AssistantRespond(job->rawUserMsg, reply, sizeof(reply));
-    }
     duetos::drivers::video::CompositorLock();
     if (FetchEpochCurrentLocked(job->epoch))
     {
-        g_assist_session.CommitRemoteReply(reply, usedRemote);
+        // nullptr: the session shows the on-device answer it prepared at submit.
+        g_assist_session.CommitRemoteReply(usedRemote ? reply : nullptr, usedRemote);
         g_state.assistant_in_flight = false;
     }
     else
@@ -7323,12 +7306,6 @@ void SubmitAssistantAction(const char* promptOrNull)
 {
     if (g_state.assistant_in_flight || g_assist_session.inFlight)
         return;
-
-    char rawCopy[kAssistantInputMax] = {};
-    if (promptOrNull != nullptr)
-        StrCopyCap(rawCopy, sizeof(rawCopy), promptOrNull);
-    else
-        StrCopyCap(rawCopy, sizeof(rawCopy), g_assist_session.input);
 
     AssistantLinkItem links[kAssistantMaxPageLinks];
     const AssistantPageContext ctx = BuildAssistantPageContext(links, kAssistantMaxPageLinks);
@@ -7380,7 +7357,6 @@ void SubmitAssistantAction(const char* promptOrNull)
             return;
         }
         StrCopyCap(job->remotePrompt, sizeof(job->remotePrompt), remotePrompt);
-        StrCopyCap(job->rawUserMsg, sizeof(job->rawUserMsg), rawCopy);
         job->epoch = g_reset_epoch;
         g_state.assistant_in_flight = true;
         if (sched::SchedCreate(AssistantWorker, job, "browser-assist") == nullptr)
@@ -7802,8 +7778,6 @@ void BrowserInit(WindowHandle handle)
     g_state.mode = Mode::View;
     g_state.url[0] = '\0';
     g_state.url_len = 0;
-    g_state.body[0] = '\0';
-    g_state.body_len = 0;
     g_state.status[0] = '\0';
     g_state.status_code = 0;
     g_state.scroll_row = 0;
@@ -9075,8 +9049,6 @@ void BrowserRenderSelfTest()
         g_state.render_ready = false;
         g_state.render_dl = nullptr;
         g_state.render_total_h = 0;
-        g_state.body_len = 0;
-        g_state.body[0] = '\0';
         g_state.page_ctx = nullptr;
         g_state.page_doc = nullptr;
         g_state.link_count = 0;
@@ -9389,8 +9361,6 @@ restore:
     g_state.render_total_h = 0;
     g_state.link_count = 0;
     g_state.focus_link = kNoLink;
-    g_state.body_len = 0;
-    g_state.body[0] = '\0';
     g_state.page_ctx = nullptr;
     g_state.page_doc = nullptr;
     g_images.count = 0;
@@ -9628,8 +9598,6 @@ restore:
     g_state.render_total_h = 0;
     g_state.link_count = 0;
     g_state.focus_link = kNoLink;
-    g_state.body_len = 0;
-    g_state.body[0] = '\0';
     g_state.page_ctx = nullptr;
     g_state.page_doc = nullptr;
     g_images.count = 0;
@@ -10215,10 +10183,9 @@ void CompleteDeferredLogoutTeardownLocked()
     g_state.history_idx = 0;
     ScrubBytes(g_images.page_url, sizeof(g_images.page_url));
     ShowBlankTab();
+    g_pages.Clear();
     ScrubBytes(g_state.url, sizeof(g_state.url));
     g_state.url_len = 0;
-    ScrubBytes(g_state.body, sizeof(g_state.body));
-    g_state.body_len = 0;
     ScrubBytes(g_state.status, sizeof(g_state.status));
     g_state.status_code = 0;
     ScrubBytes(g_state.link_rects, sizeof(g_state.link_rects));
@@ -10247,6 +10214,9 @@ void BrowserResetForLogout()
     ++g_reset_epoch;
     ImageFetchCancelLocked();
     CancelPendingDownloadLocked();
+
+    // Drop every tab's page source and address immediately.
+    g_pages.Clear();
 
     // Scrub download history immediately (dual:s02:4+2).
     ScrubBytes(&g_downloads, sizeof(g_downloads));

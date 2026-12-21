@@ -6,6 +6,7 @@
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/scrollbar.h"
+#include "util/utf8.h"
 
 namespace duetos::apps::browser
 {
@@ -86,17 +87,23 @@ void DrawSliceText(u32 x, u32 y, const char* s, u32 len, u32 maxChars, u32 fg, u
     {
         return;
     }
-    char buf[96];
-    u32 cap = (maxChars < static_cast<u32>(sizeof(buf) - 1u)) ? maxChars : static_cast<u32>(sizeof(buf) - 1u);
-    if (len < cap)
+    // `maxChars` counts glyph cells (code points); only whole ones are copied.
+    char buf[384];
+    u32 n = 0u;
+    for (u32 cells = 0u; n < len && cells < maxChars; ++cells)
     {
-        cap = len;
+        u32 used = 1u;
+        (void)duetos::util::Utf8DecodeNext(s + n, len - n, &used);
+        if (n + used + 1u > static_cast<u32>(sizeof(buf)))
+        {
+            break;
+        }
+        for (u32 i = 0u; i < used; ++i, ++n)
+        {
+            buf[n] = s[n];
+        }
     }
-    for (u32 i = 0u; i < cap; ++i)
-    {
-        buf[i] = s[i];
-    }
-    buf[cap] = '\0';
+    buf[n] = '\0';
     FramebufferDrawString(x, y, buf, fg, bg);
 }
 
@@ -315,23 +322,27 @@ void PaintAssistantDockSurface(const DockSurface& dock, AssistantSession& sessio
     {
         AssistantVisualLine lines[kAssistantMaxVisualLines];
         u32 maxCols = AssistantMaxCharsPerLine(surf, /*hasOverflow=*/false);
-        u32 totalLines = session.BuildVisualLines(maxCols, lines, kAssistantMaxVisualLines);
+        u32 totalLines = session.BuildVisualLines(maxCols, nullptr, 0u);
         const bool hasOverflow = (totalLines > visLines);
         if (hasOverflow)
         {
             maxCols = AssistantMaxCharsPerLine(surf, /*hasOverflow=*/true);
-            totalLines = session.BuildVisualLines(maxCols, lines, kAssistantMaxVisualLines);
+            totalLines = session.BuildVisualLines(maxCols, nullptr, 0u);
         }
-        const u32 clampedTotal = (totalLines < kAssistantMaxVisualLines) ? totalLines : kAssistantMaxVisualLines;
-        const u32 firstLine = session.ClampScroll(clampedTotal, visLines);
+        // Scroll over the whole transcript, then lay out the window in view.
+        const u32 shownLines = (visLines < kAssistantMaxVisualLines) ? visLines : kAssistantMaxVisualLines;
+        const u32 firstLine = session.ClampScroll(totalLines, shownLines);
+        (void)session.BuildVisualLines(maxCols, lines, shownLines, firstLine);
+        const u32 inView = (totalLines > firstLine) ? (totalLines - firstLine) : 0u;
+        const u32 rows = (inView < shownLines) ? inView : shownLines;
         const Rect sb = AssistantScrollbarRect(surf, hasOverflow);
         const u32 bubbleAreaW = (sb.w > 0u && tr.w > sb.w + 4u) ? (tr.w - sb.w - 4u) : tr.w;
 
         // Group contiguous visible rows belonging to the same message into clean rounded bubble cards.
         u32 vr = 0u;
-        while (vr < visLines && (firstLine + vr) < clampedTotal)
+        while (vr < rows)
         {
-            const AssistantVisualLine& startVl = lines[firstLine + vr];
+            const AssistantVisualLine& startVl = lines[vr];
             if (startVl.isHeader == 2u)
             {
                 ++vr;
@@ -339,9 +350,9 @@ void PaintAssistantDockSurface(const DockSurface& dock, AssistantSession& sessio
             }
             const u8 msgIdx = startVl.msgIndex;
             u32 span = 1u;
-            while ((vr + span) < visLines && (firstLine + vr + span) < clampedTotal)
+            while ((vr + span) < rows)
             {
-                const AssistantVisualLine& nextVl = lines[firstLine + vr + span];
+                const AssistantVisualLine& nextVl = lines[vr + span];
                 if (nextVl.isHeader == 2u || nextVl.msgIndex != msgIdx)
                 {
                     break;
@@ -372,7 +383,7 @@ void PaintAssistantDockSurface(const DockSurface& dock, AssistantSession& sessio
 
             for (u32 k = 0u; k < span; ++k)
             {
-                const AssistantVisualLine& vl = lines[firstLine + vr + k];
+                const AssistantVisualLine& vl = lines[vr + k];
                 const u32 rowY = by + k * kAssistantLineH + 2u;
                 const u32 textX = bx + (isUser ? 7u : 8u);
                 const u32 rowMaxChars = (bw > 14u) ? ((bw - 14u) / 8u) : 0u;
@@ -412,7 +423,7 @@ void PaintAssistantDockSurface(const DockSurface& dock, AssistantSession& sessio
 
         if (sb.w > 0u && sb.h > 0u)
         {
-            ScrollbarPaint(sb.x, sb.y, sb.w, sb.h, ScrollbarState{clampedTotal, visLines, firstLine});
+            ScrollbarPaint(sb.x, sb.y, sb.w, sb.h, ScrollbarState{totalLines, shownLines, firstLine});
         }
     }
 
@@ -455,7 +466,8 @@ void PaintAssistantDockSurface(const DockSurface& dock, AssistantSession& sessio
             }
             else if (maxChars > 0u)
             {
-                DrawClippedText(textX, textY, "Click to ask locally...", maxChars, pal.ink_dim, pal.prompt_bg);
+                DrawClippedText(textX, textY, ctx.remoteConfigured ? "Click to ask..." : "Click to ask locally...",
+                                maxChars, pal.ink_dim, pal.prompt_bg);
             }
         }
         else if (maxChars > 0u)
@@ -520,7 +532,8 @@ void PaintStartPage(const StartPage& page, const Rect& content, const tokens::Br
     FramebufferDrawString(wm.x + 50u, wm.y + 8u, "DuetOS", pal.ink_bright, pal.canvas);
     if (content.w >= 300u && content.h >= 280u)
     {
-        static constexpr char kSub[] = "Private Browser  *  On-Device Assistant";
+        const char* kSub = AssistantRemoteIsConfigured() ? "Private Browser  *  Remote Assistant"
+                                                         : "Private Browser  *  On-Device Assistant";
         const u32 subPx = StrLenLocal(kSub) * 8u;
         const u32 subX = content.x + ((content.w > subPx) ? ((content.w - subPx) / 2u) : 4u);
         FramebufferDrawString(subX, wm.y + 24u, kSub, pal.ink_dim, pal.canvas);

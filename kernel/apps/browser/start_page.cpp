@@ -1,5 +1,6 @@
 #include "apps/browser/start_page.h"
 
+#include "apps/browser/omnibox_classify.h"
 #include "apps/browser/tokens.h"
 
 namespace duetos::apps::browser
@@ -31,8 +32,8 @@ void AddTile(StartPage& p, const char* label, const char* url, u32 accent)
 void StartPage::InitDefault()
 {
     tileCount = 0;
-    AddTile(*this, "Home", "https://example.com", tokens::kAccentTeal);
-    AddTile(*this, "Docs", "https://lite.duckduckgo.com/lite/", tokens::kAccentAmber);
+    AddTile(*this, "Home", "duet://welcome", tokens::kAccentTeal);
+    AddTile(*this, "Docs", kBrowserDocsUrl, tokens::kAccentAmber);
     AddTile(*this, "GitHub", "https://github.com/Krilliac/DuetOS", 0x005B8DEF);
     AddTile(*this, "Wiki", "https://en.wikipedia.org/wiki/Main_Page", 0x002F9E78);
     AddTile(*this, "+ Pin", "", tokens::kInkDim);
@@ -126,7 +127,7 @@ const char* StartPage::QuickChipLabel(u32 i)
     static constexpr const char* kLabels[kStartQuickChipCount] = {
         "Shortcuts",
         "Commands",
-        "0xFF / Math",
+        "Math / Hex",
         "Welcome",
     };
     return (i < kStartQuickChipCount) ? kLabels[i] : "";

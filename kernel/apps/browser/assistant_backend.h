@@ -15,6 +15,9 @@
  *      hex/bin/oct/dec base & IEC byte/unit conversions, accurate DuetOS
  *      shortcut & shell-command help, and smart URL/search navigation intents.
  *      Never fabricates internet answers; clearly reports on-device mode.
+ *      What leaves the machine when a remote model is configured is the question
+ *      only; a line starting `@page ` also sends the page's title, address
+ *      (without userinfo, query or fragment) and an excerpt.
  *   2. RemoteLlm (`assistant_remote.cpp`): reads its API key and HTTPS endpoint
  *      from DuetOS's sealed `DuetSecretsFile` envelope (`security/persistence.h`),
  *      holds the live key in an RAII-wiped `AssistantApiKeyBuffer` scrubbed via
@@ -37,6 +40,8 @@ inline constexpr duetos::u32 kAssistantMsgTextCap = 640;
 inline constexpr duetos::u32 kAssistantMaxMessages = 10;
 inline constexpr duetos::u32 kAssistantHistoryCap = 8;
 inline constexpr duetos::u32 kAssistantMaxVisualLines = 144;
+// `BuildVisualLines` firstLine value that selects the newest lines.
+inline constexpr duetos::u32 kAssistantLinesTail = 0xFFFFFFFFu;
 inline constexpr duetos::u32 kAssistantMaxPageLinks = 16;
 
 // Logical keycodes matching `drivers/input/ps2kbd.h` (verified via static_assert
@@ -114,6 +119,7 @@ struct AssistantPageContext
     bool lastFetchFailed = false;
     bool renderReady = false;
     bool truncated = false;
+    duetos::u32 truncatedKib = 0; // download limit that cut the page; 0 = unknown
     bool isHttps = false;
     bool privArmed = false;
     bool remoteConfigured = false;
@@ -131,11 +137,13 @@ bool AssistantRespond(const char* userMsg, char* out, duetos::u32 cap);
 // shortcuts & shell commands, and emits `navigate:<url>` for open/search intents.
 bool AssistantRespondWithContext(const char* userMsg, const AssistantPageContext& ctx, char* out, duetos::u32 cap);
 
-// True if `userMsg` should always execute locally (navigation, clear, shortcuts,
-// commands, or exact math/base/unit conversion) even when RemoteLlm is configured.
+// True if `userMsg` should always execute locally (navigation, clear, page
+// commands, shortcuts, or exact math/base/unit conversion) even when RemoteLlm
+// is configured. Never true for an "@page " line.
 bool AssistantIsDeterministicLocalIntent(const char* userMsg);
 
-// Build a compact page-grounded prompt for RemoteLlm when configured.
+// Build the RemoteLlm prompt: the question, and the page block only when
+// `userMsg` starts "@page " and a loaded web page is showing.
 void AssistantBuildRemotePromptWithContext(const char* userMsg, const AssistantPageContext& ctx, char* outPrompt,
                                            duetos::u32 cap);
 
@@ -200,6 +208,11 @@ struct AssistantSession
     bool autoScrollBottom = true;
     bool inFlight = false;
 
+    // While a remote request is in flight: the on-device answer to it, computed
+    // from the context at submit time and shown if the remote model fails. Holds
+    // page text, so Reset/Scrub wipe it.
+    char remoteFallback[kAssistantMsgTextCap] = {};
+
     void EnsureWelcome();
     void ResetConversation();
     void Scrub();
@@ -217,9 +230,11 @@ struct AssistantSession
     void AppendMessage(AssistantMsgRole role, const char* text);
     void CommitRemoteReply(const char* replyText, bool fromRemote);
 
-    // Word-wrap all messages into `outLines` (up to `maxLines`) for `maxCols` glyphs/line.
-    // Returns total visual lines produced.
-    duetos::u32 BuildVisualLines(duetos::u32 maxCols, AssistantVisualLine* outLines, duetos::u32 maxLines) const;
+    // Word-wrap all messages for `maxCols` code points per line and return the
+    // total line count. `outLines` (may be null) receives up to `maxLines` lines
+    // starting at `firstLine`; the default keeps the newest ones.
+    duetos::u32 BuildVisualLines(duetos::u32 maxCols, AssistantVisualLine* outLines, duetos::u32 maxLines,
+                                 duetos::u32 firstLine = kAssistantLinesTail) const;
     duetos::u32 ClampScroll(duetos::u32 totalLines, duetos::u32 visibleLines);
     void ScrollByLines(duetos::i32 deltaLines);
 

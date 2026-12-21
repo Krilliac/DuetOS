@@ -24,8 +24,10 @@
 #include "web/js_dom.h"
 #include "web/png.h"
 
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace duetos_host_test
 {
@@ -1323,20 +1325,36 @@ void TestAssistantGroundedEngineAndSession()
     EXPECT_FALSE(::duetos_host_test::StrContains(out, "secretToken"));
     EXPECT_FALSE(::duetos_host_test::StrContains(out, "hidden comment"));
 
-    // Non-NUL-terminated HTML slice safety under ASan.
-    char exactBuf[64];
+    // The page slice is not NUL-terminated: bytes past htmlLen are never read.
     const char* rawFrag = "<h1>Exact</h1><p>Bounded slice</p>TRAILING_GARBAGE_SECRET";
-    const u32 exactLen = 34u; // excludes TRAILING_GARBAGE_SECRET
-    for (u32 i = 0u; i < exactLen; ++i)
-    {
-        exactBuf[i] = rawFrag[i];
-    }
     AssistantPageContext sliceCtx = ctx;
-    sliceCtx.html = exactBuf;
-    sliceCtx.htmlLen = exactLen;
+    sliceCtx.html = rawFrag;
+    sliceCtx.htmlLen = 34u; // excludes TRAILING_GARBAGE_SECRET
     EXPECT_TRUE(AssistantRespondWithContext("summarize", sliceCtx, out, sizeof(out)));
     EXPECT_TRUE(::duetos_host_test::StrContains(out, "Bounded slice"));
     EXPECT_FALSE(::duetos_host_test::StrContains(out, "GARBAGE"));
+
+    // Every prefix of a page, in a heap block of exactly that size, so ASan
+    // traps a single byte read past the slice: cuts inside tags, attributes,
+    // entities, comments, raw-text elements and UTF-8 sequences.
+    const char* hostile = "<title>T &amp; U</title><!-- c --><script>a<b</script><style>x{}</style>"
+                          "<template><svg/><textarea></template></textarea></template><h2>H &#x41;&#66;</h2>"
+                          "<a href='?q=1&amp;r=2#f' title=\"a>b\">\xD0\x98 \xE6\x97\xA5 \xF0\x9F\x98\x80</a>"
+                          "<!doctype x></ x><? pi ?><p>1 < 2 &nbsp; &bogus; &</p>";
+    const u32 hostileLen = ::duetos_host_test::StrLen32(hostile);
+    for (u32 n = 1u; n <= hostileLen; ++n)
+    {
+        char* exact = new char[n];
+        std::memcpy(exact, hostile, n);
+        sliceCtx.html = exact;
+        sliceCtx.htmlLen = n;
+        (void)AssistantRespondWithContext("summarize", sliceCtx, out, sizeof(out));
+        (void)AssistantRespondWithContext("list links", sliceCtx, out, sizeof(out));
+        (void)AssistantRespondWithContext("headings", sliceCtx, out, sizeof(out));
+        char slicePrompt[512] = {};
+        AssistantBuildRemotePromptWithContext("@page q", sliceCtx, slicePrompt, sizeof(slicePrompt));
+        delete[] exact;
+    }
 
     // Link & heading extraction.
     EXPECT_TRUE(AssistantRespondWithContext("list links", ctx, out, sizeof(out)));
@@ -1400,12 +1418,16 @@ void TestAssistantGroundedEngineAndSession()
     EXPECT_TRUE(AssistantRespondWithContext("shell commands", ctx, out, sizeof(out)));
     EXPECT_TRUE(::duetos_host_test::StrContains(out, "peexec"));
     EXPECT_TRUE(AssistantRespondWithContext("open docs", ctx, out, sizeof(out)));
-    EXPECT_STREQ(out, "navigate:https://lite.duckduckgo.com/lite/");
+    EXPECT_STREQ(out, "navigate:https://github.com/Krilliac/DuetOS/blob/main/wiki/Home.md");
     EXPECT_TRUE(AssistantRespondWithContext("search rust os", ctx, out, sizeof(out)));
     EXPECT_STREQ(out, "navigate:https://duckduckgo.com/html/?q=rust+os");
 
     char groundedRemote[512] = {};
+    // The question alone leaves the machine unless the line asks for the page.
     AssistantBuildRemotePromptWithContext("what does this page teach?", ctx, groundedRemote, sizeof(groundedRemote));
+    EXPECT_STREQ(groundedRemote, "User: what does this page teach?");
+    AssistantBuildRemotePromptWithContext("@page what does this page teach?", ctx, groundedRemote,
+                                          sizeof(groundedRemote));
     EXPECT_TRUE(::duetos_host_test::StrContains(groundedRemote, "DuetOS & Architecture"));
     EXPECT_TRUE(::duetos_host_test::StrContains(groundedRemote, "User: what does this page teach?"));
 
@@ -1472,7 +1494,37 @@ void TestAssistantGroundedEngineAndSession()
     EXPECT_TRUE(sess.autoScrollBottom);
 
     // Logout scrub wipes every byte of transcript, input, draft, and prompt history.
+    // Fill every one of them first, including the answer held for a remote request.
+    ctx.remoteConfigured = true;
+    EXPECT_EQ(static_cast<u32>(sess.SubmitPrompt("what does this page teach?", ctx, navUrl, sizeof(navUrl),
+                                                 remotePrompt, sizeof(remotePrompt))),
+              static_cast<u32>(AssistantSubmitKind::DispatchRemote));
+    // Up saves the half-typed line as the draft and shows the last prompt.
+    sess.SetInput("typed but not sent");
+    EXPECT_TRUE(sess.FeedKey(kAssistKeyArrowUp));
+    EXPECT_TRUE(sess.input[0] != '\0');
+    EXPECT_TRUE(sess.draft[0] != '\0');
+    EXPECT_TRUE(sess.remoteFallback[0] != '\0');
+    EXPECT_TRUE(sess.messages[1].text[0] != '\0');
     sess.Scrub();
+    const auto allZero = [](const void* p, std::size_t n)
+    {
+        const auto* bytes = static_cast<const unsigned char*>(p);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            if (bytes[i] != 0u)
+                return false;
+        }
+        return true;
+    };
+    for (const AssistantMessage& m : sess.messages)
+    {
+        EXPECT_TRUE(allZero(m.text, sizeof(m.text)));
+    }
+    EXPECT_TRUE(allZero(sess.input, sizeof(sess.input)));
+    EXPECT_TRUE(allZero(sess.draft, sizeof(sess.draft)));
+    EXPECT_TRUE(allZero(sess.history, sizeof(sess.history)));
+    EXPECT_TRUE(allZero(sess.remoteFallback, sizeof(sess.remoteFallback)));
     EXPECT_EQ(sess.messageCount, 0u);
     EXPECT_EQ(sess.historyCount, 0u);
     EXPECT_EQ(sess.inputLen, 0u);
