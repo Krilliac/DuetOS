@@ -750,6 +750,10 @@ syscall routing shows up immediately.
   handles. `WaitForSingleObject(NULL)` fails; file, console, pipe, job, IOCP,
   other-process thread and pseudo handles still report signaled at once
   (`// GAP:` in `kernel32_sync.c`).
+- Process exit: x64 `ExitProcess`, `exit`, `_exit`, `abort`, `terminate` and
+  msvcrt `_amsg_exit` end every thread and set the process exit code
+  (`SYS_PROCESS_TERMINATE` on self); `ExitThread` / `_endthread` still end one
+  thread. PE32 `ExitProcess` and CRT exits still end only the calling thread.
 - IPC: anonymous pipes (`CreatePipe`) + named pipes
   (`CreateNamedPipeA/W`, `CreateFileA/W` against `\\.\pipe\NAME`,
   `ConnectNamedPipe`, `DisconnectNamedPipe`, `WaitNamedPipeA/W`)

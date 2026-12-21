@@ -3460,10 +3460,12 @@ __declspec(dllexport) int _getpid(void)
 
 __declspec(dllexport) void _amsg_exit(int rterrnum)
 {
+    /* SYS_PROCESS_TERMINATE on the current process: a runtime error ends
+     * every thread, not only this one. */
     long long discard;
     __asm__ volatile("int $0x80"
                      : "=a"(discard)
-                     : "a"((long long)0) /* SYS_EXIT */, "D"((long long)rterrnum)
+                     : "a"((long long)145), "D"((long long)-1), "S"((long long)rterrnum)
                      : "memory");
     for (;;)
     {

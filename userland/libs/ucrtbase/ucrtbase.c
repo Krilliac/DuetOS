@@ -119,16 +119,24 @@ __declspec(dllexport) void _aligned_free(void* ptr)
  * Terminators (noreturn)
  * ------------------------------------------------------------------ */
 
+#ifndef DUETOS_UCRTBASE_HOST_TEST
+/* SYS_PROCESS_TERMINATE on the current process: ends every thread and makes
+ * `code` the process exit code. SYS_EXIT would end only the calling thread. */
+static UCRT_NORETURN void ucrt_sys_process_exit(unsigned int code)
+{
+    __asm__ volatile("int $0x80" : : "a"((long long)145), "D"((long long)-1), "S"((long long)code) : "memory");
+    DUET_USER_TRAP_UNREACHABLE();
+}
+#endif /* !DUETOS_UCRTBASE_HOST_TEST */
+
 __declspec(dllexport) UCRT_NORETURN void exit(int code)
 {
-    __asm__ volatile("int $0x80" : : "a"((long)0) /* SYS_EXIT */, "D"((long)code));
-    DUET_USER_TRAP_UNREACHABLE();
+    ucrt_sys_process_exit((unsigned int)code);
 }
 
 __declspec(dllexport) UCRT_NORETURN void _exit(int code)
 {
-    __asm__ volatile("int $0x80" : : "a"((long)0) /* SYS_EXIT */, "D"((long)code));
-    DUET_USER_TRAP_UNREACHABLE();
+    ucrt_sys_process_exit((unsigned int)code);
 }
 
 /* ------------------------------------------------------------------
@@ -501,8 +509,7 @@ __declspec(dllexport) atoi_ulong strtoul(const char* s, char** endptr, int base)
 __declspec(dllexport) UCRT_NORETURN void terminate(void)
 {
     /* MSVC's convention: exit code 3 after abort-signal. */
-    __asm__ volatile("int $0x80" : : "a"((long long)0) /* SYS_EXIT */, "D"((long long)3));
-    DUET_USER_TRAP_UNREACHABLE();
+    ucrt_sys_process_exit(3u);
 }
 
 __declspec(dllexport) UCRT_NORETURN void _invalid_parameter_noinfo_noreturn(void)
@@ -5237,8 +5244,7 @@ __declspec(dllexport) float fmaf(float x, float y, float z)
 
 __declspec(dllexport) UCRT_NORETURN void abort(void)
 {
-    __asm__ volatile("int $0x80" : : "a"((long long)0) /* SYS_EXIT */, "D"((long long)3));
-    DUET_USER_TRAP_UNREACHABLE();
+    ucrt_sys_process_exit(3u);
 }
 
 __declspec(dllexport) _ucrt_wchar_t* _wgetenv(const _ucrt_wchar_t* name)

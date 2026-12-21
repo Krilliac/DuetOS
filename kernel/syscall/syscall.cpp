@@ -1684,6 +1684,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
             // dropped: the outer cancellation boundary exits this task, and
             // any error path through "failed to kill a sibling"
             // would have no caller left to receive it.
+            // Same "exit rc" line as SYS_EXIT: ExitProcess and the CRT exit
+            // calls arrive here, and boot smokes assert on it.
+            LogWithValue(LogLevel::Info, "sys", "exit rc", exit_code);
             sched::SchedRequestCurrentExit(sched::KillReason::ExplicitExit, exit_code);
             (void)sched::SchedKillByProcess(caller, exit_code);
             frame->rax = kStatusSuccess;
