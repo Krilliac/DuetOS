@@ -116,8 +116,44 @@ static void test_token_facades_fail_closed(void)
     W2A_EXPECT(dp_ntdll_impersonate_anon((void*)1) == 0xC0000002u);
 }
 
+extern unsigned long NtQueryObject(void* h, unsigned long info_class, void* info, unsigned long len,
+                                   unsigned long* ret_len);
+
+/* 1 if ObjectTypeInformation succeeds on `handle` and names `want`. */
+static int query_type_is(unsigned long long handle, const char* want)
+{
+    unsigned char buf[64];
+    unsigned long len = 0;
+    memset(buf, 0, sizeof(buf));
+    if (NtQueryObject((void*)handle, 2u, buf, sizeof(buf), &len) != 0)
+        return 0;
+    const unsigned short* name = (const unsigned short*)(buf + 16);
+    size_t i = 0;
+    for (; want[i] != '\0'; ++i)
+    {
+        if (name[i] != (unsigned char)want[i])
+            return 0;
+    }
+    return name[i] == 0;
+}
+
+/* The process and foreign-thread tables hold 32 rows each. */
+static void test_query_object_covers_every_handle_row(void)
+{
+    const unsigned long long gen = 3ULL << 12;
+    W2A_EXPECT(query_type_is(gen | 0x700ULL, "Process"));
+    W2A_EXPECT(query_type_is(gen | 0x708ULL, "Process"));
+    W2A_EXPECT(query_type_is(gen | 0x71FULL, "Process"));
+    W2A_EXPECT(!query_type_is(gen | 0x720ULL, "Process"));
+    W2A_EXPECT(query_type_is(0x800ULL, "Thread"));
+    W2A_EXPECT(query_type_is(0x808ULL, "Thread"));
+    W2A_EXPECT(query_type_is(0x81FULL, "Thread"));
+    W2A_EXPECT(!query_type_is(0x820ULL, "Thread"));
+}
+
 int main(void)
 {
+    test_query_object_covers_every_handle_row();
     test_nt_delete_file_validation();
     test_token_facades_fail_closed();
     return w2a_finish("dp_win32_ntdll");

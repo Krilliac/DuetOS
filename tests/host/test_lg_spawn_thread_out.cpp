@@ -5,13 +5,18 @@
 // handle it was never told about. The publish step now releases the row and
 // reports failure.
 //
-// PublishSpawnThreadOut is extracted verbatim from spawn_syscall.cpp
-// (host_kernel_function) and runs against a real Process and a fake user
-// copy.
+// PublishSpawnThreadOut and PrepareChildStdio are extracted verbatim from
+// spawn_syscall.cpp (host_kernel_function) and run against a real Process
+// and a fake user copy. A suspended child can only be started through
+// hThread, so its row is reserved before the child is published.
 
 #include "host_test_helper.h"
 
+#include "fs/file_route.h"
+#include "mm/address_space.h"
 #include "proc/process.h"
+#include "proc/spawn.h"
+#include "subsystems/win32/proc_env.h"
 #include "sync/spinlock.h"
 
 #include <cstring>
@@ -63,6 +68,42 @@ IrqFlags SpinLockAcquire(SpinLock&)
 void SpinLockRelease(SpinLock&, IrqFlags) {}
 } // namespace duetos::sync
 
+namespace
+{
+int g_installs = 0;
+}
+
+namespace duetos::core
+{
+void ProcessRetain(Process*) {}
+void ProcessRelease(Process*) {}
+u64 ProcessInstallWin32ProcessHandle(Process*, Process*, bool)
+{
+    ++g_installs;
+    return 0x1700;
+}
+bool SpawnAttachPipeStdio(Process*, const SpawnStdioPipeConfig&)
+{
+    return true;
+}
+} // namespace duetos::core
+
+namespace duetos::fs::routing
+{
+u64 CloseForProcess(core::Process*, u64)
+{
+    return 0;
+}
+} // namespace duetos::fs::routing
+
+namespace duetos::mm
+{
+bool AddressSpaceWriteUserMemory(AddressSpace*, u64, const void*, u64)
+{
+    return true;
+}
+} // namespace duetos::mm
+
 namespace duetos::subsystems::win32
 {
 namespace
@@ -73,8 +114,53 @@ struct ProcessSpawnThreadOut
     u64 thread_id;
 };
 
+struct BorrowedParentStdio
+{
+    core::SpawnStdioPipeConfig pipe_cfg{};
+    u64 file_handles[3]{};
+    bool has_pipe_stream = false;
+    bool has_file_stream = false;
+};
+
+struct SpawnStdioPrepareContext
+{
+    core::Process* parent = nullptr;
+    const BorrowedParentStdio* stdio = nullptr;
+    bool have_bundle = false;
+    bool start_suspended = false;
+    bool want_process_handle = false;
+    bool want_thread_row = false;
+    const char* cwd = nullptr;
+    u64 process_handle = 0;
+    u64 thread_row = core::Process::kWin32ForeignThreadCap;
+};
+
+u64 InheritOneStdHandle(core::Process*, core::Process*, u64)
+{
+    return 0;
+}
+
+#include "lg_reserve_spawn_thread_row.inc"
+#include "lg_prepare_child_stdio.inc"
 #include "lg_publish_spawn_thread_out.inc"
 } // namespace
+
+SpawnStdioPrepareContext g_context;
+
+bool PrepareForTest(core::Process* parent, core::Process* child, bool suspended)
+{
+    g_context = SpawnStdioPrepareContext{};
+    g_context.parent = parent;
+    g_context.start_suspended = suspended;
+    g_context.want_process_handle = true;
+    g_context.want_thread_row = suspended;
+    return PrepareChildStdio(child, &g_context);
+}
+
+u64 PreparedThreadRow()
+{
+    return g_context.thread_row;
+}
 
 bool PublishForTest(core::Process* p, u64 tid, u64 user, const u64* process_handle = nullptr)
 {
@@ -84,7 +170,10 @@ bool PublishForTest(core::Process* p, u64 tid, u64 user, const u64* process_hand
 
 int main()
 {
+    using duetos::subsystems::win32::PreparedThreadRow;
+    using duetos::subsystems::win32::PrepareForTest;
     using duetos::subsystems::win32::PublishForTest;
+    static core::Process child{};
 
     // Success: a row is claimed and {handle, tid} reaches the caller.
     Reset();
@@ -142,6 +231,25 @@ int main()
     EXPECT_TRUE(!PublishForTest(&g_proc, 501, 0, &proc_handle));
     EXPECT_EQ(UsedRows(), 0u);
     EXPECT_TRUE(!g_proc.win32_foreign_threads[0].spawned_child);
+
+    // Suspended spawn with every row taken: the prepare step refuses, so the
+    // child is never published (it could never be resumed).
+    Reset();
+    for (u64 i = 0; i < core::Process::kWin32ForeignThreadCap; ++i)
+        EXPECT_TRUE(PublishForTest(&g_proc, 600 + i, kGoodUser));
+    g_installs = 0;
+    EXPECT_TRUE(!PrepareForTest(&g_proc, &child, true));
+    EXPECT_EQ(g_installs, 0);
+    // A running child needs no thread row to make progress.
+    EXPECT_TRUE(PrepareForTest(&g_proc, &child, false));
+
+    // Suspended spawn with room: the row is held before publication.
+    Reset();
+    EXPECT_TRUE(PrepareForTest(&g_proc, &child, true));
+    EXPECT_EQ(PreparedThreadRow(), 0u);
+    EXPECT_EQ(UsedRows(), 1u);
+    EXPECT_TRUE(g_proc.win32_foreign_threads[0].spawned_child);
+    EXPECT_EQ(g_proc.win32_foreign_threads[0].tid, 0u);
 
     return ::duetos_host_test::finish_main("lg_spawn_thread_out");
 }

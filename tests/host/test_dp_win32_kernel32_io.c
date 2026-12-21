@@ -279,8 +279,10 @@ long long syscall_get_tid(void)
 {
     return 200LL;
 }
+static int g_nt_close_calls = 0;
 NTSTATUS NtClose(HANDLE h)
 {
+    ++g_nt_close_calls;
     int s = ih_slot((long long)h);
     if (s >= 0)
         g_ihandles[s].open = 0;
@@ -478,8 +480,38 @@ static void test_open_process_and_thread_fail_closed(void)
     W2A_EXPECT(g_thr_open_calls == 1 && g_w2a_last_error == 5u);
 }
 
+/* A process handle has one kernel row. DuplicateHandle hands back the same
+ * value, so the row must stay open until the last alias is closed. */
+static void test_duplicated_process_handle_survives_one_close(void)
+{
+    reset_io_vfs();
+    const HANDLE process = (HANDLE)((5ULL << 12) | 0x709ULL);
+    HANDLE dup = (HANDLE)0;
+    g_nt_close_calls = 0;
+    W2A_EXPECT(DuplicateHandle((HANDLE)-1, process, (HANDLE)-1, &dup, 0, 0, 0x2u /* SAME_ACCESS */));
+    W2A_EXPECT(dup == process);
+    W2A_EXPECT(CloseHandle(process));
+    W2A_EXPECT(g_nt_close_calls == 0);
+    W2A_EXPECT(CloseHandle(dup));
+    W2A_EXPECT(g_nt_close_calls == 1);
+
+    /* DUPLICATE_CLOSE_SOURCE moves the handle: one close releases it. */
+    g_nt_close_calls = 0;
+    W2A_EXPECT(DuplicateHandle((HANDLE)-1, process, (HANDLE)-1, &dup, 0, 0, 0x1u | 0x2u));
+    W2A_EXPECT(CloseHandle(dup));
+    W2A_EXPECT(g_nt_close_calls == 1);
+
+    /* Aliases belong to one handle value, not to its table slot. */
+    const HANDLE next = (HANDLE)((6ULL << 12) | 0x709ULL);
+    g_nt_close_calls = 0;
+    W2A_EXPECT(DuplicateHandle((HANDLE)-1, process, (HANDLE)-1, &dup, 0, 0, 0x2u));
+    W2A_EXPECT(CloseHandle(next));
+    W2A_EXPECT(g_nt_close_calls == 1);
+}
+
 int main(void)
 {
+    test_duplicated_process_handle_survives_one_close();
     test_expand_env_a_over_768_no_oob();
     test_lcmapstring_sortkey_int_max_guard();
     test_createfile_fallback_no_unlink_access_and_drive_d();

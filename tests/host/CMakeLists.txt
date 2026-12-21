@@ -8902,6 +8902,9 @@ host_kernel_function(lg_job_assign_debug_recheck subsystems/win32/job_syscall.cp
 # foreign-thread row (verbatim spawn_syscall.cpp helper against a real Process).
 add_host_test(lg_spawn_thread_out)
 host_kernel_function(lg_spawn_thread_out subsystems/win32/spawn_syscall.cpp "bool PublishSpawnThreadOut" lg_publish_spawn_thread_out)
+host_kernel_function(lg_spawn_thread_out subsystems/win32/spawn_syscall.cpp "bool PrepareChildStdio" lg_prepare_child_stdio)
+host_kernel_function_optional(lg_spawn_thread_out subsystems/win32/spawn_syscall.cpp "u64 ReserveSpawnThreadRow"
+                              lg_reserve_spawn_thread_row)
 
 # NT translator syscall numbers must agree with the generated NT table, and the
 # ntdll NtSetInformationThread facade must reach NtDoSetInformationThread.
@@ -10826,6 +10829,22 @@ if(NOT MSVC)
     add_executable(test_dp_win32_msvcrt_32 test_dp_win32_msvcrt_32.c dp_win32_msvcrt_32_unit.c)
     target_compile_options(test_dp_win32_msvcrt_32 PRIVATE ${_dp_win32_c_flags})
     add_test(NAME dp_win32_msvcrt_32 COMMAND test_dp_win32_msvcrt_32)
+
+    # x64 process-fatal paths, observed as the syscalls they really issue
+    # (dp_win32_int80_trap.h: seccomp on the i386 entry, x86-64 Linux only).
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+        add_executable(
+            test_dp_win32_fatal_exit
+            test_dp_win32_fatal_exit.c
+            dp_win32_fatal_vcruntime_unit.c
+            dp_win32_fatal_msvcp140_unit.c
+            dp_win32_fatal_ntdll_unit.c
+            dp_win32_fatal_rpcrt4_unit.c
+        )
+        target_compile_options(test_dp_win32_fatal_exit PRIVATE ${_dp_win32_c_flags} -ffunction-sections -fdata-sections)
+        target_link_options(test_dp_win32_fatal_exit PRIVATE -Wl,--gc-sections)
+        add_test(NAME dp_win32_fatal_exit COMMAND test_dp_win32_fatal_exit)
+    endif()
 endif()
 
 # Wave 9 LG-native-libc (B36/U18 + B39/U16/U17): kernel ProcessExitTimeSnapshot,

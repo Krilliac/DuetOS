@@ -58,7 +58,7 @@ __attribute__((unused, noreturn)) static void ucrt_sys_process_exit(unsigned int
 #include "../../userland/libs/ucrtbase/ucrtbase.c"
 #undef __declspec
 
-/* which: 0 exit, 1 _exit, 2 abort, 3 terminate */
+/* which: 0 exit, 1 _exit, 2 abort, 3 terminate, 4 _invalid_parameter_noinfo_noreturn */
 void dp_ucrt_call_exit(int which, int code)
 {
     if (which == 0)
@@ -67,7 +67,9 @@ void dp_ucrt_call_exit(int which, int code)
         _exit(code);
     if (which == 2)
         abort();
-    terminate();
+    if (which == 3)
+        terminate();
+    _invalid_parameter_noinfo_noreturn();
 }
 
 void* dp_ucrt_fopen(const char* path, const char* mode)

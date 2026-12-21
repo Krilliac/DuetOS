@@ -4,6 +4,9 @@
  *  - db:s63:00 + gm:s63:00: relative fopen("w") & remove() target the actual
  *    relative path first instead of silently retargeting "/disk/0/<rel>".
  *  - db:s61:02: over-long paths (>260 bytes) fail closed with 0 syscalls. */
+#define _GNU_SOURCE 1
+#include "dp_win32_int80_trap.h"
+
 #include "w2a_c_check.h"
 
 #include <stdlib.h>
@@ -274,9 +277,25 @@ static void test_crt_exit_ends_the_process(void)
     }
 }
 
+/* The invalid-parameter abort is process-fatal too. It runs under the int 0x80
+ * trap, so a raw SYS_EXIT is reported instead of crashing the test. */
+static void test_crt_invalid_parameter_ends_the_process(void)
+{
+    g_exit_calls = 0;
+    g_exit_code = 0;
+    g_int80_nr = -1;
+    W2A_EXPECT(dp_int80_trap_install() == 0);
+    if (sigsetjmp(g_int80_back, 1) == 0 && setjmp(g_exit_jmp) == 0)
+        dp_ucrt_call_exit(4, 0);
+    W2A_EXPECT(g_int80_nr == -1);
+    W2A_EXPECT(g_exit_calls == 1);
+    W2A_EXPECT(g_exit_code == 0xC000000Du);
+}
+
 int main(void)
 {
     test_ucrt_in_place_truncate_and_relative_paths();
     test_crt_exit_ends_the_process();
+    test_crt_invalid_parameter_ends_the_process();
     return w2a_finish("dp_win32_ucrtbase");
 }
