@@ -10153,6 +10153,7 @@ target_link_libraries(test_gui_send_broker PRIVATE Threads::Threads)
 # Deep Pass s22 (dual:s22:10+1, db:s22:07, gm:s22:00, dual:s22:8+10):
 # exFAT epoch-pinned read/lookup under slot-reuse churn (TSan + ASan), VBR
 # geometry + boot checksum, and SetChecksum validation.
+if(NOT MSVC)
 add_host_test(exfat_slot_reuse_tsan)
 target_compile_definitions(test_exfat_slot_reuse_tsan PRIVATE DUETOS_HOST_TEST=1)
 target_sources(
@@ -10171,6 +10172,7 @@ set_property(
     TARGET test_exfat_slot_reuse_tsan
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
 )
+endif()
 
 # Static lockdep gate contract (repo-text + synthetic-log checks; needs bash).
 find_program(DUETOS_BASH bash)
