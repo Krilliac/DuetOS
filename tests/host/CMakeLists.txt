@@ -9840,3 +9840,12 @@ target_sources(
 )
 target_link_libraries(test_usb_msc_lifecycle PRIVATE Threads::Threads)
 endif()
+# LG-win32-after-L09 (triage-B U14): kernel32!ReadDirectoryChangesW core wrapper.
+add_host_test(kernel32_read_dir_changes)
+target_include_directories(test_kernel32_read_dir_changes PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../userland/libs/kernel32")
+
+# LG-win32-after-L09 (triage-C S28): GuiSendBroker + SYS_WIN_SEND_MSG wire ABI parity
+# and multithreaded TSan coverage.
+add_host_test(gui_send_broker)
+target_link_libraries(test_gui_send_broker PRIVATE Threads::Threads)

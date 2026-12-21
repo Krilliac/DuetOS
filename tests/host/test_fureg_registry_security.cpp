@@ -45,10 +45,12 @@
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "sched/sched.h"
+#include "security/auth.h"
 #include "subsystems/win32/registry.h"
 #include "sync/spinlock.h"
 #include "util/crc32.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -85,6 +87,7 @@ thread_local core::Process* g_current = nullptr;
 bool g_deny_fs_write = false;              // ProcessHasCap(kCapFsWrite) fails
 const void* g_fail_copy_to_user = nullptr; // CopyToUser to this address faults
 std::atomic<bool> g_volume_present{true};  // false: no FAT32 root (saves are NoVolume)
+std::string g_auth_user;                   // empty = no authenticated session active
 
 // Watch event plumbing (cl-sec): HandleTableLookupRef hands out this event
 // while g_watch_event_live is set, and KEventSet records every signal.
@@ -137,6 +140,24 @@ bool ProcessHasCap(const Process* process, Cap cap)
 u64 RecordSandboxDenial(Cap)
 {
     return 0;
+}
+AuthSessionSnapshot AuthCurrentSessionUser(char* out_user, u32 out_cap)
+{
+    if (out_user != nullptr && out_cap > 0)
+    {
+        if (g_auth_user.empty())
+        {
+            out_user[0] = '\0';
+        }
+        else
+        {
+            const std::size_t n = std::min<std::size_t>(g_auth_user.size(), static_cast<std::size_t>(out_cap - 1));
+            std::memcpy(out_user, g_auth_user.data(), n);
+            out_user[n] = '\0';
+        }
+    }
+    return AuthSessionSnapshot{!g_auth_user.empty(), g_auth_user.empty() ? AuthRole::Guest : AuthRole::User,
+                               AuthChannel::Local, g_auth_user.empty() ? 0ULL : 1ULL};
 }
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
 void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
@@ -881,6 +902,288 @@ void TestConcurrentCreateDeleteKeepsPoolConsistent()
     CheckPoolInvariants();
 }
 
+// cl-sec 6b: durable cross-boot ownership persisted in REGISTRY.HIV so a
+// writer cannot defeat kDynKeysPerProcess by rebooting 4 times (either as
+// an authenticated user or as an unauthenticated/renamed process).
+void TestDurableOwnerQuotaPersistsAcrossReload()
+{
+    constexpr u32 kQuota = reg::detail::kDynKeyPoolSize / 4;
+    reg::detail::SidecarReset();
+    reg::detail::DynKeysReset();
+    g_files.clear();
+    g_volume_present = true;
+
+    // 1. Authenticated user "alice" fills her 16-key quota, saves, and reboots
+    //    into a brand-new PID and ResourceDomain. Restored keys still count
+    //    against "u:alice", while another user "bob" still gets his share.
+    g_auth_user = "alice";
+    core::Process alice_boot1{};
+    alice_boot1.pid = 101;
+    alice_boot1.resource_domain = core::ResourceDomainKey{1u, 1u};
+    g_current = &alice_boot1;
+    u64 h = 0;
+    for (u32 i = 0; i + 1 < kQuota; ++i)
+    {
+        const std::string p = "Software\\DurAlice\\K" + std::to_string(i);
+        CHECK_EQ(Create(reg::kHkeyCurrentUser, p.c_str(), &h), kStatusSuccess);
+        CHECK_EQ(Close(h), kStatusSuccess);
+    }
+    CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\DurAlice\\Over1", &h), kStatusInsufficientResources);
+    EXPECT_TRUE(reg::RegistryHiveSave() == reg::HiveSaveResult::Saved ||
+                reg::RegistryHiveSave() == reg::HiveSaveResult::Unchanged);
+
+    // Simulate reboot: wipe live pools and reload from REGISTRY.HIV.
+    reg::detail::SidecarReset();
+    reg::detail::DynKeysReset();
+    reg::RegistryHiveLoad();
+
+    core::Process alice_boot2{};
+    alice_boot2.pid = 202;
+    alice_boot2.resource_domain = core::ResourceDomainKey{2u, 2u};
+    g_current = &alice_boot2;
+    CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\DurAlice\\Boot2Over", &h), kStatusInsufficientResources);
+    EXPECT_TRUE(!Exists("Software\\DurAlice\\Boot2Over"));
+
+    // User "bob" is unaffected and can create keys on boot 2.
+    g_auth_user = "bob";
+    core::Process bob_boot2{};
+    bob_boot2.pid = 203;
+    bob_boot2.resource_domain = core::ResourceDomainKey{3u, 3u};
+    g_current = &bob_boot2;
+    CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\DurBob\\K0", &h), kStatusSuccess);
+    CHECK_EQ(Close(h), kStatusSuccess);
+    CHECK_EQ(DeleteKey(reg::kHkeyCurrentUser, "Software\\DurBob\\K0"), kStatusSuccess);
+    CHECK_EQ(DeleteKey(reg::kHkeyCurrentUser, "Software\\DurBob"), kStatusSuccess);
+
+    // Deleting one of alice's restored keys returns 1 slot to "u:alice".
+    g_auth_user = "alice";
+    g_current = &alice_boot2;
+    CHECK_EQ(DeleteKey(reg::kHkeyCurrentUser, "Software\\DurAlice\\K0"), kStatusSuccess);
+    CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\DurAlice\\Boot2Replacement", &h), kStatusSuccess);
+    CHECK_EQ(Close(h), kStatusSuccess);
+
+    // Clean up alice's keys.
+    reg::detail::SidecarReset();
+    reg::detail::DynKeysReset();
+    g_files.clear();
+
+    // 2. Unauthenticated named writer "evil1.exe" fills 16 keys, saves, and
+    //    reboots as renamed "evil2.exe" (still unauthenticated): blocked!
+    g_auth_user.clear();
+    core::Process evil1{};
+    evil1.pid = 301;
+    evil1.name = "evil1.exe";
+    evil1.resource_domain = core::ResourceDomainKey{4u, 4u};
+    g_current = &evil1;
+    for (u32 i = 0; i + 1 < kQuota; ++i)
+    {
+        const std::string p = "Software\\DurEvil\\K" + std::to_string(i);
+        CHECK_EQ(Create(reg::kHkeyCurrentUser, p.c_str(), &h), kStatusSuccess);
+        CHECK_EQ(Close(h), kStatusSuccess);
+    }
+    EXPECT_TRUE(reg::RegistryHiveSave() == reg::HiveSaveResult::Saved ||
+                reg::RegistryHiveSave() == reg::HiveSaveResult::Unchanged);
+    reg::detail::SidecarReset();
+    reg::detail::DynKeysReset();
+    reg::RegistryHiveLoad();
+
+    core::Process evil2{};
+    evil2.pid = 302;
+    evil2.name = "evil2.exe";
+    evil2.resource_domain = core::ResourceDomainKey{5u, 5u};
+    g_current = &evil2;
+    CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\DurEvil\\Boot2Over", &h), kStatusInsufficientResources);
+
+    // 3. Malformed owner tags (including bare prefixes, bad hex, non-printable hex,
+    //    and prefixless tokens) are rejected on load, while legacy ownerless v1
+    //    records load as "legacy" and count against unauthenticated callers.
+    std::string payload = "# DuetOS registry sidecar v1\n";
+    payload += "k|80000001|Software\\DurBadOwner|bad owner!\n";
+    payload += "k|80000001|Software\\DurExtraPipe|u:alice|extra\n";
+    payload += "k|80000001|Software\\DurBareU|u:\n";
+    payload += "k|80000001|Software\\DurBareP|p:\n";
+    payload += "k|80000001|Software\\DurBareUh|uh:\n";
+    payload += "k|80000001|Software\\DurOddUh|uh:6\n";
+    payload += "k|80000001|Software\\DurNonHexUh|uh:zz\n";
+    payload += "k|80000001|Software\\DurCtrlUh|uh:00\n";
+    payload += "k|80000001|Software\\DurNoPrefix|bogus\n";
+    payload += "k|80000001|Software\\DurLegacy\n";
+    for (u32 i = 0; i + 1 < kQuota; ++i)
+        payload += "k|80000001|Software\\DurLegacy\\L" + std::to_string(i) + "\n";
+    std::vector<u8> file;
+    PutU32(file, 0x56494844u);
+    PutU32(file, 1u);
+    PutU32(file, static_cast<u32>(payload.size()));
+    PutU32(file, util::Crc32(reinterpret_cast<const u8*>(payload.data()), payload.size()));
+    file.insert(file.end(), payload.begin(), payload.end());
+    g_files.clear();
+    g_files["REGISTRY.HIV"] = file;
+    reg::detail::SidecarReset();
+    reg::detail::DynKeysReset();
+    reg::RegistryHiveLoad();
+    EXPECT_TRUE(!Exists("Software\\DurBadOwner"));
+    EXPECT_TRUE(!Exists("Software\\DurExtraPipe"));
+    EXPECT_TRUE(!Exists("Software\\DurBareU"));
+    EXPECT_TRUE(!Exists("Software\\DurBareP"));
+    EXPECT_TRUE(!Exists("Software\\DurBareUh"));
+    EXPECT_TRUE(!Exists("Software\\DurOddUh"));
+    EXPECT_TRUE(!Exists("Software\\DurNonHexUh"));
+    EXPECT_TRUE(!Exists("Software\\DurCtrlUh"));
+    EXPECT_TRUE(!Exists("Software\\DurNoPrefix"));
+    EXPECT_TRUE(Exists("Software\\DurLegacy\\L0"));
+    CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\DurLegacy\\Over", &h), kStatusInsufficientResources);
+
+    // 4. B2: Distinct valid printable-ASCII usernames ("a+b" vs "a_b") must
+    //    encode reversibly and NEVER collide onto the same quota bucket, live
+    //    or across reload.
+    reg::detail::SidecarReset();
+    reg::detail::DynKeysReset();
+    g_files.clear();
+    core::Process u_plus{};
+    u_plus.pid = 401;
+    u_plus.name = "tool.exe";
+    u_plus.resource_domain = core::ResourceDomainKey{6u, 6u};
+    g_auth_user = "a+b";
+    g_current = &u_plus;
+    for (u32 i = 0; i + 1 < kQuota; ++i)
+    {
+        const std::string p = "Software\\DurPlus\\K" + std::to_string(i);
+        CHECK_EQ(Create(reg::kHkeyCurrentUser, p.c_str(), &h), kStatusSuccess);
+        CHECK_EQ(Close(h), kStatusSuccess);
+    }
+    CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\DurPlus\\Over", &h), kStatusInsufficientResources);
+
+    core::Process u_under{};
+    u_under.pid = 402;
+    u_under.name = "tool.exe";
+    u_under.resource_domain = core::ResourceDomainKey{7u, 7u};
+    g_auth_user = "a_b";
+    g_current = &u_under;
+    // Live distinct user "a_b" must not be blocked by "a+b"'s full quota.
+    CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\DurUnder\\LiveOk", &h), kStatusSuccess);
+    CHECK_EQ(Close(h), kStatusSuccess);
+
+    EXPECT_TRUE(reg::RegistryHiveSave() == reg::HiveSaveResult::Saved ||
+                reg::RegistryHiveSave() == reg::HiveSaveResult::Unchanged);
+    reg::detail::SidecarReset();
+    reg::detail::DynKeysReset();
+    reg::RegistryHiveLoad();
+
+    // After reload: "a+b" is still at 16/16; "a_b" still has headroom.
+    core::Process u_plus2{};
+    u_plus2.pid = 403;
+    u_plus2.name = "tool.exe";
+    u_plus2.resource_domain = core::ResourceDomainKey{8u, 8u};
+    g_auth_user = "a+b";
+    g_current = &u_plus2;
+    CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\DurPlus\\Boot2Over", &h), kStatusInsufficientResources);
+
+    core::Process u_under2{};
+    u_under2.pid = 404;
+    u_under2.name = "tool.exe";
+    u_under2.resource_domain = core::ResourceDomainKey{9u, 9u};
+    g_auth_user = "a_b";
+    g_current = &u_under2;
+    CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\DurUnder\\Boot2Ok", &h), kStatusSuccess);
+    CHECK_EQ(Close(h), kStatusSuccess);
+
+    // 5. B1: Cross-owner slot reuse + out-of-order hive k| reload must NEVER
+    //    transfer a parent key's durable_owner to its child's creator.
+    reg::detail::SidecarReset();
+    reg::detail::DynKeysReset();
+    g_files.clear();
+    g_auth_user = "alice";
+    g_current = &alice_boot1;
+    // Occupy slot 0 with a temp key, create Alice's parent in slot 1, delete
+    // slot 0 so Bob's child claims slot 0 (lower slot index than parent!).
+    CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\TempSlot0", &h), kStatusSuccess);
+    CHECK_EQ(Close(h), kStatusSuccess);
+    CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\SharedParent", &h), kStatusSuccess);
+    CHECK_EQ(Close(h), kStatusSuccess);
+    CHECK_EQ(DeleteKey(reg::kHkeyCurrentUser, "Software\\TempSlot0"), kStatusSuccess);
+
+    g_auth_user = "bob";
+    g_current = &bob_boot2;
+    CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\SharedParent\\BobChild", &h), kStatusSuccess);
+    CHECK_EQ(Close(h), kStatusSuccess);
+
+    EXPECT_TRUE(reg::RegistryHiveSave() == reg::HiveSaveResult::Saved ||
+                reg::RegistryHiveSave() == reg::HiveSaveResult::Unchanged);
+    reg::detail::SidecarReset();
+    reg::detail::DynKeysReset();
+    reg::RegistryHiveLoad();
+
+    // Verify slot-order save+reload preserved Alice's ownership of SharedParent
+    // and Bob's ownership of SharedParent\BobChild (each has 1 key, so each can
+    // create 15 more keys -> 16 total, while the 16th hits quota).
+    g_auth_user = "bob";
+    core::Process bob_check{};
+    bob_check.pid = 501;
+    bob_check.name = "bob.exe";
+    bob_check.resource_domain = core::ResourceDomainKey{10u, 10u};
+    g_current = &bob_check;
+    for (u32 i = 0; i < kQuota - 1u; ++i)
+    {
+        const std::string p = "Software\\SharedParent\\BobExtra" + std::to_string(i);
+        CHECK_EQ(Create(reg::kHkeyCurrentUser, p.c_str(), &h), kStatusSuccess);
+        CHECK_EQ(Close(h), kStatusSuccess);
+    }
+    CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\SharedParent\\BobOver", &h), kStatusInsufficientResources);
+
+    g_auth_user = "alice";
+    core::Process alice_check{};
+    alice_check.pid = 503;
+    alice_check.name = "alice.exe";
+    alice_check.resource_domain = core::ResourceDomainKey{12u, 12u};
+    g_current = &alice_check;
+    for (u32 i = 0; i < kQuota - 1u; ++i)
+    {
+        const std::string p = "Software\\SharedParent\\AliceExtra" + std::to_string(i);
+        CHECK_EQ(Create(reg::kHkeyCurrentUser, p.c_str(), &h), kStatusSuccess);
+        CHECK_EQ(Close(h), kStatusSuccess);
+    }
+    CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\SharedParent\\AliceOver", &h), kStatusInsufficientResources);
+
+    // Also test a raw reversed-order hive file (child k| emitted BEFORE parent k|,
+    // using legacy u: tags) to prove DynKeyRestore overwrites auto-created parent owner.
+    std::string rev_payload = "# DuetOS registry sidecar v1\n";
+    rev_payload += "k|80000001|Software\\RevParent\\BobChild|u:bob\n";
+    rev_payload += "k|80000001|Software\\RevParent|u:alice\n";
+    std::vector<u8> rev_file;
+    PutU32(rev_file, 0x56494844u);
+    PutU32(rev_file, 1u);
+    PutU32(rev_file, static_cast<u32>(rev_payload.size()));
+    PutU32(rev_file, util::Crc32(reinterpret_cast<const u8*>(rev_payload.data()), rev_payload.size()));
+    rev_file.insert(rev_file.end(), rev_payload.begin(), rev_payload.end());
+    g_files.clear();
+    g_files["REGISTRY.HIV"] = rev_file;
+    reg::detail::SidecarReset();
+    reg::detail::DynKeysReset();
+    reg::RegistryHiveLoad();
+
+    // Alice owns RevParent (1 key) -> 15 more succeed, 16th hits quota!
+    g_auth_user = "alice";
+    core::Process alice_rev{};
+    alice_rev.pid = 502;
+    alice_rev.name = "alice.exe";
+    alice_rev.resource_domain = core::ResourceDomainKey{11u, 11u};
+    g_current = &alice_rev;
+    for (u32 i = 0; i < kQuota - 1u; ++i)
+    {
+        const std::string p = "Software\\RevParent\\AliceExtra" + std::to_string(i);
+        CHECK_EQ(Create(reg::kHkeyCurrentUser, p.c_str(), &h), kStatusSuccess);
+        CHECK_EQ(Close(h), kStatusSuccess);
+    }
+    CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\RevParent\\AliceOver", &h), kStatusInsufficientResources);
+
+    reg::detail::SidecarReset();
+    reg::detail::DynKeysReset();
+    g_files.clear();
+    g_auth_user.clear();
+    g_current = &g_proc;
+    CheckPoolInvariants();
+}
+
 } // namespace
 
 int main()
@@ -899,6 +1202,7 @@ int main()
     TestDoubledSeparatorsAreCanonicalised();
     TestPerProcessKeyQuota();
     TestHiveLoadRejectsNonCanonicalKeys();
+    TestDurableOwnerQuotaPersistsAcrossReload();
     TestConcurrentCreateDeleteKeepsPoolConsistent();
 
     return duetos_host_test::finish_main("fureg_registry_security");

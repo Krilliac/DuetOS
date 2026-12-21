@@ -300,6 +300,7 @@ enum class GuiSendServiceCompletionReason : u8
     TargetWindowClosed,
     TargetTaskExited,
     AncestorCancelled,
+    DispatchAborted,
 };
 
 struct GuiSendServiceDispatch
@@ -424,12 +425,41 @@ class GuiSendService
     GuiSendEndpointResult EnsureTaskEndpoint(u64 process_identity, u64 task_identity,
                                              GuiSendTaskEndpointIdentity* out_endpoint);
 
+    /// Read-only lookup of an existing active endpoint for `{process, task}`.
+    /// Never allocates an endpoint slot; returns false if none is active.
+    /// [kernel task context, any CPU, thread-safe, allocation-free]
+    bool LookupTaskEndpoint(u64 process_identity, u64 task_identity, GuiSendTaskEndpointIdentity* out_endpoint);
+
+    /// True iff `{process, task}` currently has at least one queued inbound
+    /// call waiting for dispatch. Never allocates an endpoint slot.
+    /// [kernel task context, any CPU, thread-safe, allocation-free]
+    bool HasInboundPending(u64 process_identity, u64 task_identity);
+
+    /// Snapshot the current top active dispatch token on `endpoint`, or
+    /// `kInvalidGuiSendServiceDispatchToken` when no WndProc frame is active.
+    /// If `out_deadline` is non-null, writes the active parent's absolute
+    /// deadline (or 0 when no WndProc frame is active).
+    /// [kernel task context, any CPU, thread-safe, allocation-free]
+    bool CurrentDispatchToken(GuiSendTaskEndpointIdentity endpoint, GuiSendServiceDispatchToken* out_token,
+                              u64* out_deadline = nullptr);
+
     /// Close one exact endpoint generation. Outbound rows are cancelled and
     /// retired because their caller can no longer consume; inbound rows become
     /// TargetTaskExited completions for their still-live callers.
     /// [task teardown, kernel task context, any CPU, thread-safe]
     GuiSendEndpointCloseResult CloseTaskEndpoint(GuiSendTaskEndpointIdentity endpoint,
                                                  GuiSendEndpointCloseSummary* out_summary);
+
+    /// Close every active endpoint owned by `process_identity`.
+    /// [process teardown, kernel task context, any CPU, thread-safe]
+    u32 CloseProcessEndpoints(u64 process_identity, GuiSendServiceWakeAction* out_wake);
+
+    /// Cancel (if mutable) and retire (if terminal) one caller-owned call row
+    /// without popping any inbound dispatch on `caller_endpoint`. Used for
+    /// exact rollback on copy-to-user failure or cancelled wait.
+    /// [kernel task context, any CPU, thread-safe]
+    bool DiscardCall(GuiSendTaskEndpointIdentity caller_endpoint, GuiSendServiceCallIdentity call,
+                     GuiSendServiceWakeAction* out_wake);
 
     /// Begin one same-process cross-task scalar call. The window adapter must
     /// freeze target endpoint + exact public HWND generation atomically with
@@ -459,6 +489,14 @@ class GuiSendService
     GuiSendServiceReplyResult CommitReply(GuiSendTaskEndpointIdentity dispatcher_endpoint,
                                           const GuiSendServiceDispatchToken& token, u64 completed_at, u64 reply_value,
                                           GuiSendServiceWakeAction* out_wake);
+
+    /// Abort a claimed dispatch that could not be delivered to ring 3 (e.g.
+    /// CopyToUser fault or reply-cookie table exhaustion). Transitions the call
+    /// to Cancelled/Terminal (reason = DispatchAborted) and pops the top
+    /// dispatch frame so the sender observes failure, never a spoofed reply.
+    /// [target dispatch boundary, kernel task context, any CPU, thread-safe]
+    bool AbortDispatch(GuiSendTaskEndpointIdentity dispatcher_endpoint, const GuiSendServiceDispatchToken& token,
+                       GuiSendServiceWakeAction* out_wake);
 
     /// Cancel one exact call on behalf of its authenticated caller endpoint.
     /// [caller boundary, kernel task context, any CPU, thread-safe]
@@ -497,6 +535,12 @@ class GuiSendService
 #endif
 
   private:
+    struct GlobalBootTag
+    {
+    };
+    constexpr explicit GuiSendService(GlobalBootTag) : m_service_incarnation(1) {}
+    friend struct GuiSendGlobalStorage;
+
     struct EndpointRow
     {
         u64 process_identity = 0;
@@ -558,5 +602,124 @@ class GuiSendService
     u64 m_mutation_epoch = 1;
     bool m_mutation_epoch_saturated = false;
 };
+
+/// Single boot-lifetime GuiSendService instance (incarnation 1).
+GuiSendService& GuiSendServiceGlobal();
+
+struct GuiSendBrokerDispatchOut
+{
+    u64 reply_cookie = 0;
+    u64 hwnd = 0;
+    u64 wparam = 0;
+    u64 lparam = 0;
+    u32 message = 0;
+};
+
+enum class GuiSendBrokerWaitOutcome : u8
+{
+    InvalidCookie = 0,
+    Idle,
+    Dispatch,
+    Completed,
+    Failed,
+};
+
+/// Kernel-private syscall adapter around GuiSendService. Ring 3 sees only
+/// opaque generation-tagged cookies; raw GuiSendServiceCallIdentity and
+/// GuiSendServiceDispatchToken structs never leave kernel memory.
+///
+/// Lock-order invariant: `m_cookie_lock` is a pure leaf spinlock and is NEVER
+/// held while calling into `GuiSendService` or `CompositorLock`.
+class GuiSendBroker
+{
+  public:
+    constexpr explicit GuiSendBroker(GuiSendService& service) : m_service(service) {}
+    GuiSendBroker(const GuiSendBroker&) = delete;
+    GuiSendBroker& operator=(const GuiSendBroker&) = delete;
+
+    /// Begin a same-process cross-task send. Caller must hold CompositorLock
+    /// (freezing exact `public_hwnd` and `target_tid` liveness) and publish
+    /// `out_wake` only after CompositorUnlock.
+    GuiSendServiceBeginResult BeginCrossTask(u64 caller_pid, u64 caller_tid, u64 target_tid, u64 public_hwnd,
+                                             u32 message, u64 wparam, u64 lparam, u64 now_ticks, u64 deadline_ticks,
+                                             u64* out_call_cookie, GuiSendServiceWakeAction* out_wake);
+
+    /// Pump a waiting caller's outbound call (delivering any re-entrant
+    /// inbound dispatch first). Frees `call_cookie` on Completion/Failed.
+    GuiSendBrokerWaitOutcome PumpWaitingCall(u64 caller_pid, u64 caller_tid, u64 call_cookie, u64 now_ticks,
+                                             GuiSendBrokerDispatchOut* out_dispatch, u64* out_reply_value,
+                                             GuiSendServiceCompletionReason* out_reason,
+                                             GuiSendServiceWakeAction* out_wake);
+
+    /// Read the deadline associated with a live caller-owned `call_cookie`.
+    bool LookupCallDeadline(u64 caller_pid, u64 caller_tid, u64 call_cookie, u64* out_deadline_ticks);
+
+    /// Non-blocking inbound pump for GetMessage / PeekMessage.
+    bool PumpInbound(u64 target_pid, u64 target_tid, u64 now_ticks, GuiSendBrokerDispatchOut* out_dispatch,
+                     GuiSendServiceWakeAction* out_wake);
+
+    /// Commit a dispatched WndProc reply using its opaque kernel cookie.
+    GuiSendServiceReplyResult CommitReplyCookie(u64 dispatcher_pid, u64 dispatcher_tid, u64 reply_cookie, u64 now_ticks,
+                                                u64 reply_value, GuiSendServiceWakeAction* out_wake);
+
+    /// Roll back an undeliverable dispatch (e.g. CopyToUser fault) so no
+    /// dispatch frame is ever stranded on the endpoint.
+    void AbortDispatchCookie(u64 dispatcher_pid, u64 dispatcher_tid, u64 reply_cookie, u64 now_ticks,
+                             GuiSendServiceWakeAction* out_wake);
+
+    /// Cancel and retire a caller-owned call cookie (e.g. CopyToUser fault on
+    /// Begin or cancelled wait).
+    bool CancelCallCookie(u64 caller_pid, u64 caller_tid, u64 call_cookie, GuiSendServiceWakeAction* out_wake);
+
+    /// Read-only check used by DoWinGetMsg before parking.
+    bool HasInboundPending(u64 pid, u64 tid);
+
+    /// Lifecycle hooks invoked from widget.cpp teardown boundaries.
+    u32 OnWindowClose(u64 owner_pid, u64 owner_tid, u64 public_hwnd, GuiSendServiceWakeAction* out_wake);
+    bool OnTaskReap(u64 pid, u64 tid, GuiSendServiceWakeAction* out_wake);
+    u32 OnProcessReap(u64 pid, GuiSendServiceWakeAction* out_wake);
+
+    u32 ActiveCallCookieCount();
+    u32 ActiveReplyCookieCount();
+
+  private:
+    struct CallCookieSlot
+    {
+        bool active = false;
+        u64 cookie = 0;
+        u64 owner_pid = 0;
+        u64 owner_tid = 0;
+        u64 deadline_ticks = 0;
+        GuiSendTaskEndpointIdentity caller_endpoint = kInvalidGuiSendTaskEndpoint;
+        GuiSendServiceCallIdentity call_identity = kInvalidGuiSendServiceCallIdentity;
+    };
+
+    struct ReplyCookieSlot
+    {
+        bool active = false;
+        u64 cookie = 0;
+        u64 owner_pid = 0;
+        u64 owner_tid = 0;
+        GuiSendTaskEndpointIdentity dispatcher_endpoint = kInvalidGuiSendTaskEndpoint;
+        GuiSendServiceDispatchToken dispatch_token = kInvalidGuiSendServiceDispatchToken;
+    };
+
+    bool AllocCallCookie(u64 owner_pid, u64 owner_tid, u64 deadline_ticks, GuiSendTaskEndpointIdentity caller_endpoint,
+                         GuiSendServiceCallIdentity call_identity, u64* out_cookie);
+    bool AllocReplyCookie(u64 owner_pid, u64 owner_tid, GuiSendTaskEndpointIdentity dispatcher_endpoint,
+                          const GuiSendServiceDispatchToken& dispatch_token, u64* out_cookie);
+    void PurgeCookiesForTask(u64 pid, u64 tid);
+    void PurgeCookiesForProcess(u64 pid);
+
+    GuiSendService& m_service;
+    sync::SpinLock m_cookie_lock{0, 0, 0xFFFFFFFFu, sync::kLockClassUnclassified};
+    CallCookieSlot m_call_cookies[kGuiSendTransactionCapacity]{};
+    ReplyCookieSlot m_reply_cookies[kGuiSendServiceDispatchFrameCapacity]{};
+    u64 m_next_call_gen = 1;
+    u64 m_next_reply_gen = 1;
+};
+
+/// Single boot-lifetime GuiSendBroker wrapping GuiSendServiceGlobal().
+GuiSendBroker& GuiSendBrokerGlobal();
 
 } // namespace duetos::drivers::video

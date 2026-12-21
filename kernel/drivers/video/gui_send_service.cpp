@@ -11,7 +11,8 @@ namespace
 {
 
 constexpr u64 kU64Maximum = static_cast<u64>(-1);
-u64 g_next_gui_send_service_incarnation = 1;
+// Incarnation 1 is reserved for the single boot-lifetime GuiSendServiceGlobal().
+u64 g_next_gui_send_service_incarnation = 2;
 
 u64 AtomicLoadServiceIncarnation(u64* value)
 {
@@ -464,6 +465,81 @@ GuiSendEndpointResult GuiSendService::EnsureTaskEndpoint(u64 process_identity, u
     return !saw_active && saw_exhausted ? GuiSendEndpointResult::GenerationExhausted : GuiSendEndpointResult::TableFull;
 }
 
+bool GuiSendService::LookupTaskEndpoint(u64 process_identity, u64 task_identity,
+                                        GuiSendTaskEndpointIdentity* out_endpoint)
+{
+    if (out_endpoint != nullptr)
+        *out_endpoint = kInvalidGuiSendTaskEndpoint;
+    if (out_endpoint == nullptr || process_identity == 0 || task_identity == 0 || task_identity == kU64Maximum)
+        return false;
+
+    sync::SpinLockGuard guard(m_lock);
+    for (u32 slot = 0; slot < kGuiSendServiceEndpointCapacity; ++slot)
+    {
+        const EndpointRow& row = m_endpoints[slot];
+        if (row.active && row.process_identity == process_identity && row.task_identity == task_identity)
+        {
+            *out_endpoint = IdentityForEndpointLocked(slot, row);
+            return GuiSendTaskEndpointIdentityIsCanonical(*out_endpoint);
+        }
+    }
+    return false;
+}
+
+bool GuiSendService::HasInboundPending(u64 process_identity, u64 task_identity)
+{
+    if (process_identity == 0 || task_identity == 0 || task_identity == kU64Maximum)
+        return false;
+
+    sync::SpinLockGuard guard(m_lock);
+    GuiSendTaskEndpointIdentity ep = kInvalidGuiSendTaskEndpoint;
+    for (u32 slot = 0; slot < kGuiSendServiceEndpointCapacity; ++slot)
+    {
+        const EndpointRow& row = m_endpoints[slot];
+        if (row.active && row.process_identity == process_identity && row.task_identity == task_identity)
+        {
+            ep = IdentityForEndpointLocked(slot, row);
+            break;
+        }
+    }
+    if (!GuiSendTaskEndpointIdentityIsCanonical(ep))
+        return false;
+    for (u32 slot = 0; slot < kGuiSendTransactionCapacity; ++slot)
+    {
+        const CallRow& call = m_calls[slot];
+        if (call.active && call.target_endpoint == ep && call.state == GuiSendServiceCallState::Queued)
+            return true;
+    }
+    return false;
+}
+
+bool GuiSendService::CurrentDispatchToken(GuiSendTaskEndpointIdentity endpoint, GuiSendServiceDispatchToken* out_token,
+                                          u64* out_deadline)
+{
+    if (out_token != nullptr)
+        *out_token = kInvalidGuiSendServiceDispatchToken;
+    if (out_deadline != nullptr)
+        *out_deadline = 0;
+    if (out_token == nullptr || !GuiSendTaskEndpointIdentityIsCanonical(endpoint))
+        return false;
+
+    sync::SpinLockGuard guard(m_lock);
+    const EndpointRow* row = ResolveEndpointLocked(endpoint);
+    if (row == nullptr)
+        return false;
+    const DispatchFrame* top = TopDispatchFrameLocked(endpoint, *row);
+    if (top == nullptr)
+        return true; // valid endpoint, no active WndProc frame -> root send
+    *out_token = top->token;
+    if (out_deadline != nullptr)
+    {
+        GuiSendTransactionSnapshot parent{};
+        if (m_transactions.Inspect(top->token.transaction.call, &parent))
+            *out_deadline = parent.call.absolute_deadline;
+    }
+    return true;
+}
+
 GuiSendEndpointCloseResult GuiSendService::CloseTaskEndpoint(GuiSendTaskEndpointIdentity endpoint,
                                                              GuiSendEndpointCloseSummary* out_summary)
 {
@@ -514,6 +590,83 @@ GuiSendEndpointCloseResult GuiSendService::CloseTaskEndpoint(GuiSendTaskEndpoint
 
     PublishWakeLocked(&out_summary->wake);
     return GuiSendEndpointCloseResult::Closed;
+}
+
+u32 GuiSendService::CloseProcessEndpoints(u64 process_identity, GuiSendServiceWakeAction* out_wake)
+{
+    if (out_wake != nullptr)
+        *out_wake = {};
+    if (process_identity == 0)
+        return 0;
+
+    GuiSendTaskEndpointIdentity to_close[kGuiSendServiceEndpointCapacity]{};
+    u32 count = 0;
+    {
+        sync::SpinLockGuard guard(m_lock);
+        for (u32 slot = 0; slot < kGuiSendServiceEndpointCapacity; ++slot)
+        {
+            const EndpointRow& row = m_endpoints[slot];
+            if (row.active && row.process_identity == process_identity)
+                to_close[count++] = IdentityForEndpointLocked(slot, row);
+        }
+    }
+
+    u32 closed = 0;
+    for (u32 i = 0; i < count; ++i)
+    {
+        GuiSendEndpointCloseSummary summary{};
+        if (CloseTaskEndpoint(to_close[i], &summary) == GuiSendEndpointCloseResult::Closed)
+        {
+            ++closed;
+            if (out_wake != nullptr && summary.wake.wake_all != 0)
+                *out_wake = summary.wake;
+        }
+    }
+    return closed;
+}
+
+bool GuiSendService::DiscardCall(GuiSendTaskEndpointIdentity caller_endpoint, GuiSendServiceCallIdentity call,
+                                 GuiSendServiceWakeAction* out_wake)
+{
+    if (out_wake != nullptr)
+        *out_wake = {};
+    if (!GuiSendTaskEndpointIdentityIsCanonical(caller_endpoint) || !GuiSendServiceCallIdentityIsCanonical(call))
+        return false;
+
+    sync::SpinLockGuard guard(m_lock);
+    const EndpointRow* caller = ResolveEndpointLocked(caller_endpoint);
+    if (caller == nullptr)
+        return false;
+    CallRow* row = ResolveCallLocked(call);
+    if (row == nullptr || row->caller_endpoint != caller_endpoint)
+        return false;
+
+    const GuiSendPrincipalSnapshot principal = PrincipalLocked(caller_endpoint, *caller);
+    bool woke = false;
+    if (row->state == GuiSendServiceCallState::Queued || row->state == GuiSendServiceCallState::Dispatching)
+    {
+        const GuiSendCancelResult cancel_r = m_transactions.CancelByCaller(GuiSendTransactionIdentity(call), principal);
+        if (cancel_r == GuiSendCancelResult::Cancelled)
+        {
+            row->reason = GuiSendServiceCompletionReason::CallerCancelled;
+            ReconcileTerminalLocked(GuiSendServiceCompletionReason::AncestorCancelled);
+            woke = true;
+        }
+    }
+
+    GuiSendCompletion ignored{};
+    const GuiSendConsumeResult consume_r =
+        m_transactions.Consume(GuiSendTransactionIdentity(call), principal, &ignored);
+    if (consume_r == GuiSendConsumeResult::Consumed ||
+        m_transactions.RetireAbandoned(GuiSendTransactionIdentity(call)) == GuiSendRetireResult::Retired)
+    {
+        ClearCallLocked(*row);
+        woke = true;
+    }
+
+    if (woke && out_wake != nullptr)
+        PublishWakeLocked(out_wake);
+    return woke;
 }
 
 GuiSendServiceBeginResult GuiSendService::Begin(const GuiSendServiceBeginRequest& request, u64 now,
@@ -936,6 +1089,64 @@ GuiSendServiceReplyResult GuiSendService::CommitReply(GuiSendTaskEndpointIdentit
     return GuiSendServiceReplyResult::InvariantViolation;
 }
 
+bool GuiSendService::AbortDispatch(GuiSendTaskEndpointIdentity dispatcher_endpoint,
+                                   const GuiSendServiceDispatchToken& token, GuiSendServiceWakeAction* out_wake)
+{
+    if (out_wake != nullptr)
+        *out_wake = {};
+    if (!GuiSendTaskEndpointIdentityIsCanonical(dispatcher_endpoint) || !GuiSendServiceDispatchTokenIsCanonical(token))
+        return false;
+
+    sync::SpinLockGuard guard(m_lock);
+    EndpointRow* endpoint = ResolveEndpointLocked(dispatcher_endpoint);
+    if (endpoint == nullptr)
+        return false;
+
+    DispatchFrame* current_dispatch = TopDispatchFrameLocked(dispatcher_endpoint, *endpoint);
+    if (current_dispatch == nullptr || !ServiceDispatchTokensEqual(current_dispatch->token, token))
+        return false;
+    if (token.service_incarnation != m_service_incarnation)
+        return false;
+
+    const GuiSendServiceCallIdentity service_call =
+        GuiSendServiceIdentity(token.service_incarnation, token.transaction.call);
+    CallRow* row = ResolveCallLocked(service_call);
+    if (row != nullptr && row->target_endpoint != dispatcher_endpoint)
+        return false;
+
+    const GuiSendPrincipalSnapshot principal = PrincipalLocked(dispatcher_endpoint, *endpoint);
+    const GuiSendCancelResult result = m_transactions.AbortDispatch(token.transaction, principal);
+    switch (result)
+    {
+    case GuiSendCancelResult::Cancelled:
+        if (row != nullptr)
+        {
+            row->state = GuiSendServiceCallState::Terminal;
+            row->reason = GuiSendServiceCompletionReason::DispatchAborted;
+        }
+        ReconcileTerminalLocked(GuiSendServiceCompletionReason::AncestorCancelled);
+        PopDispatchFrameLocked(*endpoint, *current_dispatch);
+        if (out_wake != nullptr)
+            PublishWakeLocked(out_wake);
+        return true;
+    case GuiSendCancelResult::TooLate:
+        ReconcileTerminalLocked(GuiSendServiceCompletionReason::AncestorCancelled);
+        PopDispatchFrameLocked(*endpoint, *current_dispatch);
+        if (out_wake != nullptr)
+            PublishWakeLocked(out_wake);
+        return true;
+    case GuiSendCancelResult::Stale:
+        PopDispatchFrameLocked(*endpoint, *current_dispatch);
+        if (out_wake != nullptr)
+            PublishWakeLocked(out_wake);
+        return true;
+    case GuiSendCancelResult::WrongPrincipal:
+    case GuiSendCancelResult::Rejected:
+        return false;
+    }
+    return false;
+}
+
 GuiSendServiceCancelResult GuiSendService::Cancel(GuiSendTaskEndpointIdentity caller_endpoint,
                                                   GuiSendServiceCallIdentity call, GuiSendServiceWakeAction* out_wake)
 {
@@ -1180,5 +1391,521 @@ sync::LockClass GuiSendService::HostServiceLockClass() const
     return m_lock.class_id;
 }
 #endif
+
+struct GuiSendGlobalStorage
+{
+    GuiSendService service;
+    GuiSendBroker broker;
+    constexpr GuiSendGlobalStorage() : service(GuiSendService::GlobalBootTag{}), broker(service) {}
+};
+
+namespace
+{
+constinit GuiSendGlobalStorage g_gui_send_globals{};
+
+constexpr u64 MakeOpaqueCookie(u64 gen, u32 slot)
+{
+    return (gen << 8) | static_cast<u64>(slot + 1u);
+}
+} // namespace
+
+GuiSendService& GuiSendServiceGlobal()
+{
+    return g_gui_send_globals.service;
+}
+
+GuiSendBroker& GuiSendBrokerGlobal()
+{
+    return g_gui_send_globals.broker;
+}
+
+bool GuiSendBroker::AllocCallCookie(u64 owner_pid, u64 owner_tid, u64 deadline_ticks,
+                                    GuiSendTaskEndpointIdentity caller_endpoint,
+                                    GuiSendServiceCallIdentity call_identity, u64* out_cookie)
+{
+    if (out_cookie == nullptr)
+        return false;
+    *out_cookie = 0;
+    sync::SpinLockGuard guard(m_cookie_lock);
+    for (u32 slot = 0; slot < kGuiSendTransactionCapacity; ++slot)
+    {
+        CallCookieSlot& row = m_call_cookies[slot];
+        if (row.active)
+            continue;
+        if (m_next_call_gen == 0 || m_next_call_gen >= (1ULL << 55))
+            return false;
+        const u64 cookie = MakeOpaqueCookie(m_next_call_gen++, slot);
+        row.active = true;
+        row.cookie = cookie;
+        row.owner_pid = owner_pid;
+        row.owner_tid = owner_tid;
+        row.deadline_ticks = deadline_ticks;
+        row.caller_endpoint = caller_endpoint;
+        row.call_identity = call_identity;
+        *out_cookie = cookie;
+        return true;
+    }
+    return false;
+}
+
+bool GuiSendBroker::AllocReplyCookie(u64 owner_pid, u64 owner_tid, GuiSendTaskEndpointIdentity dispatcher_endpoint,
+                                     const GuiSendServiceDispatchToken& dispatch_token, u64* out_cookie)
+{
+    if (out_cookie == nullptr)
+        return false;
+    *out_cookie = 0;
+    sync::SpinLockGuard guard(m_cookie_lock);
+    for (u32 slot = 0; slot < kGuiSendServiceDispatchFrameCapacity; ++slot)
+    {
+        ReplyCookieSlot& row = m_reply_cookies[slot];
+        if (row.active)
+            continue;
+        if (m_next_reply_gen == 0 || m_next_reply_gen >= (1ULL << 55))
+            return false;
+        const u64 cookie = MakeOpaqueCookie(m_next_reply_gen++, slot);
+        row.active = true;
+        row.cookie = cookie;
+        row.owner_pid = owner_pid;
+        row.owner_tid = owner_tid;
+        row.dispatcher_endpoint = dispatcher_endpoint;
+        row.dispatch_token = dispatch_token;
+        *out_cookie = cookie;
+        return true;
+    }
+    return false;
+}
+
+void GuiSendBroker::PurgeCookiesForTask(u64 pid, u64 tid)
+{
+    sync::SpinLockGuard guard(m_cookie_lock);
+    for (u32 slot = 0; slot < kGuiSendTransactionCapacity; ++slot)
+    {
+        if (m_call_cookies[slot].active && m_call_cookies[slot].owner_pid == pid &&
+            m_call_cookies[slot].owner_tid == tid)
+        {
+            m_call_cookies[slot] = {};
+        }
+    }
+    for (u32 slot = 0; slot < kGuiSendServiceDispatchFrameCapacity; ++slot)
+    {
+        if (m_reply_cookies[slot].active && m_reply_cookies[slot].owner_pid == pid &&
+            m_reply_cookies[slot].owner_tid == tid)
+        {
+            m_reply_cookies[slot] = {};
+        }
+    }
+}
+
+void GuiSendBroker::PurgeCookiesForProcess(u64 pid)
+{
+    sync::SpinLockGuard guard(m_cookie_lock);
+    for (u32 slot = 0; slot < kGuiSendTransactionCapacity; ++slot)
+    {
+        if (m_call_cookies[slot].active && m_call_cookies[slot].owner_pid == pid)
+            m_call_cookies[slot] = {};
+    }
+    for (u32 slot = 0; slot < kGuiSendServiceDispatchFrameCapacity; ++slot)
+    {
+        if (m_reply_cookies[slot].active && m_reply_cookies[slot].owner_pid == pid)
+            m_reply_cookies[slot] = {};
+    }
+}
+
+GuiSendServiceBeginResult GuiSendBroker::BeginCrossTask(u64 caller_pid, u64 caller_tid, u64 target_tid, u64 public_hwnd,
+                                                        u32 message, u64 wparam, u64 lparam, u64 now_ticks,
+                                                        u64 deadline_ticks, u64* out_call_cookie,
+                                                        GuiSendServiceWakeAction* out_wake)
+{
+    if (out_call_cookie != nullptr)
+        *out_call_cookie = 0;
+    if (out_wake != nullptr)
+        *out_wake = {};
+    if (out_call_cookie == nullptr || caller_pid == 0 || caller_tid == 0 || target_tid == 0)
+        return GuiSendServiceBeginResult::Rejected;
+    if (caller_tid == target_tid)
+        return GuiSendServiceBeginResult::SameTaskDirectRequired;
+
+    GuiSendTaskEndpointIdentity caller_ep = kInvalidGuiSendTaskEndpoint;
+    const GuiSendEndpointResult caller_r = m_service.EnsureTaskEndpoint(caller_pid, caller_tid, &caller_ep);
+    if (caller_r != GuiSendEndpointResult::Created && caller_r != GuiSendEndpointResult::Existing)
+        return GuiSendServiceBeginResult::TableFull;
+
+    GuiSendTaskEndpointIdentity target_ep = kInvalidGuiSendTaskEndpoint;
+    const GuiSendEndpointResult target_r = m_service.EnsureTaskEndpoint(caller_pid, target_tid, &target_ep);
+    if (target_r != GuiSendEndpointResult::Created && target_r != GuiSendEndpointResult::Existing)
+        return GuiSendServiceBeginResult::TableFull;
+
+    GuiSendServiceDispatchToken parent_dispatch = kInvalidGuiSendServiceDispatchToken;
+    u64 parent_deadline = 0;
+    if (!m_service.CurrentDispatchToken(caller_ep, &parent_dispatch, &parent_deadline))
+        return GuiSendServiceBeginResult::CallerEndpointStale;
+
+    u64 effective_deadline = deadline_ticks;
+    if (parent_deadline != 0 && effective_deadline > parent_deadline)
+        effective_deadline = parent_deadline;
+
+    GuiSendServiceBeginRequest req{};
+    req.caller_endpoint = caller_ep;
+    req.target_endpoint = target_ep;
+    req.parent_dispatch = parent_dispatch;
+    req.target_window_identity = public_hwnd;
+    req.wparam = wparam;
+    req.lparam = lparam;
+    req.absolute_deadline = effective_deadline;
+    req.message = message;
+    req.reserved = 0;
+
+    GuiSendServiceBeginOutput begin_out{};
+    const GuiSendServiceBeginResult begin_r = m_service.Begin(req, now_ticks, &begin_out);
+    if (begin_r != GuiSendServiceBeginResult::Created)
+        return begin_r;
+
+    if (!AllocCallCookie(caller_pid, caller_tid, effective_deadline, caller_ep, begin_out.call, out_call_cookie))
+    {
+        GuiSendServiceWakeAction ignored_wake{};
+        (void)m_service.DiscardCall(caller_ep, begin_out.call, &ignored_wake);
+        return GuiSendServiceBeginResult::TableFull;
+    }
+
+    if (out_wake != nullptr)
+        *out_wake = begin_out.wake;
+    return GuiSendServiceBeginResult::Created;
+}
+
+bool GuiSendBroker::LookupCallDeadline(u64 caller_pid, u64 caller_tid, u64 call_cookie, u64* out_deadline_ticks)
+{
+    if (out_deadline_ticks == nullptr || call_cookie == 0)
+        return false;
+    const u32 biased_slot = static_cast<u32>(call_cookie & 0xFFu);
+    if (biased_slot == 0 || biased_slot > kGuiSendTransactionCapacity)
+        return false;
+    sync::SpinLockGuard guard(m_cookie_lock);
+    const CallCookieSlot& row = m_call_cookies[biased_slot - 1u];
+    if (!row.active || row.cookie != call_cookie || row.owner_pid != caller_pid || row.owner_tid != caller_tid)
+        return false;
+    *out_deadline_ticks = row.deadline_ticks;
+    return true;
+}
+
+GuiSendBrokerWaitOutcome GuiSendBroker::PumpWaitingCall(u64 caller_pid, u64 caller_tid, u64 call_cookie, u64 now_ticks,
+                                                        GuiSendBrokerDispatchOut* out_dispatch, u64* out_reply_value,
+                                                        GuiSendServiceCompletionReason* out_reason,
+                                                        GuiSendServiceWakeAction* out_wake)
+{
+    if (out_dispatch != nullptr)
+        *out_dispatch = {};
+    if (out_reply_value != nullptr)
+        *out_reply_value = 0;
+    if (out_reason != nullptr)
+        *out_reason = GuiSendServiceCompletionReason::Invalid;
+    if (out_wake != nullptr)
+        *out_wake = {};
+    if (call_cookie == 0)
+        return GuiSendBrokerWaitOutcome::InvalidCookie;
+
+    const u32 biased_slot = static_cast<u32>(call_cookie & 0xFFu);
+    if (biased_slot == 0 || biased_slot > kGuiSendTransactionCapacity)
+        return GuiSendBrokerWaitOutcome::InvalidCookie;
+
+    GuiSendTaskEndpointIdentity caller_ep = kInvalidGuiSendTaskEndpoint;
+    GuiSendServiceCallIdentity call_id = kInvalidGuiSendServiceCallIdentity;
+    {
+        sync::SpinLockGuard guard(m_cookie_lock);
+        const CallCookieSlot& row = m_call_cookies[biased_slot - 1u];
+        if (!row.active || row.cookie != call_cookie || row.owner_pid != caller_pid || row.owner_tid != caller_tid)
+            return GuiSendBrokerWaitOutcome::InvalidCookie;
+        caller_ep = row.caller_endpoint;
+        call_id = row.call_identity;
+    }
+
+    GuiSendServiceWakeAction exp_wake{};
+    (void)m_service.ExpireDeadlines(now_ticks, &exp_wake);
+    if (out_wake != nullptr && exp_wake.wake_all != 0)
+        *out_wake = exp_wake;
+
+    GuiSendServicePumpOutput pump_out{};
+    const GuiSendServicePumpResult pr = m_service.Pump(caller_ep, call_id, now_ticks, &pump_out);
+    if (out_wake != nullptr && pump_out.wake.wake_all != 0)
+        *out_wake = pump_out.wake;
+
+    if (pr != GuiSendServicePumpResult::Pumped)
+    {
+        GuiSendServiceWakeAction discard_wake{};
+        (void)m_service.DiscardCall(caller_ep, call_id, &discard_wake);
+        if (out_wake != nullptr && discard_wake.wake_all != 0)
+            *out_wake = discard_wake;
+        {
+            sync::SpinLockGuard guard(m_cookie_lock);
+            CallCookieSlot& row = m_call_cookies[biased_slot - 1u];
+            if (row.active && row.cookie == call_cookie)
+                row = {};
+        }
+        return GuiSendBrokerWaitOutcome::Failed;
+    }
+
+    if (pump_out.kind == GuiSendServicePumpKind::Dispatch)
+    {
+        u64 reply_cookie = 0;
+        if (!AllocReplyCookie(caller_pid, caller_tid, caller_ep, pump_out.dispatch.reply_token, &reply_cookie))
+        {
+            GuiSendServiceWakeAction abort_wake{};
+            (void)m_service.AbortDispatch(caller_ep, pump_out.dispatch.reply_token, &abort_wake);
+            if (out_wake != nullptr && abort_wake.wake_all != 0)
+                *out_wake = abort_wake;
+            return GuiSendBrokerWaitOutcome::Idle;
+        }
+        if (out_dispatch != nullptr)
+        {
+            out_dispatch->reply_cookie = reply_cookie;
+            out_dispatch->hwnd = pump_out.dispatch.target_window_identity;
+            out_dispatch->wparam = pump_out.dispatch.wparam;
+            out_dispatch->lparam = pump_out.dispatch.lparam;
+            out_dispatch->message = pump_out.dispatch.message;
+        }
+        return GuiSendBrokerWaitOutcome::Dispatch;
+    }
+
+    if (pump_out.kind == GuiSendServicePumpKind::Completion)
+    {
+        {
+            sync::SpinLockGuard guard(m_cookie_lock);
+            CallCookieSlot& row = m_call_cookies[biased_slot - 1u];
+            if (row.active && row.cookie == call_cookie)
+                row = {};
+        }
+        if (out_reason != nullptr)
+            *out_reason = pump_out.completion.reason;
+        if (pump_out.completion.reason == GuiSendServiceCompletionReason::Reply)
+        {
+            if (out_reply_value != nullptr)
+                *out_reply_value = pump_out.completion.reply_value;
+            return GuiSendBrokerWaitOutcome::Completed;
+        }
+        return GuiSendBrokerWaitOutcome::Failed;
+    }
+
+    return GuiSendBrokerWaitOutcome::Idle;
+}
+
+bool GuiSendBroker::PumpInbound(u64 target_pid, u64 target_tid, u64 now_ticks, GuiSendBrokerDispatchOut* out_dispatch,
+                                GuiSendServiceWakeAction* out_wake)
+{
+    if (out_dispatch != nullptr)
+        *out_dispatch = {};
+    if (out_wake != nullptr)
+        *out_wake = {};
+
+    GuiSendTaskEndpointIdentity target_ep = kInvalidGuiSendTaskEndpoint;
+    if (!m_service.LookupTaskEndpoint(target_pid, target_tid, &target_ep))
+        return false;
+
+    GuiSendServiceWakeAction exp_wake{};
+    (void)m_service.ExpireDeadlines(now_ticks, &exp_wake);
+    if (out_wake != nullptr && exp_wake.wake_all != 0)
+        *out_wake = exp_wake;
+
+    GuiSendServicePumpOutput pump_out{};
+    const GuiSendServicePumpResult pr =
+        m_service.Pump(target_ep, kInvalidGuiSendServiceCallIdentity, now_ticks, &pump_out);
+    if (out_wake != nullptr && pump_out.wake.wake_all != 0)
+        *out_wake = pump_out.wake;
+
+    if (pr != GuiSendServicePumpResult::Pumped || pump_out.kind != GuiSendServicePumpKind::Dispatch)
+        return false;
+
+    u64 reply_cookie = 0;
+    if (!AllocReplyCookie(target_pid, target_tid, target_ep, pump_out.dispatch.reply_token, &reply_cookie))
+    {
+        GuiSendServiceWakeAction abort_wake{};
+        (void)m_service.AbortDispatch(target_ep, pump_out.dispatch.reply_token, &abort_wake);
+        if (out_wake != nullptr && abort_wake.wake_all != 0)
+            *out_wake = abort_wake;
+        return false;
+    }
+
+    if (out_dispatch != nullptr)
+    {
+        out_dispatch->reply_cookie = reply_cookie;
+        out_dispatch->hwnd = pump_out.dispatch.target_window_identity;
+        out_dispatch->wparam = pump_out.dispatch.wparam;
+        out_dispatch->lparam = pump_out.dispatch.lparam;
+        out_dispatch->message = pump_out.dispatch.message;
+    }
+    return true;
+}
+
+GuiSendServiceReplyResult GuiSendBroker::CommitReplyCookie(u64 dispatcher_pid, u64 dispatcher_tid, u64 reply_cookie,
+                                                           u64 now_ticks, u64 reply_value,
+                                                           GuiSendServiceWakeAction* out_wake)
+{
+    if (out_wake != nullptr)
+        *out_wake = {};
+    if (reply_cookie == 0)
+        return GuiSendServiceReplyResult::Rejected;
+
+    const u32 biased_slot = static_cast<u32>(reply_cookie & 0xFFu);
+    if (biased_slot == 0 || biased_slot > kGuiSendServiceDispatchFrameCapacity)
+        return GuiSendServiceReplyResult::Rejected;
+
+    GuiSendTaskEndpointIdentity dispatcher_ep = kInvalidGuiSendTaskEndpoint;
+    GuiSendServiceDispatchToken token = kInvalidGuiSendServiceDispatchToken;
+    {
+        sync::SpinLockGuard guard(m_cookie_lock);
+        const ReplyCookieSlot& row = m_reply_cookies[biased_slot - 1u];
+        if (!row.active || row.cookie != reply_cookie || row.owner_pid != dispatcher_pid ||
+            row.owner_tid != dispatcher_tid)
+        {
+            return GuiSendServiceReplyResult::WrongDispatcher;
+        }
+        dispatcher_ep = row.dispatcher_endpoint;
+        token = row.dispatch_token;
+    }
+
+    GuiSendServiceWakeAction wake{};
+    const GuiSendServiceReplyResult rr = m_service.CommitReply(dispatcher_ep, token, now_ticks, reply_value, &wake);
+    if (out_wake != nullptr)
+        *out_wake = wake;
+
+    // Popped/terminal outcomes retire the cookie; ActiveChild retains it for
+    // exact retry once the nested child send finishes.
+    if (rr == GuiSendServiceReplyResult::Committed || rr == GuiSendServiceReplyResult::DeadlineExpired ||
+        rr == GuiSendServiceReplyResult::Terminal || rr == GuiSendServiceReplyResult::Stale ||
+        rr == GuiSendServiceReplyResult::EndpointStale)
+    {
+        sync::SpinLockGuard guard(m_cookie_lock);
+        ReplyCookieSlot& row = m_reply_cookies[biased_slot - 1u];
+        if (row.active && row.cookie == reply_cookie)
+            row = {};
+    }
+    return rr;
+}
+
+void GuiSendBroker::AbortDispatchCookie(u64 dispatcher_pid, u64 dispatcher_tid, u64 reply_cookie, u64,
+                                        GuiSendServiceWakeAction* out_wake)
+{
+    if (out_wake != nullptr)
+        *out_wake = {};
+    if (reply_cookie == 0)
+        return;
+
+    const u32 biased_slot = static_cast<u32>(reply_cookie & 0xFFu);
+    if (biased_slot == 0 || biased_slot > kGuiSendServiceDispatchFrameCapacity)
+        return;
+
+    GuiSendTaskEndpointIdentity dispatcher_ep = kInvalidGuiSendTaskEndpoint;
+    GuiSendServiceDispatchToken token = kInvalidGuiSendServiceDispatchToken;
+    {
+        sync::SpinLockGuard guard(m_cookie_lock);
+        const ReplyCookieSlot& row = m_reply_cookies[biased_slot - 1u];
+        if (!row.active || row.cookie != reply_cookie || row.owner_pid != dispatcher_pid ||
+            row.owner_tid != dispatcher_tid)
+        {
+            return;
+        }
+        dispatcher_ep = row.dispatcher_endpoint;
+        token = row.dispatch_token;
+    }
+
+    if (m_service.AbortDispatch(dispatcher_ep, token, out_wake))
+    {
+        sync::SpinLockGuard guard(m_cookie_lock);
+        ReplyCookieSlot& row = m_reply_cookies[biased_slot - 1u];
+        if (row.active && row.cookie == reply_cookie)
+            row = {};
+    }
+}
+
+bool GuiSendBroker::CancelCallCookie(u64 caller_pid, u64 caller_tid, u64 call_cookie,
+                                     GuiSendServiceWakeAction* out_wake)
+{
+    if (out_wake != nullptr)
+        *out_wake = {};
+    if (call_cookie == 0)
+        return false;
+
+    const u32 biased_slot = static_cast<u32>(call_cookie & 0xFFu);
+    if (biased_slot == 0 || biased_slot > kGuiSendTransactionCapacity)
+        return false;
+
+    GuiSendTaskEndpointIdentity caller_ep = kInvalidGuiSendTaskEndpoint;
+    GuiSendServiceCallIdentity call_id = kInvalidGuiSendServiceCallIdentity;
+    {
+        sync::SpinLockGuard guard(m_cookie_lock);
+        CallCookieSlot& row = m_call_cookies[biased_slot - 1u];
+        if (!row.active || row.cookie != call_cookie || row.owner_pid != caller_pid || row.owner_tid != caller_tid)
+            return false;
+        caller_ep = row.caller_endpoint;
+        call_id = row.call_identity;
+        row = {};
+    }
+
+    return m_service.DiscardCall(caller_ep, call_id, out_wake);
+}
+
+bool GuiSendBroker::HasInboundPending(u64 pid, u64 tid)
+{
+    return m_service.HasInboundPending(pid, tid);
+}
+
+u32 GuiSendBroker::OnWindowClose(u64 owner_pid, u64 owner_tid, u64 public_hwnd, GuiSendServiceWakeAction* out_wake)
+{
+    if (out_wake != nullptr)
+        *out_wake = {};
+    GuiSendTaskEndpointIdentity ep = kInvalidGuiSendTaskEndpoint;
+    if (!m_service.LookupTaskEndpoint(owner_pid, owner_tid, &ep))
+        return 0;
+    return m_service.CancelTargetWindow(ep, public_hwnd, out_wake);
+}
+
+bool GuiSendBroker::OnTaskReap(u64 pid, u64 tid, GuiSendServiceWakeAction* out_wake)
+{
+    if (out_wake != nullptr)
+        *out_wake = {};
+    GuiSendTaskEndpointIdentity ep = kInvalidGuiSendTaskEndpoint;
+    bool closed = false;
+    if (m_service.LookupTaskEndpoint(pid, tid, &ep))
+    {
+        GuiSendEndpointCloseSummary summary{};
+        if (m_service.CloseTaskEndpoint(ep, &summary) == GuiSendEndpointCloseResult::Closed)
+        {
+            closed = true;
+            if (out_wake != nullptr)
+                *out_wake = summary.wake;
+        }
+    }
+    PurgeCookiesForTask(pid, tid);
+    return closed;
+}
+
+u32 GuiSendBroker::OnProcessReap(u64 pid, GuiSendServiceWakeAction* out_wake)
+{
+    const u32 closed = m_service.CloseProcessEndpoints(pid, out_wake);
+    PurgeCookiesForProcess(pid);
+    return closed;
+}
+
+u32 GuiSendBroker::ActiveCallCookieCount()
+{
+    sync::SpinLockGuard guard(m_cookie_lock);
+    u32 count = 0;
+    for (u32 slot = 0; slot < kGuiSendTransactionCapacity; ++slot)
+    {
+        if (m_call_cookies[slot].active)
+            ++count;
+    }
+    return count;
+}
+
+u32 GuiSendBroker::ActiveReplyCookieCount()
+{
+    sync::SpinLockGuard guard(m_cookie_lock);
+    u32 count = 0;
+    for (u32 slot = 0; slot < kGuiSendServiceDispatchFrameCapacity; ++slot)
+    {
+        if (m_reply_cookies[slot].active)
+            ++count;
+    }
+    return count;
+}
 
 } // namespace duetos::drivers::video

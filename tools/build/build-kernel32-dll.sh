@@ -489,6 +489,7 @@ set +e
     /export:ReadProcessMemory /export:DebugBreak /export:GetThreadTimes /export:GetProcessTimes \
     /export:GetDynamicTimeZoneInformation /export:PowerCreateRequest /export:PowerSetRequest \
     /export:PowerClearRequest /export:GetConsoleWindow /export:Module32FirstW /export:Module32NextW \
+    /export:ReadDirectoryChangesW \
     /out:"${DLL}" \
     "${OBJS[@]}" \
     "${NTDLL_LIB}" 2>&1 | grep -v "align specified without /driver"

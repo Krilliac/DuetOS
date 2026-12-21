@@ -128,8 +128,9 @@ chunk. Tombstones mark deletions so a subsequent read returns
   against the quota. Overwriting an existing `(key, name)` value updates in
   place without consuming a new slot, and deleting a non-static value (or
   deleting its dynamic parent key) returns its slot to its creator's share,
-  whoever deletes it. Values restored from `REGISTRY.HIV` at boot carry
-  `quota_owner = 0` and count against the global 512 cap only.
+  whoever deletes it. Values restored from `REGISTRY.HIV` at boot carry a
+  persisted durable owner tag (`uh:<hex>`, `p:<proc>`, `anon`, or `legacy`)
+  so cross-boot quotas stay enforced (`cl-sec 6b`).
 - **Bounded exhaustion.** Reaching the per-spawn-tree quota, the 512-slot
   global cap, or a `KMalloc` chunk-allocation failure returns
   `STATUS_INSUFFICIENT_RESOURCES` (`ERROR_NOT_ENOUGH_MEMORY`); nothing is
@@ -214,11 +215,11 @@ human-readable after the header so an operator can inspect it on
 another OS.
 
 ```
-k|80000001|Software\MyApp
-k|80000001|Software\MyApp\Settings
-v|80000001|Software\MyApp\Settings|Theme|1|6461726b00
-v|80000001|Volatile Environment|USERNAME|1|616c69636500
-t|80000002|Software\Foo|Bar
+k|80000001|Software\MyApp|u:alice
+k|80000001|Software\MyApp\Settings|u:alice
+v|80000001|Software\MyApp\Settings|Theme|1|6461726b00|u:alice
+v|80000001|Volatile Environment|USERNAME|1|616c69636500|u:alice
+t|80000002|Software\Foo|Bar|u:alice
 ```
 
 Each line:
@@ -227,6 +228,11 @@ Each line:
 - Root sentinel as 8-digit hex (`80000002` = HKLM, `80000001` = HKCU, …)
 - Path
 - For `v` / `t`: name; for `v`: `type|data_hex`
+- Optional trailing `|<owner>` durable quota owner tag (`u:<username>` when an
+  authenticated session is active, `p:<proc_name>` or `anon` when unauthenticated;
+  older v1 records omitting the field load as `legacy`). Restored entries retain
+  their durable owner so the 16-key and 128-value per-owner shares continue to
+  be enforced across reboots.
 
 `k` records come first, so load re-creates every app-created key
 (empty ones included) before its values. A `v` record whose key is
@@ -380,11 +386,11 @@ issue this syscall.
   app-created keys (16 per spawn tree); refusal with
   `STATUS_INSUFFICIENT_RESOURCES` once full.
 - **Path length cap** — 128 chars. Names — 64. Payload — 256 bytes.
-- **Key and value quotas are per boot.** Keys and values restored from the
-  hive carry `quota_owner = 0`, so a spawn tree re-run across reboots can
-  still accumulate more slots over multiple boots. Closing that needs a
-  durable per-user owner persisted in hive records — a hive-format change
-  (`// GAP:` at `kDynKeysPerProcess` and `kSidecarValuesPerProcess`).
+- **Cross-boot durable owner quotas (`cl-sec 6b`).** `k|`, `v|`, and `t|`
+  hive records carry an optional trailing durable owner tag (`uh:<hex>` for
+  authenticated users, `p:<proc>` / `anon` for unauthenticated callers, or
+  `legacy` for legacy ownerless v1 records) so restored keys and values
+  continue counting against their owner across reboots.
 - **No persistence schema migration.** Format changes need a manual
   hive rewrite tool.
 - **No FAT32 root volume** — the registry is boot-volatile and

@@ -16,6 +16,7 @@
 
 #include "../common/duet32_gdi_abi.h"
 #include "../common/duet32_syscall.h"
+#include "../common/duet_gui_send.h"
 
 typedef unsigned int DWORD;
 typedef unsigned int UINT;
@@ -83,6 +84,7 @@ typedef LRESULT(__stdcall* WNDPROC)(HWND hwnd, UINT msg, WPARAM w, LPARAM l);
 #define SYS_WIN_GET_FOCUS 98
 #define SYS_WIN_CARET 99
 #define SYS_WIN32_EXT_OP 240
+#define SYS_WIN_SEND_MSG 247
 /* SYS_WIN32_EXT_OP sub-ops (kernel/subsystems/win32/compat_ext_syscall.h). */
 #define USER32_EXT_WIN_OWNER 4u
 #define USER32_EXT_WIN_GET_TEXT 5u

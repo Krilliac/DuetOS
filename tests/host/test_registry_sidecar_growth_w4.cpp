@@ -19,8 +19,10 @@
 //      - Deleting a non-static value (or its parent dynamic key) returns the
 //        slot to its creator's quota even when deleted by another process.
 //      - Distinct ResourceDomains are unaffected.
-//      - Values restored from REGISTRY.HIV carry quota_owner == 0 and do not
-//        consume a boot process's share.
+//      - Values restored from REGISTRY.HIV carry durable owner tags (cl-sec 6b)
+//        so restored entries keep counting against their authenticated user (or
+//        unauthenticated writers for restored non-user/legacy slots) while
+//        leaving distinct authenticated users their full 128-slot share.
 //   3. Global exhaustion (4 domains x 128 = 512 -> 5th domain gets
 //      STATUS_INSUFFICIENT_RESOURCES with zero partial state), plus simulated
 //      KMalloc OOM at the 32 -> 64 chunk growth boundary (fails cleanly with
@@ -48,10 +50,12 @@
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "sched/sched.h"
+#include "security/auth.h"
 #include "subsystems/win32/registry.h"
 #include "sync/spinlock.h"
 #include "util/crc32.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -99,6 +103,7 @@ std::atomic<u64> g_kfree_under_lock{0};
 fat::Volume g_vol{};
 bool g_have_volume = true;
 std::map<std::string, std::vector<u8>> g_files;
+std::string g_auth_user;
 
 std::string NormPath(const char* path)
 {
@@ -127,6 +132,24 @@ bool ProcessHasCap(const Process* process, Cap cap)
 u64 RecordSandboxDenial(Cap)
 {
     return 0;
+}
+AuthSessionSnapshot AuthCurrentSessionUser(char* out_user, u32 out_cap)
+{
+    if (out_user != nullptr && out_cap > 0)
+    {
+        if (g_auth_user.empty())
+        {
+            out_user[0] = '\0';
+        }
+        else
+        {
+            const std::size_t n = std::min<std::size_t>(g_auth_user.size(), static_cast<std::size_t>(out_cap - 1));
+            std::memcpy(out_user, g_auth_user.data(), n);
+            out_user[n] = '\0';
+        }
+    }
+    return AuthSessionSnapshot{!g_auth_user.empty(), g_auth_user.empty() ? AuthRole::Guest : AuthRole::User,
+                               AuthChannel::Local, g_auth_user.empty() ? 0ULL : 1ULL};
 }
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
 void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
@@ -429,6 +452,11 @@ void TestGrowthBeyond32AndHiveRoundTrip()
     EXPECT_EQ(g_kmalloc_calls.load(), 0u);
     EXPECT_EQ(g_live_allocs.load(), 0);
 
+    // First 32 values were written unauthenticated above; now sign in as
+    // "alice" for #33..#99 (68 values) so post-reboot quota enforcement
+    // (cl-sec 6b) keeps them charged to alice while leaving a distinct
+    // post-reboot user ("carol") with her full 128-slot share.
+    g_auth_user = "alice";
     // Writing value #33..#99 grows dynamically via KMalloc chunks (64 -> 96 -> 128).
     for (u32 i = 32; i < 100; ++i)
     {
@@ -439,7 +467,8 @@ void TestGrowthBeyond32AndHiveRoundTrip()
     EXPECT_EQ(g_kmalloc_under_lock.load(), 0u);
     EXPECT_EQ(CloseKey(h1), kStatusSuccess);
 
-    // Second process writes 80 more values (180 total > 128).
+    // Second user ("bob") writes 80 more values (180 total > 128).
+    g_auth_user = "bob";
     g_current = &p2;
     u64 h2 = 0;
     EXPECT_EQ(OpenKey(reg::kHkeyCurrentUser, "Software\\W4Grow", &h2), kStatusSuccess);
@@ -490,14 +519,19 @@ void TestGrowthBeyond32AndHiveRoundTrip()
         EXPECT_EQ(got, 1000u + i);
     }
 
-    // Restored values carry quota_owner == 0, so p1 still gets its full 128-slot
-    // boot share on top of the 180 restored entries (total 308 <= 512).
+    // cl-sec 6b durable owner: alice's first 32 values were written unauthenticated
+    // ("p:...") and 68 as "uh:<hex(alice)>", while bob wrote 80 as "uh:<hex(bob)>". A distinct
+    // authenticated user ("carol") gets her full 128-slot share on top of the
+    // 180 restored entries (total 308 <= 512), while unauthenticated callers are
+    // capped by the restored non-user entries.
+    g_auth_user = "carol";
     for (u32 i = 0; i < kExpectedValueQuota; ++i)
     {
         const std::string name = "PostBoot" + std::to_string(i);
         EXPECT_EQ(SetDword(h1, name.c_str(), 9000u + i), kStatusSuccess);
     }
     EXPECT_EQ(SetDword(h1, "PostBootOver", 1u), kStatusInsufficientResources);
+    g_auth_user.clear();
     EXPECT_EQ(CloseKey(h1), kStatusSuccess);
 }
 
@@ -823,6 +857,58 @@ void TestThreadedGrowthAndLockOrder()
     EXPECT_EQ(g_kfree_under_lock.load(), 0u);
 }
 
+// 6. Cross-boot durable value ownership (cl-sec 6b): restored values keep
+//    their persisted owner and continue counting against their durable quota.
+void TestDurableValueOwnerQuotaPersistsAcrossReload()
+{
+    ResetAll();
+    g_have_volume = true;
+    g_auth_user = "alice";
+
+    core::Process alice1 = MakeProc(601, 41, 1);
+    g_current = &alice1;
+    u64 hk = 0;
+    EXPECT_EQ(CreateKey(reg::kHkeyCurrentUser, "Software\\W4DurVal", &hk), kStatusSuccess);
+    for (u32 i = 0; i < kExpectedValueQuota; ++i)
+    {
+        const std::string name = "V" + std::to_string(i);
+        EXPECT_EQ(SetDword(hk, name.c_str(), i), kStatusSuccess);
+    }
+    EXPECT_EQ(SetDword(hk, "OverBoot1", 1u), kStatusInsufficientResources);
+    EXPECT_EQ(CloseKey(hk), kStatusSuccess);
+    EXPECT_TRUE(reg::RegistryHiveSave() == reg::HiveSaveResult::Saved ||
+                reg::RegistryHiveSave() == reg::HiveSaveResult::Unchanged);
+
+    // Reboot into fresh pools + fresh PID/domain for "alice".
+    reg::detail::SidecarReset();
+    reg::detail::DynKeysReset();
+    reg::RegistryHiveLoad();
+
+    core::Process alice2 = MakeProc(602, 42, 2);
+    g_current = &alice2;
+    EXPECT_EQ(OpenKey(reg::kHkeyCurrentUser, "Software\\W4DurVal", &hk), kStatusSuccess);
+    EXPECT_EQ(SetDword(hk, "OverBoot2", 2u), kStatusInsufficientResources);
+
+    // Different authenticated user "bob" still gets his share.
+    g_auth_user = "bob";
+    core::Process bob2 = MakeProc(603, 43, 3);
+    g_current = &bob2;
+    u64 hbob = 0;
+    EXPECT_EQ(OpenKey(reg::kHkeyCurrentUser, "Software\\W4DurVal", &hbob), kStatusSuccess);
+    EXPECT_EQ(SetDword(hbob, "BobVal", 77u), kStatusSuccess);
+    EXPECT_EQ(CloseKey(hbob), kStatusSuccess);
+
+    // Deleting one restored value returns 1 slot to "alice".
+    g_auth_user = "alice";
+    g_current = &alice2;
+    EXPECT_EQ(DeleteValue(hk, "V0"), kStatusSuccess);
+    EXPECT_EQ(SetDword(hk, "Replacement", 88u), kStatusSuccess);
+    EXPECT_EQ(CloseKey(hk), kStatusSuccess);
+
+    g_auth_user.clear();
+    ResetAll();
+}
+
 } // namespace
 
 int main()
@@ -832,5 +918,6 @@ int main()
     TestGlobalExhaustionAndOom();
     TestKeyQuotaAndCapGatePreserved();
     TestThreadedGrowthAndLockOrder();
+    TestDurableValueOwnerQuotaPersistsAcrossReload();
     return duetos_host_test::finish_main("registry_sidecar_growth_w4");
 }

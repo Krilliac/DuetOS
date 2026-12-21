@@ -601,6 +601,8 @@ static BOOL user32_peek_core(struct user32_msg32* msg, HWND filter, int remove)
     }
 }
 
+static void user32_dispatch_inbound_sends(void);
+
 __declspec(dllexport) BOOL __stdcall GetMessageA(void* lpMsg, HWND hWnd, UINT min, UINT max)
 {
     (void)min;
@@ -611,8 +613,14 @@ __declspec(dllexport) BOOL __stdcall GetMessageA(void* lpMsg, HWND hWnd, UINT mi
 
     for (;;)
     {
+        user32_dispatch_inbound_sends();
         struct user32_msg_wire wire = {0, 0, 0, 0, 0, 0, 0, 0};
         const int rv = duet_syscall2(SYS_WIN_GET_MSG, (unsigned)(unsigned long)&wire, (unsigned)(unsigned long)hWnd);
+        if (rv == DUET_WIN_GET_MSG_INBOUND_SEND)
+        {
+            user32_dispatch_inbound_sends();
+            continue;
+        }
         /* rv = 1 for a normal message, 0 when the dequeued message was
          * WM_QUIT, -1 on a bad pointer. Win32 callers treat -1 the same
          * as 0 (break the loop), so both fall through un-translated. */
@@ -640,6 +648,7 @@ __declspec(dllexport) BOOL __stdcall PeekMessageA(void* lpMsg, HWND hWnd, UINT m
     (void)max;
     if (!lpMsg)
         return 0;
+    user32_dispatch_inbound_sends();
     struct user32_msg32* msg = (struct user32_msg32*)lpMsg;
     const int remove = (flags & PM_REMOVE) ? 1 : 0;
     return user32_peek_core(msg, hWnd, remove);
@@ -692,18 +701,89 @@ __declspec(dllexport) LRESULT __stdcall DispatchMessageW(const void* lpMsg)
     return user32_dispatch_core(lpMsg);
 }
 
-/* SendMessage is synchronous: it must return the WNDPROC's result,
- * so it resolves the proc and calls it directly rather than queueing.
- * A cross-process or cross-thread target yields 0 because the kernel
- * refuses the WNDPROC read until a synchronous broker exists. */
+/* SendMessage is synchronous: same-thread windows invoke WndProc directly
+ * after SYS_WIN_SEND_MSG(BEGIN) confirms same-task ownership; same-process
+ * cross-thread sends are brokered through kernel GuiSendService /
+ * GuiSendBroker so the target thread runs its own WndProc on its own stack. */
+static void user32_gui_send_zero_pkt(struct DuetGuiSendPacket* p)
+{
+    p->hwnd = 0;
+    p->wparam = 0;
+    p->lparam = 0;
+    p->cookie = 0;
+    p->reply_value = 0;
+    p->message = 0;
+    p->timeout_ms = 0;
+    p->status = 0;
+    p->reserved = 0;
+    p->reserved2 = 0;
+}
+static int user32_gui_send_syscall(unsigned int op, struct DuetGuiSendPacket* pkt)
+{
+    return duet_syscall3(SYS_WIN_SEND_MSG, op, (unsigned)(unsigned long)pkt, (unsigned)sizeof(*pkt));
+}
+static void user32_dispatch_one_inbound_send(const struct DuetGuiSendPacket* disp)
+{
+    HWND target = (HWND)(unsigned long)disp->hwnd;
+    WNDPROC proc = (WNDPROC)(unsigned long)user32_get_long(target, GWLP_WNDPROC);
+    LRESULT res = proc ? proc(target, disp->message, (WPARAM)disp->wparam, (LPARAM)disp->lparam) : 0;
+    struct DuetGuiSendPacket rep;
+    user32_gui_send_zero_pkt(&rep);
+    rep.cookie = disp->cookie;
+    rep.reply_value = (unsigned long long)(unsigned long)res;
+    (void)user32_gui_send_syscall(DUET_GUI_SEND_OP_REPLY, &rep);
+}
+static void user32_dispatch_inbound_sends(void)
+{
+    for (unsigned int i = 0; i < 16u; ++i)
+    {
+        struct DuetGuiSendPacket pkt;
+        user32_gui_send_zero_pkt(&pkt);
+        const int rv = user32_gui_send_syscall(DUET_GUI_SEND_OP_PUMP_INBOUND, &pkt);
+        if (rv != (int)DUET_GUI_SEND_STATUS_DISPATCH || pkt.status != DUET_GUI_SEND_STATUS_DISPATCH)
+            break;
+        user32_dispatch_one_inbound_send(&pkt);
+    }
+}
 static LRESULT user32_send_core(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
     if (!h)
         return 0;
-    WNDPROC proc = (WNDPROC)(unsigned long)user32_get_long(h, GWLP_WNDPROC);
-    if (!proc)
+    struct DuetGuiSendPacket pkt;
+    user32_gui_send_zero_pkt(&pkt);
+    pkt.hwnd = (unsigned long long)(unsigned long)h;
+    pkt.wparam = (unsigned long long)w;
+    pkt.lparam = (unsigned long long)l;
+    pkt.message = msg;
+    pkt.timeout_ms = 0;
+
+    const int rv = user32_gui_send_syscall(DUET_GUI_SEND_OP_BEGIN, &pkt);
+    if (rv == (int)DUET_GUI_SEND_STATUS_SAME_TASK_DIRECT)
+    {
+        WNDPROC proc = (WNDPROC)(unsigned long)user32_get_long(h, GWLP_WNDPROC);
+        if (!proc)
+            return 0;
+        return proc(h, msg, w, l);
+    }
+    if (rv != (int)DUET_GUI_SEND_STATUS_QUEUED || pkt.cookie == 0)
         return 0;
-    return proc(h, msg, w, l);
+
+    const unsigned long long call_cookie = pkt.cookie;
+    for (;;)
+    {
+        struct DuetGuiSendPacket wait_pkt;
+        user32_gui_send_zero_pkt(&wait_pkt);
+        wait_pkt.cookie = call_cookie;
+        const int wrv = user32_gui_send_syscall(DUET_GUI_SEND_OP_WAIT_OR_PUMP, &wait_pkt);
+        if (wrv == (int)DUET_GUI_SEND_STATUS_DISPATCH && wait_pkt.status == DUET_GUI_SEND_STATUS_DISPATCH)
+        {
+            user32_dispatch_one_inbound_send(&wait_pkt);
+            continue;
+        }
+        if (wrv == (int)DUET_GUI_SEND_STATUS_COMPLETED && wait_pkt.status == DUET_GUI_SEND_STATUS_COMPLETED)
+            return (LRESULT)(unsigned long)wait_pkt.reply_value;
+        return 0;
+    }
 }
 
 __declspec(dllexport) LRESULT __stdcall SendMessageA(HWND h, UINT msg, WPARAM w, LPARAM l)

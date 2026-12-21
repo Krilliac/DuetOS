@@ -32,6 +32,7 @@
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "sched/sched.h"
+#include "security/auth.h"
 #include "subsystems/win32/registry.h"
 #include "sync/spinlock.h"
 
@@ -93,6 +94,12 @@ bool ProcessHasCap(const Process* process, Cap)
 u64 RecordSandboxDenial(Cap)
 {
     return 0;
+}
+AuthSessionSnapshot AuthCurrentSessionUser(char* out_user, u32 out_cap)
+{
+    if (out_user != nullptr && out_cap > 0)
+        out_user[0] = '\0';
+    return AuthSessionSnapshot{false, AuthRole::Guest, AuthChannel::Local, 0};
 }
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
 void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}

@@ -25,10 +25,12 @@
 #include "arch/x86_64/serial.h"
 #include "fs/dir_snapshot.h"
 #include "fs/fs_watch.h"
+#include "fs/vfs.h"
 #include "log/klog.h"
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "sched/sched.h"
+#include "subsystems/win32/dir_notify_match.h"
 #include "subsystems/win32/dir_notify_quota.h"
 #include "sync/spinlock.h"
 #include "syscall/syscall.h"
@@ -149,7 +151,8 @@ struct DirNotifySub
     bool in_use;
     bool subtree;
     bool closed;
-    u8 _pad;
+    bool has_fat32_volume;
+    u32 fat32_volume;
     u32 filter;      // FILE_NOTIFY_CHANGE_* bits
     u32 last_action; // FILE_ACTION_*
     u32 dir_slot;
@@ -157,7 +160,7 @@ struct DirNotifySub
     u64 event_sequence;
     core::Process* owner;
     char path[64];
-    char last_name[64]; // leaf of the published event
+    char last_name[64]; // relative subpath of the published event
     sched::WaitQueue wq;
 };
 
@@ -181,16 +184,6 @@ void AdvanceDirNotifySequenceLocked(DirNotifySub& sub)
             return;
         }
     }
-}
-
-bool DirPathEqual(const char* a, const char* b)
-{
-    while (*a != '\0' && *b != '\0' && *a == *b)
-    {
-        ++a;
-        ++b;
-    }
-    return *a == '\0' && *b == '\0';
 }
 
 // Kernel FsWatchMask -> Win32 FILE_ACTION_*
@@ -240,38 +233,6 @@ u32 WatchMaskToFileAction(u32 watch_mask)
     return kFileActionModified;
 }
 
-// Strip leading '/' chars, then return the leaf component.
-const char* PathLeaf(const char* path)
-{
-    const char* leaf = path;
-    for (const char* p = path; *p != '\0'; ++p)
-        if (*p == '/')
-            leaf = p + 1;
-    return leaf;
-}
-
-bool PathParentMatches(const char* watch_path, const char* event_path)
-{
-    // True iff watch_path equals the parent directory of event_path.
-    const char* last_slash = nullptr;
-    for (const char* q = event_path; *q != '\0'; ++q)
-        if (*q == '/')
-            last_slash = q;
-    if (last_slash == nullptr)
-        return false;
-    const u32 parent_len = static_cast<u32>(last_slash - event_path);
-    if (parent_len == 0)
-        return watch_path[0] == '/' && watch_path[1] == '\0';
-    u32 ci = 0;
-    while (ci < parent_len)
-    {
-        if (watch_path[ci] != event_path[ci])
-            return false;
-        ++ci;
-    }
-    return watch_path[parent_len] == '\0';
-}
-
 } // namespace
 
 namespace
@@ -292,7 +253,7 @@ void CancelDirNotifyForHandleLocked(core::Process* proc, u32 dir_slot)
     sync::SpinLockRelease(g_dir_notify_lock, notify_flags);
 }
 
-void Win32DirNotifyPublish(const char* path, u32 watch_mask)
+void Win32DirNotifyPublish(fs::FsWatchVolume volume, const char* path, u32 watch_mask)
 {
     if (path == nullptr || path[0] == '\0' || watch_mask == 0)
         return;
@@ -302,24 +263,21 @@ void Win32DirNotifyPublish(const char* path, u32 watch_mask)
         DirNotifySub& s = g_dir_notify_pool[i];
         if (!s.in_use || s.closed)
             continue;
-        if (!MaskMatchesFilter(watch_mask, s.filter))
+        if (!Win32DirNotifyVolumeMatches(s.has_fat32_volume, s.fat32_volume, volume.backend, volume.handle,
+                                         static_cast<u32>(fs::VfsBackend::Fat32)))
             continue;
-        bool match = DirPathEqual(s.path, path);
-        if (!match && s.subtree)
-            match = PathParentMatches(s.path, path);
-        if (!match)
+        if (!MaskMatchesFilter(watch_mask, s.filter))
             continue;
         // One-shot subscription: keep the FIRST pending record. A later publish (a
         // write right after a create or rename) must not overwrite it, or the
         // ADDED / RENAMED record would be lost before the waiter consumes it.
         if (s.last_action != 0)
             continue;
-        // Record event into the slot (single-event-per-call v0).
-        const char* leaf = PathLeaf(path);
-        u32 li = 0;
-        for (; li < sizeof(s.last_name) - 1 && leaf[li] != '\0'; ++li)
-            s.last_name[li] = leaf[li];
-        s.last_name[li] = '\0';
+        // Match immediate children unconditionally, and component-bounded
+        // descendants when s.subtree is set, writing the watched-dir-relative
+        // Win32 subpath ('/' -> '\\') into s.last_name.
+        if (!Win32DirNotifyMatchEvent(s.path, path, s.subtree, s.last_name, static_cast<u32>(sizeof(s.last_name))))
+            continue;
         s.last_action = WatchMaskToFileAction(watch_mask);
         AdvanceDirNotifySequenceLocked(s);
         sched::WaitQueueWakeOne(&s.wq);
@@ -331,7 +289,7 @@ void Win32DirNotifyPublish(const char* path, u32 watch_mask)
 
 void Win32DirNotifyInit()
 {
-    (void)::duetos::fs::FsWatchRegisterSink(&Win32DirNotifyPublish);
+    (void)::duetos::fs::FsWatchRegisterVolumeSink(&Win32DirNotifyPublish);
 }
 
 i64 SysDirNotify(u64 handle, u64 filter, u64 watch_subtree, u64 user_buf, u64 buf_len)
@@ -376,7 +334,8 @@ i64 SysDirNotify(u64 handle, u64 filter, u64 watch_subtree, u64 user_buf, u64 bu
             s.in_use = true;
             s.subtree = (watch_subtree != 0);
             s.closed = false;
-            s._pad = 0;
+            s.has_fat32_volume = (dh.cursor_dir != 0);
+            s.fat32_volume = dh.cursor_volume;
             s.filter = static_cast<u32>(filter);
             s.last_action = 0;
             s.dir_slot = slot;

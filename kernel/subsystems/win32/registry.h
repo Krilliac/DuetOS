@@ -167,21 +167,95 @@ bool RegistryQuery(u64 root, const char* path, char* out, u32 out_cap);
 namespace detail
 {
 
+/// Max length (including NUL) of a persisted durable owner tag carried
+/// on `k|`, `v|`, and `t|` hive records (`uh:<up-to-62-hex-chars>` for
+/// reversible 31-byte authenticated usernames, legacy `u:<name>`,
+/// `p:<proc>`, `anon`, or `legacy`).
+inline constexpr u32 kDurableOwnerMax = 68;
+
+/// Strict grammar validator for persisted durable owner tags (shared by
+/// registry.cpp and registry_hive.cpp):
+///   - "anon" or "legacy"
+///   - "uh:<2..62 even lowercase hex chars decoding to printable 0x21..0x7E>"
+///   - "u:<1..31 [A-Za-z0-9_.-]>" (legacy v1 user tag; normalized to uh: on load)
+///   - "p:<1..65 [A-Za-z0-9_.-]>" (unauthenticated process name)
+inline bool IsValidDurableOwnerTag(const char* s, u64 len)
+{
+    if (s == nullptr || len == 0 || len >= kDurableOwnerMax)
+        return false;
+    auto is_safe_ident = [](char c) -> bool
+    {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' ||
+               c == '-';
+    };
+    auto hex_nibble = [](char c) -> int
+    {
+        if (c >= '0' && c <= '9')
+            return c - '0';
+        if (c >= 'a' && c <= 'f')
+            return 10 + (c - 'a');
+        return -1;
+    };
+    if (len == 4 && s[0] == 'a' && s[1] == 'n' && s[2] == 'o' && s[3] == 'n')
+        return true;
+    if (len == 6 && s[0] == 'l' && s[1] == 'e' && s[2] == 'g' && s[3] == 'a' && s[4] == 'c' && s[5] == 'y')
+        return true;
+    if (len >= 5 && s[0] == 'u' && s[1] == 'h' && s[2] == ':')
+    {
+        const u64 hex_len = len - 3;
+        if ((hex_len & 1ULL) != 0ULL || hex_len > 62ULL)
+            return false;
+        for (u64 i = 3; i < len; i += 2)
+        {
+            const int hi = hex_nibble(s[i]);
+            const int lo = hex_nibble(s[i + 1]);
+            if (hi < 0 || lo < 0)
+                return false;
+            const u32 byte = static_cast<u32>((hi << 4) | lo);
+            if (byte < 0x21u || byte > 0x7Eu)
+                return false;
+        }
+        return true;
+    }
+    if (len >= 3 && s[0] == 'u' && s[1] == ':')
+    {
+        if (len - 2 > 31ULL)
+            return false;
+        for (u64 i = 2; i < len; ++i)
+        {
+            if (!is_safe_ident(s[i]))
+                return false;
+        }
+        return true;
+    }
+    if (len >= 3 && s[0] == 'p' && s[1] == ':')
+    {
+        for (u64 i = 2; i < len; ++i)
+        {
+            if (!is_safe_ident(s[i]))
+                return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 /// Public POD for the boundary between registry.cpp (which owns
 /// the sidecar internals) and registry_hive.cpp (which owns the
 /// FAT32 file format). One HiveSnapshot is small enough for stack
 /// use; pool-sized arrays must live in static storage or the heap.
 struct HiveSnapshot
 {
-    bool active;    // false ⇒ empty slot
-    bool tombstone; // true ⇒ explicit deletion shadowing a static value
+    bool active;    // false => empty slot
+    bool tombstone; // true => explicit deletion shadowing a static value
     u8 _pad[2];
     u64 root;       // kHkey* sentinel
     u32 type;       // REG_*
     u32 size;       // bytes valid in `data`
     char path[128]; // matches a kRegKeys[] entry; NUL-terminated
     char name[64];  // sidecar value name; NUL-terminated
-    u8 data[256];   // value payload
+    char durable_owner[kDurableOwnerMax];
+    u8 data[256]; // value payload
 };
 
 /// Chunk size and maximum sidecar pool capacity (== kSidecarValueCap
@@ -224,6 +298,7 @@ struct HiveKeySnapshot
     u8 _pad[7];
     u64 root;       // kHkey* sentinel
     char path[128]; // full subkey path; NUL-terminated
+    char durable_owner[kDurableOwnerMax];
 };
 
 /// Dynamic key pool capacity (== kDynKeyCap inside registry.cpp).
@@ -238,7 +313,8 @@ bool DynKeySnapshotAt(u32 idx, HiveKeySnapshot* out);
 /// of the same path counts); false on a non-predefined root, an empty,
 /// oversized or non-canonical path (a leading / trailing backslash or an
 /// empty component such as "A\\\\B"), or a full key pool. Restored keys
-/// have no owning process, so they count against no per-process quota.
+/// retain `in->durable_owner` (or "legacy" when omitted by older v1 hives)
+/// so cross-boot per-owner quotas continue to apply after reboot.
 bool DynKeyRestore(const HiveKeySnapshot* in);
 
 /// Drop every dynamic key and every sidecar value attached to one.

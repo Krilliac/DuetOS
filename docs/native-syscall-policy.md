@@ -247,3 +247,4 @@ _Generated from `abi/native_syscalls.json`; do not edit by hand._
 | 244 | `SYS_PTY_IOCTL` | dynamic | dynamic | filesystem | mixed | `rdi` handle; `rsi` scalar; `rdx` user_pointer; `r10` size |
 | 245 | `SYS_FILE_SET_MODE` | static: kCapFsWrite | dynamic | filesystem | mixed | `rdi` user_pointer; `rsi` size; `rdx` flags; `r10` flags |
 | 246 | `SYS_WIN32_DPI_AWARENESS` | dynamic | none | process | scalar | `rdi` scalar; `rsi` scalar |
+| 247 | `SYS_WIN_SEND_MSG` | dynamic | none | graphics | pointer | `rdi` scalar; `rsi` user_pointer; `rdx` size |

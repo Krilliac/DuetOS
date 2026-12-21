@@ -245,3 +245,4 @@ DUETOS_NATIVE_SYSCALL(SYS_FILE_WRITE_AT, 243, Static, (1ULL << ::duetos::core::k
 DUETOS_NATIVE_SYSCALL(SYS_PTY_IOCTL, 244, Dynamic, 0ULL, Dynamic, Filesystem, Mixed)
 DUETOS_NATIVE_SYSCALL(SYS_FILE_SET_MODE, 245, Static, (1ULL << ::duetos::core::kCapFsWrite), Dynamic, Filesystem, Mixed)
 DUETOS_NATIVE_SYSCALL(SYS_WIN32_DPI_AWARENESS, 246, Dynamic, 0ULL, None, Process, Scalar)
+DUETOS_NATIVE_SYSCALL(SYS_WIN_SEND_MSG, 247, Dynamic, 0ULL, None, Graphics, Pointer)

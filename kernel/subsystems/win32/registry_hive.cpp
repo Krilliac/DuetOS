@@ -88,12 +88,12 @@ constexpr const char kHivePath[] = "REGISTRY.HIV";
 constexpr const char kHiveStagingPath[] = "REGISTRY.TMP";
 
 // Worst case per value entry:
-//   "v|XXXXXXXX|<path:128>|<name:64>|<type:10>|<data: 2*256>\n"
+//   "v|XXXXXXXX|<path:127>|<name:63>|<type:10>|<data: 2*256>|<owner:67>\n"
 // Round up to 1024 bytes per entry (512 entries -> 512 KiB).
-// Worst case per key record: "k|XXXXXXXX|<path:127>\n" = 139 bytes; round
-// up to 160; 64 keys -> 10 KiB. Header comment lines -> 1 KiB.
+// Worst case per key record: "k|XXXXXXXX|<path:127>|<owner:67>\n" = 207 bytes;
+// round up to 256; 64 keys -> 16 KiB. Header comment lines -> 1 KiB.
 constexpr u64 kValueLinesCap = u64{detail::kSidecarPoolSize} * 1024;
-constexpr u64 kKeyLinesCap = u64{detail::kDynKeyPoolSize} * 160;
+constexpr u64 kKeyLinesCap = u64{detail::kDynKeyPoolSize} * 256;
 constexpr u64 kPayloadCap = kValueLinesCap + kKeyLinesCap + 1024;
 
 // File frame (see the top comment): magic, version, length, CRC-32.
@@ -315,6 +315,46 @@ bool BytewiseEqual(const char* a, u64 la, const char* b, u64 lb)
     return true;
 }
 
+bool ParseDurableOwnerField(const char* s, u64 len, char out[detail::kDurableOwnerMax])
+{
+    if (!detail::IsValidDurableOwnerTag(s, len))
+        return false;
+    for (u64 i = 0; i < len; ++i)
+        out[i] = s[i];
+    out[len] = '\0';
+    return true;
+}
+
+bool HasValidDurableOwner(const char* s)
+{
+    if (s == nullptr)
+        return false;
+    u64 n = 0;
+    while (n < detail::kDurableOwnerMax && s[n] != '\0')
+        ++n;
+    return detail::IsValidDurableOwnerTag(s, n);
+}
+
+void SetLegacyOwner(char out[detail::kDurableOwnerMax])
+{
+    static constexpr char kLegacy[] = "legacy";
+    for (u64 i = 0; i < sizeof(kLegacy); ++i)
+        out[i] = kLegacy[i];
+}
+
+u8 KeyPathDepth(const char* path)
+{
+    u8 depth = 0;
+    if (path == nullptr)
+        return 0;
+    for (u32 i = 0; path[i] != '\0'; ++i)
+    {
+        if (path[i] == '\\' && depth < 255u)
+            ++depth;
+    }
+    return depth;
+}
+
 // Format the live sidecar pool into `dst[..cap)`. Returns the
 // number of bytes written. Skips entries whose path/name would
 // break the file format (ContainsForbidden) — those entries
@@ -323,14 +363,41 @@ u64 FormatPayload(char* dst, u64 cap)
 {
     u64 pos = 0;
     AppendStr(dst, &pos, cap, "# DuetOS registry sidecar v1\n");
-    AppendStr(dst, &pos, cap, "# k|root|path\n");
-    AppendStr(dst, &pos, cap, "# v|root|path|name|type|hex-data\n");
-    AppendStr(dst, &pos, cap, "# t|root|path|name\n");
-    // Keys first, so load re-creates every key before its values.
+    AppendStr(dst, &pos, cap, "# k|root|path[|owner]\n");
+    AppendStr(dst, &pos, cap, "# v|root|path|name|type|hex-data[|owner]\n");
+    AppendStr(dst, &pos, cap, "# t|root|path|name[|owner]\n");
+    // Keys first, sorted parent-first by path depth so reload creates every
+    // parent with its own durable owner before any child key.
+    struct KeyEmitOrder
+    {
+        u8 slot;
+        u8 depth;
+    };
+    KeyEmitOrder order[detail::kDynKeyPoolSize]{};
+    u32 order_count = 0;
     for (u32 i = 0; i < detail::kDynKeyPoolSize; ++i)
     {
         detail::HiveKeySnapshot k{};
         if (!detail::DynKeySnapshotAt(i, &k) || !k.active)
+            continue;
+        order[order_count++] = KeyEmitOrder{static_cast<u8>(i), KeyPathDepth(k.path)};
+    }
+    for (u32 i = 1; i < order_count; ++i)
+    {
+        const KeyEmitOrder cur = order[i];
+        u32 j = i;
+        while (j > 0 &&
+               (order[j - 1].depth > cur.depth || (order[j - 1].depth == cur.depth && order[j - 1].slot > cur.slot)))
+        {
+            order[j] = order[j - 1];
+            --j;
+        }
+        order[j] = cur;
+    }
+    for (u32 oi = 0; oi < order_count; ++oi)
+    {
+        detail::HiveKeySnapshot k{};
+        if (!detail::DynKeySnapshotAt(order[oi].slot, &k) || !k.active)
         {
             continue;
         }
@@ -343,6 +410,11 @@ u64 FormatPayload(char* dst, u64 cap)
         AppendHex32(dst, &pos, cap, static_cast<u32>(k.root));
         AppendChar(dst, &pos, cap, '|');
         AppendStr(dst, &pos, cap, k.path);
+        if (HasValidDurableOwner(k.durable_owner))
+        {
+            AppendChar(dst, &pos, cap, '|');
+            AppendStr(dst, &pos, cap, k.durable_owner);
+        }
         AppendChar(dst, &pos, cap, '\n');
     }
     for (u32 i = 0; i < detail::kSidecarPoolSize; ++i)
@@ -371,12 +443,17 @@ u64 FormatPayload(char* dst, u64 cap)
             AppendChar(dst, &pos, cap, '|');
             AppendBytesHex(dst, &pos, cap, s.data, s.size);
         }
+        if (HasValidDurableOwner(s.durable_owner))
+        {
+            AppendChar(dst, &pos, cap, '|');
+            AppendStr(dst, &pos, cap, s.durable_owner);
+        }
         AppendChar(dst, &pos, cap, '\n');
     }
     return pos;
 }
 
-// Apply one `k|root|path` record (fields start at line[2]).
+// Apply one `k|root|path[|owner]` record (fields start at line[2]).
 bool ApplyKeyLine(const char* line, u64 len)
 {
     u64 sep = 2;
@@ -393,24 +470,33 @@ bool ApplyKeyLine(const char* line, u64 len)
     {
         return false;
     }
+    u64 owner_sep = sep + 1;
+    while (owner_sep < len && line[owner_sep] != '|')
+    {
+        ++owner_sep;
+    }
     detail::HiveKeySnapshot k{};
     k.active = true;
     k.root = static_cast<u64>(root32);
-    const u64 path_len = len - (sep + 1);
+    const u64 path_len = owner_sep - (sep + 1);
     if (path_len == 0 || path_len >= sizeof(k.path))
     {
         return false;
     }
     for (u64 i = 0; i < path_len; ++i)
     {
-        const char c = line[sep + 1 + i];
-        if (c == '|')
-        {
-            return false;
-        }
-        k.path[i] = c;
+        k.path[i] = line[sep + 1 + i];
     }
     k.path[path_len] = '\0';
+    if (owner_sep < len)
+    {
+        if (!ParseDurableOwnerField(line + owner_sep + 1, len - (owner_sep + 1), k.durable_owner))
+            return false;
+    }
+    else
+    {
+        SetLegacyOwner(k.durable_owner);
+    }
     return detail::DynKeyRestore(&k);
 }
 
@@ -441,10 +527,11 @@ bool ApplyLine(const char* line, u64 len)
     s.active = true;
     s.tombstone = (line[0] == 't');
 
-    // Walk fields separated by '|'. We need 4 fields for `t|...`,
-    // 6 fields for `v|...`. Track field starts and lengths.
-    u64 starts[6] = {0};
-    u32 lens[6] = {0};
+    // Walk fields separated by '|'. We accept 3 or 4 fields after `t|`
+    // (`root|path|name[|owner]`) and 5 or 6 fields after `v|`
+    // (`root|path|name|type|hex[|owner]`).
+    u64 starts[7] = {0};
+    u32 lens[7] = {0};
     u32 nfields = 0;
     u64 cur = 2;
     starts[0] = cur;
@@ -454,7 +541,7 @@ bool ApplyLine(const char* line, u64 len)
         {
             lens[nfields] = static_cast<u32>(cur - starts[nfields]);
             ++nfields;
-            if (nfields >= 6)
+            if (nfields >= 7)
             {
                 return false; // too many fields
             }
@@ -465,8 +552,8 @@ bool ApplyLine(const char* line, u64 len)
     lens[nfields] = static_cast<u32>(cur - starts[nfields]);
     ++nfields;
 
-    const u32 want = s.tombstone ? 3u : 5u;
-    if (nfields != want)
+    const u32 base_fields = s.tombstone ? 3u : 5u;
+    if (nfields != base_fields && nfields != base_fields + 1u)
     {
         return false;
     }
@@ -511,6 +598,18 @@ bool ApplyLine(const char* line, u64 len)
             return false;
         }
         s.size = size32;
+    }
+
+    if (nfields == base_fields + 1u)
+    {
+        if (!ParseDurableOwnerField(line + starts[base_fields], lens[base_fields], s.durable_owner))
+        {
+            return false;
+        }
+    }
+    else
+    {
+        SetLegacyOwner(s.durable_owner);
     }
 
     return detail::SidecarRestoreOne(&s);

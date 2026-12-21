@@ -1432,6 +1432,7 @@ duetos_embed_blob(generated_kernel32_dll.h
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_env.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_locale.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_io.c"
+        "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_dir_notify.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_console.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_console_vt.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_console_input.h"
@@ -1525,6 +1526,7 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
         file(GLOB _user32_core_hdrs CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/userland/libs/user32/*.h")
         list(APPEND _extra_32_deps ${_user32_core_hdrs}
             "${CMAKE_SOURCE_DIR}/userland/libs/kernel32_32/kernel32_32_paths.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gui_send.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/pe_resources.h")
     elseif("${name}" STREQUAL "gdi32")
         list(APPEND _extra_32_deps
@@ -1772,7 +1774,8 @@ macro(duetos_stub_dll name base_va exports)
         # user32.c includes its pure cores (dialog focus/font, case map, SPI,
         # keyboard layout, scroll, wsprintf) from the same directory.
         file(GLOB _user32_hdrs CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/userland/libs/user32/*.h")
-        list(APPEND _extra_stub_deps ${_user32_hdrs})
+        list(APPEND _extra_stub_deps ${_user32_hdrs}
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gui_send.h")
     elseif("${name}" STREQUAL "gdi32")
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi32_fill.h"

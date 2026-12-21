@@ -271,6 +271,13 @@ class GuiSendTransactionTable
     GuiSendReplyResult CommitReply(const GuiSendDispatchToken& token, const GuiSendPrincipalSnapshot& dispatcher,
                                    u64 completed_at, u64 reply_value);
 
+    /// Abort a claimed dispatch that could not be delivered to the target task
+    /// (e.g. CopyToUser fault or reply-cookie exhaustion). Transitions a still-
+    /// Dispatching row (and any descendants) to Cancelled so the sender observes
+    /// failure rather than a spoofed reply.
+    /// [target dispatch boundary, any thread, IRQ-safe, thread-safe]
+    GuiSendCancelResult AbortDispatch(const GuiSendDispatchToken& token, const GuiSendPrincipalSnapshot& dispatcher);
+
     /// Linearized caller cancellation. Pending or Dispatching becomes
     /// Cancelled and active descendants are cancelled in the same section.
     /// [authenticated caller boundary, any thread, IRQ-safe, thread-safe]
