@@ -43,7 +43,7 @@ using duetos::drivers::video::app_widgets::Rect;
 // / WindowModifierState / Ps2KeyboardLayout.
 
 constinit char g_kbd_header[16] = "KEYBOARD";
-constinit char g_kbd_footer[64] = "F/S:rate Q/D:delay  1-6:layout";
+constinit char g_kbd_footer[64] = "F/S:rate Q/D:delay  1-7:layout";
 
 constinit auto g_settings_keyboard = MakeWidgetGroup(AppLabel{}, AppLabel{});
 

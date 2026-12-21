@@ -913,7 +913,7 @@ bool SettingsFeedChar(char c)
         g_active_panel = static_cast<Panel>((static_cast<u32>(g_active_panel) + 1U) % static_cast<u32>(Panel::kCount));
         return true;
     }
-    // A sub-panel that binds a digit (Keyboard layouts '1'..'6', Mouse
+    // A sub-panel that binds a digit (Keyboard layouts '1'..'7', Mouse
     // cursor shapes '1'..'9' and '0' reset) gets it before the panel
     // switcher does; otherwise those actions would be unreachable.
     const bool panel_digit = (c >= '0' && c <= '5');
