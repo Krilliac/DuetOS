@@ -37,6 +37,7 @@
 #include "drivers/gpu/dpms.h"
 #include "drivers/gpu/edid.h"
 #include "drivers/gpu/gpu.h"
+#include "drivers/gpu/modeset.h"
 #include "drivers/gpu/virtio_gpu.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
@@ -49,9 +50,12 @@
 #include "drivers/usb/usb.h"
 #include "drivers/usb/xhci.h"
 #include "drivers/video/console.h"
+#include "drivers/video/cursor.h"
 #include "drivers/video/display_info.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/render_stats.h"
+#include "drivers/video/theme.h"
+#include "drivers/video/widget.h"
 #include "mm/kheap.h"
 #include "mm/page.h"
 #include "mm/paging.h"
@@ -556,7 +560,6 @@ void CmdVbe(u32 argc, char** argv)
 {
     using duetos::drivers::gpu::VbeCaps;
     using duetos::drivers::gpu::VbeQuery;
-    using duetos::drivers::gpu::VbeSetMode;
 
     if (argc == 1)
     {
@@ -582,16 +585,16 @@ void CmdVbe(u32 argc, char** argv)
         ConsoleWrite("x");
         WriteU64Dec(c.max_bpp);
         ConsoleWriteChar('\n');
-        ConsoleWriteln("Usage: vbe <width> <height> [bpp]   — set mode (bpp defaults to 32)");
+        ConsoleWriteln("Usage: vbe <width> <height> [32]    — set mode (32 bpp only)");
         ConsoleWriteln("       vbe                          — show current + max");
-        ConsoleWriteln("NOTE: mode-set programs the controller; the framebuffer driver");
-        ConsoleWriteln("      keeps its original layout until the compositor rewires.");
+        ConsoleWriteln("NOTE: switches the way Settings > Display does (windows are re-laid");
+        ConsoleWriteln("      out for the new size); the mode is not saved across reboots.");
         return;
     }
 
     if (argc < 3)
     {
-        ConsoleWriteln("VBE: usage: vbe [width height [bpp]]");
+        ConsoleWriteln("VBE: usage: vbe [width height [32]]");
         return;
     }
     u16 width = 0, height = 0, bpp = 32;
@@ -602,58 +605,61 @@ void CmdVbe(u32 argc, char** argv)
     }
     if (argc >= 4 && !ParseU16Decimal(argv[3], &bpp))
     {
-        ConsoleWriteln("VBE: bpp must be decimal (8, 15, 16, 24, or 32)");
+        ConsoleWriteln("VBE: bpp must be decimal");
         return;
     }
-    if (VbeSetMode(width, height, bpp))
+    if (bpp != 32)
     {
+        // The runtime path re-binds a 32-bpp surface and the compositor's
+        // buffers are 32 bpp; another depth would only garble the screen.
+        ConsoleWriteln("VBE: only 32 bpp can be set at runtime");
+        return;
+    }
+
+    // The one way to change the resolution (video::DesktopSetResolution):
+    // device + framebuffer under the GPU domain lock, compose buffers
+    // dropped, windows re-laid out, all under CompositorLock so no compose
+    // sees half of it. Programming the controller from here directly left
+    // windows off screen and the modeset bookkeeping stale.
+    using duetos::drivers::gpu::DisplaySetModeResult;
+    namespace video = duetos::drivers::video;
+    video::CompositorLock();
+    bool geometry_changed = false;
+    const DisplaySetModeResult res = video::DesktopSetResolution(width, height, &geometry_changed);
+    if (geometry_changed)
+    {
+        // The new surface holds no frame yet.
+        if (video::GetDisplayMode() == video::DisplayMode::Tty)
+        {
+            video::DesktopCompose(0x00000000, nullptr);
+        }
+        else
+        {
+            video::CursorHide();
+            video::DesktopCompose(video::ThemeCurrent().desktop_bg, nullptr);
+            video::CursorShow();
+        }
+    }
+    video::CompositorUnlock();
+
+    // Console output only after the lock is released.
+    switch (res)
+    {
+    case DisplaySetModeResult::kApplied:
+    case DisplaySetModeResult::kAppliedDegradedMirrors:
         ConsoleWrite("VBE: mode set OK — ");
         WriteU64Dec(width);
         ConsoleWrite("x");
         WriteU64Dec(height);
-        ConsoleWrite("x");
-        WriteU64Dec(bpp);
-        ConsoleWriteln("");
-
-        // Rebind the kernel framebuffer driver to the Bochs-
-        // stdvga BAR0 at the new dimensions so subsequent
-        // paints land at the requested resolution. Find the
-        // Bochs GPU in the discovery cache — BAR0 is the
-        // linear framebuffer aperture.
-        u64 lfb_phys = 0;
-        const u64 gn = duetos::drivers::gpu::GpuCount();
-        for (u64 i = 0; i < gn; ++i)
-        {
-            // Snapshot, not Gpu(i): a driver-domain restart may drop the table mid-walk.
-            duetos::drivers::gpu::GpuInfo g{};
-            if (!duetos::drivers::gpu::GpuSnapshot(i, &g))
-                break;
-            if (g.vendor_id == duetos::drivers::gpu::kVendorQemuBochs && g.mmio_phys != 0)
-            {
-                lfb_phys = g.mmio_phys;
-                break;
-            }
-        }
-        if (lfb_phys == 0)
-        {
-            ConsoleWriteln("VBE: hardware programmed, but no Bochs BAR0 found — fb not rebound");
-            return;
-        }
-        const u32 pitch = static_cast<u32>(width) * 4;
-        if (duetos::drivers::video::FramebufferRebind(lfb_phys, width, height, pitch, static_cast<u8>(bpp)))
-        {
-            duetos::drivers::video::FramebufferClear(0);
-            ConsoleWriteln("VBE: framebuffer rebound; next recompose paints at the new size");
-            ConsoleWriteln("     (overlay widgets retain boot-time positions — known limitation)");
-        }
-        else
-        {
-            ConsoleWriteln("VBE: hardware programmed, but framebuffer rebind failed");
-        }
-    }
-    else
-    {
-        ConsoleWriteln("VBE: mode-set rejected (dimensions exceed max, bpp unsupported, or no BGA)");
+        ConsoleWriteln("x32");
+        break;
+    case DisplaySetModeResult::kRecoveredPrior:
+        ConsoleWriteln("VBE: mode refused by the display; the previous mode is back");
+        break;
+    case DisplaySetModeResult::kFailed:
+        ConsoleWriteln("VBE: mode-set rejected (no re-programmable display, safe mode / nomodeset,");
+        ConsoleWriteln("     size beyond the controller or its VRAM, or the GPU driver is restarting)");
+        break;
     }
 }
 

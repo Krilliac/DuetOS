@@ -66,8 +66,9 @@ struct BochsVbeState
     u16 max_yres = 0u;
     u64 bar0_phys = 0ull;
     u64 bar0_size = 0ull;
-    // Mode BochsApplyMode last left the controller in; 0 x 0 while it still
-    // shows the mode the firmware set.
+    // Mode this code last saw the controller in (BochsApplyMode, or a
+    // resync that read it back); 0 x 0 while it still shows the mode the
+    // firmware set. A fallback only: the registers are the truth.
     u32 live_width = 0u;
     u32 live_height = 0u;
 };
@@ -218,28 +219,52 @@ DisplaySetModeResult BochsApplyMode(Backend& be, BochsVbeState& st, u32 width, u
 
 /// After the "framebuffer" driver domain restarted. The restart replays the
 /// boot-time Multiboot2 geometry, but the controller still shows the mode
-/// BochsApplyMode programmed: bind the framebuffer back to that mode, so
+/// it was last programmed to: bind the framebuffer back to that mode, so
 /// the two agree again and the desktop keeps the resolution the user chose.
+///
+/// The mode is read from the controller, not taken from `st`: the cache
+/// only knows what BochsApplyMode did, and binding a remembered 1920x1080
+/// over a scanout something else left at 1024x768 fills the screen with
+/// garbage. The cached mode is the fallback for a controller whose
+/// current-mode registers read 0 x 0. A controller that is not at 32 bpp
+/// is left alone (this path only describes 32-bpp surfaces).
 /// True iff the framebuffer was re-bound. The caller holds CompositorLock.
-template <class Backend> bool BochsResyncFramebuffer(Backend& be, const BochsVbeState& st)
+template <class Backend> bool BochsResyncFramebuffer(Backend& be, BochsVbeState& st)
 {
-    if (!st.available || st.live_width == 0u || st.live_height == 0u)
-        return false; // never switched: the boot geometry is the truth
-    const BochsFramebuffer fb = be.Framebuffer();
-    if (fb.width == st.live_width && fb.height == st.live_height)
+    if (!st.available)
         return false;
-    if (BochsCheckMode(st, fb.phys, st.live_width, st.live_height) != BochsModeCheck::kOk)
+    const BochsFramebuffer fb = be.Framebuffer();
+    u32 width = st.live_width;
+    u32 height = st.live_height;
+    const VbeCaps now = be.QueryCaps();
+    if (now.present && now.cur_xres != 0u && now.cur_yres != 0u)
+    {
+        if (fb.width == now.cur_xres && fb.height == now.cur_yres)
+            return false; // in step (the usual case: no runtime switch this boot)
+        if (now.cur_bpp != 32u)
+        {
+            be.Log("[modeset] bochs-vbe: controller is not at 32 bpp; restarted framebuffer left as it is\n");
+            return false;
+        }
+        width = now.cur_xres;
+        height = now.cur_yres;
+    }
+    if (width == 0u || height == 0u || (fb.width == width && fb.height == height))
+        return false;
+    if (BochsCheckMode(st, fb.phys, width, height) != BochsModeCheck::kOk)
     {
         be.Log("[modeset] bochs-vbe: restarted framebuffer cannot take the programmed mode\n");
         return false;
     }
-    if (!be.Rebind(fb.phys, st.live_width, st.live_height, st.live_width * 4u))
+    if (!be.Rebind(fb.phys, width, height, width * 4u))
     {
         be.Log("[modeset] bochs-vbe: framebuffer rebind to the programmed mode failed\n");
         return false;
     }
     be.EnableWriteCombining();
     be.DropComposeBuffers();
+    st.live_width = width;
+    st.live_height = height;
     be.Log("[modeset] bochs-vbe: framebuffer re-bound to the programmed mode after restart\n");
     return true;
 }

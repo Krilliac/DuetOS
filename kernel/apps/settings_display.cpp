@@ -360,22 +360,9 @@ constinit u32 g_saved_h = 0;
 constexpr u8 kSavedModeRestoreTries = 5;
 constinit u8 g_saved_restore_tries = 0;
 
-// Every path here that changes the framebuffer geometry ends with this:
-// windows laid out for `old_w` x `old_h` are fitted to the live screen.
-// True iff the geometry is different from `old_w` x `old_h`.
-bool RelayoutIfGeometryChanged(u32 old_w, u32 old_h)
-{
-    const auto now = duetos::drivers::video::FramebufferGet();
-    if (now.width == old_w && now.height == old_h)
-        return false;
-    duetos::drivers::video::DesktopRelayoutAfterModeChange(old_w, old_h);
-    return true;
-}
-
 void ApplySelectedResolutionMode()
 {
     using duetos::drivers::gpu::DisplayModeAt;
-    using duetos::drivers::gpu::DisplaySetModeDetailed;
     using duetos::drivers::gpu::DisplaySetModeResult;
 
     const auto fb = duetos::drivers::video::FramebufferGet();
@@ -388,8 +375,8 @@ void ApplySelectedResolutionMode()
     // Stash the live geometry so a lapsed confirm reverts to it, THEN switch.
     g_prev_w = fb.width;
     g_prev_h = fb.height;
-    const DisplaySetModeResult mode_res = DisplaySetModeDetailed(m.width, m.height);
-    (void)RelayoutIfGeometryChanged(g_prev_w, g_prev_h);
+    // Switches and re-lays the windows out (widget.h).
+    const DisplaySetModeResult mode_res = duetos::drivers::video::DesktopSetResolution(m.width, m.height, nullptr);
     if (mode_res == DisplaySetModeResult::kApplied || mode_res == DisplaySetModeResult::kAppliedDegradedMirrors)
     {
         g_pending = true;
@@ -430,7 +417,6 @@ void KeepPendingResolutionMode()
 // the visible surface. True iff the geometry changed.
 bool RestoreSavedModeTick()
 {
-    using duetos::drivers::gpu::DisplaySetModeDetailed;
     using duetos::drivers::gpu::DisplaySetModeResult;
 
     if (g_saved_restore_tries == 0)
@@ -459,8 +445,8 @@ bool RestoreSavedModeTick()
         return false;
     }
     g_saved_restore_tries = 0;
-    const DisplaySetModeResult res = DisplaySetModeDetailed(g_saved_w, g_saved_h);
-    const bool changed = RelayoutIfGeometryChanged(fb.width, fb.height);
+    bool changed = false;
+    const DisplaySetModeResult res = duetos::drivers::video::DesktopSetResolution(g_saved_w, g_saved_h, &changed);
     if (res == DisplaySetModeResult::kApplied || res == DisplaySetModeResult::kAppliedDegradedMirrors)
     {
         g_sel = duetos::drivers::gpu::DisplayCurrentModeIndex();
@@ -2181,10 +2167,12 @@ bool SettingsDisplayRevertTick()
     // hold the compositor lock, so the FB rebind + compose-buffer
     // drop inside DisplaySetMode are safe.
     g_pending = false;
-    const auto fb = duetos::drivers::video::FramebufferGet();
-    const bool reverted = duetos::drivers::gpu::DisplaySetMode(g_prev_w, g_prev_h);
-    geometry_changed = RelayoutIfGeometryChanged(fb.width, fb.height) || geometry_changed;
-    if (reverted)
+    using duetos::drivers::gpu::DisplaySetModeResult;
+    bool revert_changed = false;
+    const DisplaySetModeResult revert_res =
+        duetos::drivers::video::DesktopSetResolution(g_prev_w, g_prev_h, &revert_changed);
+    geometry_changed = revert_changed || geometry_changed;
+    if (revert_res == DisplaySetModeResult::kApplied || revert_res == DisplaySetModeResult::kAppliedDegradedMirrors)
     {
         g_sel = duetos::drivers::gpu::DisplayCurrentModeIndex();
         if (g_sel >= duetos::drivers::gpu::DisplayModeCount())

@@ -24,19 +24,23 @@
  * Either way the (old-sized) compose shadow is dropped so the compositor
  * re-allocates at the new geometry.
  *
- * What this module does NOT do: move windows. A caller that changed the
- * geometry must call `video::DesktopRelayoutAfterModeChange` (widget.h)
- * before the next compose, so windows stay reachable and maximized /
- * snapped windows fit the new work area.
+ * What this module does NOT do: move windows. Nothing calls
+ * `DisplaySetMode*` directly except `video::DesktopSetResolution`
+ * (widget.h), which follows the switch with
+ * `DesktopRelayoutAfterModeChange` so windows stay reachable and
+ * maximized / snapped windows fit the new work area. Settings and the
+ * shell's `vbe W H` both go through it
+ * (tools/test/test-modeset-single-path-contract.py).
  *
  * On any other backend (firmware framebuffer passthrough, a vendor GPU)
  * `DisplayModesetAvailable()` returns false and `DisplaySetMode` returns
  * false without touching anything; the Settings panel then shows the
  * read-only info it always did.
  *
- * Context: kernel. `DisplaySetMode` must be called from the
- * compositor-owning thread (the ui-ticker / settings key handler) with
- * CompositorLock held and outside a compose pass.
+ * Context: kernel task context. `DisplaySetMode*` runs with CompositorLock
+ * held and outside a compose pass (the ui-ticker, the Settings input
+ * handlers, the shell command), which makes the caller the only compositor
+ * user for the duration.
  */
 
 namespace duetos::drivers::gpu
@@ -69,10 +73,11 @@ bool DisplayModesetAvailable();
 
 /// Call once after the "framebuffer" driver domain re-initialised, with
 /// CompositorLock held. The restart replays the boot-time geometry, but a
-/// Bochs controller stays in the mode a runtime modeset programmed; this
-/// binds the framebuffer back to that mode so both agree and the user's
-/// resolution survives the restart. True iff the framebuffer was re-bound.
-/// No-op when no runtime modeset happened this boot.
+/// Bochs controller stays in the mode it was last programmed to; this
+/// reads that mode back from the controller and binds the framebuffer to
+/// it, so both agree and the user's resolution survives the restart. True
+/// iff the framebuffer was re-bound. No-op while the controller still
+/// shows the boot mode.
 bool DisplayResyncFramebufferAfterRestart();
 
 /// Outcome of a runtime resolution change attempt. Distinguishes a committed

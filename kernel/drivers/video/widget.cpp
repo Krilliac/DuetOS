@@ -39,6 +39,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
 #include "debug/probes.h"
+#include "drivers/gpu/modeset.h"
 #include "drivers/input/input_source.h"
 #include "drivers/input/ps2mouse.h"
 #include "sched/sched.h"
@@ -6355,6 +6356,25 @@ void DesktopRelayoutAfterModeChange(u32 old_fb_w, u32 old_fb_h)
     }
     // A screen that shrank can leave the pointer outside it.
     CursorMove(0, 0);
+}
+
+gpu::DisplaySetModeResult DesktopSetResolution(u32 width, u32 height, bool* out_geometry_changed)
+{
+    const auto before = FramebufferGet();
+    const gpu::DisplaySetModeResult result = gpu::DisplaySetModeDetailed(width, height);
+    // Compared against the live framebuffer, not derived from `result`: a
+    // failed switch can still end on another geometry than it started on.
+    const auto after = FramebufferGet();
+    const bool changed = after.width != before.width || after.height != before.height;
+    if (changed)
+    {
+        DesktopRelayoutAfterModeChange(before.width, before.height);
+    }
+    if (out_geometry_changed != nullptr)
+    {
+        *out_geometry_changed = changed;
+    }
+    return result;
 }
 
 void DesktopSetActiveWorkspace(u32 ws)

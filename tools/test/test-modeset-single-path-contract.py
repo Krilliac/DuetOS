@@ -11,7 +11,7 @@ WHY
     cache not told, so a later `domain restart framebuffer` bound 1920x1080 over
     a 1024x768 scanout. A window at the right edge was simply gone.
 
-    video::DesktopSetDisplayMode (widget.cpp) is the one function that does all
+    video::DesktopSetResolution (widget.cpp) is the one function that does all
     of it. This test keeps the lower-level calls from growing a second caller.
 
 CHECKS (call sites, comments stripped)
@@ -19,8 +19,8 @@ CHECKS (call sites, comments stripped)
     - FramebufferRebind / FramebufferRebindExternal: only the framebuffer
       driver, the modeset coordinator and the virtio-gpu restart re-bind;
     - DisplaySetMode / DisplaySetModeDetailed: only the coordinator itself,
-      DesktopSetDisplayMode, and the opt-in GPU driver-domain stress rig;
-    - DesktopSetDisplayMode calls DisplaySetModeDetailed and then
+      DesktopSetResolution, and the opt-in GPU driver-domain stress rig;
+    - DesktopSetResolution calls DisplaySetModeDetailed and then
       DesktopRelayoutAfterModeChange, and has at least the Settings and shell
       callers (a scan that finds none proves nothing).
 """
@@ -49,7 +49,7 @@ REBIND_OK = {
 SET_MODE_OK = {
     "kernel/drivers/gpu/modeset.cpp",
     "kernel/drivers/gpu/modeset.h",
-    "kernel/drivers/video/widget.cpp",  # DesktopSetDisplayMode
+    "kernel/drivers/video/widget.cpp",  # DesktopSetResolution
     # Boot self-test (a refused call) and the stress rig a boot flag arms; neither is a user path.
     "kernel/drivers/gpu/gpu_domain_selftest.cpp",
 }
@@ -87,21 +87,21 @@ class ModesetSinglePathContract(unittest.TestCase):
 
     def test_display_set_mode_callers(self) -> None:
         found = callers(r"\bDisplaySetMode(Detailed)?\(")
-        self.assertIn("kernel/drivers/video/widget.cpp", found, "DesktopSetDisplayMode does not call the coordinator")
+        self.assertIn("kernel/drivers/video/widget.cpp", found, "DesktopSetResolution does not call the coordinator")
         self.assertEqual(set(found) - SET_MODE_OK, set(),
-                         "resolution changed without DesktopSetDisplayMode (no window relayout)")
+                         "resolution changed without DesktopSetResolution (no window relayout)")
 
     def test_desktop_set_display_mode_relayouts_and_is_used(self) -> None:
         src = strip_comments((ROOT / "kernel/drivers/video/widget.cpp").read_text(encoding="utf-8"))
-        m = re.search(r"\nDisplaySetModeResult DesktopSetDisplayMode\(.*?\n}\n", src, flags=re.S)
-        self.assertIsNotNone(m, "DesktopSetDisplayMode not found in widget.cpp")
+        m = re.search(r"\ngpu::DisplaySetModeResult DesktopSetResolution\(.*?\n}\n", src, flags=re.S)
+        self.assertIsNotNone(m, "DesktopSetResolution not found in widget.cpp")
         body = m.group(0)
         set_at = body.find("DisplaySetModeDetailed(")
         relayout_at = body.find("DesktopRelayoutAfterModeChange(")
         self.assertTrue(0 <= set_at < relayout_at, "relayout must follow the mode change")
-        users = callers(r"\bDesktopSetDisplayMode\(")
+        users = callers(r"\bDesktopSetResolution\(")
         for rel in ("kernel/apps/settings_display.cpp", "kernel/shell/shell_display.cpp"):
-            self.assertIn(rel, users, f"{rel} does not change the mode through DesktopSetDisplayMode")
+            self.assertIn(rel, users, f"{rel} does not change the mode through DesktopSetResolution")
         # Settings: apply, auto-revert, saved-mode restore.
         self.assertGreaterEqual(users.get("kernel/apps/settings_display.cpp", 0), 3)
 

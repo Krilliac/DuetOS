@@ -361,7 +361,7 @@ DisplaySetModeResult DisplaySetModeDetailed(u32 width, u32 height)
     // DesktopCompose reads FramebufferGet() fresh on every pass, so the
     // next frame lays the taskbar and wallpaper out at the new geometry
     // and repaints in full (snapshot was invalidated). Windows do not
-    // move by themselves: the caller runs DesktopRelayoutAfterModeChange.
+    // move by themselves: DesktopSetResolution (the caller) runs the relayout.
     // Update topology whenever the live primary geometry actually changed
     // (including when secondary mirror rebind hit a transport failure
     // after primary commit).
