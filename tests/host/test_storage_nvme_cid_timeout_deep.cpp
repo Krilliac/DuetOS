@@ -102,10 +102,12 @@ void MutexUnlock(Mutex*)
 {
     --g_mutex_depth;
 }
-bool WaitQueueBlockTimeout(WaitQueue*, u64)
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeout(WaitQueue*, const u64* sequence, u64 observed, u64)
 {
+    if (*sequence != observed)
+        return WaitQueueBlockResult::SequenceChanged;
     ++g_wait_blocks;
-    return false;
+    return WaitQueueBlockResult::TimedOut;
 }
 } // namespace duetos::sched
 
@@ -323,6 +325,7 @@ struct Controller
     sched::Mutex staging_lock;
     sync::SpinLock cq_irq_lock;
     u64 cq_irq_seq;
+    u64 cq_backstop_hits;
     bool io_cq_ready_hint;
     u8 irq_vector;
     sched::WaitQueue cq_wait;

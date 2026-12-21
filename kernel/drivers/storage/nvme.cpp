@@ -242,6 +242,9 @@ struct Controller
     sched::Mutex staging_lock;
     sync::SpinLock cq_irq_lock;
     u64 cq_irq_seq;
+    // Completions found by the wait's timeout with no interrupt taken since the
+    // waiter went to sleep (relaxed atomic). 0 on a healthy interrupt path.
+    u64 cq_backstop_hits;
     bool io_cq_ready_hint;
     u8 irq_vector;
     pci::MsixRoute msix_route;
@@ -974,9 +977,13 @@ CqeWait WaitForCqe(Controller& ctrl, Queue& q, u16 cid, u64 budget_ms, u32* out_
             return CqeWait::TimedOut;
         }
 
-        // FL-04(c): MSI-X interrupt-driven wait synchronized against NvmeIrqHandler
-        // via cq_irq_lock + cq_irq_seq + Cli so no completion wake is lost.
-        // Never hold cq_irq_lock across WaitQueueBlockTimeout or KLOG.
+        // FL-04(c): MSI-X interrupt-driven wait. The handler bumps cq_irq_seq
+        // before it wakes cq_wait, and the sequence is sampled here before the
+        // last look at the CQ, so a completion interrupt taken on another CPU
+        // at any later point either changes the sequence (no sleep) or wakes
+        // this task. The 1-tick timeout is only a backstop for a missed
+        // interrupt and for the CSTS / deadline checks above.
+        // Never hold cq_irq_lock across the block or KLOG.
         if (ctrl.irq_vector != 0u && q.id != 0u && !NvmePanicWriteOnThisCpu())
         {
             u64 observed_seq = 0u;
@@ -995,17 +1002,19 @@ CqeWait WaitForCqe(Controller& ctrl, Queue& q, u16 cid, u64 budget_ms, u32* out_
             {
                 continue;
             }
-            duetos::arch::Cli();
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            const u32 dw3_recheck = q.cq[q.cq_head].cid_phase_status;
-            const bool seq_changed = (__atomic_load_n(&ctrl.cq_irq_seq, __ATOMIC_ACQUIRE) != observed_seq);
-            if (((dw3_recheck >> 16u) & 0x1u) == q.expected_phase || seq_changed)
+            if (duetos::sched::WaitQueueBlockIfSequenceUnchangedTimeout(&ctrl.cq_wait, &ctrl.cq_irq_seq, observed_seq,
+                                                                        /*ticks=*/1) ==
+                    duetos::sched::WaitQueueBlockResult::TimedOut &&
+                __atomic_load_n(&ctrl.cq_irq_seq, __ATOMIC_ACQUIRE) == observed_seq)
             {
-                duetos::arch::Sti();
-                continue;
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                const u32 dw3_after = q.cq[q.cq_head].cid_phase_status;
+                if (((dw3_after >> 16u) & 0x1u) == q.expected_phase)
+                {
+                    // Completed, but no interrupt was taken for it.
+                    __atomic_fetch_add(&ctrl.cq_backstop_hits, 1u, __ATOMIC_RELAXED);
+                }
             }
-            duetos::sched::WaitQueueBlockTimeout(&ctrl.cq_wait, /*ticks=*/1);
-            duetos::arch::Sti();
         }
         else
         {
@@ -3215,6 +3224,16 @@ const NvmeNamespaceDesc* NvmeNamespaceInfo(u32 idx)
 u32 NvmeBlockHandleAt(u32 idx)
 {
     return NvmeControllerBlockHandleAt(0u, idx);
+}
+
+u64 NvmeMissedIrqCompletions()
+{
+    u64 total = 0;
+    for (Controller& ctrl : g_ctrls)
+    {
+        total += __atomic_load_n(&ctrl.cq_backstop_hits, __ATOMIC_RELAXED);
+    }
+    return total;
 }
 
 u32 NvmeControllerCount()

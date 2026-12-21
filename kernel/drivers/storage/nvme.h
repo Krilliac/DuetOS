@@ -289,6 +289,11 @@ u32 NvmeControllerCount();
 /// True iff controller slot `ctrl_idx` is currently online.
 bool NvmeControllerOnline(u32 ctrl_idx);
 
+/// Completions, over all controllers since boot, that a waiter found only by
+/// its timeout because no interrupt arrived. Stays 0 on a healthy interrupt
+/// path; each one cost that request up to a timer tick. Shown by `lsblk`.
+u64 NvmeMissedIrqCompletions();
+
 /// Number of active namespaces on controller `ctrl_idx`.
 u32 NvmeControllerNamespaceCount(u32 ctrl_idx);
 

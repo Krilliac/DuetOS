@@ -18,4 +18,7 @@ if(NOT MSVC)
     host_kernel_function(storage_wait_lost_wake drivers/virtio/virtio_blk.cpp "u32 DrainCompletedSlots" swl_vblk_drain_completed_slots)
     host_kernel_function(storage_wait_lost_wake drivers/virtio/virtio_blk.cpp "u32 FinalSweepLockedDrain" swl_vblk_final_sweep)
     host_kernel_function(storage_wait_lost_wake drivers/virtio/virtio_blk.cpp "bool WaitForSlot" swl_vblk_wait_for_slot)
+    # QuiesceDevice wakes the slot owners; hand its two older harnesses the body.
+    host_kernel_function(virtio_blk_dp19 drivers/virtio/virtio_blk.cpp "void WakeSlotOwners" vbd_wake_slot_owners)
+    host_kernel_function(virtio_w3u_c2 drivers/virtio/virtio_blk.cpp "void WakeSlotOwners" w3uc2_wake_slot_owners)
 endif()

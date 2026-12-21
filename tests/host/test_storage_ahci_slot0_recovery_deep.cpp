@@ -91,11 +91,13 @@ void MutexUnlock(Mutex*)
     --g_mutex_depth;
 }
 // The MSI wait: time passes (the fake HBA steps) while the task sleeps.
-bool WaitQueueBlockTimeout(WaitQueue*, u64)
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeout(WaitQueue*, const u64* sequence, u64 observed, u64)
 {
+    if (*sequence != observed)
+        return WaitQueueBlockResult::SequenceChanged;
     ++g_wait_blocks;
     drivers::storage::HbaTick();
-    return false;
+    return WaitQueueBlockResult::TimedOut;
 }
 } // namespace duetos::sched
 
@@ -232,6 +234,7 @@ struct Port
     sched::Mutex lock;
     sync::SpinLock irq_lock;
     u64 irq_seq;
+    u64 irq_backstop_hits;
     u32 irq_status_latched;
     sched::WaitQueue io_wait;
 };

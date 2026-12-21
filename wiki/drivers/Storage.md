@@ -92,10 +92,15 @@ back) if the controller never reports SHST=10b. Resume needs nothing new:
 - Polling admin queue (used only during bring-up); **MSI-X
   vector for the I/O completion queue** so I/O blocks on a wait
   queue instead of burning CPU. Polling fallback preserved for
-  controllers that don't expose MSI-X. The block is timed
-  (1 tick) — the completion ISR lands on whichever CPU the vector
-  is routed to, so an untimed block could lose the wake on SMP and
-  hang the I/O past its CAP.TO deadline. See
+  controllers that don't expose MSI-X. The waiter samples the
+  interrupt sequence before its last look at the CQ and blocks with
+  `WaitQueueBlockIfSequenceUnchangedTimeout`, so an interrupt taken
+  on another CPU in between is never slept through. The 1-tick
+  timeout is a backstop only (missed interrupt, CSTS and CAP.TO
+  checks); completions it had to find are counted and shown by
+  `lsblk` as `MISSED COMPLETION IRQS` (0 on a healthy path). AHCI
+  and virtio-blk wait the same way. Host test:
+  `tests/host/test_storage_wait_lost_wake.cpp`. See
   [Scheduler → Blocking Primitives](../kernel/Scheduler.md#blocking-primitives-sister-doc).
 - Identify Controller + Identify Namespace at probe time. MDTS
   honoured; CAP.MPS validated against host page size; CAP.TO is

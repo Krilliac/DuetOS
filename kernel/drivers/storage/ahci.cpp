@@ -225,6 +225,9 @@ struct Port
     // Leaf IRQ synchronization for optional single-MSI completion path.
     sync::SpinLock irq_lock;
     u64 irq_seq;
+    // Completions found by the wait's timeout with no interrupt taken since the
+    // waiter went to sleep (relaxed atomic). 0 on a healthy interrupt path.
+    u64 irq_backstop_hits;
     u32 irq_status_latched;
     sched::WaitQueue io_wait;
 };
@@ -1240,16 +1243,18 @@ bool IssueSlot0(Port& p, bool allow_irq)
             {
                 continue;
             }
-            arch::Cli();
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            const bool seq_changed = (__atomic_load_n(&p.irq_seq, __ATOMIC_ACQUIRE) != observed_seq);
-            if (seq_changed || (Reg(port, kPortRegCi) & 1u) == 0u)
+            // The handler bumps irq_seq before it wakes io_wait, and the
+            // sequence was sampled before the PxCI read above, so an interrupt
+            // taken on another CPU in between is never slept through. The
+            // timeout is only a backstop for a missed interrupt and for the
+            // vanish / deadline checks at the top of the loop.
+            if (sched::WaitQueueBlockIfSequenceUnchangedTimeout(&p.io_wait, &p.irq_seq, observed_seq, /*ticks=*/1) ==
+                    sched::WaitQueueBlockResult::TimedOut &&
+                __atomic_load_n(&p.irq_seq, __ATOMIC_ACQUIRE) == observed_seq && (Reg(port, kPortRegCi) & 1u) == 0u)
             {
-                arch::Sti();
-                continue;
+                // Completed, but no interrupt was taken for it.
+                __atomic_fetch_add(&p.irq_backstop_hits, 1u, __ATOMIC_RELAXED);
             }
-            sched::WaitQueueBlockTimeout(&p.io_wait, /*ticks=*/1);
-            arch::Sti();
         }
         else
         {
@@ -3182,6 +3187,16 @@ u64 PanicWriteChunked(Port& p, u64 base_lba, const u8* bytes, u64 len, u64 reser
 }
 
 } // namespace
+
+u64 AhciMissedIrqCompletions()
+{
+    u64 total = 0;
+    for (Port& p : g_ports)
+    {
+        total += __atomic_load_n(&p.irq_backstop_hits, __ATOMIC_RELAXED);
+    }
+    return total;
+}
 
 bool AhciAvailable()
 {

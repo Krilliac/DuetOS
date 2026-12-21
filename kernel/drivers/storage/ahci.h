@@ -908,6 +908,11 @@ inline u32 AhciApplyPortLinkEvent(AhciNcqTracker* tracker, const AhciPortLinkEve
 
 inline constexpr u64 kAhciDumpReservedSectors = 8192; // 4 MiB at 512B sectors
 
+/// Completions, over all ports since boot, that a waiter found only by its
+/// timeout because no interrupt arrived. Stays 0 on a healthy interrupt path;
+/// each one cost that request up to a timer tick. Shown by `lsblk`.
+u64 AhciMissedIrqCompletions();
+
 /// True iff at least one SATA port is online and registered.
 bool AhciAvailable();
 
