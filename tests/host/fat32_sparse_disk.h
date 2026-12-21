@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -61,7 +62,8 @@ struct Disk
     u64 write_calls = 0;
     u64 sectors_written = 0;
     u32 bad_transfers = 0;
-    std::string log; // every WARN / ERROR line, newline separated
+    std::string log;       // every WARN / ERROR line, newline separated
+    u32 fail_flush_at = 0; // the n-th flush from now fails (0 = none)
 };
 
 inline Disk g_disk;
@@ -276,6 +278,95 @@ inline std::vector<RawRecord> RawList(const RawVolume& v, u32 first)
     return out;
 }
 
+// A small read-only file system check, independent of the driver.
+struct RawCheck
+{
+    std::vector<std::string> errors;            // broken chains, cross-links, bad dot records, duplicate names
+    u32 lost = 0;                               // allocated clusters no record reaches
+    std::map<std::string, std::string> entries; // path -> "d" or the file contents
+
+    bool Sound() const { return errors.empty() && lost == 0; }
+    std::string Text() const
+    {
+        std::string out;
+        for (const std::string& e : errors)
+            out += e + "; ";
+        return out + "lost clusters " + std::to_string(lost);
+    }
+};
+
+inline RawCheck CheckVolume(const Media& media)
+{
+    RawCheck out;
+    const RawVolume v(media);
+    std::map<u32, std::string> owner; // cluster -> path
+    const auto claim = [&](u32 first, const std::string& path)
+    {
+        const std::vector<u32> chain = v.Chain(first);
+        if (chain.empty())
+            out.errors.push_back("broken chain: " + path);
+        for (u32 c : chain)
+        {
+            const auto [it, fresh] = owner.emplace(c, path);
+            if (!fresh)
+            {
+                out.errors.push_back("cross-link: " + path + " and " + it->second);
+                return false;
+            }
+        }
+        return !chain.empty();
+    };
+    struct Dir
+    {
+        std::string path;
+        u32 first;
+        u32 parent;
+    };
+    std::vector<Dir> queue;
+    if (claim(v.root, "/"))
+        queue.push_back({"/", v.root, 0});
+    for (std::size_t q = 0; q < queue.size(); ++q)
+    {
+        const Dir dir = queue[q];
+        bool dot = dir.path == "/";
+        bool dotdot = dot;
+        for (const RawRecord& r : RawList(v, dir.first))
+        {
+            if (r.name == "." || r.name == ".." || r.raw[0] == '.')
+            {
+                const bool up = r.raw[1] == '.';
+                (up ? dotdot : dot) = true;
+                if (r.first != (up ? dir.parent : dir.first))
+                    out.errors.push_back(std::string(up ? "wrong .. in " : "wrong . in ") + dir.path);
+                continue;
+            }
+            const std::string path = dir.path + r.name;
+            const bool is_dir = (r.attr & 0x10u) != 0;
+            if (out.entries.count(path) != 0)
+                out.errors.push_back("duplicate name: " + path);
+            if (is_dir)
+            {
+                out.entries[path] = "d";
+                if (claim(r.first, path))
+                    queue.push_back({path + "/", r.first, dir.first == v.root ? 0u : dir.first});
+                continue;
+            }
+            std::vector<u8> bytes;
+            if (r.first != 0 && claim(r.first, path))
+                bytes = v.ReadChain(r.first);
+            if (bytes.size() < r.size || (r.size == 0) != (r.first == 0))
+                out.errors.push_back("size and chain disagree: " + path);
+            bytes.resize(r.size);
+            out.entries[path] = std::string(bytes.begin(), bytes.end());
+        }
+        if (!dot || !dotdot)
+            out.errors.push_back("missing dot record in " + dir.path);
+    }
+    const u32 allocated = v.AllocatedClusters();
+    out.lost = allocated > owner.size() ? allocated - static_cast<u32>(owner.size()) : 0u;
+    return out;
+}
+
 // Call `check(image, what)` for what a power cut can leave on the media while
 // the journalled writes were in flight: `before` plus every write of the
 // epochs already flushed, plus a subset of the current epoch (a write cache
@@ -434,9 +525,10 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
 }
 i32 BlockDeviceFlush(u32 handle)
 {
-    if (handle != 0u)
+    using fat32_sparse::g_disk;
+    if (handle != 0u || (g_disk.fail_flush_at != 0u && --g_disk.fail_flush_at == 0u))
         return -1;
-    ++fat32_sparse::g_disk.epoch;
+    ++g_disk.epoch;
     return 0;
 }
 bool BlockDeviceSupportsDiscard(u32)

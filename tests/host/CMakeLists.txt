@@ -11381,3 +11381,24 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
 )
 target_link_libraries(test_fat32_large_clusters PRIVATE Threads::Threads)
+
+# a-fat32: the platform's shutdown hooks mark FAT32 volumes clean, last, and a
+# power cut at any write leaves them dirty or really clean.
+add_host_test(fat32_clean_shutdown)
+target_compile_definitions(test_fat32_clean_shutdown PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_fat32_clean_shutdown
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_reserved.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_volume.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/power/shutdown_hooks.cpp"
+)
+target_link_libraries(test_fat32_clean_shutdown PRIVATE Threads::Threads)
