@@ -50,6 +50,7 @@ typedef unsigned short wchar_t16;
 #define WHTTP_ERROR_INVALID_PARAMETER 87u
 #define WHTTP_ERROR_INSUFFICIENT_BUFFER 122u
 #define WHTTP_ERROR_TIMEOUT 12002u
+#define WHTTP_ERROR_OPERATION_CANCELLED 12017u
 #define WHTTP_ERROR_NAME_NOT_RESOLVED 12007u
 #define WHTTP_ERROR_INCORRECT_HANDLE_STATE 12019u
 #define WHTTP_ERROR_CANNOT_CONNECT 12029u
@@ -117,6 +118,15 @@ typedef struct
 } WinHttpSlot;
 
 static WinHttpSlot g_whttp_pool[WHTTP_POOL_SIZE];
+/* Bumped when a slot is freed. A call that was blocked in recv compares it to
+ * learn that another thread closed its handle, and then leaves the slot (free,
+ * or already another handle's) alone. */
+static unsigned int g_whttp_generation[WHTTP_POOL_SIZE];
+
+static unsigned int whttp_generation(const WinHttpSlot* slot)
+{
+    return __atomic_load_n(&g_whttp_generation[slot - g_whttp_pool], __ATOMIC_ACQUIRE);
+}
 
 static void whttp_zero(void* p, unsigned long n)
 {
@@ -600,10 +610,13 @@ __declspec(dllexport) BOOL WinHttpReceiveResponse(HANDLE h, void* rsv)
     req->rxlen = 0;
     req->rxpos = 0;
     DWORD err = 0;
+    const unsigned int generation = whttp_generation(req);
     for (;;)
     {
         long long got = winhttp_sock_op(7 /* kSockOpRecvfrom */, (long long)req->sock, (long long)req->rxbuf,
                                         sizeof(req->rxbuf), 0, 0);
+        if (whttp_generation(req) != generation)
+            return whttp_fail((WinHttpSlot*)0, WHTTP_ERROR_OPERATION_CANCELLED);
         if (got <= 0)
         {
             err = whttp_io_error(got);
@@ -648,8 +661,14 @@ static int whttp_fill(WinHttpSlot* req)
         whttp_fail(req, WHTTP_ERROR_CONNECTION_ERROR);
         return -1;
     }
+    const unsigned int generation = whttp_generation(req);
     long long got =
         winhttp_sock_op(7 /* kSockOpRecvfrom */, (long long)req->sock, (long long)req->rxbuf, sizeof(req->rxbuf), 0, 0);
+    if (whttp_generation(req) != generation)
+    {
+        whttp_fail((WinHttpSlot*)0, WHTTP_ERROR_OPERATION_CANCELLED);
+        return -1;
+    }
     if (got > 0)
     {
         req->rxpos = 0;
@@ -712,8 +731,11 @@ __declspec(dllexport) BOOL WinHttpCloseHandle(HANDLE h)
     if (s >= 0)
     {
         WinHttpSlot* slot = &g_whttp_pool[s];
+        /* Before the close: that is what wakes a thread blocked in recv. */
+        __atomic_add_fetch(&g_whttp_generation[s], 1, __ATOMIC_RELEASE);
         whttp_close_socket(slot);
         whttp_zero((unsigned char*)slot + sizeof(slot->kind), sizeof(*slot) - sizeof(slot->kind));
+        slot->sock = WHTTP_INVALID_SOCK; /* zero is a real socket index */
         __atomic_store_n(&slot->kind, 0, __ATOMIC_RELEASE);
     }
     return 1;

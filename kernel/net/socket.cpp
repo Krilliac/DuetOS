@@ -2466,13 +2466,11 @@ i64 SocketTimeoutOption(u32 idx, bool set, u64 name, u32 ms)
         const u64 ticks = send ? SocketGetSendTimeout(idx) : SocketGetRecvTimeout(idx);
         return static_cast<i64>(DuetSockTimeoutMs(ticks, ::duetos::time::kTickHz));
     }
-    const i64 ticks = DuetSockTimeoutTicks(ms, ::duetos::time::kTickHz);
-    if (ticks < 0)
-        return ticks;
+    const u64 ticks = DuetSockTimeoutTicks(ms, ::duetos::time::kTickHz);
     if (send)
-        SocketSetSendTimeout(idx, static_cast<u64>(ticks));
+        SocketSetSendTimeout(idx, ticks);
     else
-        SocketSetRecvTimeout(idx, static_cast<u64>(ticks));
+        SocketSetRecvTimeout(idx, ticks);
     return 0;
 }
 

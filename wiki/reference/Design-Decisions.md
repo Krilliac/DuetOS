@@ -18975,3 +18975,8 @@ Rejected:
 - Per-DLL framing code: WinINet's chunk decoder and WinHTTP's single-read header scan had already drifted apart.
 - A user-mode poll loop for timeouts: it would leave `ws2_32` callers, which share the kernel socket, unbounded.
 - Infinite WinINet defaults: a silent server would hang every program that sets no timeout.
+- A timeout value is a DWORD (`kernel/net/socket_timeout.h`): 0 and `0xFFFFFFFF` mean none, and
+  `getsockopt` reports at most `0xFFFFF000` so a PE32 caller cannot read it as `-errno`. Rejected:
+  reading it as a signed value, which refused `INFINITE`.
+- A WinHTTP / WinINet call that was blocked in `recv` while another thread closed its handle fails with
+  `ERROR_*_OPERATION_CANCELLED` (a per-slot generation count), so it never touches a freed or reused slot.

@@ -22,10 +22,7 @@ static long long ws2_op(long long op, long long a1, long long a2, long long a3, 
     {
         g_setopt_name = a3;
         g_setopt_value = a4;
-        const long long ticks = DuetSockTimeoutTicks((unsigned int)a4, 100);
-        if (ticks < 0)
-            return ticks;
-        g_timeout_ticks = (unsigned long long)ticks;
+        g_timeout_ticks = DuetSockTimeoutTicks((unsigned int)a4, 100);
         return 0;
     }
     if (op == 20) /* kSockOpGetOpt */
@@ -163,7 +160,7 @@ static void test_timeout_options(void)
     W2A_EXPECT(g_wsa_last_error == 0 && g_timeout_ticks == 0);
     ms = 0x80000001u;
     W2A_EXPECT(setsockopt(3, 0xFFFF, 0x1005, &ms, sizeof(ms)) == 0);
-    W2A_EXPECT(getsockopt(3, 0xFFFF, 0x1005, &out, &len) == 0 && (DWORD)out == 0x8000000Au);
+    W2A_EXPECT(getsockopt(3, 0xFFFF, 0x1005, &out, &len) == 0 && (DWORD)out == 0x80000002u);
 }
 
 int main(void)

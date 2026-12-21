@@ -62,6 +62,7 @@ typedef void* HANDLE;
 #define WININET_ERROR_INVALID_HANDLE 6u
 #define WININET_ERROR_INVALID_PARAMETER 87u
 #define WININET_ERROR_TIMEOUT 12002u
+#define WININET_ERROR_OPERATION_CANCELLED 12017u
 #define WININET_ERROR_CALL_NOT_IMPLEMENTED 120u
 #define WININET_ERROR_INSUFFICIENT_BUFFER 122u
 #define WININET_ERROR_NAME_NOT_RESOLVED 12007u
@@ -241,6 +242,16 @@ static int wininet_decode_handle(HANDLE h, int expected_kind)
     return slot;
 }
 
+/* Bumped when a slot is freed. A call that was blocked in recv compares it to
+ * learn that another thread closed its handle, and then leaves the slot (free,
+ * or already another handle's) alone. */
+static unsigned int g_generation[WININET_POOL_SIZE];
+
+static unsigned int wininet_generation(const WininetSlot* s)
+{
+    return __atomic_load_n(&g_generation[s - g_pool], __ATOMIC_ACQUIRE);
+}
+
 /* Claim a free slot with a compare-exchange so two threads cannot take the
  * same one; the kind is published once the fields are set. */
 static int wininet_slot_alloc(int kind)
@@ -277,8 +288,11 @@ static void wininet_slot_free(int slot)
     if (slot < 0 || slot >= WININET_POOL_SIZE)
         return;
     WininetSlot* s = &g_pool[slot];
+    /* Before the close: that is what wakes a thread blocked in recv. */
+    __atomic_add_fetch(&g_generation[slot], 1, __ATOMIC_RELEASE);
     wininet_close_socket(s);
     wininet_memzero((unsigned char*)s + sizeof(s->kind), sizeof(*s) - sizeof(s->kind));
+    s->sock = INVALID_SOCKET; /* zero is a real socket index */
     __atomic_store_n(&s->kind, 0, __ATOMIC_RELEASE);
 }
 
@@ -579,6 +593,7 @@ static DWORD wininet_receive_head(WininetSlot* s)
     duet_http_head_init(&s->head);
     s->rxlen = 0;
     s->rxpos = 0;
+    const unsigned int generation = wininet_generation(s);
     for (;;)
     {
         const int room = WININET_RXBUF_MAX - s->rxlen;
@@ -587,6 +602,8 @@ static DWORD wininet_receive_head(WininetSlot* s)
             return WININET_ERROR_HTTP_INVALID_SERVER_RESPONSE;
         long long got =
             wininet_op(WSOP_RECVFROM, (long long)s->sock, (long long)(s->rxbuf + s->rxlen), (long long)room, 0, 0);
+        if (wininet_generation(s) != generation)
+            return WININET_ERROR_OPERATION_CANCELLED;
         /* A peer that closes before the blank line never sent a response. */
         if (got <= 0)
             return got == 0 ? WININET_ERROR_HTTP_INVALID_SERVER_RESPONSE : wininet_io_error(got);
@@ -618,7 +635,13 @@ static int wininet_fill(WininetSlot* s)
         wininet_set_last_error(s->body_error);
         return -1;
     }
+    const unsigned int generation = wininet_generation(s);
     long long got = wininet_op(WSOP_RECVFROM, (long long)s->sock, (long long)s->rxbuf, WININET_RXBUF_MAX, 0, 0);
+    if (wininet_generation(s) != generation)
+    {
+        wininet_set_last_error(WININET_ERROR_OPERATION_CANCELLED);
+        return -1;
+    }
     if (got > 0)
     {
         s->rxpos = 0;
@@ -707,6 +730,8 @@ static int wininet_perform_request(WininetSlot* s)
         return wininet_fail(s, wininet_io_error(sent));
     }
     const DWORD err = wininet_receive_head(s);
+    if (err == WININET_ERROR_OPERATION_CANCELLED)
+        return wininet_fail((WininetSlot*)0, err); /* no longer this request's slot */
     if (err != 0)
     {
         wininet_close_socket(s);

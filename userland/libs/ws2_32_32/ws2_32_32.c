@@ -214,7 +214,8 @@ __declspec(dllexport) INT __stdcall getsockopt(SOCKET s, INT lvl, INT opt, void*
     if (v == 0 || vl == 0 || *vl < (INT)sizeof(INT))
         return SOCKET_ERROR;
     const int rv = ws2op5(20 /* kSockOpGetOpt */, (int)s, lvl, opt, 0, 0);
-    if (rv < 0)
+    /* Only -errno is a failure: a timeout read-back is a DWORD and may have the top bit set. */
+    if (rv < 0 && rv >= -4095)
         return SOCKET_ERROR;
     *(INT*)v = rv;
     *vl = (INT)sizeof(INT);

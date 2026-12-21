@@ -49,10 +49,7 @@ static int ws2op5(int op, int a1, int a2, int a3, int a4, int a5)
     {
         g_setopt_name = a3;
         g_setopt_value = a4;
-        const long long ticks = DuetSockTimeoutTicks((unsigned int)a4, 100);
-        if (ticks < 0)
-            return (int)ticks;
-        g_timeout_ticks = (unsigned long long)ticks;
+        g_timeout_ticks = DuetSockTimeoutTicks((unsigned int)a4, 100);
     }
     if (op == 20) /* kSockOpGetOpt: the low 32 bits reach EAX */
         return (int)DuetSockTimeoutMs(g_timeout_ticks, 100);
@@ -158,7 +155,7 @@ static void test_timeout_options(void)
     W2A_EXPECT(setsockopt(3, 0xFFFF, 0x1005, &ms, sizeof(ms)) == 0);
     INT out = 0;
     INT len = sizeof(out);
-    W2A_EXPECT(getsockopt(3, 0xFFFF, 0x1005, &out, &len) == 0 && (DWORD)out == 0x8000000Au);
+    W2A_EXPECT(getsockopt(3, 0xFFFF, 0x1005, &out, &len) == 0 && (DWORD)out == 0x80000002u);
 }
 
 static void test_iphlpapi(void)

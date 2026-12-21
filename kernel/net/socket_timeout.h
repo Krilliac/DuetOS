@@ -5,17 +5,24 @@
  * hosted ws2_32 tests answer their mocked syscall with the kernel's own rule.
  * Pure functions, no state. */
 
+/* The DWORD value that means "no timeout", as 0 does (Winsock INFINITE). */
+#define DUET_SOCK_TIMEOUT_INFINITE_MS 0xFFFFFFFFu
+/* Largest read-back. A larger value would look like -errno in a PE32 caller's
+ * 32-bit return register. */
+#define DUET_SOCK_TIMEOUT_MAX_MS 0xFFFFF000u
+
 /* Milliseconds to ticks, rounded up so a short timeout never becomes "none".
- * A negative result is -errno. */
-static inline long long DuetSockTimeoutTicks(unsigned int ms, unsigned long long hz)
+ * Every DWORD is a valid value; 0 ticks = no timeout. */
+static inline unsigned long long DuetSockTimeoutTicks(unsigned int ms, unsigned long long hz)
 {
-    if ((int)ms < 0)
-        return -22; /* -EINVAL */
-    return (long long)(((unsigned long long)ms * hz + 999u) / 1000u);
+    if (ms == DUET_SOCK_TIMEOUT_INFINITE_MS)
+        return 0;
+    return (ms * hz + 999u) / 1000u; /* ms is promoted to hz's width */
 }
 
 /* Ticks back to the milliseconds getsockopt reports. */
-static inline unsigned int DuetSockTimeoutMs(unsigned long long ticks, unsigned long long hz)
+static inline unsigned long long DuetSockTimeoutMs(unsigned long long ticks, unsigned long long hz)
 {
-    return (unsigned int)(ticks * 1000u / hz);
+    const unsigned long long ms = ticks * 1000u / hz;
+    return ms > DUET_SOCK_TIMEOUT_MAX_MS ? DUET_SOCK_TIMEOUT_MAX_MS : ms;
 }
