@@ -1,15 +1,21 @@
-// Host test: hw-keyboard-leds. Real code under test: hid_keyboard.cpp and,
-// verbatim from ps2kbd.cpp, the interrupt handler and the event reader.
+// Host test: hw-keyboard-leds. Real code under test: keyboard_leds.cpp (the
+// command task's pass), caps_lock.h, hid_keyboard.cpp and, verbatim from
+// ps2kbd.cpp, the interrupt handler, the event reader and the command path.
+// XhciKeyboardsSetLeds is compiled verbatim from xhci_input.cpp.
 // Doubles: an 8042 with a keyboard behind it, a USB report sink, the ring
 // reader's blocking and the scheduler.
 
 #include "host_test_helper.h"
 
+#include "core/init.h"
 #include "drivers/input/hid_keyboard.h"
+#include "drivers/input/keyboard_leds.h"
 #include "drivers/input/keymaps.h"
 #include "drivers/input/ps2_modifiers.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/secure_attention_key.h"
+#include "drivers/usb/xhci.h"
+#include "drivers/usb/xhci_internal.h"
 #include "log/klog.h"
 #include "sched/sched.h"
 
@@ -92,6 +98,7 @@ using arch::Outb;
 #include "leds_ports.inc"
 #include "leds_status.inc"
 #include "leds_ring.inc"
+#include "leds_command_state.inc"
 #include "leds_scan_consts_a.inc"
 #include "leds_scan_consts_b.inc"
 
@@ -100,7 +107,6 @@ u64 g_bytes_buffered = 0;
 u64 g_bytes_dropped = 0;
 int g_readers = 0;
 const Keymap* g_keymap = &kKeymapDefault;
-bool g_capslock_on = false;
 bool g_extended_pending = false;
 bool s_kbd_initialised = true;
 Ps2ModifierState g_mods{};
@@ -155,7 +161,82 @@ namespace
 #include "leds_translate_fkey.inc"
 } // namespace
 #include "leds_read_event.inc"
+namespace
+{
+#include "leds_kbd_command.inc"
+}
+#include "leds_send_typematic.inc"
+#include "leds_send_leds.inc"
 } // namespace duetos::drivers::input
+
+namespace duetos::sched
+{
+namespace
+{
+u32 g_tasks = 0;
+u32 g_wakes = 0;
+} // namespace
+// The keyboard interrupt arrives while a task sleeps.
+void SchedSleepTicks(u64 ticks)
+{
+    g_slept += static_cast<u32>(ticks);
+    if (!g_no_controller && !g_output.empty())
+        drivers::input::IrqHandler();
+}
+TaskCreateResult SchedCreate(TaskEntry, void*, const char*, TaskPriority)
+{
+    ++g_tasks;
+    TaskCreateResult r{};
+    r.created = true;
+    return r;
+}
+Task* WaitQueueWakeOne(WaitQueue*)
+{
+    ++g_wakes;
+    return nullptr;
+}
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedCancellable(WaitQueue*, const u64*, u64)
+{
+    return WaitQueueBlockResult::Cancelled;
+}
+WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQueue*, const u64*, u64, u64)
+{
+    return WaitQueueBlockResult::Cancelled;
+}
+} // namespace duetos::sched
+
+namespace duetos::core
+{
+void InitcallAutoRegister(Phase, const char*, InitcallFn fn)
+{
+    (void)fn();
+}
+} // namespace duetos::core
+
+namespace duetos::drivers::usb::xhci
+{
+namespace internal
+{
+constinit DeviceState g_devices[kMaxDevicesTotal] = {};
+DeviceState* DeviceOpAcquireByToken(u64 token)
+{
+    for (u32 i = 0; i < kMaxDevicesTotal; ++i)
+        if (g_devices[i].in_use && XhciMakeDeviceToken(i, g_devices[i].device_gen) == token)
+            return &g_devices[i];
+    return nullptr;
+}
+void DeviceOpRelease(DeviceState&) {}
+bool XhciSendHidOutputReportByToken(u64 token, u8 iface, u8 int_out_ep, u8 report_id, const u8* data, u32 len)
+{
+    EXPECT_EQ(int_out_ep, 0u);
+    if (g_usb_refuses)
+        return false;
+    g_usb_reports.push_back({token, iface, report_id, std::vector<u8>(data, data + len)});
+    return true;
+}
+} // namespace internal
+#include "leds_xhci_set.inc"
+} // namespace duetos::drivers::usb::xhci
 
 namespace
 {
@@ -168,8 +249,10 @@ constexpr u8 kUsageCaps = 0x39;
 
 void Reset()
 {
+    CapsLockSet(false);
     g_output.clear();
     g_keyboard = Acknowledge;
+    (void)KeyboardCommandsTestPass(); // settle the light the pass remembers
     g_sent.clear();
     g_injected.clear();
     g_ring_head = g_ring_tail = 0;
@@ -209,7 +292,10 @@ void PressUsb(u8 usage)
     HidKeyboardBootReportStep(prev, up);
 }
 
-void RunCommands() {} // nothing in the kernel sends keyboard commands yet
+void RunCommands()
+{
+    (void)KeyboardCommandsTestPass();
+}
 
 void UsbCapsLockTypesCapitals()
 {
@@ -234,11 +320,131 @@ void Ps2LightFollowsCapsLock()
     RunCommands();
     EXPECT_TRUE((g_sent == std::vector<u8>{0xED, 0x04, 0xED, 0x00}));
 }
+
+// Keys typed while the light command is on the wire arrive around its
+// acknowledgements; every one of them must still be typed.
+void KeysAroundTheAcknowledgementSurvive()
+{
+    Reset();
+    g_keyboard = [](u8)
+    {
+        for (const u8 b : {kScanA, u8(kScanA | 0x80), u8(0xFA), kScanS, u8(kScanS | 0x80)})
+            g_output.push_back(b);
+    };
+    PressPs2(0x3A);
+    (void)ReadAll();
+    RunCommands();
+    EXPECT_TRUE((g_sent == std::vector<u8>{0xED, 0x04}));
+    EXPECT_TRUE(ReadAll() == "ASAS");
+}
+
+void ResendAndSilence()
+{
+    // The keyboard asks for the byte again, once.
+    Reset();
+    int asked = 0;
+    g_keyboard = [&asked](u8) { g_output.push_back(asked++ == 0 ? 0xFE : 0xFA); };
+    EXPECT_TRUE(Ps2KeyboardSendLeds(kPs2LedCapsLock));
+    EXPECT_TRUE((g_sent == std::vector<u8>{0xED, 0xED, 0x04}));
+
+    // It never answers: bounded, and the keys still work afterwards. A late
+    // acknowledgement is not taken for an answer to nothing.
+    Reset();
+    g_keyboard = [](u8) {};
+    EXPECT_FALSE(Ps2KeyboardSendLeds(kPs2LedCapsLock));
+    EXPECT_TRUE(g_slept <= 20);
+    PressPs2(kScanA);
+    EXPECT_TRUE(ReadAll() == "a");
+    // With no command in flight 0xFE is the release of key 0x7E: kept raw.
+    g_output.push_back(0xFE);
+    IrqHandler();
+    EXPECT_EQ(g_ring_head - g_ring_tail, u64(1));
+
+    // No 8042: every port reads 0xFF.
+    Reset();
+    g_no_controller = true;
+    EXPECT_FALSE(Ps2KeyboardSendLeds(kPs2LedCapsLock));
+    EXPECT_TRUE(g_sent.empty());
+}
+
+void UsbLightsFollowCapsLock()
+{
+    namespace xi = duetos::drivers::usb::xhci::internal;
+    namespace x = duetos::drivers::usb::xhci;
+    Reset();
+    // A boot keyboard, a keyboard with report IDs next to a mouse, a gamepad.
+    xi::DeviceState& boot = xi::g_devices[1];
+    boot.in_use = true;
+    boot.device_gen = 7;
+    boot.hid_eps[0].ready = true;
+    boot.hid_eps[0].iface_num = 0;
+    xi::DeviceState& combo = xi::g_devices[4];
+    combo.in_use = true;
+    combo.device_gen = 9;
+    combo.hid_eps[0].ready = true;
+    combo.hid_eps[0].is_mouse = true;
+    combo.hid_eps[1].ready = true;
+    combo.hid_eps[1].iface_num = 2;
+    combo.hid_eps[1].kbd_has_report_id = true;
+    combo.hid_eps[1].kbd_report_id = 3;
+    xi::DeviceState& pad = xi::g_devices[5];
+    pad.in_use = true;
+    pad.hid_eps[0].ready = true;
+    pad.hid_eps[0].is_gamepad = true;
+
+    PressUsb(kUsageCaps);
+    EXPECT_FALSE(KeyboardCommandsTestPass());
+    EXPECT_EQ(g_usb_reports.size(), size_t(2));
+    if (g_usb_reports.size() == 2)
+    {
+        EXPECT_EQ(g_usb_reports[0].token, x::XhciMakeDeviceToken(1, 7));
+        EXPECT_TRUE((g_usb_reports[0].bytes == std::vector<u8>{0x02}));
+        EXPECT_EQ(g_usb_reports[1].iface, 2u);
+        EXPECT_EQ(g_usb_reports[1].report_id, 3u);
+        EXPECT_TRUE((g_usb_reports[1].bytes == std::vector<u8>{3, 0x02}));
+    }
+    // The PS/2 keyboard shows the same state.
+    EXPECT_TRUE((g_sent == std::vector<u8>{0xED, 0x04}));
+
+    // A keyboard that refuses is asked again a few times, not forever.
+    g_usb_refuses = true;
+    int passes = 0;
+    while (KeyboardCommandsTestPass() && passes < 50)
+        ++passes;
+    EXPECT_EQ(passes, 3);
+    for (xi::DeviceState* d : {&boot, &combo, &pad})
+        *d = {};
+}
+
+void OneTaskAndNoNeedlessTraffic()
+{
+    Reset();
+    const u32 tasks = duetos::sched::g_tasks;
+    EXPECT_TRUE(tasks <= 1);
+    const u32 wakes = duetos::sched::g_wakes;
+    KeyboardLedsRefresh(); // Caps Lock off: a new keyboard starts dark
+    EXPECT_EQ(duetos::sched::g_wakes, wakes);
+    CapsLockToggle();
+    KeyboardLedsRefresh();
+    EXPECT_TRUE(duetos::sched::g_wakes >= wakes + 1);
+    EXPECT_EQ(duetos::sched::g_tasks, 1u);
+
+    // The repeat rate goes the same way, once.
+    Reset();
+    KeyboardRequestTypematic(0x2B);
+    RunCommands();
+    RunCommands();
+    EXPECT_TRUE((g_sent == std::vector<u8>{0xF3, 0x2B}));
+}
 } // namespace
 
 int main()
 {
     UsbCapsLockTypesCapitals();
     Ps2LightFollowsCapsLock();
+    KeysAroundTheAcknowledgementSurvive();
+    ResendAndSilence();
+    UsbLightsFollowCapsLock();
+    OneTaskAndNoNeedlessTraffic();
     return duetos_host_test::finish_main("keyboard_leds");
 }

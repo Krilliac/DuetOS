@@ -11461,15 +11461,21 @@ target_sources(
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/keymaps.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/keyboard_leds.cpp"
 )
 fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u16 kDataPort = 0x60;" "constexpr u16 kStatusPort = 0x64;" leds_ports)
 fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u8 kStatusOutputFull = 1U << 0;" "constexpr u8 kStatusMouseData = 1U << 5;" leds_status)
 fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u64 kRingSize = 64;" "constinit u64 g_ring_tail = 0; // read cursor (task)" leds_ring)
 fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u8 kScanExtendedPrefix = 0xE0;" "constexpr u8 kScanCapsLock = 0x3A;" leds_scan_consts_a)
 fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constexpr u8 kScanLCtrl = 0x1D;" "constexpr u8 kScanExtMetaRight = 0x5C;" leds_scan_consts_b)
+fuvm_extract_span(keyboard_leds drivers/input/ps2kbd.cpp "constinit bool g_command_waiting = false;" "constexpr u8 kKbdResend = 0xFE;" leds_command_state)
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "void IrqHandler" leds_irq_handler)
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "u8 CurrentModifiers" leds_current_modifiers)
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "u8 DeleteModifiers" leds_delete_modifiers)
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "u16 TranslateExtendedScan" leds_translate_ext)
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "u16 TranslateFKey" leds_translate_fkey)
 host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" leds_read_event)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool KbdCommand" leds_kbd_command)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool Ps2KeyboardSendTypematic" leds_send_typematic)
+host_kernel_function(keyboard_leds drivers/input/ps2kbd.cpp "bool Ps2KeyboardSendLeds" leds_send_leds)
+host_kernel_function(keyboard_leds drivers/usb/xhci_input.cpp "bool XhciKeyboardsSetLeds" leds_xhci_set)

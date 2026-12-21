@@ -272,10 +272,14 @@ bool Ps2KeyboardLayoutMaps(KeyboardLayout layout, const char** lower_out, const 
 /// `delay_idx` ∈ [0..3] → initial delay before repeat starts:
 ///   0 → 250 ms, 1 → 500 ms, 2 → 750 ms, 3 → 1000 ms.
 ///
-/// Returns true if the controller ACK'd both bytes. On a USB-
-/// only system (no PS/2 controller) returns false silently —
-/// QEMU's i8042 always exists, real systems with a Legacy USB
-/// hand-off do too.
+/// Returns true when the setting is valid and queued: the "kbd-cmd" task
+/// (keyboard_leds.h) sends it, so this does not wait for the keyboard.
 bool Ps2KeyboardSetTypematic(u8 rate_idx, u8 delay_idx);
+
+/// Send the byte of command 0xF3, or the light mask of command 0xED, to the
+/// PS/2 keyboard and wait for both acknowledgements. Sleeps; for the
+/// "kbd-cmd" task only. False when there is no keyboard or it refused.
+bool Ps2KeyboardSendTypematic(u8 encoded);
+bool Ps2KeyboardSendLeds(u8 mask);
 
 } // namespace duetos::drivers::input

@@ -8,6 +8,7 @@
 
 #include "drivers/input/hid_keyboard.h"
 
+#include "drivers/input/caps_lock.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 
@@ -62,6 +63,8 @@ constexpr u8 kHidUsageToScancode[256] = {
     /* 0xF8 */ 0,    0,    0,    0,    0,    0,    0,    0,
 };
 
+constexpr u8 kHidUsageCapsLock = 0x39;
+
 bool UsageInReport(u8 usage, const u8 report[8])
 {
     for (u32 i = 2; i < 8; ++i)
@@ -74,13 +77,13 @@ bool UsageInReport(u8 usage, const u8 report[8])
 
 } // namespace
 
-u16 HidKeyboardTranslateUsage(u8 usage, bool shift, bool altgr)
+u16 HidKeyboardTranslateUsage(u8 usage, bool shift, bool altgr, bool caps)
 {
     const u8 scan = kHidUsageToScancode[usage];
     if (scan != 0)
     {
         const Keymap& map = Ps2KeyboardActiveKeymap();
-        const char ch = KeymapGlyph(map, scan, shift, altgr, /*caps=*/false);
+        const char ch = KeymapGlyph(map, scan, shift, altgr, caps);
         if (ch != 0)
             return u16(static_cast<u8>(ch));
         if (altgr && map.altgr != nullptr)
@@ -184,12 +187,17 @@ KeyEvent HidKeyboardMakeEvent(u8 usage, u8 hid_mod, bool is_release)
 {
     constexpr u8 kHidRAlt = 0x40u;
     const bool altgr = (hid_mod & kHidRAlt) != 0 && Ps2KeyboardActiveKeymap().altgr != nullptr;
+    if (usage == kHidUsageCapsLock && !is_release)
+        CapsLockToggle();
+    const bool caps = CapsLockOn();
     KeyEvent ev{};
-    ev.code = (usage == 0) ? u16(kKeyNone) : HidKeyboardTranslateUsage(usage, (hid_mod & 0x22u) != 0, altgr);
+    ev.code = (usage == 0) ? u16(kKeyNone) : HidKeyboardTranslateUsage(usage, (hid_mod & 0x22u) != 0, altgr, caps);
     // AltGr picks a glyph and is not the Alt modifier, except for a Delete
     // key: either Alt completes the Secure Attention chord on every layout.
     const bool is_delete = ev.code == kKeyDelete || ev.code == kKeyKeypadDelete;
     ev.modifiers = HidKeyboardTranslateModifiers((altgr && !is_delete) ? u8(hid_mod & ~kHidRAlt) : hid_mod);
+    if (caps)
+        ev.modifiers |= kKeyModCapsLock;
     ev.is_release = is_release;
     ev.source = InputSource::Local;
     return ev;

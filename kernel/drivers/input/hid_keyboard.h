@@ -52,14 +52,15 @@ inline constexpr u32 kHidKbMaxEventsPerDiff = 16;
 /// Delete Forward (0x4C) is `kKeyDelete`; Keypad . / Del (0x63) is
 /// `kKeyKeypadDelete`, which only the Secure Attention filter resolves
 /// (secure_attention_key.h).
-u16 HidKeyboardTranslateUsage(u8 usage, bool shift, bool altgr = false);
+u16 HidKeyboardTranslateUsage(u8 usage, bool shift, bool altgr = false, bool caps = false);
 
 /// Translate the HID modifier byte (report[0]) to a `KeyModifier`
 /// bitmask.
 u8 HidKeyboardTranslateModifiers(u8 hid_mod);
 
-/// Pure: the KeyEvent for one usage edge under the HID modifier byte
-/// `hid_mod` (usage 0: a modifier-only event). Right Alt is AltGr on a
+/// The KeyEvent for one usage edge under the HID modifier byte `hid_mod`
+/// (usage 0: a modifier-only event). A Caps Lock press toggles the shared
+/// latch (caps_lock.h) and is a modifier-only event. Right Alt is AltGr on a
 /// layout with a third level: it selects the glyph and is not reported as
 /// Alt, except on a Delete key, where it still completes Ctrl+Alt+Del.
 KeyEvent HidKeyboardMakeEvent(u8 usage, u8 hid_mod, bool is_release);

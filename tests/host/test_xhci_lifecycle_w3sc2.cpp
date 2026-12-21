@@ -33,6 +33,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "drivers/input/hid_gamepad.h"
+#include "drivers/input/keyboard_leds.h"
 #include "drivers/usb/btusb.h"
 #include "drivers/usb/cdc_ecm.h"
 #include "drivers/usb/hid_descriptor.h"
@@ -216,6 +217,11 @@ bool HidExtractMouseLayout(const u8*, u32, HidMouseLayout*)
     return false;
 }
 } // namespace duetos::drivers::usb::hid
+
+namespace duetos::drivers::input
+{
+void KeyboardLedsRefresh() {}
+} // namespace duetos::drivers::input
 
 namespace duetos::drivers::usb
 {

@@ -44,7 +44,6 @@ namespace
 
 std::deque<u8> g_script;
 const Keymap* g_keymap = &kKeymapDefault;
-bool g_capslock_on = false;
 bool g_extended_pending = false;
 Ps2ModifierState g_mods{};
 SakFilter g_sak{};
@@ -111,7 +110,7 @@ void Use(KeyboardLayout layout)
     }
     g_script.clear();
     g_mods = Ps2ModifierState{};
-    g_capslock_on = false;
+    CapsLockSet(false);
     g_extended_pending = false;
     g_sak = SakFilter{};
 }

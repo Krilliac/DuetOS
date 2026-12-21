@@ -70,6 +70,12 @@ KeyEvent HidKeyboardMakeEvent(u8, u8, bool)
 
 namespace duetos::drivers::usb::xhci::internal
 {
+constinit DeviceState g_devices[kMaxDevicesTotal] = {};
+DeviceState* DeviceOpAcquireByToken(u64)
+{
+    return nullptr;
+}
+void DeviceOpRelease(DeviceState&) {}
 bool XhciSendHidOutputReportByToken(u64, u8, u8, u8, const u8*, u32)
 {
     return false;

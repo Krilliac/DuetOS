@@ -34,6 +34,7 @@
 #include "drivers/usb/usb_audio_isoch.h"
 #include "drivers/usb/usb_class_bind.h"
 #include "drivers/input/hid_gamepad.h"
+#include "drivers/input/keyboard_leds.h"
 
 namespace duetos::drivers::usb::xhci::internal
 {
@@ -1171,12 +1172,15 @@ bool BringUpHidKeyboard(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface
         }
     }
 
+    ep->iface_num = iface.interface_num;
     if (!ConfigureHidInterruptIn(rt, dev, ep, iface))
     {
         ReleaseHidEndpoint(dev, ep);
         return false;
     }
     iface.bound = true;
+    if (iface.kind == HidIfaceKind::BootKeyboard)
+        ::duetos::drivers::input::KeyboardLedsRefresh();
     return true;
 }
 

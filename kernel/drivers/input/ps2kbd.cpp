@@ -20,6 +20,8 @@
 
 #include "drivers/input/ps2kbd.h"
 
+#include "drivers/input/caps_lock.h"
+#include "drivers/input/keyboard_leds.h"
 #include "drivers/input/keymaps.h"
 #include "drivers/input/ps2_modifiers.h"
 #include "drivers/input/secure_attention_key.h"
@@ -124,6 +126,14 @@ constinit util::SatU64 g_irqs_seen = 0;
 constinit util::SatU64 g_bytes_buffered = 0;
 constinit util::SatU64 g_bytes_dropped = 0;
 
+// One command byte to the keyboard while its interrupt is live: KbdCommand
+// (task) raises g_command_waiting, IrqHandler hands it the acknowledgement
+// and keeps every other byte in the ring. 0 = no answer yet.
+constinit bool g_command_waiting = false;
+constinit u8 g_command_reply = 0;
+constexpr u8 kKbdAck = 0xFA;
+constexpr u8 kKbdResend = 0xFE;
+
 // External key-event injection ring. KeyboardInjectEvent pushes
 // pre-cooked events here; Ps2KeyboardReadEvent serves this ring in
 // turn with the scancode ring (g_inject_served_last). Kept small — the HID
@@ -203,7 +213,6 @@ constinit const Keymap* g_keymap = &kKeymapDefault;
 // right Windows keys (0xE0 0x5B / 0xE0 0x5C). Written only by the
 // decoders below, which run on the single keyboard-reader task.
 constinit Ps2ModifierState g_mods{};
-constinit bool g_capslock_on = false;
 constinit bool g_extended_pending = false;
 
 // Secure Attention Key reservation (secure_attention_key.h): every KeyEvent
@@ -538,6 +547,14 @@ void IrqHandler()
         }
         const u8 byte = Inb(kDataPort);
 
+        // The answer to a command in flight; without one these values are
+        // the release codes of two rare keys and stay in the ring.
+        if ((byte == kKbdAck || byte == kKbdResend) && __atomic_exchange_n(&g_command_waiting, false, __ATOMIC_ACQ_REL))
+        {
+            __atomic_store_n(&g_command_reply, byte, __ATOMIC_RELEASE);
+            continue;
+        }
+
         // Ring is full iff (head - tail) == size. In that case the
         // Drop the incoming byte rather than advancing tail: the IRQ is
         // the sole producer and the reader is the sole consumer, so
@@ -582,6 +599,7 @@ void Ps2KeyboardResume()
     KASSERT(s_kbd_initialised, "drivers/ps2kbd", "Ps2KeyboardResume before Ps2KeyboardInit");
     s_kbd_initialised = false;
     Ps2KeyboardInit();
+    KeyboardLedsRefresh(); // the device reset turned the light off
 }
 
 void Ps2KeyboardInit()
@@ -701,7 +719,7 @@ char Ps2KeyboardReadChar()
         {
             if (!released)
             {
-                g_capslock_on = !g_capslock_on;
+                CapsLockToggle();
             }
             continue;
         }
@@ -715,7 +733,7 @@ char Ps2KeyboardReadChar()
             continue; // outside our mapped range (F1..F12 etc.)
         }
 
-        const char resolved = KeymapGlyph(*g_keymap, code, g_mods.Shift(), g_mods.RightAlt(), g_capslock_on);
+        const char resolved = KeymapGlyph(*g_keymap, code, g_mods.Shift(), g_mods.RightAlt(), CapsLockOn());
         if (resolved == 0)
         {
             continue; // no glyph at this level
@@ -759,14 +777,14 @@ char Ps2KeyboardTryReadChar()
     if (code == kScanCapsLock)
     {
         if (!released)
-            g_capslock_on = !g_capslock_on;
+            CapsLockToggle();
         return 0;
     }
     if (released || code >= kKeymapSize)
     {
         return 0;
     }
-    return KeymapGlyph(*g_keymap, code, g_mods.Shift(), g_mods.RightAlt(), g_capslock_on);
+    return KeymapGlyph(*g_keymap, code, g_mods.Shift(), g_mods.RightAlt(), CapsLockOn());
 }
 
 bool Ps2KeyboardRawPending()
@@ -790,7 +808,7 @@ u8 CurrentModifiers()
         m |= kKeyModAlt;
     if (g_mods.Meta())
         m |= kKeyModMeta;
-    if (g_capslock_on)
+    if (CapsLockOn())
         m |= kKeyModCapsLock;
     return m;
 }
@@ -956,7 +974,7 @@ KeyEvent Ps2KeyboardReadEvent()
         {
             if (!released)
             {
-                g_capslock_on = !g_capslock_on;
+                CapsLockToggle();
             }
             ev.code = kKeyNone;
             ev.modifiers = CurrentModifiers();
@@ -1011,7 +1029,7 @@ KeyEvent Ps2KeyboardReadEvent()
         // Printable-ASCII fall-through via the active keymap. Use the same shift / caps-lock logic as
         // Ps2KeyboardReadChar so the two APIs stay consistent
         // when fed the same physical keypresses.
-        const char glyph = KeymapGlyph(*g_keymap, code, g_mods.Shift(), g_mods.RightAlt(), g_capslock_on);
+        const char glyph = KeymapGlyph(*g_keymap, code, g_mods.Shift(), g_mods.RightAlt(), CapsLockOn());
         if (glyph != 0)
         {
             ev.code = static_cast<u16>(static_cast<u8>(glyph));
@@ -1105,6 +1123,46 @@ KeyboardLayout Ps2KeyboardLayout()
     return Ps2KeyboardActiveKeymap().layout;
 }
 
+namespace
+{
+
+// Send one byte to the running keyboard and wait for its answer. The wait
+// sleeps and the interrupt handler sorts the bytes, so keys pressed meanwhile
+// are not lost. A resend request repeats the byte, twice at most. Task context
+// of the "kbd-cmd" task only: one command is in flight at a time. A machine
+// without an 8042 reads 0xFF from the status port and fails the first check.
+bool KbdCommand(u8 byte)
+{
+    constexpr u32 kAttempts = 3;
+    constexpr u32 kWaitTicks = 5; // 100 Hz; the keyboard answers within 20 ms
+    if (!s_kbd_initialised)
+        return false;
+    for (u32 attempt = 0; attempt < kAttempts; ++attempt)
+    {
+        for (u32 tick = 0; (Inb(kStatusPort) & kStatusInputFull) != 0; ++tick)
+        {
+            if (tick == kWaitTicks)
+                return false;
+            duetos::sched::SchedSleepTicks(1);
+        }
+        __atomic_store_n(&g_command_reply, u8(0), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_command_waiting, true, __ATOMIC_RELEASE);
+        Outb(kDataPort, byte);
+        u8 reply = 0;
+        for (u32 tick = 0; tick < kWaitTicks && reply == 0; ++tick)
+        {
+            duetos::sched::SchedSleepTicks(1);
+            reply = __atomic_load_n(&g_command_reply, __ATOMIC_ACQUIRE);
+        }
+        __atomic_store_n(&g_command_waiting, false, __ATOMIC_RELEASE);
+        if (reply != kKbdResend)
+            return reply == kKbdAck;
+    }
+    return false;
+}
+
+} // namespace
+
 bool Ps2KeyboardSetTypematic(u8 rate_idx, u8 delay_idx)
 {
     // Encoding (Intel 8042 spec):
@@ -1114,11 +1172,20 @@ bool Ps2KeyboardSetTypematic(u8 rate_idx, u8 delay_idx)
     if (rate_idx > 31 || delay_idx > 3)
         return false;
     const u8 encoded = static_cast<u8>(((delay_idx & 0x3) << 5) | (rate_idx & 0x1F));
-    if (!KbdSendAndAck(0xF3))
+    if (!s_kbd_initialised)
         return false;
-    if (!KbdSendAndAck(encoded))
-        return false;
+    KeyboardRequestTypematic(encoded);
     return true;
+}
+
+bool Ps2KeyboardSendTypematic(u8 encoded)
+{
+    return KbdCommand(0xF3) && KbdCommand(encoded);
+}
+
+bool Ps2KeyboardSendLeds(u8 mask)
+{
+    return KbdCommand(0xED) && KbdCommand(mask);
 }
 
 ::duetos::core::Result<void> Ps2KeyboardShutdown()

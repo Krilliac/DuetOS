@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/input/caps_lock.h"
 #include "util/types.h"
 
 /*

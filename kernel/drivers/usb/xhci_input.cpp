@@ -256,3 +256,49 @@ void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
 }
 
 } // namespace duetos::drivers::usb::xhci::internal
+
+namespace duetos::drivers::usb::xhci
+{
+
+bool XhciKeyboardsSetLeds(u8 mask)
+{
+    using namespace internal;
+    bool all_ok = true;
+    for (u32 i = 0u; i < kMaxDevicesTotal; ++i)
+    {
+        const u64 token = XhciMakeDeviceToken(i, __atomic_load_n(&g_devices[i].device_gen, __ATOMIC_ACQUIRE));
+        // Copy the targets under the pin; the send takes its own.
+        u8 ifaces[kMaxHidInterfacesPerPort] = {};
+        u8 report_ids[kMaxHidInterfacesPerPort] = {};
+        u32 count = 0u;
+        {
+            DeviceOpScope pin(DeviceOpAcquireByToken(token));
+            const DeviceState* dev = pin.Get();
+            if (dev == nullptr)
+                continue;
+            for (const HidEndpoint& ep : dev->hid_eps)
+            {
+                if (!ep.ready || ep.is_mouse || ep.is_gamepad)
+                    continue;
+                ifaces[count] = ep.iface_num;
+                report_ids[count] = ep.kbd_has_report_id ? ep.kbd_report_id : u8(0);
+                ++count;
+            }
+        }
+        for (u32 k = 0u; k < count; ++k)
+        {
+            // Boot protocol: one byte. A keyboard with report IDs carries its
+            // lights under the ID of its key report.
+            // GAP: an LED report under another ID is not looked up - revisit
+            // when hid_rust parses Output items.
+            const u8 report[2] = {report_ids[k], mask};
+            const bool prefixed = report_ids[k] != 0u;
+            all_ok = XhciSendHidOutputReportByToken(token, ifaces[k], /*int_out_ep=*/0u, report_ids[k],
+                                                    prefixed ? report : report + 1, prefixed ? 2u : 1u) &&
+                     all_ok;
+        }
+    }
+    return all_ok;
+}
+
+} // namespace duetos::drivers::usb::xhci

@@ -414,6 +414,7 @@ struct HidEndpoint
     bool is_mouse;   // route completions through the mouse injector
     bool is_gamepad; // route completions into drivers/input gamepad slot
     u8 ep_addr;      // e.g. 0x81 = EP1 IN
+    u8 iface_num;    // HID interface, for SET_REPORT to a keyboard
     u8 ep_xhci_idx;  // DCI for Input Context + doorbell target
     u16 ep_max_packet;
     mm::PhysAddr ring_phys;
