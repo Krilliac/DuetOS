@@ -14,6 +14,8 @@
 //   D. AML fields: a zero-length OperationRegion covers nothing, a port range
 //      past 0xFFFF or a 64-bit port access is refused, and a write whose
 //      read-modify-write read failed is abandoned.
+//   E. A DMAR / IVRS that is listed but unusable is not "absent": a
+//      DUETOS_IOMMU_REQUIRE boot refuses it, any other boot warns and goes on.
 //
 // The kernel bodies are compiled verbatim (extraction in CMake) against a fake
 // physical memory, fake ports and a fake region backend.
@@ -24,6 +26,9 @@
 #include "acpi/acpi_fadt_resolve.h"
 #include "acpi/aml.h"
 #include "acpi/aml_eval.h"
+#include "drivers/iommu/dmar.h"
+#include "drivers/iommu/iommu.h"
+#include "drivers/iommu/ivrs.h"
 #include "log/klog.h"
 #include "util/types.h"
 
@@ -37,10 +42,33 @@ using namespace duetos;
 
 namespace duetos::core
 {
-void Log(LogLevel, const char*, const char*, const char*, u32) {}
-void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
-void LogWithString(LogLevel, const char*, const char*, const char*, const char*, const char*, u32) {}
-void LogWith2Values(LogLevel, const char*, const char*, const char*, u64, const char*, u64, const char*, u32) {}
+int g_warnings = 0;
+std::string g_warned_text; // every string a WARN carried
+void Note(LogLevel level, const char* text)
+{
+    if (level == LogLevel::Warn)
+    {
+        ++g_warnings;
+        g_warned_text += text;
+        g_warned_text += '|';
+    }
+}
+void Log(LogLevel l, const char*, const char* m, const char*, u32)
+{
+    Note(l, m);
+}
+void LogWithValue(LogLevel l, const char*, const char* m, u64, const char*, u32)
+{
+    Note(l, m);
+}
+void LogWithString(LogLevel l, const char*, const char*, const char*, const char* s, const char*, u32)
+{
+    Note(l, s);
+}
+void LogWith2Values(LogLevel l, const char*, const char* m, const char*, u64, const char*, u64, const char*, u32)
+{
+    Note(l, m);
+}
 } // namespace duetos::core
 
 namespace duetos::arch
@@ -168,6 +196,8 @@ void ParseMcfg(const McfgTable&)
 
 #include "aht_dsdt_valid.inc"
 
+#include "aht_signature_text.inc"
+
 #include "aht_try_header.inc"
 
 #include "aht_header.inc"
@@ -175,6 +205,8 @@ void ParseMcfg(const McfgTable&)
 #include "aht_xsdt_at.inc"
 
 #include "aht_rsdt_at.inc"
+
+#include "aht_match_entry.inc"
 
 #include "aht_find_table.inc"
 
@@ -197,7 +229,14 @@ void InitOptionalTables(const Rsdp* rsdp)
 }
 } // namespace
 
+#include "aht_lookup_table.inc"
+
 #include "aht_find_phys.inc"
+
+const void* AcpiMapTable(u64 phys, u64 len)
+{
+    return AcpiMapPhys(phys, len);
+}
 
 // ---- aml_eval.cpp region access ---------------------------------------------
 namespace
@@ -250,6 +289,113 @@ bool SystemMemoryAccess(bool, u64, u32, u64*)
 #include "aht_field_write.inc"
 } // namespace
 } // namespace duetos::acpi
+
+// ---- DmarInit / IvrsInit and the boot verdict, compiled as the kernel does ---
+namespace duetos::arch
+{
+struct SerialLineGuard
+{
+    SerialLineGuard() {}
+};
+} // namespace duetos::arch
+
+namespace duetos::drivers::iommu
+{
+namespace dmar
+{
+bool duetos_dmar_parse(const u8*, usize, DuetosDmar* out)
+{
+    out->ok = 1;
+    return true;
+}
+void duetos_dmar_zero(DuetosDmar* out)
+{
+    *out = DuetosDmar{};
+}
+} // namespace dmar
+namespace ivrs
+{
+bool duetos_ivrs_parse(const u8*, usize, DuetosIvrs* out)
+{
+    out->ok = 1;
+    return true;
+}
+void duetos_ivrs_zero(DuetosIvrs* out)
+{
+    *out = DuetosIvrs{};
+}
+} // namespace ivrs
+
+namespace
+{
+dmar::DuetosDmar g_dmar{};
+ivrs::DuetosIvrs g_ivrs{};
+IvrsSpecialDevice g_special_devices[kIvrsMaxSpecialDevices];
+u32 g_special_device_count = 0;
+bool g_dmar_initialized = false;
+bool g_dmar_rejected = false;
+bool g_dmar_unreadable = false;
+bool g_ivrs_initialized = false;
+bool g_ivrs_rejected = false;
+bool g_ivrs_unreadable = false;
+bool g_require = false;
+void SerialWriteHex64(u64) {}
+void SerialWriteDec(u32) {}
+} // namespace
+
+u32 IvrsParseSpecialDevices(const u8*, usize, IvrsSpecialDevice*, u32)
+{
+    return 0;
+}
+bool IommuRequireEffective()
+{
+    return g_require;
+}
+
+#undef DUETOS_HOST_TEST
+#define g_initialized g_dmar_initialized
+#define g_table_rejected g_dmar_rejected
+#define g_table_unreadable g_dmar_unreadable
+#include "aht_dmar_present.inc"
+#include "aht_dmar_max_bits.inc"
+#include "aht_dmar_init.inc"
+#include "aht_dmar_rejected.inc"
+#include "aht_dmar_unreadable.inc"
+#undef g_initialized
+#undef g_table_rejected
+#undef g_table_unreadable
+#define g_initialized g_ivrs_initialized
+#define g_table_rejected g_ivrs_rejected
+#define g_table_unreadable g_ivrs_unreadable
+#include "aht_ivrs_present.inc"
+#include "aht_ivrs_init.inc"
+#include "aht_ivrs_rejected.inc"
+#include "aht_ivrs_unreadable.inc"
+#undef g_initialized
+#undef g_table_rejected
+#undef g_table_unreadable
+#include "aht_detected_vendor.inc"
+#include "aht_maybe_hidden.inc"
+#include "aht_table_verdict.inc"
+#define DUETOS_HOST_TEST 1
+
+// The condition boot_bringup.cpp panics on, verbatim.
+bool BootRefusesFirmwareTables()
+{
+    return (
+#include "aht_boot_verdict.inc"
+    ;
+}
+
+void ResetTables(bool require)
+{
+    g_dmar = dmar::DuetosDmar{};
+    g_ivrs = ivrs::DuetosIvrs{};
+    g_dmar_initialized = g_dmar_rejected = g_dmar_unreadable = false;
+    g_ivrs_initialized = g_ivrs_rejected = g_ivrs_unreadable = false;
+    g_require = require;
+}
+} // namespace duetos::drivers::iommu
 
 namespace
 {
@@ -353,6 +499,80 @@ void TestOddRootEntriesAreSkipped()
         EXPECT_TRUE(ok);
         EXPECT_EQ(phys, 0x8000u);
         g_rsdp = nullptr;
+    }
+}
+
+// The one-time diagnostic walk names every entry it cannot use.
+void TestEverySkippedEntryIsLogged()
+{
+    g_phys.clear();
+    g_phys[0x5000] = MakeTable("BADS", {});
+    const u32 tiny = 8;
+    std::memcpy(g_phys[0x5000].data() + 4, &tiny, 4);
+    g_phys[0x6000] = MakeTable("BADM", {1, 2});
+    const u32 long_len = 4096; // in bounds, but only 38 bytes can be mapped
+    std::memcpy(g_phys[0x6000].data() + 4, &long_len, 4);
+    g_phys[kXsdt] = MakeTable("XSDT", Bytes(std::vector<u64>{0xDEAD000, 0x5000, 0xBEEF000, 0x6000}));
+    duetos::core::g_warnings = 0;
+    duetos::core::g_warned_text.clear();
+    EXPECT_NO_PANIC(AcpiDiagDumpRoot("XSDT", kXsdt, true));
+    EXPECT_TRUE(duetos::core::g_warnings >= 4);
+    EXPECT_TRUE(duetos::core::g_warned_text.find("BADS") != std::string::npos);
+    EXPECT_TRUE(duetos::core::g_warned_text.find("BADM") != std::string::npos);
+}
+
+struct IommuBoot
+{
+    bool refused = false;
+    int warnings = 0;
+};
+// DmarInit + IvrsInit + the boot verdict over an XSDT with these entries.
+IommuBoot BootIommu(const std::vector<u64>& entries, bool require)
+{
+    g_phys[kXsdt] = MakeTable("XSDT", Bytes(entries));
+    Rsdp r{};
+    r.revision = 2;
+    r.xsdt_address = kXsdt;
+    g_rsdp = &r;
+    duetos::drivers::iommu::ResetTables(require);
+    duetos::core::g_warnings = 0;
+    EXPECT_NO_PANIC(duetos::drivers::iommu::DmarInit());
+    EXPECT_NO_PANIC(duetos::drivers::iommu::IvrsInit());
+    const IommuBoot out{duetos::drivers::iommu::BootRefusesFirmwareTables(), duetos::core::g_warnings};
+    g_rsdp = nullptr;
+    return out;
+}
+
+void TestUnusableIommuTableFailsClosed()
+{
+    g_phys.clear();
+    g_phys[0x3000] = MakeTable("FACP", {1});
+    for (const char* sig : {"DMAR", "IVRS"})
+    {
+        // Length 0, below the header, past the cap, and in bounds but unmappable.
+        for (const u32 len : {0u, 8u, 0xFFFFFFFFu, 4096u})
+        {
+            g_phys[0x8000] = MakeTable(sig, {4});
+            std::memcpy(g_phys[0x8000].data() + 4, &len, 4);
+            const IommuBoot strict = BootIommu({0x3000, 0x8000}, true);
+            if (!strict.refused)
+                std::fprintf(stderr, "%s length 0x%x: REQUIRE boot went on\n", sig, len);
+            EXPECT_TRUE(strict.refused);
+            const IommuBoot lax = BootIommu({0x3000, 0x8000}, false);
+            EXPECT_FALSE(lax.refused);
+            EXPECT_TRUE(lax.warnings > 0);
+        }
+
+        // An entry whose header cannot be read may be the table we look for.
+        g_phys[0x8000] = MakeTable(sig, {4});
+        EXPECT_TRUE(BootIommu({0x3000, 0xDEAD000}, true).refused);
+        EXPECT_FALSE(BootIommu({0x3000, 0xDEAD000}, false).refused);
+
+        // Controls: a good table is used even next to a stale entry, and a null
+        // entry points at no table at all.
+        EXPECT_FALSE(BootIommu({0xDEAD000, 0x8000}, true).refused);
+        EXPECT_TRUE(duetos::drivers::iommu::IommuDetectedVendor() != duetos::drivers::iommu::IommuVendor::None);
+        EXPECT_FALSE(BootIommu({0x3000, 0}, true).refused);
     }
 }
 
@@ -591,6 +811,8 @@ void TestFailedReadAbandonsPartialWrite()
 int main()
 {
     TestOddRootEntriesAreSkipped();
+    TestEverySkippedEntryIsLogged();
+    TestUnusableIommuTableFailsClosed();
     TestOptionalTableDefectsDoNotPanic();
     TestFadtPortBlocksAreValidated();
     TestPortFieldsStayInPortSpace();

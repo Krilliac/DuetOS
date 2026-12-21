@@ -140,6 +140,16 @@ const Case kChargedJs[] = {
      "var s='x'.repeat(60000); var t='x'.repeat(60000); var n=0;"
      "for(var i=0;i<1500;i++) if(s===t) n++; console.log('ran');",
      ""},
+    {"Object.is on long strings",
+     "var s='x'.repeat(60000); var t='x'.repeat(60000); var n=0; var is=Object.is;"
+     "for(var i=0;i<1500;i++) if(is(s,t)) n++; console.log('ran');",
+     ""},
+    {"startsWith with a long prefix",
+     "var s='x'.repeat(60000); var t='x'.repeat(59999); for(var i=0;i<1500;i++) s.startsWith(t); console.log('ran');",
+     ""},
+    {"endsWith with a long suffix",
+     "var s='x'.repeat(60000); var t='x'.repeat(59999); for(var i=0;i<1500;i++) s.endsWith(t); console.log('ran');",
+     ""},
     {"charCodeAt deep in non-ASCII text",
      "var s='\u00e9'.repeat(60000); for(var i=0;i<1500;i++) s.charCodeAt(59999); console.log('ran');", ""},
     {"trim of blank text", "var s=' '.repeat(60000); for(var i=0;i<1500;i++) s.trim(); console.log('ran');", ""},
@@ -164,6 +174,33 @@ const Case kChargedDom[] = {
     {"textContent of the page", "for(var i=0;i<200;i++) b.textContent;", ""},
     {"previousSibling of the last node", "for(var i=0;i<12000;i++) l.previousSibling;", ""},
     {"lastElementChild of the page", "for(var i=0;i<12000;i++) b.lastElementChild;", ""},
+};
+
+// Work charged per DOM call. Each snippet runs in a timer callback on two pages
+// with the same ids, one with long data and one with short; a counter loop then
+// uses up the rest of the pump's budget. What the long data cost shows as a
+// lower count. `t` / `d` are the ends of a parent chain, `w` carries many
+// attributes and a long class and style.
+struct ScanCase
+{
+    const char* label;
+    const char* script;
+};
+const ScanCase kDomScans[] = {
+    {"contains up the parent chain", "var f=t.contains; for(var i=0;i<1000;i++) f.call(t,d);"},
+    {"appendChild below the parent chain", "var f=d.appendChild; for(var i=0;i<1000;i++) f.call(d,x);"},
+    {"event through the parent chain",
+     "function h(){} var a=w.addEventListener; for(var i=0;i<200;i++) a.call(w,'e'+i,h);"
+     "var m=document.getElementById('mid'); var f=m.dispatchEvent; for(var i=0;i<30;i++) f.call(m,'zz');"},
+    {"hasAttribute", "var f=w.hasAttribute; for(var i=0;i<1000;i++) f.call(w,'zz');"},
+    {"getAttribute", "var f=w.getAttribute; for(var i=0;i<1000;i++) f.call(w,'zz');"},
+    {"removeAttribute", "var f=w.removeAttribute; for(var i=0;i<1000;i++) f.call(w,'zz');"},
+    {"setAttribute over a long list", "var f=w.setAttribute; for(var i=0;i<1000;i++) f.call(w,'last','1');"},
+    {"dataset", "var s=w.dataset; for(var i=0;i<1000;i++) s.zz;"},
+    {"classList.contains", "var l=w.classList; var f=l.contains; for(var i=0;i<500;i++) f.call(l,'zz');"},
+    {"classList.length", "var l=w.classList; for(var i=0;i<500;i++) l.length;"},
+    {"classList.item", "var l=w.classList; var f=l.item; for(var i=0;i<500;i++) f.call(l,999999);"},
+    {"style property", "var s=w.style; for(var i=0;i<500;i++) s.color;"},
 };
 
 // Ordinary page work on the same 4,000-element page.
@@ -194,6 +231,104 @@ void ExpectCharged(const char* label, const duetos::core::Result<void>& status)
     }
 }
 
+Attr* AddAttr(Arena& dom, Node* n, const std::string& name, const std::string& value)
+{
+    Attr* a = dom.AllocAttr();
+    a->name = dom.CopyString(name.c_str(), static_cast<u32>(name.size()));
+    a->value = dom.CopyString(value.c_str(), static_cast<u32>(value.size()));
+    if (n->attrsTail)
+        n->attrsTail->next = a;
+    else
+        n->attrs = a;
+    n->attrsTail = a;
+    return a;
+}
+
+Node* AddChildElement(Arena& dom, Node* parent)
+{
+    Node* n = dom.AllocNode();
+    n->tag = "div";
+    n->parent = parent;
+    if (parent->lastChild)
+        parent->lastChild->nextSibling = n;
+    else
+        parent->firstChild = n;
+    parent->lastChild = n;
+    return n;
+}
+
+// The parser caps nesting, so the tree a script would build is linked here.
+Node* BuildScanPage(Arena& dom, bool longData)
+{
+    const char* html = "<html><body><div id='top'></div><p id='wide'></p><b id='x'></b></body></html>";
+    Node* doc = ParseHtml(html, static_cast<u32>(duetos::core::StrLen(html)), dom);
+    Node* top = doc->FirstChildByTag("html")->FirstChildByTag("body")->FirstChildByTag("div");
+    const int many = longData ? 3000 : 3;
+    const usize text = longData ? 100000 : 100;
+    Node* deep = top;
+    for (int i = 0; i < many; ++i)
+    {
+        deep = AddChildElement(dom, deep);
+        if (i == many / 10) // a dispatch wraps every ancestor, so the JS arena limits its depth
+            AddAttr(dom, deep, "id", "mid");
+    }
+    AddAttr(dom, deep, "id", "deep");
+    Node* wide = top->nextSibling;
+    std::string words;
+    while (words.size() < text)
+        words += "abcdefg ";
+    std::string style;
+    while (style.size() < text)
+        style += "width: 10px; ";
+    AddAttr(dom, wide, "class", words);
+    AddAttr(dom, wide, "style", style);
+    for (int i = 0; i < many; ++i)
+        AddAttr(dom, wide, "a" + std::to_string(i), "1");
+    AddAttr(dom, wide, "last", "1");
+    return doc;
+}
+
+// How far a counter gets on what `c` leaves of the pump's budget. 0 or -1
+// means the snippet itself failed.
+long CountAfterScan(const ScanCase& c, Arena& dom, bool longData)
+{
+    Node* doc = BuildScanPage(dom, longData);
+    g_console[0] = '\0';
+    JsDomContext* ctx = JsDomContextCreate(doc, dom, g_console, sizeof(g_console));
+    const std::string src =
+        std::string("var t=document.getElementById('top'); var d=document.getElementById('deep');"
+                    "var w=document.getElementById('wide'); var x=document.getElementById('x'); var n=0;"
+                    "setTimeout(function(){ ") +
+        c.script + " while(true) n++; },0);";
+    const char* ask = "console.log(n);";
+    const bool ok = ctx != nullptr && bool(JsDomContextRunScript(ctx, src.c_str(), static_cast<u32>(src.size()))) &&
+                    JsDomContextRunTimers(ctx, 1000) == 1 &&
+                    bool(JsDomContextRunScript(ctx, ask, static_cast<u32>(duetos::core::StrLen(ask))));
+    JsDomContextDestroy(ctx);
+    return ok ? std::strtol(g_console, nullptr, 10) : -1;
+}
+
+// Runs `c` in a timer callback; the pump's budget must stop it.
+void ExpectCallbackStopped(const Case& c, Node* doc, Arena& dom, const char* setup)
+{
+    g_console[0] = '\0';
+    JsDomContext* ctx = JsDomContextCreate(doc, dom, g_console, sizeof(g_console));
+    const std::string src =
+        std::string(setup) + " var end='stopped'; setTimeout(function(){ " + c.script + " end='ran'; },0);";
+    const bool armed = ctx != nullptr && bool(JsDomContextRunScript(ctx, src.c_str(), static_cast<u32>(src.size())));
+    const u32 fired = armed ? JsDomContextRunTimers(ctx, 1000) : 0;
+    // The pump does not publish the console, so ask a second script.
+    const char* ask = "console.log(end);";
+    const bool asked = armed && bool(JsDomContextRunScript(ctx, ask, static_cast<u32>(duetos::core::StrLen(ask))));
+    if (!asked || fired != 1 || !duetos::core::StrEqual(g_console, "stopped\n"))
+    {
+        std::fprintf(stderr, "FAIL: %s: want the callback stopped, got armed=%d asked=%d fired=%u console '%s'\n",
+                     c.label, int(armed), int(asked), fired, g_console);
+        ++g_failures;
+    }
+    JsDomContextDestroy(ctx);
+}
+
 void RunChargedCases()
 {
     std::vector<u8> js(4u * 1024u * 1024u);
@@ -216,24 +351,21 @@ void RunChargedCases()
     {
         Arena dom(mem.data(), mem.size());
         Node* doc = ParseHtml(html.c_str(), static_cast<u32>(html.size()), dom);
-        g_console[0] = '\0';
-        JsDomContext* ctx = JsDomContextCreate(doc, dom, g_console, sizeof(g_console));
-        const std::string src = std::string("var b=document.body; var l=b.lastChild; var end='stopped';"
-                                            "setTimeout(function(){ ") +
-                                c.script + " end='ran'; },0);";
-        const bool armed =
-            ctx != nullptr && bool(JsDomContextRunScript(ctx, src.c_str(), static_cast<u32>(src.size())));
-        const u32 fired = armed ? JsDomContextRunTimers(ctx, 1000) : 0;
-        // The pump does not publish the console, so ask a second script.
-        const char* ask = "console.log(end);";
-        const bool asked = armed && bool(JsDomContextRunScript(ctx, ask, static_cast<u32>(duetos::core::StrLen(ask))));
-        if (!asked || fired != 1 || !duetos::core::StrEqual(g_console, "stopped\n"))
+        ExpectCallbackStopped(c, doc, dom, "var b=document.body; var l=b.lastChild;");
+    }
+    for (const ScanCase& c : kDomScans)
+    {
+        Arena longDom(mem.data(), mem.size());
+        const long longCount = CountAfterScan(c, longDom, true);
+        Arena shortDom(mem.data(), mem.size());
+        const long shortCount = CountAfterScan(c, shortDom, false);
+        // Every snippet's long data is worth at least 5% of the pump's budget.
+        if (longCount <= 0 || shortCount <= 0 || longCount * 100 > shortCount * 95)
         {
-            std::fprintf(stderr, "FAIL: %s: want the callback stopped, got asked=%d fired=%u console '%s'\n", c.label,
-                         int(asked), fired, g_console);
+            std::fprintf(stderr, "FAIL: %s: long data not charged (count %ld, short data %ld)\n", c.label, longCount,
+                         shortCount);
             ++g_failures;
         }
-        JsDomContextDestroy(ctx);
     }
     for (const Case& c : kOrdinaryDom)
     {
