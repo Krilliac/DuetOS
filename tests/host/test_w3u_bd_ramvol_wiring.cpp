@@ -279,6 +279,7 @@ bool VfsMapPathForProcess(const core::Process*, const char* path, u64, VfsBacken
     {
         out->backend = VfsBackend::DuetFs;
         out->handle = 1;
+        out->expected_block_generation = 1;
         out->read_only = (std::strncmp(path, "/duetro/", 8) == 0);
         const char* sub = out->read_only ? (path + 7) : (path + 5);
         std::strncpy(out->backend_path, sub, sizeof(out->backend_path) - 1);
@@ -295,6 +296,7 @@ VfsNode VfsResolveForProcess(const core::Process*, const char* path, u64)
     {
         n.backend = VfsBackend::DuetFs;
         n.duetfs_block_handle = 1;
+        n.expected_block_generation = 1;
         n.duetfs_node_id = 7;
         n.duetfs_kind = duetfs::kKindFile;
         n.duetfs_size_bytes = 64;
@@ -364,6 +366,12 @@ Device DeviceForMountHandle(u32 handle)
         return Device{nullptr, 64, g_duet_dev_ro ? 1u : 0u, &FakeDuetBlockRead, nullptr};
     return Device{};
 }
+Device DeviceForMountHandleForGeneration(u32 handle, u32 expected_generation)
+{
+    if (handle != kBootHandleSentinel && expected_generation == 0u)
+        return Device{};
+    return DeviceForMountHandle(handle);
+}
 u64 DuetFsNodeGeneration(u32, u32)
 {
     return 1;
@@ -372,7 +380,7 @@ u32 DuetFsUnlinkPathTracked(const Device*, u32, const u8*, usize)
 {
     return 0;
 }
-u32 DuetFsNodeModeOr(u32, u32, u32 fallback)
+u32 DuetFsNodeModeOr(u32, u32, u32 fallback, u32)
 {
     ++g_unexpected_duetfs_calls;
     return fallback;

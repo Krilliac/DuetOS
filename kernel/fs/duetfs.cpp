@@ -1064,11 +1064,7 @@ Device DeviceForMountHandleForGeneration(u32 block_handle, u32 expected_generati
     {
         return MakeMemoryDevice(g_boot_image, kBootImageBytes, false);
     }
-    if (expected_generation != 0u)
-    {
-        return MakeBlockHandleDeviceForGeneration(block_handle, expected_generation);
-    }
-    return MakeBlockHandleDevice(block_handle);
+    return MakeBlockHandleDeviceForGeneration(block_handle, expected_generation);
 }
 
 u32 DuetFsBoot()
@@ -1194,9 +1190,9 @@ u64 DuetFsNodeGeneration(u32 mount_handle, u32 node_id)
     return gen;
 }
 
-u32 DuetFsNodeModeOr(u32 mount_handle, u32 node_id, u32 fallback)
+u32 DuetFsNodeModeOr(u32 mount_handle, u32 node_id, u32 fallback, u32 expected_block_gen)
 {
-    const Device dev = DeviceForMountHandle(mount_handle);
+    const Device dev = DeviceForMountHandleForGeneration(mount_handle, expected_block_gen);
     if (dev.read == nullptr)
         return fallback;
     u32 mode = 0;

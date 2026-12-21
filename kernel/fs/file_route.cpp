@@ -422,7 +422,7 @@ BackingFileIdentity HandleNtfsIdentity(const ::duetos::core::Process::Win32FileH
 BackingFileIdentity HandleDuetFsIdentity(const ::duetos::core::Process::Win32FileHandle& h)
 {
     return BackingIdentityOf(::duetos::core::Process::kLinuxFdBackingDuetFs, h.duetfs_block_handle, h.duetfs_node_id,
-                             h.duetfs_generation);
+                             h.duetfs_generation, h.expected_block_gen);
 }
 
 // FAT32 handles name their file by directory slot + generation. Refresh the
@@ -2444,10 +2444,10 @@ bool StatPathForProcess(::duetos::core::Process* proc, const char* path, u64* ou
             // The resolve's lookup carried the mode; ask by node id only when
             // it did not (a jailed walk ending on a file).
             constexpr u32 kOwnerWrite = 0200;
-            const u32 perm =
-                node.duetfs_mode_known
-                    ? node.duetfs_mode
-                    : duetfs::DuetFsNodeModeOr(node.duetfs_block_handle, node.duetfs_node_id, duetfs::kModeDefaultFile);
+            const u32 perm = node.duetfs_mode_known
+                                 ? node.duetfs_mode
+                                 : duetfs::DuetFsNodeModeOr(node.duetfs_block_handle, node.duetfs_node_id,
+                                                            duetfs::kModeDefaultFile, node.expected_block_generation);
             *out_read_only = (perm & kOwnerWrite) == 0;
         }
         return true;
@@ -2821,7 +2821,8 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
             return false;
         PageCacheNoteBackingTruncate(
             BackingIdentityOf(::duetos::core::Process::kLinuxFdBackingDuetFs, duet_handle, resolved.duetfs_node_id,
-                              duetos::fs::duetfs::DuetFsNodeGeneration(duet_handle, resolved.duetfs_node_id)),
+                              duetos::fs::duetfs::DuetFsNodeGeneration(duet_handle, resolved.duetfs_node_id),
+                              duet_expected_gen),
             nullptr, new_size);
         ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::DuetFs, duet_handle), duet_sub,
                                              ::duetos::fs::FsWatchMask::kModify);

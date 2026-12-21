@@ -223,13 +223,16 @@ i64 EnforceCgroupIoThrottle(const core::Process* process, const core::Process::L
 
 bool LinuxDuetFsLiveSize(const core::Process* process, const core::Process::LinuxFd& snap, u64* size_out)
 {
+    if (snap.vfs_volume != fs::duetfs::kBootHandleSentinel && snap.vfs_block_gen == 0u)
+        return false;
     if (fs::duetfs::DuetFsNodeGeneration(snap.vfs_volume, snap.first_cluster) != snap.vfs_generation)
         return false;
     fs::VfsBackendTarget mapped{};
     if (!fs::VfsMapPathForProcess(process, snap.path, sizeof(snap.path), &mapped) ||
-        mapped.backend != fs::VfsBackend::DuetFs || mapped.handle != snap.vfs_volume)
+        mapped.backend != fs::VfsBackend::DuetFs || mapped.handle != snap.vfs_volume ||
+        mapped.expected_block_generation != snap.vfs_block_gen)
         return false;
-    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(mapped.handle);
+    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandleForGeneration(snap.vfs_volume, snap.vfs_block_gen);
     if (dev.read == nullptr)
         return false;
     usize path_len = 0;
@@ -678,15 +681,12 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
 
     if (snapshot.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
     {
-        fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(snapshot.vfs_volume);
+        if (snapshot.vfs_volume != fs::duetfs::kBootHandleSentinel && snapshot.vfs_block_gen == 0u)
+            return FinishRegularIo(&guard, acquired, kEIO);
+        const fs::duetfs::Device dev =
+            fs::duetfs::DeviceForMountHandleForGeneration(snapshot.vfs_volume, snapshot.vfs_block_gen);
         if (dev.read == nullptr)
-        {
-            const char* sub = nullptr;
-            const fs::MountEntry* me = fs::VfsMountResolve(snapshot.path, &sub);
-            if (me == nullptr || me->fs_type != fs::FsType::DuetFs)
-                return FinishRegularIo(&guard, acquired, kEIO);
-            dev = fs::duetfs::DeviceForMountHandle(me->block_handle);
-        }
+            return FinishRegularIo(&guard, acquired, kEIO);
         // A retired node id may belong to another file now: never write it.
         if (fs::duetfs::DuetFsNodeGeneration(snapshot.vfs_volume, snapshot.first_cluster) != snapshot.vfs_generation)
             return FinishRegularIo(&guard, acquired, kEIO);
@@ -1773,11 +1773,13 @@ i64 LinuxFlushFat32Volume(u32 volume_index)
 // Flush the block device under the DuetFS volume `block_handle`. The boot
 // volume is the RAM image in .bss: nothing to flush. A device without a flush
 // command (kBlockFlushUnsupported, a positive value) is not an error.
-i64 LinuxFlushDuetFsVolume(u32 block_handle)
+i64 LinuxFlushDuetFsVolume(u32 block_handle, u32 expected_block_gen = 0u)
 {
     if (block_handle == fs::duetfs::kBootHandleSentinel)
         return 0;
-    return (drivers::storage::BlockDeviceFlush(block_handle) >= 0) ? 0 : kEIO;
+    if (expected_block_gen == 0u)
+        return kEIO;
+    return (drivers::storage::BlockDeviceFlushForGeneration(block_handle, expected_block_gen) >= 0) ? 0 : kEIO;
 }
 
 // fsync on a directory fd. Create / rename / unlink metadata sits in the same
@@ -1798,7 +1800,7 @@ i64 LinuxFsyncDirectory(const core::Process* process, const core::Process::Linux
     if (mapped.backend == fs::VfsBackend::Fat32)
         return LinuxFlushFat32Volume(mapped.handle);
     if (mapped.backend == fs::VfsBackend::DuetFs)
-        return LinuxFlushDuetFsVolume(mapped.handle);
+        return LinuxFlushDuetFsVolume(mapped.handle, mapped.expected_block_generation);
     return 0;
 }
 
@@ -1866,7 +1868,7 @@ i64 LinuxFsyncAcquired(const core::Process* process, core::LinuxFdAcquired* acqu
     else if (kind == Kind::Fat32)
         rc = LinuxFlushFat32Volume(snap.vfs_volume);
     else if (kind == Kind::DuetFs)
-        rc = LinuxFlushDuetFsVolume(snap.vfs_volume);
+        rc = LinuxFlushDuetFsVolume(snap.vfs_volume, snap.vfs_block_gen);
     else
         rc = LinuxFsyncDirectory(process, snap);
     core::LinuxFdAcquiredRelease(acquired);

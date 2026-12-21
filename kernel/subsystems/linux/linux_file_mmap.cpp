@@ -77,17 +77,11 @@ mm::PageCacheFileIdentity IdentityOf(const core::Process::LinuxFd& snap)
 
 bool DuetFsDevice(const core::Process::LinuxFd& snap, fs::duetfs::Device* out)
 {
-    fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(snap.vfs_volume);
+    if (snap.vfs_volume != fs::duetfs::kBootHandleSentinel && snap.vfs_block_gen == 0u)
+        return false;
+    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandleForGeneration(snap.vfs_volume, snap.vfs_block_gen);
     if (dev.read == nullptr)
-    {
-        const char* sub = nullptr;
-        const fs::MountEntry* me = fs::VfsMountResolve(snap.path, &sub);
-        if (me == nullptr || me->fs_type != fs::FsType::DuetFs)
-            return false;
-        dev = fs::duetfs::DeviceForMountHandle(me->block_handle);
-        if (dev.read == nullptr)
-            return false;
-    }
+        return false;
     *out = dev;
     return true;
 }
@@ -308,7 +302,8 @@ u64 LiveSize(const core::Process* p, const core::Process::LinuxFd& snap)
         if (DuetFsDevice(snap, &dev) &&
             fs::duetfs::DuetFsNodeGeneration(snap.vfs_volume, snap.first_cluster) == snap.vfs_generation &&
             fs::VfsMapPathForProcess(p, snap.path, sizeof(snap.path), &mapped) &&
-            mapped.backend == fs::VfsBackend::DuetFs && mapped.handle == snap.vfs_volume)
+            mapped.backend == fs::VfsBackend::DuetFs && mapped.handle == snap.vfs_volume &&
+            mapped.expected_block_generation == snap.vfs_block_gen)
         {
             usize path_len = 0;
             while (path_len < sizeof(mapped.backend_path) - 1 && mapped.backend_path[path_len] != '\0')
@@ -372,6 +367,17 @@ i64 LinuxMmapFilePageCached(core::Process* p, const core::Process::LinuxFd& snap
         {
             mm::KFree(ctx);
             return kENOENT;
+        }
+    }
+    else if (ctx->snap.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
+    {
+        // Pre-validate the fd's pinned DuetFS block generation before creating
+        // a page-cache entry or VMA so stale/unpinned fds fail closed at mmap.
+        fs::duetfs::Device dev{};
+        if (!DuetFsDevice(ctx->snap, &dev))
+        {
+            mm::KFree(ctx);
+            return kEIO;
         }
     }
     const mm::PageCacheFileIdentity id = IdentityOf(ctx->snap);

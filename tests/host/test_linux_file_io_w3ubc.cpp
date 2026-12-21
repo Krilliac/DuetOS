@@ -63,6 +63,7 @@ struct FakeFd
     u8 state = 0;
     u8 backing = 0;
     u32 volume = 0;
+    u32 block_gen = 0;
     u32 first_cluster = 0;
     u64 vfs_object = 0;
     u64 vfs_generation = 0;
@@ -264,6 +265,7 @@ void FillSnapshot(u32 fd, Process::LinuxFd* out)
     out->state = f.state;
     out->vfs_backing = f.backing;
     out->vfs_volume = f.volume;
+    out->vfs_block_gen = f.block_gen;
     out->first_cluster = f.first_cluster;
     out->vfs_object = f.vfs_object;
     out->vfs_generation = f.vfs_generation;
@@ -408,6 +410,8 @@ bool VfsMapPathForProcess(const core::Process*, const char*, u64, VfsBackendTarg
         return false;
     out->backend = g_map_backend;
     out->handle = g_map_handle;
+    if (g_map_backend == VfsBackend::DuetFs && g_map_handle != duetfs::kBootHandleSentinel)
+        out->expected_block_generation = 1u;
     out->read_only = g_map_read_only;
     CopyCString(out->backend_path, sizeof(out->backend_path), "/f");
     return true;
@@ -489,6 +493,12 @@ Device DeviceForMountHandle(u32)
     dev.read = &FakeBlockRead;
     return dev;
 }
+Device DeviceForMountHandleForGeneration(u32 block_handle, u32 expected_generation)
+{
+    if (block_handle != kBootHandleSentinel && expected_generation == 0u)
+        return Device{};
+    return DeviceForMountHandle(block_handle);
+}
 u64 DuetFsNodeGeneration(u32, u32)
 {
     return g_duet_generation;
@@ -517,6 +527,12 @@ i32 BlockDeviceFlush(u32 handle)
     ++g_block_flushes;
     g_last_flush_handle = handle;
     return g_flush_rc;
+}
+i32 BlockDeviceFlushForGeneration(u32 handle, u32 expected_generation)
+{
+    if (expected_generation == 0u)
+        return -1;
+    return BlockDeviceFlush(handle);
 }
 } // namespace duetos::drivers::storage
 
@@ -803,6 +819,7 @@ void OpenDuetFs(u32 fd, u32 flags, u32 size_mirror)
     g_fds[fd].state = 2;
     g_fds[fd].backing = core::Process::kLinuxFdBackingDuetFs;
     g_fds[fd].volume = 3;
+    g_fds[fd].block_gen = 1;
     g_fds[fd].first_cluster = 9;
     g_fds[fd].size = size_mirror;
     g_fds[fd].status_flags = flags;
@@ -1135,6 +1152,7 @@ void TestFsync()
     OpenDuetFs(7, kORdwr, 0);
     OpenDuetFs(8, kORdwr, 0);
     g_fds[8].volume = fs::duetfs::kBootHandleSentinel; // the RAM boot volume
+    g_fds[8].block_gen = 0;
     OpenRamVol(9, kORdwr);
     g_fds[10].state = 11; // directory
     EXPECT_EQ(DoFsync(3), kEINVAL);

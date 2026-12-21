@@ -421,8 +421,9 @@ call sites remain in `kernel/`).
   USB hub status-change interrupt endpoint is configured but never primed or
   polled, so hotplug behind hubs is not detected (backlog:
   `drivers-net-usb:hub-downstream-hotplug`); (5) volumes the post-settle
-  storage watcher adopts are not mounted under `/disk/N` until the VFS mount
-  table takes a lock (`fs/system_volume.cpp` GAP).
+  storage watcher adopts are not yet auto-mounted under `/disk/N`
+  (`g_mount_table_lock` landed in L15; post-settle auto-mount wiring and slot
+  naming remain in `fs/system_volume.cpp` GAP).
 
 ### Ownership write-chokepoint — populate the registry + flip to Deny
 
@@ -1265,8 +1266,9 @@ profiler have landed — see [Live Updates](../tooling/Live-Updates.md) and
 - **Real-time scheduling class & cgroup v2 enforcement (residual):** `cpu.max`,
   `memory.max`/`memory.high`, `io.max`, `SCHED_FIFO`/`SCHED_RR` in-band
   priority ordering (with PI RT-key inheritance, kernel-100 precedence, and
-  950 ms / 1000 ms per-CPU RT budget), lock-free `LinuxCgroupOnTaskExit`, and
-  per-thread Linux signal masks landed in L11. Remaining residuals:
+  950 ms / 1000 ms per-CPU RT budget), `LinuxCgroupOnTaskExit` with a lock-free
+  zero-bound-charge fast path, and per-thread Linux signal masks landed in L11.
+  Remaining residuals:
   `cpu.weight` proportional scheduling shares, `cgroup.subtree_control`
   delegation enforcement, cross-CPU RT push/pull migration, RT policy
   inheritance across `fork`/`clone`, and pre-attach thread accounting.

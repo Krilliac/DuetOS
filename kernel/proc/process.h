@@ -641,7 +641,12 @@ struct Process
         // wrap is forbidden. A closed slot at kLinuxFdGenerationExhausted is
         // permanently retired so no stale receipt can become current again.
         u32 generation;
-        u32 _identity_pad;
+        // Pinned block-device generation at open time for block-backed fds
+        // (DuetFS non-boot mounts; 0 for kBootHandleSentinel / non-block
+        // backings). Copied across dup/fork/transfer with LinuxFd and carried
+        // into BackingFileIdentity / PageCacheFileIdentity so block-slot reuse
+        // cannot alias cached pages or write onto replacement media.
+        u32 vfs_block_gen;
 
         // Regular files on page-cached backends: the backing file object's
         // full identity (fs/page_cache_identity.h BackingFileIdentity), never

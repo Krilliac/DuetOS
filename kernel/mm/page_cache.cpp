@@ -87,7 +87,8 @@ struct PageCacheFile
     u64 size;     // bytes; under g_lock
     u64 dev;
     u64 ino;
-    u64 gen; // backend generation of `ino` (see PageCacheFileIdentity)
+    u64 gen;       // backend generation of `ino` (see PageCacheFileIdentity)
+    u32 block_gen; // pinned block-device generation (DuetFS non-boot mounts)
     const PageCacheFileOps* ops;
     void* ctx;
     PageCacheFile* next;
@@ -200,7 +201,8 @@ PageCacheFile* FindByIdentityLocked(const PageCacheFileIdentity& id)
     for (PageCacheFile* f = g_files; f != nullptr; f = f->next)
     {
         // A gone file's identity names nothing any more: never revive it.
-        if (!f->gone && f->dev == id.dev && f->ino == id.ino && f->gen == id.gen && NameEquals(f->name, id.name))
+        if (!f->gone && f->dev == id.dev && f->ino == id.ino && f->gen == id.gen && f->block_gen == id.block_gen &&
+            NameEquals(f->name, id.name))
         {
             return f;
         }
@@ -433,6 +435,7 @@ PageCacheFile* PageCacheFileOpen(const PageCacheFileIdentity& id, u64 size, cons
             fresh->dev = id.dev;
             fresh->ino = id.ino;
             fresh->gen = id.gen;
+            fresh->block_gen = id.block_gen;
             fresh->ops = ops;
             fresh->ctx = ctx;
             if (id.name != nullptr)

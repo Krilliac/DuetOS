@@ -138,11 +138,13 @@ bool ResolveRamVolForMutation(const core::Process* p, const char* canon, char (&
 // `out_read_only` (optional): whether the mapping itself is read-only (a
 // read-only device answers kStatusReadOnly from the DuetFS call instead).
 bool ResolveDuetFsForMutation(const core::Process* p, const char* canon, u32* out_handle, char (&out_sub)[256],
-                              bool* out_read_only = nullptr)
+                              bool* out_read_only = nullptr, u32* out_block_gen = nullptr)
 {
     out_sub[0] = '\0';
     if (out_read_only != nullptr)
         *out_read_only = false;
+    if (out_block_gen != nullptr)
+        *out_block_gen = 0u;
     if (p == nullptr || canon == nullptr || out_handle == nullptr)
         return false;
     fs::VfsBackendTarget mapped{};
@@ -151,6 +153,8 @@ bool ResolveDuetFsForMutation(const core::Process* p, const char* canon, u32* ou
     *out_handle = mapped.handle;
     if (out_read_only != nullptr)
         *out_read_only = mapped.read_only;
+    if (out_block_gen != nullptr)
+        *out_block_gen = mapped.expected_block_generation;
     return CopyMutPath(out_sub, mapped.backend_path);
 }
 
@@ -295,14 +299,15 @@ i64 UnlinkCanonical(core::Process* p, const char* canon)
     }
 
     u32 duet_handle = 0;
+    u32 duet_block_gen = 0;
     char duet_sub[256];
-    if (ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub))
+    if (ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub, nullptr, &duet_block_gen))
     {
         if (::duetos::security::CanaryCheck(duet_sub, "unlink"))
             return kEACCES;
         if (::duetos::security::PersistenceCheck(duet_sub, "unlink"))
             return kEACCES;
-        const auto dev = fs::duetfs::DeviceForMountHandle(duet_handle);
+        const auto dev = fs::duetfs::DeviceForMountHandleForGeneration(duet_handle, duet_block_gen);
         if (dev.read == nullptr)
             return kEIO;
         const u32 st = fs::duetfs::DuetFsUnlinkPathTracked(&dev, duet_handle, reinterpret_cast<const u8*>(duet_sub),
@@ -362,15 +367,18 @@ i64 MkdirCanonical(core::Process* p, const char* canon, u64 mode)
     }
 
     u32 duet_handle = 0;
+    u32 duet_block_gen = 0;
     char duet_sub[256];
     bool duet_read_only = false;
-    if (ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub, &duet_read_only))
+    if (ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub, &duet_read_only, &duet_block_gen))
     {
-        if (const i64 rorc = LinuxDuetFsReadOnlyCreateError(duet_handle, duet_sub, duet_read_only, true); rorc != 0)
+        if (const i64 rorc =
+                LinuxDuetFsReadOnlyCreateError(duet_handle, duet_sub, duet_read_only, true, duet_block_gen);
+            rorc != 0)
             return rorc;
         if (::duetos::security::CanaryCheck(duet_sub, "mkdir"))
             return kEACCES;
-        const auto dev = fs::duetfs::DeviceForMountHandle(duet_handle);
+        const auto dev = fs::duetfs::DeviceForMountHandleForGeneration(duet_handle, duet_block_gen);
         if (dev.read == nullptr)
             return kEIO;
         u32 new_id = 0;
@@ -438,12 +446,13 @@ i64 RmdirCanonical(core::Process* p, const char* canon)
     }
 
     u32 duet_handle = 0;
+    u32 duet_block_gen = 0;
     char duet_sub[256];
-    if (ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub))
+    if (ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub, nullptr, &duet_block_gen))
     {
         if (::duetos::security::CanaryCheck(duet_sub, "rmdir"))
             return kEACCES;
-        const auto dev = fs::duetfs::DeviceForMountHandle(duet_handle);
+        const auto dev = fs::duetfs::DeviceForMountHandleForGeneration(duet_handle, duet_block_gen);
         if (dev.read == nullptr)
             return kEIO;
         fs::duetfs::LookupResult probe{};
@@ -577,13 +586,15 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
 
     u32 old_duet_h = 0;
     u32 new_duet_h = 0;
+    u32 old_duet_gen = 0;
+    u32 new_duet_gen = 0;
     char old_duet_sub[256];
     char new_duet_sub[256];
-    const bool old_duet = ResolveDuetFsForMutation(p, old_canon, &old_duet_h, old_duet_sub);
-    const bool new_duet = ResolveDuetFsForMutation(p, new_canon, &new_duet_h, new_duet_sub);
+    const bool old_duet = ResolveDuetFsForMutation(p, old_canon, &old_duet_h, old_duet_sub, nullptr, &old_duet_gen);
+    const bool new_duet = ResolveDuetFsForMutation(p, new_canon, &new_duet_h, new_duet_sub, nullptr, &new_duet_gen);
     if (old_duet || new_duet)
     {
-        if (!old_duet || !new_duet || old_duet_h != new_duet_h)
+        if (!old_duet || !new_duet || old_duet_h != new_duet_h || old_duet_gen != new_duet_gen)
             return kEINVAL;
         if (::duetos::security::CanaryCheck(old_duet_sub, "rename-src"))
             return kEACCES;
@@ -593,7 +604,7 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
             return kEACCES;
         if (::duetos::security::PersistenceCheck(new_duet_sub, "rename-dst"))
             return kEACCES;
-        const auto dev = fs::duetfs::DeviceForMountHandle(old_duet_h);
+        const auto dev = fs::duetfs::DeviceForMountHandleForGeneration(old_duet_h, old_duet_gen);
         if (dev.read == nullptr)
             return kEIO;
         const u8* old_path = reinterpret_cast<const u8*>(old_duet_sub);
@@ -703,9 +714,12 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
 // mnt_want_write error; lookup_open (open(O_CREAT)) does the same minus the
 // EEXIST, which it leaves to O_EXCL. The device check covers a read-only
 // image the mapping does not know about.
-i64 LinuxDuetFsReadOnlyCreateError(u32 duet_handle, const char* sub, bool mapping_read_only, bool existing_is_eexist)
+i64 LinuxDuetFsReadOnlyCreateError(u32 duet_handle, const char* sub, bool mapping_read_only, bool existing_is_eexist,
+                                   u32 expected_block_gen)
 {
-    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(duet_handle);
+    if (duet_handle != fs::duetfs::kBootHandleSentinel && expected_block_gen == 0u)
+        return kEIO;
+    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandleForGeneration(duet_handle, expected_block_gen);
     if (dev.read == nullptr)
         return kEIO;
     if (!mapping_read_only && dev.read_only == 0)
@@ -967,12 +981,16 @@ i64 RamVolChmodErrno(const char* rv_abs, u64 mode)
 // root is never claimed. Fills the mount handle, volume-relative path and
 // whether the mapping is read-only.
 bool ResolveDuetFsChmodTarget(const core::Process* p, const char* canon, const u8* st, u32* out_handle,
-                              char (&out_sub)[256], bool* out_read_only)
+                              char (&out_sub)[256], bool* out_read_only, u32* out_block_gen = nullptr)
 {
     constexpr u64 kStatDevDuetFs = 5;
-    if (!ResolveDuetFsForMutation(p, canon, out_handle, out_sub, out_read_only) || StatU64At(st, 0) != kStatDevDuetFs)
+    u32 block_gen = 0;
+    if (!ResolveDuetFsForMutation(p, canon, out_handle, out_sub, out_read_only, &block_gen) ||
+        StatU64At(st, 0) != kStatDevDuetFs)
         return false;
-    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(*out_handle);
+    if (out_block_gen != nullptr)
+        *out_block_gen = block_gen;
+    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandleForGeneration(*out_handle, block_gen);
     if (dev.read == nullptr)
         return false;
     if (out_read_only != nullptr && dev.read_only != 0)
@@ -1003,13 +1021,15 @@ i64 DuetFsChmodErrno(u32 st)
 // chmod of the DuetFS node at volume-relative `duet_sub`: store mode & 07777
 // (permission, setuid, setgid and sticky bits; the file type never changes)
 // and publish IN_ATTRIB. Metadata only: nothing enforces the bits.
-i64 DuetFsChmodPath(u32 duet_handle, const char* duet_sub, u64 mode)
+i64 DuetFsChmodPath(u32 duet_handle, const char* duet_sub, u64 mode, u32 expected_block_gen = 0u)
 {
     if (::duetos::security::CanaryCheck(duet_sub, "chmod"))
         return kEACCES;
     if (::duetos::security::PersistenceCheck(duet_sub, "chmod"))
         return kEACCES;
-    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(duet_handle);
+    if (duet_handle != fs::duetfs::kBootHandleSentinel && expected_block_gen == 0u)
+        return kEIO;
+    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandleForGeneration(duet_handle, expected_block_gen);
     if (dev.read == nullptr)
         return kEIO;
     const u32 st = fs::duetfs::duetfs_set_mode_path(&dev, reinterpret_cast<const u8*>(duet_sub),
@@ -1029,9 +1049,12 @@ i64 DuetFsChmodPath(u32 duet_handle, const char* duet_sub, u64 mode)
 // maps to this volume.
 i64 DuetFsChmodFd(const core::Process* p, const core::Process::LinuxFd& snap, u64 mode)
 {
+    if (snap.vfs_volume != fs::duetfs::kBootHandleSentinel && snap.vfs_block_gen == 0u)
+        return kEIO;
     fs::VfsBackendTarget mapped{};
     const bool mapped_here = fs::VfsMapPathForProcess(p, snap.path, 256, &mapped) &&
-                             mapped.backend == fs::VfsBackend::DuetFs && mapped.handle == snap.vfs_volume;
+                             mapped.backend == fs::VfsBackend::DuetFs && mapped.handle == snap.vfs_volume &&
+                             mapped.expected_block_generation == snap.vfs_block_gen;
     if (mapped_here && mapped.read_only)
         return kEROFS;
     const char* wall_path = mapped_here ? mapped.backend_path : snap.path;
@@ -1039,7 +1062,7 @@ i64 DuetFsChmodFd(const core::Process* p, const core::Process::LinuxFd& snap, u6
         return kEACCES;
     if (::duetos::security::PersistenceCheck(wall_path, "chmod"))
         return kEACCES;
-    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(snap.vfs_volume);
+    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandleForGeneration(snap.vfs_volume, snap.vfs_block_gen);
     if (dev.read == nullptr)
         return kEIO;
     // One locked call: a retired generation is kStatusIo (EIO) and the node
@@ -1079,12 +1102,13 @@ i64 ChmodCanonical(core::Process* p, const char* canon, u64 mode, bool follow_fi
     }
     bool read_only = false;
     u32 duet_handle = 0;
+    u32 duet_block_gen = 0;
     char duet_sub[256];
-    if (ResolveDuetFsChmodTarget(p, canon, sbuf, &duet_handle, duet_sub, &read_only))
+    if (ResolveDuetFsChmodTarget(p, canon, sbuf, &duet_handle, duet_sub, &read_only, &duet_block_gen))
     {
         if (read_only)
             return kEROFS;
-        const i64 rc = DuetFsChmodPath(duet_handle, duet_sub, mode);
+        const i64 rc = DuetFsChmodPath(duet_handle, duet_sub, mode, duet_block_gen);
         if (rc == 0)
             LinuxFileTimesNoteCtime(p, canon, LinuxNowFiletime(), LinuxStatGetTimes(sbuf));
         return rc;
@@ -1136,17 +1160,19 @@ i64 MknodCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 mode)
     if (prc < 0)
         return prc;
     u32 duet_handle = 0;
+    u32 duet_block_gen = 0;
     char duet_sub[256];
     bool read_only = false;
-    if (!ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub, &read_only))
+    if (!ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub, &read_only, &duet_block_gen))
         return kEPERM;
-    if (const i64 rorc = LinuxDuetFsReadOnlyCreateError(duet_handle, duet_sub, read_only, true); rorc != 0)
+    if (const i64 rorc = LinuxDuetFsReadOnlyCreateError(duet_handle, duet_sub, read_only, true, duet_block_gen);
+        rorc != 0)
         return rorc;
     if (::duetos::security::CanaryCheck(duet_sub, "mknod"))
         return kEACCES;
     if (::duetos::security::PersistenceCheck(duet_sub, "mknod"))
         return kEACCES;
-    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(duet_handle);
+    const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandleForGeneration(duet_handle, duet_block_gen);
     if (dev.read == nullptr)
         return kEIO;
     u32 new_id = 0;
@@ -1264,24 +1290,36 @@ i64 TouchFd(core::Process* p, i64 fd, const LinuxUtimeRequest& req)
     }
     else if (snap.state == 2 && snap.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
     {
-        bool duet_ro = false;
-        fs::VfsBackendTarget mapped{};
-        if (tpath != nullptr && fs::VfsMapPathForProcess(p, tpath, 256, &mapped) &&
-            mapped.backend == fs::VfsBackend::DuetFs && mapped.handle == snap.vfs_volume && mapped.read_only)
-            duet_ro = true;
-        const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(snap.vfs_volume);
-        if (dev.read != nullptr && dev.read_only != 0)
-            duet_ro = true;
-        if (duet_ro)
-            rc = kEROFS;
+        if (snap.vfs_volume != fs::duetfs::kBootHandleSentinel && snap.vfs_block_gen == 0u)
+        {
+            rc = kEIO;
+        }
+        else
+        {
+            bool duet_ro = false;
+            fs::VfsBackendTarget mapped{};
+            if (tpath != nullptr && fs::VfsMapPathForProcess(p, tpath, 256, &mapped) &&
+                mapped.backend == fs::VfsBackend::DuetFs && mapped.handle == snap.vfs_volume &&
+                mapped.expected_block_generation == snap.vfs_block_gen && mapped.read_only)
+                duet_ro = true;
+            const fs::duetfs::Device dev =
+                fs::duetfs::DeviceForMountHandleForGeneration(snap.vfs_volume, snap.vfs_block_gen);
+            if (dev.read == nullptr)
+                rc = kEIO;
+            else if (duet_ro || dev.read_only != 0)
+                rc = kEROFS;
+        }
     }
     else if (snap.state == 11 && tpath != nullptr)
     {
         fs::VfsBackendTarget mapped{};
         if (fs::VfsMapPathForProcess(p, tpath, 256, &mapped) && mapped.backend == fs::VfsBackend::DuetFs)
         {
-            const fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(mapped.handle);
-            if (mapped.read_only || (dev.read != nullptr && dev.read_only != 0))
+            const fs::duetfs::Device dev =
+                fs::duetfs::DeviceForMountHandleForGeneration(mapped.handle, mapped.expected_block_generation);
+            if (dev.read == nullptr)
+                rc = kEIO;
+            else if (mapped.read_only || dev.read_only != 0)
                 rc = kEROFS;
         }
     }
@@ -1498,14 +1536,15 @@ i64 DoTruncate(u64 user_path, u64 length)
     }
 
     u32 duet_handle = 0;
+    u32 duet_block_gen = 0;
     char duet_sub[256];
-    if (ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub))
+    if (ResolveDuetFsForMutation(p, canon, &duet_handle, duet_sub, nullptr, &duet_block_gen))
     {
         if (::duetos::security::CanaryCheck(duet_sub, "truncate"))
             return kEACCES;
         if (::duetos::security::PersistenceCheck(duet_sub, "truncate"))
             return kEACCES;
-        const auto dev = fs::duetfs::DeviceForMountHandle(duet_handle);
+        const auto dev = fs::duetfs::DeviceForMountHandleForGeneration(duet_handle, duet_block_gen);
         if (dev.read == nullptr)
             return kEIO;
         fs::duetfs::LookupResult probe{};
@@ -1519,7 +1558,7 @@ i64 DoTruncate(u64 user_path, u64 length)
             return DuetFsTruncateErrno(tst);
         fs::PageCacheNoteBackingTruncate(
             fs::BackingIdentityOf(core::Process::kLinuxFdBackingDuetFs, duet_handle, probe.node_id,
-                                  fs::duetfs::DuetFsNodeGeneration(duet_handle, probe.node_id)),
+                                  fs::duetfs::DuetFsNodeGeneration(duet_handle, probe.node_id), duet_block_gen),
             duet_sub, length);
         PublishDuetFsEvent(duet_handle, duet_sub, fs::FsWatchMask::kModify);
         LinuxFileTimesNoteWrite(p, canon, LinuxNowFiletime());
@@ -1628,8 +1667,11 @@ i64 DoFtruncate(u64 fd, u64 length)
     }
     else if (acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
     {
-        const auto dev = fs::duetfs::DeviceForMountHandle(acquired.snapshot.vfs_volume);
-        // A retired node id may belong to another file now: never touch it.
+        const bool pinned_ok = (fresh.vfs_volume == fs::duetfs::kBootHandleSentinel) || (fresh.vfs_block_gen != 0u);
+        const auto dev = pinned_ok
+                             ? fs::duetfs::DeviceForMountHandleForGeneration(fresh.vfs_volume, fresh.vfs_block_gen)
+                             : fs::duetfs::Device{};
+        // A retired node id or replaced block device may belong to another file now: never touch it.
         const bool live = dev.read != nullptr && fs::duetfs::DuetFsNodeGeneration(
                                                      fresh.vfs_volume, fresh.first_cluster) == fresh.vfs_generation;
         const u32 tst =
@@ -1820,14 +1862,15 @@ i64 DoSymlinkat(u64 target, i64 newdirfd, u64 linkpath)
     }
 
     u32 duet_handle = 0;
+    u32 duet_block_gen = 0;
     char duet_sub[256];
-    if (ResolveDuetFsForMutation(p, link_canon, &duet_handle, duet_sub))
+    if (ResolveDuetFsForMutation(p, link_canon, &duet_handle, duet_sub, nullptr, &duet_block_gen))
     {
         if (::duetos::security::CanaryCheck(duet_sub, "symlink"))
             return kEACCES;
         if (::duetos::security::PersistenceCheck(duet_sub, "symlink"))
             return kEACCES;
-        const auto dev = fs::duetfs::DeviceForMountHandle(duet_handle);
+        const auto dev = fs::duetfs::DeviceForMountHandleForGeneration(duet_handle, duet_block_gen);
         if (dev.read == nullptr)
             return kEIO;
         u32 new_id = 0;

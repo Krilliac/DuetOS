@@ -60,19 +60,22 @@ struct PageCacheFileOps
 
 inline constexpr u64 kPageCacheNameMax = 256;
 
-/// Identity of one backing file. Two opens with equal (dev, ino, gen, name)
-/// share a PageCacheFile. Callers must make the tuple unique per file
-/// incarnation (e.g. dev = backend + volume, ino = inode / MFT record /
-/// directory-slot position, gen = the backend's generation of that object,
+/// Identity of one backing file. Two opens with equal (dev, ino, gen,
+/// block_gen, name) share a PageCacheFile. Callers must make the tuple unique
+/// per file incarnation (e.g. dev = backend + volume, ino = inode / MFT record
+/// / directory-slot position, gen = the backend's generation of that object,
+/// block_gen = pinned block-device generation on DuetFS non-boot mounts,
 /// name = canonical path when the backend has no stable object id). A file
-/// object whose generation moved on is never matched again: it stays alive
-/// only for the mappings that already hold it (retired, never reused).
+/// object whose generation or block generation moved on is never matched again:
+/// it stays alive only for the mappings that already hold it (retired, never
+/// reused).
 struct PageCacheFileIdentity
 {
     u64 dev = 0;
     u64 ino = 0;
     u64 gen = 0;
     const char* name = nullptr; // NUL-terminated, may be empty / nullptr
+    u32 block_gen = 0;          // pinned block-device generation (DuetFS non-boot mounts; 0 = none/boot)
 };
 
 /// Find or create the file object for `id`. Ownership of `ctx` transfers to

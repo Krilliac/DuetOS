@@ -47,6 +47,11 @@ inline bool IdEq(const PageCacheFileIdentity& a, const PageCacheFileIdentity& b)
     if (a.gen != b.gen)
         return false;
 #endif
+    if constexpr (requires { a.block_gen; })
+    {
+        if (a.block_gen != b.block_gen)
+            return false;
+    }
     if (a.name == nullptr || b.name == nullptr)
         return a.name == b.name;
     return std::strcmp(a.name, b.name) == 0;

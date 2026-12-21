@@ -354,7 +354,8 @@ i64 LinuxStatCanonicalPath(core::Process* p, const char* canon_path, bool follow
 // walk's ENOENT / ENOTDIR / ELOOP, then EEXIST for an existing name when
 // `existing_is_eexist` (mkdir / mknod; open(O_CREAT) already knows the name
 // is absent), then EROFS.
-i64 LinuxDuetFsReadOnlyCreateError(u32 duet_handle, const char* sub, bool mapping_read_only, bool existing_is_eexist);
+i64 LinuxDuetFsReadOnlyCreateError(u32 duet_handle, const char* sub, bool mapping_read_only, bool existing_is_eexist,
+                                   u32 expected_block_gen = 0u);
 
 // Memfd backing helpers (defined in extra_syscalls.cpp, consumed by
 // syscall_mm.cpp for MAP_SHARED/MAP_PRIVATE, syscall_io.cpp for read/write,

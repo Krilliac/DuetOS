@@ -1215,9 +1215,9 @@ DUETOS_NO_SANITIZE_UWRAP u64 BlockRegistryFingerprint()
 }
 
 // GAP: hot-plugged volumes join the FAT32 registry and get GPT partition
-// views but are not mounted under /disk/N (the VFS mount table has no lock;
-// a background mount would race boot-time readers) -- revisit when the mount
-// table takes a lock.
+// views but are not yet auto-mounted under /disk/N (g_mount_table_lock landed
+// in L15; post-settle auto-mount wiring and /disk/N slot naming remain) --
+// revisit when hotplug auto-mount policy is wired.
 // Post-settle storage watcher (system_volume.h): one late storage pass
 // whenever the non-RAM block registry changed. Never returns.
 [[noreturn]] void HotplugWatch(u64 seen)

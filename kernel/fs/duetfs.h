@@ -532,10 +532,10 @@ void SeedBootRootLayout(const Device& dev, const char* release_banner);
 /// for any other handle, wraps the kernel block-device.
 Device DeviceForMountHandle(u32 block_handle);
 
-/// Generation-pinned sibling of `DeviceForMountHandle`: for non-boot handles
-/// with non-zero `expected_generation`, returns a generation-pinned adapter via
-/// `MakeBlockHandleDeviceForGeneration` so replacement media behind the same
-/// handle fails closed.
+/// Generation-pinned sibling of `DeviceForMountHandle`: for `kBootHandleSentinel`
+/// returns the .bss boot image; for any non-boot handle returns a generation-pinned
+/// adapter via `MakeBlockHandleDeviceForGeneration` (failing closed when
+/// `expected_generation == 0` or the slot was unregistered/replaced).
 Device DeviceForMountHandleForGeneration(u32 block_handle, u32 expected_generation);
 
 // ---------------------------------------------------------------
@@ -570,9 +570,10 @@ u64 DuetFsNodeGeneration(u32 mount_handle, u32 node_id);
 
 /// Permission bits (0..=kModePermMask) of `node_id` on mount `mount_handle`
 /// (duetfs_node_mode: the stored mode, else the kind's default), or
-/// `fallback` when the volume or node cannot be read. Takes the DuetFS
-/// metadata lock, so it may sleep: process context only.
-u32 DuetFsNodeModeOr(u32 mount_handle, u32 node_id, u32 fallback);
+/// `fallback` when the volume or node cannot be read (or `expected_block_gen`
+/// does not match a non-boot block handle). Takes the DuetFS metadata lock, so
+/// it may sleep: process context only.
+u32 DuetFsNodeModeOr(u32 mount_handle, u32 node_id, u32 fallback, u32 expected_block_gen = 0u);
 
 /// fchmod by node id: `duetfs_set_mode(dev, node_id, mode)` only while the
 /// node's generation is still `generation` (the incarnation an fd opened),

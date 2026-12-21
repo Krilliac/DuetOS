@@ -3521,6 +3521,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/sched/rt_policy.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/proc/cgroup.cpp"
 )
+target_link_libraries(test_cgroup_cpu_tick_l11 PRIVATE Threads::Threads)
 
 # Wave 20 Track 6: Process Checkpoint/Restore Binary Codec & Multi-Frame Callstack Sampling Profiler.
 add_host_test(checkpoint_profiler_wave20)
@@ -10020,4 +10021,31 @@ target_include_directories(test_kernel32_read_dir_changes PRIVATE
 # LG-win32-after-L09 (triage-C S28): GuiSendBroker + SYS_WIN_SEND_MSG wire ABI parity
 # and multithreaded TSan coverage.
 add_host_test(gui_send_broker)
+
+# PR #3 merge audit B1 (L15 x L11): Linux DuetFS fds, page-cache identity,
+# MAP_SHARED writeback, and sibling I/O / metadata paths pin block generation.
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+add_host_test(duetfs_block_gen_pinning_w6)
+target_compile_definitions(
+    test_duetfs_block_gen_pinning_w6
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_REPO_ROOT="${CMAKE_SOURCE_DIR}/../.."
+)
+host_kernel_function(duetfs_block_gen_pinning_w6 fs/duetfs.cpp "Device DeviceForMountHandle" w6bg_device_for_mount_handle)
+host_kernel_function(duetfs_block_gen_pinning_w6 fs/duetfs.cpp "Device DeviceForMountHandleForGeneration" w6bg_device_for_mount_handle_for_gen)
+host_kernel_function(duetfs_block_gen_pinning_w6 subsystems/linux/linux_file_mmap.cpp "mm::PageCacheFileIdentity IdentityOf" w6bg_identity_of)
+host_kernel_function(duetfs_block_gen_pinning_w6 subsystems/linux/linux_file_mmap.cpp "bool DuetFsDevice" w6bg_duetfs_device)
+host_kernel_function(duetfs_block_gen_pinning_w6 subsystems/linux/linux_file_mmap.cpp "bool LiveFat32Entry" w6bg_live_fat32_entry)
+host_kernel_function(duetfs_block_gen_pinning_w6 subsystems/linux/linux_file_mmap.cpp "i64 FileCtxRead" w6bg_file_ctx_read)
+host_kernel_function(duetfs_block_gen_pinning_w6 subsystems/linux/linux_file_mmap.cpp "i64 FileCtxWrite" w6bg_file_ctx_write)
+host_kernel_function(duetfs_block_gen_pinning_w6 subsystems/linux/linux_file_mmap.cpp "void FileCtxDestroy" w6bg_file_ctx_destroy)
+host_kernel_function(duetfs_block_gen_pinning_w6 subsystems/linux/linux_file_mmap.cpp "u64 LiveSize" w6bg_live_size)
+host_kernel_function(duetfs_block_gen_pinning_w6 subsystems/linux/linux_file_mmap.cpp "i64 LinuxMmapFilePageCached" w6bg_linux_mmap_file_page_cached)
+host_kernel_function(duetfs_block_gen_pinning_w6 subsystems/linux/syscall_io.cpp "bool LinuxDuetFsLiveSize" w6bg_linux_duetfs_live_size)
+host_kernel_function(duetfs_block_gen_pinning_w6 subsystems/linux/syscall_io.cpp "i64 LinuxFlushDuetFsVolume" w6bg_linux_flush_duetfs_volume)
+host_kernel_function(duetfs_block_gen_pinning_w6 subsystems/linux/syscall_fs_mut.cpp "i64 DuetFsChmodErrno" w6bg_duetfs_chmod_errno)
+host_kernel_function(duetfs_block_gen_pinning_w6 subsystems/linux/syscall_fs_mut.cpp "i64 DuetFsChmodFd" w6bg_duetfs_chmod_fd)
+target_link_libraries(test_duetfs_block_gen_pinning_w6 PRIVATE Threads::Threads)
+endif()
 target_link_libraries(test_gui_send_broker PRIVATE Threads::Threads)
