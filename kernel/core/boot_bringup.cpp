@@ -2182,8 +2182,10 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // RegistrySelfTest convention) so a release boot still gets
     // the "init-with-validation" coverage; the cyclic ABI is too
     // load-bearing on the first slice to gate behind kBootSelfTests.
+    // Only the registration happens here; CyclicSelfTestFinish grades the
+    // fires at the end of device bring-up, so nothing sleeps waiting for them.
     duetos::time::CyclicInstall();
-    duetos::time::CyclicSelfTest();
+    duetos::time::CyclicSelfTestStart();
 
     // Security self-tests that need a live lease clock and a scheduled boot
     // task. The security block in BootBringupDesktop runs before HPET/timekeeper
@@ -3604,6 +3606,9 @@ void BootBringupDevices(bool force_net_smoke)
     // the system consumes from here on is steady-state.
     KLOG_METRICS("boot", "bringup-complete");
     SerialWrite("[bringup-tail] post-metrics\n");
+
+    // Registered in BootBringupKernelServices; they have been firing since.
+    duetos::time::CyclicSelfTestFinish();
 
     // Late-boot introspection pass: by now all the boot-time gaps
     // have fired into the in-RAM ring, so the diff against the

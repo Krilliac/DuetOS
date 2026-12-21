@@ -598,10 +598,15 @@ namespace
 
 // Self-test fixture state. Plain globals so the callbacks (which
 // take a `void*` arg) can talk to the test harness without
-// allocating. Reset on entry to CyclicSelfTest.
+// allocating. Reset by CyclicSelfTestStart.
 constinit u32 g_selftest_high_fires = 0;
 constinit u32 g_selftest_lock_fires = 0;
 constinit u32 g_selftest_low_fires = 0;
+// Written by Start, read by Finish; both run on the boot task.
+constinit CyclicId g_selftest_high_id = kInvalidCyclicId;
+constinit CyclicId g_selftest_lock_id = kInvalidCyclicId;
+constinit CyclicId g_selftest_low_id = kInvalidCyclicId;
+constinit u64 g_selftest_deadline = 0;
 
 void SelftestHighFn(void* /*arg*/)
 {
@@ -620,7 +625,7 @@ void SelftestLowFn(void* /*arg*/)
 
 } // namespace
 
-void CyclicSelfTest()
+void CyclicSelfTestStart()
 {
     g_selftest_high_fires = 0;
     g_selftest_lock_fires = 0;
@@ -636,37 +641,44 @@ void CyclicSelfTest()
     constexpr u64 kLockInterval = 3;
     constexpr u64 kLowInterval = 5;
 
-    const CyclicId high_id =
+    g_selftest_high_id =
         CyclicRegister(CyclicLevel::High, kHighInterval, &SelftestHighFn, nullptr, "selftest-high");
-    const CyclicId lock_id =
+    g_selftest_lock_id =
         CyclicRegister(CyclicLevel::Lock, kLockInterval, &SelftestLockFn, nullptr, "selftest-lock");
-    const CyclicId low_id = CyclicRegister(CyclicLevel::Low, kLowInterval, &SelftestLowFn, nullptr, "selftest-low");
+    g_selftest_low_id = CyclicRegister(CyclicLevel::Low, kLowInterval, &SelftestLowFn, nullptr, "selftest-low");
 
-    if (high_id == kInvalidCyclicId || lock_id == kInvalidCyclicId || low_id == kInvalidCyclicId)
+    if (g_selftest_high_id == kInvalidCyclicId || g_selftest_lock_id == kInvalidCyclicId ||
+        g_selftest_low_id == kInvalidCyclicId)
     {
         core::Panic("time/cyclic", "self-test: CyclicRegister returned kInvalidCyclicId");
     }
 
-    // Wait long enough for each cyclic to fire AT LEAST 3 times.
-    // High/Lock at 3 ticks => 3 fires need ~9+ ticks. Low at 5
-    // ticks => 3 fires need ~15+ ticks. Wait 25 ticks (250 ms)
-    // for comfortable margin against scheduler latency.
-    const u64 wait_deadline = sched::SchedNowTicks() + 25;
-    sched::SchedSleepUntil(wait_deadline);
+    // High/Lock at 3 ticks need ~9 ticks for 3 fires, Low at 5
+    // ticks ~15. 25 ticks (250 ms) is the cap for a slow wake path.
+    g_selftest_deadline = sched::SchedNowTicks() + 25;
+}
 
-    CyclicRemove(high_id);
-    CyclicRemove(lock_id);
-    CyclicRemove(low_id);
+void CyclicSelfTestFinish()
+{
+    while (CyclicSelfTestKeepWaiting(g_selftest_high_fires, g_selftest_lock_fires, g_selftest_low_fires,
+                                     sched::SchedNowTicks(), g_selftest_deadline))
+    {
+        sched::SchedSleepTicks(1);
+    }
 
-    if (g_selftest_high_fires < 3)
+    CyclicRemove(g_selftest_high_id);
+    CyclicRemove(g_selftest_lock_id);
+    CyclicRemove(g_selftest_low_id);
+
+    if (g_selftest_high_fires < kCyclicSelfTestFires)
     {
         core::PanicWithValue("time/cyclic", "self-test: High level fires < 3", g_selftest_high_fires);
     }
-    if (g_selftest_lock_fires < 3)
+    if (g_selftest_lock_fires < kCyclicSelfTestFires)
     {
         core::PanicWithValue("time/cyclic", "self-test: Lock level fires < 3", g_selftest_lock_fires);
     }
-    if (g_selftest_low_fires < 3)
+    if (g_selftest_low_fires < kCyclicSelfTestFires)
     {
         core::PanicWithValue("time/cyclic", "self-test: Low level fires < 3", g_selftest_low_fires);
     }
