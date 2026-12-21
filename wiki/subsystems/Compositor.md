@@ -315,6 +315,14 @@ calls `WidgetTooltipTrack(cx, cy, now_tick)` every packet,
 and `DesktopCompose` calls `WidgetTooltipRender()` after
 chrome but before modal dialogs.
 
+Neither arms nor paints a tooltip while a shell overlay is up.
+`ShellOverlayIsOpen()` (`widget.h`) is the one answer to that question:
+the popup menu, the Quick Launcher, the Alt+Tab HUD and both start
+menus. The mouse reader's PE routing asks it too, so pointer motion
+inside an open start menu does not reach the Win32 window hidden under
+it. A new overlay goes into that function, not into a list at a call
+site (`tests/host/test_shell_overlay_guard.cpp`).
+
 ## Window Edge + Corner Resize
 
 A 4-px hit band along each window border flips the cursor to
@@ -482,8 +490,8 @@ painter can express. `AuroraWallpaperPaint` builds it:
 3. a 32-px hairline grid under a radial mask
 4. the hex-dump band — **not painted**. It ran down the left side in the
    8x8 font, under the desktop icons, and read as stray debug text rather
-   than a motif (see Design-Decisions, "Aurora wallpaper drops the
-   hex-dump band")
+   than a motif (see Design-Decisions, "Duet start menu, popup restyle,
+   island dock surface, no frame rate in the chrome, no hex band")
 5. the counter-rotating arcs watermark at 56% / 46%
 6. the vignette
 
@@ -601,7 +609,8 @@ Per `README.md` §10 the island's content is different from the strip's:
   has no framebuffer equivalent, so the halo is a hard 1-px accent
   ring);
 - START drops its label and paints the arcs mark alone at 44 px;
-- the right-hand reserve is 270 px, not 400 — the island's cells pack
+- the right-hand reserve is `RightReserve()` in `taskbar.cpp` (353 px
+  with the stats pill), not the strip's 460 — the island's cells pack
   tighter than the strip's.
 
 The right-hand stats pill carries CPU percent, a 52-px sparkline from
@@ -611,7 +620,9 @@ ring is shared with the desktop gadget column so the two surfaces report
 the same CPU answer. The pill's right half was the README's "fps" until
 2026-12-21: a true number (`RenderFpsSample`) that reads as a fault on a
 compositor that only repaints on change. No chrome surface shows a frame
-rate now; `gfx stats` in the shell keeps the frame counters.
+rate now; `gfx stats` in the shell keeps the frame counters and bare
+`gfx` prints the present rate since the previous `gfx` (the sampler's
+one remaining caller).
 
 The island's surface treatment follows its rounded outline
 (`taskbar_island.h`, shared with `tests/host/test_shell_chrome_layout.cpp`):

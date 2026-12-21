@@ -55,11 +55,9 @@ enum class ShellIconId : u8
     Equals = 26,
     Lock = 27,
     Sleep = 28,
-    Restart = 29,
-    Power = 30,
-    Keyboard = 31,
-    App = 32, // an app with no glyph of its own (a /APPS shortcut, an untagged window)
-    kCount = 33,
+    Keyboard = 29,
+    App = 30, // an app with no glyph of its own (a /APPS shortcut, an untagged window)
+    kCount = 31,
 };
 
 /// The icon for a native app role (a ThemeRole value). Out of range gives

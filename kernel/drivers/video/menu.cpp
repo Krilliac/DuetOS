@@ -653,11 +653,4 @@ u32 MenuFeedKey(u16 key_code)
     }
 }
 
-u32 MenuPanelHeight()
-{
-    if (g_panel_depth == 0)
-        return 0;
-    return PanelHeightFor(g_panels[g_panel_depth - 1]);
-}
-
 } // namespace duetos::drivers::video

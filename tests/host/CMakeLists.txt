@@ -11391,3 +11391,7 @@ host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void WidgetTo
 # fx-shell review: a path chosen in the start menu or the Quick Launcher is split into the folder names Files walks
 # (kernel/apps/files_path.h); anything the breadcrumb cannot hold exactly is refused.
 add_host_test(files_open_path)
+
+# fx-shell: static guard that the kernel still calls the pieces above (start routing and its input line, popup, dock,
+# stats, wallpaper, the shared overlay predicate, FilesOpenPath). Runs without a build.
+add_test(NAME shell_first_impression_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-shell-first-impression-contract.py")

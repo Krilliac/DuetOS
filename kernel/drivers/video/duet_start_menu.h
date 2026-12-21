@@ -34,8 +34,6 @@ void DuetStartMenuOpen();
 /// Close without an action. Safe when already closed.
 void DuetStartMenuClose();
 
-void DuetStartMenuToggle();
-
 /// True while the menu is open. Lock-free.
 bool DuetStartMenuIsOpen();
 

@@ -177,9 +177,4 @@ u32 MenuActivateHover();
 /// on a non-submenu, non-disabled, non-separator row), else 0.
 u32 MenuFeedKey(u16 key_code);
 
-/// Height in pixels the topmost panel will paint at. Useful for
-/// callers anchoring the menu to the bottom of a button (popup
-/// grows upward).
-u32 MenuPanelHeight();
-
 } // namespace duetos::drivers::video

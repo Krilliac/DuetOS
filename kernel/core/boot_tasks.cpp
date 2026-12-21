@@ -1037,11 +1037,18 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
     }
     case QuickLaunchCommand::OpenPath:
     {
+        // Raise Files and take it to the folder. A path it cannot reach
+        // (not on the main drive, or no such folder) says so instead of
+        // leaving the user to find out that Files is somewhere else.
         CompositorLock();
         DispatchBootMenuAction(100u + static_cast<duetos::u32>(ThemeRole::Files), 0u, 0u);
-        if (act.label[0] != '\0')
+        if (duetos::apps::files::FilesOpenPath(act.label))
         {
             NotifyShow(act.label);
+        }
+        else
+        {
+            NotifyShowKind("Folder not found on the main drive", NotifyKind::Warning);
         }
         compose_desktop_locked();
         CompositorUnlock();
@@ -1392,6 +1399,10 @@ void ExecuteAeroStartAction(const duetos::drivers::video::AeroStartAction& act)
     {
         CompositorLock();
         DispatchBootMenuAction(100u + static_cast<duetos::u32>(ThemeRole::Files), 0u, 0u);
+        // A recent item that names a main-drive folder takes Files there
+        // (a file path stops in its folder); anything else leaves Files
+        // where it was, as before.
+        (void)duetos::apps::files::FilesOpenPath(act.path);
         if (act.path[0] != '\0')
         {
             NotifyShow(act.path);
@@ -4333,7 +4344,7 @@ void MouseReaderTask(void*)
     // reuse the existing global window actions.
     static const duetos::drivers::video::MenuItem kTaskbarMenuItems[] = {
         {"Task Manager", 102, 0, nullptr, 0},
-        {"Cycle windows\tAlt+Tab", 2, 0, nullptr, 0},
+        {"Cycle windows", 2, 0, nullptr, 0},
         {"List windows", 3, 0, nullptr, 0},
         {"Show desktop", 9, 0, nullptr, 0},
     };
@@ -5958,12 +5969,13 @@ void MouseReaderTask(void*)
         // window has SetCapture'd the mouse, in which case
         // events always go to the captured window regardless
         // of cursor location. Skipped in the obvious
-        // compositor-owned states (menu open, mid-drag, over
+        // compositor-owned states (a shell overlay open - either
+        // start menu included, or plain motion inside its panel
+        // would reach the window hidden under it - mid-drag, over
         // the taskbar / calendar). Close-box presses on a PE
         // re-route to WM_CLOSE (already handled below).
-        if (!drag.active && !menu_handled && !duetos::drivers::video::AltTabHudIsOpen() &&
-            !duetos::drivers::video::QuickLauncherIsOpen() && !duetos::drivers::video::TaskbarContains(cx, cy) &&
-            !duetos::drivers::video::MenuIsOpen() && !duetos::drivers::video::CalendarContains(cx, cy) &&
+        if (!drag.active && !menu_handled && !duetos::drivers::video::ShellOverlayIsOpen() &&
+            !duetos::drivers::video::TaskbarContains(cx, cy) && !duetos::drivers::video::CalendarContains(cx, cy) &&
             !duetos::drivers::video::VolumeFlyoutContains(cx, cy) && !duetos::drivers::video::VolumeFlyoutIsDragging())
         {
             const auto captured = duetos::drivers::video::WindowGetCapture();

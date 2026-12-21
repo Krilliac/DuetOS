@@ -57,6 +57,7 @@
 #include "drivers/video/dialog.h"
 #include "i18n/live_ui_hooks.h"
 #include "drivers/video/dnd.h"
+#include "drivers/video/duet_start_menu.h"
 #include "drivers/video/font8x8.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/gui_send_service.h"
@@ -427,9 +428,14 @@ u32 PurgeWidgetsForOwner(WindowHandle owner)
 
 } // namespace
 
+bool ShellOverlayIsOpen()
+{
+    return MenuIsOpen() || QuickLauncherIsOpen() || AltTabHudIsOpen() || DuetStartMenuIsOpen() || AeroStartMenuIsOpen();
+}
+
 void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
 {
-    if (MenuIsOpen() || QuickLauncherIsOpen() || AltTabHudIsOpen())
+    if (ShellOverlayIsOpen())
     {
         g_tooltip_widget = kWidgetInvalid;
         g_tooltip_is_taskbar = false;
@@ -477,7 +483,7 @@ void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
 
 void WidgetTooltipRender()
 {
-    if (MenuIsOpen() || QuickLauncherIsOpen() || AltTabHudIsOpen())
+    if (ShellOverlayIsOpen())
         return;
     const char* label = nullptr;
     if (g_tooltip_is_taskbar)

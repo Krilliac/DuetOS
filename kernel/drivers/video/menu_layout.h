@@ -5,7 +5,7 @@
 
 /*
  * Popup menu geometry and label rules, shared by the renderer and the
- * hit-test in menu.cpp and pinned by tests/host/test_menu_layout.cpp.
+ * hit-test in menu.cpp and pinned by tests/host/test_shell_chrome_layout.cpp.
  *
  * A panel is a column of rows inside a padded, rounded frame:
  *

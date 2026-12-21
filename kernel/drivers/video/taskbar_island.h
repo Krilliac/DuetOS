@@ -14,7 +14,7 @@
  * rectangle above the bar's bounding box.
  *
  * Pure (backdrop_blur.h's corner math only) so TaskbarRedraw and
- * tests/host/test_taskbar_island.cpp share one definition.
+ * tests/host/test_shell_chrome_layout.cpp share one definition.
  */
 
 namespace duetos::drivers::video

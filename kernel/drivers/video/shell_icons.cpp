@@ -412,15 +412,6 @@ void ShellIconDraw(ShellIconId icon, u32 x, u32 y, u32 size, u32 ink)
     case ShellIconId::Sleep:
         Crescent(p);
         break;
-    case ShellIconId::Restart:
-        Arc(p, cx, cy, p.U(5), -30, 300, p.t);
-        VLine(p, 12, 2, 4);
-        HLine(p, 9, 5, 4);
-        break;
-    case ShellIconId::Power:
-        Arc(p, cx, p.Yi(9), p.U(5), -60, 300, p.t);
-        FramebufferFillRect(static_cast<u32>(cx) - p.t / 2u, p.Y(2), p.t, p.U(6), p.ink);
-        break;
     case ShellIconId::Keyboard:
         Box(p, 1, 4, 14, 9, 2u);
         Fill(p, 4, 6, 2, 2);

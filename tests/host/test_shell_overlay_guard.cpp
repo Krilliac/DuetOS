@@ -204,10 +204,8 @@ struct OverlayCase
 // One entry per overlay that covers part of the desktop and owns the
 // pointer while it is up.
 const OverlayCase kOverlays[] = {
-    {"popup menu", {true, false, false, false, false}},
-    {"Quick Launcher", {false, true, false, false, false}},
-    {"Alt+Tab HUD", {false, false, true, false, false}},
-    {"Duet start menu", {false, false, false, true, false}},
+    {"popup menu", {true, false, false, false, false}},      {"Quick Launcher", {false, true, false, false, false}},
+    {"Alt+Tab HUD", {false, false, true, false, false}},     {"Duet start menu", {false, false, false, true, false}},
     {"Aero start menu", {false, false, false, false, true}},
 };
 

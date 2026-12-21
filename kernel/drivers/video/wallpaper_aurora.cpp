@@ -217,7 +217,8 @@ void PaintGrid(u32 w, u32 h, const Palette& pal)
 // Layer 4 of the design, a hex-dump band in the 8x8 font down the left
 // side, is deliberately not painted: it ran under the desktop icons and
 // read as stray debug text, not as a motif (wiki/reference/
-// Design-Decisions.md, "Aurora wallpaper drops the hex-dump band").
+// Design-Decisions.md, "Duet start menu, popup restyle, island dock
+// surface, no frame rate in the chrome, no hex band").
 
 // ----- Layer 6: the vignette ---------------------------------------
 //

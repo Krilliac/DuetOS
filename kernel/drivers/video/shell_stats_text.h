@@ -11,7 +11,7 @@
  * second; shown next to "CPU" that read as a failing machine. Memory in
  * use and uptime are true at any repaint rate.
  *
- * Pure so tests/host/test_shell_stats_text.cpp pins the formats.
+ * Pure so tests/host/test_shell_chrome_layout.cpp pins the formats.
  */
 
 namespace duetos::drivers::video

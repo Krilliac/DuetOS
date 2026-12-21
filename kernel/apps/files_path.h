@@ -100,4 +100,71 @@ inline PathStatus BuildExactPath(const char* const* dirs, const bool* exact, u32
     return PathStatus::Ok;
 }
 
+// ---- Main-drive ("/duetfs/...") paths -----------------------------------
+
+/// Bytes one folder name of the main-drive view holds, NUL included (the
+/// breadcrumb frame Files keeps per level).
+inline constexpr u32 kDuetFsFolderNameCap = 64;
+
+/// Folders Files can descend below the drive root: it keeps
+/// kMaxFolderDepth frames and the first is the root itself.
+inline constexpr u32 kDuetFsMaxFolders = kMaxFolderDepth - 1;
+
+/// The folder names of a main-drive path, outermost first.
+struct DuetFsFolders
+{
+    char names[kDuetFsMaxFolders][kDuetFsFolderNameCap] = {};
+    u32 count = 0;
+};
+
+/// Split "/duetfs", "/duetfs/etc" or "/duetfs/var/log" into the folder
+/// names under the drive root. Repeated and trailing '/' are ignored.
+/// Refuses (false, `out->count == 0`) instead of guessing: a path outside
+/// the /duetfs mount, a "." or ".." component (the view is a stack of
+/// folders entered by name), a name that does not fit a frame, or more
+/// levels than Files keeps.
+inline bool SplitDuetFsPath(const char* path, DuetFsFolders* out)
+{
+    if (out == nullptr)
+        return false;
+    out->count = 0;
+    if (path == nullptr)
+        return false;
+    constexpr char kMount[] = "/duetfs";
+    u32 i = 0;
+    for (; kMount[i] != '\0'; ++i)
+    {
+        if (path[i] != kMount[i])
+            return false;
+    }
+    if (path[i] != '\0' && path[i] != '/')
+        return false;
+
+    u32 count = 0;
+    while (path[i] != '\0')
+    {
+        if (path[i] == '/')
+        {
+            ++i;
+            continue;
+        }
+        if (count >= kDuetFsMaxFolders)
+            return false;
+        char* name = out->names[count];
+        u32 len = 0;
+        for (; path[i] != '\0' && path[i] != '/'; ++i)
+        {
+            if (len + 1 >= kDuetFsFolderNameCap)
+                return false;
+            name[len++] = path[i];
+        }
+        name[len] = '\0';
+        if (name[0] == '.' && (len == 1 || (len == 2 && name[1] == '.')))
+            return false;
+        ++count;
+    }
+    out->count = count;
+    return true;
+}
+
 } // namespace duetos::apps::files::path

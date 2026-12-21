@@ -415,7 +415,7 @@ All write-side FAT operations are admin-gated.
 | `autonomic`, `auto` | Autonomic self-tuning controller status and mode control (`mode <arg>`, `shields <arg>`, and `weights reset` are admin-gated; read-only queries stay unprivileged) |
 | `fstrim` | Issue TRIM / discard across mounted block volumes (admin) |
 | `fbdump [scaled]` | Dump 32-bpp framebuffer as base64 PPM over serial in bounded 1020-px strips (admin; ^C aborts) |
-| `gfx` | Graphics-stack overview (ICD counters + display info + render stats) |
+| `gfx` | Graphics-stack overview (ICD counters + display info + render stats + present rate since the previous `gfx`) |
 | `gfx stats` | Read-only frame counters (`frames composed`, `frames presented`, clean/partial/full); ungated, so a COM1 line can read them. Used by `tools/test/gfx-frames-clean-smoke.sh` |
 | `gfx reset` | Reset render-stats counters (frames composed/presented, dirty pixels) |
 | `vbe [W H [B]]` | Query / set Bochs VBE display mode |

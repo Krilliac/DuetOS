@@ -248,9 +248,11 @@ u32 RightReserve()
     // Measuring the strip's looser 400 there is what left a dead gap
     // between the last app button and the stats pill; 330 was tuned for
     // the "60.0 FPS" half, and "MEM 100%" is a few pixels wider, enough
-    // to push the pill against the last app button.
+    // to push the pill against the last app button. The pill's divider
+    // gap (kDividerGap in TaskbarRedraw) is 15 px where two caption
+    // spaces measured about 6, hence 344 + 9.
     if (pill && ThemeCurrent().taskbar_island && ThemeTactilityEffective())
-        return 344u;
+        return 353u;
     return pill ? 460u : 180u;
 }
 
@@ -2157,7 +2159,11 @@ void TaskbarRedraw()
             const u32 mem_val_floor = ChromeTextMeasure(ChromeTextRole::Caption, "00%");
             const u32 mem_val_meas = ChromeTextMeasure(ChromeTextRole::Caption, mem_txt);
             const u32 mem_val_w = (mem_val_meas > mem_val_floor) ? mem_val_meas : mem_val_floor;
-            const u32 sep_w = ChromeTextMeasure(ChromeTextRole::Caption, "  "); // gap around the divider
+            // Fixed room on each side of the divider hairline. Two caption
+            // spaces split in half left "MEM" 2 px from the line under the
+            // TTF face.
+            constexpr u32 kDividerGap = 7;
+            constexpr u32 sep_w = 2 * kDividerGap + 1;
             const u32 left_w = cpu_label_w + cpu_val_w;
             const u32 right_w = mem_label_w + mem_val_w;
             constexpr u32 kSparkW = 52;
@@ -2185,7 +2191,7 @@ void TaskbarRedraw()
                 const u32 spark_y = pill_y + ((pill_h > kSparkH) ? (pill_h - kSparkH) / 2U : 0U);
                 DrawCpuSparkline(spark_x, spark_y, kSparkW, kSparkH, sched_samples, g_accent, g_border);
                 // Hairline divider at the midpoint of the gap.
-                const u32 div_x = spark_x + kSparkW + sep_w / 2;
+                const u32 div_x = spark_x + kSparkW + kDividerGap;
                 if (pill_h > 8)
                 {
                     FramebufferFillRect(div_x, pill_y + 4, 1, pill_h - 8, g_border);

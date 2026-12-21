@@ -1436,21 +1436,48 @@ void SwitchToTrash()
     }
 }
 
+// Show the main-drive view at its root, whatever view was up and
+// wherever the drive view was left.
+void EnterDriveRoot()
+{
+    g_state.mode = Mode::DuetFs;
+    g_state.duet_selection = 0;
+    g_state.duet_depth = 0;
+    ClearPending();
+    TypeaheadReset();
+    g_state.filter.Clear();
+    g_state.hover_row_1 = 0;
+    g_state.crumb_hover_1 = 0;
+    RescanDuetFs();
+}
+
 void SwitchToDrive()
 {
     if (g_state.mode != Mode::DuetFs)
     {
-        g_state.mode = Mode::DuetFs;
-        g_state.duet_selection = 0;
-        g_state.duet_depth = 0;
-        ClearPending();
-        TypeaheadReset();
-        g_state.filter.Clear();
-        g_state.hover_row_1 = 0;
-        g_state.crumb_hover_1 = 0;
-        RescanDuetFs();
+        EnterDriveRoot();
         duetos::drivers::video::NotifyShow("files: main drive");
     }
+}
+
+// Enter folder `e` of the main-drive view: push it on the navigation
+// stack and page it in. `e` may be a row of the entry cache; it is read
+// before the cache is refilled. False for a file or a full stack.
+bool DuetFsEnter(const duetos::fs::duetfs::DirEntry& e)
+{
+    if (e.kind != duetos::fs::duetfs::kKindDir || g_state.duet_depth >= kMaxDepth)
+        return false;
+    const u32 nl = e.name_len < 63 ? e.name_len : 63;
+    g_state.duet_stack[g_state.duet_depth] = e.node_id;
+    u32 k = 0;
+    for (; k < nl; ++k)
+        g_state.duet_names[g_state.duet_depth][k] = static_cast<char>(e.name[k]);
+    g_state.duet_names[g_state.duet_depth][k] = '\0';
+    ++g_state.duet_depth;
+    g_state.duet_selection = 0;
+    g_state.filter.Clear();
+    RescanDuetFs();
+    return true;
 }
 
 // ---- End mode-switch helpers ------------------------------------------
@@ -5181,6 +5208,38 @@ void FilesFocusSearch()
     g_state.filter.focused = true;
 }
 
+bool FilesOpenPath(const char* path)
+{
+    fpath::DuetFsFolders folders{};
+    if (!fpath::SplitDuetFsPath(path, &folders))
+        return false;
+    EnterDriveRoot();
+    for (u32 f = 0; f < folders.count; ++f)
+    {
+        const char* want = folders.names[f];
+        u32 want_len = 0;
+        while (want[want_len] != '\0')
+            ++want_len;
+        u32 row = kFatMax;
+        for (u32 i = 0; i < g_state.duet_count && row == kFatMax; ++i)
+        {
+            const auto& e = g_state.duet_entries[i];
+            if (e.kind != duetos::fs::duetfs::kKindDir || e.name_len != want_len)
+                continue;
+            u32 k = 0;
+            while (k < want_len && static_cast<char>(e.name[k]) == want[k])
+                ++k;
+            if (k == want_len)
+                row = i;
+        }
+        // No such folder (or the stack is full): the view stays in the
+        // deepest folder that exists.
+        if (row == kFatMax || !DuetFsEnter(g_state.duet_entries[row]))
+            return false;
+    }
+    return true;
+}
+
 bool FilesClearSearch()
 {
     const bool was_active = g_state.filter.active || g_state.filter.focused || (g_state.filter.len > 0);
@@ -5473,18 +5532,7 @@ bool FilesFeedChar(char c)
             const u32 nl = e.name_len < 63 ? e.name_len : 63;
             if (e.kind == duetos::fs::duetfs::kKindDir)
             {
-                if (g_state.duet_depth < kMaxDepth)
-                {
-                    g_state.duet_stack[g_state.duet_depth] = e.node_id;
-                    u32 k = 0;
-                    for (; k < nl; ++k)
-                        g_state.duet_names[g_state.duet_depth][k] = static_cast<char>(e.name[k]);
-                    g_state.duet_names[g_state.duet_depth][k] = '\0';
-                    ++g_state.duet_depth;
-                    g_state.duet_selection = 0;
-                    g_state.filter.Clear();
-                    RescanDuetFs();
-                }
+                (void)DuetFsEnter(e);
             }
             else
             {
@@ -5952,8 +6000,22 @@ void FilesSelfTest()
                 pass = false;
         }
     }
+    // A path chosen in the start menu or the Quick Launcher lands in its
+    // folder (the boot volume is seeded with /etc). A folder that does not
+    // exist leaves the view in the deepest one that does, and a path
+    // outside the drive leaves Files alone.
+    if (!FilesOpenPath("/duetfs/etc") || g_state.mode != Mode::DuetFs || g_state.duet_depth != 2 ||
+        g_state.duet_names[1][0] != 'e' || g_state.duet_names[1][1] != 't' || g_state.duet_names[1][2] != 'c' ||
+        g_state.duet_names[1][3] != '\0')
+        pass = false;
+    if (FilesOpenPath("/duetfs/etc/no-such-folder") || g_state.duet_depth != 2)
+        pass = false;
+    if (!FilesOpenPath("/duetfs") || g_state.duet_depth != 1)
+        pass = false;
     SwitchToRam();
     if (g_state.mode != Mode::Ramfs)
+        pass = false;
+    if (FilesOpenPath("/etc") || g_state.mode != Mode::Ramfs)
         pass = false;
 
     // Writable ramfs delete self-test:
@@ -6354,9 +6416,10 @@ void FilesSelfTest()
     g_self_test_passed = pass;
     if (pass)
     {
-        SerialWrite("[files] self-test OK (ramfs descend+back, mode toggle, fat32 subdir descent+back, "
-                    "duetfs descend+back, ctx-dispatch, home/end, ext match, delete-disarm, f4-restore-noop, "
-                    "widget-click, footer-refresh, typeahead, date-format, list-geometry round-trip)\n");
+        SerialWrite(
+            "[files] self-test OK (ramfs descend+back, mode toggle, fat32 subdir descent+back, "
+            "duetfs descend+back, open-path, ctx-dispatch, home/end, ext match, delete-disarm, f4-restore-noop, "
+            "widget-click, footer-refresh, typeahead, date-format, list-geometry round-trip)\n");
         SerialWrite("[files-selftest] PASS\n");
     }
     else

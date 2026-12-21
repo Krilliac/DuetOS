@@ -57,6 +57,7 @@
 #include "mm/paging.h"
 #include "sched/sched.h"
 #include "subsystems/graphics/graphics.h"
+#include "sync/spinlock.h"
 #include "time/tick.h"
 #include "util/symbols.h"
 
@@ -69,6 +70,13 @@ namespace
 using duetos::drivers::video::ConsoleWrite;
 using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
+
+// Present-rate window for the bare `gfx` readout. It has to outlive one
+// command (RenderFpsSample refuses a window shorter than a second), and
+// more than one shell can run `gfx`, so a leaf spinlock guards it. Nothing
+// is called with the lock held but the sampler's integer arithmetic.
+constinit ::duetos::sync::SpinLock g_gfx_rate_lock{};
+constinit ::duetos::drivers::video::RenderFpsWindow g_gfx_rate_window{};
 
 } // namespace
 
@@ -492,6 +500,30 @@ void CmdGfx(u32 argc, char** argv)
     // RenderStatsReset). Reads as a one-shot snapshot, no
     // side effects.
     CmdGfxStats();
+    // Present rate since the previous `gfx`. The desktop repaints on
+    // change, so a figure near zero on an idle desktop is the compositor
+    // doing nothing, not a slow machine; that is why this lives here and
+    // not in the dock. The first call only seeds the window.
+    {
+        ::duetos::drivers::video::RenderFps rate{};
+        {
+            ::duetos::sync::SpinLockGuard guard(g_gfx_rate_lock);
+            rate = ::duetos::drivers::video::RenderFpsSample(g_gfx_rate_window, ::duetos::arch::TimerTicks(),
+                                                             static_cast<u32>(::duetos::arch::kTickFrequencyHz));
+        }
+        ConsoleWrite("  present rate:      ");
+        if (rate.valid)
+        {
+            WriteU64Dec(rate.fps_x10 / 10U);
+            ConsoleWriteChar('.');
+            WriteU64Dec(rate.fps_x10 % 10U);
+            ConsoleWriteln(" frames/s since the last `gfx`");
+        }
+        else
+        {
+            ConsoleWriteln("n/a (run `gfx` again in a second)");
+        }
+    }
     const auto rs = duetos::drivers::video::RenderStatsRead();
     if (rs.surface_pixels_total != 0)
     {

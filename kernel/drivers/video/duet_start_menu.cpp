@@ -319,7 +319,7 @@ void DrawSearchField(const DuetStartRect& r, const Skin& s)
         // The longest prompt that fits: the 8x8 font of the flat themes is
         // far wider than the TTF face.
         const u32 room = (max_w > 5u) ? max_w - 5u : 0u;
-        const char* prompt = "Search apps, windows, settings and files";
+        const char* prompt = "Search apps, windows and settings";
         if (ChromeTextMeasure(ChromeTextRole::Body, prompt) > room)
         {
             prompt = "Search apps and settings";
@@ -482,18 +482,6 @@ void DuetStartMenuClose()
     const bool was_open = g_duet.IsOpen();
     g_duet.Close(true);
     DuetAfterInput(was_open);
-}
-
-void DuetStartMenuToggle()
-{
-    if (g_duet.IsOpen())
-    {
-        DuetStartMenuClose();
-    }
-    else
-    {
-        DuetStartMenuOpen();
-    }
 }
 
 bool DuetStartMenuIsOpen()

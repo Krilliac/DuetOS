@@ -114,12 +114,15 @@ power section here. The dispatch handler is `DispatchMenuAction` in
 
 ## Known Limits / GAPs
 
-- **"Files" in search means paths, not file contents or names.** The
-  catalog holds the fixed `/duetfs/...` entries and accepts a typed
-  `/path`; both open the Files app and show the path as a toast (the
-  launcher's `OpenPath`), they do not navigate to it and there is no
-  filesystem index. A real file search needs an index built off the
-  compositor lock.
+- **There is no file search.** The search field says "Search apps,
+  windows and settings", which is what it finds. The catalog also holds
+  the fixed `/duetfs/...` folders and accepts a typed `/duetfs/...`
+  path: choosing one raises Files and walks its main-drive view to that
+  folder (`FilesOpenPath`, the launcher's `OpenPath`). A folder that
+  does not exist leaves Files in the deepest one that does and shows
+  "Folder not found on the main drive"; a path outside `/duetfs` is
+  refused the same way. File names and contents are not indexed; that
+  needs an index built off the compositor lock.
 - **Recently used is per boot.** It is not written to `SESSION.CFG`.
 - **Pinned apps are fixed.** No pin / unpin gesture.
 - **No caret movement in the search field.** Left / Right are swallowed
