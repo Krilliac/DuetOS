@@ -1719,7 +1719,8 @@ void WindowPaintFocusGlow(u32 x, u32 y, u32 w, u32 h, bool is_pe_window)
     // apps apart from native DuetOS apps at a glance.
     constexpr u32 kAmber = 0x00F5B73AU;
     const u32 colour = is_pe_window ? kAmber : t.focus_glow_colour;
-    RenderSoftShadowWithStroke(static_cast<i32>(x), static_cast<i32>(y), w, h, 4U, 120U, colour, colour);
+    RenderSoftShadowWithRoundStroke(static_cast<i32>(x), static_cast<i32>(y), w, h, 4U, 120U, colour, colour,
+                                    t.window_radius);
 }
 
 namespace
@@ -3244,50 +3245,9 @@ void WindowDrawAllOrdered()
                 : ((g_windows[h].owner_pid > 0) ? ((th.accent_peer != 0U) ? th.accent_peer : 0x00FFC046U)
                                                 : th.focus_glow_colour);
 
-        const bool only_window = (g_z_order_count == 1);
-        const bool deep_cast = (is_active || only_window);
-        u8 atlas_opacity = 0;
-        if (tactility)
-        {
-            atlas_opacity =
-                ThemeIntensityEffective(deep_cast ? th.shadow_intensity_active : th.shadow_intensity_inactive);
-        }
-        if (atlas_opacity > 0)
-        {
-            if (aero_theme)
-            {
-                const ShadowProfile aero_prof = SelectAeroShadowProfile(is_active, aero_tok.light_surface);
-                RenderShadowProfile(static_cast<i32>(drawn.x), static_cast<i32>(drawn.y), drawn.w, drawn.h, aero_prof,
-                                    ThemeIntensityEffective(255U), 0x000000U);
-            }
-            else
-            {
-                const u32 radius = deep_cast ? 24U : 16U;
-                RenderSoftShadow(static_cast<i32>(drawn.x), static_cast<i32>(drawn.y), drawn.w, drawn.h, radius,
-                                 atlas_opacity, 0x000000U);
-            }
-            // Active Aurora window focus halo (teal for native, amber for Win32 PE).
-            if (is_active && aurora_glass && abi_accent != 0U)
-            {
-                const u8 glow_alpha = ThemeIntensityEffective(64U);
-                if (glow_alpha > 0U)
-                {
-                    RenderSoftShadow(static_cast<i32>(drawn.x), static_cast<i32>(drawn.y), drawn.w, drawn.h, 6U,
-                                     glow_alpha, abi_accent);
-                }
-            }
-        }
-        else
-        {
-            const u32 shadow_depth = deep_cast ? 6U : 2U;
-            const u8 shadow_alpha = deep_cast ? 0x88U : 0x30U;
-            FramebufferDropShadow(drawn.x, drawn.y, drawn.w, drawn.h, shadow_depth, shadow_alpha);
-        }
-
         // Resolve rounded-corner radius (matched to WindowDrawInternal's clamp)
-        // and snapshot the real underlying compose shadow pixels BEFORE chrome
-        // and content paint so lower windows, icons, gadgets, and shadows stay
-        // intact outside rounded corners instead of replaying bare wallpaper.
+        // BEFORE shadow/focus-glow paint so shadows hug rounded corners cleanly
+        // without sharp square corner artefacts.
         u32 raw_corner_r = 0U;
         if (!g_windows[h].maximized)
         {
@@ -3305,6 +3265,51 @@ void WindowDrawAllOrdered()
         const u32 min_dim_cap = ((drawn.w < drawn.h) ? drawn.w : drawn.h) / 4U;
         const u32 r_cap = (min_dim_cap < tbh_cap / 2U) ? min_dim_cap : (tbh_cap / 2U);
         const u32 corner_r = (raw_corner_r < r_cap) ? raw_corner_r : r_cap;
+
+        const bool only_window = (g_z_order_count == 1);
+        const bool deep_cast = (is_active || only_window);
+        u8 atlas_opacity = 0;
+        if (tactility)
+        {
+            atlas_opacity =
+                ThemeIntensityEffective(deep_cast ? th.shadow_intensity_active : th.shadow_intensity_inactive);
+        }
+        if (atlas_opacity > 0)
+        {
+            if (aero_theme)
+            {
+                ShadowProfile aero_prof = SelectAeroShadowProfile(is_active, aero_tok.light_surface);
+                aero_prof.corner_radius = corner_r;
+                RenderShadowProfile(static_cast<i32>(drawn.x), static_cast<i32>(drawn.y), drawn.w, drawn.h, aero_prof,
+                                    ThemeIntensityEffective(255U), 0x000000U);
+            }
+            else
+            {
+                const u32 radius = deep_cast ? 24U : 16U;
+                RenderSoftShadowRounded(static_cast<i32>(drawn.x), static_cast<i32>(drawn.y), drawn.w, drawn.h, radius,
+                                        atlas_opacity, 0x000000U, corner_r);
+            }
+            // Active Aurora window focus halo (teal for native, amber for Win32 PE).
+            if (is_active && aurora_glass && abi_accent != 0U)
+            {
+                const u8 glow_alpha = ThemeIntensityEffective(64U);
+                if (glow_alpha > 0U)
+                {
+                    RenderSoftShadowRounded(static_cast<i32>(drawn.x), static_cast<i32>(drawn.y), drawn.w, drawn.h, 6U,
+                                            glow_alpha, abi_accent, corner_r);
+                }
+            }
+        }
+        else
+        {
+            const u32 shadow_depth = deep_cast ? 6U : 2U;
+            const u8 shadow_alpha = deep_cast ? 0x88U : 0x30U;
+            FramebufferDropShadow(drawn.x, drawn.y, drawn.w, drawn.h, shadow_depth, shadow_alpha);
+        }
+
+        // Snapshot the real underlying compose shadow pixels BEFORE chrome
+        // and content paint so lower windows, icons, gadgets, and shadows stay
+        // intact outside rounded corners instead of replaying bare wallpaper.
         const bool captured_corners = (corner_r > 1U)
                                           ? FramebufferCaptureCornerUnderlay(drawn.x, drawn.y, drawn.w, drawn.h,
                                                                              corner_r, &g_window_corner_underlay)
@@ -3321,9 +3326,11 @@ void WindowDrawAllOrdered()
         u32 title_pixel_w = 0;
         const u32 ttscale_raw = th.title_text_scale;
         const u32 ttscale = (ttscale_raw == 0) ? 1u : ttscale_raw;
-        const u32 cell_h = 8u * ttscale;
+        const ChromeTextRole title_role =
+            (th.font_kind == Theme::FontKind::Bitmap8x8 && ttscale <= 1u) ? ChromeTextRole::Body : ChromeTextRole::Title;
+        const u32 title_h_px = ChromeTextRoleHeight(title_role);
         const u32 tbh_eff_for_title = EffectiveTitleHeight(drawn);
-        const u32 title_y = drawn.y + ((tbh_eff_for_title > cell_h) ? (tbh_eff_for_title - cell_h) / 2 : 0);
+        const u32 title_y = drawn.y + ((tbh_eff_for_title > title_h_px) ? (tbh_eff_for_title - title_h_px) / 2u : 0u);
         const bool light_aurora = aurora_glass && (ChromeRgbLuma(LightenRgb(th.desktop_bg, 10)) > 128U);
         const bool tab_grouped = WindowTabsIsGrouped(static_cast<u32>(h));
         if (tab_grouped)
@@ -3334,12 +3341,13 @@ void WindowDrawAllOrdered()
         else if (g_windows[h].title != nullptr)
         {
             const ChromeTextWeight title_weight = is_active ? ChromeTextWeight::Bold : ChromeTextWeight::Regular;
+            const u32 flat_ink = (ChromeRgbLuma(drawn.colour_title) > 150U) ? 0x00101418u : 0x00FFFFFFu;
             const u32 title_ink = aurora_glass ? (light_aurora ? (is_active ? 0x00111A24u : 0x004B5765u)
                                                                : (is_active ? 0x00EEF3F9u : 0x00A7B3C2u))
-                                               : 0x00FFFFFFu;
-            ChromeTextDraw(ChromeTextRole::Title, drawn.x + 8, title_y, g_windows[h].title, title_ink,
-                           drawn.colour_title, title_weight);
-            title_pixel_w = ChromeTextMeasure(ChromeTextRole::Title, g_windows[h].title, title_weight);
+                                               : flat_ink;
+            ChromeTextDraw(title_role, drawn.x + 8, title_y, g_windows[h].title, title_ink, drawn.colour_title,
+                           title_weight);
+            title_pixel_w = ChromeTextMeasure(title_role, g_windows[h].title, title_weight);
         }
         // Subtitle slot (Duet-era "context tag"). Painted in a
         // dimmer ink immediately right of the title with a 12-px

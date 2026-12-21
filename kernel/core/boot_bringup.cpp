@@ -4486,7 +4486,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // circumflex, not a UTF-8 lead byte) and the TTF path maps the byte
     // straight to a codepoint. Writing the character literally in this
     // UTF-8 source would emit C2 B7 and render as "Â·".
-    duetos::drivers::video::WindowSetSubtitle(logview_handle, "/sys/klog \xB7 live");
+    duetos::drivers::video::WindowSetSubtitle(logview_handle, "/sys/klog | live");
 
     duetos::drivers::video::WindowSetContentDraw(
         logview_handle,
@@ -4513,9 +4513,11 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
             constexpr duetos::u32 kFgWarnFlat = 0x00FFD860;  // amber
             constexpr duetos::u32 kFgErrorFlat = 0x00FF6050; // soft red
             constexpr duetos::u32 kFgDebugFlat = 0x00808080; // grey
-            const auto pal = duetos::drivers::video::app_widgets::AppPaletteFor(
-                duetos::drivers::video::ThemeCurrent()
-                    .role_client[static_cast<duetos::u32>(duetos::drivers::video::ThemeRole::LogView)]);
+            const u32 raw_bg = duetos::drivers::video::ThemeCurrent()
+                                   .role_client[static_cast<duetos::u32>(duetos::drivers::video::ThemeRole::LogView)];
+            const auto pal = duetos::drivers::video::app_widgets::AppPaletteFor(raw_bg);
+            const u32 bg_rgb = pal.aurora ? pal.body : raw_bg;
+            const bool light_bg = duetos::drivers::video::app_widgets::AppLuma(bg_rgb) > 128u;
             struct Render
             {
                 duetos::u32 cx, cy, col, row, max_col, max_row, row_h;
@@ -4537,20 +4539,26 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
             r.row_h = pal.aurora ? 12u : 10u;
             r.max_col = cw / 8;
             r.max_row = ch / r.row_h;
-            r.info = pal.aurora ? pal.accent : kFgInfoFlat;
-            r.warn = pal.aurora ? pal.accent_peer : kFgWarnFlat;
-            r.error = pal.aurora ? pal.danger : kFgErrorFlat;
-            r.debug = pal.aurora ? pal.ink_3 : kFgDebugFlat;
-            r.body_fg = pal.aurora ? pal.ink_2 : kFgInfoFlat;
+            if (light_bg)
+            {
+                r.info = 0x000B6B60;
+                r.warn = 0x009A5600;
+                r.error = 0x00B42318;
+                r.debug = 0x00526071;
+                r.body_fg = 0x001E293B;
+            }
+            else
+            {
+                r.info = pal.aurora ? pal.accent : kFgInfoFlat;
+                r.warn = pal.aurora ? pal.accent_peer : kFgWarnFlat;
+                r.error = pal.aurora ? pal.danger : kFgErrorFlat;
+                r.debug = pal.aurora ? pal.ink_3 : kFgDebugFlat;
+                r.body_fg = pal.aurora ? pal.ink_2 : kFgInfoFlat;
+            }
             r.fg = r.body_fg;
-            // Match the window's current client fill so text cells
-            // blend cleanly into the chrome after a theme switch.
-            r.bg = pal.aurora ? pal.body
-                              : duetos::drivers::video::ThemeCurrent()
-                                    .role_client[static_cast<duetos::u32>(duetos::drivers::video::ThemeRole::LogView)];
+            r.bg = bg_rgb;
             r.done = false;
-            if (pal.aurora)
-                duetos::drivers::video::FramebufferFillRect(cx, cy, cw, ch, r.bg);
+            duetos::drivers::video::FramebufferFillRect(cx, cy, cw, ch, r.bg);
             duetos::core::DumpLogRingTo(
                 [](const char* s)
                 {

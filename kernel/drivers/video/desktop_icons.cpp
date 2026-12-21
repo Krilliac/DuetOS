@@ -36,14 +36,20 @@ int g_hover = -1; // index of the hovered icon, or -1
 // do — put the second icon UNDER the first, which is the layout of a
 // nine-item Windows-style column, not of the design's 2x2 block.
 constexpr u32 kTopY = 24;
-constexpr u32 kColX0 = 20;
-constexpr u32 kColStride = 96;
+constexpr u32 kColX0 = 18;
+constexpr u32 kColStride = 108;
 constexpr u32 kRowPitch = 92;
-constexpr u32 kCellW = 84;
+constexpr u32 kCellW = 98;
 constexpr u32 kCellH = 84;
 constexpr u32 kTileW = 56;
 constexpr u32 kBottomReserve = 52;
 constexpr u32 kGridCols = 2;
+
+u32 EffectiveTopY()
+{
+    const u32 strip_h = ShellTopStripHeight();
+    return (strip_h > 0u) ? (strip_h + 14u) : kTopY;
+}
 
 // Longest label the paint pass will render before truncating. 20 covers
 // every registered label with room to spare; the cell-width clamp below
@@ -135,7 +141,8 @@ void BlendRoundRectVGradient(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 rgb, u3
 void IconCell(u32 index, u32* out_x, u32* out_y)
 {
     const FramebufferInfo fb = FramebufferGet();
-    const u32 usable = (fb.height > kTopY + kBottomReserve) ? (fb.height - kTopY - kBottomReserve) : kRowPitch;
+    const u32 top_y = EffectiveTopY();
+    const u32 usable = (fb.height > top_y + kBottomReserve) ? (fb.height - top_y - kBottomReserve) : kRowPitch;
     u32 rows_that_fit = usable / kRowPitch;
     if (rows_that_fit == 0)
     {
@@ -147,7 +154,7 @@ void IconCell(u32 index, u32* out_x, u32* out_y)
         ++cols;
     }
     *out_x = kColX0 + (index % cols) * kColStride;
-    *out_y = kTopY + (index / cols) * kRowPitch;
+    *out_y = top_y + (index / cols) * kRowPitch;
 }
 
 // Draw the iconographic glyph for `kind` inside the `tile`-square tile at
@@ -313,7 +320,8 @@ void DesktopIconsPaint()
         {
             FramebufferFillRect(tile_x - 1u, tile_y - 1u, tile_side + 2u, tile_side + 2u, kTileBorder);
             FramebufferFillRect(tile_x, tile_y, tile_side, tile_side, accent);
-            DrawGlyph(g_icons[i].glyph, tile_x, tile_y, tile_side, kWhite);
+            const u32 glyph_fg = (Rec601Luma(accent) > 150u) ? 0x00101418u : kWhite;
+            DrawGlyph(g_icons[i].glyph, tile_x, tile_y, tile_side, glyph_fg);
         }
 
         // Labels are truncated to the cell rather than being allowed to

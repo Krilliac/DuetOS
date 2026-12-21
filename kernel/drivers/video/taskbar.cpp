@@ -1643,15 +1643,15 @@ void TaskbarRedraw()
     }
     else
     {
-        // Use g_border (the darkest theme amber/grey) as the START
-        // label ink so it stays readable when g_fg and g_accent are
-        // close in hue — amber's palette in particular puts both
-        // values in the same amber band and the label was invisible
-        // against the button. Width comes from the chrome-text
-        // dispatcher so the label stays centred under TTF themes.
+        // Pick contrasting ink against g_accent so bright buttons
+        // (HighContrast yellow, Amber orange) get dark text and darker
+        // buttons (Classic slate-blue, Slate10 blue) get crisp white text.
+        const u32 start_luma =
+            (299u * ((g_accent >> 16) & 0xFFu) + 587u * ((g_accent >> 8) & 0xFFu) + 114u * (g_accent & 0xFFu)) / 1000u;
+        const u32 start_ink = (start_luma > 140u) ? 0x00101418u : 0x00FFFFFFu;
         const u32 start_label_w = ChromeTextMeasure(ChromeTextRole::Body, "START");
         const u32 start_label_x = start_x + ((start_w > start_label_w) ? (start_w - start_label_w) / 2 : 0);
-        ChromeTextDraw(ChromeTextRole::Body, start_label_x, text_y, "START", g_border, g_accent);
+        ChromeTextDraw(ChromeTextRole::Body, start_label_x, text_y, "START", start_ink, g_accent);
     }
 
     // Search pill (design §10), between START and the app buttons. Only
@@ -1842,7 +1842,7 @@ void TaskbarRedraw()
             const u32 legacy_h = g_h - 8;
             if (is_active)
             {
-                FramebufferFillRectGradient(tab_x, g_y + 4, tab_w, legacy_h, LightenRgb(g_accent, 32), g_accent);
+                FramebufferFillRoundRect(tab_x, g_y + 4, tab_w, legacy_h, tab_radius, g_accent);
             }
             else
             {
@@ -1922,7 +1922,10 @@ void TaskbarRedraw()
             const u32 glyph_x = tab_x + 6;
             const u32 glyph_y = g_y + (g_h - 10) / 2;
             constexpr u32 kGlyphSize = 10;
-            const u32 glyph_ink = g_fg;
+            const u32 tab_luma =
+                (299u * ((tab_bg >> 16) & 0xFFu) + 587u * ((tab_bg >> 8) & 0xFFu) + 114u * (tab_bg & 0xFFu)) / 1000u;
+            const u32 tab_ink = is_active ? ((tab_luma > 140u) ? 0x00101418u : 0x00FFFFFFu) : g_fg;
+            const u32 glyph_ink = tab_ink;
             ThemeRole role{};
             const bool have_role = ThemeRoleForWindow(h, &role);
             DrawTaskbarGlyph(glyph_x, glyph_y, kGlyphSize, glyph_ink, tab_bg, have_role, role);
@@ -1930,16 +1933,7 @@ void TaskbarRedraw()
             const char* title = WindowTitle(h);
             if (title != nullptr)
             {
-                // Pass C: tab labels through the unified chrome-text
-                // dispatcher. The active tab renders bold to reinforce
-                // the focus signal already carried by the accent
-                // gradient + focus dot; inactive tabs stay regular.
-                // Tab slot width is a fixed 170 px (kGlyphSize + label
-                // run + padding) so labels are truncated to fit rather
-                // than sizing-to-fit — the slot rect doubles as the
-                // hit rect, so click-targeting is decoupled from the
-                // rendered label width.
-                ChromeTextDraw(ChromeTextRole::Body, text_x, text_y, title, g_fg, tab_bg,
+                ChromeTextDraw(ChromeTextRole::Body, text_x, text_y, title, tab_ink, tab_bg,
                                is_active ? ChromeTextWeight::Bold : ChromeTextWeight::Regular);
             }
         }
@@ -1994,7 +1988,9 @@ void TaskbarRedraw()
     // selected (TTF Title vs scaled bitmap). Falling back to the
     // raw 5*8 bitmap math would leave the hit-rect undersized on
     // TTF themes the moment the clock rendered wider than 40 px.
-    const u32 clk_text_w = ChromeTextMeasure(ChromeTextRole::Title, clk);
+    const bool compact_bitmap_clock = (g_h < 34u && ThemeCurrent().font_kind == Theme::FontKind::Bitmap8x8);
+    const ChromeTextRole clk_role = compact_bitmap_clock ? ChromeTextRole::Body : ChromeTextRole::Title;
+    const u32 clk_text_w = ChromeTextMeasure(clk_role, clk);
 
     // Date row underneath: "WWW M/D" (e.g. "MON 5/4"). Compact —
     // 7 chars × 8 px = 56 px, less than the clock above so the
@@ -2061,7 +2057,7 @@ void TaskbarRedraw()
     // titlebars + modal titles — the most prominent chrome text
     // role), date underneath uses Caption (the chrome's smallest
     // role, reserved for hints/status/timestamps).
-    ChromeTextDraw(ChromeTextRole::Title, clk_x, row_top_y, clk, g_fg, g_bg);
+    ChromeTextDraw(clk_role, clk_x, row_top_y, clk, g_fg, g_bg);
     ChromeTextDraw(ChromeTextRole::Caption, date_x, row_bot_y, date, g_fg, g_bg);
 
     // Publish a whole-cell hit-test rect around the stacked block

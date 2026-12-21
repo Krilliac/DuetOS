@@ -365,15 +365,7 @@ void RefreshLocalizedChromeLabels()
     g_disp_header[ho] = '\0';
 
     u32 fo = 0U;
-    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo,
-              duetos::i18n::LookupString(loc, duetos::i18n::MsgId::InputMethod));
-    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo, ": L  ");
-    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo,
-              duetos::i18n::LookupString(loc, duetos::i18n::MsgId::AccessScreenReader));
-    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo, ": R  ");
-    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo,
-              duetos::i18n::LookupString(loc, duetos::i18n::MsgId::AccessOnScreenKeyboard));
-    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo, ": O  [-/+]: bright");
+    AppendStr(g_disp_footer, static_cast<u32>(sizeof(g_disp_footer)), &fo, "L:Lang  R:Reader  O:OSK  [-/+]:Bright");
     g_disp_footer[fo] = '\0';
 }
 
@@ -511,7 +503,7 @@ void BindSettingsDisplayOnce()
 
     AppLabel& h = DspHeader();
     h.text = g_disp_header;
-    h.role = ChromeTextRole::Title;
+    h.role = ChromeTextRole::Body;
     h.weight = ChromeTextWeight::Bold;
     h.fg_rgb = surf.fg;
     h.bg_rgb = surf.bg;
@@ -814,8 +806,7 @@ void DrawBrightnessSection(u32 x, u32 w, u32 body_y0, u32 body_y1, u32 scroll_y,
         static_cast<i64>(body_y0) + static_cast<i64>(kBrightnessHintVirtualY) - static_cast<i64>(scroll_y);
     if (hint_y_s >= static_cast<i64>(body_y0) && hint_y_s + 12 <= static_cast<i64>(body_y1))
     {
-        const char* hint =
-            available ? "[ / ] or - / + : brightness  Ctrl+Alt+F5/F6" : "Unavailable (no backlight)   Ctrl+Alt+F5/F6";
+        const char* hint = available ? "[-/+]: brightness (Ctrl+Alt+F5/F6)" : "No backlight (Ctrl+Alt+F5/F6)";
         ChromeTextDraw(ChromeTextRole::Caption, x, static_cast<u32>(hint_y_s), hint, surf.fg_muted, surf.bg);
     }
 }

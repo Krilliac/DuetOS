@@ -210,7 +210,7 @@ void DrawGlassPanel(u32 x, u32 y, u32 w, u32 h, const Theme& theme, const Overla
     const u8 shadow_op = static_cast<u8>(ThemeIntensityEffective(theme.shadow_intensity_active) / 2u);
     if (shadow_op > 0u)
     {
-        RenderSoftShadow(static_cast<i32>(x), static_cast<i32>(y), w, h, 10U, shadow_op, 0x00000000U);
+        RenderSoftShadowRounded(static_cast<i32>(x), static_cast<i32>(y), w, h, 10U, shadow_op, 0x00000000U, radius);
     }
     const u8 gadget_alpha = pal.is_light ? u8{206u} : u8{168u};
     const u32 gadget_argb = (static_cast<u32>(gadget_alpha) << 24) | (pal.surface_rgb & 0x00FFFFFFU);
@@ -278,13 +278,15 @@ bool ColumnOrigin(u32* out_x, u32* out_y)
     {
         return false;
     }
+    const u32 strip_h = ShellTopStripHeight();
+    const u32 top_y = (strip_h > 0U) ? (strip_h + 12U) : kEdgeInset;
     const u32 bottom_limit = (fb.height > TaskbarHeight()) ? fb.height - TaskbarHeight() : 0U;
-    if (kEdgeInset + kColumnH >= bottom_limit)
+    if (top_y + kColumnH >= bottom_limit)
     {
         return false;
     }
     *out_x = fb.width - kEdgeInset - kColW;
-    *out_y = kEdgeInset;
+    *out_y = top_y;
     return true;
 }
 

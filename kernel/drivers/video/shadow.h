@@ -36,6 +36,11 @@ namespace duetos::drivers::video
 // of failing.
 void RenderSoftShadow(i32 x, i32 y, u32 w, u32 h, u32 radius, u8 opacity, u32 colour);
 
+// Rounded-corner sibling of `RenderSoftShadow`. When `corner_radius > 1`,
+// hugs the rounded arc matching `FramebufferDrawRoundRect` (`r1 = cr - 1`) so
+// rounded windows and frosted gadgets never show square shadow corners.
+void RenderSoftShadowRounded(i32 x, i32 y, u32 w, u32 h, u32 radius, u8 opacity, u32 colour, u32 corner_radius);
+
 // Variant that also paints a 1-px inner stroke right at the rect
 // edge (focus-glow chrome reads as "shadow + outline"). The
 // stroke is opaque; pass the focused accent colour as

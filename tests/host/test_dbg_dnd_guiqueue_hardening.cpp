@@ -531,6 +531,11 @@ void WindowRaise(WindowHandle h)
     g_raised_windows.push_back(h);
 }
 
+u32 ShellTopStripHeight() noexcept
+{
+    return 0u;
+}
+
 } // namespace duetos::drivers::video
 
 namespace duetos::fs::fat32

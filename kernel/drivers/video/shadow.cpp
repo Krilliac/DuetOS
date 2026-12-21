@@ -145,9 +145,9 @@ void PaintVEdge(i32 ex, i32 y0, u32 h, u32 radius, u8 opacity, u32 colour, int q
     }
 }
 
-// Paint a horizontal edge strip (top or bottom). Symmetric to
-// PaintVEdge — samples the atlas x=0 column.
-void PaintHEdge(i32 x0, i32 ey, u32 w, u32 radius, u8 opacity, u32 colour, int qy, u32 fb_w, u32 fb_h)
+    // Horizontal edge strip (top or bottom). Symmetric to
+    // PaintVEdge — samples the atlas x=0 column.
+    void PaintHEdge(i32 x0, i32 ey, u32 w, u32 radius, u8 opacity, u32 colour, int qy, u32 fb_w, u32 fb_h)
 {
     if (w == 0 || fb_w == 0 || fb_h == 0)
     {
@@ -179,6 +179,101 @@ void PaintHEdge(i32 x0, i32 ey, u32 w, u32 radius, u8 opacity, u32 colour, int q
         FramebufferBlendFill(ux, static_cast<u32>(py), uw, 1U, argb);
     }
 }
+
+    u32 IsqrtU64(u64 v)
+    {
+        u64 r = 0U;
+        u64 bit = 1ULL << 30;
+        while (bit > v)
+        {
+            bit >>= 2;
+        }
+        while (bit != 0U)
+        {
+            if (v >= r + bit)
+            {
+                v -= r + bit;
+                r = (r >> 1) + bit;
+            }
+            else
+            {
+                r >>= 1;
+            }
+            bit >>= 2;
+        }
+        return static_cast<u32>(r);
+    }
+
+    // Paint one rounded corner quadrant of size `(cr + radius) x (cr + radius)`
+    // around arc centre `(arc_cx, arc_cy)` in direction `(qx, qy)` in {-1, +1}^2.
+    // Pixels inside the rounded interior (`dx^2 + dy^2 <= (cr - 1)^2`) are left
+    // untouched; pixels outside sample radial falloff from `AtlasAlpha(d, 0)`
+    // so the shadow joins `PaintVEdge` and `PaintHEdge` seamlessly with zero
+    // square corner artefacts.
+    void PaintRoundedCorner(i32 arc_cx, i32 arc_cy, u32 cr, u32 radius, u8 opacity, u32 colour, int qx, int qy, u32 fb_w,
+                            u32 fb_h)
+    {
+        constexpr u32 kMaxRadius = 48U;
+        constexpr u32 kMaxCr = 24U;
+        constexpr u32 kMaxQuad = kMaxRadius + kMaxCr;
+        if (radius == 0U || radius > kMaxRadius || cr == 0U || cr > kMaxCr || fb_w == 0U || fb_h == 0U)
+        {
+            return;
+        }
+        const u32 extent = cr + radius;
+        const i32 row_x_min = (qx > 0) ? arc_cx : (arc_cx - static_cast<i32>(extent) + 1);
+        const i32 row_x_max = row_x_min + static_cast<i32>(extent);
+        const i32 clip_x0 = (row_x_min < 0) ? 0 : row_x_min;
+        const i32 clip_x1 = (row_x_max > static_cast<i32>(fb_w)) ? static_cast<i32>(fb_w) : row_x_max;
+        if (clip_x0 >= clip_x1)
+        {
+            return;
+        }
+        const u32 span_w = static_cast<u32>(clip_x1 - clip_x0);
+        const u64 r1 = static_cast<u64>(cr - 1U);
+        const u64 r1_sq = r1 * r1;
+        u32 row_buf[kMaxQuad];
+
+        for (u32 dy = 0U; dy < extent; ++dy)
+        {
+            const i32 py = arc_cy + qy * static_cast<i32>(dy);
+            if (py < 0 || py >= static_cast<i32>(fb_h))
+            {
+                continue;
+            }
+            const u64 dy_sq = static_cast<u64>(dy) * static_cast<u64>(dy);
+            bool any_nonzero = false;
+            for (u32 col = 0U; col < span_w; ++col)
+            {
+                const i32 px = clip_x0 + static_cast<i32>(col);
+                const u64 dx = static_cast<u64>((qx > 0) ? (px - arc_cx) : (arc_cx - px));
+                const u64 d2 = dx * dx + dy_sq;
+                if (d2 <= r1_sq)
+                {
+                    row_buf[col] = 0U;
+                    continue;
+                }
+                const u32 dist = IsqrtU64(d2);
+                const u32 out_d = (dist > cr) ? (dist - cr) : 0U;
+                if (out_d >= radius)
+                {
+                    row_buf[col] = 0U;
+                    continue;
+                }
+                const u32 ax = (out_d * kShadowAtlasSize) / radius;
+                const u32 argb = ShadowArgb(AtlasAlpha(ax, 0U), opacity, colour);
+                row_buf[col] = argb;
+                if (argb != 0U)
+                {
+                    any_nonzero = true;
+                }
+            }
+            if (any_nonzero)
+            {
+                FramebufferBlendRgba(static_cast<u32>(clip_x0), static_cast<u32>(py), span_w, 1U, row_buf, span_w);
+            }
+        }
+    }
 
 } // anonymous namespace
 
@@ -222,6 +317,69 @@ void RenderSoftShadow(i32 x, i32 y, u32 w, u32 h, u32 radius, u8 opacity, u32 co
     PaintHEdge(x, y + static_cast<i32>(h), w, radius, opacity, colour, +1, fb.width, fb.height);
 }
 
+void RenderSoftShadowRounded(i32 x, i32 y, u32 w, u32 h, u32 radius, u8 opacity, u32 colour, u32 corner_radius)
+{
+    if (corner_radius <= 1U)
+    {
+        RenderSoftShadow(x, y, w, h, radius, opacity, colour);
+        return;
+    }
+    if (opacity == 0 || w == 0 || h == 0 || radius == 0 || !FramebufferAvailable())
+    {
+        return;
+    }
+    const auto fb = FramebufferGet();
+    if (fb.width == 0 || fb.height == 0)
+    {
+        return;
+    }
+    if (radius < 4)
+    {
+        radius = 4;
+    }
+    if (radius > 48)
+    {
+        radius = 48;
+    }
+    u32 cr = RoundedCornerClampRadius(w, h, corner_radius);
+    if (cr > 24U)
+    {
+        cr = 24U;
+    }
+    if (cr <= 1U)
+    {
+        RenderSoftShadow(x, y, w, h, radius, opacity, colour);
+        return;
+    }
+
+    const i32 tl_cx = x + static_cast<i32>(cr - 1U);
+    const i32 tl_cy = y + static_cast<i32>(cr - 1U);
+    const i32 tr_cx = x + static_cast<i32>(w - cr);
+    const i32 tr_cy = y + static_cast<i32>(cr - 1U);
+    const i32 bl_cx = x + static_cast<i32>(cr - 1U);
+    const i32 bl_cy = y + static_cast<i32>(h - cr);
+    const i32 br_cx = x + static_cast<i32>(w - cr);
+    const i32 br_cy = y + static_cast<i32>(h - cr);
+
+    PaintRoundedCorner(tl_cx, tl_cy, cr, radius, opacity, colour, -1, -1, fb.width, fb.height);
+    PaintRoundedCorner(tr_cx, tr_cy, cr, radius, opacity, colour, +1, -1, fb.width, fb.height);
+    PaintRoundedCorner(bl_cx, bl_cy, cr, radius, opacity, colour, -1, +1, fb.width, fb.height);
+    PaintRoundedCorner(br_cx, br_cy, cr, radius, opacity, colour, +1, +1, fb.width, fb.height);
+
+    if (h > 2U * cr)
+    {
+        PaintVEdge(x - 1, y + static_cast<i32>(cr), h - 2U * cr, radius, opacity, colour, -1, fb.width, fb.height);
+        PaintVEdge(x + static_cast<i32>(w), y + static_cast<i32>(cr), h - 2U * cr, radius, opacity, colour, +1,
+                   fb.width, fb.height);
+    }
+    if (w > 2U * cr)
+    {
+        PaintHEdge(x + static_cast<i32>(cr), y - 1, w - 2U * cr, radius, opacity, colour, -1, fb.width, fb.height);
+        PaintHEdge(x + static_cast<i32>(cr), y + static_cast<i32>(h), w - 2U * cr, radius, opacity, colour, +1,
+                   fb.width, fb.height);
+    }
+}
+
 void RenderSoftShadowWithStroke(i32 x, i32 y, u32 w, u32 h, u32 radius, u8 opacity, u32 colour, u32 stroke_colour)
 {
     RenderSoftShadowWithRoundStroke(x, y, w, h, radius, opacity, colour, stroke_colour, 0U);
@@ -230,7 +388,7 @@ void RenderSoftShadowWithStroke(i32 x, i32 y, u32 w, u32 h, u32 radius, u8 opaci
 void RenderSoftShadowWithRoundStroke(i32 x, i32 y, u32 w, u32 h, u32 radius, u8 opacity, u32 colour, u32 stroke_colour,
                                      u32 corner_radius)
 {
-    RenderSoftShadow(x, y, w, h, radius, opacity, colour);
+    RenderSoftShadowRounded(x, y, w, h, radius, opacity, colour, corner_radius);
     // 1-pixel stroke at the inner edge of the rect (focus glow).
     // Skipped for off-screen anchors — negative coords can't be cast
     // to u32 for the framebuffer primitives.
@@ -262,7 +420,8 @@ void RenderShadowProfile(i32 x, i32 y, u32 w, u32 h, const ShadowProfile& profil
         static_cast<u8>((static_cast<u32>(profile.opacity) * static_cast<u32>(theme_intensity) + 127U) / 255U);
     if (eff_opacity != 0U)
     {
-        RenderSoftShadow(x, y + profile.offset_y, w, h, profile.radius, eff_opacity, profile.colour);
+        RenderSoftShadowRounded(x, y + profile.offset_y, w, h, profile.radius, eff_opacity, profile.colour,
+                                profile.corner_radius);
     }
     if (stroke_colour == 0U || x < 0 || y < 0)
     {
