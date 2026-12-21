@@ -426,6 +426,10 @@ struct PerCpu
     u32 ctxsw_lock_depth = 0;
     u32 _pad_ctxsw_stack = 0;
 
+    // Balance period this CPU last ran an active-balance pass in
+    // (sched_load_policy.h). Owner CPU only, from its timer tick.
+    u64 balance_period_index = 0;
+
     // Event counts for measurements. See SchedCpuCounters above.
     SchedCpuCounters sched_counters = {};
 

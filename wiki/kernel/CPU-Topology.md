@@ -48,11 +48,11 @@ Three scheduler paths consume `cluster_id`:
    pass-1 fallback's job.
 
 3. **Periodic active load balancing** (`PeriodicBalanceTick`, fired
-   from `OnTimerTick` every `kBalancePeriodTicks` per CPU,
-   phase-shifted by `cpu_id`). Pulls one Ready task from the heaviest
-   same-cluster peer when the imbalance is `≥ kBalanceMargin (4)`.
-   Same-cluster only — see `kernel/sched/sched.cpp` `PickBalanceVictim`
-   for the design rationale.
+   from every CPU's timer tick once per `kBalancePeriodTicks`,
+   phase-shifted by `cpu_id`). Pulls one Ready task from the peer with
+   the highest distance-weighted excess load, `≥ kBalanceMargin (4)`
+   within a NUMA node and proportionally more across nodes — see
+   `kernel/sched/sched.cpp` `PickBalanceVictim`.
 
 4. **SMT-aware placement** (`EffectiveLoad`, consumed by
    `PickClusterPlacement` and `PickBalanceVictim`). Effective load =

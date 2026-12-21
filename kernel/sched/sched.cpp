@@ -57,6 +57,7 @@
 #include "sched/pi_policy.h"
 #include "sched/rt_policy.h"
 #include "sched/sched_b2_policy.h"
+#include "sched/sched_load_policy.h"
 #include "sync/rcu.h"
 #include "time/cyclic.h"
 #include "log/klog.h"
@@ -2922,8 +2923,7 @@ constinit u8 g_sched_power_bias = static_cast<u8>(PowerBias::Performance);
 // slice-4 autonomic actuator (`SchedRequestActiveBalance`). Bit N set =
 // CPU N still owes one out-of-band balance pass. Written from task context
 // (the env engine when it decides the box needs an immediate cross-CPU
-// rebalance); each CPU clears ONLY its own bit at the active-balancer gate
-// in OnTimerTick.
+// rebalance); each CPU clears ONLY its own bit, in BalanceOnTick.
 //
 // Per-CPU broadcast, NOT a single global one-shot: the periodic balancer
 // pulls work TOWARD the ticking CPU from a heavier peer, so a forced pass
@@ -2970,6 +2970,11 @@ bool ConsumeForcedActiveBalance(u32 cpu_id)
         return false; // mask is 32 bits wide (acpi::kMaxCpus)
     }
     const u32 bit = 1u << cpu_id;
+    // Every CPU asks on every tick: look before writing the shared line.
+    if ((__atomic_load_n(&g_sched_force_balance_mask, __ATOMIC_RELAXED) & bit) == 0u)
+    {
+        return false;
+    }
     return (__atomic_fetch_and(&g_sched_force_balance_mask, ~bit, __ATOMIC_RELAXED) & bit) != 0u;
 }
 
@@ -3106,7 +3111,7 @@ Task* BalancePullOnce(cpu::PerCpu* self)
     return victim_task;
 }
 
-// IRQ-context hook fired from `OnTimerTick`. Phase-shifted per CPU
+// IRQ-context pass fired from `BalanceOnTick`. Phase-shifted per CPU
 // so different CPUs don't all race for the same heaviest peer on
 // the same tick. Pulls at most one task per tick — a heavily
 // overloaded peer drains incrementally over multiple periods,
@@ -6050,6 +6055,38 @@ static inline void ChargeTaskCpuTick(Task* cur)
         __atomic_fetch_or(&cur->user_work_pending, kTaskUserWorkTimers, __ATOMIC_RELAXED);
 }
 
+// Active-balance step of the timer tick, run by EVERY CPU: from OnTimerTick on
+// the boot CPU and from OnApTimerTick on the others. The pass pulls work toward
+// the CPU it runs on, so a CPU that never ran it never got help from the
+// balancer, and a forced pass asked of it stayed pending for good.
+//
+// Pulls one Ready task from the heaviest qualifying peer every balance period,
+// or at once when SchedRequestActiveBalance asked for it. The forced bit is
+// consumed on every tick, so it never outlives the tick that sees it, and it
+// does not disturb the period.
+//
+// Cost on most ticks: one division and one shared load. g_sched_lock is taken
+// only when a pass runs (PeriodicBalanceTick), and peers' queues are only
+// try-locked under it, so the order stays g_sched_lock -> g_runq_locks[peer].
+// Context: timer IRQ, IF=0, no scheduler lock held.
+static void BalanceOnTick(u64 now_ticks)
+{
+    cpu::PerCpu* self = cpu::CurrentCpu();
+    // A CPU being parked for S3 has just handed its queue away.
+    if (self == nullptr || arch::SmpApShouldParkForS3())
+    {
+        return;
+    }
+    const u64 period = SchedBalancePeriodTicks();
+    const u64 index = load::BalancePeriodIndex(now_ticks, self->cpu_id, period);
+    const bool forced = ConsumeForcedActiveBalance(self->cpu_id);
+    if (load::BalanceDue(index, self->balance_period_index, forced))
+    {
+        self->balance_period_index = index;
+        PeriodicBalanceTick();
+    }
+}
+
 void OnApTimerTick()
 {
     Task* cur = Current();
@@ -6105,6 +6142,7 @@ void OnApTimerTick()
             (void)AgeRunqueueBandsOn(age_cpu, now_ticks);
         }
     }
+    BalanceOnTick(__atomic_load_n(&g_tick_now, __ATOMIC_RELAXED));
     // Request preemption on this CPU. The whole point of the AP tick:
     // tasks here are now time-sliced instead of running until they
     // block. The IRQ dispatcher's post-EOI check calls Schedule().
@@ -6321,37 +6359,7 @@ void OnTimerTick(u64 now_ticks)
         SetNeedResched();
     }
 
-    // Periodic active load balancer. Runs every `kBalancePeriodTicks`
-    // on each CPU, phase-shifted by `cpu_id` so different CPUs don't
-    // all converge on the same heaviest peer in the same tick. Pulls
-    // one Ready task from the heaviest same-cluster peer when the
-    // local CPU is light by `kBalanceMargin` or more. See the comment
-    // block above `PickBalanceVictim` for the design rationale.
-    //
-    // Cost in the common case: one load (CurrentCpu), one modulo,
-    // one branch. Spinlock + cross-CPU walk only on the firing tick.
-    {
-        cpu::PerCpu* tick_cpu = cpu::CurrentCpu();
-        if (tick_cpu != nullptr)
-        {
-            const u64 phase = static_cast<u64>(tick_cpu->cpu_id);
-            // Effective period stretches under PowerSave (one byte
-            // read + branch; no function call on the hot path).
-            const u64 period = (g_sched_power_bias == static_cast<u8>(PowerBias::PowerSave))
-                                   ? (kBalancePeriodTicks * kPowerSaveBalanceFactor)
-                                   : kBalancePeriodTicks;
-            // Consume THIS CPU's autonomic one-shot every tick
-            // (unconditional read+clear so it never sits armed past the
-            // tick that sees it). A forced pass ADDS an out-of-band balance
-            // on top of the normal cadence — it never changes the period
-            // phase, so the next scheduled pass still lands on time.
-            const bool forced = ConsumeForcedActiveBalance(static_cast<u32>(tick_cpu->cpu_id));
-            if (forced || (now_ticks + phase) % period == 0)
-            {
-                PeriodicBalanceTick();
-            }
-        }
-    }
+    BalanceOnTick(now_ticks);
 
     // Loadavg sample: once every 5 seconds, walk every CPU's
     // Normal runqueue counting nodes (plus the running task if

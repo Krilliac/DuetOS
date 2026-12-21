@@ -257,18 +257,25 @@ IDs are assigned at boot.
 
 **Periodic active balancing**: covers the case neither wake
 placement nor work-stealing can — two CPUs both busy with
-long-running tasks, neither going idle, no new wake events. Fired
-from `OnTimerTick` every `kBalancePeriodTicks` (8 ticks ≈ 80 ms at
-100 Hz), phase-shifted by `cpu_id` so different CPUs balance on
-different ticks. Migrates one Ready task from the heaviest
-same-cluster peer when `peer.runq_normal_len ≥ self.runq_normal_len
-+ kBalanceMargin` (margin = 4). After one migration the delta drops
-to 2, which equals `kClusterPlacementMargin` — the wake-side floor
-— so the system settles without oscillation.
+long-running tasks, neither going idle, no new wake events. Every CPU
+runs the pass from its own timer tick (`BalanceOnTick`, called by
+`OnTimerTick` on the boot CPU and by `OnApTimerTick` on the others),
+once per `kBalancePeriodTicks` (8 ticks ≈ 80 ms at 100 Hz), with the
+period shifted by `cpu_id` so CPUs balance on different ticks. The
+pass pulls toward the CPU that runs it, so a CPU without a tick pass
+gets no help from the balancer. `sched_load_policy.h` compares period
+numbers instead of testing for one exact tick, because an AP samples
+the boot CPU's tick count and may see a value twice or miss one. A
+pass asked for by `SchedRequestActiveBalance` runs at the CPU's next
+tick and leaves the period alone.
 
-Cross-cluster active migration is intentionally absent: the cache
-penalty for crossing a NUMA / package boundary dwarfs the imbalance
-cost. Cross-cluster idle peers are handled by work-stealing's pass 1.
+The pass migrates one Ready task from the peer with the highest
+distance-weighted excess load, if that excess reaches
+`TopologyBalanceMarginForDistance(kBalanceMargin, distance)`: 4 within
+a NUMA node, more for a remote node, so work crosses nodes only when
+the imbalance pays for remote memory. After one migration the delta
+drops to 2, which equals `kClusterPlacementMargin` — the wake-side
+floor — so the system settles without oscillation.
 
 **Hard CPU affinity**: each `Task` carries a `u32 affinity_mask`
 (bit `1u << cpu_id` = allowed). The default is the `kAffinityAll`
@@ -327,7 +334,10 @@ real hardware.
 
 Boot self-tests (Phase::Userland): `sched-loadbalance-selftest`
 verifies the balancer decision function — same-cluster scoping, margin
-threshold, UP short-circuit. `smt-placement-selftest` verifies the
+threshold, UP short-circuit. `sched-apbalance-selftest` runs real tasks
+on two APs: every CPU must run a periodic pass and consume a forced one,
+and a busy AP must pull a task from a busier peer. The pure decisions
+are tabled in `tests/host/test_sched_load_policy.cpp`. `smt-placement-selftest` verifies the
 `EffectiveLoad` sibling penalty, that `PickClusterPlacement` prefers a
 fully-idle physical core over an SMT sibling of a busy core, the
 non-SMT identity, and the one-`smt_primary`-per-`core_group`
