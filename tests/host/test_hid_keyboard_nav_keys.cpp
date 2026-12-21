@@ -42,9 +42,9 @@ struct NavKey
 };
 
 const NavKey kNavKeys[] = {
-    {0x49, kKeyInsert, "Insert"},    {0x4A, kKeyHome, "Home"},         {0x4B, kKeyPageUp, "PageUp"},
-    {0x4C, kKeyDelete, "Delete"},    {0x4D, kKeyEnd, "End"},           {0x4E, kKeyPageDown, "PageDown"},
-    {0x4F, kKeyArrowRight, "Right"}, {0x50, kKeyArrowLeft, "Left"},    {0x51, kKeyArrowDown, "Down"},
+    {0x49, kKeyInsert, "Insert"},    {0x4A, kKeyHome, "Home"},      {0x4B, kKeyPageUp, "PageUp"},
+    {0x4C, kKeyDelete, "Delete"},    {0x4D, kKeyEnd, "End"},        {0x4E, kKeyPageDown, "PageDown"},
+    {0x4F, kKeyArrowRight, "Right"}, {0x50, kKeyArrowLeft, "Left"}, {0x51, kKeyArrowDown, "Down"},
     {0x52, kKeyArrowUp, "Up"},
 };
 
