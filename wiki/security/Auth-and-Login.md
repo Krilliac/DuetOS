@@ -211,8 +211,10 @@ are gone:
   point), a `[W]` line says so, and the login screen marks it
   `WEAK RNG`. The forced change replaces it at first login.
 - **guest** — still exists (RBAC binds it to the `guest` role), but is
-  seeded with a random 48-character password nobody is told, so it is
-  disabled. `guest` with an empty password is refused.
+  seeded disabled: its record has a random salt and a random tag, so no
+  password matches it (`guest` with an empty password is refused). A
+  refusal costs a full derivation like any other; seeding it costs none
+  (`tests/host/test_auth_guest_record.cpp`).
 - **Boot self-test window** — debug builds (`DUETOS_BOOT_SELFTESTS`) seed
   admin with `kAuthBootSelfTestPassword` so the boot self-tests
   (`AuthSelfTest`, `BrokerSelfTest`, `AuthBruteForceProbe`) can log in.
@@ -230,8 +232,8 @@ are gone:
   window, and the self-tests print `SKIP` instead of failing. Release
   builds never install the credential. Pinned by
   `tests/host/test_w2g_auth_window.cpp`.
-- **Restored stores** — a passwordless `guest` from an older build is given
-  a random password on adoption (disabled), with a `[W]` line.
+- **Restored stores** — a passwordless `guest` from an older build is
+  disabled the same way on adoption, with a `[W]` line.
 - **Tooling** — host harnesses (`tools/security/attack_from_gui.py`,
   `tools/test/live-os-ux-and-security-suite.py --run-purple`) read the
   `[auth] first-boot admin one-time password:` line from the serial log.
