@@ -54,9 +54,19 @@ SMP="${DUETOS_SMP:-4}"
 NET_MAC="52:54:00:d0:e7:05" # virtio-net MAC the kernel must read back
 # Device SPIs are routed to the last CPU: the virtio-blk IRQ must land there.
 IRQ_CPU_MASK="$(printf '0x%016x' $((1 << (SMP - 1))))"
+# virtio-net SPI is routed to CPU (SMP - 2) when SMP > 2, else CPU 0.
+NET_IRQ_CPU=$((SMP > 2 ? SMP - 2 : 0))
+NET_IRQ_MASK="$(printf '0x%016x' $((1 << NET_IRQ_CPU)))"
 # The virtio-pci rng queue interrupt is routed to CPU 1 (CPU 0 if alone).
 PCI_IRQ_CPU=$((SMP > 1 ? 1 : 0))
 PCI_IRQ_MASK="$(printf '0x%016x' $((1 << PCI_IRQ_CPU)))"
+# QEMU `virt` omits `enable-method = "psci"` from /cpus/cpu@0 at -smp 1, so
+# smp.cpp stays uniprocessor and logs that line instead of "[smp] N CPUs online".
+if [ "${SMP}" -eq 1 ]; then
+    SMP_ONLINE_LINE="[smp] no PSCI enable-method for every CPU; staying uniprocessor"
+else
+    SMP_ONLINE_LINE="[smp] ${SMP} CPUs online"
+fi
 # QEMU virt has a GICv2m MSI frame with GICv2 and an ITS with GICv3, so the
 # rng interrupt is MSI-X either way: an SPI through GICv2m, or an LPI the
 # kernel maps through the ITS (MAPD/MAPTI/INV/SYNC) on GICv3. The rng
@@ -80,7 +90,8 @@ HEADROOM_MB=$((VM_MEM_MB + 512))
 LOG_DIR="${BUILD_DIR}/smoke"
 LOG="${LOG_DIR}/qemu-aarch64-serial.log"
 
-# Markers (keep in exact boot order with kernel/arch/aarch64/hw/main.cpp).
+# Markers (diagnostic boot order matching kernel/arch/aarch64/hw/main.cpp;
+# each grep below searches the full serial log).
 NEEDLES=(
     "DuetOS aarch64 kernel - QEMU virt bring-up tier"
     "[boot] entered at EL"
@@ -99,7 +110,7 @@ NEEDLES=(
     "[spinlock] selftest PASS: 0 ticks during a 30 ms IRQ-masked hold"
     "[heap] selftest PASS: 512 allocs over 8 size classes"
     "[timer] timer ticks: "
-    "[smp] ${SMP} CPUs online"
+    "${SMP_ONLINE_LINE}"
     "[sched] "
     " preemptions, "
     " switches on ${SMP} CPU(s)"
@@ -154,6 +165,8 @@ NEEDLES+=(
     "[virtio-net] DHCP ACK: leased 10.0.2.15 from server 10.0.2.2 (mask 255.255.255.0, router 10.0.2.2, dns 10.0.2.3"
     "IPv4 header checksum verified, UDP checksum verified"
     "[virtio-net] ICMP echo reply from 10.0.2.2: 32-byte payload intact"
+    "[virtio-net] IRQ-driven traffic PASS: "
+    "IRQs on CPU mask ${NET_IRQ_MASK}, 0 timeouts"
     "[pci] 00:00.0 1b36:0008 class "
     " virtio-pci rng (1af4:1044): caps common@BAR"
     "[virtio-pci] rng virtqueue PASS: 2 x 64-byte entropy requests completed by interrupt ${PCI_IRQ_PATH}, routed to CPU ${PCI_IRQ_CPU}; 2 IRQs on CPU mask ${PCI_IRQ_MASK}, buffers differ"

@@ -125,8 +125,9 @@ struct Virtq
 };
 
 // One driver instance. The IRQ handler (any CPU the SPI is routed to)
-// only acknowledges, counts and wakes `waiter`; ring state is touched by
-// the waiting thread alone.
+// acknowledges, counts, wakes `waiter`, and (for virtio-blk) snapshots
+// q[0]'s read-only device used->idx before acking; all ring writes and
+// descriptor/avail ownership stay on the waiting thread alone.
 struct Device
 {
     Transport t;
@@ -135,7 +136,8 @@ struct Device
     u64 irqs;
     u32 irq_cpu_mask;
     u32 timeouts;
-    u16 irq_used_idx; // q[0] used->idx observed by the last used-buffer IRQ
+    u16 irq_used_idx;   // q[0] used->idx observed by the last blk used-buffer IRQ
+    bool ring_poisoned; // set if a timed-out request left descriptors owned by the device
 };
 
 u32 R32(const Transport& t, u32 off)
@@ -174,20 +176,29 @@ void OnVirtioIrq(void* ctx, u32 /*intid*/)
 {
     auto* d = static_cast<Device*>(ctx);
     const u32 st = R32(d->t, reg::kInterruptStatus);
-    W32(d->t, reg::kInterruptAck, st);
     // VIRTIO 1.2 §4.2.2: bit 0 is Used Buffer Notification; bit 1 is
     // Configuration Change Notification. Only used-buffer interrupts count as
     // completion IRQs (config-change interrupts must not satisfy completion
-    // waits). Record q[0]'s used->idx alongside the IRQ count so a delayed IRQ
-    // from an earlier multi-completion batch cannot satisfy a subsequent batch
-    // before the ring advances past the new batch's starting index.
+    // waits). For virtio-blk, sample q[0]'s used->idx BEFORE writing
+    // InterruptAck (the device published used->idx before asserting bit 0):
+    // if a late write-batch ISR then stalls after InterruptAck while a
+    // subsequent read batch submits and completes on a dropped read IRQ,
+    // publishing the pre-ack snapshot cannot attribute the old IRQ to the new
+    // batch.
+    u16 seen = 0;
+    const bool sample_blk_used = (st & 1u) != 0u && d->t.device_id == kDevBlk && d->q[0].used != nullptr;
+    if (sample_blk_used)
+    {
+        DcacheInvalidateRange(d->q[0].used, 4);
+        seen = *reinterpret_cast<const volatile u16*>(d->q[0].used + 2);
+        DsbSy();
+    }
+    W32(d->t, reg::kInterruptAck, st);
     if ((st & 1u) != 0u)
     {
         __atomic_fetch_or(&d->irq_cpu_mask, 1u << ThisCpu()->index, __ATOMIC_RELAXED);
-        if (d->q[0].used != nullptr)
+        if (sample_blk_used)
         {
-            DcacheInvalidateRange(d->q[0].used, 4);
-            const u16 seen = *reinterpret_cast<const volatile u16*>(d->q[0].used + 2);
             __atomic_store_n(&d->irq_used_idx, seen, __ATOMIC_RELEASE);
         }
         __atomic_fetch_add(&d->irqs, 1u, __ATOMIC_RELEASE);
@@ -327,19 +338,34 @@ void Notify(const Device& d, const Virtq& q)
     W32(d.t, reg::kQueueNotify, q.index);
 }
 
+inline void VirtioDmaReadBarrier()
+{
+#if defined(__aarch64__)
+    // Full-system DMA read barrier (stronger than dma_rmb / dmb oshld):
+    // order observing used->idx before invalidating/loading UsedElem entries.
+    asm volatile("dmb ld" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+}
+
 u16 UsedIdx(const Virtq& q)
 {
-    DcacheInvalidateRange(q.used, 4 + sizeof(VirtqUsedElem) * kQueueSize);
+    // Invalidate only the 4-byte used-ring header before reading used->idx;
+    // UsedElem lines are invalidated strictly AFTER observing used->idx and
+    // issuing VirtioDmaReadBarrier() (in UsedElem) so a speculative fill of a
+    // UsedElem cache line before device publication cannot survive on
+    // non-coherent DMA hardware.
+    DcacheInvalidateRange(q.used, 4);
     const u16 idx = *reinterpret_cast<const volatile u16*>(q.used + 2);
-    // Full-system DMA read barrier (stronger than dma_rmb / dmb oshld):
-    // order observing used->idx before loading UsedElem entries.
-    asm volatile("dmb ld" ::: "memory");
+    VirtioDmaReadBarrier();
     return idx;
 }
 
 VirtqUsedElem UsedElem(const Virtq& q, u16 slot)
 {
     const auto* e = reinterpret_cast<const volatile VirtqUsedElem*>(q.used + 4) + (slot % kQueueSize);
+    DcacheInvalidateRange(e, sizeof(VirtqUsedElem));
     return VirtqUsedElem{e->id, e->len};
 }
 
@@ -412,7 +438,7 @@ BlkBatchStats BlkBatch(BlkIo* ios, u32 n)
     mm::PhysAddr ctl[kBlkMaxInFlight] = {};
     mm::PhysAddr dat[kBlkMaxInFlight] = {};
     bool done[kBlkMaxInFlight] = {};
-    if (n == 0 || n > kBlkMaxInFlight)
+    if (n == 0 || n > kBlkMaxInFlight || g_blk.ring_poisoned)
     {
         return st;
     }
@@ -511,10 +537,16 @@ BlkBatchStats BlkBatch(BlkIo* ios, u32 n)
         // completion IRQ observed after the ring advanced past start_used
         // (mirrors pci.cpp RngVirtqueueTest: under TCG the used ring can become
         // visible on CPU 0 before CPU N-1's SPI handler runs and publishes
-        // irq_cpu_mask/irqs, while associating irq_used_idx prevents a delayed
-        // IRQ from an earlier multi-completion batch from satisfying this one).
-        while (!BlkBatchIrqObserved(irqs0, start_used))
+        // irq_cpu_mask/irqs, while pre-ack irq_used_idx prevents a delayed IRQ
+        // from an earlier batch from satisfying this one).
+        bool irq_observed = false;
+        for (;;)
         {
+            if (BlkBatchIrqObserved(irqs0, start_used))
+            {
+                irq_observed = true;
+                break;
+            }
             const u64 now = TimerTicks();
             if (now >= deadline)
             {
@@ -523,7 +555,13 @@ BlkBatchStats BlkBatch(BlkIo* ios, u32 n)
             }
             (void)BlockTimeout(deadline - now);
         }
-        st.irq_seen = BlkBatchIrqObserved(irqs0, start_used);
+        st.irq_seen = irq_observed;
+    }
+    else
+    {
+        // VIRTIO 1.2 §3.3: timed-out descriptors remain device-owned until a
+        // full device reset; poison the ring so no subsequent call reuses them.
+        g_blk.ring_poisoned = true;
     }
     __atomic_store_n(&g_blk.waiter, static_cast<Thread*>(nullptr), __ATOMIC_RELEASE);
 
@@ -630,6 +668,13 @@ bool ProbeBlk(const Transport& t)
         ConsoleWriteHex(__atomic_load_n(&g_blk.irq_cpu_mask, __ATOMIC_RELAXED));
         ConsoleWrite(")\n");
     }
+    if (g_blk.ring_poisoned || g_blk.timeouts != 0)
+    {
+        // Bail early on timeout rather than reusing descriptors the device may
+        // still own (VIRTIO 1.2 §3.3); reset the device to quiesce DMA.
+        W32(g_blk.t, reg::kStatus, 0);
+        return false;
+    }
 
     // 2. Write 8 sectors at LBA 8, read them back; 3. read LBA 0-7 in one
     // request.
@@ -641,17 +686,19 @@ bool ProbeBlk(const Transport& t)
         wbuf[i] = static_cast<u8>((i / kSectorBytes + kLba) * 31u + i * 7u);
     }
     const u8 wst = BlkRequest(kBlkTypeOut, kLba, kBlkMaxSectors, wbuf);
-    const u8 rst = BlkRequest(kBlkTypeIn, kLba, kBlkMaxSectors, rbuf);
+    const u8 rst =
+        (g_blk.ring_poisoned || g_blk.timeouts != 0) ? 0xFFu : BlkRequest(kBlkTypeIn, kLba, kBlkMaxSectors, rbuf);
     bool match = wst == kBlkStatusOk && rst == kBlkStatusOk;
     for (u64 i = 0; match && i < sizeof(wbuf); ++i)
     {
         match = rbuf[i] == wbuf[i];
     }
     const u32 crc = util::Crc32(rbuf, sizeof(rbuf));
-    const u8 mst = BlkRequest(kBlkTypeIn, 0, kBlkMaxSectors, rbuf);
+    const u8 mst =
+        (g_blk.ring_poisoned || g_blk.timeouts != 0) ? 0xFFu : BlkRequest(kBlkTypeIn, 0, kBlkMaxSectors, rbuf);
     const bool multi_ok = mst == kBlkStatusOk && Sector0Ok(rbuf);
     const u64 irqs = __atomic_load_n(&g_blk.irqs, __ATOMIC_ACQUIRE);
-    const bool ok = ok0 && match && multi_ok && g_blk.timeouts == 0 && irqs >= g_blk_requests;
+    const bool ok = ok0 && match && multi_ok && g_blk.timeouts == 0 && !g_blk.ring_poisoned && irqs >= g_blk_requests;
     {
         arch::SerialLineGuard line;
         ConsoleWrite(ok ? "[virtio-blk] IRQ-driven multi-sector PASS: "
@@ -674,6 +721,11 @@ bool ProbeBlk(const Transport& t)
         ConsoleWriteDec(g_blk.timeouts);
         ConsoleWrite(" timeouts\n");
     }
+    if (g_blk.ring_poisoned || g_blk.timeouts != 0)
+    {
+        W32(g_blk.t, reg::kStatus, 0);
+        return false;
+    }
 
     // 4. Queue depth: kQd 8-sector writes in flight together (published
     // before one notify), then the same LBAs read back as kQd reads in
@@ -695,14 +747,22 @@ bool ProbeBlk(const Transport& t)
         ios[k] = BlkIo{kBlkTypeOut, lba, kBlkMaxSectors, qw[k], 0xFF};
     }
     const BlkBatchStats ws = BlkBatch(ios, kQd);
-    bool qd_ok = ws.completed == kQd && ws.irq_seen;
-    for (u32 k = 0; k < kQd; ++k)
+    bool qd_ok = ws.completed == kQd && ws.irq_seen && !g_blk.ring_poisoned && g_blk.timeouts == 0;
+    BlkBatchStats rs{};
+    if (qd_ok)
     {
-        qd_ok = qd_ok && ios[k].status == kBlkStatusOk;
-        ios[k] = BlkIo{kBlkTypeIn, kQdLba + k * kBlkMaxSectors, kBlkMaxSectors, qr[k], 0xFF};
+        for (u32 k = 0; k < kQd; ++k)
+        {
+            qd_ok = qd_ok && ios[k].status == kBlkStatusOk;
+            ios[k] = BlkIo{kBlkTypeIn, kQdLba + k * kBlkMaxSectors, kBlkMaxSectors, qr[k], 0xFF};
+        }
+        rs = BlkBatch(ios, kQd);
+        qd_ok = qd_ok && rs.completed == kQd && rs.irq_seen && !g_blk.ring_poisoned && g_blk.timeouts == 0;
     }
-    const BlkBatchStats rs = BlkBatch(ios, kQd);
-    qd_ok = qd_ok && rs.completed == kQd && rs.irq_seen && g_blk.timeouts == 0;
+    if (g_blk.ring_poisoned)
+    {
+        W32(g_blk.t, reg::kStatus, 0);
+    }
     for (u32 k = 0; k < kQd; ++k)
     {
         qd_ok = qd_ok && ios[k].status == kBlkStatusOk;
@@ -1402,8 +1462,41 @@ bool ProbeNet(const Transport& t)
             ConsoleWrite(" RX frames total)\n");
         }
     }
+    if (got && dhcp_ok && echo_ok)
+    {
+        // Wait boundedly for at least one used-buffer IRQ to be observed
+        // before detaching `waiter` (guards against a TCG race where rings
+        // become visible on CPU 0 before `net_cpu`'s SPI handler finishes,
+        // while still failing if virtio-net IRQs were dropped and WaitUsed
+        // only succeeded via polling timeout).
+        const u64 irq_deadline = TimerTicks() + kArpTimeoutTicks;
+        while (__atomic_load_n(&g_net.irqs, __ATOMIC_ACQUIRE) == 0)
+        {
+            const u64 now = TimerTicks();
+            if (now >= irq_deadline)
+            {
+                ++g_net.timeouts;
+                break;
+            }
+            (void)BlockTimeout(irq_deadline - now);
+        }
+    }
     __atomic_store_n(&g_net.waiter, static_cast<Thread*>(nullptr), __ATOMIC_RELEASE);
-    return got && dhcp_ok && echo_ok;
+    const u64 net_irqs = __atomic_load_n(&g_net.irqs, __ATOMIC_ACQUIRE);
+    const u32 net_irq_mask = __atomic_load_n(&g_net.irq_cpu_mask, __ATOMIC_RELAXED);
+    const bool net_ok =
+        got && dhcp_ok && echo_ok && net_irqs > 0 && g_net.timeouts == 0 && (net_irq_mask & (1u << net_cpu)) != 0u;
+    {
+        arch::SerialLineGuard line;
+        ConsoleWrite(net_ok ? "[virtio-net] IRQ-driven traffic PASS: " : "[virtio-net] IRQ-driven traffic FAIL: ");
+        ConsoleWriteDec(net_irqs);
+        ConsoleWrite(" IRQs on CPU mask ");
+        ConsoleWriteHex(net_irq_mask);
+        ConsoleWrite(", ");
+        ConsoleWriteDec(g_net.timeouts);
+        ConsoleWrite(" timeouts\n");
+    }
+    return net_ok;
 }
 
 } // namespace

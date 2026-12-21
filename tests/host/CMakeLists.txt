@@ -9296,6 +9296,43 @@ host_kernel_function(runtime_checker_ram_bootsector diag/runtime_checker.cpp "vo
 host_kernel_function(runtime_checker_ram_bootsector diag/runtime_checker.cpp "void RebaselineInstallGrantSectorsLocked" rdbs_rebaseline_install_grant_sectors_locked)
 host_kernel_function(runtime_checker_ram_bootsector diag/runtime_checker.cpp "bool CheckBootSectors" rdbs_check_boot_sectors)
 
+# FL-bootsector-slot-reuse-followup: deterministic pre/post-metadata generation
+# re-check in CaptureMissingDiskBaselines + 4096B g_attack_scratch / 512B target
+# selection in attack_sim.cpp (verbatim extracted functions).
+add_host_test(diag_bootsector_followup)
+target_compile_definitions(test_diag_bootsector_followup PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(diag_bootsector_followup diag/runtime_checker.cpp "u64 HashSector" dbf_hash_sector)
+host_kernel_function(diag_bootsector_followup diag/runtime_checker.cpp "void CaptureMissingDiskBaselines" dbf_capture_missing_disk_baselines)
+fuvm_extract_span(
+    diag_bootsector_followup
+    security/attack_sim.cpp
+    "alignas(16) constinit u8 g_attack_scratch["
+    "] = {};"
+    dbf_attack_scratch
+)
+fuvm_extract_span(
+    diag_bootsector_followup
+    security/attack_sim.cpp
+    "constinit u32 g_boot_dev = 0xFFFFFFFFu;"
+    "    if (saved_mode == drivers::storage::WriteGuardMode::Deny)\n        drivers::storage::BlockWriteGuardSetMode(drivers::storage::WriteGuardMode::Deny);\n}"
+    dbf_attack_bootsector_block
+)
+
+# FL-aarch64-virtio-followups: verbatim OnVirtioIrq pre-ack used->idx snapshot,
+# non-coherent UsedElem post-barrier invalidation order, and BlkBatch post-timeout
+# ring poisoning (uses GCC/Clang __atomic_* builtins, so keep under NOT MSVC).
+if(NOT MSVC)
+add_host_test(aarch64_virtio_followup)
+target_compile_definitions(test_aarch64_virtio_followup PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(aarch64_virtio_followup arch/aarch64/hw/virtio.cpp "void OnVirtioIrq" a64v_on_virtio_irq)
+host_kernel_function(aarch64_virtio_followup arch/aarch64/hw/virtio.cpp "u16 UsedIdx" a64v_used_idx)
+host_kernel_function(aarch64_virtio_followup arch/aarch64/hw/virtio.cpp "VirtqUsedElem UsedElem" a64v_used_elem)
+host_kernel_function(aarch64_virtio_followup arch/aarch64/hw/virtio.cpp "bool WaitUsed" a64v_wait_used)
+host_kernel_function(aarch64_virtio_followup arch/aarch64/hw/virtio.cpp "bool BlkBatchIrqObserved" a64v_blk_batch_irq_observed)
+host_kernel_function(aarch64_virtio_followup arch/aarch64/hw/virtio.cpp "BlkBatchStats BlkBatch" a64v_blk_batch)
+host_kernel_function(aarch64_virtio_followup arch/aarch64/hw/virtio.cpp "u8 BlkRequest" a64v_blk_request)
+endif()
+
 # PR #503 workpool UBSan regression: TryPushToLane/TryPopFromLane hold lane.lock across
 # p->inner count_total updates so a woken worker cannot underflow count_total (0 -> UINT64_MAX).
 # Production workpool.cpp uses GCC/Clang __atomic_fetch_add, so keep this target under NOT MSVC.
