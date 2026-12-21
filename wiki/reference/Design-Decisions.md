@@ -18960,3 +18960,18 @@ Rejected:
 - Keeping the H:4 `0x04` prefix inside `hci_rust`: forced `hci.cpp` to duplicate event parsing because `btusb` and `BtUartHciLink` both deliver transport-stripped event buffers.
 - Leaving `BtUartHciLink` without shared PB START+CONT ACL reassembly: fragmented LE L2CAP PDUs (SMP Public Key, GATT Read Blob) over UART would misroute differently from `btusb`.
 - Registering a stubbed `ath9k_htc` `WirelessDevice` whose `Up` op returns `Unsupported`: would advertise a non-functional interface instead of tracking the HTC/WMI slice honestly in the Roadmap.
+
+### HTTP client framing and socket timeouts (2026-12-21, a-win32-net DP-03)
+
+- `winhttp.dll` and `wininet.dll` share one response-head parser and body decoder
+  (`userland/libs/common/duet_http_framing.h`). A connection that ends before the declared
+  `Content-Length` or the last chunk is an error, never a short success.
+- `SO_RCVTIMEO` / `SO_SNDTIMEO` are socket-layer state (`SocketSetRecvTimeout` / `SocketSetSendTimeout`),
+  set through `kSockOpSetOpt` in milliseconds; an expired wait returns `-ETIMEDOUT`. Connect and resolve
+  keep their fixed kernel limits.
+- WinINet starts with 30 s send and receive timeouts, the value WinHTTP documents.
+
+Rejected:
+- Per-DLL framing code: WinINet's chunk decoder and WinHTTP's single-read header scan had already drifted apart.
+- A user-mode poll loop for timeouts: it would leave `ws2_32` callers, which share the kernel socket, unbounded.
+- Infinite WinINet defaults: a silent server would hang every program that sets no timeout.

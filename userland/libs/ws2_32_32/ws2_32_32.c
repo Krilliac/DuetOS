@@ -184,24 +184,40 @@ __declspec(dllexport) INT __stdcall shutdown(SOCKET s, INT how)
     return rv < 0 ? SOCKET_ERROR : 0;
 }
 
+/* The options the kernel maps, as in the x64 ws2_32: SO_KEEPALIVE, SO_REUSEADDR, SO_SNDTIMEO, SO_RCVTIMEO at
+ * SOL_SOCKET and TCP_NODELAY at IPPROTO_TCP. Anything else is accepted and ignored. */
+static int ws2_opt_is_mapped(INT lvl, INT opt)
+{
+    if (lvl == 0xFFFF)
+        return opt == 0x0008 || opt == 0x0004 || opt == 0x1005 || opt == 0x1006;
+    return lvl == 6 && opt == 0x0001;
+}
+
 __declspec(dllexport) INT __stdcall setsockopt(SOCKET s, INT lvl, INT opt, const void* v, INT vl)
 {
-    (void)s;
-    (void)lvl;
-    (void)opt;
-    (void)v;
-    (void)vl;
-    return 0; /* accept-and-ignore */
+    if (!ws2_opt_is_mapped(lvl, opt))
+        return 0;
+    if (v == 0 || vl < 1)
+        return SOCKET_ERROR;
+    const INT val = (vl >= (INT)sizeof(INT)) ? *(const INT*)v : (INT)(*(const unsigned char*)v);
+    return ws2op5(19 /* kSockOpSetOpt */, (int)s, lvl, opt, val, 0) < 0 ? SOCKET_ERROR : 0;
 }
 
 __declspec(dllexport) INT __stdcall getsockopt(SOCKET s, INT lvl, INT opt, void* v, INT* vl)
 {
-    (void)s;
-    (void)lvl;
-    (void)opt;
-    (void)v;
-    if (vl)
-        *vl = 0;
+    if (!ws2_opt_is_mapped(lvl, opt))
+    {
+        if (vl)
+            *vl = 0;
+        return 0;
+    }
+    if (v == 0 || vl == 0 || *vl < (INT)sizeof(INT))
+        return SOCKET_ERROR;
+    const int rv = ws2op5(20 /* kSockOpGetOpt */, (int)s, lvl, opt, 0, 0);
+    if (rv < 0)
+        return SOCKET_ERROR;
+    *(INT*)v = rv;
+    *vl = (INT)sizeof(INT);
     return 0;
 }
 

@@ -200,13 +200,14 @@ struct Socket
     i32 loopback_pending_accept_idx;
 
     // Receive timeout (SO_RCVTIMEO-style), in scheduler ticks. 0 = block
-    // forever (POSIX default). When non-zero, a blocking stream recv that
-    // would otherwise wait indefinitely for a silent-but-established peer
-    // gives up after this many ticks and returns -ETIMEDOUT, so a caller
-    // (e.g. the browser fetch worker) can't hang the system on a stalled
-    // connection. Set via SocketSetRecvTimeout; honoured by
-    // SocketRecvStream's would-block wait.
+    // forever (POSIX default). When non-zero, a blocking recv that would
+    // otherwise wait indefinitely for a silent peer gives up after this many
+    // ticks and returns -ETIMEDOUT, so a caller (e.g. the browser fetch
+    // worker) can't hang the system on a stalled connection. Set via
+    // SocketSetRecvTimeout; honoured by the stream and datagram recv waits.
     u64 recv_timeout_ticks;
+    // SO_SNDTIMEO-style twin, honoured by SocketSendStream.
+    u64 send_timeout_ticks;
 
     // Blocking primitives — readers wait on this when the queue /
     // TCP state isn't ready; writers / RX paths wake it.
@@ -501,10 +502,18 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap);
 
 /// Set a receive timeout (SO_RCVTIMEO-style) on a socket, in scheduler
 /// ticks. 0 (the default) blocks forever. A non-zero value bounds how
-/// long a blocking stream recv waits for an established-but-silent peer
-/// before returning -ETIMEDOUT, so a network client cannot hang
-/// indefinitely on a stalled connection. No-op on an invalid index.
+/// long a blocking recv waits for a silent peer before returning
+/// -ETIMEDOUT, so a network client cannot hang indefinitely on a stalled
+/// connection. No-op on an invalid index.
 void SocketSetRecvTimeout(u32 idx, u64 ticks);
+
+/// The SO_SNDTIMEO twin: bounds how long a blocking stream send waits for
+/// buffer room. 0 (the default) blocks forever.
+void SocketSetSendTimeout(u32 idx, u64 ticks);
+
+/// Current timeouts in ticks; 0 = none or an invalid index.
+u64 SocketGetRecvTimeout(u32 idx);
+u64 SocketGetSendTimeout(u32 idx);
 
 /// shutdown(2) half-close. how: 0 = SHUT_RD, 1 = SHUT_WR, 2 = SHUT_RDWR.
 bool SocketShutdown(u32 idx, u32 how);

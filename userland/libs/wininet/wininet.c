@@ -38,12 +38,15 @@ typedef unsigned short USHORT;
 typedef unsigned short wchar_t16;
 typedef void* HANDLE;
 
+#include "../common/duet_http_framing.h"
+
 #define INVALID_SOCKET (~(SOCKET)0)
 
 #define WININET_HANDLE_MAGIC 0x4000u
 #define WININET_KIND_SESSION 1
 #define WININET_KIND_CONNECT 2
 #define WININET_KIND_REQUEST 3
+#define WININET_KIND_CLAIMED (-1) /* slot taken, not yet published */
 
 #define WS_SYSCALL_NO 153
 #define WSOP_CREATE 1
@@ -57,6 +60,8 @@ typedef void* HANDLE;
 #define WININET_HEADERS_NUL_TERMINATED 0xFFFFFFFFu /* (DWORD)-1L header length */
 
 #define WININET_ERROR_INVALID_HANDLE 6u
+#define WININET_ERROR_INVALID_PARAMETER 87u
+#define WININET_ERROR_TIMEOUT 12002u
 #define WININET_ERROR_CALL_NOT_IMPLEMENTED 120u
 #define WININET_ERROR_INSUFFICIENT_BUFFER 122u
 #define WININET_ERROR_NAME_NOT_RESOLVED 12007u
@@ -64,6 +69,21 @@ typedef void* HANDLE;
 #define WININET_ERROR_CONNECTION_ABORTED 12030u
 #define WININET_ERROR_HTTP_INVALID_SERVER_RESPONSE 12152u
 #define WININET_ERROR_SECURITY_CHANNEL_ERROR 12157u
+
+#define INTERNET_OPTION_SEND_TIMEOUT 5u
+#define INTERNET_OPTION_RECEIVE_TIMEOUT 6u
+
+/* Initial socket timeouts, so a silent server cannot hang a program that
+ * set none. DuetOS choice: the same 30 s WinHTTP documents. */
+#define WININET_DEFAULT_TIMEOUT_MS 30000
+
+/* Winsock setsockopt constants and kernel errno values. */
+#define WININET_SOL_SOCKET 0xFFFF
+#define WININET_SO_SNDTIMEO 0x1005
+#define WININET_SO_RCVTIMEO 0x1006
+#define WSOP_SETOPT 19
+#define WININET_K_EAGAIN (-11)
+#define WININET_K_ETIMEDOUT (-110)
 
 #ifndef DUETOS_WININET_HOST_TEST
 /* Per-thread last-error is kernel-owned (SYS_SETLASTERROR = 10), the same
@@ -103,7 +123,7 @@ static long long wininet_op(long long op, long long a1, long long a2, long long 
 
 typedef struct
 {
-    int kind; /* 0 = free, 1/2/3 = session/connect/request */
+    int kind; /* 0 = free, 1/2/3 = session/connect/request; first, claimed atomically */
     int parent_slot;
     /* connection / request: target endpoint */
     char host[WININET_HOST_MAX];
@@ -116,30 +136,26 @@ typedef struct
     int body_len;
     SOCKET sock;
     int request_sent;
-    int eof;
-    int secure;  /* https / INTERNET_FLAG_SECURE: needs TLS, which this DLL lacks */
-    DWORD error; /* sticky ERROR_INTERNET_* once the request has failed */
+    int send_ms; /* 0 = no timeout */
+    int receive_ms;
+    int secure;       /* https / INTERNET_FLAG_SECURE: needs TLS, which this DLL lacks */
+    DWORD error;      /* sticky ERROR_INTERNET_* once the request has failed */
+    DWORD body_error; /* sticky once the entity was cut off; headers stay queryable */
     int status;
     int headers_len;
-    int body_start;
     int rxlen;
     int rxpos;
-    /* Transfer-Encoding: chunked decoder state. WinInet de-chunks
-     * transparently — the application only ever sees the entity
-     * body, never the chunk-size framing. chunk_state: 0=reading
-     * size line, 1=copying chunk data, 2=consuming the CRLF that
-     * trails chunk data, 3=terminal 0-length chunk seen (EOF). */
-    int chunked;
-    int chunk_state;
-    int chunk_sawcr;
-    int chunk_ext;
-    long chunk_remaining;
+    duet_http_head head;
+    duet_http_body entity; /* where the response body ends */
     unsigned char rxbuf[WININET_RXBUF_MAX];
     char headers[WININET_HEADERS_MAX];
     char status_line[128];
 } WininetSlot;
 
 static WininetSlot g_pool[WININET_POOL_SIZE];
+/* Set through InternetSetOption with a NULL handle. */
+static int g_default_send_ms = WININET_DEFAULT_TIMEOUT_MS;
+static int g_default_receive_ms = WININET_DEFAULT_TIMEOUT_MS;
 
 static void wininet_memzero(void* p, unsigned long n)
 {
@@ -225,32 +241,72 @@ static int wininet_decode_handle(HANDLE h, int expected_kind)
     return slot;
 }
 
+/* Claim a free slot with a compare-exchange so two threads cannot take the
+ * same one; the kind is published once the fields are set. */
 static int wininet_slot_alloc(int kind)
 {
     for (int i = 0; i < WININET_POOL_SIZE; ++i)
     {
-        if (g_pool[i].kind == 0)
-        {
-            wininet_memzero(&g_pool[i], sizeof(g_pool[i]));
-            g_pool[i].kind = kind;
-            g_pool[i].parent_slot = -1;
-            g_pool[i].sock = INVALID_SOCKET;
-            return i;
-        }
+        WininetSlot* s = &g_pool[i];
+        int expected = 0;
+        if (!__atomic_compare_exchange_n(&s->kind, &expected, WININET_KIND_CLAIMED, 0, __ATOMIC_ACQUIRE,
+                                         __ATOMIC_RELAXED))
+            continue;
+        wininet_memzero((unsigned char*)s + sizeof(s->kind), sizeof(*s) - sizeof(s->kind));
+        s->parent_slot = -1;
+        s->sock = INVALID_SOCKET;
+        s->send_ms = g_default_send_ms;
+        s->receive_ms = g_default_receive_ms;
+        __atomic_store_n(&s->kind, kind, __ATOMIC_RELEASE);
+        return i;
     }
     return -1;
+}
+
+static void wininet_close_socket(WininetSlot* s)
+{
+    if (s->sock != INVALID_SOCKET)
+    {
+        wininet_op(WSOP_CLOSE, (long long)s->sock, 0, 0, 0, 0);
+        s->sock = INVALID_SOCKET;
+    }
 }
 
 static void wininet_slot_free(int slot)
 {
     if (slot < 0 || slot >= WININET_POOL_SIZE)
         return;
-    if (g_pool[slot].sock != INVALID_SOCKET)
+    WininetSlot* s = &g_pool[slot];
+    wininet_close_socket(s);
+    wininet_memzero((unsigned char*)s + sizeof(s->kind), sizeof(*s) - sizeof(s->kind));
+    __atomic_store_n(&s->kind, 0, __ATOMIC_RELEASE);
+}
+
+/* A CR or LF in a request-line or Host component would let the caller's
+ * data add headers or a second request. */
+static int wininet_has_line_break(const char* p)
+{
+    for (; p && *p; ++p)
     {
-        wininet_op(WSOP_CLOSE, (long long)g_pool[slot].sock, 0, 0, 0, 0);
-        g_pool[slot].sock = INVALID_SOCKET;
+        if (*p == '\r' || *p == '\n')
+            return 1;
     }
-    wininet_memzero(&g_pool[slot], sizeof(g_pool[slot]));
+    return 0;
+}
+
+static void wininet_apply_timeouts(const WininetSlot* s)
+{
+    if (s->sock == INVALID_SOCKET)
+        return;
+    wininet_op(WSOP_SETOPT, (long long)s->sock, WININET_SOL_SOCKET, WININET_SO_SNDTIMEO, s->send_ms, 0);
+    wininet_op(WSOP_SETOPT, (long long)s->sock, WININET_SOL_SOCKET, WININET_SO_RCVTIMEO, s->receive_ms, 0);
+}
+
+/* Map a failed socket call (0 = the peer closed early) to a WinINet error. */
+static DWORD wininet_io_error(long long rv)
+{
+    return (rv == WININET_K_ETIMEDOUT || rv == WININET_K_EAGAIN) ? WININET_ERROR_TIMEOUT
+                                                                 : WININET_ERROR_CONNECTION_ABORTED;
 }
 
 /* Parse "[scheme://][user@]host[:port]/path" into out_host / out_port /
@@ -480,105 +536,30 @@ static unsigned int wininet_build_request(const WininetSlot* s, const char* hdrs
     return o;
 }
 
-static int wininet_parse_response_headers(WininetSlot* s)
+/* Copy the status line and header block of the parsed response out of
+ * rxbuf, which the body reads then reuse. */
+static void wininet_keep_headers(WininetSlot* s)
 {
-    int end = -1;
-    for (int i = 0; i + 3 < s->rxlen; ++i)
-    {
-        if (s->rxbuf[i] == '\r' && s->rxbuf[i + 1] == '\n' && s->rxbuf[i + 2] == '\r' && s->rxbuf[i + 3] == '\n')
-        {
-            end = i;
-            break;
-        }
-    }
-    if (end < 0)
-        return 0;
-    s->headers_len = end;
-    s->body_start = end + 4;
-    int copy = end;
+    const int start = (int)s->head.block_start;
+    int end = (int)s->head.head_bytes;
+    while (end > start && (s->rxbuf[end - 1] == '\r' || s->rxbuf[end - 1] == '\n'))
+        --end;
+    int copy = end - start;
     if (copy >= WININET_HEADERS_MAX)
         copy = WININET_HEADERS_MAX - 1;
     for (int i = 0; i < copy; ++i)
-        s->headers[i] = (char)s->rxbuf[i];
+        s->headers[i] = (char)s->rxbuf[start + i];
     s->headers[copy] = 0;
-    int eol = 0;
-    for (; eol < end && !(s->rxbuf[eol] == '\r' && s->rxbuf[eol + 1] == '\n'); ++eol)
-        ;
-    int sl = eol;
-    if (sl >= (int)sizeof(s->status_line))
-        sl = (int)sizeof(s->status_line) - 1;
-    for (int i = 0; i < sl; ++i)
-        s->status_line[i] = (char)s->rxbuf[i];
+    s->headers_len = copy;
+    int sl = 0;
+    while (sl + 1 < (int)sizeof(s->status_line) && start + sl < end && s->rxbuf[start + sl] != '\r' &&
+           s->rxbuf[start + sl] != '\n')
+    {
+        s->status_line[sl] = (char)s->rxbuf[start + sl];
+        ++sl;
+    }
     s->status_line[sl] = 0;
-    int p = 0;
-    while (p < sl && s->status_line[p] != ' ')
-        ++p;
-    while (p < sl && s->status_line[p] == ' ')
-        ++p;
-    int code = 0;
-    while (p < sl && s->status_line[p] >= '0' && s->status_line[p] <= '9')
-    {
-        code = code * 10 + (s->status_line[p] - '0');
-        ++p;
-    }
-    s->status = code;
-    s->rxpos = s->body_start;
-    /* Detect Transfer-Encoding: chunked so InternetReadFile can
-     * de-chunk transparently (the Win32 contract). Scan the RAW
-     * header bytes in rxbuf [0, headers_len) rather than the
-     * s->headers copy: the latter is truncated to
-     * WININET_HEADERS_MAX-1 and a header-heavy origin (google.com
-     * sends Set-Cookie / P3P / alt-svc ... before/around
-     * Transfer-Encoding) would drop the header out of the copy and
-     * the body would surface as raw chunk-size framing. */
-    s->chunked = 0;
-    s->chunk_state = 0;
-    s->chunk_sawcr = 0;
-    s->chunk_ext = 0;
-    s->chunk_remaining = 0;
-    {
-        static const char kTe[] = "transfer-encoding:";
-        int hlen = s->headers_len;
-        if (hlen > s->rxlen)
-            hlen = s->rxlen;
-        int i = 0;
-        while (i < hlen)
-        {
-            int k = 0;
-            while (kTe[k] != 0 && i + k < hlen)
-            {
-                char x = (char)s->rxbuf[i + k];
-                if (x >= 'A' && x <= 'Z')
-                    x = (char)(x - 'A' + 'a');
-                if (x != kTe[k])
-                    break;
-                ++k;
-            }
-            if (kTe[k] == 0)
-            {
-                /* Matched the field name; scan the value to EOL for "chunked". */
-                int v = i + k;
-                while (v + 1 < hlen && !(s->rxbuf[v] == '\r' && s->rxbuf[v + 1] == '\n'))
-                {
-                    char a = (char)s->rxbuf[v];
-                    char b = (char)s->rxbuf[v + 1];
-                    char c2 = (char)s->rxbuf[v + 2];
-                    if ((a == 'c' || a == 'C') && (b == 'h' || b == 'H') && (c2 == 'u' || c2 == 'U'))
-                    {
-                        s->chunked = 1;
-                        break;
-                    }
-                    ++v;
-                }
-                break;
-            }
-            /* Advance to the start of the next header line. */
-            while (i + 1 < hlen && !(s->rxbuf[i] == '\r' && s->rxbuf[i + 1] == '\n'))
-                ++i;
-            i += 2;
-        }
-    }
-    return 1;
+    s->status = (int)s->head.status;
 }
 
 /* Record a request failure: sticky on the slot and in the thread's last
@@ -591,46 +572,70 @@ static int wininet_fail(WininetSlot* s, DWORD err)
     return 0;
 }
 
-static int wininet_pump(WininetSlot* s)
+/* Read until the blank line that ends the response head. Returns 0 or the
+ * ERROR_INTERNET_* code. */
+static DWORD wininet_receive_head(WininetSlot* s)
 {
-    if (s->eof)
+    duet_http_head_init(&s->head);
+    s->rxlen = 0;
+    s->rxpos = 0;
+    for (;;)
+    {
+        const int room = WININET_RXBUF_MAX - s->rxlen;
+        // GAP: response head capped at 4096 bytes (ERROR_HTTP_INVALID_SERVER_RESPONSE above that) - grow it when a server needs more
+        if (room <= 0)
+            return WININET_ERROR_HTTP_INVALID_SERVER_RESPONSE;
+        long long got =
+            wininet_op(WSOP_RECVFROM, (long long)s->sock, (long long)(s->rxbuf + s->rxlen), (long long)room, 0, 0);
+        /* A peer that closes before the blank line never sent a response. */
+        if (got <= 0)
+            return got == 0 ? WININET_ERROR_HTTP_INVALID_SERVER_RESPONSE : wininet_io_error(got);
+        if (got > room)
+            got = room;
+        unsigned long used = 0;
+        const int r = duet_http_head_feed(&s->head, s->rxbuf + s->rxlen, (unsigned long)got, &used);
+        const int before = s->rxlen;
+        s->rxlen += (int)got;
+        if (r == DUET_HTTP_DONE)
+        {
+            s->rxpos = before + (int)used;
+            return 0;
+        }
+        if (r != DUET_HTTP_MORE)
+            return WININET_ERROR_HTTP_INVALID_SERVER_RESPONSE;
+    }
+}
+
+/* Refill the drained receive buffer. 1 = bytes to decode, 0 = the body is
+ * complete, -1 = failed (error recorded). */
+static int wininet_fill(WininetSlot* s)
+{
+    if (s->entity.done)
         return 0;
     if (s->sock == INVALID_SOCKET)
     {
-        s->eof = 1;
-        return 0;
+        s->body_error = WININET_ERROR_CONNECTION_ABORTED;
+        wininet_set_last_error(s->body_error);
+        return -1;
     }
-    if (s->rxpos > 0 && s->rxpos < s->rxlen)
+    long long got = wininet_op(WSOP_RECVFROM, (long long)s->sock, (long long)s->rxbuf, WININET_RXBUF_MAX, 0, 0);
+    if (got > 0)
     {
-        int remain = s->rxlen - s->rxpos;
-        for (int i = 0; i < remain; ++i)
-            s->rxbuf[i] = s->rxbuf[s->rxpos + i];
-        s->rxlen = remain;
-        s->headers_len -= s->rxpos;
-        if (s->headers_len < 0)
-            s->headers_len = 0;
-        s->body_start -= s->rxpos;
-        if (s->body_start < 0)
-            s->body_start = 0;
         s->rxpos = 0;
+        s->rxlen = got > WININET_RXBUF_MAX ? WININET_RXBUF_MAX : (int)got;
+        return 1;
     }
-    else if (s->rxpos >= s->rxlen)
+    if (got == 0 && duet_http_body_close_is_end(&s->entity))
     {
-        s->rxlen = 0;
-        s->rxpos = 0;
-    }
-    int room = WININET_RXBUF_MAX - s->rxlen;
-    if (room <= 0)
-        return 0;
-    long long got =
-        wininet_op(WSOP_RECVFROM, (long long)s->sock, (long long)(s->rxbuf + s->rxlen), (long long)room, 0, 0);
-    if (got <= 0)
-    {
-        s->eof = 1;
+        s->entity.done = 1;
         return 0;
     }
-    s->rxlen += (int)got;
-    return (int)got;
+    /* A reset, a timeout, or a close before the declared end: the download
+     * is incomplete and must not look finished. */
+    wininet_close_socket(s);
+    s->body_error = wininet_io_error(got);
+    wininet_set_last_error(s->body_error);
+    return -1;
 }
 
 /* Run the request once. Returns 1 when a parsed HTTP response is
@@ -662,6 +667,7 @@ static int wininet_perform_request(WininetSlot* s)
     if (sock < 0)
         return wininet_fail(s, WININET_ERROR_CANNOT_CONNECT);
     s->sock = (SOCKET)sock;
+    wininet_apply_timeouts(s);
     unsigned char sa[16];
     wininet_make_sockaddr(sa, ip_be, s->port);
     rc = wininet_op(WSOP_CONNECT, sock, (long long)sa, 16, 0, 0);
@@ -697,33 +703,21 @@ static int wininet_perform_request(WininetSlot* s)
     }
     if (sent < 0)
     {
-        wininet_op(WSOP_CLOSE, sock, 0, 0, 0, 0);
-        s->sock = INVALID_SOCKET;
-        return wininet_fail(s, WININET_ERROR_CONNECTION_ABORTED);
+        wininet_close_socket(s);
+        return wininet_fail(s, wininet_io_error(sent));
     }
-    int parsed = 0;
-    for (int round = 0; round < 16 && !parsed; ++round)
+    const DWORD err = wininet_receive_head(s);
+    if (err != 0)
     {
-        int n = wininet_pump(s);
-        if (s->rxlen > 0 && wininet_parse_response_headers(s))
-            parsed = 1;
-        else if (n <= 0)
-            break;
-    }
-    if (!parsed)
-        parsed = wininet_parse_response_headers(s);
-    /* A response without a real status code is not an HTTP response. */
-    if (!parsed || s->status < 100 || s->status > 599)
-    {
-        if (s->sock != INVALID_SOCKET)
-        {
-            wininet_op(WSOP_CLOSE, s->sock, 0, 0, 0, 0);
-            s->sock = INVALID_SOCKET;
-        }
+        wininet_close_socket(s);
         s->rxlen = 0;
         s->rxpos = 0;
-        return wininet_fail(s, WININET_ERROR_HTTP_INVALID_SERVER_RESPONSE);
+        return wininet_fail(s, err);
     }
+    wininet_keep_headers(s);
+    const int head_request =
+        s->verb[0] == 'H' && s->verb[1] == 'E' && s->verb[2] == 'A' && s->verb[3] == 'D' && s->verb[4] == 0;
+    duet_http_body_init(&s->entity, &s->head, head_request);
     return 1;
 }
 
@@ -759,10 +753,17 @@ __declspec(dllexport) HANDLE InternetConnectA(HANDLE h, const char* server, unsi
     int sess = wininet_decode_handle(h, WININET_KIND_SESSION);
     if (sess < 0 || !server)
         return (HANDLE)0;
+    if (wininet_has_line_break(server))
+    {
+        wininet_set_last_error(WININET_ERROR_INVALID_PARAMETER);
+        return (HANDLE)0;
+    }
     int slot = wininet_slot_alloc(WININET_KIND_CONNECT);
     if (slot < 0)
         return (HANDLE)0;
     g_pool[slot].parent_slot = sess;
+    g_pool[slot].send_ms = g_pool[sess].send_ms;
+    g_pool[slot].receive_ms = g_pool[sess].receive_ms;
     g_pool[slot].port = port ? port : 80;
     unsigned long i = 0;
     for (; i + 1 < sizeof(g_pool[slot].host) && server[i] != 0; ++i)
@@ -780,10 +781,17 @@ __declspec(dllexport) HANDLE HttpOpenRequestA(HANDLE h, const char* verb, const 
     int conn = wininet_decode_handle(h, WININET_KIND_CONNECT);
     if (conn < 0)
         return (HANDLE)0;
+    if (wininet_has_line_break(verb) || wininet_has_line_break(obj))
+    {
+        wininet_set_last_error(WININET_ERROR_INVALID_PARAMETER);
+        return (HANDLE)0;
+    }
     int slot = wininet_slot_alloc(WININET_KIND_REQUEST);
     if (slot < 0)
         return (HANDLE)0;
     g_pool[slot].parent_slot = conn;
+    g_pool[slot].send_ms = g_pool[conn].send_ms;
+    g_pool[slot].receive_ms = g_pool[conn].receive_ms;
     g_pool[slot].secure = (flags & INTERNET_FLAG_SECURE) != 0;
     g_pool[slot].port = g_pool[conn].port;
     unsigned long i = 0;
@@ -866,117 +874,6 @@ __declspec(dllexport) BOOL HttpSendRequestA(HANDLE h, const char* hdrs, DWORD hl
     }
     return wininet_perform_request(s) ? 1 : 0;
 }
-/* Pull one body byte out of the rx window, pumping the socket when
- * the window drains. Returns 0 at EOF (socket closed / no more
- * exhausted). Used only by the chunked decoder, where the framing
- * is parsed a byte at a time and may straddle a pump boundary. */
-static int wininet_getc(WininetSlot* s, unsigned char* out)
-{
-    if (s->rxpos >= s->rxlen)
-    {
-        wininet_pump(s);
-        if (s->rxpos >= s->rxlen)
-            return 0;
-    }
-    *out = s->rxbuf[s->rxpos++];
-    return 1;
-}
-
-/* Decode a Transfer-Encoding: chunked body into dst (up to cb
- * bytes). Strips the hex chunk-size lines, chunk extensions, and
- * the inter-chunk CRLFs so the caller sees only the entity body —
- * exactly what WinInet does on Windows. State persists in the slot
- * so repeated InternetReadFile calls resume mid-stream. */
-static int wininet_read_chunked(WininetSlot* s, unsigned char* dst, int cb)
-{
-    int produced = 0;
-    while (produced < cb && s->chunk_state != 3)
-    {
-        if (s->chunk_state == 0) /* size line */
-        {
-            unsigned char c;
-            if (!wininet_getc(s, &c))
-                break;
-            if (c == '\r')
-            {
-                s->chunk_sawcr = 1;
-                continue;
-            }
-            if (c == '\n')
-            {
-                if (!s->chunk_sawcr)
-                    continue;
-                s->chunk_sawcr = 0;
-                s->chunk_state = (s->chunk_remaining == 0) ? 3 : 1;
-                continue;
-            }
-            if (c == ';')
-            {
-                s->chunk_ext = 1; /* chunk-extension — ignore to EOL */
-                continue;
-            }
-            if (!s->chunk_ext)
-            {
-                int d = -1;
-                if (c >= '0' && c <= '9')
-                    d = c - '0';
-                else if (c >= 'a' && c <= 'f')
-                    d = c - 'a' + 10;
-                else if (c >= 'A' && c <= 'F')
-                    d = c - 'A' + 10;
-                if (d >= 0)
-                    s->chunk_remaining = s->chunk_remaining * 16 + d;
-            }
-            continue;
-        }
-        if (s->chunk_state == 1) /* chunk data */
-        {
-            if (s->chunk_remaining <= 0)
-            {
-                s->chunk_state = 2;
-                s->chunk_sawcr = 0;
-                continue;
-            }
-            if (s->rxpos >= s->rxlen)
-            {
-                wininet_pump(s);
-                if (s->rxpos >= s->rxlen)
-                    break;
-            }
-            int avail = s->rxlen - s->rxpos;
-            int want = cb - produced;
-            if (want > avail)
-                want = avail;
-            if (want > (int)s->chunk_remaining)
-                want = (int)s->chunk_remaining;
-            for (int i = 0; i < want; ++i)
-                dst[produced + i] = s->rxbuf[s->rxpos + i];
-            s->rxpos += want;
-            produced += want;
-            s->chunk_remaining -= want;
-            if (s->chunk_remaining == 0)
-            {
-                s->chunk_state = 2;
-                s->chunk_sawcr = 0;
-            }
-            continue;
-        }
-        /* state 2: consume the CRLF that trails the chunk data,
-         * then reset for the next size line. */
-        unsigned char c;
-        if (!wininet_getc(s, &c))
-            break;
-        if (c == '\n')
-        {
-            s->chunk_state = 0;
-            s->chunk_remaining = 0;
-            s->chunk_ext = 0;
-            s->chunk_sawcr = 0;
-        }
-    }
-    return produced;
-}
-
 __declspec(dllexport) BOOL InternetReadFile(HANDLE h, void* buf, DWORD cb, DWORD* nread)
 {
     if (nread)
@@ -991,29 +888,30 @@ __declspec(dllexport) BOOL InternetReadFile(HANDLE h, void* buf, DWORD cb, DWORD
      * reports its error instead of reading as an empty body. */
     if (!wininet_perform_request(s))
         return 0;
-    if (s->chunked)
+    if (s->body_error)
+        return wininet_fail((WininetSlot*)0, s->body_error);
+    /* Chunked framing is stripped, as WinInet does on Windows. */
+    for (;;)
     {
-        int n = wininet_read_chunked(s, (unsigned char*)buf, (int)cb);
-        if (nread)
-            *nread = (DWORD)n;
-        return 1;
+        if (s->rxpos < s->rxlen)
+        {
+            unsigned long used = 0;
+            const unsigned long n = duet_http_body_decode(
+                &s->entity, s->rxbuf + s->rxpos, (unsigned long)(s->rxlen - s->rxpos), (unsigned char*)buf, cb, &used);
+            s->rxpos += (int)used;
+            if (n > 0)
+            {
+                if (nread)
+                    *nread = (DWORD)n;
+                return 1;
+            }
+            if (s->entity.bad)
+                return wininet_fail((WininetSlot*)0, WININET_ERROR_HTTP_INVALID_SERVER_RESPONSE);
+        }
+        const int r = wininet_fill(s);
+        if (r <= 0)
+            return r == 0; /* complete: 0 bytes and TRUE */
     }
-    /* Top up from the socket if the body region is drained. */
-    if (s->rxpos >= s->rxlen)
-        wininet_pump(s);
-    if (s->rxpos >= s->rxlen)
-        return 1; /* EOF — return 0 bytes, BOOL still TRUE. */
-    int avail = s->rxlen - s->rxpos;
-    int give = (int)cb;
-    if (give > avail)
-        give = avail;
-    unsigned char* dst = (unsigned char*)buf;
-    for (int i = 0; i < give; ++i)
-        dst[i] = s->rxbuf[s->rxpos + i];
-    s->rxpos += give;
-    if (nread)
-        *nread = (DWORD)give;
-    return 1;
 }
 __declspec(dllexport) BOOL InternetCloseHandle(HANDLE h)
 {
@@ -1031,10 +929,17 @@ static HANDLE wininet_open_url_common(HANDLE session, const char* url, const cha
     int sess = wininet_decode_handle(session, WININET_KIND_SESSION);
     if (sess < 0 || !url)
         return (HANDLE)0;
+    if (wininet_has_line_break(url))
+    {
+        wininet_set_last_error(WININET_ERROR_INVALID_PARAMETER);
+        return (HANDLE)0;
+    }
     int slot = wininet_slot_alloc(WININET_KIND_REQUEST);
     if (slot < 0)
         return (HANDLE)0;
     g_pool[slot].parent_slot = sess;
+    g_pool[slot].send_ms = g_pool[sess].send_ms;
+    g_pool[slot].receive_ms = g_pool[sess].receive_ms;
     int https = 0;
     if (!wininet_parse_url(url, g_pool[slot].host, sizeof(g_pool[slot].host), &g_pool[slot].port, g_pool[slot].path,
                            sizeof(g_pool[slot].path), &https))
@@ -1154,6 +1059,8 @@ __declspec(dllexport) BOOL InternetWriteFile(HANDLE h, const void* buf, DWORD cb
     return 0;
 }
 
+/* Blocks until body bytes are buffered; 0 available means the response is
+ * complete, never merely that the buffer ran dry. */
 __declspec(dllexport) BOOL InternetQueryDataAvailable(HANDLE h, DWORD* avail, DWORD flags, unsigned long long ctx)
 {
     (void)flags;
@@ -1166,32 +1073,78 @@ __declspec(dllexport) BOOL InternetQueryDataAvailable(HANDLE h, DWORD* avail, DW
     WininetSlot* s = &g_pool[req];
     if (!wininet_perform_request(s))
         return 0;
-    if (avail)
+    if (s->body_error)
+        return wininet_fail((WininetSlot*)0, s->body_error);
+    for (;;)
     {
-        int remain = s->rxlen - s->rxpos;
-        if (remain < 0)
-            remain = 0;
-        *avail = (DWORD)remain;
+        if (s->rxpos < s->rxlen)
+        {
+            duet_http_body peek = s->entity;
+            unsigned long used = 0;
+            const unsigned long left = (unsigned long)(s->rxlen - s->rxpos);
+            const unsigned long n =
+                duet_http_body_decode(&peek, s->rxbuf + s->rxpos, left, (unsigned char*)0, left, &used);
+            if (n > 0)
+            {
+                if (avail)
+                    *avail = (DWORD)n;
+                return 1;
+            }
+            /* Framing only: consume it and look further. */
+            s->entity = peek;
+            s->rxpos += (int)used;
+            if (s->entity.bad)
+                return wininet_fail((WininetSlot*)0, WININET_ERROR_HTTP_INVALID_SERVER_RESPONSE);
+        }
+        const int r = wininet_fill(s);
+        if (r <= 0)
+            return r == 0;
     }
+}
+
+/* Only the send and receive timeouts are honoured; other options are accepted
+ * and ignored. */
+static BOOL wininet_set_option(HANDLE h, DWORD opt, const void* val, DWORD len)
+{
+    // GAP: INTERNET_OPTION_CONNECT_TIMEOUT is ignored (the kernel connects with a fixed 10 s limit) - add a per-socket connect timeout when a caller needs a different one
+    if (opt != INTERNET_OPTION_SEND_TIMEOUT && opt != INTERNET_OPTION_RECEIVE_TIMEOUT)
+        return 1;
+    int slot = -1;
+    if (h != (HANDLE)0)
+    {
+        slot = wininet_decode_handle(h, 0);
+        if (slot < 0)
+            return wininet_fail((WininetSlot*)0, WININET_ERROR_INVALID_HANDLE);
+    }
+    if (val == (const void*)0 || len < sizeof(DWORD))
+        return wininet_fail((WininetSlot*)0, WININET_ERROR_INVALID_PARAMETER);
+    /* 0 and 0xFFFFFFFF both mean no timeout. */
+    const DWORD ms = *(const DWORD*)val;
+    const int clamped = ms == 0xFFFFFFFFu ? 0 : ms > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)ms;
+    if (slot < 0)
+    {
+        if (opt == INTERNET_OPTION_SEND_TIMEOUT)
+            g_default_send_ms = clamped;
+        else
+            g_default_receive_ms = clamped;
+        return 1;
+    }
+    if (opt == INTERNET_OPTION_SEND_TIMEOUT)
+        g_pool[slot].send_ms = clamped;
+    else
+        g_pool[slot].receive_ms = clamped;
+    wininet_apply_timeouts(&g_pool[slot]);
     return 1;
 }
 
 __declspec(dllexport) BOOL InternetSetOptionA(HANDLE h, DWORD opt, void* val, DWORD len)
 {
-    (void)h;
-    (void)opt;
-    (void)val;
-    (void)len;
-    return 1;
+    return wininet_set_option(h, opt, val, len);
 }
 
 __declspec(dllexport) BOOL InternetSetOptionW(HANDLE h, DWORD opt, void* val, DWORD len)
 {
-    (void)h;
-    (void)opt;
-    (void)val;
-    (void)len;
-    return 1;
+    return wininet_set_option(h, opt, val, len);
 }
 
 __declspec(dllexport) BOOL InternetQueryOptionA(HANDLE h, DWORD opt, void* val, DWORD* len)

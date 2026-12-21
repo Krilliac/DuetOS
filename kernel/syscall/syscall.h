@@ -2893,8 +2893,10 @@ inline constexpr u64 kSockOpGetLease = 13;
 inline constexpr u64 kSockOpPollEvents = 14;
 // kSockOpSetOpt / kSockOpGetOpt: Winsock socket options. rsi = sock idx, rdx = level, r10 = option name (Winsock
 // numbering: SOL_SOCKET 0xFFFF, IPPROTO_TCP 6), r8 = i32 value (SetOpt only). Mapped options: SO_KEEPALIVE (0x0008),
-// SO_REUSEADDR (0x0004) at SOL_SOCKET and TCP_NODELAY (0x0001) at IPPROTO_TCP. SetOpt returns 0; GetOpt returns 0 or 1.
-// Unmapped options return 0 (accepted and ignored). Ops 15-18 are the sock_iocp ops, so these take 19 and 20.
+// SO_REUSEADDR (0x0004), SO_SNDTIMEO (0x1005) and SO_RCVTIMEO (0x1006) at SOL_SOCKET and TCP_NODELAY (0x0001) at
+// IPPROTO_TCP. SetOpt returns 0 (-EINVAL for a negative timeout); GetOpt returns 0 or 1, or the timeout in
+// milliseconds (0 = none). Unmapped options return 0 (accepted and ignored). Ops 15-18 are the sock_iocp ops, so
+// these take 19 and 20.
 inline constexpr u64 kSockOpSetOpt = 19;
 inline constexpr u64 kSockOpGetOpt = 20;
 // kSockOpAcceptFlags: accept with explicit flags in r8 (keeps kSockOpAccept's

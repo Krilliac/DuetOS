@@ -435,13 +435,14 @@ __declspec(dllexport) INT shutdown(SOCKET s, INT how)
     }
     return 0;
 }
-/* Options the kernel maps (kSockOpSetOpt / kSockOpGetOpt, Winsock numbering): SO_KEEPALIVE, SO_REUSEADDR at
- * SOL_SOCKET and TCP_NODELAY at IPPROTO_TCP. Anything else is accepted and ignored.
- * GAP: SO_LINGER, SO_RCVTIMEO, SO_SNDTIMEO, SO_RCVBUF, SIO_KEEPALIVE_VALS and the rest are ignored. */
+/* Options the kernel maps (kSockOpSetOpt / kSockOpGetOpt, Winsock numbering): SO_KEEPALIVE, SO_REUSEADDR,
+ * SO_SNDTIMEO and SO_RCVTIMEO (DWORD milliseconds, 0 = none) at SOL_SOCKET and TCP_NODELAY at IPPROTO_TCP.
+ * Anything else is accepted and ignored.
+ * GAP: SO_LINGER, SO_RCVBUF, SO_SNDBUF, SIO_KEEPALIVE_VALS and the rest are ignored. */
 static int ws2_opt_is_mapped(INT lvl, INT opt)
 {
     if (lvl == (INT)0xFFFF)
-        return opt == 0x0008 || opt == 0x0004;
+        return opt == 0x0008 || opt == 0x0004 || opt == 0x1005 || opt == 0x1006;
     if (lvl == 6)
         return opt == 0x0001;
     return 0;
