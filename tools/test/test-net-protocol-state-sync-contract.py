@@ -226,8 +226,19 @@ class NetProtocolStateSyncContractTests(unittest.TestCase):
             "TickCount()",
             "SpinLockAcquire(g_firewall_lock)",
             "LogDenialLocked",
+            "EnqueuePendingToastLocked",
             "SpinLockRelease(g_firewall_lock, flags)",
+            "WaitQueueWakeOne",
+        )
+        self.assertNotIn("NotifyShowKind", evaluate)
+        drain = function_body(self.firewall, "FwDrainPendingToasts")
+        ordered(
+            drain,
+            "SpinLockAcquire(g_firewall_lock)",
+            "SpinLockRelease(g_firewall_lock, flags)",
+            "CompositorLock()",
             "NotifyShowKind",
+            "CompositorUnlock()",
         )
         for name in (
             "ConntrackSnapshot",

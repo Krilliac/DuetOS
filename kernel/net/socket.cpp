@@ -513,8 +513,6 @@ struct SocketSnapshot
     u16 peer_port = 0;
     tcp::TcbId tcb = tcp::kInvalidTcbId;
     tcp::TcbId tcb6 = tcp::kInvalidTcbId;
-    i32 loopback_pipe_recv_idx = -1;
-    i32 loopback_pipe_send_idx = -1;
     i32 loopback_pending_accept_idx = -1;
     i32 unix_peer_idx = -1;
     u32 unix_path_len = 0;
@@ -545,8 +543,6 @@ SocketSnapshot SnapshotSocketLocked(const Socket& s)
     out.peer_port = s.peer_port;
     out.tcb = s.tcb;
     out.tcb6 = s.tcb6;
-    out.loopback_pipe_recv_idx = s.loopback_pipe_recv_idx;
-    out.loopback_pipe_send_idx = s.loopback_pipe_send_idx;
     out.loopback_pending_accept_idx = s.loopback_pending_accept_idx;
     out.unix_peer_idx = s.unix_peer_idx;
     out.unix_path_len = s.unix_path_len;
@@ -554,6 +550,104 @@ SocketSnapshot SnapshotSocketLocked(const Socket& s)
     out.udp_count = s.udp_count;
     return out;
 }
+
+enum class LoopbackPipeDir : u8
+{
+    Recv = 0,
+    Send = 1,
+};
+
+// Pins one direction of a loopback/AF_UNIX stream socket's pipe slot across an
+// unlocked duetos::ipc::Pipe* call so concurrent SocketShutdown cannot release
+// (and recycle) that pipe slot while the caller is still operating on it.
+// Must be nested inside a SocketOperationPin so the Socket itself stays pinned
+// until after Release() completes. Never nests g_sock_lock above g_pipe_lock.
+class LoopbackPipeOpGuard
+{
+  public:
+    LoopbackPipeOpGuard() = default;
+    ~LoopbackPipeOpGuard() { Release(); }
+
+    LoopbackPipeOpGuard(const LoopbackPipeOpGuard&) = delete;
+    LoopbackPipeOpGuard& operator=(const LoopbackPipeOpGuard&) = delete;
+
+    // Caller holds g_sock_lock and an active SocketOperationPin on `s`.
+    bool AcquireLocked(Socket& s, LoopbackPipeDir dir)
+    {
+        if (m_socket != nullptr || !s.in_use || s.closing || !s.loopback_paired)
+            return false;
+        if (dir == LoopbackPipeDir::Recv)
+        {
+            if ((s.shutdown_flags & 0x1) != 0 || s.loopback_pipe_recv_release_due || s.loopback_pipe_recv_idx < 0 ||
+                s.loopback_pipe_recv_ops == ~0u)
+                return false;
+            ++s.loopback_pipe_recv_ops;
+            m_socket = &s;
+            m_dir = dir;
+            m_pipe_idx = s.loopback_pipe_recv_idx;
+            return true;
+        }
+        if ((s.shutdown_flags & 0x2) != 0 || s.loopback_pipe_send_release_due || s.loopback_pipe_send_idx < 0 ||
+            s.loopback_pipe_send_ops == ~0u)
+            return false;
+        ++s.loopback_pipe_send_ops;
+        m_socket = &s;
+        m_dir = dir;
+        m_pipe_idx = s.loopback_pipe_send_idx;
+        return true;
+    }
+
+    void Release()
+    {
+        if (m_socket == nullptr)
+            return;
+        i32 drop_pipe = -1;
+        const LoopbackPipeDir dir = m_dir;
+        {
+            sync::SpinLockGuard guard(g_sock_lock);
+            Socket& s = *m_socket;
+            if (dir == LoopbackPipeDir::Recv)
+            {
+                if (s.loopback_pipe_recv_ops > 0)
+                    --s.loopback_pipe_recv_ops;
+                if (s.loopback_pipe_recv_ops == 0 && s.loopback_pipe_recv_release_due)
+                {
+                    drop_pipe = s.loopback_pipe_recv_idx;
+                    s.loopback_pipe_recv_idx = -1;
+                    s.loopback_pipe_recv_release_due = false;
+                }
+            }
+            else
+            {
+                if (s.loopback_pipe_send_ops > 0)
+                    --s.loopback_pipe_send_ops;
+                if (s.loopback_pipe_send_ops == 0 && s.loopback_pipe_send_release_due)
+                {
+                    drop_pipe = s.loopback_pipe_send_idx;
+                    s.loopback_pipe_send_idx = -1;
+                    s.loopback_pipe_send_release_due = false;
+                }
+            }
+        }
+        m_socket = nullptr;
+        m_pipe_idx = -1;
+        if (drop_pipe >= 0)
+        {
+            if (dir == LoopbackPipeDir::Recv)
+                ::duetos::ipc::PipeReleaseRead(static_cast<u32>(drop_pipe));
+            else
+                ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(drop_pipe));
+        }
+    }
+
+    explicit operator bool() const { return m_pipe_idx >= 0; }
+    u32 pipe_idx() const { return static_cast<u32>(m_pipe_idx); }
+
+  private:
+    Socket* m_socket = nullptr;
+    LoopbackPipeDir m_dir = LoopbackPipeDir::Recv;
+    i32 m_pipe_idx = -1;
+};
 
 // TCP interface retirement invalidates TcbIds under the TCP lock, but the
 // socket pool deliberately is not called from that teardown path: doing so
@@ -637,6 +731,8 @@ bool TakeSocketTeardownLocked(Socket& s, SocketTeardown& out)
 {
     if (!s.in_use || s.refs != 0 || s.pins != 0)
         return false;
+    KASSERT(s.loopback_pipe_recv_ops == 0 && s.loopback_pipe_send_ops == 0, "net/socket",
+            "tearing down socket with active loopback pipe ops");
     sched::WaitQueueWakeAll(&s.read_wq);
     sched::WaitQueueWakeAll(&s.accept_wq);
     out.idx = static_cast<u32>(&s - &g_pool[0]);
@@ -672,11 +768,16 @@ bool TakeSocketTeardownLocked(Socket& s, SocketTeardown& out)
     s.tcb = tcp::kInvalidTcbId;
     s.tcb6 = tcp::kInvalidTcbId;
     s.loopback_paired = false;
+    s.loopback_pipe_recv_release_due = false;
+    s.loopback_pipe_send_release_due = false;
     s.loopback_pipe_recv_idx = -1;
     s.loopback_pipe_send_idx = -1;
+    s.loopback_pipe_recv_ops = 0;
+    s.loopback_pipe_send_ops = 0;
     s.loopback_pending_accept_idx = -1;
     s.unix_path_len = 0;
     s.unix_peer_idx = -1;
+    s.unix_peer_generation = 0;
     for (u32 i = 0; i < kSocketUnixPathCap; ++i)
         s.unix_path[i] = 0;
     s.opt_reuseaddr = false;
@@ -760,11 +861,16 @@ void PublishSocketLocked(Socket& s, u16 domain, u16 type, SocketDgram* rx)
     s.tcb = tcp::kInvalidTcbId;
     s.tcb6 = tcp::kInvalidTcbId;
     s.loopback_paired = false;
+    s.loopback_pipe_recv_release_due = false;
+    s.loopback_pipe_send_release_due = false;
     s.loopback_pipe_recv_idx = -1;
     s.loopback_pipe_send_idx = -1;
+    s.loopback_pipe_recv_ops = 0;
+    s.loopback_pipe_send_ops = 0;
     s.loopback_pending_accept_idx = -1;
     s.unix_path_len = 0;
     s.unix_peer_idx = -1;
+    s.unix_peer_generation = 0;
     for (u32 i = 0; i < kSocketUnixPathCap; ++i)
         s.unix_path[i] = 0;
     s.opt_reuseaddr = false;
@@ -914,6 +1020,8 @@ i32 SocketAlloc(u16 domain, u16 type)
         KLOG_ERROR("net/socket", "SocketAlloc: UDP rx ring KMalloc failed");
         return -1;
     }
+    for (u32 i = 0; i < kSocketUdpRxQueueCap; ++i)
+        rx[i] = SocketDgram{};
 
     flags = sync::SpinLockAcquire(g_sock_lock);
     KASSERT(g_slot_reserved[slot] && !g_pool[slot].in_use, "net/socket", "UDP socket reservation lost before publish");
@@ -2072,13 +2180,16 @@ i64 SocketSendStream(u32 idx, const u8* data, u32 len)
     if (!pin)
         return -9;
     (void)ReconcileRetiredStreamTcb(pin);
+    LoopbackPipeOpGuard send_pipe;
     SocketSnapshot state;
     {
         sync::SpinLockGuard guard(g_sock_lock);
-        const Socket& s = *pin.socket;
+        Socket& s = pin.mutable_socket();
         if (!s.in_use || s.closing || s.type != kSocketTypeStream)
             return -88;
         state = SnapshotSocketLocked(s);
+        if (s.loopback_paired && s.connected && (s.shutdown_flags & 0x2) == 0 && len > 0)
+            (void)send_pipe.AcquireLocked(s, LoopbackPipeDir::Send);
     }
     if ((state.shutdown_flags & 0x2) != 0)
         return -32;
@@ -2086,12 +2197,15 @@ i64 SocketSendStream(u32 idx, const u8* data, u32 len)
         return -107;
     if (len == 0)
         return 0;
-    if (state.loopback_paired && state.loopback_pipe_send_idx >= 0)
+    if (state.loopback_paired)
     {
+        if (!send_pipe)
+            return -32;
         // Kernel-buffer variant: `data` is the syscall handler's kernel
         // staging buffer, not a user pointer — the user-pointer PipeWrite
         // would CopyFromUser it and fail the user-range check (-EFAULT).
-        const i64 wrote = ::duetos::ipc::PipeWriteKernel(static_cast<u32>(state.loopback_pipe_send_idx), data, len);
+        const i64 wrote = ::duetos::ipc::PipeWriteKernel(send_pipe.pipe_idx(), data, len);
+        send_pipe.Release();
         if (wrote > 0)
         {
             {
@@ -2151,24 +2265,30 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap)
     if (!pin)
         return -9;
     (void)ReconcileRetiredStreamTcb(pin);
+    LoopbackPipeOpGuard recv_pipe;
     SocketSnapshot state;
     {
         sync::SpinLockGuard guard(g_sock_lock);
-        const Socket& s = *pin.socket;
+        Socket& s = pin.mutable_socket();
         if (!s.in_use || s.closing || s.type != kSocketTypeStream)
             return -88;
         state = SnapshotSocketLocked(s);
+        if (s.loopback_paired && s.connected && (s.shutdown_flags & 0x1) == 0)
+            (void)recv_pipe.AcquireLocked(s, LoopbackPipeDir::Recv);
     }
     if ((state.shutdown_flags & 0x1) != 0)
         return 0;
     if (!state.connected)
         return -107;
-    if (state.loopback_paired && state.loopback_pipe_recv_idx >= 0)
+    if (state.loopback_paired)
     {
+        if (!recv_pipe)
+            return 0;
         // Kernel-buffer variant: `out` is the syscall handler's kernel
         // staging buffer (the handler CopyToUser's it afterwards), so the
         // user-pointer PipeRead would CopyToUser it and fail (-EFAULT).
-        const i64 got = ::duetos::ipc::PipeReadKernel(static_cast<u32>(state.loopback_pipe_recv_idx), out, cap);
+        const i64 got = ::duetos::ipc::PipeReadKernel(recv_pipe.pipe_idx(), out, cap);
+        recv_pipe.Release();
         if (got > 0)
         {
             {
@@ -2259,10 +2379,17 @@ bool SocketShutdown(u32 idx, u32 how)
         if (how == 0 || how == 2)
         {
             s.shutdown_flags |= 0x1;
-            if (s.loopback_paired && s.loopback_pipe_recv_idx >= 0)
+            if (s.loopback_paired && s.loopback_pipe_recv_idx >= 0 && !s.loopback_pipe_recv_release_due)
             {
-                drop_recv_pipe = s.loopback_pipe_recv_idx;
-                s.loopback_pipe_recv_idx = -1;
+                if (s.loopback_pipe_recv_ops == 0)
+                {
+                    drop_recv_pipe = s.loopback_pipe_recv_idx;
+                    s.loopback_pipe_recv_idx = -1;
+                }
+                else
+                {
+                    s.loopback_pipe_recv_release_due = true;
+                }
             }
         }
         if (how == 1 || how == 2)
@@ -2270,10 +2397,17 @@ bool SocketShutdown(u32 idx, u32 how)
             s.shutdown_flags |= 0x2;
             half_close = s.tcb;
             half_close6 = s.tcb6;
-            if (s.loopback_paired && s.loopback_pipe_send_idx >= 0)
+            if (s.loopback_paired && s.loopback_pipe_send_idx >= 0 && !s.loopback_pipe_send_release_due)
             {
-                drop_send_pipe = s.loopback_pipe_send_idx;
-                s.loopback_pipe_send_idx = -1;
+                if (s.loopback_pipe_send_ops == 0)
+                {
+                    drop_send_pipe = s.loopback_pipe_send_idx;
+                    s.loopback_pipe_send_idx = -1;
+                }
+                else
+                {
+                    s.loopback_pipe_send_release_due = true;
+                }
             }
         }
         sched::WaitQueueWakeAll(&s.read_wq);
@@ -2367,13 +2501,20 @@ u32 SocketPollEvents(u32 idx)
     if (!pin)
         return 0;
     (void)ReconcileRetiredStreamTcb(pin);
+    LoopbackPipeOpGuard recv_pipe;
+    LoopbackPipeOpGuard send_pipe;
     SocketSnapshot state;
     {
         sync::SpinLockGuard guard(g_sock_lock);
-        const Socket& s = *pin.socket;
+        Socket& s = pin.mutable_socket();
         if (!s.in_use || s.closing)
             return 0;
         state = SnapshotSocketLocked(s);
+        if (s.type == kSocketTypeStream && !s.listening && s.loopback_paired)
+        {
+            (void)recv_pipe.AcquireLocked(s, LoopbackPipeDir::Recv);
+            (void)send_pipe.AcquireLocked(s, LoopbackPipeDir::Send);
+        }
     }
 
     u32 events = 0;
@@ -2401,12 +2542,12 @@ u32 SocketPollEvents(u32 idx)
 
     if (state.loopback_paired)
     {
-        if (state.loopback_pipe_recv_idx >= 0 &&
-            ::duetos::ipc::PipeReadReady(static_cast<u32>(state.loopback_pipe_recv_idx)))
+        if (recv_pipe && ::duetos::ipc::PipeReadReady(recv_pipe.pipe_idx()))
             events |= kFdRead;
-        if (state.loopback_pipe_send_idx >= 0 &&
-            ::duetos::ipc::PipeWriteReady(static_cast<u32>(state.loopback_pipe_send_idx)))
+        recv_pipe.Release();
+        if (send_pipe && ::duetos::ipc::PipeWriteReady(send_pipe.pipe_idx()))
             events |= kFdWrite;
+        send_pipe.Release();
     }
     else if (state.connected && state.tcb != tcp::kInvalidTcbId)
     {
@@ -2470,13 +2611,16 @@ bool SocketStreamReadReady(u32 idx)
     if (!pin)
         return false;
     (void)ReconcileRetiredStreamTcb(pin);
+    LoopbackPipeOpGuard recv_pipe;
     SocketSnapshot state;
     {
         sync::SpinLockGuard guard(g_sock_lock);
-        const Socket& s = *pin.socket;
+        Socket& s = pin.mutable_socket();
         if (!s.in_use || s.closing)
             return false;
         state = SnapshotSocketLocked(s);
+        if (s.type == kSocketTypeStream && !s.listening && (s.shutdown_flags & 0x1) == 0 && s.loopback_paired)
+            (void)recv_pipe.AcquireLocked(s, LoopbackPipeDir::Recv);
     }
     if (state.type == kSocketTypeDgram)
         return state.udp_count > 0 || (state.shutdown_flags & 0x1) != 0;
@@ -2488,8 +2632,14 @@ bool SocketStreamReadReady(u32 idx)
     }
     if ((state.shutdown_flags & 0x1) != 0)
         return true;
-    if (state.loopback_paired && state.loopback_pipe_recv_idx >= 0)
-        return ::duetos::ipc::PipeReadReady(static_cast<u32>(state.loopback_pipe_recv_idx));
+    if (state.loopback_paired)
+    {
+        if (!recv_pipe)
+            return true;
+        const bool ready = ::duetos::ipc::PipeReadReady(recv_pipe.pipe_idx());
+        recv_pipe.Release();
+        return ready;
+    }
     if (state.connected && state.tcb != tcp::kInvalidTcbId)
         return tcp::RecvPendingBytes(state.tcb) > 0 || tcp::PeerClosed(state.tcb);
     return false;
@@ -2502,18 +2652,27 @@ bool SocketStreamWriteReady(u32 idx)
     SocketOperationPin pin(idx);
     if (!pin)
         return false;
+    LoopbackPipeOpGuard send_pipe;
     SocketSnapshot state;
     {
         sync::SpinLockGuard guard(g_sock_lock);
-        const Socket& s = *pin.socket;
+        Socket& s = pin.mutable_socket();
         if (!s.in_use || s.closing)
             return false;
         state = SnapshotSocketLocked(s);
+        if ((s.shutdown_flags & 0x2) == 0 && s.loopback_paired)
+            (void)send_pipe.AcquireLocked(s, LoopbackPipeDir::Send);
     }
     if ((state.shutdown_flags & 0x2) != 0)
         return true;
-    if (state.loopback_paired && state.loopback_pipe_send_idx >= 0)
-        return ::duetos::ipc::PipeWriteReady(static_cast<u32>(state.loopback_pipe_send_idx));
+    if (state.loopback_paired)
+    {
+        if (!send_pipe)
+            return true;
+        const bool ready = ::duetos::ipc::PipeWriteReady(send_pipe.pipe_idx());
+        send_pipe.Release();
+        return ready;
+    }
     if (state.connected && state.tcb != tcp::kInvalidTcbId)
         return tcp::SendFreeBytes(state.tcb) > 0 || tcp::PeerClosed(state.tcb);
     return true;
@@ -2548,7 +2707,11 @@ i32 SocketUnixPeerOf(u32 idx)
         return -1;
     sync::SpinLockGuard guard(g_sock_lock);
     const Socket& s = g_pool[idx];
-    if (!s.in_use || s.closing || s.family != kSocketDomainUnix)
+    if (!s.in_use || s.closing || s.family != kSocketDomainUnix || s.unix_peer_idx < 0 ||
+        static_cast<u32>(s.unix_peer_idx) >= kSocketPoolCap || s.unix_peer_generation == 0)
+        return -1;
+    const Socket& peer = g_pool[s.unix_peer_idx];
+    if (!peer.in_use || peer.closing || peer.family != kSocketDomainUnix || peer.generation != s.unix_peer_generation)
         return -1;
     return s.unix_peer_idx;
 }
@@ -2567,11 +2730,11 @@ SocketRef SocketUnixPeerRef(u32 idx)
     sync::SpinLockGuard guard(g_sock_lock);
     const Socket& s = g_pool[idx];
     if (!s.in_use || s.closing || s.family != kSocketDomainUnix || s.unix_peer_idx < 0 ||
-        static_cast<u32>(s.unix_peer_idx) >= kSocketPoolCap)
+        static_cast<u32>(s.unix_peer_idx) >= kSocketPoolCap || s.unix_peer_generation == 0)
         return kInvalidSocketRef;
     const u32 peer_idx = static_cast<u32>(s.unix_peer_idx);
     const Socket& peer = g_pool[peer_idx];
-    if (!peer.in_use || peer.closing)
+    if (!peer.in_use || peer.closing || peer.family != kSocketDomainUnix || peer.generation != s.unix_peer_generation)
         return kInvalidSocketRef;
     return SocketRef{peer_idx, peer.generation};
 }
@@ -2632,11 +2795,13 @@ bool SocketPairUnix(u16 type, i32* out_a, i32* out_b)
             sa.loopback_pipe_send_idx = a2b;
             sa.loopback_pipe_recv_idx = b2a;
             sa.unix_peer_idx = b;
+            sa.unix_peer_generation = sb.generation;
             sb.connected = true;
             sb.loopback_paired = true;
             sb.loopback_pipe_send_idx = b2a;
             sb.loopback_pipe_recv_idx = a2b;
             sb.unix_peer_idx = a;
+            sb.unix_peer_generation = sa.generation;
             ++g_stats.connects;
         }
     }
@@ -2647,8 +2812,10 @@ bool SocketPairUnix(u16 type, i32* out_a, i32* out_b)
         Socket& sb = g_pool[b];
         sa.connected = true;
         sa.unix_peer_idx = b;
+        sa.unix_peer_generation = sb.generation;
         sb.connected = true;
         sb.unix_peer_idx = a;
+        sb.unix_peer_generation = sa.generation;
         ++g_stats.connects;
     }
 
@@ -2705,6 +2872,7 @@ bool SocketConnectUnix(u32 idx, const char* path, u32 path_len)
     if (stype == kSocketTypeDgram)
     {
         s.unix_peer_idx = static_cast<i32>(target_idx);
+        s.unix_peer_generation = g_pool[target_idx].generation;
         s.connected = true;
         ++g_stats.connects;
         sync::SpinLockRelease(g_sock_lock, flags);
@@ -2715,6 +2883,7 @@ bool SocketConnectUnix(u32 idx, const char* path, u32 path_len)
         sync::SpinLockRelease(g_sock_lock, flags);
         return false;
     }
+    const u64 target_gen = g_pool[target_idx].generation;
     sync::SpinLockRelease(g_sock_lock, flags);
 
     const i32 accepted_idx = SocketAlloc(kSocketDomainUnix, kSocketTypeStream);
@@ -2737,6 +2906,7 @@ bool SocketConnectUnix(u32 idx, const char* path, u32 path_len)
 
     flags = sync::SpinLockAcquire(g_sock_lock);
     if (!g_pool[idx].in_use || g_pool[idx].closing || !g_pool[target_idx].in_use || g_pool[target_idx].closing ||
+        g_pool[target_idx].family != kSocketDomainUnix || g_pool[target_idx].generation != target_gen ||
         !g_pool[target_idx].listening || g_pool[target_idx].loopback_pending_accept_idx != -1)
     {
         sync::SpinLockRelease(g_sock_lock, flags);
@@ -2755,12 +2925,14 @@ bool SocketConnectUnix(u32 idx, const char* path, u32 path_len)
     cs.loopback_pipe_send_idx = c2s_pipe;
     cs.loopback_pipe_recv_idx = s2c_pipe;
     cs.unix_peer_idx = accepted_idx;
+    cs.unix_peer_generation = as.generation;
     as.connected = true;
     as.bound = true;
     as.loopback_paired = true;
     as.loopback_pipe_send_idx = s2c_pipe;
     as.loopback_pipe_recv_idx = c2s_pipe;
     as.unix_peer_idx = static_cast<i32>(idx);
+    as.unix_peer_generation = cs.generation;
     as.unix_path_len = ls.unix_path_len;
     for (u32 i = 0; i < ls.unix_path_len && i < kSocketUnixPathCap; ++i)
         as.unix_path[i] = ls.unix_path[i];
@@ -2796,6 +2968,7 @@ i64 SocketSendUnixDgram(u32 idx, const char* dst_path, u32 dst_path_len, const u
             return -32;
 
         u32 target_idx = kSocketPoolCap;
+        bool use_connected_peer = false;
         if (dst_path != nullptr && dst_path_len > 0)
         {
             target_idx = FindUnixBoundLocked(dst_path, dst_path_len, kSocketTypeDgram);
@@ -2805,6 +2978,7 @@ i64 SocketSendUnixDgram(u32 idx, const char* dst_path, u32 dst_path_len, const u
         else if (s.unix_peer_idx >= 0 && static_cast<u32>(s.unix_peer_idx) < kSocketPoolCap)
         {
             target_idx = static_cast<u32>(s.unix_peer_idx);
+            use_connected_peer = true;
         }
         else
         {
@@ -2812,7 +2986,10 @@ i64 SocketSendUnixDgram(u32 idx, const char* dst_path, u32 dst_path_len, const u
         }
 
         Socket& target = g_pool[target_idx];
-        if (!target.in_use || target.closing || target.type != kSocketTypeDgram || target.udp_rx == nullptr)
+        if (!target.in_use || target.closing || target.family != kSocketDomainUnix || target.type != kSocketTypeDgram ||
+            target.udp_rx == nullptr)
+            return -111; // -ECONNREFUSED
+        if (use_connected_peer && (s.unix_peer_generation == 0 || target.generation != s.unix_peer_generation))
             return -111; // -ECONNREFUSED
         if ((target.shutdown_flags & 0x1) != 0)
             return -32;
@@ -2826,7 +3003,12 @@ i64 SocketSendUnixDgram(u32 idx, const char* dst_path, u32 dst_path_len, const u
         target.udp_head = (target.udp_head + 1) % kSocketUdpRxQueueCap;
         ++target.udp_count;
         d.src_ip = {};
+        d.src_ip6 = {};
         d.src_port = 0;
+        d.is_ipv6 = false;
+        d._pad_dgram[0] = 0;
+        d._pad_dgram[1] = 0;
+        d._pad_dgram[2] = 0;
         d.src_unix_path_len = static_cast<u16>(s.unix_path_len);
         for (u32 i = 0; i < s.unix_path_len && i < kSocketUnixPathCap; ++i)
             d.src_unix_path[i] = s.unix_path[i];
@@ -2869,10 +3051,10 @@ void SocketGetUnixPeer(u32 idx, char* out, u32 cap, u32* out_len)
     sync::SpinLockGuard guard(g_sock_lock);
     const Socket& s = g_pool[idx];
     if (!s.in_use || s.closing || s.family != kSocketDomainUnix || s.unix_peer_idx < 0 ||
-        static_cast<u32>(s.unix_peer_idx) >= kSocketPoolCap)
+        static_cast<u32>(s.unix_peer_idx) >= kSocketPoolCap || s.unix_peer_generation == 0)
         return;
     const Socket& peer = g_pool[s.unix_peer_idx];
-    if (!peer.in_use || peer.closing)
+    if (!peer.in_use || peer.closing || peer.family != kSocketDomainUnix || peer.generation != s.unix_peer_generation)
         return;
     const u32 n = (peer.unix_path_len < cap) ? peer.unix_path_len : cap;
     for (u32 i = 0; i < n; ++i)
@@ -2891,13 +3073,16 @@ i64 SocketSendStreamNonblocking(u32 idx, const u8* data, u32 len)
     if (!pin)
         return -9;
     (void)ReconcileRetiredStreamTcb(pin);
+    LoopbackPipeOpGuard send_pipe;
     SocketSnapshot state;
     {
         sync::SpinLockGuard guard(g_sock_lock);
-        const Socket& s = *pin.socket;
+        Socket& s = pin.mutable_socket();
         if (!s.in_use || s.closing || s.type != kSocketTypeStream)
             return -88;
         state = SnapshotSocketLocked(s);
+        if (s.loopback_paired && s.connected && (s.shutdown_flags & 0x2) == 0 && len > 0)
+            (void)send_pipe.AcquireLocked(s, LoopbackPipeDir::Send);
     }
     if ((state.shutdown_flags & 0x2) != 0)
         return -32;
@@ -2905,12 +3090,15 @@ i64 SocketSendStreamNonblocking(u32 idx, const u8* data, u32 len)
         return -107;
     if (len == 0)
         return 0;
-    if (state.loopback_paired && state.loopback_pipe_send_idx >= 0)
+    if (state.loopback_paired)
     {
+        if (!send_pipe)
+            return -32;
         // Decided under the pool lock: a PipeWriteReady probe followed by the
         // blocking PipeWriteKernel could park this non-blocking send when a
         // competing sender filled the ring in the gap.
-        const i64 wrote = ::duetos::ipc::PipeTryWriteKernel(static_cast<u32>(state.loopback_pipe_send_idx), data, len);
+        const i64 wrote = ::duetos::ipc::PipeTryWriteKernel(send_pipe.pipe_idx(), data, len);
+        send_pipe.Release();
         if (wrote > 0)
         {
             {
@@ -2951,22 +3139,28 @@ i64 SocketRecvStreamNonblocking(u32 idx, u8* out, u32 cap)
     if (!pin)
         return -9;
     (void)ReconcileRetiredStreamTcb(pin);
+    LoopbackPipeOpGuard recv_pipe;
     SocketSnapshot state;
     {
         sync::SpinLockGuard guard(g_sock_lock);
-        const Socket& s = *pin.socket;
+        Socket& s = pin.mutable_socket();
         if (!s.in_use || s.closing || s.type != kSocketTypeStream)
             return -88;
         state = SnapshotSocketLocked(s);
+        if (s.loopback_paired && s.connected && (s.shutdown_flags & 0x1) == 0)
+            (void)recv_pipe.AcquireLocked(s, LoopbackPipeDir::Recv);
     }
     if ((state.shutdown_flags & 0x1) != 0)
         return 0;
     if (!state.connected)
         return -107;
-    if (state.loopback_paired && state.loopback_pipe_recv_idx >= 0)
+    if (state.loopback_paired)
     {
+        if (!recv_pipe)
+            return 0;
         // kPipeErrWouldBlock is -EAGAIN; decided under the pool lock (see send).
-        const i64 got = ::duetos::ipc::PipeTryReadKernel(static_cast<u32>(state.loopback_pipe_recv_idx), out, cap);
+        const i64 got = ::duetos::ipc::PipeTryReadKernel(recv_pipe.pipe_idx(), out, cap);
+        recv_pipe.Release();
         if (got > 0)
         {
             {

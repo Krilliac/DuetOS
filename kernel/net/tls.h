@@ -421,10 +421,12 @@ struct Connection
     // rejection even when a hostile peer splits ServerHello across records.
     bool check_tls13_downgrade;
 
-    // Optional certificate-body verifier invoked synchronously inside
+    // Required certificate-body verifier invoked synchronously inside
     // DispatchServerHandshake on the exact reassembled Certificate body
-    // whose leaf public key is about to populate `server_rsa` (before
-    // EmitClientKeyAndFinish can ever encrypt the PreMasterSecret).
+    // whose leaf public key is about to populate `server_rsa` or
+    // `server_ec_point` (before EmitClientKeyAndFinish or ServerKeyExchange
+    // signature verification can use it). Leaving this nullptr fails closed
+    // ("no certificate verifier installed").
     using CertBodyVerifyFn = bool (*)(const u8* cert_body, u32 cert_body_len, const char* hostname, void* ctx);
     CertBodyVerifyFn cert_verify_cb;
     void* cert_verify_ctx;
@@ -474,8 +476,9 @@ struct Connection
     // A CertificateStatus message is accepted only when we offered AND the
     // ServerHello echoed an empty status_request extension, at most once,
     // strictly after Certificate and before ServerKeyExchange /
-    // ServerHelloDone. `ocsp_staple_cb` (optional) receives the DER
-    // OCSPResponse synchronously; returning false aborts the handshake. The
+    // ServerHelloDone. `ocsp_staple_cb` is required whenever a stapled
+    // CertificateStatus arrives (nullptr fails closed); it receives the DER
+    // OCSPResponse synchronously and returning false aborts the handshake. The
     // DER pointer aliases hs_reasm and is valid only for the call.
     bool status_request_offered;
     bool server_status_request_acked;

@@ -26,8 +26,9 @@
  * All public operations are IRQ-safe and thread-safe. One internal
  * spinlock publishes rules, counters, denial records, conntrack, and
  * rate-limit state as a coherent domain; readers receive complete snapshots.
- * Tick reads, klog output, network callbacks, and notification delivery are
- * deliberately deferred until after that lock is released.
+ * Tick reads, klog output, and network callbacks stay outside that lock, and
+ * denial notifications are enqueued under the lock for asynchronous delivery
+ * by a dedicated worker task under CompositorLock (never on the packet path).
  */
 
 namespace duetos::net::firewall
@@ -179,8 +180,9 @@ const char* TcpStateName(TcpState s);
 /// fired. Increments the matched rule's hit counter. `tcp_flags`
 /// is the TCP header's flag byte (offset 13) when proto==Tcp; it
 /// drives the conntrack state transitions and is ignored for
-/// other protocols. Denial notification is prepared while state is
-/// committed, then delivered after the firewall lock is released.
+/// other protocols. Denial notifications are queued under the
+/// firewall lock and delivered asynchronously off the packet path
+/// by the `fw-toast` worker task under `CompositorLock`.
 Action FwEvaluate(Direction dir, Proto proto, Ipv4Address src_ip, Ipv4Address dst_ip, u16 src_port, u16 dst_port,
                   u8 tcp_flags, u32* matched_index);
 
@@ -381,6 +383,15 @@ void FwSeedExceptionsFromCmdline(const char* cmdline);
 /// those came from the boot cmdline.
 u32 FwExceptionCount();
 u32 FwCmdlineSeededCount();
+
+/// Number of queued denial notifications awaiting asynchronous delivery.
+u32 FwPendingToastCount();
+
+/// Drain up to `max_count` queued denial toasts (`0` = drain all) and deliver
+/// them via `NotifyShowKind` under `CompositorLock`. Must only run in task
+/// context (driven by the `fw-toast` worker or host tests), never from IRQ or
+/// packet RX/TX paths. Returns the number of toasts delivered.
+u32 FwDrainPendingToasts(u32 max_count = 0);
 
 /// Boot-time self-test. Exercises add / match / miss / default
 /// / hit-counter / mask matching, and both directions of the

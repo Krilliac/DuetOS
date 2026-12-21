@@ -115,8 +115,9 @@
  *     (CKA_TRUST_SERVER_AUTH = CKT_NSS_TRUSTED_DELEGATOR), generated from
  *     certdata.txt by tools/build/gen-root-store.py into
  *     x509_root_store_generated.h with per-root SHA-256 pins and NSS
- *     server distrust-after dates (applied to the leaf's notBefore), plus
- *     the synthetic test roots used by the self-test fixtures.
+ *     server distrust-after dates (applied to the leaf's notBefore).
+ *     Synthetic self-test roots are never admitted to this store; they
+ *     are passed only as explicit anchors inside X509VerifySelfTest().
  *
  * GAP (deliberately unimplemented — fail closed on each):
  *   - Other signature schemes: Ed448, brainpool, legacy sha1WithRSA /

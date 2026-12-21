@@ -2,8 +2,12 @@
 
 #include "core/boot_cmdline.h"
 #include "drivers/video/notify.h"
+#if !defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)
+#include "drivers/video/widget.h"
+#endif
 #include "log/klog.h"
 #include "net/fw_exception.h"
+#include "sched/sched.h"
 #include "security/exception_id.h"
 #include "sync/lockdep.h"
 #include "sync/spinlock.h"
@@ -78,6 +82,21 @@ constexpr const char* kCmdlineAllowKey = "fw-allow";
 constexpr u64 kDenialToastCooldownTicks = 5 * 100; // ~5s at kSchedulerHz
 constinit u64 g_last_toast_ticks = 0;
 constinit bool g_toast_armed = false;
+
+// Bounded FIFO of denial toasts queued on the packet path and drained by the
+// dedicated `fw-toast` worker task under CompositorLock, so packet RX/TX and
+// IRQ paths never touch non-IRQ-safe video/audio state.
+constexpr u32 kPendingToastCap = 8;
+struct PendingToast
+{
+    char text[duetos::drivers::video::kNotifyMaxText];
+};
+constinit PendingToast g_pending_toasts[kPendingToastCap] = {};
+constinit u32 g_pending_toast_head = 0;
+constinit u32 g_pending_toast_tail = 0;
+constinit u32 g_pending_toast_count = 0;
+constinit sched::WaitQueue g_toast_wq = {.head = nullptr, .tail = nullptr};
+constinit bool g_toast_worker_started = false;
 
 // One IRQ-save lock publishes the firewall's mutually related rule, stats,
 // denial-log, conntrack, and toast-rate state. It is intentionally never held
@@ -475,6 +494,38 @@ bool PrepareDenialToastLocked(const DenialRecord& r, u64 now, char* text, u32 te
     return true;
 }
 
+void EnqueuePendingToastLocked(const char* text)
+{
+    if (text == nullptr || text[0] == '\0')
+        return;
+    if (g_pending_toast_count == kPendingToastCap)
+    {
+        // Ring full: drop the oldest queued denial so the latest stays visible.
+        g_pending_toast_head = (g_pending_toast_head + 1u) % kPendingToastCap;
+        --g_pending_toast_count;
+    }
+    PendingToast& slot = g_pending_toasts[g_pending_toast_tail];
+    u32 i = 0;
+    while (i + 1u < sizeof(slot.text) && text[i] != '\0')
+    {
+        slot.text[i] = text[i];
+        ++i;
+    }
+    slot.text[i] = '\0';
+    g_pending_toast_tail = (g_pending_toast_tail + 1u) % kPendingToastCap;
+    ++g_pending_toast_count;
+}
+
+void FwToastWorkerEntry(void*)
+{
+    while (true)
+    {
+        const u32 drained = FwDrainPendingToasts(0);
+        if (drained == 0)
+            (void)sched::WaitQueueBlockTimeout(&g_toast_wq, 50u);
+    }
+}
+
 DenialRecord LogDenialLocked(Direction dir, Proto proto, Ipv4Address src_ip, Ipv4Address dst_ip, u16 src_port,
                              u16 dst_port, u32 matched_rule, u64 now)
 {
@@ -628,8 +679,32 @@ void FwInit()
     g_cmdline_seeded = 0;
     g_toast_armed = false;
     g_last_toast_ticks = 0;
+    for (u32 i = 0; i < kPendingToastCap; ++i)
+    {
+        g_pending_toasts[i] = PendingToast{};
+    }
+    g_pending_toast_head = 0;
+    g_pending_toast_tail = 0;
+    g_pending_toast_count = 0;
+    const bool start_toast_worker = !g_toast_worker_started;
+    g_toast_worker_started = true;
     ConntrackResetLocked();
     sync::SpinLockRelease(g_firewall_lock, flags);
+    if (start_toast_worker)
+    {
+        const sched::TaskCreateResult worker = sched::SchedCreate(FwToastWorkerEntry, nullptr, "fw-toast");
+#if !defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)
+        if (!worker.created)
+        {
+            const sync::IrqFlags retry_flags = sync::SpinLockAcquire(g_firewall_lock);
+            g_toast_worker_started = false;
+            sync::SpinLockRelease(g_firewall_lock, retry_flags);
+            KLOG_WARN("net/firewall", "fw-toast worker spawn failed; notifications will stay queued");
+        }
+#else
+        (void)worker;
+#endif
+    }
     KLOG_INFO("net/firewall", "rule-table reset; defaults=allow/allow");
 
     // Seed operator exceptions from the boot cmdline. Runs after the
@@ -1077,7 +1152,7 @@ Action FwEvaluate(Direction dir, Proto proto, Ipv4Address src_ip, Ipv4Address ds
 {
     const u64 now = ::duetos::time::TickCount();
     char toast_text[duetos::drivers::video::kNotifyMaxText] = {};
-    bool show_toast = false;
+    bool wake_toast_worker = false;
     bool explicit_match = false;
     u32 matched = kFwMaxRules;
     Action verdict = Action::Allow;
@@ -1109,7 +1184,11 @@ Action FwEvaluate(Direction dir, Proto proto, Ipv4Address src_ip, Ipv4Address ds
                 else
                     ++g_stats.egress_denied;
                 const DenialRecord denial = LogDenialLocked(dir, proto, src_ip, dst_ip, src_port, dst_port, i, now);
-                show_toast = PrepareDenialToastLocked(denial, now, toast_text, sizeof(toast_text));
+                if (PrepareDenialToastLocked(denial, now, toast_text, sizeof(toast_text)))
+                {
+                    EnqueuePendingToastLocked(toast_text);
+                    wake_toast_worker = true;
+                }
             }
             break;
         }
@@ -1136,16 +1215,65 @@ Action FwEvaluate(Direction dir, Proto proto, Ipv4Address src_ip, Ipv4Address ds
                 ++g_stats.egress_denied;
             const DenialRecord denial =
                 LogDenialLocked(dir, proto, src_ip, dst_ip, src_port, dst_port, kFwMaxRules, now);
-            show_toast = PrepareDenialToastLocked(denial, now, toast_text, sizeof(toast_text));
+            if (PrepareDenialToastLocked(denial, now, toast_text, sizeof(toast_text)))
+            {
+                EnqueuePendingToastLocked(toast_text);
+                wake_toast_worker = true;
+            }
         }
     }
     sync::SpinLockRelease(g_firewall_lock, flags);
 
     if (matched_index != nullptr)
         *matched_index = matched;
-    if (show_toast)
-        duetos::drivers::video::NotifyShowKind(toast_text, duetos::drivers::video::NotifyKind::Warning);
+    if (wake_toast_worker)
+        (void)sched::WaitQueueWakeOne(&g_toast_wq);
     return verdict;
+}
+
+u32 FwPendingToastCount()
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_firewall_lock);
+    const u32 count = g_pending_toast_count;
+    sync::SpinLockRelease(g_firewall_lock, flags);
+    return count;
+}
+
+u32 FwDrainPendingToasts(u32 max_count)
+{
+    u32 delivered = 0;
+    while (max_count == 0 || delivered < max_count)
+    {
+        char text[duetos::drivers::video::kNotifyMaxText] = {};
+        bool have_toast = false;
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_firewall_lock);
+        if (g_pending_toast_count > 0)
+        {
+            const PendingToast& slot = g_pending_toasts[g_pending_toast_head];
+            u32 i = 0;
+            while (i + 1u < sizeof(text) && slot.text[i] != '\0')
+            {
+                text[i] = slot.text[i];
+                ++i;
+            }
+            text[i] = '\0';
+            g_pending_toast_head = (g_pending_toast_head + 1u) % kPendingToastCap;
+            --g_pending_toast_count;
+            have_toast = true;
+        }
+        sync::SpinLockRelease(g_firewall_lock, flags);
+        if (!have_toast)
+            break;
+#if !defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)
+        duetos::drivers::video::CompositorLock();
+#endif
+        duetos::drivers::video::NotifyShowKind(text, duetos::drivers::video::NotifyKind::Warning);
+#if !defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)
+        duetos::drivers::video::CompositorUnlock();
+#endif
+        ++delivered;
+    }
+    return delivered;
 }
 
 Action FwEvaluateEgressIpv4Fragment(u8 raw_proto, Ipv4Address src_ip, Ipv4Address dst_ip, u16 ident,

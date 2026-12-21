@@ -10370,3 +10370,81 @@ host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clon
 host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clone.cpp "bool VforkReleased" lmb_vfork_released)
 host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clone.cpp "void VforkFree" lmb_vfork_free)
 host_kernel_function(linux_membarrier_handler_l10b subsystems/linux/syscall_clone.cpp "void LinuxVforkRelease" lmb_vfork_release)
+
+# Deep Pass FIX-dp-net-tls-fw: gm:s29:00 (deferred firewall toasts), gm:s31:00/s38:00
+# (fail-closed TLS 1.2 + wget X.509 verification), gm:s33:00 (no synthetic fixture roots
+# in production X.509 trust store), gm:s31:01 (loopback pipe pin across SocketShutdown),
+# gm:s31:02 (AF_UNIX peer family/generation validation + zeroed SocketDgram v6 fields).
+add_test(
+    NAME dp_net_tls_fw_contract
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-dp-net-tls-fw-contract.py"
+)
+if(NOT MSVC)
+    add_host_test(dp_net_tls_fw)
+    host_kernel_function(dp_net_tls_fw shell/shell_wget.cpp "bool WgetVerifyCertificateBody" dp_wget_verify_cert)
+    target_compile_definitions(test_dp_net_tls_fw PRIVATE DUETOS_HOST_TEST=1)
+    target_compile_options(
+        test_dp_net_tls_fw
+        PRIVATE
+            -Wno-conversion
+            -Wno-sign-conversion
+            -Wno-unused-variable
+            -Wno-unused-parameter
+            -Wno-comment
+    )
+    target_include_directories(
+        test_dp_net_tls_fw
+        BEFORE
+        PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+    )
+    target_include_directories(
+        test_dp_net_tls_fw
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_rust/include"
+    )
+    target_sources(
+        test_dp_net_tls_fw
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/tls.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/net/x509_verify.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/asn1.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+            $<TARGET_OBJECTS:tls_revocation_kernel_objs>
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
+            "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
+    )
+    add_dependencies(test_dp_net_tls_fw duetos_net_security_host_rust)
+    target_link_libraries(
+        test_dp_net_tls_fw
+        PRIVATE
+            Threads::Threads
+            "${DUETOS_NET_SECURITY_HOST_STATICLIB}"
+    )
+    set_property(
+        TARGET test_dp_net_tls_fw
+        APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_SECURITY_HOST_STATICLIB}"
+    )
+endif()

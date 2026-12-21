@@ -38,7 +38,9 @@
 
 #include "shell/shell_internal.h"
 
+#include "crypto/p256.h"
 #include "crypto/sha256.h"
+#include "crypto/wipe.h"
 #include "drivers/video/console.h"
 #include "drivers/video/notify.h"
 #include "fs/fat32.h"
@@ -48,7 +50,9 @@
 #include "net/socket.h"
 #include "net/stack.h"
 #include "net/tls.h"
+#include "net/x509_verify.h"
 #include "sched/sched.h"
+#include "time/timekeeper.h"
 #include "util/crc32.h"
 #include "util/random.h"
 
@@ -413,6 +417,59 @@ void MkdirParents(const duetos::fs::fat32::Volume* vol, const char* path)
     }
 }
 
+// Verify a TLS 1.2 Certificate handshake body (RFC 5246 7.4.2) against the
+// embedded X.509 trust store and the dialed hostname at the floored wall-clock
+// time. Fails closed on malformed length framing, missing hostname, untrusted
+// chain, or invalid signature/validity window.
+bool WgetVerifyCertificateBody(const u8* cert_body, u32 cert_body_len, const char* hostname, void*)
+{
+    if (cert_body == nullptr || cert_body_len < 6 || hostname == nullptr || hostname[0] == '\0')
+        return false;
+    auto u24 = [](const u8* p) -> u32
+    { return (static_cast<u32>(p[0]) << 16) | (static_cast<u32>(p[1]) << 8) | static_cast<u32>(p[2]); };
+
+    const u32 list_len = u24(cert_body);
+    if (list_len < 3 || 3u + list_len != cert_body_len)
+        return false;
+
+    const u8* leaf = nullptr;
+    u32 leaf_len = 0;
+    const u8* inters[duetos::net::x509::kMaxChainCerts] = {};
+    u32 inter_lens[duetos::net::x509::kMaxChainCerts] = {};
+    u32 inter_count = 0;
+
+    u32 off = 3;
+    const u32 list_end = 3u + list_len;
+    bool have_leaf = false;
+    while (off + 3 <= list_end)
+    {
+        const u32 cert_len = u24(cert_body + off);
+        off += 3;
+        if (cert_len == 0 || off + cert_len > list_end)
+            return false;
+        const u8* cert = cert_body + off;
+        if (!have_leaf)
+        {
+            leaf = cert;
+            leaf_len = cert_len;
+            have_leaf = true;
+        }
+        else if (inter_count < duetos::net::x509::kMaxChainCerts)
+        {
+            inters[inter_count] = cert;
+            inter_lens[inter_count] = cert_len;
+            ++inter_count;
+        }
+        off += cert_len;
+    }
+    if (!have_leaf || off != list_end)
+        return false;
+
+    const u64 now_unix = duetos::time::RealtimeUnixFloored();
+    return duetos::net::x509::Verify(leaf, leaf_len, inter_count > 0 ? inters : nullptr,
+                                     inter_count > 0 ? inter_lens : nullptr, inter_count, hostname, now_unix);
+}
+
 // Walks the TLS handshake against a connected stream socket.
 // Sends ClientHello, receives server records into a heap stage
 // buffer until a server flight is complete, hands the bytes to
@@ -422,10 +479,36 @@ void MkdirParents(const duetos::fs::fat32::Volume* vol, const char* path)
 bool TlsHandshakeOverSocket(u32 sock, duetos::net::tls::Connection* c, const u8 client_random[32], const u8 pms[48],
                             const char* sni_hostname)
 {
+    if (c == nullptr || sni_hostname == nullptr || sni_hostname[0] == '\0')
+        return false;
+
     u8 out_buf[2048];
     u32 out_len = duetos::net::tls::ConnectionStart(c, client_random, pms, sni_hostname, out_buf, sizeof(out_buf));
     if (out_len == 0)
         return false;
+
+    // Seed ephemeral ECDHE keys (X25519 + secp256r1) and install the X.509
+    // chain + hostname verifier before any server bytes are fed.
+    u8 x25519_priv[duetos::net::tls::kX25519KeyBytes];
+    u8 p256_priv[duetos::net::tls::kP256ScalarBytes];
+    duetos::crypto::ScopeWipe wipe_x25519(x25519_priv, sizeof(x25519_priv));
+    duetos::crypto::ScopeWipe wipe_p256(p256_priv, sizeof(p256_priv));
+    duetos::core::RandomFillBytes(x25519_priv, sizeof(x25519_priv));
+    bool have_p256 = false;
+    for (u32 attempt = 0; attempt < 8 && !have_p256; ++attempt)
+    {
+        duetos::core::RandomFillBytes(p256_priv, sizeof(p256_priv));
+        have_p256 = duetos::crypto::P256PrivateIsValid(p256_priv);
+    }
+    if (!have_p256 || !duetos::net::tls::ConnectionSetP256Key(c, p256_priv))
+    {
+        c->state = duetos::net::tls::State::Failed;
+        c->err = "ephemeral P-256 key generation failed";
+        return false;
+    }
+    duetos::net::tls::ConnectionSetEcdheKey(c, x25519_priv);
+    c->cert_verify_cb = &WgetVerifyCertificateBody;
+    c->cert_verify_ctx = nullptr;
     {
         u32 sent = 0;
         while (sent < out_len)
@@ -545,6 +628,7 @@ void DoHttpsFetch(const ParsedUrl& url, const char* dest)
     // version (RFC 5246 §7.4.7.1).
     u8 client_random[32];
     u8 pms[48];
+    duetos::crypto::ScopeWipe wipe_pms(pms, sizeof(pms));
     duetos::core::RandomFillBytes(client_random, sizeof(client_random));
     duetos::core::RandomFillBytes(pms, sizeof(pms));
     pms[0] = 0x03;
@@ -557,8 +641,9 @@ void DoHttpsFetch(const ParsedUrl& url, const char* dest)
         ConsoleWriteln("WGET: OOM tls connection state");
         return;
     }
+    *c = duetos::net::tls::Connection{};
 
-    ConsoleWriteln("WGET: starting TLS handshake (RSA + AES-128-GCM)...");
+    ConsoleWriteln("WGET: starting TLS 1.2 handshake (X.509 verified)...");
     const bool handshake_ok = TlsHandshakeOverSocket(static_cast<u32>(sock), c, client_random, pms, url.host);
     if (!handshake_ok)
     {
@@ -569,10 +654,8 @@ void DoHttpsFetch(const ParsedUrl& url, const char* dest)
             ConsoleWrite(c->err);
         }
         ConsoleWriteln("");
-        ConsoleWriteln("      Note: v0 only offers TLS_RSA_WITH_AES_128_GCM_SHA256.");
-        ConsoleWriteln("      Most modern CDNs only accept ECDHE. ECDHE support");
-        ConsoleWriteln("      lands when Tier 2 of the TLS roadmap ships.");
         duetos::net::SocketRelease(static_cast<u32>(sock));
+        duetos::net::tls::ConnectionWipeSecrets(c);
         duetos::mm::KFree(c);
         return;
     }
@@ -589,6 +672,7 @@ void DoHttpsFetch(const ParsedUrl& url, const char* dest)
     {
         ConsoleWriteln("WGET: failed to encrypt HTTP request");
         duetos::net::SocketRelease(static_cast<u32>(sock));
+        duetos::net::tls::ConnectionWipeSecrets(c);
         duetos::mm::KFree(c);
         return;
     }
@@ -617,6 +701,7 @@ void DoHttpsFetch(const ParsedUrl& url, const char* dest)
         if (plain != nullptr)
             duetos::mm::KFree(plain);
         duetos::net::SocketRelease(static_cast<u32>(sock));
+        duetos::net::tls::ConnectionWipeSecrets(c);
         duetos::mm::KFree(c);
         ConsoleWriteln("WGET: OOM read buffers");
         return;
@@ -680,6 +765,7 @@ void DoHttpsFetch(const ParsedUrl& url, const char* dest)
     }
 done:
     duetos::net::SocketRelease(static_cast<u32>(sock));
+    duetos::net::tls::ConnectionWipeSecrets(c);
     duetos::mm::KFree(c);
     duetos::mm::KFree(enc_in);
 

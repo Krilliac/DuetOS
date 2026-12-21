@@ -3565,41 +3565,29 @@ struct TrustAnchor
     const u8* der;
     u32 der_len;
     const char* name;
-    bool is_fixture;           // synthetic test root (not part of the real-root self-verify count)
     u64 server_distrust_after; // Unix seconds; 0 = none (NSS CKA_NSS_SERVER_DISTRUST_AFTER)
-    const u8* sha256;          // DER SHA-256 pin (generated roots only; nullptr for fixtures)
+    const u8* sha256;          // DER SHA-256 pin
 };
 
-// Synthetic test roots stay in the store so the self-test fixtures
-// (test.duetos.local / deep.duetos.local / ec.test.duetos.local) keep
-// verifying. is_fixture=true excludes them from the real-root tally.
-constexpr TrustAnchor kFixtureAnchors[] = {
-    {kFixtureRootDer, static_cast<u32>(sizeof(kFixtureRootDer)), "DuetOS Test Root CA", true, 0, nullptr},
-    {kEcFixtureRootDer, static_cast<u32>(sizeof(kEcFixtureRootDer)), "DuetOS ECDSA Test Root CA", true, 0, nullptr},
-};
-constexpr u32 kFixtureAnchorCount = static_cast<u32>(sizeof(kFixtureAnchors) / sizeof(kFixtureAnchors[0]));
-
-// Count of real (non-test) anchors: the generated CCADB / NSS table. The
-// self-test asserts each parses, matches its SHA-256 pin, and that one RSA
-// and one ECDSA representative self-verify.
+// Production trust store contains ONLY the generated CCADB / NSS server-auth
+// roots. Synthetic self-test fixture roots (kFixtureRootDer / kEcFixtureRootDer)
+// are never admitted here and are exercised only via explicit anchor helpers.
 constexpr u32 kRealRootCount = rootstore::kGeneratedRootCount;
-constexpr u32 kTrustStoreCount = kFixtureAnchorCount + kRealRootCount;
+constexpr u32 kTrustStoreCount = kRealRootCount;
 static_assert(kRealRootCount > 0, "generated root store is empty");
 
-// Index into the combined store: fixtures first, then the generated roots.
+// Index into the production trust store.
 // `i` must be < kTrustStoreCount (callers loop on that bound).
 TrustAnchor TrustStoreAt(u32 i)
 {
-    if (i < kFixtureAnchorCount)
-        return kFixtureAnchors[i];
-    const rootstore::GeneratedRoot& g = rootstore::kGeneratedRoots[i - kFixtureAnchorCount];
+    const rootstore::GeneratedRoot& g = rootstore::kGeneratedRoots[i];
     u64 cutoff = g.server_distrust_after;
 #if defined(DUETOS_HOST_TEST)
     const u64 override_cutoff = __atomic_load_n(&g_host_test_distrust_after_override, __ATOMIC_RELAXED);
     if (override_cutoff != 0 && cutoff != 0)
         cutoff = override_cutoff;
 #endif
-    return TrustAnchor{g.der, g.der_len, g.name, false, cutoff, g.sha256};
+    return TrustAnchor{g.der, g.der_len, g.name, cutoff, g.sha256};
 }
 
 // Cheap pre-filter: the subject Name TLV of an anchor DER, located by a
@@ -4907,10 +4895,6 @@ u32 ValidateAndSelfVerifyRealRoots(u32* out_total, bool* out_reps_ok)
     for (u32 i = 0; i < kTrustStoreCount; ++i)
     {
         const TrustAnchor anchor = TrustStoreAt(i);
-        // Skip the synthetic test roots: they are exercised by the
-        // positive/negative fixture cases, not by this real-root pass.
-        if (anchor.is_fixture)
-            continue;
         ++total;
 
         u8 digest[32];
@@ -5792,26 +5776,60 @@ void X509VerifySelfTest()
     const u32 inter_lens[] = {static_cast<u32>(sizeof(kFixtureInterDer))};
 
     const u32 root_len = static_cast<u32>(sizeof(kFixtureRootDer));
-    (void)root_len;
     const u32 leaf_len = static_cast<u32>(sizeof(kFixtureLeafDer));
     const u32 leaf2_len = static_cast<u32>(sizeof(kFixtureLeaf2Der));
+    const u32 ec_root_len = static_cast<u32>(sizeof(kEcFixtureRootDer));
+    const u32 ec_leaf_len = static_cast<u32>(sizeof(kEcFixtureLeafDer));
 
-    // --- POSITIVE 1: valid leaf -> trusted root, correct hostname, in window.
-    if (!Verify(kFixtureLeafDer, leaf_len, nullptr, nullptr, 0, "test.duetos.local", kNowInWindow))
+    ParsedCert fixture_root{};
+    ParsedCert ec_fixture_root{};
+    if (!ParseOne(kFixtureRootDer, root_len, &fixture_root) ||
+        !ParseOne(kEcFixtureRootDer, ec_root_len, &ec_fixture_root))
+    {
+        SelfTestFail("fixture-root-parse", 0xF5'00u);
+        return;
+    }
+
+    // --- NEGATIVE 0 (gm:s33:00): synthetic test roots MUST NEVER be trusted
+    // by the production trust store. Verify() and FindLeafIssuer() without an
+    // explicit anchor must reject every synthetic fixture chain.
+    if (Verify(kFixtureLeafDer, leaf_len, nullptr, nullptr, 0, "test.duetos.local", kNowInWindow) ||
+        Verify(kFixtureLeaf2Der, leaf2_len, inter_chain, inter_lens, 1, "deep.duetos.local", kNowInWindow) ||
+        Verify(kEcFixtureLeafDer, ec_leaf_len, nullptr, nullptr, 0, "ec.test.duetos.local", kNowInWindow))
+    {
+        SelfTestFail("neg-fixture-not-in-prod-store", 0xF5'04u);
+        return;
+    }
+    {
+        const u8* issuer_der = nullptr;
+        u32 issuer_len = 0;
+        if (FindLeafIssuer(kFixtureLeafDer, leaf_len, nullptr, nullptr, 0, kNowInWindow, &issuer_der, &issuer_len) ||
+            FindLeafIssuer(kEcFixtureLeafDer, ec_leaf_len, nullptr, nullptr, 0, kNowInWindow, &issuer_der, &issuer_len))
+        {
+            SelfTestFail("neg-fixture-issuer-not-in-prod-store", 0xF5'05u);
+            return;
+        }
+    }
+
+    // --- POSITIVE 1: valid leaf -> explicit fixture root, correct hostname, in window.
+    if (!VerifyWithOptionalAnchor(kFixtureLeafDer, leaf_len, nullptr, nullptr, 0, "test.duetos.local", kNowInWindow,
+                                  &fixture_root))
     {
         SelfTestFail("pos-leaf-root", 0xF5'01u);
         return;
     }
 
     // --- POSITIVE 2: SAN wildcard "*.wild.duetos.local" matches a sub-label.
-    if (!Verify(kFixtureLeafDer, leaf_len, nullptr, nullptr, 0, "host.wild.duetos.local", kNowInWindow))
+    if (!VerifyWithOptionalAnchor(kFixtureLeafDer, leaf_len, nullptr, nullptr, 0, "host.wild.duetos.local",
+                                  kNowInWindow, &fixture_root))
     {
         SelfTestFail("pos-wildcard", 0xF5'02u);
         return;
     }
 
-    // --- POSITIVE 3: depth-2 leaf -> intermediate -> trusted root.
-    if (!Verify(kFixtureLeaf2Der, leaf2_len, inter_chain, inter_lens, 1, "deep.duetos.local", kNowInWindow))
+    // --- POSITIVE 3: depth-2 leaf -> intermediate -> explicit fixture root.
+    if (!VerifyWithOptionalAnchor(kFixtureLeaf2Der, leaf2_len, inter_chain, inter_lens, 1, "deep.duetos.local",
+                                  kNowInWindow, &fixture_root))
     {
         SelfTestFail("pos-chain-depth2", 0xF5'03u);
         return;
@@ -5825,7 +5843,8 @@ void X509VerifySelfTest()
         // Flip a byte deep in the signature (last byte of the cert is
         // inside the signature BIT STRING value).
         tampered[leaf_len - 1] ^= 0xFF;
-        if (Verify(tampered, leaf_len, nullptr, nullptr, 0, "test.duetos.local", kNowInWindow))
+        if (VerifyWithOptionalAnchor(tampered, leaf_len, nullptr, nullptr, 0, "test.duetos.local", kNowInWindow,
+                                     &fixture_root))
         {
             SelfTestFail("neg-tampered-sig", 0xF5'10u);
             return;
@@ -5833,41 +5852,42 @@ void X509VerifySelfTest()
     }
 
     // --- NEGATIVE 2: wrong hostname must fail (cert is for test.duetos.local).
-    if (Verify(kFixtureLeafDer, leaf_len, nullptr, nullptr, 0, "evil.example.com", kNowInWindow))
+    if (VerifyWithOptionalAnchor(kFixtureLeafDer, leaf_len, nullptr, nullptr, 0, "evil.example.com", kNowInWindow,
+                                 &fixture_root))
     {
         SelfTestFail("neg-wrong-host", 0xF5'11u);
         return;
     }
 
     // --- NEGATIVE 2b: wildcard must NOT match the bare parent domain.
-    if (Verify(kFixtureLeafDer, leaf_len, nullptr, nullptr, 0, "wild.duetos.local", kNowInWindow))
+    if (VerifyWithOptionalAnchor(kFixtureLeafDer, leaf_len, nullptr, nullptr, 0, "wild.duetos.local", kNowInWindow,
+                                 &fixture_root))
     {
         SelfTestFail("neg-wildcard-parent", 0xF5'12u);
         return;
     }
 
     // --- NEGATIVE 2c: wildcard must NOT span two labels.
-    if (Verify(kFixtureLeafDer, leaf_len, nullptr, nullptr, 0, "a.b.wild.duetos.local", kNowInWindow))
+    if (VerifyWithOptionalAnchor(kFixtureLeafDer, leaf_len, nullptr, nullptr, 0, "a.b.wild.duetos.local", kNowInWindow,
+                                 &fixture_root))
     {
         SelfTestFail("neg-wildcard-twolabel", 0xF5'13u);
         return;
     }
 
     // --- NEGATIVE 3: time outside the validity window must fail.
-    if (Verify(kFixtureLeafDer, leaf_len, nullptr, nullptr, 0, "test.duetos.local", kNowAfterExpiry))
+    if (VerifyWithOptionalAnchor(kFixtureLeafDer, leaf_len, nullptr, nullptr, 0, "test.duetos.local", kNowAfterExpiry,
+                                 &fixture_root))
     {
         SelfTestFail("neg-expired", 0xF5'14u);
         return;
     }
 
-    // --- NEGATIVE 4: untrusted issuer — present the intermediate WITHOUT
-    // its chain so it can only be trusted if it self-anchors (it can't:
-    // it is signed by the root, but the leaf here is the intermediate
-    // and there is no path to it as a leaf identity). More directly:
-    // verify the depth-2 leaf with NO intermediate supplied — the leaf
-    // is signed by the intermediate (not a trusted root), so it must
-    // fail closed.
-    if (Verify(kFixtureLeaf2Der, leaf2_len, nullptr, nullptr, 0, "deep.duetos.local", kNowInWindow))
+    // --- NEGATIVE 4: untrusted issuer — verify the depth-2 leaf with NO
+    // intermediate supplied — the leaf is signed by the intermediate (not the
+    // root anchor), so it must fail closed.
+    if (VerifyWithOptionalAnchor(kFixtureLeaf2Der, leaf2_len, nullptr, nullptr, 0, "deep.duetos.local", kNowInWindow,
+                                 &fixture_root))
     {
         SelfTestFail("neg-untrusted-issuer", 0xF5'15u);
         return;
@@ -5961,16 +5981,17 @@ void X509VerifySelfTest()
         return;
     }
 
-    // --- ECDSA POSITIVE: P-256 leaf -> P-256 ECDSA test root, in window.
-    const u32 ec_leaf_len = static_cast<u32>(sizeof(kEcFixtureLeafDer));
-    if (!Verify(kEcFixtureLeafDer, ec_leaf_len, nullptr, nullptr, 0, "ec.test.duetos.local", kNowInWindow))
+    // --- ECDSA POSITIVE: P-256 leaf -> explicit P-256 ECDSA test root, in window.
+    if (!VerifyWithOptionalAnchor(kEcFixtureLeafDer, ec_leaf_len, nullptr, nullptr, 0, "ec.test.duetos.local",
+                                  kNowInWindow, &ec_fixture_root))
     {
         SelfTestFail("ecdsa-pos-leaf-root", 0xF5'30u);
         return;
     }
 
     // --- ECDSA POSITIVE: SAN wildcard "*.ecwild.duetos.local" matches.
-    if (!Verify(kEcFixtureLeafDer, ec_leaf_len, nullptr, nullptr, 0, "node.ecwild.duetos.local", kNowInWindow))
+    if (!VerifyWithOptionalAnchor(kEcFixtureLeafDer, ec_leaf_len, nullptr, nullptr, 0, "node.ecwild.duetos.local",
+                                  kNowInWindow, &ec_fixture_root))
     {
         SelfTestFail("ecdsa-pos-wildcard", 0xF5'31u);
         return;
@@ -5982,7 +6003,8 @@ void X509VerifySelfTest()
         for (u32 i = 0; i < ec_leaf_len; ++i)
             tampered[i] = kEcFixtureLeafDer[i];
         tampered[ec_leaf_len - 1] ^= 0xFF; // last byte is inside the ECDSA sig
-        if (Verify(tampered, ec_leaf_len, nullptr, nullptr, 0, "ec.test.duetos.local", kNowInWindow))
+        if (VerifyWithOptionalAnchor(tampered, ec_leaf_len, nullptr, nullptr, 0, "ec.test.duetos.local", kNowInWindow,
+                                     &ec_fixture_root))
         {
             SelfTestFail("ecdsa-neg-tampered-sig", 0xF5'32u);
             return;
@@ -5990,32 +6012,30 @@ void X509VerifySelfTest()
     }
 
     // --- ECDSA NEGATIVE: wrong hostname must fail.
-    if (Verify(kEcFixtureLeafDer, ec_leaf_len, nullptr, nullptr, 0, "evil.example.com", kNowInWindow))
+    if (VerifyWithOptionalAnchor(kEcFixtureLeafDer, ec_leaf_len, nullptr, nullptr, 0, "evil.example.com", kNowInWindow,
+                                 &ec_fixture_root))
     {
         SelfTestFail("ecdsa-neg-wrong-host", 0xF5'33u);
         return;
     }
 
     // --- ECDSA NEGATIVE: out-of-window time must fail.
-    if (Verify(kEcFixtureLeafDer, ec_leaf_len, nullptr, nullptr, 0, "ec.test.duetos.local", kNowAfterExpiry))
+    if (VerifyWithOptionalAnchor(kEcFixtureLeafDer, ec_leaf_len, nullptr, nullptr, 0, "ec.test.duetos.local",
+                                 kNowAfterExpiry, &ec_fixture_root))
     {
         SelfTestFail("ecdsa-neg-expired", 0xF5'34u);
         return;
     }
 
-    // --- ECDSA NEGATIVE: untrusted issuer. The EC leaf's issuer is the EC
-    // test root; flip the EC test root's trust by verifying the leaf at a
-    // time the root is valid but presenting a DIFFERENT host whose chain
-    // can't terminate at a trusted anchor is already covered above. Here we
-    // assert that a leaf whose signature does NOT match any embedded EC
-    // root fails: tamper the issuer linkage by corrupting the TBS so the
-    // ECDSA verify against every trusted root fails.
+    // --- ECDSA NEGATIVE: untrusted issuer. Perturb a TBS byte so the ECDSA
+    // verify against the explicit EC root fails.
     {
         u8 corrupt[sizeof(kEcFixtureLeafDer)];
         for (u32 i = 0; i < ec_leaf_len; ++i)
             corrupt[i] = kEcFixtureLeafDer[i];
-        corrupt[40] ^= 0x01; // perturb a TBS byte -> hash changes -> no root signs it
-        if (Verify(corrupt, ec_leaf_len, nullptr, nullptr, 0, "ec.test.duetos.local", kNowInWindow))
+        corrupt[40] ^= 0x01; // perturb a TBS byte -> hash changes -> anchor does not sign it
+        if (VerifyWithOptionalAnchor(corrupt, ec_leaf_len, nullptr, nullptr, 0, "ec.test.duetos.local", kNowInWindow,
+                                     &ec_fixture_root))
         {
             SelfTestFail("ecdsa-neg-untrusted-issuer", 0xF5'35u);
             return;
