@@ -1568,7 +1568,9 @@ set_property(
     TARGET test_net_doq
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_TLS13_HOST_STATICLIB}"
 )
-set_tests_properties(net_doq PROPERTIES TIMEOUT 120)
+# L13b DoQ + TLS 1.3 crypto suite runs ~90s under ASan+UBSan and can exceed
+# 120s under TSan contention on CI runners (schedule early, match tls_revocation).
+set_tests_properties(net_doq PROPERTIES TIMEOUT 300 COST 100)
 
 # ---------------------------------------------------------------------------
 # Wave 6: Compressed EC point decompression (0x02/0x03 P-256 & P-384) +
