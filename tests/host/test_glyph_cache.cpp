@@ -10,7 +10,10 @@
 //     at every chrome size, both weights and the fallback faces,
 //   - a font loaded again into the same storage is not drawn from stale
 //     entries,
-//   - overflowing the cache stays correct (run under ASan).
+//   - overflowing the cache stays correct (run under ASan),
+//   - a draw that starts while another draw owns the cache (a panic that
+//     interrupts a compose) gets its glyphs from the rasteriser, leaves the
+//     cache as it found it, and the cache is free again afterwards.
 
 #include "host_test_helper.h"
 
@@ -52,6 +55,28 @@ struct Op
 };
 std::vector<Op> g_ops;
 
+// Where every test string is drawn, and its ink.
+constexpr duetos::u32 kDrawX = 200u;
+constexpr duetos::u32 kDrawY = 300u;
+constexpr duetos::u32 kInk = 0x00FFFFFFu;
+
+// A second draw that starts from inside the next FramebufferBlendFill call,
+// the way a panic screen would start in the middle of a compose. The outer
+// draw owns the glyph cache at that moment.
+struct NestedDraw
+{
+    const duetos::drivers::video::TtfFont* font = nullptr;
+    const char* text = nullptr;
+    duetos::u32 px = 0;
+    bool armed = false;
+    bool running = false;
+    bool ok = false;
+    std::vector<Op> ops;
+    duetos::drivers::video::TtfRasterStats before{};
+    duetos::drivers::video::TtfRasterStats after{};
+};
+NestedDraw g_nested;
+
 } // namespace
 
 namespace duetos::drivers::video
@@ -59,7 +84,21 @@ namespace duetos::drivers::video
 
 void FramebufferBlendFill(u32 x, u32 y, u32 w, u32 h, u32 argb)
 {
+    if (g_nested.running)
+    {
+        g_nested.ops.push_back(Op{x, y, w, h, argb});
+        return;
+    }
     g_ops.push_back(Op{x, y, w, h, argb});
+    if (g_nested.armed)
+    {
+        g_nested.armed = false;
+        g_nested.running = true;
+        g_nested.before = TtfRasterStatsRead();
+        g_nested.ok = TtfDrawStringFont(*g_nested.font, kDrawX, kDrawY, g_nested.text, kInk, g_nested.px);
+        g_nested.after = TtfRasterStatsRead();
+        g_nested.running = false;
+    }
 }
 
 } // namespace duetos::drivers::video
@@ -107,7 +146,7 @@ Drawn Draw(const TtfFont& font, const char* text, u32 px)
 {
     g_ops.clear();
     const TtfRasterStats before = TtfRasterStatsRead();
-    EXPECT_TRUE(TtfDrawStringFont(font, 200u, 300u, text, 0x00FFFFFFu, px));
+    EXPECT_TRUE(TtfDrawStringFont(font, kDrawX, kDrawY, text, kInk, px));
     const TtfRasterStats after = TtfRasterStatsRead();
     return Drawn{g_ops, after.glyphs_rasterised - before.glyphs_rasterised, after.glyphs_drawn - before.glyphs_drawn};
 }
@@ -266,6 +305,69 @@ int main()
         const Drawn warm = Draw(regular, kAscii, 8u);
         EXPECT_TRUE(cold.ops == warm.ops);
         EXPECT_EQ(warm.rasterised, 0u);
+    }
+
+    // ---- A draw that starts while another draw owns the cache -----------
+    // The cache is claimed without waiting, so a draw that interrupts one in
+    // progress must get every glyph from the rasteriser, must not read or
+    // change the cache, and must leave the claim with its owner.
+    {
+        const char* outer_text = "Hello";
+        const char* inner_text = "Wxyz"; // four ink glyphs, none of them in outer_text
+        ForgetGlyphs();
+        const Drawn inner_reference = Draw(bold, inner_text, 16u);
+        EXPECT_EQ(inner_reference.rasterised, 4u);
+
+        // Warm the outer string only. Its glyphs then come out of the cache,
+        // so the one raster scratch is free for the interrupting draw; a draw
+        // interrupted while it paints from the scratch is the panic case,
+        // which never returns to it.
+        ForgetGlyphs();
+        const Drawn outer_reference = Draw(regular, outer_text, 13u);
+        EXPECT_TRUE(!outer_reference.ops.empty());
+
+        g_nested = NestedDraw{};
+        g_nested.font = &bold;
+        g_nested.text = inner_text;
+        g_nested.px = 16u;
+        g_nested.armed = true;
+        const TtfRasterStats before_outer = TtfRasterStatsRead();
+        const Drawn outer = Draw(regular, outer_text, 13u);
+        const TtfRasterStats after_outer = TtfRasterStatsRead();
+
+        // The inner draw ran, once, inside the outer one.
+        EXPECT_TRUE(!g_nested.armed);
+        EXPECT_TRUE(g_nested.ok);
+        // Both painted what they paint on their own.
+        EXPECT_TRUE(outer.ops == outer_reference.ops);
+        EXPECT_TRUE(g_nested.ops == inner_reference.ops);
+        // The inner draw rasterised each of its glyphs, uncached ...
+        EXPECT_EQ(g_nested.after.cache_bypassed - g_nested.before.cache_bypassed, 4u);
+        EXPECT_EQ(g_nested.after.glyphs_rasterised - g_nested.before.glyphs_rasterised, 4u);
+        EXPECT_EQ(g_nested.after.glyphs_drawn - g_nested.before.glyphs_drawn, 4u);
+        // ... and neither looked in the cache nor changed it.
+        EXPECT_EQ(g_nested.after.cache_hits, g_nested.before.cache_hits);
+        EXPECT_EQ(g_nested.after.cache_misses, g_nested.before.cache_misses);
+        EXPECT_EQ(g_nested.after.cache_clears, g_nested.before.cache_clears);
+        EXPECT_EQ(g_nested.after.cache_entries, g_nested.before.cache_entries);
+        EXPECT_EQ(g_nested.after.cache_bytes, g_nested.before.cache_bytes);
+        // The outer draw was all cache hits; the bypasses are the inner four.
+        EXPECT_EQ(outer.rasterised, 4u);
+        EXPECT_EQ(after_outer.cache_bypassed - before_outer.cache_bypassed, 4u);
+        EXPECT_EQ(after_outer.cache_hits - before_outer.cache_hits, 5u);
+
+        // The claim went back with the outer draw: the next draw owns the
+        // cache, so it rasterises the inner glyphs once (the nested draw
+        // cached nothing) and then never again.
+        const TtfRasterStats before_next = TtfRasterStatsRead();
+        const Drawn next_cold = Draw(bold, inner_text, 16u);
+        const Drawn next_warm = Draw(bold, inner_text, 16u);
+        const TtfRasterStats after_next = TtfRasterStatsRead();
+        EXPECT_EQ(next_cold.rasterised, 4u);
+        EXPECT_EQ(next_warm.rasterised, 0u);
+        EXPECT_EQ(after_next.cache_bypassed, before_next.cache_bypassed);
+        EXPECT_TRUE(next_cold.ops == inner_reference.ops);
+        EXPECT_TRUE(next_warm.ops == inner_reference.ops);
     }
 
     TtfChromeFontSet(nullptr);
